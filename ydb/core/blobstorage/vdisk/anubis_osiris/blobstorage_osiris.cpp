@@ -1,5 +1,4 @@
 #include "blobstorage_osiris.h"
-#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_write_quorum.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_partlayout.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_sets.h>
 #include <ydb/core/protos/blobstorage.pb.h>
@@ -103,14 +102,9 @@ namespace NKikimr {
 
             const TSubgroupPartLayout layout = TSubgroupPartLayout::CreateFromIngress(CurIngress, topology.GType);
             const ui32 idxInSubgroup = topology.GetIdxInSubgroup(self, CurKey.Hash());
-            ui32 partsMask;
-            if (GroupInfo->Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc) {
-                std::optional<TMirror3dcWriteQuorumChecker> checker = GroupInfo->GetMirror3dcQuorumChecker(CurKey.Hash());
-                Y_VERIFY_S(checker, HullCtx->VCtx->VDiskLogPrefix << "Unsupported mirror-3-dc realm states");
-                partsMask = checker->GetPartsToResurrect(layout, idxInSubgroup);
-            } else {
-                partsMask = topology.GetQuorumChecker().GetPartsToResurrect(layout, idxInSubgroup);
-            }
+            const TBlobStorageGroupInfo::ISubgroupQuorumChecker* checker = GroupInfo->GetSubgroupQuorumChecker(CurKey.Hash());
+            Y_VERIFY_S(checker, HullCtx->VCtx->VDiskLogPrefix << "Unsupported subgroup quorum configuration");
+            ui32 partsMask = checker->GetPartsToResurrect(layout, idxInSubgroup);
             if (!partsMask) {
                 return false;
             }

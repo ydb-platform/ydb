@@ -2,8 +2,8 @@
 
 #include "defs.h"
 
+#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_sets.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_partlayout.h>
-#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_write_quorum.h>
 
 namespace NKikimr {
 
@@ -102,7 +102,7 @@ namespace NKikimr {
         TBlobStorageGroupInfo::EBlobState GetBlobState(const TBlobStorageGroupInfo *info, bool *lostByIngress,
                 const TBlobStorageGroupInfo::TGroupVDisks* failedGroupDisks = nullptr) const {
             const bool mirror3dc = info->Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc;
-            std::optional<TMirror3dcWriteQuorumChecker> checker = info->GetMirror3dcQuorumChecker(FullId.Hash());
+            const TBlobStorageGroupInfo::ISubgroupQuorumChecker* checker = info->GetSubgroupQuorumChecker(FullId.Hash());
             auto faultyDisks = FaultyDisks;
             if (mirror3dc && failedGroupDisks) {
                 TBlobStorageGroupInfo::TVDiskIds subgroup;
@@ -115,10 +115,7 @@ namespace NKikimr {
             }
             const auto getBlobState = [&](const TSubgroupPartLayout& parts,
                     const TBlobStorageGroupInfo::TSubgroupVDisks& failed) {
-                if (mirror3dc) {
-                    return checker ? checker->GetBlobState(parts, failed) : TBlobStorageGroupInfo::EBS_DISINTEGRATED;
-                }
-                return info->GetQuorumChecker().GetBlobState(parts, failed);
+                return checker ? checker->GetBlobState(parts, failed) : TBlobStorageGroupInfo::EBS_DISINTEGRATED;
             };
             TBlobStorageGroupInfo::EBlobState state = getBlobState(PresentParts, faultyDisks);
 

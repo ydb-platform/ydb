@@ -10,7 +10,7 @@
 namespace NKikimr {
 
 // Write acknowledgement and FULL use W; absence checks use the confirmed read bound.
-class TMirror3dcWriteQuorumChecker {
+class TMirror3dcWriteQuorumChecker final : public TBlobStorageGroupInfo::ISubgroupQuorumChecker {
     friend class TBlobStorageGroupInfo;
 
     std::array<EMirror3dcFailRealmState, 3> Realms; // In subgroup part order.
@@ -142,14 +142,6 @@ public:
         return checker.CheckCounts(CountFailedDomainsByRealm(uncertainDisks), layouts.Ensured, EParticipants::Read);
     }
 
-    EMirror3dcLayout GetWriteLayout() const {
-        return WriteLayout;
-    }
-
-    EMirror3dcLayout GetEnsuredLayout() const {
-        return EnsuredLayout;
-    }
-
     static std::optional<TMirror3dcWriteQuorumChecker> TryCreate(const TMirror3dcFailRealmStates& realms, EMirror3dcGroupState state, EMirror3dcLayout writeLayout, EMirror3dcLayout ensuredLayout) {
         if (!IsValidMirror3dcGroupConfiguration({state, realms}) || !IsValidLayout(writeLayout) || !IsValidLayout(ensuredLayout)) {
             return std::nullopt;
@@ -157,7 +149,7 @@ public:
         return TMirror3dcWriteQuorumChecker(realms, writeLayout, ensuredLayout, state);
     }
 
-    bool CheckQuorumForSubgroup(const TBlobStorageGroupInfo::TSubgroupVDisks& disks) const {
+    bool CheckQuorumForSubgroup(const TBlobStorageGroupInfo::TSubgroupVDisks& disks) const override {
         if (disks.GetNumBits() != 9) {
             return false;
         }
@@ -168,7 +160,7 @@ public:
         return CheckCounts(copies, WriteLayout, EParticipants::Write);
     }
 
-    bool CheckFailModelForSubgroup(const TBlobStorageGroupInfo::TSubgroupVDisks& failedDisks) const {
+    bool CheckFailModelForSubgroup(const TBlobStorageGroupInfo::TSubgroupVDisks& failedDisks) const override {
         if (failedDisks.GetNumBits() != 9) {
             return false;
         }
@@ -179,7 +171,7 @@ public:
         return HasStartupQuorum(failed);
     }
 
-    bool CheckQuorumForLayout(const TSubgroupPartLayout& parts) const {
+    bool CheckQuorumForLayout(const TSubgroupPartLayout& parts) const override {
         // Existing copies in Leaving realms still contribute to the blob layout.
         if (State == NKikimrBlobStorage::TGroupState::DC_FAILURE) {
             return CheckCounts(CountParts(parts), WriteLayout, EParticipants::Read);
@@ -187,11 +179,11 @@ public:
         return CheckWriteQuorumForLayout(parts);
     }
 
-    bool CheckWriteQuorumForLayout(const TSubgroupPartLayout& parts) const {
+    bool CheckWriteQuorumForLayout(const TSubgroupPartLayout& parts) const override {
         return CheckCounts(CountParts(parts), WriteLayout, EParticipants::Write);
     }
 
-    bool CheckEnsuredLayout(const TSubgroupPartLayout& parts, const TBlobStorageGroupInfo::TSubgroupVDisks& unknownDisks) const {
+    bool CheckEnsuredLayout(const TSubgroupPartLayout& parts, const TBlobStorageGroupInfo::TSubgroupVDisks& unknownDisks) const override {
         if (unknownDisks.GetNumBits() != 9) {
             return false;
         }
@@ -205,7 +197,7 @@ public:
         return CheckCounts(possible, EnsuredLayout, EParticipants::Read);
     }
 
-    ui32 GetPartsToResurrect(const TSubgroupPartLayout& parts, ui32 idxInSubgroup) const {
+    ui32 GetPartsToResurrect(const TSubgroupPartLayout& parts, ui32 idxInSubgroup) const override {
         Y_ABORT_UNLESS(idxInSubgroup < 9);
         EMirror3dcLayout durability = GetMirror3dcGroupLayouts(State)->Durability;
         std::array<ui32, 3> copies = CountParts(parts);
@@ -271,7 +263,7 @@ public:
     // Included and Leaving can supply data or hide E. Recovering can contribute to W.
     // For E > 0, uncertainty that can hide E takes precedence over known copies.
     TBlobStorageGroupInfo::EBlobState GetBlobState(const TSubgroupPartLayout& parts,
-            const TBlobStorageGroupInfo::TSubgroupVDisks& failedDisks) const {
+            const TBlobStorageGroupInfo::TSubgroupVDisks& failedDisks) const override {
         if (failedDisks.GetNumBits() != 9) {
             return TBlobStorageGroupInfo::EBS_DISINTEGRATED;
         }

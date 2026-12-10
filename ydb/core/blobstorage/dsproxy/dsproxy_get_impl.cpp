@@ -139,9 +139,9 @@ void TGetImpl::PrepareReply(NKikimrProto::EReplyStatus status, TString errorReas
                     }
 
                     const TBlobStorageGroupInfo::TSubgroupVDisks zero(&Info->GetTopology());
-                    std::optional<TMirror3dcWriteQuorumChecker> mirror3dcChecker = Info->GetMirror3dcQuorumChecker(query.Id.Hash());
-                    const auto state = mirror3dcChecker
-                        ? mirror3dcChecker->GetBlobState(possiblyPresent, zero)
+                    const TBlobStorageGroupInfo::ISubgroupQuorumChecker* checker = Info->GetSubgroupQuorumChecker(query.Id.Hash());
+                    const auto state = checker
+                        ? checker->GetBlobState(possiblyPresent, zero)
                         : Info->GetQuorumChecker().GetBlobState(possiblyPresent, zero);
                     const bool canBeRestored = state != TBlobStorageGroupInfo::EBS_UNRECOVERABLE_FRAGMENTARY;
                     if (canBeRestored) {

@@ -1,7 +1,6 @@
 #include "dsproxy.h"
 #include "dsproxy_mon.h"
 #include "dsproxy_quorum_tracker.h"
-#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_write_quorum.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_events.h>
 #include <ydb/core/blobstorage/lwtrace_probes/blobstorage_probes.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_sets.h>
@@ -391,7 +390,7 @@ private:
             TBlobStorageGroupInfo::TSubgroupVDisks failedSubgroupDisks(&Info->GetTopology());
             CollectFailedDisks(perDiskStatus.data(), perDiskStatus.size(), failedSubgroupDisks);
             auto layout = TSubgroupPartLayout::CreateFromIngress(mergedIngress, Info->Type);
-            std::optional<TMirror3dcWriteQuorumChecker> checker = Info->GetMirror3dcQuorumChecker(maxId.Hash());
+            const TBlobStorageGroupInfo::ISubgroupQuorumChecker* checker = Info->GetSubgroupQuorumChecker(maxId.Hash());
             if (!checker || !checker->CheckFailModelForSubgroup(failedSubgroupDisks)) {
                 return false;
             }

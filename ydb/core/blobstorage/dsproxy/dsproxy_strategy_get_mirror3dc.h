@@ -3,7 +3,8 @@
 #include "dsproxy_blackboard.h"
 #include "dsproxy_strategy_put_mirror3dc.h"
 
-#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_write_quorum.h>
+#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_partlayout.h>
+#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_sets.h>
 
 #include <algorithm>
 #include <array>
@@ -45,7 +46,7 @@ class TMirror3dcGetStrategy : public IStrategy {
     }
 
     EStrategyOutcome ProcessRead(TBlobState* state, TBlackboard* blackboard,
-            TGroupDiskRequests* groupDiskRequests, const TMirror3dcWriteQuorumChecker& checker,
+            TGroupDiskRequests* groupDiskRequests, const TBlobStorageGroupInfo::ISubgroupQuorumChecker& checker,
             const TReadState& readState, const TAccelerationParams& accelerationParams) const {
         if (blackboard->AccelerationMode == TBlackboard::AccelerationModeSkipNSlowest) {
             blackboard->MarkSlowDisks(*state, false, accelerationParams);
@@ -89,7 +90,7 @@ class TMirror3dcGetStrategy : public IStrategy {
 
     EStrategyOutcome ProcessRestore(TLogContext* logCtx, TBlobState* state, const TBlobStorageGroupInfo& info,
             TBlackboard* blackboard, TGroupDiskRequests* groupDiskRequests,
-            const TMirror3dcWriteQuorumChecker& checker, const TReadState& readState,
+            const TBlobStorageGroupInfo::ISubgroupQuorumChecker& checker, const TReadState& readState,
             const TAccelerationParams& accelerationParams) const {
         // On the first call, read all parts from Included and Leaving realms in parallel.
         // Requested prevents duplicate reads on subsequent calls.
@@ -157,7 +158,7 @@ public:
         if (state.WholeSituation == TBlobState::ESituation::Present) {
             return EStrategyOutcome::DONE;
         }
-        std::optional<TMirror3dcWriteQuorumChecker> checker = info.GetMirror3dcQuorumChecker(state.Id.Hash());
+        const TBlobStorageGroupInfo::ISubgroupQuorumChecker* checker = info.GetSubgroupQuorumChecker(state.Id.Hash());
         if (!checker || state.Disks.size() != 9) {
             return EStrategyOutcome::Error("Invalid mirror-3-dc read state");
         }

@@ -1,7 +1,5 @@
 #include "dsproxy_blackboard.h"
 
-#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_write_quorum.h>
-
 namespace NKikimr {
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -240,12 +238,9 @@ bool TBlobState::HasWrittenQuorum(const TBlobStorageGroupInfo& info, const TBlob
             }
         }
     }
-    if (info.Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc) {
-        std::optional<TMirror3dcWriteQuorumChecker> checker = info.GetMirror3dcQuorumChecker(
-            {Disks[0].OrderNumber, Disks[1].OrderNumber, Disks[2].OrderNumber});
-        return checker && checker->CheckWriteQuorumForLayout(layout);
-    }
-    return info.GetQuorumChecker().GetBlobState(layout, {&info.GetTopology()}) == TBlobStorageGroupInfo::EBS_FULL;
+    const TBlobStorageGroupInfo::ISubgroupQuorumChecker* checker = info.GetSubgroupQuorumChecker(
+        info.GetTopology().GetVDiskId(Disks[0].OrderNumber));
+    return checker && checker->CheckWriteQuorumForLayout(layout);
 }
 
 TString TBlobState::ToString() const {

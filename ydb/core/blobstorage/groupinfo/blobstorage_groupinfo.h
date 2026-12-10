@@ -31,7 +31,6 @@ namespace NKikimr {
 
 struct TDsProxyNodeMon;
 class TSubgroupPartLayout;
-class TMirror3dcWriteQuorumChecker;
 
 namespace NBlobMapper {
     class TBasicMapper;
@@ -167,30 +166,36 @@ public:
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
     // QUORUM CHECKER HELPER CLASS
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-    struct IQuorumChecker {
-        virtual ~IQuorumChecker() = default;
+    struct ISubgroupQuorumChecker {
+        virtual ~ISubgroupQuorumChecker() = default;
         virtual bool CheckFailModelForSubgroup(const TSubgroupVDisks& failedSubgroupDisks) const = 0;
+        virtual bool CheckQuorumForSubgroup(const TSubgroupVDisks& subgroupDisks) const = 0;
+        virtual EBlobState GetBlobState(const TSubgroupPartLayout& parts, const TSubgroupVDisks& failedDisks) const = 0;
+        virtual bool CheckWriteQuorumForLayout(const TSubgroupPartLayout& parts) const = 0;
+        virtual bool CheckQuorumForLayout(const TSubgroupPartLayout& parts) const = 0;
+        // Can the reported parts and the unknown disks together satisfy the guaranteed layout?
+        virtual bool CheckEnsuredLayout(const TSubgroupPartLayout& parts, const TSubgroupVDisks& unknownDisks) const = 0;
+
+        // check if we need to resurrect something; returns bit mask of parts needed for specified disk in group,
+        // nth bit represents nth part; all returned parts are suitable for this particular disk
+        virtual ui32 GetPartsToResurrect(const TSubgroupPartLayout& parts, ui32 idxInSubgroup) const = 0;
+    };
+
+    struct IQuorumChecker : ISubgroupQuorumChecker {
         virtual bool CheckFailModelForGroup(const TGroupVDisks& failedGroupDisks) const = 0;
         // The topology can be shared by several generations with different read guarantees.
         virtual bool CheckReadFailModelForGroup(const TBlobStorageGroupInfo&, const TGroupVDisks& failedGroupDisks) const {
             return CheckFailModelForGroup(failedGroupDisks);
         }
         virtual bool CheckFailModelForGroupDomains(const TGroupFailDomains& failedDomains) const = 0;
-        virtual bool CheckQuorumForSubgroup(const TSubgroupVDisks& subgroupDisks) const = 0;
         virtual bool CheckQuorumForGroup(const TGroupVDisks& groupDisks) const = 0;
         virtual bool CheckQuorumForGroupDomains(const TGroupFailDomains& domains) const = 0;
         virtual bool IsDegraded(const TGroupVDisks& failedDisks) const = 0;
         virtual bool OneStepFromDegradedOrWorse(const TGroupVDisks& failedDisks) const = 0;
 
-        virtual EBlobState GetBlobState(const TSubgroupPartLayout& parts, const TSubgroupVDisks& failedDisks) const = 0;
-
         // check recoverability of the blob based only on presense of different parts without checking the layout
         virtual EBlobState GetBlobStateWithoutLayoutCheck(const TSubgroupPartLayout& parts,
                 const TSubgroupVDisks& failedDisks) const = 0;
-
-        // check if we need to resurrect something; returns bit mask of parts needed for specified disk in group,
-        // nth bit represents nth part; all returned parts are suitable for this particular disk
-        virtual ui32 GetPartsToResurrect(const TSubgroupPartLayout& parts, ui32 idxInSubgroup) const = 0;
     };
 
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -372,10 +377,10 @@ public:
     const IQuorumChecker& GetQuorumChecker() const;
     bool CheckStartupFailModelForGroup(const TGroupVDisks& failedDisks) const;
     bool CheckQuorumForFullSync(const TGroupVDisks& syncedDisks) const;
-    // Maps the current generation's realm roles into this blob's subgroup order.
-    std::optional<TMirror3dcWriteQuorumChecker> GetMirror3dcQuorumChecker(ui32 blobHash) const;
-    // The first three disks represent the three realm columns in subgroup order.
-    std::optional<TMirror3dcWriteQuorumChecker> GetMirror3dcQuorumChecker(const std::array<ui32, 3>& primaryOrderNumbers) const;
+    // The returned checker is valid for this group info's lifetime. A null result means the
+    // configured subgroup policy is unsupported. firstDisk is position zero of an already selected subgroup.
+    const ISubgroupQuorumChecker* GetSubgroupQuorumChecker(ui32 blobHash) const;
+    const ISubgroupQuorumChecker* GetSubgroupQuorumChecker(const TVDiskIdShort& firstDisk) const;
     const TTopology &GetTopology() const { return *Topology; }
     const TDynamicInfo &GetDynamicInfo() const { return Dynamic; }
     TDynamicInfo::EFailRealmState GetFailRealmState(ui32 failRealmIdx) const {
@@ -577,6 +582,9 @@ private:
     std::shared_ptr<TTopology> Topology;
     // run type info about group (i.e. actor ids)
     TDynamicInfo Dynamic;
+    struct TMirror3dcSubgroupCheckers;
+    std::shared_ptr<const TMirror3dcSubgroupCheckers> Mirror3dcSubgroupCheckers;
+    void InitSubgroupQuorumCheckers();
     // encryption mode
     EEncryptionMode EncryptionMode = EEM_NONE;
     ELifeCyclePhase LifeCyclePhase = ELCP_INITIAL;

@@ -12,6 +12,36 @@ namespace NKikimr {
 
 Y_UNIT_TEST_SUITE(TBlobStorageGroupInfoTest) {
 
+    Y_UNIT_TEST(SubgroupQuorumForTopologyErasures) {
+        for (TErasureType::EErasureSpecies species : {TErasureType::ErasureNone, TErasureType::Erasure4Plus2Block,
+                TErasureType::Erasure8Plus2Block, TErasureType::Erasure4Plus3Block,
+                TErasureType::Erasure3Plus3Block, TErasureType::ErasureMirror3of4}) {
+            TBlobStorageGroupInfo info(species);
+            TBlobStorageGroupInfo::TVDiskIds disks;
+            ui32 hash = 42;
+            info.PickSubgroup(hash, &disks, nullptr);
+            const TBlobStorageGroupInfo::ISubgroupQuorumChecker* checker = info.GetSubgroupQuorumChecker(hash);
+            UNIT_ASSERT(checker == &info.GetQuorumChecker());
+            UNIT_ASSERT(checker == info.GetSubgroupQuorumChecker(disks.front()));
+            TBlobStorageGroupInfo::TSubgroupVDisks noFailures(&info.GetTopology());
+            TSubgroupPartLayout parts;
+            UNIT_ASSERT(!checker->CheckWriteQuorumForLayout(parts));
+            UNIT_ASSERT(!checker->CheckEnsuredLayout(parts, noFailures));
+            UNIT_ASSERT(checker->CheckEnsuredLayout(parts, ~noFailures));
+            for (ui32 disk = 0; disk < disks.size(); ++disk) {
+                for (ui32 part = 0; part < info.Type.TotalPartCount(); ++part) {
+                    if (info.Type.PartFits(part + 1, disk)) {
+                        parts.AddItem(disk, part, info.Type);
+                    }
+                }
+                bool full = info.GetQuorumChecker().GetBlobState(parts, noFailures) == TBlobStorageGroupInfo::EBS_FULL;
+                UNIT_ASSERT_VALUES_EQUAL(checker->CheckWriteQuorumForLayout(parts), full);
+                UNIT_ASSERT_VALUES_EQUAL(checker->CheckQuorumForLayout(parts), full);
+            }
+            UNIT_ASSERT(checker->CheckWriteQuorumForLayout(parts));
+        }
+    }
+
     Y_UNIT_TEST(ParityBlockIntegrity) {
         for (auto species : {TErasureType::Erasure4Plus2Block, TErasureType::Erasure8Plus2Block}) {
             const TBlobStorageGroupInfo info(species);

@@ -409,7 +409,7 @@ Y_UNIT_TEST_SUITE(TMirror3dcPutStrategyTest) {
             for (auto tactic : {TEvBlobStorage::TEvPut::TacticMaxThroughput, TEvBlobStorage::TEvPut::TacticMinLatency}) {
                 for (ui32 errors = 0; errors < 512; ++errors) {
                     TTest t(states);
-                    std::optional<TMirror3dcWriteQuorumChecker> checker = t.Info->GetMirror3dcQuorumChecker(t.Id.Hash());
+                    const TBlobStorageGroupInfo::ISubgroupQuorumChecker* checker = t.Info->GetSubgroupQuorumChecker(t.Id.Hash());
                     const auto possible = TBlobStorageGroupInfo::TSubgroupVDisks::CreateFromMask(
                         &t.Info->GetTopology(), 511 ^ errors);
                     TBlobStorageGroupInfo::TSubgroupVDisks observedFailures(&t.Info->GetTopology());

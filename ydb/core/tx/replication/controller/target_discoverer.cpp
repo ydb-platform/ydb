@@ -312,12 +312,10 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
                     return RejectTarget(ev->Cookie, TopicMirrorError);
                 }
                 if (Config.HasConsumerName()) {
-                    // Check the source's naming mode, not the destination cluster's.
-                    const TString name = result.GetTopicDescription().GetAttributes().contains("_federation_account")
-                        ? TString(NPersQueue::ConvertOldConsumerName(NPersQueue::ConvertNewConsumerName(Config.GetConsumerName())))
-                        : Config.GetConsumerName();
+                    // Use the same canonical name as when assigning the stream name.
+                    const auto name = NPersQueue::ConvertNewConsumerName(Config.GetConsumerName());
                     for (const auto& consumer : result.GetTopicDescription().GetConsumers()) {
-                        if (consumer.GetConsumerName() == name) {
+                        if (NPersQueue::ConvertNewConsumerName(consumer.GetConsumerName()) == name) {
                             return RejectTarget(ev->Cookie, TStringBuilder() << "CONSUMER '" << Config.GetConsumerName()
                                 << "' already exists in the source topic; replication must create its own consumer");
                         }

@@ -653,7 +653,11 @@ namespace NKikimr {
                 if (MustRestoreFirst) {
                     // we are going to restore data, so we have to collect answers from all piles
                 } else if (!payload.IsGetFallback && completeTrustedResponse) {
-                    // this is response from synced pile having every blob asked for, we can fully trust it
+                    // Use the trusted pile's payload and retain the GC flags already observed.
+                    for (size_t i = 0; i < responses.size(); ++i) {
+                        responses[i].MergeKeepFlags(state.Responses && state.Responses[i].Keep,
+                            state.Responses && state.Responses[i].DoNotKeep);
+                    }
                     return ev;
                 } else {
                     // the blob missing in the synced pile may be in other ones: the node knowing newer cluster state,

@@ -240,7 +240,7 @@ public:
     };
 
     ETabletFit GetTabletFit(const TTabletInfo& tablet, TTabletDebugState* debugState = nullptr) const;
-    i32 GetPriorityForTablet(const TTabletInfo& tablet, TDataCenterPriority& dcPriority) const;
+    i32 GetPriorityForTablet(const TTabletInfo& tablet, TDataCenterPriority& dcPriority, TInstant now) const;
     ui64 GetMaxTabletsScheduled() const;
     ui64 GetMaxCountForTabletType(TTabletTypes::EType tabletType) const;
     void SetTabletAvailabilityRestriction(TTabletTypes::EType tabletType, ui64 maxCount);

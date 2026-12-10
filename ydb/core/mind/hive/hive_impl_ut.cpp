@@ -432,6 +432,31 @@ Y_UNIT_TEST_SUITE(THiveImplTest) {
         }
     };
 
+    Y_UNIT_TEST(NodeRestartPenaltyCooldown) {
+        TTabletStateTest test(1);
+        auto& node = test.Hive.Node(1);
+        auto& tablet = test.CreateStoppedTablet(1);
+        TDataCenterPriority dcPriority;
+        const auto start = TInstant::Hours(2);
+        auto restart = [&](ui32 seconds) {
+            node.Statistics.AddRestartTimestamp((start + TDuration::Seconds(seconds)).MilliSeconds());
+        };
+        auto priority = [&](ui32 seconds) {
+            return node.GetPriorityForTablet(tablet, dcPriority, start + TDuration::Seconds(seconds));
+        };
+        const i32 normal = priority(0);
+        restart(0);
+        restart(1);
+        UNIT_ASSERT_VALUES_EQUAL(priority(1), normal);
+        restart(2);
+        UNIT_ASSERT_VALUES_EQUAL(priority(601), normal - 1);
+        UNIT_ASSERT_VALUES_EQUAL(priority(602), normal);
+        restart(603);
+        UNIT_ASSERT_VALUES_EQUAL(priority(603), normal - 1);
+        restart(4204);
+        UNIT_ASSERT_VALUES_EQUAL(priority(4204), normal);
+    }
+
     struct TProtoMetricsCheckpointTest {
         class THiveWithRecreation : public TTestHive {
         public:

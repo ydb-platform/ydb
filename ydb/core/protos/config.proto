@@ -3050,6 +3050,7 @@ message THiveConfig {
     optional double DataCenterImbalanceToBalance = 101 [default = 0.05, (ParamDescription) = "Threshold for data center imbalance: the difference between the largest and smallest per-node tablet counts of data centers, relative to the largest one. Above it, tablets are moved between data centers so that each data center runs a share of the tablets proportional to its number of nodes; tablets with data center preferences are not counted or moved. 1 disables the balancing."];
     optional uint64 MaxMovementsOnDataCenterBalancer = 102 [default = 10, (ParamDescription) = "Maximum number of tablet movements per data center balancing iteration. Zero means no limit."];
     optional bool ExcludeSharedCacheFromNodeMemoryUsage = 103 [default = false, (ParamDescription) = "Whether Locals subtract the shared cache consumption from the node memory usage they report. The shared cache is not attributed to tablets and shrinks under memory pressure."];
+    optional uint32 NodeRestartPenaltyCooldownSeconds = 104 [default = 600, (ParamDescription) = "Time after the most recent node restart during which the restart count can reduce placement priority, in seconds. Zero disables this penalty."];
 }
 
 message THealthCheckConfig {

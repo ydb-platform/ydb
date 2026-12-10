@@ -1260,6 +1260,10 @@ public:
         return CurrentConfig.GetMaxPingsInFlight();
     }
 
+    TDuration GetNodeRestartPenaltyCooldown() const {
+        return TDuration::Seconds(CurrentConfig.GetNodeRestartPenaltyCooldownSeconds());
+    }
+
     ui64 GetNodeRestartsForPenalty() const {
         return CurrentConfig.GetNodeRestartsForPenalty() ?: Max<ui64>();
     }

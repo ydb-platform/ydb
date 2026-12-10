@@ -60,7 +60,7 @@ bool ResolveDirectoryExportPrefixes(TVector<TExportObjectPrefix>& items, const T
         if (files.Checksums) {
             occupied.emplace(NBackup::ChecksumKey("metadata.json"), "export metadata");
         }
-        if (files.CompletionMarker) {
+        if (files.IsS3) {
             occupied.emplace(ExportCompleteFileName, "export metadata");
         }
     }
@@ -77,9 +77,11 @@ bool ResolveDirectoryExportPrefixes(TVector<TExportObjectPrefix>& items, const T
     };
     const auto objectPaths = [&](const TExportObjectPrefix& item) {
         TVector<TString> paths;
+        // The S3 client drops empty URI segments when serializing the object key.
+        const TString prefix = files.IsS3 ? NBackup::NormalizeItemPath(item.Prefix) : item.Prefix;
         if (item.Directory) {
             const auto add = [&](TStringBuf name) {
-                const TString path = TStringBuilder() << item.Prefix << '/' << name;
+                const TString path = TStringBuilder() << prefix << '/' << name;
                 paths.push_back(files.Encrypted ? path + ".enc" : path);
                 if (files.Checksums) {
                     paths.push_back(NBackup::ChecksumKey(path));
@@ -90,7 +92,7 @@ bool ResolveDirectoryExportPrefixes(TVector<TExportObjectPrefix>& items, const T
                 add("permissions.pb");
             }
         } else {
-            paths.push_back(item.Prefix);
+            paths.push_back(prefix);
         }
         return paths;
     };
@@ -102,10 +104,12 @@ bool ResolveDirectoryExportPrefixes(TVector<TExportObjectPrefix>& items, const T
             if (item.Explicit != explicitPrefix) {
                 continue;
             }
-            const TString* owner = nullptr;
             auto paths = objectPaths(item);
+            const TString* owner = nullptr;
+            const TString* conflictingPath = nullptr;
             for (const auto& path : paths) {
                 if ((owner = conflict(path))) {
+                    conflictingPath = &path;
                     break;
                 }
             }
@@ -113,6 +117,9 @@ bool ResolveDirectoryExportPrefixes(TVector<TExportObjectPrefix>& items, const T
                 if (explicitPrefix || !files.HasMapping) {
                     error = TStringBuilder() << "Export destination for " << item.SourcePath
                         << " conflicts with " << (owner ? *owner : TString("the backup root"));
+                    if (conflictingPath) {
+                        error += TStringBuilder() << " at " << *conflictingPath;
+                    }
                     return false;
                 }
                 item.Prefix = TStringBuilder() << fallback << '/' << i + 1;

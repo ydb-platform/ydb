@@ -306,7 +306,7 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
             }
             it->second.Destination = TTraits::GetDestination(item);
             it->second.ExplicitDestination = !it->second.Destination.empty();
-            if (CliDirectorySelection) {
+            if (MatchCliPaths) {
                 it->second.CliPath = CanonizePath(item.source_path());
             }
             paths.emplace_back(std::move(fullPath));
@@ -466,7 +466,7 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
                     ExportItems.erase(it);
                     continue;
                 }
-                if (CliDirectorySelection && IsExcludedFromExport(it->second.CliPath)) {
+                if (CliDirectorySelection && IsExcludedFromExport(MatchCliPaths ? it->second.CliPath : path)) {
                     ExportItems.erase(it);
                     continue;
                 }
@@ -500,7 +500,7 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
                     ExportItems.erase(path);
                     continue;
                 }
-                if (IsItemSupportedInExport(entry) && !IsExcludedFromExport(CliDirectorySelection ? directory.CliPath : path)) {
+                if (IsItemSupportedInExport(entry) && !IsExcludedFromExport(MatchCliPaths ? directory.CliPath : path)) {
                     directory.Resolved = true;
                     ExportItems.try_emplace(path, directory);
                 } else {
@@ -522,7 +522,7 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
                     }
                     const TString childPath = CanonizePath(TStringBuilder() << path << "/" << child.Name);
                     TString cliPath;
-                    if (CliDirectorySelection) {
+                    if (MatchCliPaths) {
                         cliPath = CanonizePath(TStringBuilder() << directory.CliPath << "/" << child.Name);
                     }
                     TString destination;
@@ -533,7 +533,7 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
                         DirectoryItems.insert({childPath, TExportItemInfo{.Destination = destination, .CliPath = std::move(cliPath)}});
                     } else {
                         // We'll remove all unsupported children on ResolveExpandedPaths stage
-                        if ((!CliDirectorySelection || IsCliLeaf(kind)) && !IsExcludedFromExport(CliDirectorySelection ? cliPath : childPath)) {
+                        if ((!CliDirectorySelection || IsCliLeaf(kind)) && !IsExcludedFromExport(MatchCliPaths ? cliPath : childPath)) {
                             ExportItems.insert({childPath, TExportItemInfo{.Destination = destination}});
                         }
                     }
@@ -642,9 +642,9 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
 
     bool IsExcludedFromExport(const TString& exportPath) const {
         const char* path = exportPath.c_str();
-        if (!CliDirectorySelection && exportPath == CommonSourcePath) {
+        if (!MatchCliPaths && exportPath == CommonSourcePath) {
             path += CommonSourcePath.size(); // The source root has an empty relative path.
-        } else if (!CliDirectorySelection && HasCommonSourcePathPrefix(exportPath)) {
+        } else if (!MatchCliPaths && HasCommonSourcePathPrefix(exportPath)) {
             path += CommonSourcePath.size() + 1; // prefix + /
         }
         for (const auto& regexp : ExcludeRegexps) {
@@ -666,8 +666,14 @@ public:
 
         const auto& settings = request.settings();
         InitCommonSourcePath();
-        CliDirectorySelection = (IsS3Export || IsFsExport)
+        MatchCliPaths = (IsS3Export || IsFsExport)
             && this->Request->HasClientCapability(NYdb::YDB_CLIENT_CAPABILITY_DIRECTORY_EXPORT);
+        const bool relativeCliSelection = (IsS3Export || IsFsExport)
+            && this->Request->HasClientCapability(NYdb::YDB_CLIENT_CAPABILITY_DIRECTORY_EXPORT_RELATIVE);
+        if (relativeCliSelection && !AppData()->FeatureFlags.GetEnableRelativePaths()) {
+            return this->Reply(StatusIds::UNSUPPORTED, TIssuesIds::DEFAULT_ERROR, "Relative paths are disabled");
+        }
+        CliDirectorySelection = MatchCliPaths || relativeCliSelection;
 
         if constexpr (TTraits::HasEncryption) {
             if (settings.has_encryption_settings()) { // Validate that it is possible to encrypt with these settings
@@ -806,6 +812,7 @@ private:
     THashMap<TString, TExportItemInfo> DirectoryItems;
     std::vector<TRegExMatch> ExcludeRegexps;
     bool CliDirectorySelection = false;
+    bool MatchCliPaths = false;
 }; // TExportRPC
 
 class TExportToYtRPC: public TExportRPC<TExportToYtRPC, TEvExportToYtRequest> {

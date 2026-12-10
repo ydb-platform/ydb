@@ -373,8 +373,7 @@ void TCommandExportBase::ExtractParams(TConfig& config) {
 
     for (auto& item : Items) {
         if (CommonSourcePath && item.Source && item.Source[0] != '/'
-            && (config.Database.empty() || config.Database.StartsWith('/')
-                || !CommonDestinationPrefix || !ExclusionPatterns.empty())) {
+            && (config.Database.empty() || config.Database.StartsWith('/'))) {
             item.Source = CommonSourcePath + "/" + item.Source;
         }
         NConsoleClient::AdjustPath(item.Source, config);
@@ -468,22 +467,33 @@ int TCommandExportBase::Run(TConfig& config, TSettings& settings) {
     TTableClient tableClient(driver);
 
     if (expandItems) {
-        const TDescribePathSettings::THeader capability{{YDB_CLIENT_CAPABILITIES, YDB_CLIENT_CAPABILITY_DIRECTORY_EXPORT}};
+        const char* hint = relativeDatabase ? YDB_CLIENT_CAPABILITY_DIRECTORY_EXPORT_RELATIVE : YDB_CLIENT_CAPABILITY_DIRECTORY_EXPORT;
+        const TDescribePathSettings::THeader capability{{YDB_CLIENT_CAPABILITIES, hint}};
+        const auto probe = schemeClient.DescribePath(relativeDatabase ? TString(".") : config.Database,
+            TDescribePathSettings().Header(capability)).GetValueSync();
         bool serverExpandsDirectories = false;
-        if (!relativeDatabase) {
-            const auto probe = schemeClient.DescribePath(config.Database, TDescribePathSettings().Header(capability)).GetValueSync();
-            if (probe.GetStatus() != EStatus::CLIENT_CALL_UNIMPLEMENTED && probe.GetStatus() != EStatus::UNSUPPORTED) {
-                NStatusHelpers::ThrowOnErrorOrPrintIssues(probe);
-                const auto [begin, end] = probe.GetResponseMetadata().equal_range(YDB_SERVER_HINTS);
-                serverExpandsDirectories = std::any_of(begin, end,
-                    [](const auto& hint) { return hint.second == YDB_CLIENT_CAPABILITY_DIRECTORY_EXPORT; });
+        if (probe.GetStatus() != EStatus::CLIENT_CALL_UNIMPLEMENTED && probe.GetStatus() != EStatus::UNSUPPORTED) {
+            NStatusHelpers::ThrowOnErrorOrPrintIssues(probe);
+            const auto [begin, end] = probe.GetResponseMetadata().equal_range(YDB_SERVER_HINTS);
+            serverExpandsDirectories = std::any_of(begin, end, [hint](const auto& header) { return header.second == hint; });
+        }
+        if (relativeDatabase && !serverExpandsDirectories && CommonSourcePath) {
+            // ListDirectory takes a database-relative path. Export resolves each item against source_path.
+            for (auto& item : settings.Item_) {
+                if (!item.Src.empty() && item.Src.front() != '/') {
+                    item.Src = CommonSourcePath + "/" + TString(item.Src);
+                }
             }
         }
         if (settings.Item_.empty()) {
             constexpr bool isFs = std::is_same_v<TSettings, NExport::TExportToFsSettings>;
             TString source = CommonSourcePath ? CommonSourcePath : relativeDatabase ? TString(".") : config.Database;
             if (serverExpandsDirectories) {
-                NConsoleClient::AdjustPath(source, config);
+                if (relativeDatabase) {
+                    source = ".";
+                } else {
+                    NConsoleClient::AdjustPath(source, config);
+                }
             }
             settings.AppendItem(typename TSettings::TItem{.Src = source, .Dst = !encryption && !isFs ? CommonDestinationPrefix : TString{}});
         }

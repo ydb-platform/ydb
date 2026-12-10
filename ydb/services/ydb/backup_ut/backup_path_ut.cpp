@@ -710,6 +710,52 @@ void ExportEmptyDirectoriesWithCliFiltersImpl(TBackupTestFixture& f) {
 }
 
 template <typename TExportSettings, typename TBackupTestFixture>
+void ExportDirectoriesWithRelativeCliFiltersImpl(TBackupTestFixture& f, bool excludeDirectory) {
+    TBackupTraits<TExportSettings> traits;
+    auto& flags = f.Server().GetRuntime()->GetAppData().FeatureFlags;
+    flags.SetEnableFsBackups(true);
+    flags.SetEnableRelativePaths(true);
+    flags.SetEnableDirectoryExport(true);
+    const TString root = "RecursiveFolderProcessing/dir1/dir2";
+    auto settings = traits.MakeExportSettings(f, root);
+    settings.Header({{YDB_CLIENT_CAPABILITIES, YDB_CLIENT_CAPABILITY_DIRECTORY_EXPORT_RELATIVE}});
+    settings.AppendExcludeRegexp(".*");
+
+    auto onlyDirectory = settings;
+    onlyDirectory.AppendExcludeRegexp("^dir3$");
+    for (const auto& source : {"./dir3", "/Root/RecursiveFolderProcessing/dir1/dir2/dir3"}) {
+        auto excluded = onlyDirectory;
+        excluded.AppendItem(typename TExportSettings::TItem{.Src = source});
+        const auto result = traits.Export(f, excluded);
+        f.WaitOpStatus(result, EStatus::BAD_REQUEST);
+        UNIT_ASSERT_STRING_CONTAINS(result.Status().GetIssues().ToString(), "Nothing to export");
+    }
+
+    settings.AppendItem(typename TExportSettings::TItem{.Src = "."});
+    settings.AppendExcludeRegexp(excludeDirectory ? "^dir3$" : "^never$");
+    f.WaitOpSuccess(traits.Export(f, settings));
+    const auto name = traits.FilePrefix() + "SchemaMapping/mapping.json";
+    TString json;
+    if constexpr (std::is_same_v<TExportSettings, NExport::TExportToS3Settings>) {
+        json = f.GetS3Data().at(name);
+    } else {
+        json = TFileInput(TFsPath(f.GetTempDir().Path()) / name).ReadAll();
+    }
+    NKikimr::NBackup::TSchemaMapping mapping;
+    TString error;
+    UNIT_ASSERT_C(mapping.Deserialize(json, error), error);
+    TSet<TString> paths;
+    for (const auto& item : mapping.Items) {
+        paths.insert(item.ObjectPath);
+    }
+    TSet<TString> expected = {"", "Table2"};
+    if (!excludeDirectory) {
+        expected.insert("dir3");
+    }
+    UNIT_ASSERT_VALUES_EQUAL(paths, expected);
+}
+
+template <typename TExportSettings, typename TBackupTestFixture>
 void ExportWholeDatabaseImpl(TBackupTestFixture& f, bool isOlap) {
     TBackupTraits<TExportSettings> traits;
     const TString prefix = traits.FilePrefix();
@@ -2597,6 +2643,9 @@ Y_UNIT_TEST_SUITE_F(BackupPathTestFs, TBackupPathTestFixtureFs) {
     Y_UNIT_TEST(ExportEmptyDirectoriesWithCliFilters) {
         ExportEmptyDirectoriesWithCliFiltersImpl<NExport::TExportToFsSettings>(*this);
     }
+    Y_UNIT_TEST_TWIN(ExportDirectoriesWithRelativeCliFilters, ExcludeDirectory) {
+        ExportDirectoriesWithRelativeCliFiltersImpl<NExport::TExportToFsSettings>(*this, ExcludeDirectory);
+    }
     Y_UNIT_TEST(ExportWholeDatabase) {
         ExportWholeDatabaseImpl<NExport::TExportToFsSettings, TFsBackupTestFixture>(*this, false);
     }
@@ -2867,8 +2916,42 @@ Y_UNIT_TEST_SUITE_F(BackupPathTest, TBackupPathTestFixture) {
     Y_UNIT_TEST(ExportEmptyDirectories) {
         ExportEmptyDirectoriesImpl<NExport::TExportToS3Settings>(*this);
     }
+    Y_UNIT_TEST(DirectoryExportUsesEffectiveS3Keys) {
+        using namespace NKikimr;
+        Server().GetRuntime()->GetAppData().FeatureFlags.SetEnableDirectoryExport(true);
+        const TString root = "/Root/RecursiveFolderProcessing/dir1/dir2";
+        const auto mkdir = YdbSchemeClient().MakeDirectory(root + "/archive").GetValueSync();
+        UNIT_ASSERT_C(mkdir.IsSuccess(), mkdir.GetIssues().ToString());
+        Tests::TClient client(*Server().ServerSettings);
+        UNIT_ASSERT_VALUES_EQUAL(client.AlterUserAttributes(root, "dir3", {{"team", "billing"}}), NMsgBusProxy::MSTATUS_OK);
+        UNIT_ASSERT_VALUES_EQUAL(client.AlterUserAttributes(root, "archive", {{"team", "audit"}}), NMsgBusProxy::MSTATUS_OK);
+
+        auto settings = MakeExportSettings(root, "Prefix");
+        settings.AppendItem({.Src = "dir3", .Dst = "archive/a"});
+        auto collision = settings;
+        collision.AppendItem({.Src = "archive", .Dst = "archive//a"});
+        const auto failed = WaitOpStatus(YdbExportClient().ExportToS3(collision).GetValueSync(), EStatus::BAD_REQUEST);
+        const auto issues = failed->Status().GetIssues().ToString();
+        UNIT_ASSERT_STRING_CONTAINS(issues, root + "/dir3");
+        UNIT_ASSERT_STRING_CONTAINS(issues, root + "/archive");
+        UNIT_ASSERT_STRING_CONTAINS(issues, "archive/a/metadata.json");
+        ValidateS3FileList({});
+
+        settings.AppendItem({.Src = "archive", .Dst = "archive/b"});
+        WaitOpSuccess(YdbExportClient().ExportToS3(settings).GetValueSync());
+        const auto& data = GetS3Data();
+        for (const auto& [key, team] : {std::pair{"a", "billing"}, {"b", "audit"}}) {
+            const auto metadata = NKikimr::NBackup::TMetadata::Deserialize(data.at(TStringBuilder()
+                << "/test_bucket/Prefix/archive/" << key << "/metadata.json"));
+            UNIT_ASSERT(metadata.GetDirectoryAttributes());
+            UNIT_ASSERT_VALUES_EQUAL(metadata.GetDirectoryAttributes()->at("team"), team);
+        }
+    }
     Y_UNIT_TEST(ExportEmptyDirectoriesWithCliFilters) {
         ExportEmptyDirectoriesWithCliFiltersImpl<NExport::TExportToS3Settings>(*this);
+    }
+    Y_UNIT_TEST_TWIN(ExportDirectoriesWithRelativeCliFilters, ExcludeDirectory) {
+        ExportDirectoriesWithRelativeCliFiltersImpl<NExport::TExportToS3Settings>(*this, ExcludeDirectory);
     }
 
     Y_UNIT_TEST_TWIN(ExportRecursiveWithoutDestinationPrefix, IsOlap) {

@@ -513,7 +513,7 @@ private:
                     .Encrypted = settings.has_encryption_settings(),
                     .Permissions = exportInfo.EnablePermissions,
                     .Checksums = exportInfo.EnableChecksums,
-                    .CompletionMarker = std::is_same_v<TSettings, Ydb::Export::ExportToS3Settings>,
+                    .IsS3 = std::is_same_v<TSettings, Ydb::Export::ExportToS3Settings>,
                 };
                 if (!ResolveDirectoryExportPrefixes(prefixes, files, explain)) {
                     return false;

@@ -124,7 +124,9 @@ public:
         if (!CapabilityProbe) {
             return grpc::Status(grpc::StatusCode::UNIMPLEMENTED, "");
         }
-        CHECK_EXP(request->path() == TEST_DATABASE, "Unexpected capability probe path: " << request->path());
+        const TString probePath = ExpectedDatabase.StartsWith('/') ? ExpectedDatabase : TString(".");
+        CHECK_EXP(request->path() == probePath, "Unexpected capability probe path: " << request->path());
+        CheckClientMetadata(context, "x-ydb-database", ExpectedDatabase);
         CheckClientMetadata(context, "x-ydb-client-capabilities", CapabilityProbe->ClientCapability);
         if (CapabilityProbe->ServerHint) {
             context->AddTrailingMetadata("x-ydb-server-hints", CapabilityProbe->ServerHint);

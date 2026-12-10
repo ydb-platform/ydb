@@ -90,10 +90,12 @@ public:
     void CheckExcludeRegexps(grpc::ServerContext* context, const TSettings& settings) {
         const auto& metadata = context->client_metadata();
         const auto [begin, end] = metadata.equal_range("x-ydb-client-capabilities");
-        const bool hasDirectoryCapability = std::any_of(begin, end, [](const auto& header) {
-            return header.second == "directory-export";
-        });
-        CHECK_EXP(hasDirectoryCapability == ExpectDirectoryCapability, "Unexpected directory export capability");
+        for (const char* capability : {"directory-export", "directory-export-relative"}) {
+            const bool present = std::any_of(begin, end, [capability](const auto& header) {
+                return header.second == capability;
+            });
+            CHECK_EXP(present == (ExpectedDirectoryCapability == capability), "Unexpected capability: " << capability);
+        }
         CHECK_EXP(settings.exclude_regexps_size() == static_cast<int>(ExcludeRegexps.size()),
             "Exclude regexps size does not match. settings.exclude_regexps_size(): " << settings.exclude_regexps_size() << ". ExcludeRegexps.size(): " << ExcludeRegexps.size());
         for (int i = 0; i < settings.exclude_regexps_size() && i < static_cast<int>(ExcludeRegexps.size()); ++i) {
@@ -175,7 +177,7 @@ public:
         SymmetricKey.clear();
         IncludeIndexData = false;
         ExcludeRegexps.clear();
-        ExpectDirectoryCapability = false;
+        ExpectedDirectoryCapability.clear();
         LegacySelectedItem.Clear();
         ExpectedExportCalls = 1;
         ExportCalls = 0;
@@ -307,7 +309,7 @@ public:
     TString SymmetricKey;
     bool IncludeIndexData = false;
     std::vector<TString> ExcludeRegexps;
-    bool ExpectDirectoryCapability = false;
+    TString ExpectedDirectoryCapability;
     TMaybe<TString> LegacySelectedItem;
     int ExpectedExportCalls = 1;
     int ExportCalls = 0;
@@ -371,7 +373,7 @@ Y_UNIT_TEST_SUITE(ExportTest) {
             for (bool explicitItem : {false, true}) {
                 Service<TSchemeImpl>().CapabilityProbe = TSchemeImpl::TCapabilityProbe{"directory-export", "directory-export"};
                 auto& service = Service<TExportImpl>();
-                service.ExpectDirectoryCapability = true;
+                service.ExpectedDirectoryCapability = "directory-export";
                 service.ExpectItem(root, nfs || explicitItem ? "" : "dst")
                     .ExpectExcludeRegexp(".*").ExpectExcludeRegexp("skip");
                 auto args = ExportArgs({}, {}, nfs);
@@ -417,6 +419,28 @@ Y_UNIT_TEST_SUITE(ExportTest) {
             }
             args.insert(args.end(), {"--exclude", "skip"});
             RunCli(std::move(args));
+        }
+    }
+
+    Y_UNIT_TEST_F(RelativeDatabaseNegotiatesDirectoryExport, TExportFixture) {
+        for (const bool nfs : {false, true}) {
+            for (const bool explicitItem : {false, true}) {
+                auto& scheme = Service<TSchemeImpl>();
+                scheme.ExpectedDatabase = "tenant";
+                scheme.CapabilityProbe = TSchemeImpl::TCapabilityProbe{"directory-export-relative", "directory-export-relative"};
+                auto& service = Service<TExportImpl>();
+                service.ExpectedDirectoryCapability = "directory-export-relative";
+                service.ExpectBucket(TEST_BUCKET).ExpectS3Endpoint(TEST_S3_ENDPOINT)
+                    .ExpectS3AccessKey("test-key").ExpectS3SecretKey("test-access-key")
+                    .ExpectCommonSourcePrefix("app").ExpectCommonDstPrefix(nfs ? "/dst" : "dst")
+                    .ExpectItem(explicitItem ? "./archive" : ".", nfs || explicitItem ? "" : "dst")
+                    .ExpectExcludeRegexp(".*").ExpectExcludeRegexp("^never$");
+                auto args = ExportArgs({"--root-path", "app", "--exclude", "^never$"}, "tenant", nfs);
+                if (explicitItem) {
+                    args.insert(args.end(), {"--include", "./archive"});
+                }
+                RunCli(args);
+            }
         }
     }
 

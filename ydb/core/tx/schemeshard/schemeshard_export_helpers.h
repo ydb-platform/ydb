@@ -46,7 +46,7 @@ struct TDirectoryExportFiles {
     bool Encrypted;
     bool Permissions;
     bool Checksums;
-    bool CompletionMarker;
+    bool IsS3;
 };
 
 // Directories may share a prefix with their children, but their own files must

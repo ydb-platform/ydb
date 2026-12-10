@@ -38,27 +38,19 @@ void TExtensionWhoamiWorker::Bootstrap() {
 }
 
 void TExtensionWhoamiWorker::Handle(TEvPrivate::TEvGetProfileResponse::TPtr event) {
-<<<<<<< HEAD
     YDB_LOG_DEBUG("Whoami Extension Info: OK",
         {"logPrefix", GetLogPrefix()});
-=======
-    LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Whoami Extension Info: OK");
->>>>>>> main
     IamResponse = std::move(event);
     RequestContext.reset();
     ApplyIfReady();
 }
 
 void TExtensionWhoamiWorker::Handle(TEvPrivate::TEvErrorResponse::TPtr event) {
-<<<<<<< HEAD
     YDB_LOG_DEBUG("Whoami Extension Info",
         {"logPrefix", GetLogPrefix()},
         {"status", event->Get()->Status},
         {"message", event->Get()->Message},
         {"details", event->Get()->Details});
-=======
-    LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Whoami Extension Info " << event->Get()->Status << ": " << event->Get()->Message << ", " << event->Get()->Details);
->>>>>>> main
     IamError = std::move(event);
     RequestContext.reset();
     ApplyIfReady();
@@ -143,13 +135,9 @@ void TExtensionWhoamiWorker::ApplyExtension() {
         if (!error) {
             error = "Can not process request to protected resource";
         }
-<<<<<<< HEAD
         YDB_LOG_DEBUG("Incoming client error for protected",
             {"logPrefix", GetLogPrefix()},
             {"resource", error});
-=======
-        LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Incoming client error for protected resource: " << error);
->>>>>>> main
         SetExtendedError(errorJson, "Ydb", "ClientError", error);
     }
 

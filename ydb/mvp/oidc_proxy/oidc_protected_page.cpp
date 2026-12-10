@@ -38,13 +38,9 @@ void THandlerSessionServiceCheck::Bootstrap(const NActors::TActorContext& ctx) {
 
 void THandlerSessionServiceCheck::HandleProxy(NHttp::TEvHttpProxy::TEvHttpIncomingResponse::TPtr event) {
     if (event->Get()->Response != nullptr) {
-<<<<<<< HEAD
         YDB_LOG_DEBUG("Incoming response for protected",
             {"logPrefix", GetLogPrefix()},
             {"resource", event->Get()->Response->Status});
-=======
-        LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Incoming response for protected resource: " << event->Get()->Response->Status);
->>>>>>> main
         if (NeedSendSecureHttpRequest(event->Get()->Response)) {
             NHttp::THttpIncomingResponsePtr response = std::move(event->Get()->Response);
             return SendSecureHttpRequest(response);
@@ -57,13 +53,9 @@ void THandlerSessionServiceCheck::HandleProxy(NHttp::TEvHttpProxy::TEvHttpIncomi
 void THandlerSessionServiceCheck::HandleIncompleteProxy(NHttp::TEvHttpProxy::TEvHttpIncompleteIncomingResponse::TPtr event) {
     if (event->Get()->Response != nullptr) {
         NHttp::THttpIncomingResponsePtr response = std::move(event->Get()->Response);
-<<<<<<< HEAD
         YDB_LOG_DEBUG("Incoming incomplete response for protected",
             {"logPrefix", GetLogPrefix()},
             {"resource", response->Status});
-=======
-        LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Incoming incomplete response for protected resource: " << response->Status);
->>>>>>> main
 
         // Do not add X-Request-Id to streaming response headers for now.
         // This path forwards an incomplete upstream response without rebuilding headers.
@@ -73,37 +65,27 @@ void THandlerSessionServiceCheck::HandleIncompleteProxy(NHttp::TEvHttpProxy::TEv
         Send(Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(StreamResponse));
     } else {
         static constexpr size_t MAX_LOGGED_SIZE = 1024;
-<<<<<<< HEAD
         YDB_LOG_DEBUG("Can not process incomplete request to protected resource",
             {"logPrefix", GetLogPrefix()},
             {"requestObfuscatedData", event->Get()->Request->GetObfuscatedData().substr(0, MAX_LOGGED_SIZE)});
-=======
-        LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Can not process incomplete request to protected resource:\n" << event->Get()->Request->GetObfuscatedData().substr(0, MAX_LOGGED_SIZE));
->>>>>>> main
+
         ReplyAndPassAway(CreateResponseForNotExistingResponseFromProtectedResource(Request, "Failed to process streaming response", GetRequestId()));
     }
 }
 
 void THandlerSessionServiceCheck::HandleDataChunk(NHttp::TEvHttpProxy::TEvHttpIncomingDataChunk::TPtr event) {
     if (event->Get()->Error) {
-<<<<<<< HEAD
         YDB_LOG_DEBUG("Incoming data chunk for protected resource",
             {"logPrefix", GetLogPrefix()},
             {"error", event->Get()->Error});
-=======
-        LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Incoming data chunk for protected resource error: " << event->Get()->Error);
->>>>>>> main
         Send(Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingDataChunk(event->Get()->Error));
         return PassAway();
     }
 
-<<<<<<< HEAD
     YDB_LOG_DEBUG("Incoming data chunk for protected resource",
         {"logPrefix", GetLogPrefix()},
         {"chunkSizeBytes", event->Get()->Data.size()});
-=======
-    LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Incoming data chunk for protected resource: " << event->Get()->Data.size() << " bytes");
->>>>>>> main
+
     NHttp::THttpOutgoingDataChunkPtr dataChunk;
     if (event->Get()->IsEndOfData()) {
         dataChunk = StreamResponse->CreateIncompleteDataChunk();
@@ -120,12 +102,9 @@ void THandlerSessionServiceCheck::HandleDataChunk(NHttp::TEvHttpProxy::TEvHttpIn
 }
 
 void THandlerSessionServiceCheck::HandleCancelled() {
-<<<<<<< HEAD
     YDB_LOG_DEBUG("Connection closed",
         {"logPrefix", GetLogPrefix()});
-=======
-    LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Connection closed");
->>>>>>> main
+
     if (StreamConnection) {
         Send(StreamConnection, new NActors::TEvents::TEvPoisonPill());
     }
@@ -156,12 +135,8 @@ TDuration THandlerSessionServiceCheck::GetRequestTimeout() const {
 }
 
 void THandlerSessionServiceCheck::ForwardUserRequest(TStringBuf authHeader, bool secure) {
-<<<<<<< HEAD
     YDB_LOG_DEBUG("Forward user request bypass OIDC",
         {"logPrefix", GetLogPrefix()});
-=======
-    LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Forward user request bypass OIDC");
->>>>>>> main
 
     auto timeout = GetRequestTimeout();
     ExtensionManager = MakeHolder<TExtensionManager>(Sender, Settings, ProtectedPage, TString(authHeader));
@@ -186,12 +161,9 @@ void THandlerSessionServiceCheck::ForwardUserRequest(TStringBuf authHeader, bool
 
 void THandlerSessionServiceCheck::SendSecureHttpRequest(const NHttp::THttpIncomingResponsePtr& response) {
     NHttp::THttpOutgoingRequestPtr request = response->GetRequest();
-<<<<<<< HEAD
     YDB_LOG_DEBUG("Try to send request to HTTPS port",
         {"logPrefix", GetLogPrefix()});
-=======
-    LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Try to send request to HTTPS port");
->>>>>>> main
+
     NHttp::THeadersBuilder headers {request->Headers};
     ForwardUserRequest(headers.Get(AUTHORIZATION_HEADER), true);
 }

@@ -33,6 +33,16 @@ View command help:
 
 - If you are disabling the current `PRIMARY`, you must specify `--new-primary` and choose a pile in the `SYNCHRONIZED` state.
 
+### Check ordinary storage after a rejoin {#ordinary-storage}
+
+For ordinary `mirror-3-dc` groups that span multiple piles, wait for VDisk replication to finish before taking another pile out of service. The rejoined pile can reach `SYNCHRONIZED` while its ordinary VDisks are still replicating. Taking another pile out during this interval can reduce the number of available copies of writes acknowledged during the previous outage.
+
+Use the cluster root database to check [`.sys/ds_groups`](../../../../devops/observability/system-views.md#ds_groups) and [`.sys/ds_vslots`](../../../../devops/observability/system-views.md#ds_vslots):
+
+1. Identify the affected ordinary `mirror-3-dc` groups in `.sys/ds_groups` using the IDs of the ordinary storage pools. Match `GroupId` and `Generation` to `GroupId` and `GroupGeneration` in `.sys/ds_vslots`.
+2. Map `NodeId` to piles using the cluster topology. Verify that every expected VDisk for these groups in the piles that will stay online reports `Status = "READY"` and `Replicated = true`. A VDisk can report `READY` while checking phantom blobs, so also check `Replicated`.
+3. Defer the takedown if any expected VDisk is missing, has stale or unavailable status, or is still replicating.
+
 ## Examples {#examples}
 
 Take `SYNCHRONIZED` pile `pile-b` out of the cluster:

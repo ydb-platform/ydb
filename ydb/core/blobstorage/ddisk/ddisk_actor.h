@@ -1490,6 +1490,7 @@ namespace NKikimr::NDDisk {
         bool PersistentBufferReady = false;
 
         absl::flat_hash_map<ui64, std::vector<ui64>> PersistentBufferDataSectorChecksums;
+        absl::flat_hash_map<TPersistentBufferRecordId, std::vector<TPersistentBuffer::TRecord>> PersistentBufferRestoreAlternatives;
         absl::flat_hash_set<ui32> PersistentBufferAllocatedChunks;
         absl::flat_hash_set<ui32> PersistentBufferRestoringChunks;
 

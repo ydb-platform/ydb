@@ -1393,10 +1393,12 @@ bool NeedsLegacyUpsertDefaultLookup(const TKikimrTableMetadata& table, const TCo
     // or index writes, one writable expression default lets the shard handle all insert-only columns locally.
     return table.Kind != EKikimrTableKind::Datashard || hasReturning
         || std::ranges::any_of(table.Indexes, &TIndexDescription::ItUsedForWrite)
-        || std::none_of(insertOnlyColumns.begin(), insertOnlyColumns.end(), [&](const TCoAtom& name) {
-            const auto& column = table.Columns.at(name.Value());
-            return column.IsDefaultFromExpression() && column.DefaultExpression->Writable;
-        });
+        // This branch does not support writable expression defaults, so none_of is always true.
+        // || std::none_of(insertOnlyColumns.begin(), insertOnlyColumns.end(), [&](const TCoAtom& name) {
+        //     const auto& column = table.Columns.at(name.Value());
+        //     return column.IsDefaultFromExpression() && column.DefaultExpression->Writable;
+        // });
+        || true;
 }
 
 TYdbOperation GetTableOp(const TKiWriteTable& write) {

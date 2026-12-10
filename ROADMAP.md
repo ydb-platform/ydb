@@ -112,8 +112,8 @@ We use the following symbols as abbreviations:
 1. ✅ ㉕ **In-memory tables**
 1. ✅ ㉖ **Transactional Locks Invalidated (TLI) resolution project** (reduce TLI errors for users, extended diagnostics)
 1. ✅ ㉖ **Full-text search** in row tables (segmented index with compaction, range/PREFIX filtering, stop-words & synonyms, improved tokenizers)
-    * ✅ **Prefixed indexes** in hybrid search and **named expressions** in `FullTextScore` (from 26.4)
-1. ✅ ㉖ **JSON GIN index** for row tables (from 26.4)
+    * ✅ **Prefixed indexes** in hybrid search and **named expressions** in `FullTextScore`
+1. ✅ ㉖ **JSON GIN index** for row tables
 1. ㉖ **HNSW vector index**
 1. ㉗ **AI functions in YDB**: `ONNX` UDF, built-in embeddings
 1. ㉖ **SST-level backup restore** (faster restore)

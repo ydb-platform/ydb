@@ -40,6 +40,7 @@ ENDIF()
 PEERDIR(
     ydb/apps/version
     ydb/apps/ydbd/export
+    ydb/core/driver_lib/federated_query/grpc
     ydb/core/driver_lib/run
     ydb/core/protos
     ydb/core/security

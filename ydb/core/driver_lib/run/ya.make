@@ -59,6 +59,8 @@ PEERDIR(
     ydb/core/counters_info
     ydb/core/driver_lib/cli_config_base
     ydb/core/driver_lib/cli_utils
+    ydb/core/driver_lib/federated_query
+    ydb/core/driver_lib/federated_query/grpc
     ydb/core/driver_lib/version
     ydb/core/formats
     ydb/core/fq/libs/init
@@ -186,7 +188,6 @@ PEERDIR(
     ydb/services/discovery
     ydb/services/distributed_storage
     ydb/services/dynamic_config
-    ydb/services/fq
     ydb/services/kesus
     ydb/services/keyvalue
     ydb/services/local_discovery

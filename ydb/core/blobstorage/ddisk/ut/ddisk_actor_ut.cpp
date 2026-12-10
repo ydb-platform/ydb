@@ -12261,20 +12261,17 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
     TDiskHandle CreateDDiskWithRestoredChunkData(TTestContext& ctx, ui32 pdiskId, ui32 slotId,
             const std::vector<ui32>& preExistingChunkIds, ui64 persistentBufferUniqueId,
             const std::unordered_map<ui32, TString>& chunkData,
-            const std::function<void(const TDiskHandle&)>& beforeRestore = {}) {
+            const std::function<void(const TDiskHandle&)>& beforeLastReadReply = {}) {
         const auto disk = BootstrapDDiskToPendingRestore(ctx, pdiskId, slotId,
             preExistingChunkIds, persistentBufferUniqueId);
-        if (beforeRestore) {
-            beforeRestore(disk);
-        }
-        // ── Step 3: TEvChunkReadRaw × preExistingChunkIds.size() ─────────────────
-        // The PB actor issues a read for each pre-existing chunk to restore its contents.
-        // Since the PB chunks already exist (from StartingPoints), no TEvChunkReserve is
-        // sent — the PB actor goes directly to the restore path.
-        // We return the stale data; checksum verification will fail (different UniqueId)
-        // and the records will be silently discarded.
+        // The saved chunk map lets the PB actor start restoring without reserving chunks.
         for (ui32 i = 0; i < preExistingChunkIds.size(); ++i) {
             auto readRaw = ctx.WaitPDiskRequest<NPDisk::TEvChunkReadRaw>(disk);
+            if (beforeLastReadReply && i + 1 == preExistingChunkIds.size()) {
+                // Client waits can consume PDisk events. Hold the final read reply only
+                // after every restore read request has been collected by this loop.
+                beforeLastReadReply(disk);
+            }
             const ui32 chunkIdx = readRaw->Get()->ChunkIdx;
             auto it = chunkData.find(chunkIdx);
             TString data;

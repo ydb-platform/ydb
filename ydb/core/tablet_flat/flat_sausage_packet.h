@@ -15,19 +15,11 @@ namespace NPageCollection {
         TPageCollection() = delete;
 
         TPageCollection(TLargeGlobId largeGlobId, TSharedData raw)
-            : TPageCollection(largeGlobId, TMeta(std::move(raw), largeGlobId.Group))
-        {}
-
-        TPageCollection(TLargeGlobId largeGlobId, TMeta&& meta)
             : LargeGlobId(largeGlobId)
-            , Meta(std::move(meta))
+            , Meta(std::move(raw), LargeGlobId.Group)
             , SkippedInMeta(Meta.SkippedPages())
         {
-            if (!Meta.Raw
-                || LargeGlobId.Bytes != Meta.Raw.size()
-                || LargeGlobId.Group == TLargeGlobId::InvalidGroup
-                || Meta.Group != LargeGlobId.Group)
-            {
+            if (!Meta.Raw || LargeGlobId.Bytes != Meta.Raw.size() || LargeGlobId.Group == TLargeGlobId::InvalidGroup) {
                 Y_TABLET_ERROR("Invalid TLargeGlobId of page collection meta blob");
             }
         }
@@ -128,17 +120,20 @@ namespace NPageCollection {
         mutable std::atomic<bool> SkipBTreeIndexV1Shadow_ = false;
     };
 
-    class TPageIndexCollection : public TPageCollection {
+    /// Page-index TPageOffset to satisfy forward cache
+    class TOuterPageCollection : public TPageCollection {
     public:
-        using TPageCollection::TPageCollection;
-
-        EPageAddressing GetPageAddressing() const noexcept override {
-            return EPageAddressing::PageIndex;
-        }
+        TOuterPageCollection(TLargeGlobId largeGlobId, TSharedData raw)
+            : TPageCollection(std::move(largeGlobId), std::move(raw))
+        {}
 
         NTable::NPage::TPageLocation GetLocation(ui32 pageId) const override
         {
-            return Meta.GetPageIndexLocation(pageId);
+            auto info = Meta.Page(pageId);
+            return NTable::NPage::TPageLocation::FromPageIndex(
+                pageId, info.Size,
+                static_cast<NTable::NPage::EPage>(info.Type),
+                Meta.GetPageChecksum(pageId));
         }
     };
 }

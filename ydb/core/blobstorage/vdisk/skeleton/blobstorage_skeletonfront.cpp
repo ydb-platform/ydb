@@ -1993,6 +1993,15 @@ namespace NKikimr {
 
         void Handle(TEvVGenerationChange::TPtr &ev, const TActorContext &ctx) {
             auto *msg = ev->Get();
+            // Donors keep their identity while the controller updates their size.
+            if (Config->BaseInfo.DonorMode && msg->NewVDiskId == SelfVDiskId &&
+                    msg->NewInfo->GroupGeneration == GInfo->GroupGeneration) {
+                GInfo = msg->NewInfo;
+                if (SkeletonId) {
+                    ctx.Send(ev->Forward(SkeletonId));
+                }
+                return;
+            }
             ChangeGeneration(msg->NewVDiskId, msg->NewInfo, ctx);
         }
 

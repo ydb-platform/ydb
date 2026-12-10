@@ -10,15 +10,77 @@
 #include <library/cpp/iterator/cartesian_product.h>
 
 #include <util/generic/overloaded.h>
+#include <util/string/subst.h>
 
 using namespace NSQLTranslationV1;
+
+namespace {
+
+const THashSet<TString> IdentifierForbiddenTokens = {
+    "AUTOMAP", "CALLABLE", "DICT", "ENUM", "FALSE", "FLOW", "LIST", "OPTIONAL",
+    "REPEATABLE", "RESOURCE", "SET", "STRUCT", "TAGGED", "TRUE", "TUPLE", "VARIANT"};
+
+const THashSet<TString> SchemaForbiddenTokens = {
+    "ANY", "AUTOMAP", "CALLABLE", "COLUMN", "DICT", "ENUM", "ERASE", "FALSE", "FLOW", "LIST", "OPTIONAL",
+    "REPEATABLE", "RESOURCE", "SET", "STREAM", "STRUCT", "TAGGED", "TRUE", "TUPLE", "VARIANT"};
+
+// Freeze existing restrictions of identifier/an_id_pure. Deriving this set from GetKeywords()
+// would silently permit new keywords to break previously valid names (YQL-21887).
+const THashSet<TString> PureIdentifierForbiddenTokens = {
+    "ABORT", "ACTION", "ADD", "AFTER", "ALL", "ALTER", "ALWAYS", "ANALYZE", "AND", "ANSI", "ANY", "ARRAY", "AS",
+    "ASC", "ASSUME", "ASYMMETRIC", "ASYNC", "AT", "ATTACH", "ATTRIBUTES", "AUTOINCREMENT", "AUTOMAP", "BACKUP",
+    "BATCH", "BEFORE", "BEGIN", "BERNOULLI", "BETWEEN", "BITCAST", "BY", "CALLABLE", "CASCADE", "CASE", "CAST",
+    "CHANGEFEED", "CHECK", "CHECKSUM", "CLASSIFIER", "COLLATE", "COLLECTION", "COLUMN", "COLUMNS", "COMBINE",
+    "COMMIT", "COMPACT", "COMPRESSION", "CONDITIONAL", "CONFLICT", "CONNECT", "CONSTRAINT", "CONSUMER", "COVER",
+    "CREATE", "CROSS", "CUBE", "CURRENT", "CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP", "DATA", "DATABASE",
+    "DECIMAL", "DECLARE", "DEFAULT", "DEFERRABLE", "DEFERRED", "DEFINE", "DELETE", "DESC", "DESCRIBE", "DETACH",
+    "DICT", "DIRECTORY", "DISABLE", "DISCARD", "DISTINCT", "DO", "DROP", "DYNAMICLINEAR", "EACH", "ELSE", "EMPTY",
+    "EMPTY_ACTION", "ENCODING", "ENCRYPTED", "END", "ENUM", "ERASE", "ERROR", "ESCAPE", "EVALUATE", "EXCEPT",
+    "EXCLUDE", "EXCLUSION", "EXCLUSIVE", "EXISTS", "EXPLAIN", "EXPORT", "EXTERNAL", "FAIL", "FALSE", "FAMILY",
+    "FILTER", "FIRST", "FLATTEN", "FLOW", "FOLLOWING", "FOR", "FORCE", "FOREIGN", "FROM", "FULL", "FUNCTION",
+    "GENERATED", "GLOB", "GLOBAL", "GRANT", "GROUP", "GROUPING", "GROUPS", "HASH", "HAVING", "HOP", "IF", "IGNORE",
+    "ILIKE", "IMMEDIATE", "IMPORT", "IN", "INCREMENT", "INCREMENTAL", "INDEX", "INDEXED", "INHERITS", "INITIAL",
+    "INITIALLY", "INNER", "INSERT", "INSTEAD", "INTERSECT", "INTO", "IS", "ISNULL", "JOIN", "JSON_EXISTS",
+    "JSON_QUERY", "JSON_VALUE", "KEY", "KILL", "LAST", "LEFT", "LEGACY", "LIKE", "LIMIT", "LINEAR", "LIST",
+    "LOCAL", "LOGIN", "MANAGE", "MATCH", "MATCHES", "MATCH_RECOGNIZE", "MATERIALIZE", "MEASURES", "MICROSECONDS",
+    "MILLISECONDS", "MODIFY", "NANOSECONDS", "NATURAL", "NEXT", "NO", "NOLOGIN", "NOT", "NOTNULL", "NULL", "NULLS",
+    "OBJECT", "OF", "OFFSET", "OMIT", "ON", "ONE", "ONLY", "OPTION", "OPTIONAL", "OR", "ORDER", "OTHERS", "OUTER",
+    "OVER", "OWNER", "PARALLEL", "PARTITION", "PASSING", "PASSWORD", "PAST", "PATTERN", "PER", "PERMUTE", "PLAN",
+    "POOL", "PRAGMA", "PRECEDING", "PRESORT", "PRIMARY", "PRIVILEGES", "PROCESS", "QUERY", "QUEUE", "RAISE",
+    "RANGE", "REBUILD", "RECURSIVE", "REDUCE", "REFERENCES", "REGEXP", "REINDEX", "RELEASE", "REMOVE", "RENAME",
+    "REPEATABLE", "REPLACE", "REPLICATION", "RESET", "RESOURCE", "RESPECT", "RESTART", "RESTORE", "RESTRICT",
+    "RESULT", "RETURN", "RETURNING", "REVERT", "REVOKE", "RIGHT", "RLIKE", "ROLLBACK", "ROLLUP", "ROW", "ROWS",
+    "SAMPLE", "SAVEPOINT", "SCHEMA", "SECONDS", "SECRET", "SEEK", "SELECT", "SEMI", "SEQUENCE", "SESSION", "SET",
+    "SETS", "SHOW", "SKIP", "SOURCE", "START", "STATISTICS", "STORED", "STREAM", "STREAMING", "STRUCT", "SUBQUERY",
+    "SUBSET", "SYMBOLS", "SYMLINK", "SYMMETRIC", "SYNC", "SYSTEM", "TABLE", "TABLES", "TABLESAMPLE", "TABLESTORE",
+    "TAGGED", "TEMP", "TEMPORARY", "THEN", "TIES", "TO", "TOPIC", "TRANSACTION", "TRANSFER", "TRIGGER", "TRUE",
+    "TRUNCATE", "TUPLE", "TYPE", "UNBOUNDED", "UNCONDITIONAL", "UNION", "UNIQUE", "UNKNOWN", "UNMATCHED", "UPDATE",
+    "UPSERT", "USE", "USER", "USING", "VACUUM", "VALUES", "VARIANT", "VIEW", "VIRTUAL", "WATERMARK", "WHEN",
+    "WHERE", "WINDOW", "WITH", "WITHOUT", "WRAPPER", "XOR"};
+
+bool TranslatesSql(const TString& query) {
+    return SqlToYql(query).IsOk();
+}
+
+bool ParsesSql(const TString& query) {
+    const TParsers parsers = {.Antlr4 = MakeAntlr4ParserFactory()};
+    NYql::TIssues issues;
+    google::protobuf::Arena arena;
+    return SqlAST(parsers, query, "", issues, /*maxErrors=*/10, /*ansiLexer=*/false, &arena) && issues.Empty();
+}
+
+} // namespace
 
 Y_UNIT_TEST_SUITE(SqlParsingOnly) {
 
 /// This function is used in BACKWARD COMPATIBILITY tests below that LIMIT the sets of token that CAN NOT be used
 /// as identifiers in different contexts in a SQL request
 ///\return list of tokens that failed this check
-TVector<TString> ValidateTokens(const THashSet<TString>& forbidden, const std::function<TString(const TString&)>& makeRequest) {
+TVector<TString> ValidateTokens(
+    const THashSet<TString>& forbidden,
+    const std::function<TString(const TString&)>& makeRequest,
+    const std::function<bool(const TString&)>& accepts = TranslatesSql)
+{
     THashMap<TString, bool> allTokens;
     for (const auto& t : NSQLFormat::GetKeywords()) {
         allTokens[t] = !forbidden.contains((t));
@@ -28,7 +90,7 @@ TVector<TString> ValidateTokens(const THashSet<TString>& forbidden, const std::f
     }
     TVector<TString> failed;
     for (const auto& [token, allowed] : allTokens) {
-        if (SqlToYql(makeRequest(token)).IsOk() != allowed) {
+        if (accepts(makeRequest(token)) != allowed) {
             failed.push_back(token);
         }
     }
@@ -151,6 +213,161 @@ Y_UNIT_TEST(TokensAsIdExprIn) { // id_expr_in
                                      return req;
                                  });
     UNIT_ASSERT_VALUES_EQUAL(failed, TVector<TString>{});
+}
+
+void ValidateIdentifierTokens(const TString& queryTemplate, const THashSet<TString>& forbidden = IdentifierForbiddenTokens) {
+    auto makeRequest = [&](const TString& token) {
+        TString query = queryTemplate;
+        SubstGlobal(query, "{name}", token);
+        return query;
+    };
+    const auto failed = ValidateTokens(forbidden, makeRequest, ParsesSql);
+    UNIT_ASSERT_VALUES_EQUAL_C(failed, TVector<TString>{}, queryTemplate);
+    const auto quotedFailed = ValidateTokens({}, [&](const TString& token) {
+        return makeRequest(TStringBuilder() << '`' << token << '`');
+    }, ParsesSql);
+    UNIT_ASSERT_VALUES_EQUAL_C(quotedFailed, TVector<TString>{}, queryTemplate);
+}
+
+Y_UNIT_TEST(TokensAsTopicName) {
+    ValidateIdentifierTokens("CREATE TOPIC {name};");
+    ValidateIdentifierTokens("CREATE TOPIC plato.{name} (CONSUMER c);");
+    ValidateIdentifierTokens("ALTER TOPIC {name} ADD CONSUMER c;");
+    ValidateIdentifierTokens("ALTER TOPIC plato.{name} DROP CONSUMER c;");
+    ValidateIdentifierTokens("DROP TOPIC {name};");
+    ValidateIdentifierTokens("DROP TOPIC plato.{name};");
+}
+
+Y_UNIT_TEST(TokensAsTopicConsumerDeclaration) {
+    ValidateIdentifierTokens("CREATE TOPIC t (CONSUMER {name});");
+    ValidateIdentifierTokens("CREATE TOPIC t (CONSUMER c, CONSUMER {name});");
+    ValidateIdentifierTokens("CREATE TOPIC t (CONSUMER {name} WITH (important = TRUE));");
+    ValidateIdentifierTokens("ALTER TOPIC t ADD CONSUMER {name};");
+    ValidateIdentifierTokens("ALTER TOPIC t ADD CONSUMER c, ADD CONSUMER {name};");
+}
+
+Y_UNIT_TEST(TokensAsTopicDropConsumer) {
+    ValidateIdentifierTokens("ALTER TOPIC t DROP CONSUMER {name};", PureIdentifierForbiddenTokens);
+    ValidateIdentifierTokens("ALTER TOPIC t DROP CONSUMER c, DROP CONSUMER {name};", PureIdentifierForbiddenTokens);
+}
+
+Y_UNIT_TEST(TokensAsTopicAlterConsumer) {
+    ValidateIdentifierTokens("ALTER TOPIC t ALTER CONSUMER {name} SET (important = TRUE);", PureIdentifierForbiddenTokens);
+    ValidateIdentifierTokens("ALTER TOPIC t ALTER CONSUMER {name} RESET (read_from);", PureIdentifierForbiddenTokens);
+}
+
+Y_UNIT_TEST(TokensAsTopicSetting) {
+    ValidateIdentifierTokens("CREATE TOPIC t WITH ({name} = 1);");
+    ValidateIdentifierTokens("CREATE TOPIC t WITH (retention_period = 1, {name} = 2);");
+    ValidateIdentifierTokens("ALTER TOPIC t SET ({name} = 1);");
+    ValidateIdentifierTokens("ALTER TOPIC t SET (retention_period = 1, {name} = 2);");
+}
+
+Y_UNIT_TEST(TokensAsTopicResetFirstSetting) {
+    ValidateIdentifierTokens("ALTER TOPIC t RESET ({name});");
+    ValidateIdentifierTokens("ALTER TOPIC t RESET ({name}, retention_period);");
+}
+
+Y_UNIT_TEST(TokensAsTopicResetLaterSetting) {
+    ValidateIdentifierTokens("ALTER TOPIC t RESET (retention_period, {name});", PureIdentifierForbiddenTokens);
+    ValidateIdentifierTokens("ALTER TOPIC t RESET (retention_period, {name}, retention_storage_mb);", PureIdentifierForbiddenTokens);
+}
+
+Y_UNIT_TEST(TokensAsTopicConsumerSetting) {
+    ValidateIdentifierTokens("CREATE TOPIC t (CONSUMER c WITH ({name} = 1));");
+    ValidateIdentifierTokens("CREATE TOPIC t (CONSUMER c WITH (read_from = 1, {name} = 2));");
+    ValidateIdentifierTokens("ALTER TOPIC t ADD CONSUMER c WITH ({name} = 1);");
+    ValidateIdentifierTokens("ALTER TOPIC t ADD CONSUMER c WITH (read_from = 1, {name} = 2);");
+    ValidateIdentifierTokens("ALTER TOPIC t ALTER CONSUMER c SET ({name} = 1);");
+    ValidateIdentifierTokens("ALTER TOPIC t ALTER CONSUMER c SET (read_from = 1, {name} = 2);");
+}
+
+Y_UNIT_TEST(TokensAsTopicConsumerResetSetting) {
+    ValidateIdentifierTokens("ALTER TOPIC t ALTER CONSUMER c RESET ({name});");
+    ValidateIdentifierTokens("ALTER TOPIC t ALTER CONSUMER c RESET ({name}, read_from);");
+    ValidateIdentifierTokens("ALTER TOPIC t ALTER CONSUMER c RESET (read_from, {name});");
+    ValidateIdentifierTokens("ALTER TOPIC t ALTER CONSUMER c RESET (read_from, {name}, important);");
+}
+
+Y_UNIT_TEST(TokensAsAlterTableStoreName) {
+    ValidateIdentifierTokens("ALTER TABLESTORE {name} ADD COLUMN c Uint64;", {"AUTOMAP", "FALSE", "REPEATABLE", "TRUE"});
+    ValidateIdentifierTokens("ALTER TABLESTORE plato.{name} DROP COLUMN c;", {"AUTOMAP", "FALSE", "REPEATABLE", "TRUE"});
+}
+
+Y_UNIT_TEST(TokensAsTableStoreAddedColumn) {
+    ValidateIdentifierTokens("ALTER TABLESTORE ts ADD COLUMN {name} Uint64;", SchemaForbiddenTokens);
+    ValidateIdentifierTokens("ALTER TABLESTORE ts ADD {name} Uint64;", SchemaForbiddenTokens);
+    ValidateIdentifierTokens("ALTER TABLESTORE ts ADD COLUMN c Uint64, ADD COLUMN {name} Uint64;", SchemaForbiddenTokens);
+}
+
+Y_UNIT_TEST(TokensAsTableStoreDroppedColumn) {
+    ValidateIdentifierTokens("ALTER TABLESTORE ts DROP COLUMN {name};");
+    ValidateIdentifierTokens("ALTER TABLESTORE ts DROP {name};");
+    ValidateIdentifierTokens("ALTER TABLESTORE ts DROP COLUMN c, DROP COLUMN {name};");
+}
+
+Y_UNIT_TEST(TokensAsTableStoreColumnFamily) {
+    ValidateIdentifierTokens("ALTER TABLESTORE ts ADD COLUMN c Uint64 FAMILY {name};");
+    ValidateIdentifierTokens("ALTER TABLESTORE ts ADD COLUMN c Uint64 (FAMILY {name}, NOT NULL);");
+}
+
+Y_UNIT_TEST(TokensAsTableStoreCompressionSetting) {
+    ValidateIdentifierTokens("ALTER TABLESTORE ts ADD COLUMN c Uint64 COMPRESSION ({name} = 1);");
+    ValidateIdentifierTokens("ALTER TABLESTORE ts ADD COLUMN c Uint64 COMPRESSION (level = 1, {name} = 2);");
+}
+
+Y_UNIT_TEST(TokensAsTableStoreCompressionValue) {
+    ValidateIdentifierTokens("ALTER TABLESTORE ts ADD COLUMN c Uint64 COMPRESSION (codec = {name});");
+}
+
+Y_UNIT_TEST(TokensAsTableStoreEncodingName) {
+    ValidateIdentifierTokens("ALTER TABLESTORE ts ADD COLUMN c Uint64 ENCODING ({name});", {"AUTOMAP", "FALSE", "REPEATABLE", "TRUE"});
+    ValidateIdentifierTokens("ALTER TABLESTORE ts ADD COLUMN c Uint64 ENCODING (plain, {name}(level = 1));", {"AUTOMAP", "FALSE", "REPEATABLE", "TRUE"});
+}
+
+Y_UNIT_TEST(TokensAsTableStoreEncodingSetting) {
+    ValidateIdentifierTokens("ALTER TABLESTORE ts ADD COLUMN c Uint64 ENCODING (plain({name} = 1));");
+    ValidateIdentifierTokens("ALTER TABLESTORE ts ADD COLUMN c Uint64 ENCODING (plain(level = 1, {name} = 2));");
+}
+
+Y_UNIT_TEST(TokensAsTableStoreEncodingValue) {
+    ValidateIdentifierTokens("ALTER TABLESTORE ts ADD COLUMN c Uint64 ENCODING (plain(codec = {name}));");
+}
+
+Y_UNIT_TEST(TokensAsRowPatternVariable) {
+    ValidateIdentifierTokens("SELECT * FROM plato.Input MATCH_RECOGNIZE (PATTERN ({name}) DEFINE a AS TRUE);", PureIdentifierForbiddenTokens);
+    ValidateIdentifierTokens("SELECT * FROM plato.Input MATCH_RECOGNIZE (PATTERN (a {name}+) DEFINE a AS TRUE);", PureIdentifierForbiddenTokens);
+    ValidateIdentifierTokens("SELECT * FROM plato.Input MATCH_RECOGNIZE (PATTERN (a | {name}) DEFINE a AS TRUE);", PureIdentifierForbiddenTokens);
+    ValidateIdentifierTokens("SELECT * FROM plato.Input MATCH_RECOGNIZE (PATTERN (PERMUTE(a, {name})) DEFINE a AS TRUE);", PureIdentifierForbiddenTokens);
+}
+
+Y_UNIT_TEST(TokensAsRowPatternDefinition) {
+    ValidateIdentifierTokens("SELECT * FROM plato.Input MATCH_RECOGNIZE (PATTERN (a) DEFINE {name} AS TRUE);", PureIdentifierForbiddenTokens);
+    ValidateIdentifierTokens("SELECT * FROM plato.Input MATCH_RECOGNIZE (PATTERN (a) DEFINE a AS TRUE, {name} AS TRUE);", PureIdentifierForbiddenTokens);
+}
+
+Y_UNIT_TEST(TokensAsRowPatternSubsetVariable) {
+    ValidateIdentifierTokens("SELECT * FROM plato.Input MATCH_RECOGNIZE (PATTERN (a) SUBSET {name} = (a) DEFINE a AS TRUE);", PureIdentifierForbiddenTokens);
+    ValidateIdentifierTokens("SELECT * FROM plato.Input MATCH_RECOGNIZE (PATTERN (a) SUBSET b = (a), {name} = (a) DEFINE a AS TRUE);", PureIdentifierForbiddenTokens);
+}
+
+Y_UNIT_TEST(TokensAsRowPatternSubsetMember) {
+    ValidateIdentifierTokens("SELECT * FROM plato.Input MATCH_RECOGNIZE (PATTERN (a) SUBSET b = ({name}) DEFINE a AS TRUE);", PureIdentifierForbiddenTokens);
+    ValidateIdentifierTokens("SELECT * FROM plato.Input MATCH_RECOGNIZE (PATTERN (a) SUBSET b = (a, {name}) DEFINE a AS TRUE);", PureIdentifierForbiddenTokens);
+}
+
+Y_UNIT_TEST(TokensAsRowPatternSkipTarget) {
+    ValidateIdentifierTokens("SELECT * FROM plato.Input MATCH_RECOGNIZE (AFTER MATCH SKIP TO {name} PATTERN (a) DEFINE a AS TRUE);", PureIdentifierForbiddenTokens);
+    ValidateIdentifierTokens("SELECT * FROM plato.Input MATCH_RECOGNIZE (AFTER MATCH SKIP TO FIRST {name} PATTERN (a) DEFINE a AS TRUE);", PureIdentifierForbiddenTokens);
+    ValidateIdentifierTokens("SELECT * FROM plato.Input MATCH_RECOGNIZE (AFTER MATCH SKIP TO LAST {name} PATTERN (a) DEFINE a AS TRUE);", PureIdentifierForbiddenTokens);
+}
+
+Y_UNIT_TEST(TokensAsTableStoreColumnTypeName) {
+    auto forbidden = PureIdentifierForbiddenTokens;
+    forbidden.erase("NULL"); // NULL has a dedicated type production.
+    ValidateIdentifierTokens("ALTER TABLESTORE ts ADD COLUMN c {name};", forbidden);
+    ValidateIdentifierTokens("ALTER TABLESTORE ts ADD COLUMN c {name}??;", forbidden);
+    ValidateIdentifierTokens("ALTER TABLESTORE ts ADD c {name} NOT NULL;", forbidden);
 }
 
 Y_UNIT_TEST(TableHints) {

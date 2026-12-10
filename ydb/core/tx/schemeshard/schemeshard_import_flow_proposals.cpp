@@ -18,6 +18,8 @@
 #include <ydb/core/ydb_convert/topic_description.h>
 #include <ydb/core/ydb_convert/ydb_convert.h>
 
+#include <util/generic/algorithm.h>
+
 #include <google/protobuf/util/time_util.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::IMPORT
@@ -609,25 +611,24 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateChangefeedPropose(
         cdcStream.SetRetentionPeriodSeconds(topic.retention_period().seconds());
     }
 
-    auto tableDesc = GetTableDescription(ss, dstPath->PathId);
-    Y_ABORT_UNLESS(!tableDesc.GetKeyColumnIds().empty());
-    const auto& keyId = tableDesc.GetKeyColumnIds()[0];
-    bool isPartitioningAvailable = false;
-
-    // Explicit specification of the number of partitions when creating CDC
-    // is possible only if the first component of the primary key
-    // of the source table is Uint32 or Uint64
-    for (const auto& column : tableDesc.GetColumns()) {
-        if (column.GetId() == keyId) {
-            isPartitioningAvailable = column.GetType() == "Uint32" || column.GetType() == "Uint64";
-            break;
-        }
-    }
-
     if (topic.has_partitioning_settings()) {
-        if (isPartitioningAvailable) {
-            i64 minActivePartitions =
-                topic.partitioning_settings().min_active_partitions();
+        const auto tableDesc = GetTableDescription(ss, dstPath->PathId);
+        Y_ABORT_UNLESS(!tableDesc.GetKeyColumnIds().empty());
+        const auto keyId = tableDesc.GetKeyColumnIds()[0];
+        const auto firstKeyColumn = FindIf(tableDesc.GetColumns(),
+            [keyId](const auto& column) { return column.GetId() == keyId; });
+        Y_ABORT_UNLESS(firstKeyColumn != tableDesc.GetColumns().end());
+
+        const auto& settings = topic.partitioning_settings();
+        const auto& keyType = firstKeyColumn->GetType();
+        const bool hasUniformPartitioning = keyType == "Uint32" || keyType == "Uint64";
+        const bool restoreStaticUtf8Topic = keyType == "Utf8"
+            && cdcStreamDescription.GetFormat() != NKikimrSchemeOp::ECdcStreamFormatProto
+            && settings.auto_partitioning_settings().strategy() == Ydb::Topic::AUTO_PARTITIONING_STRATEGY_DISABLED
+            && settings.min_active_partitions() != 0;
+
+        if (hasUniformPartitioning || restoreStaticUtf8Topic) {
+            i64 minActivePartitions = settings.min_active_partitions();
             if (minActivePartitions < 0) {
                 error = "minActivePartitions must be >= 0";
                 return nullptr;
@@ -642,12 +643,11 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateChangefeedPropose(
             cdcStream.SetTopicPartitions(minActivePartitions);
         }
 
-        if (topic.partitioning_settings().has_auto_partitioning_settings()) {
-            auto& partitioningSettings = topic.partitioning_settings().auto_partitioning_settings();
+        if (settings.has_auto_partitioning_settings()) {
+            const auto& partitioningSettings = settings.auto_partitioning_settings();
             cdcStream.SetTopicAutoPartitioning(partitioningSettings.strategy() != ::Ydb::Topic::AutoPartitioningStrategy::AUTO_PARTITIONING_STRATEGY_DISABLED);
 
-            i64 maxActivePartitions =
-                topic.partitioning_settings().max_active_partitions();
+            i64 maxActivePartitions = settings.max_active_partitions();
             if (maxActivePartitions < 0) {
                 error = "maxActivePartitions must be >= 0";
                 return nullptr;

@@ -9,6 +9,7 @@
 #include <ydb/core/scheme/scheme_types_proto.h>
 
 #include <util/generic/algorithm.h>
+#include <util/string/printf.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
@@ -17,6 +18,8 @@ namespace NKikimr::NSchemeShard {
 namespace NCdc {
 
 namespace {
+
+constexpr ui32 DirectCdcPartitionsPerTablet = 2;
 
 bool IsReplicationSupport(const NKikimrSchemeOp::TCdcStreamDescription& streamDesc, const TString& capability) {
     for (auto& attribute : streamDesc.GetUserAttributes()) {
@@ -770,7 +773,7 @@ TCdcPqPartParams MakeCdcPqPartParams(const NKikimrSchemeOp::TCreateCdcStream& op
 
     TCdcPqPartParams params;
     params.TotalGroupCount = static_cast<ui32>(op.HasTopicPartitions() ? op.GetTopicPartitions() : tablePartitionCount);
-    params.PartitionPerTablet = 2;
+    params.PartitionPerTablet = DirectCdcPartitionsPerTablet;
 
     if (!IsReplicationSupport(op.GetStreamDescription(), "supports_topic_autopartitioning")) {
         return params;
@@ -1012,7 +1015,11 @@ ISubOperation::TPtr RejectOnTablePathChecks(const TOperationContext& context, co
     return nullptr;
 }
 
-bool FillBoundaries(const TTableInfo& table, const NKikimrSchemeOp::TCreateCdcStream& op, TVector<TString>& boundaries, TString& errStr) {
+bool FillBoundaries(const TTableInfo& table, const TTxTransaction& tx, const TPath& streamPath,
+        TVector<TString>& boundaries, TString& errStr)
+{
+    const auto& op = tx.GetCreateCdcStream();
+    const auto& partitions = table.GetPartitions();
     if (op.HasTopicPartitions()) {
         const auto& keyColumns = table.KeyColumnIds;
         const auto& columns = table.Columns;
@@ -1020,22 +1027,43 @@ bool FillBoundaries(const TTableInfo& table, const NKikimrSchemeOp::TCreateCdcSt
         Y_ABORT_UNLESS(!keyColumns.empty());
         Y_ABORT_UNLESS(columns.contains(keyColumns.at(0)));
         const auto firstKeyColumnType = columns.at(keyColumns.at(0)).PType;
+        const bool restoreStaticUtf8Topic = tx.GetInternal()
+            && firstKeyColumnType.GetTypeId() == NScheme::NTypeIds::Utf8
+            && !op.GetTopicAutoPartitioning()
+            && op.GetStreamDescription().GetFormat() != NKikimrSchemeOp::ECdcStreamFormatProto;
 
-        if (!TSchemeShard::FillUniformPartitioning(boundaries, keyColumns.size(), firstKeyColumnType, op.GetTopicPartitions(), AppData()->TypeRegistry, errStr)) {
-            return false;
+        if (!restoreStaticUtf8Topic) {
+            return TSchemeShard::FillUniformPartitioning(boundaries, keyColumns.size(), firstKeyColumnType,
+                op.GetTopicPartitions(), AppData()->TypeRegistry, errStr);
         }
-    } else {
-        const auto& partitions = table.GetPartitions();
-        boundaries.reserve(partitions.size() - 1);
 
-        for (ui32 i = 0; i < partitions.size(); ++i) {
-            const auto* partition = partitions.at(i);
-            if (i != partitions.size() - 1) {
-                boundaries.push_back(partition->EndOfRange);
+        const ui64 partitionCount = op.GetTopicPartitions();
+        if (partitionCount != partitions.size()) {
+            const ui64 shards = (partitionCount + DirectCdcPartitionsPerTablet - 1) / DirectCdcPartitionsPerTablet + 1;
+            const auto checks = streamPath.Check().PathShardsLimit(shards);
+            if (!checks) {
+                errStr = checks.GetError();
+                return false;
             }
+
+            // Static JSON CDC routes by a hash of the key and only uses the partition count.
+            // Legacy backups omit the ranges, so supply ordered Utf8 bounds for the topic schema.
+            const ui64 step = (ui64{1} << 32) / partitionCount;
+            TVector<TCell> endKey(keyColumns.size());
+            boundaries.reserve(partitionCount - 1);
+            for (ui64 i = 1; i < partitionCount; ++i) {
+                const auto bound = Sprintf("%08" PRIx64, i * step);
+                endKey[0] = TCell(bound.data(), bound.size());
+                boundaries.push_back(TSerializedCellVec::Serialize(endKey));
+            }
+            return true;
         }
     }
 
+    boundaries.reserve(partitions.size() - 1);
+    for (ui32 i = 0; i + 1 < partitions.size(); ++i) {
+        boundaries.push_back(partitions[i]->EndOfRange);
+    }
     return true;
 }
 
@@ -1227,7 +1255,7 @@ TVector<ISubOperation::TPtr> CreateNewCdcStream(TOperationId opId, const TTxTran
     auto table = context.SS->Tables.at(tablePath.Base()->PathId);
 
     TVector<TString> boundaries;
-    if (!FillBoundaries(*table, op, boundaries, errStr)) {
+    if (!FillBoundaries(*table, tx, streamPath, boundaries, errStr)) {
         return {CreateReject(opId, NKikimrScheme::StatusInvalidParameter, errStr)};
     }
 

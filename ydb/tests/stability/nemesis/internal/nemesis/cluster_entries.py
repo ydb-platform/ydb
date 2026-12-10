@@ -318,8 +318,8 @@ def all_nemesis_type_entries() -> dict[str, dict[str, Any]]:
     for wire, cls, sched, scope, tkind, extra in (
         ("SafelyBreakDiskNemesis", ClusterSafelyBreakDiskNemesis, 400, ImpactScope.DISK, TargetKind.DISK,
          {"recovery": "extract", "auto_recovery_sec": 120}),
-        # Obliterate: confirm waits out full re-replication.
-        ("SafelyCleanupDisksNemesis", ClusterSafelyCleanupDisksNemesis, 400, ImpactScope.DISK, TargetKind.DISK,
+        # Cleanup stops the node and affects every drive on it.
+        ("SafelyCleanupDisksNemesis", ClusterSafelyCleanupDisksNemesis, 400, ImpactScope.NODE, TargetKind.NODE,
          {"recovery": "extract", "auto_recovery_sec": 90, "confirm_timeout_sec": 7200}),
         # ("RollingUpdateClusterNemesis", ClusterRollingUpdateNemesis, 120, ImpactScope.NODE, TargetKind.NODE, {}),
         ("StopStartNodeNemesis", ClusterStopStartNodeNemesis, 400, ImpactScope.NODE, TargetKind.NODE,

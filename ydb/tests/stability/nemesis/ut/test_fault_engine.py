@@ -7,7 +7,7 @@ import pytest
 from ydb.tests.stability.nemesis.internal.nemesis.chaos_dispatch import dispatch
 from ydb.tests.stability.nemesis.internal.orchestrator.nemesis.boundary_scheduler import BoundaryNemesisScheduler
 from ydb.tests.stability.nemesis.internal.orchestrator.nemesis.chaos_target import ChaosTarget, TargetKind
-from ydb.tests.stability.nemesis.internal.orchestrator.nemesis.cluster_inventory import NodeInfo, SlotInfo
+from ydb.tests.stability.nemesis.internal.orchestrator.nemesis.cluster_inventory import ClusterInventory, NodeInfo, SlotInfo
 from ydb.tests.stability.nemesis.internal.orchestrator.nemesis.failure_model import (
     ClusterTopologyModel, FailureModelConfigError, FailureModelGuard, GuardMode, ImpactScope,
 )
@@ -24,13 +24,24 @@ def test_disk_failure_domains():
     with pytest.raises(FailureModelConfigError, match="no configured drives"):
         ClusterTopologyModel(document={"config": config})
     config["host_configs"] = [{"host_config_id": 1, "drive": [{"path": f"/d{i}"} for i in range(6)]}]
-    guard = FailureModelGuard(ClusterTopologyModel(document={"config": config}))
-    host = ChaosTarget.for_host("h0")
+    topology = ClusterTopologyModel(document={"config": config})
+    nodes = [NodeInfo(i + 1, f"h{i}", 19001, "r", "dc", i // 2) for i in range(4)]
+    inventory = ClusterInventory(topology, resources=nodes)
+    guard = FailureModelGuard(topology, inventory=inventory)
+    node = inventory.entities(TargetKind.NODE)[0]
     dc = ChaosTarget.for_datacenter("h0", "dc")
-    assert len(guard.footprint_for(host, ImpactScope.NODE).racks) == 6
+    domains = guard.footprint_for(node, ImpactScope.NODE).racks
+    assert len(domains) == 6 and not guard.filter_safe([node], ImpactScope.NODE)
     assert len(guard.footprint_for(dc, ImpactScope.DATACENTER).racks) == 24
-    assert not guard.filter_safe([host], ImpactScope.NODE)
     assert not guard.reserve(guard.footprint_for(dc, ImpactScope.DATACENTER))
+    disks = inventory.entities(TargetKind.DISK)
+    assert len(disks) == 24
+    for offset in (0, 12):
+        for i in range(3):
+            disk = disks[offset + i]
+            fp = guard.footprint_for(disk, ImpactScope.DISK)
+            assert len(fp.racks) == 1 and (fp.racks <= domains) == (offset == 0)
+            assert bool(guard.reserve(fp, disk.identity_key())) == (i < 2)
 
 
 @pytest.fixture

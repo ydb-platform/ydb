@@ -168,11 +168,11 @@ class ClusterInventory:
                 if s.host in self._agent_hosts or not self._agent_hosts
             ]
         if kind is TargetKind.DISK:
-            # Disk path chosen on agent; plan at node granularity.
             return [
-                ChaosTarget.for_disk(n.host, node_id=n.node_id, ic_port=n.ic_port)
+                ChaosTarget.for_disk(n.host, node_id=n.node_id, ic_port=n.ic_port, disk_path=path)
                 for n in self.nodes.values()
                 if n.host in self._agent_hosts or not self._agent_hosts
+                for path in (self._topology.drives_for(n) if self._topology.fail_domain_type == "disk" else (None,))
             ]
         if kind is TargetKind.TABLET:
             h = self.control_host()

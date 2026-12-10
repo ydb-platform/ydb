@@ -40,17 +40,31 @@ class TargetTopology:
         self.slots = list(slots)
         self.domain_to_pile = {}
         self.domain_to_dc = {}
-        for resource in self.nodes or self.hosts.values():
+        self.storage = self.nodes or list(self.hosts.values())
+        if topology.fail_domain_type == "disk" and self.nodes:
+            # Group faults cover configured hosts even when the harness inventory is partial.
+            known = {n.host for n in self.nodes}
+            self.storage = self.nodes + [h for name, h in self.hosts.items() if name not in known]
+        for resource in self.storage:
             placement = self.placement(resource)
             for domain in self._domains(resource):
                 self.domain_to_pile[domain] = placement.pile_id
                 self.domain_to_dc[domain] = placement.datacenter
         self.slots_per_pile = dict(Counter(self.placement(s).pile_id for s in self.slots))
 
-    def _domains(self, resource):
-        if self.topology.fail_domain_type == "disk":
-            return self.topology.disk_domains_of(resource.host)
-        return {self.placement(resource).domain}
+    def _domains(self, resource, disk_path=None):
+        placement = self.placement(resource)
+        if self.topology.fail_domain_type != "disk":
+            return {placement.domain}
+        drives = self.topology.drives_for(resource)
+        if disk_path is not None:
+            if disk_path not in drives:
+                raise ValueError(f"Unknown drive on {resource.host}: {disk_path}")
+            drives = (disk_path,)
+        # A node outage and a single-drive fault must name the same physical domains.
+        owner = f"node-{resource.node_id}" if self.topology.node_drives else resource.host
+        prefix = fail_domain_key(placement.datacenter, owner, placement.pile_id)
+        return {f"{prefix}/__disk__:{path}" for path in drives}
 
     def placement(self, resource) -> Placement:
         fallback = self.hosts.get(resource.host)
@@ -93,7 +107,7 @@ class TargetTopology:
                 return frozenset(), ((None, 1),)
             return frozenset(), ((self.placement(resources[0]).pile_id, 1),)
 
-        storage = self.nodes or list(self.hosts.values())
+        storage = self.storage
         affected_slots = []
         if target.kind is TargetKind.PILE or scope == "pile":
             def belongs(r):
@@ -116,13 +130,7 @@ class TargetTopology:
             dc = getattr(fallback, "datacenter", None)
             domains = frozenset({f"__host__:{fail_domain_key(dc, target.host)}"})
         else:
-            domains = frozenset(d for r in resources for d in self._domains(r))
-            if self.topology.fail_domain_type == "disk" and target.kind is TargetKind.DISK:
-                placement = self.placement(resources[0])
-                path = target.disk_path or f"node-{target.node_id}"
-                domain = f"{fail_domain_key(placement.datacenter, target.host, placement.pile_id)}/__disk__:{path}"
-                self.domain_to_pile[domain] = placement.pile_id
-                self.domain_to_dc[domain] = placement.datacenter
-                domains = frozenset({domain})
+            path = target.disk_path if target.kind is TargetKind.DISK else None
+            domains = frozenset(d for r in resources for d in self._domains(r, path))
         counts = Counter(self.placement(r).pile_id for r in affected_slots)
         return domains, tuple(counts.items())

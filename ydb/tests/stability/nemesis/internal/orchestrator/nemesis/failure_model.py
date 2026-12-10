@@ -72,7 +72,6 @@ DEFAULT_SLOT_FRACTION: float = 0.3
 
 _UNKNOWN_DC = "?"                      # host with no ``location.data_center``
 _SYNTHETIC_DOMAIN_PREFIX = "__host__:"  # host with no rack in ``cluster.yaml``
-_DISK_DOMAIN_PREFIX = "__disk__:"
 
 # ``ydb/tools/cfg`` accepts either spelling of the erasure mode -- see the ``anyOf`` on
 # CLUSTER_DETAILS_SCHEMA in ``ydb/tools/cfg/validation.py`` -- and a V2 config renames
@@ -160,24 +159,30 @@ class HostTopology:
     rack: str | None
     datacenter: str | None
     bridge_pile_id: int | None = None
-    disks: int = 0
+    drive_paths: tuple[str, ...] = ()
+
+    @property
+    def disks(self) -> int:
+        return len(self.drive_paths)
 
 
 class ClusterTopologyModel:
     """``cluster.yaml`` -> erasure mode + host/rack/datacenter map, or :class:`FailureModelConfigError`.
 
     ``rack_of`` / ``dc_of`` give the raw ``location`` labels (inventory, UI); the guard reasons in
-    fail-domain keys via ``domain_of`` / ``failure_domains_in_dc`` / ``disk_domains_of``.
+    fail-domain keys resolved by TargetTopology for each affected resource.
     """
 
-    def __init__(self, yaml_path: str | None = None, *, document=None) -> None:
+    def __init__(self, yaml_path: str | None = None, *, document=None, node_drives=None) -> None:
         self.yaml_path = yaml_path or ""
         self.hosts: dict[str, HostTopology] = {}
         self.pile_names: dict[int, str] = {}
         # fail-domain key ("<dc>/<rack>") -> datacenter
         self._domain_to_dc: dict[str, str | None] = {}
         self.tolerance = FailureTolerance.from_erasure("")
-        self.fail_domain_type = "rack"
+        # The viewer identifies static processes by node ID even when they share localhost.
+        self.node_drives = node_drives or {}
+        self.fail_domain_type = "disk" if self.node_drives else "rack"
         self._parse(document)
 
     # -- parsing ------------------------------------------------------------
@@ -202,16 +207,18 @@ class ClusterTopologyModel:
                 f"failure model understands (expected mirror-3-dc, block-4-2 or none)"
             )
 
-        drive_counts: dict[str, int] = {}
-        host_configs = doc.get("host_configs", config.get("host_configs"))
-        if isinstance(host_configs, list):
-            for host_config in host_configs:
-                if not isinstance(host_config, dict):
-                    continue
-                config_id = host_config.get("host_config_id")
-                drives = host_config.get("drive")
-                if config_id is not None and isinstance(drives, list):
-                    drive_counts[str(config_id)] = len(drives)
+        drive_paths = {}
+        if self.fail_domain_type == "disk":
+            for cfg in doc.get("host_configs", config.get("host_configs")) or []:
+                if not isinstance(cfg, dict) or cfg.get("host_config_id") is None:
+                    raise FailureModelConfigError("Missing host_config_id for disk failure domains")
+                key = str(cfg["host_config_id"])
+                if key in drive_paths:
+                    raise FailureModelConfigError(f"Duplicate host_config_id {key}")
+                drives = cfg.get("drive")
+                if not isinstance(drives, list) or any(not isinstance(d, dict) for d in drives):
+                    raise FailureModelConfigError(f"Invalid drive list for host_config_id {key}")
+                drive_paths[key] = tuple(d.get("path") for d in drives)
 
         hosts = doc.get("hosts")
         if not isinstance(hosts, list) or not hosts:
@@ -253,23 +260,25 @@ class ClusterTopologyModel:
                 )
             rack = str(rack)
             dc = str(dc) if dc is not None else None
-            disks = drive_counts.get(str(h.get("host_config_id")), 0)
-            if self.fail_domain_type == "disk" and disks <= 0:
+            paths = drive_paths.get(str(h.get("host_config_id")), ())
+            if self.fail_domain_type == "disk" and not self.node_drives and not paths:
                 raise FailureModelConfigError(
                     f"{self.yaml_path}: host {name} has no configured drives; "
                     "fail_domain_type=disk requires host_config_id with a non-empty drive list"
                 )
+            if any(not isinstance(path, str) or not path for path in paths) or len(set(paths)) != len(paths):
+                raise FailureModelConfigError(f"Invalid or duplicate drive paths on {name}")
             pile_id = None
             if self.pile_names:
                 pile_name = loc.get("bridge_pile_name")
                 if pile_name not in pile_ids:
                     raise FailureModelConfigError(f"host {name} has unknown location.bridge_pile_name: {pile_name!r}")
                 pile_id = pile_ids[pile_name]
-            self.hosts[name] = HostTopology(host=name, rack=rack, datacenter=dc, bridge_pile_id=pile_id, disks=disks)
+            self.hosts[name] = HostTopology(host=name, rack=rack, datacenter=dc, bridge_pile_id=pile_id, drive_paths=paths)
             self._domain_to_dc[fail_domain_key(dc, rack, pile_id)] = dc
 
         failure_domain_count = (
-            sum(host.disks for host in self.hosts.values())
+            sum(map(len, self.node_drives.values())) + sum(host.disks for host in self.hosts.values())
             if self.fail_domain_type == "disk" else len(self._domain_to_dc)
         )
         logger.info(
@@ -326,23 +335,10 @@ class ClusterTopologyModel:
         """Rack-domain keys of realm ``dc``."""
         return {d for d, ddc in self._domain_to_dc.items() if ddc == dc}
 
-    def disk_domains_of(self, host: str) -> set[str]:
-        topology = self.hosts.get(host)
-        if self.fail_domain_type != "disk" or topology is None:
-            return set()
-        return {
-            f"{fail_domain_key(topology.datacenter, host, topology.bridge_pile_id)}/{_DISK_DOMAIN_PREFIX}{drive}"
-            for drive in range(topology.disks)
-        }
-
-    def failure_domains_in_dc(self, dc: str | None) -> set[str]:
-        if self.fail_domain_type != "disk":
-            return self.domains_in_dc(dc)
-        result: set[str] = set()
-        for host, topology in self.hosts.items():
-            if topology.datacenter == dc:
-                result |= self.disk_domains_of(host)
-        return result
+    def drives_for(self, resource) -> tuple[str, ...]:
+        if self.node_drives:
+            return self.node_drives[resource.node_id]
+        return self.hosts[resource.host].drive_paths
 
     def dc_of_domain(self, domain: str) -> str | None:
         return self._domain_to_dc.get(domain)
@@ -582,6 +578,7 @@ class FailureModelGuard:
         result = {
             "enabled": self.enabled,
             "erasure": self._topology.tolerance.erasure,
+            "fail_domain_type": self._topology.fail_domain_type,
             "impaired_racks": active,
             "impaired_slots": self._active_slots(),
             "total_slots": self._total_slots,

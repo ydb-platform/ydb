@@ -270,6 +270,10 @@ class FaultEngine:
             if self._recovery_probe is not None:
                 self._recovery_probe.check_workload()
             scope, kind = self._scope_for(nemesis_type), self._kind_for(nemesis_type)
+            if target.kind is not kind:
+                raise FaultRejected(f"Expected a {kind.value} target")
+            if kind is TargetKind.DISK and target not in self._inventory.entities(kind):
+                raise FaultRejected("Choose a disk from current inventory")
             full = self._mode_for(nemesis_type) is not GuardMode.BYPASS
             by_extract = self._recovery_mode_for(nemesis_type) == "extract"
             if hold_sec is not None:

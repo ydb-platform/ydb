@@ -25,6 +25,46 @@ def endpoint(host, address, scheme):
     return value.geturl()
 
 
+def _disk_geometry(config):
+    # YDB expands fail_domain_type: disk to a geometry ending after the disk level (255).
+    pools = [pool["PoolConfig"] for domain in config.get("DomainsConfig", {}).get("Domain", [])
+             for pool in domain.get("StoragePoolTypes", []) if "PoolConfig" in pool]
+    geometries = [config.get("SelfManagementConfig", {}), *pools]
+    return any(int(item.get("Geometry", {}).get("DomainLevelEnd", 0)) == 256 for item in geometries)
+
+
+def _node_drives(config, static, nodes):
+    if not _disk_geometry(config):
+        return {}
+    storage = config.get("BlobStorageConfig", {})
+    hosts = storage.get("DefineBox", {}).get("Host", [])
+    drives = {}
+    if hosts:
+        paths = {int(cfg["HostConfigId"]): tuple(d["Path"] for d in cfg.get("Drive", []))
+                 for cfg in storage.get("DefineHostConfig", [])}
+        for host in hosts:
+            node_id = int(host.get("EnforcedNodeId") or host.get("Key", {}).get("NodeId", 0))
+            if node_id in static:
+                if node_id in drives:
+                    raise ValueError(f"Duplicate disk mapping for node {node_id}")
+                drives[node_id] = paths[int(host["HostConfigId"])]
+    else:
+        # Harness can list only the static group in ServiceSet. Include dynamic PDisks from the viewer.
+        by_node = {node_id: set() for node_id in static}
+        for disk in storage.get("ServiceSet", {}).get("PDisks", []):
+            by_node[int(disk["NodeID"])].add(disk["Path"])
+        for row in nodes:
+            node_id = int(row["NodeId"])
+            if node_id in static:
+                by_node[node_id].update(d["Path"] for d in row.get("PDisks", []))
+        drives = {node_id: tuple(sorted(paths)) for node_id, paths in by_node.items()}
+    for node_id in static:
+        devices = drives.get(node_id)
+        if not devices or not all(devices) or len(set(devices)) != len(devices):
+            raise ValueError(f"Missing or ambiguous disk inventory for node {node_id}")
+    return drives
+
+
 @dataclass(frozen=True)
 class DiscoverySnapshot:
     topology: object
@@ -56,6 +96,7 @@ class ClusterDiscovery:
         self._stop = threading.Event()
         self._thread = None
         self._known = {}
+        self._known_drives = {}
         self._local_processes = set()
         self._pile_names = ()
         self.missing = frozenset()
@@ -76,7 +117,10 @@ class ClusterDiscovery:
                 states = self._json(base, "/viewer/json/sysinfo?fields_required=9,45")["SystemStateInfo"]
                 pids = {int(row["NodeId"]): int(row["PID"]) for row in states if row.get("PID")}
                 config = self._json(base, "/viewer/config")
-                view = self._json(base, "/viewer/json/nodes?fields_required=SystemState")
+                fields = "SystemState"
+                if _disk_geometry(config) and not config.get("BlobStorageConfig", {}).get("DefineBox"):
+                    fields += ",PDisks"
+                view = self._json(base, f"/viewer/json/nodes?fields_required={fields}")
                 return self._parse(config, view, base, pids)
             except (requests.RequestException, ValueError, KeyError, TypeError) as error:
                 errors.append(f"{base}: {error}")
@@ -166,7 +210,11 @@ class ClusterDiscovery:
         document = {"static_erasure": erasure, "hosts": list(hosts.values())}
         if piles:
             document["bridge_config"] = {"piles": [{"name": name} for name in piles]}
-        topology = ClusterTopologyModel(document=document)
+        node_drives = _node_drives(config, static, nodes)
+        for node_id, paths in self._known_drives.items():
+            if not set(paths).issubset(node_drives.get(node_id, ())):
+                raise ValueError(f"Disk inventory shrank for node {node_id}; drain and restart Nemesis")
+        topology = ClusterTopologyModel(document=document, node_drives=node_drives)
         inventory = ClusterInventory(topology, agent_hosts=hosts, resources=records.values())
         return DiscoverySnapshot(topology, inventory, tuple(specs),
                                  tuple(dict.fromkeys(http)), tuple(dict.fromkeys(grpc)), membership,
@@ -179,7 +227,8 @@ class ClusterDiscovery:
     @staticmethod
     def signature(snapshot):
         return (tuple(sorted(snapshot.inventory.nodes.items())), tuple(sorted(snapshot.inventory.slots.items())),
-                snapshot.specs, tuple(snapshot.topology.pile_names.items()), snapshot.topology.tolerance.erasure)
+                snapshot.specs, tuple(snapshot.topology.pile_names.items()), snapshot.topology.tolerance.erasure,
+                tuple(sorted(snapshot.topology.node_drives.items())))
 
     def matches(self, snapshot):
         return self.signature(snapshot) == self._signature
@@ -198,6 +247,7 @@ class ClusterDiscovery:
             self.generation += 1
         self._signature = signature
         self._local_processes = {s.process_identity for s in snapshot.specs}
+        self._known_drives = snapshot.topology.node_drives
         self._pile_names = tuple(snapshot.topology.pile_names.values())
         self._known = {self.resource_key(n): n
                        for n in [*snapshot.inventory.nodes.values(), *snapshot.inventory.slots.values()]}

@@ -143,11 +143,18 @@ While healthcheck data is stale or no endpoint answers, the probe is *blind*: re
 
 **Two independent budgets**, both from `cluster.yaml` (the erasure mode, `location.rack` / `data_center`). The erasure mode is read as `static_erasure` or `erasure` — `ydb/tools/cfg` accepts both spellings — at the top level or under `config:`, the same two places `hosts` is looked up:
 
-- *Fail domains* — `block-4-2` ≤ 2 domains, `mirror-3-dc` = 1 full realm + 1 domain elsewhere, `none` = 0. A domain is keyed `"<data_center>/<rack>"`: rack labels are only unique inside a DC (`rack: '1'` in every DC is normal), so the realm is part of the key. Only static-node / disk / DC faults spend this budget.
+- *Storage domains* — `block-4-2` allows two domains, `mirror-3-dc` allows one full realm plus one domain elsewhere, and `none` allows zero.
 - *Slots* — killing a dynamic node does not reduce storage redundancy, so it draws from its own budget: ≤ 30% of the cluster's slots down at once (`total_slots × slot_fraction`, ≥1 on small clusters). Charged by `reserve` in the shared engine for boundary/manual. `filter_safe` checks both budgets; `reserve` repeats the check atomically.
 
-**Bridge budgets are independent per pile.** Storage fail domains are keyed by pile/DC/rack,
-so repeating rack or DC labels in different piles do not merge their budgets. Each pile has
+The default storage domain is a rack within a data center. With
+`fail_domain_type: disk`, each drive in the host's `host_configs[].drive` list
+is a separate domain. Nemesis resolves the list by `host_config_id`.
+`SafelyBreakDiskNemesis` reserves one drive and uses its exact path for injection
+and restore. Node loss and `SafelyCleanupDisksNemesis` affect every drive on the
+node. On a six-drive host with `block-4-2`, either operation exceeds the
+two-domain budget. Datacenter faults count all affected drives.
+
+**Bridge budgets are independent per pile.** Each pile has
 its own erasure allowance and its own slot limit (`max(1, floor(pile_slots * 0.3))` when
 slots exist). An unused allowance in one pile cannot be borrowed by another. A footprint
 spanning piles must fit all affected budgets atomically. `/api/scheduler` and `/api/problems`
@@ -540,7 +547,12 @@ local processes have been replaced, restart Nemesis to select the cluster again.
 
 Local process faults require Linux pidfd support. Nemesis keeps the descriptor
 until restore so a replacement process cannot receive the resume signal.
-Tablet faults use the discovered gRPC endpoints.
+Tablet faults use the discovered gRPC endpoints. For disk-level geometry
+(`DomainLevelEnd: 256`), discovery resolves each static node's drives through
+`BlobStorageConfig.DefineBox` and `DefineHostConfig`. For harness configurations
+without a box, discovery combines `ServiceSet.PDisks` with the drives reported by
+the nodes. Missing drive information blocks discovery. Drain and restart Nemesis
+when permanently removing a drive.
 
 `TOPOLOGY_REFRESH_SEC` defaults to 15 and `TOPOLOGY_MAX_AGE_SEC` to 90. Inspect
 `GET /api/discovery` for endpoints, generation, age, errors and deferred updates.

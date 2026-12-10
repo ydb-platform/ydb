@@ -173,7 +173,7 @@ export default {
             </h3>
             <div class="grid grid-cols-3 gap-2 text-xs">
               <div>
-                <div class="opacity-60">Impaired domains</div>
+                <div class="opacity-60">Impaired {{ budget.fail_domain_type || 'rack' }} domains</div>
                 <div class="font-mono">{{ impairedDomains.length }}</div>
               </div>
               <div>

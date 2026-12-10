@@ -231,32 +231,31 @@ namespace NKikimr {
                     if (!type.HasMinHugeBlobSizeInBytes()) {
                         continue;
                     }
-                    if (!ApplyHugeBlobSize(type.GetMinHugeBlobSizeInBytes())) {
-                        continue;
-                    }
-                    Y_VERIFY_S(MinHugeBlobInBytes, VCtx->VDiskLogPrefix);
-                    if (Config->RunRepl) {
-                        ctx.Send(Db->ReplID, new TEvMinHugeBlobSizeUpdate(MinHugeBlobInBytes));
-                    }
-                    if (Hull) {
-                        Hull->ApplyHugeBlobSize(MinHugeBlobInBytes, ctx);
-                    }
-                    if (VDiskSpaceReportManagerId) {
-                        ctx.Send(VDiskSpaceReportManagerId, new TEvMinHugeBlobSizeUpdate(MinHugeBlobInBytes));
-                    }
-                    ctx.Send(*SkeletonFrontIDPtr, new TEvMinHugeBlobSizeUpdate(MinHugeBlobInBytes));
+                    DeviceMinHugeBlobInBytes = type.GetMinHugeBlobSizeInBytes();
+                    ApplyHugeBlobSize(ctx);
                 }
             }
         }
 
-        bool ApplyHugeBlobSize(ui32 minHugeBlobInBytes) {
-            ui32 alignedSize = HugeBlobCtx->HugeSlotsMap->AlignByBlockSize(minHugeBlobInBytes) + 1;
+        void ApplyHugeBlobSize(const TActorContext& ctx) {
+            const ui32 poolSize = GInfo->GetPoolMinHugeBlobInBytes();
+            const ui32 size = poolSize ? poolSize : DeviceMinHugeBlobInBytes;
+            const ui32 alignedSize = HugeBlobCtx->HugeSlotsMap->AlignByBlockSize(size) + 1;
             if (MinHugeBlobInBytes == alignedSize) {
-                return false;
+                return;
             }
             MinHugeBlobInBytes = alignedSize;
             IFaceMonGroup->MinHugeBlobInBytes(MinHugeBlobInBytes);
-            return true;
+            if (Hull) { // local recovery initializes these actors with the current size
+                Hull->ApplyHugeBlobSize(MinHugeBlobInBytes, ctx);
+                if (Db->ReplID) {
+                    ctx.Send(Db->ReplID, new TEvMinHugeBlobSizeUpdate(MinHugeBlobInBytes));
+                }
+                if (VDiskSpaceReportManagerId) {
+                    ctx.Send(VDiskSpaceReportManagerId, new TEvMinHugeBlobSizeUpdate(MinHugeBlobInBytes));
+                }
+                ctx.Send(*SkeletonFrontIDPtr, new TEvMinHugeBlobSizeUpdate(MinHugeBlobInBytes));
+            }
         }
 
         ////////////////////////////////////////////////////////////////////////
@@ -773,7 +772,7 @@ namespace NKikimr {
         // tried together at the strictest bound among them, and should that be refused, the items it binds are
         // refused and the rest tried at the next bound. Returns false when the event has been parked; otherwise
         // `refused` marks the items to answer OUT_OF_SPACE, and the others are charged in PendingFreshAdmission.
-        bool AdmitMultiPutToFresh(TEvBlobStorage::TEvVMultiPut::TPtr &ev, TBatchedVec<ui8>& refused,
+        bool AdmitMultiPutToFresh(TEvBlobStorage::TEvVMultiPut::TPtr &ev, const auto& fitsInline, TBatchedVec<ui8>& refused,
                 const TActorContext &ctx) {
             Y_VERIFY_DEBUG_S(PendingFreshAdmission.Empty(), VCtx->VDiskLogPrefix);
             if (FreshGate->MustQueue()) {
@@ -781,7 +780,7 @@ namespace NKikimr {
                 return false;
             }
 
-            // The bound of each item that reaches Fresh. A huge item does not, and is refused as an error anyway.
+            // The bound of each item that reaches Fresh. Oversized batch items are rejected before logging.
             // An item the disk's color refuses right now is not charged, and so stays refused even should the
             // color change before it is judged again.
             const auto& record = ev->Get()->Record;
@@ -789,7 +788,7 @@ namespace NKikimr {
             for (ui64 itemIdx = 0; itemIdx < record.ItemsSize(); ++itemIdx) {
                 const auto& item = record.GetItems(itemIdx);
                 const bool ignoreBlock = record.GetIgnoreBlock() || item.GetIgnoreBlock();
-                if (IsHugePut(LogoBlobIDFromLogoBlobID(item.GetBlobID()))) {
+                if (!fitsInline(LogoBlobIDFromLogoBlobID(item.GetBlobID()), ev->Get()->GetBufferBytes(itemIdx))) {
                     continue;
                 } else if (OutOfSpaceLogic->WouldAllowVPutLikeWrite(ignoreBlock, item.GetIsZeroEntry(),
                         item.GetDataKind())) {
@@ -806,7 +805,7 @@ namespace NKikimr {
                 bool hasUser = false;
                 for (ui64 itemIdx = 0; itemIdx < record.ItemsSize(); ++itemIdx) {
                     if (bounds[itemIdx] && !refused[itemIdx]) {
-                        admission.Merge(FreshAdmissionForPut(ev->Get()->GetItemBuffer(itemIdx).size()));
+                        admission.Merge(FreshAdmissionForPut(ev->Get()->GetBufferBytes(itemIdx)));
                         bound = bound ? Min(*bound, *bounds[itemIdx]) : *bounds[itemIdx];
                         hasUser |= record.GetItems(itemIdx).GetDataKind() != NKikimrBlobStorage::TDataKind::SYSTEM;
                     }
@@ -838,8 +837,16 @@ namespace NKikimr {
         }
 
         void PrivateHandle(TEvBlobStorage::TEvVMultiPut::TPtr &ev, const TActorContext &ctx) {
-            TBatchedVec<ui8> freshRefused(ev->Get()->Record.ItemsSize());
-            if (FreshGate && !AdmitMultiPutToFresh(ev, freshRefused, ctx)) {
+            auto& record = ev->Get()->Record;
+            const bool usesPoolCutoff = record.GetUsesPerPoolHugeBlobSize();
+            const bool limitBatchSize = usesPoolCutoff || GInfo->GetPoolMinHugeBlobInBytes() ||
+                AppData()->FeatureFlags.GetEnablePerPoolHugeBlobSize();
+            const ui32 maxPayloadSize = MaxVMultiPutItemSize - TDiskBlob::GetBlobHeaderSize(Config->BlobHeaderMode);
+            const auto fitsInline = [&](const TLogoBlobID& id, ui64 bytes) {
+                return (!limitBatchSize || bytes <= maxPayloadSize) && (usesPoolCutoff || !IsHugePut(id));
+            };
+            TBatchedVec<ui8> freshRefused(record.ItemsSize());
+            if (FreshGate && !AdmitMultiPutToFresh(ev, fitsInline, freshRefused, ctx)) {
                 return;
             }
             Y_SCOPE_EXIT(&) { LandPendingFreshAdmission(ctx); };
@@ -847,7 +854,6 @@ namespace NKikimr {
             IFaceMonGroup->MultiPutMsgs()++;
             IFaceMonGroup->PutTotalBytes() += ev->GetSize();
 
-            NKikimrBlobStorage::TEvVMultiPut &record = ev->Get()->Record;
             TInstant now = TAppData::TimeProvider->Now();
 
             if (!record.ItemsSize()) {
@@ -896,27 +902,12 @@ namespace NKikimr {
                     continue;
                 }
 
-                try {
-                    info.IsHugeBlob = HugeBlobCtx->IsHugeBlob(VCtx->Top->GType, blobId.FullID(), MinHugeBlobInBytes);
-                    if (info.IsHugeBlob) {
-                        YDB_LOG_CRIT_CTX_COMP(ctx, BS_VDISK_PUT, "TEvVMultiPut: TEvVMultiPut has huge",
-                            {"VDiskLogPrefix", VCtx->VDiskLogPrefix},
-                            {"blob", blobId},
-                            {"marker", "BSVS08"});
-                        info.HullStatus = THullCheckStatus(NKikimrProto::ERROR, "TEvVMultiPut with huge blob");
-                    }
-                } catch (const std::exception& ex) {
-                    YDB_LOG_ERROR_CTX_COMP(ctx, BS_VDISK_PUT, "",
-                        {"VDiskLogPrefix", VCtx->VDiskLogPrefix},
-                        {"what", ex.what()},
-                        {"marker", "BSVS39"});
-                    info.HullStatus = THullCheckStatus(NKikimrProto::ERROR, TStringBuilder() << "exception# " << ex.what());
+                if (!fitsInline(blobId, info.Buffer.size())) {
+                    info.HullStatus = {NKikimrProto::ERROR, "VMultiPut item exceeds inline size limit", false};
+                    continue;
                 }
-
-                if (info.HullStatus.Status == NKikimrProto::UNKNOWN) {
-                    info.HullStatus = ValidateVPut(ctx, "TEvVMultiPut", blobId, info.Buffer, info.Checksum, info.ChecksumType,
-                        ignoreBlock, info.IssueKeepFlag, info.ExtraBlockChecks, &info.WrittenBeyondBarrier);
-                }
+                info.HullStatus = ValidateVPut(ctx, "TEvVMultiPut", blobId, info.Buffer, info.Checksum, info.ChecksumType,
+                    ignoreBlock, info.IssueKeepFlag, info.ExtraBlockChecks, &info.WrittenBeyondBarrier);
 
                 if (info.HullStatus.Status == NKikimrProto::OK) {
                     auto ingressOpt = TIngress::CreateIngressWithLocal(VCtx->Top.get(), VCtx->ShortSelfVDisk, blobId,
@@ -2592,9 +2583,6 @@ namespace NKikimr {
                 return;
             }
 
-            ApplyHugeBlobSize(Config->MinHugeBlobInBytes);
-            Y_VERIFY_S(MinHugeBlobInBytes, VCtx->VDiskLogPrefix);
-
             if (Config->GroupSizeInUnits != GInfo->GroupSizeInUnits) {
                 Config->GroupSizeInUnits = GInfo->GroupSizeInUnits;
                 Y_VERIFY(PDiskCtx);
@@ -2689,6 +2677,8 @@ namespace NKikimr {
 
         void HandleMetadata(TEvCommitVDiskMetadataDone::TPtr& /*ev*/, const TActorContext& ctx) {
             auto& ev = LocalRecoveryDoneEvent;
+            ApplyHugeBlobSize(ctx);
+            Y_VERIFY_S(MinHugeBlobInBytes, VCtx->VDiskLogPrefix);
 
             if (LeaderElectionEnabled) {
                 NKikimrBlobStorage::TVDiskOperatingState operatingState;
@@ -3234,6 +3224,9 @@ namespace NKikimr {
 
             // Save locally
             GInfo = msg->NewInfo;
+            if (Hull) {
+                ApplyHugeBlobSize(ctx);
+            }
             LeaderState.AdvanceGeneration(msg->NewVDiskId);
             SelfVDiskId = msg->NewVDiskId;
             UpdateLeaderCounters();
@@ -4041,6 +4034,7 @@ namespace NKikimr {
             , VCtx(vctx)
             , Db(new TDb(cfg, vctx))
             , GInfo(info)
+            , DeviceMinHugeBlobInBytes(cfg->MinHugeBlobInBytes)
             , Hull()
             , LocalRecovInfo()
             , SkeletonFrontIDPtr(new TActorId(skeletonFrontID))
@@ -4085,6 +4079,7 @@ namespace NKikimr {
         THullCtxPtr HullCtx;
         THugeBlobCtxPtr HugeBlobCtx;
         std::shared_ptr<THullLogCtx> HullLogCtx;
+        ui32 DeviceMinHugeBlobInBytes;
         ui32 MinHugeBlobInBytes = 0;
         std::shared_ptr<THull> Hull; // run it after local recovery
         std::shared_ptr<TOutOfSpaceLogic> OutOfSpaceLogic;

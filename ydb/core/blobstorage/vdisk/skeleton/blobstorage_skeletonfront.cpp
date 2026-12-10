@@ -721,6 +721,7 @@ namespace NKikimr {
         TPDiskErrorState PDiskErrorState;
         TIntrusivePtr<TVDiskConfig> Config;
         TIntrusivePtr<TBlobStorageGroupInfo> GInfo;
+        bool SawPoolOverride;
         std::shared_ptr<TBlobStorageGroupInfo::TTopology> Top;
         TVDiskID SelfVDiskId;
         TActorId SkeletonId;
@@ -1386,10 +1387,17 @@ namespace NKikimr {
             }
         }
 
+        void FillInCostSettings(NKikimrBlobStorage::TVDiskCostSettings& settings) const {
+            VCtx->CostModel->FillInSettings(settings);
+            if (SawPoolOverride || AppData()->FeatureFlags.GetEnablePerPoolHugeBlobSize()) {
+                settings.SetUsesPerPoolHugeBlobSize(true);
+            }
+        }
+
         void FillInCostSettingsAndTimestampIfRequired(NKikimrBlobStorage::TMsgQoS *qos, TInstant now) const {
             qos->MutableExecTimeStats()->SetReceivedTimestamp(now.GetValue());
             if (qos->GetSendMeCostSettings() && VCtx->CostModel) {
-                VCtx->CostModel->FillInSettings(*qos->MutableCostSettings());
+                FillInCostSettings(*qos->MutableCostSettings());
             }
         }
 
@@ -1838,12 +1846,8 @@ namespace NKikimr {
                 expectedMsgId->Serialize(*record.MutableExpectedMsgId());
             }
             if (VCtx->CostModel && status == NKikimrProto::OK) {
-                VCtx->CostModel->FillInSettings(*record.MutableCostSettings());
-                ui32 minHugeBlobInBytes = record.MutableCostSettings()->GetMinHugeBlobInBytes();
-                // We account header size here, since DSProxy doesn't know about it
-                // and can try to send smaller blobs (which VDisk would consider huge) in a MultiPut request.
-                ui32 onVDiskMinHugeBlobInBytes = minHugeBlobInBytes > TDiskBlob::MaxHeaderSize ? (minHugeBlobInBytes - TDiskBlob::MaxHeaderSize) : 0;
-                record.MutableCostSettings()->SetMinHugeBlobInBytes(onVDiskMinHugeBlobInBytes);
+                FillInCostSettings(*record.MutableCostSettings());
+                record.MutableCostSettings()->SetMinHugeBlobInBytes(VCtx->CostModel->GetMinHugeBlobPayloadSize());
             }
             ctx.Send(ev->Sender, res.release(), flags, ev->Cookie);
         }
@@ -1975,6 +1979,7 @@ namespace NKikimr {
 
             // update GroupInfo-related fields
             GInfo = info;
+            SawPoolOverride |= GInfo->GetPoolMinHugeBlobInBytes() != 0;
             const auto& prevVDiskId = std::exchange(SelfVDiskId, vdiskId);
 
             // forward message to Skeleton
@@ -2171,6 +2176,7 @@ namespace NKikimr {
 
         // while recovering sync guid we use this state function to handle requests
         STRICT_STFUNC(StateSyncGuidRecoveryInProgress,
+            hFunc(TEvMinHugeBlobSizeUpdate, Handle)
             HFunc(TEvBlobStorage::TEvVMovedPatch, DatabaseNotReadyHandle)
             HFunc(TEvBlobStorage::TEvVPatchStart, DatabaseNotReadyHandle)
             HFunc(TEvBlobStorage::TEvVPatchDiff, DatabaseNotReadyHandle)
@@ -2227,6 +2233,7 @@ namespace NKikimr {
         )
 
         STRICT_STFUNC(StateDatabaseError,
+            IgnoreFunc(TEvMinHugeBlobSizeUpdate)
             IgnoreFunc(TEvFrontRecoveryStatus)
             HFunc(TEvBlobStorage::TEvVMovedPatch, DatabaseErrorHandle)
             HFunc(TEvBlobStorage::TEvVPatchStart, DatabaseErrorHandle)
@@ -2551,6 +2558,7 @@ namespace NKikimr {
             , VCtx()
             , Config(cfg)
             , GInfo(info)
+            , SawPoolOverride(info->GetPoolMinHugeBlobInBytes() != 0)
             , Top(GInfo->PickTopology())
             , SelfVDiskId(GInfo->GetVDiskId(Config->BaseInfo.VDiskIdShort))
             , SkeletonId()

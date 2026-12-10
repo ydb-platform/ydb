@@ -60,16 +60,31 @@ bool TController::ShouldShareFirstWriteTx(const TReplication& replication) const
         return false;
     }
 
-    const auto targets = CountIf(replication.GetTargets(), [](const auto* target) {
-        return target->GetDstState() != TReplication::EDstState::Removing && !target->IsIndexBuild();
-    });
-    if (targets < 2) {
+    TVector<const TReplication::ITarget*> targets;
+    for (const auto* target : replication.GetTargets()) {
+        if (target->GetDstState() != TReplication::EDstState::Removing && !target->IsIndexBuild()) {
+            targets.push_back(target);
+        }
+    }
+    if (targets.size() < 2) {
         return false;
     }
 
     const auto participants = CountHeartbeatParticipants();
-    return !participants || participants != WorkersWithHeartbeat.size()
-        || !AllTablesHaveCompleteWorkerSets(replication, CompleteWorkerSets);
+    if (participants && participants == WorkersWithHeartbeat.size()
+        && AllTablesHaveCompleteWorkerSets(replication, CompleteWorkerSets))
+    {
+        return false;
+    }
+
+    const auto earliest = GlobalWriteTxs.GetWriteTxToCommit();
+    const bool mayBeProposed = earliest && !WorkersByHeartbeat.empty()
+        && WorkersByHeartbeat.begin()->first >= earliest->Version;
+    return !mayBeProposed || AnyOf(targets, [&](const auto* target) {
+        return AllOf(target->GetWorkers(), [&](ui64 workerId) {
+            return !WorkersWithHeartbeat.contains(TWorkerId(replication.GetId(), target->GetId(), workerId));
+        });
+    });
 }
 
 bool TController::HasFreshHeartbeatQuorum(const TSchemaBarrier& barrier) const {

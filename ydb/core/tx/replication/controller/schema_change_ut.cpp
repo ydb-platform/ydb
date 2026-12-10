@@ -6505,8 +6505,8 @@ Y_UNIT_TEST_SUITE(InitialScanVisibility) {
         const auto info = StartReplication(env, 1, "root@builtin", true, true);
         const auto [first, second] = AttachTwoCompleteWorkers(env, info);
         const auto scanTxId = AssignWriteTx(env, info.ControllerId, 5000);
-        SendHeartbeat(env, info.ControllerId, first, TRowVersion(1000, 0));
-        SendHeartbeat(env, info.ControllerId, second, TRowVersion(1000, 0));
+        SendHeartbeat(env, info.ControllerId, first, TRowVersion(9000, 0));
+        SendHeartbeat(env, info.ControllerId, second, TRowVersion(9000, 0));
         DescribeReplication(env, info);
 
         // when
@@ -6514,6 +6514,34 @@ Y_UNIT_TEST_SUITE(InitialScanVisibility) {
 
         // then
         UNIT_ASSERT_VALUES_UNEQUAL(nextTxId, scanTxId);
+    }
+
+    Y_UNIT_TEST_TWIN(ShouldOpenSeparateWriteTxWhenFirstCommitIsProposed, Restart) {
+        // given
+        TEnv env(MakeIndexReplicationFlags());
+        const auto info = StartReplication(env, 1, "root@builtin", true, true);
+        auto& runtime = env.GetRuntime();
+        const auto [first, second] = AttachTwoCompleteWorkers(env, info);
+        const auto txProxy = runtime.GetLocalServiceId(MakeTxProxyID());
+        runtime.RegisterService(MakeTxProxyID(), runtime.Register(new TCommitWritesRecorder(txProxy, env.GetSender())));
+        runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender());
+        const auto proposedTxId = AssignWriteTx(env, info.ControllerId, 15000);
+        SendHeartbeat(env, info.ControllerId, first, TRowVersion(20000, 0));
+        SendHeartbeat(env, info.ControllerId, second, TRowVersion(20000, 0));
+        runtime.GrabEdgeEvent<TEvTxUserProxy::TEvProposeTransaction>(env.GetSender());
+        const auto children = EndWithChildren(env, info.ControllerId, first);
+        if (Restart) {
+            RestartController(env, info.ControllerId);
+        }
+        AttachWorkers(env, info.ControllerId, {first, second, children[0], children[1]});
+        DescribeReplication(env, info);
+
+        // when
+        const auto nextTxId = AssignWriteTx(env, info.ControllerId, 25000);
+
+        // then
+        UNIT_ASSERT_VALUES_UNEQUAL(nextTxId, proposedTxId);
+        runtime.RegisterService(MakeTxProxyID(), txProxy);
     }
 }
 

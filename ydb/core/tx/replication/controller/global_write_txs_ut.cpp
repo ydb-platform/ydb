@@ -219,7 +219,7 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
         UNIT_ASSERT(assignment.StopReason == EWriteTxAssignStop::TxIdsExhausted);
     }
 
-    Y_UNIT_TEST(ShouldExtendOneWriteTxToEveryVersionWhenWriteTxIsShared) {
+    Y_UNIT_TEST(ShouldExtendOneWriteTxWhenSharedVersionsAreLowerAndHigher) {
         // given
         auto writeTxs = MakeWriteTxs(5, {1, 2});
         writeTxs.AssignSharedWriteTx(Pending({Version(20)}));

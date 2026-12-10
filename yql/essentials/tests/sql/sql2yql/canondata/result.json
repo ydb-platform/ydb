@@ -3681,6 +3681,13 @@
             "uri": "https://{canondata_backend}/1931696/dfbfcad3e37a7be48ec17cd82e38e089f6f4b30d/resource.tar.gz#test_sql2yql.test_dynamic_library-pending_literal_file_content_/sql.yql"
         }
     ],
+    "test_sql2yql.test[dynamic_library-query_library_import]": [
+        {
+            "checksum": "0bfc0bf2b986dbabe349231117d06da3",
+            "size": 1262,
+            "uri": "https://{canondata_backend}/1931696/73a79027f1c9c46c3eec80f60977c88fafa72ff3/resource.tar.gz#test_sql2yql.test_dynamic_library-query_library_import_/sql.yql"
+        }
+    ],
     "test_sql2yql.test[dynamic_library-sexpr]": [
         {
             "checksum": "8b0bdbd49b51347efcb971c402a521ed",
@@ -3693,6 +3700,13 @@
             "checksum": "336a30dbc8670af55e3b25663439bd72",
             "size": 1331,
             "uri": "https://{canondata_backend}/1600758/8454830a574819a218c5ce18f86605c5cbc19a2a/resource.tar.gz#test_sql2yql.test_dynamic_library-sql_nested_import_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[dynamic_library-subquery_aggregate]": [
+        {
+            "checksum": "7327a3cf315bfa27a27e171e8389d5bd",
+            "size": 2362,
+            "uri": "https://{canondata_backend}/1931696/73a79027f1c9c46c3eec80f60977c88fafa72ff3/resource.tar.gz#test_sql2yql.test_dynamic_library-subquery_aggregate_/sql.yql"
         }
     ],
     "test_sql2yql.test[dynamic_library-subquery_template]": [
@@ -16664,6 +16678,11 @@
             "uri": "file://test_sql_format.test_dynamic_library-pending_literal_file_content_/formatted.sql"
         }
     ],
+    "test_sql_format.test[dynamic_library-query_library_import]": [
+        {
+            "uri": "file://test_sql_format.test_dynamic_library-query_library_import_/formatted.sql"
+        }
+    ],
     "test_sql_format.test[dynamic_library-sexpr]": [
         {
             "uri": "file://test_sql_format.test_dynamic_library-sexpr_/formatted.sql"
@@ -16672,6 +16691,11 @@
     "test_sql_format.test[dynamic_library-sql_nested_import]": [
         {
             "uri": "file://test_sql_format.test_dynamic_library-sql_nested_import_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[dynamic_library-subquery_aggregate]": [
+        {
+            "uri": "file://test_sql_format.test_dynamic_library-subquery_aggregate_/formatted.sql"
         }
     ],
     "test_sql_format.test[dynamic_library-subquery_template]": [

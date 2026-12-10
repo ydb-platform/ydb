@@ -10,6 +10,8 @@
 #define XXH_INLINE_ALL
 #include <contrib/libs/xxhash/xxhash.h>
 
+#include <limits>
+
 namespace NKikimr::NDDisk {
 
     static constexpr ui32 MaxLsnsPerPack = (DataAlignment - sizeof(TPersistentBufferHeader))
@@ -1560,10 +1562,14 @@ namespace NKikimr::NDDisk {
         ProcessPersistentBufferWrite(ev);
     }
 
-    static bool IsReadRangeWithinRecord(ui32 offset, ui32 size, ui32 readOffset, ui32 readSize) {
+    static constexpr bool IsReadRangeWithinRecord(ui32 offset, ui32 size, ui32 readOffset, ui32 readSize) {
         return readOffset >= offset
             && static_cast<ui64>(readOffset) + readSize <= static_cast<ui64>(offset) + size;
     }
+
+    // A read ending at the ui32 limit fits even when the record ends beyond it.
+    static_assert(IsReadRangeWithinRecord(std::numeric_limits<ui32>::max() - 1, 2,
+        std::numeric_limits<ui32>::max() - 1, 1));
 
     void TDDiskActor::Handle(TEvReadPersistentBuffer::TPtr ev) {
         const auto& record = ev->Get()->Record;

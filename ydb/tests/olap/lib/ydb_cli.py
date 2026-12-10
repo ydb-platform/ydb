@@ -363,6 +363,7 @@ class YdbCliHelper:
             if warmup > 0:
                 cmd += ['--warmup', f'{warmup}s']
             cmd += ['--time', f'{bench_time}s', '--warehouses', str(warehouses)]
+            cmd += ['--max-sessions', '3780']
             if threads:
                 cmd += ['--threads', str(threads)]
 

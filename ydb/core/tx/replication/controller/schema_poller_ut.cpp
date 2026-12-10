@@ -76,6 +76,7 @@ struct TProxyState {
     THashMap<TString, TDeque<NYdb::EStatus>> Errors; // "<op>:<path>", consumed one per request
     THashSet<TString> Silent; // "<op>:<path>"
     THashMap<TString, ui32> Calls; // "<op>:<path>"
+    TVector<TDuration> ClientTimeouts;
     std::optional<TDuration> ReplyDelay; // replies are held this long, to count concurrent requests
     ui32 Held = 0;
     ui32 MaxHeld = 0;
@@ -123,6 +124,7 @@ class TMockProxy: public TActor<TMockProxy> {
 
     void Handle(TEvYdbProxy::TEvDescribePathRequest::TPtr& ev) {
         const auto& path = std::get<0>(ev->Get()->GetArgs());
+        State->ClientTimeouts.push_back(std::get<1>(ev->Get()->GetArgs()).ClientTimeout_);
         const auto key = "path:" + path;
         if (State->Silent.contains(key)) {
             return;
@@ -144,6 +146,7 @@ class TMockProxy: public TActor<TMockProxy> {
 
     void Handle(TEvYdbProxy::TEvListDirectoryRequest::TPtr& ev) {
         const auto& path = std::get<0>(ev->Get()->GetArgs());
+        State->ClientTimeouts.push_back(std::get<1>(ev->Get()->GetArgs()).ClientTimeout_);
         const auto key = "list:" + path;
         if (const auto* database = State->BumpOnList.FindPtr(path)) {
             ++State->Versions[*database];
@@ -166,6 +169,7 @@ class TMockProxy: public TActor<TMockProxy> {
 
     void Handle(TEvYdbProxy::TEvDescribeTableRequest::TPtr& ev) {
         const auto& path = std::get<0>(ev->Get()->GetArgs());
+        State->ClientTimeouts.push_back(std::get<1>(ev->Get()->GetArgs()).ClientTimeout_);
         const auto key = "table:" + path;
         if (State->Silent.contains(key)) {
             return;
@@ -182,6 +186,7 @@ class TMockProxy: public TActor<TMockProxy> {
 
     void Handle(TEvYdbProxy::TEvDescribeTopicRequest::TPtr& ev) {
         const auto& path = std::get<0>(ev->Get()->GetArgs());
+        State->ClientTimeouts.push_back(std::get<1>(ev->Get()->GetArgs()).ClientTimeout_);
         auto status = State->Inject("topic:" + path);
         if (!status && !State->Topics.contains(path)) {
             status = NYdb::EStatus::SCHEME_ERROR;
@@ -365,6 +370,19 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT_VALUES_EQUAL(f.Calls("list:/Root/app/.sys"), 0);
         UNIT_ASSERT_VALUES_EQUAL(f.Calls("table:/Root/app/.tmp_table"), 0);
         UNIT_ASSERT(result->Absent.empty());
+    }
+
+    Y_UNIT_TEST(RequestsCarryTheRoundTimeout) {
+        TFixture f;
+        f.State->Dirs["/Root/app"] = {Entry("t", EType::Table, 1, 5)};
+        f.State->Tables["/Root/app/t"] = TableProto(false);
+        auto result = f.Run(f.Request());
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT(result->Walked);
+        UNIT_ASSERT(f.State->ClientTimeouts.size() >= 3);
+        for (const auto timeout : f.State->ClientTimeouts) {
+            UNIT_ASSERT_VALUES_EQUAL(timeout, TDuration::Seconds(5));
+        }
     }
 
     Y_UNIT_TEST(UnchangedVersionSkipsTheWalk) {

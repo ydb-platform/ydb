@@ -575,6 +575,23 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         UNIT_ASSERT(HasObject(env, NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED));
     }
 
+    // PAUSE moved the joining table to Alter; its create then fails on a foreign table and nothing else is left.
+    Y_UNIT_TEST(PauseCompletesWhenTheLastJoinFails) {
+        TSchemaSyncEnv env;
+        BlockJoin(env, false);
+        InjectTargets(env, {
+            {TReplication::ETargetKind::Table, "/Root/src/late", "/Root/dst/late",
+                TReplication::EDstState::Alter, TReplication::EStreamState::Removed},
+        });
+        env.LocalQuery(Sprintf(R"((
+            (let key '('('Id (Uint64 '%lu))))
+            (return (AsList (UpdateRow 'Replications key '('('DesiredState (Uint8 '%u))))))
+        ))", env.GetReplicationId(), ui32(TReplication::EState::Paused)));
+        env.RebootController();
+        WaitTargetsGone(env);
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+    }
+
     Y_UNIT_TEST(ForeignTableAtDestinationBlocksJoin) {
         TSchemaSyncEnv env;
         env.Exec(env.Destination, "CREATE TABLE `/Root/dst/late` (key Uint32, value Utf8, PRIMARY KEY (key));");

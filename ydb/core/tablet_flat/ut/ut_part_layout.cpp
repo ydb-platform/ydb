@@ -372,6 +372,7 @@ namespace {
         TIntrusiveConstPtr<TRowScheme> Scheme;
         NWriter::TBundle::TResult Result;
         TVector<TRow> Rows; // newest versions of keys, in key order
+        TVector<NPageCollection::TGlob> Writes;
     };
 
     // Forwards pages to the bundle and patches the root of the part, to get parts the writer refuses to write
@@ -416,7 +417,7 @@ namespace {
 
     TBundlePart WriteBundlePart(const TPartLayout& layout, EIndex index,
             std::function<void(NProto::TRoot&)> patchRoot = { }, bool withOuter = true,
-            std::function<void(NPage::TConf&)> configure = { }) {
+            std::function<void(NPage::TConf&)> configure = { }, std::optional<ui32> virtualGroup = {}) {
         const auto& lay = HistoryLayout();
 
         NPage::TConf conf;
@@ -440,7 +441,10 @@ namespace {
         const TPartSlots slots(conf.Groups.size(), layout);
 
         NWriter::TConf writerConf;
-        writerConf.Slots = { { 1, 11 }, { 2, 12 }, { 3, 13 } };
+        writerConf.Slots = { { 1, 11 }, { 2, virtualGroup.value_or(12) }, { 3, virtualGroup.value_or(13) } };
+        if (virtualGroup) {
+            writerConf.VirtualGroupPageTableChannel = 1;
+        }
         writerConf.Groups.resize(slots.SlotsCount());
         for (ui32 slot : xrange(slots.SlotsCount())) {
             // Descriptor pages go to channel 1, group pages to channel 2
@@ -495,6 +499,9 @@ namespace {
         auto results = bundle.Results();
         UNIT_ASSERT_VALUES_EQUAL(results.size(), 1u);
         result.Result = std::move(results[0]);
+        if (virtualGroup) {
+            result.Writes = bundle.GetBlobsToSave();
+        }
         return result;
     }
 
@@ -714,6 +721,60 @@ namespace {
 }
 
 Y_UNIT_TEST_SUITE(TPartLayoutLoader) {
+    Y_UNIT_TEST(HotPageTablesForBlobDepotCollections) {
+        const ui32 hotGroup = 11;
+        const ui32 coldGroup = TGroupID(EGroupConfigurationType::Virtual, 1, 12).GetRaw();
+        for (const auto& layout : SeparateLayouts) {
+            const auto part = WriteBundlePart(layout, EIndex::Flat, {}, true, {}, coldGroup);
+            TLoadStats stats;
+            auto view = LoadBundlePart(part, true, false, stats);
+            CheckLoadedPart(part, view, layout, Describe(layout));
+            const auto& store = *view.As<NTable::TPartStore>();
+
+            THashMap<TLogoBlobID, const NPageCollection::TGlob*> writes;
+            for (const auto& write : part.Writes) {
+                UNIT_ASSERT(writes.emplace(write.GId.Logo, &write).second);
+            }
+            auto checkWrite = [&](const NPageCollection::TGlobId& glob, ui32 group, ui8 channel) {
+                UNIT_ASSERT_VALUES_EQUAL(glob.Group, group);
+                UNIT_ASSERT_VALUES_EQUAL(glob.Logo.Channel(), channel);
+                UNIT_ASSERT_VALUES_EQUAL(writes.at(glob.Logo)->GId.Group, group);
+            };
+
+            for (ui32 slot : xrange(part.Result.PageCollections.size())) {
+                const auto& packet = *CheckedCast<const NPageCollection::TPageCollection*>(
+                    part.Result.PageCollections[slot].PageCollection.Get());
+                NPageCollection::TLargeGlobIdRestoreState restored(packet.LargeGlobId);
+                for (const auto& id : restored.GetBlobs()) {
+                    checkWrite({id, packet.LargeGlobId.Group}, hotGroup, 1);
+                    restored.Apply(id, writes.at(id)->Data);
+                }
+                UNIT_ASSERT(restored);
+                NPageCollection::TMeta meta(restored.ExtractSharedData(), packet.LargeGlobId.Group);
+                UNIT_ASSERT(meta.Blobs());
+                const bool descriptor = slot == store.Slots.DescriptorSlot();
+                const ui8 channel = descriptor ? 1 : slot == store.OuterSlot() ? 3 : 2;
+                UNIT_ASSERT_VALUES_EQUAL(store.GetSlotChannel(slot), channel);
+                for (ui32 blob : xrange(meta.Blobs().size())) {
+                    checkWrite(meta.Glob(blob), descriptor ? hotGroup : coldGroup, channel);
+                }
+            }
+
+            for (ui32 group : xrange(store.GroupsCount)) {
+                const NPage::TGroupId groupId(group);
+                const auto& index = *store.GetPageCollection(store.IndexSlot(groupId));
+                const auto page = view->IndexPages.GetFlat(groupId);
+                UNIT_ASSERT_VALUES_EQUAL(index.Page(page).Type, ui32(EPage::FlatIndex));
+                const bool hot = group == 0 ? layout.KeyIndexInDescriptor : layout.GroupIndexesInDescriptor;
+                checkWrite(index.Glob(index.Bounds(page).Lo.Blob), hot ? hotGroup : coldGroup, hot ? 1 : 2);
+            }
+            UNIT_ASSERT(view->Blobs->Total() > 0);
+            for (ui32 blob : xrange(view->Blobs->Total())) {
+                checkWrite(view->Blobs->Glob(blob), coldGroup, 3);
+            }
+        }
+    }
+
     Y_UNIT_TEST(WriterAndReloadUseSamePageAddressing) {
         using NPageCollection::EPageAddressing;
         TActorSystemStub actorSystem;

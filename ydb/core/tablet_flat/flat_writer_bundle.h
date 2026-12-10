@@ -8,6 +8,8 @@
 #include "util_channel.h"
 #include "util_fmt_abort.h"
 
+#include <ydb/core/base/blobstorage_tablet_types.h>
+
 namespace NKikimr {
 namespace NTabletFlatExecutor {
 namespace NWriter {
@@ -54,16 +56,24 @@ namespace NWriter {
             const auto addressing =
                 conf.WriteBTreeIndexV2 ? EPageAddressing::ByteOffset : EPageAddressing::PageIndex;
             const bool v2Only = conf.WriteBTreeIndexV2 && !conf.WriteBTreeIndexV1;
+            auto pageTableChannel = [&](ui8 channel) {
+                if (conf.VirtualGroupPageTableChannel &&
+                    TGroupID(BanksPtr->Data.GroupBy(channel)).ConfigurationType() == EGroupConfigurationType::Virtual) {
+                    return *conf.VirtualGroupPageTableChannel;
+                }
+                return channel;
+            };
             Blocks.resize(Groups.size() + 1);
             for (size_t group : xrange(Groups.size())) {
+                const auto channel = Groups[group].Channel;
                 Blocks[group].Reset(new TBlocks(
-                    this, Groups[group].Channel, Groups[group].Cache, Groups[group].CacheMode,
+                    this, channel, pageTableChannel(channel), Groups[group].Cache, Groups[group].CacheMode,
                     Groups[group].MaxBlobSize, conf.StickyFlatIndex, addressing, v2Only));
             }
             // Outer Blob Collection is still page-index addressing in V2
             Blocks[Groups.size()].Reset(new TBlocks(
-                this, conf.OuterChannel, none, regular, Groups[0].MaxBlobSize, conf.StickyFlatIndex,
-                EPageAddressing::PageIndex));
+                this, conf.OuterChannel, pageTableChannel(conf.OuterChannel), none, regular,
+                Groups[0].MaxBlobSize, conf.StickyFlatIndex, EPageAddressing::PageIndex));
 
             Growth = new NTable::TScreen::TCook;
         }
@@ -86,7 +96,7 @@ namespace NWriter {
 
         NPageCollection::TLargeGlobId WriteExtra(TArrayRef<const char> body)
         {
-            return Put(/* data cookieRange */ 1, ExtraChannel, body, Groups[0].MaxBlobSize);
+            return Put(RawCookieRange, ExtraChannel, body, Groups[0].MaxBlobSize);
         }
 
     private:
@@ -145,9 +155,9 @@ namespace NWriter {
 
         NPageCollection::TCookieAllocator& CookieRange(ui32 cookieRange) override
         {
-            Y_ENSURE(cookieRange == 0 || cookieRange == 1, "Invalid cookieRange requested");
+            Y_ENSURE(cookieRange == PackCookieRange || cookieRange == RawCookieRange, "Invalid cookieRange requested");
 
-            return cookieRange == 0 ? BanksPtr->Meta : BanksPtr->Data;
+            return cookieRange == PackCookieRange ? BanksPtr->Meta : BanksPtr->Data;
         }
 
         void Put(NPageCollection::TGlob&& glob) override

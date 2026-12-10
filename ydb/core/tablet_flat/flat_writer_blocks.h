@@ -31,6 +31,7 @@ namespace NWriter {
         TBlocks(
                 ICone* cone,
                 ui8 channel,
+                ui8 pageTableChannel,
                 ECache cache,
                 ECacheMode cacheMode,
                 ui32 block,
@@ -38,13 +39,13 @@ namespace NWriter {
                 EPageAddressing addressing,
                 bool v2Only = false)
             : Cone(cone)
-            , Channel(channel)
+            , PageTableChannel(pageTableChannel)
             , Cache(cache)
             , CacheMode(cacheMode)
             , StickyFlatIndex(stickyFlatIndex)
             , Addressing(addressing)
             , V2OnlyMode(v2Only)
-            , Writer(Cone->CookieRange(1), Channel, block, V2OnlyMode)
+            , Writer(Cone->CookieRange(ICone::RawCookieRange), channel, block, V2OnlyMode)
         {}
 
         explicit operator bool() const noexcept
@@ -56,12 +57,15 @@ namespace NWriter {
         {
             Writer.PushSkipEntry();
 
-            if (auto meta = Writer.Finish(false /* omit empty page collection */)) {
+            // Use Raw for redirected metadata so multiple tiers can share the descriptor channel without exhausting Pack.
+            const ui32 cookieRange = PageTableChannel == Writer.Channel ? ICone::PackCookieRange : ICone::RawCookieRange;
+            const ui32 pageTableGroup = Cone->CookieRange(cookieRange).GroupBy(PageTableChannel);
+            if (auto meta = Writer.Finish(false /* omit empty page collection */, pageTableGroup)) {
                 for (auto &glob : Writer.Grab()) {
                     Cone->Put(std::move(glob));
                 }
 
-                auto largeGlobId = CutToChunks(meta);
+                auto largeGlobId = Cone->Put(cookieRange, PageTableChannel, meta, Writer.MaxBlobSize);
 
                 if (Addressing == EPageAddressing::PageIndex) {
                     Result.PageCollection =
@@ -129,14 +133,8 @@ namespace NWriter {
         }
 
     private:
-        NPageCollection::TLargeGlobId CutToChunks(TArrayRef<const char> body)
-        {
-            return Cone->Put(0, Channel, body, Writer.MaxBlobSize);
-        }
-
-    private:
         ICone * const Cone = nullptr;
-        const ui8 Channel = Max<ui8>();
+        const ui8 PageTableChannel;
         const ECache Cache = ECache::None;
         const ECacheMode CacheMode = ECacheMode::Regular;
         const bool StickyFlatIndex;

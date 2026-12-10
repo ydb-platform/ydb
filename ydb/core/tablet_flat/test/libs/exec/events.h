@@ -1,6 +1,6 @@
 #pragma once
 
-#include "tablet_flat_executor.h"
+#include <ydb/core/tablet_flat/tablet_flat_executor.h>
 #include <ydb/library/actors/core/events.h>
 #include <ydb/library/actors/core/actorsystem.h>
 

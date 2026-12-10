@@ -16,6 +16,7 @@
 #include <util/generic/xrange.h>
 #include <util/generic/hash.h>
 #include <array>
+#include <cstring>
 
 namespace NKikimr {
 namespace NPageCollection {
@@ -220,6 +221,41 @@ Y_UNIT_TEST_SUITE(NPageCollection) {
             UNIT_ASSERT((ln[0] == TGlow::TReadPortion{ 0,  70, 4, 70 }));
             UNIT_ASSERT((ln[1] == TGlow::TReadPortion{ 0, 170, 5, 0 }));
             UNIT_ASSERT((ln[2] == TGlow::TReadPortion{ 0, 140, 6, 0 }));
+        }
+    }
+
+    Y_UNIT_TEST(PageTableRestoresPayloadGroup)
+    {
+        constexpr ui32 dataGroup = 777;
+        constexpr ui32 hotGroup = 888;
+        TCookieAllocator cookies(10, (ui64(20) << 32) | 30, {0, 999}, {{1, hotGroup}, {2, dataGroup}});
+        TWriter writer(cookies, 2, 4 /* max blob size */, false);
+
+        for (ui32 pageTableGroup : {dataGroup, hotGroup, dataGroup}) {
+            const auto page = writer.AddPage(TStringBuf("abcdefgh"), 42);
+            writer.AddInplace(page, TStringBuf("index"));
+            const auto raw = writer.Finish(false, pageTableGroup);
+            const auto blobs = writer.Grab();
+            UNIT_ASSERT_VALUES_EQUAL(blobs.size(), 2);
+            THeader header;
+            std::memcpy(&header, raw.data(), sizeof(header));
+            const ui64 expectedMagic = pageTableGroup == hotGroup ? MagicWithDataGroup : Magic;
+            UNIT_ASSERT_VALUES_EQUAL(header.Magic, expectedMagic);
+
+            const ui8 metaChannel = pageTableGroup == hotGroup ? 1 : 2;
+            const auto metaId = cookies.Do(metaChannel, raw.size(), raw.size());
+            const ui32 otherGroup = pageTableGroup == hotGroup ? dataGroup : hotGroup;
+            UNIT_ASSERT_EXCEPTION(TPageCollection(metaId, TMeta(raw, otherGroup)), NUtil::TTabletError);
+            const TPageCollection collection(metaId, raw);
+            UNIT_ASSERT_VALUES_EQUAL(collection.Label().Channel(), metaChannel);
+            UNIT_ASSERT_VALUES_EQUAL(collection.Meta.GetPageInplaceData(page), "index");
+            UNIT_ASSERT_VALUES_EQUAL(collection.Page(page).Type, 42);
+            const auto bounds = collection.Bounds(collection.GetLocation(page));
+            UNIT_ASSERT_VALUES_EQUAL(bounds.Lo.Blob, 0);
+            UNIT_ASSERT_VALUES_EQUAL(bounds.Up.Blob, 1);
+            for (ui32 i : xrange(blobs.size())) {
+                UNIT_ASSERT(collection.Glob(i) == blobs[i].GId);
+            }
         }
     }
 

@@ -9,6 +9,7 @@
 
 #include <util/system/types.h>
 #include <util/generic/vector.h>
+#include <optional>
 
 namespace NKikimr {
 namespace NTabletFlatExecutor {
@@ -33,6 +34,8 @@ namespace NWriter {
 
         TVector<ui8> BlobsChannels = {NTable::TScheme::DefaultChannel};   /* Channel for external blobs */
         ui8 OuterChannel = NTable::TScheme::DefaultChannel;   /* Channel for packed cell values */
+        // Keep the page tables of a tier's BlobDepot-backed collections with the hot descriptor.
+        std::optional<ui8> VirtualGroupPageTableChannel;
         ui8 ExtraChannel = NTable::TScheme::DefaultChannel;   /* Channel for storing additional data */
         NUtil::TChannelsShares ChannelsShares; /* Channels shares for data distribution */
         TVector<TGroup> Groups; /* Per page collection settings, by slot of the part (see TPartSlots), except outer */

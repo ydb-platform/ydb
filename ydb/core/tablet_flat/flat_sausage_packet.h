@@ -26,7 +26,7 @@ namespace NPageCollection {
             if (!Meta.Raw
                 || LargeGlobId.Bytes != Meta.Raw.size()
                 || LargeGlobId.Group == TLargeGlobId::InvalidGroup
-                || Meta.Group != LargeGlobId.Group)
+                || Meta.PageTableGroup != LargeGlobId.Group)
             {
                 Y_TABLET_ERROR("Invalid TLargeGlobId of page collection meta blob");
             }

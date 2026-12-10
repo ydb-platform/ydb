@@ -193,8 +193,9 @@ public:
 
     ui8 GetSlotChannel(ui32 slot) const override
     {
-        Y_ENSURE(slot < PageCollections.size());
-        return PageCollections[slot]->Id.Channel();
+        const auto& collection = *GetPageCollection(slot);
+        // All payload blobs in a slot share a channel. Its page table may live on a different one.
+        return collection.BackingSize() ? collection.Glob(0).Logo.Channel() : collection.Label().Channel();
     }
 
     ui8 GetPageChannel(ELargeObj lob, ui64 ref) const override
@@ -202,7 +203,7 @@ public:
         if (IsExternalPageRef(lob, ref)) {
             return GetExternalPageChannel(*Pseudo->PageCollection, ref);
         } else {
-            return PageCollections.at(OuterSlot()).Get()->Id.Channel();
+            return GetSlotChannel(OuterSlot());
         }
     }
 

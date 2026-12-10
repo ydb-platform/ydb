@@ -1,17 +1,39 @@
 #include "flat_sausage_align.h"
 #include "flat_sausage_meta.h"
 #include <library/cpp/digest/crc32c/crc32c.h>
+#include <util/system/unaligned_mem.h>
 
 namespace NKikimr {
 namespace NPageCollection {
 
-TMeta::TMeta(TSharedData raw, ui32 group)
+namespace {
+
+ui32 ReadDataGroup(const TSharedData& raw, ui32 pageTableGroup) {
+    Y_ENSURE(raw.size() >= sizeof(THeader));
+    const auto header = ReadUnaligned<THeader>(raw.data());
+    if (header.Magic == Magic) {
+        return pageTableGroup;
+    }
+    Y_ENSURE(header.Magic == MagicWithDataGroup, "Unknown page collection metadata format");
+    const ui64 entriesOffset = sizeof(THeader) + ui64(header.Blobs) * sizeof(TBlobId);
+    const ui64 fixedBytes = entriesOffset + ui64(header.Pages) * (sizeof(TEntry) + sizeof(TExtra)) + 2 * sizeof(ui32);
+    Y_ENSURE(raw.size() >= fixedBytes, "Truncated page collection metadata");
+    const auto* entries = reinterpret_cast<const TEntry*>(raw.begin() + entriesOffset);
+    const ui64 inplaceBytes = header.Pages ? entries[header.Pages - 1].Inplace : 0;
+    Y_ENSURE(inplaceBytes == raw.size() - fixedBytes, "Invalid page collection metadata trailer");
+    const ui32 group = ReadUnaligned<ui32>(raw.end() - 2 * sizeof(ui32));
+    Y_ENSURE(group != TLargeGlobId::InvalidGroup, "Invalid page collection data group");
+    return group;
+}
+
+}
+
+TMeta::TMeta(TSharedData raw, ui32 pageTableGroup)
     : Raw(std::move(raw))
-    , Group(group)
+    , PageTableGroup(pageTableGroup)
+    , Group(ReadDataGroup(Raw, PageTableGroup))
 {
-    Y_ENSURE(Raw.size() >= sizeof(NPageCollection::THeader));
     Header = (const NPageCollection::THeader *)Raw.data();
-    Y_ENSURE(Header->Magic == NPageCollection::Magic);
 
     if (Header->Pages == 0)
         return;

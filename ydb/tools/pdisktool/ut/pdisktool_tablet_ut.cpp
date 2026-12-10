@@ -3,6 +3,7 @@
 #include <ydb/tools/pdisktool/lib/tabletdump.h>
 #include <ydb/tools/pdisktool/lib/tabletlog.h>
 
+#include <ydb/core/base/blobstorage_tablet_types.h>
 #include <ydb/core/base/logoblob.h>
 #include <ydb/core/erasure/erasure.h>
 #include <ydb/core/protos/tablet.pb.h>
@@ -15,6 +16,7 @@
 #include <ydb/core/tablet_flat/flat_part_writer.h>
 #include <ydb/core/tablet_flat/flat_row_state.h>
 #include <ydb/core/tablet_flat/flat_sausage_packet.h>
+#include <ydb/core/tablet_flat/flat_sausage_record.h>
 #include <ydb/core/tablet_flat/flat_store_solid.h>
 #include <ydb/core/tablet_flat/flat_update_op.h>
 #include <ydb/core/tablet_flat/flat_writer_bundle.h>
@@ -662,7 +664,7 @@ Y_UNIT_TEST_SUITE(TPDiskToolRestoreTablet) {
     };
 
     TWrittenPart WritePart(TIntrusiveConstPtr<NTable::TRowScheme> rowScheme,
-            const TVector<std::pair<ui64, TString>>& rows)
+            const TVector<std::pair<ui64, TString>>& rows, bool separateDataGroup = false)
     {
         NTabletFlatExecutor::NWriter::TConf conf;
         conf.Groups[0].Channel = 1;
@@ -672,6 +674,11 @@ Y_UNIT_TEST_SUITE(TPDiskToolRestoreTablet) {
         conf.ExtraChannel = 1;
         conf.ChannelsShares = NUtil::TChannelsShares({{1, 1.0f}});
         conf.Slots = {{ui8(1), ui32(0)}};
+        if (separateDataGroup) {
+            conf.Slots.front().Group = TGroupID(EGroupConfigurationType::Virtual, 1, 12).GetRaw();
+            conf.Slots.emplace_back(2, 0);
+            conf.VirtualGroupPageTableChannel = 2;
+        }
 
         const TLogoBlobID base(Tablet, 1, 1, 0, 0, 0);
         NTabletFlatExecutor::NWriter::TBundle bundle(base, conf);
@@ -720,20 +727,7 @@ Y_UNIT_TEST_SUITE(TPDiskToolRestoreTablet) {
         bundle->SetEpoch(NTable::TEpoch::Zero().ToProto());
     }
 
-    Y_UNIT_TEST(PartEndToEnd) {
-        TSourceDb source;
-        const TString scheme = source.MakeScheme(1, 1);
-        const auto rowScheme = source.Db.GetRowScheme(TableId);
-
-        const TVector<std::pair<ui64, TString>> rows{{1, "one"}, {2, "two"}, {3, "three"}};
-        const auto part = WritePart(rowScheme, rows);
-        UNIT_ASSERT(part.Blobs);
-        UNIT_ASSERT(part.PageCollections);
-
-        TExport dir;
-        for (const auto& glob : part.Blobs) {
-            dir.PutGlob(glob.GId, glob.Data);
-        }
+    void PutPartSnapshot(TExport& dir, const TString& scheme, const TWrittenPart& part) {
         const auto alter = dir.PutWhole(1, 1, 0, CookieFor(EIdx::Alter), scheme);
 
         NKikimrExecutorFlat::TLogSnapshot snap;
@@ -744,6 +738,24 @@ Y_UNIT_TEST_SUITE(TPDiskToolRestoreTablet) {
             Pack(snap.SerializeAsString()));
 
         dir.PutWhole(1, 2, 0, 0, TLogEntryBuilder(1, 2).Snapshot().Confirmed(0).Ref(snapId).Serialize());
+    }
+
+    void CheckPartEndToEnd(bool separateDataGroup) {
+        TSourceDb source;
+        const TString scheme = source.MakeScheme(1, 1);
+        const auto rowScheme = source.Db.GetRowScheme(TableId);
+
+        const TVector<std::pair<ui64, TString>> rows{{1, "one"}, {2, "two"}, {3, "three"}};
+        const auto part = WritePart(rowScheme, rows, separateDataGroup);
+        UNIT_ASSERT(part.Blobs);
+        UNIT_ASSERT(part.PageCollections);
+        UNIT_ASSERT_VALUES_EQUAL(part.PageCollections.front().Lead.Channel(), separateDataGroup ? 2u : 1u);
+
+        TExport dir;
+        for (const auto& glob : part.Blobs) {
+            dir.PutGlob(glob.GId, glob.Data);
+        }
+        PutPartSnapshot(dir, scheme, part);
 
         TRestored restored;
         Restore(dir.Path(), restored);
@@ -755,6 +767,33 @@ Y_UNIT_TEST_SUITE(TPDiskToolRestoreTablet) {
         UNIT_ASSERT_VALUES_EQUAL(lines[1], "1\tone");
         UNIT_ASSERT_VALUES_EQUAL(lines[2], "2\ttwo");
         UNIT_ASSERT_VALUES_EQUAL(lines[3], "3\tthree");
+    }
+
+    Y_UNIT_TEST(PartEndToEnd) {
+        CheckPartEndToEnd(false);
+    }
+
+    Y_UNIT_TEST(PartWithSeparateDataGroupEndToEnd) {
+        CheckPartEndToEnd(true);
+    }
+
+    Y_UNIT_TEST(TruncatedDataGroupTrailer) {
+        TSourceDb source;
+        const TString scheme = source.MakeScheme(1, 1);
+        NPageCollection::TRecord record(42);
+        const auto meta = record.Finish(true);
+        const TString truncated(meta.data(), meta.size() - sizeof(ui32));
+        TExport dir;
+        const auto id = dir.PutWhole(1, 1, 2, CookieFor(EIdx::Pack), truncated);
+        TWrittenPart part;
+        part.PageCollections.emplace_back(0, id, truncated.size());
+        PutPartSnapshot(dir, scheme, part);
+
+        TRestored restored;
+        Restore(dir.Path(), restored);
+        UNIT_ASSERT_C(restored.Ok, Complaints(restored.Issues));
+        UNIT_ASSERT_STRING_CONTAINS(Complaints(restored.Issues), "page collection meta blob is damaged");
+        UNIT_ASSERT_VALUES_EQUAL(restored.Dump.Rows, 0u);
     }
 
     // The same part with its data blobs withheld: the part is dropped, the run reports it and the
@@ -780,16 +819,7 @@ Y_UNIT_TEST_SUITE(TPDiskToolRestoreTablet) {
                 dir.PutGlob(glob.GId, glob.Data);
             }
         }
-        const auto alter = dir.PutWhole(1, 1, 0, CookieFor(EIdx::Alter), scheme);
-
-        NKikimrExecutorFlat::TLogSnapshot snap;
-        snap.SetSerial(1);
-        PutLogoBlobId(snap.AddSchemeInfoBodies(), alter);
-        FillBundle(snap.AddDbParts(), part);
-        const auto snapId = dir.PutWhole(1, 2, 0, CookieFor(EIdx::SnapLz4),
-            Pack(snap.SerializeAsString()));
-
-        dir.PutWhole(1, 2, 0, 0, TLogEntryBuilder(1, 2).Snapshot().Confirmed(0).Ref(snapId).Serialize());
+        PutPartSnapshot(dir, scheme, part);
 
         TRestored restored;
         Restore(dir.Path(), restored);

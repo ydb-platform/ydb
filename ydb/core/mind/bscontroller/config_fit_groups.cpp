@@ -691,7 +691,7 @@ namespace NKikimr {
                     throw TExGroupLayoutIncorrect(groupInfo.ID.GetRawId());
                 }
                 if (!IgnoreGroupFailModelChecks) {
-                    if (!TBlobStorageGroupInfo::CheckFailModelForGroup(nonOperationalVDisks)) {
+                    if (!TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(nonOperationalVDisks)) {
                         throw TExMayLoseData(groupInfo.ID.GetRawId());
                     } else if (!IgnoreDegradedGroupsChecks && TBlobStorageGroupInfo::IsDegraded(nonOperationalVDisks)) {
                         throw TExMayGetDegraded(groupInfo.ID.GetRawId());

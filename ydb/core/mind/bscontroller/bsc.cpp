@@ -343,7 +343,7 @@ bool TBlobStorageController::TGroupInfo::FillInResources(NKikimrBlobStorage::TGr
         pb->SetOccupancy(Max<double>(pb->HasOccupancy() ? pb->GetOccupancy() : Min<double>(), *occupancy));
     }
 
-    return TBlobStorageGroupInfo::CheckQuorumForGroup(vdisksWithAllMetrics);
+    return TBlobStorageGroupInfo::CheckGeometryQuorumForGroup(vdisksWithAllMetrics);
 }
 
 bool TBlobStorageController::TGroupInfo::FillInVDiskResources(NKikimrBlobStorage::TGroupMetrics::TGroupParameters *pb) const {
@@ -368,14 +368,14 @@ bool TBlobStorageController::TGroupInfo::FillInVDiskResources(NKikimrBlobStorage
         }
     }
 
-    return TBlobStorageGroupInfo::CheckQuorumForGroup(vdisksWithAllMetrics);
+    return TBlobStorageGroupInfo::CheckGeometryQuorumForGroup(vdisksWithAllMetrics);
 }
 
 NKikimrBlobStorage::TGroupStatus::E TBlobStorageController::DeriveStatus(
         const TBlobStorageGroupInfo::TGroupVDisks& failed) {
     if (!failed.GetNumSetItems()) { // all disks of group are operational
         return NKikimrBlobStorage::TGroupStatus::FULL;
-    } else if (!TBlobStorageGroupInfo::CheckFailModelForGroup(failed)) { // fail model exceeded
+    } else if (!TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(failed)) { // fail model exceeded
         return NKikimrBlobStorage::TGroupStatus::DISINTEGRATED;
     } else if (TBlobStorageGroupInfo::IsDegraded(failed)) { // group degraded
         return NKikimrBlobStorage::TGroupStatus::DEGRADED;

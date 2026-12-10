@@ -5,7 +5,7 @@ namespace NKikimr::NQuorum {
 
 TBlobStorageGroupInfo::EBlobState GetOrdinaryBlobState(const TSubgroupPartLayout& parts,
         const TBlobStorageGroupInfo::TSubgroupVDisks& failedDisks) {
-    if (!TBlobStorageGroupInfo::CheckFailModelForSubgroup(failedDisks)) {
+    if (!TBlobStorageGroupInfo::CheckGeometryFailModelForSubgroup(failedDisks)) {
         return TBlobStorageGroupInfo::EBS_DISINTEGRATED;
     }
     const TBlobStorageGroupType type = failedDisks.GetTopology()->GType;
@@ -15,7 +15,7 @@ TBlobStorageGroupInfo::EBlobState GetOrdinaryBlobState(const TSubgroupPartLayout
 
 TBlobStorageGroupInfo::EBlobState GetOrdinaryBlobStateWithoutLayoutCheck(const TSubgroupPartLayout& parts,
         const TBlobStorageGroupInfo::TSubgroupVDisks& failedDisks) {
-    if (!TBlobStorageGroupInfo::CheckFailModelForSubgroup(failedDisks)) {
+    if (!TBlobStorageGroupInfo::CheckGeometryFailModelForSubgroup(failedDisks)) {
         return TBlobStorageGroupInfo::EBS_DISINTEGRATED;
     }
 

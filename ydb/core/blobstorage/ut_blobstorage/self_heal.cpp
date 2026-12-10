@@ -633,7 +633,7 @@ Y_UNIT_TEST_SUITE(SelfHeal) {
                 nonOperational |= {&topology, topology.GetVDiskId(orderNumber)};
             }
         }
-        if (!TBlobStorageGroupInfo::CheckFailModelForGroup(nonOperational)) {
+        if (!TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(nonOperational)) {
             return EExpectedResult::FitDisintegrated;
         } else if (TBlobStorageGroupInfo::IsDegraded(nonOperational)) {
             return EExpectedResult::FitDegraded;
@@ -648,7 +648,7 @@ Y_UNIT_TEST_SUITE(SelfHeal) {
         }
         failed |= {&topology, topology.GetVDiskId(targetOrderNumber)}; // new VDisk is not ready yet
 
-        if (!TBlobStorageGroupInfo::CheckFailModelForGroup(failed)) {
+        if (!TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(failed)) {
             return EExpectedResult::Disintegrated;
         }
 

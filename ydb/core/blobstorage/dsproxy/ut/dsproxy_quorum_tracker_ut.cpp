@@ -27,7 +27,7 @@ void RunCheckFailModel(TBlobStorageGroupType::EErasureSpecies erasure) {
             status = tracker.ProcessReply(vdiskId, diskStatus);
         }
 
-        NKikimrProto::EReplyStatus expectedStatus = TBlobStorageGroupInfo::CheckFailModelForGroup(
+        NKikimrProto::EReplyStatus expectedStatus = TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(
                 TBlobStorageGroupInfo::TGroupVDisks::CreateFromMask(&info.GetTopology(), failedMask))
             ? NKikimrProto::OK
             : NKikimrProto::ERROR;
@@ -58,8 +58,8 @@ Y_UNIT_TEST_SUITE(TDsProxyQuorumTracker) {
                 const auto vd = info.GetVDiskId(disk.OrderNumber);
                 const bool error = mask & (1u << disk.OrderNumber);
                 (error ? failed : successful) += TBlobStorageGroupInfo::TGroupVDisks(&info.GetTopology(), vd);
-                const auto expected = !TBlobStorageGroupInfo::CheckFailModelForGroup(failed) ? NKikimrProto::ERROR
-                    : TBlobStorageGroupInfo::CheckQuorumForGroup(successful) ? NKikimrProto::OK : NKikimrProto::UNKNOWN;
+                const auto expected = !TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(failed) ? NKikimrProto::ERROR
+                    : TBlobStorageGroupInfo::CheckGeometryQuorumForGroup(successful) ? NKikimrProto::OK : NKikimrProto::UNKNOWN;
                 UNIT_ASSERT_VALUES_EQUAL(tracker.ProcessReply(vd, error ? NKikimrProto::ERROR : NKikimrProto::OK),
                     expected);
             }

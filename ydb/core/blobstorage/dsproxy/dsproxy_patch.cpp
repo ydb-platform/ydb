@@ -24,7 +24,7 @@ bool HasMirror3dcQuorum(const TBlobStorageGroupInfo& info, ui32 successfulSubgro
     Y_ABORT_UNLESS(info.Type.GetErasure() == TErasureType::ErasureMirror3dc);
     const auto successful = TBlobStorageGroupInfo::TSubgroupVDisks::CreateFromMask(
         &info.GetTopology(), successfulSubgroupMask);
-    return TBlobStorageGroupInfo::CheckQuorumForSubgroup(successful);
+    return TBlobStorageGroupInfo::CheckGeometryQuorumForSubgroup(successful);
 }
 
 ui32 SelectMirror3dcQuorum(const TBlobStorageGroupInfo& info, ui32 availableSubgroupMask) {

@@ -79,7 +79,7 @@ public:
                         lostDisks |= {&Info->GetTopology(), Info->GetVDiskId(diskIdx)};
                     }
                 }
-                const bool fitsFailModel = TBlobStorageGroupInfo::CheckFailModelForGroup(failedDisks);
+                const bool fitsFailModel = TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(failedDisks);
 
                 TString data;
                 const NKikimrProto::EReplyStatus status = GetBlob(id, false, &data,
@@ -133,7 +133,7 @@ public:
                     if (!blobInfo.AlmostWritten && !blobInfo.Unwritten) {
                         // it's okay if proxy returns DATA for fully written blob with excessive failures, but it
                         // must reply with ERROR in phantom check mode
-                        if (TBlobStorageGroupInfo::CheckFailModelForGroup(lostDisks)) {
+                        if (TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(lostDisks)) {
                             failure = true;
                             UNIT_ASSERT(restorable);
                         } else if (const NKikimrProto::EReplyStatus status = GetBlob(id, false, &data, true); status == NKikimrProto::NODATA) {

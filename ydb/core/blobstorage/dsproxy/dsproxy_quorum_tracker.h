@@ -88,8 +88,8 @@ namespace NKikimr {
                        check(~SuccessfulDisks) ? NKikimrProto::OK :
                                                  NKikimrProto::UNKNOWN;
             }
-            return !TBlobStorageGroupInfo::CheckFailModelForGroup(ErroneousDisks) ? NKikimrProto::ERROR
-                : TBlobStorageGroupInfo::CheckQuorumForGroup(SuccessfulDisks) ? NKikimrProto::OK
+            return !TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(ErroneousDisks) ? NKikimrProto::ERROR
+                : TBlobStorageGroupInfo::CheckGeometryQuorumForGroup(SuccessfulDisks) ? NKikimrProto::OK
                 : NKikimrProto::UNKNOWN;
         }
 

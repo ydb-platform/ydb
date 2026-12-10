@@ -326,7 +326,7 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
         for (ui32 mask = 0; mask < (1u << info.GetTotalVDisksNum()); ++mask) {
             const auto failed = TBlobStorageGroupInfo::TGroupVDisks::CreateFromMask(&info.GetTopology(), mask);
             UNIT_ASSERT_VALUES_EQUAL(info.CheckStartupFailModelForGroup(failed),
-                TBlobStorageGroupInfo::CheckFailModelForGroup(failed));
+                TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(failed));
         }
     }
 
@@ -410,7 +410,7 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
         for (ui32 mask = 0; mask < (1u << 9); ++mask) {
             const auto disks = TBlobStorageGroupInfo::TSubgroupVDisks::CreateFromMask(&info.GetTopology(), mask);
             UNIT_ASSERT_VALUES_EQUAL(checker->CheckQuorumForSubgroup(disks),
-                TBlobStorageGroupInfo::CheckQuorumForSubgroup(disks));
+                TBlobStorageGroupInfo::CheckGeometryQuorumForSubgroup(disks));
         }
     }
 
@@ -432,7 +432,7 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
                     }
                 }
                 UNIT_ASSERT(checker->GetBlobState(parts, noFailures) == TBlobStorageGroupInfo::GetBlobState(parts, noFailures));
-                const bool expected = TBlobStorageGroupInfo::CheckQuorumForSubgroup(disks);
+                const bool expected = TBlobStorageGroupInfo::CheckGeometryQuorumForSubgroup(disks);
                 UNIT_ASSERT_VALUES_EQUAL(checker->CheckQuorumForSubgroup(disks), expected);
                 UNIT_ASSERT_VALUES_EQUAL(checker->CheckQuorumForLayout(parts), expected);
                 UNIT_ASSERT_VALUES_EQUAL(checker->CheckQuorumForLayout(parts),
@@ -475,9 +475,9 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
                         const auto old = TBlobStorageGroupInfo::GetBlobState(parts, failed);
                         // W = 1+1+1 OR 2+2: both positive and still-attainable quorums match.
                         UNIT_ASSERT_VALUES_EQUAL(checker->CheckQuorumForSubgroup(present),
-                            TBlobStorageGroupInfo::CheckQuorumForSubgroup(present));
+                            TBlobStorageGroupInfo::CheckGeometryQuorumForSubgroup(present));
                         UNIT_ASSERT_VALUES_EQUAL(checker->CheckQuorumForSubgroup(~failed),
-                            TBlobStorageGroupInfo::CheckQuorumForSubgroup(~failed));
+                            TBlobStorageGroupInfo::CheckGeometryQuorumForSubgroup(~failed));
                         UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(actual), static_cast<ui32>(old));
                         ++matching;
                     }
@@ -800,8 +800,8 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
         UNIT_ASSERT(oldInfo.CheckStartupFailModelForGroup(failed));
         UNIT_ASSERT(!newInfo.CheckStartupFailModelForGroup(failed));
         UNIT_ASSERT(oldInfo.CheckStartupFailModelForGroup(failed));
-        UNIT_ASSERT(TBlobStorageGroupInfo::CheckFailModelForGroup(failed));
-        UNIT_ASSERT(TBlobStorageGroupInfo::CheckQuorumForGroup(~failed));
+        UNIT_ASSERT(TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(failed));
+        UNIT_ASSERT(TBlobStorageGroupInfo::CheckGeometryQuorumForGroup(~failed));
         UNIT_ASSERT(oldInfo.CheckQuorumForFullSync(~failed));
         UNIT_ASSERT(!newInfo.CheckQuorumForFullSync(~failed));
 

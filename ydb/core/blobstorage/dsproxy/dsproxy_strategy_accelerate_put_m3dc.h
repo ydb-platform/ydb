@@ -59,8 +59,8 @@ public:
                         success, error, degraded);
                 // check for failure tolerance; we issue ERROR in case when it is not possible to achieve success condition in
                 // any way; also check if we have already finished writing replicas
-                if (TBlobStorageGroupInfo::CheckFailModelForSubgroup(error)) {
-                    if (TBlobStorageGroupInfo::CheckQuorumForSubgroup(success)) {
+                if (TBlobStorageGroupInfo::CheckGeometryFailModelForSubgroup(error)) {
+                    if (TBlobStorageGroupInfo::CheckGeometryQuorumForSubgroup(success)) {
                         // OK
                         return EStrategyOutcome::DONE;
                     }

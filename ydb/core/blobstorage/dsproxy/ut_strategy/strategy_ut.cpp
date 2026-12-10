@@ -182,10 +182,10 @@ void RunStrategyTest(TBlobStorageGroupType type) {
             }
 
             if (outcome == EStrategyOutcome::DONE) {
-                Y_ABORT_UNLESS(TBlobStorageGroupInfo::CheckFailModelForGroup(sureFailedDisks));
+                Y_ABORT_UNLESS(TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(sureFailedDisks));
                 break;
             } else if (outcome == EStrategyOutcome::ERROR) {
-                Y_ABORT_UNLESS(!TBlobStorageGroupInfo::CheckFailModelForGroup(failedDisks));
+                Y_ABORT_UNLESS(!TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(failedDisks));
                 break;
             } else if (outcome != EStrategyOutcome::IN_PROGRESS) {
                 Y_ABORT("unexpected EStrategyOutcome");

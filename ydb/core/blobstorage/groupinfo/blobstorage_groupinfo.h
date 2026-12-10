@@ -366,12 +366,12 @@ public:
     };
 
     // Geometry checks use the topology of the supplied disk or domain set.
-    static bool CheckFailModelForSubgroup(const TSubgroupVDisks& failedDisks);
-    static bool CheckFailModelForGroup(const TGroupVDisks& failedDisks);
-    static bool CheckFailModelForGroupDomains(const TGroupFailDomains& failedDomains);
-    static bool CheckQuorumForSubgroup(const TSubgroupVDisks& disks);
-    static bool CheckQuorumForGroup(const TGroupVDisks& disks);
-    static bool CheckQuorumForGroupDomains(const TGroupFailDomains& domains);
+    static bool CheckGeometryFailModelForSubgroup(const TSubgroupVDisks& failedDisks);
+    static bool CheckGeometryFailModelForGroup(const TGroupVDisks& failedDisks);
+    static bool CheckGeometryFailModelForGroupDomains(const TGroupFailDomains& failedDomains);
+    static bool CheckGeometryQuorumForSubgroup(const TSubgroupVDisks& disks);
+    static bool CheckGeometryQuorumForGroup(const TGroupVDisks& disks);
+    static bool CheckGeometryQuorumForGroupDomains(const TGroupFailDomains& domains);
     static bool IsDegraded(const TGroupVDisks& failedDisks);
     static bool OneStepFromDegradedOrWorse(const TGroupVDisks& failedDisks);
     static EBlobState GetBlobState(const TSubgroupPartLayout& parts, const TSubgroupVDisks& failedDisks);

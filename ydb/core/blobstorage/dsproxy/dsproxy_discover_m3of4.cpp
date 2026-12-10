@@ -219,7 +219,7 @@ public:
             case NKikimrProto::ERROR:
             case NKikimrProto::VDISK_ERROR_STATE:
                 FailedGroupDisks += {&Info->GetTopology(), vdiskId};
-                if (!TBlobStorageGroupInfo::CheckFailModelForGroup(FailedGroupDisks)) {
+                if (!TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(FailedGroupDisks)) {
                     return ReplyAndDie(NKikimrProto::ERROR, "failure model exceeded");
                 } else {
                     disk.State = EDiskState::FINISHED;

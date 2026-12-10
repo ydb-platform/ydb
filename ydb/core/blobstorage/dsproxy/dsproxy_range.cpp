@@ -42,7 +42,7 @@ class TBlobStorageGroupRangeRequest : public TBlobStorageGroupRequestActor {
 
     bool CheckRangeQuorum() const {
         if (Info->Type.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc) {
-            return TBlobStorageGroupInfo::CheckFailModelForGroup(IncompleteScanDisks);
+            return TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(IncompleteScanDisks);
         }
         return Info->CheckStartupFailModelForGroup(ForceBlockedGeneration ? IncompleteScanDisks : FailedVDisks)
             && Info->CheckReadFailModelForGroup(IncompleteScanDisks);

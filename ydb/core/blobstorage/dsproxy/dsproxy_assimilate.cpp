@@ -452,7 +452,7 @@ public:
         if (isMirror3dc) {
             hasQuorum = Info->CheckStartupFailModelForGroup(~disksWithData);
         } else {
-            hasQuorum = TBlobStorageGroupInfo::CheckQuorumForGroup(disksWithData);
+            hasQuorum = TBlobStorageGroupInfo::CheckGeometryQuorumForGroup(disksWithData);
         }
         if (!hasQuorum) {
             bool emptyResult = Result->Blocks.empty() && Result->Barriers.empty() && Result->Blobs.empty();

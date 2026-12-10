@@ -164,7 +164,7 @@ namespace NKikimr::NBsController {
         }
 
         void ProcessResult() {
-            if (!TBlobStorageGroupInfo::CheckFailModelForGroup(FailedGroupDisks)) {
+            if (!TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(FailedGroupDisks)) {
                 YDB_LOG_DEBUG("Reassigner ProcessResult quorum checker failed",
                     {"marker", "BSSH06"},
                     {"groupId", GroupId});
@@ -664,7 +664,7 @@ namespace NKikimr::NBsController {
                     continue;
                 }
 
-                if (!TBlobStorageGroupInfo::CheckFailModelForGroup(newNonReady | withUnavailabilityRisk)) {
+                if (!TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(newNonReady | withUnavailabilityRisk)) {
                     // risk of disintegration
                     continue;
                 }

@@ -982,7 +982,7 @@ public:
                     failed |= {Topology.get(), {(ui8)slot->RingIdx, (ui8)slot->FailDomainIdx, (ui8)slot->VDiskIdx}};
                 }
             }
-            if (TBlobStorageGroupInfo::CheckFailModelForGroupDomains(failed)) {
+            if (TBlobStorageGroupInfo::CheckGeometryFailModelForGroupDomains(failed)) {
                 SeenOperational = true;
             }
         }

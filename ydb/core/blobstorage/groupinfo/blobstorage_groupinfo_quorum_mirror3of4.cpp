@@ -5,7 +5,7 @@ namespace NKikimr::NQuorum {
 
 TBlobStorageGroupInfo::EBlobState GetMirror3of4BlobState(const TSubgroupPartLayout& parts,
         const TBlobStorageGroupInfo::TSubgroupVDisks& failedDisks) {
-    if (!TBlobStorageGroupInfo::CheckFailModelForSubgroup(failedDisks)) {
+    if (!TBlobStorageGroupInfo::CheckGeometryFailModelForSubgroup(failedDisks)) {
         return TBlobStorageGroupInfo::EBS_DISINTEGRATED;
     } else if (auto [data, any] = parts.GetMirror3of4State(); data >= 3 && any >= 5) {
         return TBlobStorageGroupInfo::EBS_FULL;

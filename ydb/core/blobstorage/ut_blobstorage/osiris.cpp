@@ -1053,7 +1053,7 @@ Y_UNIT_TEST_SUITE(Osiris) {
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), NKikimrProto::OK);
             initialLayout.AddItem(disk, disk % 3, info->Type);
         }
-        UNIT_ASSERT(TBlobStorageGroupInfo::CheckQuorumForSubgroup(
+        UNIT_ASSERT(TBlobStorageGroupInfo::CheckGeometryQuorumForSubgroup(
             initialLayout.GetInvolvedDisks(&info->GetTopology())));
         env.Sim(TDuration::Seconds(30));
 

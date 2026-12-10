@@ -102,7 +102,7 @@ Y_UNIT_TEST(OrdinaryErasuresRequireStorageQuorumAndMajority) {
         std::vector<ui64> accepted;
         for (ui64 mask = 0; mask <= fullMask; ++mask) {
             const auto disks = MakeDisks(info, mask);
-            const bool expected = TBlobStorageGroupInfo::CheckQuorumForGroup(disks)
+            const bool expected = TBlobStorageGroupInfo::CheckGeometryQuorumForGroup(disks)
                 && disks.GetNumSetItems() * 2 > total;
             UNIT_ASSERT_VALUES_EQUAL_C(HasVDiskLeaderQuorum(info, disks), expected,
                 "erasure# " << erasure << " mask# " << mask);

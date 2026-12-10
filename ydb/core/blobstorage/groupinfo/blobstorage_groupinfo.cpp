@@ -535,7 +535,7 @@ ui32 GetFailureTolerance(TBlobStorageGroupType type) {
 
 } // anonymous namespace
 
-bool TBlobStorageGroupInfo::CheckFailModelForSubgroup(const TSubgroupVDisks& failedDisks) {
+bool TBlobStorageGroupInfo::CheckGeometryFailModelForSubgroup(const TSubgroupVDisks& failedDisks) {
     const auto& type = failedDisks.GetTopology()->GType;
     if (type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc) {
         return NQuorum::CheckMirror3dcFailModelForSubgroup(failedDisks);
@@ -543,12 +543,12 @@ bool TBlobStorageGroupInfo::CheckFailModelForSubgroup(const TSubgroupVDisks& fai
     return failedDisks.GetNumSetItems() <= GetFailureTolerance(type);
 }
 
-bool TBlobStorageGroupInfo::CheckFailModelForGroup(const TGroupVDisks& failedDisks) {
-    return CheckFailModelForGroupDomains(TGroupFailDomains::CreateFromGroupDiskSet(failedDisks,
+bool TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(const TGroupVDisks& failedDisks) {
+    return CheckGeometryFailModelForGroupDomains(TGroupFailDomains::CreateFromGroupDiskSet(failedDisks,
         TGroupFailDomains::EDiskCondition::ANY));
 }
 
-bool TBlobStorageGroupInfo::CheckFailModelForGroupDomains(const TGroupFailDomains& failedDomains) {
+bool TBlobStorageGroupInfo::CheckGeometryFailModelForGroupDomains(const TGroupFailDomains& failedDomains) {
     const auto& type = failedDomains.GetTopology()->GType;
     if (type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc) {
         return NQuorum::CheckMirror3dcFailModelForGroupDomains(failedDomains);
@@ -556,20 +556,20 @@ bool TBlobStorageGroupInfo::CheckFailModelForGroupDomains(const TGroupFailDomain
     return failedDomains.GetNumSetItems() <= GetFailureTolerance(type);
 }
 
-bool TBlobStorageGroupInfo::CheckQuorumForSubgroup(const TSubgroupVDisks& disks) {
+bool TBlobStorageGroupInfo::CheckGeometryQuorumForSubgroup(const TSubgroupVDisks& disks) {
     if (disks.GetTopology()->GType.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc) {
         return NQuorum::CheckMirror3dcQuorumForSubgroup(disks);
     }
-    return CheckFailModelForSubgroup(~disks);
+    return CheckGeometryFailModelForSubgroup(~disks);
 }
 
-bool TBlobStorageGroupInfo::CheckQuorumForGroup(const TGroupVDisks& disks) {
-    return CheckQuorumForGroupDomains(TGroupFailDomains::CreateFromGroupDiskSet(disks,
+bool TBlobStorageGroupInfo::CheckGeometryQuorumForGroup(const TGroupVDisks& disks) {
+    return CheckGeometryQuorumForGroupDomains(TGroupFailDomains::CreateFromGroupDiskSet(disks,
         TGroupFailDomains::EDiskCondition::ALL));
 }
 
-bool TBlobStorageGroupInfo::CheckQuorumForGroupDomains(const TGroupFailDomains& domains) {
-    return CheckFailModelForGroupDomains(~domains);
+bool TBlobStorageGroupInfo::CheckGeometryQuorumForGroupDomains(const TGroupFailDomains& domains) {
+    return CheckGeometryFailModelForGroupDomains(~domains);
 }
 
 bool TBlobStorageGroupInfo::IsDegraded(const TGroupVDisks& failedDisks) {

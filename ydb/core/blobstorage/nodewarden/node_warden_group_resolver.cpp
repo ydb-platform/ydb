@@ -259,7 +259,7 @@ namespace NKikimr::NStorage {
                         received |= {&topology, info->GetVDiskId(i)};
                     }
                 }
-                if (!TBlobStorageGroupInfo::CheckQuorumForGroup(received)) {
+                if (!TBlobStorageGroupInfo::CheckGeometryQuorumForGroup(received)) {
                     result = nullptr;
                 }
             }

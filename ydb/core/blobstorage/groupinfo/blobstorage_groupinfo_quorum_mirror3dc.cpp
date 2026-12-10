@@ -384,13 +384,13 @@ std::optional<TBlobStorageGroupInfo::TBlobQuorum> TBlobStorageGroupInfo::Prepare
 bool TBlobStorageGroupInfo::CheckReadFailModelForGroup(const TGroupVDisks& failedDisks) const {
     Y_ABORT_UNLESS(!IsBridged() || IsInlinePile());
     if (Type.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc) {
-        return CheckFailModelForGroup(failedDisks);
+        return CheckGeometryFailModelForGroup(failedDisks);
     }
     if (failedDisks.GetTopology() != Topology.get()) {
         return false;
     }
     if (Topology->GetTotalFailRealmsNum() != 3) {
-        return CheckFailModelForGroup(failedDisks);
+        return CheckGeometryFailModelForGroup(failedDisks);
     }
     return Mirror3dcQuorum && !Mirror3dcQuorum->CheckCounts(CountFailedDomainsByRealm(failedDisks),
         Mirror3dcQuorum->GetEnsuredLayout(), TBlobQuorum::EParticipants::Read);
@@ -399,13 +399,13 @@ bool TBlobStorageGroupInfo::CheckReadFailModelForGroup(const TGroupVDisks& faile
 bool TBlobStorageGroupInfo::CheckStartupFailModelForGroup(const TGroupVDisks& failedDisks) const {
     Y_ABORT_UNLESS(!IsBridged() || IsInlinePile());
     if (Type.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc) {
-        return CheckFailModelForGroup(failedDisks);
+        return CheckGeometryFailModelForGroup(failedDisks);
     }
     if (failedDisks.GetTopology() != Topology.get()) {
         return false;
     }
     if (Topology->GetTotalFailRealmsNum() != 3) {
-        return CheckFailModelForGroup(failedDisks);
+        return CheckGeometryFailModelForGroup(failedDisks);
     }
     return Mirror3dcQuorum && Mirror3dcQuorum->HasStartupQuorum(CountFailedDomainsByRealm(failedDisks));
 }
@@ -413,7 +413,7 @@ bool TBlobStorageGroupInfo::CheckStartupFailModelForGroup(const TGroupVDisks& fa
 bool TBlobStorageGroupInfo::CheckQuorumForFullSync(const TGroupVDisks& syncedDisks) const {
     Y_ABORT_UNLESS(!IsBridged() || IsInlinePile());
     if (Type.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc) {
-        return CheckQuorumForGroup(syncedDisks);
+        return CheckGeometryQuorumForGroup(syncedDisks);
     }
     return Mirror3dcQuorum && syncedDisks.GetTopology() == Topology.get()
         && Mirror3dcQuorum->HasStartupQuorum(CountFailedDomainsByRealm(~syncedDisks));

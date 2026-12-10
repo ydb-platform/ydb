@@ -644,7 +644,7 @@ int main(int argc, char **argv) {
             const bool phantomLike = seenDisks != blob.Info.Nodes;
 
             if (phantomLike || numParts < type.MinimalRestorablePartCount() || numLocalParts < type.MinimalRestorablePartCount() ||
-                    !TBlobStorageGroupInfo::CheckFailModelForSubgroup(~TBlobStorageGroupInfo::TSubgroupVDisks::CreateFromMask(
+                    !TBlobStorageGroupInfo::CheckGeometryFailModelForSubgroup(~TBlobStorageGroupInfo::TSubgroupVDisks::CreateFromMask(
                     &topology, blob.Info.Nodes))) {
                 // looks like phantom blob -- count found parts as trash
                 for (ui32 partIdx = 0; partIdx < TotalPartCount; ++partIdx) {

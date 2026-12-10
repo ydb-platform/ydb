@@ -722,6 +722,89 @@ Y_UNIT_TEST_SUITE(TWriteRequestWithPBufferReplicationTest)
         UNIT_ASSERT_VALUES_EQUAL(S_OK, response.Error.GetCode());
     }
 
+    Y_UNIT_TEST_F(
+        ShouldReplaceUndeliveredIndirectWithDirect,
+        TWriteRequestTestFixture)
+    {
+        Init();
+
+        THostIndex coordinator = 255;
+        TVector<THostIndex> directHosts;
+
+        DirectBlockGroup->WriteBlocksToManyPBuffersHandler =
+            [&](ui32,
+                THostIndex coordinatorHostIndex,
+                THostMask,
+                TPBufferKey,
+                TBlockRange16,
+                TDuration,
+                const TGuardedSgList&,
+                const TBlockChecksums&,
+                const NWilson::TTraceId&,
+                IDirectBlockGroup::TWriteBlocksToManyPBuffersCallback callback)
+        {
+            coordinator = coordinatorHostIndex;
+            ManyPBufferCallback = std::move(callback);
+        };
+
+        DirectBlockGroup->WriteBlocksToPBufferHandler =
+            [&](ui32 vChunkIndex,
+                THostIndex hostIndex,
+                TPBufferKey,
+                TBlockRange16 range,
+                const TGuardedSgList&,
+                const TBlockChecksums&,
+                const NWilson::TTraceId&)
+        {
+            UNIT_ASSERT_VALUES_EQUAL(
+                VChunkConfig.GetVChunkIndex(),
+                vChunkIndex);
+            UNIT_ASSERT_VALUES_EQUAL(ExpectedRange, range);
+
+            directHosts.push_back(hostIndex);
+            auto response = NewPromise<TDBGWriteBlocksResponse>();
+            DirectWritePromises.push_back(response);
+            return response.GetFuture();
+        };
+
+        auto writeRequest = CreateRequestExecutor(
+            MakeWriteTestRequestHeaders(Range, BlockSize),
+            EWriteMode::IndirectWrite);
+        writeRequest->Run();
+
+        TDBGWriteBlocksToManyPBuffersResponse manyResponse;
+        const THostIndex desired[] = {0, 1, 2};
+        for (auto host: desired) {
+            manyResponse.Responses.push_back(
+                {.HostIndex = host,
+                 .Error = host == coordinator ? MakeError(E_FAIL)
+                                              : MakeCoordinatorFailedError()});
+        }
+        ManyPBufferCallback(std::move(manyResponse));
+
+        UNIT_ASSERT_VALUES_EQUAL(false, WriteClient->Response.has_value());
+        UNIT_ASSERT_VALUES_EQUAL(3, directHosts.size());
+
+        bool wroteOtherDesired = false;
+        for (auto host: directHosts) {
+            UNIT_ASSERT_VALUES_UNEQUAL(coordinator, host);
+            if (host < DefaultPrimaryCount) {
+                wroteOtherDesired = true;
+            }
+        }
+        UNIT_ASSERT(wroteOtherDesired);
+
+        for (auto& promise: DirectWritePromises) {
+            promise.SetValue(CreateOkDirectResponse());
+        }
+
+        UNIT_ASSERT_VALUES_EQUAL(true, WriteClient->Response.has_value());
+        const auto& reply = *WriteClient->Response;
+        UNIT_ASSERT_VALUES_EQUAL(S_OK, reply.Error.GetCode());
+        UNIT_ASSERT(!reply.CompletedWrites.Get(coordinator));
+        UNIT_ASSERT_VALUES_EQUAL(3, reply.CompletedWrites.Count());
+    }
+
     Y_UNIT_TEST_F(ShouldWorkWithMultipleResponses, TWriteRequestTestFixture)
     {
         Init();

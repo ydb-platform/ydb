@@ -25,12 +25,12 @@ using TAsyncListEndpointsResult = NThreading::TFuture<TListEndpointsResult>;
 
 class TEndpointPool {
 public:
-    explicit TEndpointPool(const IInternalClient* client);
+    TEndpointPool(const IInternalClient* client, TDuration closeTimeout);
     std::vector<std::string> Update(const Ydb::Discovery::ListEndpointsResult& result);
     TEndpointRecord GetEndpoint(const TEndpointKey& preferredEndpoint, bool onlyPreferred = false) const;
     TDuration TimeSinceLastUpdate() const;
     void InvalidateSnapshot() { LastUpdateTime_ = 0; }
-    void BanEndpoint(const std::string& endpoint);
+    void BanEndpoint(const TEndpointKey& endpoint);
     void BanNodeId(std::uint64_t nodeId);
     int GetPessimizationRatio();
     bool LinkObjToEndpoint(const TEndpointKey& endpoint, TEndpointObj* obj, const void* tag);
@@ -48,6 +48,7 @@ private:
                              const std::unordered_map<std::string, Ydb::Bridge::PileState>& pileStates) const;
     EPileState GetPileState(const Ydb::Bridge::PileState::State& state) const;
 private:
+    const TDuration CloseTimeout_;
     TEndpointElectorSafe Elector_;
     std::atomic_uint64_t LastUpdateTime_;
     const TBalancingPolicy::TImpl BalancingPolicy_;

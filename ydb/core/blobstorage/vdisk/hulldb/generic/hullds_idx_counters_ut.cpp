@@ -105,7 +105,7 @@ Y_UNIT_TEST_SUITE(TLevelIndexMonitoring) {
             },
         };
         TRecordMergerCallback<TKeyLogoBlob, TMemRecLogoBlob, decltype(read)> merger(&read, groupType);
-        it.PutToMerger(&merger);
+        it.PutToMergerAndAdvance(&merger);
         merger.Finish();
         UNIT_ASSERT_VALUES_EQUAL(actual, original);
 

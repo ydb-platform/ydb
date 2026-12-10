@@ -6,6 +6,7 @@ PEERDIR(
 )
 
 SRCS(
+    bridge_list_ut.cpp
     bridge_ut.cpp
     cluster_ut.cpp
     oidc_credentials_ut.cpp

@@ -5,6 +5,7 @@
 #include <ydb/core/control/immediate_control_board_impl.h>
 #include <ydb/core/control/lib/dynamic_control_board_impl.h>
 #include <ydb/core/mon/mon.h>
+#include <ydb/core/base/bootstrapper_tablet_type.h>
 #include <ydb/core/base/appdata.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 
@@ -640,46 +641,9 @@ public:
 
 
 TTabletTypes::EType BootstrapperTypeToTabletType(ui32 type) {
-    switch (type) {
-    case NKikimrConfig::TBootstrap::TX_DUMMY:
-        return TTabletTypes::Dummy;
-    case NKikimrConfig::TBootstrap::HIVE:
-    case NKikimrConfig::TBootstrap::FLAT_HIVE:
-        return TTabletTypes::Hive;
-    case NKikimrConfig::TBootstrap::TX_COORDINATOR:
-    case NKikimrConfig::TBootstrap::FLAT_TX_COORDINATOR:
-        return TTabletTypes::Coordinator;
-    case NKikimrConfig::TBootstrap::TX_MEDIATOR:
-        return TTabletTypes::Mediator;
-    case NKikimrConfig::TBootstrap::BS_DOMAINCONTROLLER:
-    case NKikimrConfig::TBootstrap::FLAT_BS_CONTROLLER:
-        return TTabletTypes::BSController;
-    case NKikimrConfig::TBootstrap::DATASHARD:
-    case NKikimrConfig::TBootstrap::FAKE_DATASHARD:
-        return TTabletTypes::DataShard;
-    case NKikimrConfig::TBootstrap::SCHEMESHARD:
-    case NKikimrConfig::TBootstrap::FLAT_SCHEMESHARD:
-        return TTabletTypes::SchemeShard;
-    case NKikimrConfig::TBootstrap::KEYVALUEFLAT:
-        return TTabletTypes::KeyValue;
-    case NKikimrConfig::TBootstrap::TX_PROXY:
-    case NKikimrConfig::TBootstrap::FLAT_TX_PROXY:
-    case NKikimrConfig::TBootstrap::TX_ALLOCATOR:
-        return TTabletTypes::TxAllocator;
-    case NKikimrConfig::TBootstrap::CMS:
-        return TTabletTypes::Cms;
-    case NKikimrConfig::TBootstrap::NODE_BROKER:
-        return TTabletTypes::NodeBroker;
-    case NKikimrConfig::TBootstrap::TENANT_SLOT_BROKER:
-        return TTabletTypes::TenantSlotBroker;
-    case NKikimrConfig::TBootstrap::CONSOLE:
-        return TTabletTypes::Console;
-    case NKikimrConfig::TBootstrap::DBS_CONTROLLER:
-        return TTabletTypes::DbsController;
-    default:
-        Y_ABORT("unknown tablet type");
-    }
-    return TTabletTypes::TypeInvalid;
+    const auto tabletType = TryBootstrapperTypeToTabletType(type);
+    Y_ABORT_UNLESS(tabletType != TTabletTypes::TypeInvalid, "unknown tablet type");
+    return tabletType;
 }
 
 TIntrusivePtr<TTabletSetupInfo> MakeTabletSetupInfo(

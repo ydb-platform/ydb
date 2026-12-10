@@ -436,7 +436,8 @@ namespace NKikimr::NStorage {
         try {
             auto load = [&](const TString& yaml, ui64& version, const char *expectedKind) {
                 state = TStringBuilder() << "loading " << expectedKind << " YAML";
-                NJson::TJsonValue json = NYaml::Yaml2Json(YAML::Load(yaml), true);
+                const auto document = YAML::Load(yaml);
+                NJson::TJsonValue json = NYaml::Yaml2Json(document, true);
 
                 state = TStringBuilder() << "extracting " << expectedKind << " metadata";
                 if (!json.Has("metadata") || !json["metadata"].IsMap()) {
@@ -448,8 +449,9 @@ namespace NKikimr::NStorage {
                     throw yexception() << "missing or invalid kind provided";
                 }
                 version = metadata["version"].GetUIntegerRobust();
-                if (metadata.Has("cluster") && metadata["cluster"] != AppData()->ClusterName) {
-                    throw yexception() << "cluster name mismatch: provided# " << metadata["cluster"]
+                const TString clusterName(document["metadata"]["cluster"].Scalar());
+                if (clusterName != AppData()->ClusterName) {
+                    throw yexception() << "cluster name mismatch: provided# " << NJson::TJsonValue(clusterName)
                         << " expected# " << AppData()->ClusterName;
                 }
 

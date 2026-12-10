@@ -1,4 +1,8 @@
 {
+    "DynamicLibrary": {
+        "description": "PRAGMA DynamicLibrary and DynamicImport",
+        "min_langver": "max"
+    },
     "Experiments": {
         "min_langver": "max",
         "is_backport_allowed": true

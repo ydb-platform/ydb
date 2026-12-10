@@ -811,6 +811,16 @@
                 "ColumnId": 32,
                 "ColumnName": "BackupPileName",
                 "ColumnType": "String"
+            },
+            {
+                "ColumnId": 33,
+                "ColumnName": "VDiskFreshLogoBlobBTreeNumLeadingDisks",
+                "ColumnType": "Uint32"
+            },
+            {
+                "ColumnId": 34,
+                "ColumnName": "MinHugeBlobSizeInBytes",
+                "ColumnType": "Uint32"
             }
         ],
         "ColumnsDropped": [],
@@ -848,7 +858,9 @@
                     29,
                     30,
                     31,
-                    32
+                    32,
+                    33,
+                    34
                 ],
                 "RoomID": 0,
                 "Codec": 0,

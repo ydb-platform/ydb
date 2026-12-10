@@ -1,3 +1,4 @@
+#include <ydb/core/protos/kqp_physical_types.pb.h>
 #include <ydb/core/resource_pools/regex_predicate.h>
 
 #include <ydb/library/yql/providers/pq/proto/dq_io.pb.h>

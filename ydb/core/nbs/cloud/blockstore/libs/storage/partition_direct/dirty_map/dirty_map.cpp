@@ -358,7 +358,8 @@ void TBlocksDirtyMap::WriteFinished(
     TPBufferKey pBufferKey,
     TBlockRange16 range,
     THostMask requested,
-    THostMask confirmed)
+    THostMask confirmed,
+    THostMask fullyAnswered)
 {
     // Every write is pre-registered as pending at generation time (see
     // RegisterInflightWrite), so the entry always exists here.
@@ -378,7 +379,7 @@ void TBlocksDirtyMap::WriteFinished(
         return;
     }
 
-    inflightItem.OnWritten(requested, confirmed);
+    inflightItem.OnWritten(requested, confirmed, fullyAnswered);
 }
 
 void TBlocksDirtyMap::FlushFinished(
@@ -462,21 +463,21 @@ void TBlocksDirtyMap::EraseFinished(
     MaybeAdvanceRestoreBarrier();
 }
 
-void TBlocksDirtyMap::UpdateBelatedEraseQueue(
-    THostMask completedWrites,
-    TPBufferKey pBufferKey)
+void TBlocksDirtyMap::OnBelatedWrite(
+    TPBufferKey pBufferKey,
+    THostMask confirmed,
+    THostMask fullyAnswered)
 {
-    const auto item = Inflight.GetValue(pBufferKey);
-    const bool unknownLsn = item == std::nullopt;
-    const bool erasingInProgress =
-        item &&
-        (item->Value.GetState() == TInflightInfo::EState::PBufferErasing ||
-         item->Value.GetState() == TInflightInfo::EState::PBufferErased);
+    if (auto item = Inflight.GetValue(pBufferKey)) {
+        item->Value.MarkFullyAnswered(fullyAnswered);
+        return;
+    }
 
-    if (unknownLsn || erasingInProgress) {
-        ReadyToEraseBelated.emplace(TInfoEraseBelated{
-            .PBufferKey = pBufferKey,
-            .Hosts = completedWrites});
+    // A copy is erased only from a host whose writes have all answered.
+    const auto hostsToErase = confirmed.LogicalAnd(fullyAnswered);
+    if (!hostsToErase.Empty()) {
+        ReadyToEraseBelated.emplace(
+            TInfoEraseBelated{.PBufferKey = pBufferKey, .Hosts = hostsToErase});
     }
 }
 

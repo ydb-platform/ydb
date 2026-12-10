@@ -66,6 +66,14 @@ class TInjectedGeneratedUdf final : public NUdf::IUdfModule {
     void CleanupOnTerminate() const override {}
 };
 
+void RegisterInjectedGeneratedUdf(const NMiniKQL::IFunctionRegistry* registry) {
+    auto* mutableRegistry = const_cast<NMiniKQL::IMutableFunctionRegistry*>(
+        dynamic_cast<const NMiniKQL::IMutableFunctionRegistry*>(registry));
+    UNIT_ASSERT(mutableRegistry);
+    mutableRegistry->AddModule(TString(NMiniKQL::StaticModulePrefix) + InjectedModuleName, TString(InjectedModuleName),
+        new TInjectedGeneratedUdf);
+}
+
 static NKikimrConfig::TAppConfig GeneratedColumnsAppConfig(bool enableIndexStreamWrite = true) {
     NKikimrConfig::TAppConfig appConfig;
     appConfig.MutableFeatureFlags()->SetEnableGeneratedStored(true);
@@ -1766,12 +1774,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
 
     Y_UNIT_TEST(AlterAddUsesNativeRuntimeUdfAndRejectsWasm) {
         TKikimrRunner kikimr(TKikimrSettings(GeneratedColumnsAppConfig()).SetWithSampleTables(false).SetUseRealThreads(false));
-        const auto* readOnlyRegistry = kikimr.GetTestServer().GetFunctionRegistry();
-        auto* registry = const_cast<NMiniKQL::IMutableFunctionRegistry*>(
-            dynamic_cast<const NMiniKQL::IMutableFunctionRegistry*>(readOnlyRegistry));
-        UNIT_ASSERT(registry);
-        registry->AddModule(TString(NMiniKQL::StaticModulePrefix) + InjectedModuleName, TString(InjectedModuleName),
-            new TInjectedGeneratedUdf);
+        RegisterInjectedGeneratedUdf(kikimr.GetTestServer().GetFunctionRegistry());
 
         auto client = kikimr.GetQueryClient();
         const auto exec = [&](const TString& query) { return ExecuteOnRuntime(kikimr, client, query); };
@@ -1802,6 +1805,50 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         const auto result = ExecuteOnRuntime(kikimr, client, "ALTER TABLE WasmTarget ADD COLUMN " + column + ";", false);
         UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "WASM UDFs are not supported in ADD GENERATED STORED expressions");
         UNIT_ASSERT_VALUES_EQUAL(builds, 0u);
+    }
+
+    Y_UNIT_TEST(AlterAddMissingRuntimeUdfRollsBack) {
+        TKikimrRunner kikimr(TKikimrSettings(GeneratedColumnsAppConfig()).SetWithSampleTables(false).SetUseRealThreads(false));
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto& appData = runtime.GetAppData();
+        const auto* registry = appData.FunctionRegistry;
+        const auto registryWithoutUdf = registry->Clone();
+        RegisterInjectedGeneratedUdf(registry);
+
+        auto client = kikimr.GetQueryClient();
+        const auto exec = [&](const TString& query) { return ExecuteOnRuntime(kikimr, client, query); };
+        exec("CREATE TABLE Building(k Int32 NOT NULL, a Int32 NOT NULL, PRIMARY KEY(k));");
+        exec("UPSERT INTO Building(k,a) VALUES(1,7),(2,41);");
+        const TString alter = R"(
+            ALTER TABLE Building ADD COLUMN g Int32 NOT NULL
+                GENERATED ALWAYS AS (InjectedForGenerated::Increment(a)) STORED;
+        )";
+
+        {
+            // KQP resolves the UDF before the shard receives the serialized program.
+            bool scanStarted = false;
+            auto observer = runtime.AddObserver<TEvDataShard::TEvBuildIndexCreateRequest>([&](const auto& event) {
+                if (IsGeneratedScan(event->Get()->Record)) {
+                    scanStarted = true;
+                    appData.FunctionRegistry = registryWithoutUdf.Get();
+                }
+            });
+            Y_DEFER { appData.FunctionRegistry = registry; };
+
+            const auto result = ExecuteOnRuntime(kikimr, client, alter, false);
+            const auto issues = result.GetIssues().ToString();
+            UNIT_ASSERT_C(scanStarted, issues);
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::PRECONDITION_FAILED, issues);
+            UNIT_ASSERT_STRING_CONTAINS(issues, "Failed to prepare generated column program");
+            UNIT_ASSERT_STRING_CONTAINS(issues, "Failed to find UDF function InjectedForGenerated.Increment");
+        }
+
+        const auto rows = exec("SELECT * FROM Building ORDER BY k;");
+        CompareYson("[[7;1];[41;2]]", FormatResultSetYson(rows.GetResultSet(0)));
+
+        exec(alter);
+        const auto rebuilt = exec("SELECT k,g FROM Building ORDER BY k;");
+        CompareYson("[[1;8];[2;42]]", FormatResultSetYson(rebuilt.GetResultSet(0)));
     }
 
     Y_UNIT_TEST(AlterAddCompilerParity) {

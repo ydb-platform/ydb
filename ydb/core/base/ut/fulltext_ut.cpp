@@ -1166,9 +1166,13 @@ Y_UNIT_TEST_SUITE(NFulltext) {
         analyzers.set_use_filter_ngram(true);
         analyzers.set_filter_ngram_min_length(3);
         analyzers.set_filter_ngram_max_length(3);
+        UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms(R"(%releases!!\yt%)", "LIKE", '!', analyzers),
+                                 Analyze(R"(releases!\yt)", analyzers));
+        UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms(R"(%releases!!\yt%)", "ILIKE", '!', analyzers),
+                                 (TVector<TString>{"rel", "ele", "lea", R"(!\y)", R"(\yt)"}));
+        UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms(R"(%ΣΣΣ!!\%)", "ILIKE", '!', analyzers),
+                                 (TVector<TString>{}));
         for (const auto* mode : {"LIKE", "ILIKE"}) {
-            UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms(R"(%releases!!\yt%)", mode, '!', analyzers),
-                                     Analyze(R"(releases!\yt)", analyzers));
             UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms(R"(%abc%def!!!\%tail)", mode, '!', analyzers),
                                      (TVector<TString>{}));
             for (const char escape : {'%', '_'}) {

@@ -3193,7 +3193,8 @@ Y_UNIT_TEST(NgramScanFallback) {
     UpsertTexts(db);
     auto upsert = db.ExecuteQuery(R"sql(
         UPSERT INTO `/Root/Texts` (Key, Text) VALUES
-            (0, NULL), (1, ""), (2, "unrelated RELEASES!\\ydb"), (500, "ab"), (600, "é");
+            (0, NULL), (1, ""), (2, "unrelated RELEASES!\\ydb"), (500, "ab"),
+            (600, "é releaſeſ!\\ydb"u);
     )sql", NQuery::TTxControl::NoTx()).ExtractValueSync();
     UNIT_ASSERT_VALUES_EQUAL_C(upsert.GetStatus(), EStatus::SUCCESS, upsert.GetIssues().ToString());
 
@@ -3274,11 +3275,15 @@ Y_UNIT_TEST(NgramScanFallback) {
         const auto escapedFallback = FindPlanNodeByKv(escapedPlan, "IndexSelectionInfo", fallbackInfo);
         UNIT_ASSERT_VALUES_EQUAL(escapedFallback["Name"].GetStringSafe(), "TableFullScan");
 
+        // RE2 matches long s (ſ) in row 600, but the lowercase index keeps it distinct from s.
+        const auto pairedPrimary = execute("PRIMARY KEY", escapedLike, pairedEscape);
+        const auto expected = FormatResultSetYson(pairedPrimary.GetResultSet(0));
+        CompareYson("[[[2u]];[[600u]]]", expected);
         const auto indexed = execute("fulltext_idx", escapedLike, pairedEscape);
-        CompareYson("[[[2u]]]", FormatResultSetYson(indexed.GetResultSet(0)));
-        AssertTableStats(indexed, "/Root/Texts", {.ExpectedReads = 1});
+        CompareYson(expected, FormatResultSetYson(indexed.GetResultSet(0)));
+        AssertTableStats(indexed, "/Root/Texts", {.ExpectedReads = 2});
         const auto scanned = execute("fulltext_idx", escapedLike, R"(%releases!!!\ydb%)");
-        CompareYson("[[[2u]]]", FormatResultSetYson(scanned.GetResultSet(0)));
+        CompareYson(expected, FormatResultSetYson(scanned.GetResultSet(0)));
         AssertTableStats(scanned, "/Root/Texts", {.ExpectedReads = 9});
         AssertTableStats(scanned, postingTable, {.ExpectedReads = 0});
 

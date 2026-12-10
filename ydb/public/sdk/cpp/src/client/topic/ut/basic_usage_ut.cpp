@@ -1627,6 +1627,71 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
         UNIT_ASSERT_C(producer->Close(TDuration::Seconds(30)).IsSuccess(), "Failed to close producer");
     }
 
+    Y_UNIT_TEST(Producer_RetryTransactionAfterPartitionSplit) {
+        auto settings = TTopicSdkTestSetup::MakeServerSettings();
+        settings.PQConfig.SetUseSrcIdMetaMappingInFirstClass(true);
+        TTopicSdkTestSetup setup{TEST_CASE_NAME, settings, false};
+        setup.CreateTopicWithAutoscale(TEST_TOPIC, TEST_CONSUMER, 1, 2);
+
+        auto client = setup.MakeClient();
+        const auto topicPath = setup.GetTopicPath(TEST_TOPIC);
+        auto sessionResult = setup.MakeTableClient().CreateSession().GetValueSync();
+        UNIT_ASSERT_C(sessionResult.IsSuccess(), sessionResult.GetIssues().ToString());
+        auto session = sessionResult.GetSession();
+
+        TProducerSettings writeSettings;
+        writeSettings.Path(topicPath)
+            .Codec(ECodec::RAW)
+            .ProducerIdPrefix("transactional_split_producer")
+            .PartitionChooserStrategy(TProducerSettings::EPartitionChooserStrategy::Bound)
+            .PartitioningKeyHasher([](std::string_view key) { return std::string(key); })
+            .MaxBlockTimeout(TDuration::Seconds(30));
+
+        const std::string payload = "transactional message";
+        const auto stageTransaction = [&] {
+            auto begin = session.BeginTransaction().GetValueSync();
+            UNIT_ASSERT_C(begin.IsSuccess(), begin.GetIssues().ToString());
+            auto tx = begin.GetTransaction();
+            auto producer = client.CreateProducer(writeSettings);
+            for (ui64 seqNo = 1; seqNo <= 2; ++seqNo) {
+                auto message = CreateMessage(payload, "z", seqNo);
+                message.Tx(tx);
+                UNIT_ASSERT_C(producer->Write(std::move(message)).IsQueued(), "Failed to queue transactional message");
+            }
+            auto flush = producer->Flush();
+            UNIT_ASSERT_C(flush.Wait(TDuration::Seconds(30)), "Timed out waiting for transactional writes");
+            UNIT_ASSERT_C(flush.GetValue().IsSuccess(), "Failed to flush transactional writes");
+            UNIT_ASSERT_C(producer->Close(TDuration::Seconds(30)).IsSuccess(), "Failed to close producer");
+            return tx;
+        };
+
+        auto tx = stageTransaction();
+        ui64 schemaTxId = 1006;
+        NKikimr::NPQ::NTest::SplitPartition(setup, schemaTxId, 0, "m");
+
+        auto commit = tx.Commit().GetValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(commit.GetStatus(), EStatus::ABORTED, commit.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(commit.GetIssues().ToString(), "Partition 0 is inactive");
+
+        auto retry = stageTransaction();
+        auto retryCommit = retry.Commit().GetValueSync();
+        UNIT_ASSERT_C(retryCommit.IsSuccess(), retryCommit.GetIssues().ToString());
+
+        auto describe = client.DescribeTopic(topicPath, TDescribeTopicSettings().IncludeStats(true)).GetValueSync();
+        UNIT_ASSERT_C(describe.IsSuccess(), describe.GetIssues().ToString());
+        const auto& partitions = describe.GetTopicDescription().GetPartitions();
+        UNIT_ASSERT_VALUES_EQUAL(partitions.size(), 3);
+        for (const auto& partition : partitions) {
+            const auto& stats = partition.GetPartitionStats();
+            UNIT_ASSERT(stats);
+            // Only the child containing key "z" should have any committed messages.
+            const bool receivesRetry = partition.GetActive() && partition.GetFromBound().value_or("") == "m";
+            UNIT_ASSERT_VALUES_EQUAL_C(stats->GetEndOffset(), receivesRetry ? 2u : 0u,
+                "Unexpected end offset in partition " << partition.GetPartitionId());
+        }
+        ReadMessagesAndAssertOrderedBySeqNo(client, topicPath, TEST_CONSUMER, payload, 2);
+    }
+
     Y_UNIT_TEST(Producer_CloseTimeout) {
         TTopicSdkTestSetup setup{TEST_CASE_NAME, TTopicSdkTestSetup::MakeServerSettings(), false};
         setup.CreateTopic(TEST_TOPIC, TEST_CONSUMER, 3);

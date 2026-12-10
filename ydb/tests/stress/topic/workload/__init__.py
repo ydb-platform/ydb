@@ -616,6 +616,7 @@ class YdbTopicWorkload(WorkloadBase):
                 producers=1,
                 keyed_writes=True,
                 producer_keys_count=producer_keys_count,
+                use_tx=False,
             )
 
             parents_by_partition, end_offsets = self._describe_partition_tree(topic_name)

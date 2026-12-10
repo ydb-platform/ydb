@@ -1434,6 +1434,11 @@ void TCreateTableFormatter::Format(const TString& tablePath, const NKikimrScheme
             del = ", ";
             break;
         }
+        case NKikimrSchemeOp::ECdcStreamFormat::ECdcStreamFormatJsonInteroperable: {
+            Stream << del << "FORMAT = \'JSON_INTEROPERABLE\'";
+            del = ", ";
+            break;
+        }
         case NKikimrSchemeOp::ECdcStreamFormat::ECdcStreamFormatDynamoDBStreamsJson: {
             Stream << del << "FORMAT = \'DYNAMODB_STREAMS_JSON\'";
             del = ", ";
@@ -1441,11 +1446,6 @@ void TCreateTableFormatter::Format(const TString& tablePath, const NKikimrScheme
         }
         default:
             ythrow TFormatFail(Ydb::StatusIds::INTERNAL_ERROR, "Unexpected cdc stream format");
-    }
-
-    if (cdcStream.GetJsonValueEncoding() == NKikimrSchemeOp::ECdcStreamJsonValueEncodingInteroperable) {
-        Stream << del << "JSON_VALUE_ENCODING = 'interoperable'";
-        del = ", ";
     }
 
     switch (cdcStream.GetCompression()) {

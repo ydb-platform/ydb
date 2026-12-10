@@ -5,7 +5,7 @@
 
 namespace NKikimr::NFormats {
 
-inline constexpr TStringBuf InteroperableJsonValueEncoding = "interoperable";
+inline constexpr TStringBuf JsonInteroperableFormat = "JSON_INTEROPERABLE";
 
 bool ReadJsonWithFullPrecision(TStringBuf body, NJson::TJsonCallbacks& parser);
 

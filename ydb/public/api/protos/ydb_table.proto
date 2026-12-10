@@ -578,14 +578,8 @@ message ChangefeedFormat {
         FORMAT_DYNAMODB_STREAMS_JSON = 2;
         // Debezium-like change record JSON format for common (row oriented) tables
         FORMAT_DEBEZIUM_JSON = 3;
-    }
-}
-
-// Encoding of typed column values in FORMAT_JSON records.
-message ChangefeedJsonValueEncoding {
-    enum Encoding {
-        STANDARD = 0;
-        INTEROPERABLE = 1;
+        // JSON change records with schema-directed, reversible cell encodings
+        FORMAT_JSON_INTEROPERABLE = 4;
     }
 }
 
@@ -630,7 +624,6 @@ message Changefeed {
     bool trace_ids = 13;
     // Compression applied to change records. Resolved timestamp messages remain uncompressed.
     ChangefeedCompression compression = 14;
-    ChangefeedJsonValueEncoding.Encoding json_value_encoding = 15;
 }
 
 message ChangefeedDescription {
@@ -680,7 +673,6 @@ message ChangefeedDescription {
     bool trace_ids = 12;
     // Compression applied to change records. Resolved timestamp messages remain uncompressed.
     ChangefeedCompression compression = 13;
-    ChangefeedJsonValueEncoding.Encoding json_value_encoding = 14;
 }
 
 message StoragePool {

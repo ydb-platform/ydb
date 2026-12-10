@@ -18,6 +18,7 @@
     * `NEW_AND_OLD_IMAGES` - комбинация режимов `NEW_IMAGE` и `OLD_IMAGE`. Будут записаны значения всех столбцов _до_ и _в результате_ изменения.
 * `FORMAT` — формат данных, в котором будут записаны данные:
     * `JSON` — записывать данные в формате {% if oss == true and backend_name == "YDB" %}[JSON](../../../../concepts/cdc.md#json-record-structure){% else %}JSON{% endif %}.
+    * `JSON_INTEROPERABLE` — сохранять типизированные значения столбцов в {% if oss == true and backend_name == "YDB" %}[формате JSON_INTEROPERABLE](../../../../concepts/cdc.md#json-interoperable){% else %}формате JSON_INTEROPERABLE{% endif %}.
 
     {% if audience == "tech" %}
 
@@ -26,7 +27,6 @@
     {% endif %}
 
     * `DEBEZIUM_JSON` — записывать данные в {% if oss == true and backend_name == "YDB" %}[JSON-формате, аналогичном Debezium формату](../../../../concepts/cdc.md#debezium-json-record-structure){% else %}JSON-формате, аналогичном Debezium формату{% endif %}.
-* `JSON_VALUE_ENCODING` задаёт представление значений столбцов для `FORMAT = 'JSON'`. Допустимы `'standard'` (по умолчанию) и [`'interoperable'`](../../../../concepts/cdc.md#json-value-encoding).
 * `VIRTUAL_TIMESTAMPS` — включение-выключение {% if oss == true and backend_name == "YDB" %}[виртуальных меток времени](../../../../concepts/cdc.md#virtual-timestamps){% else %}виртуальных меток времени{% endif %}.
 * `USER_SIDS` — включение-выключение выгрузки идентификаторов безопасности [SID](../../../../concepts/cdc.md#record-structure). По умолчанию выключено.
 * `TRACE_IDS` — включение-выключение [идентификатора трассировки OpenTelemetry](../../../../concepts/cdc.md#record-structure). По умолчанию выключено.

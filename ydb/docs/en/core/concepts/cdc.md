@@ -180,9 +180,9 @@ A barrier record contains a single field `resolved` with a virtual timestamp:
 
 {% endnote %}
 
-### Interoperable encoding of JSON column values {#json-value-encoding}
+### Interoperable JSON format {#json-interoperable}
 
-With `FORMAT = 'JSON'`, set `JSON_VALUE_ENCODING = 'interoperable'` to read typed column values with an ordinary JSON parser. The default is `'standard'`. Each interoperable row record carries `"jsonValueEncoding":"interoperable"`. The encoding applies to the primary key and to `update`, `reset`, `oldImage` and `newImage`. The consumer needs the table schema, including the scale of a decimal and the PostgreSQL column type.
+Set `FORMAT = 'JSON_INTEROPERABLE'` to read typed column values with an ordinary JSON parser. Each row record in this format carries `"format":"JSON_INTEROPERABLE"`. The encoding applies to the primary key and to `update`, `reset`, `oldImage` and `newImage`. The consumer needs the table schema, including the scale of a decimal and the PostgreSQL column type.
 
 The mapping follows the numeric interoperability guidance in [RFC 7493 §2.2](https://www.rfc-editor.org/rfc/rfc7493#section-2.2), the integer and binary conventions in [RFC 7951 §6](https://www.rfc-editor.org/rfc/rfc7951#section-6), and the [Spanner JSON representations](https://docs.cloud.google.com/spanner/docs/reference/rest/v1/Type#TypeCode).
 
@@ -210,9 +210,9 @@ The mapping follows the numeric interoperability guidance in [RFC 7493 §2.2](ht
 
 A base64 object has exactly one field, `{"base64":"…"}`. It also carries text whose code points cannot appear in an I-JSON string, including Unicode noncharacters. Decode its payload as bytes of the declared column type. Both forms of base64 use the standard alphabet with padding.
 
-New table replications request the interoperable encoding. An older source reads the same `FORMAT_JSON` request and ignores the new protobuf field. Row records without the encoding marker use standard decoding. Existing streams can therefore be consumed after an upgrade.
+New table replications request `JSON_INTEROPERABLE`. If an older source rejects the changefeed format, replication repeats the request once with `JSON` and the original settings. The reader uses the row marker to select the decoder and uses the existing JSON rules for unmarked rows.
 
-The setting covers column values. Consumers that use `ts`, `resolved` or `schemaVersion` for ordering or schema tracking should parse those numeric metadata fields with full integer precision.
+The interoperable representation covers column values. Consumers that use `ts`, `resolved` or `schemaVersion` for ordering or schema tracking should parse those numeric metadata fields with full integer precision.
 
 {% if audience == "tech" %}
 

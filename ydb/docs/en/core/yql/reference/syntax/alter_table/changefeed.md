@@ -19,11 +19,11 @@
    * `NEW_AND_OLD_IMAGES`: A combination of `NEW_IMAGE` and `OLD_IMAGE` modes. Any column values _prior to_ and _resulting from_ updates are written.
 * `FORMAT`: Data write format.
    * `JSON`: Write data in [JSON](../../../../concepts/cdc.md#json-record-structure) format.
+   * `JSON_INTEROPERABLE`: Preserve typed column values in [interoperable JSON](../../../../concepts/cdc.md#json-interoperable).
    * `DEBEZIUM_JSON`: Write data in the [Debezium-like JSON format](../../../../concepts/cdc.md#debezium-json-record-structure).
 {% if audience == "tech" %}
    * `DYNAMODB_STREAMS_JSON`: Write data in the [JSON format compatible with Amazon DynamoDB Streams](../../../../concepts/cdc.md#dynamodb-streams-json-record-structure).
 {% endif %}
-* `JSON_VALUE_ENCODING` selects the column value encoding for `FORMAT = 'JSON'`. Use `'standard'` (default) or [`'interoperable'`](../../../../concepts/cdc.md#json-value-encoding).
 * `VIRTUAL_TIMESTAMPS`: Enabling/disabling [virtual timestamps](../../../../concepts/cdc.md#virtual-timestamps). Disabled by default.
 * `USER_SIDS`: Enabling/disabling user [SIDs](../../../../concepts/cdc.md#record-structure). Disabled by default.
 * `TRACE_IDS`: Enabling/disabling OpenTelemetry [trace identifiers](../../../../concepts/cdc.md#record-structure). Disabled by default.

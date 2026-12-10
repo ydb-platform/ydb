@@ -413,7 +413,6 @@ struct TUserTable : public TThrRefBase {
         TMaybe<TString> AwsRegion;
         bool UserSIDs = false;
         bool TraceIds = false;
-        NKikimrSchemeOp::ECdcStreamJsonValueEncoding JsonValueEncoding = NKikimrSchemeOp::ECdcStreamJsonValueEncodingStandard;
         EPartitioningMode PartitioningMode = NKikimrSchemeOp::ECdcStreamPartitioningModeDirect;
         ui64 AggregatorTabletId = 0;
         ECompression Compression = NKikimrSchemeOp::ECdcStreamCompressionNone;
@@ -431,7 +430,6 @@ struct TUserTable : public TThrRefBase {
             , SchemaChanges(streamDesc.GetSchemaChanges())
             , UserSIDs(streamDesc.GetUserSIDs())
             , TraceIds(streamDesc.GetTraceIds())
-            , JsonValueEncoding(streamDesc.GetJsonValueEncoding())
             , PartitioningMode(streamDesc.GetPartitioningMode())
             , AggregatorTabletId(streamDesc.GetAggregatorTabletId())
             , Compression(streamDesc.GetCompression())

@@ -278,19 +278,21 @@ TEST(TableTest, ColumnFamilyCompressionLevelRoundTrip) {
     }
 }
 
-TEST(TableTest, ChangefeedJsonValueEncoding) {
+TEST(TableTest, JsonInteroperableChangefeedFormat) {
     using namespace NTable;
-    auto feed = TChangefeedDescription("feed", EChangefeedMode::Updates, EChangefeedFormat::Json);
+    auto feed = TChangefeedDescription("feed", EChangefeedMode::Updates, EChangefeedFormat::JsonInteroperable);
+    feed.WithRetentionPeriod(TDuration::Days(1)).WithInitialScan();
     Ydb::Table::Changefeed request;
     Ydb::Table::ChangefeedDescription description;
-    for (auto encoding : {EChangefeedJsonValueEncoding::Interoperable, EChangefeedJsonValueEncoding::Standard}) {
-        feed.WithJsonValueEncoding(encoding);
-        feed.SerializeTo(request);
-        feed.SerializeTo(description);
-        EXPECT_EQ(request.format(), Ydb::Table::ChangefeedFormat::FORMAT_JSON);
-        EXPECT_EQ(TProtoAccessor::FromProto(request).GetJsonValueEncoding(), encoding);
-        EXPECT_EQ(TProtoAccessor::FromProto(description).GetJsonValueEncoding(), encoding);
-    }
+    feed.SerializeTo(request);
+    feed.SerializeTo(description);
+    EXPECT_EQ(request.format(), Ydb::Table::ChangefeedFormat::FORMAT_JSON_INTEROPERABLE);
+    EXPECT_EQ(TProtoAccessor::FromProto(description).GetFormat(), EChangefeedFormat::JsonInteroperable);
+
+    Ydb::Table::Changefeed legacy;
+    feed.WithFormat(EChangefeedFormat::Json).SerializeTo(legacy);
+    request.set_format(Ydb::Table::ChangefeedFormat::FORMAT_JSON);
+    EXPECT_EQ(request.DebugString(), legacy.DebugString());
 }
 
 TEST(TableTest, ChangefeedCompressionRoundTripAndOverwrite) {

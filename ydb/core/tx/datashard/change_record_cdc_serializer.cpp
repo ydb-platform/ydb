@@ -502,7 +502,7 @@ class TYdbJsonSerializer: public TJsonSerializer {
     void SerializeYdbJsonValue(TUserTable::TCPtr schema, NJson::TJsonValue& json, TStringBuf section,
         const NKikimrChangeExchange::TDataChange::TSerializedCells& in)
     {
-        if (Opts.JsonValueEncoding == NKikimrSchemeOp::ECdcStreamJsonValueEncodingInteroperable) {
+        if (Opts.StreamFormat == NKikimrSchemeOp::ECdcStreamFormatJsonInteroperable) {
             SerializeJsonValue(schema, json[section], in, nullptr, true);
             return;
         }
@@ -522,9 +522,9 @@ protected:
         const auto& body = record.GetDataChange();
 
         if (record.GetKind() == TChangeRecord::EKind::CdcDataChange) {
-            const bool interoperable = Opts.JsonValueEncoding == NKikimrSchemeOp::ECdcStreamJsonValueEncodingInteroperable;
+            const bool interoperable = Opts.StreamFormat == NKikimrSchemeOp::ECdcStreamFormatJsonInteroperable;
             if (interoperable) {
-                json["jsonValueEncoding"] = NFormats::InteroperableJsonValueEncoding;
+                json["format"] = NFormats::JsonInteroperableFormat;
             }
             SerializeJsonKey(record.GetSchema(), json["key"], body.GetKey(), interoperable);
         } else if (record.GetKind() == TChangeRecord::EKind::AsyncIndex) {
@@ -937,6 +937,7 @@ IChangeRecordSerializer* CreateChangeRecordSerializer(const TChangeRecordSeriali
     case TUserTable::TCdcStream::EFormat::ECdcStreamFormatProto:
         return new TProtoSerializer(opts);
     case TUserTable::TCdcStream::EFormat::ECdcStreamFormatJson:
+    case TUserTable::TCdcStream::EFormat::ECdcStreamFormatJsonInteroperable:
         return new TYdbJsonSerializer(opts);
     case TUserTable::TCdcStream::EFormat::ECdcStreamFormatDynamoDBStreamsJson:
         return new TDynamoDBStreamsJsonSerializer(opts);
@@ -989,7 +990,7 @@ TString TChangeRecord::GetPartitionKey() const {
     NJson::TJsonValue key;
     const auto stream = Schema->CdcStreams.find(PathId);
     const bool interoperable = stream != Schema->CdcStreams.end()
-        && stream->second.JsonValueEncoding == NKikimrSchemeOp::ECdcStreamJsonValueEncodingInteroperable;
+        && stream->second.Format == NKikimrSchemeOp::ECdcStreamFormatJsonInteroperable;
     TJsonSerializer::SerializeJsonKey(Schema, key, body.GetKey(), interoperable);
 
     PartitionKey.ConstructInPlace(MD5::Calc(WriteJson(key, false)));

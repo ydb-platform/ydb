@@ -8794,7 +8794,7 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
         return pqConfig;
     }
 
-    void AddChangefeed(EChangefeedMode mode, EChangefeedFormat format, bool interoperable = false) {
+    void AddChangefeed(EChangefeedMode mode, EChangefeedFormat format, bool bareFormat = false) {
         TKikimrRunner kikimr(TKikimrSettings()
             .SetPQConfig(DefaultPQConfig())
             .SetEnableChangefeedDynamoDBStreamsFormat(true)
@@ -8822,24 +8822,12 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
         }
 
         {
-            if (interoperable) {
-                for (const auto& [options, issue] : {
-                    std::pair{"FORMAT = 'JSON', JSON_VALUE_ENCODING = 'unknown'", "Unknown changefeed JSON value encoding"},
-                    {"FORMAT = 'DEBEZIUM_JSON', JSON_VALUE_ENCODING = 'interoperable'", "requires FORMAT = JSON"}
-                }) {
-                    const auto query = Sprintf("ALTER TABLE `/Root/table` ADD CHANGEFEED bad WITH (MODE = 'NEW_IMAGE', %s)", options);
-                    const auto result = session.ExecuteSchemeQuery(query, execOpts).GetValueSync();
-                    UNIT_ASSERT(!result.IsSuccess());
-                    UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), issue);
-                }
-            }
             auto query = Sprintf(R"(
                 --!syntax_v1
                 ALTER TABLE `/Root/table` ADD CHANGEFEED `feed` WITH (
-                    MODE = '%s', FORMAT = '%s'%s
+                    MODE = '%s', FORMAT = %s
                 );
-            )", ToString(mode).c_str(), ToString(format).c_str(),
-                interoperable ? ", JSON_VALUE_ENCODING = interoperable" : "");
+            )", ToString(mode).c_str(), (bareFormat ? ToString(format) : "'" + ToString(format) + "'").c_str());
 
             const auto result = session.ExecuteSchemeQuery(query, execOpts).GetValueSync();
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
@@ -8849,11 +8837,7 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
 
             const auto& changefeeds = describeResult.GetTableDescription().GetChangefeedDescriptions();
             UNIT_ASSERT_VALUES_EQUAL(changefeeds.size(), 1);
-            auto expected = TChangefeedDescription("feed", mode, format);
-            if (interoperable) {
-                expected.WithJsonValueEncoding(EChangefeedJsonValueEncoding::Interoperable);
-            }
-            UNIT_ASSERT_VALUES_EQUAL(changefeeds.at(0), expected);
+            UNIT_ASSERT_VALUES_EQUAL(changefeeds.at(0), TChangefeedDescription("feed", mode, format));
             UNIT_ASSERT_VALUES_EQUAL(changefeeds.at(0).GetState(), EChangefeedState::Enabled);
         }
 
@@ -8868,8 +8852,8 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
         }
     }
 
-    Y_UNIT_TEST(InteroperableChangefeed) {
-        AddChangefeed(EChangefeedMode::Updates, EChangefeedFormat::Json, true);
+    Y_UNIT_TEST(JsonInteroperableBareFormat) {
+        AddChangefeed(EChangefeedMode::Updates, EChangefeedFormat::JsonInteroperable, true);
     }
 
     Y_UNIT_TEST(AddChangefeed) {

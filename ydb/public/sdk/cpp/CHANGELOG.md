@@ -1,4 +1,4 @@
-* Added `TChangefeedDescription::WithJsonValueEncoding` to select interoperable column encodings for JSON changefeeds. The default is `Standard`.
+* Added `EChangefeedFormat::JsonInteroperable` for creating and describing interoperable JSON changefeeds.
 
 * Added `TDriverConfig::SetGrpcChannelCloseTimeout()` to cancel discovery-routed RPCs after the SDK applies an address removal. The default `TDuration::Max()` disables cancellation. A canceled RPC returns `CLIENT_CANCELLED`, which ends even an idempotent `RetryOperation`.
 

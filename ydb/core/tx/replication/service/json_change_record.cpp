@@ -259,14 +259,13 @@ static bool DecodeOperation(NKikimrTxDataShard::TEvApplyReplicationChanges_TChan
 
 TIntrusivePtr<TChangeRecord> TChangeRecordBuilder::Build() {
     auto record = TBase::Build();
-    if (!record->JsonParsed || !record->JsonBody.Has("jsonValueEncoding")
-            || record->JsonBody["jsonValueEncoding"].GetString() == "standard") {
+    if (!record->JsonParsed || !record->JsonBody.Has("format")) {
         return record;
     }
     const auto& json = record->JsonBody;
-    if (json["jsonValueEncoding"].GetString() != NFormats::InteroperableJsonValueEncoding || json.Has("yson")) {
+    if (json["format"].GetString() != NFormats::JsonInteroperableFormat || json.Has("yson")) {
         record->JsonParsed = false;
-        record->JsonError = "invalid CDC JSON value encoding";
+        record->JsonError = "invalid CDC JSON format";
         return record;
     }
     if (record->Schema && record->GetKind() == TChangeRecord::EKind::CdcDataChange) {

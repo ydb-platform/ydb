@@ -3802,6 +3802,11 @@ float TChangefeedDescription::TInitialScanProgress::GetProgress() const {
     return 100 * float(PartsCompleted) / float(PartsTotal);
 }
 
+TChangefeedDescription& TChangefeedDescription::WithFormat(EChangefeedFormat format) {
+    Format_ = format;
+    return *this;
+}
+
 TChangefeedDescription& TChangefeedDescription::WithVirtualTimestamps() {
     VirtualTimestamps_ = true;
     return *this;
@@ -3830,15 +3835,6 @@ TChangefeedDescription& TChangefeedDescription::WithInitialScan() {
 TChangefeedDescription& TChangefeedDescription::WithUserSIDs() {
     UserSIDs_ = true;
     return *this;
-}
-
-TChangefeedDescription& TChangefeedDescription::WithJsonValueEncoding(EChangefeedJsonValueEncoding encoding) {
-    JsonValueEncoding_ = encoding;
-    return *this;
-}
-
-EChangefeedJsonValueEncoding TChangefeedDescription::GetJsonValueEncoding() const {
-    return JsonValueEncoding_;
 }
 
 TChangefeedDescription& TChangefeedDescription::WithTraceIds() {
@@ -3963,22 +3959,15 @@ TChangefeedDescription TChangefeedDescription::FromProto(const TProto& proto) {
     case Ydb::Table::ChangefeedFormat::FORMAT_DEBEZIUM_JSON:
         format = EChangefeedFormat::DebeziumJson;
         break;
+    case Ydb::Table::ChangefeedFormat::FORMAT_JSON_INTEROPERABLE:
+        format = EChangefeedFormat::JsonInteroperable;
+        break;
     default:
         format = EChangefeedFormat::Unknown;
         break;
     }
 
     auto ret = TChangefeedDescription(proto.name(), mode, format);
-    switch (proto.json_value_encoding()) {
-    case Ydb::Table::ChangefeedJsonValueEncoding::STANDARD:
-        break;
-    case Ydb::Table::ChangefeedJsonValueEncoding::INTEROPERABLE:
-        ret.WithJsonValueEncoding(EChangefeedJsonValueEncoding::Interoperable);
-        break;
-    default:
-        ret.WithJsonValueEncoding(EChangefeedJsonValueEncoding::Unknown);
-        break;
-    }
     if (proto.virtual_timestamps()) {
         ret.WithVirtualTimestamps();
     }
@@ -4056,7 +4045,6 @@ void TChangefeedDescription::SerializeCommonFields(TProto& proto) const {
     proto.set_aws_region(TStringType{AwsRegion_});
     proto.set_user_sids(UserSIDs_);
     proto.set_trace_ids(TraceIds_);
-    proto.set_json_value_encoding(static_cast<Ydb::Table::ChangefeedJsonValueEncoding::Encoding>(JsonValueEncoding_));
 
     proto.clear_compression();
     if (!CompressionCodecValid_) {
@@ -4102,6 +4090,9 @@ void TChangefeedDescription::SerializeCommonFields(TProto& proto) const {
         break;
     case EChangefeedFormat::DebeziumJson:
         proto.set_format(Ydb::Table::ChangefeedFormat::FORMAT_DEBEZIUM_JSON);
+        break;
+    case EChangefeedFormat::JsonInteroperable:
+        proto.set_format(Ydb::Table::ChangefeedFormat::FORMAT_JSON_INTEROPERABLE);
         break;
     case EChangefeedFormat::Unknown:
         break;
@@ -4157,9 +4148,6 @@ void TChangefeedDescription::Out(IOutputStream& o) const {
       << ", virtual_timestamps: " << (VirtualTimestamps_ ? "on": "off") << ""
       << ", schema_changes: " << (SchemaChanges_ ? "on": "off") << "";
 
-    if (JsonValueEncoding_ != EChangefeedJsonValueEncoding::Standard) {
-        o << ", json_value_encoding: " << JsonValueEncoding_;
-    }
     if (const auto* zstd = std::get_if<TChangefeedCompressionZstd>(&Compression_)) {
         o << ", compression: zstd";
         if (zstd->Level) {
@@ -4190,7 +4178,6 @@ bool operator==(const TChangefeedDescription& lhs, const TChangefeedDescription&
     return lhs.GetName() == rhs.GetName()
         && lhs.GetMode() == rhs.GetMode()
         && lhs.GetFormat() == rhs.GetFormat()
-        && lhs.GetJsonValueEncoding() == rhs.GetJsonValueEncoding()
         && lhs.GetVirtualTimestamps() == rhs.GetVirtualTimestamps()
         && lhs.GetSchemaChanges() == rhs.GetSchemaChanges()
         && lhs.GetResolvedTimestamps() == rhs.GetResolvedTimestamps()

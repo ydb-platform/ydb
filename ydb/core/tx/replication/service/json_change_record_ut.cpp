@@ -147,9 +147,8 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         using namespace NScheme::NTypeIds;
         const NScheme::TTypeInfo keyType(Uint64);
         THolder<NDataShard::IChangeRecordSerializer> serializer(NDataShard::CreateChangeRecordSerializer({
-            .StreamFormat = NKikimrSchemeOp::ECdcStreamFormatJson,
+            .StreamFormat = NKikimrSchemeOp::ECdcStreamFormatJsonInteroperable,
             .StreamMode = NKikimrSchemeOp::ECdcStreamModeUpdate,
-            .JsonValueEncoding = NKikimrSchemeOp::ECdcStreamJsonValueEncodingInteroperable,
         }));
 
         THashSet<NScheme::TTypeId> covered;
@@ -157,7 +156,7 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
             covered.insert(type.GetTypeId());
             auto schema = MakeIntrusive<NDataShard::TUserTable>();
             const TPathId streamId(1, 2);
-            schema->CdcStreams[streamId].JsonValueEncoding = NKikimrSchemeOp::ECdcStreamJsonValueEncodingInteroperable;
+            schema->CdcStreams[streamId].Format = NKikimrSchemeOp::ECdcStreamFormatJsonInteroperable;
             schema->KeyColumnIds = {1};
             schema->KeyColumnTypes = {keyType};
             schema->Columns.emplace(1, NDataShard::TUserTable::TUserColumn(keyType, "", "id", true));
@@ -180,7 +179,7 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
             NJson::TJsonValue json;
             NJson::TParserCallbacks parser(json);
             UNIT_ASSERT_C(NFormats::ReadJsonWithFullPrecision(chunk.GetData(), parser), chunk.GetData());
-            UNIT_ASSERT_VALUES_EQUAL(json["jsonValueEncoding"].GetStringSafe(), "interoperable");
+            UNIT_ASSERT_VALUES_EQUAL(json["format"].GetStringSafe(), "JSON_INTEROPERABLE");
             UNIT_ASSERT_VALUES_EQUAL(json["key"][0].GetStringSafe(), "18446744073709551615");
             UNIT_ASSERT_C(json[Reset ? "reset" : "update"]["v"] == expected, chunk.GetData());
 
@@ -331,17 +330,17 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         schema->ValueColumns["v"] = {2, NScheme::TTypeInfo(NScheme::NTypeIds::JsonDocument)};
         schema->ValueColumns["n"] = {3, NScheme::TTypeInfo(NScheme::NTypeIds::Uint8)};
         for (const auto* json : {
-            R"({"jsonValueEncoding":"interoperable","key":["42"],"update":{"n":256}})",
-            R"({"jsonValueEncoding":"interoperable","key":["42"],"reset":{},"erase":{}})",
-            R"({"jsonValueEncoding":"interoperable","key":[1],"erase":{}})",
-            R"({"jsonValueEncoding":"interoperable","key":["18446744073709551616"],"erase":{}})",
-            R"({"jsonValueEncoding":"interoperable","key":[],"erase":{}})",
-            R"({"jsonValueEncoding":"unknown","key":["42"],"erase":{}})",
-            R"({"jsonValueEncoding":"interoperable","key":["42"],"update":{"v":{"base64":"!"}}})",
-            R"({"jsonValueEncoding":"interoperable","key":["42"],"update":{"v":{"base64":"YQ=="}}})",
-            R"({"jsonValueEncoding":"interoperable","key":["42"],"update":{"v":"!"}})",
-            R"({"jsonValueEncoding":"interoperable","key":["42"],"update":{"v":"YQ=="}})",
-            R"({"jsonValueEncoding":"interoperable","key":["42"],"update":{"unknown":"1"}})",
+            R"({"format":"JSON_INTEROPERABLE","key":["42"],"update":{"n":256}})",
+            R"({"format":"JSON_INTEROPERABLE","key":["42"],"reset":{},"erase":{}})",
+            R"({"format":"JSON_INTEROPERABLE","key":[1],"erase":{}})",
+            R"({"format":"JSON_INTEROPERABLE","key":["18446744073709551616"],"erase":{}})",
+            R"({"format":"JSON_INTEROPERABLE","key":[],"erase":{}})",
+            R"({"format":"unknown","key":["42"],"erase":{}})",
+            R"({"format":"JSON_INTEROPERABLE","key":["42"],"update":{"v":{"base64":"!"}}})",
+            R"({"format":"JSON_INTEROPERABLE","key":["42"],"update":{"v":{"base64":"YQ=="}}})",
+            R"({"format":"JSON_INTEROPERABLE","key":["42"],"update":{"v":"!"}})",
+            R"({"format":"JSON_INTEROPERABLE","key":["42"],"update":{"v":"YQ=="}})",
+            R"({"format":"JSON_INTEROPERABLE","key":["42"],"update":{"unknown":"1"}})",
         }) {
             TString error;
             const auto record = TChangeRecordBuilder().WithBody(TString(json)).WithSchema(schema).Build();

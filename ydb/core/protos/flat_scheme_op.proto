@@ -1262,11 +1262,7 @@ enum ECdcStreamFormat {
     ECdcStreamFormatJson = 2;
     ECdcStreamFormatDynamoDBStreamsJson = 3;
     ECdcStreamFormatDebeziumJson = 4;
-}
-
-enum ECdcStreamJsonValueEncoding {
-    ECdcStreamJsonValueEncodingStandard = 0;
-    ECdcStreamJsonValueEncodingInteroperable = 1;
+    ECdcStreamFormatJsonInteroperable = 5;
 }
 
 enum ECdcStreamCompression {
@@ -1305,7 +1301,6 @@ message TCdcStreamDescription {
     optional int32 CompressionLevel = 16;
     optional ECdcStreamPartitioningMode PartitioningMode = 17;
     optional fixed64 AggregatorTabletId = 18;
-    optional ECdcStreamJsonValueEncoding JsonValueEncoding = 19 [default = ECdcStreamJsonValueEncodingStandard];
 }
 
 message TCreateCdcStream {

@@ -143,34 +143,41 @@ void TController::UpdateChecksumAttempt(const TKey& key, TRowVersion version, TA
     checksums.PruneResults(key, db);
 }
 
-bool TController::ObserveChecksum(const TKey& key, const NKikimrReplication::TSchemaChange& schema, NIceDb::TNiceDb& db, TInstant now) {
+void TController::ObserveChecksumResult(const TKey& key, const NKikimrReplication::TSchemaChange& schema, NIceDb::TNiceDb& db, TInstant now) {
     auto& attempts = ChecksumStates[key].Records->Attempts;
     const auto version = TRowVersion::FromProto(schema.GetVersion());
     auto* attempt = attempts.FindPtr(version);
     if (!attempt && !attempts.empty() && version < attempts.rbegin()->first) {
         // An older checkpoint or result can be replayed after its finished attempt is collected.
-        return true;
+        return;
     }
 
-    if (schema.HasChecksumResult()) {
-        const auto& result = schema.GetChecksumResult();
-        if (!attempt && result.GetStatus() != Ydb::StatusIds::SUCCESS) {
-            // A terminal failure may arrive before the first checkpoint report.
-            attempt = &attempts[version];
-            attempt->SetDeadlineUs((now + TDuration::Hours(1)).MicroSeconds());
-        }
+    const auto& result = schema.GetChecksumResult();
+    if (!attempt && result.GetStatus() != Ydb::StatusIds::SUCCESS) {
+        // A terminal failure may arrive before the first checkpoint report.
+        attempt = &attempts[version];
+        attempt->SetDeadlineUs((now + TDuration::Hours(1)).MicroSeconds());
+    }
 
-        if (attempt && !attempt->HasFinishedAtUs()) {
-            if (attempt->HasCheckpoint() && !SameAlgorithm(attempt->GetCheckpoint().GetMeta(), result.GetMeta())) {
-                Fail(*attempt, Ydb::StatusIds::PRECONDITION_FAILED, "Conflicting checksum result metadata");
-            } else if (attempt->HasSourceResult() && attempt->GetSourceResult().SerializeAsString() != result.SerializeAsString()) {
-                Fail(*attempt, Ydb::StatusIds::PRECONDITION_FAILED, "Conflicting duplicate checksum result");
-            } else {
-                *attempt->MutableSourceResult() = result;
-            }
-            UpdateChecksumAttempt(key, version, *attempt, db, now);
+    if (attempt && !attempt->HasFinishedAtUs()) {
+        if (attempt->HasCheckpoint() && !SameAlgorithm(attempt->GetCheckpoint().GetMeta(), result.GetMeta())) {
+            Fail(*attempt, Ydb::StatusIds::PRECONDITION_FAILED, "Conflicting checksum result metadata");
+        } else if (attempt->HasSourceResult() && attempt->GetSourceResult().SerializeAsString() != result.SerializeAsString()) {
+            Fail(*attempt, Ydb::StatusIds::PRECONDITION_FAILED, "Conflicting duplicate checksum result");
+        } else {
+            *attempt->MutableSourceResult() = result;
         }
-        return true;
+        UpdateChecksumAttempt(key, version, *attempt, db, now);
+    }
+}
+
+TController::ECheckpointReport TController::ObserveChecksumCheckpoint(const TKey& key, const NKikimrReplication::TSchemaChange& schema, NIceDb::TNiceDb& db, TInstant now) {
+    auto& attempts = ChecksumStates[key].Records->Attempts;
+    const auto version = TRowVersion::FromProto(schema.GetVersion());
+    auto* attempt = attempts.FindPtr(version);
+    if (!attempt && !attempts.empty() && version < attempts.rbegin()->first) {
+        // An older checkpoint or result can be replayed after its finished attempt is collected.
+        return ECheckpointReport::ReplyToWorker;
     }
 
     const auto& checkpoint = schema.GetChecksumCheckpoint();
@@ -194,8 +201,12 @@ bool TController::ObserveChecksum(const TKey& key, const NKikimrReplication::TSc
     }
 
     const auto barrier = SchemaBarriers.find(key);
-    return attempt->HasFinishedAtUs() && (barrier == SchemaBarriers.end() || !barrier->second.Schema.HasChecksumCheckpoint() ||
-                                             TRowVersion::FromProto(barrier->second.Schema.GetVersion()) != version);
+    if (!attempt->HasFinishedAtUs() || (barrier != SchemaBarriers.end() && barrier->second.Schema.HasChecksumCheckpoint()
+        && TRowVersion::FromProto(barrier->second.Schema.GetVersion()) == version))
+    {
+        return ECheckpointReport::ProcessBarrier;
+    }
+    return ECheckpointReport::ReplyToWorker;
 }
 
 void TController::SaveChecksumSnapshot(const TKey& key, TRowVersion snapshot,

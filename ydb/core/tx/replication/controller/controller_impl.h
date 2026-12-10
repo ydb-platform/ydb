@@ -325,7 +325,9 @@ private:
     void Handle(NChecksum::TEvSnapshot::TPtr& ev, const TActorContext& ctx);
     void Handle(NChecksum::TEvResult::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvents::TEvWakeup::TPtr& ev, const TActorContext& ctx);
-    bool ObserveChecksum(const std::pair<ui64, ui64>& key, const NKikimrReplication::TSchemaChange& schema, NIceDb::TNiceDb& db, TInstant now);
+    enum class ECheckpointReport { ProcessBarrier, ReplyToWorker };
+    ECheckpointReport ObserveChecksumCheckpoint(const std::pair<ui64, ui64>& key, const NKikimrReplication::TSchemaChange& schema, NIceDb::TNiceDb& db, TInstant now);
+    void ObserveChecksumResult(const std::pair<ui64, ui64>& key, const NKikimrReplication::TSchemaChange& schema, NIceDb::TNiceDb& db, TInstant now);
     void SaveChecksumSnapshot(const std::pair<ui64, ui64>& key, TRowVersion snapshot,
         Ydb::StatusIds_StatusCode status, NIceDb::TNiceDb& db, TInstant now);
     void UpdateChecksumAttempt(const std::pair<ui64, ui64>& key, TRowVersion version, NKikimrReplicationController::TCdcChecksumAttempt& attempt,

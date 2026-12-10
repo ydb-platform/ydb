@@ -310,6 +310,16 @@ class TController::TTxSchemaChangeReport: public TTxBase {
     bool ProgressReplication = false;
     bool ProgressRemovedIndexes = false;
 
+    void ReplyToReporter(const NKikimrReplication::TEvSchemaChangeReport& record) {
+        if (record.GetCompleted()) {
+            ReporterReply = EReporterReply::Completed;
+        } else if (record.GetApplied()) {
+            ReporterReply = EReporterReply::Applied;
+        } else {
+            ReporterReply = EReporterReply::Release;
+        }
+    }
+
     static bool CanReplaceBarrier(const TSchemaBarrier& barrier, const NKikimrReplication::TSchemaChange& schema) {
         return barrier.IsDestinationSchemaReady()
             && CompareSchemaChanges(schema, barrier.Schema) == ESchemaChangeRelation::Newer
@@ -741,12 +751,13 @@ public:
         }
 
         NIceDb::TNiceDb db(txc.DB);
-        if ((schema.HasChecksumCheckpoint() || schema.HasChecksumResult()) && Self->ObserveChecksum(key, schema, db, ctx.Now())) {
-            ReporterReply = record.GetCompleted()
-                ? EReporterReply::Completed
-                : record.GetApplied()
-                    ? EReporterReply::Applied
-                    : EReporterReply::Release;
+        if (schema.HasChecksumResult()) {
+            Self->ObserveChecksumResult(key, schema, db, ctx.Now());
+            ReplyToReporter(record);
+            return true;
+        }
+        if (schema.HasChecksumCheckpoint() && Self->ObserveChecksumCheckpoint(key, schema, db, ctx.Now()) == ECheckpointReport::ReplyToWorker) {
+            ReplyToReporter(record);
             return true;
         }
         if (!Self->CompleteWorkerSets.contains(key)) {

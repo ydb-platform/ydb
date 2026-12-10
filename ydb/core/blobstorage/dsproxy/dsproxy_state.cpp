@@ -151,7 +151,7 @@ namespace NKikimr {
             StoragePoolCounters = std::move(counters);
         }
         if (info && !info->HasSubgroupQuorumChecker()) {
-            ErrorDescription = TStringBuilder() << "Unsupported mirror-3-dc subgroup configuration for group "
+            ErrorDescription = TStringBuilder() << "Unsupported subgroup configuration for group "
                 << GroupId << " generation " << info->GroupGeneration;
             YDB_LOG_ERROR("Invalid group configuration", {"group", GroupId}, {"reason", ErrorDescription});
             Info.Reset();

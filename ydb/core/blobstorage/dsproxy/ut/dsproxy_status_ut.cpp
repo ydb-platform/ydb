@@ -23,7 +23,7 @@ Y_UNIT_TEST_SUITE(TDSProxyStatus) {
         auto expectGetError = [&] {
             auto result = state.GrabEventPtr<TEvBlobStorage::TEvGetResult>();
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::ERROR);
-            UNIT_ASSERT_STRING_CONTAINS(result->Get()->ErrorReason, "Unsupported mirror-3-dc subgroup configuration");
+            UNIT_ASSERT_STRING_CONTAINS(result->Get()->ErrorReason, "Unsupported subgroup configuration");
         };
         auto configure = [&](TIntrusivePtr<TBlobStorageGroupInfo> info) {
             runtime.Send(new IEventHandle(env.RealProxyActorId, state.EdgeActor,
@@ -64,7 +64,7 @@ Y_UNIT_TEST_SUITE(TDSProxyStatus) {
             new TEvBlobStorage::TEvPut(id, TString("x"), TInstant::Max())));
         auto put = state.GrabEventPtr<TEvBlobStorage::TEvPutResult>();
         UNIT_ASSERT_VALUES_EQUAL(put->Get()->Status, NKikimrProto::ERROR);
-        UNIT_ASSERT_STRING_CONTAINS(put->Get()->ErrorReason, "Unsupported mirror-3-dc subgroup configuration");
+        UNIT_ASSERT_STRING_CONTAINS(put->Get()->ErrorReason, "Unsupported subgroup configuration");
 
         // A request buffered before configuration must receive the same error.
         configure(nullptr);

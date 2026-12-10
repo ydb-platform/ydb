@@ -80,17 +80,17 @@ private:
 
     void Handle(NGRpcService::TEvSubscribeGrpcCancel::TPtr& ev) {
         Session = ActorIdFromProto(ev->Get()->Record.GetSubscriber());
+        if (Cancelled) {
+            Send(Session, new NGRpcService::TEvClientLost());
+        }
     }
 
     void Cancel() {
+        // The session replies even on cancellation. Its response may already carry the completed scan's stats.
+        Cancelled = true;
         if (Session) {
             Send(Session, new NGRpcService::TEvClientLost());
         }
-        // A later cancellation subscription bounces to the session as undelivered.
-        auto result = MakeHolder<NReplication::NChecksum::TEvResult>();
-        result->Status = Ydb::StatusIds::CANCELLED;
-        Send(Parent, result.Release());
-        PassAway();
     }
 
     STRICT_STFUNC(StateWork,
@@ -104,6 +104,7 @@ private:
     const TString Algorithm;
     THolder<TEvKqp::TEvQueryRequest> Request = MakeHolder<TEvKqp::TEvQueryRequest>();
     TActorId Session;
+    bool Cancelled = false;
 };
 
 class TKqpPublishChecksumExecuter: public TActorBootstrapped<TKqpPublishChecksumExecuter> {

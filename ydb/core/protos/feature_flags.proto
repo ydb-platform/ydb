@@ -544,4 +544,7 @@ message TFeatureFlags {
     // Enable after all nodes support per-pool thresholds and rollback to older binaries is ruled out.
     // Disabling the flag stops new overrides. Existing overrides stay in effect and can be reset.
     optional bool EnablePerPoolHugeBlobSize = 423 [default = false];
+    optional bool EnableResourcePoolsForBulkUpsert = 424 [default = false];
+    // Include resource pools and classifiers in server-side S3 and FS backup/restore.
+    optional bool EnableWorkloadManagerBackupRestore = 425 [default = true];
 }

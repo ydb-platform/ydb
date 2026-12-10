@@ -549,6 +549,9 @@ namespace NKikimr::NBsController {
                     " made bridged";
             } else if (!group.IsBridgeConversionCandidate()) {
                 return; // virtual group has its data in other groups
+            } else if (group.NeedsMirror3dcRecoveryBeforeBridgeConversion()) {
+                throw TExError() << "GroupId# " << group.ID
+                    << " must return to NORMAL with all realms included before it can be made bridged";
             }
             std::optional<TBridgePileId> pileId;
             for (const TVSlotInfo *vslot : group.VDisksInGroup) {
@@ -991,16 +994,33 @@ namespace NKikimr::NBsController {
             throw TExError() << "StoragePoolId# " << poolId << " not found";
         }
 
-        auto& storagePoolGroups = StoragePoolGroups.Unshare();
-
-        // create a list of groups to be resized
-        const auto& m = cmd.GetGroupId();
         TVector<TGroupId> groups;
-        std::transform(m.begin(), m.end(), std::back_inserter(groups), [](ui32 id) { return TGroupId::FromValue(id); });
-        if (groups.empty()) {
+        if (cmd.GroupIdSize() == 0) {
+            const auto& storagePoolGroups = StoragePoolGroups.Get();
             for (auto it = storagePoolGroups.lower_bound({poolId, Min<TGroupId>()});
                     it != storagePoolGroups.end() && it->first == poolId; ++it) {
                 groups.push_back(it->second);
+            }
+        } else {
+            // An explicitly selected bridge group or part is resized together with all its members.
+            THashSet<TGroupId> listed;
+            for (const ui32 id : cmd.GetGroupId()) {
+                const TGroupId groupId = TGroupId::FromValue(id);
+                const TGroupInfo *group = Groups.Find(groupId);
+                if (!group || group->StoragePoolId != poolId) {
+                    throw TExError() << "GroupId# " << groupId << " not found in StoragePoolId# " << poolId;
+                }
+
+                const TGroupInfo *proxy = FindBridgeProxyGroup(*group);
+                const TGroupInfo& root = proxy ? *proxy : *group;
+                if (listed.insert(root.ID).second) {
+                    groups.push_back(root.ID);
+                    for (const TGroupId partId : GetBridgeParts(root)) {
+                        if (listed.insert(partId).second) {
+                            groups.push_back(partId);
+                        }
+                    }
+                }
             }
         }
 
@@ -1419,8 +1439,8 @@ namespace NKikimr::NBsController {
                 throw TExGroupNotFound(definition.GetGroupId());
             }
             if (group->ErasureSpecies != TErasureType::ErasureMirror3dc
-                    || StoragePools.Get().at(group->StoragePoolId).BridgeMode || group->VDisksInGroup.empty()
-                    || group->Topology->GetTotalFailRealmsNum() != 3) {
+                    || group->VDisksInGroup.empty() || group->Topology->GetTotalFailRealmsNum() != 3
+                    || !Self.AllowsMirror3dcStateManagement(*group, StoragePools.Get().at(group->StoragePoolId))) {
                 throw TExError() << "GroupId# " << groupId << " is not an ordinary mirror-3-dc group";
             }
             if (definition.HasExpectedGroupGeneration() && definition.GetExpectedGroupGeneration() != group->Generation) {
@@ -1464,9 +1484,8 @@ namespace NKikimr::NBsController {
         }
         for (TGroupId groupId : groups) {
             const TGroupInfo* group = Groups.Find(groupId);
-            bool isBridge = StoragePools.Get().at(group->StoragePoolId).BridgeMode;
-            bool isVirtualGroup = group->VDisksInGroup.empty();
-            if (group->ErasureSpecies != TErasureType::ErasureMirror3dc || isBridge || isVirtualGroup) {
+            if (group->ErasureSpecies != TErasureType::ErasureMirror3dc || group->VDisksInGroup.empty()
+                    || !Self.AllowsMirror3dcStateManagement(*group, StoragePools.Get().at(group->StoragePoolId))) {
                 continue;
             }
             if (group->Topology->GetTotalFailRealmsNum() != 3) {

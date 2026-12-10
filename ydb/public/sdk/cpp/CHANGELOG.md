@@ -2,6 +2,8 @@
 
 * Added `TWriteSessionSettings::WriterName`. Write sessions and producers with a non-empty writer name export `ydb.topic.writer.sending.messages`, `ydb.topic.writer.sending.bytes`, `ydb.topic.writer.written.messages` and `ydb.topic.writer.session.errors` through the driver's metric registry, labeled with `topic` and `writer.name`. `sending.bytes` counts uncompressed message bodies and is published only when the registry's counters implement `NMetrics::IDeltaCounter`.
 
+## v3.30.0
+
 * Added Topic reader counters `ydb.topic.reader.received.bytes` and `ydb.topic.reader.session.errors` for named readers, and `NMetrics::IDeltaCounter`, an `ICounter` whose `Add(delta)` is one operation for any delta. `received.bytes` is published only when the registry's counters implement `IDeltaCounter` (the OpenTelemetry plugin's do); with other registries the SDK requests that counter once and never increments it. `ICounter` is unchanged.
 
 * Added `TReadSessionEvent::TDataReceivedEvent::GetLogicalMessagesCount()`: the number of logical messages in a data event. It equals `GetMessagesCount()` for decompressed messages and is the sum of the batch sizes when reading with `Decompress(false)`.

@@ -224,6 +224,15 @@ const Ydb::Table::BulkUpsertRequest* GetProtoRequest(IRequestOpCtx* req) {
     return TEvBulkUpsertRequest::GetProtoRequest(req);
 }
 
+static NWorkloadManager::TBulkUpsertContext MakeBulkUpsertContext(IRequestOpCtx* request, const TString& tablePath) {
+    return {
+        .PoolId = GetProtoRequest(request)->pool_id(),
+        .AppName = request->GetPeerMetaValues(NYdb::YDB_APPLICATION_NAME).GetOrElse(""),
+        .UserToken = request->GetInternalToken(),
+        .TablePath = tablePath,
+    };
+}
+
 static TString GetUserSID(const IRequestOpCtx* request) {
     if (request == nullptr ) {
         return BUILTIN_ACL_NO_USER_SID;
@@ -258,6 +267,10 @@ private:
     void OnBeforePoison(const TActorContext&) override {
         // Client is gone, but we need to "reply" anyway?
         Request->ReplyWithYdbStatus(Ydb::StatusIds::CANCELLED);
+    }
+
+    std::optional<NWorkloadManager::TBulkUpsertContext> GetBulkUpsertContext() const override {
+        return MakeBulkUpsertContext(Request.get(), GetTable());
     }
 
     bool ReportCostInfoEnabled() const {
@@ -400,6 +413,10 @@ private:
     void OnBeforePoison(const TActorContext&) override {
         // Client is gone, but we need to "reply" anyway?
         Request->ReplyWithYdbStatus(Ydb::StatusIds::CANCELLED);
+    }
+
+    std::optional<NWorkloadManager::TBulkUpsertContext> GetBulkUpsertContext() const override {
+        return MakeBulkUpsertContext(Request.get(), GetTable());
     }
 
     bool ReportCostInfoEnabled() const {

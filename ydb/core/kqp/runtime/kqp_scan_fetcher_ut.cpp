@@ -20,7 +20,9 @@ Y_UNIT_TEST_SUITE(TKqpScanFetcher) {
         const auto compute = runtime.AllocateEdgeActor();
         NKikimrKqp::TKqpSnapshot snapshot;
         NYql::NDq::TComputeRuntimeSettings settings;
+        settings.StatsMode = NYql::NDqProto::DQ_STATS_MODE_PROFILE;
         NKikimrTxDataShard::TKqpTransaction_TScanTaskMeta meta;
+        meta.MutableTable()->SetTableKind(static_cast<ui32>(ETableKind::Datashard));
         meta.SetRequireSortedRead(true);
         meta.SetOptionalSorting(static_cast<ui32>(Reverse ? NYql::ERequestSorting::DESC : NYql::ERequestSorting::ASC));
         auto& read = *meta.AddReads();
@@ -39,6 +41,7 @@ Y_UNIT_TEST_SUITE(TKqpScanFetcher) {
             const auto event = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipeCache);
             const auto* scan = dynamic_cast<TEvDataShard::TEvKqpScan*>(event->Get()->Ev.get());
             UNIT_ASSERT(scan);
+            UNIT_ASSERT(scan->Record.GetStatsMode() == NYql::NDqProto::DQ_STATS_MODE_NONE);
             UNIT_ASSERT(scan->Record.HasReverse());
             UNIT_ASSERT_VALUES_EQUAL(scan->Record.GetReverse(), Reverse);
             UNIT_ASSERT(!scan->Record.GetCSScanPolicy().empty());
@@ -101,7 +104,7 @@ Y_UNIT_TEST_SUITE(TKqpScanFetcher) {
         }
 
         auto* actor = CreateKqpScanFetcher(NKikimrKqp::TKqpSnapshot(), {firstCompute, secondCompute}, meta,
-                                           NYql::NDq::TComputeRuntimeSettings(), "/Root", {}, 42, {}, 0, {}, TShardsScanningPolicy(),
+                                           {.StatsMode = NYql::NDqProto::DQ_STATS_MODE_PROFILE}, "/Root", {}, 42, {}, 0, {}, TShardsScanningPolicy(),
                                            MakeIntrusive<TKqpCounters>(MakeIntrusive<NMonitoring::TDynamicCounters>()), {}, TCPULimits());
         const auto fetcher = runtime.Register(actor);
         runtime.EnableScheduleForActor(fetcher, true);
@@ -114,6 +117,7 @@ Y_UNIT_TEST_SUITE(TKqpScanFetcher) {
             const auto request = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipeCache);
             const auto* scan = dynamic_cast<TEvDataShard::TEvKqpScan*>(request->Get()->Ev.get());
             UNIT_ASSERT(scan);
+            UNIT_ASSERT(scan->Record.GetStatsMode() == NYql::NDqProto::DQ_STATS_MODE_PROFILE);
             const auto scanActor = runtime.AllocateEdgeActor();
             const auto tabletId = request->Get()->TabletId;
             const auto scanId = scan->Record.GetScanId();

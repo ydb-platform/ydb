@@ -554,7 +554,7 @@ std::unique_ptr<NKikimr::TEvDataShard::TEvKqpScan> TKqpScanFetcherActor::BuildEv
     if (RuntimeSettings.Timeout) {
         ev->Record.SetTimeoutMs(RuntimeSettings.Timeout.Get()->MilliSeconds());
     }
-    ev->Record.SetStatsMode(RuntimeSettings.StatsMode);
+    ev->Record.SetStatsMode(TableKind == ETableKind::Olap ? RuntimeSettings.StatsMode : NDqProto::DQ_STATS_MODE_NONE);
     ev->Record.SetScanId(scanId);
     ev->Record.SetTxId(std::get<ui64>(TxId));
     if (LockTxId) {

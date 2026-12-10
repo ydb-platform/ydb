@@ -1,7 +1,6 @@
 #include "kqp_node_service.h"
 #include "kqp_query_control_plane.h"
 
-#include <ydb/core/kqp/common/kqp_resolve.h>
 #include <ydb/core/kqp/runtime/scheduler/tree/dynamic.h>
 
 #include <ydb/library/actors/async/wait_for_event.h>
@@ -1063,12 +1062,8 @@ public:
         }
         for (auto&& i : computesByStage) {
             for (auto&& m : i.second.MutableMetaInfo()) {
-                NYql::NDq::TComputeRuntimeSettings scanSettings;
-                if (m.GetMeta().GetTable().GetTableKind() == static_cast<ui32>(ETableKind::Olap)) {
-                    scanSettings.StatsMode = runtimeSettings.GetStatsMode();
-                }
                 Register(CreateKqpScanFetcher(msg.GetSnapshot(), std::move(m.MutableActorIds()),
-                    m.GetMeta(), scanSettings, msg.GetDatabase(), schedulerPool, txId, lockTxId, lockNodeId, lockMode,
+                    m.GetMeta(), {.StatsMode = runtimeSettings.GetStatsMode()}, msg.GetDatabase(), schedulerPool, txId, lockTxId, lockNodeId, lockMode,
                     CaFactory_->GetShardsScanningPolicy(), Counters_, NWilson::TTraceId(m.TraceId), cpuLimits,
                     msg.GetUseBatchPool()));
             }

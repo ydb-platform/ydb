@@ -291,6 +291,9 @@ Y_UNIT_TEST_SUITE(BridgeGroupDeletion) {
         const ui32 vslotId = location.GetVSlotId();
         const TVDiskID donorId(TGroupId::FromValue(part), source->GetGroupGeneration(), source->GetFailRealmIdx(),
             source->GetFailDomainIdx(), source->GetVDiskIdx());
+        // Local recovery uses a generation-independent VDisk ID for YardInit.
+        auto donorYardId = donorId;
+        donorYardId.GroupGeneration = Max<ui32>();
         const auto donorService = MakeBlobStorageVDiskID(nodeId, pdiskId, vslotId);
         const auto findDonorActor = [&] {
             return env.Runtime->GetNode(nodeId)->ActorSystem->LookupLocalService(donorService);
@@ -309,7 +312,7 @@ Y_UNIT_TEST_SUITE(BridgeGroupDeletion) {
             if (ev->GetTypeRewrite() == NPDisk::TEvYardInit::EventType && ev->Sender.NodeId() == nodeId) {
                 const auto& init = *ev->Get<NPDisk::TEvYardInit>();
                 if (init.SlotId == vslotId && init.VDisk.GroupID == donorId.GroupID) {
-                    UNIT_ASSERT_VALUES_EQUAL(init.VDisk, donorId);
+                    UNIT_ASSERT_VALUES_EQUAL(init.VDisk, donorYardId);
                     restartedSize = init.GroupSizeInUnits;
                 }
             }

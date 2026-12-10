@@ -218,6 +218,27 @@ Y_UNIT_TEST_SUITE(GeneratedRowProgram) {
         }
     }
 
+    Y_UNIT_TEST(ResetsFlowStateBetweenRows) {
+        TFixture fixture;
+        const TRowColumn input{"a", NScheme::TTypeInfo(NScheme::NTypeIds::Int32), true, {}};
+        const TRowColumn output{"n", NScheme::TTypeInfo(NScheme::NTypeIds::Uint64), true, {}};
+        const auto program = fixture.MakeProgram(input, [](TProgramBuilder& builder, TRuntimeNode) {
+            const auto value = builder.NewOptional(builder.NewDataLiteral<i32>(42));
+            return builder.Length(builder.Collect(builder.ToFlow(value, {})));
+        });
+
+        auto worker = PrepareRowProgram(program, {&input, 1}, output, *fixture.Registry);
+        UNIT_ASSERT_C(worker.Program, worker.Issues.ToString());
+
+        for (const i32 value : {10, 20}) {
+            const TCell cell = TCell::Make(value);
+            const TSerializedCellVec result(worker.Program->Evaluate({&cell, 1}));
+
+            UNIT_ASSERT_VALUES_EQUAL(result.GetCells().size(), 1u);
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetCells().front().AsValue<ui64>(), 1u, "Input: " << value);
+        }
+    }
+
     Y_UNIT_TEST(BindsInputColumnsByName) {
         TFixture fixture;
         const NScheme::TTypeInfo intType(NScheme::NTypeIds::Int32);

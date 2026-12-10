@@ -97,7 +97,8 @@ public:
 
         TThrowingBindTerminator bind;
         with_lock (Alloc) {
-            Y_DEFER { ReleaseRow(); };
+            // Reset stateful operators even when they do not depend on the input row.
+            Y_DEFER { Graph->Invalidate(); };
 
             SetInputRow(cells);
             return SerializeResult(Graph->GetValue());
@@ -180,15 +181,6 @@ private:
         Y_ENSURE(!error, "Failed to convert generated column '" << Output.Name << "': " << error.GetOrElse(""));
 
         return TSerializedCellVec::Serialize({&cell, 1});
-    }
-
-    void ReleaseRow() {
-        if (RowEntry) {
-            RowEntry->SetValue(Graph->GetContext(), {});
-        }
-
-        // Cached intermediates can retain values from the previous row.
-        Graph->InvalidateCaches();
     }
 
     // The graph borrows the function registry.

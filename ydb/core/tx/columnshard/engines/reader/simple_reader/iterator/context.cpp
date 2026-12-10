@@ -100,8 +100,8 @@ std::shared_ptr<TFetchingScript> TSpecialReadContext::BuildColumnsFetchingPlan(c
             if (const auto& chainProgram = GetReadMetadata()->GetProgram().GetGraphOptional()) {
                 acc.AddStep(std::make_shared<NCommon::TProgramStep>(chainProgram, NColumnShard::PROGRAM));
             } else {
-                acc.AddFetchingStep(*GetFFColumns(), EStage::Fetching, NColumnShard::FETCH_COLUMNS);
-                acc.AddAssembleStep(*GetFFColumns(), "LAST", EStage::Fetching, false, NColumnShard::FETCH_COLUMNS);
+                acc.AddFetchingStep(*GetFFColumns(), EStage::Fetching, NColumnShard::FETCH_PROJECTION_COLUMNS);
+                acc.AddAssembleStep(*GetFFColumns(), "LAST", EStage::Fetching, false, NColumnShard::FETCH_PROJECTION_COLUMNS);
             }
         }
     }

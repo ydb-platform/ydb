@@ -257,7 +257,8 @@ private:
         THashMap<TChunkAddress, TPortionDataAccessor::TAssembleBlobInfo>& nullBlocks, const std::shared_ptr<NArrow::TColumnFilter>& filter);
 
     virtual NCommon::TExecutionResult DoStartFetchingColumns(const TFetchingScriptCursor& step, const TColumnsSetIds& columns) override;
-    virtual void DoAssembleColumns(const std::shared_ptr<TColumnsSet>& columns, const bool sequential) override;
+    void DoAssembleColumns(
+        const std::shared_ptr<TColumnsSet>& columns, bool sequential, NColumnShard::TAssembleDetails* assemblerStats) override;
 
     std::shared_ptr<NIndexes::TSkipIndex> SelectOptimalIndex(
         const std::vector<std::shared_ptr<NIndexes::TSkipIndex>>& indexes, const NArrow::NSSA::TIndexCheckOperation& op) const;
@@ -467,7 +468,7 @@ private:
         return NCommon::TExecutionResult::Done();
     }
 
-    virtual void DoAssembleColumns(const std::shared_ptr<TColumnsSet>& /*columns*/, const bool /*sequential*/) override {
+    void DoAssembleColumns(const std::shared_ptr<TColumnsSet>&, bool, NColumnShard::TAssembleDetails*) override {
         YDB_LOG_VERIFY(false);
     }
 

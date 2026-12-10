@@ -476,7 +476,8 @@ TConclusionStatus TPortionDataSource::DoAssembleAccessor(
     return TConclusionStatus::Success();
 }
 
-void TPortionDataSource::DoAssembleColumns(const std::shared_ptr<TColumnsSet>& columns, const bool sequential) {
+void TPortionDataSource::DoAssembleColumns(
+    const std::shared_ptr<TColumnsSet>& columns, const bool sequential, NColumnShard::TAssembleDetails* assemblerStats) {
     auto blobSchema = GetContext()->GetReadMetadata()->GetLoadSchemaVerified(*Portion);
 
     std::optional<TSnapshot> ss;
@@ -492,7 +493,7 @@ void TPortionDataSource::DoAssembleColumns(const std::shared_ptr<TColumnsSet>& c
 
     auto batch = GetPortionAccessor()
                      .PrepareForAssemble(*blobSchema, columns->GetFilteredSchemaVerified(), MutableStageData().MutableBlobs(), ss)
-                     .AssembleToGeneralContainer(sequential ? columns->GetColumnIds() : std::set<ui32>())
+                     .AssembleToGeneralContainer(sequential ? columns->GetColumnIds() : std::set<ui32>(), assemblerStats)
                      .DetachResult();
 
     MutableStageData().AddBatch(batch, *GetContext()->GetCommonContext()->GetResolver(), true);

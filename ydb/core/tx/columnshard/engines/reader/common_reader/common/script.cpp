@@ -17,18 +17,6 @@ TString TFetchingScript::DebugString() const {
     return sb;
 }
 
-void FillStatisticsColumns(
-    google::protobuf::RepeatedPtrField<NColumnShard::TColumn>& columns, const std::set<ui32>& ids, const TSpecialReadContext* context) {
-    const auto resolver = context ? context->GetCommonContext()->GetResolver() : nullptr;
-    for (const auto id : ids) {
-        auto* column = columns.Add();
-        column->SetId(id);
-        if (resolver) {
-            column->SetName(resolver->GetColumnName(id, false));
-        }
-    }
-}
-
 TString TFetchingScript::ProfileDebugString() const {
     TStringBuilder sb;
     TStringBuilder sbBranch;

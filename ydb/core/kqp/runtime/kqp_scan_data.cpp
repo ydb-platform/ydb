@@ -658,49 +658,67 @@ TBytesStatistics TKqpScanComputeContext::TScanData::TBlockBatchReader::AddData(c
 
 namespace {
 
-template <class T, class TEqual = std::equal_to<>>
-void AppendUnique(google::protobuf::RepeatedPtrField<T>& target, const google::protobuf::RepeatedPtrField<T>& source, TEqual equal = {}) {
-    for (const auto& item : source) {
-        if (std::none_of(target.begin(), target.end(), [&](const T& current) {
-                return equal(current, item);
-            })) {
-            *target.Add() = item;
+void MergeColumnIds(google::protobuf::RepeatedField<ui32>& target, const google::protobuf::RepeatedField<ui32>& source) {
+    for (const ui32 id : source) {
+        if (std::find(target.begin(), target.end(), id) == target.end()) {
+            target.Add(id);
         }
     }
 }
 
-void MergeColumns(google::protobuf::RepeatedPtrField<NColumnShard::TColumn>& target, const google::protobuf::RepeatedPtrField<NColumnShard::TColumn>& source) {
-    AppendUnique(target, source, [](const NColumnShard::TColumn& lhs, const NColumnShard::TColumn& rhs) {
-        return lhs.GetId() == rhs.GetId() && lhs.GetName() == rhs.GetName();
-    });
+void MergeMeasurement(NColumnShard::TMeasurement& target, const NColumnShard::TMeasurement& source) {
+    target.SetSum(target.GetSum() + source.GetSum());
+    target.SetCount(target.GetCount() + source.GetCount());
+}
+
+void MergeAssemble(NColumnShard::TAssembleDetails& target, const NColumnShard::TAssembleDetails& source) {
+    auto& columns = *target.MutableColumns();
+    for (const auto& column : source.GetColumns()) {
+        const auto it = std::find_if(columns.begin(), columns.end(), [&column](const auto& current) {
+            return current.GetColumnId() == column.GetColumnId() && current.HasCodec() == column.HasCodec()
+                && current.GetCodec() == column.GetCodec();
+        });
+        if (it == columns.end()) {
+            *columns.Add() = column;
+            continue;
+        }
+        auto& current = *it;
+        auto& encodings = *current.MutableEncodings();
+        for (const auto& encoding : column.GetEncodings()) {
+            if (std::find(encodings.begin(), encodings.end(), encoding) == encodings.end()) {
+                *encodings.Add() = encoding;
+            }
+        }
+        if (column.HasInputBytes()) {
+            MergeMeasurement(*current.MutableInputBytes(), column.GetInputBytes());
+        }
+        if (column.HasOutputBytes()) {
+            MergeMeasurement(*current.MutableOutputBytes(), column.GetOutputBytes());
+        }
+    }
+}
+
+template <class T>
+void MergeFilterRows(T& target, const T& source) {
+    if (source.HasInputRows()) {
+        MergeMeasurement(*target.MutableInputRows(), source.GetInputRows());
+    }
+    if (source.HasOutputRows()) {
+        MergeMeasurement(*target.MutableOutputRows(), source.GetOutputRows());
+    }
 }
 
 void MergeReserveMemory(NColumnShard::TReserveMemoryDetails& target, const NColumnShard::TReserveMemoryDetails& source) {
-    auto& stages = *target.MutableStages();
-    for (const auto& stage : source.GetStages()) {
+    auto& stages = *target.MutableRequestedBytes();
+    for (const auto& stage : source.GetRequestedBytes()) {
         const auto it = std::find_if(stages.begin(), stages.end(), [&stage](const auto& current) {
             return stage.GetStage() == current.GetStage();
         });
         auto& current = it == stages.end() ? *stages.Add() : *it;
         current.SetStage(stage.GetStage());
-        AppendUnique(*current.MutableMemoryTypes(), stage.GetMemoryTypes());
-    }
-    if (source.HasRequestedBytes()) {
-        target.SetRequestedBytes(target.GetRequestedBytes() + source.GetRequestedBytes());
-    }
-}
-
-void MergeBuildResult(NColumnShard::TBuildResultDetails& target, const NColumnShard::TBuildResultDetails& source) {
-    if (source.HasPageBounds()) {
-        const auto& bounds = source.GetPageBounds();
-        if (target.HasPageBounds()) {
-            auto& current = *target.MutablePageBounds();
-            current.SetMinStartIndex(std::min(current.GetMinStartIndex(), bounds.GetMinStartIndex()));
-            current.SetMaxStartIndex(std::max(current.GetMaxStartIndex(), bounds.GetMaxStartIndex()));
-            current.SetMinRecordsCount(std::min(current.GetMinRecordsCount(), bounds.GetMinRecordsCount()));
-            current.SetMaxRecordsCount(std::max(current.GetMaxRecordsCount(), bounds.GetMaxRecordsCount()));
-        } else {
-            *target.MutablePageBounds() = bounds;
+        auto& bytesByType = *current.MutableRequestedBytesByMemType();
+        for (const auto& [type, bytes] : stage.GetRequestedBytesByMemType()) {
+            bytesByType[type] += bytes;
         }
     }
 }
@@ -710,42 +728,45 @@ void MergeStepDetails(NColumnShard::TStep& target, const NColumnShard::TStep& so
         case NColumnShard::TStep::kReserveMemory:
             MergeReserveMemory(*target.MutableReserveMemory(), source.GetReserveMemory());
             break;
-        case NColumnShard::TStep::kFetchColumns:
-            MergeColumns(*target.MutableFetchColumns()->MutableColumns(), source.GetFetchColumns().GetColumns());
-            break;
-        case NColumnShard::TStep::kAssemble:
-            MergeColumns(*target.MutableAssemble()->MutableColumns(), source.GetAssemble().GetColumns());
-            break;
-        case NColumnShard::TStep::kPKFilter:
-            MergeColumns(*target.MutablePKFilter()->MutableColumns(), source.GetPKFilter().GetColumns());
-            AppendUnique(*target.MutablePKFilter()->MutablePredicates(), source.GetPKFilter().GetPredicates());
-            break;
-        case NColumnShard::TStep::kShardingFilter:
-            MergeColumns(*target.MutableShardingFilter()->MutableColumns(), source.GetShardingFilter().GetColumns());
-            break;
-        case NColumnShard::TStep::kDeletionFilter:
-            MergeColumns(*target.MutableDeletionFilter()->MutableColumns(), source.GetDeletionFilter().GetColumns());
-            break;
-        case NColumnShard::TStep::kPrepareResult: {
-            auto& flags = *target.MutablePrepareResult()->MutableStartResultBuildingInplace();
-            for (const bool flag : source.GetPrepareResult().GetStartResultBuildingInplace()) {
-                if (std::find(flags.begin(), flags.end(), flag) == flags.end()) {
-                    flags.Add(flag);
-                }
+        case NColumnShard::TStep::kFetchColumns: {
+            auto& bytesByColumn = *target.MutableFetchColumns()->MutableReadBytesPerColumn();
+            for (const auto& [columnId, bytes] : source.GetFetchColumns().GetReadBytesPerColumn()) {
+                bytesByColumn[columnId] += bytes;
             }
             break;
         }
-        case NColumnShard::TStep::kBuildResult:
-            MergeBuildResult(*target.MutableBuildResult(), source.GetBuildResult());
+        case NColumnShard::TStep::kAssemble:
+            MergeAssemble(*target.MutableAssemble(), source.GetAssemble());
+            break;
+        case NColumnShard::TStep::kPKFilter: {
+            auto& filter = *target.MutablePKFilter();
+            MergeColumnIds(*filter.MutableColumnIds(), source.GetPKFilter().GetColumnIds());
+            MergeFilterRows(filter, source.GetPKFilter());
+            break;
+        }
+        case NColumnShard::TStep::kShardingFilter: {
+            auto& filter = *target.MutableShardingFilter();
+            if (filter.GetColumnIds().empty() && !source.GetShardingFilter().GetColumnIds().empty()) {
+                *filter.MutableColumnIds() = source.GetShardingFilter().GetColumnIds();
+            }
+            MergeFilterRows(filter, source.GetShardingFilter());
+            break;
+        }
+        case NColumnShard::TStep::kDeletionFilter: {
+            auto& filter = *target.MutableDeletionFilter();
+            filter.SetSkipped(filter.GetSkipped() + source.GetDeletionFilter().GetSkipped());
+            MergeFilterRows(filter, source.GetDeletionFilter());
+            break;
+        }
+        case NColumnShard::TStep::kDuplicateFilter:
+            MergeFilterRows(*target.MutableDuplicateFilter(), source.GetDuplicateFilter());
+            break;
+        case NColumnShard::TStep::kProgram:
+            target.MutableProgram();
             break;
         case NColumnShard::TStep::DETAILS_NOT_SET:
             break;
     }
-}
-
-void MergeMeasurement(NColumnShard::TMeasurement& target, const NColumnShard::TMeasurement& source) {
-    target.SetSum(target.GetSum() + source.GetSum());
-    target.SetCount(target.GetCount() + source.GetCount());
 }
 
 void MergeStep(NColumnShard::TStep& target, const NColumnShard::TStep& source) {
@@ -754,21 +775,6 @@ void MergeStep(NColumnShard::TStep& target, const NColumnShard::TStep& source) {
         (TDuration::MicroSeconds(target.GetActiveTimeUs()) + TDuration::MicroSeconds(source.GetActiveTimeUs())).MicroSeconds());
     target.SetWaitTimeUs(
         (TDuration::MicroSeconds(target.GetWaitTimeUs()) + TDuration::MicroSeconds(source.GetWaitTimeUs())).MicroSeconds());
-    if (source.HasInputRows()) {
-        MergeMeasurement(*target.MutableInputRows(), source.GetInputRows());
-    }
-    if (source.HasOutputRows()) {
-        MergeMeasurement(*target.MutableOutputRows(), source.GetOutputRows());
-    }
-    if (source.HasInputBytes()) {
-        MergeMeasurement(*target.MutableInputBytes(), source.GetInputBytes());
-    }
-    if (source.HasOutputBytes()) {
-        MergeMeasurement(*target.MutableOutputBytes(), source.GetOutputBytes());
-    }
-    if (source.HasReadBytes()) {
-        MergeMeasurement(*target.MutableReadBytes(), source.GetReadBytes());
-    }
     if (target.GetDetailsCase() == NColumnShard::TStep::DETAILS_NOT_SET || target.GetDetailsCase() == source.GetDetailsCase()) {
         MergeStepDetails(target, source);
     }

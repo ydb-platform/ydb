@@ -9,43 +9,57 @@ message TMeasurement {
     uint64 Count = 2;
 }
 
-message TColumn {
-    uint32 Id = 1;
-    string Name = 2;
+message TFetchColumnsDetails {
+    map<uint32, uint64> ReadBytesPerColumn = 1;
 }
 
-message TColumnsDetails {
-    repeated TColumn Columns = 1;
+message TAssembleDetails {
+    message TColumnAssemblerInfo {
+        uint32 ColumnId = 1;
+        optional string Codec = 2;
+        repeated string Encodings = 3;
+        TMeasurement InputBytes = 4;
+        TMeasurement OutputBytes = 5;
+    }
+
+    repeated TColumnAssemblerInfo Columns = 1;
 }
 
 message TReserveMemoryDetails {
-    message TStage {
-        uint32 Stage = 1;
-        repeated string MemoryTypes = 2;
+    enum EStage {
+        ACCESSORS = 0;
+        FILTER = 1;
+        FETCHING = 2;
+        MERGE = 3;
     }
 
-    repeated TStage Stages = 1;
-    optional uint64 RequestedBytes = 2;
-}
-
-message TPredicateFilterDetails {
-    repeated TColumn Columns = 1;
-    repeated string Predicates = 2;
-}
-
-message TPrepareResultDetails {
-    repeated bool StartResultBuildingInplace = 1;
-}
-
-message TBuildResultDetails {
-    message TPageBounds {
-        uint64 MinStartIndex = 1;
-        uint64 MaxStartIndex = 2;
-        uint64 MinRecordsCount = 3;
-        uint64 MaxRecordsCount = 4;
+    message TStageInfo {
+        EStage Stage = 1;
+        map<string, uint64> RequestedBytesByMemType = 2;
     }
 
-    TPageBounds PageBounds = 1;
+    repeated TStageInfo RequestedBytes = 1;
+}
+
+message TKeyFilterDetails {
+    TMeasurement InputRows = 1;
+    TMeasurement OutputRows = 2;
+    repeated uint32 ColumnIds = 3;
+}
+
+message TDeletionFilterDetails {
+    TMeasurement InputRows = 1;
+    TMeasurement OutputRows = 2;
+    uint64 Skipped = 3;
+}
+
+message TDuplicateFilterDetails {
+    TMeasurement InputRows = 1;
+    TMeasurement OutputRows = 2;
+}
+
+message TProgramDetails {
+    // TODO: Add SSA program stats.
 }
 
 message TStep {
@@ -53,20 +67,15 @@ message TStep {
     uint64 Calls = 2;
     uint64 ActiveTimeUs = 3;
     uint64 WaitTimeUs = 4;
-    TMeasurement InputRows = 5;
-    TMeasurement OutputRows = 6;
-    TMeasurement InputBytes = 7;
-    TMeasurement OutputBytes = 8;
-    TMeasurement ReadBytes = 9;
     oneof Details {
-        TReserveMemoryDetails ReserveMemory = 10;
-        TColumnsDetails FetchColumns = 11;
-        TColumnsDetails Assemble = 12;
-        TPredicateFilterDetails PKFilter = 13;
-        TColumnsDetails ShardingFilter = 14;
-        TColumnsDetails DeletionFilter = 15;
-        TPrepareResultDetails PrepareResult = 16;
-        TBuildResultDetails BuildResult = 17;
+        TReserveMemoryDetails ReserveMemory = 18;
+        TFetchColumnsDetails FetchColumns = 19;
+        TAssembleDetails Assemble = 20;
+        TKeyFilterDetails PKFilter = 21;
+        TKeyFilterDetails ShardingFilter = 22;
+        TDeletionFilterDetails DeletionFilter = 23;
+        TDuplicateFilterDetails DuplicateFilter = 24;
+        TProgramDetails Program = 25;
     }
 }
 
@@ -80,7 +89,7 @@ enum EMetastepKind {
     CONFLICT_CHECK = 6;
     DUPLICATE_FILTER = 7;
     PROGRAM = 8;
-    FETCH_COLUMNS = 9;
+    FETCH_PROJECTION_COLUMNS = 9;
     BUILD_RESULT = 10;
 }
 

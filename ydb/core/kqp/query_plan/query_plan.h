@@ -29,7 +29,11 @@ TString SerializeTxPlans(const TVector<const TString>& txPlans, const TString co
  * used to find corresponding TKqpStatsExecution object.
  */
 TString AddExecStatsToTxPlan(const TString& txPlan, const NYql::NDqProto::TDqExecutionStats& stats, bool newRboEnabled,
-                             const TColumnResolverFactory& makeColumnResolver = {});
+                             const TColumnResolverFactory& makeColumnResolver = {},
+                             const NJson::TJsonValue& runtimeShuffles = {});
+
+// Runtime hash functions keyed by consumer stage GUID and physical input index.
+void ApplyRboRuntimeShuffles(NJson::TJsonValue& plan, const NJson::TJsonValue& runtimeShuffles);
 
 // Select the serializer from the actual transaction plan format, which may
 // differ from the configured optimizer after fallback. Callers supply plans

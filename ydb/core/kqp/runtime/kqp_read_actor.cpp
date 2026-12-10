@@ -459,7 +459,19 @@ public:
         PendingShards.PushBack(stateHolder.Get());
         auto& state = *stateHolder.Release();
 
-        if (!DirectKeyPoints.empty()) {
+        if (Settings->GetHnswShardRouting()) {
+            YQL_ENSURE(Settings->HasVectorTopK() && Settings->HasRanges() && !Settings->HasFullRange()
+                && Settings->GetRanges().KeyRangesSize() > 0
+                && Settings->GetRanges().KeyPointsSize() == 0
+                && DirectKeyPoints.empty() && !Settings->HasShardIdHint()
+                && !Settings->HasSampling());
+            // Resolve the complete layout to obtain both borders of every
+            // selected shard. Keep the original cluster ranges for selection;
+            // retries retain the selected shard's complete range and use the
+            // ordinary split/re-resolution path below.
+            const TVector<TCell> from(KeyColumnTypes.size());
+            state.AddRange(TSerializedTableRange(from, true, {}, false));
+        } else if (!DirectKeyPoints.empty()) {
             // Points handed over pre-parsed by an in-process parent actor; consume
             // them as-is instead of copying and re-parsing the settings' KeyPoints.
             YQL_ENSURE(!Settings->HasFullRange() && !Settings->HasRanges());
@@ -689,6 +701,30 @@ public:
             state->FillUnprocessedPoints(points, Settings->GetReverse());
         }
 
+        const bool routeHnswShards = state->IsFake && Settings->GetHnswShardRouting();
+        TVector<TSerializedTableRange> hnswRoutingRanges;
+        if (routeHnswShards) {
+            for (const auto& range : Settings->GetRanges().GetKeyRanges()) {
+                if (Settings->GetHnswPreciseShardRouting()) {
+                    const TSerializedTableRange clusterRange(range);
+                    const auto parent = clusterRange.To.GetCells();
+                    YQL_ENSURE(parent.size() == 1 && !parent.front().IsNull()
+                        && clusterRange.ToInclusive && KeyColumnTypes.size() > 1);
+                    // The scan's (parent-1, parent] prefix range is correct for
+                    // rows, but its empty gap before (parent, NULL, ...) also
+                    // intersects the preceding partition's conservative bounds.
+                    // Start at the selected parent's actual minimum key when
+                    // choosing complete graphs. NULL is the minimum of every
+                    // suffix key type, including nullable and composite keys.
+                    TVector<TCell> from(KeyColumnTypes.size());
+                    from.front() = parent.front();
+                    hnswRoutingRanges.emplace_back(from, true, parent, true);
+                } else {
+                    hnswRoutingRanges.emplace_back(range);
+                }
+            }
+        }
+
         for (ui64 idx = 0; idx < keyDesc->GetPartitions().size(); ++idx) {
             const auto& partition = keyDesc->GetPartitions()[idx];
 
@@ -708,6 +744,30 @@ public:
                 {"pointsCount", points.size()});
 
             auto newShard = MakeHolder<TShardState>(partition.ShardId);
+
+            if (routeHnswShards) {
+                // Both partitions and centroid ranges are sorted by key.
+                for (; rangeIndex < hnswRoutingRanges.size(); ++rangeIndex) {
+                    const auto& clusterRange = hnswRoutingRanges[rangeIndex];
+                    if (Settings->GetHnswPreciseShardRouting()
+                            && partitionRange.From.size() == 1
+                            && CompareTypedCells(partitionRange.From.front(), clusterRange.To.GetCells().front(),
+                                KeyColumnTypes.front()) == 0) {
+                        // This short lower bound is after the entire parent subtree.
+                        continue;
+                    }
+                    const int comparison = CompareRanges(partitionRange, clusterRange.ToTableRange(), KeyColumnTypes);
+                    if (comparison > 0) {
+                        continue;
+                    }
+                    if (comparison == 0) {
+                        newShard->AddRange(TSerializedTableRange(partitionRange));
+                        newShards.push_back(std::move(newShard));
+                    }
+                    break;
+                }
+                continue;
+            }
 
             if (state->HasRanges()) {
                 for (ui64 j = rangeIndex; j < ranges.size(); ++j) {

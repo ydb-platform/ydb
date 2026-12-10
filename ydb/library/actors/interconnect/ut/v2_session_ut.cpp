@@ -407,18 +407,6 @@ namespace {
         return future.GetValueSync();
     }
 
-    template <typename TCallback>
-    void WaitFor(TDuration timeout, TCallback&& cb, TStringBuf what) {
-        const TInstant deadline = TInstant::Now() + timeout;
-        while (TInstant::Now() < deadline) {
-            if (cb()) {
-                return;
-            }
-            Sleep(TDuration::MilliSeconds(10));
-        }
-        UNIT_FAIL(TStringBuilder() << "condition not met: " << what);
-    }
-
     // Both session flavours render a "Session" panel heading; only v2 qualifies it with "(v2)". Waits
     // for a session to exist and to be of the expected flavour, so it can be used to observe a switch.
     void AssertSessionVersion(TTestICCluster& cluster, ui32 me, ui32 peer, bool expectV2) {

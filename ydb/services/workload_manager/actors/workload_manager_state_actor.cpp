@@ -21,6 +21,8 @@
 #include <ydb/services/workload_manager/gateway_internal.h>
 #include <ydb/services/workload_manager/metadata_subscription/resource_pool_classifier/fetcher.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_WORKLOAD_SERVICE
+
 namespace NKikimr::NWorkloadManager {
 
 namespace {
@@ -121,18 +123,22 @@ private:
     )
 
     void HandleSetConfigSubscriptionResponse() const {
-        LOG_D("State actor subscribed for config changes");
+        YDB_LOG_DEBUG("[WorkloadService] State actor subscribed for config changes",
+            {"logPrefix", LogPrefix()});
     }
 
     void Handle(TEvents::TEvUndelivered::TPtr& ev) {
         switch (ev->Get()->SourceType) {
             case NConsole::TEvConfigsDispatcher::EvSetConfigSubscriptionRequest:
-                LOG_C(
+                YDB_LOG_CRIT("[WorkloadService]"
                     "Failed to deliver config subscription request to configs dispatcher; "
-                    "workload manager state actor will run with stale flags");
+                    "workload manager state actor will run with stale flags",
+                    {"logPrefix", LogPrefix()});
                 break;
             default:
-                LOG_W("Undelivered event, SourceType: " << ev->Get()->SourceType);
+                YDB_LOG_WARN("[WorkloadService] Undelivered event",
+                    {"logPrefix", LogPrefix()},
+                    {"sourceType", ev->Get()->SourceType});
                 break;
         }
     }

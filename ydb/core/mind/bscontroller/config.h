@@ -160,7 +160,7 @@ namespace NKikimr {
             THashSet<TGroupId> GroupFailureModelChanged;
             // Pools whose leading-disk override changed. Their VDisk service-set records are resent
             // without touching group generation.
-            THashSet<TBoxStoragePoolId> HeapAllocatorNumLeadingDisksChanged;
+            THashSet<TBoxStoragePoolId> VDiskOverridesChanged;
 
             std::expected<void, TString> ValidateMirror3dcGroupStates(const TValidateConfigUpdatesParameters& parameters);
 

@@ -319,6 +319,7 @@ namespace NKikimr::NBsController {
             }
             // retain some fields; TStoragePoolSettings are changed by UpdateStoragePoolSettings only
             storagePool.VDiskHeapAllocatorNumLeadingDisks = cur.VDiskHeapAllocatorNumLeadingDisks;
+            storagePool.VDiskFreshLogoBlobBTreeNumLeadingDisks = cur.VDiskFreshLogoBlobBTreeNumLeadingDisks;
             storagePool.TargetInvariant = cur.TargetInvariant;
             cur = std::move(storagePool); // update existing storage pool
         }
@@ -448,14 +449,19 @@ namespace NKikimr::NBsController {
         const TMaybe<ui32> numLeadingDisks = settings.HasVDiskHeapAllocatorNumLeadingDisks()
             ? MakeMaybe(settings.GetVDiskHeapAllocatorNumLeadingDisks())
             : Nothing();
-        bool heapSettingChanged = numLeadingDisks != it->second.VDiskHeapAllocatorNumLeadingDisks;
-        if (targetInvariant != it->second.TargetInvariant || heapSettingChanged) {
+        const TMaybe<ui32> btreeLeadingDisks = settings.HasVDiskFreshLogoBlobBTreeNumLeadingDisks()
+            ? MakeMaybe(settings.GetVDiskFreshLogoBlobBTreeNumLeadingDisks())
+            : Nothing();
+        const bool overridesChanged = numLeadingDisks != it->second.VDiskHeapAllocatorNumLeadingDisks
+            || btreeLeadingDisks != it->second.VDiskFreshLogoBlobBTreeNumLeadingDisks;
+        if (targetInvariant != it->second.TargetInvariant || overridesChanged) {
             TStoragePoolInfo& pool = StoragePools.Unshare().at(id);
             pool.TargetInvariant = targetInvariant;
             pool.VDiskHeapAllocatorNumLeadingDisks = numLeadingDisks;
+            pool.VDiskFreshLogoBlobBTreeNumLeadingDisks = btreeLeadingDisks;
         }
-        if (heapSettingChanged) {
-            HeapAllocatorNumLeadingDisksChanged.insert(id);
+        if (overridesChanged) {
+            VDiskOverridesChanged.insert(id);
         }
     }
 

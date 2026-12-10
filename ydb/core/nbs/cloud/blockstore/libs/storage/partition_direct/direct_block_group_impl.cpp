@@ -61,6 +61,21 @@ NProto::TError MakeSessionError(ui32 nodeId, THostIndex host)
     return MakeError(E_REJECTED, result);
 }
 
+NProto::TError MakeBlockedGenerationError()
+{
+    return MakeError(E_REJECTED, "Tablet generation is blocked");
+}
+
+// A completion callback may modify state that the caller is still traversing.
+template <typename TResponse>
+TFuture<TResponse> ReplyAfterCurrentTask(
+    TExecutor& executor,
+    TResponse response)
+{
+    return executor.Execute([response = std::move(response)]() mutable
+                            { return std::move(response); });
+}
+
 bool MatchesBalanceStrategy(
     const TVChunk& vChunk,
     EDDiskBalanceStrategy strategy)
@@ -398,6 +413,12 @@ TDirectBlockGroup::ReadBlocksFromDDisk(
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
+    if (BlockedGenerationDetected) {
+        return ReplyAfterCurrentTask(
+            *Executor,
+            TDBGReadBlocksResponse{.Error = MakeBlockedGenerationError()});
+    }
+
     using TEvReadResultFuture =
         TFuture<NKikimrBlobStorage::NDDisk::TEvReadResult>;
     using TDBGReadBlocksResponseFuture =
@@ -600,6 +621,12 @@ TDirectBlockGroup::WriteBlocksToDDisk(
     const NWilson::TTraceId& traceId)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
+
+    if (BlockedGenerationDetected) {
+        return ReplyAfterCurrentTask(
+            *Executor,
+            TDBGWriteBlocksResponse{.Error = MakeBlockedGenerationError()});
+    }
 
     using TEvWriterResultFuture =
         NThreading::TFuture<NKikimrBlobStorage::NDDisk::TEvWriteResult>;
@@ -906,6 +933,39 @@ void TDirectBlockGroup::WriteBlocksToManyPBuffers(
         std::move(writeToManyPBuffersCB));
 }
 
+void TDirectBlockGroup::UpdateIndirectWriteHostHealth(
+    THostIndex hostIndex,
+    bool isCoordinator,
+    TDuration executionTime,
+    const NProto::TError& error)
+{
+    Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
+
+    if (isCoordinator) {
+        // Closes the coordinator's request and records its result.
+        OnResponse(
+            hostIndex,
+            executionTime,
+            EOperation::WriteToManyPBuffers,
+            true /* needDecreaseInflightCounters */,
+            error);
+        return;
+    }
+
+    // The coordinator failed, so this says nothing about the disk's health.
+    if (IsCoordinatorFailedError(error)) {
+        return;
+    }
+
+    // The disk got the forwarded write, so its result is its health.
+    OnResponse(
+        hostIndex,
+        executionTime,
+        EOperation::WriteToPBuffer,
+        false /* needDecreaseInflightCounters */,
+        error);
+}
+
 void TDirectBlockGroup::OnWriteBlocksToManyPBuffersResponse(
     const NKikimrBlobStorage::NDDisk::TEvWritePersistentBuffersResult& response,
     THostIndex coordinatorHostIndex,
@@ -939,14 +999,14 @@ void TDirectBlockGroup::OnWriteBlocksToManyPBuffersResponse(
         const bool isCoordinator = coordinatorHostIndex == *hostIndex;
         coordinatorFound = coordinatorFound || isCoordinator;
 
-        OnResponse(
+        // Health counts only what the disk itself did.
+        UpdateIndirectWriteHostHealth(
             *hostIndex,
-            executionTime,
-            isCoordinator ? EOperation::WriteToManyPBuffers
-                          : EOperation::WriteToPBuffer,
             isCoordinator,
+            executionTime,
             error);
 
+        // The write needs an answer for every disk, whoever failed.
         dbgResponse.Responses.push_back(
             {.HostIndex = *hostIndex, .Error = std::move(error)});
     }
@@ -969,6 +1029,15 @@ NThreading::TFuture<TDBGFlushResponse> TDirectBlockGroup::SyncWithPBuffer(
     const NWilson::TTraceId& traceId)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
+
+    if (BlockedGenerationDetected) {
+        return ReplyAfterCurrentTask(
+            *Executor,
+            TDBGFlushResponse{
+                .Errors = TVector<NProto::TError>(
+                    segments.size(),
+                    MakeBlockedGenerationError())});
+    }
 
     auto childSpan = CreateChildSpan(traceId, "NbsPartition.SyncWithPBuffer");
     auto promise = NewPromise<TDBGFlushResponse>();

@@ -29,9 +29,14 @@ TActor::TActor(ui64 tabletId, const TActorId& parent)
 void TActor::Bootstrap() {
     Become(&TThis::StateWait);
     FlushDuration = GetConfiguredFlushDuration();
-    if (FlushDuration) {
-        Schedule(*FlushDuration, new TEvFlushBuffer);
+}
+
+void TActor::ScheduleFlush() {
+    if (FlushScheduled || !FlushDuration) {
+        return;
     }
+    Schedule(*FlushDuration, new TEvFlushBuffer);
+    FlushScheduled = true;
 }
 
 void TActor::Flush() {
@@ -43,11 +48,9 @@ void TActor::Flush() {
 }
 
 void TActor::Handle(TEvFlushBuffer::TPtr& /*ev*/) {
+    FlushScheduled = false;
     FlushDuration = GetConfiguredFlushDuration();
     Flush();
-    if (FlushDuration) {
-        Schedule(*FlushDuration, new TEvFlushBuffer);
-    }
 }
 
 void TActor::Handle(TEvAddInsertedDataToBuffer::TPtr& ev) {
@@ -71,9 +74,13 @@ void TActor::Handle(TEvAddInsertedDataToBuffer::TPtr& ev) {
     it->second.AddUnit(TWriteUnit(evBase->GetWriteData(), evBase->GetRecordBatch()));
     const bool forceFlush =
         columnShardConfig.GetOnlyBulkUpsertWritingBuffer() ? !isBulkUpsert || !columnShardConfig.GetBulkUpsertRequireAllColumns() : false;
+    FlushDuration = GetConfiguredFlushDuration();
     if (it->second.GetSumSize() > (ui64)columnShardConfig.GetWritingBufferVolumeBytes() || !FlushDuration || forceFlush) {
         SumSize -= it->second.GetSumSize();
         it->second.Flush(TabletId);
+        Aggregations.erase(it);
+    } else {
+        ScheduleFlush();
     }
 }
 

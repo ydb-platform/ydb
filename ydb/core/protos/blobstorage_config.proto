@@ -219,6 +219,8 @@ message TStoragePoolSettings {
     optional uint32 VDiskHeapAllocatorNumLeadingDisks = 1;
     // Target for the ordinary mirror-3-dc groups in this pool. The default is NO_INVARIANT.
     optional TGroupState.ETargetInvariant TargetInvariant = 2;
+    // Overrides the global Fresh LogoBlob B+ tree count at VDisk startup. Absent inherits, zero selects skiplist.
+    optional uint32 VDiskFreshLogoBlobBTreeNumLeadingDisks = 3;
 }
 
 message TUpdateStoragePoolSettings {

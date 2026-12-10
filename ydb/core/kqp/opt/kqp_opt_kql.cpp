@@ -539,8 +539,13 @@ TExprBase BuildUpsertTable(const TKiWriteTable& write, const TCoAtomList& inputC
         settings = AddSetting(*settings, write.Pos(), "IsConditionalUpdate", nullptr, ctx);
     }
 
+<<<<<<< HEAD
     const bool useStreamIndex = kqpCtx.Config->GetEnableIndexStreamWrite();
     if (!useStreamIndex && generateColumnsIfInsert.Ref().ChildrenSize() > 0) {
+=======
+    if (!kqpCtx.Config->GetEnableIndexStreamWrite()
+            && NeedsLegacyUpsertDefaultLookup(*table.Metadata, generateColumnsIfInsert, !write.ReturningColumns().Empty())) {
+>>>>>>> 0356f0eb8fd (Fix lookup for defaults (#62510))
         return Build<TKqlInsertOnConflictUpdateRows>(ctx, write.Pos())
             .Table(BuildTableMeta(table, write.Pos(), ctx))
             .Input(input.Ptr())

@@ -89,12 +89,7 @@ void CheckWriteMode(const TModeCase& mode) {
     SetWriteMode(setup, topic, mode.Mode);
     AssertWriteRejected(runtime, topic, mode);
 
-    // The tablet rejects reads in this mode, so MLP must fail them before calling it.
-    auto rejected = read(1);
-    UNIT_ASSERT_VALUES_EQUAL(rejected->Status, mode.Status);
-    UNIT_ASSERT_VALUES_EQUAL(rejected->ErrorDescription, mode.Message);
-    UNIT_ASSERT(rejected->Messages.empty());
-
+    // Operations on messages received before the mode change stay allowed.
     CreateMessageDeadlineChangerActor(runtime, {
         .DatabasePath = "/Root",
         .TopicName = topic,
@@ -111,6 +106,12 @@ void CheckWriteMode(const TModeCase& mode) {
         .Messages = {second},
     });
     AssertChangeSucceeded(runtime);
+
+    // The unlocked message must stay hidden while the topic is unavailable/prohibited.
+    auto hidden = read(1);
+    UNIT_ASSERT_VALUES_EQUAL_C(hidden->Status, Ydb::StatusIds::SUCCESS, hidden->ErrorDescription);
+    UNIT_ASSERT(hidden->ErrorDescription.empty());
+    UNIT_ASSERT(hidden->Messages.empty());
 
     CreateCommitterActor(runtime, {
         .DatabasePath = "/Root",
@@ -141,6 +142,7 @@ void CheckWriteMode(const TModeCase& mode) {
     }
     auto reopened = read(1);
     UNIT_ASSERT_VALUES_EQUAL_C(reopened->Status, Ydb::StatusIds::SUCCESS, reopened->ErrorDescription);
+    UNIT_ASSERT_VALUES_EQUAL(reopened->Messages.size(), 1);
 }
 
 } // namespace

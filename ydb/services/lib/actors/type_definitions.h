@@ -30,6 +30,7 @@ struct TTopicInitInfo {
     NKikimrPQ::TPQTabletConfig::EMeteringMode MeteringMode;
     THashMap<ui32, TPartitionInfo> Partitions;
     std::shared_ptr<const NPQ::TPartitionGraph> PartitionGraph;
+    NKikimrPQ::TPQTabletConfig::EWriteMode WriteMode = NKikimrPQ::TPQTabletConfig::WRITE_AVAILABLE;
 };
 
 using TTopicInitInfoMap = THashMap<TString, TTopicInitInfo>;
@@ -48,6 +49,7 @@ struct TTopicHolderBase {
         MeteringMode = info.MeteringMode;
         FullConverter = info.TopicNameConverter;
         Partitions = info.Partitions;
+        WriteMode = info.WriteMode;
     }
 
     ui64 TabletID = 0;
@@ -62,6 +64,7 @@ struct TTopicHolderBase {
     NPersQueue::TDiscoveryConverterPtr DiscoveryConverter;
     NPersQueue::TTopicConverterPtr FullConverter;
     TMaybe<TString> CdcStreamPath;
+    NKikimrPQ::TPQTabletConfig::EWriteMode WriteMode = NKikimrPQ::TPQTabletConfig::WRITE_AVAILABLE;
 
     TVector<ui32> Groups;
     THashMap<ui32, TPartitionInfo> Partitions;

@@ -306,24 +306,30 @@ public:
     }
 
     void AssertOffsets(ui64 committed, ui64 end) {
-        auto reader = Client.CreateReadSession(TReadSessionSettings().ConsumerName(CONSUMER)
-            .AppendTopics(TTopicReadSettings(TOPIC)).RetryPolicy(NYdb::NTopic::IRetryPolicy::GetNoRetryPolicy()));
+        // Read sessions are forbidden in restricted modes; describe still exposes offsets.
         const auto deadline = TInstant::Now() + TDuration::Seconds(30);
-        while (TInstant::Now() < deadline) {
-            UNIT_ASSERT(reader->WaitEvent().Wait(deadline - TInstant::Now()));
-            auto event = reader->GetEvent(false);
-            UNIT_ASSERT(event);
-            if (auto* start = std::get_if<NYdb::NTopic::TReadSessionEvent::TStartPartitionSessionEvent>(&*event)) {
-                UNIT_ASSERT_VALUES_EQUAL(start->GetCommittedOffset(), committed);
-                UNIT_ASSERT_VALUES_EQUAL(start->GetEndOffset(), end);
-                start->Confirm();
-                UNIT_ASSERT(reader->Close(TDuration::Seconds(10)));
+        ui64 actualCommitted = 0;
+        ui64 actualEnd = 0;
+        do {
+            const auto result = Client.DescribeConsumer(TOPIC, CONSUMER,
+                TDescribeConsumerSettings().IncludeStats(true)).GetValueSync();
+            AssertSuccess(result);
+            const auto& partitions = result.GetConsumerDescription().GetPartitions();
+            UNIT_ASSERT_VALUES_EQUAL(partitions.size(), 1);
+            const auto& partition = partitions.front();
+            UNIT_ASSERT_VALUES_EQUAL(partition.GetPartitionId(), 0);
+            UNIT_ASSERT(partition.GetPartitionStats());
+            UNIT_ASSERT(partition.GetPartitionConsumerStats());
+            actualCommitted = partition.GetPartitionConsumerStats()->GetCommittedOffset();
+            actualEnd = partition.GetPartitionStats()->GetEndOffset();
+            if (actualCommitted == committed && actualEnd == end) {
                 return;
-            } else if (auto* closed = std::get_if<TSessionClosedEvent>(&*event)) {
-                UNIT_FAIL(closed->DebugString());
             }
-        }
-        UNIT_FAIL("Read session did not start");
+            // Describe statistics may lag behind acknowledged writes and commits.
+            Sleep(TDuration::MilliSeconds(100));
+        } while (TInstant::Now() < deadline);
+        UNIT_ASSERT_VALUES_EQUAL(actualCommitted, committed);
+        UNIT_ASSERT_VALUES_EQUAL(actualEnd, end);
     }
 
     static void AssertSuccess(const NYdb::TStatus& status) {

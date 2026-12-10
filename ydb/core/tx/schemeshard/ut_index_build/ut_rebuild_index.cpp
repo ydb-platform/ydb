@@ -715,8 +715,9 @@ Y_UNIT_TEST_SUITE(RebuildIndexLifecycle) {
         test.Start(MakeIndex(EKind::Sync, true), true, Ydb::StatusIds::PRECONDITION_FAILED);
     }
 
-    Y_UNIT_TEST(SyncPreservesCompactionGenerationTier) {
-        TRebuildTest test(EKind::Sync);
+    Y_UNIT_TEST_FLAG(SyncPreservesCompactionGenerationTier, NamedTier) {
+        TRebuildTest test(EKind::Sync, {}, true);
+        test.Runtime.GetAppData().FeatureFlags.SetEnableDataTiering(true);
         test.Runtime.GetAppData().AdministrationAllowedSIDs.push_back("root@builtin");
         const auto path = test.IndexPath + "/indexImplTable";
         auto describePolicy = [&] {
@@ -726,7 +727,7 @@ Y_UNIT_TEST_SUITE(RebuildIndexLifecycle) {
         auto* request = AlterTableRequest(++test.TxId, test.IndexPath, R"(Name: "indexImplTable")");
         request->Record.SetUserToken(NACLib::TUserToken("root@builtin", {}).SerializeAsString());
         auto& changes = *request->Record.MutableTransaction(0)->MutableAlterTable()->MutablePartitionConfig();
-        auto* family = changes.AddColumnFamilies();
+        auto* family = NamedTier ? changes.AddTiers()->MutableFamily() : changes.AddColumnFamilies();
         family->SetId(42);
         family->SetName("archive");
         auto& policy = *changes.MutableCompactionPolicy();
@@ -747,7 +748,15 @@ Y_UNIT_TEST_SUITE(RebuildIndexLifecycle) {
         test.Wait(build, Ydb::Table::IndexBuildState::STATE_DONE);
         test.Reboot();
         test.CheckFinished(build, true);
-        TestDescribeResult(DescribePrivatePath(test.Runtime, path, true), {NLs::ColumnFamiliesHas(42, "archive")});
+        auto description = DescribePrivatePath(test.Runtime, path, true);
+        if (NamedTier) {
+            const auto& tiers = description.GetPathDescription().GetTable().GetPartitionConfig().GetTiers();
+            UNIT_ASSERT_VALUES_EQUAL(tiers.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(tiers.Get(0).GetFamily().GetId(), 42u);
+            UNIT_ASSERT_VALUES_EQUAL(tiers.Get(0).GetFamily().GetName(), "archive");
+        } else {
+            TestDescribeResult(description, {NLs::ColumnFamiliesHas(42, "archive")});
+        }
         UNIT_ASSERT_VALUES_EQUAL(describePolicy().DebugString(), expected.DebugString());
     }
 

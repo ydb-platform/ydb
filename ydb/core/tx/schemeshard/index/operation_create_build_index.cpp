@@ -287,8 +287,9 @@ TVector<ISubOperation::TPtr> CreateBuildIndex(TOperationId opId, const TTxTransa
             auto& config = *implTableDesc.MutablePartitionConfig();
             // The live implementation table may have been altered independently of its base table.
             config.MutableColumnFamilies()->CopyFrom(original.GetColumnFamilies());
+            config.MutableTiers()->CopyFrom(original.GetTiers());
             if (original.HasCompactionPolicy()) {
-                // Generation tier ids refer to the live implementation table's families.
+                // Generation tier ids refer to the live implementation table's families and named tiers.
                 // The posting table retains tombstones until this build is finalized.
                 const bool keepEraseMarkers = config.GetCompactionPolicy().GetKeepEraseMarkers();
                 *config.MutableCompactionPolicy() = original.GetCompactionPolicy();

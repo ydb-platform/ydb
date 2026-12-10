@@ -46,18 +46,14 @@ class TBlobStorageGroupIndexRestoreGetRequest : public TBlobStorageGroupRequestA
         }
 
         void Finish(TEvBlobStorage::TEvGetResult::TResponse& r, const TBlobStorageGroupInfo& info) const {
-            const TBlobStorageGroupInfo::ISubgroupQuorumChecker* checker = info.GetSubgroupQuorumChecker(r.Id.Hash());
+            const TBlobStorageGroupInfo::ISubgroupQuorumChecker& checker = info.GetSubgroupQuorumCheckerOrDefault(r.Id.Hash());
             using TDisks = TBlobStorageGroupInfo::TSubgroupVDisks;
-            const auto canCompleteGCWithout = [&](const TDisks& missing) {
-                return checker ? checker->CheckFailModelForSubgroup(missing)
-                    : info.GetQuorumChecker().CheckFailModelForSubgroup(missing);
-            };
-            if (canCompleteGCWithout(~TDisks::CreateFromMask(&info.GetTopology(), DoNotKeep))) {
+            if (checker.CheckFailModelForSubgroup(~TDisks::CreateFromMask(&info.GetTopology(), DoNotKeep))) {
                 r.Status = NKikimrProto::OK;
                 r.DoNotKeep = true;
             } else if (Expected && ReleasedOrEmpty == Expected) {
                 r.Status = NKikimrProto::NODATA;
-            } else if (Keep && !canCompleteGCWithout(TDisks::CreateFromMask(&info.GetTopology(), Keep))) {
+            } else if (Keep && !checker.CheckFailModelForSubgroup(TDisks::CreateFromMask(&info.GetTopology(), Keep))) {
                 // Every GC quorum intersects these Keep replies.
                 r.Status = NKikimrProto::OK;
                 r.Keep = true;

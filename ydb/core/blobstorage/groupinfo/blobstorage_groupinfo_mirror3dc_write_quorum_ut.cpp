@@ -330,6 +330,7 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
         UNIT_ASSERT(info.GetQuorumChecker().CheckReadFailModelForGroup(info, failed));
         UNIT_ASSERT(!info.CheckQuorumForFullSync(~failed));
         UNIT_ASSERT(!info.GetSubgroupQuorumChecker(0));
+        UNIT_ASSERT(&info.GetSubgroupQuorumCheckerOrDefault(0) == &info.GetQuorumChecker());
     }
 
     Y_UNIT_TEST(NormalGroupFailuresMatchLegacy) {
@@ -815,6 +816,7 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
         const TBlobStorageGroupInfo::ISubgroupQuorumChecker* oldChecker = oldInfo.GetSubgroupQuorumChecker(0);
         const TBlobStorageGroupInfo::ISubgroupQuorumChecker* newChecker = newInfo.GetSubgroupQuorumChecker(0);
         UNIT_ASSERT(oldChecker && newChecker);
+        UNIT_ASSERT(&newInfo.GetSubgroupQuorumCheckerOrDefault(0) == newChecker);
         UNIT_ASSERT(oldChecker->CheckQuorumForSubgroup(disks));
         UNIT_ASSERT(!newChecker->CheckQuorumForSubgroup(disks));
     }

@@ -1897,6 +1897,7 @@ private:
         NKikimrTxDataShard::TIndexBuildUploadFence uploadFence;
         uploadFence.SetSchemeShardId(Self->TabletID());
         uploadFence.SetGeneration(Self->Generation());
+        outputPath->PathId.ToProto(uploadFence.MutableTargetTableId());
         auto actor = new TUploadSampleK(CanonizePath(Self->RootPathElements), outputPath.PathString(),
             buildInfo.ScanSettings, Self->SelfId(), BuildId, types, std::move(uploadRows), maxBatchBytes, std::move(uploadFence));
 

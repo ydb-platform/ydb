@@ -5,10 +5,12 @@ const key=line=>line.name+'|'+JSON.stringify([...line.labels].sort((a,b)=>a.name
 const color=(k,line)=>{const pool=(line.labels||[]).find(l=>l.name==='pool_id');if(pool&&/^\d+$/.test(pool.value))return palette[Number(pool.value)%palette.length];let h=0;for(const c of k)h=(h*31+c.charCodeAt(0))>>>0;return palette[h%palette.length];};
 export function parseQuery(source) {
   if(source.length>2048)throw Error('Query is limited to 2048 characters.');
-  let rest=source.trim();const metric=/^[A-Za-z_][A-Za-z0-9_.]*/.exec(rest);
-  if(!metric||metric[0].length>256)throw Error('Expected a metric field name.');
+  let rest=source.trim();const metric=/^(?:"(?:\\.|[^"\\])*"|[A-Za-z_][A-Za-z0-9_./-]*)/.exec(rest);
+  if(!metric)throw Error('Expected a metric field name.');
+  const name=metric[0].startsWith('"')?JSON.parse(metric[0]):metric[0];
+  if(!name||name.length>256)throw Error('Expected a metric field name.');
   rest=rest.slice(metric[0].length).trim();const filters=[];
-  if(!rest)return {metric:metric[0],filters};
+  if(!rest)return {metric:name,filters};
   if(!rest.startsWith('{')||!rest.endsWith('}'))throw Error('Expected label filters inside { ... }.');
   rest=rest.slice(1,-1).trim();
   while(rest){
@@ -20,9 +22,9 @@ export function parseQuery(source) {
    filters.push({label,op:token[2],value});rest=rest.slice(token[0].length).trim();
    if(rest){if(rest[0]!==',')throw Error('Expected a comma between filters.');rest=rest.slice(1).trim();if(!rest)throw Error('Expected a filter after the comma.');}
   }
-  return {metric:metric[0],filters};
+  return {metric:name,filters};
  }
-export function formatQuery(query){return query.metric+'{'+query.filters.map(f=>JSON.stringify(f.label)+f.op+JSON.stringify(f.value)).join(', ')+'}';}
+export function formatQuery(query){const name=/^[A-Za-z_][A-Za-z0-9_./-]*$/.test(query.metric)?query.metric:JSON.stringify(query.metric);return name+'{'+query.filters.map(f=>JSON.stringify(f.label)+f.op+JSON.stringify(f.value)).join(', ')+'}';}
  function globMatch(value,pattern){
   return pattern.split('|').some(part=>{let i=0,j=0,star=-1,retry=0;
    while(i<value.length){if(j<part.length&&(part[j]==='?'||part[j]===value[i])){i++;j++;}else if(part[j]==='*'){star=j++;retry=i;}else if(star>=0){j=star+1;i=++retry;}else return false;}

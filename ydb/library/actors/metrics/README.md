@@ -51,7 +51,7 @@ add to the default budget. A full pool can drop writes or evict its history
 independently. Catalog IDs and snapshots span the registry.
 
 The server samples the visible dynamic counter tree every 15 seconds. The
-`dynamic_counters` pool defaults to 32 MiB. Its scalar fields retain the leaf
+`dynamic_counters` pool defaults to 32 MiB. Its fields use the `monium.` prefix. Scalar fields retain the leaf
 and subgroup labels and store the observed gauge or cumulative counter value.
 Histogram fields store the count of each bucket with its `upper_bound` label.
 The sampler packs up to 128 logical fields into a group line. Configure the

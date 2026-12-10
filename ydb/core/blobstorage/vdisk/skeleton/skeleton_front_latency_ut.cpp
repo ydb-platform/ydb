@@ -135,7 +135,7 @@ namespace NKikimr {
             const TIntrusivePtr<TBlobStorageGroupInfo>& info,
             const TString& handleClass) {
             const bool async = NVDiskMon::THistograms::IsAsyncHandleClass(handleClass);
-            auto group = GetVDiskGroup(counters, config, info, async ? "vdisks_async" : "vdisks");
+            auto group = GetVDiskGroup(counters, config, info, async ? "vdisks_extended" : "vdisks");
             group = FindSubgroup(group, "handleclass", handleClass);
             return FindSubgroup(group, "subsystem", "latency_histo");
         }
@@ -384,17 +384,14 @@ namespace NKikimr {
         Y_UNIT_TEST_TWIN(ExtendedCountersHaveTheirOwnSpackPage, Enabled) {
             TTestEnv env(0, Enabled);
             const auto regular = ScrapeSensors(env.Counters, "vdisks");
-            const auto async = ScrapeSensors(env.Counters, "vdisks_async");
             const auto extended = ScrapeSensors(env.Counters, "vdisks_extended");
             UNIT_ASSERT(regular.contains("LatencyMs"));
-            UNIT_ASSERT(async.contains("LatencyMs"));
-            UNIT_ASSERT(!extended.contains("LatencyMs"));
+            // Background handle classes share the extended root, and their histogram is ungated.
+            UNIT_ASSERT(extended.contains("LatencyMs"));
             UNIT_ASSERT(!regular.contains("LatencyCompletedCount"));
-            UNIT_ASSERT(!async.contains("LatencyCompletedCount"));
             UNIT_ASSERT_VALUES_EQUAL(extended.contains("LatencyCompletedCount"), Enabled);
             UNIT_ASSERT(!regular.contains("SkeletonFront/HugePutsForeground/DelayedCount"));
             UNIT_ASSERT_VALUES_EQUAL(extended.contains("SkeletonFront/HugePutsForeground/DelayedCount"), Enabled);
-            UNIT_ASSERT_VALUES_EQUAL(extended.empty(), !Enabled);
         }
 
         Y_UNIT_TEST(CountersAreRemovedWhenSkeletonFrontStops) {
@@ -404,16 +401,13 @@ namespace NKikimr {
                 UNIT_ASSERT(GetLatencyGroup(env.Counters, env.Config, env.GroupInfo, handleClass));
             }
             auto counters = env.Counters->FindSubgroup("counters", "vdisks");
-            auto asyncCounters = env.Counters->FindSubgroup("counters", "vdisks_async");
             auto extendedCounters = FindSubgroup(env.Counters, "counters", "vdisks_extended");
             UNIT_ASSERT(extendedCounters->FindSubgroup("storagePool", StoragePoolName));
             UNIT_ASSERT(counters);
-            UNIT_ASSERT(asyncCounters);
             SendToSkeletonFront(env.Runtime, env.SkeletonFrontId, env.EdgeActor,
                 new TEvents::TEvPoisonPill(), TEvents::TSystem::PoisonPill);
             UNIT_ASSERT(!env.Runtime.FindActor(env.SkeletonFrontId, NodeId - 1));
             UNIT_ASSERT(!counters->FindSubgroup("storagePool", StoragePoolName));
-            UNIT_ASSERT(!asyncCounters->FindSubgroup("storagePool", StoragePoolName));
             UNIT_ASSERT(!extendedCounters->FindSubgroup("storagePool", StoragePoolName));
         }
 

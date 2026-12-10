@@ -250,8 +250,7 @@ Y_UNIT_TEST_SUITE(TVDiskMonitoring) {
     Y_UNIT_TEST_TWIN(LatencyHistogramCountReplacesRegularCompletedCounter, Extended) {
         TMonitoringContext context(Extended);
         const auto counters = MakeCounterGroups();
-        auto asyncCounters = MakeIntrusive<NMonitoring::TDynamicCounters>();
-        NVDiskMon::THistograms mon(counters, asyncCounters, NPDisk::DEVICE_TYPE_ROT);
+        NVDiskMon::THistograms mon(counters, NPDisk::DEVICE_TYPE_ROT);
         auto histogram = mon.GetHistogram(NKikimrBlobStorage::FastRead);
         histogram->Collect(TDuration::MilliSeconds(1), 123);
         histogram->Collect(TDuration::Seconds(120), 456);
@@ -263,23 +262,24 @@ Y_UNIT_TEST_SUITE(TVDiskMonitoring) {
             count += snapshot->Value(i);
         }
         UNIT_ASSERT_VALUES_EQUAL(count, 2);
-        auto asyncLatency = asyncCounters->FindSubgroup("handleclass", "GetAsync")
-            ->FindSubgroup("subsystem", "latency_histo");
-        UNIT_ASSERT(asyncLatency->FindHistogram("LatencyMs"));
-        UNIT_ASSERT(!latency->FindCounter("LatencyCompletedCount"));
-        UNIT_ASSERT(!latency->FindCounter("LatencyUsCompletedSum"));
-        UNIT_ASSERT(!asyncLatency->FindCounter("LatencyCompletedCount"));
         auto extendedLatency = counters.Extended->FindSubgroup("handleclass", "GetFast")
             ->FindSubgroup("subsystem", "latency_histo");
-        auto extendedAsyncLatency = counters.Extended->FindSubgroup("handleclass", "GetAsync")
+        // Background handle classes merged into the extended root, so their latency body and
+        // completion counters sit in the same subgroup there.
+        auto asyncLatency = counters.Extended->FindSubgroup("handleclass", "GetAsync")
             ->FindSubgroup("subsystem", "latency_histo");
+        UNIT_ASSERT(asyncLatency->FindHistogram("LatencyMs"));
+        UNIT_ASSERT(!counters.Regular->FindSubgroup("handleclass", "GetAsync"));
+        UNIT_ASSERT(!latency->FindCounter("LatencyCompletedCount"));
+        UNIT_ASSERT(!latency->FindCounter("LatencyUsCompletedSum"));
         auto completed = extendedLatency->FindCounter("LatencyCompletedCount");
         UNIT_ASSERT_VALUES_EQUAL(completed->Val(), count);
         UNIT_ASSERT(completed->Visibility() == ExtendedVisibility(Extended));
-        UNIT_ASSERT(extendedAsyncLatency->FindCounter("LatencyCompletedCount")->Visibility() == ExtendedVisibility(Extended));
+        auto asyncCompleted = asyncLatency->FindCounter("LatencyCompletedCount");
+        UNIT_ASSERT(asyncCompleted);
+        UNIT_ASSERT(asyncCompleted->Visibility() == ExtendedVisibility(Extended));
         UNIT_ASSERT_VALUES_EQUAL(CountSeries(counters.Regular), 51 - 3);
-        UNIT_ASSERT_VALUES_EQUAL(CountSeries(asyncCounters), 52 - 4);
-        UNIT_ASSERT_VALUES_EQUAL(CountSeries(counters.Extended), Extended ? 7 + 7 : 0);
+        UNIT_ASSERT_VALUES_EQUAL(CountSeries(counters.Extended), Extended ? 7 + 7 + 52 - 4 : 52 - 4);
 
     }
 

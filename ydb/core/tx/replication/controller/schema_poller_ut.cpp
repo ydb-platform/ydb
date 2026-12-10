@@ -76,6 +76,7 @@ struct TProxyState {
     THashMap<TString, TDeque<NYdb::EStatus>> Errors; // "<op>:<path>", consumed one per request
     THashSet<TString> Silent; // "<op>:<path>"
     THashSet<TString> ListedOnce; // full paths gone from their directory after its first listing
+    THashMap<TString, std::vector<NYdb::NScheme::TSchemeEntry>> Relisted; // a directory on its later listings
     THashMap<TString, ui32> Calls; // "<op>:<path>"
     THashMap<TString, TInstant> CallTimes; // "<op>:<path>", the last call
     TVector<TDuration> ClientTimeouts;
@@ -166,7 +167,8 @@ class TMockProxy: public TActor<TMockProxy> {
             return Reply<TEvYdbProxy::TEvListDirectoryResponse>(ev, TProxyState::Status(*status),
                 NYdb::NScheme::TSchemeEntry(), std::vector<NYdb::NScheme::TSchemeEntry>());
         }
-        auto children = State->Dirs.at(path);
+        auto children = State->Calls[key] > 1 && State->Relisted.contains(path)
+            ? State->Relisted.at(path) : State->Dirs.at(path);
         if (State->Calls[key] > 1) {
             EraseIf(children, [&](const auto& child) {
                 return State->ListedOnce.contains(TString(path) + "/" + TString(child.Name));
@@ -1142,6 +1144,50 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT_STRING_CONTAINS(FindTable(*result, "/Root/app/known").Issue, "Cannot describe topic");
         UNIT_ASSERT(IsIn(result->NotReplicated, "/Root/app/fresh"));
         UNIT_ASSERT_VALUES_EQUAL(result->Version.value_or(0), 42);
+    }
+
+    // Dropped before its describe and replaced before the confirmation: the error is not the followed topic's.
+    Y_UNIT_TEST(ReplacedBeforeConfirmationIsNotBlamed) {
+        TFixture f;
+        f.State->Dirs["/Root/app"] = {Entry("topic", EType::Topic, 10, 20)};
+        f.State->Relisted["/Root/app"] = {Entry("topic", EType::Topic, 10, 40)};
+        f.State->Errors["topic:/Root/app/topic"] = {NYdb::EStatus::SCHEME_ERROR};
+
+        auto result = f.Run(f.TopicRequest({{"/Root/app/topic", "20", TReplication::ETargetKind::Topic}}));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT(result->Objects.empty());
+        UNIT_ASSERT(FindAbsent(*result, "/Root/app/topic").Gone);
+    }
+
+    // Both listings show a replacement this account cannot describe: the known object is retired.
+    Y_UNIT_TEST(InaccessibleReplacementRetiresKnownObject) {
+        TFixture f;
+        f.State->Paths["/Root/app/topic"] = EType::Topic;
+        f.State->Dirs["/Root/app"] = {Entry("topic", EType::Topic, 10, 40)};
+        f.State->Errors["topic:/Root/app/topic"] = {NYdb::EStatus::SCHEME_ERROR};
+        f.State->Errors["path:/Root/app/topic"] = {NYdb::EStatus::UNAUTHORIZED}; // a path check could not tell
+
+        auto result = f.Run(f.TopicRequest({{"/Root/app/topic", "20", TReplication::ETargetKind::Topic}}));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT(result->Objects.empty());
+        UNIT_ASSERT(IsIn(result->NotReplicated, "/Root/app/topic"));
+        UNIT_ASSERT(FindAbsent(*result, "/Root/app/topic").Gone);
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("path:/Root/app/topic"), 0);
+    }
+
+    // Inaccessible topics of one directory are confirmed against a single fresh listing.
+    Y_UNIT_TEST(InaccessibleSiblingsShareOneListing) {
+        TFixture f;
+        f.State->Dirs["/Root/app"] = {
+            Entry("a", EType::Topic, 10, 31), Entry("b", EType::Topic, 10, 32), Entry("c", EType::Topic, 10, 33)};
+        for (const auto* name : {"a", "b", "c"}) {
+            f.State->Errors[TString("topic:/Root/app/") + name] = {NYdb::EStatus::SCHEME_ERROR};
+        }
+
+        auto result = f.Run(f.TopicRequest());
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT_VALUES_EQUAL(result->NotReplicated.size(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("list:/Root/app"), 2);
     }
 
     Y_UNIT_TEST(PathScopedRoundIsRefused) {

@@ -38,6 +38,7 @@ def make_workload(results: Iterable[slj.Result]) -> slj.StreamLookupWorkload:
     workload.batch = 0
     workload.batch_history = {}
     workload.offsets = {}
+    workload.sensor_peaks = {s.name: {"Lookup": slj.Counter(), "LookupSrc": slj.Counter()} for s in slj.SCENARIOS}
     messages = iter(SimpleNamespace(data=json.dumps(result), partition_id=0, offset=0) for result in results)
     workload.reader = SimpleNamespace(receive_message=lambda **kwargs: next(messages), commit=lambda _: None)
     return workload
@@ -252,6 +253,7 @@ def final_workload(monkeypatch: pytest.MonkeyPatch, tail: list[slj.Result]) -> s
     monkeypatch.setattr(slj, "SCENARIOS", (slj.Scenario("any", multi_match=True, any_match=True),))
     workload = make_workload([result("any", 1, "payload-1"), *tail])
     workload.send_batch = lambda: {1: {"key": 0, "tenant": 0}}
+    workload.sample_sensors = lambda: None
     workload.database, workload.prefix = "/Root", "stress"
     workload.retry_counts = lambda: {workload.query_path(slj.SCENARIOS[0]): 0}
     checkpoints = iter([slj.Counter(any=1), slj.Counter(any=3)])
@@ -379,3 +381,52 @@ def test_recovery_allows_empty_table_for_older_batches_only_in_error_query(monke
     del workload.receive_batch
     with pytest.raises(AssertionError, match="SLJ lookup_error"):
         workload.receive_batch({2: {"key": 1, "tenant": 1}})
+
+
+@pytest.mark.parametrize("fullscan", [False, True])
+@pytest.mark.parametrize("activity", [False, True])
+def test_sensor_activity_survives_actor_counter_reset(monkeypatch: pytest.MonkeyPatch, fullscan: bool, activity: bool):
+    scenario = slj.Scenario("probe", options="" if fullscan else "FullscanLimit 0")
+    monkeypatch.setattr(slj, "SCENARIOS", (scenario,))
+    workload = make_workload([])
+    workload.database, workload.prefix = "/Root", "stress"
+    workload.monitoring_endpoints = ["http://node"]
+    snapshots = iter([(10 * activity, 2 * activity, int(fullscan and activity)), (0, 0, 0)])
+
+    def metrics(*args, **kwargs) -> io.BytesIO:
+        misses, requests, fullscans = next(snapshots)
+        sensors = [
+            dict(
+                labels=dict(
+                    subsystem="DqLookup", tx_id=workload.query_path(scenario), component=component, sensor=sensor
+                ),
+                value=value,
+            )
+            for component, sensor, value in [
+                ("Lookup", "Miss", misses),
+                ("LookupSrc", "Reqs", requests),
+                ("LookupSrc", "Fullscans", fullscans),
+            ]
+        ]
+        return io.BytesIO(json.dumps(dict(sensors=sensors)).encode())
+
+    monkeypatch.setattr(slj, "urlopen", metrics)
+    workload.sample_sensors()
+    # Idle replacement actors now report only zeroes. Activity must have
+    # been observed at least once; zero-only snapshots must still fail.
+    if activity:
+        workload.check_sensors()
+        assert workload.sensor_peaks[scenario.name]["Lookup"]["Miss"] == 10
+    else:
+        with pytest.raises(AssertionError):
+            workload.check_sensors()
+
+
+def test_probe_samples_sensors_after_validating_results():
+    workload = make_workload([])
+    calls = []
+    workload.send_batch = lambda: {}
+    workload.receive_batch = lambda events: calls.append("validated")
+    workload.sample_sensors = lambda: calls.append("sampled")
+    workload.probe()
+    assert calls == ["validated", "sampled"]

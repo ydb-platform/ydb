@@ -130,6 +130,9 @@ class StreamLookupWorkload:
         self.writers: list[TopicWriter] = []
         self.created: dict[str, list[str]] = {"STREAMING QUERY": [], "TOPIC": [], "TABLE": []}
         self.offsets: dict[int, int] = {}
+        self.sensor_peaks: dict[str, dict[str, Counter[str]]] = {
+            s.name: {"Lookup": Counter(), "LookupSrc": Counter()} for s in SCENARIOS
+        }
         logger.info("SLJ seed=%s, scenarios=%s", seed, [s.name for s in SCENARIOS])
 
     def query_path(self, scenario: Scenario) -> str:
@@ -271,6 +274,7 @@ class StreamLookupWorkload:
 
     def probe(self) -> None:
         self.receive_batch(self.send_batch())
+        self.sample_sensors()
 
     def run(self, stop: StopEvent, deadline: float) -> None:
         mutate_at = (time.monotonic() + deadline) / 2
@@ -482,7 +486,9 @@ class StreamLookupWorkload:
                 pass
         logger.info("SLJ final output drained and validated")
 
-    def check_sensors(self) -> None:
+    def sample_sensors(self) -> None:
+        # Actor counters are removed/recreated on query recovery. Observe them
+        # while traffic is active instead of relying on the final idle snapshot.
         totals = {s.name: {"Lookup": Counter(), "LookupSrc": Counter()} for s in SCENARIOS}
         paths = {self.query_path(s): s.name for s in SCENARIOS}
         for endpoint in self.monitoring_endpoints:
@@ -502,7 +508,18 @@ class StreamLookupWorkload:
                         assert 0 <= value <= limit, (labels, value, limit)
         for scenario in SCENARIOS:
             counters = totals[scenario.name]
-            logger.info("SLJ sensors %s: %s", scenario.name, counters)
+            if "FullscanLimit 0" in scenario.options:
+                assert counters["LookupSrc"]["Fullscans"] == 0, (scenario.name, counters)
+            for component, values in counters.items():
+                peaks = self.sensor_peaks[scenario.name][component]
+                for sensor, value in values.items():
+                    peaks[sensor] = max(peaks[sensor], value)
+
+    def check_sensors(self) -> None:
+        self.sample_sensors()
+        for scenario in SCENARIOS:
+            counters = self.sensor_peaks[scenario.name]
+            logger.info("SLJ observed sensor peaks %s: %s", scenario.name, counters)
             if not self.monitoring_endpoints:
                 continue
             assert counters["Lookup"]["Hits"] + counters["Lookup"]["Miss"] > 0, (scenario.name, counters)

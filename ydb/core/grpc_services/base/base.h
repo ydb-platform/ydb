@@ -337,6 +337,7 @@ namespace NRuntimeEvents {
 enum class EType {
     COMMON,
     BOOTSTRAP_CLUSTER,
+    TRIGGER_REDISCOVERY,
 };
 
 } // NRuntimeEvents
@@ -1037,9 +1038,10 @@ public:
     }
 
     void ReplyUnauthenticated(const TString& in) override {
-        AuditLogRequestEnd(Ydb::StatusIds::UNAUTHORIZED);
+        const auto message = MakeAuthError(in, IssueManager_);
+        AuditLogRequestEnd(Ydb::StatusIds::UNAUTHORIZED, {NYql::TIssue(message)});
         FinishSpan(Ydb::StatusIds::UNAUTHORIZED);
-        Ctx_->Finish(grpc::Status(grpc::StatusCode::UNAUTHENTICATED, MakeAuthError(in, IssueManager_)));
+        Ctx_->Finish(grpc::Status(grpc::StatusCode::UNAUTHENTICATED, message));
     }
 
     void RaiseIssue(const NYql::TIssue& issue) override {
@@ -1179,7 +1181,7 @@ public:
     // IRequestCtxBase
     //
     void AddAuditLogPart(const TStringBuf& name, const TString& value) override {
-        AuditLogParts.emplace_back(name, value);
+        AuditLogParts[name] = value;
     }
     const TAuditLogParts& GetAuditLogParts() const override {
         return AuditLogParts;
@@ -1633,7 +1635,7 @@ public:
     // IRequestCtxBase
     //
     void AddAuditLogPart(const TStringBuf& name, const TString& value) override {
-        AuditLogParts.emplace_back(name, value);
+        AuditLogParts[name] = value;
     }
     const TAuditLogParts& GetAuditLogParts() const override {
         return AuditLogParts;
@@ -2149,7 +2151,7 @@ public:
     }
 
     void AddAuditLogPart(const TStringBuf& name, const TString& value) override {
-        AuditLogParts.emplace_back(name, value);
+        AuditLogParts[name] = value;
     }
 
     const TAuditLogParts& GetAuditLogParts() const override {

@@ -270,10 +270,26 @@ namespace NKikimr::NStorage {
                     pbufferFormat.MaxInMemoryCache = Cfg->PBufferConfig->GetMaxInMemoryCache();
                 }
                 if (Cfg->PBufferConfig->HasMaxChunkRestoreInflight()) {
-                    pbufferFormat.MaxChunkRestoreInflight = Cfg->PBufferConfig->GetMaxChunkRestoreInflight();
+                    auto newValue = Cfg->PBufferConfig->GetMaxChunkRestoreInflight();
+                    if (newValue == 0) {
+                        YDB_LOG_ERROR("MaxChunkRestoreInflight value should be positive, using default",
+                            {"marker", "NW126"},
+                            {"MaxChunkRestoreInflight", newValue},
+                            {"Default", pbufferFormat.MaxChunkRestoreInflight});
+                    } else {
+                        pbufferFormat.MaxChunkRestoreInflight = newValue;
+                    }
                 }
                 if (Cfg->PBufferConfig->HasUpdateFreeSpaceInfoMilliseconds()) {
-                    pbufferFormat.UpdateFreeSpaceInfoMilliseconds = Cfg->PBufferConfig->GetUpdateFreeSpaceInfoMilliseconds();
+                    auto newValue = Cfg->PBufferConfig->GetUpdateFreeSpaceInfoMilliseconds();
+                    if (newValue == 0) {
+                        YDB_LOG_ERROR("UpdateFreeSpaceInfoMilliseconds value should be positive, using default",
+                            {"marker", "NW127"},
+                            {"UpdateFreeSpaceInfoMilliseconds", newValue},
+                            {"Default", pbufferFormat.UpdateFreeSpaceInfoMilliseconds});
+                    } else {
+                        pbufferFormat.UpdateFreeSpaceInfoMilliseconds = newValue;
+                    }
                 }
                 if (Cfg->PBufferConfig->HasPerTabletStorageLimit()) {
                     pbufferFormat.PerTabletStorageLimit = Cfg->PBufferConfig->GetPerTabletStorageLimit();
@@ -301,9 +317,6 @@ namespace NKikimr::NStorage {
                 }
                 if (Cfg->PBufferConfig->HasListPersistentBufferRetryPeriodMilliseconds()) {
                     pbufferFormat.ListPersistentBufferRetryPeriodMilliseconds = Cfg->PBufferConfig->GetListPersistentBufferRetryPeriodMilliseconds();
-                }
-                if (Cfg->PBufferConfig->HasEnableChecksums()) {
-                    pbufferFormat.EnableChecksums = Cfg->PBufferConfig->GetEnableChecksums();
                 }
                 if (Cfg->PBufferConfig->HasRegistrationTimeoutMilliseconds()) {
                     pbufferFormat.RegistrationTimeoutMilliseconds = Cfg->PBufferConfig->GetRegistrationTimeoutMilliseconds();
@@ -405,6 +418,7 @@ namespace NKikimr::NStorage {
             vdiskConfig->VolatilePhantomFlagStorageBlobSizeLimit = VolatilePhantomFlagStorageBlobSizeLimitBytes;
             vdiskConfig->EnableChecksumReadValidationOnVDisk = EnableChecksumReadValidationOnVDisk;
             vdiskConfig->EnableChecksumWriteValidationOnVDisk = EnableChecksumWriteValidationOnVDisk;
+            vdiskConfig->EnableVDiskSectorPreparation = EnableVDiskSectorPreparation;
             vdiskConfig->EnableChunkKeeper = EnableChunkKeeper;
             vdiskConfig->SpaceReportPeriodSeconds = SpaceReportPeriodSeconds;
 
@@ -458,9 +472,13 @@ namespace NKikimr::NStorage {
             const ui32 numLeadingDisks = vdisk.Config.HasVDiskHeapAllocatorNumLeadingDisks()
                 ? vdisk.Config.GetVDiskHeapAllocatorNumLeadingDisks()
                 : VDiskHeapAllocatorNumLeadingDisks;
-            const ui32 heapOrderNumber = groupInfo->GetOrderNumber(TVDiskIdShort(vdiskId));
+            const ui32 btreeLeadingDisks = vdisk.Config.HasVDiskFreshLogoBlobBTreeNumLeadingDisks()
+                ? vdisk.Config.GetVDiskFreshLogoBlobBTreeNumLeadingDisks()
+                : VDiskFreshLogoBlobBTreeNumLeadingDisks;
+            const ui32 orderNumber = groupInfo->GetOrderNumber(TVDiskIdShort(vdiskId));
+            vdiskConfig->UseFreshLogoBlobBTree = orderNumber < btreeLeadingDisks;
             vdiskConfig->UseHeapAllocator = Cfg->FeatureFlags->GetEnableVDiskHeapAllocator()
-                && heapOrderNumber < numLeadingDisks;
+                && orderNumber < numLeadingDisks;
 
             // issue initial report to whiteboard before creating actor to avoid races
             Send(WhiteboardId, new NNodeWhiteboard::TEvWhiteboard::TEvVDiskStateUpdate(vdiskId, groupInfo->GetStoragePoolName(),

@@ -126,6 +126,12 @@ void TAbortQueryCommand::DoExecute(ICommandContextPtr context)
 void TGetQueryResultCommand::Register(TRegistrar registrar)
 {
     registrar.Parameter("query_id", &TThis::QueryId);
+    registrar.ParameterWithUniversalAccessor<bool>(
+        "use_raw_result",
+        [] (TThis* command) -> auto& {
+            return command->Options.UseRawResult;
+        })
+        .Default(false);
     registrar.Parameter("result_index", &TThis::ResultIndex)
         .Default(0);
     registrar.ParameterWithUniversalAccessor<std::string>(
@@ -149,6 +155,13 @@ void TGetQueryResultCommand::DoExecute(ICommandContextPtr context)
 void TReadQueryResultCommand::Register(TRegistrar registrar)
 {
     registrar.Parameter("query_id", &TThis::QueryId);
+
+    registrar.ParameterWithUniversalAccessor<bool>(
+        "use_raw_result",
+        [] (TThis* command) -> auto& {
+            return command->Options.UseRawResult;
+        })
+        .Default(false);
 
     registrar.Parameter("result_index", &TThis::ResultIndex)
         .Default(0);

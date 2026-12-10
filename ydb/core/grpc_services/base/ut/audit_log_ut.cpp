@@ -5,6 +5,8 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/charset/utf8.h>
+
 namespace NKikimr::NGRpcService {
 
 template <>
@@ -157,6 +159,7 @@ Y_UNIT_TEST_SUITE(GrpcCompletionAudit) {
             } else {
                 request.SendSerializedResult(std::move(serialized), response.status(), flag);
             }
+            UNIT_ASSERT_VALUES_EQUAL(audit.Count, flag == IRequestCtx::EStreamCtrl::FINISH ? 1 : 0);
             request.FinishStream(response.status());
             UNIT_ASSERT_VALUES_EQUAL(audit.Count, 1);
             UNIT_ASSERT_STRING_CONTAINS(audit.Reason(), "Table does not exist");
@@ -210,6 +213,38 @@ Y_UNIT_TEST_SUITE(GrpcCompletionAudit) {
         request.Finish(Ydb::StatusIds::SCHEME_ERROR);
         UNIT_ASSERT_VALUES_EQUAL(audit.Count, 1);
         UNIT_ASSERT_STRING_CONTAINS(audit.Reason(), "Table does not exist");
+    }
+
+    Y_UNIT_TEST(BiStreamPreservesAuthenticationFailure) {
+        auto ctx = MakeIntrusive<TTestBiStreamContext>();
+        TBiStreamRequest request(ctx);
+        TAuditCapture audit;
+        audit.Attach(request);
+        request.ReplyUnauthenticated("Token has expired");
+        UNIT_ASSERT_VALUES_EQUAL(audit.Count, 1);
+        UNIT_ASSERT_STRING_CONTAINS(audit.Reason(), "Token has expired");
+        request.Finish(Ydb::StatusIds::UNAUTHORIZED);
+        UNIT_ASSERT_VALUES_EQUAL(audit.Count, 1);
+    }
+
+    Y_UNIT_TEST(EscapesControlCharactersInDiagnostics) {
+        TAuditLogParts parts;
+        AddAuditLogReason(parts, Ydb::StatusIds::BAD_REQUEST,
+            {NYql::TIssue("Invalid value\rfor column\tname")});
+        UNIT_ASSERT_VALUES_EQUAL(parts.at("reason"), "{ <main>: Error: Invalid value\\rfor column\\tname }");
+    }
+
+    Y_UNIT_TEST(TruncatesLongDiagnosticsWithoutBreakingUtf8) {
+        TString message;
+        for (ui32 i = 0; i < 1000; ++i) {
+            message += "Ошибка";
+        }
+        TAuditLogParts parts;
+        AddAuditLogReason(parts, Ydb::StatusIds::BAD_REQUEST, {NYql::TIssue(message)});
+        const auto& reason = parts.at("reason");
+        UNIT_ASSERT(reason.size() <= 1024);
+        UNIT_ASSERT(reason.EndsWith("... [truncated]"));
+        UNIT_ASSERT(IsUtf(reason));
     }
 
     Y_UNIT_TEST(ExistingReasonIsNotDuplicated) {

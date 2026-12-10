@@ -38,14 +38,14 @@ namespace NKikimr {
                 TIntrusivePtr<THullCtx> hullCtx,
                 const std::shared_ptr<THugeBlobCtx> &hugeBlobCtx,
                 const TActorId &parentId,
-                THullDsSnap &&fullSnap,
+                TLogoBlobsSnapshot &&logoBlobsSnap,
                 TEvBlobStorage::TEvVDbStat::TPtr &ev,
                 std::unique_ptr<TEvBlobStorage::TEvVDbStatResult> result)
             : TActorBootstrapped<THugeStatActor>()
             , HullCtx(std::move(hullCtx))
             , HugeBlobCtx(hugeBlobCtx)
             , ParentId(parentId)
-            , FullSnap(std::move(fullSnap))
+            , LogoBlobsSnap(std::move(logoBlobsSnap))
             , Ev(ev)
             , Result(std::move(result))
         {}
@@ -57,7 +57,7 @@ namespace NKikimr {
         TIntrusivePtr<THullCtx> HullCtx;
         std::shared_ptr<THugeBlobCtx> HugeBlobCtx;
         const TActorId ParentId;
-        THullDsSnap FullSnap;
+        TLogoBlobsSnapshot LogoBlobsSnap;
         TEvBlobStorage::TEvVDbStat::TPtr Ev;
         std::unique_ptr<TEvBlobStorage::TEvVDbStatResult> Result;
     };
@@ -388,20 +388,21 @@ namespace NKikimr {
     ////////////////////////////////////////////////////////////////////////////
     void THugeStatActor::CalculateUsedHugeChunks(IOutputStream &str, bool pretty) {
         TAggr aggr(str, HugeBlobCtx, pretty, HullCtx->ChunkSize);
-        TraverseDbWithoutMerge(HullCtx, &aggr, FullSnap.LogoBlobsSnap);
+        TraverseDbWithoutMerge(HullCtx, &aggr, std::move(LogoBlobsSnap));
     }
 
     ////////////////////////////////////////////////////////////////////////////
-    // CreateTabletStatActor
+    // CreateHugeStatActor
     ////////////////////////////////////////////////////////////////////////////
     IActor *CreateHugeStatActor(
             TIntrusivePtr<THullCtx> hullCtx,
             const std::shared_ptr<THugeBlobCtx> &hugeBlobCtx,
             const TActorId &parentId,
-            THullDsSnap &&fullSnap,
+            TLogoBlobsSnapshot &&logoBlobsSnap,
             TEvBlobStorage::TEvVDbStat::TPtr &ev,
             std::unique_ptr<TEvBlobStorage::TEvVDbStatResult> result) {
-        return new THugeStatActor(std::move(hullCtx), hugeBlobCtx, parentId, std::move(fullSnap), ev, std::move(result));
+        return new THugeStatActor(std::move(hullCtx), hugeBlobCtx, parentId, std::move(logoBlobsSnap),
+            ev, std::move(result));
     }
 
 } // NKikimr

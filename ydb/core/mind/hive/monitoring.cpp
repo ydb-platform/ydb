@@ -995,6 +995,8 @@ public:
         UpdateConfig(db, "MaxWarmUpPeriod", configUpdates);
         UpdateConfig(db, "WarmUpEnabled", configUpdates);
         UpdateConfig(db, "ObjectImbalanceToBalance", configUpdates);
+        UpdateConfig(db, "DataCenterImbalanceToBalance", configUpdates);
+        UpdateConfig(db, "MaxMovementsOnDataCenterBalancer", configUpdates);
         UpdateConfig(db, "ChannelBalanceStrategy", configUpdates);
         UpdateConfig(db, "MaxChannelHistorySize", configUpdates);
         UpdateConfig(db, "StorageInfoRefreshFrequency", configUpdates);
@@ -1014,6 +1016,7 @@ public:
         UpdateConfig(db, "NodeEventHistorySize", configUpdates);
         UpdateConfig(db, "CountersExportMode", configUpdates);
         UpdateConfig(db, "BridgeTabletPlacement", configUpdates);
+        UpdateConfig(db, "ExcludeSharedCacheFromNodeMemoryUsage", configUpdates);
 
         if (params.contains("BalancerIgnoreTabletTypes")) {
             auto value = params.Get("BalancerIgnoreTabletTypes");
@@ -1452,6 +1455,8 @@ public:
         ShowConfig(out, "MaxWarmUpPeriod");
         ShowConfig(out, "WarmUpEnabled");
         ShowConfig(out, "ObjectImbalanceToBalance");
+        ShowConfig(out, "DataCenterImbalanceToBalance");
+        ShowConfig(out, "MaxMovementsOnDataCenterBalancer");
         ShowConfig(out, "ChannelBalanceStrategy");
         ShowConfig(out, "MaxChannelHistorySize");
         ShowConfig(out, "StorageInfoRefreshFrequency");
@@ -1472,6 +1477,7 @@ public:
         ShowConfig(out, "NodeEventHistorySize");
         ShowConfig(out, "CountersExportMode");
         ShowConfig(out, "BridgeTabletPlacement");
+        ShowConfig(out, "ExcludeSharedCacheFromNodeMemoryUsage");
 
         out << "<div class='row' style='margin-top:40px'>";
         bool allowedMetricsLocalOverridden = !Self->TabletTypeAllowedMetrics.empty();
@@ -1671,32 +1677,25 @@ public:
             jsonUpdate["MaxCount"] = *maxCount;
             jsonOperation["TabletAvailability"].AppendValue(std::move(jsonUpdate));
             db.Table<Schema::TabletAvailabilityRestrictions>().Key(NodeId, changeType).Update<Schema::TabletAvailabilityRestrictions::MaxCount>(*maxCount);
-            Node->TabletAvailabilityRestrictions[changeType] = *maxCount;
-            auto it = Node->TabletAvailability.find(changeType);
-            if (it != Node->TabletAvailability.end()) {
-                it->second.UpdateRestriction(*maxCount);
-            }
+            Node->SetTabletAvailabilityRestriction(changeType, *maxCount);
         }
-        if (resetType != TTabletTypes::TypeInvalid) {
+        // For types the node does not report, reset can only remove an existing restriction
+        if (resetType != TTabletTypes::TypeInvalid
+            && (Node->TabletAvailability.contains(resetType) || Node->TabletAvailabilityRestrictions.contains(resetType))) {
             ChangeRequest = true;
             eventDetails << "type=" << GetTabletTypeShortName(resetType) << " maxCount=default ";
             NJson::TJsonValue jsonUpdate;
             jsonUpdate["Type"] = GetTabletTypeShortName(resetType);
             jsonUpdate["MaxCount"] = "[default]";
             jsonOperation["TabletAvailability"].AppendValue(std::move(jsonUpdate));
-            Node->TabletAvailabilityRestrictions.erase(resetType);
-            auto it = Node->TabletAvailability.find(resetType);
-            if (it != Node->TabletAvailability.end()) {
-                it->second.RemoveRestriction();
-                if (it->second.IsSet) {
-                    db.Table<Schema::TabletAvailabilityRestrictions>()
-                      .Key(NodeId, resetType)
-                      .Update<Schema::TabletAvailabilityRestrictions::MaxCount>(TNodeInfo::MAX_TABLET_COUNT_DEFAULT_VALUE);
-                } else {
-                    db.Table<Schema::TabletAvailabilityRestrictions>()
-                      .Key(NodeId, resetType)
-                      .Delete();
-                }
+            if (Node->ResetTabletAvailabilityRestriction(resetType)) {
+                db.Table<Schema::TabletAvailabilityRestrictions>()
+                  .Key(NodeId, resetType)
+                  .Update<Schema::TabletAvailabilityRestrictions::MaxCount>(TNodeInfo::MAX_TABLET_COUNT_DEFAULT_VALUE);
+            } else {
+                db.Table<Schema::TabletAvailabilityRestrictions>()
+                  .Key(NodeId, resetType)
+                  .Delete();
             }
         }
         if (ChangeRequest) {
@@ -1860,45 +1859,19 @@ public:
             EBalancerType::Manual,
             EBalancerType::Storage,
             EBalancerType::ScatterNamed,
+            EBalancerType::ScatterDataCenter,
         }) {
             int balancer = static_cast<int>(type);
             out << "<tr id='balancer" << balancer << "'><td>" << EBalancerTypeName(type) << "</td><td></td><td></td><td></td><td></td><td></td></tr>";
         }
         out << "</table></div></div>";
 
-        if (!Self->NamedResourceRegistry.GetKnownNames().empty()) {
-            out << "<div style='margin-bottom:10px'><table class='simple-table1'>";
-            out << "<tr><th>Named resource</th><th>Balance mode</th><th>Total</th><th>Transferable</th>"
-                   "<th>Max node usage</th><th>Nodes over capacity</th><th>Nodes with spare capacity</th></tr>";
-            for (const TString& name : Self->NamedResourceRegistry.GetKnownNames()) {
-                const auto& settings = Self->GetNamedResourceSettings(name);
-                ui64 total = 0;
-                ui64 transferable = 0;
-                double maxUsage = 0;
-                ui64 overCapacity = 0;
-                ui64 spareCapacity = 0;
-                for (const auto& [nodeId, node] : Self->Nodes) {
-                    if (!node.IsAlive()) {
-                        continue;
-                    }
-                    total += node.NamedResourceValues.GetValue(name);
-                    transferable += node.NamedResourceValues.GetTransferableValue(name);
-                    if (auto usage = node.GetNamedResourceUsage(name)) {
-                        maxUsage = std::max(maxUsage, *usage);
-                        overCapacity += *usage > 1;
-                        spareCapacity += *usage < 1;
-                    }
-                }
-                out << "<tr><td>" << EncodeHtmlPcdata(name) << "</td>"
-                    << "<td>" << NKikimrConfig::THiveConfig::TNamedResourceSettings::EBalanceMode_Name(settings.BalanceMode) << "</td>"
-                    << "<td>" << total << "</td>"
-                    << "<td>" << transferable << "</td>"
-                    << "<td>" << Sprintf("%.3f", maxUsage) << "</td>"
-                    << "<td>" << overCapacity << "</td>"
-                    << "<td>" << spareCapacity << "</td></tr>";
-            }
-            out << "</table></div>";
-        }
+        out << "<details id='named_resources' style='margin-bottom:10px'"
+            << (Self->NamedResourceRegistry.GetKnownNames().empty() ? " hidden" : "") << ">"
+            << "<summary>Named resources</summary><table class='simple-table1'>"
+               "<thead><tr><th>Named resource</th><th>Balance mode</th><th>Total</th><th>Transferable</th>"
+               "<th>Max node usage</th><th>Nodes over capacity</th><th>Nodes with spare capacity</th></tr></thead>"
+               "<tbody id='named_resource_rows'></tbody></table></details>";
 
         out << "<table id='node_table' class='table simple-table2 table-hover table-condensed'>";
         out << "<thead><tr>"
@@ -2718,6 +2691,9 @@ function fillDataShort(result) {
             $('#resourceScatterMemory').html(result.ScatterHtml.Memory);
             $('#resourceScatterNetwork').html(result.ScatterHtml.Network);
 
+            $('#named_resource_rows').html(result.NamedResourceRows);
+            $('#named_resources').prop('hidden', !result.NamedResourceRows);
+
             $('#current_balancers > tbody > tr').remove();
             for (var b = 0; b < result.Balancers.length; b++) {
                 var balancerObj = result.Balancers[b];
@@ -2968,6 +2944,7 @@ public:
         ui64 LeaderCount = 0;
         ui64 FollowerCount = 0;
         ui64 MaxCount = 0;
+        bool Explicit = false; // availability is set on the node, overriding DefaultTabletLimit
 
         TTabletsRunningInfo(TNodeId node, TTabletTypes::EType tabletType) : NodeId(node)
                                                                           , TabletType(tabletType)
@@ -2977,14 +2954,22 @@ public:
         TString ToHTML() const {
             auto totalCount = LeaderCount + FollowerCount;
             TStringBuilder str;
-            str << "<span title='" << TTabletTypes::EType_Name(TabletType) << "' ";
+            str << "<span title='" << TTabletTypes::EType_Name(TabletType)
+                << (Explicit ? " (set on node)" : " (default)") << "' ";
             if (MaxCount > 0) {
                 str << " class='box' ";
             } else {
                 str << " class='box box-disabled' ";
             }
-            if (totalCount > MaxCount) {
-                str << " style='color: red' ";
+            if (totalCount > MaxCount || Explicit) {
+                str << " style='";
+                if (totalCount > MaxCount) {
+                    str << "color: red;";
+                }
+                if (Explicit) {
+                    str << "font-weight: bold;";
+                }
+                str << "' ";
             }
             str << " onclick='"  << (MaxCount == 0 ? "enableType" : "disableType")
                 << "(this," << NodeId << "," << (ui32)TabletType << ")";
@@ -2999,6 +2984,38 @@ public:
             return str;
         }
     };
+
+    TString GetNamedResourceRowsHtml() const {
+        TStringBuilder rows;
+        for (const TString& name : Self->NamedResourceRegistry.GetKnownNames()) {
+            const auto& settings = Self->GetNamedResourceSettings(name);
+            ui64 total = 0;
+            ui64 transferable = 0;
+            double maxUsage = 0;
+            ui64 overCapacity = 0;
+            ui64 spareCapacity = 0;
+            for (const auto& [nodeId, node] : Self->Nodes) {
+                if (!node.IsAlive()) {
+                    continue;
+                }
+                total += node.NamedResourceValues.GetValue(name);
+                transferable += node.NamedResourceValues.GetTransferableValue(name);
+                if (auto usage = node.GetNamedResourceUsage(name)) {
+                    maxUsage = std::max(maxUsage, *usage);
+                    overCapacity += *usage > 1;
+                    spareCapacity += *usage < 1;
+                }
+            }
+            rows << "<tr><td>" << EncodeHtmlPcdata(name) << "</td>"
+                 << "<td>" << NKikimrConfig::THiveConfig::TNamedResourceSettings::EBalanceMode_Name(settings.BalanceMode) << "</td>"
+                 << "<td>" << total << "</td>"
+                 << "<td>" << transferable << "</td>"
+                 << "<td>" << Sprintf("%.3f", maxUsage) << "</td>"
+                 << "<td>" << overCapacity << "</td>"
+                 << "<td>" << spareCapacity << "</td></tr>";
+        }
+        return rows;
+    }
 
     void RenderJSONPage(IOutputStream &out) {
         ui64 nodes = 0;
@@ -3033,6 +3050,9 @@ public:
                 tabletsByType.emplace_back(pr.first, tabletType);
                 auto& current = tabletsByType.back();
                 current.MaxCount = pr.second.GetMaxCountForTabletType(tabletType);
+                if (auto itAvailability = pr.second.TabletAvailability.find(tabletType); itAvailability != pr.second.TabletAvailability.end()) {
+                    current.Explicit = itAvailability->second.IsSet;
+                }
                 auto tabletsRunningIt = pr.second.TabletsRunningByType.find(tabletType);
                 if (tabletsRunningIt == pr.second.TabletsRunningByType.end()) {
                     continue;
@@ -3059,6 +3079,7 @@ public:
         jsonData["AliveNodes"] = aliveNodes;
         jsonData["ResourceTotal"] = GetResourceValuesJson(Self->TotalRawResourceValues);
         jsonData["ResourceVariance"] = GetResourceValuesJson(Self->GetStDevResourceValues());
+        jsonData["NamedResourceRows"] = GetNamedResourceRowsHtml();
         jsonData["BootQueueSize"] = Self->BootQueue.BootQueue.size();
         jsonData["WaitQueueSize"] = Self->BootQueue.WaitQueue.size();
         jsonData["HiveUptime"] = GetDurationString(TActivationContext::Now() - Self->StartTime());
@@ -5427,7 +5448,7 @@ public:
         out << "<h3>Storage pools being shrunk</h3>";
         bool anyPool = false;
         for (const auto& [name, pool] : Self->StoragePools) {
-            if (pool.RemainingHistory.empty() && pool.InactiveGroups.empty() && !pool.NeedShrinkFromTenant) {
+            if (pool.RemainingHistory.empty() && pool.GroupsToRemove.empty() && !pool.NeedShrinkFromTenant) {
                 continue;
             }
             anyPool = true;
@@ -5436,11 +5457,11 @@ public:
                 byTablet[entry.Tablet].push_back(&entry);
             }
             out << "<h4>" << name << "</h4>";
-            out << "<p>inactive groups: " << pool.InactiveGroups.size();
-            for (size_t i = 0; i < pool.InactiveGroups.size(); ++i) {
-                out << (i ? ", " : " (") << pool.InactiveGroups[i];
+            out << "<p>inactive groups: " << pool.GroupsToRemove.size();
+            for (size_t i = 0; i < pool.GroupsToRemove.size(); ++i) {
+                out << (i ? ", " : " (") << pool.GroupsToRemove[i];
             }
-            out << (pool.InactiveGroups.empty() ? "" : ")")
+            out << (pool.GroupsToRemove.empty() ? "" : ")")
                 << " &middot; remaining entries: " << pool.RemainingHistory.size()
                 << " &middot; tablets: " << byTablet.size() << " &middot; waiting for tenant: " << (pool.NeedShrinkFromTenant ? "yes" : "no")
                 << "</p>";
@@ -5801,7 +5822,12 @@ public:
         {
             TStringBuilder restrictions;
             for (const auto& [type, maxCount] : node.TabletAvailabilityRestrictions) {
-                restrictions << (restrictions.empty() ? "" : ", ") << GetTabletTypeShortName(type) << "=" << maxCount;
+                restrictions << (restrictions.empty() ? "" : ", ") << GetTabletTypeShortName(type) << "=";
+                if (maxCount == TNodeInfo::MAX_TABLET_COUNT_DEFAULT_VALUE) {
+                    restrictions << "allowed";
+                } else {
+                    restrictions << maxCount;
+                }
             }
             add("TabletAvailabilityRestrictions", restrictions);
         }

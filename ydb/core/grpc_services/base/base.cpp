@@ -1,5 +1,8 @@
 #include "base.h"
 
+#include <library/cpp/string_utils/relaxed_escaper/relaxed_escaper.h>
+
+#include <util/charset/utf8.h>
 #include <util/string/cast.h>
 
 namespace NKikimr::NGRpcService {
@@ -8,26 +11,27 @@ void AddAuditLogReason(TAuditLogParts& parts, Ydb::StatusIds::StatusCode status,
     if (status == Ydb::StatusIds::SUCCESS) {
         return;
     }
-    TString* reason = nullptr;
-    for (auto& [name, value] : parts) {
-        if (name == "reason") {
-            if (!value.empty()) {
-                return;
-            }
-            reason = &value;
-            break;
-        }
+    auto& reason = parts["reason"];
+    if (!reason.empty()) {
+        return;
     }
-    TString message = issues.ToOneLineString();
-    if (message.empty()) {
-        message = Ydb::StatusIds::StatusCode_IsValid(status)
+    reason = NEscJ::EscapeJ<false, true>(issues.ToOneLineString());
+    if (reason.empty()) {
+        reason = Ydb::StatusIds::StatusCode_IsValid(status)
             ? TString(Ydb::StatusIds::StatusCode_Name(status))
             : ToString(static_cast<int>(status));
     }
-    if (reason) {
-        *reason = std::move(message);
-    } else {
-        parts.emplace_back("reason", std::move(message));
+
+    // Keep diagnostics bounded, just like query text, without splitting UTF-8 characters.
+    constexpr size_t MaxReasonSize = 1024;
+    constexpr TStringBuf Truncated = "... [truncated]";
+    if (reason.size() > MaxReasonSize) {
+        size_t end = MaxReasonSize - Truncated.size();
+        while (IsUTF8ContinuationByte(reason[end])) {
+            --end;
+        }
+        reason.resize(end);
+        reason += Truncated;
     }
 }
 

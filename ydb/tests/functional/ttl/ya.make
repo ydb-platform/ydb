@@ -12,6 +12,7 @@ DEPENDS(
 )
 
 PEERDIR(
+    ydb/tests/datashard/lib
     ydb/tests/library
     ydb/tests/oss/ydb_sdk_import
     ydb/public/sdk/python

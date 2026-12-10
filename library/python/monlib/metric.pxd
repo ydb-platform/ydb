@@ -58,6 +58,7 @@ cdef extern from "library/cpp/monlib/metrics/metric.h" namespace "NMonitoring" n
 
         void Add(ui64)
         ui64 Get() const
+        ui32 StartTimeSeconds() const
         void Inc()
 
     cdef cppclass THistogram:
@@ -65,6 +66,7 @@ cdef extern from "library/cpp/monlib/metrics/metric.h" namespace "NMonitoring" n
 
         void Record(double value)
         void Record(double value, ui32 count)
+        ui32 StartTimeSeconds() const
 
 
 cdef class Gauge:
@@ -83,6 +85,7 @@ cdef class Counter:
 
 cdef class Rate:
     cdef TRate* __wrapped
+    cdef readonly ui32 start_time
 
     @staticmethod
     cdef Rate from_ptr(TRate* native)
@@ -98,6 +101,7 @@ cdef class IntGauge:
 cdef class Histogram:
     cdef THistogram* __wrapped
     cdef bool __is_owner
+    cdef readonly ui32 start_time
 
     @staticmethod
     cdef Histogram from_ptr(THistogram* native)

@@ -352,8 +352,6 @@ static __thread time_t AbortStartTime = 0;
 /* Length of said timeout */
 #define SIGKILL_CHILDREN_AFTER_SECS		5
 
-static __thread bool ReachedNormalRunning = false;	/* T if we've reached PM_RUN */
-
 __thread bool		ClientAuthInProgress = false;	/* T during new-client
 											 * authentication */
 
@@ -3086,7 +3084,6 @@ process_pm_child_exit(void)
 			StartupStatus = STARTUP_NOT_RUNNING;
 			FatalError = false;
 			AbortStartTime = 0;
-			ReachedNormalRunning = true;
 			pmState = PM_RUN;
 			connsAllowed = true;
 

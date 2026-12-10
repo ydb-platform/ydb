@@ -1,5 +1,6 @@
 #include "query_base.h"
 #include <ydb/core/blobstorage/base/blobstorage_checksum.h>
+#include <ydb/core/blobstorage/vdisk/common/vdisk_query_result.h>
 #include <ydb/core/blobstorage/vdisk/scrub/restore_corrupted_blob_actor.h>
 
 using namespace NKikimrServices;
@@ -31,8 +32,6 @@ namespace NKikimr {
 
         std::unique_ptr<TLogoBlobsSnapshot::TForwardIterator> ForwardIt;
         TVector<TQuery> Queries;
-        TIntrusivePtr<TBarriersSnapshot::TBarriersEssence> BarriersEssence;
-        bool BlobInIndex = false;
 
         TQuery *FetchNextQuery() {
             ui32 queryNum = Queries.size();
@@ -50,8 +49,6 @@ namespace NKikimr {
             q.Shift = query->GetShift();
             q.Size = query->GetSize();
             Queries.push_back(q);
-            ForwardIt->Seek(q.LogoBlobID);
-            BlobInIndex = ForwardIt->Valid() && ForwardIt->GetCurKey().LogoBlobID() == q.LogoBlobID;
 
             return &Queries.back();
         }
@@ -61,8 +58,7 @@ namespace NKikimr {
             // initialize ForwardIt with a delay to avoid work in constructor
             ForwardIt = std::make_unique<TLogoBlobsSnapshot::TForwardIterator>(QueryCtx->HullCtx, &LogoBlobsSnapshot);
             Queries.reserve(Record.ExtremeQueriesSize());
-            BarriersEssence = BarriersSnapshot.CreateEssence(QueryCtx->HullCtx);
-            BarriersSnapshot.Destroy();
+            PrepareBarriers();
         }
 
         template<typename TMerger>
@@ -75,13 +71,12 @@ namespace NKikimr {
         TLevelIndexExtremeQueryViaBatcherBase(
                 std::shared_ptr<TQueryCtx> &queryCtx,
                 const TActorId &parentId,
-                TLogoBlobsSnapshot &&logoBlobsSnapshot,
-                TBarriersSnapshot &&barrierSnapshot,
+                THullQuerySnap &&querySnap,
                 TEvBlobStorage::TEvVGet::TPtr &ev,
                 std::unique_ptr<TEvBlobStorage::TEvVGetResult> result,
                 TActorId replSchedulerId,
                 const char* name)
-            : TLevelIndexQueryBase(queryCtx, parentId, std::move(logoBlobsSnapshot), std::move(barrierSnapshot),
+            : TLevelIndexQueryBase(queryCtx, parentId, std::move(querySnap),
                     ev, std::move(result), replSchedulerId, name)
         {}
     };
@@ -112,12 +107,11 @@ namespace NKikimr {
                 Y_VERIFY_S(query->PartId == 0, QueryCtx->HullCtx->VCtx->VDiskLogPrefix);
                 const ui64 *cookiePtr = query->HasCookie ? &query->CookieVal : nullptr;
                 ResultSize.AddLogoBlobIndex();
-                if (!BlobInIndex) {
+                if (!ForwardIt->PutExactToMerger(query->LogoBlobID, &Merger)) {
                     // put NODATA
                     Result->AddResult(NKikimrProto::NODATA, query->LogoBlobID, cookiePtr);
                 } else {
                     // index record(s) are found
-                    ForwardIt->PutToMerger(&Merger);
                     Merger.Finish();
                     TIngress ingress = Merger.GetMemRec().GetIngress();
 
@@ -127,21 +121,20 @@ namespace NKikimr {
                     NMatrix::TVectorType actuallyHave = ingress.LocalParts(QueryCtx->HullCtx->VCtx->Top->GType);
                     NMatrix::TVectorType missingParts = mustHave - actuallyHave;
 
-                    // If we don't have something locally we return NOT_YET unless that blob is going to be collected
-                    auto status = mustHave.Empty() ? NKikimrProto::NODATA : // we do not have any parts of this blob
-                        IsBlobDeleted(query->LogoBlobID, Merger) ? NKikimrProto::NODATA :
+                    const bool deleted = IsBlobDeleted(query->LogoBlobID, Merger);
+                    auto status = deleted || mustHave.Empty() ? NKikimrProto::NODATA :
                         missingParts.Empty() ? NKikimrProto::OK : NKikimrProto::NOT_YET;
 
-                    // Add result
+                    // Once the barrier hides the payload, report the same layout as after compaction.
+                    // A live handoff can still supply local parts even when mustHave is empty.
                     const ui64 ingressRaw = ingress.Raw();
-                    const ui64 *pingr = ShowInternals ? &ingressRaw : nullptr;
+                    const ui64 *pingr = ShowInternals && !deleted ? &ingressRaw : nullptr;
 
                     const int mode = ingress.GetCollectMode(TIngress::IngressMode(QueryCtx->HullCtx->VCtx->Top->GType));
                     const bool keep = (mode & CollectModeKeep) && !(mode & CollectModeDoNotKeep);
                     const bool doNotKeep = mode & CollectModeDoNotKeep;
-                    const NMatrix::TVectorType local = ingress.LocalParts(QueryCtx->HullCtx->VCtx->Top->GType);
-
-                    Result->AddResult(status, query->LogoBlobID, cookiePtr, pingr, &local, keep, doNotKeep);
+                    Result->AddResult(status, query->LogoBlobID, cookiePtr, pingr, deleted ? nullptr : &actuallyHave,
+                        keep, doNotKeep);
                     Merger.Clear();
                 }
             }
@@ -158,13 +151,12 @@ namespace NKikimr {
         TLevelIndexExtremeQueryViaBatcherIndexOnly(
                 std::shared_ptr<TQueryCtx> &queryCtx,
                 const TActorId &parentId,
-                TLogoBlobsSnapshot &&logoBlobsSnapshot,
-                TBarriersSnapshot &&barrierSnapshot,
+                THullQuerySnap &&querySnap,
                 TEvBlobStorage::TEvVGet::TPtr &ev,
                 std::unique_ptr<TEvBlobStorage::TEvVGetResult> result,
                 TActorId replSchedulerId)
-            : TLevelIndexExtremeQueryViaBatcherBase(queryCtx, parentId, std::move(logoBlobsSnapshot),
-                    std::move(barrierSnapshot), ev, std::move(result), replSchedulerId,
+            : TLevelIndexExtremeQueryViaBatcherBase(queryCtx, parentId, std::move(querySnap),
+                    ev, std::move(result), replSchedulerId,
                     "VDisk.LevelIndexExtremeQueryViaBatcherIndexOnly")
             , TActorBootstrapped<TLevelIndexExtremeQueryViaBatcherIndexOnly>()
             , Merger(QueryCtx->HullCtx->VCtx->Top->GType)
@@ -217,13 +209,11 @@ namespace NKikimr {
                     case NReadBatcher::TDataItem::ET_CLEAN:
                         Y_ABORT_S(QueryCtx->HullCtx->VCtx->VDiskLogPrefix << "Impossible case");
                     case NReadBatcher::TDataItem::ET_NODATA:
-                        // put NODATA
-                        Result->AddResult(NKikimrProto::NODATA, it->Id, cookiePtr, pingr);
+                        Result->AddResult(NKikimrProto::NODATA, it->Id, cookiePtr, pingr, nullptr, keep, doNotKeep);
                         break;
                     case NReadBatcher::TDataItem::ET_ERROR:
-                        // put ERROR
                         Y_VERIFY_S(it->Id.PartId() > 0, QueryCtx->HullCtx->VCtx->VDiskLogPrefix);
-                        Result->AddResult(NKikimrProto::ERROR, it->Id, cookiePtr, pingr);
+                        Result->AddResult(NKikimrProto::ERROR, it->Id, cookiePtr, pingr, nullptr, keep, doNotKeep);
                         break;
                     case NReadBatcher::TDataItem::ET_NOT_YET:
                         // put NOT_YET
@@ -356,8 +346,10 @@ namespace NKikimr {
                     const TLogoBlobID& id = LogoBlobIDFromLogoBlobID(res.GetBlobID());
                     const auto it = map.find(id.FullID());
                     Y_VERIFY_S(it != map.end(), QueryCtx->HullCtx->VCtx->VDiskLogPrefix);
-                    if (it->second->Status == NKikimrProto::OK) {
-                        const TRope& buffer = it->second->GetPartData(id);
+                    const auto& recovered = *it->second;
+                    MergeVGetKeepFlags(res, recovered.Keep, recovered.DoNotKeep);
+                    if (recovered.Status == NKikimrProto::OK) {
+                        const TRope& buffer = recovered.GetPartData(id);
                         const ui32 shift = res.GetShift();
                         const ui32 size = res.GetSize() ? res.GetSize() : buffer.size() - shift;
                         TRope slice = {buffer.Position(shift), buffer.Position(shift + size)};
@@ -406,16 +398,12 @@ namespace NKikimr {
                 TMaybe<TIngress> ingress;
 
                 ResultSize.AddLogoBlobIndex();
-                if (BlobInIndex) {
+                Batcher.StartTraverse(fullId, query, query->PartId, query->Shift, query->Size);
+                if (ForwardIt->PutExactToMerger(fullId, &Merger)) {
                     ResultSize.AddLogoBlobData(GType.PartSize(partId), query->Shift, query->Size);
-                    Batcher.StartTraverse(fullId, query, query->PartId, query->Shift, query->Size);
-                    ForwardIt->PutToMerger(&Merger);
                     Merger.Finish();
                     ingress = Merger.GetMemRec().GetIngress();
-                    if (IsBlobDeleted(fullId, Merger)) {
-                        // do nothing for this case -- this blob is scheduled for deletion and will not be reported
-                        Batcher.AbortTraverse();
-                    } else {
+                    if (!IsBlobDeleted(fullId, Merger)) {
                         // finish traversing and generate requests for reads
                         Batcher.FinishTraverse(*ingress);
                         found = true;
@@ -424,6 +412,7 @@ namespace NKikimr {
                 }
 
                 if (!found) {
+                    Batcher.AbortTraverse();
                     // report NODATA for requested part if it either was not found in index nor was scheduled for compaction
                     Batcher.PutNoData(partId, ingress, query);
                 }
@@ -469,13 +458,12 @@ namespace NKikimr {
         TLevelIndexExtremeQueryViaBatcherMergeData(
                 std::shared_ptr<TQueryCtx> &queryCtx,
                 const TActorId &parentId,
-                TLogoBlobsSnapshot &&logoBlobsSnapshot,
-                TBarriersSnapshot &&barrierSnapshot,
+                THullQuerySnap &&querySnap,
                 TEvBlobStorage::TEvVGet::TPtr &ev,
                 std::unique_ptr<TEvBlobStorage::TEvVGetResult> result,
                 TActorId replSchedulerId)
-            : TLevelIndexExtremeQueryViaBatcherBase(queryCtx, parentId, std::move(logoBlobsSnapshot),
-                    std::move(barrierSnapshot), ev, std::move(result), replSchedulerId,
+            : TLevelIndexExtremeQueryViaBatcherBase(queryCtx, parentId, std::move(querySnap),
+                    ev, std::move(result), replSchedulerId,
                     "VDisk.LevelIndexExtremeQueryViaBatcherMergeData")
             , TActorBootstrapped<TLevelIndexExtremeQueryViaBatcherMergeData>()
             , GType(QueryCtx->HullCtx->VCtx->Top->GType)
@@ -491,18 +479,17 @@ namespace NKikimr {
     IActor *CreateLevelIndexExtremeQueryActor(
                     std::shared_ptr<TQueryCtx> &queryCtx,
                     const TActorId &parentId,
-                    TLogoBlobsSnapshot &&logoBlobsSnapshot,
-                    TBarriersSnapshot &&barrierSnapshot,
+                    THullQuerySnap &&querySnap,
                     TEvBlobStorage::TEvVGet::TPtr &ev,
                     std::unique_ptr<TEvBlobStorage::TEvVGetResult> result,
                     TActorId replSchedulerId) {
         const bool indexOnly = ev->Get()->Record.GetIndexOnly();
         if (indexOnly)
-            return new TLevelIndexExtremeQueryViaBatcherIndexOnly(queryCtx, parentId,
-                    std::move(logoBlobsSnapshot), std::move(barrierSnapshot), ev, std::move(result), replSchedulerId);
+            return new TLevelIndexExtremeQueryViaBatcherIndexOnly(queryCtx, parentId, std::move(querySnap), ev,
+                    std::move(result), replSchedulerId);
         else
-            return new TLevelIndexExtremeQueryViaBatcherMergeData(queryCtx, parentId,
-                    std::move(logoBlobsSnapshot), std::move(barrierSnapshot), ev, std::move(result), replSchedulerId);
+            return new TLevelIndexExtremeQueryViaBatcherMergeData(queryCtx, parentId, std::move(querySnap), ev,
+                    std::move(result), replSchedulerId);
     }
 
 } // NKikimr

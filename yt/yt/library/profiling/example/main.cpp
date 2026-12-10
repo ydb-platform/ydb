@@ -5,8 +5,12 @@
 #include <yt/yt/core/concurrency/poller.h>
 #include <yt/yt/core/concurrency/thread_pool_poller.h>
 #include <yt/yt/core/concurrency/action_queue.h>
+#include <yt/yt/core/concurrency/periodic_executor.h>
 
 #include <yt/yt/core/http/server.h>
+
+#include <yt/yt/core/ytree/convert.h>
+#include <yt/yt/core/ytree/yson_struct.h>
 
 #include <yt/yt/core/utilex/random.h>
 
@@ -22,6 +26,7 @@
 
 #include <yt/yt/library/profiling/perf/event_counter_profiler.h>
 
+#include <util/stream/file.h>
 #include <util/stream/output.h>
 #include <util/system/compiler.h>
 
@@ -36,18 +41,42 @@ using namespace NYT::NHttp;
 using namespace NYT::NConcurrency;
 using namespace NYT::NProfiling;
 
+constexpr auto DynamicConfigRereadPeriod = TDuration::Seconds(5);
+
+TSolomonExporterDynamicConfigPtr ReadDynamicConfig(const TString& path)
+{
+    TFileInput input(path);
+    return NYTree::ConvertTo<TSolomonExporterDynamicConfigPtr>(
+        NYTree::ConvertToNode(NYson::TYsonString(input.ReadAll())));
+}
+
 int main(int argc, char* argv[])
 {
     EnableTCMallocProfiler();
     EnablePerfEventCounterProfiling();
 
+    auto throwUsage = [&] {
+        throw yexception() << "usage: " << argv[0] << " PORT [--fast] [--dynamic-config PATH]";
+    };
+
     try {
-        if (argc != 2 && argc != 3) {
-            throw yexception() << "usage: " << argv[0] << " PORT [--fast]";
+        if (argc < 2) {
+            throwUsage();
+        }
+
+        TString dynamicConfigPath;
+        bool fast = false;
+        for (int argIndex = 2; argIndex < argc; ++argIndex) {
+            if (std::string(argv[argIndex]) == "--fast") {
+                fast = true;
+            } else if (std::string(argv[argIndex]) == "--dynamic-config" && argIndex + 1 < argc) {
+                dynamicConfigPath = argv[++argIndex];
+            } else {
+                throwUsage();
+            }
         }
 
         auto port = FromString<int>(argv[1]);
-        auto fast = std::string{"--fast"} == std::string{argv[2]};
         auto poller = CreateThreadPoolPoller(1, "Example");
         auto server = CreateServer(port, poller);
         auto actionQueue = New<TActionQueue>("Control");
@@ -79,6 +108,20 @@ int main(int argc, char* argv[])
         auto exporter = New<TSolomonExporter>(config);
         exporter->Register("/solomon", server);
         exporter->Start();
+
+        TPeriodicExecutorPtr dynamicConfigUpdater;
+        if (!dynamicConfigPath.empty()) {
+            dynamicConfigUpdater = New<TPeriodicExecutor>(
+                actionQueue->GetInvoker(),
+                BIND([exporter, dynamicConfigPath] {
+                    exporter->Reconfigure(ReadDynamicConfig(dynamicConfigPath));
+                }),
+                DynamicConfigRereadPeriod);
+            dynamicConfigUpdater->Start();
+
+            // Apply the dynamic config immediately, without waiting for the first tick.
+            exporter->Reconfigure(ReadDynamicConfig(dynamicConfigPath));
+        }
 
         server->Start();
 

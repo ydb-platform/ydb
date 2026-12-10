@@ -15,4 +15,6 @@ PEERDIR(
     yql/essentials/utils/string
 )
 
+INCLUDE(${ARCADIA_ROOT}/yql/essentials/benchmark_common.inc)
+
 END()

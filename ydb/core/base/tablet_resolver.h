@@ -172,18 +172,27 @@ struct TEvTabletResolver {
     };
 
     struct TEvTabletProblem : public TEventLocal<TEvTabletProblem, EvTabletProblem> {
+        enum class EReason { Unavailable, FollowerPromoted, ActorGone };
+
         const ui64 TabletID;
         const TActorId Actor;
+        const EReason Reason;
 
-        TEvTabletProblem(ui64 tabletId, const TActorId &actor)
+        TEvTabletProblem(ui64 tabletId, const TActorId& actor, EReason reason = EReason::Unavailable)
             : TabletID(tabletId)
             , Actor(actor)
+            , Reason(reason)
         {}
 
         TString ToString() const {
             TStringStream str;
             str << "{EvTabletProblem TabletID: " << TabletID;
             str << " Actor: " << Actor;
+            if (Reason == EReason::FollowerPromoted) {
+                str << " FollowerPromoted";
+            } else if (Reason == EReason::ActorGone) {
+                str << " ActorGone";
+            }
             str << "}";
             return str.Str();
         }

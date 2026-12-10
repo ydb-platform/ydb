@@ -369,7 +369,7 @@ struct TSyncComputeActorTestFixture: public NUnitTest::TBaseFixture {
 
     TScopedAlloc Alloc;
     TTypeEnvironment TypeEnv;
-    TMemoryUsageInfo MemInfo;
+    TMemoryUsageHolder MemInfo;
     TIntrusivePtr<IFunctionRegistry> FunctionRegistry;
     THolderFactory HolderFactory;
     TDefaultValueBuilder Vb;

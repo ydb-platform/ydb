@@ -1,9 +1,9 @@
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/testlib/basics/runtime.h>
-#include <ydb/core/tx/columnshard/counters/portion_index.h>
 #include <ydb/core/tx/columnshard/data_accessor/manager.h>
 #include <ydb/core/tx/columnshard/engines/column_engine_logs.h>
 #include <ydb/core/tx/columnshard/engines/scheme/objects_cache.h>
+#include <ydb/core/tx/columnshard/engines/storage/data_stats/shard_data_stats.h>
 #include <ydb/core/tx/columnshard/test_helper/helper.h>
 
 #include <library/cpp/testing/unittest/registar.h>
@@ -47,6 +47,20 @@ public:
             callback(id, value);
         }
         return true;
+    }
+
+    void WriteEssentialStats(const TInternalPathId, const TString&, const NKikimrTxColumnShard::TEssentialStats&) override {
+        YDB_LOG_VERIFY(false);
+    }
+
+    void EraseEssentialStats(const TInternalPathId, const TString&) override {
+        YDB_LOG_VERIFY(false);
+    }
+
+    bool LoadEssentialStats(
+        const std::function<void(const TInternalPathId, const TString&, NKikimrTxColumnShard::TEssentialStats&&)>&) override {
+        YDB_LOG_VERIFY(false);
+        return false;
     }
 
     const IBlobGroupSelector* GetDsGroupSelector() const override {
@@ -127,7 +141,7 @@ TInsertWriteId StartEngineAndBuildInsertWriteId(TCountersOnlyDb& db) {
     const auto versionInfo = MakeVersionInfo();
     TColumnEngineForLogs engine(0, std::make_shared<TSchemaObjectsCache>(), std::make_shared<TNoDataAccessorsManager>(),
         TTestStoragesManager::GetInstance(), TSnapshot(1, 1), 1, IColumnEngine::TSchemaVersionView(versionInfo),
-        std::make_shared<NColumnShard::TPortionIndexStats>());
+        std::make_shared<NColumnShard::TShardDataStats>(TTestStoragesManager::GetInstance(), 0));
     Y_ABORT_UNLESS(engine.LoadCounters(db));
     Y_ABORT_UNLESS(engine.FinishLoading());
     return engine.BuildNextInsertWriteId(db);

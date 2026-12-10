@@ -48,6 +48,7 @@ namespace NKikimr::NDataShard {
         { }
 
         TTxType GetTxType() const override { return TXTYPE_VOLATILE_TX_COMMIT; }
+        bool IsKeyedOperation() const override { return false; }
 
         bool Execute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& ctx) override {
             auto* info = TxInfo;
@@ -161,6 +162,7 @@ namespace NKikimr::NDataShard {
         { }
 
         TTxType GetTxType() const override { return TXTYPE_VOLATILE_TX_ABORT; }
+        bool IsKeyedOperation() const override { return false; }
 
         bool Execute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext&) override {
             auto* info = TxInfo;

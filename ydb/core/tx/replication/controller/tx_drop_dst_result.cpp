@@ -167,13 +167,6 @@ void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, u
     }
 
     const auto key = std::make_pair(rid, targetId);
-    if (auto it = SchemaBarriers.find(key); it != SchemaBarriers.end()) {
-        for (const auto& worker : it->second.ExpectedWorkers) {
-            db.Table<Schema::SchemaBarrierWorkers>().Key(rid, targetId, worker.WorkerId()).Delete();
-        }
-        SchemaBarriers.erase(it);
-    }
-
     CompleteWorkerSets.erase(key);
     if (auto it = ChecksumStates.find(key); it != ChecksumStates.end()) {
         it->second.Remove(key, db);

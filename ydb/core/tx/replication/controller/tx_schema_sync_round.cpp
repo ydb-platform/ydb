@@ -113,15 +113,31 @@ public:
 private:
     using TSeenObject = TEvPrivate::TEvSchemaRoundResult::TSeenObject;
 
-    bool IsDstPathHeld(const TSchemaSyncState& state, const TString& dstPath, ui64 exceptId) const {
-        for (const auto& [id, object] : state.Objects) {
-            if (id != exceptId && object.DstPath == dstPath
-                && (object.TargetId || object.State == ESchemaObjectState::Dropping))
-            {
-                return true;
+    // Rows by source path that are not being dropped, and rows holding a destination path: counted once a round.
+    THashMap<TString, ui32> LiveSrcRows;
+    THashMap<TString, ui32> DstHolders;
+
+    static bool HoldsDstPath(const TSchemaObject& object) {
+        return object.TargetId || object.State == ESchemaObjectState::Dropping;
+    }
+
+    void CountOccupancy(const TSchemaSyncState& state) {
+        LiveSrcRows.clear();
+        DstHolders.clear();
+        for (const auto& [_, object] : state.Objects) {
+            if (object.State != ESchemaObjectState::Dropping) {
+                ++LiveSrcRows[object.SrcPath];
+            }
+            if (HoldsDstPath(object)) {
+                ++DstHolders[object.DstPath];
             }
         }
-        return false;
+    }
+
+    // Only rows without a target try to join, so the row itself is never a holder.
+    bool IsDstPathHeld(const TSchemaObject& row) const {
+        Y_DEBUG_ABORT_UNLESS(!HoldsDstPath(row));
+        return DstHolders.Value(row.DstPath, 0) > 0;
     }
 
     bool CanJoin(const TSchemaSyncState&) const {
@@ -144,6 +160,7 @@ private:
         }
         Y_ABORT_UNLESS(objectTid);
         object.TargetId = objectTid;
+        ++DstHolders[object.DstPath];
         object.PartitionCount = seen.PartitionCount;
         object.State = ESchemaObjectState::Active;
         object.Issue.clear();
@@ -152,6 +169,9 @@ private:
 
     // The table is still the one we replicate: the held worker error was real.
     void FailHeldTargets(NIceDb::TNiceDb& db, const TSchemaObject& object, ui64 roundId, const TActorContext& ctx) {
+        if (!Replication->HasHeldTargets()) {
+            return;
+        }
         const auto rid = Replication->GetId();
         for (const auto tid : Self->CollectSchemaObjectTargets(*Replication, object)) {
             if (!Replication->CanConfirmHold(tid, roundId)) {
@@ -229,19 +249,11 @@ private:
         return object.Kind == TReplication::ETargetKind::Topic ? "topic" : "table";
     }
 
-    static bool HasLiveRow(const TSchemaSyncState& state, const TString& srcPath) {
-        for (const auto& [_, object] : state.Objects) {
-            if (object.SrcPath == srcPath && object.State != ESchemaObjectState::Dropping) {
-                return true;
-            }
-        }
-        return false;
-    }
 
     void TryJoin(NIceDb::TNiceDb& db, const TSchemaSyncState& state, TSchemaObject& row, const TSeenObject& seen,
             const TActorContext& ctx)
     {
-        if (IsDstPathHeld(state, row.DstPath, row.Id)) {
+        if (IsDstPathHeld(row)) {
             row.Issue = "Destination path is held by an earlier object";
         } else if (row.State == ESchemaObjectState::Blocked && Now < row.RetryAfter) {
             return;
@@ -347,6 +359,8 @@ private:
             state.Objects.erase(id);
         }
 
+        CountOccupancy(state);
+
         for (const auto id : retry) {
             if (!state.Objects.contains(id)) {
                 continue;
@@ -357,7 +371,7 @@ private:
         }
 
         for (const auto& seen : result.Objects) {
-            if (!seen.Finished || matched.contains(seen.SrcPath) || HasLiveRow(state, seen.SrcPath)) {
+            if (!seen.Finished || matched.contains(seen.SrcPath) || LiveSrcRows.Value(seen.SrcPath, 0)) {
                 continue;
             }
 
@@ -370,6 +384,7 @@ private:
             fresh.Kind = seen.Kind;
             fresh.PartitionCount = seen.PartitionCount;
             auto& row = state.Objects.emplace(fresh.Id, std::move(fresh)).first->second;
+            ++LiveSrcRows[row.SrcPath];
 
             TryJoin(db, state, row, seen, ctx);
             PersistSchemaObject(db, rid, row);

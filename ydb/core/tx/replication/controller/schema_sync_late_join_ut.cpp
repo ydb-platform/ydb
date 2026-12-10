@@ -558,6 +558,23 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         UNIT_ASSERT(HasObject(env, NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED));
     }
 
+    // A blocked join waiting out its backoff, its cleanup done, leaves the rounds to the version check.
+    Y_UNIT_TEST(BlockedJoinInBackoffDoesNotForceWalks) {
+        TSchemaSyncEnv env;
+        BlockJoin(env, false);
+        auto desc = env.WaitRound();
+        const auto lastWalk = desc.GetSchemaSync().GetLastWalkTime().seconds() * 1000000ull
+            + desc.GetSchemaSync().GetLastWalkTime().nanos() / 1000;
+        const auto lastRound = desc.GetSchemaSync().GetLastRoundTime().seconds();
+        env.WaitRound();
+        env.WaitRound();
+        desc = env.WaitRound();
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetLastWalkTime().seconds() * 1000000ull
+            + desc.GetSchemaSync().GetLastWalkTime().nanos() / 1000, lastWalk, desc.ShortDebugString());
+        UNIT_ASSERT_C(desc.GetSchemaSync().GetLastRoundTime().seconds() > lastRound, desc.ShortDebugString());
+        UNIT_ASSERT(HasObject(env, NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED));
+    }
+
     Y_UNIT_TEST(ForeignTableAtDestinationBlocksJoin) {
         TSchemaSyncEnv env;
         env.Exec(env.Destination, "CREATE TABLE `/Root/dst/late` (key Uint32, value Utf8, PRIMARY KEY (key));");

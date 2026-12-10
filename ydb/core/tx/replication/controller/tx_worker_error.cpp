@@ -151,8 +151,10 @@ public:
             }
             if (auto replication = Self->Find(WorkerId.ReplicationId())) {
                 replication->Progress(ctx);
+                if (replication->ScheduleHeldRecheck()) {
+                    ctx.Schedule(HeldRecheckDelay, new TEvPrivate::TEvRunSchemaSyncRound(WorkerId.ReplicationId(), true));
+                }
             }
-            ctx.Schedule(HeldRecheckDelay, new TEvPrivate::TEvRunSchemaSyncRound(WorkerId.ReplicationId(), true));
             return;
         }
 

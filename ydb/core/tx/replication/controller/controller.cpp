@@ -315,6 +315,7 @@ void TController::Handle(TEvPrivate::TEvSchemaRoundResult::TPtr& ev, const TActo
 void TController::Handle(TEvPrivate::TEvRunSchemaSyncRound::TPtr& ev, const TActorContext& ctx) {
     if (auto replication = Find(ev->Get()->ReplicationId)) {
         if (ev->Get()->Request) {
+            replication->OnHeldRecheck();
             replication->RequestSchemaRound();
         } else {
             replication->OnSchemaRoundTimer();

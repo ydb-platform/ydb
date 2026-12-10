@@ -2,8 +2,11 @@
 #include "private_events.h"
 #include "schema_poller.h"
 #include "target_discoverer.h"
+#include "target_topic.h"
+#include "topic_mirror.h"
 #include "util.h"
 
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
 #include <ydb/core/util/backoff.h>
@@ -29,6 +32,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         DescribeRoot,
         List,
         DescribeTable,
+        DescribeTopic,
         CheckKnown,
     };
 
@@ -36,7 +40,8 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         EKind Kind;
         TString SrcPath;
         TString DstPath;
-        size_t TableIdx = 0;
+        size_t ObjectIdx = 0;
+        TReplication::ETargetKind ObjectKind = TReplication::ETargetKind::Table;
         TBackoff Backoff = TBackoff(5);
     };
 
@@ -68,6 +73,10 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         case EKind::DescribeTable:
             Send(YdbProxy, new TEvYdbProxy::TEvDescribeTableRequest(req.SrcPath,
                 NYdb::NTable::TDescribeTableSettings().ClientTimeout(Request.RequestTimeout)), 0, id);
+            break;
+        case EKind::DescribeTopic:
+            Send(YdbProxy, new TEvYdbProxy::TEvDescribeTopicRequest(req.SrcPath,
+                NYdb::NTopic::TDescribeTopicSettings().ClientTimeout(Request.RequestTimeout)), 0, id);
             break;
         }
         // The SDK call ends with the same timeout, so a retry never overlaps requests of an earlier one.
@@ -193,12 +202,13 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             } else if (MaybeRetry(*req, result)) {
                 return;
             }
-        } else if (result.GetEntry().Type != NYdb::NScheme::ESchemeEntryType::Table) {
-            // Another kind of object took the path: the table is gone.
+        } else if (!IsKind(result.GetEntry().Type, req->ObjectKind)) {
+            // Another kind of object took the path: the known one is gone.
             gone = true;
         }
-        YDB_LOG_DEBUG("Known table checked",
+        YDB_LOG_DEBUG("Known object checked",
             {"path", req->SrcPath},
+            {"kind", req->ObjectKind},
             {"status", result.GetStatus()},
             {"gone", gone});
         Result->Absent.push_back(TResult::TGoneCheck{.SrcPath = req->SrcPath, .Gone = gone});
@@ -233,17 +243,36 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                 ListDirectory(src);
                 break;
             case NYdb::NScheme::ESchemeEntryType::Table: {
-                if (!SeenTables.insert(src).second) {
+                if (!SeenObjects.insert(src).second) {
                     break;
                 }
-                auto& table = Result->Tables.emplace_back();
-                table.SrcPath = src;
-                table.DstPath = dst;
-                table.Identity = ToString(child.CreatedAt.TxId);
-                table.Finished = child.CreatedAt.PlanStep != 0;
+                const auto& table = AddSeen(TReplication::ETargetKind::Table, src, dst, child);
                 if (table.Finished && !Known.contains(std::make_pair(table.SrcPath, table.Identity))) {
                     SendRequest(TRequest{.Kind = EKind::DescribeTable, .SrcPath = src, .DstPath = dst,
-                        .TableIdx = Result->Tables.size() - 1});
+                        .ObjectIdx = Result->Objects.size() - 1});
+                }
+                break;
+            }
+            case NYdb::NScheme::ESchemeEntryType::Topic:
+            case NYdb::NScheme::ESchemeEntryType::PqGroup: {
+                if (!Request.FollowTopics) {
+                    Result->NotReplicated.push_back(src);
+                    break;
+                }
+                if (MirrorError) {
+                    YDB_LOG_INFO("Topic not replicated",
+                        {"path", src},
+                        {"reason", MirrorError});
+                    Result->NotReplicated.push_back(src);
+                    break;
+                }
+                if (!SeenObjects.insert(src).second) {
+                    break;
+                }
+                const auto& topic = AddSeen(TReplication::ETargetKind::Topic, src, dst, child);
+                if (topic.Finished) {
+                    SendRequest(TRequest{.Kind = EKind::DescribeTopic, .SrcPath = src, .DstPath = dst,
+                        .ObjectIdx = Result->Objects.size() - 1, .ObjectKind = TReplication::ETargetKind::Topic});
                 }
                 break;
             }
@@ -268,14 +297,9 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         }
 
         const auto& result = ev->Get()->Result;
-        Y_ABORT_UNLESS(req->TableIdx < Result->Tables.size());
+        Y_ABORT_UNLESS(req->ObjectIdx < Result->Objects.size());
         if (result.GetStatus() == NYdb::EStatus::SCHEME_ERROR) {
-            // Dropped after the listing: as if listed a moment later.
-            YDB_LOG_DEBUG("Table vanished before describe",
-                {"path", req->SrcPath});
-            VanishedTables.insert(req->TableIdx);
-            SeenTables.erase(req->SrcPath);
-            return MaybeDone();
+            return Vanished(*req);
         }
         if (!result.IsSuccess()) {
             if (MaybeRetry(*req, result)) {
@@ -284,9 +308,88 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             return Fail(TStringBuilder() << "Cannot describe table " << req->SrcPath << ": " << StatusString(result));
         }
 
-        Result->Tables[req->TableIdx].Targets = ExpandTableTargets(req->SrcPath, req->DstPath,
+        Result->Objects[req->ObjectIdx].Targets = ExpandTableTargets(req->SrcPath, req->DstPath,
             result.GetTableDescription());
         MaybeDone();
+    }
+
+    void Handle(TEvYdbProxy::TEvDescribeTopicResponse::TPtr& ev) {
+        YDB_LOG_TRACE("Handle",
+            {"ev", ev->Get()->ToString()});
+
+        auto req = TakeRequest(ev->Cookie);
+        if (!req) {
+            return;
+        }
+
+        const auto& result = ev->Get()->Result;
+        Y_ABORT_UNLESS(req->ObjectIdx < Result->Objects.size());
+        if (result.GetStatus() == NYdb::EStatus::SCHEME_ERROR) {
+            return Vanished(*req);
+        }
+        if (!result.IsSuccess()) {
+            if (MaybeRetry(*req, result)) {
+                return;
+            }
+            return Fail(TStringBuilder() << "Cannot describe topic " << req->SrcPath << ": " << StatusString(result));
+        }
+
+        const auto& description = result.GetTopicDescription();
+        if (auto error = CheckTopic(Request.RowConsistency, description)) {
+            YDB_LOG_INFO("Topic not replicated",
+                {"path", req->SrcPath},
+                {"reason", error});
+            auto& topic = Result->Objects[req->ObjectIdx];
+            if (Known.contains(std::make_pair(topic.SrcPath, topic.Identity))) {
+                // PQ carries splits and partition changes of a followed topic itself.
+                if (!AppData()->FeatureFlags.GetEnableTopicSchemaReplication()) {
+                    topic.Issue = error;
+                }
+                return MaybeDone();
+            }
+            // A known path is still checked: a topic where a table was is the table gone.
+            Ineligible.insert(req->ObjectIdx);
+            SeenObjects.erase(req->SrcPath);
+            Result->NotReplicated.push_back(req->SrcPath);
+            return MaybeDone();
+        }
+
+        auto& topic = Result->Objects[req->ObjectIdx];
+        topic.PartitionCount = description.GetPartitions().size();
+        topic.Targets.clear();
+        topic.Targets.emplace_back(TReplication::ETargetKind::Topic,
+            std::make_shared<TTargetTopic::TTopicConfig>(req->SrcPath, req->DstPath));
+        MaybeDone();
+    }
+
+    const TResult::TSeenObject& AddSeen(TReplication::ETargetKind kind, const TString& src, const TString& dst,
+            const NYdb::NScheme::TSchemeEntry& entry)
+    {
+        auto& seen = Result->Objects.emplace_back();
+        seen.Kind = kind;
+        seen.SrcPath = src;
+        seen.DstPath = dst;
+        seen.Identity = ToString(entry.CreatedAt.TxId);
+        seen.Finished = entry.CreatedAt.PlanStep != 0;
+        return seen;
+    }
+
+    void Vanished(const TRequest& req) {
+        // Dropped after the listing: as if listed a moment later.
+        YDB_LOG_DEBUG("Object vanished before describe",
+            {"path", req.SrcPath});
+        VanishedObjects.insert(req.ObjectIdx);
+        SeenObjects.erase(req.SrcPath);
+        MaybeDone();
+    }
+
+    static bool IsKind(NYdb::NScheme::ESchemeEntryType type, TReplication::ETargetKind kind) {
+        switch (kind) {
+        case TReplication::ETargetKind::Topic:
+            return type == NYdb::NScheme::ESchemeEntryType::Topic || type == NYdb::NScheme::ESchemeEntryType::PqGroup;
+        default:
+            return type == NYdb::NScheme::ESchemeEntryType::Table;
+        }
     }
 
     void Handle(TEvents::TEvWakeup::TPtr& ev) {
@@ -326,11 +429,11 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
     void StartKnownChecks() {
         Checking = true;
         THashSet<TString> checked;
-        for (const auto& [path, _] : Known) {
-            if (SeenTables.contains(path) || !MapToDst(path) || !checked.insert(path).second) {
+        for (const auto& [path, kind] : KnownKinds) {
+            if (SeenObjects.contains(path) || !MapToDst(path) || !checked.insert(path).second) {
                 continue;
             }
-            SendRequest(TRequest{.Kind = EKind::CheckKnown, .SrcPath = path});
+            SendRequest(TRequest{.Kind = EKind::CheckKnown, .SrcPath = path, .ObjectKind = kind});
         }
     }
 
@@ -344,21 +447,23 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                 return;
             }
         }
-        if (VanishedTables) {
+        if (VanishedObjects) {
             // A scheme cache behind the listing reads as vanished: this round must not count as a full walk.
             Result->Version.reset();
             Result->VersionCoversScope = false;
-            TVector<TResult::TSeenTable> tables;
-            for (size_t i = 0; i < Result->Tables.size(); ++i) {
-                if (!VanishedTables.contains(i)) {
-                    tables.push_back(std::move(Result->Tables[i]));
+        }
+        if (VanishedObjects || Ineligible) {
+            TVector<TResult::TSeenObject> objects;
+            for (size_t i = 0; i < Result->Objects.size(); ++i) {
+                if (!VanishedObjects.contains(i) && !Ineligible.contains(i)) {
+                    objects.push_back(std::move(Result->Objects[i]));
                 }
             }
-            Result->Tables = std::move(tables);
+            Result->Objects = std::move(objects);
         }
         YDB_LOG_INFO("Schema round completed",
             {"roundId", RoundId},
-            {"tables", Result->Tables.size()},
+            {"objects", Result->Objects.size()},
             {"listedDirs", Result->ListedDirs.size()},
             {"absent", Result->Absent.size()});
         Send(Parent, Result.Release());
@@ -410,6 +515,11 @@ public:
         }
         for (const auto& known : Request.Known) {
             Known.emplace(CanonizePath(known.SrcPath), known.Identity);
+            KnownKinds.emplace(CanonizePath(known.SrcPath), known.Kind);
+        }
+        if (Request.FollowTopics) {
+            // The consumer name does not affect the check.
+            MirrorError = TTopicMirrorSettings(Request.ConnectionParams, "/", "replication").Error;
         }
     }
 
@@ -446,6 +556,7 @@ public:
             hFunc(TEvYdbProxy::TEvDescribePathResponse, Handle);
             hFunc(TEvYdbProxy::TEvListDirectoryResponse, Handle);
             hFunc(TEvYdbProxy::TEvDescribeTableResponse, Handle);
+            hFunc(TEvYdbProxy::TEvDescribeTopicResponse, Handle);
             hFunc(TEvents::TEvWakeup, Handle);
             sFunc(TEvents::TEvPoison, PassAway);
         }
@@ -461,6 +572,8 @@ private:
 
     TVector<std::pair<TString, TString>> Roots;
     THashSet<std::pair<TString, TString>> Known;
+    THashMap<TString, TReplication::ETargetKind> KnownKinds;
+    TString MirrorError;
 
     ui64 NextId = 1;
     THashMap<ui64, TRequest> Inflight;
@@ -468,8 +581,9 @@ private:
     THashMap<ui64, TRequest> Waiting;
     THashSet<TString> QueuedDirs;
     TDeque<TRequest> Pending;
-    THashSet<TString> SeenTables;
-    THashSet<size_t> VanishedTables;
+    THashSet<TString> SeenObjects;
+    THashSet<size_t> VanishedObjects;
+    THashSet<size_t> Ineligible;
     bool Checking = false;
     bool RootNotDirectory = false;
     THolder<TResult> Result;

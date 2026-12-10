@@ -198,7 +198,6 @@ void ConvertSchemaSync(
         auto& item = *to.add_objects();
         item.set_source_path(object.GetSrcPath());
         item.set_destination_path(object.GetDstPath());
-        item.set_kind(TObject::KIND_TABLE); // the catalog follows row tables only
         switch (object.GetState()) {
         case NKikimrReplication::TSchemaSyncState::OBJECT_STATE_PENDING:
             item.set_state(TObject::STATE_PENDING);
@@ -214,6 +213,17 @@ void ConvertSchemaSync(
             break;
         default:
             item.set_state(TObject::STATE_UNSPECIFIED);
+            break;
+        }
+        switch (object.GetKind()) {
+        case NKikimrReplication::TSchemaSyncState::OBJECT_KIND_TABLE:
+            item.set_kind(TObject::KIND_TABLE);
+            break;
+        case NKikimrReplication::TSchemaSyncState::OBJECT_KIND_TOPIC:
+            item.set_kind(TObject::KIND_TOPIC);
+            break;
+        default:
+            item.set_kind(TObject::KIND_UNSPECIFIED);
             break;
         }
         if (object.GetIssue()) {

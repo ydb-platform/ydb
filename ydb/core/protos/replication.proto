@@ -360,12 +360,19 @@ message TSchemaSyncState {
         OBJECT_STATE_DROPPING = 4;
     }
 
+    enum EObjectKind {
+        OBJECT_KIND_UNSPECIFIED = 0;
+        OBJECT_KIND_TABLE = 1;
+        OBJECT_KIND_TOPIC = 2;
+    }
+
     message TObject {
         optional string SrcPath = 1;
         optional string DstPath = 2;
         optional EObjectState State = 3;
         optional uint64 TargetId = 4;
         optional string Issue = 5;
+        optional EObjectKind Kind = 6;
     }
 
     optional bool Enabled = 1;

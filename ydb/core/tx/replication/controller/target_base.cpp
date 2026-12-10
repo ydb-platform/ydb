@@ -19,7 +19,8 @@ namespace {
 
 // Under DONE a leaving schema-sync object only needs to know whether a destination at its path is ours.
 bool IsLeavingUnderDone(const TReplication* replication, const TReplication::ITarget& target) {
-    if (replication->GetDesiredState() != TReplication::EState::Done
+    // A topic has no ownership mark to probe: its creator runs as usual.
+    if (target.GetKind() == ETargetKind::Topic || replication->GetDesiredState() != TReplication::EState::Done
         || replication->GetState() == TReplication::EState::Removing || !IsSchemaSync(replication->GetConfig()))
     {
         return false;

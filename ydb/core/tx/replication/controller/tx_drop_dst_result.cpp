@@ -110,8 +110,13 @@ public:
         if (target->GetKind() == TReplication::ETargetKind::Topic
             && target->GetStreamState() != TReplication::EStreamState::Removed)
         {
+            // The destination is gone: a later removal must only drop the consumer.
             target->SetDstState(TReplication::EDstState::Done);
-            db.Table<Schema::Targets>().Key(rid, tid).Update<Schema::Targets::DstState>(target->GetDstState());
+            target->SetDstPathId({});
+            db.Table<Schema::Targets>().Key(rid, tid).Update(
+                NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
+                NIceDb::TUpdate<Schema::Targets::DstPathOwnerId>(InvalidOwnerId),
+                NIceDb::TUpdate<Schema::Targets::DstPathLocalId>(InvalidLocalPathId));
         } else {
             Self->RemoveTarget(db, *Replication, tid);
         }

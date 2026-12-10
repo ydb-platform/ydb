@@ -37,6 +37,10 @@ message TEvPartitionScaleStatusChanged {
     optional string SplitBoundary = 4;
 };
 
+message TEvApplyReplicationConfig {
+    optional TPQTabletConfig TabletConfig = 1;
+};
+
 message TBroadcastPartitionError {
     message TMessageGroup {
         repeated TStatusResponse.TErrorMessage Errors = 1;
@@ -84,6 +88,7 @@ message TEvMLPReadRequest {
 // From PQTablet
 message TEvMLPReadResponse {
     repeated TMLPMessage Message = 1;
+    optional uint32 WaitDurationMs = 2; // How long the request waited in the consumer for messages to appear
 }
 
 // To PQTablet

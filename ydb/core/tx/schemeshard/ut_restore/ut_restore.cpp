@@ -9105,28 +9105,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         AssertCompactFulltextEraseMarkersReset(runtime);
     }
 
-    // The rejection of an index-build proposal must not leave its item in the stale Proposed
-    // substate forever: the import is cancelled, the materialized compact fulltext policy of the
-    // other index is restored and the failure is reported.
-    Y_UNIT_TEST(ImportCancelledWhenBuildProposalRejected) {
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableIndexMaterialization(true));
-        runtime.GetAppData().FeatureFlags.SetEnableCompactFulltextIndex(true);
-        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
-
-        // The fulltext index is materialized, while the second index falls back to an index build
-        // and is rejected by the builder: an index cannot repeat the table's primary key.
-        TCompactFulltextImportEnv import(/*withBuildIndex=*/true);
-
-        ui64 txId = 100;
-        const ui64 importId = ++txId;
-        TestImport(runtime, importId, "/MyRoot", import.Request());
-        env.TestWaitNotification(runtime, importId);
-
-        UNIT_ASSERT_STRING_CONTAINS(ImportIssues(runtime, importId, Ydb::StatusIds::CANCELLED),
-            "index keys shouldn't be table keys");
-        AssertCompactFulltextEraseMarkersReset(runtime);
-    }
+    // FIXME: Backport ImportCancelledWhenBuildProposalRejected test after backporting #55887
 
     // The reset alter may commit before its notification is processed. A restart in that window must
     // not lose the import: it has to reattach to the persisted transaction id and finish instead of
@@ -12753,6 +12732,8 @@ Y_UNIT_TEST_SUITE(TImportWithRebootsTests) {
                 runtime.SetLogPriority(NKikimrServices::IMPORT, NActors::NLog::PRI_TRACE);
                 runtime.GetAppData().FeatureFlags.SetEnableIndexMaterialization(true);
                 runtime.GetAppData().FeatureFlags.SetEnableCompactFulltextIndex(true);
+
+                RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
             }
 
             const ui64 importId = ++t.TxId;

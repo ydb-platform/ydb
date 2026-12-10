@@ -10,11 +10,6 @@
 
 #include <optional>
 
-namespace NKikimrChangeExchange {
-    class TCdcChecksumMetadata;
-    class TCdcChecksumResult;
-}   // namespace NKikimrChangeExchange
-
 namespace Ydb {
     enum StatusIds_StatusCode : int;
 }
@@ -28,7 +23,6 @@ struct TReplicaChecksumMetadata {
     std::optional<TPathId> TableId;
     TVector<TPathId> StreamPathIds;
 
-    static TReplicaChecksumMetadata FromProto(const NKikimrChangeExchange::TCdcChecksumMetadata& record);
     bool SameAlgorithm(const TReplicaChecksumMetadata& other) const;
     bool operator==(const TReplicaChecksumMetadata&) const = default;
 };
@@ -39,8 +33,13 @@ struct TReplicaChecksumSourceResult {
     NChecksum::TTableChecksum Checksum;
     NYql::TIssues Issues;
 
-    static TReplicaChecksumSourceResult FromProto(const NKikimrChangeExchange::TCdcChecksumResult& record);
     bool operator==(const TReplicaChecksumSourceResult& other) const;
+};
+
+struct TReplicaChecksumDestinationResult {
+    Ydb::StatusIds_StatusCode Status{};
+    NChecksum::TTableChecksum Checksum;
+    NYql::TIssues Issues;
 };
 
 enum class EReplicaCheckStatus {
@@ -70,7 +69,7 @@ public:
     void RegisterCheckpoint(TReplicaChecksumMetadata meta, TInstant now);
     void RegisterSrcResult(TReplicaChecksumSourceResult result, TInstant now);
     void RegisterDstSnapshotVersion(TRowVersion snapshot, TInstant now);
-    void RegisterDstResult(Ydb::StatusIds_StatusCode status, NChecksum::TTableChecksum checksum, NYql::TIssues issues, TInstant now);
+    void RegisterDstResult(TReplicaChecksumDestinationResult result, TInstant now);
     void Fail(Ydb::StatusIds_StatusCode status, TStringBuf reason, TInstant now);
     void MaybeExpire(TInstant now);
     std::optional<TRowVersion> ReleaseSnapshotIfReady();
@@ -128,12 +127,9 @@ public:
 
     TReplicaChecksumTableDiff ExtractChanges();
 
-    TString SerializeAttempt() const;
-    TString SerializeComparison() const;
-    static TReplicaChecksumTable RestoreAttempt(TRowVersion version, const TString& data);
-    static TReplicaChecksumTable RestoreComparison(TRowVersion version, const TString& data);
-
 private:
+    friend class TReplicaChecksumTableProtoConverter;
+
     void TryFinish(TInstant now);
     void Finish(TInstant now);
 

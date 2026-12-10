@@ -1,34 +1,12 @@
 #include "replica_checksum_table.h"
 
-#include <ydb/core/protos/change_exchange.pb.h>
-#include <ydb/core/tx/replication/controller/protos/checksum.pb.h>
-
-#include <ydb/library/yql/public/ydb_issue/ydb_issue_message.h>
 #include <ydb/public/api/protos/ydb_status_codes.pb.h>
-
-#include <util/generic/yexception.h>
 
 #include <algorithm>
 #include <utility>
 
 namespace NKikimr::NReplication::NController {
 namespace {
-
-void WriteMetadata(const TReplicaChecksumMetadata& meta, TRowVersion version, NKikimrChangeExchange::TCdcChecksumMetadata& record) {
-    record.SetSnapshotStep(version.Step);
-    record.SetSnapshotTxId(version.TxId);
-    record.SetAlgorithm(meta.Algorithm);
-    record.SetAlgorithmVersion(meta.AlgorithmVersion);
-    if (meta.TableSchemaVersion) {
-        record.SetTableSchemaVersion(*meta.TableSchemaVersion);
-    }
-    if (meta.TableId) {
-        meta.TableId->ToProto(record.MutableTableId());
-    }
-    for (const auto& stream : meta.StreamPathIds) {
-        stream.ToProto(record.AddStreamPathIds());
-    }
-}
 
 bool SameIssue(const NYql::TIssue& lhs, const NYql::TIssue& rhs) {
     return lhs == rhs && lhs.EndPosition == rhs.EndPosition && lhs.Severity == rhs.Severity &&
@@ -116,14 +94,13 @@ void TReplicaChecksumTable::RegisterDstSnapshotVersion(TRowVersion snapshot, TIn
     MaybeExpire(now);
 }
 
-void TReplicaChecksumTable::RegisterDstResult(
-    Ydb::StatusIds_StatusCode status, NChecksum::TTableChecksum checksum, NYql::TIssues issues, TInstant now) {
+void TReplicaChecksumTable::RegisterDstResult(TReplicaChecksumDestinationResult result, TInstant now) {
     if (GetStatus() != EReplicaCheckStatus::Scanning) {
         return;
     }
-    LocalStatus = status;
-    DstChecksum = std::move(checksum);
-    Issues = std::move(issues);
+    LocalStatus = result.Status;
+    DstChecksum = std::move(result.Checksum);
+    Issues = std::move(result.Issues);
     Changes.Updated = true;
     TryFinish(now);
 }
@@ -167,118 +144,6 @@ std::optional<TRowVersion> TReplicaChecksumTable::ReleaseSnapshotIfReady() {
 
 TReplicaChecksumTableDiff TReplicaChecksumTable::ExtractChanges() {
     return std::exchange(Changes, {});
-}
-
-TReplicaChecksumMetadata TReplicaChecksumMetadata::FromProto(const NKikimrChangeExchange::TCdcChecksumMetadata& record) {
-    TReplicaChecksumMetadata meta;
-    meta.Algorithm = record.GetAlgorithm();
-    meta.AlgorithmVersion = record.GetAlgorithmVersion();
-    if (record.HasTableSchemaVersion()) {
-        meta.TableSchemaVersion = record.GetTableSchemaVersion();
-    }
-    if (record.HasTableId()) {
-        meta.TableId = TPathId::FromProto(record.GetTableId());
-    }
-    for (const auto& stream : record.GetStreamPathIds()) {
-        meta.StreamPathIds.push_back(TPathId::FromProto(stream));
-    }
-    return meta;
-}
-
-TReplicaChecksumSourceResult TReplicaChecksumSourceResult::FromProto(const NKikimrChangeExchange::TCdcChecksumResult& record) {
-    TReplicaChecksumSourceResult result;
-    result.Meta = TReplicaChecksumMetadata::FromProto(record.GetMeta());
-    result.Status = record.GetStatus();
-    result.Checksum = { record.GetChecksum().GetRowCount(), record.GetChecksum().GetHash() };
-    NYql::IssuesFromMessage(record.GetIssues(), result.Issues);
-    return result;
-}
-
-TString TReplicaChecksumTable::SerializeAttempt() const {
-    NKikimrReplicationController::TCdcChecksumAttempt record;
-    if (Checkpoint) {
-        WriteMetadata(*Checkpoint, SrcVersion, *record.MutableCheckpoint()->MutableMeta());
-    }
-    if (SrcResult) {
-        auto& source = *record.MutableSourceResult();
-        WriteMetadata(SrcResult->Meta, SrcVersion, *source.MutableMeta());
-        source.SetStatus(SrcResult->Status);
-        NYql::IssuesToMessage(SrcResult->Issues, source.MutableIssues());
-        if (SrcResult->Status == Ydb::StatusIds::SUCCESS) {
-            source.MutableChecksum()->SetRowCount(SrcResult->Checksum.RowCount);
-            source.MutableChecksum()->SetHash(SrcResult->Checksum.Hash);
-        }
-    }
-    if (DstSnapshot) {
-        DstSnapshot->ToProto(record.MutableDestinationSnapshot());
-    }
-    if (DstChecksum) {
-        record.MutableDestinationChecksum()->SetRowCount(DstChecksum->RowCount);
-        record.MutableDestinationChecksum()->SetHash(DstChecksum->Hash);
-    }
-    record.SetLocalStatus(LocalStatus);
-    NYql::IssuesToMessage(Issues, record.MutableIssues());
-    record.SetDeadlineUs(Deadline.MicroSeconds());
-    if (FinishedAt) {
-        record.SetFinishedAtUs(FinishedAt->MicroSeconds());
-    }
-    record.SetDestinationSnapshotReleased(SnapshotReleased);
-    return record.SerializeAsString();
-}
-
-TReplicaChecksumTable TReplicaChecksumTable::RestoreAttempt(TRowVersion version, const TString& data) {
-    NKikimrReplicationController::TCdcChecksumAttempt record;
-    Y_ENSURE(record.ParseFromString(data));
-    TReplicaChecksumTable check(version, TInstant::MicroSeconds(record.GetDeadlineUs()));
-    if (record.HasCheckpoint()) {
-        check.Checkpoint = TReplicaChecksumMetadata::FromProto(record.GetCheckpoint().GetMeta());
-    }
-    if (record.HasSourceResult()) {
-        check.SrcResult = TReplicaChecksumSourceResult::FromProto(record.GetSourceResult());
-    }
-    if (record.HasDestinationSnapshot()) {
-        check.DstSnapshot = TRowVersion::FromProto(record.GetDestinationSnapshot());
-    }
-    if (record.HasDestinationChecksum()) {
-        const auto& checksum = record.GetDestinationChecksum();
-        check.DstChecksum = NChecksum::TTableChecksum{ checksum.GetRowCount(), checksum.GetHash() };
-    }
-    check.LocalStatus = record.GetLocalStatus();
-    NYql::IssuesFromMessage(record.GetIssues(), check.Issues);
-    if (record.HasFinishedAtUs()) {
-        check.FinishedAt = TInstant::MicroSeconds(record.GetFinishedAtUs());
-    }
-    check.SnapshotReleased = record.GetDestinationSnapshotReleased();
-    return check;
-}
-
-TString TReplicaChecksumTable::SerializeComparison() const {
-    NKikimrReplicationController::TChecksumComparison record;
-    record.SetSourceRowCount(GetSrcChecksum().RowCount);
-    record.SetSourceHash(GetSrcChecksum().Hash);
-    record.SetDestinationRowCount(GetDstChecksum().RowCount);
-    record.SetDestinationHash(GetDstChecksum().Hash);
-    record.SetDestinationStep(DstSnapshot.value().Step);
-    record.SetDestinationTxId(DstSnapshot.value().TxId);
-    record.SetFinishedAtUs(FinishedAt.value().MicroSeconds());
-    record.SetAlgorithm(GetAlgorithm());
-    return record.SerializeAsString();
-}
-
-TReplicaChecksumTable TReplicaChecksumTable::RestoreComparison(TRowVersion version, const TString& data) {
-    NKikimrReplicationController::TChecksumComparison record;
-    Y_ENSURE(record.ParseFromString(data));
-    TReplicaChecksumTable check(version, TInstant::Zero());
-    check.Checkpoint.emplace().Algorithm = record.GetAlgorithm();
-    auto& source = check.SrcResult.emplace();
-    source.Status = Ydb::StatusIds::SUCCESS;
-    source.Checksum = { record.GetSourceRowCount(), record.GetSourceHash() };
-    check.DstChecksum = NChecksum::TTableChecksum{ record.GetDestinationRowCount(), record.GetDestinationHash() };
-    check.DstSnapshot = TRowVersion(record.GetDestinationStep(), record.GetDestinationTxId());
-    check.LocalStatus = Ydb::StatusIds::SUCCESS;
-    check.FinishedAt = TInstant::MicroSeconds(record.GetFinishedAtUs());
-    check.SnapshotReleased = true;
-    return check;
 }
 
 }   // namespace NKikimr::NReplication::NController

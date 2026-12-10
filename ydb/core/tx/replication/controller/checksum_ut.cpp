@@ -16,7 +16,7 @@
 #include <ydb/core/tx/replication/checksum/checksum.h>
 #include <ydb/core/tx/replication/controller/private_events.h>
 #include <ydb/core/tx/replication/controller/protos/checksum.pb.h>
-#include <ydb/core/tx/replication/controller/replica_checksum_table.h>
+#include <ydb/core/tx/replication/controller/replica_checksum_table_proto.h>
 #include <ydb/core/tx/replication/service/json_change_record.h>
 #include <ydb/core/tx/replication/ut_helpers/test_replication.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
@@ -1394,19 +1394,20 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         if (SourceFirst) {
             check.RegisterSrcResult(source, now);
         } else {
-            check.RegisterDstResult(Ydb::StatusIds::SUCCESS, digest, {}, now);
+            check.RegisterDstResult({ Ydb::StatusIds::SUCCESS, digest, {} }, now);
             UNIT_ASSERT(check.ReleaseSnapshotIfReady() == snapshot);
         }
         const auto pending = check.ExtractChanges();
         UNIT_ASSERT(pending.Updated && !pending.Finished);
 
-        check = TReplicaChecksumTable::RestoreAttempt(version, check.SerializeAttempt());
+        const auto checkState = TReplicaChecksumTableProtoConverter::SerializeCheck(check);
+        check = TReplicaChecksumTableProtoConverter::RestoreCheck(version, checkState);
         check.RegisterCheckpoint(meta, now);
         check.RegisterDstSnapshotVersion(snapshot, now);
         if (SourceFirst) {
             check.RegisterSrcResult(source, now);
             UNIT_ASSERT(!check.ExtractChanges().Updated);
-            check.RegisterDstResult(Ydb::StatusIds::SUCCESS, digest, {}, now);
+            check.RegisterDstResult({ Ydb::StatusIds::SUCCESS, digest, {} }, now);
         } else {
             UNIT_ASSERT(!check.ReleaseSnapshotIfReady());
             UNIT_ASSERT(!check.ExtractChanges().Updated);
@@ -1423,7 +1424,8 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
             const auto released = check.ExtractChanges();
             UNIT_ASSERT(released.Updated && !released.Finished);
         }
-        const auto history = TReplicaChecksumTable::RestoreComparison(version, check.SerializeComparison());
+        const auto comparison = TReplicaChecksumTableProtoConverter::SerializeComparison(check);
+        const auto history = TReplicaChecksumTableProtoConverter::RestoreComparison(version, comparison);
         UNIT_ASSERT(history.GetVerdict() == EChecksumVerdict::Match);
         UNIT_ASSERT(history.GetDstSnapshotVersion() == snapshot);
         UNIT_ASSERT(history.GetDstChecksum() == digest);
@@ -1632,7 +1634,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         };
 
         struct TStoredCheckpoint {
-            NKikimrReplicationController::TCdcChecksumAttempt Attempt;
+            NKikimrReplicationController::TReplicaChecksumTable ReplicaChecksumTable;
             bool HasResult = false;
         };
 
@@ -1640,13 +1642,13 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
             const auto reply = ReadControllerQuery(runtime, info.ControllerId, Sprintf(R"((
                 (let range '('('ReplicationId (Uint64 '%lu) (Uint64 '%lu)) '('TargetId (Uint64 '%lu) (Uint64 '%lu))
                     '('SourceStep (Null) (Void)) '('SourceTxId (Null) (Void))))
-                (return (AsList (SetResult 'Rows (SelectRange 'ChecksumResults range '('Attempt 'Result) '())))))
+                (return (AsList (SetResult 'Rows (SelectRange 'ChecksumResults range '('ReplicaChecksumTable 'Result) '())))))
             )", worker.ReplicationId(), worker.ReplicationId(), worker.TargetId(), worker.TargetId()));
             TVector<TStoredCheckpoint> checkpoints;
             for (const auto& row : reply.GetValue().GetStruct(0).GetOptional().GetStruct(0).GetList()) {
                 auto& checkpoint = checkpoints.emplace_back();
                 if (row.GetStruct(0).HasOptional()) {
-                    UNIT_ASSERT(checkpoint.Attempt.ParseFromString(row.GetStruct(0).GetOptional().GetBytes()));
+                    UNIT_ASSERT(checkpoint.ReplicaChecksumTable.ParseFromString(row.GetStruct(0).GetOptional().GetBytes()));
                 }
                 checkpoint.HasResult = row.GetStruct(1).HasOptional();
             }
@@ -1674,7 +1676,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         UNIT_ASSERT(WaitFor([&] {
             const auto rows = readCheckpoints();
             return rows.size() == count && AllOf(rows, [](const auto& row) {
-                return !row.HasResult && row.Attempt.GetLocalStatus() == Ydb::StatusIds::SUCCESS && row.Attempt.GetDestinationSnapshotReleased();
+                return !row.HasResult && row.ReplicaChecksumTable.GetLocalStatus() == Ydb::StatusIds::SUCCESS && row.ReplicaChecksumTable.GetDestinationSnapshotReleased();
             });
         }));
         const auto local = readCheckpoints();
@@ -1695,11 +1697,11 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
                 const auto& source = results.at(id - 1).GetChecksumResult().GetChecksum();
                 UNIT_ASSERT_VALUES_EQUAL(result.source().row_count(), source.GetRowCount());
                 UNIT_ASSERT_VALUES_EQUAL(result.source().hash(), source.GetHash());
-                const auto& destination = local.at(id - 1).Attempt.GetDestinationChecksum();
+                const auto& destination = local.at(id - 1).ReplicaChecksumTable.GetDestinationChecksum();
                 UNIT_ASSERT_VALUES_EQUAL(result.destination().row_count(), destination.GetRowCount());
                 UNIT_ASSERT_VALUES_EQUAL(result.destination().hash(), destination.GetHash());
                 UNIT_ASSERT(result.has_finished_at());
-                const auto& snapshot = local.at(id - 1).Attempt.GetDestinationSnapshot();
+                const auto& snapshot = local.at(id - 1).ReplicaChecksumTable.GetDestinationSnapshot();
                 UNIT_ASSERT(result.has_destination_snapshot());
                 UNIT_ASSERT_VALUES_EQUAL(result.destination_snapshot().plan_step(), snapshot.GetStep());
                 UNIT_ASSERT_VALUES_EQUAL(result.destination_snapshot().tx_id(), snapshot.GetTxId());
@@ -1743,9 +1745,9 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         UNIT_ASSERT(WaitFor([&] {
             const auto remaining = readCheckpoints();
             return remaining.size() == static_cast<size_t>(trimmed.last_results_size()) + 1 &&
-                   remaining.back().Attempt.GetCheckpoint().GetMeta().GetSnapshotTxId() == count + 1 && !remaining.back().HasResult &&
+                   remaining.back().ReplicaChecksumTable.GetCheckpoint().GetMeta().GetSnapshotTxId() == count + 1 && !remaining.back().HasResult &&
                    AllOf(remaining.begin(), remaining.end() - 1, [](const auto& row) {
-                       return !row.Attempt.HasCheckpoint() && row.HasResult;
+                       return !row.ReplicaChecksumTable.HasCheckpoint() && row.HasResult;
                    });
         }));
         RestartController(env, info.ControllerId);
@@ -1762,8 +1764,8 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         env.SendAsync(info.ControllerId, new TEvents::TEvWakeup());
         UNIT_ASSERT(WaitFor([&] {
             const auto remaining = readCheckpoints();
-            return remaining.size() == static_cast<size_t>(trimmed.last_results_size()) + 1 && !remaining.back().Attempt.HasCheckpoint() &&
-                   remaining.back().Attempt.GetSourceResult().GetMeta().GetSnapshotTxId() == count + 2;
+            return remaining.size() == static_cast<size_t>(trimmed.last_results_size()) + 1 && !remaining.back().ReplicaChecksumTable.HasCheckpoint() &&
+                   remaining.back().ReplicaChecksumTable.GetSourceResult().GetMeta().GetSnapshotTxId() == count + 2;
         }));
     }
 

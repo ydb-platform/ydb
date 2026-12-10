@@ -48,6 +48,7 @@ SRCS(
     partition_split_merge_transitions.cpp
     private_events.cpp
     replica_checksum_table.cpp
+    replica_checksum_table_proto.cpp
     replication.cpp
     schema_sync.cpp
     schema_sync_reporter.cpp

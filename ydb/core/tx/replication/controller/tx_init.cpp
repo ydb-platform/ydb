@@ -460,8 +460,8 @@ class TController::TTxInit: public TTxBase {
             const auto key = std::make_pair(rows.GetValue<T::ReplicationId>(), rows.GetValue<T::TargetId>());
             const TRowVersion version(rows.GetValue<T::SourceStep>(), rows.GetValue<T::SourceTxId>());
             auto& checksums = Self->ChecksumStates[key];
-            if (rows.HaveValue<T::Attempt>()) {
-                checksums.RestoreAttempt(version, rows.GetValue<T::Attempt>());
+            if (rows.HaveValue<T::ReplicaChecksumTable>()) {
+                checksums.RestoreCheck(version, rows.GetValue<T::ReplicaChecksumTable>());
             }
             if (rows.HaveValue<T::Result>()) {
                 checksums.RestoreResult(version, rows.GetValue<T::Result>());

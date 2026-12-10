@@ -420,12 +420,12 @@ private:
 
     struct TTargetChecksums {
         TMap<TRowVersion, TReplicaChecksumTable> Checks;
-        // An attempt and its retained comparison have independent storage lifetimes.
-        TSet<TRowVersion> Attempts;
+        // Check state and retained comparisons have independent storage lifetimes.
+        TSet<TRowVersion> CheckStateVersions;
         TSet<TRowVersion> Results;
 
-        TReplicaChecksumTable* FindOrCreateAttempt(TRowVersion version, TInstant now, bool create);
-        void RestoreAttempt(TRowVersion version, const TString& data);
+        TReplicaChecksumTable* FindOrCreateCheck(TRowVersion version, TInstant now, bool create);
+        void RestoreCheck(TRowVersion version, const TString& data);
         void RestoreResult(TRowVersion version, const TString& data);
         void Remove(const std::pair<ui64, ui64>& key, NIceDb::TNiceDb& db) const;
         void PruneResults(const std::pair<ui64, ui64>& key, NIceDb::TNiceDb& db);

@@ -364,11 +364,11 @@ public:
             item.SetSrcPath(target->GetSrcPath());
             item.SetDstPath(target->GetDstPath());
             if (auto it = Self->ChecksumStates.find(std::make_pair(replication->GetId(), target->GetId()));
-                it != Self->ChecksumStates.end() && !it->second.Attempts.empty())
+                it != Self->ChecksumStates.end() && !it->second.CheckStateVersions.empty())
             {
                 auto& status = *item.MutableChecksumStatus();
                 const auto& checks = it->second;
-                const auto& latest = checks.Checks.at(*checks.Attempts.rbegin());
+                const auto& latest = checks.Checks.at(*checks.CheckStateVersions.rbegin());
                 if (latest.GetFinishedAt()) {
                     status.set_status(latest.GetStatusCode());
                     *status.mutable_finished_at() = NProtoInterop::CastToProto(*latest.GetFinishedAt());

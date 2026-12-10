@@ -250,10 +250,10 @@ struct TControllerSchema: NIceDb::Schema {
         struct SourceTxId: Column<4, NScheme::NTypeIds::Uint64> {};
         // The attempt and the retained result expire independently.
         struct Result: Column<5, NScheme::NTypeIds::String> {};
-        struct Attempt: Column<6, NScheme::NTypeIds::String> {};
+        struct ReplicaChecksumTable: Column<6, NScheme::NTypeIds::String> {};
 
         using TKey = TableKey<ReplicationId, TargetId, SourceStep, SourceTxId>;
-        using TColumns = TableColumns<ReplicationId, TargetId, SourceStep, SourceTxId, Result, Attempt>;
+        using TColumns = TableColumns<ReplicationId, TargetId, SourceStep, SourceTxId, Result, ReplicaChecksumTable>;
     };
 
     using TTables = SchemaTables<

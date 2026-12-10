@@ -21,7 +21,7 @@ message TChecksumComparison {
 
 // Durable destination join state. A stored snapshot must never be replaced after
 // releasing workers, including after controller recovery.
-message TCdcChecksumAttempt {
+message TReplicaChecksumTable {
     message TTableChecksum {
         optional uint64 RowCount = 1;
         optional string Hash = 2;

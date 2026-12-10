@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <numeric>
 #include <set>
+#include <tuple>
 
 namespace NKikimr::NKqp {
 
@@ -348,6 +349,69 @@ void TMaxTasksGraph::ResolveMapInputs(TKqpTasksGraph& graph) {
         return true;
     };
 
+    const auto tryPartitionMap = [&](TStageIdx stage, TStageIdx scan, TStageIdx anchor, const TConnection& edge) {
+        if (!scans[scan] || !scans[anchor] || Drafts[scan].Type != FIXED || Drafts[anchor].Type != FIXED ||
+            Drafts[scan].Tasks.empty() || Drafts[anchor].Tasks.empty() ||
+            outputUses[scan].size() != 1 || outputUses[scan].begin()->second != 1 ||
+            transformGroups[transformRoots[scan]].size() != 1) {
+            return false;
+        }
+        const auto& from = *scans[scan];
+        const auto& to = *scans[anchor];
+        const auto& map = edge.GetMap();
+        if (from.Buckets.size() != to.Buckets.size() || from.KeyTypes != to.KeyTypes ||
+            static_cast<size_t>(map.RepartitionKeyColumnsSize()) != from.KeyTypes.size() ||
+            !std::ranges::equal(map.GetRepartitionKeyColumnTypes(), from.KeyTypes)) {
+            return false;
+        }
+
+        // Split each existing scan task only when its shards go to different join tasks.
+        // Each resulting read stays on its original shard node and sends a single stream.
+        const auto& shards = Drafts[scan].Info->Meta.ColumnTableInfoPtr->Description.GetSharding().GetColumnShards();
+        using TTaskPair = std::tuple<size_t, TNodeId, size_t>;
+        TMap<TNodeId, TMap<TTaskPair, size_t>> slots;
+        THashMap<ui64, size_t> shardSlots;
+        THashMap<ui64, size_t> channelsByTargetNode;
+        for (size_t bucket = 0; bucket < from.Buckets.size(); ++bucket) {
+            if (from.Buckets[bucket].has_value() != to.Buckets[bucket].has_value()) {
+                return false;
+            }
+            if (!from.Buckets[bucket]) {
+                continue;
+            }
+            const auto [node, slot] = *from.Buckets[bucket];
+            const auto [targetNode, targetSlot] = *to.Buckets[bucket];
+            auto& nodeSlots = slots[node];
+            const auto [it, inserted] = nodeSlots.emplace(TTaskPair{slot, targetNode, targetSlot}, nodeSlots.size());
+            shardSlots.emplace(shards.Get(bucket), it->second);
+            if (inserted) {
+                ++channelsByTargetNode[targetNode];
+            }
+        }
+        size_t count = 0;
+        for (const auto& [node, channels] : channelsByTargetNode) {
+            count += channels;
+        }
+        const auto limit = Drafts[scan].Info->Meta.Tx.Body->GetMaxTasksPerStage();
+        if (limit && count > limit) {
+            return false;
+        }
+
+        THashMap<TNodeId, size_t> currentSlots;
+        for (const auto& pin : pins[scan]) {
+            ++currentSlots[*pin];
+        }
+        for (const auto& [node, nodeSlots] : slots) {
+            for (size_t i = currentSlots.at(node); i < nodeSlots.size(); ++i) {
+                auto& task = graph.AddTask(*Drafts[scan].Info, TTask::UNKNOWN);
+                Drafts[scan].Tasks.emplace_back(task.Id, node);
+            }
+        }
+        Drafts[scan].Info->Meta.ScanTaskSlotsByShard = std::move(shardSlots);
+        Drafts[stage].Info->Meta.PartitionMappedInputs.emplace(edge.GetInputIndex(), std::move(channelsByTargetNode));
+        return true;
+    };
+
     struct TTarget {
         size_t Count = 0;
         std::optional<TStageIdx> Anchor;
@@ -364,7 +428,9 @@ void TMaxTasksGraph::ResolveMapInputs(TKqpTasksGraph& graph) {
         });
     };
     const auto mapInput = [&](TStageIdx stage, const TConnection& edge) {
-        return edge.HasMap() && !Drafts[stage].Info->Meta.RepartitionedInputs.contains(edge.GetInputIndex());
+        const auto& meta = Drafts[stage].Info->Meta;
+        return edge.HasMap() && !meta.RepartitionedInputs.contains(edge.GetInputIndex()) &&
+            !meta.PartitionMappedInputs.contains(edge.GetInputIndex());
     };
     const auto compatibleTargets = [&](const TTarget& left, const TTarget& right) {
         if (left.Count != right.Count || left.Hash != right.Hash) {
@@ -501,7 +567,9 @@ void TMaxTasksGraph::ResolveMapInputs(TKqpTasksGraph& graph) {
     std::ranges::stable_sort(scanMaps, std::ranges::greater{}, [&](const auto& map) {
         return Drafts[map.Source].Tasks.size();
     });
-    for (const auto& [stage, source, anchor, edge] : scanMaps) {
+    std::vector<TScanMap> unmatchedScanMaps;
+    for (const auto& scanMap : scanMaps) {
+        const auto& [stage, source, anchor, edge] = scanMap;
         if (scans[anchor]) {
             const auto anchorCount = Drafts[anchor].Tasks.size();
             const auto sourceCount = Drafts[source].Tasks.size();
@@ -512,6 +580,13 @@ void TMaxTasksGraph::ResolveMapInputs(TKqpTasksGraph& graph) {
             } else if (scans[source] && canGrowMapChain(anchor, source) && tryAlignScan(anchor, source)) {
                 continue;
             }
+        }
+        unmatchedScanMaps.push_back(scanMap);
+    }
+    // Local alignment can grow the anchor. Build cross-node routes against its final layout.
+    for (const auto& [stage, source, anchor, edge] : unmatchedScanMaps) {
+        if (scans[anchor] && canResize(stage, Drafts[anchor].Tasks.size()) && tryPartitionMap(stage, source, anchor, *edge)) {
+            continue;
         }
         auto fallback = *edge;
         auto& shuffle = *fallback.MutableHashShuffle();
@@ -616,7 +691,9 @@ void TMaxTasksGraph::ResolveMapInputs(TKqpTasksGraph& graph) {
                         !canResize(source, target.Count) || placementConflicts(source, target);
                     if (incompatible) {
                         Y_ENSURE(edge.HasMap(), "Cannot repartition stream lookup input of stage " << Drafts[current].Info->Id.StageId);
-                        setShuffle(current, edge, target);
+                        if (!target.Anchor || targets[source] || !tryPartitionMap(current, source, *target.Anchor, edge)) {
+                            setShuffle(current, edge, target);
+                        }
                     } else if (!targets[source]) {
                         pending.push_back(source);
                     }
@@ -1312,6 +1389,13 @@ size_t TMaxTasksGraph::CountChannelsOnNode(const std::vector<TColumnsPerNode>& c
             auto inputStage = stage.Inputs.begin();
             for (const auto& input : physical.GetInputs()) {
                 const auto inputGroup = Stages[*inputStage++].Group;
+                if (const auto* targets = stage.Info->Meta.PartitionMappedInputs.FindPtr(input.GetInputIndex())) {
+                    totalChannels += columns[inputGroup][nodeIdx];
+                    if (const auto* count = targets->FindPtr(NodeIdByIdx[nodeIdx])) {
+                        totalChannels += *count;
+                    }
+                    continue;
+                }
                 const bool shuffle = input.HasHashShuffle() || stage.Info->Meta.RepartitionedInputs.contains(input.GetInputIndex()) ||
                     (input.HasDqSourceStreamLookup() &&
                      input.GetDqSourceStreamLookup().GetShuffleMode() != NKqpProto::TKqpPhyCnDqSourceStreamLookup_EShuffleMode_MAP);

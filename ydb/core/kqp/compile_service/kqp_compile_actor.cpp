@@ -360,10 +360,6 @@ private:
     void StartCompilationWithSettings(IKqpHost::TPrepareSettings& prepareSettings) {
         NCpuTime::TCpuTimer timer(CompileCpuTime);
 
-        if (EnableNewRBO && OptimizerInput.PreCboGraph) {
-            StartedWithInputGraph = true;
-        }
-
         switch (QueryId.Settings().QueryType) {
             case NKikimrKqp::QUERY_TYPE_SQL_DML:
                 AsyncCompileResult = KqpHost->PrepareDataQuery(QueryRef, prepareSettings);
@@ -551,12 +547,7 @@ private:
         responseEv->PreCboSnapshot = std::move(preCboSnapshot);
 
         responseEv->CacheOutput = std::move(cacheOutput);
-        const auto status = KqpCompileResult->Status;
-        const bool compileError = status != Ydb::StatusIds::SUCCESS && !IsCompileInterrupted(status);
-        // A legacy retry means the attempt with the graph already failed.
-        if (StartedWithInputGraph && (compileError || FallbackToYqlOptimizerIssue)) {
-            responseEv->CacheOutput.ShouldInvalidateInputGraph = true;
-        }
+        responseEv->CacheOutput.ShouldInvalidateInputGraph |= InputGraphRejectedOnFailure;
         responseEv->ReplayMessage = std::move(ReplayMessage);
         ReplayMessage = std::nullopt;
         ReplayMessageUserView = std::nullopt;
@@ -635,6 +626,11 @@ private:
         auto kqpResult = std::move(AsyncCompileResult->GetResult());
         auto status = GetYdbStatus(kqpResult);
         auto meta = CollectMeta();
+
+        if (EnableNewRBO && status != Ydb::StatusIds::SUCCESS) {
+            // A legacy retry replaces the host. Keep RBO's rejection decision from this attempt.
+            InputGraphRejectedOnFailure = KqpHost->TakeOptimizerCacheOutput().ShouldInvalidateInputGraph;
+        }
 
         if (kqpResult.NeedToSplit) {
             KqpCompileResult = TKqpCompileResult::Make(
@@ -781,7 +777,7 @@ private:
 
     bool IsSuitableToFallbackToYqlOptimizer(Ydb::StatusIds::StatusCode status) {
         return EnableNewRBO && EnableFallbackToYqlOptimizer && status != Ydb::StatusIds::SUCCESS
-            && !(StartedWithInputGraph && IsCompileInterrupted(status));
+            && !(OptimizerInput.PreCboGraph && IsCompileInterrupted(status));
     }
 
     bool IsSuitableToReportSuccessOnNewRBO(Ydb::StatusIds::StatusCode status) {
@@ -833,7 +829,7 @@ private:
 
     ECompileActorAction CompileAction;
     bool EnableNewRBO;
-    bool StartedWithInputGraph = false;
+    bool InputGraphRejectedOnFailure = false;
     TMaybe<NYql::TIssue> FallbackToYqlOptimizerIssue;
     bool EnableFallbackToYqlOptimizer;
     bool UsePessimisticLocks;

@@ -260,7 +260,10 @@ public:
                 }
             }
             if (producerId.starts_with("terminal") && ReleaseAcks.GetFuture().Wait(Timeout)) {
-                return {grpc::StatusCode::FAILED_PRECONDITION, "The stream fails instead of acknowledging"};
+                response.Clear();
+                response.set_status(Ydb::StatusIds::BAD_REQUEST); // the default retry policy does not retry it
+                stream->Write(response);
+                return grpc::Status::OK;
             }
             if (producerId.starts_with("admission") && !ReleaseAcks.GetFuture().Wait(Timeout)) {
                 return {grpc::StatusCode::DEADLINE_EXCEEDED, "The test did not release the ACKs"};
@@ -1456,14 +1459,14 @@ Y_UNIT_TEST_SUITE(WriterMetrics) {
         auto registry = std::make_shared<TBufferRegistry>();
         TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
         TTopicClient client(driver);
-        auto settings = BufferProducerSettings("terminal", "terminal", 1000);
-        settings.RetryPolicy(IRetryPolicy::GetNoRetryPolicy());
-        auto producer = client.CreateProducer(settings);
+        // The default retry policy: the child's first DescribePartition is unimplemented by this server, and only a
+        // retry falls back to an indirect write.
+        auto producer = client.CreateProducer(BufferProducerSettings("terminal", "terminal", 1000));
 
         UNIT_ASSERT(producer->Write(TWriteMessage("key", "abc")).IsQueued());
         const auto labels = WriterLabels(Topic, "terminal");
         UNIT_ASSERT(registry->WaitBuffer(labels, 3, 500));
-        server.Service.ReleaseAcks.SetValue(); // the child stream fails: the producer closes itself
+        server.Service.ReleaseAcks.SetValue(); // the child stream ends with BAD_REQUEST: the producer closes itself
         UNIT_ASSERT(registry->WaitBuffer(labels, 0, std::nullopt)); // the producer object is still alive
     }
 }

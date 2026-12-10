@@ -116,6 +116,29 @@ Y_UNIT_TEST_SUITE(Replication) {
         UNIT_ASSERT(!replication->GetConfig().GetInitialScan());
     }
 
+    Y_UNIT_TEST(SchemaSyncModeIsImmutable) {
+        NKikimrReplication::TReplicationConfig config;
+        config.MutableSchemaSync()->SetEnabled(true);
+        auto replication = MakeIntrusive<TReplication>(ui64(1), TPathId(1, 2), config, "/Root/db");
+        UNIT_ASSERT(IsSchemaSync(replication->GetConfig()));
+
+        config.ClearSchemaSync();
+        replication->SetConfig(std::move(config));
+        UNIT_ASSERT(IsSchemaSync(replication->GetConfig()));
+
+        NKikimrReplication::TReplicationConfig plain;
+        auto other = MakeIntrusive<TReplication>(ui64(2), TPathId(1, 3), plain, "/Root/db");
+        plain.MutableSchemaSync()->SetEnabled(true);
+        other->SetConfig(std::move(plain));
+        UNIT_ASSERT(!IsSchemaSync(other->GetConfig()));
+    }
+
+    Y_UNIT_TEST(SchemaSyncDefaults) {
+        const NKikimrReplication::TReplicationDefaults defaults;
+        UNIT_ASSERT_VALUES_EQUAL(defaults.GetSchemaSyncPollIntervalSeconds(), 60);
+        UNIT_ASSERT_VALUES_EQUAL(defaults.GetSchemaSyncWalkIntervalSeconds(), 600);
+    }
+
     Y_UNIT_TEST(InitialStateFollowsInitialScanAndSwitchover) {
         // A replication that takes over its destination tables must start working, not wait paused
         // for an import that will never come: the tables already hold the data. Getting this wrong
@@ -274,6 +297,32 @@ Y_UNIT_TEST_SUITE(Replication) {
         UNIT_ASSERT(replication->GetLag());
         UNIT_ASSERT_VALUES_EQUAL(*replication->GetLag(), TDuration::Seconds(1));
         replication->RemoveTarget(base);
+        UNIT_ASSERT(!replication->GetLag());
+    }
+
+    Y_UNIT_TEST(LateTargetDoesNotHideLag) {
+        NKikimrReplication::TReplicationConfig config;
+        auto replication = MakeIntrusive<TReplication>(ui64(1), TPathId(1, 2), config, "/Root/db");
+        const auto first = replication->AddTarget(TReplication::ETargetKind::Table,
+            std::make_shared<TTargetTable::TTableConfig>("/src/a", "/dst/a"));
+        auto* target = replication->FindTarget(first);
+        target->AddWorker(1);
+        target->UpdateLag(1, TDuration::Seconds(3));
+        UNIT_ASSERT_VALUES_EQUAL(replication->GetLag().value_or(TDuration::Max()), TDuration::Seconds(3));
+
+        const auto late = replication->AddTarget(TReplication::ETargetKind::Table,
+            std::make_shared<TTargetTable::TTableConfig>("/src/b", "/dst/b"));
+        replication->MarkLateTarget(late);
+        UNIT_ASSERT_VALUES_EQUAL(replication->GetLag().value_or(TDuration::Max()), TDuration::Seconds(3));
+
+        replication->FindTarget(late)->AddWorker(1);
+        UNIT_ASSERT_VALUES_EQUAL(replication->GetLag().value_or(TDuration::Max()), TDuration::Seconds(3));
+
+        replication->FindTarget(late)->UpdateLag(1, TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(replication->GetLag().value_or(TDuration::Max()), TDuration::Seconds(5));
+
+        // Once reported, a silent worker makes the lag unknown again, as for any target.
+        replication->FindTarget(late)->InvalidateLag(1);
         UNIT_ASSERT(!replication->GetLag());
     }
 

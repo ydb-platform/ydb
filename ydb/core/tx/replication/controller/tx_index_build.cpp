@@ -271,8 +271,11 @@ class TController::TTxIndexBuild: public TTxBase {
             }
 
             const bool unfinished = build.GetPhase() == TBuild::FILLING || build.GetPhase() == TBuild::JOINING;
+            const bool failedReady = build.GetPhase() == TBuild::MAKING_READY
+                && target->GetDstState() == TReplication::EDstState::Error
+                && !Self->IndexReadyActors.contains(key);
             const bool finishing = replication->GetDesiredState() == TReplication::EState::Done;
-            if (unfinished && finishing && !Self->HasActiveSchemaBarrier(key.first)) {
+            if ((unfinished || failedReady) && finishing && !Self->HasActiveSchemaBarrier(key.first)) {
                 // Stop every writer before dropping its table. Persist this
                 // phase and its paused destination before starting cancellation.
                 build.SetPhase(TBuild::CANCELLING);

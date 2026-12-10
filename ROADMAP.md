@@ -75,8 +75,8 @@ We use the following symbols as abbreviations:
     * 🚧 Join filters, including non-equality conditions
     * 🚧 Non-equi joins without equality keys and `CROSS JOIN`
     * 🚧 Support for decorrelated subqueries, including NULL-safe join keys
-    * 🚧 Mark joins for efficient `IN` / `NOT IN` subqueries
-    * 🚧 Support for the `ANY` join modifier
+    * 🚧 ㉗ Mark joins for efficient `IN` / `NOT IN` subqueries
+    * 🚧 ㉗ Support for the `ANY` join modifier
 1. 🚧 ㉖ **Scalable window function execution**
     * 🚧 Disk spilling for window partitioning and sorting when data exceeds available RAM
     * 🚧 Optimize full-partition window aggregates using aggregation and joins

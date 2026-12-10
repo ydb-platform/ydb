@@ -545,4 +545,7 @@ message TFeatureFlags {
     // Disabling the flag stops new overrides. Existing overrides stay in effect and can be reset.
     optional bool EnablePerPoolHugeBlobSize = 423 [default = false];
     optional bool EnableResourcePoolsForBulkUpsert = 424 [default = false];
+    // Reject local user/group creation and group rename to SIDs referenced by allowed SID lists
+    // or by ACL/owner fields in the current SchemeShard. Does not check other SchemeShards.
+    optional bool EnableStrictSidCollisionCheck = 425 [default = false];
 }

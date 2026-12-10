@@ -307,11 +307,9 @@ public:
 
 class TConcreteScanCounters: public TScanCounters {
 public:
-    void AddStepExecution(EMetastepKind kind, const TStep& description, TDuration activeTime, std::optional<ui64> inputRows = {},
-        std::optional<ui64> outputRows = {}, std::optional<ui64> inputBytes = {}, std::optional<ui64> outputBytes = {}) const;
+    void AddStepExecution(EMetastepKind kind, const TStep& description, TDuration activeTime) const;
     void AddStepWait(EMetastepKind kind, TStringBuf name, TDuration waitTime) const;
-    void AddStepReadBytes(EMetastepKind kind, TStringBuf name, ui64 readBytes) const;
-    void AddStepRequestedBytes(EMetastepKind kind, TStringBuf name, ui64 requestedBytes) const;
+    void AddStepDetails(EMetastepKind kind, const TStep& description) const;
 
     bool HasStepStats() const {
         return FetchingStepCounters.has_value();

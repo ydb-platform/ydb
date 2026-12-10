@@ -89,10 +89,6 @@ public:
 };
 
 class TPrepareResultStep: public IFetchingStep {
-    void BuildStatisticsDetails(NColumnShard::TStep& step, const NCommon::TSpecialReadContext*) const override {
-        step.MutablePrepareResult()->AddStartResultBuildingInplace(StartResultBuildingInplace);
-    }
-
 private:
     using TBase = IFetchingStep;
     const bool StartResultBuildingInplace;
@@ -118,14 +114,6 @@ public:
 };
 
 class TBuildResultStep: public IFetchingStep {
-    void BuildStatisticsDetails(NColumnShard::TStep& step, const NCommon::TSpecialReadContext*) const override {
-        auto* bounds = step.MutableBuildResult()->MutablePageBounds();
-        bounds->SetMinStartIndex(StartIndex);
-        bounds->SetMaxStartIndex(StartIndex);
-        bounds->SetMinRecordsCount(RecordsCount);
-        bounds->SetMaxRecordsCount(RecordsCount);
-    }
-
 private:
     using TBase = IFetchingStep;
     const ui32 StartIndex;
@@ -217,6 +205,13 @@ public:
 };
 
 class TPredicateFilter: public IFetchingStep {
+    void BuildStatisticsDetails(NColumnShard::TStep& step, const NCommon::TSpecialReadContext* context) const override {
+        if (context) {
+            const auto& ids = context->GetPredicateColumns()->GetColumnIds();
+            step.MutablePKFilter()->MutableColumnIds()->Add(ids.begin(), ids.end());
+        }
+    }
+
 private:
     using TBase = IFetchingStep;
     void ReportTracing(NCommon::IDataSource& source, const TFetchingScriptCursor& step, const ui32 filteredRows) const;
@@ -276,11 +271,6 @@ public:
 };
 
 class TDeletionFilter: public IFetchingStep {
-    void BuildStatisticsDetails(NColumnShard::TStep& step, const NCommon::TSpecialReadContext* context) const override {
-        NCommon::FillStatisticsColumns(
-            *step.MutableDeletionFilter()->MutableColumns(), { static_cast<ui32>(IIndexInfo::ESpecialColumn::DELETE_FLAG) }, context);
-    }
-
 private:
     using TBase = IFetchingStep;
     void ReportTracing(NCommon::IDataSource& source, const TFetchingScriptCursor& step) const;
@@ -297,8 +287,8 @@ public:
 class TShardingFilter: public IFetchingStep {
     void BuildStatisticsDetails(NColumnShard::TStep& step, const NCommon::TSpecialReadContext* context) const override {
         if (context) {
-            NCommon::FillStatisticsColumns(
-                *step.MutableShardingFilter()->MutableColumns(), context->GetShardingColumns()->GetColumnIds(), context);
+            const auto& ids = context->GetShardingColumns()->GetColumnIds();
+            step.MutableShardingFilter()->MutableColumnIds()->Add(ids.begin(), ids.end());
         }
     }
 

@@ -51,7 +51,15 @@ void TAssemblerStep::ReportTracing(
 
 TConclusion<TExecutionResult> TAssemblerStep::DoExecuteInplace(IDataSource& source, const TFetchingScriptCursor& step) const {
     const TMonotonic start = TMonotonic::Now();
-    source.AssembleColumns(Columns);
+    const auto& counters = source.GetContext()->GetCommonContext()->GetCounters();
+    if (GetMetastepKind() != NColumnShard::UNSPECIFIED && counters.HasStepStats()) {
+        NColumnShard::TStep description;
+        description.SetName(GetName());
+        source.AssembleColumns(Columns, false, description.MutableAssemble());
+        counters.AddStepDetails(GetMetastepKind(), description);
+    } else {
+        source.AssembleColumns(Columns);
+    }
     const TDuration executionDurationMs = TMonotonic::Now() - start;
     source.AddExecutionDuration(executionDurationMs);
 
@@ -125,14 +133,6 @@ void TAllocateMemoryStep::TFetchingStepAllocation::DoOnAllocationImpossible(cons
     source.GetContext()->GetCommonContext()->AbortWithError("cannot allocate memory for step " + Step.GetName() + ": '" + errorMessage + "'");
 }
 
-void TAllocateMemoryStep::BuildStatisticsDetails(NColumnShard::TStep& step, const TSpecialReadContext*) const {
-    auto* stage = step.MutableReserveMemory()->AddStages();
-    stage->SetStage(static_cast<ui32>(StageIndex));
-    for (const auto& pack : Packs) {
-        stage->AddMemoryTypes(::ToString(pack.GetMemType()));
-    }
-}
-
 void TAllocateMemoryStep::ReportTracing(
     IDataSource& source, const TFetchingScriptCursor& step, const TDuration executionDurationMs, const ui64 size) const {
     LWTRACK(MemoryAllocation, source.GetDataSourceOrbit(), source.GetRawPathId(), source.GetTabletId(), source.GetTxId(), source.GetSourceId(),
@@ -143,6 +143,14 @@ void TAllocateMemoryStep::ReportTracing(
 TConclusion<TExecutionResult> TAllocateMemoryStep::DoExecuteInplace(IDataSource& source, const TFetchingScriptCursor& step) const {
     const TMonotonic start = TMonotonic::Now();
     ui64 size = PredefinedSize.value_or(0);
+    std::optional<NColumnShard::TStep> description;
+    NColumnShard::TReserveMemoryDetails::TStageInfo* requested = nullptr;
+    const auto& counters = source.GetContext()->GetCommonContext()->GetCounters();
+    if (GetMetastepKind() != NColumnShard::UNSPECIFIED && counters.HasStepStats()) {
+        description.emplace().SetName(GetName());
+        requested = description->MutableReserveMemory()->AddRequestedBytes();
+        requested->SetStage(static_cast<NColumnShard::TReserveMemoryDetails::EStage>(StageIndex));
+    }
     for (auto&& i : Packs) {
         ui64 sizeLocal = source.GetColumnsVolume(i.GetColumns().GetColumnIds(), i.GetMemType());
         if (source.GetStageData().GetUseFilter() && i.GetMemType() != EMemType::Blob && source.GetContext()->GetReadMetadata()->HasLimit() &&
@@ -154,11 +162,13 @@ TConclusion<TExecutionResult> TAllocateMemoryStep::DoExecuteInplace(IDataSource&
             }
         }
         size += sizeLocal;
+        if (requested) {
+            (*requested->MutableRequestedBytesByMemType())[::ToString(i.GetMemType())] += sizeLocal;
+        }
     }
     ReportTracing(source, step, TMonotonic::Now() - start, size);
-    const auto& counters = source.GetContext()->GetCommonContext()->GetCounters();
-    if (counters.HasStepStats() && GetMetastepKind() != NColumnShard::UNSPECIFIED) {
-        counters.AddStepRequestedBytes(GetMetastepKind(), GetName(), size);
+    if (description) {
+        counters.AddStepDetails(GetMetastepKind(), *description);
     }
     FOR_DEBUG_LOG(NKikimrServices::COLUMNSHARD_SCAN_EVLOG, source.AddEvent("smalloc"));
     return TExecutionResult::Pending(std::make_shared<TFetchingStepAllocation::TStartJob>(size, step, StageIndex, true));

@@ -238,8 +238,8 @@ bool TBlobState::HasWrittenQuorum(const TBlobStorageGroupInfo& info, const TBlob
             }
         }
     }
-    const TBlobStorageGroupInfo::ISubgroupQuorumChecker* checker = info.GetSubgroupQuorumChecker(Id.Hash());
-    return checker && checker->CheckWriteQuorumForLayout(layout);
+    const TBlobStorageGroupInfo::ISubgroupQuorumChecker& checker = info.GetSubgroupQuorumChecker(Id.Hash());
+    return checker.CheckWriteQuorumForLayout(layout);
 }
 
 TString TBlobState::ToString() const {

@@ -17,13 +17,13 @@ Y_UNIT_TEST_SUITE(TBlobStorageGroupInfoTest) {
                 TErasureType::Erasure8Plus2Block, TErasureType::Erasure4Plus3Block,
                 TErasureType::Erasure3Plus3Block, TErasureType::ErasureMirror3of4}) {
             TBlobStorageGroupInfo info(species);
-            const TBlobStorageGroupInfo::ISubgroupQuorumChecker* checker = info.GetSubgroupQuorumChecker(42);
-            UNIT_ASSERT(checker == &info.GetQuorumChecker());
+            const TBlobStorageGroupInfo::ISubgroupQuorumChecker& checker = info.GetSubgroupQuorumChecker(42);
+            UNIT_ASSERT(&checker == &info.GetQuorumChecker());
             TBlobStorageGroupInfo::TSubgroupVDisks noFailures(&info.GetTopology());
             TSubgroupPartLayout parts;
-            UNIT_ASSERT(!checker->CheckWriteQuorumForLayout(parts));
-            UNIT_ASSERT(!checker->CheckEnsuredLayout(parts, noFailures));
-            UNIT_ASSERT(checker->CheckEnsuredLayout(parts, ~noFailures));
+            UNIT_ASSERT(!checker.CheckWriteQuorumForLayout(parts));
+            UNIT_ASSERT(!checker.CheckEnsuredLayout(parts, noFailures));
+            UNIT_ASSERT(checker.CheckEnsuredLayout(parts, ~noFailures));
             for (ui32 disk = 0; disk < info.Type.BlobSubgroupSize(); ++disk) {
                 for (ui32 part = 0; part < info.Type.TotalPartCount(); ++part) {
                     if (info.Type.PartFits(part + 1, disk)) {
@@ -31,10 +31,10 @@ Y_UNIT_TEST_SUITE(TBlobStorageGroupInfoTest) {
                     }
                 }
                 bool full = info.GetQuorumChecker().GetBlobState(parts, noFailures) == TBlobStorageGroupInfo::EBS_FULL;
-                UNIT_ASSERT_VALUES_EQUAL(checker->CheckWriteQuorumForLayout(parts), full);
-                UNIT_ASSERT_VALUES_EQUAL(checker->CheckQuorumForLayout(parts), full);
+                UNIT_ASSERT_VALUES_EQUAL(checker.CheckWriteQuorumForLayout(parts), full);
+                UNIT_ASSERT_VALUES_EQUAL(checker.CheckQuorumForLayout(parts), full);
             }
-            UNIT_ASSERT(checker->CheckWriteQuorumForLayout(parts));
+            UNIT_ASSERT(checker.CheckWriteQuorumForLayout(parts));
         }
     }
 

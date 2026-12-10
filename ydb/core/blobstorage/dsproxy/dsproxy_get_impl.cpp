@@ -139,7 +139,7 @@ void TGetImpl::PrepareReply(NKikimrProto::EReplyStatus status, TString errorReas
                     }
 
                     const TBlobStorageGroupInfo::TSubgroupVDisks zero(&Info->GetTopology());
-                    TBlobStorageGroupInfo::EBlobState state = Info->GetSubgroupQuorumCheckerOrDefault(query.Id.Hash())
+                    TBlobStorageGroupInfo::EBlobState state = Info->GetSubgroupQuorumChecker(query.Id.Hash())
                         .GetBlobState(possiblyPresent, zero);
                     const bool canBeRestored = state != TBlobStorageGroupInfo::EBS_UNRECOVERABLE_FRAGMENTARY;
                     if (canBeRestored) {

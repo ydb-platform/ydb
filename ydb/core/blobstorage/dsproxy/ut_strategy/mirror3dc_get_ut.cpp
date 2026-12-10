@@ -618,15 +618,14 @@ Y_UNIT_TEST_SUITE(TMirror3dcGetStrategyTest) {
                 TMirror3dcGroupState{NKikimrBlobStorage::TGroupState::DC_FAILURE_INV1, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::EXCLUDED}}, TMirror3dcGroupState{NKikimrBlobStorage::TGroupState::DC_SOLO_INV1, {TDataCenterState::INCLUDED, TDataCenterState::EXCLUDED, TDataCenterState::EXCLUDED}}, TMirror3dcGroupState{NKikimrBlobStorage::TGroupState::DC_SOLO_RECOVERY_INV1, {TDataCenterState::INCLUDED, TDataCenterState::RECOVERING, TDataCenterState::EXCLUDED}}}) {
             for (ui32 mask = 0; mask < 512; ++mask) {
                 TTest t(states);
-                const TBlobStorageGroupInfo::ISubgroupQuorumChecker* checker = t.Info->GetSubgroupQuorumChecker(t.Id.Hash());
-                UNIT_ASSERT(checker);
+                const TBlobStorageGroupInfo::ISubgroupQuorumChecker& checker = t.Info->GetSubgroupQuorumChecker(t.Id.Hash());
                 TBlobStorageGroupInfo::TSubgroupVDisks failed(&t.Info->GetTopology());
                 for (ui32 disk = 0; disk < 9; ++disk) {
                     if ((mask & (1u << disk)) && IsReadable(states.FailRealmStates[t.Realm(disk)])) {
                         failed += TBlobStorageGroupInfo::TSubgroupVDisks(&t.Info->GetTopology(), disk);
                     }
                 }
-                const auto expected = checker->GetBlobState(TSubgroupPartLayout{}, failed);
+                const auto expected = checker.GetBlobState(TSubgroupPartLayout{}, failed);
                 ui32 requested = 0;
                 for (ui32 step = 0; ; ++step) {
                     UNIT_ASSERT(step <= 9);
@@ -931,7 +930,7 @@ Y_UNIT_TEST_SUITE(TMirror3dcGetStrategyTest) {
 
     Y_UNIT_TEST(InvalidStateDoesNotSendReads) {
         TTest t({NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::INCLUDED, TDataCenterState::RECOVERING, TDataCenterState::RECOVERING}});
-        UNIT_ASSERT(t.Run() == EStrategyOutcome::ERROR);
+        UNIT_ASSERT_EXCEPTION_CONTAINS(t.Run(), yexception, "Unsupported mirror-3-dc subgroup configuration");
         UNIT_ASSERT(t.Blackboard.GroupDiskRequests.GetsPending.empty());
     }
 }

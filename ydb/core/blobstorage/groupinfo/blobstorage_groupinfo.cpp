@@ -16,6 +16,7 @@
 
 #include <library/cpp/digest/crc32c/crc32c.h>
 
+#include <util/generic/yexception.h>
 #include <util/string/printf.h>
 #include <util/string/escape.h>
 #include <util/stream/input.h>
@@ -966,22 +967,14 @@ void TBlobStorageGroupInfo::InitSubgroupQuorumCheckers() {
         TMirror3dcSubgroupCheckers{{forFirstRealm(0), forFirstRealm(1), forFirstRealm(2)}});
 }
 
-const TBlobStorageGroupInfo::ISubgroupQuorumChecker* TBlobStorageGroupInfo::GetSubgroupQuorumChecker(ui32 blobHash) const {
+const TBlobStorageGroupInfo::ISubgroupQuorumChecker& TBlobStorageGroupInfo::GetSubgroupQuorumChecker(ui32 blobHash) const {
     if (Type.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc) {
-        return &GetQuorumChecker();
+        return GetQuorumChecker();
     }
-    if (!Mirror3dcSubgroupCheckers) {
-        return nullptr;
-    }
+    Y_ENSURE(Mirror3dcSubgroupCheckers, "Unsupported mirror-3-dc subgroup configuration for group "
+        << GroupID << " generation " << GroupGeneration);
     TVDiskIdShort firstDisk = Topology->GetVDiskInSubgroup(0, blobHash);
-    return &Mirror3dcSubgroupCheckers->ByFirstRealm[firstDisk.FailRealm];
-}
-
-const TBlobStorageGroupInfo::ISubgroupQuorumChecker& TBlobStorageGroupInfo::GetSubgroupQuorumCheckerOrDefault(ui32 blobHash) const {
-    if (const ISubgroupQuorumChecker* checker = GetSubgroupQuorumChecker(blobHash)) {
-        return *checker;
-    }
-    return GetQuorumChecker();
+    return Mirror3dcSubgroupCheckers->ByFirstRealm[firstDisk.FailRealm];
 }
 
 TVDiskID TBlobStorageGroupInfo::CreateVDiskID(const TVDiskIdShort &id) const {

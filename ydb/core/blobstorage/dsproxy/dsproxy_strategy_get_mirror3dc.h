@@ -158,8 +158,8 @@ public:
         if (state.WholeSituation == TBlobState::ESituation::Present) {
             return EStrategyOutcome::DONE;
         }
-        const TBlobStorageGroupInfo::ISubgroupQuorumChecker* checker = info.GetSubgroupQuorumChecker(state.Id.Hash());
-        if (!checker || state.Disks.size() != 9) {
+        const TBlobStorageGroupInfo::ISubgroupQuorumChecker& checker = info.GetSubgroupQuorumChecker(state.Id.Hash());
+        if (state.Disks.size() != 9) {
             return EStrategyOutcome::Error("Invalid mirror-3-dc read state");
         }
 
@@ -213,14 +213,14 @@ public:
 
         if (MustRestoreFirst) {
             if ((!PhantomCheck || !readState.Missing)
-                    && checker->GetBlobState(readState.Parts, readState.Failed) == TBlobStorageGroupInfo::EBS_DISINTEGRATED) {
+                    && checker.GetBlobState(readState.Parts, readState.Failed) == TBlobStorageGroupInfo::EBS_DISINTEGRATED) {
                 state.WholeSituation = TBlobState::ESituation::Error;
                 return EStrategyOutcome::DONE;
             }
-            return ProcessRestore(&logCtx, &state, info, &blackboard, &groupDiskRequests, *checker, readState,
+            return ProcessRestore(&logCtx, &state, info, &blackboard, &groupDiskRequests, checker, readState,
                 accelerationParams);
         }
-        return ProcessRead(&state, &blackboard, &groupDiskRequests, *checker, readState, accelerationParams);
+        return ProcessRead(&state, &blackboard, &groupDiskRequests, checker, readState, accelerationParams);
     }
 };
 

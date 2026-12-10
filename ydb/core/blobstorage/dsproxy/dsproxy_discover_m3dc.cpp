@@ -390,13 +390,13 @@ private:
             TBlobStorageGroupInfo::TSubgroupVDisks failedSubgroupDisks(&Info->GetTopology());
             CollectFailedDisks(perDiskStatus.data(), perDiskStatus.size(), failedSubgroupDisks);
             auto layout = TSubgroupPartLayout::CreateFromIngress(mergedIngress, Info->Type);
-            const TBlobStorageGroupInfo::ISubgroupQuorumChecker* checker = Info->GetSubgroupQuorumChecker(maxId.Hash());
-            if (!checker || !checker->CheckFailModelForSubgroup(failedSubgroupDisks)) {
+            const TBlobStorageGroupInfo::ISubgroupQuorumChecker& checker = Info->GetSubgroupQuorumChecker(maxId.Hash());
+            if (!checker.CheckFailModelForSubgroup(failedSubgroupDisks)) {
                 return false;
             }
             const TBlobStorageGroupInfo::TSubgroupVDisks none(&Info->GetTopology());
-            bool mustExist = checker->CheckEnsuredLayout(layout, none);
-            if (mustExist || checker->CheckEnsuredLayout(layout, failedSubgroupDisks)) {
+            bool mustExist = checker.CheckEnsuredLayout(layout, none);
+            if (mustExist || checker.CheckEnsuredLayout(layout, failedSubgroupDisks)) {
                 StateQ.push(TDiscoveryState{maxId, mustExist});
             }
         }

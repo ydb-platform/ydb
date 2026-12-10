@@ -377,10 +377,8 @@ public:
     const IQuorumChecker& GetQuorumChecker() const;
     bool CheckStartupFailModelForGroup(const TGroupVDisks& failedDisks) const;
     bool CheckQuorumForFullSync(const TGroupVDisks& syncedDisks) const;
-    // The returned checker is valid for this group info's lifetime. A null result means the
-    // configured subgroup policy is unsupported.
-    const ISubgroupQuorumChecker* GetSubgroupQuorumChecker(ui32 blobHash) const;
-    const ISubgroupQuorumChecker& GetSubgroupQuorumCheckerOrDefault(ui32 blobHash) const;
+    // Subgroup operations require a supported configuration for this group generation.
+    const ISubgroupQuorumChecker& GetSubgroupQuorumChecker(ui32 blobHash) const;
     const TTopology &GetTopology() const { return *Topology; }
     const TDynamicInfo &GetDynamicInfo() const { return Dynamic; }
     TDynamicInfo::EFailRealmState GetFailRealmState(ui32 failRealmIdx) const {

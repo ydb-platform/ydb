@@ -46,7 +46,7 @@ class TBlobStorageGroupIndexRestoreGetRequest : public TBlobStorageGroupRequestA
         }
 
         void Finish(TEvBlobStorage::TEvGetResult::TResponse& r, const TBlobStorageGroupInfo& info) const {
-            const TBlobStorageGroupInfo::ISubgroupQuorumChecker& checker = info.GetSubgroupQuorumCheckerOrDefault(r.Id.Hash());
+            const TBlobStorageGroupInfo::ISubgroupQuorumChecker& checker = info.GetSubgroupQuorumChecker(r.Id.Hash());
             using TDisks = TBlobStorageGroupInfo::TSubgroupVDisks;
             if (checker.CheckFailModelForSubgroup(~TDisks::CreateFromMask(&info.GetTopology(), DoNotKeep))) {
                 r.Status = NKikimrProto::OK;

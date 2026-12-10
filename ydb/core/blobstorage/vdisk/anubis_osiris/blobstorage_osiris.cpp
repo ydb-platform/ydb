@@ -102,9 +102,9 @@ namespace NKikimr {
 
             const TSubgroupPartLayout layout = TSubgroupPartLayout::CreateFromIngress(CurIngress, topology.GType);
             const ui32 idxInSubgroup = topology.GetIdxInSubgroup(self, CurKey.Hash());
-            const TBlobStorageGroupInfo::ISubgroupQuorumChecker* checker = GroupInfo->GetSubgroupQuorumChecker(CurKey.Hash());
-            Y_VERIFY_S(checker, HullCtx->VCtx->VDiskLogPrefix << "Unsupported subgroup quorum configuration");
-            ui32 partsMask = checker->GetPartsToResurrect(layout, idxInSubgroup);
+            const TBlobStorageGroupInfo::ISubgroupQuorumChecker& checker = GroupInfo->GetSubgroupQuorumChecker(CurKey.Hash());
+
+            ui32 partsMask = checker.GetPartsToResurrect(layout, idxInSubgroup);
             if (!partsMask) {
                 return false;
             }

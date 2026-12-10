@@ -165,12 +165,12 @@ public:
     EStrategyOutcome Process(TLogContext& logCtx, TBlobState& state, const TBlobStorageGroupInfo& info,
             TBlackboard& blackboard, TGroupDiskRequests& groupDiskRequests,
             const TAccelerationParams& accelerationParams) override {
-        const TBlobStorageGroupInfo::ISubgroupQuorumChecker* checker = info.GetSubgroupQuorumChecker(state.Id.Hash());
-        if (!checker || state.Disks.size() != 9) {
+        const TBlobStorageGroupInfo::ISubgroupQuorumChecker& checker = info.GetSubgroupQuorumChecker(state.Id.Hash());
+        if (state.Disks.size() != 9) {
             return EStrategyOutcome::Error("Invalid mirror-3-dc write state");
         }
         const auto check = [&](ui32 mask) {
-            return checker->CheckQuorumForSubgroup(
+            return checker.CheckQuorumForSubgroup(
                 TBlobStorageGroupInfo::TSubgroupVDisks::CreateFromMask(&info.GetTopology(), mask));
         };
         TBlobStorageGroupInfo::TSubgroupVDisks failed(&info.GetTopology());
@@ -189,7 +189,7 @@ public:
                 sent |= situation == TSituation::Sent ? bit : 0;
             }
         }
-        if (!checker->CheckFailModelForSubgroup(failed)) {
+        if (!checker.CheckFailModelForSubgroup(failed)) {
             return EStrategyOutcome::Error("Mirror-3-dc write exceeds the ensured failure model");
         }
         if (check(present)) {

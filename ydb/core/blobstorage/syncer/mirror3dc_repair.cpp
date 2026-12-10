@@ -96,10 +96,7 @@ class TMirror3dcRepairSyncer : public TActorBootstrapped<TMirror3dcRepairSyncer>
                     continue;
                 }
             }
-            const TBlobStorageGroupInfo::ISubgroupQuorumChecker* checker = Info->GetSubgroupQuorumChecker(blob.Id.Hash());
-            if (!checker) {
-                return Finish(NKikimrProto::ERROR);
-            }
+            const TBlobStorageGroupInfo::ISubgroupQuorumChecker& checker = Info->GetSubgroupQuorumChecker(blob.Id.Hash());
             TSubgroupPartLayout layout;
             for (ui32 part = 0; part < blob.PartDisks.size(); ++part) {
                 for (ui32 disk = 0; disk < subgroupSize; ++disk) {
@@ -109,7 +106,7 @@ class TMirror3dcRepairSyncer : public TActorBootstrapped<TMirror3dcRepairSyncer>
                 }
             }
             for (ui32 disk = 0; disk < subgroupSize; ++disk) {
-                ui32 parts = checker->GetPartsToResurrect(layout, disk);
+                ui32 parts = checker.GetPartsToResurrect(layout, disk);
                 if (parts) {
                     PendingDisk = disk;
                     PendingPart = std::countr_zero(parts);

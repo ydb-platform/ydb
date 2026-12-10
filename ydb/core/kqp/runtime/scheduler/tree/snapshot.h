@@ -38,8 +38,10 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
         virtual void UpdateBottomUp(ui64 totalCpuLimit, TDuration period);
         TQueriesToResume UpdateTopDown();
 
+    protected:
+        virtual void UpdateMemoryTopDown();
+
     private:
-        void UpdateMemoryTopDown();
         void DistributeMemoryFairShare();
         void UpdateCpuTopDown(TQueriesToResume& queriesToResume);
         void DistributeFairShare();
@@ -83,6 +85,9 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
     class TDefaultPool : public TPool {
     public:
         TDefaultPool(const NDynamic::TPoolPtr& origin, const std::optional<TPoolCounters>& counters, const NStatic::TPoolPtr& pool = {});
+
+    protected:
+        void UpdateMemoryTopDown() override;
     };
 
     class TDatabase : public TPool {

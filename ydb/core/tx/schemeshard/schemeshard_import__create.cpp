@@ -1592,6 +1592,13 @@ private:
             PersistImportItemState(db, *importInfo, itemIdx);
 
             if (importInfo->State != EState::Waiting) {
+                // Let cancel finish instead of waiting if failure arrives after it
+                if (importInfo->State == EState::Cancellation && TryFinishCancelledImport(db, *importInfo)) {
+                    SendNotificationsIfFinished(importInfo);
+                    if (importInfo->IsFinished()) {
+                        AuditLogImportEnd(*importInfo.Get(), Self);
+                    }
+                }
                 return;
             }
         } else if (issue) {

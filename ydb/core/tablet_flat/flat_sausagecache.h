@@ -12,14 +12,13 @@ using namespace NSharedCache;
 
 class TPrivatePageCache {
 public:
-    // TODO: provide a way to get TSharedData from used TSharedPageRef directly
     struct TPinnedPage {
         TSharedPageRef SharedBody;
         TSharedData PinnedBody;
 
         explicit TPinnedPage(TSharedPageRef sharedBody)
             : SharedBody(std::move(sharedBody))
-            , PinnedBody(TPinnedPageRef(SharedBody).GetData())
+            , PinnedBody(TPinnedPageRef::SnapshotData(SharedBody))
         {}
     };
 

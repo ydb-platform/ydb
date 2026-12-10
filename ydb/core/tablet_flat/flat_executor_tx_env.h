@@ -20,7 +20,9 @@ namespace NTabletFlatExecutor {
         TPageCollectionReadEnv(TPrivatePageCache& cache, TSeat& seat)
             : Cache(cache)
             , Seat(seat)
-        { }
+        {
+            Seat.ResetPinnedCollectionHint();
+        }
 
         using TPageCollection = TPrivatePageCache::TPageCollection;
 
@@ -91,11 +93,12 @@ namespace NTabletFlatExecutor {
 
         const TSharedData* TryGetPage(const TPageLocation& location, TPageCollection *pageCollection)
         {
-            auto& pinnedCollection = Seat.Pinned[pageCollection->Id];
-            auto* pinnedPage = pinnedCollection.FindPtr(location.Offset);
-            if (pinnedPage) {
+            auto& pinnedCollection = Seat.GetPinnedCollection(pageCollection->Id);
+            TSeat::TPinnedPageMap::insert_ctx ctx;
+            auto pinnedPage = pinnedCollection.find(location.Offset, ctx);
+            if (pinnedPage != pinnedCollection.end()) {
                 // pinned pages do not need to be counted again
-                return &pinnedPage->PinnedBody;
+                return &pinnedPage->second.PinnedBody;
             }
 
             auto sharedBody = Cache.TryGetPage(location.Offset, pageCollection);
@@ -106,9 +109,9 @@ namespace NTabletFlatExecutor {
             }
 
             sharedBody.IncrementFrequency();
-            auto emplaced = pinnedCollection.emplace(location.Offset, TPrivatePageCache::TPinnedPage(std::move(sharedBody)));
-            Y_ENSURE(emplaced.second);
-            auto& pinnedBody = emplaced.first->second.PinnedBody;
+            pinnedPage = pinnedCollection.emplace_direct(
+                ctx, location.Offset, TPrivatePageCache::TPinnedPage(std::move(sharedBody)));
+            auto& pinnedBody = pinnedPage->second.PinnedBody;
 
             Stats.NewlyPinnedPages++;
             if (!pageCollection->IsStickyPage(location.Offset)) {

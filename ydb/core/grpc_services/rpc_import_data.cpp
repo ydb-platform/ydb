@@ -19,6 +19,7 @@
 
 #include <util/datetime/base.h>
 #include <util/generic/hash.h>
+#include <util/generic/hash_set.h>
 #include <util/generic/maybe.h>
 #include <util/generic/vector.h>
 #include <util/memory/pool.h>
@@ -41,6 +42,10 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
     using TEvResolve = TEvTxProxySchemeCache::TEvResolveKeySet;
 
     static constexpr TDuration MAX_TIMEOUT = TDuration::Minutes(5);
+
+    static bool IsStoredGenerated(const TSysTables::TTableColumnInfo& column) {
+        return column.IsDefaultFromExpression() && column.DefaultExpression->IsGenerated() && column.DefaultExpression->Stored;
+    }
 
     static TVector<NScheme::TTypeInfo> MakeKeyColumnTypes(const TNavigate::TEntry& entry) {
         TVector<NScheme::TTypeInfo> result;
@@ -168,6 +173,10 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
         }
 
         for (const auto& [_, column] : entry.Columns) {
+            if (column.IsBuildInProgress && IsStoredGenerated(column)) {
+                return Reply(StatusIds::SCHEME_ERROR, TIssuesIds::DEFAULT_ERROR,
+                    TStringBuilder() << "Cannot import data while generated column '" << column.Name << "' is being built");
+            }
             Y_ABORT_UNLESS(Columns.emplace(column.Name, column).second);
         }
 
@@ -267,6 +276,7 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
     bool FillColumnIds(const TCont& columnNames, NKikimrTxDataShard::TEvUploadRowsRequest& request) {
         auto& rowScheme = *request.MutableRowScheme();
         const bool disablePgCompatibility = AppData()->FeatureFlags.GetDisablePgCompatibility();
+        THashSet<ui32> importedColumnIds;
 
         for (const auto& column : columnNames) {
             const auto* info = Columns.FindPtr(column);
@@ -281,6 +291,7 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
                 return false;
             }
 
+            importedColumnIds.insert(info->Id);
             if (info->KeyOrder != -1) {
                 auto& ids = *rowScheme.MutableKeyColumnIds();
 
@@ -291,6 +302,14 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
                 ids[info->KeyOrder] = info->Id;
             } else {
                 rowScheme.AddValueColumnIds(info->Id);
+            }
+        }
+
+        for (const auto& [name, column] : Columns) {
+            if (IsStoredGenerated(column) && !importedColumnIds.contains(column.Id)) {
+                Reply(StatusIds::BAD_REQUEST, TIssuesIds::DEFAULT_ERROR,
+                    TStringBuilder() << "Missing STORED generated column '" << name << "' in imported data");
+                return false;
             }
         }
 

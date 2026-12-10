@@ -893,7 +893,7 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
             if (col.HasDefaultFromExpression()) {
                 const auto& defaultExpression = col.GetDefaultFromExpression();
                 const bool stored = defaultExpression.GetStored();
-                if (source) {
+                if (source && (defaultExpression.GetWritable() || !stored)) {
                     errStr = defaultExpression.GetWritable()
                         ? "Adding a column with a DEFAULT expression is not supported"
                         : "Adding a column with a GENERATED ALWAYS AS expression is not supported";
@@ -910,6 +910,11 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
                     return nullptr;
                 } else if (!stored && !featureFlags.EnableGeneratedVirtual) {
                     errStr = Sprintf("VIRTUAL GENERATED columns are disabled. Column: %s", colName.c_str());
+                    return nullptr;
+                }
+
+                if (!defaultExpression.GetWritable() && stored && source && !col.GetIsBuildInProgress()) {
+                    errStr = "Adding a STORED GENERATED column requires a column build operation";
                     return nullptr;
                 }
 

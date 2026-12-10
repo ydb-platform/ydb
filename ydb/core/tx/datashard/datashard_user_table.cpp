@@ -111,20 +111,48 @@ bool TUserTable::ResetTableSchemaVersion()
     return false;
 }
 
+void TUserTable::InitiateGeneratedColumnBuild(ui32 columnId, ui64 buildIndexId) {
+    Y_ENSURE(buildIndexId);
+    auto& column = Columns.at(columnId);
+    Y_ENSURE(column.IsBuildInProgress);
+    Y_ENSURE(!column.BuildIndexId || column.BuildIndexId == buildIndexId);
+    column.BuildIndexId = buildIndexId;
+
+    NKikimrSchemeOp::TTableDescription schema;
+    GetSchema(schema);
+    for (auto& columnDescription : *schema.MutableColumns()) {
+        if (columnDescription.GetId() == columnId) {
+            columnDescription.SetBuildIndexId(buildIndexId);
+        }
+    }
+    SetSchema(schema);
+}
+
 bool TUserTable::FinishColumnBuilding() {
+    return FinishColumnBuilding(0, 0, EColumnBuildOutcome::Apply);
+}
+
+bool TUserTable::FinishColumnBuilding(ui32 columnId, ui64 buildIndexId, EColumnBuildOutcome outcome) {
     NKikimrSchemeOp::TTableDescription schema;
     GetSchema(schema);
 
     bool changed = false;
-    for (auto& column : *schema.MutableColumns()) {
-        if (column.GetIsBuildInProgress()) {
-            Columns.at(column.GetId()).IsBuildInProgress = false;
-            column.SetIsBuildInProgress(false);
+    for (auto& columnDescription : *schema.MutableColumns()) {
+        if (columnDescription.GetBuildIndexId() != buildIndexId || (columnId && columnDescription.GetId() != columnId)) {
+            continue;
+        }
+        if (columnId) {
+            columnDescription.ClearBuildIndexId();
+            Columns.at(columnId).BuildIndexId = 0;
+        }
+        if (outcome == EColumnBuildOutcome::Apply && columnDescription.GetIsBuildInProgress()) {
+            Columns.at(columnDescription.GetId()).IsBuildInProgress = false;
+            columnDescription.SetIsBuildInProgress(false);
             changed = true;
         }
     }
 
-    if (changed) {
+    if (changed || columnId) {
         SetSchema(schema);
     }
     return changed;
@@ -358,6 +386,11 @@ void TUserTable::ParseProto(const NKikimrSchemeOp::TTableDescription& descr)
         if (col.HasIsBuildInProgress()) {
             column.IsBuildInProgress = col.GetIsBuildInProgress();
         }
+        if (!column.IsBuildInProgress) {
+            column.BuildIndexId = 0;
+        } else if (col.HasBuildIndexId()) {
+            column.BuildIndexId = col.GetBuildIndexId();
+        }
         switch (col.GetDefaultValueCase()) {
             case NKikimrSchemeOp::TColumnDescription::kDefaultFromSequence:
                 column.DefaultFromSequence = col.GetDefaultFromSequence();
@@ -520,6 +553,9 @@ void TUserTable::AlterSchema() {
         descr->SetFamily(column.Family);
         descr->SetNotNull(column.NotNull);
         descr->SetIsBuildInProgress(column.IsBuildInProgress);
+        if (column.BuildIndexId) {
+            descr->SetBuildIndexId(column.BuildIndexId);
+        }
         if (column.DefaultFromSequence) {
             descr->SetDefaultFromSequence(column.DefaultFromSequence);
         }

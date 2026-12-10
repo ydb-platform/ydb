@@ -1948,6 +1948,7 @@ struct TEvReadMetadataResult : TEventLocal<TEvReadMetadataResult, TEvBlobStorage
     EPDiskMetadataOutcome Outcome;
     TRcBuf Metadata;
     std::optional<ui64> PDiskGuid;
+    bool Uncertain = false;
 
     TEvReadMetadataResult(EPDiskMetadataOutcome outcome, std::optional<ui64> pdiskGuid)
         : Outcome(outcome)

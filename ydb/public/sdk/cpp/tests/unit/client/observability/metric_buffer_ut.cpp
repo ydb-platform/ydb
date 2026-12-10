@@ -81,26 +81,6 @@ TEST(MetricBufferTest, CounterIncsAreCoalescedIntoOneAddPerFlush) {
     EXPECT_EQ(fakeCounter->AddCalls(), 1u);
 }
 
-TEST(MetricBufferTest, NullHistogramFromRegistryStillReturnsSafeBufferedHandle) {
-    class TNoHistogramRegistry final : public TFakeMetricRegistry {
-    public:
-        std::shared_ptr<IHistogram> Histogram(const std::string&, const std::vector<double>&,
-            const TLabels&, const std::string&, const std::string&) override
-        {
-            return {};
-        }
-    };
-    auto buffered = CreateBufferedMetricRegistry(std::make_shared<TNoHistogramRegistry>());
-    auto histogram = buffered->Histogram(kHistogram, {0.01, 1.0}, {}, "", "s");
-    ASSERT_NE(histogram, nullptr);
-    EXPECT_EQ(buffered->Histogram(kHistogram, {0.01, 1.0}, {}, "", "s"), histogram);
-    histogram->Record(0.1);
-    histogram->RecordMany({0.01, 1.0});
-    EXPECT_TRUE(FlushBufferedMetricRegistry(buffered));
-    buffered.reset();
-    histogram->Record(1.0);
-}
-
 TEST(MetricBufferTest, HistogramRecordsAreCoalescedIntoOneRecordMany) {
     auto fix = MakeFixture(std::chrono::seconds(10));
 
@@ -532,6 +512,23 @@ TEST(MetricBufferTest, FlushThreadSurvivesUnderlyingExceptions) {
     EXPECT_GT(throwing->HistogramCalls(), 0u);
 
     EXPECT_NO_THROW(buffered.reset());
+}
+
+TEST(MetricBufferTest, BufferedCounterIsDeltaOnlyOverDeltaCounter) {
+    auto fix = MakeFixture(std::chrono::seconds(60)); // never fire by timer
+    auto counter = std::dynamic_pointer_cast<IDeltaCounter>(fix.Buffered->Counter(kCounter, {}, "", ""));
+    ASSERT_NE(counter, nullptr);
+    counter->Add(8 << 20);
+    fix.Buffered.reset();
+
+    auto fakeCounter = fix.Fake->GetCounter(kCounter, {});
+    ASSERT_NE(fakeCounter, nullptr);
+    EXPECT_EQ(fakeCounter->Get(), 8 << 20);
+    EXPECT_EQ(fakeCounter->AddCalls(), 1u);
+    EXPECT_EQ(fakeCounter->IncCalls(), 0u);
+
+    auto overThrowing = CreateBufferedMetricRegistry(std::make_shared<TThrowingRegistry>(), TMetricBufferSettings{});
+    EXPECT_EQ(std::dynamic_pointer_cast<IDeltaCounter>(overThrowing->Counter(kCounter, {}, "", "")), nullptr);
 }
 
 // ---------------------------------------------------------------------------

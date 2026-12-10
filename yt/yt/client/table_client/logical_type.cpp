@@ -152,10 +152,12 @@ TLogicalTypePtr InferAggregateStateElementType(EAggregateFunction function, TLog
         case EAggregateFunction::Max:
             return OptionalLogicalType(argumentType);
         case EAggregateFunction::Avg:
-            return StructLogicalType({
-                TStructField{.Name = "sum", .StableName = "sum", .Type = GetAggregateStateSumType(argumentSimpleType)},
-                TStructField{.Name = "count", .StableName = "count", .Type = SimpleLogicalType(ESimpleLogicalValueType::Int64)},
-            }, /*removedFieldStableNames*/ {});
+            return StructLogicalType(
+                {
+                    TStructField{.Name = "sum", .StableName = "sum", .Type = GetAggregateStateSumType(argumentSimpleType)},
+                    TStructField{.Name = "count", .StableName = "count", .Type = SimpleLogicalType(ESimpleLogicalValueType::Int64)},
+                },
+                /*removedFieldStableNames*/ {});
     }
     YT_ABORT();
 }

@@ -341,6 +341,38 @@ namespace {
 
     class TExportFixture : public NUnitTest::TBaseFixture {
     public:
+        void ViewExportWithOptionalSqlBackup(bool enableSqlBackup) {
+            Env();
+            auto& runtime = Runtime();
+            runtime.GetAppData().FeatureFlags.SetEnableViewExport(true);
+            UNIT_ASSERT(runtime.GetAppData().SqlBackupProvider);
+            if (!enableSqlBackup) {
+                runtime.GetAppData().SqlBackupProvider = nullptr;
+            }
+
+            ui64 txId = 100;
+            TestCreateView(runtime, ++txId, "/MyRoot", R"(
+                Name: "View" QueryText: "SELECT 1"
+            )");
+            Env().TestWaitNotification(runtime, txId);
+
+            TestExport(runtime, ++txId, "/MyRoot", Sprintf(R"(
+                ExportToS3Settings {
+                    endpoint: "localhost:%d"
+                    scheme: HTTP
+                    items { source_path: "/MyRoot/View" destination_prefix: "view" }
+                }
+            )", S3Port()));
+            Env().TestWaitNotification(runtime, txId);
+
+            const auto result = TestGetExport(runtime, txId, "/MyRoot",
+                enableSqlBackup ? Ydb::StatusIds::SUCCESS : Ydb::StatusIds::CANCELLED);
+            if (!enableSqlBackup) {
+                UNIT_ASSERT_STRING_CONTAINS(result.GetResponse().GetEntry().DebugString(),
+                    "SQL object import/export is not supported");
+            }
+        }
+
         void RunS3(const TVector<TString>& tables, const TString& requestTpl, Ydb::StatusIds::StatusCode expectedStatus = Ydb::StatusIds::SUCCESS, bool checkS3FilesExistence = true) {
             auto requestStr = Sprintf(requestTpl.c_str(), S3Port());
             NKikimrExport::TCreateExportRequest request;
@@ -2380,6 +2412,93 @@ namespace {
 } // anonymous
 
 Y_UNIT_TEST_SUITE_F(TExportToS3Tests, TExportFixture) {
+    Y_UNIT_TEST(DescribeProjectsTieringButDumpAndExportRejectIt) {
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnableDataTiering(true);
+        Runtime().GetAppData().FeatureFlags.SetEnableFsBackups(true);
+        ui64 txId = 100;
+        const auto describe = [&](const TString& path, bool dump) {
+            using TRpc = NKikimr::NGRpcService::TGrpcRequestOperationCall<
+                Ydb::Table::DescribeTableRequest, Ydb::Table::DescribeTableResponse>;
+            Ydb::Table::DescribeTableRequest request;
+            request.set_path(path);
+            TMaybe<TString> requestType;
+            if (dump) {
+                requestType = "dump";
+            }
+            auto result = NKikimr::NRpcService::DoLocalRpc<TRpc>(std::move(request),
+                "/MyRoot", Nothing(), requestType, Runtime().GetActorSystem(0));
+            Runtime().WaitFor("DescribeTable response", [&] { return result.HasValue() || result.HasException(); });
+            return result.GetValueSync();
+        };
+        const auto createTieredTable = [&](TStringBuf name, TStringBuf ttlSettings = {}) -> TString {
+            const TString schema = TStringBuilder() << "Name: \"" << name << R"("
+                Columns { Name: "key" Type: "Uint64" }
+                Columns { Name: "created" Type: "Timestamp" }
+                KeyColumnNames: ["key"]
+                PartitionConfig { Tiers { Family { Name: "archive" Id: 42 } } }
+            )" << ttlSettings;
+            TestCreateTable(Runtime(), ++txId, "/MyRoot", schema);
+            Env().TestWaitNotification(Runtime(), txId);
+            return TStringBuilder() << "/MyRoot/" << name;
+        };
+
+        const TString withTtl = createTieredTable("TieredWithTtl", R"(
+            TTLSettings { Enabled {
+                ColumnName: "created"
+                Tiers { ApplyAfterSeconds: 3600 MoveToTier { TierName: "archive" } }
+                Tiers { ApplyAfterSeconds: 86400 Delete {} }
+            } }
+        )");
+        const auto response = describe(withTtl, false);
+        UNIT_ASSERT_VALUES_EQUAL_C(response.operation().status(), Ydb::StatusIds::SUCCESS, response.DebugString());
+        Ydb::Table::DescribeTableResult table;
+        UNIT_ASSERT(response.operation().result().UnpackTo(&table));
+        UNIT_ASSERT_VALUES_EQUAL(table.columns_size(), 2);
+        UNIT_ASSERT(table.has_ttl_settings());
+        UNIT_ASSERT_VALUES_EQUAL(table.ttl_settings().date_type_column().expire_after_seconds(), 86400);
+
+        const TString name = "Tiered";
+        const TString path = createTieredTable(name);
+        const auto dump = describe(path, true);
+        UNIT_ASSERT_VALUES_EQUAL_C(dump.operation().status(), Ydb::StatusIds::UNSUPPORTED, dump.DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(dump.DebugString(), "data tiering settings is not supported");
+
+        TTempDir exportDir;
+        for (const bool isFs : {false, true}) {
+            NKikimrExport::TCreateExportRequest request;
+            if (isFs) {
+                auto* settings = request.MutableExportToFsSettings();
+                settings->set_base_path(exportDir.Path());
+                auto* item = settings->add_items();
+                item->set_source_path(path);
+                item->set_destination_path(name);
+            } else {
+                auto* settings = request.MutableExportToS3Settings();
+                settings->set_endpoint(TStringBuilder() << "localhost:" << S3Port());
+                settings->set_scheme(Ydb::Export::ExportToS3Settings::HTTP);
+                auto* item = settings->add_items();
+                item->set_source_path(path);
+                item->set_destination_prefix(name);
+            }
+            AsyncExport(Runtime(), ++txId, "/MyRoot", request.DebugString());
+            TAutoPtr<IEventHandle> handle;
+            const auto* result = Runtime().GrabEdgeEvent<NKikimr::NSchemeShard::TEvExport::TEvCreateExportResponse>(handle);
+            UNIT_ASSERT_VALUES_EQUAL_C(result->Record.GetResponse().GetEntry().GetStatus(),
+                Ydb::StatusIds::UNSUPPORTED, result->Record.DebugString());
+            UNIT_ASSERT_STRING_CONTAINS(result->Record.DebugString(), "data tiering settings is not supported");
+        }
+        UNIT_ASSERT(S3Mock().GetData().empty());
+    }
+
+    Y_UNIT_TEST(ViewExportWithSqlBackup) {
+        ViewExportWithOptionalSqlBackup(true);
+    }
+
+    Y_UNIT_TEST(ViewExportWithoutSqlBackup) {
+        ViewExportWithOptionalSqlBackup(false);
+    }
+
     Y_UNIT_TEST(CompletionMarkerDestination) {
         struct TCase {
             TString Destination;
@@ -5222,6 +5341,45 @@ partitioning_settings {
             }
             %s
         )", InterruptInheritance ? "interrupt_inheritance: true" : "")));
+    }
+
+    Y_UNIT_TEST(ExportSkipsDenyPermissions) {
+        EnvOptions().EnablePermissionsExport(true);
+        Env();
+        ui64 txId = 100;
+
+        TestCreateTable(Runtime(), ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Utf8" }
+            KeyColumnNames: ["key"]
+        )");
+        Env().TestWaitNotification(Runtime(), txId);
+
+        const TString reader = "reader@builtin";
+        NACLib::TDiffACL diffACL;
+        diffACL.AddAccess(NACLib::EAccessType::Deny, NACLib::SelectRow, reader, NACLib::InheritNone);
+        TestModifyACL(Runtime(), ++txId, "/MyRoot", "Table", diffACL.SerializeAsString(), /* newOwner */ "");
+        Env().TestWaitNotification(Runtime(), txId);
+
+        TestExport(Runtime(), ++txId, "/MyRoot", Sprintf(R"(
+            ExportToS3Settings {
+              endpoint: "localhost:%d"
+              scheme: HTTP
+              items {
+                source_path: "/MyRoot/Table"
+                destination_prefix: ""
+              }
+            }
+        )", S3Port()));
+        Env().TestWaitNotification(Runtime(), txId);
+
+        TestGetExport(Runtime(), txId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT(HasS3File("/permissions.pb"));
+        CheckPermissions(GetS3FileContent("/permissions.pb"), [](const auto& permissions) {
+            for (const auto& action : permissions.actions()) {
+                UNIT_ASSERT_C(!action.has_grant(), action.DebugString());
+            }
+        });
     }
 
     Y_UNIT_TEST(Checksums) {

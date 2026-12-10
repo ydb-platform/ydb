@@ -1,6 +1,7 @@
 #include "node_warden.h"
 #include "node_warden_events.h"
 #include "node_warden_impl.h"
+#include "distconf.h"
 
 #include <ydb/core/blobstorage/base/infer_pdisk_slot_count_settings.h>
 #include <ydb/core/blobstorage/crypto/default.h>
@@ -1037,6 +1038,7 @@ namespace NKikimr::NStorage {
         const char* const EventType;
         std::optional<TString> ReadPath;
         std::unique_ptr<IEventHandle> Forward;
+        std::optional<NKikimrBlobStorage::TPDiskMetadataRecord> PendingRecord;
 
     public:
         TPDiskMetadataInteractionActor(TPDiskKey pdiskKey, std::weak_ptr<TPDiskRecord::TLifetimeToken> pdiskLifetime,
@@ -1072,7 +1074,7 @@ namespace NKikimr::NStorage {
         void Handle(NPDisk::TEvReadMetadataResult::TPtr ev) {
             auto *msg = ev->Get();
             NKikimrBlobStorage::TPDiskMetadataRecord record;
-            TRope rope(std::move(msg->Metadata));
+            TRope rope(msg->Metadata);
             TRopeStream stream(rope.begin(), rope.size());
             YDB_LOG_DEBUG("TEvReadMetadataResult",
                 {"marker", "NW59"},
@@ -1085,6 +1087,22 @@ namespace NKikimr::NStorage {
                     {"marker", "NW44"},
                     {"PDiskId", PDiskKey.PDiskId});
                 msg->Outcome = NPDisk::EPDiskMetadataOutcome::ERROR;
+            }
+            if (OriginalEv->GetTypeRewrite() == TEvNodeWardenWriteMetadata::EventType) {
+                const auto& vote = *OriginalEv->Get<TEvNodeWardenWriteMetadata>()->Vote;
+                if (msg->Outcome != NPDisk::EPDiskMetadataOutcome::OK || msg->Uncertain) {
+                    const bool emptyDisk = msg->Outcome == NPDisk::EPDiskMetadataOutcome::NO_METADATA && !msg->Uncertain;
+                    return ReplyWrite(msg->PDiskGuid, NPDisk::EPDiskMetadataOutcome::ERROR, emptyDisk);
+                }
+                if (!ApplyConfigBallot(record, vote.Ballot, vote.Config ? &*vote.Config : nullptr)) {
+                    return ReplyWrite(msg->PDiskGuid, NPDisk::EPDiskMetadataOutcome::ERROR, true);
+                }
+                TString data;
+                Y_ABORT_UNLESS(record.SerializeToString(&data));
+                PendingRecord.emplace(std::move(record));
+                Send(PDiskActorId, new NPDisk::TEvWriteMetadata(TRcBuf(std::move(data)), std::move(msg->Metadata)),
+                    IEventHandle::FlagTrackDelivery);
+                return;
             }
             Forward = std::make_unique<IEventHandle>(OriginalEv->Sender, SelfId(),
                 new TEvNodeWardenReadMetadataResult(msg->PDiskGuid, msg->Outcome, std::move(record)),
@@ -1099,8 +1117,15 @@ namespace NKikimr::NStorage {
                 {"PDiskId", PDiskKey.PDiskId},
                 {"outcome", msg->Outcome},
                 {"PDiskGuid", msg->PDiskGuid});
+            ReplyWrite(msg->PDiskGuid, msg->Outcome, msg->ConditionFailed);
+        }
+
+        void ReplyWrite(std::optional<ui64> guid, NPDisk::EPDiskMetadataOutcome outcome, bool rejected = false) {
+            if (outcome != NPDisk::EPDiskMetadataOutcome::OK) {
+                PendingRecord.reset();
+            }
             Forward = std::make_unique<IEventHandle>(OriginalEv->Sender, SelfId(),
-                new TEvNodeWardenWriteMetadataResult(msg->PDiskGuid, msg->Outcome), 0, OriginalEv->Cookie);
+                new TEvNodeWardenWriteMetadataResult(guid, outcome, rejected, std::move(PendingRecord)), 0, OriginalEv->Cookie);
             PassAway();
         }
 
@@ -1161,14 +1186,12 @@ namespace NKikimr::NStorage {
 
     void TNodeWarden::Handle(TEvNodeWardenWriteMetadata::TPtr ev) {
         auto *msg = ev->Get();
-        TString data;
-        const bool success = msg->Record.SerializeToString(&data);
-        Y_ABORT_UNLESS(success);
         const TString& path = msg->Path;
         YDB_LOG_DEBUG("TEvNodeWardenWriteMetadata",
             {"marker", "NW57"},
             {"path", path},
-            {"metadataSize", data.size()});
+            {"metadataSize", msg->Record.ByteSizeLong()},
+            {"vote", bool(msg->Vote)});
         if (DelayMetadataRequestOnReleasingPath(path, ev)) {
             return;
         }
@@ -1178,8 +1201,16 @@ namespace NKikimr::NStorage {
                 0, ev->Cookie);
             return;
         }
+        std::unique_ptr<IEventBase> request;
+        if (msg->Vote) {
+            request = std::make_unique<NPDisk::TEvReadMetadata>();
+        } else {
+            TString data;
+            Y_ABORT_UNLESS(msg->Record.SerializeToString(&data));
+            request = std::make_unique<NPDisk::TEvWriteMetadata>(TRcBuf(std::move(data)));
+        }
         Register(new TPDiskMetadataInteractionActor(*key, LocalPDisks.at(*key).LifetimeToken, ev.Release(),
-            std::make_unique<NPDisk::TEvWriteMetadata>(TRcBuf(std::move(data))), "TEvNodeWardenWriteMetadata"));
+            std::move(request), "TEvNodeWardenWriteMetadata"));
     }
 
     std::optional<TPDiskKey> TNodeWarden::GetPDiskForMetadata(const TString& path) {
@@ -1237,10 +1268,11 @@ namespace NKikimr::NStorage {
                             metadataReady = msg.Forward->Get<TEvNodeWardenReadMetadataResult>()->Outcome
                                 != NPDisk::EPDiskMetadataOutcome::ERROR;
                             break;
-                        case TEvNodeWardenWriteMetadataResult::EventType:
-                            metadataReady = msg.Forward->Get<TEvNodeWardenWriteMetadataResult>()->Outcome
-                                == NPDisk::EPDiskMetadataOutcome::OK;
+                        case TEvNodeWardenWriteMetadataResult::EventType: {
+                            const auto& result = *msg.Forward->Get<TEvNodeWardenWriteMetadataResult>();
+                            metadataReady = result.Outcome == NPDisk::EPDiskMetadataOutcome::OK || result.Rejected;
                             break;
+                        }
                     }
                 }
                 if (!metadataReady || PDiskByPath.at(pdisk.Record.GetPath()).Pending) {
@@ -1278,6 +1310,8 @@ namespace NKikimr::NStorage {
                     auto& result = *msg.Forward->Get<TEvNodeWardenWriteMetadataResult>();
                     result.Guid.reset();
                     result.Outcome = NPDisk::EPDiskMetadataOutcome::ERROR;
+                    result.Rejected = false;
+                    result.Record.reset();
                     break;
                 }
                 default:

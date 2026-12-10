@@ -40,13 +40,6 @@ public:
         return Underlying_->IsCancelled();
     }
 
-    bool TrySubmit(const std::function<void()>& operation) override {
-        // Driver Stop removes the root before it propagates cancellation to
-        // existing descendants. Serialize tracked admission with that removal.
-        const std::lock_guard lock(Scope_->ContextMutex_);
-        return Scope_->RootContext_ && Underlying_->TrySubmit(operation);
-    }
-
     bool Cancel() override {
         return Underlying_->Cancel();
     }

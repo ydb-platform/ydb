@@ -635,6 +635,18 @@ static TInterconnectSettings GetInterconnectSettings(const NKikimrConfig::TInter
         result.V2.MaxReadBufferSize = v2.GetMaxReadBufferSizeKB() << 10;
         result.V2.MinSerializeWindowSize = v2.GetMinSerializeWindowSizeKB() << 10;
         result.V2.MaxSerializeWindowSize = v2.GetMaxSerializeWindowSizeKB() << 10;
+        switch (v2.GetCompressionCodec()) {
+            case NKikimrConfig::TInterconnectConfig::TV2Config::NONE:
+                result.V2.CompressionCodec = TInterconnectSettings::TV2::ECompressionCodec::NONE;
+                break;
+            case NKikimrConfig::TInterconnectConfig::TV2Config::ZSTD:
+                result.V2.CompressionCodec = TInterconnectSettings::TV2::ECompressionCodec::ZSTD;
+                break;
+        }
+        result.V2.CompressionLevel = v2.GetCompressionLevel();
+        result.V2.CompressExternalDataChannel = v2.GetCompressExternalDataChannel();
+        result.V2.CompressionCrossDataCenterOnly = v2.GetCompressionCrossDataCenterOnly();
+        result.V2.CompressionMinSavingsPerMille = v2.GetCompressionMinSavingsPerMille();
     }
 
     return result;
@@ -834,6 +846,17 @@ void TBasicServicesInitializer::InitializeServices(NActors::TActorSystemSetup* s
             icCommon->ChannelsConfig = channels;
             icCommon->Settings = settings;
             icCommon->DestructorId = GetDestructActorID();
+
+            // A dynamic node takes its location from the registration; a node absent from the static table
+            // (e.g. with an external nameservice) has no known data center.
+            if (Config.GetDynamicNodeConfig().HasNodeInfo()) {
+                const auto& nodeInfo = Config.GetDynamicNodeConfig().GetNodeInfo();
+                if (nodeInfo.HasLocation()) {
+                    icCommon->LocalDataCenter = TNodeLocation(nodeInfo.GetLocation()).GetDataCenter();
+                }
+            } else if (const auto it = table->StaticNodeTable.find(NodeId); it != table->StaticNodeTable.end()) {
+                icCommon->LocalDataCenter = it->second.Location.GetDataCenter();
+            }
 
             if (settings.V2.Threads) {
                 // Create the shared v2 io_uring data-plane engine once, at startup, and publish it in Common.
@@ -1239,13 +1262,15 @@ void TImmediateControlBoardInitializer::InitializeServices(NActors::TActorSystem
 // TBSNodeWardenInitializer
 
 TBSNodeWardenInitializer::TBSNodeWardenInitializer(const TKikimrRunConfig& runConfig)
-    : IKikimrServicesInitializer(runConfig) {
+    : IKikimrServicesInitializer(runConfig)
+    , BridgeFailoverOnStartup(runConfig.BridgeFailoverOnStartup) {
 }
 
 void TBSNodeWardenInitializer::InitializeServices(NActors::TActorSystemSetup* setup,
                                                   const NKikimr::TAppData* appData) {
     setup->RegisterSubSystem<IPDiskSubsystem>(CreatePDiskSubsystem());
     TIntrusivePtr<TNodeWardenConfig> nodeWardenConfig(new TNodeWardenConfig());
+    nodeWardenConfig->BridgeFailoverOnStartup = BridgeFailoverOnStartup;
     const auto& selfHealConfig = Config.GetCmsConfig().GetSentinelConfig().GetStateStorageSelfHealConfig();
     if (const ui32 timeout = selfHealConfig.GetSelfHealStateRequestTimeout()) {
         nodeWardenConfig->SelfHealStateRequestTimeout = TDuration::MicroSeconds(timeout);

@@ -1,12 +1,9 @@
 #pragma once
 
 #include <cstdint>
-#include <functional>
 #include <map>
 #include <memory>
-#include <optional>
 #include <string>
-#include <utility>
 #include <vector>
 
 namespace NYdb::inline Dev::NMetrics {
@@ -25,14 +22,10 @@ public:
     }
 };
 
-// Optional capability for counters that can apply an arbitrary delta in O(1).
-// Writer metrics submit the whole delta in one Add call. If Add throws, the
-// effect of the call is unknown and the SDK does not replay it. For ICounter
-// implementations without this capability, Writer metrics use individual Inc
-// calls for positive updates and retain increments that have yet to be called.
-class IBulkCounter : public ICounter {
+// A counter whose Add() costs the same for any delta: it never falls back to delta calls of Inc().
+// The SDK publishes byte counts only through this interface.
+class IDeltaCounter : public ICounter {
 public:
-    void Inc() override { Add(1); }
     void Add(std::uint64_t delta) override = 0;
 };
 
@@ -53,15 +46,6 @@ public:
             Record(v);
         }
     }
-};
-
-// Keeps one scrape-time observation registered while the handle is alive.
-// A provider may invoke callbacks while holding its callback-registry lock.
-// Callbacks must not synchronously register or remove observations on that
-// provider and must not own their registration handles.
-class IObservableGauge {
-public:
-    virtual ~IObservableGauge() = default;
 };
 
 class IMetricRegistry {
@@ -88,33 +72,5 @@ public:
         const std::string& unit = {}
     ) = 0;
 };
-
-// Optional capability advertised alongside IMetricRegistry. Existing registry
-// implementations keep their ABI and can be used without this extension.
-class IObservableGaugeRegistry {
-public:
-    using TObservableGaugeCallback = std::function<std::optional<double>()>;
-
-    virtual ~IObservableGaugeRegistry() = default;
-
-    // A callback that returns nullopt skips observation for this collection.
-    // A replacement may register while its predecessor skips observations and
-    // awaits removal. Aggregate simultaneous live observations of the same
-    // name and labels before registering them.
-    virtual std::shared_ptr<IObservableGauge> ObservableGauge(
-        const std::string& name,
-        TObservableGaugeCallback callback,
-        const TLabels& labels = {},
-        const std::string& description = {},
-        const std::string& unit = {}) = 0;
-};
-
-std::shared_ptr<IObservableGauge> RegisterObservableGauge(
-    IMetricRegistry& registry,
-    const std::string& name,
-    IObservableGaugeRegistry::TObservableGaugeCallback callback,
-    const TLabels& labels = {},
-    const std::string& description = {},
-    const std::string& unit = {});
 
 } // namespace NYdb::NMetrics

@@ -30,15 +30,6 @@ const TVersionedPresetSchemas& GetPresetSchemas(NColumnShard::TColumnShard& shar
     return shard.GetIndexOptional() ? shard.GetIndexAs<TColumnEngineForLogs>().GetVersionedSchemas() : defaultSchemas;
 }
 
-TSnapshot GetSnapshot(const NColumnShard::TColumnShard& shard, const NKikimrTxDataShard::TEvKqpScan& request,
-    const NColumnShard::TSchemeShardLocalPathId& ssPathId) {
-    TSnapshot snapshot(request.GetSnapshot().GetStep(), request.GetSnapshot().GetTxId());
-    if (snapshot.IsZero()) {
-        snapshot = shard.GetLastTxSnapshot();
-    }
-    return shard.GetTablesManager().ResolveReadSnapshot(ssPathId, snapshot);
-}
-
 TConclusion<std::shared_ptr<TPKRangesFilter>> MakeRanges(
     NColumnShard::TColumnShard& shard, const NKikimrTxDataShard::TEvKqpScan& request, const ITableMetadataAccessor& tableMetadataAccessor) {
     if (!request.RangesSize()) {
@@ -55,9 +46,9 @@ TConclusion<std::shared_ptr<TPKRangesFilter>> MakeRanges(
 
 }   // namespace
 
-TConclusion<TScanTarget> BuildScanTarget(NColumnShard::TColumnShard& shard, const NKikimrTxDataShard::TEvKqpScan& request) {
+TConclusion<TScanTarget> BuildScanTarget(
+    NColumnShard::TColumnShard& shard, const NKikimrTxDataShard::TEvKqpScan& request, const TSnapshot& snapshot) {
     const NColumnShard::TSchemeShardLocalPathId ssPathId = NColumnShard::TSchemeShardLocalPathId::FromProto(request);
-    const TSnapshot snapshot = GetSnapshot(shard, request, ssPathId);
     auto accessor =
         shard.GetTablesManager().BuildTableMetadataAccessor(request.GetTablePath() ? request.GetTablePath() : "undefined", ssPathId, snapshot);
     if (accessor.IsFail()) {

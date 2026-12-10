@@ -358,7 +358,11 @@ void PrepareQuery(
             }
         }
 
-        bool canOmitOrderBy = CanOmitOrderBy(0, orderClause->OrderItems, query->GetKeyColumns());
+        bool canOmitOrderBy = CanOmitOrderBy(
+            /*keyPrefix*/ 0,
+            orderClause->OrderItems,
+            query->GetKeyColumns(),
+            mergeVersionedRows);
         if (!canOmitOrderBy) {
             query->OrderClause = std::move(orderClause);
             query->ScanOrder = EScanOrder::Unordered;

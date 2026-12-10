@@ -32,10 +32,9 @@ TWriteSession::TWriteSession(
     std::shared_ptr<TGRpcConnectionsImpl> connections,
     TDbDriverStatePtr dbDriverState,
     bool closeOnInactivePartition,
-    std::shared_ptr<TWriterMetrics> writerMetrics,
-    bool producerSubsession)
+    std::shared_ptr<TWriterMetrics> writerMetrics)
     : TContextOwner(settings, std::move(client), std::move(connections), std::move(dbDriverState), closeOnInactivePartition,
-          std::move(writerMetrics), producerSubsession)
+          std::move(writerMetrics))
 {
 }
 
@@ -53,13 +52,6 @@ std::optional<TWriteSessionEvent::TEvent> TWriteSession::GetEvent(bool block) {
 
 std::vector<TWriteSessionEvent::TEvent> TWriteSession::GetEvents(bool block, std::optional<size_t> maxEventsCount) {
     return TryGetImpl()->EventsQueue->GetEvents(block, maxEventsCount);
-}
-
-bool TWriteSession::IsDeferredPublicationRejected() {
-    if (auto impl = TryGetImpl()) {
-        return impl->IsDeferredPublicationRejected();
-    }
-    return false;
 }
 
 NThreading::TFuture<void> TWriteSession::WaitEvent() {
@@ -111,11 +103,6 @@ void TWriteSession::Write(TContinuationToken&& token, TWriteMessage&& message,
     TryGetImpl()->WriteInternal(std::move(token), std::move(message));
 }
 
-void TWriteSession::WriteFromProducer(TContinuationToken&& token, TWriteMessage&& message,
-                                      TWriterMessageMetricsPtr messageMetrics) {
-    TryGetImpl()->WriteInternal(std::move(token), std::move(message), std::move(messageMetrics));
-}
-
 bool TWriteSession::Close(TDuration closeTimeout) {
     return TryGetImpl()->Close(closeTimeout);
 }
@@ -131,7 +118,8 @@ TSimpleBlockingWriteSession::TSimpleBlockingWriteSession(
     const TWriteSessionSettings& settings,
     std::shared_ptr<TTopicClient::TImpl> client,
     std::shared_ptr<TGRpcConnectionsImpl> connections,
-    TDbDriverStatePtr dbDriverState) {
+    TDbDriverStatePtr dbDriverState,
+    std::shared_ptr<TWriterMetrics> writerMetrics) {
     auto subSettings = settings;
     if (settings.EventHandlers_.AcksHandler_) {
         LOG_LAZY(dbDriverState->Log, TLOG_WARNING, "TSimpleBlockingWriteSession: Cannot use AcksHandler, resetting.");
@@ -149,8 +137,7 @@ TSimpleBlockingWriteSession::TSimpleBlockingWriteSession(
         LOG_LAZY(dbDriverState->Log, TLOG_WARNING, "TSimpleBlockingWriteSession: Cannot use CommonHandler, resetting.");
         subSettings.EventHandlers_.CommonHandler({});
     }
-    Writer = std::make_shared<TWriteSession>(subSettings, client, connections, dbDriverState, false,
-        client->CreateWriterMetrics(settings), false);
+    Writer = std::make_shared<TWriteSession>(subSettings, client, connections, dbDriverState, false, std::move(writerMetrics));
     Writer->Start(TDuration::Zero());
 }
 
@@ -168,18 +155,16 @@ bool TSimpleBlockingWriteSession::Write(
 
 bool TSimpleBlockingWriteSession::Write(
     TWriteMessage&& message, TTransactionBase* tx, const TDuration& blockTimeout) {
-    auto impl = Writer->TryGetImpl();
-    TWriteSessionImpl::TBufferWaiter bufferWait(*impl);
-    auto continuationToken = NDetail::WaitForToken(*Writer, Closed, blockTimeout, [&] { bufferWait.Begin(); });
-    const auto bufferWaitStart = bufferWait.TakeStart();
+    auto continuationToken = WaitForToken(blockTimeout);
     if (continuationToken.has_value()) {
-        if (tx) {
-            message.Tx(*tx);
-        }
-        impl->WriteInternal(std::move(*continuationToken), std::move(message), {}, bufferWaitStart);
+        Writer->Write(std::move(*continuationToken), std::move(message), tx);
         return true;
     }
     return false;
+}
+
+std::optional<TContinuationToken> TSimpleBlockingWriteSession::WaitForToken(const TDuration& timeout) {
+    return NDetail::WaitForToken(*Writer, Closed, timeout);
 }
 
 TWriterCounters::TPtr TSimpleBlockingWriteSession::GetCounters() {

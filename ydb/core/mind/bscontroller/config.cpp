@@ -28,7 +28,7 @@ namespace NKikimr::NBsController {
 
             void Execute() {
                 ApplyUpdates();
-                PublishHeapAllocatorOverrides();
+                PublishVDiskOverrides();
 
                 for (auto &pair : Services) {
                     const TNodeId &nodeId = pair.first;
@@ -86,10 +86,10 @@ namespace NKikimr::NBsController {
             // of every VDisk, donors included, whose pool override may have changed: groups of pools with a changed
             // override and groups moved to another pool. Group generation stays put, and a running VDisk keeps the
             // mode it latched.
-            void PublishHeapAllocatorOverrides() {
+            void PublishVDiskOverrides() {
                 THashSet<TGroupId> groups;
                 const auto& storagePoolGroups = State.StoragePoolGroups.Get();
-                for (const TBoxStoragePoolId& poolId : State.HeapAllocatorNumLeadingDisksChanged) {
+                for (const TBoxStoragePoolId& poolId : State.VDiskOverridesChanged) {
                     for (auto it = storagePoolGroups.lower_bound({poolId, Min<TGroupId>()});
                             it != storagePoolGroups.end() && it->first == poolId; ++it) {
                         groups.insert(it->second);
@@ -254,9 +254,7 @@ namespace NKikimr::NBsController {
                     const TStoragePoolInfo& pool = State.StoragePools.Get().at(group->StoragePoolId);
                     item.SetStoragePoolName(pool.Name);
                     item.SetGroupSizeInUnits(group->GroupSizeInUnits);
-                    if (pool.VDiskHeapAllocatorNumLeadingDisks) {
-                        item.SetVDiskHeapAllocatorNumLeadingDisks(*pool.VDiskHeapAllocatorNumLeadingDisks);
-                    }
+                    pool.FillVDiskOverrides(&item);
 
                     const TVSlotFinder vslotFinder{[this](TVSlotId vslotId, auto&& callback) {
                         if (const TVSlotInfo *vslot = State.VSlots.Find(vslotId)) {
@@ -448,6 +446,13 @@ namespace NKikimr::NBsController {
                 TGroupInfo *group = state.Groups.FindForUpdate(groupId);
                 Y_ABORT_UNLESS(group);
                 ++group->Generation;
+                if (group->IsBackupPileMember()) {
+                    NKikimrBlobDepot::TBlobDepotConfig config;
+                    Y_ABORT_UNLESS(group->BlobDepotConfig && config.ParseFromString(*group->BlobDepotConfig));
+                    config.SetBridgeGroupGeneration(group->Generation);
+                    group->BlobDepotConfig = config.SerializeAsString();
+                    group->NeedAlter = true;
+                }
                 for (const TVSlotInfo *slot : group->VDisksInGroup) {
                     if (slot->GroupGeneration != group->Generation) {
                         TVSlotInfo *mutableSlot = state.VSlots.FindForUpdate(slot->VSlotId);
@@ -854,8 +859,8 @@ namespace NKikimr::NBsController {
                     if (NKikimr::IsDynamicGroup(groupId)) {
                         const TNodeId nodeId = overlay->second->VSlotId.NodeId;
                         auto& node = GetNode(nodeId);
-                        if (node.ConnectedServerId && node.GroupsRequested.insert(groupId).second) {
-                            GroupToNode.emplace(groupId, nodeId);
+                        if (node.ConnectedServerId) {
+                            SubscribeNodeToGroup(nodeId, node, groupId);
                         }
                     }
                 }
@@ -1146,7 +1151,17 @@ namespace NKikimr::NBsController {
 
         void TBlobStorageController::TConfigState::CheckBridgedPartDataRestorable(const TGroupInfo& group,
                 const TBlobStorageGroupInfo::TGroupVDisks& dataless) const {
-            if (!group.BridgePileId || !group.BridgeProxyGroupId || !BridgeInfo) {
+            if (!BridgeInfo) {
+                return;
+            }
+            if (!group.BridgePileId || !group.BridgeProxyGroupId) {
+                const auto& pool = StoragePools.Get().at(group.StoragePoolId);
+                // A surviving BlobDepot mapping cannot restore a payload lost from its physical channel group.
+                if (const auto* pile = pool.GetBackupPile(BridgeInfo.get()); pile && pool.ProvidesBackupChannels(*pile) &&
+                        !group.Topology->QuorumChecker->CheckFailModelForGroup(dataless)) {
+                    throw TExError() << "GroupId# " << group.ID << " backs BlobDepot channels in backup pile '" << pile->Name
+                        << "', the change would leave it unable to restore its data from its pile";
+                }
                 return;
             }
             // The part of the pile taking part in data quorum keeps its sync stage, and the pile its state, whatever
@@ -1450,6 +1465,9 @@ namespace NKikimr::NBsController {
 
             pb->SetKind(pool.Kind);
             pb->SetBridgeMode(pool.BridgeMode);
+            if (pool.BackupPileName) {
+                pb->SetBackupPileName(*pool.BackupPileName);
+            }
             pb->SetNumGroups(pool.NumGroups);
             pb->SetRandomizeGroupMapping(pool.RandomizeGroupMapping);
             if (pool.DefaultGroupSizeInUnits != 0) {
@@ -1472,11 +1490,12 @@ namespace NKikimr::NBsController {
         }
 
         void TBlobStorageController::Serialize(NKikimrBlobStorage::TStoragePoolSettings *pb, const TStoragePoolInfo &pool) {
-            if (pool.VDiskHeapAllocatorNumLeadingDisks) {
-                pb->SetVDiskHeapAllocatorNumLeadingDisks(*pool.VDiskHeapAllocatorNumLeadingDisks);
-            }
+            pool.FillVDiskOverrides(pb);
             if (pool.TargetInvariant) {
                 pb->SetTargetInvariant(*pool.TargetInvariant);
+            }
+            if (pool.MinHugeBlobSizeInBytes) {
+                pb->SetMinHugeBlobSizeInBytes(*pool.MinHugeBlobSizeInBytes);
             }
         }
 
@@ -1781,6 +1800,9 @@ namespace NKikimr::NBsController {
             group->SetGroupID(groupInfo.ID.GetRawId());
             group->SetGroupGeneration(groupInfo.Generation);
             group->SetStoragePoolName(poolInfo.Name);
+            if (poolInfo.MinHugeBlobSizeInBytes) {
+                group->SetMinHugeBlobSizeInBytes(*poolInfo.MinHugeBlobSizeInBytes);
+            }
 
             group->SetEncryptionMode(groupInfo.EncryptionMode.GetOrElse(0));
             group->SetLifeCyclePhase(groupInfo.LifeCyclePhase.GetOrElse(0));

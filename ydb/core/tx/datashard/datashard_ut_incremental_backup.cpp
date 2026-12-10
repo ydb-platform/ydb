@@ -12,8 +12,6 @@
 #include <ydb/public/lib/value/value.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/datastreams/datastreams.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
-#include <ydb/public/sdk/cpp/src/client/persqueue_public/persqueue.h>
-
 #include <library/cpp/digest/md5/md5.h>
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/json/json_writer.h>
@@ -34,7 +32,6 @@ using namespace NDataShard::NKqpHelpers;
 using namespace Tests;
 
 Y_UNIT_TEST_SUITE(IncrementalBackup) {
-    using namespace NYdb::NPersQueue;
     using namespace NYdb::NDataStreams::V1;
 
     using TCdcStream = TShardedTableOptions::TCdcStream;

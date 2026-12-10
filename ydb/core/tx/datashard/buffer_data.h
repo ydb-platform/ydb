@@ -4,6 +4,8 @@
 #include <ydb/core/scheme/scheme_tablecell.h>
 #include <ydb/core/tx/tx_proxy/upload_rows.h>
 
+#include <library/cpp/monlib/dynamic_counters/counters.h>
+
 namespace NKikimr::NDataShard {
 
 // TODO: move to tx/datashard/build_index/
@@ -11,6 +13,15 @@ class TBufferData: public TNonCopyable {
 public:
     TBufferData()
         : Rows{std::make_shared<NTxProxy::TUploadRows>()} {
+    }
+
+    ~TBufferData() {
+        UpdateBufferBytes(-static_cast<i64>(BufferBytes));
+    }
+
+    void TrackBufferBytes(NMonitoring::TDynamicCounters::TCounterPtr counter) {
+        Y_ENSURE(IsEmpty());
+        BufferBytesCounter = std::move(counter);
     }
 
     std::shared_ptr<NTxProxy::TUploadRows> GetRowsData() const {
@@ -37,6 +48,10 @@ public:
         Y_ENSURE(this != &other);
         Y_ENSURE(other.IsEmpty());
         other.Rows.swap(Rows);
+        if (BufferBytesCounter != other.BufferBytesCounter) {
+            UpdateBufferBytes(-static_cast<i64>(BufferBytes));
+            other.UpdateBufferBytes(BufferBytes);
+        }
         other.BufferBytes = std::exchange(BufferBytes, 0);
         other.RowCellBytes = std::exchange(RowCellBytes, 0);
         other.LastKey = std::exchange(LastKey, {});
@@ -44,6 +59,7 @@ public:
 
     void Clear() {
         Rows->clear();
+        UpdateBufferBytes(-static_cast<i64>(BufferBytes));
         BufferBytes = 0;
         RowCellBytes = 0;
         LastKey = {};
@@ -56,7 +72,9 @@ public:
     void AddRow(TConstArrayRef<TCell> rowKey, TConstArrayRef<TCell> rowValue, TString&& rowValueSerialized,  TConstArrayRef<TCell> originalKey = {}) {
         RowCellBytes += CountRowCellBytes(rowKey, rowValue);
         Rows->emplace_back(TSerializedCellVec{rowKey}, std::move(rowValueSerialized));
-        BufferBytes += Rows->back().first.GetBuffer().size() + Rows->back().second.size();
+        const auto bytes = Rows->back().first.GetBuffer().size() + Rows->back().second.size();
+        BufferBytes += bytes;
+        UpdateBufferBytes(bytes);
         LastKey = TSerializedCellVec{originalKey};
     }
 
@@ -73,6 +91,13 @@ public:
     }
 
 private:
+    void UpdateBufferBytes(i64 delta) {
+        if (BufferBytesCounter) {
+            *BufferBytesCounter += delta;
+        }
+    }
+
+    NMonitoring::TDynamicCounters::TCounterPtr BufferBytesCounter;
     std::shared_ptr<NTxProxy::TUploadRows> Rows;
     ui64 BufferBytes = 0;
     ui64 RowCellBytes = 0;

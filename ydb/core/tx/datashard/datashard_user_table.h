@@ -645,7 +645,15 @@ struct TUserTable : public TThrRefBase {
     ui64 GetTableSchemaVersion() const { return TableSchemaVersion; }
     void SetTableSchemaVersion(ui64 schemaVersion);
     bool ResetTableSchemaVersion();
+    void InitiateGeneratedColumnBuild(ui32 columnId, ui64 buildIndexId);
+
+    enum class EColumnBuildOutcome {
+        Apply,
+        Cancel,
+    };
+
     bool FinishColumnBuilding();
+    bool FinishColumnBuilding(ui32 columnId, ui64 buildIndexId, EColumnBuildOutcome outcome);
 
     NKikimrSchemeOp::TTableDetailedMetricsSettings::EMetricsLevel GetDetailedMetricsLevel() const {
         return DetailedMetricsLevel;

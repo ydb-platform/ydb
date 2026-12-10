@@ -1227,6 +1227,7 @@ struct Schema : NIceDb::Schema {
         // (propagates LoadSplitLineageDepth at op completion). Absent (pre-upgrade
         // rows) = false = does not deepen.
         struct LoadSplitLineage : Column<18, NScheme::NTypeIds::Bool> {};
+        struct BuildColumnId : Column<19, NScheme::NTypeIds::Uint32> {};
 
         using TKey = TableKey<TxId, TxPartId>;
         using TColumns = TableColumns<
@@ -1247,7 +1248,8 @@ struct Schema : NIceDb::Schema {
             PlanStep,
             NeedUpdateObject,
             NeedSyncHive,
-            LoadSplitLineage
+            LoadSplitLineage,
+            BuildColumnId
         >;
     };
 
@@ -2120,6 +2122,9 @@ struct Schema : NIceDb::Schema {
         struct FamilyName : Column<6, NScheme::NTypeIds::String> {};
         struct DefaultFromSequence : Column<7, NScheme::NTypeIds::Utf8> {};
         struct BitReverseSequenceValue : Column<8, NScheme::NTypeIds::Bool> {};
+        struct DefaultFromExpression : Column<9, NScheme::NTypeIds::String> {};
+        struct BuildColumnId : Column<10, NScheme::NTypeIds::Uint32> {};
+        struct GeneratedProgram : Column<11, NScheme::NTypeIds::String> {};
 
         using TKey = TableKey<Id, ColumnNo>;
         using TColumns = TableColumns<
@@ -2130,7 +2135,10 @@ struct Schema : NIceDb::Schema {
             NotNull,
             FamilyName,
             DefaultFromSequence,
-            BitReverseSequenceValue
+            BitReverseSequenceValue,
+            DefaultFromExpression,
+            BuildColumnId,
+            GeneratedProgram
         >;
     };
 

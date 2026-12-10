@@ -3031,6 +3031,77 @@ Y_UNIT_TEST_SUITE(SetNotNullTest) {
         TestCheckColumnsNotNull(runtime, tablePath, {{"value", true}});
     }
 
+    Y_UNIT_TEST_TWIN(ShouldRetryStepWhenBackupCopyEndsBeforeRefusalIsHandled, Unlocking) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+              Name: "Table"
+              Columns { Name: "key"   Type: "Uint32" }
+              Columns { Name: "value" Type: "Utf8"   }
+              KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> step(runtime, [](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.TransactionSize() == 0) {
+                return false;
+            }
+            const auto& transaction = record.GetTransaction(0);
+            if (Unlocking) {
+                return transaction.GetOperationType() == NKikimrSchemeOp::ESchemeOpDropLock;
+            }
+            const auto& columns = transaction.GetAlterTable().GetColumns();
+            return transaction.GetOperationType() == NKikimrSchemeOp::ESchemeOpAlterTable && !columns.empty()
+                && columns[0].HasSetNotNullInProgress() && !columns[0].GetSetNotNullInProgress();
+        });
+        const ui64 setConstraintTxId = ++txId;
+        AsyncSetColumnConstraint(runtime, setConstraintTxId, TTestTxConfig::SchemeShard,
+            "/MyRoot", "/MyRoot/Table", {"value"});
+        runtime.WaitFor("step proposed", [&] { return !step.empty(); });
+        const ui64 stepTxId = step[0]->Get()->Record.GetTxId();
+
+        TBlockEvents<TEvDataShard::TEvProposeTransaction> copyPropose(runtime);
+        const ui64 copyTxId = ++txId;
+        AsyncConsistentCopyTables(runtime, copyTxId, "/MyRoot", R"(
+            CopyTableDescriptions {
+                SrcPath: "/MyRoot/Table"
+                DstPath: "/MyRoot/TableBackup"
+                IsBackup: true
+            }
+        )");
+        runtime.WaitFor("block copy propose to datashards", [&] { return !copyPropose.empty(); });
+
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> stepResult(runtime, [&](const auto& ev) {
+            return ev->Get()->Record.GetTxId() == stepTxId;
+        });
+        step.Stop().Unblock();
+        runtime.WaitFor("step refused", [&] { return !stepResult.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(stepResult[0]->Get()->Record.GetStatus()),
+            static_cast<int>(NKikimrScheme::StatusMultipleModifications));
+
+        copyPropose.Stop().Unblock();
+        env.TestWaitNotification(runtime, copyTxId);
+
+        // when
+        stepResult.Stop().Unblock();
+        env.TestWaitNotification(runtime, setConstraintTxId, TTestTxConfig::SchemeShard);
+
+        // then
+        TestCheckColumnsNotNull(runtime, "/MyRoot/Table", {{"value", true}});
+        for (const auto& column : DescribePath(runtime, "/MyRoot/Table").GetPathDescription().GetTable().GetColumns()) {
+            UNIT_ASSERT_C(!column.GetSetNotNullInProgress(), column.ShortDebugString());
+        }
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "extra" Type: "Uint64" }
+        )");
+        env.TestWaitNotification(runtime, txId);
+    }
+
     Y_UNIT_TEST(SetNotNullWithUsualSchemeOperation) {
         // As an example of a 'usual' scheme operation, this test uses TRUNCATE TABLE.
 

@@ -249,7 +249,7 @@ public:
             }
 
             auto it = Self->PathsById.find(operationInfo.TablePathId);
-            if (it == Self->PathsById.end() || it->second->PathState != NKikimrSchemeOp::EPathStateCopying) {
+            if (it == Self->PathsById.end() || Self->TxIdToSetColumnConstraintOperations.contains(it->second->LastTxId)) {
                 return false;
             }
 

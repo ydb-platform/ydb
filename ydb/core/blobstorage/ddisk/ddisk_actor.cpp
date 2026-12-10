@@ -437,6 +437,7 @@ namespace {
             return;
         }
         Broken = true;
+        PersistentBufferRestoreAlternatives.clear();
         BrokenReason = reason
             ? std::move(reason)
             : TString("DDisk is broken");
@@ -844,6 +845,7 @@ namespace {
             return;
         }
         Stopping = true;
+        PersistentBufferRestoreAlternatives.clear();
         PDiskOwnerLost = pdiskOwnerLost;
         HealthStoppingReason = reason;
         PublishHealth();

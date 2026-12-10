@@ -201,4 +201,58 @@ void TTopicMetricsSource::TNode::ReleaseCounter(TCounter& counter) noexcept {
     counter.Instrument.reset();
 }
 
+void TTopicMetricsSource::TDurationHistogram::Record(double seconds) noexcept {
+    {
+        std::lock_guard guard(Lock);
+        if (Pending.size() == MaxPendingSamples) {
+            return; // the export thread lags behind: the sample is dropped
+        }
+        Pending.push_back(seconds);
+    }
+    MarkDirty(); // after the lock: marking may take the exporter mutex
+}
+
+bool TTopicMetricsSource::TDurationHistogram::Export(size_t& budget, bool final) {
+    if (Batch.empty()) {
+        std::lock_guard guard(Lock);
+        Batch.swap(Pending);
+    }
+    if (Batch.empty()) {
+        return true;
+    }
+    if (!Refused && !Instrument) {
+        if (!budget) {
+            return false;
+        }
+        --budget;
+        try {
+            // The bucket boundaries of ydb.client.operation.duration.
+            Instrument = Owner.Registry->Histogram(std::string(Name), {0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 10},
+                BaseLabels(), std::string(Description), std::string(NObs::MetricUnit::kSeconds));
+            Refused = !Instrument; // null: the registry does not provide this histogram
+        } catch (...) {
+            if (!final) {
+                MarkDirty(); // transient: the batch waits for the next cycle
+                return false;
+            }
+            Refused = true; // no later pass retries: the batch is dropped
+        }
+    }
+    if (!Refused && !budget) {
+        return false;
+    }
+    // Offered once: a registry that throws may have recorded a part of it. The pass catches the throw.
+    const auto batch = std::exchange(Batch, {});
+    if (!Refused) {
+        --budget;
+        Instrument->RecordMany(batch);
+    }
+    std::lock_guard guard(Lock);
+    return Pending.empty(); // samples recorded while an earlier batch waited need another visit
+}
+
+void TTopicMetricsSource::TDurationHistogram::Release() noexcept {
+    Instrument.reset();
+}
+
 } // namespace NYdb::NTopic

@@ -578,7 +578,7 @@ Y_UNIT_TEST_SUITE(BridgeGet) {
             UNIT_ASSERT_VALUES_EQUAL(res->Responses[i].Buffer.ConvertToString(), data[i]);
         }
         UNIT_ASSERT_VALUES_EQUAL_C(res->Responses[1].Status, NKikimrProto::ERROR, res->ToString());
-        UNIT_ASSERT(res->Responses[1].Keep);
+        UNIT_ASSERT(!res->Responses[1].Keep);
         UNIT_ASSERT(res->Responses[1].DoNotKeep);
     }
 
@@ -639,7 +639,7 @@ Y_UNIT_TEST_SUITE(BridgeGet) {
 
         NBridgeTest::CheckGetResult(*result->Get<TEvBlobStorage::TEvGetResult>(), data);
         const auto& response = result->Get<TEvBlobStorage::TEvGetResult>()->Responses[0];
-        UNIT_ASSERT(response.Keep);
+        UNIT_ASSERT(!response.Keep);
         UNIT_ASSERT(response.DoNotKeep);
     }
 

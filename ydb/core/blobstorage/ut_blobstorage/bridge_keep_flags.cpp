@@ -383,7 +383,7 @@ namespace {
         const auto& r = res->Get()->Responses[0];
         UNIT_ASSERT_VALUES_EQUAL(r.Id, id);
         UNIT_ASSERT_VALUES_EQUAL(r.Status, otherStatus == NKikimrProto::NODATA ? NKikimrProto::OK : NKikimrProto::ERROR);
-        UNIT_ASSERT_C(r.Keep, "merge lost Keep from the other pile");
+        UNIT_ASSERT_C(!r.Keep, "DoNotKeep must suppress Keep from another pile");
         UNIT_ASSERT_C(r.DoNotKeep, "merge lost DoNotKeep from the other pile");
         env.Runtime->FilterFunction = {};
     }

@@ -6,6 +6,7 @@
 
 #include <ydb/public/sdk/cpp/src/client/impl/observability/constants.h>
 
+#include <algorithm>
 #include <optional>
 #include <string>
 #include <utility>
@@ -45,6 +46,8 @@ TWriterMetrics::TWriterMetrics(std::shared_ptr<NObs::TMetricExporter> exporter,
     , Buffer(*this, bufferLimit)
     , BufferWait(*this, NObs::MetricName::kTopicWriterBufferWaitDuration,
         NObs::MetricDescription::kTopicWriterBufferWaitDuration)
+    , AckDuration(*this, NObs::MetricName::kTopicWriterMessageAckDuration,
+        NObs::MetricDescription::kTopicWriterMessageAckDuration)
 {
 }
 
@@ -109,6 +112,109 @@ bool TWriterMetrics::TBuffer::ExportUsed(double value, size_t& budget, bool fina
 void TWriterMetrics::TBuffer::Release() noexcept {
     UsedGauge.reset();
     LimitGauge.reset();
+}
+
+void TWriterMetrics::TDelivery::PublishLocked() noexcept {
+    Age->Oldest.store(Unfinished.empty() ? TClock::time_point::max() : Unfinished.front().AcceptedAt);
+}
+
+void TWriterMetrics::TDelivery::Accept() noexcept {
+    const auto now = TClock::now();
+    {
+        std::lock_guard guard(Lock);
+        if (Closed) {
+            return;
+        }
+        if (EarlyCompletions) {
+            --EarlyCompletions; // its completion already ran
+            return;
+        }
+        Unfinished.push_back({.AcceptedAt = now, .FirstSentAt = {}});
+        PublishLocked();
+    }
+    MarkDirty(); // the next pass registers the age gauge
+}
+
+void TWriterMetrics::TDelivery::Sent(size_t inFlight) noexcept {
+    const auto now = TClock::now();
+    std::lock_guard guard(Lock);
+    for (const auto end = std::min(inFlight, Unfinished.size()); Stamped < end; ++Stamped) {
+        Unfinished[Stamped].FirstSentAt = now; // a resend after a retry is below Stamped: not reset
+    }
+}
+
+void TWriterMetrics::TDelivery::HandOff(const void* message) noexcept {
+    const auto now = TClock::now();
+    std::lock_guard guard(Lock);
+    if (!Closed) {
+        FirstHandOff.emplace(message, now); // a resend keeps the first hand-off
+    }
+}
+
+void TWriterMetrics::TDelivery::Complete(std::uint64_t count) noexcept {
+    const auto now = TClock::now();
+    std::lock_guard guard(Lock);
+    const auto completed = static_cast<size_t>(std::min<std::uint64_t>(count, Unfinished.size()));
+    for (size_t i = 0; i < completed; ++i) {
+        if (const auto sent = Unfinished.front().FirstSentAt; sent != TClock::time_point{}) {
+            AckDuration.Record(std::chrono::duration<double>(now - sent).count());
+        }
+        Unfinished.pop_front();
+    }
+    Stamped -= std::min(Stamped, completed);
+    PublishLocked();
+}
+
+void TWriterMetrics::TDelivery::Complete(const void* message) noexcept {
+    const auto now = TClock::now();
+    std::lock_guard guard(Lock);
+    if (Closed) {
+        return;
+    }
+    if (const auto it = FirstHandOff.find(message); it != FirstHandOff.end()) {
+        AckDuration.Record(std::chrono::duration<double>(now - it->second).count());
+        FirstHandOff.erase(it); // before the record and its address are freed
+    }
+    if (Unfinished.empty()) {
+        ++EarlyCompletions;
+    } else {
+        Unfinished.pop_front();
+        PublishLocked();
+    }
+}
+
+void TWriterMetrics::TDelivery::Close() noexcept {
+    {
+        std::lock_guard guard(Lock);
+        if (std::exchange(Closed, true)) {
+            return;
+        }
+        Unfinished.clear(); // abandoned: no acknowledgement sample
+        FirstHandOff.clear();
+        Stamped = 0;
+        EarlyCompletions = 0;
+        Age->Closed.store(true); // collections stop reporting before the gauge is released
+    }
+    MarkDirty(); // the next pass releases the age gauge
+}
+
+bool TWriterMetrics::TDelivery::Export(size_t& budget, bool final) {
+    // A closed writer, and every writer at the final visit, releases the gauge.
+    return ExportGauge(AgeGauge, !final && !Age->Closed.load(), BaseLabels(),
+        NObs::MetricName::kTopicWriterSendingOldestAge, NObs::MetricDescription::kTopicWriterSendingOldestAge,
+        NObs::MetricUnit::kSeconds, budget, [age = Age]() -> std::optional<double> {
+            if (age->Closed.load()) {
+                return std::nullopt;
+            }
+            const auto oldest = age->Oldest.load();
+            return oldest == TClock::time_point::max()
+                ? 0.0
+                : std::chrono::duration<double>(TClock::now() - oldest).count();
+        });
+}
+
+void TWriterMetrics::TDelivery::Release() noexcept {
+    AgeGauge.reset();
 }
 
 } // namespace NYdb::NTopic

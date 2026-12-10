@@ -747,7 +747,7 @@ bool TProducer::TEventsWorker::TransferEventsToOutputQueue() {
             }
         }
         Producer->MessagesWritten++;
-        if (Producer->WriterMetrics) { Producer->WriterMetrics->OnWritten(1); }
+        if (Producer->WriterMetrics) { Producer->WriterMetrics->OnCompleted(&messagesWorker->GetFrontInFlightMessage()); }
         messagesWorker->HandleAck();
     };
 
@@ -1264,6 +1264,7 @@ void TProducer::TMessagesWorker::DoWork() {
                 }
 
                 Producer->Metrics.AddWriteLag((TInstant::Now() - head->CreateTimestamp.value_or(TInstant::Now())).MilliSeconds());
+                if (Producer->WriterMetrics) { Producer->WriterMetrics->OnFirstHandOff(&*head); }
                 head->Sent = true;
                 messages.pop_front();
             }
@@ -1809,7 +1810,7 @@ TCloseResult TProducer::Close(TDuration closeTimeout) {
     ShutdownFuture.Wait(CloseDeadline);
     RunUserEventLoop();
     Done.store(true);
-    if (WriterMetrics) { WriterMetrics->OnBufferClosed(); }
+    if (WriterMetrics) { WriterMetrics->OnClosed(); }
     WakeMainWorkerThread();
 
     {
@@ -1833,7 +1834,7 @@ TCloseResult TProducer::Close(TDuration closeTimeout) {
 void TProducer::NonBlockingClose() {
     Closed.store(true);
     Done.store(true);
-    if (WriterMetrics) { WriterMetrics->OnBufferClosed(); }
+    if (WriterMetrics) { WriterMetrics->OnClosed(); }
     WakeMainWorkerThread();
 }
 

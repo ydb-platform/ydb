@@ -8,7 +8,10 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <memory>
+#include <mutex>
+#include <unordered_map>
 
 namespace NYdb::inline Dev {
 
@@ -35,10 +38,29 @@ public:
         if (BufferWaited.load() != TClock::duration{}) { // a direct writer's completed wait belongs to the write it admits
             BufferWait.Record(std::chrono::duration<double>(BufferWaited.exchange({})).count());
         }
+        Delivery.Accept();
     }
 
+    // Direct writer, session lock: the `count` oldest unfinished messages are acknowledged.
     void OnWritten(std::uint64_t count) noexcept {
+        Delivery.Complete(count);
         Counts.Written.Add(count);
+    }
+
+    // Direct writer, session lock, after a send pass: the `inFlight` oldest unfinished messages were sent.
+    void OnSent(size_t inFlight) noexcept {
+        Delivery.Sent(inFlight);
+    }
+
+    // Producer, main worker: the in-flight record `message` goes to a partition session.
+    void OnFirstHandOff(const void* message) noexcept {
+        Delivery.HandOff(message);
+    }
+
+    // Producer, main worker: the head in-flight record `message` completes.
+    void OnCompleted(const void* message) noexcept {
+        Delivery.Complete(message);
+        Counts.Written.Add(1);
     }
 
     // Any thread, any lock: the writer's buffer budget changed by `delta` bytes.
@@ -47,10 +69,12 @@ public:
         Buffer.MarkDirty();
     }
 
-    // Any thread, any lock; idempotent: the writer is closed, so it leaves both buffer gauges.
-    void OnBufferClosed() noexcept {
+    // Any thread, any lock; idempotent: the writer is closed, so it leaves both buffer gauges and the age
+    // gauge, and its unfinished messages get no acknowledgement sample.
+    void OnClosed() noexcept {
         Buffer.Closed.store(true);
         Buffer.MarkDirty();
+        Delivery.Close();
     }
 
     // Direct writer, under the session lock: a continuation token is withheld because the budget is exceeded.
@@ -118,12 +142,58 @@ private:
         std::shared_ptr<NMetrics::IObservableGauge> LimitGauge;
     };
 
+    // sending.oldest_age, and the intervals of message.ack.duration.
+    class TDelivery final : public TNode {
+    public:
+        TDelivery(TWriterMetrics& owner, TDurationHistogram& ackDuration) noexcept
+            : TNode(owner)
+            , AckDuration(ackDuration)
+        {
+            Enlist();
+        }
+
+        void Accept() noexcept;
+        void Sent(size_t inFlight) noexcept;
+        void HandOff(const void* message) noexcept;
+        void Complete(std::uint64_t count) noexcept;
+        void Complete(const void* message) noexcept;
+        void Close() noexcept;
+
+    private:
+        struct TUnfinished {
+            TClock::time_point AcceptedAt;
+            TClock::time_point FirstSentAt; // direct writer; {} until the first send
+        };
+
+        // The only state the age callback captures.
+        struct TAge {
+            std::atomic<TClock::time_point> Oldest{TClock::time_point::max()}; // max: nothing unfinished
+            std::atomic<bool> Closed = false;
+        };
+
+        bool Export(size_t& budget, bool final) override;
+        void Release() noexcept override;
+        void PublishLocked() noexcept;
+
+        TDurationHistogram& AckDuration;
+        std::mutex Lock; // hooks only: never taken by a pass or a collection
+        std::deque<TUnfinished> Unfinished; // admission order
+        size_t Stamped = 0; // direct writer: Unfinished[0, Stamped) have a FirstSentAt
+        std::uint64_t EarlyCompletions = 0; // producer: completions that overtook their admission hook
+        std::unordered_map<const void*, TClock::time_point> FirstHandOff; // producer: by in-flight record
+        bool Closed = false;
+        const std::shared_ptr<TAge> Age = std::make_shared<TAge>();
+        std::shared_ptr<NMetrics::IObservableGauge> AgeGauge; // export thread only
+    };
+
     TWriterMetrics(std::shared_ptr<NObservability::TMetricExporter> exporter,
         std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels, std::uint64_t bufferLimit);
 
     TCounts Counts{*this};
     TBuffer Buffer;
     TDurationHistogram BufferWait;
+    TDurationHistogram AckDuration;
+    TDelivery Delivery{*this, AckDuration}; // after AckDuration, which it refers to
 
     std::atomic<TClock::time_point> BufferWaitStart{}; // direct writer: the first withheld token of the current wait
     std::atomic<TClock::duration> BufferWaited{}; // direct writer: a completed wait not admitted yet

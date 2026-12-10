@@ -150,6 +150,8 @@ inline constexpr std::string_view kTopicWriterSessionErrors   = "ydb.topic.write
 inline constexpr std::string_view kTopicWriterBufferUsedBytes    = "ydb.topic.writer.buffer.used.bytes";
 inline constexpr std::string_view kTopicWriterBufferLimitBytes   = "ydb.topic.writer.buffer.limit.bytes";
 inline constexpr std::string_view kTopicWriterBufferWaitDuration = "ydb.topic.writer.buffer.wait.duration";
+inline constexpr std::string_view kTopicWriterMessageAckDuration = "ydb.topic.writer.message.ack.duration";
+inline constexpr std::string_view kTopicWriterSendingOldestAge    = "ydb.topic.writer.sending.oldest_age";
 
 } // namespace MetricName
 
@@ -184,6 +186,10 @@ inline constexpr std::string_view kTopicWriterBufferUsedBytes = "Buffer budget b
 inline constexpr std::string_view kTopicWriterBufferLimitBytes = "Buffer budget limit of the Topic writer";
 inline constexpr std::string_view kTopicWriterBufferWaitDuration =
     "Time an admitted Topic writer message waited for buffer space";
+inline constexpr std::string_view kTopicWriterMessageAckDuration =
+    "Time from the first send of a Topic writer message to its acknowledgement";
+inline constexpr std::string_view kTopicWriterSendingOldestAge =
+    "Age of the oldest message accepted by the Topic writer and not yet acknowledged";
 
 } // namespace MetricDescription
 

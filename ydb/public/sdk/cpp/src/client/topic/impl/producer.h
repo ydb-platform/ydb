@@ -35,11 +35,6 @@ private:
 
     using WriteSessionPtr = std::shared_ptr<IWriteSession>;
 
-    struct TWatermarkObservation {
-        std::uint64_t SeqNo;
-        TWriterMetrics::TClock::time_point ReceivedAt;
-    };
-
     struct TPartitionInfo {
         using TSelf = TPartitionInfo;
 
@@ -53,7 +48,7 @@ private:
         FLUENT_SETTING_DEFAULT(bool, Locked, false);
         FLUENT_SETTING_DEFAULT(NThreading::TFuture<void>, Future, NThreading::MakeFuture());
 
-        std::optional<TWatermarkObservation> CachedMaxSeqNo;
+        std::optional<std::uint64_t> CachedMaxSeqNo;
     };
 
     struct TMessageInfo {
@@ -179,8 +174,7 @@ private:
 
         void AddMessage(const std::string& key, const std::string& choosePartitionKey, TWriteMessage&& message, std::uint32_t partition);
         void AddMessage(TMessageInfo&& message);
-        void ScheduleResendMessages(std::uint32_t partition, std::uint64_t afterSeqNo,
-            const std::vector<TWatermarkObservation>& observations);
+        void ScheduleResendMessages(std::uint32_t partition, std::uint64_t afterSeqNo);
         void RebuildPendingMessagesIndex(std::uint32_t partition);
         void HandleAck();
         void HandleContinuationToken(std::uint32_t partition, TContinuationToken&& continuationToken);
@@ -224,7 +218,7 @@ private:
         std::unordered_map<std::uint32_t, NThreading::TFuture<uint64_t>> InitGetMaxSeqNoFutures;
 
         std::mutex InitLock;
-        std::vector<std::pair<std::uint32_t, TWriterMetrics::TClock::time_point>> GotInitSeqNoPartitions;
+        std::vector<std::uint32_t> GotInitSeqNoPartitions;
 
         friend class TProducer;
     };
@@ -242,8 +236,7 @@ private:
         };
 
         void MoveTo(EState state);
-        void UpdateMaxSeqNo(std::uint32_t partitionId, std::uint64_t maxSeqNo,
-            TWriterMetrics::TClock::time_point receivedAt);
+        void UpdateMaxSeqNo(std::uint32_t partitionId, std::uint64_t maxSeqNo);
         void LaunchGetMaxSeqNoFutures(std::unique_lock<std::mutex>& lock);
         void HandleDescribeResult();
 
@@ -264,8 +257,7 @@ private:
         std::vector<WrappedWriteSessionPtr> WriteSessionsToCloseOnError;
         std::vector<std::uint32_t> WriteSessionPartitionsToDestroy;
         std::vector<NThreading::TFuture<uint64_t>> GetMaxSeqNoFutures;
-        std::unordered_map<std::uint32_t, TWatermarkObservation> CachedMaxSeqNos;
-        std::vector<TWatermarkObservation> WatermarkObservations;
+        std::unordered_map<std::uint32_t, std::uint64_t> CachedMaxSeqNos;
         mutable std::mutex Lock;
         std::uint64_t NotReadyFutures = 0;
         size_t Retries = 0;
@@ -396,7 +388,6 @@ private:
     void RunMainWorkerLoop();
     void RunMainWorkerAcquired(std::int64_t owner);
 
-    void CloseWriterGauges() noexcept;
     void NonBlockingClose();
 
     void SetCloseDeadline(const TDuration& closeTimeout);

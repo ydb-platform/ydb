@@ -2210,6 +2210,7 @@ void TWriteSessionImpl::SendImpl() {
         const size_t requestMemoryUsage = clientMessage.SpaceUsedLong();
         WriteToProcessorImpl(std::move(clientMessage), requestMemoryUsage);
     }
+    if (WriterMetrics) { WriterMetrics->OnSent(SentOriginalMessages.size()); }
 }
 
 // Client method, no Lock
@@ -2340,7 +2341,7 @@ auto TWriteSessionImpl::AbortImpl() -> TPendingWrites {
     if (Aborting.exchange(1)) {
         return {};
     }
-    if (WriterMetrics) { WriterMetrics->OnBufferClosed(); }
+    if (WriterMetrics) { WriterMetrics->OnClosed(); }
     LOG_LAZY(DbDriverState->Log, TLOG_DEBUG, LogPrefixImpl() << "Write session: aborting");
     ++ConnectionGeneration;
     Cancel(DescribePartitionContext);

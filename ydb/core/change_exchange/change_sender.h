@@ -123,7 +123,7 @@ class TChangeSender {
     void RequestRecords();
     void SendRecords();
     void SendPreparedRecords(ui64 partitionId);
-    void ReEnqueueRecords(ui64 partitionId, const TSender& sender);
+    void ReEnqueueRecords(const TSender& sender);
 
     TBroadcast& EnsureBroadcast(const IChangeRecord::TPtr& record);
     bool AddBroadcastPartition(ui64 order, ui64 partitionId);

@@ -1592,6 +1592,13 @@ private:
             PersistImportItemState(db, *importInfo, itemIdx);
 
             if (importInfo->State != EState::Waiting) {
+                // Let cancel finish instead of waiting if failure arrives after it
+                if (importInfo->State == EState::Cancellation && TryFinishCancelledImport(db, *importInfo)) {
+                    SendNotificationsIfFinished(importInfo);
+                    if (importInfo->IsFinished()) {
+                        AuditLogImportEnd(*importInfo.Get(), Self);
+                    }
+                }
                 return;
             }
         } else if (issue) {
@@ -1816,14 +1823,15 @@ private:
 
                 case EState::FinalizeImport:
                     // A cancelled import keeps the created tables; their temporary compaction
-                    // policy must still be restored (or the pending alter waited for).
-                    if (!GetImportItemPolicyResetTables(*importInfo, itemIdx).empty()) {
-                        if (item.WaitTxId != InvalidTxId) {
-                            Self->TxIdToImport[item.WaitTxId] = {importInfo->Id, itemIdx};
-                            SubscribeTx(*importInfo, itemIdx);
-                        } else {
-                            AllocateTxId(*importInfo, itemIdx);
-                        }
+                    // policy must still be restored (or the pending alter waited for). The alter may
+                    // have committed before its notification was processed, so reattach to the
+                    // persisted transaction even when the policy already matches: otherwise the
+                    // cancellation would wait for an id that nothing reports anymore.
+                    if (item.WaitTxId != InvalidTxId) {
+                        Self->TxIdToImport[item.WaitTxId] = {importInfo->Id, itemIdx};
+                        SubscribeTx(*importInfo, itemIdx);
+                    } else if (!GetImportItemPolicyResetTables(*importInfo, itemIdx).empty()) {
+                        AllocateTxId(*importInfo, itemIdx);
                     }
                     break;
 
@@ -2489,6 +2497,8 @@ private:
             }
 
             if (txId == InvalidTxId) {
+                item.SubState = ESubState::AllocateTxId;
+
                 if (cancelResetOnly && item.State == EState::FinalizeImport) {
                     if (conflict) {
                         // The operation that conflicted with the reset has just finished: retry
@@ -2619,10 +2629,19 @@ private:
             }
 
             if (txId == InvalidTxId) {
+                item.SubState = ESubState::AllocateTxId;
                 item.Issue = GetIssues(record);
                 Self->PersistImportItemState(db, *importInfo, itemIdx);
 
                 if (importInfo->State != EState::Waiting) {
+                    if (importInfo->State == EState::Cancellation &&
+                        TryFinishCancelledImport(db, *importInfo))
+                    {
+                        SendNotificationsIfFinished(importInfo);
+                        if (importInfo->IsFinished()) {
+                            AuditLogImportEnd(*importInfo.Get(), Self);
+                        }
+                    }
                     return;
                 }
 

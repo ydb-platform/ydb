@@ -3572,6 +3572,22 @@ void TPersQueue::Handle(TEvPersQueue::TEvProposeTransaction::TPtr& ev, const TAc
 
     switch (event.GetTxBodyCase()) {
     case NKikimrPQ::TEvProposeTransaction::kData:
+        if (IsTopicMutateDisabled(ctx)
+            && !Txs.contains(event.GetTxId())
+            && !AnyOf(EvProposeTransactionQueue, [&](const auto& pending) {
+                return pending->GetRecord().GetTxId() == event.GetTxId();
+            }))
+        {
+            // Retries of accepted proposals must continue the transaction protocol.
+            const TString reason = "Topic mutations are temporarily disabled";
+            ev->Get()->ExecuteSpan.EndError(reason);
+            SendProposeTransactionAbort(ActorIdFromProto(event.GetSourceActor()),
+                                       event.GetTxId(),
+                                       NKikimrPQ::TError::ERROR,
+                                       reason,
+                                       ctx);
+            return;
+        }
         HandleDataTransaction(ev->Release(), ctx);
         break;
     case NKikimrPQ::TEvProposeTransaction::kConfig:

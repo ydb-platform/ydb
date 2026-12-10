@@ -35,6 +35,7 @@ from github_actions.export_github_job_metrics import (
     list_repo_runs,
     list_run_jobs,
 )
+from github_actions.github_api import fetch_rate_limit, print_rate_limit
 
 DEFAULT_TABLE_PATH = "analytics/ci_capacity"
 TABLE_CONFIG_KEY = "ci_capacity"
@@ -810,47 +811,62 @@ def parse_args(argv=None) -> argparse.Namespace:
 
 def main(argv=None) -> int:
     args = parse_args(argv)
-    now = datetime.now(timezone.utc).replace(microsecond=0)
-    token = iam_token()
-    limits = fetch_quota(args.cloud_id, token)
-    instances = fetch_instances(args.cloud_id, token)
-    github_ok, pairs = True, []
+    limits_before = None
     try:
-        if not ensure_github_token():
-            raise RuntimeError("GITHUB_TOKEN is unset and gh auth token failed")
-        ghrun_n = sum(
-            1 for instance in instances
-            if isinstance(instance, dict) and instance.get("status") in (None, "RUNNING") and is_ghrun(instance)
+        if ensure_github_token():
+            limits_before = fetch_rate_limit()
+            print_rate_limit("GitHub rate limit before", limits_before)
+    except Exception as exc:  # noqa: BLE001
+        print("Warning: could not read GitHub rate limit: %s" % exc)
+    try:
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        token = iam_token()
+        limits = fetch_quota(args.cloud_id, token)
+        instances = fetch_instances(args.cloud_id, token)
+        github_ok, pairs = True, []
+        try:
+            if not ensure_github_token():
+                raise RuntimeError("GITHUB_TOKEN is unset and gh auth token failed")
+            ghrun_n = sum(
+                1 for instance in instances
+                if isinstance(instance, dict) and instance.get("status") in (None, "RUNNING") and is_ghrun(instance)
+            )
+            last_incomplete = None
+            for attempt in range(1, GITHUB_JOB_LIST_ATTEMPTS + 1):
+                pairs = collect_open_jobs(args.org, args.repo)
+                busy_n, queued_n = count_assigned_and_queued(pairs)
+                if not github_jobs_incomplete(ghrun_n, busy_n, queued_n):
+                    last_incomplete = None
+                    break
+                last_incomplete = IncompleteGitHubJobs(
+                    "in_progress jobs cover %s/%s runners while %s jobs are queued" % (busy_n, ghrun_n, queued_n)
+                )
+                print(
+                    "Warning: GitHub job list attempt %s/%s: %s"
+                    % (attempt, GITHUB_JOB_LIST_ATTEMPTS, last_incomplete)
+                )
+            if last_incomplete:
+                raise last_incomplete
+        except Exception as exc:  # noqa: BLE001 — quota snapshot is still worth storing
+            github_ok, pairs = False, None
+            print("Warning: GitHub jobs were not loaded (%s); runners are state=unknown" % exc)
+        specs, default = load_label_footprints()
+        rows = build_snapshot_rows(
+            now, limits, instances, pairs, load_fit_footprints(specs=specs, default=default),
+            github_ok, label_specs=specs, label_default=default,
         )
-        last_incomplete = None
-        for attempt in range(1, GITHUB_JOB_LIST_ATTEMPTS + 1):
-            pairs = collect_open_jobs(args.org, args.repo)
-            busy_n, queued_n = count_assigned_and_queued(pairs)
-            if not github_jobs_incomplete(ghrun_n, busy_n, queued_n):
-                last_incomplete = None
-                break
-            last_incomplete = IncompleteGitHubJobs(
-                "in_progress jobs cover %s/%s runners while %s jobs are queued" % (busy_n, ghrun_n, queued_n)
-            )
-            print(
-                "Warning: GitHub job list attempt %s/%s: %s"
-                % (attempt, GITHUB_JOB_LIST_ATTEMPTS, last_incomplete)
-            )
-        if last_incomplete:
-            raise last_incomplete
-    except Exception as exc:  # noqa: BLE001 — quota snapshot is still worth storing
-        github_ok, pairs = False, None
-        print("Warning: GitHub jobs were not loaded (%s); runners are state=unknown" % exc)
-    specs, default = load_label_footprints()
-    rows = build_snapshot_rows(
-        now, limits, instances, pairs, load_fit_footprints(specs=specs, default=default),
-        github_ok, label_specs=specs, label_default=default,
-    )
-    print(snapshot_summary(rows))
-    if args.dry_run:
-        print("dry-run; %d rows not written" % len(rows))
-        return 0
-    return write_rows(rows, table_path=args.table_path)
+        print(snapshot_summary(rows))
+        if args.dry_run:
+            print("dry-run; %d rows not written" % len(rows))
+            return 0
+        return write_rows(rows, table_path=args.table_path)
+    finally:
+        try:
+            if ensure_github_token():
+                limits_after = fetch_rate_limit()
+                print_rate_limit("GitHub rate limit after", limits_after, before=limits_before)
+        except Exception as exc:  # noqa: BLE001
+            print("Warning: could not read GitHub rate limit after export: %s" % exc)
 
 
 if __name__ == "__main__":

@@ -21,16 +21,24 @@ from collector.flush import has_send_credentials
 from collector.schema import _open_ydb_wrapper
 from collector.values import _as_uint, duration_ms_between, parse_datetime
 from github_actions.ci_metrics import normalize_metric, resolve_table_path, upsert_metrics
-from github_actions.github_api import NotFound, RateLimitExhausted, github_get
+from github_actions.github_api import (
+    NotFound,
+    RateLimitExhausted,
+    fetch_rate_limit,
+    github_get,
+    github_graphql,
+    print_rate_limit,
+)
 from github_actions.state import (
     MAX_RETRY_ATTEMPTS,
+    load_export_cursors,
     load_failed_runs,
     load_open_runs,
     load_watermark,
     record_failure,
+    save_export_cursors,
     save_failed_runs,
     save_open_runs,
-    save_watermark,
 )
 
 BUILD_PRESET_RE = re.compile(
@@ -176,14 +184,7 @@ OPEN_RUN_LOOKBACK = timedelta(hours=24)
 
 
 def completed_since(hours: int, last_export: Optional[datetime] = None) -> datetime:
-    """Short GitHub `created` window for runs that have already finished.
-
-    Cold start uses `--hours`. Afterwards the window starts at the stored
-    watermark minus 30 minutes. The watermark comes from the state table and has
-    no lookback floor, so an export that was down for a day resumes where it
-    stopped. Runs that were still running are tracked by id, so this window does
-    not have to cover the longest job.
-    """
+    """Start of the GitHub `created` window. Cold start uses `--hours`; else cursor − 30m."""
     now = datetime.now(timezone.utc)
     if last_export is None:
         return now - timedelta(hours=hours)
@@ -197,23 +198,20 @@ def already_exported(run_id: Any, run_attempt: Any, exported: set) -> bool:
         return False
 
 
-def exported_run_ids(since: datetime, table_path: Optional[str] = None) -> set:
-    """(run_id, run_attempt) pairs that already have a github_job row in this window.
-
-    The GitHub `created` filter stays at `since`. A failed query exports the
-    whole window again; upsert is idempotent.
-    """
+def exported_ids(since: datetime, table_path: Optional[str] = None) -> tuple:
+    """Known (run_id, attempt) pairs and github_job_ids in the window. One YDB scan."""
+    empty = (set(), set())
     if not has_send_credentials():
-        return set()
+        return empty
     ts = since.strftime("%Y-%m-%dT%H:%M:%SZ")
     try:
         with _open_ydb_wrapper() as wrapper:
             if not wrapper.check_credentials():
-                return set()
+                return empty
             path = table_path or resolve_table_path(wrapper)
             rows = wrapper.execute_scan_query(
                 f"""
-                SELECT run_id, run_attempt
+                SELECT run_id, run_attempt, github_job_id
                 FROM `{path}`
                 WHERE event_ts >= Timestamp("{ts}")
                   AND source = "github_job"
@@ -221,53 +219,21 @@ def exported_run_ids(since: datetime, table_path: Optional[str] = None) -> set:
                 """
             )
     except Exception as exc:  # noqa: BLE001 — re-export the window
-        print(f"Warning: export watermark query failed: {exc}")
-        return set()
-    ids = set()
+        print(f"Warning: exported ids query failed: {exc}")
+        return empty
+    runs: set = set()
+    jobs: set = set()
     for row in rows or []:
         if not isinstance(row, dict):
             continue
         try:
-            ids.add((int(row["run_id"]), int(row["run_attempt"])))
+            runs.add((int(row["run_id"]), int(row["run_attempt"])))
         except (KeyError, TypeError, ValueError):
-            continue
-    return ids
-
-
-def exported_job_ids(since: datetime, table_path: Optional[str] = None) -> set:
-    """Job ids that already have a github_job row in this window.
-
-    Re-run failed jobs keeps the same run attempt and allocates new job ids.
-    Skipping a whole attempt would drop those jobs.
-    """
-    if not has_send_credentials():
-        return set()
-    ts = since.strftime("%Y-%m-%dT%H:%M:%SZ")
-    try:
-        with _open_ydb_wrapper() as wrapper:
-            if not wrapper.check_credentials():
-                return set()
-            path = table_path or resolve_table_path(wrapper)
-            rows = wrapper.execute_scan_query(
-                f"""
-                SELECT github_job_id
-                FROM `{path}`
-                WHERE event_ts >= Timestamp("{ts}")
-                  AND source = "github_job"
-                  AND name = "job"
-                """
-            )
-    except Exception as exc:  # noqa: BLE001 — re-export the window
-        print(f"Warning: exported job query failed: {exc}")
-        return set()
-    ids = set()
-    for row in rows or []:
-        if not isinstance(row, dict):
-            continue
+            pass
         job_id = _as_uint(row.get("github_job_id"))
         if job_id:
-            ids.add(job_id)
-    return ids
+            jobs.add(job_id)
+    return runs, jobs
 
 
 def upload_rows(rows: List[Dict[str, Any]], table_path: Optional[str] = None) -> int:
@@ -338,6 +304,44 @@ REPO_RUN_PAGE_SIZE = 100
 REPO_RUN_MAX_PAGES = 30
 # Filtered Actions run lists stop after this many hits; further pages look empty.
 GITHUB_FILTERED_RUN_CAP = 1000
+CREATED_CHUNK = timedelta(hours=6)
+GQL_JOBS_BATCH = 20
+# shortcut: attempt-level skip needs a completion marker; upgrade when upload is transactional per attempt.
+
+WORKFLOW_RUN_JOBS_GQL = """
+query ($ids: [ID!]!) {
+  nodes(ids: $ids) {
+    ... on WorkflowRun {
+      databaseId
+      runAttempt
+      checkSuite {
+        checkRuns(first: 100) {
+          pageInfo { hasNextPage }
+          nodes {
+            databaseId
+            name
+            status
+            conclusion
+            startedAt
+            completedAt
+            steps(first: 50) {
+              pageInfo { hasNextPage }
+              nodes {
+                name
+                status
+                conclusion
+                startedAt
+                completedAt
+                number
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"""
 
 
 def active_workflow_files(org: str, repo: str) -> List[str]:
@@ -377,7 +381,19 @@ def workflows_to_export(org: str, repo: str, explicit: Optional[List[str]] = Non
     return names
 
 
-def iter_workflow_runs(
+def created_chunks(since: datetime, until: datetime, chunk: timedelta = CREATED_CHUNK) -> Iterable[tuple]:
+    """Half-open [start, end) windows covering [since, until]."""
+    cur = since
+    if until <= since:
+        yield since, until
+        return
+    while cur < until:
+        nxt = min(cur + chunk, until)
+        yield cur, nxt
+        cur = nxt
+
+
+def list_workflow_runs_window(
     org: str,
     repo: str,
     workflow: str,
@@ -385,14 +401,17 @@ def iter_workflow_runs(
     per_page: int = 50,
     status: str = "completed",
     created_until: Optional[datetime] = None,
-) -> Iterable[Dict[str, Any]]:
+) -> tuple:
+    """Return (runs, hit_filter_cap) for one created window."""
     start = created_since.strftime("%Y-%m-%dT%H:%M:%SZ")
     if created_until is not None:
         created = f"{start}..{created_until.strftime('%Y-%m-%dT%H:%M:%SZ')}"
     else:
         created = f">={start}"
     url = f"https://api.github.com/repos/{org}/{repo}/actions/workflows/{quote(workflow)}/runs"
+    runs: List[Dict[str, Any]] = []
     page = 1
+    total_count: Optional[int] = None
     while True:
         payload = github_get(
             url,
@@ -403,15 +422,23 @@ def iter_workflow_runs(
                 "page": page,
             },
         )
-        runs = payload.get("workflow_runs") or []
-        if not runs:
+        if total_count is None:
+            try:
+                total_count = int(payload.get("total_count"))
+            except (TypeError, ValueError):
+                total_count = None
+        batch = payload.get("workflow_runs") or []
+        if not batch:
             break
-        for run in runs:
-            yield run
-        if len(runs) < per_page:
+        runs.extend(batch)
+        if len(runs) >= GITHUB_FILTERED_RUN_CAP:
+            return runs[:GITHUB_FILTERED_RUN_CAP], True
+        if len(batch) < per_page:
             break
         page += 1
         time.sleep(0.2)
+    hit_cap = total_count is not None and total_count >= GITHUB_FILTERED_RUN_CAP
+    return runs, hit_cap
 
 
 def list_run_jobs(
@@ -434,6 +461,120 @@ def list_run_jobs(
         page += 1
         time.sleep(0.05)
     return jobs
+
+
+def _gql_enum(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text.lower() if text else None
+
+
+def check_run_to_job(node: Dict[str, Any]) -> tuple:
+    """Map a GraphQL CheckRun to the REST job shape. Second value is True if steps were truncated."""
+    steps_conn = node.get("steps") or {}
+    if not isinstance(steps_conn, dict):
+        steps_conn = {}
+    truncated = bool((steps_conn.get("pageInfo") or {}).get("hasNextPage"))
+    steps = []
+    for step in steps_conn.get("nodes") or []:
+        if not isinstance(step, dict):
+            continue
+        steps.append(
+            {
+                "name": step.get("name") or "",
+                "status": _gql_enum(step.get("status")),
+                "conclusion": _gql_enum(step.get("conclusion")),
+                "started_at": step.get("startedAt"),
+                "completed_at": step.get("completedAt"),
+                "number": step.get("number"),
+            }
+        )
+    job = {
+        "id": node.get("databaseId"),
+        "name": node.get("name") or "",
+        "status": _gql_enum(node.get("status")),
+        "conclusion": _gql_enum(node.get("conclusion")),
+        "started_at": node.get("startedAt"),
+        "completed_at": node.get("completedAt"),
+        "steps": steps,
+    }
+    return job, truncated
+
+
+def jobs_from_workflow_run_node(node: Dict[str, Any]) -> tuple:
+    """Return (jobs, truncated) from a WorkflowRun GraphQL node."""
+    suite = node.get("checkSuite") or {}
+    runs_conn = suite.get("checkRuns") if isinstance(suite, dict) else {}
+    if not isinstance(runs_conn, dict):
+        runs_conn = {}
+    truncated = bool((runs_conn.get("pageInfo") or {}).get("hasNextPage"))
+    jobs: List[Dict[str, Any]] = []
+    for check in runs_conn.get("nodes") or []:
+        if not isinstance(check, dict):
+            continue
+        job, steps_cut = check_run_to_job(check)
+        truncated = truncated or steps_cut
+        jobs.append(job)
+    return jobs, truncated
+
+
+def fetch_jobs_graphql_batch(runs: List[Dict[str, Any]]) -> Dict[int, List[Dict[str, Any]]]:
+    """Jobs via GraphQL. Truncated nodes are omitted so the caller can use REST."""
+    node_ids = [str(run["node_id"]) for run in runs if run.get("node_id")]
+    if not node_ids:
+        return {}
+    data = github_graphql(WORKFLOW_RUN_JOBS_GQL, {"ids": node_ids})
+    out: Dict[int, List[Dict[str, Any]]] = {}
+    for node in data.get("nodes") or []:
+        if not isinstance(node, dict) or node.get("databaseId") is None:
+            continue
+        try:
+            run_id = int(node["databaseId"])
+        except (TypeError, ValueError):
+            continue
+        jobs, truncated = jobs_from_workflow_run_node(node)
+        if not truncated:
+            out[run_id] = jobs
+    return out
+
+
+def list_jobs_for_runs(
+    org: str,
+    repo: str,
+    runs: List[Dict[str, Any]],
+) -> Dict[int, Optional[List[Dict[str, Any]]]]:
+    """GraphQL batch; REST per run when GQL is incomplete. None → queue in failed_runs."""
+    by_id: Dict[int, Optional[List[Dict[str, Any]]]] = {}
+    for offset in range(0, len(runs), GQL_JOBS_BATCH):
+        batch = runs[offset : offset + GQL_JOBS_BATCH]
+        try:
+            mapped = fetch_jobs_graphql_batch(batch)
+        except RateLimitExhausted:
+            raise
+        except Exception as exc:  # noqa: BLE001 — fall back per run
+            print(f"Warning: GraphQL jobs batch failed, using REST: {exc}")
+            mapped = {}
+        for run in batch:
+            ref = run_ref(run)
+            if ref is None:
+                continue
+            run_id, attempt = ref
+            if run_id in mapped:
+                by_id[run_id] = mapped[run_id]
+                continue
+            try:
+                by_id[run_id] = list_run_jobs(org, repo, run_id, attempt=attempt)
+            except RateLimitExhausted:
+                raise
+            except NotFound:
+                print(f"Run {run_id} is gone, not retrying")
+                by_id[run_id] = []
+            except Exception as exc:  # noqa: BLE001 — caller queues retry
+                print(f"Warning: failed to list jobs for run {run_id}: {exc}")
+                by_id[run_id] = None
+            time.sleep(0.02)
+    return by_id
 
 
 def pull_requests_have_target(pulls: Any) -> bool:
@@ -589,50 +730,57 @@ def collect_rows(
     failed: Optional[Dict[tuple, int]] = None,
     created_until: Optional[datetime] = None,
 ) -> List[Dict[str, Any]]:
-    """Rows for completed runs in the window.
-
-    A run whose jobs cannot be listed is recorded in `failed` so the next export
-    retries it by id. Previously it was logged and dropped while the watermark
-    moved past it, which lost the run permanently.
-
-    Already-exported jobs are skipped by `skip_job_ids` after the jobs list call;
-    the attempt is always fetched so a partial upload can still fill gaps.
-    """
+    """Completed-run metrics for one workflow. Unlistable runs go into `failed`."""
     rows: List[Dict[str, Any]] = []
     run_count = 0
     skip_job_ids = skip_job_ids or set()
-    for run in iter_workflow_runs(
-        org, repo, workflow, created_since, created_until=created_until
-    ):
-        ref = run_ref(run)
-        if ref is None:
+    until = created_until or datetime.now(timezone.utc)
+    for chunk_start, chunk_end in created_chunks(created_since, until):
+        chunk_runs, truncated = list_workflow_runs_window(
+            org,
+            repo,
+            workflow,
+            chunk_start,
+            created_until=chunk_end,
+            status="completed",
+        )
+        if truncated:
+            raise RuntimeError(
+                f"workflow {workflow} created {chunk_start.isoformat()}.."
+                f"{chunk_end.isoformat()} hit GitHub's {GITHUB_FILTERED_RUN_CAP}-run cap"
+            )
+        ready = [run for run in chunk_runs if run_ref(run) is not None]
+        if not ready:
             continue
-        run_id, attempt = ref
         try:
-            jobs = list_run_jobs(org, repo, run_id)
+            jobs_by_id = list_jobs_for_runs(org, repo, ready)
         except RateLimitExhausted:
             raise
-        except NotFound:
-            print(f"Run {run_id} is gone, not retrying")
-            continue
-        except Exception as exc:  # noqa: BLE001 — keep exporting other runs
-            print(f"Warning: failed to list jobs for run {run_id}, queued for retry: {exc}")
-            if failed is not None and not record_failure(failed, ref):
-                print(f"Run {run_id} attempt {attempt} gave up after {MAX_RETRY_ATTEMPTS} tries")
-            continue
-        rows.extend(
-            metrics_from_workflow_run(
-                attach_pull_requests(org, repo, run),
-                jobs,
-                skip_job_ids=skip_job_ids,
+        for run in ready:
+            ref = run_ref(run)
+            if ref is None:
+                continue
+            run_id, attempt = ref
+            jobs = jobs_by_id.get(run_id)
+            if jobs is None:
+                print(f"Warning: no jobs payload for run {run_id}, queued for retry")
+                if failed is not None and not record_failure(failed, ref):
+                    print(
+                        f"Run {run_id} attempt {attempt} gave up after {MAX_RETRY_ATTEMPTS} tries"
+                    )
+                continue
+            rows.extend(
+                metrics_from_workflow_run(
+                    attach_pull_requests(org, repo, run),
+                    jobs,
+                    skip_job_ids=skip_job_ids,
+                )
             )
-        )
-        if failed is not None:
-            failed.pop(ref, None)
-        run_count += 1
-        if run_count % 20 == 0:
-            print(f"Collected {len(rows)} metric rows from {run_count} runs...")
-        time.sleep(0.05)
+            if failed is not None:
+                failed.pop(ref, None)
+            run_count += 1
+            if run_count % 20 == 0:
+                print(f"Collected {len(rows)} metric rows from {run_count} runs...")
     print(f"Collected {len(rows)} metric rows from {run_count} workflow runs")
     return rows
 
@@ -760,34 +908,74 @@ def export_held_runs(
     return rows, held
 
 
+def since_for_workflow(
+    workflow: str,
+    hours: int,
+    *,
+    export_all: bool,
+    is_default_allowlist: bool,
+    cursors: Dict[str, datetime],
+    last_export: Optional[datetime],
+) -> datetime:
+    if export_all:
+        return completed_since(hours, None)
+    if workflow in cursors:
+        return completed_since(hours, cursors[workflow])
+    if is_default_allowlist:
+        return completed_since(hours, last_export)
+    return completed_since(hours, None)
+
+
 def main(argv=None) -> int:
     started_at = datetime.now(timezone.utc)
+    limits_before = None
     try:
         args = parse_args(argv)
+        try:
+            limits_before = fetch_rate_limit()
+            print_rate_limit("GitHub rate limit before", limits_before)
+        except Exception as exc:  # noqa: BLE001 — export can still proceed
+            print(f"Warning: could not read GitHub rate limit: {exc}")
         wanted = selected_workflows(args.workflow)
         export_all = wanted == ["all"]
+        is_default_allowlist = wanted == list(DEFAULT_METRICS_WORKFLOWS)
         workflows = workflows_to_export(args.org, args.repo, args.workflow)
-        last_export, watermark_ok = load_watermark()
-        if not watermark_ok:
-            print(
-                "Error: export watermark is unreadable; refusing to export a guessed "
-                "window and overwrite it",
-                file=sys.stderr,
-            )
-            return 1
-        # workflow=all is a manual backfill: always use --hours, never the shared
-        # scheduled watermark (that checkpoint belongs to the allowlist export).
-        since = completed_since(args.hours, None if export_all else last_export)
-        exported = exported_run_ids(since, table_path=args.table_path)
-        known_jobs = exported_job_ids(since, table_path=args.table_path)
+        cursors, cursors_ok = load_export_cursors()
         failed, failed_ok = load_failed_runs()
         open_runs, open_ok = load_open_runs()
-        if not failed_ok or not open_ok:
+        if not failed_ok or not open_ok or not cursors_ok:
             print(
-                "Error: export state is unreadable; refusing to overwrite open/failed run lists",
+                "Error: export state is unreadable; refusing to overwrite open/failed/cursor state",
                 file=sys.stderr,
             )
             return 1
+        last_export, watermark_ok = load_watermark()
+        needs_watermark = (
+            not export_all
+            and is_default_allowlist
+            and any(wf not in cursors for wf in workflows)
+        )
+        if needs_watermark and not watermark_ok:
+            print(
+                "Error: export watermark is unreadable and some workflows have no cursor; "
+                "refusing to guess the window",
+                file=sys.stderr,
+            )
+            return 1
+        wm = last_export if watermark_ok else None
+        window_starts = [
+            since_for_workflow(
+                wf,
+                args.hours,
+                export_all=export_all,
+                is_default_allowlist=is_default_allowlist,
+                cursors=cursors,
+                last_export=wm,
+            )
+            for wf in workflows
+        ]
+        since = min(window_starts) if window_starts else completed_since(args.hours, None)
+        exported, known_jobs = exported_ids(since, table_path=args.table_path)
         print(
             f"Exporting {args.org}/{args.repo} workflows={workflows} "
             f"since {since.isoformat()} skip_jobs={len(known_jobs)} "
@@ -799,53 +987,93 @@ def main(argv=None) -> int:
         list_failed = False
         rate_limited = False
         open_since = started_at - OPEN_RUN_LOOKBACK
-        # Runs queued for retry are read again by id, alongside the open ones.
         previous = open_runs + list(failed)
+        advanced: Dict[str, datetime] = {}
+        held: List[tuple] = []
         try:
             for workflow in workflows:
+                wf_since = since_for_workflow(
+                    workflow,
+                    args.hours,
+                    export_all=export_all,
+                    is_default_allowlist=is_default_allowlist,
+                    cursors=cursors,
+                    last_export=wm,
+                )
+                wf_ok = True
                 try:
                     rows.extend(
                         collect_rows(
-                            args.org, args.repo, workflow, since, known_jobs, failed
+                            args.org,
+                            args.repo,
+                            workflow,
+                            wf_since,
+                            known_jobs,
+                            failed,
+                            created_until=started_at,
                         )
                     )
                 except RateLimitExhausted:
                     raise
                 except NotFound:
-                    # Missing whitelist entry must not freeze the watermark.
-                    print(f"Warning: workflow {workflow} not found, skipping")
+                    if is_default_allowlist and workflow in DEFAULT_METRICS_WORKFLOWS:
+                        print(f"Warning: workflow {workflow} not found, skipping")
+                        wf_ok = False
+                    else:
+                        list_failed = True
+                        wf_ok = False
+                        print(f"Error: workflow {workflow} not found")
                 except Exception as exc:  # noqa: BLE001 — keep other workflows
                     list_failed = True
+                    wf_ok = False
                     print(f"Warning: failed to export workflow {workflow}: {exc}")
                 for status in ("in_progress", "queued"):
                     try:
-                        for run in iter_workflow_runs(
-                            args.org, args.repo, workflow, open_since, status=status
-                        ):
+                        open_listed, open_truncated = list_workflow_runs_window(
+                            args.org,
+                            args.repo,
+                            workflow,
+                            open_since,
+                            status=status,
+                            created_until=started_at,
+                        )
+                        if open_truncated:
+                            list_failed = True
+                            wf_ok = False
+                            print(
+                                f"Warning: {workflow} {status} list hit the run cap; "
+                                "keeping cursors"
+                            )
+                        for run in open_listed:
                             remember_ref(still_open, run_ref(run))
                     except RateLimitExhausted:
                         raise
                     except NotFound:
+                        if not (is_default_allowlist and workflow in DEFAULT_METRICS_WORKFLOWS):
+                            list_failed = True
+                            wf_ok = False
                         break
                     except Exception as exc:  # noqa: BLE001
                         list_failed = True
+                        wf_ok = False
                         print(f"Warning: failed to list {status} runs for {workflow}: {exc}")
+                if wf_ok and not export_all:
+                    advanced[workflow] = started_at
             held_rows, held = export_held_runs(
                 args.org, args.repo, previous, still_open, known_jobs, failed
             )
             rows.extend(held_rows)
         except RateLimitExhausted as exc:
-            # Stop here and keep the watermark: the window is only partly read.
             rate_limited = True
             held = [ref for ref in previous if ref not in still_open]
-            print(f"Warning: {exc}; stopping early and keeping the watermark")
+            print(f"Warning: {exc}; stopping early and keeping cursors")
         pending = open_runs_to_save(still_open, held, previous, list_failed or rate_limited, exported)
         uploaded = 0
         if rows:
             uploaded = upload_rows(rows, table_path=args.table_path)
             if uploaded <= 0:
                 print(
-                    "Error: metrics were not uploaded, keeping the watermark and open-run list",
+                    "Error: metrics were not uploaded, keeping cursors and open-run list",
                     file=sys.stderr,
                 )
                 return 1
@@ -856,21 +1084,28 @@ def main(argv=None) -> int:
             print("Warning: in-progress runs stay on the previous open-run list")
         if not save_failed_runs(failed):
             state_ok = False
-        # Only move the allowlist watermark when the whole window was read and
-        # carry-over lists were persisted. workflow=all must not move it.
-        if export_all:
-            print("Watermark left in place: workflow=all is a backfill")
-        elif not (list_failed or rate_limited) and state_ok:
-            if not save_watermark(started_at):
-                print("Warning: watermark was not saved, the next export repeats this window")
-        else:
-            print("Watermark left in place: this window was not fully exported")
+        if advanced and not rate_limited:
+            merged = dict(cursors)
+            merged.update(advanced)
+            if not save_export_cursors(merged):
+                state_ok = False
+                print("Warning: export cursors were not saved")
+        elif export_all:
+            print("Cursors left in place: workflow=all is a backfill")
+        elif list_failed or rate_limited or not state_ok:
+            print("Cursors left in place: this window was not fully exported")
         if list_failed and uploaded == 0 and not rows:
             return 1
         return 0
     except Exception as exc:  # noqa: BLE001 — report, but never hide the failure
         print(f"Error: GitHub job metrics export failed: {exc}", file=sys.stderr)
         return 1
+    finally:
+        try:
+            limits_after = fetch_rate_limit()
+            print_rate_limit("GitHub rate limit after", limits_after, before=limits_before)
+        except Exception as exc:  # noqa: BLE001
+            print(f"Warning: could not read GitHub rate limit after export: {exc}")
 
 
 if __name__ == "__main__":

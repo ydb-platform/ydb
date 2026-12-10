@@ -11,8 +11,13 @@ on:
         description: "GitHub job metrics: empty=default whitelist, all, or comma-separated workflow files"
         type: string
         default: ""
+      hours:
+        description: "Lookback hours for metrics export (backfill / cold start). Schedule uses cursors."
+        type: string
+        default: "2"
 
 # One exporter at a time: overlapping runs can overwrite open_runs / watermark.
+# Long workflow=all backfills: prefer local CLI — a newer schedule can replace a pending dispatch.
 concurrency:
   group: collect-analytics-fast
   cancel-in-progress: false
@@ -393,7 +398,7 @@ jobs:
         GITHUB_TOKEN: ${{ secrets.YDBOT_TOKEN }}
         # Empty → DEFAULT_METRICS_WORKFLOWS. Schedule must not fall back to 'all'.
         CI_METRICS_WORKFLOW: ${{ github.event_name == 'workflow_dispatch' && inputs.workflow || '' }}
-      run: python3 .github/scripts/utils/analytics/github_actions/export_github_job_metrics.py --hours 2
+      run: python3 .github/scripts/utils/analytics/github_actions/export_github_job_metrics.py --hours ${{ github.event_name == 'workflow_dispatch' && inputs.hours || 2 }}
     - name: Export runner capacity
       continue-on-error: true
       env:

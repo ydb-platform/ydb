@@ -22,13 +22,18 @@ from github_actions.export_github_job_metrics import (
     DEFAULT_METRICS_WORKFLOWS,
     already_exported,
     attach_pull_requests,
+    check_run_to_job,
     completed_since,
+    created_chunks,
+    jobs_from_workflow_run_node,
+    list_jobs_for_runs,
     list_repo_runs,
     metrics_from_workflow_run,
     open_runs_to_save,
     pull_requests_have_target,
     selected_workflows,
 )
+from github_actions.github_api import format_rate_limit
 
 
 class WorkflowNamesTest(unittest.TestCase):
@@ -183,25 +188,25 @@ class PullRefsTest(unittest.TestCase):
 
 
 class CreatedUntilTest(unittest.TestCase):
-    def test_iter_workflow_runs_builds_a_closed_created_range(self):
+    def test_list_window_builds_a_closed_created_range(self):
         seen = {}
 
         def fake_get(_url, params=None, **_kwargs):
             seen["params"] = params
-            return {"workflow_runs": []}
+            return {"workflow_runs": [], "total_count": 0}
 
         start = datetime(2026, 8, 29, tzinfo=timezone.utc)
         end = datetime(2026, 9, 3, tzinfo=timezone.utc)
         with patch.object(export_github_job_metrics, "github_get", fake_get):
-            list(
-                export_github_job_metrics.iter_workflow_runs(
-                    "ydb-platform",
-                    "ydb",
-                    "pr_check.yml",
-                    start,
-                    created_until=end,
-                )
+            runs, truncated = export_github_job_metrics.list_workflow_runs_window(
+                "ydb-platform",
+                "ydb",
+                "pr_check.yml",
+                start,
+                created_until=end,
             )
+        self.assertEqual(runs, [])
+        self.assertFalse(truncated)
         self.assertEqual(seen["params"]["created"], "2026-08-29T00:00:00Z..2026-09-03T00:00:00Z")
 
 
@@ -221,10 +226,26 @@ class CompletedSinceTest(unittest.TestCase):
             since = completed_since(2, last)
             self.assertLess(abs((since - (last - timedelta(minutes=30))).total_seconds()), 2)
 
-    def test_unreadable_watermark_refuses_to_export(self):
-        with patch.object(export_github_job_metrics, "load_watermark", return_value=(None, False)), patch.object(
+    def test_unreadable_watermark_refuses_when_no_cursors(self):
+        with patch.object(
+            export_github_job_metrics, "load_watermark", return_value=(None, False)
+        ), patch.object(
             export_github_job_metrics, "workflows_to_export", return_value=["pr_check.yml"]
-        ), patch.object(export_github_job_metrics, "save_watermark") as save:
+        ), patch.object(
+            export_github_job_metrics, "selected_workflows", return_value=list(DEFAULT_METRICS_WORKFLOWS)
+        ), patch.object(
+            export_github_job_metrics,
+            "fetch_rate_limit",
+            return_value={"core": {}, "graphql": {}},
+        ), patch.object(
+            export_github_job_metrics, "load_export_cursors", return_value=({}, True)
+        ), patch.object(
+            export_github_job_metrics, "load_failed_runs", return_value=({}, True)
+        ), patch.object(
+            export_github_job_metrics, "load_open_runs", return_value=([], True)
+        ), patch.object(
+            export_github_job_metrics, "save_export_cursors"
+        ) as save:
             self.assertEqual(export_github_job_metrics.main([]), 1)
         save.assert_not_called()
 
@@ -232,21 +253,22 @@ class CompletedSinceTest(unittest.TestCase):
         with self._missing_state_patch(open_ok=False), patch.object(
             export_github_job_metrics, "save_open_runs"
         ) as save_open, patch.object(
-            export_github_job_metrics, "save_watermark"
-        ) as save_wm:
+            export_github_job_metrics, "save_export_cursors"
+        ) as save_cursors:
             self.assertEqual(export_github_job_metrics.main([]), 1)
         save_open.assert_not_called()
-        save_wm.assert_not_called()
+        save_cursors.assert_not_called()
 
-    def _missing_state_patch(self, *, open_ok=True, failed_ok=True):
+    def _missing_state_patch(self, *, open_ok=True, failed_ok=True, cursors_ok=True):
         return patch.multiple(
             export_github_job_metrics,
             workflows_to_export=lambda *a, **k: ["pr_check.yml"],
             load_watermark=lambda *a, **k: (None, True),
-            exported_run_ids=lambda *a, **k: set(),
-            exported_job_ids=lambda *a, **k: set(),
+            load_export_cursors=lambda *a, **k: ({}, cursors_ok),
+            exported_ids=lambda *a, **k: (set(), set()),
             load_failed_runs=lambda *a, **k: ({}, failed_ok),
             load_open_runs=lambda *a, **k: ([], open_ok),
+            fetch_rate_limit=lambda *a, **k: {"core": {}, "graphql": {}},
         )
 
 
@@ -547,15 +569,165 @@ class ListRepoRunsTest(unittest.TestCase):
         self.assertTrue(truncated)
 
 
+class CreatedChunksTest(unittest.TestCase):
+    def test_chunks_cover_the_window(self):
+        start = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        end = start + timedelta(hours=13)
+        parts = list(created_chunks(start, end, chunk=timedelta(hours=6)))
+        self.assertEqual(len(parts), 3)
+        self.assertEqual(parts[0][0], start)
+        self.assertEqual(parts[-1][1], end)
+
+
+class CheckRunMappingTest(unittest.TestCase):
+    # Paired REST / GraphQL shapes for one Actions job (same fields metrics use).
+    REST_JOB = {
+        "id": 99,
+        "name": "build",
+        "status": "completed",
+        "conclusion": "success",
+        "started_at": "2026-12-01T10:00:00Z",
+        "completed_at": "2026-12-01T10:05:00Z",
+        "steps": [
+            {
+                "name": "checkout",
+                "status": "completed",
+                "conclusion": "success",
+                "started_at": "2026-12-01T10:00:01Z",
+                "completed_at": "2026-12-01T10:00:10Z",
+                "number": 1,
+            }
+        ],
+    }
+    GQL_CHECK = {
+        "databaseId": 99,
+        "name": "build",
+        "status": "COMPLETED",
+        "conclusion": "SUCCESS",
+        "startedAt": "2026-12-01T10:00:00Z",
+        "completedAt": "2026-12-01T10:05:00Z",
+        "steps": {
+            "pageInfo": {"hasNextPage": False},
+            "nodes": [
+                {
+                    "name": "checkout",
+                    "status": "COMPLETED",
+                    "conclusion": "SUCCESS",
+                    "startedAt": "2026-12-01T10:00:01Z",
+                    "completedAt": "2026-12-01T10:00:10Z",
+                    "number": 1,
+                }
+            ],
+        },
+    }
+
+    def test_graphql_matches_rest_job_fields(self):
+        job, truncated = check_run_to_job(self.GQL_CHECK)
+        self.assertFalse(truncated)
+        for key in ("id", "name", "status", "conclusion", "started_at", "completed_at"):
+            self.assertEqual(job[key], self.REST_JOB[key], key)
+        self.assertEqual(job["steps"][0]["name"], self.REST_JOB["steps"][0]["name"])
+        self.assertEqual(job["steps"][0]["number"], self.REST_JOB["steps"][0]["number"])
+
+    def test_metrics_rows_match_for_graphql_and_rest(self):
+        run = {
+            "id": 1,
+            "run_attempt": 1,
+            "event": "push",
+            "name": "PR-check",
+            "head_sha": "abc",
+            "head_branch": "main",
+            "html_url": "https://example.test/run/1",
+        }
+        gql_job, _ = check_run_to_job(self.GQL_CHECK)
+        rest_rows = metrics_from_workflow_run(run, [self.REST_JOB])
+        gql_rows = metrics_from_workflow_run(run, [gql_job])
+        key = lambda r: (r["github_job_id"], r["source"], r["name"])
+        self.assertEqual({key(r) for r in rest_rows}, {key(r) for r in gql_rows})
+
+    def test_truncated_check_runs_force_rest(self):
+        jobs, truncated = jobs_from_workflow_run_node(
+            {
+                "checkSuite": {
+                    "checkRuns": {
+                        "pageInfo": {"hasNextPage": True},
+                        "nodes": [self.GQL_CHECK],
+                    }
+                }
+            }
+        )
+        self.assertTrue(truncated)
+        self.assertEqual(jobs[0]["id"], 99)
+
+
+class ListJobsForRunsTest(unittest.TestCase):
+    def test_rest_fallback_when_graphql_omits_run(self):
+        runs = [
+            {"id": 1, "run_attempt": 1, "node_id": "R_1"},
+            {"id": 2, "run_attempt": 3, "node_id": "R_2"},
+        ]
+        with patch.object(
+            export_github_job_metrics,
+            "fetch_jobs_graphql_batch",
+            return_value={1: [{"id": 11, "name": "a", "steps": []}]},
+        ), patch.object(
+            export_github_job_metrics,
+            "list_run_jobs",
+            return_value=[{"id": 22, "name": "b", "steps": []}],
+        ) as rest:
+            out = list_jobs_for_runs("ydb-platform", "ydb", runs)
+        self.assertEqual(out[1][0]["id"], 11)
+        self.assertEqual(out[2][0]["id"], 22)
+        rest.assert_called_once_with("ydb-platform", "ydb", 2, attempt=3)
+
+    def test_rest_fallback_when_graphql_batch_errors(self):
+        runs = [{"id": 7, "run_attempt": 2, "node_id": "R_7"}]
+        with patch.object(
+            export_github_job_metrics,
+            "fetch_jobs_graphql_batch",
+            side_effect=RuntimeError("complexity"),
+        ), patch.object(
+            export_github_job_metrics,
+            "list_run_jobs",
+            return_value=[{"id": 70, "steps": []}],
+        ) as rest:
+            out = list_jobs_for_runs("ydb-platform", "ydb", runs)
+        self.assertEqual(out[7][0]["id"], 70)
+        rest.assert_called_once_with("ydb-platform", "ydb", 7, attempt=2)
+
+
+class RateLimitFormatTest(unittest.TestCase):
+    def test_delta_line(self):
+        before = {
+            "core": {"remaining": 100, "limit": 5000, "reset": 1730000000},
+            "graphql": {"remaining": 200, "limit": 5000, "reset": 1730000000},
+        }
+        after = {
+            "core": {"remaining": 90, "limit": 5000, "reset": 1730000000},
+            "graphql": {"remaining": 150, "limit": 5000, "reset": 1730000000},
+        }
+        text = format_rate_limit(after, before=before)
+        self.assertIn("delta_rest=10", text)
+        self.assertIn("delta_graphql=50", text)
+
+
 class CollectRowsFailureTest(unittest.TestCase):
     def test_unlistable_run_is_queued_instead_of_dropped(self):
         failed = {}
+        run = {"id": 5, "run_attempt": 1, "node_id": "R_1"}
         with patch.object(
             export_github_job_metrics,
-            "iter_workflow_runs",
-            return_value=[{"id": 5, "run_attempt": 1}],
+            "list_workflow_runs_window",
+            return_value=([run], False),
         ), patch.object(
-            export_github_job_metrics, "list_run_jobs", side_effect=RuntimeError("503")
+            export_github_job_metrics,
+            "list_jobs_for_runs",
+            return_value={5: None},
+        ), patch.object(
+            export_github_job_metrics, "created_chunks", return_value=[(
+                datetime.now(timezone.utc) - timedelta(hours=1),
+                datetime.now(timezone.utc),
+            )]
         ):
             rows = export_github_job_metrics.collect_rows(
                 "ydb-platform", "ydb", "pr_check.yml", datetime.now(timezone.utc), set(), failed
@@ -564,7 +736,7 @@ class CollectRowsFailureTest(unittest.TestCase):
         self.assertEqual(failed, {(5, 1): 1})
 
 
-class WatermarkDisciplineTest(unittest.TestCase):
+class CursorDisciplineTest(unittest.TestCase):
     def _patch_main(self, *, collect_raises=None, uploaded=1, workflows=None, wanted=None):
         run = {
             "id": 1,
@@ -593,52 +765,60 @@ class WatermarkDisciplineTest(unittest.TestCase):
 
         return patch.multiple(
             export_github_job_metrics,
-            selected_workflows=lambda *a, **k: list(wanted or ["pr_check.yml"]),
+            selected_workflows=lambda *a, **k: list(
+                wanted if wanted is not None else DEFAULT_METRICS_WORKFLOWS
+            ),
             workflows_to_export=lambda *a, **k: list(workflows or ["pr_check.yml"]),
             load_watermark=lambda *a, **k: (None, True),
-            exported_run_ids=lambda *a, **k: set(),
-            exported_job_ids=lambda *a, **k: set(),
+            load_export_cursors=lambda *a, **k: ({}, True),
+            exported_ids=lambda *a, **k: (set(), set()),
             load_failed_runs=lambda *a, **k: ({}, True),
             load_open_runs=lambda *a, **k: ([], True),
-            iter_workflow_runs=lambda *a, **k: [],
+            list_workflow_runs_window=lambda *a, **k: ([], False),
             collect_rows=collect,
             export_held_runs=lambda *a, **k: ([], []),
             upload_rows=lambda *a, **k: uploaded,
             save_open_runs=lambda *a, **k: True,
             save_failed_runs=lambda *a, **k: True,
+            save_export_cursors=lambda *a, **k: True,
+            fetch_rate_limit=lambda *a, **k: {
+                "core": {"remaining": 5000, "limit": 5000, "reset": 0},
+                "graphql": {"remaining": 5000, "limit": 5000, "reset": 0},
+            },
         )
 
-    def test_clean_window_advances_the_watermark(self):
+    def test_clean_window_advances_cursors(self):
         with self._patch_main(), patch.object(
-            export_github_job_metrics, "save_watermark", return_value=True
-        ) as save:
+            export_github_job_metrics, "save_export_cursors", return_value=True
+        ) as save_cursors:
             self.assertEqual(export_github_job_metrics.main([]), 0)
-        save.assert_called_once()
+        save_cursors.assert_called_once()
+        self.assertIn("pr_check.yml", save_cursors.call_args[0][0])
 
-    def test_workflow_all_does_not_advance_the_watermark(self):
+    def test_workflow_all_does_not_advance_cursors(self):
         with self._patch_main(wanted=["all"], workflows=["pr_check.yml"]), patch.object(
-            export_github_job_metrics, "save_watermark", return_value=True
-        ) as save:
+            export_github_job_metrics, "save_export_cursors", return_value=True
+        ) as save_cursors:
             self.assertEqual(export_github_job_metrics.main([]), 0)
-        save.assert_not_called()
+        save_cursors.assert_not_called()
 
-    def test_listing_failure_keeps_the_watermark(self):
+    def test_listing_failure_keeps_cursors(self):
         with self._patch_main(collect_raises=RuntimeError("boom")), patch.object(
-            export_github_job_metrics, "save_watermark"
-        ) as save:
+            export_github_job_metrics, "save_export_cursors"
+        ) as save_cursors:
             export_github_job_metrics.main([])
-        save.assert_not_called()
+        save_cursors.assert_not_called()
 
-    def test_rate_limit_keeps_the_watermark(self):
+    def test_rate_limit_keeps_cursors(self):
         with self._patch_main(collect_raises=RateLimitExhausted(0, None)), patch.object(
-            export_github_job_metrics, "save_watermark"
-        ) as save:
+            export_github_job_metrics, "save_export_cursors"
+        ) as save_cursors:
             self.assertEqual(export_github_job_metrics.main([]), 0)
-        save.assert_not_called()
+        save_cursors.assert_not_called()
 
-    def test_failed_upload_keeps_the_watermark_and_reports(self):
+    def test_failed_upload_keeps_cursors_and_reports(self):
         with self._patch_main(uploaded=0), patch.object(
-            export_github_job_metrics, "save_watermark"
+            export_github_job_metrics, "save_export_cursors"
         ) as save:
             self.assertEqual(export_github_job_metrics.main([]), 1)
         save.assert_not_called()
@@ -688,6 +868,42 @@ class LoadWatermarkTest(unittest.TestCase):
             moment, ok = state.load_watermark()
         self.assertTrue(ok)
         self.assertEqual(moment, datetime(2026, 9, 1, 12, 0, tzinfo=timezone.utc))
+
+
+class ExportCursorsTest(unittest.TestCase):
+    def test_load_parses_workflow_map(self):
+        with patch.object(
+            state,
+            "read_state",
+            return_value=(
+                {"workflows": {"pr_check.yml": "2026-12-01T12:00:00Z", "bad": "nope"}},
+                True,
+            ),
+        ):
+            cursors, ok = state.load_export_cursors()
+        self.assertTrue(ok)
+        self.assertEqual(
+            cursors,
+            {"pr_check.yml": datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)},
+        )
+
+    def test_save_writes_utc_iso(self):
+        with patch.object(state, "write_state", return_value=True) as write:
+            ok = state.save_export_cursors(
+                {"pr_check.yml": datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)}
+            )
+        self.assertTrue(ok)
+        write.assert_called_once_with(
+            state.CURSORS_KEY,
+            {"workflows": {"pr_check.yml": "2026-12-01T12:00:00Z"}},
+            None,
+        )
+
+    def test_failed_read_is_not_empty_ok(self):
+        with patch.object(state, "read_state", return_value=(None, False)):
+            cursors, ok = state.load_export_cursors()
+        self.assertEqual(cursors, {})
+        self.assertFalse(ok)
 
 
 if __name__ == "__main__":

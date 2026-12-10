@@ -200,22 +200,11 @@ python3 .github/scripts/utils/analytics/github_actions/export_github_job_metrics
 python3 .github/scripts/utils/analytics/github_actions/export_runner_capacity.py
 ```
 
-`export_github_job_metrics.py`:
-
-- По умолчанию — встроенный whitelist основных CI workflow. Полный обход:
-  `--workflow all` или `CI_METRICS_WORKFLOW=all` (ручной backfill: окно
-  `--hours`, общий `export_watermark` не двигает).
-- Первый allowlist-запуск смотрит `--hours` часов назад. Дальше продолжает с
-  того места, где остановился (поле `export_watermark` в
-  `analytics/ci_metrics_state`), с запасом 30 минут.
-- Ещё не закончившиеся run запоминаются в `open_runs` и читаются снова в
-  следующий раз, той же попыткой.
-- Уже записанный `github_job_id` пропускается (re-run failed jobs не теряется).
-- Метка «досюда выгрузили» сдвигается только для allowlist-экспорта, если всё
-  окно прочитано без ошибок. Rate limit или сбой списка — следующее окно то же.
-
-В `analytics/ci_metrics_state` три поля: `export_watermark` (до какого
-момента выгрузили), `open_runs` (ещё идут), `failed_runs` (надо повторить).
+`export_github_job_metrics.py`: whitelist по умолчанию; `--workflow all` —
+ручной backfill (`--hours`, cursors не двигает). Прогресс — `export_cursors`
+(overlap 30m); `export_watermark` только cold-read пока курсора нет.
+Completed runs — REST по файлу (чанки 6ч); jobs — GraphQL, REST при truncate/error.
+In-flight — `open_runs`. Перед/после — REST+GraphQL rate limit.
 
 `export_runner_capacity.py` пишет снимок в `analytics/ci_capacity` (отдельная
 таблица, TTL 1 год, как у `ci_metrics`). В снимке квота Compute, сколько

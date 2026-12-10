@@ -123,10 +123,17 @@ bool IsImported(const NKikimrSchemeOp::TTableDescription& table) {
 
 bool CheckBloomFilterSettings(const NKikimrSchemeOp::TPartitionConfig& expected,
         const NKikimrSchemeOp::TPartitionConfig& actual, TString& error) {
-    if (expected.GetEnableFilterByKey() != actual.GetEnableFilterByKey()) {
-        error = TStringBuilder() << "KEY_BLOOM_FILTER mismatch: expected "
-            << (expected.GetEnableFilterByKey() ? "ENABLED" : "DISABLED")
-            << ", got " << (actual.GetEnableFilterByKey() ? "ENABLED" : "DISABLED");
+    const auto fullKeyStatus = [](const NKikimrSchemeOp::TPartitionConfig& config) {
+        if (!config.HasEnableFilterByKey()) {
+            return Ydb::FeatureFlag::STATUS_UNSPECIFIED;
+        }
+        return config.GetEnableFilterByKey() ? Ydb::FeatureFlag::ENABLED : Ydb::FeatureFlag::DISABLED;
+    };
+    const auto expectedStatus = fullKeyStatus(expected);
+    const auto actualStatus = fullKeyStatus(actual);
+    if (expectedStatus != actualStatus) {
+        error = TStringBuilder() << "KEY_BLOOM_FILTER mismatch: expected " << Ydb::FeatureFlag::Status_Name(expectedStatus)
+            << ", got " << Ydb::FeatureFlag::Status_Name(actualStatus);
         return false;
     }
 

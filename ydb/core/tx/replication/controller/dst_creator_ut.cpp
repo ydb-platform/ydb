@@ -797,6 +797,41 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         ReplicateLocalBloomFilterPrefix(0.01, "Bloom filter false positive probability mismatch for key prefix of length 2");
     }
 
+    Y_UNIT_TEST_QUAD(SwitchoverChecksKeyBloomFilterPresence, SourceDisabled, DestinationDisabled) {
+        TFeatureFlags flags;
+        flags.FeatureFlags.SetEnableLocalIndexAsSchemeObject(false);
+        TEnv env(flags);
+        auto source = MakeTableDescription(PlainTable("Source"));
+        auto destination = MakeTableDescription(PlainTable("Dst"));
+        if (SourceDisabled) {
+            source->MutablePartitionConfig()->SetEnableFilterByKey(false);
+        }
+        if (DestinationDisabled) {
+            destination->MutablePartitionConfig()->SetEnableFilterByKey(false);
+        }
+        env.CreateTable("/Root", *source);
+        env.CreateTable("/Root", *destination);
+
+        env.GetRuntime().Register(CreateDstCreator(
+            env.GetSender(), env.GetSchemeshardId("/Root/Source"), env.GetYdbProxy(), "/Root", env.GetPathId("/Root"),
+            1, 1, TReplication::ETargetKind::Table, "/Root/Source", "/Root/Dst",
+            EReplicationMode::ReadOnly, EConsistencyLevel::Row, false /* initialScan */,
+            TReplication::EState::Ready, true /* switchover */));
+        const auto result = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
+        const auto desc = env.GetDescription("/Root/Dst");
+        const auto mode = desc.GetPathDescription().GetTable().GetReplicationConfig().GetMode();
+        if (SourceDisabled == DestinationDisabled) {
+            UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, NKikimrScheme::StatusSuccess, result->Get()->Error);
+            UNIT_ASSERT_VALUES_EQUAL(mode, NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY);
+        } else {
+            UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, NKikimrScheme::StatusSchemeError, result->Get()->Error);
+            UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, SourceDisabled
+                ? "KEY_BLOOM_FILTER mismatch: expected DISABLED, got STATUS_UNSPECIFIED"
+                : "KEY_BLOOM_FILTER mismatch: expected STATUS_UNSPECIFIED, got DISABLED");
+            UNIT_ASSERT_VALUES_EQUAL(mode, NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE);
+        }
+    }
+
     void SwitchoverWithNamedBloomFilter(bool matchingPrefix) {
         TFeatureFlags flags;
         flags.FeatureFlags.SetEnableLocalIndexAsSchemeObject(true);

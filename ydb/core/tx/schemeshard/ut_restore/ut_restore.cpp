@@ -5826,6 +5826,35 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         EnableDataShardDirectPartImport);
     }
 
+    Y_UNIT_TEST_TWIN(ImportWithoutBloomSettingsWithDefaultKeyBloomFilter, IntoReplica) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(false);
+
+        auto request = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
+        auto* profiles = request->Record.MutableConfig()->MutableTableProfilesConfig();
+        auto* policy = profiles->AddExecutionPolicies();
+        policy->SetName("with_key_bloom_filter");
+        policy->SetEnableFilterByKey(true);
+        auto* profile = profiles->AddTableProfiles();
+        profile->SetName("default");
+        profile->SetExecutionPolicy(policy->GetName());
+        SetConfig(runtime, TTestTxConfig::SchemeShard, std::move(request));
+
+        if (IntoReplica) {
+            CreateReplicaPlaceholder(runtime, env, 10);
+        }
+        const auto backup = GenerateTestData(Utf8KeyValueScheme(), {{"a", 1}});
+        Run(runtime, env, ConvertTestData(backup), ImportTableRequest());
+
+        const auto desc = DescribePrivatePath(runtime, "/MyRoot/Table", true, true);
+        UNIT_ASSERT_VALUES_EQUAL(desc.GetStatus(), NKikimrScheme::StatusSuccess);
+        Ydb::Table::DescribeTableResult publicDesc;
+        FillKeyBloomFilter(publicDesc, desc.GetPathDescription().GetTable());
+        const auto expected = IntoReplica ? Ydb::FeatureFlag::STATUS_UNSPECIFIED : Ydb::FeatureFlag::ENABLED;
+        UNIT_ASSERT_C(publicDesc.key_bloom_filter() == expected, publicDesc.ShortDebugString());
+    }
+
     Y_UNIT_TEST(ShouldRestoreLocalBloomFilterPrefix) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);

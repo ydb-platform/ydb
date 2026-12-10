@@ -5,7 +5,7 @@
 namespace Ydb::Export {
     class ExportToS3Settings;
     class ExportToFsSettings;
-}
+} // namespace Ydb::Export
 
 namespace NKikimr::NBackup {
 

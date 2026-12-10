@@ -8,8 +8,8 @@
 #include <ydb/public/api/protos/ydb_export.pb.h>
 #include <ydb/core/backup/common/encryption.h>
 #include <ydb/core/backup/common/feature_flags.h>
-#include <ydb/core/backup/common/export.h>
 #include <ydb/core/backup/common/omit_backup.h>
+#include <ydb/core/backup/common/secrets.h>
 #include <ydb/core/backup/regexp/regexp.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/tx/schemeshard/schemeshard_export.h>

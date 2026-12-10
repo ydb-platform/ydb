@@ -61,6 +61,8 @@ protected:
     virtual void DoSerializeToProto(NKikimrSchemeOp::TOlapColumn::TSerializer& proto) const override;
 
 public:
+    static TString TryGetReadCodec(TStringBuf data);
+
     static std::shared_ptr<ISerializer> GetUncompressed() {
         static std::shared_ptr<ISerializer> result =
             std::make_shared<NArrow::NSerialization::TNativeSerializer>(arrow::Compression::UNCOMPRESSED);

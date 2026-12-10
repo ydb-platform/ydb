@@ -23,9 +23,6 @@ public:
     virtual void Start(std::unique_ptr<TDataSourceLease> sourceLease) = 0;
 };
 
-void FillStatisticsColumns(
-    google::protobuf::RepeatedPtrField<NColumnShard::TColumn>& columns, const std::set<ui32>& ids, const TSpecialReadContext* context);
-
 class IFetchingStep: public TNonCopyable {
 public:
     virtual void BuildStatisticsDetails(NColumnShard::TStep&, const TSpecialReadContext*) const {

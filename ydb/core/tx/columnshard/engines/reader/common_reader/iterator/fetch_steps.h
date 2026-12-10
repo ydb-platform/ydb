@@ -6,8 +6,6 @@
 namespace NKikimr::NOlap::NReader::NCommon {
 
 class TAllocateMemoryStep: public IFetchingStep {
-    void BuildStatisticsDetails(NColumnShard::TStep& step, const TSpecialReadContext*) const override;
-
 private:
     using TBase = IFetchingStep;
 
@@ -118,10 +116,6 @@ public:
 };
 
 class TAssemblerStep: public IFetchingStep {
-    void BuildStatisticsDetails(NColumnShard::TStep& step, const NCommon::TSpecialReadContext* context) const override {
-        FillStatisticsColumns(*step.MutableAssemble()->MutableColumns(), Columns->GetColumnIds(), context);
-    }
-
 private:
     using TBase = IFetchingStep;
     YDB_READONLY_DEF(std::shared_ptr<TColumnsSet>, Columns);
@@ -185,8 +179,11 @@ public:
 };
 
 class TColumnBlobsFetchingStep: public IFetchingStep {
-    void BuildStatisticsDetails(NColumnShard::TStep& step, const NCommon::TSpecialReadContext* context) const override {
-        FillStatisticsColumns(*step.MutableFetchColumns()->MutableColumns(), Columns.GetColumnIds(), context);
+    void BuildStatisticsDetails(NColumnShard::TStep& step, const NCommon::TSpecialReadContext*) const override {
+        auto& bytes = *step.MutableFetchColumns()->MutableReadBytesPerColumn();
+        for (const ui32 id : Columns.GetColumnIds()) {
+            bytes[id] = 0;
+        }
     }
 
 private:

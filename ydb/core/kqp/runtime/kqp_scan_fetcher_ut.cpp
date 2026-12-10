@@ -78,6 +78,7 @@ Y_UNIT_TEST_SUITE(TKqpScanFetcher) {
     }
 
     Y_UNIT_TEST(ColumnShardScanStatsAreDeliveredOnce) {
+        constexpr ui32 columnId = 7;
         using namespace NKikimr;
         using namespace NKikimr::NKqp;
         using NScanPrivate::TEvScanExchange;
@@ -122,10 +123,10 @@ Y_UNIT_TEST_SUITE(TKqpScanFetcher) {
             auto data = std::make_unique<TEvKqpCompute::TEvScanData>(scanId, generation);
             data->Finished = true;
             auto* metastep = data->CsScanStats.emplace().AddMetasteps();
-            metastep->SetKind(NColumnShard::FETCH_COLUMNS);
+            metastep->SetKind(NColumnShard::FETCH_PROJECTION_COLUMNS);
             auto* step = metastep->AddSteps();
             step->SetName("FETCHING_COLUMNS");
-            step->MutableReadBytes()->SetSum(tabletId);
+            (*step->MutableFetchColumns()->MutableReadBytesPerColumn())[columnId] = tabletId;
             runtime.Send(fetcher, scanActor, data.release());
         }
 
@@ -140,7 +141,7 @@ Y_UNIT_TEST_SUITE(TKqpScanFetcher) {
             UNIT_ASSERT_VALUES_EQUAL(entry.Stats.GetMetasteps(0).StepsSize(), 1);
             const auto& step = entry.Stats.GetMetasteps(0).GetSteps(0);
             UNIT_ASSERT_VALUES_EQUAL(step.GetName(), "FETCHING_COLUMNS");
-            UNIT_ASSERT_VALUES_EQUAL(step.GetReadBytes().GetSum(), entry.TabletId);
+            UNIT_ASSERT_VALUES_EQUAL(step.GetFetchColumns().GetReadBytesPerColumn().at(columnId), entry.TabletId);
             tablets.insert(entry.TabletId);
         }
         UNIT_ASSERT_VALUES_EQUAL(tablets, (TSet<ui64>{firstTablet, secondTablet}));

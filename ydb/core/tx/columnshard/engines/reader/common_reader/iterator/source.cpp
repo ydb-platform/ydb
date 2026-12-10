@@ -307,11 +307,12 @@ ui64 IDataSource::GetResourceGuardsMemory() const {
     return result;
 }
 
-void IDataSource::AssembleColumns(const std::shared_ptr<TColumnsSet>& columns, const bool sequential) {
+void IDataSource::AssembleColumns(
+    const std::shared_ptr<TColumnsSet>& columns, const bool sequential, NColumnShard::TAssembleDetails* assemblerStats) {
     if (columns->IsEmpty()) {
         return;
     }
-    DoAssembleColumns(columns, sequential);
+    DoAssembleColumns(columns, sequential, assemblerStats);
 }
 
 void IDataSource::ResetSourceFinishedFlag() {

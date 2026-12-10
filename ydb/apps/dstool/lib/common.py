@@ -1051,33 +1051,34 @@ def pdisk_matches_storage_pool(pdisk, sp, location=None):
     if pdisk.BoxId != sp.BoxId:
         return False
 
-    for pdisk_filter in sp.PDiskFilter:
+    def matches(pdisk_filter):
         for prop in pdisk_filter.Property:
             if prop.HasField('Type'):
                 if prop.Type != pdisk.Type:
-                    break
+                    return False
             elif prop.HasField('SharedWithOs'):
                 if prop.SharedWithOs != convert_tristate_bool(pdisk.SharedWithOs):
-                    break
+                    return False
             elif prop.HasField('ReadCentric'):
                 if prop.ReadCentric != convert_tristate_bool(pdisk.ReadCentric):
-                    break
+                    return False
             elif prop.HasField('Kind'):
                 if prop.Kind != pdisk.Kind:
-                    break
+                    return False
             elif prop.HasField('Location'):
-                if location is None or not all(
-                    location.HasField(field.name) and getattr(location, field.name) == value
+                if not all(
+                    location is not None and location.HasField(field.name) and getattr(location, field.name) == value
                     for field, value in prop.Location.ListFields()
                 ):
-                    break
+                    return False
             else:
                 print('ERROR: unknown property in StoragePool filter', file=sys.stderr)
                 sys.exit(1)
-        else:
-            return True
+        return True
 
-    return False
+    if not any(matches(f) for f in sp.PDiskFilter):
+        return False
+    return all(any(matches(f) for f in group.Filters) for group in sp.AdditionalPDiskFilters)
 
 
 def select_groups(base_config, group_ids=None):

@@ -24,7 +24,6 @@ namespace NKikimr {
             const ui32 PDiskSpaceMarginPromille;
             TGroupGeometryInfo Geometry;
             const TBoxStoragePoolId StoragePoolId;
-            const std::vector<TString> TargetDataCenters;
             TStoragePoolInfo StoragePool;
             std::set<TBridgePileId>& ValidatedBackupPiles;
             TBridgePileId CurrentPileId;
@@ -55,7 +54,6 @@ namespace NKikimr {
                 , PDiskSpaceMarginPromille(pdiskSpaceMarginPromille)
                 , Geometry(TGroupGeometryInfo::FromStoragePool(TBlobStorageGroupType(storagePool.ErasureSpecies), storagePool))
                 , StoragePoolId(storagePoolId)
-                , TargetDataCenters(storagePool.GetTargetDataCenters())
                 , StoragePool(storagePool)
                 , ValidatedBackupPiles(validatedBackupPiles)
                 , Status(status)
@@ -807,13 +805,9 @@ namespace NKikimr {
             void AllocateNewGroup(TGroupId groupId, TGroupMapper::TGroupDefinition& group, ui32 groupSizeInUnits,
                                   i64 requiredSpace, TBridgePileId bridgePileId) {
                 EnsureGroupMapper();
-                Geometry.AllocateGroup(*Mapper, {
-                    .GroupId = groupId.GetRawId(),
-                    .GroupSizeInUnits = groupSizeInUnits,
-                    .RequiredSpace = requiredSpace,
-                    .PileScope = GetPlacementScope(bridgePileId),
-                    .SortedTargetDataCenters = TargetDataCenters,
-                }, group);
+                TGroupMapper::TGroupConstraintsDefinition constraints;
+                Geometry.AllocateGroup(*Mapper, groupId, group, constraints, {}, {}, groupSizeInUnits, requiredSpace,
+                    GetPlacementScope(bridgePileId));
             }
 
             void PopulateGroupMapper() {
@@ -832,16 +826,11 @@ namespace NKikimr {
                     builder.SetPrecomputedReplicationTracker(std::move(tracker));
                 }
 
+                const TStoragePoolInfo::TPlacementFilters filters = StoragePool.GetPlacementFilters();
                 State.PDisks.ForEach([&](const TPDiskId& id, const TPDiskInfo& info) {
                     bool usable = info.BoxId == boxId && !State.PDisksToRemove.contains(id);
                     if (usable) {
-                        usable = false;
-                        for (const auto& filter : StoragePool.PDiskFilters) {
-                            if (filter.MatchPDisk(info, State.HostRecords->GetLocation(id.NodeId))) {
-                                usable = true;
-                                break;
-                            }
-                        }
+                        usable = filters.Matches(info.Kind, info.SharedWithOs, info.ReadCentric, State.HostRecords->GetLocation(id.NodeId));
                     }
                     if (!usable && !RequiredPDisks.contains(id)) {
                         return;
@@ -1089,17 +1078,8 @@ namespace NKikimr {
                         << "," << storagePool.DomainLevelBegin << "," << storagePool.DomainLevelEnd
                         << "," << storagePool.NumFailRealms << "," << storagePool.NumFailDomainsPerFailRealm
                         << "," << storagePool.NumVDisksPerFailDomain;
-                    for (const auto& filter : storagePool.PDiskFilters) {
-                        identifier << " Filter# " << filter.Type << "," << filter.SharedWithOs
-                            << "," << filter.ReadCentric << "," << filter.Kind;
-                        if (filter.Location) {
-                            identifier << " Location# " << filter.Location->size() << ":" << *filter.Location;
-                        }
-                    }
-                    if (storagePool.SerializedTargetDataCenters) {
-                        const TString& targets = *storagePool.SerializedTargetDataCenters;
-                        identifier << " TargetDataCenters# " << targets.size() << ":" << targets;
-                    }
+                    const TString filterData = storagePool.GetPlacementFilters().Serialize();
+                    identifier << " Filters# " << filterData.size() << ":" << filterData;
                     auto& [numGroups, id] = filterMap[identifier];
                     numGroups += storagePool.NumGroups;
                     id = storagePoolId;

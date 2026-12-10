@@ -5,7 +5,7 @@ import string
 import pytest
 from hamcrest import assert_that, equal_to, has_item, has_properties
 
-from ydb.core.protos import msgbus_pb2
+from ydb.core.protos import blobstorage_config_pb2, msgbus_pb2
 from ydb.tests.library.common.local_db_scheme import get_scheme
 from ydb.tests.library.common.wait_for import retry_assertions
 from ydb.tests.library.harness.kikimr_runner import KiKiMR
@@ -21,13 +21,13 @@ from ydb.tests.oss.ydb_sdk_import import ydb
 logger = logging.getLogger(__name__)
 
 
-def test_resize_preserves_target_datacenters():
+def test_resize_preserves_additional_pdisk_filters():
     config = KikimrConfigGenerator(erasure=Erasure.NONE, nodes=2)
     for node in config.yaml_config['nameservice_config']['node']:
         node['walle_location']['data_center'] = str(node['node_id'])
     pool_types = config.yaml_config['domains_config']['domain'][0]['storage_pool_types']
     template = next(pool_type['pool_config'] for pool_type in pool_types if pool_type['kind'] == 'hdd')
-    template['target_data_centers'] = {'name': ['1']}
+    template['additional_pdisk_filters'] = [{'filters': [{'property': [{'location': {'data_center': '1'}}]}]}]
 
     database = '/Root/placement'
     cluster = KiKiMR(config).start()
@@ -37,14 +37,15 @@ def test_resize_preserves_target_datacenters():
 
         cluster.create_database(database, storage_pool_units_count={'hdd': 1})
         pool = read_pool()
-        assert list(pool.TargetDataCenters.Name) == ['1']
+        assert pool.AdditionalPDiskFilters[0].Filters[0].Property[0].Location.DataCenter == '1'
 
         request = msgbus_pb2.TBlobStorageConfigRequest(Domain=1)
-        change = request.Request.Command.add().DefineStoragePoolTargetDataCenters
+        change = request.Request.Command.add().UpdateStoragePoolPDiskFilters
         change.BoxId = pool.BoxId
         change.StoragePoolId = pool.StoragePoolId
         change.ItemConfigGeneration = pool.ItemConfigGeneration
-        change.TargetDataCenters.Name.append('2')
+        targets = change.AdditionalPDiskFilters.add(Purpose=blobstorage_config_pb2.TPDiskFilterList.TargetLocations)
+        targets.Filters.add().Property.add().Location.DataCenter = '2'
         response = cluster.client.send(request, 'BlobStorageConfig').BlobStorageConfigResponse
         assert response.Success, response
 
@@ -53,7 +54,7 @@ def test_resize_preserves_target_datacenters():
         def check_resized_pool():
             resized = read_pool()
             assert resized.NumGroups == 2
-            assert list(resized.TargetDataCenters.Name) == ['2']
+            assert resized.AdditionalPDiskFilters[0].Filters[0].Property[0].Location.DataCenter == '2'
 
         retry_assertions(check_resized_pool)
         groups = cluster.client.query_base_config().BaseConfig.Group

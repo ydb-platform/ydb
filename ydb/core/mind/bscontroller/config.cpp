@@ -8,6 +8,11 @@
 #include <ydb/core/blobstorage/nodewarden/node_warden_events.h>
 #include <ydb/core/node_whiteboard/node_whiteboard.h>
 
+#include <util/stream/mem.h>
+
+#include <algorithm>
+#include <map>
+
 #define YDB_LOG_THIS_FILE_COMPONENT BS_CONTROLLER_AUDIT
 
 namespace NKikimr::NBsController {
@@ -1408,13 +1413,148 @@ namespace NKikimr::NBsController {
             }
         }
 
-        std::vector<TString> TBlobStorageController::TStoragePoolInfo::GetTargetDataCenters() const {
-            if (!SerializedTargetDataCenters) {
-                return {};
+        using TStoragePool = TBlobStorageController::TStoragePoolInfo;
+
+        NKikimrBlobStorage::TPDiskFilterLists TStoragePool::GetAdditionalPDiskFilters() const {
+            NKikimrBlobStorage::TPDiskFilterLists lists;
+            if (SerializedAdditionalPDiskFilters) {
+                Y_ABORT_UNLESS(lists.ParseFromString(*SerializedAdditionalPDiskFilters));
             }
-            NKikimrBlobStorage::TStoragePoolTargetDataCenters targets;
-            Y_ABORT_UNLESS(targets.ParseFromString(*SerializedTargetDataCenters));
-            return {targets.GetName().begin(), targets.GetName().end()};
+            return lists;
+        }
+
+        static TStoragePool::TPDiskFilters ParseAlternatives(const NKikimrBlobStorage::TPDiskFilterList& list) {
+            TStoragePool::TPDiskFilters alternatives;
+            for (const auto& filter : list.GetFilters()) {
+                alternatives.insert(TStoragePool::TPDiskFilter::ParseProperties(filter));
+            }
+            return alternatives;
+        }
+
+        bool TStoragePool::UpdateAdditionalPDiskFilters(
+                const google::protobuf::RepeatedPtrField<NKikimrBlobStorage::TPDiskFilterList>& replacements,
+                const google::protobuf::RepeatedField<int>& resetPurposes) {
+            using TList = NKikimrBlobStorage::TPDiskFilterList;
+            // Stable ordering of purposes and alternatives makes equivalent updates generation-neutral.
+            std::map<TList::EPurpose, std::optional<TList>> byPurpose;
+            const auto addPurpose = [&](TList::EPurpose purpose) -> std::optional<TList>& {
+                const auto [it, inserted] = byPurpose.try_emplace(purpose);
+                if (!inserted) {
+                    throw TExError() << "duplicate additional PDisk filter purpose# " << static_cast<int>(purpose);
+                }
+                return it->second;
+            };
+            for (const int purpose : resetPurposes) {
+                addPurpose(static_cast<TList::EPurpose>(purpose));
+            }
+            for (const TList& list : replacements) {
+                TList& replacement = addPurpose(list.GetPurpose()).emplace();
+                replacement.SetPurpose(list.GetPurpose());
+                for (const TPDiskFilter& filter : ParseAlternatives(list)) {
+                    TBlobStorageController::Serialize(replacement.AddFilters(), filter);
+                }
+            }
+            const auto current = GetAdditionalPDiskFilters();
+            for (const TList& list : current.GetLists()) {
+                byPurpose.try_emplace(list.GetPurpose(), list);
+            }
+            NKikimrBlobStorage::TPDiskFilterLists normalized;
+            for (const auto& [purpose, list] : byPurpose) {
+                if (list) {
+                    *normalized.AddLists() = *list;
+                }
+            }
+            std::optional<TString> data;
+            if (normalized.ListsSize()) {
+                data = normalized.SerializeAsString();
+            }
+            if (data == SerializedAdditionalPDiskFilters) {
+                return false;
+            }
+            SerializedAdditionalPDiskFilters = std::move(data);
+            return true;
+        }
+
+        bool TStoragePool::TPDiskFilter::MatchPDisk(NKikimrBlobStorage::EPDiskType type, ui64 kind,
+                TMaybe<bool> sharedWithOs, TMaybe<bool> readCentric, const TNodeLocation& location) const {
+            return (!Type || *Type == type)
+                && (!SharedWithOs || *SharedWithOs == sharedWithOs)
+                && (!ReadCentric || *ReadCentric == readCentric)
+                && (!Kind || *Kind == kind)
+                && (!RequiredLocation || MatchPDiskLocation(location, *RequiredLocation));
+        }
+
+        bool TStoragePool::TPDiskFilter::MatchPDisk(ui64 category, TMaybe<bool> sharedWithOs,
+                TMaybe<bool> readCentric, const TNodeLocation& location) const {
+            const TPDiskCategory disk(category);
+            return MatchPDisk(PDiskTypeToPDiskType(disk.Type()), disk.Kind(), sharedWithOs, readCentric, location);
+        }
+
+        TStoragePool::TPlacementFilters TStoragePool::GetPlacementFilters() const {
+            TPlacementFilters result;
+            result.Configured = PDiskFilters;
+            const auto additional = GetAdditionalPDiskFilters();
+            for (const auto& list : additional.GetLists()) {
+                result.Additional.push_back(ParseAlternatives(list));
+            }
+            return result;
+        }
+
+        TStoragePool::TPlacementFilters TStoragePool::GetPlacementFilters(const NKikimrBlobStorage::TDefineStoragePool& pool) {
+            TPlacementFilters result;
+            for (const auto& filter : pool.GetPDiskFilter()) {
+                result.Configured.insert(TPDiskFilter::Parse(pool.GetBoxId(), pool.GetStoragePoolId(), filter));
+            }
+            for (const auto& list : pool.GetAdditionalPDiskFilters()) {
+                result.Additional.push_back(ParseAlternatives(list));
+            }
+            return result;
+        }
+
+        bool TStoragePool::TPlacementFilters::Matches(NKikimrBlobStorage::EPDiskType type, ui64 kind,
+                TMaybe<bool> sharedWithOs, TMaybe<bool> readCentric, const TNodeLocation& location) const {
+            const auto matchesList = [&](const TPDiskFilters& list) {
+                return std::ranges::any_of(list, [&](const TPDiskFilter& filter) {
+                    return filter.MatchPDisk(type, kind, sharedWithOs, readCentric, location);
+                });
+            };
+            return matchesList(Configured) && std::ranges::all_of(Additional, matchesList);
+        }
+
+        bool TStoragePool::TPlacementFilters::Matches(TPDiskCategory category, TMaybe<bool> sharedWithOs,
+                TMaybe<bool> readCentric, const TNodeLocation& location) const {
+            return Matches(PDiskTypeToPDiskType(category.Type()), category.Kind(), sharedWithOs, readCentric, location);
+        }
+
+        TString TStoragePool::TPlacementFilters::ToString() const {
+            if (Additional.empty()) {
+                return TPDiskFilter::ToString(Configured);
+            }
+            TStringBuilder text;
+            text << "(" << TPDiskFilter::ToString(Configured) << ")";
+            for (const TPDiskFilters& list : Additional) {
+                text << " & (" << TPDiskFilter::ToString(list) << ")";
+            }
+            return text;
+        }
+
+        TString TStoragePool::TPlacementFilters::Serialize() const {
+            TStringStream output;
+            ::Save(&output, Configured);
+            if (!Additional.empty()) {
+                ::Save(&output, Additional);
+            }
+            return output.Str();
+        }
+
+        TStoragePool::TPlacementFilters TStoragePool::TPlacementFilters::Deserialize(const TString& data) {
+            TMemoryInput input(data.data(), data.size());
+            TPlacementFilters result;
+            ::Load(&input, result.Configured);
+            if (input.Avail()) {
+                ::Load(&input, result.Additional);
+            }
+            return result;
         }
 
         void TBlobStorageController::Serialize(NKikimrBlobStorage::TDefineStoragePool *pb, const TBoxStoragePoolId &id, const TStoragePoolInfo &pool) {
@@ -1477,9 +1617,8 @@ namespace NKikimr::NBsController {
             if (pool.BackupPileName) {
                 pb->SetBackupPileName(*pool.BackupPileName);
             }
-            if (pool.SerializedTargetDataCenters) {
-                Y_ABORT_UNLESS(pb->MutableTargetDataCenters()->ParseFromString(*pool.SerializedTargetDataCenters));
-            }
+            const auto additional = pool.GetAdditionalPDiskFilters();
+            pb->MutableAdditionalPDiskFilters()->CopyFrom(additional.GetLists());
             pb->SetNumGroups(pool.NumGroups);
             pb->SetRandomizeGroupMapping(pool.RandomizeGroupMapping);
             if (pool.DefaultGroupSizeInUnits != 0) {
@@ -1566,9 +1705,17 @@ namespace NKikimr::NBsController {
         TBlobStorageController::TStoragePoolInfo::TPDiskFilter
         TBlobStorageController::TStoragePoolInfo::TPDiskFilter::Parse(ui64 boxId, ui64 storagePoolId,
                 const NKikimrBlobStorage::TPDiskFilter& proto) {
-            TPDiskFilter filter;
+            TPDiskFilter filter = ParseProperties(proto);
+            if (!filter.Type) {
+                throw TExError() << "TPDiskFilter did not specify Type property";
+            }
             filter.BoxId = boxId;
             filter.StoragePoolId = storagePoolId;
+            return filter;
+        }
+
+        TStoragePool::TPDiskFilter TStoragePool::TPDiskFilter::ParseProperties(const NKikimrBlobStorage::TPDiskFilter& proto) {
+            TPDiskFilter filter;
             bool hasLocation = false;
 
             for (const auto &property : proto.GetProperty()) {
@@ -1607,10 +1754,6 @@ namespace NKikimr::NBsController {
                 }
 
                 throw TExError() << "TPDiskFilter.TRequiredProperty.Property has invalid case";
-            }
-
-            if (!filter.Type) {
-                throw TExError() << "TPDiskFilter did not specify Type property";
             }
 
             return filter;

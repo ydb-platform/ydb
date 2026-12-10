@@ -1329,6 +1329,7 @@ public:
                 RequiredLocation = std::make_shared<const TNodeLocation>(TNodeLocation::FromSerialized, serialized);
             }
 
+            static TPDiskFilter ParseProperties(const NKikimrBlobStorage::TPDiskFilter& proto);
             static TPDiskFilter Parse(ui64 boxId, ui64 storagePoolId, const NKikimrBlobStorage::TPDiskFilter& proto);
 
             template<typename TRowset>
@@ -1352,22 +1353,10 @@ public:
                 return result;
             }
 
+            bool MatchPDisk(NKikimrBlobStorage::EPDiskType type, ui64 kind, TMaybe<bool> sharedWithOs,
+                    TMaybe<bool> readCentric, const TNodeLocation& location) const;
             bool MatchPDisk(ui64 category, TMaybe<bool> sharedWithOs, TMaybe<bool> readCentric,
-                    const TNodeLocation& location) const {
-                TPDiskCategory c(category);
-
-                // determine disk type in terms of configuration
-                Schema::BoxStoragePoolPDiskFilter::TypeCol::Type type = PDiskTypeToPDiskType(c.Type());
-
-                // obtain disk kind
-                Schema::BoxStoragePoolPDiskFilter::Kind::Type kind = c.Kind();
-
-                return (!Type || *Type == type)
-                    && (!SharedWithOs || *SharedWithOs == sharedWithOs)
-                    && (!ReadCentric || *ReadCentric == readCentric)
-                    && (!Kind || *Kind == kind)
-                    && (!RequiredLocation || MatchPDiskLocation(location, *RequiredLocation));
-            }
+                    const TNodeLocation& location) const;
 
             bool MatchPDisk(const TPDiskInfo& pdisk, const TNodeLocation& location) const {
                 return MatchPDisk(pdisk.Kind, pdisk.SharedWithOs, pdisk.ReadCentric, location);
@@ -1390,6 +1379,9 @@ public:
                 }
                 if (Location) {
                     s << comma() << "Location:" << TNodeLocation::ParseLocation(*Location).ShortDebugString();
+                }
+                if (first) {
+                    s << "*";
                 }
             }
 
@@ -1471,9 +1463,12 @@ public:
         TMaybe<Table::VDiskFreshLogoBlobBTreeNumLeadingDisks::Type> VDiskFreshLogoBlobBTreeNumLeadingDisks;
         TMaybe<Table::TargetInvariant::Type> TargetInvariant;
         TMaybe<Table::MinHugeBlobSizeInBytes::Type> MinHugeBlobSizeInBytes;
-        std::optional<TString> SerializedTargetDataCenters;
+        std::optional<TString> SerializedAdditionalPDiskFilters;
 
-        std::vector<TString> GetTargetDataCenters() const;
+        NKikimrBlobStorage::TPDiskFilterLists GetAdditionalPDiskFilters() const;
+        bool UpdateAdditionalPDiskFilters(
+            const google::protobuf::RepeatedPtrField<NKikimrBlobStorage::TPDiskFilterList>& replacements,
+            const google::protobuf::RepeatedField<int>& resetPurposes = {});
 
         void FillVDiskOverrides(auto *pb) const {
             if (VDiskHeapAllocatorNumLeadingDisks) {
@@ -1569,6 +1564,21 @@ public:
         TUserIds UserIds;
         TPDiskFilters PDiskFilters;
 
+        struct TPlacementFilters {
+            TPDiskFilters Configured;
+            std::vector<TPDiskFilters> Additional;
+
+            bool Matches(NKikimrBlobStorage::EPDiskType type, ui64 kind, TMaybe<bool> sharedWithOs,
+                TMaybe<bool> readCentric, const TNodeLocation& location) const;
+            bool Matches(TPDiskCategory category, TMaybe<bool> sharedWithOs, TMaybe<bool> readCentric,
+                const TNodeLocation& location) const;
+            TString ToString() const;
+            TString Serialize() const;
+            static TPlacementFilters Deserialize(const TString& data);
+        };
+
+        TPlacementFilters GetPlacementFilters() const;
+        static TPlacementFilters GetPlacementFilters(const NKikimrBlobStorage::TDefineStoragePool& pool);
         bool LoadPDiskFilters(NIceDb::TNiceDb& db, const TBoxStoragePoolId& id);
         static void UpdatePDiskFilters(NTable::TDatabase& db, const TPDiskFilters* previous,
             const TPDiskFilters* current);
@@ -1608,7 +1618,7 @@ public:
                     Table::PersistentBufferAllocationMode,
                     Table::TargetInvariant,
                     Table::MinHugeBlobSizeInBytes,
-                    Table::TargetDataCenters,
+                    Table::AdditionalPDiskFilters,
                     TInlineTable<TUserIds, Schema::BoxStoragePoolUser>
                 > adapter(
                     &TStoragePoolInfo::Name,
@@ -1643,7 +1653,7 @@ public:
                     &TStoragePoolInfo::PersistentBufferAllocationMode,
                     &TStoragePoolInfo::TargetInvariant,
                     &TStoragePoolInfo::MinHugeBlobSizeInBytes,
-                    &TStoragePoolInfo::SerializedTargetDataCenters,
+                    &TStoragePoolInfo::SerializedAdditionalPDiskFilters,
                     &TStoragePoolInfo::UserIds
                 );
             callback(&adapter);

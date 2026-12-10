@@ -824,7 +824,7 @@
             },
             {
                 "ColumnId": 35,
-                "ColumnName": "TargetDataCenters",
+                "ColumnName": "AdditionalPDiskFilters",
                 "ColumnType": "String"
             }
         ],

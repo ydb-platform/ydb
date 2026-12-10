@@ -127,7 +127,7 @@ public:
         if (PoolId) {
             // BSC owns these settings after creation. The tenant template may be stale on resize.
             pool->ClearBridgeMode();
-            pool->ClearTargetDataCenters();
+            pool->ClearAdditionalPDiskFilters();
         }
 
         YDB_LOG_DEBUG("Send pool request",

@@ -14,7 +14,7 @@ namespace NKikimr {
         BSC_INTERFACE_BRIDGE_PILE_OPS = 4, // ValidateAddBridgePile and pending pile operations in ClusterStateDetails
         BSC_INTERFACE_REMOVE_BRIDGE_PILE = 5, // ValidateRemoveBridgePile and pending REMOVE pile operation
         BSC_INTERFACE_BRIDGE_ROLLBACK = 6, // ValidateBridgeRollback and pending ROLLBACK pile operation
-        BSC_INTERFACE_STORAGE_POOL_TARGET_DATA_CENTERS = 7, // new group placement and DefineStoragePoolTargetDataCenters
+        BSC_INTERFACE_STORAGE_POOL_PDISK_FILTER_LISTS = 7, // AdditionalPDiskFilters keyed by purpose
     };
 
 IActor* CreateFlatBsController(const TActorId &tablet, TTabletStorageInfo *info);

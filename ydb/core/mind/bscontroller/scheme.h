@@ -360,8 +360,7 @@ struct Schema : NIceDb::Schema {
         struct BackupPileName : Column<32, NScheme::NTypeIds::String> {};
         struct VDiskFreshLogoBlobBTreeNumLeadingDisks : Column<33, NScheme::NTypeIds::Uint32> {};
         struct MinHugeBlobSizeInBytes : Column<34, NScheme::NTypeIds::Uint32> {};
-        // Canonical TStoragePoolTargetDataCenters. Null permits placement in any datacenter.
-        struct TargetDataCenters : Column<35, NScheme::NTypeIds::String> {};
+        struct AdditionalPDiskFilters : Column<35, NScheme::NTypeIds::String> {}; // serialized TPDiskFilterLists
 
         using TKey = TableKey<BoxId, StoragePoolId>;
 
@@ -371,7 +370,7 @@ struct Schema : NIceDb::Schema {
             Kind, NumGroups, Generation, EncryptionMode, SchemeshardId, PathItemId, RandomizeGroupMapping,
             DefaultGroupSizeInUnits, BridgeMode, DDisk, VDiskHeapAllocatorNumLeadingDisks, PersistentBufferAllocationMode,
             TargetInvariant, BackupPileName, VDiskFreshLogoBlobBTreeNumLeadingDisks, MinHugeBlobSizeInBytes,
-            TargetDataCenters>;
+            AdditionalPDiskFilters>;
     };
 
     struct BoxStoragePoolUser : Table<121> {

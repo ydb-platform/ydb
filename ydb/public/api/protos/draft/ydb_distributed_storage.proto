@@ -365,6 +365,14 @@ message PDiskFilter {
     Ydb.Discovery.NodeLocation location = 5;
 }
 
+message PDiskFilterList {
+    enum Purpose {
+        TARGET_LOCATIONS = 0;
+    }
+    repeated PDiskFilter filters = 1;
+    Purpose purpose = 2;
+}
+
 enum EncryptionMode {
     ENCRYPTION_MODE_UNSPECIFIED = 0;
     ENCRYPTION_MODE_NONE = 1;
@@ -393,8 +401,8 @@ message StoragePool {
     // Configuration item generation, used for optimistic concurrency control
     // in configuration updates.
     uint64 config_generation = 12;
-    // Physical datacenters eligible for a new group layout. Empty means unrestricted.
-    repeated string target_data_centers = 13;
+    // At most one list per purpose. A disk must match the configured pdisk_filters and an alternative in every list.
+    repeated PDiskFilterList additional_pdisk_filters = 13;
 }
 
 // A cluster node as known to the storage controller.

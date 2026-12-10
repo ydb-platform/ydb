@@ -706,9 +706,6 @@ private:
                 auto& description = buildInfo.ImplTableDescriptions[i];
                 auto& config = *description.MutablePartitionConfig();
                 const auto& oldConfig = impl.PartitionConfig();
-                if (oldConfig.HasCompactionPolicy()) {
-                    *config.MutableCompactionPolicy() = oldConfig.GetCompactionPolicy();
-                }
                 if (oldConfig.HasPartitioningPolicy()) {
                     auto policy = oldConfig.GetPartitioningPolicy();
                     policy.MergeFrom(config.GetPartitioningPolicy());

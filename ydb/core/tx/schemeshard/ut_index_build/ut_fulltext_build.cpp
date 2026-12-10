@@ -1103,6 +1103,55 @@ Y_UNIT_TEST_SUITE(FulltextIndexBuildTest) {
         });
     }
 
+    Y_UNIT_TEST(RebuildChangingRowIdKeyRequiresAnotherReadyResolver) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableRebuildGlobalSyncIndexes(true));
+        EnableAutoProvisionFlags(runtime);
+        ui64 txId = 100;
+        DoCreateCustomPkTextTable(runtime, env, txId);
+        DoWriteRowsCustomPk(runtime);
+
+        const TString table = "/MyRoot/texts";
+        TestBuildIndex(runtime, ++txId, TTestTxConfig::SchemeShard, "/MyRoot", table, FulltextIndexConfig(false));
+        env.TestWaitNotification(runtime, txId);
+        const TString name = NTableIndex::NFulltext::RowIdUniqueIndexName;
+        const TString path = table + "/" + name;
+        const auto originalId = DescribePrivatePath(runtime, path).GetPathDescription().GetSelf().GetPathId();
+        auto rebuild = [&](Ydb::Table::IndexBuildState::State expected) {
+            Ydb::Table::TableIndex index;
+            index.set_name(name);
+            index.mutable_global_unique_index();
+            index.add_index_columns("data"); // All four rows have distinct values.
+            auto* request = CreateBuildIndexRequest(++txId, "/MyRoot", table, index);
+            request->Record.MutableSettings()->set_is_rebuild(true);
+            auto sender = runtime.AllocateEdgeActor();
+            runtime.SendToPipe(TTestTxConfig::SchemeShard, sender, request);
+            const auto response = runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvCreateResponse>(sender);
+            UNIT_ASSERT_VALUES_EQUAL_C(response->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS,
+                response->Get()->Record.DebugString());
+            env.TestWaitNotification(runtime, txId);
+            const auto result = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", txId);
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetIndexBuild().GetState(), expected, result.DebugString());
+            if (expected == Ydb::Table::IndexBuildState::STATE_REJECTED) {
+                UNIT_ASSERT_STRING_CONTAINS(result.DebugString(), "requires its unique index over __ydb_row_id");
+            }
+        };
+
+        rebuild(Ydb::Table::IndexBuildState::STATE_REJECTED);
+        const auto preserved = DescribePrivatePath(runtime, path);
+        UNIT_ASSERT_VALUES_EQUAL(preserved.GetPathDescription().GetSelf().GetPathId(), originalId);
+        UNIT_ASSERT_VALUES_EQUAL(preserved.GetPathDescription().GetTableIndex().GetKeyColumnNames(0),
+            NTableIndex::NFulltext::RowIdColumn);
+
+        TestBuildUniqIndex(runtime, ++txId, TTestTxConfig::SchemeShard, "/MyRoot", table, "another_resolver",
+            {NTableIndex::NFulltext::RowIdColumn});
+        env.TestWaitNotification(runtime, txId);
+        rebuild(Ydb::Table::IndexBuildState::STATE_DONE);
+        const auto rebuilt = DescribePrivatePath(runtime, path);
+        UNIT_ASSERT_VALUES_EQUAL(rebuilt.GetPathDescription().GetTableIndex().GetKeyColumnNames(0), "data");
+        TestDescribeResult(DescribePrivatePath(runtime, table + "/another_resolver"), {NLs::IndexState(NKikimrSchemeOp::EIndexStateReady)});
+    }
+
     Y_UNIT_TEST(DropRowIdColumnAfterRemovingFulltextInfra) {
         // Once the fulltext index and the unique index over __ydb_row_id are gone, the synthetic
         // __ydb_row_id column itself can be dropped - and its backing sequence is removed with it.

@@ -7,6 +7,42 @@
 namespace NKikimr {
 namespace NSchemeShard {
 
+bool IsRequiredFulltextRowIdIndex(TSchemeShard* ss, const TPath& indexPath) {
+    auto isRowIdUnique = [](const TTableIndexInfo& index) {
+        return index.Type == NKikimrSchemeOp::EIndexTypeGlobalUnique && index.IndexKeys.size() == 1
+            && index.IndexKeys.front() == NTableIndex::NFulltext::RowIdColumn;
+    };
+    const auto* source = ss->Indexes.FindPtr(indexPath->PathId);
+    if (!source || !isRowIdUnique(**source)) {
+        return false;
+    }
+
+    bool hasDependentIndex = false;
+    const auto table = indexPath.Parent();
+    for (const auto& [_, childId] : table->GetChildren()) {
+        if (childId == indexPath->PathId) {
+            continue;
+        }
+        const auto& path = ss->PathsById.at(childId);
+        if (!path->IsTableIndex() || path->Dropped() || path->PlannedToDrop()) {
+            continue;
+        }
+        const auto* sibling = ss->Indexes.FindPtr(childId);
+        if (!sibling) {
+            continue;
+        }
+        const auto& index = **sibling;
+        if (index.State == NKikimrSchemeOp::EIndexStateReady && isRowIdUnique(index)) {
+            return false;
+        }
+        if (const auto* fulltext = std::get_if<NKikimrSchemeOp::TFulltextIndexDescription>(
+                &index.SpecializedIndexDescription); fulltext && fulltext->GetUseRowIdAsDocId()) {
+            hasDependentIndex = true;
+        }
+    }
+    return hasDependentIndex;
+}
+
 TPath GetBuildPath(TSchemeShard* ss, const TIndexBuildInfo& buildInfo, const TString& tableName) {
     return TPath::Init(buildInfo.TablePathId, ss)
         .Dive(buildInfo.GetBuildIndexName())

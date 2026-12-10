@@ -287,6 +287,15 @@ TVector<ISubOperation::TPtr> CreateBuildIndex(TOperationId opId, const TTxTransa
             auto& config = *implTableDesc.MutablePartitionConfig();
             // The live implementation table may have been altered independently of its base table.
             config.MutableColumnFamilies()->CopyFrom(original.GetColumnFamilies());
+            if (original.HasCompactionPolicy()) {
+                // Generation tier ids refer to the live implementation table's families.
+                // The posting table retains tombstones until this build is finalized.
+                const bool keepEraseMarkers = config.GetCompactionPolicy().GetKeepEraseMarkers();
+                *config.MutableCompactionPolicy() = original.GetCompactionPolicy();
+                if (implTableDesc.GetName() == NTableIndex::ImplTable) {
+                    config.MutableCompactionPolicy()->SetKeepEraseMarkers(keepEraseMarkers);
+                }
+            }
             if (original.HasEnableFilterByKey()) {
                 config.SetEnableFilterByKey(original.GetEnableFilterByKey());
             } else {

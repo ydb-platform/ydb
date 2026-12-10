@@ -10,6 +10,9 @@
 namespace NKikimr {
 namespace NSchemeShard {
 
+// A row-id fulltext or JSON index must retain a Ready unique index that maps document ids to primary keys.
+bool IsRequiredFulltextRowIdIndex(TSchemeShard* ss, const TPath& indexPath);
+
 TPath GetBuildPath(TSchemeShard* ss, const TIndexBuildInfo& buildInfo, const TString& tableName);
 
 TPath GetShardsPath(TSchemeShard* ss, const TIndexBuildInfo& buildInfo);

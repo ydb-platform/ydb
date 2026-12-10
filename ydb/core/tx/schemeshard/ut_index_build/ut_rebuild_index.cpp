@@ -4,6 +4,7 @@
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
+#include <ydb/library/aclib/aclib.h>
 #include <ydb/public/lib/deprecated/kicli/kicli.h>
 
 using namespace NKikimr;
@@ -712,6 +713,42 @@ Y_UNIT_TEST_SUITE(RebuildIndexLifecycle) {
         test.Wait(build, Ydb::Table::IndexBuildState::STATE_DONE);
         test.CheckFinished(build, true);
         test.Start(MakeIndex(EKind::Sync, true), true, Ydb::StatusIds::PRECONDITION_FAILED);
+    }
+
+    Y_UNIT_TEST(SyncPreservesCompactionGenerationTier) {
+        TRebuildTest test(EKind::Sync);
+        test.Runtime.GetAppData().AdministrationAllowedSIDs.push_back("root@builtin");
+        const auto path = test.IndexPath + "/indexImplTable";
+        auto describePolicy = [&] {
+            auto description = DescribePrivatePath(test.Runtime, path, true);
+            return description.GetPathDescription().GetTable().GetPartitionConfig().GetCompactionPolicy();
+        };
+        auto* request = AlterTableRequest(++test.TxId, test.IndexPath, R"(Name: "indexImplTable")");
+        request->Record.SetUserToken(NACLib::TUserToken("root@builtin", {}).SerializeAsString());
+        auto& changes = *request->Record.MutableTransaction(0)->MutableAlterTable()->MutablePartitionConfig();
+        auto* family = changes.AddColumnFamilies();
+        family->SetId(42);
+        family->SetName("archive");
+        auto& policy = *changes.MutableCompactionPolicy();
+        policy = describePolicy();
+        const auto generationId = policy.GenerationSize();
+        UNIT_ASSERT(generationId > 0);
+        auto* generation = policy.AddGeneration();
+        *generation = policy.GetGeneration(0);
+        generation->SetGenerationId(generationId);
+        generation->SetTierId(42);
+        AsyncSend(test.Runtime, test.SchemeShard, request);
+        TestModificationResult(test.Runtime, test.TxId);
+        test.Env.TestWaitNotification(test.Runtime, test.TxId);
+
+        const auto expected = describePolicy();
+        UNIT_ASSERT_VALUES_EQUAL(expected.GetGeneration(generationId).GetTierId(), 42u);
+        const ui64 build = test.Start();
+        test.Wait(build, Ydb::Table::IndexBuildState::STATE_DONE);
+        test.Reboot();
+        test.CheckFinished(build, true);
+        TestDescribeResult(DescribePrivatePath(test.Runtime, path, true), {NLs::ColumnFamiliesHas(42, "archive")});
+        UNIT_ASSERT_VALUES_EQUAL(describePolicy().DebugString(), expected.DebugString());
     }
 
     Y_UNIT_TEST(SyncPreservesLegacyFollowerCount) {

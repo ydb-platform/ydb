@@ -225,9 +225,9 @@ void TestRebuildConcurrency(const TRebuildIndexCase& index, bool compact = false
     });
     runtime.WaitFor("replacement index scan", [&] {
         return !secondaryScan.empty() || !vectorScan.empty() || !localVectorScan.empty()
-            || !prefixScan.empty() || !fulltextScan.empty();
+            || !prefixScan.empty() || !fulltextScan.empty() || rebuild.HasValue();
     });
-    UNIT_ASSERT(!rebuild.HasValue());
+    UNIT_ASSERT_C(!rebuild.HasValue(), rebuild.GetValueSync().GetIssues().ToString());
     checkSchemaInvalidation(beforeInitiation);
     checkTable(initial);
     checkIndex(initial, R"([[1u;["one"]]])");
@@ -314,8 +314,8 @@ void TestRebuildConcurrency(const TRebuildIndexCase& index, bool compact = false
     localVectorScan.Stop().Unblock();
     prefixScan.Stop().Unblock();
     fulltextScan.Stop().Unblock();
-    runtime.WaitFor("atomic index replacement", [&] { return !replacement.empty(); });
-    UNIT_ASSERT(!rebuild.HasValue());
+    runtime.WaitFor("atomic index replacement", [&] { return !replacement.empty() || rebuild.HasValue(); });
+    UNIT_ASSERT_C(!rebuild.HasValue(), rebuild.GetValueSync().GetIssues().ToString());
     checkConflictingAlter();
 
     // The completed vector build has replayed writes committed while its scan was paused.

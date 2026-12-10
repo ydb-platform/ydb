@@ -1053,10 +1053,18 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> PrepareVectorIndexPropose(
 static TString CheckRebuildSource(TSchemeShard* ss, const TIndexBuildInfo& buildInfo) {
     const auto indexPath = TPath::Init(buildInfo.TablePathId, ss).Dive(buildInfo.IndexName);
     // Builds persisted by an older SchemeShard have no captured source version.
-    if (buildInfo.RebuildSourceLocalId != InvalidLocalPathId &&
-        (!indexPath.IsResolved() || indexPath.IsDeleted() || indexPath->PathId.LocalPathId != buildInfo.RebuildSourceLocalId ||
-         ss->Indexes.at(indexPath->PathId)->AlterVersion != buildInfo.RebuildSourceVersion)) {
-        return "REBUILD INDEX: the source index changed before the build acquired its lock";
+    if (buildInfo.RebuildSourceLocalId != InvalidLocalPathId) {
+        if (!indexPath.IsResolved() || indexPath.IsDeleted() || indexPath->PathId.LocalPathId != buildInfo.RebuildSourceLocalId) {
+            return "REBUILD INDEX: the source index changed before the build acquired its lock";
+        }
+        const auto& source = ss->Indexes.at(indexPath->PathId);
+        if (source->AlterVersion != buildInfo.RebuildSourceVersion) {
+            return "REBUILD INDEX: the source index changed before the build acquired its lock";
+        }
+        if (source->IndexKeys != buildInfo.IndexColumns && IsRequiredFulltextRowIdIndex(ss, indexPath)) {
+            return TStringBuilder() << "REBUILD INDEX cannot change the key of '" << indexPath.LeafName()
+                << "': a fulltext or JSON index requires its unique index over " << NTableIndex::NFulltext::RowIdColumn;
+        }
     }
     if (indexPath.IsResolved() && !indexPath.IsDeleted() && NCdcStreamAtTable::HasCdcStreamOnImplTables(indexPath)) {
         return "Cannot rebuild index with cdc streams";

@@ -98,16 +98,17 @@ public:
                 NIceDb::TUpdate<Schema::SrcStreams::State>(target->GetStreamState())
             );
 
-            if (record.GetCascade() || target->GetKind() == TReplication::ETargetKind::Topic) {
-                if (!record.GetCascade() && target->GetKind() == TReplication::ETargetKind::Topic) {
-                    target->SetDstState(TReplication::EDstState::Alter);
-                } else {
-                    target->SetDstState(TReplication::EDstState::Removing);
-                }
-                db.Table<Schema::Targets>().Key(Replication->GetId(), tid).Update(
-                    NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState())
-                );
+            const bool topic = target->GetKind() == TReplication::ETargetKind::Topic;
+            if (!record.GetCascade() && !topic) {
+                continue;
             }
+
+            // Preserve a topic that existed before switchover attached it.
+            const bool detachTopic = topic && (!record.GetCascade() || IsSwitchover(Replication->GetConfig()));
+            target->SetDstState(detachTopic ? TReplication::EDstState::Alter : TReplication::EDstState::Removing);
+            db.Table<Schema::Targets>().Key(Replication->GetId(), tid).Update(
+                NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState())
+            );
         }
 
         YDB_LOG_NOTICE_CTX(ctx, "Drop replication",

@@ -26,6 +26,7 @@ class TPathDescriber {
     void DescribeOlapStore(TPathId pathId, TPathElement::TPtr pathEl);
     void DescribeColumnTable(TPathId pathId, TPathElement::TPtr pathEl);
     void DescribePersQueueGroup(TPathId pathId, TPathElement::TPtr pathEl);
+    void DescribeSoleTopicReplication(TPathId topicId);
     void DescribeRtmrVolume(TPathId pathId, TPathElement::TPtr pathEl);
     void DescribeTableIndex(const TPath& path);
     void DescribeCdcStream(const TPath& path);

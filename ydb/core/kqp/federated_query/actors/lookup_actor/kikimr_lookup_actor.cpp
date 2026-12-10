@@ -220,8 +220,10 @@ namespace {
             , SelectBody(MakeSelect())
             , SelectWithKeys(MakeSelectWithKeys())
         {
-            if (auto token = LookupSource.GetToken(); !token.empty()) {
-                Token.emplace(token);
+            if (auto it = args.SecureParams.find("kqp:kikimr-lookup:token"); it != args.SecureParams.end()) {
+                auto parser = NYql::CreateStructuredTokenParser(it->second);
+                Y_ENSURE(parser.HasTransientToken());
+                Token.emplace(parser.GetTransientToken());
             }
             InitMonCounters(taskCounters);
             auto guard = Guard(*Alloc);
@@ -238,7 +240,6 @@ namespace {
             KeyTypeHelper.reset();
             Pickle.reset();
         }
-<<<<<<< HEAD
         void InitMonCounters(const ::NMonitoring::TDynamicCounterPtr& taskCounters) {
             if (!taskCounters) {
                 return;
@@ -254,12 +255,6 @@ namespace {
             CpuTime = component->GetCounter("CpuUs", true);
             InFlight = component->GetCounter("InFlight");
             ActiveSessions = component->GetCounter("Sessions");
-=======
-        if (auto it = args.SecureParams.find("kqp:kikimr-lookup:token"); it != args.SecureParams.end()) {
-            auto parser = NYql::CreateStructuredTokenParser(it->second);
-            Y_ENSURE(parser.HasTransientToken());
-            Token.emplace(parser.GetTransientToken());
->>>>>>> 7e48cc0043e (dq streamlookup/kikimr lookup: fix token passing (YQ-5908) (#61645))
         }
     public:
 

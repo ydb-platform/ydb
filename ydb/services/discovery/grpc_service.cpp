@@ -37,7 +37,11 @@ void TGRpcDiscoveryService::SetupIncomingRequests(NYdbGrpc::TLoggerPtr logger) {
         Y_STRINGIZE(methodName), logger, YDB_API_DEFAULT_COUNTER_BLOCK(discovery, methodName))->Run();
 
      SETUP_LEGACY_EVENT_METHOD(ListEndpoints, ListEndpointsRequest, ListEndpointsResponse, {
-         ActorSystem_->Send(GRpcRequestProxyId_, new TEvListEndpointsRequest(reqCtx));
+         auto request = MakeHolder<TEvListEndpointsRequest>(reqCtx);
+         // Leave room for ordinary RPCs on this listener.
+         request->AllowLongPolling = !MaxInFlight_ || request->GetProtoRequest()->snapshot_hash().empty()
+             || RequestsInProgress() <= MaxInFlight_ / 2;
+         ActorSystem_->Send(GRpcRequestProxyId_, request.Release());
      });
 
 #undef SETUP_DISCOVERY_METHOD

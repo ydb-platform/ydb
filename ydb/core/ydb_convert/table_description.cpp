@@ -3010,6 +3010,9 @@ void FillChangefeedDescription(Ydb::Table::ChangefeedDescription& out,
     case NKikimrSchemeOp::ECdcStreamFormat::ECdcStreamFormatDebeziumJson:
         out.set_format(Ydb::Table::ChangefeedFormat::FORMAT_DEBEZIUM_JSON);
         break;
+    case NKikimrSchemeOp::ECdcStreamFormat::ECdcStreamFormatPortableJson:
+        out.set_format(Ydb::Table::ChangefeedFormat::FORMAT_PORTABLE_JSON);
+        break;
     default:
         break;
     }
@@ -3112,6 +3115,9 @@ bool FillChangefeedDescriptionCommon(NKikimrSchemeOp::TCdcStreamDescription& out
         break;
     case Ydb::Table::ChangefeedFormat::FORMAT_DEBEZIUM_JSON:
         out.SetFormat(NKikimrSchemeOp::ECdcStreamFormat::ECdcStreamFormatDebeziumJson);
+        break;
+    case Ydb::Table::ChangefeedFormat::FORMAT_PORTABLE_JSON:
+        out.SetFormat(NKikimrSchemeOp::ECdcStreamFormat::ECdcStreamFormatPortableJson);
         break;
     default:
         status = Ydb::StatusIds::BAD_REQUEST;

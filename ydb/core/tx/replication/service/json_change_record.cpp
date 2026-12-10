@@ -199,127 +199,116 @@ NChangeExchange::IChangeRecord::EKind TChangeRecord::GetKind() const {
     return EKind::CdcDataChange;
 }
 
-static bool ParseKey(TVector<TCell>& cells,
-        const NJson::TJsonValue::TArray& key, TLightweightSchema::TCPtr schema, TMemoryPool& pool, TString& error)
-{
-    cells.resize(key.size());
+using TCellDecoder = bool (*)(TCell&, const NJson::TJsonValue&, const NScheme::TTypeInfo&, TMemoryPool&, TString&);
 
-    Y_ABORT_UNLESS(key.size() == schema->KeyColumns.size());
-    for (ui32 i = 0; i < key.size(); ++i) {
-        if (!NFormats::MakeCell(cells[i], key[i], schema->KeyColumns[i], pool, error)) {
+static bool DecodeKey(TMaybe<TOwnedCellVec>& key, const NJson::TJsonValue& value, const TLightweightSchema& schema,
+        TCellDecoder decode, TMemoryPool& pool, TString& error)
+{
+    if (!value.IsArray() || value.GetArray().size() != schema.KeyColumns.size()) {
+        error = "key does not match the primary key schema";
+        return false;
+    }
+    TVector<TCell> cells(schema.KeyColumns.size());
+    for (size_t i = 0; i < cells.size(); ++i) {
+        if (!decode(cells[i], value.GetArray()[i], schema.KeyColumns[i], pool, error)) {
+            error = TStringBuilder() << "invalid key component " << i << ": " << error;
             return false;
         }
     }
-
+    key.ConstructInPlace(cells);
     return true;
 }
 
-template <typename T>
-static bool TransformKey(T& to,
-        const NJson::TJsonValue::TArray& from, TLightweightSchema::TCPtr schema, TMemoryPool& pool, TString& error)
+static bool DecodeOperation(NKikimrTxDataShard::TEvApplyReplicationChanges_TChange& record,
+        const NJson::TJsonValue& json, const TLightweightSchema& schema, TCellDecoder decode,
+        TMemoryPool& pool, TString& error)
 {
-    TVector<TCell> cells;
-    if (!ParseKey(cells, from, schema, pool, error)) {
+    const bool upsert = json["update"].IsMap();
+    const auto section = upsert ? "update" : "reset";
+    if (!upsert && !json["reset"].IsMap()) {
+        if (json.Has("erase")) {
+            record.MutableErase();
+            return true;
+        }
+        error = "missing row operation";
         return false;
     }
-
-    if constexpr (std::is_same_v<T, NKikimrTxDataShard::TEvApplyReplicationChanges::TChange>) {
-        to.SetKey(TSerializedCellVec::Serialize(cells));
-    } else if constexpr (std::is_same_v<T, TMaybe<TOwnedCellVec>>) {
-        to.ConstructInPlace(cells);
-    } else {
-        static_assert(false, "Unsupported type");
-    }
-
-    return true;
-}
-
-static bool ParseValue(TVector<NTable::TTag>& tags, TVector<TCell>& cells,
-        const NJson::TJsonValue::TMapType& value, const NJson::TJsonValue& ysonValues,
-        TLightweightSchema::TCPtr schema, TMemoryPool& pool, TString& error)
-{
-    tags.reserve(value.size());
-    cells.reserve(value.size());
-
-    for (const auto& [column, value] : value) {
-        auto it = schema->ValueColumns.find(column);
-        Y_ABORT_UNLESS(it != schema->ValueColumns.end());
-
-        tags.push_back(it->second.Tag);
-        if (it->second.Type.GetTypeId() == NScheme::NTypeIds::Yson && ysonValues.Has(column)) {
-            // ParseJsonBody validated the base64 and YSON before the writer
-            // accepted this record. An absent entry uses the legacy format.
-            const auto bytes = Base64StrictDecode(ysonValues[column].GetString());
+    auto& updates = upsert ? *record.MutableUpsert() : *record.MutableReset();
+    const auto& values = json[section].GetMap();
+    const auto& yson = json["yson"][section];
+    TVector<TCell> cells(Reserve(values.size()));
+    for (const auto& [name, value] : values) {
+        const auto it = schema.ValueColumns.find(name);
+        if (it == schema.ValueColumns.end()) {
+            error = TStringBuilder() << "unknown column " << name;
+            return false;
+        }
+        const auto& column = it->second;
+        updates.AddTags(column.Tag);
+        if (column.Type.GetTypeId() == NScheme::NTypeIds::Yson && yson.Has(name)) {
+            const auto bytes = Base64StrictDecode(yson[name].GetString());
             cells.emplace_back(pool.Append(bytes.data(), bytes.size()), bytes.size());
-            continue;
-        }
-
-        if (!NFormats::MakeCell(cells.emplace_back(), value, it->second.Type, pool, error)) {
+        } else if (!decode(cells.emplace_back(), value, column.Type, pool, error)) {
+            error = TStringBuilder() << "invalid value for column " << name << ": " << error;
             return false;
         }
     }
-
+    updates.SetData(TSerializedCellVec::Serialize(cells));
     return true;
 }
 
-static bool TransformValue(NKikimrTxDataShard::TEvApplyReplicationChanges::TUpdates& to,
-        const NJson::TJsonValue::TMapType& from, const NJson::TJsonValue& ysonValues,
-        TLightweightSchema::TCPtr schema, TMemoryPool& pool, TString& error)
-{
-    TVector<NTable::TTag> tags;
-    TVector<TCell> cells;
-    if (!ParseValue(tags, cells, from, ysonValues, schema, pool, error)) {
-        return false;
+TIntrusivePtr<TChangeRecord> TChangeRecordBuilder::Build() {
+    auto record = TBase::Build();
+    if (!record->JsonParsed || !record->JsonBody.Has("format")) {
+        return record;
     }
-
-    *to.MutableTags() = {tags.begin(), tags.end()};
-    to.SetData(TSerializedCellVec::Serialize(cells));
-
-    return true;
+    const auto& json = record->JsonBody;
+    if (json["format"].GetString() != NFormats::PortableJsonFormat || json.Has("yson")) {
+        record->JsonParsed = false;
+        record->JsonError = "invalid portable CDC format";
+        return record;
+    }
+    if (record->Schema && record->GetKind() == TChangeRecord::EKind::CdcDataChange) {
+        if (json.Has("update") + json.Has("reset") + json.Has("erase") != 1
+                || (json.Has("erase") && (!json["erase"].IsMap() || !json["erase"].GetMap().empty()))) {
+            record->JsonParsed = false;
+            record->JsonError = "expected exactly one row operation";
+            return record;
+        }
+        TMemoryPool pool(256);
+        auto row = std::make_shared<NKikimrTxDataShard::TEvApplyReplicationChanges_TChange>();
+        record->JsonParsed = DecodeKey(record->Key, json["key"], *record->Schema, NFormats::MakePortableJsonCell, pool, record->JsonError)
+            && DecodeOperation(*row, json, *record->Schema, NFormats::MakePortableJsonCell, pool, record->JsonError);
+        if (record->JsonParsed) {
+            row->SetKey(TSerializedCellVec::Serialize(*record->Key));
+            record->PortableRow = std::move(row);
+        }
+    }
+    return record;
 }
 
 void TChangeRecord::Serialize(NKikimrTxDataShard::TEvApplyReplicationChanges_TChange& record, TMemoryPool& pool) const {
     pool.Clear();
+    if (PortableRow) {
+        record.CopyFrom(*PortableRow);
+    } else {
+        record.SetKey(TSerializedCellVec::Serialize(GetKey(pool)));
+        TString error;
+        const bool ok = DecodeOperation(record, JsonBody, *Schema, NFormats::MakeCell, pool, error);
+        Y_ABORT_UNLESS(ok, "Cannot transform row: %s", error.c_str());
+    }
     record.SetSourceOffset(GetOrder());
     if (WriteTxId) {
         record.SetWriteTxId(WriteTxId);
-    }
-
-    TString error;
-
-    if (JsonBody.Has("key") && JsonBody["key"].IsArray()) {
-        auto res = TransformKey(record, JsonBody["key"].GetArray(), Schema, pool, error);
-        Y_ABORT_UNLESS(res, "Cannot transform key: %s", error.c_str());
-    } else {
-        Y_ABORT("Malformed json record: %s", NJson::WriteJson(JsonBody, false).c_str());
-    }
-
-    if (JsonBody.Has("update") && JsonBody["update"].IsMap()) {
-        auto res = TransformValue(*record.MutableUpsert(), JsonBody["update"].GetMap(), JsonBody["yson"]["update"], Schema, pool, error);
-        Y_ABORT_UNLESS(res, "Cannot transform value: %s", error.c_str());
-    } else if (JsonBody.Has("reset") && JsonBody["reset"].IsMap()) {
-        auto res = TransformValue(*record.MutableReset(), JsonBody["reset"].GetMap(), JsonBody["yson"]["reset"], Schema, pool, error);
-        Y_ABORT_UNLESS(res, "Cannot transform value: %s", error.c_str());
-    } else if (JsonBody.Has("erase")) {
-        record.MutableErase();
-    } else {
-        Y_ABORT("Malformed json record: %s", NJson::WriteJson(JsonBody, false).c_str());
     }
 }
 
 TConstArrayRef<TCell> TChangeRecord::GetKey(TMemoryPool& pool) const {
     if (!Key) {
         TString error;
-
-        if (JsonBody.Has("key") && JsonBody["key"].IsArray()) {
-            auto res = TransformKey(Key, JsonBody["key"].GetArray(), Schema, pool, error);
-            Y_ABORT_UNLESS(res, "Cannot transform key: %s", error.c_str());
-        } else {
-            Y_ABORT("Malformed json record: %s", NJson::WriteJson(JsonBody, false).c_str());
-        }
+        const bool ok = DecodeKey(Key, JsonBody["key"], *Schema, NFormats::MakeCell, pool, error);
+        Y_ABORT_UNLESS(ok, "Cannot transform key: %s", error.c_str());
     }
-
-    Y_ABORT_UNLESS(Key);
     return *Key;
 }
 

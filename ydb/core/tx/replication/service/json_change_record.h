@@ -10,6 +10,8 @@
 #include <util/generic/maybe.h>
 #include <util/memory/pool.h>
 
+#include <memory>
+
 namespace NKikimrTxDataShard {
     class TEvApplyReplicationChanges_TChange;
 }
@@ -54,6 +56,7 @@ private:
     ui64 WriteTxId = 0;
 
     mutable TMaybe<TOwnedCellVec> Key;
+    std::shared_ptr<NKikimrTxDataShard::TEvApplyReplicationChanges_TChange> PortableRow;
 
 }; // TChangeRecord
 
@@ -77,6 +80,8 @@ public:
         GetRecord()->Schema = schema;
         return static_cast<TSelf&>(*this);
     }
+
+    TIntrusivePtr<TChangeRecord> Build();
 
 private:
     static bool ParseJsonBody(TStringBuf body, NJson::TJsonValue& json, TString& error);

@@ -2654,6 +2654,22 @@ Y_UNIT_TEST_SUITE(Cdc) {
         }
     }
 
+    Y_UNIT_TEST(PortableJsonUpdates) {
+        const auto table = TShardedTableOptions().Columns({
+            {"id", "Uint64", true, false},
+            {"doc", "Json", false, false},
+        });
+        TopicRunner::Read(table, Updates(NKikimrSchemeOp::ECdcStreamFormatPortableJson), {
+            R"(UPSERT INTO `/Root/Table` (id, doc) VALUES (18446744073709551615ul, Json("null"));)",
+            R"(UPSERT INTO `/Root/Table` (id, doc) VALUES (18446744073709551615ul, NULL);)",
+            R"(DELETE FROM `/Root/Table` WHERE id = 18446744073709551615ul;)",
+        }, {
+            R"({"format":"PORTABLE_JSON","key":["18446744073709551615"],"update":{"doc":"null"}})",
+            R"({"format":"PORTABLE_JSON","key":["18446744073709551615"],"update":{"doc":null}})",
+            R"({"format":"PORTABLE_JSON","key":["18446744073709551615"],"erase":{}})",
+        });
+    }
+
     Y_UNIT_TEST(SupportedTypes) {
         const auto table = TShardedTableOptions()
             .Columns({

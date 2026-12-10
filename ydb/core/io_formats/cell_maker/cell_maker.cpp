@@ -3,6 +3,7 @@
 #include <ydb/core/io_formats/json/json.h>
 
 #include <ydb/library/yverify_stream/yverify_stream.h>
+#include <yql/essentials/types/binary_json/read.h>
 #include <yql/essentials/types/binary_json/write.h>
 #include <yql/essentials/types/dynumber/dynumber.h>
 #include <yql/essentials/types/uuid/uuid.h>
@@ -21,9 +22,12 @@
 
 #include <util/datetime/base.h>
 #include <util/string/cast.h>
+#include <util/system/unaligned_mem.h>
 
+#include <cmath>
 #include <limits>
 #include <typeinfo>
+#include <utility>
 
 namespace NKikimr::NFormats {
 
@@ -513,6 +517,124 @@ bool MakeCell(TCell& cell, const NJson::TJsonValue& value, const NScheme::TTypeI
             return false;
         }
     } catch (const yexception&) {
+        return false;
+    }
+}
+
+namespace {
+
+template <typename T>
+bool IsPortableFloatFallback(TStringBuf bytes) {
+    if (bytes.size() != sizeof(T)) {
+        return false;
+    }
+    const auto value = ReadUnaligned<T>(bytes.data());
+    return std::isnan(value) || (value == 0 && std::signbit(value));
+}
+
+template <typename T>
+bool DecodeSmallInteger(TCell& cell, const NJson::TJsonValue& value) {
+    if (!value.IsInteger() || !std::in_range<T>(value.GetInteger())) {
+        return false;
+    }
+    cell = TCell::Make(static_cast<T>(value.GetInteger()));
+    return true;
+}
+
+bool IsPortableBinary(TStringBuf bytes, const NScheme::TTypeInfo& type) {
+    using namespace NScheme::NTypeIds;
+    switch (type.GetTypeId()) {
+    case Float:
+        return IsPortableFloatFallback<float>(bytes);
+    case Double:
+        return IsPortableFloatFallback<double>(bytes);
+    case Decimal:
+        return bytes.size() == sizeof(NYql::NDecimal::TInt128)
+            && !NYql::NDecimal::IsError(ReadUnaligned<NYql::NDecimal::TInt128>(bytes.data()));
+    case DyNumber:
+        return NDyNumber::IsValidDyNumber(bytes);
+    case JsonDocument:
+        return NBinaryJson::IsValidBinaryJson(bytes);
+    case Pg:
+        return !NPg::PgNativeBinaryValidate(bytes, type.GetPgTypeDesc());
+    case Yson:
+        return !bytes.empty() && NYql::NDom::IsValidYson(bytes);
+    case String:
+    case String4k:
+    case String2m:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool DecodePortableBinary(TCell& cell, const NJson::TJsonValue& encoded, const NScheme::TTypeInfo& type, TMemoryPool& pool) {
+    if (!encoded.IsString()) {
+        return false;
+    }
+    const auto bytes = Base64StrictDecode(encoded.GetString());
+    if (!IsPortableBinary(bytes, type)) {
+        return false;
+    }
+    const auto data = pool.AppendString(TStringBuf(bytes));
+    cell = TCell(data.data(), data.size());
+    return true;
+}
+
+} // namespace
+
+bool MakePortableJsonCell(TCell& cell, const NJson::TJsonValue& value, const NScheme::TTypeInfo& type, TMemoryPool& pool, TString& err) {
+    using namespace NScheme::NTypeIds;
+    if (value.IsNull()) {
+        cell = TCell();
+        return true;
+    }
+    try {
+        switch (type.GetTypeId()) {
+        case Int8:
+            return DecodeSmallInteger<i8>(cell, value);
+        case Uint8:
+            return DecodeSmallInteger<ui8>(cell, value);
+        case Int16:
+            return DecodeSmallInteger<i16>(cell, value);
+        case Uint16:
+            return DecodeSmallInteger<ui16>(cell, value);
+        case Int32:
+            return DecodeSmallInteger<i32>(cell, value);
+        case Uint32:
+            return DecodeSmallInteger<ui32>(cell, value);
+        case Date32:
+            return DecodeSmallInteger<i32>(cell, value) && CheckCellValue(cell, type);
+        case Uint64:
+            return TCellMaker<ui64>::Make(cell, value.GetStringSafe(), pool, err);
+        case Int64:
+        case Interval:
+        case Datetime64:
+        case Timestamp64:
+        case Interval64:
+            return TCellMaker<i64>::Make(cell, value.GetStringSafe(), pool, err) && CheckCellValue(cell, type);
+        case Json:
+            return TCellMaker<TString, TStringBuf>::MakeDirect(cell, value.GetStringSafe(), pool, err)
+                && CheckCellValue(cell, type);
+        case JsonDocument:
+        case Pg:
+        case Yson:
+        case String:
+        case String4k:
+        case String2m:
+            return DecodePortableBinary(cell, value, type, pool);
+        case Float:
+        case Double:
+        case Decimal:
+        case DyNumber:
+            if (value.IsMap()) {
+                return value.GetMap().size() == 1 && DecodePortableBinary(cell, value["base64"], type, pool);
+            }
+            break;
+        }
+        return MakeCell(cell, value, type, pool, err) && CheckCellValue(cell, type);
+    } catch (const yexception& e) {
+        err = e.what();
         return false;
     }
 }

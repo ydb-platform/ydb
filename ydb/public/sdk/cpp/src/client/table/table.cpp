@@ -3954,12 +3954,24 @@ TChangefeedDescription TChangefeedDescription::FromProto(const TProto& proto) {
     case Ydb::Table::ChangefeedFormat::FORMAT_DEBEZIUM_JSON:
         format = EChangefeedFormat::DebeziumJson;
         break;
+    case Ydb::Table::ChangefeedFormat::FORMAT_PORTABLE_JSON:
+        format = EChangefeedFormat::PortableJson;
+        break;
     default:
         format = EChangefeedFormat::Unknown;
         break;
     }
 
     auto ret = TChangefeedDescription(proto.name(), mode, format);
+    if constexpr (std::is_same_v<TProto, Ydb::Table::Changefeed>) {
+        if (proto.initial_scan()) {
+            ret.WithInitialScan();
+        }
+        if (proto.has_retention_period()) {
+            ret.WithRetentionPeriod(TDuration::MicroSeconds(
+                ::google::protobuf::util::TimeUtil::DurationToMicroseconds(proto.retention_period())));
+        }
+    }
     if (proto.virtual_timestamps()) {
         ret.WithVirtualTimestamps();
     }
@@ -3973,8 +3985,8 @@ TChangefeedDescription TChangefeedDescription::FromProto(const TProto& proto) {
         ret.WithTraceIds();
     }
     if (proto.has_resolved_timestamps_interval()) {
-        ret.WithResolvedTimestamps(TDuration::MilliSeconds(
-            ::google::protobuf::util::TimeUtil::DurationToMilliseconds(proto.resolved_timestamps_interval())));
+        ret.WithResolvedTimestamps(TDuration::MicroSeconds(
+            ::google::protobuf::util::TimeUtil::DurationToMicroseconds(proto.resolved_timestamps_interval())));
     }
     if (!proto.aws_region().empty()) {
         ret.WithAwsRegion(proto.aws_region());
@@ -4082,6 +4094,9 @@ void TChangefeedDescription::SerializeCommonFields(TProto& proto) const {
         break;
     case EChangefeedFormat::DebeziumJson:
         proto.set_format(Ydb::Table::ChangefeedFormat::FORMAT_DEBEZIUM_JSON);
+        break;
+    case EChangefeedFormat::PortableJson:
+        proto.set_format(Ydb::Table::ChangefeedFormat::FORMAT_PORTABLE_JSON);
         break;
     case EChangefeedFormat::Unknown:
         break;

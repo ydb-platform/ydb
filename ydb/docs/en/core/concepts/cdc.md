@@ -180,6 +180,33 @@ A barrier record contains a single field `resolved` with a virtual timestamp:
 
 {% endnote %}
 
+### Portable JSON format {#portable-json}
+
+Set `FORMAT = 'PORTABLE_JSON'` to recover the stored column values after parsing a change record. Each row record contains `"format":"PORTABLE_JSON"`. The same encoding applies to primary key components and to columns in `update`, `reset`, `oldImage` and `newImage`. Decode each value using the type of the corresponding column in the table schema, including the precision and scale of a decimal or the PostgreSQL type. Row records do not carry that schema. For each column type below, decoding the output of the encoder restores the original cell bytes. Two distinct stored values of the same type therefore cannot have the same encoding.
+
+| Column type | JSON representation | How to recover the value |
+| --- | --- | --- |
+| SQL `NULL` in any column | `null` | Set the column to SQL `NULL`. A column omitted from an update has no assignment. |
+| `Bool` | `true` or `false` | Read the boolean. |
+| `Int8`, `Uint8`, `Int16`, `Uint16`, `Int32`, `Uint32` | Integer number | Convert to the declared integer type. Every value in these ranges is exact in binary64. |
+| `Int64`, `Uint64` | Decimal string, e.g. `"18446744073709551615"` | Parse in base 10 directly into the declared integer type. |
+| `Date`, `Datetime`, `Timestamp` | UTC ISO 8601 string, e.g. `"1970-01-02T00:00:00.000000Z"` | Count days, seconds or microseconds since the Unix epoch, respectively. Six fractional digits retain the finest supported unit. |
+| `Date32` | Signed integer number | Read the exact number of days since the Unix epoch. |
+| `Datetime64`, `Timestamp64` | Signed decimal string | Parse seconds or microseconds since the Unix epoch, respectively. |
+| `Interval`, `Interval64` | Signed decimal string | Parse the duration in microseconds. |
+| `Float`, `Double` | Finite JSON number, `"inf"`, `"-inf"`, `"nan"`, or a base64 object | Read finite numbers with correctly rounded binary64 conversion, then convert to the column width. The writer emits enough significant digits to recover the original value. The strings identify infinities and the canonical quiet NaN. A base64 object preserves negative zero and every other NaN bit pattern as 4 or 8 little-endian IEEE 754 bytes. |
+| `Decimal(p,s)` | Decimal string, including `"inf"`, `"-inf"` and `"nan"` | Parse at the column scale to recover the integer coefficient or the corresponding special value. A stored coefficient outside the declared precision uses a base64 object containing the 16 little-endian bytes. |
+| `DyNumber` | Decimal string or a base64 object | Parse the decimal string with the YDB DyNumber parser. The writer uses text only when parsing returns the original bytes. Accepted binary representations with redundant digits use a base64 object. |
+| `String`, legacy `String4k` and `String2m` | Base64 string | Decode the original bytes. An empty value is `""`. |
+| `Utf8` | JSON string | Encode the decoded string as UTF-8. JSON escapes preserve control characters. |
+| `Uuid` | Hyphenated UUID string | Parse its 32 hexadecimal digits as a YDB UUID. |
+| `Json` | JSON string containing the original document text | Read the string once to retain whitespace, duplicate keys and number spelling. A JSON document containing `null` is the string `"null"`. |
+| `JsonDocument` | Base64 string | Decode the stored YDB binary JSON document. Text conversion discards binary layout details such as unused number-index entries. |
+| `Yson` | Base64 string | Decode the original YSON bytes, including attributes, integer types and arbitrary byte strings. |
+| PostgreSQL types | Base64 string | Decode the PostgreSQL binary value for the declared column type. Text output can collapse distinct values, such as floating-point NaN payloads. |
+
+A base64 object has exactly one field, for example `{"base64":"AAAAgA=="}` for `Float` negative zero. A regular JSON parser can forward it without interpreting the bits. New table replications request this format. When an older source explicitly rejects the format, replication creates a legacy JSON changefeed and reads it using the legacy rules.
+
 {% if audience == "tech" %}
 
 ### Amazon DynamoDB-Compatible JSON Format {#dynamodb-streams-json-record-structure}

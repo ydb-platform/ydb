@@ -1434,6 +1434,11 @@ void TCreateTableFormatter::Format(const TString& tablePath, const NKikimrScheme
             del = ", ";
             break;
         }
+        case NKikimrSchemeOp::ECdcStreamFormat::ECdcStreamFormatPortableJson: {
+            Stream << del << "FORMAT = \'PORTABLE_JSON\'";
+            del = ", ";
+            break;
+        }
         case NKikimrSchemeOp::ECdcStreamFormat::ECdcStreamFormatDynamoDBStreamsJson: {
             Stream << del << "FORMAT = \'DYNAMODB_STREAMS_JSON\'";
             del = ", ";

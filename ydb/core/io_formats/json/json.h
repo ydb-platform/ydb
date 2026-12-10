@@ -5,6 +5,8 @@
 
 namespace NKikimr::NFormats {
 
+inline constexpr TStringBuf PortableJsonFormat = "PORTABLE_JSON";
+
 bool ReadJsonWithFullPrecision(TStringBuf body, NJson::TJsonCallbacks& parser);
 
 NJson::TJsonWriterConfig DefaultJsonWriterConfig();

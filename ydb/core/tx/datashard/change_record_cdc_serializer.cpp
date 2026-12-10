@@ -14,6 +14,8 @@
 #include <ydb/public/api/protos/draft/persqueue_common.pb.h>
 #include <ydb/public/api/protos/ydb_topic.pb.h>
 #include <yql/essentials/types/binary_json/read.h>
+#include <yql/essentials/public/decimal/yql_decimal.h>
+#include <yql/essentials/types/dynumber/dynumber.h>
 #include <yql/essentials/types/uuid/uuid.h>
 
 #include <library/cpp/digest/md5/md5.h>
@@ -27,7 +29,9 @@
 #include <util/stream/str.h>
 #include <util/string/printf.h>
 
+#include <bit>
 #include <cmath>
+#include <limits>
 
 namespace NKikimr::NDataShard {
 
@@ -212,8 +216,78 @@ protected:
         }
     }
 
+    static NJson::TJsonValue BinaryFallback(const TCell& cell) {
+        NJson::TJsonValue encoded(NJson::JSON_MAP);
+        encoded["base64"] = Base64Encode(cell.AsBuf());
+        return encoded;
+    }
+
+    template <typename T, typename TBits>
+    static NJson::TJsonValue PortableFloat(const TCell& cell) {
+        const auto value = cell.AsValue<T>();
+        if (std::isnan(value)) {
+            if (cell.AsValue<TBits>() == std::bit_cast<TBits>(std::numeric_limits<T>::quiet_NaN())) {
+                return NJson::TJsonValue("nan");
+            }
+            return BinaryFallback(cell);
+        }
+        if (std::isinf(value)) {
+            return NJson::TJsonValue(std::signbit(value) ? "-inf" : "inf");
+        }
+        if (value == 0 && std::signbit(value)) {
+            return BinaryFallback(cell);
+        }
+        return NJson::TJsonValue(value);
+    }
+
+    static NJson::TJsonValue ToPortableJson(const TCell& cell, NScheme::TTypeInfo type) {
+        using namespace NScheme::NTypeIds;
+        if (cell.IsNull()) {
+            return NJson::TJsonValue(NJson::JSON_NULL);
+        }
+        switch (type.GetTypeId()) {
+        case Int64:
+        case Interval:
+        case Datetime64:
+        case Timestamp64:
+        case Interval64:
+            return NJson::TJsonValue(ToString(cell.AsValue<i64>()));
+        case Uint64:
+            return NJson::TJsonValue(ToString(cell.AsValue<ui64>()));
+        case Float:
+            return PortableFloat<float, ui32>(cell);
+        case Double:
+            return PortableFloat<double, ui64>(cell);
+        case Json:
+            return NJson::TJsonValue(cell.AsBuf());
+        case JsonDocument:
+        case Yson:
+        case Pg:
+            return NJson::TJsonValue(Base64Encode(cell.AsBuf()));
+        case Decimal: {
+            const auto value = cell.AsValue<NYql::NDecimal::TInt128>();
+            const auto& decimal = type.GetDecimalType();
+            if (const char* text = NYql::NDecimal::ToString(value, decimal.GetPrecision(), decimal.GetScale())) {
+                return NJson::TJsonValue(text);
+            }
+            return BinaryFallback(cell);
+        }
+        case DyNumber: {
+            const auto text = DyNumberToString(cell.AsBuf());
+            // Import can store noncanonical but valid binary DyNumbers.
+            const auto canonical = NDyNumber::ParseDyNumberString(text);
+            if (!canonical || *canonical != cell.AsBuf()) {
+                return BinaryFallback(cell);
+            }
+            return NJson::TJsonValue(text);
+        }
+        default:
+            return ToJson(cell, type);
+        }
+    }
+
     static void SerializeJsonKey(TUserTable::TCPtr schema, NJson::TJsonValue& key,
-        const NKikimrChangeExchange::TDataChange::TSerializedCells& in)
+        const NKikimrChangeExchange::TDataChange::TSerializedCells& in, bool portable = false)
     {
         Y_ENSURE(in.TagsSize() == schema->KeyColumnIds.size());
         for (size_t i = 0; i < schema->KeyColumnIds.size(); ++i) {
@@ -227,7 +301,7 @@ protected:
         for (size_t i = 0; i < schema->KeyColumnTypes.size(); ++i) {
             const auto type = schema->KeyColumnTypes.at(i);
             const auto& cell = cells.GetCells().at(i);
-            key.AppendValue(ToJson(cell, type));
+            key.AppendValue(portable ? ToPortableJson(cell, type) : ToJson(cell, type));
         }
     }
 
@@ -268,7 +342,7 @@ protected:
 
     static void SerializeJsonValue(TUserTable::TCPtr schema, NJson::TJsonValue& value,
         const NKikimrChangeExchange::TDataChange::TSerializedCells& in,
-        NJson::TJsonValue* ysonValues = nullptr)
+        NJson::TJsonValue* ysonValues = nullptr, bool portable = false)
     {
         TSerializedCellVec cells;
         Y_ENSURE(TSerializedCellVec::TryParse(in.GetData(), cells));
@@ -282,7 +356,7 @@ protected:
             Y_ENSURE(it != schema->Columns.end());
 
             const auto& column = it->second;
-            auto projection = ToJson(cell, column.Type);
+            auto projection = portable ? ToPortableJson(cell, column.Type) : ToJson(cell, column.Type);
             if (ysonValues && column.Type.GetTypeId() == NScheme::NTypeIds::Yson && !cell.IsNull()) {
                 (*ysonValues)[column.Name] = Base64Encode(cell.AsBuf());
                 // YSON strings and map keys may contain arbitrary bytes. Keep
@@ -406,9 +480,13 @@ protected:
 }; // TJsonSerializer
 
 class TYdbJsonSerializer: public TJsonSerializer {
-    static void SerializeYdbJsonValue(TUserTable::TCPtr schema, NJson::TJsonValue& json, TStringBuf section,
+    void SerializeYdbJsonValue(TUserTable::TCPtr schema, NJson::TJsonValue& json, TStringBuf section,
         const NKikimrChangeExchange::TDataChange::TSerializedCells& in)
     {
+        if (Opts.StreamFormat == NKikimrSchemeOp::ECdcStreamFormatPortableJson) {
+            SerializeJsonValue(schema, json[section], in, nullptr, true);
+            return;
+        }
         NJson::TJsonValue ysonValues;
         SerializeJsonValue(schema, json[section], in, &ysonValues);
         if (ysonValues.IsDefined()) {
@@ -425,7 +503,11 @@ protected:
         const auto& body = record.GetDataChange();
 
         if (record.GetKind() == TChangeRecord::EKind::CdcDataChange) {
-            SerializeJsonKey(record.GetSchema(), json["key"], body.GetKey());
+            const bool portable = Opts.StreamFormat == NKikimrSchemeOp::ECdcStreamFormatPortableJson;
+            if (portable) {
+                json["format"] = NFormats::PortableJsonFormat;
+            }
+            SerializeJsonKey(record.GetSchema(), json["key"], body.GetKey(), portable);
         } else if (record.GetKind() == TChangeRecord::EKind::AsyncIndex) {
             Y_ENSURE(Opts.Debug);
             SerializeJsonValue(record.GetSchema(), json["key"], body.GetKey());
@@ -836,6 +918,7 @@ IChangeRecordSerializer* CreateChangeRecordSerializer(const TChangeRecordSeriali
     case TUserTable::TCdcStream::EFormat::ECdcStreamFormatProto:
         return new TProtoSerializer(opts);
     case TUserTable::TCdcStream::EFormat::ECdcStreamFormatJson:
+    case TUserTable::TCdcStream::EFormat::ECdcStreamFormatPortableJson:
         return new TYdbJsonSerializer(opts);
     case TUserTable::TCdcStream::EFormat::ECdcStreamFormatDynamoDBStreamsJson:
         return new TDynamoDBStreamsJsonSerializer(opts);
@@ -886,7 +969,10 @@ TString TChangeRecord::GetPartitionKey() const {
     const auto& body = GetDataChange();
 
     NJson::TJsonValue key;
-    TJsonSerializer::SerializeJsonKey(Schema, key, body.GetKey());
+    const auto stream = Schema->CdcStreams.find(PathId);
+    const bool portable = stream != Schema->CdcStreams.end()
+        && stream->second.Format == NKikimrSchemeOp::ECdcStreamFormatPortableJson;
+    TJsonSerializer::SerializeJsonKey(Schema, key, body.GetKey(), portable);
 
     PartitionKey.ConstructInPlace(MD5::Calc(WriteJson(key, false)));
     return *PartitionKey;

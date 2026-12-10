@@ -278,6 +278,23 @@ TEST(TableTest, ColumnFamilyCompressionLevelRoundTrip) {
     }
 }
 
+TEST(TableTest, PortableJsonChangefeedFormat) {
+    using namespace NTable;
+
+    Ydb::Table::Changefeed proto;
+    TChangefeedDescription("feed", EChangefeedMode::Updates, EChangefeedFormat::PortableJson)
+        .WithInitialScan()
+        .WithRetentionPeriod(TDuration::Days(1))
+        .WithResolvedTimestamps(TDuration::MicroSeconds(12001))
+        .SerializeTo(proto);
+    EXPECT_EQ(proto.format(), Ydb::Table::ChangefeedFormat::FORMAT_PORTABLE_JSON);
+    const auto feed = TProtoAccessor::FromProto(proto);
+    EXPECT_EQ(feed.GetFormat(), EChangefeedFormat::PortableJson);
+    Ydb::Table::Changefeed recovered;
+    feed.SerializeTo(recovered);
+    EXPECT_EQ(proto.DebugString(), recovered.DebugString());
+}
+
 TEST(TableTest, ChangefeedCompressionRoundTripAndOverwrite) {
     using namespace NTable;
 

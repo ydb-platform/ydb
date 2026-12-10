@@ -90,15 +90,21 @@ jobs:
               }
               core.info(`@${sender.login} approved PR #${pr.number} at ${headSha}.`);
             } else {
-              // Automatic checks are only for trusted same-repository PRs.
-              const users = new Set([pr.user.login, sender.login]);
-              if (pr.head.repo.id !== repository.id) {
-                core.notice(`Waiting for a repository writer to apply ok-to-test to ${headSha}.`);
-                return false;
-              }
-              for (const username of users) {
-                if (!(await isWriter(username))) {
-                  core.notice(`@${username} lacks write permission. Waiting for ok-to-test for ${headSha}.`);
+              // Preserve automatic checks for repository collaborators, including fork PRs.
+              const author = pr.user.login;
+              if (author !== repository.owner.login) {
+                let isCollaborator = false;
+                try {
+                  const { status } = await github.rest.repos.checkCollaborator({
+                    ...context.repo,
+                    username: author,
+                  });
+                  isCollaborator = status === 204;
+                } catch (error) {
+                  if (error.status !== 404) throw error;
+                }
+                if (!isCollaborator) {
+                  core.notice(`Waiting for a repository writer to apply ok-to-test to ${headSha}.`);
                   return false;
                 }
               }

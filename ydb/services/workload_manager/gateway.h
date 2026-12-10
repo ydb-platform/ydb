@@ -29,14 +29,14 @@ public:
     ///  - `databaseId` is empty, or
     ///  - resource pools are disabled for the database (feature flag off, or
     ///    serverless with resource pools on serverless off).
-    [[nodiscard]] virtual std::shared_ptr<IQueryClassifier> TryCreateQueryClassifier(const TString& databaseId, TClassifyContext context) = 0;
+    [[nodiscard]] virtual IQueryClassifierPtr TryCreateQueryClassifier(const TString& databaseId, TClassifyContext context) = 0;
 
     /// Creates a classifier for BulkUpsert requests.
     /// Returns nullptr when:
     ///  - the workload manager has not published its state yet,
     ///  - `databaseId` is empty, or
     ///  - resource pools are disabled globally or for this serverless database.
-    [[nodiscard]] virtual std::shared_ptr<IClassifier> TryCreateBulkUpsertClassifier(const TString& databaseId, TBulkUpsertContext context) = 0;
+    [[nodiscard]] virtual IClassifierPtr TryCreateBulkUpsertClassifier(const TString& databaseId, TBulkUpsertContext context) = 0;
 };
 
 }   // namespace NKikimr::NWorkloadManager

@@ -17,7 +17,7 @@ protected:
     bool MatchesMemberName(const std::optional<TString>& target) const;
 
     template <typename TStore>
-    bool TryResolve(const TResourcePoolClassifierConfig& config, TStore& store) {
+    bool TryResolve(const TResourcePoolClassifierConfig& config, TStore& store) const {
         const auto& classifier = config.GetClassifierSettings();
         Y_ABORT_UNLESS(classifier.ResourcePool.has_value(), "ResourcePool must be set for non-Reject classifiers");
         return TryResolve(*classifier.ResourcePool, store, TResolver::Classifier(config.GetName()));
@@ -37,7 +37,7 @@ protected:
     ///     preserved for accounting/observability.
     ///
     template <typename TStore>
-    bool TryResolve(const TString& poolId, TStore& store, TResolver resolver, bool mandatoryPool = false) {
+    bool TryResolve(const TString& poolId, TStore& store, TResolver resolver, bool mandatoryPool = false) const {
         const auto* poolInfo = FindPool(poolId);
 
         if (!poolInfo) {

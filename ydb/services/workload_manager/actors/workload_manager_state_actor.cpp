@@ -56,8 +56,7 @@ NPrivate::TSnapshotPtr NPrivate::TWorkloadManagerGateway::GetSnapshotForClassifi
     return snapshot;
 }
 
-std::shared_ptr<IQueryClassifier> NPrivate::TWorkloadManagerGateway::TryCreateQueryClassifier(
-    const TString& databaseId, TClassifyContext context)
+IQueryClassifierPtr NPrivate::TWorkloadManagerGateway::TryCreateQueryClassifier(const TString& databaseId, TClassifyContext context)
 {
     auto snapshot = GetSnapshotForClassifier(databaseId, context.PoolId ? context.PoolId : NResourcePool::DEFAULT_POOL_ID);
     if (!snapshot) {
@@ -67,8 +66,7 @@ std::shared_ptr<IQueryClassifier> NPrivate::TWorkloadManagerGateway::TryCreateQu
         snapshot->Pools, TClassifierConfigsView(snapshot->Classifiers, databaseId), databaseId, std::move(context), *AppData());
 }
 
-std::shared_ptr<IClassifier> NPrivate::TWorkloadManagerGateway::TryCreateBulkUpsertClassifier(
-    const TString& databaseId, TBulkUpsertContext context)
+IClassifierPtr NPrivate::TWorkloadManagerGateway::TryCreateBulkUpsertClassifier(const TString& databaseId, TBulkUpsertContext context)
 {
     auto snapshot = GetSnapshotForClassifier(databaseId, context.PoolId);
     if (!snapshot) {

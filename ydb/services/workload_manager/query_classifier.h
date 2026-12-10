@@ -50,10 +50,12 @@ public:
     virtual EState GetState() const = 0;
 };
 
-std::shared_ptr<IQueryClassifier> CreateQueryClassifier(TResourcePoolMapPtr resourcePoolMap, TClassifierConfigsView classifierView,
-    const TString& databaseId, TClassifyContext context, std::optional<TString> resourcePoolForSharedReading);
+using IQueryClassifierPtr = std::shared_ptr<IQueryClassifier>;
 
-std::shared_ptr<IQueryClassifier> CreateQueryClassifier(TResourcePoolMapPtr resourcePoolMap, TClassifierConfigsView classifierView,
-    const TString& databaseId, TClassifyContext context, const TAppData& appData);
+IQueryClassifierPtr CreateQueryClassifier(TResourcePoolMapPtr resourcePoolMap, TClassifierConfigsView classifierView, const TString& databaseId,
+    TClassifyContext context, std::optional<TString> resourcePoolForSharedReading);
+
+IQueryClassifierPtr CreateQueryClassifier(TResourcePoolMapPtr resourcePoolMap, TClassifierConfigsView classifierView, const TString& databaseId,
+    TClassifyContext context, const TAppData& appData);
 
 }   // namespace NKikimr::NWorkloadManager

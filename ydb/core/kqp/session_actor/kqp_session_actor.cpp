@@ -623,7 +623,7 @@ public:
         }
     }
 
-    std::shared_ptr<NWorkloadManager::IQueryClassifier> TryCreateQueryClassifier() const {
+    NWorkloadManager::IQueryClassifierPtr TryCreateQueryClassifier() const {
         const auto& request = *QueryState->RequestEv;
         if (request.IsInternalCall() || request.GetIsWarmupCompilation()) {
             return nullptr;
@@ -4627,7 +4627,7 @@ private:
     TActorId ExecuterId;
 
     std::shared_ptr<TKqpQueryState> QueryState;
-    std::shared_ptr<NWorkloadManager::IQueryClassifier> QueryClassifier;
+    NWorkloadManager::IQueryClassifierPtr QueryClassifier;
     std::unique_ptr<TKqpCleanupCtx> CleanupCtx;
     ui32 QueryId = 0;
     ui64 LastAcceptedWmAdmissionQueryId = 0;

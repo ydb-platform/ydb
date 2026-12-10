@@ -2,6 +2,9 @@
 
 #include <ydb/services/workload_manager/common/helpers.h>
 
+#include <util/generic/is_in.h>
+#include <util/generic/mapfindptr.h>
+
 namespace NKikimr::NWorkloadManager {
 
 TClassifierBase::TClassifierBase(TResourcePoolMapPtr resourcePoolMap, TString databaseId, TClassifyContext context)
@@ -16,8 +19,7 @@ const TResourcePoolEntry* TClassifierBase::FindPool(const TString& poolId) const
         return nullptr;
     }
 
-    auto it = ResourcePoolMap->find(GetPoolKey(DatabaseId, poolId));
-    return it != ResourcePoolMap->end() ? &it->second : nullptr;
+    return MapFindPtr(*ResourcePoolMap, GetPoolKey(DatabaseId, poolId));
 }
 
 bool TClassifierBase::UserHasAccess(const TResourcePoolEntry& poolEntry, ui32 access) const {
@@ -57,12 +59,7 @@ bool TClassifierBase::MatchesMemberName(const std::optional<TString>& target) co
 
     // Check GroupSID for all users
     if (!found) {
-        for (const auto& groupSID : Context.UserToken->GetGroupSIDs()) {
-            if (*target == groupSID) {
-                found = true;
-                break;
-            }
-        }
+        found = IsIn(Context.UserToken->GetGroupSIDs(), *target);
     }
 
     return it->second = found;

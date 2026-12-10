@@ -11,7 +11,6 @@ struct TBulkUpsertContext {
     TString TablePath;
 };
 
-std::shared_ptr<IClassifier> CreateBulkUpsertClassifier(
-    TResourcePoolMapPtr resourcePoolMap, const TString& databaseId, TBulkUpsertContext context);
+IClassifierPtr CreateBulkUpsertClassifier(TResourcePoolMapPtr resourcePoolMap, const TString& databaseId, TBulkUpsertContext context);
 
 }   // namespace NKikimr::NWorkloadManager

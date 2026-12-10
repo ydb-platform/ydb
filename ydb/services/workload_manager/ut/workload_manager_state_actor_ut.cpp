@@ -60,7 +60,7 @@ struct TFixture {
         Runtime.DispatchEvents(options);
     }
 
-    std::shared_ptr<IQueryClassifier> TryCreateQueryClassifier(const TString& databaseId, const TString& poolId = {}) {
+    IQueryClassifierPtr TryCreateQueryClassifier(const TString& databaseId, const TString& poolId = {}) {
         return Runtime.RunCall([databaseId, poolId] {
             return AppData()->WorkloadManagerGateway->TryCreateQueryClassifier(databaseId, TClassifyContext{ .PoolId = poolId });
         });

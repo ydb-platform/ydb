@@ -27,7 +27,7 @@ TResourcePoolMapPtr MakeDefaultPoolSnap() {
     });
 }
 
-std::shared_ptr<IQueryClassifier> MakeClassifier(const TString& resourcePoolForSharedReading, const TString& explicitPoolId = {},
+IQueryClassifierPtr MakeClassifier(const TString& resourcePoolForSharedReading, const TString& explicitPoolId = {},
     std::optional<TClassifierConfigsView> classifierView = std::nullopt, TResourcePoolMapPtr poolSnap = nullptr,
     TIntrusiveConstPtr<NACLib::TUserToken> userToken = nullptr)
 {

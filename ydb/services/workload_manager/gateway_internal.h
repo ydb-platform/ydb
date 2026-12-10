@@ -42,8 +42,8 @@ public:
         Snapshot_.atomic_store(std::move(snapshot));
     }
 
-    std::shared_ptr<IQueryClassifier> TryCreateQueryClassifier(const TString& databaseId, TClassifyContext context) override;
-    std::shared_ptr<IClassifier> TryCreateBulkUpsertClassifier(const TString& databaseId, TBulkUpsertContext context) override;
+    IQueryClassifierPtr TryCreateQueryClassifier(const TString& databaseId, TClassifyContext context) override;
+    IClassifierPtr TryCreateBulkUpsertClassifier(const TString& databaseId, TBulkUpsertContext context) override;
 
     TSnapshotPtr GetSnapshot() const {
         return Snapshot_;

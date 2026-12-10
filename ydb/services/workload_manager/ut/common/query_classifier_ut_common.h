@@ -108,7 +108,7 @@ struct TClassifyTestCase {
 
     std::vector<TExtraClassifier> ExtraClassifiers;
 
-    std::shared_ptr<NWorkloadManager::IQueryClassifier> BuildClassifier() const {
+    NWorkloadManager::IQueryClassifierPtr BuildClassifier() const {
         std::vector<TResourcePoolClassifierConfig> configs;
         configs.push_back(MakeClassifierConfig(TEST_DB, "c_main", Rank, ResourcePool, ClassifierMemberName, ClassifierHasAppName,
             ClassifierHasFullScan, ClassifierHasPath, ClassifierHasStream, ClassifierAction));

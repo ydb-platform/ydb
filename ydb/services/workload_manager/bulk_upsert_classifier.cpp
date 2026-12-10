@@ -26,8 +26,7 @@ public:
     }
 };
 
-std::shared_ptr<IClassifier> CreateBulkUpsertClassifier(
-    TResourcePoolMapPtr resourcePoolMap, const TString& databaseId, TBulkUpsertContext context) {
+IClassifierPtr CreateBulkUpsertClassifier(TResourcePoolMapPtr resourcePoolMap, const TString& databaseId, TBulkUpsertContext context) {
     return std::make_shared<TBulkUpsertClassifier>(std::move(resourcePoolMap), databaseId, std::move(context));
 }
 

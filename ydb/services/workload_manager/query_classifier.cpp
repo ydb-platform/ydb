@@ -220,14 +220,14 @@ private:
     std::optional<TPostCompileClassifyResult> PostClassifyResult;
 };
 
-std::shared_ptr<IQueryClassifier> CreateQueryClassifier(TResourcePoolMapPtr resourcePoolMap, TClassifierConfigsView classifierView,
-    const TString& databaseId, TClassifyContext context, std::optional<TString> resourcePoolForSharedReading) {
+IQueryClassifierPtr CreateQueryClassifier(TResourcePoolMapPtr resourcePoolMap, TClassifierConfigsView classifierView, const TString& databaseId,
+    TClassifyContext context, std::optional<TString> resourcePoolForSharedReading) {
     return std::make_shared<TQueryClassifier>(
         std::move(resourcePoolMap), std::move(classifierView), databaseId, std::move(context), std::move(resourcePoolForSharedReading));
 }
 
-std::shared_ptr<IQueryClassifier> CreateQueryClassifier(TResourcePoolMapPtr resourcePoolMap, TClassifierConfigsView classifierView,
-    const TString& databaseId, TClassifyContext context, const TAppData& appData) {
+IQueryClassifierPtr CreateQueryClassifier(TResourcePoolMapPtr resourcePoolMap, TClassifierConfigsView classifierView, const TString& databaseId,
+    TClassifyContext context, const TAppData& appData) {
     std::optional<TString> resourcePoolForSharedReading;
     if (appData.QueryServiceConfig.GetStreamingQueries().HasResourcePoolForSharedReading()) {
         const auto& pool = appData.QueryServiceConfig.GetStreamingQueries().GetResourcePoolForSharedReading();

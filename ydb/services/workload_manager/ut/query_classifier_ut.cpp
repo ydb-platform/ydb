@@ -48,12 +48,12 @@ private:
 
 class TTestGateway: public IGateway {
 public:
-    std::shared_ptr<IQueryClassifier> TryCreateQueryClassifier(const TString&, TClassifyContext) override {
+    IQueryClassifierPtr TryCreateQueryClassifier(const TString&, TClassifyContext) override {
         ++Calls;
         return std::make_shared<TestQueryClassifier>(PreResult, PostResult);
     }
 
-    std::shared_ptr<IClassifier> TryCreateBulkUpsertClassifier(const TString&, TBulkUpsertContext) override {
+    IClassifierPtr TryCreateBulkUpsertClassifier(const TString&, TBulkUpsertContext) override {
         return nullptr;
     }
 

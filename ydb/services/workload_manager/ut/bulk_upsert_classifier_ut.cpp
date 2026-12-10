@@ -59,7 +59,7 @@ struct TBulkGatewayFixture: public NUnitTest::TBaseFixture {
         Gateway.PublishSnapshot(std::move(snapshot));
     }
 
-    std::shared_ptr<IClassifier> TryCreate(const TString& databaseId, const TString& poolId = {}) {
+    IClassifierPtr TryCreate(const TString& databaseId, const TString& poolId = {}) {
         return Runtime.RunCall([&] {
             return Gateway.TryCreateBulkUpsertClassifier(databaseId, TBulkUpsertContext{ .PoolId = poolId });
         });

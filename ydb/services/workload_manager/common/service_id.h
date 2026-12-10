@@ -5,8 +5,8 @@
 namespace NKikimr::NWorkloadManager {
 
 inline NActors::TActorId MakeServiceId(ui32 nodeId) {
-    const char name[12] = "kqp_workld";
-    return NActors::TActorId(nodeId, TStringBuf(name, 12));
+    static constexpr TStringBuf name = "kqp_workld";
+    return NActors::TActorId(nodeId, name);
 }
 
 }   // namespace NKikimr::NWorkloadManager

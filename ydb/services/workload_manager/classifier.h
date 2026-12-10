@@ -14,9 +14,9 @@
 namespace NKikimr::NWorkloadManager {
 
 struct TClassifyContext {
-    const TString PoolId;
-    const TString AppName;
-    const TIntrusiveConstPtr<NACLib::TUserToken> UserToken;
+    TString PoolId;
+    TString AppName;
+    TIntrusiveConstPtr<NACLib::TUserToken> UserToken;
 };
 
 struct TResourcePoolEntry {
@@ -54,5 +54,7 @@ public:
 
     [[nodiscard]] virtual TClassifyResult Classify() = 0;
 };
+
+using IClassifierPtr = std::shared_ptr<IClassifier>;
 
 }   // namespace NKikimr::NWorkloadManager

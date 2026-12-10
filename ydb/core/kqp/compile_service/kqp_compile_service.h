@@ -135,7 +135,7 @@ struct TPlanDeliveries {
 
 struct TQueryCacheWrite {
     TPreCboGraphPtr PreCboGraph = {};
-    ui64 ClientDeliveries = 0;
+    TPlanDeliveries Deliveries = {};
     ECacheMissPolicy OnMiss = ECacheMissPolicy::Skip;
     // An expired expected token also rejects publication.
     std::optional<TQueryCacheEntryToken> ExpectedSource = {};

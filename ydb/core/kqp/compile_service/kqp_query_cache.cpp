@@ -58,7 +58,7 @@ public:
         if (!canInsert && !LookupByUid(result->Uid, false)) {
             return {};
         }
-        auto fresh = MakeEntry(result, write.PreCboGraph, write.ClientDeliveries);
+        auto fresh = MakeEntry(result, write.PreCboGraph, write.Deliveries.Count);
         const TInstant now = Now();
 
         TQueryCacheRecord rejected;
@@ -72,7 +72,7 @@ public:
             return write.PreCboGraph && previous && previous->PreCboGraph == write.PreCboGraph && previous->Info->Query == *result->Query;
         };
         auto* entry = FindEntryLocked(result->Uid, [&](const TQueryCacheEntryV2& entry) {
-            return matchesSource(entry) && (write.ClientDeliveries != 0 || !sameGraph(entry));
+            return matchesSource(entry) && (write.Deliveries.RefreshTtl || !sameGraph(entry));
         }, now, dropped);
         if (write.ExpectedSource && (!entry || !matchesSource(*entry))) {
             return {};
@@ -82,7 +82,7 @@ public:
             return {};
         }
         if (entry && sameGraph(*entry)) {
-            entry->AccessCount += write.ClientDeliveries;
+            entry->AccessCount += write.Deliveries.Count;
             return {.Record = entry->Record}; // Preserve the published metadata and token.
         }
 
@@ -90,7 +90,7 @@ public:
         if (entry && entry->Record.GetQuery() == *result->Query) {
             CacheBytes -= entry->Size();
             PreCboGraphBytes -= entry->PreCboGraphBytes();
-            entry->AccessCount += write.ClientDeliveries;
+            entry->AccessCount += write.Deliveries.Count;
             std::swap(entry->Record, fresh.Record);
             entry->BodyBytes = fresh.BodyBytes;
         } else {

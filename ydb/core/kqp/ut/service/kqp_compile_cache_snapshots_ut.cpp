@@ -225,9 +225,14 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         // Echo only what reaches RBO on resume. The service must keep the original publication.
         f.Output.reset();
         f.EchoInput = true;
-        f.Send();
+        const auto insertedAt = f.Row(uid).GetLastAccessedAt();
+        f.Runtime.AdvanceCurrentTime(TDuration::Seconds(1));
+        f.Send("root@builtin", nullptr, Query, /*prepare=*/false, /*keepInCache=*/false);
         UNIT_ASSERT_VALUES_EQUAL(f.Receive(false)->Uid, uid);
-        UNIT_ASSERT_VALUES_EQUAL(f.Row(uid).GetCompiledQueryAt(), cold->CompiledAt.MicroSeconds());
+        const auto reused = f.Row(uid);
+        UNIT_ASSERT_VALUES_EQUAL(reused.GetCompiledQueryAt(), cold->CompiledAt.MicroSeconds());
+        UNIT_ASSERT_VALUES_EQUAL(reused.GetLastAccessedAt(), insertedAt);
+        UNIT_ASSERT_VALUES_EQUAL(reused.GetAccessCount(), 2);
         f.EchoInput = false;
 
         f.Output = std::make_shared<NTest::TFakePreCboGraph>();
@@ -439,9 +444,11 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         f.Send();
         const TString uid = f.Receive(false)->Uid;
 
+        const auto insertedAt = f.Row(uid).GetLastAccessedAt();
+        f.Runtime.AdvanceCurrentTime(TDuration::Seconds(1));
         f.SendByUid(uid, "root@builtin", /*usePessimisticLocks=*/false, /*warmup=*/true);
         f.Hold();
-        f.SendByUid(uid);
+        f.Send("root@builtin", nullptr, Query, /*prepare=*/false, /*keepInCache=*/false);
         f.SendByUid(uid);
         UNIT_ASSERT_VALUES_EQUAL(f.Row(uid).GetAccessCount(), 1);
         f.Release();
@@ -450,7 +457,9 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         UNIT_ASSERT_VALUES_EQUAL(plan->Uid, uid);
         UNIT_ASSERT_EQUAL(f.Receive(false), plan);
         UNIT_ASSERT_EQUAL(f.Receive(false), plan);
-        UNIT_ASSERT_VALUES_EQUAL(f.Row(uid).GetAccessCount(), 3);
+        const auto reused = f.Row(uid);
+        UNIT_ASSERT_VALUES_EQUAL(reused.GetAccessCount(), 3);
+        UNIT_ASSERT_GT(reused.GetLastAccessedAt(), insertedAt);
     }
 
     // A session with temp tables neither takes nor stores a graph: it compiles from scratch.

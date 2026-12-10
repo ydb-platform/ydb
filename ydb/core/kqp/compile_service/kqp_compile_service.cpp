@@ -316,7 +316,7 @@ class TKqpCompileService : public TActorBootstrapped<TKqpCompileService> {
         bool ExplicitPrepare = false;
         bool RetryUnpublishedPrepare = false;
         bool AttachReplayWithoutPublication = false;
-        ui64 ClientDeliveries = 0;
+        TPlanDeliveries Deliveries;
 
         bool NeedsPublishedUid(const TKqpCompileRequest& request) const {
             return (WaitForUid == EWaitForUid::AllPrepares && request.CompileSettings.IsQueryActionPrepare)
@@ -336,11 +336,17 @@ class TKqpCompileService : public TActorBootstrapped<TKqpCompileService> {
         }
 
         if (CompileCacheV2) {
-            const auto counts = [](const TKqpCompileRequest& r) {
-                return !r.Attempt.IsRecompile && !r.CompileSettings.IsWarmupCompilation && r.IsIntrestedInResult();
+            const auto countDelivery = [&](const TKqpCompileRequest& request) {
+                if (!request.Attempt.IsRecompile && !request.CompileSettings.IsWarmupCompilation && request.IsIntrestedInResult()) {
+                    ++rule.Deliveries.Count;
+                    rule.Deliveries.RefreshTtl |= request.CompileSettings.KeepInCache;
+                }
             };
-            rule.ClientDeliveries = counts(active) + std::count_if(waiting.begin(), waiting.end(), [&](auto it) { return counts(*it); });
-            rule.ExplicitPrepare = rule.ExplicitPrepare || AnyOf(waiting, [](auto it) { return it->IsClientPrepare(); });
+            countDelivery(active);
+            for (auto it : waiting) {
+                countDelivery(*it);
+                rule.ExplicitPrepare |= it->IsClientPrepare();
+            }
             insertOnMiss = insertOnMiss || rule.ExplicitPrepare;
             rule.WaitForUid = EWaitForUid::ClientPrepares;
             rule.RetryUnpublishedPrepare = active.IsClientPrepare() && (active.Attempt.SourceEntry
@@ -946,8 +952,7 @@ private:
                     eraseRejectedGraph();
                 }
                 if (rule.KeepSourceIfCurrent) {
-                    QueryCache->CountSourceAccesses(compileRequest.Uid, compileRequest.Attempt.SourceEntry->Info,
-                        {.Count = rule.ClientDeliveries, .RefreshTtl = compileRequest.CompileSettings.KeepInCache});
+                    QueryCache->CountSourceAccesses(compileRequest.Uid, compileRequest.Attempt.SourceEntry->Info, rule.Deliveries);
                 } else if (rule.Write == EWrite::Publish) {
                     if (isStale) {
                         YDB_LOG_DEBUG_CTX(ctx, "Skipped caching compile result from stale config generation",
@@ -1076,7 +1081,7 @@ private:
     {
         TQueryCacheWrite write{
             .PreCboGraph = graph,
-            .ClientDeliveries = rule.ClientDeliveries,
+            .Deliveries = rule.Deliveries,
             .OnMiss = rule.OnMiss,
         };
         if (request.Attempt.SourceEntry) {

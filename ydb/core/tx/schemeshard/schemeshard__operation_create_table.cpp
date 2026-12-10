@@ -698,17 +698,15 @@ public:
             return result;
         }
 
-        if (!AllowPgForBackup) {
-            for (const auto& [_, column] : alterData->Columns) {
-                if (column.PType.GetTypeId() != NScheme::NTypeIds::Pg) {
-                    continue;
-                }
-                NKikimrSchemeOp::TDefaultExpressionColumnDescription expression;
-                if (column.TryGetDefaultExpression(expression) && expression.GetStored() && !expression.GetWritable()) {
-                    result->SetError(NKikimrScheme::StatusSchemeError,
-                        TStringBuilder() << "PostgreSQL types are not supported for STORED GENERATED columns: " << column.Name);
-                    return result;
-                }
+        for (const auto& [_, column] : alterData->Columns) {
+            if (column.PType.GetTypeId() != NScheme::NTypeIds::Pg) {
+                continue;
+            }
+            NKikimrSchemeOp::TDefaultExpressionColumnDescription expression;
+            if (column.TryGetDefaultExpression(expression) && expression.GetStored() && !expression.GetWritable()) {
+                result->SetError(NKikimrScheme::StatusSchemeError,
+                    TStringBuilder() << "PostgreSQL types are not supported for STORED GENERATED columns: " << column.Name);
+                return result;
             }
         }
 

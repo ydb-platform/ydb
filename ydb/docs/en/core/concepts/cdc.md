@@ -207,6 +207,8 @@ Set `FORMAT = 'PORTABLE_JSON'` to recover the stored column values after parsing
 
 A base64 object has exactly one field, for example `{"base64":"AAAAgA=="}` for `Float` negative zero. A regular JSON parser can forward it without interpreting the bits. New table replications request this format. When an older source explicitly rejects the format, replication creates a legacy JSON changefeed and reads it using the legacy rules.
 
+The `ts` and `resolved` fields keep their numeric JSON representation. Consumers that use these fields for ordering must read both components as unsigned 64-bit integers.
+
 {% if audience == "tech" %}
 
 ### Amazon DynamoDB-Compatible JSON Format {#dynamodb-streams-json-record-structure}

@@ -860,7 +860,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             const auto& settings = std::get<NYdb::NTable::TAlterTableSettings>(request->Get()->GetArgs());
             Ydb::Table::Changefeed proto;
             settings.AddChangefeeds_.at(0).SerializeTo(proto);
-            UNIT_ASSERT_VALUES_EQUAL(proto.format(), format);
+            UNIT_ASSERT_C(proto.format() == format, proto.ShortDebugString());
             if (expected.empty()) {
                 proto.set_format(Ydb::Table::ChangefeedFormat::FORMAT_JSON);
                 expected = proto.DebugString();

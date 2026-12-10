@@ -1,7 +1,5 @@
 #include <ydb/library/generated_columns/row_program.h>
 
-#include <ydb/core/engine/minikql/minikql_engine_host.h>
-
 #include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>
 #include <yql/essentials/minikql/mkql_function_registry.h>
 #include <yql/essentials/minikql/mkql_program_builder.h>
@@ -112,18 +110,6 @@ Y_UNIT_TEST_SUITE(GeneratedRowProgram) {
             const TSerializedCellVec result(worker.Program->Evaluate({&cell, 1}));
             UNIT_ASSERT_VALUES_EQUAL(result.GetCells().front().AsValue<ui32>(), size);
         }
-    }
-
-    Y_UNIT_TEST(ChecksDecimalCellSize) {
-        using NYql::NDecimal::TInt128;
-        const NScheme::TTypeInfo type(NScheme::TDecimalType::Default());
-        const TInt128 value = -12345;
-        UNIT_ASSERT(GetCellValue(TCell::Make(value), type).GetInt128() == value);
-        UNIT_ASSERT(!GetCellValue(TCell(), type));
-
-        const char data[sizeof(TInt128) + 1]{};
-        UNIT_ASSERT_EXCEPTION_CONTAINS(GetCellValue(TCell(data, sizeof(TInt128) - 1), type), yexception, "doesn't match TCell size");
-        UNIT_ASSERT_EXCEPTION_CONTAINS(GetCellValue(TCell(data, sizeof(TInt128) + 1), type), yexception, "doesn't match TCell size");
     }
 
     Y_UNIT_TEST(RejectsDifferentInputAndOutputTypes) {

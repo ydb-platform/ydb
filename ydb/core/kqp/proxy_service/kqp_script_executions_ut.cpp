@@ -2,14 +2,25 @@
 #include "kqp_script_executions_impl.h"
 
 #include <ydb/core/base/backtrace.h>
+<<<<<<< HEAD:ydb/core/kqp/proxy_service/kqp_script_executions_ut.cpp
 #include <ydb/core/cms/console/console.h>
 #include <ydb/core/kqp/common/kqp_script_executions.h>
 #include <ydb/core/kqp/finalize_script_service/kqp_finalize_script_service.h>
 #include <ydb/core/kqp/proxy_service/script_executions_utils/kqp_script_execution_retries.h>
+=======
+#include <ydb/core/cms/console/events/console.h>
+#include <ydb/core/fq/libs/checkpoint_storage/events/events.h>
+#include <ydb/core/kqp/script_executions/common/kqp_script_execution_compression.h>
+#include <ydb/core/kqp/script_executions/common/kqp_script_execution_retries.h>
+#include <ydb/core/kqp/script_executions/common/kqp_script_executions.h>
+#include <ydb/core/kqp/script_executions/finalization/kqp_finalize_script_service.h>
+#include <ydb/core/testlib/basics/appdata.h>
+>>>>>>> 03b8cd04387 (YDBBUGS-1240 allowed streaming query retry after zero checkpoint save (#62634)):ydb/core/kqp/script_executions/table_queries/kqp_script_executions_ut.cpp
 #include <ydb/core/testlib/test_client.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/util/proto_duration.h>
 #include <ydb/library/table_creator/table_creator.h>
+#include <ydb/library/yql/dq/actors/compute/dq_checkpoints.h>
 #include <ydb/library/yql/providers/common/http_gateway/ut_helpers/http_gateway_holder.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/driver/driver.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
@@ -18,6 +29,7 @@
 #include <fmt/format.h>
 
 #include <library/cpp/protobuf/interop/cast.h>
+#include <library/cpp/protobuf/json/proto2json.h>
 
 namespace NKikimr::NKqp {
 
@@ -619,6 +631,104 @@ Y_UNIT_TEST_SUITE(ScriptExecutionsTest) {
         const auto checkResult = ydb.CheckLeaseStatus(executionId);
         UNIT_ASSERT_VALUES_EQUAL(checkResult->Get()->OperationStatus, Ydb::StatusIds::UNAVAILABLE);
         ydb.CheckLeaseExistence(executionId, false, Ydb::StatusIds::UNAVAILABLE);
+    }
+
+    Y_UNIT_TEST(RecoverZeroCheckpointAfterRunnerLoss) {
+        using TStorage = NFq::TEvCheckpointStorage;
+        TScriptExecutionsYdbSetup ydb;
+        auto& runtime = *ydb.GetRuntime();
+        const auto storage = runtime.AllocateEdgeActor();
+        runtime.RegisterService(NYql::NDq::MakeCheckpointStorageID(), storage);
+
+        constexpr ui64 leaseGeneration = 2;
+        const TString graphId = CreateGuidAsString();
+        NKikimrKqp::TScriptExecutionOperationMeta meta;
+        meta.SetCheckpointId(graphId);
+        meta.SetStreamingQueryPath("/query");
+        meta.SetSaveQueryPhysicalGraph(true);
+        SetDuration(TestLeaseDuration, *meta.MutableLeaseDuration());
+
+        NKikimrKqp::TScriptExecutionRetryState retries;
+        auto* mapping = retries.AddRetryPolicyMapping();
+        mapping->AddStatusCode(Ydb::StatusIds::UNAVAILABLE);
+        mapping->MutableBackoffPolicy()->SetRetryRateLimit(5);
+        mapping->MutableBackoffPolicy()->SetRetryPeriodMs(1000);
+        mapping->MutableBackoffPolicy()->SetBackoffPeriodMs(60000);
+
+        NKikimrKqp::TQueryPhysicalGraph originalGraph;
+        originalGraph.AddTasks()->SetTxId(17);
+        const TCompressor compressor("zstd_6");
+        const auto [method, graphBytes] = compressor.Compress(originalGraph.SerializeAsString());
+        const auto check = [&](NFq::TCheckpoints checkpoints, bool expectRetry) {
+            const TString executionId = ydb.CreateQueryInDb();
+            NYdb::TParamsBuilder params;
+            params.AddParam("$database").Utf8(TestDatabase).Build();
+            params.AddParam("$execution").Utf8(executionId).Build();
+            params.AddParam("$generation").Int64(leaseGeneration).Build();
+            params.AddParam("$meta").JsonDocument(SerializeBinaryProto(meta)).Build();
+            params.AddParam("$retries").JsonDocument(NProtobufJson::Proto2Json(retries)).Build();
+            params.AddParam("$graph").String(graphBytes).Build();
+            params.AddParam("$method").Utf8(method).Build();
+            const auto update = ydb.TableClientSession->ExecuteDataQuery(R"(
+                DECLARE $database AS Text;
+                DECLARE $execution AS Text;
+                DECLARE $generation AS Int64;
+                DECLARE $meta AS JsonDocument;
+                DECLARE $retries AS JsonDocument;
+                DECLARE $graph AS String;
+                DECLARE $method AS Text;
+                UPDATE `.metadata/script_executions`
+                SET meta = $meta, retry_state = $retries, lease_generation = $generation, graph_compressed = $graph,
+                    graph_compression_method = $method, streaming_disposition = Json('{}')
+                WHERE database = $database AND execution_id = $execution;
+                UPDATE `.metadata/script_execution_leases`
+                SET lease_generation = $generation, lease_deadline = CurrentUtcTimestamp()
+                WHERE database = $database AND execution_id = $execution;
+            )", NYdb::NTable::TTxControl::BeginTx().CommitTx(),
+                params.Build()).ExtractValueSync();
+            UNIT_ASSERT_C(update.IsSuccess(), update.GetIssues());
+
+            const auto owner = runtime.AllocateEdgeActor();
+            runtime.Register(NPrivate::CreateFinalizeScriptLeaseActor(owner, TestDatabase, executionId));
+            const auto lookup = runtime.GrabEdgeEvent<TStorage::TEvGetCheckpointsMetadataRequest>(storage, TestTimeout);
+            UNIT_ASSERT(lookup);
+            UNIT_ASSERT_VALUES_EQUAL(lookup->Get()->GraphId, graphId);
+            UNIT_ASSERT(lookup->Get()->Statuses ==
+                        TVector<NFq::ECheckpointStatus>({ NFq::ECheckpointStatus::PendingCommit, NFq::ECheckpointStatus::Completed }));
+            runtime.Send(lookup->Sender, storage, new TStorage::TEvGetCheckpointsMetadataResponse(std::move(checkpoints), {}));
+
+            const auto finalized = runtime.GrabEdgeEvent<NPrivate::TEvPrivate::TEvFinalizeScriptLeaseResult>(owner, TestTimeout);
+            UNIT_ASSERT(finalized);
+            UNIT_ASSERT_VALUES_EQUAL_C(finalized->Get()->Status, Ydb::StatusIds::SUCCESS, finalized->Get()->Issues);
+            ydb.CheckLeaseExistence(executionId, expectRetry, Ydb::StatusIds::UNAVAILABLE, leaseGeneration, NPrivate::ELeaseState::WaitRetry);
+
+            NYdb::TParamsBuilder key;
+            key.AddParam("$database").Utf8(TestDatabase).Build();
+            key.AddParam("$execution").Utf8(executionId).Build();
+            const auto saved = ydb.TableClientSession->ExecuteDataQuery(R"(
+                DECLARE $database AS Text;
+                DECLARE $execution AS Text;
+                SELECT graph_compressed, graph_compression_method, streaming_disposition FROM `.metadata/script_executions`
+                WHERE database = $database AND execution_id = $execution;
+            )", NYdb::NTable::TTxControl::BeginTx().CommitTx(),
+                key.Build()).ExtractValueSync();
+            UNIT_ASSERT_C(saved.IsSuccess(), saved.GetIssues());
+            auto row = saved.GetResultSetParser(0);
+            UNIT_ASSERT(row.TryNextRow());
+            UNIT_ASSERT_VALUES_EQUAL(row.ColumnParser("graph_compression_method").GetOptionalUtf8().value(), method);
+            NKikimrKqp::TQueryPhysicalGraph savedGraph;
+            UNIT_ASSERT(savedGraph.ParseFromString(compressor.Decompress(row.ColumnParser("graph_compressed").GetOptionalString().value())));
+            UNIT_ASSERT_VALUES_EQUAL(savedGraph.GetZeroCheckpointSaved(), expectRetry);
+            UNIT_ASSERT_VALUES_EQUAL(savedGraph.GetTasks(0).GetTxId(), originalGraph.GetTasks(0).GetTxId());
+            UNIT_ASSERT_VALUES_EQUAL(!row.ColumnParser("streaming_disposition").GetOptionalJson(), expectRetry);
+        };
+
+        for (auto status : { NFq::ECheckpointStatus::PendingCommit, NFq::ECheckpointStatus::Completed }) {
+            check({ { graphId, { leaseGeneration, /* seqNo */ 1 }, status, {}, {} } }, /* expectRetry */ true);
+        }
+
+        check({ { graphId, { leaseGeneration - 1, /* seqNo */ 1 }, NFq::ECheckpointStatus::Completed, {}, {} } }, /* expectRetry */ false);
+        check({}, /* expectRetry */ false);
     }
 
     Y_UNIT_TEST(UpdatesLeaseAfterExpiring) {

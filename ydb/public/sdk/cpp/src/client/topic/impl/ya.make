@@ -17,6 +17,7 @@ SRCS(
     read_session.cpp
     topic_impl.h
     topic_impl.cpp
+    topic_metrics_source.cpp
     topic_path.h
     producer.h
     producer.cpp

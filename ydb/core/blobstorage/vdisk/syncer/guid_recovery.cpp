@@ -467,7 +467,7 @@ namespace NKikimr {
                 TMap<TVDiskEternalGuid, ui32> inProgressGuidMap; // Guid -> HowManyVDisksHasThisGuid
                 // A durable local decision identifies the GUID even if our own peer entry
                 // is empty. Only actual Final replies count towards completed publication.
-                if (LocallyRecoveredState.State == TLocalVal::Final || LocallyRecoveredState.State == TLocalVal::Lost) {
+                if (LocallyRecoveredState.HasFinalGuid()) {
                     finalGuidMap[LocallyRecoveredState.Guid] = 0;
                 }
                 for (const auto &x : Neighbors) {

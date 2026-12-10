@@ -3,6 +3,14 @@
 
 namespace {
 
+ui32 PickUnavailableOrder(const TBlobStorageGroupInfo& info, ui32 controllerNodeId) {
+    ui32 unavailableOrder = 0;
+    if (info.GetActorId(unavailableOrder).NodeId() == controllerNodeId) {
+        unavailableOrder = 1;
+    }
+    return unavailableOrder;
+}
+
 void WipePeers(TEnvironmentSetup& env, ui32 groupId, ui32 unavailableNode) {
     const NKikimrBlobStorage::TBaseConfig config = env.FetchBaseConfig();
     for (const NKikimrBlobStorage::TBaseConfig::TVSlot& slot : config.GetVSlot()) {
@@ -31,10 +39,7 @@ Y_UNIT_TEST_SUITE(RollingWipe) {
         const auto info = env.GetGroupInfo(groupId);
 
         // Shutdown one disk
-        ui32 unavailableOrder = 0;
-        if (info->GetActorId(unavailableOrder).NodeId() == env.Settings.ControllerNodeId) {
-            unavailableOrder = 1;
-        }
+        const ui32 unavailableOrder = PickUnavailableOrder(*info, env.Settings.ControllerNodeId);
         const ui32 firstPeerOrder = unavailableOrder + 1;
         const TVDiskID unavailableDisk = info->GetVDiskId(unavailableOrder);
         const ui32 unavailableNode = info->GetActorId(unavailableOrder).NodeId();
@@ -77,10 +82,7 @@ Y_UNIT_TEST_SUITE(RollingWipe) {
         const ui32 groupId = env.GetGroups().front();
         const TIntrusivePtr<TBlobStorageGroupInfo> info = env.GetGroupInfo(groupId);
 
-        ui32 unavailableOrder = 0;
-        if (info->GetActorId(unavailableOrder).NodeId() == env.Settings.ControllerNodeId) {
-            unavailableOrder = 1;
-        }
+        const ui32 unavailableOrder = PickUnavailableOrder(*info, env.Settings.ControllerNodeId);
         const ui32 firstPeerOrder = unavailableOrder + 1;
         const TVDiskID unavailableDisk = info->GetVDiskId(unavailableOrder);
         ui32 unavailableNode, pdiskId;

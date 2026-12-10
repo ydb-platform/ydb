@@ -8,6 +8,32 @@ namespace NKikimr {
 namespace NTable {
 
     struct TPageCollectionComponents {
+<<<<<<< HEAD
+=======
+        NPageCollection::TMeta OpenMeta() const {
+            Y_ENSURE(RawMeta, "Page collection " << LargeGlobId.Lead << " has no raw metadata");
+            return NPageCollection::TMeta(RawMeta, LargeGlobId.Group);
+        }
+
+        TIntrusiveConstPtr<NPageCollection::IPageCollection> MakePageCollection(
+            NPageCollection::EPageAddressing addressing) const
+        {
+            return MakePageCollection(OpenMeta(), addressing);
+        }
+
+        TIntrusiveConstPtr<NPageCollection::IPageCollection> MakePageCollection(
+            NPageCollection::TMeta&& meta,
+            NPageCollection::EPageAddressing addressing) const
+        {
+            if (addressing == NPageCollection::EPageAddressing::PageIndex) {
+                return MakeIntrusiveConst<NPageCollection::TPageIndexCollection>(
+                    LargeGlobId, std::move(meta));
+            }
+            return MakeIntrusiveConst<NPageCollection::TPageCollection>(
+                LargeGlobId, std::move(meta));
+        }
+
+>>>>>>> 93e25076a7b (LocalDB: Use page IDs in the private cache for V1 (#62480))
         // fully identified by this LargeGlobId
         NPageCollection::TLargeGlobId LargeGlobId;
         // raw serialized meta blob (parsed by StageParseMeta)

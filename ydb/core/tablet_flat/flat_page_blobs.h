@@ -78,6 +78,10 @@ namespace NPage {
             return Array.size();
         }
 
+        NPageCollection::EPageAddressing GetPageAddressing() const noexcept override {
+            return NPageCollection::EPageAddressing::PageIndex;
+        }
+
         NPageCollection::TInfo Page(ui32 page) const noexcept override
         {
             return { Glob(page).Logo.BlobSize(), ui32(EPage::Opaque) };

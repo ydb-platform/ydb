@@ -16,8 +16,33 @@
 namespace NKikimr {
 namespace NTabletFlatExecutor {
 
+<<<<<<< HEAD
     struct TPageCollectionReadEnv : public NTable::IPages {
         TPageCollectionReadEnv(TPrivatePageCache& cache, TSeat& seat)
+=======
+    struct TPrivateSeat final : public TSeat {
+    private:
+        struct TOffsetHash {
+            size_t operator()(TPageOffset offset) const noexcept {
+                return offset.IsPageIndex() ? offset.AsPageIndex() : THash<TPageOffset>{}(offset);
+            }
+        };
+
+        using TPinnedPages = THashMap<TPageOffset, TPrivatePageCache::TPinnedPage, TOffsetHash>;
+
+    public:
+        using TSeat::TSeat;
+
+        THashMap<TLogoBlobID, TPinnedPages> Pinned;
+    };
+
+    struct TPrivatePageCacheAccess {
+        using TBackend = TPrivatePageCache;
+        using TSeat = TPrivateSeat;
+        using TPageCollection = TPrivatePageCache::TPageCollection;
+
+        TPrivatePageCacheAccess(TPrivatePageCache& cache, TSeat& seat)
+>>>>>>> 93e25076a7b (LocalDB: Use page IDs in the private cache for V1 (#62480))
             : Cache(cache)
             , Seat(seat)
         { }

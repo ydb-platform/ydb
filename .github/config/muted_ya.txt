@@ -159,6 +159,7 @@ ydb/tests/functional/restarts test_restarts.py.TestRestartMultipleMirror3DC.test
 ydb/tests/functional/restarts test_restarts.py.TestRestartSingleBlock42.test_restart_single_node_is_ok
 ydb/tests/functional/restarts test_restarts.py.TestRestartSingleMirror3DC.test_restart_single_node_is_ok
 ydb/tests/functional/secrets py3test.[*/*] chunk
+ydb/tests/functional/secrets test_read_secret.py.test_database_create_and_drop_read_secret_without_describe_schema[]
 ydb/tests/functional/secrets test_read_secret.py.test_database_create_and_drop_read_secret_without_describe_schema[test-value]
 ydb/tests/functional/serializable py3test.sole chunk
 ydb/tests/functional/serializable test.py.test_local

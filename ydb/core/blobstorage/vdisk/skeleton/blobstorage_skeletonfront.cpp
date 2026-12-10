@@ -730,8 +730,6 @@ namespace NKikimr {
         std::vector<std::pair<TString, TString>> CountersChain;
         NMonGroup::TCounterGroups VDiskCountersBase;
         NMonGroup::TCounterGroups VDiskCounters;
-        TIntrusivePtr<::NMonitoring::TDynamicCounters> VDiskAsyncCountersBase;
-        TIntrusivePtr<::NMonitoring::TDynamicCounters> VDiskAsyncCounters;
         TIntrusivePtr<::NMonitoring::TDynamicCounters> VDiskSpaceReportCountersBase;
         TIntrusivePtr<::NMonitoring::TDynamicCounters> VDiskSpaceReportCounters;
         NMonGroup::TCounterGroups SkeletonFrontGroup;
@@ -820,7 +818,7 @@ namespace NKikimr {
             VCtx = MakeIntrusive<TVDiskContext>(ctx.SelfID, GInfo->PickTopology(), VDiskCounters.Regular, SelfVDiskId,
                         TActivationContext::ActorSystem(), baseInfo.DeviceType, baseInfo.PDiskId, baseInfo.DonorMode,
                         baseInfo.ReplPDiskReadQuoter, baseInfo.ReplPDiskWriteQuoter, baseInfo.ReplNodeRequestQuoter,
-                        baseInfo.ReplNodeResponseQuoter, VDiskSpaceReportCounters, VDiskAsyncCounters, VDiskCounters.Extended);
+                        baseInfo.ReplNodeResponseQuoter, VDiskSpaceReportCounters, VDiskCounters.Extended);
 
             // report every change of local chunk space color to the NodeWarden right away (it forwards the report to
             // BS_CONTROLLER); from then on NodeWarden takes this VDisk's color from these reports only
@@ -2570,8 +2568,6 @@ namespace NKikimr {
             , VDiskCountersBase{GetServiceCounters(counters, "vdisks"), GetServiceCounters(counters, "vdisks_extended")}
             , VDiskCounters{CreateVDiskCounters(VDiskCountersBase.Regular, CountersChain),
                     CreateVDiskCounters(VDiskCountersBase.Extended, CountersChain)}
-            , VDiskAsyncCountersBase(GetServiceCounters(counters, "vdisks_async"))
-            , VDiskAsyncCounters(CreateVDiskCounters(VDiskAsyncCountersBase, CountersChain))
             , VDiskSpaceReportCountersBase(GetServiceCounters(counters, "vdisk_space_report"))
             , VDiskSpaceReportCounters(CreateVDiskCounters(VDiskSpaceReportCountersBase, CountersChain))
             , SkeletonFrontGroup(VDiskCounters.GetSubgroup("subsystem", "skeletonfront"))
@@ -2644,7 +2640,6 @@ namespace NKikimr {
             }
             VDiskCountersBase.Regular->RemoveSubgroupChain(CountersChain);
             VDiskCountersBase.Extended->RemoveSubgroupChain(CountersChain);
-            VDiskAsyncCountersBase->RemoveSubgroupChain(CountersChain);
             VDiskSpaceReportCountersBase->RemoveSubgroupChain(CountersChain);
             TActivationContext::Send(new IEventHandle(TEvents::TSystem::Gone, 0,
                 MakeBlobStorageNodeWardenID(SelfId().NodeId()), SelfId(), nullptr, 0));

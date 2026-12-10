@@ -5,10 +5,10 @@ namespace NKikimr {
 
         THistograms::THistograms(
                 const NMonGroup::TCounterGroups& counters,
-                const TIntrusivePtr<::NMonitoring::TDynamicCounters>& asyncCounters,
                 NPDisk::EDeviceType type)
         {
-            const NMonGroup::TCounterGroups asyncGroups{asyncCounters, counters.Extended};
+            // Background handle classes live entirely on the extended root.
+            const NMonGroup::TCounterGroups asyncGroups{counters.Extended, counters.Extended};
             for (const auto& item : {
                     std::make_pair(&VGetFastLatencyHistogram,      "GetFast"     ),
                     std::make_pair(&VPutTabletLogLatencyHistogram, "PutTabletLog"),

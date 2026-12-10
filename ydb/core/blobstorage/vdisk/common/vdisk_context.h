@@ -43,7 +43,6 @@ namespace NKikimr {
         const std::shared_ptr<TBlobStorageGroupInfo::TTopology> Top;
         const TIntrusivePtr<::NMonitoring::TDynamicCounters> VDiskCounters;
         const TIntrusivePtr<::NMonitoring::TDynamicCounters> VDiskExtendedCounters;
-        const TIntrusivePtr<::NMonitoring::TDynamicCounters> VDiskAsyncCounters;
         const TIntrusivePtr<::NMonitoring::TDynamicCounters> VDiskSpaceReportCounters;
         const TIntrusivePtr<::NMonitoring::TDynamicCounters> VDiskMemCounters;
         // latency histograms
@@ -108,7 +107,6 @@ namespace NKikimr {
                 TReplQuoter::TPtr replNodeRequestQuoter = nullptr,
                 TReplQuoter::TPtr replNodeResponseQuoter = nullptr,
                 TIntrusivePtr<::NMonitoring::TDynamicCounters> vdiskSpaceReportCounters = nullptr,
-                TIntrusivePtr<::NMonitoring::TDynamicCounters> vdiskAsyncCounters = nullptr,
                 TIntrusivePtr<::NMonitoring::TDynamicCounters> vdiskExtendedCounters = MakeIntrusive<NMonitoring::TDynamicCounters>());
 
         NMonGroup::TCounterGroups GetCounterGroups() const {

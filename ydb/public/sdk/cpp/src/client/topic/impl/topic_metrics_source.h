@@ -60,6 +60,11 @@ public:
             return Owner.Labels;
         }
 
+        // Export thread, in Export(): the registry is reset only after every node's last visit.
+        NMetrics::IMetricRegistry& Registry() const noexcept {
+            return *Owner.Registry;
+        }
+
         // Export thread. False while the counter holds a delta that is not published.
         // `deltaOnly`: a counter that is not an IDeltaCounter is refused.
         bool ExportCounter(TCounter& counter, const NMetrics::TLabels& labels, std::string_view name,

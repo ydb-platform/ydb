@@ -6,6 +6,7 @@
 
 #include <ydb/public/sdk/cpp/src/client/impl/observability/constants.h>
 
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -15,7 +16,8 @@ namespace NObs = NObservability;
 
 std::shared_ptr<TWriterMetrics> TWriterMetrics::Create(
     const std::shared_ptr<TGRpcConnectionsImpl>& connections,
-    const TWriteSessionSettings& settings)
+    const TWriteSessionSettings& settings,
+    std::uint64_t bufferLimit)
 {
     if (settings.WriterName_.empty()) {
         return {};
@@ -28,13 +30,21 @@ std::shared_ptr<TWriterMetrics> TWriterMetrics::Create(
         {std::string(NObs::MetricLabel::kTopic), settings.Path_},
         {std::string(NObs::MetricLabel::kWriterName), settings.WriterName_},
     };
-    return Adopt(new TWriterMetrics(connections->GetMetricExporter(), std::move(registry), std::move(labels)));
+    auto metrics = Adopt(new TWriterMetrics(connections->GetMetricExporter(), std::move(registry), std::move(labels),
+        bufferLimit));
+    if (metrics) {
+        metrics->Buffer.MarkDirty(); // after Attach: an idle writer publishes its limit too
+    }
+    return metrics;
 }
 
 TWriterMetrics::TWriterMetrics(std::shared_ptr<NObs::TMetricExporter> exporter,
-    std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels)
+    std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels, std::uint64_t bufferLimit)
     : TTopicMetricsSource(std::move(exporter), std::move(registry), std::move(labels),
         NObs::MetricName::kTopicWriterSessionErrors, NObs::MetricDescription::kTopicWriterSessionErrors)
+    , Buffer(*this, bufferLimit)
+    , BufferWait(*this, NObs::MetricName::kTopicWriterBufferWaitDuration,
+        NObs::MetricDescription::kTopicWriterBufferWaitDuration)
 {
 }
 
@@ -53,6 +63,52 @@ void TWriterMetrics::TCounts::Release() noexcept {
     ReleaseCounter(Messages);
     ReleaseCounter(Bytes);
     ReleaseCounter(Written);
+}
+
+bool TWriterMetrics::TBuffer::Export(size_t& budget, bool final) {
+    // A closed writer, and every writer at the final visit, takes its contribution back from both series.
+    const bool open = !final && !Closed.load();
+    const bool done = ExportUsed(open ? static_cast<double>(Used.load()) : 0, budget, final);
+    return ExportGauge(LimitGauge, open, BaseLabels(), NObs::MetricName::kTopicWriterBufferLimitBytes,
+        NObs::MetricDescription::kTopicWriterBufferLimitBytes, NObs::MetricUnit::kBytes, budget,
+        [limit = Limit] { return std::optional<double>(limit); }) && done;
+}
+
+bool TWriterMetrics::TBuffer::ExportUsed(double value, size_t& budget, bool final) {
+    if (value == UsedPublished || UsedRefused) {
+        return true;
+    }
+    if (!UsedGauge) {
+        if (!budget) {
+            return false;
+        }
+        --budget;
+        try {
+            UsedGauge = Registry().Gauge(std::string(NObs::MetricName::kTopicWriterBufferUsedBytes), BaseLabels(),
+                std::string(NObs::MetricDescription::kTopicWriterBufferUsedBytes), std::string(NObs::MetricUnit::kBytes));
+        } catch (...) {
+            if (!final) {
+                MarkDirty(); // transient: the next cycle registers again
+            }
+            return final; // nothing was published, so the final visit has nothing to take back
+        }
+        UsedRefused = !UsedGauge;
+        if (UsedRefused) {
+            return true;
+        }
+    }
+    if (!budget) {
+        return false;
+    }
+    --budget;
+    // Published first: a registry that throws may have applied the delta, so it is not sent again.
+    UsedGauge->Add(value - std::exchange(UsedPublished, value));
+    return true;
+}
+
+void TWriterMetrics::TBuffer::Release() noexcept {
+    UsedGauge.reset();
+    LimitGauge.reset();
 }
 
 } // namespace NYdb::NTopic

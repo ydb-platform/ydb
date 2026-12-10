@@ -4,6 +4,8 @@
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/write_session.h>
 
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -18,19 +20,56 @@ namespace NTopic {
 // driver's export thread publishes them.
 class TWriterMetrics final : public TTopicMetricsSource {
 public:
+    using TClock = std::chrono::steady_clock;
+
     // Returns nullptr unless the writer has a name and the driver has a metric registry, and when the
-    // driver is stopping.
+    // driver is stopping. `bufferLimit` is the budget the writer admits messages against.
     static std::shared_ptr<TWriterMetrics> Create(
         const std::shared_ptr<TGRpcConnectionsImpl>& connections,
-        const TWriteSessionSettings& settings);
+        const TWriteSessionSettings& settings,
+        std::uint64_t bufferLimit);
 
     void OnAccepted(const TWriteMessage& message) noexcept {
         Counts.Messages.Add(1);
         Counts.Bytes.Add(message.Compressed() ? message.OriginalSize : message.Data.size());
+        if (BufferWaited.load() != TClock::duration{}) { // a direct writer's completed wait belongs to the write it admits
+            BufferWait.Record(std::chrono::duration<double>(BufferWaited.exchange({})).count());
+        }
     }
 
     void OnWritten(std::uint64_t count) noexcept {
         Counts.Written.Add(count);
+    }
+
+    // Any thread, any lock: the writer's buffer budget changed by `delta` bytes.
+    void AddBufferUsed(std::int64_t delta) noexcept {
+        Buffer.Used.fetch_add(delta);
+        Buffer.MarkDirty();
+    }
+
+    // Any thread, any lock; idempotent: the writer is closed, so it leaves both buffer gauges.
+    void OnBufferClosed() noexcept {
+        Buffer.Closed.store(true);
+        Buffer.MarkDirty();
+    }
+
+    // Direct writer, under the session lock: a continuation token is withheld because the budget is exceeded.
+    void OnBufferFull() noexcept {
+        if (BufferWaitStart.load() == TClock::time_point{}) {
+            BufferWaitStart.store(TClock::now());
+        }
+    }
+
+    // Direct writer, under the session lock: a continuation token is issued.
+    void OnBufferSpace() noexcept {
+        if (const auto start = BufferWaitStart.exchange({}); start != TClock::time_point{}) {
+            BufferWaited.store(TClock::now() - start);
+        }
+    }
+
+    // Producer: an admitted write slept `waited` for budget.
+    void OnBufferWaited(TDuration waited) noexcept {
+        BufferWait.Record(waited.SecondsFloat());
     }
 
 private:
@@ -51,10 +90,43 @@ private:
         void Release() noexcept override;
     };
 
+    // buffer.used.bytes is this writer's contribution to a series that writers with equal labels sum;
+    // buffer.limit.bytes is an observable gauge of the writer's constant limit.
+    class TBuffer final : public TNode {
+    public:
+        TBuffer(TWriterMetrics& owner, std::uint64_t limit) noexcept
+            : TNode(owner)
+            , Limit(static_cast<double>(limit))
+        {
+            Enlist();
+        }
+
+        std::atomic<std::int64_t> Used = 0;
+        std::atomic<bool> Closed = false;
+
+    private:
+        bool Export(size_t& budget, bool final) override;
+        void Release() noexcept override;
+        bool ExportUsed(double value, size_t& budget, bool final);
+
+        const double Limit;
+
+        // Export thread only.
+        std::shared_ptr<NMetrics::IGauge> UsedGauge;
+        double UsedPublished = 0; // what this writer added to the used series
+        bool UsedRefused = false; // Gauge() returned null, so it is never asked again
+        std::shared_ptr<NMetrics::IObservableGauge> LimitGauge;
+    };
+
     TWriterMetrics(std::shared_ptr<NObservability::TMetricExporter> exporter,
-        std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels);
+        std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels, std::uint64_t bufferLimit);
 
     TCounts Counts{*this};
+    TBuffer Buffer;
+    TDurationHistogram BufferWait;
+
+    std::atomic<TClock::time_point> BufferWaitStart{}; // direct writer: the first withheld token of the current wait
+    std::atomic<TClock::duration> BufferWaited{}; // direct writer: a completed wait not admitted yet
 };
 
 } // namespace NTopic

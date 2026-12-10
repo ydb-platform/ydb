@@ -40,7 +40,7 @@ std::shared_ptr<IWriteSession> TTopicClient::TImpl::CreateWriteSession(
     }
     auto session = std::make_shared<TWriteSession>(
             maybeSettings.value_or(settings), shared_from_this(), Connections_, DbDriverState_, closeOnInactivePartition,
-            TWriterMetrics::Create(Connections_, settings)
+            TWriterMetrics::Create(Connections_, settings, settings.MaxMemoryUsage_)
     );
     session->Start(TDuration::Zero());
     return std::move(session);
@@ -59,7 +59,7 @@ std::shared_ptr<ISimpleBlockingWriteSession> TTopicClient::TImpl::CreateSimpleWr
     }
 
     auto session = std::make_shared<TSimpleBlockingWriteSession>(
-            alteredSettings, shared_from_this(), Connections_, DbDriverState_, TWriterMetrics::Create(Connections_, settings)
+            alteredSettings, shared_from_this(), Connections_, DbDriverState_, TWriterMetrics::Create(Connections_, settings, settings.MaxMemoryUsage_)
     );
     return std::move(session);
 }
@@ -93,7 +93,7 @@ std::shared_ptr<IProducer> TTopicClient::TImpl::CreateProducer(const TProducerSe
     }
 
     return std::make_shared<TProducer>(
-        alteredSettings, shared_from_this(), Connections_, DbDriverState_, TWriterMetrics::Create(Connections_, settings)
+        alteredSettings, shared_from_this(), Connections_, DbDriverState_, TWriterMetrics::Create(Connections_, settings, settings.MaxMemoryUsage_ / 2)
     );
 }
 

@@ -135,24 +135,13 @@ public:
     std::shared_ptr<AttributesHashMap> delta_metrics = nullptr;
     {
       std::lock_guard<std::mutex> guard(hashmap_lock_);
-      if (temporal_metric_storage_.IsObservableLastValue())
+      if (!is_monotonic_sum_)
       {
-        // Observe and Collect are one serialized lane per collector. Move the
-        // current round without retaining a per-attributes observation history.
-        delta_metrics = std::move(round_hash_map_);
-        round_hash_map_ =
-            std::make_unique<AttributesHashMap>(aggregation_config_->cardinality_limit_);
+        BuildDeltaFromRound();
       }
-      else
-      {
-        if (!is_monotonic_sum_)
-        {
-          BuildDeltaFromRound();
-        }
-        delta_metrics = std::move(delta_hash_map_);
-        delta_hash_map_ =
-            std::make_unique<AttributesHashMap>(aggregation_config_->cardinality_limit_);
-      }
+      delta_metrics = std::move(delta_hash_map_);
+      delta_hash_map_ =
+          std::make_unique<AttributesHashMap>(aggregation_config_->cardinality_limit_);
     }
 
     auto status =

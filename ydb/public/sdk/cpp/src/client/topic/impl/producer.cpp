@@ -1809,6 +1809,7 @@ TCloseResult TProducer::Close(TDuration closeTimeout) {
     ShutdownFuture.Wait(CloseDeadline);
     RunUserEventLoop();
     Done.store(true);
+    if (WriterMetrics) { WriterMetrics->OnBufferClosed(); }
     WakeMainWorkerThread();
 
     {
@@ -1832,6 +1833,7 @@ TCloseResult TProducer::Close(TDuration closeTimeout) {
 void TProducer::NonBlockingClose() {
     Closed.store(true);
     Done.store(true);
+    if (WriterMetrics) { WriterMetrics->OnBufferClosed(); }
     WakeMainWorkerThread();
 }
 
@@ -2074,6 +2076,7 @@ void TProducer::ReserveMemory(std::uint64_t size) {
 void TProducer::ReleaseReservedMemory(std::uint64_t size) {
     const auto previous = ReservedMemory.fetch_sub(size, std::memory_order_acq_rel);
     Y_ABORT_UNLESS(size <= previous, "ReservedMemory is less than the released message size");
+    if (WriterMetrics) { WriterMetrics->AddBufferUsed(-static_cast<std::int64_t>(size)); }
 }
 
 std::optional<TWriteResult> TProducer::ReserveMemoryForWrite(std::uint64_t size, bool checkMemory) {
@@ -2086,6 +2089,7 @@ std::optional<TWriteResult> TProducer::ReserveMemoryForWrite(std::uint64_t size,
     } else {
         ReserveMemory(size);
     }
+    if (WriterMetrics) { WriterMetrics->AddBufferUsed(static_cast<std::int64_t>(size)); }
 
     return std::nullopt;
 }
@@ -2394,6 +2398,7 @@ TWriteResult TProducer::Write(TWriteMessage&& message) {
     auto sleepTimeMs = DEFAULT_START_BLOCK_TIMEOUT;
     for (;;) {
         auto result = WriteInternal(message, true);
+        if (WriterMetrics && result.IsQueued() && remainingTimeout != Settings.MaxBlockTimeout_) { WriterMetrics->OnBufferWaited(Settings.MaxBlockTimeout_ - remainingTimeout); }
         if (!result.IsTimeout() || remainingTimeout == TDuration::Zero()) {
             return result;
         }

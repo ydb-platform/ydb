@@ -485,6 +485,10 @@ private:
             if (it->second.IsGenerated()) {
                 return TYdbConclusionStatus::Fail("Generated expression references another generated column");
             }
+            if (it->second.DefaultKind == ETableColumnDefaultKind::FromSequence) {
+                return TYdbConclusionStatus::Fail(TStringBuilder()
+                    << "STORED generated column '" << column.GetColumnName() << "' cannot depend on Serial column '" << dependency << "'");
+            }
         }
 
         if (column.GetGeneratedProgram().empty()) {

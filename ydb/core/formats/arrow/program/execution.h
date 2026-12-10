@@ -316,6 +316,10 @@ private:
         return TConclusionStatus::Success();
     }
 
+    virtual TConclusion<TExecutionResult> DoStartDeduplication(const TProcessorContext& /*context*/, const ui32 /*outputId*/) {
+        return TConclusionStatus::Fail("deduplication is not supported by this data source");
+    }
+
     virtual TConclusion<TExecutionResult> DoStartReserveMemory(const NArrow::NSSA::TProcessorContext& /*context*/,
         const THashMap<ui32, IDataSource::TDataAddress>& /*columns*/, const THashMap<ui32, IDataSource::TFetchIndexContext>& /*indexes*/,
         const THashMap<ui32, IDataSource::TFetchHeaderContext>& /*headers*/,
@@ -325,6 +329,10 @@ private:
 
 public:
     virtual ~IDataSource() = default;
+
+    TConclusion<TExecutionResult> StartDeduplication(const TProcessorContext& context, const ui32 outputId) {
+        return DoStartDeduplication(context, outputId);
+    }
 
     TConclusion<TExecutionResult> StartReserveMemory(const NArrow::NSSA::TProcessorContext& context,
         const THashMap<ui32, IDataSource::TDataAddress>& columns, const THashMap<ui32, IDataSource::TFetchIndexContext>& indexes,

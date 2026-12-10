@@ -92,6 +92,13 @@ public:
              TEvColumnShard::TEvProposeTransactionResult::EventType});
     }
 
+    // ColumnShard can report completion before this schemeshard has applied the plan step.
+    bool HandleReply(TEvColumnShard::TEvNotifyTxCompletionResult::TPtr& ev, TOperationContext& context) override {
+        YDB_LOG_INFO_CTX(context.Ctx, "TEvNotifyTxCompletionResult triggered early");
+        NTableState::CollectSchemaChanged(OperationId, ev, context);
+        return false;
+    }
+
     bool HandleReply(TEvPrivate::TEvOperationPlan::TPtr& ev, TOperationContext& context) override {
         TStepId step = TStepId(ev->Get()->StepId);
 
@@ -363,8 +370,10 @@ public:
                 }
             }
             const auto& alter = Transaction.GetAlterColumnTable();
+            const auto& genericAlter = Transaction.GetAlterTable();
             const bool statisticsChange = Transaction.HasAlterColumnTable()
-                && (alter.UpsertMultiColumnStatisticsSize() || alter.DropMultiColumnStatisticsSize());
+                ? (alter.UpsertMultiColumnStatisticsSize() || alter.DropMultiColumnStatisticsSize())
+                : (genericAlter.MultiColumnStatisticsSize() || genericAlter.DropMultiColumnStatisticsSize());
             if (statisticsChange) {
                 // Statistics-only updates must be published before notifying completion.
                 context.OnComplete.PublishToSchemeBoard(OperationId, path->PathId);

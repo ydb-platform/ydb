@@ -9,6 +9,7 @@
 #include <unordered_set>
 #include <util/system/getpid.h>
 #include <ydb/core/sys_view/service/query_history.h>
+#include <ydb/core/sys_view/scan_factory/scan_factory.h>
 #include <ydb/public/sdk/cpp/src/client/impl/internal/grpc_connections/grpc_connections.h>
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/common/simple/services.h>
@@ -1907,6 +1908,43 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
             ydb->WaitFor(TDuration::Seconds(5), "local compile cache with view disabled", checkCache);
             runtime.GetAppData(nodeIndex).FeatureFlags.SetEnableCompileCacheView(true);
             ydb->WaitFor(TDuration::Seconds(65), "compile cache database type", checkCache);
+        }
+
+        // A shared-resource database passes the scanner's local serverless check.
+        // Its compile service must still reject an empty range list.
+        {
+            const auto tenant = ydb->GetSharedTenantInfo();
+            const auto& database = ydb->GetSettings().GetSharedTenantName();
+            auto& appData = runtime.GetAppData(tenant.NodeIdx);
+            auto owner = runtime.AllocateEdgeActor(tenant.NodeIdx);
+            const TString path = database + "/.sys/compile_cache_queries";
+            using TNavigate = NSchemeCache::TSchemeCacheNavigate;
+            auto request = MakeHolder<TNavigate>();
+            request->DatabaseName = database;
+            auto& lookup = request->ResultSet.emplace_back();
+            lookup.Path = SplitPath(path);
+            lookup.Operation = TNavigate::OpTable;
+            runtime.Send(new IEventHandle(MakeSchemeCacheID(), owner,
+                new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release())), tenant.NodeIdx);
+            auto metadata = runtime.GrabEdgeEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(owner, TDuration::Seconds(10));
+            UNIT_ASSERT(metadata);
+            const auto& entry = metadata->Get()->Request->ResultSet.at(0);
+            UNIT_ASSERT_VALUES_EQUAL(entry.Status, TNavigate::EStatus::Ok);
+            TMaybe<NKikimrSysView::TSysViewDescription> view;
+            if (entry.SysViewInfo) {
+                auto& description = view.ConstructInPlace();
+                description.SetType(entry.SysViewInfo->Description.GetType());
+                *description.MutableSourceObject() = entry.SysViewInfo->Description.GetSourceObject();
+            }
+            auto scan = appData.SystemViewScanFactory->Create(owner, 0, database, view, entry.TableId,
+                path, TVector<TSerializedTableRange>{}, {}, nullptr, false);
+            UNIT_ASSERT(scan);
+            auto scanner = runtime.Register(scan.Release(), tenant.NodeIdx);
+            runtime.Send(new IEventHandle(scanner, owner, new TEvKqpCompute::TEvScanDataAck(1024)), tenant.NodeIdx);
+            auto error = runtime.GrabEdgeEvent<TEvKqpCompute::TEvScanError>(owner, TDuration::Seconds(10));
+            UNIT_ASSERT(error);
+            UNIT_ASSERT_VALUES_EQUAL(error->Get()->Record.GetStatus(), Ydb::StatusIds::UNSUPPORTED);
+            UNIT_ASSERT_STRING_CONTAINS(error->Get()->Record.ShortDebugString(), "shared resource databases");
         }
 
         auto checkWarmup = [&](const TString& database, ui32 nodeIndex, EStatus expected, TStringBuf reason) {

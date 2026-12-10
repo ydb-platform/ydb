@@ -140,7 +140,7 @@ private:
 struct TBridgeWorkerSetup {
     THolder<TScopedAlloc> Alloc;
     THolder<TTypeEnvironment> Env;
-    THolder<TMemoryUsageInfo> MemInfo;
+    THolder<TMemoryUsageHolder> MemInfo;
     THolder<THolderFactory> HolderFactory;
     THolder<TDefaultValueBuilder> ValueBuilder;
     THolder<const NUdf::TSourcePosition*> CalleePosition;

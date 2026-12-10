@@ -157,6 +157,7 @@ public:
         return nullptr;
     }
 
+    // Audit records must not attribute anonymous requests to the authorization fallback SID.
     TString GetAuditUserSID() const {
         const auto token = GetParsedToken();
         return token ? token->GetUserSID() : TString();

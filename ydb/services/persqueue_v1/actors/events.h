@@ -5,6 +5,7 @@
 #include <ydb/core/base/events.h>
 #include <ydb/core/grpc_services/rpc_calls_topic.h>
 #include <ydb/core/protos/pqconfig.pb.h>
+#include <ydb/core/persqueue/public/cluster_tracker/cluster_tracker.h>
 #include <ydb/core/persqueue/public/key.h>
 #include <ydb/core/persqueue/public/counters/percentile_counter.h>
 #include <ydb/core/tx/scheme_board/events.h>
@@ -15,6 +16,7 @@
 #include <ydb/services/lib/actors/type_definitions.h>
 
 #include <util/generic/guid.h>
+#include <util/generic/hash.h>
 #include <util/generic/maybe.h>
 
 namespace NKikimr::NGRpcProxy::V1 {
@@ -81,6 +83,8 @@ struct TEvPQProxy {
         EvAlterTopicResponse,
         EvParentCommitedToFinish,
         EvUpdateReadMetrics,
+        EvReadWindowExhausted,
+        EvDieIfAccountDisabled,
         EvEnd,
     };
 
@@ -445,11 +449,26 @@ struct TEvPQProxy {
 
 
     struct TEvDieCommand : public NActors::TEventLocal<TEvDieCommand, EvDieCommand> {
-        TEvDieCommand(const TString& reason, const PersQueue::ErrorCode::ErrorCode errorCode)
+        TEvDieCommand(const TString& reason, const PersQueue::ErrorCode::ErrorCode errorCode,
+                NPQ::NClusterTracker::TClustersList::TConstPtr clustersList = {})
             : Reason(reason)
+            , ErrorCode(errorCode)
+            , ClustersList(std::move(clustersList))
+        { }
+
+        TString Reason;
+        PersQueue::ErrorCode::ErrorCode ErrorCode;
+        NPQ::NClusterTracker::TClustersList::TConstPtr ClustersList;
+    };
+
+    struct TEvDieIfAccountDisabled : public NActors::TEventLocal<TEvDieIfAccountDisabled, EvDieIfAccountDisabled> {
+        TEvDieIfAccountDisabled(const TString& account, const TString& reason, const PersQueue::ErrorCode::ErrorCode errorCode)
+            : Account(account)
+            , Reason(reason)
             , ErrorCode(errorCode)
         { }
 
+        TString Account;
         TString Reason;
         PersQueue::ErrorCode::ErrorCode ErrorCode;
     };
@@ -622,9 +641,10 @@ struct TEvPQProxy {
     };
 
     struct TEvReadingFinished : public TEventLocal<TEvReadingFinished, EvReadingFinished> {
-        TEvReadingFinished(const TString& topic, ui32 partitionId, bool first, std::vector<ui32>&& adjacentPartitionIds, std::vector<ui32> childPartitionIds, ui64 endOffset)
+        TEvReadingFinished(const TString& topic, ui32 partitionId, ui64 assignId, bool first, std::vector<ui32>&& adjacentPartitionIds, std::vector<ui32> childPartitionIds, ui64 endOffset)
             : Topic(topic)
             , PartitionId(partitionId)
+            , AssignId(assignId)
             , FirstMessage(first)
             , AdjacentPartitionIds(std::move(adjacentPartitionIds))
             , ChildPartitionIds(std::move(childPartitionIds))
@@ -633,12 +653,30 @@ struct TEvPQProxy {
 
         TString Topic;
         ui32 PartitionId;
+        ui64 AssignId;
         bool FirstMessage;
 
         std::vector<ui32> AdjacentPartitionIds;
         std::vector<ui32> ChildPartitionIds;
 
         ui64 EndOffset;
+    };
+
+    // Reading stopped because the client's max_offset was reached. Unlike
+    // TEvReadingFinished this does NOT mean the partition is closed by
+    // auto-partitioning: the partition is still alive and writable. The read
+    // balancer must not be notified; the partition stays locked to the session
+    // until the session is closed.
+    struct TEvReadWindowExhausted : public TEventLocal<TEvReadWindowExhausted, EvReadWindowExhausted> {
+        TEvReadWindowExhausted(const TString& topic, ui32 partitionId, ui64 assignId)
+            : Topic(topic)
+            , PartitionId(partitionId)
+            , AssignId(assignId)
+        {}
+
+        TString Topic;
+        ui32 PartitionId;
+        ui64 AssignId;
     };
 };
 

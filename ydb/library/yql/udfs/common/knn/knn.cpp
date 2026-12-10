@@ -1,6 +1,10 @@
 #include "knn-distance.h"
 #include "knn-serializer.h"
 
+#ifndef BUILD_UDF
+#include "remote_embedder.h"
+#endif
+
 #include <yql/essentials/public/udf/udf_helpers.h>
 #include <yql/essentials/public/udf/udf_type_printer.h>
 
@@ -458,7 +462,44 @@ public:
     }
 };
 
+SIMPLE_STRICT_UDF(TVectorFormatError, TOptional<TUtf8>(char*, ui8, ui32)) {
+    const auto data = TStringBuf(args[0].AsStringRef());
+    const auto format = static_cast<EFormat>(args[1].Get<ui8>());
+    const auto dimensions = args[2].Get<ui32>();
+    size_t elementSize;
+    switch (format) {
+        case EFormat::FloatVector:
+            elementSize = sizeof(float);
+            break;
+        case EFormat::Float16Vector:
+        case EFormat::BFloat16Vector:
+            elementSize = sizeof(TFloat16);
+            break;
+        case EFormat::Uint8Vector:
+        case EFormat::Int8Vector:
+        case EFormat::Float8E4M3Vector:
+        case EFormat::Float8E5M2Vector:
+        case EFormat::BitVector:
+        case EFormat::Uint4Vector:
+        case EFormat::Int4Vector:
+            elementSize = 1;
+            break;
+        default:
+            return valueBuilder->NewString("Unknown vector format");
+    }
+    if (NKnnVectorSerialization::IsExpectedFormat(data, format, dimensions, elementSize)) {
+        return {};
+    }
+    return valueBuilder->NewString(NKnnVectorSerialization::FormatError(data, format, dimensions, elementSize));
+}
+
 // TODO IR for Distance functions?
+
+#ifdef BUILD_UDF
+#define KNN_STATIC_UDFS
+#else
+#define KNN_STATIC_UDFS NKnn::TRemoteEmbedder,
+#endif
 
 SIMPLE_MODULE(TKnnModule,
               TToBinaryStringFloat,
@@ -472,10 +513,14 @@ SIMPLE_MODULE(TKnnModule,
               TToBinaryStringUint8,
               TToBinaryStringBit,
               TFloatFromBinaryString,
+              TVectorFormatError,
               TInnerProductSimilarity,
               TCosineSimilarity,
               TCosineDistance,
               TManhattanDistance,
+              KNN_STATIC_UDFS
               TEuclideanDistance)
+
+#undef KNN_STATIC_UDFS
 
 REGISTER_MODULES(TKnnModule)

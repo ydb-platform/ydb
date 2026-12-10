@@ -95,7 +95,7 @@ protected:
             TFullTabletId tabletId = *NextKick;
             TTabletInfo* tablet = Hive->FindTablet(tabletId);
             if (tablet != nullptr && tablet->IsAlive() && IsTargetTablet(*tablet)) {
-                THive::TBestNodeResult result = Hive->FindBestNode(*tablet);
+                THive::TBestNodeResult result = Hive->FindBestNode(*tablet, {.OverloadPolicy = Settings.OverloadPolicy});
                 if (std::holds_alternative<TNodeInfo*>(result)) {
                     TNodeInfo* node = std::get<TNodeInfo*>(result);
                     tablet->ActorsToNotifyOnRestart.emplace_back(SelfId()); // volatile settings, will not persist upon restart
@@ -326,7 +326,11 @@ void THive::StartPileDrain(TBridgePileInfo& pile) {
     })) {
         return;
     }
-    pile.DrainActor = StartHiveDrain(pile.Id, TDrainSettings{.DownPolicy = NKikimrHive::DRAIN_POLICY_NO_DOWN, .Forward = false});
+    pile.DrainActor = StartHiveDrain(pile.Id, {
+        .DownPolicy = NKikimrHive::DRAIN_POLICY_NO_DOWN,
+        .Forward = false,
+        .OverloadPolicy = ENodeOverloadPolicy::AllowAsFallback,
+    });
 }
 
 bool THive::HasTabletsToDrain(TBridgePileId pileId) const {
@@ -351,11 +355,21 @@ bool THive::HasTabletsToDrain(TBridgePileId pileId) const {
 }
 
 void THive::ProcessPileDrains() {
+    if (LoadSideEffects) {
+        LoadSideEffects->Callback([this] { ProcessPileDrains(); });
+        return;
+    }
     if (ProcessPileDrainsScheduled || !BridgeInfo) {
         return;
     }
     ProcessPileDrainsScheduled = true;
     Send(SelfId(), new TEvPrivate::TEvProcessPileDrains());
+}
+
+void THive::HandleInit(TEvPrivate::TEvProcessPileDrains::TPtr&) {
+    // requested while loading (e.g. by a config notification); the load ends with UpdatePiles, which processes
+    // the pile drains once Hive works, so it is only needed to allow scheduling again
+    ProcessPileDrainsScheduled = false;
 }
 
 void THive::Handle(TEvPrivate::TEvProcessPileDrains::TPtr&) {
@@ -384,8 +398,7 @@ void THive::Handle(TEvHive::TEvRequestDrainInfo::TPtr& ev) {
     auto* node = FindNode(nodeId);
     auto tenantHive = GetPipeToTenantHive(node);
     if (tenantHive) {
-        auto sender = ev->Sender;
-        NTabletPipe::SendData(sender, *tenantHive, std::move(ev)->Get());
+        NTabletPipe::SendData(ev->Sender, *tenantHive, ev->Release().Release(), ev->Cookie);
         return;
     }
     auto response = std::make_unique<TEvHive::TEvResponseDrainInfo>();

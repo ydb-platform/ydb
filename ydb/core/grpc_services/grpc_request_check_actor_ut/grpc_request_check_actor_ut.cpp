@@ -46,7 +46,7 @@ struct TTestSetup {
     static const THashSet<TString> ClusterPermissions;
 
     TTestSetup(const TString& userSid, const TString& dbPath, const std::vector<std::pair<TString, TString>>& userAttributes,
-        bool useRealThreads = true, std::shared_ptr<std::vector<std::string>> auditLines = {})
+        bool useRealThreads = false, std::shared_ptr<std::vector<std::string>> auditLines = {})
         : KikimrPort(PortManager.GetPort(2134))
         , AccessServiceEndpoint("localhost:" + ToString(PortManager.GetPort(4284)))
         , Server(std::make_unique<TServer>(GetSettings(useRealThreads, std::move(auditLines))))

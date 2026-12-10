@@ -18,8 +18,11 @@ SRCS(
     board_replica.cpp
     boot_type.cpp
     boot_type.h
+    bootstrapper_tablet_type.cpp
+    bootstrapper_tablet_type.h
     bridge.cpp
     bridge.h
+    bridge_failover_on_startup.h
     channel_profiles.h
     counters.cpp
     counters.h
@@ -65,6 +68,7 @@ SRCS(
     row_version.h
     runtime_feature_flags.h
     services_assert.cpp
+    scan_admission.h
     shared_quota.h
     statestorage.cpp
     statestorage.h

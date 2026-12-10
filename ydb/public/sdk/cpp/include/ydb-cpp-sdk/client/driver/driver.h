@@ -151,6 +151,10 @@ public:
     //! default: 6 minutes
     TDriverConfig& SetSocketIdleTimeout(TDuration timeout);
 
+    //! Cancel discovery-routed RPCs and streams this long after the SDK applies an address removal. Zero requests immediate cancellation.
+    //! TDuration::Max() disables cancellation (default). RetryOperation treats CLIENT_CANCELLED as terminal.
+    TDriverConfig& SetGrpcChannelCloseTimeout(TDuration timeout);
+
     //! Set maximum incoming message size.
     //! Note: this option overrides MaxMessageSize for incoming messages.
     //! default: 0

@@ -104,6 +104,7 @@ class TSystemViewsCollector : public TActorBootstrapped<TSystemViewsCollector> {
     std::vector<NKikimrSysView::TStorageStatsEntry> StorageStats;
     TActorId StorageStatsCalculatorId;
     bool InitialCalculation = true;
+    bool StorageStatsCalculationPending = false;
     static constexpr TDuration StorageStatsUpdatePeriod = TDuration::Minutes(10);
 
 public:
@@ -130,7 +131,7 @@ public:
         hFunc(TEvSysView::TEvGetGroupsRequest, Handle);
         hFunc(TEvSysView::TEvGetStoragePoolsRequest, Handle);
         hFunc(TEvSysView::TEvGetStorageStatsRequest, Handle);
-        cFunc(NSysView::TEvSysView::EvCalculateStorageStatsRequest, RunStorageStatsCalculator);
+        hFunc(TEvCalculateStorageStatsRequest, Handle);
         hFunc(TEvCalculateStorageStatsResponse, Handle);
         cFunc(TEvents::TSystem::Poison, PassAway);
     )
@@ -138,22 +139,27 @@ public:
     void Handle(TEvControllerUpdateSystemViews::TPtr& ev) {
         auto *msg = ev->Get();
         auto& newState = msg->State;
-        Merge(State.PDisks, newState.PDisks, msg->DeletedPDisks, PDiskIndex);
+
+        // Recalculate promptly when a PDisk, a group or a storage pool is added or removed, so that a cluster
+        // that is being set up or extended does not show stale stats until the periodic recalculation.
+        // Changes within existing entities, such as metrics or statuses, wait for the periodic recalculation.
+        // So do VSlot changes on their own: the slots of a new group arrive together with the group, and a slot
+        // that moves between PDisks affects the stats too little to recalculate for.
+        bool entitiesChanged = Merge(State.PDisks, newState.PDisks, msg->DeletedPDisks, PDiskIndex);
         Merge(State.VSlots, newState.VSlots, msg->DeletedVSlots, VSlotIndex);
-        Merge(State.Groups, newState.Groups, msg->DeletedGroups, GroupIndex);
-        Merge(State.StoragePools, newState.StoragePools, msg->DeletedStoragePools, StoragePoolIndex);
+        entitiesChanged |= Merge(State.Groups, newState.Groups, msg->DeletedGroups, GroupIndex);
+        entitiesChanged |= Merge(State.StoragePools, newState.StoragePools, msg->DeletedStoragePools, StoragePoolIndex);
         HostRecords = std::move(msg->HostRecords);
         GroupReserveMin = msg->GroupReserveMin;
         GroupReservePart = msg->GroupReservePart;
 
-        if (InitialCalculation) {
-            if (State && HostRecords) {
-                // First time we receive complete BSC state, we need to run storage stats calculator.
-                // We do it here to avoid running it before we have all the data.
-                // Consecutive runs will be scheduled by TEvCalculateStorageStatsRequest event.
+        if (HostRecords && (InitialCalculation || entitiesChanged)) {
+            // Empty collections are valid, so the first calculation does not wait for them to be filled.
+            if (InitialCalculation) {
                 InitialCalculation = false;
-                RunStorageStatsCalculator();
+                Schedule(StorageStatsUpdatePeriod, new TEvCalculateStorageStatsRequest());
             }
+            RunStorageStatsCalculator();
         }
     }
 
@@ -165,8 +171,12 @@ public:
         TActorBootstrapped::PassAway();
     }
 
+    // Returns true if the number of entities has changed. Sizes are compared instead of tracking keys because
+    // static entities are reported as deleted and added in the same update. An update that adds and removes
+    // the same number of entities is not detected and is left to the periodic recalculation.
     template<typename TDest, typename TSrc, typename TDeleted, typename TIndex>
-    void Merge(TDest& dest, TSrc& src, const TDeleted& deleted, TIndex& index) {
+    bool Merge(TDest& dest, TSrc& src, const TDeleted& deleted, TIndex& index) {
+        const size_t sizeBefore = dest.size();
         for (const auto& key : deleted) {
             dest.erase(key);
             index.erase(key);
@@ -183,11 +193,11 @@ public:
         }
         Y_DEBUG_ABORT_UNLESS(index.size() == dest.size());
 #endif
+        return dest.size() != sizeBefore;
     }
 
     template <typename TResponse, typename TRequest, typename TIndex>
-    void Reply(TRequest& request, TIndex& index) {
-        const auto& record = request->Get()->Record;
+    THolder<TResponse> BuildResponse(const TRequest& record, const TIndex& index) {
         auto response = MakeHolder<TResponse>();
 
         auto begin = index.begin();
@@ -209,29 +219,50 @@ public:
             }
         }
 
-        for (; begin != end; ++begin) {
+        for (; begin != index.end(); ++begin) {
+            if (end != index.end() && !(begin->first < end->first)) {
+                break;
+            }
             auto* entry = response->Record.AddEntries();
             FillKey(entry->MutableKey(), begin->first);
             entry->MutableInfo()->CopyFrom(*begin->second);
         }
 
-        Send(request->Sender, response.Release());
+        return response;
     }
 
     void Handle(TEvSysView::TEvGetPDisksRequest::TPtr& ev) {
-        Reply<TEvSysView::TEvGetPDisksResponse>(ev, PDiskIndex);
+        Send(ev->Sender, BuildResponse<TEvSysView::TEvGetPDisksResponse>(ev->Get()->Record, PDiskIndex).Release());
     }
 
     void Handle(TEvSysView::TEvGetVSlotsRequest::TPtr& ev) {
-        Reply<TEvSysView::TEvGetVSlotsResponse>(ev, VSlotIndex);
+        const auto& request = ev->Get()->Record;
+        auto response = BuildResponse<TEvSysView::TEvGetVSlotsResponse>(request, VSlotIndex);
+        if (request.GetIncludeDDiskPoolNames()) {
+            for (auto& entry : *response->Record.MutableEntries()) {
+                auto* slot = entry.MutableInfo();
+                if (!slot->GetDDisk()) {
+                    continue;
+                }
+                const auto group = GroupIndex.find(TGroupId::FromValue(slot->GetGroupId()));
+                if (group == GroupIndex.end()) {
+                    continue;
+                }
+                const TBoxStoragePoolId poolId(group->second->GetBoxId(), group->second->GetStoragePoolId());
+                if (const auto pool = StoragePoolIndex.find(poolId); pool != StoragePoolIndex.end() && pool->second->HasName()) {
+                    slot->SetStoragePoolName(pool->second->GetName());
+                }
+            }
+        }
+        Send(ev->Sender, response.Release());
     }
 
     void Handle(TEvSysView::TEvGetGroupsRequest::TPtr& ev) {
-        Reply<TEvSysView::TEvGetGroupsResponse>(ev, GroupIndex);
+        Send(ev->Sender, BuildResponse<TEvSysView::TEvGetGroupsResponse>(ev->Get()->Record, GroupIndex).Release());
     }
 
     void Handle(TEvSysView::TEvGetStoragePoolsRequest::TPtr& ev) {
-        Reply<TEvSysView::TEvGetStoragePoolsResponse>(ev, StoragePoolIndex);
+        Send(ev->Sender, BuildResponse<TEvSysView::TEvGetStoragePoolsResponse>(ev->Get()->Record, StoragePoolIndex).Release());
     }
 
     void Handle(TEvSysView::TEvGetStorageStatsRequest::TPtr& ev) {
@@ -244,8 +275,20 @@ public:
         Send(ev->Sender, response.release());
     }
 
+    void Handle(TEvCalculateStorageStatsRequest::TPtr&) {
+        // A calculation in progress works on a copy of the state taken when it started, which may be stale by now,
+        // so RunStorageStatsCalculator() requests a rerun right after it. The request is a flag: however many
+        // ticks and updates arrive meanwhile, there is at most one calculation running and one pending.
+        RunStorageStatsCalculator();
+        Schedule(StorageStatsUpdatePeriod, new TEvCalculateStorageStatsRequest());
+    }
+
     void RunStorageStatsCalculator() {
+        if (!HostRecords) {
+            return; // The calculator needs host records to place PDisks; the periodic recalculation retries.
+        }
         if (StorageStatsCalculatorId) {
+            StorageStatsCalculationPending = true;
             return;
         }
 
@@ -257,8 +300,6 @@ public:
             GroupReservePart);
 
         StorageStatsCalculatorId = RunInBatchPool(ctx, actor.release());
-
-        Schedule(StorageStatsUpdatePeriod, new TEvCalculateStorageStatsRequest());
     }
 
     void Handle(TEvCalculateStorageStatsResponse::TPtr& ev) {
@@ -266,6 +307,9 @@ public:
         StorageStats = std::move(response.StorageStats);
         UpdateStorageStatsCounters(StorageStats);
         StorageStatsCalculatorId = TActorId();
+        if (std::exchange(StorageStatsCalculationPending, false)) {
+            RunStorageStatsCalculator();
+        }
     }
 
     void UpdateStorageStatsCounters(const std::vector<NKikimrSysView::TStorageStatsEntry>& storageStats) {
@@ -310,11 +354,24 @@ public:
     }
 };
 
+IActor* CreateSystemViewsCollector(::NMonitoring::TDynamicCounterPtr counters) {
+    return new TSystemViewsCollector(std::move(counters));
+}
+
 IActor* TBlobStorageController::CreateSystemViewsCollector() {
-    return new TSystemViewsCollector(GetServiceCounters(AppData()->Counters, "storage_pool_stat"));
+    return NBsController::CreateSystemViewsCollector(GetServiceCounters(AppData()->Counters, "storage_pool_stat"));
 }
 
 void TBlobStorageController::ForwardToSystemViewsCollector(STATEFN_SIG) {
+    if (ev->GetTypeRewrite() == TEvSysView::EvGetStoragePoolsRequest &&
+            ev->Get<TEvSysView::TEvGetStoragePoolsRequest>()->Record.GetNbsDiscoveryOnly()) {
+        auto response = std::make_unique<TEvSysView::TEvGetStoragePoolsResponse>();
+        response->Record.SetHasDDiskPools(std::ranges::any_of(StoragePools, [](const auto& entry) {
+            return entry.second.DDisk;
+        }));
+        Send(ev->Sender, response.release(), 0, ev->Cookie);
+        return;
+    }
     TActivationContext::Forward(ev, SystemViewsCollectorId);
 }
 
@@ -482,6 +539,7 @@ void CopyInfo(NKikimrSysView::TStoragePoolInfo* info, const TBlobStorageControll
     info->SetErasureSpeciesV2(TErasureType::ErasureSpeciesName(poolInfo.ErasureSpecies));
     info->SetVDiskKindV2(NKikimrBlobStorage::TVDiskKind::EVDiskKind_Name(poolInfo.VDiskKind));
     info->SetKind(poolInfo.Kind);
+    info->SetBridgeMode(poolInfo.BridgeMode);
     info->SetNumGroups(poolInfo.NumGroups);
     if (poolInfo.EncryptionMode) {
         info->SetEncryptionMode(*poolInfo.EncryptionMode);
@@ -493,10 +551,24 @@ void CopyInfo(NKikimrSysView::TStoragePoolInfo* info, const TBlobStorageControll
         info->SetPathId(*poolInfo.PathItemId);
     }
 
-    info->SetPDiskFilter(TBlobStorageController::TStoragePoolInfo::TPDiskFilter::ToString(poolInfo.PDiskFilters));
+    // StorageStats groups pools by the effective disk filter, including a dedicated pool's ownership constraint.
+    TSet<TBlobStorageController::TStoragePoolInfo::TPDiskFilter> dedicatedFilters;
+    if (poolInfo.BackupPileName) {
+        for (auto filter : poolInfo.PDiskFilters) {
+            NActorsInterconnect::TNodeLocation location;
+            if (filter.RequiredLocation) {
+                filter.RequiredLocation->Serialize(&location, false);
+            }
+            location.SetBridgePileName(*poolInfo.BackupPileName);
+            filter.SetLocation(TNodeLocation(location).GetSerializedLocation());
+            dedicatedFilters.insert(std::move(filter));
+        }
+    }
+    const auto& filters = poolInfo.BackupPileName ? dedicatedFilters : poolInfo.PDiskFilters;
+    info->SetPDiskFilter(TBlobStorageController::TStoragePoolInfo::TPDiskFilter::ToString(filters));
 
     TStringStream pdiskFilterData;
-    Save(&pdiskFilterData, poolInfo.PDiskFilters);
+    Save(&pdiskFilterData, filters);
     info->SetPDiskFilterData(pdiskFilterData.Str());
     info->SetDefaultGroupSizeInUnits(poolInfo.DefaultGroupSizeInUnits);
 }
@@ -745,10 +817,11 @@ void TBlobStorageController::UpdateSystemViews() {
                 g.SetBridgeSyncFirstErrorTimestamp(state.FirstErrorTimestamp.GetValue());
                 g.SetBridgeSyncErrorCount(state.ErrorCount);
             }
-            if (const auto stage = GetBridgeSyncStage(groupId)) {
-                g.SetBridgeSyncStage(NKikimrBridge::TGroupState::EStage_Name(*stage));
-                if (*stage != NKikimrBridge::TGroupState::SYNCED) {
-                    if (const auto remaining = GetBridgeSyncRemaining(groupId, *stage)) {
+            ui64 currentRound = 0;
+            if (const auto* pile = FindBridgeSyncPile(groupId, &currentRound)) {
+                g.SetBridgeSyncStage(NKikimrBridge::TGroupState::EStage_Name(pile->GetStage()));
+                if (pile->GetStage() != NKikimrBridge::TGroupState::SYNCED && pile->GetBecameUnsyncedGeneration() == currentRound) {
+                    if (const auto remaining = GetBridgeSyncRemaining(*pile)) {
                         g.SetBridgeSyncRemainingBytes(remaining->Bytes);
                         g.SetBridgeSyncRemainingBytesComplete(remaining->Complete);
                     }

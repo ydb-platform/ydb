@@ -4,6 +4,8 @@
 #include <ydb/core/blobstorage/vdisk/hulldb/hull_ds_all_snap.h>
 
 namespace NKikimr {
+    struct TEvCheckFullSyncIdle : TEventLocal<TEvCheckFullSyncIdle, TEvBlobStorage::EvFullSyncIdle> {};
+
     // Actor for legacy protocol
     // New instance of the actor is created to prepare every TEvVSyncFullResult message
     // Reads part of snapshot, starting from given key*
@@ -24,11 +26,7 @@ namespace NKikimr {
             const TKeyBarrier &keyBarrier,
             NKikimrBlobStorage::ESyncFullStage stage);
 
-    // Actor for new protocol
-    // Is created only once per FullSync session
-    // Passes away when all data is sent
-    // Doesn't require key* fields, because it knows snapshot iterator
-    // Passes away on Poison or when all data is sent
+    // The worker keeps the scan position and owns the snapshot until the Hull scan finishes.
     IActor* CreateHullSyncFullActorUnorderedDataProtocol(
         const TIntrusivePtr<TVDiskConfig> &config,
         const TIntrusivePtr<THullCtx> &hullCtx,

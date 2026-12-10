@@ -1,7 +1,9 @@
 #pragma once
 
+#include "global_write_txs.h"
 #include "logging.h"
 #include "nodes_manager.h"
+#include "partition_split_merge_transitions.h"
 #include "private_events.h"
 #include "public_events.h"
 #include "replication.h"
@@ -19,6 +21,7 @@
 #include <ydb/core/tx/replication/service/service.h>
 #include <ydb/core/tx/tx_allocator_client/actor_client.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
+#include <ydb/core/util/backoff.h>
 #include <ydb/library/actors/core/interconnect.h>
 #include <ydb/library/yverify_stream/yverify_stream.h>
 
@@ -36,7 +39,7 @@ THolder<TEvTxUserProxy::TEvProposeTransaction> MakeCommitProposal(
     ui64 writeTxId, const TVector<TString>& tables);
 
 class TController
-    : public TActor<TController>
+    : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TController>>
     , public NTabletFlatExecutor::TTabletExecutedFlat
 {
 public:
@@ -58,13 +61,14 @@ private:
     // TODO(ilnaz): configurable
     static constexpr ui64 MaxOpenTxIds = 5;
     static constexpr ui64 MinAllocatedTxIds = 3;
+    static constexpr TGlobalWriteTxsConfig GlobalWriteTxsConfig{.MaxOpenWriteTxs = MaxOpenTxIds};
+    static constexpr TAllocatedTxIdsConfig AllocatedTxIdsConfig{.MinTxIds = MinAllocatedTxIds};
 
     enum class ESchemaBarrierPhase: ui8 {
         Collecting = 1,
         Altering = 2,
         Applied = 3,
         Error = 4,
-        FlushingTarget = 5,
         Verifying = 6,
     };
 
@@ -78,11 +82,9 @@ private:
         THashSet<TWorkerId> CompletedWorkers;
         THashMap<TWorkerId, ui64> WorkerOffsets;
         ui64 DstAlterTxId = 0;
+        TVector<ui64> WriteTxIdsBeforeSchemaChange;
 
-        // These IDs remain in AssignedTxIds after their target-only commits.
-        // The next ordinary global commit retires them across all targets.
-        TVector<ui64> TargetFlushTxIds;
-        size_t NextTargetFlushTxId = 0;
+        const TVector<ui64>& FreezeWriteTxIdsBeforeSchemaChange(const TAssignedTxIds& assignedTxIds);
 
         bool IsDestinationSchemaReady() const {
             return Phase == ESchemaBarrierPhase::Verifying || Phase == ESchemaBarrierPhase::Applied;
@@ -90,6 +92,15 @@ private:
 
         bool AreAllWorkersCompleted() const {
             return CompletedWorkers.size() == ExpectedWorkers.size();
+        }
+
+        void EraseWorker(const TWorkerId& id) {
+            ExpectedWorkers.erase(id);
+            ReportedWorkers.erase(id);
+            IndexMetadataWorkers.erase(id);
+            AppliedWorkers.erase(id);
+            CompletedWorkers.erase(id);
+            WorkerOffsets.erase(id);
         }
 
         // Applied and Error are terminal phases; earlier phases may still
@@ -124,11 +135,9 @@ private:
 
     // state functions
     STFUNC(StateInit);
-    STFUNC(StateDatabaseResolve);
     STFUNC(StateWork);
 
     void Cleanup(const TActorContext& ctx);
-    void SwitchToDatabaseResolve(const TActorContext& ctx);
     void SwitchToWork(const TActorContext& ctx);
     void Reset();
 
@@ -147,8 +156,6 @@ private:
     void Handle(TEvPrivate::TEvDropDstResult::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvResolveSecretResult::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvResolveResourceIdResult::TPtr& ev, const TActorContext& ctx);
-    void HandleDatabaseResolve(TEvPrivate::TEvResolveTenantResult::TPtr& ev, const TActorContext& ctx);
-    void Handle(TEvPrivate::TEvResolveTenantResult::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvUpdateTenantNodes::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvProcessQueues::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvRestoreSession::TPtr& ev, const TActorContext& ctx);
@@ -176,6 +183,9 @@ private:
     void Handle(TEvService::TEvSourceOffsetReport::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvTxAllocatorClient::TEvAllocateResult::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvTxUserProxy::TEvProposeTransactionStatus::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvPrivate::TEvRetryCommit::TPtr& ev, const TActorContext& ctx);
+    std::optional<TEvPrivate::TEvRetryCommit::EKind> FindCommitKind(ui64 writeTxId) const;
+    void ProcessCommitStatus(TEvTxUserProxy::TEvProposeTransactionStatus::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvInterconnect::TEvNodeDisconnected::TPtr& ev, const TActorContext& ctx);
 
     void CreateSession(ui32 nodeId, const TActorContext& ctx);
@@ -198,10 +208,12 @@ private:
     void StopWorker(ui32 nodeId, const TWorkerId& id);
     void RemoveWorker(const TWorkerId& id, const TActorContext& ctx);
     bool MaybeRemoveWorker(const TWorkerId& id, const TActorContext& ctx);
+    void RemoveParentsWithReadyChildren(const TActorContext& ctx);
     TReplication::ITarget* FindTarget(const TWorkerId& id) const;
     bool IsHeartbeatParticipant(const TWorkerId& id) const;
     size_t CountHeartbeatParticipants() const;
     void AllocateTxIds(const TActorContext& ctx);
+    void SaveGlobalWriteTxs(NIceDb::TNiceDb& db);
     TVector<TString> GetCommitTablePaths(const TRowVersion& version) const;
     bool CanCommitIndexBuilds(const TRowVersion& version) const;
     void UpdateLag(const TWorkerId& id, TDuration lag);
@@ -230,7 +242,6 @@ private:
     class TTxCreateDstResult;
     class TTxAlterDstResult;
     class TTxDropDstResult;
-    class TTxResolveDatabaseResult;
     class TTxResolveSecretResult;
     class TTxResolveResourceIdResult;
     class TTxWorkerError;
@@ -244,6 +255,7 @@ private:
     class TTxRemoveWorker;
     class TTxCompleteWorkerSet;
     class TTxSchemaChangeReport;
+    class TTxSchemaChangeWorkerDataEnd;
     class TTxSchemaChangeDstAlterTxId;
     class TTxSchemaChangeDstAlterResult;
     class TTxResumeDeferredAlter;
@@ -264,7 +276,6 @@ private:
     void RunTxCreateDstResult(TEvPrivate::TEvCreateDstResult::TPtr& ev, const TActorContext& ctx);
     void RunTxAlterDstResult(TEvPrivate::TEvAlterDstResult::TPtr& ev, const TActorContext& ctx);
     void RunTxDropDstResult(TEvPrivate::TEvDropDstResult::TPtr& ev, const TActorContext& ctx);
-    void RunTxResolveDatabaseResult(TEvPrivate::TEvResolveTenantResult::TPtr& ev, const TActorContext& ctx);
     void RunTxResolveSecretResult(TEvPrivate::TEvResolveSecretResult::TPtr& ev, const TActorContext& ctx);
     void RunTxResolveResourceIdResult(TEvPrivate::TEvResolveResourceIdResult::TPtr& ev, const TActorContext& ctx);
     void RunTxWorkerError(const TWorkerId& id, const TString& error, const TActorContext& ctx, bool sourceOffsetMismatch = false, TMaybe<ui64> sourceCommittedOffset = Nothing());
@@ -277,18 +288,22 @@ private:
     void RunTxRemoveWorker(const TWorkerId& id, const TActorContext& ctx);
     void RunTxCompleteWorkerSet(TEvPrivate::TEvCompleteWorkerSet::TPtr& ev, const TActorContext& ctx);
     void RunTxSchemaChangeReport(TEvService::TEvSchemaChangeReport::TPtr& ev, const TActorContext& ctx);
+    void RunTxSchemaChangeWorkerDataEnd(const TWorkerId& id, const TActorContext& ctx);
     void RunTxSchemaChangeDstAlterTxId(TEvPrivate::TEvSchemaChangeDstAlterTxId::TPtr& ev, const TActorContext& ctx);
     void RunTxSchemaChangeDstAlterResult(TEvPrivate::TEvSchemaChangeDstAlterResult::TPtr& ev, const TActorContext& ctx);
     void RunTxResumeDeferredAlter(TEvPrivate::TEvResumeDeferredAlter::TPtr& ev, const TActorContext& ctx);
 
     void StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, const TActorContext& ctx);
     void StopSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, const TActorContext& ctx);
-    void StartSchemaChangeTargetFlush(const std::pair<ui64, ui64>& key, const TActorContext& ctx);
-    void StopSchemaChangeTargetFlush(const std::pair<ui64, ui64>& key);
     bool HasActiveSchemaBarrier(ui64 replicationId) const;
     bool HasPendingAlter(ui64 replicationId) const;
+    bool IsReadingWorker(const TWorkerId& id) const;
+    void AddReadingSchemaBarrierWorker(TSchemaBarrier& barrier, const TWorkerId& id, NIceDb::TNiceDb& db);
+    bool EraseSchemaBarrierWorker(const TWorkerId& id, NIceDb::TNiceDb& db, const TActorContext& ctx);
+    bool AdvanceCollectingSchemaBarrier(const std::pair<ui64, ui64>& key, TSchemaBarrier& barrier, NIceDb::TNiceDb& db, const TActorContext& ctx);
+    void StartCollectedSchemaBarrier(const std::pair<ui64, ui64>& key, const TActorContext& ctx);
     bool HasFreshHeartbeatQuorum(const TSchemaBarrier& barrier) const;
-    bool HasPendingTargetFlushTxId(const TSchemaBarrier& barrier) const;
+    bool HasUncommittedWriteTxBeforeSchemaChange(const TSchemaBarrier& barrier) const;
     bool BlocksGlobalCommit(const TSchemaBarrier& barrier) const;
     void AdvanceVerifyingSchemaBarriers(NIceDb::TNiceDb& db);
 
@@ -329,8 +344,6 @@ private:
     TSysParams SysParams;
     THashMap<ui64, TReplication::TPtr> Replications;
     THashMap<TPathId, TReplication::TPtr> ReplicationsByPathId;
-    THashMap<ui64, ui8> UnresolvedDatabaseReplications;
-    static constexpr ui8 ResolveDatabaseAttemptsLimit = 5;
 
     TActorId DiscoveryCache;
     TNodesManager NodesManager;
@@ -353,6 +366,7 @@ private:
     THashSet<TWorkerId> BootQueue;
     THashSet<std::pair<TWorkerId, ui32>> StopQueue;
     THashSet<TWorkerId> RemoveQueue;
+    TPartitionSplitMergeTransitions SplitMergeTransitions;
 
     bool ProcessQueuesScheduled = false;
     static constexpr ui32 ProcessBatchLimit = 100;
@@ -367,9 +381,9 @@ private:
     THashSet<TActorId> InflightDropStream;
 
     TActorId TxAllocatorClient;
-    TDeque<ui64> AllocatedTxIds; // got from tx allocator
     bool AllocateTxIdInFlight = false;
-    TMap<std::pair<ui64, ui64>, NKikimrReplication::TIndexBuildState> IndexBuilds;
+    TAllocatedTxIds::TPtr AllocatedTxIds = MakeIntrusive<TAllocatedTxIds>(AllocatedTxIdsConfig); // got from tx allocator
+    TIndexBuilds IndexBuilds;
     THashMap<TWorkerId, NKikimrReplication::TIndexBuildProgress> IndexBuildProgress;
     TDeque<TEvService::TEvIndexBuildProgress::TPtr> PendingIndexBuildProgress;
     TDeque<TEvService::TEvGetTxId::TPtr> PendingIndexTxIds;
@@ -378,17 +392,19 @@ private:
     THashMap<std::pair<ui64, ui64>, TActorId> IndexReadyActors;
     bool IndexBuildTxInFlight = false;
     TMap<ui64, TRowVersion> CommittedVersions; // Completed global frontier per replication.
-    TMap<TRowVersion, ui64> AssignedTxIds; // tx ids assigned to version
+    TGlobalWriteTxs GlobalWriteTxs{GlobalWriteTxsConfig, AllocatedTxIds}; // tx ids assigned to version
     TMap<TRowVersion, THashSet<ui32>> PendingTxId;
     bool AssignTxIdInFlight = false;
 
     THashSet<TWorkerId> WorkersWithHeartbeat;
     TMap<TRowVersion, THashSet<TWorkerId>> WorkersByHeartbeat;
     THashMap<TWorkerId, TRowVersion> PendingHeartbeats;
+    bool PendingRecheck = false;
     bool ProcessHeartbeatsInFlight = false;
     ui64 CommittingTxId = 0;
-    THashMap<ui64, std::pair<ui64, ui64>> SchemaTargetFlushes;
-    std::optional<std::pair<ui64, ui64>> ActiveSchemaTargetFlush;
+    THashMap<ui64, TBackoff> WriteTxIdToCommitBackoff;
+    static constexpr TDuration CommitRetryInitialDelay = TDuration::MilliSeconds(100);
+    static constexpr TDuration CommitRetryMaxDelay = TDuration::Seconds(10);
 
 }; // TController
 

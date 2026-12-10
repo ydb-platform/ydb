@@ -127,7 +127,6 @@ void TColumnShard::Handle(TEvPrivate::TEvWriteBlobsResult::TPtr& ev, const TActo
     OnYellowChannels(putResult);
     NOlap::TWritingBuffer& wBuffer = ev->Get()->MutableWritesBuffer();
     auto baseAggregations = wBuffer.GetAggregations();
-    wBuffer.InitReplyReceived(TMonotonic::Now());
 
     for (auto&& aggr : baseAggregations) {
         const auto& writeMeta = aggr->GetWriteMeta();
@@ -304,7 +303,7 @@ public:
         }
         proto.SetLockId(WriteCommit->GetLockId());
         TxOperator = Self->GetProgressTxController().StartProposeOnExecute(
-            TTxController::TTxInfo(kind, WriteCommit->GetTxId(), Source, Self->GetProgressTxController().GetAllowedStep(), Cookie, {}),
+            TTxController::TTxInfo(kind, WriteCommit->GetTxId(), Source, Self->GetSnapshotOrdering().GetMinStepForTxProposal(), Cookie, {}),
             proto.SerializeAsString(), txc);
         return true;
     }

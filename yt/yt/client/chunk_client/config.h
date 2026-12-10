@@ -298,6 +298,8 @@ struct TErasureReaderConfig
     , public virtual TBlockFetcherConfig
 {
     bool EnableAutoRepair;
+    //! Retain failed and slow parts across attempts of an adaptive repair operation while they remain repairable.
+    bool EnableSessionFailureHistory;
     double ReplicationReaderSpeedLimitPerSec;
     TDuration SlowReaderExpirationTimeout;
     TDuration ReplicationReaderTimeout;
@@ -350,6 +352,11 @@ struct TReplicationWriterConfig
     TDuration ProbePutBlocksTimeout;
 
     NRpc::TRetryingChannelConfigPtr NodeChannel;
+
+    bool RetryOnTransportTimeout;
+
+    //! Retries of transport timeouts for RPCs that are safe to replay; used if #RetryOnTransportTimeout is set.
+    NRpc::TRetryingChannelConfigPtr TransportTimeoutNodeChannel;
 
     int UploadReplicationFactor;
 

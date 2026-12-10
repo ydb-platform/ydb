@@ -24,6 +24,7 @@ private:
     std::optional<std::vector<ui32>> OverrideProcessingColumnsVector;
     // Unit tests turn hints on without AppData feature flags. Production uses EnableCsPatternIndexHints.
     bool PatternIndexHintsEnabled = false;
+    bool DeduplicationEnabled = false;
 
 public:
     bool IsGenerated(const ui32 columnId) const {
@@ -76,11 +77,16 @@ public:
     bool HasProcessingColumnIds() const {
         return !!Program || !!OverrideProcessingColumnsVector;
     }
+    // Columns and their order expected in the result of a read without a program
+    const std::optional<std::vector<ui32>>& GetOverrideProcessingColumnsVector() const {
+        return OverrideProcessingColumnsVector;
+    }
+
     void OverrideProcessingColumns(const std::vector<TString>& data, const NArrow::NSSA::IColumnResolver& resolver) {
         if (data.empty()) {
             return;
         }
-        AFL_VERIFY(!Program);
+        YDB_LOG_VERIFY(!Program);
         std::vector<ui32> columnsVector;
         THashSet<ui32> columnsSet;
         for (auto&& i : data) {
@@ -99,6 +105,15 @@ public:
         OverrideProcessingColumnsSet = std::move(columnsSet);
     }
 
+    void EnableDeduplication() {
+        YDB_LOG_VERIFY(!Program);
+        DeduplicationEnabled = true;
+    }
+
+    bool HasDeduplication() const {
+        return DeduplicationEnabled;
+    }
+
     void SetPatternIndexHintsEnabled(const bool value) {
         PatternIndexHintsEnabled = value;
     }
@@ -110,7 +125,7 @@ public:
     [[nodiscard]] TConclusionStatus Init(const NArrow::NSSA::IColumnResolver& columnResolver, const NKikimrSSA::TProgram& programProto) noexcept;
 
     const std::shared_ptr<NArrow::NSSA::NGraph::NExecution::TCompiledGraph>& GetChainVerified() const {
-        AFL_VERIFY(!!Program);
+        YDB_LOG_VERIFY(!!Program);
         return Program;
     }
 

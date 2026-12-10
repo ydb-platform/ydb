@@ -6,7 +6,8 @@ namespace NKikimr::NStorage {
 
     namespace {
         bool IsTimedScatterRequest(const NKikimrBlobStorage::TEvNodeConfigScatter& request) {
-            return request.HasCollectConfigs() || request.HasProposeStorageConfig() || request.HasCollectBridgeCapability();
+            return request.HasCollectConfigs() || request.HasProposeStorageConfig() || request.HasCollectBridgeCapability()
+                || request.HasPrepareStorageConfig();
         }
     }
 
@@ -37,6 +38,12 @@ namespace NKikimr::NStorage {
         TScatterTask& task = it->second;
         if (std::holds_alternative<TScatterTaskOriginFsm>(task.Origin) && task.Request.HasProposeStorageConfig()) {
             CurrentProposition->ScatterCookie = cookie;
+        }
+        const auto& proposal = task.Request.GetProposeStorageConfig();
+        if ((task.Request.HasPrepareStorageConfig() || proposal.HasBallot()) &&
+                (task.Request.GetTargeted() || IsBridged() || proposal.GetConfig().HasClusterState())) {
+            CheckCompleteScatterTask(it);
+            return;
         }
         if (timed && (!task.Request.GetTimeoutUs() || gatherDeadline <= task.StartTimestamp)) {
             CheckCompleteScatterTask(it);

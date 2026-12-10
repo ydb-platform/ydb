@@ -1,4 +1,5 @@
 #include "distconf.h"
+#include "distconf_quorum.h"
 
 #include <ydb/core/blobstorage/base/infer_pdisk_slot_count_settings.h>
 #include <ydb/core/blobstorage/base/data_center_states.h>
@@ -196,6 +197,20 @@ namespace NKikimr::NStorage {
         if (proposed.GetGeneration() <= current.GetGeneration()) {
             return TStringBuilder() << "invalid proposed config generation current# " << current.GetGeneration()
                 << " proposed# " << proposed.GetGeneration();
+        }
+        if (IsVotingConfig(current) && !IsVotingConfig(proposed)) {
+            return "Disabling configuration voting or converting a voting cluster to bridge is not supported";
+        }
+        if (IsVotingConfig(proposed)) {
+            if (!current.GetGeneration()) {
+                return "Enable configuration voting after bootstrapping the cluster";
+            }
+            if (!HasSameConfigVoters(current, proposed)) {
+                return "Changing the set of configuration voters is not supported while using configuration voting";
+            }
+            if (current.GetSelfAssemblyUUID() != proposed.GetSelfAssemblyUUID() || current.GetClusterUUID() != proposed.GetClusterUUID()) {
+                return "Changing the cluster identity is not supported while using configuration voting";
+            }
         }
 
         if (current.HasDataCenterStates() && !proposed.HasDataCenterStates()) {

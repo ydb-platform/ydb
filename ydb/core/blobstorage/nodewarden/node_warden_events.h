@@ -130,7 +130,9 @@ namespace NKikimr::NStorage {
     public:
         struct TVote {
             NKikimrBlobStorage::TConfigBallot Ballot;
-            std::optional<NKikimrBlobStorage::TStorageConfig> Config;
+            std::shared_ptr<const NKikimrBlobStorage::TStorageConfig> Config;
+            bool Commit;
+            std::optional<TString> VotingCluster = {};
         };
 
         TString Path;
@@ -150,9 +152,15 @@ namespace NKikimr::NStorage {
         {}
 
         TEvNodeWardenWriteMetadata(TString path, NKikimrBlobStorage::TConfigBallot ballot,
-                std::optional<NKikimrBlobStorage::TStorageConfig> config)
+                std::optional<NKikimrBlobStorage::TStorageConfig> config, bool commit = false)
+            : TEvNodeWardenWriteMetadata(std::move(path), std::move(ballot),
+                config ? std::make_shared<const NKikimrBlobStorage::TStorageConfig>(std::move(*config)) : nullptr, commit)
+        {}
+
+        TEvNodeWardenWriteMetadata(TString path, NKikimrBlobStorage::TConfigBallot ballot,
+                std::shared_ptr<const NKikimrBlobStorage::TStorageConfig> config, bool commit = false)
             : Path(std::move(path))
-            , Vote(std::make_unique<TVote>(std::move(ballot), std::move(config)))
+            , Vote(std::make_unique<TVote>(std::move(ballot), std::move(config), commit))
         {}
     };
 
@@ -162,6 +170,8 @@ namespace NKikimr::NStorage {
         bool Rejected;
         std::optional<NKikimrBlobStorage::TPDiskMetadataRecord> Record;
         ECheckpointRetry CheckpointRetry = ECheckpointRetry::Uncertain;
+        TString VotePath;
+        ui64 HigherRound = 0;
 
         TEvNodeWardenWriteMetadataResult(std::optional<ui64> guid, NPDisk::EPDiskMetadataOutcome outcome,
                 bool rejected = false, std::optional<NKikimrBlobStorage::TPDiskMetadataRecord> record = {})
@@ -170,6 +180,16 @@ namespace NKikimr::NStorage {
             , Rejected(rejected)
             , Record(std::move(record))
         {}
+
+        TEvNodeWardenWriteMetadataResult(const TEvNodeWardenWriteMetadata& request, std::optional<ui64> guid,
+                NPDisk::EPDiskMetadataOutcome outcome, bool rejected = false,
+                std::optional<NKikimrBlobStorage::TPDiskMetadataRecord> record = {})
+            : TEvNodeWardenWriteMetadataResult(guid, outcome, rejected, std::move(record))
+        {
+            if (request.Vote) {
+                VotePath = request.Path;
+            }
+        }
     };
 
     struct TEvNodeWardenUpdateCache : TEventLocal<TEvNodeWardenUpdateCache, TEvBlobStorage::EvNodeWardenUpdateCache> {

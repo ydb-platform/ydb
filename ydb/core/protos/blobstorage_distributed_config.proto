@@ -107,6 +107,7 @@ message TEvNodeConfigScatter {
     message TProposeStorageConfig {
         TStorageConfig Config = 1;
         bool Commit = 2;
+        TConfigBallot Ballot = 3;
     }
 
     message TDemandRetroTrace {
@@ -126,6 +127,7 @@ message TEvNodeConfigScatter {
         TProposeStorageConfig ProposeStorageConfig = 3;
         TDemandRetroTrace DemandRetroTrace = 6;
         TCollectBridgeCapability CollectBridgeCapability = 7;
+        TConfigBallot PrepareStorageConfig = 9;
     }
 }
 
@@ -177,9 +179,22 @@ message TEvNodeConfigGather {
             bool Commit = 6;
         }
         repeated TStatus Status = 1;
+        TConfigBallot Ballot = 2;
+        TStorageConfigMeta Config = 3;
+        uint64 HigherRound = 4;
     }
 
     message TDemandRetroTrace {
+    }
+
+    message TPrepareStorageConfig {
+        message TGroup {
+            TPDiskMetadataRecord Record = 1; // durable snapshot returned by prepare
+            repeated TCollectConfigs.TDiskIdentifier Disks = 2;
+        }
+        TConfigBallot Ballot = 1;
+        repeated TGroup Groups = 2;
+        uint64 HigherRound = 3;
     }
 
     message TCollectBridgeCapability {
@@ -201,6 +216,7 @@ message TEvNodeConfigGather {
         TProposeStorageConfig ProposeStorageConfig = 3;
         TDemandRetroTrace DemandRetroTrace = 5;
         TCollectBridgeCapability CollectBridgeCapability = 6;
+        TPrepareStorageConfig PrepareStorageConfig = 7;
     }
 }
 

@@ -1753,19 +1753,23 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
                 runtime.Send(new IEventHandle(warden, edge, request));
                 return edge;
             };
-            const auto receive = [&](TActorId edge, bool rejected = false) {
+            const auto receive = [&](TActorId edge, bool rejected = false, ui64 higherRound = 0) {
                 auto result = runtime.GrabEdgeEventRethrow<TResult>(edge, TDuration::Seconds(30));
                 UNIT_ASSERT(result);
                 UNIT_ASSERT_VALUES_EQUAL(result->Get()->Outcome, rejected
                     ? NPDisk::EPDiskMetadataOutcome::ERROR : NPDisk::EPDiskMetadataOutcome::OK);
                 UNIT_ASSERT_VALUES_EQUAL(result->Get()->Rejected, rejected);
+                UNIT_ASSERT_VALUES_EQUAL(result->Get()->HigherRound, higherRound);
+                if (higherRound) {
+                    UNIT_ASSERT_VALUES_EQUAL(result->Get()->VotePath, path);
+                }
                 if (rejected) {
                     UNIT_ASSERT(!result->Get()->Record);
                 }
                 return std::move(result->Get()->Record);
             };
             const auto checkNewRoot = [&] {
-                const auto record = receive(send(new TWrite(path, newRoot, std::nullopt)));
+                const auto record = receive(send(new TWrite(path, newRoot, std::nullopt)), false, restarted ? newRoot.GetRound() : 0);
                 UNIT_ASSERT(record);
                 UNIT_ASSERT_VALUES_EQUAL(record->GetPromisedBallot().SerializeAsString(), newRoot.SerializeAsString());
                 UNIT_ASSERT_VALUES_EQUAL(record->GetAcceptedBallot().SerializeAsString(), oldRoot.SerializeAsString());
@@ -1774,18 +1778,71 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             };
 
             if (restarted) {
-                receive(send(new TWrite(path, oldRoot, std::nullopt)), true);
+                receive(send(new TWrite(path, oldRoot, std::nullopt)), true, newRoot.GetRound());
                 checkNewRoot();
                 auto competingRoot = newRoot;
                 ActorIdToProto(TActorId(256, 0, 256, 1), competingRoot.MutableRootId());
                 receive(send(new TWrite(path, competingRoot, std::nullopt)));
-                receive(send(new TWrite(path, newRoot, std::nullopt)), true);
-                receive(send(new TWrite(path, newRoot, x)), true);
+                receive(send(new TWrite(path, newRoot, std::nullopt)), true, competingRoot.GetRound());
+                receive(send(new TWrite(path, newRoot, x)), true, competingRoot.GetRound());
                 receive(send(new TWrite(path, competingRoot, x)));
                 auto nextRound = competingRoot;
                 nextRound.SetRound(competingRoot.GetRound() + 1);
                 receive(send(new TWrite(path, nextRound, std::nullopt)));
-                receive(send(new TWrite(path, competingRoot, x)), true);
+                receive(send(new TWrite(path, competingRoot, x)), true, nextRound.GetRound());
+                const auto childOf = [&](const TStorageConfig& parent, ui64 generation) {
+                    TStorageConfig child = parent;
+                    child.SetGeneration(generation);
+                    NStorage::SetStorageConfigParent(child, parent);
+                    NStorage::TDistributedConfigKeeper::UpdateFingerprint(&child);
+                    return child;
+                };
+                const auto g3 = childOf(*base, 3);
+                const auto g4 = childOf(g3, 4);
+                auto chosen = receive(send(new TWrite(path, nextRound, g4, true)));
+                UNIT_ASSERT(chosen);
+                UNIT_ASSERT_VALUES_EQUAL(chosen->GetCommittedStorageConfig().GetFingerprint(), base->GetFingerprint());
+                UNIT_ASSERT_VALUES_EQUAL(chosen->GetCommitPendingFingerprint(), g4.GetFingerprint());
+                UNIT_ASSERT_VALUES_EQUAL(chosen->GetAcceptedBallot().SerializeAsString(), nextRound.SerializeAsString());
+                auto recovered = nextRound;
+                recovered.SetRound(nextRound.GetRound() + 1);
+                const auto prepared = receive(send(new TWrite(path, recovered, std::nullopt)));
+                UNIT_ASSERT(prepared);
+                UNIT_ASSERT_VALUES_EQUAL(prepared->GetCommitPendingFingerprint(), g4.GetFingerprint());
+                receive(send(new TWrite(path, recovered, x)), true);
+                receive(send(new TWrite(path, recovered, x, true)), true);
+                receive(send(new TWrite(path, recovered, g4)));
+                const auto g5 = childOf(g4, 5);
+                const auto child = receive(send(new TWrite(path, recovered, g5)));
+                UNIT_ASSERT(child && child->GetCommitPendingFingerprint().empty());
+                UNIT_ASSERT_VALUES_EQUAL(child->GetCommittedStorageConfig().GetFingerprint(), g4.GetFingerprint());
+                UNIT_ASSERT_VALUES_EQUAL(child->GetProposedStorageConfig().GetFingerprint(), g5.GetFingerprint());
+                ui32 writes = 0;
+                auto observeWrites = runtime.AddObserver<NPDisk::TEvWriteMetadata>([&](const auto&) { ++writes; });
+                receive(send(new TWrite(path, nextRound, g4, true)), true, recovered.GetRound());
+                {
+                    auto uncertain = runtime.AddObserver<NPDisk::TEvReadMetadataResult>([](auto& ev) { ev->Get()->Uncertain = true; });
+                    const auto edge = send(new TWrite(path, recovered, g4, true));
+                    const auto result = runtime.GrabEdgeEventRethrow<TResult>(edge, TDuration::Seconds(30));
+                    UNIT_ASSERT(result && result->Get()->Outcome == NPDisk::EPDiskMetadataOutcome::ERROR);
+                    UNIT_ASSERT(!result->Get()->Rejected && !result->Get()->Record);
+                }
+                const auto duplicate = receive(send(new TWrite(path, recovered, g4, true)));
+                UNIT_ASSERT(duplicate);
+                UNIT_ASSERT_VALUES_EQUAL(duplicate->SerializeAsString(), child->SerializeAsString());
+                UNIT_ASSERT_VALUES_EQUAL(writes, 0u);
+                const auto pending = receive(send(new TWrite(path, recovered, g5, true)));
+                UNIT_ASSERT(pending && pending->GetCommitPendingFingerprint() == g5.GetFingerprint());
+                UNIT_ASSERT_VALUES_EQUAL(writes, 1u);
+                const auto repeated = receive(send(new TWrite(path, recovered, g5, true)));
+                UNIT_ASSERT(repeated);
+                UNIT_ASSERT_VALUES_EQUAL(repeated->SerializeAsString(), pending->SerializeAsString());
+                UNIT_ASSERT_VALUES_EQUAL(writes, 1u);
+                const auto later = childOf(childOf(g5, 6), 7);
+                const auto advanced = receive(send(new TWrite(path, recovered, later, true)));
+                UNIT_ASSERT(advanced);
+                UNIT_ASSERT_VALUES_EQUAL(advanced->GetCommittedStorageConfig().GetFingerprint(), g4.GetFingerprint());
+                UNIT_ASSERT_VALUES_EQUAL(advanced->GetCommitPendingFingerprint(), later.GetFingerprint());
                 break;
             }
             auto pending = initial;
@@ -1840,7 +1897,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             delayed.Stop();
             checkNewRoot();
             delayed.Unblock();
-            receive(stale, true);
+            receive(stale, true, newRoot.GetRound());
             legacyWrites.Unblock();
             receive(legacy, true);
             receive(republish);
@@ -1890,6 +1947,15 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
                 return std::move(result->Get()->Record);
             };
             if (!restarted) {
+                auto voting = initial;
+                auto* config = voting.MutableCommittedStorageConfig();
+                config->MutableSelfManagementConfig()->SetEnabled(true);
+                config->MutableSelfManagementConfig()->SetEnableDistconfCommitBarrier(true);
+                NStorage::TDistributedConfigKeeper::UpdateFingerprint(config);
+                write(new TWrite(path, std::move(voting), true), true);
+                runtime.Send(new IEventHandle(warden, edge, new NStorage::TEvNodeWardenReadMetadata(path)));
+                const auto empty = runtime.GrabEdgeEventRethrow<NStorage::TEvNodeWardenReadMetadataResult>(edge, TDuration::Seconds(30));
+                UNIT_ASSERT(empty && empty->Get()->Outcome == NPDisk::EPDiskMetadataOutcome::NO_METADATA);
                 write(new TWrite(path, initial));
                 for (ui64 generation : {40, 41, 42}) {
                     auto oversized = initial;
@@ -1923,6 +1989,11 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
                 UNIT_ASSERT(race && race->Get()->Outcome == NPDisk::EPDiskMetadataOutcome::ERROR);
                 UNIT_ASSERT(!race->Get()->Rejected && !race->Get()->Record);
                 write(new TWrite(path, published, true));
+                write(new TWrite(path, promise, next));
+                const auto chosen = write(new TWrite(path, promise, next, true));
+                UNIT_ASSERT(chosen);
+                UNIT_ASSERT_VALUES_EQUAL(chosen->GetCommitPendingFingerprint(), next.GetFingerprint());
+                UNIT_ASSERT_VALUES_EQUAL(chosen->GetCommittedStorageConfig().GetFingerprint(), published.GetCommittedStorageConfig().GetFingerprint());
                 continue;
             }
             auto stale = promise;
@@ -1930,6 +2001,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             write(new TWrite(path, stale, std::nullopt), true);
             const auto accepted = write(new TWrite(path, promise, next));
             UNIT_ASSERT(accepted && accepted->GetAcceptedBallot().GetRound() == 8);
+            UNIT_ASSERT_VALUES_EQUAL(accepted->GetCommitPendingFingerprint(), next.GetFingerprint());
             UNIT_ASSERT_VALUES_EQUAL(accepted->GetCommittedStorageConfig().GetFingerprint(), published.GetCommittedStorageConfig().GetFingerprint());
             TPDiskMetadataRecord checkpoint;
             auto* config = checkpoint.MutableCommittedStorageConfig();
@@ -1951,13 +2023,23 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             UNIT_ASSERT(stillAccepted);
             UNIT_ASSERT_VALUES_EQUAL(stillAccepted->GetAcceptedBallot().SerializeAsString(), promise.SerializeAsString());
             UNIT_ASSERT_VALUES_EQUAL(stillAccepted->GetProposedStorageConfig().GetFingerprint(), next.GetFingerprint());
+            TBlockEvents<NPDisk::TEvWriteMetadata> delayed(runtime,
+                [](const auto& ev) { return ev->Get()->ExpectedMetadata.has_value(); });
+            const auto attempt = runtime.AllocateEdgeActor();
+            runtime.Send(new IEventHandle(warden, attempt, new TWrite(path, promise, child)));
+            runtime.WaitFor("child accept CAS", [&] { return !delayed.empty(); }, TDuration::Seconds(30));
+            delayed.Stop();
             config->CopyFrom(next);
             write(new TWrite(path, checkpoint, true));
             const auto state = write(new TWrite(path, promise, std::nullopt));
             UNIT_ASSERT(state && !state->HasAcceptedBallot() && !state->HasProposedStorageConfig());
             UNIT_ASSERT_VALUES_EQUAL(state->GetPromisedBallot().SerializeAsString(), promise.SerializeAsString());
             UNIT_ASSERT_VALUES_EQUAL(state->GetCommittedStorageConfig().GetFingerprint(), next.GetFingerprint());
-            write(new TWrite(path, promise, child));
+            delayed.Unblock();
+            const auto recovered = runtime.GrabEdgeEventRethrow<TResult>(attempt, TDuration::Seconds(30));
+            UNIT_ASSERT(recovered && recovered->Get()->Outcome == NPDisk::EPDiskMetadataOutcome::OK);
+            UNIT_ASSERT_VALUES_EQUAL(recovered->Get()->Record->GetAcceptedBallot().SerializeAsString(), promise.SerializeAsString());
+            UNIT_ASSERT_VALUES_EQUAL(recovered->Get()->Record->GetProposedStorageConfig().GetFingerprint(), child.GetFingerprint());
             config->CopyFrom(successor(child));
             const auto advanced = write(new TWrite(path, checkpoint, true));
             UNIT_ASSERT(advanced && !advanced->HasAcceptedBallot() && !advanced->HasProposedStorageConfig());

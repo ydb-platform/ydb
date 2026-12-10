@@ -2,6 +2,8 @@
 
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_sets.h>
 
+#include <map>
+
 #define YDB_LOG_THIS_FILE_COMPONENT BS_NODE
 
 namespace NKikimr::NStorage {
@@ -70,6 +72,9 @@ namespace NKikimr::NStorage {
                     successfulDisks.emplace_back(node, drive.GetPath(), std::nullopt /* don't care about guids here */);
                 }
             });
+            if (IsVotingConfig(config)) {
+                return HasDiskQuorum(config, successfulDisks, singleBridgePileId, nwConfig, out, "voters");
+            }
             if (auto q = HasStorageQuorum(config, successfulDisks, singleBridgePileId, nwConfig, true, out, "config")) {
                 return *q;
             }
@@ -312,6 +317,91 @@ namespace NKikimr::NStorage {
             HasStorageQuorum(config, successful, singleBridgePileId, nwConfig, true, out, "new").value_or(true) &&
             (!prev || HasStorageQuorum(*prev, successful,
                 singleBridgePileId, nwConfig, false, out, "prev").value_or(true));
+    }
+
+    bool HasSameConfigVoters(const NKikimrBlobStorage::TStorageConfig& lhs, const NKikimrBlobStorage::TStorageConfig& rhs) {
+        const auto voters = [](const auto& config) {
+            std::vector<std::tuple<TNodeIdentifier, TString, TString>> result;
+            EnumerateConfigDrives(config, 0, [&](const auto& node, const auto& drive) {
+                result.emplace_back(node, drive.GetPath(), TNodeLocation(node.GetLocation()).GetDataCenterId());
+            });
+            std::ranges::sort(result);
+            return result;
+        };
+        return voters(lhs) == voters(rhs);
+    }
+
+    TDistributedConfigKeeper::TPrepareConfigResult TDistributedConfigKeeper::GetPreparedConfig(
+            const NKikimrBlobStorage::TStorageConfig& base, const NKikimrBlobStorage::TConfigBallot& ballot,
+            const TEvGather::TPrepareStorageConfig& response) const {
+        if (!UsesConfigBallot(base) || !IsValidConfigBallot(ballot) || !IsValidConfigBallot(response.GetBallot())
+                || ConfigBallotOrder(response.GetBallot()) != ConfigBallotOrder(ballot)) {
+            return {.Error = "Invalid prepare response"};
+        }
+        THashSet<std::pair<TNodeIdentifier, TString>> voters;
+        EnumerateConfigDrives(base, 0, [&](const auto& node, const auto& drive) {
+            voters.emplace(node, drive.GetPath());
+        });
+        using TConfig = NKikimrBlobStorage::TStorageConfig;
+        std::vector<TSuccessfulDisk> promises;
+        std::vector<const NKikimrBlobStorage::TPDiskMetadataRecord*> records;
+        std::map<ui64, const TConfig*> checkpoints;
+        for (const auto& group : response.GetGroups()) {
+            const size_t before = promises.size();
+            for (const auto& disk : group.GetDisks()) {
+                if (voters.erase({disk.GetNodeId(), disk.GetPath()})) {
+                    promises.emplace_back(disk.GetNodeId(), disk.GetPath(),
+                        disk.HasGuid() ? std::make_optional(disk.GetGuid()) : std::nullopt);
+                }
+            }
+            if (promises.size() == before) {
+                continue;
+            }
+            const auto& record = group.GetRecord();
+            const auto& published = record.GetCommittedStorageConfig();
+            if (!IsValidConfigBallotRecord(record) || !IsVotingConfig(published) || published.GetClusterUUID() != base.GetClusterUUID()
+                    || published.GetSelfAssemblyUUID() != base.GetSelfAssemblyUUID()
+                    || ConfigBallotOrder(record.GetPromisedBallot()) != ConfigBallotOrder(ballot)) {
+                return {.Error = "Invalid disk promise"};
+            }
+            const auto* checkpoint = record.GetCommitPendingFingerprint().empty() ? &published : &record.GetProposedStorageConfig();
+            const auto [it, inserted] = checkpoints.emplace(checkpoint->GetGeneration(), checkpoint);
+            if (!inserted && it->second->GetFingerprint() != checkpoint->GetFingerprint()) {
+                return {.Error = "Conflicting committed configurations"};
+            }
+            records.push_back(&record);
+        }
+        if (promises.empty() || !HasDiskQuorum(base, promises, TBridgePileId(), *Cfg, nullptr, "prepare")) {
+            return {.Error = "No quorum for prepare"};
+        }
+        const TConfig& checkpoint = *checkpoints.rbegin()->second;
+        const TStorageConfigMeta head(checkpoint);
+        if (head != TStorageConfigMeta(base) && (base.GetGeneration() >= head.GetGeneration() || !UsesConfigBallot(checkpoint)
+                || checkpoint.GetSelfAssemblyUUID() != base.GetSelfAssemblyUUID() || checkpoint.GetClusterUUID() != base.GetClusterUUID()
+                || !HasSameConfigVoters(checkpoint, base) || ValidateConfig(checkpoint))) {
+            return {.Error = "Prepared checkpoint conflicts with the active configuration"};
+        }
+        std::map<std::pair<ui64, TActorId>, const TConfig*> accepted;
+        for (const auto* record : records) {
+            if (!record->HasAcceptedBallot() || !record->GetCommitPendingFingerprint().empty()) {
+                continue;
+            }
+            const auto& value = record->GetProposedStorageConfig();
+            const TStorageConfigMeta parent(value.GetPrevConfig());
+            if (parent.GetGeneration() < head.GetGeneration()) {
+                continue;
+            }
+            if (parent != head) {
+                return {.Error = "Accepted configuration has an unknown parent"};
+            }
+            const auto [it, inserted] = accepted.emplace(ConfigBallotOrder(record->GetAcceptedBallot()), &value);
+            if (!inserted && TStorageConfigMeta(*it->second) != TStorageConfigMeta(value)) {
+                return {.Error = "Different configurations accepted in the same ballot"};
+            }
+        }
+        return {.Checkpoint = std::make_shared<const TConfig>(checkpoint),
+            .Accepted = accepted.empty() ? nullptr : std::make_shared<const TConfig>(*accepted.rbegin()->second),
+            .NeedsCheckpointSync = checkpoints.size() > 1};
     }
 
 } // NKikimr::NStorage

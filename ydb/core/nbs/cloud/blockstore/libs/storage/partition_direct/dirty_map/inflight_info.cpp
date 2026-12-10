@@ -103,6 +103,22 @@ void TInflightInfo::OnWritten(TWriteHostsState hosts)
     ReadyQueue->Register(*this, IReadyQueue::EQueueType::Flush);
 }
 
+void TInflightInfo::OnWriteWithoutQuorum(TWriteHostsState hosts)
+{
+    Y_ABORT_UNLESS(State == EState::PBufferPendingWrite);
+    Y_ABORT_UNLESS(WriteHosts.WithCopy.Count() == 0);
+    Y_ABORT_UNLESS(hosts.WithCopy.Count() < QuorumDirectBlockGroupHostCount);
+
+    Y_ABORT_UNLESS(hosts.WithCopy.Exclude(hosts.Requested).Empty());
+    Y_ABORT_UNLESS(hosts.GetFullyAnswered().Exclude(hosts.Requested).Empty());
+
+    WriteHosts = hosts;
+    SetState(EState::PBufferDiscarded);
+
+    ApplyBytes(WriteHosts.Requested, IReadyQueue::EPBufferCounter::Total, true);
+    MaybeQueryErase();
+}
+
 void TInflightInfo::OnBelatedWrite(TWriteHostsState hosts)
 {
     Y_ABORT_UNLESS(hosts.Requested.Exclude(WriteHosts.Requested).Empty());
@@ -149,10 +165,11 @@ TReadSource TInflightInfo::ReadMask() const
             return {.Mask = WriteHosts.WithCopy, .PBufferKey = GetPBufferKey()};
 
         case EState::PBufferFlushed:
+        case EState::PBufferDiscarded:
         case EState::PBufferErased:
-            // The data has already been transferred to DDisk.
-            // Will read from DDisks. Lsn=0 marks a DDisk read.
-            // Filter out non-desired or fresh later.
+            // Flushed bytes are on DDisk. A discarded write is invisible,
+            // so the previous DDisk bytes are read. Erased is either case.
+            // Lsn=0 selects that DDisk read.
             return {.Mask = THostMask::MakeAll(MaxHostCount), .PBufferKey = {}};
     }
 }
@@ -237,7 +254,6 @@ void TInflightInfo::RequestErase(THostIndex host)
     Y_ABORT_UNLESS(WriteHosts.Confirmed.Get(host));
     Y_ABORT_UNLESS(!EraseRequested.Get(host));
     Y_ABORT_UNLESS(!EraseConfirmed.Get(host));
-    Y_ABORT_UNLESS(FlushConfirmed.Count() >= QuorumDirectBlockGroupHostCount);
     Y_ABORT_UNLESS(PBuffersLockCount == 0);
 
     EraseRequested.Set(host);
@@ -282,7 +298,7 @@ THostMask TInflightInfo::GetHostsErasedByAddress() const
     return WriteHosts.WithCopy.Exclude(WriteHosts.Uncertain);
 }
 
-bool TInflightInfo::IsDataOnlyInPBuffers() const
+bool TInflightInfo::NeedsPBufferCopies() const
 {
     switch (State) {
         case EState::PBufferPendingWrite:
@@ -291,6 +307,7 @@ bool TInflightInfo::IsDataOnlyInPBuffers() const
         case EState::PBufferFlushing:
             return true;
         case EState::PBufferFlushed:
+        case EState::PBufferDiscarded:
         case EState::PBufferErased:
             return false;
     }
@@ -298,8 +315,9 @@ bool TInflightInfo::IsDataOnlyInPBuffers() const
 
 bool TInflightInfo::CanBeCoveredByRestoreBarrier() const
 {
-    // The restore barrier ends only flushed records that no read holds.
-    if (IsDataOnlyInPBuffers() || PBuffersLockCount != 0) {
+    // The restore barrier ends only flushed and discarded records that no
+    // read holds.
+    if (NeedsPBufferCopies() || PBuffersLockCount != 0) {
         return false;
     }
     // Every host that has not confirmed the erase is disabled or is not
@@ -356,9 +374,9 @@ void TInflightInfo::UpdateHosts(
             MaybeAdvanceToFlushed();
             break;
         }
-        case EState::PBufferFlushed: {
-            // Already flushed to DDisk quorum, do not reconfigure
-            // DesiredDDisks.
+        case EState::PBufferFlushed:
+        case EState::PBufferDiscarded: {
+            // Already flushed or discarded, do not reconfigure DesiredDDisks.
             Disabled = disabled;
             MaybeQueryErase();
             break;
@@ -487,8 +505,13 @@ void TInflightInfo::SetState(EState newState)
         case EState::PBufferFlushed:
             Y_ABORT_UNLESS(State == EState::PBufferFlushing);
             break;
+        case EState::PBufferDiscarded:
+            Y_ABORT_UNLESS(State == EState::PBufferPendingWrite);
+            break;
         case EState::PBufferErased:
-            Y_ABORT_UNLESS(State == EState::PBufferFlushed);
+            Y_ABORT_UNLESS(
+                State == EState::PBufferFlushed ||
+                State == EState::PBufferDiscarded);
             break;
     }
 
@@ -554,9 +577,12 @@ void TInflightInfo::CheckInvariants() const
             Y_ABORT_UNLESS(EraseConfirmed.Empty());
             break;
         case EState::PBufferFlushed:
-        case EState::PBufferErased:
             Y_ABORT_UNLESS(
                 FlushConfirmed.Count() >= QuorumDirectBlockGroupHostCount);
+            Y_ABORT_UNLESS(GetInflightFlushes().Empty());
+            break;
+        case EState::PBufferDiscarded:
+        case EState::PBufferErased:
             Y_ABORT_UNLESS(GetInflightFlushes().Empty());
             break;
     }
@@ -607,7 +633,7 @@ void TInflightInfo::MaybeQueryErase()
 
 bool TInflightInfo::IsErasePhase() const
 {
-    return State == EState::PBufferFlushed;
+    return State == EState::PBufferFlushed || State == EState::PBufferDiscarded;
 }
 
 bool TInflightInfo::AllPBuffersErased() const

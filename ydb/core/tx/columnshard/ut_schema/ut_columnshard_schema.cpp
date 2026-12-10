@@ -1,5 +1,6 @@
 #include <ydb/core/base/tablet.h>
 #include <ydb/core/base/tablet_pipecache.h>
+#include <ydb/core/base/tx_processing.h>
 #include <ydb/core/cms/console/events/configs_dispatcher.h>
 #include <ydb/core/protos/long_tx_service_config.pb.h>
 #include <ydb/core/tx/columnshard/blobs_reader/actor.h>
@@ -131,15 +132,6 @@ enum class EExpectedResult {
 
 static constexpr ui32 PORTION_ROWS = 80 * 1000;
 
-// Ticks the shard's mediator time forward by one plan step via an empty PlanCommit (updating planStep
-// in place). Internal TTL/tiering actualization commits at GetOutdatedStep()+1 (i.e. planStep+1); with
-// no coordinator running in these tests, that snapshot never arrives on its own, so we advance it here
-// to make the latest compaction/eviction result visible to reads positioned at the new planStep.
-void AdvancePlanStep(TTestBasicRuntime& runtime, TActorId& sender, TPlanStep& planStep) {
-    planStep = planStep + 1;
-    PlanCommit(runtime, sender, planStep, TSet<ui64>{});
-}
-
 void TestTtl(bool reboots, bool internal, bool useFirstPkColumnForTtl, bool standalone, NScheme::TTypeId ttlColumnTypeId) {
     auto csControllerGuard = NKikimr::NYDBTest::TControllers::RegisterCSControllerGuard<NOlap::TWaitCompactionController>();
     csControllerGuard->DisableBackground(NKikimr::NYDBTest::ICSController::EBackground::Compaction);
@@ -220,7 +212,8 @@ void TestTtl(bool reboots, bool internal, bool useFirstPkColumnForTtl, bool stan
     };
 
     auto getRowCount = [&]() {
-        AdvancePlanStep(runtime, sender, planStep);
+        planStep = planStep + 1;
+        AdvanceMediatorTime(runtime, sender, planStep.Val());
         TShardReader reader(runtime, TTestTxConfig::TxTablet0, tableId, NOlap::TSnapshot(planStep, Max<ui64>()));
         reader.SetReplyColumnIds(TTestSchema::GetColumnIds(TTestSchema::YdbSchema(), { ttlColumnName }));
         auto rb = reader.ReadAll();
@@ -604,8 +597,8 @@ std::vector<std::pair<ui32, ui64>> TestTiers(bool reboots, const bool standalone
             RebootTablet(runtime, TTestTxConfig::TxTablet0, sender);
         }
 
-        // Make the internal eviction result (committed at planStep+1) visible to the read below.
-        AdvancePlanStep(runtime, sender, planStep);
+        planStep = planStep + 1;
+        AdvanceMediatorTime(runtime, sender, planStep.Val());
 
         // Read data after eviction
         TString columnToRead = specs[i].TtlColumn;
@@ -1103,7 +1096,7 @@ void TestDropMvccAndCleanupWithActiveScan(const bool enableSnapshotsLocking) {
         // and past registry freshness margin when locking is enabled).
         runtime.SimulateSleep(TDuration::Seconds(6));
         for (ui32 i = 0; i < 10; ++i) {
-            PlanCommit(runtime, sender, TPlanStep{ dropPlanStep + i + 1 }, TSet<ui64>{});
+            AdvanceMediatorTime(runtime, sender, dropPlanStep.Val() + i + 1);
             runtime.SimulateSleep(TDuration::Seconds(1));
         }
 
@@ -1219,7 +1212,7 @@ void TestEmptyDroppedTableCleanupWaitsForReadWindow(const bool enableSnapshotsLo
     pinRegistrySnapshot(preDropSnapshot);
 
     runtime.SimulateSleep(enableSnapshotsLocking ? TDuration::Seconds(3) : TDuration::Seconds(6));
-    PlanCommit(runtime, sender, TPlanStep{ dropPlanStep.Val() + maxReadStaleness.MilliSeconds() + 1 }, TSet<ui64>{});
+    AdvanceMediatorTime(runtime, sender, dropPlanStep.Val() + maxReadStaleness.MilliSeconds() + 1);
     for (ui32 i = 0; i < 5; ++i) {
         pinRegistrySnapshot(preDropSnapshot);
         triggerCleanup();
@@ -1341,6 +1334,7 @@ void TestProposeResultNotViaPipe(const bool standalone) {
     auto txBody = TTestSchema::CreateInitShardTxBody(tableId, standalone, testYdbSchema, testYdbPk, {}, "/Root/olap");
     auto event =
         std::make_unique<TEvColumnShard::TEvProposeTransaction>(NKikimrTxColumnShard::TX_KIND_SCHEMA, schemeShardId, sender, txId, txBody, 0, 0);
+    *event->Record.MutableProcessingParams() = ExtractProcessingParams(*runtime.GetAppData().DomainsInfo->GetDomain());
     ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, event.release());
 
     auto ev = runtime.GrabEdgeEvent<TEvColumnShard::TEvProposeTransactionResult>(sender);

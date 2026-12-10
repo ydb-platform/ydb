@@ -1,0 +1,1243 @@
+#include "ut_utils/topic_sdk_test_setup.h"
+
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/executor.h>
+#include <ydb/public/sdk/cpp/src/client/topic/impl/read_session_impl.ipp>
+#include <ydb/public/sdk/cpp/src/client/topic/impl/reader_metrics.h>
+#include <ydb/public/sdk/cpp/src/library/grpc/client/grpc_client_low.h>
+
+#include <ydb/public/sdk/cpp/tests/common/fake_metric_registry.h>
+#include <ydb/public/sdk/cpp/tests/integration/topic/utils/managed_executor.h>
+
+#include <library/cpp/testing/unittest/registar.h>
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <set>
+#include <stdexcept>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace NYdb::inline Dev::NTopic::NTests {
+
+namespace {
+
+using NYdb::NObservability::TMetricExporter;
+using NYdb::NTests::TFakeMetricRegistry;
+
+constexpr std::string_view ReaderName = "test-reader";
+
+const std::string ReceivedMessagesMetric = "ydb.topic.reader.received.messages";
+const std::string DeliveredMessagesMetric = "ydb.topic.reader.delivered.messages";
+const std::string CommitQueuedMetric = "ydb.topic.reader.commit.queued";
+const std::string CommitAcknowledgedMetric = "ydb.topic.reader.commit.acknowledged";
+const std::vector<std::string> TopicCounterMetrics{
+    ReceivedMessagesMetric,
+    DeliveredMessagesMetric,
+    CommitQueuedMetric,
+    CommitAcknowledgedMetric,
+};
+
+const std::string UnitTopic = "/Root/topic";
+const NMetrics::TLabels UnitTopicLabels{{"topic", UnitTopic}};
+
+class TRecordingMetricRegistry : public TFakeMetricRegistry {
+public:
+    std::shared_ptr<NMetrics::ICounter> Counter(const std::string& name, const NMetrics::TLabels& labels,
+        const std::string& description, const std::string& unit) override
+    {
+        auto counter = TFakeMetricRegistry::Counter(name, labels, description, unit);
+        if (name.starts_with("ydb.topic.reader.") && OnCounter) {
+            return OnCounter(name, counter);
+        }
+        return counter;
+    }
+
+    std::function<std::shared_ptr<NMetrics::ICounter>(const std::string&, std::shared_ptr<NMetrics::ICounter>)> OnCounter;
+};
+
+// Forwards every Add to the registry's counter, then runs a test action. Runs `onDestroy` when the
+// holder of the instrument lets it go.
+class TCallbackCounter : public NMetrics::ICounter {
+public:
+    TCallbackCounter(std::shared_ptr<NMetrics::ICounter> counter, std::function<void()> onAdd,
+        std::function<void()> onDestroy = [] {})
+        : Counter(std::move(counter))
+        , OnAdd(std::move(onAdd))
+        , OnDestroy(std::move(onDestroy))
+    {}
+
+    ~TCallbackCounter() override {
+        OnDestroy();
+    }
+
+    void Inc() override {
+        Add(1);
+    }
+
+    void Add(std::uint64_t delta) override {
+        Counter->Add(delta);
+        OnAdd();
+    }
+
+private:
+    std::shared_ptr<NMetrics::ICounter> Counter;
+    std::function<void()> OnAdd;
+    std::function<void()> OnDestroy;
+};
+
+// Implements only Inc(), so Add() is the default loop of Inc() calls; the third Inc() throws.
+class TIncOnlyCounter final : public NMetrics::ICounter {
+public:
+    explicit TIncOnlyCounter(std::shared_ptr<NMetrics::ICounter> counter)
+        : Counter(std::move(counter))
+    {}
+
+    void Inc() override {
+        if (++Calls == 3) {
+            throw std::runtime_error("increment failed");
+        }
+        Counter->Inc();
+    }
+
+private:
+    const std::shared_ptr<NMetrics::ICounter> Counter;
+    int Calls = 0;
+};
+
+// Gives registry callbacks running on SDK threads the reader that the test thread creates.
+class TReaderSlot {
+public:
+    void Set(const std::shared_ptr<IReadSession>& reader) {
+        std::lock_guard guard(Lock);
+        Reader = reader;
+    }
+
+    std::shared_ptr<IReadSession> Get() {
+        std::lock_guard guard(Lock);
+        return Reader.lock();
+    }
+
+private:
+    std::mutex Lock;
+    std::weak_ptr<IReadSession> Reader;
+};
+
+class TThreadLog {
+public:
+    void Record() {
+        std::lock_guard guard(Lock);
+        Threads.insert(std::this_thread::get_id());
+        if (NYdbGrpc::IsGRpcCompletionThread()) {
+            ++CompletionThreadCalls;
+        }
+    }
+
+    std::set<std::thread::id> GetThreads() {
+        std::lock_guard guard(Lock);
+        return Threads;
+    }
+
+    std::size_t GetCompletionThreadCalls() {
+        std::lock_guard guard(Lock);
+        return CompletionThreadCalls;
+    }
+
+private:
+    std::mutex Lock;
+    std::set<std::thread::id> Threads;
+    std::size_t CompletionThreadCalls = 0;
+};
+
+// Stores the posted tasks until the test runs them, and signals the first one.
+class TStoringExecutor final : public TManagedExecutor {
+public:
+    TStoringExecutor()
+        : TManagedExecutor(CreateSyncExecutor())
+    {}
+
+    void Post(TFunction&& f) override {
+        TManagedExecutor::Post(std::move(f));
+        Posted.TrySetValue();
+    }
+
+    NThreading::TPromise<void> Posted = NThreading::NewPromise();
+};
+
+enum class EVisit {
+    Done,
+    Refuse,  // returns false with budget left, as when the registry refused
+    Exhaust, // spends the whole budget and returns false
+    LeaveOne, // spends all of the budget but one unit and returns true
+    Throw, // spends the whole budget and throws
+};
+
+// Counts its visits. Visits return the scripted results in order, then Done.
+class TCountingNode final : public TReaderMetrics::TNode {
+public:
+    TCountingNode(TReaderMetrics& owner, std::vector<EVisit> script)
+        : TNode(owner)
+        , Script(std::move(script))
+    {
+        Enlist();
+    }
+
+    // False when the node has not had `count` regular visits within 30 s.
+    bool WaitVisits(size_t count) {
+        std::unique_lock lock(Lock);
+        return Changed.wait_for(lock, std::chrono::seconds(30), [&] { return Regular >= count; });
+    }
+
+    // Written by the export thread under Lock; the test reads them after the exporter stopped.
+    size_t Regular = 0;
+    size_t Final = 0;
+    size_t Released = 0;
+    std::thread::id ReleaseThread;
+
+private:
+    bool Export(size_t& budget, bool final) override {
+        auto visit = EVisit::Done;
+        {
+            std::lock_guard lock(Lock);
+            if (Regular + Final < Script.size()) {
+                visit = Script[Regular + Final];
+            }
+            ++(final ? Final : Regular);
+        }
+        Changed.notify_all();
+        if (visit == EVisit::Throw) {
+            budget = 0;
+            throw std::bad_alloc();
+        }
+        if (visit == EVisit::Exhaust) {
+            budget = 0;
+        } else if (visit == EVisit::LeaveOne) {
+            budget = 1;
+        }
+        return visit == EVisit::Done || visit == EVisit::LeaveOne;
+    }
+
+    void Release() noexcept override {
+        std::lock_guard lock(Lock);
+        ++Released;
+        ReleaseThread = std::this_thread::get_id();
+    }
+
+    const std::vector<EVisit> Script;
+    std::mutex Lock;
+    std::condition_variable Changed;
+};
+
+// A reader state on an exporter of its own, without a driver. The test starts and stops the exporter.
+// The state's reference to the registry reports its release, and the nodes a test adds live as long
+// as the fixture, so they outlive the last pass whatever the test does.
+class TReaderState {
+public:
+    explicit TReaderState(std::shared_ptr<TFakeMetricRegistry> registry = std::make_shared<TFakeMetricRegistry>(),
+        std::chrono::milliseconds interval = std::chrono::milliseconds(1))
+        : Registry(std::move(registry))
+        , Exporter(std::make_shared<TMetricExporter>(TMetricExporter::TScope{}, interval))
+        , Metrics(TReaderMetrics::Create(Exporter,
+            std::shared_ptr<NMetrics::IMetricRegistry>(Registry.get(), [released = RegistryReleased](NMetrics::IMetricRegistry*) mutable {
+                released.SetValue(std::this_thread::get_id());
+            }),
+            {}))
+    {}
+
+    ~TReaderState() {
+        if (Exporter) {
+            Exporter->Stop();
+        }
+    }
+
+    TCountingNode& AddNode(std::vector<EVisit> script = {}) {
+        return *Nodes.emplace_back(std::make_unique<TCountingNode>(*Metrics, std::move(script)));
+    }
+
+    // The thread on which the state let go of the registry; fails when that does not happen within 30 s.
+    std::thread::id WaitRegistryReleased() const {
+        UNIT_ASSERT(RegistryReleased.GetFuture().Wait(TDuration::Seconds(30)));
+        return RegistryReleased.GetFuture().GetValue();
+    }
+
+    const std::shared_ptr<TFakeMetricRegistry> Registry;
+    const NThreading::TPromise<std::thread::id> RegistryReleased = NThreading::NewPromise<std::thread::id>();
+    std::shared_ptr<TMetricExporter> Exporter;
+    std::vector<std::unique_ptr<TCountingNode>> Nodes;
+    std::shared_ptr<TReaderMetrics> Metrics;
+};
+
+std::int64_t ExportedValue(const TFakeMetricRegistry& registry, const std::string& name,
+    const NMetrics::TLabels& labels = UnitTopicLabels)
+{
+    const auto counter = registry.GetCounter(name, labels);
+    return counter ? counter->Get() : 0;
+}
+
+// Waits until each of `names` holds `value` on the unit topic.
+bool WaitValues(const TFakeMetricRegistry& registry, const std::vector<std::string>& names, std::int64_t value) {
+    return registry.WaitUntil([&] {
+        for (const auto& name : names) {
+            if (ExportedValue(registry, name) != value) {
+                return false;
+            }
+        }
+        return true;
+    });
+}
+
+TIntrusivePtr<TPartitionStreamImpl<false>> MakePartitionStream(TReaderMetrics& metrics) {
+    TReadSessionSettings settings;
+    auto events = std::make_shared<TReadSessionEventsQueue<false>>(settings);
+    auto context = MakeWithCallbackContext<TSingleClusterReadSessionImpl<false>>(
+        settings, "", "read-session", "", TLog{}, nullptr, events, nullptr, 1, 1);
+    auto partition = MakeIntrusive<TPartitionStreamImpl<false>>(
+        ui64{1}, UnitTopic, "read-session", 0, 1, 0, std::nullopt, context);
+    partition->SetMetricsTopic(metrics.GetTopic(UnitTopic));
+    return partition;
+}
+
+TReadSessionSettings MakeReadSettings(TTopicSdkTestSetup& setup, const std::string& readerName,
+                                      std::optional<ui64> partitionId = std::nullopt) {
+    TTopicReadSettings topic(setup.GetTopicPath());
+    if (partitionId) {
+        topic.AppendPartitionIds(*partitionId);
+    }
+    return TReadSessionSettings()
+        .ConsumerName(setup.GetConsumerName())
+        .AppendTopics(std::move(topic))
+        .ReaderName(readerName);
+}
+
+NMetrics::TLabels MakeTopicLabels(TTopicSdkTestSetup& setup, const std::string& topicPath) {
+    return {
+        {"endpoint", setup.GetEndpoint()},
+        {"database", setup.GetDatabase()},
+        {"consumer", setup.GetConsumerName()},
+        {"reader.name", std::string(ReaderName)},
+        {"topic", topicPath},
+    };
+}
+
+void WaitCounters(const TFakeMetricRegistry& registry, const NMetrics::TLabels& labels, std::int64_t value) {
+    for (const auto& name : TopicCounterMetrics) {
+        UNIT_ASSERT_C(registry.WaitCounter(name, labels, value), name);
+    }
+}
+
+void AssertCounters(const TFakeMetricRegistry& registry, const NMetrics::TLabels& labels, std::int64_t value) {
+    for (const auto& name : TopicCounterMetrics) {
+        const auto counter = registry.GetCounter(name, labels);
+        UNIT_ASSERT_C(counter, name);
+        UNIT_ASSERT_VALUES_EQUAL_C(counter->Get(), value, name);
+    }
+}
+
+TReadSessionEvent::TEvent GetNextEvent(IReadSession& reader) {
+    UNIT_ASSERT_C(reader.WaitEvent().Wait(TDuration::Seconds(10)), "Timed out waiting for a read session event");
+    auto event = reader.GetEvent(false);
+    UNIT_ASSERT(event);
+    return std::move(*event);
+}
+
+void ExpectPartitionStart(IReadSession& reader) {
+    const auto event = GetNextEvent(reader);
+    UNIT_ASSERT_C(std::holds_alternative<TReadSessionEvent::TStartPartitionSessionEvent>(event), DebugString(event));
+}
+
+std::string ConfirmPartitionStart(IReadSession& reader) {
+    auto event = GetNextEvent(reader);
+    auto* start = std::get_if<TReadSessionEvent::TStartPartitionSessionEvent>(&event);
+    UNIT_ASSERT_C(start, DebugString(event));
+    start->Confirm();
+    return start->GetPartitionSession()->GetTopicPath();
+}
+
+void ExpectDuplicateName(IReadSession& reader) {
+    const auto event = GetNextEvent(reader);
+    const auto* closed = std::get_if<TSessionClosedEvent>(&event);
+    UNIT_ASSERT_C(closed, DebugString(event));
+    const auto issues = closed->GetIssues().ToString();
+    UNIT_ASSERT_EQUAL_C(closed->GetStatus(), EStatus::BAD_REQUEST, issues);
+    const std::string readerName(ReaderName);
+    UNIT_ASSERT_STRING_CONTAINS(issues, readerName);
+}
+
+// Polls with GetEvents, so the tests that use it check the delivery counted there.
+std::string ReadAndCommit(IReadSession& reader, std::uint64_t messageCount) {
+    const TInstant deadline = TDuration::Seconds(60).ToDeadLine();
+    std::string topicPath;
+    for (;;) {
+        UNIT_ASSERT_C(reader.WaitEvent().Wait(deadline), "Timed out reading and committing messages");
+        for (auto& event : reader.GetEvents(false)) {
+            if (auto* start = std::get_if<TReadSessionEvent::TStartPartitionSessionEvent>(&event)) {
+                topicPath = start->GetPartitionSession()->GetTopicPath();
+                start->Confirm();
+            } else if (auto* data = std::get_if<TReadSessionEvent::TDataReceivedEvent>(&event)) {
+                data->Commit();
+            } else if (auto* ack = std::get_if<TReadSessionEvent::TCommitOffsetAcknowledgementEvent>(&event)) {
+                if (ack->GetCommittedOffset() == messageCount) {
+                    return topicPath;
+                }
+            } else {
+                UNIT_FAIL("Unexpected event: " << DebugString(event));
+            }
+        }
+    }
+}
+
+void CheckRegistryThreads(const std::string& testCaseName, bool inlineExecutor) {
+    TTopicSdkTestSetup setup(testCaseName);
+    setup.Write("message");
+
+    TThreadLog log;
+    auto registry = std::make_shared<TRecordingMetricRegistry>();
+    registry->OnCounter = [&log](const std::string&, std::shared_ptr<NMetrics::ICounter> counter)
+        -> std::shared_ptr<NMetrics::ICounter>
+    {
+        log.Record();
+        return std::make_shared<TCallbackCounter>(std::move(counter), [&log] { log.Record(); });
+    };
+
+    auto config = setup.MakeDriverConfig();
+    config.SetMetricRegistry(registry);
+    if (inlineExecutor) {
+        config.SetExecutor(CreateSyncExecutor());
+    }
+    TDriver driver(config);
+    auto reader = TTopicClient(driver).CreateReadSession(MakeReadSettings(setup, std::string(ReaderName)));
+    const auto labels = MakeTopicLabels(setup, ReadAndCommit(*reader, 1));
+    reader->Close(TDuration::Seconds(10));
+
+    WaitCounters(*registry, labels, 1);
+    reader.reset();
+    driver.Stop(true);
+
+    const auto threads = log.GetThreads();
+    UNIT_ASSERT(!threads.empty());
+    UNIT_ASSERT(!threads.contains(std::this_thread::get_id()));
+    UNIT_ASSERT_VALUES_EQUAL(log.GetCompletionThreadCalls(), 0u);
+}
+
+} // namespace
+
+Y_UNIT_TEST_SUITE(ReaderMetrics) {
+    Y_UNIT_TEST(ExportDrainsAccumulatedDeltasInOneAdd) {
+        TReaderState state;
+        auto topic = state.Metrics->GetTopic(UnitTopic);
+        state.Metrics->GetTopic("/Root/idle");
+        topic->ReceivedMessages.Add(1);
+        topic->ReceivedMessages.Add(2);
+        topic->DeliveredMessages.Add(3);
+        topic->DeliveredMessages.Add(4);
+        topic->CommitQueued.Add(5);
+        topic->CommitQueued.Add(6);
+
+        state.Exporter->Start();
+        state.Exporter->Stop();
+
+        const std::map<std::string, std::int64_t> expected{
+            {ReceivedMessagesMetric, 3},
+            {DeliveredMessagesMetric, 7},
+            {CommitQueuedMetric, 11},
+        };
+        for (const auto& [name, value] : expected) {
+            const auto counter = state.Registry->GetCounter(name, UnitTopicLabels);
+            UNIT_ASSERT_C(counter, name);
+            UNIT_ASSERT_VALUES_EQUAL_C(counter->Get(), value, name);
+            UNIT_ASSERT_VALUES_EQUAL_C(counter->AddCalls(), 1u, name);
+        }
+        UNIT_ASSERT(!state.Registry->GetCounter(CommitAcknowledgedMetric, UnitTopicLabels));
+        for (const auto& name : TopicCounterMetrics) {
+            UNIT_ASSERT_C(!state.Registry->GetCounter(name, {{"topic", "/Root/idle"}}), name);
+        }
+    }
+
+    Y_UNIT_TEST(ValuesRecordedDuringExportReachNextPass) {
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        TReaderState state(registry);
+        auto topic = state.Metrics->GetTopic(UnitTopic);
+        registry->OnCounter = [topic](const std::string& name, std::shared_ptr<NMetrics::ICounter> counter)
+            -> std::shared_ptr<NMetrics::ICounter>
+        {
+            if (name != ReceivedMessagesMetric) {
+                return counter;
+            }
+            return std::make_shared<TCallbackCounter>(std::move(counter), [topic, recorded = false]() mutable {
+                if (!std::exchange(recorded, true)) {
+                    topic->ReceivedMessages.Add(2);
+                }
+            });
+        };
+        state.Exporter->Start();
+
+        topic->ReceivedMessages.Add(1);
+        UNIT_ASSERT(registry->WaitCounter(ReceivedMessagesMetric, UnitTopicLabels, 3));
+        state.Exporter->Stop();
+
+        const auto counter = registry->GetCounter(ReceivedMessagesMetric, UnitTopicLabels);
+        UNIT_ASSERT_VALUES_EQUAL(counter->Get(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(counter->AddCalls(), 2u);
+    }
+
+    Y_UNIT_TEST(RegistrationFailureKeepsDeltaUntilRegistered) {
+        std::map<std::string, int> registrations;
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        registry->OnCounter = [&registrations](const std::string& name, std::shared_ptr<NMetrics::ICounter> counter)
+            -> std::shared_ptr<NMetrics::ICounter>
+        {
+            if (++registrations[name] == 1 && name == ReceivedMessagesMetric) {
+                throw std::runtime_error("registration failed");
+            }
+            return counter;
+        };
+        TReaderState state(registry);
+        auto topic = state.Metrics->GetTopic(UnitTopic);
+        topic->ReceivedMessages.Add(5);
+        topic->DeliveredMessages.Add(5);
+        topic->CommitQueued.Add(5);
+        topic->CommitAcknowledged.Add(5);
+        state.Exporter->Start();
+
+        UNIT_ASSERT(WaitValues(*registry, TopicCounterMetrics, 5));
+        state.Exporter->Stop();
+
+        for (const auto& name : TopicCounterMetrics) {
+            const auto counter = registry->GetCounter(name, UnitTopicLabels);
+            UNIT_ASSERT_VALUES_EQUAL_C(counter->Get(), 5, name);
+            UNIT_ASSERT_VALUES_EQUAL_C(counter->AddCalls(), 1u, name);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(registrations.at(ReceivedMessagesMetric), 2);
+        UNIT_ASSERT_VALUES_EQUAL(registrations.at(DeliveredMessagesMetric), 1);
+    }
+
+    Y_UNIT_TEST(RefusedCounterIsNotRequestedAgain) {
+        std::map<std::string, int> requests;
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        registry->OnCounter = [&requests](const std::string& name, std::shared_ptr<NMetrics::ICounter> counter)
+            -> std::shared_ptr<NMetrics::ICounter>
+        {
+            ++requests[name];
+            return name == DeliveredMessagesMetric ? nullptr : counter;
+        };
+        TReaderState state(registry);
+        auto topic = state.Metrics->GetTopic(UnitTopic);
+        const auto record = [&topic] {
+            topic->ReceivedMessages.Add(5);
+            topic->DeliveredMessages.Add(5);
+            topic->CommitQueued.Add(5);
+            topic->CommitAcknowledged.Add(5);
+        };
+        const std::vector<std::string> provided{ReceivedMessagesMetric, CommitQueuedMetric, CommitAcknowledgedMetric};
+        state.Exporter->Start();
+
+        record();
+        UNIT_ASSERT(WaitValues(*registry, provided, 5));
+        record();
+        UNIT_ASSERT(WaitValues(*registry, provided, 10));
+        state.Exporter->Stop();
+
+        UNIT_ASSERT_VALUES_EQUAL(requests.at(DeliveredMessagesMetric), 1);
+    }
+
+    Y_UNIT_TEST(ThrownRegistrationIsNotRepeatedInTheSameCycle) {
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        TReaderState state(registry, std::chrono::hours(1));
+        auto topic = state.Metrics->GetTopic(UnitTopic);
+        auto& node = state.AddNode({EVisit::LeaveOne}); // enlisted after the topic: the last pass visits it first
+        auto thrown = NThreading::NewPromise();
+        int cycleRequests = 0;
+        registry->OnCounter = [&](const std::string&, std::shared_ptr<NMetrics::ICounter> counter)
+            -> std::shared_ptr<NMetrics::ICounter>
+        {
+            if (!node.Final && ++cycleRequests == 1) {
+                thrown.SetValue();
+                throw std::runtime_error("registration failed");
+            }
+            return counter;
+        };
+        topic->ReceivedMessages.Add(1);
+        topic->DeliveredMessages.Add(1);
+        node.MarkDirty(); // marked last: visited first, it leaves the topic one unit
+        state.Exporter->Start();
+
+        UNIT_ASSERT(thrown.GetFuture().Wait(TDuration::Seconds(30)));
+        state.Exporter->Stop();
+
+        // The throw spent the only unit: the cycle neither repeats it nor registers DeliveredMessages.
+        UNIT_ASSERT_VALUES_EQUAL(cycleRequests, 1);
+    }
+
+    Y_UNIT_TEST(FailedAddDropsTheDeltaInFlight) {
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        registry->OnCounter = [](const std::string& name, std::shared_ptr<NMetrics::ICounter> counter)
+            -> std::shared_ptr<NMetrics::ICounter>
+        {
+            if (name != ReceivedMessagesMetric) {
+                return counter;
+            }
+            return std::make_shared<TCallbackCounter>(std::move(counter), [failed = false]() mutable {
+                if (!std::exchange(failed, true)) {
+                    throw std::runtime_error("update failed after applying the delta");
+                }
+            });
+        };
+        TReaderState state(registry);
+        auto topic = state.Metrics->GetTopic(UnitTopic);
+        state.Exporter->Start();
+
+        topic->ReceivedMessages.Add(5);
+        UNIT_ASSERT(registry->WaitCounter(ReceivedMessagesMetric, UnitTopicLabels, 5));
+        topic->ReceivedMessages.Add(2);
+        UNIT_ASSERT(registry->WaitCounter(ReceivedMessagesMetric, UnitTopicLabels, 7));
+        state.Exporter->Stop();
+
+        UNIT_ASSERT_VALUES_EQUAL(ExportedValue(*registry, ReceivedMessagesMetric), 7);
+    }
+
+    Y_UNIT_TEST(PartlyAppliedDefaultAddIsNotRepeated) {
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        registry->OnCounter = [](const std::string& name, std::shared_ptr<NMetrics::ICounter> counter)
+            -> std::shared_ptr<NMetrics::ICounter>
+        {
+            if (name != ReceivedMessagesMetric) {
+                return counter;
+            }
+            return std::make_shared<TIncOnlyCounter>(std::move(counter));
+        };
+        TReaderState state(registry);
+        auto topic = state.Metrics->GetTopic(UnitTopic);
+        state.Exporter->Start();
+
+        topic->ReceivedMessages.Add(5);
+        UNIT_ASSERT(registry->WaitCounter(ReceivedMessagesMetric, UnitTopicLabels, 2));
+        state.Exporter->Stop();
+
+        UNIT_ASSERT_VALUES_EQUAL(ExportedValue(*registry, ReceivedMessagesMetric), 2);
+    }
+
+    Y_UNIT_TEST(LargeDeltaIsOfferedOneTurnAtATime) {
+        constexpr std::int64_t turn = TMetricExporter::WorkPerTurn;
+        std::vector<std::int64_t> totals; // the exported value after each Add; read after Stop()
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        registry->OnCounter = [&registry, &totals](const std::string& name, std::shared_ptr<NMetrics::ICounter> counter)
+            -> std::shared_ptr<NMetrics::ICounter>
+        {
+            if (name != ReceivedMessagesMetric) {
+                return counter;
+            }
+            return std::make_shared<TCallbackCounter>(std::move(counter), [&registry, &totals] {
+                totals.push_back(ExportedValue(*registry, ReceivedMessagesMetric));
+            });
+        };
+        TReaderState state(registry);
+        state.Metrics->GetTopic(UnitTopic)->ReceivedMessages.Add(3 * turn);
+        state.Exporter->Start();
+
+        UNIT_ASSERT(registry->WaitCounter(ReceivedMessagesMetric, UnitTopicLabels, 3 * turn));
+        state.Exporter->Stop();
+
+        // The registration takes the first unit of the first turn.
+        const std::vector<std::int64_t> expected{turn - 1, 2 * turn - 1, 3 * turn - 1, 3 * turn};
+        UNIT_ASSERT(totals == expected);
+    }
+
+    Y_UNIT_TEST(FinalPassDropsDeltaOfAnUnregisteredCounter) {
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        registry->OnCounter = [](const std::string&, std::shared_ptr<NMetrics::ICounter>)
+            -> std::shared_ptr<NMetrics::ICounter>
+        {
+            throw std::runtime_error("registration failed");
+        };
+        TReaderState state(registry);
+        state.Metrics->GetTopic(UnitTopic)->ReceivedMessages.Add(3);
+        state.Metrics.reset();
+        state.Exporter->Start();
+
+        UNIT_ASSERT(state.WaitRegistryReleased() != std::this_thread::get_id());
+        state.Exporter->Stop();
+    }
+
+    Y_UNIT_TEST(RetiredStateRetriesItsFinalZeroUntilItSucceeds) {
+        TReaderState state;
+        auto& node = state.AddNode({EVisit::Refuse, EVisit::Refuse});
+        node.MarkDirty();
+        state.Metrics.reset();
+        state.Exporter->Start();
+
+        UNIT_ASSERT(state.WaitRegistryReleased() != std::this_thread::get_id());
+        state.Exporter->Stop();
+
+        UNIT_ASSERT_VALUES_EQUAL(node.Final, 3u);
+        UNIT_ASSERT_VALUES_EQUAL(node.Regular, 0u);
+        UNIT_ASSERT_VALUES_EQUAL(node.Released, 0u);
+    }
+
+    Y_UNIT_TEST(PassVisitsOnlyMarkedNodes) {
+        TReaderState state;
+        auto& a = state.AddNode();
+        auto& b = state.AddNode();
+        state.Exporter->Start();
+
+        a.MarkDirty();
+        UNIT_ASSERT(a.WaitVisits(1));
+        b.MarkDirty();
+        UNIT_ASSERT(b.WaitVisits(1));
+        a.MarkDirty();
+        UNIT_ASSERT(a.WaitVisits(2));
+        state.Exporter->Stop();
+
+        UNIT_ASSERT_VALUES_EQUAL(a.Regular, 2u);
+        UNIT_ASSERT_VALUES_EQUAL(b.Regular, 1u);
+    }
+
+    Y_UNIT_TEST(OutOfBudgetNodeContinuesInTheSameCycle) {
+        TReaderState state(std::make_shared<TFakeMetricRegistry>(), std::chrono::hours(1));
+        auto& node = state.AddNode({EVisit::Exhaust, EVisit::Exhaust});
+        state.Exporter->Start();
+
+        node.MarkDirty();
+        UNIT_ASSERT(node.WaitVisits(3));
+        state.Exporter->Stop();
+    }
+
+    Y_UNIT_TEST(ThrowingNodeDoesNotStopOtherNodes) {
+        TReaderState state(std::make_shared<TFakeMetricRegistry>(), std::chrono::hours(1));
+        auto& a = state.AddNode({EVisit::Throw});
+        auto& b = state.AddNode();
+        b.MarkDirty();
+        a.MarkDirty(); // the stack of marked nodes is visited from the top: A first
+        state.Exporter->Start();
+
+        UNIT_ASSERT(b.WaitVisits(1));
+        state.Exporter->Stop();
+
+        // A threw after the last unit of the turn: B gets the next turn, A the next cycle, which Stop() cuts.
+        UNIT_ASSERT_VALUES_EQUAL(a.Regular, 1u);
+        UNIT_ASSERT_VALUES_EQUAL(b.Regular, 1u);
+    }
+
+    Y_UNIT_TEST(StateIsDeletedOnTheExportThread) {
+        auto destroyed = NThreading::NewPromise<std::thread::id>();
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        registry->OnCounter = [destroyed](const std::string& name, std::shared_ptr<NMetrics::ICounter> counter)
+            -> std::shared_ptr<NMetrics::ICounter>
+        {
+            if (name != ReceivedMessagesMetric) {
+                return counter;
+            }
+            return std::make_shared<TCallbackCounter>(std::move(counter), [] {}, [destroyed]() mutable {
+                destroyed.TrySetValue(std::this_thread::get_id());
+            });
+        };
+        TReaderState state(registry);
+        state.Exporter->Start();
+
+        state.Metrics->GetTopic(UnitTopic)->ReceivedMessages.Add(1);
+        UNIT_ASSERT(registry->WaitCounter(ReceivedMessagesMetric, UnitTopicLabels, 1));
+        state.Metrics.reset();
+        UNIT_ASSERT(destroyed.GetFuture().Wait(TDuration::Seconds(30)));
+        UNIT_ASSERT(destroyed.GetFuture().GetValue() != std::this_thread::get_id());
+        state.Exporter->Stop();
+    }
+
+    Y_UNIT_TEST(StopPublishesWhatWasRecordedInTheCoolDown) {
+        TReaderState state(std::make_shared<TFakeMetricRegistry>(), std::chrono::hours(1));
+        auto topic = state.Metrics->GetTopic(UnitTopic);
+        state.Exporter->Start();
+
+        topic->ReceivedMessages.Add(1);
+        UNIT_ASSERT(state.Registry->WaitCounter(ReceivedMessagesMetric, UnitTopicLabels, 1));
+        topic->ReceivedMessages.Add(2);
+        state.Exporter->Stop();
+
+        const auto counter = state.Registry->GetCounter(ReceivedMessagesMetric, UnitTopicLabels);
+        UNIT_ASSERT_VALUES_EQUAL(counter->Get(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(counter->AddCalls(), 2u);
+    }
+
+    Y_UNIT_TEST(StopVisitsEveryNodeOnceAndReleasesIt) {
+        TReaderState state;
+        auto& a = state.AddNode();
+        auto& b = state.AddNode();
+        state.Exporter->Start();
+
+        a.MarkDirty();
+        UNIT_ASSERT(a.WaitVisits(1));
+        state.Metrics->GetTopic(UnitTopic)->ReceivedMessages.Add(1);
+        UNIT_ASSERT(state.Registry->WaitCounter(ReceivedMessagesMetric, UnitTopicLabels, 1));
+        state.Exporter->Stop();
+
+        for (const auto* node : {&a, &b}) {
+            UNIT_ASSERT_VALUES_EQUAL(node->Final, 1u);
+            UNIT_ASSERT_VALUES_EQUAL(node->Released, 1u);
+            UNIT_ASSERT(node->ReleaseThread != std::this_thread::get_id());
+        }
+        UNIT_ASSERT(state.RegistryReleased.HasValue());
+    }
+
+    Y_UNIT_TEST(StateReleasedAfterStopIsPlainMemory) {
+        TReaderState state;
+        auto topic = state.Metrics->GetTopic(UnitTopic);
+        state.Exporter->Start();
+
+        topic->ReceivedMessages.Add(1);
+        UNIT_ASSERT(state.Registry->WaitCounter(ReceivedMessagesMetric, UnitTopicLabels, 1));
+        state.Exporter->Stop();
+        topic->ReceivedMessages.Add(2);
+
+        const std::weak_ptr<TMetricExporter> exporter = std::exchange(state.Exporter, nullptr);
+        state.Metrics.reset();
+        topic.reset();
+        UNIT_ASSERT(exporter.expired());
+        const auto counter = state.Registry->GetCounter(ReceivedMessagesMetric, UnitTopicLabels);
+        UNIT_ASSERT_VALUES_EQUAL(counter->Get(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(counter->AddCalls(), 1u);
+    }
+
+    Y_UNIT_TEST(CreateReturnsNullOnAStoppedExporter) {
+        TReaderState state;
+        state.Exporter->Start();
+        state.Exporter->Stop();
+
+        UNIT_ASSERT(!TReaderMetrics::Create(state.Exporter, state.Registry, {}));
+    }
+
+    Y_UNIT_TEST(CountDeliveredMessagesAddsLogicalCountOfCompressedEvent) {
+        TReaderState state;
+        const auto partition = MakePartitionStream(*state.Metrics);
+        std::vector<TReadSessionEvent::TDataReceivedEvent::TCompressedMessage> messages;
+        const std::pair<ui64, ui64> offsetsAndCounts[] = {{0, 3}, {3, 1}, {10, 5}};
+        for (const auto& [offset, count] : offsetsAndCounts) {
+            messages.emplace_back(ECodec::GZIP, "", TReadSessionEvent::TDataReceivedEvent::TMessageInformation{
+                offset, "", 0, TInstant::Zero(), TInstant::Zero(), nullptr, nullptr, 0, "", count}, nullptr);
+        }
+        const TReadSessionEvent::TDataReceivedEvent event({}, std::move(messages), partition);
+
+        CountDeliveredMessages(event);
+        state.Exporter->Start();
+        state.Exporter->Stop();
+
+        UNIT_ASSERT_VALUES_EQUAL(ExportedValue(*state.Registry, DeliveredMessagesMetric), 9);
+    }
+
+    Y_UNIT_TEST(CountsReadAndCommittedMessages) {
+        TTopicSdkTestSetup setup(TEST_CASE_NAME);
+        for (int i = 0; i < 3; ++i) {
+            setup.Write("message");
+        }
+
+        auto registry = std::make_shared<TFakeMetricRegistry>();
+        TDriver driver(setup.MakeDriverConfig().SetMetricRegistry(registry));
+        auto reader = TTopicClient(driver).CreateReadSession(MakeReadSettings(setup, std::string(ReaderName)));
+        const auto labels = MakeTopicLabels(setup, ReadAndCommit(*reader, 3));
+
+        WaitCounters(*registry, labels, 3);
+        reader.reset();
+        driver.Stop(true);
+        AssertCounters(*registry, labels, 3);
+    }
+
+    Y_UNIT_TEST(ExportsWithoutPollingEvents) {
+        TTopicSdkTestSetup setup(TEST_CASE_NAME);
+        for (int i = 0; i < 3; ++i) {
+            setup.Write("message");
+        }
+
+        auto topicPath = NThreading::NewPromise<std::string>();
+        TReadSessionSettings::TEventHandlers handlers;
+        handlers.SimpleDataHandlers([topicPath](TReadSessionEvent::TDataReceivedEvent& data) mutable {
+            topicPath.TrySetValue(data.GetPartitionSession()->GetTopicPath());
+        });
+        auto settings = MakeReadSettings(setup, std::string(ReaderName));
+        settings.EventHandlers(handlers);
+
+        auto registry = std::make_shared<TFakeMetricRegistry>();
+        TDriver driver(setup.MakeDriverConfig().SetMetricRegistry(registry));
+        auto reader = TTopicClient(driver).CreateReadSession(settings);
+
+        UNIT_ASSERT(topicPath.GetFuture().Wait(TDuration::Seconds(60)));
+        const auto labels = MakeTopicLabels(setup, topicPath.GetFuture().GetValue());
+        UNIT_ASSERT(registry->WaitCounter(ReceivedMessagesMetric, labels, 3));
+        UNIT_ASSERT_VALUES_EQUAL(registry->GetCounter(ReceivedMessagesMetric, labels)->Get(), 3);
+    }
+
+    // Reads three messages with GetEvent and keeps the data events, destroys the reader and stops the
+    // driver. The registry does not keep its instruments; the delivered.messages one reports its
+    // destruction. The kept events are then counted as a late handler would count them, after the
+    // driver object is gone.
+    Y_UNIT_TEST(DriverStopPublishesAndDetachesALiveStateAndIgnoresLaterHooks) {
+        TTopicSdkTestSetup setup(TEST_CASE_NAME);
+        for (int i = 0; i < 3; ++i) {
+            setup.Write("message");
+        }
+
+        std::atomic<int> calls = 0;
+        auto destroyed = NThreading::NewPromise<std::thread::id>();
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        registry->OnCounter = [&calls, destroyed](const std::string& name, std::shared_ptr<NMetrics::ICounter> counter)
+            -> std::shared_ptr<NMetrics::ICounter>
+        {
+            ++calls;
+            return std::make_shared<TCallbackCounter>(std::move(counter), [&calls] { ++calls; },
+                [destroyed, delivered = name == DeliveredMessagesMetric]() mutable {
+                    if (delivered) {
+                        destroyed.TrySetValue(std::this_thread::get_id());
+                    }
+                });
+        };
+
+        std::vector<TReadSessionEvent::TDataReceivedEvent> events;
+        NMetrics::TLabels labels;
+        int callsAtStop = 0;
+        {
+            TDriver driver(setup.MakeDriverConfig().SetMetricRegistry(registry));
+            auto reader = TTopicClient(driver).CreateReadSession(MakeReadSettings(setup, std::string(ReaderName)));
+            labels = MakeTopicLabels(setup, ConfirmPartitionStart(*reader));
+            for (size_t messages = 0; messages < 3;) {
+                auto event = GetNextEvent(*reader);
+                auto* data = std::get_if<TReadSessionEvent::TDataReceivedEvent>(&event);
+                UNIT_ASSERT_C(data, DebugString(event));
+                messages += data->GetMessagesCount();
+                events.push_back(std::move(*data));
+            }
+            reader.reset();
+            driver.Stop(true);
+
+            UNIT_ASSERT_VALUES_EQUAL(ExportedValue(*registry, ReceivedMessagesMetric, labels), 3);
+            UNIT_ASSERT_VALUES_EQUAL(ExportedValue(*registry, DeliveredMessagesMetric, labels), 3);
+            UNIT_ASSERT(destroyed.HasValue());
+            UNIT_ASSERT(destroyed.GetFuture().GetValue() != std::this_thread::get_id());
+            callsAtStop = calls.load();
+        }
+        for (const auto& event : events) {
+            CountDeliveredMessages(event);
+        }
+        events.clear();
+        UNIT_ASSERT_VALUES_EQUAL(calls.load(), callsAtStop);
+        UNIT_ASSERT_VALUES_EQUAL(ExportedValue(*registry, DeliveredMessagesMetric, labels), 3);
+    }
+
+    Y_UNIT_TEST(ClosedSessionDoesNotBlockDriverStop) {
+        TTopicSdkTestSetup setup(TEST_CASE_NAME);
+        for (int i = 0; i < 3; ++i) {
+            setup.Write("message");
+        }
+
+        auto registry = std::make_shared<TFakeMetricRegistry>();
+        TDriver driver(setup.MakeDriverConfig().SetMetricRegistry(registry));
+        auto reader = TTopicClient(driver).CreateReadSession(MakeReadSettings(setup, std::string(ReaderName)));
+        const auto labels = MakeTopicLabels(setup, ReadAndCommit(*reader, 3));
+
+        reader->Close(TDuration::Zero());
+        driver.Stop(true);
+        AssertCounters(*registry, labels, 3);
+        reader.reset();
+    }
+
+    Y_UNIT_TEST(NoMetricsWithoutReaderName) {
+        TTopicSdkTestSetup setup(TEST_CASE_NAME);
+        setup.Write("message");
+
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        std::atomic<bool> registered = false;
+        registry->OnCounter = [&](const std::string&, std::shared_ptr<NMetrics::ICounter> counter) {
+            registered = true;
+            return counter;
+        };
+        TDriver driver(setup.MakeDriverConfig().SetMetricRegistry(registry));
+        auto reader = TTopicClient(driver).CreateReadSession(MakeReadSettings(setup, ""));
+        ReadAndCommit(*reader, 1);
+        reader->Close(TDuration::Zero());
+        driver.Stop(true); // the last pass: any state of this reader has been exported by now
+
+        UNIT_ASSERT(!registered);
+    }
+
+    Y_UNIT_TEST(DuplicateNameOnSharedRegistryIsRejectedAcrossDrivers) {
+        TTopicSdkTestSetup setup(TEST_CASE_NAME, TTopicSdkTestSetup::MakeServerSettings(), false);
+        setup.CreateTopic(TEST_TOPIC, TEST_CONSUMER, 2);
+
+        auto registry = std::make_shared<TFakeMetricRegistry>();
+        TDriver firstDriver(setup.MakeDriverConfig().SetMetricRegistry(registry));
+        TDriver secondDriver(setup.MakeDriverConfig().SetMetricRegistry(registry));
+        auto first = TTopicClient(firstDriver).CreateReadSession(MakeReadSettings(setup, std::string(ReaderName), 0));
+        ExpectPartitionStart(*first);
+
+        auto second = TTopicClient(secondDriver).CreateReadSession(MakeReadSettings(setup, std::string(ReaderName), 1));
+        ExpectDuplicateName(*second);
+    }
+
+    Y_UNIT_TEST(NameIsReusableOnlyAfterOwningSessionIsDestroyed) {
+        TTopicSdkTestSetup setup(TEST_CASE_NAME);
+        auto registry = std::make_shared<TFakeMetricRegistry>();
+        TDriver driver(setup.MakeDriverConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        const auto settings = MakeReadSettings(setup, std::string(ReaderName));
+        auto first = client.CreateReadSession(settings);
+        ExpectPartitionStart(*first);
+        first->Close(TDuration::Zero());
+
+        auto duplicate = client.CreateReadSession(settings);
+        ExpectDuplicateName(*duplicate);
+        first.reset();
+
+        auto replacement = client.CreateReadSession(settings);
+        ExpectPartitionStart(*replacement);
+    }
+
+    Y_UNIT_TEST(SameNameOnDifferentRegistriesIsAllowed) {
+        TTopicSdkTestSetup setup(TEST_CASE_NAME, TTopicSdkTestSetup::MakeServerSettings(), false);
+        setup.CreateTopic(TEST_TOPIC, TEST_CONSUMER, 2);
+
+        TDriver firstDriver(setup.MakeDriverConfig().SetMetricRegistry(std::make_shared<TFakeMetricRegistry>()));
+        TDriver secondDriver(setup.MakeDriverConfig().SetMetricRegistry(std::make_shared<TFakeMetricRegistry>()));
+        auto first = TTopicClient(firstDriver).CreateReadSession(MakeReadSettings(setup, std::string(ReaderName), 0));
+        auto second = TTopicClient(secondDriver).CreateReadSession(MakeReadSettings(setup, std::string(ReaderName), 1));
+        ExpectPartitionStart(*first);
+        ExpectPartitionStart(*second);
+    }
+
+    Y_UNIT_TEST(EmptyNamesOnTheSameRegistryAreAllowed) {
+        TTopicSdkTestSetup setup(TEST_CASE_NAME, TTopicSdkTestSetup::MakeServerSettings(), false);
+        setup.CreateTopic(TEST_TOPIC, TEST_CONSUMER, 2);
+
+        TDriver driver(setup.MakeDriverConfig().SetMetricRegistry(std::make_shared<TFakeMetricRegistry>()));
+        TTopicClient client(driver);
+        auto first = client.CreateReadSession(MakeReadSettings(setup, "", 0));
+        auto second = client.CreateReadSession(MakeReadSettings(setup, "", 1));
+        ExpectPartitionStart(*first);
+        ExpectPartitionStart(*second);
+    }
+
+    Y_UNIT_TEST(RecreatedReaderSharesTheSeriesWithAPendingHandlerOfTheOldOne) {
+        TTopicSdkTestSetup setup(TEST_CASE_NAME);
+        setup.Write("message");
+
+        auto registry = std::make_shared<TFakeMetricRegistry>();
+        TDriver driver(setup.MakeDriverConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        auto executor = std::make_shared<TStoringExecutor>();
+        auto settings = MakeReadSettings(setup, std::string(ReaderName));
+        settings.EventHandlers_.HandlersExecutor(executor).DataReceivedHandler([](TReadSessionEvent::TDataReceivedEvent&) {});
+        auto oldReader = client.CreateReadSession(settings);
+        const auto labels = MakeTopicLabels(setup, ConfirmPartitionStart(*oldReader));
+        UNIT_ASSERT(executor->Posted.GetFuture().Wait(TDuration::Seconds(60)));
+        oldReader.reset();
+
+        auto newReader = client.CreateReadSession(MakeReadSettings(setup, std::string(ReaderName)));
+        ConfirmPartitionStart(*newReader);
+        {
+            const auto data = GetNextEvent(*newReader);
+            UNIT_ASSERT_C(std::holds_alternative<TReadSessionEvent::TDataReceivedEvent>(data), DebugString(data));
+            UNIT_ASSERT(registry->WaitCounter(DeliveredMessagesMetric, labels, 1));
+            executor->RunAllTasks();
+            UNIT_ASSERT(registry->WaitCounter(DeliveredMessagesMetric, labels, 2));
+        }
+        newReader.reset();
+        driver.Stop(true);
+
+        UNIT_ASSERT_VALUES_EQUAL(ExportedValue(*registry, ReceivedMessagesMetric, labels), 2);
+        UNIT_ASSERT_VALUES_EQUAL(ExportedValue(*registry, DeliveredMessagesMetric, labels), 2);
+    }
+
+    Y_UNIT_TEST(RegistryAddCanCloseReader) {
+        TTopicSdkTestSetup setup(TEST_CASE_NAME);
+        setup.Write("message");
+
+        TReaderSlot slot;
+        auto closed = NThreading::NewPromise();
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        registry->OnCounter = [&slot, closed](const std::string& name, std::shared_ptr<NMetrics::ICounter> counter)
+            -> std::shared_ptr<NMetrics::ICounter>
+        {
+            if (name != ReceivedMessagesMetric) {
+                return counter;
+            }
+            return std::make_shared<TCallbackCounter>(std::move(counter), [&slot, closed]() mutable {
+                if (auto reader = slot.Get()) {
+                    reader->Close(TDuration::Seconds(10));
+                }
+                closed.TrySetValue();
+            });
+        };
+
+        TDriver driver(setup.MakeDriverConfig().SetMetricRegistry(registry));
+        auto reader = TTopicClient(driver).CreateReadSession(MakeReadSettings(setup, std::string(ReaderName)));
+        slot.Set(reader);
+        ConfirmPartitionStart(*reader);
+
+        UNIT_ASSERT(closed.GetFuture().Wait(TDuration::Seconds(60)));
+        reader.reset();
+    }
+
+    Y_UNIT_TEST(RegistryAddCanCloseReaderWithInlineHandlers) {
+        TTopicSdkTestSetup setup(TEST_CASE_NAME);
+        setup.Write("message");
+
+        TReaderSlot slot;
+        auto closed = NThreading::NewPromise();
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        registry->OnCounter = [&slot, closed](const std::string& name, std::shared_ptr<NMetrics::ICounter> counter)
+            -> std::shared_ptr<NMetrics::ICounter>
+        {
+            if (name != DeliveredMessagesMetric) {
+                return counter;
+            }
+            return std::make_shared<TCallbackCounter>(std::move(counter), [&slot, closed]() mutable {
+                if (auto reader = slot.Get()) {
+                    reader->Close(TDuration::Zero());
+                }
+                closed.TrySetValue();
+            });
+        };
+
+        auto handled = NThreading::NewPromise<ui64>();
+        TReadSessionSettings::TEventHandlers handlers;
+        handlers.HandlersExecutor(CreateSyncExecutor()).DataReceivedHandler(
+            [handled](TReadSessionEvent::TDataReceivedEvent& data) mutable {
+                handled.TrySetValue(data.GetMessages().size());
+            });
+        auto settings = MakeReadSettings(setup, std::string(ReaderName));
+        settings.DecompressionExecutor(CreateSyncExecutor()).EventHandlers(std::move(handlers));
+        TDriver driver(setup.MakeDriverConfig().SetMetricRegistry(registry));
+        auto reader = TTopicClient(driver).CreateReadSession(settings);
+        slot.Set(reader);
+        ConfirmPartitionStart(*reader);
+
+        UNIT_ASSERT(handled.GetFuture().Wait(TDuration::Seconds(60)));
+        UNIT_ASSERT_VALUES_EQUAL(handled.GetFuture().GetValue(), 1u);
+        UNIT_ASSERT(closed.GetFuture().Wait(TDuration::Seconds(60)));
+        reader.reset();
+    }
+
+    Y_UNIT_TEST(RegistryAddMayWaitForAnSdkResponse) {
+        TTopicSdkTestSetup setup(TEST_CASE_NAME);
+        setup.Write("message");
+
+        auto described = NThreading::NewPromise<bool>();
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        TDriver driver(setup.MakeDriverConfig().SetMetricRegistry(registry).SetClientThreadsNum(1));
+        registry->OnCounter = [&driver, &setup, described](const std::string& name, std::shared_ptr<NMetrics::ICounter> counter)
+            -> std::shared_ptr<NMetrics::ICounter>
+        {
+            if (name != ReceivedMessagesMetric) {
+                return counter;
+            }
+            return std::make_shared<TCallbackCounter>(std::move(counter), [&driver, &setup, described]() mutable {
+                if (!described.HasValue()) {
+                    described.SetValue(TTopicClient(driver).DescribeTopic(setup.GetTopicPath()).GetValueSync().IsSuccess());
+                }
+            });
+        };
+        auto reader = TTopicClient(driver).CreateReadSession(MakeReadSettings(setup, std::string(ReaderName)));
+        ConfirmPartitionStart(*reader);
+
+        UNIT_ASSERT(described.GetFuture().Wait(TDuration::Seconds(30)));
+        UNIT_ASSERT(described.GetFuture().GetValue());
+        reader.reset();
+        driver.Stop(true);
+    }
+
+    Y_UNIT_TEST(RegistryAddCanStopTheDriver) {
+        TTopicSdkTestSetup setup(TEST_CASE_NAME);
+        setup.Write("message");
+
+        auto stopped = NThreading::NewPromise();
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        TDriver driver(setup.MakeDriverConfig().SetMetricRegistry(registry));
+        registry->OnCounter = [&driver, stopped](const std::string& name, std::shared_ptr<NMetrics::ICounter> counter)
+            -> std::shared_ptr<NMetrics::ICounter>
+        {
+            if (name != ReceivedMessagesMetric) {
+                return counter;
+            }
+            return std::make_shared<TCallbackCounter>(std::move(counter), [&driver, stopped]() mutable {
+                if (!stopped.HasValue()) {
+                    driver.Stop(true);
+                    stopped.SetValue();
+                }
+            });
+        };
+        auto reader = TTopicClient(driver).CreateReadSession(MakeReadSettings(setup, std::string(ReaderName)));
+        ConfirmPartitionStart(*reader);
+
+        UNIT_ASSERT(stopped.GetFuture().Wait(TDuration::Seconds(30)));
+        reader.reset();
+    }
+
+    Y_UNIT_TEST(TransactionalGetEventsRunsNoRegistryCode) {
+        TTopicSdkTestSetup setup(TEST_CASE_NAME);
+        setup.Write("message");
+
+        TThreadLog log;
+        TReaderSlot slot;
+        std::atomic<bool> gateOpen = false;
+        auto closed = NThreading::NewPromise();
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        registry->OnCounter = [&log, &slot, &gateOpen, closed](const std::string&,
+            std::shared_ptr<NMetrics::ICounter> counter) -> std::shared_ptr<NMetrics::ICounter>
+        {
+            log.Record();
+            return std::make_shared<TCallbackCounter>(std::move(counter), [&log, &slot, &gateOpen, closed]() mutable {
+                log.Record();
+                if (!gateOpen) {
+                    return;
+                }
+                if (auto reader = slot.Get()) {
+                    reader->Close(TDuration::Zero());
+                }
+                closed.TrySetValue();
+            });
+        };
+
+        TDriver driver(setup.MakeDriverConfig().SetMetricRegistry(registry));
+        auto reader = TTopicClient(driver).CreateReadSession(MakeReadSettings(setup, std::string(ReaderName)));
+        slot.Set(reader);
+        ConfirmPartitionStart(*reader);
+
+        NTable::TTableClient tableClient(driver);
+        auto sessionResult = tableClient.GetSession().ExtractValueSync();
+        UNIT_ASSERT_C(sessionResult.IsSuccess(), sessionResult.GetIssues().ToString());
+        auto session = sessionResult.GetSession();
+        auto beginResult = session.BeginTransaction().ExtractValueSync();
+        UNIT_ASSERT_C(beginResult.IsSuccess(), beginResult.GetIssues().ToString());
+        auto transaction = beginResult.GetTransaction();
+        TTransactionBase& tx = transaction;
+
+        UNIT_ASSERT_C(reader->WaitEvent().Wait(TDuration::Seconds(60)), "Timed out waiting for data");
+        const auto events = reader->GetEvents(TReadSessionGetEventSettings().Block(true).Tx(tx));
+        UNIT_ASSERT(!events.empty());
+        for (const auto& event : events) {
+            UNIT_ASSERT_C(std::holds_alternative<TReadSessionEvent::TDataReceivedEvent>(event), DebugString(event));
+        }
+        auto commitResult = transaction.Commit().ExtractValueSync();
+        UNIT_ASSERT_C(commitResult.IsSuccess(), commitResult.GetIssues().ToString());
+
+        gateOpen = true;
+        setup.Write("message");
+        UNIT_ASSERT(closed.GetFuture().Wait(TDuration::Seconds(60)));
+        reader.reset();
+
+        const auto threads = log.GetThreads();
+        UNIT_ASSERT(!threads.empty());
+        UNIT_ASSERT(!threads.contains(std::this_thread::get_id()));
+    }
+
+    Y_UNIT_TEST(RegistryIsNotCalledOnCallerOrGrpcThreads) {
+        CheckRegistryThreads(TEST_CASE_NAME, false);
+    }
+
+    Y_UNIT_TEST(RegistryIsNeverCalledOnDriverThreadsWithInlineExecutor) {
+        CheckRegistryThreads(TEST_CASE_NAME, true);
+    }
+}
+
+} // namespace NYdb::NTopic::NTests

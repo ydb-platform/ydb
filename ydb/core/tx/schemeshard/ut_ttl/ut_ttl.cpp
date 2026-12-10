@@ -1,12 +1,15 @@
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
+#include <ydb/core/base/fulltext.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/datashard/datashard.h>
+#include <ydb/core/tx/sequenceproxy/public/events.h>
 #include <ydb/core/tx/schemeshard/schemeshard_private.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 #include <ydb/core/tx/schemeshard/schemeshard__conditional_erase.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 
 #include <ydb/public/api/protos/ydb_table.pb.h>
+#include <ydb/public/lib/value/value.h>
 
 using namespace NKikimr;
 using namespace NSchemeShard;
@@ -536,6 +539,434 @@ Y_UNIT_TEST_SUITE(TSchemeShardTTLTests) {
         NSchemeShard::CondEraseTestObserver = nullptr;
 
         return lastBatch;
+    }
+
+    struct TCompactPostingRow {
+        bool Added = false;
+        ui64 Gen = 0;
+        TString Segment;
+    };
+
+    THashMap<TString, TVector<TCompactPostingRow>> ReadCompactPostings(
+            TTestActorRuntime& runtime, const TString& tablePath) {
+        THashMap<TString, TVector<TCompactPostingRow>> result;
+
+        const auto description = DescribePath(runtime, tablePath, true, true, true);
+        const auto& pathDesc = description.GetPathDescription();
+        const auto& keys = pathDesc.GetTable().GetKeyColumnNames();
+
+        TVector<TString> columns{keys.begin(), keys.end()};
+        columns.push_back("__ydb_added");
+        columns.push_back("__ydb_segment");
+
+        for (ui64 tablet : GetTableShards(runtime, TTestTxConfig::SchemeShard, tablePath)) {
+            const auto read = ReadTable(runtime, tablet, pathDesc.GetSelf().GetName(),
+                {keys.begin(), keys.end()}, columns);
+            const auto list = NClient::TValue::Create(read)["Result"]["List"];
+            for (size_t i = 0; i < list.Size(); ++i) {
+                const TString token = TString(list[i]["__ydb_token"]);
+
+                TCompactPostingRow row;
+                row.Added = bool(list[i]["__ydb_added"]);
+                row.Gen = ui64(list[i]["__ydb_generation"]);
+                row.Segment = TString(list[i]["__ydb_segment"]);
+
+                result[token].push_back(std::move(row));
+            }
+        }
+
+        return result;
+    }
+
+    THashSet<ui64> CollectCompactDocs(TTestActorRuntime& runtime, const TString& tablePath, bool withRelevance) {
+        THashSet<ui64> docs;
+        const auto postings = ReadCompactPostings(runtime, tablePath);
+
+        for (const auto& [_, rows] : postings) {
+            NKikimr::NFulltext::TMultiDeltaReader reader;
+            reader.Reset(withRelevance, /*sign=*/false);
+            for (const auto& row : rows) {
+                reader.Add(row.Added, TConstArrayRef<ui8>(reinterpret_cast<const ui8*>(row.Segment.data()), row.Segment.size()));
+            }
+            reader.Start();
+
+            ui64 docId = 0;
+            ui32 freq = 0;
+            while (reader.ReadPositive(docId, freq)) {
+                docs.insert(docId);
+            }
+        }
+
+        return docs;
+    }
+
+    void AssertCompactPostingsDeleted(TTestActorRuntime& runtime, const TString& tablePath, bool withRelevance) {
+        UNIT_ASSERT_C(!ReadCompactPostings(runtime, tablePath).empty(), "No posting segments found");
+        UNIT_ASSERT_C(CollectCompactDocs(runtime, tablePath, withRelevance).empty(),
+            "Some documents are still present in the index");
+    }
+
+    ui64 ReadStat(TTestActorRuntime& runtime, const TString& statsPath, const char* column) {
+        const auto description = DescribePath(runtime, statsPath, true, true, true);
+        const auto& pathDesc = description.GetPathDescription();
+        const auto& keys = pathDesc.GetTable().GetKeyColumnNames();
+
+        ui64 result = 0;
+        for (ui64 tablet : GetTableShards(runtime, TTestTxConfig::SchemeShard, statsPath)) {
+            const auto read = ReadTable(runtime, tablet, pathDesc.GetSelf().GetName(),
+                {keys.begin(), keys.end()}, {column});
+            const auto list = NClient::TValue::Create(read)["Result"]["List"];
+            for (size_t i = 0; i < list.Size(); ++i) {
+                result += ui64(list[i][column]);
+            }
+        }
+        return result;
+    }
+
+    void AssertStatsEmpty(TTestActorRuntime& runtime, const TString& statsPath) {
+        const auto description = DescribePath(runtime, statsPath, true, true, true);
+        const auto& pathDesc = description.GetPathDescription();
+        const auto& keys = pathDesc.GetTable().GetKeyColumnNames();
+
+        for (ui64 tablet : GetTableShards(runtime, TTestTxConfig::SchemeShard, statsPath)) {
+            const auto read = ReadTable(runtime, tablet, pathDesc.GetSelf().GetName(),
+                {keys.begin(), keys.end()}, {"__ydb_doc_count", "__ydb_sum_doc_length"});
+            const auto list = NClient::TValue::Create(read)["Result"]["List"];
+            for (size_t i = 0; i < list.Size(); ++i) {
+                UNIT_ASSERT_VALUES_EQUAL(ui64(list[i]["__ydb_doc_count"]), 0u);
+                UNIT_ASSERT_VALUES_EQUAL(ui64(list[i]["__ydb_sum_doc_length"]), 0u);
+            }
+        }
+    }
+
+    enum class ECompactIndexKind {
+        Fulltext,
+        FulltextRelevance,
+        Json,
+    };
+
+    void RunCompactIndexTtlTest(ECompactIndexKind kind) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions()
+            .EnableCompactFulltextIndex(true)
+            .EnableFulltextIndexTtl(true));
+        ui64 txId = 100;
+
+        const TInstant now = TInstant::ParseIso8601("2020-09-18T18:00:00.000000Z");
+        runtime.UpdateCurrentTime(now);
+
+        const bool isJson = kind == ECompactIndexKind::Json;
+        const bool withRelevance = kind == ECompactIndexKind::FulltextRelevance;
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", isJson
+            ? R"(
+                Name: "docs"
+                Columns { Name: "key" Type: "Uint32" }
+                Columns { Name: "payload" Type: "Json" }
+                Columns { Name: "ts" Type: "Timestamp" }
+                KeyColumnNames: ["key"]
+            )"
+            : R"(
+                Name: "docs"
+                Columns { Name: "key" Type: "Uint32" }
+                Columns { Name: "payload" Type: "String" }
+                Columns { Name: "ts" Type: "Timestamp" }
+                KeyColumnNames: ["key"]
+            )");
+        env.TestWaitNotification(runtime, txId);
+
+        constexpr ui32 rowCount = 3;
+        const ui64 expiredAt = (now - TDuration::Hours(2)).MicroSeconds();
+
+        const TVector<TString> payloads = isJson
+            ? TVector<TString>{R"({"a": 1})", R"({"b": 2})", R"({"a": 3})"}
+            : TVector<TString>{"green apple", "red apple", "yellow car"};
+
+        TVector<TCell> cells;
+        cells.reserve(rowCount * 3);
+        for (ui32 key = 0; key < rowCount; ++key) {
+            cells.push_back(TCell::Make(key));
+            cells.emplace_back(payloads[key].data(), payloads[key].size());
+            cells.push_back(TCell::Make(expiredAt));
+        }
+
+        WriteOp(runtime, TTestTxConfig::SchemeShard, ++txId, "/MyRoot/docs", 0,
+            NKikimrDataEvents::TEvWrite_TOperation::OPERATION_UPSERT,
+            {1, 2, 3}, TSerializedCellMatrix(cells, rowCount, 3), true);
+
+        Ydb::Table::TableIndex index;
+        index.set_name("idx");
+        index.add_index_columns("payload");
+        if (isJson) {
+            index.mutable_global_json_index();
+        } else {
+            auto& fulltext = withRelevance
+                ? *index.mutable_global_fulltext_relevance_index()->mutable_fulltext_settings()
+                : *index.mutable_global_fulltext_plain_index()->mutable_fulltext_settings();
+            auto& analyzers = *fulltext.add_columns()->mutable_analyzers();
+            fulltext.mutable_columns()->at(0).set_column("payload");
+            analyzers.set_tokenizer(Ydb::Table::FulltextIndexSettings::WHITESPACE);
+        }
+
+        TestBuildIndex(runtime, ++txId, TTestTxConfig::SchemeShard, "/MyRoot", "/MyRoot/docs", index);
+        env.TestWaitNotification(runtime, txId);
+
+        const TString postingPath = "/MyRoot/docs/idx/indexImplTable";
+        const TString docsPath = "/MyRoot/docs/idx/indexImplDocsTable";
+        const TString statsPath = "/MyRoot/docs/idx/indexImplStatsTable";
+
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, "/MyRoot/docs"), rowCount);
+        UNIT_ASSERT(CountRows(runtime, postingPath) > 0);
+
+        bool erased = false;
+        auto prevObserver = runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvCondEraseResp::EventType) {
+                const auto& response = ev->Get<TEvCondEraseResp>()->Record;
+                if (response.GetStatus() == TEvCondEraseResp::ProtoRecordType::OK) {
+                    erased = true;
+                }
+            }
+            return TTestActorRuntime::EEventAction::PROCESS;
+        });
+
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "docs"
+            TTLSettings {
+              Enabled {
+                ColumnName: "ts"
+                ExpireAfterSeconds: 3600
+              }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        if (!erased) {
+            TDispatchOptions opts;
+            opts.FinalEvents.emplace_back([&erased](IEventHandle&) {
+                return erased;
+            });
+            runtime.DispatchEvents(opts);
+        }
+        runtime.SetObserverFunc(prevObserver);
+
+        UNIT_ASSERT_C(erased, "Conditional erase did not finish");
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, "/MyRoot/docs"), 0);
+
+        // The TTL appends negative delta segments on top of the base segments;
+        // merging all segments must produce no documents for any token.
+        AssertCompactPostingsDeleted(runtime, postingPath, withRelevance);
+
+        if (withRelevance) {
+            UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, docsPath), 0);
+            AssertStatsEmpty(runtime, statsPath);
+        }
+    }
+
+    Y_UNIT_TEST(ConditionalEraseRemovesCompactFulltextIndexDocs) {
+        RunCompactIndexTtlTest(ECompactIndexKind::Fulltext);
+    }
+
+    Y_UNIT_TEST(ConditionalEraseRemovesCompactFulltextRelevanceIndexDocs) {
+        RunCompactIndexTtlTest(ECompactIndexKind::FulltextRelevance);
+    }
+
+    Y_UNIT_TEST(ConditionalEraseRemovesCompactJsonIndexDocs) {
+        RunCompactIndexTtlTest(ECompactIndexKind::Json);
+    }
+
+    // KEYWORD emits one empty token for a non-NULL empty string. The compact
+    // writer indexes that token and counts it in the document length, so TTL
+    // must erase the same posting and decrement the length by one.
+    Y_UNIT_TEST(ConditionalEraseRemovesCompactFulltextEmptyKeywordDoc) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions()
+            .EnableCompactFulltextIndex(true)
+            .EnableFulltextIndexTtl(true));
+        ui64 txId = 100;
+
+        const TInstant now = TInstant::ParseIso8601("2020-09-18T18:00:00.000000Z");
+        runtime.UpdateCurrentTime(now);
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "docs"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "payload" Type: "String" }
+            Columns { Name: "ts" Type: "Timestamp" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        const ui64 expiredAt = (now - TDuration::Hours(2)).MicroSeconds();
+        TVector<TCell> cells;
+        cells.push_back(TCell::Make(0u));
+        cells.emplace_back("", 0);
+        cells.push_back(TCell::Make(expiredAt));
+
+        WriteOp(runtime, TTestTxConfig::SchemeShard, ++txId, "/MyRoot/docs", 0,
+            NKikimrDataEvents::TEvWrite_TOperation::OPERATION_UPSERT,
+            {1, 2, 3}, TSerializedCellMatrix(cells, 1, 3), true);
+
+        Ydb::Table::TableIndex index;
+        index.set_name("idx");
+        index.add_index_columns("payload");
+        auto& fulltext = *index.mutable_global_fulltext_relevance_index()->mutable_fulltext_settings();
+        auto& analyzers = *fulltext.add_columns()->mutable_analyzers();
+        fulltext.mutable_columns()->at(0).set_column("payload");
+        analyzers.set_tokenizer(Ydb::Table::FulltextIndexSettings::KEYWORD);
+
+        TestBuildIndex(runtime, ++txId, TTestTxConfig::SchemeShard, "/MyRoot", "/MyRoot/docs", index);
+        env.TestWaitNotification(runtime, txId);
+
+        const TString postingPath = "/MyRoot/docs/idx/indexImplTable";
+        const TString docsPath = "/MyRoot/docs/idx/indexImplDocsTable";
+        const TString statsPath = "/MyRoot/docs/idx/indexImplStatsTable";
+
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, "/MyRoot/docs"), 1);
+        // The compact writer counts the empty KEYWORD token in the document
+        // length, so the stats must start with one token and one document.
+        UNIT_ASSERT_VALUES_EQUAL(ReadStat(runtime, statsPath, "__ydb_doc_count"), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(ReadStat(runtime, statsPath, "__ydb_sum_doc_length"), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, docsPath), 1);
+
+        bool erased = false;
+        auto prevObserver = runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvCondEraseResp::EventType) {
+                const auto& response = ev->Get<TEvCondEraseResp>()->Record;
+                if (response.GetStatus() == TEvCondEraseResp::ProtoRecordType::OK) {
+                    erased = true;
+                }
+            }
+            return TTestActorRuntime::EEventAction::PROCESS;
+        });
+
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "docs"
+            TTLSettings {
+              Enabled {
+                ColumnName: "ts"
+                ExpireAfterSeconds: 3600
+              }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        if (!erased) {
+            TDispatchOptions opts;
+            opts.FinalEvents.emplace_back([&erased](IEventHandle&) {
+                return erased;
+            });
+            runtime.DispatchEvents(opts);
+        }
+        runtime.SetObserverFunc(prevObserver);
+
+        UNIT_ASSERT_C(erased, "Conditional erase did not finish");
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, "/MyRoot/docs"), 0);
+
+        // The build may not materialize the empty-token posting, but if it did,
+        // the TTL delta must remove it from the merged view.
+        UNIT_ASSERT(CollectCompactDocs(runtime, postingPath, true).empty());
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, docsPath), 0);
+        AssertStatsEmpty(runtime, statsPath);
+    }
+
+    // A row that stops being expired between the scan and the build must stay in
+    // the compact index: the build does not confirm it, and its doc id is dropped
+    // from the delta segment on execution.
+    Y_UNIT_TEST(ConditionalEraseRecheckKeepsUpdatedDocument) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions()
+            .EnableCompactFulltextIndex(true)
+            .EnableFulltextIndexTtl(true));
+        ui64 txId = 100;
+
+        const TInstant now = TInstant::ParseIso8601("2020-09-18T18:00:00.000000Z");
+        runtime.UpdateCurrentTime(now);
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "docs"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "payload" Type: "String" }
+            Columns { Name: "ts" Type: "Timestamp" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        const ui64 expiredAt = (now - TDuration::Hours(2)).MicroSeconds();
+
+        TVector<TCell> cells;
+        cells.push_back(TCell::Make(0));
+        cells.emplace_back("green apple", 11);
+        cells.push_back(TCell::Make(expiredAt));
+        cells.push_back(TCell::Make(1));
+        cells.emplace_back("red apple", 9);
+        cells.push_back(TCell::Make(expiredAt));
+
+        WriteOp(runtime, TTestTxConfig::SchemeShard, ++txId, "/MyRoot/docs", 0,
+            NKikimrDataEvents::TEvWrite_TOperation::OPERATION_UPSERT,
+            {1, 2, 3}, TSerializedCellMatrix(cells, 2, 3), true);
+
+        Ydb::Table::TableIndex index;
+        index.set_name("idx");
+        index.add_index_columns("payload");
+        auto& fulltext = *index.mutable_global_fulltext_plain_index()->mutable_fulltext_settings();
+        auto& analyzers = *fulltext.add_columns()->mutable_analyzers();
+        fulltext.mutable_columns()->at(0).set_column("payload");
+        analyzers.set_tokenizer(Ydb::Table::FulltextIndexSettings::WHITESPACE);
+
+        TestBuildIndex(runtime, ++txId, TTestTxConfig::SchemeShard, "/MyRoot", "/MyRoot/docs", index);
+        env.TestWaitNotification(runtime, txId);
+
+        const TString postingPath = "/MyRoot/docs/idx/indexImplTable";
+        UNIT_ASSERT(CountRows(runtime, postingPath) > 0);
+
+        // Hold the writer at the generation allocation stage: the conditional
+        // erase scan has already read the rows, but the build stage has not
+        // re-checked them yet. Holding the proposal keeps the transaction from
+        // reaching the main datashard, which performs the re-check.
+        TBlockEvents<TEvDataShard::TEvProposeTransaction> proposeBlocker(runtime,
+            [](const TEvDataShard::TEvProposeTransaction::TPtr& ev) {
+                return ev->Get()->Record.GetTxKind() == NKikimrTxDataShard::TX_KIND_DISTRIBUTED_ERASE;
+            });
+
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "docs"
+            TTLSettings {
+              Enabled {
+                ColumnName: "ts"
+                ExpireAfterSeconds: 3600
+              }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        {
+            TDispatchOptions opts;
+            opts.CustomFinalCondition = [&proposeBlocker]() {
+                return !proposeBlocker.empty();
+            };
+            runtime.DispatchEvents(opts);
+        }
+        UNIT_ASSERT_C(!proposeBlocker.empty(), "Writer did not propose a distributed erase transaction");
+
+        // Make the first document non-expired. The build stage re-checks the
+        // condition and must not confirm it.
+        TVector<TCell> updatedRows;
+        updatedRows.push_back(TCell::Make(0));
+        updatedRows.emplace_back("green apple", 11);
+        updatedRows.push_back(TCell::Make((now + TDuration::Hours(1)).MicroSeconds()));
+
+        WriteOp(runtime, TTestTxConfig::SchemeShard, ++txId, "/MyRoot/docs", 0,
+            NKikimrDataEvents::TEvWrite_TOperation::OPERATION_UPSERT,
+            {1, 2, 3}, TSerializedCellMatrix(updatedRows, 1, 3), true);
+
+        proposeBlocker.Unblock().Stop();
+        WaitForCondErase(runtime);
+
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, "/MyRoot/docs"), 1);
+
+        const auto docs = CollectCompactDocs(runtime, postingPath, /*withRelevance=*/false);
+        UNIT_ASSERT_VALUES_EQUAL(docs.size(), 1u);
+        UNIT_ASSERT(docs.contains(0));
     }
 
     Y_UNIT_TEST(ConditionalEraseRequestContainsVectorIndex) {

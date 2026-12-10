@@ -357,7 +357,7 @@ namespace NKikimr {
         // 2. If setting the same => NKikimrProto::ALREADY
 
         TKeyBarrier newKey(tabletID, channel, recordGeneration, perGenCounter, hard);
-        auto snapshot = HullDs->Barriers->GetIndexSnapshot();
+        auto snapshot = HullDs->Barriers->GetSnapshotForLocalRead();
         TBarriersSnapshot::TIndexForwardIterator it(HullDs->HullCtx, &snapshot);
         it.Seek(newKey);
 
@@ -743,6 +743,10 @@ namespace NKikimr {
 
     THullDsSnap THull::GetIndexSnapshot() const {
         return HullDs->GetIndexSnapshot();
+    }
+
+    THullQuerySnap THull::GetQuerySnapshot() const {
+        return HullDs->GetQuerySnapshot(Fields->ActorSystem);
     }
 
     void THull::PermitGarbageCollection(const TActorContext& ctx) {

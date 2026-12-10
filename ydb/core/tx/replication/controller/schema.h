@@ -88,8 +88,8 @@ struct TControllerSchema: NIceDb::Schema {
         struct DstAlterTxId: Column<16, NScheme::NTypeIds::Uint64> {
             static constexpr ui64 Default = 0;
         };
-        // Ordered target-only flush snapshot; retain it until ordinary global
-        // commits retire the captured write transaction IDs.
+        // Write transaction IDs open before a column or family DDL;
+        // retain them until ordinary global commits retire them.
         struct SchemaBarrierFlushTxIds: Column<17, NScheme::NTypeIds::String> {};
         struct PendingDstPathOwnerId: Column<18, NScheme::NTypeIds::Uint64> { // Deprecated.
             using Type = TOwnerId;
@@ -162,8 +162,9 @@ struct TControllerSchema: NIceDb::Schema {
         using TColumns = TableColumns<ReplicationId, TargetId, WorkerId, HeartbeatVersionStep, HeartbeatVersionTxId>;
     };
 
-    // Freeze membership at the first schema report until every partition has
-    // crossed the same record. These rows outlive the live Workers rows.
+    // Take membership at the first schema report and follow partition splits
+    // until every partition has crossed the same record. These rows outlive
+    // the live Workers rows.
     struct SchemaBarrierWorkers: Table<8> {
         struct ReplicationId: Column<1, NScheme::NTypeIds::Uint64> {};
         struct TargetId: Column<2, NScheme::NTypeIds::Uint64> {};

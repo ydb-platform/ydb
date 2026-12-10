@@ -335,6 +335,7 @@ namespace NDiscoveryPrivate {
             ui64 Cookie;
             bool ReturnSerializedMessage;
             TPendingPoll Poll;
+            bool Parked = false;
 
             bool Cancelled() const { return Poll && Poll->expired(); }
         };
@@ -402,10 +403,28 @@ namespace NDiscoveryPrivate {
         void NotifyWaiters(const TString& path, const NDiscovery::TCachedMessageData& data) {
             if (auto it = Requested.find(path); it != Requested.end()) {
                 EraseIf(it->second, [&](const TWaiter& waiter) { return ReplyIfChanged(waiter, data); });
+                for (auto& waiter : it->second) {
+                    waiter.Parked = true;
+                }
                 if (it->second.empty()) {
                     Requested.erase(it);
                 }
             }
+        }
+
+        void Handle(TEvDiscovery::TEvTriggerRediscovery::TPtr& ev) {
+            for (auto& [path, waiters] : Requested) {
+                EraseIf(waiters, [&](const TWaiter& waiter) {
+                    const auto poll = waiter.Parked ? waiter.Poll->lock() : nullptr;
+                    if (!poll || poll->DatabaseId != ev->Get()->DatabaseId) {
+                        return false;
+                    }
+                    Send(waiter.ActorId, new TEvDiscovery::TEvError(TEvDiscovery::TEvError::REDISCOVERY_REQUESTED,
+                        "Repeat ListEndpoints at the configured discovery address without a snapshot hash."), 0, waiter.Cookie);
+                    return true;
+                });
+            }
+            Send(ev->Sender, new TEvDiscovery::TEvRediscoveryComplete(), 0, ev->Cookie);
         }
 
         void Handle(TEvInterconnect::TEvNodeInfo::TPtr &ev) {
@@ -562,6 +581,7 @@ namespace NDiscoveryPrivate {
                 }
             }
             if (!ReplyIfChanged(waiter, **cachedData)) {
+                waiter.Parked = true;
                 Requested[msg->Database].push_back(std::move(waiter));
             }
         }
@@ -632,6 +652,7 @@ namespace NDiscoveryPrivate {
             switch (ev->GetTypeRewrite()) {
                 sFunc(TEvents::TEvWakeup, WakeupOnInitialization);
                 hFunc(TEvPrivate::TEvRequest, HandleOnInitialization);
+                hFunc(TEvDiscovery::TEvTriggerRediscovery, Handle);
                 hFunc(TEvInterconnect::TEvNodeInfo, Handle);
                 hFunc(TEvNodeWardenStorageConfig, HandleOnInitialization);
                 sFunc(TEvents::TEvPoison, PassAway);
@@ -641,6 +662,7 @@ namespace NDiscoveryPrivate {
         STATEFN(StateWork) {
             switch (ev->GetTypeRewrite()) {
                 hFunc(TEvPrivate::TEvRequest, HandleOnWork);
+                hFunc(TEvDiscovery::TEvTriggerRediscovery, Handle);
                 hFunc(TEvStateStorage::TEvBoardInfo, Handle);
                 hFunc(TEvStateStorage::TEvBoardInfoUpdate, Handle);
                 hFunc(TEvNodeWardenStorageConfig, HandleOnWork);
@@ -657,7 +679,7 @@ class TDiscoverer: public TActorBootstrapped<TDiscoverer> {
     const bool ReturnSerializedMessage;
     const TActorId ReplyTo;
     const TActorId CacheId;
-    const NDiscovery::TDiscoveryPoll Poll;
+    NDiscovery::TDiscoveryPoll Poll;
     std::shared_ptr<const NDiscovery::TDiscoveryPoll> ActivePoll;
 
     THolder<TEvDiscovery::TEvDiscoveryData> LookupResponse;
@@ -665,6 +687,10 @@ class TDiscoverer: public TActorBootstrapped<TDiscoverer> {
 
     bool ResolveResources = false;
     ui64 LookupCookie = 0;
+
+    bool IsLongPoll() const {
+        return ReturnSerializedMessage && !Poll.SnapshotHash.empty();
+    }
 
     void Reply(IEventBase* ev) {
         Send(ReplyTo, ev);
@@ -690,7 +716,9 @@ public:
     }
 
     void Bootstrap() {
-        Lookup(Database);
+        if (!IsLongPoll()) {
+            Lookup(Database);
+        }
         Navigate(Database);
 
         Become(&TThis::StateWork);
@@ -699,8 +727,15 @@ public:
     STATEFN(StateWork) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvDiscovery::TEvDiscoveryData, Handle);
+            hFunc(TEvDiscovery::TEvError, Handle);
             hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, Handle);
             sFunc(TEvents::TEvPoison, PassAway);
+        }
+    }
+
+    void Handle(TEvDiscovery::TEvError::TPtr& ev) {
+        if (ev->Cookie == LookupCookie) {
+            Reply(ev->Release().Release());
         }
     }
 
@@ -767,6 +802,9 @@ public:
         }
 
         auto info = entry.DomainInfo;
+        if (IsLongPoll() && !ResolveResources) {
+            Poll.DatabaseId = info->DomainKey;
+        }
         if (NeedResolveResources(info)) {
             YDB_LOG_DEBUG_COMP(NKikimrServices::DISCOVERY, "Resolve resources domain",
                 {"domainKey", info->DomainKey},
@@ -774,7 +812,7 @@ public:
 
             Navigate(info->ResourcesDomainKey);
             ResolveResources = true;
-        } else if (ResolveResources) {
+        } else if (ResolveResources || IsLongPoll()) {
             Lookup(CanonizePath(entry.Path));
         }
 

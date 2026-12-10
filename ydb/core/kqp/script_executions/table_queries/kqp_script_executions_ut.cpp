@@ -3,6 +3,8 @@
 
 #include <ydb/core/base/backtrace.h>
 #include <ydb/core/base/feature_flags_service.h>
+#include <ydb/core/base/tabletid.h>
+#include <ydb/core/cms/console/events/console.h>
 #include <ydb/core/fq/libs/checkpoint_storage/events/events.h>
 #include <ydb/core/kqp/script_executions/common/kqp_script_execution_compression.h>
 #include <ydb/core/kqp/script_executions/common/kqp_script_execution_retries.h>
@@ -13,6 +15,7 @@
 #include <ydb/core/util/proto_duration.h>
 
 #include <ydb/library/table_creator/table_creator.h>
+#include <ydb/library/testlib/common/test_utils.h>
 #include <ydb/library/yql/dq/actors/compute/dq_checkpoints.h>
 #include <ydb/library/yql/providers/common/http_gateway/ut_helpers/http_gateway_holder.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/driver/driver.h>
@@ -73,8 +76,9 @@ const TVector<TString> TEST_TABLE_PATH = { "test", "test_table" };
 const TVector<TString> TEST_KEY_COLUMNS = { "col1" };
 
 struct TScriptExecutionsYdbSetup {
-    explicit TScriptExecutionsYdbSetup(bool enableScriptExecutionBackgroundChecks = false, bool secureScriptExecutions = false) {
-        Init(enableScriptExecutionBackgroundChecks, secureScriptExecutions);
+    explicit TScriptExecutionsYdbSetup(
+        bool enableScriptExecutionBackgroundChecks = false, bool secureScriptExecutions = false, bool enableFeatureFlagsConfigurator = false) {
+        Init(enableScriptExecutionBackgroundChecks, secureScriptExecutions, enableFeatureFlagsConfigurator);
     }
 
     static void BackTraceSignalHandler(int signal) {
@@ -87,7 +91,7 @@ struct TScriptExecutionsYdbSetup {
         abort();
     }
 
-    void Init(bool enableScriptExecutionBackgroundChecks, bool secureScriptExecutions) {
+    void Init(bool enableScriptExecutionBackgroundChecks, bool secureScriptExecutions, bool enableFeatureFlagsConfigurator) {
         EnableYDBBacktraceFormat();
         for (auto sig : { SIGILL, SIGSEGV }) {
             signal(sig, &TScriptExecutionsYdbSetup::BackTraceSignalHandler);
@@ -104,6 +108,7 @@ struct TScriptExecutionsYdbSetup {
         ServerSettings->SetEnableScriptExecutionOperations(true);
         ServerSettings->SetEnableScriptExecutionBackgroundChecks(enableScriptExecutionBackgroundChecks);
         ServerSettings->SetEnableSecureScriptExecutions(secureScriptExecutions);
+        ServerSettings->SetEnableFeatureFlagsConfigurator(enableFeatureFlagsConfigurator);
         ServerSettings->SetGrpcPort(GrpcPort);
         ServerSettings->SetAppConfig(appConfig);
         ServerSettings->SetInitializeFederatedQuerySetupFactory(true);
@@ -964,6 +969,40 @@ Y_UNIT_TEST_SUITE(ScriptExecutionsTest) {
         ydb.WaitOperationStatus(executionId, Ydb::StatusIds::UNAVAILABLE);
 
         ydb.CheckLeaseExistence(executionId, false, Ydb::StatusIds::UNAVAILABLE);
+    }
+
+    Y_UNIT_TEST(UpdatesExistingTablePermissionsOnConsoleFeatureFlagChange) {
+        TScriptExecutionsYdbSetup ydb(
+            /* enableScriptExecutionBackgroundChecks */ false, /* secureScriptExecutions */ false, /* enableFeatureFlagsConfigurator */ true);
+        const auto interruptsInheritance = [&](const TString& path) {
+            const auto result = ydb.TableClientSession->DescribeTable(path).ExtractValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::SUCCESS, result.GetIssues().ToString());
+            return result.GetTableDescription().GetInterruptInheritance();
+        };
+        const TVector<TString> paths = { TestDatabase + "/.metadata/script_executions", TestDatabase + "/.metadata/script_execution_leases",
+            TestDatabase + "/.metadata/result_sets" };
+        for (const auto& path : paths) {
+            UNIT_ASSERT_C(!interruptsInheritance(path), path);
+        }
+
+        auto& runtime = *ydb.GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        auto configure = MakeHolder<NConsole::TEvConsole::TEvConfigureRequest>();
+        auto* item = configure->Record.AddActions()->MutableAddConfigItem()->MutableConfigItem();
+        item->SetKind(NKikimrConsole::TConfigItem::FeatureFlagsItem);
+        item->MutableUsageScope()->MutableTenantAndNodeTypeFilter()->SetTenant(TestDatabase);
+        item->MutableConfig()->MutableFeatureFlags()->SetEnableSecureScriptExecutions(true);
+        runtime.SendToPipe(MakeConsoleID(), sender, configure.Release());
+        const auto response = runtime.GrabEdgeEventRethrow<NConsole::TEvConsole::TEvConfigureResponse>(sender, TestTimeout);
+        UNIT_ASSERT(response);
+        UNIT_ASSERT_VALUES_EQUAL_C(
+            response->Get()->Record.GetStatus().GetCode(), Ydb::StatusIds::SUCCESS, response->Get()->Record.DebugString());
+
+        for (const auto& path : paths) {
+            NTestUtils::WaitFor(TestTimeout, "ACL inheritance to be interrupted on " + path, [&] {
+                return interruptsInheritance(path);
+            });
+        }
     }
 
     Y_UNIT_TEST(TestSecureScriptExecutions) {

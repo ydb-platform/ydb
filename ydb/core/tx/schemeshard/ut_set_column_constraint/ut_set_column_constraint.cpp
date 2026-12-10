@@ -169,6 +169,77 @@ Y_UNIT_TEST_SUITE(SetNotNullTest) {
         TestCheckColumnsNotNull(runtime, "/MyRoot/Table", {{"value", true}});
     }
 
+    Y_UNIT_TEST_TWIN(RejectsAsyncReplicationCreatedBeforeLock, SchemaChanges) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "value" Type: "Utf8" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> lockBlocker(runtime, [](const auto& ev) {
+            for (const auto& tx : ev->Get()->Record.GetTransaction()) {
+                if (tx.GetOperationType() == NKikimrSchemeOp::ESchemeOpCreateLock &&
+                    tx.GetWorkingDir() == "/MyRoot" && tx.GetLockConfig().GetName() == "Table") {
+                    return true;
+                }
+            }
+            return false;
+        });
+        AsyncSetColumnConstraint(runtime, ++txId,
+            TTestTxConfig::SchemeShard, "/MyRoot", "/MyRoot/Table", {"value"});
+        runtime.WaitFor("SET NOT NULL lock request", [&] { return !lockBlocker.empty(); });
+
+        // The initial check has passed, but the table is not locked yet.
+        NKikimrSchemeOp::TCreateCdcStream stream;
+        stream.SetTableName("Table");
+        auto* description = stream.MutableStreamDescription();
+        description->SetName("ReplicationStream");
+        description->SetMode(NKikimrSchemeOp::ECdcStreamModeUpdate);
+        description->SetFormat(NKikimrSchemeOp::ECdcStreamFormatJson);
+        description->SetSchemaChanges(SchemaChanges);
+        auto* attribute = description->AddUserAttributes();
+        attribute->SetKey("__async_replication");
+        attribute->SetValue("{}");
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot", stream.DebugString());
+        env.TestWaitNotification(runtime, txId);
+
+        lockBlocker.Stop().Unblock();
+        TAutoPtr<IEventHandle> handle;
+        const auto* event = runtime.GrabEdgeEvent<TEvSetColumnConstraint::TEvCreateResponse>(handle);
+        UNIT_ASSERT(event);
+        const auto& response = event->Record;
+        UNIT_ASSERT_VALUES_EQUAL_C(response.GetStatus(), Ydb::StatusIds::PRECONDITION_FAILED, response.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(response.GetIssues().size(), 1);
+        UNIT_ASSERT_STRING_CONTAINS(response.GetIssues(0).message(), "Cannot SET NOT NULL on a table with async replication");
+
+        TestCheckColumnsNotNull(runtime, "/MyRoot/Table", {{"value", false}});
+        const auto table = DescribePath(runtime, "/MyRoot/Table");
+        for (const auto& column : table.GetPathDescription().GetTable().GetColumns()) {
+            UNIT_ASSERT_C(!column.GetSetNotNullInProgress(), column.ShortDebugString());
+        }
+        const auto operations = TestListSetColumnConstraint(runtime, TTestTxConfig::SchemeShard, "/MyRoot");
+        UNIT_ASSERT_VALUES_EQUAL(operations.GetEntries().size(), 0);
+
+        TestDropCdcStream(runtime, ++txId, "/MyRoot", R"(
+            TableName: "Table"
+            StreamName: "ReplicationStream"
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        // A failed lock request must not leave a lock or an unfinished operation.
+        const auto retry = TestSetColumnConstraint(runtime, ++txId,
+            TTestTxConfig::SchemeShard, "/MyRoot", "/MyRoot/Table", {"value"});
+        UNIT_ASSERT_VALUES_EQUAL_C(retry.GetStatus(), Ydb::StatusIds::SUCCESS, retry.ShortDebugString());
+        env.TestWaitNotification(runtime, txId);
+        TestCheckColumnsNotNull(runtime, "/MyRoot/Table", {{"value", true}});
+    }
+
     Y_UNIT_TEST(BasicRequestThreeDataShards) {
         TTestBasicRuntime runtime;
         runtime.SetLogPriority(NKikimrServices::FLAT_TX_SCHEMESHARD, NActors::NLog::PRI_TRACE);

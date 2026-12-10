@@ -18,6 +18,14 @@ namespace NActors {
     template<class TValue, class TStoragePolicy>
     struct TOnChangeLineFrontend;
 
+    struct TMetricPoolUsage {
+        TString Name;
+        ui32 ChunkSize;
+        ui32 TotalChunks;
+        ui32 FreeChunks;
+        ui32 MaxLines;
+    };
+
     class TInMemoryMetricsBackend {
     public:
         explicit TInMemoryMetricsBackend(TInMemoryMetricsConfig config, std::function<void()> notify = {});
@@ -44,6 +52,7 @@ namespace NActors {
         void SetCommonLabels(std::span<const TLabel> labels);
         TVector<TLabel> GetCommonLabels() const;
         TInMemoryMetricsStats GetStats() const;
+        TVector<TMetricPoolUsage> GetPoolUsage() const;
         void UpdateSelfMetrics();
         // Common labels and line views are borrowing objects and are valid only during cb().
         void ReadSnapshot(const TReadSnapshotCallback& cb) const;

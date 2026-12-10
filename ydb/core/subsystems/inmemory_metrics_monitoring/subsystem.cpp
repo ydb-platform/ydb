@@ -12,6 +12,8 @@
 #include <util/string/cast.h>
 #include <util/string/builder.h>
 
+#include <algorithm>
+
 namespace NKikimr::NInMemoryMetricsMonitoring {
 namespace {
 using namespace NActors;
@@ -23,6 +25,8 @@ class TViewer : public TActorBootstrapped<TViewer> {
         int SubRequestId = 0;
         TDuration Period;
         bool IncludeHistory = false;
+        bool Overview = false;
+        TString Pool;
     };
 
     THashMap<ui64, TRequest> Pending;
@@ -44,10 +48,11 @@ class TViewer : public TActorBootstrapped<TViewer> {
 
     void Handle(NMon::TEvHttpInfo::TPtr ev) {
         const auto& params = ev->Get()->Request.GetParams();
+        const auto page = params.Get("page");
+        const bool overview = page == "overview" || page == "dashboard" || page == "pool";
         if (params.Get("format") != "json") {
             Send(ev->Sender, new NMon::TEvHttpInfoRes(
-                (params.Get("page") == "overview" || params.Get("page") == "dashboard")
-                    ? RenderOverviewPage() : RenderPage(),
+                overview ? RenderOverviewPage() : RenderPage(),
                 ev->Get()->SubRequestId), 0, ev->Cookie);
             return;
         }
@@ -69,6 +74,17 @@ class TViewer : public TActorBootstrapped<TViewer> {
             return;
         }
         auto* registry = GetInMemoryMetrics();
+        request.Overview = overview && !request.IncludeHistory;
+        if (request.Overview && page == "pool") {
+            request.Pool = params.Get("pool");
+            if (registry && request.Pool != "default") {
+                const auto& pools = registry->GetConfig().Pools;
+                if (std::none_of(pools.begin(), pools.end(), [&](const auto& pool) { return pool.Name == request.Pool; })) {
+                    Error(request, "404 Not Found", "Unknown metric pool");
+                    return;
+                }
+            }
+        }
         const ui64 id = ++NextRequest;
         const bool accepted = registry && (request.IncludeHistory
             ? registry->RequestLineSnapshot(SelfId(), lineId, id)
@@ -90,7 +106,8 @@ class TViewer : public TActorBootstrapped<TViewer> {
         Pending.erase(it);
         auto* registry = GetInMemoryMetrics();
         Reply(request, "200 OK", SerializeSnapshot(ev->Get()->Snapshot, ev->Get()->Stats,
-            registry->GetConfig(), TInstant::Now(), request.Period, request.IncludeHistory));
+            registry->GetConfig(), TInstant::Now(), request.Period, request.IncludeHistory,
+            request.Overview ? std::span<const TMetricPoolUsage>(ev->Get()->Pools) : std::span<const TMetricPoolUsage>(), request.Pool));
     }
 
     void Handle(TEvents::TEvWakeup::TPtr ev) {

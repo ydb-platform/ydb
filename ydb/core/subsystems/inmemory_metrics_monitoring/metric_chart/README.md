@@ -53,7 +53,7 @@ uses the existing same-origin monitoring session. Cross-origin access requires
 configuration of the destination server; the module does not change access rules.
 
 The in-memory overview at `/actors/metrics?page=overview` is a second consumer.
-It uses the same chart and JSON client without the viewer's query editor.
+It shows pool routing, storage, chunk capacity and usage, and registry history. Follow a pool link to `?page=pool&pool=<name>` for its line catalog and chunk allocation. Both pages support node-proxied monitoring URLs.
 
 Pass `settings: {type: 'area', height: 240, unit: 'bytes', precision: 2,
 min: 0, max: null}` to `createMetricChart`, or call `chart.setSettings(patch)`

@@ -52,6 +52,39 @@ const NJson::TJsonValue& Line(const NJson::TJsonValue& json, TStringBuf name) {
 } // namespace
 
 Y_UNIT_TEST_SUITE(TInMemoryMetricsViewerTest) {
+    Y_UNIT_TEST(OverviewAndPoolCatalogsUseActualPoolGeometry) {
+        TInMemoryMetricsBackend backend({.MemoryBytes = 64 * 1024, .ChunkSizeBytes = 4096,
+            .Pools = {{.Name = "custom", .Prefixes = {"test."}, .MemoryBytes = 32 * 1024, .ChunkSizeBytes = 1024}}});
+        auto group = backend.CreateLine<TTestFrontend>("test.group", {});
+        auto other = backend.CreateLine("other", {});
+        Pump(&backend);
+        UNIT_ASSERT(group.Append({TTestFrontend::Value<TTestFields::TValue>(1.0), TTestFrontend::Value<TTestFields::TCount>(2)}));
+        UNIT_ASSERT(other.Append(5));
+        auto snapshot = backend.CaptureSnapshot();
+        auto render = [&](TStringBuf pool) {
+            NJson::TJsonValue json;
+            UNIT_ASSERT(NJson::ReadJsonTree(SerializeSnapshot(snapshot, backend.GetStats(), backend.GetConfig(),
+                TInstant::Now(), TDuration::Minutes(5), false, backend.GetPoolUsage(), pool), &json, true));
+            return json;
+        };
+        auto overview = render({});
+        UNIT_ASSERT(overview["lines"].GetArray().empty());
+        const auto& pools = overview["pools"];
+        UNIT_ASSERT_VALUES_EQUAL(pools.GetArray().size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(pools[0]["name"].GetString(), "default");
+        UNIT_ASSERT_VALUES_EQUAL(pools[0]["total_chunks"].GetUInteger(), 16);
+        UNIT_ASSERT_VALUES_EQUAL(pools[1]["prefixes"][0].GetString(), "test.");
+        UNIT_ASSERT_VALUES_EQUAL(pools[1]["total_chunks"].GetUInteger(), 32);
+        UNIT_ASSERT_VALUES_EQUAL(pools[1]["max_lines"].GetUInteger(), 16);
+        UNIT_ASSERT_VALUES_EQUAL(pools[1]["open_lines"].GetUInteger(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(pools[1]["used_chunks"].GetUInteger()+pools[1]["free_chunks"].GetUInteger(), 32);
+        UNIT_ASSERT(pools[1]["used_chunks"].GetUInteger() > 0);
+        auto detail = render("custom");
+        UNIT_ASSERT_VALUES_EQUAL(detail["lines"].GetArray().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(Line(detail, "test.group")["field_count"].GetUInteger(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(render("default")["lines"][0]["name"].GetString(), "other");
+    }
+
     Y_UNIT_TEST(ScalarTypesKeepValuesAndLabels) {
         TInMemoryMetricsBackend backend({.MemoryBytes = 64 * 1024, .MaxLines = 8});
         const std::array<TLabel, 1> labels = {{{"name", "<unsafe>"}}};

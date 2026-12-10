@@ -627,6 +627,16 @@ namespace NActors {
         return Impl->CommonLabels;
     }
 
+    TVector<TMetricPoolUsage> TInMemoryMetricsBackend::GetPoolUsage() const {
+        TVector<TMetricPoolUsage> result;
+        for (const auto& pool : Impl->Pools) {
+            const ui32 count = pool->Storage.size();
+            result.push_back({pool->Name, pool->ChunkSize,
+                count, static_cast<ui32>(pool->FreeCount()), pool->MaxLines});
+        }
+        return result;
+    }
+
     TInMemoryMetricsStats TInMemoryMetricsBackend::GetStats() const {
         TInMemoryMetricsStats stats;
 

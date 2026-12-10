@@ -40,11 +40,11 @@ CREATE EXTERNAL DATA SOURCE TestDataSource WITH (
   USE_TLS="TRUE",
   AUTH_METHOD="BASIC",
   LOGIN="admin",
-  PASSWORD_SECRET_PATH="test_secret"
+  PASSWORD_SECRET_PATH="test_secret_path"
 )
 ```
 
-Чтобы сменить секрет, повторите параметры текущего подключения и задайте новый путь в поле `PASSWORD_SECRET_PATH`. Следующий запрос изменяет секрет внешнего источника данных `TestDataSource` на `new_test_secret`.
+Чтобы сменить секрет, повторите параметры текущего подключения и задайте новый путь в поле `PASSWORD_SECRET_PATH`. Следующий запрос изменяет секрет внешнего источника данных `TestDataSource` на `new_test_secret_path`.
 
 ```yql
 CREATE OR REPLACE EXTERNAL DATA SOURCE TestDataSource WITH (
@@ -53,7 +53,7 @@ CREATE OR REPLACE EXTERNAL DATA SOURCE TestDataSource WITH (
   USE_TLS="TRUE",
   AUTH_METHOD="BASIC",
   LOGIN="admin",
-  PASSWORD_SECRET_PATH="new_test_secret"
+  PASSWORD_SECRET_PATH="new_test_secret_path"
 )
 ```
 
@@ -81,7 +81,7 @@ CREATE EXTERNAL DATA SOURCE TestDataSource WITH (
   USE_TLS="TRUE",
   AUTH_METHOD="BASIC",
   LOGIN="admin",
-  PASSWORD_SECRET_PATH="test_secret"
+  PASSWORD_SECRET_PATH="test_secret_path"
 )
 ```
 
@@ -109,7 +109,7 @@ CREATE EXTERNAL DATA SOURCE TestDataSource WITH (
   USE_TLS="TRUE",
   AUTH_METHOD="BASIC",
   LOGIN="admin",
-  PASSWORD_SECRET_PATH="test_secret"
+  PASSWORD_SECRET_PATH="test_secret_path"
 )
 ```
 

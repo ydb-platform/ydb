@@ -12526,6 +12526,74 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         AssertStatus(readResult, TReplyStatus::MISSING_RECORD);
     }
 
+    Y_UNIT_TEST(PersistentBufferRestoreSkipsZeroingEraseMarkerWithoutError) {
+        constexpr ui32 PDiskId = 89;
+        constexpr ui32 SlotId = 1;
+        constexpr ui64 TabletId = 89;
+        constexpr ui64 Lsn = 42;
+        ui64 persistentBufferUniqueId = 0;
+        std::vector<ui32> chunkIds;
+        std::unordered_map<ui32, TString> chunkData;
+        {
+            TTestContext ctx;
+            const auto disk = ctx.CreateDDisk(PDiskId, SlotId);
+            const auto creds = Connect(ctx, disk.PBServiceId, TabletId, 1);
+            chunkData = std::move(ctx.RegistrationImages.at(disk.PBServiceId));
+            for (ui32 i = 0; i < PersistentBufferInitChunks; ++i) {
+                chunkIds.push_back(disk.FirstChunkId + i);
+            }
+            auto saveWrite = [&]() {
+                auto raw = ctx.WaitPDiskRequest<NPDisk::TEvChunkWriteRaw>(disk);
+                const auto data = raw->Get()->Data.ConvertToString();
+                auto& chunk = chunkData.try_emplace(raw->Get()->ChunkIdx, TTestContext::ChunkSize, '\0').first->second;
+                UNIT_ASSERT(raw->Get()->Offset + data.size() <= chunk.size());
+                memcpy(chunk.Detach() + raw->Get()->Offset, data.data(), data.size());
+                ctx.SendPDiskResponse(disk, *raw, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+                return data;
+            };
+
+            auto write = std::make_unique<NDDisk::TEvWritePersistentBuffer>(
+                creds, NDDisk::TBlockSelector(1, 0, BlockSize), Lsn, NDDisk::TWriteInstruction(0));
+            write->AddPayloadThenChecksum(TRope(MakeData('Z', BlockSize)));
+            SendToDDisk(ctx, disk.PBServiceId, write.release());
+            const auto record = saveWrite();
+            persistentBufferUniqueId =
+                reinterpret_cast<const NDDisk::TPersistentBufferHeader*>(record.data())->PersistentBufferUniqueId;
+            UNIT_ASSERT(persistentBufferUniqueId);
+            AssertStatus(WaitFromDDisk<NDDisk::TEvWritePersistentBufferResult>(ctx), TReplyStatus::OK);
+
+            // A single-LSN batch uses a zeroing erase.
+            SendToDDisk(ctx, disk.PBServiceId, new NDDisk::TEvBatchErasePersistentBuffer(creds, {{Lsn, creds.Generation}}));
+            const auto marker = saveWrite();
+            AssertStatus(WaitFromDDisk<NDDisk::TEvErasePersistentBufferResult>(ctx), TReplyStatus::OK);
+            UNIT_ASSERT_VALUES_EQUAL(marker.size(), BlockSize);
+
+            // A sector that differs from the erase marker only at the last byte is still invalid.
+            auto& chunk = chunkData.try_emplace(chunkIds.back(), TTestContext::ChunkSize, '\0').first->second;
+            UNIT_ASSERT_VALUES_EQUAL(chunk.substr(chunk.size() - BlockSize), TString(BlockSize, '\0'));
+            memcpy(chunk.Detach() + chunk.size() - BlockSize, marker.data(), BlockSize);
+            chunk.Detach()[chunk.size() - 1] = 1;
+        }
+
+        TStringStream log;
+        TTestContext ctx;
+        ctx.Runtime.LogStream = &log;
+        ctx.Runtime.SetLogPriority(NKikimrServices::BS_PERSISTENT_BUFFER, NLog::PRI_ERROR);
+        const auto disk = CreateDDiskWithRestoredChunkData(ctx, PDiskId, SlotId, chunkIds,
+            persistentBufferUniqueId, chunkData);
+        const auto creds = Connect(ctx, disk.PBServiceId, TabletId, 1, 0, false);
+        const auto result = SendToDDiskAndWait<NDDisk::TEvListPersistentBufferResult>(
+            ctx, disk.PBServiceId, new NDDisk::TEvListPersistentBuffer(creds));
+        AssertStatus(result, TReplyStatus::OK);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.RecordsSize(), 0);
+
+        const TStringBuf error = "TDDiskActor::StartRestorePersistentBuffer header checksum failed";
+        const auto pos = log.Str().find(error);
+        UNIT_ASSERT_C(pos != TString::npos, "The invalid sector must log a checksum error: " << log.Str());
+        UNIT_ASSERT_C(log.Str().find(error, pos + error.size()) == TString::npos,
+            "The erase marker must not log another checksum error: " << log.Str());
+    }
+
     Y_UNIT_TEST(PersistentBufferRestoresPayloadAndEmptyRegistration) {
         TTestContext ctx;
         ctx.Runtime.RegisterService(MakeBlobStorageNodeWardenID(NodeId), ctx.Edge);

@@ -3781,6 +3781,30 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         }
     }
 
+    Y_UNIT_TEST(ShouldAcceptSchemaChangeReportWhenVectorIndexKeyColumnIsAlsoDataColumn) {
+        // given
+        TTestEnv env(MakeIndexReplicationFlags(), true, NTestHelpers::ERuntimeMode::Simulated);
+        const auto info = StartReplication(env, 1, "root@builtin", true);
+        const auto worker = TWorkerId::Parse(env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender())
+            ->Get()->Record.GetWorker());
+        AttachWorkers(env, info.ControllerId, {worker});
+        auto schema = MakeSchemaChange(100, 10, 2, false);
+        auto& index = *schema.MutableIndexes()->AddItems();
+        index.SetName("by_value");
+        index.SetType("GlobalVectorKmeansTree");
+        index.AddIndexColumns("value");
+        index.AddDataColumns("value");
+
+        // when
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(worker, schema));
+
+        // then
+        const auto result = env.GetRuntime().GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(
+            env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT_C(result, "Controller dropped the schema change report");
+        UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(result->Get()->Record.GetWorker()), worker);
+    }
+
     Y_UNIT_TEST(RecoveryWaitsForDestinationShardCompletion) {
         constexpr ui64 dstAlterTxId = 100;
         TSchemaAltererTestEnv env(MakeSchemaChange(), dstAlterTxId);

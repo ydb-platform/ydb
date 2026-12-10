@@ -51,9 +51,13 @@ add to the default budget. A full pool can drop writes or evict its history
 independently. Catalog IDs and snapshots span the registry.
 
 The server samples the visible dynamic counter tree every 15 seconds. The
-`dynamic_counters` pool defaults to 32 MiB. Its fields use the `monium.` prefix. Scalar fields retain the leaf
-and subgroup labels and store the observed gauge or cumulative counter value.
-Histogram fields store the count of each bucket with its `upper_bound` label.
+`dynamic_counters` pool defaults to 32 MiB. Each field is named `monium.<service>`, using the
+`counters` group created by `GetServiceCounters`. For example, query
+`monium.utils{"sensor"=="tx_proxy/Allocations"}` to select one sensor.
+The sampler keeps the original labels. If the tree has no `sensor` label,
+it also exposes the leaf value as `sensor`. Entries outside a named service
+are skipped. Histogram buckets carry `upper_bound` and `histogram_type`
+(`rate` or `gauge`) in addition to the sensor labels.
 The sampler packs up to 128 logical fields into a group line. Configure the
 named pool in the actor system config to override its budget or set a tmpfs path.
 

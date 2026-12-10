@@ -37,6 +37,22 @@ export function queryMatches(labels,filters){
    const match=exists&&(f.op==='=='||f.op==='!=='?value===f.value:globMatch(value,f.value));return negative?!match:match;});
  }
 
+// Saved queries from before service-qualified names may span several services.
+export function metricMatcher(metric,lines){
+ const exact=field=>field.name===metric;
+ if(!metric.startsWith('monium.')||lines.some(line=>line.fields.some(exact)))return exact;
+ return field=>{
+  if(!field.name.startsWith('monium.'))return false;
+  const labels=field.labels;
+  const histogram=labels.at(-1)?.name==='upper_bound'&&labels.at(-2)?.name==='histogram_type';
+  const sensor=labels.at(histogram?-3:-1)?.value;
+  const service=labels.find(label=>label.name==='counters')?.value;
+  if(!sensor||!service||field.name!=='monium.'+service)return false;
+  const prefix=histogram?(labels.at(-2).value==='rate'?'histogram_rate.':'histogram.'):'';
+  return metric==='monium.'+prefix+sensor;
+ };
+}
+
 export function createInMemoryMetricsClient({endpoint}){
  async function request({line,seconds=300,signal}={}){
   const url=new URL(endpoint,location.href);url.searchParams.set('format','json');url.searchParams.set('seconds',seconds);if(line)url.searchParams.set('line',line);else url.searchParams.delete('line');
@@ -46,13 +62,14 @@ export function createInMemoryMetricsClient({endpoint}){
   if(queries.length>8)throw Error('At most 8 queries are allowed.');
   catalog=catalog||await request({seconds,signal});const common=catalog.common_labels||[],result=[],details=new Map();let limited=false;
   for(const [queryIndex,query] of queries.entries()){
-   const matching=catalog.lines.flatMap(line=>line.fields.map((field,index)=>({line,field,index})).filter(({field})=>field.name===query.metric&&queryMatches([...common,...line.labels,...field.labels],query.filters)));
+   const matchesMetric=metricMatcher(query.metric,catalog.lines);
+   const matching=catalog.lines.flatMap(line=>line.fields.map((field,index)=>({line,field,index})).filter(({field})=>matchesMetric(field)&&queryMatches([...common,...line.labels,...field.labels],query.filters)));
    if(matching.length>16)limited=true;
    for(const {line,field,index} of matching.slice(0,16)){
     if(result.length>=64){limited=true;break;}
     if(!details.has(line.id))details.set(line.id,await request({line:line.id,seconds,signal}));
     const detail=details.get(line.id),row=detail.lines[0],k=query.id+'|'+query.metric+'|'+key(line)+'|'+index,labelValues=[...common,...line.labels,...field.labels],labels=labelText(labelValues);
-    result.push({key:k,queryId:query.id,color:queries.length===1?color(k,{...line,labels:labelValues}):palette[result.length%palette.length],name:line.name,metric:query.metric,queryLabel:String.fromCharCode(65+queryIndex),labelValues,labels,display:String.fromCharCode(65+queryIndex)+' \u00b7 '+query.metric+(labels?' \u00b7 '+labels:''),step:line.frontend==='on_change',readable:line.readable,closed:line.closed,truncated:row&&row.truncated,end:detail.timestamp_ms,points:(row?row.points:[]).map(p=>({time:p.timestamp_ms,raw:p.values[index],value:numeric(p.values[index])}))});
+    result.push({key:k,queryId:query.id,color:queries.length===1?color(k,{...line,labels:labelValues}):palette[result.length%palette.length],name:line.name,metric:field.name,queryLabel:String.fromCharCode(65+queryIndex),labelValues,labels,display:String.fromCharCode(65+queryIndex)+' \u00b7 '+field.name+(labels?' \u00b7 '+labels:''),step:line.frontend==='on_change',readable:line.readable,closed:line.closed,truncated:row&&row.truncated,end:detail.timestamp_ms,points:(row?row.points:[]).map(p=>({time:p.timestamp_ms,raw:p.values[index],value:numeric(p.values[index])}))});
    }
   }
   return {catalog,series:result,limited};

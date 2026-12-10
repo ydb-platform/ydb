@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {createInMemoryMetricsClient,formatQuery,parseQuery} from '../client.js';
+import {createInMemoryMetricsClient,formatQuery,parseQuery,metricMatcher} from '../client.js';
 test('same metric in different participants remains separate and filters by participant labels',async()=>{
  globalThis.location={href:'http://localhost/actors/metrics'};
  const fields=['System','User'].map(pool=>({name:'cpu',labels:[{name:'pool',value:pool}]}));
@@ -19,4 +19,17 @@ test('counter names round-trip through the query editor',()=>{
   const query={metric,filters:[{label:'pool',op:'==',value:'User'}]};
   assert.deepEqual(parseQuery(formatQuery(query)),query);
  }
+});
+
+test('service queries select sensors by label and old sensor names still resolve',()=>{
+ const field=(service,sensor,extra=[])=>({name:'monium.'+service,labels:[
+  {name:'counters',value:service},{name:'sensor',value:sensor},...extra]});
+ const fields=[field('utils','tx_proxy/Allocations'),field('other','tx_proxy/Allocations'),
+  field('utils','latency',[{name:'histogram_type',value:'rate'},{name:'upper_bound',value:'10'}])];
+ const lines=[{fields}];
+ assert.deepEqual(fields.filter(metricMatcher('monium.utils',lines)),[fields[0],fields[2]]);
+ assert.deepEqual(fields.filter(metricMatcher('monium.tx_proxy/Allocations',lines)),fields.slice(0,2));
+ assert.deepEqual(fields.filter(metricMatcher('monium.histogram_rate.latency',lines)),[fields[2]]);
+ assert.deepEqual(parseQuery('monium.utils{"sensor"=="tx_proxy/Allocations"}'),
+  {metric:'monium.utils',filters:[{label:'sensor',op:'==',value:'tx_proxy/Allocations'}]});
 });

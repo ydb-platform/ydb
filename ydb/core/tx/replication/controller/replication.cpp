@@ -173,6 +173,11 @@ class TReplication::TImpl: public TLagProvider {
             return true;
         }
         for (const auto& [_, object] : SchemaSync.Objects) {
+            if (object.State == ESchemaObjectState::Blocked && !object.TargetId && !object.MissingCount
+                && now < object.RetryAfter)
+            {
+                continue; // a blocked join waits out its backoff; its cleanup is done
+            }
             if (object.State != ESchemaObjectState::Active || object.MissingCount) {
                 return true;
             }
@@ -524,6 +529,7 @@ private:
         ui64 RoundId = 0;
     };
     THashMap<ui64, THold> HeldTargets;
+    bool HeldRecheckScheduled = false;
     TActorId SecretResolver;
     ui64 SecretResolverCookie = 0;
     ui64 CredentialsRevision = 0;
@@ -861,6 +867,18 @@ bool TReplication::CanConfirmHold(ui64 id, ui64 roundId) const {
 
 bool TReplication::IsTargetHeld(ui64 id) const {
     return Impl->HeldTargets.contains(id);
+}
+
+bool TReplication::HasHeldTargets() const {
+    return !Impl->HeldTargets.empty();
+}
+
+bool TReplication::ScheduleHeldRecheck() {
+    return !std::exchange(Impl->HeldRecheckScheduled, true);
+}
+
+void TReplication::OnHeldRecheck() {
+    Impl->HeldRecheckScheduled = false;
 }
 
 std::optional<TString> TReplication::ReleaseHeldTarget(ui64 id) {

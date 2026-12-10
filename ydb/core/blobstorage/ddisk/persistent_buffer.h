@@ -18,8 +18,8 @@ namespace NKikimr::NDDisk {
         ui64 Reserved : 15;
         ui64 Checksum : 64;
 
-        bool MatchesPayload(ui64 checksum, bool /*hasSignatureCorrection*/) const {
-            return Checksum == checksum;
+        bool MatchesPayload(ui64 checksum, bool hasSignatureCorrection) const {
+            return Checksum == checksum && HasSignatureCorrection == hasSignatureCorrection;
         }
     };
 

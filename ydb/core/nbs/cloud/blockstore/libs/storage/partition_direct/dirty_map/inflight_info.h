@@ -147,7 +147,8 @@ public:
     // written state once a quorum of PBuffers confirmed it.
     void OnWritten(TWriteHostsState hosts);
 
-    // Records the answers that came after the client reply.
+    // Answers that came after the client reply. A belated success confirms
+    // the host, and only then is it erased.
     void OnBelatedWrite(TWriteHostsState hosts);
 
     [[nodiscard]] EState GetState() const;
@@ -170,8 +171,10 @@ public:
     void RequestErase(THostIndex host);
     void ConfirmErase(THostIndex host);
     void EraseFailed(THostIndex host);
-    // Enabled hosts with all writes answered and no erase in flight or done.
+    // Confirmed hosts with no erase in flight or done.
     [[nodiscard]] THostMask GetEraseNeeded() const;
+    // Hosts whose copy is erased by address: it is there and no write failed.
+    [[nodiscard]] THostMask GetHostsErasedByAddress() const;
     [[nodiscard]] bool IsDataOnlyInPBuffers() const;
     [[nodiscard]] bool CanBeCoveredByRestoreBarrier() const;
     // Marks the record erased once the persisted restore barrier covers it.
@@ -211,6 +214,8 @@ private:
     void MaybeQueryErase();
     // Copies are not needed and not all erased yet. Checks only the state.
     [[nodiscard]] bool IsErasePhase() const;
+    // Every requested host confirmed the erase. An unconfirmed host never
+    // does, so the restore barrier is what finishes that record.
     [[nodiscard]] bool AllPBuffersErased() const;
 
     [[nodiscard]] TPBufferKey GetPBufferKey() const;

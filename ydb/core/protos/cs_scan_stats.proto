@@ -41,7 +41,13 @@ message TReserveMemoryDetails {
     repeated TStageInfo RequestedBytes = 1;
 }
 
-message TKeyFilterDetails {
+message TPKFilterDetails {
+    TMeasurement InputRows = 1;
+    TMeasurement OutputRows = 2;
+    repeated uint32 ColumnIds = 3;
+}
+
+message TShardingFilterDetails {
     TMeasurement InputRows = 1;
     TMeasurement OutputRows = 2;
     repeated uint32 ColumnIds = 3;
@@ -71,8 +77,8 @@ message TStep {
         TReserveMemoryDetails ReserveMemory = 18;
         TFetchColumnsDetails FetchColumns = 19;
         TAssembleDetails Assemble = 20;
-        TKeyFilterDetails PKFilter = 21;
-        TKeyFilterDetails ShardingFilter = 22;
+        TPKFilterDetails PKFilter = 21;
+        TShardingFilterDetails ShardingFilter = 22;
         TDeletionFilterDetails DeletionFilter = 23;
         TDuplicateFilterDetails DuplicateFilter = 24;
         TProgramDetails Program = 25;

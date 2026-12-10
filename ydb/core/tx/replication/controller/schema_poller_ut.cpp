@@ -54,6 +54,7 @@ struct TProxyState {
     THashMap<TString, TDeque<NYdb::EStatus>> Errors; // "<op>:<path>", consumed one per request
     THashSet<TString> Silent; // "<op>:<path>"
     THashMap<TString, ui32> Calls; // "<op>:<path>"
+    THashMap<TString, TInstant> CallTimes; // "<op>:<path>", the last call
     TVector<TDuration> ClientTimeouts;
     std::optional<TDuration> ReplyDelay; // replies are held this long, to count concurrent requests
     ui32 Held = 0;
@@ -104,6 +105,7 @@ class TMockProxy: public TActor<TMockProxy> {
         const auto& path = std::get<0>(ev->Get()->GetArgs());
         State->ClientTimeouts.push_back(std::get<1>(ev->Get()->GetArgs()).ClientTimeout_);
         const auto key = "path:" + path;
+        State->CallTimes[key] = TActivationContext::Now();
         if (State->Silent.contains(key)) {
             return;
         }
@@ -126,6 +128,7 @@ class TMockProxy: public TActor<TMockProxy> {
         const auto& path = std::get<0>(ev->Get()->GetArgs());
         State->ClientTimeouts.push_back(std::get<1>(ev->Get()->GetArgs()).ClientTimeout_);
         const auto key = "list:" + path;
+        State->CallTimes[key] = TActivationContext::Now();
         if (const auto* database = State->BumpOnList.FindPtr(path)) {
             ++State->Versions[*database];
         }
@@ -149,6 +152,7 @@ class TMockProxy: public TActor<TMockProxy> {
         const auto& path = std::get<0>(ev->Get()->GetArgs());
         State->ClientTimeouts.push_back(std::get<1>(ev->Get()->GetArgs()).ClientTimeout_);
         const auto key = "table:" + path;
+        State->CallTimes[key] = TActivationContext::Now();
         if (State->Silent.contains(key)) {
             return;
         }
@@ -600,6 +604,31 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
             UNIT_ASSERT_C(!result->Success, key);
             UNIT_ASSERT_STRING_CONTAINS(result->Error, "timeout");
         }
+    }
+
+    // A failed round waits for the calls still live, so the next round cannot overlap them.
+    Y_UNIT_TEST(FailedRoundDrainsLiveCalls) {
+        TFixture f;
+        f.State->Dirs["/Root/app"] = {
+            Entry("t1", EType::Table, 1, 5), Entry("t2", EType::Table, 1, 6), Entry("t3", EType::Table, 1, 7)};
+        for (const auto* name : {"t1", "t2", "t3"}) {
+            f.State->Tables[TString("/Root/app/") + name] = TableProto(false);
+        }
+        // t1 times out first; t3 goes out later, when t2's reply frees its slot.
+        f.State->Silent.insert("table:/Root/app/t1");
+        f.State->Silent.insert("table:/Root/app/t3");
+        f.State->ReplyDelay = TDuration::Seconds(2);
+        auto request = f.Request();
+        request.MaxInflight = 2;
+
+        auto result = f.Run(std::move(request));
+        UNIT_ASSERT(!result->Success);
+        UNIT_ASSERT_STRING_CONTAINS(result->Error, "/Root/app/t1");
+        const auto t1 = f.State->CallTimes.at("table:/Root/app/t1");
+        const auto t3 = f.State->CallTimes.at("table:/Root/app/t3");
+        UNIT_ASSERT_C(t3 > t1, t1 << " " << t3);
+        UNIT_ASSERT_C(f.Runtime.GetCurrentTime() >= t3 + TDuration::Seconds(5),
+            f.Runtime.GetCurrentTime() << " " << t3);
     }
 
     Y_UNIT_TEST(RootIsNotDirectory) {

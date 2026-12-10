@@ -678,7 +678,7 @@ void TBasicServicesInitializer::InitializeServices(NActors::TActorSystemSetup* s
         pool.MemoryBytes = source.GetMemoryBytes();
         pool.ChunkSizeBytes = source.GetChunkSizeBytes();
         pool.MaxLines = source.GetMaxLines();
-        if (source.GetSharedMemoryPath()) {
+        if (!source.GetSharedMemoryPath().empty()) {
             pool.SharedMemoryPath = TStringBuilder() << source.GetSharedMemoryPath() << "." << NodeId;
         }
     }

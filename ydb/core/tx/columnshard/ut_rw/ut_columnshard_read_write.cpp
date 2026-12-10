@@ -11,6 +11,7 @@
 #include <ydb/core/tx/columnshard/blobs_action/transaction/tx_write_index.h>
 #include <ydb/core/tx/columnshard/columnshard.h>
 #include <ydb/core/tx/columnshard/columnshard_impl.h>
+#include <ydb/core/tx/columnshard/data_accessor/abstract/collector.h>
 #include <ydb/core/tx/columnshard/engines/changes/cleanup_portions.h>
 #include <ydb/core/tx/columnshard/engines/changes/compaction.h>
 #include <ydb/core/tx/columnshard/engines/changes/with_appended.h>
@@ -4721,6 +4722,97 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
 
     Y_UNIT_TEST(CleanupSnapshotPersistenceAfterReboot) {
         TestCleanupSnapshotPersistenceAfterReboot();
+    }
+
+    // YDBBUGS-1375: a metadata request executed after cleanup erased the rows of a portion, but before cleanup completed
+    Y_UNIT_TEST(PortionMetadataRequestBetweenCleanupExecuteAndComplete) {
+        class TAccessorsProbe: public NOlap::NDataAccessorControl::IAccessorCallback {
+        private:
+            std::function<void(std::vector<std::shared_ptr<NOlap::TPortionDataAccessor>>&&)> OnFetched;
+
+            void OnAccessorsFetched(std::vector<std::shared_ptr<NOlap::TPortionDataAccessor>>&& accessors) override {
+                OnFetched(std::move(accessors));
+            }
+
+        public:
+            explicit TAccessorsProbe(std::function<void(std::vector<std::shared_ptr<NOlap::TPortionDataAccessor>>&&)> onFetched)
+                : OnFetched(std::move(onFetched))
+            {
+            }
+        };
+
+        TTestBasicRuntime runtime;
+        auto csDefaultControllerGuard = NKikimr::NYDBTest::TControllers::RegisterCSControllerGuard<TDefaultTestsController>();
+        csDefaultControllerGuard->SetOverridePeriodicWakeupActivationPeriod(TDuration::Seconds(1));
+        csDefaultControllerGuard->SetOverrideBlobSplitSettings(NOlap::NSplitter::TSplitSettings());
+        TTester::Setup(runtime);
+
+        TActorId sender = runtime.AllocateEdgeActor();
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(TTestTxConfig::TxTablet0, TTabletTypes::ColumnShard), &CreateColumnShard);
+
+        TDispatchOptions options;
+        options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvTablet::EvBoot));
+        runtime.DispatchEvents(options);
+
+        ui64 writeId = 0;
+        ui64 tableId = 1;
+        ui64 txId = 1000;
+        auto ydbSchema = TTestSchema::YdbSchema();
+        Y_UNUSED(SetupSchema(runtime, sender, tableId));
+
+        THashSet<ui64> droppedPortions;
+        std::optional<THashSet<ui64>> fetchedPortions;
+        // cleanup completes only when its commit is confirmed
+        TBlockEvents<TEvTablet::TEvCommitResult> commits(runtime, [&](const auto& ev) {
+            return !droppedPortions.empty() && !fetchedPortions && ev->Get()->TabletID == TTestTxConfig::TxTablet0;
+        });
+        const auto probe = std::make_shared<TAccessorsProbe>([&](std::vector<std::shared_ptr<NOlap::TPortionDataAccessor>>&& accessors) {
+            fetchedPortions.emplace();
+            for (const auto& accessor : accessors) {
+                fetchedPortions->emplace(accessor->GetPortionInfo().GetPortionId());
+            }
+            commits.Stop().Unblock();
+        });
+        // observers run when the cleanup is delivered, so the request is queued behind it and executes after the cleanup has executed
+        const auto cleanupObserver = runtime.AddObserver<IEventHandle>([&](IEventHandle::TPtr& ev) {
+            auto* msg = TryGetPrivateEvent<TEvPrivate::TEvWriteIndex>(ev);
+            const auto cleanup = msg ? dynamic_pointer_cast<NOlap::TCleanupPortionsColumnEngineChanges>(msg->IndexChanges) : nullptr;
+            if (!cleanup || cleanup->GetPortionsToDrop().empty() || !droppedPortions.empty()) {
+                return;
+            }
+            THashMap<TInternalPathId, NOlap::NDataAccessorControl::TPortionsByConsumer> portions;
+            for (const auto& portion : cleanup->GetPortionsToDrop()) {
+                portions[portion->GetPathId()]
+                    .UpsertConsumer(NOlap::NGeneralCache::TPortionsMetadataCachePolicy::EConsumer::FETCH_ON_LOAD)
+                    .AddPortion(portion->GetPortionId());
+                droppedPortions.emplace(portion->GetPortionId());
+            }
+            const TActorId shard = ev->GetRecipientRewrite();
+            runtime.Send(new IEventHandle(shard, shard, new TEvPrivate::TEvAskTabletDataAccessors(std::move(portions), probe)), 0, true);
+        });
+
+        const TString triggerData = MakeTestBlob({ 0, 75 * 1000 }, ydbSchema);
+        for (ui32 i = 0; i < 20; ++i, ++writeId, ++txId) {
+            std::vector<ui64> writeIds;
+            UNIT_ASSERT(WriteData(runtime, sender, writeId, tableId, triggerData, ydbSchema, true, &writeIds));
+            const auto planStep = ProposeCommit(runtime, sender, txId, writeIds);
+            PlanCommit(runtime, sender, planStep, txId);
+        }
+        for (ui32 i = 0; i < 80 && !fetchedPortions; ++i, ++writeId, ++txId) {
+            runtime.SimulateSleep(TDuration::Seconds(1));
+            std::vector<ui64> writeIds;
+            UNIT_ASSERT(WriteData(runtime, sender, writeId, tableId, triggerData, ydbSchema, true, &writeIds));
+            const auto planStep = ProposeCommit(runtime, sender, txId, writeIds);
+            PlanCommit(runtime, sender, planStep, txId);
+        }
+        UNIT_ASSERT(!droppedPortions.empty());
+        UNIT_ASSERT(fetchedPortions);
+        for (const ui64 portionId : *fetchedPortions) {
+            UNIT_ASSERT_C(!droppedPortions.contains(portionId), "erased portion " << portionId << " was fetched");
+        }
+        runtime.WaitFor("cleanup completed", [&] {
+            return csDefaultControllerGuard->GetPortionsErasedCounter().Val() > 0;
+        }, TDuration::Seconds(30));
     }
 
     Y_UNIT_TEST(CleanupDroppedTableRespectsBatchLimits) {

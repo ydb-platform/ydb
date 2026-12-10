@@ -15,6 +15,8 @@ private:
     THashSet<TInternalPathId> TablesToDrop;
     TSnapshot MinSnapshotForNewReads = TSnapshot::Zero();
 
+    void ErasePortionsFromIndex(TWriteIndexContext& context) const;
+
 protected:
     virtual void OnDataAccessorsInitialized(const TDataAccessorsInitializationContext& /*context*/) override {
     }

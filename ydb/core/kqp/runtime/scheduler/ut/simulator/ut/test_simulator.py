@@ -227,6 +227,33 @@ class TestSimulator(unittest.TestCase):
             ("mem 5 1 0", "no"),
         ])
 
+    def test_default_pool_queries_do_not_split_memory_share(self):
+        self.check_transcript([
+            ("limits 4 1000", "ok"),
+            # Configured MemoryLimit=100 on default is ignored; queries share the full node limit
+            ("pool default 100", "ok"),
+            ("pool p1 1000", "ok"),
+            ("query 1 default 80", "ok"),
+            ("query 2 default 80", "ok"),
+            ("query 3 p1 80", "ok"),
+            ("demand 1 1000", "ok"),
+            ("mem 1 200 0", "ok"),
+            ("demand 3 100", "ok"),
+            ("update", "ok"),
+            # q1's huge demand does not starve q2; both see remaining node budget (800 - 200 = 600 optional)
+            ("avail 1", "600"),
+            ("avail 2", "600"),
+            ("avail 3", "600"),
+            ("state", r"ok default:\d+:1000:200 p1:\d+:800:0"),
+            ("mem 2 600 1", "ok"),
+            ("mem 2 1 1", "no"),
+            ("mem 2 200 0", "ok"),
+            ("mem 2 1 0", "no"),
+            ("free 2 800", "ok"),
+            ("update", "ok"),
+            ("state", r"ok default:\d+:1000:200 p1:\d+:800:0"),
+        ])
+
     def test_query_end_releases_memory(self):
         self.check_transcript(
             [

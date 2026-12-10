@@ -3465,6 +3465,71 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryUsage(), 0);
     }
 
+    Y_UNIT_TEST(DefaultPoolQueriesDoNotSplitMemoryFairShare) {
+        /*
+            Scenario:
+            - Queries registered directly in the default pool (e.g. AccountDefaultPoolInScheduler=true)
+              must not split memory fair-share among themselves via DistributeMemoryFairShare().
+            - A high-demand query in default does not starve a zero-demand query in default, and a
+              configured MemoryLimit on default is ignored.
+            - The ReadOnly query in default keeps zero memory fair-share.
+            - Named pools still have default pool's usage subtracted from their share.
+        */
+        auto scheduler = MakeScheduler(1'000);
+        scheduler->AddOrUpdatePool("db1", NResourcePool::DEFAULT_POOL_ID, {.MemoryLimit = 100});
+        scheduler->AddOrUpdatePool("db1", "pool1", {.MemoryLimit = 1'000});
+
+        auto q1 = scheduler->AddOrUpdateQuery("db1", NResourcePool::DEFAULT_POOL_ID, 1);
+        auto q2 = scheduler->AddOrUpdateQuery("db1", NResourcePool::DEFAULT_POOL_ID, 2);
+        auto qNamed = scheduler->AddOrUpdateQuery("db1", "pool1", 3);
+
+        TSchedulableMemory m1(q1, /* extendedMemoryPercent */ 80);
+        TSchedulableMemory m2(q2, /* extendedMemoryPercent */ 80);
+        TSchedulableMemory mNamed(qNamed, /* extendedMemoryPercent */ 80);
+
+        m1.SetDemand(1'000);
+        UNIT_ASSERT(m1.TryIncreaseUsage(200));
+        mNamed.SetDemand(100);
+        scheduler->UpdateFairShare();
+
+        // Both default queries get the full node memory budget; read-only query stays at 0.
+        UNIT_ASSERT_VALUES_EQUAL(q1->GetSnapshot()->MemoryFairShare, 1'000);
+        UNIT_ASSERT_VALUES_EQUAL(q1->GetSnapshot()->MemoryStartShare, 1'000);
+        UNIT_ASSERT_VALUES_EQUAL(q1->GetSnapshot()->MemoryPoolFairShare, 1'000);
+        UNIT_ASSERT_VALUES_EQUAL(q2->GetSnapshot()->MemoryFairShare, 1'000);
+        UNIT_ASSERT_VALUES_EQUAL(q2->GetSnapshot()->MemoryStartShare, 1'000);
+        UNIT_ASSERT_VALUES_EQUAL(q2->GetSnapshot()->MemoryPoolFairShare, 1'000);
+
+        const auto readQuery = scheduler->GetReadQuery("db1", NResourcePool::DEFAULT_POOL_ID);
+        UNIT_ASSERT(readQuery && readQuery->GetSnapshot());
+        UNIT_ASSERT_VALUES_EQUAL(readQuery->GetSnapshot()->MemoryFairShare, 0);
+        UNIT_ASSERT_VALUES_EQUAL(readQuery->GetSnapshot()->MemoryPoolFairShare, 0);
+
+        // Named pool gets node budget minus default usage.
+        UNIT_ASSERT_VALUES_EQUAL(qNamed->GetSnapshot()->MemoryFairShare, 800);
+
+        // Zero-demand q2 sees the full remaining node budget (600 optional / 800 mandatory).
+        UNIT_ASSERT_VALUES_EQUAL(m1.GetAvailability(), 600);
+        UNIT_ASSERT_VALUES_EQUAL(m2.GetAvailability(), 600);
+        UNIT_ASSERT(m2.TryIncreaseUsage(600, /* optional */ true));
+        UNIT_ASSERT(!m2.TryIncreaseUsage(1, /* optional */ true));
+        UNIT_ASSERT(m2.TryIncreaseUsage(200, /* optional */ false));
+        UNIT_ASSERT(!m2.TryIncreaseUsage(1, /* optional */ false));
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryUsage(), 1'000);
+
+        m2.DecreaseUsage(800);
+        m1.DecreaseUsage(200);
+        m1.SetDemand(0);
+        mNamed.SetDemand(0);
+
+        // Zero node memory limit propagates 0 to default pool queries.
+        scheduler->SetTotalMemoryLimit(0);
+        scheduler->UpdateFairShare();
+        UNIT_ASSERT_VALUES_EQUAL(q1->GetSnapshot()->MemoryFairShare, 0);
+        UNIT_ASSERT_VALUES_EQUAL(q2->GetSnapshot()->MemoryFairShare, 0);
+        UNIT_ASSERT(!m2.TryIncreaseUsage(1));
+    }
+
     Y_UNIT_TEST(OptionalMemoryStopsAtExtendedPart) {
         /*
             Scenario:

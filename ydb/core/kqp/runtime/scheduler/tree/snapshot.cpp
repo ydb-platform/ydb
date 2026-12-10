@@ -512,6 +512,18 @@ TDefaultPool::TDefaultPool(const NDynamic::TPoolPtr& origin, const std::optional
 {
 }
 
+void TDefaultPool::UpdateMemoryTopDown() {
+    // Queries in the default pool are not isolated from each other by memory - each is limited
+    // only by the node budget already stored in MemoryFairShare.
+    ForEachChild<TQuery>([&](TQuery* query, size_t) {
+        if (query->GetMemoryLimit() > 0) {
+            query->MemoryFairShare = MemoryFairShare;
+            query->MemoryStartShare = MemoryFairShare;
+            query->MemoryPoolFairShare = MemoryFairShare;
+        }
+    });
+}
+
 ///////////////////////////////////////////////////////////////////////////////
 // TDatabase
 ///////////////////////////////////////////////////////////////////////////////

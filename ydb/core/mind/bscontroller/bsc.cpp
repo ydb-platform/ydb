@@ -428,6 +428,7 @@ void TBlobStorageController::Handle(TEvNodeWardenStorageConfig::TPtr ev) {
     auto prevStaticPDisks = std::exchange(StaticPDisks, {});
     auto prevStaticVSlots = std::exchange(StaticVSlots, {});
     auto prevStaticGroups = std::exchange(StaticGroups, {});
+    StaticStorageMode = NKikimrBridge::STORAGE_MODE_UNSPECIFIED;
     StaticVDiskMap.clear();
 
     // static entities may go away (e.g. along with the pile removed), so that they are deleted from system views
@@ -467,6 +468,9 @@ void TBlobStorageController::Handle(TEvNodeWardenStorageConfig::TPtr ev) {
             for (const auto& group : ss.GetGroups()) {
                 const auto groupId = TGroupId::FromProto(&group, &NKikimrBlobStorage::TGroupInfo::GetGroupID);
                 StaticGroups.try_emplace(groupId, group, prevStaticGroups);
+                if (group.HasBridgeGroupState() || !group.HasBridgeProxyGroupId()) {
+                    StaticStorageMode = NBridgeStorage::MergeStorageMode(StaticStorageMode, group.HasBridgeGroupState());
+                }
                 SysViewChangedGroups.insert(groupId);
             }
 

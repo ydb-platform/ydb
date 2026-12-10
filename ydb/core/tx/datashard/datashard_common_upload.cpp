@@ -39,7 +39,8 @@ TCommonUploadOps<TEvRequest, TEvResponse>::TCommonUploadOps(typename TEvRequest:
 template <typename TEvRequest, typename TEvResponse>
 bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTransactionContext& txc,
         const TRowVersion& mvccVersion, ui64 globalTxId,
-        absl::flat_hash_set<ui64>* volatileReadDependencies)
+        absl::flat_hash_set<ui64>* volatileReadDependencies,
+        std::optional<TIndexBuildUploadTarget> indexBuildUploadTarget)
 {
     const auto& record = Ev->Get()->Record;
     Result = MakeHolder<TEvResponse>(self->TabletID());
@@ -127,6 +128,19 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
     const bool upsertIfExists = record.GetUpsertIfExists();
     const bool writeToTableShadow = record.GetWriteToTableShadow();
     const ui32 writeTableId = writeToTableShadow && shadowTableId ? shadowTableId : localTableId;
+
+    if constexpr (std::is_same_v<TEvRequest, TEvDataShard::TEvUploadRowsRequest>) {
+        if (record.HasFencedRows()) {
+            // A legacy replacement may write without advancing the stored fence.
+            // Require a fresh owner lookup if the table changed while checking it
+            // or while this upload was waiting on other operations.
+            if (!indexBuildUploadTarget || indexBuildUploadTarget->TableId != writeTableId
+                    || indexBuildUploadTarget->Head != txc.DB.Head(writeTableId)) {
+                SetError(NKikimrTxDataShard::TError::WRONG_SHARD_STATE, "Index upload target changed during fence validation");
+                return true;
+            }
+        }
+    }
 
     const bool breakWriteConflicts = BreakLocks && (
         self->SysLocksTable().HasWriteLocks(fullTableId) ||

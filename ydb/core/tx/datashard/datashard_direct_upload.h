@@ -11,8 +11,11 @@ class TDirectTxUpload : public IDirectTx
                             TEvDataShard::TEvUploadRowsRequest,
                             TEvDataShard::TEvUploadRowsResponse>
 {
+    const std::optional<TIndexBuildUploadTarget> IndexBuildUploadTarget;
+
 public:
-    explicit TDirectTxUpload(TEvDataShard::TEvUploadRowsRequest::TPtr& ev);
+    TDirectTxUpload(TEvDataShard::TEvUploadRowsRequest::TPtr& ev,
+        std::optional<TIndexBuildUploadTarget> indexBuildUploadTarget);
 
     bool Execute(TDataShard* self, TTransactionContext& txc,
         const TRowVersion& mvccVersion, ui64 globalTxId,

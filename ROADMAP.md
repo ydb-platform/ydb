@@ -30,6 +30,10 @@ We use the following symbols as abbreviations:
 1. 🚧 ㉔ Support for **temporary tables** (general YQL availability not established ❓)
 1. ✅ ㉔ Support for **VIEW** SQL clause (enabled by default in 24.4)
 1. ✅ ㉔ **Data Spilling** in case there is issufient amount of RAM (disk spilling released in 25.2; operator coverage and resource management continue to evolve)
+1. ✅ ㉖ **Spilling monitoring**
+    * ✅ Separate metrics for compute and channel spilling
+    * ✅ Disk usage, read/write operations, open file descriptors and I/O queue size
+    * ✅ Error counters for disk limits, I/O failures, queue overflow and service startup
 1. 🚧 ㉔ **TPC-H, TPC-DS for 100TB** dataset
 1. ✅ ㉓ Support for **Snapshot Readonly** transactions mode
 1. 🚧 ㉓ **Better resource management** for KQP Resource Manager (share information about nodes resources, avoid OOMs)
@@ -66,16 +70,16 @@ We use the following symbols as abbreviations:
     * ㉖ 🚧 Universal **Cost based optimizer v2** for row and column tables
     * ✅ ㉖ **Base-table statistics hints**: `Rows` and `Bytes` in `PRAGMA OptimizerHints` let users correct row count and size estimates for a table (26.3)
 1. 🚧 ㉖ **Join redesign for faster execution of large analytical queries**
-    * ✅ Disk spilling when intermediate data exceeds available RAM
-    * ✅ Support for `INNER JOIN`, `LEFT JOIN`, `LEFT SEMI JOIN` and `LEFT ONLY JOIN`
-    * ✅ Join filters, including non-equality conditions
-    * ✅ Non-equi joins without equality keys and `CROSS JOIN`
-    * ✅ Support for decorrelated subqueries, including NULL-safe join keys
+    * 🚧 Disk spilling when intermediate data exceeds available RAM
+    * 🚧 Support for `INNER JOIN`, `LEFT JOIN`, `LEFT SEMI JOIN` and `LEFT ONLY JOIN`
+    * 🚧 Join filters, including non-equality conditions
+    * 🚧 Non-equi joins without equality keys and `CROSS JOIN`
+    * 🚧 Support for decorrelated subqueries, including NULL-safe join keys
     * 🚧 Mark joins for efficient `IN` / `NOT IN` subqueries (optimizer integration in progress)
     * 🚧 Support for the `ANY` join modifier (optimizer integration in progress)
 1. 🚧 ㉖ **Scalable window function execution**
-    * ✅ Disk spilling for window partitioning and sorting when data exceeds available RAM
-    * ✅ Optimize full-partition window aggregates using aggregation and joins
+    * 🚧 Disk spilling for window partitioning and sorting when data exceeds available RAM
+    * 🚧 Optimize full-partition window aggregates using aggregation and joins
 1. 🚧 ㉖ **Read-committed transaction isolation level**
 1. 🚧 ㉕ **Workload Manager**
     * ✅ ㉖ **Fair CPU sharing** between workloads: running queries can use CPU left idle by other resource pools (25.3, with resource pools enabled)

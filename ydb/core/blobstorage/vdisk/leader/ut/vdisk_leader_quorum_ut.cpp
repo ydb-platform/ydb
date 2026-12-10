@@ -76,7 +76,7 @@ void CheckMirrorConfiguration(EMirror3dcGroupState state, const TMirror3dcFailRe
             ++eligible;
             votes += disks[orderNumber];
         }
-        const bool expected = info.CheckQuorumForFullSync(disks)
+        bool expected = info.CheckQuorumForFullSync(disks)
             && votes * 2 > eligible;
         const bool actual = HasVDiskLeaderQuorum(info, disks);
         UNIT_ASSERT_VALUES_EQUAL_C(actual, expected,

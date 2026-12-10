@@ -412,8 +412,8 @@ Y_UNIT_TEST_SUITE(TMirror3dcPutStrategyTest) {
                         UNIT_ASSERT(step < 10);
                         const auto outcome = t.Run(tactic);
                         if (outcome != EStrategyOutcome::IN_PROGRESS) {
-                            const bool failureModel = checker.CheckFailModelForSubgroup(observedFailures);
-                            const bool expected = failureModel && checker.CheckQuorumForSubgroup(possible);
+                            bool expected = checker.CheckFailModelForSubgroup(observedFailures)
+                                && checker.CheckQuorumForSubgroup(possible);
                             UNIT_ASSERT_VALUES_EQUAL_C(outcome == EStrategyOutcome::DONE, expected,
                                 "errors " << errors << " tactic " << static_cast<ui32>(tactic));
                             break;

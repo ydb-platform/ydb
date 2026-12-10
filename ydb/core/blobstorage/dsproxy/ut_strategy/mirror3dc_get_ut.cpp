@@ -625,7 +625,7 @@ Y_UNIT_TEST_SUITE(TMirror3dcGetStrategyTest) {
                         failed += TBlobStorageGroupInfo::TSubgroupVDisks(&t.Info->GetTopology(), disk);
                     }
                 }
-                const auto expected = checker.GetBlobState(TSubgroupPartLayout{}, failed);
+                TBlobStorageGroupInfo::EBlobState expected = checker.GetBlobState(TSubgroupPartLayout{}, failed);
                 ui32 requested = 0;
                 for (ui32 step = 0; ; ++step) {
                     UNIT_ASSERT(step <= 9);

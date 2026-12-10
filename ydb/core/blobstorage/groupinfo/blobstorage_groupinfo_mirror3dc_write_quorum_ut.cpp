@@ -486,7 +486,7 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
                                 failed += TBlobStorageGroupInfo::TSubgroupVDisks(&info.GetTopology(), disk);
                             }
                         }
-                        const auto actual = checker.GetBlobState(parts, failed);
+                        TBlobStorageGroupInfo::EBlobState actual = checker.GetBlobState(parts, failed);
                         const auto old = legacy.GetBlobState(parts, failed);
                         // W = 1+1+1 OR 2+2: both positive and still-attainable quorums match.
                         UNIT_ASSERT_VALUES_EQUAL(checker.CheckQuorumForSubgroup(present),
@@ -799,7 +799,7 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
         pid_t child = fork();
         UNIT_ASSERT(child >= 0);
         if (!child) {
-            const rlimit noCore{0, 0};
+            rlimit noCore{0, 0};
             if (setrlimit(RLIMIT_CORE, &noCore) != 0) {
                 _exit(1);
             }

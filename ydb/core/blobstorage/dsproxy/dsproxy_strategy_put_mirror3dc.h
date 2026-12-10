@@ -206,7 +206,7 @@ public:
         ui32 selectedDisks = available;
         if (Tactic != TEvBlobStorage::TEvPut::TacticMinLatency || !EnableRequestMod3x3ForMinLatency) {
             const auto capacity = CountRealmsDisks(available);
-            const auto candidates = MakeCandidates(GetMirror3dcGroupLayouts(info.GetMirror3dcState().State)->Write);
+            TStackVec<TCounts, 7> candidates = MakeCandidates(GetMirror3dcGroupLayouts(info.GetMirror3dcState().State)->Write);
             TStackVec<TCounts, 7> layouts;
             for (const auto& candidate : candidates) {
                 if (candidate[0] > capacity[0] || candidate[1] > capacity[1] || candidate[2] > capacity[2]

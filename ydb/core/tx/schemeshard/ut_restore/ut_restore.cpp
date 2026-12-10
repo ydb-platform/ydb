@@ -9901,7 +9901,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             columns {
               name: "__ydb_generation"
               type { type_id: UINT64 }
-              from_sequence { name: "__ydb_gen_sequence" }
+              from_sequence { name: "__ydb_gen_sequence" set_val { next_value: -2 next_used: false } }
             }
             columns {
               name: "__ydb_max_id"
@@ -13663,7 +13663,7 @@ Y_UNIT_TEST_SUITE(TImportWithRebootsTests) {
             columns {
               name: "__ydb_generation"
               type { type_id: UINT64 }
-              from_sequence { name: "__ydb_gen_sequence" }
+              from_sequence { name: "__ydb_gen_sequence" set_val { next_value: -2 next_used: false } }
             }
             columns {
               name: "__ydb_max_id"

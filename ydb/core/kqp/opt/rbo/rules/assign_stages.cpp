@@ -4,6 +4,7 @@
 #include <ydb/core/kqp/provider/yql_kikimr_settings.h>
 
 #include <yql/essentials/core/yql_expr_type_annotation.h>
+#include <yql/essentials/core/yql_opt_utils.h>
 
 namespace NKikimr::NKqp {
 
@@ -100,7 +101,9 @@ bool HaveSameShuffleKeyType(const IOperator& left, TInfoUnitId leftKey,
 {
     const auto* leftType = left.GetIUType(leftKey, ctx);
     const auto* rightType = right.GetIUType(rightKey, ctx);
-    return leftType && rightType && IsSameAnnotation(*leftType, *rightType);
+    // Shuffle routing hashes non-null values using the underlying key type.
+    return leftType && rightType &&
+        IsSameAnnotation(*RemoveOptionalType(leftType), *RemoveOptionalType(rightType));
 }
 
 TOrderedIUs<> GetMatchingJoinShuffleKeys(TOpJoin& join, bool reuseLeft, TExprContext& ctx) {

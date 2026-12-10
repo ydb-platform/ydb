@@ -1,6 +1,7 @@
 #include <ydb/core/base/tablet.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/columnshard/columnshard_impl.h>
+#include <ydb/core/tx/columnshard/engines/reader/actor/actor.h>
 #include <ydb/core/tx/columnshard/hooks/testing/controller.h>
 #include <ydb/core/tx/columnshard/test_helper/columnshard_ut_common.h>
 #include <ydb/core/tx/columnshard/test_helper/shard_reader.h>
@@ -85,6 +86,81 @@ public:
 }   // namespace
 
 Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
+    Y_UNIT_TEST(LockingScanSkipsRowsAbortedAfterSelection) {
+        TTestShard shard;
+        std::vector<ui64> writeIds;
+        UNIT_ASSERT(WriteData(
+            shard.Runtime, shard.Sender, TxId, TableId, MakeTestBlob({ 0, 1 }, shard.Table.Schema), shard.Table.Schema, true, &writeIds));
+        Y_UNUSED(ProposeCommit(shard.Runtime, shard.Sender, TxId, writeIds));
+        const auto snapshot = NOlap::TSnapshot::MaxForPlanStep(shard.Tablet().GetSnapshotOrdering().GetMaxObservedStep());
+        TBlockEvents<TEvMediatorTimecast::TEvSubscribeReadStepResult> coordinator(shard.Runtime);
+        RebootTablet(shard.Runtime, TTestTxConfig::TxTablet0, shard.Sender);
+        shard.Runtime.WaitFor("mediator catch-up", [&] {
+            return !coordinator.empty();
+        }, Timeout);
+
+        const auto configureScan = shard.Runtime.AddObserver<TEvDataShard::TEvKqpScan>([](const auto& ev) {
+            ev->Get()->Record.SetCSScanPolicy("PLAIN");
+            ev->Get()->Record.SetTxId(TxId + 1);
+            ev->Get()->Record.SetScanId(1);
+            ev->Get()->Record.SetLockTxId(TxId + 1);
+            ev->Get()->Record.SetLockNodeId(1);
+        });
+        TBlockEvents<TEvents::TEvBootstrap> scanStart(shard.Runtime, [&](const auto& ev) {
+            return dynamic_cast<NOlap::NReader::TColumnShardScan*>(shard.Runtime.FindActor(ev->Recipient)) != nullptr;
+        });
+        TShardReader reader(shard.Runtime, TTestTxConfig::TxTablet0, TableId, snapshot);
+        reader.SetReplyColumnIds(shard.Table.GetColumnIds({ "timestamp" }));
+        reader.StartScanner();
+        shard.Runtime.WaitFor("scan selected the uncommitted portion", [&] {
+            return !scanStart.empty();
+        }, Timeout);
+        UNIT_ASSERT(shard.Tablet().GetProgressTxController().GetTxOperator(TxId, ETxOperatorStatus::Any, true));
+        ForwardToTablet(shard.Runtime, TTestTxConfig::TxTablet0, shard.Sender, new TEvDataShard::TEvCancelTransactionProposal(TxId));
+        shard.Runtime.WaitFor("write aborted", [&] {
+            return !shard.Tablet().GetProgressTxController().GetTxOperator(TxId, ETxOperatorStatus::Any, true);
+        }, Timeout);
+        scanStart.Stop().Unblock();
+        UNIT_ASSERT(reader.WaitScannerAnswer(Timeout));
+        UNIT_ASSERT(!reader.IsError());
+        reader.Ack();
+        reader.ContinueReadAll();
+        UNIT_ASSERT(reader.IsCorrectlyFinished());
+        UNIT_ASSERT_VALUES_EQUAL(reader.GetRecordsCount(), 0);
+    }
+
+    Y_UNIT_TEST(InternalCommitAdvancesAsPlansExecute) {
+        TTestShard shard;
+        const auto& controller = shard.Tablet().GetProgressTxController();
+        const auto& ordering = shard.Tablet().GetSnapshotOrdering();
+        auto plan = MakeHolder<TEvTxProcessing::TEvPlanStep>(0, 0, shard.Tablet().TabletID());
+        ui64 step = 0;
+        for (ui64 txId : { TxId, TxId + 1 }) {
+            std::vector<ui64> writeIds;
+            UNIT_ASSERT(WriteData(shard.Runtime, shard.Sender, txId, TableId, MakeTestBlob({ txId, txId + 1 }, shard.Table.Schema),
+                shard.Table.Schema, true, &writeIds, NEvWrite::EModificationType::Replace, txId));
+            step = std::max(step, ProposeCommit(shard.Runtime, shard.Sender, txId, writeIds, txId).Val());
+            plan->Record.AddTransactions()->SetTxId(txId);
+        }
+        plan->Record.SetStep(step);
+        auto commits = shard.BlockCommitCompletion();
+        ForwardToTablet(shard.Runtime, shard.Tablet().TabletID(), shard.Sender, plan.Release());
+        for (ui64 txId : { TxId, TxId + 1 }) {
+            shard.Runtime.WaitFor("next planned transaction", [&] {
+                const auto next = controller.GetNextTxToExecute();
+                return next && next->GetTxId() == txId;
+            }, Timeout);
+            UNIT_ASSERT_VALUES_EQUAL(ordering.GetSnapshotForInternalModification(controller), NOlap::TSnapshot(step, txId));
+        }
+        shard.Runtime.WaitFor("last plan executed, completion blocked", [&] {
+            return !commits.empty();
+        }, Timeout);
+        UNIT_ASSERT(controller.GetFirstPlannedTx());
+        UNIT_ASSERT(!controller.GetNextTxToExecute());
+        UNIT_ASSERT_VALUES_EQUAL(ordering.GetSnapshotForInternalModification(controller), NOlap::TSnapshot(step, TxId + 2));
+        commits.Stop().Unblock();
+    }
+
     Y_UNIT_TEST(ScanBeforeRunningTxReadsEarlierCommit) {
         TTestShard shard;
         const auto step = shard.PrepareTwoWrites();

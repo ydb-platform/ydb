@@ -89,15 +89,7 @@ public:
     FEATURE_FLAG_SETTER(EnableDataShardDetailedMetrics)
     FEATURE_FLAG_SETTER(EnableTopicDeferredPublish)
     FEATURE_FLAG_SETTER(TransferInternalDataDecompression)
-<<<<<<< HEAD
-<<<<<<< HEAD
-=======
-    FEATURE_FLAG_SETTER(EnableCdcAggregator)
-    FEATURE_FLAG_SETTER(EnableCdcKeyRangeHeartbeats)
->>>>>>> 487440ad49e (feat schemeshard : create key range CDC topics for replication streams (#60824))
-=======
     FEATURE_FLAG_SETTER(EnableCdcKeyRangePartitioning)
->>>>>>> 9f765f354fa (refactor cdc : rename CDC stream heartbeat mode to partitioning mode (#61339))
     #undef FEATURE_FLAG_SETTER
 };
 

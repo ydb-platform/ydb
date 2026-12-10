@@ -1,8 +1,4 @@
-<<<<<<< HEAD
-=======
-#include "cdc_aggregated_heartbeats.h"
 #include "cdc_stream_key_range.h"
->>>>>>> ac04c749cf9 (feat datashard : route key range CDC records by the table key (#60831))
 #include "change_exchange.h"
 #include "change_exchange_impl.h"
 #include "change_record.h"
@@ -33,23 +29,6 @@ namespace NKikimr::NDataShard {
 using namespace NPQ;
 using ESenderType = TEvChangeExchange::ESenderType;
 
-<<<<<<< HEAD
-=======
-static THolder<IChangeRecordSerializer> CreateCdcStreamSerializer(const TUserTable::TCdcStream& stream, ui64 shardId) {
-    return THolder<IChangeRecordSerializer>(CreateChangeRecordSerializer({
-        .StreamFormat = stream.Format,
-        .StreamMode = stream.Mode,
-        .AwsRegion = stream.AwsRegion.GetOrElse(AppData()->AwsCompatibilityConfig.GetAwsRegion()),
-        .VirtualTimestamps = stream.VirtualTimestamps,
-        .ShardId = shardId,
-        .UserSIDs = stream.UserSIDs,
-        .TraceIds = stream.TraceIds,
-        .Compression = stream.Compression,
-        .CompressionLevel = stream.CompressionLevel,
-        .WriteRowKeys = stream.PartitioningMode == NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange,
-    }));
-}
-
 namespace {
 
 TVector<ui64> MakeIntersectingPartitionIds(const TVector<TKeyDesc::TPartitionInfo>& partitions,
@@ -73,7 +52,6 @@ TVector<ui64> MakeIntersectingPartitionIds(const TVector<TKeyDesc::TPartitionInf
 
 } // anonymous
 
->>>>>>> ac04c749cf9 (feat datashard : route key range CDC records by the table key (#60831))
 class TCdcChangeSenderPartition: public TActorBootstrapped<TCdcChangeSenderPartition> {
 
     NActors::NStructuredLog::TStructuredMessage GetLogPrefix() const {
@@ -343,6 +321,7 @@ public:
             .ShardId = DataShard.TabletId,
             .UserSIDs = stream.UserSIDs,
             .TraceIds = stream.TraceIds,
+            .WriteRowKeys = stream.PartitioningMode == NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange,
         }))
     {
     }
@@ -776,15 +755,10 @@ public:
         return NKikimrServices::TActivity::CHANGE_SENDER_CDC_ACTOR_MAIN;
     }
 
-<<<<<<< HEAD
-    explicit TCdcChangeSenderMain(const TDataShardId& dataShard, const TPathId& streamPathId)
-=======
     explicit TCdcChangeSenderMain(
             const TDataShardId& dataShard,
             const TPathId& streamPathId,
-            const TUserTable::TCdcStream&,
             const TSerializedTableRange& shardKeyRange)
->>>>>>> ac04c749cf9 (feat datashard : route key range CDC records by the table key (#60831))
         : TActorBootstrapped()
         , TChangeSender(this, this, this, this, dataShard.ActorId)
         , StreamPathId(streamPathId)
@@ -842,18 +816,12 @@ private:
 
 }; // TCdcChangeSenderMain
 
-<<<<<<< HEAD
-IActor* CreateCdcStreamChangeSender(const TDataShardId& dataShard, const TPathId& streamPathId) {
-    return new TCdcChangeSenderMain(dataShard, streamPathId);
-=======
 IActor* CreateCdcStreamChangeSender(
     const TDataShardId& dataShard,
     const TPathId& streamPathId,
-    const TUserTable::TCdcStream& stream,
     const TSerializedTableRange& shardKeyRange)
 {
-    return new TCdcChangeSenderMain(dataShard, streamPathId, stream, shardKeyRange);
->>>>>>> ac04c749cf9 (feat datashard : route key range CDC records by the table key (#60831))
+    return new TCdcChangeSenderMain(dataShard, streamPathId, shardKeyRange);
 }
 
 }

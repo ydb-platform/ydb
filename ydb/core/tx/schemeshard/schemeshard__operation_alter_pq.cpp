@@ -732,6 +732,8 @@ public:
         NKikimrPQ::TPQTabletConfig tabletConfig = topic->GetTabletConfig();
         NKikimrPQ::TPQTabletConfig newTabletConfig = tabletConfig;
 
+        const auto streamPath = path.Parent();
+        const bool cdcTopic = streamPath.IsCdcStream();
         TTopicInfo::TPtr alterData = ParseParams(context, &newTabletConfig, topic, alter, errStr);
 
         if (!alterData) {
@@ -739,10 +741,6 @@ public:
             return result;
         }
 
-<<<<<<< HEAD
-<<<<<<< HEAD
-=======
-=======
         if (cdcTopic && alter.MergeSize() && tabletConfig.GetSplitByPartitionKey()
             && context.SS->CdcStreams.at(streamPath.Base()->PathId)->SchemaChanges)
         {
@@ -751,59 +749,6 @@ public:
             return result;
         }
 
->>>>>>> 647e3cdf1a5 (feat replication : enable KeyRange CDC streams with schema changes (#61626))
-        const auto& oldPartition = tabletConfig.GetPartitionConfig();
-        const auto& newPartition = newTabletConfig.GetPartitionConfig();
-        const bool stopped = !oldPartition.HasMirrorFrom() && !newPartition.HasMirrorFrom();
-        const bool configureManagedMirror = managedCdcTopic && !stopped
-            && (Transaction.HasExpectedReplicationOwnerPathId()
-                || oldPartition.HasMirrorFrom() != newPartition.HasMirrorFrom()
-                || !MessageDifferencer::Equals(oldPartition.GetMirrorFrom(), newPartition.GetMirrorFrom()));
-
-        if (attachCdcTopic || configureManagedMirror) {
-            const auto tablePath = streamPath.Parent();
-            const auto checks = tablePath.Check();
-            checks
-                .NotEmpty()
-                .IsResolved()
-                .IsAtLocalSchemeShard()
-                .NotDeleted()
-                .IsTable()
-                .NotUnderOperation();
-            if (!checks) {
-                result->SetError(checks.GetStatus(), checks.GetError());
-                return result;
-            }
-
-            const auto table = context.SS->Tables.at(tablePath.Base()->PathId);
-            const auto& config = table->ReplicationConfig();
-            const auto stream = context.SS->CdcStreams.at(streamPath.Base()->PathId);
-            const auto expectedOwner = TPathId::FromProto(Transaction.GetExpectedReplicationOwnerPathId());
-            if (!Transaction.GetInternal() || !expectedOwner.OwnerId || !expectedOwner.LocalPathId
-                || !config.HasOwnerPathId() || TPathId::FromProto(config.GetOwnerPathId()) != expectedOwner
-                || config.GetMode() != NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY
-                || stream->State != NKikimrSchemeOp::ECdcStreamStateDisabled)
-            {
-                result->SetError(NKikimrScheme::StatusPreconditionFailed,
-                    "Managed CDC attachment and mirroring require a Disabled stream and the current replica table owner");
-                return result;
-            }
-
-            const bool partitionHeartbeats = stream->ResolvedTimestamps != TDuration::Zero();
-            if (attachCdcTopic && (partitionHeartbeats || stream->SchemaChanges)) {
-                result->SetError(NKikimrScheme::StatusPreconditionFailed,
-                    "Managed CDC attachment does not support partition heartbeats or schema changes");
-                return result;
-            }
-        }
-
-        if (attachCdcTopic && !stopped) {
-            result->SetError(NKikimrScheme::StatusPreconditionFailed,
-                "Managed CDC attachment requires a stopped topic");
-            return result;
-        }
-
->>>>>>> 9f765f354fa (refactor cdc : rename CDC stream heartbeat mode to partitioning mode (#61339))
         // do not change if not set
         if (!alterData->TotalGroupCount) {
             alterData->TotalGroupCount = topic->TotalGroupCount;

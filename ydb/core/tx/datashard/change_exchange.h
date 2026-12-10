@@ -8,15 +8,10 @@
 
 #include <util/generic/vector.h>
 
-<<<<<<< HEAD
-=======
-#include <variant>
-
 namespace NKikimrTxDataShard {
     class TSplitMergeDescription;
 }
 
->>>>>>> ac04c749cf9 (feat datashard : route key range CDC records by the table key (#60831))
 namespace NKikimr::NDataShard {
 
 class TDataShard;
@@ -60,25 +55,14 @@ struct TEvChangeExchange {
         CdcStream,
     };
 
-<<<<<<< HEAD
-=======
-    struct TAsyncIndexSender {
-    };
-
-    struct TCdcStreamSender {
-        TUserTable::TCdcStream Stream;
-        TSerializedTableRange ShardKeyRange;
-    };
-
-    using TSenderParams = std::variant<TAsyncIndexSender, TCdcStreamSender>;
-
->>>>>>> ac04c749cf9 (feat datashard : route key range CDC records by the table key (#60831))
     struct TEvAddSender: public TEventLocal<TEvAddSender, EvAddSender> {
         TTableId UserTableId;
         ESenderType Type;
         TPathId PathId;
+        TSerializedTableRange ShardKeyRange;
 
         explicit TEvAddSender(const TTableId& userTableId, ESenderType type, const TPathId& pathId);
+        explicit TEvAddSender(const TTableId& userTableId, const TPathId& streamPathId, const TSerializedTableRange& shardKeyRange);
         TString ToString() const override;
     };
 

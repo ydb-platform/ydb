@@ -219,13 +219,10 @@ Y_DECLARE_OUT_SPEC(, NKikimrSchemeOp::ECdcStreamState, stream, value) {
     stream << NKikimrSchemeOp::ECdcStreamState_Name(value);
 }
 
-<<<<<<< HEAD
-=======
 Y_DECLARE_OUT_SPEC(, NKikimrSchemeOp::ECdcStreamPartitioningMode, stream, value) {
     stream << NKikimrSchemeOp::ECdcStreamPartitioningMode_Name(value);
 }
 
->>>>>>> 9f765f354fa (refactor cdc : rename CDC stream heartbeat mode to partitioning mode (#61339))
 Y_DECLARE_OUT_SPEC(, NKikimrSchemeOp::TTableReplicationConfig::EReplicationMode, stream, value) {
     stream << NKikimrSchemeOp::TTableReplicationConfig::EReplicationMode_Name(value);
 }

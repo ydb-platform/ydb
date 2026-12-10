@@ -467,13 +467,7 @@ PEERDIR(
     ydb/core/engine/minikql
     ydb/core/formats
     ydb/core/io_formats/ydb_dump
-<<<<<<< HEAD
-=======
-    ydb/core/kqp/common/events
-    ydb/core/kqp/common/simple
-    ydb/core/kqp/runtime/scheduler
     ydb/core/persqueue/public/partition_key_range
->>>>>>> ac04c749cf9 (feat datashard : route key range CDC records by the table key (#60831))
     ydb/core/persqueue/writer
     ydb/core/protos
     ydb/core/scheme

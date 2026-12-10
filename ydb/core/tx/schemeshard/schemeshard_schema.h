@@ -1928,12 +1928,7 @@ struct Schema : NIceDb::Schema {
         struct SchemaChanges: Column<10, NScheme::NTypeIds::Bool> {};
         struct UserSIDs: Column<11, NScheme::NTypeIds::Bool> {};
         struct TraceIds: Column<12, NScheme::NTypeIds::Bool> {};
-<<<<<<< HEAD
-=======
-        struct Compression: Column<13, NScheme::NTypeIds::Uint32> { using Type = NKikimrSchemeOp::ECdcStreamCompression; static constexpr Type Default = NKikimrSchemeOp::ECdcStreamCompressionNone; };
-        struct CompressionLevel: Column<14, NScheme::NTypeIds::Int32> {};
         struct PartitioningMode: Column<15, NScheme::NTypeIds::Uint32> { using Type = NKikimrSchemeOp::ECdcStreamPartitioningMode; static constexpr Type Default = NKikimrSchemeOp::ECdcStreamPartitioningModeDirect; };
->>>>>>> 9f765f354fa (refactor cdc : rename CDC stream heartbeat mode to partitioning mode (#61339))
 
         using TKey = TableKey<OwnerPathId, LocalPathId>;
         using TColumns = TableColumns<
@@ -1948,14 +1943,8 @@ struct Schema : NIceDb::Schema {
             ResolvedTimestampsIntervalMs,
             SchemaChanges,
             UserSIDs,
-<<<<<<< HEAD
-            TraceIds
-=======
             TraceIds,
-            Compression,
-            CompressionLevel,
             PartitioningMode
->>>>>>> 9f765f354fa (refactor cdc : rename CDC stream heartbeat mode to partitioning mode (#61339))
         >;
     };
 
@@ -1972,12 +1961,7 @@ struct Schema : NIceDb::Schema {
         struct SchemaChanges: Column<10, NScheme::NTypeIds::Bool> {};
         struct UserSIDs: Column<11, NScheme::NTypeIds::Bool> {};
         struct TraceIds: Column<12, NScheme::NTypeIds::Bool> {};
-<<<<<<< HEAD
-=======
-        struct Compression: Column<13, NScheme::NTypeIds::Uint32> { using Type = NKikimrSchemeOp::ECdcStreamCompression; static constexpr Type Default = NKikimrSchemeOp::ECdcStreamCompressionNone; };
-        struct CompressionLevel: Column<14, NScheme::NTypeIds::Int32> {};
         struct PartitioningMode: Column<15, NScheme::NTypeIds::Uint32> { using Type = NKikimrSchemeOp::ECdcStreamPartitioningMode; static constexpr Type Default = NKikimrSchemeOp::ECdcStreamPartitioningModeDirect; };
->>>>>>> 9f765f354fa (refactor cdc : rename CDC stream heartbeat mode to partitioning mode (#61339))
 
         using TKey = TableKey<OwnerPathId, LocalPathId>;
         using TColumns = TableColumns<
@@ -1992,14 +1976,8 @@ struct Schema : NIceDb::Schema {
             ResolvedTimestampsIntervalMs,
             SchemaChanges,
             UserSIDs,
-<<<<<<< HEAD
-            TraceIds
-=======
             TraceIds,
-            Compression,
-            CompressionLevel,
             PartitioningMode
->>>>>>> 9f765f354fa (refactor cdc : rename CDC stream heartbeat mode to partitioning mode (#61339))
         >;
     };
 

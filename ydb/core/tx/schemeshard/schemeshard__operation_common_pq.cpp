@@ -185,8 +185,10 @@ bool IsKeyRangePartitioningStream(const TPathId& streamPathId, const TOperationC
 }
 
 TSerializedCellVec MakeFullKeyBound(const TString& bound, size_t keySize) {
-    TVector<TCell> cells;
-    Y_ABORT_UNLESS(TSerializedCellVec::TryParseCells(bound, cells));
+    TSerializedCellVec parsedBound;
+    Y_ABORT_UNLESS(TSerializedCellVec::TryParse(bound, parsedBound));
+    const auto parsedCells = parsedBound.GetCells();
+    TVector<TCell> cells(parsedCells.begin(), parsedCells.end());
     cells.resize(keySize);
     return TSerializedCellVec(cells);
 }

@@ -989,44 +989,11 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> PrepareValidationPropose(
     return propose;
 }
 
-<<<<<<< HEAD
-=======
-THolder<TEvSchemeShard::TEvModifySchemeTransaction> PrepareVectorIndexPropose(
-    TSchemeShard* ss, const TIndexBuildInfo& buildInfo)
-{
-    Y_ENSURE(buildInfo.IsBuildVectorIndex());
-
-    auto propose = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(ui64(buildInfo.ApplyTxId), ss->TabletID());
-    propose->Record.SetFailOnExist(true);
-
-    NKikimrSchemeOp::TModifyScheme& modifyScheme = *propose->Record.AddTransaction();
-    modifyScheme.SetOperationType(NKikimrSchemeOp::ESchemeOpPrepareVectorIndex);
-    modifyScheme.SetInternal(true);
-    modifyScheme.SetWorkingDir(TPath::Init(buildInfo.TablePathId, ss).PathString());
-    modifyScheme.MutableLockGuard()->SetOwnerTxId(ui64(buildInfo.LockTxId));
-
-    auto& prepare = *modifyScheme.MutablePrepareVectorIndex();
-    prepare.SetIndexName(buildInfo.GetBuildIndexName());
-    if (const auto* settings = buildInfo.TryGetVectorSettings()) {
-        // Publish autodetected settings - updates in WriteOnly require correct settings.
-        *prepare.MutableVectorIndexKmeansTreeDescription()->MutableSettings() = *settings;
-    }
-
-    YDB_LOG_NOTICE("PrepareVectorIndexPropose",
-        {"buildId", buildInfo.Id},
-        {"state", buildInfo.State},
-        {"propose", propose->Record.ShortDebugString()},
-    );
-
-    return propose;
-}
-
 static bool RebuiltIndexHasCdcStream(TSchemeShard* ss, const TIndexBuildInfo& buildInfo) {
     const auto indexPath = TPath::Init(buildInfo.TablePathId, ss).Dive(buildInfo.IndexName);
     return indexPath.IsResolved() && !indexPath.IsDeleted() && NCdcStreamAtTable::HasCdcStreamOnImplTables(indexPath);
 }
 
->>>>>>> 10aa01c926e (feat: refuse index move with cdc streams on impl table (#61689))
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> ApplyPropose(
     TSchemeShard* ss, const TIndexBuildInfo& buildInfo)
 {

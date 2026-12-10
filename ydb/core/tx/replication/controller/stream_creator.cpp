@@ -538,12 +538,8 @@ IActor* CreateStreamCreator(const TActorId& parent, const TActorId& proxy, ui64 
 {
     return new TStreamCreator(parent, proxy, rid, tid, config,
         streamName, streamPath, consumerName, retentionPeriod, resolvedTimestamps, supportsTopicAutopartitioning,
-<<<<<<< HEAD
-        schemaChanges, needCreate, initialScan, describeOnly, streamRetentionPeriod, consumerAvailabilityPeriod, consumerImportant, enableOmitBackupAttribute);
-=======
         schemaChanges, needCreate, initialScan, describeOnly, streamRetentionPeriod, consumerAvailabilityPeriod, consumerImportant,
         enableOmitBackupAttribute, supportsKeyRangeAutopartitioning);
->>>>>>> b0ad6b742c6 (feat replication : advertise KeyRange support for GLOBAL streams (#61429))
 }
 
 }

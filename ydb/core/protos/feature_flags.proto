@@ -467,23 +467,7 @@ message TFeatureFlags {
     optional bool ShareShardedMkqlProgram = 399 [default = false];
     optional bool EnableBridgeProxyLocalPileFirstGet = 401 [default = false];
     optional bool EnableChecksumTable = 402 [default = false];
-<<<<<<< HEAD
-    optional bool EnableDiscoveryLongPolling = 408 [default = false];
-    optional bool EnableFulltextIndexTtl = 418 [default = false];
-=======
-    // Enable after all nodes support packed S3 mappings and the rollback window has closed.
-    optional bool EnableBlobDepotDataCooling = 403 [default = false];
-    optional bool EnableAsyncReplicationSnapshotProvenance = 404 [default = false];
-    optional bool EnableConsistentVectorIndexBuild = 405 [default = true];
-    optional bool EnableReadSecretRpcHandler = 406 [default = false];
-<<<<<<< HEAD
-    optional bool EnableCdcKeyRangeHeartbeats = 407 [default = false];
->>>>>>> 487440ad49e (feat schemeshard : create key range CDC topics for replication streams (#60824))
-=======
     optional bool EnableCdcKeyRangePartitioning = 407 [default = false];
     optional bool EnableDiscoveryLongPolling = 408 [default = false];
-    // Preparation only: unused until the lock-free page cache is integrated.
-    optional bool EnableLockFreePageCache = 409 [default = false, (RequireRestart) = true];
-    optional bool EnableVectorIndexTtl = 410 [default = true];
->>>>>>> 9f765f354fa (refactor cdc : rename CDC stream heartbeat mode to partitioning mode (#61339))
+    optional bool EnableFulltextIndexTtl = 418 [default = false];
 }

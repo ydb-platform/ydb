@@ -1,10 +1,6 @@
 #include "defs.h"
-<<<<<<< HEAD
-=======
 #include "change_exchange_impl.h"
 #include "change_record.h"
-#include "change_record_cdc_serializer.h"
->>>>>>> b01e020cea9 (fix(cdc): account for broadcast bodies until delivery completes (#62303))
 #include "datashard_distributed_erase.h"
 #include "datashard_impl.h"
 #include "datashard_ut_common_kqp.h"
@@ -15,13 +11,10 @@
 #include <ydb/core/change_exchange/change_sender.h>
 #include <ydb/core/persqueue/events/global.h>
 #include <ydb/core/persqueue/events/internal.h>
-<<<<<<< HEAD
-=======
 #include <ydb/core/persqueue/writer/source_id_encoding.h>
 #include <ydb/core/persqueue/writer/writer.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
 #include <ydb/core/protos/msgbus_pq.pb.h>
->>>>>>> ac04c749cf9 (feat datashard : route key range CDC records by the table key (#60831))
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 #include <ydb/core/tx/schemeshard/schemeshard_private.h>
@@ -5422,7 +5415,7 @@ Y_UNIT_TEST_SUITE(Cdc) {
         {
             const auto shard = GetTableShards(GetServer(), Edge, "/Root/Table").at(0);
             // Use the edge actor as the change server so tests can observe body requests.
-            Sender = Runtime.Register(CreateCdcStreamChangeSender({ shard, 1, Edge }, StreamId, {}, {}));
+            Sender = Runtime.Register(CreateCdcStreamChangeSender({ shard, 1, Edge }, StreamId, {}));
 
             ReadyObserver = Runtime.AddObserver<NChangeExchange::TEvChangeExchangePrivate::TEvReady>([this](auto& ev) {
                 if (ev->Recipient != Sender) {

@@ -58,15 +58,7 @@ namespace NSchemeShardUT_Private {
         OPTION(THashSet<TString>, SystemBackupSIDs, {});
         OPTION(std::optional<bool>, EnableMoveIndex, std::nullopt);
         OPTION(std::optional<bool>, EnableChangefeedInitialScan, std::nullopt);
-<<<<<<< HEAD
-<<<<<<< HEAD
-=======
-        OPTION(std::optional<bool>, EnableCdcAggregator, std::nullopt);
-        OPTION(std::optional<bool>, EnableCdcKeyRangeHeartbeats, std::nullopt);
->>>>>>> 487440ad49e (feat schemeshard : create key range CDC topics for replication streams (#60824))
-=======
         OPTION(std::optional<bool>, EnableCdcKeyRangePartitioning, std::nullopt);
->>>>>>> 9f765f354fa (refactor cdc : rename CDC stream heartbeat mode to partitioning mode (#61339))
         OPTION(std::optional<bool>, EnableNotNullDataColumns, std::nullopt);
         OPTION(std::optional<bool>, EnableAlterDatabaseCreateHiveFirst, std::nullopt);
         OPTION(std::optional<bool>, EnableTopicDiskSubDomainQuota, std::nullopt);

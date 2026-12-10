@@ -7395,24 +7395,11 @@
                 "ColumnId": 12,
                 "ColumnName": "TraceIds",
                 "ColumnType": "Bool"
-<<<<<<< HEAD
-=======
-            },
-            {
-                "ColumnId": 13,
-                "ColumnName": "Compression",
-                "ColumnType": "Uint32"
-            },
-            {
-                "ColumnId": 14,
-                "ColumnName": "CompressionLevel",
-                "ColumnType": "Int32"
             },
             {
                 "ColumnId": 15,
                 "ColumnName": "PartitioningMode",
                 "ColumnType": "Uint32"
->>>>>>> 9f765f354fa (refactor cdc : rename CDC stream heartbeat mode to partitioning mode (#61339))
             }
         ],
         "ColumnsDropped": [],
@@ -7430,7 +7417,8 @@
                     9,
                     10,
                     11,
-                    12
+                    12,
+                    15
                 ],
                 "RoomID": 0,
                 "Codec": 0,
@@ -7518,24 +7506,11 @@
                 "ColumnId": 12,
                 "ColumnName": "TraceIds",
                 "ColumnType": "Bool"
-<<<<<<< HEAD
-=======
-            },
-            {
-                "ColumnId": 13,
-                "ColumnName": "Compression",
-                "ColumnType": "Uint32"
-            },
-            {
-                "ColumnId": 14,
-                "ColumnName": "CompressionLevel",
-                "ColumnType": "Int32"
             },
             {
                 "ColumnId": 15,
                 "ColumnName": "PartitioningMode",
                 "ColumnType": "Uint32"
->>>>>>> 9f765f354fa (refactor cdc : rename CDC stream heartbeat mode to partitioning mode (#61339))
             }
         ],
         "ColumnsDropped": [],
@@ -7553,7 +7528,8 @@
                     9,
                     10,
                     11,
-                    12
+                    12,
+                    15
                 ],
                 "RoomID": 0,
                 "Codec": 0,

@@ -44,32 +44,10 @@ void DoCreateStream(
     const bool initialScan,
     const bool internal = false);
 
-<<<<<<< HEAD
-<<<<<<< HEAD
-=======
-bool ShouldAggregateHeartbeats(const NKikimrSchemeOp::TCdcStreamDescription& streamDesc);
-
-std::pair<std::optional<NKikimrSchemeOp::ECdcStreamHeartbeatMode>, TString> ChooseHeartbeatMode(
-=======
 std::pair<std::optional<NKikimrSchemeOp::ECdcStreamPartitioningMode>, TString> ChoosePartitioningMode(
->>>>>>> 9f765f354fa (refactor cdc : rename CDC stream heartbeat mode to partitioning mode (#61339))
     const NKikimrSchemeOp::TCreateCdcStream& op,
     const TFeatureFlags& featureFlags);
 
-class TConfigureParts: public TSubOperationState {
-public:
-    virtual const char* Name() const override final { return "TConfigureParts"; }
-
-    explicit TConfigureParts(TOperationId id);
-
-    bool ProgressState(TOperationContext& context) override;
-
-private:
-    const TOperationId OperationId;
-
-}; // TConfigureParts
-
->>>>>>> 487440ad49e (feat schemeshard : create key range CDC topics for replication streams (#60824))
 struct TCdcPqPartParams {
     ui32 TotalGroupCount = 0;
     ui32 PartitionPerTablet = 2;

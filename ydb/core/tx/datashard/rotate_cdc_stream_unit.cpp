@@ -65,11 +65,7 @@ public:
         }
 
         AddSender.Reset(new TEvChangeExchange::TEvAddSender(
-<<<<<<< HEAD
-            pathId, TEvChangeExchange::ESenderType::CdcStream, newStreamPathId
-=======
-            pathId, newStreamPathId, TEvChangeExchange::TCdcStreamSender{TUserTable::TCdcStream(newStreamDesc), tableInfo->Range}
->>>>>>> ac04c749cf9 (feat datashard : route key range CDC records by the table key (#60831))
+            pathId, newStreamPathId, tableInfo->Range
         ));
 
         BuildResult(op, NKikimrTxDataShard::TEvProposeTransactionResult::COMPLETE);

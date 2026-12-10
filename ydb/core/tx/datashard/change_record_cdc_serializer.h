@@ -29,12 +29,7 @@ struct TChangeRecordSerializerOpts {
     bool Debug = false;
     bool UserSIDs = false;
     bool TraceIds = false;
-<<<<<<< HEAD
-=======
-    TUserTable::TCdcStream::ECompression Compression = NKikimrSchemeOp::ECdcStreamCompressionNone;
-    i32 CompressionLevel = 0;
     bool WriteRowKeys = false;
->>>>>>> ac04c749cf9 (feat datashard : route key range CDC records by the table key (#60831))
 
     static TChangeRecordSerializerOpts DebugOpts();
 };

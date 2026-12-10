@@ -83,16 +83,8 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         TWorkerId OtherTableWorker{0, 0, 0};
         const bool Transfer;
 
-<<<<<<< HEAD
-<<<<<<< HEAD
-        explicit TSetup(ui32 nodeCount = 2, bool secret = false, bool transfer = false)
-=======
-        explicit TSetup(ui32 nodeCount = 2, bool transfer = false, bool secret = false, bool global = false)
->>>>>>> e56b2735586 (feat replication : continue GLOBAL commit after a CDC topic partition split (#60923))
-=======
-        explicit TSetup(ui32 nodeCount = 2, bool transfer = false, bool secret = false, bool global = false,
+        explicit TSetup(ui32 nodeCount = 2, bool secret = false, bool transfer = false, bool global = false,
                 bool secondTable = false)
->>>>>>> 22caba2bf33 (feat replication : check worker set completeness for every table of a GLOBAL commit (#61467))
             : Env(true, ERuntimeMode::Simulated, nodeCount)
             , Transfer(transfer)
         {

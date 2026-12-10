@@ -214,7 +214,6 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
         SessionAcquisitionFailure(Ydb::StatusIds::UNAUTHORIZED);
     }
 
-<<<<<<< HEAD
     enum class EBootstrapStage {
         Changefeed,
         Consumer,
@@ -301,12 +300,9 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
         MissingSourceDnsName(EBootstrapStage::Retention);
     }
 
-    void Basic(const std::optional<TDuration>& resolvedTimestamps = {}, bool enableOmitBackupAttribute = false) {
-=======
     void Basic(const std::optional<TDuration>& resolvedTimestamps = {}, bool enableOmitBackupAttribute = false,
             bool supportsKeyRangeAutopartitioning = false, bool schemaChanges = false, bool initialScan = true)
     {
->>>>>>> b0ad6b742c6 (feat replication : advertise KeyRange support for GLOBAL streams (#61429))
         TEnv env;
         env.GetRuntime().SetLogPriority(NKikimrServices::REPLICATION_CONTROLLER, NLog::PRI_TRACE);
 

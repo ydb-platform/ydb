@@ -362,25 +362,11 @@ void TChangeSender::ReEnqueueRecords(const TSender& sender) {
     for (const auto& record : sender.Prepared) {
         if (!record->IsBroadcast()) {
             Enqueued.insert(ReEnqueue(record->GetOrder(), record->GetBodySize()));
-<<<<<<< HEAD
-            MemUsage -= record->GetBodySize();
-        }
-    }
-<<<<<<< HEAD
-    if (preparedBroadcasts) {
-        ProcessBroadcasting(&TChangeSender::RemoveBroadcastPartition, partitionId, preparedBroadcasts);
-    }
-=======
             MemUsage -= GetRecordMemUsage(record->GetBodySize());
         }
     }
     // Keep broadcasts in Broadcasting until the partition is recreated.
     // LazyCreateSender will replay them, including unsent Prepared records.
->>>>>>> b01e020cea9 (fix(cdc): account for broadcast bodies until delivery completes (#62303))
-=======
-    // Keep broadcasts in Broadcasting until the partition is recreated.
-    // LazyCreateSender will re-enqueue them, including unsent Prepared records.
->>>>>>> 9ac5e885b27 (Part of PR #57646: keep CDC broadcasts until their partitions leave the topology)
 }
 
 TChangeSender::TBroadcast& TChangeSender::EnsureBroadcast(const IChangeRecord::TPtr& record) {

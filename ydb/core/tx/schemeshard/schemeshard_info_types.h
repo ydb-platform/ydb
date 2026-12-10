@@ -3574,11 +3574,7 @@ struct TCdcStreamSettings {
     using EMode = NKikimrSchemeOp::ECdcStreamMode;
     using EFormat = NKikimrSchemeOp::ECdcStreamFormat;
     using EState = NKikimrSchemeOp::ECdcStreamState;
-<<<<<<< HEAD
-=======
-    using ECompression = NKikimrSchemeOp::ECdcStreamCompression;
     using EPartitioningMode = NKikimrSchemeOp::ECdcStreamPartitioningMode;
->>>>>>> 9f765f354fa (refactor cdc : rename CDC stream heartbeat mode to partitioning mode (#61339))
 
     #define OPTION(type, name) \
         TSelf&& With##name(type value) && { \
@@ -3596,12 +3592,7 @@ struct TCdcStreamSettings {
     OPTION(EState, State);
     OPTION(bool, UserSIDs);
     OPTION(bool, TraceIds);
-<<<<<<< HEAD
-=======
-    OPTION(ECompression, Compression);
-    OPTION(i32, CompressionLevel);
     OPTION(EPartitioningMode, PartitioningMode);
->>>>>>> 9f765f354fa (refactor cdc : rename CDC stream heartbeat mode to partitioning mode (#61339))
 
     #undef OPTION
 };
@@ -3651,14 +3642,7 @@ struct TCdcStreamInfo
             .WithAwsRegion(desc.GetAwsRegion())
             .WithUserSIDs(desc.GetUserSIDs())
             .WithTraceIds(desc.GetTraceIds())
-<<<<<<< HEAD
-=======
-            .WithCompression(desc.GetCompression())
-            .WithCompressionLevel(desc.HasCompressionLevel()
-                ? desc.GetCompressionLevel()
-                : (desc.GetCompression() == NKikimrSchemeOp::ECdcStreamCompressionZstd ? 3 : 0))
             .WithPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeDirect)
->>>>>>> 9f765f354fa (refactor cdc : rename CDC stream heartbeat mode to partitioning mode (#61339))
         );
         TPtr alterData = result->CreateNextVersion();
         alterData->State = EState::ECdcStreamStateReady;
@@ -3685,14 +3669,7 @@ struct TCdcStreamInfo
         }
         desc.SetUserSIDs(UserSIDs);
         desc.SetTraceIds(TraceIds);
-<<<<<<< HEAD
-=======
-        desc.SetCompression(Compression);
-        if (CompressionLevel) {
-            desc.SetCompressionLevel(CompressionLevel);
-        }
         desc.SetPartitioningMode(PartitioningMode);
->>>>>>> 9f765f354fa (refactor cdc : rename CDC stream heartbeat mode to partitioning mode (#61339))
     }
 
     void FinishAlter() {

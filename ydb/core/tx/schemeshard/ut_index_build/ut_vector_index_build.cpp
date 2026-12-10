@@ -592,7 +592,7 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
 
     Y_UNIT_TEST(RebuildVectorIndexWithStreamOnImplTable) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableRebuildIndex(true).EnableChangefeedsOnIndexTables(true));
+        TTestEnv env(runtime, TTestEnvOptions().EnableChangefeedsOnIndexTables(true));
         ui64 txId = 100;
 
         ui64 tenantSchemeShard = 0;
@@ -631,7 +631,7 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
 
     Y_UNIT_TEST(RebuildVectorIndexWithStreamCreatedBeforeLock) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableRebuildIndex(true).EnableChangefeedsOnIndexTables(true));
+        TTestEnv env(runtime, TTestEnvOptions().EnableChangefeedsOnIndexTables(true));
         ui64 txId = 100;
 
         ui64 tenantSchemeShard = 0;
@@ -703,7 +703,7 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
 
     Y_UNIT_TEST(RebuildVectorIndexRefusesBackupStreamWhileLocked) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableRebuildIndex(true).EnableChangefeedsOnIndexTables(true)
+        TTestEnv env(runtime, TTestEnvOptions().EnableChangefeedsOnIndexTables(true)
             .EnableBackupService(true).EnableAccessToIndexImplTables(true));
         ui64 txId = 100;
 

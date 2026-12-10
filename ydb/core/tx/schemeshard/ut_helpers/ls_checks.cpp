@@ -1103,21 +1103,12 @@ TCheckFunc StreamInitialScanProgress(ui32 total, ui32 completed) {
     };
 }
 
-<<<<<<< HEAD
-=======
 TCheckFunc StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningMode mode) {
     return [=] (const NKikimrScheme::TEvDescribeSchemeResult& record) {
         UNIT_ASSERT_VALUES_EQUAL(record.GetPathDescription().GetCdcStreamDescription().GetPartitioningMode(), mode);
     };
 }
 
-TCheckFunc StreamHasAggregatorTabletId(bool value) {
-    return [=] (const NKikimrScheme::TEvDescribeSchemeResult& record) {
-        UNIT_ASSERT_VALUES_EQUAL(record.GetPathDescription().GetCdcStreamDescription().HasAggregatorTabletId(), value);
-    };
-}
-
->>>>>>> 9f765f354fa (refactor cdc : rename CDC stream heartbeat mode to partitioning mode (#61339))
 TCheckFunc RetentionPeriod(const TDuration& value) {
     return [=] (const NKikimrScheme::TEvDescribeSchemeResult& record) {
         UNIT_ASSERT_VALUES_EQUAL(value.Seconds(), record.GetPathDescription().GetPersQueueGroup()

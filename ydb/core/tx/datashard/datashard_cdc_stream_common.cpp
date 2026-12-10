@@ -56,11 +56,7 @@ void TCdcStreamUnitBase::AddCdcStream(
     }
 
     AddSender.Reset(new TEvChangeExchange::TEvAddSender(
-<<<<<<< HEAD
-        tablePathId, TEvChangeExchange::ESenderType::CdcStream, streamPathId
-=======
-        tablePathId, streamPathId, TEvChangeExchange::TCdcStreamSender{TUserTable::TCdcStream(streamDesc), tableInfo.Range}
->>>>>>> ac04c749cf9 (feat datashard : route key range CDC records by the table key (#60831))
+        tablePathId, streamPathId, tableInfo.Range
     ));
 }
 

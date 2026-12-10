@@ -10,6 +10,12 @@ TRowVersion Version(ui64 step) {
     return TRowVersion(step, 0);
 }
 
+ui64 GetAssignedTxIdAtVersion(const TAssignedTxIds& txIds, const TRowVersion& version) {
+    const auto found = txIds.find(version);
+    UNIT_ASSERT(found != txIds.end());
+    return found->second;
+}
+
 TPendingWriteVersions Pending(std::initializer_list<TRowVersion> versions) {
     TPendingWriteVersions pending;
     for (const auto& version : versions) {
@@ -131,7 +137,7 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
         UNIT_ASSERT_VALUES_EQUAL(assignment.PendingWriteTxIds, TVector<ui64>{1});
         const auto& assignedTxIds = writeTxs.GetAssignedTxIds();
         UNIT_ASSERT_VALUES_EQUAL(assignedTxIds.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(assignedTxIds.at(Version(40)), 1);
+        UNIT_ASSERT_VALUES_EQUAL(GetAssignedTxIdAtVersion(assignedTxIds, Version(40)), 1);
     }
 
     Y_UNIT_TEST(ShouldLeaveVersionUnassignedWhenIndexJoinNeedsWriteTxAndTxIdsAreExhausted) {
@@ -160,7 +166,7 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
         UNIT_ASSERT_VALUES_EQUAL(assignment.PendingWriteTxIds, TVector<ui64>({1, 1}));
         const auto& assignedTxIds = writeTxs.GetAssignedTxIds();
         UNIT_ASSERT_VALUES_EQUAL(assignedTxIds.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(assignedTxIds.at(Version(40)), 1);
+        UNIT_ASSERT_VALUES_EQUAL(GetAssignedTxIdAtVersion(assignedTxIds, Version(40)), 1);
     }
 
     Y_UNIT_TEST(ShouldAssignEveryOverflowVersionToSeparateWriteTxWhenExtensionCrossesIndexJoin) {
@@ -175,7 +181,7 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
         UNIT_ASSERT_VALUES_EQUAL(assignment.PendingWriteTxIds, TVector<ui64>({3, 3}));
         const auto& assignedTxIds = writeTxs.GetAssignedTxIds();
         UNIT_ASSERT_VALUES_EQUAL(assignedTxIds.size(), 3);
-        UNIT_ASSERT_VALUES_EQUAL(assignedTxIds.at(Version(20)), 2);
+        UNIT_ASSERT_VALUES_EQUAL(GetAssignedTxIdAtVersion(assignedTxIds, Version(20)), 2);
     }
 
     Y_UNIT_TEST(ShouldKeepCommittingWriteTxEndWhenOverflowVersionArrivesAfterReplay) {
@@ -304,7 +310,7 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
         UNIT_ASSERT_VALUES_EQUAL(assignment.PendingWriteTxIds, TVector<ui64>({1, 1}));
         const auto changes = writeTxs.ExtractChanges();
         UNIT_ASSERT_VALUES_EQUAL(changes.Inserted.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(changes.Inserted.at(Version(30)), 1);
+        UNIT_ASSERT_VALUES_EQUAL(GetAssignedTxIdAtVersion(changes.Inserted, Version(30)), 1);
         UNIT_ASSERT_VALUES_EQUAL(changes.Deleted.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(changes.Deleted.at(0), Version(20));
     }
@@ -322,7 +328,7 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
         // then
         const auto changes = writeTxs.ExtractChanges();
         UNIT_ASSERT_VALUES_EQUAL(changes.Inserted.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(changes.Inserted.at(Version(40)), 1);
+        UNIT_ASSERT_VALUES_EQUAL(GetAssignedTxIdAtVersion(changes.Inserted, Version(40)), 1);
         UNIT_ASSERT_VALUES_EQUAL(changes.Deleted.size(), 2);
         UNIT_ASSERT_VALUES_EQUAL(changes.Deleted.at(0), Version(20));
         UNIT_ASSERT_VALUES_EQUAL(changes.Deleted.at(1), Version(30));
@@ -426,8 +432,8 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
         UNIT_ASSERT(changes.Deleted.empty());
         const auto& assignedTxIds = writeTxs.GetAssignedTxIds();
         UNIT_ASSERT_VALUES_EQUAL(assignedTxIds.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(assignedTxIds.at(Version(50)), 7);
-        UNIT_ASSERT_VALUES_EQUAL(assignedTxIds.at(Version(45)), 7);
+        UNIT_ASSERT_VALUES_EQUAL(GetAssignedTxIdAtVersion(assignedTxIds, Version(50)), 7);
+        UNIT_ASSERT_VALUES_EQUAL(GetAssignedTxIdAtVersion(assignedTxIds, Version(45)), 7);
     }
 
     Y_UNIT_TEST(ShouldReturnFoundVersionForIndexWhenLaterWriteTxExists) {
@@ -511,9 +517,9 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
 
         // then
         UNIT_ASSERT(started);
-        UNIT_ASSERT_VALUES_EQUAL(writeTxs.GetAssignedTxIds().at(Version(30)), 1);
+        UNIT_ASSERT_VALUES_EQUAL(GetAssignedTxIdAtVersion(writeTxs.GetAssignedTxIds(), Version(30)), 1);
         const auto changes = writeTxs.ExtractChanges();
-        UNIT_ASSERT_VALUES_EQUAL(changes.Inserted.at(Version(30)), 1);
+        UNIT_ASSERT_VALUES_EQUAL(GetAssignedTxIdAtVersion(changes.Inserted, Version(30)), 1);
     }
 
     Y_UNIT_TEST(ShouldNotStartIndexJoinWhenTxIdsAreExhausted) {

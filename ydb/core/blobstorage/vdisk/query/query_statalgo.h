@@ -115,31 +115,31 @@ namespace NKikimr {
         using TBackwardIterator = typename TLevelIndexSnapshot<TKey, TMemRec>::TBackwardIterator;
 
         TBackwardIterator iterator(hullCtx, &snap);
-        THeapIterator<TKey, TMemRec, false> heap(&iterator);
+
         if (yieldedState) {
-            heap.Seek(yieldedState->LastProcessedKey);
+            iterator.Seek(yieldedState->LastProcessedKey);
             // The saved key was completely processed in the previous quantum.
-            if (heap.Valid() && heap.GetCurKey() == yieldedState->LastProcessedKey) {
-                heap.Prev();
+            if (iterator.Valid() && iterator.GetCurKey() == yieldedState->LastProcessedKey) {
+                iterator.Prev();
             }
         } else {
-            heap.SeekToLast();
+            iterator.SeekToLast();
         }
 
         TDbStatRecordMerger<TAggr, TKey, TMemRec> merger(aggr);
         TDbStatYieldChecker yieldChecker(std::move(yieldPolicy), std::move(monotonicTimeProvider));
-        while (heap.Valid()) {
-            const TKey key = heap.GetCurKey();
+        while (iterator.Valid()) {
+            const TKey key = iterator.GetCurKey();
             aggr->BeginKey(key);
-            heap.PutToMergerAndAdvance(&merger);
+            iterator.PutToMergerAndAdvance(&merger);
             aggr->FinishKey(key);
 
-            if (heap.Valid() && shouldStop()) {
+            if (iterator.Valid() && shouldStop()) {
                 return TYieldedState{key};
             }
 
             // Do not yield after the final key; finish in the current quantum.
-            if (heap.Valid() && yieldChecker.StepAndCheckForYield()) {
+            if (iterator.Valid() && yieldChecker.StepAndCheckForYield()) {
                 return TYieldedState{key};
             }
         }
@@ -297,10 +297,9 @@ namespace NKikimr {
                     return;
                 }
                 merger.SetCurKey(it->GetCurKey());
-                it->PutToMerger(&merger);
+                it->PutToMergerAndAdvance(&merger);
                 merger.Finish();
                 merger.Clear();
-                it->Next();
             }
             it.Clear();
         }

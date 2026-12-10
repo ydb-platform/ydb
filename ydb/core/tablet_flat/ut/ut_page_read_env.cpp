@@ -5,6 +5,7 @@
 #include <ydb/core/tablet_flat/flat_fwd_conf.h>
 #include <ydb/core/tablet_flat/flat_fwd_sieve.h>
 #include <ydb/core/tablet_flat/flat_part_index_iter_iface.h>
+#include <ydb/core/tablet_flat/flat_sausage_record.h>
 #include <ydb/core/tablet_flat/flat_writer_blocks.h>
 #include <ydb/core/tablet_flat/shared_cache_pages.h>
 #include <ydb/core/tablet_flat/test/libs/table/test_writer.h>
@@ -115,6 +116,60 @@ namespace {
 } // namespace
 
 Y_UNIT_TEST_SUITE(TLegacyPageReadEnv) {
+    Y_UNIT_TEST(IndexedCollectionKeepsPagesAcrossGrowthAndRemovesStalePageOnce) {
+        constexpr ui32 PageCount = 512;
+        NPageCollection::TRecord record(0);
+        record.Push(TLogoBlobID(1, 1, 1, 1, PageCount, 1));
+        for (ui32 page : xrange(PageCount)) {
+            const auto pageId = record.Push(ui32(EPage::DataPage), { "p", 1 });
+            UNIT_ASSERT_VALUES_EQUAL(pageId, page);
+        }
+        auto raw = record.Finish();
+        const NPageCollection::TLargeGlobId largeGlobId(0, TLogoBlobID(1, 1, 1, 1, raw.size(), 0));
+        auto descriptor =
+            MakeIntrusiveConst<NPageCollection::TPageIndexCollection>(largeGlobId, std::move(raw));
+        auto collection = MakeIntrusive<TPrivatePageCache::TPageCollection>(std::move(descriptor));
+        collection->SetCacheMode(ECacheMode::TryKeepInMemory);
+        UNIT_ASSERT_VALUES_EQUAL(collection->GetCacheMode(), ECacheMode::TryKeepInMemory);
+        TPrivatePageCache cache;
+        cache.AddPageCollection(collection);
+
+        const auto last = collection->GetLocation(PageCount - 1);
+        auto stale = TSharedPageRef::MakePrivate(TSharedData::Copy("p", 1));
+        cache.AddPage(last.Offset, last.Size, stale, collection.Get());
+        const auto* lastPage = collection->FindPage(last.Offset);
+        UNIT_ASSERT(lastPage);
+
+        const auto regular = TSharedPageRef::MakePrivate(TSharedData::Copy("p", 1));
+        for (ui32 id : xrange(PageCount - 1)) {
+            const auto location = collection->GetLocation(id);
+            cache.AddPage(location.Offset, location.Size, regular, collection.Get());
+        }
+        UNIT_ASSERT_VALUES_EQUAL(collection->FindPage(last.Offset), lastPage);
+        UNIT_ASSERT_VALUES_EQUAL(cache.GetStats().SharedBodyBytes, PageCount);
+        ui32 iterated = 0;
+        for (const auto& page : collection->GetPages()) {
+            UNIT_ASSERT_VALUES_EQUAL(collection->FindPage(page->Offset), page.Get());
+            ++iterated;
+        }
+        UNIT_ASSERT_VALUES_EQUAL(iterated, PageCount);
+
+        const auto& handle = stale.GetHandle();
+        handle->UnUse();
+        stale.UnUse();
+        UNIT_ASSERT_VALUES_EQUAL(handle->UseCount(), 0);
+        UNIT_ASSERT(handle->TryDrop());
+        UNIT_ASSERT(!cache.TryGetPage(last.Offset, collection.Get()));
+        UNIT_ASSERT(!collection->FindPage(last.Offset));
+        UNIT_ASSERT_VALUES_EQUAL(cache.GetStats().SharedBodyBytes, PageCount - 1);
+        UNIT_ASSERT(!cache.TryGetPage(last.Offset, collection.Get()));
+        UNIT_ASSERT_VALUES_EQUAL(cache.GetStats().SharedBodyBytes, PageCount - 1);
+
+        cache.DropPageCollection(collection.Get());
+        UNIT_ASSERT(collection->GetPages().begin() == collection->GetPages().end());
+        UNIT_ASSERT_VALUES_EQUAL(cache.GetStats().SharedBodyBytes, 0);
+    }
+
     Y_UNIT_TEST(BackendSupportsPrebootSeatsAndSynchronousFrames) {
         THolder<TPrivatePageCache> cache;
         TPrivatePageCacheBackend backend(cache);

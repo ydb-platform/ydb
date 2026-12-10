@@ -202,6 +202,7 @@ void TConfigFlags::InitFlags() {
     AddFlag("SetFileOption", {}, /*system=*/false, /*allowInProjectSettings=*/false, DelegateHandler(&TConfigFlags::SetFileOption));
     AddFlag("AddFolderByUrl", {}, /*system=*/false, /*allowInProjectSettings=*/false, DelegateHandler(&TConfigFlags::AddFolderByUrl));
     AddFlag("SetPackageVersion", {}, /*system=*/false, /*allowInProjectSettings=*/false, DelegateHandler(&TConfigFlags::SetPackageVersion));
+    AddFlag("DynamicLibrary", {}, /*system=*/false, /*allowInProjectSettings=*/false, DelegateHandler(&TConfigFlags::DynamicLibrary));
     AddFlag(TStringBuf("Warning"), {}, /*system=*/false, /*allowInProjectSettings=*/false, DelegateHandler(&TConfigFlags::SetWarningRule));
 
     AddFlag("ValidateUdf", {}, /*system=*/false, /*allowInProjectSettings=*/true, [this](TStringBuf, const TPosition& pos, const TVector<TStringBuf>& args, TExprContext& ctx) {
@@ -404,6 +405,7 @@ void TConfigFlags::InitFlags() {
     });
 
     AddFlag("UseTableMetaFromGraph", {}, /*system=*/true, /*allowInProjectSettings=*/false, OptionalBoolHandler(&Types_.UseTableMetaFromGraph));
+    AddFlag("FixedPartitionsByKeysBehavior", {}, /*system=*/true, /*allowInProjectSettings=*/false, OptionalBoolHandler(&Types_.FixedPartitionsByKeysBehavior));
 
     AddFlag("DiscoveryMode", {}, /*system=*/false, /*allowInProjectSettings=*/false, BoolHandler(&Types_.DiscoveryMode, /*value=*/true));
 
@@ -923,6 +925,21 @@ bool TConfigFlags::SetFileOption(const TPosition& pos, const TVector<TStringBuf>
         return false;
     }
     return SetFileOptionImpl(args[0], ToString(args[1]), ToString(args[2]), pos, ctx);
+}
+
+bool TConfigFlags::DynamicLibrary(const TPosition& pos, const TVector<TStringBuf>& args, TExprContext& ctx) {
+    if (ForPartialTypeCheck_) {
+        return true;
+    }
+    if (args.size() != 2 && args.size() != 3) {
+        ctx.AddError(TIssue(pos, "Expected module name, content and optional syntax for DynamicLibrary"));
+        return false;
+    }
+    if (!Types_.Modules) {
+        ctx.AddError(TIssue(pos, "Module resolver is not available for DynamicLibrary"));
+        return false;
+    }
+    return Types_.Modules->AddDynamicLibrary(args[0], TString(args[1]), args.size() == 3 ? args[2] : "yql", Types_.LangVer, ctx, pos) && Types_.Modules->Link(ctx);
 }
 
 bool TConfigFlags::SetPackageVersion(const TPosition& pos, const TVector<TStringBuf>& args, TExprContext& ctx) {

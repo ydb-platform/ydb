@@ -12,6 +12,7 @@ SRCS(
     arrow_ut.cpp
     compare_ut.cpp
     sign_ut.cpp
+    signal_ut.cpp
     memory_ut.cpp
     pack_ut.cpp
     parser_ut.cpp

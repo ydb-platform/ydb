@@ -288,7 +288,7 @@ message TFeatureFlags {
     optional bool EnableOnlineAddUniqueIndex = 247 [default = true];
     optional bool EnableSharedReadingInStreamingQueries = 248 [default = false];
     optional bool EnableCsDictionaryEncoding = 249 [default = true];
-    optional bool EnableTopicPartitionSplitBasedOnKllSketch = 250 [default = false];
+    optional bool EnableTopicPartitionSplitBasedOnKllSketch = 250 [default = true];
     reserved 251; // EnableOltpSinkForTopicOnlyTx
     optional bool EnableExternalDataSourceAuthMethodIam = 252 [default = false];
     optional bool EnableInterpileTrafficOptimization = 253 [default = false];
@@ -499,7 +499,7 @@ message TFeatureFlags {
     optional bool ShareShardedMkqlProgram = 399 [default = false];
     // Disables client access to built-in PostgreSQL compatibility in YDB.
     optional bool DisablePgCompatibility = 400 [default = true];
-    optional bool EnableBridgeProxyLocalPileFirstGet = 401 [default = false];
+    optional bool EnableBridgeProxyLocalPileFirstGet = 401 [default = true];
     optional bool EnableChecksumTable = 402 [default = false];
     // Enable after all nodes support packed S3 mappings and the rollback window has closed.
     optional bool EnableBlobDepotDataCooling = 403 [default = false];
@@ -533,4 +533,15 @@ message TFeatureFlags {
     optional bool EnableFulltextIndexTtl = 418 [default = true];
     // Logical table checksums for server-side S3 and FS export/import
     optional bool EnableBackupTableChecksum = 419 [default = false];
+    // Enable after all static and dynamic nodes support UseRingIndexForNodeSelection.
+    // For rollback, disable adoption and automatic management for the affected subsystems.
+    // Wait for in-flight SelfHeal steps to finish, then migrate every affected group back to legacy selection
+    // before starting older binaries. A write-only group can already carry the new policy.
+    optional bool EnableStateStorageSelfHealRingIndexSelection = 420 [default = false];
+    // Check cluster/account write policy through cluster tracker during federated write-session init.
+    optional bool EnablePQWriteSessionClusterTrackerCheck = 421 [default = false];
+    optional bool EnableFdwTempTableCache = 422 [default = false];
+    // Enable after all nodes support per-pool thresholds and rollback to older binaries is ruled out.
+    // Disabling the flag stops new overrides. Existing overrides stay in effect and can be reset.
+    optional bool EnablePerPoolHugeBlobSize = 423 [default = false];
 }

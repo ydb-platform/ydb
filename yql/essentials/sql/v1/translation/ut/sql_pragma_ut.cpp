@@ -50,6 +50,25 @@ Y_UNIT_TEST(RejectsInvalidModes) {
 
 } // Y_UNIT_TEST_SUITE(TestBitStringSemanticsPragma)
 
+Y_UNIT_TEST_SUITE(SqlDynamicLibrary) {
+Y_UNIT_TEST(DeferredContentAndImportExpression) {
+    NSQLTranslation::TTranslationSettings settings;
+    settings.LangVer = NYql::NFeature::DynamicLibrary.MinLangVer;
+    const auto result = SqlToYqlWithSettings(R"(
+        $content = 'prefix' || 'suffix';
+        PRAGMA DynamicLibrary('module', $content);
+        $value = DynamicImport('module', '$value');
+        SELECT $value;
+    )", settings);
+    UNIT_ASSERT_C(result.IsOk(), result.Issues.ToString());
+    const auto ast = result.Root->ToString();
+    UNIT_ASSERT_STRING_CONTAINS(ast, "EvaluateAtom");
+    UNIT_ASSERT_STRING_CONTAINS(ast, "LazyBind!");
+    UNIT_ASSERT_STRING_CONTAINS(ast, "/dynlib/module");
+}
+
+} // Y_UNIT_TEST_SUITE(SqlDynamicLibrary)
+
 Y_UNIT_TEST_SUITE(SqlProjectSettings) {
 Y_UNIT_TEST(LibrarySubsetRetainsScopedPragmas) {
     NYql::TProjectSettings settings;

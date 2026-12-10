@@ -34,20 +34,22 @@ struct TWorkloadManagerEvents {
 };
 
 // Database is the canonical database path, including for serverless databases.
-struct TEvGetVersion : NActors::TEventLocal<TEvGetVersion, TWorkloadManagerEvents::EvGetVersion> {
+struct TEvGetVersion: NActors::TEventLocal<TEvGetVersion, TWorkloadManagerEvents::EvGetVersion> {
     explicit TEvGetVersion(TString database)
         : Database(std::move(database))
-    {}
+    {
+    }
 
     const TString Database;
 };
 
-struct TEvGetVersionResponse : NActors::TEventLocal<TEvGetVersionResponse, TWorkloadManagerEvents::EvGetVersionResponse> {
+struct TEvGetVersionResponse: NActors::TEventLocal<TEvGetVersionResponse, TWorkloadManagerEvents::EvGetVersionResponse> {
     TEvGetVersionResponse(Ydb::StatusIds::StatusCode status, TString version, NYql::TIssues issues = {})
         : Status(status)
         , Version(std::move(version))
         , Issues(std::move(issues))
-    {}
+    {
+    }
 
     const Ydb::StatusIds::StatusCode Status;
     const TString Version;

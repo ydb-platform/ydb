@@ -6538,6 +6538,11 @@
         ],
         "ColumnsAdded": [
             {
+                "ColumnId": 17,
+                "ColumnName": "WorkloadRestoreEnabled",
+                "ColumnType": "Bool"
+            },
+            {
                 "ColumnId": 1,
                 "ColumnName": "Id",
                 "ColumnType": "Uint64"
@@ -6611,12 +6616,18 @@
                 "ColumnId": 15,
                 "ColumnName": "CanRestoreRateLimiterMetering",
                 "ColumnType": "Bool"
+            },
+            {
+                "ColumnId": 16,
+                "ColumnName": "ExecutionIdentity",
+                "ColumnType": "String"
             }
         ],
         "ColumnsDropped": [],
         "ColumnFamilies": {
             "0": {
                 "Columns": [
+                    17,
                     1,
                     2,
                     3,
@@ -6631,7 +6642,8 @@
                     12,
                     13,
                     14,
-                    15
+                    15,
+                    16
                 ],
                 "RoomID": 0,
                 "Codec": 0,
@@ -6779,6 +6791,11 @@
                 "ColumnId": 24,
                 "ColumnName": "Kesus",
                 "ColumnType": "String"
+            },
+            {
+                "ColumnId": 25,
+                "ColumnName": "WorkloadKind",
+                "ColumnType": "Byte"
             }
         ],
         "ColumnsDropped": [],
@@ -6808,7 +6825,8 @@
                     21,
                     22,
                     23,
-                    24
+                    24,
+                    25
                 ],
                 "RoomID": 0,
                 "Codec": 0,

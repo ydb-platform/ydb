@@ -2,6 +2,7 @@
 
 #include <ydb/core/base/path.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
+
 #include <ydb/library/query_actor/query_actor.h>
 #include <ydb/library/sql_identifier/sql_identifier.h>
 #include <ydb/services/metadata/service.h>
@@ -13,7 +14,7 @@ namespace {
 using namespace NActors;
 using TNavigate = NSchemeCache::TSchemeCacheNavigate;
 
-class THistoryCount : public TQueryBase {
+class THistoryCount: public TQueryBase {
 public:
     THistoryCount(TEvGetVersion::TPtr request, TString databaseId, const TString& metadataDatabase, TString history, TString pools)
         : TQueryBase(NKikimrServices::KQP_WORKLOAD_SERVICE, {}, metadataDatabase, true)
@@ -21,14 +22,15 @@ public:
         , DatabaseId(std::move(databaseId))
         , History(std::move(history))
         , Pools(std::move(pools))
-    {}
+    {
+    }
 
 private:
     void OnRunQuery() override {
         NYdb::TParamsBuilder params;
         params.AddParam("$database").Utf8(DatabaseId).Build();
-        RunDataQuery(TStringBuilder() << "DECLARE $database AS Utf8; SELECT COUNT(*) FROM "
-            << QuoteYqlIdentifier(History) << " WHERE database = $database;", &params);
+        RunDataQuery(TStringBuilder() << "DECLARE $database AS Utf8; SELECT COUNT(*) FROM " << QuoteYqlIdentifier(History)
+                                      << " WHERE database = $database;", &params);
     }
 
     void OnQueryResult() override {
@@ -50,11 +52,12 @@ private:
     TString Version;
 };
 
-class TGetVersion : public TActorBootstrapped<TGetVersion> {
+class TGetVersion: public TActorBootstrapped<TGetVersion> {
 public:
     explicit TGetVersion(TEvGetVersion::TPtr request)
         : Request(std::move(request))
-    {}
+    {
+    }
 
     void Bootstrap() {
         const auto& database = Request->Get()->Database;
@@ -62,7 +65,7 @@ public:
             return Reply(Ydb::StatusIds::PRECONDITION_FAILED, {}, "Database path and metadata service are required");
         }
         auto navigate = MakeHolder<TNavigate>();
-        for (const TString& path : {database, database + "/.metadata/workload_manager/pools"}) {
+        for (const TString& path : { database, database + "/.metadata/workload_manager/pools" }) {
             auto& entry = navigate->ResultSet.emplace_back();
             entry.Path = SplitPath(path);
             entry.Operation = TNavigate::OpPath;
@@ -82,8 +85,8 @@ private:
         if (entry.Status == TNavigate::EStatus::Ok) {
             return true;
         }
-        Reply(entry.Status == TNavigate::EStatus::AccessDenied ? Ydb::StatusIds::UNAUTHORIZED : Ydb::StatusIds::UNAVAILABLE,
-            {}, TStringBuilder() << "Cannot resolve " << CanonizePath(entry.Path) << ": " << entry.Status);
+        Reply(entry.Status == TNavigate::EStatus::AccessDenied ? Ydb::StatusIds::UNAUTHORIZED : Ydb::StatusIds::UNAVAILABLE, {},
+            TStringBuilder() << "Cannot resolve " << CanonizePath(entry.Path) << ": " << entry.Status);
         return false;
     }
 
@@ -167,10 +170,10 @@ private:
     TString Pools = "no-pools";
 };
 
-}
+}   // namespace
 
 IActor* CreateGetVersionActor(TEvGetVersion::TPtr request) {
     return new TGetVersion(std::move(request));
 }
 
-}
+}   // namespace NKikimr::NWorkloadManager

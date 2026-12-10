@@ -1,5 +1,5 @@
-#include "service.h"
 #include "get_version.h"
+#include "service.h"
 #include "workload_service_impl.h"
 
 #include <ydb/core/base/appdata_fwd.h>

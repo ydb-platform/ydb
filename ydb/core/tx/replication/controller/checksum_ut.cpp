@@ -16,6 +16,7 @@
 #include <ydb/core/tx/replication/checksum/checksum.h>
 #include <ydb/core/tx/replication/controller/private_events.h>
 #include <ydb/core/tx/replication/controller/protos/checksum.pb.h>
+#include <ydb/core/tx/replication/controller/replica_checksum_table.h>
 #include <ydb/core/tx/replication/service/json_change_record.h>
 #include <ydb/core/tx/replication/ut_helpers/test_replication.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
@@ -1318,6 +1319,57 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         WaitForAppliedSchemaBarrier(env, info.ControllerId, first);
         const auto replayed = DescribeReplication(env, info);
         UNIT_ASSERT_VALUES_EQUAL(replayed->Get()->Record.GetTargets(0).GetChecksumStatus().SerializeAsString(), saved);
+    }
+
+    Y_UNIT_TEST_TWIN(ReplicaCheckWritesOnlyStateTransitions, SourceFirst) {
+        const auto now = TInstant::Seconds(10);
+        const TRowVersion version(100, 1);
+        const TRowVersion snapshot(200, 2);
+        TReplicaChecksumTable check(version, now + TDuration::Hours(1));
+        const TReplicaChecksumMetadata meta;
+        const NChecksum::TTableChecksum digest{ 3, "0000000000000042" };
+        const TReplicaChecksumSourceResult source{ meta, Ydb::StatusIds::SUCCESS, digest, {} };
+
+        check.RegisterCheckpoint(meta, now);
+        check.RegisterDstSnapshotVersion(snapshot, now);
+        if (SourceFirst) {
+            check.RegisterSrcResult(source, now);
+        } else {
+            check.RegisterDstResult(Ydb::StatusIds::SUCCESS, digest, {}, now);
+            UNIT_ASSERT(check.ReleaseSnapshotIfReady() == snapshot);
+        }
+        const auto pending = check.ExtractChanges();
+        UNIT_ASSERT(pending.Updated && !pending.Finished);
+
+        check = TReplicaChecksumTable::RestoreAttempt(version, check.SerializeAttempt());
+        check.RegisterCheckpoint(meta, now);
+        check.RegisterDstSnapshotVersion(snapshot, now);
+        if (SourceFirst) {
+            check.RegisterSrcResult(source, now);
+            UNIT_ASSERT(!check.ExtractChanges().Updated);
+            check.RegisterDstResult(Ydb::StatusIds::SUCCESS, digest, {}, now);
+        } else {
+            UNIT_ASSERT(!check.ReleaseSnapshotIfReady());
+            UNIT_ASSERT(!check.ExtractChanges().Updated);
+            check.RegisterSrcResult(source, now);
+        }
+        const auto finished = check.ExtractChanges();
+        UNIT_ASSERT(finished.Updated && finished.Finished);
+        UNIT_ASSERT(check.GetVerdict() == EChecksumVerdict::Match);
+
+        check.Fail(Ydb::StatusIds::PRECONDITION_FAILED, "late failure", now);
+        UNIT_ASSERT(!check.ExtractChanges().Updated);
+        if (SourceFirst) {
+            UNIT_ASSERT(check.ReleaseSnapshotIfReady() == snapshot);
+            const auto released = check.ExtractChanges();
+            UNIT_ASSERT(released.Updated && !released.Finished);
+        }
+        const auto history = TReplicaChecksumTable::RestoreComparison(version, check.SerializeComparison());
+        UNIT_ASSERT(history.GetVerdict() == EChecksumVerdict::Match);
+        UNIT_ASSERT(history.GetDstSnapshotVersion() == snapshot);
+        UNIT_ASSERT(history.GetDstChecksum() == digest);
+        UNIT_ASSERT(history.GetSrcChecksum() == digest);
+        UNIT_ASSERT(!history.HasRetainedSnapshot());
     }
 
     Y_UNIT_TEST(ConflictingSourceResultAfterRestart) {

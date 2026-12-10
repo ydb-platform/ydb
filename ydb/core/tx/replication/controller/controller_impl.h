@@ -1,13 +1,12 @@
 #pragma once
 
-#include <ydb/core/tx/replication/checksum/checksum.h>
-
 #include "global_write_txs.h"
 #include "logging.h"
 #include "nodes_manager.h"
 #include "partition_split_merge_transitions.h"
 #include "private_events.h"
 #include "public_events.h"
+#include "replica_checksum_table.h"
 #include "replication.h"
 #include "schema.h"
 #include "schema_sync.h"
@@ -21,10 +20,12 @@
 #include <ydb/core/protos/counters_replication.pb.h>
 #include <ydb/core/tablet/tablet_counters.h>
 #include <ydb/core/tablet_flat/tablet_flat_executed.h>
+#include <ydb/core/tx/replication/checksum/checksum.h>
 #include <ydb/core/tx/replication/service/service.h>
 #include <ydb/core/tx/tx_allocator_client/actor_client.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/core/util/backoff.h>
+
 #include <ydb/library/actors/core/interconnect.h>
 #include <ydb/library/yverify_stream/yverify_stream.h>
 
@@ -32,15 +33,10 @@
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
 #include <util/generic/map.h>
+#include <util/generic/set.h>
 #include <util/stream/fwd.h>
 
-#include <memory>
 #include <optional>
-
-namespace NKikimrReplicationController {
-    class TCdcChecksumAttempt;
-    class TChecksumComparison;
-}   // namespace NKikimrReplicationController
 
 namespace NKikimr::NReplication::NController {
 
@@ -343,8 +339,8 @@ private:
         const std::pair<ui64, ui64>& key, const NKikimrReplication::TSchemaChange& schema, NIceDb::TNiceDb& db, TInstant now);
     void StartChecksumSnapshot(
         const std::pair<ui64, ui64>& key, TRowVersion version, const TString& database, const TString& path, const TActorContext& ctx);
-    struct TChecksumAttempt;
-    void SaveChecksumAttempt(const std::pair<ui64, ui64>& key, TRowVersion version, TChecksumAttempt attempt, NIceDb::TNiceDb& db, TInstant now);
+    TReplicaChecksumTable* FindReplicaCheck(const std::pair<ui64, ui64>& key, TRowVersion version);
+    void SaveChecksumChanges(const std::pair<ui64, ui64>& key, TReplicaChecksumTable& check, NIceDb::TNiceDb& db);
     bool HasChecksumReads(const std::pair<ui64, ui64>& key) const;
     bool AbortChecksums(const TReplication& replication, NIceDb::TNiceDb& db, TInstant now);
     void RunTxChecksum(const TActorContext& ctx);
@@ -423,19 +419,12 @@ private:
     THashMap<std::pair<ui64, ui64>, TActorId> SchemaChangeDstAlterers;
 
     struct TTargetChecksums {
-        using TAttempts = TMap<TRowVersion, NKikimrReplicationController::TCdcChecksumAttempt>;
-        using TResults = TMap<TRowVersion, NKikimrReplicationController::TChecksumComparison>;
+        TMap<TRowVersion, TReplicaChecksumTable> Checks;
+        // An attempt and its retained comparison have independent storage lifetimes.
+        TSet<TRowVersion> Attempts;
+        TSet<TRowVersion> Results;
 
-        struct TRecords;
-        std::unique_ptr<TRecords> Records;
-
-        TTargetChecksums();
-        ~TTargetChecksums();
-
-        const TAttempts& GetAttempts() const;
-        const TResults& GetResults() const;
-        static bool Matches(const NKikimrReplicationController::TChecksumComparison& result);
-        NKikimrReplicationController::TCdcChecksumAttempt* FindOrCreateAttempt(TRowVersion version, TInstant now, bool create);
+        TReplicaChecksumTable* FindOrCreateAttempt(TRowVersion version, TInstant now, bool create);
         void RestoreAttempt(TRowVersion version, const TString& data);
         void RestoreResult(TRowVersion version, const TString& data);
         void Remove(const std::pair<ui64, ui64>& key, NIceDb::TNiceDb& db) const;

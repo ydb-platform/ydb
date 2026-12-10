@@ -1,5 +1,7 @@
 #pragma once
 
+#include "table_checksum.h"
+
 #include <ydb/core/base/events.h>
 #include <ydb/core/base/row_version.h>
 #include <ydb/core/scheme/scheme_tabledefs.h>
@@ -23,11 +25,6 @@ namespace NKqpProto {
 }
 
 namespace NKikimr::NReplication::NChecksum {
-
-struct TTableChecksum {
-    ui64 RowCount = 0;
-    TString Hash;
-};
 
 struct TEvResult: TEventLocal<TEvResult, EventSpaceBegin(TKikimrEvents::ES_REPLICATION_CONTROLLER) + 100> {
     TEvResult();

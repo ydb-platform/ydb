@@ -2570,10 +2570,19 @@ private:
             }
 
             if (txId == InvalidTxId) {
+                item.SubState = ESubState::AllocateTxId;
                 item.Issue = GetIssues(record);
                 Self->PersistImportItemState(db, *importInfo, itemIdx);
 
                 if (importInfo->State != EState::Waiting) {
+                    if (importInfo->State == EState::Cancellation &&
+                        TryFinishCancelledImport(db, *importInfo))
+                    {
+                        SendNotificationsIfFinished(importInfo);
+                        if (importInfo->IsFinished()) {
+                            AuditLogImportEnd(*importInfo.Get(), Self);
+                        }
+                    }
                     return;
                 }
 

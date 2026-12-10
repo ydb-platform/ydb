@@ -76,28 +76,13 @@ Each agent runs on a cluster host and:
 - Runs safety checks on local logs and system state
 - Reports execution results and health status back to the orchestrator
 
-### Command delivery boundaries
-
-The app constructs one `AgentExecutionService` for local actions and one
-`CommandDispatcher` for orchestrator delivery/history/metrics. The boundary
-scheduler and manual API share that dispatcher. `AgentCommandTransport` sends the same
-explicit target to the local service or the existing agent HTTP API. Agent
-selection does not change a node/slot/disk target into a whole-host action.
-
-The transport reports acceptance, not action completion or YDB recovery. A
-rejection or delivery error is reported as failed dispatch and is not retried;
-a timeout alone does not prove that the agent did not apply the action. Budget
-and recovery accounting belong to the shared FaultEngine for boundary/manual
-execution. Local process control and service shutdown are described below.
-
 ### Execution Flow
 
-1. The orchestrator invokes a planner on schedule or manually
-2. The planner produces a list of commands (which fault type, on which host, with what payload)
-3. Commands are sent to agents via HTTP `POST /api/processes`
-4. Each agent executes the fault locally using `inject_fault` / `extract_fault`
-5. Results are polled by the orchestrator via `GET /api/processes`
-6. Liveness and safety checks run periodically to monitor cluster health
+1. The scheduler chooses a fault and a target, or an operator selects them in the UI.
+2. `FaultEngine` plans the operation, checks for conflicts and reserves the required failure budget.
+3. The orchestrator sends each command to the agent responsible for its target.
+4. The agent executes the command and reports the result.
+5. For guarded faults, the orchestrator tracks recovery and releases the budget once health checks confirm it.
 
 ### Fault Categories
 
@@ -142,19 +127,10 @@ tick: fill the budget up to the boundary
   → stop(): drains still-held toggle faults through their extract (leases move to confirm)
 ```
 
-Boundary and manual calls share one app-owned `FaultEngine`. The engine reserves
-before dispatch and atomically locks every target identity in a compound plan.
-The scheduler only chooses candidates and controls cadence. The router validates
-the HTTP request; it does not account for faults after sending. The legacy
-per-type scheduler and `/api/schedule*` routes have been removed.
-
-Manual extract requests restore through the probe for tracked toggles, avoiding a
-second restore concurrent with the automatic one. They do not free a reservation:
-a fresh healthcheck must confirm recovery. For a tracked toggle the response can
-contain an empty `executions` list because restore belongs to the existing
-operation. `force` is accepted in the manual request for compatibility but no
-longer bypasses shared admission. `/api/scheduler/start`, `/api/scheduler/stop`,
-`/api/problems` and the test client's protocol remain unchanged.
+The scheduler controls timing and candidate selection. Both scheduled and manual
+requests go through `FaultEngine`, which locks all targets in a compound plan
+atomically before dispatch. Manual and automatic restores use the same
+`RecoveryProbe` to avoid issuing concurrent restores for the same operation.
 
 **Recovery predicates are per target kind** (`hc_model.py`, over the cluster-wide healthcheck each host's endpoint serves):
 
@@ -175,7 +151,7 @@ so repeating rack or DC labels in different piles do not merge their budgets. Ea
 its own erasure allowance and its own slot limit (`max(1, floor(pile_slots * 0.3))` when
 slots exist). An unused allowance in one pile cannot be borrowed by another. A footprint
 spanning piles must fit all affected budgets atomically. `/api/scheduler` and `/api/problems`
-keep the existing aggregate fields and additionally expose `failure_budget.piles`.
+expose per-pile budgets in `failure_budget.piles` alongside the cluster totals.
 
 `TargetTopology` resolves node/slot placement from inventory, separately from the agent's
 address. This also supports several processes belonging to different piles on one physical
@@ -190,7 +166,7 @@ Whole-pile faults share one cluster-wide reservation. They require an empty infr
 budget and block other guarded faults until recovery. Disk and slot limits remain per pile.
 Admission and release require a healthy bridge view from each pile, including database
 synchronization. Release also waits for execution receipts and fresh resource health checks.
-Tablet faults retain their existing BYPASS policy.
+Tablet faults use BYPASS.
 
 **Catalog fields** (in `cluster_entries.py`): `target_kind`, `impact_scope`, `guard_mode` (`FULL` — filtered and accounted for; `BYPASS` — costs no budget, for tablet chaos), optional `recovery` (`extract` for faults that stay applied until extracted), `auto_recovery_sec` (toggle faults: when the probe dispatches the extract), `stuck_timeout_sec` / `confirm_timeout_sec` (probe timeouts; defaults by scope: DISK 3600s, DATACENTER 1800s, else 900s), `supports_manual`, `boundary_safe` (a custom planner must opt in before the boundary scheduler may drive it — otherwise it could inject something other than the reserved target).
 
@@ -199,8 +175,8 @@ Tablet faults retain their existing BYPASS policy.
 **UI / API:**
 
 - History shows the target (not only host)
-- Manual fault selects a type and exact inventory target, shows host/pile/DC/rack placement, and optionally sets the hold duration for this operation only. Types whose planners cannot execute an explicitly reserved target are shown as unavailable; there is no legacy fallback.
-- `GET /api/inventory` — hosts/nodes/slots used for planning (built once, on the orchestrator's first request; the UI fetches it once, not on every poll)
+- Manual fault selects a type and exact inventory target, shows host/pile/DC/rack placement, and optionally sets the hold duration for this operation only. Types whose planners cannot execute an explicitly reserved target are shown as unavailable.
+- `GET /api/inventory` — hosts/nodes/slots used for planning
 - `GET /api/scheduler`, `POST /api/scheduler/start|stop` — boundary scheduler state and profile (`enabled`, `base_interval`, `jitter`, `max_per_tick`, `max_bypass_per_tick`). Rejected with 400: invalid values, unknown type names, and types whose planner keeps its own target state (`supports_boundary_scheduler`)
 - `GET /api/problems` — nemesis-side problems: faults that never recovered (budget still held), a blind recovery probe (no fresh healthcheck data), and a degraded inventory (harness unavailable → synthesized node ids, no slot chaos). `ydb/tests/stability/tests` fetches this when disabling nemesis and attaches it to the Allure report
 - The Scheduler card shows run state, profile, separate storage/slot budgets per pile, per-pile recovery counts and problems. Operations shows both manual and scheduled faults, their delivery status and recovery progress; it can filter by pile. Stale compute counts are unknown, not zero.
@@ -215,9 +191,53 @@ Chaos lifecycle and failure-budget leases are emitted on the orchestrator (not o
 | `budget.acquired` / `budget.released` | When an identity entered / left the failure-model budget |
 | `budget.acquire_rejected` | `reserve` refused (budget full) |
 
-Useful sensors: `NemesisFaultActive`, `NemesisFaultActiveTotal`, `NemesisBudgetHeld`, `NemesisBudgetImpairedRacks`, `NemesisBudgetImpairedSlots`, `NemesisBudgetMaxSlots`, counters `NemesisFaultStarted` / `Ended` / `Stuck`, `NemesisBudgetAcquired` / `Released`, `NemesisFaultHoldSecondsSum` + `NemesisFaultHoldCount`. All series carry a `nemesis` label (chaos class name, or `unknown`) so Monium legends like `{{nemesis}}` resolve. Agent-side legacy counters (`InjectCompleted`, …) remain execution health only.
+Useful sensors: `NemesisFaultActive`, `NemesisFaultActiveTotal`, `NemesisBudgetHeld`, `NemesisBudgetImpairedRacks`, `NemesisBudgetImpairedSlots`, `NemesisBudgetMaxSlots`, counters `NemesisFaultStarted` / `Ended` / `Stuck`, `NemesisBudgetAcquired` / `Released`, `NemesisFaultHoldSecondsSum` + `NemesisFaultHoldCount`. All series carry a `nemesis` label (chaos class name, or `unknown`) so Monium legends like `{{nemesis}}` resolve. Agent counters such as `InjectCompleted` track command execution.
 
 Each transition logs two lines on the orchestrator: a human-readable summary (`budget acquired: …`, `fault started: …`, …) and a machine-readable `nemesis_metric {json}` payload.
+
+## Fault operations
+
+### Manual operation API
+
+- `GET /api/faults` lists types, availability/reasons and recovery metadata.
+- `GET /api/targets?type=<name>` lists exact inventory targets with placement.
+- `POST /api/operations` accepts `{"type": "...", "target": {...}, "hold_sec": 30}`.
+  `hold_sec` is optional, bounded to 1–86400 seconds and only valid for extract-mode
+  faults. It never mutates a shared planner or scheduler profile. The target must
+  match an inventory entry, including its port. Success returns HTTP 201 and an
+  `operation_id`; delivery acceptance does not mean execution or recovery.
+- `GET /api/operations` returns active operations and up to 100 recent completed
+  records for this orchestrator process lifetime. Delivery failures remain visible;
+  guarded faults retain recovery ownership and their budget.
+- `POST /api/operations/<operation_id>/restore` requests restore of that particular
+  toggle. It never resolves a new operation by target identity. Completed operations
+  are no-ops; unknown IDs return 404. The budget stays held until fresh observations
+  confirm recovery. Automatic and manual restore use the same probe synchronization.
+- `GET /api/history` lists recent command deliveries; agent execution logs remain
+  separately available in the UI.
+
+### Command delivery and execution results
+
+`CommandDispatcher` records deliveries and metrics for scheduled and manual
+operations. `AgentCommandTransport` passes the exact target to the local
+`AgentExecutionService` or to a remote agent via `POST /api/processes`.
+The agent address identifies where to run the command. The target identifies
+the specific node, slot or disk on that host.
+
+The agent acknowledges acceptance with an execution receipt. The orchestrator
+polls for completion locally or via `GET /api/executions/<receipt>`. A delivery
+timeout can occur after acceptance, so the transport reports the failure without
+retrying the injection. `FaultEngine` keeps the reservation during recovery.
+
+In the Operations view and `GET /api/operations`, `state` tracks the operation
+lifecycle and `execution.status` reports the command outcome (`pending`, `running`,
+`succeeded`, `failed`, `unknown` or `not_sent`). Each command includes its result,
+exit code and bounded error text. A failed execution remains visible after YDB
+recovers. `unknown` means the agent result is unavailable.
+
+For faults that require an explicit restore, `RecoveryProbe` retries failed
+restores and waits for successful execution and a fresh health check in each
+affected pile before releasing the reservation.
 
 ## Extending Nemesis
 
@@ -302,33 +322,6 @@ out["MyCustomNemesis"] = {
     "planner_cls": MyCustomPlanner,  # or use planner_factory
 }
 ```
-
-### Manual operation API
-
-- `GET /api/faults` lists types, availability/reasons and recovery metadata.
-- `GET /api/targets?type=<name>` lists exact inventory targets with placement.
-- `POST /api/operations` accepts `{"type": "...", "target": {...}, "hold_sec": 30}`.
-  `hold_sec` is optional, bounded to 1–86400 seconds and only valid for extract-mode
-  faults. It never mutates a shared planner or scheduler profile. The target must
-  match an inventory entry, including its port. Success returns HTTP 201 and an
-  `operation_id`; delivery acceptance does not mean execution or recovery.
-- `GET /api/operations` returns active operations and up to 100 recent completed
-  records for this orchestrator process lifetime. Delivery failures remain visible;
-  guarded faults retain recovery ownership and their budget.
-- `POST /api/operations/<operation_id>/restore` requests restore of that particular
-  toggle. It never resolves a new operation by target identity. Completed operations
-  are no-ops; unknown IDs return 404. The budget stays held until fresh observations
-  confirm recovery. Automatic and manual restore use the same probe synchronization.
-- `GET /api/history` lists recent command deliveries; agent execution logs remain
-  separately available in the UI.
-
-The old manual `/api/hosts/process` adapter remains, but the UI uses operations.
-The stability test protocol (`/api/scheduler/start`, `/api/scheduler/stop`,
-`/api/problems`, install/stop CLI) is unchanged. Deploy the new static directory
-along with the binary: the old UI's `/api/schedule*` routes no longer exist.
-Catalog planner parameter schemas are internal metadata; the UI no longer rebuilds
-planners from arbitrary parameters. Stateful planners must first be adapted to
-explicit target admission before they can be enabled in the shared engine.
 
 ### Adding a Liveness Check
 
@@ -469,7 +462,7 @@ without requesting another permission. Integrate this lifecycle with atomic loca
 reservations and shutdown, including cleanup of permissions acquired before a
 failed dispatch. Do not infer absence of an effect from a dispatch timeout.
 
-Slot recovery now captures a baseline for each affected pile. `RuntimeNodePiles`
+Slot recovery captures a baseline for each affected pile. `RuntimeNodePiles`
 refreshes `node ID -> pile` from the YDB monitoring endpoint
 `/viewer/json/nodes?fields_required=SystemState`, using
 `SystemState.Location.BridgePileName`; it does not infer a pile from the physical
@@ -477,7 +470,7 @@ host or cache dynamic IDs across restarts. The application tries the first two
 configured monitoring endpoints. A deployment must expose this location field
 and allow the monitoring request; an unavailable/incomplete mapping blocks bridge
 slot admission and confirmation instead of falling back to the global count.
-Non-bridge clusters keep the previous count-based predicate.
+Non-bridge clusters use a cluster-wide count.
 
 The healthcheck's compute nodes are partitioned using this current mapping, with
 the minimum count across reporting endpoints for each pile. Growth in another
@@ -490,9 +483,8 @@ returned: a replacement slot in the same pile may restore its population.
 plan before sending, including local-budget BYPASS faults. This extension currently
 has no provider configured; it must not be mistaken for a CMS permission lifecycle.
 Permission renewal/completion and the scheduler setting remain future work.
-Local process discovery/control and service shutdown are implemented below.
-No live cluster fault is required by these tests.
 
+## Operating Nemesis
 
 ### Service shutdown and restoration
 
@@ -515,14 +507,12 @@ acceptance. A new orchestrator reopens fully-drained agents through the internal
 resume is retried on the next command attempt; an agent processing its own SIGTERM
 cannot reopen.
 The `nemesis stop` command stops the orchestrator first while agents are available,
-then stops agents. Test clients continue using the existing
-`/api/scheduler/start`, `/api/scheduler/stop`, `/api/problems` and install/stop CLI.
+then stops agents. Drain active operations before upgrading the orchestrator
+and agents together. All hosts must support the same execution receipt protocol.
 
 Generated units use `TimeoutStopSec=150`, `KillMode=mixed` and the
 `nemesis.service` alias. Thus `systemctl stop nemesis` first signals the Nemesis
-main process, allowing its restoration helpers to finish. Update/reload the unit
-when deploying this version; old installed units do not change by updating the
-binary alone. The application deadline defaults to 120 seconds
+main process, allowing its restoration helpers to finish. Reload the unit after changing these settings. The application deadline defaults to 120 seconds
 (`SHUTDOWN_TIMEOUT_SEC`); keep the systemd deadline larger if changing it.
 
 The result is saved to `$NEMESIS_INSTALL_ROOT/shutdown.json` (default
@@ -564,10 +554,9 @@ Stale discovery rejects new injections but does not prevent restoration.
 Automatic process discovery also reads `PID` from `/viewer/json/sysinfo`.
 The bootstrap must expose `/viewer/config` and `/viewer/json/nodes`, including
 SystemState endpoints and location. An incomplete response or unsupported erasure
-is rejected. This initial discovery mode supports local process control; existing
-YAML-based multi-host installation and stability test API remain supported.
+is rejected.
 
-### Discovery updates and restore results
+### Discovery updates
 
 Discovery keeps pile identity stable by name within one Nemesis installation;
 reordering the cluster's pile list does not change budget ownership. Changing the
@@ -582,27 +571,9 @@ pending updates and `missing_nodes`. Unchanged observations refresh freshness
 without changing generation, including while faults are active. Changed budgets
 and targets are applied together through FaultEngine after existing owners drain.
 
-Restore delivery is asynchronous. Agent responses include an execution receipt;
-`GET /api/executions/<receipt>` distinguishes running, finished, error and unknown
-results. RecoveryProbe retries failed restores, and releases the reservation only
-after successful execution and a newer healthcheck for the affected pile. Deploy
-orchestrator and agents together after draining; mixed versions of this execution
-protocol are not supported. Existing scheduler start/stop and problems APIs remain
-unchanged.
+### SQL workload recovery
 
-
-### SQL workload recovery and execution results
-
-HTTP acceptance, command execution, and recovery are separate outcomes.
-`GET /api/operations` preserves the existing lifecycle `state` and adds
-`execution.status` (`pending`, `running`, `succeeded`, `failed`, `unknown`,
-`not_sent`). Each command includes its result, exit code and bounded error text.
-An execution failure remains visible after recovery; `unknown` means that the
-agent result is unavailable, not success. The operations UI shows these fields.
-Active execution receipts are polled independently of HTTP requests and restores.
-
-SQL recovery is optional, so existing `/api/scheduler/start`, `/stop`, and
-`/api/problems` clients need no changes. To enable it on the orchestrator, set:
+To enable the optional SQL recovery check, set these variables on the orchestrator.
 
 ```sh
 SQL_RECOVERY_DATABASE=/Root

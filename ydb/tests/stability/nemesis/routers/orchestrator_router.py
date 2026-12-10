@@ -141,9 +141,9 @@ def get_all_processes():
 
 @blueprint.route("/api/hosts/process", methods=["POST"])
 def create_host_process():
-    data = request.get_json()
-    if not data:
-        return jsonify({"status": "error", "message": "No data provided"}), 400
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or set(data) - {"type", "host", "target", "action"}:
+        return jsonify({"status": "error", "message": "Expected type, host or target, and optional action"}), 400
 
     process_type = data.get("type")
     host = data.get("host")
@@ -200,7 +200,6 @@ def create_host_process():
             return jsonify({"status": "error", "message": "Chaos store not initialized"}), 500
         if fault_engine is None:
             return jsonify({"status": "error", "message": "Fault engine not initialized"}), 503
-        # force is accepted for wire compatibility, but cannot bypass shared admission.
         if action == "inject":
             cmds = fault_engine.inject(process_type, chaos_target, source="manual")
         else:

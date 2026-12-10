@@ -64,7 +64,7 @@ struct TSettings {
     TRowVersion Snapshot = TRowVersion::Min();
     TInstant Deadline;
     TMaybe<TString> UserToken;
-    // The source supplies a KQP scan in the caller's resource pool. Each scan replies with TEvResult.
+    // The source supplies a KQP scan in the caller's resource pool. It replies with TEvResult even on poison.
     std::function<IActor*(TActorId parent, const TSettings&, TString sql)> CreateScan;
     TString Algorithm = "CityHash64";
     bool ShowPrivatePath = false;

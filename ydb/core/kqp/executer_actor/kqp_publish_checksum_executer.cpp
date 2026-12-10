@@ -86,6 +86,9 @@ private:
             Send(Session, new NGRpcService::TEvClientLost());
         }
         // A later cancellation subscription bounces to the session as undelivered.
+        auto result = MakeHolder<NReplication::NChecksum::TEvResult>();
+        result->Status = Ydb::StatusIds::CANCELLED;
+        Send(Parent, result.Release());
         PassAway();
     }
 
@@ -158,6 +161,9 @@ private:
         Publisher = {};
         auto& result = *ev->Get();
         Response->SubqueryStats = std::move(result.ScanStats);
+        if (Response->Record.GetResponse().HasStatus()) {
+            return Reply();
+        }
         if (result.Status != Ydb::StatusIds::SUCCESS) {
             return Finish(result.Status, result.Issues);
         }
@@ -192,12 +198,21 @@ private:
     }
 
     void Finish(Ydb::StatusIds::StatusCode status, const NYql::TIssues& issues = {}) {
-        if (Publisher) {
-            Send(Publisher, new TEvents::TEvPoison());
-        }
         auto* response = Response->Record.MutableResponse();
+        if (response->HasStatus()) {
+            return;
+        }
         response->SetStatus(status);
         NYql::IssuesToMessage(issues, response->MutableIssues());
+        if (Publisher) {
+            // Stop replies with the completed scan's stats even while result publication is in flight.
+            Send(Publisher, new TEvents::TEvPoison());
+            return;
+        }
+        Reply();
+    }
+
+    void Reply() {
         Send(Target, Response.release());
         PassAway();
     }

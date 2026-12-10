@@ -117,10 +117,14 @@ class TPublication: public TActorBootstrapped<TPublication> {
         Send(std::exchange(Parent, {}), result.Release());
     }
 
-    void Finish() {
+    void ReplyResult() {
         NYql::TIssues issues;
         NYql::IssuesFromMessage(Result.GetIssues(), issues);
         Reply(Result.GetStatus(), std::move(issues));
+    }
+
+    void Finish() {
+        ReplyResult();
         PassAway();
     }
 
@@ -227,6 +231,11 @@ class TPublication: public TActorBootstrapped<TPublication> {
         Child = {};
 
         ScanStats = std::move(ev->Get()->ScanStats);
+        if (Result.HasStatus()) {
+            // Stop was requested while the verifier still owned the scan result.
+            ReplyResult();
+            return ProposeResult();
+        }
         Result.SetStatus(ev->Get()->Status);
         NYql::IssuesToMessage(ev->Get()->Issues, Result.MutableIssues());
         if (ev->Get()->Status != Ydb::StatusIds::SUCCESS) {
@@ -253,14 +262,19 @@ class TPublication: public TActorBootstrapped<TPublication> {
         if (!Parent) {
             return;
         }
+        if (Phase == EPhase::Scan) {
+            if (!Result.HasStatus()) {
+                Result.SetStatus(status);
+                Result.AddIssues()->set_message(reason);
+                Send(Child, new TEvents::TEvPoison());
+            }
+            return;
+        }
         Reply(status, { NYql::TIssue(reason) });
 
         if (Phase == EPhase::Result) {
             // An enqueue in flight may have committed. Keep its payload and wait for the acknowledgement.
             return;
-        }
-        if (Phase == EPhase::Scan && Child) {
-            Send(Child, new TEvents::TEvPoison());
         }
         Fail(status, reason);
     }

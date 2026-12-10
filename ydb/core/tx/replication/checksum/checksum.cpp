@@ -146,11 +146,19 @@ class TVerifiedChecksum: public TActorBootstrapped<TVerifiedChecksum> {
     }
 
     void Fail(Ydb::StatusIds::StatusCode status, const TString& error) {
+        if (Query && Result) {
+            return; // Already stopping the scan.
+        }
         if (!Result) {
             Result = MakeHolder<TEvResult>();
         }
         Result->Status = status;
         Result->Issues.AddIssue(error);
+        if (Query && Settings.CreateScan) {
+            // Its completed response may already be on the way. Collect it before replying.
+            Send(Query, new TEvents::TEvPoison());
+            return;
+        }
         Send(Parent, Result.Release());
         PassAway();
     }
@@ -195,7 +203,11 @@ class TVerifiedChecksum: public TActorBootstrapped<TVerifiedChecksum> {
 
     void Handle(TEvResult::TPtr& ev) {
         Query = {};
-        Result.Reset(ev->Release().Release());
+        if (Result) {
+            Result->ScanStats = std::move(ev->Get()->ScanStats);
+        } else {
+            Result.Reset(ev->Release().Release());
+        }
         if (Result->Status != Ydb::StatusIds::SUCCESS) {
             Send(Parent, Result.Release());
             return PassAway();
@@ -231,7 +243,8 @@ public:
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, Handle);
             hFunc(TEvResult, Handle);
-            cFunc(TEvents::TEvPoison::EventType, PassAway);
+            case TEvents::TEvPoison::EventType:
+                return Fail(Ydb::StatusIds::CANCELLED, "Checksum cancelled");
             cFunc(TEvents::TEvWakeup::EventType, Timeout);
         }
     }

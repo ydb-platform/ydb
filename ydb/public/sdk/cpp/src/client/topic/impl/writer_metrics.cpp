@@ -6,7 +6,6 @@
 
 #include <ydb/public/sdk/cpp/src/client/impl/observability/constants.h>
 
-#include <cstddef>
 #include <string>
 #include <utility>
 

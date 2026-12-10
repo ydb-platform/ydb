@@ -385,7 +385,7 @@ class TController::TTxSchemaChangeReport: public TTxBase {
         return &it->second;
     }
 
-    void AddWorkerToReleasedBarrier(
+    void AddWorkerToReadyBarrier(
             const TWorkerId& id,
             TSchemaBarrier& barrier,
             const NKikimrReplication::TEvSchemaChangeReport& record,
@@ -396,7 +396,7 @@ class TController::TTxSchemaChangeReport: public TTxBase {
             return;
         }
 
-        YDB_LOG_NOTICE_CTX(ctx, "Add worker to released schema barrier",
+        YDB_LOG_NOTICE_CTX(ctx, "Add worker to ready schema barrier",
             {"worker", id});
         barrier.ExpectedWorkers.insert(id);
         barrier.ReportedWorkers.insert(id);
@@ -773,8 +773,8 @@ public:
 
         auto& barrier = *barrierPtr;
         const auto relation = CompareSchemaChanges(schema, barrier.Schema);
-        if (relation == ESchemaChangeRelation::Same && GetSchemaReportStage(record) == ESchemaReportStage::Observed) {
-            AddWorkerToReleasedBarrier(id, barrier, record, db, ctx);
+        if (relation == ESchemaChangeRelation::Same && GetSchemaReportStage(record) != ESchemaReportStage::Completed) {
+            AddWorkerToReadyBarrier(id, barrier, record, db, ctx);
         }
 
         if (relation == ESchemaChangeRelation::Same && barrier.ExpectedWorkers.contains(id)) {

@@ -1154,22 +1154,15 @@ Y_UNIT_TEST_SUITE(KqpOlapTiering) {
         }
     }
     
-<<<<<<< HEAD
     // Portions written before `ts` existed are compacted after `ts` and a min_max index on it were added:
     // the index is built without the column data. TTL on `ts` then reads that index for every portion.
     Y_UNIT_TEST(TtlOnMinMaxIndexColumnAddedAfterData) {
         TTieringTestHelper tieringHelper{true, [](TKikimrSettings& settings) {
             settings.FeatureFlags.SetEnableForcedColumnCompactions(true);
-=======
-    Y_UNIT_TEST_DUO(ExtendedTtlTypes, UseIndex) {
-        TTieringTestHelper tieringHelper{true, [](TKikimrSettings& settings) {
-            settings.FeatureFlags.SetEnableColumnShardExtendedTtlTypes(true);
->>>>>>> ce7e7a2db1b (Support column table TTL for DyNumber and extended date types (#55609))
         }};
         auto& helper = tieringHelper.GetTestHelper();
         auto& controller = tieringHelper.GetCsController();
         auto tableClient = helper.GetKikimr().GetTableClient();
-<<<<<<< HEAD
         const TString path = "/Root/ttl_added_column";
 
         const auto create = helper.GetSession().ExecuteSchemeQuery(TStringBuilder()
@@ -1228,7 +1221,15 @@ Y_UNIT_TEST_SUITE(KqpOlapTiering) {
             << "WHERE Activity == 1 AND EntityName == \"ttl_minmax\";");
         UNIT_ASSERT_VALUES_EQUAL(details.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(GetUtf8(details[0].at("ChunkDetails")), R"({"min":"null","max":"null"})");
-=======
+    }
+
+    Y_UNIT_TEST_DUO(ExtendedTtlTypes, UseIndex) {
+        TTieringTestHelper tieringHelper{true, [](TKikimrSettings& settings) {
+            settings.FeatureFlags.SetEnableColumnShardExtendedTtlTypes(true);
+        }};
+        auto& helper = tieringHelper.GetTestHelper();
+        auto& controller = tieringHelper.GetCsController();
+        auto tableClient = helper.GetKikimr().GetTableClient();
         for (const TString type : {"DyNumber", "Date32", "Datetime64", "Timestamp64"}) {
             for (const bool expired : {true, false}) {
                 const TString path = "/Root/ttl_" + type + (expired ? "_expired" : "_future");
@@ -1275,7 +1276,6 @@ Y_UNIT_TEST_SUITE(KqpOlapTiering) {
                 });
             }
         }
->>>>>>> ce7e7a2db1b (Support column table TTL for DyNumber and extended date types (#55609))
     }
 
     Y_UNIT_TEST(TieringViaIndex, ELocalIndexAsSchemeObject) {

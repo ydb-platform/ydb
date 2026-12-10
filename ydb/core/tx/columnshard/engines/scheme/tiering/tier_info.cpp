@@ -8,14 +8,6 @@
 
 namespace NKikimr::NOlap {
 
-<<<<<<< HEAD
-std::optional<TInstant> TTierInfo::ScalarToInstant(const std::shared_ptr<arrow::Scalar>& scalar) const {
-    if (!scalar || !scalar->is_valid) {
-        // NULL in the TTL column never expires (the same rule as for row tables).
-        // With nullable key columns the max value of the first PK column of a portion may be NULL.
-        return TInstant::Max();
-    }
-=======
 namespace {
 
 std::optional<TInstant> DyNumberToInstant(TStringBuf binary, ui64 unitsInSecond) {
@@ -42,7 +34,11 @@ std::optional<TInstant> DyNumberToInstant(TStringBuf binary, ui64 unitsInSecond)
 }   // namespace
 
 std::optional<TInstant> TTierInfo::ScalarToInstant(const std::shared_ptr<arrow::Scalar>& scalar, NScheme::TTypeId columnType) const {
->>>>>>> ce7e7a2db1b (Support column table TTL for DyNumber and extended date types (#55609))
+    if (!scalar || !scalar->is_valid) {
+        // NULL in the TTL column never expires (the same rule as for row tables).
+        // With nullable key columns the max value of the first PK column of a portion may be NULL.
+        return TInstant::Max();
+    }
     const ui64 unitsInSeconds = TtlUnitsInSecond ? TtlUnitsInSecond : 1;
     // Datetime64 and Timestamp64 both use Arrow Int64, so the logical type
     // is required to distinguish seconds from microseconds.

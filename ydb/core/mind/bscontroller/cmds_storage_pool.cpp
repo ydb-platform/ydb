@@ -491,15 +491,6 @@ namespace NKikimr::NBsController {
             return; // the pool has this mode already
         }
 
-        if (cmd.GetBridgeMode()) {
-            ForEachStoragePoolGroup(id, [](const TGroupInfo& group) {
-                if (group.IsBridgeConversionCandidate() && group.NeedsMirror3dcRecoveryBeforeBridgeConversion()) {
-                    throw TExError() << "GroupId# " << group.ID
-                        << " must return to NORMAL with all realms included before it can be made bridged";
-                }
-            });
-        }
-
         // new groups and parts of the pool are placed by its new mode
         auto& pool = StoragePools.Unshare().at(id);
         pool.BridgeMode = cmd.GetBridgeMode();
@@ -536,6 +527,9 @@ namespace NKikimr::NBsController {
                     " made bridged";
             } else if (!group.IsBridgeConversionCandidate()) {
                 return; // virtual group has its data in other groups
+            } else if (group.NeedsMirror3dcRecoveryBeforeBridgeConversion()) {
+                throw TExError() << "GroupId# " << group.ID
+                    << " must return to NORMAL with all realms included before it can be made bridged";
             }
             std::optional<TBridgePileId> pileId;
             for (const TVSlotInfo *vslot : group.VDisksInGroup) {

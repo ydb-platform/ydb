@@ -2246,19 +2246,24 @@ Y_UNIT_TEST_SUITE(TDistconfNodeRoleTest) {
         using NKikimrBlobStorage::TGroupState;
         const auto normal = MakeStorageConfig(3, 1, {1, 2, 3}, TBlobStorageGroupType::ErasureMirror3dc);
 
+        constexpr std::array cases{
+            std::pair{TGroupState::DC_FAILURE_INV1, TDataCenterState::EXCLUDED},
+            std::pair{TGroupState::DC_RECOVERY_INV1, TDataCenterState::RECOVERING},
+        };
+
         for (const bool skipStoragePoolConversion : {false, true}) {
             NKikimrConfig::TBridgeConfig bridgeConfig;
             bridgeConfig.AddPiles()->SetName("pile0");
             bridgeConfig.SetEnableNonUniformStorage(skipStoragePoolConversion);
-            for (const auto state : {TGroupState::DC_FAILURE, TGroupState::DC_RECOVERY_INV1}) {
+            for (const auto& [state, realmState] : cases) {
                 auto config = normal;
                 auto *group = config.MutableBlobStorageConfig()->MutableServiceSet()->MutableGroups(0);
                 group->SetMirror3dcState(state);
-                group->MutableRings(0)->SetState(state == TGroupState::DC_FAILURE
-                    ? TDataCenterState::EXCLUDED : TDataCenterState::RECOVERING);
+                group->MutableRings(0)->SetState(realmState);
                 const auto before = config.SerializeAsString();
                 const auto error = NStorage::ConvertStorageConfigToBridge(&config, bridgeConfig, skipStoragePoolConversion);
                 UNIT_ASSERT(error);
+                UNIT_ASSERT_STRING_CONTAINS(*error, "must return to NORMAL with all realms included");
                 UNIT_ASSERT_VALUES_EQUAL(config.SerializeAsString(), before);
             }
             auto config = normal;

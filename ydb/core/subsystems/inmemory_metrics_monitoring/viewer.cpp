@@ -556,6 +556,7 @@ TString RenderOverviewPage() {
 <section><h3>Pool configuration</h3><dl id='imo-config'></dl></section>
 <section><h3>Chunk allocation by storage line</h3><div id='imo-allocation'></div></section>
 <h3>Metric lines</h3><input id='imo-filter' type='search' aria-label='Filter metric lines' placeholder='Filter by metric or labels'>
+<label><input id='imo-hide-closed' type='checkbox'> Hide closed lines</label>
 <div class='imo-scroll'><table aria-label='Metric lines'><thead><tr><th>ID</th><th>Line</th><th>Metrics</th><th>Series</th><th>Labels</th><th>Frontend</th><th>Chunks</th><th>State</th></tr></thead><tbody id='imo-lines'></tbody></table></div>
 <p id='imo-empty' hidden>No matching lines.</p>
 </template>

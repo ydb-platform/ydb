@@ -45,7 +45,9 @@ function entries(id,values){
 function drawLines(){
     if(!data)return;
     const needle=$('filter').value.toLowerCase(),rows=document.createDocumentFragment();
+    const hideClosed=$('hide-closed').checked;
     for(const line of data.lines){
+        if(hideClosed&&line.closed)continue;
         if(selectedLine!==null&&line.id!==selectedLine)continue;
         const names=line.fields.map(field=>field.name),lineLabels=labels(line.labels);
         if(![line.name,...names,lineLabels].join(' ').toLowerCase().includes(needle))continue;
@@ -120,6 +122,7 @@ async function refresh(){
     finally{if(current===version&&$('live').checked&&!fixed)timer=setTimeout(refresh,2000);}
 }
 $('refresh').addEventListener('click',refresh);$('filter')?.addEventListener('input',()=>{selectedLine=null;drawLines();});
+$('hide-closed')?.addEventListener('change',drawLines);
 $('now').addEventListener('click',()=>{fixed=null;refresh();});
 $('period').addEventListener('change',()=>{fixed=null;refresh();});
 $('live').addEventListener('change',()=>{clearTimeout(timer);if($('live').checked){fixed=null;refresh();}});

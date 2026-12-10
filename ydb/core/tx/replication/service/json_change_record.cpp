@@ -75,10 +75,12 @@ public:
             return false;
         }
 
-        if (ValuesStack.size() == 1) {
+        constexpr size_t RecordKeyDepth = 1;
+        constexpr size_t RowColumnDepth = RecordKeyDepth + 1;
+        if (ValuesStack.size() == RecordKeyDepth) {
             InRow = Schema && (key == "update" || key == "reset");
             InJsonColumn = false;
-        } else if (InRow && ValuesStack.size() == 2) {
+        } else if (InRow && ValuesStack.size() == RowColumnDepth) {
             const auto* column = Schema->ValueColumns.FindPtr(key);
             InJsonColumn = column && column->Type.GetTypeId() == NScheme::NTypeIds::Json;
         }

@@ -122,23 +122,37 @@ class TJsonSerializer: public TBaseSerializer {
 
 protected:
     struct TRawJsonNodes {
-        void Add(ui32 tag, const TCell& cell, NJson::TJsonValue& node) {
-            auto& previous = Columns[tag];
-            if (!previous.Text || previous.Cell.AsBuf() != cell.AsBuf()) {
-                node = NFormats::CompactJsonPreservingNumbers(cell.AsBuf());
-                previous = {cell, &node.GetString()};
+        struct TJsonCell {
+            TCell Source;
+            const TString* SharedText = nullptr;
+
+            void Write(NJson::TJsonWriter& writer) const {
+                if (SharedText) {
+                    writer.UnsafeWrite(*SharedText);
+                } else {
+                    NFormats::TJsonNumberTokens::WriteDocument(writer, Source.AsBuf());
+                }
             }
-            TextByNode.emplace(&node, previous.Text);
+        };
+
+        void Add(ui32 tag, const TCell& cell, NJson::TJsonValue& node) {
+            auto& current = ByNode[&node];
+            current.Source = cell;
+            auto& previous = ByColumn[tag];
+            if (previous && previous->Source.AsBuf() == cell.AsBuf()) {
+                if (!previous->SharedText) {
+                    node = NFormats::CompactJsonPreservingNumbers(cell.AsBuf());
+                    previous->SharedText = &node.GetString();
+                }
+                current.SharedText = previous->SharedText;
+            }
+            previous = &current;
         }
 
-        // The record owns non-inline cell bytes. The JSON map nodes own the
-        // compact strings and stay in place until both row images are written.
-        struct TColumn {
-            TCell Cell;
-            const TString* Text = nullptr;
-        };
-        THashMap<ui32, TColumn> Columns;
-        THashMap<const NJson::TJsonValue*, const TString*> TextByNode;
+        // The record owns non-inline cell bytes. Map nodes stay in place until
+        // the record is written, including the node owning a shared compact string.
+        THashMap<const NJson::TJsonValue*, TJsonCell> ByNode;
+        THashMap<ui32, TJsonCell*> ByColumn;
     };
 
     static NJson::TJsonValue StringToJson(TStringBuf in) {
@@ -336,8 +350,8 @@ protected:
     }
 
     static void WriteJson(NJson::TJsonWriter& writer, const NJson::TJsonValue& value, const TRawJsonNodes& rawJson) {
-        if (const auto* text = rawJson.TextByNode.FindPtr(&value)) {
-            writer.UnsafeWrite(**text);
+        if (const auto* cell = rawJson.ByNode.FindPtr(&value)) {
+            cell->Write(writer);
         } else if (value.IsMap()) {
             writer.OpenMap();
             for (const auto& [key, item] : value.GetMap()) {

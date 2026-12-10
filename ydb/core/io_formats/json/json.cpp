@@ -105,7 +105,7 @@ private:
 
 } // namespace
 
-TString CompactJsonPreservingNumbers(TStringBuf body) {
+void TJsonNumberTokens::WriteDocument(NJson::TJsonWriter& writer, TStringBuf body) {
     NJson::TStringBufStreamWrapper input(body);
     NJson::TJsonValue tree;
     NJson::TParserCallbacks parser(tree);
@@ -114,7 +114,15 @@ TString CompactJsonPreservingNumbers(TStringBuf body) {
     rapidjson::Reader reader;
     constexpr auto flags = rapidjson::kParseValidateEncodingFlag | rapidjson::kParseNumbersAsStringsFlag;
     Y_ENSURE(reader.Parse<flags>(input, callbacks) && parser.OnEnd(), "Invalid Json column in change record");
-    return tokens.Serialize(tree, body);
+    tokens.Write(writer, tree, body);
+}
+
+TString CompactJsonPreservingNumbers(TStringBuf body) {
+    TStringStream out;
+    NJson::TJsonWriter writer(&out, DefaultJsonWriterConfig(), true);
+    TJsonNumberTokens::WriteDocument(writer, body);
+    writer.Flush();
+    return out.Str();
 }
 
 i64 TJsonNumberTokens::Add(size_t offset, size_t length) {

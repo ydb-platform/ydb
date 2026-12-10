@@ -3,20 +3,17 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/write_events.h>
 
 #include <atomic>
-#include <cstddef>
 #include <optional>
-#include <type_traits>
 
 namespace NYdb::inline Dev::NTopic::NDetail {
 
 // Common helper for blocking write sessions to wait for a continuation token.
 // Used by both TSimpleBlockingWriteSession and TSimpleBlockingFederatedWriteSession.
-template <typename TWriter, typename TOnWait = std::nullptr_t>
+template <typename TWriter>
 std::optional<TContinuationToken> WaitForToken(
     TWriter& writer,
     std::atomic_bool& closed,
-    const TDuration& timeout,
-    TOnWait onWait = nullptr
+    const TDuration& timeout
 ) {
     TInstant startTime = TInstant::Now();
     TDuration remainingTime = timeout;
@@ -24,13 +21,7 @@ std::optional<TContinuationToken> WaitForToken(
     std::optional<TContinuationToken> token;
 
     do {
-        const auto pendingEvent = writer.WaitEvent();
-        if constexpr (!std::is_same_v<TOnWait, std::nullptr_t>) {
-            if (remainingTime > TDuration::Zero() && !pendingEvent.IsReady()) {
-                onWait();
-            }
-        }
-        pendingEvent.Wait(remainingTime);
+        writer.WaitEvent().Wait(remainingTime);
 
         for (auto event : writer.GetEvents(false, std::nullopt)) {
             if (auto* readyEvent = std::get_if<TWriteSessionEvent::TReadyToAcceptEvent>(&event)) {

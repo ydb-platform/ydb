@@ -56,7 +56,7 @@ namespace NKikimr {
 
             // create iterator and start traversing the whole barrier database
             TBarriersSnapshot::TForwardIterator it(hullDs->HullCtx, &snapshot);
-            THeapIterator<TKeyBarrier, TMemRecBarrier, true> heapIt(&it);
+
             TIndexRecordMerger<TKeyBarrier, TMemRecBarrier> merger(hullDs->HullCtx->VCtx->Top->GType);
             auto callback = [&] (TKeyBarrier key, auto* merger) -> bool {
                 const TMemRecBarrier& memRec = merger->GetMemRec();
@@ -66,7 +66,7 @@ namespace NKikimr {
                 }
                 return true;
             };
-            heapIt.Walk(TKeyBarrier::First(), &merger, callback);
+            it.Walk(TKeyBarrier::First(), &merger, callback);
         }
 
         void Update(ui64 tabletId, ui32 channel, bool hard, ui32 collectGen, ui32 collectStep) {

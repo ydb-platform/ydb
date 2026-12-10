@@ -1,27 +1,26 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/open_telemetry/metrics.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/resources/ydb_resources.h>
 #include <ydb/public/sdk/cpp/src/client/impl/observability/constants.h>
-#include <ydb/public/sdk/cpp/src/client/impl/observability/metric_buffer.h>
 
 #include <opentelemetry/common/key_value_iterable_view.h>
 #include <opentelemetry/context/runtime_context.h>
-#include <opentelemetry/metrics/async_instruments.h>
 #include <opentelemetry/metrics/meter.h>
 #include <opentelemetry/metrics/meter_provider.h>
+#include <opentelemetry/metrics/async_instruments.h>
 #include <opentelemetry/metrics/sync_instruments.h>
-#include <opentelemetry/sdk/metrics/async_instruments.h>
-#include <opentelemetry/sdk/metrics/instrument_metadata_validator.h>
-#include <opentelemetry/sdk/metrics/meter.h>
 #include <opentelemetry/sdk/metrics/meter_context.h>
 #include <opentelemetry/sdk/metrics/meter_provider.h>
-#include <opentelemetry/sdk/metrics/view/view_registry.h>
+#include <opentelemetry/sdk/metrics/async_instruments.h>
 
-#include <condition_variable>
+#include <list>
+#include <memory>
 #include <mutex>
-#include <shared_mutex>
-#include <span>
+#include <optional>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 
 namespace NYdb::inline Dev::NMetrics {
 
@@ -29,11 +28,25 @@ namespace {
 
 using namespace opentelemetry;
 
-common::KeyValueIterableView<TLabels> MakeAttributes(const TLabels& labels) noexcept {
+common::KeyValueIterableView<TLabels> MakeAttributes(const TLabels& labels) {
     return common::KeyValueIterableView<TLabels>(labels);
 }
 
-class TOtelCounter : public IBulkCounter, public NObservability::IWriterCounter {
+std::string MakeKey(const std::string& name, const TLabels& labels) {
+    std::string key;
+    key.reserve(name.size() + labels.size() * 24);
+    key.append(name);
+    key.push_back('\x1f');
+    for (const auto& [k, v] : labels) {
+        key.append(k);
+        key.push_back('\x1e');
+        key.append(v);
+        key.push_back('\x1f');
+    }
+    return key;
+}
+
+class TOtelCounter : public IDeltaCounter {
 public:
     TOtelCounter(nostd::shared_ptr<metrics::Counter<uint64_t>> counter, const TLabels& labels)
         : Counter_(std::move(counter))
@@ -41,24 +54,17 @@ public:
     {}
 
     void Inc() override {
-        Record(1);
+        Counter_->Add(1, MakeAttributes(Labels_), context::RuntimeContext::GetCurrent());
     }
 
     void Add(std::uint64_t delta) override {
-        if (delta != 0) {
-            Record(delta);
+        if (delta == 0) {
+            return;
         }
-    }
-
-    void ObserveInitialZero() override {
-        Record(0);
-    }
-
-private:
-    void Record(std::uint64_t delta) {
         Counter_->Add(delta, MakeAttributes(Labels_), context::RuntimeContext::GetCurrent());
     }
 
+private:
     nostd::shared_ptr<metrics::Counter<uint64_t>> Counter_;
     TLabels Labels_;
 };
@@ -95,7 +101,7 @@ private:
     double Value_ = 0;
 };
 
-class TOtelHistogram : public IHistogram, public NObservability::IWriterHistogram {
+class TOtelHistogram : public IHistogram {
 public:
     TOtelHistogram(nostd::shared_ptr<metrics::Histogram<double>> histogram, const TLabels& labels)
         : Histogram_(std::move(histogram))
@@ -107,10 +113,6 @@ public:
     }
 
     void RecordMany(const std::vector<double>& values) override {
-        RecordBatch(values);
-    }
-
-    void RecordBatch(std::span<const double> values) noexcept override {
         if (values.empty()) {
             return;
         }
@@ -126,146 +128,237 @@ private:
     TLabels Labels_;
 };
 
+// One registration of an observable gauge: the generation of its series that one handle owns.
+struct TGaugeRegistration {
+    TGaugeRegistration(std::string key, IObservableGaugeRegistry::TObservableGaugeCallback callback)
+        : Key(std::move(key))
+        , Callback(std::move(callback))
+    {}
+
+    const std::string Key;
+    std::mutex CallLock; // held while a collection calls Callback and while a release takes it away
+    IObservableGaugeRegistry::TObservableGaugeCallback Callback; // empty once the handle is released
+    // Its node among the generations of Key; set under TObservableSeries::Lock once published.
+    std::optional<std::list<std::shared_ptr<TGaugeRegistration>>::iterator> Position;
+};
+
+// The series of one gauge descriptor. Its single OTel callback observes all of them.
+class TObservableSeries {
+public:
+    explicit TObservableSeries(nostd::shared_ptr<metrics::ObservableInstrument> instrument)
+        : Instrument(std::move(instrument))
+    {}
+
+    // Throws only when out of memory, and then leaves the table unchanged.
+    void Add(const std::shared_ptr<TGaugeRegistration>& registration, const TLabels& labels) {
+        std::lock_guard guard(Lock);
+        auto [it, inserted] = Series.try_emplace(registration->Key);
+        try {
+            if (inserted) {
+                it->second.Labels = std::make_shared<const TLabels>(labels);
+            }
+            registration->Position = it->second.Live.insert(it->second.Live.end(), registration);
+        } catch (...) {
+            if (inserted) {
+                Series.erase(it);
+            }
+            throw;
+        }
+    }
+
+    void Remove(const TGaugeRegistration& registration) noexcept {
+        std::lock_guard guard(Lock);
+        if (!registration.Position) {
+            return; // Add threw: never published
+        }
+        // A published generation keeps the entry of its key.
+        const auto it = Series.find(registration.Key);
+        it->second.Live.erase(*registration.Position);
+        if (it->second.Live.empty() && !it->second.LastNonZero) {
+            Series.erase(it);
+        }
+    }
+
+    void Observe(metrics::ObserverResultT<double>& observer) noexcept;
+
+    const nostd::shared_ptr<metrics::ObservableInstrument> Instrument;
+
+private:
+    struct TSeries {
+        std::shared_ptr<const TLabels> Labels;
+        // Generations in registration order. Only the newest is observed; an older one that is still
+        // live (a reader name reused before the old state released its gauge) does not report. Each
+        // generation holds its own node, so a release unlinks it without visiting the others.
+        std::list<std::shared_ptr<TGaugeRegistration>> Live;
+        // The last point of this key, of any generation, was not 0. Cumulative OTel readers keep the
+        // last value of a key that is no longer observed, so a key that stops owes one 0.
+        bool LastNonZero = false;
+    };
+
+    std::mutex Lock; // never held while a user callback runs or is destroyed
+    std::unordered_map<std::string, TSeries> Series; // an entry with no live generation owes a 0
+};
+
+void TObservableSeries::Observe(metrics::ObserverResultT<double>& observer) noexcept {
+    struct TCall {
+        std::shared_ptr<TGaugeRegistration> Registration;
+        std::optional<double> Value;
+        bool Failed = false;
+    };
+    std::vector<TCall> calls;
+    std::vector<std::pair<double, std::shared_ptr<const TLabels>>> points;
+    try {
+        std::lock_guard guard(Lock);
+        calls.reserve(Series.size());
+        points.reserve(Series.size()); // at most one point per key
+        for (auto it = Series.begin(); it != Series.end();) {
+            if (!it->second.Live.empty()) {
+                calls.push_back(TCall{it->second.Live.back(), std::nullopt, false});
+                ++it;
+            } else {
+                points.emplace_back(0.0, std::move(it->second.Labels));
+                it = Series.erase(it);
+            }
+        }
+    } catch (...) {
+        return; // out of memory before anything changed: this collection reports nothing
+    }
+    for (auto& call : calls) {
+        std::lock_guard guard(call.Registration->CallLock);
+        if (!call.Registration->Callback) {
+            continue; // released after the snapshot: the commit below settles what is owed
+        }
+        try {
+            call.Value = call.Registration->Callback();
+        } catch (...) {
+            call.Failed = true;
+        }
+    }
+    {
+        std::lock_guard guard(Lock);
+        for (const auto& call : calls) {
+            const auto it = Series.find(call.Registration->Key);
+            if (it == Series.end()) {
+                continue; // released after the snapshot, owing nothing
+            }
+            auto& series = it->second;
+            if (series.Live.empty()) {
+                // Released after the snapshot, and Remove kept the entry: its 0 is owed in this collection.
+                // The key produced no point in the snapshot, so this stays within the reserved capacity.
+                points.emplace_back(0.0, std::move(series.Labels));
+                Series.erase(it);
+                continue;
+            }
+            if (call.Failed || series.Live.back() != call.Registration) {
+                continue; // failed, or superseded since the snapshot: the next collection observes the key again
+            }
+            if (call.Value) {
+                points.emplace_back(*call.Value, series.Labels);
+                series.LastNonZero = *call.Value != 0.0;
+            } else if (series.LastNonZero) {
+                points.emplace_back(0.0, series.Labels);
+                series.LastNonZero = false;
+            }
+        }
+    }
+    for (const auto& [value, labels] : points) {
+        observer.Observe(value, MakeAttributes(*labels));
+    }
+}
+
+void ObserveSeries(metrics::ObserverResult result, void* opaque) noexcept {
+    auto* observer = nostd::get_if<nostd::shared_ptr<metrics::ObserverResultT<double>>>(&result);
+    if (observer && *observer) {
+        static_cast<TObservableSeries*>(opaque)->Observe(**observer);
+    }
+}
+
+// Shared by the registry and its handles so that a handle may outlive the registry.
+// Lock order: Lock_, then OTel's collection mutex. A collection takes a TObservableSeries::Lock and
+// a TGaugeRegistration::CallLock, never Lock_.
+class TOtelObservableGauges : public std::enable_shared_from_this<TOtelObservableGauges> {
+public:
+    explicit TOtelObservableGauges(nostd::shared_ptr<metrics::Meter> meter)
+        : Meter_(std::move(meter))
+    {}
+
+    ~TOtelObservableGauges() {
+        // Waits for a running collection; afterwards no collection touches the tables.
+        for (const auto& [_, series] : Descriptors_) {
+            series->Instrument->RemoveCallback(&ObserveSeries, series.get());
+        }
+    }
+
+    std::shared_ptr<IObservableGauge> Register(const std::string& name,
+        IObservableGaugeRegistry::TObservableGaugeCallback callback, const TLabels& labels,
+        const std::string& description, const std::string& unit);
+
+private:
+    const nostd::shared_ptr<metrics::Meter> Meter_;
+    std::mutex Lock_;
+    // One OTel instrument and one OTel callback per descriptor (name, description, unit).
+    std::unordered_map<std::string, std::unique_ptr<TObservableSeries>> Descriptors_;
+};
+
 class TOtelObservableGauge final : public IObservableGauge {
 public:
-    TOtelObservableGauge(
-        nostd::shared_ptr<metrics::ObservableInstrument> instrument,
-        IObservableGaugeRegistry::TObservableGaugeCallback callback,
-        const TLabels& labels)
-        : Instrument_(std::move(instrument))
-        , State_{std::move(callback), labels}
-    {
-        Instrument_->AddCallback(&Observe, &State_);
-    }
+    TOtelObservableGauge(std::shared_ptr<TOtelObservableGauges> gauges, TObservableSeries& series,
+        std::shared_ptr<TGaugeRegistration> registration)
+        : Gauges_(std::move(gauges))
+        , Series_(series)
+        , Registration_(std::move(registration))
+    {}
 
+    // The user callback is not called after this returns, and it is destroyed here, outside every lock.
     ~TOtelObservableGauge() override {
-        Instrument_->RemoveCallback(&Observe, &State_);
+        IObservableGaugeRegistry::TObservableGaugeCallback callback;
+        {
+            std::lock_guard guard(Registration_->CallLock); // waits only for a call of this series in progress
+            callback = std::move(Registration_->Callback);
+            Registration_->Callback = nullptr;
+        }
+        Series_.Remove(*Registration_);
     }
 
 private:
-    struct TState {
-        IObservableGaugeRegistry::TObservableGaugeCallback Callback;
-        TLabels Labels;
-    };
-
-    static void Observe(metrics::ObserverResult result, void* opaque) noexcept {
-        const auto& state = *static_cast<TState*>(opaque);
-        try {
-            auto* observer = nostd::get_if<nostd::shared_ptr<metrics::ObserverResultT<double>>>(&result);
-            if (observer && *observer) {
-                if (const auto value = state.Callback()) {
-                    (*observer)->Observe(*value, MakeAttributes(state.Labels));
-                }
-            }
-        } catch (...) {
-            // A callback exception must not escape collection.
-            return;
-        }
-    }
-
-    const nostd::shared_ptr<metrics::ObservableInstrument> Instrument_;
-    TState State_;
+    const std::shared_ptr<TOtelObservableGauges> Gauges_; // keeps Series_ and its OTel callback alive
+    TObservableSeries& Series_;
+    const std::shared_ptr<TGaugeRegistration> Registration_;
 };
 
-template <typename TMeter>
-concept CSupportsHistogramBoundaries = requires(TMeter& meter, const std::string& text, const std::vector<double>& buckets) {
-    meter.CreateDoubleHistogramWithBoundaries(text, text, text, buckets);
-};
-
-template <typename T>
-concept CSupportsConcurrentAddView = requires {
-    requires T::kSupportsConcurrentAddView;
-};
-
-// Stock SDKs without ViewRegistry snapshots must exclude AddView while
-// creating instruments. A waiting AddView must not block a nested Create
-// from a callback of an admitted reader.
-class TLegacyMeterRegistration {
-public:
-    void lock_shared() {
-        std::unique_lock lock(Mutex);
-        Changed.wait(lock, [&] { return !AddingView; });
-        ++Readers;
-    }
-
-    void unlock_shared() {
-        const std::lock_guard lock(Mutex);
-        if (--Readers == 0) {
-            Changed.notify_all();
-        }
-    }
-
-    void lock() {
-        std::unique_lock lock(Mutex);
-        Changed.wait(lock, [&] { return Readers == 0 && !AddingView; });
-        AddingView = true;
-    }
-
-    void unlock() {
-        const std::lock_guard lock(Mutex);
-        AddingView = false;
-        Changed.notify_all();
-    }
-
-private:
-    std::mutex Mutex;
-    std::condition_variable Changed;
-    std::size_t Readers = 0;
-    bool AddingView = false;
-};
-
-std::shared_ptr<TLegacyMeterRegistration> GetLegacyMeterRegistration(metrics::MeterProvider* provider) {
-    if constexpr (CSupportsConcurrentAddView<sdk::metrics::ViewRegistry>) {
-        return {};
-    }
-    auto* sdkProvider = dynamic_cast<sdk::metrics::MeterProvider*>(provider);
-    if (!sdkProvider) {
-        return {};
-    }
-
-    struct TRegistrationLocks {
-        std::mutex Mutex;
-        std::unordered_map<sdk::metrics::MeterProvider*, std::weak_ptr<TLegacyMeterRegistration>> ByProvider;
-    };
-    // Detached export lanes can still create adapters during static teardown.
-    static auto* const locks = new TRegistrationLocks;
-    const std::lock_guard lock(locks->Mutex);
-    if (const auto it = locks->ByProvider.find(sdkProvider); it != locks->ByProvider.end()) {
-        if (auto existing = it->second.lock()) {
-            return existing;
-        }
-    }
-    std::erase_if(locks->ByProvider, [](const auto& entry) { return entry.second.expired(); });
-    auto registration = std::make_shared<TLegacyMeterRegistration>();
-    locks->ByProvider.emplace(sdkProvider, registration);
-    return registration;
-}
-
-bool HasValidInstrumentMetadata(const std::string& name, const std::string& description, const std::string& unit) {
-    const sdk::metrics::InstrumentMetaDataValidator validator;
-    return validator.ValidateName(name) && validator.ValidateUnit(unit) && validator.ValidateDescription(description);
-}
-
-template <typename TMeter>
-auto CreateWriterHistogram(TMeter& meter, const std::string& name, const std::string& description,
-    const std::string& unit, const std::vector<double>& buckets)
+std::shared_ptr<IObservableGauge> TOtelObservableGauges::Register(const std::string& name,
+    IObservableGaugeRegistry::TObservableGaugeCallback callback, const TLabels& labels,
+    const std::string& description, const std::string& unit)
 {
-    if constexpr (CSupportsHistogramBoundaries<TMeter>) {
-        if (!buckets.empty()) {
-            return meter.CreateDoubleHistogramWithBoundaries(name, description, unit, buckets);
+    TObservableSeries* series = nullptr;
+    {
+        const auto descriptor = name + '\x1f' + description + '\x1f' + unit;
+        std::lock_guard lock(Lock_);
+        auto it = Descriptors_.find(descriptor);
+        if (it == Descriptors_.end()) {
+            auto instrument = Meter_->CreateDoubleObservableGauge(name, description, unit);
+            // Only the SDK instrument's RemoveCallback waits for a running collection.
+            if (!dynamic_cast<sdk::metrics::ObservableInstrument*>(instrument.get())) {
+                return {};
+            }
+            it = Descriptors_.emplace(descriptor, std::make_unique<TObservableSeries>(std::move(instrument))).first;
+            it->second->Instrument->AddCallback(&ObserveSeries, it->second.get());
         }
+        series = it->second.get();
     }
-    return meter.CreateDoubleHistogram(name, description, unit);
+    auto registration = std::make_shared<TGaugeRegistration>(MakeKey(name, labels), std::move(callback));
+    // Created first: if Add throws, its destructor releases a registration that was never published.
+    auto gauge = std::make_shared<TOtelObservableGauge>(shared_from_this(), *series, registration);
+    series->Add(registration, labels);
+    return gauge;
 }
 
 class TOtelMetricRegistry : public IMetricRegistry,
-                            public NObservability::IWriterCounterRegistry,
-                            public NObservability::IWriterHistogramRegistry {
+                            public IObservableGaugeRegistry {
 public:
-    TOtelMetricRegistry(nostd::shared_ptr<metrics::MeterProvider> meterProvider, nostd::shared_ptr<metrics::Meter> meter)
+    TOtelMetricRegistry(nostd::shared_ptr<metrics::MeterProvider> meterProvider)
         : MeterProvider_(std::move(meterProvider))
-        , LegacyRegistration_(GetLegacyMeterRegistration(MeterProvider_.get()))
-        , Meter_(std::move(meter))
+        , Meter_(MeterProvider_->GetMeter(std::string(NObservability::Meter::kSdkName), GetSdkSemver()))
     {}
 
     std::shared_ptr<ICounter> Counter(const std::string& name
@@ -277,16 +370,10 @@ public:
         std::lock_guard lock(WrappersLock_);
         auto& cached = Counters_[key];
         if (!cached) {
-            cached = CreateCounter(name, labels, description, unit);
+            auto counter = Meter_->CreateUInt64Counter(name, description, unit);
+            cached = std::make_shared<TOtelCounter>(std::move(counter), labels);
         }
         return cached;
-    }
-
-    std::shared_ptr<ICounter> WriterCounter(
-        const std::string& name, const TLabels& labels,
-        const std::string& description, const std::string& unit) override
-    {
-        return CreateCounter(name, labels, description, unit);
     }
 
     std::shared_ptr<IGauge> Gauge(const std::string& name
@@ -298,7 +385,6 @@ public:
         std::lock_guard lock(WrappersLock_);
         auto& cached = Gauges_[key];
         if (!cached) {
-            const auto registration = LockLegacyMeterRegistration(name, description, unit);
             auto counter = Meter_->CreateDoubleUpDownCounter(name, description, unit);
             cached = std::make_shared<TOtelUpDownCounterGauge>(std::move(counter), labels);
         }
@@ -311,79 +397,44 @@ public:
         , const std::string& description
         , const std::string& unit
     ) override {
-        if (!buckets.empty() && HasValidInstrumentMetadata(name, description, unit)) {
-            // Configure the first nonempty bounds even if the wrapper already
-            // exists. A subsequent Meter can use this View for the instrument.
-            ConfigureHistogramBuckets(name, unit, buckets);
-        }
+        ConfigureHistogramBuckets(name, unit, buckets);
         auto key = MakeKey(name, labels);
         std::lock_guard lock(WrappersLock_);
         auto& cached = Histograms_[key];
         if (!cached) {
-            const auto registration = LockLegacyMeterRegistration(name, description, unit);
             auto histogram = Meter_->CreateDoubleHistogram(name, description, unit);
             cached = std::make_shared<TOtelHistogram>(std::move(histogram), labels);
         }
         return cached;
     }
 
-    std::shared_ptr<IHistogram> WriterHistogram(const std::string& name, const std::vector<double>& buckets,
-        const TLabels& labels, const std::string& description, const std::string& unit) override
+    std::shared_ptr<IObservableGauge> ObservableGauge(
+        const std::string& name,
+        TObservableGaugeCallback callback,
+        const TLabels& labels,
+        const std::string& description,
+        const std::string& unit) override
     {
-        // The native Meter reuses storage by instrument descriptor. Keep the
-        // label-bound wrapper only as long as a Writer owns its handle.
-        const auto registration = LockLegacyMeterRegistration(name, description, unit);
-        auto* sdkMeter = dynamic_cast<sdk::metrics::Meter*>(Meter_.get());
-        auto histogram = sdkMeter ? CreateWriterHistogram(*sdkMeter, name, description, unit, buckets)
-                                  : Meter_->CreateDoubleHistogram(name, description, unit);
-        return std::make_shared<TOtelHistogram>(std::move(histogram), labels);
-    }
-
-protected:
-    std::shared_lock<TLegacyMeterRegistration> LockLegacyMeterRegistration(
-        const std::string& name, const std::string& description, const std::string& unit) const
-    {
-        // Invalid metadata is diagnosed before accessing the ViewRegistry.
-        if (!LegacyRegistration_ || !HasValidInstrumentMetadata(name, description, unit)) {
+        if (!callback) {
             return {};
         }
-        return std::shared_lock(*LegacyRegistration_);
+        return ObservableGauges_->Register(name, std::move(callback), labels, description, unit);
     }
-
-    metrics::Meter& GetMeter() const { return *Meter_; }
 
 private:
-    std::shared_ptr<ICounter> CreateCounter(
-        const std::string& name, const TLabels& labels, const std::string& description, const std::string& unit)
-    {
-        const auto registration = LockLegacyMeterRegistration(name, description, unit);
-        auto counter = Meter_->CreateUInt64Counter(name, description, unit);
-        return std::make_shared<TOtelCounter>(std::move(counter), labels);
-    }
-
-    static std::string MakeKey(const std::string& name, const TLabels& labels) {
-        std::string key;
-        key.reserve(name.size() + labels.size() * 24);
-        key.append(name);
-        key.push_back('\x1f');
-        for (const auto& [k, v] : labels) {
-            key.append(k);
-            key.push_back('\x1e');
-            key.append(v);
-            key.push_back('\x1f');
-        }
-        return key;
-    }
-
     void ConfigureHistogramBuckets(const std::string& name, const std::string& unit, const std::vector<double>& buckets) {
+        if (buckets.empty()) {
+            return;
+        }
+
         auto* sdkProvider = dynamic_cast<sdk::metrics::MeterProvider*>(MeterProvider_.get());
         if (!sdkProvider) {
             return;
         }
 
         {
-            const std::lock_guard lock(HistogramViewsLock_);
-            if (HistogramViews_.contains(name)) {
+            std::lock_guard lock(HistogramViewsLock_);
+            if (!HistogramViews_.insert(name).second) {
                 return;
             }
         }
@@ -409,55 +460,18 @@ private:
             histogramConfig
         );
 
-        const auto registration = LegacyRegistration_ ? std::unique_lock(*LegacyRegistration_)
-                                                       : std::unique_lock<TLegacyMeterRegistration>{};
-        const std::lock_guard lock(HistogramViewsLock_);
-        if (HistogramViews_.insert(name).second) {
-            sdkProvider->AddView(std::move(selector), std::move(meterSelector), std::move(view));
-        }
+        sdkProvider->AddView(std::move(selector), std::move(meterSelector), std::move(view));
     }
 
     nostd::shared_ptr<metrics::MeterProvider> MeterProvider_;
-    const std::shared_ptr<TLegacyMeterRegistration> LegacyRegistration_;
     nostd::shared_ptr<metrics::Meter> Meter_;
-    std::unordered_set<std::string> HistogramViews_;
     std::mutex HistogramViewsLock_;
+    std::unordered_set<std::string> HistogramViews_;
     std::mutex WrappersLock_;
     std::unordered_map<std::string, std::shared_ptr<ICounter>> Counters_;
     std::unordered_map<std::string, std::shared_ptr<IGauge>> Gauges_;
     std::unordered_map<std::string, std::shared_ptr<IHistogram>> Histograms_;
-};
-
-class TOtelObservableMetricRegistry final : public TOtelMetricRegistry, public IObservableGaugeRegistry {
-public:
-    using TOtelMetricRegistry::TOtelMetricRegistry;
-
-    std::shared_ptr<IObservableGauge> ObservableGauge(
-        const std::string& name,
-        TObservableGaugeCallback callback,
-        const TLabels& labels,
-        const std::string& description,
-        const std::string& unit) override
-    {
-        if (!callback) {
-            return {};
-        }
-
-        try {
-            auto instrument = [&] {
-                const auto registration = LockLegacyMeterRegistration(name, description, unit);
-                return GetMeter().CreateDoubleObservableGauge(name, description, unit);
-            }();
-            // The public API does not guarantee synchronous removal. The SDK
-            // instrument serializes removal with callbacks using their context.
-            if (!dynamic_cast<sdk::metrics::ObservableInstrument*>(instrument.get())) {
-                return {};
-            }
-            return std::make_shared<TOtelObservableGauge>(std::move(instrument), std::move(callback), labels);
-        } catch (...) {
-            return {};
-        }
-    }
+    const std::shared_ptr<TOtelObservableGauges> ObservableGauges_ = std::make_shared<TOtelObservableGauges>(Meter_);
 };
 
 } // namespace
@@ -465,11 +479,7 @@ public:
 std::shared_ptr<IMetricRegistry> CreateOtelMetricRegistry(
     opentelemetry::nostd::shared_ptr<opentelemetry::metrics::MeterProvider> meterProvider)
 {
-    auto meter = meterProvider->GetMeter(std::string(NObservability::Meter::kSdkName), GetSdkSemver());
-    if (dynamic_cast<sdk::metrics::Meter*>(meter.get())) {
-        return std::make_shared<TOtelObservableMetricRegistry>(std::move(meterProvider), std::move(meter));
-    }
-    return std::make_shared<TOtelMetricRegistry>(std::move(meterProvider), std::move(meter));
+    return std::make_shared<TOtelMetricRegistry>(std::move(meterProvider));
 }
 
 } // namespace NYdb::NMetrics

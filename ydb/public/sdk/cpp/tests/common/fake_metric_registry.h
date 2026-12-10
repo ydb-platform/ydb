@@ -3,17 +3,41 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/metrics/metrics.h>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <optional>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace NYdb::NTests {
 
-class TFakeCounter : public NMetrics::ICounter {
+struct TFakeMetricUpdates {
+    void Notify() {
+        std::lock_guard lock(Mutex);
+        Changed.notify_all();
+    }
+
+    std::mutex Mutex;
+    std::condition_variable Changed;
+};
+
+class TFakeCounter : public NMetrics::IDeltaCounter {
 public:
+    TFakeCounter() = default;
+
+    explicit TFakeCounter(std::shared_ptr<TFakeMetricUpdates> updates)
+        : Updates_(std::move(updates))
+    {}
+
     void Inc() override {
         Count_.fetch_add(1, std::memory_order_relaxed);
         IncCalls_.fetch_add(1, std::memory_order_relaxed);
+        NotifyChanged();
     }
 
     void Add(std::uint64_t delta) override {
@@ -22,6 +46,7 @@ public:
         }
         Count_.fetch_add(static_cast<int64_t>(delta), std::memory_order_relaxed);
         AddCalls_.fetch_add(1, std::memory_order_relaxed);
+        NotifyChanged();
     }
 
     int64_t Get() const {
@@ -37,6 +62,13 @@ public:
     }
 
 private:
+    void NotifyChanged() {
+        if (Updates_) {
+            Updates_->Notify();
+        }
+    }
+
+    const std::shared_ptr<TFakeMetricUpdates> Updates_;
     std::atomic<int64_t> Count_{0};
     std::atomic<std::uint64_t> IncCalls_{0};
     std::atomic<std::uint64_t> AddCalls_{0};
@@ -120,7 +152,7 @@ public:
         if (it != Counters_.end()) {
             return it->second;
         }
-        auto counter = std::make_shared<TFakeCounter>();
+        auto counter = std::make_shared<TFakeCounter>(Updates_);
         Counters_[key] = counter;
         return counter;
     }
@@ -164,6 +196,24 @@ public:
         return it != Counters_.end() ? it->second : nullptr;
     }
 
+    // Waits until `predicate` holds, re-checking it whenever a metric changes; false on timeout.
+    bool WaitUntil(const std::function<bool()>& predicate,
+        std::chrono::seconds timeout = std::chrono::seconds(30)) const
+    {
+        std::unique_lock lock(Updates_->Mutex);
+        return Updates_->Changed.wait_for(lock, timeout, predicate);
+    }
+
+    // Waits until the counter is registered and holds at least `value`; false on timeout.
+    bool WaitCounter(const std::string& name, const NMetrics::TLabels& labels, int64_t value,
+        std::chrono::seconds timeout = std::chrono::seconds(30)) const
+    {
+        return WaitUntil([&] {
+            const auto counter = GetCounter(name, labels);
+            return counter && counter->Get() >= value;
+        }, timeout);
+    }
+
     std::shared_ptr<TFakeHistogram> GetHistogram(const std::string& name, const NMetrics::TLabels& labels = {}) const {
         std::lock_guard lock(Mutex_);
         auto it = Histograms_.find(TMetricKey{name, labels});
@@ -176,11 +226,94 @@ public:
         return it != Gauges_.end() ? it->second : nullptr;
     }
 
+protected:
+    const std::shared_ptr<TFakeMetricUpdates> Updates_ = std::make_shared<TFakeMetricUpdates>();
+
 private:
     mutable std::mutex Mutex_;
     std::map<TMetricKey, std::shared_ptr<TFakeCounter>> Counters_;
     std::map<TMetricKey, std::shared_ptr<TFakeGauge>> Gauges_;
     std::map<TMetricKey, std::shared_ptr<TFakeHistogram>> Histograms_;
+};
+
+class TFakeObservableGaugeRegistry : public TFakeMetricRegistry, public NMetrics::IObservableGaugeRegistry {
+    using TKey = std::pair<std::string, NMetrics::TLabels>;
+    using TGauges = std::multimap<TKey, TObservableGaugeCallback>;
+
+    struct TState {
+        std::mutex Lock;
+        TGauges Gauges;
+        std::function<void()> OnRemoved;
+    };
+
+    struct TRegistration : NMetrics::IObservableGauge {
+        TRegistration(std::shared_ptr<TState> state, std::shared_ptr<TFakeMetricUpdates> updates)
+            : State(std::move(state))
+            , Updates(std::move(updates))
+        {}
+
+        ~TRegistration() override {
+            if (Entry) {
+                std::lock_guard guard(State->Lock);
+                State->Gauges.erase(*Entry);
+            }
+            Updates->Notify();
+            if (State->OnRemoved) {
+                State->OnRemoved();
+            }
+        }
+
+        std::shared_ptr<TState> State;
+        std::shared_ptr<TFakeMetricUpdates> Updates;
+        std::optional<TGauges::iterator> Entry;
+    };
+
+public:
+    std::shared_ptr<NMetrics::IObservableGauge> ObservableGauge(
+        const std::string& name, TObservableGaugeCallback callback, const NMetrics::TLabels& labels,
+        const std::string&, const std::string&) override
+    {
+        if (OnGauge) {
+            OnGauge(name);
+        }
+        if (RefuseGauges) {
+            return nullptr;
+        }
+        auto registration = std::make_shared<TRegistration>(State, Updates_);
+        {
+            std::lock_guard guard(State->Lock);
+            registration->Entry = State->Gauges.emplace(TKey{name, labels}, std::move(callback));
+        }
+        Updates_->Notify();
+        return registration;
+    }
+
+    bool HasGauge(const std::string& name, const NMetrics::TLabels& labels) {
+        std::lock_guard guard(State->Lock);
+        return State->Gauges.contains(TKey{name, labels});
+    }
+
+    std::optional<double> Observe(const std::string& name, const NMetrics::TLabels& labels) {
+        std::lock_guard guard(State->Lock);
+        auto [begin, end] = State->Gauges.equal_range(TKey{name, labels});
+        for (; begin != end; ++begin) {
+            if (auto value = begin->second()) {
+                return value;
+            }
+        }
+        return std::nullopt;
+    }
+
+    // Set before the registry is shared with a driver.
+    void OnGaugeRemoved(std::function<void()> callback) {
+        State->OnRemoved = std::move(callback);
+    }
+
+    std::function<void(const std::string&)> OnGauge; // runs first: a throw registers nothing
+    bool RefuseGauges = false; // ObservableGauge() returns null, as from a registry that cannot observe gauges
+
+private:
+    const std::shared_ptr<TState> State = std::make_shared<TState>();
 };
 
 } // namespace NYdb::NTests

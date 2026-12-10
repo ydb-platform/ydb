@@ -87,6 +87,10 @@ protected:
         bool IsMemOnly = false;
         bool HasStartTime = false;
         ui32 StartTimeSeconds = 0;
+
+        bool HasRateStartTime() const {
+            return HasStartTime && (MetricType == EMetricType::RATE || MetricType == EMetricType::HIST_RATE);
+        }
     };
 
 protected:
@@ -102,6 +106,7 @@ protected:
     TPooledLabels CommonLabels_;
     TVector<TMetric> Metrics_;
     TMetricMap MetricMap_;
+    bool PreserveInheritedRateStart_ = false;
     EMetricsMergingMode MetricsMergingMode_ = EMetricsMergingMode::DEFAULT;
 };
 

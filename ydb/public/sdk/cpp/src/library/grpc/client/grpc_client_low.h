@@ -12,12 +12,11 @@
 #include <grpcpp/support/async_stream.h>
 #include <grpcpp/support/async_unary_call.h>
 
-#include <chrono>
 #include <deque>
 #include <condition_variable>
 #include <functional>
 #include <memory>
-#include <optional>
+#include <stop_token>
 #include <typeinfo>
 #include <variant>
 #include <vector>
@@ -150,15 +149,6 @@ public:
     //! Returns true if context has been cancelled
     virtual bool IsCancelled() const = 0;
 
-    //! Submits an internal transport operation while the context is live.
-    virtual bool TrySubmit(const std::function<void()>& operation) {
-        if (IsCancelled()) {
-            return false;
-        }
-        operation();
-        return true;
-    }
-
     //! Tries to cancel context, calling all registered callbacks
     virtual bool Cancel() = 0;
 
@@ -175,38 +165,6 @@ public:
     void SubscribeStop(std::function<void()> callback) {
         SubscribeCancel(std::move(callback));
     }
-};
-
-// Optional acknowledgement that a transport operation was actually submitted.
-// Set Accepted before its completion callback can run. Notify outside transport locks.
-class TRequestStart {
-public:
-    bool TrySubmit(IQueueClientContext& context, const std::function<void()>& operation) {
-        const std::lock_guard lock(Mutex);
-        if (Accepted || Finalized) {
-            return Accepted;
-        }
-        Accepted = context.TrySubmit(operation);
-        return Accepted;
-    }
-
-    bool IsAccepted() const {
-        const std::lock_guard lock(Mutex);
-        return Accepted;
-    }
-
-    bool Finalize() {
-        const std::lock_guard lock(Mutex);
-        Finalized = true;
-        return Accepted;
-    }
-
-    std::function<void()> Notify;
-
-private:
-    mutable std::mutex Mutex;
-    bool Accepted = false;
-    bool Finalized = false;
 };
 
 // Represents grpc status and error message string
@@ -357,26 +315,23 @@ private:
         return this;
     }
 
-    void Start(TStub& stub, TAsyncRequest asyncRequest, const TRequest& request, IQueueClientContextProvider* provider) {
-        InitCallbackGuard(provider);
-        auto context = provider->CreateContext();
+    void Start(TStub& stub, TAsyncRequest asyncRequest, const TRequest& request, const IQueueClientContextPtr& context, const char* cancelledReason) {
         if (!context) {
             Replied_ = true;
             RunGuarded([&] {
-                Callback_(TGrpcStatus(grpc::StatusCode::CANCELLED, "Client is shutting down"), std::move(Reply_));
+                Callback_(TGrpcStatus(grpc::StatusCode::CANCELLED, cancelledReason), std::move(Reply_));
             });
             Callback_ = nullptr;
             return;
         }
-        {
-            std::unique_lock<std::mutex> guard(Mutex_);
-            LocalContext = context;
-            Reader_ = (stub.*asyncRequest)(&Context, request, context->CompletionQueue());
-            Reader_->Finish(&Reply_, &Status, FinishedEvent());
-        }
         context->SubscribeStop([self = TPtr(this)] {
             self->Stop();
         });
+        auto* queue = context->CompletionQueue();
+        std::unique_lock<std::mutex> guard(Mutex_);
+        Reader_ = (stub.*asyncRequest)(&Context, request, queue);
+        LocalContext = context;
+        Reader_->Finish(&Reply_, &Status, FinishedEvent());
     }
 
     void Stop() {
@@ -444,26 +399,23 @@ private:
         return this;
     }
 
-    void Start(TStub& stub, TAsyncRequest asyncRequest, const TRequest& request, IQueueClientContextProvider* provider) {
-        InitCallbackGuard(provider);
-        auto context = provider->CreateContext();
+    void Start(TStub& stub, TAsyncRequest asyncRequest, const TRequest& request, const IQueueClientContextPtr& context, const char* cancelledReason) {
         if (!context) {
             Replied_ = true;
             RunGuarded([&] {
-                Callback_(Context, TGrpcStatus(grpc::StatusCode::CANCELLED, "Client is shutting down"), std::move(Reply_));
+                Callback_(Context, TGrpcStatus(grpc::StatusCode::CANCELLED, cancelledReason), std::move(Reply_));
             });
             Callback_ = nullptr;
             return;
         }
-        {
-            std::unique_lock<std::mutex> guard(Mutex_);
-            LocalContext = context;
-            Reader_ = (stub.*asyncRequest)(&Context, request, context->CompletionQueue());
-            Reader_->Finish(&Reply_, &Status, FinishedEvent());
-        }
         context->SubscribeStop([self = TPtr(this)] {
             self->Stop();
         });
+        auto* queue = context->CompletionQueue();
+        std::unique_lock<std::mutex> guard(Mutex_);
+        Reader_ = (stub.*asyncRequest)(&Context, request, queue);
+        LocalContext = context;
+        Reader_->Finish(&Reply_, &Status, FinishedEvent());
     }
 
     void Stop() {
@@ -544,20 +496,6 @@ public:
             callback(TGrpcStatus(grpc::StatusCode::UNIMPLEMENTED, "WritesDone is not supported by this stream"));
         }
     }
-};
-
-// Optional transport capability for callers that track accepted writes. It
-// leaves the stream processor interface unchanged for existing implementations.
-template<class TRequest>
-class IStreamWriteAcceptance {
-public:
-    using TWriteCallback = std::function<void(TGrpcStatus&&)>;
-    using TWriteAcceptanceTime = std::optional<std::chrono::steady_clock::time_point>;
-
-    virtual ~IStreamWriteAcceptance() = default;
-
-    // This includes requests accepted into the write queue.
-    virtual TWriteAcceptanceTime WriteWithAcceptanceTime(TRequest&& request, TWriteCallback callback) = 0;
 };
 
 class TGRpcSocketMutator;
@@ -764,8 +702,8 @@ public:
                 FinishCallback = std::move(callback);
                 if (!ReadFinished) {
                     ReadFinished = true;
+                    Stream->Finish(&Status, OnFinishedTag.Prepare());
                 }
-                Stream->Finish(&Status, OnFinishedTag.Prepare());
                 return;
             }
             if (FinishedOk) {
@@ -807,27 +745,23 @@ public:
     }
 
 private:
-    void Start(TStub& stub, const TRequest& request, TAsyncRequest asyncRequest, IQueueClientContextProvider* provider) {
-        InitCallbackGuard(provider);
-        auto context = provider->CreateContext();
+    void Start(TStub& stub, const TRequest& request, TAsyncRequest asyncRequest, const IQueueClientContextPtr& context, const char* cancelledReason) {
         if (!context) {
             auto callback = std::move(Callback);
-            TGrpcStatus status(grpc::StatusCode::CANCELLED, "Client is shutting down");
+            TGrpcStatus status(grpc::StatusCode::CANCELLED, cancelledReason);
             RunGuarded([&] {
                 callback(std::move(status), nullptr);
             });
             return;
         }
 
-        {
-            std::unique_lock<std::mutex> guard(Mutex);
-            LocalContext = context;
-            Stream = (stub.*asyncRequest)(&Context, request, context->CompletionQueue(), OnStartDoneTag.Prepare());
-        }
-
         context->SubscribeStop([self = TPtr(this)] {
             self->Cancel();
         });
+        auto* queue = context->CompletionQueue();
+        std::unique_lock<std::mutex> guard(Mutex);
+        Stream = (stub.*asyncRequest)(&Context, request, queue, OnStartDoneTag.Prepare());
+        LocalContext = context;
     }
 
     void OnReadDone(bool ok) {
@@ -988,8 +922,7 @@ using TStreamConnectedCallback = std::function<void(TGrpcStatus&&, typename IStr
 template<class TStub, class TRequest, class TResponse>
 class TStreamRequestReadWriteProcessor
     : public IStreamRequestReadWriteProcessor<TRequest, TResponse>
-    , public TGRpcRequestProcessorCommon
-    , public IStreamWriteAcceptance<TRequest> {
+    , public TGRpcRequestProcessorCommon {
 public:
     using TSelf = TStreamRequestReadWriteProcessor;
     using TBase = IStreamRequestReadWriteProcessor<TRequest, TResponse>;
@@ -997,7 +930,6 @@ public:
     using TConnectedCallback = TStreamConnectedCallback<TRequest, TResponse>;
     using TReadCallback = typename TBase::TReadCallback;
     using TWriteCallback = typename TBase::TWriteCallback;
-    using TWriteAcceptanceTime = typename IStreamWriteAcceptance<TRequest>::TWriteAcceptanceTime;
     using TAsyncReaderWriter = grpc::ClientAsyncReaderWriter<TRequest, TResponse>;
     using TAsyncReaderWriterPtr = std::unique_ptr<grpc::ClientAsyncReaderWriterInterface<TRequest, TResponse>>;
     using TAsyncRequest = std::unique_ptr<TAsyncReaderWriter> (TStub::*)(grpc::ClientContext*, grpc::CompletionQueue*, void*);
@@ -1029,17 +961,7 @@ public:
     }
 
     void Write(TRequest&& request, TWriteCallback callback) override {
-        WriteImpl(request, callback, false);
-    }
-
-    TWriteAcceptanceTime WriteWithAcceptanceTime(TRequest&& request, TWriteCallback callback) override {
-        return WriteImpl(request, callback, true);
-    }
-
-private:
-    TWriteAcceptanceTime WriteImpl(TRequest& request, TWriteCallback& callback, bool measureAcceptance) {
         TGrpcStatus status;
-        TWriteAcceptanceTime acceptedAt;
 
         {
             std::unique_lock<std::mutex> guard(Mutex);
@@ -1049,19 +971,14 @@ private:
                 status = TGrpcStatus(grpc::StatusCode::FAILED_PRECONDITION, "Client write side is already half-closed");
             } else if (ReadFinished || WriteFinished) {
                 status = TGrpcStatus(grpc::StatusCode::CANCELLED, "Write request dropped");
+            } else if (WriteActive) {
+                auto& item = WriteQueue.emplace_back();
+                item.Callback.swap(callback);
+                item.Request.Swap(&request);
             } else {
-                if (measureAcceptance) {
-                    acceptedAt = std::chrono::steady_clock::now();
-                }
-                if (WriteActive) {
-                    auto& item = WriteQueue.emplace_back();
-                    item.Callback.swap(callback);
-                    item.Request.Swap(&request);
-                } else {
-                    WriteActive = true;
-                    WriteCallback.swap(callback);
-                    Stream->Write(request, OnWriteDoneTag.Prepare());
-                }
+                WriteActive = true;
+                WriteCallback.swap(callback);
+                Stream->Write(request, OnWriteDoneTag.Prepare());
             }
         }
 
@@ -1070,10 +987,8 @@ private:
                 callback(std::move(status));
             });
         }
-        return acceptedAt;
     }
 
-public:
     void WritesDone(TWriteCallback callback) override {
         TGrpcStatus status;
         bool startWritesDone = false;
@@ -1233,38 +1148,23 @@ private:
     template<typename> friend class TServiceConnection;
     friend struct TStreamRequestReadWriteProcessorTestAccess;
 
-    void Start(TStub& stub, TAsyncRequest asyncRequest, IQueueClientContextProvider* provider,
-               const std::shared_ptr<TRequestStart>& start = {}) {
-        InitCallbackGuard(provider);
-        auto context = provider->CreateContext();
+    void Start(TStub& stub, TAsyncRequest asyncRequest, const IQueueClientContextPtr& context, const char* cancelledReason) {
         if (!context) {
             auto callback = std::move(ConnectedCallback);
-            TGrpcStatus status(grpc::StatusCode::CANCELLED, "Client is shutting down");
+            TGrpcStatus status(grpc::StatusCode::CANCELLED, cancelledReason);
             RunGuarded([&] {
                 callback(std::move(status), nullptr);
             });
             return;
         }
 
-        bool accepted;
-        {
-            std::unique_lock<std::mutex> guard(Mutex);
-            LocalContext = context;
-            const auto submit = [&] {
-                Stream = (stub.*asyncRequest)(&Context, context->CompletionQueue(), OnConnectedTag.Prepare());
-            };
-            accepted = start && start->TrySubmit(*context, submit);
-            if (!accepted) {
-                submit();
-            }
-        }
-
         context->SubscribeStop([self = TPtr(this)] {
             self->Cancel();
         });
-        if (accepted) {
-            start->Notify();
-        }
+        auto* queue = context->CompletionQueue();
+        std::unique_lock<std::mutex> guard(Mutex);
+        Stream = (stub.*asyncRequest)(&Context, queue, OnConnectedTag.Prepare());
+        LocalContext = context;
     }
 
 private:
@@ -1526,6 +1426,8 @@ class TServiceConnection {
     friend class TGRpcClientLow;
 
 public:
+    std::shared_ptr<std::stop_source> RpcStop;
+
     /*
      * Start simple request
      */
@@ -1538,7 +1440,7 @@ public:
     {
         auto processor = MakeIntrusive<TSimpleRequestProcessor<TStub, TRequest, TResponse>>(std::move(callback));
         processor->ApplyMeta(metas);
-        processor->Start(*Stub_, asyncRequest, request, provider ? provider : Provider_);
+        Start(processor, provider, asyncRequest, request);
     }
 
     /*
@@ -1553,7 +1455,7 @@ public:
     {
         auto processor = MakeIntrusive<TAdvancedRequestProcessor<TStub, TRequest, TResponse>>(std::move(callback));
         processor->ApplyMeta(metas);
-        processor->Start(*Stub_, asyncRequest, request, provider ? provider : Provider_);
+        Start(processor, provider, asyncRequest, request);
     }
 
     /*
@@ -1563,12 +1465,11 @@ public:
     void DoStreamRequest(TStreamConnectedCallback<TRequest, TResponse> callback,
                          typename TStreamRequestReadWriteProcessor<TStub, TRequest, TResponse>::TAsyncRequest asyncRequest,
                          const TCallMeta& metas = { },
-                         IQueueClientContextProvider* provider = nullptr,
-                         const std::shared_ptr<TRequestStart>& start = {})
+                         IQueueClientContextProvider* provider = nullptr)
     {
         auto processor = MakeIntrusive<TStreamRequestReadWriteProcessor<TStub, TRequest, TResponse>>(std::move(callback));
         processor->ApplyMeta(metas);
-        processor->Start(*Stub_, std::move(asyncRequest), provider ? provider : Provider_, start);
+        Start(processor, provider, std::move(asyncRequest));
     }
 
     /*
@@ -1583,10 +1484,35 @@ public:
     {
         auto processor = MakeIntrusive<TStreamRequestReadProcessor<TStub, TRequest, TResponse>>(std::move(callback));
         processor->ApplyMeta(metas);
-        processor->Start(*Stub_, request, std::move(asyncRequest), provider ? provider : Provider_);
+        Start(processor, provider, request, std::move(asyncRequest));
     }
 
 private:
+    template<typename TProcessor, typename... TArgs>
+    void Start(const TIntrusivePtr<TProcessor>& processor, IQueueClientContextProvider* provider, TArgs&&... args) {
+        provider = provider ? provider : Provider_;
+        processor->InitCallbackGuard(provider);
+        auto context = provider->CreateContext();
+        const char* cancelledReason = "Client is shutting down";
+        if (context && RpcStop) {
+            auto stop = [weak = std::weak_ptr(context)] {
+                if (auto active = weak.lock()) {
+                    active->Cancel();
+                }
+            };
+            auto subscription = std::make_shared<std::stop_callback<decltype(stop)>>(RpcStop->get_token(), std::move(stop));
+            // Keep the registration and endpoint's grace timer alive for the life of this call.
+            context->SubscribeCancel([subscription = std::move(subscription), source = RpcStop] {});
+            if (context->IsCancelled()) {
+                if (RpcStop->stop_requested()) {
+                    cancelledReason = "Endpoint removed from discovery";
+                }
+                context.reset();
+            }
+        }
+        processor->Start(*Stub_, std::forward<TArgs>(args)..., context, cancelledReason);
+    }
+
     TServiceConnection(std::shared_ptr<grpc::ChannelInterface> ci,
                        IQueueClientContextProvider* provider)
         : Stub_(TGRpcService::NewStub(ci))

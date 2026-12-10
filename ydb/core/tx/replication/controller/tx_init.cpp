@@ -161,11 +161,12 @@ class TController::TTxInit: public TTxBase {
                 Y_ABORT_UNLESS(barrier.Schema.ParseFromString(
                     rowset.GetValue<Schema::Targets::SchemaBarrierChange>()));
                 barrier.DstAlterTxId = rowset.GetValueOrDefault<Schema::Targets::DstAlterTxId>(0);
-                NKikimrReplicationController::TSchemaBarrierFlushTxIds flushTxIds;
-                Y_ABORT_UNLESS(flushTxIds.ParseFromString(
+                NKikimrReplicationController::TSchemaBarrierFlushTxIds writeTxIdsBeforeSchemaChange;
+                Y_ABORT_UNLESS(writeTxIdsBeforeSchemaChange.ParseFromString(
                     rowset.GetValueOrDefault<Schema::Targets::SchemaBarrierFlushTxIds>(TString())));
-                Y_ABORT_UNLESS(barrier.Phase != ESchemaBarrierPhase::FlushingTarget || flushTxIds.WriteTxIdsSize());
-                barrier.TargetFlushTxIds.assign(flushTxIds.GetWriteTxIds().begin(), flushTxIds.GetWriteTxIds().end());
+                barrier.WriteTxIdsBeforeSchemaChange.assign(
+                    writeTxIdsBeforeSchemaChange.GetWriteTxIds().begin(),
+                    writeTxIdsBeforeSchemaChange.GetWriteTxIds().end());
             }
 
             if (!rowset.Next()) {

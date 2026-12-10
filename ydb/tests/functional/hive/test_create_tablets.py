@@ -98,8 +98,8 @@ class TestHive(object):
 
     def test_when_create_tablets_then_can_lookup_them(self):
         num_of_tablets_to_create = 2
-        path = '/Root/mydb'
-        table_path = '/Root/mydb/mytable'
+        path = '/Root/lookup_test'
+        table_path = f'{path}/mytable'
         # Arrange
         self.scheme_client.make_directory(path)
         create_kv_tablets_and_wait_for_start(self.client, self.kv_client, self.swagger_client, num_of_tablets_to_create, table_path)

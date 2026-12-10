@@ -3,7 +3,6 @@
 
 #include <cassert>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -42,6 +41,8 @@ void ViewRegistry::AddView(
     std::unique_ptr<opentelemetry::sdk::metrics::MeterSelector> meter_selector,
     std::unique_ptr<opentelemetry::sdk::metrics::View> view)
 {
+  // TBD - thread-safe ?
+
   // Validate parameters
   if (!instrument_selector || !meter_selector || !view)
   {
@@ -96,14 +97,9 @@ void ViewRegistry::AddView(
     }
   }
 
-  auto registered_view = std::make_shared<RegisteredView>(
-      std::move(instrument_selector), std::move(meter_selector), std::move(view));
-  const std::lock_guard<std::mutex> guard(views_lock_);
-  if (registered_views_.use_count() > 1)
-  {
-    registered_views_ = std::make_shared<RegisteredViews>(*registered_views_);
-  }
-  registered_views_->push_back(std::move(registered_view));
+  auto registered_view = std::unique_ptr<RegisteredView>(new RegisteredView{
+      std::move(instrument_selector), std::move(meter_selector), std::move(view)});
+  registered_views_.push_back(std::move(registered_view));
 }
 
 bool ViewRegistry::FindViews(
@@ -111,23 +107,8 @@ bool ViewRegistry::FindViews(
     const opentelemetry::sdk::instrumentationscope::InstrumentationScope &instrumentation_scope,
     nostd::function_ref<bool(const View &)> callback) const
 {
-  return FindViewsOrFallback(instrument_descriptor, instrumentation_scope, callback, nullptr);
-}
-
-bool ViewRegistry::FindViewsOrFallback(
-    const opentelemetry::sdk::metrics::InstrumentDescriptor &instrument_descriptor,
-    const opentelemetry::sdk::instrumentationscope::InstrumentationScope &instrumentation_scope,
-    nostd::function_ref<bool(const View &)> callback,
-    const View *fallback_view) const
-{
-  std::shared_ptr<const RegisteredViews> views;
-  {
-    const std::lock_guard<std::mutex> guard(views_lock_);
-    views = registered_views_;
-  }
-
   bool found = false;
-  for (auto const &registered_view : *views)
+  for (auto const &registered_view : registered_views_)
   {
     if (MatchMeter(registered_view->meter_selector_.get(), instrumentation_scope) &&
         MatchInstrument(registered_view->instrument_selector_.get(), instrument_descriptor))
@@ -143,7 +124,7 @@ bool ViewRegistry::FindViewsOrFallback(
   if (!found)
   {
     static const View view("");
-    if (!callback(fallback_view ? *fallback_view : view))
+    if (!callback(view))
     {
       return false;
     }

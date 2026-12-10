@@ -8,7 +8,6 @@
 // emitter and the test that asserts on the same name.
 
 #include <string_view>
-#include <vector>
 
 namespace NYdb::inline Dev::NObservability {
 
@@ -132,17 +131,61 @@ inline constexpr std::string_view kSessionLeafMax             = "max";
 inline constexpr std::string_view kSessionTagPoolNameSuffix   = "pool.name";
 inline constexpr std::string_view kSessionTagStateSuffix      = "state";
 
-inline constexpr std::string_view kTopicWriterMessageAckDuration = "ydb.topic.writer.message.ack.duration";
-inline constexpr std::string_view kTopicWriterSendingOldestAge = "ydb.topic.writer.sending.oldest_age";
-inline constexpr std::string_view kTopicWriterBufferUsedBytes = "ydb.topic.writer.buffer.used.bytes";
-inline constexpr std::string_view kTopicWriterBufferLimitBytes = "ydb.topic.writer.buffer.limit.bytes";
-inline constexpr std::string_view kTopicWriterBufferWaitDuration = "ydb.topic.writer.buffer.wait.duration";
+// Topic reader instruments.
+inline constexpr std::string_view kTopicReaderReceivedMessages      = "ydb.topic.reader.received.messages";
+inline constexpr std::string_view kTopicReaderDeliveredMessages     = "ydb.topic.reader.delivered.messages";
+inline constexpr std::string_view kTopicReaderCommitQueued          = "ydb.topic.reader.commit.queued";
+inline constexpr std::string_view kTopicReaderCommitAcknowledged    = "ydb.topic.reader.commit.acknowledged";
+inline constexpr std::string_view kTopicReaderPartitionSessionCount = "ydb.topic.reader.partition_session.count";
+inline constexpr std::string_view kTopicReaderCommitOffsetLagMax    = "ydb.topic.reader.commit_offset.lag.max";
+
+inline constexpr std::string_view kTopicReaderReceivedBytes = "ydb.topic.reader.received.bytes";
+inline constexpr std::string_view kTopicReaderSessionErrors = "ydb.topic.reader.session.errors";
+
+// Topic writer instruments.
 inline constexpr std::string_view kTopicWriterSendingMessages = "ydb.topic.writer.sending.messages";
-inline constexpr std::string_view kTopicWriterSendingBytes = "ydb.topic.writer.sending.bytes";
+inline constexpr std::string_view kTopicWriterSendingBytes    = "ydb.topic.writer.sending.bytes";
 inline constexpr std::string_view kTopicWriterWrittenMessages = "ydb.topic.writer.written.messages";
-inline constexpr std::string_view kTopicWriterSessionErrors = "ydb.topic.writer.session.errors";
+inline constexpr std::string_view kTopicWriterSessionErrors   = "ydb.topic.writer.session.errors";
+inline constexpr std::string_view kTopicWriterBufferUsedBytes    = "ydb.topic.writer.buffer.used.bytes";
+inline constexpr std::string_view kTopicWriterBufferLimitBytes   = "ydb.topic.writer.buffer.limit.bytes";
+inline constexpr std::string_view kTopicWriterBufferWaitDuration = "ydb.topic.writer.buffer.wait.duration";
 
 } // namespace MetricName
+
+// ---------------------------------------------------------------------------
+// Metrics: instrument descriptions.
+// ---------------------------------------------------------------------------
+namespace MetricDescription {
+
+inline constexpr std::string_view kTopicReaderReceivedMessages =
+    "The number of messages accepted by the SDK for an active partition session.";
+inline constexpr std::string_view kTopicReaderDeliveredMessages =
+    "The number of messages delivered by the SDK to application code.";
+inline constexpr std::string_view kTopicReaderCommitQueued =
+    "The number of messages in commit ranges accepted by the SDK.";
+inline constexpr std::string_view kTopicReaderCommitAcknowledged =
+    "The number of messages in commit ranges completed by successful acknowledgements.";
+inline constexpr std::string_view kTopicReaderCommitOffsetLagMax =
+    "Maximum current offset distance between a Topic commit request end and its acknowledged committed offset across active partition sessions.";
+inline constexpr std::string_view kTopicReaderPartitionSessionCount =
+    "Current number of partition sessions assigned to the reader, including sessions awaiting start confirmation or graceful release; terminal readers contribute zero.";
+
+inline constexpr std::string_view kTopicReaderReceivedBytes =
+    "The number of bytes reported by received Topic read responses.";
+inline constexpr std::string_view kTopicReaderSessionErrors =
+    "The number of Topic reader stream errors that lead to recovery or termination.";
+
+inline constexpr std::string_view kTopicWriterSendingMessages = "Messages accepted by the Topic writer";
+inline constexpr std::string_view kTopicWriterSendingBytes = "Uncompressed body bytes accepted by the Topic writer";
+inline constexpr std::string_view kTopicWriterWrittenMessages = "Messages acknowledged by the Topic writer";
+inline constexpr std::string_view kTopicWriterSessionErrors = "Topic writer session errors by recovery decision";
+inline constexpr std::string_view kTopicWriterBufferUsedBytes = "Buffer budget bytes in use by the Topic writer";
+inline constexpr std::string_view kTopicWriterBufferLimitBytes = "Buffer budget limit of the Topic writer";
+inline constexpr std::string_view kTopicWriterBufferWaitDuration =
+    "Time an admitted Topic writer message waited for buffer space";
+
+} // namespace MetricDescription
 
 // ---------------------------------------------------------------------------
 // Metrics: instrument units (UCUM / Semconv recommended forms).
@@ -154,21 +197,13 @@ inline constexpr std::string_view kOperation = "{operation}";
 inline constexpr std::string_view kRequest   = "{request}";
 inline constexpr std::string_view kTimeout   = "{timeout}";
 inline constexpr std::string_view kSession   = "{session}";
+inline constexpr std::string_view kMessage   = "{message}";
+inline constexpr std::string_view kOffset    = "{offset}";
 
-inline constexpr std::string_view kMessage = "{message}";
 inline constexpr std::string_view kBytes = "By";
 inline constexpr std::string_view kError = "{error}";
 
 } // namespace MetricUnit
-
-// Shared seconds boundaries for Topic Writer wait and per-message durations.
-// Export lanes can register histograms during static teardown.
-inline std::vector<double> GetTopicWriterDurationBuckets() {
-    return {
-        0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05,
-        0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60,
-    };
-}
 
 // ---------------------------------------------------------------------------
 // Metrics: shared label keys (same Semconv strings as SpanAttr / AttrKey).
@@ -182,10 +217,14 @@ using AttrKey::kDbResponseStatusCode;
 using AttrKey::kServerAddress;
 using AttrKey::kServerPort;
 
-using SpanAttr::kErrorType;
-
-inline constexpr std::string_view kTopic = "topic";
+// Topic metric labels.
+inline constexpr std::string_view kEndpoint   = "endpoint";
+inline constexpr std::string_view kDatabase   = "database";
+inline constexpr std::string_view kTopic      = "topic";
+inline constexpr std::string_view kConsumer   = "consumer";
+inline constexpr std::string_view kReaderName = "reader.name";
 inline constexpr std::string_view kWriterName = "writer.name";
+
 inline constexpr std::string_view kRetryDecision = "retry_decision";
 inline constexpr std::string_view kStatusCode = "status_code";
 
@@ -202,11 +241,6 @@ inline constexpr std::string_view kDbSystemYdb = "ydb";
 // Possible values for the `<prefix>.state` label on `<prefix>.count`.
 inline constexpr std::string_view kSessionStateIdle = "idle";
 inline constexpr std::string_view kSessionStateUsed = "used";
-
-inline constexpr std::string_view kSessionErrorRetryDecisionRetry = "retry";
-inline constexpr std::string_view kSessionErrorRetryDecisionStop = "stop";
-inline constexpr std::string_view kUnknownStatus = "unknown";
-inline constexpr std::string_view kException = "exception";
 
 } // namespace MetricValue
 

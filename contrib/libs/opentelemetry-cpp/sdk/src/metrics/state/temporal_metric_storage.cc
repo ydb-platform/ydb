@@ -38,13 +38,6 @@ TemporalMetricStorage::TemporalMetricStorage(InstrumentDescriptor instrument_des
       instrument_creation_ts_(std::chrono::system_clock::now())
 {}
 
-bool TemporalMetricStorage::IsObservableLastValue() const noexcept
-{
-  return instrument_descriptor_.type_ == InstrumentType::kObservableGauge &&
-         (aggregation_type_ == AggregationType::kDefault ||
-          aggregation_type_ == AggregationType::kLastValue);
-}
-
 bool TemporalMetricStorage::buildMetrics(CollectorHandle *collector,
                                          nostd::span<std::shared_ptr<CollectorHandle>> collectors,
                                          opentelemetry::common::SystemTimestamp sdk_start_ts,
@@ -64,37 +57,31 @@ bool TemporalMetricStorage::buildMetrics(CollectorHandle *collector,
       (aggregation_temporarily == AggregationTemporality::kDelta) ? instrument_creation_ts_
                                                                   : sdk_start_ts;
 
-  // Every observable LastValue collection already contains this reader's
-  // fresh callback round. ForEachMeter serializes observation and collection
-  // across readers, so there is no history to share or merge for this gauge.
-  const bool observable_last_value = IsObservableLastValue();
-  const bool delta = aggregation_temporarily == AggregationTemporality::kDelta;
-  if (observable_last_value || (collectors.size() == 1 && delta))
+  // Fast path for single collector with delta temporality.
+  // This path doesn't need to aggregated-with/contribute-to the unreported_metric_, as there is
+  // no other reader configured to collect those data.
+  // For synchronous gauge this provides window-scoped last-value semantics: only values recorded
+  // since the previous collection are emitted; stale values are not re-exported.
+  if (collectors.size() == 1 && aggregation_temporarily == AggregationTemporality::kDelta)
   {
-    if (observable_last_value && delta)
+    if (!has_last_delta_collection_ts_)
     {
-      auto result = last_reported_metrics_.try_emplace(
-          collector, LastReportedMetrics{nullptr, instrument_creation_ts_});
-      last_collection_ts = std::exchange(result.first->second.collection_ts, collection_ts);
+      last_delta_collection_ts_     = instrument_creation_ts_;
+      has_last_delta_collection_ts_ = true;
     }
-    else if (delta)
-    {
-      if (!has_last_delta_collection_ts_)
-      {
-        last_delta_collection_ts_     = instrument_creation_ts_;
-        has_last_delta_collection_ts_ = true;
-      }
-      last_collection_ts = std::exchange(last_delta_collection_ts_, collection_ts);
-    }
+    // If no metrics, early return
     if (delta_metrics->Size() == 0)
     {
+      last_delta_collection_ts_ = collection_ts;
       return true;
     }
+    // Create MetricData directly
     MetricData metric_data;
     metric_data.instrument_descriptor   = instrument_descriptor_;
-    metric_data.aggregation_temporality = aggregation_temporarily;
-    metric_data.start_ts                = last_collection_ts;
+    metric_data.aggregation_temporality = AggregationTemporality::kDelta;
+    metric_data.start_ts                = last_delta_collection_ts_;
     metric_data.end_ts                  = collection_ts;
+    last_delta_collection_ts_           = collection_ts;
 
     // Direct conversion of delta metrics to point data
     delta_metrics->GetAllEntries(

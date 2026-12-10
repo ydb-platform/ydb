@@ -123,7 +123,12 @@ void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, u
     for (const auto wid : replication.FindTarget(targetId)->GetWorkers()) {
         db.Table<Schema::Workers>().Key(rid, targetId, wid).Delete();
     }
-    IndexBuilds.erase({rid, targetId});
+    if (const auto build = IndexBuilds.find({rid, targetId}); build != IndexBuilds.end()) {
+        for (const auto& assigned : build->second.GetAssignments()) {
+            WriteTxIdToCommitBackoff.erase(assigned.GetWriteTxId());
+        }
+        IndexBuilds.erase(build);
+    }
     for (auto it = IndexBuildProgress.begin(); it != IndexBuildProgress.end();) {
         if (it->first.ReplicationId() == rid && it->first.TargetId() == targetId) {
             db.Table<Schema::IndexBuildWorkers>().Key(rid, targetId, it->first.WorkerId()).Delete();

@@ -1786,6 +1786,9 @@ void TPDisk::ChunkForget(TChunkForget &evChunkForget) {
             return;
         }
     }
+
+    evChunkForget.DeduplicateChunks();
+
     THolder<NPDisk::TEvChunkForgetResult> result;
 
     bool isOk = true;

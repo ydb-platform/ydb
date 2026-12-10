@@ -335,15 +335,6 @@ public:
         return Cancelled.load(std::memory_order_acquire);
     }
 
-    bool TrySubmit(const std::function<void()>& operation) override {
-        const std::lock_guard lock(Mutex);
-        if (Cancelled.load(std::memory_order_relaxed)) {
-            return false;
-        }
-        operation();
-        return true;
-    }
-
     bool Cancel() override {
         TStackVec<TCallback, 1> callbacks;
         TStackVec<TContextPtr, 2> children;

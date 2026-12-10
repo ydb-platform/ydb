@@ -33,6 +33,9 @@ namespace NMonitoring {
                 if (metricType == NMonitoring::EMetricType::GAUGE) {
                     EncoderImpl_->OnDouble(ZERO_TIME, static_cast<double>(counter->Val()));
                 } else {
+                    if (const auto start = counter->StartTimeSeconds()) {
+                        EncoderImpl_->OnStartTimeSeconds(*start);
+                    }
                     EncoderImpl_->OnUint64(ZERO_TIME, counter->Val());
                 }
 

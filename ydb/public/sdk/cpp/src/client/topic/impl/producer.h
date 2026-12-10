@@ -27,15 +27,13 @@ class TProducer : public IProducer,
                   public TContinuationTokenIssuer,
                   public std::enable_shared_from_this<TProducer> {
     friend struct TProducerMessageInfoTestHelper;
-    friend struct TProducerMetricsTestHelper;
     friend struct TProducerRetryPolicyTestHelper;
-    friend struct TProducerBufferMetricsTestHelper;
 
 private:
     static constexpr size_t MAX_EPOCH = 1'000'000'000;
     static constexpr TDuration DEFAULT_START_BLOCK_TIMEOUT = TDuration::MilliSeconds(1);
 
-    using WriteSessionPtr = std::shared_ptr<TWriteSession>;
+    using WriteSessionPtr = std::shared_ptr<IWriteSession>;
 
     struct TWatermarkObservation {
         std::uint64_t SeqNo;
@@ -77,7 +75,6 @@ private:
         bool HasKey = false;
         std::uint32_t Partition = UNKNOWN_PARTITION_ID;
         bool Sent = false;
-        TWriterMessageMetricsPtr WriterMessageMetrics;
         std::vector<NThreading::TPromise<TFlushResult>> FlushPromises;
 
         void AssignPartition(const std::string& key, const std::string& choosePartitionKey, std::uint32_t partition);
@@ -180,6 +177,7 @@ private:
         
         void DoWork();
 
+        void AddMessage(const std::string& key, const std::string& choosePartitionKey, TWriteMessage&& message, std::uint32_t partition);
         void AddMessage(TMessageInfo&& message);
         void ScheduleResendMessages(std::uint32_t partition, std::uint64_t afterSeqNo,
             const std::vector<TWatermarkObservation>& observations);
@@ -248,22 +246,16 @@ private:
             TWriterMetrics::TClock::time_point receivedAt);
         void LaunchGetMaxSeqNoFutures(std::unique_lock<std::mutex>& lock);
         void HandleDescribeResult();
-        void RecordDescribeError(EStatus error, bool exhausted);
-        void ObserveUnprocessedDescribeResult();
-        void PublishPendingDescribeError(TWriterMetrics::ERetryDecision decision);
 
     public:
         TSplittedPartitionWorker(TProducer* producer, std::uint32_t partitionId);
-        void RecordInactivePartition(EStatus error);
         void DoWork();
-        ~TSplittedPartitionWorker();
         bool IsDone() const;
         bool IsInit() const;
         std::string GetStateName() const;
             
     private:
         TProducer* Producer;
-        const std::shared_ptr<TWriterMetrics> WriterMetrics;
         NThreading::TFuture<TDescribeTopicResult> DescribeTopicFuture;
         EState State = EState::Init;
         std::uint32_t PartitionId;
@@ -277,7 +269,6 @@ private:
         mutable std::mutex Lock;
         std::uint64_t NotReadyFutures = 0;
         size_t Retries = 0;
-        std::optional<EStatus> PendingDescribeError;
         TInstant DoneAt = TInstant::Max();
     };
 
@@ -308,8 +299,7 @@ private:
         bool RunEventLoop(WrappedWriteSessionPtr wrappedSession, std::uint32_t partition);
 
     private:
-        void HandleSessionClosedEvent(TSessionClosedEvent&& event, std::uint32_t partition,
-            bool deferredPublicationRejected = false);
+        void HandleSessionClosedEvent(TSessionClosedEvent&& event, std::uint32_t partition);
         void HandleReadyToAcceptEvent(std::uint32_t partition, TWriteSessionEvent::TReadyToAcceptEvent&& event);
         bool TransferEventsToOutputQueue();
         bool AddSessionClosedIfNeeded();
@@ -413,7 +403,7 @@ private:
 
     TDuration GetCloseTimeout();
 
-    void HandleAutoPartitioning(std::uint32_t partition, EStatus error);
+    void HandleAutoPartitioning(std::uint32_t partition);
 
     bool RunSplittedPartitionWorkers();
 
@@ -436,13 +426,12 @@ private:
     void HandleClientMessage(TMessageInfo&& message);
     void HandleClientFlush(NThreading::TPromise<TFlushResult> promise);
 
-    TWriteResult WriteInternal(TWriteMessage& message, bool checkMemory, TWriterMetrics::TWaitStart bufferWaitStart = {});
+    TWriteResult WriteInternal(TWriteMessage& message, bool checkMemory);
     TWriteResult WriteToExplicitPartition(
         TWriteMessage& message,
         std::uint32_t partition,
         std::uint64_t memoryUsage,
-        bool checkMemory,
-        TWriterMetrics::TWaitStart bufferWaitStart);
+        bool checkMemory);
 
     bool IsFederation(const std::string& endpoint);
 
@@ -450,7 +439,8 @@ public:
     TProducer(const TProducerSettings& settings,
             std::shared_ptr<TTopicClient::TImpl> client,
             std::shared_ptr<TGRpcConnectionsImpl> connections,
-            TDbDriverStatePtr dbDriverState);
+            TDbDriverStatePtr dbDriverState,
+            std::shared_ptr<TWriterMetrics> writerMetrics);
     
     void Write(TContinuationToken&& continuationToken, TWriteMessage&& message);
 
@@ -489,16 +479,16 @@ private:
     std::shared_ptr<TGRpcConnectionsImpl> Connections;
     std::shared_ptr<TTopicClient::TImpl> Client;
     TDbDriverStatePtr DbDriverState;
+    const std::shared_ptr<TWriterMetrics> WriterMetrics;
 
     TMetrics Metrics;
-    const std::shared_ptr<TWriterMetrics> WriterMetrics;
 
     std::unordered_map<std::uint32_t, TPartitionInfo> Partitions;
     std::map<std::string, std::uint32_t> PartitionsIndex;
 
     TProducerSettings Settings;
     std::atomic<ESeqNoStrategy> SeqNoStrategy = ESeqNoStrategy::NotInitialized;
-    TWriterBufferMetrics BufferMetrics;
+    std::atomic<std::uint64_t> ReservedMemory = 0;
     TLockFreeQueue<TClientRequest> ClientRequests;
     THolder<IThreadFactory::IThread> MainWorkerThread;
     NYT::NThreading::TEventCount MainWorkerEvent;

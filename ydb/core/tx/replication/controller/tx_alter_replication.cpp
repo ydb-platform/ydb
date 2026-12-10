@@ -8,6 +8,11 @@ namespace NKikimr::NReplication::NController {
 
 namespace {
 
+bool KeepsRemovingOnAlter(const TReplication::ITarget& target, TReplication::EState desiredState) {
+    return target.GetDstState() == TReplication::EDstState::Removing
+        && desiredState != TReplication::EState::Done;
+}
+
 bool HasRelevantTransferConfigChanges(
         const NKikimrReplication::TReplicationConfig& current,
         const NKikimrReplication::TReplicationConfig& next)
@@ -140,7 +145,6 @@ class TController::TTxAlterReplication: public TTxBase {
             db.Table<Schema::SchemaBarrierWorkers>()
                 .Key(workerId.ReplicationId(), workerId.TargetId(), workerId.WorkerId()).Delete();
         }
-        Self->StopSchemaChangeTargetFlush(key);
 
         if (Self->SchemaChangeDstAlterers.contains(key)) {
             AlterersToStop.push_back(key);
@@ -366,6 +370,10 @@ public:
                 continue;
             }
 
+            if (KeepsRemovingOnAlter(*target, desiredState)) {
+                continue;
+            }
+
             if (target->GetDstState() == TReplication::EDstState::WaitingImport
                     && desiredState == TReplication::EState::Paused) {
                 continue;
@@ -486,7 +494,7 @@ public:
 
         for (ui64 tid = 0; tid < Replication->GetNextTargetId(); ++tid) {
             auto* target = Replication->FindTarget(tid);
-            if (!target) {
+            if (!target || KeepsRemovingOnAlter(*target, Replication->GetDesiredState())) {
                 continue;
             }
             target->Shutdown(ctx);

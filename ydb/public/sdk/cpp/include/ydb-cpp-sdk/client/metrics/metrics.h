@@ -6,7 +6,6 @@
 #include <memory>
 #include <optional>
 #include <string>
-#include <utility>
 #include <vector>
 
 namespace NYdb::inline Dev::NMetrics {
@@ -25,14 +24,10 @@ public:
     }
 };
 
-// Optional capability for counters that can apply an arbitrary delta in O(1).
-// Writer metrics submit the whole delta in one Add call. If Add throws, the
-// effect of the call is unknown and the SDK does not replay it. For ICounter
-// implementations without this capability, Writer metrics use individual Inc
-// calls for positive updates and retain increments that have yet to be called.
-class IBulkCounter : public ICounter {
+// A counter whose Add() costs the same for any delta: it never falls back to delta calls of Inc().
+// The SDK publishes byte counts only through this interface.
+class IDeltaCounter : public ICounter {
 public:
-    void Inc() override { Add(1); }
     void Add(std::uint64_t delta) override = 0;
 };
 
@@ -55,10 +50,7 @@ public:
     }
 };
 
-// Keeps one scrape-time observation registered while the handle is alive.
-// A provider may invoke callbacks while holding its callback-registry lock.
-// Callbacks must not synchronously register or remove observations on that
-// provider and must not own their registration handles.
+// Keeps an asynchronous gauge callback registered for the lifetime of the handle.
 class IObservableGauge {
 public:
     virtual ~IObservableGauge() = default;
@@ -89,18 +81,18 @@ public:
     ) = 0;
 };
 
-// Optional capability advertised alongside IMetricRegistry. Existing registry
-// implementations keep their ABI and can be used without this extension.
 class IObservableGaugeRegistry {
 public:
     using TObservableGaugeCallback = std::function<std::optional<double>()>;
 
     virtual ~IObservableGaugeRegistry() = default;
 
-    // A callback that returns nullopt skips observation for this collection.
-    // A replacement may register while its predecessor skips observations and
-    // awaits removal. Aggregate simultaneous live observations of the same
-    // name and labels before registering them.
+    // An empty result omits the point. The callback is not called after the handle is destroyed, and it
+    // is destroyed by the thread that destroys the handle. Destroying a handle waits for its callback if it
+    // is running; do not destroy it while holding a lock the callback takes, or from the callback.
+    // Callbacks must not add or remove registrations on the same provider during collection.
+    // Returns null when the registry cannot observe gauges; the SDK does not ask it again. Throws on a
+    // transient failure; the SDK retries it.
     virtual std::shared_ptr<IObservableGauge> ObservableGauge(
         const std::string& name,
         TObservableGaugeCallback callback,
@@ -108,13 +100,5 @@ public:
         const std::string& description = {},
         const std::string& unit = {}) = 0;
 };
-
-std::shared_ptr<IObservableGauge> RegisterObservableGauge(
-    IMetricRegistry& registry,
-    const std::string& name,
-    IObservableGaugeRegistry::TObservableGaugeCallback callback,
-    const TLabels& labels = {},
-    const std::string& description = {},
-    const std::string& unit = {});
 
 } // namespace NYdb::NMetrics

@@ -13,14 +13,11 @@ OPENTELEMETRY_END_NAMESPACE
 
 namespace NYdb::inline Dev::NMetrics {
 
-// ObservableGauge requires the bundled OTel SDK instrument, whose RemoveCallback
-// waits for in-flight callbacks. The bundled LastValue storage exports the
-// observations from the current collection. Compatible external providers
-// determine whether and how to retain points collected before removal.
-// Configure application Views on a stock OTel provider before the SDK starts
-// creating instruments on that provider. If OTel lacks concurrent View updates,
-// create histograms with new bucket boundaries outside instrument-registration
-// callbacks, since adding a View can wait for ongoing registrations.
+// The observable gauge capability requires the bundled SDK instrument for
+// synchronous callback removal. Other instruments use the public OTel API.
+// A gauge series that stops being observed after a non-zero value reports one 0 first,
+// because cumulative OpenTelemetry readers keep the last value of an unobserved series.
+// A callback that throws reports no point for that collection.
 std::shared_ptr<IMetricRegistry> CreateOtelMetricRegistry(
     opentelemetry::nostd::shared_ptr<opentelemetry::metrics::MeterProvider> meterProvider);
 

@@ -314,7 +314,7 @@ void AuditLogConn(const IRequestProxyCtx* ctx, const TString& database,
     if (NAudit::AUDIT_LOG_ENABLED.load()) {
         GetAuditWriter(ctx->GetAuditMode().LogClass)(true, {
             {"status", "SUCCESS"},
-            {"remote_address", NAddressClassifier::ExtractAddress(ctx->GetPeerName())},
+            {"remote_address", NAddressClassifier::ExtractIPAddress(ctx->GetPeerName())},
             {"subject", userSID},
             {"sanitized_token", sanitizedToken},
             {"database", database},
@@ -355,7 +355,7 @@ void AuditLogConnectDbAccessDenied(
 ) {
     if (NAudit::AUDIT_LOG_ENABLED.load()) {
         AuditLog(ctx->GetAuditMode().LogClass, Ydb::StatusIds::UNAUTHORIZED, {
-            {"remote_address", NAddressClassifier::ExtractAddress(ctx->GetPeerName())},
+            {"remote_address", NAddressClassifier::ExtractIPAddress(ctx->GetPeerName())},
             {"subject", userSID},
             {"sanitized_token", sanitizedToken},
             {"database", database},

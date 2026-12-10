@@ -1,6 +1,7 @@
 #include <ydb/core/kqp/host/new_parser/rbo/kqp_rbo_lowering.h>
 #include <ydb/core/kqp/host/new_parser/kqp_new_parser.h>
 #include <ydb/core/kqp/ut/rbo/kqp_rbo_test_helpers.h>
+#include <ydb/core/kqp/opt/rbo/kqp_rbo_utils.h>
 
 #include <yql/essentials/core/type_ann/type_ann_expr.h>
 #include <yql/essentials/core/yql_expr_type_annotation.h>
@@ -15,6 +16,10 @@ struct TFixture : NTests::TIdTestContext {
     std::unique_ptr<NNewYql::TScriptAST> Ast;
     std::unique_ptr<NNewYql::TResolvedNames> Names;
     std::unique_ptr<NNewYql::TAnnotatedAst> Annotations;
+    TVector<NNewYql::TWriteIndexMetadata> WriteIndexes;
+    bool ComplexWriteIndexes = false;
+    bool NeedsWritePrecompute = false;
+    NNewYql::TRboWriteSettings WriteSettings;
 
     TIntrusivePtr<TOpRoot> Run(const TString& sql, bool orderedColumns = false) {
         auto parsed = ParseQueryWithNewParser(sql, {}, false);
@@ -24,6 +29,10 @@ struct TFixture : NTests::TIdTestContext {
         table->Path = "/Root/t";
         table->Columns = {{"id", 1, "Int64", true}, {"value", 2, "String", false}, {"a", 3, "Int32", true}};
         table->KeyColumns = {"id"};
+        table->WriteIndexes = WriteIndexes;
+        table->HasWriteIndexes = !WriteIndexes.empty();
+        table->HasComplexWriteIndexes = ComplexWriteIndexes;
+        table->NeedsWritePrecompute = NeedsWritePrecompute;
         // RBO type recomputation consults the provider catalog independently of
         // the frontend snapshot. Register the same mock schema in both places.
         auto& description = Tables->GetOrAddTable(KqpCtx.Cluster, "/Root", table->Path);
@@ -54,7 +63,7 @@ struct TFixture : NTests::TIdTestContext {
             };
         const auto& statement = Ast->Statements.back().Value;
         const auto* write = std::get_if<NNewYql::TWriteStatement>(&statement);
-        auto root = write ? NNewYql::LowerWriteToRbo(*write, *Ast, *Names, *Annotations, ExprCtx, lookup)
+        auto root = write ? NNewYql::LowerWriteToRbo(*write, *Ast, *Names, *Annotations, ExprCtx, lookup, WriteSettings)
             : NNewYql::LowerToRbo(*std::get<NNewYql::TQueryStatement>(statement).Query,
                 *Ast, *Names, *Annotations, ExprCtx, lookup, orderedColumns);
         NTests::AssertIdInvariants(*root, root->PlanProps);
@@ -134,6 +143,108 @@ Y_UNIT_TEST_SUITE(KqpNewYqlRboLowering) {
         root = f.Run("UPDATE t ON SELECT 42l AS id, 'changed' AS value;");
         effect = static_cast<TOpTableEffect*>(f.Find(*root, EOperator::TableEffect).at(0));
         UNIT_ASSERT(effect->EffectType == EEffectType::UpdateRows);
+    }
+
+    Y_UNIT_TEST(WriteEffectPolicyPreservesIndexAndStreamModes) {
+        struct TCase {
+            TString Sql;
+            bool Indexed;
+            bool Complex;
+            bool Precompute;
+            EEffectType Streaming;
+            EEffectType NonStreaming;
+        };
+        for (const auto& test : TVector<TCase>{
+            {"INSERT INTO t (id, a) VALUES (1, 2)", false, false, false, EEffectType::InsertRows, EEffectType::InsertRows},
+            {"INSERT INTO t (id, a) VALUES (1, 2)", true, false, false, EEffectType::InsertRowsIndex, EEffectType::InsertRowsIndex},
+            {"UPSERT INTO t (id, a) VALUES (1, 2)", false, false, false, EEffectType::UpsertRows, EEffectType::UpsertRows},
+            {"UPSERT INTO t (id, a) VALUES (1, 2)", true, false, false, EEffectType::UpsertRows, EEffectType::UpsertRowsIndex},
+            {"UPSERT INTO t (id, a) VALUES (1, 2)", true, false, true, EEffectType::UpsertRowsIndex, EEffectType::UpsertRowsIndex},
+            {"REPLACE INTO t (id, a) VALUES (1, 2)", true, false, false, EEffectType::UpsertRowsIndex, EEffectType::UpsertRowsIndex},
+            {"UPDATE t SET value = 'changed' WHERE id = 1", true, false, false, EEffectType::UpsertRows, EEffectType::UpsertRows},
+            {"UPDATE t SET value = 'changed' WHERE id = 1", true, true, false, EEffectType::UpdateRowsIndex, EEffectType::UpdateRowsIndex},
+            {"UPDATE t ON SELECT 1l AS id, 'changed' AS value", true, false, false, EEffectType::UpdateRowsIndex, EEffectType::UpdateRowsIndex},
+            {"UPDATE t ON SELECT 1l AS id", true, false, false, EEffectType::UpdateRows, EEffectType::UpdateRows},
+            {"DELETE FROM t WHERE id = 1", false, false, false, EEffectType::DeleteRows, EEffectType::DeleteRows},
+            {"DELETE FROM t WHERE id = 1", true, false, false, EEffectType::DeleteRowsIndex, EEffectType::DeleteRowsIndex},
+            {"DELETE FROM t ON SELECT 1l AS id, 'ignored' AS value", true, false, false, EEffectType::DeleteRowsIndex, EEffectType::DeleteRowsIndex},
+        }) {
+            for (const bool streaming : {false, true}) {
+                TFixture f;
+                if (test.Indexed) { f.WriteIndexes = {{{"value"}, {"a"}, true}}; }
+                f.ComplexWriteIndexes = test.Complex;
+                f.NeedsWritePrecompute = test.Precompute;
+                f.WriteSettings.EnableIndexStreamWrite = streaming;
+                auto root = f.Run(test.Sql + " RETURNING id, value;");
+                auto* effect = static_cast<TOpTableEffect*>(f.Find(*root, EOperator::TableEffect).at(0));
+                UNIT_ASSERT_C(effect->EffectType == (streaming ? test.Streaming : test.NonStreaming), test.Sql);
+                UNIT_ASSERT(root->PlanProps.WithEffects && root->PlanProps.WithReturning);
+                UNIT_ASSERT_VALUES_EQUAL(root->GetQueryColumns(), (TVector<TString>{"id", "value"}));
+                UNIT_ASSERT(effect->Options.ReturningColumns.Items() == root->GetColumns().Items());
+                if (test.Sql.StartsWith("UPDATE t SET")) {
+                    UNIT_ASSERT(effect->Options.Settings);
+                    UNIT_ASSERT_VALUES_EQUAL(effect->Options.Settings->at(0)->Tail().Content(),
+                        streaming ? "update_conditional" : "upsert");
+                    UNIT_ASSERT_VALUES_EQUAL(effect->Options.Settings->at(1)->Head().Content(), "IsUpdate");
+                    UNIT_ASSERT_VALUES_EQUAL(effect->Options.Settings->at(2)->Head().Content(), "IsConditionalUpdate");
+                }
+            }
+        }
+    }
+
+    Y_UNIT_TEST(IndexedUpdateKeepsOldCoveringAndReturningValues) {
+        TFixture f;
+        f.WriteIndexes = {{{"value"}, {"a"}, true}};
+        auto root = f.Run("UPDATE t SET value = 'changed' WHERE id = 1 RETURNING a, value;");
+        auto* effect = static_cast<TOpTableEffect*>(f.Find(*root, EOperator::TableEffect).at(0));
+        auto* values = static_cast<TOpMap*>(effect->GetInput().Get());
+        THashMap<TString, TVector<TString>> fields;
+        for (const auto& [id, name] : effect->Options.Columns.Items()) {
+            const auto body = values->GetMapElements().At(id).GetExpression().GetExpressionBody();
+            UNIT_ASSERT(body->IsCallable("AsStruct"));
+            for (const auto& member : body->Children()) { fields[name].push_back(TString(member->Head().Content())); }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(fields.at("new"), (TVector<TString>{"id", "value"}));
+        UNIT_ASSERT_VALUES_EQUAL(fields.at("old"), (TVector<TString>{"a", "value"}));
+    }
+
+    Y_UNIT_TEST(WriteDefaultsFollowConversionsAndReturningPresentation) {
+        TFixture f;
+        auto root = f.Run("INSERT INTO t (id, a) VALUES (1, 2) RETURNING *;");
+        auto* effect = static_cast<TOpTableEffect*>(f.Find(*root, EOperator::TableEffect).at(0));
+        auto* defaults = static_cast<TOpMap*>(effect->GetInput().Get());
+        UNIT_ASSERT_VALUES_EQUAL(defaults->GetMapElements().Items().size(), 1);
+        const auto& [id, expression] = *defaults->GetMapElements().Items().begin();
+        UNIT_ASSERT_VALUES_EQUAL(root->PlanProps.InfoUnitRegistry.Get(id).GetColumnName(), "value");
+        UNIT_ASSERT(expression.GetExpression().GetExpressionBody()->IsCallable("Nothing"));
+        UNIT_ASSERT(defaults->GetInput()->Kind == EOperator::Map);
+        UNIT_ASSERT_VALUES_EQUAL(root->GetQueryColumns(), (TVector<TString>{"a", "id", "value"}));
+        f.WriteSettings.OrderedColumns = true;
+        root = f.Lower();
+        UNIT_ASSERT_VALUES_EQUAL(root->GetQueryColumns(), (TVector<TString>{"id", "value", "a"}));
+    }
+
+    Y_UNIT_TEST(RootFinalizationRebindsCapturedSubplansAfterWrapping) {
+        TFixture f;
+        auto lowered = f.Run("SELECT l.id, (SELECT MAX(r.id) FROM t AS r WHERE r.id = l.id) FROM t AS l;");
+        UNIT_ASSERT(!lowered->PlanProps.Subplans.Bindings().Empty());
+        auto limit = MakeIntrusive<TOpLimit>(lowered->GetInput(), lowered->Pos,
+            MakeConstant("Uint64", "2", lowered->Pos, &f.ExprCtx), EOpPhase::Undefined);
+        auto root = MakeIntrusive<TOpRoot>(limit, lowered->Pos, lowered->GetColumns(), lowered->GetQueryColumns());
+        FinalizeRoot(*root, std::move(lowered->PlanProps));
+        lowered.Reset();
+        NTests::AssertIdInvariants(*root, root->PlanProps);
+        UNIT_ASSERT_VALUES_EQUAL(limit->Parents.size(), 1);
+        UNIT_ASSERT_EQUAL(limit->Parents.front().first, root.Get());
+        for (const auto& item : IterateSubtreeWithSubplans(root.Get(), root->PlanProps)) {
+            for (const auto& expression : item.Current->GetExpressions()) {
+                UNIT_ASSERT_EQUAL(expression.get().PlanProps, &root->PlanProps);
+                CheckArguments(*expression.get().GetLambda());
+            }
+        }
+        auto annotator = CreateTypeAnnotationTransformer(CreateExtCallableTypeAnnotationTransformer(f.TypeCtx, true), f.TypeCtx);
+        TRBOContext ctx(f.KqpCtx, f.ExprCtx, f.TypeCtx, *annotator, *f.FuncRegistry);
+        UNIT_ASSERT_C(root->ComputeTypes(ctx) == IGraphTransformer::TStatus::Ok, f.ExprCtx.IssueManager.GetIssues().ToString());
     }
 
     Y_UNIT_TEST(SubqueryOrderOnlySelectsRowsForItsOwnLimit) {

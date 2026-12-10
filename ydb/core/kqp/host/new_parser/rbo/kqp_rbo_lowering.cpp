@@ -18,41 +18,128 @@ namespace {
 
 using namespace NYql;
 using TRboExpression = NKqp::TExpression;
-using TBindings = THashMap<TColumnId, TInfoUnitId>;
+using TColumnMappings = THashMap<TColumnId, TInfoUnitId>;
 
 // The operator tree contains RBO IU identities, but no frontend column IDs.
-// Bindings map resolved AST columns to the IUs available at this lowering stage;
+// Column mappings map resolved AST columns to the IUs available at this lowering stage;
 // aliases can share an IU, while separate CTE consumers use different IUs.
 // Hidden ORDER BY inputs remain bound until the query's output scope is sealed.
 struct TOperatorWithColumnMappings {
     TIntrusivePtr<IOperator> Op;
-    TBindings Bindings;
+    TColumnMappings ColumnMappings;
 };
+
+// Check only a stage's exposed SQL scope. Captured dependencies and scalar
+// subplan results need not be ordinary outputs of the surrounding operator.
+void AssertOutputScope(const TColumnMappings& mappings, const TVector<TColumnId>& columns) {
+    Y_DEBUG_ABORT_UNLESS(mappings.size() == columns.size());
+    for (const auto column : columns) { Y_DEBUG_ABORT_UNLESS(mappings.contains(column)); }
+}
 
 // HAVING and windows can materialize SELECT expressions before the final map.
 // Return those definitions with the operator so later stages can reuse them.
 struct TProjectionResult {
     TOperatorWithColumnMappings Operator;
-    THashMap<const TExpression*, TInfoUnitId> Projections;
+    THashMap<const TExpression*, TInfoUnitId> MaterializedProjections;
 };
 
-// One producer can have several CTE consumers. A replicate hub shares the
-// producer while assigning independent IU identities to additional ports.
-struct TSharedQuery {
-    TIntrusivePtr<TReplicate> Hub;
-    TBindings Outputs;
-};
+// Owns producer hubs and consumer remapping, independently of source lowering.
+// Producer identity is always reusable; equivalence is a separate, optional
+// operation whose conservative key is supplied by the lowerer.
+class TProducerSharing {
+public:
+    TProducerSharing(const TResolvedNames& names, TInfoUnitRegistry& registry)
+        : Names(names), Registry(registry)
+    {}
 
-struct TSharedSource {
-    TIntrusivePtr<TReplicate> Hub;
-    TVector<TInfoUnitId> Outputs;
+    bool HasProducer(const TQuery& query) const { return Queries.contains(&query); }
+
+    bool ReuseEquivalentProducer(const TQuery& query, const TString& key) {
+        const auto* canonical = EquivalentQueries.FindPtr(key);
+        if (!canonical) { return false; }
+        const auto& shared = Queries.at(*canonical);
+        const auto& original = Names.QueryOutputs.at(*canonical);
+        const auto& current = Names.QueryOutputs.at(&query);
+        Y_ENSURE(original.size() == current.size());
+        TColumnMappings outputs;
+        for (size_t i = 0; i < current.size(); ++i) { outputs[current[i]] = shared.Outputs.at(original[i]); }
+        Queries.emplace(&query, TSharedQuery{shared.Hub, std::move(outputs)});
+        return true;
+    }
+
+    void RegisterProducer(const TQuery& query, const TOperatorWithColumnMappings& producer,
+        TPositionHandle pos, const std::optional<TString>& key)
+    {
+        TColumnMappings outputs;
+        for (const auto id : Names.QueryOutputs.at(&query)) { outputs[id] = producer.ColumnMappings.at(id); }
+        Queries.emplace(&query, TSharedQuery{TReplicate::Create(producer.Op, pos, Registry), std::move(outputs)});
+        // Full length-delimited key equality, rather than hash equality, decides
+        // whether independently written queries can share this producer.
+        if (key) { EquivalentQueries.emplace(*key, &query); }
+    }
+
+    TOperatorWithColumnMappings AcquireConsumer(const TQuery& query) {
+        const auto& shared = Queries.at(&query);
+        auto port = shared.Hub->AddOutput();
+        auto outputs = shared.Outputs;
+        for (auto& [column, id] : outputs) { Y_UNUSED(column); id = ConsumerValue(*port, id); }
+        return {std::move(port), std::move(outputs)};
+    }
+
+    bool HasAlias(const TQuery& query, const TString& key) const {
+        const auto* aliases = Aliases.FindPtr(&query);
+        return aliases && aliases->contains(key);
+    }
+
+    void RegisterAlias(const TQuery& query, const TString& key, const TVector<TColumnId>& columns,
+        const TOperatorWithColumnMappings& producer, TPositionHandle pos)
+    {
+        TVector<TInfoUnitId> outputs;
+        for (const auto column : columns) { outputs.push_back(producer.ColumnMappings.at(column)); }
+        Aliases[&query].emplace(key, TSharedAlias{TReplicate::Create(producer.Op, pos, Registry), std::move(outputs)});
+    }
+
+    TOperatorWithColumnMappings AcquireAliasConsumer(const TQuery& query, const TString& key,
+        const TVector<TColumnId>& columns)
+    {
+        const auto& shared = Aliases.at(&query).at(key);
+        Y_ENSURE(columns.size() == shared.Outputs.size(), "Shared alias output slots changed");
+        auto port = shared.Hub->AddOutput();
+        TColumnMappings outputs;
+        for (size_t i = 0; i < columns.size(); ++i) { outputs[columns[i]] = ConsumerValue(*port, shared.Outputs[i]); }
+        return {std::move(port), std::move(outputs)};
+    }
+
+private:
+    static TInfoUnitId ConsumerValue(TOpReplicate& port, TInfoUnitId producer) {
+        const auto output = port.IsPrimary() ? producer : port.GetRebindings().At(producer);
+        Y_DEBUG_ABORT_UNLESS(port.GetOutputIUs().Contains(output));
+        Y_DEBUG_ABORT_UNLESS(port.IsPrimary() || output != producer);
+        return output;
+    }
+
+    struct TSharedQuery {
+        TIntrusivePtr<TReplicate> Hub;
+        TColumnMappings Outputs;
+    };
+    struct TSharedAlias {
+        TIntrusivePtr<TReplicate> Hub;
+        // Ordered producer slots, remapped to each source's frontend column IDs.
+        TVector<TInfoUnitId> Outputs;
+    };
+
+    const TResolvedNames& Names;
+    TInfoUnitRegistry& Registry;
+    THashMap<const TQuery*, TSharedQuery> Queries;
+    THashMap<TString, const TQuery*> EquivalentQueries;
+    THashMap<const TQuery*, THashMap<TString, TSharedAlias>> Aliases;
 };
 
 // Translates a resolved, annotated AST using one registry for the whole plan,
 // including shared producers and expression subplans. Construction stages take
 // const inputs and return new operator/mapping results; they can still allocate
 // IUs, create expressions in Ctx, and update this lowerer's sharing caches.
-// Bindings describe the SQL scope visible to the next stage, which can be
+// Column mappings describe the SQL scope visible to the next stage, which can be
 // narrower than the set of IUs physically available from the operator.
 class TLowerer {
 public:
@@ -63,6 +150,7 @@ public:
     TLowerer(const TScriptAST& script, const TResolvedNames& names, const TAnnotatedAst& annotations,
         TExprContext& ctx, const TRboTableLookup& tables, TCompileTrace* trace)
         : Script(script), Names(names), Annotations(annotations), Ctx(ctx), Tables(tables), Trace(trace)
+        , Sharing(names, Props.InfoUnitRegistry)
     {
         TCompileTraceScope indexTrace(Trace, TCompileTraceLevels::Detail, "Index native lowering inputs");
         for (TColumnId id = 0; id < names.Columns.size(); ++id) {
@@ -88,7 +176,7 @@ public:
     // Finish transfers plan properties to the root. Nested Query calls never
     // create roots, so all producers and consumers use the same IU registry.
     TIntrusivePtr<TOpRoot> Run(const TQuery& query, bool orderedColumns) {
-        auto relation = Query(query, {}, true);
+        auto plan = Query(query, {}, true);
         auto outputIds = Names.QueryOutputs.at(&query);
         const auto* select = std::get_if<TSelect>(&query.Body);
         if (!select) {
@@ -110,7 +198,7 @@ public:
             });
         }
         TOrderedIUs<TString> columns;
-        for (const auto id : outputIds) { columns.Append(relation.Bindings.at(id), Names.Columns[id].Name); }
+        for (const auto id : outputIds) { columns.Append(plan.ColumnMappings.at(id), Names.Columns[id].Name); }
         TVector<TString> columnHints;
         // SQL v1 omits presentation hints for star projections. The actual
         // output schema remains in Columns, independently of these hints.
@@ -122,7 +210,7 @@ public:
                 columnHints.push_back(name);
             }
         }
-        auto root = MakeIntrusive<TOpRoot>(std::move(relation.Op), Pos(query.Range), std::move(columns), std::move(columnHints));
+        auto root = MakeIntrusive<TOpRoot>(std::move(plan.Op), Pos(query.Range), std::move(columns), std::move(columnHints));
         // Expressions hold a pointer to their plan properties. Moving ownership
         // into the returned root requires rebinding every expression before the
         // short-lived lowerer and its original Props member are destroyed.
@@ -146,7 +234,42 @@ public:
         if (table.StorageType != NYql::EStorageType::RowStorage) {
             Unsupported(write.Target->Range, "native column-table writes");
         }
-        TOperatorWithColumnMappings relation;
+        const bool searched = !write.Input && write.Rows.empty();
+        const auto input = LowerWriteInput(write, searched);
+        auto values = BuildWriteValues(write, metadata, searched, input);
+        auto effect = SelectWriteEffect(write, metadata, searched, settings);
+        auto returning = BuildReturningColumns(write, settings);
+        effect.Options.Columns = std::move(values.Columns);
+        effect.Options.ReturningColumns = returning.Columns;
+        auto op = MakeIntrusive<TOpTableEffect>(values.Op, pos, table.Table, effect.Kind, std::move(effect.Options));
+        auto root = MakeIntrusive<TOpRoot>(op, pos, std::move(returning.Columns), returning.Names);
+        Props.WithEffects = true;
+        Props.WithReturning = !returning.Names.empty();
+        return Finish(std::move(root));
+    }
+
+private:
+    struct TWriteValues {
+        TIntrusivePtr<IOperator> Op;
+        // Destination fields after conversion/defaults, including new/old row
+        // structs when a searched indexed UPDATE needs both versions.
+        TOrderedIUs<TString> Columns;
+    };
+
+    struct TWriteEffect {
+        EEffectType Kind;
+        TEffectOptions Options;
+    };
+
+    struct TReturningColumns {
+        TOrderedIUs<TString> Columns;
+        TVector<TString> Names;
+    };
+
+    // Establish the SQL input scope before destination coercions.
+    TOperatorWithColumnMappings LowerWriteInput(const TWriteStatement& write, bool searched) {
+        const auto pos = Pos(write.Target->Range);
+        TOperatorWithColumnMappings plan;
         if (const auto* rows = Annotations.WriteRows.FindPtr(&write)) {
             TUnorderedIUs ius;
             for (const auto id : SourceColumns.at(write.Target.get())) {
@@ -154,15 +277,12 @@ public:
                 if (!(*rows)->GetTypeAnn()->Cast<TListExprType>()->GetItemType()->Cast<TStructExprType>()->FindItemType(name)) { continue; }
                 const auto iu = Props.InfoUnitRegistry.Add(TInfoUnit("", name));
                 ius.Add(iu);
-                relation.Bindings[id] = iu;
+                plan.ColumnMappings[id] = iu;
             }
-            relation.Op = MakeIntrusive<TOpEmptySource>(pos, *rows, std::move(ius));
+            plan.Op = MakeIntrusive<TOpEmptySource>(pos, *rows, std::move(ius));
         } else {
-            relation = write.Input ? Query(*write.Input) : Source(*write.Target);
+            plan = write.Input ? Query(*write.Input) : Source(*write.Target);
         }
-        const bool searched = !write.Input && write.Rows.empty();
-        const bool oldAndNewRows = searched && write.Kind == EWriteKind::Update
-            && metadata.HasWriteIndexes && !metadata.HasComplexWriteIndexes;
         if (!searched) {
             // SQL's write source projects into its own binding scope before
             // destination coercions. Let RBO remove these copies after typing,
@@ -170,10 +290,10 @@ public:
             TMapIUs copies;
             THashMap<TInfoUnitId, TInfoUnitId> projected;
             TVector<TColumnId> columns;
-            for (const auto& [column, id] : relation.Bindings) { Y_UNUSED(id); columns.push_back(column); }
+            for (const auto& [column, id] : plan.ColumnMappings) { Y_UNUSED(id); columns.push_back(column); }
             std::sort(columns.begin(), columns.end(), [&](auto a, auto b) { return Names.Columns[a].Name < Names.Columns[b].Name; });
             for (const auto column : columns) {
-                auto& input = relation.Bindings.at(column);
+                auto& input = plan.ColumnMappings.at(column);
                 auto [it, inserted] = projected.emplace(input, TInfoUnitId{});
                 if (inserted) {
                     it->second = Props.InfoUnitRegistry.AddCopy(input);
@@ -181,26 +301,37 @@ public:
                 }
                 input = it->second;
             }
-            relation.Op = MakeIntrusive<TOpMap>(relation.Op, pos, std::move(copies));
+            plan.Op = MakeIntrusive<TOpMap>(plan.Op, pos, std::move(copies));
         }
         if (searched) {
             // Provider-generated reads for conditional writes have no SQL alias.
-            CastOperator<TOpRead>(relation.Op)->Alias.clear();
+            CastOperator<TOpRead>(plan.Op)->Alias.clear();
             // Conditional writes retain their typed NULL-to-false predicate,
             // including the unconditional true filter when WHERE is absent.
-            auto predicate = write.Where ? Expression(*write.Where, relation.Bindings)
+            auto predicate = write.Where ? Expression(*write.Where, plan.ColumnMappings)
                 : MakeConstant("Bool", "true", pos, &Ctx);
-            relation.Op = MakeIntrusive<TOpFilter>(relation.Op, pos, predicate);
+            plan.Op = MakeIntrusive<TOpFilter>(plan.Op, pos, predicate);
         }
+        return plan;
+    }
+
+    // Prepare converted/defaulted fields and any old/new row pair in the same
+    // allocation order as the provider rewrite. The input scope stays unchanged.
+    TWriteValues BuildWriteValues(const TWriteStatement& write, const TTableMetadata& metadata,
+        bool searched, const TOperatorWithColumnMappings& plan)
+    {
+        const auto pos = Pos(write.Target->Range);
+        const bool oldAndNewRows = searched && write.Kind == EWriteKind::Update
+            && metadata.HasWriteIndexes && !metadata.HasComplexWriteIndexes;
         TMapIUs values, defaults;
-        TEffectOptions options;
+        TOrderedIUs<TString> columns;
         const auto isKey = [&](const TString& name) {
             return std::find(metadata.KeyColumns.begin(), metadata.KeyColumns.end(), name) != metadata.KeyColumns.end();
         };
         const auto storedValue = [&](const TString& name) {
             for (const auto id : SourceColumns.at(write.Target.get())) {
                 if (Names.Columns[id].Name == name && Names.Columns[id].MetadataColumnId) {
-                    return MakeColumnAccess(relation.Bindings.at(id), pos, &Ctx, &Props);
+                    return MakeColumnAccess(plan.ColumnMappings.at(id), pos, &Ctx, &Props);
                 }
             }
             Y_ENSURE(false, "Missing stored write column " << name);
@@ -208,7 +339,7 @@ public:
         const auto add = [&](const TString& name, TRboExpression expression, bool defaultValue = false) {
             const auto id = Props.InfoUnitRegistry.Add(TInfoUnit("", name));
             (defaultValue ? defaults : values).Add(id, std::move(expression));
-            options.Columns.Append(id, name);
+            columns.Append(id, name);
         };
         auto writes = Annotations.Writes.at(&write);
         std::sort(writes.begin(), writes.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
@@ -224,7 +355,7 @@ public:
                 updated.insert(name);
                 if (!isKey(name)) {
                     assignments.push_back(Ctx.NewList(pos, {Ctx.NewAtom(pos, name),
-                        AnnotatedExpression(expression, write.Target->Range, relation.Bindings).GetExpressionBody()}));
+                        AnnotatedExpression(expression, write.Target->Range, plan.ColumnMappings).GetExpressionBody()}));
                 }
             }
             auto updateStruct = Ctx.NewCallable(pos, "AsStruct", std::move(assignments));
@@ -281,15 +412,30 @@ public:
                 if (write.Kind == EWriteKind::Delete && !isKey(name)) { continue; }
                 const bool defaultValue = !searched && expression.Inputs.empty()
                     && expression.Lambda->Tail().IsCallable("Nothing");
-                add(name, AnnotatedExpression(expression, write.Target->Range, relation.Bindings), defaultValue);
+                add(name, AnnotatedExpression(expression, write.Target->Range, plan.ColumnMappings), defaultValue);
             }
         }
-        auto input = MakeIntrusive<TOpMap>(relation.Op, pos, std::move(values));
+        auto input = MakeIntrusive<TOpMap>(plan.Op, pos, std::move(values));
         // Missing-field defaults are added to the converted write row. Their
         // lambda schemas must include destination coercions before RBO moves
         // constants and removes copy maps, as in the provider's legacy rewrite.
         if (!defaults.Keys().Empty()) { input = MakeIntrusive<TOpMap>(input, pos, std::move(defaults)); }
+        return {std::move(input), std::move(columns)};
+    }
+
+    // Provider policy: INSERT/DELETE select indexed sinks when needed;
+    // UPSERT/REPLACE additionally depend on precompute and stream-write mode.
+    // UPDATE ON checks existence, whereas searched UPDATE already read its row.
+    TWriteEffect SelectWriteEffect(const TWriteStatement& write, const TTableMetadata& metadata,
+        bool searched, const TRboWriteSettings& settings)
+    {
+        const auto pos = Pos(write.Target->Range);
+        TEffectOptions options;
         EEffectType kind;
+        const auto& writes = Annotations.Writes.at(&write);
+        const auto isKey = [&](const TString& name) {
+            return std::find(metadata.KeyColumns.begin(), metadata.KeyColumns.end(), name) != metadata.KeyColumns.end();
+        };
         switch (write.Kind) {
             case EWriteKind::Insert:
                 kind = metadata.HasWriteIndexes ? EEffectType::InsertRowsIndex : EEffectType::InsertRows;
@@ -361,20 +507,18 @@ public:
                 option->SetTypeAnn(Ctx.MakeType<TUnitExprType>());
             }
         }
+        return {kind, std::move(options)};
+    }
+
+    TReturningColumns BuildReturningColumns(const TWriteStatement& write, const TRboWriteSettings& settings) {
+        TOrderedIUs<TString> columns;
         auto returning = Names.ReturningColumns.at(&write);
         if (write.ReturningAll && !settings.OrderedColumns) { std::sort(returning.begin(), returning.end()); }
         for (const auto& name : returning) {
-            options.ReturningColumns.Append(Props.InfoUnitRegistry.Add(TInfoUnit("", name)), name);
+            columns.Append(Props.InfoUnitRegistry.Add(TInfoUnit("", name)), name);
         }
-        auto columns = options.ReturningColumns;
-        auto effect = MakeIntrusive<TOpTableEffect>(input, pos, table.Table, kind, std::move(options));
-        auto root = MakeIntrusive<TOpRoot>(effect, pos, std::move(columns), returning);
-        Props.WithEffects = true;
-        Props.WithReturning = !returning.empty();
-        return Finish(std::move(root));
+        return {std::move(columns), std::move(returning)};
     }
-
-private:
     // Complete a newly constructed root after all operators and subplans exist.
     // Move the registry and other plan properties into the root, then rebind
     // expression pointers so none refer to this short-lived lowerer's Props.
@@ -382,10 +526,7 @@ private:
     // consumes Props and is the terminal step of either Run or RunWrite.
     TIntrusivePtr<TOpRoot> Finish(TIntrusivePtr<TOpRoot> root) {
         TCompileTraceScope finishTrace(Trace, TCompileTraceLevels::Detail, "Finalize native RBO operators");
-        root->PlanProps = std::move(Props);
-        for (const auto& item : IterateSubtreeWithSubplans(root.Get(), root->PlanProps)) { item.Current->BindExpressionPlanProps(&root->PlanProps); }
-        root->RecomputeOutputIUsSubtree();
-        root->ComputeParents();
+        FinalizeRoot(*root, std::move(Props));
         return root;
     }
 
@@ -434,24 +575,24 @@ private:
     // input column IDs; AnnotatedExpression replaces those inputs with IU
     // accesses and imports any live subqueries. The returned expression retains
     // annotation coercions and refers to this lowerer's plan properties.
-    TRboExpression Expression(const TExpression& expression, const TBindings& bindings) {
-        return AnnotatedExpression(Annotations.Expressions.at(&expression), expression.Range, bindings);
+    TRboExpression Expression(const TExpression& expression, const TColumnMappings& columnMappings) {
+        return AnnotatedExpression(Annotations.Expressions.at(&expression), expression.Range, columnMappings);
     }
 
     // Convert an annotated lambda into an RBO row expression without changing
-    // the annotation or caller's bindings. Replace live column arguments by
+    // the annotation or caller's column mappings. Replace live column arguments by
     // Member(row, IU) using node identity, preserving typed scalar rewrites.
     // Live scalar/IN/EXISTS inputs not already bound are recursively lowered and
-    // registered in Props.Subplans; their result bindings remain local here.
+    // registered in Props.Subplans; their result column mappings remain local here.
     // Outer captures use the supplied scope. Unresolved foreign arguments and
     // unsupported subquery shapes request fallback rather than leaving dangling
     // references; arguments owned by nested lambdas remain valid.
-    TRboExpression AnnotatedExpression(const TAnnotatedExpression& annotated, const TSourceRange& range, const TBindings& bindings) {
+    TRboExpression AnnotatedExpression(const TAnnotatedExpression& annotated, const TSourceRange& range, const TColumnMappings& columnMappings) {
         const auto pos = annotated.Lambda->Pos();
         // Only newly imported subplan results belong to this expression. Reuse
-        // the relational scope without copying all of its column bindings.
-        TBindings subqueryBindings;
-        // Subplan bindings are scalar inputs but have their own relational
+        // the relational scope without copying all of its column mappings.
+        TColumnMappings subqueryMappings;
+        // Subplan column mappings are scalar inputs but have their own relational
         // producer. Captures are allocated by Query with local IU identities.
         // Lambda expansion and type rewrites can eliminate an input after its
         // initial binding. Import only subplans still referenced by the body.
@@ -464,36 +605,36 @@ private:
             if (!used.contains(annotated.Lambda->Head().Child(i))) { continue; }
             const auto column = annotated.Inputs[i];
             const auto* subquery = Annotations.Subqueries.FindPtr(column);
-            if (!subquery || bindings.contains(column)) { continue; }
+            if (!subquery || columnMappings.contains(column)) { continue; }
             // Each scalar/IN/EXISTS sublink owns its imported producer in the
             // legacy pipeline. Sharing enclosing derived queries is separate;
             // do not merge independent sublink producers across those scopes.
             // Retain ORDER BY through decorrelation; RBO removes redundant sorts.
-            auto producer = Query(*subquery->Query, bindings, true);
+            auto producer = Query(*subquery->Query, columnMappings, true);
             const auto id = Props.InfoUnitRegistry.AddGenerated("subquery");
             TOrderedIUs<> tuple;
             std::optional<TInfoUnitId> result;
             auto kind = ESubplanType::EXPR;
             if (subquery->Kind == EAstSubquery::Exists) { kind = ESubplanType::EXISTS; }
-            else { result = producer.Bindings.at(Names.QueryOutputs.at(subquery->Query).front()); }
+            else { result = producer.ColumnMappings.at(Names.QueryOutputs.at(subquery->Query).front()); }
             if (subquery->Kind == EAstSubquery::In) {
                 kind = ESubplanType::IN_SUBPLAN;
-                const auto comparison = Expression(*subquery->Comparison, bindings);
+                const auto comparison = Expression(*subquery->Comparison, columnMappings);
                 if (!comparison.IsColumnAccess()) { Unsupported(range, "computed IN subquery input"); }
                 tuple.Append(*comparison.GetRawInputIUs().begin());
             }
             const bool optionalResult = kind == ESubplanType::IN_SUBPLAN
                 && Annotations.Columns[column]->IsOptionalOrNull();
             Props.Subplans.Add(id, producer.Op, kind, std::move(tuple), result, optionalResult);
-            subqueryBindings[column] = id;
+            subqueryMappings[column] = id;
         }
         auto row = Ctx.NewArgument(pos, "row");
         TNodeOnNodeOwnedMap replacements;
         for (size_t i = 0; i < annotated.Inputs.size(); ++i) {
             // Do not allocate row accesses for inputs eliminated by annotation.
             if (!used.contains(annotated.Lambda->Head().Child(i))) { continue; }
-            const auto* id = subqueryBindings.FindPtr(annotated.Inputs[i]);
-            if (!id) { id = bindings.FindPtr(annotated.Inputs[i]); }
+            const auto* id = subqueryMappings.FindPtr(annotated.Inputs[i]);
+            if (!id) { id = columnMappings.FindPtr(annotated.Inputs[i]); }
             if (id) {
                 replacements[annotated.Lambda->Head().Child(i)] = Ctx.NewCallable(pos, "Member",
                     {row, Ctx.NewAtom(pos, *id)});
@@ -524,8 +665,8 @@ private:
     // consumer supplies that behavior, and flatten top-level AND terms so join
     // extraction and filter rules can inspect individual conjuncts. Other scalar
     // structure and the caller's column mappings are preserved.
-    TRboExpression Predicate(const TExpression& expression, const TBindings& bindings) {
-        auto predicate = Expression(expression, bindings);
+    TRboExpression Predicate(const TExpression& expression, const TColumnMappings& columnMappings) {
+        auto predicate = Expression(expression, columnMappings);
         const auto body = predicate.GetExpressionBody();
         // RBO predicates accept Optional<Bool>; physical filters supply the
         // NULL-to-false conversion. Keep comparisons visible to logical rules.
@@ -572,7 +713,7 @@ private:
         return std::nullopt;
     }
 
-    // Lower a LIMIT/OFFSET or window-bound expression without row bindings.
+    // Lower a LIMIT/OFFSET or window-bound expression without row column mappings.
     // Expose recognized constants as Uint64 literals for limit/top-sort rules;
     // otherwise retain the annotated runtime expression and its NULL/default
     // handling. Normalize the Uint64 conversion's type argument to the spelling
@@ -600,10 +741,10 @@ private:
     // alias/projection layers until a mapped producer column is reached.
     // No IU is allocated and no mapping is changed. Missing provenance is an
     // invariant violation in the resolved input, rather than a name lookup miss.
-    TInfoUnitId Input(TColumnId id, const TBindings& bindings) const {
-        if (const auto* found = bindings.FindPtr(id)) { return *found; }
+    TInfoUnitId Input(TColumnId id, const TColumnMappings& columnMappings) const {
+        if (const auto* found = columnMappings.FindPtr(id)) { return *found; }
         Y_ENSURE(Names.Columns[id].Input, "Missing resolved input column " << id);
-        return Input(*Names.Columns[id].Input, bindings);
+        return Input(*Names.Columns[id].Input, columnMappings);
     }
 
     // Recover the query that produces a resolved derived-source column.
@@ -617,7 +758,7 @@ private:
     }
 
     // Lower or reuse a derived/named query producer and return one consumer port.
-    // Shared caches the producer hub and its output mapping. When enabled,
+    // Sharing caches the producer hub and its output mapping. When enabled,
     // equivalent deterministic queries can reuse a canonical producer, with
     // their own AST output IDs mapped to the canonical output slots.
     // Named queries retain the alias/projection boundaries expected by SQL v1.
@@ -625,57 +766,34 @@ private:
     // port's IUs; additional consumers must not reuse the primary port's IDs,
     // otherwise self joins would refer to the same values on both sides.
     TOperatorWithColumnMappings Reference(const TQuery& query) {
-        auto it = Shared.find(&query);
-        if (it == Shared.end()) {
+        if (!Sharing.HasProducer(query)) {
             auto key = ShareEquivalentQueries ? QuerySharingKey(query, Names, Annotations) : std::nullopt;
             if (key) { *key = (NamedQueries.contains(&query) ? "named:" : "query:") + *key; }
-            const auto* canonical = key ? EquivalentQueries.FindPtr(*key) : nullptr;
-            if (canonical) {
-                const auto& shared = Shared.at(*canonical);
-                const auto& original = Names.QueryOutputs.at(*canonical);
-                const auto& current = Names.QueryOutputs.at(&query);
-                Y_ENSURE(original.size() == current.size());
-                TBindings outputs;
-                for (size_t i = 0; i < current.size(); ++i) { outputs[current[i]] = shared.Outputs.at(original[i]); }
-                it = Shared.emplace(&query, TSharedQuery{shared.Hub, std::move(outputs)}).first;
-            } else {
-                auto relation = Query(query);
-                if (NamedQueries.contains(&query)) {
-                    // A named SQL query is a table expression: SQL v1 wraps its
-                    // producer in an alias scope and a star projection before
-                    // sharing it. Preserve both row boundaries until RBO removes
-                    // copies; replicate ports retain their column provenance.
-                    auto columns = Names.QueryOutputs.at(&query);
-                    std::stable_sort(columns.begin(), columns.end(), [&](auto a, auto b) {
-                        return Names.Columns[a].Name < Names.Columns[b].Name;
-                    });
-                    for (unsigned scope = 0; scope < 2; ++scope) {
-                        TMapIUs definitions;
-                        for (const auto column : columns) {
-                            auto& input = relation.Bindings.at(column);
-                            const auto output = Props.InfoUnitRegistry.Add(TInfoUnit("", Names.Columns[column].Name));
-                            definitions.Add(output, MakeColumnAccess(input, Pos(query.Range), &Ctx, &Props));
-                            input = output;
-                        }
-                        relation.Op = MakeIntrusive<TOpMap>(relation.Op, Pos(query.Range), std::move(definitions));
+            if (key && Sharing.ReuseEquivalentProducer(query, *key)) { return Sharing.AcquireConsumer(query); }
+            auto plan = Query(query);
+            if (NamedQueries.contains(&query)) {
+                // A named SQL query is a table expression: SQL v1 wraps its
+                // producer in an alias scope and a star projection before
+                // sharing it. Preserve both row boundaries until RBO removes
+                // copies; replicate ports retain their column provenance.
+                auto columns = Names.QueryOutputs.at(&query);
+                std::stable_sort(columns.begin(), columns.end(), [&](auto a, auto b) {
+                    return Names.Columns[a].Name < Names.Columns[b].Name;
+                });
+                for (unsigned scope = 0; scope < 2; ++scope) {
+                    TMapIUs definitions;
+                    for (const auto column : columns) {
+                        auto& input = plan.ColumnMappings.at(column);
+                        const auto output = Props.InfoUnitRegistry.Add(TInfoUnit("", Names.Columns[column].Name));
+                        definitions.Add(output, MakeColumnAccess(input, Pos(query.Range), &Ctx, &Props));
+                        input = output;
                     }
+                    plan.Op = MakeIntrusive<TOpMap>(plan.Op, Pos(query.Range), std::move(definitions));
                 }
-                TBindings outputs;
-                for (const auto id : Names.QueryOutputs.at(&query)) { outputs[id] = relation.Bindings.at(id); }
-                it = Shared.emplace(&query, TSharedQuery{
-                    TReplicate::Create(std::move(relation.Op), Pos(query.Range), Props.InfoUnitRegistry), std::move(outputs)}).first;
-                // THashMap uses the hash only to select candidates. Its full
-                // length-delimited key equality decides whether to share.
-                if (key) { EquivalentQueries.emplace(*key, &query); }
             }
+            Sharing.RegisterProducer(query, plan, Pos(query.Range), key);
         }
-        auto port = it->second.Hub->AddOutput();
-        auto bindings = it->second.Outputs;
-        if (!port->IsPrimary()) {
-            const auto& rebindings = port->GetRebindings();
-            for (auto& [column, id] : bindings) { Y_UNUSED(column); id = *rebindings.Find(id); }
-        }
-        return {std::move(port), std::move(bindings)};
+        return Sharing.AcquireConsumer(query);
     }
 
     // Describe an explicit source alias projection within one producer's cache.
@@ -710,53 +828,47 @@ private:
     // retain residual conditions, and expose only the sides returned by the join.
     // Alias resolution restricts mappings to this source's column IDs; derived
     // sources also receive copy maps to preserve their annotation boundaries.
-    // Repeated named aliases can share that map. shareAlias=false constructs
-    // the producer for such a hub without recursively requesting the same hub.
-    TOperatorWithColumnMappings Source(const TSource& source, bool shareAlias = true) {
+    // Repeated named aliases can share that map. BuildSource constructs the
+    // alias producer without requesting that same shared alias again.
+    TOperatorWithColumnMappings Source(const TSource& source) {
         if (source.Sampling || !source.Hints.empty()) { Unsupported(source.Range, "sampling and table hints"); }
         const auto pos = Pos(source.Range);
         const auto* namedQuery = Names.NamedSources.FindPtr(&source);
-        if (shareAlias && ShareEquivalentQueries && source.Alias && namedQuery
+        if (ShareEquivalentQueries && source.Alias && namedQuery
             && SharedSourceUses.at(*namedQuery).at(SourceSharingKey(source)) > 1) {
             // Repeated references to one named producer under the same explicit
             // alias also share the alias projection in SQL v1. This only shares
             // pure column copies over an already shared named producer, without
             // merging independently evaluated queries. The source schema is part
-            // of the key; every use still gets fresh consumer bindings.
+            // of the key; every use still gets fresh consumer column mappings.
             auto columns = SourceColumns.at(&source);
             std::stable_sort(columns.begin(), columns.end(), [&](auto a, auto b) {
                 return Names.Columns[a].Name < Names.Columns[b].Name;
             });
-            auto key = SourceSharingKey(source);
-            auto& cache = SharedSources[*namedQuery];
-            auto it = cache.find(key);
-            if (it == cache.end()) {
-                auto relation = Source(source, false);
-                TVector<TInfoUnitId> outputs;
-                for (const auto column : columns) { outputs.push_back(relation.Bindings.at(column)); }
-                it = cache.emplace(std::move(key), TSharedSource{
-                    TReplicate::Create(std::move(relation.Op), pos, Props.InfoUnitRegistry), std::move(outputs)}).first;
+            const auto key = SourceSharingKey(source);
+            if (!Sharing.HasAlias(**namedQuery, key)) {
+                const auto producer = BuildSource(source);
+                Sharing.RegisterAlias(**namedQuery, key, columns, producer, pos);
             }
-            auto port = it->second.Hub->AddOutput();
-            TBindings bindings;
-            for (size_t i = 0; i < columns.size(); ++i) {
-                const auto input = it->second.Outputs.at(i);
-                bindings[columns[i]] = port->IsPrimary() ? input : port->GetRebindings().At(input);
-            }
-            return {std::move(port), std::move(bindings)};
+            return Sharing.AcquireAliasConsumer(**namedQuery, key, columns);
         }
+        return BuildSource(source);
+    }
+
+    TOperatorWithColumnMappings BuildSource(const TSource& source) {
+        const auto pos = Pos(source.Range);
         if (const auto* join = std::get_if<TJoin>(&source.Value)) {
             if (join->Natural || !join->Using.empty() || join->LeftAny || join->RightAny) {
                 Unsupported(source.Range, "NATURAL, USING and ANY joins");
             }
             auto left = Source(*join->Left);
             auto right = Source(*join->Right);
-            auto bindings = left.Bindings;
-            bindings.insert(right.Bindings.begin(), right.Bindings.end());
+            auto columnMappings = left.ColumnMappings;
+            columnMappings.insert(right.ColumnMappings.begin(), right.ColumnMappings.end());
             TJoinIUs keys;
             TVector<TRboExpression> filters;
             if (join->On) {
-                auto predicate = Predicate(*join->On, bindings);
+                auto predicate = Predicate(*join->On, columnMappings);
                 // The legacy importer extracts only direct column equalities.
                 // Keep computed comparisons in ON; the shared RBO rules decide
                 // whether and where to materialize their operands.
@@ -786,10 +898,10 @@ private:
                 case EJoinKind::LeftOnly: kind = "LeftOnly"; break;
                 case EJoinKind::RightOnly: kind = "RightOnly"; break;
             }
-            if (!JoinOutputsRight(kind)) { bindings = std::move(left.Bindings); }
-            if (!JoinOutputsLeft(kind)) { bindings = std::move(right.Bindings); }
+            if (!JoinOutputsRight(kind)) { columnMappings = std::move(left.ColumnMappings); }
+            if (!JoinOutputsLeft(kind)) { columnMappings = std::move(right.ColumnMappings); }
             return {MakeIntrusive<TOpJoin>(std::move(left.Op), std::move(right.Op), pos, kind,
-                std::move(keys), filters), std::move(bindings)};
+                std::move(keys), filters), std::move(columnMappings)};
         }
         const auto& columns = SourceColumns[&source];
         TOperatorWithColumnMappings result;
@@ -813,7 +925,7 @@ private:
                 if (column.MetadataColumnId) {
                     const auto iu = Props.InfoUnitRegistry.Add(TInfoUnit(alias, column.Name));
                     ius.Add(iu);
-                    result.Bindings[id] = iu;
+                    result.ColumnMappings[id] = iu;
                 }
             }
             result.Op = MakeIntrusive<TOpRead>(alias, std::move(ius), table.StorageType,
@@ -826,7 +938,7 @@ private:
                 if (Names.Columns[id].Input) { continue; }
                 const auto iu = Props.InfoUnitRegistry.Add(TInfoUnit("", Names.Columns[id].Name));
                 ius.Add(iu);
-                result.Bindings[id] = iu;
+                result.ColumnMappings[id] = iu;
             }
             result.Op = MakeIntrusive<TOpEmptySource>(pos, annotated.Lambda->TailPtr(), std::move(ius));
         } else {
@@ -837,9 +949,9 @@ private:
             // resolution, so later redefinitions cannot retarget this read.
             result = Reference(named ? **named : derived ? *derived->Query : Producer(columns.front()));
         }
-        TBindings visible;
-        for (const auto id : columns) { visible[id] = Input(id, result.Bindings); }
-        result.Bindings = std::move(visible);
+        TColumnMappings visible;
+        for (const auto id : columns) { visible[id] = Input(id, result.ColumnMappings); }
+        result.ColumnMappings = std::move(visible);
         if (!Names.Tables.contains(&source)) {
             // Derived and AS_TABLE sources enter a fresh alias scope in the
             // legacy importer. Preserve that boundary until shared RBO rules
@@ -852,7 +964,7 @@ private:
             THashMap<TInfoUnitId, TInfoUnitId> projected;
             const auto alias = source.Alias ? Identifier(*source.Alias) : TString();
             for (const auto column : ordered) {
-                auto& input = result.Bindings.at(column);
+                auto& input = result.ColumnMappings.at(column);
                 auto [it, inserted] = projected.emplace(input, TInfoUnitId{});
                 if (inserted) {
                     it->second = Props.InfoUnitRegistry.Add(TInfoUnit(alias, Names.Columns[column].Name));
@@ -862,6 +974,24 @@ private:
             }
             result.Op = MakeIntrusive<TOpMap>(result.Op, pos, std::move(definitions));
         }
+        return result;
+    }
+
+    // Copy an ordered list into fresh per-column IUs, preserving their labels
+    // (including generated annotations) and all untouched mappings. Callers own
+    // scope restriction and ordering; alias/write deduplication is different.
+    TOperatorWithColumnMappings CopyColumns(const TOperatorWithColumnMappings& input,
+        const TVector<TColumnId>& columns, TPositionHandle pos)
+    {
+        auto result = input;
+        TMapIUs copies;
+        for (const auto column : columns) {
+            auto& value = result.ColumnMappings.at(column);
+            const auto output = Props.InfoUnitRegistry.AddCopy(value);
+            copies.Add(output, MakeColumnAccess(value, pos, &Ctx, &Props));
+            value = output;
+        }
+        result.Op = MakeIntrusive<TOpMap>(result.Op, pos, std::move(copies));
         return result;
     }
 
@@ -876,15 +1006,15 @@ private:
     TOperatorWithColumnMappings Grouping(const TQuery& query, const TOperatorWithColumnMappings& input) {
         const auto* grouping = Annotations.Groupings.FindPtr(&query);
         if (!grouping) { return input; }
-        auto relation = input;
+        TOperatorWithColumnMappings plan{input.Op, {}};
         const auto pos = Pos(query.Range);
         TMapIUs definitions;
         TOrderedIUs<> keys;
         TAggregationIUs aggregates;
-        TBindings outputs;
+        TColumnMappings outputs;
         const auto map = [&](TRboExpression expression, TStringBuf label) {
             // Legacy aggregation consumes a projection of keys and arguments.
-            // Preserve those bindings until the shared RBO rules remove copies;
+            // Preserve those column mappings until the shared RBO rules remove copies;
             // expressions above aggregation are typed against that input schema.
             const auto id = expression.IsColumnAccess()
                 ? Props.InfoUnitRegistry.AddCopy(*expression.GetRawInputIUs().begin())
@@ -893,11 +1023,11 @@ private:
             return id;
         };
         for (const auto& [column, expression] : grouping->Keys) {
-            const auto id = map(Expression(*expression, relation.Bindings), "group_key");
+            const auto id = map(Expression(*expression, input.ColumnMappings), "group_key");
             keys.Append(id); outputs[column] = id;
         }
         for (const auto& aggregate : grouping->Aggregates) {
-            auto argument = aggregate.Argument ? Expression(*aggregate.Argument, relation.Bindings)
+            auto argument = aggregate.Argument ? Expression(*aggregate.Argument, input.ColumnMappings)
                 : TRboExpression(Ctx.NewCallable(pos, "Void", {}), &Ctx, &Props);
             if (aggregate.Key) {
                 // The prototype extends RBO aggregation traits for MIN_BY and
@@ -909,9 +1039,9 @@ private:
             aggregates.Add(output, TOpAggregationTraits{input, aggregate.Function, aggregate.Distinct});
             outputs[aggregate.Output] = output;
         }
-        if (!definitions.Keys().Empty()) { relation.Op = MakeIntrusive<TOpMap>(relation.Op, pos, std::move(definitions)); }
-        auto aggregate = MakeIntrusive<TOpAggregate>(relation.Op, std::move(aggregates), std::move(keys), EOpPhase::Undefined, false, pos);
-        relation.Op = aggregate;
+        if (!definitions.Keys().Empty()) { plan.Op = MakeIntrusive<TOpMap>(plan.Op, pos, std::move(definitions)); }
+        auto aggregate = MakeIntrusive<TOpAggregate>(plan.Op, std::move(aggregates), std::move(keys), EOpPhase::Undefined, false, pos);
+        plan.Op = aggregate;
         if (!grouping->Sets.empty()) {
             TVector<TUnorderedIUs> sets;
             for (const auto& set : grouping->Sets) {
@@ -920,10 +1050,11 @@ private:
                 sets.push_back(std::move(ius));
             }
             TMappedIUs<TInfoUnitId> indicators;
+            TColumnMappings indicatorOutputs;
             for (const auto& [column, key] : grouping->Indicators) {
                 const auto id = Props.InfoUnitRegistry.AddGenerated("grouping_indicator");
                 indicators.Add(id, outputs.at(key));
-                relation.Bindings[column] = id;
+                indicatorOutputs[column] = id;
             }
             TMappedIUs<TInfoUnitId> columns;
             for (auto& [column, id] : outputs) {
@@ -931,8 +1062,8 @@ private:
                 const auto output = Props.InfoUnitRegistry.AddCopy(id);
                 columns.Add(output, id); id = output;
             }
-            relation.Op = MakeIntrusive<TOpGroupingSets>(aggregate, std::move(sets), std::move(columns), pos, std::move(indicators));
-            for (const auto& [column, key] : grouping->Indicators) { Y_UNUSED(key); outputs[column] = relation.Bindings.at(column); }
+            plan.Op = MakeIntrusive<TOpGroupingSets>(aggregate, std::move(sets), std::move(columns), pos, std::move(indicators));
+            for (const auto& [column, key] : grouping->Indicators) { Y_UNUSED(key); outputs[column] = indicatorOutputs.at(column); }
         } else if (!grouping->Indicators.empty()) {
             TMapIUs constants;
             for (const auto& [column, key] : grouping->Indicators) {
@@ -940,63 +1071,30 @@ private:
                 const auto id = Props.InfoUnitRegistry.AddGenerated("grouping_indicator");
                 constants.Add(id, MakeConstant("Uint64", "0", pos, &Ctx)); outputs[column] = id;
             }
-            relation.Op = MakeIntrusive<TOpMap>(relation.Op, pos, std::move(constants));
+            plan.Op = MakeIntrusive<TOpMap>(plan.Op, pos, std::move(constants));
         }
-        TMapIUs payloads;
-        for (const auto& aggregate : grouping->Aggregates) {
-            if (!aggregate.Key) { continue; }
-            auto row = Ctx.NewArgument(pos, "row");
-            auto state = Ctx.NewCallable(pos, "Member", {row, Ctx.NewAtom(pos, outputs.at(aggregate.Output))});
-            const auto payload = [&](TExprNode::TPtr tuple) {
-                return Ctx.NewCallable(pos, "Nth", {std::move(tuple), Ctx.NewAtom(pos, "1")});
-            };
-            TExprNode::TPtr body;
-            if (Annotations.Columns.at(aggregate.Output)->GetKind() == ETypeAnnotationKind::Null) {
-                body = Ctx.NewCallable(pos, "Null", {});
-            } else if (aggregate.OptionalState) {
-                auto present = Ctx.NewArgument(pos, "state");
-                auto value = payload(present);
-                if (!Annotations.Expressions.at(aggregate.Argument).GetType()->IsOptionalOrNull()) {
-                    value = Ctx.NewCallable(pos, "Just", {std::move(value)});
-                }
-                body = Ctx.NewCallable(pos, "IfPresent", {state,
-                    Ctx.NewLambda(pos, Ctx.NewArguments(pos, {present}), std::move(value)),
-                    Ctx.NewCallable(pos, "Nothing", {ExpandType(pos, *Annotations.Columns.at(aggregate.Output), Ctx)})});
-            } else { body = payload(state); }
-            const auto output = Props.InfoUnitRegistry.AddGenerated("aggregate_payload");
-            payloads.Add(output, TRboExpression(Ctx.NewLambda(pos, Ctx.NewArguments(pos, {row}), std::move(body)), &Ctx, &Props));
-            outputs[aggregate.Output] = output;
-        }
-        if (!payloads.Keys().Empty()) { relation.Op = MakeIntrusive<TOpMap>(relation.Op, pos, std::move(payloads)); }
-        relation.Bindings = std::move(outputs);
+        plan.ColumnMappings = std::move(outputs);
         const auto* windows = Annotations.Windows.FindPtr(&query);
         if (!grouping->Aggregates.empty() && (!windows || windows->empty())) {
             // SQL v1's post-aggregate projection passes group keys through a
             // new row scope before the final SELECT projection. Window queries
             // build this scope together with their argument projection below.
-            TMapIUs copies;
-            for (const auto& [column, expression] : grouping->Keys) {
-                Y_UNUSED(expression);
-                auto& input = relation.Bindings.at(column);
-                const auto output = Props.InfoUnitRegistry.AddCopy(input);
-                copies.Add(output, MakeColumnAccess(input, pos, &Ctx, &Props));
-                input = output;
-            }
-            for (const auto& [column, key] : grouping->Indicators) {
-                Y_UNUSED(key);
-                auto& input = relation.Bindings.at(column);
-                const auto output = Props.InfoUnitRegistry.AddCopy(input);
-                copies.Add(output, MakeColumnAccess(input, pos, &Ctx, &Props));
-                input = output;
-            }
-            if (!copies.Keys().Empty()) { relation.Op = MakeIntrusive<TOpMap>(relation.Op, pos, std::move(copies)); }
+            TVector<TColumnId> columns;
+            for (const auto& [column, expression] : grouping->Keys) { Y_UNUSED(expression); columns.push_back(column); }
+            for (const auto& [column, key] : grouping->Indicators) { Y_UNUSED(key); columns.push_back(column); }
+            if (!columns.empty()) { plan = CopyColumns(plan, columns, pos); }
         }
-        return relation;
+        TVector<TColumnId> groupedColumns;
+        for (const auto& [column, expression] : grouping->Keys) { Y_UNUSED(expression); groupedColumns.push_back(column); }
+        for (const auto& aggregate : grouping->Aggregates) { groupedColumns.push_back(aggregate.Output); }
+        for (const auto& [column, key] : grouping->Indicators) { Y_UNUSED(key); groupedColumns.push_back(column); }
+        AssertOutputScope(plan.ColumnMappings, groupedColumns);
+        return plan;
     }
 
     // Lower annotated windows over the result of HAVING. Group functions by
     // window specification and prepare partition keys, ordering, arguments and
-    // frames against the same input bindings, before adding any Window nodes.
+    // frames against the same input column mappings, before adding any Window nodes.
     // A common map supplies computed arguments and post-grouping copies below
     // all windows. Aggregate-only SELECT expressions may also be materialized
     // there and recorded for reuse by the final projection.
@@ -1007,8 +1105,8 @@ private:
         const auto* windows = Annotations.Windows.FindPtr(&query);
         if (!windows) { return input; }
         auto result = input;
-        auto& relation = result.Operator;
-        auto& projections = result.Projections;
+        auto& plan = result.Operator;
+        auto& materializedProjections = result.MaterializedProjections;
         TVector<const TWindowSpecification*> order;
         THashMap<const TWindowSpecification*, TVector<const TAnnotatedWindow*>> groups;
         for (const auto& window : *windows) {
@@ -1025,7 +1123,7 @@ private:
         };
         TVector<TPreparedWindow> prepared;
         TMapIUs definitions;
-        const auto& inputBindings = input.Operator.Bindings;
+        const auto& inputMappings = input.Operator.ColumnMappings;
         THashMap<TInfoUnitId, TInfoUnitId> groupedInputs;
         if (const auto* grouping = Annotations.Groupings.FindPtr(&query)) {
             // The post-aggregate projection supplies a new row scope to every
@@ -1036,13 +1134,13 @@ private:
             for (const auto& [column, key] : grouping->Indicators) { Y_UNUSED(key); columns.push_back(column); }
             std::sort(columns.begin(), columns.end());
             for (const auto column : columns) {
-                const auto input = inputBindings.at(column);
+                const auto input = inputMappings.at(column);
                 auto [it, inserted] = groupedInputs.emplace(input, TInfoUnitId{});
                 if (inserted) {
                     it->second = Props.InfoUnitRegistry.AddCopy(input);
                     definitions.Add(it->second, MakeColumnAccess(input, Pos(query.Range), &Ctx, &Props));
                 }
-                relation.Bindings[column] = it->second;
+                plan.ColumnMappings[column] = it->second;
             }
         }
         for (const auto* specificationPtr : order) {
@@ -1059,8 +1157,8 @@ private:
                         const auto copy = Props.InfoUnitRegistry.AddCopy(input);
                         definitions.Add(copy, std::move(expression));
                         groupedInputs[input] = copy;
-                        for (const auto& [column, original] : inputBindings) {
-                            if (original == input) { relation.Bindings[column] = copy; }
+                        for (const auto& [column, original] : inputMappings) {
+                            if (original == input) { plan.ColumnMappings[column] = copy; }
                         }
                         return copy;
                     }
@@ -1071,9 +1169,9 @@ private:
             };
             TOrderedIUs<> partitions;
             TSortIUs ordering;
-            for (const auto& key : specification.PartitionBy) { partitions.Append(map(Expression(*key.Expression, inputBindings))); }
+            for (const auto& key : specification.PartitionBy) { partitions.Append(map(Expression(*key.Expression, inputMappings))); }
             for (const auto& key : specification.OrderBy) {
-                ordering.Append(map(Expression(*key.Expression, inputBindings)), TSortOrder{key.Direction != ESortDirection::Descending, true});
+                ordering.Append(map(Expression(*key.Expression, inputMappings)), TSortOrder{key.Direction != ESortDirection::Descending, true});
             }
             TWindowIUs functions;
             for (const auto* window : groups.at(specificationPtr)) {
@@ -1081,12 +1179,12 @@ private:
                 function.Function = window->Function;
                 function.Kind = window->Native ? EWindowFuncKind::Native : EWindowFuncKind::Aggregate;
                 if (!window->Native) {
-                    function.Arguments.Append(map(window->Argument ? Expression(*window->Argument, inputBindings)
+                    function.Arguments.Append(map(window->Argument ? Expression(*window->Argument, inputMappings)
                         : TRboExpression(Ctx.NewCallable(pos, "Void", {}), &Ctx, &Props)));
                 }
                 const auto id = Props.InfoUnitRegistry.AddGenerated("window_result");
                 functions.Add(id, std::move(function));
-                relation.Bindings[window->Output] = id;
+                plan.ColumnMappings[window->Output] = id;
             }
             TOpWindowFrame frame;
             frame.Type = specification.OrderBy.empty() ? EWindowFrameType::Rows : EWindowFrameType::Range;
@@ -1130,10 +1228,10 @@ private:
                 const auto& inputs = Annotations.Expressions.at(projection.Expression.get()).Inputs;
                 const bool usesAggregate = std::any_of(inputs.begin(), inputs.end(), [&](auto id) { return aggregates.contains(id); });
                 const bool usesWindow = std::any_of(inputs.begin(), inputs.end(), [&](auto id) { return windowOutputs.contains(id); });
-                if (usesAggregate && !usesWindow && !projections.contains(projection.Expression.get())) {
+                if (usesAggregate && !usesWindow && !materializedProjections.contains(projection.Expression.get())) {
                     const auto id = Props.InfoUnitRegistry.AddGenerated("aggregate_projection");
-                    definitions.Add(id, Expression(*projection.Expression, inputBindings));
-                    projections[projection.Expression.get()] = id;
+                    definitions.Add(id, Expression(*projection.Expression, inputMappings));
+                    materializedProjections[projection.Expression.get()] = id;
                 }
             }
         }
@@ -1141,10 +1239,10 @@ private:
         // Keep this projection below all windows, including windows that the
         // shared optimizer later expands into aggregates and replicate ports.
         if (!definitions.Keys().Empty()) {
-            relation.Op = MakeIntrusive<TOpMap>(relation.Op, Pos(query.Range), std::move(definitions));
+            plan.Op = MakeIntrusive<TOpMap>(plan.Op, Pos(query.Range), std::move(definitions));
         }
         for (auto& window : prepared) {
-            relation.Op = MakeIntrusive<TOpWindow>(relation.Op, window.Pos, std::move(window.Functions),
+            plan.Op = MakeIntrusive<TOpWindow>(plan.Op, window.Pos, std::move(window.Functions),
                 std::move(window.Partitions), std::move(window.Ordering), window.Frame);
         }
         return result;
@@ -1169,22 +1267,23 @@ private:
 
     // Remove duplicates using an Aggregate keyed by the requested output IUs.
     // Each column receives a fresh result IU with the legacy "distinct" trait;
-    // return those replacements in a copied mapping alongside the aggregate.
+    // return exactly those output mappings alongside the aggregate.
     // The caller supplies the desired key order and restricts the input mapping
     // to the output scope before calling: aggregation cannot preserve arbitrary
-    // hidden input bindings. Used by SELECT DISTINCT and distinct set results.
+    // hidden input column mappings. Used by SELECT DISTINCT and distinct set results.
     TOperatorWithColumnMappings Distinct(const TVector<TColumnId>& outputIds, TPositionHandle pos,
         const TOperatorWithColumnMappings& input)
     {
-        auto result = input;
+        AssertOutputScope(input.ColumnMappings, outputIds);
+        TOperatorWithColumnMappings result{input.Op, {}};
         TOrderedIUs<> keys;
         TAggregationIUs aggregates;
         for (const auto column : outputIds) {
-            const auto input = result.Bindings.at(column);
-            keys.Append(input);
+            const auto value = input.ColumnMappings.at(column);
+            keys.Append(value);
             const auto output = Props.InfoUnitRegistry.Add(TInfoUnit("", Names.Columns[column].Name));
-            aggregates.Add(output, TOpAggregationTraits{input, "distinct"});
-            result.Bindings[column] = output;
+            aggregates.Add(output, TOpAggregationTraits{value, "distinct"});
+            result.ColumnMappings[column] = output;
         }
         result.Op = MakeIntrusive<TOpAggregate>(result.Op, std::move(aggregates), std::move(keys), EOpPhase::Undefined, true, pos);
         return result;
@@ -1207,7 +1306,7 @@ private:
             TMapIUs sortDefinitions;
             TSortIUs keys;
             for (const auto& sort : orderBy) {
-                auto expression = Expression(*sort.Expression, input.Bindings);
+                auto expression = Expression(*sort.Expression, input.ColumnMappings);
                 TInfoUnitId id;
                 if (expression.IsColumnAccess()) { id = *expression.GetRawInputIUs().begin(); }
                 else {
@@ -1234,7 +1333,7 @@ private:
     // because these joins cannot preserve their required multiplicities.
     // Apply this query's ordering and count clauses, then return mappings for
     // its output IDs. orderedResult has the same ordering contract as Query.
-    TOperatorWithColumnMappings SetOperation(const TQuery& query, const TSetOperation& set, const TBindings& outer, bool orderedResult) {
+    TOperatorWithColumnMappings SetOperation(const TQuery& query, const TSetOperation& set, const TColumnMappings& outer, bool orderedResult) {
         if (set.Op != ESetOperation::Union && set.Quantifier == ESetQuantifier::All) {
             Unsupported(query.Range, "INTERSECT/EXCEPT ALL multiplicities");
         }
@@ -1244,11 +1343,11 @@ private:
         const auto pos = Pos(query.Range);
         // Both operands must expose the common type computed by the existing
         // YQL annotator, including optionality and numeric widening.
-        // Build conversion definitions and return updated bindings for one
+        // Build conversion definitions and return updated column mappings for one
         // branch without changing the caller's result. The right comparison
         // branch can retain compatible integer widths as described below.
         const auto widen = [&](const TOperatorWithColumnMappings& input, const TVector<TColumnId>& ids, bool rightBranch) {
-            auto relation = input;
+            auto plan = input;
             TMapIUs definitions;
             for (size_t i = 0; i < ids.size(); ++i) {
                 const auto* type = Annotations.Columns[outputIds[i]];
@@ -1268,11 +1367,11 @@ private:
                 }
                 const auto id = Props.InfoUnitRegistry.AddGenerated("set_column");
                 const auto& conversions = Annotations.SetConversions.at(&query)[i];
-                definitions.Add(id, AnnotatedExpression(rightBranch ? conversions.second : conversions.first, query.Range, relation.Bindings));
-                relation.Bindings[ids[i]] = id;
+                definitions.Add(id, AnnotatedExpression(rightBranch ? conversions.second : conversions.first, query.Range, plan.ColumnMappings));
+                plan.ColumnMappings[ids[i]] = id;
             }
-            if (!definitions.Keys().Empty()) { relation.Op = MakeIntrusive<TOpMap>(relation.Op, pos, std::move(definitions)); }
-            return relation;
+            if (!definitions.Keys().Empty()) { plan.Op = MakeIntrusive<TOpMap>(plan.Op, pos, std::move(definitions)); }
+            return plan;
         };
         left = widen(left, leftIds, false);
         right = widen(right, rightIds, true);
@@ -1282,22 +1381,22 @@ private:
             TVector<size_t> fieldOrder;
             for (size_t i = 0; i < outputIds.size(); ++i) { fieldOrder.push_back(i); }
             // Set operators export a struct, whose physical fields are sorted
-            // by name. SQL presentation order remains in the output bindings.
+            // by name. SQL presentation order remains in the output column mappings.
             std::stable_sort(fieldOrder.begin(), fieldOrder.end(), [&](auto a, auto b) {
                 return Names.Columns[outputIds[a]].Name < Names.Columns[outputIds[b]].Name;
             });
             for (const auto i : fieldOrder) {
                 const auto id = Props.InfoUnitRegistry.Add(TInfoUnit("", Names.Columns[outputIds[i]].Name));
-                TUnionInputRow row; row.Inputs = {left.Bindings.at(leftIds[i]), right.Bindings.at(rightIds[i])};
-                columns.Add(id, std::move(row)); result.Bindings[outputIds[i]] = id;
+                TUnionInputRow row; row.Inputs = {left.ColumnMappings.at(leftIds[i]), right.ColumnMappings.at(rightIds[i])};
+                columns.Add(id, std::move(row)); result.ColumnMappings[outputIds[i]] = id;
             }
             result.Op = MakeIntrusive<TOpUnionAll>(left.Op, right.Op, pos, std::move(columns));
         } else {
             TMapIUs leftPickles, rightPickles;
             TJoinIUs keys;
             for (size_t i = 0; i < outputIds.size(); ++i) {
-                auto a = left.Bindings.at(leftIds[i]), b = right.Bindings.at(rightIds[i]);
-                result.Bindings[outputIds[i]] = a;
+                auto a = left.ColumnMappings.at(leftIds[i]), b = right.ColumnMappings.at(rightIds[i]);
+                result.ColumnMappings[outputIds[i]] = a;
                 if (Annotations.Columns[outputIds[i]]->IsOptionalOrNull()) {
                     const auto pickle = [&](TInfoUnitId input, TMapIUs& definitions) {
                         const auto id = Props.InfoUnitRegistry.AddGenerated("null_safe_key");
@@ -1317,7 +1416,7 @@ private:
         }
         if (set.Quantifier != ESetQuantifier::All) {
             // Match the legacy set-operation aggregate's physical key order.
-            // SQL positions remain in outputIds and Bindings; struct type
+            // SQL positions remain in outputIds and ColumnMappings; struct type
             // annotation does not preserve projection order.
             auto distinctColumns = outputIds;
             std::stable_sort(distinctColumns.begin(), distinctColumns.end(), [&](auto a, auto b) {
@@ -1327,6 +1426,7 @@ private:
         }
         if (orderedResult || query.Limit || query.Offset) { result.Op = Sort(query.OrderBy, pos, result); }
         result.Op = Limit(query, result.Op);
+        AssertOutputScope(result.ColumnMappings, outputIds);
         return result;
     }
 
@@ -1335,22 +1435,22 @@ private:
     // alternatives for a merged join key, coalesce their values in the recorded
     // order so an outer join's surviving side can supply the result.
     // This allocates no output IU and leaves naming/materialization to the caller.
-    TRboExpression StarColumn(const TExpression& star, TColumnId column, TPositionHandle pos, const TBindings& bindings) {
+    TRboExpression StarColumn(const TExpression& star, TColumnId column, TPositionHandle pos, const TColumnMappings& columnMappings) {
         const auto* coalesces = Names.StarCoalesces.FindPtr(&star);
         if (const auto* inputs = coalesces ? coalesces->FindPtr(column) : nullptr) {
             TExprNode::TListType arguments;
             for (const auto input : *inputs) {
-                arguments.push_back(MakeColumnAccess(bindings.at(input), pos, &Ctx, &Props).GetExpressionBody());
+                arguments.push_back(MakeColumnAccess(columnMappings.at(input), pos, &Ctx, &Props).GetExpressionBody());
             }
             return TRboExpression(Ctx.NewCallable(pos, "Coalesce", std::move(arguments)), &Ctx, &Props);
         }
-        return MakeColumnAccess(bindings.at(column), pos, &Ctx, &Props);
+        return MakeColumnAccess(columnMappings.at(column), pos, &Ctx, &Props);
     }
 
     // Filter grouped rows before window evaluation. HAVING can refer to SELECT
     // aliases, including aliases captured by a subquery, so first discover the
     // required columns and materialize their definitions in a map below Filter.
-    // Extend the returned bindings with these aliases and record materialized
+    // Extend the returned column mappings with these aliases and record materialized
     // non-star expressions for reuse by Windows and the final SELECT map.
     // Other SELECT expressions remain deferred. With no HAVING, return the
     // input operator/mappings and an empty projection cache; never mutate input.
@@ -1358,14 +1458,14 @@ private:
         TProjectionResult result{input, {}};
         const auto& select = std::get<TSelect>(query.Body);
         if (!select.Having) { return result; }
-        auto& relation = result.Operator;
-        auto& projections = result.Projections;
+        auto& plan = result.Operator;
+        auto& materializedProjections = result.MaterializedProjections;
         // HAVING sees SELECT aliases, but windows must consume only surviving
         // groups. Materialize just the aliases needed by the predicate (including
         // subquery captures), and reuse them in the final SELECT projection.
         THashSet<TColumnId> required;
         const auto require = [&](const auto& self, TColumnId column) -> void {
-            if (relation.Bindings.contains(column) || !required.insert(column).second) { return; }
+            if (plan.ColumnMappings.contains(column) || !required.insert(column).second) { return; }
             if (const auto* subquery = Annotations.Subqueries.FindPtr(column)) {
                 if (const auto* captures = Annotations.Captures.FindPtr(subquery->Query)) {
                     for (const auto& [captured, type] : *captures) { Y_UNUSED(type); self(self, captured); }
@@ -1384,25 +1484,86 @@ private:
         const auto add = [&](TColumnId column, TRboExpression expression) {
             const auto id = Props.InfoUnitRegistry.Add(TInfoUnit("", Names.Columns[column].Name));
             definitions.Add(id, std::move(expression));
-            relation.Bindings[column] = id;
+            plan.ColumnMappings[column] = id;
             return id;
         };
         for (const auto& projection : select.Columns) {
             if (const auto* star = Names.Stars.FindPtr(projection.Expression.get())) {
                 for (const auto input : *star) {
                     const auto column = outputIds.at(index++);
-                    if (required.contains(column)) { add(column, StarColumn(*projection.Expression, input, pos, relation.Bindings)); }
+                    if (required.contains(column)) { add(column, StarColumn(*projection.Expression, input, pos, plan.ColumnMappings)); }
                 }
             } else {
                 const auto column = outputIds.at(index++);
                 if (required.contains(column)) {
-                    projections[projection.Expression.get()] = add(column, Expression(*projection.Expression, relation.Bindings));
+                    materializedProjections[projection.Expression.get()] = add(column, Expression(*projection.Expression, plan.ColumnMappings));
                 }
             }
         }
-        if (!definitions.Keys().Empty()) { relation.Op = MakeIntrusive<TOpMap>(relation.Op, pos, std::move(definitions)); }
-        relation.Op = MakeIntrusive<TOpFilter>(relation.Op, pos, Predicate(*select.Having, relation.Bindings));
+        if (!definitions.Keys().Empty()) { plan.Op = MakeIntrusive<TOpMap>(plan.Op, pos, std::move(definitions)); }
+        plan.Op = MakeIntrusive<TOpFilter>(plan.Op, pos, Predicate(*select.Having, plan.ColumnMappings));
         return result;
+    }
+
+    struct TSelectProjectionResult {
+        TOperatorWithColumnMappings Operator;
+        // Kept separately from the extended scope needed by ORDER BY.
+        TColumnMappings VisibleOutputs;
+    };
+
+    TSelectProjectionResult SelectProjection(const TQuery& query, const TProjectionResult& input) {
+        const auto& select = std::get<TSelect>(query.Body);
+        const auto pos = Pos(query.Range);
+        auto plan = input.Operator;
+        const auto& materializedProjections = input.MaterializedProjections;
+        TMapIUs definitions;
+        TColumnMappings outputs;
+        THashMap<TInfoUnitId, TInfoUnitId> projectedInputs;
+        const auto& outputIds = Names.QueryOutputs.at(&query);
+        size_t index = 0;
+        const auto add = [&](TRboExpression expression) {
+            const auto column = outputIds.at(index++);
+            const auto id = Props.InfoUnitRegistry.Add(TInfoUnit("", Names.Columns[column].Name));
+            if (expression.IsColumnAccess()) { projectedInputs.emplace(*expression.GetRawInputIUs().begin(), id); }
+            definitions.Add(id, std::move(expression));
+            outputs[column] = id;
+        };
+        for (const auto& projection : select.Columns) {
+            if (const auto* star = Names.Stars.FindPtr(projection.Expression.get())) {
+                for (const auto id : *star) {
+                    add(StarColumn(*projection.Expression, id, pos, plan.ColumnMappings));
+                }
+            } else if (const auto* input = materializedProjections.FindPtr(projection.Expression.get())) {
+                add(MakeColumnAccess(*input, pos, &Ctx, &Props));
+            } else {
+                add(Expression(*projection.Expression, plan.ColumnMappings));
+            }
+        }
+        Y_ENSURE(index == outputIds.size());
+        // SQL projects hidden sort inputs alongside visible columns. Bind sort
+        // expressions to that scope so later map fusion invalidates annotations
+        // in the same way as for a legacy imported projection.
+        THashSet<TColumnId> hiddenSortInputs;
+        for (const auto& sort : select.OrderBy) {
+            for (const auto column : Annotations.Expressions.at(sort.Expression.get()).Inputs) {
+                if (outputs.contains(column) || !hiddenSortInputs.insert(column).second) { continue; }
+                const auto* input = plan.ColumnMappings.FindPtr(column);
+                if (!input) { continue; } // A subquery result is imported at its use.
+                auto [it, inserted] = projectedInputs.emplace(*input, TInfoUnitId{});
+                if (inserted) {
+                    it->second = Props.InfoUnitRegistry.AddCopy(*input);
+                    definitions.Add(it->second, MakeColumnAccess(*input, pos, &Ctx, &Props));
+                }
+                plan.ColumnMappings[column] = it->second;
+            }
+        }
+        plan.Op = MakeIntrusive<TOpMap>(std::move(plan.Op), pos, std::move(definitions));
+        // Map keeps input IUs alive as well as defining outputs. ORDER BY may use
+        // an unprojected input column; discard those column mappings only at a boundary
+        // that removes them semantically, such as DISTINCT or the final result.
+        for (const auto& [column, id] : outputs) { plan.ColumnMappings[column] = id; }
+        AssertOutputScope(outputs, outputIds);
+        return {std::move(plan), std::move(outputs)};
     }
 
     // Lower one query into an operator subtree and its visible output mappings;
@@ -1412,16 +1573,16 @@ private:
     // queries bind annotated captures from outer through AddDependencies, giving
     // them local IU identities in the same registry as their enclosing plan.
     // Keep hidden sort inputs available through projection, then return only
-    // Names.QueryOutputs bindings. orderedResult retains explicit ORDER BY;
+    // Names.QueryOutputs column mappings. orderedResult retains explicit ORDER BY;
     // otherwise retain sorting only when this query's LIMIT/OFFSET needs it.
     // No root or separate PlanProps is created here, allowing nested and shared
     // queries to compose before Run/RunWrite finalizes the complete plan.
-    TOperatorWithColumnMappings Query(const TQuery& query, const TBindings& outer = {}, bool orderedResult = false) {
+    TOperatorWithColumnMappings Query(const TQuery& query, const TColumnMappings& outer = {}, bool orderedResult = false) {
         const auto* select = std::get_if<TSelect>(&query.Body);
         if (!select) { return SetOperation(query, std::get<TSetOperation>(query.Body), outer, orderedResult); }
         if (select->AssumeOrderBy) { Unsupported(query.Range, "ASSUME ORDER BY"); }
         const auto pos = Pos(query.Range);
-        auto relation = select->From ? Source(*select->From)
+        auto plan = select->From ? Source(*select->From)
             : TOperatorWithColumnMappings{MakeIntrusive<TOpEmptySource>(pos), {}};
         if (const auto* captures = Annotations.Captures.FindPtr(&query); captures && !captures->empty()) {
             TDependencyIUs dependencies;
@@ -1436,86 +1597,35 @@ private:
                 const auto input = outer.at(column);
                 const auto local = Props.InfoUnitRegistry.AddCopy(input);
                 dependencies.Add(local, TCapturedIU{input, type});
-                relation.Bindings[column] = local;
+                plan.ColumnMappings[column] = local;
             }
-            relation.Op = MakeIntrusive<TOpAddDependencies>(relation.Op, pos, std::move(dependencies));
+            plan.Op = MakeIntrusive<TOpAddDependencies>(plan.Op, pos, std::move(dependencies));
         }
         if (select->Where) {
-            relation.Op = MakeIntrusive<TOpFilter>(std::move(relation.Op), pos, Predicate(*select->Where, relation.Bindings));
+            plan.Op = MakeIntrusive<TOpFilter>(std::move(plan.Op), pos, Predicate(*select->Where, plan.ColumnMappings));
         }
-        relation = Grouping(query, relation);
-        auto windows = Windows(query, Having(query, relation));
-        relation = std::move(windows.Operator);
-        const auto& projections = windows.Projections;
-        TMapIUs definitions;
-        TBindings outputs;
-        THashMap<TInfoUnitId, TInfoUnitId> projectedInputs;
+        plan = Grouping(query, plan);
+        auto projection = SelectProjection(query, Windows(query, Having(query, plan)));
+        plan = std::move(projection.Operator);
+        auto outputs = std::move(projection.VisibleOutputs);
         const auto& outputIds = Names.QueryOutputs.at(&query);
-        size_t index = 0;
-        const auto add = [&](TRboExpression expression) {
-            const auto column = outputIds.at(index++);
-            const auto id = Props.InfoUnitRegistry.Add(TInfoUnit("", Names.Columns[column].Name));
-            if (expression.IsColumnAccess()) { projectedInputs.emplace(*expression.GetRawInputIUs().begin(), id); }
-            definitions.Add(id, std::move(expression));
-            outputs[column] = id;
-        };
-        for (const auto& projection : select->Columns) {
-            if (const auto* star = Names.Stars.FindPtr(projection.Expression.get())) {
-                for (const auto id : *star) {
-                    add(StarColumn(*projection.Expression, id, pos, relation.Bindings));
-                }
-            } else if (const auto* input = projections.FindPtr(projection.Expression.get())) {
-                add(MakeColumnAccess(*input, pos, &Ctx, &Props));
-            } else {
-                add(Expression(*projection.Expression, relation.Bindings));
-            }
-        }
-        Y_ENSURE(index == outputIds.size());
-        // SQL projects hidden sort inputs alongside visible columns. Bind sort
-        // expressions to that scope so later map fusion invalidates annotations
-        // in the same way as for a legacy imported projection.
-        THashSet<TColumnId> hiddenSortInputs;
-        for (const auto& sort : select->OrderBy) {
-            for (const auto column : Annotations.Expressions.at(sort.Expression.get()).Inputs) {
-                if (outputs.contains(column) || !hiddenSortInputs.insert(column).second) { continue; }
-                const auto* input = relation.Bindings.FindPtr(column);
-                if (!input) { continue; } // A subquery result is imported at its use.
-                auto [it, inserted] = projectedInputs.emplace(*input, TInfoUnitId{});
-                if (inserted) {
-                    it->second = Props.InfoUnitRegistry.AddCopy(*input);
-                    definitions.Add(it->second, MakeColumnAccess(*input, pos, &Ctx, &Props));
-                }
-                relation.Bindings[column] = it->second;
-            }
-        }
-        relation.Op = MakeIntrusive<TOpMap>(std::move(relation.Op), pos, std::move(definitions));
-        // Map keeps input IUs alive as well as defining outputs. ORDER BY may use
-        // an unprojected input column; discard those bindings only at a boundary
-        // that removes them semantically, such as DISTINCT or the final result.
-        for (const auto& [column, id] : outputs) { relation.Bindings[column] = id; }
         // DISTINCT exports fresh values just like the legacy importer, keeping
         // its physical distribution and aggregation traits consistent.
         if (select->Quantifier == ESetQuantifier::Distinct) {
-            relation.Bindings = std::move(outputs);
-            relation = Distinct(outputIds, pos, relation);
+            plan.ColumnMappings = std::move(outputs);
+            plan = Distinct(outputIds, pos, plan);
             // SELECT DISTINCT exports a projection over the distinct aggregate.
             // Keep this row boundary for subsequent set-operand conversions.
-            TMapIUs copies;
-            for (const auto column : outputIds) {
-                auto& input = relation.Bindings.at(column);
-                const auto output = Props.InfoUnitRegistry.AddCopy(input);
-                copies.Add(output, MakeColumnAccess(input, pos, &Ctx, &Props));
-                input = output;
-            }
-            relation.Op = MakeIntrusive<TOpMap>(relation.Op, pos, std::move(copies));
-            outputs = relation.Bindings;
+            plan = CopyColumns(plan, outputIds, pos);
+            outputs = plan.ColumnMappings;
         }
         // A subquery's order is not an output contract. Retain it only when
         // it determines which rows the same query's LIMIT/OFFSET selects.
-        if (orderedResult || query.Limit || query.Offset) { relation.Op = Sort(select->OrderBy, pos, relation); }
-        relation.Op = Limit(query, relation.Op);
-        relation.Bindings = std::move(outputs);
-        return relation;
+        if (orderedResult || query.Limit || query.Offset) { plan.Op = Sort(select->OrderBy, pos, plan); }
+        plan.Op = Limit(query, plan.Op);
+        plan.ColumnMappings = std::move(outputs);
+        AssertOutputScope(plan.ColumnMappings, outputIds);
+        return plan;
     }
 
     const TScriptAST& Script;
@@ -1527,9 +1637,7 @@ private:
     TPlanProps Props;
     THashMap<const TSource*, TVector<TColumnId>> SourceColumns;
     THashMap<TColumnId, const TQuery*> OutputQueries;
-    THashMap<const TQuery*, TSharedQuery> Shared;
-    THashMap<TString, const TQuery*> EquivalentQueries;
-    THashMap<const TQuery*, THashMap<TString, TSharedSource>> SharedSources;
+    TProducerSharing Sharing;
     THashMap<const TQuery*, THashMap<TString, size_t>> SharedSourceUses;
     THashSet<const TQuery*> NamedQueries;
     bool ShareEquivalentQueries = true;

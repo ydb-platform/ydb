@@ -1,3 +1,4 @@
+#include <ydb/core/kqp/opt/rbo/kqp_rbo_utils.h>
 #include <ydb/core/kqp/opt/rbo/kqp_plan_observer.h>
 #include <ydb/core/kqp/opt/rbo/kqp_native_query.h>
 #include <ydb/library/yql/providers/ydb_external/common/provider_names.h>
@@ -2920,13 +2921,10 @@ private:
                 input = MakeIntrusive<TOpLimit>(input, lowered->Pos, NKqp::TExpression(count, &ctx), EOpPhase::Undefined);
             }
             auto root = MakeIntrusive<TOpRoot>(input, lowered->Pos, lowered->GetColumns(), columns);
-            root->PlanProps = std::move(lowered->PlanProps);
+            FinalizeRoot(*root, std::move(lowered->PlanProps));
             root->PlanProps.ResultIndex = native->Roots.size();
             root->PlanProps.PhysicalTxGroup = 0;
             root->PlanProps.EffectPriority = 0;
-            for (const auto& item : IterateSubtreeWithSubplans(root.Get(), root->PlanProps)) {
-                item.Current->BindExpressionPlanProps(&root->PlanProps);
-            }
             native->Roots.push_back(std::move(root));
             native->Execution.DiscardResults.push_back(false);
         }

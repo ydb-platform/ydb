@@ -12,6 +12,7 @@ SRCS(
 PEERDIR(
     ydb/core/kqp/common/pg_policy
     ydb/core/kqp/sql
+    ydb/services/udf_store/wasm
     yql/essentials/ast
     yql/essentials/core
     yql/essentials/core/expr_nodes

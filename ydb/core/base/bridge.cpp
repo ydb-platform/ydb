@@ -29,44 +29,95 @@ namespace NKikimr {
 
     namespace NBridge {
 
-        const NKikimrBridge::TGroupState::TPile* FindPrimaryFenceGroup(
-                const NKikimrBlobStorage::TStorageConfig& config, TBridgePileId pileId) {
-            for (const auto& group : config.GetBlobStorageConfig().GetServiceSet().GetGroups()) {
-                if (group.GetGroupID() == 0 && group.HasBridgeGroupState()) {
-                    return GetGroupPile(group.GetBridgeGroupState(), pileId);
-                }
+        ui32 GetLocalGetBlockEpoch(const NKikimrBlobStorage::TStorageConfig& config, TBridgePileId pileId) {
+            const auto& details = config.GetClusterStateDetails();
+            if (details.HasLocalGetBlock()) {
+                const auto& grants = details.GetLocalGetBlock();
+                return pileId && pileId.GetPileIndex() < grants.PileEpochSize() ? grants.GetPileEpoch(pileId.GetPileIndex()) : 0;
             }
-            return nullptr;
+            const auto& state = config.GetClusterState();
+            const auto primary = TBridgePileId::FromProto(&state, &NKikimrBridge::TClusterState::GetPrimaryPile);
+            const ui64 epoch = details.GetPrimaryLocalGetBlockEpoch();
+            return pileId && pileId == primary && epoch <= Max<ui32>() ? epoch : 0;
         }
 
-        bool KeepsPrimaryLocalGetBlock(const NKikimrBlobStorage::TStorageConfig& current,
-                const NKikimrBlobStorage::TStorageConfig& proposed) {
-            using TState = NKikimrBridge::TClusterState;
-            if (!proposed.GetClusterStateDetails().GetPrimaryLocalGetBlockEpoch() ||
-                    current.GetClusterState().GetPrimaryPile() != proposed.GetClusterState().GetPrimaryPile() ||
-                    IsRollbackPending(current.GetClusterStateDetails()) != IsRollbackPending(proposed.GetClusterStateDetails())) {
-                return false;
-            }
-            const auto primary = TBridgePileId::FromProto(&current.GetClusterState(), &TState::GetPrimaryPile);
-            THashMap<ui32, ui32> parts;
-            for (const auto& group : proposed.GetBlobStorageConfig().GetServiceSet().GetGroups()) {
-                const auto& state = group.GetBridgeGroupState();
-                if (const auto *part = GetGroupPile(state, primary); part && !GetAuthorityPileId(state)) {
-                    parts.emplace(group.GetGroupID(), part->GetGroupId());
+        ui64 GetLatestLocalGetBlockEpoch(const NKikimrBridge::TClusterStateDetails& details) {
+            const auto& epochs = details.GetLocalGetBlock().GetPileEpoch();
+            return epochs.empty() ? details.GetPrimaryLocalGetBlockEpoch() : std::ranges::max(epochs);
+        }
+
+        static const NKikimrBridge::TGroupState& GetStaticGroupZero(const NKikimrBlobStorage::TStorageConfig& config) {
+            for (const auto& group : config.GetBlobStorageConfig().GetServiceSet().GetGroups()) {
+                if (group.GetGroupID() == 0) {
+                    return group.GetBridgeGroupState();
                 }
             }
+            return NKikimrBridge::TGroupState::default_instance();
+        }
+
+        const NKikimrBridge::TGroupState::TPile* FindPileFenceGroup(const NKikimrBlobStorage::TStorageConfig& config,
+                TBridgePileId pileId) {
+            return GetGroupPile(GetStaticGroupZero(config), pileId);
+        }
+
+        std::vector<ui32> NextLocalGetBlockEpochs(const NKikimrBlobStorage::TStorageConfig& current,
+                const NKikimrBlobStorage::TStorageConfig& proposed, ui32 freshEpoch) {
+            const auto& details = proposed.GetClusterStateDetails();
+            const auto& cluster = proposed.GetClusterState();
+            std::vector<ui32> epochs(cluster.PerPileStateSize());
+            if ((!details.HasLocalGetBlock() && !details.GetPrimaryLocalGetBlockEpoch()) || IsRollbackPending(details)) {
+                return epochs;
+            }
+
+            THashSet<ui32> physical;
+            THashMap<ui32, const NKikimrBridge::TGroupState*> bridged;
+            for (const auto& group : proposed.GetBlobStorageConfig().GetServiceSet().GetGroups()) {
+                if (group.RingsSize()) {
+                    physical.insert(group.GetGroupID());
+                }
+                if (group.HasBridgeGroupState() && !GetAuthorityPileId(group.GetBridgeGroupState())) {
+                    bridged.emplace(group.GetGroupID(), &group.GetBridgeGroupState());
+                }
+            }
+            const auto& oldWitness = GetStaticGroupZero(current);
+            const auto& newWitness = GetStaticGroupZero(proposed);
+            const auto primary = TBridgePileId::FromProto(&cluster, &NKikimrBridge::TClusterState::GetPrimaryPile);
+            for (size_t i = 0; i < epochs.size(); ++i) {
+                const auto pile = TBridgePileId::FromPileIndex(i);
+                const auto *part = GetGroupPile(newWitness, pile);
+                if (details.HasLocalGetBlock()) {
+                    if (cluster.GetPerPileState(i) != NKikimrBridge::TClusterState::SYNCHRONIZED ||
+                            !part || part->GetStage() != NKikimrBridge::TGroupState::SYNCED || !physical.contains(part->GetGroupId())) {
+                        continue;
+                    }
+                } else if (pile != primary) {
+                    continue;
+                }
+                const auto *oldPart = GetGroupPile(oldWitness, pile);
+                const ui32 oldEpoch = GetLocalGetBlockEpoch(current, pile);
+                const bool sameWitness = oldPart && part ? oldPart->GetGroupId() == part->GetGroupId() : oldPart == part;
+                epochs[i] = oldEpoch && sameWitness && details.HasLocalGetBlock() == current.GetClusterStateDetails().HasLocalGetBlock()
+                    ? oldEpoch : freshEpoch;
+            }
+
+            // Static groups have no separate grant. Retire a pile if any previously authorized part can lose Blocks.
             for (const auto& group : current.GetBlobStorageConfig().GetServiceSet().GetGroups()) {
                 const auto& state = group.GetBridgeGroupState();
-                if (const auto *part = GetGroupPile(state, primary); part && !GetAuthorityPileId(state)) {
-                    const auto it = parts.find(group.GetGroupID());
-                    if (it == parts.end() || it->second != part->GetGroupId()) {
-                        return false;
-                    }
+                if (!group.HasBridgeGroupState() || GetAuthorityPileId(state)) {
+                    continue;
                 }
+                const auto it = bridged.find(group.GetGroupID());
+                ForEachGroupPile(state, [&](TBridgePileId pile, const auto& part) {
+                    const size_t i = pile.GetPileIndex();
+                    if (i < epochs.size() && epochs[i] && epochs[i] != freshEpoch) {
+                        const auto *next = it != bridged.end() ? GetGroupPile(*it->second, pile) : nullptr;
+                        if (!next || next->GetGroupId() != part.GetGroupId()) {
+                            epochs[i] = freshEpoch;
+                        }
+                    }
+                });
             }
-            const auto *oldPart = FindPrimaryFenceGroup(current, primary);
-            const auto *newPart = FindPrimaryFenceGroup(proposed, primary);
-            return oldPart && newPart ? oldPart->GetGroupId() == newPart->GetGroupId() : oldPart == newPart;
+            return epochs;
         }
 
         void RetireLocalGetBlock(TActorId sender, const NKikimrBridge::TGroupState::TPile& part,

@@ -537,32 +537,34 @@ namespace NKikimr::NStorage {
         }
     }
 
-    void TInvokeRequestHandlerActor::FencePreviousPrimary(const NKikimrBlobStorage::TStorageConfig& proposed) {
+    void TInvokeRequestHandlerActor::FenceLocalGetBlockPiles(const NKikimrBlobStorage::TStorageConfig& proposed) {
         const auto& current = *Self->StorageConfig;
-        if (!current.GetClusterStateDetails().HasPrimaryLocalGetBlockEpoch()) {
-            return;
-        }
+        const auto& details = current.GetClusterStateDetails();
         using TState = NKikimrBridge::TClusterState;
         const auto& before = current.GetClusterState();
         const auto& after = proposed.GetClusterState();
-        const auto primary = TBridgePileId::FromProto(&before, &TState::GetPrimaryPile);
         auto retire = [&](TBridgePileId pile, ui32 through) {
-            if (const auto *part = NBridge::FindPrimaryFenceGroup(current, pile)) {
-                ++PendingPrimaryFences;
-                NBridge::RetireLocalGetBlock(SelfId(), *part, BridgePrimaryFenceTabletId, through);
+            if (const auto *part = NBridge::FindPileFenceGroup(current, pile)) {
+                ++PendingPileFences;
+                NBridge::RetireLocalGetBlock(SelfId(), *part, BridgePileFenceTabletId, through);
             }
         };
-        const auto& details = current.GetClusterStateDetails();
-        const ui64 epoch = details.GetPrimaryLocalGetBlockEpoch();
-        if (epoch && epoch <= Max<ui32>() && !NBridge::KeepsPrimaryLocalGetBlock(current, proposed) &&
-                !(BridgeFailover && NBridge::GetPileState(after, primary) == TState::DISCONNECTED)) {
-            retire(primary, epoch);
+        if (details.HasLocalGetBlock() || details.GetPrimaryLocalGetBlockEpoch()) {
+            const auto retained = NBridge::NextLocalGetBlockEpochs(current, proposed, /*freshEpoch=*/0);
+            for (size_t i = 0; i < before.PerPileStateSize(); ++i) {
+                const auto pile = TBridgePileId::FromPileIndex(i);
+                if (const ui32 epoch = NBridge::GetLocalGetBlockEpoch(current, pile); epoch &&
+                        !(BridgeFailover && NBridge::GetPileState(after, pile) == TState::DISCONNECTED) &&
+                        (i >= retained.size() || !retained[i])) {
+                    retire(pile, epoch);
+                }
+            }
         }
-        // Emergency failover relies on external isolation until the old primary can retire its grant on rejoin.
+        // Emergency failover relies on external isolation until each returning pile retires its own grant.
         for (const auto& sync : details.GetPileSyncState()) {
             using TSync = NKikimrBridge::TClusterStateDetails::TPileSyncState;
             const auto pile = TBridgePileId::FromProto(&sync, &TSync::GetBridgePileId);
-            if (const ui32 oldEpoch = sync.GetPrimaryLocalGetBlockEpochToRetire(); oldEpoch &&
+            if (const ui32 oldEpoch = sync.GetLocalGetBlockEpochToRetire(); oldEpoch &&
                     NBridge::GetPileState(before, pile) != TState::NOT_SYNCHRONIZED_2 &&
                     NBridge::GetPileState(after, pile) == TState::NOT_SYNCHRONIZED_2) {
                 retire(pile, oldEpoch);
@@ -572,29 +574,29 @@ namespace NKikimr::NStorage {
 
     void TInvokeRequestHandlerActor::Handle(TEvBlobStorage::TEvBlockResult::TPtr ev) {
         if (ev->Get()->Status != NKikimrProto::OK) {
-            throw TExNoQuorum() << "Failed to retire primary local GetBlock: " << ev->Get()->ToString();
+            throw TExNoQuorum() << "Failed to retire pile-local GetBlock: " << ev->Get()->ToString();
         }
-        if (!--PendingPrimaryFences) {
-            std::exchange(OnPrimaryFenced, {})();
+        if (!--PendingPileFences) {
+            std::exchange(OnPilesFenced, {})();
         }
     }
 
     void TInvokeRequestHandlerActor::StartPropositionImpl(NKikimrBlobStorage::TStorageConfig *config, bool mindPrev,
-            const NKikimrBlobStorage::TStorageConfig *propositionBase, bool fromBootstrap, bool primaryFenced) {
+            const NKikimrBlobStorage::TStorageConfig *propositionBase, bool fromBootstrap, bool pilesFenced) {
         YieldToQueuedFailover();
         if (!Self->HasConnectedNodeQuorum(*config)) {
             // we won't be able to have quorum for this configuration if we start proposing now
             throw TExNoQuorum() << "No quorum to start propose/commit configuration";
         }
 
-        if (!primaryFenced && !RecoveryProposition) {
-            FencePreviousPrimary(*config);
-            if (PendingPrimaryFences) {
+        if (!pilesFenced && !RecoveryProposition) {
+            FenceLocalGetBlockPiles(*config);
+            if (PendingPileFences) {
                 auto savedBase = propositionBase ? std::make_optional(*propositionBase) : std::nullopt;
-                OnPrimaryFenced = [this, config = *config, mindPrev, savedBase = std::move(savedBase), fromBootstrap,
+                OnPilesFenced = [this, config = *config, mindPrev, savedBase = std::move(savedBase), fromBootstrap,
                                    base = TStorageConfigMeta(*Self->StorageConfig)]() mutable {
                     if (base != TStorageConfigMeta(*Self->StorageConfig)) {
-                        throw TExRace() << "Configuration changed while retiring primary local GetBlock";
+                        throw TExRace() << "Configuration changed while retiring pile-local GetBlock";
                     }
                     StartPropositionImpl(&config, mindPrev, savedBase ? &*savedBase : nullptr, fromBootstrap, true);
                 };

@@ -255,7 +255,7 @@ namespace NKikimr {
                     mainGroupState->MutablePile()->RemoveLast(); // absent piles at the end are not stored
                 }
                 if (State.StorageConfig && StoragePool.BridgeMode && !NBridge::GetAuthorityPileId(*mainGroupState)) {
-                    mainGroupState->SetPrimaryLocalGetBlockEpoch(State.StorageConfig->GetClusterStateDetails().GetPrimaryLocalGetBlockEpoch());
+                    mainGroupState->SetLocalGetBlockGrant(NBridge::GetLatestLocalGetBlockEpoch(State.StorageConfig->GetClusterStateDetails()));
                 }
             }
 

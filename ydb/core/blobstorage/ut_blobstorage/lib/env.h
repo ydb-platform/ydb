@@ -529,6 +529,9 @@ struct TEnvironmentSetup {
                                 if (Runtime->GetAppDataBridgeConfig().GetEnablePrimaryLocalGetBlock()) {
                                     res << "    enable_primary_local_get_block: true\n";
                                 }
+                                if (Runtime->GetAppDataBridgeConfig().GetEnablePileLocalGetBlock()) {
+                                    res << "    enable_pile_local_get_block: true\n";
+                                }
                                 res << "    piles:\n";
                                 for (const auto& pile : Runtime->GetAppDataBridgeConfig().GetPiles()) {
                                     res << "    - name: " << pile.GetName() << "\n";

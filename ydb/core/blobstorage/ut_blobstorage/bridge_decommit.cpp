@@ -105,12 +105,12 @@ namespace {
         return res;
     }
 
-    TEnvironmentSetup::TSettings MakeBridgedSettings(const TFeatureFlags& flags = {}, bool primaryLocalGetBlock = false) {
+    TEnvironmentSetup::TSettings MakeBridgedSettings(const TFeatureFlags& flags = {}, bool pileLocalGetBlock = false) {
         return {
             .NodeCount = 16,
             .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
-            .PrepareRuntime = [primaryLocalGetBlock](TTestActorSystem& runtime) {
-                runtime.GetAppDataBridgeConfig().SetEnablePrimaryLocalGetBlock(primaryLocalGetBlock);
+            .PrepareRuntime = [pileLocalGetBlock](TTestActorSystem& runtime) {
+                runtime.GetAppDataBridgeConfig().SetEnablePileLocalGetBlock(pileLocalGetBlock);
             },
             .LocationGenerator = GetBridgedLocation,
             .SetupHive = true,
@@ -442,14 +442,19 @@ Y_UNIT_TEST_SUITE(BridgeDecommit) {
         CheckIntegrityAfterDecommit(true);
     }
 
-    Y_UNIT_TEST(DecommitWaitsForPrimaryLocalGetBlockFence) {
+    Y_UNIT_TEST(DecommitWaitsForEveryLivePileFence) {
         TEnvironmentSetup env(MakeBridgedSettings({}, true));
         TDataChecker checker(env);
         const ui32 groupId = PrepareBridgedCluster(env, checker);
         SetupSchemeCacheStub(env);
         TFilterChain chain(env);
-        auto& fence = chain.AddHold([](IEventHandle& ev) {
-            return ev.GetTypeRewrite() == TEvBlobStorage::EvBlock && ev.Get<TEvBlobStorage::TEvBlock>()->TabletId == BridgeGroupFenceTabletId;
+        const auto parts = GetPileGroups(env, groupId);
+        auto& fence = chain.AddHold([&](IEventHandle& ev) {
+            if (ev.GetTypeRewrite() != TEvBlobStorage::EvVBlock) {
+                return false;
+            }
+            const auto& record = ev.Get<TEvBlobStorage::TEvVBlock>()->Record;
+            return record.GetTabletId() == BridgeGroupFenceTabletId && record.GetVDiskID().GetGroupID() == parts.at(1);
         });
         const auto response = DecommitGroup(env, groupId);
         UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
@@ -471,6 +476,7 @@ Y_UNIT_TEST_SUITE(BridgeDecommit) {
         bool confirmed = false;
         bool failFence = true;
         ui32 failures = 0;
+        ui32 replies = 0;
         auto& delayed = chain.AddHold([&](IEventHandle& ev) {
             if (ev.GetTypeRewrite() == TEvBlobStorage::EvBlock && ev.Get<TEvBlobStorage::TEvBlock>()->TabletId == BridgeGroupFenceTabletId) {
                 controller = ev.Sender;
@@ -482,7 +488,7 @@ Y_UNIT_TEST_SUITE(BridgeDecommit) {
             if (controller && ev->GetRecipientRewrite() == controller && ev->GetTypeRewrite() == TEvBlobStorage::EvBlockResult) {
                 if (ui32(ev->Cookie) == cancelled) {
                     confirmed = ev->Get<TEvBlobStorage::TEvBlockResult>()->Status == NKikimrProto::OK;
-                } else if (ui32(ev->Cookie) == retrying && failFence) {
+                } else if (ui32(ev->Cookie) == retrying && failFence && ++replies % env.Settings.NumPiles == 1) {
                     ev->Get<TEvBlobStorage::TEvBlockResult>()->Status = NKikimrProto::ERROR;
                     ++failures;
                     UNIT_ASSERT_C(failures <= 2, "fence retried before the scheduled mode check");
@@ -513,11 +519,11 @@ Y_UNIT_TEST_SUITE(BridgeDecommit) {
         });
         lookup.WaitForHeld();
         env.Sim(TDuration::Minutes(1));
-        UNIT_ASSERT(!GetGroupInfo(env, retrying).GetBridgeGroupState().GetPrimaryLocalGetBlockEpoch());
+        UNIT_ASSERT(!GetGroupInfo(env, retrying).GetBridgeGroupState().GetLocalGetBlockGrant());
         response = RecommissionGroup(env, retrying);
         UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
         WaitUntil(env, [&] {
-            return GetGroupInfo(env, retrying).GetBridgeGroupState().GetPrimaryLocalGetBlockEpoch() != 0;
+            return GetGroupInfo(env, retrying).GetBridgeGroupState().GetLocalGetBlockGrant() != 0;
         }, "local confirmations restored after cancelling decommit");
     }
 

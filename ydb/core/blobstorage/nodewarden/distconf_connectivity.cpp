@@ -34,7 +34,7 @@ namespace NKikimr::NStorage {
         // the payload is sent with the key of the bridge feature level the config requires; older versions don't know the
         // keys of the levels they don't support, so they treat such peer as not bridge-capable one and neither connect,
         // nor take its configuration
-        static constexpr std::array<TStringBuf, 8> DistconfKeys{
+        static constexpr std::array<TStringBuf, 9> DistconfKeys{
             "distconf",
             "distconf-pile-list-changed", // BridgeFeatureLevelPileList
             "distconf-pile-ops", // BridgeFeatureLevelPileOps
@@ -43,6 +43,7 @@ namespace NKikimr::NStorage {
             "distconf-rollback", // BridgeFeatureLevelRollback
             "distconf-hot-standby", // BridgeFeatureLevelHotStandby
             "distconf-primary-local-get-block", // BridgeFeatureLevelPrimaryLocalGetBlock
+            "distconf-pile-local-get-block", // BridgeFeatureLevelPileLocalGetBlock
         };
         static_assert(DistconfKeys.size() == BridgeFeatureLevel + 1);
 

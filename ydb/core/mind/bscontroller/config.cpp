@@ -748,7 +748,7 @@ namespace NKikimr::NBsController {
                 const bool decommitCancelled = base && base->second->DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::PENDING
                     && cur->DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::NONE;
                 if (cur->BridgeGroupInfo->GetBridgeGroupState().GetAuthorityPileId() ||
-                        (decommitCancelled && StorageConfig && StorageConfig->GetClusterStateDetails().GetPrimaryLocalGetBlockEpoch())) {
+                        (decommitCancelled && StorageConfig && NBridge::GetLatestLocalGetBlockEpoch(StorageConfig->GetClusterStateDetails()))) {
                     state.Callbacks.push_back([this] { CheckBridgeGroupModes(); });
                     break;
                 }

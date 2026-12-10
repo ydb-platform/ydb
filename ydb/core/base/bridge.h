@@ -77,11 +77,15 @@ namespace NKikimr {
 
     namespace NBridge {
 
-        // The local part of static group zero stores the primary retirement record for this pile.
-        const NKikimrBridge::TGroupState::TPile* FindPrimaryFenceGroup(
+        ui32 GetLocalGetBlockEpoch(const NKikimrBlobStorage::TStorageConfig& config, TBridgePileId pileId);
+        ui64 GetLatestLocalGetBlockEpoch(const NKikimrBridge::TClusterStateDetails& details);
+
+        // The local part of static group zero stores the retirement record for this pile.
+        const NKikimrBridge::TGroupState::TPile* FindPileFenceGroup(
             const NKikimrBlobStorage::TStorageConfig& config, TBridgePileId pileId);
-        bool KeepsPrimaryLocalGetBlock(const NKikimrBlobStorage::TStorageConfig& current,
-            const NKikimrBlobStorage::TStorageConfig& proposed);
+        // Returns one epoch per proposed pile. Pass zero for freshEpoch to obtain only grants that survive the change.
+        std::vector<ui32> NextLocalGetBlockEpochs(const NKikimrBlobStorage::TStorageConfig& current,
+            const NKikimrBlobStorage::TStorageConfig& proposed, ui32 freshEpoch);
         void RetireLocalGetBlock(TActorId sender, const NKikimrBridge::TGroupState::TPile& part,
             ui64 fenceTabletId, ui32 throughGeneration, ui64 cookie = 0);
 

@@ -238,7 +238,7 @@ namespace NKikimr {
             size_t Index;
             bool IsGetFallback;
             bool IsStandbyGet;
-            bool IsPrimaryFence;
+            bool IsPileFence;
         };
 
         struct TRequest
@@ -371,7 +371,7 @@ namespace NKikimr {
             };
 
             struct TLocalConfirmState {
-                ui32 PrimaryEpoch;
+                ui32 PileEpoch;
                 std::optional<ui32> BlockedGeneration;
             };
 
@@ -1011,13 +1011,13 @@ namespace NKikimr {
                     // While both grants are live, every completed tablet block intersects this pile's data quorum.
                     auto& original = static_cast<TEvBlobStorage::TEvGetBlock&>(*OriginalRequest);
                     if (ev->Status != NKikimrProto::OK || !ev->BridgeGroupFence ||
-                            (payload.IsPrimaryFence ? ev->BlockedGeneration >= local->PrimaryEpoch :
+                            (payload.IsPileFence ? ev->BlockedGeneration >= local->PileEpoch :
                                 *ev->BridgeGroupFence >= Info->GroupGeneration)) {
                         original.IsLeaderConfirmation = false;
                         RestartNeeded = true;
                         return nullptr;
                     }
-                    if (!payload.IsPrimaryFence) {
+                    if (!payload.IsPileFence) {
                         local->BlockedGeneration = ev->BlockedGeneration;
                     }
                     if (ResponsesPending) {
@@ -1300,7 +1300,8 @@ namespace NKikimr {
 
         std::shared_ptr<const NKikimrBlobStorage::TStorageConfig> StorageConfig;
         TBridgeInfo::TPtr BridgeInfo;
-        const NKikimrBridge::TGroupState::TPile *LocalPrimaryFence = nullptr; // points into StorageConfig
+        const NKikimrBridge::TGroupState::TPile *LocalPileFence = nullptr; // points into StorageConfig
+        ui32 LocalPileEpoch = 0;
         bool NotCapableReported = false;
 
         std::deque<std::unique_ptr<IEventHandle>> PendingQ;
@@ -1490,15 +1491,15 @@ namespace NKikimr {
         void Handle(TEvNodeWardenStorageConfig::TPtr ev) {
             StorageConfig = std::move(ev->Get()->Config);
             const TBridgeInfo::TPtr prevBridgeInfo = std::exchange(BridgeInfo, std::move(ev->Get()->BridgeInfo));
-            LocalPrimaryFence = nullptr;
-            if (StorageConfig && BridgeInfo && BridgeInfo->SelfNodePile && BridgeInfo->SelfNodePile == BridgeInfo->PrimaryPile &&
-                    BridgeInfo->PrimaryPile->Type == NKikimrBridge::REGULAR) {
+            LocalPileFence = nullptr;
+            if (StorageConfig && BridgeInfo && BridgeInfo->SelfNodePile && BridgeInfo->SelfNodePile->Type == NKikimrBridge::REGULAR) {
                 const auto& details = StorageConfig->GetClusterStateDetails();
-                const ui64 epoch = details.GetPrimaryLocalGetBlockEpoch();
-                if (epoch && epoch <= StorageConfig->GetGeneration() && epoch <= Max<ui32>() && !NBridge::IsRollbackPending(details)) {
-                    if (const auto *part = NBridge::FindPrimaryFenceGroup(*StorageConfig, BridgeInfo->PrimaryPile->BridgePileId);
+                const ui32 epoch = NBridge::GetLocalGetBlockEpoch(*StorageConfig, BridgeInfo->SelfNodePile->BridgePileId);
+                if (epoch && epoch <= StorageConfig->GetGeneration() && !NBridge::IsRollbackPending(details)) {
+                    if (const auto *part = NBridge::FindPileFenceGroup(*StorageConfig, BridgeInfo->SelfNodePile->BridgePileId);
                             part && part->GetStage() == NKikimrBridge::TGroupState::SYNCED) {
-                        LocalPrimaryFence = part;
+                        LocalPileFence = part;
+                        LocalPileEpoch = epoch;
                     }
                 }
             }
@@ -1782,14 +1783,13 @@ namespace NKikimr {
             bool hasTrustedPile = false;
             bool reachesAuthority = !authorityPileId;
 
-            const NKikimrBridge::TGroupState::TPile *primaryFence = nullptr;
+            const NKikimrBridge::TGroupState::TPile *pileFence = nullptr;
             if constexpr (std::is_same_v<TEvent, TEvBlobStorage::TEvGetBlock>) {
-                const ui64 epoch = StorageConfig->GetClusterStateDetails().GetPrimaryLocalGetBlockEpoch();
-                if (ev->Get()->IsLeaderConfirmation && LocalPrimaryFence && !authorityPileId && Info->GroupGeneration
-                        && (!IsDynamicGroup(GroupId) || state.GetPrimaryLocalGetBlockEpoch() == epoch)
+                if (ev->Get()->IsLeaderConfirmation && LocalPileFence && !authorityPileId && Info->GroupGeneration
+                        && (!IsDynamicGroup(GroupId) || LocalPileEpoch <= state.GetLocalGetBlockGrant())
                         && Info->DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::NONE
-                        && PartHoldsEverything(state, *BridgeInfo->PrimaryPile, authorityPileId)) {
-                    primaryFence = LocalPrimaryFence;
+                        && PartHoldsEverything(state, *BridgeInfo->SelfNodePile, authorityPileId)) {
+                    pileFence = LocalPileFence;
                 }
             }
 
@@ -1809,7 +1809,7 @@ namespace NKikimr {
 
             NBridge::ForEachGroupPile(state, [&](TBridgePileId bridgePileId,
                     const NKikimrBridge::TGroupState::TPile& groupPileInfo) {
-                if (primaryFence && bridgePileId != BridgeInfo->PrimaryPile->BridgePileId) {
+                if (pileFence && bridgePileId != BridgeInfo->SelfNodePile->BridgePileId) {
                     return;
                 }
                 if (!IsPileInDataQuorum(bridgePileId)) {
@@ -1889,14 +1889,13 @@ namespace NKikimr {
             request->BridgeInfo = BridgeInfo;
             request->RoutingBudget = routingBudget;
             if constexpr (std::is_same_v<TEvent, TEvBlobStorage::TEvGetBlock>) {
-                if (primaryFence) {
-                    request->State = TRequest::TLocalConfirmState{
-                        static_cast<ui32>(StorageConfig->GetClusterStateDetails().GetPrimaryLocalGetBlockEpoch()), {}};
-                    auto fence = std::make_unique<TEvent>(BridgePrimaryFenceTabletId, originalRequest.Deadline);
+                if (pileFence) {
+                    request->State = TRequest::TLocalConfirmState{LocalPileEpoch, {}};
+                    auto fence = std::make_unique<TEvent>(BridgePileFenceTabletId, originalRequest.Deadline);
                     fence->ReadBridgeGroupFence = true;
                     auto& data = static_cast<TEvent&>(*std::get<1>(subrequests.front()));
                     data.ReadBridgeGroupFence = true;
-                    SendQuery(request, BridgeInfo->PrimaryPile->BridgePileId, std::move(fence), {.IsPrimaryFence = true}, {}, primaryFence);
+                    SendQuery(request, BridgeInfo->SelfNodePile->BridgePileId, std::move(fence), {.IsPileFence = true}, {}, pileFence);
                 }
             }
             if constexpr (std::is_same_v<TEvent, TEvBlobStorage::TEvGet>) {

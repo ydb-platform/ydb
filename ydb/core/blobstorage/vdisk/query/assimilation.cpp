@@ -132,7 +132,7 @@ namespace NKikimr {
         void Process(TBlockIter<IsForward>& iter) {
             const TKeyBlock& key = iter;
             const TMemRecBlock& memRec = iter;
-            if (key.TabletId == BridgePrimaryFenceTabletId || key.TabletId == BridgeGroupFenceTabletId) {
+            if (key.TabletId == BridgePileFenceTabletId || key.TabletId == BridgeGroupFenceTabletId) {
                 iter.Next();
                 return;
             }

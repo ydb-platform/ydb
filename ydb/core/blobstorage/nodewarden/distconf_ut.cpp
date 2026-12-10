@@ -1098,34 +1098,63 @@ Y_UNIT_TEST_SUITE(TDistconfNodeRoleTest) {
         }
     }
 
-    Y_UNIT_TEST(PrimaryLocalGetBlockActivationAndDisable) {
+    Y_UNIT_TEST(LocalGetBlockActivationAndDisable) {
         auto config = MakeTwoPileBridgedConfig("pile0", "pile1");
         NKikimrConfig::TBridgeConfig bridge;
         bridge.AddPiles()->SetName("pile0");
         bridge.AddPiles()->SetName("pile1");
-        UNIT_ASSERT(!config.GetClusterStateDetails().HasPrimaryLocalGetBlockEpoch());
-        auto apply = [&](bool enabled) {
-            bridge.SetEnablePrimaryLocalGetBlock(enabled);
+        const auto a = TBridgePileId::FromPileIndex(0);
+        const auto b = TBridgePileId::FromPileIndex(1);
+        auto apply = [&](bool primary, bool allPiles) {
+            bridge.SetEnablePrimaryLocalGetBlock(primary);
+            bridge.SetEnablePileLocalGetBlock(allPiles);
             auto next = config;
-            bool pileListChanged = false;
-            auto error = NStorage::UpdatePileRegistry(bridge, &next, &bridge, &bridge, &pileListChanged);
+            bool listChanged = false;
+            auto error = NStorage::UpdatePileRegistry(bridge, &next, &bridge, &bridge, &listChanged);
             UNIT_ASSERT_C(!error, error.value_or(TString()));
+            UNIT_ASSERT(!listChanged);
             next.SetGeneration(config.GetGeneration() + 1);
             error = NStorage::TDistributedConfigKeeper::TransformConfigBeforeCommit(&next, config);
             UNIT_ASSERT_C(!error, error.value_or(TString()));
-            UNIT_ASSERT_VALUES_EQUAL(NStorage::GetRequiredBridgeFeatureLevel(next), ui32(NStorage::BridgeFeatureLevelPrimaryLocalGetBlock));
             config.Swap(&next);
-            return config.GetClusterStateDetails().GetPrimaryLocalGetBlockEpoch();
         };
-        const auto first = apply(true);
+
+        UNIT_ASSERT(!config.GetClusterStateDetails().HasPrimaryLocalGetBlockEpoch());
+        apply(true, false);
+        const ui32 first = NBridge::GetLocalGetBlockEpoch(config, a);
         UNIT_ASSERT_VALUES_EQUAL(first, config.GetGeneration());
-        UNIT_ASSERT_VALUES_EQUAL(apply(true), first);
-        UNIT_ASSERT_VALUES_EQUAL(apply(false), 0);
+        apply(true, false);
+        UNIT_ASSERT_VALUES_EQUAL(NBridge::GetLocalGetBlockEpoch(config, a), first);
+        UNIT_ASSERT_VALUES_EQUAL(NStorage::GetRequiredBridgeFeatureLevel(config), ui32(NStorage::BridgeFeatureLevelPrimaryLocalGetBlock));
+        apply(false, false);
         UNIT_ASSERT(config.GetClusterStateDetails().HasPrimaryLocalGetBlockEpoch());
+        UNIT_ASSERT_VALUES_EQUAL(NBridge::GetLocalGetBlockEpoch(config, a), 0);
+        auto incompatible = config;
+        incompatible.MutableClusterStateDetails()->MutablePileRegistry()->SetRequiredFeatureLevel(NStorage::BridgeFeatureLevelHotStandby);
+        UNIT_ASSERT(NStorage::ValidateConfig(incompatible));
+        apply(true, false);
+        const ui32 primaryEpoch = NBridge::GetLocalGetBlockEpoch(config, a);
+        UNIT_ASSERT(primaryEpoch > first);
+        UNIT_ASSERT_VALUES_EQUAL(NBridge::GetLocalGetBlockEpoch(config, b), 0);
+        apply(true, true);
+        const ui32 epoch = NBridge::GetLocalGetBlockEpoch(config, a);
+        UNIT_ASSERT(epoch > primaryEpoch);
+        UNIT_ASSERT_VALUES_EQUAL(NBridge::GetLocalGetBlockEpoch(config, b), epoch);
+        UNIT_ASSERT_VALUES_EQUAL(config.GetClusterStateDetails().GetPrimaryLocalGetBlockEpoch(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(NStorage::GetRequiredBridgeFeatureLevel(config), ui32(NStorage::BridgeFeatureLevelPileLocalGetBlock));
         auto downgrade = config;
-        downgrade.MutableClusterStateDetails()->MutablePileRegistry()->SetRequiredFeatureLevel(NStorage::BridgeFeatureLevelHotStandby);
+        downgrade.MutableClusterStateDetails()->MutablePileRegistry()->SetRequiredFeatureLevel(NStorage::BridgeFeatureLevelPrimaryLocalGetBlock);
         UNIT_ASSERT(NStorage::ValidateConfig(downgrade));
-        UNIT_ASSERT(apply(true) > first);
+        apply(false, true);
+        UNIT_ASSERT_VALUES_EQUAL(NBridge::GetLocalGetBlockEpoch(config, a), epoch);
+        UNIT_ASSERT_VALUES_EQUAL(NBridge::GetLocalGetBlockEpoch(config, b), epoch);
+        apply(false, false);
+        UNIT_ASSERT_VALUES_EQUAL(NBridge::GetLocalGetBlockEpoch(config, a), 0);
+        UNIT_ASSERT_VALUES_EQUAL(NBridge::GetLocalGetBlockEpoch(config, b), 0);
+        UNIT_ASSERT_VALUES_EQUAL(NStorage::GetRequiredBridgeFeatureLevel(config), ui32(NStorage::BridgeFeatureLevelPileLocalGetBlock));
+        apply(true, false);
+        UNIT_ASSERT(NBridge::GetLocalGetBlockEpoch(config, a) > epoch);
+        UNIT_ASSERT_VALUES_EQUAL(NBridge::GetLocalGetBlockEpoch(config, b), 0);
     }
 
     Y_UNIT_TEST(NonUniformStorageActivationValidation) {

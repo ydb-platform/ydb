@@ -574,6 +574,10 @@ namespace NKikimr::NStorage {
             }
         }
 
+        if (config.GetClusterStateDetails().HasLocalGetBlock() &&
+                (!config.HasClusterState() || GetRequiredBridgeFeatureLevel(config) < BridgeFeatureLevelPileLocalGetBlock)) {
+            return "pile-local GetBlock requires a compatible bridge configuration";
+        }
         if (config.GetClusterStateDetails().HasPrimaryLocalGetBlockEpoch() &&
                 (!config.HasClusterState() || GetRequiredBridgeFeatureLevel(config) < BridgeFeatureLevelPrimaryLocalGetBlock)) {
             return "primary-local GetBlock requires a compatible bridge configuration";

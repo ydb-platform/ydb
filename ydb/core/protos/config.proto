@@ -3654,6 +3654,8 @@ message TBridgeConfig {
     optional bool EnableNonUniformStorage = 2 [default = false];
     // Let tablets in PRIMARY confirm their read leases using local storage quorums.
     optional bool EnablePrimaryLocalGetBlock = 3 [default = false];
+    // Let tablets in every synchronized regular pile confirm their read leases using local storage quorums.
+    optional bool EnablePileLocalGetBlock = 4 [default = false];
 }
 
 message TLabel {

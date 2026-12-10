@@ -380,23 +380,22 @@ namespace NKikimr::NStorage {
                 if (bridgePileId.GetPileIndex() != pileIndex) {
                     continue;
                 }
-                epochToRetire = item.GetPrimaryLocalGetBlockEpochToRetire();
+                epochToRetire = item.GetLocalGetBlockEpochToRetire();
                 details->MutablePileSyncState()->DeleteSubrange(i, 1);
                 break;
             }
             const auto& old = *Self->StorageConfig;
-            const ui64 epoch = old.GetClusterStateDetails().GetPrimaryLocalGetBlockEpoch();
             const auto pile = TBridgePileId::FromPileIndex(pileIndex);
-            if (BridgeFailover && epoch && epoch <= Max<ui32>() && Self->BridgeInfo->PrimaryPile->BridgePileId == pile &&
+            if (BridgeFailover &&
                     clusterState->GetPerPileState(pileIndex) == NKikimrBridge::TClusterState::DISCONNECTED &&
-                    NBridge::FindPrimaryFenceGroup(old, pile)) {
-                epochToRetire = epoch;
+                    NBridge::FindPileFenceGroup(old, pile)) {
+                epochToRetire = Max(epochToRetire, NBridge::GetLocalGetBlockEpoch(old, pile));
             }
             auto *state = details->AddPileSyncState();
             pile.CopyToProto(state, &std::decay_t<decltype(*state)>::SetBridgePileId);
             state->SetBecameUnsyncedGeneration(clusterState->GetGeneration());
             state->SetUnsyncedBSC(true);
-            state->SetPrimaryLocalGetBlockEpochToRetire(epochToRetire);
+            state->SetLocalGetBlockEpochToRetire(epochToRetire);
             return *state;
         };
 

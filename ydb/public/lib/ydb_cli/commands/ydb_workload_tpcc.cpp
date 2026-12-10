@@ -212,6 +212,10 @@ void TCommandTPCCRun::Config(TConfig& config) {
             .RequiredArgument("INT").StoreResult(&RunConfig->MaxInflight).DefaultValue(RunConfig->MaxInflight);
 
     config.Opts->AddLongOption(
+        "adaptive-inflight", "Tune the number of concurrent transactions during warmup, then keep it fixed during measurement. Uses max-sessions as the upper bound.")
+            .Optional().StoreTrue(&RunConfig->AdaptiveInflight);
+
+    config.Opts->AddLongOption(
         "threads", TStringBuilder() << "Number of threads executing queries (default: auto)")
             .RequiredArgument("INT").StoreResult(&RunConfig->ThreadCount);
 

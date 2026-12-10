@@ -12,7 +12,7 @@ from ydb.tests.olap.lib.tpcc_deviation import (
     key_measurement_specs,
 )
 from ydb.tests.olap.lib.allure_utils import time_interval_str
-from ydb.tests.olap.lib.utils import get_external_param
+from ydb.tests.olap.lib.utils import external_param_is_true, get_external_param
 from ydb.tests.olap.lib.ydb_cli import YdbCliHelper, TxMode
 from ydb.tests.olap.lib.workload_result import ErrorArea
 from ydb.tests.olap.scenario.helpers.scenario_tests_helper import ScenarioTestHelper
@@ -198,7 +198,8 @@ class TpccSuiteBase(LoadSuiteBase):
             warmup=self.warmup_s,
             warehouses=self.warehouses,
             threads=self.threads,
-            tx_mode=self.tx_mode
+            tx_mode=self.tx_mode,
+            adaptive_inflight=external_param_is_true('tpcc-adaptive-inflight'),
         )[self.get_users()[0]]
         end_time = time()
         verify_errors = type(self).check_nodes_verifies_with_timing(result.start_time, end_time)

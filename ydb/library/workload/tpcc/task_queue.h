@@ -105,6 +105,7 @@ public:
     virtual void CollectStats(size_t threadIndex, TThreadStats& dst) = 0;
 
     virtual size_t GetRunningCount() const = 0;
+    virtual void SetInflightLimit(size_t limit) = 0;
 };
 
 std::unique_ptr<ITaskQueue> CreateTaskQueue(

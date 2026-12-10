@@ -405,11 +405,11 @@ import {createInMemoryMetricsClient,parseQuery,formatQuery,metricMatcher} from '
   $('legend').replaceChildren();$('count').textContent=list.length+' / '+series.length+' series'+(limited?' (matching series limited)':'');
   list.forEach((s,index)=>{const r=document.createElement('tr');if(hidden.has(s.key))r.className='imm-legend-hidden';const c=document.createElement('td'),check=document.createElement('input');check.type='checkbox';check.checked=!hidden.has(s.key);check.setAttribute('aria-label','Show '+(s.display));
    check.addEventListener('click',e=>{const anchor=list.findIndex(line=>line.key===lastToggle);if(e.shiftKey&&anchor!==-1){for(let i=Math.min(index,anchor);i<=Math.max(index,anchor);i++)check.checked?hidden.delete(list[i].key):hidden.add(list[i].key);}else check.checked?hidden.delete(s.key):hidden.add(s.key);lastToggle=s.key;draw();});c.append(check);r.append(c);
-   const seriesName=(s.format??settingsFor(s.queryId).format)?s.display:s.queryLabel+' · '+s.metric;
+   const seriesName=(s.format??settingsFor(s.queryId).format)?s.display:s.queryLabel+' \u00b7 '+s.metric;
    const name=text('td',seriesName,'imm-legend-name'),dot=text('span','','imm-dot');dot.style.background=s.color;name.prepend(dot);r.append(name);
    for(const labelName of labelNames){
     const values=s.labelValues.filter(label=>label.name===labelName).map(label=>label.value);
-    r.append(text('td',values.length?values.join(', '):'—'));
+    r.append(text('td',values.length?values.join(', '):'\u2014'));
    }
    for(const f of ['last','min','max','avg'])r.append(text('td',formatMetricValue(s.stat[f],settingsFor(s.queryId))));
    r.append(text('td',s.stat.count+' / '+(!s.readable?'Unsupported':s.closed?'Closed':s.points.length?'Active':'No retained samples')+(s.truncated?' / truncated':'')));$('legend').append(r);

@@ -157,7 +157,7 @@ bool Validate(const TParsedTokenList& query, const TParsedTokenList& formattedQu
             if (inToken.Name != outToken.Name) {
                 return false;
             }
-            if (IsProbablyKeyword(inToken)) {
+            if (inToken.Name == "TSKIP" || IsProbablyKeyword(inToken)) {
                 if (!AsciiEqualsIgnoreCase(inToken.Content, outToken.Content)) {
                     return false;
                 }
@@ -3706,9 +3706,8 @@ THashSet<TString> GetKeywords() {
         auto after = s.substr(pos1 + 1, pos2 - pos1 - 1);
         SubstGlobal(after, " ", "");
         SubstGlobal(after, "'", "");
-        if (after == before) {
-            // Cerr << before << "\n";
-            res.insert(before);
+        if (after == before || (before.StartsWith("T") && after == TStringBuf(before).substr(1))) {
+            res.insert(after);
         }
     }
 

@@ -40,7 +40,8 @@ struct TTestActorFactory: public NFq::NRowDispatcher::IActorFactory {
         NActors::TActorId /*rowDispatcherActorId*/, NActors::TActorId /*compileServiceActorId*/, ui32 /*partitionId*/, NYdb::TDriver /*driver*/,
         std::shared_ptr<NYdb::ICredentialsProviderFactory> /*credentialsProviderFactory*/, const ::NMonitoring::TDynamicCounterPtr& /*counters*/,
         const ::NMonitoring::TDynamicCounterPtr& /*counters*/, const NYql::IPqStaticGateway::TPtr& /*pqGateway*/, ui64 /*maxBufferSize*/,
-        bool /*enableStreamingQueriesCounters*/) const override {
+        bool /*enableStreamingQueriesCounters*/, NYql::NDq::IDqSchedulableWorkFactoryPtr workFactory) const override {
+        LastWorkFactory = std::move(workFactory);
         auto actorId = Runtime.AllocateEdgeActor();
         ActorIds.push(actorId);
         return actorId;
@@ -48,6 +49,7 @@ struct TTestActorFactory: public NFq::NRowDispatcher::IActorFactory {
 
     NActors::TTestActorRuntime& Runtime;
     mutable TQueue<NActors::TActorId> ActorIds;
+    mutable NYql::NDq::IDqSchedulableWorkFactoryPtr LastWorkFactory;
 };
 
 class TFixture: public NUnitTest::TBaseFixture {
@@ -320,6 +322,7 @@ Y_UNIT_TEST_SUITE(RowDispatcherTests) {
         Runtime.GetAppData().KqpComputeScheduler->UpdateConfiguration(std::move(config));
         ExpectStartSessionAck(ReadActorId2);
         ExpectStartSession(ExpectRegisterTopicSession());
+        UNIT_ASSERT(TestActorFactory->LastWorkFactory);
         UNIT_ASSERT(TestActorFactory->ActorIds.empty());
         UNIT_ASSERT_VALUES_EQUAL(Gateway->Calls, 1);
     }

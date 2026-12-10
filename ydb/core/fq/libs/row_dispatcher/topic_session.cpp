@@ -2,6 +2,7 @@
 
 #include <ydb/core/base/appdata_fwd.h>
 #include <ydb/core/base/feature_flags.h>
+#include <ydb/core/kqp/runtime/scheduler/kqp_schedulable_task.h>
 #include <ydb/core/fq/libs/metrics/sanitize_label.h>
 #include <ydb/core/fq/libs/row_dispatcher/events/data_plane.h>
 #include <ydb/core/fq/libs/row_dispatcher/format_handler/format_handler.h>
@@ -11,6 +12,7 @@
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/yql/dq/actors/dq.h>
+#include <ydb/library/yql/providers/common/message_stream/async_io/read_actor.h>
 #include <ydb/library/yql/providers/pq/common/pq_events_processor.h>
 #include <ydb/library/yql/providers/pq/gateway/clients/message_stream/yql_pq_message_stream_client.h>
 
@@ -93,7 +95,7 @@ struct TEvPrivate {
         EvCreateSession,
         EvSendStatistic,
         EvReconnectSession,
-        EvExecuteTopicEvent,
+        EvResumeWork,
         EvGetEventByTimerEvent,
         EvEnd
     };
@@ -109,8 +111,12 @@ struct TEvPrivate {
 
     struct TEvReconnectSession: public TEventLocal<TEvReconnectSession, EvReconnectSession> {};
 
-    struct TEvExecuteTopicEvent: public NYql::TTopicEventBase<TEvExecuteTopicEvent, EvExecuteTopicEvent> {
-        using TTopicEventBase::TTopicEventBase;
+    struct TEvResumeWork: TEventLocal<TEvResumeWork, EvResumeWork> {
+        explicit TEvResumeWork(ui64 generation)
+            : Generation(generation)
+        {}
+
+        const ui64 Generation;
     };
 
     struct TEvGetEventByTimerEvent: public TEventLocal<TEvGetEventByTimerEvent, EvGetEventByTimerEvent> {};
@@ -127,7 +133,7 @@ struct TDecompressionException: public yexception {
     }
 };
 
-class TTopicSession: public TActorBootstrapped<TTopicSession>, NYql::TTopicEventProcessor<TEvPrivate::TEvExecuteTopicEvent> {
+class TTopicSession: public TActorBootstrapped<TTopicSession>, NYql::TTopicEventProcessor<NMessageStream::TEvExecuteMessageStreamCallback> {
 private:
     using TBase = TActorBootstrapped<TTopicSession>;
 
@@ -360,6 +366,10 @@ private:
     TString LogPrefix;
 
     // State
+    NMessageStream::NInternal::TMessageStreamCpuQuota CpuQuota;
+    std::queue<std::function<void()>> PendingWork;
+    ui64 ResumeGeneration = 0;
+    bool TimerReadPending = false;
     bool InflightReconnect = false;
     TDuration ReconnectPeriod;
 
@@ -394,7 +404,7 @@ public:
         TActorId compileServiceActorId, ui32 partitionId, NYdb::TDriver driver,
         std::shared_ptr<NYdb::ICredentialsProviderFactory> credentialsProviderFactory, const ::NMonitoring::TDynamicCounterPtr& counters,
         const ::NMonitoring::TDynamicCounterPtr& countersRoot, const NYql::IPqStaticGateway::TPtr& pqGateway, ui64 maxBufferSize,
-        bool enableStreamingQueriesCounters);
+        bool enableStreamingQueriesCounters, NYql::NDq::IDqSchedulableWorkFactoryPtr workFactory);
 
     void Bootstrap();
     void PassAway() override;
@@ -419,6 +429,11 @@ private:
     TInstant GetMinStartingMessageTimestamp() const;
     void StartClientSession(TClientsInfo& info);
 
+    void QueueWork(std::function<void()> work);
+    void ExecuteNextWork();
+    void Handle(NMessageStream::TEvExecuteMessageStreamCallback::TPtr& ev);
+    void Handle(TEvPrivate::TEvResumeWork::TPtr& ev);
+    void Handle(TEvents::TEvWakeup::TPtr& ev);
     void Handle(TEvPrivate::TEvPqEventsReady::TPtr&);
     void Handle(TEvPrivate::TEvCreateSession::TPtr&);
     void Handle(TEvPrivate::TEvReconnectSession::TPtr&);
@@ -440,7 +455,9 @@ private:
 
 private:
     STRICT_STFUNC_EXC(StateFunc,
-        hFunc(TEvPrivate::TEvExecuteTopicEvent, HandleTopicEvent);
+        hFunc(NMessageStream::TEvExecuteMessageStreamCallback, Handle);
+        hFunc(TEvPrivate::TEvResumeWork, Handle);
+        hFunc(TEvents::TEvWakeup, Handle);
         hFunc(TEvPrivate::TEvPqEventsReady, Handle);
         hFunc(TEvPrivate::TEvCreateSession, Handle);
         hFunc(TEvPrivate::TEvSendStatistic, Handle);
@@ -456,7 +473,9 @@ private:
 
     STRICT_STFUNC_EXC(ErrorState,
         cFunc(TEvents::TEvPoisonPill::EventType, PassAway);
-        hFunc(TEvPrivate::TEvExecuteTopicEvent, HandleTopicEvent);
+        hFunc(NMessageStream::TEvExecuteMessageStreamCallback, Handle);
+        hFunc(TEvPrivate::TEvResumeWork, Handle);
+        hFunc(TEvents::TEvWakeup, Handle);
         IgnoreFunc(TEvPrivate::TEvPqEventsReady);
         IgnoreFunc(TEvPrivate::TEvCreateSession);
         IgnoreFunc(TEvRowDispatcher::TEvGetNextBatch);
@@ -475,7 +494,7 @@ TTopicSession::TTopicSession(const TString& readGroup, const TString& topicPath,
     TActorId compileServiceActorId, ui32 partitionId, NYdb::TDriver driver,
     std::shared_ptr<NYdb::ICredentialsProviderFactory> credentialsProviderFactory, const ::NMonitoring::TDynamicCounterPtr& counters,
     const ::NMonitoring::TDynamicCounterPtr& countersRoot, const NYql::IPqStaticGateway::TPtr& pqGateway, ui64 maxBufferSize,
-    bool enableStreamingQueriesCounters)
+    bool enableStreamingQueriesCounters, NYql::NDq::IDqSchedulableWorkFactoryPtr workFactory)
     : ReadGroup(readGroup)
     , TopicPath(topicPath)
     , TopicPathPartition(TStringBuilder() << topicPath << "/" << partitionId)
@@ -491,6 +510,7 @@ TTopicSession::TTopicSession(const TString& readGroup, const TString& topicPath,
     , FunctionRegistry(functionRegistry)
     , BufferSize(maxBufferSize)
     , LogPrefix("TopicSession")
+    , CpuQuota(std::move(workFactory))
     , ReadSessionMemory(config.GetMemoryQuotaManager(), "ReadSessionMemory", GetReadGroupSubgroup(counters, topicPath, readGroup))
     , Counters(counters)
     , CountersRoot(countersRoot)
@@ -500,6 +520,7 @@ TTopicSession::TTopicSession(const TString& readGroup, const TString& topicPath,
 
 void TTopicSession::Bootstrap() {
     Become(&TTopicSession::StateFunc);
+    CpuQuota.RegisterForResume(SelfId());
     Metrics.Init(Counters, TopicPath, ReadGroup, PartitionId, EnableStreamingQueriesCounters);
     LogPrefix = LogPrefix + " " + SelfId().ToString() + " [" + TopicPathPartition + "] ";
     YDB_LOG_INFO("Bootstrap",
@@ -553,7 +574,7 @@ void TTopicSession::SubscribeOnNextEvent(bool checkIsWaitingEvents) {
 NYdb::NTopic::TTopicClientSettings TTopicSession::GetTopicClientSettings(bool useSsl, bool useActorSystemThreads) {
     auto opts = PqGateway->GetTopicClientSettings();
 
-    if (useActorSystemThreads) {
+    if (useActorSystemThreads || CpuQuota.HasWork()) {
         SetupTopicClientSettings(ActorContext().ActorSystem(), SelfId(), opts);
     }
 
@@ -647,15 +668,64 @@ void TTopicSession::CreateTopicSession() {
     }
 }
 
+void TTopicSession::QueueWork(std::function<void()> work) {
+    if (!CpuQuota.HasWork()) {
+        work();
+        return;
+    }
+    PendingWork.push(std::move(work));
+    if (PendingWork.size() == 1) {
+        ExecuteNextWork();
+    }
+}
+
+void TTopicSession::ExecuteNextWork() {
+    const auto delay = CpuQuota.Execute([this] {
+        auto work = std::move(PendingWork.front());
+        PendingWork.pop();
+        if (!PendingWork.empty()) {
+            Send(SelfId(), new TEvPrivate::TEvResumeWork(++ResumeGeneration));
+        }
+        work();
+    });
+    if (delay) {
+        Schedule(*delay, new TEvPrivate::TEvResumeWork(++ResumeGeneration));
+    }
+}
+
+void TTopicSession::Handle(NMessageStream::TEvExecuteMessageStreamCallback::TPtr& ev) {
+    QueueWork(std::move(ev->Get()->Function));
+}
+
+void TTopicSession::Handle(TEvPrivate::TEvResumeWork::TPtr& ev) {
+    if (ev->Get()->Generation == ResumeGeneration) {
+        CpuQuota.NotifyResumed(false);
+        ExecuteNextWork();
+    }
+}
+
+void TTopicSession::Handle(TEvents::TEvWakeup::TPtr& ev) {
+    if (CpuQuota.IsWaiting() && NKikimr::NKqp::NScheduler::TSchedulableTask::IsResumeEvent(ev)) {
+        // Invalidate the timer for this wait before admitting another unit of work.
+        ++ResumeGeneration;
+        CpuQuota.NotifyResumed(true);
+        ExecuteNextWork();
+    }
+}
+
 void TTopicSession::Handle(TEvPrivate::TEvPqEventsReady::TPtr&) {
     YDB_LOG_TRACE("TEvPqEventsReady",
         {"logPrefix", LogPrefix});
     Metrics.InFlySubscribe->Set(0);
-    IsWaitingEvents = false;
     auto waitEventDurationMs = (TInstant::Now() - WaitEventStartedAt).MilliSeconds();
     Metrics.WaitEventTimeMs->Collect(waitEventDurationMs);
-    HandleNewEvents();
-    SubscribeOnNextEvent();
+    QueueWork([this] {
+        IsWaitingEvents = false;
+        if (!ErrorStatus) {
+            HandleNewEvents();
+            SubscribeOnNextEvent();
+        }
+    });
 }
 
 void TTopicSession::Handle(TEvPrivate::TEvCreateSession::TPtr&) {
@@ -725,7 +795,8 @@ bool TTopicSession::HandleNewEvents() {
         } catch (const TDecompressionException& e) {
             ThrowFatalError(TStatus::Fail(EStatusId::INTERNAL_ERROR, e.what()));
         }
-        if (handledEventsSize >= MaxHandledEventsSize) {
+        // A scheduled read admits one SDK event, including all synchronous ParseRecords calls.
+        if (CpuQuota.HasWork() || handledEventsSize >= MaxHandledEventsSize) {
             break;
         }
     }
@@ -1229,9 +1300,14 @@ void TTopicSession::Handle(TEvPrivate::TEvGetEventByTimerEvent::TPtr&) {
     // and the session is waiting for events, we re-subscribe to ensure continuous data flow. This timer-based approach
     // helps to recover from situations where the normal event-driven mechanism fails to deliver new data.
     Schedule(TDuration::Seconds(GetEventByTimerPeriodSec), new TEvPrivate::TEvGetEventByTimerEvent());
-    bool readSomething = HandleNewEvents();
-    if (readSomething && IsWaitingEvents) {
-        SubscribeOnNextEvent(false);
+    if (ReadSession && !TimerReadPending) {
+        TimerReadPending = true;
+        QueueWork([this] {
+            TimerReadPending = false;
+            if (!ErrorStatus && HandleNewEvents() && IsWaitingEvents) {
+                SubscribeOnNextEvent(false);
+            }
+        });
     }
 }
 
@@ -1296,10 +1372,10 @@ std::unique_ptr<IActor> NewTopicSession(const TString& readGroup, const TString&
     TActorId compileServiceActorId, ui32 partitionId, NYdb::TDriver driver,
     std::shared_ptr<NYdb::ICredentialsProviderFactory> credentialsProviderFactory, const ::NMonitoring::TDynamicCounterPtr& counters,
     const ::NMonitoring::TDynamicCounterPtr& countersRoot, const NYql::IPqStaticGateway::TPtr& pqGateway, ui64 maxBufferSize,
-    bool enableStreamingQueriesCounters) {
+    bool enableStreamingQueriesCounters, NYql::NDq::IDqSchedulableWorkFactoryPtr workFactory) {
     return std::unique_ptr<IActor>(new TTopicSession(readGroup, topicPath, endpoint, database, config, functionRegistry, rowDispatcherActorId,
         compileServiceActorId, partitionId, std::move(driver), credentialsProviderFactory, counters, countersRoot, pqGateway, maxBufferSize,
-        enableStreamingQueriesCounters));
+        enableStreamingQueriesCounters, std::move(workFactory)));
 }
 
 }   // namespace NFq

@@ -13,6 +13,7 @@
 #include <ydb/core/fq/libs/row_dispatcher/protos/events.pb.h>
 #include <ydb/core/fq/libs/row_dispatcher/purecalc_compilation/compile_service.h>
 #include <ydb/core/kqp/runtime/scheduler/kqp_compute_scheduler_service.h>
+#include <ydb/core/kqp/runtime/scheduler/kqp_schedulable_work_factory.h>
 #include <ydb/core/mon/mon.h>
 #include <ydb/services/workload_manager/gateway.h>
 
@@ -388,7 +389,7 @@ class TRowDispatcher: public TActorBootstrapped<TRowDispatcher> {
     const TString LogPrefix;
     ui64 NextEventQueueId = 0;
     TString Tenant;
-    NKikimr::NKqp::NScheduler::NHdrf::NDynamic::TQueryPtr ReadQuery;
+    NYql::NDq::IDqSchedulableWorkFactoryPtr WorkFactory;
     TDuration ReadQueryRetryDelay = TDuration::MilliSeconds(100);
     bool WaitingForReadQuery = false;
     NFq::NRowDispatcher::IActorFactory::TPtr ActorFactory;
@@ -620,13 +621,15 @@ void TRowDispatcher::Bootstrap() {
 }
 
 void TRowDispatcher::TryGetReadQuery() {
-    ReadQuery = NKikimr::AppData()->KqpComputeScheduler->GetReadQuery(Tenant, Config.GetResourcePoolForSharedReading());
-    if (!ReadQuery) {
+    auto readQuery = NKikimr::AppData()->KqpComputeScheduler->GetReadQuery(Tenant, Config.GetResourcePoolForSharedReading());
+    if (!readQuery) {
         Schedule(ReadQueryRetryDelay, new TEvPrivate::TEvRetryReadQuery());
         ReadQueryRetryDelay = Min(ReadQueryRetryDelay * 2, TDuration::Seconds(10));
         return;
     }
 
+    const bool isSchedulable = Config.GetResourcePoolForSharedReading() != NKikimr::NResourcePool::DEFAULT_POOL_ID;
+    WorkFactory = std::make_shared<NKikimr::NKqp::NScheduler::TSchedulableWorkFactory>(std::move(readQuery), isSchedulable);
     WaitingForReadQuery = false;
     for (const auto& [_, consumer] : Consumers) {
         if (consumer->WaitingForReadQuery) {
@@ -1036,7 +1039,7 @@ void TRowDispatcher::StartTopicSessions(const TAtomicSharedPtr<TConsumerInfo>& c
             sessionActorId = ActorFactory->RegisterTopicSession(source.GetReadGroup(), source.GetTopicPath(), source.GetEndpoint(),
                 source.GetDatabase(), Config, FunctionRegistry, SelfId(), CompileServiceActorId, partitionId, Driver,
                 CredentialsFactory->Create(proto.GetToken(), source.GetAddBearerToToken()), Counters, CountersRoot, PqGateway,
-                MaxSessionBufferSizeBytes, EnableStreamingQueriesCounters);
+                MaxSessionBufferSizeBytes, EnableStreamingQueriesCounters, WorkFactory);
             TSessionInfo& sessionInfo = topicSessionInfo.Sessions[sessionActorId];
             sessionInfo.Consumers[consumerInfo->ReadActorId] = consumerInfo;
         } else {

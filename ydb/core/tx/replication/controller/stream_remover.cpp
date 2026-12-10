@@ -46,7 +46,8 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
             // The path may name a replacement by now: only the followed topic holds the consumer.
             Verifying = true;
             Become(&TThis::StateWork);
-            return CheckParentDirectory(SrcPath);
+            Send(YdbProxy, new TEvYdbProxy::TEvDescribeTopicRequest(SrcPath, {}), 0, ProxyGeneration);
+            return;
         }
         SendDrop();
     }
@@ -79,6 +80,7 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
             hFunc(TEvYdbProxy::TEvAlterTopicResponse, HandleResult);
             hFunc(TEvYdbProxy::TEvListDirectoryResponse, Handle);
             hFunc(TEvYdbProxy::TEvDescribeTableResponse, Handle);
+            hFunc(TEvYdbProxy::TEvDescribeTopicResponse, Handle);
             hFunc(TEvents::TEvWakeup, Handle);
         default:
             return StateBase(ev);
@@ -150,6 +152,29 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
             return Schedule(RetryInterval, new TEvents::TEvWakeup(ProxyGeneration));
         }
         Reply(std::move(*Failure));
+    }
+
+    void Handle(TEvYdbProxy::TEvDescribeTopicResponse::TPtr& ev) {
+        if (ev->Cookie != ProxyGeneration || !Verifying) {
+            return;
+        }
+        const auto& result = ev->Get()->Result;
+        if (result.IsSuccess()) {
+            const auto txId = result.GetTopicDescription().GetCreationTimestamp().TxId;
+            if (txId && ToString(txId) != SrcIdentity) {
+                YDB_LOG_INFO("Source topic was replaced, its consumer went with it",
+                    {"identity", SrcIdentity},
+                    {"described", txId});
+                return Reply(NYdb::TStatus(NYdb::EStatus::SUCCESS, {}));
+            }
+            Verifying = false;
+            return SendDrop();
+        }
+        if (IsRetryableError(result)) {
+            return Schedule(RetryInterval, new TEvents::TEvWakeup(ProxyGeneration));
+        }
+        // Gone, or not describable by this account: the listing tells.
+        CheckParentDirectory(SrcPath);
     }
 
     void CheckParentDirectory(TString childPath) {

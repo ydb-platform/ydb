@@ -3,7 +3,6 @@
 #include "replication.h"
 
 #include <ydb/core/base/defs.h>
-#include <ydb/core/protos/replication.pb.h>
 
 #include <util/datetime/base.h>
 #include <util/generic/string.h>
@@ -47,7 +46,7 @@ struct TSchemaRoundRequest {
     // Topics are listed only when set (TReplicationConfig.SchemaSync.FollowTopics).
     bool FollowTopics = false;
     bool RowConsistency = true;
-    NKikimrReplication::TConnectionParams ConnectionParams;
+    TString TopicMirrorError; // why topics cannot be mirrored over the source connection; empty if they can
 };
 
 IActor* CreateSchemaPoller(const TActorId& parent, ui64 rid, ui64 roundId, const TActorId& proxy,

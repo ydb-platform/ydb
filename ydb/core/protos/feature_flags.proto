@@ -373,4 +373,6 @@ message TFeatureFlags {
     // ChooseProxy and ListEndpoints prefix hostnames with "new-" for clients whose
     // authority is not in PQConfig.GoodBalancers. All node IDs remain available.
     optional bool EnableBalancerNodeSplit = 411 [default = false];
+    // Check cluster/account write policy through cluster tracker during federated write-session init.
+    optional bool EnablePQWriteSessionClusterTrackerCheck = 421 [default = false];
 }

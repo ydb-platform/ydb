@@ -7,8 +7,6 @@
 #include <ydb/public/lib/ydb_cli/topic/topic_read.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
 
-#include <ydb/public/sdk/cpp/src/client/persqueue_public/persqueue.h>
-
 namespace NYdb::NConsoleClient {
     TString PrepareAllowedCodecsDescription(const TString& descriptionPrefix, const TVector<NTopic::ECodec>& codecs);
     TVector<NTopic::ECodec> InitAllowedCodecs();

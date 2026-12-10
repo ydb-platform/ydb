@@ -83,7 +83,6 @@ PEERDIR(
     ydb/public/sdk/cpp/src/client/import
     ydb/public/sdk/cpp/src/client/monitoring
     ydb/public/sdk/cpp/src/client/operation
-    ydb/public/sdk/cpp/src/client/persqueue_public
     ydb/public/sdk/cpp/src/client/proto
     ydb/public/sdk/cpp/src/client/scheme
     ydb/public/sdk/cpp/src/client/table

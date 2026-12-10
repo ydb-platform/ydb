@@ -406,7 +406,7 @@ Y_UNIT_TEST_SUITE_F(TSchemaSecretsExportSelection, TSecretExportFixture) {
         }
     }
 
-    Y_UNIT_TEST_QUAD(ExcludedSecretsNeedNoAdditionalChecks, SecretsEnabled, IsFs) {
+    Y_UNIT_TEST_QUAD(ExcludedSecretsDoNotRequirePermissionsExport, SecretsEnabled, IsFs) {
         TestCreateView(Backup->Runtime, ++Backup->TxId, "/MyRoot", R"(Name: "view" QueryText: "SELECT 1")");
         Backup->Env->TestWaitNotification(Backup->Runtime, Backup->TxId);
         Backup->Runtime.GetAppData().FeatureFlags.SetEnableSecretsExport(SecretsEnabled);

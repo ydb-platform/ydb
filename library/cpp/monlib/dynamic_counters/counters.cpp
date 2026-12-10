@@ -201,6 +201,12 @@ void TDynamicCounters::ReplaceSubgroup(const TString& name, const TString& value
     auto g = LockForUpdate("ReplaceSubgroup", name, value);
     const auto it = Counters.find({name, value});
     Y_ABORT_UNLESS(it != Counters.end() && AsDynamicCounters(it->second));
+    if (IsExpiringCounter(it->second)) {
+        AtomicDecrement(ExpiringCount);
+    }
+    if (IsExpiringCounter(subgroup)) {
+        AtomicIncrement(ExpiringCount);
+    }
     it->second = std::move(subgroup);
 }
 
@@ -233,6 +239,9 @@ void TDynamicCounters::RegisterCountable(const TString& name, const TString& val
     auto g = LockForUpdate("RegisterCountable", name, value);
     const bool inserted = Counters.emplace(TChildId(name, value), std::move(countable)).second;
     Y_ABORT_UNLESS(inserted);
+    if (IsExpiringCounter(countable)) {
+        AtomicIncrement(ExpiringCount);
+    }
 }
 
 void TDynamicCounters::RegisterSubgroup(const TString& name, const TString& value, TIntrusivePtr<TDynamicCounters> subgroup) {

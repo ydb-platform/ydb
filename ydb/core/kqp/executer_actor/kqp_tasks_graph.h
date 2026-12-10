@@ -132,6 +132,15 @@ struct TStageInfoMeta {
 
     TColumnShardHashV1Params ColumnShardHashV1Params;
     THashMap<ui32, TColumnShardHashV1Params> HashParamsByOutput;
+    THashMap<ui32, NKqpProto::TKqpPhyConnection> RepartitionedInputs;
+    // Map inputs routed by bucket, outside the co-located copy group. The inner map counts channels per destination node.
+    THashMap<ui32, THashMap<ui64, size_t>> PartitionMappedInputs;
+    struct TScanTaskSlot {
+        ui64 NodeId;
+        size_t Slot;
+    };
+    THashMap<ui64, TScanTaskSlot> ScanTaskSlotsByShard;
+    std::optional<NYql::NDq::TStageId> MapAlignmentAnchor;
 
     TColumnShardHashV1Params& GetColumnShardHashV1Params(ui32 outputIdx) {
         if (!HashParamsByOutput.contains(outputIdx)) {
@@ -433,7 +442,8 @@ public:
         const TKqpRequestCounters::TPtr& counters,
         TActorId bufferActorId,
         TIntrusiveConstPtr<NACLib::TUserToken> userToken,
-        bool useKqpTasksGraphV2
+        bool useKqpTasksGraphV2,
+        bool enableRemoteColumnShardReadsForMap = true
     );
     ~TKqpTasksGraph();
 
@@ -505,7 +515,10 @@ private:
         const TStageInfo& inputStageInfo, ui32 outputIndex,
         const NKqpProto::TKqpPhyCnSequencer& sequencer, bool enableSpilling, const NYql::NDq::TChannelLogFunc& logFunc);
     void BuildChannelBetweenTasks(const TStageInfo& stageInfo, const TStageInfo& inputStageInfo, ui64 originTaskId,
-        ui64 targetTaskId, ui32 inputIndex, ui32 outputIndex, bool enableSpilling, const NYql::NDq::TChannelLogFunc& logFunc);
+        ui64 targetTaskId, ui32 inputIndex, ui32 outputIndex, bool enableSpilling, const NYql::NDq::TChannelLogFunc& logFunc,
+        TStringBuf logType = "ParallelUnionAll/Map");
+    void BuildPartitionMapChannels(const TStageInfo& stageInfo, ui32 inputIndex, const TStageInfo& inputStageInfo,
+        ui32 outputIndex, bool enableSpilling, const NYql::NDq::TChannelLogFunc& logFunc);
     void BuildParallelUnionAllChannels(const TStageInfo& stageInfo, ui32 inputIndex,
         const TStageInfo& inputStageInfo, ui32 outputIndex, bool enableSpilling, const NYql::NDq::TChannelLogFunc& logFunc, ui64& nextOriginTaskId);
     void BuildStreamLookupChannels(const TStageInfo& stageInfo, ui32 inputIndex,

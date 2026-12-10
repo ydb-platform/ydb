@@ -953,7 +953,15 @@ TStatus AnnotateDqOutput(const TExprNode::TPtr& input, TExprContext& ctx) {
 }
 
 TStatus AnnotateDqConnection(const TExprNode::TPtr& input, TExprContext& ctx) {
-    if (!EnsureArgsCount(*input, 1, ctx)) {
+    const bool isMap = TDqCnMap::Match(input.Get());
+    if (!EnsureMinMaxArgsCount(*input, 1, isMap ? 3 : 1, ctx)) {
+        return TStatus::Error;
+    }
+
+    if (input->ChildrenSize() >= 2 && !EnsureTupleOfAtoms(*input->Child(1), ctx)) {
+        return TStatus::Error;
+    }
+    if (input->ChildrenSize() == 3 && !EnsureAtom(*input->Child(2), ctx)) {
         return TStatus::Error;
     }
 

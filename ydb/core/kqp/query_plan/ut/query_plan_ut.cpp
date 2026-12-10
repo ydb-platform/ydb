@@ -45,6 +45,45 @@ const TString LegacyTxPlan = R"({
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpQueryPlanSerialization) {
+    Y_UNIT_TEST(RboAnalyzeReportsRuntimeShufflePerInput) {
+        auto txPlan = ParsePlan(R"({"Plans": [{"StageGuid":"join", "Plans":[
+            {"Node Type":"Map", "PlanNodeType":"Connection", "_ConsumerStageGuid":"join", "_ConsumerInputIndex":0,
+             "_MapRepartitionKeys":["T.k2","T.k1"], "Plans":[{"Node Type":"TableFullScan","StageGuid":"read"}]},
+            {"Node Type":"Map", "PlanNodeType":"Connection", "_ConsumerStageGuid":"join", "_ConsumerInputIndex":1,
+             "_MapRepartitionKeys":["T.k2","T.k1"], "Plans":[{"Node Type":"TableFullScan","StageGuid":"read"}]},
+            {"Node Type":"HashShuffle", "PlanNodeType":"Connection", "_ConsumerStageGuid":"join", "_ConsumerInputIndex":2,
+             "KeyColumns":["U.id"], "HashFunc":"ColumnShardHashV1", "Plans":[{"Node Type":"TableFullScan","StageGuid":"lookup"}]}
+        ]}]})");
+        txPlan["SimplifiedPlan"] = txPlan["Plans"][0];
+        const auto explained = ParsePlan(SerializeRBOExplainPlan(txPlan));
+        UNIT_ASSERT_VALUES_EQUAL(explained["Plan"]["Plans"][0]["Plans"][0]["Node Type"], "Map");
+        UNIT_ASSERT_VALUES_EQUAL(explained["SimplifiedPlan"]["Plans"][0]["Node Type"], "TableFullScan");
+
+        const auto compiled = NJson::WriteJson(txPlan, false);
+        const auto updates = ParsePlan(R"({"join":{"1":"ColumnShardHashV1","2":"HashV2"}})");
+        NYql::NDqProto::TDqExecutionStats execution;
+        NKqpProto::TKqpStatsQuery queryStats;
+        const auto withUpdates = AddExecStatsToTxPlan(compiled, execution, true, updates);
+        const auto analyzed = ParsePlan(SerializeRBOAnalyzePlan({withUpdates, compiled}, queryStats));
+        const auto& detailed = analyzed["Plan"]["Plans"][0]["Plans"];
+        const auto& simplified = analyzed["SimplifiedPlan"]["Plans"];
+        UNIT_ASSERT_VALUES_EQUAL(detailed[0]["Node Type"], "Map");
+        UNIT_ASSERT_VALUES_EQUAL(simplified[0]["Node Type"], "TableFullScan");
+        for (const auto* plans : {&detailed, &simplified}) {
+            UNIT_ASSERT_VALUES_EQUAL((*plans)[1]["Node Type"], "HashShuffle");
+            UNIT_ASSERT_VALUES_EQUAL((*plans)[1]["HashFunc"], "ColumnShardHashV1");
+            UNIT_ASSERT_VALUES_EQUAL((*plans)[1]["KeyColumns"], ParsePlan(R"(["T.k2","T.k1"] )"));
+            UNIT_ASSERT_VALUES_EQUAL((*plans)[2]["HashFunc"], "HashV2");
+            UNIT_ASSERT_VALUES_EQUAL((*plans)[2]["KeyColumns"], ParsePlan(R"(["U.id"] )"));
+            UNIT_ASSERT(!(*plans)[1].Has("_ConsumerStageGuid"));
+            UNIT_ASSERT(!(*plans)[1].Has("_ConsumerInputIndex"));
+            UNIT_ASSERT(!(*plans)[1].Has("_MapRepartitionKeys"));
+        }
+        const auto generic = ParsePlan(SerializeRBOAnalyzePlan({AddExecStatsToTxPlan(compiled, execution, true,
+            ParsePlan(R"({"join":{"1":"HashV1"}})"))}, queryStats));
+        UNIT_ASSERT_VALUES_EQUAL(generic["SimplifiedPlan"]["Plans"][1]["HashFunc"], "HashV1");
+    }
+
     Y_UNIT_TEST(RboExplainAndAnalyzePreserveTableSummary) {
         auto txPlan = MakeRboPlan("stage");
         const auto tables = ParsePlan(R"json([

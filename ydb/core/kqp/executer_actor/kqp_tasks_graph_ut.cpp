@@ -81,6 +81,8 @@ struct TTaskDistribution {
     // pair same-index tasks positionally, without checking node equality themselves (see BuildMapChannels /
     // BuildTransformChannels), relying entirely on the placement stage keeping copy-group columns co-located.
     TVector<TString> CrossNodeCopyChannels;
+    ui32 CrossNodePartitionMapChannels = 0;
+    ui32 RemoteTabletReads = 0;
 
     // ColumnShardHashV1 shuffle-elimination mapping check (see CheckShuffleEliminationHashMapping): one entry per
     // hash bucket routed to a task that does not read the matching shard. Should always be empty.
@@ -104,6 +106,7 @@ struct TTaskDistribution {
     // Stages with at least one HashShuffle input (their task count is chosen by GetMaxTasksAggregation) -> total
     // number of tasks of the stages feeding them through HashShuffle.
     THashMap<TStageId, ui32> HashShuffleInputTasks;
+    THashMap<TStageId, THashMap<ui32, EHashShuffleFuncType>> OutputHashKinds;
 
     TStageId Key(ui32 txIdx, ui32 stageIdx) const {
         return TStageId(txIdx, StageIdBases.at(txIdx) + stageIdx);
@@ -179,6 +182,7 @@ struct TBuildConfig {
     // Shard IDs are only known after table resolution, so prefer NodeCount
     // for simple scenarios.
     TGraphMeta::TShardToNodeMap ShardToNode;
+    THashMap<TString, ui64> ColumnTableNodes;
 
     // Activates ScanExecuter mode (IsScan=true in graph meta).
     bool IsScan = false;
@@ -199,6 +203,12 @@ struct TBuildConfig {
     // production the RM board delivers the snapshot in arbitrary order, so reversing it here is a legitimate
     // scenario - and the only way to make that difference observable.
     bool ReverseSnapshotNodeOrder = false;
+    bool UseKqpTasksGraphV2 = true;
+    bool EnableRemoteColumnShardReadsForMap = NKikimrConfig::TTableServiceConfig{}.GetEnableRemoteColumnShardReadsForMap();
+    ui32 MaxChannelsPerNode = 9000;
+    ui32 AggregationComputeThreads = 0;
+    ui32 ColumnScanThreadsPerNode = 0;
+    TString ExpectedPlanningError;
 };
 
 namespace {
@@ -289,14 +299,20 @@ public:
             Transactions.emplace_back(tx, std::move(params));
         }
 
-        // Empty TAggregationConfig: GetUsableThreads() reads the real user-pool
-        // thread count, which is pinned by TKqpTasksGraphBuildFixture<N>.
+        NKikimrConfig::TTableServiceConfig::TResourceManager resources;
+        resources.SetMaxChannelCountPerNode(Config.MaxChannelsPerNode);
+        NKikimrConfig::TTableServiceConfig::TAggregationConfig aggregation;
+        if (Config.AggregationComputeThreads) {
+            aggregation.SetAggregationComputeThreads(Config.AggregationComputeThreads);
+        }
+        if (Config.ColumnScanThreadsPerNode) {
+            aggregation.SetCSScanThreadsPerNode(Config.ColumnScanThreadsPerNode);
+        }
         Graph = std::make_unique<TKqpTasksGraph>(
             "/Root", Transactions, TxAlloc,
-            NKikimrConfig::TTableServiceConfig::TResourceManager{},
-            NKikimrConfig::TTableServiceConfig::TAggregationConfig{},
+            resources, aggregation,
             MakeIntrusive<TKqpRequestCounters>(),
-            NActors::TActorId{}, nullptr, true);
+            NActors::TActorId{}, nullptr, Config.UseKqpTasksGraphV2, Config.EnableRemoteColumnShardReadsForMap);
 
         Graph->GetMeta().IsScan             = Config.IsScan;
         Graph->GetMeta().AllowOlapDataQuery = true;
@@ -356,6 +372,15 @@ public:
                 shardToNode[id] = (idx++ % Config.NodeCount) + 1;
             }
         }
+        for (const auto& [_, stageInfo] : Graph->GetStagesInfo()) {
+            if (stageInfo.Meta.ColumnTableInfoPtr) {
+                if (const auto* node = Config.ColumnTableNodes.FindPtr(stageInfo.Meta.TablePath)) {
+                    for (const auto& [shard, _] : stageInfo.Meta.PrunedPartitions.at(0)) {
+                        shardToNode.at(shard) = *node;
+                    }
+                }
+            }
+        }
 
         Graph->ResolveShards(TGraphMeta::TShardToNodeMap{shardToNode});
 
@@ -395,7 +420,11 @@ public:
             std::reverse(snapshot.begin(), snapshot.end());
         }
 
-        Graph->BuildAllTasks({}, snapshot, nullptr);
+        try {
+            Graph->BuildAllTasks({}, snapshot, nullptr);
+        } catch (const yexception& e) {
+            return ReplyError(ctx, e.what());
+        }
 
         // Mirror the executer's placement phase. On revisions where BuildAllTasks() does not assign nodes itself,
         // TKqpPlanner stamps Meta.ExpectedNodeId here; on revisions where BuildAllTasks() already placed every task
@@ -418,8 +447,18 @@ public:
             }
             for (ui64 taskId : stageInfo.Tasks) {
                 const auto& task = Graph->GetTask(taskId);
+                for (ui32 output = 0; output < task.Outputs.size(); ++output) {
+                    if (const auto kind = task.Outputs[output].HashKind) {
+                        reply->Result.OutputHashKinds[stageId].emplace(output, *kind);
+                    }
+                }
                 if (task.Meta.ExpectedNodeId) {
                     reply->Result.TasksPerStageNode[stageId][*task.Meta.ExpectedNodeId]++;
+                    if (!stageInfo.Meta.ScanTaskSlotsByShard.empty() && task.Meta.Reads) {
+                        for (const auto& read : *task.Meta.Reads) {
+                            reply->Result.RemoteTabletReads += Graph->GetMeta().ShardIdToNodeId.at(read.ShardId) != *task.Meta.ExpectedNodeId;
+                        }
+                    }
                 } else {
                     ++reply->Result.UnplacedTasks;
                 }
@@ -430,7 +469,7 @@ public:
                 }
             }
         }
-        CheckCrossNodeCopyChannels(reply->Result.CrossNodeCopyChannels);
+        CheckCopyChannels(reply->Result);
         CheckShuffleEliminationHashMapping(reply->Result);
         ctx.Send(Owner, reply.Release());
         Die(ctx);
@@ -495,7 +534,7 @@ private:
     // regressions in either the placement logic or the channel-building logic (BuildMapChannels/BuildTransformChannels
     // pair same-index tasks across these connections without checking node equality themselves - see
     // kqp_tasks_graph.cpp), whichever one changes.
-    void CheckCrossNodeCopyChannels(TVector<TString>& errors) const {
+    void CheckCopyChannels(TTaskDistribution& result) const {
         const auto isCopyConnection = [](NKqpProto::TKqpPhyConnection::TypeCase type) {
             switch (type) {
                 case NKqpProto::TKqpPhyConnection::kMap:
@@ -518,14 +557,33 @@ private:
             if (channel.DstInputIndex >= (ui32)dstStage.InputsSize()) {
                 continue;
             }
-            if (!isCopyConnection(dstStage.GetInputs(channel.DstInputIndex).GetTypeCase())) {
+            if (dstStageInfo.Meta.RepartitionedInputs.contains(channel.DstInputIndex) ||
+                !isCopyConnection(dstStage.GetInputs(channel.DstInputIndex).GetTypeCase())) {
                 continue;
             }
 
-            const auto& srcNode = Graph->GetTask(channel.SrcTask).Meta.ExpectedNodeId;
+            const auto& srcTask = Graph->GetTask(channel.SrcTask);
+            const auto& srcNode = srcTask.Meta.ExpectedNodeId;
             const auto& dstNode = Graph->GetTask(channel.DstTask).Meta.ExpectedNodeId;
+            const auto& source = Graph->GetStageInfo(channel.SrcStageId);
+            const bool partitionMap = dstStageInfo.Meta.PartitionMappedInputs.contains(channel.DstInputIndex);
+            if (partitionMap || !source.Meta.ScanTaskSlotsByShard.empty()) {
+                const auto& shards = source.Meta.ColumnTableInfoPtr->Description.GetSharding().GetColumnShards();
+                const auto& mapping = *dstStageInfo.Meta.ColumnShardHashV1Params.TaskIndexByHash;
+                UNIT_ASSERT(srcTask.Meta.Reads);
+                for (const auto& read : *srcTask.Meta.Reads) {
+                    const auto bucket = std::ranges::find(shards, read.ShardId);
+                    UNIT_ASSERT(bucket != shards.end());
+                    UNIT_ASSERT_VALUES_EQUAL(channel.DstTask, dstStageInfo.Tasks.at(mapping.at(bucket - shards.begin())));
+                }
+                if (partitionMap) {
+                    UNIT_ASSERT(srcNode && dstNode);
+                    result.CrossNodePartitionMapChannels += srcNode != dstNode;
+                    continue;
+                }
+            }
             if (!srcNode || !dstNode || *srcNode != *dstNode) {
-                errors.push_back(TStringBuilder()
+                result.CrossNodeCopyChannels.push_back(TStringBuilder()
                     << "channel " << channel.Id << ": " << channel.SrcStageId << " task " << channel.SrcTask
                     << " (node " << (srcNode ? ToString(*srcNode) : TString("<none>")) << ") -> "
                     << channel.DstStageId << " task " << channel.DstTask
@@ -728,13 +786,21 @@ public:
         UNIT_ASSERT_C(plan, "Failed to compile: " << sql);
 
         DumpExplain(*plan);
+        return BuildTasks(std::move(plan), std::move(cfg));
+    }
 
+    TTaskDistribution BuildTasks(std::shared_ptr<const TPreparedQueryHolder> plan, TBuildConfig cfg) {
+        const auto expectedError = cfg.ExpectedPlanningError;
         auto edge = Runtime->AllocateEdgeActor();
         Runtime->Register(new TBuildTasksActor(edge, std::move(plan), std::move(cfg)));
 
         auto ev = Runtime->GrabEdgeEvent<TEvBuildTasksDone>(edge, TDuration::Seconds(30));
         UNIT_ASSERT_C(ev, "TBuildTasksActor timed out");
-        UNIT_ASSERT_C(ev->Get()->ErrorMessage.empty(), ev->Get()->ErrorMessage);
+        if (expectedError.empty()) {
+            UNIT_ASSERT_C(ev->Get()->ErrorMessage.empty(), ev->Get()->ErrorMessage);
+        } else {
+            UNIT_ASSERT_STRING_CONTAINS(ev->Get()->ErrorMessage, expectedError);
+        }
 
         return ev->Get()->Result;
     }
@@ -756,6 +822,7 @@ private:
         queryPlanPrinter.Print(physQuery.GetQueryPlan());
     }
 
+protected:
     std::shared_ptr<const TPreparedQueryHolder> CompileQuery(const TString& sql) {
         auto result = CompileQueryFull(sql);
         return result ? result->PreparedQuery : nullptr;
@@ -917,6 +984,295 @@ inline void AssertShuffleEliminationHashMapping(const TTaskDistribution& dist, u
 // ============================================================================
 
 Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
+
+    Y_UNIT_TEST_F(AlignScanTasksThroughMapOrKeepShuffle, TKqpTasksGraphBuildFixture<4>) {
+        Execute(R"(
+            CREATE TABLE A (k Int64 NOT NULL, PRIMARY KEY (k)) PARTITION BY HASH(k)
+                WITH (STORE = COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 4);
+            CREATE TABLE B (k Int64 NOT NULL, PRIMARY KEY (k)) PARTITION BY HASH(k)
+                WITH (STORE = COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 4);
+            CREATE TABLE C (k Int64 NOT NULL, PRIMARY KEY (k)) PARTITION BY HASH(k)
+                WITH (STORE = COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 2);
+        )");
+        const auto readStage = [&](const TString& query) {
+            const auto plan = CompileQuery(query);
+            UNIT_ASSERT(plan);
+            for (const auto& tx : plan->GetPhysicalQuery().GetTransactions()) {
+                for (const auto& stage : tx.GetStages()) {
+                    if (stage.TableOpsSize()) {
+                        return std::pair{stage, tx.GetTables()};
+                    }
+                }
+            }
+            ythrow yexception() << "No table scan stage in " << query;
+        };
+        const auto [anchor, anchorTables] = readStage("SELECT k FROM A");
+        const auto [candidate, candidateTables] = readStage("SELECT k FROM B");
+        const auto [incompatible, incompatibleTables] = readStage("SELECT k FROM C");
+        for (const auto& [anchorTasks, scanTasks, keepShuffle, differentNodes] : {
+            std::tuple{4u, 0u, false, false}, std::tuple{4u, 2u, false, false}, std::tuple{2u, 4u, false, false},
+            std::tuple{4u, 2u, true, false}, std::tuple{4u, 2u, false, true}, std::tuple{2u, 4u, false, true},
+            std::tuple{4u, 2u, true, true}
+        }) {
+            auto prepared = MakeHolder<NKikimrKqp::TPreparedQuery>();
+            auto& tx = *prepared->MutablePhysicalQuery()->AddTransactions();
+            tx.SetType(NKqpProto::TKqpPhyTx::TYPE_DATA);
+            tx.SetEnableShuffleElimination(true);
+            tx.MutableTables()->CopyFrom(anchorTables);
+            tx.MutableTables()->MergeFrom(keepShuffle ? incompatibleTables : candidateTables);
+            tx.AddStages()->CopyFrom(anchor);
+            tx.AddStages()->CopyFrom(keepShuffle ? incompatible : candidate);
+            for (auto& scan : *tx.MutableStages()) {
+                scan.SetIsShuffleEliminated(true);
+                scan.SetOutputsCount(1);
+            }
+            tx.MutableStages(0)->SetTaskCount(anchorTasks);
+            if (scanTasks) {
+                tx.MutableStages(1)->SetTaskCount(scanTasks);
+            }
+
+            auto* intermediate = tx.AddStages();
+            intermediate->SetOutputsCount(1);
+            intermediate->AddInputs()->MutableMap();
+            auto* joined = tx.AddStages();
+            joined->SetOutputsCount(1);
+            auto* mapped = joined->AddInputs();
+            mapped->SetStageIndex(2);
+            mapped->MutableMap();
+            auto* scanInput = joined->AddInputs();
+            scanInput->SetInputIndex(1);
+            scanInput->SetStageIndex(1);
+            auto* map = scanInput->MutableMap();
+            map->SetAlignScanToExistingMap(true);
+            map->AddRepartitionKeyColumns("k");
+            map->AddRepartitionKeyColumnTypes(NScheme::NTypeIds::Int64);
+
+            TBuildConfig cfg;
+            cfg.ColumnScanThreadsPerNode = 1;
+            if (differentNodes) {
+                cfg.ColumnTableNodes = {{"/Root/A", 1}, {"/Root/B", 2}, {"/Root/C", 2}};
+            }
+            const auto joinedTasks = differentNodes ? anchorTasks : 4;
+            for (const bool useV2 : {false, true}) {
+                cfg.UseKqpTasksGraphV2 = useV2;
+                for (const bool remoteReads : {true, false}) {
+                    cfg.EnableRemoteColumnShardReadsForMap = remoteReads;
+                    const auto dist = BuildTasks(std::make_shared<TPreparedQueryHolder>(new NKikimrKqp::TPreparedQuery(*prepared), nullptr), cfg);
+                    const bool relocateScan = differentNodes && !keepShuffle && remoteReads && scanTasks <= anchorTasks;
+                    UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 0), joinedTasks);
+                    UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 1), keepShuffle ? 2 : 4);
+                    UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 2), joinedTasks);
+                    UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 3), joinedTasks);
+                    UNIT_ASSERT_VALUES_EQUAL(dist.OutputHashKinds.contains(dist.Key(0, 1)), keepShuffle);
+                    UNIT_ASSERT_VALUES_EQUAL(dist.CrossNodePartitionMapChannels, differentNodes && !keepShuffle && !relocateScan ? 4 : 0);
+                    UNIT_ASSERT_VALUES_EQUAL(dist.RemoteTabletReads, relocateScan ? 4 : 0);
+                    if (relocateScan) {
+                        UNIT_ASSERT_VALUES_EQUAL(dist.OnNode(1, 0, 1), joinedTasks);
+                    }
+                    AssertNoCrossNodeCopyChannels(dist);
+                }
+            }
+        }
+    }
+
+    Y_UNIT_TEST_F(MultipleMapInputsStopAtHashShuffle, TKqpTasksGraphBuildFixture<4>) {
+        for (const bool useV2 : {false, true}) {
+            auto prepared = MakeHolder<NKikimrKqp::TPreparedQuery>();
+            auto& tx = *prepared->MutablePhysicalQuery()->AddTransactions();
+            tx.SetType(NKqpProto::TKqpPhyTx::TYPE_DATA);
+            for (ui32 i = 0; i < 5; ++i) {
+                tx.AddStages()->SetOutputsCount(1);
+            }
+            tx.MutableStages(0)->SetOutputsCount(3);
+            auto& shuffledStage = *tx.MutableStages(1);
+            auto& shuffle = *shuffledStage.AddInputs();
+            shuffle.SetStageIndex(0);
+            shuffle.MutableHashShuffle()->MutableHashV2();
+            for (ui32 stage = 2; stage < 4; ++stage) {
+                auto& broadcast = *tx.MutableStages(stage)->AddInputs();
+                broadcast.SetStageIndex(0);
+                broadcast.SetOutputIndex(stage - 1);
+                broadcast.MutableBroadcast();
+            }
+            for (ui32 source = 1; source < 4; ++source) {
+                auto& map = *tx.MutableStages(4)->AddInputs();
+                map.SetStageIndex(source);
+                map.SetInputIndex(source - 1);
+                map.MutableMap();
+            }
+
+            TBuildConfig cfg;
+            cfg.UseKqpTasksGraphV2 = useV2;
+            cfg.ExtraNodeCount = 1;
+            cfg.AggregationComputeThreads = 3;
+            cfg.MaxChannelsPerNode = 24;
+            cfg.NodeComputeActors = 32;
+            cfg.NodeTotalMemoryBytes = 256ULL << 30;
+            auto result = BuildTasks(std::make_shared<TPreparedQueryHolder>(prepared.Release(), nullptr), cfg);
+            UNIT_ASSERT_VALUES_EQUAL(result.Count(0, 0), 1);
+            const auto mappedTasks = result.Count(0, 4);
+            UNIT_ASSERT_VALUES_EQUAL(mappedTasks, useV2 ? 2 : 3);
+            for (ui32 stage = 1; stage < 5; ++stage) {
+                UNIT_ASSERT_VALUES_EQUAL(result.Count(0, stage), mappedTasks);
+            }
+        }
+    }
+
+    Y_UNIT_TEST_F(MultipleMapInputsPreserveSharedAndFixedProducers, TKqpTasksGraphBuildFixture<4>) {
+        for (const bool withKeys : {true, false}) {
+            auto prepared = MakeHolder<NKikimrKqp::TPreparedQuery>();
+            auto& tx = *prepared->MutablePhysicalQuery()->AddTransactions();
+            tx.SetType(NKqpProto::TKqpPhyTx::TYPE_DATA);
+            for (ui32 i = 0; i < 8; ++i) {
+                tx.AddStages()->SetOutputsCount(1);
+            }
+            tx.MutableStages(0)->SetOutputsCount(3);
+            tx.MutableStages(2)->SetOutputsCount(2);
+            auto& broadcast = *tx.MutableStages(2)->AddInputs();
+            broadcast.SetStageIndex(0);
+            broadcast.SetOutputIndex(2);
+            broadcast.MutableBroadcast();
+            tx.MutableStages(4)->AddSources()->MutableExternalSource();
+            tx.MutableStages(5)->SetIsSinglePartition(true);
+            for (const auto& [stage, count, output] : {std::tuple{1, 3, 0}, std::tuple{3, 5, 1}}) {
+                tx.MutableStages(stage)->SetTaskCount(count);
+                auto& edge = *tx.MutableStages(stage)->AddInputs();
+                edge.SetStageIndex(0);
+                edge.SetOutputIndex(output);
+                edge.MutableHashShuffle()->MutableHashV2();
+            }
+            const auto map = [&](ui32 source, ui32 target, ui32 output, bool addKeys) {
+                auto* stage = tx.MutableStages(target);
+                auto& edge = *stage->AddInputs();
+                edge.SetInputIndex(stage->InputsSize() - 1);
+                edge.SetStageIndex(source);
+                edge.SetOutputIndex(output);
+                auto& settings = *edge.MutableMap();
+                if (addKeys) {
+                    settings.AddRepartitionKeyColumns("Key");
+                    settings.AddRepartitionKeyColumnTypes(NScheme::NTypeIds::Uint64);
+                }
+            };
+            map(1, 6, 0, false);
+            map(2, 6, 0, true);
+            map(4, 6, 0, false);
+            map(5, 6, 0, withKeys);
+            map(3, 7, 0, false);
+            map(2, 7, 1, false);
+
+            TBuildConfig cfg;
+            cfg.ExtraNodeCount = 1;
+            if (!withKeys) {
+                cfg.ExpectedPlanningError = "no verified repartition keys";
+            }
+            const auto result = BuildTasks(std::make_shared<TPreparedQueryHolder>(prepared.Release(), nullptr), cfg);
+            if (withKeys) {
+                const TVector<ui32> expected{1, 3, 5, 5, 0, 1, 3, 5};
+                for (ui32 stage = 0; stage < expected.size(); ++stage) {
+                    UNIT_ASSERT_VALUES_EQUAL(result.Count(0, stage), expected[stage]);
+                }
+                AssertNoCrossNodeCopyChannels(result);
+            }
+        }
+    }
+
+    Y_UNIT_TEST_F(MultipleMapInputsPreserveGatherAndOverrideThenPropagateHash, TKqpTasksGraphBuildFixture<4>) {
+        for (const bool merge : {false, true}) {
+            auto prepared = MakeHolder<NKikimrKqp::TPreparedQuery>();
+            auto& tx = *prepared->MutablePhysicalQuery()->AddTransactions();
+            tx.SetType(NKqpProto::TKqpPhyTx::TYPE_DATA);
+            tx.SetEnableShuffleElimination(true);
+            for (ui32 stage = 0; stage < 8; ++stage) {
+                tx.AddStages()->SetOutputsCount(1);
+            }
+            tx.MutableStages(0)->SetOutputsCount(3);
+            const auto connect = [&](ui32 source, ui32 target, ui32 output = 0) -> NKqpProto::TKqpPhyConnection& {
+                auto& stage = *tx.MutableStages(target);
+                auto& edge = *stage.AddInputs();
+                edge.SetStageIndex(source);
+                edge.SetOutputIndex(output);
+                edge.SetInputIndex(stage.InputsSize() - 1);
+                return edge;
+            };
+            tx.MutableStages(1)->SetTaskCount(3);
+            tx.MutableStages(2)->SetTaskCount(5);
+            connect(0, 1, 0).MutableHashShuffle()->MutableHashV1();
+            connect(0, 2, 1).MutableHashShuffle()->MutableHashV1();
+            auto& gather = connect(0, 3, 2);
+            if (merge) {
+                gather.MutableMerge();
+            } else {
+                gather.MutableUnionAll();
+            }
+            for (const ui32 source : {1, 2, 3}) {
+                auto& map = *connect(source, 4).MutableMap();
+                map.AddRepartitionKeyColumns("Key");
+                map.AddRepartitionKeyColumnTypes(NScheme::NTypeIds::Uint64);
+            }
+            connect(4, 5).MutableMap();
+            connect(5, 7).MutableMap();
+            auto& sibling = *connect(6, 7).MutableHashShuffle();
+            sibling.AddKeyColumns("Key");
+            sibling.MutableColumnShardHashV1()->AddKeyColumnTypes(NScheme::NTypeIds::Uint64);
+
+            TBuildConfig cfg;
+            cfg.ExtraNodeCount = 1;
+            const auto result = BuildTasks(std::make_shared<TPreparedQueryHolder>(prepared.Release(), nullptr), cfg);
+            const TVector<ui32> expected{1, 3, 5, 1, 5, 5, 1, 5};
+            for (ui32 stage = 0; stage < expected.size(); ++stage) {
+                UNIT_ASSERT_VALUES_EQUAL(result.Count(0, stage), expected[stage]);
+            }
+            for (const ui32 source : {1, 3, 6}) {
+                UNIT_ASSERT(result.OutputHashKinds.at(result.Key(0, source)).at(0) == EHashShuffleFuncType::HashV1);
+            }
+            AssertNoCrossNodeCopyChannels(result);
+        }
+    }
+
+    Y_UNIT_TEST_F(MultipleMapInputsPreserveInputlessProducerAndTransformChain, TKqpTasksGraphBuildFixture<4>) {
+        auto prepared = MakeHolder<NKikimrKqp::TPreparedQuery>();
+        auto& tx = *prepared->MutablePhysicalQuery()->AddTransactions();
+        tx.SetType(NKqpProto::TKqpPhyTx::TYPE_DATA);
+        for (ui32 stage = 0; stage < 6; ++stage) {
+            tx.AddStages()->SetOutputsCount(1);
+        }
+        tx.MutableStages(0)->SetOutputsCount(3);
+        const auto connect = [&](ui32 source, ui32 target, ui32 output = 0) -> NKqpProto::TKqpPhyConnection& {
+            auto& stage = *tx.MutableStages(target);
+            auto& edge = *stage.AddInputs();
+            edge.SetStageIndex(source);
+            edge.SetOutputIndex(output);
+            edge.SetInputIndex(stage.InputsSize() - 1);
+            return edge;
+        };
+        tx.MutableStages(1)->SetTaskCount(2);
+        tx.MutableStages(4)->SetTaskCount(8);
+        auto& table = *tx.AddTables();
+        table.SetKind(NKqpProto::TABLE_KIND_DS);
+        table.MutableId()->SetPath("/Root/SequenceTarget");
+        table.MutableId()->SetOwnerId(1);
+        table.MutableId()->SetTableId(2);
+        connect(0, 1, 0).MutableHashShuffle()->MutableHashV1();
+        connect(1, 2).MutableSequencer()->MutableTable()->CopyFrom(table.GetId());
+        connect(2, 3).MutableSequencer()->MutableTable()->CopyFrom(table.GetId());
+        connect(0, 4, 1).MutableHashShuffle()->MutableHashV1();
+        for (const ui32 source : {0, 3, 4}) {
+            auto& map = *connect(source, 5, source == 0 ? 2 : 0).MutableMap();
+            map.AddRepartitionKeyColumns("Key");
+            map.AddRepartitionKeyColumnTypes(NScheme::NTypeIds::Uint64);
+        }
+
+        TBuildConfig cfg;
+        cfg.ExtraNodeCount = 1;
+        const auto result = BuildTasks(std::make_shared<TPreparedQueryHolder>(prepared.Release(), nullptr), cfg);
+        const TVector<ui32> expected{1, 2, 2, 2, 8, 8};
+        for (ui32 stage = 0; stage < expected.size(); ++stage) {
+            UNIT_ASSERT_VALUES_EQUAL(result.Count(0, stage), expected[stage]);
+        }
+        UNIT_ASSERT(result.OutputHashKinds.at(result.Key(0, 0)).at(2) == EHashShuffleFuncType::HashV1);
+        UNIT_ASSERT(result.OutputHashKinds.at(result.Key(0, 3)).at(0) == EHashShuffleFuncType::HashV1);
+        UNIT_ASSERT(result.TasksPerStageNode.at(result.Key(0, 1)) == result.TasksPerStageNode.at(result.Key(0, 3)));
+    }
 
     Y_UNIT_TEST_F(ReadRangesSourceScanTaskOverride, TKqpTasksGraphBuildFixture<4>) {
         Execute(R"(

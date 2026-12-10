@@ -1156,6 +1156,7 @@ public:
 
     virtual void ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) override;
     virtual void ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) override;
+    TOrderedIUs<> GetOutputShuffleKeys(TExprContext& ctx, const TUnorderedIUs& outputs) const;
 
     const TUnorderedIUs& GetLHSKeys() const Y_LIFETIME_BOUND { return JoinKeys.Left(); }
     const TUnorderedIUs& GetRHSKeys() const Y_LIFETIME_BOUND { return JoinKeys.Right(); }

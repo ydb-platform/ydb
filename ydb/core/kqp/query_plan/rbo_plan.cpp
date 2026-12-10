@@ -7,6 +7,8 @@
 
 #include <util/generic/hash.h>
 
+#include <utility>
+
 namespace NKikimr::NKqp {
 namespace {
 
@@ -283,7 +285,22 @@ void AddStatsToSimplifiedPlan(NJson::TJsonValue& txPlan) {
     ComputeCpuTimes(simplifiedPlan);
 }
 
-void RemoveOperatorMetadata(NJson::TJsonValue& planNode) {
+void HideMapConnections(NJson::TJsonValue& node) {
+    if (node.Has("Plans")) {
+        for (auto& child : node["Plans"].GetArraySafe()) {
+            HideMapConnections(child);
+        }
+        if (node.Has("_MapRepartitionKeys") && node["Node Type"] == "Map" && node["Plans"].GetArraySafe().size() == 1) {
+            auto child = std::move(node["Plans"][0]);
+            node = std::move(child);
+        }
+    }
+}
+
+void RemoveInternalPlanMetadata(NJson::TJsonValue& planNode) {
+    planNode.EraseValue("_ConsumerStageGuid");
+    planNode.EraseValue("_ConsumerInputIndex");
+    planNode.EraseValue("_MapRepartitionKeys");
     auto& planMap = planNode.GetMapSafe();
     if (auto operators = planMap.find("Operators"); operators != planMap.end()) {
         for (auto& op : operators->second.GetArraySafe()) {
@@ -295,12 +312,40 @@ void RemoveOperatorMetadata(NJson::TJsonValue& planNode) {
 
     if (auto plans = planMap.find("Plans"); plans != planMap.end()) {
         for (auto& child : plans->second.GetArraySafe()) {
-            RemoveOperatorMetadata(child);
+            RemoveInternalPlanMetadata(child);
         }
     }
 }
 
 } // anonymous namespace
+
+void ApplyRboRuntimeShuffles(NJson::TJsonValue& plan, const NJson::TJsonValue& runtimeShuffles) {
+    const auto apply = [&](const auto& self, NJson::TJsonValue& node) -> void {
+        const auto& original = std::as_const(node);
+        if (original.Has("_ConsumerStageGuid") && original.Has("_ConsumerInputIndex")) {
+            const auto& guid = original["_ConsumerStageGuid"].GetStringSafe();
+            const auto index = ToString(original["_ConsumerInputIndex"].GetUIntegerSafe());
+            const auto* inputs = runtimeShuffles.GetMapSafe().FindPtr(guid);
+            const auto* hash = inputs ? inputs->GetMapSafe().FindPtr(index) : nullptr;
+            if (hash && hash->IsString()) {
+                if (original.Has("_MapRepartitionKeys")) {
+                    node["KeyColumns"] = original["_MapRepartitionKeys"];
+                }
+                node["Node Type"] = "HashShuffle";
+                node["HashFunc"] = *hash;
+            }
+        }
+        if (node.Has("Plans")) {
+            for (auto& child : node["Plans"].GetArraySafe()) {
+                self(self, child);
+            }
+        }
+    };
+    apply(apply, plan);
+    if (plan.Has("SimplifiedPlan")) {
+        apply(apply, plan["SimplifiedPlan"]);
+    }
+}
 
 TString SerializeRBOExplainPlan(NJson::TJsonValue txPlan, const NJson::TJsonValue& queryStats) {
     NJson::TJsonValue queryPlan;
@@ -314,9 +359,10 @@ TString SerializeRBOExplainPlan(NJson::TJsonValue txPlan, const NJson::TJsonValu
         ? txPlan["tables"] : NJson::TJsonValue(NJson::JSON_ARRAY);
 
     // Correlation metadata is internal to ANALYZE, not part of the published plan.
-    RemoveOperatorMetadata(txPlan["SimplifiedPlan"]);
+    HideMapConnections(txPlan["SimplifiedPlan"]);
+    RemoveInternalPlanMetadata(txPlan["SimplifiedPlan"]);
     for (auto& plan : txPlan["Plans"].GetArraySafe()) {
-        RemoveOperatorMetadata(plan);
+        RemoveInternalPlanMetadata(plan);
     }
 
     queryPlan["SimplifiedPlan"] = txPlan.GetMapSafe().at("SimplifiedPlan");
@@ -345,6 +391,7 @@ TString SerializeRBOAnalyzePlan(const TVector<const TString>& txPlans, const NKq
     // the same query plan, with statistics for its own stages filled in.
     NJson::TJsonValue txPlanJson;
     THashMap<TString, NJson::TJsonValue> stageStats;
+    NJson::TJsonValue runtimeShuffles(NJson::JSON_MAP);
     auto collectStats = [&](const auto& self, const NJson::TJsonValue& node) -> void {
         if (node.IsMap()) {
             if (node.Has("StageGuid") && node.Has("Stats")) {
@@ -365,6 +412,13 @@ TString SerializeRBOAnalyzePlan(const TVector<const TString>& txPlans, const NKq
         }
         NJson::ReadJsonTree(plan, &txPlanJson, true);
         collectStats(collectStats, txPlanJson);
+        if (txPlanJson.Has("_RuntimeShuffles")) {
+            for (const auto& [guid, inputs] : txPlanJson["_RuntimeShuffles"].GetMapSafe()) {
+                for (const auto& [index, hash] : inputs.GetMapSafe()) {
+                    runtimeShuffles[guid][index] = hash;
+                }
+            }
+        }
     }
     if (!txPlanJson.IsDefined()) {
         return "";
@@ -387,6 +441,10 @@ TString SerializeRBOAnalyzePlan(const TVector<const TString>& txPlans, const NKq
     };
     applyStats(applyStats, txPlanJson);
 
+    if (!runtimeShuffles.GetMapSafe().empty()) {
+        ApplyRboRuntimeShuffles(txPlanJson, runtimeShuffles);
+    }
+    HideMapConnections(txPlanJson["SimplifiedPlan"]);
     AddStatsToSimplifiedPlan(txPlanJson);
     return SerializeRBOExplainPlan(txPlanJson, BuildQueryStats(queryStats, poolId));
 }

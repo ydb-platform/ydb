@@ -980,7 +980,7 @@ void TKqpTasksGraph::BuildSequencerChannels(const TStageInfo& stageInfo, ui32 in
 }
 
 void TKqpTasksGraph::BuildChannelBetweenTasks(const TStageInfo& stageInfo, const TStageInfo& inputStageInfo, ui64 originTaskId,
-    ui64 targetTaskId, ui32 inputIndex, ui32 outputIndex, bool enableSpilling, const TChannelLogFunc& logFunc)
+    ui64 targetTaskId, ui32 inputIndex, ui32 outputIndex, bool enableSpilling, const TChannelLogFunc& logFunc, TStringBuf logType)
 {
     auto& originTask = GetTask(originTaskId);
     auto& targetTask = GetTask(targetTaskId);
@@ -1000,7 +1000,32 @@ void TKqpTasksGraph::BuildChannelBetweenTasks(const TStageInfo& stageInfo, const
     auto& taskOutput = originTask.Outputs[outputIndex];
     taskOutput.Type = TTaskOutputType::Map;
     taskOutput.Channels.push_back(channel.Id);
-    logFunc(channel.Id, originTaskId, targetTask.Id, "ParallelUnionAll/Map", !channel.InMemory);
+    logFunc(channel.Id, originTaskId, targetTask.Id, logType, !channel.InMemory);
+}
+
+void TKqpTasksGraph::BuildPartitionMapChannels(const TStageInfo& stageInfo, ui32 inputIndex, const TStageInfo& inputStageInfo,
+    ui32 outputIndex, bool enableSpilling, const TChannelLogFunc& logFunc)
+{
+    const auto& from = inputStageInfo.Meta.ColumnShardHashV1Params.TaskIndexByHash;
+    const auto& to = stageInfo.Meta.ColumnShardHashV1Params.TaskIndexByHash;
+    const auto& shards = inputStageInfo.Meta.ColumnTableInfoPtr->Description.GetSharding().GetColumnShards();
+    Y_ENSURE(from && to && from->size() == to->size() && from->size() == static_cast<size_t>(shards.size()));
+
+    std::vector<std::optional<ui64>> destinations(inputStageInfo.Tasks.size());
+    const auto& partitions = inputStageInfo.Meta.PrunedPartitions.at(0);
+    for (size_t bucket = 0; bucket < from->size(); ++bucket) {
+        if (partitions.contains(shards.Get(bucket))) {
+            auto& destination = destinations.at(from->at(bucket));
+            const auto targetTask = stageInfo.Tasks.at(to->at(bucket));
+            Y_ENSURE(!destination || *destination == targetTask, "Partition map scan task spans multiple destinations");
+            destination = targetTask;
+        }
+    }
+    for (size_t i = 0; i < destinations.size(); ++i) {
+        Y_ENSURE(destinations[i], "Partition map scan task has no destination");
+        BuildChannelBetweenTasks(stageInfo, inputStageInfo, inputStageInfo.Tasks[i], *destinations[i], inputIndex,
+            outputIndex, enableSpilling, logFunc, "PartitionMap/Map");
+    }
 }
 
 void TKqpTasksGraph::BuildParallelUnionAllChannels(const TStageInfo& stageInfo, ui32 inputIndex, const TStageInfo& inputStageInfo,
@@ -1423,13 +1448,25 @@ void TKqpTasksGraph::BuildKqpStageChannels(TStageInfo& stageInfo, ui64 txId, boo
             {"enableSpilling", spilling});
     };
 
+    const auto effectiveInput = [&](const auto& input) -> const NKqpProto::TKqpPhyConnection& {
+        auto it = stageInfo.Meta.RepartitionedInputs.find(input.GetInputIndex());
+        return it == stageInfo.Meta.RepartitionedInputs.end() ? input : it->second;
+    };
+
     bool hasMap = false;
     auto& columnShardHashV1Params = stageInfo.Meta.ColumnShardHashV1Params;
     bool isFusedWithScanStage = (stageInfo.Meta.TableConstInfo != nullptr);
     const bool isCsWriteAffinitySink = stageInfo.Meta.IsCsWriteAffinitySink();
-    if (enableShuffleElimination && !isCsWriteAffinitySink && !isFusedWithScanStage) { // taskIdHash can be already set if it is a fused stage, so hashpartition will derive columnv1 parameters from there
+    if (stageInfo.Meta.MapAlignmentAnchor) {
+        const auto& anchor = GetStageInfo(*stageInfo.Meta.MapAlignmentAnchor);
+        columnShardHashV1Params = anchor.Meta.ColumnShardHashV1Params;
+        hasMap = true;
+    } else if (enableShuffleElimination && !isCsWriteAffinitySink && !isFusedWithScanStage) { // taskIdHash can be already set if it is a fused stage, so hashpartition will derive columnv1 parameters from there
         for (ui32 inputIndex = 0; inputIndex < stage.InputsSize(); ++inputIndex) {
-            const auto& input = stage.GetInputs(inputIndex);
+            const auto& input = effectiveInput(stage.GetInputs(inputIndex));
+            if (stageInfo.Meta.PartitionMappedInputs.contains(input.GetInputIndex())) {
+                continue;
+            }
             auto& originStageInfo = GetStageInfo(MakeStageId(stageInfo.Id.TxId, input.GetStageIndex()));
             ui32 outputIdx = input.GetOutputIndex();
             columnShardHashV1Params = originStageInfo.Meta.GetColumnShardHashV1Params(outputIdx);
@@ -1443,8 +1480,6 @@ void TKqpTasksGraph::BuildKqpStageChannels(TStageInfo& stageInfo, ui64 txId, boo
                     {"columnShardHashKeyTypes", columnShardHashV1Params.KeyTypesToString()});
             }
             if (input.GetTypeCase() == NKqpProto::TKqpPhyConnection::kMap) {
-                // We want to enforce sourceShardCount from map connection, cause it can be at most one map connection
-                // and ColumnShardHash in Shuffle will use this parameter to shuffle on this map (same with taskIndexByHash mapping)
                 hasMap = true;
                 break;
             }
@@ -1459,7 +1494,8 @@ void TKqpTasksGraph::BuildKqpStageChannels(TStageInfo& stageInfo, ui64 txId, boo
             (*columnShardHashV1Params.TaskIndexByHash)[i] = i;
         }
 
-        for (const auto& input : stage.GetInputs()) {
+        for (const auto& physicalInput : stage.GetInputs()) {
+            const auto& input = effectiveInput(physicalInput);
             if (input.GetTypeCase() != NKqpProto::TKqpPhyConnection::kHashShuffle) {
                 continue;
             }
@@ -1479,7 +1515,8 @@ void TKqpTasksGraph::BuildKqpStageChannels(TStageInfo& stageInfo, ui64 txId, boo
     }
 
     ui64 nextOriginTaskId = 0;
-    for (const auto& input : stage.GetInputs()) {
+    for (const auto& physicalInput : stage.GetInputs()) {
+        const auto& input = effectiveInput(physicalInput);
         ui32 inputIdx = input.GetInputIndex();
         auto& inputStageInfo = GetStageInfo(MakeStageId(stageInfo.Id.TxId, input.GetStageIndex()));
         const auto& outputIdx = input.GetOutputIndex();
@@ -1489,6 +1526,9 @@ void TKqpTasksGraph::BuildKqpStageChannels(TStageInfo& stageInfo, ui64 txId, boo
                 BuildUnionAllChannels(*this, stageInfo, inputIdx, inputStageInfo, outputIdx, enableSpilling, log);
                 break;
             case NKqpProto::TKqpPhyConnection::kHashShuffle: {
+                if (physicalInput.HasMap() && inputStageInfo.Tasks.empty()) {
+                    break;
+                }
                 std::optional<EHashShuffleFuncType> hashKind;
                 auto forceSpilling = input.GetHashShuffle().GetUseSpilling();
                 switch (input.GetHashShuffle().GetHashKindCase()) {
@@ -1575,7 +1615,11 @@ void TKqpTasksGraph::BuildKqpStageChannels(TStageInfo& stageInfo, ui64 txId, boo
                 BuildBroadcastChannels(*this, stageInfo, inputIdx, inputStageInfo, outputIdx, enableSpilling, log);
                 break;
             case NKqpProto::TKqpPhyConnection::kMap:
-                BuildMapChannels(*this, stageInfo, inputIdx, inputStageInfo, outputIdx, enableSpilling, log);
+                if (stageInfo.Meta.PartitionMappedInputs.contains(inputIdx)) {
+                    BuildPartitionMapChannels(stageInfo, inputIdx, inputStageInfo, outputIdx, enableSpilling, log);
+                } else {
+                    BuildMapChannels(*this, stageInfo, inputIdx, inputStageInfo, outputIdx, enableSpilling, log);
+                }
                 break;
             case NKqpProto::TKqpPhyConnection::kMerge: {
                 TVector<TSortColumn> sortColumns;
@@ -2606,20 +2650,29 @@ void TKqpTasksGraph::BuildScanTasksFromShards(TStageInfo& stageInfo, bool enable
         YQL_ENSURE(!readSettings.IsReverse(), "Not supported for scan queries");
     }
 
+    const auto& scanSlots = stageInfo.Meta.ScanTaskSlotsByShard;
+    THashMap<ui64, size_t> shardsByTabletNode;
     THashMap<ui64 /* nodeId */, std::vector<TShardInfoWithId>> nodeShards;
     for (auto&& [shardId, shardInfo]: partitions) {
         const ui64 nodeId = GetMeta().ShardIdToNodeId.at(shardId);
-        nodeShards[nodeId].emplace_back(shardId, std::move(shardInfo));
+        if (stats) {
+            ++shardsByTabletNode[nodeId];
+        }
+        const auto scanNode = scanSlots.empty() ? nodeId : scanSlots.at(shardId).NodeId;
+        nodeShards[scanNode].emplace_back(shardId, std::move(shardInfo));
     }
 
     if (stats) {
-        for (const auto& [nodeId, shardsInfo] : nodeShards) {
-            stats->AddNodeShardsCount(stageId.StageId, nodeId, shardsInfo.size());
+        for (const auto& [nodeId, shardCount] : shardsByTabletNode) {
+            stats->AddNodeShardsCount(stageId.StageId, nodeId, shardCount);
         }
     }
 
     // Tasks were already created, placed by node and laid into stageInfo.Tasks; here we just enrich them.
     auto tasksByNode = GroupStageTasksByNode(stageInfo);
+    const auto taskSlot = [&](ui64 shard, size_t defaultSlot) {
+        return scanSlots.empty() ? defaultSlot : scanSlots.at(shard).Slot;
+    };
 
     if (readSettings.RequireSortedRead || (!AppData()->FeatureFlags.GetEnableSeparationComputeActorsFromRead() && !shuffleEliminated) || (!isOlapScan && readSettings.IsSorted())) {
         if (stageInfo.Meta.IsOlap() && readSettings.IsSorted()) {
@@ -2627,7 +2680,7 @@ void TKqpTasksGraph::BuildScanTasksFromShards(TStageInfo& stageInfo, bool enable
             for (auto& [nodeId, shardsInfo] : nodeShards) {
                 auto& nodeTasks = tasksByNode.at(nodeId);
                 for (size_t i = 0; i < shardsInfo.size(); ++i) {
-                    auto& task = GetTask(nodeTasks[i]);
+                    auto& task = GetTask(nodeTasks[taskSlot(shardsInfo[i].ShardId, i)]);
                     task.Reason = TTaskType::OLAP_SORT_SCAN;
                     task.Meta.ScanTask = true;
                     MergeReadInfoToTaskMeta(task.Meta, shardsInfo[i].ShardId, shardsInfo[i].KeyReadRanges,
@@ -2647,7 +2700,7 @@ void TKqpTasksGraph::BuildScanTasksFromShards(TStageInfo& stageInfo, bool enable
                 }
 
                 for (size_t si = 0; si < shardsInfo.size(); ++si) {
-                    auto& task = GetTask(taskIds[si % tasksPerNode]);
+                    auto& task = GetTask(taskIds[taskSlot(shardsInfo[si].ShardId, si % tasksPerNode)]);
                     MergeReadInfoToTaskMeta(task.Meta, shardsInfo[si].ShardId, shardsInfo[si].KeyReadRanges,
                         readSettings, columns, op, /*isPersistentScan*/ true);
                 }
@@ -2659,30 +2712,7 @@ void TKqpTasksGraph::BuildScanTasksFromShards(TStageInfo& stageInfo, bool enable
                 }
             }
         }
-    } else if (shuffleEliminated /* save partitioning for shuffle elimination */) {
-        columnShardHashV1Params.TaskIndexByHash = std::make_shared<TVector<ui64>>();
-        columnShardHashV1Params.TaskIndexByHash->resize(columnShardHashV1Params.SourceShardCount);
-
-        // in runtime we calc hash, which will be in [0; shardcount]
-        // so we merge two mappings: hash -> shardID and shardID -> channelID for runtime
-        THashMap<ui64, ui64> hashByShardId;
-        Y_ENSURE(stageInfo.Meta.ColumnTableInfoPtr != nullptr, "ColumnTableInfoPtr is nullptr, maybe information about shards haven't been delivered yet.");
-        const auto& tableDesc = stageInfo.Meta.ColumnTableInfoPtr->Description;
-        const auto& sharding = tableDesc.GetSharding();
-        for (std::size_t si = 0; si < sharding.ColumnShardsSize(); ++si) {
-            hashByShardId.insert({sharding.GetColumnShards(si), si});
-        }
-
-        // The shuffling stage creates one output channel per task of this stage, walking stageInfo.Tasks in order
-        // (BuildHashShuffleChannels), and at runtime TaskIndexByHash is used as an index into that channel vector
-        // (TColumnShardHashV1::Finish). So a task must be addressed by its position in the placed stageInfo.Tasks,
-        // not by its position in the nodeShards traversal below: tasksByNode preserves the order inside a node, but
-        // nodeShards is a hash map, so the per-node blocks come in an order unrelated to the placed one.
-        THashMap<ui64 /* taskId */, ui64 /* position in stageInfo.Tasks */> taskPositionInStage;
-        for (std::size_t i = 0; i < stageInfo.Tasks.size(); ++i) {
-            taskPositionInStage[stageInfo.Tasks[i]] = i;
-        }
-
+    } else if (shuffleEliminated) {
         for (auto&& [nodeId, shardsInfo] : nodeShards) {
             auto& nodeTasks = tasksByNode.at(nodeId);
             const ui32 tasksPerNode = nodeTasks.size();
@@ -2691,7 +2721,7 @@ void TKqpTasksGraph::BuildScanTasksFromShards(TStageInfo& stageInfo, bool enable
             {
                 for (std::size_t si = 0; si < shardsInfo.size(); ++si) {
                     MergeReadInfoToTaskMeta(
-                        metas[si % tasksPerNode],
+                        metas[taskSlot(shardsInfo[si].ShardId, si % tasksPerNode)],
                         shardsInfo[si].ShardId,
                         shardsInfo[si].KeyReadRanges,
                         readSettings,
@@ -2713,12 +2743,6 @@ void TKqpTasksGraph::BuildScanTasksFromShards(TStageInfo& stageInfo, bool enable
                 task.Meta.ExpectedNodeId = nodeId;
                 task.Meta.ScanTask = true;
                 task.SetMetaId(t);
-
-                const ui64 stageInternalTaskId = taskPositionInStage.at(nodeTasks[t]);
-                for (const auto& readInfo: *task.Meta.Reads) {
-                    Y_ENSURE(hashByShardId.contains(readInfo.ShardId));
-                    (*columnShardHashV1Params.TaskIndexByHash)[hashByShardId[readInfo.ShardId]] = stageInternalTaskId;
-                }
             }
         }
     } else {
@@ -2742,6 +2766,26 @@ void TKqpTasksGraph::BuildScanTasksFromShards(TStageInfo& stageInfo, bool enable
                 task.Meta.ExpectedNodeId = nodeId;
                 task.Meta.ScanTask = true;
                 task.SetMetaId(metaGlueingId);
+            }
+        }
+    }
+
+    if (shuffleEliminated && columnShardHashV1Params.SourceShardCount) {
+        const auto& sharding = stageInfo.Meta.ColumnTableInfoPtr->Description.GetSharding();
+        THashMap<ui64, ui64> hashByShardId;
+        for (ui32 bucket = 0; bucket < sharding.ColumnShardsSize(); ++bucket) {
+            hashByShardId.emplace(sharding.GetColumnShards(bucket), bucket);
+        }
+
+        // Hash shuffle channel indexes follow the final stage task order.
+        auto& mapping = columnShardHashV1Params.TaskIndexByHash;
+        mapping = std::make_shared<TVector<ui64>>(columnShardHashV1Params.SourceShardCount, 0);
+        for (size_t i = 0; i < stageInfo.Tasks.size(); ++i) {
+            const auto& task = GetTask(stageInfo.Tasks[i]);
+            if (task.Meta.Reads) {
+                for (const auto& read : *task.Meta.Reads) {
+                    mapping->at(hashByShardId.at(read.ShardId)) = i;
+                }
             }
         }
     }
@@ -3678,6 +3722,17 @@ size_t TKqpTasksGraph::BuildAllTasks(std::optional<TLlvmSettings> llvmSettings,
     const TPlacementParams& placementParams)
 {
     // Counting tasks via MaxTasksGraph
+    for (const auto& tx : Transactions) {
+        for (ui32 stageIdx = 0; stageIdx < tx.Body->StagesSize(); ++stageIdx) {
+            const auto& stage = tx.Body->GetStages(stageIdx);
+            if (std::ranges::count_if(stage.GetInputs(), [](const auto& input) {
+                    return input.HasMap() || (input.HasDqSourceStreamLookup() &&
+                        input.GetDqSourceStreamLookup().GetShuffleMode() == NKqpProto::TKqpPhyCnDqSourceStreamLookup_EShuffleMode_MAP);
+                }) > 1) {
+                MaxTasksGraph->DeferPlacementGroups();
+            }
+        }
+    }
 
     if (!resourcesSnapshot.empty()) {
         MaxTasksGraph->AddNodes(resourcesSnapshot);
@@ -3768,6 +3823,7 @@ size_t TKqpTasksGraph::BuildAllTasks(std::optional<TLlvmSettings> llvmSettings,
         }
     }
 
+    MaxTasksGraph->ResolveMapInputs(*this);
     if (UseKqpTasksGraphV2) {
         MaxTasksGraph->EstimateTasksResources();
         MaxTasksGraph->DistributeTasksToNodes(placementParams);
@@ -3846,7 +3902,13 @@ size_t TKqpTasksGraph::BuildAllTasks(std::optional<TLlvmSettings> llvmSettings,
                 BuildSinks(stage, stageInfo, task);
                 AddQueryPathParam(task, GetMeta().UserRequestContext);
             }
+        }
+    }
 
+    for (ui32 txIdx = 0; txIdx < Transactions.size(); ++txIdx) {
+        const auto& tx = Transactions.at(txIdx);
+        for (ui32 stageIdx = 0; stageIdx < tx.Body->StagesSize(); ++stageIdx) {
+            auto& stageInfo = GetStageInfo(MakeStageId(txIdx, stageIdx));
             BuildKqpStageChannels(stageInfo, GetMeta().TxId, GetMeta().AllowWithSpilling, tx.Body->EnableShuffleElimination());
         }
 
@@ -3885,7 +3947,8 @@ TKqpTasksGraph::TKqpTasksGraph(
     const TKqpRequestCounters::TPtr& counters,
     TActorId bufferActorId,
     TIntrusiveConstPtr<NACLib::TUserToken> userToken,
-    bool useKqpTasksGraphV2)
+    bool useKqpTasksGraphV2,
+    bool enableRemoteColumnShardReadsForMap)
     : Transactions(transactions)
     , TxAlloc(txAlloc)
     , AggregationSettings(aggregationSettings)
@@ -3899,7 +3962,7 @@ TKqpTasksGraph::TKqpTasksGraph(
               .MaxTotalChannelBuffersSize = resourceManagerConfig.GetMaxTotalChannelBuffersSize(),
               .MkqlHeavyProgramMemoryLimit = resourceManagerConfig.GetMkqlHeavyProgramMemoryLimit(),
               .MkqlLightProgramMemoryLimit = resourceManagerConfig.GetMkqlLightProgramMemoryLimit(),
-          }))
+          }, enableRemoteColumnShardReadsForMap))
     , UseKqpTasksGraphV2(useKqpTasksGraphV2)
 {
     GetMeta().Arena = MakeIntrusive<NActors::TProtoArenaHolder>();
@@ -4363,7 +4426,6 @@ void TKqpTasksGraph::CountComputeTasks(TStageInfo& stageInfo, const ui32 nodesCo
     ui32 inputTasks = 0;
     bool isShuffle = false;
     bool forceMapTasks = false;
-    ui32 mapConnectionCount = 0;
 
     std::list<TStageId> inputs;
     std::optional<TStageId> copyInput;
@@ -4424,15 +4486,14 @@ void TKqpTasksGraph::CountComputeTasks(TStageInfo& stageInfo, const ui32 nodesCo
             case NKqpProto::TKqpPhyConnection::kStreamLookup: {
                 stageType = TMaxTasksGraph::COPY;
                 copyInput = inputStageId;
-                partitionsCount = MaxTasksGraph->GetStageTasksCount(inputStageId); // TODO: what if `partitionsCount` is already set?
+                partitionsCount = MaxTasksGraph->GetStageTasksCount(inputStageId);
                 break;
             }
             case NKqpProto::TKqpPhyConnection::kMap: {
                 stageType = TMaxTasksGraph::COPY;
                 copyInput = inputStageId;
-                partitionsCount = MaxTasksGraph->GetStageTasksCount(inputStageId); // TODO: what if `partitionsCount` is already set?
+                partitionsCount = MaxTasksGraph->GetStageTasksCount(inputStageId);
                 forceMapTasks = true;
-                ++mapConnectionCount;
                 break;
             }
             case NKqpProto::TKqpPhyConnection::kParallelUnionAll: {
@@ -4443,15 +4504,13 @@ void TKqpTasksGraph::CountComputeTasks(TStageInfo& stageInfo, const ui32 nodesCo
             case NKqpProto::TKqpPhyConnection::kSequencer: {
                 stageType = TMaxTasksGraph::COPY;
                 copyInput = inputStageId;
-                partitionsCount = MaxTasksGraph->GetStageTasksCount(inputStageId); // TODO: what if `partitionsCount` is already set?
+                partitionsCount = MaxTasksGraph->GetStageTasksCount(inputStageId);
                 break;
             }
             default:
                 break;
         }
     }
-
-    Y_ENSURE(mapConnectionCount <= 1, "Only a single map connection is allowed");
 
     if (isShuffle && !forceMapTasks) {
         if (stage.GetTaskCount()) {

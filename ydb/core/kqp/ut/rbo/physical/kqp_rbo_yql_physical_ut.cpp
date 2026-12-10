@@ -2628,6 +2628,181 @@ PRAGMA ydb.OptimizerHints = '
                              << plan << "\n" << ast);
     }
 
+    Y_UNIT_TEST_TWIN(ShuffleEliminationWithoutCboShuffleDecision, UseTasksGraphV2) {
+        NKikimrConfig::TAppConfig appConfig;
+        auto& config = *appConfig.MutableTableServiceConfig();
+        config.SetEnableNewRBO(true);
+        config.SetEnableFallbackToYqlOptimizer(false);
+        config.SetAllowOlapDataQuery(true);
+        config.SetUseKqpTasksGraphV2(UseTasksGraphV2);
+        config.SetDefaultLangVer(NYql::GetMaxLangVersion());
+        config.SetDefaultCostBasedOptimizationLevel(4);
+        config.SetDefaultHashShuffleFuncType(NKikimrConfig::TTableServiceConfig_EHashKind_HASH_V2);
+        config.SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
+
+        auto settings = NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false);
+        settings.SetKqpSettings({MakeHashCompatibilityStatsSetting({"a", "b", "c", "d", "e"})});
+        TKikimrRunner kikimr(settings);
+        auto tableClient = kikimr.GetTableClient();
+        auto tableSession = tableClient.CreateSession().GetValueSync().GetSession();
+        for (const auto* table : {"a", "b", "c", "d", "e"}) {
+            const auto schema = tableSession.ExecuteSchemeQuery(Sprintf(R"(
+                CREATE TABLE `/Root/%s` (id Int64 NOT NULL, k Int64 NOT NULL, payload Int64 NOT NULL, PRIMARY KEY (id))
+                    PARTITION BY HASH(id) WITH (STORE = COLUMN, PARTITION_COUNT = %d);
+            )", table, TStringBuf(table) == "e" ? 2 : 4)).GetValueSync();
+            UNIT_ASSERT_C(schema.IsSuccess(), schema.GetIssues().ToString());
+        }
+
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        const auto upsert = session.ExecuteQuery(R"(
+            UPSERT INTO `/Root/a` (id, k, payload) VALUES (10, 0, 0), (11, 0, 0), (12, 0, 0);
+            UPSERT INTO `/Root/b` (id, k, payload) VALUES (0, 10, 1), (1, 11, 1), (2, 12, 1), (3, 13, 1);
+            UPSERT INTO `/Root/c` (id, k, payload) VALUES (10, 0, 2), (11, 0, 2), (12, 0, 1);
+            UPSERT INTO `/Root/d` (id, k, payload) VALUES (10, 0, 2), (11, 0, 1);
+            UPSERT INTO `/Root/e` (id, k, payload) VALUES (10, 0, 2), (11, 0, 1);
+        )", NYdb::NQuery::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        UNIT_ASSERT_C(upsert.IsSuccess(), upsert.GetIssues().ToString());
+
+        const auto countConnections = [](const auto& self, const NJson::TJsonValue& node, TStringBuf type) -> size_t {
+            size_t count = node.Has("PlanNodeType") && node["PlanNodeType"].GetStringSafe() == "Connection" &&
+                node["Node Type"].GetStringSafe() == type;
+            if (node.Has("Plans")) {
+                for (const auto& child : node["Plans"].GetArraySafe()) {
+                    count += self(self, child, type);
+                }
+            }
+            return count;
+        };
+        const auto check = [&](const TString& query, size_t expectedShuffles, const TString& expectedRows,
+                               std::optional<size_t> expectedRuntimeShuffles = {}) {
+            const auto explained = session.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(),
+                NYdb::NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).ExtractValueSync();
+            UNIT_ASSERT_C(explained.IsSuccess(), explained.GetIssues().ToString());
+            const TString plan{*explained.GetStats()->GetPlan()};
+            const auto hashFuncs = CollectHashShuffleFuncs(plan);
+            UNIT_ASSERT_VALUES_EQUAL_C(hashFuncs.size(), expectedShuffles, plan);
+            UNIT_ASSERT_C(std::ranges::all_of(hashFuncs, [](const auto& hash) { return hash == "ColumnShardHashV1"; }), plan);
+
+            const auto result = session.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(),
+                NYdb::NQuery::TExecuteQuerySettings().StatsMode(NYdb::NQuery::EStatsMode::Full)).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            CompareYson(expectedRows, FormatResultSetYson(result.GetResultSet(0)));
+            if (expectedRuntimeShuffles) {
+                const TString analyzed{*result.GetStats()->GetPlan()};
+                const auto runtimeHashFuncs = CollectHashShuffleFuncs(analyzed);
+                UNIT_ASSERT_VALUES_EQUAL_C(runtimeHashFuncs.size(), *expectedRuntimeShuffles, analyzed);
+                UNIT_ASSERT_C(std::ranges::all_of(runtimeHashFuncs, [](const auto& hash) { return hash == "ColumnShardHashV1"; }), analyzed);
+
+                NJson::TJsonValue explainJson, analyzeJson;
+                NJson::ReadJsonTree(plan, &explainJson, true);
+                NJson::ReadJsonTree(analyzed, &analyzeJson, true);
+                UNIT_ASSERT_VALUES_EQUAL_C(countConnections(countConnections, explainJson["Plan"], "Map"), 2u, plan);
+                UNIT_ASSERT_VALUES_EQUAL_C(countConnections(countConnections, analyzeJson["Plan"], "Map"), 2u - *expectedRuntimeShuffles, analyzed);
+            }
+        };
+
+        check(R"(
+            PRAGMA ydb.OptShuffleElimination = 'true';
+            PRAGMA ydb.OptimizerHints = 'JoinType(a b Shuffle) JoinOrder(a b)';
+            SELECT b.k FROM `/Root/a` AS a
+            INNER JOIN `/Root/b` AS b ON a.id = b.k
+            WHERE EXISTS (SELECT * FROM `/Root/c` AS c WHERE c.id = b.k AND c.payload != b.payload)
+              AND NOT EXISTS (SELECT * FROM `/Root/d` AS d WHERE d.id = b.k AND d.payload != b.payload)
+            ORDER BY b.k;
+        )", 1, "[[11]]");
+
+        // Only the right input is partitioned by its join key. The left outer join still keeps unmatched b rows.
+        check(R"(
+            PRAGMA ydb.OptShuffleElimination = 'true';
+            SELECT COUNT(*) AS total, COUNT(a.id) AS matched FROM `/Root/b` AS b
+            LEFT JOIN `/Root/a` AS a ON b.k = a.id AND b.payload != a.payload;
+        )", 1, "[[4u;3u]]");
+
+        // Both scans are already partitioned. Stage assignment makes the decision when CBO does not run.
+        check(R"(
+            PRAGMA ydb.OptShuffleElimination = 'true';
+            PRAGMA ydb.CostBasedOptimizationLevel = '1';
+            SELECT a.id FROM `/Root/a` AS a INNER JOIN `/Root/c` AS c ON a.id = c.id ORDER BY a.id;
+        )", 0, "[[10];[11];[12]]");
+
+        // Reading the same table twice gives both scans the same shard placement.
+        check(R"(
+            PRAGMA ydb.OptShuffleElimination = 'true';
+            PRAGMA ydb.CostBasedOptimizationLevel = '1';
+            SELECT a.id FROM `/Root/a` AS a INNER JOIN `/Root/a` AS peer ON a.id = peer.id ORDER BY a.id;
+        )", 0, "[[10];[11];[12]]", 0);
+
+        check(R"(
+            PRAGMA ydb.OptShuffleElimination = 'true';
+            PRAGMA ydb.CostBasedOptimizationLevel = '1';
+            SELECT a.id FROM `/Root/a` AS a INNER JOIN `/Root/e` AS e ON a.id = e.id ORDER BY a.id;
+        )", 0, "[[10];[11]]", 1);
+    }
+
+    Y_UNIT_TEST_TWIN(MultipleMapInputsRepartitionColumnScan, EqualTaskCounts) {
+        NKikimrConfig::TAppConfig appConfig;
+        auto& config = *appConfig.MutableTableServiceConfig();
+        config.SetEnableNewRBO(true);
+        config.SetEnableFallbackToYqlOptimizer(false);
+        config.SetAllowOlapDataQuery(true);
+        config.SetUseKqpTasksGraphV2(true);
+        config.SetDefaultLangVer(NYql::GetMaxLangVersion());
+        config.SetDefaultCostBasedOptimizationLevel(4);
+        config.SetBlockChannelsMode(NKikimrConfig::TTableServiceConfig_EBlockChannelsMode_BLOCK_CHANNELS_AUTO);
+        config.MutableAggregationConfig()->SetCSScanThreadsPerNode(EqualTaskCounts ? 1 : 8);
+        config.SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
+        auto settings = NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false);
+        settings.SetKqpSettings({MakeHashCompatibilityStatsSetting({"a", "b"})});
+        TKikimrRunner kikimr(settings);
+        auto tableClient = kikimr.GetTableClient();
+        auto tableSession = tableClient.CreateSession().GetValueSync().GetSession();
+        const auto schema = tableSession.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/a` (id Int64 NOT NULL, PRIMARY KEY (id))
+                PARTITION BY HASH(id) WITH (STORE = COLUMN, PARTITION_COUNT = 2);
+            CREATE TABLE `/Root/b` (id Int64 NOT NULL, PRIMARY KEY (id))
+                PARTITION BY HASH(id) WITH (STORE = COLUMN, PARTITION_COUNT = 8);
+        )").GetValueSync();
+        UNIT_ASSERT_C(schema.IsSuccess(), schema.GetIssues().ToString());
+
+        for (const auto* table : {"/Root/a", "/Root/b"}) {
+            NYdb::TValueBuilder rows;
+            rows.BeginList();
+            for (i64 id = 0; id < 64; ++id) {
+                rows.AddListItem().BeginStruct().AddMember("id").Int64(id).EndStruct();
+            }
+            rows.EndList();
+            const auto upsert = tableClient.BulkUpsert(table, rows.Build()).GetValueSync();
+            UNIT_ASSERT_C(upsert.IsSuccess(), upsert.GetIssues().ToString());
+        }
+
+        const TString query = R"(
+            PRAGMA ydb.OptimizerHints = 'JoinType(a b Shuffle) JoinOrder(a b)';
+            SELECT a.id AS id FROM `/Root/a` AS a
+            JOIN `/Root/b` AS b ON a.id = b.id ORDER BY id;
+        )";
+        const TString enabled = "PRAGMA ydb.OptShuffleElimination = 'true';\n" + query;
+        const auto prepared = CompilePreparedQuery(kikimr, enabled);
+        size_t multiMapStages = 0;
+        for (const auto& tx : prepared->GetPhysicalQuery().GetTransactions()) {
+            for (const auto& stage : tx.GetStages()) {
+                if (std::ranges::count_if(stage.GetInputs(), [](const auto& input) { return input.HasMap(); }) == 2) {
+                    ++multiMapStages;
+                }
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(multiMapStages, 1);
+
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        const auto run = [&](const TString& text) {
+            const auto result = session.ExecuteQuery(text, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(result.GetResultSet(0).RowsCount(), 64);
+            return FormatResultSetYson(result.GetResultSet(0));
+        };
+        const auto expected = run("PRAGMA ydb.OptShuffleElimination = 'false';\n" + query);
+        UNIT_ASSERT_VALUES_EQUAL(run(enabled), expected);
+    }
+
     Y_UNIT_TEST(ShuffleEliminationCompositeSourceSubsetKeyExecute) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);

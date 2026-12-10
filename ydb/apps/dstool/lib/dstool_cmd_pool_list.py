@@ -105,6 +105,7 @@ def do(args):
         'StdDevVDiskEstimatedUsage',
         'ItemConfigGeneration',
         'VDiskHeapAllocatorNumLeadingDisks',
+        'VDiskFreshLogoBlobBTreeNumLeadingDisks',
         'TargetInvariant',
     ]
     visible_columns = [
@@ -206,8 +207,8 @@ def do(args):
         row['ItemConfigGeneration'] = sp.ItemConfigGeneration
         # a string, so that sorting by this column does not mix types
         settings = sp.Settings
-        row['VDiskHeapAllocatorNumLeadingDisks'] = (str(settings.VDiskHeapAllocatorNumLeadingDisks)
-                                                    if settings.HasField('VDiskHeapAllocatorNumLeadingDisks') else 'inherit')
+        for field in ('VDiskHeapAllocatorNumLeadingDisks', 'VDiskFreshLogoBlobBTreeNumLeadingDisks'):
+            row[field] = str(getattr(settings, field)) if settings.HasField(field) else 'inherit'
         row['TargetInvariant'] = kikimr_bs3.TGroupState.ETargetInvariant.Name(settings.TargetInvariant)
 
         pool = box_pool_map[sp.BoxId, sp.StoragePoolId]

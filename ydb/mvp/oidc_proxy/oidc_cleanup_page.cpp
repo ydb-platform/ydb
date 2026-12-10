@@ -19,7 +19,7 @@ THandlerCleanup::THandlerCleanup(const NActors::TActorId& sender,
 {}
 
 void THandlerCleanup::Bootstrap() {
-    BLOG_D("Clear cookie: (" << CookieName << ")");
+    LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Clear cookie: (" << CookieName << ")");
 
     NHttp::THeadersBuilder responseHeaders;
     responseHeaders.Set("Set-Cookie", ClearSecureCookie(CookieName));

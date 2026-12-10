@@ -147,7 +147,7 @@ namespace NBalancing {
             TPartsCollectorMerger merger(top.GType);
             THPTimer timer;
 
-            for (ui32 cnt = 0; It.Valid(); It.Next(), ++cnt) {
+            for (ui32 cnt = 0; It.Valid(); ++cnt) {
                 if (cnt % 128 == 127 && TDuration::Seconds(timer.Passed()) > Ctx->Cfg.JobGranularity) {
                     // actor should not block the thread for a long time, so we should yield
                     YDB_LOG_DEBUG(VDISKP(Ctx->VCtx, "Collect keys"),
@@ -158,15 +158,15 @@ namespace NBalancing {
                     return;
                 }
 
-                const auto& key = It.GetCurKey().LogoBlobID();
+                const auto key = It.GetCurKey().LogoBlobID();
 
                 if (Ctx->Cfg.BalanceOnlyHugeBlobs && !Ctx->HugeBlobCtx->IsHugeBlob(GInfo->Type, key, Ctx->MinHugeBlobInBytes)) {
-                    // skip non huge blobs
+                    It.Next();
                     continue;
                 }
 
                 merger.Clear();
-                It.PutToMerger(&merger);
+                It.PutToMergerAndAdvance(&merger);
 
                 auto [moveMask, delMask] = merger.Ingress.HandoffParts(&top, Ctx->VCtx->ShortSelfVDisk, key);
 
@@ -176,7 +176,7 @@ namespace NBalancing {
                         for (const auto& [parts, data, isHugeBlob] : merger.Parts) {
                             if (!(partsToSend & parts).Empty()) {
                                 SendOnMainParts.Data.emplace_back(TPartInfo{
-                                    .Key = It.GetCurKey().LogoBlobID(),
+                                    .Key = key,
                                     .PartsMask = parts,
                                     .PartData = data,
                                     .IsHugeBlob = isHugeBlob,
@@ -190,7 +190,6 @@ namespace NBalancing {
                 // collect parts to delete
                 if (Ctx->Cfg.EnableDelete && TryDeleteParts.Size() < Ctx->Cfg.MaxToDeletePerEpoch) {
                     if (auto partsToDelete = merger.Ingress.LocalParts(top.GType) & delMask; !partsToDelete.Empty()) {
-                        auto key = It.GetCurKey().LogoBlobID();
                         for (ui8 partIdx = partsToDelete.FirstPosition(); partIdx < partsToDelete.GetSize(); partIdx = partsToDelete.NextPosition(partIdx)) {
                             TryDeleteParts.Data.emplace_back(TLogoBlobID(key, partIdx + 1));
                             YDB_LOG_DEBUG(VDISKP(Ctx->VCtx, "Delete"),

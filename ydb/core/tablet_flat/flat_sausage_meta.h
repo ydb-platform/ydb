@@ -12,7 +12,6 @@ namespace NPageCollection {
     class TMeta {
     public:
         TMeta(TSharedData blob, ui32 group);
-        ~TMeta();
 
         ui32 TotalPages() const noexcept { return Header->Pages; }
 
@@ -51,6 +50,7 @@ namespace NPageCollection {
 
         TBorder Bounds(const NTable::NPage::TPageLocation& location) const;
         TPageLocation GetLocation(ui32 pageId) const;
+        TPageLocation GetPageIndexLocation(ui32 pageId) const;
 
     public:
         const TSharedData Raw;  /* Page collection serialized meta blob */

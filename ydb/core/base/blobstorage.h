@@ -307,7 +307,7 @@ struct TEvBlobStorage {
         EvSyncerCommitProxyDone,
         EvSyncerNeedFullRecovery,
         EvThroughputUpdate,
-        EvThroughputAddRequest,                                 /// 268 636 240
+        OBSOLETE_EvThroughputAddRequest,                        /// 268 636 240
         EvSyncerLostDataRecovered,
         EvSyncerGuidFirstRunDone,
         EvSyncerFullSyncedWithPeer,

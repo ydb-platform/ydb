@@ -1,6 +1,8 @@
 
 * Added `TAlterDatabaseSettings::DataReadOnly(bool)` to enable data-read-only mode, wait for outstanding row-table updates and CDC delivery to topics, or resume writes. `OperationTimeout` limits the wait without cancelling the accepted operation. Operation history and idempotency keys are retained for the latest 20 mode transitions per database, or until database removal.
 
+* Added `TDriverConfig::SetGrpcChannelCloseTimeout()` to cancel discovery-routed RPCs after the SDK applies an address removal. The default `TDuration::Max()` disables cancellation. A canceled RPC returns `CLIENT_CANCELLED`, which ends even an idempotent `RetryOperation`.
+
 * Added `TSchemeEntry::Version`, the database schema version, set only for a database.
 
 * Fixed the C++ SDK dropping literal defaults when copying table schemas.
@@ -12,6 +14,8 @@
 * Endpoint discovery automatically long polls when the server returns a snapshot hash. The default deadline is one minute. After repeated poll failures, the SDK falls back to periodic refreshes and backs off before probing again.
 
 * Fixed a Topic producer teardown deadlock after a terminal `DescribePartition` error.
+
+* Fixed a Topic producer teardown deadlock after a terminal `StreamWrite` error.
 
 ## v3.28.0
 

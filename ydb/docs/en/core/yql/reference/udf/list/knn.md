@@ -189,7 +189,7 @@ The YQL query fails in the following cases.
 | Invalid arguments | For example, `Timeout` is zero. |
 | Unavailable secret | The function cannot retrieve the secret specified by `SecretPath`. |
 | Text size limit | The input text exceeds 1 MiB in a scalar call. |
-| Row size limit | An input row batch exceeds the size limit in bytes. |
+| Row size limit | An input row exceeds the size limit in bytes. |
 | Time limit | The delay required by the token rate limit reaches or exceeds the time remaining for the batch. |
 
 {% endif %}

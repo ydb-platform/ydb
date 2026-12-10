@@ -4,6 +4,7 @@
 #include <ydb/core/tx/schemeshard/ut_helpers/local_indexes.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/olap_helpers.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/schemeshard_counters.h>
+#include <ydb/core/tx/schemeshard/schemeshard_private.h>
 #include <ydb/core/tx/scheme_board/events_schemeshard.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/columnshard/columnshard.h>
@@ -3850,6 +3851,72 @@ Y_UNIT_TEST_SUITE(TOlap) {
             }
         }
         UNIT_ASSERT_C(found, "alter must commit after an early ColumnShard completion reply");
+    }
+
+    // YDBBUGS-1197: TEvNotifyTxCompletion stays bound to the pipe after ColumnShard has replied, so a pipe
+    // reconnect resends it. A restarted ColumnShard no longer knows the finished tx and replies with
+    // Success: false, which reaches the part in TWaitCopiedPathPublication before its ProgressState has run.
+    Y_UNIT_TEST(LateColumnShardCompletionAfterRestartWhileCopyWaitsPublication) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableColumnTablesBackup(true);
+        ui64 txId = 100;
+
+        TestCreateColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "ColumnTable"
+            ColumnShardCount: 1
+            Schema {
+                Columns { Name: "timestamp" Type: "Timestamp" NotNull: true }
+                Columns { Name: "value" Type: "Utf8" }
+                KeyColumnNames: "timestamp"
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        ui64 shardId = 0;
+        {
+            const auto describe = DescribePath(runtime, "/MyRoot/ColumnTable");
+            const auto& sharding = describe.GetPathDescription().GetColumnTableDescription().GetSharding();
+            UNIT_ASSERT_VALUES_EQUAL(sharding.ColumnShardsSize(), 1);
+            shardId = sharding.GetColumnShards()[0];
+        }
+
+        const ui64 copyTxId = ++txId;
+        ui32 completions = 0;
+        ui32 failedCompletions = 0;
+        auto completionObserver = runtime.AddObserver<TEvColumnShard::TEvNotifyTxCompletionResult>(
+            [&](TEvColumnShard::TEvNotifyTxCompletionResult::TPtr& ev) {
+                const auto& record = ev->Get()->Record;
+                if (record.GetTxId() != copyTxId || record.GetOrigin() != shardId) {
+                    return;
+                }
+                ++completions;
+                if (record.HasOpResult() && !record.GetOpResult().GetSuccess()) {
+                    ++failedCompletions;
+                }
+            });
+
+        TBlockEvents<TEvPrivate::TEvProgressOperation> progressBlocker(runtime, [&](const auto& ev) {
+            // Private event ids can collide with events from other actors.
+            const auto* progress = dynamic_cast<const TEvPrivate::TEvProgressOperation*>(ev->GetBase());
+            return completions > 0 && progress && progress->TxId == copyTxId;
+        });
+
+        AsyncCopyColumnTable(runtime, copyTxId, "/MyRoot", "Copy", "/MyRoot/ColumnTable");
+
+        runtime.WaitFor("copy switched to TWaitCopiedPathPublication", [&] { return !progressBlocker.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(completions, 1);
+        UNIT_ASSERT_VALUES_EQUAL(failedCompletions, 0);
+
+        RebootTablet(runtime, shardId, runtime.AllocateEdgeActor());
+
+        runtime.WaitFor("completion resent after ColumnShard restart", [&] { return failedCompletions > 0; });
+        env.SimulateSleep(runtime, TDuration::Seconds(1));
+
+        progressBlocker.Stop().Unblock();
+        env.TestWaitNotification(runtime, copyTxId);
+
+        TestLs(runtime, "/MyRoot/Copy", false, NLs::PathExist);
     }
 }
 

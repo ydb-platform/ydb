@@ -28,7 +28,7 @@ namespace NKikimr::NBsController {
 
             void Execute() {
                 ApplyUpdates();
-                PublishHeapAllocatorOverrides();
+                PublishVDiskOverrides();
 
                 for (auto &pair : Services) {
                     const TNodeId &nodeId = pair.first;
@@ -86,10 +86,10 @@ namespace NKikimr::NBsController {
             // of every VDisk, donors included, whose pool override may have changed: groups of pools with a changed
             // override and groups moved to another pool. Group generation stays put, and a running VDisk keeps the
             // mode it latched.
-            void PublishHeapAllocatorOverrides() {
+            void PublishVDiskOverrides() {
                 THashSet<TGroupId> groups;
                 const auto& storagePoolGroups = State.StoragePoolGroups.Get();
-                for (const TBoxStoragePoolId& poolId : State.HeapAllocatorNumLeadingDisksChanged) {
+                for (const TBoxStoragePoolId& poolId : State.VDiskOverridesChanged) {
                     for (auto it = storagePoolGroups.lower_bound({poolId, Min<TGroupId>()});
                             it != storagePoolGroups.end() && it->first == poolId; ++it) {
                         groups.insert(it->second);
@@ -254,9 +254,7 @@ namespace NKikimr::NBsController {
                     const TStoragePoolInfo& pool = State.StoragePools.Get().at(group->StoragePoolId);
                     item.SetStoragePoolName(pool.Name);
                     item.SetGroupSizeInUnits(group->GroupSizeInUnits);
-                    if (pool.VDiskHeapAllocatorNumLeadingDisks) {
-                        item.SetVDiskHeapAllocatorNumLeadingDisks(*pool.VDiskHeapAllocatorNumLeadingDisks);
-                    }
+                    pool.FillVDiskOverrides(&item);
 
                     const TVSlotFinder vslotFinder{[this](TVSlotId vslotId, auto&& callback) {
                         if (const TVSlotInfo *vslot = State.VSlots.Find(vslotId)) {
@@ -1492,11 +1490,12 @@ namespace NKikimr::NBsController {
         }
 
         void TBlobStorageController::Serialize(NKikimrBlobStorage::TStoragePoolSettings *pb, const TStoragePoolInfo &pool) {
-            if (pool.VDiskHeapAllocatorNumLeadingDisks) {
-                pb->SetVDiskHeapAllocatorNumLeadingDisks(*pool.VDiskHeapAllocatorNumLeadingDisks);
-            }
+            pool.FillVDiskOverrides(pb);
             if (pool.TargetInvariant) {
                 pb->SetTargetInvariant(*pool.TargetInvariant);
+            }
+            if (pool.MinHugeBlobSizeInBytes) {
+                pb->SetMinHugeBlobSizeInBytes(*pool.MinHugeBlobSizeInBytes);
             }
         }
 
@@ -1801,6 +1800,9 @@ namespace NKikimr::NBsController {
             group->SetGroupID(groupInfo.ID.GetRawId());
             group->SetGroupGeneration(groupInfo.Generation);
             group->SetStoragePoolName(poolInfo.Name);
+            if (poolInfo.MinHugeBlobSizeInBytes) {
+                group->SetMinHugeBlobSizeInBytes(*poolInfo.MinHugeBlobSizeInBytes);
+            }
 
             group->SetEncryptionMode(groupInfo.EncryptionMode.GetOrElse(0));
             group->SetLifeCyclePhase(groupInfo.LifeCyclePhase.GetOrElse(0));

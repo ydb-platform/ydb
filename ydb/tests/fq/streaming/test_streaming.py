@@ -1850,7 +1850,6 @@ FROM `{table_name}`"""
             try:
                 self.wait_completed_checkpoints(kikimr, query_path, timeout=timeout)
 
-<<<<<<< HEAD
                 data = b"x" * 130000000
                 writer = topic_client.writer(self.input_topic, codec=ydb.TopicCodec.RAW)
                 try:
@@ -1868,15 +1867,6 @@ FROM `{table_name}`"""
                 self.wait_completed_checkpoints(kikimr, query_path, timeout=timeout)
             finally:
                 kikimr.ydb_client.query(f"DROP STREAMING QUERY `{query_name}`;")
-=======
-            with topic_client.reader(self.output_topic, consumer=self.consumer_name) as reader:
-                message = reader.receive_message(timeout=timeout)
-                assert len(message.data) == len(data)
-                # Keep assertion diagnostics from printing the entire 130 MB payload.
-                contents_match = message.data == data
-                assert contents_match, "Large topic message contents differ"
-                reader.commit_with_ack(message, timeout=timeout)
-            future.result(timeout=timeout)
 
     def test_streamlookup_join_with_token(
         self: StreamingTestBase, kikimr: Kikimr, entity_name: Callable[[str], str], local_topics: bool = True
@@ -1884,7 +1874,7 @@ FROM `{table_name}`"""
         base = f"test_slj_local_with_token{local_topics!s:.1}"
         usernames = [*map(lambda x: (x * 128) + "@builtin", "ab")]
         inp, out, endpoint = self.get_io_names(kikimr, base, local_topics, entity_name)
-        database = kikimr.get_database_name()
+        database = '/Root'
 
         join_table = f"{base}_table"
         kikimr.ydb_client.query(f"""
@@ -1923,6 +1913,7 @@ FROM `{table_name}`"""
 
         # this part validates access with long user name (that triggered protobuf parsing error)
         query_name = f"{base}_q"
+        query_path = f"{database}/{query_name}"
         client = YdbClient.from_driver_config(endpoint=kikimr.endpoint.endpoint, database=database, token=usernames[0])
         client.query(f"""
             CREATE STREAMING QUERY `{query_name}` AS
@@ -1935,7 +1926,7 @@ FROM `{table_name}`"""
             END DO;
         """)
 
-        self.wait_completed_checkpoints(kikimr, query_name)
+        self.wait_completed_checkpoints(kikimr, query_path)
 
         self.write_stream(["test_data2"], endpoint=endpoint)
         assert self.read_stream(1, topic_path=self.output_topic, endpoint=endpoint) == ["test_data2-value-j"]
@@ -1964,7 +1955,7 @@ FROM `{table_name}`"""
         """)
         client.stop()
 
-        self.wait_completed_checkpoints(kikimr, query_name)
+        self.wait_completed_checkpoints(kikimr, query_path)
 
         self.write_stream(["test_data3"], endpoint=endpoint)
         assert self.read_stream(1, topic_path=self.output_topic, endpoint=endpoint) == ["test_data3-value-J"]
@@ -1972,4 +1963,3 @@ FROM `{table_name}`"""
         kikimr.ydb_client.query(f"""
             DROP STREAMING QUERY `{query_name}`;
         """)
->>>>>>> 7e48cc0043e (dq streamlookup/kikimr lookup: fix token passing (YQ-5908) (#61645))

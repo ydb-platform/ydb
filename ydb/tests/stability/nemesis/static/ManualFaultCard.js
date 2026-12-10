@@ -92,7 +92,7 @@ export default {
               <tbody><tr v-for="(p, i) in choice.placement" :key="i"><td v-for="(value, j) in p" :key="j">{{ value }}</td></tr></tbody>
             </table>
           </div>
-          <p v-if="fault.target_kind === 'disk'" class="text-sm opacity-70">The target is a storage node; the current runner chooses the disk on that node.</p>
+          <p v-if="fault.target_kind === 'disk'" class="text-sm opacity-70">If the target includes a path, Nemesis uses that disk. Otherwise it chooses an active disk on the selected node.</p>
           <label v-if="fault.recovery_mode === 'extract'" class="form-control">
             <span class="label-text font-medium">Hold before automatic restore (seconds)</span>
             <input v-model="holdSec" :disabled="busy" type="number" min="1" max="86400" class="input input-bordered w-full" aria-label="Hold duration" placeholder="Catalog default">

@@ -20,8 +20,34 @@ namespace NTabletFlatExecutor {
 
     struct TPrivateSeat final : public TSeat {
         using TSeat::TSeat;
+        using TPinnedPageMap = THashMap<TPageOffset, TPrivatePageCache::TPinnedPage>;
 
-        THashMap<TLogoBlobID, THashMap<TPageOffset, TPrivatePageCache::TPinnedPage>> Pinned;
+        TPinnedPageMap& GetPinnedCollection(const TLogoBlobID& id) {
+            if (!LastPinnedCollection || LastPinnedCollection->first != id) {
+                LastPinnedCollection = &*Pinned.try_emplace(id).first;
+            }
+            return LastPinnedCollection->second;
+        }
+
+        void ResetPinnedCollectionHint() noexcept {
+            LastPinnedCollection = nullptr;
+        }
+
+        void ClearPins() {
+            ResetPinnedCollectionHint();
+            Pinned.clear();
+        }
+
+        const auto& GetPinnedPages() const noexcept {
+            return Pinned;
+        }
+
+    private:
+        using TPinnedCollections = THashMap<TLogoBlobID, TPinnedPageMap>;
+
+        TPinnedCollections Pinned;
+        // THashMap keeps node addresses stable across rehashes
+        TPinnedCollections::value_type* LastPinnedCollection = nullptr;
     };
 
     struct TPrivatePageCacheAccess {
@@ -32,7 +58,9 @@ namespace NTabletFlatExecutor {
         TPrivatePageCacheAccess(TPrivatePageCache& cache, TSeat& seat)
             : Cache(cache)
             , Seat(seat)
-        {}
+        {
+            Seat.ResetPinnedCollectionHint();
+        }
 
         static TPageCollection* Locate(const NTable::TPartStore* partStore, NTable::ELargeObj lob, ui64 ref) {
             return CheckedCast<const NTable::TPrivatePartStore*>(partStore)->Locate(lob, ref);
@@ -54,11 +82,12 @@ namespace NTabletFlatExecutor {
         template <class TEnv>
         const TSharedData* TryGetPage(const NTable::TPageLocation& location, TPageCollection* pageCollection, TEnv& env)
         {
-            auto& pinnedCollection = Seat.Pinned[pageCollection->Id];
-            auto* pinnedPage = pinnedCollection.FindPtr(location.Offset);
-            if (pinnedPage) {
+            auto& pinnedCollection = Seat.GetPinnedCollection(pageCollection->Id);
+            TSeat::TPinnedPageMap::insert_ctx ctx;
+            auto pinnedPage = pinnedCollection.find(location.Offset, ctx);
+            if (pinnedPage != pinnedCollection.end()) {
                 // pinned pages do not need to be counted again
-                return &pinnedPage->PinnedBody;
+                return &pinnedPage->second.PinnedBody;
             }
 
             auto sharedBody = Cache.TryGetPage(location.Offset, pageCollection);
@@ -69,9 +98,9 @@ namespace NTabletFlatExecutor {
             }
 
             sharedBody.IncrementFrequency();
-            auto emplaced = pinnedCollection.emplace(location.Offset, TPrivatePageCache::TPinnedPage(std::move(sharedBody)));
-            Y_ENSURE(emplaced.second);
-            auto& pinnedBody = emplaced.first->second.PinnedBody;
+            pinnedPage = pinnedCollection.emplace_direct(
+                ctx, location.Offset, TPrivatePageCache::TPinnedPage(std::move(sharedBody)));
+            auto& pinnedBody = pinnedPage->second.PinnedBody;
 
             env.Stats.NewlyPinnedPages++;
             if (!pageCollection->IsStickyPage(location.Offset)) {

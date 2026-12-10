@@ -729,7 +729,7 @@ Y_UNIT_TEST_SUITE(TLegacyPageReadEnv) {
         }
         UNIT_ASSERT(pageCache.ProcessLoadedPages(result, false) == EPageResultStatus::Ready);
         UNIT_ASSERT(pageCache.AdoptLoadedPages(f.Seat, &result));
-        const auto& pinned = f.Seat.Pinned.at(collection->Id);
+        const auto& pinned = f.Seat.GetPinnedPages().at(collection->Id);
         const auto* bytes = pinned.at(f.Locations[0].Offset).PinnedBody.data();
         NSharedCache::TEvUpdated update;
         update.DroppedPages[collection->Id] = { f.Locations[0].Offset, f.Locations[2].Offset };
@@ -815,7 +815,7 @@ Y_UNIT_TEST_SUITE(TLegacyPageReadEnv) {
         UNIT_ASSERT_VALUES_EQUAL(stats.SharedBodyBytes, regularLocation.Size + stickyLocation.Size);
         UNIT_ASSERT_VALUES_EQUAL(stats.StickyBytes, stickyLocation.Size);
         UNIT_ASSERT_VALUES_EQUAL(stats.TryKeepInMemoryBytes, 0);
-        UNIT_ASSERT(f.Seat.Pinned.empty());
+        UNIT_ASSERT(f.Seat.GetPinnedPages().empty());
     }
 
     Y_UNIT_TEST(BackendIgnoresRemovedCollectionsBeforeCheckingErrors) {
@@ -863,8 +863,9 @@ Y_UNIT_TEST_SUITE(TLegacyPageReadEnv) {
         UNIT_ASSERT(!backend.AdoptLoadedPages(f.Seat, nullptr));
         UNIT_ASSERT(backend.AdoptLoadedPages(f.Seat, &result));
         UNIT_ASSERT(!result.Pages.front().Page);
-        UNIT_ASSERT_VALUES_EQUAL(f.Seat.Pinned.at(collection->Id).size(), 1);
-        UNIT_ASSERT(f.Seat.Pinned.at(collection->Id).at(location.Offset).PinnedBody.data() == bytes);
+        const auto& pinned = f.Seat.GetPinnedPages().at(collection->Id);
+        UNIT_ASSERT_VALUES_EQUAL(pinned.size(), 1);
+        UNIT_ASSERT(pinned.at(location.Offset).PinnedBody.data() == bytes);
         UNIT_ASSERT(backend.AdoptLoadedPages(f.Seat, nullptr));
         backend.ReleasePins(f.Seat);
         UNIT_ASSERT(!backend.AdoptLoadedPages(f.Seat, nullptr));
@@ -893,7 +894,7 @@ Y_UNIT_TEST_SUITE(TLegacyPageReadEnv) {
         UNIT_ASSERT_VALUES_EQUAL(f.Env.GetStats().NewlyPinnedBytes, location.Size);
 
         auto* collection = f.Part->PageCollections[f.Part->DataSlot({})].Get();
-        UNIT_ASSERT_VALUES_EQUAL(f.Seat.Pinned.at(collection->Id).size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(f.Seat.GetPinnedPages().at(collection->Id).size(), 1);
         f.Cache.DropPage(location.Offset, collection);
         TPageCollectionReadEnv retry(f.Cache, f.Seat);
         NTable::IPages& retryPages = retry;
@@ -901,6 +902,34 @@ Y_UNIT_TEST_SUITE(TLegacyPageReadEnv) {
         UNIT_ASSERT_VALUES_EQUAL(retry.GetStats().NewlyPinnedPages, 0);
         UNIT_ASSERT_VALUES_EQUAL(retry.GetStats().NewlyPinnedBytes, 0);
         UNIT_ASSERT_VALUES_EQUAL(owner.GetHandle()->GetFrequency(), pinnedFrequency);
+    }
+
+    Y_UNIT_TEST(ClearPinsAllowsRepinningInTheSameEnvironment) {
+        TReadFixture f;
+        const auto& location = f.Locations.front();
+        auto owner = f.Load(location);
+        const auto* bytes = TPinnedPageRef(owner).GetData().data();
+        NTable::IPages& pages = f.Env;
+        const auto* first = pages.TryGetPage(f.Part.Get(), location, {});
+        UNIT_ASSERT(first);
+        UNIT_ASSERT(first->data() == bytes);
+        UNIT_ASSERT_VALUES_EQUAL(f.Env.GetStats().NewlyPinnedPages, 1);
+        UNIT_ASSERT_VALUES_EQUAL(f.Env.GetStats().NewlyPinnedBytes, location.Size);
+
+        f.Seat.ClearPins();
+        UNIT_ASSERT(f.Seat.GetPinnedPages().empty());
+        const auto* repinned = pages.TryGetPage(f.Part.Get(), location, {});
+        UNIT_ASSERT(repinned);
+        UNIT_ASSERT(repinned->data() == bytes);
+        UNIT_ASSERT_VALUES_EQUAL(repinned->size(), location.Size);
+        UNIT_ASSERT_VALUES_EQUAL(f.Env.GetStats().NewlyPinnedPages, 2);
+        UNIT_ASSERT_VALUES_EQUAL(f.Env.GetStats().NewlyPinnedBytes, 2 * location.Size);
+        UNIT_ASSERT_VALUES_EQUAL(f.Env.GetStats().ToLoadPages, 0);
+
+        const auto& collection = f.Part->PageCollections[f.Part->DataSlot({})];
+        const auto& pinned = f.Seat.GetPinnedPages().at(collection->Id);
+        UNIT_ASSERT_VALUES_EQUAL(pinned.size(), 1);
+        UNIT_ASSERT(&pinned.at(location.Offset).PinnedBody == repinned);
     }
 
     Y_UNIT_TEST(StickyPinsDoNotChargeTransactionBytes) {

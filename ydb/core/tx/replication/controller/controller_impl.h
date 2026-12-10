@@ -325,13 +325,18 @@ private:
     void Handle(NChecksum::TEvSnapshot::TPtr& ev, const TActorContext& ctx);
     void Handle(NChecksum::TEvResult::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvents::TEvWakeup::TPtr& ev, const TActorContext& ctx);
-    enum class ECheckpointReport { ProcessBarrier, ReplyToWorker };
-    ECheckpointReport ObserveChecksumCheckpoint(const std::pair<ui64, ui64>& key, const NKikimrReplication::TSchemaChange& schema, NIceDb::TNiceDb& db, TInstant now);
-    void ObserveChecksumResult(const std::pair<ui64, ui64>& key, const NKikimrReplication::TSchemaChange& schema, NIceDb::TNiceDb& db, TInstant now);
+    enum class ECheckpointReport {
+        ProcessBarrier,
+        ReplyToWorker
+    };
+    ECheckpointReport ObserveChecksumCheckpoint(
+        const std::pair<ui64, ui64>& key, const NKikimrReplication::TSchemaChange& schema, NIceDb::TNiceDb& db, TInstant now);
+    void ObserveChecksumResult(
+        const std::pair<ui64, ui64>& key, const NKikimrReplication::TSchemaChange& schema, NIceDb::TNiceDb& db, TInstant now);
     void SaveChecksumSnapshot(const std::pair<ui64, ui64>& key, TRowVersion snapshot,
         Ydb::StatusIds_StatusCode status, NIceDb::TNiceDb& db, TInstant now);
-    void UpdateChecksumAttempt(const std::pair<ui64, ui64>& key, TRowVersion version, NKikimrReplicationController::TCdcChecksumAttempt& attempt,
-        NIceDb::TNiceDb& db, TInstant now);
+    struct TChecksumAttempt;
+    void SaveChecksumAttempt(const std::pair<ui64, ui64>& key, TRowVersion version, TChecksumAttempt attempt, NIceDb::TNiceDb& db, TInstant now);
     bool HasChecksumReads(const std::pair<ui64, ui64>& key) const;
     bool AbortChecksums(const TReplication& replication, NIceDb::TNiceDb& db, TInstant now);
     void RunTxChecksum(const TActorContext& ctx);
@@ -422,6 +427,7 @@ private:
         const TAttempts& GetAttempts() const;
         const TResults& GetResults() const;
         static bool Matches(const NKikimrReplicationController::TChecksumComparison& result);
+        NKikimrReplicationController::TCdcChecksumAttempt* FindOrCreateAttempt(TRowVersion version, TInstant now, bool create);
         void RestoreAttempt(TRowVersion version, const TString& data);
         void RestoreResult(TRowVersion version, const TString& data);
         void Remove(const std::pair<ui64, ui64>& key, NIceDb::TNiceDb& db) const;

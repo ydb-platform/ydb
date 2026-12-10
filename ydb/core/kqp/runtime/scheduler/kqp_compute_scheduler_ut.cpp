@@ -951,8 +951,8 @@ Y_UNIT_TEST_SUITE(KqpComputeScheduler) {
         scheduler.AddOrUpdateDatabase("db", {.CpuGuarantee = 4});
         scheduler.AddOrUpdatePool("db", "a", {.CpuGuarantee = 2});
         scheduler.AddOrUpdatePool("db", "b", {.CpuGuarantee = 2});
-        auto* a = scheduler.GetReadQuery("db", "a")->GetParent();
-        auto* b = scheduler.GetReadQuery("db", "b")->GetParent();
+        auto* a = scheduler.GetReadQuery("db", "a").first->GetParent();
+        auto* b = scheduler.GetReadQuery("db", "b").first->GetParent();
         THashMap<NHdrf::TFullPoolId, NHdrf::TStaticAttributes> updates;
         updates[NHdrf::TFullPoolId{"db", "a"}].CpuGuarantee = 3;
         updates[NHdrf::TFullPoolId{"db", "b"}].CpuGuarantee = 3;
@@ -2681,13 +2681,18 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         auto scheduler = MakeScheduler(1'000);
 
         auto pool = scheduler->GetOrCreateMemoryPool("db1", "pool1");
-        UNIT_ASSERT(!scheduler->GetReadQuery("db1", "pool1"));
+        UNIT_ASSERT(!scheduler->GetReadQuery("db1", "pool1").first);
         UNIT_ASSERT_VALUES_EQUAL(pool->ChildrenSize(), 0);
 
         scheduler->AddOrUpdatePool("db1", "pool1", {.MemoryLimit = 100});
-        UNIT_ASSERT(scheduler->GetReadQuery("db1", "pool1"));
+        const auto [query, initialReadLimit] = scheduler->GetReadQuery("db1", "pool1");
+        UNIT_ASSERT(query);
         UNIT_ASSERT_EQUAL(pool, scheduler->GetOrCreateMemoryPool("db1", "pool1"));
         UNIT_ASSERT_VALUES_EQUAL(pool->GetMemoryLimit(), 100);
+
+        scheduler->AddOrUpdatePool("db1", "pool1", {.ReadLimit = TDuration::Zero()});
+        UNIT_ASSERT(!initialReadLimit);
+        UNIT_ASSERT(scheduler->GetReadQuery("db1", "pool1").second == TDuration::Zero());
     }
 
 }

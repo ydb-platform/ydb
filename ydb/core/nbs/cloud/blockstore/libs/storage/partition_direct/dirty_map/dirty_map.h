@@ -76,6 +76,9 @@ public:
 
     // Confirms belated successes and completes the writes of a tracked record.
     void OnBelatedWrite(TPBufferKey pBufferKey, TWriteHostsState hosts);
+    // Stops waiting for writes still in flight at the request timeout. The
+    // restore barrier finishes those hosts.
+    void AbandonWrites(TPBufferKey pBufferKey, THostMask hosts);
 
     // Sets the readable prefix of one DDisk for tests.
     void SetReadablePrefixDebugOnly(THostIndex host, ui64 bytesOffset);

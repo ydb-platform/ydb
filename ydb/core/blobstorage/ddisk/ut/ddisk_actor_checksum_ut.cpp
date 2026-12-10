@@ -2146,7 +2146,7 @@ Y_UNIT_TEST_SUITE(TDDiskChecksumTests) {
 
         TTestContext Ctx;
         const TString Label;
-        const bool RecordHasSignatureByte;
+        const bool Batching;
         const TString RecordPayload;
         const TString ConflictPayload;
         const std::vector<ui64> RecordChecksums;
@@ -2159,7 +2159,7 @@ Y_UNIT_TEST_SUITE(TDDiskChecksumTests) {
             : Label(TStringBuilder() << path
                 << ", record byte# " << (recordHasSignatureByte ? "0xF9" : "0x00")
                 << ", conflicting retry byte# " << (recordHasSignatureByte ? "0x00" : "0xF9"))
-            , RecordHasSignatureByte(recordHasSignatureByte)
+            , Batching(batching)
             , RecordPayload(MakeSignatureConflictPayload(recordHasSignatureByte))
             , ConflictPayload(MakeSignatureConflictPayload(!recordHasSignatureByte))
             , RecordChecksums(CalculateChecksums(RecordPayload))
@@ -2209,60 +2209,42 @@ Y_UNIT_TEST_SUITE(TDDiskChecksumTests) {
             CheckWriteReply(*ev, cookie, status, what);
         }
 
-        // Checks the record's disk image: one header sector and its data sectors. Both payloads have the
-        // same bytes on disk and the same stored sector checksums, so a duplicate check that compares only
-        // those values cannot tell them apart.
+        // Checks the test premise on the record's disk write: it holds one header sector and only this
+        // record's data sectors, and those data sectors equal the zero-first payload whichever payload the
+        // record was written with. Both payloads thus have the same bytes on disk, so only the correction
+        // flag tells them apart. The stored flags and sector checksums themselves are checked by
+        // PersistentBufferSectorChecksumsReuseOnlyUnmodifiedPayload.
         void CheckRecordWrite(const NPDisk::TEvChunkWriteRaw& write) {
             const TString bytes = write.Data.ConvertToString();
             UNIT_ASSERT_VALUES_EQUAL_C(bytes.size(), (Sectors + 1) * BlockSize,
                 Label << ": the record must be written as its header sector and data sectors");
-            const auto* header = reinterpret_cast<const NDDisk::TPersistentBufferHeader*>(bytes.data());
-            const ui32 batchSize = header->BatchSize;
-            const ui64 uniqueId = header->PersistentBufferUniqueId;
-            UNIT_ASSERT_VALUES_EQUAL_C(batchSize, 1u, Label << ": the header must describe only the record");
-            const auto* locations = reinterpret_cast<const NDDisk::TPersistentBufferSectorInfo*>(
-                bytes.data() + sizeof(*header) + sizeof(NDDisk::TPersistentBufferLsnRecordHeader));
-            const TString zeroPayload = MakeSignatureConflictPayload(false);
-            const auto zeroChecksums = CalculateChecksums(zeroPayload);
-            for (ui32 i = 0; i < Sectors; ++i) {
-                const bool corrected = locations[i].HasSignatureCorrection;
-                const ui64 storedChecksum = locations[i].Checksum;
-                UNIT_ASSERT_VALUES_EQUAL_C(corrected, RecordHasSignatureByte && i == VariedSector,
-                    Label << ": unexpected HasSignatureCorrection of data sector " << i);
-                UNIT_ASSERT_VALUES_EQUAL_C(storedChecksum, zeroChecksums[i] ^ uniqueId,
-                    Label << ": data sector " << i << " must store the checksum of its zero-first bytes");
-            }
             UNIT_ASSERT_VALUES_EQUAL_C(bytes[(VariedSector + 1) * BlockSize], '\0',
                 Label << ": the varied byte must be zero on disk");
-            UNIT_ASSERT_C(bytes.substr(BlockSize) == zeroPayload,
+            UNIT_ASSERT_C(bytes.substr(BlockSize) == MakeSignatureConflictPayload(false),
                 Label << ": the on-disk data sectors must equal the zero-first payload");
-        }
-
-        void WaitUntilBatchQueued() {
-            const auto actorId = Ctx.Runtime.GetNode(NodeId)->ActorSystem->LookupLocalService(Disk.PBServiceId);
-            bool queued = false;
-            ui32 events = 0;
-            Ctx.Runtime.Sim([&] {
-                Ctx.Runtime.WrapInActorContext(actorId, [&](IActor* actor) {
-                    queued = static_cast<NDDisk::TDDiskActor*>(actor)->PersistentBufferBatchWriteCookie != 0;
-                });
-                return !queued && ++events < 1000;
-            });
-            UNIT_ASSERT_C(queued, Label << ": the record did not enter the write batch queue");
         }
 
         // Sends a conflicting retry and then an identical retry while the record is in flight. The PB
         // handles its mailbox in order and rejects a write synchronously, so the rejection must arrive
         // before the reply to the TEvGetPersistentBufferInfo sent last. The identical retry waits for the
         // original write. If the conflicting retry is accepted as a duplicate, it waits too, and the info
-        // reply arrives first. The test then fails without waiting for a reply that cannot come.
+        // reply arrives first. The test then fails without waiting for a reply that cannot come. Both the
+        // client and the PDisk edges are watched, so a disk request issued before these replies fails an
+        // assertion; in the batched scenario it means that the record was written without batching.
         void CheckInflightRetries(const TString& stage) {
             SendWrite(ConflictPayload, ConflictCookie);
             SendWrite(RecordPayload, IdenticalCookie);
             SendToDDisk(Ctx, Disk.PBServiceId, new NDDisk::TEvGetPersistentBufferInfo(false, false), InfoCookie);
 
-            std::unique_ptr<IEventHandle> first = Ctx.Runtime.WaitForEdgeActorEvent({Ctx.Edge});
+            std::unique_ptr<IEventHandle> first = Ctx.Runtime.WaitForEdgeActorEvent({Ctx.Edge, Disk.PDiskEdge});
             const ui32 firstType = first->GetTypeRewrite();
+            if (first->Recipient != Ctx.Edge) {
+                UNIT_ASSERT_C(!Batching || firstType != NPDisk::TEvChunkWriteRaw::EventType,
+                    Label << ": the record was written without batching: its disk write was issued before the"
+                        << " retries sent after it were handled, so the test premise does not hold");
+                UNIT_FAIL(Label << ": unexpected PDisk request type# " << firstType
+                    << " before the reply to the conflicting retry of the record " << stage);
+            }
             UNIT_ASSERT_C(firstType == NDDisk::TEvWritePersistentBufferResult::EventType,
                 Label << ": the conflicting retry of the record " << stage
                     << " got no immediate INCORRECT_REQUEST; it was accepted as a duplicate of the in-flight"
@@ -2270,8 +2252,12 @@ Y_UNIT_TEST_SUITE(TDDiskChecksumTests) {
             CheckWriteReply(*first, ConflictCookie, TReplyStatus::INCORRECT_REQUEST,
                 TStringBuilder() << "conflicting retry of the record " << stage);
 
-            std::unique_ptr<IEventHandle> second = Ctx.Runtime.WaitForEdgeActorEvent({Ctx.Edge});
+            std::unique_ptr<IEventHandle> second = Ctx.Runtime.WaitForEdgeActorEvent({Ctx.Edge, Disk.PDiskEdge});
             const ui32 secondType = second->GetTypeRewrite();
+            UNIT_ASSERT_C(second->Recipient == Ctx.Edge,
+                Label << ": unexpected PDisk request type# " << secondType
+                    << " before the reply to the TEvGetPersistentBufferInfo sent with the retries of the record "
+                    << stage);
             UNIT_ASSERT_C(secondType == NDDisk::TEvPersistentBufferInfo::EventType,
                 Label << ": the identical retry of the record " << stage
                     << " must wait for the original write, reply type# " << secondType
@@ -2348,9 +2334,12 @@ Y_UNIT_TEST_SUITE(TDDiskChecksumTests) {
         scenario.SendWrite(NDDisk::TBlockSelector{2, 0, BlockSize}, TSignatureConflictScenario::HolderLsn,
             MakeData('A', BlockSize), TSignatureConflictScenario::HolderCookie);
         auto held = scenario.Ctx.WaitPDiskRequest<NPDisk::TEvChunkWriteRaw>(scenario.Disk);
+        // The record and the retries are sent back to back. A batched record has no disk write until the
+        // batch flush, which the PB schedules one batching period after it queues the record, while the
+        // retries are already queued at the current simulated time; so they are handled and answered
+        // before the flush. A record written without batching would issue its disk write before the
+        // retries are handled, and CheckInflightRetries would observe that write first.
         scenario.SendWrite(scenario.RecordPayload, TSignatureConflictScenario::RecordCookie);
-        scenario.WaitUntilBatchQueued();
-        // The batch flush is scheduled after the batching period; requests sent now are handled first.
         scenario.CheckInflightRetries("in the open write batch");
         scenario.Ctx.SendPDiskResponse(scenario.Disk, *held, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
         scenario.ExpectWriteReply(TSignatureConflictScenario::HolderCookie, TReplyStatus::OK,

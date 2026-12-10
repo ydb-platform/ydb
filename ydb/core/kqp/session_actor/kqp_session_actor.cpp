@@ -3388,9 +3388,9 @@ public:
                 record->SetConsumedRu(ru);
             }
 
-            auto now = TInstant::Now();
-            auto queryDuration = now - QueryState->StartTime;
-            CollectSystemViewQueryStats(stats, queryDuration, QueryState->GetDatabase(), ru);
+            if (!QueryState->RequestEv->ParentReportsSysViewStats) {
+                CollectSystemViewQueryStats(stats, TInstant::Now() - QueryState->StartTime, QueryState->GetDatabase(), ru);
+            }
         }
     }
 

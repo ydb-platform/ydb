@@ -3,6 +3,7 @@
 #include <ydb/core/base/request_types.h>
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/node_service/kqp_node_service.h>
+#include <ydb/core/sys_view/common/events.h>
 #include <ydb/core/testlib/actors/block_events.h>
 
 #include <ydb/public/api/protos/ydb_query_stats.pb.h>
@@ -12,6 +13,7 @@
 
 #include <openssl/sha.h>
 #include <util/digest/city.h>
+#include <util/generic/algorithm.h>
 #include <util/string/hex.h>
 
 namespace NKikimr::NKqp {
@@ -719,6 +721,44 @@ Y_UNIT_TEST_SUITE(Digest) {
             }
         }
         UNIT_ASSERT(!execute(publish, ECollectQueryStatsMode::None).GetStats());
+    }
+
+    Y_UNIT_TEST(PublicationReportsSourceScanOnceToSysView) {
+        auto settings = ChecksumTableSettings();
+        settings.SetUseRealThreads(false);
+        settings.FeatureFlags.SetEnableAsyncReplicationChecksumCheck(true);
+        TKikimrRunner kikimr(settings);
+        auto session = kikimr.RunCall([&] {
+            auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+            PrepareTables(session);
+            return session;
+        });
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        const auto feed = runtime.WaitFuture(session.ExecuteSchemeQuery(
+            "ALTER TABLE digest_a ADD CHANGEFEED feed WITH (FORMAT = 'JSON', MODE = 'UPDATES')"));
+        UNIT_ASSERT_C(feed.IsSuccess(), feed.GetIssues().ToString());
+
+        TVector<TString> reportedQueries;
+        auto observer = runtime.AddObserver<NSysView::TEvSysView::TEvCollectQueryStats>([&](auto& ev) {
+            const auto& stats = ev->Get()->QueryStats;
+            if (TStringBuf(stats.GetQueryText()).StartsWith("CHECKSUM TABLE")) {
+                UNIT_ASSERT_VALUES_EQUAL(stats.GetStats().GetReadRows(), 3);
+                UNIT_ASSERT_GT(stats.GetRequestUnits(), 0);
+                reportedQueries.emplace_back(stats.GetQueryText());
+            }
+        });
+        const TVector<TString> queries = {
+            "CHECKSUM TABLE digest_a",
+            "CHECKSUM TABLE digest_a WITH (PUBLISH_TO_CHANGEFEEDS = ('feed'))",
+        };
+        for (const auto& sql : queries) {
+            const auto result = runtime.WaitFuture(session.ExecuteDataQuery(sql, TTxControl::BeginTx().CommitTx()));
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        }
+        runtime.WaitFor("published checksum query stats", [&] {
+            return IsIn(reportedQueries, queries.back());
+        }, TDuration::Seconds(10));
+        UNIT_ASSERT_VALUES_EQUAL(reportedQueries, queries);
     }
 
     Y_UNIT_TEST(PublicationReturnsPreparedAndStreamedResults) {

@@ -27,6 +27,7 @@ public:
     {
         Request->Record.SetUserToken(settings.UserToken ? *settings.UserToken : NACLib::TSystemUsers::Metadata().SerializeAsString());
         Request->Record.SetRequestType(TString(NRequestTypes::ChecksumTable));
+        Request->ParentReportsSysViewStats = true;
         Request->SetPoolId(poolId);
         if (poolConfig) {
             Request->SetPoolConfig(*poolConfig);

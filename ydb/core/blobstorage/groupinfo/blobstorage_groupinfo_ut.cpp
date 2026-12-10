@@ -17,18 +17,14 @@ Y_UNIT_TEST_SUITE(TBlobStorageGroupInfoTest) {
                 TErasureType::Erasure8Plus2Block, TErasureType::Erasure4Plus3Block,
                 TErasureType::Erasure3Plus3Block, TErasureType::ErasureMirror3of4}) {
             TBlobStorageGroupInfo info(species);
-            TBlobStorageGroupInfo::TVDiskIds disks;
-            ui32 hash = 42;
-            info.PickSubgroup(hash, &disks, nullptr);
-            const TBlobStorageGroupInfo::ISubgroupQuorumChecker* checker = info.GetSubgroupQuorumChecker(hash);
+            const TBlobStorageGroupInfo::ISubgroupQuorumChecker* checker = info.GetSubgroupQuorumChecker(42);
             UNIT_ASSERT(checker == &info.GetQuorumChecker());
-            UNIT_ASSERT(checker == info.GetSubgroupQuorumChecker(disks.front()));
             TBlobStorageGroupInfo::TSubgroupVDisks noFailures(&info.GetTopology());
             TSubgroupPartLayout parts;
             UNIT_ASSERT(!checker->CheckWriteQuorumForLayout(parts));
             UNIT_ASSERT(!checker->CheckEnsuredLayout(parts, noFailures));
             UNIT_ASSERT(checker->CheckEnsuredLayout(parts, ~noFailures));
-            for (ui32 disk = 0; disk < disks.size(); ++disk) {
+            for (ui32 disk = 0; disk < info.Type.BlobSubgroupSize(); ++disk) {
                 for (ui32 part = 0; part < info.Type.TotalPartCount(); ++part) {
                     if (info.Type.PartFits(part + 1, disk)) {
                         parts.AddItem(disk, part, info.Type);

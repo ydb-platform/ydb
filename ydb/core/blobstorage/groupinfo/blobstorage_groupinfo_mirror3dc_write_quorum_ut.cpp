@@ -38,7 +38,6 @@ void CheckCase(const TMirror3dcGroupState& states, const TCopies& copies, bool e
         for (ui32 hash = 0; hash < 3; ++hash) {
             TBlobStorageGroupInfo::TVDiskIds subgroup;
             info.PickSubgroup(hash, &subgroup, nullptr);
-            UNIT_ASSERT(info.GetSubgroupQuorumChecker(hash) == info.GetSubgroupQuorumChecker(subgroup.front()));
             std::optional<TMirror3dcWriteQuorumChecker> custom = layout
                 ? TryCreateChecker(TMirror3dcFailRealmStates{
                     info.GetFailRealmState(subgroup[0].FailRealm),

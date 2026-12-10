@@ -238,8 +238,7 @@ bool TBlobState::HasWrittenQuorum(const TBlobStorageGroupInfo& info, const TBlob
             }
         }
     }
-    const TBlobStorageGroupInfo::ISubgroupQuorumChecker* checker = info.GetSubgroupQuorumChecker(
-        info.GetTopology().GetVDiskId(Disks[0].OrderNumber));
+    const TBlobStorageGroupInfo::ISubgroupQuorumChecker* checker = info.GetSubgroupQuorumChecker(Id.Hash());
     return checker && checker->CheckWriteQuorumForLayout(layout);
 }
 

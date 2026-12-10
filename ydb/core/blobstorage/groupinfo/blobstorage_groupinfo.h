@@ -378,9 +378,8 @@ public:
     bool CheckStartupFailModelForGroup(const TGroupVDisks& failedDisks) const;
     bool CheckQuorumForFullSync(const TGroupVDisks& syncedDisks) const;
     // The returned checker is valid for this group info's lifetime. A null result means the
-    // configured subgroup policy is unsupported. firstDisk is position zero of an already selected subgroup.
+    // configured subgroup policy is unsupported.
     const ISubgroupQuorumChecker* GetSubgroupQuorumChecker(ui32 blobHash) const;
-    const ISubgroupQuorumChecker* GetSubgroupQuorumChecker(const TVDiskIdShort& firstDisk) const;
     const TTopology &GetTopology() const { return *Topology; }
     const TDynamicInfo &GetDynamicInfo() const { return Dynamic; }
     TDynamicInfo::EFailRealmState GetFailRealmState(ui32 failRealmIdx) const {

@@ -977,14 +977,6 @@ const TBlobStorageGroupInfo::ISubgroupQuorumChecker* TBlobStorageGroupInfo::GetS
     return &Mirror3dcSubgroupCheckers->ByFirstRealm[firstDisk.FailRealm];
 }
 
-const TBlobStorageGroupInfo::ISubgroupQuorumChecker* TBlobStorageGroupInfo::GetSubgroupQuorumChecker(
-        const TVDiskIdShort& firstDisk) const {
-    if (Type.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc) {
-        return &GetQuorumChecker();
-    }
-    return Mirror3dcSubgroupCheckers ? &Mirror3dcSubgroupCheckers->ByFirstRealm.at(firstDisk.FailRealm) : nullptr;
-}
-
 TVDiskID TBlobStorageGroupInfo::CreateVDiskID(const TVDiskIdShort &id) const {
     return TVDiskID(GroupID, GroupGeneration, id.FailRealm, id.FailDomain, id.VDisk);
 }

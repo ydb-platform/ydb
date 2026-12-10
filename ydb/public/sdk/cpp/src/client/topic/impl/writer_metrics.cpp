@@ -191,8 +191,6 @@ void TWriterMetrics::TDelivery::Close() noexcept {
         }
         Unfinished.clear(); // abandoned: no acknowledgement sample
         FirstHandOff.clear();
-        Stamped = 0;
-        EarlyCompletions = 0;
         Age->Closed.store(true); // collections stop reporting before the gauge is released
     }
     MarkDirty(); // the next pass releases the age gauge

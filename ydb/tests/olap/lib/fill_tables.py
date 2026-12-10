@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 import requests
+import ydb
 
 from .compaction import compaction_time_left, force_datashard_compact_legacy, force_datashard_compact_sdk, wait_column_compaction
 from .remote_execution import (
@@ -532,39 +533,48 @@ class TableFiller:
             ]
         row_tables = [table for table, kind in tables if kind == 'table']
         column_tables = [table for table, kind in tables if kind == 'column-table']
-        if row_tables:
-            LOGGER.info('Compacting %d DataShard tables under %s using %s', len(row_tables), path, datashard_compaction)
-            if datashard_compaction == 'legacy':
-                if not YdbCluster.ydb_mon_port:
-                    raise ValueError('Legacy DataShard compaction requires a monitoring port')
-                force_datashard_compact_legacy(row_tables, compaction_time_left(deadline), token_file=self.token_file, deadline=deadline)
-            elif self.auth or (token_env := _cli_token_env()):
+        if not (row_tables or column_tables):
+            return
+
+        with ExitStack() as stack:
+            token_env = _cli_token_env()
+            if self.auth or token_env:
                 option, credentials_path = self.auth or ('', '')
                 oauth = Path(credentials_path).read_text().strip() if option == '--token-file' else None
                 if not self.auth:
                     oauth = next(iter(token_env.values()))
                 iam_file = credentials_path if option == '--sa-key-file' else None
                 driver = YdbCluster._create_ydb_driver(YdbCluster.ydb_endpoint, self.database, oauth=oauth, iam_file=iam_file)
-                try:
-                    force_datashard_compact_sdk(driver, row_tables, compaction_time_left(deadline))
-                finally:
-                    driver.stop()
+                stack.callback(driver.stop)
             else:
                 driver = YdbCluster.get_ydb_driver()
-                force_datashard_compact_sdk(driver, row_tables, compaction_time_left(deadline))
+            if row_tables:
+                LOGGER.info('Compacting %d DataShard tables under %s using %s', len(row_tables), path, datashard_compaction)
+                if datashard_compaction == 'legacy':
+                    if not YdbCluster.ydb_mon_port:
+                        raise ValueError('Legacy DataShard compaction requires a monitoring port')
+                    force_datashard_compact_legacy(row_tables, compaction_time_left(deadline), token_file=self.token_file, deadline=deadline)
+                else:
+                    force_datashard_compact_sdk(driver, row_tables, compaction_time_left(deadline))
 
-        if not column_tables:
-            return
+            if column_tables:
+                def execute_query(query, remaining):
+                    return self._read_cli_json(
+                        cli + ['sql', '--format', 'json-unicode-array', '-s', query],
+                        stage='Read compaction statistics', path=path, timeout=min(60, remaining),
+                    )
 
-        def execute_query(query, remaining):
-            return self._read_cli_json(
-                cli + ['sql', '--format', 'json-unicode-array', '-s', query],
-                stage='Read compaction statistics', path=path, timeout=min(60, remaining),
-            )
+                LOGGER.info('Waiting for compaction of %s (%d column tables)', path, len(column_tables))
+                wait_column_compaction(column_tables, execute_query, timeout=compaction_time_left(deadline), interval=5)
 
-        LOGGER.info('Waiting for compaction of %s (%d column tables)', path, len(column_tables))
-        wait_column_compaction(column_tables, execute_query, timeout=compaction_time_left(deadline), interval=5)
-        LOGGER.info('Compaction complete for %s', path)
+            LOGGER.info('Analyzing %d tables under %s', len(row_tables) + len(column_tables), path)
+            statements = []
+            for table in row_tables + column_tables:
+                quoted_table = table.replace('\\', '\\\\').replace('`', '\\`')
+                statements.append(f'ANALYZE `{quoted_table}`;')
+            settings = ydb.BaseRequestSettings().with_timeout(timeout)
+            with ydb.QuerySessionPool(driver) as pool:
+                pool.execute_with_retries('\n'.join(statements), settings=settings)
 
     @staticmethod
     def _validate_dataset(dataset: Dataset, *, initialize):
@@ -760,7 +770,7 @@ def main():
     parser.add_argument('--resource-parts', type=int, default=16)
     parser.add_argument('--attempts', type=int, default=3)
     parser.add_argument('--compaction-timeout', type=int, default=3600,
-                        help='Seconds to wait for table compaction. Use 0 to skip compaction (default: 3600)')
+                        help='Timeout in seconds for compaction and for each dataset ANALYZE request. Use 0 to skip both (default: 3600)')
     parser.add_argument('--datashard-compaction', choices=('sdk', 'legacy'), default='sdk',
                         help='DataShard compaction method (default: sdk)')
     auth = parser.add_mutually_exclusive_group()

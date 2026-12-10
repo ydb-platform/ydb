@@ -14,6 +14,7 @@
 #include <yql/essentials/utils/checked_deref_ptr.h>
 
 #include <yql/essentials/public/issue/yql_issue_manager.h>
+#include <yql/essentials/public/langver/yql_langver.h>
 #include <yql/essentials/public/udf/udf_data_type.h>
 
 #include <library/cpp/yson/node/node.h>
@@ -2636,6 +2637,7 @@ public:
     virtual bool AddFromMemory(const std::string_view& file, const TString& body, TExprContext& ctx, ui16 syntaxVersion, ui32 packageVersion, TPosition pos = {}) = 0;
     virtual bool AddFromMemory(const std::string_view& file, const TString& body, TExprContext& ctx, ui16 syntaxVersion, ui32 packageVersion, TPosition pos, TString& moduleName, std::vector<TString>* exports = nullptr, std::vector<TString>* imports = nullptr) = 0;
     virtual bool Link(TExprContext& ctx) = 0;
+    virtual bool AddDynamicLibrary(TStringBuf name, const TString& body, TStringBuf syntax, TLangVersion langVer, TExprContext& ctx, TPosition pos) = 0;
     virtual void UpdateNextUniqueId(TExprContext& ctx) const = 0;
     virtual ui64 GetNextUniqueId() const = 0;
     virtual void RegisterPackage(const TString& package) = 0;

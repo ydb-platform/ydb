@@ -69,8 +69,8 @@ namespace NKikimr {
             auto logoBlobsCallback = [&](const auto& sst, ui32 level) {
                 TMerger merger{*res, sst->AssignedSstId, level};
                 TLevelSegment<TKeyLogoBlob, TMemRecLogoBlob>::TMemIterator iter(sst.Get());
-                for (iter.SeekToFirst(); iter.Valid(); iter.Next()) {
-                    iter.PutToMerger(&merger);
+                for (iter.SeekToFirst(); iter.Valid();) {
+                    iter.PutToMergerAndAdvance(&merger);
                 }
             };
 
@@ -82,8 +82,7 @@ namespace NKikimr {
 
             TMerger merger{*res, 0, Max<ui32>()};
             TFreshDataSnapshot<TKeyLogoBlob, TMemRecLogoBlob>::TForwardIterator iter(Snap.HullCtx, &Snap.LogoBlobsSnap.FreshSnap);
-            THeapIterator<TKeyLogoBlob, TMemRecLogoBlob, true> heapIt(&iter);
-            heapIt.Walk(TKeyLogoBlob::First(), &merger, [] (TKeyLogoBlob /*key*/, auto* /*merger*/) { return true; });
+            iter.Walk(TKeyLogoBlob::First(), &merger, [] (TKeyLogoBlob /*key*/, auto* /*merger*/) { return true; });
 
             Send(Ev->Sender, res.release(), 0, Ev->Cookie);
             PassAway();

@@ -32,6 +32,10 @@ namespace NMetrics {
     class IMetricRegistry;
 } // namespace NMetrics
 
+namespace NObservability {
+    class TMetricExporter;
+} // namespace NObservability
+
 namespace NTrace {
     class ITraceProvider;
 } // namespace NTrace
@@ -149,6 +153,7 @@ public:
 
         SetGrpcCompressionAlgorithm(clientConfig, GRpcCompressionAlgorithm_);
 
+        TEndpointRecord endpoint;
         if (dbState->DiscoveryMode != EDiscoveryMode::Off) {
             if (std::is_same<TService,Ydb::Discovery::V1::DiscoveryService>()
                 || dbState->Database.empty()
@@ -156,7 +161,7 @@ public:
             {
                 SetGrpcKeepAlive(clientConfig, GRPC_KEEP_ALIVE_TIMEOUT_FOR_DISCOVERY, GRpcKeepAlivePermitWithoutCalls_);
             } else {
-                auto endpoint = dbState->EndpointPool.GetEndpoint(preferredEndpoint, endpointPolicy == TRpcRequestSettings::TEndpointPolicy::UsePreferredEndpointStrictly);
+                endpoint = dbState->EndpointPool.GetEndpoint(preferredEndpoint, endpointPolicy == TRpcRequestSettings::TEndpointPolicy::UsePreferredEndpointStrictly);
                 if (!endpoint) {
                     return {nullptr, TEndpointKey()};
                 }
@@ -181,7 +186,10 @@ public:
 #else
         conn = std::move(GRpcClientLow_.CreateGRpcServiceConnection<TService>(clientConfig));
 #endif
-        return {std::move(conn), TEndpointKey(clientConfig.Locator, 0)};
+        if (endpoint.Cancellation) {
+            conn->RpcStop = {endpoint.Cancellation, &endpoint.Cancellation->Stop};
+        }
+        return {std::move(conn), TEndpointKey(std::move(clientConfig.Locator), 0, std::move(endpoint.Cancellation))};
     }
 
     template<class TService, class TRequest, class TResponse>
@@ -402,7 +410,7 @@ public:
                                 if (!pollEnded) {
                                     dbState->StatCollector.IncReqFailDueTransportError();
                                     dbState->StatCollector.IncTransportErrorsByHost(endpoint.GetEndpoint());
-                                    dbState->EndpointPool.BanEndpoint(endpoint.GetEndpoint());
+                                    dbState->EndpointPool.BanEndpoint(endpoint);
                                 }
 
                                 auto resp = new TGRpcErrorResponse<TResponse>(
@@ -621,7 +629,7 @@ public:
                             Y_ABORT_UNLESS(processor);
                             auto finishedCallback = [dbState, endpoint] (TGrpcStatus grpcStatus) {
                                 if (!grpcStatus.Ok() && grpcStatus.GRpcStatusCode != grpc::StatusCode::CANCELLED) {
-                                    dbState->EndpointPool.BanEndpoint(endpoint.GetEndpoint());
+                                    dbState->EndpointPool.BanEndpoint(endpoint);
                                 }
                             };
                             processor->AddFinishedCallback(std::move(finishedCallback));
@@ -633,7 +641,7 @@ public:
                             dbState->StatCollector.IncReqFailDueTransportError();
                             dbState->StatCollector.IncTransportErrorsByHost(endpoint.GetEndpoint());
                             if (grpcStatus.GRpcStatusCode != grpc::StatusCode::CANCELLED) {
-                                dbState->EndpointPool.BanEndpoint(endpoint.GetEndpoint());
+                                dbState->EndpointPool.BanEndpoint(endpoint);
                             }
                             TPlainStatus status(std::move(grpcStatus), endpoint.GetEndpoint(), {});
                             driverScope->RunGuarded(
@@ -730,7 +738,7 @@ public:
                                 Y_ABORT_UNLESS(processor);
                                 auto finishedCallback = [dbState, endpoint] (TGrpcStatus grpcStatus) {
                                     if (!grpcStatus.Ok() && grpcStatus.GRpcStatusCode != grpc::StatusCode::CANCELLED) {
-                                        dbState->EndpointPool.BanEndpoint(endpoint.GetEndpoint());
+                                        dbState->EndpointPool.BanEndpoint(endpoint);
                                     }
                                 };
                                 processor->AddFinishedCallback(std::move(finishedCallback));
@@ -742,7 +750,7 @@ public:
                                 dbState->StatCollector.IncReqFailDueTransportError();
                                 dbState->StatCollector.IncTransportErrorsByHost(endpoint.GetEndpoint());
                                 if (grpcStatus.GRpcStatusCode != grpc::StatusCode::CANCELLED) {
-                                    dbState->EndpointPool.BanEndpoint(endpoint.GetEndpoint());
+                                    dbState->EndpointPool.BanEndpoint(endpoint);
                                 }
                                 TPlainStatus status(std::move(grpcStatus), endpoint.GetEndpoint(), {});
                                 driverScope->RunGuarded(
@@ -773,6 +781,8 @@ public:
     }
 #endif
 
+    TDuration GetGrpcChannelCloseTimeout() const override { return GrpcChannelCloseTimeout_; }
+
     bool GetDrainOnDtors() const;
     TBalancingPolicy::TImpl GetBalancingSettings() const override;
     bool StartStatCollecting(::NMonitoring::IMetricRegistry* sensorsRegistry) override;
@@ -780,6 +790,9 @@ public:
     void RegisterExtension(IExtension* extension);
     void RegisterExtensionApi(IExtensionApi* api);
     std::shared_ptr<NMetrics::IMetricRegistry> GetExternalMetricRegistry() const override;
+    std::shared_ptr<NObservability::TMetricExporter> GetMetricExporter() const {
+        return MetricExporter_;
+    }
     std::shared_ptr<NTrace::ITraceProvider> GetTraceProvider() const;
 
     void SetDiscoveryMutator(IDiscoveryMutatorApi::TMutatorCb&& cb);
@@ -938,6 +951,7 @@ private:
     const NYdbGrpc::TTcpKeepAliveSettings TcpKeepAliveSettings_;
     const bool TcpNoDelay_;
     const TDeadline::Duration SocketIdleTimeout_;
+    const TDuration GrpcChannelCloseTimeout_;
 #ifndef YDB_GRPC_BYPASS_CHANNEL_POOL
     NYdbGrpc::TChannelPool ChannelPool_;
 #endif
@@ -947,6 +961,7 @@ private:
     std::vector<std::unique_ptr<IExtension>> Extensions_;
     std::vector<std::unique_ptr<IExtensionApi>> ExtensionApis_;
     std::shared_ptr<NMetrics::IMetricRegistry> MetricRegistry_;
+    std::shared_ptr<NObservability::TMetricExporter> MetricExporter_; // set when MetricRegistry_ is
     std::shared_ptr<NTrace::ITraceProvider> TraceProvider_;
 
     IDiscoveryMutatorApi::TMutatorCb DiscoveryMutatorCb;

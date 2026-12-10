@@ -92,6 +92,7 @@
 #include <ydb/core/base/tablet_resolver.h>
 #include <ydb/core/security/login_page.h>
 #include <ydb/core/sys_view/factory.h>
+#include <ydb/core/tx/schemeshard/sql_backup/impl/factory.h>
 #include <ydb/core/tablet/bootstrapper.h>
 #include <ydb/core/tablet/resource_broker.h>
 #include <ydb/core/tablet/node_tablet_monitor.h>
@@ -315,6 +316,7 @@ class TGRpcServersManager : public TActorBootstrapped<TGRpcServersManager> {
     std::weak_ptr<TGRpcServersWrapper> GRpcServersWrapper;
     TIntrusivePtr<NMemory::IProcessMemoryInfoProvider> ProcessMemoryInfoProvider;
     bool Started = false;
+    bool BridgeAllowsStart = true;
     bool StopScheduled = false;
     bool RetiredServersCheckScheduled = false;
     THashSet<TActorId> DisconnectRequests;
@@ -359,7 +361,8 @@ public:
 
     void Handle(TEvNodeWardenStorageConfig::TPtr ev) {
         if (const auto& bridgeInfo = ev->Get()->BridgeInfo) {
-            if (NBridge::PileStateTraits(bridgeInfo->SelfNodePile->State).RequiresConfigQuorum) {
+            BridgeAllowsStart = NBridge::PileStateTraits(bridgeInfo->SelfNodePile->State).RequiresConfigQuorum;
+            if (BridgeAllowsStart) {
                 Start();
             } else if (!StopScheduled) {
                 StopScheduled = true;
@@ -399,6 +402,9 @@ public:
     }
 
     void Start() {
+        if (!BridgeAllowsStart) {
+            return;
+        }
         StopScheduled = false;
         if (Started) {
             return;
@@ -1659,6 +1665,12 @@ void TKikimrRunner::InitializeAppData(const TKikimrRunConfig& runConfig)
         ModuleFactories->SystemViewScanFactory.reset(NSysView::CreateSystemViewScanFactory());
     }
     AppData->SystemViewScanFactory = ModuleFactories->SystemViewScanFactory.get();
+    // TODO: Remove this backward-compatible initialization once all applications
+    // explicitly configure their SQL backup provider.
+    if (!ModuleFactories->SqlBackupProvider) {
+        ModuleFactories->SqlBackupProvider.reset(NSchemeShard::NSqlBackup::CreateProvider());
+    }
+    AppData->SqlBackupProvider = ModuleFactories->SqlBackupProvider.get();
     AppData->ConfigSwissKnife = ModuleFactories ? ModuleFactories->ConfigSwissKnife.get() : nullptr;
 
     AppData->TransferWriterFactory = ModuleFactories && ModuleFactories->TransferWriterFactory

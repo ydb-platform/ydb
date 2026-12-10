@@ -35,6 +35,7 @@ PEERDIR(
 YQL_LAST_ABI_VERSION()
 
 SRCS(
+    account_write_weights_ut.cpp
     autoscaling_ut.cpp
     describe_ut.cpp
     commitoffset_ut.cpp

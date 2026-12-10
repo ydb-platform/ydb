@@ -29,6 +29,7 @@
 #include <ydb/core/protos/query_stats.pb.h>
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/result/result.h>
+#include <yql/essentials/public/issue/protos/issue_id.pb.h>
 
 #include <util/generic/scope.h>
 #include <util/system/cpu_id.h>
@@ -4120,6 +4121,18 @@ Y_UNIT_TEST_SUITE(DataShardReadIterator) {
 
         const auto& table = helper.Tables.at("table-1");
         const ui64 tabletId = table.TabletId;
+        constexpr ui64 QueuedReadId = 1;
+        constexpr ui64 IncomingReadId = 2;
+
+        const auto checkDropRejection = [&](ui64 readId) {
+            auto result = helper.WaitReadResult(TDuration::Seconds(5));
+            UNIT_ASSERT_C(result, "Read " << readId << " should be rejected while the drop is pending");
+            UNIT_ASSERT_VALUES_EQUAL(result->Record.GetReadId(), readId);
+            const auto& status = result->Record.GetStatus();
+            UNIT_ASSERT_VALUES_EQUAL(status.GetCode(), Ydb::StatusIds::INTERNAL_ERROR);
+            UNIT_ASSERT_VALUES_EQUAL(status.IssuesSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(status.GetIssues(0).issue_code(), ui32(NYql::TIssuesIds::KIKIMR_SCHEMA_CHANGED));
+        };
 
         // Block immediate writes at BlockFailPoint
         TBlockOperationsFailPoint::TGuard blockGuard;
@@ -4141,7 +4154,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIterator) {
         // Send a read without a snapshot — it is enqueued as a low-priority local tx and will
         // not execute until TEvActivateLowExecution is delivered to the tablet executor.
         auto request = GetBaseReadRequest(
-            table.TableId, table.UserTable.GetDescription(), 1, NKikimrDataEvents::FORMAT_CELLVEC);
+            table.TableId, table.UserTable.GetDescription(), QueuedReadId, NKikimrDataEvents::FORMAT_CELLVEC);
         AddRangeQuery<ui64>(*request, {Min<ui64>(),}, true, {Max<ui64>(),}, true);
         // Key point: this causes the read op to get upgraded to a repeatable read, and subsequently
         // get blocked on the DropTable in the ExecuteRead unit.
@@ -4157,16 +4170,21 @@ Y_UNIT_TEST_SUITE(DataShardReadIterator) {
         AsyncDropTable(helper.Server, helper.Sender, "/Root", "table-1");
 
         runtime.SimulateSleep(TDuration::Seconds(1));
+
+        // A read arriving during the drop must be rejected before it reaches the blocked executor queue.
+        auto incoming = GetBaseReadRequest(
+            table.TableId, table.UserTable.GetDescription(), IncomingReadId, NKikimrDataEvents::FORMAT_CELLVEC);
+        AddRangeQuery<ui64>(*incoming, {Min<ui64>(),}, true, {Max<ui64>(),}, true);
+        helper.SendReadAsync("table-1", incoming.release());
+        checkDropRejection(IncomingReadId);
+
         // Unblock execution of the read. It will now get added to the pipeline and
         // would start executing if there were no additional checks on the presence of DropTable.
         blockedActivations.Stop().Unblock();
+        checkDropRejection(QueuedReadId);
 
-        runtime.SimulateSleep(TDuration::Seconds(1));
         // Unblock the DropTable execution.
         blockGuard.Unblock();
-
-        auto readResult = helper.WaitReadResult(TDuration::Seconds(5));
-        UNIT_ASSERT_C(readResult, "The read should not deadlock with the drop table op");
     }
 }
 

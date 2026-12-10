@@ -45,6 +45,7 @@ PEERDIR(
     ydb/core/security
     ydb/core/sys_view
     ydb/core/tx/schemeshard
+    ydb/core/tx/schemeshard/sql_backup/impl
     ydb/core/ymq/actor
     ydb/core/ymq/base
     ydb/library/breakpad

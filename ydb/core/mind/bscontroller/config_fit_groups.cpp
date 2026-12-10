@@ -402,7 +402,7 @@ namespace NKikimr {
 
                 const bool layoutRepairRequested = State.SanitizingRequests.contains(groupId);
                 if (layoutRepairRequested && groupInfo->VDisksInGroup.empty()) {
-                    throw TExFitGroupError() << "Group has been decommitted and cannot be sanitized";
+                    throw TExFitGroupError() << "Group has no VDisks to sanitize";
                 }
 
                 auto reassignment = PrepareGroupReassignment(*groupInfo);

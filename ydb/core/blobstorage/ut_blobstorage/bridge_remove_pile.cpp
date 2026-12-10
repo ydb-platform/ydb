@@ -857,7 +857,7 @@ Y_UNIT_TEST_SUITE(BridgeRemovePile) {
         request.AddCommand()->MutableSanitizeGroup()->SetGroupId(groupId);
         const auto response = env.Invoke(request);
         UNIT_ASSERT_C(!response.GetSuccess(), response.ShortDebugString());
-        UNIT_ASSERT_STRING_CONTAINS(response.GetErrorDescription(), "Group has been decommitted and cannot be sanitized");
+        UNIT_ASSERT_STRING_CONTAINS(response.GetErrorDescription(), "Group has no VDisks to sanitize");
 
         checker.Write(groupId, nodeId);
         checker.CheckAll(nodeId);

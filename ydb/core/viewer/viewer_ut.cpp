@@ -1766,6 +1766,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         ui32 bridgeRequests = 0;
         ui32 groupResponses = 0;
         ui32 poolResponses = 0;
+        bool expectFilterPools = false;
         auto staticMode = NKikimrBridge::STORAGE_MODE_UNSPECIFIED;
         auto reportStatus = Ydb::StatusIds::SUCCESS;
         bool sharedPoolBridged = true;
@@ -1863,6 +1864,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
             UNIT_ASSERT(query.GetView() == NKikimrBridge::TStorageQuery::DATABASES);
             UNIT_ASSERT(query.GetGroupByStoragePool());
             UNIT_ASSERT(query.GetIncludeSyncMetrics());
+            UNIT_ASSERT_VALUES_EQUAL(query.GetFilterPools(), expectFilterPools);
             UNIT_ASSERT(!query.HasStoragePool());
             UNIT_ASSERT_VALUES_EQUAL(query.PoolNamesSize(), 0);
             std::set<std::pair<ui64, ui64>> actual;
@@ -1881,10 +1883,10 @@ Y_UNIT_TEST_SUITE(Viewer) {
                     expected.emplace(1, 11);
                 }
             }
-            UNIT_ASSERT(query.GetFilterPools() ? actual == expected : actual.empty());
+            UNIT_ASSERT(expectFilterPools ? actual == expected : actual.empty());
             auto result = std::make_unique<TEvBlobStorage::TEvControllerQueryBridgeStorageResult>();
             auto& record = result->Record;
-            record.SetStatus(mode == NKikimrBridge::STORAGE_MODE_UNSPECIFIED ? Ydb::StatusIds::UNAVAILABLE : reportStatus);
+            record.SetStatus(reportStatus);
             if (query.GetIncludeStaticStorageMode() && staticMode != NKikimrBridge::STORAGE_MODE_UNSPECIFIED) {
                 record.SetStaticStorageMode(staticMode);
             }
@@ -1947,12 +1949,15 @@ Y_UNIT_TEST_SUITE(Viewer) {
         auto getTenant = [&](bool general = false, const TString& database = "/Root/db", bool storage = false) {
             const auto before = bridgeRequests;
             const auto beforeGroups = groupResponses;
+            expectFilterPools = !general;
             TString path = "/viewer/tenantinfo?direct=true";
             if (!general) {
                 path += "&database=" + database;
             }
             const auto json = getJson(path + (storage ? "&storage=true&use_cache=false" : "&storage=false"));
-            UNIT_ASSERT_VALUES_EQUAL(bridgeRequests - before, unavailable ? 0 : 1);
+            const bool childWithoutPools = testCase == EBridgeStorageScopeCase::EmptyPools && database != "/Root";
+            const bool expectBridgeRequest = general || (!unavailable && !childWithoutPools);
+            UNIT_ASSERT_VALUES_EQUAL(bridgeRequests - before, expectBridgeRequest ? 1 : 0);
             UNIT_ASSERT_VALUES_EQUAL(groupResponses - beforeGroups, storage ? 1 : 0);
             const auto& tenants = json["TenantInfo"].GetArray();
             if (!general) {
@@ -2101,6 +2106,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
             reportStatus = Ydb::StatusIds::SUCCESS;
             staticMode = NKikimrBridge::BRIDGED;
             for (bool storage : {false, true}) {
+                UNIT_ASSERT(!getTenant(false, "/Root/db", storage).Has("BridgeMode"));
                 UNIT_ASSERT(getTenant(false, "/Root", storage)["BridgeMode"].GetBoolean());
                 UNIT_ASSERT(getTenant(true, "/Root", storage)["BridgeMode"].GetBoolean());
             }
@@ -2132,6 +2138,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
             UNIT_ASSERT(!tenant.Has("BridgeMode"));
             UNIT_ASSERT_VALUES_EQUAL(tenant["BridgeSyncStatus"].GetString(), "PENDING");
             mode = NKikimrBridge::STORAGE_MODE_UNSPECIFIED;
+            reportStatus = Ydb::StatusIds::UNAVAILABLE;
             checkCapabilities(std::nullopt);
             tenant = getTenant();
             UNIT_ASSERT(!tenant.Has("BridgeMode"));

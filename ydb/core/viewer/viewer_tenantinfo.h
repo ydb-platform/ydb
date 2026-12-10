@@ -782,7 +782,10 @@ public:
             return;
         }
         if (poolNames->empty()) {
-            return RequestBridgeStorage();
+            if (Database == DomainPath) {
+                RequestBridgeStorage();
+            }
+            return;
         }
         if (!PoolsResponse) {
             PoolsResponse = MakeCachedRequestBSControllerPools();

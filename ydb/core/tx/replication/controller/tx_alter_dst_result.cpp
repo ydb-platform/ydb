@@ -80,7 +80,13 @@ public:
                 {"rid", rid},
                 {"tid", tid});
 
+<<<<<<< HEAD
             if (!removing && !Self->ShouldPauseTargetsUntilDone(*Replication) && Replication->CheckAlterDone()) {
+=======
+            // A deferred schema-sync alter completes only through TTxResumeDeferredAlter.
+            const bool deferred = IsSchemaSync(Replication->GetConfig()) && Self->DeferredAlters.contains(rid);
+            if (!removing && !deferred && Replication->CheckAlterDone()) {
+>>>>>>> 7c5ddc215ae (feat: follow the row tables under a directory in async replication schema sync (#61977))
                 YDB_LOG_NOTICE_CTX(ctx, "Replication altered",
                     {"rid", rid},
                     {"state", Replication->GetDesiredState()});
@@ -102,6 +108,7 @@ public:
         }
 
         NIceDb::TNiceDb db(txc.DB);
+        Self->EraseSchemaSyncOnDone(db, *Replication);
         db.Table<Schema::Replications>().Key(rid).Update(
             NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
             NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue())

@@ -4318,6 +4318,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(result->Get()->Record.GetWorker()), worker);
     }
 
+<<<<<<< HEAD
     Y_UNIT_TEST(ShouldWarnAboutSourceIndexWhenDestinationDoesNotReplicateIt) {
         // given
         TTestEnv env(MakeIndexReplicationFlags(), true, NTestHelpers::ERuntimeMode::Simulated);
@@ -4414,6 +4415,8 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
             description->Get()->Record.ShortDebugString());
     }
 
+=======
+>>>>>>> 7c5ddc215ae (feat: follow the row tables under a directory in async replication schema sync (#61977))
     Y_UNIT_TEST(ReportsAddedIndexesThatAreNotFollowed) {
         auto schema = MakeSchemaChange(100, 10, 2, false);
         for (const auto& [name, type] : {std::pair{"by_vector", "GlobalVectorKmeansTree"}, {"by_async", "GlobalAsync"}}) {
@@ -8646,4 +8649,227 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
     }
 
 }
+<<<<<<< HEAD
+=======
+
+Y_UNIT_TEST_SUITE(DestinationCleanup) {
+    Y_UNIT_TEST_TWIN(DropReadonlyTableWithCdcAfterDropReplication, GlobalConsistency) {
+        TTestEnv env;
+        CreateSourceTable(env, "replica1");
+        auto client = CreateTableClient(env);
+        auto session = CreateTableSession(env, client);
+        const auto cdc = session.ExecuteSchemeQuery(R"(
+            ALTER TABLE `/Root/replica1` ADD CHANGEFEED restored_cdc
+            WITH (FORMAT = "JSON", MODE = "UPDATES");
+        )").GetValueSync();
+        UNIT_ASSERT_C(cdc.IsSuccess(), cdc.GetIssues().ToString());
+
+        // Model the metadata of an imported destination that retains a CDC stream.
+        const ui64 schemeShardId = env.GetSchemeshardId("/Root/replica1");
+        const ui64 txId = 100499;
+        auto request = MakeHolder<NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction>(txId, schemeShardId);
+        auto& tx = *request->Record.AddTransaction();
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterTable);
+        tx.SetInternal(true);
+        env.GetPathId("/Root/replica1").ToProto(tx.MutableAlterTable()->MutablePathId());
+        auto& config = *tx.MutableAlterTable()->MutableReplicationConfig();
+        config.SetMode(NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY);
+        config.SetConsistencyLevel(GlobalConsistency
+            ? NKikimrSchemeOp::TTableReplicationConfig::CONSISTENCY_LEVEL_GLOBAL
+            : NKikimrSchemeOp::TTableReplicationConfig::CONSISTENCY_LEVEL_ROW);
+        config.SetImportState(NKikimrSchemeOp::TTableReplicationConfig::WAITING_IMPORT);
+        const auto prepared = env.Send<NSchemeShard::TEvSchemeShard::TEvModifySchemeTransactionResult>(
+            schemeShardId, std::move(request));
+        UNIT_ASSERT_VALUES_EQUAL_C(prepared->Get()->Record.GetStatus(), NKikimrScheme::StatusAccepted,
+            prepared->Get()->Record.GetReason());
+        env.Send<NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletionResult>(schemeShardId,
+            new NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletion(txId));
+
+        const auto info = StartReplication(
+            env, 1, "root@builtin", GlobalConsistency, false,
+            NKikimrSchemeOp::EIndexTypeGlobal, false, false);
+        WaitForPaused(env, info);
+        UNIT_ASSERT_C(WaitFor([&] {
+            return SourceStreamsReady(env, info, 1);
+        }), "Source stream setup did not finish before resuming replication");
+        const auto description = DescribeReplication(env, info);
+        CompleteDestinationImport(env, info, description->Get()->Record.GetTargets(0).GetId());
+
+        const auto resumed = session.ExecuteSchemeQuery(R"(
+            ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = "STANDBY");
+        )").GetValueSync();
+        UNIT_ASSERT_C(resumed.IsSuccess(), resumed.GetIssues().ToString());
+        const auto write = session.ExecuteDataQuery(
+            "UPSERT INTO `/Root/table1` (key, value) VALUES (1, 'delivered');",
+            NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
+        UNIT_ASSERT_C(WaitFor([&] {
+            const auto state = DescribeReplication(env, info)->Get()->Record.GetState();
+            UNIT_ASSERT_C(!state.HasError(), state.DebugString());
+            const auto read = session.ExecuteDataQuery(
+                "SELECT key FROM `/Root/replica1` WHERE key = 1 AND value = 'delivered';",
+                NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            if (read.GetStatus() == NYdb::EStatus::SCHEME_ERROR || read.GetStatus() == NYdb::EStatus::ABORTED) {
+                return false;
+            }
+            UNIT_ASSERT_C(read.IsSuccess(), read.GetIssues().ToString());
+            return read.GetResultSet(0).RowsCount() == 1;
+        }, 300), "Replication did not deliver the row to the destination with CDC");
+        const auto destinationId = env.GetPathId("/Root/replica1");
+
+        // KIKIMR-27737: ordinary DROP leaves the destination as a readonly replica.
+        const auto dropReplication = session.ExecuteSchemeQuery(
+            "DROP ASYNC REPLICATION `/Root/replication`;").GetValueSync();
+        UNIT_ASSERT_C(dropReplication.IsSuccess(), dropReplication.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/replication").GetSchemeStatus(),
+            NKikimrScheme::StatusPathDoesNotExist);
+        UNIT_ASSERT_VALUES_EQUAL(env.GetPathId("/Root/replica1"), destinationId);
+        AssertDestinationMode(env, "/Root/replica1",
+            NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY);
+        const auto destination = env.GetDescription("/Root/replica1");
+        UNIT_ASSERT_C(AnyOf(destination.GetPathDescription().GetUserAttributes(), [](const auto& attribute) {
+            return attribute.GetKey() == "__async_replica" && attribute.GetValue() == "true";
+        }), destination.DebugString());
+        for (const auto* path : {"/Root/replica1/restored_cdc", "/Root/replica1/restored_cdc/streamImpl"}) {
+            UNIT_ASSERT_VALUES_EQUAL_C(env.GetDescription(path).GetSchemeStatus(),
+                NKikimrScheme::StatusSuccess, path);
+        }
+
+        // The standalone CDC operation still rejects a readonly replica.
+        const auto dropCdc = session.ExecuteSchemeQuery(R"(
+            ALTER TABLE `/Root/replica1` DROP CHANGEFEED restored_cdc;
+        )").GetValueSync();
+        UNIT_ASSERT(!dropCdc.IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(dropCdc.GetIssues().ToString(), "path is an async replica table");
+
+        // Exercise the user's SQL path, without InternalTransaction or CASCADE.
+        const auto dropTable = session.ExecuteSchemeQuery("DROP TABLE `/Root/replica1`;").GetValueSync();
+        UNIT_ASSERT_C(dropTable.IsSuccess(), dropTable.GetIssues().ToString());
+        for (const auto* path : {"/Root/replica1", "/Root/replica1/restored_cdc", "/Root/replica1/restored_cdc/streamImpl"}) {
+            const auto dropped = env.GetDescription(path);
+            UNIT_ASSERT_VALUES_EQUAL_C(dropped.GetSchemeStatus(), NKikimrScheme::StatusPathDoesNotExist,
+                path << ": " << dropped.DebugString());
+        }
+        UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/table1").GetSchemeStatus(), NKikimrScheme::StatusSuccess);
+    }
+
+}
+
+Y_UNIT_TEST_SUITE(SchemaSyncDeferredAlter) {
+    TReplicationTestInfo StartSchemaSyncReplication(TTestEnv& env) {
+        namespace TEvSchemeShard = NSchemeShard::TEvSchemeShard;
+        auto& runtime = env.GetRuntime();
+        runtime.GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(1);
+        UNIT_ASSERT_VALUES_EQUAL(env.RunCall([&] { return env.MkDir("/Root", "src"); }), NMsgBusProxy::MSTATUS_OK);
+        env.CreateTable("/Root/src", *NTestHelpers::MakeTableDescription(NTestHelpers::TTestTableDescription{
+            .Name = "t",
+            .KeyColumns = {"key"},
+            .Columns = {
+                {.Name = "key", .Type = "Uint32"},
+                {.Name = "value", .Type = "Utf8"},
+            },
+            .ReplicationConfig = Nothing(),
+        }));
+
+        const auto service = runtime.Register(NTestHelpers::CreateReplicationMockService(env.GetSender()));
+        runtime.RegisterService(MakeReplicationServiceId(runtime.GetNodeId(0)), service);
+
+        const ui64 schemeShard = env.GetPathId("/Root").OwnerId;
+        const ui64 txId = 281474976715000;
+        auto request = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(txId, schemeShard);
+        auto& tx = *request->Record.AddTransaction();
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpCreateReplication);
+        tx.SetWorkingDir("/Root");
+        auto& desc = *tx.MutableReplication();
+        desc.SetName("replication");
+        auto& config = *desc.MutableConfig();
+        auto& params = *config.MutableSrcConnectionParams();
+        params.SetEndpoint(env.GetEndpoint());
+        params.SetDatabase("/Root");
+        params.MutableOAuthToken()->SetToken("root@builtin");
+        config.MutableConsistencySettings()->MutableRow();
+        auto& target = *config.MutableSpecific()->AddTargets();
+        target.SetSrcPath("/Root/src");
+        target.SetDstPath("/Root/dst");
+        config.MutableSchemaSync()->SetEnabled(true);
+
+        const auto edge = runtime.AllocateEdgeActor();
+        ForwardToTablet(runtime, schemeShard, edge, request.Release());
+        auto result = runtime.GrabEdgeEvent<TEvSchemeShard::TEvModifySchemeTransactionResult>(edge);
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Record.GetStatus(), NKikimrScheme::StatusAccepted,
+            result->Get()->Record.ShortDebugString());
+        ForwardToTablet(runtime, schemeShard, edge, new TEvSchemeShard::TEvNotifyTxCompletion(txId));
+        runtime.GrabEdgeEvent<TEvSchemeShard::TEvNotifyTxCompletionResult>(edge);
+
+        const auto replication = env.GetDescription("/Root/replication").GetPathDescription().GetReplicationDescription();
+        UNIT_ASSERT(replication.GetConfig().GetSchemaSync().GetEnabled());
+        TReplicationTestInfo info;
+        info.ControllerId = replication.GetControllerId();
+        info.PathId = env.GetPathId("/Root/replication");
+        info.Config.CopyFrom(replication.GetConfig());
+        const auto handshake = runtime.GrabEdgeEvent<TEvService::TEvHandshake>(env.GetSender());
+        info.Generation = handshake->Get()->Record.GetController().GetGeneration();
+        env.SendAsync(info.ControllerId, new TEvService::TEvStatus());
+        return info;
+    }
+
+    // A config-only connection change while a state alter is deferred must not stall rounds.
+    Y_UNIT_TEST(ConnectionChangeDuringDeferredAlterKeepsRounds) {
+        NTestHelpers::TFeatureFlags flags;
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaSync(true);
+        TTestEnv env(flags, true, NTestHelpers::ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        const auto info = StartSchemaSyncReplication(env);
+
+        const auto run = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+        const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
+        AttachWorkers(env, info.ControllerId, {worker});
+        const auto schema = MakeSchemaChange();
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(worker, schema));
+        runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(worker, schema, true));
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender())->Get()->Record.GetApplied());
+
+        bool hold = true;
+        TAutoPtr<IEventHandle> held;
+        ui64 heldRound = 0;
+        ui32 laterRounds = 0;
+        auto observer = runtime.AddObserver([&](IEventHandle::TPtr& ev) {
+            if (!ev->HasEvent()) {
+                return;
+            }
+            const auto* result = dynamic_cast<TEvPrivate::TEvSchemaRoundResult*>(ev->GetBase());
+            if (!result) {
+                return;
+            }
+            if (hold) {
+                hold = false;
+                heldRound = result->RoundId;
+                held = std::move(ev);
+            } else if (heldRound && result->RoundId > heldRound) {
+                ++laterRounds;
+            }
+        });
+        runtime.WaitFor("schema round result", [&] { return bool(held); }, TDuration::Seconds(60));
+
+        auto resume = MakeAlterReplicationRequest(info, 150);
+        resume->Record.MutableSwitchState()->MutableStandBy();
+        auto resumed = env.Send<TEvController::TEvAlterReplicationResult>(info.ControllerId, std::move(resume));
+        UNIT_ASSERT_VALUES_EQUAL(resumed->Get()->Record.GetStatus(), NKikimrReplication::TEvAlterReplicationResult::SUCCESS);
+        auto update = MakeAlterReplicationRequest(info, 151);
+        update->Record.MutableConfig()->MutableSrcConnectionParams()->MutableOAuthToken()->SetToken("user@builtin");
+        auto updated = env.Send<TEvController::TEvAlterReplicationResult>(info.ControllerId, std::move(update));
+        UNIT_ASSERT_VALUES_EQUAL(updated->Get()->Record.GetStatus(), NKikimrReplication::TEvAlterReplicationResult::SUCCESS);
+
+        runtime.Send(held.Release());
+        TDispatchOptions options;
+        options.CustomFinalCondition = [&] { return laterRounds > 0; };
+        options.FinalEvents.emplace_back([](IEventHandle&) { return false; });
+        runtime.DispatchEvents(options, TDuration::Seconds(30));
+        UNIT_ASSERT_C(laterRounds > 0, "no schema round after the stale result");
+    }
+}
+
+>>>>>>> 7c5ddc215ae (feat: follow the row tables under a directory in async replication schema sync (#61977))
 } // NKikimr::NReplication::NController

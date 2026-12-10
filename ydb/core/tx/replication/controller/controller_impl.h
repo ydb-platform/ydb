@@ -9,6 +9,7 @@
 #include "replica_checksum_table.h"
 #include "replication.h"
 #include "schema.h"
+#include "schema_sync.h"
 #include "session_info.h"
 #include "sys_params.h"
 #include "worker_lag_expiry_queue.h"
@@ -181,6 +182,8 @@ private:
     void Handle(TEvController::TEvDescribeReplication::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvDropReplication::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvDiscoveryTargetsResult::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvPrivate::TEvSchemaRoundResult::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvPrivate::TEvRunSchemaSyncRound::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvAssignStreamName::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvCreateStreamResult::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvDropStreamResult::TPtr& ev, const TActorContext& ctx);
@@ -266,8 +269,25 @@ private:
     void ProcessCreateStreamQueue(const TActorContext& ctx);
     void ProcessDropStreamQueue(const TActorContext& ctx);
     void RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, ui64 targetId);
+<<<<<<< HEAD
     static void SaveNotReplicatedIndexes(NIceDb::TNiceDb& db, ui64 rid, TReplication::ITarget& target,
         const TVector<TString>& indexes, const TActorContext& ctx);
+=======
+    ui64 PersistNewTarget(NIceDb::TNiceDb& db, TReplication& replication,
+        const TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry& entry);
+    void StartSchemaObjectRemoval(NIceDb::TNiceDb& db, TReplication& replication, ui64 objectId);
+    TSchemaObject* FindSchemaObject(TReplication& replication, const TReplication::ITarget& target) const;
+    TVector<ui64> CollectSchemaObjectTargets(TReplication& replication, const TSchemaObject& object) const;
+    bool IsSchemaSyncRemoval(TReplication& replication, const TReplication::ITarget& target) const;
+    bool IsFailedSchemaSyncRemoval(TReplication& replication, const TReplication::ITarget& target) const;
+    bool RetryFailedSchemaSyncRemovals(NIceDb::TNiceDb& db, TReplication& replication); // under DONE no round retries them; true if any
+    static bool HasIndexTargets(const TReplication& replication, const TReplication::ITarget& table);
+    static bool IsParkedTable(const TReplication::ITarget& target);
+    static void EraseSchemaSyncOnDone(NIceDb::TNiceDb& db, TReplication& replication);
+    void RemoveSchemaObjectTargets(NIceDb::TNiceDb& db, TReplication& replication, ui64 objectId);
+    void BlockSchemaObject(NIceDb::TNiceDb& db, TReplication& replication, ui64 objectId, const TString& issue, TInstant now);
+    void ResumeSchemaObjectRemoval(NIceDb::TNiceDb& db, TReplication& replication, const TReplication::ITarget& target);
+>>>>>>> 7c5ddc215ae (feat: follow the row tables under a directory in async replication schema sync (#61977))
 
     // local transactions
     class TTxInitSchema;
@@ -278,6 +298,7 @@ private:
     class TTxDropReplication;
     class TTxDescribeReplication;
     class TTxDiscoveryTargetsResult;
+    class TTxSchemaSyncRoundResult;
     class TTxAssignStreamName;
     class TTxCreateStreamResult;
     class TTxDropStreamResult;
@@ -315,6 +336,7 @@ private:
     void RunTxDescribeReplication(TEvController::TEvDescribeReplication::TPtr& ev, const TActorContext& ctx);
     void RunTxDescribeReplication(TEvPrivate::TEvDescribeTargetsResult::TPtr& ev, const TActorContext& ctx);
     void RunTxDiscoveryTargetsResult(TEvPrivate::TEvDiscoveryTargetsResult::TPtr& ev, const TActorContext& ctx);
+    void RunTxSchemaSyncRoundResult(TEvPrivate::TEvSchemaRoundResult::TPtr& ev, const TActorContext& ctx);
     void RunTxAssignStreamName(TEvPrivate::TEvAssignStreamName::TPtr& ev, const TActorContext& ctx);
     void RunTxCreateStreamResult(TEvPrivate::TEvCreateStreamResult::TPtr& ev, const TActorContext& ctx);
     void RunTxDropStreamResult(TEvPrivate::TEvDropStreamResult::TPtr& ev, const TActorContext& ctx);
@@ -363,6 +385,7 @@ private:
 
     void StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, const TActorContext& ctx);
     void StopSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, const TActorContext& ctx);
+    void EraseSchemaBarrier(NIceDb::TNiceDb& db, const std::pair<ui64, ui64>& key);
     bool HasActiveSchemaBarrier(ui64 replicationId) const;
     bool HasWorkBeforeAlter(ui64 replicationId) const;
     bool HasPendingAlter(ui64 replicationId) const;
@@ -378,6 +401,7 @@ private:
     bool EraseSchemaBarrierWorker(const TWorkerId& id, NIceDb::TNiceDb& db, const TActorContext& ctx);
     bool AdvanceCollectingSchemaBarrier(const std::pair<ui64, ui64>& key, TSchemaBarrier& barrier, NIceDb::TNiceDb& db, const TActorContext& ctx);
     void StartCollectedSchemaBarrier(const std::pair<ui64, ui64>& key, const TActorContext& ctx);
+    void MaybeResumeDeferredAlter(ui64 replicationId, const TActorContext& ctx);
     bool HasFreshHeartbeatQuorum(const TSchemaBarrier& barrier) const;
     bool HasUncommittedWriteTxBeforeSchemaChange(const TSchemaBarrier& barrier) const;
     bool BlocksGlobalCommit(const TSchemaBarrier& barrier) const;

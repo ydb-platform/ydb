@@ -24,6 +24,7 @@ The following configuration sections are available, listed in alphabetical order
 | [{#T}](host_configs.md) | No | Typical host configurations for cluster nodes |
 | [{#T}](hosts.md) | Yes | Static cluster node configuration |
 | [{#T}](immediate_controls_config.md) | No | Configuration of dynamic cluster settings |
+| [{#T}](interconnect_config.md) | No | Interconnect v2 configuration, migration, and observability |
 | [{#T}](kafka_proxy_config.md) | No | Configuration of [Kafka Proxy](../../reference/kafka-api/index.md) |
 | [{#T}](log_config.md) | No | Logging configuration and parameters |
 | [{#T}](memory_controller_config.md) | No | Memory allocation and limits for database components |

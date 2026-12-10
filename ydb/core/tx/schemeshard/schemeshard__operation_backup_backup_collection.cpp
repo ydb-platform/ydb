@@ -3,6 +3,7 @@
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_create_cdc_stream.h"
 #include "schemeshard__operation_part.h"
+#include "schemeshard_cdc_stream_common.h"
 #include "schemeshard_impl.h"
 
 #include <ydb/core/backup/common/omit_backup.h>
@@ -161,6 +162,12 @@ TVector<ISubOperation::TPtr> CreateBackupBackupCollection(TOperationId opId, con
                     result = {CreateReject(opId, checks.GetStatus(), checks.GetError())};
                     return result;
                 }
+            }
+
+            TString lockErr;
+            if (!NCdcStreamAtTable::CheckIndexBaseLock(tx, sPath.Parent(), context, lockErr)) {
+                result = {CreateReject(opId, NKikimrScheme::StatusMultipleModifications, lockErr)};
+                return result;
             }
             
             createCdcStreamOp.SetTableName(sPath.LeafName());

@@ -48,6 +48,8 @@ TPipeline::~TPipeline()
 
 void TPipeline::Reset() {
     ImmediateOps.clear();
+    Self->SetCounter(COUNTER_IMMEDIATE_TX_IN_FLY, 0);
+    Self->SetCounter(COUNTER_IMMEDIATE_WRITE_TX_IN_FLY, 0);
     ActiveOps.clear();
     ActivePlannedOps.clear();
     DataTxCache.clear();
@@ -113,13 +115,18 @@ void TPipeline::UpdateConfig(NIceDb::TNiceDb& db, const NKikimrSchemeOp::TPipeli
 bool TPipeline::AddImmediateOp(TOperation::TPtr op)
 {
     auto p = ImmediateOps.emplace(op->GetTxId(), op);
+    if (p.second && !op->IsReadOnly()) {
+        Self->IncCounter(COUNTER_IMMEDIATE_WRITE_TX_IN_FLY);
+    }
     Self->SetCounter(COUNTER_IMMEDIATE_TX_IN_FLY, ImmediateOps.size());
     return p.second;
 }
 
 void TPipeline::RemoveImmediateOp(TOperation::TPtr op)
 {
-    ImmediateOps.erase(op->GetTxId());
+    if (ImmediateOps.erase(op->GetTxId()) && !op->IsReadOnly()) {
+        Self->DecCounter(COUNTER_IMMEDIATE_WRITE_TX_IN_FLY);
+    }
     Self->SetCounter(COUNTER_IMMEDIATE_TX_IN_FLY, ImmediateOps.size());
 }
 
@@ -1285,18 +1292,29 @@ ui64 TPipeline::GetScanTxCompleteLag(ui64 timecastStep) const
     return GetTxCompleteLag(EOperationKind::ReadTable, timecastStep);
 }
 
-void TPipeline::ProposeTx(TOperation::TPtr op, const TStringBuf &txBody, TTransactionContext &txc, const TActorContext &ctx)
+void TPipeline::ProposeTx(TActiveTransaction& op, TTransactionContext& txc, const TActorContext& ctx)
+{
+    ProposeTxImpl(op, txc, ctx);
+}
+
+void TPipeline::ProposeTx(TWriteOperation& op, TTransactionContext& txc, const TActorContext& ctx)
+{
+    ProposeTxImpl(op, txc, ctx);
+}
+
+template <typename TOp>
+void TPipeline::ProposeTxImpl(TOp& op, TTransactionContext& txc, const TActorContext& ctx)
 {
     NIceDb::TNiceDb db(txc.DB);
-    SetProposed(op->GetTxId(), op->GetTarget());
-    if (!op->HasVolatilePrepareFlag()) {
-        PreserveSchema(db, op->GetMaxStep());
+    SetProposed(op.GetTxId(), op.GetTarget());
+    if (!op.HasVolatilePrepareFlag()) {
+        PreserveSchema(db, op.GetMaxStep());
     }
-    Self->TransQueue.ProposeTx(db, op, op->GetTarget(), txBody);
+    Self->TransQueue.ProposeTx(db, op, op.GetTarget());
 
-    if (Self->IsStopping() && op->GetTarget()) {
+    if (Self->IsStopping() && op.GetTarget()) {
         // Send notification if we prepared a tx while shard was stopping
-        op->OnStopping(*Self, ctx);
+        op.OnStopping(*Self, ctx);
     }
 }
 

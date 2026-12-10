@@ -122,6 +122,7 @@ namespace NKikimr {
         ui32 HeapAllocatorMaxSstInBytes;
         // Latched at VDisk start: the feature flag is set and orderNumber < N. A running VDisk does not re-read either.
         bool UseHeapAllocator = false;
+        bool UseFreshLogoBlobBTree = false;
         ui32 HugeBlobsFreeChunkReservation;
         ui32 MinHugeBlobInBytes;
         ui32 MilestoneHugeBlobInBytes;
@@ -291,6 +292,9 @@ namespace NKikimr {
         TControlWrapper EnableFreshSyncDataThrottling;
         TControlWrapper EnableChecksumReadValidationOnVDisk;
         TControlWrapper EnableChecksumWriteValidationOnVDisk;
+        // Build and check PDisk data sectors in VDisk actors (TFormatContext) instead of the PDisk threads.
+        // Read per request, so either value is safe at any moment.
+        TControlWrapper EnableVDiskSectorPreparation;
 
         ///////////// CHUNK Keeper //////////////////
         TControlWrapper EnableChunkKeeper;

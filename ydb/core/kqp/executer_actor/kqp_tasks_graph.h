@@ -358,7 +358,7 @@ struct TTaskInputMeta {
 };
 
 struct TTaskOutputMeta {
-    NKikimrKqp::TKqpTableSinkSettings* SinkSettings = nullptr;
+    bool SinkUsesBufferActor = false;
     THashMap<ui64, const TKeyDesc::TPartitionInfo*> ShardPartitions;
 };
 

@@ -186,6 +186,77 @@ Y_UNIT_TEST_SUITE(TFlatMetrics) {
         UNIT_ASSERT(value.IsValueObsolete(time));
     }
 
+    Y_UNIT_TEST(CpuUsageIsSumOfDecayingComponents) {
+        TCpuUsage cpu;
+        TInstant time = TInstant::Seconds(1);
+
+        cpu.Increment(0, time);
+        UNIT_ASSERT(!cpu.IsValueReady());
+
+        time += TDuration::Seconds(15);
+        cpu.Increment(3'000'000, false, time);
+        UNIT_ASSERT_VALUES_EQUAL(cpu.GetValueWithKeys(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(cpu.GetValueWithoutKeys(), 200'000);
+        UNIT_ASSERT_VALUES_EQUAL(cpu.GetValue(), 200'000);
+
+        time += TDuration::Seconds(15);
+        cpu.Increment(9'000'000, true, time);
+        UNIT_ASSERT(cpu.IsValueReady());
+        UNIT_ASSERT_VALUES_EQUAL(cpu.GetValueWithKeys(), 600'000);
+        UNIT_ASSERT_VALUES_EQUAL(cpu.GetValueWithoutKeys(), 50'000);
+        UNIT_ASSERT_VALUES_EQUAL(cpu.GetValue(), 650'000);
+
+        time += TDuration::Seconds(15);
+        cpu.Increment(0, time);
+        UNIT_ASSERT_VALUES_EQUAL(cpu.GetValueWithKeys(), 150'000);
+        UNIT_ASSERT_VALUES_EQUAL(cpu.GetValueWithoutKeys(), 12'500);
+        UNIT_ASSERT_VALUES_EQUAL(cpu.GetValue(), 162'500);
+    }
+
+    Y_UNIT_TEST(CpuUsageWithoutKeys) {
+        TCpuUsage cpu;
+        TInstant time = TInstant::Seconds(1);
+
+        cpu.Increment(0, time);
+        time += TDuration::Seconds(15);
+        cpu.Increment(3'000'000, time);
+
+        UNIT_ASSERT(cpu.IsValueReady());
+        UNIT_ASSERT_VALUES_EQUAL(cpu.GetValueWithKeys(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(cpu.GetValueWithoutKeys(), 200'000);
+        UNIT_ASSERT_VALUES_EQUAL(cpu.GetValue(), 200'000);
+    }
+
+    Y_UNIT_TEST(CpuUsageReset) {
+        TCpuUsage cpu;
+        TInstant time = TInstant::Seconds(1);
+
+        cpu.Increment(0, time);
+        time += TDuration::Seconds(15);
+        cpu.Increment(3'000'000, true, time);
+        time += TDuration::Seconds(5);
+        cpu.Increment(1'500'000, time);
+        time += TDuration::Seconds(1);
+        cpu.Increment(1'500'000, true, time);
+
+        cpu.Set(0, time);
+        UNIT_ASSERT(!cpu.IsValueReady());
+        UNIT_ASSERT_VALUES_EQUAL(cpu.GetValueWithKeys(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(cpu.GetValueWithoutKeys(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(cpu.GetValue(), 0);
+        UNIT_ASSERT(!cpu.IsValueObsolete(time + TDuration::Seconds(30)));
+        UNIT_ASSERT(cpu.IsValueObsolete(time + TDuration::Seconds(31)));
+
+        time += TDuration::Seconds(14);
+        cpu.Increment(0, time);
+        UNIT_ASSERT(!cpu.IsValueReady());
+        time += TDuration::Seconds(1);
+        cpu.Increment(3'000'000, time);
+        UNIT_ASSERT_VALUES_EQUAL(cpu.GetValueWithKeys(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(cpu.GetValueWithoutKeys(), 200'000);
+        UNIT_ASSERT_VALUES_EQUAL(cpu.GetValue(), 200'000);
+    }
+
     Y_UNIT_TEST(MaximumValue1) {
         TMaximumValueVariableWindowUI64 maximum;
         TInstant time = TInstant::Now();

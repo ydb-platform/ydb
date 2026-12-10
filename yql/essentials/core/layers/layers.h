@@ -23,5 +23,4 @@ using ILayersRegistryPtr = TIntrusivePtr<ILayersRegistry>;
 // remove duplicates when cluster and system is fixed
 TMaybe<TVector<TLocations>> RemoveDuplicates(const TVector<std::pair<TKey, const TLayerInfo*>>& layers, TStringBuf system, const TString& cluster, TExprContext& ctx);
 
-ILayersRegistryPtr MakeLayersRegistry(const THashMap<TString, IRemoteLayerProviderPtr>& remoteProviders, const THashMap<TString, ILayersIntegrationPtr>& integrations);
 } // namespace NYql::NLayers

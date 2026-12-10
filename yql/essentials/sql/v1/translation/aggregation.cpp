@@ -408,7 +408,7 @@ private:
             } else {
                 Predicate_ = Y("InstanceOf", Y("DataType", Q("Bool")));
             }
-            Name_ = src->MakeLocalName(Name_);
+            Name_ = src ? src->MakeLocalName(Name_) : ctx.MakeName(Name_);
         }
 
         if (!Init(ctx, src)) {
@@ -417,7 +417,7 @@ private:
 
         if (!isFactory) {
             node.Add("Member", "row", Q(Name_));
-            if (IsOverWindow() || IsOverWindowDistinct()) {
+            if (src && (IsOverWindow() || IsOverWindowDistinct())) {
                 src->AddTmpWindowColumn(Name_);
             }
         }
@@ -434,12 +434,16 @@ private:
         return many ? Y("Unwrap", Payload_) : Payload_;
     }
 
+    TVector<TNodePtr> GetExtractorBodies(bool many, TContext& ctx) const final {
+        return {GetExtractorBody(many, ctx), many ? Y("Unwrap", Predicate_) : Predicate_};
+    }
+
     TNodePtr GetApply(const TNodePtr& type, bool many, bool allowAggApply, TContext& ctx) const final {
-        Y_UNUSED(ctx);
         Y_UNUSED(allowAggApply);
+        auto extractors = GetExtractorBodies(many, ctx);
         return Y("Apply", Factory_, type,
-                 BuildLambda(Pos_, Y("row"), many ? Y("Unwrap", Payload_) : Payload_),
-                 BuildLambda(Pos_, Y("row"), many ? Y("Unwrap", Predicate_) : Predicate_));
+                 BuildLambda(Pos_, Y("row"), std::move(extractors[0])),
+                 BuildLambda(Pos_, Y("row"), std::move(extractors[1])));
     }
 
     std::vector<ui32> GetFactoryColumnIndices() const final {

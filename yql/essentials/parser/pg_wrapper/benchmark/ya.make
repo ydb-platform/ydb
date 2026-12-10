@@ -47,4 +47,6 @@ IF (OS_WINDOWS OR SANITIZER_TYPE OR BUILD_TYPE == "DEBUG")
     )
 ENDIF()
 
+INCLUDE(${ARCADIA_ROOT}/yql/essentials/benchmark_common.inc)
+
 END()

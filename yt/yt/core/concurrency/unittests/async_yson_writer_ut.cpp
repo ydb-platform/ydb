@@ -19,12 +19,13 @@ template <class T>
 TYsonString ConvertToListFragment(const std::vector<T>& items)
 {
     TStringStream output;
-    TYsonWriter writer(&output, EYsonFormat::Binary, EYsonType::ListFragment);
+    TBufferedYsonWriter writer(&output, EYsonFormat::Binary, EYsonType::ListFragment);
     for (const auto& item : items) {
         using NYT::NYTree::Serialize;
         writer.OnListItem();
         Serialize(item, &writer);
     }
+    writer.Flush();
     return TYsonString(output.Str(), EYsonType::ListFragment);
 }
 
@@ -32,12 +33,13 @@ template <class K, class V>
 TYsonString ConvertToMapFragment(const std::vector<std::pair<K, V>>& items)
 {
     TStringStream output;
-    TYsonWriter writer(&output, EYsonFormat::Binary, EYsonType::MapFragment);
+    TBufferedYsonWriter writer(&output, EYsonFormat::Binary, EYsonType::MapFragment);
     for (const auto& item : items) {
         using NYT::NYTree::Serialize;
         writer.OnKeyedItem(item.first);
         Serialize(item.second, &writer);
     }
+    writer.Flush();
     return TYsonString(output.Str(), EYsonType::MapFragment);
 }
 

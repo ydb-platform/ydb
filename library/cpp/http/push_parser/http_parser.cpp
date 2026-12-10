@@ -89,6 +89,10 @@ bool THttpParser::HeadersParser() {
             DBGOUT("end of headers()");
             ParseHeaderLine();
 
+            if (ChunkConsumer_ && !ChunkConsumer_->OnBegin(*this)) {
+                ChunkConsumer_ = nullptr; // the content is collected as usual
+            }
+
             if (HasContentLength_) {
                 if (ContentLength_ == 0) {
                     return OnEndParsing();
@@ -191,6 +195,9 @@ bool THttpParser::ChunkedContentParser() {
         Content_.append(Data_, rd);
         Data_ += rd;
         ci.LeftBytes_ -= rd;
+        if (ChunkConsumer_ && !ci.LeftBytes_) {
+            FlushChunk();
+        }
     } while (Data_ != DataEnd_);
 
     Parser_ = &THttpParser::ChunkedContentParser;
@@ -269,11 +276,41 @@ void THttpParser::ParseHeaderLine() {
     }
 }
 
+bool THttpParser::IsEofExpected() const noexcept {
+    return Parser_ == &THttpParser::ContentParser && !HasContentLength_ && !ChunkInputState_;
+}
+
 void THttpParser::OnEof() {
-    if (Parser_ == &THttpParser::ContentParser && !HasContentLength_ && !ChunkInputState_) {
-        return; //end of content determined by end of input
+    if (!IsEofExpected()) {
+        throw THttpException() << IncompleteResponseMessage;
     }
-    throw THttpException() << TStringBuf("incompleted http response");
+}
+
+bool THttpParser::TryFinishOnEof() {
+    if (!IsEofExpected()) {
+        return false;
+    }
+    OnContentEnd();
+    return true;
+}
+
+void THttpParser::OnContentEnd() {
+    if (ChunkConsumer_) {
+        if (!ContentEnded_) {
+            ContentEnded_ = true;
+            FlushChunk(); // not chunked content (chunks of chunked content are already passed)
+            ChunkConsumer_->OnEnd();
+        }
+    } else if (DecodeContent_) {
+        DecodeContent(DecodedContent_);
+    }
+}
+
+void THttpParser::FlushChunk() {
+    if (Content_) {
+        ChunkConsumer_->OnChunk(std::move(Content_));
+        Content_.clear();
+    }
 }
 
 bool THttpParser::DecodeContent(TString& decodedContent) const {

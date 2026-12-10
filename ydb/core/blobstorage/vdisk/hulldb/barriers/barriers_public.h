@@ -8,10 +8,6 @@
 
 namespace NKikimr {
 
-    namespace NGcOpt {
-        class TBarriersEssence;
-    } // NGcOpt
-
     namespace NBarriers {
 
         using TBarriersSst = TLevelSegment<TKeyBarrier, TMemRecBarrier>;
@@ -34,12 +30,7 @@ namespace NKikimr {
 
         public:
             TIntrusivePtr<TBarriersEssence> CreateEssence(const THullCtxPtr &hullCtx) const;
-            TIntrusivePtr<TBarriersEssence> CreateEssence(
-                    const THullCtxPtr &hullCtx,
-                    ui64 firstTabletId,         // 0 -- first tabletId
-                    ui64 lastTabletId,          // Max<ui64>() -- last tabletId
-                    int debugLevel) const;      // 0 -- by default
-             TMemViewSnap GetMemViewSnap() const { return MemViewSnap; }
+            TMemViewSnap GetMemViewSnap() const { return MemViewSnap; }
 
         private:
             TMemViewSnap MemViewSnap;
@@ -64,8 +55,6 @@ namespace NKikimr {
             void PutToFresh(ui64 lsn, const TKeyBarrier &key, const TMemRecBarrier &memRec);
             void PutToFresh(std::shared_ptr<TBase::TFreshAppendix> &&a, ui64 firstLsn, ui64 lastLsn);
             void LoadCompleted() override;
-            // Both are no-op while EnableCollectByCompleteDeletionBlock is off: no tablet is ever considered
-            // deleted then, so its barriers keep working as usual and its data waits for the hard barrier.
             void MarkTabletDeleted(ui64 tabletId);
             void MarkTabletsDeleted(const THashSet<ui64> &tabletIds);
             // Apply the records of an SST that was inserted into the level index directly (bulk/full
@@ -73,10 +62,10 @@ namespace NKikimr {
             void UpdateMemView(const TBarriersSst &sst);
             TBarriersDsSnapshot GetSnapshot(TActorSystem *as);
             TBarriersDsSnapshot GetIndexSnapshot();
+            TMemViewSnap GetMemViewSnapshot();
 
         private:
             TString VDiskLogPrefix;
-            const bool CollectByCompleteDeletionBlock;
             std::unique_ptr<TMemView> MemView;
 
             void BuildMemView();

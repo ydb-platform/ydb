@@ -5,12 +5,14 @@ SRCS(
 )
 
 PEERDIR(
+    yql/essentials/core/project_settings/convert
     yql/essentials/providers/pg/provider
     yql/essentials/providers/common/provider
     yql/essentials/providers/common/proto
     yql/essentials/providers/common/udf_resolve
     yql/essentials/providers/common/gateways_utils
     yql/essentials/core/file_storage
+    yql/essentials/core/file_storage/impl
     yql/essentials/core/file_storage/proto
     yql/essentials/core/file_storage/defs
     yql/essentials/core/url_lister/interface

@@ -4,7 +4,6 @@
 #include <ydb/core/blobstorage/vdisk/common/vdisk_queues.h>
 #include <ydb/core/blobstorage/base/vdisk_sync_common.h>
 
-#include <ydb/core/util/stlog.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT BS_VDISK_BALANCING
 
@@ -230,7 +229,7 @@ namespace {
 
         void Handle(TEvBlobStorage::TEvVMultiPutResult::TPtr ev) {
             ++Responses;
-            auto rec = ev->Get()->Record;
+            const auto& rec = ev->Get()->Record;
             if (rec.GetStatus()  != NKikimrProto::OK) {
                 YDB_LOG_WARN(VDISKP(Ctx->VCtx, "MultiPut failed"),
                     {"marker", "BSVB33"},
@@ -238,7 +237,7 @@ namespace {
                 return;
             }
 
-            const auto& items = ev->Get()->Record.GetItems();
+            const auto& items = rec.GetItems();
             for (const auto& item: items) {
                 if (item.GetStatus() != NKikimrProto::OK) {
                     YDB_LOG_WARN(VDISKP(Ctx->VCtx, "MultiPut item failed"),

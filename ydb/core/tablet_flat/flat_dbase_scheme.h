@@ -1,6 +1,6 @@
 #pragma once
 
-#include "bloom_filter_defaults.h"
+#include <ydb/core/tablet_flat/base/bloom_filter_defaults.h>
 #include "flat_table_column.h"
 #include "flat_page_iface.h"
 #include "flat_tier_policy.h"
@@ -52,6 +52,13 @@ public:
         using ECodec = NPage::ECodec;
         using ECacheMode = NPage::ECacheMode;
 
+        explicit TFamily(bool isNamedTier = false)
+            : IsNamedTier(isNamedTier)
+            , KeyIndexInDescriptor(isNamedTier)
+            , GroupIndexesInDescriptor(isNamedTier)
+        {
+        }
+
         ui32 Room = DefaultRoom;
         ECache Cache = ECache::None;    /* How to cache data pages      */
         ECodec Codec = ECodec::Plain;   /* How to encode data pages     */
@@ -60,9 +67,11 @@ public:
         ui32 Large = Max<ui32>();       /* When keep values in single blobs */
         ECacheMode CacheMode = ECacheMode::Regular;
 
-        /* Index placement in parts of the family as a tier with a separate descriptor page collection (see TPartLayout) */
-        bool KeyIndexInDescriptor = true;       /* Main group index is in the descriptor page collection */
-        bool GroupIndexesInDescriptor = true;   /* Other groups indexes are in the descriptor page collection */
+        bool IsNamedTier;
+
+        /* Index placement when the family is used as a tier (see TPartLayout) */
+        bool KeyIndexInDescriptor;      /* Main group index is in the descriptor page collection */
+        bool GroupIndexesInDescriptor;  /* Other groups indexes are in the descriptor page collection */
     };
 
     using TColumn = NTable::TColumn;
@@ -107,6 +116,7 @@ public:
         ui32 SpecialTableType = 0; // maps to NKikimrSchemeOp::ESpecialTableType
 
         std::optional<TTieringPolicy> TieringPolicy; // refers to families as tiers
+        bool UsesTiering() const;
 
         // When true this table has an in-memory caching enabled that has not been processed yet
         mutable bool PendingCacheEnable = false; // has unprocessed NPage::ECache change
@@ -252,7 +262,7 @@ public:
             const std::optional<NKikimrProto::TTypeInfo>& typeInfoProto, bool notNull, bool isSensitive, TCell null = { }, bool setNotNullInProgress = false);
     TAlter& DropColumn(ui32 table, ui32 id);
     TAlter& AddColumnToFamily(ui32 table, ui32 column, ui32 family);
-    TAlter& AddFamily(ui32 table, ui32 family, ui32 room);
+    TAlter& AddFamily(ui32 table, ui32 family, ui32 room, bool isNamedTier = false);
     TAlter& AddColumnToKey(ui32 table, ui32 column);
     TAlter& SetFamilyCompression(ui32 table, ui32 family, ECodec codec, ui32 codecLevel = 1);
     TAlter& SetFamilyCacheMode(ui32 table, ui32 family, ECacheMode cacheMode);
@@ -260,6 +270,7 @@ public:
     TAlter& SetFamily(ui32 table, ui32 family, ECache cache, ECodec codec); // legacy
     TAlter& SetFamilyBlobs(ui32 table, ui32 family, ui32 small, ui32 large);
     TAlter& SetFamilyIndexPlacement(ui32 table, ui32 family, bool keyIndexInDescriptor, bool groupIndexesInDescriptor);
+    // The family must be unused by columns, compaction generations and tiering rules.
     TAlter& DropFamily(ui32 table, ui32 family);
     TAlter& SetRoom(ui32 table, ui32 room, ui32 main, const TSet<ui32>& blobs, ui32 outer);
     TAlter& SetRedo(ui32 annex);
@@ -269,12 +280,14 @@ public:
     TAlter& SetExecutorLogFlushPeriod(TDuration flushPeriod);
     TAlter& SetExecutorLimitInFlyTx(ui32 limitTxInFly);
     TAlter& SetExecutorResourceProfile(const TString &name);
+    // Referenced tier families must already exist; keep generations for all active tiering rules.
     TAlter& SetCompactionPolicy(ui32 tableId, const TCompactionPolicy& newPolicy);
     TAlter& SetByKeyFilter(ui32 tableId, bool enabled);
     TAlter& SetByKeyFilterPrefixes(ui32 tableId, const TVector<TScheme::TTableInfo::TByKeyFilterPrefix>& prefixes);
     TAlter& SetColdBorrow(ui32 tableId, bool enabled);
     TAlter& SetEraseCache(ui32 tableId, bool enabled, ui32 minRows, ui32 maxBytes);
     TAlter& SetSpecialTableType(ui32 tableId, ui32 type);
+    // Create the target families and their compaction generations before setting the rules.
     TAlter& SetTieringPolicy(ui32 tableId, const TTieringPolicy& policy);
     TAlter& ResetTieringPolicy(ui32 tableId);
     TAlter& SetRewrite();

@@ -151,11 +151,8 @@ namespace NKikimr {
             TLevelIndexSnapshot::TForwardIterator iter(Snap->HullCtx, &Snap->LogoBlobsSnap);
             TDataExtractorMerger merger{ReadQ, Info->Type};
             for (auto& item : Items) {
-                iter.Seek(item.BlobId);
-                if (iter.Valid() && iter.GetCurKey() == item.BlobId) { // item found, process through merger to extract data parts
-                    merger.Begin(&item);
-                    iter.PutToMerger(&merger);
-                } else { // item not found in local metabase -- report error for this one
+                merger.Begin(&item);
+                if (!iter.PutExactToMerger(item.BlobId, &merger)) {
                     item.Status = NKikimrProto::ERROR;
                 }
             }
@@ -268,6 +265,8 @@ namespace NKikimr {
                 Y_VERIFY_S(myItem.Status == NKikimrProto::UNKNOWN, VCtx->VDiskLogPrefix);
                 myItem.Parts = std::move(item.Parts);
                 myItem.PartsMask = item.PartsMask;
+                myItem.Keep |= item.Keep;
+                myItem.DoNotKeep |= item.DoNotKeep;
                 if (item.Status != NKikimrProto::NODATA) { // we keep trying to fetch NODATA's till deadline
                     myItem.Status = item.Status;
                     if (myItem.Status == NKikimrProto::OK && WriteRestoredParts) {

@@ -54,7 +54,7 @@ using namespace NKMeans;
  * separately in the future - it also requires coordination between PrefixKMeansScans.
  */
 
-class TDeltaKMeansScan: public TActor<TDeltaKMeansScan>, public IActorExceptionHandler, public NTable::TDeltaScan {
+class TDeltaKMeansScan: public NActors::TActorWithExceptionHandler<TActor<TDeltaKMeansScan>>, public NTable::TDeltaScan {
 protected:
     using TBaseScan = NTable::TDeltaScan;
 
@@ -141,7 +141,7 @@ public:
         const TRowVersion& from, const TRowVersion& to,
         const TActorId& responseActorId, TAutoPtr<TEvDataShard::TEvDeltaKMeansResponse>&& response,
         std::unique_ptr<IClusters>&& clusters)
-        : TActor(&TThis::StateWork)
+        : TActorWithExceptionHandler(&TThis::StateWork)
         , TBaseScan(from, to)
         , TabletId(tabletId)
         , BuildId(request.GetId())
@@ -165,10 +165,13 @@ public:
             }
         }
         PrefixColumns = PrefixColumnNames.size();
-        DataColumnsCount = request.DataColumnsSize();
 
         const auto& embedding = request.GetEmbeddingColumn();
-        ScanTags = MakeScanTags(table, embedding, request.GetDataColumns(), false /* forBuild */, EmbeddingPos, DataPos);
+        // An HNSW index keeps vectors in the posting table, so the embedding must be
+        // part of the uploaded data columns (same as in the local/reshuffle scans).
+        const auto data = MakeUploadDataColumns(table, embedding, request.GetDataColumns(), request.GetIndexType());
+        DataColumnsCount = data.size();
+        ScanTags = MakeScanTags(table, embedding, data, false /* forBuild */, EmbeddingPos, DataPos);
 
         if (PrefixColumns > 0) {
             auto allTags = GetAllTags(table);
@@ -194,7 +197,7 @@ public:
         }
 
         PostingBuf = Uploader.AddDestination(request.GetOutputName(),
-            MakeOutputTypes(table, NKikimrTxDataShard::UPLOAD_MAIN_TO_POSTING, embedding, request.GetDataColumns(),
+            MakeOutputTypes(table, NKikimrTxDataShard::UPLOAD_MAIN_TO_POSTING, embedding, data,
                 {}, false /* withForeignFlag */));
         PostingEraseBuf = Uploader.AddEraseDestination(request.GetOutputName());
         if (PrefixColumns > 0) {
@@ -689,6 +692,8 @@ public:
         , Ev(std::move(ev))
     {
     }
+
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext&, const TActorContext& ctx) final
     {

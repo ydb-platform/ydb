@@ -1,5 +1,5 @@
 RECURSE_FOR_TESTS(
-    ut_auditsettings
+    ut_audit
     ut_topic_cloud_events
     ut_background_cleaning
     ut_backup
@@ -20,6 +20,8 @@ RECURSE_FOR_TESTS(
     ut_continuous_backup
     ut_continuous_backup_reboots
     ut_database_freeze
+    ut_default_expr
+    ut_describe_table_bench
     ut_shred
     ut_shred_reboots
     ut_export
@@ -78,6 +80,7 @@ RECURSE_FOR_TESTS(
     ut_system_names
     ut_sysview
     ut_sysview_reboots
+    ut_topic_common
     ut_topic_splitmerge
     ut_topic_set_boundaries
     ut_test_shard
@@ -309,6 +312,7 @@ SRCS(
     schemeshard_import_kesus_restorer.cpp
     schemeshard_import_scheme_query_executor.cpp
     schemeshard_info_types.cpp
+    schemeshard_tiers.cpp
     schemeshard_info_types.h
     schemeshard_path.cpp
     schemeshard_path.h
@@ -386,6 +390,9 @@ PEERDIR(
     ydb/core/kesus/tablet
     ydb/core/keyvalue
     ydb/core/keyvalue/protos
+    ydb/core/kqp/common/compilation
+    ydb/core/kqp/common/simple
+    ydb/core/kqp/query_data
     ydb/core/metering
     ydb/core/persqueue/events
     ydb/core/persqueue/public
@@ -400,9 +407,10 @@ PEERDIR(
     ydb/core/split
     ydb/core/statistics
     ydb/core/sys_view/common
-    ydb/core/sys_view/partition_stats
+    ydb/core/sys_view/partition_stats/collector
     ydb/core/tablet
     ydb/core/tablet_flat
+    ydb/core/tablet_flat/base
     ydb/core/test_tablet
     ydb/core/tx
     ydb/core/tx/datashard
@@ -410,6 +418,7 @@ PEERDIR(
     ydb/core/tx/schemeshard/generated
     ydb/core/tx/schemeshard/index
     ydb/core/tx/schemeshard/olap
+    ydb/core/tx/schemeshard/sql_backup
     ydb/core/tx/scheme_board
     ydb/core/tx/tx_allocator_client
     ydb/core/util
@@ -422,9 +431,11 @@ PEERDIR(
     ydb/library/login/protos
     ydb/library/protobuf_printer
     ydb/public/lib/ydb_cli/dump/files
-    ydb/public/lib/ydb_cli/dump/util
+    ydb/public/lib/ydb_cli/dump/util/compatibility
+    ydb/public/sdk/cpp/src/client/topic
     yql/essentials/minikql
     yql/essentials/providers/common/proto
+    yql/essentials/public/issue
     yql/essentials/public/udf
     ydb/services/bg_tasks
     ydb/core/tx/columnshard/bg_tasks/manager
@@ -444,3 +455,7 @@ ELSE()
 ENDIF()
 
 END()
+
+RECURSE(
+    sql_backup
+)

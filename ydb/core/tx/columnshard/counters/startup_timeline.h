@@ -18,22 +18,33 @@ private:
     TMonotonic TxInitSchemaFinishInstant;
     TMonotonic TxInitCreateInstant;
     TMonotonic TxInitFinishInstant;
+    TMonotonic SwitchedToWorkInstant;
+    std::optional<TMonotonic> MediatorInitializationStartedAt;
     NLWTrace::TOrbit Orbit;
+    NLWTrace::TOrbit MediatorTimeOrbit;
+    bool StartupStagesFinished = false;
+    bool MediatorForkedFromStartup = false;
+
+    void FinishStartupStages();
 
     void TraceStageFinished(const TString& stage, const TDuration duration);
 
 public:
     TStartupTimeline(const ui64 tabletId, const TCSInitialization& counters);
+    ~TStartupTimeline();
 
     NLWTrace::TOrbit& MutableOrbit() {
         return Orbit;
     }
 
+    void OnMediatorTimeRegistrationStarted();
+    void OnMediatorTimeReady();
     void OnExecutorActivated();
     void OnTxInitSchemaFinished();
     void OnTxInitCreated();
     void OnTxInitFinished();
-    void OnSwitchedToWork(const ui64 portionsCount);
+    void OnSwitchedToWork(const ui64 portionsCount, const bool portionsLoaded);
+    void OnAllPortionsLoaded(const ui64 portionsCount, const ui32 batches);
 };
 
 }   // namespace NKikimr::NColumnShard

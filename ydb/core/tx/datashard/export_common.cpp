@@ -35,6 +35,9 @@ static TMaybe<Ydb::Table::CreateTableRequest> GenRowTableScheme(
     Ydb::Table::CreateTableRequest scheme;
 
     const auto& tableDesc = pathDesc.GetTable();
+    if (HasDataTieringSettings(tableDesc)) {
+        return Nothing();
+    }
     NKikimrMiniKQL::TType mkqlKeyType;
 
     try {

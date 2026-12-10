@@ -10,6 +10,7 @@
 #include "util.h"
 
 #include <ydb/core/base/feature_flags.h>
+#include <ydb/core/blobstorage/base/storage_pool_pile_override.h>
 #include <ydb/core/blobstorage/nodewarden/distconf.h>
 #include <ydb/core/blobstorage/nodewarden/node_warden_impl.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_util_space_color.h>
@@ -83,8 +84,11 @@ bool TBlobStorageController::TGroupInfo::CalculateGroupStatus() {
     const TGroupStatus prev = Status;
     Status = {NKikimrBlobStorage::TGroupStatus::FULL, NKikimrBlobStorage::TGroupStatus::FULL};
 
+    // virtual group without working BlobDepot can't serve anything, unless it has physical part; for bridge proxy group
+    // the physical part is in its piles, its status is derived from them
     if ((VirtualGroupState == NKikimrBlobStorage::EVirtualGroupState::CREATE_FAILED ||
-            VirtualGroupState == NKikimrBlobStorage::EVirtualGroupState::NEW) && VDisksInGroup.empty()) {
+            VirtualGroupState == NKikimrBlobStorage::EVirtualGroupState::NEW) && VDisksInGroup.empty() &&
+            !BridgeGroupInfo) {
         Status.MakeWorst(NKikimrBlobStorage::TGroupStatus::DISINTEGRATED, NKikimrBlobStorage::TGroupStatus::DISINTEGRATED);
     }
 
@@ -140,7 +144,8 @@ void TBlobStorageController::UpdateGroupLayoutStatus() {
     GroupLayoutsAwaitHostRecords = false;
     for (const auto& [groupId, group] : GroupMap) {
         group->CalculateLayoutStatus(this, [&] {
-            return TGroupGeometryInfo(group->Topology->GType, StoragePools.at(group->StoragePoolId).GetGroupGeometry());
+            return TGroupGeometryInfo::FromStoragePool(group->Topology->GType,
+                GetStoragePoolForPile(group->StoragePoolId, group->BridgePileId));
         });
         SysViewChangedGroups.insert(groupId);
     }
@@ -158,32 +163,24 @@ bool TBlobStorageController::TGroupInfo::FillInGroupParameters(NKikimrBlobStorag
     } else if (BridgeGroupInfo) {
         Y_ABORT_UNLESS(self->BridgeInfo);
         bool res = true;
-        for (const auto& pile : BridgeGroupInfo->GetBridgeGroupState().GetPile()) {
+        NBridge::ForEachGroupPile(BridgeGroupInfo->GetBridgeGroupState(), [&](TBridgePileId,
+                const NKikimrBridge::TGroupState::TPile& pile) {
             const auto groupId = TGroupId::FromProto(&pile, &NKikimrBridge::TGroupState::TPile::GetGroupId);
             if (TGroupInfo *groupInfo = self->FindGroup(groupId)) {
                 Y_ABORT_UNLESS(groupInfo->BridgePileId);
                 if (!NBridge::PileStateTraits(self->BridgeInfo->GetPile(groupInfo->BridgePileId)->State).AllowsConnection) {
-                    continue; // ignore groups from disconnected piles
+                    return; // ignore groups from disconnected piles
                 }
-                res &= groupInfo->FillInGroupParameters(params, self);
+                res &= groupId == ID
+                    ? FillInOwnGroupParameters(params) // inline pile
+                    : groupInfo->FillInGroupParameters(params, self);
             } else {
                 Y_DEBUG_ABORT();
             }
-        }
+        });
         return res;
     } else {
-        bool res = true;
-        params->SetGroupSizeInUnits(GroupSizeInUnits);
-        if (VDisksInGroup.empty()
-            || !Topology
-            || !Topology->GetTotalVDisksNum()
-            || !Topology->GetTotalFailDomainsNum()) {
-            return false;
-        }
-        res &= FillInResources(params->MutableAssuredResources(), true);
-        res &= FillInResources(params->MutableCurrentResources(), false);
-        res &= FillInVDiskResources(params);
-        return res;
+        return FillInOwnGroupParameters(params);
     }
 }
 
@@ -191,6 +188,22 @@ ui64 TBlobStorageController::TGroupInfo::ScaleGroupResource(ui64 value) const {
     const TBlobStorageGroupType type(ErasureSpecies);
     const auto scaled = static_cast<unsigned __int128>(value) * VDisksInGroup.size() * type.DataParts() / type.TotalPartCount();
     return scaled > Max<ui64>() ? Max<ui64>() : static_cast<ui64>(scaled);
+}
+
+bool TBlobStorageController::TGroupInfo::FillInOwnGroupParameters(
+        NKikimrBlobStorage::TGroupMetrics::TGroupParameters *params) const {
+    bool res = true;
+    params->SetGroupSizeInUnits(GroupSizeInUnits);
+    if (VDisksInGroup.empty()
+        || !Topology
+        || !Topology->GetTotalVDisksNum()
+        || !Topology->GetTotalFailDomainsNum()) {
+        return false;
+    }
+    res &= FillInResources(params->MutableAssuredResources(), true);
+    res &= FillInResources(params->MutableCurrentResources(), false);
+    res &= FillInVDiskResources(params);
+    return res;
 }
 
 bool TBlobStorageController::TGroupInfo::FillInResources(NKikimrBlobStorage::TGroupMetrics::TGroupParameters::TResources *pb,
@@ -334,6 +347,7 @@ void TBlobStorageController::OnActivateExecutor(const TActorContext& ctx) {
 
     // create storage pool stats monitor
     StoragePoolStat = std::make_unique<TStoragePoolStat>(GetServiceCounters(AppData()->Counters, "storage_pool_stat"));
+    BridgeSyncCounters = std::make_unique<TBridgeSyncCounters>(GetServiceCounters(AppData()->Counters, "bridge"));
 
     // initiate timer
     ScrubState.HandleTimer();
@@ -357,6 +371,17 @@ void TBlobStorageController::Handle(TEvNodeWardenStorageConfig::TPtr ev) {
     auto prevStaticVSlots = std::exchange(StaticVSlots, {});
     auto prevStaticGroups = std::exchange(StaticGroups, {});
     StaticVDiskMap.clear();
+
+    // static entities may go away (e.g. along with the pile removed), so that they are deleted from system views
+    for (const auto& [pdiskId, _] : prevStaticPDisks) {
+        SysViewChangedPDisks.insert(pdiskId);
+    }
+    for (const auto& [vslotId, _] : prevStaticVSlots) {
+        SysViewChangedVSlots.insert(vslotId);
+    }
+    for (const auto& [groupId, _] : prevStaticGroups) {
+        SysViewChangedGroups.insert(groupId);
+    }
 
     const TMonotonic mono = TActivationContext::Monotonic();
 
@@ -386,6 +411,17 @@ void TBlobStorageController::Handle(TEvNodeWardenStorageConfig::TPtr ev) {
                 StaticGroups.try_emplace(groupId, group, prevStaticGroups);
                 SysViewChangedGroups.insert(groupId);
             }
+
+            // static VDisks may be placed on (or moved away from) PDisks managed by BSC too, as it happens when static
+            // group gets its part in the pile being added or its disk reassigned
+            for (const auto& [pdiskId, pdisk] : PDisks) {
+                const auto it = StaticPDisks.find(pdiskId);
+                const ui32 staticSlotUsage = it != StaticPDisks.end() ? it->second.StaticSlotUsage : 0;
+                if (pdisk->StaticSlotUsage != staticSlotUsage) {
+                    pdisk->StaticSlotUsage = staticSlotUsage;
+                    SysViewChangedPDisks.insert(pdiskId);
+                }
+            }
         } else {
             Y_FAIL("no storage configuration provided");
         }
@@ -398,12 +434,25 @@ void TBlobStorageController::Handle(TEvNodeWardenStorageConfig::TPtr ev) {
         if (!prevBridgeInfo) {
             changed = true;
         } else {
-            Y_ABORT_UNLESS(std::size(prevBridgeInfo->Piles) == std::size(BridgeInfo->Piles));
-            for (size_t k = 0; k < std::size(BridgeInfo->Piles); ++k) {
-                if (prevBridgeInfo->Piles[k].State != BridgeInfo->Piles[k].State) {
-                    changed = true;
-                    break;
+            changed = prevBridgeInfo->IsImplicit != BridgeInfo->IsImplicit ||
+                std::size(prevBridgeInfo->Piles) != std::size(BridgeInfo->Piles); // list of piles has changed
+            for (size_t k = 0; !changed && k < std::size(BridgeInfo->Piles); ++k) {
+                const auto& pile = BridgeInfo->Piles[k];
+                changed = prevBridgeInfo->Piles[k].State != pile.State ||
+                    prevBridgeInfo->Piles[k].IsFreeSlot != pile.IsFreeSlot;
+                const NKikimrBridge::TClusterStateDetails::TPileSyncState* previousSync = nullptr;
+                if (prevStorageConfig) {
+                    for (const auto& sync : prevStorageConfig->GetClusterStateDetails().GetPileSyncState()) {
+                        if (TBridgePileId::FromProto(&sync,
+                                &NKikimrBridge::TClusterStateDetails::TPileSyncState::GetBridgePileId) == pile.BridgePileId) {
+                            previousSync = &sync;
+                            break;
+                        }
+                    }
                 }
+                const auto* currentSync = FindPileSyncState(pile.BridgePileId);
+                changed |= bool(previousSync) != bool(currentSync) || (previousSync && currentSync &&
+                    previousSync->GetBecameUnsyncedGeneration() != currentSync->GetBecameUnsyncedGeneration());
             }
         }
         if (changed) {
@@ -413,6 +462,10 @@ void TBlobStorageController::Handle(TEvNodeWardenStorageConfig::TPtr ev) {
             for (const auto& [groupId, iter] : GroupToWaitingSelectGroupsItem) {
                 groupsToCheck.insert(groupId);
             }
+        }
+    } else if (prevBridgeInfo) {
+        for (const auto& [groupId, group] : GroupMap) {
+            SysViewChangedGroups.insert(groupId);
         }
     }
 
@@ -429,6 +482,11 @@ void TBlobStorageController::Handle(TEvNodeWardenStorageConfig::TPtr ev) {
         } else {
             ConsoleInteraction->Start(); // we manage the Console now
         }
+    }
+
+    if (Loaded) {
+        // goes before any other transaction this config makes BSC issue, so they follow the overrides adopted from it
+        UpdatePileOverrides();
     }
 
     if (!isFirstStorageConfig) {
@@ -454,6 +512,10 @@ void TBlobStorageController::Handle(TEvNodeWardenStorageConfig::TPtr ev) {
         RecheckUnsyncedBridgePiles = true;
         CheckUnsyncedBridgePiles();
     }
+
+    CheckBridgeConversion();
+    CheckBridgePileOperation();
+    CheckBridgeGroupModes(); // groups may wait for their piles to get synchronized
 }
 
 void TBlobStorageController::Handle(TEvents::TEvUndelivered::TPtr ev) {
@@ -829,6 +891,50 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerDistconfRequest
             break;
         }
 
+        case NKikimrBlobStorage::TEvControllerDistconfRequest::ValidateAddBridgePile: {
+            const auto pileId = TBridgePileId::FromProto(&record,
+                &NKikimrBlobStorage::TEvControllerDistconfRequest::GetBridgePileId);
+            NKikimrBlobStorage::TStorageConfig storageConfig;
+            if (!BridgeInfo || !BridgeInfo->FindPile(pileId)) {
+                rr.SetStatus(NKikimrBlobStorage::TEvControllerDistconfResponse::Error);
+                rr.SetErrorReason("unknown pile");
+                break;
+            } else if (!record.HasStorageConfig() || !record.GetStorageConfig().UnpackTo(&storageConfig)) {
+                rr.SetStatus(NKikimrBlobStorage::TEvControllerDistconfResponse::Error);
+                rr.SetErrorReason("missing proposed storage config");
+                break;
+            }
+            // the transaction replies when it is done
+            Execute(CreateTxValidateAddBridgePile(pileId, std::move(storageConfig), std::exchange(h, {})));
+            return;
+        }
+
+        case NKikimrBlobStorage::TEvControllerDistconfRequest::ValidateRemoveBridgePile: {
+            const auto pileId = TBridgePileId::FromProto(&record,
+                &NKikimrBlobStorage::TEvControllerDistconfRequest::GetBridgePileId);
+            if (!BridgeInfo || !BridgeInfo->FindPile(pileId)) {
+                rr.SetStatus(NKikimrBlobStorage::TEvControllerDistconfResponse::Error);
+                rr.SetErrorReason("unknown pile");
+                break;
+            }
+            // the transaction replies when it is done
+            Execute(CreateTxValidateRemoveBridgePile(pileId, std::exchange(h, {})));
+            return;
+        }
+
+        case NKikimrBlobStorage::TEvControllerDistconfRequest::ValidateBridgeRollback: {
+            const auto pileId = TBridgePileId::FromProto(&record,
+                &NKikimrBlobStorage::TEvControllerDistconfRequest::GetBridgePileId);
+            if (!BridgeInfo || !BridgeInfo->FindPile(pileId)) {
+                rr.SetStatus(NKikimrBlobStorage::TEvControllerDistconfResponse::Error);
+                rr.SetErrorReason("unknown pile");
+                break;
+            }
+            // the transaction replies when it is done
+            Execute(CreateTxValidateBridgeRollback(pileId, std::exchange(h, {})));
+            return;
+        }
+
         case NKikimrBlobStorage::TEvControllerDistconfRequest::ValidateConfig: {
             if (!mainYaml) {
                 rr.SetStatus(NKikimrBlobStorage::TEvControllerDistconfResponse::Error);
@@ -854,6 +960,12 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerDistconfRequest
                     rr.SetErrorReason(TStringBuilder() << "failed to parse YAML: " << ex.what());
                     break;
                 }
+            }
+
+            if (auto error = ValidateStoragePoolPileOverrides(storageConfig)) {
+                rr.SetStatus(NKikimrBlobStorage::TEvControllerDistconfResponse::Error);
+                rr.SetErrorReason(*error);
+                break;
             }
 
             const ui64 cookie = NextValidationCookie++;
@@ -1038,6 +1150,7 @@ STFUNC(TBlobStorageController::StateWork) {
     switch (type) {
         fFunc(TEvBlobStorage::EvControllerRegisterNode, EnqueueIncomingEvent);
         fFunc(TEvBlobStorage::EvControllerGetGroup, EnqueueIncomingEvent);
+        fFunc(TEvBlobStorage::EvControllerQueryBridgeStorage, EnqueueIncomingEvent);
         fFunc(TEvBlobStorage::EvControllerSelectGroups, EnqueueIncomingEvent);
         fFunc(TEvBlobStorage::EvControllerUpdateDiskStatus, EnqueueIncomingEvent);
         fFunc(TEvBlobStorage::EvControllerUpdateGroupStat, EnqueueIncomingEvent);
@@ -1084,6 +1197,11 @@ STFUNC(TBlobStorageController::StateWork) {
         cFunc(TEvPrivate::EvUpdateShredState, ShredState.HandleUpdateShredState);
         hFunc(NStorage::TEvNodeConfigInvokeOnRootResult, Handle);
         cFunc(TEvPrivate::EvCheckSyncerDisconnectedNodes, CheckSyncerDisconnectedNodes);
+        cFunc(TEvPrivate::EvRetryBridgeConversion, HandleRetryBridgeConversion);
+        cFunc(TEvPrivate::EvRetryBridgePileOperation, HandleRetryBridgePileOperation);
+        cFunc(TEvPrivate::EvRetryBridgeGroupModes, HandleRetryBridgeGroupModes);
+        cFunc(TEvPrivate::EvCheckBridgeGroupModes, HandleCheckBridgeGroupModes);
+        cFunc(TEvPrivate::EvRetrySyncers, HandleRetrySyncers);
         hFunc(TEvBlobStorage::TEvControllerUpdateSyncerState, Handle);
         hFunc(TEvBlobStorage::TEvControllerAllocateDDiskBlockGroup, Handle);
         hFunc(TEvBlobStorage::TEvControllerDDiskInfoListTablets, Handle);
@@ -1218,6 +1336,7 @@ ui32 TBlobStorageController::GetEventPriority(IEventHandle *ev) {
         case TEvBlobStorage::EvControllerUpdateGroupStat:              return 10;
         case TEvControllerCommitGroupLatencies::EventType:             return 10;
         case TEvBlobStorage::EvRequestControllerInfo:                  return 10;
+        case TEvBlobStorage::EvControllerQueryBridgeStorage:           return 10;
         case TEvPrivate::EvUpdateSelfHealCounters:                     return 10;
 
         case TEvBlobStorage::EvControllerUpdateDiskStatus: {
@@ -1301,6 +1420,7 @@ ui32 TBlobStorageController::GetEventPriority(IEventHandle *ev) {
                     case NKikimrBlobStorage::TConfigRequest::TCommand::kPopulatePDisk:
                     case NKikimrBlobStorage::TConfigRequest::TCommand::kDeleteSpecificGroups:
                     case NKikimrBlobStorage::TConfigRequest::TCommand::kUpdateStoragePoolSettings:
+                    case NKikimrBlobStorage::TConfigRequest::TCommand::kChangeStoragePoolBridgeMode:
                         return 2; // read-write commands go with higher priority as they are needed to keep cluster intact
 
                     case NKikimrBlobStorage::TConfigRequest::TCommand::kReadHostConfig:
@@ -1323,7 +1443,7 @@ ui32 TBlobStorageController::GetEventPriority(IEventHandle *ev) {
 }
 
 void TBlobStorageController::TStaticGroupInfo::UpdateStatus(TMonotonic mono, TBlobStorageController *controller) {
-    if (!Info || Info->IsBridged()) {
+    if (!Info || (Info->IsBridged() && !Info->IsInlinePile())) {
         return;
     }
 
@@ -1355,18 +1475,27 @@ void TBlobStorageController::TStaticGroupInfo::UpdateStatus(TMonotonic mono, TBl
     };
 }
 
-TGroupGeometryInfo TBlobStorageController::GetStaticGroupGeometry(TBlobStorageGroupType type) const {
-    return TGroupGeometryInfo(type, StorageConfig->GetSelfManagementConfig().GetGeometry());
+TGroupGeometryInfo TBlobStorageController::GetStaticGroupGeometry(TBlobStorageGroupType type, TBridgePileId pileId) const {
+    auto selfManagementConfig = StorageConfig->GetSelfManagementConfig();
+    if (BridgeInfo) {
+        if (const TBridgeInfo::TPile* pile = BridgeInfo->FindPile(pileId)) {
+            if (const auto* rule = FindStoragePoolPileOverride(StorageConfig->GetBlobStorageConfig(),
+                    pile->Name, std::nullopt)) {
+                ApplyStoragePoolPileOverride(selfManagementConfig, *rule);
+            }
+        }
+    }
+    return TGroupGeometryInfo(type, selfManagementConfig.GetGeometry());
 }
 
 void TBlobStorageController::TStaticGroupInfo::UpdateLayoutCorrect(TBlobStorageController* controller) {
-    if (!Info || Info->IsBridged() || !controller->SelfManagementEnabled) {
+    if (!Info || (Info->IsBridged() && !Info->IsInlinePile()) || !controller->SelfManagementEnabled) {
         LayoutCorrect = true;
         return;
     }
 
     NLayoutChecker::TDomainMapper mapper;
-    const TGroupGeometryInfo geom = controller->GetStaticGroupGeometry(Info->Type);
+    const TGroupGeometryInfo geom = controller->GetStaticGroupGeometry(Info->Type, Info->GetBridgePileId());
     TGroupMapper::TGroupDefinition group;
     geom.ResizeGroup(group);
     std::unordered_map<TPDiskId, NLayoutChecker::TPDiskLayoutPosition> pdisks;
@@ -1401,16 +1530,21 @@ namespace {
     TBlobStorageController::TGroupInfo::TGroupStatus GetGroupStatus(const T& entity, TFinder&& finder,
             const TBridgeInfo *bridgeInfo) {
         const NKikimrBlobStorage::TGroupInfo *groupInfo = nullptr;
+        TGroupId selfGroupId;
         if constexpr (std::is_same_v<T, TBlobStorageController::TGroupInfo>) {
             groupInfo = entity.BridgeGroupInfo
                 ? &entity.BridgeGroupInfo.value()
                 : nullptr;
+            selfGroupId = entity.ID;
         } else {
             Y_DEBUG_ABORT_UNLESS(entity.Info);
             Y_DEBUG_ABORT_UNLESS(entity.Info->Group);
             groupInfo = entity.Info && entity.Info->Group && entity.Info->Group->HasBridgeGroupState()
                 ? &entity.Info->Group.value()
                 : nullptr;
+            if (groupInfo) {
+                selfGroupId = entity.Info->GroupID;
+            }
         }
 
         if (groupInfo) {
@@ -1418,24 +1552,24 @@ namespace {
             Y_ABORT_UNLESS(groupInfo->HasBridgeGroupState());
 
             std::optional<TBlobStorageController::TGroupInfo::TGroupStatus> res;
-            const auto& bridgeGroupState = groupInfo->GetBridgeGroupState();
-            const auto& piles = bridgeGroupState.GetPile();
-
-            for (int pileIndex = 0; pileIndex < piles.size(); ++pileIndex) {
-                const TBridgePileId bridgePileId = TBridgePileId::FromPileIndex(pileIndex);
-                if (NBridge::PileStateTraits(bridgeInfo->GetPile(bridgePileId)->State).RequiresDataQuorum) {
-                    const auto& pile = piles[pileIndex];
+            NBridge::ForEachGroupPile(groupInfo->GetBridgeGroupState(), [&](TBridgePileId bridgePileId,
+                    const NKikimrBridge::TGroupState::TPile& pile) {
+                if (const auto *bridgePile = bridgeInfo->FindPile(bridgePileId);
+                        bridgePile && NBridge::PileStateTraits(bridgePile->State).RequiresDataQuorum) {
                     const auto groupId = TGroupId::FromProto(&pile, &NKikimrBridge::TGroupState::TPile::GetGroupId);
-                    if (const auto *group = finder(groupId)) {
-                        const auto& s = group->GetStatus(finder, bridgeInfo);
-                        if (res) {
-                            res->MakeWorst(s.OperatingStatus, s.ExpectedStatus);
-                        } else {
-                            res.emplace(s);
-                        }
+                    std::optional<TBlobStorageController::TGroupInfo::TGroupStatus> s;
+                    if (groupId == selfGroupId) { // inline pile, the status is derived from own VDisks
+                        s.emplace(entity.Status);
+                    } else if (const auto *group = finder(groupId)) {
+                        s.emplace(group->GetStatus(finder, bridgeInfo));
+                    }
+                    if (s && res) {
+                        res->MakeWorst(s->OperatingStatus, s->ExpectedStatus);
+                    } else if (s) {
+                        res = s;
                     }
                 }
-            }
+            });
 
             return res.value_or(TBlobStorageController::TGroupInfo::TGroupStatus());
         } else {
@@ -1458,7 +1592,11 @@ TBlobStorageController::TGroupInfo::TGroupStatus TBlobStorageController::TStatic
 bool TBlobStorageController::TStaticGroupInfo::IsLayoutCorrect(const TStaticGroupFinder& finder) const {
     if (Info && Info->IsBridged()) {
         for (TGroupId groupId : Info->GetBridgeGroupIds()) {
-            if (TStaticGroupInfo *g = finder(groupId)) {
+            if (groupId == Info->GroupID) { // inline pile
+                if (!LayoutCorrect) {
+                    return false;
+                }
+            } else if (TStaticGroupInfo *g = finder(groupId)) {
                 if (!g->IsLayoutCorrect(finder)) {
                     return false;
                 }
@@ -1482,6 +1620,7 @@ void TBlobStorageController::InvokeOnRoot(NKikimrBlobStorage::TEvNodeConfigInvok
     const auto [it, inserted] = InvokeOnRootCommands.emplace(cookie, TInvokeOnRootCommand{
         .Request = std::move(request),
         .Callback = std::move(callback),
+        .StartedAt = TActivationContext::Monotonic(),
     });
     auto ev = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
     ev->Record.CopyFrom(it->second.Request);
@@ -1505,11 +1644,26 @@ void TBlobStorageController::Handle(NStorage::TEvNodeConfigInvokeOnRootResult::T
         {"success", success},
         {"retriable", retriable});
     if (retriable) {
+        // retrying is right, as the root is expected to come back, but its staying away has to be noticed
+        if (!cmd.Alarmed && cmd.StartedAt + InvokeOnRootAlarmTimeout <= TActivationContext::Monotonic()) {
+            cmd.Alarmed = true;
+            YDB_LOG_CRIT("distconf root keeps failing the command",
+                {"marker", "BSC53"},
+                {"cookie", ev->Cookie},
+                {"request", cmd.Request},
+                {"response", record});
+        }
         auto ev = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
         ev->Record.CopyFrom(cmd.Request);
         TActivationContext::Schedule(cmd.Timer.Next(), new IEventHandle(
             MakeBlobStorageNodeWardenID(SelfId().NodeId()), SelfId(), ev.release(), 0, it->first));
     } else {
+        if (cmd.Alarmed) {
+            YDB_LOG_NOTICE("distconf root has answered the command at last",
+                {"marker", "BSC54"},
+                {"cookie", ev->Cookie},
+                {"success", success});
+        }
         cmd.Callback(record);
         InvokeOnRootCommands.erase(it);
     }

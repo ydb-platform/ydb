@@ -377,32 +377,40 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
         }
     }
 
-    bool CheckSecretAccess(const NSchemeCache::TSchemeCacheNavigate& request) {
-        // The gRPC request check enforces the cluster's token requirement.
-        if (!this->UserToken) {
+    bool CheckSecretAccess(const NSchemeCache::TSchemeCacheNavigate::TEntry& entry, const TString& path) {
+        if (!ExportItems.contains(path) || !IsItemSupportedInExport(entry)) {
             return true;
         }
 
-        for (const auto& entry : request.ResultSet) {
-            if (entry.Kind != NSchemeCache::TSchemeCacheNavigate::KindSecret
-                || !ExportItems.contains(CanonizePath(entry.Path)) || !IsItemSupportedInExport(entry)
-            ) {
-                continue;
-            }
-            if (!entry.SecurityObject
-                || (!UserHasDbManagementAccess && !this->UserToken->IsExist(entry.SecurityObject->GetOwnerSID()))
-            ) {
-                this->Reply(StatusIds::UNAUTHORIZED, TIssuesIds::ACCESS_DENIED,
-                    TStringBuilder() << "Exporting secret " << CanonizePath(entry.Path)
-                        << " requires ownership or both ydb.database.create and ydb.database.drop on the database root");
-                return false;
-            }
+        if (!entry.SecurityObject
+            || (!UserHasDbManagementAccess && !this->UserToken->IsExist(entry.SecurityObject->GetOwnerSID()))
+        ) {
+            this->Reply(StatusIds::UNAUTHORIZED, TIssuesIds::ACCESS_DENIED,
+                TStringBuilder() << "Exporting secret " << path
+                    << " requires ownership or both ydb.database.create and ydb.database.drop on the database root");
+            return false;
         }
 
         return true;
     }
 
-    bool CheckNonSecretAccess(const NSchemeCache::TSchemeCacheNavigate& request) {
+    bool CheckNonSecretAccess(const NSchemeCache::TSchemeCacheNavigate::TEntry& entry, const TString& path, size_t index) {
+        ui32 access = NACLib::SelectRow;
+        if (Stage == EStage::ResolvePaths) {
+            if (index == 0) { // database
+                access = NACLib::GenericRead | NACLib::GenericWrite;
+            } else if (index == 1) { // common source path, used only as a prefix
+                return true;
+            } else if (!IsLikeDirectory(entry.Kind) && !ExportItems.contains(path)) {
+                // Objects omitted during resolution are not exported. Directories still need access checks.
+                return true;
+            }
+        }
+
+        return this->CheckAccess(path, entry.SecurityObject, access);
+    }
+
+    bool CheckExportAccess(const NSchemeCache::TSchemeCacheNavigate& request) {
         // The gRPC request check enforces the cluster's token requirement.
         if (!this->UserToken) {
             return true;
@@ -410,21 +418,11 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
 
         for (size_t i = 0; i < request.ResultSet.size(); ++i) {
             const auto& entry = request.ResultSet[i];
-            if (entry.Kind == NSchemeCache::TSchemeCacheNavigate::KindSecret) {
-                continue;
-            }
-            ui32 access = NACLib::SelectRow;
-            if (Stage == EStage::ResolvePaths) {
-                if (i == 0) { // database
-                    access = NACLib::GenericRead | NACLib::GenericWrite;
-                } else if (i == 1) { // common source path => don't check, it is only a prefix
-                    access = 0;
-                } else if (!IsLikeDirectory(entry.Kind) && !ExportItems.contains(CanonizePath(entry.Path))) {
-                    // Objects omitted during resolution are not exported. Directories still need access checks.
-                    access = 0;
-                }
-            }
-            if (access && !this->CheckAccess(CanonizePath(entry.Path), entry.SecurityObject, access)) {
+            const TString path = CanonizePath(entry.Path);
+            const bool allowed = entry.Kind == NSchemeCache::TSchemeCacheNavigate::KindSecret
+                ? CheckSecretAccess(entry, path)
+                : CheckNonSecretAccess(entry, path, i);
+            if (!allowed) {
                 return false;
             }
         }
@@ -569,17 +567,13 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
             }
         }
 
-        if (!CheckSecretAccess(*request) || !CheckNonSecretAccess(*request)) {
+        if (!CheckExportAccess(*request)) {
             return;
         }
 
         for (const auto& entry : request->ResultSet) {
             TString path = CanonizePath(entry.Path);
             const auto it = ExportItems.find(path);
-            if (entry.Kind == NSchemeCache::TSchemeCacheNavigate::KindSecret && it == ExportItems.end()) {
-                // Secrets may be excluded from export; this is expected.
-                continue;
-            }
             if (it != ExportItems.end()) {
                 if (!IsItemSupportedInExport(entry)) {
                     ExportItems.erase(it);

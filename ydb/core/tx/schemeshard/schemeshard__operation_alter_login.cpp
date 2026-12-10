@@ -44,6 +44,11 @@ public:
                 case NKikimrSchemeOp::TAlterLogin::kCreateUser: {
                     const auto& createUser = alterLogin.GetCreateUser();
 
+                    if (auto error = CheckSidCollision(context, createUser.GetUser()); error) {
+                        result->SetStatus(NKikimrScheme::StatusPreconditionFailed, error);
+                        break;
+                    }
+
                     NLogin::TLoginProvider::TCreateUserRequest request;
                     request.User = createUser.GetUser();
                     request.HashedPassword = createUser.GetHashedPassword();
@@ -129,6 +134,10 @@ public:
                 case NKikimrSchemeOp::TAlterLogin::kCreateGroup: {
                     const auto& createGroup = alterLogin.GetCreateGroup();
                     const TString& group = createGroup.GetGroup();
+                    if (auto error = CheckSidCollision(context, group); error) {
+                        result->SetStatus(NKikimrScheme::StatusPreconditionFailed, error);
+                        break;
+                    }
                     auto response = context.SS->LoginProvider.CreateGroup({.Group = group});
                     if (response.Error) {
                         result->SetStatus(NKikimrScheme::StatusPreconditionFailed, response.Error);
@@ -178,6 +187,10 @@ public:
                     const auto& renameGroup = alterLogin.GetRenameGroup();
                     const TString& group = renameGroup.GetGroup();
                     const TString& newName = renameGroup.GetNewName();
+                    if (auto error = CheckSidCollision(context, newName); error) {
+                        result->SetStatus(NKikimrScheme::StatusPreconditionFailed, error);
+                        break;
+                    }
                     auto response = context.SS->LoginProvider.RenameGroup({
                         .Group = group,
                         .NewName = newName
@@ -297,6 +310,48 @@ public:
         }
 
         return {}; // success
+    }
+
+    TString CheckSidCollision(TOperationContext& context, const TString& sid) {
+        if (!AppData()->FeatureFlags.GetEnableStrictSidCollisionCheck()) {
+            return {};
+        }
+
+        // Let LoginProvider report collisions with existing users and groups.
+        if (context.SS->LoginProvider.Sids.contains(sid)) {
+            return {};
+        }
+
+        const auto& securityConfig = context.SS->GetDomainsConfig().GetSecurityConfig();
+        for (const auto* allowedSids : {
+            &securityConfig.GetAdministrationAllowedSIDs(),
+            &securityConfig.GetMonitoringAllowedSIDs(),
+            &securityConfig.GetViewerAllowedSIDs(),
+            &securityConfig.GetRegisterDynamicNodeAllowedSIDs(),
+            &securityConfig.GetBootstrapAllowedSIDs(),
+            &securityConfig.GetDatabaseAllowedSIDs()})
+        {
+            for (const auto& allowedSid : *allowedSids) {
+                if (allowedSid == sid) {
+                    return "Name is not available";
+                }
+            }
+        }
+
+        // References in external SchemeShards are outside this check's scope.
+        const auto subTree = context.SS->ListSubTree(context.SS->RootPathId(), context.Ctx);
+        for (const auto pathId : subTree) {
+            const auto& path = context.SS->PathsById.at(pathId);
+            if (path->Owner == sid) {
+                return "Name is not available";
+            }
+            NACLib::TACL acl(path->ACL);
+            if (acl.HasAccess(sid)) {
+                return "Name is not available";
+            }
+        }
+
+        return {};
     }
 
     NLogin::TLoginProvider::TBasicResponse CanRemoveSid(TOperationContext& context, const TString sid, const TString& sidType) {

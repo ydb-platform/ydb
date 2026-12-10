@@ -84,9 +84,179 @@ void TestIsAdmin(const TVector<TString>& admins, const TString& testUser, bool i
     UNIT_ASSERT_VALUES_EQUAL(resultLogin.GetIsAdmin(), isAdmin);
 }
 
+void TestAlterLogin(TTestActorRuntime& runtime, ui64 txId, const NKikimrSchemeOp::TAlterLogin& alterLogin, const TString& expectedError) {
+    auto request = std::make_unique<TEvSchemeShard::TEvModifySchemeTransaction>(txId, TTestTxConfig::SchemeShard);
+    request->Record.SetUserToken(NACLib::TUserToken("admin@builtin", {}).SerializeAsString());
+    auto* transaction = request->Record.AddTransaction();
+    transaction->SetWorkingDir("/MyRoot");
+    transaction->SetOperationType(NKikimrSchemeOp::ESchemeOpAlterLogin);
+    *transaction->MutableAlterLogin() = alterLogin;
+
+    AsyncSend(runtime, TTestTxConfig::SchemeShard, request.release());
+    const auto response = runtime.GrabEdgeEvent<TEvSchemeShard::TEvModifySchemeTransactionResult>();
+    UNIT_ASSERT(response);
+    UNIT_ASSERT_VALUES_EQUAL(response->Record.GetTxId(), txId);
+    UNIT_ASSERT_VALUES_EQUAL(response->Record.GetStatus(), expectedError
+        ? NKikimrScheme::StatusPreconditionFailed : NKikimrScheme::StatusSuccess);
+    UNIT_ASSERT_VALUES_EQUAL(response->Record.GetReason(), expectedError);
+}
+
+void CheckSidExists(TTestActorRuntime& runtime, const TString& sid, bool expected) {
+    NLogin::TLoginProvider provider;
+    const auto describe = DescribePath(runtime, "/MyRoot");
+    provider.UpdateSecurityState(describe.GetPathDescription().GetDomainDescription().GetSecurityState());
+    UNIT_ASSERT_VALUES_EQUAL(provider.Sids.contains(sid), expected);
+}
+
+void CheckSidAssignments(TTestActorRuntime& runtime, ui64& txId, const TString& sid, const TString& expectedError) {
+    const auto hashes = MakeTestPasswordHashes("password1");
+
+    // The collision check must apply to cluster administrators as well.
+    runtime.GetAppData().AdministrationAllowedSIDs = {"admin@builtin"};
+
+    {
+        NKikimrSchemeOp::TAlterLogin alterLogin;
+        alterLogin.MutableCreateUser()->SetUser(sid);
+        alterLogin.MutableCreateUser()->SetHashedPassword(hashes.HashedPassword);
+        TestAlterLogin(runtime, ++txId, alterLogin, expectedError);
+        CheckSidExists(runtime, sid, expectedError.empty());
+        if (!expectedError) {
+            CreateAlterLoginRemoveUser(runtime, ++txId, "/MyRoot", sid);
+        }
+    }
+
+    {
+        NKikimrSchemeOp::TAlterLogin alterLogin;
+        alterLogin.MutableCreateGroup()->SetGroup(sid);
+        TestAlterLogin(runtime, ++txId, alterLogin, expectedError);
+        CheckSidExists(runtime, sid, expectedError.empty());
+        if (!expectedError) {
+            CreateAlterLoginRemoveGroup(runtime, ++txId, "/MyRoot", sid);
+        }
+    }
+
+    {
+        const TString source = "source" + sid;
+        const TString member = "member" + sid;
+        CreateAlterLoginCreateGroup(runtime, ++txId, "/MyRoot", source);
+        if (expectedError) {
+            CreateAlterLoginCreateUser(runtime, ++txId, "/MyRoot", member, hashes.HashedPassword);
+            AlterLoginAddGroupMembership(runtime, ++txId, "/MyRoot", member, source);
+        }
+
+        NKikimrSchemeOp::TAlterLogin alterLogin;
+        alterLogin.MutableRenameGroup()->SetGroup(source);
+        alterLogin.MutableRenameGroup()->SetNewName(sid);
+        TestAlterLogin(runtime, ++txId, alterLogin, expectedError);
+        CheckSidExists(runtime, sid, expectedError.empty());
+
+        const auto describe = DescribePath(runtime, "/MyRoot");
+        if (expectedError) {
+            TestDescribeResult(describe, {NLs::HasGroup(source, {member})});
+            CreateAlterLoginRemoveGroup(runtime, ++txId, "/MyRoot", source);
+            CreateAlterLoginRemoveUser(runtime, ++txId, "/MyRoot", member);
+        } else {
+            TestDescribeResult(describe, {NLs::HasGroup(sid, {}), NLs::HasNoGroup(source)});
+            CreateAlterLoginRemoveGroup(runtime, ++txId, "/MyRoot", sid);
+        }
+    }
+}
+
 }  // namespace NSchemeShardUT_Private
 
 Y_UNIT_TEST_SUITE(TSchemeShardLoginTest) {
+
+    Y_UNIT_TEST_FLAG(SidCollision_AllowedSids, CollisionCheck) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        UNIT_ASSERT(!runtime.GetAppData().FeatureFlags.GetEnableStrictSidCollisionCheck());
+        runtime.GetAppData().FeatureFlags.SetEnableStrictSidCollisionCheck(CollisionCheck);
+        ui64 txId = 100;
+
+        auto* securityConfig = runtime.GetAppData().DomainsConfig.MutableSecurityConfig();
+        securityConfig->AddAdministrationAllowedSIDs("reservedadmin");
+        securityConfig->AddMonitoringAllowedSIDs("reservedmonitor");
+        securityConfig->AddViewerAllowedSIDs("reservedviewer");
+        securityConfig->AddRegisterDynamicNodeAllowedSIDs("reservednode");
+        securityConfig->AddBootstrapAllowedSIDs("reservedbootstrap");
+        securityConfig->AddDatabaseAllowedSIDs("reserveddatabase");
+
+        for (const TString sid : {"reservedadmin", "reservedmonitor", "reservedviewer",
+            "reservednode", "reservedbootstrap", "reserveddatabase"})
+        {
+            TString error;
+            if (CollisionCheck) {
+                error = "Name is not available";
+            }
+            CheckSidAssignments(runtime, txId, sid, error);
+        }
+    }
+
+    Y_UNIT_TEST_FLAG(SidCollision_Owner, CollisionCheck) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableStrictSidCollisionCheck(CollisionCheck);
+        ui64 txId = 100;
+
+        AsyncMkDir(runtime, ++txId, "/MyRoot", "Dir/Subdir");
+        TestModificationResult(runtime, txId, NKikimrScheme::StatusAccepted);
+        AsyncModifyACL(runtime, ++txId, "/MyRoot/Dir", "Subdir", "", "reservedowner");
+        TestModificationResult(runtime, txId, NKikimrScheme::StatusSuccess);
+
+        CheckSidAssignments(runtime, txId, "reservedowner", CollisionCheck
+            ? "Name is not available" : "");
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Dir/Subdir"), {NLs::HasOwner("reservedowner")});
+
+        // Once the reference is removed, the name can be used again.
+        AsyncModifyACL(runtime, ++txId, "/MyRoot/Dir", "Subdir", "", "root@builtin");
+        TestModificationResult(runtime, txId, NKikimrScheme::StatusSuccess);
+        CheckSidAssignments(runtime, txId, "reservedowner", "");
+    }
+
+    Y_UNIT_TEST_FLAG(SidCollision_Acl, CollisionCheck) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableStrictSidCollisionCheck(CollisionCheck);
+        ui64 txId = 100;
+
+        AsyncMkDir(runtime, ++txId, "/MyRoot", "Dir/Subdir");
+        TestModificationResult(runtime, txId, NKikimrScheme::StatusAccepted);
+
+        NACLib::TDiffACL acl;
+        acl.AddAccess(NACLib::EAccessType::Allow, NACLib::GenericUse, "reservedacl");
+        acl.AddAccess(NACLib::EAccessType::Deny, NACLib::GenericUse, "reserveddeny");
+        AsyncModifyACL(runtime, ++txId, "/MyRoot/Dir", "Subdir", acl.SerializeAsString(), "");
+        TestModificationResult(runtime, txId, NKikimrScheme::StatusSuccess);
+
+        CheckSidAssignments(runtime, txId, "reservedacl", CollisionCheck
+            ? "Name is not available" : "");
+        CheckSidAssignments(runtime, txId, "reserveddeny", CollisionCheck
+            ? "Name is not available" : "");
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Dir/Subdir"), {NLs::HasRight("+U:reservedacl")});
+
+        NACLib::TDiffACL removeAcl;
+        removeAcl.RemoveAccess(NACLib::EAccessType::Allow, NACLib::GenericUse, "reservedacl");
+        AsyncModifyACL(runtime, ++txId, "/MyRoot/Dir", "Subdir", removeAcl.SerializeAsString(), "");
+        TestModificationResult(runtime, txId, NKikimrScheme::StatusSuccess);
+        CheckSidAssignments(runtime, txId, "reservedacl", "");
+    }
+
+    Y_UNIT_TEST(SidCollision_ExistingIdentity) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableStrictSidCollisionCheck(true);
+        ui64 txId = 100;
+
+        CreateAlterLoginCreateGroup(runtime, ++txId, "/MyRoot", "existing");
+        runtime.GetAppData().DomainsConfig.MutableSecurityConfig()->AddAdministrationAllowedSIDs("existing");
+
+        // Existing identities keep the errors reported by LoginProvider.
+        CreateAlterLoginCreateGroup(runtime, ++txId, "/MyRoot", "existing",
+            {{NKikimrScheme::StatusPreconditionFailed, "Group already exists"}});
+        CreateAlterLoginCreateUser(runtime, ++txId, "/MyRoot", "existing", MakeTestPasswordHashes("password1").HashedPassword,
+            {{NKikimrScheme::StatusPreconditionFailed, "Account already exists"}});
+        TestDescribeResult(DescribePath(runtime, "/MyRoot"), {NLs::HasGroup("existing", {})});
+    }
 
     Y_UNIT_TEST(UserLogin1) {
         TTestBasicRuntime runtime;

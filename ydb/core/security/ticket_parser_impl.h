@@ -2,6 +2,7 @@
 #include "ticket_parser_settings.h"
 
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/base/auth.h>
 #include <ydb/core/base/counters.h>
 #include <ydb/core/base/domain.h>
 #include <ydb/core/base/ticket_parser.h>
@@ -27,6 +28,7 @@
 
 #include <library/cpp/digest/md5/md5.h>
 #include <library/cpp/html/pcdata/pcdata.h>
+#include <library/cpp/monlib/service/pages/mon_page.h>
 
 #include <util/generic/queue.h>
 #include <util/generic/strbuf.h>
@@ -1760,8 +1762,28 @@ private:
         Schedule(RefreshPeriod, new NActors::TEvents::TEvWakeup());
     }
 
+    bool CanClearTicketCache(const TString& userToken) const {
+        return IsAdministrator(AppData(), userToken);
+    }
+
     void Handle(NMon::TEvHttpInfo::TPtr& ev) {
-        const auto& params = ev->Get()->Request.GetParams();
+        const auto& request = ev->Get()->Request;
+        const bool canClearTicketCache = CanClearTicketCache(ev->Get()->UserToken);
+        if (request.GetMethod() == HTTP_METHOD_POST && request.GetPostParams().Get("action") == "clear_cache") {
+            if (!canClearTicketCache) {
+                Send(ev->Sender, new NMon::TEvHttpInfoRes(NMonitoring::HTTPFORBIDDEN, 0, NMon::TEvHttpInfoRes::Custom));
+                return;
+            }
+
+            YDB_LOG_INFO_COMP(NKikimrServices::TICKET_PARSER, "Ticket cache clear requested",
+                {"remoteAddress", request.GetRemoteAddr()});
+            // TODO: Clear the ticket cache on this node.
+            Send(ev->Sender, new NMon::TEvHttpInfoRes("HTTP/1.1 303 See Other\r\nLocation: ticket_parser\r\n\r\n",
+                0, NMon::TEvHttpInfoRes::Custom));
+            return;
+        }
+
+        const auto& params = request.GetParams();
         TStringBuilder html;
         if (params.Has("token")) {
             TString token = params.Get("token");
@@ -1830,6 +1852,12 @@ private:
             }
             GetDerived()->WriteAuthorizeMethods(html);
             html << "</table>";
+            if (canClearTicketCache) {
+                html << R"html(<form method="post" onsubmit="this.elements.csrf_token.value = document.cookie.match(/(?:^|;\s*)csrf_token=([^;]*)/)?.[1] || ''">
+                    <input type="hidden" name="csrf_token">
+                    <button type="submit" name="action" value="clear_cache" class="btn btn-warning">Clear ticket cache on this node</button>
+                </form>)html";
+            }
             html << "</div>";
 
             html << "<div>";

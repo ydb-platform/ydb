@@ -226,6 +226,47 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         UNIT_ASSERT_STRING_CONTAINS(valuesHtml, requestId);
     }
 
+    Y_UNIT_TEST(MonitoringClearTicketCache) {
+        struct TRequest : NMonitoring::TMonService2HttpRequest {
+            TRequest()
+                : TMonService2HttpRequest(nullptr, nullptr, nullptr, nullptr, "/actors/ticket_parser", nullptr)
+            {}
+
+            HTTP_METHOD Method = HTTP_METHOD_GET;
+            TCgiParameters Query;
+            TCgiParameters Form;
+
+            HTTP_METHOD GetMethod() const override { return Method; }
+            const TCgiParameters& GetParams() const override { return Query; }
+            const TCgiParameters& GetPostParams() const override { return Form; }
+            TString GetRemoteAddr() const override { return "localhost"; }
+        } request;
+
+        TPortManager ports;
+        Tests::TServerSettings settings(ports.GetPort());
+        settings.AppConfig->MutableDomainsConfig()->MutableSecurityConfig()->AddAdministrationAllowedSIDs("admins");
+        settings.CreateTicketParser = NKikimr::CreateTicketParser;
+        Tests::TServer server(settings);
+        auto* runtime = server.GetRuntime();
+        const auto sender = runtime->AllocateEdgeActor();
+        const auto sendRequest = [&](const NACLib::TUserToken& user) {
+            runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new NMon::TEvHttpInfo(request, user.SerializeAsString())), 0);
+            return runtime->GrabEdgeEvent<NMon::TEvHttpInfoRes>(sender)->Get()->Answer;
+        };
+
+        const NACLib::TUserToken admin("alice", {"admins"});
+        const NACLib::TUserToken viewer("bob", {});
+        request.Query.InsertUnescaped("action", "clear_cache");
+        UNIT_ASSERT_STRING_CONTAINS(sendRequest(admin), "method=\"post\"");
+        UNIT_ASSERT(!sendRequest(viewer).Contains("clear_cache"));
+
+        request.Method = HTTP_METHOD_POST;
+        UNIT_ASSERT_STRING_CONTAINS(sendRequest(viewer), "User Tokens"); // The action must come from the form.
+        request.Form.InsertUnescaped("action", "clear_cache");
+        UNIT_ASSERT_STRING_CONTAINS(sendRequest(viewer), "403 Forbidden");
+        UNIT_ASSERT_STRING_CONTAINS(sendRequest(admin), "303 See Other");
+    }
+
     Y_UNIT_TEST(LoginGood) {
         using namespace Tests;
         TPortManager tp;

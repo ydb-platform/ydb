@@ -1008,6 +1008,9 @@ TTableSchemaPtr TTableSchema::ToQuery() const
 TTableSchemaPtr TTableSchema::WithSystemColumns(const TSystemColumnOptions& options) const
 {
     std::vector<TColumnSchema> columns;
+    columns.reserve(Columns().size() + options.EnableTableIndex + options.EnableRowIndex + options.EnableRangeIndex);
+    columns = Columns();
+
     auto safeAdd = [&] (const std::string& name, const ESimpleLogicalValueType type) {
         const auto existing = FindColumn(name);
         if (!existing) {
@@ -1027,11 +1030,6 @@ TTableSchemaPtr TTableSchema::WithSystemColumns(const TSystemColumnOptions& opti
 
     if (options.EnableRangeIndex) {
         safeAdd(RangeIndexColumnName, ESimpleLogicalValueType::Int64);
-    }
-
-    if (ColumnInfo_) {
-        const auto& info = *ColumnInfo_;
-        columns.insert(columns.end(), info.Columns.begin(), info.Columns.end());
     }
 
     return New<TTableSchema>(

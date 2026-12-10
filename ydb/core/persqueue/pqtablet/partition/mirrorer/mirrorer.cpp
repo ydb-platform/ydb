@@ -573,26 +573,18 @@ void TMirrorer::TryToSendReplicationData(const TActorContext& ctx) {
         }
     }
 
-<<<<<<< HEAD
-    YDB_LOG_DEBUG("Sending replication data to consumers",
-        {"logPrefix", NPQ_LOG_PREFIX},
-        {"offsetsByConsumersToSend", FormatOffsetsByConsumers(offsetsByConsumersToSend)},
-        {"ReplicatedOffsetsByConsumers", FormatOffsetsByConsumers(ReplicatedOffsetsByConsumers)},
-        {"OffsetsByConsumers", FormatOffsetsByConsumers(OffsetsByConsumers)},
-        {"MirroredOffsetToSend", MirroredOffsetToSend ? ToString(*MirroredOffsetToSend) : "none"});
-=======
     if (sendConfig) {
         event->TabletConfig = *NewTabletConfig;
         LastSentConfigVersion = NewTabletConfig->GetVersion();
     }
->>>>>>> 9457ed74e27 (LOGBROKER-10854 Support alter topics in async replication (#61314))
 
     if (MirroredOffsetToSend) {
         event->MirroredOffset = *MirroredOffsetToSend;
         MirroredOffsetToSend = Nothing();
     }
 
-    LOG_D("Sending replication data to consumers",
+    YDB_LOG_DEBUG("Sending replication data to consumers",
+        {"logPrefix", NPQ_LOG_PREFIX},
         {"offsetsByConsumersToSend", FormatOffsetsByConsumers(offsetsByConsumersToSend)},
         {"ReplicatedOffsetsByConsumers", FormatOffsetsByConsumers(ReplicatedOffsetsByConsumers)},
         {"OffsetsByConsumers", FormatOffsetsByConsumers(OffsetsByConsumers)},

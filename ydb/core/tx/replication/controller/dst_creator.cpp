@@ -8,17 +8,9 @@
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/cms/console/configs_dispatcher.h>
-<<<<<<< HEAD
-<<<<<<< HEAD
-#include <ydb/core/persqueue/public/schema/schema_propose.h>
-=======
 #include <ydb/core/persqueue/public/constants.h>
 #include <ydb/core/persqueue/public/schema/schema.h>
->>>>>>> 2d3a22a7de8 (min/max active partitions)
 #include <ydb/core/persqueue/public/utils.h>
-=======
-#include <ydb/core/persqueue/public/schema/schema.h>
->>>>>>> 29d9e04dd11 (LOGBROKER-10877 Fix replication for federated topics (#61503))
 #include <ydb/core/protos/console_config.pb.h>
 #include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/core/protos/replication.pb.h>

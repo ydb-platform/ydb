@@ -905,17 +905,10 @@ void TPersQueueReadBalancer::Handle(TEvPQ::TEvPartitionScaleStatusChanged::TPtr&
 }
 
 void TPersQueueReadBalancer::Handle(TPartitionScaleRequest::TEvPartitionScaleRequestDone::TPtr& ev, const TActorContext& ctx) {
-    if (!SplitMergeEnabled(TabletConfig)) {
-        return;
-    }
-<<<<<<< HEAD
     if (PartitionsScaleManager) {
         PartitionsScaleManager->HandleScaleRequestResult(ev, ctx);
     }
-=======
-    PartitionsScaleManager->HandleScaleRequestResult(ev, ctx);
     TryApplyReplicationConfig(ctx);
->>>>>>> 9457ed74e27 (LOGBROKER-10854 Support alter topics in async replication (#61314))
 }
 
 void TPersQueueReadBalancer::Handle(TEvPQ::TEvMirrorTopicDescription::TPtr& ev, const TActorContext& ctx) {
@@ -1245,7 +1238,6 @@ NKikimrPQ::TPQTabletConfig TPersQueueReadBalancer::PrepareReplicationConfig(cons
         TConfig::kIdFieldNumber,
         TConfig::kReplicationSourceConsumerFieldNumber,
         TConfig::kVersionFieldNumber,
-        TConfig::kWriteModeFieldNumber,
         TConfig::kTopicNameFieldNumber,
         TConfig::kTopicFieldNumber,
         TConfig::kTopicPathFieldNumber,

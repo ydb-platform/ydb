@@ -251,12 +251,8 @@ struct TEvPQ {
         EvReplicationData,
         EvReplicationDataAck,
         EvPersistDone,
-<<<<<<< HEAD
-=======
-        EvEmitHeartbeat,
         EvApplyReplicationConfig,
         EvReadBalancerChanged,
->>>>>>> 9457ed74e27 (LOGBROKER-10854 Support alter topics in async replication (#61314))
         EvEnd,
     };
 

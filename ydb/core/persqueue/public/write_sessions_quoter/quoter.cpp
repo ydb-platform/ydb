@@ -88,6 +88,17 @@ void TWriteSessionsQuoter::Bootstrap(const TActorContext&) {
 void TWriteSessionsQuoter::Handle(TEvents::TEvWakeup::TPtr&, const TActorContext& ctx) {
     WakeupScheduled = false;
     const auto now = ctx.Now();
+    if (!AppData(ctx)->FeatureFlags.GetEnableTopicWriteSessionsInitQuoting()) {
+        for (const auto& [_, pending] : Pending) {
+            for (const auto& item : pending) {
+                ctx.Send(item.ActorId, new TEvWriteSessionsQuoter::TEvQuotaAcquired(now - item.StartPending));
+            }
+        }
+        Pending.clear();
+        PendingIndex.clear();
+        return;
+    }
+
     for (auto pending = Pending.begin(); pending != Pending.end();) {
         // ProcessPending can erase the current queue once it is drained.
         const auto current = pending++;

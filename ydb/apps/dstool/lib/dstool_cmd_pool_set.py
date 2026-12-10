@@ -12,6 +12,10 @@ def add_options(p):
                    'applied when a VDisk starts')
     g.add_argument('--reset-vdisk-heap-allocator-num-leading-disks', action='store_true',
                    help='Make the pool inherit blob_storage_config.vdisk_heap_allocator_num_leading_disks again')
+    g.add_argument('--min-huge-blob-size-in-bytes', type=int, metavar='BYTES',
+                   help='Set the live huge-blob threshold (1 to 524288 bytes, 0 to inherit the device setting)')
+    g.add_argument('--reset-min-huge-blob-size-in-bytes', action='store_true',
+                   help='Make the pool inherit the huge-blob threshold for each device type')
     common.add_basic_format_options(p)
 
 
@@ -27,6 +31,12 @@ def create_request(args, storage_pools):
             cmd.Settings.VDiskHeapAllocatorNumLeadingDisks = args.vdisk_heap_allocator_num_leading_disks
         if args.reset_vdisk_heap_allocator_num_leading_disks:
             cmd.Reset.append('VDiskHeapAllocatorNumLeadingDisks')
+        if args.min_huge_blob_size_in_bytes is not None:
+            if not 0 <= args.min_huge_blob_size_in_bytes <= 512 * 1024:
+                raise ValueError('MinHugeBlobSizeInBytes must be between 0 and 524288')
+            cmd.Settings.MinHugeBlobSizeInBytes = args.min_huge_blob_size_in_bytes
+        if args.reset_min_huge_blob_size_in_bytes:
+            cmd.Reset.append('MinHugeBlobSizeInBytes')
     return request
 
 

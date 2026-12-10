@@ -39,6 +39,10 @@ namespace NKikimr {
             return MemoryPool.Allocate(len);
         }
 
+        size_t GetBackingBytes() const noexcept {
+            return MemoryPool.MemoryAllocated() + MemoryPool.MemoryWaste();
+        }
+
     protected:
         TMemoryConsumer Consumer;
         TMemoryPool MemoryPool;

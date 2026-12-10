@@ -854,6 +854,8 @@ public:
         , ReplyOnStop(ev.IsDDisk || ev.ReplyOnStop)
     {}
 
+    void DeduplicateChunks();
+
     ERequestType GetType() const override {
         return ERequestType::RequestChunkForget;
     }

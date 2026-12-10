@@ -9,8 +9,6 @@ namespace NKikimr {
     ////////////////////////////////////////////////////////////////////////////
     class TLevelIndexRangeQueryViaBatcherBase : public TLevelIndexQueryBase {
     protected:
-        TLogoBlobsSnapshot::TForwardIterator ForwardIt;
-        TLogoBlobsSnapshot::TBackwardIterator BackwardIt;
         // range query info
         TLogoBlobID First;
         TLogoBlobID Last;
@@ -33,14 +31,10 @@ namespace NKikimr {
             CookiePtr = query.HasCookie() ? &CookieVal : nullptr;
             Counter = query.HasMaxResults() ? query.GetMaxResults() : Max<ui32>();
 
-            if (First <= Last) {
-                DirectionForward = true;
-                ForwardIt.Seek(First);
-            } else {
-                DirectionForward = false;
+            DirectionForward = First <= Last;
+            if (!DirectionForward) {
                 DoSwap(First, Last);
                 DoSwap(FirstPartId, LastPartId);
-                BackwardIt.Seek(Last);
             }
 
             PrepareBarriers();
@@ -56,8 +50,6 @@ namespace NKikimr {
                 const char* name)
             : TLevelIndexQueryBase(queryCtx, parentId, std::move(querySnap),
                     ev, std::move(result), replSchedulerId, name)
-            , ForwardIt(QueryCtx->HullCtx, &LogoBlobsSnapshot)
-            , BackwardIt(QueryCtx->HullCtx, &LogoBlobsSnapshot)
             , First()
             , Last()
             , FirstPartId(0)
@@ -88,25 +80,27 @@ namespace NKikimr {
             MainCycleIndexOnly(ctx);
         }
 
+        template <bool Forward>
+        void ReadRange() {
+            TLogoBlobsSnapshot::TIterator<Forward> it(QueryCtx->HullCtx, &LogoBlobsSnapshot);
+            it.Seek(Forward ? First : Last);
+            while (Counter > 0 && !ResultSize.IsOverflow() && it.Valid()) {
+                const TLogoBlobID id = it.GetCurKey().LogoBlobID();
+                if (Forward ? id > Last : id < First) {
+                    break;
+                }
+                it.PutToMergerAndAdvance(&Merger);
+                Merger.Finish();
+                AddIndexOnly(id, Merger);
+                Merger.Clear();
+            }
+        }
+
         void MainCycleIndexOnly(const TActorContext &ctx) {
             if (DirectionForward) {
-                // forward direction
-                while (Counter > 0 && !ResultSize.IsOverflow() && ForwardIt.Valid() && ForwardIt.GetCurKey() <= Last) {
-                    ForwardIt.PutToMerger(&Merger);
-                    Merger.Finish();
-                    AddIndexOnly(ForwardIt.GetCurKey().LogoBlobID(), Merger);
-                    Merger.Clear();
-                    ForwardIt.Next();
-                }
+                ReadRange<true>();
             } else {
-                // backward direction
-                while (Counter > 0 && !ResultSize.IsOverflow() && BackwardIt.Valid() && BackwardIt.GetCurKey() >= First) {
-                    BackwardIt.PutToMerger(&Merger);
-                    Merger.Finish();
-                    AddIndexOnly(BackwardIt.GetCurKey().LogoBlobID(), Merger);
-                    Merger.Clear();
-                    BackwardIt.Prev();
-                }
+                ReadRange<false>();
             }
             if (Counter == 0 || ResultSize.IsOverflow()) {
                 Result->MarkRangeOverflow();

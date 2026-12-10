@@ -369,15 +369,18 @@ namespace NTabletFlatExecutor {
         }
 
         void StartFulltextMerge() {
-            if (!FtMergerStarted) {
-                FtMergerStarted = true;
-                AbortMerge = false;
-                GuardMerge = false;
-                FtMerger.Reset(Conf->FulltextWithRelevance, Conf->FulltextKeySigned);
-                AddedDeltas = 0;
-                RemovedDeltas = 0;
-                AddedGen = std::numeric_limits<NTableIndex::NFulltext::TGen>::max();
-                RemovedGen = std::numeric_limits<NTableIndex::NFulltext::TGen>::max();
+            if (FtMergerStarted) {
+                return;
+            }
+            FtMergerStarted = true;
+            AbortMerge = false;
+            GuardMerge = false;
+            FtMerger.Reset(Conf->FulltextWithRelevance, Conf->FulltextKeySigned);
+            AddedDeltas = 0;
+            RemovedDeltas = 0;
+            AddedGen = std::numeric_limits<NTableIndex::NFulltext::TGen>::max();
+            RemovedGen = std::numeric_limits<NTableIndex::NFulltext::TGen>::max();
+            auto forEachMergeable = [this](auto&& callback) {
                 for (const auto& key: FtTokenBuf) {
                     if (!key.IsMergeable(FtMinRowVersion)) {
                         // Non-final mode, non-mergeable keys will be interleaved with AddedGen/RemovedGen
@@ -388,31 +391,47 @@ namespace NTabletFlatExecutor {
                         // Skip erased keys
                         continue;
                     }
-                    FtMerger.Add(ver.Added, TConstArrayRef<ui8>((const ui8*)ver.Segment.data(), ver.Segment.size()));
-                    if (Conf->Params->IsFinal || ver.Added) {
-                        if (!Conf->Params->IsFinal && AddedGen > key.Gen) {
-                            AddedGen = key.Gen;
-                        }
-                        AddedDeltas++;
-                    } else {
-                        if (RemovedGen > key.Gen) {
-                            RemovedGen = key.Gen;
-                        }
-                        RemovedDeltas++;
+                    callback(key, ver);
+                }
+            };
+            // Generations are needed to decide whether the merge is allowed at all, so count them first
+            forEachMergeable([this](const auto& key, const auto& ver) {
+                if (Conf->Params->IsFinal || ver.Added) {
+                    if (!Conf->Params->IsFinal && AddedGen > key.Gen) {
+                        AddedGen = key.Gen;
                     }
+                    AddedDeltas++;
+                } else {
+                    if (RemovedGen > key.Gen) {
+                        RemovedGen = key.Gen;
+                    }
+                    RemovedDeltas++;
                 }
-                if (Conf->Params->IsFinal) {
-                    RemovedGen = AddedGen = std::numeric_limits<NTableIndex::NFulltext::TGen>::max();
-                } else if (AddedDeltas > 0 && RemovedDeltas > 0 && AddedGen < RemovedGen) {
-                    // Make sure AddedGen is always > RemovedGen -- because if we have only 1
-                    // added segment with gen=max on non-final level, we want to preserve its gen=max
-                    auto tmp = AddedGen;
-                    AddedGen = RemovedGen;
-                    RemovedGen = tmp;
-                }
-                FtWriter.Reset(Conf->FulltextWithRelevance, Conf->FulltextKeySigned);
-                RemovedWriter.Reset(Conf->FulltextWithRelevance, Conf->FulltextKeySigned);
+            });
+            if (!Conf->Params->IsFinal &&
+                ((AddedDeltas > 0 && AddedGen == std::numeric_limits<NTableIndex::NFulltext::TGen>::max()) ||
+                (RemovedDeltas > 0 && RemovedGen == std::numeric_limits<NTableIndex::NFulltext::TGen>::max())))
+            {
+                // We'd produce differently sliced base (gen==max) segments, or a removed segment with gen==max.
+                // The second case is forbidden, and the first one may then intersect with other base segments
+                // and break compaction. Replay keys as is in these cases until the final compaction.
+                AbortMerge = true;
+                return;
             }
+            forEachMergeable([this](const auto&, const auto& ver) {
+                FtMerger.Add(ver.Added, TConstArrayRef<ui8>((const ui8*)ver.Segment.data(), ver.Segment.size()));
+            });
+            if (Conf->Params->IsFinal) {
+                RemovedGen = AddedGen = std::numeric_limits<NTableIndex::NFulltext::TGen>::max();
+            } else if (AddedDeltas > 0 && RemovedDeltas > 0 && AddedGen < RemovedGen) {
+                // Make sure AddedGen is always > RemovedGen -- because if we have only 1
+                // added segment with gen=max on non-final level, we want to preserve its gen=max
+                auto tmp = AddedGen;
+                AddedGen = RemovedGen;
+                RemovedGen = tmp;
+            }
+            FtWriter.Reset(Conf->FulltextWithRelevance, Conf->FulltextKeySigned);
+            RemovedWriter.Reset(Conf->FulltextWithRelevance, Conf->FulltextKeySigned);
         }
 
         // Flush all buffered keys for the current token
@@ -425,10 +444,10 @@ namespace NTabletFlatExecutor {
             StartFulltextMerge();
             GuardMerge = !Conf->Params->IsFinal && !Conf->FulltextWithRelevance
                 && (AddedDeltas >= 2 || RemovedDeltas >= 2);
-            if (GuardMerge) {
+            if (GuardMerge && !AbortMerge) {
                 FlushSegments();
             }
-            if (GuardMerge && AbortMerge) {
+            if (AbortMerge) {
                 for (const auto& key: FtTokenBuf) {
                     ReplayKey(key);
                 }

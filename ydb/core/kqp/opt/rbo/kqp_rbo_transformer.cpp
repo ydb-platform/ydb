@@ -563,9 +563,10 @@ void TKqpNewRBOTransformer::CollectTablesAndColumnsNames(IOperator* op, const TC
 void TKqpNewRBOTransformer::CollectTablesAndColumnsNames(const TExpression& expr, const IOperator& input, const TColumnLineage& lineage) {
     auto lambda = TCoLambda(expr.GetLambda());
 
-    // Request only the statistic each filter predicate actually consumes during selectivity estimation: 
-    // equality predicates probe the count-min sketch, while 
-    // range/inequality predicates use the equi-width histogram.
+    // Request only the statistic each filter predicate actually consumes during selectivity estimation:
+    // equality predicates probe the count-min sketch, then the equi-width histogram (numeric/date types only),
+    // then the distinct count (ANALYZE skips the sketch on near-unique columns); parameter equalities have no value
+    // to probe with and use only the distinct count; range/inequality predicates use the equi-width histogram.
     TPredicateSelectivityComputer computer(nullptr, /*collectColumnsStatUsedMembers=*/true,
         /*collectMemberEqualities=*/true);
     computer.Compute(lambda.Body());
@@ -582,8 +583,20 @@ void TKqpNewRBOTransformer::CollectTablesAndColumnsNames(const TExpression& expr
         const auto& tableName = entry->TableName;
         const auto& colName = entry->ColumnName;
         switch (item.PredicateType) {
-            case TUsedMember::EEquality:
+            case TUsedMember::EEquality: {
                 CMColumnsByTableName[tableName].insert(colName);
+                SimpleColumnsByTableName[tableName].insert(colName);
+                const auto& tableMeta = Tables.GetTable(Cluster, tableName).Metadata;
+                if (tableMeta) {
+                    const auto column = tableMeta->Columns.find(colName);
+                    if (column != tableMeta->Columns.end() && IsEqWidthHistogramPointEstimateType(column->second.Type)) {
+                        HistColumnsByTableName[tableName].insert(colName);
+                    }
+                }
+                break;
+            }
+            case TUsedMember::EParameterEquality:
+                SimpleColumnsByTableName[tableName].insert(colName);
                 break;
             case TUsedMember::EInequality:
                 HistColumnsByTableName[tableName].insert(colName);
@@ -603,7 +616,12 @@ void TKqpNewRBOTransformer::CollectTablesAndColumnsNames(const TExpression& expr
         }
         const auto& lhsTable = lhsEntry->TableName;
         const auto& rhsTable = rhsEntry->TableName;
-        if (lhsTable.empty() || rhsTable.empty() || lhsTable == rhsTable) {
+        if (lhsTable.empty() || rhsTable.empty()) {
+            continue;
+        }
+        if (lhsTable == rhsTable) {
+            SimpleColumnsByTableName[lhsTable].insert(lhsEntry->ColumnName);
+            SimpleColumnsByTableName[lhsTable].insert(rhsEntry->ColumnName);
             continue;
         }
 

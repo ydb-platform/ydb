@@ -27,17 +27,10 @@ PRODUCT_PATHS = [
     ".github/workflows/cpp_codecov.yml",
     ".github/codecov.yml",
 ]
-HELPER_PATHS = [
-    ".github/actions/run_clang_codecov/**",
-    ".github/scripts/codecov/**",
-    ".github/workflows/cpp_codecov.yml",
-    ".github/workflows/cpp_codecov_checks.yml",
-    ".github/codecov.yml",
-]
 
 
 def load_workflow(name: str) -> dict:
-    # Ruby is already used by helper CI. Normalize YAML 1.1's boolean `on` key
+    # Normalize Ruby/Psych's YAML 1.1 boolean `on` key
     # before JSON serialization; YAML 1.2 parsers can instead preserve "on".
     result = subprocess.run(
         [
@@ -76,7 +69,7 @@ class WorkflowScopeTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.product = load_workflow("cpp_codecov.yml")
-        cls.helpers = load_workflow("cpp_codecov_checks.yml")
+        cls.retry = load_workflow("cpp_codecov_checks.yml")
 
     def run_decide_step(self, paths: list[str], event: str = "pull_request_target") -> dict:
         """Execute the real YAML's shell selector, without building anything."""
@@ -118,14 +111,47 @@ class WorkflowScopeTest(unittest.TestCase):
             {"opened", "synchronize", "reopened", "closed", "labeled"},
         )
 
-    def test_helper_events_have_exact_infrastructure_only_filters(self) -> None:
-        events = self.helpers["on"]
-        self.assertEqual(set(events), {"pull_request", "push"})
-        for event, trigger in events.items():
-            with self.subTest(event=event):
-                self.assertEqual(trigger, {"branches": ["main"], "paths": HELPER_PATHS})
+    def test_retry_reconciler_runs_only_for_coverage_pr_retries_and_reads_trusted_code(self) -> None:
+        self.assertEqual(self.retry["on"], {"workflow_run": {
+            "workflows": ["Codecov C++", "Codecov C++ (SDK / CLI / workload)"],
+            "types": ["in_progress", "completed"],
+        }})
+        self.assertEqual(self.retry["permissions"], {})
+        self.assertEqual(set(self.retry["jobs"]), {"reconcile"})
+        self.assertEqual(self.product["name"], "Codecov C++")
+        self.assertEqual(self.product["jobs"]["detect"]["name"], "Detect suites")
+        self.assertEqual(
+            self.product["jobs"]["coverage"]["name"],
+            "${{ fromJSON('{\"cli\":\"CLI coverage\",\"cpp_sdk\":\"SDK coverage\","
+            "\"cli_workload\":\"Workload coverage\"}')[matrix.suite] }}",
+        )
+        job = self.retry["jobs"]["reconcile"]
+        self.assertEqual(job["if"],
+                         "github.repository == 'ydb-platform/ydb' && "
+                         "github.event.workflow_run.path == '.github/workflows/cpp_codecov.yml' && "
+                         "github.event.workflow_run.event == 'pull_request_target' && "
+                         "github.event.workflow_run.run_attempt > 1")
+        self.assertEqual(job["permissions"], {**self.product["permissions"], "statuses": "write"})
+        self.assertEqual(job["runs-on"], "ubuntu-latest")
+        self.assertEqual(job["concurrency"], {
+            "group": "cpp-coverage-status-${{ github.event.workflow_run.head_sha }}", "queue": "max",
+        })
+        self.assertEqual(self.product["jobs"]["patch"]["concurrency"], {
+            "group": "cpp-coverage-status-${{ needs.detect.outputs.report_sha }}", "queue": "max",
+        })
+        checkout, reconcile = job["steps"]
+        self.assertEqual(checkout["uses"], "actions/checkout@v5")
+        self.assertEqual(checkout["with"]["ref"], "${{ github.workflow_sha }}")
+        self.assertEqual(checkout["with"]["repository"], "${{ github.repository }}")
+        self.assertIs(checkout["with"]["persist-credentials"], False)
+        self.assertEqual(checkout["with"]["sparse-checkout"].splitlines(), [
+            ".github/scripts/codecov/coverage_status.js",
+            ".github/scripts/codecov/reconcile_coverage_retry.js",
+        ])
+        self.assertEqual(reconcile["uses"], "actions/github-script@v8")
+        self.assertIn("reconcile_coverage_retry.js", reconcile["with"]["script"])
 
-    def test_unrelated_changes_start_neither_workflow_and_select_nothing(self) -> None:
+    def test_unrelated_changes_do_not_start_coverage_and_select_nothing(self) -> None:
         paths = [
             "README.md", "docs/coverage.md", "ydb/docs/en/core/reference/index.md",
             "ydb/core/base/appdata.cpp", "contrib/libs/openssl/ssl/ssl_lib.c",
@@ -136,9 +162,8 @@ class WorkflowScopeTest(unittest.TestCase):
             "ydb/public/lib/ydb_clix/main.cpp", "ydb/library/workloads/main.cpp",
         ]
         for path in paths:
-            for patterns in (PRODUCT_PATHS, HELPER_PATHS):
-                with self.subTest(path=path, patterns=patterns):
-                    self.assertFalse(path_is_selected(path, patterns))
+            with self.subTest(path=path):
+                self.assertFalse(path_is_selected(path, PRODUCT_PATHS))
         result = self.run_decide_step(paths)
         self.assertEqual(json.loads(result["matrix"]), [])
         self.assertEqual(result["should_run"], "false")
@@ -156,7 +181,7 @@ class WorkflowScopeTest(unittest.TestCase):
         self.assertEqual(json.loads(result["matrix"]), [])
         self.assertEqual(result["should_run"], "false")
 
-    def test_helper_only_changes_never_start_product_coverage(self) -> None:
+    def test_helper_tests_and_retry_workflow_never_start_product_coverage(self) -> None:
         paths = [
             ".github/scripts/codecov/tests/test_helpers.py",
             ".github/scripts/codecov/tests/offline_workflow.yml",
@@ -166,7 +191,6 @@ class WorkflowScopeTest(unittest.TestCase):
         for path in paths:
             with self.subTest(path=path):
                 self.assertFalse(path_is_selected(path, PRODUCT_PATHS))
-                self.assertTrue(path_is_selected(path, HELPER_PATHS))
         result = self.run_decide_step(paths)
         self.assertEqual(json.loads(result["matrix"]), [])
         self.assertEqual(result["should_run"], "false")
@@ -184,7 +208,6 @@ class WorkflowScopeTest(unittest.TestCase):
             with self.subTest(paths=paths):
                 for path in paths:
                     self.assertTrue(path_is_selected(path, PRODUCT_PATHS))
-                    self.assertFalse(path_is_selected(path, HELPER_PATHS))
                 # Adding documentation/helper tests cannot broaden the matrix.
                 result = self.run_decide_step(paths + [
                     "README.md", ".github/scripts/codecov/tests/test_helpers.py",

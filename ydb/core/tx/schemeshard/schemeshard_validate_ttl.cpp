@@ -1,7 +1,9 @@
 #include "common/validation.h"
-#include "schemeshard_info_types.h"
+#include "schemeshard_generated_column_utils.h"
 
 #include <ydb/core/protos/flat_scheme_op.pb.h>
+
+#include <util/generic/algorithm.h>
 
 namespace NKikimr {
 namespace NSchemeShard {
@@ -17,11 +19,21 @@ static inline NScheme::TTypeInfo GetType(const TTableInfo::TColumn& col) {
 
 }
 
+bool IsDeleteTtlEnabled(const NKikimrSchemeOp::TTTLSettings& ttl) {
+    if (!ttl.HasEnabled()) {
+        return false;
+    }
+    const auto& enabled = ttl.GetEnabled();
+    return !enabled.TiersSize() || AnyOf(enabled.GetTiers(), [](const auto& tier) {
+        return tier.HasDelete();
+    });
+}
+
 bool ValidateTtlSettings(const NKikimrSchemeOp::TTTLSettings& ttl,
     const TMap<ui32, TTableInfo::TColumn>& sourceColumns,
     const TMap<ui32, TTableInfo::TColumn>& alterColumns,
     const THashMap<TString, ui32>& colName2Id,
-    const TSubDomainInfo& subDomain, bool disablePgCompatibility, TString& errStr)
+    const TSubDomainInfo& subDomain, bool disablePgCompatibility, bool enableDataTiering, TString& errStr)
 {
     using TTtlProto = NKikimrSchemeOp::TTTLSettings;
 
@@ -56,37 +68,9 @@ bool ValidateTtlSettings(const NKikimrSchemeOp::TTTLSettings& ttl,
             return false;
         }
 
-        if (column->IsGenerated()) {
-            errStr = Sprintf("Cannot enable TTL on generated column: '%s'", colName.data());
+        if (IsVirtualGeneratedColumn(*column)) {
+            errStr = Sprintf("Cannot enable TTL on virtual generated column: '%s'", colName.data());
             return false;
-        }
-
-        auto effectiveColumn = [&](ui32 id) -> const TTableInfo::TColumn* {
-            if (auto x = alterColumns.find(id); x != alterColumns.end()) {
-                return &x->second;
-            }
-            if (auto x = sourceColumns.find(id); x != sourceColumns.end()) {
-                return &x->second;
-            }
-            return nullptr;
-        };
-
-        for (const auto& [_, id] : colName2Id) {
-            const auto* candidate = effectiveColumn(id);
-            NKikimrSchemeOp::TDefaultExpressionColumnDescription generatedDesc;
-            if (!candidate || IsDropped(*candidate)
-                || !candidate->TryGetDefaultExpression(generatedDesc) || generatedDesc.GetWritable())
-            {
-                continue;
-            }
-
-            for (const auto& dependency : generatedDesc.GetDependencyColumnNames()) {
-                if (dependency == colName) {
-                    errStr = Sprintf("Cannot enable TTL on column '%s': it is used by generated column '%s'",
-                        colName.data(), candidate->Name.data());
-                    return false;
-                }
-            }
         }
 
         const auto unit = enabled.GetColumnUnit();
@@ -98,16 +82,29 @@ bool ValidateTtlSettings(const NKikimrSchemeOp::TTTLSettings& ttl,
             return false;
         }
 
-        const auto expireAfter = GetExpireAfter(enabled, false);
-        if (expireAfter.IsFail()) {
-            errStr = expireAfter.GetErrorMessage();
-            return false;
+        for (const auto& tier : enabled.GetTiers()) {
+            if (tier.HasMoveToTier() && !enableDataTiering) {
+                errStr = "Data tiering is not enabled";
+                return false;
+            }
+            if (tier.HasEvictToExternalStorage()) {
+                errStr = "Only DELETE via TTL is allowed for row-oriented tables";
+                return false;
+            }
         }
 
-        const TInstant now = TInstant::Now();
-        if (expireAfter->Seconds() > now.Seconds()) {
-            errStr = Sprintf("TTL should be less than %" PRIu64 " seconds (%" PRIu64 " days, %" PRIu64 " years). The ttl behaviour is undefined before 1970.", now.Seconds(), now.Days(), now.Days() / 365);
-            return false;
+        if (IsDeleteTtlEnabled(ttl)) {
+            const auto expireAfter = GetExpireAfter(enabled, enableDataTiering);
+            if (expireAfter.IsFail()) {
+                errStr = expireAfter.GetErrorMessage();
+                return false;
+            }
+
+            const TInstant now = TInstant::Now();
+            if (expireAfter->Seconds() > now.Seconds()) {
+                errStr = Sprintf("TTL should be less than %" PRIu64 " seconds (%" PRIu64 " days, %" PRIu64 " years). The ttl behaviour is undefined before 1970.", now.Seconds(), now.Days(), now.Days() / 365);
+                return false;
+            }
         }
 
         if (enabled.HasSysSettings()) {

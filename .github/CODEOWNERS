@@ -10,6 +10,11 @@
 /.cursorindexingignore-personal @ydb-platform/ai-reviewers
 
 /.github/ @ydb-platform/ci
+/.github/codecov.yml @ydb-platform/cli @ydb-platform/cpp-sdk
+/.github/workflows/cpp_codecov.yml @ydb-platform/cli @ydb-platform/cpp-sdk
+/.github/workflows/cpp_codecov_checks.yml @ydb-platform/cli @ydb-platform/cpp-sdk
+/.github/actions/run_clang_codecov/ @ydb-platform/cli @ydb-platform/cpp-sdk
+/.github/scripts/codecov/ @ydb-platform/cli @ydb-platform/cpp-sdk
 /.github/config/nbs_sync_tags.json @ydb-platform/nbsreleaseapprovers
 /.github/workflows/docs_* @ydb-platform/docs
 /.github/workflows/ydbdoc-* @ydb-platform/docs
@@ -204,6 +209,7 @@
 /ydb/services/workload_manager/ @ydb-platform/fq
 /ydb/services/ydb/ydb_udf.* @ydb-platform/fq
 /ydb/tests/compatibility/federated_queries/ @ydb-platform/fq
+/ydb/tests/compatibility/fq_streaming/ @ydb-platform/fq
 /ydb/tests/compatibility/streaming/ @ydb-platform/fq
 /ydb/tests/compatibility/workloads/test_workload_manager.py @ydb-platform/fq
 /ydb/tests/fq/ @ydb-platform/fq

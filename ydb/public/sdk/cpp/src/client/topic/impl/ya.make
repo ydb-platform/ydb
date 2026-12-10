@@ -11,11 +11,13 @@ SRCS(
     offsets_collector.cpp
     proto_accessor.cpp
     read_session_event.cpp
+    reader_metrics.cpp
     read_session_impl.ipp
     read_session.h
     read_session.cpp
     topic_impl.h
     topic_impl.cpp
+    topic_metrics_source.cpp
     topic_path.h
     producer.h
     producer.cpp
@@ -25,7 +27,6 @@ SRCS(
     write_session_impl.cpp
     write_session.h
     write_session.cpp
-    writer_metrics.h
     writer_metrics.cpp
     deferred_publication_ack_tracker.h
     deferred_publication_ack_tracker.cpp
@@ -33,8 +34,8 @@ SRCS(
 )
 
 PEERDIR(
+    ydb/public/sdk/cpp/src/client/impl/observability/error_category
     ydb/public/sdk/cpp/src/library/kafka
-    ydb/public/sdk/cpp/src/library/time
     ydb/public/sdk/cpp/src/library/grpc/client
     library/cpp/monlib/dynamic_counters
     library/cpp/yt/threading
@@ -44,7 +45,6 @@ PEERDIR(
     ydb/public/api/grpc
     ydb/public/sdk/cpp/src/client/impl/internal/make_request
     ydb/public/sdk/cpp/src/client/impl/observability
-    ydb/public/sdk/cpp/src/client/impl/observability/error_category
     ydb/public/sdk/cpp/src/client/common_client/impl
     ydb/public/sdk/cpp/src/client/driver
     ydb/public/sdk/cpp/src/client/topic/codecs

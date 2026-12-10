@@ -407,8 +407,10 @@ namespace NKikimr {
         // iterator through ssts (Level0 + SortedLevels)
         class TSstIterator;
 
-        class TForwardIterator;
-        class TBackwardIterator;
+        template <bool Forward>
+        class TIterator;
+        using TForwardIterator = TIterator<true>;
+        using TBackwardIterator = TIterator<false>;
     };
 
     extern template struct TLevelSlice<TKeyLogoBlob, TMemRecLogoBlob>;
@@ -501,8 +503,12 @@ namespace NKikimr {
 
         class TSstIterator;
         class TSortedLevelsIter;
-        class TForwardIterator;
-        class TBackwardIterator;
+        using TReadIterator = typename TOrderedLevelSegments<TKey, TMemRec>::TReadIterator;
+        using TForwardIterator = THeapIterator<TKey, true, TReadIterator>;
+        using TBackwardIterator = THeapIterator<TKey, false, TReadIterator>;
+
+        template <class THeap>
+        void AddToHeap(const THullCtxPtr& hullCtx, THeap& heap) const;
     };
 
     extern template class TLevelSliceSnapshot<TKeyLogoBlob, TMemRecLogoBlob>;

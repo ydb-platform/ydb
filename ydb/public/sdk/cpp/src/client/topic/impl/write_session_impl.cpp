@@ -2,21 +2,15 @@
 
 #include "deferred_publication_ack_tracker.h"
 #include "topic_path.h"
+#include "writer_metrics.h"
 
-#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/exceptions/exceptions.h>
-#include <ydb/public/sdk/cpp/src/client/topic/codecs/kafka_batch_compression.h>
 #include <ydb/public/sdk/cpp/src/client/topic/common/log_lazy.h>
 #include <ydb/public/sdk/cpp/src/client/topic/common/trace_lazy.h>
 #include <ydb/public/sdk/cpp/src/client/topic/impl/common.h>
-#include <ydb/public/sdk/cpp/src/library/kafka/kafka_records.h>
 
 #include <library/cpp/string_utils/url/url.h>
 
 #include <google/protobuf/util/time_util.h>
-
-#include <new>
-#include <stdexcept>
-#include <system_error>
 
 #include <util/generic/store_policy.h>
 #include <util/generic/utility.h>
@@ -41,24 +35,6 @@ namespace {
 using TTxId = std::pair<std::string_view, std::string_view>;
 
 constexpr std::string_view MESSAGE_ATTRIBUTE_KEY = "__key";
-
-class TKafkaCompressionMetrics final : public NKafka::IKafkaBatchCompressionObserver {
-public:
-    TKafkaCompressionMetrics(TWriterMetrics& metrics, ECodec codec)
-        : Metrics(metrics)
-        , Codec(codec)
-    {
-    }
-
-    void OnCompressionFinished(TWriterMetrics::TClock::duration elapsed, bool succeeded) noexcept override {
-        Metrics.RecordCompression(Codec, succeeded ? TWriterMetrics::EProcessingError::None
-            : TWriterMetrics::EProcessingError::Compression, elapsed);
-    }
-
-private:
-    TWriterMetrics& Metrics;
-    ECodec Codec;
-};
 
 std::optional<std::string> GetMessageKey(const std::vector<std::pair<std::string, std::string>>& messageMeta) {
     for (const auto& [key, value] : messageMeta) {
@@ -218,11 +194,16 @@ struct TWriteSessionImpl::TCloseNotification {
     TPendingWrites Pending;
     bool FailInitSeqNo;
 
-    void Deliver() {
+    void Deliver(bool notifyFirst = false) {
+        if (notifyFirst) {
+            Session->EventsQueue->NotifyClosed(Event);
+        }
         // Cancellation subscribers can wait on this very waiter or destroy the session.
         Waiter.Signal();
         Pending.Cancel();
-        Session->EventsQueue->NotifyClosed(Event);
+        if (!notifyFirst) {
+            Session->EventsQueue->NotifyClosed(Event);
+        }
         if (FailInitSeqNo) {
             Session->InitSeqNoPromise.SetException("session closed");
         }
@@ -235,11 +216,9 @@ TWriteSessionImpl::TWriteSessionImpl(
          std::shared_ptr<TGRpcConnectionsImpl> connections,
          TDbDriverStatePtr dbDriverState,
          bool closeOnInactivePartition,
-         std::shared_ptr<TWriterMetrics> writerMetrics,
-         bool producerSubsession)
+         std::shared_ptr<TWriterMetrics> writerMetrics)
     : Settings(settings)
     , CloseOnInactivePartition(closeOnInactivePartition)
-    , ProducerSubsession(producerSubsession)
     , WriterMetrics(std::move(writerMetrics))
     , Client(std::move(client))
     , Connections(std::move(connections))
@@ -288,9 +267,6 @@ void TWriteSessionImpl::Start(const TDuration& delay) {
         NYdb::NIssue::TIssues issues;
         if (!ValidateWriteSessionSettings(Settings, issues)) {
             with_lock(Lock) {
-                if (WriterMetrics && !Aborting) {
-                    WriterMetrics->RecordError(EStatus::BAD_REQUEST, TWriterMetrics::ERetryDecision::Stop);
-                }
                 CloseImpl(
                     EStatus::BAD_REQUEST,
                     MakeIssueWithSubIssues("Invalid write session settings", issues));
@@ -367,10 +343,7 @@ bool NeedToSwitchPartition(const TPlainStatus& status) {
     }
 }
 
-TWriteSessionImpl::THandleResult TWriteSessionImpl::RestartImpl(
-    const TPlainStatus& status, std::optional<TWriterMetrics::EErrorType> errorType,
-    std::optional<EStatus> underlyingStatus, std::optional<size_t> errorGeneration, bool recordMetrics)
-{
+TWriteSessionImpl::THandleResult TWriteSessionImpl::RestartImpl(const TPlainStatus& status) {
     Y_ABORT_UNLESS(Lock.IsLocked());
 
     TRACE_LAZY(DbDriverState->Log, "Error",
@@ -397,38 +370,13 @@ TWriteSessionImpl::THandleResult TWriteSessionImpl::RestartImpl(
 
     TMaybe<TDuration> nextDelay;
     // Close a producer's direct session so the producer can refresh its partition routing.
-    const bool inactivePartition = CloseOnInactivePartition && IsInactivePartitionError(status.Status, status.Issues);
-    if (!inactivePartition) {
+    if (!CloseOnInactivePartition || !IsInactivePartitionError(status.Status, status.Issues)) {
         if (!RetryState) {
             RetryState = Settings.RetryPolicy_->CreateRetryState();
         }
         nextDelay = RetryState->GetNextRetryDelay(status.Status);
     }
-
-    if (WriterMetrics && recordMetrics) {
-        if (PendingRetryError && PendingRetryError->Start
-            && PendingRetryError->Start->IsAccepted()) {
-            PublishPendingRetryErrorImpl(TWriterMetrics::ERetryDecision::Retry);
-        }
-        const auto metricStatus = underlyingStatus.value_or(status.Status);
-        const auto generation = errorGeneration.value_or(ConnectionGeneration);
-        if (nextDelay) {
-            // Callbacks from the same stream failure share the pending retry until the
-            // next connection starts. An older callback can still close the session.
-            if (generation == ConnectionGeneration && !status.Ok() && !PendingRetryError) {
-                PendingRetryError = TRetryError{generation, metricStatus, errorType, {}};
-            }
-        } else {
-            // Abort publishes a separate pending error from a newer generation.
-            if (PendingRetryError && PendingRetryError->ConnectionGeneration == generation) {
-                PendingRetryError.reset();
-            }
-            // Producer owns the decision to reroute when a direct partition becomes inactive.
-            if (!status.Ok() && !(ProducerSubsession && inactivePartition)) {
-                WriterMetrics->RecordError(metricStatus, TWriterMetrics::ERetryDecision::Stop, errorType);
-            }
-        }
-    }
+    if (WriterMetrics) { WriterMetrics->RecordSessionError(nextDelay ? ESessionErrorRetryDecision::Retry : ESessionErrorRetryDecision::Stop, status.Status); }
 
     if (nextDelay) {
         KeepRetryStateUntilAck = KeepRetryStateUntilAck || writeOverloaded;
@@ -444,18 +392,6 @@ TWriteSessionImpl::THandleResult TWriteSessionImpl::RestartImpl(
         CheckHandleResultImpl(result);
     }
     return result;
-}
-
-TWriterMetrics::ERetryDecision TWriteSessionImpl::PublishPendingRetryErrorImpl(TWriterMetrics::ERetryDecision decision) {
-    Y_ABORT_UNLESS(Lock.IsLocked());
-
-    if (auto error = std::exchange(PendingRetryError, std::nullopt)) {
-        if (error->Start && error->Start->Finalize()) {
-            decision = TWriterMetrics::ERetryDecision::Retry;
-        }
-        WriterMetrics->RecordError(error->Status, decision, error->Type);
-    }
-    return decision;
 }
 
 std::string FullTopicPath(const std::string& dbPath, std::string_view topic) {
@@ -493,10 +429,6 @@ void TWriteSessionImpl::ConnectToPreferredPartitionLocation(const TDuration& del
         return;
     }
 
-    if (PendingRetryError && PendingRetryError->Start) {
-        // A superseded indirect attempt can no longer resolve this error.
-        PublishPendingRetryErrorImpl(TWriterMetrics::ERetryDecision::Stop);
-    }
     ++ConnectionGeneration;
 
     prevDescribePartitionContext = std::exchange(DescribePartitionContext, describePartitionContext);
@@ -513,7 +445,11 @@ void TWriteSessionImpl::ConnectToPreferredPartitionLocation(const TDuration& del
         TRACE_KV("path", request.path()),
         TRACE_KV("partition_id", request.partition_id()));
 
-    auto extractor = [cbContext = SelfContext, context = describePartitionContext](Ydb::Topic::DescribePartitionResponse* response, TPlainStatus status) mutable {
+    auto extractor = [cbContext = SelfContext, weakContext = std::weak_ptr(describePartitionContext)](Ydb::Topic::DescribePartitionResponse* response, TPlainStatus status) mutable {
+        auto context = weakContext.lock();
+        if (!context) {
+            return;
+        }
         Ydb::Topic::DescribePartitionResult result;
         if (response)
             response->operation().result().UnpackTo(&result);
@@ -529,9 +465,18 @@ void TWriteSessionImpl::ConnectToPreferredPartitionLocation(const TDuration& del
     };
 
     auto callback = [req = std::move(request), extr = std::move(extractor),
-                     connections = std::shared_ptr<TGRpcConnectionsImpl>(Connections), dbState = DbDriverState,
-                     context = describePartitionContext, prefix = std::string(LogPrefixImpl()),
+                     weakConnections = std::weak_ptr(Connections), weakState = std::weak_ptr(DbDriverState),
+                     weakContext = std::weak_ptr(describePartitionContext), prefix = std::string(LogPrefixImpl()),
                      partId = partition_id]() mutable {
+        auto connections = weakConnections.lock();
+        if (!connections) {
+            return;
+        }
+        auto dbState = weakState.lock();
+        auto context = weakContext.lock();
+        if (!dbState || !context) {
+            return;
+        }
         LOG_LAZY(dbState->Log, TLOG_DEBUG, prefix + " Getting partition location, partition " + ToString(partId));
         connections->Run<Ydb::Topic::V1::TopicService, Ydb::Topic::DescribePartitionRequest, Ydb::Topic::DescribePartitionResponse>(
             std::move(req),
@@ -542,13 +487,7 @@ void TWriteSessionImpl::ConnectToPreferredPartitionLocation(const TDuration& del
             context);
     };
 
-    const auto deadline = TDeadline::AfterDuration(TDeadline::SafeDurationCast(delay));
-    if (PendingRetryError) {
-        const bool scheduled = Connections->TryScheduleDelayedTask(std::move(callback), deadline);
-        PublishPendingRetryErrorImpl(scheduled ? TWriterMetrics::ERetryDecision::Retry : TWriterMetrics::ERetryDecision::Stop);
-    } else {
-        Connections->ScheduleDelayedTask(std::move(callback), deadline);
-    }
+    Connections->ScheduleDelayedTask(std::move(callback), TDeadline::SafeDurationCast(delay));
 }
 
 std::optional<TWriteSessionImpl::TCloseNotification> TWriteSessionImpl::OnDescribePartition(
@@ -595,14 +534,9 @@ std::optional<TWriteSessionImpl::TCloseNotification> TWriteSessionImpl::OnDescri
         }
         if (error) {
             (*Counters->Errors)++;
-            handleResult = RestartImpl(*error, std::nullopt, status.GetStatus() == EStatus::CLIENT_CALL_UNIMPLEMENTED
-                ? std::optional<EStatus>(status.GetStatus()) : std::nullopt);
+            handleResult = RestartImpl(*error);
             if (handleResult.DoStop) {
-                LOG_LAZY(DbDriverState->Log, TLOG_INFO, LogPrefixImpl() << "Write session will now close");
-                TSessionClosedEvent event(error->Status, std::move(error->Issues));
-                auto waiter = EventsQueue->PrepareClose(event);
-                return TCloseNotification{SelfContext->TryGet(), std::move(event), std::move(waiter),
-                                          AbortImpl(), handleResult.DoSetSeqNo};
+                return PrepareCloseImpl(TSessionClosedEvent(error->Status, std::move(error->Issues)), handleResult.DoSetSeqNo);
             }
         }
     }
@@ -913,12 +847,10 @@ void TWriteSessionImpl::DeleteTx(const TTransactionId& txId)
     }
 }
 
-void TWriteSessionImpl::WriteInternal(TContinuationToken&&, TWriteMessage&& message,
-                                      TWriterMessageMetricsPtr messageMetrics) {
+void TWriteSessionImpl::WriteInternal(TContinuationToken&&, TWriteMessage&& message) {
     auto issues = ValidateDeferredPublicationMessage(message);
     if (!issues.Empty()) {
         with_lock(Lock) {
-            MarkDeferredPublicationRejection(message, std::move(messageMetrics));
             CloseImpl(EStatus::BAD_REQUEST, std::move(issues));
         }
         return;
@@ -960,7 +892,6 @@ void TWriteSessionImpl::WriteInternal(TContinuationToken&&, TWriteMessage&& mess
         } else if (auto* deferred = std::get_if<TDeferredPublication>(&writeContext)) {
             auto& ackState = TDeferredPublication::TAccess::AckState(*deferred);
             if (!ackState->TryOnWrite()) {
-                MarkDeferredPublicationRejection(message, std::move(messageMetrics));
                 CloseImpl(
                     EStatus::BAD_REQUEST,
                     "Write after Publish/Cancel is not allowed for this deferred publication");
@@ -982,12 +913,9 @@ void TWriteSessionImpl::WriteInternal(TContinuationToken&&, TWriteMessage&& mess
         CurrentBatch.Add(
                 seqNo, createdAtValue, message.Data, message.Codec, message.OriginalSize,
                 message.MessageMeta_,
-                std::move(writeContext), std::move(messageMetrics)
+                std::move(writeContext)
         );
-        if (WriterMetrics && !ProducerSubsession && !Aborting) {
-            CurrentBatch.Messages.back().Metrics = WriterMetrics->MakeMessageMetrics();
-            WriterMetrics->RecordAccepted(TWriterMetrics::GetUncompressedSize(message));
-        }
+        if (WriterMetrics) { WriterMetrics->OnAccepted(message); }
 
         ContinuationTokenIssued = false;
         OnMemoryUsageChangedImpl(static_cast<i64>(bufferSize));
@@ -997,25 +925,6 @@ void TWriteSessionImpl::WriteInternal(TContinuationToken&&, TWriteMessage&& mess
     PostSendTask();
     if (readyToAccept) {
         EventsQueue->PushEvent(TWriteSessionEvent::TReadyToAcceptEvent{IssueContinuationToken()});
-    }
-}
-
-void TWriteSessionImpl::MarkDeferredPublicationRejection(
-    const TWriteMessage& message, TWriterMessageMetricsPtr messageMetrics)
-{
-    Y_ABORT_UNLESS(Lock.IsLocked());
-    if (WriterMetrics && ProducerSubsession && !Aborting) {
-        DeferredPublicationRejected.store(true, std::memory_order_relaxed);
-        if (messageMetrics) {
-            const auto failedAt = TWriterMetrics::TClock::now();
-            try {
-                WriterMetrics->RecordProcessing({std::move(messageMetrics)}, message.Codec.value_or(Settings.Codec_),
-                    TWriterMetrics::EProcessingError::DeferredPublication, failedAt);
-            } catch (...) {
-                // Creating metrics must not interfere with the rejection.
-                return;
-            }
-        }
     }
 }
 
@@ -1030,13 +939,11 @@ void TWriteSessionImpl::WriteEncoded(TContinuationToken&& token, TWriteMessage&&
     WriteInternal(std::move(token), std::move(message));
 }
 
-TWriteSessionImpl::THandleResult TWriteSessionImpl::OnErrorImpl(
-    NYdb::TPlainStatus&& status, std::optional<EStatus> underlyingStatus)
-{
+TWriteSessionImpl::THandleResult TWriteSessionImpl::OnErrorImpl(NYdb::TPlainStatus&& status) {
     Y_ABORT_UNLESS(Lock.IsLocked());
 
     (*Counters->Errors)++;
-    auto result = RestartImpl(status, std::nullopt, underlyingStatus);
+    auto result = RestartImpl(status);
     if (result.DoStop) {
         CloseImpl(status.Status, std::move(status.Issues));
     }
@@ -1053,7 +960,6 @@ void TWriteSessionImpl::Connect(const TDuration& delay) {
     NYdbGrpc::IQueueClientContextPtr connectTimeoutContext = nullptr;
     TRpcRequestSettings reqSettings;
     std::shared_ptr<IWriteSessionConnectionProcessorFactory> connectionFactory;
-    std::shared_ptr<NYdbGrpc::TRequestStart> start;
 
     // Callbacks
     std::function<void(TPlainStatus&&, typename IProcessor::TPtr&&)> connectCallback;
@@ -1066,9 +972,6 @@ void TWriteSessionImpl::Connect(const TDuration& delay) {
 
         LOG_LAZY(DbDriverState->Log, TLOG_INFO, LogPrefixImpl() << "Start write session. Will connect to nodeId: " << PreferredPartitionLocation.Endpoint.NodeId);
 
-        if (PendingRetryError && PendingRetryError->Start) {
-            PublishPendingRetryErrorImpl(TWriterMetrics::ERetryDecision::Stop);
-        }
         ++ConnectionGeneration;
 
         // Always probe the root, like persqueue DoConnect. Reusing a live
@@ -1106,26 +1009,6 @@ void TWriteSessionImpl::Connect(const TDuration& delay) {
             return;
         }
 
-        if (PendingRetryError) {
-            try {
-                start = std::make_shared<NYdbGrpc::TRequestStart>();
-                start->Notify = [cbContext = SelfContext, generation = ConnectionGeneration, receipt = start.get()] {
-                    if (auto self = cbContext->LockShared()) {
-                        const std::lock_guard lock(self->Lock);
-                        if (self->ConnectionGeneration == generation && self->PendingRetryError
-                            && self->PendingRetryError->Start.get() == receipt) {
-                            self->PublishPendingRetryErrorImpl(TWriterMetrics::ERetryDecision::Retry);
-                        }
-                    }
-                };
-                PendingRetryError->Start = start;
-            } catch (...) {
-                // Receipt allocation is telemetry-only and cannot prevent a reconnect.
-                start.reset();
-                PendingRetryError.reset();
-            }
-        }
-
         // Previous operations contexts.
 
         // Set new context
@@ -1149,8 +1032,12 @@ void TWriteSessionImpl::Connect(const TDuration& delay) {
 
         connectCallback = [cbContext = SelfContext,
                            connectContext = connectContext](TPlainStatus&& st, typename IProcessor::TPtr&& processor) {
+            std::optional<uint64_t> readGeneration;
             if (auto self = cbContext->LockShared()) {
-                self->OnConnect(std::move(st), std::move(processor), connectContext);
+                readGeneration = self->OnConnect(std::move(st), std::move(processor), connectContext);
+            }
+            if (readGeneration) {
+                ReadFromProcessor(cbContext, *readGeneration);
             }
         };
 
@@ -1163,7 +1050,7 @@ void TWriteSessionImpl::Connect(const TDuration& delay) {
         };
     }
 
-    connectionFactory->CreateTrackedProcessor(
+    connectionFactory->CreateProcessor(
             std::move(connectCallback),
             reqSettings,
             std::move(connectContext),
@@ -1171,8 +1058,7 @@ void TWriteSessionImpl::Connect(const TDuration& delay) {
             std::move(connectTimeoutContext),
             std::move(connectTimeoutCallback),
             delay,
-            std::move(connectDelayContext),
-            std::move(start)
+            std::move(connectDelayContext)
     );
 }
 
@@ -1183,9 +1069,6 @@ void TWriteSessionImpl::OnConnectTimeout(const NYdbGrpc::IQueueClientContextPtr&
         std::lock_guard guard(Lock);
         LOG_LAZY(DbDriverState->Log, TLOG_ERR, LogPrefixImpl() << "Write session: connect timeout");
         if (ConnectTimeoutContext == connectTimeoutContext) {
-            if (PendingRetryError && PendingRetryError->Start) {
-                PublishPendingRetryErrorImpl(TWriterMetrics::ERetryDecision::Stop);
-            }
             Cancel(ConnectContext);
             ConnectContext = nullptr;
             ConnectTimeoutContext = nullptr;
@@ -1195,7 +1078,7 @@ void TWriteSessionImpl::OnConnectTimeout(const NYdbGrpc::IQueueClientContextPtr&
         }
         TStringBuilder description;
         description << "Failed to establish connection to server. Attempts done: " << ConnectionAttemptsDone;
-        handleResult = RestartImpl(TPlainStatus(EStatus::TIMEOUT, description), TWriterMetrics::EErrorType::Transport);
+        handleResult = RestartImpl(TPlainStatus(EStatus::TIMEOUT, description));
         if (handleResult.DoStop) {
             CloseImpl(
                     EStatus::TIMEOUT,
@@ -1207,20 +1090,13 @@ void TWriteSessionImpl::OnConnectTimeout(const NYdbGrpc::IQueueClientContextPtr&
 }
 
 // RPC callback.
-void TWriteSessionImpl::OnConnect(
+std::optional<uint64_t> TWriteSessionImpl::OnConnect(
         TPlainStatus&& st, typename IProcessor::TPtr&& processor, const NYdbGrpc::IQueueClientContextPtr& connectContext
 ) {
     THandleResult handleResult;
     {
         std::lock_guard guard(Lock);
-        bool recordMetrics = true;
         if (ConnectContext == connectContext) {
-            if (PendingRetryError && PendingRetryError->Start) {
-                const auto decision = PublishPendingRetryErrorImpl(TWriterMetrics::ERetryDecision::Stop);
-                // The cancellation of an unsubmitted attempt already accounts for the
-                // preceding error. Only a submitted attempt can fail independently.
-                recordMetrics = st.Status != EStatus::CLIENT_CANCELLED || decision == TWriterMetrics::ERetryDecision::Retry;
-            }
             Cancel(ConnectTimeoutContext);
             ConnectContext = nullptr;
             ConnectTimeoutContext = nullptr;
@@ -1229,13 +1105,13 @@ void TWriteSessionImpl::OnConnect(
             if (st.Ok()) {
                 Processor = std::move(processor);
                 InitImpl();
-                // Still should call ReadFromProcessor();
+                return ConnectionGeneration;
             }
         } else {
-            return;
+            return std::nullopt;
         }
         if (!st.Ok()) {
-            handleResult = RestartImpl(st, std::nullopt, std::nullopt, std::nullopt, recordMetrics);
+            handleResult = RestartImpl(st);
             if (handleResult.DoStop) {
                 CloseImpl(
                         st.Status,
@@ -1248,9 +1124,8 @@ void TWriteSessionImpl::OnConnect(
             }
         }
     }
-    if (st.Ok())
-        ReadFromProcessor(); // Out of Init
     ProcessHandleResult(handleResult);
+    return std::nullopt;
 }
 
 // Produce init request for session.
@@ -1330,29 +1205,40 @@ void TWriteSessionImpl::WriteToProcessorImpl(TWriteSessionImpl::TClientMessage&&
     Processor->Write(std::move(req), callback);
 }
 
-void TWriteSessionImpl::ReadFromProcessor() {
-    Y_ASSERT(Processor);
+void TWriteSessionImpl::ReadFromProcessor(
+    const std::shared_ptr<TCallbackContext<TWriteSessionImpl>>& cbContext, uint64_t generation)
+{
     IProcessor::TPtr prc;
-    uint64_t generation;
-    std::function<void(NYdbGrpc::TGrpcStatus&&)> callback;
-    {
-        std::lock_guard guard(Lock);
-        if (Aborting) {
+    std::shared_ptr<TServerMessage> serverMessage;
+    if (auto self = cbContext->LockShared()) {
+        std::lock_guard guard(self->Lock);
+        if (self->Aborting || generation != self->ConnectionGeneration) {
             return;
         }
-        prc = Processor;
-        generation = ConnectionGeneration;
-        callback = [cbContext = SelfContext,
-                    connectionGeneration = generation,
-                    processor = prc,
-                    serverMessage = ServerMessage]
-                    (NYdbGrpc::TGrpcStatus&& grpcStatus) {
-            if (auto self = cbContext->LockShared()) {
-                self->OnReadDone(std::move(grpcStatus), connectionGeneration);
-            }
-        };
+        prc = self->Processor;
+        serverMessage = self->ServerMessage;
+    } else {
+        return;
     }
-    prc->Read(ServerMessage.get(), std::move(callback));
+
+    prc->Read(serverMessage.get(), [cbContext, generation, prc, serverMessage](NYdbGrpc::TGrpcStatus&& grpcStatus) {
+        std::optional<TCloseNotification> notification;
+        bool doRead = false;
+        std::function<void()> completeInitSeqNo;
+        if (auto self = cbContext->LockShared()) {
+            notification = self->OnReadDone(std::move(grpcStatus), generation, doRead, completeInitSeqNo);
+        }
+        if (notification) {
+            notification->Deliver(/*notifyFirst=*/true);
+        } else if (doRead) {
+            ReadFromProcessor(cbContext, generation);
+        }
+        // Init subscribers may wait for Flush: arm the read or handle its
+        // inline failure (including cancellation) before calling them.
+        if (completeInitSeqNo) {
+            completeInitSeqNo();
+        }
+    });
 }
 
 void TWriteSessionImpl::OnWriteDone(NYdbGrpc::TGrpcStatus&& status, size_t connectionGeneration) {
@@ -1394,30 +1280,37 @@ bool TWriteSessionImpl::TryIssueContinuationTokenImpl() {
     return true;
 }
 
-void TWriteSessionImpl::OnReadDone(NYdbGrpc::TGrpcStatus&& grpcStatus, size_t connectionGeneration) {
+std::optional<TWriteSessionImpl::TCloseNotification> TWriteSessionImpl::OnReadDone(
+    NYdbGrpc::TGrpcStatus&& grpcStatus, size_t connectionGeneration,
+    bool& doRead, std::function<void()>& completeInitSeqNo) {
     TPlainStatus errorStatus;
     TProcessSrvMessageResult processResult;
     bool needSetValue = false;
     if (!grpcStatus.Ok()) {
         errorStatus = TPlainStatus(grpcStatus);
     }
-    bool doRead = false;
     {
         std::lock_guard guard(Lock);
         LOG_LAZY(DbDriverState->Log, TLOG_DEBUG, LogPrefixImpl() << "Write session: OnReadDone " << grpcStatus.ToDebugString());
         UpdateTimedCountersImpl();
         if (connectionGeneration != ConnectionGeneration) {
-            return; // Message from previous connection. Ignore.
+            return std::nullopt; // Message from previous connection. Ignore.
         }
         if (errorStatus.Ok()) {
             if (IsErrorMessage(*ServerMessage)) {
                 errorStatus = MakeErrorFromProto(*ServerMessage);
             } else {
-                processResult = ProcessServerMessageImpl();
+                processResult = ProcessServerMessageImpl(errorStatus);
                 needSetValue = !InitSeqNoSetDone && processResult.InitSeqNo.has_value() && (InitSeqNoSetDone = true);
                 if (errorStatus.Ok() && processResult.Ok) {
                     doRead = true;
                 }
+            }
+        }
+        if (!errorStatus.Ok() || !processResult.Ok) {
+            processResult.HandleResult = RestartImpl(errorStatus);
+            if (processResult.HandleResult.DoStop) {
+                return PrepareCloseImpl(TSessionClosedEvent(std::move(errorStatus)), processResult.HandleResult.DoSetSeqNo);
             }
         }
     }
@@ -1426,29 +1319,18 @@ void TWriteSessionImpl::OnReadDone(NYdbGrpc::TGrpcStatus&& grpcStatus, size_t co
         EventsQueue->PushEvent(std::move(event));
     }
 
-    if (doRead)
-        ReadFromProcessor();
-
-    FinishRead(std::move(errorStatus), processResult, connectionGeneration);
     if (needSetValue) {
-        InitSeqNoPromise.SetValue(*processResult.InitSeqNo);
-        processResult.HandleResult.DoSetSeqNo = false; // Redundant. Just in case.
+        if (doRead && !processResult.HandleResult.DoRestart) {
+            completeInitSeqNo = [promise = InitSeqNoPromise, seqNo = *processResult.InitSeqNo]() mutable {
+                promise.SetValue(seqNo);
+            };
+        } else {
+            InitSeqNoPromise.SetValue(*processResult.InitSeqNo);
+        }
+        processResult.HandleResult.DoSetSeqNo = false;
     }
     ProcessHandleResult(processResult.HandleResult);
-}
-
-void TWriteSessionImpl::FinishRead(
-    TPlainStatus&& errorStatus, TProcessSrvMessageResult& result, size_t connectionGeneration)
-{
-    std::lock_guard guard(Lock);
-    if (!errorStatus.Ok() && result.Ok) { // Otherwise, OnError was already called.
-        // OnWriteDone may have started a new connection between the read phases.
-        // Keep the existing recovery decision and avoid counting an old stream retry twice.
-        result.HandleResult = RestartImpl(errorStatus, std::nullopt, std::nullopt, connectionGeneration);
-    }
-    if (result.HandleResult.DoStop) {
-        CloseImpl(std::move(errorStatus));
-    }
+    return std::nullopt;
 }
 
 TStringBuilder TWriteSessionImpl::LogPrefixImpl() const {
@@ -1530,17 +1412,15 @@ void TPrintable<TWriteSessionEvent::TReadyToAcceptEvent>::DebugString(TStringBui
     res << "ReadyToAcceptEvent";
 }
 
-TWriteSessionImpl::TProcessSrvMessageResult TWriteSessionImpl::ProcessServerMessageImpl() {
+TWriteSessionImpl::TProcessSrvMessageResult TWriteSessionImpl::ProcessServerMessageImpl(TPlainStatus& errorStatus) {
     Y_ABORT_UNLESS(Lock.IsLocked());
 
     TProcessSrvMessageResult result;
     switch (ServerMessage->server_message_case()) {
         case TServerMessage::SERVER_MESSAGE_NOT_SET: {
             SessionEstablished = false;
-            result.HandleResult = OnErrorImpl({
-                            static_cast<NYdb::EStatus>(ServerMessage->status()),
-                            {NYdb::NIssue::TIssue{ServerMessage->DebugString()}}
-                    });
+            (*Counters->Errors)++;
+            errorStatus = TPlainStatus{static_cast<EStatus>(ServerMessage->status()), {NIssue::TIssue{ServerMessage->DebugString()}}};
             result.Ok = false;
             break;
         }
@@ -1660,6 +1540,7 @@ TWriteSessionImpl::TProcessSrvMessageResult TWriteSessionImpl::ProcessServerMess
                 OnErrorResolved();
             }
             //EventsQueue->PushEvent(std::move(acksEvent));
+            if (WriterMetrics) { WriterMetrics->OnWritten(acksEvent.Acks.size()); }
             result.Events.emplace_back(std::move(acksEvent));
             break;
         }
@@ -1683,15 +1564,12 @@ bool TWriteSessionImpl::CleanupOnAcknowledgedImpl(uint64_t id) {
     uint64_t size = 0;
     uint64_t compressedSize = 0;
     size_t packedMessageCount = 1;
-    bool confirmsLogicalRecords = true;
     if(!SentPackedMessage.empty() && SentPackedMessage.front().Offset == id) {
         const auto& front = SentPackedMessage.front();
         const ui64 memoryToRelease = front.Compressed ? front.Data.size() : front.OriginalMemoryUsage;
         OnMemoryUsageChangedImpl(-static_cast<i64>(memoryToRelease));
         result = TryIssueContinuationTokenImpl();
         packedMessageCount = front.MessageCount;
-        // Only Kafka batches have a record-level framing that the server acknowledges as a group.
-        confirmsLogicalRecords = packedMessageCount == 1 || front.CodecID == static_cast<ui32>(ECodec::KAFKA_BATCH);
         if (front.Compressed) {
             compressedSize = front.Data.size();
         } else {
@@ -1717,19 +1595,17 @@ bool TWriteSessionImpl::CleanupOnAcknowledgedImpl(uint64_t id) {
     Y_ABORT_UNLESS(Counters->BytesInflightCompressed->Val() >= 0);
     Y_ABORT_UNLESS(Counters->BytesInflightUncompressed->Val() >= 0);
 
-    const bool recordWritten = WriterMetrics && confirmsLogicalRecords && !Aborting;
-    for (size_t i = 0; i < packedMessageCount; ++i) {
-        Y_ABORT_UNLESS(!SentOriginalMessages.empty());
-        const auto& message = SentOriginalMessages.front();
-        Y_ABORT_UNLESS(message.Id == id + i);
-        WrittenInTx.erase(message.Id);
-        if (recordWritten && ProducerSubsession) {
-            WriterMetrics->RecordWritten(message.Metrics);
+    if (packedMessageCount > 1) {
+        for (size_t i = 0; i < packedMessageCount; ++i) {
+            Y_ABORT_UNLESS(!SentOriginalMessages.empty());
+            Y_ABORT_UNLESS(SentOriginalMessages.front().Id == id + i);
+            WrittenInTx.erase(SentOriginalMessages.front().Id);
+            SentOriginalMessages.pop();
         }
+    } else {
+        Y_ABORT_UNLESS(sentFront.Id == id);
+        WrittenInTx.erase(id);
         SentOriginalMessages.pop();
-    }
-    if (recordWritten && !ProducerSubsession) {
-        WriterMetrics->RecordWritten(packedMessageCount);
     }
 
     return result;
@@ -1801,7 +1677,6 @@ void TWriteSessionImpl::CompressImpl(TBlock&& block_) {
     // task finishes on a pool thread, and destroying the pool from its own thread leaves the
     // sibling workers unjoined (YDBBUGS-957).
     auto lambda = [cbContext = SelfContext,
-                   writerMetrics = WriterMetrics,
                    codec = Settings.Codec_,
                    batchInnerCodec = Settings.BatchInnerCodec_,
                    level = Settings.CompressionLevel_,
@@ -1810,54 +1685,20 @@ void TWriteSessionImpl::CompressImpl(TBlock&& block_) {
                    blockPtr]() mutable {
         Y_ABORT_UNLESS(!blockPtr->Compressed);
 
-        using TMetrics = TWriterMetrics;
-        std::optional<TMetrics::TClock::time_point> startedAt;
-        bool codecFound = false;
-        try {
-            const ICodec* codecImpl = TCodecMap::GetTheCodecMap().GetOrThrow(static_cast<ui32>(codec));
-            codecFound = true;
-            TWriteBlockCompression compression{
-                .Codec = codec,
-                .Payloads = blockPtr->OriginalDataRefs,
-                .CreatedAt = blockPtr->CreatedAt,
-                .MessageKeys = blockPtr->MessageKeys,
-                .Data = blockPtr->Data,
-                .CodecID = blockPtr->CodecID,
-                .Compressed = blockPtr->Compressed,
-                .BaseSequence = baseSequence,
-                .BatchInnerCodec = batchInnerCodec,
-                .CompressionLevel = level,
-            };
-            const bool kafkaFraming = writerMetrics && dynamic_cast<const TKafkaBatchCodec*>(codecImpl);
-            if (kafkaFraming && batchInnerCodec) {
-                TKafkaCompressionMetrics observer(*writerMetrics, *batchInnerCodec);
-                CompressKafkaWriteBlock(compression, &observer);
-            } else {
-                if (writerMetrics && !kafkaFraming) {
-                    startedAt = TMetrics::TClock::now();
-                }
-                codecImpl->CompressWriteBlock(compression);
-            }
-        } catch (...) {
-            if (writerMetrics) {
-                const auto failedAt = TMetrics::TClock::now();
-                const auto error = codecFound ? TMetrics::EProcessingError::Compression : TMetrics::EProcessingError::CodecLookup;
-                if (startedAt) {
-                    writerMetrics->RecordCompression(codec, error, failedAt - *startedAt);
-                }
-                if (auto self = cbContext->LockShared(); self && !self->Aborting) {
-                    writerMetrics->RecordProcessing(std::move(blockPtr->ProcessingMetrics), codec, error, failedAt);
-                }
-            }
-            throw;
-        }
-        if (startedAt) {
-            const auto actualCodec = static_cast<ECodec>(blockPtr->CodecID);
-            // A user codec can try compression and keep the original bytes. In
-            // that case the configured codec identifies the timed invocation.
-            const auto compressionCodec = blockPtr->Compressed && actualCodec != ECodec::RAW ? actualCodec : codec;
-            writerMetrics->RecordCompression(compressionCodec, TMetrics::EProcessingError::None, TMetrics::TClock::now() - *startedAt);
-        }
+        const ICodec* codecImpl = TCodecMap::GetTheCodecMap().GetOrThrow(static_cast<ui32>(codec));
+        TWriteBlockCompression compression{
+            .Codec = codec,
+            .Payloads = blockPtr->OriginalDataRefs,
+            .CreatedAt = blockPtr->CreatedAt,
+            .MessageKeys = blockPtr->MessageKeys,
+            .Data = blockPtr->Data,
+            .CodecID = blockPtr->CodecID,
+            .Compressed = blockPtr->Compressed,
+            .BaseSequence = baseSequence,
+            .BatchInnerCodec = batchInnerCodec,
+            .CompressionLevel = level,
+        };
+        codecImpl->CompressWriteBlock(compression);
         if (auto self = cbContext->LockShared()) {
             self->OnCompressed(std::move(*blockPtr), isSyncCompression);
         }
@@ -1903,7 +1744,7 @@ TMemoryUsageChange TWriteSessionImpl::OnCompressedImpl(TBlock&& block) {
         (*Counters->BytesInflightCompressed) += block.Data.size();
     }
 
-    QueuePreparedBlockImpl(std::move(block));
+    PackedMessagesToSend.emplace(std::move(block));
 
     if (!CompressionExecutor->IsAsync()) {
         SendImpl();
@@ -1918,18 +1759,6 @@ TMemoryUsageChange TWriteSessionImpl::OnCompressedImpl(TBlock&& block) {
         });
     }
     return memoryUsage;
-}
-
-void TWriteSessionImpl::QueuePreparedBlockImpl(TBlock&& block) {
-    Y_ABORT_UNLESS(Lock.IsLocked());
-
-    const auto metricCodec = static_cast<ECodec>(block.CodecID);
-    auto metrics = std::move(block.ProcessingMetrics);
-    PackedMessagesToSend.emplace(std::move(block));
-    if (!metrics.empty() && !Aborting) {
-        WriterMetrics->RecordProcessing(std::move(metrics), metricCodec, TWriterMetrics::EProcessingError::None,
-            TWriterMetrics::TClock::now());
-    }
 }
 
 // Set SessionEstablished = false and bring back "sent" messages to proper queues
@@ -2065,19 +1894,12 @@ size_t TWriteSessionImpl::WriteBatchImpl() {
                 OriginalMessagesToSend.emplace_back(id, createTs, datum.size(),
                                                std::move(currMessage.WriteContext));
             }
-            if (currMessage.Metrics) {
-                if (ProducerSubsession) {
-                    // The Producer shares this state with the streams that retry the message.
-                    OriginalMessagesToSend.back().Metrics = currMessage.Metrics;
-                }
-                block.TrackProcessing(std::move(currMessage.Metrics));
-            }
         }
 
         block.Data = std::move(CurrentBatch.Data);
 
         if (skipCompression) {
-            QueuePreparedBlockImpl(std::move(block));
+            PackedMessagesToSend.emplace(std::move(block));
         } else {
             CompressImpl(std::move(block));
         }
@@ -2147,35 +1969,6 @@ void TWriteSessionImpl::UpdateTokenIfNeededImpl() {
     }
 }
 
-static TWriterMetrics::EErrorType ClassifyCredentialException() noexcept {
-    using EType = TWriterMetrics::EErrorType;
-    try {
-        throw;
-    } catch (const TAuthenticationError&) {
-        return EType::AuthenticationError;
-    } catch (const TContractViolation&) {
-        return EType::ContractViolation;
-    } catch (const TYdbException&) {
-        return EType::YdbException;
-    } catch (const yexception&) {
-        return EType::YException;
-    } catch (const std::bad_alloc&) {
-        return EType::BadAlloc;
-    } catch (const std::system_error&) {
-        return EType::SystemError;
-    } catch (const std::invalid_argument&) {
-        return EType::InvalidArgument;
-    } catch (const std::logic_error&) {
-        return EType::LogicError;
-    } catch (const std::runtime_error&) {
-        return EType::RuntimeError;
-    } catch (const std::exception&) {
-        return EType::StdException;
-    } catch (...) {
-        return EType::UnknownException;
-    }
-}
-
 void TWriteSessionImpl::UpdateTokenImpl(const NThreading::TFuture<std::string>& future) {
     Y_ABORT_UNLESS(Lock.IsLocked());
 
@@ -2188,10 +1981,6 @@ void TWriteSessionImpl::UpdateTokenImpl(const NThreading::TFuture<std::string>& 
     try {
         token = future.GetValue();
     } catch (...) {
-        if (WriterMetrics) {
-            WriterMetrics->RecordError(EStatus::CLIENT_UNAUTHENTICATED, TWriterMetrics::ERetryDecision::Stop,
-                ClassifyCredentialException());
-        }
         CloseImpl(EStatus::CLIENT_UNAUTHENTICATED, CurrentExceptionMessage());
         return;
     }
@@ -2287,11 +2076,7 @@ void TWriteSessionImpl::SendBatchBlock(
     msgData->set_uncompressed_size(static_cast<i64>(block.OriginalSize));
     msgData->set_data(block.Data.data(), block.Data.size());
 
-    const bool tracksLogicalRecords = block.CodecID == static_cast<ui32>(ECodec::KAFKA_BATCH);
     for (auto& message : batchMessages) {
-        if (tracksLogicalRecords && message.Metrics) {
-            message.Metrics->Sent.store(true, std::memory_order_relaxed);
-        }
         SentOriginalMessages.emplace(std::move(message));
     }
 }
@@ -2321,9 +2106,6 @@ void TWriteSessionImpl::SendStandardBlock(
             auto* pair = msgData->add_metadata_items();
             pair->set_key(TStringType{k});
             pair->set_value(TStringType{v});
-        }
-        if (message.Metrics) {
-            message.Metrics->Sent.store(true, std::memory_order_relaxed);
         }
         SentOriginalMessages.emplace(std::move(message));
         OriginalMessagesToSend.pop_front();
@@ -2556,7 +2338,6 @@ auto TWriteSessionImpl::AbortImpl() -> TPendingWrites {
         return {};
     }
     LOG_LAZY(DbDriverState->Log, TLOG_DEBUG, LogPrefixImpl() << "Write session: aborting");
-    PublishPendingRetryErrorImpl(TWriterMetrics::ERetryDecision::Stop);
     ++ConnectionGeneration;
     Cancel(DescribePartitionContext);
     Cancel(ConnectContext);
@@ -2602,6 +2383,13 @@ void TWriteSessionImpl::TPendingWrites::Cancel() {
     }
 }
 
+TWriteSessionImpl::TCloseNotification TWriteSessionImpl::PrepareCloseImpl(TSessionClosedEvent event, bool failInitSeqNo) {
+    Y_ABORT_UNLESS(Lock.IsLocked());
+    LOG_LAZY(DbDriverState->Log, TLOG_INFO, LogPrefixImpl() << "Write session will now close");
+    auto waiter = EventsQueue->PrepareClose(event);
+    return {SelfContext->TryGet(), std::move(event), std::move(waiter), AbortImpl(), failInitSeqNo};
+}
+
 void TWriteSessionImpl::CloseImpl(EStatus statusCode, NYdb::NIssue::TIssues&& issues) {
     CloseImpl(TPlainStatus(statusCode, std::move(issues)));
 }
@@ -2615,6 +2403,7 @@ void TWriteSessionImpl::CloseImpl(TPlainStatus&& status) {
     if (EventsQueue->IsClosed()) {
         return;
     }
+    if (WriterMetrics && !Aborting) { WriterMetrics->RecordSessionError(ESessionErrorRetryDecision::Stop, status.Status); }
     LOG_LAZY(DbDriverState->Log, TLOG_INFO, LogPrefixImpl() << "Write session will now close");
     EventsQueue->Close(TSessionClosedEvent(std::move(status)));
     AbortImpl().Cancel();

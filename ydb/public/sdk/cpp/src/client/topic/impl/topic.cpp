@@ -635,10 +635,6 @@ std::shared_ptr<IWriteSession> TTopicClient::CreateWriteSession(const TWriteSess
     return Impl_->CreateWriteSession(settings);
 }
 
-bool TTopicClient::FlushWriterMetrics(TDuration timeout) const {
-    return Impl_->FlushWriterMetrics(timeout);
-}
-
 TAsyncStatus TTopicClient::CommitOffset(const std::string& path, uint64_t partitionId, const std::string& consumerName, uint64_t offset,
     const TCommitOffsetSettings& settings) {
     return Impl_->CommitOffset(path, partitionId, consumerName, offset, settings);

@@ -1151,11 +1151,11 @@ void ProcessAggregations(TExprNode::TPtr lambdaToProcess, TString&& resultColNam
         auto exprLambda = Build<TCoLambda>(ctx, pos)
             .Args({exprLambdaArg})
             .Body(newBody)
-        .Done().Ptr();
+        .Done();
         // clang-format on
 
         auto colName = TInfoUnit(resultColName);
-        expressionsMapPostAgg.push_back({colName, exprLambda, false});
+        expressionsMapPostAgg.push_back({colName, ReplaceGroupRefs(exprLambda, groupByKeysExpressionsMap, ctx).Ptr(), false});
 
         // Case for distinct after aggregation.
         if (distinctAll) {
@@ -1945,6 +1945,8 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
     }
 
     auto setItems = GetSetting(node->Head(), "set_items")->TailPtr();
+    auto limit = GetSetting(node->Head(), "limit");
+    auto offset = GetSetting(node->Head(), "offset");
     TVector<TExprNode::TPtr> setItemsResults;
     for (ui32 i = 0; i < setItems->ChildrenSize(); ++i) {
         auto setItem = setItems->ChildPtr(i);
@@ -2055,6 +2057,23 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
                         subquery = RewriteSelect(childExpr, ctx, typeCtx, kqpCtx, uniqueSourceIdCounter, uniqueColumnIdCounter, translated, false);
                     }
 
+                    // The legacy frontend moves ORDER BY into its generated
+                    // INSERT wrapper, but leaves a single SELECT's LIMIT/OFFSET
+                    // on the source. Apply that limit after the wrapper's sort.
+                    // The into_values marker identifies this wrapper; do not
+                    // move limits across explicit SQL subquery boundaries.
+                    if (GetSetting(fromItem->Tail(), "into_values") && setItems->ChildrenSize() == 1
+                        && from->Child(1)->ChildrenSize() == 1 && GetSetting(setItem->Tail(), "sort")
+                        && !limit && !offset) {
+                        limit = GetSetting(childExpr->Head(), "limit");
+                        offset = GetSetting(childExpr->Head(), "offset");
+                        if (limit) {
+                            Y_ENSURE(TKqpOpLimit::Match(subquery.Get()), "Expected limit on INSERT source");
+                            // Keep the cached source intact for other consumers.
+                            subquery = TKqpOpLimit(subquery).Input().Ptr();
+                        }
+                    }
+
                     // We need to rename all the IUs in the subquery to reflect the new alias
                     fromExpr = Build<TKqpOpReplaceAlias>(ctx, node->Pos())
                         .Input(subquery)
@@ -2111,6 +2130,7 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
         TVector<TString> leftSideAliases;
         TString rightSideAlias;
 
+        THashMap<TString, TExprNode::TListType> implicitUsingColumns;
         if (joinOps) {
             for (ui32 i = 0; i < joinOps->Tail().ChildrenSize(); ++i) {
                 ui32 tableInputsCount = 0;
@@ -2184,6 +2204,18 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
                         .Build()
                     .Done().Ptr();
                     // clang-format on
+                    // Typed SQL records the equal-named ON keys merged by star
+                    // expansion. A later equality extends the same merged key.
+                    if (join->ChildrenSize() > 2) {
+                        for (const auto& pair : join->Child(2)->Children()) {
+                            const auto name = SplitAliasedMemberName(TString(pair->Head().Content())).second;
+                            auto& columns = implicitUsingColumns[name];
+                            if (columns.empty()) {
+                                columns.push_back(pair->HeadPtr());
+                            }
+                            columns.push_back(pair->TailPtr());
+                        }
+                    }
                     tableInputsCount = 0;
                     leftSideAliases.push_back(rightSideAlias);
                 }
@@ -2454,13 +2486,12 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
             auto lambda = TCoLambda(ctx.DeepCopyLambda(*(itemLambda)));
 
             auto body = lambda.Body().Ptr();
-            auto aggregation = GetCallable(body, "YqlAgg");
-            auto groupRef = GetCallable(body, "YqlGroupRef");
+            // The post-aggregation or post-window map already computed the entire SELECT item.
+            const bool materialized = !CollectAggregations(body).empty() || !CollectWindowCalls(body).empty();
+            auto groupRef = materialized ? nullptr : GetCallable(body, "YqlGroupRef");
             const bool isDirectGroupRef = groupRef && groupRef.Get() == body.Get();
-            const bool hasWindowCall = !CollectWindowCalls(body).empty();
-            // Aggregations are materialized earlier. Keep any expression around a nested group reference.
             auto aggColName = columnName;
-            if (aggregation || distinctAll || hasWindowCall || isDirectGroupRef) {
+            if (materialized || distinctAll || isDirectGroupRef) {
                 if (groupRef) {
                     aggColName = GetColumnNameFromGroupRef(groupRef, groupByKeysExpressionsMap);
                 }
@@ -2529,11 +2560,26 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
                     auto columnSpec = maybeColumn->Child(i);
                     TExprNode::TPtr outputColumn;
                     TExprNode::TPtr inputColumn;
+                    TExprNode::TPtr mapLambda;
 
                     // Output column is given as the second element of the list
                     if (columnSpec->IsList()) {
                         outputColumn = columnSpec->Child(0);
                         inputColumn = columnSpec->Child(1);
+                        // The bound name still points to an original input,
+                        // while the star row exposes the merged key. Preserve
+                        // its coalescing instead of selecting only that input.
+                        const auto* rowType = resultItem->Tail().GetTypeAnn()->Cast<TStructExprType>();
+                        const auto* columns = implicitUsingColumns.FindPtr(TString(outputColumn->Content()));
+                        if (columns && !rowType->FindItem(inputColumn->Content()) && rowType->FindItem(outputColumn->Content())) {
+                            auto row = ctx.NewArgument(columnSpec->Pos(), "row");
+                            TExprNode::TListType values;
+                            for (const auto& column : *columns) {
+                                values.push_back(ctx.NewCallable(columnSpec->Pos(), "Member", {row, column}));
+                            }
+                            mapLambda = ctx.NewLambda(columnSpec->Pos(), ctx.NewArguments(columnSpec->Pos(), {row}),
+                                ctx.NewCallable(columnSpec->Pos(), "Coalesce", std::move(values)));
+                        }
                     }
                     else {
                         outputColumn = columnSpec;
@@ -2550,15 +2596,17 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
                         }
                     }
 
-                    // clang-format off
-                    auto mapLambda = Build<TCoLambda>(ctx, node->Pos())
-                        .Args({"arg"})
-                        .Body<TCoMember>()
-                            .Struct("arg")
-                            .Name(inputColumn)
-                        .Build()
-                        .Done().Ptr();
+                    if (!mapLambda) {
+                        // clang-format off
+                        mapLambda = Build<TCoLambda>(ctx, node->Pos())
+                            .Args({"arg"})
+                            .Body<TCoMember>()
+                                .Struct("arg")
+                                .Name(inputColumn)
+                            .Build()
+                            .Done().Ptr();
                         // clang-format on
+                    }
 
                     processResultColumn(outputColumn, mapLambda);
                 }
@@ -2689,9 +2737,7 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
     }
     auto columnOrder = Build<TCoAtomList>(ctx, node->Pos()).Add(columnAtomList).Done().Ptr();
 
-    auto limit = GetSetting(node->Head(), "limit");
     if (limit) {
-        auto offset = GetSetting(node->Head(), "offset");
         opResult = BuildLimit(opResult, limit, offset, ctx, node->Pos());
     }
 

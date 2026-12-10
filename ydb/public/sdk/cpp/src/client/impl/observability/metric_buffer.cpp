@@ -1,5 +1,3 @@
-#include "metric_buffer.h"
-
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/metrics/metric_buffer.h>
 
 #include <algorithm>
@@ -22,6 +20,7 @@ namespace NYdb::inline Dev::NObservability {
 namespace {
 
 using NMetrics::ICounter;
+using NMetrics::IDeltaCounter;
 using NMetrics::IGauge;
 using NMetrics::IHistogram;
 using NMetrics::IMetricRegistry;
@@ -633,7 +632,9 @@ public:
     const std::shared_ptr<IMetricRegistry>& Underlying() const { return Underlying_; }
 };
 
-class TBufferedCounter : public ICounter {
+// An IDeltaCounter exactly when the underlying counter is one: the flush forwards Add(total) to it.
+template <class TBase>
+class TBufferedCounter final : public TBase {
 public:
     TBufferedCounter(std::shared_ptr<TMetricBufferCore> core, std::size_t id)
         : Core_(std::move(core)), Id_(id) {}
@@ -696,10 +697,6 @@ public:
         }
     }
 
-    IMetricRegistry& GetUnderlying() const {
-        return *Core_->Underlying();
-    }
-
     std::shared_ptr<ICounter> Counter(const std::string& name,
                                        const TLabels& labels,
                                        const std::string& description,
@@ -709,8 +706,13 @@ public:
         auto& slot = CounterWrappers_[key];
         if (!slot) {
             auto underlying = Core_->Underlying()->Counter(name, labels, description, unit);
+            const bool delta = dynamic_cast<IDeltaCounter*>(underlying.get()) != nullptr;
             const auto id = Core_->RegisterCounter(underlying);
-            slot = std::make_shared<TBufferedCounter>(Core_, id);
+            if (delta) {
+                slot = std::make_shared<TBufferedCounter<IDeltaCounter>>(Core_, id);
+            } else {
+                slot = std::make_shared<TBufferedCounter<ICounter>>(Core_, id);
+            }
         }
         return slot;
     }
@@ -768,14 +770,6 @@ private:
     std::unordered_map<std::string, std::shared_ptr<IHistogram>> HistogramWrappers_;
 };
 
-IMetricRegistry& UnwrapMetricBuffer(IMetricRegistry& registry) {
-    auto* underlying = &registry;
-    while (auto* buffered = dynamic_cast<TBufferedMetricRegistry*>(underlying)) {
-        underlying = &buffered->GetUnderlying();
-    }
-    return *underlying;
-}
-
 } // anonymous namespace
 
 std::shared_ptr<IMetricRegistry> CreateBufferedMetricRegistry(
@@ -789,28 +783,6 @@ std::shared_ptr<IMetricRegistry> CreateBufferedMetricRegistry(
                                                     std::move(settings));
     core->Start();
     return std::make_shared<TBufferedMetricRegistry>(std::move(core));
-}
-
-std::shared_ptr<ICounter> RegisterCounterWithoutMetricBuffer(
-    IMetricRegistry& registry, const std::string& name, const TLabels& labels,
-    const std::string& description, const std::string& unit)
-{
-    auto& underlying = UnwrapMetricBuffer(registry);
-    if (auto* writer = dynamic_cast<IWriterCounterRegistry*>(&underlying)) {
-        return writer->WriterCounter(name, labels, description, unit);
-    }
-    return underlying.Counter(name, labels, description, unit);
-}
-
-std::shared_ptr<IHistogram> RegisterHistogramWithoutMetricBuffer(
-    IMetricRegistry& registry, const std::string& name, const std::vector<double>& buckets,
-    const TLabels& labels, const std::string& description, const std::string& unit)
-{
-    auto& underlying = UnwrapMetricBuffer(registry);
-    if (auto* writer = dynamic_cast<IWriterHistogramRegistry*>(&underlying)) {
-        return writer->WriterHistogram(name, buckets, labels, description, unit);
-    }
-    return underlying.Histogram(name, buckets, labels, description, unit);
 }
 
 bool FlushBufferedMetricRegistry(const std::shared_ptr<NMetrics::IMetricRegistry>& registry) {

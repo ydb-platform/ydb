@@ -15,7 +15,6 @@ ENDIF()
 FORK_SUBTESTS()
 
 PEERDIR(
-    library/cpp/logger
     library/cpp/testing/common
     ydb/library/persqueue
     ydb/public/api/grpc
@@ -38,7 +37,9 @@ SRCS(
     producer_retry_policy_ut.cpp
     read_session_accounting_ut.cpp
     read_session_credentials_ut.cpp
+    read_session_event_ut.cpp
     read_session_kafka_timestamps_ut.cpp
+    reader_metrics_ut.cpp
     reset_offset_ut.cpp
     topic_deferred_publish_ut.cpp
     topic_path_ut.cpp

@@ -1,6 +1,8 @@
 #include "flat_sausagecache.h"
 #include <util/generic/xrange.h>
 
+#include <memory>
+
 namespace NKikimr {
 namespace NTabletFlatExecutor {
 
@@ -18,24 +20,78 @@ TPrivatePageCache::TPage::TPage(TPageOffset offset, size_t size, TSharedPageRef 
     Y_ENSURE(SharedBody);
 }
 
-TPrivatePageCache::TPageCollection::TPageCollection(TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection)
+TPrivatePageCache::TPageCollection::TPageCollection(
+        TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection)
     : Id(pageCollection->Label())
     , PageCollection(std::move(pageCollection))
+    , Addressing(PageCollection->GetPageAddressing())
 {
-    // Do not call reserve(): Total() counts all disk pages; PageMap grows with cached pages.
+    if (Addressing == EPageAddressing::PageIndex) {
+        TIndexedPages pages;
+        pages.resize(PageCollection->MetaPages());
+        std::construct_at(&PageMap.ByIndex, std::move(pages));
+    } else {
+        // Total() counts every disk page. Let the hash set grow as pages are cached.
+        std::construct_at(&PageMap.ByOffset);
+    }
 }
 
-TPrivatePageCache::TPageCollection::TPageCollection(const TPageCollection &pageCollection)
-    : Id(pageCollection.Id)
-    , PageCollection(pageCollection.PageCollection)
-    , StickyPages(pageCollection.StickyPages)
-    , CacheMode(pageCollection.CacheMode)
+TPrivatePageCache::TPageCollection::TPageCollection(const TPageCollection& pageCollection)
+    : TPageCollection(pageCollection.PageCollection)
 {
-    PageMap.reserve(pageCollection.PageMap.size());
-    for (const auto& page : pageCollection.PageMap) {
+    StickyPages = pageCollection.StickyPages;
+    CacheMode = pageCollection.CacheMode;
+    if (Addressing == EPageAddressing::ByteOffset) {
+        PageMap.ByOffset.reserve(pageCollection.PageMap.ByOffset.size());
+    }
+    for (const auto& page : pageCollection.GetPages()) {
         Y_ASSERT(page);
         AddPage(page->Offset, page->Size, page->SharedBody);
     }
+}
+
+TPrivatePageCache::TPageCollection::~TPageCollection() {
+    if (Addressing == EPageAddressing::PageIndex) {
+        std::destroy_at(&PageMap.ByIndex);
+    } else {
+        std::destroy_at(&PageMap.ByOffset);
+    }
+}
+
+TPrivatePageCache::TPage* TPrivatePageCache::TPageCollection::FindPageByOffset(
+    TPageOffset offset) const noexcept
+{
+    const auto& pages = PageMap.ByOffset;
+    const auto it = pages.find(offset);
+    return it != pages.end() ? it->Get() : nullptr;
+}
+
+bool TPrivatePageCache::TPageCollection::DropPage(TPageOffset offset, ui64* size) {
+    if (Addressing == EPageAddressing::PageIndex) {
+        const auto pageId = offset.AsPageIndex();
+        auto& pages = PageMap.ByIndex;
+        if (pageId >= pages.size()) {
+            return false;
+        }
+        const auto& page = pages[pageId];
+        if (!page) {
+            return false;
+        }
+        if (size) {
+            *size = page->Size;
+        }
+        return pages.erase(pageId);
+    }
+    auto& pages = PageMap.ByOffset;
+    const auto it = pages.find(offset);
+    if (it == pages.end()) {
+        return false;
+    }
+    if (size) {
+        *size = (*it)->Size;
+    }
+    pages.erase(it);
+    return true;
 }
 
 TPrivatePageCache::TPageCollection* TPrivatePageCache::FindPageCollection(const TLogoBlobID &id) const {
@@ -55,7 +111,7 @@ THashMap<TLogoBlobID, THashSet<TPageOffset>> TPrivatePageCache::AddPageCollectio
     ++Stats.PageCollections;
 
     THashMap<TLogoBlobID, THashSet<TPageOffset>> sharedCacheTouches;
-    for (const auto& page : pageCollection->GetPageMap()) {
+    for (const auto& page : pageCollection->GetPages()) {
         Y_ASSERT(page);
 
         Stats.SharedBodyBytes += page->Size;
@@ -75,7 +131,7 @@ THashMap<TLogoBlobID, THashSet<TPageOffset>> TPrivatePageCache::AddPageCollectio
 }
 
 void TPrivatePageCache::DropPageCollection(TPageCollection *pageCollection) {
-    for (const auto& page : pageCollection->GetPageMap()) {
+    for (const auto& page : pageCollection->GetPages()) {
         Y_ASSERT(page);
 
         Stats.SharedBodyBytes -= page->Size;

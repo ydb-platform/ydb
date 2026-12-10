@@ -114,11 +114,6 @@ namespace NKikimr {
             return TLevelSstPtr(CurLevelNum, IntraLevelIt.Get());
         }
 
-        template <class Heap>
-        void PutToHeap(Heap& heap) {
-            heap.Add(this);
-        }
-
     private:
         void PositionItraLevelIt() {
             while (CurLevelIt != Levels->end()) {
@@ -207,237 +202,35 @@ namespace NKikimr {
     };
 
 
-    ////////////////////////////////////////////////////////////////////////////
-    // NHullPrivate
-    // Common private routines
-    ////////////////////////////////////////////////////////////////////////////
-    namespace NHullPrivate {
-
-        // converter for input parameters
-        template <class TKey, class TMemRec>
-        static inline TVector<TOrderedLevelSegments<TKey, TMemRec>*>
-        Convert(const TVector<TIntrusivePtr<TOrderedLevelSegments<TKey, TMemRec>>> &vec) {
-            TVector<TOrderedLevelSegments<TKey, TMemRec>*> result;
-            result.reserve(vec.size());
-            for (const auto &x : vec) {
-                result.push_back(x.Get());
-            }
-            return result;
-        }
-
-        // dump all data accessible by this iterator
-        template <class TSegments>
-        void DumpAll(IOutputStream &str, const TSegments &segs) {
-            for (const auto &x : segs) {
-                str << "=== Ordered Level ===\n";
-                x->DumpAll(str);
-            }
-        }
-
-    } // NHullPrivate
-
-    ////////////////////////////////////////////////////////////////////////////
-    // TLevelSlice::TForwardIterator -- forward iterator over ordered level segment vectors
-    ////////////////////////////////////////////////////////////////////////////
     template <class TKey, class TMemRec>
-    class TLevelSlice<TKey, TMemRec>::TForwardIterator {
-        using TOrderedLevelSegments = ::NKikimr::TOrderedLevelSegments<TKey, TMemRec>;
-        using TOrderedLevelSegmentsPtr = TIntrusivePtr<TOrderedLevelSegments>;
-        using TReadIterator = typename TOrderedLevelSegments::TReadIterator;
-        using TNWayIterator = TGenericNWayForwardIterator<TKey, TReadIterator>;
-
-        TVector<TOrderedLevelSegmentsPtr> Segs; // just to save them
-        TNWayIterator It;
-
-    public:
-        TForwardIterator(const THullCtxPtr &hullCtx, const TVector<TOrderedLevelSegmentsPtr> &vec)
-            : Segs(vec)
-            , It(hullCtx, NHullPrivate::Convert(Segs))
-        {}
-        TForwardIterator(TForwardIterator &&) = default;
-        TForwardIterator& operator=(TForwardIterator &&) = default;
-        TForwardIterator(const TForwardIterator &) = default;
-        TForwardIterator &operator=(TForwardIterator &) = default;
-
-        template <class TRecordMerger>
-        void PutToMerger(TRecordMerger *merger) {
-            It.template PutToMerger<TRecordMerger>(merger);
-        }
-
-        template <class THeap>
-        void PutToHeap(THeap& heap) {
-            It.PutToHeap(heap);
-        }
-
-        bool Valid() const {
-            return It.Valid();
-        }
-
-        void Next() {
-            It.Next();
-        }
-
-        TKey GetCurKey() const {
-            return It.GetCurKey();
-        }
-
-        void Seek(const TKey &key) {
-            It.Seek(key);
-        }
-
-        void SeekToFirst() {
-            It.SeekToFirst();
-        }
-
-        // dump all data accessible by this iterator
-        void DumpAll(IOutputStream &str) const {
-            NHullPrivate::DumpAll(str, Segs);
-        }
-    };
-
-    ////////////////////////////////////////////////////////////////////////////
-    // TLevelSlice::TBackwardIterator -- backward iterator over ordered level segment vectors
-    ////////////////////////////////////////////////////////////////////////////
-    template <class TKey, class TMemRec>
-    class TLevelSlice<TKey, TMemRec>::TBackwardIterator {
-        using TOrderedLevelSegments = ::NKikimr::TOrderedLevelSegments<TKey, TMemRec>;
-        using TOrderedLevelSegmentsPtr = TIntrusivePtr<TOrderedLevelSegments>;
-        using TReadIterator = typename TOrderedLevelSegments::TReadIterator;
-        using TNWayIterator = TGenericNWayBackwardIterator<TKey, TReadIterator>;
-
-        TVector<TOrderedLevelSegmentsPtr> Segs; // just to save them
-        TNWayIterator It;
-
-    public:
-        TBackwardIterator(const THullCtxPtr &hullCtx, const TVector<TOrderedLevelSegmentsPtr> &vec)
-            : Segs(vec)
-            , It(hullCtx, NHullPrivate::Convert(Segs))
-        {}
-
-        TBackwardIterator(TBackwardIterator &&) = default;
-        TBackwardIterator& operator=(TBackwardIterator &&) = default;
-        TBackwardIterator(const TBackwardIterator &) = default;
-        TBackwardIterator &operator=(TBackwardIterator &) = default;
-
-        template <class TRecordMerger>
-        void PutToMerger(TRecordMerger *merger) {
-            It.template PutToMerger<TRecordMerger>(merger);
-        }
-
-        template <class THeap>
-        void PutToHeap(THeap& heap) {
-            It.PutToHeap(heap);
-        }
-
-        bool Valid() const {
-            return It.Valid();
-        }
-
-        void Prev() {
-            It.Prev();
-        }
-
-        TKey GetCurKey() const {
-            return It.GetCurKey();
-        }
-
-        void Seek(const TKey &key) {
-            It.Seek(key);
-        }
-
-        // dump all data accessible by this iterator
-        void DumpAll(IOutputStream &str) const {
-            NHullPrivate::DumpAll(str, Segs);
-        }
-    };
-    ////////////////////////////////////////////////////////////////////////////
-    // NHullPrivate
-    // Common private routines
-    ////////////////////////////////////////////////////////////////////////////
-    namespace NHullPrivate {
-
-        template <class TKey, class TMemRec>
-        static inline
-        TVector<TIntrusivePtr<TOrderedLevelSegments<TKey, TMemRec>>>
-        Convert(const TLevelSliceSnapshot<TKey, TMemRec> *sliceSnap) {
-            using TOrderedLevelSegments = ::NKikimr::TOrderedLevelSegments<TKey, TMemRec>;
-            using TOrderedLevelSegmentsPtr = TIntrusivePtr<TOrderedLevelSegments>;
-
-            TVector<TOrderedLevelSegmentsPtr> result;
-            result.reserve(sliceSnap->GetLevel0SstsNum() + sliceSnap->GetLevelXNumber());
-            // cycle through LevelO segments
-            typename TUnorderedLevelSegments<TKey, TMemRec>::TSstIterator l0it = sliceSnap->GetLevel0SstIterator();
-            l0it.SeekToFirst();
-            while (l0it.Valid()) {
-                TOrderedLevelSegmentsPtr segsPtr(new TOrderedLevelSegments(l0it.Get()));
-                result.push_back(segsPtr);
-                l0it.Next();
-            }
-
-            // cycle through multiple LevelX instances
-            for (ui32 i = 0, n = sliceSnap->GetLevelXNumber(); i < n; i++) {
-                result.push_back(sliceSnap->GetLevelXRef(i).Segs);
-            }
-
-            return result;
-        }
-
-    } // NHullPrivate
-
-
-    ////////////////////////////////////////////////////////////////////////////
-    // TLevelSliceSnapshot::TForwardIterator
-    ////////////////////////////////////////////////////////////////////////////
-    template <class TKey, class TMemRec>
-    class TLevelSliceSnapshot<TKey, TMemRec>::TForwardIterator
-            : public ::NKikimr::TLevelSlice<TKey, TMemRec>::TForwardIterator
+    template <bool Forward>
+    class TLevelSlice<TKey, TMemRec>::TIterator
+        : public THeapIterator<TKey, Forward, typename NKikimr::TOrderedLevelSegments<TKey, TMemRec>::TReadIterator>
     {
     public:
-        using TLevelSlice = ::NKikimr::TLevelSlice<TKey, TMemRec>;
-        using TLevelSliceForwardIterator = typename TLevelSlice::TForwardIterator;
-        using TBase = TLevelSliceForwardIterator;
-        using TLevelSliceSnapshot = ::NKikimr::TLevelSliceSnapshot<TKey, TMemRec>;
-        using TContType = TLevelSliceSnapshot;
-
-        TForwardIterator(const THullCtxPtr &hullCtx, const TLevelSliceSnapshot *sliceSnap)
-            : TBase(hullCtx, NHullPrivate::Convert(sliceSnap))
-        {}
-
-        using TBase::PutToMerger;
-        using TBase::Next;
-        using TBase::Valid;
-        using TBase::GetCurKey;
-        using TBase::Seek;
-        using TBase::SeekToFirst;
-        using TBase::DumpAll;
-        using TBase::PutToHeap;
+        TIterator(const THullCtxPtr& hullCtx, const TVector<TIntrusivePtr<TOrderedLevelSegments>>& segments) {
+            for (const auto& level : segments) {
+                if (!level->Empty()) {
+                    this->Add(typename TOrderedLevelSegments::TReadIterator(hullCtx, level));
+                }
+            }
+        }
     };
 
-    ////////////////////////////////////////////////////////////////////////////
-    // TLevelSliceSnapshot::TBackwardIterator
-    ////////////////////////////////////////////////////////////////////////////
     template <class TKey, class TMemRec>
-    class TLevelSliceSnapshot<TKey, TMemRec>::TBackwardIterator
-        : public ::NKikimr::TLevelSlice<TKey, TMemRec>::TBackwardIterator
-    {
-    public:
-        using TLevelSlice = ::NKikimr::TLevelSlice<TKey, TMemRec>;
-        using TLevelSliceBackwardIterator = typename TLevelSlice::TBackwardIterator;
-        using TBase = TLevelSliceBackwardIterator;
-        using TLevelSliceSnapshot = ::NKikimr::TLevelSliceSnapshot<TKey, TMemRec>;
-        using TContType = TLevelSliceSnapshot;
-
-        TBackwardIterator(const THullCtxPtr &hullCtx, const TLevelSliceSnapshot *sliceSnap)
-            : TBase(hullCtx, NHullPrivate::Convert(sliceSnap))
-        {}
-
-        using TBase::PutToMerger;
-        using TBase::Prev;
-        using TBase::Valid;
-        using TBase::GetCurKey;
-        using TBase::Seek;
-        using TBase::PutToHeap;
-    };
+    template <class THeap>
+    void TLevelSliceSnapshot<TKey, TMemRec>::AddToHeap(const THullCtxPtr& hullCtx, THeap& heap) const {
+        using TOrdered = TOrderedLevelSegments<TKey, TMemRec>;
+        auto it = GetLevel0SstIterator();
+        for (it.SeekToFirst(); it.Valid(); it.Next()) {
+            heap.Add(TReadIterator(hullCtx, MakeIntrusive<TOrdered>(it.Get())));
+        }
+        for (ui32 i = 0; i < GetLevelXNumber(); ++i) {
+            const auto& level = GetLevelXRef(i).Segs;
+            if (!level->Empty()) {
+                heap.Add(TReadIterator(hullCtx, level));
+            }
+        }
+    }
 
 } // NKikimr
-

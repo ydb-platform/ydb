@@ -30,59 +30,36 @@ namespace NKikimr {
 
     ////////////////////////////////////////////////////////////////////////////
     // MergeIteratorWithWholeDb
-    // The caller must implement:
-    //   newItem(subsIt, subsMerger);
-    //   doMerge(subsIt, dbIt, subsMerger, dbMerger);
-    //   crashReport(subsIt, dbIt);
-    ////////////////////////////////////////////////////////////////////////////
-    template <class TSubsIterator, class TDbIterator, class TRecordMerger, class TNewItem, class TDoMerge, class TCrash>
+    template <class TRecordMerger, class TSubsetMerger = TRecordMerger, class TSubsIterator, class TDbIterator,
+              class TDoMerge, class TCrash>
     void MergeIteratorWithWholeDb(const TBlobStorageGroupType &gtype, TSubsIterator &subsIt,
-                                  TDbIterator &dbIt, TNewItem &newItem, TDoMerge &doMerge,
-                                  TCrash &crashReport, ui32 skipBeforeSeek = 6) {
-        // the subset we processing
-        TRecordMerger subsMerger(gtype);
-
-        // for the whole level index
+                                  TDbIterator &dbIt, TDoMerge &doMerge, TCrash &crashReport, ui32 skipBeforeSeek = 6) {
+        TSubsetMerger subsMerger(gtype);
         TRecordMerger dbMerger(gtype);
 
         bool first = true;
         while (subsIt.Valid()) {
-            subsIt.PutToMerger(&subsMerger);
-            subsMerger.Finish();
-            newItem(subsIt, subsMerger);
-
+            const auto key = subsIt.GetCurKey();
             if (first) {
-                // initialize level iterator
+                dbIt.Seek(key);
                 first = false;
-                dbIt.Seek(subsIt.GetCurKey());
-                Y_ABORT_UNLESS(dbIt.Valid(), "%s", crashReport(subsIt, dbIt).data());
-                dbIt.PutToMerger(&dbMerger);
-                dbMerger.Finish();
-            }
-
-            ui32 seenItems = 0;
-            while (dbIt.GetCurKey() < subsIt.GetCurKey()) {
-                seenItems++;
-                dbMerger.Clear();
-
-                if (seenItems < skipBeforeSeek) {
+            } else {
+                for (ui32 i = 0; i < skipBeforeSeek && dbIt.Valid() && dbIt.GetCurKey() < key; ++i) {
                     dbIt.Next();
-                } else {
-                    dbIt.Seek(subsIt.GetCurKey());
                 }
-                Y_ABORT_UNLESS(dbIt.Valid(), "%s", crashReport(subsIt, dbIt).data());
-
-                dbIt.PutToMerger(&dbMerger);
-                dbMerger.Finish();
+                if (dbIt.Valid() && dbIt.GetCurKey() < key) {
+                    dbIt.Seek(key);
+                }
             }
+            Y_ABORT_UNLESS(dbIt.Valid() && dbIt.GetCurKey() == key, "%s", crashReport(subsIt, dbIt).data());
 
-            Y_ABORT_UNLESS(subsIt.GetCurKey() == dbIt.GetCurKey(), "%s", crashReport(subsIt, dbIt).data());
-
-            doMerge(subsIt, dbIt, subsMerger, dbMerger);
-
-            // next
+            subsIt.PutToMergerAndAdvance(&subsMerger);
+            dbIt.PutToMergerAndAdvance(&dbMerger);
+            subsMerger.Finish();
+            dbMerger.Finish();
+            doMerge(key, subsMerger, dbMerger);
             subsMerger.Clear();
-            subsIt.Next();
+            dbMerger.Clear();
         }
     }
 

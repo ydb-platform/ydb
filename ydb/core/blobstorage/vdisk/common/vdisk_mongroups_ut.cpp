@@ -187,7 +187,10 @@ Y_UNIT_TEST_SUITE(TVDiskMonitoring) {
             UNIT_ASSERT_VALUES_EQUAL(counters->FindCounter("VDiskState_OK")->Val(), 0);
             UNIT_ASSERT_VALUES_EQUAL(counters->FindCounter("VDiskState_PDiskError")->Val(), 1);
             UNIT_ASSERT(!counters->FindCounter("VDiskState_Initial"));
-            UNIT_ASSERT_VALUES_EQUAL(CountSeries(counters), extended ? 6 : 4);
+            const TString exported = Export(counters);
+            UNIT_ASSERT_STRING_CONTAINS(exported, "FreshLogoBlobIndexSkipList");
+            UNIT_ASSERT_STRING_CONTAINS(exported, "FreshLogoBlobIndexBTree");
+            UNIT_ASSERT_VALUES_EQUAL(CountSeries(counters), extended ? 8 : 6);
         }
     }
 

@@ -832,8 +832,8 @@ void TBlobStorageController::UpdateSystemViews() {
                 g.SetBridgeSyncCopyBytesPerSecond(syncerState.CopyRate);
                 for (const auto& perNodeInfo : syncerState.NodeIds | std::views::values) {
                     if (perNodeInfo.Progress.BytesTotal) {
-                        const double progress = intmax_t(perNodeInfo.Progress.BytesDone) * 1'000'000 /
-                            perNodeInfo.Progress.BytesTotal * 1e-6;
+                        const auto bytesDone = Min(perNodeInfo.Progress.BytesDone, perNodeInfo.Progress.BytesTotal);
+                        const double progress = static_cast<double>(bytesDone) / perNodeInfo.Progress.BytesTotal;
                         if (!g.HasBridgeDataSyncProgress() || g.GetBridgeDataSyncProgress() < progress) {
                             g.SetBridgeDataSyncProgress(progress);
                         }

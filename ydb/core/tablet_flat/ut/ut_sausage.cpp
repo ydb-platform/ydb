@@ -243,7 +243,10 @@ Y_UNIT_TEST_SUITE(NPageCollection) {
             UNIT_ASSERT_VALUES_EQUAL(header.Magic, expectedMagic);
 
             const ui8 metaChannel = pageTableGroup == hotGroup ? 1 : 2;
-            const TPageCollection collection(cookies.Do(metaChannel, raw.size(), raw.size()), raw);
+            const auto metaId = cookies.Do(metaChannel, raw.size(), raw.size());
+            const ui32 otherGroup = pageTableGroup == hotGroup ? dataGroup : hotGroup;
+            UNIT_ASSERT_EXCEPTION(TPageCollection(metaId, TMeta(raw, otherGroup)), NUtil::TTabletError);
+            const TPageCollection collection(metaId, raw);
             UNIT_ASSERT_VALUES_EQUAL(collection.Label().Channel(), metaChannel);
             UNIT_ASSERT_VALUES_EQUAL(collection.Meta.GetPageInplaceData(page), "index");
             UNIT_ASSERT_VALUES_EQUAL(collection.Page(page).Type, 42);

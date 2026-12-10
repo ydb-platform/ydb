@@ -290,10 +290,12 @@ Y_UNIT_TEST_SUITE(TDistconfNodeRoleTest) {
                             TNodeWardenTestState& state, const TString& startupConfigYaml = {},
                             const NKikimrConfig::TBridgeConfig *bridgeConfig = nullptr,
                             const NKikimrConfig::TSelfManagementConfig *selfManagementConfig = nullptr,
-                            const TString& dynamicPileName = {})
+                            const TString& dynamicPileName = {},
+                            std::optional<TBridgeFailoverOnStartup> startupFailover = std::nullopt)
     {
         auto nodeWardenConfig = MakeNodeWardenConfig(config, bridgeConfig);
         nodeWardenConfig->StartupConfigYaml = startupConfigYaml;
+        nodeWardenConfig->BridgeFailoverOnStartup = std::move(startupFailover);
         if (dynamicPileName) {
             nodeWardenConfig->DynamicNodeConfig = std::make_unique<NKikimrConfig::TDynamicNodeConfig>();
             auto *info = nodeWardenConfig->DynamicNodeConfig->MutableNodeInfo();
@@ -8953,6 +8955,212 @@ selector_config: []
 
     Y_UNIT_TEST(CommitBarrierBridgeFailoverNeedsOnlySurvivingPile) {
         CheckBridgeFailoverRecoversCommitted(true);
+    }
+
+    using TInvokeResult = NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult;
+
+    struct TStartupBridgeFailoverFixture : TCommitConfirmationFixture {
+        TStringStream Log;
+        TBridgeFailoverOnStartup Options;
+        TActorId Requester;
+        std::optional<TInvokeResult> Response;
+        decltype(Runtime.FilterFunction) InjectFault;
+
+        TStartupBridgeFailoverFixture()
+            : TCommitConfirmationFixture(true, 8)
+        {
+            Config = MakeBridgeStorageConfig();
+            EnableCommitBarrier(*this);
+            Options = {"pile0", "pile1", Config.GetClusterState().GetGeneration()};
+            State.RequiredRootNodeId = 5;
+            State.RequiredParentNodeIds[5] = 0;
+            Runtime.LogStream = &Log;
+            Runtime.SetLogPriority(NKikimrServices::BS_NODE, NActors::NLog::PRI_NOTICE);
+            auto& bridge = Runtime.GetAppDataBridgeConfig();
+            bridge.AddPiles()->SetName("pile0");
+            bridge.AddPiles()->SetName("pile1");
+            Runtime.FilterFunction = [this](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+                SetMetadataDiskGuid(nodeId, *ev);
+                if (ev->GetTypeRewrite() == NStorage::TEvNodeConfigInvokeOnRoot::EventType) {
+                    const auto& cmd = ev->Get<NStorage::TEvNodeConfigInvokeOnRoot>()->Record;
+                    if (cmd.HasSwitchBridgeClusterState()) {
+                        if (!Requester) {
+                            Requester = ev->Sender;
+                        }
+                        UNIT_ASSERT(cmd.GetSwitchBridgeClusterState().HasExpectedGeneration());
+                        UNIT_ASSERT_VALUES_EQUAL(cmd.GetSwitchBridgeClusterState().GetExpectedGeneration(), Options.ExpectedGeneration);
+                    }
+                }
+                if (Requester) {
+                    CaptureInvokeResult(*ev, Requester, Response);
+                }
+                return !InjectFault || InjectFault(nodeId, ev);
+            };
+            Runtime.Start();
+        }
+
+        ~TStartupBridgeFailoverFixture() {
+            Runtime.FilterFunction = {};
+            Runtime.LogStream = &Cerr;
+        }
+
+        TActorId StartNode(ui32 nodeId, std::optional<TBridgeFailoverOnStartup> options = std::nullopt) {
+            return Keepers.emplace_back(RegisterKeeper(Runtime, Config, nodeId, State, {},
+                &Runtime.GetAppDataBridgeConfig(), nullptr, {}, std::move(options)));
+        }
+
+        void StartPeers() {
+            for (ui32 nodeId : {6, 7, 8}) {
+                StartNode(nodeId);
+            }
+        }
+
+        void WaitForStatus(TInvokeResult::EStatus status) {
+            UNIT_ASSERT_C(SimUntil(Runtime, [&] { return Response && Response->GetStatus() == status; },
+                TDuration::Seconds(40), 5), Log.Str());
+        }
+
+        void CheckPromoted() {
+            UNIT_ASSERT_C(SimUntil(Runtime, [&] {
+                return Log.Str().Contains("Startup bridge failover succeeded") ||
+                    Log.Str().Contains("Startup bridge failover already applied");
+            }, TDuration::Seconds(60), 5), Log.Str());
+            const auto winner = QueryKeeper(Runtime, Keepers.front()).GetQueryConfig().GetConfig();
+            const auto& state = winner.GetClusterState();
+            const auto newPrimary = TBridgePileId::FromPileIndex(1);
+            UNIT_ASSERT_VALUES_EQUAL(state.GetGeneration(), Options.ExpectedGeneration + 1);
+            UNIT_ASSERT(state.GetPerPileState(0) == NKikimrBridge::TClusterState::DISCONNECTED);
+            UNIT_ASSERT(state.GetPerPileState(newPrimary.GetPileIndex()) == NKikimrBridge::TClusterState::SYNCHRONIZED);
+            UNIT_ASSERT(TBridgePileId::FromProto(&state, &NKikimrBridge::TClusterState::GetPrimaryPile) == newPrimary);
+            UNIT_ASSERT(TBridgePileId::FromProto(&state, &NKikimrBridge::TClusterState::GetPromotedPile) == newPrimary);
+            CheckDurableConfigConverges(*this, winner);
+        }
+    };
+
+    Y_UNIT_TEST(StartupBridgeFailoverPromotesSurvivingPile) {
+        TStartupBridgeFailoverFixture f;
+        f.StartNode(5, f.Options);
+        f.WaitForStatus(TInvokeResult::NO_QUORUM);
+        f.StartPeers();
+        f.WaitForStatus(TInvokeResult::OK);
+        f.CheckPromoted();
+    }
+
+    Y_UNIT_TEST(StartupBridgeFailoverWaitsForLocalConfig) {
+        TStartupBridgeFailoverFixture f;
+        // A switchover selected pile1 while nodes 5 and 6 were offline. The primary failed before it finished.
+        auto current = MakeNextConfig(f.Config);
+        TBridgePileId::FromPileIndex(1).CopyToProto(current.MutableClusterState(),
+            &NKikimrBridge::TClusterState::SetPromotedPile);
+        const auto error = NStorage::TDistributedConfigKeeper::UpdateClusterStateGeneration(&current, f.Config);
+        UNIT_ASSERT_C(!error, error.value_or(TString()));
+        NStorage::TDistributedConfigKeeper::UpdateFingerprint(&current);
+        f.Options.ExpectedGeneration = current.GetClusterState().GetGeneration();
+        for (ui32 nodeId : {7, 8}) {
+            f.Metadata(nodeId).MutableCommittedStorageConfig()->CopyFrom(current);
+        }
+        bool bound = false;
+        f.InjectFault = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+            if (nodeId == 6 && ev->InterconnectSession && ev->GetTypeRewrite() == NStorage::TEvNodeConfigReversePush::EventType) {
+                const auto& push = ev->Get<NStorage::TEvNodeConfigReversePush>()->Record;
+                bound |= !push.GetRejected() && push.GetRootNodeId() == 5;
+            }
+            return true;
+        };
+        const auto root = f.StartNode(5);
+        const auto initiator = f.StartNode(6, f.Options);
+        f.StartNode(7);
+        f.StartNode(8);
+        UNIT_ASSERT(SimUntil(f.Runtime, [&] { return bound; }, TDuration::Seconds(30), 6));
+        UNIT_ASSERT(!f.Requester);
+        f.Runtime.Send(new IEventHandle(initiator, {}, new NStorage::TEvNodeWardenUpdateConfigFromPeer(current, std::nullopt)), 6);
+        f.WaitForStatus(TInvokeResult::GENERATION_MISMATCH);
+        f.Runtime.Send(new IEventHandle(root, {}, new NStorage::TEvNodeWardenUpdateConfigFromPeer(current, current)), 5);
+        f.CheckPromoted();
+    }
+
+    void CheckStartupBridgeFailoverRetriesWrites(bool failCommit) {
+        TStartupBridgeFailoverFixture f;
+        bool failWrites = true;
+        bool failedWrite = false;
+        f.InjectFault = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+            if (failWrites && ev->GetTypeRewrite() == NStorage::TEvNodeWardenWriteMetadata::EventType) {
+                const auto& record = ev->Get<NStorage::TEvNodeWardenWriteMetadata>()->Record;
+                const bool committing = !record.GetCommitPendingFingerprint().empty();
+                if (record.HasProposedStorageConfig() && committing == failCommit) {
+                    f.Runtime.Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(),
+                        new NStorage::TEvNodeWardenWriteMetadataResult(std::nullopt, NPDisk::EPDiskMetadataOutcome::ERROR),
+                        0, ev->Cookie), nodeId);
+                    failedWrite = true;
+                    return false;
+                }
+            }
+            if (failWrites && failedWrite && ev->GetRecipientRewrite() == f.Requester &&
+                    ev->GetTypeRewrite() == NStorage::TEvNodeConfigInvokeOnRootResult::EventType) {
+                UNIT_ASSERT_C(f.Response && f.Response->GetStatus() == TInvokeResult::NO_QUORUM, f.Log.Str());
+                UNIT_ASSERT_STRING_CONTAINS(f.Response->GetErrorReason(),
+                    failCommit ? "no quorum for config commit:" : "no quorum for ProposedStorageConfig:");
+                failWrites = false;
+            }
+            return true;
+        };
+        f.StartNode(5, f.Options);
+        f.StartPeers();
+        f.CheckPromoted();
+        UNIT_ASSERT(!failWrites);
+    }
+
+    Y_UNIT_TEST(StartupBridgeFailoverRetriesProposalQuorumLoss) {
+        CheckStartupBridgeFailoverRetriesWrites(false);
+    }
+
+    Y_UNIT_TEST(StartupBridgeFailoverRetriesCommitQuorumLoss) {
+        CheckStartupBridgeFailoverRetriesWrites(true);
+    }
+
+    Y_UNIT_TEST(StartupBridgeFailoverRecognizesAlreadyApplied) {
+        TStartupBridgeFailoverFixture f;
+        bool lostConfirmation = false;
+        f.InjectFault = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (f.Requester && ev->GetRecipientRewrite() == f.Requester &&
+                    ev->GetTypeRewrite() == NStorage::TEvNodeConfigInvokeOnRootResult::EventType &&
+                    f.Response->GetStatus() == TInvokeResult::OK) {
+                UNIT_ASSERT(!lostConfirmation);
+                lostConfirmation = true;
+                auto& result = ev->Get<NStorage::TEvNodeConfigInvokeOnRootResult>()->Record;
+                result.SetStatus(TInvokeResult::RACE);
+                result.SetErrorReason("Configuration changed while confirming committed quorum; update may already be applied");
+            }
+            return true;
+        };
+        f.StartNode(5, f.Options);
+        f.StartPeers();
+        f.CheckPromoted();
+        UNIT_ASSERT_STRING_CONTAINS(f.Log.Str(), "Startup bridge failover already applied");
+        UNIT_ASSERT(lostConfirmation);
+        UNIT_ASSERT(f.Response && f.Response->GetStatus() == TInvokeResult::GENERATION_MISMATCH);
+    }
+
+    void CheckStartupBridgeFailoverGenerationMismatch(bool localBehind) {
+        TStartupBridgeFailoverFixture f;
+        const auto generation = f.Options.ExpectedGeneration;
+        f.Options.ExpectedGeneration = localBehind ? generation + 1 : generation - 1;
+        const auto initiator = f.StartNode(5, f.Options);
+        f.StartPeers();
+        UNIT_ASSERT_C(SimUntil(f.Runtime, [&] { return f.Log.Str().Contains("Startup bridge failover rejected"); },
+            TDuration::Minutes(3), 5), f.Log.Str());
+        UNIT_ASSERT_STRING_CONTAINS(f.Log.Str(), localBehind ? "Timed out waiting" : "Local bridge cluster state generation is");
+        UNIT_ASSERT_VALUES_EQUAL(QueryKeeper(f.Runtime, initiator).GetQueryConfig().GetConfig().GetClusterState().GetGeneration(),
+            generation);
+        UNIT_ASSERT(!f.Requester);
+    }
+
+    Y_UNIT_TEST(StartupBridgeFailoverRejectsStaleGeneration) {
+        CheckStartupBridgeFailoverGenerationMismatch(false);
+    }
+
+    Y_UNIT_TEST(StartupBridgeFailoverWithOnlyStaleSurvivors) {
+        CheckStartupBridgeFailoverGenerationMismatch(true);
     }
 
     enum class EStalledProposal { Replace, Rejoin, RejoinWithQueryOnly, ReplaceWithQuorum };

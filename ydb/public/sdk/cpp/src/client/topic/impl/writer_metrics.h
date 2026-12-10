@@ -24,8 +24,6 @@ public:
         const std::shared_ptr<TGRpcConnectionsImpl>& connections,
         const TWriteSessionSettings& settings);
 
-    ~TWriterMetrics() override = default;
-
     void OnAccepted(const TWriteMessage& message) noexcept {
         Counts.Messages.Add(1);
         Counts.Bytes.Add(message.Compressed() ? message.OriginalSize : message.Data.size());

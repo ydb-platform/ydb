@@ -56,8 +56,6 @@ public:
         std::shared_ptr<NMetrics::IMetricRegistry> registry,
         NMetrics::TLabels labels);
 
-    ~TReaderMetrics() override = default;
-
     // Reader threads, under the session lock. The result keeps the whole state alive.
     // Returns nullptr when out of memory.
     std::shared_ptr<TTopic> GetTopic(const std::string& path) noexcept;

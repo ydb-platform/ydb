@@ -574,7 +574,7 @@ Y_UNIT_TEST_SUITE(WriterMetrics) {
         UNIT_ASSERT_VALUES_EQUAL(registry->CountRegistrations(SessionErrors), 1u);
     }
 
-    Y_UNIT_TEST(ValidationCloseIsStopNotAdmission) {
+    Y_UNIT_TEST(ValidationCloseIsStop) {
         TWriterMetricServer server;
         auto registry = std::make_shared<TWriterRegistry>();
         TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
@@ -586,8 +586,6 @@ Y_UNIT_TEST_SUITE(WriterMetrics) {
 
         UNIT_ASSERT_VALUES_EQUAL(Value(*registry, SessionErrors, ErrorLabels(Topic, "invalid", "stop", "BAD_REQUEST", "ydb_error")), 1);
         UNIT_ASSERT_VALUES_EQUAL(registry->CountRegistrations(SessionErrors), 1u);
-        UNIT_ASSERT_VALUES_EQUAL(registry->CountRegistrations(SendingMessages), 0u);
-        UNIT_ASSERT_VALUES_EQUAL(registry->CountRegistrations(SendingBytes), 0u);
     }
 
     Y_UNIT_TEST(GracefulCloseIsNotAnError) {

@@ -8,7 +8,8 @@
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/cms/console/configs_dispatcher.h>
-#include <ydb/core/persqueue/public/schema/schema_propose.h>
+#include <ydb/core/persqueue/public/constants.h>
+#include <ydb/core/persqueue/public/schema/schema.h>
 #include <ydb/core/persqueue/public/utils.h>
 #include <ydb/core/protos/console_config.pb.h>
 #include <ydb/core/protos/pqconfig.pb.h>
@@ -22,9 +23,14 @@
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/core/ydb_convert/table_description.h>
+#include <ydb/core/ydb_convert/topic_description.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
+
+#include <util/generic/hash.h>
+
+#include <algorithm>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
@@ -388,24 +394,66 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         }
 
         const auto& source = result.GetTopicDescription();
+        ui32 rootPartitions = 0;
+        for (const auto& partition : source.GetPartitions()) {
+            if (partition.GetParentPartitionIds().empty()) {
+                ++rootPartitions;
+            }
+        }
+        if (rootPartitions == 0) {
+            return Error(NKikimrScheme::StatusInvalidParameter, "Source topic has no root partitions");
+        }
+
         if (Switchover) {
-            TopicPartitionCount = source.GetPartitions().size();
+            SwitchoverSourceTopic.emplace(source);
             return AllocateTxId();
         }
 
         auto request = BuildTopicMirrorRequest(source, TopicMirror.Config->GetConsumer());
+        // Create the source roots without triggering local splits when mirroring is activated.
+        request.mutable_partitioning_settings()->set_min_active_partitions(rootPartitions);
+        request.mutable_partitioning_settings()->set_max_active_partitions(NPQ::MAX_TOPIC_PARTITIONS);
+
+        request.set_path(CanonizePath(DstPath));
+        TopicPreparer = Register(NPQ::NSchema::CreateCreateTopicActor(SelfId(), {
+            .Database = Database,
+            .Request = std::move(request),
+            .PrepareOnly = true,
+        }));
+        Become(&TThis::StatePrepareTopic);
+    }
+
+    STATEFN(StatePrepareTopic) {
+        YDB_LOG_CREATE_CONTEXT(LogPrefix,
+            {"actorState", "StatePrepareTopic"});
+        switch (ev->GetTypeRewrite()) {
+            hFunc(NPQ::NSchema::TEvSchemaResponse, Handle);
+        default:
+            return StateBase(ev);
+        }
+    }
+
+    void Handle(NPQ::NSchema::TEvSchemaResponse::TPtr& ev) {
+        if (ev->Sender != TopicPreparer) {
+            return;
+        }
+        TopicPreparer = {};
+
+        auto& response = *ev->Get();
+        if (response.Status != Ydb::StatusIds::SUCCESS) {
+            return Error(ConvertStatus(static_cast<NYdb::EStatus>(response.Status)), response.ErrorMessage);
+        }
+
+        TxBody = std::move(response.ModifyScheme);
 
         std::pair<TString, TString> path;
         TString error;
         if (!TrySplitPathByDb(DstPath, Database, path, error)) {
             return Error(NKikimrScheme::StatusInvalidParameter, error);
         }
-
-        TxBody.Clear();
-        auto proposal = NPQ::NSchema::ProposeCreateTopic(TxBody, std::move(request), Database, path.first, path.second);
-        if (!proposal) {
-            return Error(NKikimrScheme::StatusInvalidParameter, proposal.GetErrorMessage());
-        }
+        // Keep missing parent directories in Name so SchemeShard can create them.
+        TxBody.SetWorkingDir(path.first);
+        TxBody.MutableCreatePersQueueGroup()->SetName(path.second);
 
         // Start mirroring only after the controller has persisted the destination id.
         TxBody.MutableCreatePersQueueGroup()->MutablePQTabletConfig()
@@ -677,22 +725,53 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         }
 
         const auto& topic = desc.GetPersQueueGroup();
-        const auto& config = topic.GetPQTabletConfig();
-        if (TopicPartitionCount == 0 || topic.GetTotalGroupCount() != TopicPartitionCount
-            || NPQ::SplitMergeEnabled(config))
-        {
-            error = "Topic switchover requires matching fixed partitions";
+        Ydb::Topic::DescribeTopicResult described;
+        auto status = Ydb::StatusIds::SUCCESS;
+        if (!FillTopicDescription(described, topic, desc.GetSelf(), Nothing(), status, error)) {
+            return false;
+        }
+        const NYdb::NTopic::TTopicDescription destination(std::move(described));
+        const auto& source = *SwitchoverSourceTopic;
+        if (source.GetPartitioningSettings().GetAutoPartitioningSettings().GetStrategy()
+            != destination.GetPartitioningSettings().GetAutoPartitioningSettings().GetStrategy()) {
+            error = "Topic switchover requires matching auto-partitioning strategies";
             return false;
         }
 
-        for (const auto& partition : topic.GetPartitions()) {
-            if (partition.GetStatus() != NKikimrPQ::ETopicPartitionStatus::Active
-                || partition.GetPartitionId() >= TopicPartitionCount
-                || partition.ParentPartitionIdsSize() || partition.ChildPartitionIdsSize())
-            {
-                error = "Topic switchover requires unsplit contiguous destination partitions";
+        const auto& sourcePartitions = source.GetPartitions();
+        const auto& destinationPartitions = destination.GetPartitions();
+        if (sourcePartitions.size() != destinationPartitions.size()) {
+            error = "Topic switchover partition graph mismatch: different partition counts";
+            return false;
+        }
+
+        THashMap<ui64, const NYdb::NTopic::TPartitionInfo*> sourceById;
+        for (const auto& partition : sourcePartitions) {
+            if (!sourceById.emplace(partition.GetPartitionId(), &partition).second) {
+                error = "Topic switchover partition graph mismatch: duplicate source partition ID";
                 return false;
             }
+        }
+
+        for (const auto& partition : destinationPartitions) {
+            const auto it = sourceById.find(partition.GetPartitionId());
+            if (it == sourceById.end()) {
+                error = TStringBuilder() << "Topic switchover partition graph mismatch: unexpected destination partition "
+                    << partition.GetPartitionId();
+                return false;
+            }
+            const auto& expected = *it->second;
+            if (partition.GetActive() != expected.GetActive()
+                || !std::ranges::is_permutation(partition.GetParentPartitionIds(), expected.GetParentPartitionIds())
+                || !std::ranges::is_permutation(partition.GetChildPartitionIds(), expected.GetChildPartitionIds())
+                || partition.GetFromBound() != expected.GetFromBound()
+                || partition.GetToBound() != expected.GetToBound())
+            {
+                error = TStringBuilder() << "Topic switchover partition graph mismatch at partition "
+                    << partition.GetPartitionId();
+                return false;
+            }
+            sourceById.erase(it);
         }
 
         return true;
@@ -1079,6 +1158,9 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
     }
 
     void PassAway() override {
+        if (const auto& actorId = std::exchange(TopicPreparer, {})) {
+            Send(actorId, new TEvents::TEvPoison());
+        }
         if (const auto& actorId = std::exchange(Subscriber, {})) {
             Send(actorId, new TEvents::TEvPoison());
         }
@@ -1180,7 +1262,7 @@ private:
     const bool CreatePlaceholder;
     const TReplication::EState DesiredState;
     const TTopicMirrorSettings TopicMirror;
-    ui32 TopicPartitionCount = 0;
+    std::optional<NYdb::NTopic::TTopicDescription> SwitchoverSourceTopic;
     const NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
     TPathId DomainKey;
@@ -1204,6 +1286,7 @@ private:
     ui64 RetryGeneration = 0;
     TPathId DstPathId;
     TActorId Subscriber;
+    TActorId TopicPreparer;
 
 }; // TDstCreator
 

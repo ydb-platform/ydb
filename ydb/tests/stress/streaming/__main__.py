@@ -15,9 +15,11 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=text, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--endpoint', default='localhost:2135', type=str, help="An endpoint to be used")
     parser.add_argument('--database', default=None, type=str, required=True, help='A database to connect')
-    parser.add_argument('--duration', default=10 ** 9, type=int, help='A duration of workload in seconds.')
+    parser.add_argument('--duration', default=10**9, type=int, help='A duration of workload in seconds.')
     parser.add_argument('--partitions-count', default=10, type=int, help='Partitions count.')
-    parser.add_argument('--path', '--prefix', dest='prefix', default='streaming_stress', help='Topic/source name prefix')
+    parser.add_argument(
+        '--path', '--prefix', dest='prefix', default='streaming_stress', help='Topic/table/source name prefix'
+    )
     parser.add_argument(
         '--mon-endpoint',
         '--monitoring-endpoint',

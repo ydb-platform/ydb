@@ -1,6 +1,7 @@
 ydb/core/blob_depot/ut BlobDepotAgentDisconnect.DisconnectOfUncreditedWaiterUnblocksNextWrite
 ydb/core/blobstorage/ddisk/ut_large unittest.[*/*] chunk
 ydb/core/blobstorage/dsproxy/ut_fat TBlobStorageProxyTest.TestPutGetRestoreDropped_CrcNone_ErasureMirror3of4
+ydb/core/blobstorage/nodewarden/ut TBlobStorageWardenTest.DiskBallotCheckpointPreservesPromiseAcrossRestart
 ydb/core/blobstorage/ut_blobstorage GroupAllocation.DiskScopeUniformDistribution
 ydb/core/blobstorage/ut_blobstorage GroupAllocation.HalfRacks
 ydb/core/blobstorage/ut_blobstorage GroupAllocation.PartialDiskScopeMarkdown
@@ -37,6 +38,7 @@ ydb/core/kqp/ut/federated_query/datastreams KqpStreamingQueriesDdl.CheckpointPro
 ydb/core/kqp/ut/federated_query/datastreams KqpStreamingQueriesDdl.CheckpointPropagationAfterSubgraphFinalization-LocalTopics+ModernChannels
 ydb/core/kqp/ut/federated_query/datastreams KqpStreamingQueriesDdl.OffsetsRecoveryAfterManualAndInternalRetry
 ydb/core/kqp/ut/federated_query/datastreams KqpStreamingQueriesDdl.StreamingQueryDdlRetriesUnderSchemeShardRestarts
+ydb/core/kqp/ut/federated_query/scheme KqpSchemeExternalTable.ExternalTableDataSourceUsesLogicalDatabase+enableRelativePaths
 ydb/core/kqp/ut/federated_query/scheme KqpSchemeExternalTable.ExternalTableDataSourceUsesLogicalDatabase-enableRelativePaths
 ydb/core/kqp/ut/olap KqpOlapColumnDefaults.SparsedDefaultChangeViaPlainKeepsValues
 ydb/core/kqp/ut/olap KqpOlapScanCleanup.ColumnDataRequestAfterCleanupDoesNotCrash

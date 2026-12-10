@@ -27,6 +27,7 @@ message TStorageQuery {
     bool GroupByStoragePool = 12;
     // DATABASES only: include aggregate copy metrics for required group copies.
     bool IncludeSyncMetrics = 13;
+    bool IncludeStaticStorageMode = 14;
 }
 
 message TStorageState {
@@ -43,6 +44,7 @@ message TStorageState {
         TGroupSynchronizationResult Groups = 5;
     }
     repeated TOwner Owners = 6;
+    optional EStorageMode StaticStorageMode = 7; // independent of the synchronization report status
 }
 
 message TPileSynchronizationResult {

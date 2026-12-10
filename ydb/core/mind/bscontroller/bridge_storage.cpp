@@ -364,9 +364,13 @@ namespace NKikimr::NBsController {
         const auto& query = ev->Get()->Record;
         auto response = std::make_unique<TEvBlobStorage::TEvControllerQueryBridgeStorageResult>();
         auto& report = response->Record;
+        if (query.GetIncludeStaticStorageMode() && StaticStorageMode != NKikimrBridge::STORAGE_MODE_UNSPECIFIED) {
+            report.SetStaticStorageMode(StaticStorageMode);
+        }
         auto reply = [&] { Send(ev->Sender, response.release(), 0, ev->Cookie); };
         auto fail = [&](Ydb::StatusIds::StatusCode status, const TString& message) {
-            report.Clear(); // no successful prefix or truncation on any failure
+            report.clear_Result(); // no successful prefix or truncation on any failure
+            report.ClearOwners();
             report.SetStatus(status);
             report.SetErrorMessage(message);
             reply();
@@ -520,9 +524,7 @@ namespace NKikimr::NBsController {
                 const auto fallbackPool = query.GetGroupByStoragePool() || (!known && !scopedDatabase)
                     ? poolId : TBoxStoragePoolId{};
                 owner = &owners[{ownerPath, fallbackPool}];
-                const auto mode = pool.BridgeMode ? NKikimrBridge::BRIDGED : NKikimrBridge::ORDINARY;
-                owner->Mode = owner->Mode == NKikimrBridge::STORAGE_MODE_UNSPECIFIED ? mode : owner->Mode == mode ? mode
-                                                                                                                : NKikimrBridge::MIXED;
+                owner->Mode = NBridgeStorage::MergeStorageMode(owner->Mode, pool.BridgeMode);
                 if (query.GetView() == TQuery::DATABASES) {
                     owner->Pools.push_back(poolId);
                     if (!budget.Fits(pool.Name.size() + 64) || !budget.Fits(owner->PoolBytes + pool.Name.size() + 64)) {

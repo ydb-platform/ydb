@@ -3167,6 +3167,7 @@ public:
     };
 
     std::map<TGroupId, TStaticGroupInfo> StaticGroups;
+    NKikimrBridge::EStorageMode StaticStorageMode = NKikimrBridge::STORAGE_MODE_UNSPECIFIED;
 
     struct TStaticVSlotInfo {
         const TVDiskID VDiskId;

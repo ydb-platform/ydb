@@ -69,7 +69,7 @@ private:
         Altering = 2,
         Applied = 3,
         Error = 4,
-        Verifying = 6,
+        Verifying = 5,
     };
 
     struct TSchemaBarrier {

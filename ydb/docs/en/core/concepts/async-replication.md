@@ -150,7 +150,7 @@ With `'UNLIMITED'`, replication uses an [important consumer](datamodel/topic.md#
 
     {{ ydb-short-name }} will replicate all row-based tables that are located in the given directories and subdirectories at the time the asynchronous replication instance is created.
 
-* During asynchronous replication, you cannot [add or delete columns](../yql/reference/syntax/alter_table/columns.md) in the source tables or change column default values with `ALTER COLUMN ... SET DEFAULT` and `ALTER COLUMN ... DROP DEFAULT`, even if the column has no default value, because default value changes are not transferred to the replica.
+* During asynchronous replication, you cannot [add or delete columns](../yql/reference/syntax/alter_table/columns.md) in the source tables.
 * During asynchronous replication, replicas are available only for reading.
 
 ## Error Handling During Asynchronous Replication {#error-handling}
@@ -224,7 +224,7 @@ To complete asynchronous replication, use the [ALTER ASYNC REPLICATION](../yql/r
 When you drop an asynchronous replication instance:
 
 * Changefeeds are deleted in the source tables.
-* After the changefeeds are deleted, you can add and delete columns and change column default values in the source tables again.
+* The source tables are unlocked, and you can add and delete columns again.
 * Optionally, all replicas are deleted.
 * Asynchronous replication instance is deleted.
 

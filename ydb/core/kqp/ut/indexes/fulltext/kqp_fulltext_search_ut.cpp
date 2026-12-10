@@ -3193,7 +3193,7 @@ Y_UNIT_TEST(NgramScanFallback) {
     UpsertTexts(db);
     auto upsert = db.ExecuteQuery(R"sql(
         UPSERT INTO `/Root/Texts` (Key, Text) VALUES
-            (0, NULL), (1, ""), (2, "unrelated"), (500, "ab"), (600, "é");
+            (0, NULL), (1, ""), (2, "unrelated RELEASES!\\ydb"), (500, "ab"), (600, "é");
     )sql", NQuery::TTxControl::NoTx()).ExtractValueSync();
     UNIT_ASSERT_VALUES_EQUAL_C(upsert.GetStatus(), EStatus::SUCCESS, upsert.GetIssues().ToString());
 
@@ -3267,6 +3267,20 @@ Y_UNIT_TEST(NgramScanFallback) {
         UNIT_ASSERT_VALUES_EQUAL(lookup["lookup_by"].GetArraySafe().size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(lookup["lookup_by"][0].GetStringSafe(), "Key");
         UNIT_ASSERT(FindPlanNodeByKv(table["reads"], "type", "FullScan").IsDefined());
+
+        const TString escapedLike = "Text ILIKE $pattern ESCAPE '!'";
+        const std::string pairedEscape = R"(%releases!!\ydb%)";
+        const auto escapedPlan = explain(escapedLike, pairedEscape);
+        const auto escapedFallback = FindPlanNodeByKv(escapedPlan, "IndexSelectionInfo", fallbackInfo);
+        UNIT_ASSERT_VALUES_EQUAL(escapedFallback["Name"].GetStringSafe(), "TableFullScan");
+
+        const auto indexed = execute("fulltext_idx", escapedLike, pairedEscape);
+        CompareYson("[[[2u]]]", FormatResultSetYson(indexed.GetResultSet(0)));
+        AssertTableStats(indexed, "/Root/Texts", {.ExpectedReads = 1});
+        const auto scanned = execute("fulltext_idx", escapedLike, R"(%releases!!!\ydb%)");
+        CompareYson("[[[2u]]]", FormatResultSetYson(scanned.GetResultSet(0)));
+        AssertTableStats(scanned, "/Root/Texts", {.ExpectedReads = 9});
+        AssertTableStats(scanned, postingTable, {.ExpectedReads = 0});
 
         const TString keywords = "FulltextMatch(Text, $pattern)";
         const auto keyOnly = execute("fulltext_idx", keywords, "cats");

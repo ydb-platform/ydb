@@ -729,14 +729,11 @@ TVector<TString> BuildStringMatchTerms(TStringBuf text, TStringBuf mode, std::op
     const bool startsWithAny = mode == "ENDS_WITH" || mode == "CONTAINS";
     const bool endsWithAny = mode == "STARTS_WITH" || mode == "CONTAINS";
     Y_ENSURE(like || mode == "EXACT" || startsWithAny || endsWithAny, "Unknown string match mode: " << mode);
-    // Preserve legacy Re2::PatternFromLike's ignored escapes and avoid unsafe
-    // terms from its escaped-backslash and NUL quoting bugs.
+    // Preserve legacy Re2::PatternFromLike's ignored escapes and NUL quoting.
     if (like && escape) {
         if (*escape == '\0' || *escape == '%' || *escape == '_' || *escape == '\\') {
             escape.reset();
-        } else if (text.find(TString(1, *escape) + '\\') != TStringBuf::npos ||
-            ((*escape == 'x' || *escape == '0') && text.find('\0') != TStringBuf::npos))
-        {
+        } else if ((*escape == 'x' || *escape == '0') && text.find('\0') != TStringBuf::npos) {
             return {};
         }
     }
@@ -874,7 +871,12 @@ TVector<TString> BuildStringMatchTerms(TStringBuf text, TStringBuf mode, std::op
             const char c = text[i];
             if (escape && c == *escape) {
                 if (i + 1 < text.size()) {
-                    literal.push_back(text[++i]);
+                    const char escaped = text[++i];
+                    if (escaped == '\\') {
+                        // Legacy Re2::PatternFromLike keeps the escape active across a backslash.
+                        return {};
+                    }
+                    literal.push_back(escaped);
                 }
             } else if (c == '%' || c == '_') {
                 appendLiteral(true);

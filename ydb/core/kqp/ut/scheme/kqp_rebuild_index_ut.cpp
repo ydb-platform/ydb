@@ -72,7 +72,7 @@ TRebuildIndexCase JsonIndex() {
 
 TKikimrSettings RebuildSettings(bool compact, bool onlineUnique, bool streamWrite) {
     auto settings = TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false);
-    auto& flags = *settings.AppConfig.MutableFeatureFlags();
+    auto& flags = settings.FeatureFlags;
     flags.SetEnableAddUniqueIndex(true);
     flags.SetEnableOnlineAddUniqueIndex(onlineUnique);
     flags.SetEnableFulltextIndex(true);

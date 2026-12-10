@@ -24,8 +24,8 @@ namespace NYql {
 
 Y_UNIT_TEST_SUITE(TYqlExprConstraints) {
 
-void EnableFixedPartitionsByKeysBehavior(TTypeAnnotationContext& types) {
-    types.FixedPartitionsByKeysBehavior = true;
+void EnableFixedPartitionsByKeysAndLMapBehavior(TTypeAnnotationContext& types) {
+    types.FixedPartitionsByKeysAndLMapBehavior = true;
 }
 
 struct TParseAndAnnotateSettings {
@@ -1084,6 +1084,54 @@ Y_UNIT_TEST(SwitchWithMultiOut) {
     CheckConstraint<TMultiConstraintNode>(exprRoot, "Switch", "Multi(1:{},3:{})");
 }
 
+Y_UNIT_TEST(LMapEmptyInput) {
+    for (const auto callable : {"LMap", "OrderedLMap"}) {
+        for (const bool empty : {true, false}) {
+            const auto rows = empty ? "(List (ListType (DataType 'Int32)))" : "(AsList (Int32 '1))";
+            for (const auto output : {"(AsList marker)", "(Just marker)", "(Iterator (AsList marker))"}) {
+                const auto program = Sprintf(R"((
+                    (let rows %s)
+                    (let marker (Int32 '42))
+                    (let result (%s rows (lambda '(stream) %s)))
+                    (let sink (DataSink 'result))
+                    (let world (Write! world sink (Key) result '()))
+                    (return (Commit! world sink))
+                ))", rows, callable, output);
+                TExprContext exprCtx;
+                const auto exprRoot = ParseAndAnnotate(program, exprCtx, {.ConfigureTypes = EnableFixedPartitionsByKeysAndLMapBehavior});
+                CheckConstraint<TEmptyConstraintNode>(exprRoot, callable, empty ? "Empty" : "");
+            }
+        }
+    }
+}
+
+Y_UNIT_TEST(LMapPreservesHandlerConstraints) {
+    const TParseAndAnnotateSettings settings{
+        .ConfigureTypes = EnableFixedPartitionsByKeysAndLMapBehavior,
+        .EnablePeephole = true,
+        .OptimizerFlag = "PromoteExpandLMapOrShuffleByKeys",
+    };
+    for (const auto callable : {"LMap", "OrderedLMap"}) {
+        for (const auto handler : {"rows", "(Take stream (Uint64 '1))"}) {
+            const auto program = Sprintf(R"((
+                (let rows (AssumeDistinct (AssumeUnique
+                    (Unpickle (ListType (StructType '('key (DataType 'Int32))))
+                        (Pickle (AsList (AsStruct '('key (Int32 '42)))))) '('key)) '('key)))
+                (let result (%s rows (lambda '(stream) %s)))
+                (let sink (DataSink 'result))
+                (let world (Write! world sink (Key) result '()))
+                (return (Commit! world sink))
+            ))", callable, handler);
+            TExprContext ctx;
+            const auto root = ParseAndAnnotate(program, ctx, settings);
+            const auto write = FindNode(root, [](const auto& node) { return node->IsCallable("ResWrite!"); });
+            UNIT_ASSERT(write);
+            CheckConstraint<TDistinctConstraintNode>(*write->Child(3), "Distinct((key))");
+            CheckConstraint<TUniqueConstraintNode>(*write->Child(3), "Unique((key))");
+        }
+    }
+}
+
 Y_UNIT_TEST(MultiOutLMapWithEmptyInput) {
     auto s = R"((
 (let res (DataSink 'result))
@@ -1447,7 +1495,7 @@ Y_UNIT_TEST(PartitionsByKeysEmptyConstraint) {
                 (return (Commit! world sink))
             ))";
             TExprContext ctx;
-            const auto root = ParseAndAnnotate(query, ctx, {.ConfigureTypes = EnableFixedPartitionsByKeysBehavior});
+            const auto root = ParseAndAnnotate(query, ctx, {.ConfigureTypes = EnableFixedPartitionsByKeysAndLMapBehavior});
             CheckConstraint<TEmptyConstraintNode>(root, "PartitionsByKeys", emptyInput || emptyHandler ? "Empty" : "");
         }
     }
@@ -1464,7 +1512,7 @@ Y_UNIT_TEST(PartitionsByKeysEmptyInput) {
     ))";
     for (const bool optimize : {false, true}) {
         TExprContext ctx;
-        const auto root = ParseAndAnnotate(query, ctx, {.ConfigureTypes = EnableFixedPartitionsByKeysBehavior, .EnableOptimization = optimize});
+        const auto root = ParseAndAnnotate(query, ctx, {.ConfigureTypes = EnableFixedPartitionsByKeysAndLMapBehavior, .EnableOptimization = optimize});
         const auto write = FindNode(root, [](const TExprNode::TPtr& node) { return node->IsCallable("ResWrite!"); });
         UNIT_ASSERT(write);
         CheckConstraint<TEmptyConstraintNode>(*write->Child(3), "Empty");
@@ -1490,7 +1538,7 @@ Y_UNIT_TEST(PartitionsByKeysPreservesVariantConstraints) {
                 (return (Commit! world sink))
             ))";
             TExprContext ctx;
-            const auto root = ParseAndAnnotate(query, ctx, {.ConfigureTypes = EnableFixedPartitionsByKeysBehavior, .EnablePeephole = peephole});
+            const auto root = ParseAndAnnotate(query, ctx, {.ConfigureTypes = EnableFixedPartitionsByKeysAndLMapBehavior, .EnablePeephole = peephole});
             CheckConstraint<TMultiConstraintNode>(root, "Collect", "Multi(0:{Distinct((key)),Unique((key))},1:{Distinct((key)),Unique((key))})");
         }
     }
@@ -1528,7 +1576,7 @@ Y_UNIT_TEST(ChopperIndependentHandlerPreservesUnique) {
     ))";
     for (const bool optimize : {false, true}) {
         TExprContext ctx;
-        const auto root = ParseAndAnnotate(query, ctx, {.ConfigureTypes = EnableFixedPartitionsByKeysBehavior, .EnableOptimization = optimize});
+        const auto root = ParseAndAnnotate(query, ctx, {.ConfigureTypes = EnableFixedPartitionsByKeysAndLMapBehavior, .EnableOptimization = optimize});
         CheckConstraint<TUniqueConstraintNode>(root, "Collect", "Unique((key))");
     }
 }
@@ -1546,7 +1594,7 @@ Y_UNIT_TEST(PartitionsByKeysIndependentHandlerConstraints) {
             (return (Commit! world sink))
         ))";
         TExprContext ctx;
-        const auto root = ParseAndAnnotate(query, ctx, {.ConfigureTypes = EnableFixedPartitionsByKeysBehavior, .EnablePeephole = peephole});
+        const auto root = ParseAndAnnotate(query, ctx, {.ConfigureTypes = EnableFixedPartitionsByKeysAndLMapBehavior, .EnablePeephole = peephole});
         CheckConstraint<TDistinctConstraintNode>(root, "Collect", "Distinct((key))");
         CheckConstraint<TUniqueConstraintNode>(root, "Collect", "Unique((key))");
     }
@@ -1566,7 +1614,7 @@ Y_UNIT_TEST(PartitionsByKeysIndependentHandlerVariantConstraints) {
             (return (Commit! world sink))
         ))";
         TExprContext ctx;
-        const auto root = ParseAndAnnotate(query, ctx, {.ConfigureTypes = EnableFixedPartitionsByKeysBehavior, .EnablePeephole = peephole});
+        const auto root = ParseAndAnnotate(query, ctx, {.ConfigureTypes = EnableFixedPartitionsByKeysAndLMapBehavior, .EnablePeephole = peephole});
         CheckConstraint<TMultiConstraintNode>(root, "Collect", "Multi(0:{Distinct((key)),Unique((key))},1:{Distinct((key)),Unique((key))})");
     }
 }

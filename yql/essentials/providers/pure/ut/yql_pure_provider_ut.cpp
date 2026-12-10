@@ -23,13 +23,14 @@
 #include <util/string/printf.h>
 #include <util/string/strip.h>
 #include <util/string/builder.h>
+#include <util/string/printf.h>
 
 namespace NYql {
 
 namespace {
 
-void EnableFixedPartitionsByKeysBehavior(TTypeAnnotationContext& types) {
-    types.FixedPartitionsByKeysBehavior = true;
+void EnableFixedPartitionsByKeysAndLMapBehavior(TTypeAnnotationContext& types) {
+    types.FixedPartitionsByKeysAndLMapBehavior = true;
 }
 
 struct TParseAndAnnotateSettings {
@@ -196,6 +197,66 @@ Y_UNIT_TEST(ToFlowPreservesTransitiveScopeCaptures) {
 
 */
 
+Y_UNIT_TEST(LMapEmptyInput) {
+    for (const auto callable : {"LMap", "OrderedLMap"}) {
+        // Each invocation needs its own single-pass output iterator.
+        for (const auto handler : {"(AsList marker)", "(Just marker)", "(Iterator (AsList marker) (DependsOn stream))",
+                                   "(AsList (Length (Collect stream)))", "(Just (Length (Collect stream)))",
+                                   "(Map (Take stream (Uint64 '1)) (lambda '(row) marker))"}) {
+            for (const bool empty : {true, false}) {
+                const auto query = Sprintf(R"((
+                    (let rows (Unpickle (ListType (DataType 'Int32)) (Pickle %s)))
+                    (let input (ForwardList (Filter (ToFlow rows) (lambda '(row) (> row (Int32 '0))))))
+                    (let marker (Uint64 '2))
+                    (let run (lambda '(xs) (%s xs (lambda '(stream) %s))))
+                    (let result '((Apply run rows) (Apply run input)))
+                    (let sink (DataSink 'result))
+                    (let world (Write! world sink (Key) result '()))
+                    (return (Commit! world sink))
+                ))", empty ? "(List (ListType (DataType 'Int32)))" : "(AsList (Int32 '1) (Int32 '2))", callable, handler);
+                const auto data = NYT::NodeFromYsonString(Run(query, {.SExpr = true, .EnabledFlags = {"FixedPartitionsByKeysAndLMapBehavior"}}))[0]["Write"][0]["Data"];
+                UNIT_ASSERT_VALUES_EQUAL(data.AsList().size(), 2u);
+                for (const auto& result : data.AsList()) {
+                    UNIT_ASSERT_VALUES_EQUAL_C(result.AsList().size(), empty ? 0u : 1u, query << NYT::NodeToYsonString(data));
+                    if (!empty) {
+                        UNIT_ASSERT_VALUES_EQUAL(result[0].AsString(), "2");
+                    }
+                }
+            }
+        }
+    }
+}
+
+Y_UNIT_TEST(LMapKeepsAllStreamResults) {
+    for (const auto callable : {"LMap", "OrderedLMap"}) {
+        for (const auto handler : {"(Iterator rows)", "stream"}) {
+            const auto query = Sprintf(R"((
+                (let rows (Unpickle (ListType (DataType 'Int32)) (Pickle (AsList (Int32 '1) (Int32 '2)))))
+                (let result (%s rows (lambda '(stream) %s)))
+                (let sink (DataSink 'result))
+                (let world (Write! world sink (Key) result '()))
+                (return (Commit! world sink))
+            ))", callable, handler);
+            const auto data = NYT::NodeFromYsonString(Run(query, {.SExpr = true, .EnabledFlags = {"FixedPartitionsByKeysAndLMapBehavior"}}))[0]["Write"][0]["Data"];
+            UNIT_ASSERT_C(data == NYT::NodeFromYsonString(R"(["1";"2"])"), NYT::NodeToYsonString(data));
+        }
+    }
+}
+
+Y_UNIT_TEST(LMapDoesNotDrainInputAfterHandlerFinishes) {
+    const auto query = R"((
+        (let rows (Unpickle (ListType (DataType 'Int32)) (Pickle (AsList (Int32 '1) (Int32 '2)))))
+        (let input (Filter (ToFlow rows) (lambda '(x) (Ensure (Bool 'true) (== x (Int32 '1)) (String 'unexpected_second_row)))))
+        (let result (LMap (ForwardList input) (lambda '(stream) (AsList (Length (Collect (Take stream (Uint64 '1))))))))
+        (let sink (DataSink 'result))
+        (let world (Write! world sink (Key) result '()))
+        (return (Commit! world sink))
+    ))";
+    const auto data = NYT::NodeFromYsonString(Run(query, {.SExpr = true, .EnabledFlags = {"FixedPartitionsByKeysAndLMapBehavior"}}))[0]["Write"][0]["Data"];
+    UNIT_ASSERT_VALUES_EQUAL(data.AsList().size(), 1u);
+    UNIT_ASSERT_VALUES_EQUAL(data[0].AsString(), "1");
+}
+
 Y_UNIT_TEST(ChopperSingleGroupEmptyInput) {
     for (const TStringBuf adapter : {"Iterator", "ToFlow"}) {
         for (const bool empty : {true, false}) {
@@ -210,7 +271,7 @@ Y_UNIT_TEST(ChopperSingleGroupEmptyInput) {
                 (let world (Write! world sink (Key) (Collect result) '()))
                 (return (Commit! world sink))
             ))";
-            const auto result = NYT::NodeFromYsonString(Run(query, {.SExpr = true, .EnabledFlags = {"FixedPartitionsByKeysBehavior"}}))[0]["Write"][0]["Data"];
+            const auto result = NYT::NodeFromYsonString(Run(query, {.SExpr = true, .EnabledFlags = {"FixedPartitionsByKeysAndLMapBehavior"}}))[0]["Write"][0]["Data"];
             UNIT_ASSERT_VALUES_EQUAL_C(result.AsList().size(), empty ? 0 : 1, query);
             if (!empty) {
                 UNIT_ASSERT_VALUES_EQUAL(result[0].AsString(), "1");
@@ -233,7 +294,7 @@ void CheckPartitionsByKeysEmptyInput(TStringBuf input, TStringBuf output, bool e
         (let world (Write! world sink (Key) (Collect result) '()))
         (return (Commit! world sink))
     ))";
-    const auto result = NYT::NodeFromYsonString(Run(query, {.SExpr = true, .EnabledFlags = {"FixedPartitionsByKeysBehavior"}}))[0]["Write"][0]["Data"];
+    const auto result = NYT::NodeFromYsonString(Run(query, {.SExpr = true, .EnabledFlags = {"FixedPartitionsByKeysAndLMapBehavior"}}))[0]["Write"][0]["Data"];
     UNIT_ASSERT_VALUES_EQUAL_C(result.AsList().size(), empty ? 0 : (consuming ? 3 : 1), query);
     for (const auto& item : result.AsList()) {
         UNIT_ASSERT_VALUES_EQUAL(item.AsString(), "result");
@@ -256,7 +317,7 @@ Y_UNIT_TEST(PartitionsByKeysChopperKind) {
             (return (Commit! world sink))
         ))";
             TExprContext ctx;
-            const auto root = ParseAndAnnotate(query, ctx, {.ConfigureTypes = EnableFixedPartitionsByKeysBehavior, .EnablePeephole = true});
+            const auto root = ParseAndAnnotate(query, ctx, {.ConfigureTypes = EnableFixedPartitionsByKeysAndLMapBehavior, .EnablePeephole = true});
             const auto partition = FindNode(root, [consuming](const TExprNode::TPtr& node) {
                 return consuming ? node->IsCallable("Chopper") : node->IsCallable("OrderedFlatMap") && node->Head().IsCallable("Take");
             });
@@ -287,10 +348,10 @@ Y_UNIT_TEST(PartitionsByKeysResultType) {
             ))";
             TExprContext ctx;
             if (input == "list" && output != "rows") {
-                ParseAndAnnotate(query, ctx, {.ConfigureTypes = EnableFixedPartitionsByKeysBehavior, .ExpectedError = "PartitionsByKeys handler must return a List for List input"});
+                ParseAndAnnotate(query, ctx, {.ConfigureTypes = EnableFixedPartitionsByKeysAndLMapBehavior, .ExpectedError = "PartitionsByKeys handler must return a List for List input"});
                 continue;
             }
-            const auto root = ParseAndAnnotate(query, ctx, {.ConfigureTypes = EnableFixedPartitionsByKeysBehavior});
+            const auto root = ParseAndAnnotate(query, ctx, {.ConfigureTypes = EnableFixedPartitionsByKeysAndLMapBehavior});
             const auto partition = FindNode(root, [](const TExprNode::TPtr& node) { return node->IsCallable("PartitionsByKeys"); });
             UNIT_ASSERT(partition);
             UNIT_ASSERT_VALUES_EQUAL(partition->GetTypeAnn()->GetKind(), partition->Head().GetTypeAnn()->GetKind());
@@ -310,7 +371,7 @@ Y_UNIT_TEST(PartitionsByKeysRejectsStreamingListHandler) {
                 (return (Commit! world sink))
             ))";
             TExprContext ctx;
-            ParseAndAnnotate(query, ctx, {.ConfigureTypes = EnableFixedPartitionsByKeysBehavior, .ExpectedError = "PartitionsByKeys handler must return a List for List input"});
+            ParseAndAnnotate(query, ctx, {.ConfigureTypes = EnableFixedPartitionsByKeysAndLMapBehavior, .ExpectedError = "PartitionsByKeys handler must return a List for List input"});
         }
     }
 }
@@ -345,7 +406,7 @@ Y_UNIT_TEST(PartitionsByKeysRepeatableList) {
         (let world (Write! world sink (Key) result '()))
         (return (Commit! world sink))
     ))";
-    const auto result = NYT::NodeFromYsonString(Run(query, {.SExpr = true, .EnabledFlags = {"FixedPartitionsByKeysBehavior"}}))[0]["Write"][0]["Data"];
+    const auto result = NYT::NodeFromYsonString(Run(query, {.SExpr = true, .EnabledFlags = {"FixedPartitionsByKeysAndLMapBehavior"}}))[0]["Write"][0]["Data"];
     UNIT_ASSERT_VALUES_EQUAL(result.AsList().size(), 2);
     UNIT_ASSERT_VALUES_EQUAL(result[0].AsString(), "4");
     UNIT_ASSERT_VALUES_EQUAL(result[1].AsString(), "5");
@@ -361,7 +422,7 @@ Y_UNIT_TEST(PartitionsByKeysListResult) {
         (let world (Write! world sink (Key) (Take result (Uint64 '1)) '()))
         (return (Commit! world sink))
     ))";
-    const auto result = NYT::NodeFromYsonString(Run(query, {.SExpr = true, .EnabledFlags = {"FixedPartitionsByKeysBehavior"}}))[0]["Write"][0]["Data"];
+    const auto result = NYT::NodeFromYsonString(Run(query, {.SExpr = true, .EnabledFlags = {"FixedPartitionsByKeysAndLMapBehavior"}}))[0]["Write"][0]["Data"];
     UNIT_ASSERT_VALUES_EQUAL(result.AsList().size(), 1);
     UNIT_ASSERT_VALUES_EQUAL(result[0].AsString(), "2");
 }
@@ -380,7 +441,7 @@ Y_UNIT_TEST(PartitionsByKeysHandlerLength) {
             (let world (Write! world sink (Key) result '()))
             (return (Commit! world sink))
         ))";
-        const auto result = NYT::NodeFromYsonString(Run(query, {.SExpr = true, .EnabledFlags = {"FixedPartitionsByKeysBehavior"}}))[0]["Write"][0]["Data"];
+        const auto result = NYT::NodeFromYsonString(Run(query, {.SExpr = true, .EnabledFlags = {"FixedPartitionsByKeysAndLMapBehavior"}}))[0]["Write"][0]["Data"];
         UNIT_ASSERT_VALUES_EQUAL(result.AsList().size(), count ? 1 : 0);
         if (count) {
             UNIT_ASSERT_VALUES_EQUAL(result[0].AsString(), ToString(count));
@@ -400,7 +461,7 @@ Y_UNIT_TEST(PartitionsByKeysStreamingHandlerStaysLazy) {
             (let world (Write! world sink (Key) (Collect (Take result (Uint64 '1))) '()))
             (return (Commit! world sink))
         ))";
-        const auto result = NYT::NodeFromYsonString(Run(query, {.SExpr = true, .EnabledFlags = {"FixedPartitionsByKeysBehavior"}}))[0]["Write"][0]["Data"];
+        const auto result = NYT::NodeFromYsonString(Run(query, {.SExpr = true, .EnabledFlags = {"FixedPartitionsByKeysAndLMapBehavior"}}))[0]["Write"][0]["Data"];
         UNIT_ASSERT_VALUES_EQUAL(result.AsList().size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(result[0].AsString(), "1");
     }
@@ -420,7 +481,7 @@ Y_UNIT_TEST(PartitionsByKeysIndependentStreamingHandlerStaysLazy) {
                 (let world (Write! world sink (Key) (Collect (Take result (Uint64 '1))) '()))
                 (return (Commit! world sink))
             ))";
-            const auto result = NYT::NodeFromYsonString(Run(query, {.SExpr = true, .EnabledFlags = {"FixedPartitionsByKeysBehavior"}}))[0]["Write"][0]["Data"];
+            const auto result = NYT::NodeFromYsonString(Run(query, {.SExpr = true, .EnabledFlags = {"FixedPartitionsByKeysAndLMapBehavior"}}))[0]["Write"][0]["Data"];
             UNIT_ASSERT_C(result == NYT::NodeFromYsonString(count ? "[\"42\"]" : "[]"), NYT::NodeToYsonString(result));
         }
     }
@@ -439,7 +500,7 @@ Y_UNIT_TEST(PartitionsByKeysRepeatedForwardListArgument) {
             (let world (Write! world sink (Key) (Extend result result) '()))
             (return (Commit! world sink))
         ))";
-        const auto result = NYT::NodeFromYsonString(Run(query, {.SExpr = true, .EnabledFlags = {"FixedPartitionsByKeysBehavior"}}))[0]["Write"][0]["Data"];
+        const auto result = NYT::NodeFromYsonString(Run(query, {.SExpr = true, .EnabledFlags = {"FixedPartitionsByKeysAndLMapBehavior"}}))[0]["Write"][0]["Data"];
         UNIT_ASSERT_VALUES_EQUAL(result.AsList().size(), 4 * count);
         for (ui64 index = 0; index < 4 * count; ++index) {
             UNIT_ASSERT_VALUES_EQUAL(result[index].AsString(), ToString(index % count + 1));
@@ -460,7 +521,7 @@ Y_UNIT_TEST(PartitionsByKeysHandlerRepeatedAccess) {
                 (let world (Write! world sink (Key) (AsList '((Length result) result)) '()))
                 (return (Commit! world sink))
             ))";
-            const auto result = NYT::NodeFromYsonString(Run(query, {.SExpr = true, .EnabledFlags = {"FixedPartitionsByKeysBehavior"}}))[0]["Write"][0]["Data"];
+            const auto result = NYT::NodeFromYsonString(Run(query, {.SExpr = true, .EnabledFlags = {"FixedPartitionsByKeysAndLMapBehavior"}}))[0]["Write"][0]["Data"];
             const auto expected = empty ? R"([["0";[]]])" : R"([["2";["1";"2"]]])";
             UNIT_ASSERT(result == NYT::NodeFromYsonString(expected));
         }
@@ -484,7 +545,7 @@ Y_UNIT_TEST(PartitionsByKeysRepeatedInvocation) {
                     (let world (Write! world sink (Key) result '()))
                     (return (Commit! world sink))
                 ))";
-                const auto result = NYT::NodeFromYsonString(Run(query, {.SExpr = true, .EnabledFlags = {"FixedPartitionsByKeysBehavior"}}))[0]["Write"][0]["Data"];
+                const auto result = NYT::NodeFromYsonString(Run(query, {.SExpr = true, .EnabledFlags = {"FixedPartitionsByKeysAndLMapBehavior"}}))[0]["Write"][0]["Data"];
                 const auto expected = empty ? "[[];[]]" : (consuming ? "[[\"11\";\"12\"];[\"21\";\"22\"]]" : "[[\"10\"];[\"20\"]]");
                 UNIT_ASSERT_C(result == NYT::NodeFromYsonString(expected), query);
             }

@@ -2299,7 +2299,7 @@ initReassignGroups();
 
 var tablets_found;
 var Nodes = {};
-var should_refresh_types = false;
+var lastTypesHtml;
 
 function queryTablets() {
     var storage_pool = $('#tablet_storage_pool').val();
@@ -2637,9 +2637,6 @@ function applySetting(button, name, val, text) {
     showConfirmationModal(
         'Are you sure you want to proceed? ' + text,
         function () {
-            if (name == "DefaultTabletLimit") {
-                should_refresh_types = true;
-            }
             $.ajax({
                 type: 'POST',
                 url: document.URL + '&page=Settings&' + name + '=' + val,
@@ -2671,9 +2668,9 @@ function fillDataShort(result) {
             $('#maxUsage').html(result.MaxUsage);
             $('#objectImbalance').html(result.ObjectImbalance);
             $('#storageScatter').html(result.StorageScatter);
-            if (should_refresh_types) {
+            if (lastTypesHtml !== result.Types) {
                 $('#types').html(result.Types);
-                should_refresh_types = false;
+                lastTypesHtml = result.Types;
             }
 
             $('#resourceTotalCounter').html(result.ResourceTotal.Counter);

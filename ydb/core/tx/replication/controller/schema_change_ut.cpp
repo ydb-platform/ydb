@@ -3638,7 +3638,9 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
             (let key '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
             (return (AsList (SetResult 'Target (SelectRow 'Targets key '('WorkerSetComplete)))))
         ))", worker.ReplicationId(), worker.TargetId()));
-        const auto& column = result.GetValue().GetStruct(0).GetOptional().GetOptional().GetStruct(0);
+        const auto& row = result.GetValue().GetStruct(0).GetOptional();
+        UNIT_ASSERT_C(row.HasOptional(), result.DebugString());
+        const auto& column = row.GetOptional().GetStruct(0);
         return column.HasOptional() && column.GetOptional().GetBool();
     }
 
@@ -3685,6 +3687,7 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
         const auto worker = RejectWorkerRunDuringPause(env, info);
         env.SendAsync(info.ControllerId, new TEvPrivate::TEvCompleteWorkerSet(worker.ReplicationId(), worker.TargetId()));
         DescribeReplication(env, info);
+        UNIT_ASSERT(!ReadPersistedWorkerSetComplete(env, info.ControllerId, worker));
 
         // when
         RequestStandBy(env, info, 705);

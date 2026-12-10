@@ -5,6 +5,7 @@
 #include <ydb/core/tablet_flat/flat_fwd_conf.h>
 #include <ydb/core/tablet_flat/flat_fwd_sieve.h>
 #include <ydb/core/tablet_flat/flat_part_index_iter_iface.h>
+#include <ydb/core/tablet_flat/flat_part_iter.h>
 #include <ydb/core/tablet_flat/flat_writer_blocks.h>
 #include <ydb/core/tablet_flat/shared_cache_pages.h>
 #include <ydb/core/tablet_flat/test/libs/table/test_writer.h>
@@ -35,12 +36,37 @@ namespace {
             return Label_;
         }
 
+        NTable::TPageLocation GetLocation(ui32 pageId) const override {
+            ++LocationReads;
+            return TStorePageCollection::GetLocation(pageId);
+        }
+
+        std::pair<NTable::TPageOffset, NTable::EPage> GetPageOffsetAndType(
+            ui32 pageId) const override
+        {
+            ++OffsetReads;
+            return TStorePageCollection::GetPageOffsetAndType(pageId);
+        }
+
+        NTable::TPageLocation CompleteLocation(
+            ui32 pageId,
+            NTable::TPageOffset offset,
+            NTable::EPage type) const override
+        {
+            ++LocationCompletions;
+            return TStorePageCollection::CompleteLocation(pageId, offset, type);
+        }
+
+        mutable size_t LocationReads = 0;
+        mutable size_t OffsetReads = 0;
+        mutable size_t LocationCompletions = 0;
+
     private:
         const TLogoBlobID Label_;
     };
 
     struct TReadFixture {
-        TReadFixture()
+        explicit TReadFixture(bool v1 = false)
             : Seat(1, TAutoPtr<ITransaction>(new TReadTransaction))
             , Env(Cache, Seat)
         {
@@ -51,6 +77,10 @@ namespace {
             conf.Group(0).PageSize = 128;
             conf.SmallEdge = 8;
             conf.LargeEdge = 128;
+            if (v1) {
+                conf.WriteBTreeIndexV1 = true;
+                conf.WriteBTreeIndexV2 = false;
+            }
             NTable::NTest::TPartCook cook(layout, conf);
             for (ui32 key : xrange(32)) {
                 cook.AddN(key, TString(32, 'x'));
@@ -930,6 +960,76 @@ Y_UNIT_TEST_SUITE(TLegacyPageReadEnv) {
         const auto& pinned = f.Seat.GetPinnedPages().at(collection->Id);
         UNIT_ASSERT_VALUES_EQUAL(pinned.size(), 1);
         UNIT_ASSERT(&pinned.at(location.Offset).PinnedBody == repinned);
+    }
+
+    Y_UNIT_TEST(V1ReadsResolveFullLocationsOnlyOnMiss) {
+        TReadFixture f(true);
+        const auto& meta = f.Part->IndexPages.GetBTree({});
+        UNIT_ASSERT(meta.HasRootV1());
+        UNIT_ASSERT(!meta.HasRootV2());
+        UNIT_ASSERT(meta.LevelCount() > 0);
+
+        const ui32 indexSlot = f.Part->IndexSlot({});
+        const ui32 dataSlot = f.Part->DataSlot({});
+        UNIT_ASSERT_VALUES_EQUAL(indexSlot, dataSlot);
+        auto* indexCollection = f.Part->PageCollections[indexSlot].Get();
+        const auto& descriptor =
+            *CheckedCast<const TReadPageCollection*>(indexCollection->PageCollection.Get());
+
+        auto checkRequest = [&](const TLogoBlobID& id, const NTable::TPageLocation& expected) {
+            const auto requests = f.Env.ObtainToLoad();
+            UNIT_ASSERT_VALUES_EQUAL(requests.size(), 1);
+            const auto& locations = requests.at(id);
+            UNIT_ASSERT_VALUES_EQUAL(locations.size(), 1);
+            UNIT_ASSERT(locations.front().Offset == expected.Offset);
+            UNIT_ASSERT(locations.front().Type == expected.Type);
+            UNIT_ASSERT_VALUES_EQUAL(locations.front().Size, expected.Size);
+            UNIT_ASSERT_VALUES_EQUAL(locations.front().Crc32, expected.Crc32);
+        };
+
+        auto checkReads = [&](size_t offsetReads, size_t completions) {
+            UNIT_ASSERT_VALUES_EQUAL(descriptor.OffsetReads, offsetReads);
+            UNIT_ASSERT_VALUES_EQUAL(descriptor.LocationCompletions, completions);
+            UNIT_ASSERT_VALUES_EQUAL(descriptor.LocationReads, 0);
+        };
+
+        const auto rootLocation = f.Source->Store->GetPageLocation(indexSlot, meta.RootV1PageId());
+        NTable::TPartGroupRowIter coldIndex(f.Part.Get(), &f.Env, {});
+        UNIT_ASSERT(coldIndex.Seek(0) == NTable::EReady::Page);
+        checkRequest(indexCollection->Id, rootLocation);
+        checkReads(1, 1);
+
+        NTable::IPages& pages = f.Env;
+        UNIT_ASSERT_EXCEPTION_CONTAINS(
+            pages.TryGetPageById(f.Part.Get(), meta.RootV1PageId(), {}), yexception,
+            "is requested as a data page");
+        UNIT_ASSERT(f.Env.ObtainToLoad().empty());
+        checkReads(2, 2);
+
+        for (ui32 id : xrange(f.Source->Store->PageCollectionPagesCount(dataSlot))) {
+            const auto type = f.Source->Store->GetPageType(dataSlot, id);
+            if (NTable::NPage::IsIndexPage(type) || type == NTable::EPage::DataPage) {
+                const auto location = f.Source->Store->GetPageLocation(dataSlot, id);
+                auto owner = TSharedPageRef::MakePrivate(
+                    *f.Source->Store->GetPage(dataSlot, location.Offset));
+                f.Cache.AddPage(location.Offset, location.Size, owner, indexCollection);
+            }
+        }
+
+        NTable::TPartGroupRowIter warm(f.Part.Get(), &f.Env, {});
+        UNIT_ASSERT(warm.Seek(0) == NTable::EReady::Data);
+        UNIT_ASSERT_VALUES_EQUAL(warm.GetRowId(), 0);
+        UNIT_ASSERT(f.Env.ObtainToLoad().empty());
+        const size_t pathPages = meta.LevelCount() + 1;
+        checkReads(2 + pathPages, 2);
+
+        f.Seat.ClearPins();
+        const auto& first = f.Locations.front();
+        f.Cache.DropPage(first.Offset, indexCollection);
+        NTable::TPartGroupRowIter coldData(f.Part.Get(), &f.Env, {});
+        UNIT_ASSERT(coldData.Seek(0) == NTable::EReady::Page);
+        checkRequest(indexCollection->Id, first);
+        checkReads(2 + 2 * pathPages, 3);
     }
 
     Y_UNIT_TEST(StickyPinsDoNotChargeTransactionBytes) {

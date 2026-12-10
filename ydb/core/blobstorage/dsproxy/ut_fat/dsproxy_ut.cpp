@@ -3418,7 +3418,7 @@ protected:
                     NKikimr::AppData(ctx)->Counters, "dsproxy_percentile")->GetSubgroup("blobstorageproxy", name);
             TIntrusivePtr<::NMonitoring::TDynamicCounters> overviewGroup = GetServiceCounters(
                     NKikimr::AppData(ctx)->Counters, "dsproxy_overview");
-            Mon = new TBlobStorageGroupProxyMon(group, percentileGroup, overviewGroup, BsInfo, nodeMon, false);
+            Mon = new TBlobStorageGroupProxyMon(group, percentileGroup, overviewGroup, nodeMon, false);
 
             TIntrusivePtr<::NMonitoring::TDynamicCounters> DynCounters = new ::NMonitoring::TDynamicCounters();
             StoragePoolCounters = new NKikimr::TStoragePoolCounters(DynCounters, "", {});

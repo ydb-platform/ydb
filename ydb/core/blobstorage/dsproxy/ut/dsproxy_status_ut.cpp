@@ -69,9 +69,14 @@ Y_UNIT_TEST_SUITE(TDSProxyStatus) {
         // A request buffered before configuration must receive the same error.
         configure(nullptr);
         sendGet();
-        configure(wide);
+        TBlobStorageGroupInfo::TTopology uneven(TErasureType::ErasureMirror3dc, 3, 3, 1);
+        uneven.FailRealms[1].FailDomains.pop_back();
+        TBlobStorageGroupInfo::TDynamicInfo next(env.Info->GroupID, 4);
+        next.ServiceIdForOrderNumber = env.VDisks;
+        next.ServiceIdForOrderNumber.pop_back();
+        configure(MakeIntrusive<TBlobStorageGroupInfo>(std::move(uneven), std::move(next), ""));
         expectGetError();
-        recover(4);
+        recover(5);
     }
 
     Y_UNIT_TEST(SpaceForNewWritesAndStartupQuorum) {

@@ -503,10 +503,9 @@ public:
     }
 
     void NotifyNodeWhiteboard() {
-        ui32 groupId, groupGen;
-        if (Mon->GetGroupIdGen(&groupId, &groupGen)) {
+        if (Info) {
             auto event = std::make_unique<NNodeWhiteboard::TEvWhiteboard::TEvBSGroupStateUpdate>();
-            Mon->SerializeToWhiteboard(event->Record, groupId);
+            Mon->SerializeToWhiteboard(event->Record, Info->GroupID.GetRawId());
             Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), event.release());
         }
     }

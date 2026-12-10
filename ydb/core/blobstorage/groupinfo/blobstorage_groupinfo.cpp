@@ -395,6 +395,28 @@ bool TBlobStorageGroupInfo::TTopology::EqualityCheck(const TTopology &t) {
         TotalVDisks == t.TotalVDisks;
 }
 
+bool TBlobStorageGroupInfo::TTopology::HasValidMirror3dcGeometry() const {
+    if (FailRealms.size() < 3 || FailRealms.front().FailDomains.size() < 3) {
+        return false;
+    }
+    size_t domainsPerRealm = GetNumFailDomainsPerFailRealm();
+    size_t disksPerDomain = GetNumVDisksPerFailDomain();
+    if (!disksPerDomain) {
+        return false;
+    }
+    for (const TFailRealm& realm : FailRealms) {
+        if (realm.FailDomains.size() != domainsPerRealm) {
+            return false;
+        }
+        for (const TFailDomain& domain : realm.FailDomains) {
+            if (domain.VDisks.size() != disksPerDomain) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 void TBlobStorageGroupInfo::TTopology::FinalizeConstruction() {
     // finish construction of topology structure
     ui32 failDomainOrderNumber = 0;
@@ -946,7 +968,8 @@ struct TBlobStorageGroupInfo::TMirror3dcSubgroupCheckers {
 };
 
 void TBlobStorageGroupInfo::InitSubgroupQuorumCheckers() {
-    if (Type.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc || Topology->GetTotalFailRealmsNum() != 3) {
+    if (Type.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc || Topology->GetTotalFailRealmsNum() != 3
+            || !Topology->HasValidMirror3dcGeometry()) {
         return;
     }
     const TMirror3dcGroupState& state = GetMirror3dcState();

@@ -100,7 +100,7 @@ struct TDSProxyEnv {
         TIntrusivePtr<::NMonitoring::TDynamicCounters> overviewGroup = GetServiceCounters(
                 runtime.GetAppData(0).Counters, "dsproxy_overview");
         BSProxyCtxPtr.Reset(new TBSProxyContext(group->GetSubgroup("subsystem", "memproxy")));
-        Mon = new TBlobStorageGroupProxyMon(group, percentileGroup, overviewGroup, Info, nodeMon, false);
+        Mon = new TBlobStorageGroupProxyMon(group, percentileGroup, overviewGroup, nodeMon, false);
         TDsProxyPerPoolCounters perPoolCounters(runtime.GetAppData(nodeIndex).Counters);
         TIntrusivePtr<TStoragePoolCounters> storagePoolCounters = perPoolCounters.GetPoolCounters("pool_name");
         TControlWrapper enablePutBatching(DefaultEnablePutBatching, false, true);

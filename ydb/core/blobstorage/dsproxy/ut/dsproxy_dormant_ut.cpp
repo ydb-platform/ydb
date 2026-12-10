@@ -262,6 +262,43 @@ Y_UNIT_TEST_SUITE(TDSProxyDormantTest) {
         UNIT_ASSERT(!QueryProxyState(runtime, env).IsDormant);
     }
 
+    Y_UNIT_TEST(WhiteboardUpdatesResumeAfterInvalidInitialConfiguration) {
+        using DC = NKikimrBlobStorage::TDataCenterState;
+        using TUpdate = NNodeWhiteboard::TEvWhiteboard::TEvBSGroupStateUpdate;
+        TTestBasicRuntime runtime(1, false);
+        SetupRuntime(runtime);
+        TDSProxyEnv env;
+        env.Configure(runtime, TErasureType::ErasureMirror3dc, 0, 0, TBlobStorageGroupInfo::EEM_NONE,
+            DormantTimeoutDefaultControl, true, {DC::EXCLUDED, DC::EXCLUDED, DC::EXCLUDED});
+        RegisterGroupStatSinks(runtime, env);
+
+        ui32 updates = 0;
+        auto observer = runtime.AddObserver<TUpdate>([&](TUpdate::TPtr& ev) {
+            UNIT_ASSERT(ev->Get()->Record.HasGroupID());
+            UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.GetGroupID(), env.Info->GroupID.GetRawId());
+            UNIT_ASSERT(ev->Get()->Record.HasLatency());
+            ++updates;
+        });
+        SendInvalidPut(runtime, env);
+        TAutoPtr<IEventHandle> handle;
+        auto result = runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvPutResult>(handle);
+        UNIT_ASSERT_VALUES_EQUAL(result->Status, NKikimrProto::ERROR);
+        AdvanceSeconds(runtime, 16);
+        UNIT_ASSERT_VALUES_EQUAL(updates, 0u);
+
+        TBlobStorageGroupInfo::TDynamicInfo dynamic(env.Info->GroupID, 2);
+        dynamic.ServiceIdForOrderNumber = env.VDisks;
+        auto info = MakeIntrusive<TBlobStorageGroupInfo>(env.Info->PickTopology(), std::move(dynamic), "",
+            TMaybe<TKikimrScopeId>{}, NPDisk::DEVICE_TYPE_UNKNOWN);
+        runtime.Send(new IEventHandle(env.RealProxyActorId, env.FakeProxyActorId,
+            new TEvBlobStorage::TEvConfigureProxy(std::move(info), nullptr)));
+        auto state = QueryProxyState(runtime, env);
+        UNIT_ASSERT(state.GroupQueues);
+        DisableQueueSchedules(runtime, state.GroupQueues);
+        AdvanceSeconds(runtime, 16);
+        UNIT_ASSERT_GT(updates, 0u);
+    }
+
     Y_UNIT_TEST(SuspendsAndResumesPeriodicProcesses) {
         TTestBasicRuntime runtime(1, false);
         runtime.SetDispatchTimeout(TDuration::Seconds(1));

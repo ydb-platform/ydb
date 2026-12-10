@@ -786,6 +786,21 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
         UNIT_ASSERT(!checker.CheckQuorumForSubgroup(disks));
     }
 
+    Y_UNIT_TEST(SubgroupGeometryRequiresUniformDomainsAndDisks) {
+        using TTopology = TBlobStorageGroupInfo::TTopology;
+        auto hasChecker = [](TTopology topology) {
+            TBlobStorageGroupInfo info(std::move(topology), TBlobStorageGroupInfo::TDynamicInfo(TGroupId::Zero(), 1), "");
+            return info.HasSubgroupQuorumChecker();
+        };
+        UNIT_ASSERT(!hasChecker(TTopology(TErasureType::ErasureMirror3dc, 3, 0, 0)));
+        UNIT_ASSERT(!hasChecker(TTopology(TErasureType::ErasureMirror3dc, 3, 2, 1)));
+        UNIT_ASSERT(!hasChecker(TTopology(TErasureType::ErasureMirror3dc, 3, 3, 0)));
+        TTopology uneven(TErasureType::ErasureMirror3dc, 3, 3, 2);
+        uneven.FailRealms.back().FailDomains.back().VDisks.pop_back();
+        UNIT_ASSERT(!hasChecker(std::move(uneven)));
+        UNIT_ASSERT(hasChecker(TTopology(TErasureType::ErasureMirror3dc, 3, 4, 2)));
+    }
+
     Y_UNIT_TEST(GenerationStateIsNotTakenFromCachedTopology) {
         const auto oldInfo = MakeInfo({NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::INCLUDED}});
         TBlobStorageGroupInfo::TDynamicInfo dynamic(oldInfo.GroupID, oldInfo.GroupGeneration + 1);

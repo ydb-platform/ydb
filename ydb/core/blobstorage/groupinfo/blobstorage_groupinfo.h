@@ -278,6 +278,7 @@ public:
 
         // Check equality of 2 topologies (for some sanity checks we sometimes need to check equality of topologies)
         bool EqualityCheck(const TTopology &t);
+        bool HasValidMirror3dcGeometry() const;
         // obtain logical fail domain index -- through number for mirror-3-dc and per-ring for other erasures
         ui32 GetFailDomainOrderNumber(const TVDiskIdShort& vdisk) const;
         // get (Short)VDiskId by specified orderNumber (in range 0...TotalVDisks)

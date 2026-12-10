@@ -45,6 +45,7 @@ static THolder<IChangeRecordSerializer> CreateCdcStreamSerializer(const TUserTab
         .Compression = stream.Compression,
         .CompressionLevel = stream.CompressionLevel,
         .WriteRowKeys = stream.PartitioningMode == NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange,
+        .FeatureFlags = AppData()->FeatureFlags,
     }));
 }
 

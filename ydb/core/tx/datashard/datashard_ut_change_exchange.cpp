@@ -2744,7 +2744,7 @@ Y_UNIT_TEST_SUITE(Cdc) {
             R"({"key":[14],"update":{"dynumber_value":".3321e1"}})",
             Sprintf(R"({"key":[15],"update":{"string_value":"%s"}})", Base64Encode("lorem ipsum").c_str()),
             R"({"key":[16],"update":{"utf8_value":"lorem ipsum"}})",
-            TJsonString::Raw(R"({"update":{"json_value":{"numbers":[93.829127966695111,9007199254740991]}},"key":[17]})"),
+            TJsonString::Raw(R"({"update":{"json_value":{"numbers":[93.829127966695111,9007199254740991.0]}},"key":[17]})"),
             TJsonString::Raw(R"({"update":{"jsondoc_value":{"numbers":[1.0000000000000002,10000000000000002,93.829127966695111,9007199254740991]}},"key":[18]})"),
             R"({"key":[19],"update":{"uuid_value":"65df1ec1-a97d-47b2-ae56-3c023da6ee8c"}})",
             R"({"key":[20],"update":{"date32_value":18486}})",
@@ -2761,6 +2761,34 @@ Y_UNIT_TEST_SUITE(Cdc) {
             R"({"key":[31],"update":{"pgtimestamp_value":"2020-01-01 23:30:10"}})",
             R"({"key":[32],"update":{"pgdate_value":"2020-03-01"}})",
         });
+    }
+
+    Y_UNIT_TEST(TogglePreserveJsonTextOnRunningStream) {
+        const auto table = TShardedTableOptions().Columns({
+            {"key", "Uint32", true, false},
+            {"value", "Json", false, false},
+        });
+        TTestTopicEnv env(table, Updates(NKikimrSchemeOp::ECdcStreamFormatJson));
+        auto& client = env.GetClient();
+        const auto result = client.AlterTopic("/Root/Table/Stream", NYdb::NTopic::TAlterTopicSettings()
+            .BeginAddConsumer("user").EndAddConsumer()).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        auto reader = client.CreateReadSession(NYdb::NTopic::TReadSessionSettings()
+            .AppendTopics(std::string{"/Root/Table/Stream"}).ConsumerName("user"));
+
+        const auto writeAndCheck = [&](ui32 key, TStringBuf expectedJson) {
+            ExecSQL(env.GetServer(), env.GetEdgeActor(), TStringBuilder()
+                << "UPSERT INTO `/Root/Table` (key, value) VALUES (" << key << ", CAST('0.1' AS Json));");
+            TopicRunner::WaitForContent(reader.get(), {{TJsonString::Raw(TStringBuilder()
+                << "{\"update\":{\"value\":" << expectedJson << "},\"key\":[" << key << "]}"), {}}});
+        };
+
+        auto& flags = env.GetServer()->GetRuntime()->GetAppData().FeatureFlags;
+        writeAndCheck(1, "0.1");
+        flags.SetEnableCdcPreserveJsonText(false);
+        writeAndCheck(2, "0.10000000000000001");
+        flags.SetEnableCdcPreserveJsonText(true);
+        writeAndCheck(3, "0.1");
     }
 
     Y_UNIT_TEST(StringEscaping) {

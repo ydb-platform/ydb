@@ -2,6 +2,10 @@
 
 #include "datashard_user_table.h"
 
+#include <ydb/core/base/feature_flags.h>
+
+#include <util/generic/singleton.h>
+
 namespace NKikimrClient {
     class TPersQueuePartitionRequest_TCmdWrite;
 }
@@ -38,6 +42,7 @@ struct TChangeRecordSerializerOpts {
     TUserTable::TCdcStream::ECompression Compression = NKikimrSchemeOp::ECdcStreamCompressionNone;
     i32 CompressionLevel = 0;
     bool WriteRowKeys = false;
+    const TFeatureFlags& FeatureFlags = Default<TFeatureFlags>();
 
     static TChangeRecordSerializerOpts DebugOpts();
 };

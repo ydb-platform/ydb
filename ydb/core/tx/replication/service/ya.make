@@ -1,6 +1,7 @@
 LIBRARY()
 
 PEERDIR(
+    contrib/libs/simdjson
     contrib/libs/zstd
     library/cpp/json
     library/cpp/openssl/crypto

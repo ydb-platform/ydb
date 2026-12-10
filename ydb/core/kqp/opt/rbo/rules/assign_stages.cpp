@@ -95,6 +95,14 @@ bool HasColumnScanLayout(const TStage& stage, const TStageGraph& graph) {
     return current->StorageType() == NYql::EStorageType::ColumnStorage;
 }
 
+bool HaveSameShuffleKeyType(const IOperator& left, TInfoUnitId leftKey,
+    const IOperator& right, TInfoUnitId rightKey, TExprContext& ctx)
+{
+    const auto* leftType = left.GetIUType(leftKey, ctx);
+    const auto* rightType = right.GetIUType(rightKey, ctx);
+    return leftType && rightType && IsSameAnnotation(*leftType, *rightType);
+}
+
 TOrderedIUs<> GetMatchingJoinShuffleKeys(TOpJoin& join, bool reuseLeft, TExprContext& ctx) {
     auto& input = *(reuseLeft ? join.GetLeftInput() : join.GetRightInput());
     auto& other = *(reuseLeft ? join.GetRightInput() : join.GetLeftInput());
@@ -120,9 +128,7 @@ TOrderedIUs<> GetMatchingJoinShuffleKeys(TOpJoin& join, bool reuseLeft, TExprCon
             return {};
         }
         const auto otherKey = reuseLeft ? match->second : match->first;
-        const auto* keyType = input.GetIUType(key, ctx);
-        const auto* otherType = other.GetIUType(otherKey, ctx);
-        if (!keyType || !otherType || !IsSameAnnotation(*keyType, *otherType)) {
+        if (!HaveSameShuffleKeyType(input, key, other, otherKey, ctx)) {
             return {};
         }
         otherKeys.Append(otherKey);
@@ -231,6 +237,18 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
         }
         else {
             ReuseJoinInputShuffle(*join, ctx);
+            const auto shuffleEliminated = [](const auto& keys) {
+                return keys && keys->Items().empty();
+            };
+            if ((shuffleEliminated(join->Props.LeftShuffleBy) || shuffleEliminated(join->Props.RightShuffleBy)) &&
+                !std::ranges::all_of(join->JoinKeys.Items(), [&](const auto& pair) {
+                    return HaveSameShuffleKeyType(*join->GetLeftInput(), pair.first, *join->GetRightInput(), pair.second, ctx.ExprCtx);
+                })) {
+                // ColumnShard hashes the original key types. The join can remap
+                // its keys, but that cannot make the scan layouts compatible.
+                join->Props.LeftShuffleBy.reset();
+                join->Props.RightShuffleBy.reset();
+            }
             TOrderedIUs<> leftShuffleKeys;
             TOrderedIUs<> rightShuffleKeys;
             for (const auto& [left, right, equalNulls] : join->JoinKeys.Items()) {
@@ -254,8 +272,8 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
                 }
                 return true;
             };
-            bool leftShuffleEliminated = join->Props.LeftShuffleBy && join->Props.LeftShuffleBy->Items().empty();
-            bool rightShuffleEliminated = join->Props.RightShuffleBy && join->Props.RightShuffleBy->Items().empty();
+            bool leftShuffleEliminated = shuffleEliminated(join->Props.LeftShuffleBy);
+            bool rightShuffleEliminated = shuffleEliminated(join->Props.RightShuffleBy);
             bool alignLeftScan = false;
             bool alignRightScan = false;
             // Defer the shuffle for two scans or for a scan that might match a layout

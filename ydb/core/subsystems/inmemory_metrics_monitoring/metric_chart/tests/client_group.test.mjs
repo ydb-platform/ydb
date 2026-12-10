@@ -33,3 +33,23 @@ test('service queries select sensors by label and old sensor names still resolve
  assert.deepEqual(parseQuery('monium.utils{"sensor"=="tx_proxy/Allocations"}'),
   {metric:'monium.utils',filters:[{label:'sensor',op:'==',value:'tx_proxy/Allocations'}]});
 });
+
+test('display limit applies to live labeled series and their history spans storage pages',async()=>{
+ globalThis.location={href:'http://localhost/actors/metrics'};
+ const field=id=>({name:'monium.utils',labels:[{name:'sensor',value:'ElapsedMicrosecByActivity'},{name:'activity',value:String(id)}]});
+ const page=(id,fields,closedAt)=>({id,name:'monium.page.'+id,fields,labels:[],frontend:'group',readable:true,closed:closedAt!==undefined,closed_at_ms:closedAt});
+ const indices=Array.from({length:16},(_,i)=>i);
+ const lines=[page(1,[field(0)],5000),page(2,indices.map(i=>field(i+100)),20000),
+  page(3,[field(1),field(0)],45000),page(4,[field(0),field(1),...indices.slice(2).map(field)])];
+ const data={3:[[15000,['21','11']],[30000,['22','12']]],4:[[30000,['13','23']],[60000,['14','24']]]};
+ const seen=[];globalThis.fetch=async url=>{
+  const id=Number(url.searchParams.get('line'));seen.push(id);
+  return {ok:true,json:async()=>({timestamp_ms:65000,lines:[{points:data[id].map(([timestamp_ms,values])=>({timestamp_ms,values:id===4?[...values,...indices.slice(2).map(String)]:values}))}]})};
+ };
+ const client=createInMemoryMetricsClient({endpoint:'/actors/metrics'});
+ const {series,limited}=await client.queryMany([{id:'A',metric:'monium.utils',filters:[]}],{catalog:{begin_ms:10000,timestamp_ms:65000,lines}});
+ assert.equal(series.length,16);assert.ok(limited);assert.deepEqual(seen.sort(),[3,4]);
+ assert.deepEqual(series[0].points.map(p=>p.value),[11,13,null,14]);
+ assert.deepEqual(series[1].points.map(p=>p.value),[21,23,null,24]);
+ assert.equal(series[0].closed,false);
+});

@@ -114,7 +114,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardPgTypesInTables) {
         for (const TStringBuf expression : {
             R"(ExprText: "value" Stored: true DependencyColumnNames: ["value"])",
             R"(ExprText: "value" Stored: false DependencyColumnNames: ["value"])",
-            R"(ExprText: "RandomNumber(1)" Stored: true Writable: true)",
+            R"pb(ExprText: "RandomNumber(1)" Stored: true Writable: true)pb",
         }) {
             TestCreateTable(runtime, ++txId, "/MyRoot", TStringBuilder() << R"(
                 Name: "Table"

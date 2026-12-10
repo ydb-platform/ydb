@@ -59,10 +59,12 @@ bool IsValidSchemaChange(const NKikimrReplication::TSchemaChange& schema) {
         }
     }
 
+    THashSet<TString> tablePrimaryKeyColumns;
     for (const auto& key : schema.GetPrimaryKeyColumnNames()) {
         if (!columns.contains(key)) {
             return false;
         }
+        tablePrimaryKeyColumns.insert(key);
     }
 
     THashSet<TString> indexes;
@@ -71,16 +73,8 @@ bool IsValidSchemaChange(const NKikimrReplication::TSchemaChange& schema) {
             return false;
         }
 
-        THashSet<TString> indexColumns;
-        for (const auto& name : index.GetIndexColumns()) {
-            if (!columns.contains(name) || !indexColumns.insert(name).second) {
-                return false;
-            }
-        }
-        for (const auto& name : index.GetDataColumns()) {
-            if (!columns.contains(name) || !indexColumns.insert(name).second) {
-                return false;
-            }
+        if (!IsValidIndexColumns(index, columns, tablePrimaryKeyColumns)) {
+            return false;
         }
     }
 

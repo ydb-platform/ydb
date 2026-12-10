@@ -8,12 +8,12 @@ struct Datum;
 } // namespace arrow
 
 namespace NYql::NPureCalc {
-class IWorker;
+class TWorker;
 
 extern const TStringBuf PurecalcBlockColumnLength;
 
 // The worker allocator must be attached while creating or accessing blocks.
-NKikimr::NUdf::TUnboxedValue MakeArrowBlock(IWorker& worker, arrow::Datum datum);
+NKikimr::NUdf::TUnboxedValue MakeArrowBlock(TWorker& worker, arrow::Datum datum);
 // Untracking allows returned buffers to outlive the worker that allocated them.
 arrow::Datum ExportArrowBlock(NKikimr::NUdf::TUnboxedValuePod value, bool untrack = false);
 } // namespace NYql::NPureCalc

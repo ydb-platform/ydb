@@ -3,6 +3,7 @@
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/tablet_helpers.h>
+#include <ydb/core/tx/datashard/build_index/generated_column.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/schemeshard/index/build_index.h>
 #include <ydb/core/tx/tx.h>
@@ -29,6 +30,7 @@
 #include <util/generic/scope.h>
 #include <util/string/join.h>
 
+#include <algorithm>
 #include <initializer_list>
 #include <iterator>
 
@@ -1974,6 +1976,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             .SetWithSampleTables(false).SetUseRealThreads(false));
         auto client = kikimr.GetQueryClient();
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        runtime.GetAppData().DataShardConfig.MutableGeneratedColumnBuild()->SetMaxEvaluationBatchRows(2);
         const auto exec = [&](const TString& query) {
             return ExecuteOnRuntime(kikimr, client, query);
         };
@@ -2022,7 +2025,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         auto scans = runtime.AddObserver<TEvDataShard::TEvBuildIndexCreateRequest>([&](const auto& event) {
             auto& record = event->Get()->Record;
             if (IsGeneratedScan(record)) {
-                // Acknowledge the first two-row batch before the scan evaluates k=5.
+                // Flush an upload after the first two evaluated rows.
                 record.MutableScanSettings()->SetMaxBatchRows(1);
                 buildId = record.GetId();
                 shardId = record.GetTabletId();
@@ -2042,6 +2045,11 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                 UNIT_ASSERT_C(!acknowledgedKeys.empty(), "Evaluation failed before any acknowledged upload");
                 failedAfterAcknowledgement = true;
             }
+        });
+        TBlockEvents<NDataShard::TEvGeneratedColumn::TEvEvaluateBatch> failingEvaluation(runtime, [](const auto& event) {
+            return std::ranges::any_of(event->Get()->Rows, [](const auto& row) {
+                return row.Key.GetCells().front().template AsValue<i32>() == 5;
+            });
         });
         TBlockEvents<TEvDataShard::TEvUploadRowsRequest> uploads(runtime, [](const auto& event) {
             return event->Get()->Record.HasFillIfUnset();
@@ -2064,11 +2072,15 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             UNIT_ASSERT_VALUES_EQUAL(TSerializedCellVec(row.GetValueColumns()).GetCells().at(0).AsValue<i32>(), key * 10 + 2);
         }
 
-        uploads.Unblock(1);
+        uploads.Stop().Unblock();
+        runtime.WaitFor("first upload acknowledged and failing evaluation blocked", [&] {
+            return !acknowledgedKeys.empty() && !failingEvaluation.empty();
+        }, TDuration::Seconds(30));
+        failingEvaluation.Stop().Unblock();
+
         runtime.WaitFor("late evaluation failure after an acknowledged upload", [&] {
             return failedAfterAcknowledgement;
         }, TDuration::Seconds(30));
-        uploads.Stop().Unblock();
         const auto rejected = kikimr.RunCall([&] { return altered.GetValueSync(); });
         UNIT_ASSERT(!rejected.IsSuccess());
         UNIT_ASSERT_STRING_CONTAINS(rejected.GetIssues().ToString(), "late generated value");

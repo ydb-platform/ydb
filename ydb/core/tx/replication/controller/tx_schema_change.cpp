@@ -6,7 +6,6 @@
 #include <ydb/core/protos/change_exchange.pb.h>
 #include <ydb/core/tx/replication/common/family_settings.h>
 #include <ydb/core/tx/replication/common/schema_change.h>
-#include <ydb/core/tx/replication/controller/protos/checksum.pb.h>
 #include <ydb/core/tx/replication/controller/protos/schema_barrier.pb.h>
 
 #include <contrib/libs/zstd/include/zstd.h>
@@ -883,7 +882,7 @@ void TController::StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, co
     auto* target = FindTarget(id);
     auto replication = Find(key.first);
     auto it = SchemaBarriers.find(key);
-    if (!target || !replication || it == SchemaBarriers.end() || it->second.ChecksumReplayPending) {
+    if (!target || !replication || it == SchemaBarriers.end()) {
         return;
     }
 
@@ -892,19 +891,8 @@ void TController::StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, co
     }
 
     if (it->second.Schema.HasChecksumCheckpoint()) {
-        const auto& control = it->second.Schema.GetChecksumCheckpoint().GetMeta();
-        const TRowVersion version(control.GetSnapshotStep(), control.GetSnapshotTxId());
-        if (const auto* attempt = ChecksumStates.at(key).GetAttempts().FindPtr(version)) {
-            if (attempt->HasFinishedAtUs() || attempt->HasDestinationSnapshot()) {
-                // The snapshot or terminal status is already durable. Just wake the target's pending barrier.
-                it->second.ChecksumReplayPending = true;
-                ctx.Send(ctx.SelfID, new TEvPrivate::TEvSchemaChangeDstAlterResult(key.first, key.second, 0));
-            } else {
-                const auto actor = ctx.Register(NChecksum::CreateSnapshot(
-                    ctx.SelfID, replication->GetDatabase(), target->GetDstPath(), TInstant::MicroSeconds(attempt->GetDeadlineUs())));
-                SchemaChangeDstAlterers.emplace(key, actor);
-            }
-        }
+        StartChecksumSnapshot(
+            key, TRowVersion::FromProto(it->second.Schema.GetVersion()), replication->GetDatabase(), target->GetDstPath(), ctx);
         return;
     }
 
@@ -926,10 +914,6 @@ void TController::StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, co
 }
 
 void TController::StopSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, const TActorContext& ctx) {
-    if (auto* barrier = SchemaBarriers.FindPtr(key)) {
-        barrier->ChecksumReplayPending = false;
-    }
-
     const auto it = SchemaChangeDstAlterers.find(key);
     if (it == SchemaChangeDstAlterers.end()) {
         return;
@@ -1068,12 +1052,25 @@ void TController::RunTxSchemaChangeWorkerDataEnd(const TWorkerId& id, const TAct
     Execute(new TTxSchemaChangeWorkerDataEnd(this, id), ctx);
 }
 
+void TController::TSchemaBarrierRelease::Prepare(
+    const std::pair<ui64, ui64>& key, TSchemaBarrier& barrier, ESchemaBarrierPhase phase, NIceDb::TNiceDb& db) {
+    barrier.Phase = phase;
+    db.Table<Schema::Targets>().Key(key.first, key.second).Update(NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(static_cast<ui8>(phase)));
+    Change = barrier.Schema;
+    for (const auto& worker : barrier.ExpectedWorkers) {
+        Workers.emplace_back(worker, barrier.WorkerOffsets.at(worker));
+    }
+}
+
+void TController::TSchemaBarrierRelease::Send(TController& controller, const TActorContext& ctx) const {
+    for (const auto& [worker, offset] : Workers) {
+        controller.SendSchemaChangeResult(worker, Change, offset, false, false, ctx);
+    }
+}
+
 class TController::TTxSchemaChangeDstAlterResult : public TTxBase {
     TEvPrivate::TEvSchemaChangeDstAlterResult::TPtr Event;
-    TVector<TWorkerId> Release;
-    THashMap<TWorkerId, ui64> ReleaseOffsets;
-    NKikimrReplication::TSchemaChange Schema;
-    bool AwaitPostSchemaHeartbeats = false;
+    TSchemaBarrierRelease Release;
     bool RestartAlter = false;
     bool Failed = false;
 
@@ -1094,24 +1091,16 @@ public:
         return TXTYPE_SCHEMA_CHANGE_REPORT;
     }
 
-    bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
+    bool Execute(TTransactionContext& txc, const TActorContext&) override {
         const auto key = std::make_pair(Event->Get()->ReplicationId, Event->Get()->TargetId);
         auto it = Self->SchemaBarriers.find(key);
         if (it == Self->SchemaBarriers.end()) {
             return true;
         }
 
-        const bool replay = Event->Sender == Self->SelfId();
-        if (replay) {
-            if (!it->second.ChecksumReplayPending) {
-                return true;
-            }
-            it->second.ChecksumReplayPending = false;
-        } else {
-            const auto alterer = Self->SchemaChangeDstAlterers.find(key);
-            if (alterer == Self->SchemaChangeDstAlterers.end() || alterer->second != Event->Sender) {
-                return true;
-            }
+        const auto alterer = Self->SchemaChangeDstAlterers.find(key);
+        if (alterer == Self->SchemaChangeDstAlterers.end() || alterer->second != Event->Sender) {
+            return true;
         }
 
         if (it->second.Phase != ESchemaBarrierPhase::Altering || it->second.DstAlterTxId != Event->Get()->DstAlterTxId) {
@@ -1133,11 +1122,6 @@ public:
             if (!ready) {
                 return false;
             }
-        }
-
-        if (it->second.Schema.HasChecksumCheckpoint() && !replay) {
-            Self->SaveChecksumSnapshot(key, Event->Get()->ChecksumSnapshot,
-                Event->Get()->ChecksumSnapshotStatus, db, ctx.Now());
         }
 
         if (!Event->Get()->IsSuccess()) {
@@ -1228,17 +1212,10 @@ public:
             }
         }
 
-        AwaitPostSchemaHeartbeats = replication && IsGlobalConsistency(*replication);
-        it->second.Phase = AwaitPostSchemaHeartbeats
-            ? ESchemaBarrierPhase::Verifying
-            : ESchemaBarrierPhase::Applied;
-        Schema.CopyFrom(it->second.Schema);
-        Release.assign(it->second.ExpectedWorkers.begin(), it->second.ExpectedWorkers.end());
-        ReleaseOffsets = it->second.WorkerOffsets;
-        db.Table<Schema::Targets>().Key(key.first, key.second).Update(
-            NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(static_cast<ui8>(it->second.Phase)));
+        const bool awaitPostSchemaHeartbeats = replication && IsGlobalConsistency(*replication);
+        Release.Prepare(key, it->second, awaitPostSchemaHeartbeats ? ESchemaBarrierPhase::Verifying : ESchemaBarrierPhase::Applied, db);
 
-        if (AwaitPostSchemaHeartbeats) {
+        if (awaitPostSchemaHeartbeats) {
             // Require a quorum strictly newer than the schema DDL. Persisting
             // the reset prevents recovery from accepting the old quorum.
             Self->WorkersWithHeartbeat.clear();
@@ -1281,9 +1258,7 @@ public:
             replication->Progress(ctx);
         }
 
-        for (const auto& id : Release) {
-            Self->SendSchemaChangeResult(id, Schema, ReleaseOffsets.at(id), false, false, ctx);
-        }
+        Release.Send(*Self, ctx);
 
         Self->ProgressChecksumsAndAlters(ctx);
         Self->RunTxIndexBuild(ctx);

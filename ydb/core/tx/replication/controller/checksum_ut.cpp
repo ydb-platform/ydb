@@ -1222,6 +1222,52 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         UNIT_ASSERT(!result.last_results_size());
     }
 
+    Y_UNIT_TEST(SourceFailureDuringSnapshotAcquisition) {
+        TEnv env(ChecksumFlags(), true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        const auto info = StartReplication(env);
+        const auto run = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+        const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
+        AttachWorkers(env, info.ControllerId, { worker });
+        env.SendAsync(info.ControllerId, new TEvPrivate::TEvCompleteWorkerSet(worker.ReplicationId(), worker.TargetId()));
+
+        const auto controller = ResolveTablet(runtime, info.ControllerId);
+        TBlockEvents<NChecksum::TEvSnapshot> holdSnapshot(runtime, [&](const auto& ev) {
+            return ev->Recipient == controller;
+        });
+        const auto checkpoint = Checkpoint();
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(worker, checkpoint));
+        runtime.WaitFor("destination snapshot", [&] {
+            return !holdSnapshot.empty();
+        }, TDuration::Seconds(10));
+        UNIT_ASSERT_VALUES_EQUAL(holdSnapshot.front()->Get()->Status, Ydb::StatusIds::SUCCESS);
+        const auto snapshot = holdSnapshot.front()->Get()->Snapshot;
+
+        auto failure = checkpoint;
+        SetResult(failure, Ydb::StatusIds::CANCELLED);
+        ReportAndCompleteChecksum(env, info.ControllerId, worker, failure);
+        const auto status = DescribeReplication(env, info)->Get()->Record.GetTargets(0).GetChecksumStatus();
+        UNIT_ASSERT_VALUES_EQUAL(status.status(), Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT(status.has_finished_at());
+        UNIT_ASSERT_VALUES_EQUAL(status.last_results_size(), 0);
+
+        bool discarded = false;
+        auto observeDiscard = runtime.AddObserver<TEvTxUserProxy::TEvProposeTransaction>([&](auto& ev) {
+            const auto& discard = ev->Get()->Record.GetTransaction().GetDiscardVolatileSnapshot();
+            discarded |= discard.GetSnapshotStep() == snapshot.Step && discard.GetSnapshotTxId() == snapshot.TxId;
+        });
+        holdSnapshot.Stop().Unblock();
+        const auto release = runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender(), TDuration::Seconds(10));
+        UNIT_ASSERT(release);
+        UNIT_ASSERT(release->Get()->Record.GetSchema().HasChecksumCheckpoint());
+        CompleteSchemaChange(env, info.ControllerId, worker, checkpoint);
+        runtime.WaitFor("discard of late destination snapshot", [&] {
+            return discarded;
+        }, TDuration::Seconds(30));
+        const auto described = DescribeReplication(env, info);
+        UNIT_ASSERT_VALUES_EQUAL(described->Get()->Record.GetTargets(0).GetChecksumStatus().SerializeAsString(), status.SerializeAsString());
+    }
+
     Y_UNIT_TEST(RecoverPartiallyCollectedCheckpoint) {
         TEnv env{ ChecksumFlags() };
         const auto info = StartReplication(env);

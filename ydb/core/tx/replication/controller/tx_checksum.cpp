@@ -262,14 +262,6 @@ TController::ECheckpointReport TController::ObserveChecksumCheckpoint(
     return ECheckpointReport::ReplyToWorker;
 }
 
-void TController::SaveChecksumSnapshot(const TKey& key, TRowVersion snapshot,
-        Ydb::StatusIds::StatusCode status, NIceDb::TNiceDb& db, TInstant now) {
-    const auto version = TRowVersion::FromProto(SchemaBarriers.at(key).Schema.GetVersion());
-    TChecksumAttempt attempt{ ChecksumStates.at(key).Records->Attempts.at(version) };
-    attempt.RegisterSnapshot(snapshot, status);
-    SaveChecksumAttempt(key, version, attempt, db, now);
-}
-
 bool TController::AbortChecksums(const TReplication& replication, NIceDb::TNiceDb& db, TInstant now) {
     bool aborted = false;
     for (auto* target : replication.GetTargets()) {
@@ -399,17 +391,94 @@ void TController::ProgressChecksumsAndAlters(const TActorContext& ctx) {
     }
 }
 
-void TController::Handle(NChecksum::TEvSnapshot::TPtr& ev, const TActorContext& ctx) {
-    for (const auto& [key, actor] : SchemaChangeDstAlterers) {
-        if (actor != ev->Sender) {
-            continue;
+class TController::TTxChecksumSnapshot: public TTxBase {
+    const TKey Key;
+    const TRowVersion Version;
+    NChecksum::TEvSnapshot::TPtr Event;
+    TSchemaBarrierRelease Release;
+
+public:
+    TTxChecksumSnapshot(TController* self, const TKey& key, TRowVersion version, NChecksum::TEvSnapshot::TPtr event = {})
+        : TTxBase("TxChecksumSnapshot", self)
+        , Key(key)
+        , Version(version)
+        , Event(std::move(event))
+    {
+    }
+
+    TTxType GetTxType() const override {
+        return TXTYPE_CHECKSUM;
+    }
+
+    bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
+        auto* barrier = Self->SchemaBarriers.FindPtr(Key);
+        if (!barrier || barrier->Phase != ESchemaBarrierPhase::Altering || !barrier->Schema.HasChecksumCheckpoint() ||
+            TRowVersion::FromProto(barrier->Schema.GetVersion()) != Version || Self->ReplicationsWithSourceOffsetMismatch.contains(Key.first)) {
+            return true;
+        }
+        auto* state = Self->ChecksumStates.FindPtr(Key);
+        auto* stored = state ? state->Records->Attempts.FindPtr(Version) : nullptr;
+        if (!stored) {
+            return true;
         }
 
-        auto event = MakeHolder<TEvPrivate::TEvSchemaChangeDstAlterResult>(key.first, key.second, 0);
-        event->ChecksumSnapshot = ev->Get()->Snapshot;
-        event->ChecksumSnapshotStatus = ev->Get()->Status;
-        ctx.Send(new IEventHandle(SelfId(), actor, event.Release()));
-        return;
+        NIceDb::TNiceDb db(txc.DB);
+        const auto* actor = Self->SchemaChangeDstAlterers.FindPtr(Key);
+        if (Event) {
+            if (!actor || *actor != Event->Sender) {
+                return true;
+            }
+            TChecksumAttempt attempt{ *stored };
+            attempt.RegisterSnapshot(Event->Get()->Snapshot, Event->Get()->Status);
+            Self->SaveChecksumAttempt(Key, Version, attempt, db, ctx.Now());
+        } else if (actor || (!stored->HasDestinationSnapshot() && !stored->HasFinishedAtUs())) {
+            return true;
+        }
+        Release.Prepare(Key, *barrier, ESchemaBarrierPhase::Applied, db);
+        return true;
+    }
+
+    void Complete(const TActorContext& ctx) override {
+        if (Event) {
+            auto it = Self->SchemaChangeDstAlterers.find(Key);
+            if (it != Self->SchemaChangeDstAlterers.end() && it->second == Event->Sender) {
+                Self->SchemaChangeDstAlterers.erase(it);
+            }
+        }
+        if (Release.Change.HasVersion()) {
+            if (auto replication = Self->Find(Key.first)) {
+                replication->Progress(ctx);
+            }
+            Release.Send(*Self, ctx);
+            Self->ProgressChecksumsAndAlters(ctx);
+            Self->RunTxIndexBuild(ctx);
+            Self->RunTxHeartbeat(ctx);
+        }
+    }
+};
+
+void TController::StartChecksumSnapshot(
+    const TKey& key, TRowVersion version, const TString& database, const TString& path, const TActorContext& ctx) {
+    if (const auto* attempt = ChecksumStates.at(key).GetAttempts().FindPtr(version)) {
+        if (attempt->HasFinishedAtUs() || attempt->HasDestinationSnapshot()) {
+            // Recover an Altering barrier using its durable outcome, including a failure without a snapshot.
+            Execute(new TTxChecksumSnapshot(this, key, version), ctx);
+        } else {
+            const auto actor =
+                ctx.Register(NChecksum::CreateSnapshot(ctx.SelfID, database, path, TInstant::MicroSeconds(attempt->GetDeadlineUs())));
+            SchemaChangeDstAlterers.emplace(key, actor);
+        }
+    }
+}
+
+void TController::Handle(NChecksum::TEvSnapshot::TPtr& ev, const TActorContext& ctx) {
+    for (const auto& [key, actor] : SchemaChangeDstAlterers) {
+        if (actor == ev->Sender) {
+            if (const auto* barrier = SchemaBarriers.FindPtr(key); barrier && barrier->Schema.HasChecksumCheckpoint()) {
+                Execute(new TTxChecksumSnapshot(this, key, TRowVersion::FromProto(barrier->Schema.GetVersion()), ev), ctx);
+            }
+            return;
+        }
     }
 }
 

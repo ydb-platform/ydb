@@ -92,7 +92,6 @@ private:
         THashMap<TWorkerId, ui64> WorkerOffsets;
         ui64 DstAlterTxId = 0;
         TVector<ui64> WriteTxIdsBeforeSchemaChange;
-        bool ChecksumReplayPending = false;
 
         const TVector<ui64>& FreezeWriteTxIdsBeforeSchemaChange(const TAssignedTxIds& assignedTxIds);
 
@@ -124,6 +123,14 @@ private:
             return IsInProgress()
                 || (Phase == ESchemaBarrierPhase::Applied && !AreAllWorkersCompleted());
         }
+    };
+
+    struct TSchemaBarrierRelease {
+        NKikimrReplication::TSchemaChange Change;
+        TVector<std::pair<TWorkerId, ui64>> Workers;
+
+        void Prepare(const std::pair<ui64, ui64>& key, TSchemaBarrier& barrier, ESchemaBarrierPhase phase, NIceDb::TNiceDb& db);
+        void Send(TController& controller, const TActorContext& ctx) const;
     };
 
 public:
@@ -282,6 +289,7 @@ private:
     class TTxRemoveWorker;
     class TTxCompleteWorkerSet;
     class TTxChecksum;
+    class TTxChecksumSnapshot;
     class TTxSchemaChangeReport;
     class TTxSchemaChangeWorkerDataEnd;
     class TTxSchemaChangeDstAlterTxId;
@@ -333,8 +341,8 @@ private:
         const std::pair<ui64, ui64>& key, const NKikimrReplication::TSchemaChange& schema, NIceDb::TNiceDb& db, TInstant now);
     void ObserveChecksumResult(
         const std::pair<ui64, ui64>& key, const NKikimrReplication::TSchemaChange& schema, NIceDb::TNiceDb& db, TInstant now);
-    void SaveChecksumSnapshot(const std::pair<ui64, ui64>& key, TRowVersion snapshot,
-        Ydb::StatusIds_StatusCode status, NIceDb::TNiceDb& db, TInstant now);
+    void StartChecksumSnapshot(
+        const std::pair<ui64, ui64>& key, TRowVersion version, const TString& database, const TString& path, const TActorContext& ctx);
     struct TChecksumAttempt;
     void SaveChecksumAttempt(const std::pair<ui64, ui64>& key, TRowVersion version, TChecksumAttempt attempt, NIceDb::TNiceDb& db, TInstant now);
     bool HasChecksumReads(const std::pair<ui64, ui64>& key) const;

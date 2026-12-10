@@ -4794,7 +4794,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         CheckSourceDropIndex(NKikimrSchemeOp::EIndexTypeGlobal, true, false, true);
     }
 
-    Y_UNIT_TEST(ShouldStopTableWorkersWhenIndexTargetFailsWithRowConsistency) {
+    Y_UNIT_TEST_TWIN(ShouldStopIndexedTableWorkersWhenOneOfItsTargetsFailsWithRowConsistency, IndexFails) {
         // given
         TFeatureFlags flags;
         flags.SetEnableChangefeedsOnIndexTables(true);
@@ -4813,18 +4813,25 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
             }
         }
         UNIT_ASSERT(base && index);
-        AttachWorkers(env, info.ControllerId, {*base, *index});
-        DescribeReplication(env, info);
+        const auto failed = IndexFails ? *index : *base;
+        const auto other = IndexFails ? *base : *index;
+        const auto failedSibling = RegisterSecondWorkerAndCompleteSet(env, info.ControllerId, failed);
 
         // when
-        env.SendAsync(info.ControllerId, new TEvService::TEvWorkerStatus(*index,
+        env.SendAsync(info.ControllerId, new TEvService::TEvWorkerStatus(failed,
             NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED,
-            NKikimrReplication::TEvWorkerStatus::REASON_ERROR, "index topic not found"));
+            NKikimrReplication::TEvWorkerStatus::REASON_ERROR, "topic not found"));
 
         // then
-        const auto stop = env.GetRuntime().GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(30));
-        UNIT_ASSERT_C(stop, "The base table worker was not stopped after its index target failed");
-        UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(stop->Get()->Record.GetWorker()), *base);
+        THashSet<TWorkerId> stopped;
+        for (ui32 i = 0; i < 2; ++i) {
+            const auto stop = env.GetRuntime().GrabEdgeEvent<TEvService::TEvStopWorker>(
+                env.GetSender(), TDuration::Seconds(30));
+            UNIT_ASSERT_C(stop, "Only " << stopped.size() << " workers of the table were stopped");
+            stopped.insert(TWorkerId::Parse(stop->Get()->Record.GetWorker()));
+        }
+        UNIT_ASSERT(stopped.contains(other));
+        UNIT_ASSERT(stopped.contains(failedSibling));
     }
 
     Y_UNIT_TEST(IndexRetryPolicySurvivesControllerRestartAndFlagChange) {

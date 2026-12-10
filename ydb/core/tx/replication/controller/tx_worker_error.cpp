@@ -15,7 +15,7 @@ class TController::TTxWorkerError: public TTxBase {
     bool HoldWorker = false;
     static constexpr TDuration HeldRecheckDelay = TDuration::Seconds(5);
     bool StopReplicationWorkers = false;
-    THashSet<ui64> TableTargetsToStop;
+    THashSet<ui64> IndexedTableTargets;
 
 public:
     explicit TTxWorkerError(TController* self, const TWorkerId& id, const TString& error, bool sourceOffsetMismatch, TMaybe<ui64> sourceCommittedOffset)
@@ -119,16 +119,19 @@ public:
             {"error", Error});
 
         StopReplicationWorkers = replication->GetConfig().HasTransferSpecific();
-        if (target->GetKind() == TReplication::ETargetKind::IndexTable
-            && replication->GetConfig().GetConsistencySettings().GetLevelCase()
-                != NKikimrReplication::TConsistencySettings::kGlobal)
+        const auto* table = target->GetKind() == TReplication::ETargetKind::IndexTable
+            ? replication->FindBaseTableTarget(*target)
+            : target;
+        if (table && table->GetKind() == TReplication::ETargetKind::Table
+            && !replication->GetConfig().GetConsistencySettings().HasGlobal())
         {
-            if (const auto* table = replication->FindBaseTableTarget(*target)) {
-                for (const auto* sibling : replication->GetTargets()) {
-                    if (sibling == table || replication->FindBaseTableTarget(*sibling) == table) {
-                        TableTargetsToStop.insert(sibling->GetId());
-                    }
+            for (const auto* sibling : replication->GetTargets()) {
+                if (replication->FindBaseTableTarget(*sibling) == table) {
+                    IndexedTableTargets.insert(sibling->GetId());
                 }
+            }
+            if (IndexedTableTargets) {
+                IndexedTableTargets.insert(table->GetId());
             }
         }
         target->SetDstState(TReplication::EDstState::Error);
@@ -205,10 +208,10 @@ public:
             Self->ScheduleProcessQueues();
         }
 
-        if (TableTargetsToStop) {
+        if (IndexedTableTargets) {
             for (const auto& [id, worker] : Self->Workers) {
                 if (id == WorkerId || id.ReplicationId() != WorkerId.ReplicationId()
-                    || !TableTargetsToStop.contains(id.TargetId()) || !worker.HasSession())
+                    || !IndexedTableTargets.contains(id.TargetId()) || !worker.HasSession())
                 {
                     continue;
                 }

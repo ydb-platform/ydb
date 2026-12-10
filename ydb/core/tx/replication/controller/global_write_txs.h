@@ -78,6 +78,7 @@ public:
         const TIndexBuilds& indexBuilds,
         ui64 committingWriteTxId,
         const TRowVersion& alreadyCommittedVersion);
+    TWriteTxAssignment AssignSharedWriteTx(const TPendingWriteVersions& pendingVersions);
     std::optional<TAssignedWriteTx> AssignIndexWriteTx(
         const TRowVersion& version,
         const TRowVersion& joinVersion,
@@ -96,6 +97,7 @@ private:
     std::optional<TAssignedWriteTx> FindOrOpenTableWriteTx(
         const TRowVersion& version,
         bool matchLaterWriteTx);
+    std::optional<TAssignedWriteTx> FindOrExtendSharedWriteTx(const TRowVersion& version);
     bool CoverOverflowVersions(
         const TRowVersion& lastOverflowVersion,
         const TIndexBuilds& indexBuilds,

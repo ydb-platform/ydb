@@ -219,6 +219,22 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
         UNIT_ASSERT(assignment.StopReason == EWriteTxAssignStop::TxIdsExhausted);
     }
 
+    Y_UNIT_TEST(ShouldExtendOneWriteTxToEveryVersionWhenWriteTxIsShared) {
+        // given
+        auto writeTxs = MakeWriteTxs(5, {1, 2});
+        writeTxs.AssignSharedWriteTx(Pending({Version(20)}));
+
+        // when
+        const auto assignment = writeTxs.AssignSharedWriteTx(Pending({Version(10), Version(30)}));
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(assignment.PendingWriteTxIds, TVector<ui64>({1, 1}));
+        const auto& assignedTxIds = writeTxs.GetAssignedTxIds();
+        UNIT_ASSERT_VALUES_EQUAL(assignedTxIds.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(assignedTxIds.begin()->first.From, Version(10));
+        UNIT_ASSERT_VALUES_EQUAL(assignedTxIds.begin()->first.To, Version(30));
+    }
+
     Y_UNIT_TEST(ShouldAssignLaterWriteTxWhenIndexBuildExists) {
         // given
         auto writeTxs = MakeWriteTxs(5, {1, 2});

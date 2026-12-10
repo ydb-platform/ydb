@@ -5387,6 +5387,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         AttachWorkers(env, controllerId, {first, second});
         for (const auto& target : {first, second}) {
             env.SendAsync(controllerId, new TEvPrivate::TEvCompleteWorkerSet(target.ReplicationId(), target.TargetId()));
+            SendHeartbeat(env, controllerId, target, TRowVersion(50, 0));
         }
         DescribeReplication(env, info);
 
@@ -5514,6 +5515,10 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         AttachWorkers(env, controllerId, {barrierWorker, siblingWorker});
         env.SendAsync(controllerId, new TEvPrivate::TEvCompleteWorkerSet(
             barrierWorker.ReplicationId(), barrierWorker.TargetId()));
+        env.SendAsync(controllerId, new TEvPrivate::TEvCompleteWorkerSet(
+            siblingWorker.ReplicationId(), siblingWorker.TargetId()));
+        SendHeartbeat(env, controllerId, barrierWorker, TRowVersion(50, 0));
+        SendHeartbeat(env, controllerId, siblingWorker, TRowVersion(50, 0));
         DescribeReplication(env, info);
 
         // Allocate the later source interval first, making its write ID
@@ -6492,6 +6497,23 @@ Y_UNIT_TEST_SUITE(InitialScanVisibility) {
     Y_UNIT_TEST(ShouldCommitTablesTogetherWhenInitialScansEndInDifferentIntervals) {
         TEnv env;
         CheckFirstCommitIncludesEveryInitialScan(env, StartReplication(env, 2, "root@builtin", true));
+    }
+
+    Y_UNIT_TEST(ShouldOpenSeparateWriteTxWhenEveryTargetHasHeartbeat) {
+        // given
+        TEnv env(MakeIndexReplicationFlags());
+        const auto info = StartReplication(env, 1, "root@builtin", true, true);
+        const auto [first, second] = AttachTwoCompleteWorkers(env, info);
+        const auto scanTxId = AssignWriteTx(env, info.ControllerId, 5000);
+        SendHeartbeat(env, info.ControllerId, first, TRowVersion(1000, 0));
+        SendHeartbeat(env, info.ControllerId, second, TRowVersion(1000, 0));
+        DescribeReplication(env, info);
+
+        // when
+        const auto nextTxId = AssignWriteTx(env, info.ControllerId, 15000);
+
+        // then
+        UNIT_ASSERT_VALUES_UNEQUAL(nextTxId, scanTxId);
     }
 }
 

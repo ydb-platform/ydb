@@ -53,6 +53,25 @@ size_t TController::CountHeartbeatParticipants() const {
     });
 }
 
+bool TController::ShouldShareFirstWriteTx(const TReplication& replication) const {
+    if (!replication.GetConfig().GetInitialScan() || CommittingTxId || !IndexBuilds.empty()
+        || CommittedVersions.Value(replication.GetId(), TRowVersion::Min()) != TRowVersion::Min())
+    {
+        return false;
+    }
+
+    const auto targets = CountIf(replication.GetTargets(), [](const auto* target) {
+        return target->GetDstState() != TReplication::EDstState::Removing && !target->IsIndexBuild();
+    });
+    if (targets < 2) {
+        return false;
+    }
+
+    const auto participants = CountHeartbeatParticipants();
+    return !participants || participants != WorkersWithHeartbeat.size()
+        || !AllTablesHaveCompleteWorkerSets(replication, CompleteWorkerSets);
+}
+
 bool TController::HasFreshHeartbeatQuorum(const TSchemaBarrier& barrier) const {
     if (Workers.empty()) {
         return false;

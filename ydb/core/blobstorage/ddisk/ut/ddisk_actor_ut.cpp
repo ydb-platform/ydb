@@ -12260,9 +12260,13 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
 
     TDiskHandle CreateDDiskWithRestoredChunkData(TTestContext& ctx, ui32 pdiskId, ui32 slotId,
             const std::vector<ui32>& preExistingChunkIds, ui64 persistentBufferUniqueId,
-            const std::unordered_map<ui32, TString>& chunkData) {
+            const std::unordered_map<ui32, TString>& chunkData,
+            const std::function<void(const TDiskHandle&)>& beforeRestore = {}) {
         const auto disk = BootstrapDDiskToPendingRestore(ctx, pdiskId, slotId,
             preExistingChunkIds, persistentBufferUniqueId);
+        if (beforeRestore) {
+            beforeRestore(disk);
+        }
         // ── Step 3: TEvChunkReadRaw × preExistingChunkIds.size() ─────────────────
         // The PB actor issues a read for each pre-existing chunk to restore its contents.
         // Since the PB chunks already exist (from StartingPoints), no TEvChunkReserve is
@@ -12612,6 +12616,39 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         const NDDisk::TQueryCredentials creds2 = Connect(ctx, disk2.PBServiceId, TabletId, 1);
         UNIT_ASSERT_VALUES_EQUAL(GetPersistentBufferCounters(ctx, disk2)->GetCounter("RegisteredTablets", false)->Val(), 2);
         readRestored(disk2, creds2, 1, firstPayload);
+
+        NDDisk::TPersistentBufferSectorInfo claimedSector;
+        const auto readyPb = ctx.Runtime.GetNode(NodeId)->ActorSystem->LookupLocalService(disk2.PBServiceId);
+        UNIT_ASSERT(ctx.Runtime.WrapInActorContext(readyPb, [&](IActor* actor) {
+            const auto& pb = *static_cast<NDDisk::TDDiskActor*>(actor);
+            claimedSector = pb.PersistentBuffers.at({TabletId, 1, 0}).Records.at(1).Sectors.at(1);
+        }));
+        stopDDisk(disk2);
+
+        const auto disk3 = CreateDDiskWithRestoredChunkData(ctx, PDiskId, SlotId,
+            persistentBufferChunks, persistentBufferUniqueId, chunkData, [&](const TDiskHandle& disk) {
+                const auto creds = Connect(ctx, disk.PBServiceId, TabletId, 1, 0, false);
+                const auto pbId = ctx.Runtime.GetNode(NodeId)->ActorSystem->LookupLocalService(disk.PBServiceId);
+                UNIT_ASSERT(ctx.Runtime.WrapInActorContext(pbId, [&](IActor* actor) {
+                    auto& pb = *static_cast<NDDisk::TDDiskActor*>(actor);
+                    // Inject an allocator failure without modifying the saved disk image.
+                    UNIT_ASSERT(pb.PersistentBufferSpaceAllocator.TryMarkOccupied(std::span(&claimedSector, 1)));
+                }));
+                SendToDDisk(ctx, disk.PBServiceId, new NDDisk::TEvListPersistentBuffer(creds), 201);
+                const auto info = SendToDDiskAndWait<NDDisk::TEvPersistentBufferInfo>(ctx, disk.PBServiceId,
+                    new NDDisk::TEvGetPersistentBufferInfo(false, false));
+                UNIT_ASSERT_VALUES_EQUAL(info->Get()->PendingEvents, 1);
+            });
+
+        const auto list = WaitFromDDisk<NDDisk::TEvListPersistentBufferResult>(ctx);
+        AssertStatus(list, TReplyStatus::ERROR);
+        UNIT_ASSERT_VALUES_EQUAL(list->Cookie, 201);
+        const auto info = SendToDDiskAndWait<NDDisk::TEvPersistentBufferInfo>(ctx, disk3.PBServiceId,
+            new NDDisk::TEvGetPersistentBufferInfo(true, true));
+        UNIT_ASSERT_VALUES_EQUAL(info->Get()->BrokenReason, "conflicting sector ownership during PersistentBuffer restore");
+        UNIT_ASSERT(info->Get()->FreeSpace.empty());
+        UNIT_ASSERT(info->Get()->TabletInfos.empty());
+        Connect(ctx, disk3.ServiceId, TabletId, 1);
     }
 
     Y_UNIT_TEST(DeleteTabletChunks_RejectedWhenSyncInFlight) {

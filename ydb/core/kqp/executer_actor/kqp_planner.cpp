@@ -597,7 +597,6 @@ std::unique_ptr<IEventHandle> TKqpPlanner::ExecuteDataComputeTask(ui64 taskId, u
             NScheduler::CreateSchedulableMemory(
                 Query,
                 UserRequestContext->DatabaseId,
-                UserRequestContext->PoolId,
                 CaFactory_->ExtendedMemoryPercent),
             CaFactory_->EnableTaskAwareMemoryAvailability.load());
     }

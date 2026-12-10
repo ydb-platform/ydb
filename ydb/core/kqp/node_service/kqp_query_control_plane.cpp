@@ -938,7 +938,7 @@ public:
                 // the pool limits the memory in the scheduler, not in the resource manager
                 QueryQuotaManager = CreateQueryQuotaManager(MakeIntrusive<NRm::TTxState>(ResourceManager_, txId, TInstant::Now(),
                     poolId, /* memoryPoolPercent */ 100.0, msg.GetDatabase(), CaFactory_->GetVerboseMemoryLimitException()),
-                    NScheduler::CreateSchedulableMemory(query, databaseId, poolId, CaFactory_->ExtendedMemoryPercent),
+                    NScheduler::CreateSchedulableMemory(query, databaseId, CaFactory_->ExtendedMemoryPercent),
                     CaFactory_->EnableTaskAwareMemoryAvailability.load());
             } else {
                 QueryQuotaManager = CreateQueryQuotaManager(MakeIntrusive<NRm::TTxState>(ResourceManager_, txId, TInstant::Now(),

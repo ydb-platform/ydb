@@ -20,8 +20,8 @@ public:
     // TODO: the same extended part for every task of the tx - give each task its own budget of X instead.
     explicit TSchedulableMemory(const NHdrf::NDynamic::TQueryPtr& query, double extendedMemoryPercent = 100);
 
-    // Without the query - for the cheap accounting of the default pool, which may have no query nodes.
-    // Then the fair-share of the pool isn't checked, only the total limit.
+    // Without the query - only for the cheap accounting of the default pool, which may have no query nodes.
+    // Then the fair-share of the pool isn't checked, only the total limit. Passing a named pool throws.
     explicit TSchedulableMemory(const NHdrf::NDynamic::TPoolPtr& pool, double extendedMemoryPercent = 100);
     ~TSchedulableMemory();
 
@@ -67,9 +67,9 @@ using TSchedulableMemoryPtr = std::shared_ptr<TSchedulableMemory>;
 // it's taken from the resource manager, as before the scheduler had the memory.
 bool IsMemoryScheduled();
 
-// The memory of a tx: of its query node, if there is one, otherwise of its pool - an empty database means the database
-// of the node, an empty pool - the default one. Without the scheduler - nullptr. Must be called from an actor.
+// The memory of a tx: of its query node, if there is one, otherwise of the default pool of its database
+// (an empty database means the database of the node). Without the scheduler - nullptr. Must be called from an actor.
 TSchedulableMemoryPtr CreateSchedulableMemory(const NHdrf::NDynamic::TQueryPtr& query, const NHdrf::TDatabaseId& databaseId,
-    const NHdrf::TPoolId& poolId, double extendedMemoryPercent);
+    double extendedMemoryPercent);
 
 } // namespace NKikimr::NKqp::NScheduler

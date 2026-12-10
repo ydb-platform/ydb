@@ -5,6 +5,7 @@
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/kqp/runtime/scheduler/tree/dynamic.h>
+#include <ydb/core/resource_pools/resource_pool_settings.h>
 
 #include <algorithm>
 #include <limits>
@@ -83,6 +84,8 @@ TSchedulableMemory::TSchedulableMemory(const TPoolPtr& pool, double extendedMemo
     , Root(FindRoot(Pool))
     , ExtendedMemoryPercent(std::clamp(extendedMemoryPercent, 0.0, 100.0))
 {
+    Y_ENSURE(dynamic_cast<const TDefaultPool*>(Pool),
+        "Pool-level TSchedulableMemory without a query is only allowed for the default pool");
 }
 
 TTreeElement* TSchedulableMemory::GetLeaf() const {
@@ -191,14 +194,15 @@ bool IsMemoryScheduled() {
 }
 
 TSchedulableMemoryPtr CreateSchedulableMemory(const TQueryPtr& query, const NHdrf::TDatabaseId& databaseId,
-    const NHdrf::TPoolId& poolId, double extendedMemoryPercent)
+    double extendedMemoryPercent)
 {
     if (query) {
         return std::make_shared<TSchedulableMemory>(query, extendedMemoryPercent);
     }
     if (const auto& scheduler = AppData()->KqpComputeScheduler) {
         return std::make_shared<TSchedulableMemory>(scheduler->GetOrCreateMemoryPool(
-            databaseId.empty() ? CanonizePath(AppData()->TenantName) : databaseId, poolId), extendedMemoryPercent);
+            databaseId.empty() ? CanonizePath(AppData()->TenantName) : databaseId,
+            NResourcePool::DEFAULT_POOL_ID), extendedMemoryPercent);
     }
     return nullptr;
 }

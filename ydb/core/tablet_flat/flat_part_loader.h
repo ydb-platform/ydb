@@ -117,7 +117,10 @@ namespace NTable {
         virtual const TIntrusiveConstPtr<NPageCollection::IPageCollection>& GetCollection(ui32 slot) const = 0;
         // Apply the shared index choice with backend accounting
         virtual void SetSkipBTreeIndexV1Shadow(ui32 slot, bool skip) = 0;
-        virtual void PrepareCollection(ui32 slot, TPageCollectionComponents& components, bool outer) = 0;
+        virtual void PrepareCollection(
+            ui32 slot,
+            TPageCollectionComponents& components,
+            TIntrusiveConstPtr<NPageCollection::IPageCollection> descriptor) = 0;
         virtual void Initialize(TPartSlots slots) = 0;
         virtual TPartStore* CreatePart(TPart::TParams params, TPart::TStat stat) = 0;
         virtual void ProvidePart(const TPart* part) = 0;
@@ -277,7 +280,10 @@ namespace NTable {
                 GetCollection(slot)->SetSkipBTreeIndexV1Shadow(skip);
             }
 
-            void PrepareCollection(ui32 slot, TPageCollectionComponents& components, bool outer) override;
+            void PrepareCollection(
+                ui32 slot,
+                TPageCollectionComponents& components,
+                TIntrusiveConstPtr<NPageCollection::IPageCollection> descriptor) override;
             void Initialize(TPartSlots slots) override;
             TPartStore* CreatePart(TPart::TParams params, TPart::TStat stat) override;
             void Save(NActors::IEventBase& event) override;
@@ -485,8 +491,7 @@ namespace NTable {
             Y_ENSURE(pc.PageCollectionComponents, "PartComponents should have at least one pageCollectionComponent");
             Y_ENSURE(pc.PageCollectionComponents[0].RawMeta, "PartComponents should have raw meta data");
 
-            const auto &comp = pc.PageCollectionComponents[0];
-            NPageCollection::TMeta meta(TSharedData(comp.RawMeta), comp.LargeGlobId.Group);
+            const auto meta = pc.PageCollectionComponents[0].OpenMeta();
 
             for (ui32 page = meta.TotalPages(); page--;) {
                 if (meta.GetPageType(page) == ui32(EPage::Schem2)
@@ -538,7 +543,9 @@ namespace NTable {
         }
 
         bool PrepareMetadataRoot();
+        void ParseRootMetadata(const NPageCollection::TMeta& meta, bool preferBTreeIndex);
         void ApplyIndexSelection();
+        NPageCollection::EPageAddressing GetCollectionAddressing(ui32 slot) const noexcept;
         void StageParseMeta();
         TFetch StageCreatePartView(bool preloadIndex);
         TFetch StageSliceBounds();
@@ -553,6 +560,7 @@ namespace NTable {
         const TEpoch Epoch;
         EStage Stage = EStage::Root;
         bool Rooted = false; /* Has full topology metablob */
+        bool HasV2 = false;
         TPageId SchemeId = Max<TPageId>();
         TPageId GlobsId = Max<TPageId>();
         TPageId LargeId = Max<TPageId>();

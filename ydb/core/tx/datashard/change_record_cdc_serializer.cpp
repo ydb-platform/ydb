@@ -31,6 +31,7 @@
 #include <util/string/printf.h>
 
 #include <cmath>
+#include <optional>
 
 namespace NKikimr::NDataShard {
 
@@ -232,6 +233,54 @@ protected:
         return NJson::TJsonValue(value);
     }
 
+    static bool CanEncodeJsonDocument(const NBinaryJson::TContainerCursor& cursor, std::optional<bool>& zeroSign) {
+        const auto canEncodeEntry = [&](const NBinaryJson::TEntryCursor& entry) {
+            switch (entry.GetType()) {
+            case NBinaryJson::EEntryType::Container:
+                return CanEncodeJsonDocument(entry.GetContainer(), zeroSign);
+            case NBinaryJson::EEntryType::String:
+                return IsStrictUtf8(entry.GetString(), true);
+            case NBinaryJson::EEntryType::Number: {
+                const double number = entry.GetNumber();
+                if (number == 0) {
+                    // The BinaryJson number index interns +0 and -0 as one value on input.
+                    const bool sign = std::signbit(number);
+                    if (zeroSign && *zeroSign != sign) {
+                        return false;
+                    }
+                    zeroSign = sign;
+                }
+                return std::isfinite(number);
+            }
+            default:
+                return true;
+            }
+        };
+        if (cursor.GetType() == NBinaryJson::EContainerType::TopLevelScalar) {
+            return cursor.GetSize() == 1 && canEncodeEntry(cursor.GetElement(0));
+        }
+        if (cursor.GetType() == NBinaryJson::EContainerType::Object) {
+            std::optional<TStringBuf> previous;
+            auto entries = cursor.GetObjectIterator();
+            while (entries.HasNext()) {
+                const auto [key, value] = entries.Next();
+                const auto name = key.GetString();
+                // JSON parsers can discard duplicate members. BinaryJson looks up keys in sorted order.
+                if ((previous && *previous >= name) || !IsStrictUtf8(name, true) || !canEncodeEntry(value)) {
+                    return false;
+                }
+                previous = name;
+            }
+        } else {
+            for (ui32 i = 0; i < cursor.GetSize(); ++i) {
+                if (!canEncodeEntry(cursor.GetElement(i))) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     static NJson::TJsonValue ToInteroperableJson(const TCell& cell, NScheme::TTypeInfo type) {
         using namespace NScheme::NTypeIds;
         if (cell.IsNull()) {
@@ -256,14 +305,16 @@ protected:
         case Json:
             return IsStrictUtf8(cell.AsBuf(), true) ? NJson::TJsonValue(cell.AsBuf()) : BinaryFallback(cell);
         case JsonDocument: {
-            if (!NBinaryJson::IsValidBinaryJson(cell.AsBuf())) {
-                // Older binary documents may contain numeric infinities or NaNs.
+            if (!NBinaryJson::IsStructurallyValidBinaryJson(cell.AsBuf())) {
+                return BinaryFallback(cell);
+            }
+            std::optional<bool> zeroSign;
+            if (!CanEncodeJsonDocument(NBinaryJson::TBinaryJsonReader::Make(cell.AsBuf())->GetRootCursor(), zeroSign)) {
                 return BinaryFallback(cell);
             }
             auto config = NFormats::DefaultJsonWriterConfig();
             config.FloatToStringMode = PREC_AUTO_KEEP_FLOAT;
-            const auto text = NBinaryJson::SerializeToJson(cell.AsBuf(), config);
-            return IsStrictUtf8(text, true) ? NJson::TJsonValue(text) : BinaryFallback(cell);
+            return NJson::TJsonValue(NBinaryJson::SerializeToJson(cell.AsBuf(), config));
         }
         case Yson:
             return NJson::TJsonValue(Base64Encode(cell.AsBuf()));

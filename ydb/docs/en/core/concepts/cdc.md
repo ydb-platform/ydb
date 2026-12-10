@@ -204,7 +204,7 @@ The mapping follows the numeric interoperability guidance in [RFC 7493 §2.2](ht
 | `Utf8` | JSON string | Encode the decoded string as UTF-8. JSON escapes preserve control characters. |
 | `Uuid` | Hyphenated UUID string | Parse its 32 hexadecimal digits as a YDB UUID. |
 | `Json` | JSON string containing the original document text | Read the string once to retain whitespace, duplicate keys and number spelling. A JSON document containing `null` is the string `"null"`. |
-| `JsonDocument` | JSON-formatted string, e.g. `"null"` | Parse the inner text as a YDB JSON document. Binary layout and unused index entries may change. Stored non-finite numbers have no JSON numeric representation and use a base64 object. |
+| `JsonDocument` | JSON-formatted string, e.g. `"null"` | Parse the inner text as a YDB JSON document. Binary layout and unused index entries may change. A base64 object preserves stored non-finite numbers, both signs of zero in one document, or object keys that repeat or are out of binary lookup order. YDB interns both signs of zero as one number when parsing JSON text. |
 | `Yson` | Base64 string | Decode the original YSON bytes, including attributes, integer types and arbitrary byte strings. |
 | PostgreSQL types | PostgreSQL text as a JSON string, or a base64 object | Read the text with the PostgreSQL input function for the declared type. The producer checks that the result matches the stored bytes. Floating-point NaNs share the spelling `"NaN"`. Other values that fail the check use the PostgreSQL binary representation. |
 

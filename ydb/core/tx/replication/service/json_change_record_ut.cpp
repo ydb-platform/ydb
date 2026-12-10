@@ -30,6 +30,7 @@
 #include <util/generic/hash_set.h>
 #include <util/stream/str.h>
 #include <util/string/builder.h>
+#include <util/system/unaligned_mem.h>
 
 #include <cmath>
 #include <limits>
@@ -258,6 +259,25 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
             const TCell cell(binary.Data(), binary.Size());
             check(JsonDocument, cell, doc);
         }
+        // A binary import can contain both signed zeros. The text reader merges them.
+        auto mixedZeros = std::get<NBinaryJson::TBinaryJson>(NBinaryJson::SerializeToBinaryJson(TStringBuf("[-1,1]")));
+        for (size_t i = 1; i <= 2; ++i) {
+            char* number = mixedZeros.Data() + mixedZeros.Size() - i * sizeof(double);
+            WriteUnaligned<double>(number, std::copysign(0.0, ReadUnaligned<double>(number)));
+        }
+        const TCell mixedCell(mixedZeros.Data(), mixedZeros.Size());
+        UNIT_ASSERT(NBinaryJson::IsValidBinaryJson(mixedCell.AsBuf()));
+        auto floatConfig = NFormats::DefaultJsonWriterConfig();
+        floatConfig.FloatToStringMode = PREC_AUTO_KEEP_FLOAT;
+        const auto mixedText = NBinaryJson::SerializeToJson(mixedCell.AsBuf(), floatConfig);
+        UNIT_ASSERT_VALUES_EQUAL(mixedText, "[-0.0,0.0]");
+        const auto reparsed = std::get<NBinaryJson::TBinaryJson>(NBinaryJson::SerializeToBinaryJson(mixedText));
+        UNIT_ASSERT_VALUES_EQUAL(NBinaryJson::SerializeToJson(TStringBuf(reparsed.Data(), reparsed.Size()), floatConfig), "[-0.0,-0.0]");
+        check(JsonDocument, mixedCell, fallback(mixedCell));
+        const auto duplicate = std::get<NBinaryJson::TBinaryJson>(
+            NBinaryJson::SerializeToBinaryJson(TStringBuf(R"({"a":1,"a":2})")));
+        const TCell duplicateCell(duplicate.Data(), duplicate.Size());
+        check(JsonDocument, duplicateCell, fallback(duplicateCell));
         // A legacy numeric infinity and the string "inf" project to identical JSON text.
         const auto infinity = std::get<NBinaryJson::TBinaryJson>(
             NBinaryJson::SerializeToBinaryJson(TStringBuf("1e100000000"), /* allowInf */ true));

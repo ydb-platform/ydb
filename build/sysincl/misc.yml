@@ -87,6 +87,12 @@
     - inet_ntop.h:   contrib/libs/curl/lib/inet_ntop.h
     - share.h:       contrib/libs/curl/lib/share.h
 
+# These includes are guarded by OpenSSL version checks; bundled OpenSSL 1.1.1
+# does not provide them, but the include scanner still needs to accept them.
+- source_filter: "^contrib/libs/(curl|aws-sdk-cpp)/"
+  includes:
+    - openssl/core_names.h
+
 - source_filter: "^contrib/libs/zeromq"
   includes:
     - atomic.h:      contrib/libs/zeromq/missing_includes/atomic.h

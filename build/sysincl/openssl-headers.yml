@@ -24,6 +24,7 @@
   - openssl/conf_api.h
   - openssl/conferr.h
   - openssl/configurator.h
+  - openssl/core_names.h
   - openssl/crypto.h
   - openssl/cryptoerr.h
   - openssl/ct.h

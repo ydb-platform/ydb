@@ -133,8 +133,9 @@ void InitFixture(TWriteRequestTestFixture& f)
     f.DirtyMap->WriteFinished(
         MakeKey(100),
         TBlockRange16::WithLength(20, 10),
-        f.VChunkConfig.GetDesiredPBuffers(),
-        f.VChunkConfig.GetDesiredPBuffers());
+        MakeAnsweredHosts(
+            f.VChunkConfig.GetDesiredPBuffers(),
+            f.VChunkConfig.GetDesiredPBuffers()));
 }
 
 }   // namespace

@@ -11,16 +11,19 @@ void TWriteClientMock::OnWriteBlocksResponse(
     const TWriteRequestResponse& response)
 {
     Y_UNUSED(bundle);
-    AllCompletedWrites = AllCompletedWrites.Union(response.CompletedWrites);
+    AllCompletedWrites = AllCompletedWrites.Union(response.Hosts.WithCopy);
     Response = response;
 }
 
 void TWriteClientMock::OnBelatedWriteBlocksResponse(
     std::shared_ptr<TWriteRequestBundle> bundle,
-    THostMask hosts)
+    TWriteHostsState hosts)
 {
     Y_UNUSED(bundle);
-    AllCompletedWrites = AllCompletedWrites.Union(hosts);
+    AllCompletedWrites = AllCompletedWrites.Union(hosts.WithCopy);
+    BelatedConfirmed = BelatedConfirmed.Union(hosts.Confirmed);
+    BelatedUncertain = BelatedUncertain.Union(hosts.Uncertain);
+    BelatedFullyAnswered = BelatedFullyAnswered.Union(hosts.GetFullyAnswered());
 }
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -64,8 +64,7 @@ namespace NActors {
                 return true;
             }
             const std::optional<TString>& localDataCenter = common.LocalDataCenter;
-            return localDataCenter && *localDataCenter && peerDataCenter && *peerDataCenter &&
-                *localDataCenter != *peerDataCenter;
+            return localDataCenter && peerDataCenter && *localDataCenter != *peerDataCenter;
         }
 
         bool IsCompressionZstdEnabled(const TInterconnectProxyCommon& common) {

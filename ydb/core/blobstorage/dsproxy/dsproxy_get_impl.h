@@ -65,8 +65,6 @@ class TGetImpl {
 
     THistory History;
 
-    bool CheckVDiskReadFailure(const TVDiskID& vdisk, NKikimrProto::EReplyStatus status);
-
     friend class TBlobStorageGroupGetRequest;
     friend class THistory;
 
@@ -275,11 +273,12 @@ public:
 
         ++ResponseIndex;
 
-        if (CheckVDiskReadFailure(vdisk, status)) {
-            Step(logCtx, outVGets, outVPuts, outGetResult);
-        } else {
-            PrepareReply(NKikimrProto::ERROR, "Mirror-3-dc read exceeds the group failure model", logCtx, outGetResult);
+        if (status == NKikimrProto::ERROR || status == NKikimrProto::VDISK_ERROR_STATE) {
+            FailedReadDisks |= TBlobStorageGroupInfo::TGroupVDisks(&Info->GetTopology(), vdisk);
+        } else if (status == NKikimrProto::OK && FailedReadDisks) {
+            FailedReadDisks -= TBlobStorageGroupInfo::TGroupVDisks(&Info->GetTopology(), vdisk);
         }
+        Step(logCtx, outVGets, outVPuts, outGetResult);
         History.AddVGetResult(std::move(vgetResult));
     }
 

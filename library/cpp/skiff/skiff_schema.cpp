@@ -108,7 +108,7 @@ std::shared_ptr<TVariant16Schema> CreateVariant16Schema(TSkiffSchemaList childre
 
 std::shared_ptr<TVariantVarSchema> CreateVariantVarSchema(TSkiffSchemaList children)
 {
-    VerifyNonemptyChildren(children, EWireType::VariantVar);
+    // Even though empty VariantVar can't be encoded, it's allowed.
     return std::make_shared<TVariantVarSchema>(std::move(children));
 }
 
@@ -124,12 +124,9 @@ std::shared_ptr<TRepeatedVariant16Schema> CreateRepeatedVariant16Schema(TSkiffSc
     return std::make_shared<TRepeatedVariant16Schema>(std::move(children));
 }
 
-std::shared_ptr<TRepeatedBlockVarSchema> CreateRepeatedBlockVarSchema(TSkiffSchemaList children)
+std::shared_ptr<TRepeatedBlockVarSchema> CreateRepeatedBlockVarSchema(TSkiffSchemaPtr child)
 {
-    if (std::ssize(children) != 1) {
-        ythrow TSkiffException() << "\"" << ToString(EWireType::RepeatedBlockVar) << "\" must have exactly one child";
-    }
-    return std::make_shared<TRepeatedBlockVarSchema>(std::move(children));
+    return std::make_shared<TRepeatedBlockVarSchema>(TSkiffSchemaList{std::move(child)});
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -173,6 +170,11 @@ TSimpleTypeSchema::TSimpleTypeSchema(EWireType type)
     Y_ABORT_UNLESS(GetSchemaKind(type) == ESchemaKind::Simple);
 }
 
+TSkiffSchemaPtr TSimpleTypeSchema::Clone() const
+{
+    return std::make_shared<TSimpleTypeSchema>(*this);
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 TStringFixedSchema::TStringFixedSchema(i64 size)
@@ -185,6 +187,11 @@ TStringFixedSchema::TStringFixedSchema(i64 size)
 i64 TStringFixedSchema::GetSize() const
 {
     return Size_;
+}
+
+TSkiffSchemaPtr TStringFixedSchema::Clone() const
+{
+    return std::make_shared<TStringFixedSchema>(*this);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

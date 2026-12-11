@@ -341,6 +341,38 @@ namespace {
 
     class TExportFixture : public NUnitTest::TBaseFixture {
     public:
+        void ViewExportWithOptionalSqlBackup(bool enableSqlBackup) {
+            Env();
+            auto& runtime = Runtime();
+            runtime.GetAppData().FeatureFlags.SetEnableViewExport(true);
+            UNIT_ASSERT(runtime.GetAppData().SqlBackupProvider);
+            if (!enableSqlBackup) {
+                runtime.GetAppData().SqlBackupProvider = nullptr;
+            }
+
+            ui64 txId = 100;
+            TestCreateView(runtime, ++txId, "/MyRoot", R"(
+                Name: "View" QueryText: "SELECT 1"
+            )");
+            Env().TestWaitNotification(runtime, txId);
+
+            TestExport(runtime, ++txId, "/MyRoot", Sprintf(R"(
+                ExportToS3Settings {
+                    endpoint: "localhost:%d"
+                    scheme: HTTP
+                    items { source_path: "/MyRoot/View" destination_prefix: "view" }
+                }
+            )", S3Port()));
+            Env().TestWaitNotification(runtime, txId);
+
+            const auto result = TestGetExport(runtime, txId, "/MyRoot",
+                enableSqlBackup ? Ydb::StatusIds::SUCCESS : Ydb::StatusIds::CANCELLED);
+            if (!enableSqlBackup) {
+                UNIT_ASSERT_STRING_CONTAINS(result.GetResponse().GetEntry().DebugString(),
+                    "SQL object import/export is not supported");
+            }
+        }
+
         void RunS3(const TVector<TString>& tables, const TString& requestTpl, Ydb::StatusIds::StatusCode expectedStatus = Ydb::StatusIds::SUCCESS, bool checkS3FilesExistence = true) {
             auto requestStr = Sprintf(requestTpl.c_str(), S3Port());
             NKikimrExport::TCreateExportRequest request;
@@ -2457,6 +2489,14 @@ Y_UNIT_TEST_SUITE_F(TExportToS3Tests, TExportFixture) {
             UNIT_ASSERT_STRING_CONTAINS(result->Record.DebugString(), "data tiering settings is not supported");
         }
         UNIT_ASSERT(S3Mock().GetData().empty());
+    }
+
+    Y_UNIT_TEST(ViewExportWithSqlBackup) {
+        ViewExportWithOptionalSqlBackup(true);
+    }
+
+    Y_UNIT_TEST(ViewExportWithoutSqlBackup) {
+        ViewExportWithOptionalSqlBackup(false);
     }
 
     Y_UNIT_TEST(CompletionMarkerDestination) {
@@ -5301,6 +5341,45 @@ partitioning_settings {
             }
             %s
         )", InterruptInheritance ? "interrupt_inheritance: true" : "")));
+    }
+
+    Y_UNIT_TEST(ExportSkipsDenyPermissions) {
+        EnvOptions().EnablePermissionsExport(true);
+        Env();
+        ui64 txId = 100;
+
+        TestCreateTable(Runtime(), ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Utf8" }
+            KeyColumnNames: ["key"]
+        )");
+        Env().TestWaitNotification(Runtime(), txId);
+
+        const TString reader = "reader@builtin";
+        NACLib::TDiffACL diffACL;
+        diffACL.AddAccess(NACLib::EAccessType::Deny, NACLib::SelectRow, reader, NACLib::InheritNone);
+        TestModifyACL(Runtime(), ++txId, "/MyRoot", "Table", diffACL.SerializeAsString(), /* newOwner */ "");
+        Env().TestWaitNotification(Runtime(), txId);
+
+        TestExport(Runtime(), ++txId, "/MyRoot", Sprintf(R"(
+            ExportToS3Settings {
+              endpoint: "localhost:%d"
+              scheme: HTTP
+              items {
+                source_path: "/MyRoot/Table"
+                destination_prefix: ""
+              }
+            }
+        )", S3Port()));
+        Env().TestWaitNotification(Runtime(), txId);
+
+        TestGetExport(Runtime(), txId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT(HasS3File("/permissions.pb"));
+        CheckPermissions(GetS3FileContent("/permissions.pb"), [](const auto& permissions) {
+            for (const auto& action : permissions.actions()) {
+                UNIT_ASSERT_C(!action.has_grant(), action.DebugString());
+            }
+        });
     }
 
     Y_UNIT_TEST(Checksums) {

@@ -117,8 +117,14 @@ simdjson_inline T&& simdjson_result_base<T>::take_value() && noexcept(false) {
 }
 
 template<typename T>
-simdjson_inline simdjson_result_base<T>::operator T&&() && noexcept(false) {
+simdjson_inline simdjson_result_base<T>::operator rvalue_conversion_type() && noexcept(false) {
   return std::forward<simdjson_result_base<T>>(*this).take_value();
+}
+
+template<typename T>
+simdjson_inline simdjson_result_base<T>::operator lvalue_conversion_type() const& noexcept(false) {
+  if (error()) { throw simdjson_error(error()); }
+  return this->first;
 }
 
 #endif // SIMDJSON_EXCEPTIONS
@@ -165,6 +171,13 @@ simdjson_result<T>::get(T &value) && noexcept {
 }
 
 template<typename T>
+simdjson_warn_unused simdjson_inline simdjson_result<T>
+simdjson_result<T>::default_if_missing(T default_value) && noexcept {
+  if (error() == NO_SUCH_FIELD) { return simdjson_result<T>(std::move(default_value)); }
+  return std::move(*this);
+}
+
+template<typename T>
 simdjson_inline error_code simdjson_result<T>::error() const noexcept {
   return internal::simdjson_result_base<T>::error();
 }
@@ -187,8 +200,13 @@ simdjson_inline T&& simdjson_result<T>::take_value() && noexcept(false) {
 }
 
 template<typename T>
-simdjson_inline simdjson_result<T>::operator T&&() && noexcept(false) {
+simdjson_inline simdjson_result<T>::operator rvalue_conversion_type() && noexcept(false) {
   return std::forward<internal::simdjson_result_base<T>>(*this).take_value();
+}
+
+template<typename T>
+simdjson_inline simdjson_result<T>::operator lvalue_conversion_type() const& noexcept(false) {
+  return internal::simdjson_result_base<T>::operator lvalue_conversion_type();
 }
 
 #endif // SIMDJSON_EXCEPTIONS

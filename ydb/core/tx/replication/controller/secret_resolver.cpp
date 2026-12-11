@@ -63,10 +63,10 @@ class TSecretResolver: public TActorBootstrapped<TSecretResolver> {
             future.Subscribe([actorSystem, replyActorId](const NThreading::TFuture<NKqp::TEvDescribeSecretsResponse::TDescription>& result) {
                 actorSystem->Send(replyActorId, new NKqp::TEvDescribeSecretsResponse(result.GetValue()));
             });
-        } else if (AppData()->FeatureFlags.GetDisableOldSecrets()) {
-            // Just in case - when we disable old secrets, we'll make sure they are not needed any more
+        } else if (AppData()->FeatureFlags.GetDisableOldSecrets() && !ForRemove) {
             return Reply(false, "Usage of old secrets is disabled now. Please use new secrets");
         } else {
+            // Existing replications still need their source credentials to remove changefeeds on DROP.
             Send(NMetadata::NProvider::MakeServiceId(SelfId().NodeId()),
                 new NMetadata::NProvider::TEvAskSnapshot(SnapshotFetcher()));
         }
@@ -109,13 +109,15 @@ public:
             const TPathId& pathId,
             const TString& secretName,
             const ui64 cookie,
-            const TString& database)
+            const TString& database,
+            const bool forRemove)
         : Parent(parent)
         , ReplicationId(rid)
         , PathId(pathId)
         , SecretName(secretName)
         , Cookie(cookie)
         , Database(database)
+        , ForRemove(forRemove)
         , LogPrefix(CreateActorLogPrefix("SecretResolver", ReplicationId))
     {
     }
@@ -158,6 +160,7 @@ private:
     const TString SecretName;
     const ui64 Cookie;
     const TString Database;
+    const bool ForRemove;
     const NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
     static constexpr auto RetryInterval = TDuration::Seconds(1);
@@ -166,9 +169,9 @@ private:
 }; // TSecretResolver
 
 IActor* CreateSecretResolver(const TActorId& parent, ui64 rid,
-        const TPathId& pathId, const TString& secretName, const ui64 cookie, const TString& database)
+        const TPathId& pathId, const TString& secretName, const ui64 cookie, const TString& database, const bool forRemove)
 {
-    return new TSecretResolver(parent, rid, pathId, secretName, cookie, database);
+    return new TSecretResolver(parent, rid, pathId, secretName, cookie, database, forRemove);
 }
 
 }

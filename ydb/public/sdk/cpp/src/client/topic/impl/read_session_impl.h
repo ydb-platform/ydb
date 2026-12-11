@@ -9,6 +9,7 @@
 #include "offsets_collector.h"
 #include "transaction.h"
 #include "direct_reader.h"
+#include "reader_metrics.h"
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/read_session.h>
 #include <ydb/public/sdk/cpp/src/client/persqueue_public/include/read_session.h>
@@ -305,6 +306,10 @@ public:
 
     i64 GetServerBytesSize() const {
         return ServerBytesSize;
+    }
+
+    i64 GetMessagesInflight() const {
+        return MessagesInflight;
     }
 
     size_t GetNotStartedTasksCunt() const {
@@ -857,6 +862,32 @@ public:
         }
     }
 
+    const std::shared_ptr<TReaderMetrics::TTopic>& GetMetricsTopic() const {
+        return MetricsTopic;
+    }
+
+    void SetMetricsTopic(std::shared_ptr<TReaderMetrics::TTopic> topic) {
+        MetricsTopic = std::move(topic);
+    }
+
+    // Only with MetricsTopic set.
+    void OnUserCommitQueued(ui64 startOffset, ui64 endOffset) {
+        try {
+            UserCommits.InsertInterval(startOffset, endOffset);
+        } catch (...) {
+            return; // the commit is already in the business ranges: a failed measurement must not stop it
+        }
+        MetricsTopic->CommitQueued.Add(endOffset - startOffset);
+    }
+
+    void OnCommitAcknowledged(ui64 committedOffset) {
+        if (MetricsTopic) {
+            const ui64 queued = UserCommits.GetNumElements();
+            UserCommits.EraseInterval(0, committedOffset);
+            MetricsTopic->CommitAcknowledged.Add(queued - UserCommits.GetNumElements());
+        }
+    }
+
     bool HasCommitsInflight() const {
         if (ClientCommits.Empty())
             return false;
@@ -946,6 +977,11 @@ private:
 
     TDisjointIntervalTree<ui64> Commits;
     TDisjointIntervalTree<ui64> ClientCommits;
+
+    std::shared_ptr<TReaderMetrics::TTopic> MetricsTopic;
+    // Application commit ranges awaiting acknowledgement. Unlike ClientCommits,
+    // they exclude offset gaps committed by the SDK itself.
+    TDisjointIntervalTree<ui64> UserCommits;
 
     std::mutex Lock;
 };
@@ -1280,7 +1316,8 @@ public:
         ui64 partitionStreamIdStart,
         ui64 partitionStreamIdStep,
         TScheduleCallbackFunc scheduleCallbackFunc = {},
-        IDirectReadProcessorFactoryPtr directReadProcessorFactory = {}
+        IDirectReadProcessorFactoryPtr directReadProcessorFactory = {},
+        std::shared_ptr<TReaderMetrics> readerMetrics = {}
     )
         : Settings(settings)
         , Database(database)
@@ -1297,6 +1334,7 @@ public:
         , ReadSizeServerDelta(0)
         , ScheduleCallbackFunc(scheduleCallbackFunc)
         , DirectReadProcessorFactory(std::move(directReadProcessorFactory))
+        , ReaderMetrics(std::move(readerMetrics))
     {
     }
 
@@ -1615,6 +1653,7 @@ private:
     // to retry sending StartDirectReadPartitionSession requests after temporary errors.
     TScheduleCallbackFunc ScheduleCallbackFunc;
     IDirectReadProcessorFactoryPtr DirectReadProcessorFactory;
+    std::shared_ptr<TReaderMetrics> ReaderMetrics;
 
     TTransactionMap Txs;
 };

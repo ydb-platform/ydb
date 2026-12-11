@@ -21,6 +21,8 @@
 #include <ydb/services/workload_manager/gateway_internal.h>
 #include <ydb/services/workload_manager/metadata_subscription/resource_pool_classifier/fetcher.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_WORKLOAD_SERVICE
+
 namespace NKikimr::NWorkloadManager {
 
 namespace {
@@ -41,24 +43,36 @@ bool NPrivate::TSnapshot::IsResourcePoolsEnabled(const TString& databaseId) cons
     return EnableResourcePools && !databaseId.empty() && (EnableResourcePoolsOnServerless || !IsServerlessDatabaseId(databaseId));
 }
 
-std::shared_ptr<IQueryClassifier> NPrivate::TWorkloadManagerGateway::TryCreateQueryClassifier(
-    const TString& databaseId, TClassifyContext context)
-{
+NPrivate::TSnapshotPtr NPrivate::TWorkloadManagerGateway::GetSnapshotForClassifier(const TString& databaseId, const TString& poolId) const {
     TSnapshotPtr snapshot = Snapshot_;
-
     if (!snapshot || !snapshot->IsResourcePoolsEnabled(databaseId)) {
+        return {};
+    }
+
+    if (poolId && (!snapshot->Pools || !snapshot->Pools->contains(GetPoolKey(databaseId, poolId)))) {
+        NActors::TActivationContext::Send(
+            new NActors::IEventHandle(snapshot->StateActorId, {}, new TEvEnsurePoolSubscribed(databaseId, poolId)));
+    }
+    return snapshot;
+}
+
+IQueryClassifierPtr NPrivate::TWorkloadManagerGateway::TryCreateQueryClassifier(const TString& databaseId, TClassifyContext context)
+{
+    auto snapshot = GetSnapshotForClassifier(databaseId, context.PoolId ? context.PoolId : NResourcePool::DEFAULT_POOL_ID);
+    if (!snapshot) {
         return nullptr;
     }
-
-    const TString effectivePoolId = context.PoolId ? context.PoolId : NResourcePool::DEFAULT_POOL_ID;
-
-    if (!snapshot->Pools || !snapshot->Pools->contains(GetPoolKey(databaseId, effectivePoolId))) {
-        NActors::TActivationContext::Send(
-            new NActors::IEventHandle(snapshot->StateActorId, {}, new TEvEnsurePoolSubscribed(databaseId, effectivePoolId)));
-    }
-
     return CreateQueryClassifier(
         snapshot->Pools, TClassifierConfigsView(snapshot->Classifiers, databaseId), databaseId, std::move(context), *AppData());
+}
+
+IClassifierPtr NPrivate::TWorkloadManagerGateway::TryCreateBulkUpsertClassifier(const TString& databaseId, TBulkUpsertContext context)
+{
+    auto snapshot = GetSnapshotForClassifier(databaseId, context.PoolId);
+    if (!snapshot) {
+        return nullptr;
+    }
+    return CreateBulkUpsertClassifier(snapshot->Pools, databaseId, std::move(context));
 }
 
 namespace {
@@ -121,18 +135,22 @@ private:
     )
 
     void HandleSetConfigSubscriptionResponse() const {
-        LOG_D("State actor subscribed for config changes");
+        YDB_LOG_DEBUG("[WorkloadService] State actor subscribed for config changes",
+            {"logPrefix", LogPrefix()});
     }
 
     void Handle(TEvents::TEvUndelivered::TPtr& ev) {
         switch (ev->Get()->SourceType) {
             case NConsole::TEvConfigsDispatcher::EvSetConfigSubscriptionRequest:
-                LOG_C(
+                YDB_LOG_CRIT("[WorkloadService]"
                     "Failed to deliver config subscription request to configs dispatcher; "
-                    "workload manager state actor will run with stale flags");
+                    "workload manager state actor will run with stale flags",
+                    {"logPrefix", LogPrefix()});
                 break;
             default:
-                LOG_W("Undelivered event, SourceType: " << ev->Get()->SourceType);
+                YDB_LOG_WARN("[WorkloadService] Undelivered event",
+                    {"logPrefix", LogPrefix()},
+                    {"sourceType", ev->Get()->SourceType});
                 break;
         }
     }

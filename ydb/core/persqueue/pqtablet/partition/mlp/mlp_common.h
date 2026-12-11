@@ -59,12 +59,18 @@ struct TReadMessage {
 };
 
 struct TReadResult : public TResult {
-    TReadResult(const NActors::TActorId& sender, ui64 cookie, std::deque<TReadMessage>&& messages)
+    TReadResult(const NActors::TActorId& sender, ui64 cookie, std::deque<TReadMessage>&& messages, TDuration waitDuration)
         : TResult(sender, cookie)
         , Messages(std::move(messages))
+        , WaitDuration(waitDuration)
+    {}
+
+    TReadResult(const NActors::TActorId& sender, ui64 cookie, std::deque<TReadMessage>&& messages)
+        : TReadResult(sender, cookie, std::move(messages), TDuration::Zero())
     {}
 
     std::deque<TReadMessage> Messages;
+    TDuration WaitDuration; // How long the request waited in the consumer for messages to appear
 };
 
 // Extrapolates from the average group density of the in-flight window

@@ -402,6 +402,7 @@ class TestKiKiMRChangeRingGroupWithConfigDistconfBadCases(KiKiMRDistConfReassign
         }
 
     def do_bad_case_test(self, ssConfig, message):
+        original_state_storage = self.do_request_config()
         fetched_config = fetch_config(self.config_client)
         parsed_fetched_config = yaml.safe_load(fetched_config)
         logger.debug(f"parsed_fetched_config: {yaml.dump(parsed_fetched_config)}")
@@ -414,6 +415,7 @@ class TestKiKiMRChangeRingGroupWithConfigDistconfBadCases(KiKiMRDistConfReassign
         assert_that(replace_config_response.operation.status == StatusIds.INTERNAL_ERROR)
         assert_that(replace_config_response.operation.issues[0].message.startswith(message))
         assert_eq(yaml.safe_load(fetch_config(self.config_client)), yaml.safe_load(fetched_config))
+        assert_eq(self.do_request_config(), original_state_storage)
 
     def test(self):
         self.do_bad_case_test({"ring_groups": [{"nto_select": 10, "ring": [{"node": [1]}]}]},

@@ -747,48 +747,52 @@ Y_UNIT_TEST_SUITE(RecoverLostDataRestart) {
     }
 
     Y_UNIT_TEST(ForeignFinalGuidConflictsDoNotBlockRestart) {
-        // Start a healthy group with saved Final GUIDs for all VDisks.
         TEnvironmentSetup env(TEnvironmentSetup::TSettings{
             .NodeCount = 8,
             .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
         });
+        const TVDiskIdShort diskSlot(0, 0, 0);
+        const TVDiskIdShort peerSlot(0, 1, 0);
+
+        // Block the peer's GUID survey so it cannot publish its own GUID until we restart it.
+        env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvBlobStorage::EvVSyncGuid) {
+                const auto& record = ev->Get<TEvBlobStorage::TEvVSyncGuid>()->Record;
+                return record.HasInfo() || TVDiskIdShort(VDiskIDFromVDiskID(record.GetSourceVDiskID())) != peerSlot;
+            }
+            return true;
+        };
         env.CreateBoxAndPool(1, 1);
         env.Sim(TDuration::Minutes(1));
         const TIntrusivePtr<TBlobStorageGroupInfo> info = env.GetGroupInfo(env.GetGroups().front());
-        constexpr ui32 diskOrder = 0;
-        constexpr ui32 conflictingOrder = 1;
-        const ui32 nodeId = info->GetActorId(diskOrder).NodeId();
-        const TVDiskIdShort conflictingDisk(info->GetVDiskId(conflictingOrder));
-        bool changedSurveyReply = false;
+        const TVDiskID peer = info->GetVDiskId(peerSlot);
+        const ui32 nodeId = info->GetActorId(diskSlot).NodeId();
+        const ui32 peerNode = info->GetActorId(peerSlot).NodeId();
+        const ui32 peerOrder = info->GetOrderNumber(peerSlot);
+        ui64 originalGuid = 0;
+        ui32 surveyRepliesWithPeerGuid = 0;
         std::optional<NSyncer::TOutcome> recovered;
 
-        // Change one peer's Final GUID in the first survey reply so the replies disagree about that slot.
+        // Let the peer publish its Final GUID to the other VDisks, while keeping it unknown to the VDisk under test.
         env.Runtime->FilterFunction = [&](ui32 recipientNode, std::unique_ptr<IEventHandle>& ev) {
-            if (recipientNode != nodeId || recovered) {
+            const ui32 type = ev->GetTypeRewrite();
+            if (recipientNode == nodeId && ev->Sender.NodeId() == peerNode &&
+                    (type == TEvBlobStorage::EvVSyncGuid || type == TEvBlobStorage::EvVSyncGuidResult)) {
+                return false;
+            }
+            if (recipientNode != nodeId || !originalGuid || recovered) {
                 return true;
             }
-            switch (ev->GetTypeRewrite()) {
+            switch (type) {
                 case TEvBlobStorage::EvVSyncGuidResult: {
-                    if (changedSurveyReply) {
-                        break;
-                    }
                     NKikimrBlobStorage::TEvVSyncGuidResult& record = ev->Get<TEvBlobStorage::TEvVSyncGuidResult>()->Record;
                     if (record.GetStatus() != NKikimrProto::OK || !record.HasReadInfo()) {
                         break;
                     }
                     google::protobuf::RepeatedField<ui64>& guids = *record.MutableFinalGuids();
                     UNIT_ASSERT_VALUES_EQUAL(guids.size(), info->GetTotalVDisksNum());
-                    const ui64 guid = guids.Get(conflictingOrder);
-                    UNIT_ASSERT(guid);
-                    guids.Set(conflictingOrder, guid + 1);
-                    changedSurveyReply = true;
-                    break;
-                }
-                case TEvBlobStorage::EvVSyncGuid: {
-                    const NKikimrBlobStorage::TEvVSyncGuid& record = ev->Get<TEvBlobStorage::TEvVSyncGuid>()->Record;
-                    if (ev->Sender.NodeId() == nodeId && record.HasInfo()) {
-                        UNIT_ASSERT_C(TVDiskIdShort(VDiskIDFromVDiskID(record.GetSourceVDiskID())) != conflictingDisk,
-                            "Recovery must skip the disputed peer GUID");
+                    if (guids.Get(peerOrder) == originalGuid && ++surveyRepliesWithPeerGuid == 1) {
+                        guids.Set(peerOrder, originalGuid + 1);
                     }
                     break;
                 }
@@ -798,14 +802,29 @@ Y_UNIT_TEST_SUITE(RecoverLostDataRestart) {
             }
             return true;
         };
+        env.RestartNode(peerNode);
+        env.Sim(TDuration::Minutes(1));
 
-        // Restart the VDisk and verify that it recovers without importing the disputed GUID.
+        const auto readPeerGuid = [&](const TVDiskIdShort& slot) -> NKikimrBlobStorage::TSyncGuidInfo {
+            const auto reply = env.SyncQuery<TEvBlobStorage::TEvVSyncGuidResult, TEvBlobStorage::TEvVSyncGuid>(
+                info->GetActorId(slot), peer, info->GetVDiskId(slot));
+            UNIT_ASSERT_VALUES_EQUAL(reply->Record.GetStatus(), NKikimrProto::OK);
+            UNIT_ASSERT(reply->Record.HasReadInfo());
+            return reply->Record.GetReadInfo();
+        };
+        const NKikimrBlobStorage::TSyncGuidInfo original = readPeerGuid(peerSlot);
+        UNIT_ASSERT_VALUES_EQUAL(original.GetState(), NKikimrBlobStorage::TSyncGuidInfo::Final);
+        UNIT_ASSERT_VALUES_EQUAL(readPeerGuid(diskSlot).GetState(), NKikimrBlobStorage::TSyncGuidInfo::Empty);
+
+        // Restart with conflicting survey replies and verify that the disputed entry stays empty.
+        originalGuid = original.GetGuid();
         env.RestartNode(nodeId);
         env.Sim(TDuration::Minutes(1));
-        env.Runtime->FilterFunction = {};
-        UNIT_ASSERT_C(changedSurveyReply, "Expected a GUID survey reply to change");
+        UNIT_ASSERT_C(surveyRepliesWithPeerGuid >= 2, "Expected two conflicting GUID survey replies");
         UNIT_ASSERT(recovered);
         UNIT_ASSERT_C(recovered->Decision == NSyncer::EDecision::Good, recovered->ToString());
+        UNIT_ASSERT_VALUES_EQUAL(readPeerGuid(diskSlot).GetState(), NKikimrBlobStorage::TSyncGuidInfo::Empty);
+        env.Runtime->FilterFunction = {};
     }
 
     Y_UNIT_TEST(DuringFullSync) { TestRestart(ERestartPoint::FullSync); }

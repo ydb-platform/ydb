@@ -578,8 +578,7 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
             // The pipe may already be connecting to this Hive. Let it discard
             // an obsolete retry delay without interrupting that connection.
             HiveGeneration = hiveGen;
-            // Resync while BootQueue still identifies the previous Hive, so
-            // its in-flight boots are discarded before adopting the new one.
+            // Report both starting and running tablets to the new Hive.
             Connected = false;
             if (HivePipeClient) {
                 ctx.Send(HivePipeClient, new TEvTabletPipe::TEvClientUpdateGeneration(hiveGen, sender));
@@ -603,14 +602,12 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
         }
 
         if (!Connected) {
-            if (sender != BootQueue) {
+            if (record.GetPurge()) {
                 for (const auto &x : InbootTablets)
                     ctx.Send(x.second.Tablet, new TEvents::TEvPoisonPill());
                 InbootTablets.clear();
                 InbootTabletsByActor.clear();
-            }
 
-            if (record.GetPurge()) {
                 for (const auto &x : OnlineTablets) {
                     ctx.Send(x.second.Tablet, new TEvents::TEvPoisonPill());
                     if (x.first.second == 0) { // leader

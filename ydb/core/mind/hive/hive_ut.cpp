@@ -12463,6 +12463,88 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         }
     }
 
+    Y_UNIT_TEST(TestMonSettingsUint64Validation) {
+        TTestBasicRuntime runtime(1, false);
+        Setup(runtime, true, 1);
+        const ui64 hiveTablet = MakeDefaultHiveID();
+        const TActorId sender = runtime.AllocateEdgeActor();
+        NHive::TTestHive* hive = nullptr;
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive),
+            [&](const TActorId& tablet, TTabletStorageInfo* info) -> IActor* {
+                hive = new NHive::TTestHive(info, tablet);
+                return hive;
+            });
+        MakeSureTabletIsUp(runtime, hiveTablet, 0);
+        const ui64 defaultSequenceSize = hive->GetRequestSequenceSize();
+
+        auto update = [&](const TVector<std::pair<TString, TString>>& params, bool invalid = false, HTTP_METHOD method = HTTP_METHOD_POST) {
+            NActorsProto::TRemoteHttpInfo request;
+            request.SetMethod(method);
+            request.SetPath("/app");
+            auto* page = request.AddQueryParams();
+            page->SetKey("page");
+            page->SetValue("Settings");
+            for (const auto& [key, value] : params) {
+                auto* param = request.AddPostParams();
+                param->SetKey(key);
+                param->SetValue(value);
+            }
+            runtime.SendToPipe(hiveTablet, sender, new NMon::TEvRemoteHttpInfo(std::move(request)), 0, GetPipeConfigWithRetries());
+            TString json;
+            if (invalid) {
+                const auto response = runtime.GrabEdgeEventRethrow<NMon::TEvRemoteBinaryInfoRes>(sender);
+                UNIT_ASSERT_STRING_CONTAINS(response->Get()->Blob, "400 Bad Request");
+                json = response->Get()->Blob.substr(response->Get()->Blob.find("\r\n\r\n") + 4);
+            } else {
+                json = runtime.GrabEdgeEventRethrow<NMon::TEvRemoteJsonInfoRes>(sender)->Get()->Json;
+            }
+            NJson::TJsonValue result;
+            UNIT_ASSERT(NJson::ReadJsonTree(json, &result));
+            return result;
+        };
+        auto settingsPage = [&] {
+            runtime.SendToPipe(hiveTablet, sender, new NMon::TEvRemoteHttpInfo("/app?page=Settings"), 0, GetPipeConfigWithRetries());
+            return runtime.GrabEdgeEventRethrow<NMon::TEvRemoteHttpInfoRes>(sender)->Get()->Html;
+        };
+        auto checkValue = [&](const TString& value, ui64 expected) {
+            UNIT_ASSERT_VALUES_EQUAL(update({{"RequestSequenceSize", value}})["status"].GetString(), "ok");
+            UNIT_ASSERT_VALUES_EQUAL(hive->GetRequestSequenceSize(), expected);
+        };
+
+        checkValue("0", 0);
+        checkValue("00015", 15);
+        checkValue("18446744073709551615", Max<ui64>());
+        RebootTablet(runtime, hiveTablet, sender);
+        UNIT_ASSERT_VALUES_EQUAL(hive->GetRequestSequenceSize(), Max<ui64>());
+        checkValue("", defaultSequenceSize);
+        RebootTablet(runtime, hiveTablet, sender);
+        UNIT_ASSERT_VALUES_EQUAL(hive->GetRequestSequenceSize(), defaultSequenceSize);
+        checkValue("15", 15);
+
+        const TString originalPage = settingsPage();
+        for (const TString& invalid : {"1.5", "-1", "+1", "1e3", "18446744073709551616", " 1", "1 ", "abc"}) {
+            // Valid updates that would run before and after the bad integer must also stay unapplied.
+            const auto result = update({{"MaxBootBatchSize", "7"}, {"RequestSequenceSize", invalid},
+                {"DefaultTabletLimit", "DS:0"}, {"allowedMetrics", "DS:000"}, {"resetAllowedMetrics", "1"}}, true);
+            UNIT_ASSERT_VALUES_EQUAL_C(result["status"].GetString(), "error", invalid);
+            UNIT_ASSERT_STRING_CONTAINS(result["error"].GetString(), "RequestSequenceSize");
+            UNIT_ASSERT_VALUES_EQUAL(hive->GetRequestSequenceSize(), 15);
+            UNIT_ASSERT_VALUES_EQUAL(settingsPage(), originalPage);
+        }
+        RebootTablet(runtime, hiveTablet, sender);
+        UNIT_ASSERT_VALUES_EQUAL(hive->GetRequestSequenceSize(), 15);
+        UNIT_ASSERT_VALUES_EQUAL(settingsPage(), originalPage);
+
+        // The validator must not impose integer syntax on other config types.
+        const auto result = update({{"MinScatterToBalance", "0.25"}, {"SpreadNeighbours", "false"},
+            {"StorageBalanceStrategy", "0"}});
+        UNIT_ASSERT_VALUES_EQUAL(result["status"].GetString(), "ok");
+        UNIT_ASSERT_DOUBLES_EQUAL(std::get<NMetrics::EResource::CPU>(hive->GetMinScatterToBalance()), 0.25, 0.0001);
+        UNIT_ASSERT(!hive->GetSpreadNeighbours());
+        UNIT_ASSERT_VALUES_EQUAL(update({{"RequestSequenceSize", "20"}}, false, HTTP_METHOD_GET)["status"].GetString(), "error");
+        UNIT_ASSERT_VALUES_EQUAL(hive->GetRequestSequenceSize(), 15);
+    }
+
     Y_UNIT_TEST(TestTabletsStartingCounter) {
       TTestBasicRuntime runtime(1, false);
       Setup(runtime, true);

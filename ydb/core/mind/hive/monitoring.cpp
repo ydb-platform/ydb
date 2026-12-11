@@ -832,6 +832,7 @@ public:
     TAutoPtr<NMon::TEvRemoteHttpInfo> Event;
     bool ChangeRequest = false;
     std::optional<TString> Status;
+    TString ValidationError;
     TStringBuilder Changes; // applied changes in "Name: from -> to" form, for the operations log
     std::optional<NKikimrConfig::THiveConfig::EBridgeTabletPlacement> PreviousBridgeTabletPlacement;
 
@@ -843,6 +844,24 @@ public:
     {}
 
     TTxType GetTxType() const override { return NHive::TXTYPE_MON_SETTINGS; }
+
+    bool ValidateConfig(const TCgiParameters& params) {
+        const auto* descriptor = Self->DatabaseConfig.GetDescriptor();
+        for (const auto& [param, value] : params) {
+            const auto* field = descriptor->FindFieldByName(param);
+            if (!field || field->is_repeated() || field->cpp_type() != google::protobuf::FieldDescriptor::CPPTYPE_UINT64 || value.empty()) {
+                continue;
+            }
+            ui64 parsed;
+            const bool decimal = AllOf(value, [](char c) { return c >= '0' && c <= '9'; });
+            if (!decimal || !TryFromString(value, parsed)) {
+                ChangeRequest = true;
+                ValidationError = TStringBuilder() << param << ": expected an unsigned 64-bit decimal integer";
+                return false;
+            }
+        }
+        return true;
+    }
 
     void UpdateConfig(NIceDb::TNiceDb& db, const TString& param, NJson::TJsonValue& jsonLog, TSchemeIds::State compatibilityParam = TSchemeIds::State::DefaultState) {
         const auto params(GetParams(Event.Get()));
@@ -868,7 +887,7 @@ public:
                     switch (field->cpp_type()) {
                     case google::protobuf::FieldDescriptor::CPPTYPE_UINT64:
                         {
-                            ui64 val = FromStringWithDefault<ui64>(value);
+                            ui64 val = FromString<ui64>(value);
                             reflection->SetUInt64(&Self->DatabaseConfig, field, val);
                             // compatibility
                             if (compatibilityParam != TSchemeIds::State::DefaultState) {
@@ -939,6 +958,10 @@ public:
 
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
         const auto params(GetParams(Event.Get()));
+        // Validate the entire request before changing either in-memory or persisted settings.
+        if (!ValidateConfig(params)) {
+            return true;
+        }
         NIceDb::TNiceDb db(txc.DB);
 
         NJson::TJsonValue jsonOperation;
@@ -1194,7 +1217,14 @@ public:
             Self->OnBridgeTabletPlacementChanged(*PreviousBridgeTabletPlacement);
         }
         if (ChangeRequest) {
-            ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes(TStringBuilder() << "{\"status\":\"" << Status.value_or("ok") << "\"}"));
+            if (!ValidationError.empty()) {
+                NJson::TJsonValue result;
+                result["status"] = "error";
+                result["error"] = ValidationError;
+                ctx.Send(Source, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, NJson::WriteJson(result, false)));
+            } else {
+                ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes(TStringBuilder() << "{\"status\":\"" << Status.value_or("ok") << "\"}"));
+            }
         } else {
             TStringStream str;
             RenderHTMLPage(str, ctx);
@@ -1283,9 +1313,9 @@ public:
                 break;
             case google::protobuf::FieldDescriptor::CPPTYPE_UINT64:
                 {
-                    out << "<div class='col-sm-2' style='padding-top:5px'><input id='" << param << "' class='form-control' type='number' style='max-width:170px' value='"
+                    out << "<div class='col-sm-2' style='padding-top:5px'><input id='" << param << "' class='form-control' type='text' inputmode='numeric' style='max-width:170px' value='"
                         << reflection->GetUInt64(Self->CurrentConfig, field) << "' oninput='edit(this);' onchange='edit(this);'></div>";
-                    out << "<div class='col-sm-1'><button type='button' class='btn' style='margin-top:5px' onclick='applyVal(this, \"" << param << "\");' disabled='true'>Apply</button></div>";
+                    out << "<div class='col-sm-1'><button type='button' class='btn' style='margin-top:5px' onclick='applyUint64Val(this, \"" << param << "\");' disabled='true'>Apply</button></div>";
                     out << "<div class='col-sm-1'><button type='button' class='btn' style='margin-top:5px' onclick='resetVal(this, \"" << param << "\");' " << (localOverrided ? "" : "disabled='true'") << ">Reset</button></div>";
                     if (reflection->HasField(Self->ClusterConfig, field)) {
                         out << "<div id='CMS" << param << "' class='col-sm-2' style='padding-top:12px'>" << reflection->GetUInt64(Self->ClusterConfig, field) << "</div>";
@@ -1535,6 +1565,20 @@ public:
 
         out << R"___(
                <script>
+               function applyUint64Val(button, name) {
+                   var value = $('#' + name).val();
+                   var digits = value.replace(/^0+/, '') || '0';
+                   var max = '18446744073709551615';
+                   var valid = value === '' || (/^[0-9]+$/.test(value) &&
+                       (digits.length < max.length || (digits.length === max.length && digits <= max)));
+                   if (!valid) {
+                       $(button).addClass('btn-danger').attr('title', 'Enter an unsigned 64-bit decimal integer.');
+                       return;
+                   }
+                   $(button).removeAttr('title');
+                   applyVal(button, name);
+               }
+
                $(function() {
                    $("[data-toggle='tooltip']").tooltip({container: 'body'});
                });

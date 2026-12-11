@@ -83,6 +83,7 @@ struct TWriteSessionSettings : public TRequestSettings<TWriteSessionSettings> {
     //! write session or producer object is destroyed.
     //! A producer counts its partition-inactive retries and its terminal stop in session errors, not the
     //! retries of its internal sessions. Federated write sessions export no writer metrics.
+    //! Producers export no message processing or compression durations.
     FLUENT_SETTING(std::string, WriterName);
 
     //! ProducerId (aka SourceId) to use.

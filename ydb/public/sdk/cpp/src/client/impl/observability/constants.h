@@ -174,7 +174,7 @@ inline constexpr std::string_view kTopicWriterSendingBytes = "Uncompressed body 
 inline constexpr std::string_view kTopicWriterWrittenMessages = "Messages acknowledged by the Topic writer";
 inline constexpr std::string_view kTopicWriterSessionErrors = "Topic writer session errors by recovery decision";
 inline constexpr std::string_view kTopicWriterMessageProcessingDuration =
-    "Seconds from Topic writer admission to the end of SDK compression, for each message the SDK compressed.";
+    "Seconds from Topic writer admission until the message's compressed block is ready to send or its codec call fails, for each message the SDK compresses.";
 inline constexpr std::string_view kTopicWriterCompressionDuration =
     "Seconds inside one Topic writer codec call, excluding compression executor queue wait.";
 
@@ -216,6 +216,9 @@ inline constexpr std::string_view kTopic      = "topic";
 inline constexpr std::string_view kConsumer   = "consumer";
 inline constexpr std::string_view kReaderName = "reader.name";
 inline constexpr std::string_view kWriterName = "writer.name";
+
+inline constexpr std::string_view kCodec = "codec";
+inline constexpr std::string_view kOutcome = "outcome";
 
 inline constexpr std::string_view kRetryDecision = "retry_decision";
 inline constexpr std::string_view kStatusCode = "status_code";

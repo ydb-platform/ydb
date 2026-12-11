@@ -30,6 +30,31 @@ TActiveWriterNames& ActiveWriterNames() {
     return *names;
 }
 
+// The codec values of the reader's duration series.
+std::string_view CodecName(ECodec codec) {
+    switch (codec) {
+        case ECodec::GZIP:
+            return "gzip";
+        case ECodec::LZOP:
+            return "lzop";
+        case ECodec::ZSTD:
+            return "zstd";
+        case ECodec::KAFKA_BATCH:
+            return "kafka_batch";
+        default:
+            return codec >= ECodec::CUSTOM && static_cast<std::uint32_t>(codec) <= 19'999 ? "custom" : "unknown";
+    }
+}
+
+NMetrics::TLabels DurationLabels(NMetrics::TLabels labels, ECodec codec, bool failed) {
+    labels.emplace(std::string(NObs::MetricLabel::kCodec), CodecName(codec));
+    labels.emplace(std::string(NObs::MetricLabel::kOutcome), failed ? "error" : "ok");
+    if (failed) {
+        labels.emplace(std::string(NObs::SpanAttr::kErrorType), "compression_error");
+    }
+    return labels;
+}
+
 } // namespace
 
 bool TWriterNameLease::TryAcquire(const NMetrics::IMetricRegistry* registry, std::string_view name) {
@@ -72,48 +97,74 @@ std::shared_ptr<TWriterMetrics> TWriterMetrics::Create(
         {std::string(NObs::MetricLabel::kTopic), settings.Path_},
         {std::string(NObs::MetricLabel::kWriterName), settings.WriterName_},
     };
-    return Adopt(new TWriterMetrics(connections->GetMetricExporter(), std::move(registry), std::move(labels)));
+    return Adopt(new TWriterMetrics(connections->GetMetricExporter(), std::move(registry), std::move(labels),
+        settings.Codec_));
 }
 
 TWriterMetrics::TWriterMetrics(std::shared_ptr<NObs::TMetricExporter> exporter,
-    std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels)
+    std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels, ECodec codec)
     : TTopicMetricsSource(std::move(exporter), std::move(registry), std::move(labels),
         NObs::MetricName::kTopicWriterSessionErrors, NObs::MetricDescription::kTopicWriterSessionErrors)
-    , ProcessingDuration(*this, Labels, NObs::MetricName::kTopicWriterMessageProcessingDuration,
+    , ProcessingOk(*this, DurationLabels(Labels, codec, false), NObs::MetricName::kTopicWriterMessageProcessingDuration,
         NObs::MetricDescription::kTopicWriterMessageProcessingDuration)
-    , CompressionDuration(*this, Labels, NObs::MetricName::kTopicWriterCompressionDuration,
+    , ProcessingError(*this, DurationLabels(Labels, codec, true), NObs::MetricName::kTopicWriterMessageProcessingDuration,
+        NObs::MetricDescription::kTopicWriterMessageProcessingDuration)
+    , CompressionOk(*this, DurationLabels(Labels, codec, false), NObs::MetricName::kTopicWriterCompressionDuration,
+        NObs::MetricDescription::kTopicWriterCompressionDuration)
+    , CompressionError(*this, DurationLabels(Labels, codec, true), NObs::MetricName::kTopicWriterCompressionDuration,
         NObs::MetricDescription::kTopicWriterCompressionDuration)
 {
 }
 
-void TWriterMetrics::OnCompressionQueued(const void* block, size_t messageCount) {
-    std::lock_guard guard(ProcessingLock);
-    const auto end = Accepted.begin() + static_cast<std::ptrdiff_t>(messageCount);
-    Compressions[block].AcceptedAt.assign(Accepted.begin(), end);
-    Accepted.erase(Accepted.begin(), end);
+std::shared_ptr<TWriterMetrics::TCompressionTiming> TWriterMetrics::TimeCompression(
+    const std::shared_ptr<TWriterMetrics>& metrics, size_t messageCount)
+{
+    if (!metrics) {
+        return {};
+    }
+    std::lock_guard guard(metrics->ProcessingLock);
+    const auto begin = metrics->Accepted.begin();
+    const auto end = begin + static_cast<std::ptrdiff_t>(messageCount);
+    auto timing = std::make_shared<TCompressionTiming>(metrics, std::vector<TClock::time_point>(begin, end));
+    metrics->Accepted.erase(begin, end);
+    return timing;
 }
 
-void TWriterMetrics::OnCompressionStarted(const void* block) {
-    const auto startedAt = TClock::now();
-    std::lock_guard guard(ProcessingLock);
-    Compressions[block].StartedAt = startedAt;
+TWriterMetrics::TCompressionTiming::TCompressionTiming(std::shared_ptr<TWriterMetrics> metrics,
+    std::vector<TClock::time_point> acceptedAt) noexcept
+    : Metrics(std::move(metrics))
+    , AcceptedAt(std::move(acceptedAt))
+{
 }
 
-void TWriterMetrics::OnCompressionFinished(const void* block) {
-    const auto finishedAt = TClock::now();
-    TCompression compression;
-    {
-        std::lock_guard guard(ProcessingLock);
-        compression = std::move(Compressions.extract(block).mapped());
+TWriterMetrics::TCompressionTiming::~TCompressionTiming() {
+    if (StartedAt) {
+        const auto failedAt = TClock::now();
+        Metrics->CompressionError.Record(std::chrono::duration<double>(failedAt - *StartedAt).count());
+        Metrics->ProcessingError.Record(SinceAccepted(failedAt));
     }
-    const auto seconds = [finishedAt](TClock::time_point from) {
-        return std::chrono::duration<double>(finishedAt - from).count();
-    };
-    // After ProcessingLock: marking may take the exporter mutex.
-    CompressionDuration.Record(seconds(compression.StartedAt));
-    for (const auto acceptedAt : compression.AcceptedAt) {
-        ProcessingDuration.Record(seconds(acceptedAt));
+}
+
+void TWriterMetrics::TCompressionTiming::OnStarted() noexcept {
+    StartedAt = TClock::now();
+}
+
+void TWriterMetrics::TCompressionTiming::OnFinished() noexcept {
+    Metrics->CompressionOk.Record(std::chrono::duration<double>(TClock::now() - *StartedAt).count());
+    StartedAt.reset();
+}
+
+void TWriterMetrics::TCompressionTiming::OnReady() {
+    Metrics->ProcessingOk.Record(SinceAccepted(TClock::now()));
+}
+
+std::vector<double> TWriterMetrics::TCompressionTiming::SinceAccepted(TClock::time_point at) const {
+    std::vector<double> seconds;
+    seconds.reserve(AcceptedAt.size());
+    for (const auto acceptedAt : AcceptedAt) {
+        seconds.push_back(std::chrono::duration<double>(at - acceptedAt).count());
     }
+    return seconds;
 }
 
 bool TWriterMetrics::TCounts::Export(size_t& budget, bool final) {

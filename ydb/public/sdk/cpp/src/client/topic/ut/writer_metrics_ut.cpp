@@ -6,6 +6,7 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/executor.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/exceptions/exceptions.h>
 #include <ydb/public/sdk/cpp/src/client/topic/impl/deferred_publication_ack_tracker.h>
+#include <ydb/public/sdk/cpp/src/client/topic/impl/writer_metrics.h>
 #include <ydb/public/sdk/cpp/src/library/kafka/kafka_records.h>
 #include <ydb/public/sdk/cpp/tests/common/fake_metric_registry.h>
 #include <ydb/public/sdk/cpp/tests/integration/topic/utils/managed_executor.h>
@@ -56,6 +57,17 @@ NMetrics::TLabels ErrorLabels(const std::string& topic, const std::string& name,
     labels.emplace("retry_decision", decision);
     labels.emplace("status_code", status);
     labels.emplace("error.type", errorType);
+    return labels;
+}
+
+// The labels of a writer duration series; outcome=error when `errorType` is set.
+NMetrics::TLabels DurationLabels(const std::string& name, const std::string& codec, const std::string& errorType = {}) {
+    auto labels = WriterLabels(Topic, name);
+    labels.emplace("codec", codec);
+    labels.emplace("outcome", errorType.empty() ? "ok" : "error");
+    if (!errorType.empty()) {
+        labels.emplace("error.type", errorType);
+    }
     return labels;
 }
 
@@ -997,7 +1009,7 @@ Y_UNIT_TEST_SUITE(WriterMetrics) {
         writer->Write(WaitForToken(*writer), TWriteMessage("b"));
         UNIT_ASSERT_VALUES_EQUAL(executor->GetFuncsCount(), 1u);
         executor->RunAllTasks();
-        const auto labels = WriterLabels(Topic, "batch");
+        const auto labels = DurationLabels("batch", "kafka_batch");
         const auto processing = WaitDurations(*registry, ProcessingDuration, labels, 2);
         const auto compression = WaitDurations(*registry, CompressionDuration, labels, 1);
         writer->Close(TDuration::Zero());
@@ -1033,7 +1045,7 @@ Y_UNIT_TEST_SUITE(WriterMetrics) {
         UNIT_ASSERT_VALUES_EQUAL(executor->GetFuncsCount(), 1u);
         const double gap = RpcGap(client);
         executor->RunAllTasks();
-        const auto labels = WriterLabels(Topic, "queue");
+        const auto labels = DurationLabels("queue", "gzip");
         const auto processing = WaitDurations(*registry, ProcessingDuration, labels, 1);
         const auto compression = WaitDurations(*registry, CompressionDuration, labels, 1);
         writer->Close(TDuration::Zero());
@@ -1041,6 +1053,57 @@ Y_UNIT_TEST_SUITE(WriterMetrics) {
         executor->Stop();
 
         UNIT_ASSERT_GE(processing[0] - compression[0], gap);
+    }
+
+    Y_UNIT_TEST(KafkaBatchWithDefaultBatchingIsTimedUnderItsCodec) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TWriterRegistry>();
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        auto settings = WriteSettings("direct", "kafka");
+        settings.Codec(ECodec::KAFKA_BATCH);
+        auto writer = client.CreateWriteSession(settings);
+
+        writer->Write(WaitForToken(*writer), TWriteMessage("a"));
+        const auto labels = DurationLabels("kafka", "kafka_batch");
+        WaitDurations(*registry, ProcessingDuration, labels, 1);
+        WaitDurations(*registry, CompressionDuration, labels, 1);
+        Flush(*writer);
+        UNIT_ASSERT(writer->Close(Timeout));
+        driver.Stop(true);
+
+        UNIT_ASSERT_VALUES_EQUAL(registry->CountRegistrations(ProcessingDuration), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(registry->CountRegistrations(CompressionDuration), 1u);
+    }
+
+    Y_UNIT_TEST(CompressionTimingRecordsEachOutcome) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TWriterRegistry>();
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        const auto metrics = TWriterMetrics::Create(CreateInternalInterface(driver), CompressingSettings("timing"));
+        UNIT_ASSERT(metrics);
+        for (int i = 0; i < 4; ++i) {
+            metrics->OnAccepted(TWriteMessage("a"), ECodec::GZIP);
+        }
+
+        auto dropped = TWriterMetrics::TimeCompression(metrics, 1); // the task never ran
+        auto closed = TWriterMetrics::TimeCompression(metrics, 1); // the session was gone after the codec call
+        closed->OnStarted();
+        closed->OnFinished();
+        auto failed = TWriterMetrics::TimeCompression(metrics, 2); // the codec call threw
+        failed->OnStarted();
+        dropped.reset();
+        closed.reset();
+        failed.reset();
+        driver.Stop(true);
+
+        const auto ok = DurationLabels("timing", "gzip");
+        const auto error = DurationLabels("timing", "gzip", "compression_error");
+        UNIT_ASSERT_VALUES_EQUAL(WaitDurations(*registry, CompressionDuration, ok, 1).size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(WaitDurations(*registry, CompressionDuration, error, 1).size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(WaitDurations(*registry, ProcessingDuration, error, 2).size(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(registry->CountRegistrations(CompressionDuration), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(registry->CountRegistrations(ProcessingDuration), 1u);
     }
 
     Y_UNIT_TEST(RawCodecRecordsNoDurations) {
@@ -1073,7 +1136,7 @@ Y_UNIT_TEST_SUITE(WriterMetrics) {
         writer->Write(WaitForToken(*writer), TWriteMessage("b"));
         writer->Write(WaitForToken(*writer), TWriteMessage("c"));
         const double written = Seconds(std::chrono::steady_clock::now() - from);
-        const auto labels = WriterLabels(Topic, "encoded");
+        const auto labels = DurationLabels("encoded", "kafka_batch");
         WaitDurations(*registry, ProcessingDuration, labels, 2);
         Flush(*writer);
         UNIT_ASSERT(writer->Close(Timeout));
@@ -1105,7 +1168,7 @@ Y_UNIT_TEST_SUITE(WriterMetrics) {
         writer->Write(WaitForToken(*writer), TWriteMessage("a"));
         UNIT_ASSERT(refused.GetFuture().Wait(Timeout));
         writer->Write(WaitForToken(*writer), TWriteMessage("b"));
-        const auto labels = WriterLabels(Topic, "refused");
+        const auto labels = DurationLabels("refused", "gzip");
         WaitDurations(*registry, CompressionDuration, labels, 2);
         Flush(*writer);
         UNIT_ASSERT(writer->Close(Timeout));
@@ -1132,7 +1195,7 @@ Y_UNIT_TEST_SUITE(WriterMetrics) {
         auto writer = client.CreateWriteSession(CompressingSettings("throwing"));
 
         writer->Write(WaitForToken(*writer), TWriteMessage("a"));
-        const auto labels = WriterLabels(Topic, "throwing");
+        const auto labels = DurationLabels("throwing", "gzip");
         WaitDurations(*registry, CompressionDuration, labels, 1);
         Flush(*writer);
         UNIT_ASSERT(writer->Close(Timeout));
@@ -1157,7 +1220,7 @@ Y_UNIT_TEST_SUITE(WriterMetrics) {
         TTopicClient client(driver);
         auto writer = client.CreateWriteSession(CompressingSettings("replay"));
 
-        const auto labels = WriterLabels(Topic, "replay");
+        const auto labels = DurationLabels("replay", "gzip");
         writer->Write(WaitForToken(*writer), TWriteMessage("a"));
         WaitDurations(*registry, CompressionDuration, labels, 1);
         writer->Write(WaitForToken(*writer), TWriteMessage("b"));
@@ -1181,7 +1244,7 @@ Y_UNIT_TEST_SUITE(WriterMetrics) {
         driver.Stop(true);
 
         for (const auto& name : {ProcessingDuration, CompressionDuration}) {
-            const auto histogram = registry->GetHistogram(name, WriterLabels(Topic, "release"));
+            const auto histogram = registry->GetHistogram(name, DurationLabels("release", "gzip"));
             UNIT_ASSERT(histogram);
             UNIT_ASSERT_VALUES_EQUAL(histogram->Count(), 1u);
             UNIT_ASSERT_VALUES_EQUAL(histogram.use_count(), 2L); // the registry's map and this copy

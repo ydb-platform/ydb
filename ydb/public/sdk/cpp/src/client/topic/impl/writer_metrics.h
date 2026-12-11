@@ -10,8 +10,8 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 namespace NYdb::inline Dev {
@@ -66,19 +66,38 @@ public:
         Counts.Written.Add(count);
     }
 
-    // Session lock, CompressImpl: the block takes the admission times of its messages, oldest first.
-    void OnCompressionQueued(const void* block, size_t messageCount);
-    // Compression task, right before and right after the codec call.
-    void OnCompressionStarted(const void* block);
-    void OnCompressionFinished(const void* block);
+    // The timing of one compression task, shared by the copies of the task. When the last copy goes away
+    // while a codec call that started has not finished, the call threw: the call and the block's messages
+    // are recorded with outcome=error.
+    class TCompressionTiming {
+    public:
+        TCompressionTiming(std::shared_ptr<TWriterMetrics> metrics,
+            std::vector<std::chrono::steady_clock::time_point> acceptedAt) noexcept;
+        TCompressionTiming(const TCompressionTiming&) = delete;
+        TCompressionTiming& operator=(const TCompressionTiming&) = delete;
+        ~TCompressionTiming();
+
+        // Compression task, right before and right after the codec call.
+        void OnStarted() noexcept;
+        void OnFinished() noexcept;
+        // Compression task, right after the session took the compressed block: it is ready to send.
+        void OnReady();
+
+    private:
+        std::vector<double> SinceAccepted(std::chrono::steady_clock::time_point at) const;
+
+        const std::shared_ptr<TWriterMetrics> Metrics;
+        const std::vector<std::chrono::steady_clock::time_point> AcceptedAt; // oldest first
+        std::optional<std::chrono::steady_clock::time_point> StartedAt; // while the codec call runs
+    };
+
+    // Session lock, CompressImpl: the timing of a block of `messageCount` messages, which takes their
+    // admission times. Null without metrics.
+    static std::shared_ptr<TCompressionTiming> TimeCompression(const std::shared_ptr<TWriterMetrics>& metrics,
+        size_t messageCount);
 
 private:
     using TClock = std::chrono::steady_clock;
-
-    struct TCompression {
-        std::vector<TClock::time_point> AcceptedAt;
-        TClock::time_point StartedAt;
-    };
 
     class TCounts final : public TNode {
     public:
@@ -98,15 +117,17 @@ private:
     };
 
     TWriterMetrics(std::shared_ptr<NObservability::TMetricExporter> exporter,
-        std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels);
+        std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels, ECodec codec);
 
     TCounts Counts{*this};
-    TDurationHistogram ProcessingDuration;
-    TDurationHistogram CompressionDuration;
+    // A series is registered at its first sample.
+    TDurationHistogram ProcessingOk;
+    TDurationHistogram ProcessingError;
+    TDurationHistogram CompressionOk;
+    TDurationHistogram CompressionError;
 
-    std::mutex ProcessingLock; // the processing hooks only; never held across Record()
+    std::mutex ProcessingLock; // OnAccepted and TimeCompression only
     std::deque<TClock::time_point> Accepted; // admitted for compression, not yet in a block
-    std::unordered_map<const void*, TCompression> Compressions; // CompressImpl until the codec call ends
 };
 
 } // namespace NTopic

@@ -1688,7 +1688,6 @@ void TWriteSessionImpl::CompressImpl(TBlock&& block_) {
     const i64 baseSequence = static_cast<i64>(GetSeqNoImpl(block_.Offset));
     std::shared_ptr<TBlock> blockPtr(std::make_shared<TBlock>());
     blockPtr->Move(block_);
-    if (WriterMetrics) { WriterMetrics->OnCompressionQueued(blockPtr.get(), blockPtr->MessageCount); }
     // Client owns CompressionExecutor. Capturing it here keeps that pool alive until this
     // task finishes on a pool thread, and destroying the pool from its own thread leaves the
     // sibling workers unjoined (YDBBUGS-957).
@@ -1698,7 +1697,7 @@ void TWriteSessionImpl::CompressImpl(TBlock&& block_) {
                    level = Settings.CompressionLevel_,
                    baseSequence,
                    isSyncCompression = !CompressionExecutor->IsAsync(),
-                   writerMetrics = WriterMetrics,
+                   timing = TWriterMetrics::TimeCompression(WriterMetrics, blockPtr->MessageCount),
                    blockPtr]() mutable {
         Y_ABORT_UNLESS(!blockPtr->Compressed);
 
@@ -1715,11 +1714,18 @@ void TWriteSessionImpl::CompressImpl(TBlock&& block_) {
             .BatchInnerCodec = batchInnerCodec,
             .CompressionLevel = level,
         };
-        if (writerMetrics) { writerMetrics->OnCompressionStarted(blockPtr.get()); }
+        if (timing) {
+            timing->OnStarted();
+        }
         codecImpl->CompressWriteBlock(compression);
-        if (writerMetrics) { writerMetrics->OnCompressionFinished(blockPtr.get()); }
+        if (timing) {
+            timing->OnFinished();
+        }
         if (auto self = cbContext->LockShared()) {
             self->OnCompressed(std::move(*blockPtr), isSyncCompression);
+            if (timing) {
+                timing->OnReady();
+            }
         }
     };
 

@@ -329,11 +329,12 @@ namespace NKikimr::NStorage {
 
     bool ApplyConfigCheckpoint(NKikimrBlobStorage::TPDiskMetadataRecord& record,
             const NKikimrBlobStorage::TStorageConfig& config) {
+        const auto& base = record.GetCommittedStorageConfig();
         if (!record.HasPromisedBallot() || !IsValidConfigBallotRecord(record) || !config.GetGeneration()
+                || base.GetSelfAssemblyUUID() != config.GetSelfAssemblyUUID() || base.GetClusterUUID() != config.GetClusterUUID()
                 || !TDistributedConfigKeeper::CheckFingerprint(config)) {
             return false;
         }
-        const auto& base = record.GetCommittedStorageConfig();
         if (config.GetGeneration() <= base.GetGeneration()) {
             return config.GetGeneration() < base.GetGeneration() || config.GetFingerprint() == base.GetFingerprint();
         }

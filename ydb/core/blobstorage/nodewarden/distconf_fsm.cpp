@@ -882,19 +882,22 @@ namespace NKikimr::NStorage {
         return PreparedBallot && !ConfigRecoveryRequired && PreparedBallot->Base == TStorageConfigMeta(*StorageConfig);
     }
 
-    std::vector<TSuccessfulDisk> TDistributedConfigKeeper::GetProposalAcks(const TEvGather::TProposeStorageConfig& response,
-            const NKikimrBlobStorage::TStorageConfig& config, bool commit, const NKikimrBlobStorage::TConfigBallot* ballot) {
+    bool TDistributedConfigKeeper::CheckProposalResponse(const TEvGather::TProposeStorageConfig& response,
+            const NKikimrBlobStorage::TStorageConfig& config, const NKikimrBlobStorage::TConfigBallot* ballot) {
         if (response.HasBallot() != bool(ballot) || response.HasConfig() != bool(ballot)) {
-            return {};
+            return false;
         }
         if (ballot) {
             if (!IsValidConfigBallot(response.GetBallot()) || ConfigBallotOrder(response.GetBallot()) != ConfigBallotOrder(*ballot)
                     || TStorageConfigMeta(response.GetConfig()) != TStorageConfigMeta(config)) {
-                return {};
+                return false;
             }
             LastConfigRound = Max(LastConfigRound, response.GetHigherRound());
         }
+        return true;
+    }
 
+    std::vector<TSuccessfulDisk> TDistributedConfigKeeper::GetProposalAcks(const TEvGather::TProposeStorageConfig& response, bool commit) {
         std::vector<TSuccessfulDisk> disks;
         TConfigVoteDisks counted;
         for (const auto& item : response.GetStatus()) {
@@ -903,7 +906,7 @@ namespace NKikimr::NStorage {
             }
             const TNodeIdentifier node(item.GetNodeId());
             for (const auto& drive : item.GetSuccessfulDrives()) {
-                if (ballot && !counted.Add(node.NodeId(), drive)) {
+                if (response.HasBallot() && !counted.Add(node.NodeId(), drive)) {
                     continue;
                 }
                 disks.emplace_back(node, drive.GetPath(), drive.HasGuid() ? std::make_optional(drive.GetGuid()) : std::nullopt);
@@ -944,11 +947,14 @@ namespace NKikimr::NStorage {
             Send(proposition.ActorId, new TEvPrivate::TEvConfigProposed(std::move(error), noQuorum));
         };
 
-        auto successfulDisks = GetProposalAcks(*res, proposition.StorageConfig, proposition.Committing,
-            proposition.Ballot ? &*proposition.Ballot : nullptr);
+        std::vector<TSuccessfulDisk> successfulDisks;
+        if (CheckProposalResponse(*res, proposition.StorageConfig, proposition.Ballot ? &*proposition.Ballot : nullptr)) {
+            successfulDisks = GetProposalAcks(*res, proposition.Committing);
+        }
         const bool advancesConflict = IsConflictingGenerationAdvance(proposition);
         const bool startCommit = !proposition.Committing && (proposition.Ballot || RequiresCommitBarrier(proposition.StorageConfig));
-        const bool requireBaseQuorum = proposition.Ballot && !proposition.Committing && !proposition.RecoveryProposition;
+        const auto *previous = !proposition.Ballot && !proposition.Committing && proposition.MindPrev
+            ? proposition.Base.get() : nullptr;
         if (!IsPropositionCurrent(proposition) || (proposition.Ballot && (!Scepter || Binding
                 || TStorageConfigMeta(*StorageConfig) != TStorageConfigMeta(*proposition.RootConfigAtStart)))) {
             finishWithError("Configuration changed while proposing; configuration recovery is required");
@@ -956,9 +962,7 @@ namespace NKikimr::NStorage {
         } else if (startCommit && ShouldYieldToFailover(proposition.ActorId)) {
             finishWithError("Configuration change interrupted by queued failover");
         } else if (TStringStream err; (!proposition.Ballot || !successfulDisks.empty())
-                && (!requireBaseQuorum || HasConfigQuorum(*proposition.Base, successfulDisks, TBridgePileId(), *Cfg, nullptr, &err))
-                && HasConfigQuorum(proposition.StorageConfig, successfulDisks, TBridgePileId(),
-                *Cfg, !proposition.Committing && proposition.MindPrev ? proposition.Base.get() : nullptr, &err)
+                && HasConfigQuorum(proposition.StorageConfig, successfulDisks, TBridgePileId(), *Cfg, previous, &err)
                 && (proposition.Committing || HasPileLeaseQuorum(proposition.Base.get(), successfulDisks, &err))) {
             // the config is applied, or gets its commit started, once the leases of the grants it retires have run out;
             // a failover queued meanwhile waits too, as it would have to recover the proposition having the quorum anyway
@@ -1607,7 +1611,9 @@ namespace NKikimr::NStorage {
         if (committedStorageConfig && !IsBridged()) {
             const ui64 generation = committedStorageConfig->GetGeneration();
             const bool belowKnown = IsBelowKnownAppliedConfig(*committedStorageConfig);
-            if (generation < StorageConfig->GetGeneration() || (Scepter && (ConfigRecoveryRequired || belowKnown))) {
+            const bool publishedVotingBase = onlyOutdated && committedStorageConfig == LocalCommittedStorageConfig.get()
+                && UsesConfigBallot(*committedStorageConfig) && TStorageConfigMeta(*committedStorageConfig) == TStorageConfigMeta(*StorageConfig);
+            if (generation < StorageConfig->GetGeneration() || (Scepter && (belowKnown || (ConfigRecoveryRequired && !publishedVotingBase)))) {
                 committedStorageConfig = nullptr;
             }
         }

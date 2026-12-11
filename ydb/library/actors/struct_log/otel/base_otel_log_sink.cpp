@@ -262,6 +262,7 @@ void TBaseOtelLogSink::ProcessLogResponse(TRequestSPtr request, const grpc::Stat
             case grpc::StatusCode::ABORTED:
             case grpc::StatusCode::OUT_OF_RANGE:
             case grpc::StatusCode::UNAVAILABLE:
+            case grpc::StatusCode::RESOURCE_EXHAUSTED:
             case grpc::StatusCode::DATA_LOSS:
                 if (CheckRetryCount(request)) {
                     ScheduleRetryRequest(request);

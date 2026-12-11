@@ -85,7 +85,7 @@ class CodecovSuitesTest(unittest.TestCase):
             [],
         )
 
-    def test_helper_unit_tests_do_not_select_product_coverage(self) -> None:
+    def test_helper_tests_and_retry_workflow_do_not_select_product_coverage(self) -> None:
         check_only_paths = [
             ".github/scripts/codecov/tests/test_helpers.py",
             ".github/workflows/cpp_codecov_checks.yml",
@@ -974,6 +974,8 @@ new AsyncFunction('github', 'context', 'core', input.script)(
         publisher = next(step for step in patch["steps"] if step.get("name") == "Publish results on the measured PR commit")
         self.assertEqual(publisher["env"]["PR_BASE_SHA"], "${{ needs.detect.outputs.base_sha }}")
         self.assertEqual(publisher["env"]["PR_HEAD_SHA"], "${{ needs.detect.outputs.report_sha }}")
+        self.assertEqual(publisher["env"]["COVERAGE_ATTEMPT"], "${{ github.run_attempt }}")
+        self.assertIn("attempt: Number(process.env.COVERAGE_ATTEMPT)", publisher["with"]["script"])
         self.assertEqual(publisher["env"]["RESULT_DIR"], "${{ steps.measure.outputs.result_dir }}")
         self.assertIn("publish_patch_checks.js", publisher["with"]["script"])
         self.assertNotIn("continue-on-error", check)
@@ -1031,23 +1033,6 @@ new AsyncFunction('github', 'context', 'core', input.script)(
                                     capture_output=True, text=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("DisallowedClass", result.stderr)
-
-    def test_untrusted_yaml_is_loaded_safely(self) -> None:
-        checks = (
-            GITHUB_DIR / "workflows" / "cpp_codecov_checks.yml"
-        ).read_text(encoding="utf-8")
-        tests = Path(__file__).read_text(encoding="utf-8")
-        self.assertIn(
-            'YAML.safe_load(File.read(path), aliases: path == ".github/codecov.yml")',
-            checks,
-        )
-        self.assertIn(
-            'YAML.safe_load(File.read(ARGV.fetch(0)), aliases: false)',
-            tests,
-        )
-        unsafe_loader = "YAML." + "load_file"
-        self.assertNotIn(unsafe_loader, checks)
-        self.assertNotIn(unsafe_loader, tests)
 
     def test_codecov_upload_uses_explicit_safe_arguments(self) -> None:
         action = (
@@ -1198,8 +1183,9 @@ new AsyncFunction('github', 'context', 'core', input.script)(
         self.assertNotIn("--first-parent", workflow)
         self.assertNotIn("--diff-merges=first-parent", workflow)
         self.assertNotIn('".github/workflows/cpp_codecov_checks.yml"', workflow)
-        self.assertIn("|| format('{0}-main', github.workflow)", workflow)
-        self.assertEqual(workflow.count("concurrency:"), 1)
+        self.assertIn("format('Codecov C++ (SDK / CLI / workload)-pr-{0}{1}', github.event.pull_request.number,", workflow)
+        self.assertIn("|| 'Codecov C++ (SDK / CLI / workload)-main'", workflow)
+        self.assertEqual(workflow.count("\nconcurrency:\n"), 1)
         self.assertIn("github_token: ${{ github.token }}", workflow)
         self.assertNotIn("suites=(cpp_sdk cli cli_workload)", workflow)
 

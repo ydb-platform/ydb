@@ -62,7 +62,8 @@ public:
         const TLongTxId& longTxId,
         const TString& dedupId,
         TIntrusivePtr<NACLib::TUserContext> userCtx,
-        TDuration writeTimeout = TDuration::Seconds(20))
+        TDuration writeTimeout,
+        const TWorkloadManagerContext& workloadManagerContext)
         : DatabaseName(databaseName)
         , Path(path)
         , DedupId(dedupId)
@@ -70,6 +71,7 @@ public:
         , ActorSpan(0, NWilson::TTraceId::NewTraceId(0, Max<ui32>()), "TLongTxWriteBase")
         , UserCtx(userCtx)
         , WriteTimeout(writeTimeout)
+        , WorkloadManagerContext(workloadManagerContext)
         , Counters(std::make_shared<NEvWrite::TCSUploadCounters>())  {
         if (token) {
             UserToken.emplace(token);
@@ -140,7 +142,7 @@ protected:
                 sumBytes += shardInfo->GetBytes();
                 rowsCount += shardInfo->GetRowsCount();
                 this->Register(new NEvWrite::TShardWriter(shard, shardsSplitter->GetTableId(), shardsSplitter->GetSchemaVersion(), DedupId,
-                    shardInfo, ActorSpan, InternalController, ++writeIdx, WriteTimeout, UserCtx));
+                    shardInfo, ActorSpan, InternalController, ++writeIdx, WriteTimeout, UserCtx, WorkloadManagerContext));
             }
         }
         pSpan.Attribute("affected_shards_count", (long)splittedData.GetShardsInfo().size());
@@ -213,6 +215,7 @@ private:
     // Per-shard write budget. Post-admit callers pass what remains of the client timeout so wait
     // time is not refunded as a fresh 20s; the legacy BulkUpsert path keeps the historical 20s cap.
     TDuration WriteTimeout;
+    const TWorkloadManagerContext WorkloadManagerContext;
     std::shared_ptr<NEvWrite::TCSUploadCounters> Counters;
 };
 
@@ -247,8 +250,8 @@ public:
     explicit TLongTxWriteInternal(const TActorId& replyTo, const TLongTxId& longTxId, const TString& dedupId, const TString& databaseName,
         const TString& path, std::shared_ptr<const NSchemeCache::TSchemeCacheNavigate> navigateResult, std::shared_ptr<arrow::RecordBatch> batch,
         std::shared_ptr<NYql::TIssues> issues, TIntrusivePtr<NACLib::TUserContext> userCtx,
-        TDuration writeTimeout = TDuration::Seconds(20))
-        : TBase(databaseName, path, TString(), longTxId, dedupId, userCtx, writeTimeout)
+        TDuration writeTimeout, const TWorkloadManagerContext& workloadManagerContext)
+        : TBase(databaseName, path, TString(), longTxId, dedupId, userCtx, writeTimeout, workloadManagerContext)
         , ReplyTo(replyTo)
         , NavigateResult(navigateResult)
         , Batch(batch)
@@ -296,12 +299,12 @@ void DoLongTxWriteSameMailbox(const TActorContext& ctx, const TActorId& replyTo,
     const TString& dedupId, const TString& databaseName, const TString& path,
     std::shared_ptr<const NSchemeCache::TSchemeCacheNavigate> navigateResult, std::shared_ptr<arrow::RecordBatch> batch,
     std::shared_ptr<NYql::TIssues> issues, TIntrusivePtr<NACLib::TUserContext> userCtx, bool forceNoFlowControl,
-    TInstant deadline, TDuration operationTimeout) {
+    TInstant deadline, TDuration operationTimeout, const TWorkloadManagerContext& workloadManagerContext) {
 
     if (!forceNoFlowControl && NColumnShard::NFlowControl::TFlowControlManagerServiceOperator::IsEnabled()) {
         StartLongTxWriteFlowControlled(ctx,
             NColumnShard::NFlowControl::TLongTxWrite(replyTo, longTxId, dedupId, databaseName, path, std::move(navigateResult),
-                std::move(batch), std::move(issues), std::move(userCtx), deadline, operationTimeout));
+                std::move(batch), std::move(issues), std::move(userCtx), deadline, operationTimeout, workloadManagerContext));
     } else {
         // Honour the caller's remaining budget (post-admit path passes what is left after wait).
         // Cap at the historical 20s shard default so a full BulkUpsert timeout does not silently
@@ -314,7 +317,7 @@ void DoLongTxWriteSameMailbox(const TActorContext& ctx, const TActorId& replyTo,
         }
         ctx.RegisterWithSameMailbox(new TLongTxWriteInternal(
             replyTo, longTxId, dedupId, databaseName, path, std::move(navigateResult), std::move(batch), std::move(issues),
-            std::move(userCtx), writeTimeout));
+            std::move(userCtx), writeTimeout, workloadManagerContext));
     }
 }
 

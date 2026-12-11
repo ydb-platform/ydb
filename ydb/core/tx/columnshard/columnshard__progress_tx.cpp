@@ -54,8 +54,8 @@ public:
         // Process a single transaction at the front of the queue
         const auto plannedItem = Self->ProgressTxController->GetNextTxToExecute();
         if (plannedItem) {
-            const ui64 step = plannedItem->Step;
-            const ui64 txId = plannedItem->TxId;
+            const ui64 step = plannedItem->GetPlanStep();
+            const ui64 txId = plannedItem->GetTxId();
             YDB_LOG_CREATE_CONTEXT_COMP(NKikimrServices::TX_COLUMNSHARD_TX,
                 {"txId", txId});
             const auto txOperator = Self->ProgressTxController->GetTxOperator(txId, ETxOperatorStatus::InProgress);
@@ -158,10 +158,7 @@ void TColumnShard::Handle(TEvColumnShard::TEvCheckPlannedTransaction::TPtr& ev, 
         {"txId", txId},
         {"tabletID", TabletID()});
 
-    auto frontTx = ProgressTxController->GetFirstPlannedTx().value_or(
-        TTxController::TPlanQueueItem(SnapshotOrdering.GetLastPlannedSnapshot().GetPlanStep(), 0));
-    bool finished = step < frontTx.Step || (step == frontTx.Step && txId < frontTx.TxId);
-    if (finished) {
+    if (SnapshotOrdering.IsTxFinished({ step, txId }, *ProgressTxController)) {
         auto txKind = NKikimrTxColumnShard::ETransactionKind::TX_KIND_COMMIT;
         auto status = NKikimrTxColumnShard::SUCCESS;
         auto result = MakeHolder<TEvColumnShard::TEvProposeTransactionResult>(TabletID(), txKind, txId, status);

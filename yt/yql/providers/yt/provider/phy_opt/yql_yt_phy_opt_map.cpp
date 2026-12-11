@@ -196,6 +196,10 @@ TMaybeNode<TExprBase> TYtPhysicalOptProposalTransformer::LMap(TExprBase node, TE
             .Build();
     }
 
+    if (State_->Types->FixedPartitionsByKeysAndLMapBehavior) {
+        mapper = MakeNonEmptyLMapHandler(mapper, ctx);
+    }
+
     auto map = Build<TYtMap>(ctx, lmap.Pos())
         .World(ApplySyncListToWorld(NPrivate::GetWorld(lmap.Input(), {}, ctx).Ptr(), syncList, ctx))
         .DataSink(MakeDataSink(lmap.Pos(), *cluster, ctx))

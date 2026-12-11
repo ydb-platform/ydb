@@ -1,0 +1,309 @@
+#include <ydb/core/kqp/ut/common/kqp_ut_common.h>
+#include <ydb/core/kqp/ut/rbo/kqp_rbo_yql_query_helpers.h>
+#include <yql/essentials/public/langver/yql_langver.h>
+#include <library/cpp/json/json_reader.h>
+#include <library/cpp/testing/common/env.h>
+#include <util/stream/file.h>
+
+namespace NKikimr::NKqp {
+namespace {
+
+using namespace NYdb;
+using namespace NYqlTests;
+
+struct TCoverageFixture {
+    TCapturedLog Logs{true};
+    TKikimrRunner Kikimr;
+    NQuery::TSession Session;
+    bool Native;
+
+    TKikimrSettings Settings(bool native, bool optimizerFallback) {
+        NKikimrConfig::TAppConfig app;
+        auto* config = app.MutableTableServiceConfig();
+        config->SetEnableNewYqlParser(native);
+        config->SetEnableNewRBO(true);
+        config->SetEnableFallbackOnRowTables(false);
+        config->SetEnableFallbackOnDML(false);
+        config->SetEnableFallbackOnMultipleStatements(false);
+        config->SetEnableFallbackToYqlOptimizer(optimizerFallback);
+        config->SetCompileQueryCacheSize(0);
+        config->SetEnableTempTablesForUser(true);
+        config->SetDefaultLangVer(NYql::GetMaxLangVersion());
+        config->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
+        auto settings = TKikimrSettings(app).SetWithSampleTables(false).SetLogCapture(Logs).SetEnableTempTables(true);
+        settings.FeatureFlags.SetEnableGeneratedVirtual(true);
+        settings.FeatureFlags.SetEnableGeneratedStored(true);
+        settings.LogSettings = TTestLogSettings().AddLogPriority(NKikimrServices::KQP_YQL, NActors::NLog::PRI_INFO);
+        settings.LogSettings->DefaultLogPriority = NActors::NLog::PRI_CRIT;
+        return settings;
+    }
+
+    explicit TCoverageFixture(bool native, bool optimizerFallback = false)
+        : Kikimr(Settings(native, optimizerFallback))
+        , Session(Kikimr.GetQueryClient().GetSession().GetValueSync().GetSession())
+        , Native(native)
+    {}
+
+    void Schema(const TString& sql) {
+        const auto result = Kikimr.GetTableClient().CreateSession().GetValueSync().GetSession()
+            .ExecuteSchemeQuery(sql).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+    }
+
+    NQuery::TExecuteQueryResult Run(const TString& sql, bool requireNative = false) {
+        const auto start = Logs.Snapshot().size();
+        const auto result = Session.ExecuteQuery(sql, NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), sql << ": " << result.GetIssues().ToString());
+        if (requireNative) {
+            UNIT_ASSERT(Native);
+            const auto evidence = Logs.Snapshot().substr(start);
+            UNIT_ASSERT_C(evidence.Contains("New YQL native execution contract built"), evidence);
+            UNIT_ASSERT_C(!evidence.Contains("Legacy YQL graph compilation started"), evidence);
+        }
+        return result;
+    }
+
+    void Check(const TString& sql, const TString& expected, bool requireNative = false) {
+        const auto result = Run(sql, requireNative || Native);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetResultSets().size(), 1);
+        CompareYson(FormatResultSetYson(result.GetResultSet(0)), expected);
+    }
+};
+
+} // namespace
+
+Y_UNIT_TEST_SUITE(KqpYqlCoverage) {
+    Y_UNIT_TEST(StoredRandomGeneratedSchemaUsesFallback) {
+        NJson::TJsonValue fixtures;
+        NJson::ReadJsonTree(TIFStream(SRC_("data/schema_fallback.json")).ReadAll(), &fixtures, true);
+        for (const auto& [name, fixture] : fixtures.GetMapSafe()) {
+            const auto schema = TIFStream(SRC_("../corpus/data/" + fixture["schema"].GetStringSafe())).ReadAll();
+            // These queries cannot be explained until their schema is accepted.
+            // Keep their original SQL and source associations in the fallback
+            // manifest, without counting schema rejection as native coverage.
+            for (const auto& query : fixture["queries"].GetArraySafe()) {
+                UNIT_ASSERT_C(!TIFStream(SRC_("../corpus/data/" + query["query"].GetStringSafe())).ReadAll().empty(), name);
+            }
+            for (const bool native : {false, true}) {
+                TCoverageFixture f(native, true);
+                const auto start = f.Logs.Snapshot().size();
+                const auto result = f.Session.ExecuteQuery(schema, NQuery::TTxControl::NoTx()).GetValueSync();
+                UNIT_ASSERT_C(!result.IsSuccess(), name);
+                UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), fixture["expected_schema_error"].GetStringSafe());
+                UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "RandomNumber");
+                const auto evidence = f.Logs.Snapshot().substr(start);
+                UNIT_ASSERT_STRING_CONTAINS(evidence, "Legacy YQL graph compilation started");
+                UNIT_ASSERT_C(!evidence.Contains("New YQL native execution contract built"), evidence);
+                if (native) { UNIT_ASSERT_STRING_CONTAINS(evidence, "New YQL parser fallback:"); }
+            }
+        }
+    }
+
+    Y_UNIT_TEST(QueryPragmasAndScalarExpressions) {
+        TCoverageFixture legacy(false), native(true);
+        for (const TString sql : {
+            "PRAGMA OrderedColumns; PRAGMA OptimizeSimpleILIKE; PRAGMA UseBlocks; "
+                "SELECT 'Abc' ILIKE 'a%', Int8('12'), Int16('-17'), Int32('123');",
+            "PRAGMA ClassicDivision='false'; SELECT 3 / 2;",
+            "PRAGMA AnsiInForEmptyOrNullableItemsCollections; SELECT NULL IN ();",
+            "SELECT Nothing(OptionalType(Int64)), ListFromRange(1, 4);",
+            "SELECT String::Contains('abc', 'b'), 'abc' REGEXP 'b', 'abc' NOT RLIKE '^b', 'abc' MATCH 'a.*';",
+            "$f = String::Contains; SELECT $f('abc', 'b');",
+            R"(SELECT JSON_VALUE(Json('{"x":12}'), '$.x' RETURNING Int64),
+                JSON_EXISTS(Json('{"x":12}'), '$.x'), JSON_VALUE(NULL, '$'),
+                JSON_VALUE(Json('{}'), '$.x' RETURNING Int64 DEFAULT 7 ON EMPTY),
+                JSON_VALUE(Json('{}'), '$v' PASSING 3 AS v RETURNING Int64);)",
+            R"(SELECT JSON_QUERY(Json('{"x":[1,2]}'), '$.x');)",
+            "SELECT Udf(String::Contains)('abc', 'b'), ListConcat(['a', 'b'], ',');",
+            "SELECT CurrentUtcDatetime() > Datetime('1970-01-01T00:00:00Z');",
+            "$t = Timestamp('2000-01-10T08:00:00Z'); SELECT $t, $t;",
+        }) {
+            const auto expected = legacy.Run(sql);
+            const auto actual = native.Run(sql, true);
+            UNIT_ASSERT_VALUES_EQUAL(actual.GetResultSets().size(), 1);
+            CompareYson(FormatResultSetYson(actual.GetResultSet(0)), FormatResultSetYson(expected.GetResultSet(0)), sql);
+        }
+    }
+
+    Y_UNIT_TEST(NamedScalarSubqueryCoalescesEmptyResults) {
+        TCoverageFixture f(true);
+        f.Schema("CREATE TABLE `/Root/KeyValue` (Key Uint64 NOT NULL, Value Utf8, PRIMARY KEY(Key));");
+        const TString sql = "$max_key = (SELECT Key FROM `/Root/KeyValue` ORDER BY Key DESC LIMIT 1); "
+            "SELECT $max_key ?? 0;";
+        f.Check(sql, "[[0u]]");
+        f.Run("UPSERT INTO `/Root/KeyValue` (Key) VALUES (2u), (9u), (4u);");
+        f.Check(sql, "[[9u]]");
+        f.Check("$max_key = (SELECT Key FROM `/Root/KeyValue` ORDER BY Key DESC LIMIT 1); "
+            "$alias = $max_key; SELECT $alias ?? 0, $max_key ?? 0;", "[[9u;9u]]");
+        f.Check("$keys = SELECT Key FROM `/Root/KeyValue` WHERE Key > 3u; "
+            "SELECT Key FROM `/Root/KeyValue` WHERE Key IN $keys ORDER BY Key;", "[[4u];[9u]]");
+        f.Check("$q = (SELECT RandomUuid(1) AS value); SELECT COALESCE($q == $q, false);", "[[%true]]");
+    }
+
+    Y_UNIT_TEST(TemporaryTablesUseSessionMetadata) {
+        TCoverageFixture f(true);
+        f.Schema("CREATE TABLE `/Root/session_table` (k Int64 NOT NULL, v Int64, PRIMARY KEY(k));");
+        f.Check("UPSERT INTO `/Root/session_table` (k, v) VALUES (1l, 10l) RETURNING k, v;", "[[1;[10]]]");
+        const auto created = f.Session.ExecuteQuery(
+            "CREATE TEMP TABLE `/Root/session_table` (k Int64 NOT NULL, v Int64, PRIMARY KEY(k));", NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+        f.Check("UPSERT INTO session_table (k, v) VALUES (2l, 20l) RETURNING k, v;", "[[2;[20]]]");
+        f.Check("SELECT * FROM session_table ORDER BY k;", "[[2;[20]]]");
+        f.Check("SELECT a.k, b.v FROM session_table AS a JOIN session_table AS b ON a.k = b.k;", "[[2;[20]]]");
+        auto other = f.Kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        const auto permanent = other.ExecuteQuery("SELECT k, v FROM `/Root/session_table`;",
+            NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(permanent.IsSuccess(), permanent.GetIssues().ToString());
+        CompareYson(FormatResultSetYson(permanent.GetResultSet(0)), "[[1;[10]]]");
+    }
+
+    Y_UNIT_TEST(SystemColumnsStayHiddenAndRemainAddressable) {
+        TCoverageFixture f(true);
+        f.Schema("CREATE TABLE `/Root/t` (k Int64 NOT NULL, v Int64, PRIMARY KEY(k));");
+        f.Run("UPSERT INTO `/Root/t` (k, v) VALUES (1l, 10l), (2l, 20l);");
+        const TString pragma = "PRAGMA kikimr.EnableSystemColumns = 'true'; ";
+        f.Check(pragma + "SELECT * FROM `/Root/t` ORDER BY k;", "[[1;[10]];[2;[20]]]");
+        f.Check(pragma + "SELECT COUNT(_yql_partition_id) AS n FROM `/Root/t`;", "[[2u]]");
+        f.Check(pragma + "SELECT a.* FROM `/Root/t` AS a (id, value) WHERE a._yql_partition_id IS NOT NULL ORDER BY id;",
+            "[[1;[10]];[2;[20]]]");
+        const auto explicitColumn = f.Run(pragma + "SELECT * FROM (SELECT _yql_partition_id AS pid FROM `/Root/t`) AS s;", true);
+        UNIT_ASSERT_VALUES_EQUAL(explicitColumn.GetResultSet(0).GetColumnsMeta().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(explicitColumn.GetResultSet(0).GetColumnsMeta()[0].Name, "pid");
+        f.Check(pragma + "REPLACE INTO `/Root/t` (k) VALUES (3l) RETURNING *;", "[[3;#]]");
+        f.Run(pragma + "DELETE FROM `/Root/t` WHERE k = 3l AND _yql_partition_id IS NOT NULL;", true);
+        f.Check("SELECT k FROM `/Root/t` ORDER BY k;", "[[1];[2]]");
+        const auto disabled = f.Session.ExecuteQuery("SELECT _yql_partition_id FROM `/Root/t`;",
+            NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT(!disabled.IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(disabled.GetIssues().ToString(), "Unknown column");
+    }
+
+    Y_UNIT_TEST(SystemViewsUseNativeCatalogIdentity) {
+        TCoverageFixture f(true);
+        const auto result = f.Run("SELECT NodeId FROM `/Root/.sys/nodes` WHERE NodeId > 0u;", true);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetResultSets().size(), 1);
+        UNIT_ASSERT(result.GetResultSet(0).RowsCount() > 0);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetResultSet(0).GetColumnsMeta()[0].Name, "NodeId");
+        f.Check("SELECT COUNT(*) AS n FROM `/Root/.sys/nodes` WHERE NodeId = 0u;", "[[0u]]");
+    }
+
+    Y_UNIT_TEST(ViewMetadataRetainsExplicitExpansionFallback) {
+        TCoverageFixture f(true, true);
+        f.Schema("CREATE VIEW `/Root/v` WITH (security_invoker = true) AS SELECT 42 AS answer;");
+        const auto start = f.Logs.Snapshot().size();
+        const auto result = f.Run("SELECT answer FROM `/Root/v`;");
+        CompareYson(FormatResultSetYson(result.GetResultSet(0)), "[[42]]");
+        const auto evidence = f.Logs.Snapshot().substr(start);
+        UNIT_ASSERT_STRING_CONTAINS(evidence, "SQL view expansion");
+        UNIT_ASSERT_C(!evidence.Contains("Unsupported catalog schema"), evidence);
+    }
+
+    Y_UNIT_TEST(VirtualGeneratedColumnsStayNative) {
+        TCoverageFixture f(true);
+        f.Schema("CREATE TABLE `/Root/t` (k Int64 NOT NULL, v Int64, "
+            "g Int64 GENERATED ALWAYS AS (v * 2) VIRTUAL, "
+            "h Int64 NOT NULL GENERATED ALWAYS AS (COALESCE(v, 0) + k) VIRTUAL, "
+            "w Double GENERATED ALWAYS AS (v + 1) VIRTUAL, PRIMARY KEY(k));");
+        f.Run("UPSERT INTO `/Root/t` (k, v) VALUES (1l, 10l), (2l, NULL), (3l, 30l);");
+        f.Check("SELECT k, g, h FROM `/Root/t` ORDER BY k;", "[[1;[20];11];[2;#;2];[3;[60];33]]", true);
+        f.Check("SELECT CAST(w AS Int64) AS w FROM `/Root/t` ORDER BY k;", "[[[11]];[#];[[31]]]", true);
+        f.Check("SELECT k FROM `/Root/t` WHERE g > 20 ORDER BY g;", "[[3]]", true);
+        f.Check("SELECT SUM(g) AS s, COUNT(g) AS n FROM `/Root/t`;", "[[[80];2u]]", true);
+        f.Check("SELECT a.k, b.g FROM `/Root/t` AS a JOIN `/Root/t` AS b ON a.h = b.h ORDER BY a.k;",
+            "[[1;[20]];[2;#];[3;[60]]]", true);
+        f.Check("SELECT k FROM `/Root/t` ORDER BY k;", "[[1];[2];[3]]", true);
+        f.Run("UPDATE `/Root/t` SET v = 7l WHERE k = 2l;");
+        f.Check("SELECT g, h FROM `/Root/t` WHERE k = 2l;", "[[[14];9]]", true);
+    }
+
+    Y_UNIT_TEST(NativeUsingJoinsPreserveMergedKeys) {
+        TCoverageFixture f(true);
+        f.Schema("CREATE TABLE `/Root/l` (k Int64 NOT NULL, v Int64, PRIMARY KEY(k));"
+            "CREATE TABLE `/Root/r` (k Int64 NOT NULL, v Int64, PRIMARY KEY(k));"
+            "CREATE TABLE `/Root/out` (k Int64 NOT NULL, v Int64, PRIMARY KEY(k));");
+        f.Run("UPSERT INTO `/Root/l` (k, v) VALUES (1l, 10l), (2l, 20l);");
+        f.Run("UPSERT INTO `/Root/r` (k, v) VALUES (2l, 200l), (3l, 300l);");
+        for (const auto& [kind, expected] : TVector<std::pair<TString, TString>>{
+                {"INNER", "[[2;20]]"}, {"LEFT", "[[1;10];[2;20]]"},
+                {"RIGHT", "[[2;20];[3;300]]"}, {"FULL", "[[1;10];[2;20];[3;300]]"}}) {
+            const TString source = "SELECT COALESCE(k, -1l) AS k, COALESCE(l.v, r.v, -1l) AS v "
+                "FROM `/Root/l` AS l " + kind + " JOIN `/Root/r` AS r USING(k)";
+            f.Check(source + " ORDER BY k;", expected);
+            f.Run("DELETE FROM `/Root/out`;");
+            f.Run("INSERT INTO `/Root/out` (k, v) " + source + ";", true);
+            f.Check("SELECT k, COALESCE(v, -1l) AS v FROM `/Root/out` ORDER BY k;", expected);
+        }
+        f.Check("SELECT COALESCE(k, -1l) AS k FROM `/Root/l` AS l FULL JOIN `/Root/r` AS r USING(k) "
+            "FULL JOIN `/Root/out` AS o USING(k) ORDER BY k;", "[[1];[2];[3]]");
+        f.Check("SELECT COALESCE(l.k, -1l) AS a, COALESCE(r.k, -1l) AS b "
+            "FROM `/Root/l` AS l FULL JOIN `/Root/r` AS r USING(k) ORDER BY a, b;",
+            "[[-1;3];[1;-1];[2;2]]");
+        f.Run("UPSERT INTO `/Root/l` (k, v) VALUES (4l, NULL);");
+        f.Run("UPSERT INTO `/Root/r` (k, v) VALUES (4l, NULL);");
+        f.Check("SELECT COALESCE(k, -1l) AS k, COALESCE(v, -1l) AS v FROM `/Root/l` AS l "
+            "FULL JOIN `/Root/r` AS r USING(k, v) ORDER BY k, v;",
+            "[[1;10];[2;20];[2;200];[3;300];[4;-1];[4;-1]]");
+    }
+
+    Y_UNIT_TEST(NativeUsingSupportsEveryJoinKind) {
+        TCoverageFixture f(true);
+        f.Schema("CREATE TABLE `/Root/l` (k Int64 NOT NULL, PRIMARY KEY(k));"
+            "CREATE TABLE `/Root/r` (k Int32 NOT NULL, PRIMARY KEY(k));");
+        f.Run("UPSERT INTO `/Root/l` (k) VALUES (1l), (2l);");
+        f.Run("UPSERT INTO `/Root/r` (k) VALUES (2), (3);");
+        for (const auto& [kind, expected] : TVector<std::pair<TString, TString>>{
+                {"INNER", "[[2]]"}, {"LEFT", "[[1];[2]]"}, {"RIGHT", "[[2];[3]]"},
+                {"FULL", "[[1];[2];[3]]"}, {"LEFT SEMI", "[[2]]"}, {"RIGHT SEMI", "[[2]]"},
+                {"LEFT ONLY", "[[1]]"}, {"RIGHT ONLY", "[[3]]"}, {"EXCLUSION", "[[1];[3]]"}}) {
+            f.Check("SELECT COALESCE(k, -1l) AS k FROM `/Root/l` AS l " + kind +
+                " JOIN `/Root/r` AS r USING(k) ORDER BY k;", expected);
+        }
+        f.Check("SELECT COALESCE(k, -1l) AS k FROM (SELECT * FROM `/Root/l` AS l "
+            "FULL JOIN `/Root/r` AS r USING(k)) AS s ORDER BY k;", "[[1];[2];[3]]");
+        f.Check("SELECT * FROM `/Root/l` AS l LEFT SEMI JOIN `/Root/r` AS r USING(k) ORDER BY k;", "[[2]]");
+        f.Check("SELECT l.* FROM `/Root/l` AS l LEFT ONLY JOIN `/Root/r` AS r USING(k) ORDER BY k;", "[[1]]");
+        f.Check("SELECT r.* FROM `/Root/l` AS l RIGHT ONLY JOIN `/Root/r` AS r USING(k) ORDER BY k;", "[[3]]");
+        for (const auto& [kind, expected] : TVector<std::pair<TString, TString>>{
+                {"INNER", "[[0u]]"}, {"LEFT", "[[1u]]"}, {"RIGHT", "[[1u]]"},
+                {"FULL", "[[2u]]"}, {"LEFT SEMI", "[[0u]]"}, {"RIGHT SEMI", "[[0u]]"},
+                {"LEFT ONLY", "[[1u]]"}, {"RIGHT ONLY", "[[1u]]"}, {"EXCLUSION", "[[2u]]"}}) {
+            f.Check("SELECT COUNT(*) FROM (SELECT NULL AS k) AS l " + kind +
+                " JOIN (SELECT NULL AS k) AS r USING(k);", expected);
+        }
+    }
+
+    Y_UNIT_TEST(NativeUsingNormalizesDecimalKeys) {
+        TCoverageFixture f(true);
+        f.Schema("CREATE TABLE `/Root/l` (id Int64 NOT NULL, k Decimal(10,2), PRIMARY KEY(id));"
+            "CREATE TABLE `/Root/r` (id Int64 NOT NULL, k Decimal(12,3), PRIMARY KEY(id));");
+        f.Run("UPSERT INTO `/Root/l` (id, k) VALUES (1l, CAST('1.20' AS Decimal(10,2))), "
+            "(2l, CAST('2.30' AS Decimal(10,2))), (3l, NULL);");
+        f.Run("UPSERT INTO `/Root/r` (id, k) VALUES (1l, CAST('1.200' AS Decimal(12,3))), "
+            "(2l, CAST('3.400' AS Decimal(12,3))), (3l, NULL);");
+        for (const auto& [kind, expected] : TVector<std::pair<TString, TString>>{
+                {"INNER", "[[1u]]"}, {"LEFT", "[[3u]]"}, {"RIGHT", "[[3u]]"},
+                {"FULL", "[[5u]]"}, {"LEFT SEMI", "[[1u]]"}, {"RIGHT SEMI", "[[1u]]"},
+                {"LEFT ONLY", "[[2u]]"}, {"RIGHT ONLY", "[[2u]]"}, {"EXCLUSION", "[[4u]]"}}) {
+            f.Check("SELECT COUNT(*) FROM `/Root/l` AS l " + kind + " JOIN `/Root/r` AS r USING(k);", expected);
+        }
+    }
+
+    Y_UNIT_TEST(LegacyCompactMembershipPreservesNullSemantics) {
+        TCoverageFixture f(false);
+        f.Schema("CREATE TABLE `/Root/t` (k Int64 NOT NULL, v Int64, PRIMARY KEY(k));");
+        f.Run("UPSERT INTO `/Root/t` (k, v) VALUES (1l, 10l), (2l, NULL), (3l, 30l);");
+        for (const TString rhs : {"(10l, NULL)", "(SELECT v FROM `/Root/t` WHERE k <= 2l)",
+                "(SELECT v FROM `/Root/t` WHERE k < 0l)"}) {
+            for (const TString negation : {"", "NOT "}) {
+                const TString prefix = "SELECT k, v " + negation + "IN ";
+                const TString suffix = " AS member FROM `/Root/t` ORDER BY k;";
+                const auto baseline = f.Run(prefix + rhs + suffix);
+                const auto compact = f.Run(prefix + "COMPACT " + rhs + suffix);
+                CompareYson(FormatResultSetYson(compact.GetResultSet(0)), FormatResultSetYson(baseline.GetResultSet(0)));
+            }
+        }
+        f.Check("SELECT k FROM `/Root/t` WHERE v IN COMPACT (SELECT v FROM `/Root/t` WHERE k <= 2l) ORDER BY k;", "[[1]]");
+    }
+}
+
+} // namespace NKikimr::NKqp

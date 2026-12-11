@@ -609,6 +609,10 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         UNIT_ASSERT(restored.ParseFromString(empty.SerializeAsString()));
         UNIT_ASSERT(restored.HasIndexes());
 
+        const auto single = parse(R"({"z":{"type":"GlobalSync","indexColumns":["value"],"dataColumns":[]}})");
+        UNIT_ASSERT_VALUES_EQUAL(single.GetIndexes().ItemsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(single.GetIndexes().GetItems(0).GetName(), "z");
+
         const auto first = parse(R"json({
             "z": {"type": "GlobalSync", "indexColumns": ["value"], "dataColumns": []},
             "a": {"type": "GlobalAsync", "indexColumns": ["key"], "dataColumns": ["value"]}
@@ -624,11 +628,14 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
 
     Y_UNIT_TEST(SchemaChangeRejectsInvalidIndexes) {
         for (const auto* indexes : {
-            "null", "[]", R"({"":{}})",
+            "null", "[]", R"({"":{"type":"GlobalSync","indexColumns":["value"],"dataColumns":[]}})",
             R"({"idx":{"type":"GlobalSync","indexColumns":[],"dataColumns":[]}})",
             R"({"idx":{"type":"GlobalSync","indexColumns":["missing"],"dataColumns":[]}})",
             R"({"idx":{"type":"GlobalSync","indexColumns":["key","key"],"dataColumns":[]}})",
             R"({"idx":{"type":"GlobalSync","indexColumns":["key"],"dataColumns":["key"]}})",
+            R"({"idx":{"type":"GlobalAsync","indexColumns":["value"],"dataColumns":["value"]}})",
+            R"({"idx":{"type":"GlobalVectorKmeansTree","indexColumns":["value"],"dataColumns":["value","value"]}})",
+            R"({"idx":{"type":"GlobalFulltextPlain","indexColumns":["key"],"dataColumns":["key"]}})",
             R"({"idx":{"type":"GlobalSync","indexColumns":["key"]}})",
             R"({"idx":{},"idx":{"type":"GlobalSync","indexColumns":["key"],"dataColumns":[]}})",
         }) {
@@ -638,6 +645,25 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
             UNIT_ASSERT_C(!record->TryGetSchemaChange(schema, error), indexes);
             UNIT_ASSERT(!error.empty());
         }
+    }
+
+    Y_UNIT_TEST_TWIN(ShouldParseIndexKeyColumnAsDataColumnWhenIndexIsNotSecondary, Fulltext) {
+        // given
+        const TString type = Fulltext ? "GlobalFulltextPlain" : "GlobalVectorKmeansTree";
+        auto record = MakeIndexSchemaChangeRecord(TStringBuilder()
+            << R"({"idx":{"type":")" << type << R"(","indexColumns":["value"],"dataColumns":["value"]}})");
+        NKikimrReplication::TSchemaChange schema;
+        TString error;
+
+        // when
+        const bool parsed = record->TryGetSchemaChange(schema, error);
+
+        // then
+        UNIT_ASSERT_C(parsed, error);
+        const auto& index = schema.GetIndexes().GetItems(0);
+        UNIT_ASSERT_VALUES_EQUAL(index.GetType(), type);
+        UNIT_ASSERT_VALUES_EQUAL(index.GetIndexColumns(0), "value");
+        UNIT_ASSERT_VALUES_EQUAL(index.GetDataColumns(0), "value");
     }
 
     Y_UNIT_TEST(MalformedSchemaChange) {

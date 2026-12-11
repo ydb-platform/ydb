@@ -6,6 +6,7 @@
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/tx_datashard.pb.h>
 #include <ydb/core/tx/replication/common/family_settings.h>
+#include <ydb/core/tx/replication/common/schema_change.h>
 
 #include <contrib/libs/zstd/include/zstd.h>
 
@@ -534,12 +535,9 @@ bool TChangeRecord::TryGetSchemaChange(NKikimrReplication::TSchemaChange& schema
                 return false;
             }
 
-            THashSet<TString> indexColumns;
             for (const auto field : {"indexColumns", "dataColumns"}) {
                 for (const auto& column : definition[field].GetArray()) {
-                    if (!column.IsString() || !columns.contains(column.GetString())
-                        || !indexColumns.insert(column.GetString()).second)
-                    {
+                    if (!column.IsString()) {
                         error = TStringBuilder() << "schema record index '" << name << "' has invalid columns";
                         return false;
                     }
@@ -559,6 +557,10 @@ bool TChangeRecord::TryGetSchemaChange(NKikimrReplication::TSchemaChange& schema
             }
             for (const auto& column : definition["dataColumns"].GetArray()) {
                 index->AddDataColumns(column.GetString());
+            }
+            if (!IsValidIndexColumns(*index, columns, keys)) {
+                error = TStringBuilder() << "schema record index '" << name << "' has invalid columns";
+                return false;
             }
         }
     }

@@ -737,6 +737,17 @@ void AssertDirectRead(const std::unique_ptr<TEventHandle<NDDisk::TEvReadResult>>
 
 Y_UNIT_TEST_SUITE(TDDiskChecksumTests) {
 
+    Y_UNIT_TEST(PersistentBufferSectorMatchIncludesSignatureCorrection) {
+        for (bool corrected : {false, true}) {
+            NDDisk::TPersistentBufferSectorInfo sector{};
+            sector.Checksum = 42;
+            sector.HasSignatureCorrection = corrected;
+            UNIT_ASSERT(sector.MatchesPayload(42, corrected));
+            UNIT_ASSERT(!sector.MatchesPayload(43, corrected));
+            UNIT_ASSERT(!sector.MatchesPayload(42, !corrected));
+        }
+    }
+
     Y_UNIT_TEST(SyncRejectsPayloadSizeMismatch) {
         for (const bool enableChecksums : {false, true}) {
             for (const bool checkChecksumBeforeWrite : {false, true}) {
@@ -1574,11 +1585,14 @@ Y_UNIT_TEST_SUITE(TDDiskChecksumTests) {
         const ui64 lsn = 1;
         const TString payload = MakeData('P', BlockSize);
         const NDDisk::TBlockSelector selector{4, 0, BlockSize};
-        auto write = std::make_unique<NDDisk::TEvWritePersistentBuffer>(
-            creds, selector, lsn, NDDisk::TWriteInstruction(0));
-        write->AddPayloadThenChecksum(TRope(payload));
-        write->Record.SetChecksums(0, write->Record.GetChecksums(0) + 1);
-        SendToDDisk(ctx, disk.PBServiceId, write.release());
+        auto makeWrite = [&] {
+            auto write = std::make_unique<NDDisk::TEvWritePersistentBuffer>(
+                creds, selector, lsn, NDDisk::TWriteInstruction(0));
+            write->AddPayloadThenChecksum(TRope(payload));
+            write->Record.SetChecksums(0, write->Record.GetChecksums(0) + 1);
+            return write;
+        };
+        SendToDDisk(ctx, disk.PBServiceId, makeWrite().release());
 
         auto raw = ctx.WaitPDiskRequest<NPDisk::TEvChunkWriteRaw>(disk);
         ctx.SendPDiskResponse(
@@ -1598,6 +1612,9 @@ Y_UNIT_TEST_SUITE(TDDiskChecksumTests) {
         UNIT_ASSERT_VALUES_EQUAL(
             readResult->Get()->GetPayload(0).ConvertToString(), payload);
         UNIT_ASSERT_VALUES_EQUAL(readResult->Get()->Record.ChecksumsSize(), 0u);
+
+        AssertStatus(SendToDDiskAndWait<NDDisk::TEvWritePersistentBufferResult>(
+            ctx, disk.PBServiceId, makeWrite().release()), TReplyStatus::OK);
     }
 
     Y_UNIT_TEST(ChecksumsDisabledMultiPersistentBufferDropsChecksums) {
@@ -1985,13 +2002,28 @@ Y_UNIT_TEST_SUITE(TDDiskChecksumTests) {
     }
 
     Y_UNIT_TEST(PersistentBufferSectorChecksumsReuseOnlyUnmodifiedPayload) {
+        struct TChecksumMode {
+            bool Enabled;
+            bool Attached;
+            bool Wrong;
+        };
+        const TChecksumMode checksumModes[] = {
+            {.Enabled = false, .Attached = false, .Wrong = false},
+            {.Enabled = true, .Attached = true, .Wrong = false},
+            {.Enabled = true, .Attached = true, .Wrong = true},
+            {.Enabled = false, .Attached = true, .Wrong = true},
+        };
         for (bool batching : {false, true}) {
             // With verification disabled, deliberately different supplied checksums make
             // recomputation observable. The corrected sector must still hash its disk bytes.
-            for (ui32 checksumMode : {0, 1, 2}) {
+            for (const auto& mode : checksumModes) {
+                const bool retryBatchedWrite = !mode.Enabled && mode.Attached;
+                if (retryBatchedWrite && !batching) {
+                    continue;
+                }
                 TTestContext ctx;
                 NDDisk::TDDiskConfig config;
-                config.EnableChecksums = checksumMode != 0;
+                config.EnableChecksums = mode.Enabled;
                 NDDisk::TPersistentBufferFormat format;
                 format.EnableWritesBatching = batching;
                 const auto disk = ctx.CreateDDisk(92, 1, config, TTestContext::ChunkSize, format);
@@ -2002,9 +2034,9 @@ Y_UNIT_TEST_SUITE(TDDiskChecksumTests) {
                         NDDisk::TWriteInstruction(0));
                     TRope rope(data.substr(0, 17));
                     rope.Insert(rope.End(), TRope(data.substr(17)));
-                    if (config.EnableChecksums) {
+                    if (mode.Attached) {
                         event->AddPayloadThenChecksum(std::move(rope));
-                        if (checksumMode == 2 && lsn == 2) {
+                        if (mode.Wrong && lsn == 2) {
                             for (ui32 i = 0; i < static_cast<ui32>(event->Record.ChecksumsSize()); ++i) {
                                 event->Record.SetChecksums(i, event->Record.GetChecksums(i) ^ 0x123456789abcdef0ull);
                             }
@@ -2047,8 +2079,8 @@ Y_UNIT_TEST_SUITE(TDDiskChecksumTests) {
                 for (ui32 i = 0; i < 3; ++i) {
                     UNIT_ASSERT_VALUES_EQUAL(locations[i].HasSignatureCorrection, i == 1);
                     ui64 expected = NDDisk::CalculateRawChecksum(bytes.data() + (i + 1) * BlockSize, BlockSize);
-                    if (checksumMode != 0 && i != 1) {
-                        expected = supplied[i] ^ (checksumMode == 2 ? 0x123456789abcdef0ull : 0);
+                    if (mode.Enabled && i != 1) {
+                        expected = supplied[i] ^ (mode.Wrong ? 0x123456789abcdef0ull : 0);
                     }
                     UNIT_ASSERT_VALUES_EQUAL(locations[i].Checksum, expected ^ header->PersistentBufferUniqueId);
                 }
@@ -2061,6 +2093,15 @@ Y_UNIT_TEST_SUITE(TDDiskChecksumTests) {
                     NDDisk::CalculateRawChecksum(bytes.data(), headerSize) ^ uniqueId);
                 ctx.SendPDiskResponse(disk, *raw, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
                 AssertStatus(WaitFromDDisk<NDDisk::TEvWritePersistentBufferResult>(ctx), TReplyStatus::OK);
+                if (retryBatchedWrite) {
+                    // Keep a write in flight so a retry of the batched record also takes the batch path.
+                    sendWrite(3, MakeData('A', BlockSize));
+                    held = ctx.WaitPDiskRequest<NPDisk::TEvChunkWriteRaw>(disk);
+                    sendWrite(2, payload);
+                    AssertStatus(WaitFromDDisk<NDDisk::TEvWritePersistentBufferResult>(ctx), TReplyStatus::OK);
+                    ctx.SendPDiskResponse(disk, *held, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+                    AssertStatus(WaitFromDDisk<NDDisk::TEvWritePersistentBufferResult>(ctx), TReplyStatus::OK);
+                }
             }
         }
     }

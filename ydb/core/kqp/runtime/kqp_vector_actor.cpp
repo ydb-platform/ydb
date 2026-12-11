@@ -442,7 +442,13 @@ private:
                 // the same root leaf as newly created indexes for their postings.
                 FetchedClusters.emplace(NTableIndex::NKMeans::SetPostingParentFlag(1), clusters->GetEmptyRow());
             } else if (ReadingChildClustersOf) {
-                // A subtree can be empty when its centroid received no rows during the build.
+                if (Settings.GetIndexType() == NKqpProto::TKqpPhyCnVectorResolve::INDEX_TYPE_KMEANS_TREE
+                        && Settings.GetOperation() == NKqpProto::TKqpPhyCnVectorResolve::OPERATION_UPSERT) {
+                    RuntimeError(TStringBuilder() << "No child clusters for vector index cluster " << ReadingChildClustersOf,
+                        NYql::NDqProto::StatusIds::INTERNAL_ERROR);
+                    return;
+                }
+                // Deletes still resolve populated branches to remove postings made by older writers.
                 YDB_LOG_NOTICE("Cluster has no child clusters, skipping it",
                     {"logPrefix", LogPrefix},
                     {"parent", ReadingChildClustersOf});

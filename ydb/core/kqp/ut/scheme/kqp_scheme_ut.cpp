@@ -8794,7 +8794,7 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
         return pqConfig;
     }
 
-    void AddChangefeed(EChangefeedMode mode, EChangefeedFormat format, bool bareFormat = false) {
+    void AddChangefeed(EChangefeedMode mode, EChangefeedFormat format) {
         TKikimrRunner kikimr(TKikimrSettings()
             .SetPQConfig(DefaultPQConfig())
             .SetEnableChangefeedDynamoDBStreamsFormat(true)
@@ -8826,9 +8826,9 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
             auto query = Sprintf(R"(
                 --!syntax_v1
                 ALTER TABLE `/Root/table` ADD CHANGEFEED `feed` WITH (
-                    MODE = '%s', FORMAT = %s
+                    MODE = '%s', FORMAT = '%s'
                 );
-            )", ToString(mode).c_str(), (bareFormat ? ToString(format) : "'" + ToString(format) + "'").c_str());
+            )", ToString(mode).c_str(), ToString(format).c_str());
 
             const auto result = session.ExecuteSchemeQuery(query, execOpts).GetValueSync();
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
@@ -8865,14 +8865,10 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
         };
         ok("CREATE TABLE plain (k Uint64, PRIMARY KEY (k))");
         ok("CREATE TABLE with_pg (k Uint64, v pgint4, PRIMARY KEY (k))");
-        const TString feed = " ADD CHANGEFEED feed WITH (MODE = 'UPDATES', FORMAT = INTEROPERABLE_JSON)";
+        const TString feed = " ADD CHANGEFEED feed WITH (MODE = 'UPDATES', FORMAT = 'INTEROPERABLE_JSON')";
         ok("ALTER TABLE with_pg" + feed);
         ok("ALTER TABLE plain" + feed);
         ok("ALTER TABLE plain ADD COLUMN v pgint4");
-    }
-
-    Y_UNIT_TEST(InteroperableJsonBareFormat) {
-        AddChangefeed(EChangefeedMode::Updates, EChangefeedFormat::InteroperableJson, true);
     }
 
     Y_UNIT_TEST(AddChangefeed) {

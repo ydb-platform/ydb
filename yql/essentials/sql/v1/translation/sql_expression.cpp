@@ -190,10 +190,6 @@ bool ChangefeedSettingsEntry(const TRule_changefeed_settings_entry& node, TSqlEx
     }
 
     const auto& setting = node.GetRule_changefeed_setting_value3();
-    std::optional<TColumnRefScope> formatScope;
-    if (to_lower(id.Name) == "format") {
-        formatScope.emplace(ctx.Context(), EColumnRefState::AsStringLiteral);
-    }
     auto exprNode = Unwrap(ctx.Build(setting.GetRule_expr1()));
 
     if (!exprNode) {
@@ -221,16 +217,11 @@ bool ChangefeedSettingsEntry(const TRule_changefeed_settings_entry& node, TSqlEx
         }
         settings.Mode = exprNode;
     } else if (to_lower(id.Name) == "format") {
-        const auto* name = exprNode->GetColumnName();
-        const auto* source = exprNode->GetSourceName();
-        if (name && (!source || source->empty())) {
-            settings.Format = BuildLiteralRawString(exprNode->GetPos(), *name);
-        } else if (exprNode->IsLiteral() && exprNode->GetLiteralType() == "String") {
-            settings.Format = exprNode;
-        } else {
-            ctx.Context().Error(id.Pos) << "Expected a changefeed format name for " << id.Name;
+        if (!exprNode->IsLiteral() || exprNode->GetLiteralType() != "String") {
+            ctx.Context().Error() << "Literal of String type is expected for " << id.Name;
             return false;
         }
+        settings.Format = exprNode;
     } else if (to_lower(id.Name) == "compression") {
         if (!exprNode->IsLiteral() || exprNode->GetLiteralType() != "String") {
             ctx.Context().Error() << "Literal of String type is expected for " << id.Name;

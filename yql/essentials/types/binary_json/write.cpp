@@ -11,7 +11,6 @@
 #include <util/generic/vector.h>
 #include <yql/essentials/utils/parse_double.h>
 
-#include <bit>
 #include <cmath>
 
 namespace NKikimr::NBinaryJson {
@@ -95,7 +94,7 @@ struct TJsonIndex {
     }
 
     ui32 InternNumber(double value) {
-        const auto [it, emplaced] = Numbers.emplace(std::bit_cast<ui64>(value), LastFreeNumberIndex);
+        const auto [it, emplaced] = Numbers.emplace(value, LastFreeNumberIndex);
         if (emplaced) {
             ++LastFreeNumberIndex;
         }
@@ -135,8 +134,7 @@ struct TJsonIndex {
     ui32 LastFreeStringIndex = 0;
     ui32 TotalStringLength = 0;
 
-    // Index IEEE representations so that +0.0 and -0.0 remain distinct.
-    absl::flat_hash_map<ui64, ui32> Numbers;
+    absl::flat_hash_map<double, ui32> Numbers;
     ui32 LastFreeNumberIndex = 0;
 
     ui32 TotalEntriesCount = 0;
@@ -305,7 +303,7 @@ private:
         // We need to sort all elements by key before writing them to buffer.
         // All keys are already sorted in Key index so we can just compare
         // offsets to them instead of actual keys
-        StableSortBy(keyValuePairs, [](const auto& pair) { return pair.first; });
+        SortBy(keyValuePairs, [](const auto& pair) { return pair.first; });
 
         TPODWriter keyWriter(valueWriter);
         valueWriter.Skip<TKeyEntry>(size);
@@ -398,7 +396,7 @@ private:
         NumberOffsets_.resize(numberCount);
         for (const auto it : Json_.Numbers) {
             NumberOffsets_[it.second] = writer.Offset;
-            writer.Write(std::bit_cast<double>(it.first));
+            writer.Write(it.first);
         }
     }
 

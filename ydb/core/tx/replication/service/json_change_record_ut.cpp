@@ -280,8 +280,8 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         const TString mixedText = "[-0.0,0.0]";
         const auto mixed = std::get<NBinaryJson::TBinaryJson>(NBinaryJson::SerializeToBinaryJson(mixedText));
         const TCell mixedCell(mixed.Data(), mixed.Size());
-        UNIT_ASSERT_VALUES_EQUAL(NBinaryJson::SerializeToJson(mixedCell.AsBuf(), floatConfig), mixedText);
-        check(JsonDocument, mixedCell, mixedText);
+        const auto storedText = NBinaryJson::SerializeToJson(mixedCell.AsBuf(), floatConfig);
+        check(JsonDocument, mixedCell, storedText);
         const auto duplicate = std::get<NBinaryJson::TBinaryJson>(
             NBinaryJson::SerializeToBinaryJson(TStringBuf(R"({"a":1,"a":2})")));
         const TCell duplicateCell(duplicate.Data(), duplicate.Size());

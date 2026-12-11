@@ -15804,6 +15804,8 @@ Y_UNIT_TEST_SUITE(THiveTest) {
     Y_UNIT_TEST(TestCutHistoryRetainedAcrossHiveReconnect) {
         TTestBasicRuntime runtime(1, false);
         Setup(runtime, true, 2, [](TAppPrepare& app) {
+            // Either group selected for removal must have tablet history to cut.
+            app.HiveConfig.SetStorageSelectStrategy(NKikimrConfig::THiveConfig::HIVE_STORAGE_SELECT_STRATEGY_ROUND_ROBIN);
             app.HiveConfig.SetCutHistoryAllowList("Dummy");
         });
 
@@ -15815,12 +15817,23 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         const ui64 testerTablet = MakeTabletID(false, 1);
 
         bool done = false;
-        auto doneObserver = runtime.AddObserver<TEvHive::TEvShrinkStoragePoolDone>([&](auto&&) { done = true; });
+        auto doneObserver = runtime.AddObserver<TEvHive::TEvShrinkStoragePoolDone>([&](auto& ev) {
+            if (ev->Get()->Record.GetStoragePool() == "def1") {
+                done = true;
+            }
+        });
 
         THolder<TEvHive::TEvCreateTablet> ev(new TEvHive::TEvCreateTablet(testerTablet, 100500, TTabletTypes::Dummy, {3, GetChannelBind("def1")}));
         ui64 tabletId = SendCreateTestTablet(runtime, hiveTablet, testerTablet, std::move(ev), 0, true);
 
-        // Get the group that Hive wants to vacate: one request, one reply.
+        const auto initialInfo = GetHiveTabletInfo(runtime, hiveTablet, tabletId, senderA, true);
+        std::optional<ui32> moveGroup;
+        auto moveObserver = runtime.AddObserver<TEvTablet::TEvMoveData>([&](auto& ev) {
+            const auto& groups = ev->Get()->Record.GetGroups();
+            UNIT_ASSERT_VALUES_EQUAL(groups.size(), 1);
+            moveGroup = groups[0];
+        });
+
         auto request = std::make_unique<TEvHive::TEvShrinkStoragePool>();
         request->Record.MutableSubDomain()->SetSchemeShard(TTestTxConfig::SchemeShard);
         request->Record.MutableSubDomain()->SetPathId(1);
@@ -15831,37 +15844,47 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         TAutoPtr<IEventHandle> handle;
         auto response = runtime.GrabEdgeEventRethrow<TEvHive::TEvShrinkStoragePoolReply>(handle);
         UNIT_ASSERT(response);
-        UNIT_ASSERT_C(response->Record.GroupsToRemoveSize() > 0, "Expected at least one group to remove");
+        UNIT_ASSERT_VALUES_EQUAL(response->Record.GetStatus(), NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(response->Record.GroupsToRemoveSize(), 1);
         const ui32 group = response->Record.GetGroupsToRemove(0);
-        UNIT_ASSERT_C(group != 0, "Expected a non-zero group id");
+        runtime.WaitFor("MoveData for the shrinking pool", [&] { return moveGroup || done; }, TDuration::Seconds(30));
+        UNIT_ASSERT_C(moveGroup, "Shrink finished without moving group " << group << ": " << initialInfo.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(*moveGroup, group);
+        moveObserver.Remove();
 
-        {
-            TDispatchOptions options;
-            options.FinalEvents.emplace_back(TEvTablet::EvMoveData);
-            runtime.DispatchEvents(options);
-        }
-
-        // Reboot Hive while blocking reconnect so the registrar is disconnected
-        TBlockEvents<TEvLocal::TEvPing> blockPing(runtime);
+        // Hold the new Hive's ping until the disconnected registrar has received the cuts.
+        const TActorId registrar = runtime.GetLocalServiceId(MakeLocalRegistrarID(runtime.GetNodeId(0), hiveTablet), 0);
+        const TActorId oldHive = GetHiveActor(runtime, hiveTablet);
+        bool disconnected = false;
+        auto disconnectObserver = runtime.AddObserver<TEvTabletPipe::TEvClientDestroyed>([&](auto& ev) {
+            if (ev->GetRecipientRewrite() == registrar && ev->Get()->TabletId == hiveTablet) {
+                disconnected = true;
+            }
+        });
+        TBlockEvents<TEvLocal::TEvPing> blockPing(runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == registrar && ev->Sender != oldHive;
+        });
         RebootTablet(runtime, hiveTablet, senderA);
-        runtime.WaitFor("ping blocked", [&] { return !blockPing.empty(); });
+        runtime.WaitFor("registrar disconnect and new Hive ping", [&] {
+            return disconnected && !blockPing.empty();
+        }, TDuration::Seconds(30));
 
-        // Inject CutTabletHistory to the registrar while disconnected
-        const TActorId localRegistrarId = MakeLocalRegistrarID(runtime.GetNodeId(0), hiveTablet);
-        for (ui32 channel = 0; channel < 3; ++channel) {
-            auto cutEv = std::make_unique<TEvTablet::TEvCutTabletHistory>();
-            cutEv->Record.SetTabletID(tabletId);
-            cutEv->Record.SetChannel(channel);
-            cutEv->Record.SetFromGeneration(0);
-            cutEv->Record.SetGroupID(group);
-            runtime.Send(new IEventHandle(localRegistrarId, senderA, cutEv.release()), 0);
+        for (ui32 channel = 0; channel < initialInfo.TabletChannelsSize(); ++channel) {
+            for (const auto& entry : initialInfo.GetTabletChannels(channel).GetHistory()) {
+                if (entry.GetGroup() == group) {
+                    auto cut = std::make_unique<TEvTablet::TEvCutTabletHistory>();
+                    cut->Record.SetTabletID(tabletId);
+                    cut->Record.SetChannel(channel);
+                    cut->Record.SetFromGeneration(entry.GetGeneration());
+                    cut->Record.SetGroupID(group);
+                    runtime.Send(registrar, senderA, cut.release());
+                }
+            }
         }
-        runtime.DispatchEvents({}, TDuration::MilliSeconds(10));
+        UNIT_ASSERT(!done);
+        blockPing.Stop().Unblock();
 
-        // Unblock reconnect; registrar replays retained events and Done fires
-        blockPing.Unblock();
-
-        runtime.WaitFor("TEvShrinkStoragePoolDone after registrar reconnect replayed CutTabletHistory", [&] { return done; });
+        runtime.WaitFor("TEvShrinkStoragePoolDone after registrar reconnect replayed CutTabletHistory", [&] { return done; }, TDuration::Seconds(30));
     }
 
     enum class ELocalTabletReport {

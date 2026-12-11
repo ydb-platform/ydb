@@ -3966,26 +3966,51 @@ FROM `{table_name}`"""
             );
         """)
 
-        def modify_permissions(username: str, action: str, dir: str, cmt1: str = '', cmt2: str = '') -> None:
+        def grant_permissions(username: str) -> None:
             kikimr.ydb_client.query(f"""
-                {action} SELECT ROW ON {inp} {dir} `{username}`;
-                {action} UPDATE ROW ON {out} {dir} `{username}`;
-                {cmt1} {action} SELECT ROW ON {join_table} {dir} `{username}`;
-                {cmt2} {action} SELECT ROW ON {join_table2} {dir} `{username}`;
-                {action} DESCRIBE SCHEMA ON {inp} {dir} `{username}`;
-                {action} DESCRIBE SCHEMA ON {out} {dir} `{username}`;
-                {cmt1} {action} DESCRIBE SCHEMA ON {join_table} {dir} `{username}`;
-                {cmt2} {action} DESCRIBE SCHEMA ON {join_table2} {dir} `{username}`;
-                {action} CREATE TABLE ON `{database}` {dir} `{username}`;
-                {action} 'ydb.database.connect' ON `{database}` {dir} `{username}`;
+                GRANT SELECT ROW ON {inp} TO `{username}`;
+                GRANT UPDATE ROW ON {out} TO `{username}`;
+                GRANT SELECT ROW ON {join_table} TO `{username}`;
+                GRANT SELECT ROW ON {join_table2} TO `{username}`;
+                GRANT DESCRIBE SCHEMA ON {inp} TO `{username}`;
+                GRANT DESCRIBE SCHEMA ON {out} TO `{username}`;
+                GRANT DESCRIBE SCHEMA ON {join_table} TO `{username}`;
+                GRANT DESCRIBE SCHEMA ON {join_table2} TO `{username}`;
+                GRANT CREATE TABLE ON `{database}` TO `{username}`;
+                GRANT 'ydb.database.connect' ON `{database}` TO `{username}`;
             """)
 
-        def grant_permissions(username: str) -> None:
-            modify_permissions(username, 'GRANT', 'TO')
-
         def revoke_permissions(username: str, skip1: bool = False, skip2: bool = False) -> None:
+            if not skip1:
+                kikimr.ydb_client.query(f"""
+                    REVOKE SELECT ROW ON {join_table} FROM `{username}`;
+                    REVOKE DESCRIBE SCHEMA ON {join_table} FROM `{username}`;
+                """)
+            if not skip2:
+                kikimr.ydb_client.query(f"""
+                    REVOKE SELECT ROW ON {join_table2} FROM `{username}`;
+                    REVOKE DESCRIBE SCHEMA ON {join_table2} FROM `{username}`;
+                """)
 
-            modify_permissions(username, 'REVOKE', 'FROM', '--' if skip1 else '', '--' if skip2 else '')
+        def predicate_revoked(client: YdbClient, skip1: bool, skip2: bool) -> bool:
+            def inner():
+                if not skip1:
+                    try:
+                        client.query(f"SELECT * FROM {join_table}")
+                        return False
+                    except (ydb.issues.Unauthorized, ydb.issues.SchemeError):
+                        pass
+                if not skip2:
+                    try:
+                        client.query(f"SELECT * FROM {join_table2}")
+                    except (ydb.issues.Unauthorized, ydb.issues.SchemeError):
+                        pass
+                # note that ACL propagation wait is still racy and impossible to perform property
+                # (and this sleep is also stupid and insufficient)
+                time.sleep(1)
+                return True
+
+            return inner
 
         grant_permissions(usernames[0])
         kikimr.ydb_client.query(f"""
@@ -4017,7 +4042,6 @@ FROM `{table_name}`"""
                          ON String::AsciiToUpper(i.Data) = db2.Data
             END DO;
         """)
-        client.stop()
 
         def query_state():
             rows = kikimr.ydb_client.query(statement=f"""
@@ -4036,6 +4060,8 @@ FROM `{table_name}`"""
         assert wait_for(lambda: query_state()['Status'] == 'RUNNING')
         self.wait_completed_checkpoints(kikimr, query_name)
         revoke_permissions(usernames[0], skip1, skip2)
+        assert wait_for(predicate_revoked(client, skip1, skip2))
+        client.stop()
 
         self.write_stream(["test_data3"], endpoint=endpoint)
 
@@ -4053,7 +4079,7 @@ FROM `{table_name}`"""
         kikimr.ydb_client.query(f"""
             ALTER STREAMING QUERY `{query_name}` SET(RUN=FALSE)
         """)
-        assert wait_for(lambda: query_state()['Status'] == 'STOPPED', timeout_seconds=60)
+        assert wait_for(lambda: query_state()['Status'] == 'STOPPED', timeout_seconds=60, step_seconds=1)
 
         # this parts validate that query is executed under user that invoked ALTER
 
@@ -4071,8 +4097,7 @@ FROM `{table_name}`"""
         client.query(f"""
             ALTER STREAMING QUERY `{query_name}` SET(RUN=TRUE)
         """)
-        client.stop()
-        assert wait_for(lambda: query_state()['Status'] == 'RUNNING', timeout_seconds=60)
+        assert wait_for(lambda: query_state()['Status'] == 'RUNNING', timeout_seconds=60, step_seconds=1)
 
         self.wait_completed_checkpoints(kikimr, query_name)
 
@@ -4081,6 +4106,8 @@ FROM `{table_name}`"""
         assert wait_for(lambda: query_state()['Status'] == 'RUNNING')
         self.wait_completed_checkpoints(kikimr, query_name)
         revoke_permissions(usernames[1], skip1, skip2)
+        assert wait_for(predicate_revoked(client, skip1, skip2))
+        client.stop()
 
         kikimr.ydb_client.query(f"""
             UPSERT INTO `{join_table}`

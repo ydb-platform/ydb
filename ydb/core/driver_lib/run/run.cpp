@@ -101,8 +101,6 @@
 #include <ydb/core/tablet/tablet_monitoring_proxy.h>
 #include <ydb/core/tablet/tablet_counters_aggregator.h>
 
-#include <ydb/core/transfer/transfer_writer.h>
-
 #include <ydb/core/tx/tx.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
@@ -1680,9 +1678,7 @@ void TKikimrRunner::InitializeAppData(const TKikimrRunConfig& runConfig)
     }
     AppData->ConfigSwissKnife = ModuleFactories ? ModuleFactories->ConfigSwissKnife.get() : nullptr;
 
-    AppData->TransferWriterFactory = ModuleFactories && ModuleFactories->TransferWriterFactory
-        ? ModuleFactories->TransferWriterFactory
-        : std::make_shared<NKikimr::NReplication::NTransfer::TTransferWriterFactory>();
+    AppData->TransferWriterFactory = ModuleFactories ? ModuleFactories->TransferWriterFactory : nullptr;
 
     AppData->SqsAuthFactory = ModuleFactories
         ? ModuleFactories->SqsAuthFactory.get()

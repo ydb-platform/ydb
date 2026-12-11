@@ -3802,11 +3802,6 @@ float TChangefeedDescription::TInitialScanProgress::GetProgress() const {
     return 100 * float(PartsCompleted) / float(PartsTotal);
 }
 
-TChangefeedDescription& TChangefeedDescription::WithFormat(EChangefeedFormat format) {
-    Format_ = format;
-    return *this;
-}
-
 TChangefeedDescription& TChangefeedDescription::WithVirtualTimestamps() {
     VirtualTimestamps_ = true;
     return *this;

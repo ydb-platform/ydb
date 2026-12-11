@@ -280,19 +280,13 @@ TEST(TableTest, ColumnFamilyCompressionLevelRoundTrip) {
 
 TEST(TableTest, InteroperableJsonChangefeedFormat) {
     using namespace NTable;
-    auto feed = TChangefeedDescription("feed", EChangefeedMode::Updates, EChangefeedFormat::InteroperableJson);
-    feed.WithRetentionPeriod(TDuration::Days(1)).WithInitialScan();
+    const TChangefeedDescription feed("feed", EChangefeedMode::Updates, EChangefeedFormat::InteroperableJson);
     Ydb::Table::Changefeed request;
     Ydb::Table::ChangefeedDescription description;
     feed.SerializeTo(request);
     feed.SerializeTo(description);
     EXPECT_EQ(request.format(), Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON);
     EXPECT_EQ(TProtoAccessor::FromProto(description).GetFormat(), EChangefeedFormat::InteroperableJson);
-
-    Ydb::Table::Changefeed legacy;
-    feed.WithFormat(EChangefeedFormat::Json).SerializeTo(legacy);
-    request.set_format(Ydb::Table::ChangefeedFormat::FORMAT_JSON);
-    EXPECT_EQ(request.DebugString(), legacy.DebugString());
 }
 
 TEST(TableTest, ChangefeedCompressionRoundTripAndOverwrite) {

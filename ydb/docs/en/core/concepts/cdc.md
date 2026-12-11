@@ -186,32 +186,43 @@ Set `FORMAT = 'INTEROPERABLE_JSON'` to read typed column values with an ordinary
 
 The integer encoding follows [RFC 7493 §2.2](https://www.rfc-editor.org/rfc/rfc7493#section-2.2) and [RFC 7951 §6](https://www.rfc-editor.org/rfc/rfc7951#section-6). JSON documents are sent as text, as in [Spanner](https://docs.cloud.google.com/spanner/docs/reference/rest/v1/Type#TypeCode).
 
-| Column type | JSON representation | How to recover the value |
+| YDB type | `FORMAT = JSON` | `FORMAT = INTEROPERABLE_JSON` |
 | --- | --- | --- |
-| SQL `NULL` in any column | `null` | Set the column to SQL `NULL`. A column omitted from an update has no assignment. |
-| `Bool` | `true` or `false` | Read the boolean. |
-| `Int8`, `Uint8`, `Int16`, `Uint16`, `Int32`, `Uint32` | Integer number | Convert to the declared integer type. Every value in these ranges is exact in binary64. |
-| `Int64`, `Uint64` | Decimal string, e.g. `"18446744073709551615"` | Parse in base 10 directly into the declared integer type. |
-| `Date` | Calendar date string, e.g. `"1970-01-02"` | Read the UTC calendar date. |
-| `Datetime`, `Timestamp` | UTC RFC 3339 string, e.g. `"1970-01-02T00:00:00.000001Z"` | Parse at second or microsecond precision, respectively. |
-| `Date32` | Signed integer number | Read the exact number of days since the Unix epoch. |
-| `Datetime64`, `Timestamp64` | Signed decimal string | Parse seconds or microseconds since the Unix epoch, respectively. |
-| `Interval` | Integer | Duration in microseconds. The full range is exactly representable in binary64. |
-| `Interval64` | Decimal string | Parse the duration in microseconds as a signed 64-bit integer. |
-| `Float`, `Double` | Shortest round-trip decimal for the column width, `"nan"`, `"inf"` or `"-inf"` | Parse finite numbers with correctly rounded binary64 conversion and convert to the column width. Negative zero is written as `-0.0`. All NaNs decode to a quiet NaN. Its sign, signalling bit and payload are discarded. |
-| `Decimal(p,s)` | Decimal string, including `"inf"`, `"-inf"` and `"nan"` | Parse at the column scale. A binary import may store a coefficient wider than the declared precision. The replication reader accepts up to 35 digits. |
-| `DyNumber` | Standard YDB `DyNumber` string, such as `".1"` for 0.1 | Parse with the YDB `DyNumber` parser, as in the `JSON` format. Numerically equal keys with different imported binary encodings can map to the same key on the replica. |
-| `String`, legacy `String4k` and `String2m` | Base64 string | Decode the original bytes. An empty value is `""`. |
-| `Utf8` | JSON string | Encode the decoded string as UTF-8. JSON escapes preserve control characters. |
-| `Uuid` | Hyphenated UUID string | Parse its 32 hexadecimal digits as a YDB UUID. |
-| `Json` | JSON string containing the original document text | Read the string once to retain whitespace, duplicate keys and number spelling. A JSON document containing `null` is the string `"null"`. |
-| `JsonDocument` | JSON-formatted string | Parsing in YDB preserves duplicate members and signed zeros. To retain duplicates in another parser, read object members as a sequence of pairs. Legacy binary documents with numeric NaNs or infinities produce the inner strings `"nan"`, `"inf"`, `"-inf"`, indistinguishable from ordinary document strings. Binary layout and unused index entries can change. |
-| `Yson` | Base64 string | Decode the original YSON bytes, including attributes, integer types and arbitrary byte strings. |
-| PostgreSQL types | PostgreSQL text in a JSON string. A `pgint4` value of 42 is `"42"`. A `pgbool` value is `"t"` or `"f"`. | Parse the string using the PostgreSQL type of the column, as in the `JSON` format. SQL `NULL` is JSON `null`. |
+| SQL `NULL` | `null` | `null` |
+| `Bool` | `true`, `false` | `true`, `false` |
+| `Int8`, `Uint8`, `Int16`, `Uint16`, `Int32`, `Uint32` | Number `42` | Number `42` |
+| `Int64`, `Uint64` | Numbers `-9007199254740993`, `18446744073709551615` | Strings `"-9007199254740993"`, `"18446744073709551615"` |
+| `Float`, `Double` | `0.1` → `0.10000000000000001`<br>NaN → `"nan"`<br>+∞ → `"inf"`<br>−∞ → `"-inf"`<br>−0 → `-0.0` | `0.1` → `0.1`<br>NaN → `"nan"`<br>+∞ → `"inf"`<br>−∞ → `"-inf"`<br>−0 → `-0.0` |
+| `Decimal(p,s)` | Decimal string `"12.345"` | Decimal string `"12.345"` |
+| `DyNumber` | String `".1"` | String `".1"` |
+| `Date` | ISO 8601 — `"1970-01-02T00:00:00.000000Z"` | ISO 8601 — `"1970-01-02"` |
+| `Datetime` | ISO 8601 — `"1970-01-02T00:00:01.000000Z"` | ISO 8601 — `"1970-01-02T00:00:01.000000Z"` |
+| `Timestamp` | ISO 8601 — `"1970-01-02T00:00:00.000001Z"` | ISO 8601 — `"1970-01-02T00:00:00.000001Z"` |
+| `Date32`, days since the Unix epoch | Number `2932897` | Number `2932897` |
+| `Datetime64`, seconds since the Unix epoch | Number `-3` | String `"-3"` |
+| `Timestamp64`, microseconds since the Unix epoch | Number `9007199254740993` | String `"9007199254740993"` |
+| `Interval`, microseconds | Number `1500001` | Number `1500001` |
+| `Interval64`, microseconds | Number `9007199254740993` | String `"9007199254740993"` |
+| `String`, `String4k`, `String2m` | Base64 string `"AP8="` | Base64 string `"AP8="` |
+| `Utf8` | String `"test"` | String `"test"` |
+| `Uuid` | Hyphenated string of 32 hexadecimal digits `"12345678-1234-5678-abcd-abcdef012345"` | Hyphenated string of 32 hexadecimal digits `"12345678-1234-5678-abcd-abcdef012345"` |
+| `Json` | Nested JSON value `{"a":1}` or `null` | String containing the original text `"{ \"a\": 1 }"` or `"null"` |
+| `JsonDocument` | Nested JSON value `{"a":true}` or `null` | String containing JSON text `"{\"a\":true}"` or `"null"` |
+| `Yson` | `update` contains the YSON value converted to JSON. `yson.update` contains the original YSON bytes as a base64 string. | Base64 string containing the original YSON bytes |
+| PostgreSQL types | String in PostgreSQL text format | String in PostgreSQL text format |
+
+When decoding `INTEROPERABLE_JSON`, use the declared column type:
+
+* A column omitted from an update keeps its previous value. A `null` value sets the column to SQL `NULL`.
+* Parse integer strings in base 10 directly into the target type. Integer types up to 32 bits, `Date32` and `Interval` are exactly representable in binary64.
+* Finite `Float` and `Double` values use the shortest decimal that round-trips at the column's precision. The string `"nan"` decodes to a quiet NaN. Its sign, signalling bit and payload are lost.
+* For `Decimal`, use the column scale. Special values are encoded as `"inf"`, `"-inf"` and `"nan"`. A binary import can store a coefficient wider than the declared precision. The replication reader accepts up to 35 digits.
+* Both formats use the standard YDB `DyNumber` parser. Numerically equal keys with different imported binary encodings can map to the same key on the replica.
+* For `Json`, the outer string preserves whitespace, duplicate keys and number spelling. For `JsonDocument`, YDB preserves duplicate members and signed zeros. To retain duplicates in another parser, read object members as a sequence of pairs. In legacy binary documents, numeric NaNs and infinities become the strings `"nan"`, `"inf"` and `"-inf"` and coincide with ordinary document strings. Binary layout and unused index entries can change.
 
 Base64 uses the standard alphabet with padding. UTF-8 strings may contain Unicode noncharacters, which a strict I-JSON consumer can reject.
 
-New table replications request `INTEROPERABLE_JSON`. If an older source rejects the changefeed format, replication repeats the request once with `JSON` and the original settings. The reader uses the row marker to select the decoder and uses the existing JSON rules for unmarked rows.
+When setting up asynchronous table replication, YDB creates a `JSON` changefeed. The replication reader also accepts `INTEROPERABLE_JSON` and recognizes these records by the `"format":"INTEROPERABLE_JSON"` field.
 
 The interoperable representation covers column values. Consumers that use `ts`, `resolved` or `schemaVersion` for ordering or schema tracking should parse those numeric metadata fields with full integer precision.
 

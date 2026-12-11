@@ -758,8 +758,6 @@ public:
 public:
     TChangefeedDescription(const std::string& name, EChangefeedMode mode, EChangefeedFormat format);
 
-    // Change the record format while retaining the other changefeed settings.
-    TChangefeedDescription& WithFormat(EChangefeedFormat format);
     // Enable virtual timestamps
     TChangefeedDescription& WithVirtualTimestamps();
     // Enable schema changes

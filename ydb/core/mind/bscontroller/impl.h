@@ -1832,7 +1832,7 @@ private:
     void Handle(TEvInterconnect::TEvNodesInfo::TPtr &ev);
     void SetHostRecords(THostRecordMap hostRecords);
     void UpdateGroupLayoutStatus();
-    TGroupGeometryInfo GetStaticGroupGeometry(TBlobStorageGroupType type, TBridgePileId pileId) const;
+    TGroupGeometryInfo GetStaticGroupGeometry(TBlobStorageGroupType type) const;
 
 public:
     // Self-heal actor's main purpose is to monitor FAULTY pdisks and to slightly move groups out of them; every move

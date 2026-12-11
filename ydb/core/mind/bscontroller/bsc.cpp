@@ -9,11 +9,6 @@
 #include "layout_helpers.h"
 #include "util.h"
 
-<<<<<<< HEAD
-=======
-#include <ydb/core/base/feature_flags.h>
-#include <ydb/core/blobstorage/base/storage_pool_pile_override.h>
->>>>>>> 971e5421654 (Align storage group layout alerts with sanitizer policy (#58018))
 #include <ydb/core/blobstorage/nodewarden/distconf.h>
 #include <ydb/core/blobstorage/nodewarden/node_warden_impl.h>
 #include <ydb/library/yaml_config/public/yaml_config.h>
@@ -136,8 +131,7 @@ void TBlobStorageController::TGroupInfo::CalculateLayoutStatus(TBlobStorageContr
 void TBlobStorageController::UpdateGroupLayoutStatus() {
     for (const auto& [groupId, group] : GroupMap) {
         group->CalculateLayoutStatus(this, [&] {
-            return TGroupGeometryInfo::FromStoragePool(group->Topology->GType,
-                GetStoragePoolForPile(group->StoragePoolId, group->BridgePileId));
+            return TGroupGeometryInfo(group->Topology->GType, StoragePools.at(group->StoragePoolId).GetGroupGeometry());
         });
         SysViewChangedGroups.insert(groupId);
     }
@@ -420,25 +414,6 @@ void TBlobStorageController::Handle(TEvNodeWardenStorageConfig::TPtr ev) {
         }
     }
 
-<<<<<<< HEAD
-=======
-    if (Loaded && prevStorageConfig) {
-        const auto& previous = prevStorageConfig->GetBlobStorageConfig().GetStoragePoolPileOverrides();
-        const auto& current = StorageConfig->GetBlobStorageConfig().GetStoragePoolPileOverrides();
-        if (!std::equal(previous.begin(), previous.end(), current.begin(), current.end(), [](const auto& a, const auto& b) {
-                return google::protobuf::util::MessageDifferencer::Equals(a, b);
-            })) {
-            for (auto& [groupId, group] : GroupMap) {
-                group->CalculateLayoutStatus(this, [&] {
-                    return TGroupGeometryInfo::FromStoragePool(group->Topology->GType,
-                        GetStoragePoolForPile(group->StoragePoolId, group->BridgePileId));
-                });
-            }
-            InitializeSelfHealState();
-        }
-    }
-
->>>>>>> 971e5421654 (Align storage group layout alerts with sanitizer policy (#58018))
     if (!isFirstStorageConfig) {
         // this isn't the first configuration change, we just update static groups information in self heal actor now
         PushStaticGroupsToSelfHeal();
@@ -1300,17 +1275,8 @@ void TBlobStorageController::TStaticGroupInfo::UpdateStatus(TMonotonic mono, TBl
     };
 }
 
-TGroupGeometryInfo TBlobStorageController::GetStaticGroupGeometry(TBlobStorageGroupType type, TBridgePileId pileId) const {
-    auto selfManagementConfig = StorageConfig->GetSelfManagementConfig();
-    if (BridgeInfo) {
-        if (const TBridgeInfo::TPile* pile = BridgeInfo->FindPile(pileId)) {
-            if (const auto* rule = FindStoragePoolPileOverride(StorageConfig->GetBlobStorageConfig(),
-                    pile->Name, std::nullopt)) {
-                ApplyStoragePoolPileOverride(selfManagementConfig, *rule);
-            }
-        }
-    }
-    return TGroupGeometryInfo(type, selfManagementConfig.GetGeometry());
+TGroupGeometryInfo TBlobStorageController::GetStaticGroupGeometry(TBlobStorageGroupType type) const {
+    return TGroupGeometryInfo(type, StorageConfig->GetSelfManagementConfig().GetGeometry());
 }
 
 void TBlobStorageController::TStaticGroupInfo::UpdateLayoutCorrect(TBlobStorageController* controller) {
@@ -1320,7 +1286,7 @@ void TBlobStorageController::TStaticGroupInfo::UpdateLayoutCorrect(TBlobStorageC
     }
 
     NLayoutChecker::TDomainMapper mapper;
-    const TGroupGeometryInfo geom = controller->GetStaticGroupGeometry(Info->Type, Info->GetBridgePileId());
+    const TGroupGeometryInfo geom = controller->GetStaticGroupGeometry(Info->Type);
     TGroupMapper::TGroupDefinition group;
     geom.ResizeGroup(group);
     std::unordered_map<TPDiskId, NLayoutChecker::TPDiskLayoutPosition> pdisks;

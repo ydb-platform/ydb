@@ -380,34 +380,19 @@ namespace NKikimr::NBsController {
                 State.emplace(*Self, Self->HostRecords, TActivationContext::Now(), TActivationContext::Monotonic());
                 TGroupInfo *group = State->Groups.FindForUpdate(GroupId);
                 Y_ABORT_UNLESS(group);
-<<<<<<< HEAD
-                if (!Callback(*group, *State)) {
-                    State->DeleteExistingGroup(group->ID);
-=======
                 if (Callback(*group, *State)) {
                     group->CalculateGroupStatus();
                     group->CalculateLayoutStatus(Self, [&] {
                         const auto& pools = State->StoragePools.Get();
                         if (const auto it = pools.find(group->StoragePoolId); it != pools.end()) {
-                            return TGroupGeometryInfo::FromStoragePool(group->Topology->GType,
-                                State->GetStoragePoolForPile(group->StoragePoolId, group->BridgePileId));
+                            return TGroupGeometryInfo(group->Topology->GType, it->second.GetGroupGeometry());
                         }
                         Y_DEBUG_ABORT();
                         return TGroupGeometryInfo();
                     });
                 } else {
                     State->DeleteExistingGroup(GroupId); // group is freed here
->>>>>>> 971e5421654 (Align storage group layout alerts with sanitizer policy (#58018))
                 }
-                group->CalculateGroupStatus();
-                group->CalculateLayoutStatus(Self, group->Topology.get(), [&] {
-                    const auto& pools = State->StoragePools.Get();
-                    if (const auto it = pools.find(group->StoragePoolId); it != pools.end()) {
-                        return TGroupGeometryInfo(group->Topology->GType, it->second.GetGroupGeometry());
-                    }
-                    Y_DEBUG_ABORT();
-                    return TGroupGeometryInfo();
-                });
                 if (auto error = Self->ValidateAndCommitConfigUpdate(State, TConfigTxFlags::SuppressAll(), txc)) {
                     YDB_LOG_ERROR("Failed to commit update",
                         {"marker", "BSCVG08"},

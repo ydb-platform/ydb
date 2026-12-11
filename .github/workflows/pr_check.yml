@@ -303,7 +303,9 @@ jobs:
     runs-on: [ self-hosted, auto-provisioned, "${{ format('build-preset-{0}', fromJSON(needs.resolve-build-presets.outputs.presets)[matrix.build_profile]) }}" ]
     name: Build and test ${{ fromJSON(needs.resolve-build-presets.outputs.presets)[matrix.build_profile] }}
     outputs:
-      status_baseline: ${{ steps.status-baseline.outputs.status_ids }}
+      action_outcome: ${{ steps.build-and-test.outcome }}
+      build_status: ${{ steps.build-and-test.outputs.build_status }}
+      test_status: ${{ steps.build-and-test.outputs.test_status }}
     steps:
     - &probe_github_speed
       name: Probe GitHub speed
@@ -556,20 +558,8 @@ jobs:
         snapshot.write_bytes(base64.b64decode(content, validate=True))
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             print(f"snapshot={snapshot}", file=output)
-    - name: Record previous build and test statuses
-      id: status-baseline
-      if: github.event_name == 'pull_request_target'
-      shell: bash
-      env:
-        GH_TOKEN: ${{ github.token }}
-        STATUS_URL: ${{ github.api_url }}/repos/${{ github.repository }}/commits/${{ github.event.pull_request.head.sha }}/status
-      run: |
-        status_ids=$(curl --fail --silent --show-error --retry 3 --max-time 25 \
-          -H "Authorization: Bearer $GH_TOKEN" "$STATUS_URL" |
-          jq -c '[.statuses[] | select(.context == "build_relwithdebinfo" or .context == "test_relwithdebinfo") |
-            {key: .context, value: .id}] | from_entries')
-        echo "status_ids=$status_ids" >> "$GITHUB_OUTPUT"
     - name: Build and test
+      id: build-and-test
       if: |
           (matrix.build_profile == 'ci-tests-asan') ||
           (matrix.build_profile == 'ci-tests') ||
@@ -680,31 +670,24 @@ jobs:
         env:
           PROFILE_RESOLUTION_RESULT: ${{ needs.resolve-build-presets.result }}
           BUILD_RESULT: ${{ needs.build_and_test.result }}
-          STATUS_BASELINE: ${{ needs.build_and_test.outputs.status_baseline }}
+          ACTION_OUTCOME: ${{ needs.build_and_test.outputs.action_outcome }}
+          BUILD_STATUS: ${{ needs.build_and_test.outputs.build_status }}
+          TEST_STATUS: ${{ needs.build_and_test.outputs.test_status }}
         run: |
           integrated_status=error
           description="Build and test did not produce a result"
           if [[ "$PROFILE_RESOLUTION_RESULT" == failure ]]; then
             description="Build profile resolution failed"
-          elif [[ -n "$STATUS_BASELINE" ]]; then
-            if result=$(curl --retry 5 --retry-all-errors --retry-delay 10 --fail --show-error -L -X GET -H "Accept: application/vnd.github+json" -H "Authorization: Bearer ${{github.token}}" -H "X-GitHub-Api-Version: 2022-11-28" \
-              https://api.github.com/repos/${{github.repository}}/commits/${{github.event.pull_request.head.sha}}/status |
-              jq -er --argjson baseline "$STATUS_BASELINE" --arg build_result "$BUILD_RESULT" '
-                [.statuses[]
-                  | select(.context == "build_relwithdebinfo" or .context == "test_relwithdebinfo")
-                  | select(.id != $baseline[.context])
-                  | .state]
-                | if any(. == "failure") then "failure"
-                  elif $build_result == "success" and length == 2 and all(. == "success") then "success"
-                  else "error"
-                  end
-              '); then
-              integrated_status=$result
-              if [[ "$result" != error ]]; then
-                description="All checks completed"
-              fi
-            else
-              description="Could not read build and test results"
+          elif [[ "$BUILD_STATUS" == failure || "$TEST_STATUS" == failure ]]; then
+            integrated_status=failure
+            description="Build or tests failed"
+          elif [[ "$BUILD_RESULT" == success && "$ACTION_OUTCOME" == success ]]; then
+            # Legacy actions expose no verdicts. Their successful step outcome is
+            # local to this run; commit statuses can come from another PR.
+            if [[ "$BUILD_STATUS" == success && "$TEST_STATUS" == success ]] ||
+               [[ -z "$BUILD_STATUS" && -z "$TEST_STATUS" ]]; then
+              integrated_status=success
+              description="All checks completed"
             fi
           fi
           curl --retry 5 --retry-all-errors --retry-delay 10 --fail --show-error -L -X POST -H "Accept: application/vnd.github+json" -H "Authorization: Bearer ${{github.token}}" -H "X-GitHub-Api-Version: 2022-11-28" \

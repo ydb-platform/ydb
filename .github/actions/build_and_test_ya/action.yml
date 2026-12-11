@@ -69,6 +69,13 @@ inputs:
     type: string
     required: false
     description: "Pull request number (for workflow_call events)"
+outputs:
+  build_status:
+    description: Verdict of the build in this invocation (success, failure or error)
+    value: ${{ steps.build.outputs.build_status }}
+  test_status:
+    description: Verdict of the final test attempt (success or failure)
+    value: ${{ steps.build.outputs.test_status }}
 defaults:
   run:
     shell: bash
@@ -138,7 +145,8 @@ runs:
         check_url=$(curl --retry 5 --retry-all-errors --retry-delay 10 --fail --show-error -s -H "Authorization: Bearer ${{github.token}}" -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" "$jobs_url" | jq --arg n "$BUILD_PRESET" -r '.jobs[] | select(.name | contains($n)) | .html_url')
 
         platform_name="$(echo "$(uname -s)-$(uname -p)" | tr '[:upper:]' '[:lower:]')-$BUILD_PRESET"
-        echo "Pre-commit [check]($check_url) **$platform_name** for $(git rev-parse HEAD) has started." | .github/scripts/tests/comment-pr.py --rewrite
+        echo "Pre-commit [check]($check_url) **$platform_name** for $(git rev-parse HEAD) has started." | .github/scripts/tests/comment-pr.py --rewrite ||
+          echo "::warning::Could not post PR comment"
 
         curl --retry 5 --retry-all-errors --retry-delay 10 --fail --show-error -L -X POST -H "Accept: application/vnd.github+json" -H "Authorization: Bearer ${{github.token}}" -H "X-GitHub-Api-Version: 2022-11-28" \
           https://api.github.com/repos/${{github.repository}}/statuses/${{github.event.pull_request.head.sha}} \
@@ -323,7 +331,8 @@ runs:
           ulimit -c 0
         fi
 
-        echo "Artifacts will be uploaded [here](${PUBLIC_DIR_URL}/index.html)" | GITHUB_TOKEN="${{ github.token }}" .github/scripts/tests/comment-pr.py
+        echo "Artifacts will be uploaded [here](${PUBLIC_DIR_URL}/index.html)" | GITHUB_TOKEN="${{ github.token }}" .github/scripts/tests/comment-pr.py ||
+          echo "::warning::Could not post PR comment"
 
         # Save original HEAD before any git operations (checkout scripts, graph_compare, etc.)
         ORIGINAL_HEAD=$(git rev-parse HEAD)
@@ -418,9 +427,9 @@ runs:
 
           if [ $RC -ne 0 ]; then
             echo "graph_compare.py returned $RC, build failed"
-            echo "status=failed" >> $GITHUB_OUTPUT
-            BUILD_FAILED=1
-            echo "Graph compare failed, see the [logs]($GRAPH_COMPARE_OUTPUT_URL)." | GITHUB_TOKEN="${{ github.token }}"  .github/scripts/tests/comment-pr.py --color red
+            echo "build_status=error" >> "$GITHUB_OUTPUT"
+            echo "Graph compare failed, see the [logs]($GRAPH_COMPARE_OUTPUT_URL)." | GITHUB_TOKEN="${{ github.token }}"  .github/scripts/tests/comment-pr.py --color red ||
+              echo "::warning::Could not post PR comment"
             exit $RC
           fi
 
@@ -509,7 +518,8 @@ runs:
             fi
           fi
 
-          echo $CURRENT_MESSAGE | GITHUB_TOKEN="${{ github.token }}" .github/scripts/tests/comment-pr.py
+          echo $CURRENT_MESSAGE | GITHUB_TOKEN="${{ github.token }}" .github/scripts/tests/comment-pr.py ||
+            echo "::warning::Could not post PR comment"
 
           monitor_memory() {
               set +x
@@ -643,9 +653,9 @@ runs:
           if [ $RC -ne 0 ]; then
             echo "ya make returned $RC, build failed"
             if jq -e 'any(.results[]; .status == "FAILED" and .error_type == "REGULAR" and .type == "build")' "$CURRENT_REPORT" >/dev/null 2>&1; then
-              echo "status=failed" >> $GITHUB_OUTPUT
+              echo "build_status=failure" >> "$GITHUB_OUTPUT"
             else
-              echo "status=error" >> $GITHUB_OUTPUT
+              echo "build_status=error" >> "$GITHUB_OUTPUT"
             fi
             BUILD_FAILED=1
             # sed is to remove richness (tags like '[[rst]]')
@@ -654,7 +664,8 @@ runs:
               | jq -r '.results[] | select((.status == "FAILED") and (.error_type == "REGULAR") and (.type == "build")) | "path: " + .path + "\n\n" + ."rich-snippet" + "\n\n\n"' \
               | sed 's/\[\[[^]]*]\]//g' \
             ) || true) > $CURRENT_PUBLIC_DIR/fail_summary.txt
-            echo "Build failed, see the [logs]($YA_MAKE_OUTPUT_URL). Also see [fail summary]($CURRENT_PUBLIC_DIR_URL/fail_summary.txt)" | GITHUB_TOKEN="${{ github.token }}" .github/scripts/tests/comment-pr.py --color red
+            echo "Build failed, see the [logs]($YA_MAKE_OUTPUT_URL). Also see [fail summary]($CURRENT_PUBLIC_DIR_URL/fail_summary.txt)" | GITHUB_TOKEN="${{ github.token }}" .github/scripts/tests/comment-pr.py --color red ||
+              echo "::warning::Could not post PR comment"
             analytics enrich "$YA_MAKE_NAME" \
               --label "error=ya make rc=${RC}" \
               --label "ya_make_log_url=${YA_MAKE_OUTPUT_URL}" \
@@ -703,7 +714,8 @@ runs:
           if [ $FAILED_TESTS_COUNT -gt 500 ]; then
             IS_LAST_RETRY=1
             TOO_MANY_FAILED="Too many tests failed, NOT going to retry"
-            echo $TOO_MANY_FAILED | GITHUB_TOKEN="${{ github.token }}" .github/scripts/tests/comment-pr.py --color red
+            echo $TOO_MANY_FAILED | GITHUB_TOKEN="${{ github.token }}" .github/scripts/tests/comment-pr.py --color red ||
+              echo "::warning::Could not post PR comment"
           fi
 
           if [ "${{ inputs.run_tests }}" = "true" ]; then
@@ -723,7 +735,7 @@ runs:
               --public_dir_url "$PUBLIC_DIR_URL" \
               --build_preset "$BUILD_PRESET" \
               --branch "$BRANCH_NAME" \
-              --status_report_file statusrep.txt \
+              --status_report_file "$TMP_DIR/test-status.txt" \
               --is_retry $IS_RETRY \
               --is_last_retry $IS_LAST_RETRY \
               --is_test_result_ignored $IS_TEST_RESULT_IGNORED \
@@ -733,6 +745,9 @@ runs:
               --workflow_run_id "${{ github.run_id }}" \
               --oom_dmesg_log "$OOM_DMESG_LOG" \
               "Tests" $CURRENT_PUBLIC_DIR/ya-test.html "$CURRENT_REPORT"
+            if [[ "$IS_LAST_RETRY" == 1 ]]; then
+              echo "test_status=$(<"$TMP_DIR/test-status.txt")" >> "$GITHUB_OUTPUT"
+            fi
             analytics end generate_summary
           fi
 
@@ -746,7 +761,8 @@ runs:
           analytics flush
 
           if [ "${{ inputs.run_tests }}" = "true" ]; then
-            cat summary_text.txt | GITHUB_TOKEN="${{ github.token }}" .github/scripts/tests/comment-pr.py --color `cat summary_color.txt`
+            cat summary_text.txt | GITHUB_TOKEN="${{ github.token }}" .github/scripts/tests/comment-pr.py --color `cat summary_color.txt` ||
+              echo "::warning::Could not post PR comment"
           fi
 
           # upload tests results to YDB
@@ -812,71 +828,53 @@ runs:
         fi
 
         if [ $BUILD_FAILED = 0 ]; then
-          echo "status=true" >> $GITHUB_OUTPUT
-          echo "Build successful." |  GITHUB_TOKEN="${{ github.token }}" .github/scripts/tests/comment-pr.py --color green
+          echo "build_status=success" >> "$GITHUB_OUTPUT"
+          echo "Build successful." |  GITHUB_TOKEN="${{ github.token }}" .github/scripts/tests/comment-pr.py --color green ||
+            echo "::warning::Could not post PR comment"
         fi
 
-    - name: resolve-status-sha
-      shell: bash
-      run: |
-        status_sha="$ORIGINAL_HEAD"
-        if [[ -n "${{ github.event.pull_request.head.sha }}" ]]; then
-          status_sha="${{ github.event.pull_request.head.sha }}"
-        fi
-        echo "STATUS_SHA=$status_sha" >> $GITHUB_ENV
-
-    - name: comment-build-status
-      if: github.event_name == 'pull_request' || github.event_name == 'pull_request_target'
+    - name: Publish build and test commit statuses
+      if: >-
+        ${{ !cancelled() && (steps.build.outputs.test_status != '' ||
+            ((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') &&
+             steps.build.outputs.build_status != '')) }}
       shell: bash
       env:
         GITHUB_TOKEN: ${{ github.token }}
-        BUILD_STATUS: ${{ steps.build.outputs.status }}
+        STATUS_SHA: ${{ github.event.pull_request.head.sha }}
+        BUILD_PRESET: ${{ inputs.build_preset }}
+        BUILD_STATUS: ${{ steps.build.outputs.build_status }}
+        TEST_STATUS: ${{ steps.build.outputs.test_status }}
       run: |
-        case "$BUILD_STATUS" in
-          failed)
-            state=failure
-            description="The check has been failed"
-            ;;
-          error)
-            state=error
-            description="The build did not produce a confirmed result"
-            ;;
-          *)
-            state=success
-            description="The check has been completed successfully"
-            ;;
-        esac
-        curl --retry 5 --retry-all-errors --retry-delay 10 --fail --show-error -L -X POST -H "Accept: application/vnd.github+json" -H "Authorization: Bearer $GITHUB_TOKEN" -H "X-GitHub-API-Version: 2022-11-28" \
-          https://api.github.com/repos/${{github.repository}}/statuses/${STATUS_SHA} \
-          -d '{"state":"'"$state"'","description":"'"$description"'","context":"build_${{inputs.build_preset}}"}'
-
-    - name: analyze tests results
-      shell: bash
-      env:
-        GITHUB_TOKEN: ${{ github.token }}
-      run: |
-        set -x
-        if [ true = ${{ inputs.run_tests }} ]; then
-          teststatus=$(cat statusrep.txt)
-          if [[ $teststatus == "success" ]]; then
-            testmessage="The check has been completed successfully"
-          else
-            testmessage="The check has been failed"
-          fi
-          curl --retry 5 --retry-all-errors --retry-delay 10 --fail --show-error -L -X POST -H "Accept: application/vnd.github+json" -H "Authorization: Bearer ${{github.token}}" -H "X-GitHub-Api-Version: 2022-11-28" \
-              https://api.github.com/repos/${{github.repository}}/statuses/${STATUS_SHA} \
-              -d '{"state":"'$teststatus'","description":"'"$testmessage"'","context":"test_${{inputs.build_preset}}"}'
-
-          if [[ $teststatus != "success" ]]; then
-            echo "status=failed" >> $GITHUB_OUTPUT
-          fi
+        publish_status() {
+          local context=$1 state=$2 description
+          case "$state" in
+            success) description="The check has been completed successfully" ;;
+            failure) description="The check has failed" ;;
+            error) description="The build did not produce a confirmed result" ;;
+          esac
+          curl --retry 5 --retry-all-errors --retry-delay 10 --fail --show-error -L -X POST \
+            -H "Accept: application/vnd.github+json" -H "Authorization: Bearer $GITHUB_TOKEN" -H "X-GitHub-API-Version: 2022-11-28" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/statuses/${STATUS_SHA:-$ORIGINAL_HEAD}" \
+            -d "$(jq -nc --arg state "$state" --arg description "$description" --arg context "$context" \
+              '{state: $state, description: $description, context: $context}')"
+        }
+        if [[ -n "$BUILD_STATUS" && "$GITHUB_EVENT_NAME" == pull_request* ]]; then
+          publish_status "build_$BUILD_PRESET" "$BUILD_STATUS"
+        fi
+        if [[ -n "$TEST_STATUS" ]]; then
+          publish_status "test_$BUILD_PRESET" "$TEST_STATUS"
         fi
 
-    - name: check test results
-      if: inputs.run_tests
+    - name: Check build and test results
       shell: bash
+      env:
+        BUILD_STATUS: ${{ steps.build.outputs.build_status }}
       run: |
-        if [ $IS_TEST_RESULT_IGNORED == 0 ]; then
+        if [[ "$BUILD_STATUS" != success ]]; then
+          exit 1
+        fi
+        if [[ "$IS_TEST_RESULT_IGNORED" == 0 && "${{ inputs.run_tests }}" == true ]]; then
           .github/scripts/tests/fail-checker.py "$LAST_BUILD_RESULTS_REPORT"
         fi
 

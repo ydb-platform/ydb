@@ -22,6 +22,8 @@ SRCS(
     json_change_record_ut.cpp
 )
 
+GENERATE_ENUM_SERIALIZATION(ydb/public/api/protos/ydb_value.pb.h)
+
 YQL_LAST_ABI_VERSION()
 
 END()

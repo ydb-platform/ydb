@@ -29,7 +29,6 @@
 #include <library/cpp/string_utils/base64/base64.h>
 #include <library/cpp/testing/unittest/registar.h>
 
-#include <util/generic/hash_set.h>
 #include <util/stream/str.h>
 #include <util/string/builder.h>
 
@@ -142,266 +141,304 @@ void CheckFloatingPointRoundTrip(bool reset) {
     }
 }
 
+void CheckInteroperableJsonCell(NScheme::TTypeInfo type, TCell cell, const NJson::TJsonValue& expected,
+                               std::optional<TCell> restored = {}) {
+    const NScheme::TTypeInfo keyType(NScheme::NTypeIds::Uint64);
+    THolder<NDataShard::IChangeRecordSerializer> serializer(NDataShard::CreateChangeRecordSerializer({
+        .StreamFormat = NKikimrSchemeOp::ECdcStreamFormatInteroperableJson,
+        .StreamMode = NKikimrSchemeOp::ECdcStreamModeUpdate,
+    }));
+
+    auto schema = MakeIntrusive<NDataShard::TUserTable>();
+    const TPathId streamId(1, 2);
+    schema->CdcStreams[streamId].Format = NKikimrSchemeOp::ECdcStreamFormatInteroperableJson;
+    schema->KeyColumnIds = {1};
+    schema->KeyColumnTypes = {keyType};
+    schema->Columns.emplace(1, NDataShard::TUserTable::TUserColumn(keyType, "", "id", true));
+    schema->Columns.emplace(2, NDataShard::TUserTable::TUserColumn(type, "", "v"));
+    const auto key = TCell::Make(Max<ui64>());
+
+    for (bool reset : {false, true}) {
+        NKikimrChangeExchange::TDataChange body;
+        body.MutableKey()->AddTags(1);
+        body.MutableKey()->SetData(TSerializedCellVec::Serialize({key}));
+        auto* values = reset ? body.MutableReset() : body.MutableUpsert();
+        values->AddTags(2);
+        values->SetData(TSerializedCellVec::Serialize({cell}));
+        auto src = NDataShard::TChangeRecordBuilder(NDataShard::TChangeRecord::EKind::CdcDataChange)
+            .WithOrder(1).WithPathId(streamId).WithSchema(schema).WithBody(body.SerializeAsString()).Build();
+        NKikimrClient::TPersQueuePartitionRequest::TCmdWrite cmd;
+        serializer->Serialize(cmd, *src);
+        UNIT_ASSERT_VALUES_EQUAL(cmd.GetPartitionKey(), MD5::Calc(R"(["18446744073709551615"])"));
+        NKikimrPQClient::TDataChunk chunk;
+        UNIT_ASSERT(chunk.ParseFromString(cmd.GetData()));
+        NJson::TJsonValue json;
+        NJson::TParserCallbacks parser(json);
+        UNIT_ASSERT_C(NFormats::ReadJsonWithFullPrecision(chunk.GetData(), parser), chunk.GetData());
+        UNIT_ASSERT_VALUES_EQUAL(json["format"].GetStringSafe(), "INTEROPERABLE_JSON");
+        UNIT_ASSERT_VALUES_EQUAL(json["key"][0].GetStringSafe(), "18446744073709551615");
+        UNIT_ASSERT_C(json[reset ? "reset" : "update"]["v"] == expected, chunk.GetData());
+
+        if (expected.GetType() == NJson::JSON_DOUBLE && expected.GetDouble() == 0.1) {
+            UNIT_ASSERT_STRING_CONTAINS(chunk.GetData(), R"("v":0.1})");
+        }
+
+        auto dstSchema = MakeIntrusive<TLightweightSchema>();
+        dstSchema->KeyColumns = {keyType};
+        dstSchema->ValueColumns["v"] = {2, type};
+        auto dst = TChangeRecordBuilder().WithSchema(dstSchema).WithBody(chunk.GetData()).Build();
+        TString error;
+        UNIT_ASSERT_C(dst->IsValidJson(error), error << " in " << chunk.GetData());
+        UNIT_ASSERT_VALUES_EQUAL(dst->GetKey()[0].AsBuf(), key.AsBuf());
+        NKikimrTxDataShard::TEvApplyReplicationChanges::TChange applied;
+        TMemoryPool pool(256);
+        dst->Serialize(applied, pool);
+        UNIT_ASSERT_VALUES_EQUAL(applied.GetKey(), body.GetKey().GetData());
+        const auto& updates = reset ? applied.GetReset() : applied.GetUpsert();
+        UNIT_ASSERT_VALUES_EQUAL(updates.GetTags(0), 2);
+        if (type.GetTypeId() == NScheme::NTypeIds::JsonDocument && !cell.IsNull()) {
+            TSerializedCellVec cells;
+            UNIT_ASSERT(TSerializedCellVec::TryParse(updates.GetData(), cells));
+            UNIT_ASSERT_VALUES_EQUAL(cells.GetCells().size(), 1);
+            const auto bytes = cells.GetCells()[0].AsBuf();
+            UNIT_ASSERT(NBinaryJson::IsValidBinaryJson(bytes));
+            auto config = NFormats::DefaultJsonWriterConfig();
+            config.FloatToStringMode = PREC_AUTO_KEEP_FLOAT;
+            UNIT_ASSERT_VALUES_EQUAL(NBinaryJson::SerializeToJson(bytes, config), expected.GetStringSafe());
+        } else {
+            UNIT_ASSERT_VALUES_EQUAL_C(updates.GetData(), TSerializedCellVec::Serialize({restored.value_or(cell)}), chunk.GetData());
+        }
+
+        *body.MutableOldImage() = *values;
+        *body.MutableNewImage() = *values;
+        auto images = NDataShard::TChangeRecordBuilder(NDataShard::TChangeRecord::EKind::CdcDataChange)
+            .WithOrder(2).WithPathId(streamId).WithSchema(schema).WithBody(body.SerializeAsString()).Build();
+        serializer->Serialize(cmd, *images);
+        UNIT_ASSERT(chunk.ParseFromString(cmd.GetData()));
+        NJson::TJsonValue imageJson;
+        NJson::TParserCallbacks imageParser(imageJson);
+        UNIT_ASSERT(NFormats::ReadJsonWithFullPrecision(chunk.GetData(), imageParser));
+        UNIT_ASSERT_C(imageJson["oldImage"]["v"] == expected, chunk.GetData());
+        UNIT_ASSERT_C(imageJson["newImage"]["v"] == expected, chunk.GetData());
+    }
+}
+
+void CheckInteroperableBinaryString(NScheme::TTypeInfo type) {
+    CheckInteroperableJsonCell(type, TCell("\x00\xff", 2), "AP8=");
+    CheckInteroperableJsonCell(type, TCell("", 0), "");
+}
+
+void CheckInteroperableJsonDocument() {
+    const NScheme::TTypeInfo type(NScheme::NTypeIds::JsonDocument);
+    for (const auto* doc : {"null", "[-0.0,1.0000000000000002]"}) {
+        const auto binary = std::get<NBinaryJson::TBinaryJson>(NBinaryJson::SerializeToBinaryJson(TStringBuf(doc)));
+        const TCell cell(binary.Data(), binary.Size());
+        CheckInteroperableJsonCell(type, cell, doc);
+    }
+    auto floatConfig = NFormats::DefaultJsonWriterConfig();
+    floatConfig.FloatToStringMode = PREC_AUTO_KEEP_FLOAT;
+    const TString mixedText = "[-0.0,0.0]";
+    const auto mixed = std::get<NBinaryJson::TBinaryJson>(NBinaryJson::SerializeToBinaryJson(mixedText));
+    const TCell mixedCell(mixed.Data(), mixed.Size());
+    const auto storedText = NBinaryJson::SerializeToJson(mixedCell.AsBuf(), floatConfig);
+    CheckInteroperableJsonCell(type, mixedCell, storedText);
+    const auto duplicate = std::get<NBinaryJson::TBinaryJson>(
+        NBinaryJson::SerializeToBinaryJson(TStringBuf(R"({"a":1,"a":2})")));
+    const TCell duplicateCell(duplicate.Data(), duplicate.Size());
+    CheckInteroperableJsonCell(type, duplicateCell, R"({"a":1.0,"a":2.0})");
+    // A legacy numeric infinity and the string "inf" project to identical JSON text.
+    const auto infinity = std::get<NBinaryJson::TBinaryJson>(
+        NBinaryJson::SerializeToBinaryJson(TStringBuf("1e100000000"), /* allowInf */ true));
+    const auto infString = std::get<NBinaryJson::TBinaryJson>(
+        NBinaryJson::SerializeToBinaryJson(TStringBuf(R"("inf")")));
+    const TCell infinityCell(infinity.Data(), infinity.Size());
+    const TCell stringCell(infString.Data(), infString.Size());
+    UNIT_ASSERT(!NBinaryJson::IsValidBinaryJson(infinityCell.AsBuf()));
+    UNIT_ASSERT_VALUES_EQUAL(NBinaryJson::SerializeToJson(infinityCell.AsBuf()), NBinaryJson::SerializeToJson(stringCell.AsBuf()));
+    UNIT_ASSERT(infinityCell.AsBuf() != stringCell.AsBuf());
+    CheckInteroperableJsonCell(type, infinityCell, R"("inf")");
+    CheckInteroperableJsonCell(type, stringCell, R"("inf")");
+    const auto nanDoc = NBinaryJson::SerializeToBinaryJson(NYql::NDom::MakeDouble(std::numeric_limits<double>::quiet_NaN()));
+    const TCell nanDocCell(nanDoc.Data(), nanDoc.Size());
+    UNIT_ASSERT(!NBinaryJson::IsValidBinaryJson(nanDocCell.AsBuf()));
+    CheckInteroperableJsonCell(type, nanDocCell, R"("nan")");
+    // A valid unused number-index entry is invisible in textual JSON.
+    auto extended = std::get<NBinaryJson::TBinaryJson>(NBinaryJson::SerializeToBinaryJson(TStringBuf("null")));
+    extended.Append("\0\0\0\0\0\0\0\0", sizeof(double));
+    const TCell extendedDoc(extended.Data(), extended.Size());
+    UNIT_ASSERT(NBinaryJson::IsValidBinaryJson(extendedDoc.AsBuf()));
+    UNIT_ASSERT_VALUES_EQUAL(NBinaryJson::SerializeToJson(extendedDoc.AsBuf()), "null");
+    CheckInteroperableJsonCell(type, extendedDoc, "null");
+}
+
 } // namespace
 
 Y_UNIT_TEST_SUITE(JsonChangeRecord) {
-    Y_UNIT_TEST_TWIN(InteroperableJsonCellRoundTrip, Reset) {
-        using namespace NScheme::NTypeIds;
-        const NScheme::TTypeInfo keyType(Uint64);
-        THolder<NDataShard::IChangeRecordSerializer> serializer(NDataShard::CreateChangeRecordSerializer({
-            .StreamFormat = NKikimrSchemeOp::ECdcStreamFormatInteroperableJson,
-            .StreamMode = NKikimrSchemeOp::ECdcStreamModeUpdate,
-        }));
-
-        THashSet<NScheme::TTypeId> covered;
-        const auto check = [&](NScheme::TTypeInfo type, TCell cell, const NJson::TJsonValue& expected, std::optional<TCell> restored = {}) {
-            covered.insert(type.GetTypeId());
-            auto schema = MakeIntrusive<NDataShard::TUserTable>();
-            const TPathId streamId(1, 2);
-            schema->CdcStreams[streamId].Format = NKikimrSchemeOp::ECdcStreamFormatInteroperableJson;
-            schema->KeyColumnIds = {1};
-            schema->KeyColumnTypes = {keyType};
-            schema->Columns.emplace(1, NDataShard::TUserTable::TUserColumn(keyType, "", "id", true));
-            schema->Columns.emplace(2, NDataShard::TUserTable::TUserColumn(type, "", "v"));
-            const auto key = TCell::Make(Max<ui64>());
-
-            NKikimrChangeExchange::TDataChange body;
-            body.MutableKey()->AddTags(1);
-            body.MutableKey()->SetData(TSerializedCellVec::Serialize({key}));
-            auto* values = Reset ? body.MutableReset() : body.MutableUpsert();
-            values->AddTags(2);
-            values->SetData(TSerializedCellVec::Serialize({cell}));
-            auto src = NDataShard::TChangeRecordBuilder(NDataShard::TChangeRecord::EKind::CdcDataChange)
-                .WithOrder(1).WithPathId(streamId).WithSchema(schema).WithBody(body.SerializeAsString()).Build();
-            NKikimrClient::TPersQueuePartitionRequest::TCmdWrite cmd;
-            serializer->Serialize(cmd, *src);
-            UNIT_ASSERT_VALUES_EQUAL(cmd.GetPartitionKey(), MD5::Calc(R"(["18446744073709551615"])"));
-            NKikimrPQClient::TDataChunk chunk;
-            UNIT_ASSERT(chunk.ParseFromString(cmd.GetData()));
-            NJson::TJsonValue json;
-            NJson::TParserCallbacks parser(json);
-            UNIT_ASSERT_C(NFormats::ReadJsonWithFullPrecision(chunk.GetData(), parser), chunk.GetData());
-            UNIT_ASSERT_VALUES_EQUAL(json["format"].GetStringSafe(), "INTEROPERABLE_JSON");
-            UNIT_ASSERT_VALUES_EQUAL(json["key"][0].GetStringSafe(), "18446744073709551615");
-            UNIT_ASSERT_C(json[Reset ? "reset" : "update"]["v"] == expected, chunk.GetData());
-
-            if (expected.GetType() == NJson::JSON_DOUBLE && expected.GetDouble() == 0.1) {
-                UNIT_ASSERT_STRING_CONTAINS(chunk.GetData(), R"("v":0.1})");
-            }
-
-            auto dstSchema = MakeIntrusive<TLightweightSchema>();
-            dstSchema->KeyColumns = {keyType};
-            dstSchema->ValueColumns["v"] = {2, type};
-            auto dst = TChangeRecordBuilder().WithSchema(dstSchema).WithBody(chunk.GetData()).Build();
-            TString error;
-            UNIT_ASSERT_C(dst->IsValidJson(error), error << " in " << chunk.GetData());
-            UNIT_ASSERT_VALUES_EQUAL(dst->GetKey()[0].AsBuf(), key.AsBuf());
-            NKikimrTxDataShard::TEvApplyReplicationChanges::TChange applied;
-            TMemoryPool pool(256);
-            dst->Serialize(applied, pool);
-            UNIT_ASSERT_VALUES_EQUAL(applied.GetKey(), body.GetKey().GetData());
-            const auto& updates = Reset ? applied.GetReset() : applied.GetUpsert();
-            UNIT_ASSERT_VALUES_EQUAL(updates.GetTags(0), 2);
-            if (type.GetTypeId() == JsonDocument && !cell.IsNull()) {
-                TSerializedCellVec cells;
-                UNIT_ASSERT(TSerializedCellVec::TryParse(updates.GetData(), cells));
-                UNIT_ASSERT_VALUES_EQUAL(cells.GetCells().size(), 1);
-                const auto bytes = cells.GetCells()[0].AsBuf();
-                UNIT_ASSERT(NBinaryJson::IsValidBinaryJson(bytes));
-                auto config = NFormats::DefaultJsonWriterConfig();
-                config.FloatToStringMode = PREC_AUTO_KEEP_FLOAT;
-                UNIT_ASSERT_VALUES_EQUAL(NBinaryJson::SerializeToJson(bytes, config), expected.GetStringSafe());
-            } else {
-                UNIT_ASSERT_VALUES_EQUAL_C(updates.GetData(), TSerializedCellVec::Serialize({restored.value_or(cell)}), chunk.GetData());
-            }
-
-            *body.MutableOldImage() = *values;
-            *body.MutableNewImage() = *values;
-            auto images = NDataShard::TChangeRecordBuilder(NDataShard::TChangeRecord::EKind::CdcDataChange)
-                .WithOrder(2).WithPathId(streamId).WithSchema(schema).WithBody(body.SerializeAsString()).Build();
-            serializer->Serialize(cmd, *images);
-            UNIT_ASSERT(chunk.ParseFromString(cmd.GetData()));
-            NJson::TJsonValue imageJson;
-            NJson::TParserCallbacks imageParser(imageJson);
-            UNIT_ASSERT(NFormats::ReadJsonWithFullPrecision(chunk.GetData(), imageParser));
-            UNIT_ASSERT_C(imageJson["oldImage"]["v"] == expected, chunk.GetData());
-            UNIT_ASSERT_C(imageJson["newImage"]["v"] == expected, chunk.GetData());
+    Y_UNIT_TEST(InteroperableJsonCellRoundTrip, Ydb::Type::PrimitiveTypeId) {
+        const auto type = Arg<0>();
+        const auto check = [type](TCell cell, const NJson::TJsonValue& expected, std::optional<TCell> restored = {}) {
+            CheckInteroperableJsonCell(static_cast<NScheme::TTypeId>(type), cell, expected, restored);
         };
 
-        check(Bool, TCell::Make(true), true);
-        check(Int8, TCell::Make(Min<i8>()), -128);
-        check(Uint8, TCell::Make(Max<ui8>()), 255);
-        check(Int16, TCell::Make(Min<i16>()), -32768);
-        check(Uint16, TCell::Make(Max<ui16>()), 65535);
-        check(Int32, TCell::Make(Min<i32>()), Min<i32>());
-        check(Uint32, TCell::Make(Max<ui32>()), Max<ui32>());
-        check(Int64, TCell::Make(Min<i64>()), "-9223372036854775808");
-        check(Uint64, TCell::Make(Max<ui64>()), "18446744073709551615");
-        check(Float, TCell::Make(-0.0f), -0.0);
-        check(Double, TCell::Make(-0.0), -0.0);
-        check(Float, TCell::Make(0.1f), 0.1);
-        check(Double, TCell::Make(0.1), 0.1);
-        check(Float, TCell::Make(std::numeric_limits<float>::denorm_min()), 1e-45);
-        check(Double, TCell::Make(std::numeric_limits<double>::max()), std::numeric_limits<double>::max());
-        check(Double, TCell::Make(std::numeric_limits<double>::quiet_NaN()), "nan");
-        check(Float, TCell::Make(std::numeric_limits<float>::infinity()), "inf");
-        check(Double, TCell::Make(-std::numeric_limits<double>::infinity()), "-inf");
-        const auto nan32 = TCell::Make(ui32(0xffc00042));
-        const auto nan64 = TCell::Make(ui64(0x7ff0000000000001));
-        check(Float, nan32, "nan", TCell::Make(std::numeric_limits<float>::quiet_NaN()));
-        check(Double, nan64, "nan", TCell::Make(std::numeric_limits<double>::quiet_NaN()));
-        check(Date, TCell::Make(ui16(1)), "1970-01-02");
-        check(Datetime, TCell::Make(ui32(1)), "1970-01-01T00:00:01.000000Z");
-        check(Timestamp, TCell::Make(ui64(1)), "1970-01-01T00:00:00.000001Z");
-        check(Interval, TCell::Make(i64(-1)), -1);
-        const i64 maxInterval = NUdf::MAX_TIMESTAMP - 1;
-        check(Interval, TCell::Make(maxInterval), maxInterval);
-        check(Interval, TCell::Make(-maxInterval), -maxInterval);
-        check(Date32, TCell::Make(i32(-1)), -1);
-        check(Datetime64, TCell::Make(i64(-1)), "-1");
-        check(Timestamp64, TCell::Make(i64(-9007199254740993)), "-9007199254740993");
-        check(Interval64, TCell::Make(i64(9007199254740993)), "9007199254740993");
-        for (auto type : {String, String4k, String2m}) {
-            check(type, TCell("\x00\xff", 2), "AP8=");
-            check(type, TCell("", 0), "");
+        switch (type) {
+        case Ydb::Type::BOOL:
+            return check(TCell::Make(true), true);
+        case Ydb::Type::INT8:
+            return check(TCell::Make(Min<i8>()), -128);
+        case Ydb::Type::UINT8:
+            return check(TCell::Make(Max<ui8>()), 255);
+        case Ydb::Type::INT16:
+            return check(TCell::Make(Min<i16>()), -32768);
+        case Ydb::Type::UINT16:
+            return check(TCell::Make(Max<ui16>()), 65535);
+        case Ydb::Type::INT32:
+            return check(TCell::Make(Min<i32>()), Min<i32>());
+        case Ydb::Type::UINT32:
+            return check(TCell::Make(Max<ui32>()), Max<ui32>());
+        case Ydb::Type::INT64:
+            return check(TCell::Make(Min<i64>()), "-9223372036854775808");
+        case Ydb::Type::UINT64:
+            return check(TCell::Make(Max<ui64>()), "18446744073709551615");
+        case Ydb::Type::FLOAT: {
+            check(TCell::Make(-0.0f), -0.0);
+            check(TCell::Make(0.1f), 0.1);
+            check(TCell::Make(std::numeric_limits<float>::denorm_min()), 1e-45);
+            check(TCell::Make(std::numeric_limits<float>::infinity()), "inf");
+            const auto nan32 = TCell::Make(ui32(0xffc00042));
+            check(nan32, "nan", TCell::Make(std::numeric_limits<float>::quiet_NaN()));
+            return;
         }
-        check(Utf8, TCell("ё\0x", 4), TString("ё\0x", 4));
-        const TString raw = R"({ "n":1.00,"n":18446744073709551617 })";
-        check(Json, TCell(raw.data(), raw.size()), raw);
-        check(Json, TCell("null", 4), "null");
-        check(Json, TCell(), NJson::TJsonValue(NJson::JSON_NULL));
-        for (const auto* doc : {"null", "[-0.0,1.0000000000000002]"}) {
-            const auto binary = std::get<NBinaryJson::TBinaryJson>(NBinaryJson::SerializeToBinaryJson(TStringBuf(doc)));
-            const TCell cell(binary.Data(), binary.Size());
-            check(JsonDocument, cell, doc);
+        case Ydb::Type::DOUBLE: {
+            check(TCell::Make(-0.0), -0.0);
+            check(TCell::Make(0.1), 0.1);
+            check(TCell::Make(std::numeric_limits<double>::max()), std::numeric_limits<double>::max());
+            check(TCell::Make(std::numeric_limits<double>::quiet_NaN()), "nan");
+            check(TCell::Make(-std::numeric_limits<double>::infinity()), "-inf");
+            const auto nan64 = TCell::Make(ui64(0x7ff0000000000001));
+            check(nan64, "nan", TCell::Make(std::numeric_limits<double>::quiet_NaN()));
+            return;
         }
-        auto floatConfig = NFormats::DefaultJsonWriterConfig();
-        floatConfig.FloatToStringMode = PREC_AUTO_KEEP_FLOAT;
-        const TString mixedText = "[-0.0,0.0]";
-        const auto mixed = std::get<NBinaryJson::TBinaryJson>(NBinaryJson::SerializeToBinaryJson(mixedText));
-        const TCell mixedCell(mixed.Data(), mixed.Size());
-        const auto storedText = NBinaryJson::SerializeToJson(mixedCell.AsBuf(), floatConfig);
-        check(JsonDocument, mixedCell, storedText);
-        const auto duplicate = std::get<NBinaryJson::TBinaryJson>(
-            NBinaryJson::SerializeToBinaryJson(TStringBuf(R"({"a":1,"a":2})")));
-        const TCell duplicateCell(duplicate.Data(), duplicate.Size());
-        check(JsonDocument, duplicateCell, R"({"a":1.0,"a":2.0})");
-        // A legacy numeric infinity and the string "inf" project to identical JSON text.
-        const auto infinity = std::get<NBinaryJson::TBinaryJson>(
-            NBinaryJson::SerializeToBinaryJson(TStringBuf("1e100000000"), /* allowInf */ true));
-        const auto infString = std::get<NBinaryJson::TBinaryJson>(
-            NBinaryJson::SerializeToBinaryJson(TStringBuf(R"("inf")")));
-        const TCell infinityCell(infinity.Data(), infinity.Size());
-        const TCell stringCell(infString.Data(), infString.Size());
-        UNIT_ASSERT(!NBinaryJson::IsValidBinaryJson(infinityCell.AsBuf()));
-        UNIT_ASSERT_VALUES_EQUAL(NBinaryJson::SerializeToJson(infinityCell.AsBuf()), NBinaryJson::SerializeToJson(stringCell.AsBuf()));
-        UNIT_ASSERT(infinityCell.AsBuf() != stringCell.AsBuf());
-        check(JsonDocument, infinityCell, R"("inf")");
-        check(JsonDocument, stringCell, R"("inf")");
-        const auto nanDoc = NBinaryJson::SerializeToBinaryJson(NYql::NDom::MakeDouble(std::numeric_limits<double>::quiet_NaN()));
-        const TCell nanDocCell(nanDoc.Data(), nanDoc.Size());
-        UNIT_ASSERT(!NBinaryJson::IsValidBinaryJson(nanDocCell.AsBuf()));
-        check(JsonDocument, nanDocCell, R"("nan")");
-        // A valid unused number-index entry is invisible in textual JSON.
-        auto extended = std::get<NBinaryJson::TBinaryJson>(NBinaryJson::SerializeToBinaryJson(TStringBuf("null")));
-        extended.Append("\0\0\0\0\0\0\0\0", sizeof(double));
-        const TCell extendedDoc(extended.Data(), extended.Size());
-        UNIT_ASSERT(NBinaryJson::IsValidBinaryJson(extendedDoc.AsBuf()));
-        UNIT_ASSERT_VALUES_EQUAL(NBinaryJson::SerializeToJson(extendedDoc.AsBuf()), "null");
-        check(JsonDocument, extendedDoc, "null");
-        const TString yson = "<a=1u;>#";
-        check(Yson, TCell(yson.data(), yson.size()), Base64Encode(yson));
-        check(Yson, TCell("#", 1), "Iw==");
+        case Ydb::Type::DATE:
+            return check(TCell::Make(ui16(1)), "1970-01-02");
+        case Ydb::Type::DATETIME:
+            return check(TCell::Make(ui32(1)), "1970-01-01T00:00:01.000000Z");
+        case Ydb::Type::TIMESTAMP:
+            return check(TCell::Make(ui64(1)), "1970-01-01T00:00:00.000001Z");
+        case Ydb::Type::INTERVAL: {
+            check(TCell::Make(i64(-1)), -1);
+            const i64 maxInterval = NUdf::MAX_TIMESTAMP - 1;
+            check(TCell::Make(maxInterval), maxInterval);
+            check(TCell::Make(-maxInterval), -maxInterval);
+            return;
+        }
+        case Ydb::Type::DATE32:
+            return check(TCell::Make(i32(-1)), -1);
+        case Ydb::Type::DATETIME64:
+            return check(TCell::Make(i64(-1)), "-1");
+        case Ydb::Type::TIMESTAMP64:
+            return check(TCell::Make(i64(-9007199254740993)), "-9007199254740993");
+        case Ydb::Type::INTERVAL64:
+            return check(TCell::Make(i64(9007199254740993)), "9007199254740993");
+        case Ydb::Type::STRING:
+            return CheckInteroperableBinaryString(NScheme::NTypeIds::String);
+        case Ydb::Type::UTF8: {
+            check(TCell("ё\0x", 4), TString("ё\0x", 4));
+            const TString noncharacter = "\uFDD0";
+            const TCell utf8(noncharacter.data(), noncharacter.size());
+            check(utf8, noncharacter);
+            return;
+        }
+        case Ydb::Type::YSON: {
+            const TString yson = "<a=1u;>#";
+            check(TCell(yson.data(), yson.size()), Base64Encode(yson));
+            check(TCell("#", 1), "Iw==");
+            return;
+        }
+        case Ydb::Type::JSON: {
+            const TString raw = R"({ "n":1.00,"n":18446744073709551617 })";
+            check(TCell(raw.data(), raw.size()), raw);
+            check(TCell("null", 4), "null");
+            check(TCell(), NJson::TJsonValue(NJson::JSON_NULL));
+            return;
+        }
+        case Ydb::Type::UUID: {
+            const char uuid[16] = {};
+            check(TCell(uuid, sizeof(uuid)), "00000000-0000-0000-0000-000000000000");
+            return;
+        }
+        case Ydb::Type::JSON_DOCUMENT:
+            return CheckInteroperableJsonDocument();
+        case Ydb::Type::DYNUMBER: {
+            const auto dy = *NDyNumber::ParseDyNumberString("1E-130");
+            check(TCell(dy.data(), dy.size()), ".1e-129");
+            const TCell tenth("\x02\x81\x10", 3);
+            check(tenth, ".1");
+            const TCell noncanonical("\x02\x81\x10\x00", 4);
+            UNIT_ASSERT(NDyNumber::IsValidDyNumber(noncanonical.AsBuf()));
+            check(noncanonical, ".100", tenth);
+            const TCell missingDigits("\x02\x81", 2);
+            UNIT_ASSERT(NDyNumber::IsValidDyNumber(missingDigits.AsBuf()));
+            const TCell zero("\x01", 1);
+            check(missingDigits, ".", zero);
+            check(zero, "0");
+            const auto negative = *NDyNumber::ParseDyNumberString("-123.45");
+            check(TCell(negative.data(), negative.size()), "-.12345e3");
+            return;
+        }
+        case Ydb::Type::PRIMITIVE_TYPE_ID_UNSPECIFIED:
+        case Ydb::Type::TZ_DATE:
+        case Ydb::Type::TZ_DATETIME:
+        case Ydb::Type::TZ_TIMESTAMP:
+            // These are not row-table column types.
+            UNIT_ASSERT(!NScheme::NTypeIds::IsYqlType(type));
+            return;
+        case Ydb::Type_PrimitiveTypeId_Type_PrimitiveTypeId_INT_MIN_SENTINEL_DO_NOT_USE_:
+        case Ydb::Type_PrimitiveTypeId_Type_PrimitiveTypeId_INT_MAX_SENTINEL_DO_NOT_USE_:
+            return;
+        }
+        UNIT_FAIL("Add an INTEROPERABLE_JSON round-trip case for " << Ydb::Type::PrimitiveTypeId_Name(type));
+    }
+
+    Y_UNIT_TEST(InteroperableJsonRowTableTypesHaveRoundTripTests) {
+        for (const auto type : NScheme::NTypeIds::YqlIds) {
+            // Decimal has its own round-trip test because it carries precision and scale.
+            UNIT_ASSERT_C(type == NScheme::NTypeIds::Decimal || Ydb::Type::PrimitiveTypeId_IsValid(type), NScheme::TypeName(type));
+        }
+    }
+
+    Y_UNIT_TEST(InteroperableJsonString4kRoundTrip) {
+        CheckInteroperableBinaryString(NScheme::NTypeIds::String4k);
+    }
+
+    Y_UNIT_TEST(InteroperableJsonString2mRoundTrip) {
+        CheckInteroperableBinaryString(NScheme::NTypeIds::String2m);
+    }
+
+    Y_UNIT_TEST(InteroperableJsonDecimalRoundTrip) {
         const NScheme::TDecimalType decimal(35, 10);
         for (const auto* text : {"-9999999999999999999999999.123456789", "inf", "-inf", "nan", "0"}) {
             const auto value = NYql::NDecimal::FromString(text, 35, 10);
-            check(decimal, TCell::Make(value), text);
+            CheckInteroperableJsonCell(decimal, TCell::Make(value), text);
         }
         const NYql::NDecimal::TInt128 oversized = 10000;
         const auto oversizedCell = TCell::Make(oversized);
-        check(NScheme::TDecimalType(3, 1), oversizedCell, "1000");
-        const auto dy = *NDyNumber::ParseDyNumberString("1E-130");
-        check(DyNumber, TCell(dy.data(), dy.size()), ".1e-129");
-        const TCell tenth("\x02\x81\x10", 3);
-        check(DyNumber, tenth, ".1");
-        const TCell noncanonical("\x02\x81\x10\x00", 4);
-        UNIT_ASSERT(NDyNumber::IsValidDyNumber(noncanonical.AsBuf()));
-        check(DyNumber, noncanonical, ".100", tenth);
-        const TCell missingDigits("\x02\x81", 2);
-        UNIT_ASSERT(NDyNumber::IsValidDyNumber(missingDigits.AsBuf()));
-        const TCell zero("\x01", 1);
-        check(DyNumber, missingDigits, ".", zero);
-        check(DyNumber, zero, "0");
-        const auto negative = *NDyNumber::ParseDyNumberString("-123.45");
-        check(DyNumber, TCell(negative.data(), negative.size()), "-.12345e3");
-        const char uuid[16] = {};
-        check(Uuid, TCell(uuid, sizeof(uuid)), "00000000-0000-0000-0000-000000000000");
-        const TString noncharacter = "\uFDD0";
-        const TCell utf8(noncharacter.data(), noncharacter.size());
-        check(Utf8, utf8, noncharacter);
+        CheckInteroperableJsonCell(NScheme::TDecimalType(3, 1), oversizedCell, "1000");
+    }
+
+    Y_UNIT_TEST(InteroperableJsonPgRoundTrip) {
         for (const auto& [name, text] : {std::pair{"pgint8", "9223372036854775807"}, {"pgbool", "t"},
                 {"pgbytea", "\\x00ff"}, {"pgtext", "null"}, {"pgtext", ""}}) {
             const auto* type = NPg::TypeDescFromPgTypeName(name);
             UNIT_ASSERT(type);
             const auto binary = NPg::PgNativeBinaryFromNativeText(text, type);
             UNIT_ASSERT_C(!binary.Error, binary.Error.GetOrElse(""));
-            check(type, TCell(binary.Str.data(), binary.Str.size()), text);
+            CheckInteroperableJsonCell(type, TCell(binary.Str.data(), binary.Str.size()), text);
         }
-        check(NPg::TypeDescFromPgTypeName("pgtext"), TCell(), NJson::TJsonValue(NJson::JSON_NULL));
+        CheckInteroperableJsonCell(NPg::TypeDescFromPgTypeName("pgtext"), TCell(), NJson::TJsonValue(NJson::JSON_NULL));
         const auto* pgFloat = NPg::TypeDescFromPgTypeName("pgfloat8");
         const auto pgNan = NPg::PgNativeBinaryFromNativeText("NaN", pgFloat);
         UNIT_ASSERT(!pgNan.Error);
-        check(pgFloat, TCell("\x7f\xf8\0\0\0\0\0\x42", 8), "NaN", TCell(pgNan.Str.data(), pgNan.Str.size()));
-
-        const auto* descriptor = Ydb::Type::PrimitiveTypeId_descriptor();
-        for (int i = 0; i < descriptor->value_count(); ++i) {
-            const auto* item = descriptor->value(i);
-            const auto type = static_cast<Ydb::Type::PrimitiveTypeId>(item->number());
-            switch (type) {
-            case Ydb::Type::BOOL:
-            case Ydb::Type::INT8:
-            case Ydb::Type::UINT8:
-            case Ydb::Type::INT16:
-            case Ydb::Type::UINT16:
-            case Ydb::Type::INT32:
-            case Ydb::Type::UINT32:
-            case Ydb::Type::INT64:
-            case Ydb::Type::UINT64:
-            case Ydb::Type::FLOAT:
-            case Ydb::Type::DOUBLE:
-            case Ydb::Type::DATE:
-            case Ydb::Type::DATETIME:
-            case Ydb::Type::TIMESTAMP:
-            case Ydb::Type::INTERVAL:
-            case Ydb::Type::DATE32:
-            case Ydb::Type::DATETIME64:
-            case Ydb::Type::TIMESTAMP64:
-            case Ydb::Type::INTERVAL64:
-            case Ydb::Type::STRING:
-            case Ydb::Type::UTF8:
-            case Ydb::Type::YSON:
-            case Ydb::Type::JSON:
-            case Ydb::Type::UUID:
-            case Ydb::Type::JSON_DOCUMENT:
-            case Ydb::Type::DYNUMBER:
-                // Public primitive type IDs are also their storage type IDs.
-                UNIT_ASSERT_C(covered.contains(item->number()), item->name());
-                continue;
-            case Ydb::Type::PRIMITIVE_TYPE_ID_UNSPECIFIED:
-            case Ydb::Type::TZ_DATE:
-            case Ydb::Type::TZ_DATETIME:
-            case Ydb::Type::TZ_TIMESTAMP:
-                // These cannot be used as row-table column types.
-                continue;
-            case Ydb::Type_PrimitiveTypeId_Type_PrimitiveTypeId_INT_MIN_SENTINEL_DO_NOT_USE_:
-            case Ydb::Type_PrimitiveTypeId_Type_PrimitiveTypeId_INT_MAX_SENTINEL_DO_NOT_USE_:
-                break;
-            }
-            UNIT_FAIL("Add an INTEROPERABLE_JSON round-trip case for " << item->name());
-        }
-        for (const auto type : YqlIds) {
-            UNIT_ASSERT_C(covered.contains(type), NScheme::TypeName(type));
-        }
+        CheckInteroperableJsonCell(pgFloat, TCell("\x7f\xf8\0\0\0\0\0\x42", 8), "NaN", TCell(pgNan.Str.data(), pgNan.Str.size()));
     }
 
     Y_UNIT_TEST(InvalidInteroperableRecord) {

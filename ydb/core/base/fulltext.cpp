@@ -494,6 +494,11 @@ namespace {
     }
 
     bool HasUncertainHebrewPrefix(TStringBuf text) {
+        // A preceding mid-letter connector can put a Hebrew letter in the LETTER
+        // state instead of HEBREW, changing how quotes or punctuation after a ZWJ tokenize.
+        if (text.find_first_of("\"'") == TStringBuf::npos && text.find("\u200D") == TStringBuf::npos) {
+            return false;
+        }
         const auto* ptr = reinterpret_cast<const unsigned char*>(text.data());
         const auto* end = ptr + text.size();
         while (ptr < end) {
@@ -837,10 +842,8 @@ TVector<TString> BuildStringMatchTerms(TStringBuf text, TStringBuf mode, std::op
     };
 
     auto appendLiteral = [&](bool precedesWildcard) {
-        // Hebrew quote lookahead depends on the unknown preceding token state.
-        const bool quotedPrefix = analyzers.tokenizer() == Ydb::Table::FulltextIndexSettings::STANDARD
-            && literal.find_first_of("\"'") != TString::npos && HasUncertainHebrewPrefix(literal);
-        const bool trimStart = followsWildcard && (edge || wholeTokens || quotedPrefix);
+        const bool trimStart = followsWildcard && (edge || wholeTokens ||
+            (analyzers.tokenizer() == Ydb::Table::FulltextIndexSettings::STANDARD && HasUncertainHebrewPrefix(literal)));
         const bool trimEnd = precedesWildcard && wholeTokens;
         if (trimStart || trimEnd) {
             // Prefix grams and whole-token indexes require known token boundaries.

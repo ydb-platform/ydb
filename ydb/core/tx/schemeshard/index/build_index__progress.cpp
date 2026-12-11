@@ -466,6 +466,12 @@ static void InheritDetailedMetricsSettings(
     }
 }
 
+static bool RestartFulltextScan(const TIndexBuildInfo& buildInfo) {
+    // Replaying shadow rows is idempotent. The final counters cover the whole shard.
+    return !buildInfo.RebuildIndexName.empty()
+        && buildInfo.IndexType == NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance;
+}
+
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateRebuildImplPropose(
     TSchemeShard* ss, const TIndexBuildInfo& buildInfo)
 {
@@ -2145,7 +2151,7 @@ private:
         auto shardId = FillScanRequestCommon(ev->Record, shardIdx, buildInfo);
 
         const auto& shardStatus = buildInfo.Shards.at(shardIdx);
-        if (shardStatus.LastKeyAck) {
+        if (shardStatus.LastKeyAck && !RestartFulltextScan(buildInfo)) {
             TSerializedTableRange range = TSerializedTableRange(shardStatus.LastKeyAck, "", false, false);
             range.Serialize(*ev->Record.MutableKeyRange());
         } else {
@@ -4993,6 +4999,12 @@ struct TSchemeShard::TIndexBuilder::TTxReplyFulltextIndex: public TTxShardReply<
     TTxReplyFulltextIndex(TSelf* self, TEvDataShard::TEvBuildFulltextIndexResponse::TPtr& response)
         : TTxShardReply(self, TIndexBuildId(response->Get()->Record.GetId()), response)
     {
+    }
+
+    void UpdateLastKeyAck(TIndexBuildShardStatus& shardStatus, TIndexBuildInfo& buildInfo, const TString& lastKeyAck) override {
+        if (!RestartFulltextScan(buildInfo)) {
+            TTxShardReply::UpdateLastKeyAck(shardStatus, buildInfo, lastKeyAck);
+        }
     }
 
     void HandleProgress(NIceDb::TNiceDb&, TIndexBuildShardStatus& shardStatus, TIndexBuildInfo& buildInfo) override {

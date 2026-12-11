@@ -2,6 +2,7 @@
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/scheme/scheme_tablecell.h>
 #include <ydb/core/testlib/actors/block_events.h>
+#include <ydb/core/testlib/tablet_helpers/runtime.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 
@@ -991,6 +992,63 @@ Y_UNIT_TEST_SUITE(KqpRebuildIndex) {
 
     Y_UNIT_TEST_QUAD(FulltextRelevanceParametersEndToEnd, InlineIndex, Compact) {
         TestFulltextRebuildParameters(true, Compact, InlineIndex);
+    }
+
+    Y_UNIT_TEST(RelevanceRebuildAfterPostingScanRestart) {
+        TFulltextRebuildE2E test(true, false);
+        test.Create(true);
+        test.Rebuild();
+
+        const TString stats = "SELECT __ydb_doc_count, __ydb_sum_doc_length "
+            "FROM `/Root/TestTable/idx/indexImplStatsTable`;";
+        const TString scores = R"(SELECT Key, FulltextScore(Text, "violet")
+            FROM TestTable VIEW idx WHERE FulltextScore(Text, "violet") > 0 ORDER BY Key;)";
+        auto read = [&](const TString& query) {
+            return FormatResultSetYson(test.Execute(query).GetResultSet(0));
+        };
+        const auto expectedStats = read(stats);
+        const auto expectedScores = read(scores);
+
+        auto& runtime = *test.Kikimr.GetTestServer().GetRuntime();
+        std::optional<ui64> firstRound;
+        bool restarted = false;
+        auto requests = runtime.AddObserver<TEvDataShard::TEvBuildFulltextIndexRequest>([&](auto& ev) {
+            auto& record = ev->Get()->Record;
+            record.MutableScanSettings()->SetMaxBatchRows(1);
+            if (!firstRound) {
+                firstRound = record.GetSeqNoRound();
+            } else if (record.GetSeqNoRound() != *firstRound) {
+                restarted = true;
+            }
+        });
+        bool checkpoint = false;
+        auto progress = runtime.AddObserver<TEvDataShard::TEvBuildFulltextIndexResponse>([&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.GetStatus() == NKikimrIndexBuilder::IN_PROGRESS && record.HasLastKeyAck()) {
+                checkpoint = true;
+            }
+        });
+        TBlockEvents<TEvDataShard::TEvBuildFulltextIndexResponse> done(runtime, [&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            return firstRound && record.GetRequestSeqNoRound() == *firstRound
+                && record.GetStatus() == NKikimrIndexBuilder::DONE;
+        });
+
+        auto rebuild = test.Kikimr.RunInThreadPool([&] {
+            return test.Db.ExecuteQuery("ALTER TABLE TestTable REBUILD INDEX idx;", TTxControl::NoTx(),
+                NoRetryExecuteQuerySettings()).ExtractValueSync();
+        });
+        runtime.WaitFor("posting scan checkpoint and blocked completion", [&] {
+            return (checkpoint && !done.empty()) || rebuild.HasValue();
+        });
+        UNIT_ASSERT(checkpoint && !done.empty());
+        const auto shard = done.front()->Get()->Record.GetTabletId();
+        RebootTablet(runtime, shard, runtime.AllocateEdgeActor());
+        const auto result = runtime.WaitFuture(rebuild);
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT(restarted);
+        CompareYson(expectedStats, read(stats));
+        CompareYson(expectedScores, read(scores));
     }
 
     Y_UNIT_TEST_QUAD(FulltextParametersWithConcurrentWrites, Relevance, Compact) {

@@ -93,14 +93,16 @@ def group_vdisks(vdisks):
 
 
 def choose_sources_and_urgent_only_node(groups, target_node_id):
-    # Calculate membership after both source slots have been moved to the common target. Trying all pairs also covers
-    # identical initial placement: moving different source nodes makes each resulting group have an exclusive node.
+    # Calculate membership after both source slots have been moved to the common target. The node stopped to make the
+    # urgent group -2 must be absent from the regular group's new membership and must not host its old source VDisk,
+    # which remains the preferred donor for regular replication after the reassignment.
     candidates = []
     for regular_id, regular in groups.items():
         for urgent_id, urgent in groups.items():
             if regular_id == urgent_id:
                 continue
             for regular_source in sorted(regular, key=lambda item: item.allocated_size, reverse=True):
+                regular_donor_node = regular_source.slot_id.node_id
                 regular_nodes = {vdisk.slot_id.node_id for vdisk in regular}
                 regular_nodes.discard(regular_source.slot_id.node_id)
                 regular_nodes.add(target_node_id)
@@ -108,14 +110,36 @@ def choose_sources_and_urgent_only_node(groups, target_node_id):
                     urgent_nodes = {vdisk.slot_id.node_id for vdisk in urgent}
                     urgent_nodes.discard(urgent_source.slot_id.node_id)
                     urgent_nodes.add(target_node_id)
-                    urgent_only_nodes = sorted(urgent_nodes - regular_nodes - {1, target_node_id})
+                    urgent_only_nodes = sorted(
+                        urgent_nodes - regular_nodes - {1, target_node_id, regular_donor_node}
+                    )
                     if urgent_only_nodes:
                         candidates.append((regular_source, urgent_source, urgent_only_nodes[0]))
-    assert candidates, "The reassigned groups need a non-control node exclusive to the urgent group"
+    assert candidates, (
+        "The reassigned groups need a non-control node exclusive to the urgent group and independent of the regular "
+        "replication donor"
+    )
     return max(candidates, key=lambda item: (item[0].allocated_size, item[1].allocated_size))
 
 
-def find_shared_target_pdisk(cluster, groups):
+def test_identical_placement_does_not_use_regular_donor_as_failure_node():
+    def make_vdisk(group_id, node_id):
+        vdisk = distributed_storage.VDisk()
+        vdisk.id.group_id = group_id
+        vdisk.id.group_generation = 1
+        vdisk.slot_id.node_id = node_id
+        vdisk.allocated_size = node_id
+        return vdisk
+
+    groups = {
+        group_id: [make_vdisk(group_id, node_id) for node_id in range(2, 10)]
+        for group_id in (1, 2)
+    }
+    with pytest.raises(AssertionError, match="independent of the regular replication donor"):
+        choose_sources_and_urgent_only_node(groups, target_node_id=10)
+
+
+def find_spare_pdisks(cluster, groups):
     occupied_nodes = {
         vdisk.slot_id.node_id
         for vdisks in groups.values()
@@ -128,7 +152,17 @@ def find_shared_target_pdisk(cluster, groups):
         if pdisk.NodeId not in occupied_nodes and pdisk.NodeId != 1
     )
     assert candidates, "The test needs a spare PDisk outside both dynamic groups"
-    return candidates[0]
+    return candidates
+
+
+def make_group_placement_independent(stub, groups, placement_pdisk):
+    # Identically placed groups cannot provide an urgent-only failure node without stopping the regular donor. Move one
+    # VDisk to a spare before writing the large test dataset; the moved slot then supplies an independent failure node.
+    group = groups[sorted(groups)[-1]]
+    source = min(group, key=lambda vdisk: vdisk.slot_id.node_id)
+    source.slot_id.CopyFrom(reassign_vdisk(stub, source, placement_pdisk))
+    wait_for_all_ready(stub, {vdisk_location(source)})
+    return group_vdisks(wait_for_initial_vdisks(stub))
 
 
 def reassign_vdisk(stub, vdisk, target_pdisk):
@@ -384,14 +418,24 @@ def test_more_degraded_group_preempts_replication_on_shared_pdisk(cluster):
         dynconfig_client.close()
 
     table_path = "/Root/replication-token-priority"
-    value = write_test_data(cluster, table_path)
 
     endpoint = "{}:{}".format(api_node.host, api_node.grpc_port)
     with grpc.insecure_channel(endpoint) as channel:
         stub = distributed_storage_grpc.DistributedStorageServiceStub(channel)
         initial_vdisks = wait_for_initial_vdisks(stub)
         groups = group_vdisks(initial_vdisks)
-        target_pdisk = find_shared_target_pdisk(cluster, groups)
+        spare_pdisks = find_spare_pdisks(cluster, groups)
+        target_pdisk = spare_pdisks[0]
+        try:
+            choose_sources_and_urgent_only_node(groups, target_pdisk[0])
+        except AssertionError:
+            assert len(spare_pdisks) >= 2, "Identical placement requires separate placement and target PDisks"
+            groups = make_group_placement_independent(stub, groups, spare_pdisks[0])
+            target_pdisk = spare_pdisks[1]
+
+        # Normalize placement before writing the large dataset so that a preparatory reassignment remains cheap.
+        value = write_test_data(cluster, table_path)
+        groups = group_vdisks(wait_for_initial_vdisks(stub))
         regular_source, urgent_source, urgent_only_node_id = choose_sources_and_urgent_only_node(
             groups, target_pdisk[0]
         )

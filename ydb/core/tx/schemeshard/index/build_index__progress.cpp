@@ -1057,6 +1057,10 @@ static TString CheckRebuildSource(TSchemeShard* ss, const TIndexBuildInfo& build
         if (!indexPath.IsResolved() || indexPath.IsDeleted() || indexPath->PathId.LocalPathId != buildInfo.RebuildSourceLocalId) {
             return "REBUILD INDEX: the source index changed before the build acquired its lock";
         }
+        // An impl-table ALTER admitted before the lock may still have an unpublished index version.
+        if (indexPath.IsUnderOperation()) {
+            return "REBUILD INDEX: the source index is being modified";
+        }
         const auto& source = ss->Indexes.at(indexPath->PathId);
         if (source->AlterVersion != buildInfo.RebuildSourceVersion) {
             return "REBUILD INDEX: the source index changed before the build acquired its lock";

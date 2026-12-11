@@ -609,6 +609,57 @@ Y_UNIT_TEST_SUITE(RebuildIndexLifecycle) {
 
 #undef REBUILD_INDEX_TESTS
 
+    Y_UNIT_TEST(RejectRebuildWithPendingImplTableAlter) {
+        auto index = MakeIndex(EKind::Sync, false);
+        index.mutable_global_index()->mutable_settings()->mutable_partitioning_settings()->set_partition_size_mb(64);
+        TRebuildTest test(EKind::Sync, index);
+        auto sizeToSplit = [&] {
+            const auto description = DescribePrivatePath(test.Runtime, test.IndexPath + "/indexImplTable", true, true);
+            return description.GetPathDescription().GetTable().GetPartitionConfig().GetPartitioningPolicy().GetSizeToSplit();
+        };
+        UNIT_ASSERT_VALUES_EQUAL(sizeToSplit(), 64ull << 20);
+        TSchemeBlocker lock(test.Runtime, IsOperation(NKikimrSchemeOp::ESchemeOpCreateLock));
+        const ui64 build = ++test.TxId;
+        const auto sender = test.Runtime.AllocateEdgeActor();
+        auto* create = CreateBuildIndexRequest(build, "/MyRoot", test.Table, MakeIndex(EKind::Sync, true));
+        create->Record.MutableSettings()->set_is_rebuild(true);
+        test.Runtime.SendToPipe(test.SchemeShard, sender, create);
+        test.Runtime.WaitFor("rebuild requests base-table lock", [&] { return !lock.empty(); });
+
+        const ui64 alter = ++test.TxId;
+        TBlockEvents<TEvDataShard::TEvProposeTransaction> alterShard(test.Runtime, [&](const auto& ev) {
+            return ev->Get()->Record.GetTxId() == alter;
+        });
+        auto* request = AlterTableRequest(alter, test.IndexPath, R"(
+            Name: "indexImplTable"
+            PartitionConfig { PartitioningPolicy { SizeToSplit: 33554432 } }
+        )");
+        AsyncSend(test.Runtime, test.SchemeShard, request);
+        TestModificationResult(test.Runtime, alter, NKikimrScheme::StatusAccepted);
+        test.Runtime.WaitFor("accepted ALTER reaches its shard", [&] { return !alterShard.empty(); });
+        TSchemeBlocker initiation(test.Runtime, IsOperation(NKikimrSchemeOp::ESchemeOpCreateIndexBuild));
+        TSchemeBlocker unlock(test.Runtime, IsOperation(NKikimrSchemeOp::ESchemeOpDropLock));
+        lock.Stop().Unblock();
+        const auto response = test.Runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvCreateResponse>(sender);
+        UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+        test.Runtime.WaitFor("rebuild checks the source under lock", [&] { return !initiation.empty() || !unlock.empty(); });
+        UNIT_ASSERT_C(initiation.empty(), "Rebuild started creating a replacement during an impl-table ALTER");
+        initiation.Stop().Unblock();
+        unlock.Stop().Unblock();
+        test.Wait(build, Ydb::Table::IndexBuildState::STATE_REJECTED);
+        const auto rejected = TestGetBuildIndex(test.Runtime, test.SchemeShard, "/MyRoot", build);
+        UNIT_ASSERT_STRING_CONTAINS(rejected.DebugString(), "the source index is being modified");
+
+        alterShard.Stop().Unblock();
+        test.Env.TestWaitNotification(test.Runtime, alter);
+        test.CheckFinished(build, false);
+        UNIT_ASSERT_VALUES_EQUAL(sizeToSplit(), 32ull << 20);
+        const ui64 retry = test.Start();
+        test.Wait(retry, Ydb::Table::IndexBuildState::STATE_DONE);
+        test.CheckFinished(retry, true);
+        UNIT_ASSERT_VALUES_EQUAL(sizeToSplit(), 32ull << 20);
+    }
+
     Y_UNIT_TEST(SchemaChangesDuringGlobalIndexRebuild) {
         TRebuildTest test(EKind::Sync);
         const auto source = DescribePrivatePath(test.Runtime, test.Table, true, true);

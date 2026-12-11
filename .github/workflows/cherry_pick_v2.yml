@@ -159,8 +159,8 @@ jobs:
               use_proxy = False
               if direct.failed or (direct.bps is not None and direct.bps < MIN_DIRECT_BPS):
                   proxy = probe(["-c", f"{rewrite}=https://github.com/"])
-                  # A completed but unmeasured proxy is treated as faster than a measured-slow direct route.
-                  use_proxy = not proxy.failed and (direct.failed or proxy.bps is None or proxy.bps > direct.bps)
+                  # A completed but unmeasured proxy is usable only if the direct route failed.
+                  use_proxy = not proxy.failed and (direct.failed or (proxy.bps is not None and proxy.bps > direct.bps))
               report("proxy", proxy)
               print(f"use_proxy={str(use_proxy).lower()}")
               with open(os.environ["GITHUB_ENV"], "a") as env:

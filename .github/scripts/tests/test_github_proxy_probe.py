@@ -123,7 +123,7 @@ class ProbeTest(unittest.TestCase):
             ("unmeasured direct", [quick], False),
             ("slow with faster proxy", [slow, fast], True),
             ("slow with equally slow proxy", [slow, slow], False),
-            ("slow with unmeasured proxy", [slow, quick], True),
+            ("slow with unmeasured proxy", [slow, quick], False),
             ("stalled with working proxy", [stalled, slow], True),
             ("failed with working proxy", [failed, quick], True),
             ("both failed", [failed, failed], False),

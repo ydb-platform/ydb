@@ -51,7 +51,6 @@ ydb/core/kqp/ut/rbo/statistics/join_order KqpJoinOrderAnalyzedStatistics.TPCDS+C
 ydb/core/kqp/ut/rbo/statistics/join_order KqpJoinOrderAnalyzedStatistics.TPCDS-ColumnStore
 ydb/core/kqp/ut/scheme KqpScheme.CreateDropTableViaApiMultipleTime
 ydb/core/kqp/ut/service KqpService.PatternCache
-ydb/core/mind/hive/ut THiveTest.TestCutHistoryRetainedAcrossHiveReconnect
 ydb/core/mind/hive/ut THiveTest.TestShrinkStoragePoolWithReboots
 ydb/core/mind/hive/ut THiveTestWithTenants.TestDrainViaMaintenanceApi
 ydb/core/mind/hive/ut THiveTestWithTenants.TestSetDown

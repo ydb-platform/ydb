@@ -25,12 +25,7 @@
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
-<<<<<<< HEAD
-=======
-#include <ydb/library/actors/core/log.h>
 #include <ydb/library/table_creator/acl.h>
-#include <ydb/library/yql/dq/actors/compute/dq_compute_actor.h>
->>>>>>> c0e78ee9136 (YDBBUGS-1420 fixed secure script executions (#62644))
 
 #include <util/stream/file.h>
 #include <util/string/join.h>

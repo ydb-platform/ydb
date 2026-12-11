@@ -1,12 +1,7 @@
 #include "common.h"
 
-<<<<<<< HEAD
-=======
-#include <ydb/core/base/counters.h>
 #include <ydb/core/base/feature_flags_service.h>
-#include <ydb/core/base/localdb.h>
 #include <ydb/core/fq/libs/checkpoint_storage/events/events.h>
->>>>>>> c0e78ee9136 (YDBBUGS-1420 fixed secure script executions (#62644))
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/ut/federated_query/common/common.h>
@@ -2280,30 +2275,9 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
                 }
             }
         };
-<<<<<<< HEAD
-        const auto switchAccess = [&](bool allowed) {
-            auto& runtime = GetRuntime();
-            runtime.GetAppData().FeatureFlags.SetEnableSecureScriptExecutions(!allowed);
 
-            appConfig.MutableFeatureFlags()->SetEnableSecureScriptExecutions(!allowed);
-
-            UpdateConfig(appConfig);
-
-            Sleep(TDuration::Seconds(1));
-
-            ExecQuery(fmt::format(R"(
-                ALTER STREAMING QUERY `{query_name}` SET (
-                    RUN = FALSE
-                ))",
-                "query_name"_a = queryName
-            ));
-        };
-
-        testNoAccess();
-=======
         checkAdminAccess();
         checkInheritedAccess(/* allowed */ false);
->>>>>>> c0e78ee9136 (YDBBUGS-1420 fixed secure script executions (#62644))
 
         switchAccess(/* allowed */ true);
         checkInheritedAccess(/* allowed */ true);

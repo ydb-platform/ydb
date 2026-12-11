@@ -6,11 +6,7 @@
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/counters.h>
 #include <ydb/core/base/feature_flags.h>
-<<<<<<< HEAD
-=======
 #include <ydb/core/base/feature_flags_service.h>
-#include <ydb/core/base/interconnect_channels.h>
->>>>>>> c0e78ee9136 (YDBBUGS-1420 fixed secure script executions (#62644))
 #include <ydb/core/base/location.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/statestorage.h>
@@ -197,11 +193,7 @@ class TKqpProxyService : public TActorBootstrapped<TKqpProxyService> {
         ListScriptExecutionOperations,
         CancelScriptExecutionOperation,
         GetScriptExecutionPhysicalGraph,
-<<<<<<< HEAD
-=======
-        FetchScriptResults,
         EnsureScriptExecutionTables,
->>>>>>> c0e78ee9136 (YDBBUGS-1420 fixed secure script executions (#62644))
     };
 
 public:
@@ -242,12 +234,9 @@ public:
         ctx.Register(CreateVectorIndexLevelsCacheMaintainer(
             VectorIndexLevelsCache, GetKqpResourceManager(), TableServiceConfig.GetResourceManager()));
         FeatureFlags = AppData()->FeatureFlags;
-<<<<<<< HEAD
-        WorkloadManagerConfig = AppData()->WorkloadManagerConfig;
-=======
         SecureScriptExecutions = FeatureFlags.GetEnableSecureScriptExecutions();
         Send(MakeFeatureFlagsServiceID(), new TEvFeatureFlags::TEvSubscribe("KQP script execution tables"));
->>>>>>> c0e78ee9136 (YDBBUGS-1420 fixed secure script executions (#62644))
+        WorkloadManagerConfig = AppData()->WorkloadManagerConfig;
         WarmupApplicable = IsCompileCacheWarmupEnabled(TableServiceConfig, AppData()->TenantName,
             AppData()->DomainsInfo->Domain ? AppData()->DomainsInfo->Domain->Name : TString());
         WarmupGateOpen = !WarmupApplicable;
@@ -1882,10 +1871,8 @@ private:
             return false;
         }
 
-<<<<<<< HEAD
         // TODO: add database to scheduler
 
-=======
         return EnsureScriptExecutionsTablesReady(ev, requestType);
     }
 
@@ -1897,7 +1884,6 @@ private:
 
     template<typename TEvent>
     bool EnsureScriptExecutionsTablesReady(TEvent& ev, EDelayedRequestType requestType) {
->>>>>>> c0e78ee9136 (YDBBUGS-1420 fixed secure script executions (#62644))
         switch (ScriptExecutionsCreationStatus) {
             case EScriptExecutionsCreationStatus::NotStarted:
                 StartScriptExecutionsTablesCreation();

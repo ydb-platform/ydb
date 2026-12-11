@@ -98,93 +98,11 @@ void TService::Handle(TEvRefreshSubscriberData::TPtr& ev) {
 void TService::Handle(TEvResetManagerRegistration::TPtr& ev) {
     const auto manager = ev->Get()->GetManager();
     const auto& typeId = manager->GetTypeId();
-<<<<<<< HEAD
-    if (const auto it = RegistrationData->Registered.find(typeId); it != RegistrationData->Registered.end()) {
-        RegistrationData->Registered.erase(it);
-    } else if (const auto it = RegistrationData->InRegistration.find(typeId); it != RegistrationData->InRegistration.end()) {
-        PrepareManagers({manager}, ev->ReleaseBase(), ev->Sender);
-=======
     if (RegistrationData->Registered.erase(typeId)) {
         RegistrationData->InRegistration.emplace(typeId, manager);
         RegisterWithSameMailbox(new TBehaviourRegistrator(manager, RegistrationData, Config.GetRequestConfig()));
     } else if (RegistrationData->InRegistration.contains(typeId)) {
-        PrepareManagers({ manager }, ev->ReleaseBase(), ev->Sender);
-    }
-}
-
-void TService::Handle(TEvTxUserProxy::TEvProposeTransaction::TPtr& ev) {
-    const auto operation = ev->Get()->Record.GetTransaction().GetModifyScheme().GetOperationType();
-    const THolder<ISchemeTransactionFactory> factory(ISchemeTransactionFactory::TFactory::Construct(operation));
-    if (factory) {
-        Register(factory->CreateActor(std::move(ev)));
-    } else {
-        auto response = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>(TEvTxUserProxy::TResultStatus::NotImplemented);
-        response->Record.SetSchemeShardStatus(NKikimrScheme::StatusInvalidParameter);
-        response->Record.SetSchemeShardReason("Unsupported metadata scheme transaction");
-        Send(ev->Sender, std::move(response), 0, ev->Cookie);
-    }
-}
-
-void TService::Handle(TEvTrackOperationCompletion::TPtr& ev) {
-    const auto id = TTrackOperationId{
-        .DatabaseId = ev->Get()->GetDatabaseId(),
-        .TypeId = ev->Get()->GetTypeId(),
-        .ObjectId = ev->Get()->GetObjectId(),
-        .PathId = ev->Get()->GetPathId(),
-        .ObjectGeneration = ev->Get()->GetObjectGeneration(),
-    };
-    auto [it, inserted] = InflightTrackOperations.try_emplace(id);
-    if (!inserted) {
-        if (ev->Get()->GetRequestGeneration() > it->second->Get()->GetRequestGeneration()) {
-            it->second = std::move(ev);
-        }
-        return;
-    }
-
-    it->second = std::move(ev);
-    StartTracking(*it->second->Get());
-}
-
-void TService::StartTracking(const TEvTrackOperationCompletion& request) {
-    // We should start initialization for this object before operation tracing begins
-    IClassBehaviour::TPtr cBehaviour(IClassBehaviour::TFactory::Construct(request.GetTypeId()));
-    Y_VALIDATE(cBehaviour, "Unsupported object type: \"" << request.GetTypeId() << "\"");
-
-    NModifications::IOperationsManager::TExternalModificationContext externalData;
-    externalData.SetDatabase(request.GetDatabase());
-    externalData.SetDatabaseId(request.GetDatabaseId());
-    externalData.SetActorSystem(TActivationContext::ActorSystem());
-
-    NModifications::IOperationsManager::TOperationTrackContext context(std::move(externalData));
-    context.SetPathId(request.GetPathId());
-    context.SetRequestGeneration(request.GetRequestGeneration());
-    context.SetObjectGeneration(request.GetObjectGeneration());
-    context.SetOperationOwner(request.GetOperationOwner());
-    context.SetProperties(request.GetProperties());
-    context.SetSchemeTxId(request.GetSchemeTxId());
-
-    auto controller = std::make_shared<TObjectTrackCommand::TController>(request.GetTypeId(), request.GetObjectId(), context);
-    auto command = std::make_shared<TObjectTrackCommand>(request.GetObjectId(), cBehaviour, std::move(controller), std::move(context));
-
-    Send(SelfId(), new NProvider::TEvObjectsOperation(std::move(command)));
-}
-
-void TService::Handle(TEvTrackOperationFinished::TPtr& ev) {
-    const auto id = TTrackOperationId{
-        .DatabaseId = ev->Get()->GetDatabaseId(),
-        .TypeId = ev->Get()->GetTypeId(),
-        .ObjectId = ev->Get()->GetObjectId(),
-        .PathId = ev->Get()->GetPathId(),
-        .ObjectGeneration = ev->Get()->GetObjectGeneration(),
-    };
-    const auto it = InflightTrackOperations.find(id);
-    Y_VALIDATE(it != InflightTrackOperations.end(), "Unexpected track operation finish");
-    const auto& request = *it->second->Get();
-    if (request.GetRequestGeneration() > ev->Get()->GetRequestGeneration()) {
-        StartTracking(request);
-    } else {
-        InflightTrackOperations.erase(it);
->>>>>>> c0e78ee9136 (YDBBUGS-1420 fixed secure script executions (#62644))
+        PrepareManagers({manager}, ev->ReleaseBase(), ev->Sender);
     }
 }
 

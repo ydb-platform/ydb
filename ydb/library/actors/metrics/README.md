@@ -77,7 +77,16 @@ Retention covers process restarts while the tmpfs and file survive.
 
 Each slot publishes a committed length and timestamp index after writing the
 payload. Recovery scans published slots and treats even a partially filled
-chunk as sealed. It discards the writer cache, pins and queues. A producer
+chunk as sealed. It discards the writer cache, pins and queues. Dynamic groups (including the Monium sampler) publish their field names, labels,
+types and update mode once per distinct storage key before accepting writes.
+The node keeps these versioned descriptors in a sibling `<pool-file>.schemas-v1`
+directory on the same tmpfs. The directory uses space in addition to the payload
+budget. Recovery attaches a decoder to retained generations with matching
+common labels even when the new sampler produces different pages. Evicting the
+last generation releases its descriptor. An interrupted registration leaves no
+visible data and its orphan descriptor is collected on reopen.
+
+For older segments without descriptors and for other frontends, a producer
 registering the same canonical key, common labels and compatible frontend
 schema makes its retained generations readable in the catalog under separate
 closed line IDs. Selection by key returns the current generation. Historical

@@ -4,11 +4,13 @@
 #include <ydb/library/actors/core/subsystems/inmemory_metrics.h>
 #include <ydb/library/actors/metrics/inmemory_backend.h>
 #include <ydb/library/actors/metrics/lines/group_line_frontend.h>
+#include <ydb/library/actors/metrics/lines/dynamic_group_line.h>
 #include <ydb/library/actors/metrics/lines/on_change_line_frontend.h>
 #include <ydb/library/actors/testlib/test_runtime.h>
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/generic/set.h>
+#include <util/folder/tempdir.h>
 #include <util/string/builder.h>
 #include <limits>
 
@@ -52,6 +54,40 @@ const NJson::TJsonValue& Line(const NJson::TJsonValue& json, TStringBuf name) {
 } // namespace
 
 Y_UNIT_TEST_SUITE(TInMemoryMetricsViewerTest) {
+    Y_UNIT_TEST(RetainedCounterLabelsAndPointsSurviveChangedPageSchema) {
+        TTempDir dir;
+        const TInMemoryMetricsConfig config{.FreeChunkReservePercent = 0, .Pools = {
+            {.Name = "dynamic_counters", .Prefixes = {"monium."}, .MemoryBytes = 8192,
+                .ChunkSizeBytes = 512, .SharedMemoryPath = (dir.Path() / "counts").GetPath()},
+        }};
+        NJson::TJsonValue expected;
+        {
+            TInMemoryMetricsBackend backend(config);
+            auto first = TDynamicGroupLine::Create(&backend, "monium.page.old", {
+                {"monium.utils", {{"sensor", "elapsed"}, {"execpool", "IC"}}, EGroupValueType::Unsigned},
+                {"monium.utils", {{"sensor", "queue"}}, EGroupValueType::Signed},
+            });
+            Pump(&backend);
+            UNIT_ASSERT(first.Append(std::array<TLineNumericValue, 2>{ui64(19), i64(-3)}));
+            expected = Line(Json(backend.CaptureSnapshot(), backend), "monium.page.old");
+        }
+        TInMemoryMetricsBackend backend(config);
+        auto verify = [&] {
+            auto json = Json(backend.CaptureSnapshot(), backend);
+            const auto& recovered = Line(json, "monium.page.old");
+            UNIT_ASSERT(recovered["closed"].GetBoolean());
+            UNIT_ASSERT(recovered["fields"] == expected["fields"]);
+            UNIT_ASSERT(recovered["points"] == expected["points"]);
+        };
+        verify(); // Before the sampler has registered anything.
+        auto next = TDynamicGroupLine::Create(&backend, "monium.page.new", {
+            {"monium.utils", {{"sensor", "elapsed"}, {"execpool", "User"}}, EGroupValueType::Unsigned},
+        });
+        Pump(&backend);
+        UNIT_ASSERT(next.Append(std::array<TLineNumericValue, 1>{ui64(23)}));
+        verify();
+    }
+
     Y_UNIT_TEST(OverviewAndPoolCatalogsUseActualPoolGeometry) {
         TInMemoryMetricsBackend backend({.MemoryBytes = 64 * 1024, .ChunkSizeBytes = 4096,
             .Pools = {{.Name = "custom", .Prefixes = {"test."}, .MemoryBytes = 32 * 1024, .ChunkSizeBytes = 1024}}});

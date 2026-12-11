@@ -23,14 +23,30 @@ namespace NActors {
         void Invalidate() noexcept {
             std::atomic_ref(Publication).exchange(0, std::memory_order_acq_rel);
         }
-        void Commit(ui32 bytes, i64 first, i64 last) noexcept {
+        // An on-change line stays valid between records. The manager checkpoints
+        // both timestamp copies so a racing writer can publish either index.
+        static void Extend(i64& timestamp, i64 until) noexcept {
+            std::atomic_ref bound(timestamp);
+            i64 old = bound.load(std::memory_order_relaxed);
+            while (old < until && !bound.compare_exchange_weak(old, until, std::memory_order_relaxed)) {
+            }
+        }
+        void ObserveUntil(i64 until) noexcept {
+            Extend(LastTs[0], until);
+            Extend(LastTs[1], until);
+        }
+        void Commit(ui32 bytes, i64 first, i64 last, bool onChange) noexcept {
             std::atomic_ref publication(Publication);
             const ui64 old = publication.load(std::memory_order_relaxed);
             if (!old) {
                 FirstTs = first;
             }
             const size_t index = (old ^ 1) & 1;
-            LastTs[index] = last;
+            if (onChange) {
+                Extend(LastTs[index], last);
+            } else {
+                LastTs[index] = last;
+            }
             publication.store((ui64(bytes) << 1) | index, std::memory_order_release);
         }
     };

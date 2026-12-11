@@ -673,12 +673,21 @@ void TBasicServicesInitializer::InitializeServices(NActors::TActorSystemSetup* s
         .MaxLines = 4096,
         .AllowedMetricPrefixes = {"ddisk.", "actor_system.", "inmemory_metrics.", TString(NInMemoryMetricsMonitoring::DynamicCountersPrefix)},
     };
+    constexpr ui64 systemPoolBytes = 1ull << 20;
+    constexpr ui64 counterPoolBytes = 32ull << 20;
     bool hasSystemStorageSetting = false;
     for (const auto& source : systemConfig.GetInMemoryMetricPool()) {
         auto& pool = metricConfig.Pools.emplace_back();
         pool.Name = source.GetName();
         pool.Prefixes.assign(source.GetPrefix().begin(), source.GetPrefix().end());
-        pool.MemoryBytes = pool.Name == "system" && !source.HasMemoryBytes() ? 1ull << 20 : source.GetMemoryBytes();
+        pool.MemoryBytes = source.GetMemoryBytes();
+        if (!source.HasMemoryBytes()) {
+            if (pool.Name == "system") {
+                pool.MemoryBytes = systemPoolBytes;
+            } else if (pool.Name == "dynamic_counters") {
+                pool.MemoryBytes = counterPoolBytes;
+            }
+        }
         pool.ChunkSizeBytes = source.GetChunkSizeBytes();
         pool.MaxLines = source.GetMaxLines();
         hasSystemStorageSetting |= pool.Name == "system" && source.HasSharedMemoryPath();
@@ -700,8 +709,8 @@ void TBasicServicesInitializer::InitializeServices(NActors::TActorSystemSetup* s
             it->Prefixes.emplace_back(prefix);
         }
     };
-    ensurePool("dynamic_counters", 32ull << 20, {NInMemoryMetricsMonitoring::DynamicCountersPrefix});
-    ensurePool("system", 1ull << 20, {"actor_system.", "inmemory_metrics."});
+    ensurePool("dynamic_counters", counterPoolBytes, {NInMemoryMetricsMonitoring::DynamicCountersPrefix});
+    ensurePool("system", systemPoolBytes, {"actor_system.", "inmemory_metrics."});
     // A node-local path also works for dynamic nodes receiving centralized actor settings.
     const auto systemPath = GetEnv("YDB_SYSTEM_METRICS_SHMEM_PATH");
     for (auto& pool : metricConfig.Pools) {

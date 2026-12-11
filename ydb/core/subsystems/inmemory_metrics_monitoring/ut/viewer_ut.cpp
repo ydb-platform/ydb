@@ -260,6 +260,33 @@ Y_UNIT_TEST_SUITE(TInMemoryMetricsViewerTest) {
             UNIT_ASSERT_VALUES_EQUAL(values, (TVector<i64>{-42, 13}));
         });
 
+        // A temporary replacement followed by the original schema must keep both generations.
+        const auto tick = [&] {
+            runtime.Send(sampler, edge, new TEvents::TEvWakeup());
+            capture();
+            runtime.Send(sampler, edge, new TEvents::TEvWakeup(1));
+            return capture();
+        };
+        UNIT_ASSERT(group->RemoveNamedCounter("sensor", "depth"));
+        group->GetNamedCounter("sensor", "temporary")->Set(55);
+        tick();
+        UNIT_ASSERT(group->RemoveNamedCounter("sensor", "temporary"));
+        group->GetNamedCounter("sensor", "depth")->Set(21);
+        tick().Read([](const TSnapshotView& view) {
+            TVector<i64> oldDepth, currentDepth;
+            view.ForEachLine([&](const TLineSnapshot& line) {
+                if (line.Meta.Frontend->Fields[0].Labels.back().Value == "depth") {
+                    auto& values = line.Closed ? oldDepth : currentDepth;
+                    line.Meta.Frontend->ReadNumericRange(line, TInstant::Zero(), TInstant::Max(), &values,
+                        [](void* out, TInstant, std::span<const TLineNumericValue> point) {
+                            static_cast<TVector<i64>*>(out)->push_back(std::get<i64>(point[0]));
+                        });
+                }
+            });
+            UNIT_ASSERT_VALUES_EQUAL(oldDepth, (TVector<i64>{-42, 13}));
+            UNIT_ASSERT_VALUES_EQUAL(currentDepth, (TVector<i64>{21}));
+        });
+
         group->GetNamedCounter("name", "queue.bytes")->Set(3);
         group->GetSubgroup("sensor", "latency")->GetNamedCounter("percentile", "99")->Set(7);
         counters->GetSubgroup("counters", "compute")->GetCounter("depth")->Set(5);

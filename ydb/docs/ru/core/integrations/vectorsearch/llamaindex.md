@@ -94,7 +94,17 @@ filters = MetadataFilters(filters=[MetadataFilter(key="source", value="guide")])
 results = index.as_retriever(filters=filters, similarity_top_k=5).retrieve("vector search")
 ```
 
-Фильтры работают по ключам метаданных верхнего уровня. Можно сравнивать значения, проверять вхождение в список или массив, искать подстроки и проверять, отсутствует ли значение, равно ли оно null или пустому массиву. Условия объединяются операторами `AND`, `OR` и унарным `NOT`. Для ограничения поиска по идентификаторам документов или фрагментов используйте `doc_ids` и `node_ids`.
+Фильтры работают по ключам метаданных верхнего уровня. Можно сравнивать значения, проверять вхождение в список или массив, искать подстроки и проверять, отсутствует ли значение, равно ли оно null или пустому массиву. Условия объединяются операторами `AND`, `OR` и унарным `NOT`.
+
+Чтобы ограничить поиск идентификаторами документов, передайте `doc_ids` в `index.as_retriever()`. Для поиска по идентификаторам фрагментов создайте `VectorIndexRetriever` напрямую и передайте их в `node_ids`. В этом примере используется идентификатор первого фрагмента, найденного предыдущим запросом.
+
+```python
+from llama_index.core.indices.vector_store.retrievers import VectorIndexRetriever
+
+fragment_id = results[0].node.node_id
+retriever = VectorIndexRetriever(index=index, node_ids=[fragment_id], similarity_top_k=5)
+results = retriever.retrieve("vector search")
+```
 
 | Параметр `YDBVectorStore` | По умолчанию | Описание |
 | --- | --- | --- |

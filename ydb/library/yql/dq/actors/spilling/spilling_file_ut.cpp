@@ -997,6 +997,11 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
         UNIT_ASSERT_VALUES_EQUAL(DirMode(runtime.GetSpillingNodeDir()), 0700u);
 #endif
 
+        TVector<TString> names;
+        parent.ListNames(names);
+        UNIT_ASSERT_VALUES_EQUAL(names.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(names[0], "nested");
+
         auto tester = runtime.AllocateEdgeActor();
         auto spillingActor = runtime.StartSpillingActor(tester);
         runtime.WaitBootstrap();
@@ -1023,7 +1028,48 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
         UNIT_ASSERT(runtime.GetSpillingNodeDir().IsDirectory());
         UNIT_ASSERT_VALUES_EQUAL(DirMode(root), 0750u);
     }
+
+    Y_UNIT_TEST(KeepUmaskModeInReplaceableParent) {
+        TTestActorRuntime runtime;
+        runtime.Initialize();
+
+        const TFsPath parent = TFsPath::Cwd() / (runtime.GetSpillingPrefix() + "_replaceable");
+        parent.ForceDelete();
+        parent.MkDir();
+        UNIT_ASSERT_VALUES_EQUAL(Chmod(parent.c_str(), 0777), 0);
+
+        const TFsPath probe = parent / "probe";
+        UNIT_ASSERT_VALUES_EQUAL(Mkdir(probe.c_str(), 01777), 0);
+
+        const TFsPath root = parent / "nested";
+        runtime.StartSpillingServiceWithoutRoot(root, false);
+        runtime.WaitBootstrap();
+        UNIT_ASSERT(runtime.GetSpillingNodeDir().IsDirectory());
+        UNIT_ASSERT_VALUES_EQUAL(DirMode(root), DirMode(probe));
+
+        parent.ForceDelete();
+    }
 #endif
+
+    Y_UNIT_TEST(CreateMissingRootWithTrailingDot) {
+        TTestActorRuntime runtime;
+        runtime.Initialize();
+
+        const TFsPath parent = TFsPath::Cwd() / (runtime.GetSpillingPrefix() + "_dot");
+        parent.ForceDelete();
+        const TFsPath root = parent / "nested";
+
+        runtime.StartSpillingServiceWithoutRoot(TFsPath(root.GetPath() + "/."), false);
+        runtime.WaitBootstrap();
+        UNIT_ASSERT(root.IsDirectory());
+        UNIT_ASSERT((root / runtime.GetSpillingNodeDir().GetName()).IsDirectory());
+
+#ifdef _unix_
+        UNIT_ASSERT_VALUES_EQUAL(DirMode(root), 01777u);
+#endif
+
+        parent.ForceDelete();
+    }
 
     Y_UNIT_TEST(RequireExistingRoot) {
         TTestActorRuntime runtime;

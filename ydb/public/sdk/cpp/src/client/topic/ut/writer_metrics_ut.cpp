@@ -287,6 +287,20 @@ TWriteSessionSettings WriteSettings(const std::string& producerId, const std::st
         .Codec(ECodec::RAW).DirectWriteToPartition(false).BatchFlushInterval(TDuration::Zero());
 }
 
+// Makes the session report, from its session-closed handler, whether writer `name` is free at that moment. A sync
+// executor runs the handler inside the close, where an application would create the next writer.
+NThreading::TFuture<bool> ProbeNameAtClose(TWriteSessionSettings& settings, std::shared_ptr<TWriterRegistry> registry,
+    std::string name)
+{
+    auto isFree = NThreading::NewPromise<bool>();
+    settings.EventHandlers_.HandlersExecutor(CreateSyncExecutor()).SessionClosedHandler(
+        [registry = std::move(registry), name = std::move(name), isFree](const TSessionClosedEvent&) mutable {
+            TWriterNameLease probe;
+            isFree.TrySetValue(probe.TryAcquire(registry.get(), name));
+        });
+    return isFree.GetFuture();
+}
+
 class TUncommittedTransaction final : public TTransactionBase {
 public:
     TUncommittedTransaction() {
@@ -773,20 +787,14 @@ Y_UNIT_TEST_SUITE(WriterMetrics) {
         auto registry = std::make_shared<TWriterRegistry>();
         TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
         TTopicClient client(driver);
-        auto freeInHandler = NThreading::NewPromise<bool>();
         auto settings = WriteSettings("reuse-first", "reused");
-        // A sync executor runs the handler inside the close, where an application would create the next writer.
-        settings.EventHandlers_.HandlersExecutor(CreateSyncExecutor()).SessionClosedHandler(
-            [registry, freeInHandler](const TSessionClosedEvent&) mutable {
-                TWriterNameLease probe;
-                freeInHandler.TrySetValue(probe.TryAcquire(registry.get(), "reused"));
-            });
+        const auto freeAtClose = ProbeNameAtClose(settings, registry, "reused");
         auto first = client.CreateWriteSession(settings);
         first->Write(WaitForToken(*first), TWriteMessage("one"));
         Flush(*first);
         UNIT_ASSERT(first->Close(Timeout));
-        UNIT_ASSERT(freeInHandler.GetFuture().Wait(Timeout));
-        UNIT_ASSERT(freeInHandler.GetFuture().GetValue());
+        UNIT_ASSERT(freeAtClose.Wait(Timeout));
+        UNIT_ASSERT(freeAtClose.GetValue());
 
         // `first` is closed and still alive.
         auto second = client.CreateWriteSession(WriteSettings("reuse-second", "reused"));
@@ -799,6 +807,20 @@ Y_UNIT_TEST_SUITE(WriterMetrics) {
         UNIT_ASSERT_VALUES_EQUAL(Value(*registry, SendingMessages, labels), 2);
         UNIT_ASSERT_VALUES_EQUAL(Value(*registry, SendingBytes, labels), 6);
         UNIT_ASSERT_VALUES_EQUAL(Value(*registry, WrittenMessages, labels), 2);
+    }
+
+    Y_UNIT_TEST(FatalStreamErrorFreesTheName) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TWriterRegistry>();
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        auto settings = WriteSettings("retry-write", "fatal").RetryPolicy(IRetryPolicy::GetNoRetryPolicy());
+        const auto freeAtClose = ProbeNameAtClose(settings, registry, "fatal");
+        auto writer = client.CreateWriteSession(settings);
+
+        writer->Write(WaitForToken(*writer), TWriteMessage("body")); // the server drops the stream without an ACK
+        UNIT_ASSERT(freeAtClose.Wait(Timeout));
+        UNIT_ASSERT(freeAtClose.GetValue());
     }
 
     Y_UNIT_TEST(ProducerNameIsTakenUntilClose) {

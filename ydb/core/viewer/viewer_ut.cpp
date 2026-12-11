@@ -497,6 +497,31 @@ Y_UNIT_TEST_SUITE(Viewer) {
         return new TFakeTicketParserActor({"group_name"});
     }
 
+    Y_UNIT_TEST(LongQueriesWithScriptExecutionApiDisabled) {
+        TPortManager ports;
+        auto settings = TServerSettings(ports.GetPort())
+            .SetNodeCount(1)
+            .SetUseRealThreads(false)
+            .SetDomainName("Root")
+            .SetUseSectorMap(true)
+            .InitKikimrRunConfig();
+        TServer server(settings);
+        auto& runtime = *server.GetRuntime();
+        runtime.GetAppData().FeatureFlags.SetDisableScriptExecutionApi(true);
+        const auto sender = runtime.AllocateEdgeActor();
+        const auto endpoint = std::make_shared<NHttp::THttpEndpointInfo>();
+
+        for (const TStringBuf action : {"execute-long-query&query=SELECT+42", "fetch-long-query&execution_id=existing"}) {
+            NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest(
+                TStringBuilder() << "GET /viewer/query?direct=1&action=" << action << " HTTP/1.1\r\nAccept: application/json\r\n\r\n", endpoint, {});
+            runtime.Send(new IEventHandle(MakeViewerID(/* nodeId */ 0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request)));
+            const auto response = runtime.GrabEdgeEventRethrow<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(sender, TDuration::Seconds(5));
+            UNIT_ASSERT(response);
+            UNIT_ASSERT_VALUES_EQUAL(response->Get()->Response->Status, "400");
+            UNIT_ASSERT_STRING_CONTAINS(response->Get()->Response->Body, "Script execution API is disabled");
+        }
+    }
+
     struct TPostQueryArguments {
         TString Query;
         TString Action;

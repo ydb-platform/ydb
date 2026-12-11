@@ -152,15 +152,13 @@ async function refresh(){
     clearTimeout(timer);controller?.abort();controller=new AbortController();const current=++version;
     $('status').textContent='Loading metrics...';$('status').className='';
     try{
-        const catalog=await client.request({seconds:$('period').value,signal:controller.signal});if(current!==version)return;
-        data=catalog;
-        if(poolPage)drawPool();else drawRegistry();
-        const historyCatalog=poolPage?{...catalog,lines:catalog.history_lines}:catalog;
-        const response=await client.queryMany(queries,{seconds:$('period').value,signal:controller.signal,catalog:historyCatalog});
+        const response=await client.queryMany(queries,{seconds:$('period').value,signal:controller.signal});
         if(current!==version)return;
+        data=response.catalog;
         series=response.series;
+        if(poolPage)drawPool();else drawRegistry();
         draw();
-        $('status').textContent='Updated '+new Date(catalog.timestamp_ms).toLocaleTimeString();
+        $('status').textContent='Updated '+new Date(data.timestamp_ms).toLocaleTimeString();
     }catch(error){if(error.name==='AbortError')return;$('status').className='imo-error';$('status').textContent=error.message+(data?' · Showing last successful data (stale)':'');}
     finally{if(current===version&&$('live').checked&&!fixed)timer=setTimeout(refresh,2000);}
 }

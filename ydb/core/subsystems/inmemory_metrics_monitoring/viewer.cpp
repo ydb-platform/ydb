@@ -66,9 +66,10 @@ void CapturePoint(void* opaque, TInstant timestamp, std::span<const TLineNumeric
 } // namespace
 
 TString SerializeSnapshot(const TInMemorySnapshot& snapshot, const TInMemoryMetricsStats& stats,
-                          const TInMemoryMetricsConfig& config, TInstant now, TDuration period,
+                          const TInMemoryMetricsConfig& config, TStringBuf instanceId, TInstant now, TDuration period,
                           bool includeHistory, std::span<const TMetricPoolUsage> poolUsage, TStringBuf selectedPool) {
     NJson::TJsonValue root(NJson::JSON_MAP);
+    root["instance_id"] = instanceId;
     root["timestamp_ms"] = now.MilliSeconds();
     const auto begin = now >= TInstant::Zero() + period ? now - period : TInstant::Zero();
     root["begin_ms"] = begin.MilliSeconds();
@@ -473,8 +474,8 @@ import {createInMemoryMetricsClient,parseQuery,formatQuery,metricMatcher} from '
  }
  async function refresh(){
   clearTimeout(timer);if(controller)controller.abort();controller=new AbortController();const current=++version,signal=controller.signal;$('status').textContent='Loading metrics...';$('status').className='imm-muted';
-  try{const data=await client.request({seconds:$('period').value,signal});if(current!==version)return;lines=data.lines;showMetadata(data);
-   const response=await client.queryMany(appliedQueries,{seconds:$('period').value,signal,catalog:data});if(current!==version)return;limited=response.limited;const result=response.series;
+  try{const response=await client.queryMany(appliedQueries,{seconds:$('period').value,signal});if(current!==version)return;
+   lines=response.catalog.lines;showMetadata(response.catalog);limited=response.limited;const result=response.series;
    series=result;for(const key of lineSettings.keys())if(!result.some(s=>s.key===key))lineSettings.delete(key);hidden=new Set([...hidden].filter(k=>result.some(s=>s.key===k)));lastToggle=null;draw();$('status').textContent='Updated '+new Date().toLocaleTimeString();
   }catch(e){if(e.name==='AbortError')return;$('status').textContent=e.message+' \u00b7 Showing last successful data (stale)';$('status').className='imm-error';}
   finally{if(current===version&&$('auto').checked&&!fixed)timer=setTimeout(refresh,2000);}

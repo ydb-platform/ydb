@@ -104,6 +104,47 @@ static TString GetTabletInfoLink(ui64 hiveId, TFullTabletId tabletId) {
     return str;
 }
 
+// Keep Hive configuration separate from the shared monlib table initializers.
+static TString GetHiveTableScript() {
+    return R"___(<script>
+$(function() {
+    $.tablesorter.addParser({
+        id: 'hive-tablet-id',
+        is: function() { return false; },
+        format: function(value) {
+            var parts = value.trim().split('.');
+            // Fixed width decimal strings preserve uint64 IDs and numeric follower order.
+            return parts[0].padStart(20, '0') + '.' + (parts[1] || '0').padStart(10, '0');
+        },
+        type: 'text'
+    });
+    var params = new URLSearchParams(location.search);
+    $('.hive-table-sortable').each(function(index) {
+        var textSorters = {};
+        $(this).find('thead tr:first-child th').each(function(column) {
+            if ($(this).hasClass('sorter-hive-tablet-id')) {
+                textSorters[column] = function(a, b) { return a < b ? -1 : a > b ? 1 : 0; };
+            }
+        });
+        $(this).tablesorter({
+            theme: 'bootstrap',
+            widgets: ['uitheme', 'zebra', 'filter', 'stickyHeaders', 'saveSort'],
+            headerTemplate: '{content} {icon}',
+            widthFixed: true,
+            textSorter: textSorters,
+            widgetOptions: {
+                filter_columnFilters: true,
+                filter_useParsedData: false,
+                zebra: ['even', 'odd'],
+                // Hive routes share a pathname; filters and top-N must not change the key.
+                storage_tableId: 'hive-' + params.get('TabletID') + '-' + (params.get('page') || 'Landing') + '-' + index
+            }
+        });
+    });
+});
+</script>)___";
+}
+
 // Keep links relative to the monitoring node, including a /node/<id> proxy prefix.
 // PathInfo is the tablet suffix (/app or /app/secure), not the full request URL.
 static TString GetTabletMonRoot(const NMon::TEvRemoteHttpInfo* event) {
@@ -126,7 +167,7 @@ static TString GetHivePagesLine(ui64 hiveId, const NMon::TEvRemoteHttpInfo* even
     if (extraLinks) {
         str << " | " << extraLinks;
     }
-    str << "</p>";
+    str << "</p>" << GetHiveTableScript();
     return str;
 }
 
@@ -242,11 +283,11 @@ public:
              }
              DIV_CLASS("tab-content") {
                  DIV_CLASS_ID("tab-pane fade in active", "known-tablets") {
-                     TABLE_SORTABLE_CLASS("table") {
+                     TABLE_CLASS("table hive-table-sortable") {
                          TABLEHEAD() {
                               TABLER() {
                                   TABLEH() {out << "Tablet";}
-                                  TABLEH() {out << "ID";}
+                                  TABLEH_CLASS("sorter-hive-tablet-id") {out << "ID";}
                                   TABLEH() {out << "KnownGeneration";}
                                   TABLEH() {out << "LeaderNode";}
                                   TABLEH() {out << "State";}
@@ -254,12 +295,11 @@ public:
                               }
                           }
                           TABLEBODY() {
-                             ui64 index = 0;
                              for (const auto &tabletPair : TabletInfo) {
                                  const ui64 tabletId = tabletPair.first;
                                  const auto &x = tabletPair.second;
                                  TABLER() {
-                                      out << "<td data-text='" << index << "'>" << "<a href=\"" << GetTabletMonRoot(Event.Get()) << "tablets?TabletID="
+                                      out << "<td><a href=\"" << GetTabletMonRoot(Event.Get()) << "tablets?TabletID="
                                                   << tabletId << "\">"
                                                   << TTabletTypes::TypeToStr((TTabletTypes::EType)x.TabletType)
                                                   << "</a></td>";
@@ -274,13 +314,12 @@ public:
                                                   << " title=\"State Storage\"/>"
                                                   << "</a>";}
                                  }
-                                 ++index;
                              }
                          }
                      }
                  }
                  DIV_CLASS_ID("tab-pane fade", "per-node-stats") {
-                     TABLE_SORTABLE_CLASS("table") {
+                     TABLE_CLASS("table hive-table-sortable") {
                           TABLEHEAD() {
                               TABLER() {
                                   TABLEH() {out << "NodeId";}
@@ -291,18 +330,16 @@ public:
                               for (const auto &nodePair : NodeInfo) {
                                   const ui32 nodeId = nodePair.first;
                                   const auto &x = nodePair.second;
-                                  if (nodeId != 0 || x.Local) {
-                                      TABLER() {
-                                          if (nodeId == 0) {
-                                             TABLED_CLASS("danger") {out << "w/o leader node"; }
-                                          } else {
-                                             TABLED() {out << nodeId; }
-                                          }
-                                          if (x.Local) {
-                                             TABLED() {out << x.TabletsOn;}
-                                          } else {
-                                             TABLED_CLASS("danger") {out << "down";}
-                                          }
+                                  TABLER() {
+                                      if (nodeId == 0) {
+                                         TABLED_CLASS("danger") {out << "w/o leader node"; }
+                                      } else {
+                                         TABLED() {out << nodeId; }
+                                      }
+                                      if (nodeId == 0 || x.Local) {
+                                         TABLED() {out << x.TabletsOn;}
+                                      } else {
+                                         TABLED_CLASS("danger") {out << "down";}
                                       }
                                   }
                               }
@@ -357,43 +394,45 @@ public:
     }
 
     void RenderHTMLPage(IOutputStream &out) {
-        TVector<std::pair<double, TTabletInfo*>> tabletIdIndex;
-        std::function<double(const TTabletInfo&)> tabletIndexFunction;
-        if (Sort == "weight") {
-            tabletIndexFunction = [](const TTabletInfo& tablet) -> double { return -tablet.Weight; };
-        } else {
-            tabletIndexFunction = [](const TTabletInfo& tablet) -> double { return tablet.GetFullTabletId().first * 100 + tablet.GetFullTabletId().second; };
-        }
+        TVector<TTabletInfo*> tablets;
+        auto addTablet = [&](TTabletInfo& tablet) {
+            tablet.UpdateWeight();
+            tablets.push_back(&tablet);
+        };
         if (WaitingOnly) {
-            tabletIdIndex.reserve(Self->BootQueue.WaitQueue.size());
+            tablets.reserve(Self->BootQueue.WaitQueue.size());
             for (const TBootQueue::TBootQueueRecord& rec : Self->BootQueue.WaitQueue.Container()) {
-                TTabletInfo* tablet = Self->FindTablet(rec.TabletId, rec.FollowerId);
-                if (tablet != nullptr) {
-                    tabletIdIndex.push_back({tabletIndexFunction(*tablet), tablet});
+                if (TTabletInfo* tablet = Self->FindTablet(rec.TabletId, rec.FollowerId)) {
+                    addTablet(*tablet);
                 }
             }
         } else {
-            tabletIdIndex.reserve(Self->Tablets.size());
+            tablets.reserve(Self->Tablets.size());
             for (auto& [tabletId, tablet] : Self->Tablets) {
-                tabletIdIndex.push_back({tabletIndexFunction(tablet), &tablet});
+                addTablet(tablet);
                 for (auto& follower : tablet.Followers) {
-                    tabletIdIndex.emplace_back(tabletIndexFunction(follower), &follower);
+                    addTablet(follower);
                 }
             }
         }
-        std::sort(tabletIdIndex.begin(), tabletIdIndex.end(), [](const auto& tab1, const auto& tab2) -> bool { return tab1.first < tab2.first; });
+        std::sort(tablets.begin(), tablets.end(), [&](const TTabletInfo* a, const TTabletInfo* b) {
+            if (Sort == "weight" && a->Weight != b->Weight) {
+                return a->Weight > b->Weight;
+            }
+            return a->GetFullTabletId() < b->GetFullTabletId();
+        });
 
         out << "<script>$('.container').css('width', 'auto');</script>";
         out << GetHivePagesLine(Self->TabletID(), Event.Get());
-        out << "<table class='table table-sortable'>";
+        out << "<table class='table hive-table-sortable'>";
         out << "<thead>";
-        out << "<tr><th>Tablet</th><th>ID</th><th>Generation</th><th>Node</th><th>State</th><th>VolatileState</th><th>LastAlive</th><th>Restarts</th><th>BootState</th><th>Weight</th><th>Resources</th>"
+        out << "<tr><th>Tablet</th><th class='sorter-hive-tablet-id'>ID</th><th>Generation</th><th>Node</th><th>State</th><th>VolatileState</th><th>LastAlive</th><th>Restarts</th><th>BootState</th><th>Weight</th><th>Resources</th>"
             << "<th>AllowedMetrics</th><th class='sorter-false'></th></tr>";
         out << "</thead>";
         out << "<tbody>";
         ui64 count = 0;
-        for (const auto& tabletIdx : tabletIdIndex) {
-            TTabletInfo& x = *tabletIdx.second;
+        for (TTabletInfo* tablet : tablets) {
+            TTabletInfo& x = *tablet;
             if (BadOnly) {
                 if (x.IsAlive() && !x.RestartsOften()) {
                     continue;
@@ -407,13 +446,12 @@ public:
                 break;
             }
             TFullTabletId tabletId = x.GetFullTabletId();
-            x.UpdateWeight();
             out << "<tr>";
             out << "<td data-text='" << TTabletTypes::TypeToStr(x.GetLeader().Type) << "'><a href=\"" << GetTabletMonRoot(Event.Get()) << "tablets?TabletID="
                 << tabletId.first << "\">"
                 << TTabletTypes::TypeToStr(x.GetLeader().Type)
                 << "</a></td>";
-            out << "<td data-text='" << count << "'><a href='" << GetTabletInfoUrl(Self->TabletID(), tabletId.first) << "'>" << tabletId.first << '.' << tabletId.second << "</a></td>";
+            out << "<td><a href='" << GetTabletInfoUrl(Self->TabletID(), tabletId.first) << "'>" << tabletId.first << '.' << tabletId.second << "</a></td>";
             out << "<td style='text-align:right'>" << x.GetLeader().KnownGeneration << "</td>";
             out << "<td";
             if (x.NodeId == 0) {
@@ -476,7 +514,7 @@ public:
     void RenderHTMLPage(IOutputStream &out) {
         out << "<script>$('.container').css('width', 'auto');</script>";
         out << GetHivePagesLine(Self->TabletID(), Event.Get());
-        out << "<table class='table table-sortable'>";
+        out << "<table class='table hive-table-sortable'>";
         out << "<thead>";
         out << "<tr><th>NodeId</th><th>Local</th><th>Domains</th><th>TabletsScheduled</th><th>TabletsRunning</th>"
                "<th>Values</th><th>Total</th><th>Total</th><th>Maximum</th><th>VolatileState</th><th>Location</th><th>LastAlive</th><th>Restarts</th>"
@@ -599,7 +637,7 @@ public:
     void RenderHTMLPage(IOutputStream &out) {
         out << "<script>$('.container').css('width', 'auto');</script>";
         out << GetHivePagesLine(Self->TabletID(), Event.Get());
-        out << "<table class='table table-sortable'>";
+        out << "<table class='table hive-table-sortable'>";
         out << "<thead>";
         out << "<tr>";
         out << "<th>TenantId</th>";
@@ -705,21 +743,13 @@ public:
     }
 
     void RenderHTMLPage(IOutputStream& out, const TActorContext&) {
-        TVector<ui64> tabletIdIndex;
-        tabletIdIndex.reserve(Self->Tablets.size());
-        for (const auto &tabletPair : Self->Tablets) {
-            TTabletId tabletId = tabletPair.first;
-            tabletIdIndex.push_back(tabletId);
-        }
-        Sort(tabletIdIndex);
-
         out << "<head></head><body>";
         out << GetHivePagesLine(Self->TabletID(), Event.Get());
 
-        out << "<table class='table table-sortable'>";
+        out << "<table class='table hive-table-sortable'>";
         out << "<thead>";
         out << "<tr>";
-        out << "<th>TabletID</th>";
+        out << "<th class='sorter-hive-tablet-id'>TabletID</th>";
         out << "<th>Counter</th>";
         out << "<th>CPU</th>";
         out << "<th>Memory</th>";
@@ -737,10 +767,9 @@ public:
         for (const auto& pr : Self->Tablets) {
             TTabletId id = pr.first;
             const TTabletInfo& tablet = pr.second;
-            ui64 index = EqualRange(tabletIdIndex.begin(), tabletIdIndex.end(), id).first - tabletIdIndex.begin();
 
             out << "<tr>";
-            out << "<td data-text='" << index << "'><a href='" << GetTabletMonRoot(Event.Get()) << "tablets?TabletID=" << id << "'>" << id << "</a>" << GetTabletInfoIcon(Self->TabletID(), id) << "</td>";
+            out << "<td data-text='" << id << "'><a href='" << GetTabletMonRoot(Event.Get()) << "tablets?TabletID=" << id << "'>" << id << "</a>" << GetTabletInfoIcon(Self->TabletID(), id) << "</td>";
             out << GetResourceValuesHtml(tablet.GetResourceValues());
             out << "<td>" << tablet.GetUsageImpact() << "</td>";
             out << "<td>" << (tablet.IsPinnedToNode() ? "pinned" : (tablet.IsHighImpact() ? "high-impact" : "")) << "</td>";
@@ -5232,8 +5261,20 @@ public:
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         TStringStream out;
         const auto params(GetParams(Event.Get()));
-        TTabletId filterTabletId = FromStringWithDefault<TTabletId>(params.Get("tablet_id"), (ui64)-1);
-        ui64 filterGroupId = FromStringWithDefault<ui64>(params.Get("group_id"), (ui64)-1);
+        TTabletId filterTabletId = 0;
+        ui32 filterGroupId = 0;
+        auto parseFilter = [&](const TString& name, auto& value) {
+            if (!params.contains(name)) {
+                return true;
+            }
+            const TString& text = params.Get(name);
+            return !text.empty() && AllOf(text, [](char c) { return c >= '0' && c <= '9'; })
+                && TryFromString(text, value);
+        };
+        if (!parseFilter("tablet_id", filterTabletId) || !parseFilter("group_id", filterGroupId)) {
+            ctx.Send(Source, MakeRawHttpEvent("400 Bad Request", R"({"error":"Invalid tablet_id or group_id: expected an unsigned integer"})"));
+            return true;
+        }
 
         out << "<head>";
         out << "<script>$('.container').toggleClass('container container-fluid').css('padding-left', '5%') .css('padding-right', '5%');</script>";
@@ -5254,11 +5295,15 @@ public:
         while (!tabletChannelGenRowset.EndOfSet()) {
             TTabletId id = tabletChannelGenRowset.GetValue<Schema::TabletChannelGen::Tablet>();
             auto group = tabletChannelGenRowset.GetValue<Schema::TabletChannelGen::Group>();
-            bool filterOk = (filterTabletId == id) || (filterGroupId == group) || (filterTabletId == (ui64)-1 && filterGroupId == (ui64)-1);
+            bool filterOk = (!params.contains("tablet_id") || filterTabletId == id)
+                && (!params.contains("group_id") || filterGroupId == group);
             if (filterOk) {
                 TLeaderTabletInfo* tablet = Self->FindTablet(id);
                 ui32 channel = tabletChannelGenRowset.GetValue<Schema::TabletChannelGen::Channel>();
-                bool isLatest = (tablet && tablet->TabletStorageInfo->Version == tabletChannelGenRowset.GetValueOrDefault<Schema::TabletChannelGen::Version>(0));
+                const auto* channelInfo = tablet && tablet->TabletStorageInfo
+                    ? tablet->TabletStorageInfo->ChannelInfo(channel) : nullptr;
+                bool isLatest = channelInfo && !channelInfo->History.empty()
+                    && channelInfo->History.back().FromGeneration == tabletChannelGenRowset.GetValue<Schema::TabletChannelGen::Generation>();
                 if (isLatest) {
                     out << "<tr style='font-weight:bold'>";
                 } else {
@@ -5389,7 +5434,7 @@ public:
         } else {
             out << "<p><a href=\"?TabletID=" << Self->HiveId << "&page=Storage&kinds=true\">Turn on kinds grouping</a></p>";
         }
-        out << "<table class='table table-sortable'>";
+        out << "<table class='table hive-table-sortable'>";
         out << "<thead>";
         if (Kinds) {
             out << "<tr><th>Storage Pool</th><th>Group ID</th><th>Binding Kind</th><th>AUs</th><th>Acq. IOPS</th><th>Max. IOPS</th><th>Acq. Size</th><th>Max. Size</th>"
@@ -5732,6 +5777,8 @@ public:
                 if (view.IsTablet) {
                     jsonEvent["Kind"] = "Tablet";
                     jsonEvent["TabletId"] = view.TabletId.first;
+                    // Preserve the numeric field for existing clients; JS clients use the exact decimal string.
+                    jsonEvent["TabletIdString"] = ToString(view.TabletId.first);
                     jsonEvent["FollowerId"] = view.TabletId.second;
                     if (const TTabletInfo* tablet = Self->FindTablet(view.TabletId)) {
                         jsonEvent["TabletType"] = TTabletTypes::TypeToStr(tablet->GetTabletType());
@@ -5961,6 +6008,7 @@ public:
                         }
                         NJson::TJsonValue& jsonTablet = ids.AppendValue(NJson::TJsonValue());
                         jsonTablet["TabletId"] = tablet->GetFullTabletId().first;
+                        jsonTablet["TabletIdString"] = ToString(tablet->GetFullTabletId().first);
                         jsonTablet["FollowerId"] = tablet->GetFullTabletId().second;
                     }
                 }

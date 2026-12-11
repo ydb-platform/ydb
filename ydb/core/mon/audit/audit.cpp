@@ -76,7 +76,12 @@ TString ExtractAuditBody(const NHttp::THttpRequest& request) {
         if (!body.Contains('\0') && NJson::ReadJsonTree(body, &config, &json) && json.GetValuePointer("password", &password)) {
             *password = "<obfuscated>";
             NJsonWriter::TBuf writer(NJsonWriter::HEM_UNSAFE, &maskedBody);
-            writer.WriteJsonValue(&json, false, PREC_AUTO_KEEP_FLOAT);
+            try {
+                writer.WriteJsonValue(&json, false, PREC_AUTO_KEEP_FLOAT);
+            } catch (const NJsonWriter::TError&) {
+                // An empty result omits the body from both audit phases.
+                return {};
+            }
             body = maskedBody.Str();
         }
     }

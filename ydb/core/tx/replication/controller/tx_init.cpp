@@ -187,10 +187,13 @@ class TController::TTxInit: public TTxBase {
             TReplication::ITarget::IConfig::TPtr config;
             switch (kind) {
             case TReplication::ETargetKind::Table:
-                config = std::make_shared<TTargetTable::TTableConfig>(srcPath, dstPath);
+                config = std::make_shared<TTargetTable::TTableConfig>(srcPath, dstPath,
+                    rowset.GetValueOrDefault<Schema::Targets::ReplicaLocalFulltext>(false));
                 break;
             case TReplication::ETargetKind::IndexTable:
-                config = std::make_shared<TTargetIndexTable::TIndexTableConfig>(srcPath, dstPath, srcIsImpl);
+                config = std::make_shared<TTargetIndexTable::TIndexTableConfig>(srcPath, dstPath, srcIsImpl,
+                    rowset.GetValueOrDefault<Schema::Targets::RowIdIndex>(false),
+                    rowset.GetValueOrDefault<Schema::Targets::FulltextOrJsonIndex>(false));
                 break;
             case TReplication::ETargetKind::Transfer:
                 config = std::make_shared<TTargetTransfer::TTransferConfig>(srcPath, dstPath, replication->GetConfig());
@@ -401,7 +404,10 @@ class TController::TTxInit: public TTxBase {
             }
 
             if (workers.GetValueOrDefault<Schema::SchemaBarrierWorkers::IndexMetadata>(false)) {
-                it->second.IndexMetadataWorkers.insert(id);
+                it->second.IndexMetadataWorkers[id] =
+                    workers.GetValueOrDefault<Schema::SchemaBarrierWorkers::FulltextIndexMetadata>(false)
+                        ? EIndexMetadataLevel::IndexesWithFulltextSettings
+                        : EIndexMetadataLevel::Indexes;
             }
 
             if (workers.GetValue<Schema::SchemaBarrierWorkers::Applied>()) {

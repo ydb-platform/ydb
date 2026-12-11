@@ -133,6 +133,8 @@ private:
     const ui64 TabletId;
     const bool IsImmediate;
 
+    YDB_READONLY_DEF(bool, ReplicaLocalIndexWrite);
+    YDB_READONLY_DEF(TPathId, ReplicaLocalIndexTarget);
     YDB_READONLY_DEF(std::vector<TValidatedWriteTxOperation>, Operations);
 
     YDB_READONLY_DEF(ui64, LockTxId);

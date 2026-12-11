@@ -3,6 +3,8 @@
 
 #include <ydb/core/base/path.h>
 
+#include <util/generic/algorithm.h>
+
 #include <algorithm>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
@@ -64,6 +66,20 @@ bool TController::IsJoinedIndexBuild(const TBuild& build, const TRowVersion& ver
     return !IsCancelledIndexBuild(build)
         && build.GetPhase() != TBuild::FILLING
         && version >= TRowVersion::FromProto(build.GetJoinVersion());
+}
+
+TVector<std::pair<ui64, ui64>> TController::GetIndexBuildGroup(const std::pair<ui64, ui64>& key) const {
+    const auto& build = IndexBuilds.at(key);
+    if (!build.HasIndexGroupId()) {
+        return {key};
+    }
+    TVector<std::pair<ui64, ui64>> result;
+    for (const auto& [peerKey, peer] : IndexBuilds) {
+        if (peerKey.first == key.first && peer.GetIndexGroupId() == build.GetIndexGroupId()) {
+            result.push_back(peerKey);
+        }
+    }
+    return result;
 }
 
 void TController::SaveIndexBuild(NIceDb::TNiceDb& db, const std::pair<ui64, ui64>& key, const TBuild& build) {
@@ -261,6 +277,21 @@ class TController::TTxIndexBuild: public TTxBase {
     }
 
     void Progress(NIceDb::TNiceDb& db) {
+        THashSet<std::pair<ui64, ui64>> cancelledRowIdBases;
+        for (const auto& [key, build] : Self->IndexBuilds) {
+            const auto replication = Self->Find(key.first);
+            const auto* target = replication ? replication->FindTarget(key.second) : nullptr;
+            if (!target || !target->GetConfig()->IsRowIdIndex()
+                || replication->GetDesiredState() != TReplication::EState::Done
+                || build.GetPhase() == TBuild::MAKING_READY || build.GetPhase() == TBuild::READY)
+            {
+                continue;
+            }
+            if (const auto* base = replication->FindBaseTableTarget(*target)) {
+                cancelledRowIdBases.emplace(key.first, base->GetId());
+            }
+        }
+
         for (auto& [key, build] : Self->IndexBuilds) {
             auto replication = Self->Find(key.first);
             auto* target = replication ? replication->FindTarget(key.second) : nullptr;
@@ -270,9 +301,18 @@ class TController::TTxIndexBuild: public TTxBase {
                 continue;
             }
 
-            const bool unfinished = build.GetPhase() == TBuild::FILLING || build.GetPhase() == TBuild::JOINING;
             const bool finishing = replication->GetDesiredState() == TReplication::EState::Done;
-            if (unfinished && finishing && !Self->HasActiveSchemaBarrier(key.first)) {
+            const auto* base = replication->FindBaseTableTarget(*target);
+            const bool lostDependency = target->GetConfig()->IsFulltextOrJsonIndex() && base && build.GetPhase() != TBuild::READY
+                && cancelledRowIdBases.contains(std::make_pair(key.first, base->GetId()));
+            if (finishing && !IsCancelledIndexBuild(build) && !Self->HasActiveSchemaBarrier(key.first)
+                && (lostDependency || AnyOf(Self->GetIndexBuildGroup(key), [this](const auto& peerKey) {
+                    const auto phase = Self->IndexBuilds.at(peerKey).GetPhase();
+                    // Cancel the entire index if any backing table is unfinished.
+                    // Include CANCELLING so the decision survives iteration and recovery.
+                    return phase == TBuild::FILLING || phase == TBuild::JOINING || phase == TBuild::CANCELLING;
+                })))
+            {
                 // Stop every writer before dropping its table. Persist this
                 // phase and its paused destination before starting cancellation.
                 build.SetPhase(TBuild::CANCELLING);
@@ -281,6 +321,18 @@ class TController::TTxIndexBuild: public TTxBase {
                     NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState())
                 );
                 Self->SaveIndexBuild(db, key, build);
+            }
+
+            if (build.GetPhase() == TBuild::CANCELLING && base && !base->GetDstPathId()
+                && base->GetDstState() == TReplication::EDstState::Creating
+                && base->GetStreamState() == TReplication::EStreamState::Creating)
+            {
+                // A creating base must persist a ready source stream before
+                // it can register its destination creator. Fence future creation.
+                auto* creatingBase = replication->FindTarget(base->GetId());
+                creatingBase->SetDstState(TReplication::EDstState::Paused);
+                db.Table<Schema::Targets>().Key(key.first, base->GetId()).Update(
+                    NIceDb::TUpdate<Schema::Targets::DstState>(creatingBase->GetDstState()));
             }
 
             if (IsCancelledIndexBuild(build)) {
@@ -331,7 +383,16 @@ class TController::TTxIndexBuild: public TTxBase {
                 continue;
             }
 
-            if (build.GetPhase() == TBuild::FILLING && heartbeat > maxVersion && Self->AllocatedTxIds->Count() > 0) {
+            if (build.GetPhase() == TBuild::FILLING && heartbeat > maxVersion
+                && !replication->GetConfig().GetConsistencySettings().HasGlobal())
+            {
+                build.SetPhase(TBuild::MAKING_READY);
+                Self->SaveIndexBuild(db, key, build);
+            }
+
+            if (build.GetPhase() == TBuild::FILLING && heartbeat > maxVersion && Self->AllocatedTxIds->Count() > 0
+                && replication->GetConfig().GetConsistencySettings().HasGlobal())
+            {
                 const auto interval = GetCommitInterval(*replication);
                 // Every already issued interval ends before or at C. Taking
                 // the next boundary after the last global interval also
@@ -454,6 +515,47 @@ void TController::StartIndexReady(const std::pair<ui64, ui64>& key, const TActor
     }
 
     const auto& build = IndexBuilds.at(key);
+    if (target->GetConfig()->IsFulltextOrJsonIndex() && build.GetPhase() != TBuild::CANCELLING) {
+        for (const auto* peer : replication->GetTargets()) {
+            if (!peer->GetConfig()->IsRowIdIndex() || replication->FindBaseTableTarget(*peer) != base) {
+                continue;
+            }
+            const auto dependency = IndexBuilds.find({key.first, peer->GetId()});
+            if (dependency != IndexBuilds.end() && dependency->second.GetPhase() != TBuild::READY) {
+                return;
+            }
+        }
+    }
+    if (target->GetConfig()->IsRowIdIndex() && build.GetPhase() == TBuild::CANCELLING) {
+        for (const auto* peer : replication->GetTargets()) {
+            if (!peer->GetConfig()->IsFulltextOrJsonIndex() || replication->FindBaseTableTarget(*peer) != base
+                || peer->GetDstState() == TReplication::EDstState::Removing)
+            {
+                continue;
+            }
+            const auto dependent = IndexBuilds.find({key.first, peer->GetId()});
+            if (dependent != IndexBuilds.end() && dependent->second.GetPhase() != TBuild::READY
+                && dependent->second.GetPhase() != TBuild::CANCELLED)
+            {
+                return;
+            }
+        }
+    }
+    if (build.HasIndexGroupId()) {
+        const auto leader = std::make_pair(key.first, build.GetIndexGroupId());
+        if (leader != key) {
+            return StartIndexReady(leader, ctx);
+        }
+        for (const auto& peerKey : GetIndexBuildGroup(key)) {
+            const auto& peer = IndexBuilds.at(peerKey);
+            const auto* peerTarget = replication->FindTarget(peerKey.second);
+            if (!peerTarget || peer.GetPhase() != build.GetPhase()
+                || (build.GetPhase() == TBuild::CANCELLING && !peerTarget->GetWorkers().empty()))
+            {
+                return;
+            }
+        }
+    }
     const bool cancelling = build.GetPhase() == TBuild::CANCELLING;
     const bool finishing = replication->GetDesiredState() == TReplication::EState::Done;
     const auto state = replication->GetState();
@@ -470,9 +572,17 @@ void TController::StartIndexReady(const std::pair<ui64, ui64>& key, const TActor
         return;
     }
 
+    const bool noDestinationToCancel = cancelling && !build.GetReadyTxId()
+        && base->GetDstState() == TReplication::EDstState::Paused;
+    if (!base->GetDstPathId() && !noDestinationToCancel) {
+        // A destination CREATE may be in flight. Its result will resume
+        // cancellation with the persisted path ID.
+        return;
+    }
+
     const TSchemaChangeDstAlterSettings settings{
         .TxId = build.GetReadyTxId(),
-        .GlobalConsistency = true,
+        .GlobalConsistency = replication->GetConfig().GetConsistencySettings().HasGlobal(),
         .IndexName = SplitPath(target->GetSrcIndexPath()).back(),
         .SnapshotTxId = build.GetSnapshotTxId(),
         .CancelIndex = cancelling,
@@ -562,6 +672,31 @@ public:
                 } else {
                     build.SetPhase(TBuild::READY);
                 }
+                for (const auto& peerKey : Self->GetIndexBuildGroup(key)) {
+                    if (peerKey == key) {
+                        continue;
+                    }
+                    auto& peer = Self->IndexBuilds.at(peerKey);
+                    peer.SetPhase(build.GetPhase());
+                    if (build.GetPhase() == TBuild::CANCELLED) {
+                        peer.ClearAssignments();
+                        auto* peerTarget = Replication->FindTarget(peerKey.second);
+                        peerTarget->SetDstPathId({});
+                        db.Table<Schema::Targets>().Key(peerKey.first, peerKey.second).Update(
+                            NIceDb::TUpdate<Schema::Targets::DstPathOwnerId>(InvalidOwnerId),
+                            NIceDb::TUpdate<Schema::Targets::DstPathLocalId>(InvalidLocalPathId));
+                        for (auto progress = Self->IndexBuildProgress.begin(); progress != Self->IndexBuildProgress.end();) {
+                            const auto& id = progress->first;
+                            if (id.ReplicationId() == peerKey.first && id.TargetId() == peerKey.second) {
+                                db.Table<Schema::IndexBuildWorkers>().Key(peerKey.first, peerKey.second, id.WorkerId()).Delete();
+                                Self->IndexBuildProgress.erase(progress++);
+                            } else {
+                                ++progress;
+                            }
+                        }
+                    }
+                    Self->SaveIndexBuild(db, peerKey, peer);
+                }
             } else {
                 target->SetDstState(TReplication::EDstState::Error);
                 target->SetIssue(ResultEvent->Get()->Error);
@@ -589,6 +724,7 @@ public:
         if (Finished) {
             Self->IndexReadyActors.erase(std::make_pair(ResultEvent->Get()->ReplicationId, ResultEvent->Get()->TargetId));
             Replication->Progress(ctx);
+            Self->RunTxIndexBuild(ctx);
             if (Self->DeferredAlters.contains(Replication->GetId()) && !Self->HasPendingAlter(Replication->GetId())) {
                 ctx.Send(ctx.SelfID, new TEvPrivate::TEvResumeDeferredAlter(Replication->GetId()));
             }

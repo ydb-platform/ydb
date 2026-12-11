@@ -58,8 +58,10 @@ public:
         NIceDb::TNiceDb db(txc.DB);
 
         if (Ev->Get()->IsSuccess()) {
+            Replication->SetState(Replication->GetState());
             for (const auto& target : Ev->Get()->ToAdd) {
                 const auto tid = Self->PersistNewTarget(db, *Replication, target);
+
                 YDB_LOG_NOTICE_CTX(ctx, "Add target",
                     {"rid", rid},
                     {"tid", tid},
@@ -116,6 +118,7 @@ ui64 TController::PersistNewTarget(NIceDb::TNiceDb& db, TReplication& replicatio
         NIceDb::TUpdate<Schema::Targets::Kind>(target.Kind),
         NIceDb::TUpdate<Schema::Targets::SrcPath>(target.Config->GetSrcPath()),
         NIceDb::TUpdate<Schema::Targets::SrcIsImpl>(target.Config->GetSrcIsImpl()),
+        NIceDb::TUpdate<Schema::Targets::ReplicaLocalFulltext>(target.Config->IsReplicaLocalFulltext()),
         NIceDb::TUpdate<Schema::Targets::DstPath>(target.Config->GetDstPath()),
         NIceDb::TUpdate<Schema::Targets::TransformLambda>(transformLambda),
         NIceDb::TUpdate<Schema::Targets::RunAsUser>(runAsUser),

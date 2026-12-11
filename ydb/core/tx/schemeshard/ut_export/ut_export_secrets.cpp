@@ -3,6 +3,7 @@
 #include <ydb/core/grpc_services/local_rpc/local_rpc.h>
 #include <ydb/core/testlib/audit_helpers/audit_helper.h>
 #include <ydb/core/tx/datashard/export_common.h>
+#include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 #include <ydb/core/wrappers/abstract.h>
 #include <ydb/core/wrappers/s3_storage_config.h>
@@ -373,6 +374,30 @@ Y_UNIT_TEST_SUITE_F(TSchemaSecretsExportSelection, TSecretExportFixture) {
             found |= path.EndsWith("/secret.pb");
         }
         UNIT_ASSERT_VALUES_EQUAL(found, SecretsEnabled && !NoSecrets);
+    }
+
+    Y_UNIT_TEST(RecursiveExportUsesInitialSecretsSetting) {
+        TestCreateView(Backup->Runtime, ++Backup->TxId, "/MyRoot", R"(Name: "view" QueryText: "SELECT 1")");
+        Backup->Env->TestWaitNotification(Backup->Runtime, Backup->TxId);
+        auto& flags = Backup->Runtime.GetAppData().FeatureFlags;
+        flags.SetEnableSecretsExport(false);
+        auto observer = Backup->Runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySetResult>([&](auto& ev) {
+            for (const auto& entry : ev->Get()->Request->ResultSet) {
+                if (entry.Kind == NSchemeCache::TSchemeCacheNavigate::KindSecret) {
+                    flags.SetEnableSecretsExport(true);
+                    return;
+                }
+            }
+        });
+
+        auto request = Backup->BuildExportRequest<false>(/* noSecrets */ false, /* encrypted */ false, "/MyRoot");
+        const auto operation = Backup->Call(std::move(request), OWNER_SID, /* groups */ {}, "/MyRoot");
+        UNIT_ASSERT_VALUES_EQUAL_C(operation.status(), Ydb::StatusIds::SUCCESS, operation.ShortDebugString());
+        UNIT_ASSERT(flags.GetEnableSecretsExport());
+        Backup->Wait();
+        for (const auto& [path, _] : Backup->Files<false>()) {
+            UNIT_ASSERT_C(!path.EndsWith("/secret.pb"), path);
+        }
     }
 
     Y_UNIT_TEST_QUAD(SecretExclusionLeavesNoExportItems, SecretsEnabled, IsFs) {

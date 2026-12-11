@@ -178,13 +178,6 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
         return IsS3Export || IsFsExport;
     }
 
-    bool ShouldExportSecrets() const {
-        if constexpr (DoesExportTypeSupportSecrets()) {
-            return NBackup::ShouldExportSecrets(this->GetProtoRequest()->settings(), *AppData());
-        }
-        return false;
-    }
-
     bool IsItemSupportedInExport(const NSchemeCache::TSchemeCacheNavigate::TEntry& entry) const {
         if (NBackup::IsOmittedFromBackup(entry.Attributes)) {
             return false;
@@ -192,7 +185,7 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
 
         switch (entry.Kind) {
             case NSchemeCache::TSchemeCacheNavigate::KindSecret:
-                return ShouldExportSecrets();
+                return ShouldExportSecrets;
             case NSchemeCache::TSchemeCacheNavigate::KindTable: {
                 auto it = entry.Attributes.find("__async_replica");
                 return it == entry.Attributes.end() || it->second != "true";
@@ -673,6 +666,10 @@ public:
         }
 
         const auto& settings = request.settings();
+        if constexpr (DoesExportTypeSupportSecrets()) {
+            // Use the same decision for access checks and item selection throughout the request.
+            ShouldExportSecrets = NBackup::ShouldExportSecrets(settings, *AppData());
+        }
         InitCommonSourcePath();
 
         if constexpr (TTraits::HasEncryption) {
@@ -794,6 +791,7 @@ private:
     THashMap<TString, TExportItemInfo> ExportItems;
     THashMap<TString, TExportItemInfo> DirectoryItems;
     std::vector<TRegExMatch> ExcludeRegexps;
+    bool ShouldExportSecrets = false;
     bool UserHasDbManagementAccess = false;
 }; // TExportRPC
 

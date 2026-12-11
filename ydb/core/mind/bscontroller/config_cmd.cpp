@@ -254,7 +254,7 @@ namespace NKikimr::NBsController {
                 YDB_LOG_INFO_COMP(BS_CONTROLLER_AUDIT, "Generic command",
                     {"marker", "BSCA02"},
                     {"uniqueId", State->UniqueId},
-                    {"request", Cmd},
+                    {"request", RedactConfigRequest(Cmd)},
                     {"selfHeal", SelfHeal});
 
                 for (const auto& step : Cmd.GetCommand()) {
@@ -385,7 +385,8 @@ namespace NKikimr::NBsController {
                 // update operation log for write transaction
                 NIceDb::TNiceDb db(txc.DB);
                 TString requestBuffer, responseBuffer;
-                Y_PROTOBUF_SUPPRESS_NODISCARD Cmd.SerializeToString(&requestBuffer);
+                const auto loggedRequest = RedactConfigRequest(Cmd);
+                Y_PROTOBUF_SUPPRESS_NODISCARD loggedRequest.SerializeToString(&requestBuffer);
                 Y_PROTOBUF_SUPPRESS_NODISCARD Response->SerializeToString(&responseBuffer);
                 db.Table<Schema::OperationLog>().Key(operationLogIndex).Update(
                     NIceDb::TUpdate<Schema::OperationLog::Timestamp>(TActivationContext::Now()),
@@ -397,7 +398,7 @@ namespace NKikimr::NBsController {
 
                 YDB_LOG_INFO_COMP(BS_CONTROLLER_AUDIT, "Finished processing command",
                     {"marker", "BSCA10"},
-                    {"request", Cmd.DebugString()},
+                    {"request", loggedRequest.DebugString()},
                     {"response", Response->DebugString()},
                     {"executionTime", executionTime},
                     {"operationLogIndex", operationLogIndex});
@@ -448,6 +449,7 @@ namespace NKikimr::NBsController {
                     HANDLE_COMMAND(MovePDisk)
                     HANDLE_COMMAND(PopulatePDisk)
                     HANDLE_COMMAND(UpdateBridgeGroupInfo)
+                    HANDLE_COMMAND(UpdateBlobDepotS3)
                     HANDLE_COMMAND(ReconfigureVirtualGroup)
                     HANDLE_COMMAND(RecommissionGroups)
                     HANDLE_COMMAND(DefineDDiskPool)
@@ -524,7 +526,7 @@ namespace NKikimr::NBsController {
             const NKikimrBlobStorage::TConfigRequest& request = record.GetRequest();
             YDB_LOG_DEBUG_COMP(BS_CONTROLLER, "Execute TEvControllerConfigRequest",
                 {"marker", "BSCTXCC01"},
-                {"request", request});
+                {"request", RedactConfigRequest(request)});
             Execute(new TTxConfigCmd(request, ev->Sender, ev->Cookie, ev->Get()->SelfHeal, ev->Get()->GroupLayoutSanitizer, ev->Get()->EnforceHostRecords, this));
         }
 

@@ -71,7 +71,7 @@ namespace NKikimr {
                 connected |= {&Info->GetTopology(), vdiskId};
             }
         }
-        IsConnected = Info->GetQuorumChecker().CheckReadFailModelForGroup(*Info, ~connected);
+        IsConnected = Info->CheckQuorumForGroup(connected, TBlobStorageGroupInfo::EQuorum::Read);
         if (IsConnected) {
             SendPendingQueries();
         }

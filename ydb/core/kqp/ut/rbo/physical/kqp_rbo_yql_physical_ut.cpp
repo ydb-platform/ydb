@@ -1767,6 +1767,14 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             {"select a from (" + olap12 + ") where b = 10 order by a", "[[1];[11]]", 2},
             {"select a from (select a, b from `/Root/olap1` union all select a, b from `/Root/olap2` union all select a, b from `/Root/nullable`) where b = 10 order by a",
                 "[[1];[11];[32]]", 3},
+            // Moving the predicate through nullable conversion must retain the
+            // conversion for projected values and preserve NULL semantics.
+            {"select a, b from (select a, b from `/Root/olap1` union all select a, b from `/Root/olap2` union all select a, b from `/Root/nullable`) where b = 10 order by a",
+                "[[1;[10]];[11;[10]];[32;[10]]]", 3},
+            {"select a from (select a, b from `/Root/olap1` union all select a, b from `/Root/olap2` union all select a, b from `/Root/nullable`) where b is null order by a",
+                "[[31]]", std::nullopt},
+            {"select a from (select a, b from `/Root/olap1` union all select a, b from `/Root/olap2` union all select a, b from `/Root/nullable`) where b is not null and b != 10 order by a",
+                "[[2];[3];[12];[13]]", std::nullopt},
             // Only column tables have an olap filter, but the row table is still filtered.
             {"select a from (select a, b from `/Root/olap1` union all select a, b from `/Root/row`) where b = 10 order by a", "[[1];[21]]", 1},
             // Each input uses its own columns, even when the names cross over.

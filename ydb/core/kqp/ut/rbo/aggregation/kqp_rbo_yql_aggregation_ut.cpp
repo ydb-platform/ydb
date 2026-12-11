@@ -421,6 +421,47 @@ void TestAggregation(bool columnStore) {
             SELECT Unwrap(CAST(b AS String) || ":" || CAST(COUNT(*) AS String) || ":" || CAST(SUM(c) AS String)) AS Data
             FROM `/Root/t1` GROUP BY b ORDER BY Data;
         )",
+        // The two groups both compute x = 5. Selecting b as well makes the rows distinct.
+        R"(
+            SELECT DISTINCT b + SUM(a + 1) AS x
+            FROM `/Root/t1` WHERE a IN (2, 3) GROUP BY b;
+        )",
+        R"(
+            SELECT DISTINCT b + SUM(a + 1) AS x, b
+            FROM `/Root/t1` WHERE a IN (2, 3) GROUP BY b ORDER BY b;
+        )",
+        R"(
+            SELECT DISTINCT SUM(t.a) AS s, t.b AS `.x` FROM `/Root/t1` AS t
+            WHERE t.a IN (2, 3) GROUP BY t.b ORDER BY t.b + 1 DESC;
+        )",
+        R"(
+            SELECT DISTINCT t.a % 2 AS x FROM `/Root/t1` AS t
+            WHERE t.a IN (1, 3) GROUP BY t.a ORDER BY x;
+        )",
+        R"(
+            SELECT DISTINCT t.a % 2 AS x FROM `/Root/t1` AS t
+            WHERE t.a IN (1, 2, 3) GROUP BY t.a ORDER BY (t.a % 2) + 1 DESC;
+        )",
+        R"(
+            SELECT DISTINCT 8 AS x FROM `/Root/t1` AS t GROUP BY t.b;
+        )",
+        R"(
+            SELECT DISTINCT * FROM `/Root/t1` AS t WHERE t.a IN (2, 3)
+            GROUP BY t.a, t.b, t.c, t.d ORDER BY t.b;
+        )",
+        R"(
+            SELECT DISTINCT * WITHOUT a, b, c, d FROM `/Root/t1` AS t
+            GROUP BY t.a, t.b, t.c, t.d;
+        )",
+        R"(
+            SELECT DISTINCT * WITHOUT a, b, c, d FROM `/Root/t1` AS t WHERE t.a < 0
+            GROUP BY t.a, t.b, t.c, t.d;
+        )",
+        R"(
+            SELECT COUNT(*) FROM (
+                SELECT DISTINCT AsStruct(t.b AS v) AS s FROM `/Root/t1` AS t GROUP BY t.b
+            ) AS q;
+        )",
     };
 
     std::vector<std::string> results = {
@@ -482,7 +523,17 @@ void TestAggregation(bool columnStore) {
                                         R"([[[1]];[[2]]])",
                                         R"([[[1];[2]];[[2];[2]]])",
                                         R"([[[1]];[[2]];[[3]]])",
-                                        R"([["1:2:4"];["2:3:6"]])"
+                                        R"([["1:2:4"];["2:3:6"]])",
+                                        R"([[[5]]])",
+                                        R"([[[5];[1]];[[5];[2]]])",
+                                        R"([[2;[2]];[3;[1]]])",
+                                        R"([[[1]]])",
+                                        R"([[[1]];[[0]]])",
+                                        R"([[8]])",
+                                        R"([[3;[1];[2];[0]];[2;[2];[2];[2]]])",
+                                        R"([[]])",
+                                        R"([])",
+                                        R"([[2u]])"
                                     };
 
     for (ui32 i = 0; i < queries.size(); ++i) {
@@ -493,6 +544,27 @@ void TestAggregation(bool columnStore) {
         //Cout << FormatResultSetYson(result.GetResultSet(0)) << Endl;
         UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(result.GetResultSet(0)), results[i]);
     }
+
+    auto assertExplainFails = [&](const char* query, const char* expectedIssue) {
+        auto explainSession = db.CreateSession().GetValueSync().GetSession();
+        auto result = explainSession.ExplainDataQuery(query).GetValueSync();
+        UNIT_ASSERT_C(!result.IsSuccess(), query);
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), expectedIssue);
+    };
+
+    for (const auto* query : {
+        "SELECT DISTINCT SUM(t.a) AS s FROM `/Root/t1` AS t GROUP BY t.b ORDER BY t.b",
+        "SELECT DISTINCT SUM(t.a) AS s FROM `/Root/t1` AS t GROUP BY t.b ORDER BY s, t.b",
+        "SELECT DISTINCT t.a % 2 AS x FROM `/Root/t1` AS t GROUP BY t.a ORDER BY t.a",
+        "SELECT DISTINCT t.b AS k FROM `/Root/t1` AS t GROUP BY t.a, t.b ORDER BY t.b + t.a",
+        "SELECT DISTINCT * WITHOUT a FROM `/Root/t1` AS t GROUP BY t.a, t.b, t.c, t.d ORDER BY t.a",
+    }) {
+        assertExplainFails(query, "for SELECT DISTINCT, ORDER BY expressions must appear in select list");
+    }
+    assertExplainFails(
+        "SELECT DISTINCT l.* FROM (SELECT c AS z, b AS x FROM `/Root/t1` WHERE a = 1) AS l "
+        "GROUP BY l.z, l.x ORDER BY l.x",
+        "New RBO supports only direct input columns in qualified star projections");
 
     NYdb::TValueBuilder rowsTableT1More;
     rowsTableT1More.BeginList();

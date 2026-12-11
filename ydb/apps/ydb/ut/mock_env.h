@@ -515,7 +515,7 @@ public:
         return output;
     }
 
-    TString RunCliWithInput(TList<TString> args, const TString& input, const THashMap<TString, TString>& env = {}, const TString& profileFileContent = {}) {
+    TString RunCliWithInput(TList<TString> args, const TString& input, const THashMap<TString, TString>& env = {}, const TString& profileFileContent = {}, TString* stderrOutput = nullptr) {
         ClearFailures();
 
         if (profileFileContent) {
@@ -530,7 +530,8 @@ public:
             true,
             false,
             GetEndEnv(env),
-            ExpectedExitCode
+            ExpectedExitCode,
+            stderrOutput
         );
         CheckExpectations();
         // reset

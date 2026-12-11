@@ -9,6 +9,8 @@
 #include <ydb/core/blob_depot/events.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 
+#include <google/protobuf/field_mask.pb.h>
+#include <google/protobuf/util/field_mask_util.h>
 #include <google/protobuf/util/message_differencer.h>
 #include <util/generic/guid.h>
 
@@ -21,7 +23,66 @@ namespace NKikimr::NBsController {
             return TStringBuilder() << "bridge/" << proxyGroupId << '/' << pileId.GetPileIndex() << '/' << incarnation.AsGuidString();
         }
 
-        void SetS3BackendSettings(NKikimrBlobDepot::TBlobDepotConfig& config, const NKikimrBlobDepot::TS3BackendSettings& next) {
+        using TS3Backend = NKikimrBlobDepot::TS3BackendSettings;
+        using TS3Update = NKikimrBlobStorage::TBlobDepotS3Update;
+        using google::protobuf::util::FieldMaskUtil;
+        using google::protobuf::util::MessageDifferencer;
+
+        const google::protobuf::FieldMask& S3RouteFields() {
+            static const auto mask = [] {
+                google::protobuf::FieldMask result;
+                FieldMaskUtil::FromString("Settings.Endpoint,Settings.Scheme,Settings.Region,Settings.UseVirtualAddressing,"
+                    "Settings.ProxyHost,Settings.ProxyPort,Settings.ProxyScheme,BalancerHost,BalancerProxyScheme,BalancerProxyPort",
+                    &result);
+                return result;
+            }();
+            return mask;
+        }
+
+        void ValidateS3Update(const TS3Update& update) {
+            if (!update.HasCredentials() && !update.HasRoute()) {
+                throw TExError() << "Provide S3 credentials, a route, or both";
+            }
+            if (update.HasCredentials() && (update.GetCredentials().GetAccessKey().empty() ||
+                    update.GetCredentials().GetSecretKey().empty())) {
+                throw TExError() << "Both S3 credential fields are required";
+            }
+            if (update.HasRoute()) {
+                TS3Backend selected;
+                FieldMaskUtil::MergeMessageTo(update.GetRoute(), S3RouteFields(), {}, &selected);
+                if (!update.GetRoute().HasSettings()) {
+                    selected.ClearSettings();
+                }
+                if (!MessageDifferencer::Equals(selected, update.GetRoute())) {
+                    throw TExError() << "The S3 route may only contain endpoint, region, addressing, proxy and balancer route settings";
+                }
+            }
+        }
+
+        void ApplyS3Update(TS3Backend& backend, const TS3Update& update) {
+            if (update.HasRoute()) {
+                FieldMaskUtil::MergeMessageTo(update.GetRoute(), S3RouteFields(), {}, &backend);
+            }
+            if (update.HasCredentials()) {
+                auto* settings = backend.MutableSettings();
+                settings->ClearSecretableAccessKey();
+                settings->ClearSecretableSecretKey();
+                settings->SetAccessKey(update.GetCredentials().GetAccessKey());
+                settings->SetSecretKey(update.GetCredentials().GetSecretKey());
+            }
+        }
+
+        void CheckS3RouteChange(const TS3Backend& previous, const TS3Backend& next, const TString& name, bool confirmed) {
+            const auto& bucket = next.GetSettings().GetBucket();
+            if (!confirmed && !bucket.empty() && previous.GetSettings().GetBucket() == bucket &&
+                    NBlobDepot::MakeS3BasePath(previous.GetSettings(), name) == NBlobDepot::MakeS3BasePath(next.GetSettings(), name) &&
+                    !MessageDifferencer::Equals(NBlobDepot::GetS3Route(previous), NBlobDepot::GetS3Route(next))) {
+                throw TExError() << "Changing the configured S3 route requires ConfirmS3RouteChange to confirm that "
+                    "the new route accesses the same objects, including in-flight writes";
+            }
+        }
+
+        void SetS3BackendSettings(NKikimrBlobDepot::TBlobDepotConfig& config, const TS3Backend& next) {
             const auto& previous = config.GetS3BackendSettings();
             // Credential rotation must remain possible for depots with legacy cooling settings.
             if (previous.GetSettings().GetBucket() != next.GetSettings().GetBucket() ||
@@ -127,6 +188,10 @@ namespace NKikimr::NBsController {
                     << " with nonzero group count";
             }
         }
+        const auto* row = FindBackupPileS3Settings(pile, BackupPileS3Settings.Get());
+        if (!row || !row->GetUpdate().HasCredentials()) {
+            throw TExError() << "install S3 credentials for backup pile '" << pile.Name << "' before provisioning";
+        }
     }
 
     TGroupId TBlobStorageController::TConfigState::CreateVirtualGroup(const NKikimrBlobStorage::TAllocateVirtualGroup& cmd,
@@ -181,7 +246,7 @@ namespace NKikimr::NBsController {
         config.SetVirtualGroupId(group->ID.GetRawId());
         if (pileId) {
             config.SetBridgeGroupGeneration(group->Generation);
-            group->BackupDesiredRevision = BridgeInfo->GetPile(pileId)->BackupConfigRevision;
+            group->BackupDesiredRevision = GetBackupConfigRevision(*BridgeInfo->GetPile(pileId), BackupPileS3Settings.Get());
             config.SetBackupConfigRevision(*group->BackupDesiredRevision);
             // Reprovisioning the same bridge member must start with a fresh S3 prefix.
             config.SetName(MakeBackupDepotName(bridgeProxyId->GetRawId(), pileId, TGUID::Create()));
@@ -319,13 +384,19 @@ namespace NKikimr::NBsController {
 
     void TBlobStorageController::TConfigState::ExecuteStep(const NKikimrBlobStorage::TReconfigureVirtualGroup& cmd,
             TStatus& /*status*/) {
-        if (!cmd.GetName()) {
+        ReconfigureVirtualGroup(cmd.GetName(), cmd.GetConfirmS3RouteChange(),
+            cmd.HasS3BackendSettings() ? &cmd.GetS3BackendSettings() : nullptr, nullptr);
+    }
+
+    void TBlobStorageController::TConfigState::ReconfigureVirtualGroup(const TString& name, bool confirmRouteChange,
+            const TS3Backend* replacement, const TS3Update* update) {
+        if (!name) {
             throw TExError() << "TReconfigureVirtualGroup.Name must be set and be nonempty";
         }
 
         std::optional<TGroupId> groupId;
         Groups.ForEach([&](TGroupId key, const TGroupInfo& value) {
-            if (value.VirtualGroupName == cmd.GetName()) {
+            if (value.VirtualGroupName == name) {
                 if (groupId) {
                     throw TExError() << "Duplicate virtual group name";
                 }
@@ -350,18 +421,22 @@ namespace NKikimr::NBsController {
             throw TExError() << "Failed to parse BlobDepotConfig";
         }
 
-        if (cmd.HasS3BackendSettings()) {
-            const auto& previous = config.GetS3BackendSettings();
-            const auto& next = cmd.GetS3BackendSettings();
-            const auto& bucket = next.GetSettings().GetBucket();
-            if (!cmd.GetConfirmS3RouteChange() && !bucket.empty() && previous.GetSettings().GetBucket() == bucket &&
-                    NBlobDepot::MakeS3BasePath(previous.GetSettings(), config.GetName()) ==
-                    NBlobDepot::MakeS3BasePath(next.GetSettings(), config.GetName()) &&
-                    !google::protobuf::util::MessageDifferencer::Equals(NBlobDepot::GetS3Route(previous), NBlobDepot::GetS3Route(next))) {
-                throw TExError() << "Changing the configured S3 route requires ConfirmS3RouteChange to confirm that "
-                    "the new route accesses the same objects, including in-flight writes";
+        const auto& previous = config.GetS3BackendSettings();
+        TS3Backend patched;
+        if (update) {
+            if (!config.HasS3BackendSettings()) {
+                throw TExError() << "Virtual group has no S3 backend";
             }
-            SetS3BackendSettings(config, next);
+            patched = previous;
+            ApplyS3Update(patched, *update);
+            if (MessageDifferencer::Equals(patched, previous)) {
+                return;
+            }
+            replacement = &patched;
+        }
+        if (replacement) {
+            CheckS3RouteChange(previous, *replacement, config.GetName(), confirmRouteChange);
+            SetS3BackendSettings(config, *replacement);
         }
 
         // overwrite the config
@@ -370,6 +445,56 @@ namespace NKikimr::NBsController {
 
         // start altering machinery
         group->NeedAlter = true;
+    }
+
+    TS3Backend TBlobStorageController::TConfigState::GetBackupPileS3Backend(const TBridgeInfo::TPile& pile) const {
+        auto backend = pile.Backup.GetS3();
+        if (const auto* row = FindBackupPileS3Settings(pile, BackupPileS3Settings.Get())) {
+            ApplyS3Update(backend, row->GetUpdate());
+        }
+        return backend;
+    }
+
+    void TBlobStorageController::TConfigState::UpdateBlobDepotS3(const NKikimrBlobStorage::TUpdateBlobDepotS3& cmd) {
+        const auto& update = cmd.GetUpdate();
+        ValidateS3Update(update);
+        if (cmd.HasVirtualGroupName()) {
+            return ReconfigureVirtualGroup(cmd.GetVirtualGroupName(), cmd.GetConfirmS3RouteChange(), nullptr, &update);
+        }
+        if (!cmd.HasBackupPileName()) {
+            throw TExError() << "Specify a virtual group or a backup pile";
+        }
+        const auto* pile = BridgeInfo ? BridgeInfo->ResolvePile(cmd.GetBackupPileName()) : nullptr;
+        if (!pile || pile->Type != NKikimrBridge::BACKUP || !pile->Backup.HasS3()) {
+            throw TExError() << "Target is not an S3 backup pile";
+        }
+        if (!pile->BackupDefinitionGeneration) {
+            throw TExError() << "Backup pile has no definition generation";
+        }
+        if (update.HasRoute()) {
+            const auto previous = GetBackupPileS3Backend(*pile);
+            auto next = previous;
+            ApplyS3Update(next, update);
+            CheckS3RouteChange(previous, next, {}, cmd.GetConfirmS3RouteChange());
+        }
+
+        // Each supplied part replaces that part in full. An omitted part retains the latest committed value.
+        const auto* previous = FindBackupPileS3Settings(*pile, BackupPileS3Settings.Get());
+        TS3Update desired = previous ? previous->GetUpdate() : TS3Update();
+        if (update.HasCredentials()) {
+            *desired.MutableCredentials() = update.GetCredentials();
+        }
+        if (update.HasRoute()) {
+            *desired.MutableRoute() = update.GetRoute();
+        }
+        auto data = desired.SerializeAsString();
+        if (!previous || previous->Settings != data) {
+            BackupPileS3Settings.Unshare()[pile->Name] = {
+                .DefinitionGeneration = pile->BackupDefinitionGeneration,
+                .Revision = previous ? previous->Revision + 1 : 1,
+                .Settings = std::move(data),
+            };
+        }
     }
 
     void TBlobStorageController::TConfigState::ExecuteStep(const NKikimrBlobStorage::TRecommissionGroups& cmd, TStatus& /*status*/) {
@@ -1168,17 +1293,23 @@ namespace NKikimr::NBsController {
                 if (!pile || pile->Type != NKikimrBridge::BACKUP) {
                     continue;
                 }
-                for (const auto id : members.Next(pile->BackupConfigRevision)) {
-                    if (!State) {
-                        State.emplace(*Self, Self->HostRecords, TActivationContext::Now(), TActivationContext::Monotonic());
-                    }
+                const ui64 revision = GetBackupConfigRevision(*pile, Self->BackupPileS3Settings);
+                const auto batch = members.Next(revision);
+                if (batch.empty()) {
+                    continue;
+                }
+                if (!State) {
+                    State.emplace(*Self, Self->HostRecords, TActivationContext::Now(), TActivationContext::Monotonic());
+                }
+                const auto backend = State->GetBackupPileS3Backend(*pile);
+                for (const auto id : batch) {
                     auto* group = State->Groups.FindForUpdate(id);
                     NKikimrBlobDepot::TBlobDepotConfig config;
                     Y_ABORT_UNLESS(config.ParseFromString(*group->BlobDepotConfig));
-                    config.MutableS3BackendSettings()->CopyFrom(pile->Backup.GetS3());
-                    config.SetBackupConfigRevision(pile->BackupConfigRevision);
+                    *config.MutableS3BackendSettings() = backend;
+                    config.SetBackupConfigRevision(revision);
                     group->BlobDepotConfig = config.SerializeAsString();
-                    group->BackupDesiredRevision = pile->BackupConfigRevision;
+                    group->BackupDesiredRevision = revision;
                     if (group->VirtualGroupState == NKikimrBlobStorage::EVirtualGroupState::CREATE_FAILED) {
                         group->VirtualGroupState = NKikimrBlobStorage::EVirtualGroupState::NEW;
                         group->ErrorReason.Clear();
@@ -1211,7 +1342,7 @@ namespace NKikimr::NBsController {
         }
         for (const auto& [pileId, members] : BackupPileConfigs) {
             const auto* pile = BridgeInfo->FindPile(pileId);
-            if (pile && pile->Type == NKikimrBridge::BACKUP && members.HasUpdates(pile->BackupConfigRevision)) {
+            if (pile && pile->Type == NKikimrBridge::BACKUP && members.HasUpdates(GetBackupConfigRevision(*pile, BackupPileS3Settings))) {
                 if (std::exchange(BackupPileConfigCheckScheduled, true)) {
                     BackupPileConfigRecheck = true;
                 } else {

@@ -33,7 +33,7 @@ public:
     void Add(const NOlap::TPortionInfo::TConstPtr& portion, bool inserted);
     bool OnPortionAdded(ui64 id);
     void OnRewriteStarted(ui64 id);
-    void OnRewriteFinished(ui64 id);
+    void OnRewriteAborted(ui64 id);
     void OnPortionRetired(ui64 id);
     void OnPortionErased(ui64 id);
 

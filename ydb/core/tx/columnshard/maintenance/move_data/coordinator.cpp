@@ -11,7 +11,8 @@
 #include <ydb/library/actors/core/log.h>
 
 #include <util/generic/algorithm.h>
-#include <util/generic/mapfindptr.h>
+
+#include <vector>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD
 
@@ -22,28 +23,31 @@ TMoveDataCoordinator& TMoveDataCoordinator::Get(TColumnShard& shard) {
 }
 
 void TMoveDataCoordinator::OnChangesFinished(const NOlap::TColumnEngineChanges& changes, const TActorContext& ctx) {
+    const auto* ttl = dynamic_cast<const NOlap::TTTLColumnEngineChanges*>(&changes);
+    const auto* cleanup = dynamic_cast<const NOlap::TCleanupPortionsColumnEngineChanges*>(&changes);
+    if (!ttl && !cleanup) {
+        return;
+    }
+
     YDB_LOG_VERIFY(State->Phase == EPhase::ProcessingPortions);
     if (FinishIfYellowStop(ctx)) {
         return;
     }
-    if (!changes.IsAborted()) {
-        if (const auto* ttl = dynamic_cast<const NOlap::TTTLColumnEngineChanges*>(&changes)) {
+    if (ttl) {
+        const bool ownRewrite = State->InFlightRewrites.erase(ttl->GetTaskIdentifier());
+        if (!ttl->IsAborted()) {
             for (const auto& [address, _] : ttl->GetPortionsToRemove().GetPortions()) {
                 State->Portions.OnPortionRetired(address.GetPortionId());
             }
-        } else if (const auto* cleanup = dynamic_cast<const NOlap::TCleanupPortionsColumnEngineChanges*>(&changes)) {
-            for (const auto& portion : cleanup->GetPortionsToDrop()) {
-                State->Portions.OnPortionErased(portion->GetPortionId());
+        } else if (ownRewrite) {
+            for (const auto& portion : ttl->GetPortionsToAccess()) {
+                State->Portions.OnRewriteAborted(portion->GetPortionId());
             }
         }
-    }
-
-    const auto& taskId = changes.GetTaskIdentifier();
-    if (const auto* portionIds = MapFindPtr(State->InFlightRewrites, taskId)) {
-        for (ui64 id : *portionIds) {
-            State->Portions.OnRewriteFinished(id);
+    } else if (!cleanup->IsAborted()) {
+        for (const auto& portion : cleanup->GetPortionsToDrop()) {
+            State->Portions.OnPortionErased(portion->GetPortionId());
         }
-        State->InFlightRewrites.erase(taskId);
     }
     TryStartPortionRewrites();
     TryTransitFromProcessingPortions(ctx);
@@ -337,12 +341,9 @@ void TMoveDataCoordinator::TryStartPortionRewrites() {
         return;
     }
     for (const auto& task : rewrites) {
-        auto [it, added] = State->InFlightRewrites.emplace(task->GetTaskIdentifier(), std::vector<ui64>{});
-        YDB_LOG_VERIFY(added);
+        YDB_LOG_VERIFY(State->InFlightRewrites.insert(task->GetTaskIdentifier()).second);
         for (const auto& portion : task->GetPortionsToAccess()) {
-            const ui64 id = portion->GetPortionId();
-            State->Portions.OnRewriteStarted(id);
-            it->second.push_back(id);
+            State->Portions.OnRewriteStarted(portion->GetPortionId());
         }
     }
     Self->StartTtlChanges(std::move(rewrites));

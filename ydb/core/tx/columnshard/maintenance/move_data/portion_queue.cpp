@@ -75,7 +75,7 @@ void TPortionQueue::OnRewriteStarted(ui64 id) {
     entry.State = EState::WaitingForRewrite;
 }
 
-void TPortionQueue::OnRewriteFinished(ui64 id) {
+void TPortionQueue::OnRewriteAborted(ui64 id) {
     auto* entry = Entries.FindPtr(id);
     if (entry && entry->State == EState::WaitingForRewrite) {
         entry->Position = RewriteQueue.insert(RewriteQueue.end(), id);

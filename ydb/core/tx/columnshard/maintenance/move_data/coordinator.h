@@ -6,12 +6,10 @@
 #include <ydb/core/protos/tablet.pb.h>
 #include <ydb/core/tx/columnshard/common/blob.h>
 
-#include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
 
 #include <deque>
 #include <optional>
-#include <vector>
 
 namespace NKikimr::NOlap {
 class TColumnEngineChanges;
@@ -44,7 +42,7 @@ private:
         EPhase Phase = EPhase::Inited;
         THashSet<NOlap::TUnifiedBlobId> PendingBlobDeletes;
         TPortionQueue Portions;
-        THashMap<TString, std::vector<ui64>> InFlightRewrites;
+        THashSet<TString> InFlightRewrites;
         TActorId ScanActor;
         size_t UnclassifiedPortionCount = 0;
         bool VacuumCompleted = false;

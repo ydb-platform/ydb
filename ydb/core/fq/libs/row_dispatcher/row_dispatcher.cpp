@@ -390,8 +390,9 @@ class TRowDispatcher: public TActorBootstrapped<TRowDispatcher> {
     ui64 NextEventQueueId = 0;
     TString Tenant;
     NYql::NDq::IDqSchedulableWorkFactoryPtr WorkFactory;
-    TDuration ReadQueryRetryDelay = TDuration::MilliSeconds(100);
-    bool WaitingForReadQuery = false;
+    TDuration ReadQueryRetryDelay;
+    THashSet<TActorId> WaitingConsumers;
+    bool ReadQueryRetryScheduled = false;
     NFq::NRowDispatcher::IActorFactory::TPtr ActorFactory;
     const ::NMonitoring::TDynamicCounterPtr Counters;
     const ::NMonitoring::TDynamicCounterPtr CountersRoot;
@@ -446,7 +447,6 @@ class TRowDispatcher: public TActorBootstrapped<TRowDispatcher> {
         TConsumerCounters Counters;
         ui64 CpuMicrosec = 0;   // Increment.
         ui64 Generation;
-        bool WaitingForReadQuery = false;
     };
 
     struct TSessionInfo {
@@ -482,6 +482,7 @@ public:
 
     void Bootstrap();
     void TryGetReadQuery();
+    void RejectReadPoolSession(const TAtomicSharedPtr<TConsumerInfo>& consumer);
     void StartTopicSessions(const TAtomicSharedPtr<TConsumerInfo>& consumerInfo);
     void PassAway() override;
 
@@ -609,33 +610,51 @@ void TRowDispatcher::Bootstrap() {
         Monitoring->RegisterActorPage(actorsMonPage, "row_dispatcher", "Row Dispatcher", false, TlsActivationContext->ActorSystem(), SelfId());
     }
     NodesTracker.Init(SelfId());
+}
 
-    if (const auto& pool = Config.GetResourcePoolForSharedReading(); !pool.empty()) {
-        auto* app = NKikimr::AppData();
-        if (app->WorkloadManagerGateway && app->KqpComputeScheduler) {
-            app->WorkloadManagerGateway->TrackPool(Tenant, pool);
-            WaitingForReadQuery = true;
-            TryGetReadQuery();
+void TRowDispatcher::TryGetReadQuery() {
+    ReadQueryRetryScheduled = false;
+    if (WaitingConsumers.empty()) {
+        return;
+    }
+
+    const auto& scheduler = NKikimr::AppData()->KqpComputeScheduler;
+    const auto& pool = Config.GetResourcePoolForSharedReading();
+    if (scheduler && scheduler->IsEnabled()) {
+        auto query = scheduler->GetReadQuery(Tenant, pool);
+        if (!query) {
+            ReadQueryRetryScheduled = true;
+            Schedule(ReadQueryRetryDelay, new TEvPrivate::TEvRetryReadQuery());
+            ReadQueryRetryDelay = Min(ReadQueryRetryDelay * 2, TDuration::Seconds(10));
+            return;
+        }
+        WorkFactory = std::make_shared<NKikimr::NKqp::NScheduler::TSchedulableWorkFactory>(
+            std::move(query), pool != NKikimr::NResourcePool::DEFAULT_POOL_ID);
+    }
+
+    for (const auto& id : std::exchange(WaitingConsumers, {})) {
+        auto consumer = Consumers.at(id);
+        if (WorkFactory) {
+            StartTopicSessions(consumer);
+        } else {
+            RejectReadPoolSession(consumer);
         }
     }
 }
 
-void TRowDispatcher::TryGetReadQuery() {
-    auto readQuery = NKikimr::AppData()->KqpComputeScheduler->GetReadQuery(Tenant, Config.GetResourcePoolForSharedReading());
-    if (!readQuery) {
-        Schedule(ReadQueryRetryDelay, new TEvPrivate::TEvRetryReadQuery());
-        ReadQueryRetryDelay = Min(ReadQueryRetryDelay * 2, TDuration::Seconds(10));
-        return;
-    }
-
-    const bool isSchedulable = Config.GetResourcePoolForSharedReading() != NKikimr::NResourcePool::DEFAULT_POOL_ID;
-    WorkFactory = std::make_shared<NKikimr::NKqp::NScheduler::TSchedulableWorkFactory>(std::move(readQuery), isSchedulable);
-    WaitingForReadQuery = false;
-    for (const auto& [_, consumer] : Consumers) {
-        if (consumer->WaitingForReadQuery) {
-            StartTopicSessions(consumer);
-        }
-    }
+void TRowDispatcher::RejectReadPoolSession(const TAtomicSharedPtr<TConsumerInfo>& consumer) {
+    // The reader accepts session errors only after its start acknowledgement.
+    consumer->EventsQueue.Send(new TEvRowDispatcher::TEvStartSessionAck(consumer->Proto), consumer->Generation);
+    auto error = std::make_unique<TEvRowDispatcher::TEvSessionError>();
+    error->ReadActorId = consumer->ReadActorId;
+    error->Record.SetStatusCode(NYql::NDqProto::StatusIds::PRECONDITION_FAILED);
+    auto* issue = error->Record.AddIssues();
+    issue->set_severity(NYql::TSeverityIds::S_ERROR);
+    issue->set_message(TStringBuilder() << "Shared reading in resource pool '" << Config.GetResourcePoolForSharedReading()
+                                        << "' requires an enabled resource pool scheduler");
+    ++*Metrics.ErrorsCount;
+    consumer->EventsQueue.Send(error.release(), consumer->Generation);
+    DeleteConsumer(consumer->ReadActorId);
 }
 
 void TRowDispatcher::PassAway() {
@@ -1013,15 +1032,28 @@ void TRowDispatcher::Handle(NFq::TEvRowDispatcher::TEvStartSession::TPtr& ev) {
         return;
     }
 
-    if (WaitingForReadQuery) {
-        consumerInfo->WaitingForReadQuery = true;
-        return;
+    if (const auto& pool = Config.GetResourcePoolForSharedReading(); !pool.empty()) {
+        auto* app = NKikimr::AppData();
+        if (!app->KqpComputeScheduler || !app->KqpComputeScheduler->IsEnabled()) {
+            RejectReadPoolSession(consumerInfo);
+            return;
+        }
+        if (!WorkFactory) {
+            WaitingConsumers.insert(ev->Sender);
+            if (!ReadQueryRetryScheduled) {
+                if (app->WorkloadManagerGateway) {
+                    app->WorkloadManagerGateway->TrackPool(Tenant, pool);
+                }
+                ReadQueryRetryDelay = TDuration::MilliSeconds(100);
+                TryGetReadQuery();
+            }
+            return;
+        }
     }
     StartTopicSessions(consumerInfo);
 }
 
 void TRowDispatcher::StartTopicSessions(const TAtomicSharedPtr<TConsumerInfo>& consumerInfo) {
-    consumerInfo->WaitingForReadQuery = false;
     const auto& proto = consumerInfo->Proto;
     const auto& source = proto.GetSource();
     for (auto partitionId : proto.GetPartitionIds()) {
@@ -1217,6 +1249,7 @@ void TRowDispatcher::DeleteConsumer(NActors::TActorId readActorId) {
     }
     const TString queryId = consumerIt->second->QueryId;
     ConsumersByEventQueueId.erase(consumerIt->second->EventQueueId);
+    WaitingConsumers.erase(readActorId);
     Consumers.erase(consumerIt);
 
     auto queryIt = ConsumersByQueryId.find(queryId);

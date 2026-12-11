@@ -314,6 +314,27 @@ public:
         Runtime.GetAppData().KqpComputeScheduler =
             std::make_shared<NKqp::NScheduler::TComputeScheduler>(MakeIntrusive<NMonitoring::TDynamicCounters>(), NKqp::NScheduler::TOptions{});
     }
+
+    void ExpectReadPoolRejection(TActorId reader, ui64 generation = 1) {
+        TAutoPtr<IEventHandle> first;
+        Runtime.WaitForEdgeEvents([&](auto&, TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() != TEvRowDispatcher::TEvStartSessionAck::EventType &&
+                ev->GetTypeRewrite() != TEvRowDispatcher::TEvSessionError::EventType) {
+                return false;
+            }
+            first = ev.Release();
+            return true;
+        },
+            { reader }, TDuration::Seconds(2));
+        UNIT_ASSERT(first);
+        UNIT_ASSERT(first->GetTypeRewrite() == TEvRowDispatcher::TEvStartSessionAck::EventType);
+        UNIT_ASSERT_VALUES_EQUAL(first->Cookie, generation);
+        auto error = Runtime.GrabEdgeEvent<TEvRowDispatcher::TEvSessionError>(reader, TDuration::Seconds(2));
+        UNIT_ASSERT(error);
+        UNIT_ASSERT_VALUES_EQUAL(error->Cookie, generation);
+        UNIT_ASSERT(error->Get()->Record.GetStatusCode() == NYql::NDqProto::StatusIds::PRECONDITION_FAILED);
+        UNIT_ASSERT_STRING_CONTAINS(error->Get()->Record.GetIssues(0).message(), "rd_pool");
+    }
 };
 
 Y_UNIT_TEST_SUITE(RowDispatcherTests) {
@@ -332,6 +353,46 @@ Y_UNIT_TEST_SUITE(RowDispatcherTests) {
         UNIT_ASSERT(TestActorFactory->LastWorkFactory);
         UNIT_ASSERT(TestActorFactory->ActorIds.empty());
         UNIT_ASSERT_VALUES_EQUAL(Gateway->Calls, 1);
+    }
+
+    Y_UNIT_TEST_F(RejectReadPoolWithoutScheduler, TReadPoolFixture) {
+        Runtime.GetAppData().KqpComputeScheduler.reset();
+        MockAddSession(Source1, { PartitionId0 }, ReadActorId1);
+        ExpectReadPoolRejection(ReadActorId1);
+        UNIT_ASSERT(TestActorFactory->ActorIds.empty());
+        UNIT_ASSERT_VALUES_EQUAL(Gateway->Calls, 0);
+    }
+
+    Y_UNIT_TEST_TWIN_F(RejectReadPoolWithDisabledScheduler, DisableWhileWaiting, TReadPoolFixture) {
+        UNIT_ASSERT_VALUES_EQUAL(Gateway->Calls, 0);
+        auto scheduler = Runtime.GetAppData().KqpComputeScheduler;
+        if (DisableWhileWaiting) {
+            MockAddSession(Source1, { PartitionId0 }, ReadActorId1);
+            MockAddSession(Source2, { PartitionId1 }, ReadActorId2);
+            UNIT_ASSERT_VALUES_EQUAL(Gateway->Calls, 1);
+        }
+        scheduler->ToggleEnabled(false);
+        if (!DisableWhileWaiting) {
+            MockAddSession(Source1, { PartitionId0 }, ReadActorId1);
+        }
+        ExpectReadPoolRejection(ReadActorId1);
+        if (DisableWhileWaiting) {
+            ExpectReadPoolRejection(ReadActorId2);
+        }
+        UNIT_ASSERT(TestActorFactory->ActorIds.empty());
+        auto config = std::make_unique<NKqp::NScheduler::NHdrf::NStatic::TRoot>(8);
+        config->GetOrCreateDatabase("Tenant").GetOrCreatePool("rd_pool");
+        scheduler->UpdateConfiguration(std::move(config));
+        scheduler->ToggleEnabled(true);
+        MockAddSession(Source1, { PartitionId0 }, ReadActorId1, 2);
+        ExpectStartSessionAck(ReadActorId1, 2);
+        ExpectStartSession(ExpectRegisterTopicSession(), 2);
+        UNIT_ASSERT(TestActorFactory->LastWorkFactory);
+
+        scheduler->ToggleEnabled(false);
+        MockAddSession(Source2, { PartitionId1 }, ReadActorId2, 3);
+        ExpectReadPoolRejection(ReadActorId2, 3);
+        UNIT_ASSERT(TestActorFactory->ActorIds.empty());
     }
 
     Y_UNIT_TEST_TWIN_F(IgnoreEventsFromReplacedConsumer, SharedSession, TFixture) {

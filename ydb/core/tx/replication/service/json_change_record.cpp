@@ -19,18 +19,7 @@ namespace NKikimr::NReplication::NService {
 
 namespace {
 
-<<<<<<< HEAD
-class TSchemaKeyParser: public NJson::TParserCallbacks {
-=======
-bool IsSupportedSetting(TStringBuf setting) {
-    return setting == "data"
-        || setting == "compression"
-        || setting == "compressionLevel"
-        || setting == "cacheMode";
-}
-
 class TChangeRecordParser: public NJson::TParserCallbacks {
->>>>>>> d9424b00c57 (Preserve numeric literals in Json columns during CDC and replication (#62523))
 public:
     TChangeRecordParser(NJson::TJsonValue& value, const TLightweightSchema* schema,
             const NJson::TStringBufStreamWrapper& input, NFormats::TJsonNumberTokens& numbers)

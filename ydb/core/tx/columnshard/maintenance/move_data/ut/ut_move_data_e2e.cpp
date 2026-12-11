@@ -126,7 +126,7 @@ public:
 
     // The proposal's own min step is long past by now, so plan at the step after the shard's latest.
     void PlanProposedCommit(const ui64 txId) {
-        ReadStep = TPlanStep{ Controller->GetTheOnlyShard()->GetLastPlannedSnapshot().GetPlanStep() + 1 };
+        ReadStep = TPlanStep{ Controller->GetTheOnlyShard()->GetSnapshotOrdering().GetLastPlannedSnapshot().GetPlanStep() + 1 };
         PlanCommit(Runtime, Sender, TabletId, ReadStep, TSet<ui64>{ txId });
     }
 
@@ -190,7 +190,7 @@ public:
     // Stand in for the mediator so cleanup can advance past the rewrite's removal snapshot.
     TEvTablet::TEvMoveDataResponse::TPtr WaitForCleanupAndResponse(ui32 steps, TActorId recipient = {}) {
         return DriveGate(steps, [&](ui32) {
-            const auto step = Controller->GetTheOnlyShard()->GetLastPlannedSnapshot().GetPlanStep() + 1;
+            const auto step = Controller->GetTheOnlyShard()->GetSnapshotOrdering().GetLastPlannedSnapshot().GetPlanStep() + 1;
             PlanCommit(Runtime, Sender, TabletId, TPlanStep{ step }, TSet<ui64>{});
         },
             {}, recipient);

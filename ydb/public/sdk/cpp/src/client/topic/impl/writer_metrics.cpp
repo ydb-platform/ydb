@@ -174,7 +174,7 @@ void TWriterMetrics::TDelivery::PublishLocked() noexcept {
 void TWriterMetrics::TDelivery::Accept() noexcept {
     const auto now = TClock::now();
     std::lock_guard guard(Lock);
-    if (!Closed) {
+    if (!Age->Closed.load()) {
         Unfinished.push_back({.AcceptedAt = now, .FirstSentAt = {}});
         PublishLocked();
     }
@@ -207,7 +207,7 @@ void TWriterMetrics::TDelivery::Complete(std::uint64_t count) noexcept {
 void TWriterMetrics::TDelivery::Complete(TClock::time_point firstHandOffAt) noexcept {
     const auto now = TClock::now();
     std::lock_guard guard(Lock);
-    if (Closed) {
+    if (Age->Closed.load()) {
         return;
     }
     if (firstHandOffAt != TClock::time_point{}) {
@@ -220,11 +220,10 @@ void TWriterMetrics::TDelivery::Complete(TClock::time_point firstHandOffAt) noex
 void TWriterMetrics::TDelivery::Close() noexcept {
     {
         std::lock_guard guard(Lock);
-        if (std::exchange(Closed, true)) {
+        if (Age->Closed.exchange(true)) { // collections stop reporting before the gauge is released
             return;
         }
         Unfinished.clear(); // abandoned: no acknowledgement sample
-        Age->Closed.store(true); // collections stop reporting before the gauge is released
     }
     MarkDirty(); // the next pass releases the age gauge
 }

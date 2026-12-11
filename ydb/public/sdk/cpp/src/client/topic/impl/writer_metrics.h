@@ -173,6 +173,8 @@ private:
     // from the writer's creation on. message.ack.duration runs, for a write session, from the first send pass of a
     // message to its acknowledgement and, for a producer, from the record's first hand-off to a partition session to
     // its completion in write order. A message that the closed writer abandons gives no sample.
+    // A producer's completions release admissions in admission order, so the age is understated for as long as a
+    // partition-addressed write overtakes a keyed write that still waits for the main worker.
     class TDelivery final : public TNode {
     public:
         TDelivery(TWriterMetrics& owner, TDurationHistogram& ackDuration) noexcept
@@ -208,7 +210,6 @@ private:
         std::mutex Lock; // hooks only: never taken by a pass or a collection
         std::deque<TUnfinished> Unfinished; // admission order
         size_t Stamped = 0; // direct writer: Unfinished[0, Stamped) have a FirstSentAt
-        bool Closed = false;
         const std::shared_ptr<TAge> Age = std::make_shared<TAge>();
         std::shared_ptr<NMetrics::IObservableGauge> AgeGauge; // export thread only
     };

@@ -18,7 +18,17 @@
 #include <util/folder/iterator.h>
 #include <util/generic/vector.h>
 #include <util/folder/dirut.h>
+#include <util/generic/scope.h>
+#include <util/system/error.h>
+#include <util/system/sysstat.h>
 #include <util/system/user.h>
+
+#ifdef _linux_
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 namespace NYql::NDq {
 
@@ -28,6 +38,96 @@ namespace {
 
 // Read, write, and execute by owner only
 constexpr int DIR_MODE = S_IRWXU;
+
+#ifdef _linux_
+constexpr int SHARED_ROOT_MODE = MODE0777 | S_ISVTX;
+
+void MoveDirNoReplace(int fromDirFd, int toDirFd, const TFsPath& dir) {
+    constexpr unsigned int renameNoReplace = 1;
+    const TString name = dir.GetName();
+    if (syscall(SYS_renameat2, fromDirFd, name.c_str(), toDirFd, name.c_str(), renameNoReplace) == 0) {
+        return;
+    }
+    if (LastSystemError() == EEXIST) {
+        return;
+    }
+    if (LastSystemError() == EINVAL) {
+        ythrow TIoSystemError() << "could not create " << dir
+            << ": the file system does not support RENAME_NOREPLACE, create the directory manually";
+    }
+    ythrow TIoSystemError() << "could not move directory to " << dir;
+}
+
+int OpenDir(int dirFd, const TString& name, int flags) {
+    const int fd = openat(dirFd, name.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | flags);
+    if (fd < 0) {
+        ythrow TIoSystemError() << "could not open directory " << name;
+    }
+    return fd;
+}
+
+void MakeDirWithMode(const TFsPath& dir, int mode) {
+    const TFsPath parent = dir.Parent();
+    const int parentFd = OpenDir(AT_FDCWD, parent.GetPath(), O_PATH);
+    Y_DEFER {
+        close(parentFd);
+    };
+
+    const TString stagingName = ".spilling-" + CreateGuidAsString();
+    if (mkdirat(parentFd, stagingName.c_str(), S_IRWXU) != 0) {
+        ythrow TIoSystemError() << "could not create directory " << parent / stagingName;
+    }
+    Y_DEFER {
+        unlinkat(parentFd, stagingName.c_str(), AT_REMOVEDIR);
+    };
+
+    const int stagingFd = OpenDir(parentFd, stagingName, O_NOFOLLOW);
+    Y_DEFER {
+        close(stagingFd);
+    };
+    struct stat stagingStat;
+    if (fstat(stagingFd, &stagingStat) != 0) {
+        ythrow TIoSystemError() << "could not stat directory " << parent / stagingName;
+    }
+    if (stagingStat.st_uid != geteuid() || (stagingStat.st_mode & (S_IRWXG | S_IRWXO)) != 0) {
+        ythrow TIoException() << parent / stagingName << " was replaced during creation of " << dir;
+    }
+
+    const TString name = dir.GetName();
+    if (mkdirat(stagingFd, name.c_str(), mode) != 0) {
+        ythrow TIoSystemError() << "could not create directory " << dir;
+    }
+    Y_DEFER {
+        unlinkat(stagingFd, name.c_str(), AT_REMOVEDIR);
+    };
+
+    const int dirFd = OpenDir(stagingFd, name, O_NOFOLLOW);
+    Y_DEFER {
+        close(dirFd);
+    };
+    if (fchmod(dirFd, mode) != 0) {
+        ythrow TIoSystemError() << "could not change mode of directory " << dir;
+    }
+
+    MoveDirNoReplace(stagingFd, parentFd, dir);
+}
+
+void MakeDirsWithMode(const TFsPath& dir, int mode, int parentMode) {
+    if (dir.Exists()) {
+        return;
+    }
+    MakeDirsWithMode(dir.Parent(), parentMode, parentMode);
+    MakeDirWithMode(dir, mode);
+}
+
+void CreateSpillingRoot(const TFsPath& root) {
+    MakeDirsWithMode(root, SHARED_ROOT_MODE, MODE0755);
+}
+#else
+void CreateSpillingRoot(const TFsPath& root) {
+    root.MkDirs();
+}
+#endif
 
 #define LOG_D(s) LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, s)
 #define LOG_I(s) LOG_INFO_S(*TlsActivationContext,  NKikimrServices::KQP_COMPUTE, s)
@@ -267,7 +367,9 @@ private:
                 throw TIoException() << SessionRoot_ << " is a symlink, can not start Spilling Service";
             }
             SessionRoot_.ForceDelete();
-            // SpillingRoot_ must already exist, create only the directory of this session inside it
+            if (!Config_.RequireExistingRoot) {
+                CreateSpillingRoot(SessionRoot_.Parent());
+            }
             SessionRoot_.MkDir(DIR_MODE);
         } catch (const yexception& e) {
             const TString root = SessionRoot_.GetPath();

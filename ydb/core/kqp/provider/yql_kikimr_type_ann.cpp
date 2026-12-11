@@ -947,6 +947,10 @@ namespace {
     {
         const auto& flags = config.FeatureFlags;
         if (column.DefaultExpression->Stored) {
+            if (!config.GetEnableIndexStreamWrite()) {
+                ctx.AddError(TIssue(ctx.GetPosition(pos), "STORED GENERATED columns require EnableIndexStreamWrite"));
+                return false;
+            }
             if (flags.GetEnableGeneratedStored()) {
                 return true;
             }
@@ -991,11 +995,6 @@ namespace {
 
         if (expressionColumns.empty()) {
             return IGraphTransformer::TStatus::Ok;
-        }
-
-        if (!generatedColumns.empty() && !sessionCtx.Config().GetEnableIndexStreamWrite()) {
-            ctx.AddError(TIssue(ctx.GetPosition(create.Pos()), "Generated columns require EnableIndexStreamWrite"));
-            return IGraphTransformer::TStatus::Error;
         }
 
         THashSet<TString> keyColumns(meta.KeyColumnNames.begin(), meta.KeyColumnNames.end());
@@ -3127,10 +3126,6 @@ private:
         const THashSet<TString>& changedColumns, TExprContext& ctx)
     {
         const auto& config = SessionCtx->Config();
-        if (!config.GetEnableIndexStreamWrite()) {
-            ctx.AddError(TIssue(ctx.GetPosition(addedColumns.front()->Pos()), "Generated columns require EnableIndexStreamWrite"));
-            return TStatus::Error;
-        }
 
         THashSet<TString> generatedColumns;
         TVector<const TItemExprType*> rowTypeItems;

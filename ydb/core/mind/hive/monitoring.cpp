@@ -5,6 +5,7 @@
 #include <library/cpp/html/pcdata/pcdata.h>
 #include <util/string/vector.h>
 #include <ydb/core/tablet_flat/flat_executor_counters.h>
+#include <ydb/core/base/mon_auth.h>
 #include <ydb/core/protos/counters_keyvalue.pb.h>
 #include "hive_impl.h"
 #include "hive_schema.h"
@@ -103,14 +104,25 @@ static TString GetTabletInfoLink(ui64 hiveId, TFullTabletId tabletId) {
     return str;
 }
 
-// standard pages of the Hive tablet itself (as the standard tablet page links them) plus page-specific links,
-// shown at the top of every Hive page; Hive pages live under /tablets/app, hence the ../ prefix
-static TString GetHivePagesLine(ui64 hiveId, const TString& extraLinks = {}) {
+// Keep links relative to the monitoring node, including a /node/<id> proxy prefix.
+// PathInfo is the tablet suffix (/app or /app/secure), not the full request URL.
+static TString GetTabletMonRoot(const NMon::TEvRemoteHttpInfo* event) {
+    TString root;
+    for (char ch : event->PathInfo()) {
+        if (ch == '/') {
+            root += "../";
+        }
+    }
+    return root;
+}
+
+static TString GetHivePagesLine(ui64 hiveId, const NMon::TEvRemoteHttpInfo* event, const TString& extraLinks = {}) {
+    const TString root = GetTabletMonRoot(event);
     TStringBuilder str;
-    str << "<p>Hive pages: <a href='../tablets/app?TabletID=" << hiveId << "'>App</a>"
-        << " | <a href='../tablets/counters?TabletID=" << hiveId << "'>Counters</a>"
-        << " | <a href='../tablets/executorInternals?TabletID=" << hiveId << "'>Executor DB internals</a>"
-        << " | <a href='../tablets?SsId=" << hiveId << "'>State Storage</a>";
+    str << "<p>Hive pages: <a href='?TabletID=" << hiveId << "'>App</a>"
+        << " | <a href='" << root << "tablets/counters?TabletID=" << hiveId << "'>Counters</a>"
+        << " | <a href='" << root << "tablets/executorInternals?TabletID=" << hiveId << "'>Executor DB internals</a>"
+        << " | <a href='" << root << "tablets?SsId=" << hiveId << "'>State Storage</a>";
     if (extraLinks) {
         str << " | " << extraLinks;
     }
@@ -155,13 +167,15 @@ public:
     };
 
     const TActorId Source;
+    THolder<NMon::TEvRemoteHttpInfo> Event;
 
     TMap<ui64, TTabletInfo> TabletInfo;
     TMap<ui32, TNodeInfo> NodeInfo;
 
-    TTxMonEvent_DbState(const TActorId &source, TSelf *hive)
+    TTxMonEvent_DbState(const TActorId &source, NMon::TEvRemoteHttpInfo::TPtr& ev, TSelf *hive)
         : TBase(hive)
         , Source(source)
+        , Event(ev->Release())
     {}
 
     TTxType GetTxType() const override { return NHive::TXTYPE_MON_DB_STATE; }
@@ -216,7 +230,7 @@ public:
     }
 
     void RenderHTMLPage(IOutputStream &out) {
-        out << GetHivePagesLine(Self->TabletID());
+        out << GetHivePagesLine(Self->TabletID(), Event.Get());
         HTML(out) {
              UL_CLASS("nav nav-tabs") {
                  LI_CLASS("active") {
@@ -245,7 +259,7 @@ public:
                                  const ui64 tabletId = tabletPair.first;
                                  const auto &x = tabletPair.second;
                                  TABLER() {
-                                      out << "<td data-text='" << index << "'>" << "<a href=\"../tablets?TabletID="
+                                      out << "<td data-text='" << index << "'>" << "<a href=\"" << GetTabletMonRoot(Event.Get()) << "tablets?TabletID="
                                                   << tabletId << "\">"
                                                   << TTabletTypes::TypeToStr((TTabletTypes::EType)x.TabletType)
                                                   << "</a></td>";
@@ -254,7 +268,7 @@ public:
                                       TABLED_CLASS(x.LeaderNode ? "" : "warning")
                                              {out << x.LeaderNode;}
                                       TABLED() {out << ETabletStateName(x.TabletState);}
-                                      TABLED() {out << " <a href=\"../tablets?SsId="
+                                      TABLED() {out << " <a href=\"" << GetTabletMonRoot(Event.Get()) << "tablets?SsId="
                                                   << tabletId << "\">"
                                                   << "<span class=\"glyphicon glyphicon-tasks\""
                                                   << " title=\"State Storage\"/>"
@@ -370,7 +384,7 @@ public:
         std::sort(tabletIdIndex.begin(), tabletIdIndex.end(), [](const auto& tab1, const auto& tab2) -> bool { return tab1.first < tab2.first; });
 
         out << "<script>$('.container').css('width', 'auto');</script>";
-        out << GetHivePagesLine(Self->TabletID());
+        out << GetHivePagesLine(Self->TabletID(), Event.Get());
         out << "<table class='table table-sortable'>";
         out << "<thead>";
         out << "<tr><th>Tablet</th><th>ID</th><th>Generation</th><th>Node</th><th>State</th><th>VolatileState</th><th>LastAlive</th><th>Restarts</th><th>BootState</th><th>Weight</th><th>Resources</th>"
@@ -395,7 +409,7 @@ public:
             TFullTabletId tabletId = x.GetFullTabletId();
             x.UpdateWeight();
             out << "<tr>";
-            out << "<td data-text='" << TTabletTypes::TypeToStr(x.GetLeader().Type) << "'><a href=\"../tablets?TabletID="
+            out << "<td data-text='" << TTabletTypes::TypeToStr(x.GetLeader().Type) << "'><a href=\"" << GetTabletMonRoot(Event.Get()) << "tablets?TabletID="
                 << tabletId.first << "\">"
                 << TTabletTypes::TypeToStr(x.GetLeader().Type)
                 << "</a></td>";
@@ -420,7 +434,7 @@ public:
             out << "<td>" << Sprintf("%.9f", x.Weight) << "</td>";
             out << "<td>" << GetResourceValuesText(x) << "</td>";
             out << "<td>" << x.GetTabletAllowedMetricIds() << "</td>";
-            out << "<td><a href='../tablets?SsId=" << tabletId.first << "'><span class='glyphicon glyphicon-tasks' title='State Storage'/></a></td>";
+            out << "<td><a href='" << GetTabletMonRoot(Event.Get()) << "tablets?SsId=" << tabletId.first << "'><span class='glyphicon glyphicon-tasks' title='State Storage'/></a></td>";
             out << "</tr>";
         }
         out << "</tbody></table>";
@@ -461,7 +475,7 @@ public:
 
     void RenderHTMLPage(IOutputStream &out) {
         out << "<script>$('.container').css('width', 'auto');</script>";
-        out << GetHivePagesLine(Self->TabletID());
+        out << GetHivePagesLine(Self->TabletID(), Event.Get());
         out << "<table class='table table-sortable'>";
         out << "<thead>";
         out << "<tr><th>NodeId</th><th>Local</th><th>Domains</th><th>TabletsScheduled</th><th>TabletsRunning</th>"
@@ -584,7 +598,7 @@ public:
 
     void RenderHTMLPage(IOutputStream &out) {
         out << "<script>$('.container').css('width', 'auto');</script>";
-        out << GetHivePagesLine(Self->TabletID());
+        out << GetHivePagesLine(Self->TabletID(), Event.Get());
         out << "<table class='table table-sortable'>";
         out << "<thead>";
         out << "<tr>";
@@ -632,18 +646,16 @@ public:
             }
             out << "<td>" << domainInfo.TabletsTotal << "</td>";
             if (domainInfo.Stopped) {
-                out << "<td><form method='POST'>";
+                out << "<td><form method='POST' action='?TabletID=" << Self->HiveId << "&page=StopDomain'>";
                 out << "<input type='hidden' name='TabletID' value='" << Self->HiveId << "'/>";
-                out << "<input type='hidden' name='page' value='StopDomain'/>";
                 out << "<input type='hidden' name='ss' value='" << domainKey.first << "'/>";
                 out << "<input type='hidden' name='path' value='" << domainKey.second << "'/>";
                 out << "<input type='hidden' name='stop' value='0'/>";
                 out << "<button type='submit'>Resume</button>";
                 out << "</form></td>";
             } else {
-                out << "<td><form method='POST'>";
+                out << "<td><form method='POST' action='?TabletID=" << Self->HiveId << "&page=StopDomain'>";
                 out << "<input type='hidden' name='TabletID' value='" << Self->HiveId << "'/>";
-                out << "<input type='hidden' name='page' value='StopDomain'/>";
                 out << "<input type='hidden' name='ss' value='" << domainKey.first << "'/>";
                 out << "<input type='hidden' name='path' value='" << domainKey.second << "'/>";
                 out << "<input type='hidden' name='stop' value='1'/>";
@@ -702,7 +714,7 @@ public:
         Sort(tabletIdIndex);
 
         out << "<head></head><body>";
-        out << GetHivePagesLine(Self->TabletID());
+        out << GetHivePagesLine(Self->TabletID(), Event.Get());
 
         out << "<table class='table table-sortable'>";
         out << "<thead>";
@@ -728,7 +740,7 @@ public:
             ui64 index = EqualRange(tabletIdIndex.begin(), tabletIdIndex.end(), id).first - tabletIdIndex.begin();
 
             out << "<tr>";
-            out << "<td data-text='" << index << "'><a href='../tablets?TabletID=" << id << "'>" << id << "</a>" << GetTabletInfoIcon(Self->TabletID(), id) << "</td>";
+            out << "<td data-text='" << index << "'><a href='" << GetTabletMonRoot(Event.Get()) << "tablets?TabletID=" << id << "'>" << id << "</a>" << GetTabletInfoIcon(Self->TabletID(), id) << "</td>";
             out << GetResourceValuesHtml(tablet.GetResourceValues());
             out << "<td>" << tablet.GetUsageImpact() << "</td>";
             out << "<td>" << (tablet.IsPinnedToNode() ? "pinned" : (tablet.IsHighImpact() ? "high-impact" : "")) << "</td>";
@@ -1434,7 +1446,7 @@ public:
 
     void RenderHTMLPage(IOutputStream& out, const TActorContext&/* ctx*/) {
         out << "<head></head><body>";
-        out << GetHivePagesLine(Self->TabletID());
+        out << GetHivePagesLine(Self->TabletID(), Event.Get());
         out << "<style>.tooltip-inner { max-width: 60vw; text-align: left; }</style>";
         out << "<script>$('.container > h2').html('Settings');</script>";
         out << "<div class='form-group'>";
@@ -3957,26 +3969,26 @@ public:
             Error = "Cannot migrate to root hive";
             return true;
         }
+        auto ev = std::make_unique<TEvHive::TEvInitMigration>();
+        if (Event->ExtendedQuery && Event->ExtendedQuery->HasPostContent()) {
+            NJson::TJsonValue params;
+            if (!NJson::ReadJsonTree(Event->ExtendedQuery->GetPostContent(), &params) || !params.IsMap()) {
+                Error = "Invalid json in body";
+                return true;
+            }
+            try {
+                NProtobufJson::Json2Proto(params, ev->Record);
+            } catch (const yexception&) {
+                Error = "Bad request";
+                return true;
+            }
+        }
         TActorId waitActorId;
         TInitMigrationWaitActor* waitActor = nullptr;
         if (Wait) {
             waitActor = new TInitMigrationWaitActor(Source, Self);
             waitActorId = ctx.RegisterWithSameMailbox(waitActor);
             Self->SubActors.emplace_back(waitActor);
-        }
-        auto ev = std::make_unique<TEvHive::TEvInitMigration>();
-        if (Event->ExtendedQuery && Event->ExtendedQuery->HasPostContent()) {
-            NJson::TJsonValue params;
-            if (!NJson::ReadJsonTree(Event->ExtendedQuery->GetPostContent(), &params)) {
-                Error = "Invalid json in body";
-                return true;
-            }
-            try {
-                NProtobufJson::Json2Proto(params, ev->Record);
-            } catch (yexception e) {
-                Error = "Bad request";
-                return true;
-            }
         }
         YDB_LOG_INFO("Hive UI: migration requested",
             {"logPrefix", GetLogPrefix()},
@@ -4539,6 +4551,7 @@ public:
     NJson::TJsonValue Result;
 
     bool Html = false;
+    bool SecureTabletApp = false;
 
     TTxMonEvent_TabletInfo(const TActorId& source, NMon::TEvRemoteHttpInfo::TPtr& ev, TSelf* hive)
         : TBase(hive)
@@ -4779,6 +4792,7 @@ public:
         TLeaderTabletInfo* tablet = Self->FindTablet(TabletId);
         if (tablet != nullptr) {
             Result = MakeFrom(*tablet);
+            SecureTabletApp = HasTabletDevUiSecureSubtree(AppData(), tablet->Type);
         } else {
             Result["error"] = "Not found";
         }
@@ -4865,13 +4879,13 @@ public:
             out << "<p>Tablet " << TabletId << ": " << EncodeHtmlPcdata(Result["error"].GetStringRobust()) << "</p>";
         } else {
             out << "<h3>Tablet " << TabletId << " " << EncodeHtmlPcdata(Result["Type"].GetStringRobust()) << "</h3>";
-            // the same pages the standard tablet page (tablet_flat_executed.cpp) links to; Hive pages live under /tablets/app
-            out << "<p>Tablet pages: <a href='../tablets?TabletID=" << TabletId << "'>Tablet</a>"
-                << " | <a href='../tablets/app?TabletID=" << TabletId << "'>App</a>"
-                << " | <a href='../tablets/counters?TabletID=" << TabletId << "'>Counters</a>"
-                << " | <a href='../tablets/executorInternals?TabletID=" << TabletId << "'>Executor DB internals</a>"
-                << " | <a href='../tablets?SsId=" << TabletId << "'>State Storage</a></p>";
-            out << GetHivePagesLine(Self->TabletID(), TStringBuilder()
+            // The same pages the standard tablet page (tablet_flat_executed.cpp) links to.
+            out << "<p>Tablet pages: <a href='" << GetTabletMonRoot(Event.Get()) << "tablets?TabletID=" << TabletId << "'>Tablet</a>"
+                << " | <a href='" << GetTabletMonRoot(Event.Get()) << "tablets/app" << (SecureTabletApp ? "/secure" : "") << "?TabletID=" << TabletId << "'>App</a>"
+                << " | <a href='" << GetTabletMonRoot(Event.Get()) << "tablets/counters?TabletID=" << TabletId << "'>Counters</a>"
+                << " | <a href='" << GetTabletMonRoot(Event.Get()) << "tablets/executorInternals?TabletID=" << TabletId << "'>Executor DB internals</a>"
+                << " | <a href='" << GetTabletMonRoot(Event.Get()) << "tablets?SsId=" << TabletId << "'>State Storage</a></p>";
+            out << GetHivePagesLine(Self->TabletID(), Event.Get(), TStringBuilder()
                 << "<a href='?TabletID=" << Self->TabletID() << "&page=Events&kind=tablet'>All recent tablet events</a>"
                 << " | <a href='?TabletID=" << Self->TabletID() << "&page=TabletInfo&tablet=" << TabletId << "'>JSON</a>");
             RenderFields(out, Result, "Leader");
@@ -5224,7 +5238,7 @@ public:
         out << "<head>";
         out << "<script>$('.container').toggleClass('container container-fluid').css('padding-left', '5%') .css('padding-right', '5%');</script>";
         out << "</head><body>";
-        out << GetHivePagesLine(Self->TabletID());
+        out << GetHivePagesLine(Self->TabletID(), Event.Get());
 
         out << "<table class='table'>";
         out << "<thead>";
@@ -5250,7 +5264,7 @@ public:
                 } else {
                     out << "<tr>";
                 }
-                out << "<td><a href='../tablets?TabletID=" << id << "'>" << id << "</a></td>";
+                out << "<td><a href='" << GetTabletMonRoot(Event.Get()) << "tablets?TabletID=" << id << "'>" << id << "</a></td>";
                 out << "<td>" << channel << "</td>";
                 out << "<td>" << group << "</td>";
                 out << "<td>" << tabletChannelGenRowset.GetValue<Schema::TabletChannelGen::Generation>() << "</td>";
@@ -5368,7 +5382,7 @@ public:
 
     void RenderHTMLPage(IOutputStream &out) {
         out << "<script>$('.container').css('width', 'auto');</script>";
-        out << GetHivePagesLine(Self->TabletID());
+        out << GetHivePagesLine(Self->TabletID(), Event.Get());
 
         if (Kinds) {
             out << "<p><a href=\"?TabletID=" << Self->HiveId << "&page=Storage&kinds=false\">Turn off kinds grouping</a></p>";
@@ -5478,7 +5492,7 @@ public:
         out << "</style>";
         out << "</head>";
         out << "<body>";
-        out << GetHivePagesLine(Self->TabletID());
+        out << GetHivePagesLine(Self->TabletID(), Event.Get());
         out << "<table class='table simple-table2'>";
         out << "<thead>";
         out << "<tr><th>Id</th><th>Description</th><th>Started at</th><th>Stop</th></tr>";
@@ -5530,7 +5544,7 @@ public:
 
     void RenderHTMLPage(IOutputStream& out) {
         out << "<body>";
-        out << GetHivePagesLine(Self->TabletID());
+        out << GetHivePagesLine(Self->TabletID(), Event.Get());
         out << "<h3>Storage pools being shrunk</h3>";
         bool anyPool = false;
         for (const auto& [name, pool] : Self->StoragePools) {
@@ -5614,7 +5628,7 @@ public:
         out << "</style>";
         out << "</head>";
         out << "<body>";
-        out << GetHivePagesLine(Self->TabletID());
+        out << GetHivePagesLine(Self->TabletID(), Event.Get());
         out << "<table class='table simple-table2'>";
         out << "<thead>";
         out << "<tr><th>Timestamp</th><th>User</th><th>Description</th></tr>";
@@ -5744,7 +5758,7 @@ public:
         out << "</style>";
         out << "</head>";
         out << "<body>";
-        out << GetHivePagesLine(Self->TabletID());
+        out << GetHivePagesLine(Self->TabletID(), Event.Get());
         out << "<p>Recent events kept in memory since Hive start: last " << THive::RECENT_NODE_EVENTS_SIZE << " node events and last "
             << THive::RECENT_TABLET_EVENTS_SIZE << " tablet events, merged by time. "
             << "Filter: <a href='?TabletID=" << Self->TabletID() << "&page=Events'>all</a> | "
@@ -5980,7 +5994,7 @@ public:
                 << " | <a href='/node/" << NodeId << "/actors/nodewarden'>Node warden</a>"
                 << " | <a href='/node/" << NodeId << "/counters'>Counters</a>";
             out << "</p>";
-            out << GetHivePagesLine(Self->TabletID(), TStringBuilder()
+            out << GetHivePagesLine(Self->TabletID(), Event.Get(), TStringBuilder()
                 << "<a href='?TabletID=" << Self->TabletID() << "&page=Events&kind=node'>All recent node events</a>"
                 << " | <a href='?TabletID=" << Self->TabletID() << "&page=NodeInfo&node=" << NodeId << "&format=json'>JSON</a>");
             out << "<table class='table simple-table2'>";
@@ -6050,7 +6064,7 @@ public:
     bool Execute(TTransactionContext&, const TActorContext& ctx) override {
         TStringStream out;
         out << "<div>";
-        out << GetHivePagesLine(Self->TabletID());
+        out << GetHivePagesLine(Self->TabletID(), Event.Get());
         out << "<form id='dynamicForm' method='POST'>";
         out << R"(
             <div class="form-group">
@@ -6080,6 +6094,8 @@ public:
                 </select>
                 <input type="text" id="custom_page" name="custom_page"
                        style='display:none'>
+                <p id="migrationHelp" style="display:none">InitMigration sends JSON. To filter the migration,
+                    add a custom parameter named MigrationFilter with a JSON object as its value.</p>
             </div>
         )";
 
@@ -6115,6 +6131,7 @@ public:
                 function toggleCustomInput() {
                     const pageSelect = document.getElementById('page');
                     const customInput = document.getElementById('custom_page');
+                    document.getElementById('migrationHelp').style.display = pageSelect.value === 'InitMigration' ? 'block' : 'none';
 
                     if (pageSelect.value === 'other') {
                         customInput.style.display = 'block';
@@ -6175,17 +6192,37 @@ public:
                 }
 
                 function sendPostRequest(data) {
-                    $.ajax({
+                    const options = {
                         url: ('?TabletID=' + hiveId),
                         method: 'POST',
                         data: data,
+                        dataType: 'json',
                         success: function(d) {
                             alert(JSON.stringify(d));
                         },
-                        error: function(d) {
-                            alert(JSON.stringify(d));
+                        error: function(xhr) {
+                            const response = xhr.responseJSON;
+                            alert(response && response.error ? response.error : 'Request failed (HTTP ' + xhr.status + ')');
                         }
-                    });
+                    };
+                    if (data.page === 'InitMigration') {
+                        options.url = '?' + $.param({TabletID: hiveId, page: data.page, wait: data.wait});
+                        options.contentType = 'application/json';
+                        try {
+                            const body = {};
+                            if (data.MigrationFilter) {
+                                body.MigrationFilter = JSON.parse(data.MigrationFilter);
+                                if (!body.MigrationFilter || typeof body.MigrationFilter !== 'object' || Array.isArray(body.MigrationFilter)) {
+                                    throw new Error('Expected object');
+                                }
+                            }
+                            options.data = JSON.stringify(body);
+                        } catch (error) {
+                            alert('MigrationFilter must be a JSON object');
+                            return;
+                        }
+                    }
+                    $.ajax(options);
                 }
             </script>
         )";
@@ -6236,7 +6273,7 @@ void THive::CreateEvMonitoring(NMon::TEvRemoteHttpInfo::TPtr& ev, const TActorCo
     if (page == "MemStateDomains")
         return Execute(new TTxMonEvent_MemStateDomains(ev->Sender, ev, this), ctx);
     if (page == "DbState")
-        return Execute(new TTxMonEvent_DbState(ev->Sender, this), ctx);
+        return Execute(new TTxMonEvent_DbState(ev->Sender, ev, this), ctx);
     if (page == "SetDown") {
         TNodeId nodeId = FromStringWithDefault<TNodeId>(cgi.Get("node"), 0);
         return Execute(new TTxMonEvent_SetDown(ev->Sender, nodeId, FromStringWithDefault<i32>(cgi.Get("down"), 0) != 0, this, ev), ctx);
@@ -6299,6 +6336,7 @@ void THive::CreateEvMonitoring(NMon::TEvRemoteHttpInfo::TPtr& ev, const TActorCo
             TTabletId tabletId = FromStringWithDefault<TTabletId>(cgi.Get("tablet"), 0);
             return Execute(new TTxMonEvent_ResetTablet(ev->Sender, tabletId, GetMonUserForLog(httpInfo), this), ctx);
         }
+        return;
     }
     if (page == "DeleteTablet") {
         if (IsSafeOperation(ev, ctx)) {
@@ -6361,6 +6399,8 @@ void THive::CreateEvMonitoring(NMon::TEvRemoteHttpInfo::TPtr& ev, const TActorCo
             ctx.RegisterWithSameMailbox(new TUpdateResourcesActor(ev->Sender, SelfId(), metrics));
             return;
         }
+        ctx.Send(ev->Sender, MakeRawHttpEvent(THttpStatus::NOT_FOUND, R"({"error":"Tablet not found"})"));
+        return;
     }
     if (page == "Storage") {
         return Execute(new TTxMonEvent_Storage(ev->Sender, ev, this), ctx);
@@ -6388,6 +6428,10 @@ void THive::CreateEvMonitoring(NMon::TEvRemoteHttpInfo::TPtr& ev, const TActorCo
     }
     if (page == "NodeInfo") {
         return Execute(new TTxMonEvent_NodeInfo(ev->Sender, ev, this), ctx);
+    }
+    if (!page.empty()) {
+        ctx.Send(ev->Sender, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, R"({"error":"Unknown Hive page or operation"})"));
+        return;
     }
     return Execute(new TTxMonEvent_Landing(ev->Sender, ev, this), ctx);
 }

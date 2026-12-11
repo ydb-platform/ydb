@@ -11396,6 +11396,35 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         MakeSureTabletIsUp(runtime, tablet2, 0);
     }
 
+    Y_UNIT_TEST(TestMonRoutingErrors) {
+        TTestBasicRuntime runtime(1, false);
+        Setup(runtime, true, 1);
+        const ui64 hiveTablet = MakeDefaultHiveID();
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive), &CreateDefaultHive);
+        MakeSureTabletIsUp(runtime, hiveTablet, 0);
+        const TActorId sender = runtime.AllocateEdgeActor();
+
+        auto error = [&](const TString& query, TStringBuf status) {
+            runtime.SendToPipe(hiveTablet, sender, new NMon::TEvRemoteHttpInfo("/app?" + query, HTTP_METHOD_POST),
+                0, GetPipeConfigWithRetries());
+            const auto response = runtime.GrabEdgeEventRethrow<NMon::TEvRemoteBinaryInfoRes>(sender);
+            const auto& http = response->Get()->Blob;
+            UNIT_ASSERT_STRING_CONTAINS(http, TStringBuilder() << "HTTP/1.1 " << status << "\r\n");
+            UNIT_ASSERT_STRING_CONTAINS(http, "Content-Type: application/json");
+            NJson::TJsonValue result;
+            UNIT_ASSERT_C(NJson::ReadJsonTree(http.substr(http.find("\r\n\r\n") + 4), &result), http);
+            UNIT_ASSERT(result.Has("error"));
+        };
+        error("page=NoSuchHiveOperation", "400 Bad Request");
+        error("page=UpdateResources&tablet=1", "404 Not Found");
+        error("page=UpdateResources", "404 Not Found");
+        error("page=ResetTablet", "400 Bad Request");
+
+        runtime.SendToPipe(hiveTablet, sender, new NMon::TEvRemoteHttpInfo(TStringBuilder() << "/app?TabletID=" << hiveTablet), 0, GetPipeConfigWithRetries());
+        const auto landing = runtime.GrabEdgeEventRethrow<NMon::TEvRemoteHttpInfoRes>(sender);
+        UNIT_ASSERT_STRING_CONTAINS(landing->Get()->Html, "runningTablets");
+    }
+
     Y_UNIT_TEST(TestMonResumeTabletTxType) {
         TTestBasicRuntime runtime(1, false);
         Setup(runtime, true);

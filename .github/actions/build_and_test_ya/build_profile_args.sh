@@ -7,12 +7,10 @@ if [[ -n "$BUILD_PROFILE" ]]; then
     exit 1
   fi
 
-  profile_dir=$(mktemp -d)
+  profile_dir="$TMP_DIR/build-profile"
   python3 -I "$BUILD_PROFILES_SNAPSHOT" "$BUILD_PROFILE" --output-dir "$profile_dir"
   mapfile -t profile_args < "$profile_dir/args"
-  params+=("${profile_args[@]}")
   DASHBOARD_SANITIZER=$(<"$profile_dir/sanitize")
-  rm -r -- "$profile_dir"
 else
   case "$BUILD_PRESET" in
     debug)

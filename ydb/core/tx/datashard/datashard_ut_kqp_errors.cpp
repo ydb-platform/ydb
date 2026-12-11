@@ -170,6 +170,16 @@ Y_UNIT_TEST(ProposeErrorEvWrite) {
          NYql::TIssuesIds::KIKIMR_OPERATION_ABORTED,
          "Operation aborted.");
 
+    test(NKikimrDataEvents::TEvWriteResult::STATUS_ABORTED_NOT_FATAL,
+         Ydb::StatusIds::UNAVAILABLE,
+         NYql::TIssuesIds::KIKIMR_TEMPORARILY_UNAVAILABLE,
+         "Commit attempt aborted");
+
+    test(NKikimrDataEvents::TEvWriteResult::STATUS_UNDETERMINED,
+         Ydb::StatusIds::UNDETERMINED,
+         NYql::TIssuesIds::KIKIMR_OPERATION_STATE_UNKNOWN,
+         "Transaction state unknown");
+
     test(NKikimrDataEvents::TEvWriteResult::STATUS_INTERNAL_ERROR,
          Ydb::StatusIds::INTERNAL_ERROR,
          NYql::TIssuesIds::KIKIMR_INTERNAL_ERROR,

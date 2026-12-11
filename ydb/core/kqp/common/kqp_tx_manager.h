@@ -8,6 +8,7 @@
 #include <ydb/core/util/ulid.h>
 #include <ydb/library/mkql_proto/protos/minikql.pb.h>
 #include <ydb/core/protos/data_events.pb.h>
+#include <ydb/public/api/protos/ydb_status_codes.pb.h>
 
 
 namespace NKikimr {
@@ -207,6 +208,34 @@ public:
     virtual TCommitInfo GetCommitInfo() = 0;
 
     virtual bool ConsumeCommitResult(ui64 shardId) = 0;
+
+    enum class ECommitRetryState {
+        NOT_COMMITTED,
+        UNDETERMINED,
+        COMMITTED,
+        FATAL_ABORTED,
+    };
+
+    struct TCommitRetryResult {
+        ECommitRetryState State;
+        ui64 CommittedTxId = 0;
+        const NKikimrDataEvents::TEvWriteResult* FatalError = nullptr;
+    };
+
+    // Register the original participants before sending PREPARE. The return
+    // value is MayHaveCommittedBefore for this attempt.
+    virtual bool StartCommitAttempt(ui64 txId, THashSet<ui64> participants) = 0;
+    virtual void MarkCommitAttemptProposed(ui64 txId) = 0;
+    // Only definitive evidence that the proposal could not reach planning.
+    virtual void MarkCommitAttemptNotPlanned(ui64 txId) = 0;
+    // The caller filters obsolete cookies. Accepts errors from the current
+    // PREPARE and results after proposal, including historical results via any
+    // current shard. Returns true for the first COMPLETED for (TxId, Origin).
+    virtual bool ConsumeCommitAttemptResult(const NKikimrDataEvents::TEvWriteResult& result) = 0;
+    // Choose the final result after the caller has collected all available responses.
+    virtual TCommitRetryResult GetCommitRetryResult() const = 0;
+    // Called when another attempt is required but the retry budget is exhausted.
+    virtual Ydb::StatusIds::StatusCode GetCommitRetryLimitStatus() const = 0;
 
     virtual const THashSet<ui64>& StartRollback() = 0;
     virtual bool ConsumeRollbackResult(ui64 shardId) = 0;

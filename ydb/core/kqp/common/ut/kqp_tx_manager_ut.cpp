@@ -742,6 +742,186 @@ Y_UNIT_TEST_SUITE(TxManagerPessimisticLock) {
     }
 }
 
+Y_UNIT_TEST_SUITE(TxManagerCommitRetry) {
+    using TWriteResult = NKikimrDataEvents::TEvWriteResult;
+    using EState = IKqpTransactionManager::ECommitRetryState;
+
+    TWriteResult MakeResult(ui64 txId, ui64 origin, TWriteResult::EStatus status) {
+        TWriteResult result;
+        result.SetTxId(txId);
+        result.SetOrigin(origin);
+        result.SetStatus(status);
+        return result;
+    }
+
+    Y_UNIT_TEST(CompletedRequiresAllOriginsOfOneAttempt) {
+        struct TCase {
+            ui64 SecondTxId;
+            ui64 SecondOrigin;
+            bool NewConfirmation;
+        };
+        const TCase cases[] = {
+            {1, 10, false}, // Two descendants reported the same historical result.
+            // Synthetic input to check that the collector keeps attempts separate
+            // even if it is given confirmations from more than one attempt.
+            {2, 20, true},  // Two attempts each provided only one confirmation.
+        };
+        for (const auto& test : cases) {
+            auto manager = CreateKqpTransactionManager();
+            UNIT_ASSERT(!manager->StartCommitAttempt(1, {10, 20}));
+            manager->MarkCommitAttemptProposed(1);
+            UNIT_ASSERT(manager->StartCommitAttempt(2, {20, 30}));
+            manager->MarkCommitAttemptProposed(2);
+            UNIT_ASSERT(manager->ConsumeCommitAttemptResult(MakeResult(1, 10, TWriteResult::STATUS_COMPLETED)));
+            UNIT_ASSERT_VALUES_EQUAL(
+                manager->ConsumeCommitAttemptResult(MakeResult(test.SecondTxId, test.SecondOrigin, TWriteResult::STATUS_COMPLETED)),
+                test.NewConfirmation);
+            UNIT_ASSERT(manager->GetCommitRetryResult().State == EState::UNDETERMINED);
+
+            UNIT_ASSERT(manager->ConsumeCommitAttemptResult(MakeResult(1, 20, TWriteResult::STATUS_COMPLETED)));
+            const auto outcome = manager->GetCommitRetryResult();
+            UNIT_ASSERT(outcome.State == EState::COMMITTED);
+            UNIT_ASSERT_VALUES_EQUAL(outcome.CommittedTxId, 1);
+        }
+    }
+
+    Y_UNIT_TEST(NonFatalAbortOnlyResolvesItsOwnAttempt) {
+        for (const bool firstAttemptUnknown : {false, true}) {
+            auto manager = CreateKqpTransactionManager();
+            UNIT_ASSERT(!manager->StartCommitAttempt(1, {10, 20}));
+            manager->MarkCommitAttemptProposed(1);
+            if (!firstAttemptUnknown) {
+                manager->MarkCommitAttemptNotPlanned(1);
+            }
+
+            UNIT_ASSERT_VALUES_EQUAL(manager->StartCommitAttempt(2, {20, 30}), firstAttemptUnknown);
+            manager->MarkCommitAttemptProposed(2);
+            const auto abort = MakeResult(2, 20, TWriteResult::STATUS_ABORTED_NOT_FATAL);
+            manager->ConsumeCommitAttemptResult(abort);
+            manager->ConsumeCommitAttemptResult(abort);
+            UNIT_ASSERT(manager->GetCommitRetryResult().State == EState::UNDETERMINED);
+
+            manager->ConsumeCommitAttemptResult(MakeResult(2, 30, TWriteResult::STATUS_ABORTED_NOT_FATAL));
+            const auto expectedState = firstAttemptUnknown ? EState::UNDETERMINED : EState::NOT_COMMITTED;
+            UNIT_ASSERT(manager->GetCommitRetryResult().State == expectedState);
+            UNIT_ASSERT_VALUES_EQUAL(manager->GetCommitRetryLimitStatus(),
+                firstAttemptUnknown ? Ydb::StatusIds::UNDETERMINED : Ydb::StatusIds::UNAVAILABLE);
+            UNIT_ASSERT_VALUES_EQUAL(manager->StartCommitAttempt(3, {30, 40}), firstAttemptUnknown);
+        }
+    }
+
+    Y_UNIT_TEST(RetryLimitIncludesLastAttempt) {
+        struct TCase {
+            bool Proposed;
+            bool DefinitelyNotPlanned;
+            Ydb::StatusIds::StatusCode Expected;
+        };
+        const TCase cases[] = {
+            {false, false, Ydb::StatusIds::UNAVAILABLE},
+            {true, false, Ydb::StatusIds::UNDETERMINED},
+            {true, true, Ydb::StatusIds::UNAVAILABLE},
+        };
+        for (const auto& test : cases) {
+            auto manager = CreateKqpTransactionManager();
+            UNIT_ASSERT(!manager->StartCommitAttempt(1, {10, 20}));
+            manager->MarkCommitAttemptProposed(1);
+            manager->ConsumeCommitAttemptResult(MakeResult(1, 10, TWriteResult::STATUS_ABORTED_NOT_FATAL));
+            manager->ConsumeCommitAttemptResult(MakeResult(1, 20, TWriteResult::STATUS_ABORTED_NOT_FATAL));
+
+            UNIT_ASSERT(!manager->StartCommitAttempt(2, {20, 30}));
+            if (test.Proposed) {
+                manager->MarkCommitAttemptProposed(2);
+            }
+            if (test.DefinitelyNotPlanned) {
+                manager->MarkCommitAttemptNotPlanned(2);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(manager->GetCommitRetryLimitStatus(), test.Expected);
+        }
+    }
+
+    Y_UNIT_TEST(RetryLimitUsesLateHistoricalAbort) {
+        auto manager = CreateKqpTransactionManager();
+        UNIT_ASSERT(!manager->StartCommitAttempt(1, {10, 20}));
+        manager->MarkCommitAttemptProposed(1);
+        manager->ConsumeCommitAttemptResult(MakeResult(1, 10, TWriteResult::STATUS_ABORTED_NOT_FATAL));
+
+        UNIT_ASSERT(manager->StartCommitAttempt(2, {20, 30}));
+        manager->MarkCommitAttemptProposed(2);
+        // The flag sent in T2's PREPARE is still true when the historical
+        // reply from T1 arrives. The verdict at the limit uses the new outcome.
+        manager->ConsumeCommitAttemptResult(MakeResult(1, 20, TWriteResult::STATUS_ABORTED_NOT_FATAL));
+        manager->ConsumeCommitAttemptResult(MakeResult(2, 20, TWriteResult::STATUS_ABORTED_NOT_FATAL));
+        manager->ConsumeCommitAttemptResult(MakeResult(2, 30, TWriteResult::STATUS_ABORTED_NOT_FATAL));
+
+        UNIT_ASSERT(manager->GetCommitRetryResult().State == EState::NOT_COMMITTED);
+        UNIT_ASSERT_VALUES_EQUAL(manager->GetCommitRetryLimitStatus(), Ydb::StatusIds::UNAVAILABLE);
+    }
+
+    Y_UNIT_TEST(TemporaryPrepareErrorsAllowRetry) {
+        const TWriteResult::EStatus statuses[] = {
+            TWriteResult::STATUS_WRONG_SHARD_STATE,
+            TWriteResult::STATUS_OVERLOADED,
+            TWriteResult::STATUS_DISK_GROUP_OUT_OF_SPACE,
+        };
+        for (const auto status : statuses) {
+            auto manager = CreateKqpTransactionManager();
+            UNIT_ASSERT(!manager->StartCommitAttempt(1, {10, 20}));
+            manager->ConsumeCommitAttemptResult(MakeResult(1, 10, status));
+
+            UNIT_ASSERT_C(manager->GetCommitRetryResult().State == EState::NOT_COMMITTED,
+                TWriteResult::EStatus_Name(status));
+            UNIT_ASSERT_C(!manager->StartCommitAttempt(2, {20, 30}), TWriteResult::EStatus_Name(status));
+        }
+    }
+
+    Y_UNIT_TEST(FatalPrepareErrorKeepsEarlierUnknownOutcome) {
+        for (const bool firstAttemptUnknown : {false, true}) {
+            auto manager = CreateKqpTransactionManager();
+            UNIT_ASSERT(!manager->StartCommitAttempt(1, {10, 20}));
+            manager->MarkCommitAttemptProposed(1);
+            if (!firstAttemptUnknown) {
+                manager->MarkCommitAttemptNotPlanned(1);
+            }
+
+            UNIT_ASSERT_VALUES_EQUAL(manager->StartCommitAttempt(2, {20, 30}), firstAttemptUnknown);
+            auto error = MakeResult(2, 20, TWriteResult::STATUS_INTERNAL_ERROR);
+            error.AddIssues()->set_message("PREPARE failed");
+            manager->ConsumeCommitAttemptResult(error);
+
+            const auto outcome = manager->GetCommitRetryResult();
+            UNIT_ASSERT(outcome.State == EState::FATAL_ABORTED);
+            UNIT_ASSERT(outcome.FatalError);
+            UNIT_ASSERT_VALUES_EQUAL(outcome.FatalError->GetStatus(), firstAttemptUnknown
+                ? TWriteResult::STATUS_UNDETERMINED
+                : TWriteResult::STATUS_INTERNAL_ERROR);
+            UNIT_ASSERT_VALUES_EQUAL(outcome.FatalError->GetIssues(0).message(), "PREPARE failed");
+        }
+    }
+
+    Y_UNIT_TEST(CompleteHistoricalSuccessTakesPrecedenceOverFatalError) {
+        auto manager = CreateKqpTransactionManager();
+        UNIT_ASSERT(!manager->StartCommitAttempt(1, {10, 20}));
+        manager->MarkCommitAttemptProposed(1);
+        UNIT_ASSERT(manager->StartCommitAttempt(2, {30, 40}));
+        manager->MarkCommitAttemptProposed(2);
+
+        auto error = MakeResult(2, 30, TWriteResult::STATUS_UNDETERMINED);
+        error.AddIssues()->set_message("Missing commit state");
+        manager->ConsumeCommitAttemptResult(error);
+        const auto failure = manager->GetCommitRetryResult();
+        UNIT_ASSERT(failure.State == EState::FATAL_ABORTED);
+        UNIT_ASSERT(failure.FatalError);
+        UNIT_ASSERT_VALUES_EQUAL(failure.FatalError->GetStatus(), TWriteResult::STATUS_UNDETERMINED);
+        UNIT_ASSERT_VALUES_EQUAL(failure.FatalError->GetIssues(0).message(), "Missing commit state");
+
+        UNIT_ASSERT(manager->ConsumeCommitAttemptResult(MakeResult(1, 10, TWriteResult::STATUS_COMPLETED)));
+        UNIT_ASSERT(manager->ConsumeCommitAttemptResult(MakeResult(1, 20, TWriteResult::STATUS_COMPLETED)));
+        const auto success = manager->GetCommitRetryResult();
+        UNIT_ASSERT(success.State == EState::COMMITTED);
+        UNIT_ASSERT_VALUES_EQUAL(success.CommittedTxId, 1);
+    }
+}
+
 Y_UNIT_TEST_SUITE(SameBorders) {
 
     // TTableRange holds non-owning TConstArrayRef borders, so the cell vectors

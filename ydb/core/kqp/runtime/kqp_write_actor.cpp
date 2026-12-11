@@ -30,6 +30,7 @@
 #include <ydb/core/protos/kqp_table_sink.pb.h>
 #include <ydb/core/protos/query_stats.pb.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
+#include <ydb/core/tx/data_events/common/error_codes.h>
 #include <ydb/core/tx/data_events/events.h>
 #include <ydb/core/tx/data_events/payload_helper.h>
 #include <ydb/core/tx/data_events/shards_splitter.h>
@@ -41,6 +42,7 @@
 #include <ydb/library/actors/core/interconnect.h>
 #include <ydb/library/wilson_ids/wilson.h>
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor_impl.h>
+#include <ydb/library/yql/dq/actors/dq.h>
 #include <yql/essentials/public/issue/yql_issue_message.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_COMPUTE
@@ -1078,6 +1080,16 @@ public:
         }
         case NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED: {
             ProcessWriteCompletedShard(ev);
+            return;
+        }
+        case NKikimrDataEvents::TEvWriteResult::STATUS_ABORTED_NOT_FATAL:
+        case NKikimrDataEvents::TEvWriteResult::STATUS_UNDETERMINED: {
+            const auto status = NEvWrite::NErrorCodes::TOperator::GetStatusInfo(ev->Get()->GetStatus());
+            YDB_LOG_ENSURE(status.IsSuccess());
+            UpdateStats(ev->Get()->Record.GetTxStats());
+            TxManager->SetError(ev->Get()->Record.GetOrigin());
+            RuntimeError(NYql::NDq::YdbStatusToDqStatus(status->GetYdbStatusCode()),
+                status->GetIssueCode(), status->GetIssueGeneralText(), getIssues());
             return;
         }
         case NKikimrDataEvents::TEvWriteResult::STATUS_ABORTED: {
@@ -6082,6 +6094,15 @@ public:
         case NKikimrDataEvents::TEvWriteResult::STATUS_PREPARED:
         case NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED:
             YDB_LOG_ENSURE(false);
+        case NKikimrDataEvents::TEvWriteResult::STATUS_ABORTED_NOT_FATAL:
+        case NKikimrDataEvents::TEvWriteResult::STATUS_UNDETERMINED: {
+            const auto status = NEvWrite::NErrorCodes::TOperator::GetStatusInfo(ev->Get()->GetStatus());
+            YDB_LOG_ENSURE(status.IsSuccess());
+            TxManager->SetError(ev->Get()->Record.GetOrigin());
+            ReplyError(NYql::NDq::YdbStatusToDqStatus(status->GetYdbStatusCode()),
+                status->GetIssueCode(), status->GetIssueGeneralText(), getIssues());
+            return;
+        }
         case NKikimrDataEvents::TEvWriteResult::STATUS_ABORTED: {
             YDB_LOG_ERROR("Received external EvWriteResult with aborted status.",
                 {"logPrefix", this->LogPrefix},

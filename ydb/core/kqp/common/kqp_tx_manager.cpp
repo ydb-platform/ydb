@@ -972,6 +972,96 @@ public:
         return ShardsToWait.empty();
     }
 
+    bool StartCommitAttempt(ui64 txId, THashSet<ui64> participants) override {
+        YDB_LOG_ENSURE(txId && !participants.empty() && !participants.contains(0));
+        YDB_LOG_ENSURE(!CommittedTxId && !CommitFatalError);
+        const bool mayHaveCommittedBefore = HasUndeterminedCommitAttempt();
+        const bool inserted = CommitAttempts.try_emplace(txId, std::move(participants)).second;
+        YDB_LOG_ENSURE(inserted, {"txId", txId});
+        return mayHaveCommittedBefore;
+    }
+
+    void MarkCommitAttemptProposed(ui64 txId) override {
+        auto& attempt = CommitAttempts.at(txId);
+        YDB_LOG_ENSURE(attempt.State == ECommitAttemptState::Preparing, {"txId", txId});
+        attempt.State = ECommitAttemptState::Proposed;
+    }
+
+    void MarkCommitAttemptNotPlanned(ui64 txId) override {
+        auto& attempt = CommitAttempts.at(txId);
+        YDB_LOG_ENSURE(attempt.CompletedOrigins.empty(), {"txId", txId});
+        attempt.State = ECommitAttemptState::NotCommitted;
+    }
+
+    bool ConsumeCommitAttemptResult(const NKikimrDataEvents::TEvWriteResult& result) override {
+        using TWriteResult = NKikimrDataEvents::TEvWriteResult;
+        const ui64 txId = result.GetTxId();
+        const ui64 origin = result.GetOrigin();
+        auto& attempt = CommitAttempts.at(txId);
+        YDB_LOG_ENSURE(attempt.Participants.contains(origin), {"txId", txId}, {"origin", origin});
+
+        switch (result.GetStatus()) {
+            case TWriteResult::STATUS_COMPLETED: {
+                YDB_LOG_ENSURE(attempt.State == ECommitAttemptState::Proposed
+                    || attempt.State == ECommitAttemptState::Committed, {"txId", txId});
+                YDB_LOG_ENSURE(!attempt.AbortedOrigins.contains(origin), {"txId", txId}, {"origin", origin});
+                const bool inserted = attempt.CompletedOrigins.insert(origin).second;
+                if (inserted && attempt.CompletedOrigins.size() == attempt.Participants.size()) {
+                    YDB_LOG_ENSURE(!CommittedTxId, {"committedTxId", CommittedTxId}, {"txId", txId});
+                    attempt.State = ECommitAttemptState::Committed;
+                    CommittedTxId = txId;
+                }
+                return inserted;
+            }
+            case TWriteResult::STATUS_ABORTED_NOT_FATAL:
+                // A local refusal can arrive before the rest of the participants
+                // have reported their outcome. Only a full set excludes success.
+                YDB_LOG_ENSURE(!attempt.CompletedOrigins.contains(origin), {"txId", txId}, {"origin", origin});
+                attempt.AbortedOrigins.insert(origin);
+                if (attempt.AbortedOrigins.size() == attempt.Participants.size()) {
+                    attempt.State = ECommitAttemptState::NotCommitted;
+                }
+                break;
+            case TWriteResult::STATUS_WRONG_SHARD_STATE:
+            case TWriteResult::STATUS_OVERLOADED:
+            case TWriteResult::STATUS_DISK_GROUP_OUT_OF_SPACE:
+                break;
+            case TWriteResult::STATUS_PREPARED:
+                YDB_LOG_ENSURE(false, {"txId", txId}, {"origin", origin});
+                break;
+            default:
+                if (!CommitFatalError) {
+                    CommitFatalError = std::make_unique<TWriteResult>(result);
+                    // A fatal PREPARE error only rules out this attempt.
+                    // The client must still account for an earlier proposal.
+                    if (attempt.State == ECommitAttemptState::Preparing && HasUndeterminedCommitAttempt()) {
+                        CommitFatalError->SetStatus(TWriteResult::STATUS_UNDETERMINED);
+                    }
+                }
+                break;
+        }
+        return false;
+    }
+
+    TCommitRetryResult GetCommitRetryResult() const override {
+        // A full set of historical confirmations wins over an error reported
+        // while recovering the outcome of that logical commit.
+        if (CommittedTxId) {
+            return {ECommitRetryState::COMMITTED, CommittedTxId};
+        }
+        if (CommitFatalError) {
+            return {ECommitRetryState::FATAL_ABORTED, 0, CommitFatalError.get()};
+        }
+        return {HasUndeterminedCommitAttempt()
+            ? ECommitRetryState::UNDETERMINED
+            : ECommitRetryState::NOT_COMMITTED};
+    }
+
+    Ydb::StatusIds::StatusCode GetCommitRetryLimitStatus() const override {
+        YDB_LOG_ENSURE(!CommittedTxId && !CommitFatalError);
+        return HasUndeterminedCommitAttempt() ? Ydb::StatusIds::UNDETERMINED : Ydb::StatusIds::UNAVAILABLE;
+    }
+
     const THashSet<ui64>& StartRollback() override {
         YDB_LOG_ENSURE(State != ETransactionState::ROLLINGBACK);
         State = ETransactionState::ROLLINGBACK;
@@ -999,6 +1089,32 @@ public:
     }
 
 private:
+    enum class ECommitAttemptState {
+        Preparing,
+        Proposed,
+        NotCommitted,
+        Committed,
+    };
+
+    struct TCommitAttempt {
+        explicit TCommitAttempt(THashSet<ui64> participants)
+            : Participants(std::move(participants))
+        {}
+
+        // Current transaction participants can change while this attempt is
+        // still unresolved. Historical responses use the original tablet ID.
+        const THashSet<ui64> Participants;
+        THashSet<ui64> CompletedOrigins;
+        THashSet<ui64> AbortedOrigins;
+        ECommitAttemptState State = ECommitAttemptState::Preparing;
+    };
+
+    bool HasUndeterminedCommitAttempt() const {
+        return std::ranges::any_of(CommitAttempts, [](const auto& entry) {
+            return entry.second.State == ECommitAttemptState::Proposed;
+        });
+    }
+
     bool CollectOnly = false;
     ETransactionState State = ETransactionState::COLLECTING;
     std::optional<bool> CachedIsVolatile;
@@ -1132,6 +1248,10 @@ private:
     std::optional<ui64> ArbiterColumnShard;
 
     THashSet<ui64> ShardsToWait;
+
+    THashMap<ui64, TCommitAttempt> CommitAttempts;
+    ui64 CommittedTxId = 0;
+    std::unique_ptr<NKikimrDataEvents::TEvWriteResult> CommitFatalError;
 
     NTopic::TTopicOperations TopicOperations;
     bool SkipTopicsConflictCheck = false;

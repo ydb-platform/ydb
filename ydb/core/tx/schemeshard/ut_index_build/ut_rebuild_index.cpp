@@ -310,6 +310,15 @@ struct TRebuildTest {
     }
 };
 
+void CheckRejectedCounterRebuild(TRebuildTest& test, ui64 build, TStringBuf issue) {
+    const auto response = TestGetBuildIndex(test.Runtime, test.SchemeShard, test.Database, build);
+    UNIT_ASSERT_STRING_CONTAINS(response.GetIndexBuild().DebugString(), issue);
+    test.CheckFinished(build, false);
+    const auto retry = test.Start();
+    test.Wait(retry, Ydb::Table::IndexBuildState::STATE_DONE);
+    test.CheckFinished(retry, true);
+}
+
 void CheckPartitioning(TRebuildTest& test, const TString& name, ui32 partitions, ui32 maxPartitions,
     ui32 sizeMb, ui32 replicas)
 {
@@ -683,6 +692,40 @@ Y_UNIT_TEST_SUITE(RebuildIndexLifecycle) {
     REBUILD_INDEX_TESTS(JsonCompact)
 
 #undef REBUILD_INDEX_TESTS
+
+    Y_UNIT_TEST_FLAG(RelevanceCounterProtocolRejectsOldShard, DictionaryScan) {
+        TRebuildTest test(EKind::FulltextRelevance);
+        bool stripped = false;
+        // An older recipient ignores its unknown protocol field and sees only the legacy fields.
+        auto upload = test.Runtime.AddObserver<TEvDataShard::TEvUploadRowsRequest>([&](auto& ev) {
+            auto& record = ev->Get()->Record;
+            if (!DictionaryScan && record.HasIndexBuildCounterTableId()) {
+                UNIT_ASSERT(!record.HasTableId());
+                record.ClearIndexBuildCounterTableId();
+                stripped = true;
+            }
+        });
+        auto dictionary = test.Runtime.AddObserver<TEvDataShard::TEvBuildFulltextDictRequest>([&](auto& ev) {
+            auto& record = ev->Get()->Record;
+            if (DictionaryScan && record.HasCounterSeedIndexType()) {
+                UNIT_ASSERT(!record.HasIndexType());
+                record.ClearCounterSeedIndexType();
+                stripped = true;
+            }
+        });
+        bool proposedMove = false;
+        auto move = test.Runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](auto& ev) {
+            proposedMove |= IsOperation(NKikimrSchemeOp::ESchemeOpMoveIndex)(ev);
+        });
+        const auto build = test.Start();
+        test.Wait(build, Ydb::Table::IndexBuildState::STATE_REJECTED);
+        UNIT_ASSERT(stripped);
+        UNIT_ASSERT(!proposedMove);
+        upload.Remove();
+        dictionary.Remove();
+        move.Remove();
+        CheckRejectedCounterRebuild(test, build, DictionaryScan ? "Unsupported index type" : "Unknown table id 0");
+    }
 
     Y_UNIT_TEST(RejectIncompatibleFulltextAnalyzerOverrides) {
         TRebuildTest test(EKind::Sync);

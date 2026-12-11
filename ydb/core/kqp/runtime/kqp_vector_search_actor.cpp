@@ -405,7 +405,22 @@ namespace NKikimr {
             // (keyed by distance). Once full, a child no nearer than the current worst is
             // dropped, so the ranking structure never grows past LevelTop regardless of how
             // many shards contribute.
-            void PushLevelCandidate(TClusterId id, double distance) {
+            bool UsesAdaptiveProbing() const {
+                const double ratio = Settings.GetHnswAdaptiveProbeRatio();
+                return Settings.GetHnswShardRouting() && Settings.GetHnswPreciseShardRouting()
+                    && !HasPrefix && !Settings.GetFullRangeHnsw() && Settings.GetIndexLevels() == 1
+                    && ratio >= 1.0 && ratio <= 1000000.0;
+            }
+
+            bool UsesSquaredCentroidDistance() const {
+                return UsesAdaptiveProbing()
+                    && Settings.GetIndexSettings().metric() == Ydb::Table::VectorIndexSettings::DISTANCE_EUCLIDEAN;
+            }
+
+            void PushLevelCandidate(TClusterId id, TStringBuf centroid) {
+                const double distance = UsesSquaredCentroidDistance()
+                    ? NKMeans::CalcSquaredEuclideanDistance(centroid, TargetVector)
+                    : RankClusters->CalcDistance(centroid, TargetVector);
                 auto cmp = [](const auto& a, const auto& b) { return a.second < b.second; };
                 if (LevelCandidates.size() < LevelTop || distance < LevelCandidates.front().second) {
                     PushBoundedMaxHeap(LevelCandidates, LevelTop, std::make_pair(id, distance), cmp);
@@ -440,7 +455,7 @@ namespace NKikimr {
                                 for (auto & cell: row) {
                                     acc.Bytes += cell.Size();
                                 }
-                                PushLevelCandidate(row[0].AsValue<ui64>(), RankClusters->CalcDistance(centroid, TargetVector));
+                                PushLevelCandidate(row[0].AsValue<ui64>(), centroid);
                             }
                             continue;
                         }
@@ -459,19 +474,11 @@ namespace NKikimr {
             }
 
             void MaybeReduceHnswProbes() {
-                const double ratio = Settings.GetHnswAdaptiveProbeRatio();
-                if (!Settings.GetHnswShardRouting() || !Settings.GetHnswPreciseShardRouting()
-                        || HasPrefix || Settings.GetFullRangeHnsw() || Settings.GetIndexLevels() != 1
-                        || LevelsRemaining != 1 || LevelCandidates.size() < 2
-                        || Settings.GetIndexSettings().metric() != Ydb::Table::VectorIndexSettings::DISTANCE_EUCLIDEAN
-                        || !std::isfinite(ratio) || ratio < 1.0 || ratio > 1000000.0) {
+                if (!UsesAdaptiveProbing() || LevelCandidates.size() < 2) {
                     return;
                 }
-                // Ranking uses Euclidean distance. The policy is expressed in
-                // squared L2, so compare squares in double precision. Preserve
-                // the original heap and probe count for ties or invalid scores.
                 for (const auto& candidate : LevelCandidates) {
-                    if (!std::isfinite(candidate.second) || candidate.second < 0) {
+                    if (!std::isfinite(candidate.second)) {
                         return;
                     }
                 }
@@ -483,8 +490,18 @@ namespace NKikimr {
                         second = std::min(second, candidate.second);
                     }
                 }
-                CA_LOG_D("Adaptive distances: nearest=" << nearest->second << " runnerUp=" << second);
-                if (second * second <= nearest->second * nearest->second * ratio) {
+                const double best = nearest->second;
+                const double ratio = Settings.GetHnswAdaptiveProbeRatio();
+                const bool innerProduct = Settings.GetIndexSettings().metric()
+                    == Ydb::Table::VectorIndexSettings::SIMILARITY_INNER_PRODUCT;
+                // The distance metrics use squared L2, L1 or 1 - cosine similarity.
+                // Clamp tiny negative cosine distances caused by rounding to zero.
+                // Inner-product ranks are signed, so use a relative gap normalized
+                // by the larger magnitude of the two scores.
+                const bool canReduce = innerProduct
+                    ? second - best > (ratio - 1.0) * std::max(std::abs(best), std::abs(second))
+                    : std::max(0.0, second) > ratio * std::max(0.0, best);
+                if (!canReduce) {
                     return;
                 }
                 const auto selected = *nearest;
@@ -748,7 +765,9 @@ namespace NKikimr {
                 AddColumn(src, Settings.GetLevelTableClusterColumnId(), NTableIndex::NKMeans::IdColumn, NScheme::NTypeIds::Uint64, nullptr, true);
                 AddColumn(src, Settings.GetLevelTableCentroidColumnId(), NTableIndex::NKMeans::CentroidColumn, NScheme::NTypeIds::String, nullptr, true);
 
-                if (!UseLevelCache) {
+                // Ordinary L2 pushdown can discard centroids tied by a rounded
+                // distance. Rank all centroids in squared units when adapting L2.
+                if (!UseLevelCache && !UsesSquaredCentroidDistance()) {
                     // Push the per-round top-K down into the datashard so the read returns only
                     // the LevelTop nearest children instead of every child of every parent
                     // (which can be hundreds of large centroids per parent). The actor merges
@@ -1135,7 +1154,7 @@ namespace NKikimr {
 
                         // Compute the centroid<->target distance now, overlapping the shard
                         // reads still in flight; ranking is deferred to the round barrier.
-                        PushLevelCandidate(child, RankClusters->CalcDistance(centroidRef, TargetVector));
+                        PushLevelCandidate(child, centroidRef);
                         if (auto it = CachingLevelBatches.find(parent); it != CachingLevelBatches.end()) {
                             // Store [id (Uint64), centroid (String)]; Append copies the cells.
                             TCell cells[2] = {

@@ -3279,8 +3279,7 @@ private:
                 proto.SetHnswEfSearch(Config->HNSWEfSearch.Get().GetOrElse(NKikimr::NKMeans::DefaultHnswEfSearch));
             }
 
-            if (proto.GetHnswPreciseShardRouting() && proto.GetLevels() == 1
-                    && proto.GetIndexSettings().metric() == Ydb::Table::VectorIndexSettings::DISTANCE_EUCLIDEAN) {
+            if (proto.GetHnswPreciseShardRouting() && proto.GetLevels() == 1) {
                 proto.SetHnswAdaptiveProbeRatio(Config->HNSWAdaptiveProbeRatio.Get().GetOrElse(0.0));
                 proto.SetHnswAdaptiveOneProbeEfSearch(Config->HNSWAdaptiveOneProbeEfSearch.Get().GetOrElse(0));
             }

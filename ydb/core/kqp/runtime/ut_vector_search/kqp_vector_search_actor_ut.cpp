@@ -1348,6 +1348,45 @@ namespace NKikimr::NKqp {
             }
         }
 
+        Y_UNIT_TEST(HnswAdaptiveProbingUsesUnroundedIntegerL2) {
+            auto settings = TSettingsBuilder().HnswShardRouting().HnswPreciseShardRouting()
+                .Covered().TopK(1).EfSearch(70).EuclideanMetric().AdaptiveHnsw(3.0).Build();
+            // The true squared distances are 2 and 4. Squaring the old
+            // integer distances (1 and 2) would incorrectly select one shard.
+            const TVector<std::pair<TClusterId, TString>> children{
+                {10, Vec({104, 114})}, {11, Vec({105, 113})}};
+            for (const bool cached : {false, true}) {
+                CheckAdaptiveParents(settings, children, {10, 11}, 70, cached);
+            }
+        }
+
+        Y_UNIT_TEST(HnswAdaptiveProbingUsesMetricSpecificThresholds) {
+            using TMetric = Ydb::Table::VectorIndexSettings;
+            const auto check = [](TMetric::Metric metric, double ratio,
+                    const TVector<std::pair<TClusterId, TString>>& children, bool reduce) {
+                auto settings = TSettingsBuilder().HnswShardRouting().HnswPreciseShardRouting()
+                    .Covered().TopK(1).EfSearch(70).AdaptiveHnsw(ratio).Build();
+                settings.MutableIndexSettings()->set_metric(metric);
+                for (const bool cached : {false, true}) {
+                    CheckAdaptiveParents(settings, children, reduce ? TVector<ui64>{10} : TVector<ui64>{10, 11},
+                        reduce ? 100 : 70, cached);
+                }
+            };
+            const TVector<std::pair<TClusterId, TString>> l1{
+                {10, Vec({104, 114})}, {11, Vec({107, 113})}};
+            check(TMetric::DISTANCE_MANHATTAN, 1.9, l1, true);
+            check(TMetric::DISTANCE_MANHATTAN, 2.0, l1, false);
+            for (const auto metric : {TMetric::DISTANCE_COSINE, TMetric::SIMILARITY_COSINE}) {
+                check(metric, 1.15, {{10, NearVec}, {11, FarVec}}, true);
+                check(metric, 1.15, {{10, NearVec}, {11, NearVec}}, false);
+            }
+            const TVector<std::pair<TClusterId, TString>> innerProduct{
+                {10, Vec({2, 0})}, {11, Vec({1, 0})}};
+            check(TMetric::SIMILARITY_INNER_PRODUCT, 1.49, innerProduct, true);
+            check(TMetric::SIMILARITY_INNER_PRODUCT, 1.5, innerProduct, false);
+            check(TMetric::SIMILARITY_INNER_PRODUCT, 1.15, {{10, NearVec}, {11, NearVec}}, false);
+        }
+
         Y_UNIT_TEST(HnswAdaptiveProbeRatioHandlesZeroAndTies) {
             for (const bool cached : {false, true}) {
                 const auto settings = TSettingsBuilder().HnswShardRouting().HnswPreciseShardRouting()
@@ -1364,16 +1403,15 @@ namespace NKikimr::NKqp {
 
         Y_UNIT_TEST(HnswAdaptiveProbeRatioUnsupportedSettingsKeepProbes) {
             for (const bool cached : {false, true}) {
-                for (const ui32 shape : {0u, 1u, 2u, 3u, 4u, 5u}) {
+                for (const ui32 shape : {0u, 1u, 2u, 3u, 4u}) {
                     auto settings = TSettingsBuilder().HnswShardRouting().HnswPreciseShardRouting()
                         .Covered().TopK(1).EfSearch(70).EuclideanMetric().AdaptiveHnsw(1.15).Build();
                     switch (shape) {
                         case 0: settings.SetHnswAdaptiveProbeRatio(0); break;
                         case 1: settings.SetHnswAdaptiveProbeRatio(std::numeric_limits<double>::quiet_NaN()); break;
                         case 2: settings.SetHnswAdaptiveProbeRatio(std::numeric_limits<double>::infinity()); break;
-                        case 3: settings.MutableIndexSettings()->set_metric(Ydb::Table::VectorIndexSettings::DISTANCE_COSINE); break;
-                        case 4: settings.SetHnswShardRouting(false); break;
-                        case 5: settings.SetHnswPreciseShardRouting(false); break;
+                        case 3: settings.SetHnswShardRouting(false); break;
+                        case 4: settings.SetHnswPreciseShardRouting(false); break;
                     }
                     CheckAdaptiveParents(std::move(settings), {{10, NearVec}, {11, FarVec}}, {10, 11}, 70, cached);
                 }

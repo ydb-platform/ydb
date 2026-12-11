@@ -390,8 +390,9 @@ message TKqpPhyCnVectorSearch {
     bool HnswShardRouting = 17;
     // Start at each selected cluster's minimum key when choosing shards.
     bool HnswPreciseShardRouting = 18;
-    // One-level L2 routing keeps only the nearest centroid if the runner-up's
-    // squared distance exceeds this ratio times the nearest's. Zero disables it.
+    // Zero disables one-level adaptive routing. The ratio applies to squared L2,
+    // L1 or cosine distance. For inner product, ratio minus one is the minimum
+    // relative gap between the scores, scaled by their larger absolute value.
     double HnswAdaptiveProbeRatio = 19;
     uint32 HnswAdaptiveOneProbeEfSearch = 20;
 }

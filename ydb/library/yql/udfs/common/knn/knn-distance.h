@@ -197,6 +197,16 @@ public:
     }
 
     static TDistanceResult EuclideanDistance(const TStringBuf& str1, const TStringBuf& str2) {
+        return EuclideanDistanceImpl<false>(str1, str2);
+    }
+
+    static TDistanceResult SquaredEuclideanDistance(const TStringBuf& str1, const TStringBuf& str2) {
+        return EuclideanDistanceImpl<true>(str1, str2);
+    }
+
+private:
+    template <bool Squared>
+    static TDistanceResult EuclideanDistanceImpl(const TStringBuf& str1, const TStringBuf& str2) {
         if (Y_UNLIKELY(str1.Size() < HeaderLen || str2.Size() < HeaderLen)) {
             return {};
         }
@@ -207,56 +217,57 @@ public:
             return {};
         }
 
+        const auto finish = [](auto squared) {
+            if constexpr (Squared) {
+                return squared;
+            } else {
+                return NPrivate::NL2Distance::L2DistanceSqrt(squared);
+            }
+        };
+        const auto linear = [&]<typename T>(const T* v1, const T* v2, size_t len) {
+            using ::L2SqrDistance;
+            using NVectorDistance::L2SqrDistance;
+            return finish(L2SqrDistance(v1, v2, len));
+        };
+        const auto packed = [&](auto sign) {
+            return [&, sign](const ui8* v1, const ui8* v2, size_t len) {
+                return finish(NVectorDistance::NInt4::L2SqrDistance(v1, v2, len, sign));
+            };
+        };
+
         switch (format1) {
             case EFormat::FloatVector:
-                return VectorFunc<float>(str1, str2, [](const float* v1, const float* v2, size_t len) {
-                    return ::L2Distance(v1, v2, len);
-                });
+                return VectorFunc<float>(str1, str2, linear);
             case EFormat::Float16Vector:
-                return VectorFunc<TFloat16>(str1, str2, [](const TFloat16* v1, const TFloat16* v2, size_t len) {
-                    return NVectorDistance::L2Distance(v1, v2, len);
-                });
+                return VectorFunc<TFloat16>(str1, str2, linear);
             case EFormat::BFloat16Vector:
-                return VectorFunc<TBFloat16>(str1, str2, [](const TBFloat16* v1, const TBFloat16* v2, size_t len) {
-                    return NVectorDistance::L2Distance(v1, v2, len);
-                });
+                return VectorFunc<TBFloat16>(str1, str2, linear);
             case EFormat::Float8E4M3Vector:
-                return VectorFunc<TFloat8E4M3>(str1, str2, [](const TFloat8E4M3* v1, const TFloat8E4M3* v2, size_t len) {
-                    return NVectorDistance::L2Distance(v1, v2, len);
-                });
+                return VectorFunc<TFloat8E4M3>(str1, str2, linear);
             case EFormat::Float8E5M2Vector:
-                return VectorFunc<TFloat8E5M2>(str1, str2, [](const TFloat8E5M2* v1, const TFloat8E5M2* v2, size_t len) {
-                    return NVectorDistance::L2Distance(v1, v2, len);
-                });
+                return VectorFunc<TFloat8E5M2>(str1, str2, linear);
             case EFormat::Int8Vector:
-                return VectorFunc<i8>(str1, str2, [](const i8* v1, const i8* v2, size_t len) {
-                    return ::L2Distance(v1, v2, len);
-                });
+                return VectorFunc<i8>(str1, str2, linear);
             case EFormat::Uint4Vector:
-                return Int4VectorFunc<TUint4>(str1, str2, [&](const ui8* v1, const ui8* v2, size_t len) {
-                    return NVectorDistance::NInt4::L2Distance(v1, v2, len, std::bool_constant<false>{});
-                });
+                return Int4VectorFunc<TUint4>(str1, str2, packed(std::false_type{}));
             case EFormat::Int4Vector:
-                return Int4VectorFunc<TInt4>(str1, str2, [&](const ui8* v1, const ui8* v2, size_t len) {
-                    return NVectorDistance::NInt4::L2Distance(v1, v2, len, std::bool_constant<true>{});
-                });
+                return Int4VectorFunc<TInt4>(str1, str2, packed(std::true_type{}));
             case EFormat::Uint8Vector:
-                return VectorFunc<ui8>(str1, str2, [](const ui8* v1, const ui8* v2, size_t len) {
-                    return ::L2Distance(v1, v2, len);
-                });
+                return VectorFunc<ui8>(str1, str2, linear);
             case EFormat::BitVector:
-                return BitVectorFunc(str1, str2, [](const ui64* v1, const ui64* v2, ui64 bitLen) {
+                return BitVectorFunc(str1, str2, [&](const ui64* v1, const ui64* v2, ui64 bitLen) {
                     ui64 ret = 0;
                     BitVectorHandleOp(bitLen, v1, v2, [&](ui64 d1, ui64 d2) {
                         ret += std::popcount(d1 ^ d2);
                     });
-                    return NPrivate::NL2Distance::L2DistanceSqrt(ret);
+                    return finish(ret);
                 });
             default:
                 return {};
         }
     }
 
+public:
     static TDistanceResult DotProduct(const TStringBuf& str1, const TStringBuf& str2) {
         if (Y_UNLIKELY(str1.Size() < HeaderLen || str2.Size() < HeaderLen)) {
             return {};

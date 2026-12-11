@@ -250,11 +250,13 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         }
     }
 
-    Y_UNIT_TEST(ResultIsDeliveredToEveryPartition) {
+    Y_UNIT_TEST_TWIN(ResultIsDeliveredToEveryPartition, Interoperable) {
         TEnv env(ChecksumFlags(), true, ERuntimeMode::Simulated);
         auto& runtime = env.GetRuntime();
+        runtime.GetAppData().FeatureFlags.SetEnableChangefeedInteroperableJsonFormat(Interoperable);
         auto [client, session] = CreateChecksumSource(env, 2);
-        CreateSourceFeed(env, session);
+        CreateSourceFeed(env, session, "feed", NYdb::NTable::EChangefeedMode::Updates,
+            Interoperable ? NYdb::NTable::EChangefeedFormat::InteroperableJson : NYdb::NTable::EChangefeedFormat::Json);
 
         THashSet<TActorId> checkpointPartitions;
         THashSet<TActorId> resultPartitions;

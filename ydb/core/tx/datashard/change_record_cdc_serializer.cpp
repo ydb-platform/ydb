@@ -30,7 +30,6 @@
 #include <util/string/printf.h>
 
 #include <cmath>
-#include <type_traits>
 
 namespace NKikimr::NDataShard {
 
@@ -252,17 +251,12 @@ protected:
         }
     }
 
-    template <typename T>
-    static NJson::TJsonValue InteroperableFloat(T value) {
+    static NJson::TJsonValue InteroperableFloat(double value) {
         if (std::isnan(value)) {
             return NJson::TJsonValue("nan");
         }
         if (std::isinf(value)) {
             return NJson::TJsonValue(std::signbit(value) ? "-inf" : "inf");
-        }
-        if constexpr (std::is_same_v<T, float>) {
-            // TJsonValue stores doubles. Preserve the shortest binary32 decimal on the wire.
-            return NJson::TJsonValue(FromString<double>(FloatToString(value)));
         }
         return NJson::TJsonValue(value);
     }
@@ -414,12 +408,6 @@ protected:
         }
     }
 
-    static void SerializeVirtualTimestamp(NJson::TJsonValue& value, std::initializer_list<ui64> vt) {
-        for (auto v : vt) {
-            value.AppendValue(v);
-        }
-    }
-
     static void WriteJson(NJson::TJsonWriter& writer, const NJson::TJsonValue& value, const TRawJsonNodes& rawJson) {
         if (const auto* cell = rawJson.ByNode.FindPtr(&value)) {
             cell->Write(writer);
@@ -489,11 +477,7 @@ public:
     explicit TJsonSerializer(const TChangeRecordSerializerOpts& opts)
         : TBaseSerializer(opts)
         , JsonConfig(NFormats::DefaultJsonWriterConfig())
-    {
-        if (opts.StreamFormat == NKikimrSchemeOp::ECdcStreamFormatInteroperableJson) {
-            JsonConfig.FloatToStringMode = PREC_AUTO;
-        }
-    }
+    {}
 
     void Serialize(TCmdWrite& cmd, const TChangeRecord& record) override {
         TBaseSerializer::Serialize(cmd, record);
@@ -521,15 +505,28 @@ public:
     }
 
 protected:
-    NJson::TJsonWriterConfig JsonConfig;
+    const NJson::TJsonWriterConfig JsonConfig;
 
 }; // TJsonSerializer
 
 class TYdbJsonSerializer: public TJsonSerializer {
+    bool IsInteroperable() const {
+        return Opts.StreamFormat == NKikimrSchemeOp::ECdcStreamFormatInteroperableJson;
+    }
+
+    NJson::TJsonValue EncodeUint64(ui64 value) const {
+        return IsInteroperable() ? NJson::TJsonValue(ToString(value)) : NJson::TJsonValue(value);
+    }
+
+    void SerializeVirtualTimestamp(NJson::TJsonValue& value, ui64 step, ui64 txId) const {
+        value.AppendValue(EncodeUint64(step));
+        value.AppendValue(EncodeUint64(txId));
+    }
+
     void SerializeYdbJsonValue(TUserTable::TCPtr schema, NJson::TJsonValue& json, TStringBuf section,
         const NKikimrChangeExchange::TDataChange::TSerializedCells& in, TRawJsonNodes* rawJson)
     {
-        if (Opts.StreamFormat == NKikimrSchemeOp::ECdcStreamFormatInteroperableJson) {
+        if (IsInteroperable()) {
             SerializeJsonValue(schema, json[section], in, nullptr, nullptr, true);
             return;
         }
@@ -549,11 +546,7 @@ protected:
         const auto& body = record.GetDataChange();
 
         if (record.GetKind() == TChangeRecord::EKind::CdcDataChange) {
-            const bool interoperable = Opts.StreamFormat == NKikimrSchemeOp::ECdcStreamFormatInteroperableJson;
-            if (interoperable) {
-                json["format"] = NFormats::InteroperableJsonFormat;
-            }
-            SerializeJsonKey(record.GetSchema(), json["key"], body.GetKey(), interoperable);
+            SerializeJsonKey(record.GetSchema(), json["key"], body.GetKey(), IsInteroperable());
         } else if (record.GetKind() == TChangeRecord::EKind::AsyncIndex) {
             Y_ENSURE(Opts.Debug);
             SerializeJsonValue(record.GetSchema(), json["key"], body.GetKey());
@@ -599,14 +592,14 @@ protected:
         }
 
         if (Opts.VirtualTimestamps) {
-            SerializeVirtualTimestamp(json["ts"], {record.GetStep(), record.GetTxId()});
+            SerializeVirtualTimestamp(json["ts"], record.GetStep(), record.GetTxId());
         }
     }
 
     void SerializeSchemaChange(NJson::TJsonValue& json, const TChangeRecord& record) {
         auto& tableChange = json["tableChanges"].AppendValue({});
         auto& table = tableChange["table"];
-        table["schemaVersion"] = record.GetSchemaVersion();
+        table["schemaVersion"] = EncodeUint64(record.GetSchemaVersion());
 
         Y_ENSURE(record.GetSchema());
         auto schema = record.GetSchema();
@@ -691,16 +684,16 @@ protected:
             }
         }
 
-        SerializeVirtualTimestamp(json["ts"], {record.GetStep(), record.GetTxId()});
+        SerializeVirtualTimestamp(json["ts"], record.GetStep(), record.GetTxId());
     }
 
-    static void SerializeChecksumMetadata(NJson::TJsonValue& value, const NKikimrChangeExchange::TCdcChecksumMetadata& metadata) {
-        SerializeVirtualTimestamp(value["ts"], {metadata.GetSnapshotStep(), metadata.GetSnapshotTxId()});
+    void SerializeChecksumMetadata(NJson::TJsonValue& value, const NKikimrChangeExchange::TCdcChecksumMetadata& metadata) const {
+        SerializeVirtualTimestamp(value["ts"], metadata.GetSnapshotStep(), metadata.GetSnapshotTxId());
         value["algorithm"] = metadata.GetAlgorithm();
         value["algorithm_version"] = metadata.GetAlgorithmVersion();
     }
 
-    static void SerializeChecksum(NJson::TJsonValue& json, const TChangeRecord& record) {
+    void SerializeChecksum(NJson::TJsonValue& json, const TChangeRecord& record) const {
         NKikimrChangeExchange::TChangeRecord proto;
         record.Serialize(proto);
         if (proto.HasCdcChecksumCheckpoint()) {
@@ -716,16 +709,19 @@ protected:
             value["issues"].AppendValue(issue.message());
         }
         if (result.GetStatus() == Ydb::StatusIds::SUCCESS) {
-            value["row_count"] = result.GetChecksum().GetRowCount();
+            value["row_count"] = EncodeUint64(result.GetChecksum().GetRowCount());
             value["hash"] = result.GetChecksum().GetHash();
         }
     }
 
     void SerializeHeartbeat(NJson::TJsonValue& json, const TChangeRecord& record) {
-        SerializeVirtualTimestamp(json["resolved"], {record.GetStep(), record.GetTxId()});
+        SerializeVirtualTimestamp(json["resolved"], record.GetStep(), record.GetTxId());
     }
 
     void SerializeToJson(NJson::TJsonValue& json, const TChangeRecord& record, TRawJsonNodes& rawJson) override {
+        if (IsInteroperable()) {
+            json["format"] = NFormats::InteroperableJsonFormat;
+        }
         switch (record.GetKind()) {
         case TChangeRecord::EKind::CdcChecksumCheckpoint:
         case TChangeRecord::EKind::CdcChecksumResult:
@@ -1046,22 +1042,9 @@ TString TChangeRecord::GetPartitionKey() const {
     const auto& body = GetDataChange();
 
     NJson::TJsonValue key;
-    const auto stream = Schema->CdcStreams.find(PathId);
-    const bool interoperable = stream != Schema->CdcStreams.end()
-        && stream->second.Format == NKikimrSchemeOp::ECdcStreamFormatInteroperableJson;
-    TJsonSerializer::SerializeJsonKey(Schema, key, body.GetKey(), interoperable);
+    TJsonSerializer::SerializeJsonKey(Schema, key, body.GetKey());
 
-    if (interoperable) {
-        auto config = NFormats::DefaultJsonWriterConfig();
-        config.FloatToStringMode = PREC_AUTO;
-        TStringStream text;
-        NJson::TJsonWriter writer(&text, config, true);
-        TJsonSerializer::WriteJson(writer, key, {});
-        writer.Flush();
-        PartitionKey.ConstructInPlace(MD5::Calc(text.Str()));
-    } else {
-        PartitionKey.ConstructInPlace(MD5::Calc(WriteJson(key, false)));
-    }
+    PartitionKey.ConstructInPlace(MD5::Calc(WriteJson(key, false)));
     return *PartitionKey;
 }
 

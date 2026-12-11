@@ -1,5 +1,6 @@
 #include "json_change_record.h"
 
+#include <ydb/core/base/row_version.h>
 #include <ydb/core/io_formats/cell_maker/cell_maker.h>
 #include <ydb/core/io_formats/json/json.h>
 #include <ydb/core/protos/base.pb.h>
@@ -21,6 +22,7 @@
 #include <util/generic/algorithm.h>
 #include <util/generic/hash_set.h>
 #include <util/generic/vector.h>
+#include <util/string/cast.h>
 
 namespace NKikimr::NReplication::NService {
 
@@ -118,19 +120,38 @@ private:
     TVector<const NJson::TJsonValue*> SchemaMaps;
 };
 
-TMaybe<NYql::NDigest::EAlgorithm> ParseChecksumMetadata(const NJson::TJsonValue& value, NKikimrChangeExchange::TCdcChecksumMetadata& metadata) {
-    const auto& timestamp = value["ts"];
+bool ReadMetadataUint64(const NJson::TJsonValue& value, bool interoperable, ui64& result) {
+    if (interoperable) {
+        const auto& text = value.GetString();
+        return value.IsString() && !text.empty() && text.front() >= '0' && text.front() <= '9'
+            && TryFromString(text, result);
+    }
+    if (!value.IsUInteger()) {
+        return false;
+    }
+    result = value.GetUInteger();
+    return true;
+}
+
+bool ReadVirtualTimestamp(const NJson::TJsonValue& value, bool interoperable, TRowVersion& version) {
+    return value.IsArray() && value.GetArray().size() == 2
+        && ReadMetadataUint64(value[0], interoperable, version.Step)
+        && ReadMetadataUint64(value[1], interoperable, version.TxId);
+}
+
+TMaybe<NYql::NDigest::EAlgorithm> ParseChecksumMetadata(const NJson::TJsonValue& value, bool interoperable, NKikimrChangeExchange::TCdcChecksumMetadata& metadata) {
+    TRowVersion snapshot;
     if (!value.IsMap() || !value["algorithm"].IsString() || !value["algorithm_version"].IsUInteger() ||
-        value["algorithm_version"].GetUInteger() != 1 || !timestamp.IsArray() || timestamp.GetArray().size() != 2 ||
-        !timestamp[0].IsUInteger() || !timestamp[1].IsUInteger() || !timestamp[0].GetUInteger() || !timestamp[1].GetUInteger()) {
+        value["algorithm_version"].GetUInteger() != 1 || !ReadVirtualTimestamp(value["ts"], interoperable, snapshot) ||
+        !snapshot.Step || !snapshot.TxId) {
         return Nothing();
     }
 
     const auto& name = value["algorithm"].GetString();
     const auto algorithm = NYql::NDigest::TryParseAlgorithm(name);
     if (algorithm) {
-        metadata.SetSnapshotStep(timestamp[0].GetUInteger());
-        metadata.SetSnapshotTxId(timestamp[1].GetUInteger());
+        metadata.SetSnapshotStep(snapshot.Step);
+        metadata.SetSnapshotTxId(snapshot.TxId);
         metadata.SetAlgorithm(name);
         metadata.SetAlgorithmVersion(1);
     }
@@ -139,12 +160,12 @@ TMaybe<NYql::NDigest::EAlgorithm> ParseChecksumMetadata(const NJson::TJsonValue&
 }
 
 bool ParseChecksumCheckpoint(const NJson::TJsonValue& json, NKikimrChangeExchange::TCdcChecksumCheckpoint& checkpoint) {
-    return !json.Has("checksum_result") && ParseChecksumMetadata(json["checksum_checkpoint"], *checkpoint.MutableMeta());
+    return !json.Has("checksum_result") && ParseChecksumMetadata(json["checksum_checkpoint"], json.Has("format"), *checkpoint.MutableMeta());
 }
 
 bool ParseChecksumResult(const NJson::TJsonValue& json, NKikimrChangeExchange::TCdcChecksumResult& result) {
     const auto& value = json["checksum_result"];
-    const auto algorithm = ParseChecksumMetadata(value, *result.MutableMeta());
+    const auto algorithm = ParseChecksumMetadata(value, json.Has("format"), *result.MutableMeta());
     Ydb::StatusIds::StatusCode status;
     if (json.Has("checksum_checkpoint")
         || !algorithm
@@ -170,11 +191,12 @@ bool ParseChecksumResult(const NJson::TJsonValue& json, NKikimrChangeExchange::T
     }
 
     if (status == Ydb::StatusIds::SUCCESS) {
-        if (!value["row_count"].IsUInteger() || !value["hash"].IsString() ||
+        ui64 rowCount;
+        if (!ReadMetadataUint64(value["row_count"], json.Has("format"), rowCount) || !value["hash"].IsString() ||
             !NYql::NDigest::IsValidHexDigest(*algorithm, value["hash"].GetString())) {
             return false;
         }
-        result.MutableChecksum()->SetRowCount(value["row_count"].GetUInteger());
+        result.MutableChecksum()->SetRowCount(rowCount);
         result.MutableChecksum()->SetHash(value["hash"].GetString());
     }
 
@@ -399,7 +421,16 @@ TIntrusivePtr<TChangeRecord> TChangeRecordBuilder::Build() {
         record->JsonError = "invalid CDC JSON format";
         return record;
     }
-    if (record->Schema && record->GetKind() == TChangeRecord::EKind::CdcDataChange) {
+    const auto kind = record->GetKind();
+    if (kind == TChangeRecord::EKind::CdcHeartbeat || (kind == TChangeRecord::EKind::CdcDataChange && json.Has("ts"))) {
+        TRowVersion timestamp;
+        if (!ReadVirtualTimestamp(json[kind == TChangeRecord::EKind::CdcHeartbeat ? "resolved" : "ts"], true, timestamp)) {
+            record->JsonParsed = false;
+            record->JsonError = "invalid virtual timestamp";
+            return record;
+        }
+    }
+    if (record->Schema && kind == TChangeRecord::EKind::CdcDataChange) {
         if (json.Has("update") + json.Has("reset") + json.Has("erase") != 1
                 || (json.Has("erase") && (!json["erase"].IsMap() || !json["erase"].GetMap().empty()))) {
             record->JsonParsed = false;
@@ -481,11 +512,9 @@ bool TChangeRecord::TryGetSchemaChange(NKikimrReplication::TSchemaChange& schema
         return false;
     }
 
-    const auto& timestamp = JsonBody["ts"];
-    if (!timestamp.IsArray() || timestamp.GetArray().size() != 2
-        || !timestamp.GetArray()[0].IsUInteger() || !timestamp.GetArray()[1].IsUInteger()
-        || (timestamp.GetArray()[0].GetUInteger() == 0 && timestamp.GetArray()[1].GetUInteger() == 0))
-    {
+    const bool interoperable = JsonBody.Has("format");
+    TRowVersion timestamp;
+    if (!ReadVirtualTimestamp(JsonBody["ts"], interoperable, timestamp) || !timestamp) {
         error = "schema record has an invalid timestamp";
         return false;
     }
@@ -503,8 +532,8 @@ bool TChangeRecord::TryGetSchemaChange(NKikimrReplication::TSchemaChange& schema
     }
 
     const auto& table = change["table"];
-    if (!table.Has("schemaVersion") || !table["schemaVersion"].IsUInteger()
-        || table["schemaVersion"].GetUInteger() == 0
+    ui64 schemaVersion;
+    if (!ReadMetadataUint64(table["schemaVersion"], interoperable, schemaVersion) || schemaVersion == 0
         || !table.Has("columns") || !table["columns"].IsMap()
         || !table.Has("primaryKeyColumnNames") || !table["primaryKeyColumnNames"].IsArray())
     {
@@ -513,9 +542,8 @@ bool TChangeRecord::TryGetSchemaChange(NKikimrReplication::TSchemaChange& schema
     }
 
     schema.Clear();
-    schema.SetSourceSchemaVersion(table["schemaVersion"].GetUInteger());
-    schema.MutableVersion()->SetStep(timestamp.GetArray()[0].GetUInteger());
-    schema.MutableVersion()->SetTxId(timestamp.GetArray()[1].GetUInteger());
+    schema.SetSourceSchemaVersion(schemaVersion);
+    timestamp.ToProto(schema.MutableVersion());
 
     const bool hasFamilies = table.Has("columnFamilies");
     THashSet<TString> families;

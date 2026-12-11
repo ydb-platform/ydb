@@ -50,6 +50,9 @@ namespace similarity {
 
     typedef float (*EfficientDistFunc)(const float *pVect1, const float *pVect2, size_t &qty, float * TmpRes);
 
+    // Score external float vectors with the same L2 kernel as the HNSW graph.
+    float HnswFloatL2SquaredDistance(const Object& target, const Object& vector);
+
     enum DistFuncType {
       kDistTypeUnknown = -1,
       kL2Sqr16Ext = 1,
@@ -474,8 +477,23 @@ namespace similarity {
         const std::string StrDesc() const override;
         void Search(RangeQuery<dist_t> *query, IdType) const override;
         void Search(KNNQuery<dist_t> *query, IdType) const override;
-        // Query-local search breadth for concurrent readers of the same graph.
-        void SearchWithEf(KNNQuery<dist_t> *query, size_t efSearch) const;
+        using ByteL2Result = std::pair<IdType, uint32_t>;
+        // Query-local breadth. If a byte search succeeds and byteResults is
+        // supplied, append exact squared distances there instead of to query.
+        // Returns whether the byte path was used.
+        bool SearchWithEf(KNNQuery<dist_t>* query, size_t efSearch,
+                          std::vector<ByteL2Result>* byteResults = nullptr) const;
+
+        static constexpr size_t MaxLosslessL2Dimension = 65536;
+
+        // Call before publishing the immutable index. The caller must budget
+        // up to data_.size() * dimension additional bytes. Other graphs and
+        // queries retain float distances; this representation is lossless.
+        bool EnableLosslessL2Bytes(const std::atomic<bool>* cancelled = nullptr,
+                                   std::shared_ptr<void> reservation = {});
+        bool HasLosslessL2Bytes() const { return bool(std::atomic_load(&byteL2Storage_)); }
+        // Searches already using the byte copy hold its storage and reservation.
+        void ReleaseLosslessL2Bytes() { std::atomic_store(&byteL2Storage_, {}); }
 
         void SetQueryTimeParams(const AnyParams &) override;
 
@@ -483,14 +501,19 @@ namespace similarity {
         size_t GetMaxM() const { return maxM_; }
         size_t GetMaxM0() const { return maxM0_; }
         void SaveTopology(std::ostream& output) const;
-        void LoadTopology(std::istream& input, uint32_t connectivity, uint64_t maxBytes);
+        // Returns the unused portion of the budget after building the topology.
+        uint64_t LoadTopology(std::istream& input, uint32_t connectivity, uint64_t maxBytes);
 
     private:
         typedef std::vector<HnswNode *> ElementList;
         void baseSearchAlgorithmOld(KNNQuery<dist_t> *query, size_t ef);
         void baseSearchAlgorithmV1Merge(KNNQuery<dist_t> *query, size_t ef);
         void SearchOld(KNNQuery<dist_t> *query, bool normalize, size_t ef);
-        void SearchV1Merge(KNNQuery<dist_t> *query, bool normalize, size_t ef);
+        void SearchV1Merge(KNNQuery<dist_t>* query, bool normalize, size_t ef) const;
+        bool SearchByteL2(KNNQuery<dist_t>* query, size_t ef, std::vector<ByteL2Result>* byteResults) const;
+        template <typename TVectorFor, typename TDistance, typename TAddResult>
+        size_t SearchV1MergeImpl(size_t k, size_t ef, size_t dimension, size_t vectorBytes,
+                                 TVectorFor vectorFor, TDistance distance, TAddResult addResult) const;
 
         int getRandomLevel(double revSize)
         {
@@ -500,7 +523,7 @@ namespace similarity {
         }
 
 
-        void NormalizeVect(float *v, size_t qty) {
+        static void NormalizeVect(float *v, size_t qty) {
             float sum = 0;
             for (int i = 0; i < qty; i++) {
                 sum += v[i] * v[i];
@@ -575,6 +598,37 @@ namespace similarity {
         char **linkLists_;
         size_t memoryPerObject_;
         EfficientDistFunc fstdistfunc_;
+        using ByteL2DistFunc = uint32_t (*)(const uint8_t*, const uint8_t*, size_t);
+        struct TByteL2Storage {
+            // Destroy the layout before releasing its reservation.
+            std::shared_ptr<void> Reservation;
+            std::vector<uint8_t> Data;
+        };
+        std::shared_ptr<const TByteL2Storage> byteL2Storage_;
+        ByteL2DistFunc byteL2DistFunc_ = nullptr;
+        size_t byteL2Dimension_ = 0;
+
+        void ResetLosslessL2Bytes() {
+            ReleaseLosslessL2Bytes();
+            byteL2DistFunc_ = nullptr;
+            byteL2Dimension_ = 0;
+        }
+
+        static bool IsLosslessL2Byte(float value) {
+            // The range check also rejects NaNs and infinities before the cast.
+            return value >= 0 && value <= 255 && value == static_cast<uint8_t>(value);
+        }
+
+        static bool EncodeLosslessL2Bytes(const float* values, uint8_t* bytes, size_t count) {
+            for (size_t i = 0; i < count; ++i) {
+                const float value = values[i];
+                if (!IsLosslessL2Byte(value)) {
+                    return false;
+                }
+                bytes[i] = static_cast<uint8_t>(value);
+            }
+            return true;
+        }
 
         enum AlgoType { kOld, kV1Merge, kHybrid };
 

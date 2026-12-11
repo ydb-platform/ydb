@@ -9,6 +9,8 @@
 
 namespace NKikimr {
 
+    struct TEvProxyQueueState;
+
     constexpr ui32 TypicalDisksInGroup = 32;
     constexpr ui32 TypicalFailDomainsInGroup = 8;
     constexpr ui32 TypicalDisksInFailDomain = 4;
@@ -140,6 +142,13 @@ namespace NKikimr {
 
             TQueues Queues;
             std::shared_ptr<const TCostModel> CostModel;
+            TMonotonic CutoffObservedAt;
+
+            void PublishCutoff(ui32 cutoff) {
+                Queues.ForEachQueue([&](const auto& queue) {
+                    queue.FlowRecord->ProxyMinHugeBlobInBytes.store(cutoff, std::memory_order_relaxed);
+                });
+            }
 
             TString ToString() const {
                 return TStringBuilder() << "{Queues# " << Queues.ToString() << "}";
@@ -169,6 +178,7 @@ namespace NKikimr {
         TStackVec<TFailDomain, TypicalFailDomainsInGroup> FailDomains;
         TStackVec<TVDisk*, TypicalDisksInGroup> DisksByOrderNumber;
         std::shared_ptr<const TCostModel> CostModel;
+        std::atomic<bool> UsesPerPoolHugeBlobSize{false};
 
         TGroupQueues(const TBlobStorageGroupInfo::TTopology& topology)
             : FailDomains(topology.GetTotalFailDomainsNum())
@@ -249,9 +259,8 @@ namespace NKikimr {
             const TActorId& monActor, const TActorId& proxyActor, bool useActorSystemTimeInBSQueue);
         void Poison();
         bool GoodToGo(const TBlobStorageGroupInfo& info, bool waitForAllVDisks);
-        void QueueConnectUpdate(ui32 orderNumber, NKikimrBlobStorage::EVDiskQueueId queueId, bool connected,
-            bool extraBlockChecksSupport, bool checksumming, std::shared_ptr<const TCostModel> costModel,
-            const TBlobStorageGroupInfo::TTopology& topology);
+        void EnablePerPoolHugeBlobSize();
+        void QueueConnectUpdate(ui32 orderNumber, const TEvProxyQueueState& state, const TBlobStorageGroupInfo::TTopology& topology);
         ui32 GetNumUnconnectedDisks();
         ui32 GetMinHugeBlobInBytes() const;
     };

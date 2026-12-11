@@ -5,7 +5,7 @@
 
 #include <yt/yt/core/actions/signal.h>
 
-#include <any>
+#include <optional>
 
 namespace NYT::NConcurrency {
 
@@ -45,7 +45,7 @@ public:
     //! the data in it.
     //!
     //! In all other ways, it is indistinguishable from empty storage. If you read from it, you
-    //! will get nulls. If you try to modify it, the underlying storage will be created.
+    //! will get nulls. Writing a value creates the underlying storage if needed.
     //!
     //! You probably don't want to use this function, as it's mostly used in fiber scheduler to
     //! verify that propagating storage doesn't leak to unwanted places. Use IsEmpty() instead.
@@ -79,10 +79,6 @@ private:
     TIntrusivePtr<NDetail::TPropagatingStorageImpl> Impl_;
 
     explicit TPropagatingStorage(TIntrusivePtr<NDetail::TPropagatingStorageImpl> impl);
-
-    const std::any* FindRaw(const std::type_info& typeInfo) const;
-    std::optional<std::any> ExchangeRaw(std::any value);
-    std::optional<std::any> RemoveRaw(const std::type_info& typeInfo);
 
     void EnsureUnique();
 };

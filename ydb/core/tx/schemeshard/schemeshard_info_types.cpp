@@ -554,7 +554,7 @@ bool ValidateGeneratedColumnNullabilityChange(const TTableInfo& source, const TT
 }
 
 bool ValidateNewColumnExpression(const NKikimrSchemeOp::TColumnDescription& col,
-    const TTableInfo::TCreateAlterDataFeatureFlags& featureFlags, bool isAlter, bool isPgType, bool hasNonDefaultFamily, TString& errStr)
+    const TTableInfo::TCreateAlterDataFeatureFlags& featureFlags, bool isAlter, bool hasNonDefaultFamily, TString& errStr)
 {
     const auto& colName = col.GetName();
     const auto& defaultExpression = col.GetDefaultFromExpression();
@@ -588,11 +588,6 @@ bool ValidateNewColumnExpression(const NKikimrSchemeOp::TColumnDescription& col,
 
     if (!defaultExpression.GetWritable() && !stored && colName == NTableIndex::NFulltext::RowIdColumn) {
         errStr = Sprintf("Column '%s' cannot be VIRTUAL GENERATED", colName.c_str());
-        return false;
-    }
-
-    if (!defaultExpression.GetWritable() && !stored && isPgType) {
-        errStr = "VIRTUAL GENERATED columns with PostgreSQL result types are not supported";
         return false;
     }
 
@@ -997,8 +992,7 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
             }
 
             if (col.HasDefaultFromExpression()
-                && !ValidateNewColumnExpression(col, featureFlags, bool(source), typeInfo.GetTypeId() == NScheme::NTypeIds::Pg,
-                    columnFamily && columnFamily->GetId() != 0, errStr))
+                && !ValidateNewColumnExpression(col, featureFlags, bool(source), columnFamily && columnFamily->GetId() != 0, errStr))
             {
                 return nullptr;
             }
@@ -1021,6 +1015,14 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
                 column.DefaultValue = col.GetDefaultFromLiteral().SerializeAsString();
             } else if (col.HasDefaultFromExpression()) {
                 column.SetDefaultExpression(col.GetDefaultFromExpression());
+            }
+        }
+
+        if (col.HasDefaultFromExpression()) {
+            const auto& column = alterData->Columns.at(colName2Id.at(colName));
+            if (column.PType.GetTypeId() == NScheme::NTypeIds::Pg) {
+                errStr = Sprintf("PostgreSQL types are not supported for columns with DEFAULT or GENERATED expressions: %s", colName.c_str());
+                return nullptr;
             }
         }
     }

@@ -1474,7 +1474,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
                 }
             )";
         };
-        const TString error = "VIRTUAL GENERATED columns with PostgreSQL result types are not supported";
+        const TString error = "PostgreSQL types are not supported for columns with DEFAULT or GENERATED expressions: v";
 
         ui64 txId = 100;
         for (const bool notNull : {false, true}) {

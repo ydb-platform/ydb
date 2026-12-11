@@ -177,12 +177,16 @@ public:
 
 struct TPatternNotFound : public yexception {};
 
-inline TString ExtractPattern(TTestICCluster& testCluster, ui32 me, ui32 peer, TString patternStart, TString patternEnd) {
-    auto httpResp = testCluster.GetSessionDbg(me, peer);
-    if (!httpResp.Wait(TDuration::Seconds(2))) {
-        ythrow TPatternNotFound() << "session debug page request timed out";
+inline TString GetSessionPage(TTestICCluster& cluster, ui32 me, ui32 peer, TDuration timeout = TDuration::Seconds(5)) {
+    auto response = cluster.GetSessionDbg(me, peer);
+    if (!response.Wait(timeout)) {
+        ythrow TPatternNotFound() << "timed out reading the session debug page of node " << me << " -> " << peer;
     }
-    const TString& resp = httpResp.GetValueSync();
+    return response.GetValueSync();
+}
+
+inline TString ExtractPattern(TTestICCluster& testCluster, ui32 me, ui32 peer, TString patternStart, TString patternEnd) {
+    const TString resp = GetSessionPage(testCluster, me, peer, TDuration::Seconds(2));
     auto pos = resp.find(patternStart);
     if (pos == std::string::npos) {
         ythrow TPatternNotFound() << "pattern was not found";

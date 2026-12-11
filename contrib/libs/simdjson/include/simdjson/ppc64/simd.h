@@ -286,6 +286,14 @@ template <> struct simd8<int8_t> : base8_numeric<int8_t> {
 
 // Unsigned bytes
 template <> struct simd8<uint8_t> : base8_numeric<uint8_t> {
+    // The n < 16 bytes at ptr followed by fill bytes. Reads no byte outside [ptr, ptr + n).
+    static simdjson_inline simd8<uint8_t> load_partial(const uint8_t *ptr, size_t n, const uint8_t *begin, uint8_t fill) {
+      (void)begin;
+      uint8_t block[16];
+      std::memset(block, fill, 16);
+      std::memcpy(block, ptr, n);
+      return load(block);
+    }
   simdjson_inline simd8() : base8_numeric<uint8_t>() {}
   simdjson_inline simd8(const __m128i _value)
       : base8_numeric<uint8_t>(_value) {}
@@ -353,7 +361,7 @@ template <> struct simd8<uint8_t> : base8_numeric<uint8_t> {
   }
   simdjson_inline simd8<bool>
   operator<(const simd8<uint8_t> other) const {
-    return this->gt_bits(other).any_bits_set();
+    return this->lt_bits(other).any_bits_set();
   }
 
   // Bit-specific operations
@@ -381,6 +389,9 @@ template <> struct simd8<uint8_t> : base8_numeric<uint8_t> {
   }
   simdjson_inline bool any_bits_set_anywhere(simd8<uint8_t> bits) const {
     return !bits_not_set_anywhere(bits);
+  }
+  simdjson_inline bool is_ascii() const {
+    return this->bits_not_set_anywhere(uint8_t(0x80));
   }
   template <int N> simdjson_inline simd8<uint8_t> shr() const {
     return simd8<uint8_t>(

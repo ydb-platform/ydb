@@ -5772,41 +5772,52 @@ CREATE TABLE TestTable (
         )", "Generated columns are not supported in column tables");
     }
 
-    Y_UNIT_TEST(StoredTypesPgDecimalStringUtf8) {
+    Y_UNIT_TEST_TWIN(CreateGeneratedRejectsPostgreSQLType, Stored) {
+        TTestFixture fixture("CREATE TABLE TestTable (k Int32 NOT NULL, payload PgText, PRIMARY KEY (k));",
+            "", GeneratedColumnsPgAppConfig());
+
+        fixture.Rejects(WithGeneratedColumnMode(R"(
+            CREATE TABLE GeneratedPg (
+                k Int32 NOT NULL,
+                payload PgText,
+                g PgText GENERATED ALWAYS AS (payload) {mode},
+                PRIMARY KEY (k)
+            );
+        )", Stored), "PostgreSQL types are not supported for columns with DEFAULT or GENERATED expressions");
+    }
+
+    Y_UNIT_TEST(StoredTypesDecimalStringUtf8) {
         TTestFixture fixture(R"(
             CREATE TABLE TestTable (
                 k Int32 NOT NULL,
-                pg_value PgText NOT NULL,
                 decimal_value Decimal(22, 9) NOT NULL,
                 string_value String NOT NULL,
                 utf8_value Utf8 NOT NULL,
-                g_pg PgText NOT NULL GENERATED ALWAYS AS (pg_value) STORED,
                 g_decimal Decimal(22, 9) NOT NULL GENERATED ALWAYS AS (decimal_value) STORED,
                 g_string String NOT NULL GENERATED ALWAYS AS (string_value) STORED,
                 g_utf8 Utf8 NOT NULL GENERATED ALWAYS AS (utf8_value) STORED,
                 PRIMARY KEY (k)
             );
-        )", "", GeneratedColumnsPgAppConfig());
+        )");
 
         fixture.Exec(R"(
-            INSERT INTO TestTable (k, pg_value, decimal_value, string_value, utf8_value)
-            VALUES (1, 'pg-one'pt, Decimal("12.34", 22, 9), "bytes-one", Utf8("Utf8-One"));
+            INSERT INTO TestTable (k, decimal_value, string_value, utf8_value)
+            VALUES (1, Decimal("12.34", 22, 9), "bytes-one", Utf8("Utf8-One"));
         )");
         fixture.Check(R"(
-            SELECT g_pg, g_decimal, g_string, g_utf8 FROM TestTable;
-        )", R"([["pg-one";"12.34";"bytes-one";"Utf8-One"]])");
+            SELECT g_decimal, g_string, g_utf8 FROM TestTable;
+        )", R"([["12.34";"bytes-one";"Utf8-One"]])");
 
         fixture.Exec(R"(
             UPDATE TestTable SET
-                pg_value = 'pg-two'pt,
                 decimal_value = Decimal("98.765", 22, 9),
                 string_value = "bytes-two",
                 utf8_value = Utf8("Utf8-Two")
             WHERE k = 1;
         )");
         fixture.Check(R"(
-            SELECT g_pg, g_decimal, g_string, g_utf8 FROM TestTable;
-        )", R"([["pg-two";"98.765";"bytes-two";"Utf8-Two"]])");
+            SELECT g_decimal, g_string, g_utf8 FROM TestTable;
+        )", R"([["98.765";"bytes-two";"Utf8-Two"]])");
     }
 
     Y_UNIT_TEST(StoredTypesTemporal) {
@@ -6962,7 +6973,7 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
             fixture.Check("SELECT v FROM VNull WHERE k = 2;", "[[[5]]]");
         }
 
-        Y_UNIT_TEST_TWIN(ReadVirtualColumnsWithParameterizedTypes, AlterAddColumn) {
+        Y_UNIT_TEST_TWIN(ReadVirtualColumnsWithParameterizedAndTemporalTypes, AlterAddColumn) {
             TTestFixture fixture(VirtualTableDDL("VTypes", R"(
                 CREATE TABLE VTypes (
                     k Int32 NOT NULL,
@@ -8079,6 +8090,23 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
 
             fixture.Exec("ALTER TABLE TestTable ADD COLUMN v PgText;");
             fixture.Check("SELECT k FROM TestTable;", "[[1]]");
+        }
+
+        Y_UNIT_TEST(NotNullVirtualDoesNotBecomeWriteConstraint) {
+            TTestFixture fixture(R"(
+                CREATE TABLE TestTable (
+                    k Int32 NOT NULL,
+                    payload Utf8 NOT NULL,
+                    virtual_value Utf8 NOT NULL GENERATED ALWAYS AS (payload) VIRTUAL,
+                    PRIMARY KEY (k)
+                );
+            )");
+
+            fixture.Exec("INSERT INTO TestTable (k, payload) VALUES (1, 'one'u);");
+            fixture.Exec("UPSERT INTO TestTable (k, payload) VALUES (1, 'updated'u);");
+            fixture.Exec("REPLACE INTO TestTable (k, payload) VALUES (2, 'two'u);");
+            fixture.Exec("UPDATE TestTable SET payload = 'again'u WHERE k = 1;");
+            fixture.Check("SELECT k FROM TestTable ORDER BY k;", "[[1];[2]]");
         }
 
         Y_UNIT_TEST(VirtualColumnRejectsFulltextRowId) {

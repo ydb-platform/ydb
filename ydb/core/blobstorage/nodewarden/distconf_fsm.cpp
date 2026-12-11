@@ -856,11 +856,11 @@ namespace NKikimr::NStorage {
         auto proposition = *std::exchange(CurrentProposition, std::nullopt);
         Y_ABORT_UNLESS(proposition.ActorId);
 
-        auto finishWithError = [&](TString error) {
+        auto finishWithError = [&](TString error, bool noQuorum = false) {
             if (ShouldYieldToFailover(proposition.ActorId)) {
                 MaxObservedConfigGeneration = Max(MaxObservedConfigGeneration, proposition.StorageConfig.GetGeneration());
             }
-            Send(proposition.ActorId, new TEvPrivate::TEvConfigProposed(std::move(error)));
+            Send(proposition.ActorId, new TEvPrivate::TEvConfigProposed(std::move(error), noQuorum));
         };
 
         std::vector<TSuccessfulDisk> successfulDisks;
@@ -913,7 +913,7 @@ namespace NKikimr::NStorage {
                 {"actorId", proposition.ActorId},
                 {"error", err.Str()});
             const char *reason = proposition.Committing ? "no quorum for config commit:" : "no quorum for ProposedStorageConfig:";
-            finishWithError(TStringBuilder() << reason << err.Str());
+            finishWithError(TStringBuilder() << reason << err.Str(), /*noQuorum=*/ true);
             if (proposition.RecoveryProposition) {
                 ScheduleConfigRecovery();
             }
@@ -1092,7 +1092,7 @@ namespace NKikimr::NStorage {
                     auto *status = task.Response.MutableProposeStorageConfig()->AddStatus();
                     SelfNode.Serialize(status->MutableNodeId());
                     status->SetStatus(TEvGather::TProposeStorageConfig::ERROR);
-                } else if (PersistProposedStorageConfigInFlight || (duplicate && !PersistQ.empty())) {
+                } else if (PersistProposedStorageConfigInFlight) {
                     auto *status = task.Response.MutableProposeStorageConfig()->AddStatus();
                     SelfNode.Serialize(status->MutableNodeId());
                     status->SetStatus(TEvGather::TProposeStorageConfig::RACE);
@@ -1138,12 +1138,12 @@ namespace NKikimr::NStorage {
                                 }
                             }
                             auto *status = response->MutableStatus(0);
-                            for (const auto& [path, ok, guid] : msg.StatusPerPath) {
-                                if (ok) {
+                            for (const auto& disk : msg.StatusPerPath) {
+                                if (disk.Ok) {
                                     auto *drive = status->AddSuccessfulDrives();
-                                    drive->SetPath(path);
-                                    if (guid) {
-                                        drive->SetGuid(*guid);
+                                    drive->SetPath(disk.Path);
+                                    if (disk.Guid) {
+                                        drive->SetGuid(*disk.Guid);
                                     }
                                 }
                             }
@@ -1166,6 +1166,7 @@ namespace NKikimr::NStorage {
                     Y_ABORT_UNLESS(!LocalCommittedStorageConfig || LocalCommittedStorageConfig->GetGeneration() <= proposed.GetGeneration());
 
                     std::vector<TString> drivesToWrite;
+                    bool skippedBusyDrive = false;
 
                     for (const NKikimrBlobStorage::TStorageConfig *config : {LocalCommittedStorageConfig.get(), &proposed}) {
                         if (config) {
@@ -1181,11 +1182,16 @@ namespace NKikimr::NStorage {
                                     }
                                     auto& metadata = it->second;
                                     const auto& committed = metadata.GetCommittedStorageConfig();
-                                    if (TStorageConfigMeta(committed) != proposedMeta) {
-                                        if (!request.GetCommit() || committed.GetGeneration() >= proposed.GetGeneration()
-                                            || TStorageConfigMeta(metadata.GetProposedStorageConfig()) != proposedMeta) {
-                                            return;
-                                        }
+                                    const bool needsCommit = TStorageConfigMeta(committed) != proposedMeta;
+                                    if (needsCommit && (!request.GetCommit() || committed.GetGeneration() >= proposed.GetGeneration()
+                                            || TStorageConfigMeta(metadata.GetProposedStorageConfig()) != proposedMeta)) {
+                                        return;
+                                    }
+                                    if (duplicate && PersistQ.contains(path)) {
+                                        skippedBusyDrive = true;
+                                        return;
+                                    }
+                                    if (needsCommit) {
                                         metadata.SetCommitPendingFingerprint(proposed.GetFingerprint());
                                     }
                                 } else {
@@ -1196,6 +1202,12 @@ namespace NKikimr::NStorage {
                         }
                     }
 
+                    if (drivesToWrite.empty() && skippedBusyDrive) {
+                        auto *status = task.Response.MutableProposeStorageConfig()->AddStatus();
+                        SelfNode.Serialize(status->MutableNodeId());
+                        status->SetStatus(TEvGather::TProposeStorageConfig::RACE);
+                        break;
+                    }
                     std::ranges::sort(drivesToWrite);
                     const auto [begin, end] = std::ranges::unique(drivesToWrite);
                     drivesToWrite.erase(begin, end);

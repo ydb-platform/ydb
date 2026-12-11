@@ -246,6 +246,9 @@ namespace NKikimr {
                 NumUnconnectedDisks = Sessions->GetNumUnconnectedDisks();
                 NodeMon->IncNumUnconnected(NumUnconnectedDisks);
             }
+            if (Info->GetPoolMinHugeBlobInBytes()) {
+                Sessions->EnablePerPoolHugeBlobSize();
+            }
             SetStateEstablishingSessions();
         } else { // configuration has been reset, we have to request it via NodeWarden
             UnconfiguredStateReason = prevInfo
@@ -313,8 +316,7 @@ namespace NKikimr {
         Y_ABORT_UNLESS(Sessions);
         auto *msg = ev->Get();
         Y_ABORT_UNLESS(Topology);
-        Sessions->QueueConnectUpdate(Topology->GetOrderNumber(msg->VDiskId), msg->QueueId, msg->IsConnected,
-            msg->ExtraBlockChecksSupport, msg->Checksumming, msg->CostModel, *Topology);
+        Sessions->QueueConnectUpdate(Topology->GetOrderNumber(msg->VDiskId), *msg, *Topology);
         MinHugeBlobInBytes = Sessions->GetMinHugeBlobInBytes();
         if (msg->IsConnected && (CurrentStateFunc() == &TThis::StateEstablishingSessions ||
                 CurrentStateFunc() == &TThis::StateEstablishingSessionsTimeout)) {

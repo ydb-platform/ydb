@@ -175,7 +175,9 @@ TVector<TExprNode::TPtr> TPhysicalQueryBuilder::LowerPhysicalStageCompatibility(
     // Revisit newly built nodes on later passes, while keeping unchanged,
     // already typed subgraphs out of the rewrite traversal.
     TProcessedNodesSet processedNodes;
-    settings.ProcessedNodes = &processedNodes;
+    if (RBOCtx.KqpCtx.Config->GetEnableCompilerOptimizations()) {
+        settings.ProcessedNodes = &processedNodes;
+    }
     constexpr size_t MaxPasses = 64;
     for (size_t pass = 0; pass < MaxPasses && NeedsRboCompatibilityLowering(root); ++pass) {
         TExprNode::TPtr output;
@@ -784,7 +786,7 @@ void TPhysicalQueryBuilder::KeepTypeAnnotationForStageAndFirstLevelChilds(TDqPhy
 TVector<TExprNode::TPtr> TPhysicalQueryBuilder::PreparePhysicalStages(TVector<TExprNode::TPtr>&& physicalStages, bool enableWideChannels) {
     Y_ENSURE(physicalStages.size());
     auto root = physicalStages.back();
-    if (!enableWideChannels) {
+    if (RBOCtx.KqpCtx.Config->GetEnableCompilerOptimizations() && !enableWideChannels) {
         // The graph already connects the finalized stages. Only widening
         // changes those connections and requires rebuilding the consumers.
         TypeAnnotate(root);

@@ -136,42 +136,49 @@ protected:
     TIntrusivePtr<NOpt::TKqpOptimizeContext> OptimizeCtx;
 };
 
-class TKqpRBOExplainPreparedTransformer : public TSyncTransformerBase {
+class TKqpRBOExplainPreparedTransformer : public TKqpExplainPreparedTransformer {
 public:
-    TKqpRBOExplainPreparedTransformer(const TString& cluster, const TString& database,
-        TIntrusivePtr<TKqlTransformContext> transformCtx, TTypeAnnotationContext& typeCtx,
-        TIntrusivePtr<NOpt::TKqpOptimizeContext> optCtx)
-        : Cluster(cluster)
-        , Database(database)
-        , TransformCtx(std::move(transformCtx))
-        , TypeCtx(typeCtx)
-        , OptimizeCtx(std::move(optCtx))
-    {}
+    TKqpRBOExplainPreparedTransformer(TIntrusivePtr<IKqpGateway> gateway, const TString& cluster,
+        TIntrusivePtr<TKqlTransformContext> transformCtx, const NMiniKQL::IFunctionRegistry* funcRegistry,
+        TTypeAnnotationContext& typeCtx, TIntrusivePtr<NOpt::TKqpOptimizeContext> optCtx) :
+            TKqpExplainPreparedTransformer(gateway, cluster, transformCtx, funcRegistry, typeCtx, optCtx)
+        {}
 
     TStatus DoTransform(TExprNode::TPtr input, TExprNode::TPtr& output, TExprContext& ctx) override {
+        if (!TransformCtx->Config->GetEnableCompilerOptimizations()) {
+            return TKqpExplainPreparedTransformer::DoTransform(input, output, ctx);
+        }
         if (!TransformCtx->ExplainTransformerInput) {
             ctx.IssueManager.RaiseIssue(TIssue("No input nodes for explain transformer"));
             return TStatus::Error;
         }
 
         output = input;
-        // RBO has already built its plans from operators. It needs neither a
-        // prepared-query copy nor literal execution to finalize those plans.
+        // RBO already has its operator plans. Skip the prepared-query copy and
+        // literal execution, sharing serialization with the original path.
         auto& queryProto = *TransformCtx->QueryCtx->PreparingQuery->MutablePhysicalQuery();
         const TKqpPhysicalQuery query(TransformCtx->ExplainTransformerInput);
+        // Table summaries use symbolic ranges when literal results are absent.
+        TVector<TVector<NKikimrMiniKQL::TResult>> pureTxResults(query.Transactions().Size());
+        SetPlans(input, queryProto, query, TKqpPhysicalQuery(input), std::move(pureTxResults),
+            ctx, Gateway->GetDatabase(), Cluster, TransformCtx->Tables, TransformCtx->Config,
+            TypeCtx, OptimizeCtx);
+        TransformCtx->ExplainTransformerInput = nullptr;
+        return TStatus::Ok;
+    }
+
+        void SetPlans(NYql::TExprNode::TPtr input, NKqpProto::TKqpPhyQuery& queryProto, const NYql::NNodes::TKqpPhysicalQuery& query, const NYql::NNodes::TKqpPhysicalQuery& peepHoleOptimizedQuery,
+             TVector<TVector<NKikimrMiniKQL::TResult>> pureTxResults, NYql::TExprContext& ctx, const TString& database,
+            const TString& cluster, const TIntrusivePtr<NYql::TKikimrTablesData> tablesData, NYql::TKikimrConfiguration::TPtr config,
+            NYql::TTypeAnnotationContext& typeCtx, TIntrusivePtr<NOpt::TKqpOptimizeContext> optCtx) override {
 
         // RBO's plan covers the whole query. Attach it to every physical
         // transaction so statistics are available before the final one runs.
         if (TransformCtx->PlanJson.has_value()) {
             YQL_CLOG(TRACE, CoreDq) << "Set query plan";
             auto plan = TransformCtx->PlanJson.value();
-            // Keep the table summary, using symbolic ranges for precomputes.
-            // The collector expects one result slot per transaction, even when
-            // no literal transactions were executed during preparation.
-            TVector<TVector<NKikimrMiniKQL::TResult>> pureTxResults(query.Transactions().Size());
-            plan["tables"] = PhyQueryGetTableSummary(queryProto, query, TKqpPhysicalQuery(input),
-                std::move(pureTxResults), ctx, Database, Cluster, TransformCtx->Tables,
-                TransformCtx->Config, TypeCtx, OptimizeCtx);
+            plan["tables"] = PhyQueryGetTableSummary(queryProto, query, peepHoleOptimizedQuery,
+                std::move(pureTxResults), ctx, database, cluster, tablesData, config, typeCtx, optCtx);
             NJsonWriter::TBuf txWriter;
             txWriter.WriteJsonValue(&plan, true, PREC_NDIGITS, 17);
             for (auto& txProto : *queryProto.MutableTransactions()) {
@@ -179,25 +186,14 @@ public:
             }
 
             NJson::TJsonValue queryStats;
-            if (OptimizeCtx && OptimizeCtx->UserRequestContext && OptimizeCtx->UserRequestContext->PoolId) {
-                queryStats["ResourcePoolId"] = OptimizeCtx->UserRequestContext->PoolId;
+            if (optCtx && optCtx->UserRequestContext && optCtx->UserRequestContext->PoolId) {
+                queryStats["ResourcePoolId"] = optCtx->UserRequestContext->PoolId;
             }
             queryProto.SetQueryPlan(SerializeRBOExplainPlan(plan, queryStats));
         }
         queryProto.SetQueryAst(KqpExprToPrettyString(*input, ctx));
-        TransformCtx->ExplainTransformerInput = nullptr;
-        return TStatus::Ok;
     }
 
-    void Rewind() override {
-    }
-
-private:
-    const TString Cluster;
-    const TString Database;
-    TIntrusivePtr<TKqlTransformContext> TransformCtx;
-    TTypeAnnotationContext& TypeCtx;
-    TIntrusivePtr<NOpt::TKqpOptimizeContext> OptimizeCtx;
 };
 
 } // anonymous namespace
@@ -209,11 +205,11 @@ TAutoPtr<IGraphTransformer> CreateKqpExplainPreparedTransformer(TIntrusivePtr<IK
     return new TKqpExplainPreparedTransformer(gateway, cluster, transformCtx, funcRegistry, typeCtx, optimizeCtx);
 }
 
-TAutoPtr<IGraphTransformer> CreateKqpRBOExplainPreparedTransformer(const TString& cluster, const TString& database,
-    TIntrusivePtr<TKqlTransformContext> transformCtx, TTypeAnnotationContext& typeCtx,
-    TIntrusivePtr<NOpt::TKqpOptimizeContext> optimizeCtx)
+TAutoPtr<IGraphTransformer> CreateKqpRBOExplainPreparedTransformer(TIntrusivePtr<IKqpGateway> gateway,
+    const TString& cluster, TIntrusivePtr<TKqlTransformContext> transformCtx, const NMiniKQL::IFunctionRegistry* funcRegistry,
+    TTypeAnnotationContext& typeCtx, TIntrusivePtr<NOpt::TKqpOptimizeContext> optimizeCtx)
 {
-    return new TKqpRBOExplainPreparedTransformer(cluster, database, std::move(transformCtx), typeCtx, std::move(optimizeCtx));
+    return new TKqpRBOExplainPreparedTransformer(gateway, cluster, transformCtx, funcRegistry, typeCtx, optimizeCtx);
 }
 
 } // namespace NKikimr::NKqp

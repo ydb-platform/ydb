@@ -30,13 +30,13 @@ Y_UNIT_TEST_SUITE(WorkerLifecycle) {
     template <typename TLookupGeneration>
     ui32 WaitForGenerationAbove(TLookupGeneration&& lookupGeneration, ui32 baseline) {
         ui32 generation = 0;
-        for (const auto deadline = TInstant::Now() + TDuration::Seconds(30);
-             TInstant::Now() < deadline;
-             Sleep(TDuration::MilliSeconds(100))) {
+        const auto deadline = TInstant::Now() + TDuration::Seconds(30);
+        while (TInstant::Now() < deadline) {
             generation = lookupGeneration();
             if (generation > baseline) {
                 return generation;
             }
+            Sleep(TDuration::MilliSeconds(100));
         }
         UNIT_ASSERT_GT(generation, baseline);
         return generation;

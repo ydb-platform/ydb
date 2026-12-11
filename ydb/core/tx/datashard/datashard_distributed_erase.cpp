@@ -466,19 +466,11 @@ class TDistEraser: public TActorBootstrapped<TDistEraser> {
                 if (index.GetType() == NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree) {
                     if (index.GetState() == NKikimrSchemeOp::EIndexStateWriteOnly) {
                         // WriteOnly indexes are unsafe until consistent build is enabled
-                        if (!AppData()->FeatureFlags.GetEnableConsistentVectorIndexBuild()) {
-                            return SchemeError(TStringBuilder() << "Rejecting unfinished vector index"
-                                << ": tableId# " << tableId
-                                << ", name# " << index.GetName()
-                                << ", state# " << static_cast<ui32>(index.GetState()));
-                        }
-                        // ...but otherwise they're fine
+                        return SchemeError(TStringBuilder() << "Rejecting unfinished vector index"
+                            << ": tableId# " << tableId
+                            << ", name# " << index.GetName()
+                            << ", state# " << static_cast<ui32>(index.GetState()));
                     } else if (index.GetState() != NKikimrSchemeOp::EIndexStateReady) {
-                        continue;
-                    }
-                    const auto& vectorDescription = index.GetVectorIndexKmeansTreeDescription().GetSettings();
-                    if (vectorDescription.has_autoupdate() &&
-                        !vectorDescription.autoupdate()) {
                         continue;
                     }
                 }

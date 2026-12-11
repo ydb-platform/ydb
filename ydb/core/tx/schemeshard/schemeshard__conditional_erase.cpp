@@ -340,11 +340,8 @@ private:
                     return true;
                 }
                 // WriteOnly vector indexes are TTL-unsafe without EnableConsistentVectorIndexBuild
-                // With it, they're safe - clusters are already finished
                 if (index->State == NKikimrSchemeOp::EIndexStateWriteOnly) {
-                    if (!Self->EnableConsistentVectorIndexBuild) {
-                        return true;
-                    }
+                    return true;
                 } else if (index->State != NKikimrSchemeOp::EIndexStateReady) {
                     return true;
                 }
@@ -398,16 +395,14 @@ private:
             // table, so it may only touch an index whose level table is complete.
             if (index->State == NKikimrSchemeOp::EIndexStateWriteOnly) {
                 // Filtered above by HasUnsafeIndexes()
-                Y_ENSURE(Self->EnableConsistentVectorIndexBuild);
+                Y_ENSURE(false);
             } else {
                 Y_ENSURE(index->State == NKikimrSchemeOp::EIndexStateReady);
             }
 
             const auto* vectorDescription = std::get_if<NKikimrSchemeOp::TVectorIndexKmeansTreeDescription>(
                 &index->SpecializedIndexDescription);
-            if (!vectorDescription ||
-                vectorDescription->GetSettings().has_autoupdate() &&
-                !vectorDescription->GetSettings().autoupdate()) {
+            if (!vectorDescription) {
                 continue;
             }
 

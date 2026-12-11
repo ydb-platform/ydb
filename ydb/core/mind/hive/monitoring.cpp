@@ -2648,8 +2648,8 @@ function toggleFreeze(element, nodeId) {
 }
 
 function kickNode(element, nodeId) {
-    $(element).removeClass('glyphicon-transfer');
-    $.ajax({type: 'POST', url: ('?TabletID=' + hiveId + '&node=' + nodeId + '&page=KickNode'), success: function(){ $(element).addClass('glyphicon-transfer'); }});
+    changeNodeState(element, '?TabletID=' + hiveId + '&node=' + nodeId + '&page=KickNode',
+        'glyphicon-transfer', 'glyphicon-transfer');
 }
 
 // node monitoring through the mon proxy, it needs neither the node's host nor its port

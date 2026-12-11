@@ -87,6 +87,7 @@ protected:
         }
     }
 
+protected:
     ui64 TxId = 0;
     TActorId PipeCache;
 

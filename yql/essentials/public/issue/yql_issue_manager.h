@@ -3,7 +3,7 @@
 #include "yql_issue.h"
 #include "yql_warning.h"
 
-#include <yql/essentials/utils/exception_utils.h>
+#include <yql/essentials/public/exception_utils/exception_utils.h>
 
 #include <util/generic/maybe.h>
 #include <util/generic/stack.h>

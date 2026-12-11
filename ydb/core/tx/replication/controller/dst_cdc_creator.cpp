@@ -551,7 +551,7 @@ NActors::IActor* CreateDstCdcCreator(const TActorId& parent, ui64 schemeShardId,
         tablePathId, sourceStream, consumer);
 }
 
-IActor* TTargetCdcTopic::MakeDstCreator(const TActorContext& ctx) const {
+IActor* TTargetCdcTopic::MakeDstCreator(const TActorContext& ctx, bool /*probeOnly*/) const {
     auto* replication = GetReplication();
     const auto& cdc = GetCdc();
     if (cdc.HasInitialCreateTxId()) {

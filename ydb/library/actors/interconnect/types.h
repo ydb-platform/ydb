@@ -72,6 +72,10 @@ namespace NActors {
         bool UseXdcCompression = {};
         TString AuthCN;
         NActors::TScopeId PeerScopeId;
+
+        const char* GetCompressionName() const {
+            return !UseCompressionZstd ? "none" : UseXdcCompression ? "zstd main+xdc" : "zstd main";
+        }
     };
 
 } // NActors

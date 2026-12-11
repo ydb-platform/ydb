@@ -10,6 +10,7 @@
 
 #include <ydb/core/base/feature_flags.h>
 #include <ydb/core/base/path.h>
+#include <ydb/core/persqueue/public/constants.h>
 #include <ydb/core/protos/counters_pq.pb.h>
 #include <ydb/core/tablet/tablet_exception.h>
 
@@ -1217,14 +1218,10 @@ void TPersQueueReadBalancer::TryApplyReplicationConfig(const TActorContext& ctx)
     }
 
     const auto& config = ReplicationSchemaChangedQueue.rbegin()->second;
-    const auto maxPartitionCount = config.GetPartitionStrategy().GetMaxPartitionCount();
-    if (maxPartitionCount > TabletConfig.GetPartitionStrategy().GetMaxPartitionCount() ||
-        config.GetPartitionStrategy().GetPartitionStrategyType() != TabletConfig.GetPartitionStrategy().GetPartitionStrategyType()) {
-        // Allow pending mirrored splits without applying the source minimum or advancing its version.
+    if (config.GetPartitionStrategy().GetPartitionStrategyType() != TabletConfig.GetPartitionStrategy().GetPartitionStrategyType()) {
+        // Prepare the strategy before replaying splits, without advancing the source version.
         auto limitConfig = TabletConfig;
-        auto* strategy = limitConfig.MutablePartitionStrategy();
-        strategy->SetPartitionStrategyType(config.GetPartitionStrategy().GetPartitionStrategyType());
-        strategy->SetMaxPartitionCount(Max(strategy->GetMaxPartitionCount(), maxPartitionCount));
+        limitConfig.MutablePartitionStrategy()->CopyFrom(PrepareReplicationConfig(config).GetPartitionStrategy());
         ApplyReplicationConfig(std::move(limitConfig), ctx);
     }
 }
@@ -1232,11 +1229,27 @@ void TPersQueueReadBalancer::TryApplyReplicationConfig(const TActorContext& ctx)
 NKikimrPQ::TPQTabletConfig TPersQueueReadBalancer::PrepareReplicationConfig(const NKikimrPQ::TPQTabletConfig& sourceConfig) const {
     using TConfig = NKikimrPQ::TPQTabletConfig;
     using TPartitionConfig = NKikimrPQ::TPartitionConfig;
+    using TPartitionStrategy = TConfig::TPartitionStrategy;
 
     // Copy settings by default, including newly added ones. Only local fields are replaced.
     TConfig config = sourceConfig;
     Migrate(config);
     TConfig localConfig = TabletConfig;
+
+    // Save the immediate source's settings before replacing them with local ones.
+    // Rebuild this message to discard stale values and any source's own restoration metadata.
+    auto* afterReplication = config.MutableAfterReplicationConfig();
+    afterReplication->Clear();
+    const auto& sourceStrategy = sourceConfig.GetPartitionStrategy();
+    if (sourceStrategy.HasMinPartitionCount()) {
+        afterReplication->SetMinPartitionCount(sourceStrategy.GetMinPartitionCount());
+    }
+    if (sourceStrategy.HasMaxPartitionCount()) {
+        afterReplication->SetMaxPartitionCount(sourceStrategy.GetMaxPartitionCount());
+    }
+    if (sourceConfig.GetPartitionConfig().HasMirrorFrom()) {
+        afterReplication->MutableMirrorFrom()->CopyFrom(sourceConfig.GetPartitionConfig().GetMirrorFrom());
+    }
 
     // SwapFields also preserves absence of optional fields in the destination config.
     const auto preserveLocalFields = [](auto& target, auto& local, std::initializer_list<int> fieldNumbers) {
@@ -1264,6 +1277,21 @@ NKikimrPQ::TPQTabletConfig TPersQueueReadBalancer::PrepareReplicationConfig(cons
         TPartitionConfig::kTotalPartitionsFieldNumber,
         TPartitionConfig::kExplicitChannelProfilesFieldNumber,
     });
+    if (config.HasPartitionStrategy()) {
+        if (!SplitMergeEnabled(TabletConfig) && SplitMergeEnabled(config)) {
+            // Initialize local limits when the source enables splitting after replication started.
+            auto* strategy = config.MutablePartitionStrategy();
+            strategy->SetMinPartitionCount(PartitionGraph.GetRootPartitions().size());
+            strategy->SetMaxPartitionCount(MAX_TOPIC_PARTITIONS);
+        } else {
+            preserveLocalFields(*config.MutablePartitionStrategy(), *localConfig.MutablePartitionStrategy(), {
+                TPartitionStrategy::kMinPartitionCountFieldNumber,
+                TPartitionStrategy::kMaxPartitionCountFieldNumber,
+            });
+        }
+    } else if (localConfig.HasPartitionStrategy()) {
+        config.MutablePartitionStrategy()->CopyFrom(localConfig.GetPartitionStrategy());
+    }
 
     // Replication consumers belong to the local replication setup, not to the source schema.
     THashSet<TString> localReplicationConsumers;
@@ -1316,16 +1344,6 @@ void TPersQueueReadBalancer::ApplyReplicationConfig(NKikimrPQ::TPQTabletConfig c
     // SchemeShard rejects an explicit key schema in an alter and retains the current one itself.
     config.ClearPartitionKeySchema();
 
-    if (!config.HasPartitionStrategy() && TabletConfig.HasPartitionStrategy()) {
-        config.MutablePartitionStrategy()->CopyFrom(TabletConfig.GetPartitionStrategy());
-    }
-    // A fixed topic may have no strategy. Do not create one without its required type.
-    if (config.HasPartitionStrategy()) {
-        auto* strategy = config.MutablePartitionStrategy();
-        strategy->SetMaxPartitionCount(Max(strategy->GetMaxPartitionCount(), TabletConfig.GetPartitionStrategy().GetMaxPartitionCount()));
-        // Preserve the destination minimum to avoid triggering local splits.
-        strategy->SetMinPartitionCount(TabletConfig.GetPartitionStrategy().GetMinPartitionCount());
-    }
     if (!PartitionsScaleManager) {
         PartitionsScaleManager = std::make_unique<TPartitionScaleManager>(Topic, Path, DatabaseInfo.DatabasePath, PathId, Version, TabletConfig, PartitionGraph);
     }

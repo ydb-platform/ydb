@@ -55,7 +55,6 @@ Y_UNIT_TEST_SUITE(NbsDbgLikeLoadTablet) {
                     NYdb::NBS::NProto::TPBufferConfig pb;
                     pb.SetMaxChunks(10);
                     pb.SetMaxInMemoryCache(128_MB);
-                    pb.SetEnableChecksums(enableChecksums);
                     cfg.PBufferConfig = pb;
                 },
                 .SetupHive = true})

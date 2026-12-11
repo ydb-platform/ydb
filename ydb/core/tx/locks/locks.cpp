@@ -458,7 +458,7 @@ void TLockInfo::PersistRemoveLock(ILocksDb* db) {
         db->ScheduleAncestorGc({LockId, std::nullopt});
     }
     if (Locker) {
-        AFL_ENSURE(Locker->AncestorCount >= AncestorLocks.size());
+        YDB_LOG_ENSURE(Locker->AncestorCount >= AncestorLocks.size());
         Locker->AncestorCount -= AncestorLocks.size();
     }
     AncestorLocks.clear();
@@ -777,9 +777,9 @@ bool TLockInfo::SetWriteSeqNumWithGc(ui64 writerIndex, std::optional<ui64> fresh
         SetWriteSeqNum(writerIndex, *freshWriteSeqNum, nullptr);
     }
     auto& current = WriteSeqNumStates.at(writerIndex);
-    AFL_ENSURE(IsPersistent() && bound && bound <= current.WriteSeqNum);
+    YDB_LOG_ENSURE(IsPersistent() && bound && bound <= current.WriteSeqNum);
     if (current.GcWriteSeqNum) {
-        AFL_ENSURE(bound >= *current.GcWriteSeqNum);
+        YDB_LOG_ENSURE(bound >= *current.GcWriteSeqNum);
         if (!freshWriteSeqNum && bound == *current.GcWriteSeqNum) {
             return false;
         }

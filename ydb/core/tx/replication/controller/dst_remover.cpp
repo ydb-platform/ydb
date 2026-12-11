@@ -102,8 +102,8 @@ class TDstRemover: public TActorBootstrapped<TDstRemover> {
             }
             break;
         case NKikimrScheme::StatusNameConflict:
-            if (IsTopicTarget(Kind)) {
-                // A collected destination id also produces a name conflict.
+            if (IsTopicTarget(Kind) || Kind == TReplication::ETargetKind::Table) {
+                // A collected destination id also produces a name conflict (a retried drop).
                 DropError = record.GetReason();
                 Send(PipeCache, new TEvPipeCache::TEvForward(
                     new TEvSchemeShard::TEvDescribeScheme(DstPathId), SchemeShardId, true));

@@ -56,7 +56,7 @@ void TCdcStreamUnitBase::AddCdcStream(
     }
 
     AddSender.Reset(new TEvChangeExchange::TEvAddSender(
-        tablePathId, streamPathId, TEvChangeExchange::TCdcStreamSender{TUserTable::TCdcStream(streamDesc), tableInfo.Range}
+        tablePathId, streamPathId, TEvChangeExchange::TCdcStreamSender{tableInfo.Range}
     ));
 }
 

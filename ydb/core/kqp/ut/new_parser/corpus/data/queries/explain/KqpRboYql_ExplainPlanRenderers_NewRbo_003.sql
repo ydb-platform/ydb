@@ -1,0 +1,1 @@
+SELECT b, COUNT(DISTINCT a) AS n, SUM(a) AS s FROM `/Root/t1` GROUP BY b ORDER BY b;

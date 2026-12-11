@@ -21,7 +21,7 @@ void TRecordBatchBuilder::SkipRecord(const TBatchIterator& /*cursor*/) {
 }
 
 void TRecordBatchBuilder::AddRecord(const TCursor& position) {
-    //    AFL_VERIFY_DEBUG(IsSameFieldsSequence(position.GetData().GetFields(), Fields));
+    //    YDB_LOG_VERIFY_DEBUG(IsSameFieldsSequence(position.GetData().GetFields(), Fields));
     //    YDB_LOG_TRACE("",
     //          {"event", "record_add_on_read"},
     //          {"record", position.DebugJson()});
@@ -30,8 +30,8 @@ void TRecordBatchBuilder::AddRecord(const TCursor& position) {
 }
 
 void TRecordBatchBuilder::AddRecord(const TRWSortableBatchPosition& position) {
-    AFL_VERIFY_DEBUG(position.GetData().GetColumns().size() == Builders.size());
-    AFL_VERIFY_DEBUG(IsSameFieldsSequence(position.GetData().GetFields(), Fields));
+    YDB_LOG_VERIFY_DEBUG(position.GetData().GetColumns().size() == Builders.size());
+    YDB_LOG_VERIFY_DEBUG(IsSameFieldsSequence(position.GetData().GetFields(), Fields));
     //    YDB_LOG_TRACE("",
     //          {"event", "record_add_on_read"},
     //          {"record", position.DebugJson()});

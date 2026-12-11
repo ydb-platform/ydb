@@ -95,7 +95,7 @@ void TTargetCdcTopic::Progress(const TActorContext& ctx) {
     auto* replication = GetReplication();
     if (GetDstState() == EDstState::Creating && Cdc->HasInitialCreateTxId()) {
         if (!HandoffActor) {
-            HandoffActor = ctx.Register(MakeDstCreator(ctx));
+            HandoffActor = ctx.Register(MakeDstCreator(ctx, false));
         }
         return;
     }

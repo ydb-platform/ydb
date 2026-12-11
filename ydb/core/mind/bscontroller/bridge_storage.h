@@ -12,6 +12,11 @@ namespace NKikimr::NBsController::NBridgeStorage {
 
     using ECopyState = NKikimrBridge::ESynchronizationStatus;
 
+    inline NKikimrBridge::EStorageMode MergeStorageMode(NKikimrBridge::EStorageMode previous, bool bridged) {
+        const auto mode = bridged ? NKikimrBridge::BRIDGED : NKikimrBridge::ORDINARY;
+        return previous == NKikimrBridge::STORAGE_MODE_UNSPECIFIED || previous == mode ? mode : NKikimrBridge::MIXED;
+    }
+
     struct TGroupContext {
         const NKikimrBridge::TGroupState* State;
         TBridgePileId AuthorityPileId;

@@ -92,7 +92,7 @@ public:
                 }
 
                 // figure out if it is possible to restore this blob
-                const bool restorable = Info->GetQuorumChecker().GetBlobState(layout, {&Info->GetTopology()}) &
+                const bool restorable = TBlobStorageGroupInfo::GetGeometryBlobState(layout, {&Info->GetTopology()}) &
                     TBlobStorageGroupInfo::EBSF_RECOVERABLE;
                 if (restorable) {
                     CTEST << "/Y";

@@ -70,6 +70,8 @@ class FunctionalTestBase:
         if query_service_config:
             config_generator.yaml_config["query_service_config"] = query_service_config
 
+        config_generator.yaml_config.setdefault("statistics_config", {})["analyze_max_per_node_scan_actors_in_flight"] = 100
+
         cls.cluster = KiKiMR(configurator=config_generator)
         cls.cluster.start()
         node = cls.cluster.nodes[1]

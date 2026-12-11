@@ -41,6 +41,8 @@ struct TConvertToBridgeSettings: public TOperationRequestSettings<TConvertToBrid
     FLUENT_SETTING_DEFAULT(bool, SkipStoragePoolConversion, false);
 };
 
+struct TSetBackupCredentialsSettings : public TOperationRequestSettings<TSetBackupCredentialsSettings> {};
+
 struct TAddPileSettings: public TOperationRequestSettings<TAddPileSettings> {};
 
 struct TRemovePileSettings: public TOperationRequestSettings<TRemovePileSettings> {};
@@ -70,11 +72,17 @@ enum class EPileState {
     HOT_STANDBY = 8, // Best-effort writes outside quorums; rejoin before promotion.
 };
 
+enum class EPileType {
+    REGULAR = 0,
+    BACKUP = 1,
+};
+
 struct TPileStateUpdate {
     std::string PileName;
     EPileState State = EPileState::DISCONNECTED;
     // Not sent in UpdateClusterState requests; use TUpdateClusterStateSettings::ExpectedGeneration for the guard.
     uint64_t Generation = 0;
+    EPileType Type = EPileType::REGULAR; // populated by GetClusterState
 };
 
 // Operation changing the set of piles of the cluster that is not finished yet.
@@ -147,6 +155,8 @@ struct TSynchronizationError {
 struct TPileSynchronization {
     std::optional<std::string> PileName;
     TDatabaseSyncCounts Databases;
+    // Number of backup group members in this pile awaiting configuration.
+    uint64_t PendingBackupConfigs = 0;
 };
 
 // One storage owner and pile; Mixed counts only bridged pools.
@@ -169,6 +179,12 @@ struct TGroupSynchronization {
     // Diagnostic only; use SyncStatus for programmatic checks.
     std::string SyncPhase;
     std::optional<TSynchronizationError> LastSyncError;
+    std::optional<uint32_t> VirtualGroupId;
+    std::optional<uint64_t> BlobDepotId;
+    std::optional<std::string> VirtualGroupState;
+    std::optional<uint64_t> DesiredConfigRevision;
+    std::optional<uint64_t> AppliedConfigRevision;
+    std::optional<std::string> ProvisioningError;
 };
 
 struct TListPileSynchronizationSettings: public TOperationRequestSettings<TListPileSynchronizationSettings> {};
@@ -501,6 +517,9 @@ public:
     // Convert a running non-bridged cluster into a bridged one with a single pile. All nodes must already run with
     // a single-pile bridge config.
     TAsyncStatus ConvertToBridge(const TConvertToBridgeSettings& settings = {});
+
+    TAsyncStatus SetBackupCredentials(const std::string& pileName, const std::string& accessKey,
+        const std::string& secretKey, const TSetBackupCredentialsSettings& settings = {});
 
     // Add an INACTIVE pile, listed in the bridge config with its hosts, to the cluster. Completes when every storage
     // group has got its part in the pile; the pile is DISCONNECTED then and may be rejoined.

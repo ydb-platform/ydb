@@ -447,6 +447,10 @@ TVector<TString> FindConsumingTopSortColumns(const IOperator* op, TExprContext& 
     return {};
 }
 
+bool IsSyncSecondaryIndex(const TIndexDescription& index) {
+    return index.Type == TIndexDescription::EType::GlobalSync || index.Type == TIndexDescription::EType::GlobalSyncUnique;
+}
+
 bool IsSelectableIndex(const TIndexDescription& index) {
     return index.Type != TIndexDescription::EType::GlobalAsync
         && index.Type != TIndexDescription::EType::GlobalJson
@@ -550,21 +554,64 @@ TKikimrTableMetadataPtr FindTableMetadata(const NOpt::TKqpOptimizeContext& kqpCt
     return it != tables.end() ? it->second.Metadata : nullptr;
 }
 
-// The first index whose key starts with the sort columns and which covers the read, so reading it in the key order
-// returns the rows of the read in the order of the sort. A non-covering index would need a lookup into the main table.
+// Prefer an index that can return all columns. Otherwise the top sort can bound a lookup into the main table.
 TKikimrTableMetadataPtr FindIndexInSortOrder(const TKikimrTableMetadata& mainMeta, const TVector<TString>& sortColumns, const TOpRead& read,
                                              const NOpt::TKqpOptimizeContext& kqpCtx, const TInfoUnitRegistry& registry) {
+    TKikimrTableMetadataPtr nonCovering;
     for (const auto& index : mainMeta.Indexes) {
-        if (!IsSelectableIndex(index)) {
+        if ((!read.ForceIndex.empty() && index.Name != read.ForceIndex) || !IsSelectableIndex(index)) {
             continue;
         }
         auto indexMeta = mainMeta.GetIndexMetadata(index.Name).first;
-        if (indexMeta && FindTableMetadata(kqpCtx, indexMeta->Name) && SortMatchesKeyOrder(sortColumns, indexMeta->KeyColumnNames, 0)
-            && IsCovering(read, *indexMeta, registry)) {
+        if (!indexMeta || !FindTableMetadata(kqpCtx, indexMeta->Name) || !SortMatchesKeyOrder(sortColumns, indexMeta->KeyColumnNames, 0)) {
+            continue;
+        }
+        if (IsCovering(read, *indexMeta, registry)) {
             return indexMeta;
         }
+        // Each entry in a synchronous secondary index identifies one row of the same snapshot.
+        if (!nonCovering && IsSyncSecondaryIndex(index)) {
+            nonCovering = indexMeta;
+        }
     }
-    return nullptr;
+    return nonCovering;
+}
+
+TIntrusivePtr<IOperator> BuildIndexLookup(const TOpRead& read, const TKikimrTableMetadata& mainMeta, const TKikimrTableMetadata& indexMeta,
+                                         const TExprNode::TPtr& indexTable, TInfoUnitRegistry& registry, const TOpSort* top = nullptr) {
+    TUnorderedIUs indexColumns;
+    THashMap<TString, TInfoUnitId> ids;
+    auto indexColumn = [&](const TString& name) {
+        auto [it, inserted] = ids.try_emplace(name);
+        if (inserted) {
+            it->second = registry.Add(TInfoUnit(read.Alias, name));
+            indexColumns.Add(it->second);
+        }
+        return it->second;
+    };
+
+    TOpTableLookup::TLookupKeys lookupKeys;
+    for (const auto& column : mainMeta.KeyColumnNames) {
+        lookupKeys.Append(indexColumn(column), column);
+    }
+
+    TSortIUs indexOrder;
+    if (top) {
+        // The sort matches the index key prefix. Columns after the full unique key cannot break any ties.
+        const auto& order = top->GetSortElements().Items();
+        const auto prefix = std::min(order.size(), indexMeta.KeyColumnNames.size());
+        for (size_t i = 0; i < prefix; ++i) {
+            indexOrder.Append(indexColumn(indexMeta.KeyColumnNames[i]), order[i].second);
+        }
+    }
+
+    TIntrusivePtr<IOperator> keys = MakeIntrusive<TOpRead>(read.Alias, std::move(indexColumns), NYql::EStorageType::RowStorage, indexTable,
+                                                           nullptr, nullptr, std::nullopt, std::nullopt, ESortDir::None, read.Props, read.Pos);
+    if (top) {
+        // This is a global top-N. The sorted-read rules also bound each shard and merge their outputs.
+        keys = MakeIntrusive<TOpSort>(std::move(keys), top->Pos, std::move(indexOrder), top->LimitCond);
+    }
+    return MakeIntrusive<TOpTableLookup>(std::move(keys), read.Pos, read.GetTable(), read.GetColumns(), std::move(lookupKeys));
 }
 
 } // anonymous namespace
@@ -1015,7 +1062,7 @@ TIntrusivePtr<IOperator> TSelectIndexForTopSortRule::SimpleMatchAndApply(const T
 
     auto& kqpCtx = rboCtx.KqpCtx;
     // As in the old optimizer, a scan query does not read an index in the reverse order.
-    if (kqpCtx.Config->IsAutoIndexSelectionDisabled() || (!*direction && kqpCtx.IsScanQuery())) {
+    if (!*direction && kqpCtx.IsScanQuery()) {
         return input;
     }
 
@@ -1049,7 +1096,8 @@ TIntrusivePtr<IOperator> TSelectIndexForTopSortRule::SimpleMatchAndApply(const T
     }
 
     const auto read = CastOperator<TOpRead>(current);
-    if (read->GetTableStorageType() != NYql::EStorageType::RowStorage || read->ForcePrimary || !read->ForceIndex.empty()
+    if (read->GetTableStorageType() != NYql::EStorageType::RowStorage
+        || (read->ForceIndex.empty() && (read->ForcePrimary || kqpCtx.Config->IsAutoIndexSelectionDisabled()))
         || read->RangeInfo || read->Limit || read->SortDir != ESortDir::None) {
         return input;
     }
@@ -1069,7 +1117,7 @@ TIntrusivePtr<IOperator> TSelectIndexForTopSortRule::SimpleMatchAndApply(const T
     }
 
     // The main table already returns the rows in the order of the sort.
-    if (SortMatchesKeyOrder(sortColumns, mainMeta->KeyColumnNames, 0)) {
+    if (read->ForceIndex.empty() && SortMatchesKeyOrder(sortColumns, mainMeta->KeyColumnNames, 0)) {
         return input;
     }
 
@@ -1079,15 +1127,25 @@ TIntrusivePtr<IOperator> TSelectIndexForTopSortRule::SimpleMatchAndApply(const T
     }
     YQL_CLOG(TRACE, ProviderKqp) << "[NEW RBO] Selected index " << index->Name << " for the sort of a read of " << tablePath;
 
-    auto indexRead = MakeIntrusive<TOpRead>(read->Alias, read->GetColumns(), NYql::EStorageType::RowStorage,
-                                            BuildTableCallable(*index, read->Pos, rboCtx.ExprCtx), nullptr, nullptr, std::nullopt,
-                                            std::nullopt, ESortDir::None, read->Props, read->Pos);
-    if (!lowestMap) {
-        return MakeIntrusive<TOpSort>(std::move(indexRead), sort->Pos, sort->Props, sort->GetSortElements(), sort->LimitCond, sort->GetSortPhase());
+    const auto indexTable = BuildTableCallable(*index, read->Pos, rboCtx.ExprCtx);
+    TIntrusivePtr<IOperator> source;
+    auto outerLimit = sort->LimitCond;
+    if (IsCovering(*read, *index, props.InfoUnitRegistry)) {
+        source = MakeIntrusive<TOpRead>(read->Alias, read->GetColumns(), NYql::EStorageType::RowStorage, indexTable,
+                                        nullptr, nullptr, std::nullopt, std::nullopt, ESortDir::None, read->Props, read->Pos);
+    } else {
+        if (!sort->LimitCond->GetInputIUs(true, true).Empty()) {
+            return input;
+        }
+        source = BuildIndexLookup(*read, *mainMeta, *index, indexTable, props.InfoUnitRegistry, sort.Get());
+        // The lookup can reorder the winners. Keep the outer ordering. The inner top already applied the count.
+        outerLimit.reset();
     }
-    lowestMap->SetChild(0, std::move(indexRead));
-
-    return MakeIntrusive<TOpSort>(sort->GetInput(), sort->Pos, sort->Props, sort->GetSortElements(), sort->LimitCond, sort->GetSortPhase());
+    if (lowestMap) {
+        lowestMap->SetChild(0, std::move(source));
+        source = sort->GetInput();
+    }
+    return MakeIntrusive<TOpSort>(std::move(source), sort->Pos, sort->Props, sort->GetSortElements(), outerLimit, sort->GetSortPhase());
 }
 
 // A read redirected to the index has ranges, so a read without them is still on the main table.
@@ -1121,16 +1179,6 @@ TIntrusivePtr<IOperator> TExpandViewIndexReadRule::SimpleMatchAndApply(const TIn
                                       read->RequireSortedRead);
     }
 
-    TUnorderedIUs indexColumns;
-    TOpTableLookup::TLookupKeys lookupKeys;
-    for (const auto& column : mainMeta->KeyColumnNames) {
-        const auto id = props.InfoUnitRegistry.Add(TInfoUnit(read->Alias, column));
-        indexColumns.Add(id);
-        lookupKeys.Append(id, column);
-    }
-
-    auto indexRead = MakeIntrusive<TOpRead>(read->Alias, std::move(indexColumns), NYql::EStorageType::RowStorage, indexTable,
-                                            nullptr, nullptr, std::nullopt, std::nullopt, ESortDir::None, read->Props, read->Pos);
-    return MakeIntrusive<TOpTableLookup>(std::move(indexRead), read->Pos, read->GetTable(), read->GetColumns(), std::move(lookupKeys));
+    return BuildIndexLookup(*read, *mainMeta, *indexMeta, indexTable, props.InfoUnitRegistry);
 }
 } // namespace NKikimr::NKqp

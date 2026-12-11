@@ -1,0 +1,7 @@
+CREATE TABLE `/Root/TxStored` (
+    `k` Int32 NOT NULL,
+    `a` Int32,
+    `b` Int32,
+    `g` Int32 NOT NULL GENERATED ALWAYS AS (COALESCE(a, 0) * 10 + COALESCE(b, 0)) STORED,
+    PRIMARY KEY (`k`)
+);

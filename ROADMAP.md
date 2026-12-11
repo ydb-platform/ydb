@@ -34,6 +34,7 @@ We use the following symbols as abbreviations:
 1. ✅ ㉓ Support for **Snapshot Readonly** transactions mode
 1. 🚧 ㉓ **Better resource management** for KQP Resource Manager (share information about nodes resources, avoid OOMs)
     * ㉖ Reject YQL execution when there is a risk of an OOM failure
+    * ✅ ㉖ **Memory limit diagnostics**: allocation backtraces and heap statistics help identify why a query or a node ran out of memory (25.1)
 1. ✅ ㉓ Switch to **New Engine** for OLTP queries (QueryService is enabled by default)
 1. ✅ ㉓ Support **`not null` for PK (primary key) table columns**
 1. ✅ ㉓ **Aggregates and predicates push down to column-oriented tables**
@@ -41,6 +42,13 @@ We use the following symbols as abbreviations:
     * 🚧 ㉖ **DISTINCT** pushdown (from 26.3)
     * 🚧 ㉖ **JSON_VALUE** pushdown (from 25.4)
 1. ✅ ㉓ **Optimize data formats** for data transition between query phases
+    * ✅ ㉖ **Block-mode data exchange**: compatible query stages pass data in blocks by default, without converting them back to rows
+    * ✅ ㉖ Lower **memory allocation overhead** for block processing: small Arrow buffers share memory pages
+    * ✅ ㉖ Improved **hash partitioning** distributes rows across tasks in both row and block modes
+1. 🚧 ㉖ **Resource-aware parallelism for distributed queries**: the planner sizes stages to fit node capacity and channel limits (available with `UseKqpTasksGraphV2` in 26.3)
+    * 🚧 ㉖ **Task placement** keeps directly connected one-to-one tasks on the same node when possible and checks current local capacity before placing tasks
+    * ㉖ **Stage parallelism controls**: `MaxTasksPerStage` limits scan and hash-shuffle stages, `OverridePlanner` can set scan parallelism, and hash-shuffle stages avoid creating more tasks than their inputs can feed
+1. ✅ ㉖ **Query plan diagnostics**: `EXPLAIN` returns the final optimized expression tree; execution statistics include completed tasks and explain how many tasks each stage runs and why
 1. ✅ ㉓ **Index Rename/Rebuild**
 1. ✅ ㉓ **KQP Session Actor** as a replacement for KQP Worker Actor (optimize to reduce CPU usage)
 1. ㉓ Support a single **Database connection string** instead of multiple parameters ❓
@@ -56,10 +64,17 @@ We use the following symbols as abbreviations:
     * ㉔ ✅ **Join order and join algorithm selection** for column tables
     * ㉖ 🚧 Universal **Rule based optimizer v2** for row and column tables
     * ㉖ 🚧 Universal **Cost based optimizer v2** for row and column tables
+    * ✅ ㉖ **Base-table statistics hints**: `Rows` and `Bytes` in `PRAGMA OptimizerHints` let users correct row count and size estimates for a table (26.3)
 1. 🚧 ㉖ **Read-committed transaction isolation level**
 1. 🚧 ㉕ **Workload Manager**
+    * ✅ ㉖ **Fair CPU sharing** between workloads: running queries can use CPU left idle by other resource pools (25.3, with resource pools enabled)
+    * ✅ ㉖ **Per-pool CPU guarantees** protect a pool's share under contention while allowing other pools to use its idle CPU (26.4)
+    * ㉖ CPU limits and guarantees **adjust to changes in CPU capacity** available to queries on a node
+    * ✅ ㉖ CPU limits for **reading from row tables** in user-defined resource pools (26.3)
     * ㉖ CPU limits for the **background compaction** of column tables
     * 🚧 ㉖ CPU limits for **reading** from column tables (from 26.4)
+    * 🚧 ㉖ **Shared memory budget** for concurrent queries in a pool on each node (requires `EnableComputeSchedulerMemory` in 26.4.1.4)
+    * ✅ ㉖ **Per-pool monitoring** shows the number of running queries and how much of its CPU share each pool receives
 1. ✅ **Allow administrators to stop another user’s query**.
 1. ✅ ㉖ **TRUNCATE TABLE**
 1. ✅ ㉖ **`SET NOT NULL` for existing table columns**

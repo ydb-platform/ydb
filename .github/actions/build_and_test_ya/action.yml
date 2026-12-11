@@ -41,6 +41,9 @@ inputs:
   additional_ya_make_args:
     type: string
     default: ""
+    description: >-
+      Deprecated. Legacy arguments parsed with shell-style quoting and without variable expansion.
+      With build_profile, only an empty value or -DDEBUGINFO_LINES_ONLY is accepted.
   test_retry_count:
     default: ""
     description: "Maximum attempts including the initial run (positive integer). Default: 3, or 1 for TSAN/MSAN."

@@ -394,6 +394,8 @@ message TKqpPhyCnVectorSearch {
     // squared distance exceeds this ratio times the nearest's. Zero disables it.
     double HnswAdaptiveProbeRatio = 19;
     uint32 HnswAdaptiveOneProbeEfSearch = 20;
+    optional string ScoreColumnName = 21;
+    optional string EmbeddingColumnName = 22;
 }
 
 message TKqpPhyCnSequencer {

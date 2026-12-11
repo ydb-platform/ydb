@@ -6,6 +6,7 @@
 #include <ydb/core/kqp/tracing/kqp_task_rendering.h>
 #include <ydb/core/kqp/runtime/kqp_read_iterator_common.h>
 #include <ydb/core/kqp/runtime/kqp_scan_data.h>
+#include <ydb/core/base/kmeans_clusters.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/engine/minikql/minikql_engine_host.h>
 
@@ -26,6 +27,7 @@
 #include <ydb/library/wilson_ids/wilson.h>
 
 #include <util/generic/intrlist.h>
+#include <util/generic/scope.h>
 #include <util/string/vector.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_COMPUTE
@@ -1385,6 +1387,9 @@ public:
         if (ResultColumns.empty()) {
             rowStats.AddStatistics({sizeof(ui64), sizeof(ui64)});
         }
+        if (Settings->HasVectorTopK() && Settings->GetVectorTopK().GetReturnScores()) {
+            rowStats.AddStatistics({sizeof(float), sizeof(NUdf::TUnboxedValue)});
+        }
         return rowStats;
     }
 
@@ -1477,6 +1482,16 @@ public:
     NMiniKQL::TBytesStatistics PackCells(TResult& handle, i64& freeSpace) {
         auto& [shardId, result, batch, processedRows, packed, readId, seqNo] = handle;
         NMiniKQL::TBytesStatistics stats;
+        ui64 scoreRows = 0;
+        ui64 scoreVectorBytes = 0;
+        ui64 omittedScoreRows = 0;
+        Y_DEFER {
+            if (scoreRows) {
+                Counters->VectorScoreRows->Add(scoreRows);
+                Counters->VectorScoreEmbeddingPayloadBytes->Add(scoreVectorBytes);
+                Counters->VectorScoreOmittedRows->Add(omittedScoreRows);
+            }
+        };
         batch->reserve(batch->size());
         YDB_LOG_DEBUG("Entering PackCells for read result",
             {"logPrefix", this->LogPrefix},
@@ -1488,7 +1503,7 @@ public:
         for (size_t rowIndex = packed; rowIndex < result->Get()->GetRowsCount(); ++rowIndex) {
             const auto& row = result->Get()->GetCells(rowIndex);
             NUdf::TUnboxedValue* rowItems = nullptr;
-            batch->emplace_back(HolderFactory.CreateDirectArrayHolder(Settings->ColumnsSize(), rowItems));
+            batch->emplace_back(HolderFactory.CreateDirectArrayHolder(Settings->ColumnsSize() + (Settings->HasVectorTopK() && Settings->GetVectorTopK().GetReturnScores() ? 1 : 0), rowItems));
 
             i64 rowSize = 0;
             size_t columnIndex = 0;
@@ -1507,7 +1522,15 @@ public:
                 if (column.IsSystem) {
                     NMiniKQL::FillSystemColumn(rowItems[resultColumnIndex], shardId, column.Tag, column.TypeInfo);
                 } else {
-                    if (column.NotNull && row[columnIndex].IsNull()) {
+                    const bool omittedVector = Settings->HasVectorTopK() && Settings->GetVectorTopK().GetReturnScores()
+                        && Settings->GetVectorTopK().GetOmitVectorPayload() && result->Get()->Record.GetHasVectorScores()
+                        && resultColumnIndex == Settings->GetVectorTopK().GetColumn();
+                    if (Settings->HasVectorTopK() && Settings->GetVectorTopK().GetReturnScores()
+                            && resultColumnIndex == Settings->GetVectorTopK().GetColumn()) {
+                        scoreVectorBytes += row[columnIndex].Size();
+                        omittedScoreRows += omittedVector && row[columnIndex].IsNull();
+                    }
+                    if (column.NotNull && row[columnIndex].IsNull() && !omittedVector) {
                         ReportNullValue(result, columnIndex);
                         return stats;
                     }
@@ -1516,6 +1539,35 @@ public:
                 }
             }
 
+            if (Settings->HasVectorTopK() && Settings->GetVectorTopK().GetReturnScores()) {
+                ++scoreRows;
+                const auto& record = result->Get()->Record;
+                double score;
+                if (record.GetHasVectorScores()) {
+                    YQL_ENSURE(record.VectorScoresSize() == result->Get()->GetRowsCount(), "Invalid vector score count");
+                    score = record.GetVectorScores(rowIndex);
+                } else {
+                    const auto& top = Settings->GetVectorTopK();
+                    if (!VectorScoreClusters) {
+                        TString error;
+                        auto distanceSettings = NKMeans::MakeDistanceSettings(top.GetSettings());
+                        VectorScoreClusters = distanceSettings.vector_dimension()
+                            ? NKMeans::CreateClusters(distanceSettings, 0, error)
+                            : NKMeans::CreateClustersAutoDetect(std::move(distanceSettings), top.GetTargetVector(), 0, error);
+                        YQL_ENSURE(VectorScoreClusters, "Invalid vector score settings: " << error);
+                    }
+                    const auto embedding = rowItems[top.GetColumn()];
+                    score = embedding ? VectorScoreClusters->CalcDistance(top.GetTargetVector(), embedding.AsStringRef()) : Max<double>();
+                }
+                // Shards transport canonical lower-is-better distances. SQL
+                // inner-product similarity exposes the opposite sign.
+                if (Settings->GetVectorTopK().GetSettings().metric()
+                        == Ydb::Table::VectorIndexSettings::SIMILARITY_INNER_PRODUCT) {
+                    score = -score;
+                }
+                rowItems[Settings->ColumnsSize()] = NUdf::TUnboxedValuePod(static_cast<float>(score));
+                rowSize += sizeof(double);
+            }
             stats.DataBytes += rowSize;
             stats.AllocatedBytes += GetRowSize(rowItems).AllocatedBytes;
             freeSpace -= rowSize;
@@ -1822,6 +1874,7 @@ private:
 
     NMiniKQL::TBytesStatistics BytesStats;
     ui64 ReceivedRowCount = 0;
+    std::unique_ptr<NKMeans::IClusters> VectorScoreClusters;
     ui64 ScannedRowCount = 0;  // Actual rows scanned (for VectorTopK, may differ from ReceivedRowCount)
     ui64 ScannedBytesCount = 0;
     ui64 ProcessedRowCount = 0;

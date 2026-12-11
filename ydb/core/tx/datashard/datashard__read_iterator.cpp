@@ -19,6 +19,7 @@
 #include <ydb/library/actors/core/monotonic_provider.h>
 #include <yql/essentials/public/issue/protos/issue_id.pb.h>
 
+#include <util/generic/is_in.h>
 #include <util/system/hp_timer.h>
 #include <util/generic/scope.h>
 
@@ -80,6 +81,8 @@ struct TReadIteratorVectorTop {
     std::unique_ptr<NKMeans::IClusters> KMeans;
     std::vector<ui32> DistinctColumns;
     ui32 HnswEfSearch = NKMeans::DefaultHnswEfSearch;
+    bool ReturnScores = false;
+    bool OmitVectorPayload = false;
 
     // Set when a ready in-memory HNSW index is available for this table/column;
     // if set, TReader::IterateRange uses it instead of the brute-force scan below.
@@ -91,6 +94,7 @@ struct TReadIteratorVectorTop {
 
     std::unordered_set<TString> UniqueKeys;
     std::vector<TReadIteratorVectorTopItem> Rows;
+    TVector<TCell> CompactRowScratch;
     ui64 TotalReadRows = 0;
     ui64 TotalReadBytes = 0;
 
@@ -113,6 +117,13 @@ struct TReadIteratorVectorTop {
             return;
         }
         double distance = KMeans->CalcDistance(embedding, Target);
+        if (OmitVectorPayload) {
+            // Keep the ranking score and keys, without retaining another copy
+            // of each embedding. Logical read-byte accounting above is unchanged.
+            CompactRowScratch.assign(cells.begin(), cells.end());
+            CompactRowScratch[Column] = TCell();
+            cells = TConstArrayRef<TCell>(CompactRowScratch);
+        }
         if (Rows.size() < Limit) {
             if (DistinctColumns.size()) {
                 UniqueKeys.insert(serializedKey);
@@ -134,12 +145,19 @@ struct TReadIteratorVectorTop {
     }
 
     // Move all rows to BlockBuilder in sorted order
-    size_t ToBlockBuilder(IBlockBuilder& blockBuilder, const NScheme::TTypeInfo* columnTypes) {
+    size_t ToBlockBuilder(IBlockBuilder& blockBuilder, const NScheme::TTypeInfo* columnTypes,
+            NKikimrTxDataShard::TEvReadResult& record) {
         size_t n = Rows.size();
         for (auto it = Rows.end(); it != Rows.begin(); it--) {
             std::pop_heap(Rows.begin(), it);
         }
+        if (ReturnScores) {
+            record.SetHasVectorScores(true);
+        }
         for (auto& item: Rows) {
+            if (ReturnScores) {
+                record.AddVectorScores(item.Distance);
+            }
             blockBuilder.AddRow(TDbTupleRef(), TDbTupleRef(columnTypes, item.Row.data(), item.Row.size()));
         }
         Rows.clear();
@@ -1019,7 +1037,7 @@ public:
             if (State.VectorTopK) {
                 record.MutableStats()->SetRows(State.VectorTopK->TotalReadRows);
                 record.MutableStats()->SetBytes(State.VectorTopK->TotalReadBytes);
-                RowsRead += State.VectorTopK->ToBlockBuilder(BlockBuilder, ColumnTypes.data());
+                RowsRead += State.VectorTopK->ToBlockBuilder(BlockBuilder, ColumnTypes.data(), record);
             }
         }
 
@@ -2034,7 +2052,7 @@ private:
         if (last && VectorTopK) {
             record.MutableStats()->SetRows(VectorTopK->TotalReadRows);
             record.MutableStats()->SetBytes(VectorTopK->TotalReadBytes);
-            auto topRows = VectorTopK->ToBlockBuilder(*BlockBuilder, ColumnTypes.data());
+            auto topRows = VectorTopK->ToBlockBuilder(*BlockBuilder, ColumnTypes.data(), record);
             BlockRows += topRows;
             TotalRows += topRows;
         }
@@ -2968,6 +2986,10 @@ public:
             topState->Column = topK.GetColumn();
             topState->Limit = topK.GetLimit();
             topState->Target = topK.GetTargetVector();
+            topState->ReturnScores = topK.GetReturnScores()
+                && record.GetResultFormat() == NKikimrDataEvents::FORMAT_CELLVEC;
+            topState->OmitVectorPayload = topState->ReturnScores && topK.GetOmitVectorPayload()
+                && !IsIn(topState->DistinctColumns, topState->Column);
 
             if (AppData()->FeatureFlags.GetEnableHnswIndex() && TableInfo.HnswTable) {
                 const ui32 localTid = TableInfo.LocalTid;

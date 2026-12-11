@@ -9,17 +9,17 @@ import tempfile
 import argparse
 import shlex
 import subprocess
-import sys
+import runpy
 from pathlib import Path
 from typing import List
 
 def resolve_graph_profile():
     snapshot = os.environ.get("BUILD_PROFILES_SNAPSHOT")
-    profile_dir = Path(snapshot).parent if snapshot else Path(__file__).resolve().parents[2] / "ydb/ci/build_profiles"
-    sys.path.insert(0, str(profile_dir))
-    from build_profiles import PROFILE_PATH, resolve_build
-
-    return PROFILE_PATH, resolve_build
+    path = Path(snapshot) if snapshot else (
+        Path(__file__).resolve().parents[2] / "ydb/ci/build_profiles/build_profiles.py"
+    )
+    module = runpy.run_path(str(path))
+    return module["PROFILE_PATH"], module["resolve_build"]
 
 
 def exec(command: List[str]):

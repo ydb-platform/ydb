@@ -1,4 +1,5 @@
 from pathlib import Path
+import os
 import sys
 import tempfile
 import unittest
@@ -19,7 +20,6 @@ class GraphCompareTest(unittest.TestCase):
             args = call.args[0]
             self.assertLess(args.index('--build=release'), args.index('--build=debug'))
 
-
     def test_graph_uses_profile_from_each_checkout(self):
         with tempfile.TemporaryDirectory() as workdir:
             profile_path = Path(workdir) / 'build_profiles.py'
@@ -36,3 +36,17 @@ class GraphCompareTest(unittest.TestCase):
 
             self.assertIn('-DREVISION=base', execute.call_args_list[1].args[0])
             self.assertIn('-DREVISION=head', execute.call_args_list[3].args[0])
+
+
+    def test_loads_snapshot_by_exact_path(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            snapshot = Path(workdir) / 'ci_profiles_snapshot.py'
+            snapshot.write_text(
+                "PROFILE_PATH = 'checkout_profiles.py'\n"
+                "def resolve_build(*args, **kwargs): return {'args': ['--build=debug']}\n"
+            )
+            with patch.dict(os.environ, {'BUILD_PROFILES_SNAPSHOT': str(snapshot)}):
+                profile_path, resolve_snapshot = graph_compare.resolve_graph_profile()
+
+            self.assertEqual(profile_path, 'checkout_profiles.py')
+            self.assertEqual(resolve_snapshot('ci-tests')['args'], ['--build=debug'])

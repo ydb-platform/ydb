@@ -249,12 +249,8 @@ ui32 TBatch::GetPackedSize() const {
 }
 
 TPosition TBatch::FindPos(const ui64 offset, const ui16 partNo) const {
-<<<<<<< HEAD
     AFL_ENSURE(!Packed);
-=======
-    YDB_LOG_ENSURE(!Packed);
     const TPosition notFound{Max<ui32>(), 0, 0};
->>>>>>> a803257d0d2 (optimize looking for position inside batch (#62791))
     if (offset < GetOffset() || (offset == GetOffset() && partNo < GetPartNo())) {
         return notFound;
     }

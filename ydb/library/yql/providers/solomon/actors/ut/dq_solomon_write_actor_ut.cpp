@@ -923,19 +923,21 @@ Y_UNIT_TEST_SUITE(TDqSolomonWriteActorTest) {
     }
 
     Y_UNIT_TEST(QueuedBatchesUseInputSizeEstimates) {
+        constexpr ui32 batchCount = 12;
         TBatchingFixture fixture;
         fixture.FillSlots();
         const i64 beforeQueue = fixture.FreeSpace();
         i64 queuedBytes = 0;
-        for (ui32 i = 0; i < 9; ++i) {
+        for (ui32 i = 0; i < batchCount; ++i) {
             const i64 dataSize = i + 1;
             fixture.Write(1, Nothing(), false, dataSize);
             queuedBytes += dataSize;
             UNIT_ASSERT_VALUES_EQUAL(fixture.FreeSpace(), beforeQueue - queuedBytes);
         }
         fixture.Ack();
-        fixture.AssertRequest(2, 3, 9);
+        fixture.AssertRequest(2, 3, batchCount);
         fixture.Drain();
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Callbacks.Resumed, 0);
         UNIT_ASSERT_VALUES_EQUAL(fixture.FreeSpace(), DqSolomonDefaultFreeSpace);
     }
 
@@ -1004,9 +1006,10 @@ Y_UNIT_TEST_SUITE(TDqSolomonWriteActorTest) {
         UNIT_ASSERT_VALUES_EQUAL(fixture.FreeSpace(), DqSolomonDefaultFreeSpace);
     }
 
-    Y_UNIT_TEST(EncodingErrorClearsFullPendingQueue) {
+    Y_UNIT_TEST(EncodingErrorClearsPendingQueueAfterPartialEncoding) {
         TBatchingFixture fixture;
         fixture.FillSlots();
+        const i64 beforeQueue = fixture.FreeSpace();
         fixture.TrackRows = true;
         fixture.Write(1, Nothing(), false, 1000);
         fixture.InvalidLabel = true;
@@ -1014,7 +1017,7 @@ Y_UNIT_TEST_SUITE(TDqSolomonWriteActorTest) {
         for (ui32 i = 2; i < 10; ++i) {
             fixture.Write(1, Nothing(), i == 9, 0);
         }
-        UNIT_ASSERT(fixture.FreeSpace() < 0);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.FreeSpace(), beforeQueue - 3000);
         const i64 remainingBytes = fixture.Request(1).Request->Body.size() + fixture.Request(2).Request->Body.size();
         fixture.ExpectedErrors = 1;
         fixture.Ack();
@@ -1033,83 +1036,6 @@ Y_UNIT_TEST_SUITE(TDqSolomonWriteActorTest) {
         UNIT_ASSERT(fixture.Callbacks.Checkpoints.empty());
         UNIT_ASSERT_VALUES_EQUAL(fixture.Callbacks.Finished, 0);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Callbacks.Resumed, 0);
-    }
-
-    Y_UNIT_TEST(PendingBatchLimitBlocksOvercommitAndResumes) {
-        for (const auto clusterType : { NSo::NProto::CT_SOLOMON, NSo::NProto::CT_MONIUM, NSo::NProto::CT_MONITORING }) {
-            TBatchingFixture fixture(clusterType, 1, DqSolomonDefaultFreeSpace, 1, 1);
-            fixture.FillSlots();
-            const i64 beforeQueue = fixture.FreeSpace();
-            for (ui32 i = 0; i < 9; ++i) {
-                fixture.Write(1, Nothing(), false, 0);
-                UNIT_ASSERT_VALUES_EQUAL(fixture.FreeSpace(), beforeQueue);
-            }
-            fixture.Write(1, Nothing(), false, 0);
-            UNIT_ASSERT(fixture.FreeSpace() + static_cast<i64>(Max<ui32>()) <= 0);
-            UNIT_ASSERT_VALUES_EQUAL(fixture.Callbacks.Resumed, 0);
-
-            fixture.Ack();
-            fixture.AssertRequest(0, 1, 1);
-            UNIT_ASSERT(fixture.FreeSpace() > 0);
-            UNIT_ASSERT_VALUES_EQUAL(fixture.Callbacks.Resumed, 1);
-
-            fixture.Write(1, Nothing(), false, 0);
-            UNIT_ASSERT(fixture.FreeSpace() + static_cast<i64>(Max<ui32>()) <= 0);
-            fixture.Ack();
-            fixture.AssertRequest(0, 2, 1);
-            UNIT_ASSERT_VALUES_EQUAL(fixture.Callbacks.Resumed, 2);
-            fixture.Drain();
-            UNIT_ASSERT_VALUES_EQUAL(fixture.FreeSpace(), DqSolomonDefaultFreeSpace);
-            UNIT_ASSERT_VALUES_EQUAL(fixture.Callbacks.Resumed, 2);
-        }
-    }
-
-    Y_UNIT_TEST(PartiallyConsumedBatchStillCountsTowardsLimit) {
-        TBatchingFixture fixture(NSo::NProto::CT_SOLOMON, 1, DqSolomonDefaultFreeSpace, 1, 1);
-        fixture.FillSlots();
-        fixture.TrackRows = true;
-        fixture.Write(2, Nothing(), false, 0);
-        for (ui32 i = 0; i < 9; ++i) {
-            fixture.Write(1, Nothing(), false, 0);
-        }
-        UNIT_ASSERT(fixture.FreeSpace() < 0);
-
-        fixture.Ack();
-        fixture.AssertRequest(0, 1, 1);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.DestroyedRows, 1);
-        UNIT_ASSERT(fixture.FreeSpace() < 0);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Callbacks.Resumed, 0);
-
-        fixture.Ack();
-        fixture.AssertRequest(0, 2, 1);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.DestroyedRows, 2);
-        UNIT_ASSERT(fixture.FreeSpace() > 0);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Callbacks.Resumed, 1);
-        fixture.Drain();
-        UNIT_ASSERT_VALUES_EQUAL(fixture.DestroyedRows, 11);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.FreeSpace(), DqSolomonDefaultFreeSpace);
-    }
-
-    Y_UNIT_TEST(CheckpointsDoNotCountTowardsPendingBatchLimit) {
-        TBatchingFixture fixture(NSo::NProto::CT_SOLOMON, 1, DqSolomonDefaultFreeSpace, 1);
-        fixture.FillSlots();
-        const i64 beforeQueue = fixture.FreeSpace();
-        fixture.Write(0, CreateCheckpoint(1));
-        for (ui32 i = 0; i < 9; ++i) {
-            fixture.Write(1, Nothing(), false, 0);
-        }
-        UNIT_ASSERT_VALUES_EQUAL(fixture.FreeSpace(), beforeQueue);
-        fixture.Write(1, Nothing(), false, 0);
-        UNIT_ASSERT(fixture.FreeSpace() < 0);
-
-        fixture.Ack();
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Callbacks.Checkpoints.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Callbacks.Checkpoints[0], 1);
-        fixture.AssertRequest(0, 1, 10);
-        UNIT_ASSERT(fixture.FreeSpace() > 0);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Callbacks.Resumed, 1);
-        fixture.Drain();
-        UNIT_ASSERT_VALUES_EQUAL(fixture.FreeSpace(), DqSolomonDefaultFreeSpace);
     }
 
     Y_UNIT_TEST(LargeLabelsKeepTheProvidedInputSizeEstimate) {

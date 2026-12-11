@@ -87,7 +87,6 @@ struct TMetricsInflight {
 class TDqSolomonWriteActor: public NActors::TActor<TDqSolomonWriteActor>, public IDqComputeActorAsyncOutput {
 public:
     static constexpr char ActorName[] = "DQ_SOLOMON_WRITE_ACTOR";
-    static constexpr size_t MaxPendingBatches = 10;
 
     TDqSolomonWriteActor(ui64 outputIndex, TCollectStatsLevel statsLevel, const TTxId& txId, ui64 taskId, TDqSolomonWriteParams&& writeParams,
         NYql::NDq::IDqComputeActorAsyncOutput::ICallbacks* callbacks, const ::NMonitoring::TDynamicCounterPtr& counters,
@@ -149,7 +148,6 @@ public:
             YQL_ENSURE(dataSize >= 0, "Negative input batch size");
             const auto rowCount = batch.RowCount();
             SendingBuffer.emplace(TPendingBatch{ std::move(batch), dataSize });
-            ++PendingBatchesCount;
             FreeSpace -= dataSize;
             EgressStats.Rows += rowCount;
         }
@@ -175,10 +173,6 @@ public:
     }
 
     i64 GetFreeSpace() const override {
-        if (PendingBatchesCount >= MaxPendingBatches) {
-            // The compute actor adds a ui32-sized overcommit to this budget.
-            return -static_cast<i64>(std::numeric_limits<ui32>::max());
-        }
         return FreeSpace;
     };
 
@@ -349,7 +343,6 @@ private:
             }
             SendingBuffer.pop();
         }
-        PendingBatchesCount = 0;
     }
 
     TMetricsToSend BuildMetricsBatch() {
@@ -367,7 +360,6 @@ private:
             if (pending.Rows.empty()) {
                 // Keep the input estimate until the complete batch has been consumed.
                 FreeSpace += pending.DataSize;
-                --PendingBatchesCount;
                 SendingBuffer.pop();
             }
         }
@@ -428,7 +420,7 @@ private:
 
         // Encoding pending rows can consume the space released by an ACK.
         // Notify the producer only after all available slots have been filled.
-        if (GetFreeSpace() <= 0) {
+        if (FreeSpace <= 0) {
             ShouldNotifyNewFreeSpace = true;
         } else if (ShouldNotifyNewFreeSpace) {
             ShouldNotifyNewFreeSpace = false;
@@ -622,7 +614,6 @@ private:
     bool ShouldNotifyNewFreeSpace = false;
     std::optional<NDqProto::TCheckpoint> CheckpointInProgress = std::nullopt;
     std::queue<std::variant<TPendingBatch, NDqProto::TCheckpoint>> SendingBuffer;
-    size_t PendingBatchesCount = 0;
     THashMap<ui64, TMetricsInflight> InflightBuffer;
 
     TMetricsEncoder UserMetricsEncoder;

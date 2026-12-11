@@ -248,9 +248,15 @@ struct TEvPQ {
         EvTopicSqsActionMetrics,
         EvProcessBatchKeys,
         EvProcessBatchKeysResult,
+        // Reserve the same event slots as main for wire compatibility.
+        EvResetOffsetRequest,
+        EvResetOffsetResponse,
         EvReplicationData,
         EvReplicationDataAck,
         EvPersistDone,
+        EvUnused,
+        EvApplyReplicationConfig,
+        EvReadBalancerChanged,
         EvEnd,
     };
 
@@ -708,7 +714,6 @@ struct TEvPQ {
 
         NPersQueue::TTopicConverterPtr TopicConverter;
         NKikimrPQ::TPQTabletConfig Config;
-        TVector<TString> ConsumersToResendOffsets;
     };
 
     struct TEvPartitionConfigChanged : public TEventLocal<TEvPartitionConfigChanged, EvPartitionConfigChanged> {
@@ -1368,6 +1373,13 @@ struct TEvPQ {
     struct TEvReplicationData : public TEventLocal<TEvReplicationData, EvReplicationData> {
         THashMap<TString, ui64> OffsetsByConsumers;
         TMaybe<ui64> MirroredOffset;
+        TMaybe<NKikimrPQ::TPQTabletConfig> TabletConfig;
+    };
+
+    struct TEvApplyReplicationConfig : public TEventPB<TEvApplyReplicationConfig, NKikimrPQ::TEvApplyReplicationConfig, EvApplyReplicationConfig> {
+    };
+
+    struct TEvReadBalancerChanged : public TEventLocal<TEvReadBalancerChanged, EvReadBalancerChanged> {
     };
 
     struct TEvPersistDone : public TEventLocal<TEvPersistDone, EvPersistDone> {

@@ -9,6 +9,10 @@
 #include <util/generic/maybe.h>
 #include <util/string/builder.h>
 
+namespace NJson {
+struct TJsonWriterConfig;
+} // namespace NJson
+
 namespace NKikimr::NBinaryJson {
 
 class TContainerCursor;
@@ -182,6 +186,7 @@ TString SerializeToJson(const TContainerCursor& cursor);
 TString SerializeToJson(const TBinaryJson& binaryJson);
 
 TString SerializeToJson(TStringBuf binaryJson);
+TString SerializeToJson(TStringBuf binaryJson, const NJson::TJsonWriterConfig& config);
 
 bool IsValidBinaryJson(TStringBuf buffer);
 

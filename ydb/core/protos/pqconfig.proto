@@ -362,8 +362,33 @@ message TOffloadConfig {
 }
 
 message TPQTabletConfig {
+    message TTopicId {
+        // Id is the schemeshard PathId for FirstClass topics, or CM-provided OwnerId for federation topics.
+        optional uint64 Id = 1;
+        // OwnerId is the schemeshard TabletId for FirstClass topics, or CM-provided OwnerId for federation topics.
+        optional uint64 OwnerId = 2;
+        // Wall-clock ms timestamp (coordinator plan step) at which Id was stamped.
+        // 0 = Id filled at create (no legacy name-keyed fallback); non-zero = Id back-filled by an alter.
+        optional uint64 TxStep = 3;
+    }
+    optional TTopicId Id = 49;
+
     // Source service-consumer id identifying the replication that created this topic.
     optional string ReplicationSourceConsumer = 50;
+
+    optional bool SplitByPartitionKey = 52;
+
+    // Source topic config version successfully applied by replication; excludes split/merge progress.
+    optional uint64 ReplicatedConfigVersion = 53;
+
+    message TAfterReplicationConfig {
+        optional uint32 MinPartitionCount = 1;
+        optional uint32 MaxPartitionCount = 2;
+        optional TMirrorPartitionConfig MirrorFrom = 3;
+    }
+    // Original source settings from the snapshot identified by ReplicatedConfigVersion.
+    // A present message without MirrorFrom means the source is not a mirror.
+    optional TAfterReplicationConfig AfterReplicationConfig = 54;
 
     optional uint64 CacheSize = 1 [default = 104857600]; //100Mb, per tablet
     optional TPartitionConfig PartitionConfig = 2; //mandatory
@@ -525,6 +550,14 @@ message TPQTabletConfig {
     optional string SqsCloudId = 46 [default = ""];
     optional string SqsFolderId = 47 [default = ""];
     optional bool SqsExportMetrics = 48 [default = false];
+
+    enum EWriteMode {
+        WRITE_AVAILABLE = 0;
+        WRITE_UNAVAILABLE = 1;
+        WRITE_PROHIBITED = 2;
+    };
+
+    optional EWriteMode WriteMode = 51 [default = WRITE_AVAILABLE];
 }
 
 message THeartbeat {

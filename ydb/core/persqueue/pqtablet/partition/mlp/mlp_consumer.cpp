@@ -42,10 +42,18 @@ void ReplyError(const TActorIdentity selfActorId, ui32 partitionId, const TActor
     selfActorId.Send(sender, new TEvPQ::TEvMLPErrorResponse(partitionId, Ydb::StatusIds::UNAVAILABLE, std::move(error)), 0, cookie);
 }
 
+const auto& GetEvPtr(const auto& request) {
+    if constexpr (requires { request.Ev; }) {
+        return request.Ev;
+    } else {
+        return request;
+    }
+}
+
 template<typename T>
 void ReplyErrorAll(const TActorIdentity selfActorId, ui32 partitionId, std::deque<T>& queue) {
     for (auto& ev : queue) {
-        ReplyError(selfActorId, partitionId, ev->Sender, ev->Cookie, "Actor destroyed");
+        ReplyError(selfActorId, partitionId, GetEvPtr(ev)->Sender, GetEvPtr(ev)->Cookie, "Actor destroyed");
     }
     queue.clear();
 }
@@ -228,7 +236,9 @@ void TConsumerActor::Queue(TEvPQ::TEvMLPReadRequest::TPtr& ev) {
     YDB_LOG_DEBUG("Queue TEvPQ::TEvMLPReadRequest",
         {"logPrefix", NPQ_LOG_PREFIX},
         {"ev", ev->Get()->Record.ShortDebugString()});
-    ReadRequestsQueue.push_back(std::move(ev));
+    ReadRequestsQueue.push_back({
+        .Ev = std::move(ev),
+    });
 }
 
 void TConsumerActor::Queue(TEvPQ::TEvMLPCommitRequest::TPtr& ev) {
@@ -827,8 +837,9 @@ void TConsumerActor::ProcessEventQueue() {
     auto now = TAppData::TimeProvider->Now();
 
     TStorage::TPosition position;
-    std::deque<TEvPQ::TEvMLPReadRequest::TPtr> readRequestsQueue;
-    for (auto& ev : ReadRequestsQueue) {
+    std::deque<TReadRequest> readRequestsQueue;
+    for (auto& request : ReadRequestsQueue) {
+        auto& ev = request.Ev;
         // Use the same `now` reference for the whole batch so that a zero VisibilityTimeout yields
         // visibilityDeadline == now (i.e. the message is delivered but unlocked immediately).
         auto visibilityDeadline = now + ev->Get()->GetProcessingTimeout();
@@ -848,20 +859,24 @@ void TConsumerActor::ProcessEventQueue() {
             ev->Get()->GetReceiveAttemptId()
         );
 
+        const TDuration waitDuration = now - request.WaitForMessagesStartedAt;
         if (messages.empty() && ev->Get()->GetWaitDeadline() <= now) {
             // Optimization: do not need to upload the message body.
             YDB_LOG_DEBUG("Reply empty result",
                 {"logPrefix", NPQ_LOG_PREFIX},
                 {"sender", ev->Sender},
                 {"cookie", ev->Cookie});
-            Send(ev->Sender, new TEvPQ::TEvMLPReadResponse(), 0, ev->Cookie);
+            auto response = std::make_unique<TEvPQ::TEvMLPReadResponse>();
+            response->Record.SetWaitDurationMs(waitDuration.MilliSeconds());
+            Send(ev->Sender, response.release(), 0, ev->Cookie);
             continue;
         } else if (messages.empty()) {
-            readRequestsQueue.push_back(std::move(ev));
+            request.WaitForMessagesStartedAt = Min(request.WaitForMessagesStartedAt, now);
+            readRequestsQueue.push_back(std::move(request));
             continue;
         }
 
-        PendingReadQueue.emplace_back(ev->Sender, ev->Cookie, std::move(messages));
+        PendingReadQueue.emplace_back(ev->Sender, ev->Cookie, std::move(messages), waitDuration);
     }
 
     ReadRequestsQueue = std::move(readRequestsQueue);

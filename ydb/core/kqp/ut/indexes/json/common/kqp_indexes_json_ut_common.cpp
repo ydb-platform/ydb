@@ -17,6 +17,7 @@ const std::string kSecondLongSqlInValue = "abcdefghijklmnopqrstuvwxyz";
 TKikimrRunner Kikimr(bool enableJsonIndex, bool enableJsonIndexAutoSelect) {
     NKikimrConfig::TFeatureFlags featureFlags;
     featureFlags.SetEnableJsonIndex(enableJsonIndex);
+    featureFlags.SetEnableFulltextIndexTtl(true);
     featureFlags.SetEnableJsonIndexAutoSelect(enableJsonIndexAutoSelect);
     auto settings = TKikimrSettings().SetFeatureFlags(featureFlags);
     return TKikimrRunner(settings);

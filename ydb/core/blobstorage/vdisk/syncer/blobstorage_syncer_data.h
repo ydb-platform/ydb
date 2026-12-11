@@ -22,10 +22,12 @@ namespace NKikimr {
     {
         const NKikimrProto::EReplyStatus Status;
         const ui64 DbBirthLsn;
+        bool IntactRestart;
 
-        TEvSyncGuidRecoveryDone(NKikimrProto::EReplyStatus status, ui64 dbBirthLsn)
+        TEvSyncGuidRecoveryDone(NKikimrProto::EReplyStatus status, ui64 dbBirthLsn, bool intactRestart)
             : Status(status)
             , DbBirthLsn(dbBirthLsn)
+            , IntactRestart(intactRestart)
         {}
     };
 

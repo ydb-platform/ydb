@@ -549,4 +549,5 @@ message TFeatureFlags {
     optional bool EnableWorkloadManagerBackupRestore = 425 [default = true];
     optional bool DisableScriptExecutionApi = 426 [default = false];
     optional bool EnableRebuildGlobalSyncIndexes = 427 [default = false];
+    optional bool EnableFulltextRegex = 428 [default = false];
 }

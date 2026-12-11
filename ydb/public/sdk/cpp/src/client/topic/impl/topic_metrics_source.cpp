@@ -225,6 +225,11 @@ bool TTopicMetricsSource::TDurationHistogram::Export(size_t& budget, bool final)
     if (Batch.empty()) {
         std::lock_guard guard(Lock);
         Batch.swap(Pending);
+    } else if (final) {
+        // The last pass also takes what was recorded while this batch waited for a retry.
+        std::lock_guard guard(Lock);
+        Batch.insert(Batch.end(), Pending.begin(), Pending.end());
+        Pending.clear();
     }
     if (Batch.empty()) {
         return true;

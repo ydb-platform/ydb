@@ -111,6 +111,10 @@ public:
         auto makeReply = [&] (std::string_view explain) {
             return Reply(Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << "Failed item check: " << explain);
         };
+        if (settings.has_fulltext_analyzer_overrides() && (!settings.is_rebuild()
+            || !(settings.index().has_global_fulltext_plain_index() || settings.index().has_global_fulltext_relevance_index()))) {
+            return makeReply("Analyzer overrides require a fulltext index to rebuild");
+        }
         if (settings.has_index() && settings.has_column_build_operation()) {
             return makeReply("unable to build index and column in the single operation");
         } else if (settings.has_index()) {
@@ -756,8 +760,8 @@ private:
             fulltextIndexDescription.MutableSettings()->mutable_columns(0)->set_column(buildInfo.IndexColumns.back());
         }
         if (request.has_fulltext_analyzer_overrides()) {
-            if (!buildInfo.IsRebuild || fulltextIndexDescription.GetSettings().columns_size() != 1) {
-                explain = "Analyzer overrides require a fulltext index to rebuild";
+            if (fulltextIndexDescription.GetSettings().columns_size() != 1) {
+                explain = "Analyzer overrides require exactly one fulltext column";
                 return false;
             }
             const auto& overrides = request.fulltext_analyzer_overrides();

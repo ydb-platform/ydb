@@ -674,6 +674,36 @@ Y_UNIT_TEST_SUITE(RebuildIndexLifecycle) {
 
 #undef REBUILD_INDEX_TESTS
 
+    Y_UNIT_TEST(RejectIncompatibleFulltextAnalyzerOverrides) {
+        TRebuildTest test(EKind::Sync);
+        auto check = [&](const Ydb::Table::TableIndex& index, bool rebuild) {
+            auto* request = CreateBuildIndexRequest(++test.TxId, test.Database, test.Table, index);
+            auto& settings = *request->Record.MutableSettings();
+            if (index.type_case() == Ydb::Table::TableIndex::TYPE_NOT_SET) {
+                settings.clear_index();
+                settings.mutable_column_build_operation();
+            }
+            settings.set_is_rebuild(rebuild);
+            settings.mutable_fulltext_analyzer_overrides()->mutable_analyzers()->set_use_filter_lowercase(true);
+            auto sender = test.Runtime.AllocateEdgeActor();
+            test.Runtime.SendToPipe(test.SchemeShard, sender, request);
+            const auto response = test.Runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvCreateResponse>(sender);
+            const auto& result = response->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), Ydb::StatusIds::BAD_REQUEST, result.DebugString());
+            UNIT_ASSERT_STRING_CONTAINS(result.DebugString(), "Analyzer overrides require a fulltext index to rebuild");
+        };
+        for (auto kind : {EKind::Sync, EKind::Unique, EKind::Json}) {
+            check(MakeIndex(kind, true), true);
+        }
+        auto vector = MakeIndex(EKind::Sync, true);
+        vector.mutable_global_vector_kmeans_tree_index();
+        check(vector, true);
+        vector.mutable_global_hnsw_index();
+        check(vector, true);
+        check(MakeIndex(EKind::FulltextPlain, false), false);
+        check({}, false);
+    }
+
     Y_UNIT_TEST(RejectedUniqueCleanupRetriesBeforeForget) {
         Rejection(EKind::Unique, true, true);
     }

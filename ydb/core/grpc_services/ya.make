@@ -198,6 +198,7 @@ PEERDIR(
     ydb/core/discovery
     ydb/core/engine
     ydb/core/formats
+    ydb/core/fq/libs/audit
     ydb/core/fq/libs/control_plane_proxy/events
     ydb/core/fq/libs/events
     ydb/core/grpc_services/base

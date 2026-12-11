@@ -551,7 +551,11 @@ void TPartitionActor::HandleFastPathServiceReady(
         SendRemoveHostRequest(ctx);
     }
 
-    LoadActorAdapter = CreateLoadActorAdapter(ctx.SelfID, FastPathService);
+    const EChecksumMode checksumMode = StorageConfig->GetEnableChecksums()
+                                           ? EChecksumMode::Enabled
+                                           : EChecksumMode::Disabled;
+    LoadActorAdapter =
+        CreateLoadActorAdapter(ctx.SelfID, FastPathService, checksumMode);
 
     // MVP: use either classic gRPC or the local NBS2 vhost endpoint for a disk,
     // never both concurrently.

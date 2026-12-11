@@ -70,7 +70,6 @@ public:
         }, std::move(ioThreadPool));
     }
 
-    // Unlike StartSpillingService, leaves it to the service to create the root.
     TActorId StartSpillingServiceWithoutRoot(const TFsPath& root, bool requireExistingRoot) {
         return RegisterSpillingService(TFileSpillingServiceConfig{
             .Root = root.GetPath(),
@@ -157,7 +156,7 @@ void AssertEquals(const TBuffer& lhs, const TBuffer& rhs) {
 }
 
 ui32 DirMode(const TFsPath& dir) {
-    return TFileStat(dir).Mode & 07777;
+    return TFileStat(dir).Mode & ~S_IFMT;
 }
 
 ui64 CounterVal(TTestActorRuntime& runtime, const TString& name, bool derivative = true) {
@@ -953,7 +952,7 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
             UNIT_ASSERT_VALUES_EQUAL(CounterVal(runtime, "Spilling/ServiceNotStarted"), 1);
         }
 
-        // Unblock the root.
+        // Unblock the root: the service creates only its own directory inside an existing root.
         root.ForceDelete();
         root.MkDir();
 
@@ -986,7 +985,7 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
         parent.ForceDelete();
         const TFsPath root = parent / "nested";
 
-        runtime.StartSpillingServiceWithoutRoot(root, /* requireExistingRoot */ false);
+        runtime.StartSpillingServiceWithoutRoot(root, false);
         runtime.WaitBootstrap();
         UNIT_ASSERT(runtime.GetSpillingNodeDir().IsDirectory());
 
@@ -1014,7 +1013,7 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
         root.MkDir();
         UNIT_ASSERT_VALUES_EQUAL(Chmod(root.c_str(), 0750), 0);
 
-        runtime.StartSpillingServiceWithoutRoot(root, /* requireExistingRoot */ false);
+        runtime.StartSpillingServiceWithoutRoot(root, false);
         runtime.WaitBootstrap();
         UNIT_ASSERT(runtime.GetSpillingNodeDir().IsDirectory());
         UNIT_ASSERT_VALUES_EQUAL(DirMode(root), 0750u);
@@ -1027,7 +1026,7 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
         const TFsPath root = TFsPath::Cwd() / (runtime.GetSpillingPrefix() + "_required");
         root.ForceDelete();
 
-        runtime.StartSpillingServiceWithoutRoot(root, /* requireExistingRoot */ true);
+        runtime.StartSpillingServiceWithoutRoot(root, true);
         runtime.WaitBootstrap();
         UNIT_ASSERT(!root.Exists());
 

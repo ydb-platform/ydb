@@ -125,7 +125,7 @@ table_service_config:
 
 **Type:** `string`  
 **Default:** `""` (temporary directory)  
-**Description:** File directory for storing spilling files. The directory must be readable and writable by the `ydbd` process. If it is missing, {{ ydb-short-name }} creates it along with the missing parent directories, while with the `enable_strict_spilling_root` flag enabled it does not create it and fails to start, see [Requirements for the root directory](#root-requirements). If the value is empty, the OS temporary directory is used, see [Default directory](#default-root).
+**Description:** File directory for storing spilling files. The directory must already exist and be readable and writable by the `ydbd` process: {{ ydb-short-name }} does not create it, see [Requirements for the root directory](#root-requirements). If the value is empty, the OS temporary directory is used, see [Default directory](#default-root).
 
 For each `ydbd` process, a separate directory is created inside `root`:
 
@@ -160,20 +160,13 @@ Spilling is performed only on [database nodes](../../concepts/glossary.md#databa
 
 ##### Requirements for the root directory {#root-requirements}
 
-If the `root` directory is missing, the `ydbd` process creates it along with the missing parent directories: the parent directories with mode `0755`, and `root` itself with mode `1777`, like `/tmp`. This way, nodes running under different OS users can share `root`, and the sticky bit prevents them from deleting each other's subdirectories. The modes of existing directories are not changed.
-
-If the `enable_strict_spilling_root` flag is enabled in [feature_flags](feature_flags.md), {{ ydb-short-name }} does not create `root`: it must exist before the nodes start, and the cluster administrator or the deployment system has to create it in advance. The `ydbd` process only creates its own subdirectory inside `root`. The flag takes effect only after a node restart.
-
-```yaml
-feature_flags:
-  enable_strict_spilling_root: true
-```
+{{ ydb-short-name }} does not create the `root` directory: it must exist before the nodes start. The cluster administrator or the deployment system has to create it in advance. The `ydbd` process only creates its own subdirectory inside `root`.
 
 All OS users that run database nodes need read and write access to `root`: a node creates its own subdirectory there, writes spilling files into it, and reads them back. If [static](../../concepts/glossary.md#static-node) and [dynamic](../../concepts/glossary.md#dynamic) nodes run under different OS users and share the same `root`, each of these users needs such access, for example, mode `1777`, where the sticky bit prevents users from deleting other users' subdirectories.
 
 {% note warning %}
 
-If spilling is enabled but the `root` directory is not readable and writable, the database node does not start. With the `enable_strict_spilling_root` flag, the node also does not start if `root` is missing. Make sure that `root` exists and is accessible on all database nodes before enabling the flag.
+If spilling is enabled but the `root` directory is missing or not readable and writable, the database node does not start. Make sure that `root` exists and is accessible on all database nodes before enabling spilling.
 
 {% endnote %}
 
@@ -196,7 +189,7 @@ Directories whose `node_id` and `username` match the current process and whose `
 
 The following are not deleted:
 
-- `root` itself: {{ ydb-short-name }} does not delete it, it only writes inside
+- `root` itself: {{ ydb-short-name }} neither creates nor deletes it, it only writes inside
 - other nodes' directories (`spilling-tmp-<other_node_id>-...`): those nodes might be running right now
 - directories with the same `node_id` but a different `username`: another `ydbd` process might be running under that OS user
 - any foreign files and directories inside `root`: the name has to match the format completely, including a `spilling_service_id` that is a GUID

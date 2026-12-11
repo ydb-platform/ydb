@@ -31,12 +31,8 @@ namespace {
 
 // Read, write, and execute by owner only
 constexpr int DIR_MODE = S_IRWXU;
-// Like /tmp: nodes running under different OS users create their session directories in the root,
-// and the sticky bit prevents them from deleting each other's directories
 constexpr int SHARED_ROOT_MODE = MODE0777 | S_ISVTX;
 
-// Sets the mode explicitly, since mkdir applies the umask of the process.
-// An existing directory is left as is: it may belong to another user or be prepared by the administrator.
 void MakeDirWithMode(const TFsPath& dir, int mode) {
     if (Mkdir(dir.c_str(), mode) != 0) {
         if (LastSystemError() != EEXIST) {

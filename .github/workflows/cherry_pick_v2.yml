@@ -184,14 +184,44 @@ jobs:
               main(parser.parse_args().export_fetch_url)
           PY
       - name: checkout
+        id: checkout
+        continue-on-error: ${{ vars.GH_PROXY_URL != '' }}
+        timeout-minutes: 15
         uses: actions/checkout@v5
-        env:
+        env: &checkout_env
           GIT_TRACE: "1"
-        with:
+          GIT_HTTP_LOW_SPEED_LIMIT: "1024"
+          GIT_HTTP_LOW_SPEED_TIME: "60"
+        with: &checkout_inputs
           fetch-depth: 1
           ref: ${{ inputs.script_version_sha }}
           sparse-checkout: |
             .github
+      - name: Switch checkout route
+        id: switch_checkout_route
+        if: ${{ !cancelled() && steps.checkout.outcome == 'failure' && vars.GH_PROXY_URL != '' }}
+        env:
+          GH_PROXY_URL: ${{ vars.GH_PROXY_URL }}
+        shell: bash
+        run: |
+          if [[ "${GH_PROXY_USED:-}" == true ]]; then
+            echo "Retrying checkout directly from GitHub"
+            printf 'GIT_CONFIG_COUNT=0\nGH_FETCH_PROXY_URL=\n' >> "$GITHUB_ENV"
+          else
+            echo "Retrying checkout through the GitHub proxy"
+            {
+              echo "GIT_CONFIG_COUNT=1"
+              printf 'GIT_CONFIG_KEY_0=url.%s/https://github.com/.insteadOf\n' "${GH_PROXY_URL%/}"
+              echo "GIT_CONFIG_VALUE_0=https://github.com/"
+              printf 'GH_FETCH_PROXY_URL=%s\n' "${GH_PROXY_URL%/}"
+            } >> "$GITHUB_ENV"
+          fi
+      - name: Retry checkout
+        if: steps.switch_checkout_route.outcome == 'success'
+        timeout-minutes: 15
+        uses: actions/checkout@v5
+        env: *checkout_env
+        with: *checkout_inputs
       - name: Drop GitHub proxy
         if: vars.GH_PROXY_URL != ''
         shell: bash

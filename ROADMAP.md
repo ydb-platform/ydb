@@ -63,9 +63,13 @@ We use the following symbols as abbreviations:
 1. ✅ **Allow administrators to stop another user’s query**.
 1. ✅ ㉖ **TRUNCATE TABLE**
 1. ✅ ㉖ **`SET NOT NULL` for existing table columns**
+1. ✅ ㉖ **Channels 2.0** (new task data exchange layer with better memory and flow control)
+1. ✅ ㉖ **Deadlock detection** (watchdog for log running queries that show no progress)
+1. ✅ ㉖ **Graphical query plan** (execution plan with runtime statistics visualization)
 1. ㉗ **SnapshotRW isolation level** (stronger than read-committed; snapshot reads and writes use a consistent snapshot)
 1. ㉗ **CHECKSUM TABLE** (verify data integrity)
 1. ㉗ **Functional (expression-based) secondary indexes** for row tables
+1. 🚧 ㉖ **Memory management** (budgeting and preemptive redemption)
 
 ## Database Core (Tablets, etc)
 1. ✅ ㉔ **Exact Nearest Neighbor Vector Search**

@@ -40,6 +40,10 @@ ui64 GetExtendedPart(ui64 limit, double extendedMemoryPercent) {
 }
 
 bool TryIncrease(std::atomic<ui64>& usage, ui64 bytes, ui64 limit) {
+    if (limit == NHdrf::Infinity()) {
+        usage += bytes;
+        return true;
+    }
     if (bytes > limit) {
         return false;
     }
@@ -72,20 +76,19 @@ i64 CalculateAvailability(ui64 usage, ui64 limit) {
 
 TSchedulableMemory::TSchedulableMemory(const TQueryPtr& query, double extendedMemoryPercent)
     : Leaf(query)
-    , Pool(query->GetParent())
-    , Root(FindRoot(Pool))
     , ExtendedMemoryPercent(std::clamp(extendedMemoryPercent, 0.0, 100.0))
 {
+    Y_ENSURE(query);
+    FindRoot(query->GetParent());
 }
 
 TSchedulableMemory::TSchedulableMemory(const TPoolPtr& pool, double extendedMemoryPercent)
     : Leaf(pool)
-    , Pool(pool.get())
-    , Root(FindRoot(Pool))
     , ExtendedMemoryPercent(std::clamp(extendedMemoryPercent, 0.0, 100.0))
 {
-    Y_ENSURE(dynamic_cast<const TDefaultPool*>(Pool),
+    Y_ENSURE(dynamic_cast<const TDefaultPool*>(pool.get()),
         "Pool-level TSchedulableMemory without a query is only allowed for the default pool");
+    FindRoot(pool.get());
 }
 
 TTreeElement* TSchedulableMemory::GetLeaf() const {
@@ -97,15 +100,6 @@ TQuery* TSchedulableMemory::GetQuery() const {
     return query ? query->get() : nullptr;
 }
 
-TSchedulableMemory::TMemoryLimits TSchedulableMemory::GetMemoryLimits() const {
-    if (const auto* query = GetQuery()) {
-        if (const auto snapshot = query->GetSnapshot()) {
-            return {snapshot->MemoryFairShare, snapshot->MemoryPoolFairShare};
-        }
-    }
-    return {NHdrf::Infinity(), NHdrf::Infinity()};
-}
-
 bool TSchedulableMemory::TryIncreaseUsage(ui64 bytes, bool optional) {
     if (!bytes) {
         return true;
@@ -114,29 +108,20 @@ bool TSchedulableMemory::TryIncreaseUsage(ui64 bytes, bool optional) {
     // The optional memory is given only within the extended part of the limits
     const double extendedPercent = optional ? ExtendedMemoryPercent : 100;
 
-    const auto limits = GetMemoryLimits();
-    auto* query = GetQuery();
-    if (query && !TryIncrease(query->MemoryUsage, bytes, GetExtendedPart(limits.Query, extendedPercent))) {
-        return false;
-    }
-    // Several new queries can inherit the whole pool share until their first full snapshot.
-    if (!TryIncrease(Pool->MemoryUsage, bytes, GetExtendedPart(limits.Pool, extendedPercent))) {
-        if (query) {
-            query->MemoryUsage -= bytes;
+    TTreeElement* leaf = GetLeaf();
+    TTreeElement* failed = nullptr;
+    for (TTreeElement* node = leaf; node; node = node->GetParent()) {
+        if (!TryIncrease(node->MemoryUsage, bytes, GetExtendedPart(node->MemoryFairShare, extendedPercent))) {
+            failed = node;
+            break;
         }
-        return false;
     }
 
-    if (!TryIncrease(Root->MemoryUsage, bytes, GetExtendedPart(Root->GetStaticTree()->TotalMemoryLimit, extendedPercent))) {
-        Pool->MemoryUsage -= bytes;
-        if (query) {
-            query->MemoryUsage -= bytes;
+    if (failed) {
+        for (TTreeElement* node = leaf; node != failed; node = node->GetParent()) {
+            node->MemoryUsage -= bytes;
         }
         return false;
-    }
-
-    for (TPool* parent = Pool->GetParent(); parent != Root; parent = parent->GetParent()) {
-        parent->MemoryUsage += bytes;
     }
 
     return true;
@@ -174,17 +159,11 @@ void TSchedulableMemory::DecreaseUsage(ui64 bytes) {
 }
 
 i64 TSchedulableMemory::GetAvailability() const {
-    i64 availability = CalculateAvailability(
-        Root->MemoryUsage, GetExtendedPart(Root->GetStaticTree()->TotalMemoryLimit, ExtendedMemoryPercent));
-
-    if (const auto* query = GetQuery()) {
-        const auto limits = GetMemoryLimits();
+    i64 availability = std::numeric_limits<i64>::max();
+    for (const TTreeElement* node = GetLeaf(); node; node = node->GetParent()) {
         availability = Min(availability, CalculateAvailability(
-            query->MemoryUsage, GetExtendedPart(limits.Query, ExtendedMemoryPercent)));
-        availability = Min(availability, CalculateAvailability(
-            Pool->MemoryUsage, GetExtendedPart(limits.Pool, ExtendedMemoryPercent)));
+            node->MemoryUsage, GetExtendedPart(node->MemoryFairShare, ExtendedMemoryPercent)));
     }
-
     return availability;
 }
 

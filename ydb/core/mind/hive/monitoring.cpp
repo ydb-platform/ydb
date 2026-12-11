@@ -2466,26 +2466,48 @@ function getMoveDataError(jqXHR, status) {
     return status;
 }
 
-$('#move_data_subactors').attr('href', '?TabletID=' + hiveId + '&page=Subactors');
-$('#move_data_groups, #move_data_storage_pool').on('input', function() {
+var moveDataRequestId = 0;
+var moveDataPreviewUrl = null;
+
+function resetMoveDataPreview() {
+    ++moveDataRequestId;
+    moveDataPreviewUrl = null;
     $('#move_data_button_start').addClass('disabled');
     $('#move_data_tablets_found').text('-');
     $('#move_data_confirm_group').css({visibility: 'hidden'});
-});
+    $('#move_data_confirm').val('');
+    $('#move_data_status').text('');
+}
+
+function isCurrentMoveDataRequest(requestId, url) {
+    return requestId === moveDataRequestId && url === getMoveDataUrl();
+}
+
+$('#move_data_subactors').attr('href', '?TabletID=' + hiveId + '&page=Subactors');
+$('#move_data_groups, #move_data_storage_pool').on('input', resetMoveDataPreview);
 
 function queryMoveData() {
-    $('#move_data_status').text('');
+    resetMoveDataPreview();
+    var requestId = moveDataRequestId;
+    var url = getMoveDataUrl();
     $.ajax({
-        url: getMoveDataUrl() + '&dryRun=1',
+        url: url + '&dryRun=1',
         dataType: 'json',
         success: function(result) {
+            if (!isCurrentMoveDataRequest(requestId, url)) {
+                return;
+            }
             $('#move_data_tablets_found').text(result.tablets);
             if (result.tablets > 0) {
+                moveDataPreviewUrl = url;
                 $('#move_data_button_start').removeClass('disabled');
             }
             $('#move_data_confirm_group').css({visibility: result.tablets > maxReassigns ? 'visible' : 'hidden'});
         },
         error: function(jqXHR, status) {
+            if (!isCurrentMoveDataRequest(requestId, url)) {
+                return;
+            }
             $('#move_data_status').text(getMoveDataError(jqXHR, status));
         }
     });
@@ -2495,7 +2517,14 @@ function startMoveData() {
     if ($('#move_data_button_start').hasClass('disabled')) {
         return;
     }
-    var url = getMoveDataUrl() + '&inflight=' + $('#move_data_inflight').val();
+    var previewUrl = moveDataPreviewUrl;
+    if (previewUrl === null || previewUrl !== getMoveDataUrl()) {
+        resetMoveDataPreview();
+        return;
+    }
+    var requestId = ++moveDataRequestId;
+    moveDataPreviewUrl = null;
+    var url = previewUrl + '&inflight=' + $('#move_data_inflight').val();
     var num_tablets = $('#move_data_confirm').val();
     if (num_tablets) {
         url = url + '&numTablets=' + num_tablets;
@@ -2506,10 +2535,17 @@ function startMoveData() {
         url: url,
         dataType: 'json',
         success: function(result) {
+            if (!isCurrentMoveDataRequest(requestId, previewUrl)) {
+                return;
+            }
             $('#move_data_status').text('Started move data for ' + result.tablets + ' tablets');
         },
         error: function(jqXHR, status) {
+            if (!isCurrentMoveDataRequest(requestId, previewUrl)) {
+                return;
+            }
             $('#move_data_status').text(getMoveDataError(jqXHR, status));
+            moveDataPreviewUrl = previewUrl;
             $('#move_data_button_start').removeClass('disabled');
         },
     });

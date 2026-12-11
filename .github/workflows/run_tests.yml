@@ -313,11 +313,11 @@ jobs:
           python3 - <<'PY'
           from __future__ import annotations
 
-          import argparse
           import os
           import re
           import signal
           import subprocess
+          import sys
           import tempfile
           import time
           from dataclasses import dataclass
@@ -447,10 +447,7 @@ jobs:
 
 
           if __name__ == "__main__":
-              parser = argparse.ArgumentParser(description="Choose a route for GitHub checkout")
-              parser.add_argument("--export-fetch-url", action="store_true",
-                                  help="Also enable the proxy for subsequent explicit fetches")
-              main(parser.parse_args().export_fetch_url)
+              main(sys.argv[1:] == ["--export-fetch-url"])
           PY
       - name: Checkout ${{ matrix.branch }}
         id: checkout
@@ -472,11 +469,12 @@ jobs:
         run: |
           if [[ "${GH_PROXY_USED:-}" == true ]]; then
             echo "Retrying checkout directly from GitHub"
-            echo "GIT_CONFIG_COUNT=0" >> "$GITHUB_ENV"
+            printf 'GIT_CONFIG_COUNT=0\nGH_PROXY_USED=false\n' >> "$GITHUB_ENV"
           else
             echo "Retrying checkout through the GitHub proxy"
             {
               echo "GIT_CONFIG_COUNT=1"
+              echo "GH_PROXY_USED=true"
               printf 'GIT_CONFIG_KEY_0=url.%s/https://github.com/.insteadOf\n' "${GH_PROXY_URL%/}"
               echo "GIT_CONFIG_VALUE_0=https://github.com/"
             } >> "$GITHUB_ENV"

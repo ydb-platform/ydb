@@ -29,11 +29,11 @@ jobs:
         python3 - <<'PY'
         from __future__ import annotations
 
-        import argparse
         import os
         import re
         import signal
         import subprocess
+        import sys
         import tempfile
         import time
         from dataclasses import dataclass
@@ -163,12 +163,10 @@ jobs:
 
 
         if __name__ == "__main__":
-            parser = argparse.ArgumentParser(description="Choose a route for GitHub checkout")
-            parser.add_argument("--export-fetch-url", action="store_true",
-                                help="Also enable the proxy for subsequent explicit fetches")
-            main(parser.parse_args().export_fetch_url)
+            main(sys.argv[1:] == ["--export-fetch-url"])
         PY
-    - name: Checkout
+    - &analytics_checkout
+      name: Checkout
       id: checkout
       continue-on-error: ${{ vars.GH_PROXY_URL != '' }}
       timeout-minutes: 15
@@ -179,7 +177,8 @@ jobs:
         GIT_HTTP_LOW_SPEED_TIME: "60"
       with:
         ref: ${{ inputs.commit_sha }}
-    - name: Switch checkout route
+    - &analytics_switch_checkout
+      name: Switch checkout route
       id: switch_checkout_route
       if: ${{ !cancelled() && steps.checkout.outcome == 'failure' && vars.GH_PROXY_URL != '' }}
       env:
@@ -187,16 +186,18 @@ jobs:
       run: |
         if [[ "${GH_PROXY_USED:-}" == true ]]; then
           echo "Retrying checkout directly from GitHub"
-          echo "GIT_CONFIG_COUNT=0" >> "$GITHUB_ENV"
+          printf 'GIT_CONFIG_COUNT=0\nGH_PROXY_USED=false\n' >> "$GITHUB_ENV"
         else
           echo "Retrying checkout through the GitHub proxy"
           {
             echo "GIT_CONFIG_COUNT=1"
+            echo "GH_PROXY_USED=true"
             printf 'GIT_CONFIG_KEY_0=url.%s/https://github.com/.insteadOf\n' "${GH_PROXY_URL%/}"
             echo "GIT_CONFIG_VALUE_0=https://github.com/"
           } >> "$GITHUB_ENV"
         fi
-    - name: Retry checkout
+    - &analytics_retry_checkout
+      name: Retry checkout
       if: steps.switch_checkout_route.outcome == 'success'
       timeout-minutes: 15
       uses: actions/checkout@v5
@@ -206,7 +207,8 @@ jobs:
         GIT_HTTP_LOW_SPEED_TIME: "60"
       with:
         ref: ${{ inputs.commit_sha }}
-    - name: Drop GitHub proxy
+    - &analytics_drop_proxy
+      name: Drop GitHub proxy
       if: vars.GH_PROXY_URL != ''
       shell: bash
       run: |
@@ -333,53 +335,10 @@ jobs:
         GH_PROXY_URL: ${{ vars.GH_PROXY_URL }}
       shell: bash
       run: *github_proxy_probe
-    - name: Checkout
-      id: checkout
-      continue-on-error: ${{ vars.GH_PROXY_URL != '' }}
-      timeout-minutes: 15
-      uses: actions/checkout@v5
-      env:
-        GIT_TRACE: "1"
-        GIT_HTTP_LOW_SPEED_LIMIT: "1024"
-        GIT_HTTP_LOW_SPEED_TIME: "60"
-      with:
-        ref: ${{ inputs.commit_sha }}
-    - name: Switch checkout route
-      id: switch_checkout_route
-      if: ${{ !cancelled() && steps.checkout.outcome == 'failure' && vars.GH_PROXY_URL != '' }}
-      env:
-        GH_PROXY_URL: ${{ vars.GH_PROXY_URL }}
-      run: |
-        if [[ "${GH_PROXY_USED:-}" == true ]]; then
-          echo "Retrying checkout directly from GitHub"
-          echo "GIT_CONFIG_COUNT=0" >> "$GITHUB_ENV"
-        else
-          echo "Retrying checkout through the GitHub proxy"
-          {
-            echo "GIT_CONFIG_COUNT=1"
-            printf 'GIT_CONFIG_KEY_0=url.%s/https://github.com/.insteadOf\n' "${GH_PROXY_URL%/}"
-            echo "GIT_CONFIG_VALUE_0=https://github.com/"
-          } >> "$GITHUB_ENV"
-        fi
-    - name: Retry checkout
-      if: steps.switch_checkout_route.outcome == 'success'
-      timeout-minutes: 15
-      uses: actions/checkout@v5
-      env:
-        GIT_TRACE: "1"
-        GIT_HTTP_LOW_SPEED_LIMIT: "1024"
-        GIT_HTTP_LOW_SPEED_TIME: "60"
-      with:
-        ref: ${{ inputs.commit_sha }}
-    - name: Drop GitHub proxy
-      if: vars.GH_PROXY_URL != ''
-      shell: bash
-      run: |
-        {
-          echo "GIT_CONFIG_COUNT=0"
-          echo "GIT_CONFIG_KEY_0="
-          echo "GIT_CONFIG_VALUE_0="
-        } >> "$GITHUB_ENV"
+    - *analytics_checkout
+    - *analytics_switch_checkout
+    - *analytics_retry_checkout
+    - *analytics_drop_proxy
     - name: Setup ydb access
       uses: ./.github/actions/setup_ci_ydb_service_account_key_file_credentials
       with:

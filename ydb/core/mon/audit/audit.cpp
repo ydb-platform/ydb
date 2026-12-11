@@ -12,6 +12,7 @@
 
 #include <util/generic/hash_set.h>
 #include <util/generic/string.h>
+#include <util/stream/str.h>
 
 namespace NMonitoring::NAudit {
 
@@ -62,16 +63,21 @@ namespace {
 }
 
 TString ExtractAuditBody(const NHttp::THttpRequest& request) {
+    TStringStream maskedBody;
     TStringBuf body = request.Body;
-    // Mask the credential used by the monitoring login handler. POST /login authenticates with the top-level JSON password.
-    if (request.Method == "POST" && request.GetURI() == "/login") {
+    // POST /login authenticates with the top-level JSON password.
+    if (!body.empty() && request.Method == "POST" && request.GetURI() == "/login" &&
+        NHttp::THeaders(request.Headers).Get("Content-Type").Before(';') == "application/json") {
+        NJson::TJsonReaderConfig config;
+        config.MaxDepth = 3;
         NJson::TJsonValue json;
         NJson::TJsonValue* password;
-        if (NJson::ReadJsonTree(body, &json) && json.GetValuePointer("password", &password)) {
+        // NJson treats a literal NUL as end-of-input.
+        if (!body.Contains('\0') && NJson::ReadJsonTree(body, &config, &json) && json.GetValuePointer("password", &password)) {
             *password = "<obfuscated>";
-            NJsonWriter::TBuf writer(NJsonWriter::HEM_UNSAFE);
+            NJsonWriter::TBuf writer(NJsonWriter::HEM_UNSAFE, &maskedBody);
             writer.WriteJsonValue(&json, false, PREC_AUTO_KEEP_FLOAT);
-            body = writer.Str();
+            body = maskedBody.Str();
         }
     }
     if (body.size() > MAX_AUDIT_BODY_SIZE) {

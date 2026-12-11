@@ -21,7 +21,7 @@ NHttp::THttpIncomingRequestPtr MakeRequest(TString method, TString url) {
 }
 
 TString LoginAuditBody(TStringBuf body) {
-    return ExtractAuditBody({.Method = "POST", .URL = "/login", .Body = body});
+    return ExtractAuditBody({.Method = "POST", .URL = "/login", .Headers = "Content-Type: application/json\r\n", .Body = body});
 }
 
 } // namespace
@@ -40,7 +40,7 @@ Y_UNIT_TEST_SUITE(TAuditTest) {
     Y_UNIT_TEST(MaskingPreservesOriginalRequestBody) {
         constexpr TStringBuf expectedBody = R"({ "user": "test_user", "password": "test-password", "database": "/Root" })";
         TString body(expectedBody);
-        NHttp::THttpRequest request{.Method = "POST", .URL = "/login", .Body = body};
+        NHttp::THttpRequest request{.Method = "POST", .URL = "/login", .Headers = "Content-Type: application/json; charset=utf-8\r\n", .Body = body};
 
         const TString auditBody = ExtractAuditBody(request);
         UNIT_ASSERT_VALUES_EQUAL(request.Body, expectedBody);

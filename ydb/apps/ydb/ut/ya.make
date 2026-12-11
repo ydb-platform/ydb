@@ -14,7 +14,7 @@ DEPENDS(
 )
 
 ENV(YDB_CLI_BINARY="ydb/apps/ydb/ydb")
-ENV(YDB_FEATURE_FLAGS="enable_topic_service_tx")
+ENV(YDB_FEATURE_FLAGS="enable_topic_service_tx,enable_relative_paths")
 
 SRCS(
     bridge.cpp
@@ -26,6 +26,7 @@ SRCS(
     sql_resource_pool.cpp
     supported_codecs.cpp
     supported_codecs_fixture.cpp
+    relative_paths.cpp
     workload-topic.cpp
     workload-transfer-topic-to-table.cpp
     ydb-dump.cpp

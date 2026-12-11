@@ -449,6 +449,10 @@ void TestAggregation(bool columnStore) {
             GROUP BY t.a, t.b, t.c, t.d ORDER BY t.b;
         )",
         R"(
+            SELECT DISTINCT * WITHOUT a, c, d FROM `/Root/t1` AS t
+            GROUP BY t.a, t.b, t.c, t.d ORDER BY t.b;
+        )",
+        R"(
             SELECT DISTINCT * WITHOUT a, b, c, d FROM `/Root/t1` AS t
             GROUP BY t.a, t.b, t.c, t.d;
         )",
@@ -530,6 +534,7 @@ void TestAggregation(bool columnStore) {
                                         R"([[[1]];[[0]]])",
                                         R"([[8]])",
                                         R"([[3;[1];[2];[0]];[2;[2];[2];[2]]])",
+                                        R"([[[1]];[[2]]])",
                                         R"([[]])",
                                         R"([])",
                                         R"([[2u]])"
@@ -563,7 +568,7 @@ void TestAggregation(bool columnStore) {
     assertExplainFails(
         "SELECT DISTINCT l.* FROM (SELECT c AS z, b AS x FROM `/Root/t1` WHERE a = 1) AS l "
         "GROUP BY l.z, l.x ORDER BY l.x",
-        "New RBO supports only direct input columns in qualified star projections");
+        "YqlSelect unsupported: an_id DOT ASTERISK");
 
     NYdb::TValueBuilder rowsTableT1More;
     rowsTableT1More.BeginList();

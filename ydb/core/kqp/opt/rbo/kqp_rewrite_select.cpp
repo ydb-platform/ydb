@@ -2,6 +2,7 @@
 
 #include <ydb/core/kqp/common/kqp_yql.h>
 
+#include <yql/essentials/core/type_ann/type_ann_yql.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
 #include <yql/essentials/core/yql_expr_type_annotation.h>
 #include <yql/essentials/core/yql_opt_utils.h>
@@ -2281,6 +2282,7 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
         // Different groups can produce the same SELECT expression. Deduplicate its evaluated value.
         const bool groupedDistinct = distinctAll && !hasRollup && !groupByKeysExpressionsMap.empty()
             && CanHashDistinctProjection(*originalSetItems.Child(i));
+        const auto without = groupedDistinct ? GetSetting(setItem->Tail(), "without") : nullptr;
         const bool bindDistinctSort = groupedDistinct && sort && GetSetting(setItem->Tail(), "final_extra_sort_keys");
         const bool distinctInAggregate = distinctAll && !groupedDistinct;
 
@@ -2422,6 +2424,11 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
             else if (maybeColumn->IsList()) {
                 for (size_t i=0; i<maybeColumn->ChildrenSize(); i++) {
                     auto columnSpec = maybeColumn->Child(i);
+                    // On stable, the star list still contains columns excluded by WITHOUT.
+                    const auto& starField = columnSpec->IsList() ? columnSpec->Tail() : *columnSpec;
+                    if (without && NTypeAnnImpl::IsYqlWithoutItem(starField.Content(), *without, inputsInOrder.size() > 1)) {
+                        continue;
+                    }
                     TExprNode::TPtr outputColumn;
                     TExprNode::TPtr inputColumn;
 

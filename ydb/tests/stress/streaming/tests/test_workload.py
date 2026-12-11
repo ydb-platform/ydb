@@ -3,8 +3,9 @@ import os
 import pytest
 import yatest
 
-from ydb.tests.fq.streaming_common.common import wait_completed_checkpoints
+from ydb.tests.fq.streaming_common.common import get_completed_checkpoints, wait_completed_checkpoints
 from ydb.tests.library.common.types import Erasure
+from ydb.tests.library.common.wait_for import wait_for
 from ydb.tests.library.stress.fixtures import StressFixture
 from ydb.tests.library.harness.util import LogLevels
 from ydb.tests.oss.ydb_sdk_import import ydb
@@ -76,8 +77,10 @@ class TestYdbWorkload(StressFixture):
                     source = f"`partition_growth_source`.`{input_topic}`" if index % 2 else f"`{input_topic}`"
                     # Resolve the sink only after its schema operation has completed.
                     pool.execute_with_retries(f"CREATE TOPIC `{output_topic}` (CONSUMER {consumer});")
+                    # Keep the saved plan at one reader task as the topic grows.
                     pool.execute_with_retries(f"""
                         CREATE STREAMING QUERY `{query_name}` AS DO BEGIN
+                            PRAGMA ydb.MaxTasksPerStage = "1";
                             INSERT INTO `{output_topic}` SELECT Data FROM {source};
                         END DO;
                     """)
@@ -86,21 +89,33 @@ class TestYdbWorkload(StressFixture):
                         self.cluster, f"{self.database}/{query_name}", checkpoints_count=1, wait_delta=False
                     )
 
+                query_paths = {name: f"{self.database}/{name}" for name in query_names}
                 with PartitionGrowthTraffic(self.driver.topic_client, input_topic, output_topics, consumer) as traffic:
                     traffic.wait_for_partitions(1)
                     for count in (4, 16, 32):
                         self.driver.topic_client.alter_topic(input_topic, set_min_active_partitions=count)
                         traffic.set_partitions_count(count)
                         traffic.wait_for_partitions(count)
+                        before = {
+                            name: get_completed_checkpoints(self.cluster, path, expect_counters_exist=True)
+                            for name, path in query_paths.items()
+                        }
                         traffic.sample(seconds=max(1, int(self.base_duration) // 3))
-                        # Require new checkpoints while the producer is still running.
-                        for query_name in query_names:
-                            wait_completed_checkpoints(
-                                self.cluster,
-                                f"{self.database}/{query_name}",
-                                checkpoints_count=1,
-                                wait_delta=True,
+                        completed = {}
+
+                        def checkpoints_advanced():
+                            completed.update(
+                                {
+                                    name: get_completed_checkpoints(self.cluster, path, expect_counters_exist=True)
+                                    for name, path in query_paths.items()
+                                }
                             )
+                            return all(completed[name] > before[name] for name in query_names)
+
+                        # Wait for all queries together while the producer is still running.
+                        assert wait_for(
+                            checkpoints_advanced, timeout_seconds=120, step_seconds=0.5, multiply=1
+                        ), f"No checkpoint progress with {count} partitions: before={before}, completed={completed}"
                 logger.info(
                     "Acknowledged messages: %s; duplicates by query: %s", len(traffic.expected), traffic.duplicates
                 )

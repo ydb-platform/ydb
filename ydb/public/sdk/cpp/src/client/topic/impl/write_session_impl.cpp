@@ -2433,6 +2433,7 @@ void TWriteSessionImpl::CloseImpl(TPlainStatus&& status) {
     if (WriterMetrics) {
         WriterMetrics->RecordSessionError(ESessionErrorRetryDecision::Stop, status.Status);
     }
+    WriterNameLease.Release();
     LOG_LAZY(DbDriverState->Log, TLOG_INFO, LogPrefixImpl() << "Write session will now close");
     EventsQueue->Close(TSessionClosedEvent(std::move(status)));
     AbortImpl().Cancel();

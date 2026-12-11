@@ -46,16 +46,21 @@ bool TWriterNameLease::TryAcquire(const NMetrics::IMetricRegistry* registry, std
     return true;
 }
 
-TWriterNameLease::~TWriterNameLease() {
+void TWriterNameLease::Release() noexcept {
+    auto& active = ActiveWriterNames();
+    std::lock_guard guard(active.Lock);
     if (Registry) {
-        auto& active = ActiveWriterNames();
-        std::lock_guard guard(active.Lock);
         auto it = active.Names.find(Registry);
         it->second.erase(Name);
         if (it->second.empty()) {
             active.Names.erase(it);
         }
+        Registry = nullptr;
     }
+}
+
+TWriterNameLease::~TWriterNameLease() {
+    Release();
 }
 
 std::shared_ptr<TWriterMetrics> TWriterMetrics::Create(

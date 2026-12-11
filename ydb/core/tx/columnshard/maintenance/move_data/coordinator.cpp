@@ -11,6 +11,7 @@
 #include <ydb/library/actors/core/log.h>
 
 #include <util/generic/algorithm.h>
+#include <util/generic/mapfindptr.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD
 
@@ -37,12 +38,12 @@ void TMoveDataCoordinator::OnChangesFinished(const NOlap::TColumnEngineChanges& 
         }
     }
 
-    auto task = State->InFlightRewrites.find(changes.GetTaskIdentifier());
-    if (task != State->InFlightRewrites.end()) {
-        for (ui64 id : task->second) {
+    const auto& taskId = changes.GetTaskIdentifier();
+    if (const auto* portionIds = MapFindPtr(State->InFlightRewrites, taskId)) {
+        for (ui64 id : *portionIds) {
             State->Portions.OnRewriteFinished(id);
         }
-        State->InFlightRewrites.erase(task);
+        State->InFlightRewrites.erase(taskId);
     }
     TryStartPortionRewrites();
     TryTransitFromProcessingPortions(ctx);

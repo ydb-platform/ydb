@@ -3304,6 +3304,8 @@ Y_UNIT_TEST_F(ReplicationSchemaWithoutOffsetsDoesNotPersist, TPartitionFixture)
     const TConfigParams initialConfig{.Version = 1, .Consumers = {{.Consumer = "reader"}}};
     auto* partition = CreatePartition({.Partition = TPartitionId{0}, .Begin = 0, .End = 10,
         .Config = initialConfig, .FillHead = true}, initialConfig);
+    const auto mirrorer = StartMirrorer();
+    const auto schemaVersion = Config.GetVersion() + 1;
 
     size_t schemaRequests = 0;
     bool expectNoWrites = true;
@@ -3311,7 +3313,7 @@ Y_UNIT_TEST_F(ReplicationSchemaWithoutOffsetsDoesNotPersist, TPartitionFixture)
         if (event->GetTypeRewrite() == TEvPQ::TEvApplyReplicationConfig::EventType) {
             ++schemaRequests;
             UNIT_ASSERT_VALUES_EQUAL(event->Get<TEvPQ::TEvApplyReplicationConfig>()
-                ->Record.GetTabletConfig().GetVersion(), 2);
+                ->Record.GetTabletConfig().GetVersion(), schemaVersion);
             return TTestActorRuntimeBase::EEventAction::DROP;
         }
         if (event->GetTypeRewrite() == TEvKeyValue::TEvRequest::EventType
@@ -3324,8 +3326,8 @@ Y_UNIT_TEST_F(ReplicationSchemaWithoutOffsetsDoesNotPersist, TPartitionFixture)
     for (size_t i = 0; i < 2; ++i) {
         auto event = MakeHolder<TEvPQ::TEvReplicationData>();
         event->TabletConfig = Config;
-        event->TabletConfig->SetVersion(2);
-        SendEvent(event.Release());
+        event->TabletConfig->SetVersion(schemaVersion);
+        SendEvent(event.Release(), mirrorer, ActorId);
         Ctx->Runtime->SimulateSleep(TDuration::MilliSeconds(100));
         UNIT_ASSERT_VALUES_EQUAL(schemaRequests, i + 1);
         UNIT_ASSERT(!TPartitionTestWrapper::HasPendingReplicationData(*partition));
@@ -3336,9 +3338,9 @@ Y_UNIT_TEST_F(ReplicationSchemaWithoutOffsetsDoesNotPersist, TPartitionFixture)
     expectNoWrites = false;
     auto event = MakeHolder<TEvPQ::TEvReplicationData>();
     event->TabletConfig = Config;
-    event->TabletConfig->SetVersion(2);
+    event->TabletConfig->SetVersion(schemaVersion);
     event->OffsetsByConsumers = {{"reader", 4}};
-    SendEvent(event.Release());
+    SendEvent(event.Release(), mirrorer, ActorId);
     WaitCmdWrite({.UserInfos = {{0, {.Consumer = "reader", .Offset = 4}}}});
     SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
     WaitForReplicationDataPersisted(*partition);

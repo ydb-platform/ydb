@@ -1836,9 +1836,6 @@ Y_UNIT_TEST_SUITE(KqpVectorIndexes) {
         // search silently probes fewer clusters than it should.
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->MutableResourceManager()->SetKqpLevelCacheMaxSizeBytes(300_MB);
-        // Force the KMeans tree lookups to be executed by stream lookup workers,
-        // which are the ones filling the level table cache.
-        appConfig.MutableTableServiceConfig()->SetEnableVectorSearchActor(false);
 
         auto setting = NKikimrKqp::TKqpSetting();
         auto serverSettings = TKikimrSettings(appConfig)

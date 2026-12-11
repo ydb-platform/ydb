@@ -3650,7 +3650,7 @@ static bool ValidateColumnExpressions(NKikimrSchemeOp::TTableDescription& out,
     Ydb::StatusIds::StatusCode& status, TString& error,
     const NKikimrConfig::TTableServiceConfig* tableServiceConfig)
 {
-    if (NoneOf(out.GetColumns(), [](const auto& column) { return column.HasDefaultFromExpression(); })) {
+    if (!AnyOf(out.GetColumns(), [](const auto& column) { return column.HasDefaultFromExpression(); })) {
         return true;
     }
 

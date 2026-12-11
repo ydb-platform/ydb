@@ -186,6 +186,11 @@ struct TKqpScriptExecutionEvents {
         EvResetScriptExecutionRetriesResponse,
         EvGetScriptExecutionPhysicalGraph,
         EvDescribeResourceIdResponse,
+<<<<<<< HEAD
+=======
+        EvFetchScriptResultsRequest,
+        EvEnsureScriptExecutionTables,
+>>>>>>> c0e78ee9136 (YDBBUGS-1420 fixed secure script executions (#62644))
     };
 };
 

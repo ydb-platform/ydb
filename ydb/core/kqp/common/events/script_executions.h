@@ -128,6 +128,7 @@ struct TEvGetScriptExecutionOperationResponse : public TEventLocal<TEvGetScriptE
 
     TEvGetScriptExecutionOperationResponse(const Ydb::StatusIds::StatusCode status, NYql::TIssues issues)
         : Status(status)
+        , RequestStatus(status)
         , Issues(std::move(issues))
     {}
 
@@ -511,6 +512,8 @@ struct TEvDescribeResourceIdResponse : public TEventLocal<TEvDescribeResourceIdR
 
     const TDescription Description;
 };
+
+struct TEvEnsureScriptExecutionTables : public TEventLocal<TEvEnsureScriptExecutionTables, TKqpScriptExecutionEvents::EvEnsureScriptExecutionTables> {};
 
 struct TEvScriptExecutionsTablesCreationFinished : public TEventLocal<TEvScriptExecutionsTablesCreationFinished, TKqpScriptExecutionEvents::EvScriptExecutionsTableCreationFinished> {
     TEvScriptExecutionsTablesCreationFinished(const bool success, NYql::TIssues issues)

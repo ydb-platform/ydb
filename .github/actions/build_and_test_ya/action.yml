@@ -9,6 +9,9 @@ inputs:
   build_profile:
     description: Optional named build profile
     default: ""
+  build_profiles_snapshot:
+    description: Path to the CI profile module. Required when build_profile is set.
+    default: ""
   run_tests:
     type: boolean
     default: true
@@ -254,6 +257,7 @@ runs:
       shell: bash
       env:
         BUILD_PROFILE: ${{ inputs.build_profile }}
+        BUILD_PROFILES_SNAPSHOT: ${{ inputs.build_profiles_snapshot }}
         ADDITIONAL_YA_MAKE_ARGS: ${{ inputs.additional_ya_make_args }}
         # Python and C++ PortManager read VALID_PORT_RANGE when allocating ports
         # for tests and recipes. Keep them away from standard service ports

@@ -7,6 +7,10 @@ if [[ -n "$BUILD_PROFILE" ]]; then
     exit 1
   fi
 
+  if [[ ! -f "$BUILD_PROFILES_SNAPSHOT" ]]; then
+    echo "::error::build_profiles_snapshot must point to a readable CI profile module when build_profile is set"
+    exit 1
+  fi
   profile_dir="$TMP_DIR/build-profile"
   python3 -I "$BUILD_PROFILES_SNAPSHOT" "$BUILD_PROFILE" --output-dir "$profile_dir"
   mapfile -t profile_args < "$profile_dir/args"
@@ -47,7 +51,21 @@ else
   esac
 
   if [[ -n "$ADDITIONAL_YA_MAKE_ARGS" ]]; then
-    params+=($ADDITIONAL_YA_MAKE_ARGS)
+    args_file="$TMP_DIR/additional-ya-make-args"
+    python3 -c '
+import os
+import shlex
+import sys
+
+try:
+    args = shlex.split(os.environ["ADDITIONAL_YA_MAKE_ARGS"])
+except ValueError as error:
+    raise SystemExit(f"Invalid additional_ya_make_args: {error}")
+for arg in args:
+    sys.stdout.buffer.write(os.fsencode(arg) + bytes(1))
+' > "$args_file" || exit 1
+    mapfile -d "" -t additional_args < "$args_file"
+    params+=("${additional_args[@]}")
   fi
 fi
 

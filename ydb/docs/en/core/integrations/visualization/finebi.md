@@ -62,7 +62,7 @@ To connect to {{ ydb-short-name }} from FineBI using the PostgreSQL wire protoco
 
     * **Password**. The password for connecting to the {{ ydb-short-name }} database.
 
-    ![](_assets/finebi/finebi-database-connection.png =600x)
+    ![](_assets/finebi/finebi-database-connection.png){width=600}
 
 1. Click **Test Connection**.
 
@@ -140,7 +140,7 @@ To create a chart, follow these steps:
 
 1. In the list of columns in the `episodes` dataset, click the arrow next to the `episode_id` column and select **Convert to Dimension** from the drop-down list.
 
-    ![](_assets/finebi/finebi-convert2dimension.png =350x)
+    ![](_assets/finebi/finebi-convert2dimension.png){width=350}
 
 1. Drag the `season_id` column to the **Color** field.
 

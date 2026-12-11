@@ -1236,6 +1236,11 @@ NKikimrPQ::TPQTabletConfig TPersQueueReadBalancer::PrepareReplicationConfig(cons
     Migrate(config);
     TConfig localConfig = TabletConfig;
 
+    // Keep the original mapping identity when replicating an already replicated topic.
+    if (!sourceConfig.HasReplicatedTopicId() && sourceConfig.HasId()) {
+        config.MutableReplicatedTopicId()->CopyFrom(sourceConfig.GetId());
+    }
+
     // Save the immediate source's settings before replacing them with local ones.
     // Rebuild this message to discard stale values and any source's own restoration metadata.
     auto* afterReplication = config.MutableAfterReplicationConfig();

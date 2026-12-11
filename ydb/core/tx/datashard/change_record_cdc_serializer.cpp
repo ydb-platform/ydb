@@ -251,16 +251,6 @@ protected:
         }
     }
 
-    static NJson::TJsonValue InteroperableFloat(double value) {
-        if (std::isnan(value)) {
-            return NJson::TJsonValue("nan");
-        }
-        if (std::isinf(value)) {
-            return NJson::TJsonValue(std::signbit(value) ? "-inf" : "inf");
-        }
-        return NJson::TJsonValue(value);
-    }
-
     static NJson::TJsonValue ToInteroperableJson(const TCell& cell, NScheme::TTypeInfo type) {
         using namespace NScheme::NTypeIds;
         if (cell.IsNull()) {
@@ -274,10 +264,6 @@ protected:
             return NJson::TJsonValue(ToString(cell.AsValue<i64>()));
         case Uint64:
             return NJson::TJsonValue(ToString(cell.AsValue<ui64>()));
-        case Float:
-            return InteroperableFloat(cell.AsValue<float>());
-        case Double:
-            return InteroperableFloat(cell.AsValue<double>());
         case Date:
             return NJson::TJsonValue(TInstant::Days(cell.AsValue<ui16>()).FormatGmTime("%Y-%m-%d"));
         case Json:
@@ -296,6 +282,8 @@ protected:
         case Uint16:
         case Int32:
         case Uint32:
+        case Float:
+        case Double:
         case Datetime:
         case Timestamp:
         case Interval:

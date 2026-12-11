@@ -2472,6 +2472,12 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
     Y_UNIT_TEST(DumpAbsoluteSourceWithUnsetDatabase) {
         NKikimrConfig::TAppConfig config;
         config.MutableFeatureFlags()->SetEnableRelativePaths(true);
+        auto* alias = config.MutableResourcePathPrefixMapping()->AddRules();
+        alias->SetSrc("/orders");
+        alias->SetDst("/Root/renamed");
+        auto* domainAlias = config.MutableResourcePathPrefixMapping()->AddRules();
+        domainAlias->SetSrc("/virtual");
+        domainAlias->SetDst("/Root");
         TKikimrWithGrpcAndRootSchema server(config);
         auto driver = TDriver(TDriverConfig().SetEndpoint(Sprintf("localhost:%u", server.GetPort())).SetDatabase("/Root"));
         TSchemeClient scheme(driver);
@@ -2482,17 +2488,50 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
         auto session = tables.GetSession().ExtractValueSync().GetSession();
         ExecuteDataDefinitionQuery(session, "CREATE TABLE `/Root/orders` (SourceKey Uint32, PRIMARY KEY (SourceKey));");
         ExecuteDataDefinitionQuery(session, "CREATE TABLE `/Root/Root/orders` (DecoyKey Uint32, PRIMARY KEY (DecoyKey));");
+        ExecuteDataDefinitionQuery(session, "CREATE TABLE `/Root/renamed` (AliasKey Uint32, PRIMARY KEY (AliasKey));");
+        const auto acl = scheme.ModifyPermissions("/Root/renamed",
+            TModifyPermissionsSettings().AddInterruptInheritance(true)).ExtractValueSync();
+        UNIT_ASSERT_C(acl.IsSuccess(), acl.GetIssues().ToString());
 
         NDump::TClient client(driver);
-        TTempDir dump;
-        const auto result = client.Dump("/Root/orders", dump.Path(), NDump::TDumpSettings().SchemaOnly(true));
-        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        for (const bool throughAlias : {false, true}) {
+            TTempDir dump;
+            const TString source = throughAlias ? "/orders" : "/Root/orders";
+            const auto result = client.Dump(source, dump.Path(), NDump::TDumpSettings().SchemaOnly(true)
+                .ExclusionPatterns({TRegExMatch("^" + source + "$")}));
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
 
-        Ydb::Table::CreateTableRequest schema;
-        const auto contents = TFileInput(dump.Path().Child("orders").Child(NDump::NFiles::TableScheme().FileName)).ReadAll();
-        UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(contents, &schema));
-        UNIT_ASSERT_VALUES_EQUAL(schema.primary_key_size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(schema.primary_key(0), "SourceKey");
+            const auto table = dump.Path().Child("orders");
+            Ydb::Table::CreateTableRequest schema;
+            UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(
+                TFileInput(table.Child(NDump::NFiles::TableScheme().FileName)).ReadAll(), &schema));
+            UNIT_ASSERT_VALUES_EQUAL(schema.primary_key_size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(schema.primary_key(0), throughAlias ? "AliasKey" : "SourceKey");
+            Ydb::Scheme::ModifyPermissionsRequest permissions;
+            UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(
+                TFileInput(table.Child(NDump::NFiles::Permissions().FileName)).ReadAll(), &permissions));
+            UNIT_ASSERT_VALUES_EQUAL(permissions.interrupt_inheritance(), throughAlias);
+        }
+
+        TTempDir direct;
+        NBackup::BackupFolder(driver, "", "/Root/orders", direct.Path(), {TRegExMatch("^/Root/orders$")}, true, false);
+        UNIT_ASSERT(!direct.Path().Child("orders").Exists());
+
+        TTempDir dotted;
+        const auto result = client.Dump("/./", dotted.Path(), NDump::TDumpSettings().AvoidCopy(true)
+            .ExclusionPatterns({TRegExMatch(R"(^\./orders$)")}));
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT(!dotted.Path().Child("orders").Exists());
+        UNIT_ASSERT((dotted.Path() / "Root" / "orders" / NDump::NFiles::TableScheme().FileName).Exists());
+        UNIT_ASSERT((dotted.Path() / "renamed" / NDump::NFiles::TableScheme().FileName).Exists());
+
+        auto virtualDriver = TDriver(driver.GetConfig().SetDatabase("/virtual"));
+        NDump::TClient virtualClient(virtualDriver);
+        TTempDir root;
+        const auto rootResult = virtualClient.Dump("/", root.Path(), NDump::TDumpSettings().SchemaOnly(true)
+            .ExclusionPatterns({TRegExMatch("^/virtual/")}));
+        UNIT_ASSERT_C(rootResult.IsSuccess(), rootResult.GetIssues().ToString());
+        UNIT_ASSERT((root.Path() / "virtual" / NDump::NFiles::Permissions().FileName).Exists());
     }
 
     Y_UNIT_TEST(RestoreTablePartitioningSettings) {

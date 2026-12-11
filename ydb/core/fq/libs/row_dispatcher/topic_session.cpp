@@ -15,6 +15,7 @@
 #include <ydb/library/yql/providers/pq/gateway/clients/message_stream/yql_pq_message_stream_client.h>
 
 #include <util/generic/queue.h>
+#include <yql/essentials/public/purecalc/interface/exception.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT ::NKikimrServices::FQ_ROW_DISPATCHER
 
@@ -430,6 +431,7 @@ private:
     void HandleError(TEvRowDispatcher::TEvStartSession::TPtr& ev);
     void HandleException(const std::exception& err);
     void HandleMemoryLimitException(const NKikimr::TMemoryLimitExceededException&);
+    void HandlePurecalcMemoryException(const NYql::NPureCalc::TMemoryException&);
 
     void SendStatistics();
     bool CheckNewClient(TEvRowDispatcher::TEvStartSession::TPtr& ev);
@@ -451,6 +453,7 @@ private:
         cFunc(TEvents::TEvPoisonPill::EventType, PassAway);
         hFunc(TEvRowDispatcher::TEvStopSession, Handle);,
         ExceptionFunc(NKikimr::TMemoryLimitExceededException, HandleMemoryLimitException)
+        ExceptionFunc(NYql::NPureCalc::TMemoryException, HandlePurecalcMemoryException)
         ExceptionFunc(std::exception, HandleException)
     )
 
@@ -466,6 +469,7 @@ private:
         IgnoreFunc(TEvPrivate::TEvReconnectSession);
         IgnoreFunc(TEvPrivate::TEvGetEventByTimerEvent);,
         ExceptionFunc(NKikimr::TMemoryLimitExceededException, HandleMemoryLimitException)
+        ExceptionFunc(NYql::NPureCalc::TMemoryException, HandlePurecalcMemoryException)
         ExceptionFunc(std::exception, HandleException)
     )
 };
@@ -1160,6 +1164,12 @@ void TTopicSession::SendDataArrived(TClientsInfo& info) {
 }
 
 void TTopicSession::HandleMemoryLimitException(const NKikimr::TMemoryLimitExceededException& error) {
+    if (CurrentStateFunc() != &TThis::ErrorState) {
+        FatalError(TStatus::Fail(EStatusId::OVERLOADED, GetMemoryLimitExceededMessage(error)));
+    }
+}
+
+void TTopicSession::HandlePurecalcMemoryException(const NYql::NPureCalc::TMemoryException& error) {
     if (CurrentStateFunc() != &TThis::ErrorState) {
         FatalError(TStatus::Fail(EStatusId::OVERLOADED, GetMemoryLimitExceededMessage(error)));
     }

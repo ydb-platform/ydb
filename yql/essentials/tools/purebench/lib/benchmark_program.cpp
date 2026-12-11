@@ -54,7 +54,7 @@ public:
         const TPickleInputSpec& /* inputSpec */,
         ui32 index,
         IInputStream* underlying,
-        NPureCalc::IWorker* worker)
+        NPureCalc::TWorker* worker)
         : NMiniKQL::TCustomListValue(memInfo)
         , Underlying_(underlying)
         , Worker_(worker)
@@ -89,7 +89,7 @@ public:
 private:
     mutable bool HasIterator_ = false;
     IInputStream* Underlying_;
-    NPureCalc::IWorker* Worker_;
+    NPureCalc::TWorker* Worker_;
     NMiniKQL::TScopedAlloc& ScopedAlloc_;
     NMiniKQL::TValuePackerGeneric<true> Packer_;
     TVector<char> RecordBuffer_;

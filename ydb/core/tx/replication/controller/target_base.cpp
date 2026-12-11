@@ -180,6 +180,14 @@ void TTargetBase::SetStreamState(EStreamState value) {
     StreamState = value;
 }
 
+Ydb::Table::ChangefeedFormat::Format TTargetBase::GetStreamFormat() const {
+    return StreamFormat;
+}
+
+void TTargetBase::SetStreamFormat(Ydb::Table::ChangefeedFormat::Format format) {
+    StreamFormat = format;
+}
+
 std::optional<bool> TTargetBase::GetStreamSchemaChanges() const {
     return StreamSchemaChanges;
 }

@@ -159,13 +159,13 @@ TMaybe<NYql::NDigest::EAlgorithm> ParseChecksumMetadata(const NJson::TJsonValue&
     return algorithm;
 }
 
-bool ParseChecksumCheckpoint(const NJson::TJsonValue& json, NKikimrChangeExchange::TCdcChecksumCheckpoint& checkpoint) {
-    return !json.Has("checksum_result") && ParseChecksumMetadata(json["checksum_checkpoint"], json.Has("format"), *checkpoint.MutableMeta());
+bool ParseChecksumCheckpoint(const NJson::TJsonValue& json, bool interoperable, NKikimrChangeExchange::TCdcChecksumCheckpoint& checkpoint) {
+    return !json.Has("checksum_result") && ParseChecksumMetadata(json["checksum_checkpoint"], interoperable, *checkpoint.MutableMeta());
 }
 
-bool ParseChecksumResult(const NJson::TJsonValue& json, NKikimrChangeExchange::TCdcChecksumResult& result) {
+bool ParseChecksumResult(const NJson::TJsonValue& json, bool interoperable, NKikimrChangeExchange::TCdcChecksumResult& result) {
     const auto& value = json["checksum_result"];
-    const auto algorithm = ParseChecksumMetadata(value, json.Has("format"), *result.MutableMeta());
+    const auto algorithm = ParseChecksumMetadata(value, interoperable, *result.MutableMeta());
     Ydb::StatusIds::StatusCode status;
     if (json.Has("checksum_checkpoint")
         || !algorithm
@@ -192,7 +192,7 @@ bool ParseChecksumResult(const NJson::TJsonValue& json, NKikimrChangeExchange::T
 
     if (status == Ydb::StatusIds::SUCCESS) {
         ui64 rowCount;
-        if (!ReadMetadataUint64(value["row_count"], json.Has("format"), rowCount) || !value["hash"].IsString() ||
+        if (!ReadMetadataUint64(value["row_count"], interoperable, rowCount) || !value["hash"].IsString() ||
             !NYql::NDigest::IsValidHexDigest(*algorithm, value["hash"].GetString())) {
             return false;
         }
@@ -369,7 +369,7 @@ bool TChangeRecord::DecodeOperation(NKikimrTxDataShard::TEvApplyReplicationChang
         TMemoryPool& pool, TString& error) const
 {
     const auto& json = JsonBody;
-    const bool interoperable = json.Has("format");
+    const bool interoperable = StreamFormat == Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON;
     const TCellDecoder decode = interoperable ? &NFormats::MakeInteroperableJsonCell : static_cast<TCellDecoder>(&NFormats::MakeCell);
     const bool upsert = json["update"].IsMap();
     const auto section = upsert ? "update" : "reset";
@@ -412,11 +412,11 @@ bool TChangeRecord::DecodeOperation(NKikimrTxDataShard::TEvApplyReplicationChang
 TIntrusivePtr<TChangeRecord> TChangeRecordBuilder::Build() {
     auto record = TBase::Build();
     record->ParseJsonBody();
-    if (!record->JsonParsed || !record->JsonBody.Has("format")) {
+    if (!record->JsonParsed || record->StreamFormat == Ydb::Table::ChangefeedFormat::FORMAT_JSON) {
         return record;
     }
     const auto& json = record->JsonBody;
-    if (json["format"].GetString() != NFormats::InteroperableJsonFormat || json.Has("yson")) {
+    if (record->StreamFormat != Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON || json.Has("yson")) {
         record->JsonParsed = false;
         record->JsonError = "invalid CDC JSON format";
         return record;
@@ -492,12 +492,13 @@ bool TChangeRecord::TryGetSchemaChange(NKikimrReplication::TSchemaChange& schema
         return false;
     }
 
+    const bool interoperable = StreamFormat == Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON;
     const auto kind = GetKind();
     if (kind == EKind::CdcChecksumCheckpoint || kind == EKind::CdcChecksumResult) {
         schema.Clear();
         const bool parsed = kind == EKind::CdcChecksumCheckpoint
-            ? ParseChecksumCheckpoint(JsonBody, *schema.MutableChecksumCheckpoint())
-            : ParseChecksumResult(JsonBody, *schema.MutableChecksumResult());
+            ? ParseChecksumCheckpoint(JsonBody, interoperable, *schema.MutableChecksumCheckpoint())
+            : ParseChecksumResult(JsonBody, interoperable, *schema.MutableChecksumResult());
         if (!parsed) {
             error = "Invalid or unsupported CDC checksum control record";
             return false;
@@ -512,7 +513,6 @@ bool TChangeRecord::TryGetSchemaChange(NKikimrReplication::TSchemaChange& schema
         return false;
     }
 
-    const bool interoperable = JsonBody.Has("format");
     TRowVersion timestamp;
     if (!ReadVirtualTimestamp(JsonBody["ts"], interoperable, timestamp) || !timestamp) {
         error = "schema record has an invalid timestamp";

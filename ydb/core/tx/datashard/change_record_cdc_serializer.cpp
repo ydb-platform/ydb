@@ -719,9 +719,6 @@ protected:
     }
 
     void SerializeToJson(NJson::TJsonValue& json, const TChangeRecord& record, TRawJsonNodes& rawJson) override {
-        if (IsInteroperable()) {
-            json["format"] = NFormats::InteroperableJsonFormat;
-        }
         switch (record.GetKind()) {
         case TChangeRecord::EKind::CdcChecksumCheckpoint:
         case TChangeRecord::EKind::CdcChecksumResult:

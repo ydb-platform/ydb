@@ -201,7 +201,7 @@ void CheckInteroperableJsonCell(NScheme::TTypeInfo type, TCell cell, const NJson
         NJson::TJsonValue json;
         NJson::TParserCallbacks parser(json);
         UNIT_ASSERT_C(NFormats::ReadJsonWithFullPrecision(chunk.GetData(), parser), chunk.GetData());
-        UNIT_ASSERT_VALUES_EQUAL(json["format"].GetStringSafe(), "INTEROPERABLE_JSON");
+        UNIT_ASSERT(!json.Has("format"));
         UNIT_ASSERT_VALUES_EQUAL(json["ts"][0].GetStringSafe(), "42");
         UNIT_ASSERT_VALUES_EQUAL(json["ts"][1].GetStringSafe(), "18446744073709551615");
         UNIT_ASSERT_VALUES_EQUAL(json["key"][0].GetStringSafe(), "18446744073709551615");
@@ -215,7 +215,8 @@ void CheckInteroperableJsonCell(NScheme::TTypeInfo type, TCell cell, const NJson
         auto dstSchema = MakeIntrusive<TLightweightSchema>();
         dstSchema->KeyColumns = {keyType};
         dstSchema->ValueColumns["v"] = {2, type};
-        auto dst = TChangeRecordBuilder().WithSchema(dstSchema).WithBody(chunk.GetData()).Build();
+        auto dst = TChangeRecordBuilder().WithStreamFormat(Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON)
+            .WithSchema(dstSchema).WithBody(chunk.GetData()).Build();
         TString error;
         UNIT_ASSERT_C(dst->IsValidJson(error), error << " in " << chunk.GetData());
         UNIT_ASSERT_VALUES_EQUAL(dst->GetStep(), 42);
@@ -487,6 +488,27 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         CheckInteroperableJsonCell(pgFloat, TCell("\x7f\xf8\0\0\0\0\0\x42", 8), "NaN", TCell(pgNan.Str.data(), pgNan.Str.size()));
     }
 
+    Y_UNIT_TEST_TWIN(JsonColumnUsesConfiguredStreamFormat, Interoperable) {
+        auto schema = MakeIntrusive<TLightweightSchema>();
+        schema->KeyColumns = {NScheme::NTypeIds::Uint32};
+        schema->ValueColumns["v"] = {2, NScheme::TTypeInfo(NScheme::NTypeIds::Json)};
+        for (const auto* body : {
+            R"({"key":[1],"update":{"v":"null"}})",
+            R"({"format":"unrelated","key":[1],"update":{"v":"null"}})",
+        }) {
+            auto record = TChangeRecordBuilder()
+                .WithStreamFormat(Interoperable ? Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON : Ydb::Table::ChangefeedFormat::FORMAT_JSON)
+                .WithSchema(schema).WithBody(body).Build();
+            TString error;
+            UNIT_ASSERT_C(record->IsValidJson(error), error);
+            TMemoryPool pool(256);
+            NKikimrTxDataShard::TEvApplyReplicationChanges::TChange applied;
+            record->Serialize(applied, pool);
+            TSerializedCellVec cells(applied.GetUpsert().GetData());
+            UNIT_ASSERT_VALUES_EQUAL(cells.GetCells()[0].AsBuf(), Interoperable ? "null" : R"("null")");
+        }
+    }
+
     Y_UNIT_TEST(InvalidInteroperableRecord) {
         auto schema = MakeIntrusive<TLightweightSchema>();
         schema->KeyColumns = {NScheme::NTypeIds::Uint64};
@@ -494,22 +516,23 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         schema->ValueColumns["n"] = {3, NScheme::TTypeInfo(NScheme::NTypeIds::Uint8)};
         schema->ValueColumns["p"] = {4, NScheme::TTypeInfo(NPg::TypeDescFromPgTypeName("pgint4"))};
         for (const auto* json : {
-            R"({"format":"INTEROPERABLE_JSON","key":["42"],"update":{"p":42}})",
-            R"({"format":"INTEROPERABLE_JSON","key":["42"],"update":{"p":"invalid"}})",
-            R"({"format":"INTEROPERABLE_JSON","key":["42"],"update":{"n":256}})",
-            R"({"format":"INTEROPERABLE_JSON","key":["42"],"reset":{},"erase":{}})",
-            R"({"format":"INTEROPERABLE_JSON","key":[1],"erase":{}})",
-            R"({"format":"INTEROPERABLE_JSON","key":["18446744073709551616"],"erase":{}})",
-            R"({"format":"INTEROPERABLE_JSON","key":[],"erase":{}})",
-            R"({"format":"unknown","key":["42"],"erase":{}})",
-            R"({"format":"INTEROPERABLE_JSON","key":["42"],"update":{"v":{"base64":"!"}}})",
-            R"({"format":"INTEROPERABLE_JSON","key":["42"],"update":{"v":{"base64":"YQ=="}}})",
-            R"({"format":"INTEROPERABLE_JSON","key":["42"],"update":{"v":"!"}})",
-            R"({"format":"INTEROPERABLE_JSON","key":["42"],"update":{"v":"YQ=="}})",
-            R"({"format":"INTEROPERABLE_JSON","key":["42"],"update":{"unknown":"1"}})",
+            R"({"key":["42"],"update":{"p":42}})",
+            R"({"key":["42"],"update":{"p":"invalid"}})",
+            R"({"key":["42"],"update":{"n":256}})",
+            R"({"key":["42"],"reset":{},"erase":{}})",
+            R"({"key":[1],"erase":{}})",
+            R"({"key":["18446744073709551616"],"erase":{}})",
+            R"({"key":[],"erase":{}})",
+            R"({"key":["42"],"erase":{},"yson":{}})",
+            R"({"key":["42"],"update":{"v":{"base64":"!"}}})",
+            R"({"key":["42"],"update":{"v":{"base64":"YQ=="}}})",
+            R"({"key":["42"],"update":{"v":"!"}})",
+            R"({"key":["42"],"update":{"v":"YQ=="}})",
+            R"({"key":["42"],"update":{"unknown":"1"}})",
         }) {
             TString error;
-            const auto record = TChangeRecordBuilder().WithBody(TString(json)).WithSchema(schema).Build();
+            const auto record = TChangeRecordBuilder().WithStreamFormat(Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON)
+                .WithBody(TString(json)).WithSchema(schema).Build();
             UNIT_ASSERT_C(!record->IsValidJson(error) && error, json);
         }
     }
@@ -1059,11 +1082,12 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         UNIT_ASSERT(chunk.ParseFromString(Heartbeat ? cmd.GetHeartbeat().GetData() : cmd.GetSchemaChange().GetData()));
         NJson::TJsonValue json;
         UNIT_ASSERT(NJson::ReadJsonTree(chunk.GetData(), &json));
-        UNIT_ASSERT_VALUES_EQUAL(json["format"].GetStringSafe(), "INTEROPERABLE_JSON");
+        UNIT_ASSERT(!json.Has("format"));
         const auto& timestamp = json[Heartbeat ? "resolved" : "ts"];
         UNIT_ASSERT_VALUES_EQUAL(timestamp[0].GetStringSafe(), "18446744073709551615");
         UNIT_ASSERT_VALUES_EQUAL(timestamp[1].GetStringSafe(), "0");
-        const auto dst = TChangeRecordBuilder().WithBody(chunk.GetData()).Build();
+        const auto dst = TChangeRecordBuilder().WithStreamFormat(Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON)
+            .WithBody(chunk.GetData()).Build();
         TString error;
         UNIT_ASSERT_C(dst->IsValidJson(error), error);
         UNIT_ASSERT_VALUES_EQUAL(dst->GetStep(), Max<ui64>());
@@ -1080,12 +1104,13 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
 
     Y_UNIT_TEST(RejectInvalidInteroperableTimestamps) {
         for (const auto* body : {
-            R"({"format":"INTEROPERABLE_JSON","resolved":["1","18446744073709551616"]})",
-            R"({"format":"INTEROPERABLE_JSON","resolved":["1","-1"]})",
-            R"({"format":"INTEROPERABLE_JSON","key":[1],"update":{},"ts":["1",42]})",
+            R"({"resolved":["1","18446744073709551616"]})",
+            R"({"resolved":["1","-1"]})",
+            R"({"key":[1],"update":{},"ts":["1",42]})",
         }) {
             TString error;
-            UNIT_ASSERT(!TChangeRecordBuilder().WithBody(body).Build()->IsValidJson(error));
+            UNIT_ASSERT(!TChangeRecordBuilder().WithStreamFormat(Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON)
+                .WithBody(body).Build()->IsValidJson(error));
         }
     }
 
@@ -1112,7 +1137,7 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
             for (const auto* removed : { "id", "table", "schema", "snapshot", "partitions", "partition_count", "version" }) {
                 UNIT_ASSERT(!value.Has(removed));
             }
-            UNIT_ASSERT_VALUES_EQUAL(json.Has("format"), Interoperable);
+            UNIT_ASSERT(!json.Has("format"));
             UNIT_ASSERT_VALUES_EQUAL(value["algorithm_version"].GetUIntegerSafe(), 1);
             if (Interoperable) {
                 UNIT_ASSERT_VALUES_EQUAL(value["ts"][0].GetStringSafe(), "100");
@@ -1124,7 +1149,9 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
                 UNIT_ASSERT_VALUES_EQUAL(value["ts"][0].GetUIntegerSafe(), 100);
                 UNIT_ASSERT_VALUES_EQUAL(value["ts"][1].GetUIntegerSafe(), Max<ui64>());
             }
-            auto record = TChangeRecordBuilder().WithBody(NJson::WriteJson(json)).Build();
+            auto record = TChangeRecordBuilder()
+                .WithStreamFormat(Interoperable ? Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON : Ydb::Table::ChangefeedFormat::FORMAT_JSON)
+                .WithBody(NJson::WriteJson(json)).Build();
             UNIT_ASSERT_VALUES_EQUAL(record->GetKind(), result
                 ? TChangeRecord::EKind::CdcChecksumResult
                 : TChangeRecord::EKind::CdcChecksumCheckpoint);

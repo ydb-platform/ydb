@@ -6,6 +6,8 @@
 #include <ydb/core/io_formats/json/json_number_tokens.h>
 #include <ydb/core/scheme/scheme_tablecell.h>
 
+#include <ydb/public/api/protos/ydb_table.pb.h>
+
 #include <library/cpp/json/json_reader.h>
 
 #include <util/generic/maybe.h>
@@ -54,6 +56,7 @@ private:
     bool DecodeOperation(NKikimrTxDataShard::TEvApplyReplicationChanges_TChange& record,
         TMemoryPool& pool, TString& error) const;
 
+    Ydb::Table::ChangefeedFormat::Format StreamFormat = Ydb::Table::ChangefeedFormat::FORMAT_JSON;
     NJson::TJsonValue JsonBody;
     NFormats::TJsonNumberTokens JsonNumbers;
     bool JsonParsed = false;
@@ -72,6 +75,11 @@ public:
 
     TSelf& WithSourceId(const TString& sourceId) {
         GetRecord()->SourceId = sourceId;
+        return static_cast<TSelf&>(*this);
+    }
+
+    TSelf& WithStreamFormat(Ydb::Table::ChangefeedFormat::Format format) {
+        GetRecord()->StreamFormat = format;
         return static_cast<TSelf&>(*this);
     }
 

@@ -2665,9 +2665,9 @@ Y_UNIT_TEST_SUITE(Cdc) {
             R"(UPSERT INTO `/Root/Table` (id, doc) VALUES (18446744073709551615ul, NULL);)",
             R"(DELETE FROM `/Root/Table` WHERE id = 18446744073709551615ul;)",
         }, {
-            R"({"format":"INTEROPERABLE_JSON","key":["18446744073709551615"],"update":{"doc":"null"}})",
-            R"({"format":"INTEROPERABLE_JSON","key":["18446744073709551615"],"update":{"doc":null}})",
-            R"({"format":"INTEROPERABLE_JSON","key":["18446744073709551615"],"erase":{}})",
+            R"({"key":["18446744073709551615"],"update":{"doc":"null"}})",
+            R"({"key":["18446744073709551615"],"update":{"doc":null}})",
+            R"({"key":["18446744073709551615"],"erase":{}})",
         });
     }
 

@@ -186,6 +186,7 @@ public:
         auto status = MakeHolder<TEvService::TEvStatus>();
         auto& record = status->Record;
         record.SetSupportsSourceOffsets(true);
+        record.SetSupportsInteroperableJson(true);
 
         for (const auto& [id, _] : Workers) {
             id.Serialize(*record.AddWorkers());

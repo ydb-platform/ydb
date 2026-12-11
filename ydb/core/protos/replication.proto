@@ -4,6 +4,7 @@ import "ydb/core/protos/base.proto";
 import "ydb/core/protos/metrics_config.proto";
 import "ydb/public/api/protos/annotations/sensitive.proto";
 import "ydb/public/api/protos/ydb_issue_message.proto";
+import "ydb/public/api/protos/ydb_table.proto";
 import "ydb/public/api/protos/draft/ydb_replication.proto";
 
 import "google/protobuf/duration.proto";
@@ -406,6 +407,7 @@ message TEvHandshake {
 message TEvStatus {
     repeated TWorkerIdentity Workers = 1;
     optional bool SupportsSourceOffsets = 2 [default = false];
+    optional bool SupportsInteroperableJson = 3 [default = false];
 }
 
 message TEvSourceOffsetReport {
@@ -461,6 +463,7 @@ message TLocalTableWriterSettings {
     optional NKikimrProto.TPathID PathId = 1;
     optional bool IndexBuild = 2 [default = false];
     optional TIndexBuildProgress IndexBuildProgress = 3;
+    optional Ydb.Table.ChangefeedFormat.Format StreamFormat = 4 [default = FORMAT_JSON];
 }
 
 message TTransferWriterSettings {

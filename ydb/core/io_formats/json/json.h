@@ -9,8 +9,6 @@ namespace NJson {
 
 namespace NKikimr::NFormats {
 
-inline constexpr TStringBuf InteroperableJsonFormat = "INTEROPERABLE_JSON";
-
 bool ReadJsonWithFullPrecision(NJson::TStringBufStreamWrapper& input, NJson::TJsonCallbacks& parser);
 
 bool ReadJsonWithFullPrecision(TStringBuf body, NJson::TJsonCallbacks& parser);

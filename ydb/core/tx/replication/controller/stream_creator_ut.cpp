@@ -646,8 +646,9 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
         Basic(TDuration::Seconds(1), false, true, true, false);
     }
 
-    Y_UNIT_TEST(ExistingStreamKeepsActualSchemaChangeCapability) {
+    Y_UNIT_TEST_TWIN(ExistingStreamKeepsActualCapabilities, Interoperable) {
         TEnv env;
+        env.GetRuntime().GetAppData().FeatureFlags.SetEnableChangefeedInteroperableJsonFormat(true);
         env.CreateTable("/Root", *MakeTableDescription(TTestTableDescription{
             .Name = "Table",
             .KeyColumns = {"key"},
@@ -659,12 +660,15 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
                 env.GetSender(), env.GetYdbProxy(), 1, 1,
                 std::make_shared<TTargetTable::TTableConfig>("/Root/Table", "/Root/Replica"),
                 "Stream", "/Root/Table/Stream", "replicationConsumer", TDuration::Hours(1), std::nullopt,
-                false, true, schemaChanges));
+                false, true, schemaChanges, true, false, TDuration::Seconds(1), TDuration::Days(1),
+                false, false, false, schemaChanges ? !Interoperable : Interoperable));
             const auto request = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvRequestCreateStream>(env.GetSender());
             env.GetRuntime().Send(request->Sender, env.GetSender(), new TEvPrivate::TEvAllowCreateStream());
             const auto result = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateStreamResult>(env.GetSender());
             UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Status.GetIssues().ToString());
             UNIT_ASSERT(!result->Get()->SchemaChanges);
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->StreamFormat, Interoperable
+                ? Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON : Ydb::Table::ChangefeedFormat::FORMAT_JSON);
         }
     }
 
@@ -760,12 +764,14 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
         TActorId Parent;
         TActorId Proxy;
         TActorId Creator;
+        const bool Transfer;
         bool RetentionRequested = false;
         TTestActorRuntime::TEventObserverHolder Observer;
 
         explicit TStreamSetup(bool transfer = false, TDuration retention = TDuration::Seconds(1),
                 TDuration availability = TDuration::Days(1), bool describeOnly = false, bool important = false,
                 TString streamPath = {}, bool enableOmitBackupAttribute = false)
+            : Transfer(transfer)
         {
             Runtime.Initialize(TAppPrepare().Unwrap());
             Parent = Runtime.AllocateEdgeActor();
@@ -834,6 +840,15 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
         }
 
         void Finish(NYdb::EStatus status = NYdb::EStatus::SUCCESS) {
+            if (!Transfer && status == NYdb::EStatus::SUCCESS) {
+                const auto request = Runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTableRequest>(Proxy);
+                Ydb::Table::DescribeTableResult table;
+                auto* stream = table.add_changefeeds();
+                stream->set_name("Stream");
+                stream->set_format(Ydb::Table::ChangefeedFormat::FORMAT_JSON);
+                Runtime.Send(new IEventHandle(Creator, Proxy, new TEvYdbProxy::TEvDescribeTableResponse(
+                    NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(table), NYdb::NTable::TDescribeTableSettings()), 0, request->Cookie));
+            }
             const auto result = Runtime.GrabEdgeEvent<TEvPrivate::TEvCreateStreamResult>(Parent);
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status.GetStatus(), status);
         }

@@ -552,4 +552,6 @@ message TFeatureFlags {
     optional bool EnableFulltextRegex = 428 [default = false];
     // Allow creating INTEROPERABLE_JSON changefeeds. Existing streams keep their format.
     optional bool EnableChangefeedInteroperableJsonFormat = 429 [default = false];
+    // Request INTEROPERABLE_JSON for new replication changefeeds on the source cluster.
+    optional bool EnableAsyncReplicationInteroperableJson = 430 [default = false];
 }

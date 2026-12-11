@@ -1019,6 +1019,35 @@ void AssertIndexCancellationCleanedUp(TIndexBuildTestEnv& env) {
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(ReplicationCreation) {
+    Y_UNIT_TEST_TWIN(WorkerUsesPersistedChangefeedFormat, Interoperable) {
+        TTestEnv env(true, NTestHelpers::ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        auto& flags = runtime.GetAppData().FeatureFlags;
+        flags.SetEnableChangefeedInteroperableJsonFormat(true);
+        flags.SetEnableAsyncReplicationInteroperableJson(Interoperable);
+        const auto info = StartReplication(env);
+        const auto expected = Interoperable ? Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON
+            : Ydb::Table::ChangefeedFormat::FORMAT_JSON;
+
+        for (bool restart : {false, true}) {
+            if (restart) {
+                flags.SetEnableAsyncReplicationInteroperableJson(!Interoperable);
+                RestartController(env, info.ControllerId);
+            }
+            auto status = MakeHolder<TEvService::TEvStatus>();
+            status->Record.SetSupportsInteroperableJson(true);
+            env.SendAsync(info.ControllerId, status.Release());
+            const auto run = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender(), TDuration::Seconds(60));
+            UNIT_ASSERT(run);
+            const auto& command = run->Get()->Record.GetCommand();
+            UNIT_ASSERT_VALUES_EQUAL(command.GetLocalTableWriter().GetStreamFormat(), expected);
+            const auto path = command.GetRemoteTopicReader().GetTopicPath();
+            const auto stream = env.GetDescription(path).GetPathDescription().GetCdcStreamDescription();
+            UNIT_ASSERT_VALUES_EQUAL(stream.GetFormat(), Interoperable
+                ? NKikimrSchemeOp::ECdcStreamFormatInteroperableJson : NKikimrSchemeOp::ECdcStreamFormatJson);
+        }
+    }
+
     Y_UNIT_TEST(InitialScanDisabledCreatesWaitingImportDestination) {
         // SDK requests use real gRPC threads, so keep actor timers on real time too.
         TTestEnv env;

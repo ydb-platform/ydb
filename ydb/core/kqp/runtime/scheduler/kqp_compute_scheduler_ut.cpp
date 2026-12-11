@@ -943,6 +943,26 @@ Y_UNIT_TEST_SUITE(KqpComputeScheduler) {
         UNIT_ASSERT_EXCEPTION(scheduler.AddOrUpdateQuery("db2", "pool2", 1, {.CpuGuarantee = 1}), TCpuGuaranteeError);
     }
 
+    Y_UNIT_TEST(ResizeCannotPartiallyApplyReservations) {
+        auto counters = MakeIntrusive<TKqpCounters>(MakeIntrusive<NMonitoring::TDynamicCounters>());
+        TComputeScheduler scheduler(counters, TOptions{.DelayParams = kDefaultDelayParams});
+        scheduler.SetTotalCpuLimit(4);
+        // Same value as the default at creation, but this reservation is absolute.
+        scheduler.AddOrUpdateDatabase("db", {.CpuGuarantee = 4});
+        scheduler.AddOrUpdatePool("db", "a", {.CpuGuarantee = 2});
+        scheduler.AddOrUpdatePool("db", "b", {.CpuGuarantee = 2});
+        auto* a = scheduler.GetReadQuery("db", "a").first->GetParent();
+        auto* b = scheduler.GetReadQuery("db", "b").first->GetParent();
+        THashMap<NHdrf::TFullPoolId, NHdrf::TStaticAttributes> updates;
+        updates[NHdrf::TFullPoolId{"db", "a"}].CpuGuarantee = 3;
+        updates[NHdrf::TFullPoolId{"db", "b"}].CpuGuarantee = 3;
+        UNIT_ASSERT_EXCEPTION(scheduler.SetTotalCpuLimit(8, updates), TCpuGuaranteeError);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler.GetTotalCpuLimit(), 4);
+        UNIT_ASSERT_VALUES_EQUAL(a->GetCpuGuarantee(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(b->GetCpuGuarantee(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(a->GetParent()->GetCpuGuarantee(), 4);
+    }
+
     Y_UNIT_TEST(ImplicitDatabase) {
         /*
             Scenario:
@@ -2661,13 +2681,18 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         auto scheduler = MakeScheduler(1'000);
 
         auto pool = scheduler->GetOrCreateMemoryPool("db1", "pool1");
-        UNIT_ASSERT(!scheduler->GetReadQuery("db1", "pool1"));
+        UNIT_ASSERT(!scheduler->GetReadQuery("db1", "pool1").first);
         UNIT_ASSERT_VALUES_EQUAL(pool->ChildrenSize(), 0);
 
         scheduler->AddOrUpdatePool("db1", "pool1", {.MemoryLimit = 100});
-        UNIT_ASSERT(scheduler->GetReadQuery("db1", "pool1"));
+        const auto [query, initialReadLimit] = scheduler->GetReadQuery("db1", "pool1");
+        UNIT_ASSERT(query);
         UNIT_ASSERT_EQUAL(pool, scheduler->GetOrCreateMemoryPool("db1", "pool1"));
         UNIT_ASSERT_VALUES_EQUAL(pool->GetMemoryLimit(), 100);
+
+        scheduler->AddOrUpdatePool("db1", "pool1", {.ReadLimit = TDuration::Zero()});
+        UNIT_ASSERT(!initialReadLimit);
+        UNIT_ASSERT(scheduler->GetReadQuery("db1", "pool1").second == TDuration::Zero());
     }
 
 }

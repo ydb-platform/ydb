@@ -1986,7 +1986,7 @@ public:
                    <div class='modal-dialog' style='width:60%'>
                        <div class='modal-content'>
                            <div class='modal-header'>
-                               <button type='button' class='close' data-dismiss='modal' onclick='cancel();'>&times;</button>
+                               <button type='button' class='close' data-dismiss='modal'>&times;</button>
                                <h4 class='modal-title'>Reassign Tablets Groups</h4>
                            </div>
                            <div class='modal-body'>
@@ -2104,7 +2104,7 @@ public:
                                <span id='status_text' style='float:left'></span>
                                <button id='button_query' type='submit' class='btn btn-default' onclick='queryTablets();'>Query</button>
                                <button id='button_reassign' type='submit' disabled class='btn btn-default disabled' onclick='reassignGroups();'>Reassign</button>
-                               <button type='button' class='btn btn-default' data-dismiss='modal' onclick='cancel();'>Cancel</button>
+                               <button type='button' class='btn btn-default' data-dismiss='modal'>Cancel</button>
                            </div>
                        </div>
                    </div>
@@ -2461,6 +2461,8 @@ function cancel() {
     $('#time_left_group').parent().css({visibility: 'hidden'});
     $('#progress_bar_group').parent().css({visibility: 'hidden'});
 }
+
+$('#reassign-groups').on('hide.bs.modal', cancel);
 
 function reassignGroups() {
     if (reassign_operation) {

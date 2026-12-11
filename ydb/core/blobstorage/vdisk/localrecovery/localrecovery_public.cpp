@@ -366,7 +366,7 @@ namespace NKikimr {
         }
 
         bool InitLogoBlobsMetabase(const TStartingPoints &startingPoints, const TActorContext &ctx) {
-            using TLoader = TLevelIndexLoader<TKeyLogoBlob, TMemRecLogoBlob, EHullDbType::LogoBlobs>;
+            using TLoader = TLevelIndexLoader<TKeyLogoBlob, TMemRecLogoBlob>;
             const int signature = TLogSignature::SignatureHullLogoBlobsDB;
             return InitMetabase<TLogoBlobsDs, TLoader, signature>(
                             startingPoints,
@@ -380,7 +380,7 @@ namespace NKikimr {
         }
 
         bool InitBlocksMetabase(const TStartingPoints &startingPoints, const TActorContext &ctx) {
-            using TLoader = TLevelIndexLoader<TKeyBlock, TMemRecBlock, EHullDbType::Blocks>;
+            using TLoader = TLevelIndexLoader<TKeyBlock, TMemRecBlock>;
             const int signature = TLogSignature::SignatureHullBlocksDB;
             return InitMetabase<TBlocksDs, TLoader, signature>(
                             startingPoints,
@@ -394,7 +394,7 @@ namespace NKikimr {
         }
 
         bool InitBarriersMetabase(const TStartingPoints &startingPoints, const TActorContext &ctx) {
-            using TLoader = TLevelIndexLoader<TKeyBarrier, TMemRecBarrier, EHullDbType::Barriers>;
+            using TLoader = TLevelIndexLoader<TKeyBarrier, TMemRecBarrier>;
             const int signature = TLogSignature::SignatureHullBarriersDB;
             return InitMetabase<TBarriersDs, TLoader, signature>(
                             startingPoints,

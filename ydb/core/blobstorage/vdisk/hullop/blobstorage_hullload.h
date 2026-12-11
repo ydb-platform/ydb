@@ -513,9 +513,9 @@ namespace NKikimr {
     ////////////////////////////////////////////////////////////////////////////
     // TLevelIndexLoader
     ////////////////////////////////////////////////////////////////////////////
-    template <class TKey, class TMemRec, EHullDbType type>
-    class TLevelIndexLoader : public TActorBootstrapped<TLevelIndexLoader<TKey, TMemRec, type>> {
-        typedef ::NKikimr::TLevelIndexLoader<TKey, TMemRec, type> TThis;
+    template <class TKey, class TMemRec>
+    class TLevelIndexLoader : public TActorBootstrapped<TLevelIndexLoader<TKey, TMemRec>> {
+        typedef ::NKikimr::TLevelIndexLoader<TKey, TMemRec> TThis;
         typedef ::NKikimr::TLevelIndex<TKey, TMemRec> TLevelIndex;
         typedef ::NKikimr::TLevelSegmentLoader<TKey, TMemRec> TLevelSegmentLoader;
         typedef ::NKikimr::TLevelSegment<TKey, TMemRec> TLevelSegment;
@@ -543,7 +543,7 @@ namespace NKikimr {
             } else {
                 // Done
                 LevelIndex->LoadCompleted();
-                ctx.Send(Recipient, new THullIndexLoaded(type));
+                ctx.Send(Recipient, new THullIndexLoaded(TKeyToEHullDbType<TKey>()));
                 TThis::Die(ctx);
             }
         }

@@ -13,7 +13,6 @@ ENV(IAM_TOKEN="")
 
 PEERDIR(
     contrib/python/requests
-    ydb/public/api/grpc/draft
     ydb/tests/library
     ydb/tests/library/clients
 )

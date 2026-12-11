@@ -15,9 +15,6 @@ service DistributedStorageService {
     // configuration. The snapshot is split into bounded response parts.
     rpc StreamStorageState(Ydb.DistributedStorage.StorageStateRequest) returns (stream Ydb.DistributedStorage.StorageStateResponse);
 
-    // Changes the operational status of a mirror-3-dc data center.
-    rpc ChangeDataCenterState(Ydb.DistributedStorage.ChangeDataCenterStateRequest) returns (Ydb.DistributedStorage.ChangeDataCenterStateResponse);
-
     // Starts relocation of a dynamic or static VDisk.
     rpc ReassignVDisk(Ydb.DistributedStorage.ReassignVDiskRequest) returns (Ydb.DistributedStorage.ReassignVDiskResponse);
 }

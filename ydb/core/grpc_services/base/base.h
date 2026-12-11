@@ -325,7 +325,6 @@ enum class EType {
     COMMON,
     BOOTSTRAP_CLUSTER,
     TRIGGER_REDISCOVERY,
-    CHANGE_DATA_CENTER_STATE,
 };
 
 } // NRuntimeEvents

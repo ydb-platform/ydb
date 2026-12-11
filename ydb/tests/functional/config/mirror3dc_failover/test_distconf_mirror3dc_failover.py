@@ -6,15 +6,13 @@ import time
 from contextlib import closing
 
 import grpc
+import pytest
 import requests
 from google.protobuf.json_format import ParseDict
 
 from ydb.core.protos import blobstorage_base3_pb2 as bs
 from ydb.core.protos import blobstorage_distributed_config_pb2 as distconf
 from ydb.core.protos import msgbus_pb2
-from ydb.public.api.grpc.draft import ydb_distributed_storage_v1_pb2_grpc as storage_grpc
-from ydb.public.api.protos.draft import ydb_distributed_storage_pb2 as storage
-from ydb.public.api.protos.ydb_status_codes_pb2 import StatusIds
 from ydb.tests.library.clients.kikimr_client import KiKiMRMessageBusClient
 from ydb.tests.library.common.types import Erasure, TabletTypes
 from ydb.tests.library.harness.kikimr_config import KikimrConfigGenerator
@@ -43,13 +41,20 @@ def excluded(policy):
     return {entry.Name for entry in policy.DataCenter if entry.State == bs.TDataCenterState.EXCLUDED}
 
 
-def read_distconf(node):
+def invoke_distconf(node, command, timeout, token=None):
     response = requests.post(
         f'http://{node.host}:{node.mon_port}/actors/nodewarden?page=distconf',
-        json={'QueryConfig': {'RequireFresh': True}}, timeout=5,
+        headers={'Authorization': token} if token else None,
+        json=command, timeout=timeout,
     )
     response.raise_for_status()
     reply = ParseDict(response.json(), distconf.TEvNodeConfigInvokeOnRootResult())
+    assert reply.Status == distconf.TEvNodeConfigInvokeOnRootResult.OK, reply.ErrorReason
+    return reply
+
+
+def read_distconf(node):
+    reply = invoke_distconf(node, {'QueryConfig': {'RequireFresh': True}}, timeout=5)
     assert reply.HasField('QueryConfig') and reply.QueryConfig.Fresh, reply.ErrorReason
     return reply.QueryConfig.Config
 
@@ -98,12 +103,12 @@ def wait_for_survivor_quorum(nodes):
     assert all(disks and all(status == 'Normal' for status in disks.values()) for _, disks in snapshots.values()), snapshots
 
 
-def set_status(node, dc, status):
-    request = storage.ChangeDataCenterStateRequest(datacenter_name=dc, operational_status=status)
-    with grpc.insecure_channel(node.endpoint) as channel:
-        stub = storage_grpc.DistributedStorageServiceStub(channel)
-        operation = stub.ChangeDataCenterState(request, timeout=180, metadata=(('x-ydb-auth-ticket', 'root@builtin'),)).operation
-    assert operation.ready and operation.status == StatusIds.SUCCESS, operation
+def change_dc_state(node, dc, *, failed):
+    reply = invoke_distconf(node, {'ChangeDataCenterState': {'Name': dc, 'Failed': failed}}, timeout=180)
+    assert reply.HasField('AppliedDataCenterStates'), reply
+    states = {entry.Name: entry.State for entry in reply.AppliedDataCenterStates.DataCenter}
+    expected = bs.TDataCenterState.EXCLUDED if failed else bs.TDataCenterState.INCLUDED
+    assert states.get(dc, bs.TDataCenterState.INCLUDED) == expected, reply.AppliedDataCenterStates
 
 
 def bsc_data_center(data_centers):
@@ -126,7 +131,7 @@ def run_failover(cold_restart):
         erasure=Erasure.MIRROR_3_DC, nodes=9, simple_config=True, use_self_management=True,
         use_config_store=True, separate_node_configs=True, use_in_memory_pdisks=not cold_restart,
         dynamic_storage_pools=[dict(name='mirror3dc', kind='hdd', pdisk_user_kind=0, num_groups=1)],
-        extra_grpc_services=['config', 'distributed_storage'],
+        extra_grpc_services=['config'],
         additional_log_configs={'BS_NODE': LogLevels.INFO, 'BS_CONTROLLER': LogLevels.INFO},
     )
     # Nine file-backed PDisks may share one rotational device. Keep background coordinator
@@ -155,7 +160,6 @@ def run_failover(cold_restart):
         first_nodes = by_dc.pop(first_lost)
         entry = next(iter(by_dc.values()))[0]
 
-        status = storage.ChangeDataCenterStateRequest
         normal = {bs.TGroupState.NORMAL}
         two_dc = {bs.TGroupState.DC_FAILURE_INV1, bs.TGroupState.DC_FAILURE_INV2}
         solo = {bs.TGroupState.DC_SOLO_INV1, bs.TGroupState.DC_SOLO_INV2}
@@ -166,7 +170,7 @@ def run_failover(cold_restart):
             node.force_stop()
         # If the first DC hosted the root, let the two remaining DCs elect its successor.
         eventually(lambda: read_distconf(entry))
-        set_status(entry, first_lost, status.FAILED)
+        change_dc_state(entry, first_lost, failed=True)
         eventually(lambda: check_state(entry, {first_lost}, two_dc), timeout=200)
 
         # Lose the data center currently hosting BSC. The second command must be
@@ -187,16 +191,16 @@ def run_failover(cold_restart):
             assert not reply.Success, 'BSC still answers with the second data center down'
 
         eventually(check_bsc_unavailable)
-        # Re-enter through a process without a cached root database description.
+        # Send the second command through a freshly restarted survivor.
         if cold_restart:
             entry.force_stop()
             entry.start()
 
         eventually(lambda: wait_for_survivor_quorum(surviving_nodes))
-        set_status(entry, second_lost, status.FAILED)
+        change_dc_state(entry, second_lost, failed=True)
         failed = {first_lost, second_lost}
         generations = eventually(lambda: check_state(entry, failed, solo))
-        set_status(entry, second_lost, status.FAILED)
+        change_dc_state(entry, second_lost, failed=True)
         assert check_state(entry, failed, solo) == generations
         read = 'SELECT v FROM failover_marker ORDER BY k'
 
@@ -223,10 +227,10 @@ def run_failover(cold_restart):
             node.start()
         eventually(lambda: wait_for_survivor_quorum(surviving_nodes + second_nodes))
         check_state(entry, failed, solo)
-        set_status(entry, second_lost, status.WORKING)
+        change_dc_state(entry, second_lost, failed=False)
         rejoined = eventually(lambda: check_state(entry, {first_lost}, two_dc), timeout=200)
         eventually(lambda: check_rows('before', 'after', node=second_nodes[0]))
-        set_status(entry, second_lost, status.WORKING)
+        change_dc_state(entry, second_lost, failed=False)
         assert check_state(entry, {first_lost}, two_dc) == rejoined
     finally:
         cluster.stop()
@@ -238,3 +242,23 @@ def test_mirror3dc_failover_with_one_surviving_data_center():
 
 def test_mirror3dc_failover_with_cold_restart_and_rejoin():
     run_failover(cold_restart=True)
+
+
+def test_mirror3dc_failover_requires_admin_on_monitoring_endpoint():
+    cfg = KikimrConfigGenerator(
+        nodes=1, erasure=Erasure.NONE, simple_config=True, use_self_management=True,
+        use_config_store=True, extra_grpc_services=['config'], default_user_sid='root@builtin',
+    )
+    monitor = 'monitoring@builtin'
+    cfg.yaml_config['security_config'].update(administration_allowed_sids=['root@builtin'], monitoring_allowed_sids=[monitor])
+    cluster = KiKiMR(configurator=cfg)
+    cluster.start()
+    try:
+        node = cluster.nodes[1]
+        reply = invoke_distconf(node, {'QueryConfig': {'RequireFresh': True}}, timeout=5, token=monitor)
+        assert reply.QueryConfig.Fresh
+        with pytest.raises(requests.HTTPError) as denied:
+            invoke_distconf(node, {'ChangeDataCenterState': {}}, timeout=5, token=monitor)
+        assert denied.value.response.status_code == 403
+    finally:
+        cluster.stop()

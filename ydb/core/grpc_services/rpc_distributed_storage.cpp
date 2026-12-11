@@ -5,7 +5,6 @@
 #include <ydb/core/base/blobstorage_tablet_types.h>
 #include <ydb/core/base/tabletid.h>
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
-#include <ydb/core/blobstorage/base/data_center_states.h>
 #include <ydb/core/blobstorage/nodewarden/node_warden_events.h>
 #include <ydb/core/protos/blobstorage_config.pb.h>
 #include <ydb/core/protos/blobstorage_disk_color.pb.h>
@@ -22,9 +21,6 @@ using namespace NActors;
 
 using TEvStreamStorageStateRequest = TGrpcRequestNoOperationCall<Ydb::DistributedStorage::StorageStateRequest,
                                                                  Ydb::DistributedStorage::StorageStateResponse>;
-using TEvChangeDataCenterState = TGrpcRequestOperationCall<Ydb::DistributedStorage::ChangeDataCenterStateRequest,
-                                                           Ydb::DistributedStorage::ChangeDataCenterStateResponse,
-                                                           NRuntimeEvents::EType::CHANGE_DATA_CENTER_STATE>;
 using TEvReassignVDiskRequest = TGrpcRequestOperationCall<Ydb::DistributedStorage::ReassignVDiskRequest,
                                                           Ydb::DistributedStorage::ReassignVDiskResponse>;
 
@@ -1228,87 +1224,6 @@ private:
 
     TActorId BSCPipeClient;
 };
-
-class TChangeDataCenterStateActor : public TRpcOperationRequestActor<TChangeDataCenterStateActor, TEvChangeDataCenterState> {
-    using TBase = TRpcOperationRequestActor<TChangeDataCenterStateActor, TEvChangeDataCenterState>;
-    using TRequest = Ydb::DistributedStorage::ChangeDataCenterStateRequest;
-    using TIssue = NKikimrIssues::TIssuesIds;
-
-public:
-    using TBase::TBase;
-
-    void Bootstrap(const TActorContext& ctx) {
-        TBase::Bootstrap(ctx);
-        if (!IsAdministrator(AppData(), Request_->GetInternalToken().Get())) {
-            return Reply(Ydb::StatusIds::UNAUTHORIZED, "Changing data center status requires administrator privileges", TIssue::ACCESS_DENIED);
-        }
-        const auto& request = *GetProtoRequest();
-        if (request.datacenter_name().empty() || (request.operational_status() != TRequest::FAILED && request.operational_status() != TRequest::WORKING)) {
-            return Reply(Ydb::StatusIds::BAD_REQUEST, "Specify a data center name and FAILED or WORKING status", TIssue::DEFAULT_ERROR);
-        }
-
-        Become(&TChangeDataCenterStateActor::StateFunc);
-        Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), new TEvNodeWardenQueryStorageConfig(false), IEventHandle::FlagTrackDelivery);
-    }
-
-private:
-    STFUNC(StateFunc) {
-        switch (ev->GetTypeRewrite()) {
-            hFunc(TEvNodeWardenStorageConfig, Handle);
-            hFunc(NStorage::TEvNodeConfigInvokeOnRootResult, Handle);
-            case TEvents::TSystem::Undelivered:
-                return Reply(Ydb::StatusIds::UNAVAILABLE, "Could not reach the storage configuration manager", TIssue::SHARD_NOT_AVAILABLE);
-            default:
-                return TBase::StateFuncBase(ev);
-        }
-    }
-
-    void Handle(TEvNodeWardenStorageConfig::TPtr& ev) {
-        if (!ev->Get()->SelfManagementEnabled) {
-            return Reply(Ydb::StatusIds::UNSUPPORTED, "Changing data center status requires Distconf V2 self-management", TIssue::DEFAULT_ERROR);
-        }
-        const auto& request = *GetProtoRequest();
-        auto invoke = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
-        auto* change = invoke->Record.MutableChangeDataCenterState();
-        change->SetName(request.datacenter_name());
-        change->SetFailed(request.operational_status() == TRequest::FAILED);
-        Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), invoke.release(), IEventHandle::FlagTrackDelivery);
-    }
-
-    void Handle(NStorage::TEvNodeConfigInvokeOnRootResult::TPtr& ev) {
-        using TResult = NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult;
-        const auto& record = ev->Get()->Record;
-        switch (record.GetStatus()) {
-            case TResult::OK:
-                break;
-            case TResult::NO_QUORUM:
-                return Reply(Ydb::StatusIds::UNAVAILABLE, record.GetErrorReason(), TIssue::SHARD_NOT_AVAILABLE);
-            case TResult::RACE:
-            case TResult::GENERATION_MISMATCH:
-                return Reply(Ydb::StatusIds::ABORTED, record.GetErrorReason(), TIssue::DEFAULT_ERROR);
-            case TResult::ERROR:
-                return Reply(Ydb::StatusIds::PRECONDITION_FAILED, record.GetErrorReason(), TIssue::DEFAULT_ERROR);
-            default:
-                return Reply(Ydb::StatusIds::INTERNAL_ERROR, record.GetErrorReason(), TIssue::DEFAULT_ERROR);
-        }
-        using TState = NKikimrBlobStorage::TDataCenterState;
-        const auto states = ParseDataCenterStates(record.GetAppliedDataCenterStates());
-        if (!record.HasAppliedDataCenterStates() || !states) {
-            return Reply(Ydb::StatusIds::INTERNAL_ERROR, "Missing or invalid acknowledged data center policy", TIssue::DEFAULT_ERROR);
-        }
-        const auto& request = *GetProtoRequest();
-        const auto it = states->find(request.datacenter_name());
-        const auto applied = it == states->end() ? TState::INCLUDED : it->second;
-        if (applied != (request.operational_status() == TRequest::FAILED ? TState::EXCLUDED : TState::INCLUDED)) {
-            return Reply(Ydb::StatusIds::INTERNAL_ERROR, "Acknowledged data center policy differs from the requested state", TIssue::DEFAULT_ERROR);
-        }
-        ReplyWithResult(Ydb::StatusIds::SUCCESS, Ydb::DistributedStorage::ChangeDataCenterStateResult{}, ActorContext());
-    }
-};
-
-void DoChangeDataCenterState(std::unique_ptr<IRequestOpCtx> p, const IFacilityProvider&) {
-    TActivationContext::AsActorContext().Register(new TChangeDataCenterStateActor(p.release()));
-}
 
 void DoStreamStorageState(std::unique_ptr<IRequestNoOpCtx> p, const IFacilityProvider& f) {
     auto* request = dynamic_cast<TEvStreamStorageStateRequest*>(p.release());

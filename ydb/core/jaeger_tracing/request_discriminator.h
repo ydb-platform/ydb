@@ -146,8 +146,6 @@ enum class ERequestType: size_t {
 
     TOPIC_RESETOFFSET,
 
-    DISTRIBUTED_STORAGE_CHANGEDATACENTERSTATE,
-
     REQUEST_TYPES_CNT, // Add new types above this line
 };
 

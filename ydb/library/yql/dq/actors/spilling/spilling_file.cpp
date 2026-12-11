@@ -31,6 +31,14 @@
 #include <unistd.h>
 #endif
 
+#ifdef _linux_
+#include <sys/syscall.h>
+#endif
+
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE (1 << 0)
+#endif
+
 namespace NYql::NDq {
 
 using namespace NActors;
@@ -39,57 +47,76 @@ namespace {
 
 // Read, write, and execute by owner only
 constexpr int DIR_MODE = S_IRWXU;
+#if defined(_linux_)
+int RenameAtNoReplace(int fromDirFd, const char* from, int toDirFd, const char* to) {
+    int result = syscall(SYS_renameat2, fromDirFd, from, toDirFd, to, RENAME_NOREPLACE);
+    if (result != 0 && (errno == EINVAL || errno == ENOSYS)) {
+        result = renameat(fromDirFd, from, toDirFd, to);
+    }
+    return result;
+}
+#elif defined(_unix_)
+int RenameAtNoReplace(int fromDirFd, const char* from, int toDirFd, const char* to) {
+    return renameat(fromDirFd, from, toDirFd, to);
+}
+#endif
+
 #ifdef _unix_
 constexpr int SHARED_ROOT_MODE = MODE0777 | S_ISVTX;
 
-bool OthersCanReplaceEntries(int dirFd) {
-    struct stat st;
-    if (fstat(dirFd, &st) != 0) {
-        ythrow TIoSystemError() << "could not stat directory";
-    }
-    const bool trustedOwner = st.st_uid == 0 || st.st_uid == geteuid();
-    const bool writableByOthers = st.st_mode & (S_IWGRP | S_IWOTH);
-    const bool sticky = st.st_mode & S_ISVTX;
-    return !trustedOwner || (writableByOthers && !sticky);
-}
-
-void ChmodNoFollow(int dirFd, const TString& name, int mode) {
-    const int fd = openat(dirFd, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+int OpenDir(int dirFd, const TString& name, int flags) {
+    const int fd = openat(dirFd, name.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | flags);
     if (fd < 0) {
         ythrow TIoSystemError() << "could not open directory " << name;
     }
-    Y_DEFER {
-        close(fd);
-    };
-    if (fchmod(fd, mode) != 0) {
-        ythrow TIoSystemError() << "could not change mode of directory " << name;
-    }
+    return fd;
 }
 
 void MakeDirWithMode(const TFsPath& dir, int mode) {
     const TFsPath parent = dir.Parent();
-    const int parentFd = open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (parentFd < 0) {
-        ythrow TIoSystemError() << "could not open directory " << parent;
-    }
+    const int parentFd = OpenDir(AT_FDCWD, parent.GetPath(), 0);
     Y_DEFER {
         close(parentFd);
     };
 
-    const TString name = dir.GetName();
-    const TString tmpName = TStringBuilder() << "." << name << "." << CreateGuidAsString();
-    if (mkdirat(parentFd, tmpName.c_str(), mode) != 0) {
-        ythrow TIoSystemError() << "could not create directory " << parent / tmpName;
+    const TString stagingName = ".spilling-" + CreateGuidAsString();
+    if (mkdirat(parentFd, stagingName.c_str(), S_IRWXU) != 0) {
+        ythrow TIoSystemError() << "could not create directory " << parent / stagingName;
     }
     Y_DEFER {
-        unlinkat(parentFd, tmpName.c_str(), AT_REMOVEDIR);
+        unlinkat(parentFd, stagingName.c_str(), AT_REMOVEDIR);
     };
 
-    if (!OthersCanReplaceEntries(parentFd)) {
-        ChmodNoFollow(parentFd, tmpName, mode);
+    const int stagingFd = OpenDir(parentFd, stagingName, O_NOFOLLOW);
+    Y_DEFER {
+        close(stagingFd);
+    };
+    struct stat stagingStat;
+    if (fstat(stagingFd, &stagingStat) != 0) {
+        ythrow TIoSystemError() << "could not stat directory " << parent / stagingName;
     }
-    if (renameat(parentFd, tmpName.c_str(), parentFd, name.c_str()) != 0 && errno != EEXIST && errno != ENOTEMPTY) {
-        ythrow TIoSystemError() << "could not rename " << parent / tmpName << " to " << dir;
+    if (stagingStat.st_uid != geteuid() || (stagingStat.st_mode & (S_IRWXG | S_IRWXO)) != 0) {
+        ythrow TIoException() << parent / stagingName << " was replaced during creation of " << dir;
+    }
+
+    const TString name = dir.GetName();
+    if (mkdirat(stagingFd, name.c_str(), mode) != 0) {
+        ythrow TIoSystemError() << "could not create directory " << dir;
+    }
+    Y_DEFER {
+        unlinkat(stagingFd, name.c_str(), AT_REMOVEDIR);
+    };
+
+    const int dirFd = OpenDir(stagingFd, name, O_NOFOLLOW);
+    Y_DEFER {
+        close(dirFd);
+    };
+    if (fchmod(dirFd, mode) != 0) {
+        ythrow TIoSystemError() << "could not change mode of directory " << dir;
+    }
+
+    if (RenameAtNoReplace(stagingFd, name.c_str(), parentFd, name.c_str()) != 0 && errno != EEXIST && errno != ENOTEMPTY) {
+        ythrow TIoSystemError() << "could not move directory to " << dir;
     }
 }
 

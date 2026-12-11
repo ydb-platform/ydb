@@ -3,6 +3,7 @@
 * Include external data sources when expanding objects for `export s3`, `export nfs`, and `import s3`.
 * Fixed crashes and hangs in `ydb import file parquet` for `LargeString` and `LargeBinary` columns, batches with zero data size, and rows exceeding `--batch-bytes`.
 * `ydb tools restore` now returns `BAD_REQUEST` for any destination path containing a standalone `..` component, such as `--path /Root/old/../copy`. Use `--path /Root/copy` for that destination.
+* `ydb scheme rmdir --recursive` now correctly removes objects whose paths contain backticks or backslashes.
 
 ## 2.36.0 ##
 

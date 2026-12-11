@@ -642,7 +642,11 @@ runs:
 
           if [ $RC -ne 0 ]; then
             echo "ya make returned $RC, build failed"
-            echo "status=failed" >> $GITHUB_OUTPUT
+            if jq -e 'any(.results[]; .status == "FAILED" and .error_type == "REGULAR" and .type == "build")' "$CURRENT_REPORT" >/dev/null 2>&1; then
+              echo "status=failed" >> $GITHUB_OUTPUT
+            else
+              echo "status=error" >> $GITHUB_OUTPUT
+            fi
             BUILD_FAILED=1
             # sed is to remove richness (tags like '[[rst]]')
             (( \
@@ -826,18 +830,25 @@ runs:
       shell: bash
       env:
         GITHUB_TOKEN: ${{ github.token }}
+        BUILD_STATUS: ${{ steps.build.outputs.status }}
       run: |
-        set -x
-
-        if [ "${{ steps.build.outputs.status }}" == "failed" ]; then
-          curl --retry 5 --retry-all-errors --retry-delay 10 --fail --show-error -L -X POST -H "Accept: application/vnd.github+json" -H "Authorization: Bearer ${{github.token}}" -H "X-GitHub-Api-Version: 2022-11-28" \
-            https://api.github.com/repos/${{github.repository}}/statuses/${STATUS_SHA} \
-            -d '{"state":"failure","description":"The check has been failed","context":"build_${{inputs.build_preset}}"}'
-        else
-          curl --retry 5 --retry-all-errors --retry-delay 10 --fail --show-error -L -X POST -H "Accept: application/vnd.github+json" -H "Authorization: Bearer ${{github.token}}" -H "X-GitHub-Api-Version: 2022-11-28" \
-            https://api.github.com/repos/${{github.repository}}/statuses/${STATUS_SHA} \
-            -d '{"state":"success","description":"The check has been completed successfully","context":"build_${{inputs.build_preset}}"}'
-        fi
+        case "$BUILD_STATUS" in
+          failed)
+            state=failure
+            description="The check has been failed"
+            ;;
+          error)
+            state=error
+            description="The build did not produce a confirmed result"
+            ;;
+          *)
+            state=success
+            description="The check has been completed successfully"
+            ;;
+        esac
+        curl --retry 5 --retry-all-errors --retry-delay 10 --fail --show-error -L -X POST -H "Accept: application/vnd.github+json" -H "Authorization: Bearer $GITHUB_TOKEN" -H "X-GitHub-API-Version: 2022-11-28" \
+          https://api.github.com/repos/${{github.repository}}/statuses/${STATUS_SHA} \
+          -d '{"state":"'"$state"'","description":"'"$description"'","context":"build_${{inputs.build_preset}}"}'
 
     - name: analyze tests results
       shell: bash

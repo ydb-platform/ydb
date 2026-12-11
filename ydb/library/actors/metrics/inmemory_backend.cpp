@@ -1,6 +1,7 @@
 #include "inmemory_backend.h"
 #include "shared_pool.h"
 #include "shared_catalog.h"
+#include "lines/dynamic_group_line.h"
 #include "lines/on_change_line_frontend.h"
 #include "lines/raw_line_frontend.h"
 
@@ -11,6 +12,7 @@
 #include <util/generic/hash.h>
 #include <util/generic/ptr.h>
 #include <util/generic/ymath.h>
+#include <util/string/builder.h>
 #include <util/system/hp_timer.h>
 #include <util/system/yassert.h>
 #include <util/thread/lfqueue.h>
@@ -96,17 +98,25 @@ namespace NActors {
         };
 
         constexpr TStringBuf RegistryMetricsPrefix = "inmemory_metrics.";
-        constexpr TStringBuf RegistryMemoryUsedBytesMetric = "inmemory_metrics.memory_used_bytes";
-        constexpr TStringBuf RegistryCommittedBytesMetric = "inmemory_metrics.committed_bytes";
-        constexpr TStringBuf RegistryFreeChunksMetric = "inmemory_metrics.free_chunks";
-        constexpr TStringBuf RegistryUsedChunksMetric = "inmemory_metrics.used_chunks";
-        constexpr TStringBuf RegistrySealedChunksMetric = "inmemory_metrics.sealed_chunks";
-        constexpr TStringBuf RegistryWritableChunksMetric = "inmemory_metrics.writable_chunks";
-        constexpr TStringBuf RegistryRetiringChunksMetric = "inmemory_metrics.retiring_chunks";
-        constexpr TStringBuf RegistryLinesMetric = "inmemory_metrics.lines";
-        constexpr TStringBuf RegistryClosedLinesMetric = "inmemory_metrics.closed_lines";
-        constexpr TStringBuf RegistryReuseWatermarkMetric = "inmemory_metrics.reuse_watermark";
-        constexpr TStringBuf RegistryAppendFailuresTotalMetric = "inmemory_metrics.append_failures_total";
+        struct TStatField {
+            TStringBuf Name;
+            ui64 TInMemoryMetricsStats::*Member;
+        };
+
+        constexpr TStatField StatFields[] = {
+            {"memory_used_bytes", &TInMemoryMetricsStats::MemoryUsedBytes},
+            {"committed_bytes", &TInMemoryMetricsStats::CommittedBytes},
+            {"free_chunks", &TInMemoryMetricsStats::FreeChunks},
+            {"used_chunks", &TInMemoryMetricsStats::UsedChunks},
+            {"sealed_chunks", &TInMemoryMetricsStats::SealedChunks},
+            {"writable_chunks", &TInMemoryMetricsStats::WritableChunks},
+            {"retiring_chunks", &TInMemoryMetricsStats::RetiringChunks},
+            {"lines", &TInMemoryMetricsStats::Lines},
+            {"closed_lines", &TInMemoryMetricsStats::ClosedLines},
+            {"reuse_watermark", &TInMemoryMetricsStats::ReuseWatermark},
+            {"append_failures_total", &TInMemoryMetricsStats::AppendFailuresTotal},
+        };
+        constexpr TStringBuf PoolStatsLine = "inmemory_metrics.pool.stats";
 
         constexpr i32 RetiringBias = std::numeric_limits<i32>::min();
 
@@ -160,6 +170,38 @@ namespace NActors {
             }
         }
 
+        TInMemoryMetricsStats GetStats() const {
+            TInMemoryMetricsStats stats;
+            stats.FreeChunks = FreeCount();
+            stats.UsedChunks = Storage.size() - stats.FreeChunks;
+            stats.MemoryUsedBytes = stats.UsedChunks * ChunkSize;
+            stats.RetiringChunks = RetiringCount;
+            stats.SealedChunks = VictimHeap.Size();
+            stats.CommittedBytes = AccountedCommittedBytes;
+            for (const auto* chunk : UnaccountedChunks) {
+                const auto state = chunk->State.load(std::memory_order_acquire);
+                stats.CommittedBytes += chunk->CommittedBytes.load(std::memory_order_acquire);
+                stats.WritableChunks += state == EChunkState::Writable;
+                stats.SealedChunks += state == EChunkState::PendingSeal;
+            }
+            stats.Lines = UserLines;
+            stats.ClosedLines = ClosedUserLines;
+            for (const auto* line : OpenLines) {
+                if (!IsRegistryMetricName(line->Key.Name)
+                    && line->WriteState->Status.load(std::memory_order_acquire) == ELineWriterStatus::Closed) {
+                    ++stats.ClosedLines;
+                }
+            }
+            stats.ReuseWatermark = ReuseWatermark;
+            stats.AppendFailuresTotal = AppendFailures.load(std::memory_order_relaxed);
+            return stats;
+        }
+
+        THashSet<TLineReader*> OpenLines;
+        ui64 UserLines = 0;
+        ui64 ClosedUserLines = 0;
+        ui64 ReuseWatermark = 0;
+        std::atomic<ui64> AppendFailures = 0;
         std::optional<TSharedMetricCatalog> Catalog;
         TString Name;
         ui32 ChunkSize;
@@ -204,20 +246,6 @@ namespace NActors {
     class TInMemoryMetricsBackend::TImpl {
     public:
         using TSelfMetricLine = TLine<TOnChangeLineFrontend<>>;
-
-        struct TSelfMetricsLines {
-            TSelfMetricLine MemoryUsedBytes;
-            TSelfMetricLine CommittedBytes;
-            TSelfMetricLine FreeChunks;
-            TSelfMetricLine UsedChunks;
-            TSelfMetricLine SealedChunks;
-            TSelfMetricLine WritableChunks;
-            TSelfMetricLine RetiringChunks;
-            TSelfMetricLine Lines;
-            TSelfMetricLine ClosedLines;
-            TSelfMetricLine ReuseWatermark;
-            TSelfMetricLine AppendFailuresTotal;
-        };
 
         explicit TImpl(TInMemoryMetricsConfig cfg, std::function<void()> notify)
             : Config(std::move(cfg))
@@ -270,7 +298,7 @@ namespace NActors {
         TInMemoryMetricsConfig Config;
         std::atomic<ui32> NextLineId = 1;
         std::atomic<ui64> ReuseWatermark = 0;
-        std::atomic<ui64> AppendFailures = 0;
+        std::atomic<ui64> UnattributedAppendFailures = 0;
 
         TTimeAnchor TimeAnchor;
 
@@ -282,9 +310,6 @@ namespace NActors {
         TVector<TLabel> CommonLabels;
         TVector<TString> AllowedMetricPrefixes;
 
-        THashSet<TLineReader*> OpenLines;
-        ui64 UserLines = 0;
-        ui64 ClosedUserLines = 0;
         // Close is infrequent and never requeues a state. Keep it separate from
         // refill traffic so admission can observe completed closes directly.
         TLockFreeQueue<std::shared_ptr<TLineWriterState>> CloseRequests;
@@ -293,7 +318,23 @@ namespace NActors {
         std::atomic<bool> Stopping = false;
         TIntrusiveFunnelQueue<TLineWriterState> LineRequests;
         bool SelfMetricsInitialized = false;
-        TSelfMetricsLines SelfMetrics;
+        std::array<TSelfMetricLine, std::size(StatFields)> SelfMetrics;
+        TVector<TDynamicGroupLine> PoolMetrics;
+
+        template<class TCallback>
+        TInMemoryMetricsStats CollectStats(TCallback&& visitPool) const {
+            TInMemoryMetricsStats total;
+            for (size_t i = 0; i < Pools.size(); ++i) {
+                const auto stats = Pools[i]->GetStats();
+                for (const auto& field : StatFields) {
+                    total.*field.Member += stats.*field.Member;
+                }
+                visitPool(i, stats);
+            }
+            total.ReuseWatermark = ReuseWatermark.load(std::memory_order_acquire);
+            total.AppendFailuresTotal += UnattributedAppendFailures.load(std::memory_order_relaxed);
+            return total;
+        }
     };
 
     TInMemoryMetricsBackend::TInMemoryMetricsBackend(TInMemoryMetricsConfig config, std::function<void()> notify)
@@ -311,7 +352,8 @@ namespace NActors {
         }
 
         StopManagement();
-        Impl->SelfMetrics = TImpl::TSelfMetricsLines{};
+        Impl->PoolMetrics.clear();
+        Impl->SelfMetrics = {};
         Impl->SelfMetricsInitialized = false;
         // Writers have stopped; release queue-owned references, including Close
         // requests from the self-metric handles destroyed above.
@@ -361,8 +403,8 @@ namespace NActors {
                     line->Meta = descriptor->Meta;
                     line->Bound = true;
                     if (!IsRegistryMetricName(line->Key.Name)) {
-                        ++Impl->UserLines;
-                        ++Impl->ClosedUserLines;
+                        ++pool.UserLines;
+                        ++pool.ClosedUserLines;
                     }
                 } else {
                     pool.Unbound[line->StorageKey].insert(line);
@@ -387,7 +429,8 @@ namespace NActors {
     }
 
     void TInMemoryMetricsBackend::BindRecoveredLines(const TLineReader& current) {
-        auto& pending = current.Pool->Unbound;
+        auto& pool = *current.Pool;
+        auto& pending = pool.Unbound;
         auto it = pending.find(current.StorageKey);
         if (it == pending.end()) {
             return;
@@ -397,8 +440,8 @@ namespace NActors {
             previous->Meta = current.Meta;
             previous->Bound = true;
             if (!IsRegistryMetricName(current.Key.Name)) {
-                ++Impl->UserLines;
-                ++Impl->ClosedUserLines;
+                ++pool.UserLines;
+                ++pool.ClosedUserLines;
             }
         }
         pending.erase(it);
@@ -459,9 +502,9 @@ namespace NActors {
         state->RegisteredReader = line;
         Impl->LinesById.emplace(line->LineId, line);
         Impl->LinesByKey.emplace(line->Key, line);
-        Impl->OpenLines.insert(line.get());
+        pool.OpenLines.insert(line.get());
         if (!IsRegistryMetricName(line->Key.Name)) {
-            ++Impl->UserLines;
+            ++pool.UserLines;
         }
         auto pending = ELineWriterStatus::Pending;
         if (!state->Status.compare_exchange_strong(pending, ELineWriterStatus::Ready, std::memory_order_release)) {
@@ -594,14 +637,15 @@ namespace NActors {
     bool TInMemoryMetricsBackend::AccessChunkMemory(
         TLineWriterState* state, void* opaque, TAccessChunkMemoryFn accessChunkMemory) noexcept
     {
-        const auto fail = [&] {
-            Impl->AppendFailures.fetch_add(1, std::memory_order_relaxed);
-            return false;
-        };
         if (!state || state->Status.load(std::memory_order_acquire) != ELineWriterStatus::Ready || !state->Reader || Impl->Stopping.load(std::memory_order_acquire)) {
-            return fail();
+            Impl->UnattributedAppendFailures.fetch_add(1, std::memory_order_relaxed);
+            return false;
         }
         TLineReader* line = state->Reader;
+        const auto fail = [&] {
+            line->Pool->AppendFailures.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        };
         TChunk* current = line->Storage.Writable.load(std::memory_order_relaxed);
         if (current && TryAccessChunkMemory(current, opaque, accessChunkMemory)) {
             return true;
@@ -659,77 +703,40 @@ namespace NActors {
     }
 
     TInMemoryMetricsStats TInMemoryMetricsBackend::GetStats() const {
-        TInMemoryMetricsStats stats;
-
-        for (const auto& pool : Impl->Pools) {
-            const size_t used = pool->Storage.size() - pool->FreeCount();
-            stats.FreeChunks += pool->FreeCount();
-            stats.UsedChunks += used;
-            stats.MemoryUsedBytes += used * pool->ChunkSize;
-            stats.RetiringChunks += pool->RetiringCount;
-            stats.SealedChunks += pool->VictimHeap.Size();
-            stats.CommittedBytes += pool->AccountedCommittedBytes;
-            for (const auto* chunk : pool->UnaccountedChunks) {
-                const auto state = chunk->State.load(std::memory_order_acquire);
-                stats.CommittedBytes += chunk->CommittedBytes.load(std::memory_order_acquire);
-                stats.WritableChunks += state == EChunkState::Writable;
-                stats.SealedChunks += state == EChunkState::PendingSeal;
-            }
-        }
-
-        stats.ReuseWatermark = Impl->ReuseWatermark.load(std::memory_order_acquire);
-        stats.AppendFailuresTotal = Impl->AppendFailures.load(std::memory_order_acquire);
-
-        stats.Lines = Impl->UserLines;
-        stats.ClosedLines = Impl->ClosedUserLines;
-        // Include closes published by writers but not yet processed by the actor.
-        for (const auto* line : Impl->OpenLines) {
-            if (!IsRegistryMetricName(line->Key.Name)
-                && line->WriteState->Status.load(std::memory_order_acquire) == ELineWriterStatus::Closed) {
-                ++stats.ClosedLines;
-            }
-        }
-
-        return stats;
+        return Impl->CollectStats([](size_t, const auto&) {});
     }
 
     void TInMemoryMetricsBackend::UpdateSelfMetrics() {
-        const TInMemoryMetricsStats stats = GetStats();
-
         if (!Impl->SelfMetricsInitialized) {
-            const std::span<const TLabel> noLabels;
-            Impl->SelfMetrics.MemoryUsedBytes = CreateLine<TOnChangeLineFrontend<>>(RegistryMemoryUsedBytesMetric, noLabels);
-            Impl->SelfMetrics.CommittedBytes = CreateLine<TOnChangeLineFrontend<>>(RegistryCommittedBytesMetric, noLabels);
-            Impl->SelfMetrics.FreeChunks = CreateLine<TOnChangeLineFrontend<>>(RegistryFreeChunksMetric, noLabels);
-            Impl->SelfMetrics.UsedChunks = CreateLine<TOnChangeLineFrontend<>>(RegistryUsedChunksMetric, noLabels);
-            Impl->SelfMetrics.SealedChunks = CreateLine<TOnChangeLineFrontend<>>(RegistrySealedChunksMetric, noLabels);
-            Impl->SelfMetrics.WritableChunks = CreateLine<TOnChangeLineFrontend<>>(RegistryWritableChunksMetric, noLabels);
-            Impl->SelfMetrics.RetiringChunks = CreateLine<TOnChangeLineFrontend<>>(RegistryRetiringChunksMetric, noLabels);
-            Impl->SelfMetrics.Lines = CreateLine<TOnChangeLineFrontend<>>(RegistryLinesMetric, noLabels);
-            Impl->SelfMetrics.ClosedLines = CreateLine<TOnChangeLineFrontend<>>(RegistryClosedLinesMetric, noLabels);
-            Impl->SelfMetrics.ReuseWatermark = CreateLine<TOnChangeLineFrontend<>>(RegistryReuseWatermarkMetric, noLabels);
-            Impl->SelfMetrics.AppendFailuresTotal = CreateLine<TOnChangeLineFrontend<>>(RegistryAppendFailuresTotalMetric, noLabels);
+            TVector<TDynamicGroupField> fields;
+            for (size_t i = 0; i < std::size(StatFields); ++i) {
+                TString name = TStringBuilder() << RegistryMetricsPrefix << StatFields[i].Name;
+                Impl->SelfMetrics[i] = CreateLine<TOnChangeLineFrontend<>>(name, {});
+                fields.push_back({TStringBuilder() << "inmemory_metrics.pool." << StatFields[i].Name, {}});
+            }
+            for (const auto& pool : Impl->Pools) {
+                const TLabel labels[] = {{"pool", pool->Name}};
+                Impl->PoolMetrics.push_back(TDynamicGroupLine::Create(this, PoolStatsLine, fields,
+                    EGroupUpdateMode::OnChangePartial, labels));
+            }
             Impl->SelfMetricsInitialized = true;
         }
 
-        auto appendIfPresent = [&](TImpl::TSelfMetricLine& line, ui64 value) {
-            if (!line) {
-                return;
+        const auto total = Impl->CollectStats([&](size_t i, const TInMemoryMetricsStats& stats) {
+            auto& line = Impl->PoolMetrics[i];
+            if (line) {
+                std::array<TLineNumericValue, std::size(StatFields)> values;
+                for (size_t j = 0; j < values.size(); ++j) {
+                    values[j] = stats.*StatFields[j].Member;
+                }
+                line.Append(values);
             }
-            line.Append(value);
-        };
-
-        appendIfPresent(Impl->SelfMetrics.MemoryUsedBytes, stats.MemoryUsedBytes);
-        appendIfPresent(Impl->SelfMetrics.CommittedBytes, stats.CommittedBytes);
-        appendIfPresent(Impl->SelfMetrics.FreeChunks, stats.FreeChunks);
-        appendIfPresent(Impl->SelfMetrics.UsedChunks, stats.UsedChunks);
-        appendIfPresent(Impl->SelfMetrics.SealedChunks, stats.SealedChunks);
-        appendIfPresent(Impl->SelfMetrics.WritableChunks, stats.WritableChunks);
-        appendIfPresent(Impl->SelfMetrics.RetiringChunks, stats.RetiringChunks);
-        appendIfPresent(Impl->SelfMetrics.Lines, stats.Lines);
-        appendIfPresent(Impl->SelfMetrics.ClosedLines, stats.ClosedLines);
-        appendIfPresent(Impl->SelfMetrics.ReuseWatermark, stats.ReuseWatermark);
-        appendIfPresent(Impl->SelfMetrics.AppendFailuresTotal, stats.AppendFailuresTotal);
+        });
+        for (size_t i = 0; i < std::size(StatFields); ++i) {
+            if (auto& line = Impl->SelfMetrics[i]) {
+                line.Append(total.*StatFields[i].Member);
+            }
+        }
     }
 
     void TInMemoryMetricsBackend::DrainClosedLines(size_t budget) {
@@ -780,8 +787,8 @@ namespace NActors {
             Impl->LinesByKey.erase(line->Key);
         }
         if ((!line->Recovered || line->Bound) && !IsRegistryMetricName(line->Key.Name)) {
-            --Impl->UserLines;
-            --Impl->ClosedUserLines;
+            --pool.UserLines;
+            --pool.ClosedUserLines;
         }
         if (pool.Catalog) {
             pool.Catalog->Release(line->StorageKey);
@@ -803,6 +810,8 @@ namespace NActors {
         static_cast<TMetricPool*>(chunk->Pool)->VictimHeap.Remove(chunk);
         chunk->Pool->AccountCommittedBytes(chunk);
         const auto lastTs = static_cast<ui64>(chunk->LastTs.load(std::memory_order_acquire));
+        auto& pool = *static_cast<TMetricPool*>(chunk->Pool);
+        pool.ReuseWatermark = Max(pool.ReuseWatermark, lastTs);
         ui64 watermark = Impl->ReuseWatermark.load(std::memory_order_relaxed);
         while (watermark < lastTs
                && !Impl->ReuseWatermark.compare_exchange_weak(watermark, lastTs, std::memory_order_acq_rel, std::memory_order_relaxed)) {
@@ -920,10 +929,11 @@ namespace NActors {
             line->Pool->RefillLines.Remove(line);
             line->WaitingForRefill = false;
         }
-        Impl->OpenLines.erase(line);
+        auto& pool = *line->Pool;
+        pool.OpenLines.erase(line);
         line->Pool->ClosedLines.insert(line);
         if (!IsRegistryMetricName(line->Key.Name)) {
-            ++Impl->ClosedUserLines;
+            ++pool.ClosedUserLines;
         }
         line->State.store(ELineState::Closed, std::memory_order_relaxed);
         // Status=Closed hands the consumer role over after the last Append.

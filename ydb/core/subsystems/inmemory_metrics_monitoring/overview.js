@@ -1,6 +1,6 @@
 import {createAllocationBar} from '../metric-chart/allocation.js';
 import {createMetricChart,createMetricChartCursorGroup} from '../metric-chart/chart.js';
-import {createInMemoryMetricsClient} from '../metric-chart/client.js';
+import {createInMemoryMetricsClient,formatQuery} from '../metric-chart/client.js';
 
 const $=id=>document.getElementById('imo-'+id);
 const text=(tag,value)=>{const element=document.createElement(tag);element.textContent=value;return element;};
@@ -10,25 +10,26 @@ const poolPage=params.get('page')==='pool';
 const poolName=params.get('pool')||'';
 $('content').append($(poolPage?'pool-template':'overview-template').content.cloneNode(true));
 $('back').hidden=!poolPage;
-$('history').hidden=poolPage;
 $('title').textContent=poolPage?'Pool · '+poolName:'Memory pools';
 const overviewParams=new URLSearchParams({page:poolPage?'pool':'overview'});
 if(poolPage)overviewParams.set('pool',poolName);
 const client=createInMemoryMetricsClient({endpoint:'metrics?'+overviewParams});
+const metricPrefix=poolPage?'inmemory_metrics.pool.':'inmemory_metrics.';
+const filters=poolPage?[{label:'pool',op:'==',value:poolName}]:[];
 const panels=[
     {title:'Memory',unit:'bytes',names:{memory_used_bytes:'Allocated chunk memory',committed_bytes:'Recorded bytes'},metrics:['memory_used_bytes','committed_bytes']},
     {title:'Metric lines',metrics:['lines','closed_lines']},
     {title:'Chunks',type:'area',names:{used_chunks:'Used',free_chunks:'Free'},metrics:['used_chunks','free_chunks']},
     {title:'Append failures',metrics:['append_failures_total']},
 ];
-const queries=panels.flatMap(panel=>panel.metrics.map(metric=>({id:metric,metric:'inmemory_metrics.'+metric,filters:[]})));
+const queries=panels.flatMap(panel=>panel.metrics.map(metric=>({id:metric,metric:metricPrefix+metric,filters})));
 let data=null,series=[],fixed=null,selectedLine=null,controller,timer,version=0;
 const allocation=poolPage&&createAllocationBar($('allocation'),{legend:false,maxSegments:64,onPin:pause,onSelect:segment=>{selectedLine=segment.lineId;$('filter').value=segment.name;drawLines();}});
 function pause(){clearTimeout(timer);$('live').checked=false;}
 const cursorGroup=createMetricChartCursorGroup();
-const cards=(poolPage?[]:panels).map(panel=>{
+const cards=panels.map(panel=>{
     const card=text('section','');card.className='imo-card';card.append(text('h3',panel.title));
-    const links=text('nav','');for(const metric of panel.metrics){const link=text('a',metric);link.href='metrics?'+new URLSearchParams({metric:'inmemory_metrics.'+metric});links.append(link);}card.append(links);
+    const links=text('nav','');for(const metric of panel.metrics){const link=text('a',metric);link.href='metrics?'+new URLSearchParams({query:formatQuery({metric:metricPrefix+metric,filters})});links.append(link);}card.append(links);
     const host=text('div','');card.append(host);$('cards').append(card);
     const chart=createMetricChart(host,{cursorGroup,plotLeft:64,legend:true,settings:{type:panel.type||'line',height:240,unit:panel.unit||'number',format:'{metric}'},onPin:pause,onRangeChange:({from,to})=>{pause();fixed=[from,to];draw();}});
     return {panel,chart};
@@ -153,14 +154,12 @@ async function refresh(){
     try{
         const catalog=await client.request({seconds:$('period').value,signal:controller.signal});if(current!==version)return;
         data=catalog;
-        if(poolPage){
-            drawPool();
-        }else{
-            drawRegistry();
-            const response=await client.queryMany(queries,{seconds:$('period').value,signal:controller.signal,catalog});if(current!==version)return;
-            series=response.series;
-            draw();
-        }
+        if(poolPage)drawPool();else drawRegistry();
+        const historyCatalog=poolPage?{...catalog,lines:catalog.history_lines}:catalog;
+        const response=await client.queryMany(queries,{seconds:$('period').value,signal:controller.signal,catalog:historyCatalog});
+        if(current!==version)return;
+        series=response.series;
+        draw();
         $('status').textContent='Updated '+new Date(catalog.timestamp_ms).toLocaleTimeString();
     }catch(error){if(error.name==='AbortError')return;$('status').className='imo-error';$('status').textContent=error.message+(data?' · Showing last successful data (stale)':'');}
     finally{if(current===version&&$('live').checked&&!fixed)timer=setTimeout(refresh,2000);}

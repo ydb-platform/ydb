@@ -53,3 +53,21 @@ test('display limit applies to live labeled series and their history spans stora
  assert.deepEqual(series[1].points.map(p=>p.value),[21,23,null,24]);
  assert.equal(series[0].closed,false);
 });
+
+test('pool histories select the requested pool across a node restart',async()=>{
+ globalThis.location={href:'http://localhost/actors/metrics'};
+ const metric='inmemory_metrics.pool.used_chunks';
+ const line=(id,pool,closed)=>({id,name:'inmemory_metrics.pool.stats',fields:[{name:metric,labels:[]}],
+  labels:[{name:'pool',value:pool}],closed,closed_at_ms:2000,frontend:'group',readable:true});
+ const catalog={begin_ms:0,timestamp_ms:60000,lines:[line(1,'system',true),line(2,'default',false),line(3,'system',false)]};
+ const requested=[];
+ globalThis.fetch=async url=>{
+  const id=Number(url.searchParams.get('line'));requested.push(id);
+  return {ok:true,json:async()=>({timestamp_ms:60000,lines:[{points:[{timestamp_ms:id===1?1500:55000,values:[id]}]}]})};
+ };
+ const client=createInMemoryMetricsClient({endpoint:'/actors/metrics?page=pool&pool=system'});
+ const {series}=await client.queryMany([{id:'A',metric,filters:[{label:'pool',op:'==',value:'system'}]}],{catalog});
+ assert.deepEqual(requested,[1,3]);
+ assert.equal(series.length,1);
+ assert.deepEqual(series[0].points.map(point=>point.value),[1,3]);
+});

@@ -527,6 +527,29 @@ class NbsCase(NbsTestBase):
         assert fallback, 'no remaining DBG host to fault'
         return fallback[0]
 
+    def pick_dbg_slot(self, tablet_id, role='ddisk'):
+        """Return ``(node_id, pdisk_id, slot_id)`` for one DBG host of ``role``.
+
+        ``role`` is ``ddisk`` or ``pbuffer``. Prefers a slot whose node is
+        not node 1, matching ``pick_dbg_storage_node``.
+        """
+        hosts = [h for h in self.dbg_hosts(tablet_id) if h.node_id]
+        assert hosts, 'DBG host table has no parseable node ids'
+        chosen = None
+        for host in hosts:
+            identity = host.ddisk_id if role == 'ddisk' else host.pbuffer_id
+            parts = (identity or '').split(':')
+            if len(parts) != 3 or not all(p.isdigit() for p in parts):
+                continue
+            node_id, pdisk_id, slot_id = (int(p) for p in parts)
+            candidate = (node_id, pdisk_id, slot_id)
+            if node_id != 1:
+                return candidate
+            if chosen is None:
+                chosen = candidate
+        assert chosen, 'DBG has no parseable {} slot'.format(role)
+        return chosen
+
     def pick_primary_ddisk_host(self, tablet_id, exclude=None):
         """Pick a Primary DDisk host, preferring not node 1.
 

@@ -225,19 +225,23 @@ protected:
         return std::nullopt;
     }
 
-    std::optional<bool> ParseStateSaved(NYdb::TResultSetParser& result) {
+    std::optional<bool> ParseStateSaved(NYdb::TResultSetParser& result, NKikimrKqp::TQueryPhysicalGraph& physicalGraph) {
         const auto graph = ParseCompressedColumn("graph", result);
         if (!graph) {
             return false;
         }
 
-        NKikimrKqp::TQueryPhysicalGraph physicalGraph;
         if (!physicalGraph.ParseFromString(*graph)) {
             Finish(Ydb::StatusIds::INTERNAL_ERROR, "Query physical graph is corrupted");
             return std::nullopt;
         }
 
         return physicalGraph.GetZeroCheckpointSaved() || physicalGraph.GetPreparedQuery().GetPhysicalQuery().GetDisableCheckpoints();
+    }
+
+    std::optional<bool> ParseStateSaved(NYdb::TResultSetParser& result) {
+        NKikimrKqp::TQueryPhysicalGraph graph;
+        return ParseStateSaved(result, graph);
     }
 
     std::optional<std::vector<Ydb::Query::ResultSetMeta>> ParseResultSetMetas(NYdb::TResultSetParser& result) {
@@ -1731,6 +1735,7 @@ private:
             event.LeaseGeneration,
             /* cancelledByUser */ false
         );
+        ScriptFinalizeRequest->Description.RunnerLost = !event.OperationStatus.Defined();
 
         CheckAliveFlags = IEventHandle::FlagTrackDelivery;
         if (RunScriptActorId.NodeId() != SelfId().NodeId()) {
@@ -4074,9 +4079,10 @@ protected:
 
 class TSaveScriptFinalStatusActor final : public TScriptFinalizationActorBase<TSaveScriptFinalStatusActor, TEvSaveScriptFinalStatusResponse> {
 public:
-    explicit TSaveScriptFinalStatusActor(TEvScriptFinalizeRequest::TDescription request)
+    TSaveScriptFinalStatusActor(TEvScriptFinalizeRequest::TDescription request, std::optional<TString> checkedCheckpointGraphId)
         : TScriptFinalizationActorBase(__func__, {.Database = request.Database, .ExecutionId = request.ExecutionId, .LeaseGeneration = request.LeaseGeneration})
         , Request(std::move(request))
+        , CheckedCheckpointGraphId(std::move(checkedCheckpointGraphId))
         , Response(std::make_unique<TEvSaveScriptFinalStatusResponse>())
     {}
 
@@ -4098,6 +4104,7 @@ private:
                 script_secret_names,
                 retry_state,
                 start_ts,
+                lease_generation,
                 graph_compressed,
                 graph_compression_method
             FROM `.metadata/script_executions`
@@ -4123,6 +4130,7 @@ private:
             return;
         }
 
+        std::optional<std::pair<TString, TString>> repairedGraph;
         {   // Execution info
             NYdb::TResultSetParser result(ResultSets[0]);
             if (!result.TryNextRow()) {
@@ -4194,14 +4202,35 @@ private:
             LeaseDuration = NProtoInterop::CastFromProto(meta.GetLeaseDuration());
 
             if (meta.GetSaveQueryPhysicalGraph()) {
-                const auto stateSaved = ParseStateSaved(result);
+                NKikimrKqp::TQueryPhysicalGraph physicalGraph;
+                const auto stateSaved = ParseStateSaved(result, physicalGraph);
                 if (!stateSaved) {
                     return;
                 }
+
                 if (!*stateSaved) {
-                    DisableRetries(result.ColumnParser("graph_compressed").GetOptionalString()
-                        ? "Zero checkpoint is not saved while checkpointing is enabled"
-                        : "Query physical graph is not saved");
+                    if (!result.ColumnParser("graph_compressed").GetOptionalString()) {
+                        DisableRetries("Query physical graph is not saved");
+                    } else if (Request.RunnerLost && !meta.GetStreamingQueryPath().empty() && !meta.GetCheckpointId().empty() &&
+                               TRetryPolicyItem::FromProto(Request.OperationStatus, RetryState)) {
+                        if (!CheckedCheckpointGraphId) {
+                            Response->CheckpointGraphIdToCheck = meta.GetCheckpointId();
+                        } else if (*CheckedCheckpointGraphId == meta.GetCheckpointId()) {
+                            const auto graphGeneration = result.ColumnParser("lease_generation").GetOptionalInt64();
+                            if (graphGeneration && *graphGeneration != LeaseGeneration) {
+                                Finish(Ydb::StatusIds::PRECONDITION_FAILED, "Saved graph belongs to a different lease generation");
+                                return;
+                            }
+
+                            physicalGraph.SetZeroCheckpointSaved(true);
+                            const TCompressor compressor(result.ColumnParser("graph_compression_method").GetOptionalUtf8().value_or(""));
+                            repairedGraph = compressor.Compress(physicalGraph.SerializeAsString());
+                        } else {
+                            DisableRetries("No recoverable checkpoint for the lost runner's lease generation");
+                        }
+                    } else {
+                        DisableRetries("Zero checkpoint is not saved while checkpointing is enabled");
+                    }
                 }
             }
 
@@ -4225,11 +4254,32 @@ private:
         }
 
         Response->ApplicateScriptExternalEffectRequired = Response->ApplicateScriptExternalEffectRequired || HasExternalEffect();
-        FinishScriptExecution();
+
+        if (Response->CheckpointGraphIdToCheck) {
+            CommitTransaction();
+            return;
+        }
+
+        FinishScriptExecution(repairedGraph);
     }
 
-    void FinishScriptExecution() {
-        auto sql = TStringBuilder() << R"(
+    void FinishScriptExecution(const std::optional<std::pair<TString, TString>>& repairedGraph) {
+        using namespace fmt::literals;
+
+        auto params = CreateParams();
+        TStringBuilder sql;
+
+        if (repairedGraph) {
+            const auto& [compressionMethod, graph] = *repairedGraph;
+            sql << R"(
+                DECLARE $graph_compressed AS String;
+                DECLARE $graph_compression_method AS Text;
+            )";
+            params.AddParam("$graph_compressed").String(graph).Build();
+            params.AddParam("$graph_compression_method").Utf8(compressionMethod).Build();
+        }
+
+        sql << fmt::format(R"(
             -- TSaveScriptFinalStatusActor::FinishScriptExecution
             DECLARE $database AS Text;
             DECLARE $execution_id AS Text;
@@ -4259,7 +4309,7 @@ private:
                 customer_supplied_id,
                 script_sinks,
                 script_secret_names,
-                retry_state
+                retry_state{graph_columns}
             ) VALUES (
                 $database, $execution_id, $operation_status, $execution_status,
                 IF($applicate_script_external_effect_required, $finalization_status, NULL),
@@ -4268,9 +4318,10 @@ private:
                 IF($applicate_script_external_effect_required, $customer_supplied_id, NULL),
                 IF($applicate_script_external_effect_required, $script_sinks, NULL),
                 IF($applicate_script_external_effect_required, $script_secret_names, NULL),
-                $retry_state
+                $retry_state{graph_values}
             );
-        )";
+        )", "graph_columns"_a = repairedGraph ? ", graph_compressed, graph_compression_method, streaming_disposition" : "",
+            "graph_values"_a = repairedGraph ? ", $graph_compressed, $graph_compression_method, NULL" : "");
 
         if (Request.CancelledByUser) {
             DisableRetries("Query was cancelled by user", /* error */ false);
@@ -4322,7 +4373,6 @@ private:
             {"leaseState", leaseState},
             {"operationTtl", TDuration::MicroSeconds(operationTtl)});
 
-        auto params = CreateParams();
         params
             .AddParam("$operation_status")
                 .Int32(Request.OperationStatus)
@@ -4398,6 +4448,7 @@ private:
     }
 
     TEvScriptFinalizeRequest::TDescription Request;
+    const std::optional<TString> CheckedCheckpointGraphId;
     std::unique_ptr<TEvSaveScriptFinalStatusResponse> Response;
     TDuration OperationTtl;
     TDuration LeaseDuration;
@@ -5124,8 +5175,9 @@ IActor* CreateSaveScriptExternalEffectActor(const TActorId& replyActorId, TStrin
     return TSaveScriptExternalEffectActor::MakeRetry(replyActorId, std::move(database), std::move(executionId), std::move(info), leaseGeneration);
 }
 
-IActor* CreateSaveScriptFinalStatusActor(const TActorId& finalizationActorId, TEvScriptFinalizeRequest::TPtr&& ev) {
-    return TSaveScriptFinalStatusActor::MakeRetry(finalizationActorId, std::move(ev->Get()->Description));
+IActor* CreateSaveScriptFinalStatusActor(const TActorId& finalizationActorId, const TEvScriptFinalizeRequest::TDescription& request,
+    std::optional<TString> checkedCheckpointGraphId) {
+    return TSaveScriptFinalStatusActor::MakeRetry(finalizationActorId, request, std::move(checkedCheckpointGraphId));
 }
 
 IActor* CreateScriptFinalizationFinisherActor(const TActorId& finalizationActorId, TString database, TString executionId, const std::optional<Ydb::StatusIds::StatusCode> operationStatus, NYql::TIssues operationIssues, const i64 leaseGeneration) {

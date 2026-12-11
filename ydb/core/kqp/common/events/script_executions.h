@@ -427,6 +427,7 @@ struct TEvScriptFinalizeRequest : public TEventLocal<TEvScriptFinalizeRequest, T
         std::optional<TString> QueryAst;
         const i64 LeaseGeneration = 0;
         const bool CancelledByUser = false; // User cancel API; false when status is CANCELLED from execution (e.g. streaming retry).
+        bool RunnerLost = false;
         std::optional<TString> QueryPlanCompressionMethod;
         std::optional<TString> QueryAstCompressionMethod;
     };
@@ -455,6 +456,7 @@ struct TEvScriptFinalizeResponse : public TEventLocal<TEvScriptFinalizeResponse,
 struct TEvSaveScriptFinalStatusResponse : public TEventLocal<TEvSaveScriptFinalStatusResponse, TKqpScriptExecutionEvents::EvSaveScriptFinalStatusResponse> {
     bool ApplicateScriptExternalEffectRequired = false;
     bool FinalStatusAlreadySaved = false;
+    TString CheckpointGraphIdToCheck;
     bool ExecutionEntryExists = true;
     TString CustomerSuppliedId;
     TIntrusiveConstPtr<NACLib::TUserToken> UserToken;

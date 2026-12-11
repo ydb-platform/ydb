@@ -103,7 +103,7 @@ void TInflightInfo::OnWritten(TWriteHostsState hosts)
     ReadyQueue->Register(*this, IReadyQueue::EQueueType::Flush);
 }
 
-void TInflightInfo::MarkFullyAnswered(TWriteHostsState hosts)
+void TInflightInfo::OnBelatedWrite(TWriteHostsState hosts)
 {
     Y_ABORT_UNLESS(
         hosts.GetFullyAnswered().Exclude(WriteHosts.Requested).Empty());

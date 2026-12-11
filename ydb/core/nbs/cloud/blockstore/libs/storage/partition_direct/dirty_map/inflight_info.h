@@ -151,8 +151,8 @@ public:
     // written state once a quorum of PBuffers confirmed it.
     void OnWritten(TWriteHostsState hosts);
 
-    // Records hosts whose last outstanding write request has answered.
-    void MarkFullyAnswered(TWriteHostsState hosts);
+    // Records the answers that came after the client reply.
+    void OnBelatedWrite(TWriteHostsState hosts);
 
     [[nodiscard]] EState GetState() const;
 

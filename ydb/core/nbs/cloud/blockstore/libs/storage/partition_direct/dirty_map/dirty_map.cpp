@@ -466,7 +466,7 @@ void TBlocksDirtyMap::OnBelatedWrite(
     TWriteHostsState hosts)
 {
     if (auto item = Inflight.GetValue(pBufferKey)) {
-        item->Value.MarkFullyAnswered(hosts);
+        item->Value.OnBelatedWrite(hosts);
         return;
     }
 

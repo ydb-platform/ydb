@@ -185,6 +185,7 @@ private:
         while (!LevelsFinished) {
             if (!LevelClusters.size()) {
                 LevelClusters.clear();
+                RowsWithChildlessBranch.clear();
                 NextClusters.clear();
                 NextClusters.resize(PendingRows.size());
                 if (!ResolvedLevel) {
@@ -231,13 +232,22 @@ private:
                 }
                 auto & clusters = (IsPrefixed || ResolvedLevel > 0 ? CurClusters : RootClusters);
                 auto & clusterIds = (IsPrefixed || ResolvedLevel > 0 ? CurClusterIds : RootClusterIds);
+                const bool childless = clusterIds.empty();
+                if (childless) {
+                    RowsWithChildlessBranch.resize(PendingRows.size());
+                }
                 for (size_t rowNum: LevelClusters[cluster]) {
                     auto embedding = PendingRows[rowNum].GetElement(Settings.GetVectorColumnIndex());
                     if (!embedding.IsString() && !embedding.IsEmbedded()) {
                         // Skip invalid values, the only legitimate one here is NULL
                         continue;
                     }
-                    clusters->FindClusters(embedding.AsStringRef(), TmpClusters, OverlapClusters, OverlapRatio);
+                    const auto vector = embedding.AsStringRef();
+                    if (childless) {
+                        RowsWithChildlessBranch[rowNum] = clusters->IsExpectedFormat(vector);
+                        continue;
+                    }
+                    clusters->FindClusters(vector, TmpClusters, OverlapClusters, OverlapRatio);
                     for (auto& cluster: TmpClusters) {
                         NextClusters[rowNum].push_back(std::make_pair(clusterIds[cluster.first], cluster.second));
                     }
@@ -248,6 +258,12 @@ private:
             if (OverlapClusters > 1) {
                 for (auto& rowClusters: NextClusters) {
                     NKMeans::FilterOverlapRows(rowClusters, OverlapClusters, OverlapRatio);
+                }
+            }
+            for (size_t i = 0; i < RowsWithChildlessBranch.size(); ++i) {
+                if (RowsWithChildlessBranch[i] && NextClusters[i].empty()) {
+                    RuntimeError("No child clusters for a valid vector embedding", NYql::NDqProto::StatusIds::INTERNAL_ERROR);
+                    return;
                 }
             }
             PrevClusters = std::move(NextClusters);
@@ -417,9 +433,19 @@ private:
             RuntimeError(error, NYql::NDqProto::StatusIds::INTERNAL_ERROR);
             return;
         }
-        if (!ReadingChildClustersOf && !FetchedClusters.size()) {
-            // Index is empty
-            EmptyIndex = true;
+        if (!FetchedClusters.size()) {
+            if (!ReadingChildClustersOf) {
+                // Index is empty
+                EmptyIndex = true;
+            } else {
+                // A centroid may have received no rows during the index build.
+                // Other selected branches can still provide a leaf for the row.
+                YDB_LOG_NOTICE("Cluster has no child clusters, skipping it",
+                    {"logPrefix", this->LogPrefix},
+                    {"parent", ReadingChildClustersOf});
+                CurClusters = std::move(clusters);
+                CurClusterIds.clear();
+            }
             ContinueResolveClusters();
             return;
         }
@@ -592,6 +618,7 @@ private:
     bool LevelsFinished = false;
     TVector<TVector<std::pair<NTableIndex::NKMeans::TClusterId, double>>> PrevClusters;
     TVector<TVector<std::pair<NTableIndex::NKMeans::TClusterId, double>>> NextClusters;
+    TVector<bool> RowsWithChildlessBranch;
     TMap<NTableIndex::NKMeans::TClusterId, TVector<size_t>> LevelClusters;
     std::unique_ptr<NKikimr::NKMeans::IClusters> RootClusters;
     TVector<NTableIndex::NKMeans::TClusterId> RootClusterIds;

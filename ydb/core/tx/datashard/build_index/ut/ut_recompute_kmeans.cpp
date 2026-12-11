@@ -227,7 +227,7 @@ Y_UNIT_TEST_SUITE (TTxDataShardRecomputeKMeansScan) {
         UNIT_ASSERT_VALUES_EQUAL(recomputed, "cluster = \x2E\x2D\2 size = 3\ncluster = \x17\x40\2 size = 3\n");
 
         recomputed = DoRecomputeKMeans(server, sender, 0, level, VectorIndexSettings::VECTOR_TYPE_UINT8, VectorIndexSettings::SIMILARITY_INNER_PRODUCT);
-        UNIT_ASSERT_VALUES_EQUAL(recomputed, "cluster = \x2A\x32\2 size = 4\ncluster = \x12\x40\2 size = 2\n");
+        UNIT_ASSERT_VALUES_EQUAL(recomputed, "cluster = \x2E\x2D\2 size = 3\ncluster = \x17\x40\2 size = 3\n");
 
         recomputed = DoRecomputeKMeans(server, sender, 0, level, VectorIndexSettings::VECTOR_TYPE_UINT8, VectorIndexSettings::SIMILARITY_COSINE);
         UNIT_ASSERT_VALUES_EQUAL(recomputed, "cluster = \xFF\xFD\2 size = 3\ncluster = \x5B\xFF\2 size = 3\n");
@@ -289,7 +289,7 @@ Y_UNIT_TEST_SUITE (TTxDataShardRecomputeKMeansScan) {
         UNIT_ASSERT_VALUES_EQUAL(recomputed, "cluster = \x2E\x2D\2 size = 3\ncluster = \x20\x40\2 size = 1\n");
 
         recomputed = DoRecomputeKMeans(server, sender, 10, level, VectorIndexSettings::VECTOR_TYPE_UINT8, VectorIndexSettings::SIMILARITY_INNER_PRODUCT, WithForeign);
-        UNIT_ASSERT_VALUES_EQUAL(recomputed, "cluster = \x30\x2C\2 size = 2\ncluster = \x24\x38\2 size = 2\n");
+        UNIT_ASSERT_VALUES_EQUAL(recomputed, "cluster = \x31\x28\2 size = 1\ncluster = \x28\x35\2 size = 3\n");
 
         recomputed = DoRecomputeKMeans(server, sender, 10, level, VectorIndexSettings::VECTOR_TYPE_UINT8, VectorIndexSettings::SIMILARITY_COSINE, WithForeign);
         UNIT_ASSERT_VALUES_EQUAL(recomputed, "cluster = \xFF\xFD\2 size = 3\ncluster = \x80\xFF\2 size = 1\n");
@@ -430,9 +430,10 @@ Y_UNIT_TEST_SUITE (TTxDataShardRecomputeKMeansScan) {
                 "(5, \"\x15\x40\2\", \"five\"),"
                 "(6, \"\x10\x40\2\", \"six\");");
 
-        std::vector<TString> level = { "\x30\x30\2", "\x10\x10\2" };
+        // A power-of-two scale gives both centroids exactly the same cosine scores.
+        std::vector<TString> level = { "\x30\x30\2", "\x18\x18\2" };
         auto recomputed = DoRecomputeKMeans(server, sender, 0, level, VectorIndexSettings::VECTOR_TYPE_UINT8, VectorIndexSettings::SIMILARITY_COSINE);
-        UNIT_ASSERT_VALUES_EQUAL(recomputed, "cluster = \xA2\xFF\2 size = 6\ncluster = \x10\x10\2 size = 0\n");
+        UNIT_ASSERT_VALUES_EQUAL(recomputed, "cluster = \x30\x30\2 size = 0\ncluster = \xA2\xFF\2 size = 6\n");
 
     }
 

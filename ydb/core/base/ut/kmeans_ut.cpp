@@ -6,6 +6,7 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 #include <cmath>
+#include <limits>
 #include <util/stream/str.h>
 #include <util/generic/xrange.h>
 
@@ -324,6 +325,95 @@ Y_UNIT_TEST_SUITE(NKMeans) {
         UNIT_ASSERT(!centroid[2]);
         UNIT_ASSERT(!centroid[3]);
         UNIT_ASSERT(!centroid[4]);
+    }
+
+    Y_UNIT_TEST(FindClustersPrefersHigherClusterNumberOnEqualDistance) {
+        TString error;
+        auto clusters = CreateClusters(
+            MakeCosineSettings(Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT, 2),
+            1,
+            error);
+
+        UNIT_ASSERT_C(clusters, error);
+        // 3 equal centroids and 1 different
+        UNIT_ASSERT(clusters->SetClusters(TVector<TString>{
+            SerializeVector<float>({1.0f, 0.0f}),
+            SerializeVector<float>({1.0f, 0.0f}),
+            SerializeVector<float>({1.0f, 0.0f}),
+            SerializeVector<float>({0.0f, 1.0f}),
+        }));
+
+        const auto embedding = SerializeVector<float>({2.0f, 0.0f});
+
+        // Training and posting assignment both pick the last of the equally distant clusters.
+        auto single = clusters->FindCluster(embedding);
+        UNIT_ASSERT(single);
+        UNIT_ASSERT_VALUES_EQUAL(*single, 2u);
+
+        std::vector<std::pair<ui32, double>> found;
+        clusters->FindClusters(embedding, found, 1, 0);
+        UNIT_ASSERT_VALUES_EQUAL(found.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(found[0].first, 2u);
+
+        clusters->FindClusters(embedding, found, 2, 0);
+        UNIT_ASSERT_VALUES_EQUAL(found.size(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(found[0].first, 2u);
+        UNIT_ASSERT_VALUES_EQUAL(found[1].first, 1u);
+
+        // The farthest cluster must still be the last one
+        clusters->FindClusters(embedding, found, 4, 0);
+        UNIT_ASSERT_VALUES_EQUAL(found.size(), 4u);
+        UNIT_ASSERT_VALUES_EQUAL(found[0].first, 2u);
+        UNIT_ASSERT_VALUES_EQUAL(found[1].first, 1u);
+        UNIT_ASSERT_VALUES_EQUAL(found[2].first, 0u);
+        UNIT_ASSERT_VALUES_EQUAL(found[3].first, 3u);
+    }
+
+    Y_UNIT_TEST(FindClustersAgreeAtMaximumFiniteManhattanDistance) {
+        auto settings = MakeCosineSettings(Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT, 1);
+        settings.set_metric(Ydb::Table::VectorIndexSettings::DISTANCE_MANHATTAN);
+        TString error;
+        auto clusters = CreateClusters(settings, 1, error);
+        UNIT_ASSERT_C(clusters, error);
+
+        const auto centroid = SerializeVector<float>({0.0f});
+        UNIT_ASSERT(clusters->SetClusters({centroid, centroid}));
+        const float maxDistance = std::numeric_limits<float>::max();
+        const auto embedding = SerializeVector<float>({maxDistance});
+        const auto best = clusters->FindCluster(embedding);
+        UNIT_ASSERT(best);
+        UNIT_ASSERT_VALUES_EQUAL(*best, 1u);
+
+        std::vector<std::pair<ui32, double>> found;
+        clusters->FindClusters(embedding, found, 1, 0);
+        UNIT_ASSERT_VALUES_EQUAL(found.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(found.front().first, *best);
+        UNIT_ASSERT_VALUES_EQUAL(found.front().second, static_cast<double>(maxDistance));
+    }
+
+    Y_UNIT_TEST(FindClustersClearsResultForInvalidEmbedding) {
+        TString error;
+        auto clusters = CreateClusters(
+            MakeCosineSettings(Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT, 2),
+            1,
+            error);
+
+        UNIT_ASSERT_C(clusters, error);
+        UNIT_ASSERT(clusters->SetClusters(TVector<TString>{
+            SerializeVector<float>({1.0f, 0.0f}),
+            SerializeVector<float>({0.0f, 1.0f}),
+        }));
+
+        std::vector<std::pair<ui32, double>> found;
+        const auto embedding = SerializeVector<float>({1.0f, 0.0f});
+        clusters->FindClusters(embedding, found, 2, 0);
+        UNIT_ASSERT_VALUES_EQUAL(found.size(), 2u);
+
+        // A vector of a wrong dimension must not be assigned to the clusters
+        // found for the previously checked vector
+        const auto invalid = SerializeVector<float>({1.0f, 0.0f, 1.0f});
+        clusters->FindClusters(invalid, found, 2, 0);
+        UNIT_ASSERT_VALUES_EQUAL(found.size(), 0u);
     }
 
     Y_UNIT_TEST(ComputeOptimalClustersBasic) {

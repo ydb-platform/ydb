@@ -8,6 +8,7 @@
 #include <ydb/library/actors/core/mon.h>
 #include <ydb/library/actors/core/subsystems/inmemory_metrics.h>
 #include <library/cpp/json/json_writer.h>
+#include <util/generic/guid.h>
 #include <util/generic/hash.h>
 #include <util/string/cast.h>
 #include <util/string/builder.h>
@@ -29,6 +30,7 @@ class TViewer : public TActorBootstrapped<TViewer> {
         TString Pool;
     };
 
+    const TString InstanceId = CreateGuidAsString();
     THashMap<ui64, TRequest> Pending;
     ui64 NextRequest = 0;
 
@@ -106,7 +108,7 @@ class TViewer : public TActorBootstrapped<TViewer> {
         Pending.erase(it);
         auto* registry = GetInMemoryMetrics();
         Reply(request, "200 OK", SerializeSnapshot(ev->Get()->Snapshot, ev->Get()->Stats,
-            registry->GetConfig(), TInstant::Now(), request.Period, request.IncludeHistory,
+            registry->GetConfig(), InstanceId, TInstant::Now(), request.Period, request.IncludeHistory,
             request.Overview ? std::span<const TMetricPoolUsage>(ev->Get()->Pools) : std::span<const TMetricPoolUsage>(), request.Pool));
     }
 

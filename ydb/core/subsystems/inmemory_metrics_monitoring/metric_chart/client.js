@@ -59,11 +59,19 @@ export function createInMemoryMetricsClient({endpoint}){
  }
  async function queryMany(queries,{seconds=300,signal,catalog}={}){
   if(queries.length>8)throw Error('At most 8 queries are allowed.');
-  catalog=catalog||await request({seconds,signal});const common=catalog.common_labels||[],result=[],details=new Map();let limited=false;
+  for(let attempt=0;attempt<2;attempt++){
+   if(!catalog||attempt)catalog=await request({seconds,signal});
+   const result=await readHistories(queries,catalog,seconds,signal);
+   if(result)return result;
+  }
+  throw Error('Metrics instance changed while loading history. Refresh to retry.');
+ }
+ async function readHistories(queries,catalog,seconds,signal){
+  const common=catalog.common_labels||[],result=[],details=new Map();let limited=false;
   // Prefer live series when the display limit applies. Closed storage pages can
   // still contribute earlier samples of the same logical counter series.
   const begin=catalog.begin_ms??(catalog.timestamp_ms-seconds*1000);
-  const lines=catalog.lines.filter(line=>!(line.closed&&line.closed_at_ms<begin)).sort((a,b)=>
+  const lines=(catalog.history_lines??catalog.lines).filter(line=>!(line.closed&&line.closed_at_ms<begin)).sort((a,b)=>
    Number(!!a.closed)-Number(!!b.closed)||(b.closed_at_ms||0)-(a.closed_at_ms||0));
   for(const [queryIndex,query] of queries.entries()){
    const matchesMetric=metricMatcher(query.metric,lines);
@@ -86,13 +94,19 @@ export function createInMemoryMetricsClient({endpoint}){
    for(const [id,{line,field,labels:labelValues,sampled,mergeHistory,parts}] of selected){
     // Visit the preferred (live or most recently closed) page last so it
     // wins if multiple generations contain the same sampling timestamp.
-    const samples=new Map(),points=[];let end=catalog.timestamp_ms??0,truncated=false;
+    const samples=new Map(),points=[],intervals=[];let end=catalog.timestamp_ms??0,truncated=false;
     for(const {lineId,index} of parts.reverse()){
      if(!details.has(lineId))details.set(lineId,await request({line:lineId,seconds,signal}));
-     const detail=details.get(lineId),row=detail.lines[0];
+     const detail=details.get(lineId);
+     if(detail.instance_id!==catalog.instance_id)return null;
+     const row=detail.lines[0];
      end=Math.max(end,detail.timestamp_ms);
      if(!row)continue;
      truncated||=!!row.truncated;
+     if(mergeHistory&&line.frontend==='on_change'&&row.points.length){
+      const start=row.points.reduce((first,p)=>Math.min(first,p.timestamp_ms),Infinity);
+      intervals.push({start,end:row.closed?row.closed_at_ms:Infinity});
+     }
      for(const p of row.points){
       const point={time:p.timestamp_ms,raw:p.values[index],value:numeric(p.values[index])};
       if(mergeHistory)samples.set(point.time,point);
@@ -100,6 +114,19 @@ export function createInMemoryMetricsClient({endpoint}){
      }
     }
     if(mergeHistory){
+     // An on-change value covers the lifetime of its writer, including quiet periods.
+     // Merge overlapping lifetimes before marking time with no writer.
+     intervals.sort((a,b)=>a.start-b.start);
+     let coveredUntil;
+     for(const interval of intervals){
+      if(coveredUntil!==undefined&&interval.start>coveredUntil+1){
+       samples.set(coveredUntil+1,{time:coveredUntil+1,value:null,raw:null});
+      }
+      coveredUntil=Math.max(coveredUntil??interval.end,interval.end);
+     }
+     if(!line.closed&&Number.isFinite(coveredUntil)&&coveredUntil<end){
+      samples.set(coveredUntil+1,{time:coveredUntil+1,value:null,raw:null});
+     }
      for(const point of [...samples.values()].sort((a,b)=>a.time-b.time)){
       // The sampler ticks every 15 seconds. Leave a gap for a missed tick.
       const last=points.at(-1);

@@ -16,7 +16,7 @@ TString RenderOverviewPage();
 TString SerializeSnapshot(const NActors::TInMemorySnapshot& snapshot,
                           const NActors::TInMemoryMetricsStats& stats,
                           const NActors::TInMemoryMetricsConfig& config,
-                          TInstant now, TDuration period, bool includeHistory,
+                          TStringBuf instanceId, TInstant now, TDuration period, bool includeHistory,
                           std::span<const NActors::TMetricPoolUsage> pools = {}, TStringBuf selectedPool = {});
 
 } // namespace NKikimr::NInMemoryMetricsMonitoring

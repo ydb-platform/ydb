@@ -37,8 +37,9 @@ void Pump(TInMemoryMetricsBackend* backend) {
 
 NJson::TJsonValue Json(const TInMemorySnapshot& snapshot, const TInMemoryMetricsBackend& backend, bool history = true) {
     NJson::TJsonValue json;
-    UNIT_ASSERT(NJson::ReadJsonTree(SerializeSnapshot(snapshot, backend.GetStats(), backend.GetConfig(),
+    UNIT_ASSERT(NJson::ReadJsonTree(SerializeSnapshot(snapshot, backend.GetStats(), backend.GetConfig(), "test-instance",
         TInstant::Now(), TDuration::Minutes(5), history), &json, true));
+    UNIT_ASSERT_VALUES_EQUAL(json["instance_id"].GetString(), "test-instance");
     return json;
 }
 
@@ -104,7 +105,7 @@ Y_UNIT_TEST_SUITE(TInMemoryMetricsViewerTest) {
         auto snapshot = backend.CaptureSnapshot();
         auto render = [&](TStringBuf pool) {
             NJson::TJsonValue json;
-            UNIT_ASSERT(NJson::ReadJsonTree(SerializeSnapshot(snapshot, backend.GetStats(), backend.GetConfig(),
+            UNIT_ASSERT(NJson::ReadJsonTree(SerializeSnapshot(snapshot, backend.GetStats(), backend.GetConfig(), "test-instance",
                 TInstant::Now(), TDuration::Minutes(5), false, backend.GetPoolUsage(), pool), &json, true));
             return json;
         };
@@ -135,7 +136,7 @@ Y_UNIT_TEST_SUITE(TInMemoryMetricsViewerTest) {
         auto snapshot = backend.CaptureSnapshot();
         for (const TStringBuf pool : {"default", "system"}) {
             NJson::TJsonValue json;
-            UNIT_ASSERT(NJson::ReadJsonTree(SerializeSnapshot(snapshot, backend.GetStats(), backend.GetConfig(),
+            UNIT_ASSERT(NJson::ReadJsonTree(SerializeSnapshot(snapshot, backend.GetStats(), backend.GetConfig(), "test-instance",
                 TInstant::Now(), TDuration::Minutes(5), false, backend.GetPoolUsage(), pool), &json, true));
             const auto& history = json["history_lines"].GetArray();
             UNIT_ASSERT_VALUES_EQUAL(history.size(), 1);

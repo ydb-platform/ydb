@@ -4431,6 +4431,73 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         WaitForPaused(env, info);
     }
 
+    Y_UNIT_TEST(DropsStoredGeneratedColumnWithDependency) {
+        TFeatureFlags flags;
+        flags.FeatureFlags.SetEnableGeneratedStored(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(true);
+        TEnv env(flags);
+        auto& runtime = env.GetRuntime();
+        const auto service = runtime.Register(CreateReplicationService());
+        runtime.RegisterService(MakeReplicationServiceId(runtime.GetNodeId(0)), service);
+
+        auto client = CreateTableClient(env);
+        auto session = CreateTableSession(env, client);
+        const auto executeScheme = [&](const TString& sql) {
+            const auto result = session.ExecuteSchemeQuery(sql).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+        const auto executeData = [&](const TString& sql) {
+            return session.ExecuteDataQuery(sql, NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        };
+
+        executeScheme(R"(
+            CREATE TABLE `/Root/table1` (
+                key Uint32, value Uint64, payload Uint64,
+                s Uint64 GENERATED ALWAYS AS (value + 1ul) STORED,
+                PRIMARY KEY (key)
+            );
+        )");
+        const auto first = executeData("INSERT INTO `/Root/table1` (key, value, payload) VALUES (1u, 42ul, 100ul);");
+        UNIT_ASSERT_C(first.IsSuccess(), first.GetIssues().ToString());
+        executeScheme(TStringBuilder() << R"(
+            CREATE ASYNC REPLICATION `replication` FOR `/Root/table1` AS `/Root/replica1`
+            WITH (INITIAL_SCAN = TRUE, TOKEN = 'root@builtin', CONNECTION_STRING = 'grpc://)"
+            << env.GetEndpoint() << "/?database=/Root');");
+
+        TReplicationTestInfo info;
+        info.PathId = env.GetPathId("/Root/replication");
+        info.ControllerId = env.GetDescription("/Root/replication").GetPathDescription()
+            .GetReplicationDescription().GetControllerId();
+        const auto waitForRow = [&](ui32 key) {
+            UNIT_ASSERT_C(WaitFor([&] {
+                const auto replication = DescribeReplication(env, info);
+                UNIT_ASSERT_C(!replication->Get()->Record.GetState().HasError(), replication->Get()->Record.DebugString());
+                const auto result = executeData(TStringBuilder() << "SELECT payload FROM `/Root/replica1` WHERE key = " << key << "u;");
+                return result.IsSuccess() && result.GetResultSet(0).RowsCount() == 1;
+            }, 600), "Destination did not receive row " << key);
+        };
+        waitForRow(1);
+
+        const auto initialReplica = env.GetDescription("/Root/replica1");
+        const auto* generated = FindIfPtr(initialReplica.GetPathDescription().GetTable().GetColumns(), [](const auto& column) {
+            return column.GetName() == "s";
+        });
+        UNIT_ASSERT_C(generated && generated->HasDefaultFromExpression(), initialReplica.ShortDebugString());
+        UNIT_ASSERT(generated->GetDefaultFromExpression().GetStored());
+
+        const auto dropDependency = session.ExecuteSchemeQuery("ALTER TABLE `/Root/table1` DROP COLUMN value;").GetValueSync();
+        UNIT_ASSERT(!dropDependency.IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(dropDependency.GetIssues().ToString(), "used by generated column");
+        executeScheme("ALTER TABLE `/Root/table1` DROP COLUMN s, DROP COLUMN value;");
+
+        const auto second = executeData("INSERT INTO `/Root/table1` (key, payload) VALUES (2u, 200ul);");
+        UNIT_ASSERT_C(second.IsSuccess(), second.GetIssues().ToString());
+        waitForRow(2);
+
+        const auto finalReplica = env.GetDescription("/Root/replica1");
+        UNIT_ASSERT_VALUES_EQUAL(finalReplica.GetPathDescription().GetTable().ColumnsSize(), 2);
+    }
+
     void CheckSourceDropIndex(NKikimrSchemeOp::EIndexType type, bool globalConsistency,
             bool schemaChanges = true, bool enableAfterCreation = false)
     {

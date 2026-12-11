@@ -562,13 +562,6 @@ void Rejection(EKind kind, bool finalized = true, bool rejectCleanup = false) {
     TSchemeBlocker application(runtime, IsOperation(operation));
     TSchemeBlocker cleanup(runtime, IsOperation(finalized
         ? NKikimrSchemeOp::ESchemeOpDropIndex : NKikimrSchemeOp::ESchemeOpCancelIndexBuild));
-    if (rejectCleanup) {
-        // Seed the base table directly after the original index was built. Only the
-        // replacement scan can insert this row into its implementation table.
-        const ui64 key = 1, value = 10;
-        UploadRow(runtime, test.Table, 0, {1}, {2}, {TCell::Make(key)}, {TCell::Make(value)});
-        UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, test.SchemeShard, test.Table), 1);
-    }
     const ui64 id = test.Start();
     runtime.WaitFor("rebuild application", [&] { return !application.empty(); }, TDuration::Seconds(60));
     test.CheckLive();
@@ -585,8 +578,6 @@ void Rejection(EKind kind, bool finalized = true, bool rejectCleanup = false) {
             } else {
                 tx->MutableApplyIndexBuild()->SetForReplication(true);
             }
-        } else if (rejectCleanup && IsOperation(NKikimrSchemeOp::ESchemeOpDropIndex)(ev)) {
-            ev->Get()->Record.MutableTransaction(0)->MutableDropIndex()->SetIndexName("missing");
         }
     });
     application.Stop().Unblock();
@@ -600,22 +591,37 @@ void Rejection(EKind kind, bool finalized = true, bool rejectCleanup = false) {
     test.Reboot();
     test.State(id, Ydb::Table::IndexBuildState::STATE_REJECTION);
     test.CheckLive();
-    cleanup.Stop().Unblock();
+    if (rejectCleanup) {
+        // Reject every delivery of the first cleanup transaction, including replays after reboot.
+        const auto firstCleanup = cleanup.front()->Get()->Record.GetTxId();
+        auto failFirst = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](auto& ev) {
+            if (ev->Get()->Record.GetTxId() == firstCleanup && IsOperation(NKikimrSchemeOp::ESchemeOpDropIndex)(ev)) {
+                ev->Get()->Record.MutableTransaction(0)->MutableDropIndex()->SetIndexName("missing");
+            }
+        });
+        TSchemeBlocker retry(runtime, [&](const auto& ev) {
+            return ev->Get()->Record.GetTxId() != firstCleanup && IsOperation(NKikimrSchemeOp::ESchemeOpDropIndex)(ev);
+        });
+        TBlockEvents<TEvSchemeShard::TEvNotifyTxCompletionResult> wakeup(runtime, [&](const auto& ev) {
+            return ev->Get()->Record.GetTxId() == firstCleanup;
+        });
+        cleanup.Stop().Unblock();
+        runtime.WaitFor("failed cleanup retry timer", [&] { return !wakeup.empty(); }, TDuration::Seconds(10));
+        test.Reboot();
+        wakeup.Stop().Unblock();
+        runtime.WaitFor("another cleanup transaction", [&] { return !retry.empty(); }, TDuration::Seconds(10));
+        test.State(id, Ydb::Table::IndexBuildState::STATE_REJECTION);
+        TestForgetBuildIndex(runtime, ++test.TxId, test.SchemeShard, test.Database, id, Ydb::StatusIds::PRECONDITION_FAILED);
+        test.Reboot();
+        retry.Stop().Unblock();
+    } else {
+        cleanup.Stop().Unblock();
+    }
     test.Wait(id, Ydb::Table::IndexBuildState::STATE_REJECTED);
     if (rejectCleanup) {
         TestForgetBuildIndex(runtime, ++test.TxId, test.SchemeShard, test.Database, id);
         test.Reboot();
-        const auto temporary = DescribePrivatePath(runtime, test.TemporaryPath(id));
-        TestDescribeResult(temporary, {NLs::PathExist, NLs::IndexState(NKikimrSchemeOp::EIndexStateReady)});
-        UNIT_ASSERT(temporary.GetPathDescription().GetTableIndex().GetIsRebuildShadow());
-        UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, test.SchemeShard, test.TemporaryPath(id) + "/indexImplTable"), 1);
-        UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, test.SchemeShard, test.IndexPath + "/indexImplTable"), 0);
-        auto retry = MakeIndex(kind, true);
-        retry.set_name(temporary.GetPathDescription().GetTableIndex().GetName());
-        test.Start(retry, true, Ydb::StatusIds::PRECONDITION_FAILED);
-        const auto live = DescribePrivatePath(runtime, test.IndexPath);
-        UNIT_ASSERT(!live.GetPathDescription().GetTableIndex().GetIsRebuildShadow());
-        test.CheckLive();
+        test.CheckFinished(id, false);
 
         TestUpgradeSubDomain(runtime, ++test.TxId, "/MyRoot", "Tenant");
         test.Env.TestWaitNotification(runtime, test.TxId);
@@ -627,9 +633,7 @@ void Rejection(EKind kind, bool finalized = true, bool rejectCleanup = false) {
         });
         RebootTablet(runtime, tenantSchemeShard, runtime.AllocateEdgeActor());
         const auto migrated = DescribePrivatePath(runtime, tenantSchemeShard, test.TemporaryPath(id));
-        TestDescribeResult(migrated, {NLs::PathExist, NLs::IndexState(NKikimrSchemeOp::EIndexStateReady)});
-        UNIT_ASSERT(migrated.GetPathDescription().GetTableIndex().GetIsRebuildShadow());
-        UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, tenantSchemeShard, test.TemporaryPath(id) + "/indexImplTable"), 1);
+        TestDescribeResult(migrated, {NLs::PathNotExist});
         const auto migratedLive = DescribePrivatePath(runtime, tenantSchemeShard, test.IndexPath);
         TestDescribeResult(migratedLive, {NLs::PathExist, NLs::IndexState(NKikimrSchemeOp::EIndexStateReady)});
         UNIT_ASSERT(!migratedLive.GetPathDescription().GetTableIndex().GetIsRebuildShadow());
@@ -670,8 +674,55 @@ Y_UNIT_TEST_SUITE(RebuildIndexLifecycle) {
 
 #undef REBUILD_INDEX_TESTS
 
-    Y_UNIT_TEST(RejectedCleanupPreservesShadowAfterForget) {
-        Rejection(EKind::Sync, true, true);
+    Y_UNIT_TEST(RejectedUniqueCleanupRetriesBeforeForget) {
+        Rejection(EKind::Unique, true, true);
+    }
+
+    Y_UNIT_TEST_FLAG(RejectedUniqueRebuildWaitsForReplayedCleanup, AfterPlan) {
+        TRebuildTest test(EKind::Unique);
+        auto& runtime = test.Runtime;
+        auto rejectMove = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](auto& ev) {
+            if (IsOperation(NKikimrSchemeOp::ESchemeOpMoveIndex)(ev)) {
+                ev->Get()->Record.MutableTransaction(0)->MutableMoveIndex()->SetAllowOverwrite(false);
+            }
+        });
+        TSchemeBlocker cleanup(runtime, IsOperation(NKikimrSchemeOp::ESchemeOpDropIndex));
+        const auto build = test.Start();
+        runtime.WaitFor("cleanup proposal", [&] { return !cleanup.empty(); });
+        auto& first = cleanup.front();
+        auto replay = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>();
+        replay->Record = first->Get()->Record;
+        const auto txId = replay->Record.GetTxId();
+        auto replayHandle = MakeHolder<IEventHandle>(first->Recipient, first->Sender, replay.Release(), 0, first->Cookie);
+        first->Get()->Record.MutableTransaction(0)->MutableDropIndex()->SetIndexName("missing");
+        TBlockEvents<TEvSchemeShard::TEvNotifyTxCompletionResult> stale(runtime, [&](const auto& ev) {
+            return ev->Get()->Record.GetTxId() == txId;
+        });
+        cleanup.Stop().Unblock();
+        runtime.WaitFor("rejected cleanup completion", [&] { return !stale.empty(); });
+
+        TBlockEvents<TEvDataShard::TEvProposeTransaction> dropping(runtime, [&](const auto& ev) {
+            return !AfterPlan && ev->Get()->Record.GetTxId() == txId;
+        });
+        const auto impl = DescribePrivatePath(runtime, test.TemporaryPath(build) + "/indexImplTable", true);
+        const auto implTablet = impl.GetPathDescription().GetTablePartitions(0).GetDatashardId();
+        TBlockEvents<TEvDataShard::TEvSchemaChanged> changed(runtime, [&](const auto& ev) {
+            return AfterPlan && ev->Get()->Record.GetTxId() == txId && ev->Get()->Record.GetOrigin() == implTablet;
+        });
+        runtime.Send(replayHandle.Release());
+        runtime.WaitFor("accepted cleanup reaches DataShard", [&] { return !dropping.empty() || !changed.empty(); });
+        if (AfterPlan) {
+            test.Env.SimulateSleep(runtime, TDuration::Seconds(2));
+            TestDescribeResult(DescribePrivatePath(runtime, test.TemporaryPath(build)), {NLs::PathNotExist});
+        }
+        stale.Stop().Unblock();
+        test.Env.SimulateSleep(runtime, TDuration::Seconds(2));
+        test.State(build, Ydb::Table::IndexBuildState::STATE_REJECTION);
+        TestForgetBuildIndex(runtime, ++test.TxId, test.SchemeShard, test.Database, build, Ydb::StatusIds::PRECONDITION_FAILED);
+        dropping.Stop().Unblock();
+        changed.Stop().Unblock();
+        test.Wait(build, Ydb::Table::IndexBuildState::STATE_REJECTED);
+        test.CheckFinished(build, false);
     }
 
     Y_UNIT_TEST(PreserveOwnerOfReplacedIndexPaths) {

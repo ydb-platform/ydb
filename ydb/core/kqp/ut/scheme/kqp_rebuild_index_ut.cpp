@@ -797,6 +797,44 @@ Y_UNIT_TEST_SUITE(KqpRebuildIndex) {
         testIndex("ByAsyncText", SecondaryIndex("ASYNC").Definition, false, {});
     }
 
+    Y_UNIT_TEST(RejectedUniqueRebuildReleasesConstraint) {
+        TKikimrRunner kikimr(RebuildSettings(false, true, true).SetEnableRebuildGlobalSyncIndexes(true));
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto db = kikimr.RunCall([&] { return kikimr.GetQueryClient(); });
+        auto run = [&](const TString& query) {
+            return kikimr.RunCall([&] {
+                return db.ExecuteQuery(query, TTxControl::NoTx(), NoRetryExecuteQuerySettings()).ExtractValueSync();
+            });
+        };
+        UNIT_ASSERT_C(run("CREATE TABLE Items (Id Uint64 NOT NULL, Tag Uint64, "
+            "INDEX idx GLOBAL UNIQUE ON (Tag), PRIMARY KEY (Id));").IsSuccess(), "create Items");
+        UNIT_ASSERT(run("INSERT INTO Items (Id, Tag) VALUES (1, 42);").IsSuccess());
+        ui64 rejectedCleanup = 0;
+        auto reject = runtime.AddObserver<NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction>([&](auto& ev) {
+            auto& record = ev->Get()->Record;
+            if (!record.TransactionSize()) {
+                return;
+            }
+            auto& op = *record.MutableTransaction(0);
+            if (op.GetInternal() && op.HasMoveIndex()) {
+                op.MutableMoveIndex()->SetAllowOverwrite(false);
+            } else if (op.GetInternal() && op.HasDropIndex() && (!rejectedCleanup || rejectedCleanup == record.GetTxId())) {
+                rejectedCleanup = record.GetTxId();
+                op.MutableDropIndex()->SetIndexName("missing");
+            }
+        });
+        auto rebuild = run("ALTER TABLE Items REBUILD INDEX idx;");
+        UNIT_ASSERT(!rebuild.IsSuccess());
+        UNIT_ASSERT(rejectedCleanup);
+        reject.Remove();
+        UNIT_ASSERT_VALUES_EQUAL(run("INSERT INTO Items (Id, Tag) VALUES (2, 42);").GetStatus(), EStatus::PRECONDITION_FAILED);
+        auto drop = run("ALTER TABLE Items DROP INDEX idx;");
+        UNIT_ASSERT_C(drop.IsSuccess(), drop.GetIssues().ToString());
+        auto insert = run("INSERT INTO Items (Id, Tag) VALUES (2, 42);");
+        UNIT_ASSERT_C(insert.IsSuccess(), insert.GetIssues().ToString());
+        CompareYson("[[1u];[2u]]", FormatResultSetYson(run("SELECT Id FROM Items ORDER BY Id;").GetResultSet(0)));
+    }
+
     Y_UNIT_TEST_OCTET(RepairInconsistentIndexWithConcurrentWrites, Unique, StreamWrite, UpdateDamagedRows) {
         TKikimrRunner kikimr(RebuildSettings(false, true, StreamWrite).SetEnableRebuildGlobalSyncIndexes(true));
         auto& runtime = *kikimr.GetTestServer().GetRuntime();

@@ -5068,6 +5068,19 @@ struct TSchemeShard::TIndexBuilder::TTxReplyProgress: public TTxShardReply<TEvDa
     }
 };
 
+// Keep the table lock until the replacement owned by this build is gone. In particular,
+// a Ready temporary UNIQUE index still participates in writes until the drop completes.
+static bool IsRebuildCleanup(const TIndexBuildInfo& build, TTxId txId) {
+    return txId == build.ApplyTxId && !build.RebuildIndexName.empty() && !build.IsBuildVectorIndex()
+        && (build.State == TIndexBuildInfo::EState::Cancellation_Applying || build.State == TIndexBuildInfo::EState::Rejection_Applying);
+}
+
+static bool HasOwnedRebuildShadow(TSchemeShard* ss, const TIndexBuildInfo& build) {
+    const auto shadow = TPath::Init(build.TablePathId, ss).Child(build.RebuildIndexName);
+    return shadow.IsResolved() && !shadow.IsDeleted()
+        && build.OwnsRebuildShadow(shadow->ParentPathId, shadow.LeafName(), shadow->CreateTxId);
+}
+
 struct TSchemeShard::TIndexBuilder::TTxReplyCompleted: public TSchemeShard::TIndexBuilder::TTxReply {
 private:
     TTxId CompletedTxId;
@@ -5121,16 +5134,25 @@ public:
 
         NIceDb::TNiceDb db(txc.DB);
 
-        if (txId == buildInfo.ApplyTxId && buildInfo.ApplyTxStatus == NKikimrScheme::StatusResourceExhausted
-            && (buildInfo.State == TIndexBuildInfo::EState::Cancellation_Applying || buildInfo.State == TIndexBuildInfo::EState::Rejection_Applying)
-            && !buildInfo.RebuildIndexName.empty() && buildInfo.IsBuildFulltextCompact()) {
-            Self->TxIdToIndexBuilds.erase(txId);
-            buildInfo.ApplyTxId = InvalidTxId;
-            buildInfo.ApplyTxStatus = NKikimrScheme::StatusSuccess;
-            buildInfo.ApplyTxDone = false;
-            Self->PersistBuildIndexApplyTx(db, buildInfo);
-            Progress(BuildId);
+        if (txId == buildInfo.ApplyTxId && buildInfo.ApplyTxDone && !buildInfo.RebuildIndexName.empty() && !buildInfo.IsBuildVectorIndex()) {
             return true;
+        }
+        if (IsRebuildCleanup(buildInfo, txId)) {
+            // A second delivery of the proposal may have been accepted since the first rejection.
+            const auto* op = Self->Operations.FindPtr(txId);
+            if ((op && !(*op)->IsReadyToNotify()) || Self->Publications.contains(txId)) {
+                Send(Self->SelfId(), MakeHolder<TEvSchemeShard::TEvNotifyTxCompletion>(ui64(txId)));
+                return true;
+            }
+            if (HasOwnedRebuildShadow(Self, buildInfo)) {
+                Self->TxIdToIndexBuilds.erase(txId);
+                buildInfo.ApplyTxId = InvalidTxId;
+                buildInfo.ApplyTxStatus = NKikimrScheme::StatusSuccess;
+                buildInfo.ApplyTxDone = false;
+                Self->PersistBuildIndexApplyTx(db, buildInfo);
+                Progress(BuildId);
+                return true;
+            }
         }
 
         switch (const auto state = buildInfo.State; state) {
@@ -5234,7 +5256,8 @@ public:
 
     void DoComplete(const TActorContext& ctx) override {
         if (RetryCleanupTx) {
-            ctx.Schedule(TDuration::Seconds(1), new TEvSchemeShard::TEvNotifyTxCompletionResult(ui64(RetryCleanupTx)));
+            ctx.Schedule(TDuration::Seconds(1), std::make_unique<IEventHandle>(Self->SelfId(), Self->SelfId(),
+                new TEvSchemeShard::TEvNotifyTxCompletion(ui64(RetryCleanupTx))));
         }
     }
 
@@ -5314,9 +5337,10 @@ public:
             return true;
         };
 
-        if (record.GetStatus() == NKikimrScheme::StatusResourceExhausted
-            && (state == TIndexBuildInfo::EState::Cancellation_Applying || state == TIndexBuildInfo::EState::Rejection_Applying)
-            && !buildInfo.RebuildIndexName.empty() && buildInfo.IsBuildFulltextCompact() && txId == buildInfo.ApplyTxId) {
+        if (txId == buildInfo.ApplyTxId && buildInfo.ApplyTxDone && !buildInfo.RebuildIndexName.empty() && !buildInfo.IsBuildVectorIndex()) {
+            return true;
+        }
+        if (record.GetStatus() != NKikimrScheme::StatusAccepted && IsRebuildCleanup(buildInfo, txId)) {
             buildInfo.ApplyTxStatus = record.GetStatus();
             Self->PersistBuildIndexApplyTx(db, buildInfo);
             RetryCleanupTx = txId;

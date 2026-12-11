@@ -3837,11 +3837,13 @@ void TPartitionFixture::TestOffsetsSnapshotSendInterval(bool clientModifications
 
     TVector<NKikimrPQ::TReplicationDataPayload> payloads;
     TInstant firstSnapshotTime;
+    TInstant lastSnapshotTime;
     TTestActorRuntimeBase::TEventFilter prevFilter;
     prevFilter = Ctx->Runtime->SetEventFilter([&](TTestActorRuntimeBase& runtime, TAutoPtr<IEventHandle>& event) {
         if (event->GetTypeRewrite() == TEvPersQueue::TEvReplicationData::EventType) {
+            lastSnapshotTime = runtime.GetCurrentTime();
             if (payloads.empty()) {
-                firstSnapshotTime = runtime.GetCurrentTime();
+                firstSnapshotTime = lastSnapshotTime;
             }
             auto& payload = payloads.emplace_back();
             UNIT_ASSERT(payload.ParseFromString(event->Get<TEvPersQueue::TEvReplicationData>()->Record.GetPayload()));
@@ -3879,13 +3881,18 @@ void TPartitionFixture::TestOffsetsSnapshotSendInterval(bool clientModifications
             const auto sendTime = firstSnapshotTime + step * (offset == 5 ? 5 : offset - 1);
             UNIT_ASSERT(Ctx->Runtime->GetCurrentTime() <= sendTime);
             Ctx->Runtime->UpdateCurrentTime(sendTime);
+            const auto previousSnapshotTime = lastSnapshotTime;
             persistOffset(offset);
-            UNIT_ASSERT_VALUES_EQUAL(Ctx->Runtime->GetCurrentTime(), sendTime);
             UNIT_ASSERT_VALUES_EQUAL(payloads.size(), offset);
+            // Dispatch may advance the clock; check the actual send times and interval boundaries.
+            UNIT_ASSERT(lastSnapshotTime - previousSnapshotTime < interval);
             UNIT_ASSERT_VALUES_EQUAL(payloads.back().GetOffsetsByConsumers().at("reader"), offset);
             if (offset < 5) {
+                UNIT_ASSERT(lastSnapshotTime - firstSnapshotTime < interval);
                 UNIT_ASSERT_VALUES_EQUAL(payloads.back().GetOffsetsByConsumers().size(), 1);
                 UNIT_ASSERT(!payloads.back().HasConfig());
+            } else {
+                UNIT_ASSERT(lastSnapshotTime - firstSnapshotTime > interval);
             }
         }
     } else {

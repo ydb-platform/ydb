@@ -1,5 +1,7 @@
 #include "kqp_scan_fetcher_actor.h"
 
+#include <ydb/library/formats/arrow/protos/ssa.pb.h>
+
 #include <ydb/core/actorlib_impl/long_timer.h>
 #include <ydb/library/formats/arrow/arrow_helpers.h>
 #include <ydb/library/formats/arrow/size_calcer.h>

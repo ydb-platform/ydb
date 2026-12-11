@@ -10,45 +10,19 @@ IF (OS_WINDOWS)
 ENDIF()
 
 SRCS(
-    alloc.proto
-    auth.proto
     backup.proto
-    base.proto
-    bind_channel_storage_pool.proto
     blob_checker.proto
     blob_depot.proto
-    blob_depot_config.proto
-    blobstorage.proto
-    blobstorage_base.proto
-    blobstorage_base3.proto
-    blobstorage_config.proto
-    blobstorage_ddisk.proto
     blobstorage_ddisk_internal.proto
-    blobstorage_disk.proto
-    blobstorage_disk_color.proto
     blobstorage_distributed_config.proto
-    blobstorage_pdisk_config.proto
-    blobstorage_vdisk_config.proto
     blobstorage_vdisk_internal.proto
-    blockstore_config.proto
-    bootstrap.proto
     bootstrapper.proto
-    bridge.proto
     bridge_storage.proto
-    change_exchange.proto
-    channel_purpose.proto
-    cms.proto
     cluster_state_info.proto
-    compaction.proto
-    compile_service_config.proto
-    config.proto
-    config_metrics.proto
-    config_units.proto
     console.proto
     console_base.proto
     console_config.proto
     console_tenant.proto
-    counters.proto
     counters_backup.proto
     counters_blob_depot.proto
     counters_bs_controller.proto
@@ -65,7 +39,6 @@ SRCS(
     counters_node_broker.proto
     counters_pq.proto
     counters_replication.proto
-    counters_schemeshard.proto
     counters_sequenceshard.proto
     counters_statistics_aggregator.proto
     counters_sysview_processor.proto
@@ -73,108 +46,53 @@ SRCS(
     counters_tx_allocator.proto
     counters_tx_proxy.proto
     counters_wasm_compile_controller.proto
-    data_events.proto
-    data_format_settings.proto
-    data_integrity_trails.proto
     database_basic_sausage_metainfo.proto
     datashard_backup.proto
-    datashard_config.proto
-    datashard_load.proto
     db_metadata_cache.proto
-    drivemodel.proto
     export.proto
     external_sources.proto
-    feature_flags.proto
-    filestore_config.proto
-    flat_scheme_op.proto
     analyze_operation.proto
+    describe_scheme_result.proto
     flat_tx_scheme.proto
-    follower_group.proto
-    forced_compaction.proto
-    fs_settings.proto
     grpc.proto
     grpc_pq_old.proto
     grpc_status_proxy.proto
     health.proto
-    hive.proto
-    http_config.proto
     import.proto
-    index_builder.proto
     kafka.proto
     kesus.proto
-    key.proto
-    kqp_compile_settings.proto
-    kqp_tablemetadata.proto
-    kqp.proto
-    kqp_physical.proto
-    kqp_physical_types.proto
-    kqp_table_sink.proto
-    kqp_stats.proto
     kqp_lookup_source.proto
     labeled_counters.proto
-    load_test.proto
-    local.proto
-    long_tx_service_config.proto
     long_tx_service.proto
     maintenance.proto
-    memory_controller_config.proto
-    memory_stats.proto
     metrics.proto
-    metrics_config.proto
     minikql_engine.proto
     mon.proto
     msgbus.proto
     msgbus_health.proto
-    msgbus_kv.proto
     msgbus_pq.proto
-    netclassifier.proto
-    node_broker.proto
-    node_limits.proto
-    node_whiteboard.proto
     pdiskfit.proto
-    pqconfig.proto
     pqdata_deferred_publish_destination.proto
     pqdata_mlp.proto
     pqdata_transaction.proto
     pqevents_global.proto
     profiler.proto
-    query_stats.proto
     reassign_tablets.proto
-    recoveryshard_config.proto
-    replication.proto
-    resource_broker.proto
-    s3_settings.proto
     scheme_board.proto
     scheme_board_mon.proto
     scheme_log.proto
     scheme_type_metadata.proto
     scheme_type_operation.proto
-    schemeshard_config.proto
     serverless_proxy_config.proto
-    set_column_constraint.proto
-    shared_cache.proto
     sqs.proto
     statestorage.proto
     statistics.proto
-    stream.proto
-    subdomains.proto
     sys_view.proto
-    sys_view_types.proto
-    table_metrics_settings.proto
-    table_service_config.proto
-    table_stats.proto
-    tablet.proto
-    tablet_counters.proto
     tablet_counters_aggregator.proto
-    tablet_database.proto
     tablet_pipe.proto
     tablet_tracing_signals.proto
     tablet_tx.proto
-    tenant_pool.proto
-    tenant_slot_broker.proto
     test_shard.proto
-    test_shard_control.proto
-    tracing.proto
     tx.proto
     tx_columnshard.proto
     tx_datashard.proto
@@ -182,12 +100,8 @@ SRCS(
     tx_proxy.proto
     tx_scheme.proto
     tx_sequenceshard.proto
-    whiteboard_disk_states.proto
-    whiteboard_flags.proto
-    workload_manager_config.proto
     ydb_result_set_old.proto
     ydb_table_impl.proto
-    yql_translation_settings.proto
 )
 
 GENERATE_ENUM_SERIALIZATION(blobstorage_pdisk_config.pb.h)
@@ -195,6 +109,7 @@ GENERATE_ENUM_SERIALIZATION(datashard_load.pb.h)
 GENERATE_ENUM_SERIALIZATION(shared_cache.pb.h)
 
 PEERDIR(
+    ydb/core/protos/config
     ydb/core/config/protos
     ydb/core/nbs/cloud/blockstore/tools/testing/loadtest/lib/protos
     ydb/core/fq/libs/config/protos

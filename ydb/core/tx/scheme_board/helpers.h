@@ -1,7 +1,7 @@
 #pragma once
 
 #include <ydb/core/base/statestorage.h>
-#include <ydb/core/protos/flat_tx_scheme.pb.h>
+#include <ydb/core/protos/describe_scheme_result.pb.h>
 #include <ydb/core/protos/scheme_board.pb.h>
 #include <ydb/core/scheme/scheme_pathid.h>
 

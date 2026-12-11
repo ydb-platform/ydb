@@ -7,7 +7,7 @@
 
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/protos/base.pb.h>
-#include <ydb/core/protos/flat_tx_scheme.pb.h>
+#include <ydb/core/protos/describe_scheme_result.pb.h>
 
 #include <ydb/library/actors/core/actor.h>
 #include <ydb/library/actors/core/event.h>

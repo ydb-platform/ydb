@@ -5,7 +5,7 @@
 #include <ydb/core/base/defs.h>
 #include <ydb/core/base/events.h>
 #include <ydb/core/scheme/scheme_pathid.h>
-#include <ydb/core/protos/flat_tx_scheme.pb.h>
+#include <ydb/core/protos/describe_scheme_result.pb.h>
 #include <ydb/core/tx/replication/common/worker_id.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 

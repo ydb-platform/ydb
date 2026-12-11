@@ -74,8 +74,9 @@ class TestYdbWorkload(StressFixture):
                 for index, output_topic in enumerate(output_topics):
                     query_name = f"partition_growth/query_{index}"
                     source = f"`partition_growth_source`.`{input_topic}`" if index % 2 else f"`{input_topic}`"
+                    # Resolve the sink only after its schema operation has completed.
+                    pool.execute_with_retries(f"CREATE TOPIC `{output_topic}` (CONSUMER {consumer});")
                     pool.execute_with_retries(f"""
-                        CREATE TOPIC `{output_topic}` (CONSUMER {consumer});
                         CREATE STREAMING QUERY `{query_name}` AS DO BEGIN
                             INSERT INTO `{output_topic}` SELECT Data FROM {source};
                         END DO;

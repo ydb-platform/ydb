@@ -46,7 +46,7 @@ results = retriever.retrieve("What search modes does YDB support?")
 | `index_config_clusters` | `128` | Number of k-means clusters at the first level and within each parent cluster at deeper levels. |
 | `index_tree_search_top_size` | `None` | Number of nearest clusters to search at each level. With `None`, the server default applies. A higher value can improve recall and increases the amount of data read. |
 
-The first query that needs a vector index creates it if it is missing and waits until it is ready. Index build settings apply to new or rebuilt indexes. Use `store.rebuild_vector_index()` to [rebuild an index](../../dev/vector-indexes.md#rebuild) with new settings. If index rebuilding is disabled on your test server, set `feature_flags.enable_rebuild_index` to `true`.
+The first query that needs a vector index creates it if it is missing and waits until it is ready. Index build settings apply to new or rebuilt indexes. Use `store.rebuild_vector_index()` to [rebuild an index](../../dev/vector-indexes.md#rebuild) with new settings.
 
 ### Full-text search with BM25 {#fulltext-search}
 
@@ -83,17 +83,6 @@ results = retriever.retrieve("What search modes does YDB support?")
 
 On the first hybrid query, the integration creates any missing indexes and waits until they are ready. {{ ydb-short-name }} returns fragments in combined rank order. The integration returns no numeric combined score.
 
-### Server configuration {#server-configuration}
-
-The store uses a `Utf8` primary key. For BM25, the server must support [full-text indexes on this key type](../../dev/fulltext-indexes.md). For hybrid search, the server must also support [`HybridRank`](../../dev/hybrid-search.md). If these features are disabled in your version, enable them in the server configuration for your test cluster. The `enable_fulltext_index_row_id` flag is sufficient for full-text search alone.
-
-```yaml
-feature_flags:
-  enable_fulltext_index_row_id: true
-table_service_config:
-  enable_hybrid_search: true
-```
-
 ### Metadata filters {#metadata-filters}
 
 Pass LlamaIndex `MetadataFilters` as `filters` to `index.as_retriever()` in any search mode. For example, to search only fragments whose metadata contains `source="guide"`, use an equality filter.
@@ -111,8 +100,6 @@ Filters work on top-level metadata keys. You can compare values, test membership
 | --- | --- | --- |
 | `indexed_metadata_keys` | `None` | Pairs of metadata keys and filter value types (`Utf8`, `Int64`, or `Double`), for example `{"source": "Utf8"}`. Use this setting to allow an index to accelerate eligible predicates on these keys. |
 | `metadata_index_name` | `llamaindex_metadata_index` | Name of the shared [JSON index](../../dev/json-indexes.md) on the metadata column. The first filter on a configured key creates or reuses this index. |
-
-If JSON indexing and automatic index selection are disabled, set `feature_flags.enable_json_index` and `feature_flags.enable_json_index_auto_select` to `true`. For an index on a table with a `Utf8` primary key, also enable `feature_flags.enable_fulltext_index_row_id` where required.
 
 Hybrid search applies metadata and ID filters after combining candidates. It may return fewer than `hybrid_top_k` results. For selective filters, increase the two branch candidate counts.
 

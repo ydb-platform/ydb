@@ -36,8 +36,8 @@ from github_actions.state import (
     load_watermark,
     record_failure,
     save_export_cursors,
-    save_failed_runs,
-    save_open_runs,
+    save_failed_runs_merged,
+    save_open_runs_merged,
 )
 
 BUILD_PRESET_RE = re.compile(
@@ -182,11 +182,19 @@ OVERLAP = timedelta(minutes=30)
 OPEN_RUN_LOOKBACK = timedelta(hours=24)
 
 
-def completed_since(hours: int, last_export: Optional[datetime] = None) -> datetime:
-    """Start of the GitHub `created` window. Cold start uses `--hours`; else cursor − 30m."""
-    now = datetime.now(timezone.utc)
+def completed_since(
+    hours: int,
+    last_export: Optional[datetime] = None,
+    *,
+    now: Optional[datetime] = None,
+) -> datetime:
+    """Start of the GitHub `created` window. Cold start uses `--hours`; else cursor − 30m.
+
+    Pass a fixed `now` (export start) so multi-workflow runs share one lookback bound.
+    """
+    clock = now or datetime.now(timezone.utc)
     if last_export is None:
-        return now - timedelta(hours=hours)
+        return clock - timedelta(hours=hours)
     return last_export - OVERLAP
 
 
@@ -434,26 +442,26 @@ def list_jobs_for_runs(
     org: str,
     repo: str,
     runs: List[Dict[str, Any]],
-) -> Dict[int, Optional[List[Dict[str, Any]]]]:
-    """REST jobs per run/attempt. None → queue in failed_runs."""
-    by_id: Dict[int, Optional[List[Dict[str, Any]]]] = {}
+) -> Dict[tuple, Optional[List[Dict[str, Any]]]]:
+    """REST jobs keyed by (run_id, attempt). None → queue in failed_runs."""
+    by_ref: Dict[tuple, Optional[List[Dict[str, Any]]]] = {}
     for run in runs:
         ref = run_ref(run)
         if ref is None:
             continue
         run_id, attempt = ref
         try:
-            by_id[run_id] = list_run_jobs(org, repo, run_id, attempt=attempt)
+            by_ref[ref] = list_run_jobs(org, repo, run_id, attempt=attempt)
         except RateLimitExhausted:
             raise
         except NotFound:
             print(f"Run {run_id} is gone, not retrying")
-            by_id[run_id] = []
+            by_ref[ref] = []
         except Exception as exc:  # noqa: BLE001 — caller queues retry
             print(f"Warning: failed to list jobs for run {run_id}: {exc}")
-            by_id[run_id] = None
+            by_ref[ref] = None
         time.sleep(0.02)
-    return by_id
+    return by_ref
 
 
 def pull_requests_have_target(pulls: Any) -> bool:
@@ -665,15 +673,24 @@ def collect_rows(
         if not ready:
             continue
         try:
-            jobs_by_id = list_jobs_for_runs(org, repo, ready)
-        except RateLimitExhausted:
-            raise
+            jobs_by_ref = list_jobs_for_runs(org, repo, ready)
+        except RateLimitExhausted as exc:
+            print(
+                f"Collected {len(rows)} metric rows from {run_count} workflow runs "
+                "before rate limit"
+            )
+            raise RateLimitExhausted(
+                exc.remaining,
+                exc.reset_at,
+                resource=exc.resource,
+                partial_rows=rows,
+            ) from exc
         for run in ready:
             ref = run_ref(run)
             if ref is None:
                 continue
             run_id, attempt = ref
-            jobs = jobs_by_id.get(run_id)
+            jobs = jobs_by_ref.get(ref)
             if jobs is None:
                 print(f"Warning: no jobs payload for run {run_id}, queued for retry")
                 if failed is not None and not record_failure(failed, ref):
@@ -744,7 +761,11 @@ def parse_args(argv=None) -> argparse.Namespace:
         "--hours",
         type=_parse_hours,
         default=2,
-        help=f"Cold-start lookback in hours ({HOURS_MIN}..{HOURS_MAX}, default 2)",
+        help=(
+            f"Lookback hours ({HOURS_MIN}..{HOURS_MAX}, default 2). "
+            "Used for workflow=all and cold start without a cursor/watermark; "
+            "named workflows with a cursor use cursor−30m instead."
+        ),
     )
     parser.add_argument("--table-path", default=None)
     return parser.parse_args(argv)
@@ -843,17 +864,18 @@ def since_for_workflow(
     is_default_allowlist: bool,
     cursors: Dict[str, datetime],
     last_export: Optional[datetime],
+    now: Optional[datetime] = None,
 ) -> datetime:
     if export_all:
-        return completed_since(hours, None)
+        return completed_since(hours, None, now=now)
     if workflow in cursors:
-        return completed_since(hours, cursors[workflow])
+        return completed_since(hours, cursors[workflow], now=now)
     # Allowlist files keep the legacy watermark even for a named --workflow export.
     if workflow in DEFAULT_METRICS_WORKFLOWS and last_export is not None:
-        return completed_since(hours, last_export)
+        return completed_since(hours, last_export, now=now)
     if is_default_allowlist:
-        return completed_since(hours, last_export)
-    return completed_since(hours, None)
+        return completed_since(hours, last_export, now=now)
+    return completed_since(hours, None, now=now)
 
 
 def main(argv=None) -> int:
@@ -891,6 +913,8 @@ def main(argv=None) -> int:
             )
             return 1
         wm = last_export if watermark_ok else None
+        failed_baseline = dict(failed)
+        open_baseline = list(open_runs)
         window_starts = [
             since_for_workflow(
                 wf,
@@ -899,10 +923,15 @@ def main(argv=None) -> int:
                 is_default_allowlist=is_default_allowlist,
                 cursors=cursors,
                 last_export=wm,
+                now=started_at,
             )
             for wf in workflows
         ]
-        since = min(window_starts) if window_starts else completed_since(args.hours, None)
+        since = (
+            min(window_starts)
+            if window_starts
+            else completed_since(args.hours, None, now=started_at)
+        )
         exported, known_jobs = exported_ids(since, table_path=args.table_path)
         print(
             f"Exporting {args.org}/{args.repo} workflows={workflows} "
@@ -927,6 +956,7 @@ def main(argv=None) -> int:
                     is_default_allowlist=is_default_allowlist,
                     cursors=cursors,
                     last_export=wm,
+                    now=started_at,
                 )
                 wf_ok = True
                 try:
@@ -993,6 +1023,8 @@ def main(argv=None) -> int:
             rows.extend(held_rows)
         except RateLimitExhausted as exc:
             rate_limited = True
+            if getattr(exc, "partial_rows", None):
+                rows.extend(exc.partial_rows)
             held = [ref for ref in previous if ref not in still_open]
             print(f"Warning: {exc}; stopping early and keeping cursors")
         pending = open_runs_to_save(still_open, held, previous, list_failed or rate_limited, exported)
@@ -1007,11 +1039,16 @@ def main(argv=None) -> int:
                 return 1
         else:
             print("No GitHub job metric rows to upload")
-        state_ok = save_open_runs(pending)
-        if not state_ok and pending:
-            print("Warning: in-progress runs stay on the previous open-run list")
-        if not save_failed_runs(failed):
-            state_ok = False
+        # workflow=all is a backfill: do not clobber the scheduler's open/failed queues.
+        if export_all:
+            state_ok = True
+            print("Backfill=all: leaving open_runs/failed_runs untouched")
+        else:
+            state_ok = save_open_runs_merged(pending, open_baseline)
+            if not state_ok and pending:
+                print("Warning: in-progress runs stay on the previous open-run list")
+            if not save_failed_runs_merged(failed, failed_baseline):
+                state_ok = False
         if advanced and not rate_limited and state_ok:
             merged = dict(cursors)
             merged.update(advanced)
@@ -1022,6 +1059,9 @@ def main(argv=None) -> int:
             print("Cursors left in place: workflow=all is a backfill")
         elif list_failed or rate_limited or not state_ok:
             print("Cursors left in place: this window was not fully exported")
+        if rate_limited:
+            print("Error: export interrupted by rate limit; window incomplete", file=sys.stderr)
+            return 1
         if list_failed and uploaded == 0 and not rows:
             return 1
         return 0

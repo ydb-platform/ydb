@@ -161,6 +161,29 @@ def save_open_runs(refs: List[RunRef], table_path: Optional[str] = None) -> bool
     )
 
 
+def save_open_runs_merged(
+    pending: List[RunRef],
+    baseline: List[RunRef],
+    table_path: Optional[str] = None,
+) -> bool:
+    """Write pending open refs without dropping refs another exporter just added."""
+    remote, ok = load_open_runs(table_path)
+    if not ok:
+        return False
+    baseline_set = set(baseline)
+    merged: List[RunRef] = []
+    seen = set()
+    for ref in pending:
+        if ref not in seen:
+            merged.append(ref)
+            seen.add(ref)
+    for ref in remote:
+        if ref not in baseline_set and ref not in seen:
+            merged.append(ref)
+            seen.add(ref)
+    return save_open_runs(merged, table_path)
+
+
 def load_failed_runs(table_path: Optional[str] = None) -> Tuple[Dict[RunRef, int], bool]:
     payload, ok = read_state(FAILED_RUNS_KEY, table_path)
     if not ok:
@@ -187,6 +210,26 @@ def save_failed_runs(failed: Dict[RunRef, int], table_path: Optional[str] = None
         for (run_id, attempt), tries in sorted(failed.items())
     ]
     return write_state(FAILED_RUNS_KEY, {"runs": runs}, table_path)
+
+
+def save_failed_runs_merged(
+    local: Dict[RunRef, int],
+    baseline: Dict[RunRef, int],
+    table_path: Optional[str] = None,
+) -> bool:
+    """Merge with the current row so a concurrent exporter's new retries survive."""
+    remote, ok = load_failed_runs(table_path)
+    if not ok:
+        return False
+    merged = dict(local)
+    for ref, tries in remote.items():
+        if ref not in baseline:
+            merged[ref] = max(merged.get(ref, 0), tries)
+        elif ref not in local and tries > baseline.get(ref, 0):
+            merged[ref] = tries
+        elif ref in local:
+            merged[ref] = max(local[ref], tries)
+    return save_failed_runs(merged, table_path)
 
 
 def record_failure(failed: Dict[RunRef, int], ref: RunRef) -> bool:

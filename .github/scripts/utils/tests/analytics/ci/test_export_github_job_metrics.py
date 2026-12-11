@@ -218,6 +218,11 @@ class CompletedSinceTest(unittest.TestCase):
         self.assertGreater(delta.total_seconds(), 2 * 3600 - 5)
         self.assertLess(delta.total_seconds(), 2 * 3600 + 5)
 
+    def test_cold_start_uses_fixed_now(self):
+        clock = datetime(2026, 12, 11, 10, 0, tzinfo=timezone.utc)
+        since = completed_since(2, None, now=clock)
+        self.assertEqual(since, clock - timedelta(hours=2))
+
     def test_watermark_is_last_export_minus_30m_even_when_old(self):
         """No lookback floor: an export that was down for days resumes where it stopped."""
         for last in (
@@ -252,7 +257,7 @@ class CompletedSinceTest(unittest.TestCase):
 
     def test_unreadable_open_runs_refuse_to_export(self):
         with self._missing_state_patch(open_ok=False), patch.object(
-            export_github_job_metrics, "save_open_runs"
+            export_github_job_metrics, "save_open_runs_merged"
         ) as save_open, patch.object(
             export_github_job_metrics, "save_export_cursors"
         ) as save_cursors:
@@ -613,9 +618,23 @@ class ListJobsForRunsTest(unittest.TestCase):
 
         with patch.object(export_github_job_metrics, "list_run_jobs", fake_jobs):
             out = list_jobs_for_runs("ydb-platform", "ydb", runs)
-        self.assertEqual(out[1][0]["id"], 10)
-        self.assertEqual(out[2][0]["id"], 20)
+        self.assertEqual(out[(1, 1)][0]["id"], 10)
+        self.assertEqual(out[(2, 3)][0]["id"], 20)
         self.assertEqual(calls, [(1, 1), (2, 3)])
+
+    def test_keeps_jobs_for_distinct_attempts_of_same_run(self):
+        runs = [
+            {"id": 7, "run_attempt": 1},
+            {"id": 7, "run_attempt": 2},
+        ]
+
+        def fake_jobs(org, repo, run_id, per_page=100, attempt=None):
+            return [{"id": attempt, "steps": []}]
+
+        with patch.object(export_github_job_metrics, "list_run_jobs", fake_jobs):
+            out = list_jobs_for_runs("ydb-platform", "ydb", runs)
+        self.assertEqual(out[(7, 1)][0]["id"], 1)
+        self.assertEqual(out[(7, 2)][0]["id"], 2)
 
 
 class HoursArgTest(unittest.TestCase):
@@ -644,7 +663,7 @@ class SinceForWorkflowTest(unittest.TestCase):
 
     def test_non_allowlist_file_uses_hours(self):
         wm = datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)
-        before = datetime.now(timezone.utc)
+        clock = datetime(2026, 12, 11, 12, 0, tzinfo=timezone.utc)
         since = since_for_workflow(
             "docs_preview.yaml",
             2,
@@ -652,10 +671,9 @@ class SinceForWorkflowTest(unittest.TestCase):
             is_default_allowlist=False,
             cursors={},
             last_export=wm,
+            now=clock,
         )
-        after = datetime.now(timezone.utc)
-        self.assertGreaterEqual(since, before - timedelta(hours=2, seconds=2))
-        self.assertLessEqual(since, after - timedelta(hours=2, seconds=-2))
+        self.assertEqual(since, clock - timedelta(hours=2))
 
 
 class BisectChunksTest(unittest.TestCase):
@@ -708,7 +726,7 @@ class CollectRowsFailureTest(unittest.TestCase):
         ), patch.object(
             export_github_job_metrics,
             "list_jobs_for_runs",
-            return_value={5: None},
+            return_value={(5, 1): None},
         ), patch.object(
             export_github_job_metrics, "created_chunks", return_value=[(
                 datetime.now(timezone.utc) - timedelta(hours=1),
@@ -720,6 +738,67 @@ class CollectRowsFailureTest(unittest.TestCase):
             )
         self.assertEqual(rows, [])
         self.assertEqual(failed, {(5, 1): 1})
+
+    def test_rate_limit_keeps_partial_rows(self):
+        def make_run(run_id):
+            return {
+                "id": run_id,
+                "run_attempt": 1,
+                "event": "push",
+                "name": "PR-check",
+                "head_sha": "abc",
+                "head_branch": "main",
+                "html_url": f"https://example.test/run/{run_id}",
+            }
+
+        job = {
+            "id": 50,
+            "name": "build",
+            "started_at": "2026-09-28T10:00:00Z",
+            "completed_at": "2026-09-28T10:05:00Z",
+            "conclusion": "success",
+            "steps": [],
+        }
+        chunks = [
+            (datetime(2026, 12, 1, tzinfo=timezone.utc), datetime(2026, 12, 1, 6, tzinfo=timezone.utc)),
+            (datetime(2026, 12, 1, 6, tzinfo=timezone.utc), datetime(2026, 12, 1, 12, tzinfo=timezone.utc)),
+        ]
+        chunk_runs = {
+            chunks[0]: [make_run(5)],
+            chunks[1]: [make_run(6)],
+        }
+        calls = {"n": 0}
+
+        def fake_bisect(org, repo, workflow, start, end):
+            return chunk_runs[(start, end)]
+
+        def fake_jobs(org, repo, runs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return {(5, 1): [job]}
+            raise RateLimitExhausted(0, None)
+
+        with patch.object(
+            export_github_job_metrics, "created_chunks", return_value=chunks
+        ), patch.object(
+            export_github_job_metrics, "_list_completed_runs_bisect", fake_bisect
+        ), patch.object(
+            export_github_job_metrics, "list_jobs_for_runs", fake_jobs
+        ), patch.object(
+            export_github_job_metrics, "attach_pull_requests", side_effect=lambda o, r, run: run
+        ):
+            with self.assertRaises(RateLimitExhausted) as ctx:
+                export_github_job_metrics.collect_rows(
+                    "ydb-platform",
+                    "ydb",
+                    "pr_check.yml",
+                    datetime(2026, 12, 1, tzinfo=timezone.utc),
+                    set(),
+                    {},
+                    created_until=datetime(2026, 12, 1, 12, tzinfo=timezone.utc),
+                )
+        self.assertTrue(ctx.exception.partial_rows)
+        self.assertEqual(ctx.exception.partial_rows[0]["run_id"], 5)
 
 
 class CursorDisciplineTest(unittest.TestCase):
@@ -764,8 +843,8 @@ class CursorDisciplineTest(unittest.TestCase):
             collect_rows=collect,
             export_held_runs=lambda *a, **k: ([], []),
             upload_rows=lambda *a, **k: uploaded,
-            save_open_runs=lambda *a, **k: True,
-            save_failed_runs=lambda *a, **k: True,
+            save_open_runs_merged=lambda *a, **k: True,
+            save_failed_runs_merged=lambda *a, **k: True,
             save_export_cursors=lambda *a, **k: True,
             fetch_rate_limit=lambda *a, **k: {
                 "core": {"remaining": 5000, "limit": 5000, "reset": 0},
@@ -784,9 +863,15 @@ class CursorDisciplineTest(unittest.TestCase):
     def test_workflow_all_does_not_advance_cursors(self):
         with self._patch_main(wanted=["all"], workflows=["pr_check.yml"]), patch.object(
             export_github_job_metrics, "save_export_cursors", return_value=True
-        ) as save_cursors:
+        ) as save_cursors, patch.object(
+            export_github_job_metrics, "save_open_runs_merged"
+        ) as save_open, patch.object(
+            export_github_job_metrics, "save_failed_runs_merged"
+        ) as save_failed:
             self.assertEqual(export_github_job_metrics.main([]), 0)
         save_cursors.assert_not_called()
+        save_open.assert_not_called()
+        save_failed.assert_not_called()
 
     def test_listing_failure_keeps_cursors(self):
         with self._patch_main(collect_raises=RuntimeError("boom")), patch.object(
@@ -799,7 +884,7 @@ class CursorDisciplineTest(unittest.TestCase):
         with self._patch_main(collect_raises=RateLimitExhausted(0, None)), patch.object(
             export_github_job_metrics, "save_export_cursors"
         ) as save_cursors:
-            self.assertEqual(export_github_job_metrics.main([]), 0)
+            self.assertEqual(export_github_job_metrics.main([]), 1)
         save_cursors.assert_not_called()
 
     def test_failed_upload_keeps_cursors_and_reports(self):
@@ -811,7 +896,7 @@ class CursorDisciplineTest(unittest.TestCase):
 
     def test_failed_retry_state_keeps_cursors(self):
         with self._patch_main(), patch.object(
-            export_github_job_metrics, "save_failed_runs", return_value=False
+            export_github_job_metrics, "save_failed_runs_merged", return_value=False
         ), patch.object(
             export_github_job_metrics, "save_export_cursors"
         ) as save_cursors:
@@ -899,6 +984,30 @@ class ExportCursorsTest(unittest.TestCase):
             cursors, ok = state.load_export_cursors()
         self.assertEqual(cursors, {})
         self.assertFalse(ok)
+
+
+class MergedStateWriteTest(unittest.TestCase):
+    def test_failed_merge_keeps_concurrent_retry(self):
+        baseline = {(7, 1): 1}
+        local = {}  # this exporter cleared everything it knew
+        remote = {(7, 1): 1, (9, 1): 1}  # concurrent writer added (9,1)
+        with patch.object(state, "load_failed_runs", return_value=(remote, True)), patch.object(
+            state, "save_failed_runs", return_value=True
+        ) as save:
+            self.assertTrue(state.save_failed_runs_merged(local, baseline))
+        saved = save.call_args[0][0]
+        self.assertEqual(saved[(9, 1)], 1)
+        self.assertNotIn((7, 1), saved)
+
+    def test_open_merge_keeps_concurrent_ref(self):
+        baseline = [(1, 1)]
+        pending = [(2, 1)]
+        remote = [(1, 1), (3, 1)]
+        with patch.object(state, "load_open_runs", return_value=(remote, True)), patch.object(
+            state, "save_open_runs", return_value=True
+        ) as save:
+            self.assertTrue(state.save_open_runs_merged(pending, baseline))
+        self.assertEqual(save.call_args[0][0], [(2, 1), (3, 1)])
 
 
 if __name__ == "__main__":

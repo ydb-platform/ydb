@@ -12,12 +12,15 @@ on:
         type: string
         default: ""
       hours:
-        description: "Lookback hours for metrics export (backfill / cold start). Schedule uses cursors."
+        description: >-
+          Lookback hours (1..168). Used for workflow=all and cold start without cursor/watermark.
+          Named workflows with a saved cursor use cursor−30m (hours ignored). Schedule uses cursors.
         type: string
         default: "2"
 
 # One exporter at a time: overlapping runs can overwrite open_runs / cursors.
-# queue:max keeps a pending dispatch when the next cron arrives. Long workflow=all → CLI.
+# queue:max keeps a pending dispatch when the next cron arrives.
+# Long workflow=all → CLI; export_all does not rewrite open_runs/failed_runs.
 concurrency:
   group: collect-analytics-fast
   cancel-in-progress: false

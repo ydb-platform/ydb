@@ -26,7 +26,14 @@ class RateLimitExhausted(RuntimeError):
     failure: continuing would silently export a partial window.
     """
 
-    def __init__(self, remaining: int, reset_at: Optional[int], *, resource: str = "REST") -> None:
+    def __init__(
+        self,
+        remaining: int,
+        reset_at: Optional[int],
+        *,
+        resource: str = "REST",
+        partial_rows: Optional[list] = None,
+    ) -> None:
         super().__init__(
             f"GitHub {resource} rate limit budget exhausted "
             f"(remaining={remaining}, reset_at={reset_at})"
@@ -34,6 +41,8 @@ class RateLimitExhausted(RuntimeError):
         self.remaining = remaining
         self.reset_at = reset_at
         self.resource = resource
+        # Rows already collected in the interrupted call; callers may upload them.
+        self.partial_rows = list(partial_rows or [])
 
 
 class NotFound(RuntimeError):

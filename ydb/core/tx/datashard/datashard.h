@@ -410,6 +410,10 @@ namespace TEvDataShard {
         EvS3DirectWriteFinishResult,
         EvS3DirectWriteAbort,
 
+        // Preserve upstream event IDs; freeze and DeltaKMeans events are absent here.
+        EvPublishChecksumResult = EvS3DirectWriteAbort + 5,
+        EvPublishChecksumResultResponse,
+
         EvEnd
     };
 
@@ -1284,6 +1288,12 @@ namespace TEvDataShard {
                                                          NKikimrTxDataShard::TEvGetDataHistogramResponse,
                                                          TEvDataShard::EvGetDataHistogramResponse> {
     };
+
+    struct TEvPublishChecksumResult: TEventPB<TEvPublishChecksumResult, NKikimrTxDataShard::TEvPublishChecksumResult, EvPublishChecksumResult> {
+    };
+
+    struct TEvPublishChecksumResultResponse
+        : TEventPB<TEvPublishChecksumResultResponse, NKikimrTxDataShard::TEvPublishChecksumResultResponse, EvPublishChecksumResultResponse> {};
 
     struct TEvRefreshVolatileSnapshotRequest
         : public TEventPB<TEvRefreshVolatileSnapshotRequest,

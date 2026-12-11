@@ -484,6 +484,7 @@ public:
     }
 
     mutable NKikimrKqp::TEvQueryRequest Record;
+    bool ParentReportsSysViewStats = false; // Local subquery whose execution stats are included in its parent's report.
 
 private:
     void PrepareRemote() const;

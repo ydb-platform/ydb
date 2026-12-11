@@ -122,6 +122,7 @@ JOIN_SRCS(
     create_cdc_stream_unit.cpp
     create_persistent_snapshot_unit.cpp
     create_table_unit.cpp
+    publish_checksum_result.cpp
     create_volatile_snapshot_unit.cpp
 )
 
@@ -487,6 +488,7 @@ PEERDIR(
     ydb/library/backup/proto
     ydb/library/chunks_limiter
     ydb/library/protobuf_printer
+    ydb/library/table_digest
     ydb/library/yql/dq/actors/compute
     yql/essentials/types/binary_json
     yql/essentials/types/dynumber

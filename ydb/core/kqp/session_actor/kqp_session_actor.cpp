@@ -628,6 +628,10 @@ public:
         auto classifier = QueryState->QueryClassifier;
 
         if (!classifier) {
+            // A local internal query can inherit its parent's resolved pool and admission.
+            if (QueryState->RequestEv->IsInternalCall() && QueryState->UserRequestContext->PoolConfig) {
+                return false;
+            }
             QueryState->UserRequestContext->PoolId = NResourcePool::DEFAULT_POOL_ID;
             return false;
         }
@@ -1278,6 +1282,26 @@ public:
             co_return;
         }
 
+        // Publication acquires its own checkpoint, including for scan queries.
+        if (auto tx = QueryState->PreparedQuery->GetPhyTxOrEmpty(0); tx && tx->GetSchemeOperation().HasPublishChecksum()) {
+            if ((QueryState->HasTxControl() && (!QueryState->Commit || QueryState->GetTxControl().has_tx_id())) ||
+                QueryState->SplittedExprs.size() > 1 || QueryState->PreparedQuery->GetPhysicalQuery().TransactionsSize() != 1) {
+                ReplyQueryError(Ydb::StatusIds::BAD_REQUEST, "Checksum publication requires a standalone statement");
+                co_return;
+            }
+            if (QueryState->TxCtx->Readonly) {
+                ReplyQueryError(Ydb::StatusIds::PRECONDITION_FAILED, "Checksum publication cannot be executed in a read-only transaction");
+                co_return;
+            }
+            // The proxy delivers CancelAfter via TEvAbortExecution. Only an operation timeout should expire the scan.
+            ExecuterId = RegisterWithSameMailbox(CreateKqpPublishChecksumExecuter(tx, SelfId(), Settings.Database, QueryState->UserToken,
+                QueryState->QueryDeadlines.TimeoutAt, QueryState->QueryData->GetAllocState(),
+                QueryState->IsStreamResult(), QueryState->GetFormatsSettings(), *QueryState->UserRequestContext, QueryState->GetStatsMode()));
+            ++QueryState->CurrentTx;
+            QueryState->Commited = QueryState->Commit;
+            co_return;
+        }
+
         if (QueryState->NeedPersistentSnapshot()) {
             AcquirePersistentSnapshot();
             co_return;
@@ -1677,6 +1701,14 @@ public:
                     std::vector<TIssue> issues{YqlIssue(pos, TIssuesIds::KIKIMR_PRECONDITION_FAILED,
                         "Client data writes are disabled")};
                     ReplyQueryError(Ydb::StatusIds::PRECONDITION_FAILED, "", MessageFromIssues(issues));
+                    return false;
+                }
+            }
+
+            // These writes are represented by physical operations outside TableOps.
+            for (const auto& tx : phyQuery.GetTransactions()) {
+                if (tx.GetSchemeOperation().HasPublishChecksum()) {
+                    ReplyQueryError(Ydb::StatusIds::PRECONDITION_FAILED, "Client data writes are disabled");
                     return false;
                 }
             }
@@ -3040,6 +3072,18 @@ public:
             QueryState->QueryStats.Executions.emplace_back();
             QueryState->QueryStats.Executions.back().Swap(executerResults.MutableStats());
         }
+        if (auto& subquery = ev->SubqueryStats) {
+            for (auto& execution : *subquery->MutableExecutions()) {
+                QueryState->QueryStats.Executions.emplace_back().Swap(&execution);
+            }
+            QueryState->CpuTime += TDuration::MicroSeconds(subquery->GetWorkerCpuTimeUs());
+            if (subquery->HasCompilation()) {
+                const auto& compilation = subquery->GetCompilation();
+                QueryState->CompileStats.FromCache &= compilation.GetFromCache();
+                QueryState->CompileStats.DurationUs += compilation.GetDurationUs();
+                QueryState->CompileStats.CpuTimeUs += compilation.GetCpuTimeUs();
+            }
+        }
 
         QueryState->QueryStats.LocksBrokenAsBreaker += ev->LocksBrokenAsBreaker;
         QueryState->QueryStats.LocksBrokenAsVictim += ev->LocksBrokenAsVictim;
@@ -3318,9 +3362,9 @@ public:
                 record->SetConsumedRu(ru);
             }
 
-            auto now = TInstant::Now();
-            auto queryDuration = now - QueryState->StartTime;
-            CollectSystemViewQueryStats(stats, queryDuration, QueryState->GetDatabase(), ru);
+            if (!QueryState->RequestEv->ParentReportsSysViewStats) {
+                CollectSystemViewQueryStats(stats, TInstant::Now() - QueryState->StartTime, QueryState->GetDatabase(), ru);
+            }
         }
     }
 

@@ -209,6 +209,7 @@ class TDataShard
     class TTxReadContinue;
     class TTxReadColumns;
     class TTxStoreScanState;
+    class TTxPublishChecksumResult;
     class TTxRefreshVolatileSnapshot;
     class TTxDiscardVolatileSnapshot;
     class TTxCleanupRemovedSnapshots;
@@ -1431,6 +1432,7 @@ class TDataShard
     void Handle(TEvDataShard::TEvGetReadTableStreamStateRequest::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvGetRSInfoRequest::TPtr& ev);
     void Handle(TEvDataShard::TEvGetSlowOpProfilesRequest::TPtr& ev);
+    void Handle(TEvDataShard::TEvPublishChecksumResult::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvRefreshVolatileSnapshotRequest::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvDiscardVolatileSnapshotRequest::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvMigrateSchemeShardRequest::TPtr& ev, const TActorContext& ctx);
@@ -2164,6 +2166,8 @@ public:
     ui64 AllocateChangeRecordGroup(NIceDb::TNiceDb& db);
     ui64 GetNextChangeRecordLockOffset(ui64 lockId);
     void FillUserCtxColumns(TIntrusivePtr<NACLib::TUserContext> userCtx, TString& userSID, TString& userTraceId);
+    IDataShardChangeCollector::TChange PersistChecksumRecord(NIceDb::TNiceDb& db, TChangeRecord::EKind kind, TRowVersion version,
+        const TPathId& tableId, ui64 schemaVersion, const TPathId& streamId, TString body);
     void PersistChangeRecord(NIceDb::TNiceDb& db, const TChangeRecord& record);
     bool HasLockChangeRecords(ui64 lockId) const;
     void CommitLockChangeRecords(NIceDb::TNiceDb& db, ui64 lockId, ui64 group, const TRowVersion& rowVersion, TVector<IDataShardChangeCollector::TChange>& collected);
@@ -3564,6 +3568,7 @@ protected:
             HFunc(TEvDataShard::TEvGetReadTableStreamStateRequest, Handle);
             hFunc(TEvDataShard::TEvGetRSInfoRequest, Handle);
             hFunc(TEvDataShard::TEvGetSlowOpProfilesRequest, Handle);
+            HFunc(TEvDataShard::TEvPublishChecksumResult, Handle);
             HFunc(TEvDataShard::TEvRefreshVolatileSnapshotRequest, Handle);
             HFunc(TEvDataShard::TEvDiscardVolatileSnapshotRequest, Handle);
             HFuncTraced(TEvDataShard::TEvBuildIndexCreateRequest, Handle);

@@ -15,6 +15,70 @@ Y_UNIT_TEST_SUITE(ReplicationDescription) {
         UNIT_ASSERT(!desc.GetAvailabilityPeriod());
     }
 
+    Y_UNIT_TEST(ChecksumPresenceAndRetainedComparison) {
+        Ydb::Replication::DescribeReplicationResult proto;
+        auto* item = proto.add_items();
+        UNIT_ASSERT(!TDescription(proto).GetItems().at(0).ChecksumStatus);
+
+        auto* status = item->mutable_checksum_status();
+        const auto pending = TDescription(proto).GetItems().at(0).ChecksumStatus;
+        UNIT_ASSERT(pending);
+        UNIT_ASSERT(pending->LastResults.empty());
+
+        status->set_status(Ydb::StatusIds::TIMEOUT);
+        status->add_issues()->set_message("Source result did not arrive");
+        status->mutable_finished_at()->set_seconds(10);
+        auto* result = status->add_last_results();
+        result->mutable_finished_at()->set_seconds(5);
+        result->mutable_source()->set_row_count(3);
+        result->mutable_source()->set_hash("0000000000000001");
+        result->mutable_destination()->set_row_count(2);
+        result->mutable_destination()->set_hash("0000000000000002");
+        result->set_matches(false);
+
+        const auto parsed = TDescription(proto).GetItems().at(0).ChecksumStatus;
+        UNIT_ASSERT(parsed);
+        UNIT_ASSERT_VALUES_EQUAL(parsed->Status, EStatus::TIMEOUT);
+        UNIT_ASSERT_VALUES_EQUAL(parsed->FinishedAt, TInstant::Seconds(10));
+        UNIT_ASSERT_STRING_CONTAINS(parsed->Issues.ToString(), "Source result did not arrive");
+        UNIT_ASSERT_VALUES_EQUAL(parsed->LastResults.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(parsed->LastResults[0].FinishedAt, TInstant::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(parsed->LastResults[0].Source.RowCount, 3);
+        UNIT_ASSERT_VALUES_EQUAL(parsed->LastResults[0].Destination.RowCount, 2);
+        UNIT_ASSERT_VALUES_EQUAL(parsed->LastResults[0].Source.Hash, "0000000000000001");
+        UNIT_ASSERT_VALUES_EQUAL(parsed->LastResults[0].Destination.Hash, "0000000000000002");
+        UNIT_ASSERT(!parsed->LastResults[0].Matches);
+        UNIT_ASSERT(!parsed->LastResults[0].SourceSnapshot);
+        UNIT_ASSERT(!parsed->LastResults[0].DestinationSnapshot);
+        UNIT_ASSERT(!parsed->LastResults[0].Algorithm);
+
+        result->mutable_source_snapshot()->set_plan_step(90);
+        result->mutable_source_snapshot()->set_tx_id(9);
+        result->mutable_destination_snapshot()->set_plan_step(190);
+        result->mutable_destination_snapshot()->set_tx_id(19);
+        result->set_algorithm("CityHash64");
+        auto* older = status->add_last_results();
+        older->mutable_source_snapshot()->set_plan_step(80);
+        older->mutable_source_snapshot()->set_tx_id(8);
+        older->set_matches(true);
+        older->set_algorithm("CityHash128");
+
+        const auto history = TDescription(proto).GetItems().at(0).ChecksumStatus;
+        UNIT_ASSERT_VALUES_EQUAL(history->LastResults.size(), 2);
+        const auto& newest = history->LastResults[0];
+        UNIT_ASSERT(newest.SourceSnapshot);
+        UNIT_ASSERT_VALUES_EQUAL(newest.SourceSnapshot->PlanStep, 90);
+        UNIT_ASSERT_VALUES_EQUAL(newest.SourceSnapshot->TxId, 9);
+        UNIT_ASSERT(newest.DestinationSnapshot);
+        UNIT_ASSERT_VALUES_EQUAL(newest.DestinationSnapshot->PlanStep, 190);
+        UNIT_ASSERT_VALUES_EQUAL(newest.DestinationSnapshot->TxId, 19);
+        UNIT_ASSERT_VALUES_EQUAL(*newest.Algorithm, "CityHash64");
+        UNIT_ASSERT(!newest.Matches);
+        UNIT_ASSERT_VALUES_EQUAL(history->LastResults[1].SourceSnapshot->PlanStep, 80);
+        UNIT_ASSERT_VALUES_EQUAL(*history->LastResults[1].Algorithm, "CityHash128");
+        UNIT_ASSERT(history->LastResults[1].Matches);
+    }
+
     Y_UNIT_TEST(AvailabilityPeriodUnlimited) {
         Ydb::Replication::DescribeReplicationResult proto;
         proto.mutable_availability_period()->mutable_unlimited();

@@ -82,16 +82,38 @@ ui64 TMeta::GetPageSize(ui32 pageId) const
     return Index[pageId].Page - begin;
 }
 
-NTable::NPage::TPageLocation TMeta::GetLocation(ui32 pageId) const
+std::pair<NTable::NPage::TPageOffset, NTable::NPage::EPage> TMeta::GetPageOffsetAndType(
+    ui32 pageId) const
 {
     Y_ENSURE(pageId < Header->Pages);
-    Y_ENSURE(Extra[pageId].Type != ui32(NTable::NPage::EPage::Skip),
+    const auto type = Extra[pageId].Type;
+    Y_ENSURE(
+        type != ui32(NTable::NPage::EPage::Skip),
         "Cannot get location for skip page entry by pageId");
 
-    const ui64 offset = (pageId == 0) ? 0 : Index[pageId - 1].Page;
-    const ui64 size = Index[pageId].Page - offset;
+    const ui64 offset = pageId ? Index[pageId - 1].Page : 0;
+    return {
+        NTable::NPage::TPageOffset::FromByteOffset(offset),
+        static_cast<NTable::NPage::EPage>(type),
+    };
+}
 
-    return NTable::NPage::TPageLocation::FromByteOffset(offset, size, static_cast<NTable::NPage::EPage>(Extra[pageId].Type), Extra[pageId].Crc32);
+NTable::NPage::TPageLocation TMeta::CompleteLocation(
+    ui32 pageId,
+    NTable::NPage::TPageOffset offset,
+    NTable::NPage::EPage type) const
+{
+    Y_DEBUG_ABORT_UNLESS(pageId < Header->Pages);
+    Y_DEBUG_ABORT_UNLESS(
+        offset.IsByteOffset() || (offset.IsPageIndex() && offset.AsPageIndex() == pageId));
+    const ui64 size =
+        offset.IsByteOffset() ? Index[pageId].Page - offset.AsByteOffset() : GetPageSize(pageId);
+    return { offset, size, type, Extra[pageId].Crc32 };
+}
+
+NTable::NPage::TPageLocation TMeta::GetLocation(ui32 pageId) const {
+    const auto [offset, type] = GetPageOffsetAndType(pageId);
+    return CompleteLocation(pageId, offset, type);
 }
 
 TBorder TMeta::Bounds(const NTable::NPage::TPageLocation& location) const

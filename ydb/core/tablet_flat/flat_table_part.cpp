@@ -1,5 +1,6 @@
 #include "flat_page_label.h"
 #include "flat_part_iface.h"
+#include "flat_table_part.h"
 #include "flat_page_data.h"
 #include "flat_page_flat_index.h"
 
@@ -11,6 +12,16 @@
 
 namespace NKikimr {
 namespace NTable {
+
+const TSharedData* IPages::TryGetPageById(const TPart* part, TPageId pageId, TGroupId groupId) {
+    return TryGetPage(part, part->GetPageLocation(pageId, groupId), groupId);
+}
+
+const TSharedData* IPages::TryGetIndexPageById(
+    const TPart* part, TPageId pageId, TGroupId groupId)
+{
+    return TryGetIndexPage(part, part->GetIndexPageLocation(pageId, groupId), groupId);
+}
 
 TPartScheme::TPartScheme(TArrayRef<const TColInfo> cols)
 {

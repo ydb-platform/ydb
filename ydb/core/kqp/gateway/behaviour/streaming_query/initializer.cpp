@@ -1,6 +1,7 @@
 #include "initializer.h"
 #include "object.h"
 
+#include <ydb/library/table_creator/acl.h>
 #include <ydb/library/table_creator/table_creator.h>
 
 namespace NKikimr::NKqp {
@@ -25,9 +26,8 @@ public:
 
 protected:
     static IActor* GetStreamingQueriesCreator() {
-        NACLib::TDiffACL acl;
-        acl.ClearAccess();
-        acl.SetInterruptInheritance(AppData()->FeatureFlags.GetEnableSecureScriptExecutions());
+        const auto acl =
+            NTableCreator::MakeTableUseACL(AppData()->FeatureFlags.GetEnableSecureScriptExecutions(), AppData()->AdministrationAllowedSIDs);
 
         return CreateTableCreator(SplitPath(TStreamingQueryConfig::GetTablesPath()),
             {

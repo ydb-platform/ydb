@@ -194,6 +194,36 @@ void TBaseOtelLogSink::ScheduleFlush(bool immediate) {
     });
 }
 
+void TBaseOtelLogSink::DumpStatistics() {
+    const auto skipedRecords = SkipedRecords.exchange(0);
+    if (skipedRecords != 0) {
+        YDB_LOG_NOTICE_COMP(0, "Otel log sink has droped records",
+            {"count", skipedRecords});
+    }
+}
+
+void TBaseOtelLogSink::ScheduleDumpStatistics() {
+    if (!IsAlive()) {
+        return;
+    }
+
+    const auto self = shared_from_this();
+    auto statisticsAlarm = std::make_shared<grpc::Alarm>();
+    StatisticsAlarm.SetAtomic(statisticsAlarm);
+    const auto deadline = std::chrono::system_clock::now()
+        + std::chrono::milliseconds(Settings.DumpStatisticsInterval.MilliSeconds());
+    statisticsAlarm->Set(deadline, [self](bool expired) {
+        self->StatisticsAlarm.ResetAtomic();
+
+        if (!expired || !self->IsAlive()) {
+            return;
+        }
+
+        self->DumpStatistics();
+        self->ScheduleDumpStatistics();
+    });
+}
+
 void TBaseOtelLogSink::RemoveActiveRequest(ui64 requestId) {
     bool shouldAutoFlush;
     {
@@ -219,12 +249,10 @@ bool TBaseOtelLogSink::CheckRetryCount(TRequestSPtr request) {
 }
 
 void TBaseOtelLogSink::ProcessLogResponse(TRequestSPtr request, const grpc::Status& status) {
-    ScheduleReportDropedRecords();
     if (status.ok()) {
         if (request->Response.has_partial_success() &&
             request->Response.partial_success().rejected_log_records() != 0) {
             SkipedRecords += static_cast<ui64>(request->Response.partial_success().rejected_log_records());
-            ScheduleReportDropedRecords();
         }
         RemoveActiveRequest(request->Id);
     } else {
@@ -241,7 +269,6 @@ void TBaseOtelLogSink::ProcessLogResponse(TRequestSPtr request, const grpc::Stat
                 break;
             default:
                 SkipedRecords += GetLogRecordsCount(request->Request);
-                ScheduleReportDropedRecords();
                 RemoveActiveRequest(request->Id);
                 break;
          }
@@ -271,14 +298,9 @@ void TBaseOtelLogSink::Write(const TLogMessage& message) {
         ScheduleFlush(false);
     }
 
-    bool expected {true};
-    if (ReportDropedRecords.compare_exchange_strong(expected, false)) {
-        auto skipedRecords = SkipedRecords.exchange(0);
-        if (skipedRecords != 0) {
-            YDB_LOG_NOTICE_COMP(0, "Otel log sink has droped records",
-                {"count", skipedRecords});
-        }
-        return;
+    auto statisticsDumpStarted = false;
+    if (StatisticsDumpStarted.compare_exchange_strong(statisticsDumpStarted, true)) {
+        ScheduleDumpStatistics();
     }
 }
 
@@ -341,8 +363,6 @@ void TBaseOtelLogSink::Flush() {
     if (Settings.AutoFlushInterval.has_value()) {
         ScheduleFlush();
     }
-
-    ScheduleReportDropedRecords();
 }
 
 void TBaseOtelLogSink::Stop() {
@@ -375,22 +395,13 @@ void TBaseOtelLogSink::Stop() {
     FlushAlarm.ResetAtomic();
     FlushScheduled.store(false);
 
+    if (auto statisticsAlarm = StatisticsAlarm.GetAtomic()) {
+        statisticsAlarm->Cancel();
+        StatisticsAlarm.ResetAtomic();
+    }
+
     Stub.ResetAtomic();
     Channel.ResetAtomic();
-}
-
-void TBaseOtelLogSink::ScheduleReportDropedRecords() {
-    TGuard<TAdaptiveLock> lock(MessagesLock);
-
-    if (SkipedRecords.load() == 0) {
-        return ;
-    }
-
-    const auto now = TInstant::Now();
-    if (!LastDropedReportTime || (now - LastDropedReportTime) > Settings.ReportDropedTimeout) {
-        ReportDropedRecords.store(true);
-        LastDropedReportTime = now;
-    }
 }
 
 }  // namespace NActors::NStructuredLog

@@ -54,8 +54,8 @@ public:
         TDuration FirstRetryBackoff = TDuration::MilliSeconds(100);
         TDuration LastRetryBackoff = TDuration::MilliSeconds(5000);
         ui16 MaxRetryCount = 5;
+        TDuration DumpStatisticsInterval = TDuration::Seconds(1);
 
-        TDuration ReportDropedTimeout = TDuration::Seconds(1);
         grpc::ChannelArguments ChannelArgs;
 
         TOtelSettings();
@@ -171,19 +171,18 @@ private:
     void ScheduleFlush(bool immediate = false);
     void ProcessLogResponse(TRequestSPtr request, const grpc::Status& status);
 
+    void DumpStatistics();
+    void ScheduleDumpStatistics();
+
     TLockedSharedPtr<grpc::Channel> Channel;
     TLockedSharedPtr<otel_collector_logs_v1::LogsService::Stub> Stub;
     TLockedSharedPtr<grpc::Alarm> FlushAlarm;
+    TLockedSharedPtr<grpc::Alarm> StatisticsAlarm;
     std::atomic<bool> FlushScheduled;
     std::atomic<bool> Stopped{false};
 
-    std::atomic<ui64> SkipedRecords{false};
-
-    std::atomic<bool> ReportDropedRecords{false};
-
-    TAdaptiveLock ScheduleReportLock;
-    TInstant LastDropedReportTime;
-    void ScheduleReportDropedRecords();
+    std::atomic<ui64> SkipedRecords{0};
+    std::atomic<bool> StatisticsDumpStarted{false};
 };
 
 }  // namespace NActors::NStructuredLog

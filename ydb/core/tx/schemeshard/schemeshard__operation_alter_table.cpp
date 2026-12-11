@@ -1016,10 +1016,21 @@ public:
                     return result;
                 }
             }
-            if (AnyOf(alter.GetColumns(), [](const auto& column) { return column.HasDefaultFromExpression(); })) {
-                result->SetError(NKikimrScheme::StatusPreconditionFailed,
-                    "Cannot set an expression default on replicated table");
-                return result;
+            for (const auto& column : alter.GetColumns()) {
+                if (column.HasDefaultFromExpression()) {
+                    result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                        "Cannot set an expression default on replicated table");
+                    return result;
+                }
+                if (column.GetDefaultValueCase() == NKikimrSchemeOp::TColumnDescription::DEFAULTVALUE_NOT_SET) {
+                    continue;
+                }
+                const auto* original = table->Columns.FindPtr(table->GetColumnIdByNameSlow(column.GetName()));
+                if (original && original->DefaultKind == ETableColumnDefaultKind::FromExpression) {
+                    result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                        "Cannot alter an expression default on replicated table");
+                    return result;
+                }
             }
         }
 

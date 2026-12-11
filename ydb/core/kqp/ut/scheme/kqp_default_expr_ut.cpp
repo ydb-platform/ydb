@@ -4199,7 +4199,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         fixture.Check("INSERT INTO TestTable (k) VALUES (1) RETURNING v;", "[[[7u]]]");
     }
 
-    Y_UNIT_TEST(ReplicationChangefeedWithExpressionDefault) {
+    Y_UNIT_TEST_TWIN(AlterExpressionDefaultOnLegacyReplicationSourceRejected, SetLiteral) {
         TTestFixture fixture;
         fixture.Exec(ValueTableDDL());
         auto sessionResult = fixture.Runner().GetTableClient().CreateSession().ExtractValueSync();
@@ -4216,6 +4216,11 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         const auto described = session.DescribeTable("/Root/TestTable").ExtractValueSync();
         UNIT_ASSERT_C(described.IsSuccess(), described.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(described.GetTableDescription().GetChangefeedDescriptions().size(), 1u);
+
+        fixture.Rejects(SetLiteral ? "ALTER TABLE TestTable ALTER COLUMN v SET DEFAULT 7ul;"
+                                  : "ALTER TABLE TestTable ALTER COLUMN v DROP DEFAULT;",
+            "on replicated table");
+        fixture.Check("INSERT INTO TestTable (k) VALUES (1) RETURNING v;", "[[[42u]]]");
     }
 
     // Literal defaults retain their metadata kind when replacing an expression.

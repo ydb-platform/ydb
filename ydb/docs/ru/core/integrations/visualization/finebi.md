@@ -57,7 +57,7 @@ FineBI — это мощный инструмент для анализа бол
 
     * **Password** — пароль для подключения к базе данных {{ ydb-short-name }}.
 
-    ![](_assets/finebi/finebi-database-connection.png =600x)
+    ![](_assets/finebi/finebi-database-connection.png){width=600}
 
 1. Нажмите кнопку **Test Connection**.
 
@@ -136,7 +136,7 @@ FineBI — это мощный инструмент для анализа бол
 
 1. В списке колонок набора данных `episodes` нажмите стрелку рядом с колонкой `episode_id` и выберите пункт **Convert to Dimension** в выпадающем списке.
 
-    ![](_assets/finebi/finebi-convert2dimension.png =350x)
+    ![](_assets/finebi/finebi-convert2dimension.png){width=350}
 
 1. Перетащите колонку `season_id` в поле **Color**.
 

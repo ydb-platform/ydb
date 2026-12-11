@@ -38,7 +38,7 @@ constexpr auto GracefulShutdownTimeout = std::chrono::seconds(20);
 constexpr auto AdaptiveInflightSettleTime = std::chrono::seconds(15);
 constexpr auto AdaptiveInflightSampleTime = std::chrono::seconds(30);
 constexpr auto AdaptiveInflightFinalWarmup = std::chrono::seconds(60);
-constexpr size_t AdaptiveInflightInitialLimit = 3780;
+constexpr size_t AdaptiveInflightInitialLimit = 945;
 constexpr double AdaptiveInflightMaxFailureRate = 0.01;
 constexpr double AdaptiveInflightMinThroughputGain = 1.02;
 constexpr double AdaptiveInflightMaxP99Increase = 1.25;
@@ -124,7 +124,7 @@ private:
     size_t BestInflightLimit = 0;
     TInflightSample BestInflightSample;
     bool InflightLimitFixed = false;
-    bool SearchingLowerInflightLimit = false;
+    size_t RejectedInflightLimit = 0;
     Clock::time_point InflightSampleStart;
     std::unique_ptr<TTerminalStats> InflightSampleBaseline;
 
@@ -720,23 +720,29 @@ void TPCCRunner::UpdateAdaptiveInflight(Clock::time_point now) {
 
     const bool healthy = sample.SuccessfulPerSecond > 0 && sample.MaxFailureRate <= AdaptiveInflightMaxFailureRate;
     const auto ceiling = static_cast<size_t>(Config.MaxInflight);
-    if (BestInflightLimit == 0 && !healthy && InflightLimit > 1) {
-        SearchingLowerInflightLimit = true;
-        SetAdaptiveInflightLimit(std::max<size_t>(1, InflightLimit / 2), now);
-        return;
-    }
-
     const bool improved = BestInflightLimit == 0 ||
         (sample.SuccessfulPerSecond >= BestInflightSample.SuccessfulPerSecond * AdaptiveInflightMinThroughputGain &&
          sample.NewOrderP99 <= std::max(1.0, BestInflightSample.NewOrderP99 * AdaptiveInflightMaxP99Increase));
     if (healthy && improved) {
         BestInflightLimit = InflightLimit;
         BestInflightSample = sample;
-        if (!SearchingLowerInflightLimit && InflightLimit < ceiling &&
-            now + AdaptiveInflightSettleTime + AdaptiveInflightSampleTime + AdaptiveInflightFinalWarmup < WarmupStopDeadline) {
-            SetAdaptiveInflightLimit(std::min(ceiling, InflightLimit + std::max<size_t>(1, InflightLimit / 4)), now);
-            return;
-        }
+    } else {
+        RejectedInflightLimit = InflightLimit;
+    }
+
+    size_t nextLimit = InflightLimit;
+    if (RejectedInflightLimit == 0) {
+        nextLimit = InflightLimit + std::min(InflightLimit, ceiling - InflightLimit);
+    } else if (BestInflightLimit == 0) {
+        nextLimit = std::max<size_t>(1, RejectedInflightLimit / 2);
+    } else if (RejectedInflightLimit - BestInflightLimit > 1) {
+        nextLimit = BestInflightLimit + (RejectedInflightLimit - BestInflightLimit) / 2;
+    }
+
+    if (nextLimit != InflightLimit &&
+        now + AdaptiveInflightSettleTime + AdaptiveInflightSampleTime + AdaptiveInflightFinalWarmup < WarmupStopDeadline) {
+        SetAdaptiveInflightLimit(nextLimit, now);
+        return;
     }
     if (BestInflightLimit != 0 && BestInflightLimit != InflightLimit) {
         SetAdaptiveInflightLimit(BestInflightLimit, now);

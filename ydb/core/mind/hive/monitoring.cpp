@@ -1816,7 +1816,6 @@ public:
     void RenderHTMLPage(IOutputStream &out) {
         ui64 runningTablets = 0;
         ui64 aliveNodes = 0;
-        THashMap<TTabletTypes::EType, ui32> tabletTypesToChannels;
 
         for (const auto& pr : Self->Tablets) {
             if (pr.second.IsRunning()) {
@@ -1830,13 +1829,7 @@ public:
                     ++runningTablets;
                 }
             }
-            {
-                auto it = tabletTypesToChannels.find(pr.second.Type);
-                if (it == tabletTypesToChannels.end()) {
-                    ui32 channels = pr.second.GetChannelCount();
-                    tabletTypesToChannels.emplace(pr.second.Type, channels);
-                }
-            }
+
         }
         for (const auto& pr : Self->Nodes) {
             if (pr.second.IsAlive()) {
@@ -2038,23 +2031,23 @@ public:
         out << "</div>";
 
         out << R"___(
-               <div class='modal fade' id='reassign-groups' role='dialog'>
+               <div class='modal fade' id='reassign-groups' tabindex='-1' role='dialog' aria-labelledby='reassign-groups-title'>
                    <div class='modal-dialog' style='width:60%'>
                        <div class='modal-content'>
                            <div class='modal-header'>
-                               <button type='button' class='close' data-dismiss='modal' onclick='cancel();'>&times;</button>
-                               <h4 class='modal-title'>Reassign Tablets Groups</h4>
+                               <button type='button' class='close' data-dismiss='modal' aria-label='Close'>&times;</button>
+                               <h4 id='reassign-groups-title' class='modal-title'>Reassign Tablets Groups</h4>
                            </div>
                            <div class='modal-body'>
                                <div class='row'>
                                    <div class='col-md-5'>
-                                       <label for='tablet_storage_pool_group'>Storage pool</label>
+                                       <label for='tablet_storage_pool'>Storage pool</label>
                                        <div in='tablet_storage_pool_group' class='input-group' style='width:100%'>
                                            <input id='tablet_storage_pool' type='text' min='0' max='255' class='form-control'>
                                        </div>
-                                       <label for='tablet_storage_group_group' style='margin-top:20px'>Storage group</label>
+                                       <label for='tablet_storage_group' style='margin-top:20px'>Storage group</label>
                                        <div in='tablet_storage_group_group' class='input-group'>
-                                           <input id='tablet_storage_group' type='number' class='form-control'>
+                                           <input id='tablet_storage_group' type='number' min='1' max='4294967295' step='1' class='form-control'>
                                            <span class='input-group-addon'>group id</span>
                                        </div>
                                    </div>
@@ -2063,23 +2056,23 @@ public:
                                        <select id='tablet_type' class='form-control'>
                                            <option selected value>Any</option>
                                        </select>
-                                       <label for='tablet_from_channel_group' style='margin-top:20px'>Channels</label>
+                                       <label for='tablet_from_channel' style='margin-top:20px'>Channels</label>
                                        <div in='tablet_from_channel_group' class='input-group'>
-                                           <input id='tablet_from_channel' type='number' value='0' min='0' max='255' class='form-control'>
+                                           <input id='tablet_from_channel' type='number' value='0' min='0' max='255' step='1' required class='form-control'>
                                            <span class='input-group-addon'>from</span>
-                                           <input id='tablet_to_channel' type='number' value='255' min='0' max='255' class='form-control'>
+                                           <input id='tablet_to_channel' aria-label='Last channel' type='number' value='255' min='0' max='255' step='1' required class='form-control'>
                                            <span class='input-group-addon'>to</span>
                                        </div>
                                    </div>
                                    <div class='col-md-3'>
-                                       <label for='tablet_percent_group'>Percent</label>
+                                       <label for='tablet_percent'>Percent</label>
                                        <div in='tablet_percent_group' class='input-group'>
-                                           <input id='tablet_percent' type='number' value='100' min='1' max='100' class='form-control'>
+                                           <input id='tablet_percent' type='number' required step='1' value='100' min='1' max='100' class='form-control'>
                                            <span class='input-group-addon'>%</span>
                                        </div>
-                                       <label for='tablet_reassign_inflight_group' style='margin-top:20px'>Inflight</label>
+                                       <label for='tablet_reassign_inflight' style='margin-top:20px'>Inflight</label>
                                        <div id='tablet_reassign_inflight_group' class='input-group'>
-                                           <input id='tablet_reassign_inflight' type='number' value='1' min='1' max='10' class='form-control'>
+                                           <input id='tablet_reassign_inflight' type='number' value='1' min='1' max='10' required class='form-control'>
                                            <span class='input-group-addon'>1-10</span>
                                        </div>
                                    </div>
@@ -2092,7 +2085,7 @@ public:
                                  <div class='col-md-3'>
                                  <div id='store_state_group' class='input-group'>
                                     <span class='input-group-addon'>Store state in</span>
-                                    <select id='store_state' class='form-control'>
+                                    <select id='store_state' aria-label='Store state in' class='form-control'>
                                         <option value='actor'>Actor</option>
                                         <option value='browser'>Browser</option>
                                     </select>
@@ -2148,7 +2141,7 @@ public:
                                  <div class='col-md-3'>
                                      <div id='confirm_tablets_group' class='input-group' style='visibility:hidden'>
                                            <label for='confirm_tablets' style='margin-top:20px'>Confirm number of tablets</label>
-                                           <input id='confirm_tablets' type='number' class='form-control'>
+                                           <input id='confirm_tablets' type='number' min='1' step='1' class='form-control'>
                                      </div>
                                  </div>
                            </div>
@@ -2157,10 +2150,10 @@ public:
                                <h4 class='col-md-6'>Reassigns currently running: <a id='current_reassigns' href='#'>0</a></h4>
                            </div>
                            <div class='modal-footer'>
-                               <span id='status_text' style='float:left'></span>
+                               <span id='status_text' role='status' style='float:left'></span>
                                <button id='button_query' type='submit' class='btn btn-default' onclick='queryTablets();'>Query</button>
-                               <button id='button_reassign' type='submit' class='btn btn-default disabled' onclick='reassignGroups();'>Reassign</button>
-                               <button type='button' class='btn btn-default' data-dismiss='modal' onclick='cancel();'>Cancel</button>
+                               <button id='button_reassign' type='submit' disabled class='btn btn-default disabled' onclick='reassignGroups();'>Reassign</button>
+                               <button type='button' class='btn btn-default' data-dismiss='modal'>Cancel</button>
                            </div>
                        </div>
                    </div>
@@ -2331,16 +2324,8 @@ public:
                )___";
         out << "<script>";
         out << "var hiveId = '" << Self->HiveId << "';";
-        out << "var tablets = [";
-        for (auto itTablet = tabletTypesToChannels.begin(); itTablet != tabletTypesToChannels.end(); ++itTablet) {
-            if (itTablet != tabletTypesToChannels.begin()) {
-                out << ',';
-            }
-            out << "{type:" << (ui32)(itTablet->first) << ",name:'" << TTabletTypes::TypeToStr(itTablet->first) << "',channels:" << itTablet->second << "}";
-        }
-        out << "];";
-        out << "var lastReassign = '" << Self->LastReassignStatus << "';";
         out << "var maxReassigns = " << MAX_REASSIGNS_WITHOUT_CONFIRMATION << ";";
+        out << "var reassignConfirmationMargin = " << REASSIGN_CONFIRMATION_ERROR_MARGIN << ";";
         out << R"___(
 
 $('.container')
@@ -2348,76 +2333,162 @@ $('.container')
     .css('padding-left', '1%')
     .css('padding-right', '1%');
 
-function initReassignGroups() {
-    var domTabletType = document.getElementById('tablet_type');
-    for (var tab = 0; tab < tablets.length; tab++) {
-        var opt = document.createElement('option');
-        opt.text = tablets[tab].name;
-        opt.value = tablets[tab].type;
-        domTabletType.add(opt);
+function refreshReassignGroups(types, status) {
+    if (types) {
+        var select = $('#tablet_type');
+        var selected = select.val();
+        var values = types.map(function(type) { return String(type.type); });
+        var current = Array.from(select[0].options).slice(1).map(function(option) { return option.value; });
+        if (JSON.stringify(values) !== JSON.stringify(current)) {
+            select.empty().append(new Option('Any', ''));
+            types.forEach(function(type) { select.append(new Option(type.name, type.type)); });
+            select.val(values.indexOf(selected) >= 0 ? selected : '');
+            if (select.val() !== selected) {
+                invalidateReassignQuery();
+            }
+        }
     }
-    $('#last_reassign').text(lastReassign);
-    var current_reassigns_link = document.getElementById('current_reassigns');
-    current_reassigns_link.href = ('?TabletID=' + hiveId + '&page=Subactors');
+    if (typeof status === 'string') {
+        $('#last_reassign').text(status);
+    }
 }
 
-initReassignGroups();
+document.getElementById('current_reassigns').href = '?TabletID=' + hiveId + '&page=Subactors';
 
 var tablets_found = [];
+var tablets_found_filters = null;
+var reassign_query_id = 0;
 var Nodes = {};
 var lastTypesHtml;
 
+function validateReassignChannels() {
+    var from = document.getElementById('tablet_from_channel');
+    var to = document.getElementById('tablet_to_channel');
+    to.setCustomValidity(from.valueAsNumber > to.valueAsNumber ? 'Channel range must be ordered from lowest to highest.' : '');
+    return from.reportValidity() && to.reportValidity()
+        && document.getElementById('tablet_percent').reportValidity()
+        && document.getElementById('tablet_storage_group').reportValidity();
+}
+
+function getReassignFilters() {
+    return {
+        storage_pool: $('#tablet_storage_pool').val(),
+        storage_group: $('#tablet_storage_group').val() ? String(Number($('#tablet_storage_group').val())) : '',
+        tablet_type: $('#tablet_type').val(),
+        channel_from: $('#tablet_from_channel').val(),
+        channel_to: $('#tablet_to_channel').val(),
+        percent: String(Number($('#tablet_percent').val()))
+    };
+}
+
+function reassignFiltersMatch(filters) {
+    return filters !== null && JSON.stringify(filters) === JSON.stringify(getReassignFilters());
+}
+
+function invalidateReassignQuery() {
+    ++reassign_query_id;
+    tablets_found = [];
+    tablets_found_filters = null;
+    updateReassignControls();
+    $('#tablets_found_group').parent().css({visibility: 'hidden'});
+    $('#confirm_tablets_group').css({visibility: 'hidden'});
+    $('#confirm_tablets').val('');
+    $('#status_text').text('');
+}
+
+$('#confirm_tablets').on('input', function() { this.setCustomValidity(''); });
+
+$('#tablet_storage_pool, #tablet_storage_group, #tablet_type, #tablet_from_channel, #tablet_to_channel, #tablet_percent')
+    .on('input change', invalidateReassignQuery);
+
 function queryTablets() {
-    var storage_pool = $('#tablet_storage_pool').val();
-    var storage_group = $('#tablet_storage_group').val();
-    var tablet_type = $('#tablet_type').val();
-    var channel_from = $('#tablet_from_channel').val();
-    var channel_to = $('#tablet_to_channel').val();
-    var percent = $('#tablet_percent').val();
+    if (reassign_operation) {
+        return;
+    }
+    invalidateReassignQuery();
+    if (!validateReassignChannels()) {
+        return;
+    }
+    var query_id = reassign_query_id;
+    var filters = getReassignFilters();
     var url = ('?TabletID=' + hiveId + '&page=FindTablet');
-    if (storage_pool) {
-        url = url + '&storagePool=' + storage_pool;
+    if (filters.storage_pool) {
+        url = url + '&storagePool=' + encodeURIComponent(filters.storage_pool);
     }
-    if (storage_group) {
-        url = url + '&group=' + storage_group;
+    if (filters.storage_group) {
+        url = url + '&group=' + filters.storage_group;
     }
-    if (tablet_type) {
-        url = url + '&type=' + tablet_type;
+    if (filters.tablet_type) {
+        url = url + '&type=' + filters.tablet_type;
     }
-    if (channel_from) {
-        url = url + '&channelFrom=' + channel_from;
-    }
-    if (channel_to) {
-        url = url + '&channelTo=' + channel_to;
-    }
-    if (percent) {
-        url = url + '&percent=' + percent;
+    url = url + '&channelFrom=' + Number(filters.channel_from) + '&channelTo=' + Number(filters.channel_to);
+    if (filters.percent) {
+        url = url + '&percent=' + filters.percent;
     }
     $.ajax({
         url: url,
         success: function(result) {
+            if (reassign_operation || query_id !== reassign_query_id || !reassignFiltersMatch(filters)) {
+                return;
+            }
             tablets_found = result;
+            tablets_found_filters = filters;
             var num_tablets_found = tablets_found.length;
             $('#tablets_found_group').parent().css({visibility: 'visible'});
             $('#tablets_found').text(num_tablets_found);
-            $('#button_reassign').removeClass('disabled');
+            updateReassignControls();
             if (num_tablets_found > maxReassigns) {
                 $('#confirm_tablets_group').css({visibility: 'visible'});
             }
         },
         error: function(jqXHR, status) {
+            if (reassign_operation || query_id !== reassign_query_id || !reassignFiltersMatch(filters)) {
+                return;
+            }
             $('#status_text').text(status);
         }
     });
 }
 
-var tables_processed;
-var current_inflight;
+var tablets_processed = 0;
+var tablets_reassigned = 0;
+var tablets_failed = 0;
+var tablets_skipped = 0;
+var current_inflight = 0;
+var reassign_operation = null;
+
+function updateReassignControls() {
+    var active = reassign_operation !== null;
+    var disabled = active || tablets_found.length === 0 || !reassignFiltersMatch(tablets_found_filters);
+    $('#button_query').toggleClass('disabled', active).prop('disabled', active);
+    $('#button_reassign').toggleClass('disabled', disabled).prop('disabled', disabled);
+}
+
+function updateReassignProgress() {
+    var completed = tablets_processed - current_inflight;
+    var total = reassign_operation.tablets.length;
+    var value = total ? Math.floor(completed * 100 / total) : 100;
+    $('#tablets_processed').text(tablets_reassigned);
+    $('#current_inflight').text(current_inflight);
+    $('#progress_bar').css('width', value + '%').attr('aria-valuenow', value).text(value + '%');
+}
+
+function finishReassign(operation) {
+    if (reassign_operation !== operation) {
+        return;
+    }
+    reassign_operation = null;
+    tablets_found = [];
+    tablets_found_filters = null;
+    updateReassignControls();
+}
 
 function continueReassign() {
-    var max_inflight = $('#tablet_reassign_inflight').val();
-    while (tablets_processed < tablets_found.length && current_inflight < max_inflight) {
-        var tablet = tablets_found[tablets_processed];
+    var operation = reassign_operation;
+    while (!operation.cancelled
+        && tablets_processed < operation.tablets.length
+        && current_inflight < operation.max_inflight) {
+        var tablet = operation.tablets[tablets_processed];
         tablets_processed++;
         current_inflight++;
         $('#current_inflight').text(current_inflight);
@@ -2427,60 +2498,118 @@ function continueReassign() {
                 + '&page=ReassignTablet&tablet=' + tablet.tabletId
                 + '&channel=' + tablet.channels
                 + '&wait=1'
-                + '&async=' + ($('#reassign_async')[0].checked ? '1' : '0')),
-            success: function() {
-
+                + '&async=' + (operation.async ? '1' : '0')),
+            success: function(result) {
+                if (result && result.total === 1) {
+                    tablets_reassigned++;
+                } else if (result && result.total === 0) {
+                    tablets_skipped++;
+                } else {
+                    tablets_failed++;
+                }
             },
-            error: function(jqXHR, status) {
-                $('#status_text').text(status);
+            error: function() {
+                tablets_failed++;
             },
             complete: function() {
-                $('#tablets_processed').text(tablets_processed);
-                var value = Number(tablets_processed * 100 / tablets_found.length).toFixed();
-                $('#progress_bar').css('width', value + '%').attr('aria-valuenow', value).text(value + '%');
                 current_inflight--;
+                updateReassignProgress();
                 continueReassign();
-            },
+            }
         });
     }
-    if (tablets_processed >= tablets_found.length) {
-        $('#button_query').removeClass('disabled');
-        $('#button_reassign').removeClass('disabled');
+    if (current_inflight === 0
+        && (operation.cancelled || tablets_processed >= operation.tablets.length)) {
+        $('#status_text').text((operation.cancelled ? 'Cancelled. ' : 'Completed. ')
+            + 'Reassigned: ' + tablets_reassigned + ', skipped: ' + tablets_skipped + ', failed: ' + tablets_failed + '.');
+        finishReassign(operation);
     }
 }
 
 function cancel() {
-    tablets_processed = tablets_found.length;
+    ++reassign_query_id;
+    if (reassign_operation) {
+        reassign_operation.cancelled = true;
+        if (reassign_operation.mode === 'browser') {
+            continueReassign();
+        } else {
+            $('#status_text').text('');
+        }
+    }
     $('#tablets_processed_group').parent().css({visibility: 'hidden'});
     $('#current_inflight_group').parent().css({visibility: 'hidden'});
     $('#time_left_group').parent().css({visibility: 'hidden'});
     $('#progress_bar_group').parent().css({visibility: 'hidden'});
 }
 
+$('#reassign-groups').on('hide.bs.modal', cancel).on('shown.bs.modal', function() {
+    $('#tablet_storage_pool').focus();
+});
+
 function reassignGroups() {
+    if (reassign_operation) {
+        return;
+    }
+    if (!reassignFiltersMatch(tablets_found_filters)) {
+        invalidateReassignQuery();
+        return;
+    }
+    var inflight = document.getElementById('tablet_reassign_inflight');
+    if (!inflight.reportValidity()) {
+        return;
+    }
+    var max_inflight = inflight.valueAsNumber;
+    var filters = tablets_found_filters;
+
+    if (!validateReassignChannels() || tablets_found.length === 0) {
+        return;
+    }
+    if (tablets_found.some(function(tablet) { return !Array.isArray(tablet.channels) || tablet.channels.length === 0; })) {
+        return;
+    }
+    if (tablets_found.length > maxReassigns) {
+        var confirmation = document.getElementById('confirm_tablets');
+        confirmation.setCustomValidity('');
+        if (!confirmation.value || !confirmation.checkValidity()
+            || Math.abs(confirmation.valueAsNumber - tablets_found.length) > reassignConfirmationMargin) {
+            confirmation.setCustomValidity('Confirm the number of tablets found.');
+            confirmation.reportValidity();
+            return;
+        }
+    }
     if ($('#store_state').val() == 'browser') {
+        reassign_operation = {
+            mode: 'browser',
+            tablets: tablets_found.slice(),
+            max_inflight: max_inflight,
+            async: $('#reassign_async')[0].checked,
+            cancelled: false
+        };
         $('#tablets_processed_group').parent().css({visibility: 'visible'});
         $('#current_inflight_group').parent().css({visibility: 'visible'});
         //$('#time_left_group').parent().css({visibility: 'visible'});
         $('#progress_bar_group').parent().css({visibility: 'visible'});
-        $('#button_query').addClass('disabled');
-        $('#button_reassign').addClass('disabled');
+        updateReassignControls();
+        $('#status_text').text('');
         tablets_processed = 0;
+        tablets_reassigned = 0;
+        tablets_failed = 0;
+        tablets_skipped = 0;
         current_inflight = 0;
+        updateReassignProgress();
         continueReassign();
     } else {
-        var storage_pool = $('#tablet_storage_pool').val();
-        var storage_group = $('#tablet_storage_group').val();
-        var tablet_type = $('#tablet_type').val();
-        var channel_from = parseInt($('#tablet_from_channel').val());
-        var channel_to = parseInt($('#tablet_to_channel').val());
-        var percent = $('#tablet_percent').val();
-        var max_inflight = $('#tablet_reassign_inflight').val();
+        var storage_pool = filters.storage_pool;
+        var storage_group = filters.storage_group;
+        var tablet_type = filters.tablet_type;
+        var channel_from = Number(filters.channel_from);
+        var channel_to = Number(filters.channel_to);
+        var percent = filters.percent;
         var async = $('#reassign_async')[0].checked;
-        var num_tablets = $('#confirm_tablets').val();
+        var num_tablets = $('#confirm_tablets').val() ? Number($('#confirm_tablets').val()) : '';
         var url = ('?TabletID=' + hiveId + '&page=ReassignTablet' + '&tablet=all' + '&wait=0');
         if (storage_pool) {
-            url = url + '&storagePool=' + storage_pool;
+            url = url + '&storagePool=' + encodeURIComponent(storage_pool);
         }
         if (storage_group) {
             url = url + '&group=' + storage_group;
@@ -2503,15 +2632,28 @@ function reassignGroups() {
         }
         url = url + '&inflight=' + max_inflight;
         url = url + '&async=' + (async ? '1' : '0');
+        var operation = {mode: 'actor', cancelled: false};
+        reassign_operation = operation;
+        updateReassignControls();
+        $('#status_text').text('Starting reassign actor...');
         $.ajax({
             type: 'POST',
             url: url,
-            success: function() {
-                $('#status_text').text("Started reassign actor");
+            success: function(result) {
+                if (reassign_operation === operation && !operation.cancelled) {
+                    $('#status_text').text(result.tablets > 0
+                        ? 'Started reassign actor for ' + result.tablets + ' tablets.'
+                        : 'No tablets matched. Query again.');
+                }
             },
             error: function(jqXHR, status) {
-                $('#status_text').text(status);
+                if (reassign_operation === operation && !operation.cancelled) {
+                    $('#status_text').text(jqXHR.responseJSON && jqXHR.responseJSON.error || status);
+                }
             },
+            complete: function() {
+                finishReassign(operation);
+            }
         });
     }
 }
@@ -2817,6 +2959,7 @@ function fillDataShort(result) {
             }
             $('#current_reassigns').text(result.ReassignsRunning);
         }
+        refreshReassignGroups(result.ReassignTabletTypes, result.LastReassignStatus);
         clearAlert();
     }
     catch(err) {
@@ -3110,7 +3253,10 @@ public:
         ui64 aliveNodes = 0;
         THashMap<ui32, TVector<TTabletsRunningInfo>> tabletsByNodeByType;
 
+        TSet<TTabletTypes::EType> reassignTabletTypes;
+
         for (const auto& pr : Self->Tablets) {
+            reassignTabletTypes.insert(pr.second.Type);
             ++tablets;
             if (pr.second.IsRunning()) {
                 ++runningTablets;
@@ -3181,6 +3327,15 @@ public:
         jsonData["WarmUp"] = Self->WarmUp;
         jsonData["Types"] = GetTypesHtml(Self->SeenTabletTypes, Self->GetTabletLimit());
         jsonData["ReassignsRunning"] = Self->ReassignsRunning;
+        jsonData["LastReassignStatus"] = Self->LastReassignStatus;
+        auto& reassignTypes = jsonData["ReassignTabletTypes"];
+        reassignTypes.SetType(NJson::EJsonValueType::JSON_ARRAY);
+        for (auto type : reassignTabletTypes) {
+            NJson::TJsonValue item;
+            item["type"] = static_cast<ui32>(type);
+            item["name"] = TTabletTypes::TypeToStr(type);
+            reassignTypes.AppendValue(item);
+        }
 
         if (Cgi.Get("nodes") == "1") {
             TVector<TNodeInfo*> nodeInfos;
@@ -3679,7 +3834,46 @@ public:
     }
 };
 
-class TTxMonEvent_ReassignTablet : public TTxReassignTablets {
+template <typename T>
+bool ParseReassignNumber(const TCgiParameters& params, const TString& name, T& value) {
+    return !params.Has(name) || TryFromString(params.Get(name), value);
+}
+
+class TTxMonReassignBase : public TTxReassignTablets {
+protected:
+    using TTxReassignTablets::TTxReassignTablets;
+
+    void ParseFilters(const TCgiParameters& params) {
+        if (params.Has("tablet") && params.Get("tablet") != "all") {
+            TTabletId tablet = 0;
+            if (!TryFromString(params.Get("tablet"), tablet) || tablet == 0) {
+                Error = "invalid tablet";
+                return;
+            }
+            TabletFilter.TabletId = tablet;
+        }
+        int type = TTabletTypes::TypeInvalid;
+        if (!ParseReassignNumber(params, "type", type) || !TTabletTypes::EType_IsValid(type)
+            || (params.Has("type") && type == TTabletTypes::TypeInvalid))
+        {
+            Error = "invalid tablet type";
+            return;
+        }
+        TabletFilter.TabletType = static_cast<TTabletTypes::EType>(type);
+        if (!ParseReassignNumber(params, "group", GroupId)
+            || (params.Has("group") && GroupId == 0))
+        {
+            Error = "invalid storage group";
+            return;
+        }
+        StoragePool = params.Get("storagePool");
+        if (!ParseReassignNumber(params, "percent", TabletPercent) || TabletPercent == 0 || TabletPercent > 100) {
+            Error = "invalid percent";
+        }
+    }
+};
+
+class TTxMonEvent_ReassignTablet : public TTxMonReassignBase {
     struct TMonitoringReassignCallback : IReassignCallback {
         IEventBase* MakeEvent(ui64 tabletsDone) override {
             NJson::TJsonValue response;
@@ -3702,27 +3896,40 @@ class TTxMonEvent_ReassignTablet : public TTxReassignTablets {
 
 public:
     TTxMonEvent_ReassignTablet(const TActorId& source, NMon::TEvRemoteHttpInfo::TPtr& ev, TSelf* hive, const TCgiParameters& params)
-        : TTxReassignTablets(source, hive, GetMonUser(ev->Get()))
+        : TTxMonReassignBase(source, hive, GetMonUser(ev->Get()))
         , Event(ev->Release())
     {
-        auto tablet = params.Get("tablet");
-        TabletFilter.TabletId = std::monostate{};
-        if (tablet == "all") {
-            TabletFilter.TabletId = TTabletFilter::TAllTablets{};
-        } else if (auto tabletId = TryFromString<TTabletId>(tablet)) {
-            TabletFilter.TabletId = *tabletId;
+        ParseFilters(params);
+        if (!params.Has("tablet")) {
+            Error = "must specify tablet";
         }
-        TabletFilter.TabletType = (TTabletTypes::EType)FromStringWithDefault<int>(params.Get("type"), TabletFilter.TabletType);
-        TabletChannels = Scan<ui32>(SplitString(params.Get("channel"), ","));
-        GroupId = FromStringWithDefault(params.Get("group"), GroupId);
-        StoragePool = params.Get("storagePool");
-        ForcedGroupIds = Scan<ui32>(SplitString(params.Get("forcedGroup"), ","));
-        Wait = FromStringWithDefault(params.Get("wait"), Wait);
-        Async = FromStringWithDefault(params.Get("async"), Async);
-        MaxInFlight = FromStringWithDefault(params.Get("inflight"), MaxInFlight);
-        TabletPercent = FromStringWithDefault<ui32>(params.Get("percent"), TabletPercent);
-        TabletPercent = std::min(TabletPercent, 100u);
-        NumTablets = FromStringWithDefault(params.Get("numTablets"), NumTablets);
+        auto parseChannels = [&](const TString& name, TVector<ui32>& channels) {
+            if (!params.Has(name)) {
+                return;
+            }
+            for (const auto& value : SplitString(params.Get(name), ",", 0, KEEP_EMPTY_TOKENS)) {
+                ui32 channel = 0;
+                if (!TryFromString(value, channel) || (name == "channel" && channel >= MAX_TABLET_CHANNELS)
+                    || (name == "channel" && Find(channels, channel) != channels.end()))
+                {
+                    Error = TStringBuilder() << "invalid " << name;
+                    return;
+                }
+                channels.push_back(channel);
+            }
+            if (channels.empty()) {
+                Error = TStringBuilder() << "invalid " << name;
+            }
+        };
+        parseChannels("channel", TabletChannels);
+        parseChannels("forcedGroup", ForcedGroupIds);
+        if (!ParseReassignNumber(params, "wait", Wait)
+            || !ParseReassignNumber(params, "async", Async)
+            || !ParseReassignNumber(params, "inflight", MaxInFlight) || MaxInFlight == 0 || MaxInFlight > 10
+            || !ParseReassignNumber(params, "numTablets", NumTablets) || NumTablets < 0)
+        {
+            Error = "invalid reassign parameters";
+        }
         LogDescription = "Hive UI: reassign requested";
         if (Wait) {
             Callback = std::make_unique<TMonitoringReassignCallback>();
@@ -3745,7 +3952,9 @@ public:
             response["error"] = Error;
             ctx.Send(Source, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, NJson::WriteJson(response, false)));
         } else if (!Wait) {
-            ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes("{}"));
+            NJson::TJsonValue response;
+            response["tablets"] = SelectedTablets;
+            ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes(NJson::WriteJson(response, false)));
         }
     }
 };
@@ -4423,111 +4632,57 @@ public:
     void Complete(const TActorContext&) override {}
 };
 
-class TTxMonEvent_FindTablet : public TTransactionBase<THive> {
+class TTxMonEvent_FindTablet : public TTxMonReassignBase {
 public:
     THolder<NMon::TEvRemoteHttpInfo> Event;
-    const TActorId Source;
-    TTabletId TabletId = 0;
-    TTabletTypes::EType TabletType = TTabletTypes::TypeInvalid;
-    ui32 ChannelFrom = 0;
-    ui32 ChannelTo = 255;
-    ui32 GroupId = 0;
-    TString StoragePool;
-    TVector<ui32> ForcedGroupIds;
-    int TabletPercent = 100;
     NJson::TJsonValue Result;
 
     TTxMonEvent_FindTablet(const TActorId& source, NMon::TEvRemoteHttpInfo::TPtr& ev, TSelf* hive)
-        : TBase(hive)
+        : TTxMonReassignBase(source, hive, GetMonUser(ev->Get()))
         , Event(ev->Release())
-        , Source(source)
     {
-        auto cgi = GetParams(Event.Get());
-        TabletId = FromStringWithDefault<TTabletId>(cgi.Get("tablet"), TabletId);
-        TabletType = (TTabletTypes::EType)FromStringWithDefault<int>(cgi.Get("type"), TabletType);
-        ChannelFrom = FromStringWithDefault<ui32>(cgi.Get("channelFrom"), ChannelFrom);
-        ChannelTo = FromStringWithDefault<ui32>(cgi.Get("channelTo"), ChannelTo);
-        GroupId = FromStringWithDefault(cgi.Get("group"), GroupId);
-        StoragePool = cgi.Get("storagePool");
-        TabletPercent = FromStringWithDefault<int>(cgi.Get("percent"), TabletPercent);
-        TabletPercent = std::min(std::abs(TabletPercent), 100);
+        const auto cgi = GetParams(Event.Get());
+        ParseFilters(cgi);
+        ui32 channelFrom = 0;
+        ui32 channelTo = MAX_TABLET_CHANNELS - 1;
+        if (!ParseReassignNumber(cgi, "channelFrom", channelFrom)
+            || !ParseReassignNumber(cgi, "channelTo", channelTo)
+            || channelFrom > channelTo || channelTo >= MAX_TABLET_CHANNELS)
+        {
+            Error = "invalid channel range";
+        } else {
+            for (ui32 channel = channelFrom; channel <= channelTo; ++channel) {
+                TabletChannels.push_back(channel);
+            }
+        }
     }
 
     TTxType GetTxType() const override { return NHive::TXTYPE_MON_FIND_TABLET; }
 
-    TInstant GetMaxTimestamp(const TLeaderTabletInfo* tablet) const {
-        TInstant max;
-        for (const auto& channel : tablet->TabletStorageInfo->Channels) {
-            if (channel.Channel >= ChannelFrom && channel.Channel <= ChannelTo) {
-                const auto* latest = channel.LatestEntry();
-                if (latest != nullptr && latest->Timestamp > max) {
-                    max = latest->Timestamp;
-                }
-            }
-        }
-        return max;
-    }
-
     bool Execute(TTransactionContext&, const TActorContext&) override {
-        TDeque<TLeaderTabletInfo*> tablets;
-        if (TabletId != 0) {
-            TLeaderTabletInfo* tablet = Self->FindTablet(TabletId);
-            if (tablet != nullptr) {
-                tablets.push_back(tablet);
-            }
-        } else if (TabletType != TTabletTypes::TypeInvalid) {
-            for (auto& pr : Self->Tablets) {
-                if (pr.second.Type == TabletType) {
-                    tablets.push_back(&pr.second);
-                }
-            }
-        } else {
-            for (auto& pr : Self->Tablets) {
-                tablets.push_back(&pr.second);
-            }
+        if (Error) {
+            return true;
         }
-        Sort(tablets, [this](TLeaderTabletInfo* a, TLeaderTabletInfo* b) -> bool {
-            return GetMaxTimestamp(a) < GetMaxTimestamp(b);
-        });
         Result.SetType(NJson::EJsonValueType::JSON_ARRAY);
-        for (TLeaderTabletInfo* tablet : tablets) {
-            TVector<ui32> channels;
-            for (const auto& channel : tablet->TabletStorageInfo->Channels) {
-                if (channel.Channel < ChannelFrom) {
-                    continue;
-                }
-                if (channel.Channel > ChannelTo) {
-                    continue;
-                }
-                if (StoragePool && channel.StoragePool != StoragePool) {
-                    continue;
-                }
-                if (GroupId) {
-                    const auto* latest = channel.LatestEntry();
-                    if (latest != nullptr && latest->GroupID != GroupId) {
-                        continue;
-                    }
-                }
-                channels.push_back(channel.Channel);
+        for (const auto& operation : SelectOperations()) {
+            NJson::TJsonValue jsonTablet(NJson::EJsonValueType::JSON_MAP);
+            jsonTablet["tabletId"] = ToString(operation.TabletId);
+            for (ui32 channel : operation.TabletChannels) {
+                jsonTablet["channels"].AppendValue(channel);
             }
-            if (channels) {
-                NJson::TJsonValue jsonTablet(NJson::EJsonValueType::JSON_MAP);
-                jsonTablet["tabletId"] = ToString(tablet->Id);
-                NJson::TJsonValue& jsonChannels(jsonTablet["channels"]);
-                for (ui32 channel : channels) {
-                    jsonChannels.AppendValue(channel);
-                }
-                Result.AppendValue(jsonTablet);
-            }
-        }
-        if (TabletPercent != 100) {
-            Result.GetArraySafe().resize(Result.GetArraySafe().size() * TabletPercent / 100);
+            Result.AppendValue(jsonTablet);
         }
         return true;
     }
 
     void Complete(const TActorContext& ctx) override {
-        ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes(NJson::WriteJson(Result, false)));
+        if (Error) {
+            NJson::TJsonValue response;
+            response["error"] = Error;
+            ctx.Send(Source, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, NJson::WriteJson(response, false)));
+        } else {
+            ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes(NJson::WriteJson(Result, false)));
+        }
     }
 };
 

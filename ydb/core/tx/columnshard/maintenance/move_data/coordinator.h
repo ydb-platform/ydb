@@ -44,7 +44,8 @@ private:
         TPortionQueue Portions;
         THashSet<TString> InFlightRewrites;
         TActorId ScanActor;
-        size_t UnclassifiedPortionCount = 0;
+        // A portion stays in the count while the scan retries its missing accessor.
+        size_t UnfinishedScanPortionsCount = 0;
         bool VacuumCompleted = false;
     };
 

@@ -44,18 +44,20 @@ void TMoveDataCoordinator::OnChangesFinished(const NOlap::TColumnEngineChanges& 
                 State->Portions.OnRewriteAborted(portion->GetPortionId());
             }
         }
+        if (ownRewrite && State->InFlightRewrites.empty()) {
+            TryStartPortionRewrites();
+        }
     } else if (!cleanup->IsAborted()) {
         for (const auto& portion : cleanup->GetPortionsToDrop()) {
             State->Portions.OnPortionErased(portion->GetPortionId());
         }
     }
-    TryStartPortionRewrites();
     TryTransitFromProcessingPortions(ctx);
 }
 
 void TMoveDataCoordinator::TryTransitFromProcessingPortions(const TActorContext& ctx) {
     YDB_LOG_VERIFY(State->Phase == EPhase::ProcessingPortions);
-    if (State->UnclassifiedPortionCount || !State->InFlightRewrites.empty() || !State->Portions.Empty()) {
+    if (State->UnfinishedScanPortionsCount || !State->InFlightRewrites.empty() || !State->Portions.Empty()) {
         ReportProgress();
         return;
     }
@@ -165,8 +167,8 @@ void TMoveDataCoordinator::StartScan(const TActorContext& ctx) {
         OnChangesFinished(changes, ctx);
     });
     index.SetOnPortionAdded([this](ui64 portionId) {
-        if (!FinishIfYellowStop(Self->ActorContext()) && State->Portions.OnPortionAdded(portionId)) {
-            TryStartPortionRewrites();
+        if (!FinishIfYellowStop(Self->ActorContext())) {
+            State->Portions.OnPortionAdded(portionId);
         }
     });
     std::vector<TMoveDataScanPortion> portions;
@@ -182,8 +184,8 @@ void TMoveDataCoordinator::StartScan(const TActorContext& ctx) {
         append(granule->GetPortions());
         append(granule->GetInsertedPortions());
     }
-    State->UnclassifiedPortionCount = portions.size();
-    if (State->UnclassifiedPortionCount) {
+    State->UnfinishedScanPortionsCount = portions.size();
+    if (State->UnfinishedScanPortionsCount) {
         State->ScanActor = ctx.Register(CreateMoveDataScan(Self->SelfId(), std::move(portions), State->Request.Groups,
                                             NYDBTest::TControllers::GetColumnShardController()->GetMetadataRequestSoftMemoryLimit()),
             TMailboxType::HTSwap, AppDataVerified().BatchPoolId);
@@ -217,13 +219,13 @@ void TMoveDataCoordinator::OnBatch(TEvMoveData::TEvBatch::TPtr& ev, const TActor
     for (const auto& item : batch.Missing) {
         visit(item, true);
     }
-    const size_t missingWithoutRetry = batch.Missing.size() - next->Retry.size();
-    const size_t classified = batch.Expired + batch.Matches.size() + batch.Rejected + missingWithoutRetry;
-    YDB_LOG_VERIFY(State->UnclassifiedPortionCount >= classified);
-    State->UnclassifiedPortionCount -= classified;
+    const size_t finishedWithoutAccessor = batch.Missing.size() - next->Retry.size();
+    const size_t finishedInBatch = batch.Expired + batch.Matches.size() + batch.Rejected + finishedWithoutAccessor;
+    YDB_LOG_VERIFY(State->UnfinishedScanPortionsCount >= finishedInBatch);
+    State->UnfinishedScanPortionsCount -= finishedInBatch;
     Self->Counters.GetCSCounters().OnMoveDataPortionsRejected(batch.Rejected);
     ctx.Send(State->ScanActor, next.release());
-    if (!State->UnclassifiedPortionCount) {
+    if (!State->UnfinishedScanPortionsCount) {
         State->ScanActor = {};
     }
     TryStartPortionRewrites();
@@ -231,8 +233,13 @@ void TMoveDataCoordinator::OnBatch(TEvMoveData::TEvBatch::TPtr& ev, const TActor
 }
 
 void TMoveDataCoordinator::OnShardWakeup() {
-    if (State && State->Phase == EPhase::ProcessingPortions && !State->ScanActor && State->InFlightRewrites.empty() &&
-        State->Portions.OnlyRewriteCandidatesRemain()) {
+    if (!State || State->Phase != EPhase::ProcessingPortions) {
+        return;
+    }
+    if (State->ScanActor || !State->InFlightRewrites.empty()) {
+        return;
+    }
+    if (State->Portions.OnlyRewriteCandidatesRemain()) {
         TryStartPortionRewrites();
     }
 }

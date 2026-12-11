@@ -23,19 +23,18 @@ void TPortionQueue::Add(const NOlap::TPortionInfo::TConstPtr& portion, bool inse
     }
 }
 
-bool TPortionQueue::OnPortionAdded(ui64 id) {
+void TPortionQueue::OnPortionAdded(ui64 id) {
     auto* entry = Entries.FindPtr(id);
     if (!entry || entry->State != EState::WaitingForCommit) {
-        return false;
+        return;
     }
     if (entry->Portion->HasRemoveSnapshot()) {
         WaitForCleanup(*entry);
-        return false;
+        return;
     }
     --PortionsWaitingForCommit;
     entry->State = EState::ReadyToRewrite;
     entry->Position = RewriteQueue.insert(RewriteQueue.begin(), id);
-    return true;
 }
 
 std::vector<NOlap::TPortionInfo::TConstPtr> TPortionQueue::NextBatch(size_t limit) {

@@ -1,0 +1,772 @@
+#include <ydb/core/base/path.h>
+#include <ydb/core/kqp/common/compilation/events.h>
+#include <ydb/core/kqp/common/compile_cache/types.h>
+#include <ydb/core/kqp/common/events/events.h>
+#include <ydb/core/kqp/common/simple/services.h>
+#include <ydb/core/kqp/opt/rbo/kqp_rbo_context.h>
+#include <ydb/core/kqp/provider/yql_kikimr_gateway.h>
+#include <ydb/core/kqp/ut/common/kqp_compile_cache_helpers.h>
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
+#include <ydb/core/kqp/ut/common/kqp_replay_test_helpers.h>
+#include <ydb/core/kqp/ut/common/kqp_ut_common.h>
+#include <ydb/core/tx/scheme_cache/scheme_cache.h>
+
+#include <yql/essentials/public/langver/yql_langver.h>
+
+namespace NKikimr::NKqp {
+
+namespace {
+
+const TString Query = "SELECT id, name FROM `/Root/foo` WHERE name = '3_name';";
+
+TKikimrSettings MakeSettings(bool compileCacheV2, bool readCommitted, ui32 cacheSize,
+    std::shared_ptr<IQueryReplayBackendFactory> replayFactory) {
+    NKikimrConfig::TAppConfig appConfig;
+    appConfig.MutableFeatureFlags()->SetEnableCompileCacheV2(compileCacheV2);
+    appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+    DisableRowTableDmlFallbacks(*appConfig.MutableTableServiceConfig());
+    appConfig.MutableTableServiceConfig()->SetEnableReadCommittedIsolation(readCommitted);
+    appConfig.MutableTableServiceConfig()->SetCompileQueryCacheSize(cacheSize);
+    appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
+    appConfig.MutableTableServiceConfig()->SetQueryReplayCacheUploadTTLSec(0);
+    return TKikimrSettings(appConfig).SetUseRealThreads(false).SetWithSampleTables(false)
+        .SetQueryReplayBackendFactory(std::move(replayFactory));
+}
+
+// The RBO hook supplies pre-CBO graphs. The event observer can delay delivery to the compile service.
+struct TPreCboFixture {
+    explicit TPreCboFixture(bool compileCacheV2, bool readCommitted = true, ui32 cacheSize = 100,
+        std::shared_ptr<IQueryReplayBackendFactory> replayFactory = {})
+        : TPreCboFixture(MakeSettings(compileCacheV2, readCommitted, cacheSize, std::move(replayFactory)))
+    {}
+
+    explicit TPreCboFixture(const TKikimrSettings& settings, bool mockOptimizer = true)
+        : Kikimr(settings)
+        , Runtime(*Kikimr.GetTestServer().GetRuntime())
+    {
+        UNIT_ASSERT(Kikimr.RunCall([&] {
+            auto session = Kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+            return session.ExecuteSchemeQuery(R"(
+                CREATE TABLE `/Root/foo` (id Int64 NOT NULL, name String, PRIMARY KEY (id));
+            )").GetValueSync().IsSuccess();
+        }));
+
+        Edge = Runtime.AllocateEdgeActor();
+        // Requests go to the actor itself, not the service id: a service id takes an extra hop, and a
+        // held response released later would overtake them.
+        ServiceActor = Runtime.GetLocalServiceId(MakeKqpCompileServiceID(Runtime.GetNodeId(0)));
+        RboHook = [this](const TOptimizerInput& input, TOptimizerCacheOutput& output) {
+            output.PreCboGraph = EchoInput ? input.PreCboGraph : Output;
+            output.ShouldInvalidateInputGraph = RejectInput && bool(input.PreCboGraph);
+        };
+        Observer = Runtime.AddObserver<TEvKqp::TEvCompileResponse>([this](TEvKqp::TEvCompileResponse::TPtr& ev) {
+            if (ev->Recipient != ServiceActor) {
+                return;
+            }
+            if (Replay) {
+                ev->Get()->ReplayMessage = Replay;
+            }
+            if (HoldNext) {
+                HoldNext = false;
+                Held = ev.Release();
+            }
+        });
+        UNIT_ASSERT(!NTesting::RboCacheHook);
+        if (mockOptimizer) {
+            NTesting::RboCacheHook = &RboHook;
+        }
+    }
+
+    ~TPreCboFixture() {
+        NTesting::RboCacheHook = nullptr;
+    }
+
+    void Send(const TString& user = "root@builtin", TKqpTempTablesState::TConstPtr tempTables = nullptr,
+        const TString& text = Query, bool prepare = false, bool keepInCache = true) {
+        TMaybe<TKqpQueryId> query = TKqpQueryId(TString(DefaultKikimrPublicClusterName), "/Root", "", user, text,
+            TKqpQuerySettings(NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY), nullptr, TGUCSettings{});
+        Runtime.Send(new IEventHandle(ServiceActor, Edge, new TEvKqp::TEvCompileRequest(Token(user), "", Nothing(),
+            std::move(query), keepInCache, prepare, TInstant::Max(), nullptr, std::make_shared<TGUCSettings>(), Nothing(),
+            std::make_shared<std::atomic<bool>>(true), Context(), {}, std::move(tempTables))));
+    }
+
+    void SendByUid(const TString& uid, const TString& user = "root@builtin", bool usePessimisticLocks = false,
+        bool warmup = false, TInstant deadline = TInstant::Max(),
+        TGUCSettings::TPtr guc = std::make_shared<TGUCSettings>(), TKqpTempTablesState::TConstPtr tempTables = nullptr) {
+        auto request = MakeHolder<TEvKqp::TEvCompileRequest>(Token(user), "", uid,
+            Nothing(), true, false, deadline, nullptr, std::move(guc), Nothing(),
+            std::make_shared<std::atomic<bool>>(true), Context());
+        request->TempTablesState = std::move(tempTables);
+        request->UsePessimisticLocks = usePessimisticLocks;
+        request->IsWarmupCompilation = warmup;
+        Runtime.Send(new IEventHandle(ServiceActor, Edge, request.Release()));
+    }
+
+    void SendRecompile(const TString& uid, const TString& user = "root@builtin", TQueryCacheEntryToken stale = {}, bool prepare = false,
+        TGUCSettings::TPtr guc = std::make_shared<TGUCSettings>(), bool usePessimisticLocks = false) {
+        auto request = MakeHolder<TEvKqp::TEvRecompileRequest>(Token(user), "", uid,
+            Nothing(), prepare, TInstant::Max(), nullptr, std::move(guc), Nothing(),
+            std::make_shared<std::atomic<bool>>(true), Context());
+        request->StaleEntry = std::move(stale);
+        request->UsePessimisticLocks = usePessimisticLocks;
+        Runtime.Send(new IEventHandle(ServiceActor, Edge, request.Release()));
+    }
+
+    void SetPgCompatibilityDisabled(bool disabled) {
+        auto& appData = Runtime.GetAppData();
+        NKikimrConfig::TFeatureFlags flags = appData.FeatureFlags;
+        flags.SetDisablePgCompatibility(disabled);
+        appData.UpdateRuntimeFlags(flags);
+    }
+
+    TKqpCompileResult::TConstPtr Receive(bool fromCache) {
+        auto response = Runtime.GrabEdgeEvent<TEvKqp::TEvCompileResponse>(Edge, TDuration::Seconds(30));
+        UNIT_ASSERT(response && response->Get()->CompileResult);
+        auto result = response->Get()->CompileResult;
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Status, Ydb::StatusIds::SUCCESS, result->Issues.ToString());
+        UNIT_ASSERT_VALUES_EQUAL(response->Get()->Stats.FromCache, fromCache);
+        return result;
+    }
+
+    Ydb::StatusIds::StatusCode ReceiveStatus() {
+        auto response = Runtime.GrabEdgeEvent<TEvKqp::TEvCompileResponse>(Edge, TDuration::Seconds(30));
+        UNIT_ASSERT(response && response->Get()->CompileResult);
+        return response->Get()->CompileResult->Status;
+    }
+
+    // Captures the next compile actor response; Release() delivers it.
+    void Hold() {
+        HoldNext = true;
+        TDispatchOptions opts;
+        opts.CustomFinalCondition = [&] { return bool(Held); };
+        Runtime.DispatchEvents(opts, TDuration::Seconds(30));
+        UNIT_ASSERT_C(Held, "Compile response should have been captured");
+    }
+
+    void Release() {
+        Runtime.Send(Held.Release());
+    }
+
+    void ReleaseUncacheable() {
+        auto& result = Held->Get<TEvKqp::TEvCompileResponse>()->CompileResult;
+        std::const_pointer_cast<TKqpCompileResult>(result)->AllowCache = false;
+        Release();
+    }
+
+    // The sys view row of `uid`.
+    NKikimrKqp::TCompileCacheQueryInfo Row(const TString& uid) {
+        auto response = NTest::ListQueryCache(Runtime, 0, "/Root");
+        for (const auto& row : response->Get()->Record.GetCacheCacheQueries()) {
+            if (row.GetQueryId() == uid) {
+                return row;
+            }
+        }
+        UNIT_FAIL("No cache row for " << uid);
+        return {};
+    }
+
+    static TIntrusiveConstPtr<NACLib::TUserToken> Token(const TString& user) {
+        return new NACLib::TUserToken(user, {});
+    }
+
+    static TIntrusivePtr<TUserRequestContext> Context() {
+        return MakeIntrusive<TUserRequestContext>("snapshots", "/Root", "snapshots");
+    }
+
+    TKikimrRunner Kikimr;
+    TTestActorRuntime& Runtime;
+    TActorId Edge;
+    TActorId ServiceActor;
+    TPreCboGraphPtr Output;
+    NTesting::TRboCacheHook RboHook;
+    bool EchoInput = false;
+    bool RejectInput = false;
+    std::optional<TString> Replay;
+    bool HoldNext = false;
+    TAutoPtr<IEventHandle> Held;
+    TTestActorRuntimeBase::TEventObserverHolder Observer;
+};
+
+} // namespace
+
+Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
+
+    Y_UNIT_TEST(RestoresPreparedGraphAfterMetadataFailure) {
+        auto settings = MakeSettings(true, true, 100, {});
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRboPreCboSnapshot(true);
+        TPreCboFixture f(settings, /*mockOptimizer=*/false);
+
+        f.Send("root@builtin", nullptr, Query, /*prepare=*/true);
+        f.Hold();
+        const auto* cold = f.Held->Get<TEvKqp::TEvCompileResponse>();
+        UNIT_ASSERT(cold->PreCboSnapshot && !cold->PreCboSnapshot->empty());
+        const TString bytes = *cold->PreCboSnapshot;
+        f.Release();
+        const auto uid = f.Receive(false)->Uid;
+
+        {
+            using TNavigate = NSchemeCache::TSchemeCacheNavigate;
+            bool injected = false;
+            auto failMetadata = f.Runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySetResult>([&](auto& ev) {
+                auto& result = *ev->Get()->Request;
+                for (auto& entry : result.ResultSet) {
+                    if (!injected && entry.Status == TNavigate::EStatus::Ok && entry.Path == SplitPath("/Root/foo")) {
+                        injected = true;
+                        entry.Status = TNavigate::EStatus::LookupError;
+                        ++result.ErrorCount;
+                    }
+                }
+            });
+            f.SendByUid(uid);
+            UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::UNAVAILABLE);
+            UNIT_ASSERT(injected);
+        }
+
+        f.SendByUid(uid);
+        f.Hold();
+        const auto* warm = f.Held->Get<TEvKqp::TEvCompileResponse>();
+        UNIT_ASSERT(!warm->PreCboSnapshot);
+        UNIT_ASSERT(warm->CacheOutput.PreCboGraph);
+        UNIT_ASSERT_VALUES_EQUAL(warm->CacheOutput.PreCboGraph->Serialized, bytes);
+        f.Release();
+        UNIT_ASSERT_VALUES_EQUAL(f.Receive(false)->Uid, uid);
+    }
+
+    // The optimizer's answer decides the record: the same graph keeps it, a new one replaces it,
+    // none stores the plan.
+    Y_UNIT_TEST(PublishRules) {
+        TPreCboFixture f(true);
+
+        f.Output = std::make_shared<NTest::TFakePreCboGraph>();
+        f.Send();
+        const auto cold = f.Receive(false);
+        const TString uid = cold->Uid;
+
+        // Echo only what reaches RBO on resume. The service must keep the original publication.
+        f.Output.reset();
+        f.EchoInput = true;
+        const auto insertedAt = f.Row(uid).GetLastAccessedAt();
+        f.Runtime.AdvanceCurrentTime(TDuration::Seconds(1));
+        f.Send("root@builtin", nullptr, Query, /*prepare=*/false, /*keepInCache=*/false);
+        UNIT_ASSERT_VALUES_EQUAL(f.Receive(false)->Uid, uid);
+        const auto reused = f.Row(uid);
+        UNIT_ASSERT_VALUES_EQUAL(reused.GetCompiledQueryAt(), cold->CompiledAt.MicroSeconds());
+        UNIT_ASSERT_VALUES_EQUAL(reused.GetLastAccessedAt(), insertedAt);
+        UNIT_ASSERT_VALUES_EQUAL(reused.GetAccessCount(), 2);
+        f.EchoInput = false;
+
+        f.Output = std::make_shared<NTest::TFakePreCboGraph>();
+        f.Send();
+        const auto replaced = f.Receive(false);
+        UNIT_ASSERT_VALUES_EQUAL(replaced->Uid, uid);
+        UNIT_ASSERT_VALUES_EQUAL(f.Row(uid).GetCompiledQueryAt(), replaced->CompiledAt.MicroSeconds());
+
+        f.Output = nullptr;
+        f.Send();
+        UNIT_ASSERT_VALUES_EQUAL(f.Receive(false)->Uid, uid);
+        f.Send();
+        UNIT_ASSERT_VALUES_EQUAL(f.Receive(true)->Uid, uid);
+
+        // A graph record counts its uses like a plan: one per served request.
+        UNIT_ASSERT_VALUES_EQUAL(f.Row(uid).GetAccessCount(), 5);
+        f.SendRecompile(uid);
+        UNIT_ASSERT_VALUES_EQUAL(f.Receive(false)->Uid, uid);
+        UNIT_ASSERT_VALUES_EQUAL(f.Row(uid).GetAccessCount(), 5);
+    }
+
+    // EXECUTE_PREPARED sends only the uid: a graph record is compiled under its uid and query, and
+    // only for its own user.
+    Y_UNIT_TEST_TWIN(SnapshotByUid, CompileCacheV2) {
+        TPreCboFixture f(CompileCacheV2);
+
+        f.Output = std::make_shared<NTest::TFakePreCboGraph>();
+        f.Send();
+        const TString uid = f.Receive(false)->Uid;
+
+        f.SendByUid(uid);
+        UNIT_ASSERT_VALUES_EQUAL(f.Receive(!CompileCacheV2)->Uid, uid);
+        f.SendRecompile(uid);
+        UNIT_ASSERT_VALUES_EQUAL(f.Receive(false)->Uid, uid);
+
+        if (CompileCacheV2) {
+            UNIT_ASSERT_VALUES_EQUAL(f.Row(uid).GetAccessCount(), 2);
+            f.SendByUid(uid, "other@builtin");
+            UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::NOT_FOUND);
+            f.SendRecompile(uid, "other@builtin");
+            UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::NOT_FOUND);
+        }
+    }
+
+    Y_UNIT_TEST(SnapshotSurvivesErrorsBeforeRestore) {
+        TPreCboFixture f(true, /*readCommitted=*/false);
+        f.Output = std::make_shared<NTest::TFakePreCboGraph>();
+        f.Send();
+        const TString uid = f.Receive(false)->Uid;
+        UNIT_ASSERT_VALUES_EQUAL(f.Row(uid).GetAccessCount(), 1);
+
+        f.SendByUid(uid, "root@builtin", /*usePessimisticLocks=*/true);
+        UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::BAD_REQUEST);
+        UNIT_ASSERT_VALUES_EQUAL(f.Row(uid).GetAccessCount(), 1);
+        f.SendByUid(uid);
+        UNIT_ASSERT_VALUES_EQUAL(f.Receive(false)->Uid, uid);
+        UNIT_ASSERT_VALUES_EQUAL(f.Row(uid).GetAccessCount(), 2);
+
+        f.SendByUid(uid, "root@builtin", false, false, TInstant::MicroSeconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::TIMEOUT);
+        UNIT_ASSERT_VALUES_EQUAL(f.Row(uid).GetAccessCount(), 2);
+        f.SendByUid(uid);
+        UNIT_ASSERT_VALUES_EQUAL(f.Receive(false)->Uid, uid);
+        UNIT_ASSERT_VALUES_EQUAL(f.Row(uid).GetAccessCount(), 3);
+    }
+
+    Y_UNIT_TEST_TWIN(FailedSnapshotCompilationEvictsSource, LegacyFallback) {
+        auto settings = MakeSettings(true, true, 100, {});
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(LegacyFallback);
+        TPreCboFixture f(settings);
+        f.Output = std::make_shared<NTest::TFakePreCboGraph>();
+        f.Send();
+        const TString uid = f.Receive(false)->Uid;
+
+        for (auto status : {Ydb::StatusIds::TIMEOUT, Ydb::StatusIds::CANCELLED}) {
+            f.RboHook = [graph = f.Output, status](const TOptimizerInput& input, TOptimizerCacheOutput&) {
+                if (input.PreCboGraph == graph) {
+                    ythrow NYql::TErrorException(NYql::YqlStatusFromYdbStatus(status)) << "test interruption";
+                }
+            };
+            f.SendByUid(uid);
+            UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), status);
+        }
+
+        f.RboHook = [](const TOptimizerInput& input, TOptimizerCacheOutput& output) {
+            if (input.PreCboGraph) {
+                output.ShouldInvalidateInputGraph = true;
+                ythrow yexception() << "test compilation failure with a rejected graph";
+            }
+        };
+        if (LegacyFallback) {
+            f.SendByUid(uid);
+            f.Hold();
+            f.ReleaseUncacheable();
+            f.Receive(false);
+        } else {
+            f.Send();
+            f.Hold();
+            f.Send(); // This text request has already found the graph when the held failure invalidates it.
+            f.Release();
+            UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::INTERNAL_ERROR);
+            f.Receive(false);
+        }
+        f.SendByUid(uid);
+        UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::NOT_FOUND);
+        f.Send();
+        UNIT_ASSERT_UNEQUAL(f.Receive(false)->Uid, uid);
+    }
+
+    Y_UNIT_TEST(FailedRecompileFromTextEvictsRejectedGraph) {
+        TPreCboFixture f(true);
+        f.Output = std::make_shared<NTest::TFakePreCboGraph>();
+        f.Send();
+        auto response = f.Runtime.GrabEdgeEvent<TEvKqp::TEvCompileResponse>(f.Edge);
+        const TString uid = response->Get()->CompileResult->Uid;
+        const auto token = response->Get()->PublishedEntry;
+        UNIT_ASSERT(!token.expired());
+
+        for (auto status : {Ydb::StatusIds::TIMEOUT, Ydb::StatusIds::CANCELLED, Ydb::StatusIds::UNAVAILABLE, Ydb::StatusIds::SCHEME_ERROR}) {
+            f.RboHook = [status](const TOptimizerInput& input, TOptimizerCacheOutput&) {
+                if (!input.PreCboGraph) {
+                    ythrow NYql::TErrorException(NYql::YqlStatusFromYdbStatus(status)) << "test recompile from text";
+                }
+            };
+            f.SendRecompile(uid, "root@builtin", token);
+            UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), status);
+        }
+        f.SendByUid(uid);
+        UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::NOT_FOUND);
+    }
+
+    Y_UNIT_TEST(RecompileWithDifferentSettingsPreservesPhysicalPlan) {
+        TPreCboFixture f(true, /*readCommitted=*/false);
+        f.Send();
+        const auto prepared = f.Receive(false);
+
+        f.Output = std::make_shared<NTest::TFakePreCboGraph>();
+        auto guc = std::make_shared<TGUCSettings>();
+        guc->Set("search_path", "custom");
+        f.SendRecompile(prepared->Uid, "root@builtin", prepared, false, guc);
+        const auto result = f.Receive(false);
+        UNIT_ASSERT(result->Query->DecodeGUCSettings() == *guc);
+        f.Send();
+        UNIT_ASSERT_EQUAL(f.Receive(true), prepared);
+
+        f.SendRecompile(prepared->Uid, "root@builtin", prepared, false, guc, /*usePessimisticLocks=*/true);
+        UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::BAD_REQUEST);
+        f.SendByUid(prepared->Uid);
+        UNIT_ASSERT_EQUAL(f.Receive(true), prepared);
+    }
+
+    Y_UNIT_TEST(DifferentExecutionSettingsPreservePreparedSnapshot) {
+        TPreCboFixture f(true, /*readCommitted=*/true);
+        f.Output = std::make_shared<NTest::TFakePreCboGraph>();
+        f.Send();
+        const auto prepared = f.Receive(false);
+        const TString uid = prepared->Uid;
+        f.Output = nullptr;
+
+        f.SendByUid(uid, "root@builtin", /*usePessimisticLocks=*/true);
+        const auto rc = f.Receive(false);
+        UNIT_ASSERT_VALUES_EQUAL(rc->Uid, uid);
+        UNIT_ASSERT(rc->Query->Settings().UsePessimisticLocks);
+
+        auto guc = std::make_shared<TGUCSettings>();
+        guc->Set("search_path", "custom");
+        f.SendByUid(uid, "root@builtin", false, false, TInstant::Max(), guc);
+        const auto custom = f.Receive(false);
+        UNIT_ASSERT_VALUES_EQUAL(custom->Uid, uid);
+        UNIT_ASSERT(custom->Query->DecodeGUCSettings() == *guc);
+        UNIT_ASSERT_VALUES_EQUAL(f.Row(uid).GetCompiledQueryAt(), prepared->CompiledAt.MicroSeconds());
+        UNIT_ASSERT_VALUES_EQUAL(f.Row(uid).GetAccessCount(), 3);
+
+        f.SendByUid(uid);
+        const auto normal = f.Receive(false);
+        UNIT_ASSERT_VALUES_EQUAL(normal->Uid, uid);
+        UNIT_ASSERT(!normal->Query->Settings().UsePessimisticLocks);
+        UNIT_ASSERT(normal->Query->DecodeGUCSettings() == prepared->Query->DecodeGUCSettings());
+        f.Send();
+        UNIT_ASSERT_VALUES_EQUAL(f.Receive(true)->Uid, uid);
+    }
+
+    Y_UNIT_TEST(PgModeChangeRecompilesPreparedSnapshot) {
+        TPreCboFixture f(true);
+        f.Output = std::make_shared<NTest::TFakePreCboGraph>();
+        f.Send();
+        const auto prepared = f.Receive(false);
+        const bool disablePg = !prepared->Query->DisablePgCompatibility();
+        f.SetPgCompatibilityDisabled(disablePg);
+
+        f.Output = nullptr;
+        f.SendByUid(prepared->Uid, "root@builtin", /*usePessimisticLocks=*/true);
+        const auto privatePlan = f.Receive(false);
+        UNIT_ASSERT_VALUES_EQUAL(privatePlan->Query->DisablePgCompatibility(), disablePg);
+        UNIT_ASSERT(privatePlan->Query->Settings().UsePessimisticLocks);
+        UNIT_ASSERT_VALUES_EQUAL(f.Row(prepared->Uid).GetCompiledQueryAt(), prepared->CompiledAt.MicroSeconds());
+
+        f.SendByUid(prepared->Uid);
+        const auto replacement = f.Receive(false);
+        UNIT_ASSERT_VALUES_EQUAL(replacement->Uid, prepared->Uid);
+        UNIT_ASSERT_VALUES_EQUAL(replacement->Query->DisablePgCompatibility(), disablePg);
+        UNIT_ASSERT(!replacement->Query->Settings().UsePessimisticLocks);
+        f.Send();
+        UNIT_ASSERT_EQUAL(f.Receive(true), replacement);
+    }
+
+    Y_UNIT_TEST(CountsClientsSharingSnapshotCompilation) {
+        TPreCboFixture f(true);
+        f.Output = std::make_shared<NTest::TFakePreCboGraph>();
+        f.Send();
+        const TString uid = f.Receive(false)->Uid;
+
+        const auto insertedAt = f.Row(uid).GetLastAccessedAt();
+        f.Runtime.AdvanceCurrentTime(TDuration::Seconds(1));
+        f.SendByUid(uid, "root@builtin", /*usePessimisticLocks=*/false, /*warmup=*/true);
+        f.Hold();
+        f.Send("root@builtin", nullptr, Query, /*prepare=*/false, /*keepInCache=*/false);
+        f.SendByUid(uid);
+        UNIT_ASSERT_VALUES_EQUAL(f.Row(uid).GetAccessCount(), 1);
+        f.Release();
+
+        const auto plan = f.Receive(false);
+        UNIT_ASSERT_VALUES_EQUAL(plan->Uid, uid);
+        UNIT_ASSERT_EQUAL(f.Receive(false), plan);
+        UNIT_ASSERT_EQUAL(f.Receive(false), plan);
+        const auto reused = f.Row(uid);
+        UNIT_ASSERT_VALUES_EQUAL(reused.GetAccessCount(), 3);
+        UNIT_ASSERT_GT(reused.GetLastAccessedAt(), insertedAt);
+    }
+
+    // A session with temp tables neither takes nor stores a graph: it compiles from scratch.
+    Y_UNIT_TEST(TempTablesPreservePreparedSnapshot) {
+        TPreCboFixture f(true);
+
+        f.Output = std::make_shared<NTest::TFakePreCboGraph>();
+        f.Send();
+        const TString uid = f.Receive(false)->Uid;
+
+        f.Output = nullptr;
+        f.Send("root@builtin", NTest::SomeTempTables());
+        UNIT_ASSERT_VALUES_EQUAL(f.Receive(false)->Uid, uid);
+        UNIT_ASSERT_VALUES_EQUAL(f.Row(uid).GetAccessCount(), 2);
+
+        f.SendByUid(uid);
+        UNIT_ASSERT_VALUES_EQUAL(f.Receive(false)->Uid, uid);
+        f.Send();
+        UNIT_ASSERT_VALUES_EQUAL(f.Receive(true)->Uid, uid);
+    }
+
+    // A session takes only plans from the cache: with a graph record the query is compiled again.
+    Y_UNIT_TEST_TWIN(SessionSkipsSnapshot, CompileCacheV2) {
+        TPreCboFixture f(CompileCacheV2);
+        f.Output = std::make_shared<NTest::TFakePreCboGraph>();
+
+        auto fromCache = [&] {
+            auto result = f.Kikimr.RunCall([&] {
+                auto settings = NYdb::NQuery::TExecuteQuerySettings().StatsMode(NYdb::NQuery::EStatsMode::Basic);
+                return f.Kikimr.GetQueryClient().ExecuteQuery(Query, NYdb::NQuery::TTxControl::NoTx(), settings)
+                    .ExtractValueSync();
+            });
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            return result.GetStats()->GetCompilation()->IsFromCache();
+        };
+        UNIT_ASSERT(!fromCache());
+        UNIT_ASSERT_VALUES_EQUAL(fromCache(), !CompileCacheV2);
+    }
+
+    Y_UNIT_TEST(EvictedSnapshotDoesNotServeWaitingTextRequest) {
+        TPreCboFixture f(true, /*readCommitted=*/true, /*cacheSize=*/1);
+        f.Output = std::make_shared<NTest::TFakePreCboGraph>();
+        f.Send();
+        const TString uid = f.Receive(false)->Uid;
+
+        f.SendByUid(uid);
+        f.Hold();
+        f.Send("root@builtin", nullptr, "SELECT 43 AS evict_snapshot;");
+        f.Receive(false);
+        f.SendByUid(uid);
+        UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::NOT_FOUND);
+        f.Send();
+        f.Release();
+        UNIT_ASSERT_VALUES_EQUAL(f.Receive(false)->Uid, uid);
+        UNIT_ASSERT_VALUES_UNEQUAL(f.Receive(false)->Uid, uid);
+    }
+
+    Y_UNIT_TEST_TWIN(QueuedPreparePublicationByCacheVersion, CompileCacheV2) {
+        TPreCboFixture f(CompileCacheV2);
+        for (const bool cacheable : {true, false}) {
+            const TString text = cacheable ? "SELECT 41 AS queued_prepare;" : "SELECT 42 AS queued_prepare;";
+            f.Send("root@builtin", nullptr, text, /*prepare=*/false, /*keepInCache=*/false);
+            f.Hold();
+            f.Send("root@builtin", nullptr, text, /*prepare=*/true);
+            if (cacheable) {
+                f.Release();
+            } else {
+                f.ReleaseUncacheable();
+            }
+
+            const auto execution = f.Receive(false);
+            const auto prepared = f.Receive(false);
+            UNIT_ASSERT_VALUES_EQUAL(execution->AllowCache, cacheable);
+            UNIT_ASSERT_VALUES_EQUAL(execution->Uid == prepared->Uid, !CompileCacheV2 || cacheable);
+            f.SendByUid(prepared->Uid);
+            if (CompileCacheV2) {
+                UNIT_ASSERT_EQUAL(f.Receive(true), prepared);
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::NOT_FOUND);
+            }
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(UncacheableRecompileByCacheVersion, CompileCacheV2) {
+        TPreCboFixture f(CompileCacheV2);
+        f.Send();
+        const auto old = f.Receive(false);
+        f.SendRecompile(old->Uid);
+        const auto current = f.Receive(false);
+
+        auto uncacheableRecompile = [&](const auto& stale) {
+            f.SendRecompile(old->Uid, "root@builtin", stale);
+            f.Hold();
+            f.ReleaseUncacheable();
+            auto result = f.Receive(false);
+            UNIT_ASSERT(!result->AllowCache);
+            return result;
+        };
+        const auto first = uncacheableRecompile(old);
+        f.SendByUid(old->Uid);
+        const auto cached = f.Receive(true);
+        UNIT_ASSERT_EQUAL(cached, CompileCacheV2 ? current : first);
+
+        const auto second = uncacheableRecompile(cached);
+        f.SendByUid(old->Uid);
+        if (CompileCacheV2) {
+            UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::NOT_FOUND);
+        } else {
+            UNIT_ASSERT_EQUAL(f.Receive(true), second);
+        }
+    }
+
+    Y_UNIT_TEST(UncacheablePrepareKeepsSourceSnapshotUid) {
+        TPreCboFixture f(true);
+        f.Output = std::make_shared<NTest::TFakePreCboGraph>();
+        f.Send();
+        const TString uid = f.Receive(false)->Uid;
+
+        f.Output = nullptr;
+        f.Send("root@builtin", nullptr, Query, true);
+        f.Hold();
+        f.Send("root@builtin", nullptr, Query, true);
+        f.ReleaseUncacheable();
+        const auto response = f.Receive(false);
+        UNIT_ASSERT(!response->AllowCache);
+        UNIT_ASSERT_VALUES_EQUAL(response->Uid, uid);
+        UNIT_ASSERT_EQUAL(f.Receive(false), response);
+
+        // The same handle survives until RBO reports that its input failed schema validation.
+        f.RejectInput = true;
+        f.SendByUid(uid);
+        f.Hold();
+        f.ReleaseUncacheable();
+        UNIT_ASSERT_VALUES_EQUAL(f.Receive(false)->Uid, uid);
+        f.SendByUid(uid);
+        UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::NOT_FOUND);
+    }
+
+    Y_UNIT_TEST(OnlyPublishedSnapshotCanBeInvalidated) {
+        TPreCboFixture f(true);
+        f.Output = std::make_shared<NTest::TFakePreCboGraph>();
+        f.Send();
+        auto response = f.Runtime.GrabEdgeEvent<TEvKqp::TEvCompileResponse>(f.Edge);
+        const TString uid = response->Get()->CompileResult->Uid;
+
+        auto invalidate = [&](const auto& ev) {
+            f.Runtime.Send(new IEventHandle(f.ServiceActor, f.Edge, new TEvKqp::TEvCompileInvalidateRequest(
+                ev->CompileResult->Uid, ev->PublishedEntry, nullptr)));
+        };
+
+        f.Output = std::make_shared<NTest::TFakePreCboGraph>();
+        f.SendByUid(uid);
+        auto current = f.Runtime.GrabEdgeEvent<TEvKqp::TEvCompileResponse>(f.Edge);
+        invalidate(response->Get());
+        f.SendByUid(uid);
+        UNIT_ASSERT_VALUES_EQUAL(f.Receive(false)->Uid, uid);
+        invalidate(current->Get());
+        f.SendByUid(uid);
+        UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::NOT_FOUND);
+    }
+
+    Y_UNIT_TEST(LateFailedCompilationPreservesReplacementGraph) {
+        TPreCboFixture f(true);
+        f.Output = std::make_shared<NTest::TFakePreCboGraph>();
+        f.Send();
+        const auto first = f.Receive(false);
+        f.RboHook = [old = f.Output, &f](const TOptimizerInput& input, TOptimizerCacheOutput& output) {
+            if (input.PreCboGraph == old) {
+                output.ShouldInvalidateInputGraph = true;
+                ythrow yexception() << "test compilation failure using the old graph";
+            }
+            output.PreCboGraph = f.Output;
+        };
+        f.SendByUid(first->Uid);
+        f.Hold();
+
+        f.SetPgCompatibilityDisabled(!first->Query->DisablePgCompatibility());
+        f.Output = std::make_shared<NTest::TFakePreCboGraph>();
+        f.SendByUid(first->Uid);
+        UNIT_ASSERT_VALUES_EQUAL(f.Receive(false)->Uid, first->Uid);
+        f.Release();
+        UNIT_ASSERT_UNEQUAL(f.ReceiveStatus(), Ydb::StatusIds::SUCCESS);
+        f.SendByUid(first->Uid);
+        UNIT_ASSERT_VALUES_EQUAL(f.Receive(false)->Uid, first->Uid);
+    }
+
+    Y_UNIT_TEST(LateSnapshotCompilePreservesReplacementReplay) {
+        auto collected = std::make_shared<TVector<TString>>();
+        TPreCboFixture f(true, true, 2, std::make_shared<NTest::TTestQueryReplayBackendFactory>(collected));
+        f.Output = std::make_shared<NTest::TFakePreCboGraph>();
+        f.Send();
+        const auto prepared = f.Receive(false);
+        f.Replay = "old compilation";
+        f.SendByUid(prepared->Uid);
+        f.Hold();
+
+        f.SetPgCompatibilityDisabled(!prepared->Query->DisablePgCompatibility());
+        f.Output = nullptr;
+        f.Replay = "replacement";
+        f.SendByUid(prepared->Uid);
+        f.Receive(false);
+        f.Replay = "old compilation";
+        f.Release();
+        f.Receive(false);
+        UNIT_ASSERT(!collected->empty());
+        UNIT_ASSERT_VALUES_EQUAL(collected->back(), "old compilation");
+        f.Runtime.AdvanceCurrentTime(TDuration::Seconds(1));
+        f.SendByUid(prepared->Uid);
+        f.Receive(true);
+        UNIT_ASSERT_VALUES_EQUAL(collected->back(), "replacement");
+    }
+
+    Y_UNIT_TEST(EvictedSnapshotPrepareReturnsLiveUid) {
+        TPreCboFixture f(true, true, 1);
+        f.Output = std::make_shared<NTest::TFakePreCboGraph>();
+        f.Send();
+        const TString old = f.Receive(false)->Uid;
+        f.Send("root@builtin", nullptr, Query, true);
+        f.Hold();
+        f.Send("root@builtin", nullptr, Query, true);
+        f.SendRecompile(old, "root@builtin", {}, /*prepare=*/true);
+        f.Send("root@builtin", nullptr, "SELECT 43 AS evict_snapshot;");
+        f.Receive(false);
+        f.Release();
+        const TString uid = f.Receive(false)->Uid;
+        UNIT_ASSERT_UNEQUAL(uid, old);
+        for (size_t i = 0; i < 2; ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(f.Receive(false)->Uid, uid);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(f.Row(uid).GetAccessCount(), 3);
+        f.SendByUid(uid);
+        UNIT_ASSERT_VALUES_EQUAL(f.Receive(false)->Uid, uid);
+    }
+
+    Y_UNIT_TEST(PrepareWithAutomaticCacheDisabled) {
+        TPreCboFixture f(true, true, 0);
+        f.Send("root@builtin", nullptr, Query, true);
+        const TString uid = f.Receive(false)->Uid;
+        f.Send();
+        UNIT_ASSERT_UNEQUAL(f.Receive(false)->Uid, uid);
+        f.SendByUid(uid);
+        UNIT_ASSERT_VALUES_EQUAL(f.Receive(true)->Uid, uid);
+    }
+
+    Y_UNIT_TEST(PreparedSnapshotRejectsShadowedTable) {
+        TPreCboFixture f(true);
+        f.Output = std::make_shared<NTest::TFakePreCboGraph>();
+        f.Send("root@builtin", nullptr, Query, true);
+        const TString uid = f.Receive(false)->Uid;
+        auto tables = std::make_shared<TKqpTempTablesState>();
+        tables->TempTables["/Root/foo"] = {};
+        f.SendByUid(uid, "root@builtin", false, false, TInstant::Max(), {}, tables);
+        UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::NOT_FOUND);
+        f.SendByUid(uid);
+        UNIT_ASSERT_VALUES_EQUAL(f.Receive(false)->Uid, uid);
+    }
+
+    Y_UNIT_TEST(DisabledV2CacheIsolatesTempTableRequests) {
+        TPreCboFixture f(true, /*readCommitted=*/true, /*cacheSize=*/0);
+        f.Send("root@builtin", NTest::SomeTempTables());
+        f.Hold();
+        f.Send();
+        f.Release();
+        const TString first = f.Receive(false)->Uid;
+        UNIT_ASSERT_VALUES_UNEQUAL(first, f.Receive(false)->Uid);
+        f.Send();
+        UNIT_ASSERT_VALUES_UNEQUAL(first, f.Receive(false)->Uid);
+    }
+
+    // Waiting requests join a compilation only in the same context: with temp tables the same name can
+    // resolve to another table. V1 joins them regardless.
+    Y_UNIT_TEST_TWIN(NoJoinAcrossTempTables, CompileCacheV2) {
+        TPreCboFixture f(CompileCacheV2);
+
+        f.Send("root@builtin", NTest::SomeTempTables(), Query, true);
+        f.Hold();
+        f.Send("root@builtin", nullptr, Query, true);
+        f.Release();
+        const TString first = f.Receive(false)->Uid;
+        const TString second = f.Receive(false)->Uid;
+        UNIT_ASSERT_VALUES_EQUAL(first == second, !CompileCacheV2);
+        for (const auto& uid : {first, second}) {
+            f.SendByUid(uid);
+            UNIT_ASSERT_VALUES_EQUAL(f.Receive(true)->Uid, uid);
+        }
+    }
+}
+
+} // namespace NKikimr::NKqp

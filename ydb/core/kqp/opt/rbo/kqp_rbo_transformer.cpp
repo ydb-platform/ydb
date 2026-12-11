@@ -417,12 +417,19 @@ bool TKqpNewRBOTransformer::TryRestoreSnapshot(TExprContext& ctx) {
         return RestoredFromSnapshot;
     }
     SnapshotChecked = true;
-    if (!KqpCtx.PreCboSnapshot) {
+    const auto& graph = KqpCtx.OptimizerInput.PreCboGraph;
+    const bool useCachedGraph = graph && KqpCtx.Config->GetEnableNewRboPreCboSnapshot();
+    const TString* bytes = KqpCtx.PreCboSnapshot ? &*KqpCtx.PreCboSnapshot : nullptr;
+    if (useCachedGraph) {
+        bytes = &graph->Serialized;
+        TransformCtx->CacheOutput.ShouldInvalidateInputGraph = true;
+    }
+    if (!bytes) {
         return false;
     }
 
     NKikimrKqpRbo::TPreCboSnapshot snapshot;
-    if (!snapshot.ParseFromString(*KqpCtx.PreCboSnapshot)) {
+    if (!snapshot.ParseFromString(*bytes)) {
         YQL_CLOG(NOTICE, CoreDq) << "Ignoring a malformed pre-CBO snapshot";
         return false;
     }
@@ -476,6 +483,10 @@ bool TKqpNewRBOTransformer::TryRestoreSnapshot(TExprContext& ctx) {
     Roots = std::move(roots);
     RestoredBlockEngineModes = std::move(blockEngineModes);
     ReadColumnStatisticsRequest(snapshot.GetColumnStatistics());
+    if (useCachedGraph) {
+        TransformCtx->CacheOutput.PreCboGraph = graph;
+        TransformCtx->CacheOutput.ShouldInvalidateInputGraph = false;
+    }
     RestoredFromSnapshot = true;
     YQL_CLOG(DEBUG, CoreDq) << "Restored a pre-CBO snapshot of " << Roots.size() << " plans";
     return true;
@@ -897,13 +908,15 @@ IGraphTransformer::TStatus TKqpNewRBOTransformer::ContinueOptimizations(TExprNod
 
     // This is the logical-to-physical query boundary. Replace the whole query,
     // rather than replacing differently shaped result/effect tuples in place.
+    if (NTesting::RboCacheHook && KqpCtx.OptimizerInput.EnablePreCboCache) {
+        (*NTesting::RboCacheHook)(KqpCtx.OptimizerInput, TransformCtx->CacheOutput);
+    }
     output = RBO.Optimize(Roots, rboCtx, onCheckpoint, RestoredFromSnapshot);
     traceOutput.Flush();
     AddPlans(rboCtx.ExecutionJson, rboCtx.ExplainJson);
     if (snapshot) {
         TransformCtx->PreCboSnapshot = snapshot->SerializeAsString();
     }
-    TransformCtx->CacheOutput = std::move(KqpCtx.CacheOutput);
     return TStatus::Ok;
 } catch (const std::exception& e) {
     ctx.AddError(ExceptionToIssue(e, ctx.GetPosition(input->Pos())));

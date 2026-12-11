@@ -13,7 +13,7 @@ class TPortionQueue {
     enum class EState {
         WaitingForCommit,
         ReadyToRewrite,
-        Rewriting,
+        WaitingForRewrite,
         WaitingForCleanup,
     };
 

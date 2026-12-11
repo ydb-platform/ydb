@@ -72,12 +72,12 @@ void TPortionQueue::OnRewriteStarted(ui64 id) {
     YDB_LOG_VERIFY(entry.State == EState::ReadyToRewrite);
     RewriteQueue.erase(entry.Position);
     entry.Position = RewriteQueue.end();
-    entry.State = EState::Rewriting;
+    entry.State = EState::WaitingForRewrite;
 }
 
 void TPortionQueue::OnRewriteFinished(ui64 id) {
     auto* entry = Entries.FindPtr(id);
-    if (entry && entry->State == EState::Rewriting) {
+    if (entry && entry->State == EState::WaitingForRewrite) {
         entry->Position = RewriteQueue.insert(RewriteQueue.end(), id);
         entry->State = EState::ReadyToRewrite;
     }

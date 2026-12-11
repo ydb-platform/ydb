@@ -295,18 +295,17 @@ protected:
         }
         TableHelper.ImportRow(*SharedTableHelper);
         SharedInsertPending = !SharedTableHelper->PartitionId() || SharedTableHelper->HasLegacyKeyRow();
-        if (SharedInsertPending) {
-            OnTableSelected(ctx);
-        } else {
-            // An existing ID-keyed T0 row must not be refreshed or overwritten.
-            TThis::Become(&TThis::StateSharedCommit);
-            auto request = SharedTableHelper->MakeCommitRequest(ctx);
-            ctx.Send(NKqp::MakeKqpProxyID(ctx.SelfID.NodeId()), request.Release());
-        }
+        OnTableSelected(ctx);
     }
 
     bool CheckSharedCommit(NKqp::TEvKqp::TEvQueryResponse::TPtr& ev, const TActorContext& ctx) {
         const auto status = ev->Get()->Record.GetYdbStatus();
+        if (PartitionPersisted && status != Ydb::StatusIds::SUCCESS) {
+            SharedTableHelper->CloseKqpSession(ctx);
+            MigrationAccessTime.reset();
+            StartIdle();
+            return false;
+        }
         if (status == Ydb::StatusIds::ABORTED) {
             RestartSelection(ctx);
             return false;
@@ -320,16 +319,10 @@ protected:
         return true;
     }
 
-    void HandleSharedCommit(NKqp::TEvKqp::TEvQueryResponse::TPtr& ev, const TActorContext& ctx) {
-        if (CheckSharedCommit(ev, ctx)) {
-            OnTableSelected(ctx);
-        }
-    }
-
     void HandleSharedUpdate(NKqp::TEvKqp::TEvQueryResponse::TPtr& ev, const TActorContext& ctx) {
         if (CheckSharedCommit(ev, ctx)) {
             SharedInsertPending = false;
-            SendUpdateRequests(ctx);
+            SendLocalUpdateRequest(ctx);
         }
     }
 
@@ -362,13 +355,6 @@ protected:
         }
     }
 
-    STATEFN(StateSharedCommit) {
-        switch (ev->GetTypeRewrite()) {
-            HFunc(NKqp::TEvKqp::TEvQueryResponse, HandleSharedCommit);
-            SFunc(TEvents::TEvPoison, TThis::Die);
-        }
-    }
-
     STATEFN(StateSharedUpdate) {
         switch (ev->GetTypeRewrite()) {
             HFunc(NKqp::TEvKqp::TEvQueryResponse, HandleSharedUpdate);
@@ -393,19 +379,32 @@ protected:
             LOG_D(
                 "Update the table"
             );
-            if (MigrationEnabled && SharedInsertPending) {
+            if (MigrationEnabled) {
                 MigrationAccessTime = TAppData::TimeProvider->Now().MilliSeconds();
-                // Create the missing primary-key row in the same T0 transaction that read it.
+                const bool bindingChanged = !PartitionPersisted && TableHelper.PartitionId()
+                    && *TableHelper.PartitionId() != Partition->PartitionId;
+                if (bindingChanged) {
+                    // A local hit did not read T0: preserve the creation time from T1.
+                    // ImportRow does not change the shared transaction or its key.
+                    SharedTableHelper->ImportRow(TableHelper);
+                }
+                const auto mode = SharedInsertPending || bindingChanged
+                    ? TTableHelper::EUpdateMode::Upsert : TTableHelper::EUpdateMode::AccessTimeOnly;
                 TThis::Become(&TThis::StateSharedUpdate);
-                auto ev = SharedTableHelper->MakeUpdateQueryRequest(Partition->PartitionId, SeqNo, ctx, MigrationAccessTime);
+                auto ev = SharedTableHelper->MakeUpdateQueryRequest(Partition->PartitionId, SeqNo, ctx, MigrationAccessTime, mode);
                 ctx.Send(NKqp::MakeKqpProxyID(ctx.SelfID.NodeId()), ev.Release());
             } else {
-                auto ev = TableHelper.MakeUpdateQueryRequest(Partition->PartitionId, SeqNo, ctx, MigrationAccessTime);
-                ctx.Send(NKqp::MakeKqpProxyID(ctx.SelfID.NodeId()), ev.Release());
+                SendLocalUpdateRequest(ctx);
             }
         } else {
             ReplyResult(ctx);
         }
+    }
+
+    void SendLocalUpdateRequest(const TActorContext& ctx) {
+        TThis::Become(&TThis::StateUpdate);
+        auto ev = TableHelper.MakeUpdateQueryRequest(Partition->PartitionId, SeqNo, ctx, MigrationAccessTime);
+        ctx.Send(NKqp::MakeKqpProxyID(ctx.SelfID.NodeId()), ev.Release());
     }
 
     void HandleUpdate(NKqp::TEvKqp::TEvQueryResponse::TPtr& ev, const TActorContext& ctx) {
@@ -419,6 +418,9 @@ protected:
         if (record.GetYdbStatus() == Ydb::StatusIds::ABORTED) {
             if (!PartitionPersisted) {
                 RestartSelection(ctx);
+            } else if (MigrationEnabled) {
+                MigrationAccessTime.reset();
+                StartIdle();
             }
             return;
         }
@@ -426,6 +428,9 @@ protected:
         if (record.GetYdbStatus() != Ydb::StatusIds::SUCCESS) {
             if (!PartitionPersisted) {
                 ReplyError(ErrorCode::INITIALIZING, TStringBuilder() << "kqp error Marker# PQ51 : " <<  record, ctx);
+            } else if (MigrationEnabled) {
+                MigrationAccessTime.reset();
+                StartIdle();
             }
             return;
         }
@@ -434,11 +439,10 @@ protected:
             PartitionPersisted = true;
             // Use tx only for query after select. Updating AccessTime without transaction.
             TableHelper.CloseKqpSession(ctx);
-            MigrationAccessTime.reset();
-
             ReplyResult(ctx);
         }
 
+        MigrationAccessTime.reset();
         StartIdle();
     }
 

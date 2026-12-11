@@ -886,6 +886,30 @@ Y_UNIT_TEST(TPartitionChooserActor_MigrationPhase1_RealTables) {
     UNIT_ASSERT_VALUES_EQUAL(result->Result->Get()->PartitionId, 1);
     UNIT_ASSERT_VALUES_EQUAL(*result->Result->Get()->SeqNo, 17);
 
+    auto refreshed = server.AnnoyingClient->RunYqlDataQuery(TStringBuilder()
+        << "SELECT Partition, SeqNo, AccessTime FROM `/Root/PQ/SourceIdMeta2` WHERE Hash = " << encoded.Hash
+        << "u AND Topic = \"" << TestTopicKey << "\" AND SourceId = \"" << encoded.EscapedSourceId << "\" "
+        << "UNION ALL SELECT Partition, SeqNo, AccessTime FROM `/Root/.metadata/SourceIdMeta2` WHERE Hash = "
+        << encoded.Hash << "u AND Topic = \"" << TestTopicKey
+        << "\" AND SourceId = \"" << encoded.EscapedSourceId << "\";");
+    UNIT_ASSERT(refreshed);
+    UNIT_ASSERT_VALUES_EQUAL(refreshed->RowsCount(), 2);
+    NYdb::TResultSetParser refreshedRows(*refreshed);
+    std::optional<ui64> accessTime;
+    ui32 seenPartitions = 0;
+    while (refreshedRows.TryNextRow()) {
+        const auto partition = refreshedRows.ColumnParser("Partition").GetOptionalUint32().value();
+        UNIT_ASSERT(partition <= 1);
+        seenPartitions |= 1u << partition;
+        UNIT_ASSERT_VALUES_EQUAL(refreshedRows.ColumnParser("SeqNo").GetOptionalUint64().value(), partition == 0 ? 3 : 17);
+        const auto timestamp = refreshedRows.ColumnParser("AccessTime").GetOptionalUint64().value();
+        if (accessTime) {
+            UNIT_ASSERT_VALUES_EQUAL(timestamp, *accessTime);
+        }
+        accessTime = timestamp;
+    }
+    UNIT_ASSERT_VALUES_EQUAL(seenPartitions, 3); // Both bindings remain unchanged.
+
     const TString newSource = "Phase1_NewRow";
     result = ChoosePartition(server, config, newSource, 0);
     UNIT_ASSERT(result->Result);

@@ -22,6 +22,8 @@ namespace NKikimr::NPQ::NPartitionChooser {
 
 class TTableHelper {
 public:
+    enum class EUpdateMode { Auto, AccessTimeOnly, Upsert };
+
     TTableHelper(const NPersQueue::TTopicConverterPtr& fullConverter,
                   const NKikimrPQ::TPQTabletConfig::TTopicId* topicId = nullptr)
         : TopicName(fullConverter->GetClientsideName())
@@ -95,20 +97,6 @@ public:
         SeqNo_ = source.SeqNo_;
         CreateTime = source.CreateTime;
         AccessTime = source.AccessTime;
-    }
-
-    THolder<NKqp::TEvKqp::TEvQueryRequest> MakeCommitRequest(const TActorContext& ctx) {
-        auto ev = MakeHolder<NKqp::TEvKqp::TEvQueryRequest>();
-        auto* request = ev->Record.MutableRequest();
-        request->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
-        request->SetType(NKikimrKqp::QUERY_TYPE_SQL_DML);
-        request->SetQuery("SELECT 1;");
-        request->SetDatabase(GetDatabaseName(ctx));
-        request->SetSessionId(KqpSessionId);
-        request->MutableTxControl()->set_tx_id(TxId);
-        request->MutableTxControl()->set_commit_tx(true);
-        TxId.clear();
-        return ev;
     }
 
     TString GetDatabaseName(const TActorContext& ctx) {
@@ -247,12 +235,13 @@ public:
         ctx.Send(NKqp::MakeKqpProxyID(ctx.SelfID.NodeId()), ev.Release());
     }
 
-    THolder<NKqp::TEvKqp::TEvQueryRequest> MakeUpdateQueryRequest(ui32 partitionId, std::optional<ui64> seqNo, const NActors::TActorContext& ctx, std::optional<ui64> accessTime = std::nullopt) {
+    THolder<NKqp::TEvKqp::TEvQueryRequest> MakeUpdateQueryRequest(ui32 partitionId, std::optional<ui64> seqNo, const NActors::TActorContext& ctx, std::optional<ui64> accessTime = std::nullopt, EUpdateMode mode = EUpdateMode::Auto) {
         auto ev = MakeHolder<NKqp::TEvKqp::TEvQueryRequest>();
 
         ev->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
         ev->Record.MutableRequest()->SetType(NKikimrKqp::QUERY_TYPE_SQL_DML);
-        ev->Record.MutableRequest()->SetQuery(TxId ? UpdateQuery : UpdateAccessTimeQuery);
+        ev->Record.MutableRequest()->SetQuery(mode == EUpdateMode::Upsert || (mode == EUpdateMode::Auto && TxId)
+            ? UpdateQuery : UpdateAccessTimeQuery);
         ev->Record.MutableRequest()->SetDatabase(GetDatabaseName(ctx));
         // fill tx settings: set commit tx flag&  begin new serializable tx.
         ev->Record.MutableRequest()->MutableTxControl()->set_commit_tx(true);

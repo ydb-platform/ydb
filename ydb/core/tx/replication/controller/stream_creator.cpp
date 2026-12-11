@@ -36,7 +36,6 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
     {
         using namespace NYdb::NTable;
 
-        attrs["allow_json_format_fallback"] = true;
         if (supportsKeyRangeAutopartitioning) {
             attrs["supports_key_range_autopartitioning"] = true;
         }

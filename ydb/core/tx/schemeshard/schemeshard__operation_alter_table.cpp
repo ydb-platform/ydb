@@ -1,4 +1,3 @@
-#include "schemeshard_cdc_stream_common.h"
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
 #include "schemeshard_impl.h"
@@ -945,7 +944,6 @@ public:
 
         bool hasLegacyReplicationStream = false;
         bool hasSchemaReplicationStream = false;
-        bool hasInteroperableJson = false;
         bool hasSchemaCdcStream = false;
         bool hasKeyRangeCdcStream = false;
         if (path.Base()->GetAliveChildren()) {
@@ -959,7 +957,6 @@ public:
 
                 Y_ABORT_UNLESS(context.SS->CdcStreams.contains(childPathId));
                 const auto& stream = context.SS->CdcStreams.at(childPathId);
-                hasInteroperableJson |= stream->Format == NKikimrSchemeOp::ECdcStreamFormatInteroperableJson;
                 hasSchemaCdcStream |= stream->SchemaChanges;
                 hasKeyRangeCdcStream |= stream->PartitioningMode == NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange;
 
@@ -985,11 +982,6 @@ public:
         }
 
         Y_ABORT_UNLESS(alterData->AlterVersion == table->AlterVersion + 1);
-
-        if (hasInteroperableJson && !NCdcStreamAtTable::CheckInteroperableJsonColumns(alterData->Columns, errStr)) {
-            result->SetError(NKikimrScheme::StatusPreconditionFailed, errStr);
-            return result;
-        }
 
         if (hasKeyRangeCdcStream && alterData->KeyColumnIds.size() > table->KeyColumnIds.size()) {
             result->SetError(NKikimrScheme::StatusPreconditionFailed,

@@ -423,7 +423,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
         Basic();
     }
 
-    Y_UNIT_TEST(PgColumnUsesJsonForReplication) {
+    Y_UNIT_TEST(PgColumnUsesInteroperableJsonForReplication) {
         TEnv env(TFeatureFlags().SetEnableTablePgTypes(true).SetDisablePgCompatibility(false));
         env.CreateTable("/Root", *MakeTableDescription(TTestTableDescription{
             .Name = "Table",
@@ -444,7 +444,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
 
         const auto desc = env.GetDescription("/Root/Table/Stream");
         const auto& stream = desc.GetPathDescription().GetCdcStreamDescription();
-        UNIT_ASSERT_VALUES_EQUAL(stream.GetFormat(), NKikimrSchemeOp::ECdcStreamFormatJson);
+        UNIT_ASSERT_VALUES_EQUAL(stream.GetFormat(), NKikimrSchemeOp::ECdcStreamFormatInteroperableJson);
         UNIT_ASSERT_VALUES_EQUAL(stream.GetResolvedTimestampsIntervalMs(), 10000);
     }
 

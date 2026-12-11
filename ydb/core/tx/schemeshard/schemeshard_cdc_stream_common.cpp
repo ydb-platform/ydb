@@ -22,16 +22,6 @@ bool IsIndexTypeSupportedForCdc(NKikimrSchemeOp::EIndexType type) {
         || type == NKikimrSchemeOp::EIndexTypeGlobalJsonCompact;
 }
 
-bool CheckInteroperableJsonColumns(const TMap<ui32, TTableInfo::TColumn>& columns, TString& errStr) {
-    for (const auto& [_, column] : columns) {
-        if (!column.IsDropped() && column.PType.GetTypeId() == NScheme::NTypeIds::Pg) {
-            errStr = TStringBuilder() << "INTEROPERABLE_JSON does not support PostgreSQL column: " << column.Name;
-            return false;
-        }
-    }
-    return true;
-}
-
 bool HasCdcStreamOnImplTables(const TPath& indexPath) {
     for (const auto& [implTableName, implTablePathId] : indexPath.Base()->GetChildren()) {
         TPath implTable = indexPath.Child(implTableName);

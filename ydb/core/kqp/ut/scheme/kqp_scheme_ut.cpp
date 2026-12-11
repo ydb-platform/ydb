@@ -8852,27 +8852,19 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
         }
     }
 
-    Y_UNIT_TEST(InteroperableJsonRejectsPgColumns) {
+    Y_UNIT_TEST(InteroperableJsonWithPgColumns) {
         TKikimrRunner kikimr(TKikimrSettings().SetPQConfig(DefaultPQConfig()).SetDisablePgCompatibility(false));
         auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
-        auto execute = [&](const TString& query) {
-            return session.ExecuteSchemeQuery(query).GetValueSync();
-        };
         auto ok = [&](const TString& query) {
-            const auto result = execute(query);
+            const auto result = session.ExecuteSchemeQuery(query).GetValueSync();
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-        };
-        auto rejected = [&](const TString& query) {
-            const auto result = execute(query);
-            UNIT_ASSERT(!result.IsSuccess());
-            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "INTEROPERABLE_JSON does not support PostgreSQL column");
         };
         ok("CREATE TABLE plain (k Uint64, PRIMARY KEY (k))");
         ok("CREATE TABLE with_pg (k Uint64, v pgint4, PRIMARY KEY (k))");
         const TString feed = " ADD CHANGEFEED feed WITH (MODE = 'UPDATES', FORMAT = INTEROPERABLE_JSON)";
-        rejected("ALTER TABLE with_pg" + feed);
+        ok("ALTER TABLE with_pg" + feed);
         ok("ALTER TABLE plain" + feed);
-        rejected("ALTER TABLE plain ADD COLUMN v pgint4");
+        ok("ALTER TABLE plain ADD COLUMN v pgint4");
     }
 
     Y_UNIT_TEST(InteroperableJsonBareFormat) {

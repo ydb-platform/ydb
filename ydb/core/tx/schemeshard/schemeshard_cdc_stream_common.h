@@ -30,8 +30,6 @@ void FillNotice(const TPathId& pathId, TOperationContext& context, NKikimrTxData
 
 bool IsIndexTypeSupportedForCdc(NKikimrSchemeOp::EIndexType type);
 
-bool CheckInteroperableJsonColumns(const TMap<ui32, TTableInfo::TColumn>& columns, TString& errStr);
-
 bool HasCdcStreamOnImplTables(const TPath& indexPath);
 
 // A stream on an index impl table not accompanied by an index alter must still respect the base table lock.

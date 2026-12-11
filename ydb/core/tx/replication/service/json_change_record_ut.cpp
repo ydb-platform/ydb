@@ -14,6 +14,7 @@
 
 #include <yql/essentials/minikql/dom/node.h>
 #include <ydb/public/api/protos/ydb_value.pb.h>
+#include <yql/essentials/parser/pg_wrapper/interface/type_desc.h>
 #include <yql/essentials/public/decimal/yql_decimal.h>
 #include <yql/essentials/public/udf/udf_data_type.h>
 #include <yql/essentials/types/binary_json/read.h>
@@ -338,6 +339,20 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         const TString noncharacter = "\uFDD0";
         const TCell utf8(noncharacter.data(), noncharacter.size());
         check(Utf8, utf8, noncharacter);
+        for (const auto& [name, text] : {std::pair{"pgint8", "9223372036854775807"}, {"pgbool", "t"},
+                {"pgbytea", "\\x00ff"}, {"pgtext", "null"}, {"pgtext", ""}}) {
+            const auto* type = NPg::TypeDescFromPgTypeName(name);
+            UNIT_ASSERT(type);
+            const auto binary = NPg::PgNativeBinaryFromNativeText(text, type);
+            UNIT_ASSERT_C(!binary.Error, binary.Error.GetOrElse(""));
+            check(type, TCell(binary.Str.data(), binary.Str.size()), text);
+        }
+        check(NPg::TypeDescFromPgTypeName("pgtext"), TCell(), NJson::TJsonValue(NJson::JSON_NULL));
+        const auto* pgFloat = NPg::TypeDescFromPgTypeName("pgfloat8");
+        const auto pgNan = NPg::PgNativeBinaryFromNativeText("NaN", pgFloat);
+        UNIT_ASSERT(!pgNan.Error);
+        check(pgFloat, TCell("\x7f\xf8\0\0\0\0\0\x42", 8), "NaN", TCell(pgNan.Str.data(), pgNan.Str.size()));
+
         const auto* descriptor = Ydb::Type::PrimitiveTypeId_descriptor();
         for (int i = 0; i < descriptor->value_count(); ++i) {
             const auto* item = descriptor->value(i);
@@ -394,7 +409,10 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         schema->KeyColumns = {NScheme::NTypeIds::Uint64};
         schema->ValueColumns["v"] = {2, NScheme::TTypeInfo(NScheme::NTypeIds::JsonDocument)};
         schema->ValueColumns["n"] = {3, NScheme::TTypeInfo(NScheme::NTypeIds::Uint8)};
+        schema->ValueColumns["p"] = {4, NScheme::TTypeInfo(NPg::TypeDescFromPgTypeName("pgint4"))};
         for (const auto* json : {
+            R"({"format":"INTEROPERABLE_JSON","key":["42"],"update":{"p":42}})",
+            R"({"format":"INTEROPERABLE_JSON","key":["42"],"update":{"p":"invalid"}})",
             R"({"format":"INTEROPERABLE_JSON","key":["42"],"update":{"n":256}})",
             R"({"format":"INTEROPERABLE_JSON","key":["42"],"reset":{},"erase":{}})",
             R"({"format":"INTEROPERABLE_JSON","key":[1],"erase":{}})",

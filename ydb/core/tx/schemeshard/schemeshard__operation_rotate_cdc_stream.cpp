@@ -272,15 +272,8 @@ public:
         switch (newStreamDesc.GetFormat()) {
         case NKikimrSchemeOp::ECdcStreamFormatProto:
         case NKikimrSchemeOp::ECdcStreamFormatJson:
+        case NKikimrSchemeOp::ECdcStreamFormatInteroperableJson:
             break;
-        case NKikimrSchemeOp::ECdcStreamFormatInteroperableJson: {
-            TString error;
-            if (!NCdcStreamAtTable::CheckInteroperableJsonColumns(context.SS->Tables.at(tablePath.Base()->PathId)->Columns, error)) {
-                result->SetError(NKikimrScheme::StatusPreconditionFailed, error);
-                return result;
-            }
-            break;
-        }
         case NKikimrSchemeOp::ECdcStreamFormatDynamoDBStreamsJson:
             if (!AppData()->FeatureFlags.GetEnableChangefeedDynamoDBStreamsFormat()) {
                 result->SetError(NKikimrScheme::StatusPreconditionFailed,

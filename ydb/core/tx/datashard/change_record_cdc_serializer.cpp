@@ -257,8 +257,6 @@ protected:
         }
         case Yson:
             return NJson::TJsonValue(Base64Encode(cell.AsBuf()));
-        case Pg:
-            Y_ENSURE(false, "INTEROPERABLE_JSON does not support PostgreSQL columns");
         default:
             return ToJson(cell, type);
         }

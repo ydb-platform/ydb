@@ -207,10 +207,11 @@ The integer encoding follows [RFC 7493 §2.2](https://www.rfc-editor.org/rfc/rfc
 | `Json` | JSON string containing the original document text | Read the string once to retain whitespace, duplicate keys and number spelling. A JSON document containing `null` is the string `"null"`. |
 | `JsonDocument` | JSON-formatted string | Parsing in YDB preserves duplicate members and signed zeros. To retain duplicates in another parser, read object members as a sequence of pairs. Legacy binary documents with numeric NaNs or infinities produce the inner strings `"nan"`, `"inf"`, `"-inf"`, indistinguishable from ordinary document strings. Binary layout and unused index entries can change. |
 | `Yson` | Base64 string | Decode the original YSON bytes, including attributes, integer types and arbitrary byte strings. |
+| PostgreSQL types | PostgreSQL text in a JSON string. A `pgint4` value of 42 is `"42"`. A `pgbool` value is `"t"` or `"f"`. | Parse the string using the PostgreSQL type of the column, as in the `JSON` format. SQL `NULL` is JSON `null`. |
 
-The format is unavailable on tables with PostgreSQL columns. Base64 uses the standard alphabet with padding. UTF-8 strings may contain Unicode noncharacters, which a strict I-JSON consumer can reject.
+Base64 uses the standard alphabet with padding. UTF-8 strings may contain Unicode noncharacters, which a strict I-JSON consumer can reject.
 
-When creating a replication, the source uses `JSON` if the table has any PostgreSQL columns, including primary key columns. Replication uses `INTEROPERABLE_JSON` for other tables. If an older source rejects the changefeed format, replication repeats the request once with `JSON` and the original settings. The reader uses the row marker to select the decoder and uses the existing JSON rules for unmarked rows.
+New table replications request `INTEROPERABLE_JSON`. If an older source rejects the changefeed format, replication repeats the request once with `JSON` and the original settings. The reader uses the row marker to select the decoder and uses the existing JSON rules for unmarked rows.
 
 The interoperable representation covers column values. Consumers that use `ts`, `resolved` or `schemaVersion` for ordering or schema tracking should parse those numeric metadata fields with full integer precision.
 

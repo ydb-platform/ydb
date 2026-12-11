@@ -143,7 +143,7 @@ public:
     THolder<TProposeResponse> Propose(const TString& owner, TProposeContext& context) override {
         const auto& workingDir = Transaction.GetWorkingDir();
         const auto& op = Transaction.GetCreateCdcStream();
-        auto streamDesc = op.GetStreamDescription();
+        const auto& streamDesc = op.GetStreamDescription();
         const auto& streamName = streamDesc.GetName();
         const auto acceptExisted = !Transaction.GetFailOnExist();
 
@@ -242,18 +242,8 @@ public:
         switch (streamDesc.GetFormat()) {
         case NKikimrSchemeOp::ECdcStreamFormatProto:
         case NKikimrSchemeOp::ECdcStreamFormatJson:
+        case NKikimrSchemeOp::ECdcStreamFormatInteroperableJson:
             break;
-        case NKikimrSchemeOp::ECdcStreamFormatInteroperableJson: {
-            TString error;
-            if (!NCdcStreamAtTable::CheckInteroperableJsonColumns(context.SS->Tables.at(tablePath.Base()->PathId)->Columns, error)) {
-                if (!IsReplicationSupport(streamDesc, "allow_json_format_fallback")) {
-                    result->SetError(NKikimrScheme::StatusPreconditionFailed, error);
-                    return result;
-                }
-                streamDesc.SetFormat(NKikimrSchemeOp::ECdcStreamFormatJson);
-            }
-            break;
-        }
         case NKikimrSchemeOp::ECdcStreamFormatDynamoDBStreamsJson:
             if (!AppData()->FeatureFlags.GetEnableChangefeedDynamoDBStreamsFormat()) {
                 result->SetError(NKikimrScheme::StatusPreconditionFailed,

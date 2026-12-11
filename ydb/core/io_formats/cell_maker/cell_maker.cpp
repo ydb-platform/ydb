@@ -558,10 +558,6 @@ bool DecodeInteroperableBinary(TCell& cell, const NJson::TJsonValue& encoded, co
 
 bool MakeInteroperableJsonCell(TCell& cell, const NJson::TJsonValue& value, const NScheme::TTypeInfo& type, TMemoryPool& pool, TString& err) {
     using namespace NScheme::NTypeIds;
-    if (type.GetTypeId() == Pg) {
-        err = "INTEROPERABLE_JSON does not support PostgreSQL columns";
-        return false;
-    }
     if (value.IsNull()) {
         cell = TCell();
         return true;

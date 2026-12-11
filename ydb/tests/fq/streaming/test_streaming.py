@@ -4061,10 +4061,10 @@ FROM `{table_name}`"""
         self.write_stream(["test_data2"], endpoint=endpoint)
         assert self.read_stream(1, topic_path=self.output_topic, endpoint=endpoint) == ["test_data2-value-j-VALUE-J"]
 
-        assert wait_for(lambda: query_state()['Status'] == 'RUNNING')
+        assert wait_for(lambda: query_state()['Status'] == 'RUNNING', timeout_seconds=timeout, step_seconds=1)
         self.wait_completed_checkpoints(kikimr, query_name)
         revoke_permissions(usernames[0], skip1, skip2)
-        assert wait_for(get_is_revoked(client, skip1, skip2), timeout_seconds=timeout)
+        assert wait_for(get_is_revoked(client, skip1, skip2), timeout_seconds=timeout, step_seconds=1)
         client.stop()
 
         self.write_stream(["test_data3"], endpoint=endpoint)
@@ -4107,10 +4107,10 @@ FROM `{table_name}`"""
 
         assert self.read_stream(1, topic_path=self.output_topic, endpoint=endpoint) == ["test_data3-value-JNULL"]
 
-        assert wait_for(lambda: query_state()['Status'] == 'RUNNING')
+        assert wait_for(lambda: query_state()['Status'] == 'RUNNING', timeout_seconds=timeout, step_seconds=1)
         self.wait_completed_checkpoints(kikimr, query_name)
         revoke_permissions(usernames[1], skip1, skip2)
-        assert wait_for(get_is_revoked(client, skip1, skip2), timeout_seconds=timeout)
+        assert wait_for(get_is_revoked(client, skip1, skip2), timeout_seconds=timeout, step_seconds=1)
         client.stop()
 
         kikimr.ydb_client.query(f"""

@@ -3936,31 +3936,46 @@ FROM `{table_name}`"""
                 reader.commit_with_ack(message, timeout=timeout)
             future.result(timeout=timeout)
 
+    @pytest.mark.parametrize("skip1, skip2", [(True, False), (False, True)])
     def test_streamlookup_join_with_token(
-        self: StreamingTestBase, kikimr: Kikimr, entity_name: Callable[[str], str], local_topics: bool = True
+        self: StreamingTestBase,
+        kikimr: Kikimr,
+        entity_name: Callable[[str], str],
+        skip1: bool,
+        skip2: bool,
+        local_topics: bool = True,
     ) -> None:
-        base = f"test_slj_local_with_token{local_topics!s:.1}"
+        assert not (skip1 and skip2)
+        base = f"test_slj_local_with_token{local_topics!s:.1}{skip1!s:.1}{skip2!s:.1}"
         usernames = [*map(lambda x: (x * 128) + "@builtin", "ab")]
         inp, out, endpoint = self.get_io_names(kikimr, base, local_topics, entity_name)
         database = kikimr.get_database_name()
 
         join_table = f"{base}_table"
+        join_table2 = f"{base}_table2"
         kikimr.ydb_client.query(f"""
             CREATE TABLE `{join_table}` (
                 Data String NOT NULL,
                 Value String NOT NULL,
                 PRIMARY KEY (Data)
             );
+            CREATE TABLE `{join_table2}` (
+                Data String NOT NULL,
+                Value String NOT NULL,
+                PRIMARY KEY (Data)
+            );
         """)
 
-        def modify_permissions(username: str, action: str, dir: str) -> None:
+        def modify_permissions(username: str, action: str, dir: str, cmt1: str = '', cmt2: str = '') -> None:
             kikimr.ydb_client.query(f"""
                 {action} SELECT ROW ON {inp} {dir} `{username}`;
                 {action} UPDATE ROW ON {out} {dir} `{username}`;
-                {action} SELECT ROW ON {join_table} {dir} `{username}`;
+                {cmt1} {action} SELECT ROW ON {join_table} {dir} `{username}`;
+                {cmt2} {action} SELECT ROW ON {join_table2} {dir} `{username}`;
                 {action} DESCRIBE SCHEMA ON {inp} {dir} `{username}`;
                 {action} DESCRIBE SCHEMA ON {out} {dir} `{username}`;
-                {action} DESCRIBE SCHEMA ON {join_table} {dir} `{username}`;
+                {cmt1} {action} DESCRIBE SCHEMA ON {join_table} {dir} `{username}`;
+                {cmt2} {action} DESCRIBE SCHEMA ON {join_table2} {dir} `{username}`;
                 {action} CREATE TABLE ON `{database}` {dir} `{username}`;
                 {action} 'ydb.database.connect' ON `{database}` {dir} `{username}`;
             """)
@@ -3968,22 +3983,27 @@ FROM `{table_name}`"""
         def grant_permissions(username: str) -> None:
             modify_permissions(username, 'GRANT', 'TO')
 
-        def revoke_permissions(username: str) -> None:
-            modify_permissions(username, 'REVOKE', 'FROM')
+        def revoke_permissions(username: str, skip1: bool = False, skip2: bool = False) -> None:
+
+            modify_permissions(username, 'REVOKE', 'FROM', '--' if skip1 else '', '--' if skip2 else '')
 
         grant_permissions(usernames[0])
         kikimr.ydb_client.query(f"""
             UPSERT INTO `{join_table}`
                 (Data, Value)
             VALUES
-                ("TEST_DATA2", "-VALUE-J"),
                 ("test_data2", "-value-j");
+            UPSERT INTO `{join_table2}`
+                (Data, Value)
+            VALUES
+                ("TEST_DATA2", "-VALUE-J");
         """)
 
         # this part validates access with long user name (that triggered protobuf parsing error)
         query_name = f"{base}_q"
         query_path = f"{database}/{query_name}"
         client = YdbClient.from_driver_config(endpoint=kikimr.endpoint.endpoint, database=database, token=usernames[0])
+        # Two JOIN because one may land in Sink stage; validate token updated for intermediate stage too
         client.query(f"""
             CREATE STREAMING QUERY `{query_name}` AS
             DO BEGIN
@@ -3993,7 +4013,7 @@ FROM `{table_name}`"""
                   FROM {inp} AS i
                   LEFT JOIN /*+streamlookup(MaxCachedRows 0)*/ {join_table} AS db
                          ON i.Data = db.Data
-                  LEFT JOIN /*+streamlookup(MaxCachedRows 0)*/ ANY {join_table} AS db2
+                  LEFT JOIN /*+streamlookup(MaxCachedRows 0)*/ ANY {join_table2} AS db2
                          ON String::AsciiToUpper(i.Data) = db2.Data
             END DO;
         """)
@@ -4015,7 +4035,7 @@ FROM `{table_name}`"""
 
         assert wait_for(lambda: query_state()['Status'] == 'RUNNING')
         self.wait_completed_checkpoints(kikimr, query_name)
-        revoke_permissions(usernames[0])
+        revoke_permissions(usernames[0], skip1, skip2)
 
         self.write_stream(["test_data3"], endpoint=endpoint)
 
@@ -4060,7 +4080,7 @@ FROM `{table_name}`"""
 
         assert wait_for(lambda: query_state()['Status'] == 'RUNNING')
         self.wait_completed_checkpoints(kikimr, query_name)
-        revoke_permissions(usernames[1])
+        revoke_permissions(usernames[1], skip1, skip2)
 
         kikimr.ydb_client.query(f"""
             UPSERT INTO `{join_table}`
@@ -4075,7 +4095,7 @@ FROM `{table_name}`"""
 
         # and validate query resumed after re-grant
         kikimr.ydb_client.query(f"""
-            UPSERT INTO `{join_table}`
+            UPSERT INTO `{join_table2}`
                 (Data, Value)
             VALUES
                 ("TEST_DATA4", "-VALUE-j");

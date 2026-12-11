@@ -474,5 +474,5 @@ message TFeatureFlags {
     // When enabled, the spilling service does not create a missing spilling root recursively: the root must
     // exist before the node starts, otherwise the node fails. Only the session directory is created inside it.
     // When disabled, a missing root is created.
-    optional bool EnableStrictSpillingRoot = 428 [default = false, (RequireRestart) = true];
+    optional bool EnableStrictSpillingRoot = 429 [default = false, (RequireRestart) = true];
 }

@@ -14,6 +14,7 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/generic/map.h>
 #include <util/string/strip.h>
 
 #include <optional>
@@ -1367,6 +1368,27 @@ column_families {
         UNIT_ASSERT_VALUES_EQUAL(indexed.IndexDescriptionSize(), 1);
         UNIT_ASSERT_VALUES_EQUAL(indexed.GetIndexDescription(0).GetName(), "by_k3");
         UNIT_ASSERT_VALUES_EQUAL(indexed.GetIndexDescription(0).GetType(), NKikimrSchemeOp::EIndexTypeGlobal);
+    }
+
+    Y_UNIT_TEST(BloomFilterNamesWithSequences) {
+        NKikimrSchemeOp::TTableDescription table;
+        table.AddKeyColumnNames("k1");
+        table.AddKeyColumnNames("k2");
+        table.AddSequences()->SetName("idx_bloom_1");
+        table.AddSequences()->SetName("idx_bloom_2");
+        auto* config = table.MutablePartitionConfig();
+        config->AddByKeyFilterPrefixes()->SetPrefixLength(2);
+        config->AddByKeyFilterPrefixes()->SetPrefixLength(1);
+
+        Ydb::Table::CreateTableRequest exported;
+        FillIndexDescription(exported, table);
+        TMap<int, TString> names;
+        for (const auto& index : exported.indexes()) {
+            names[index.index_columns_size()] = index.name();
+        }
+        UNIT_ASSERT_VALUES_EQUAL(names.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(names.at(1), "idx_bloom_3");
+        UNIT_ASSERT_VALUES_EQUAL(names.at(2), "idx_bloom_4");
     }
 
     Y_UNIT_TEST(IndexDescriptionLocalBloomFilter) {

@@ -1533,7 +1533,8 @@ bool TPartitionConfigMerger::ApplyChanges(
     NKikimrSchemeOp::TPartitionConfig &result,
     const NKikimrSchemeOp::TPartitionConfig &src, const NKikimrSchemeOp::TPartitionConfig &changes,
     const ::google::protobuf::RepeatedPtrField<NKikimrSchemeOp::TColumnDescription>& columns,
-    const TAppData *appData, const bool isServerlessDomain, TString &errDescr, bool restoringSnapshot)
+    const TAppData *appData, const bool isServerlessDomain, TString &errDescr, bool restoringSnapshot,
+    const TMap<ui32, double>& indexBloomPrefixes)
 {
     for (const auto& family : changes.GetColumnFamilies()) {
         if ((family.GetColumnCodec() == NKikimrSchemeOp::ColumnCodecZSTD
@@ -1737,7 +1738,7 @@ bool TPartitionConfigMerger::ApplyChanges(
         }
     }
 
-    if (changes.ByKeyFilterPrefixesSize() > 0) {
+    if (changes.ByKeyFilterPrefixesSize() > 0 || !indexBloomPrefixes.empty()) {
         // Merge existing + new prefixes, keyed by PrefixLength (new FPP wins on conflict)
         TMap<ui32, double> prefixMap;
         for (const auto& p : result.GetByKeyFilterPrefixes()) {
@@ -1759,6 +1760,10 @@ bool TPartitionConfigMerger::ApplyChanges(
                 }
                 prefixMap[p.GetPrefixLength()] = fpp;
             }
+        }
+        // Index declarations add prefixes on top of the table's partition settings.
+        for (const auto& [len, fpp] : indexBloomPrefixes) {
+            prefixMap[len] = fpp;
         }
         result.ClearByKeyFilterPrefixes();
         for (const auto& [len, fpp] : prefixMap) {

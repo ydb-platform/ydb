@@ -415,6 +415,7 @@ class TCreateTable: public TSubOperation {
 
     bool AllowShadowData = false;
     bool AllowPgForBackup = false;
+    TMap<ui32, double> BloomPrefixes;
     THashSet<TString> LocalSequences;
 
     static TTxState::ETxState NextState() {
@@ -468,6 +469,10 @@ public:
 
     void SetLocalSequences(const THashSet<TString>& localSequences) {
         LocalSequences = localSequences;
+    }
+
+    void SetBloomPrefixes(TMap<ui32, double> prefixes) {
+        BloomPrefixes = std::move(prefixes);
     }
 
     bool IsShadowDataAllowed() const {
@@ -654,7 +659,7 @@ public:
         NKikimrSchemeOp::TPartitionConfig compilationPartitionConfig;
         const bool tieringPolicySpecified = schema.GetPartitionConfig().HasTieringPolicy();
         if (!TPartitionConfigMerger::ApplyChanges(compilationPartitionConfig, TPartitionConfigMerger::DefaultConfig(AppData(), defaultPoolKind),
-                schema.GetPartitionConfig(), schema.GetColumns(), AppData(), isServerless, errStr, restoringSnapshot)
+                schema.GetPartitionConfig(), schema.GetColumns(), AppData(), isServerless, errStr, restoringSnapshot, BloomPrefixes)
             || !TPartitionConfigMerger::VerifyCreateParams(compilationPartitionConfig, AppData(), IsShadowDataAllowed(), errStr)) {
             result->SetError(NKikimrScheme::StatusInvalidParameter, errStr);
             return result;
@@ -915,11 +920,13 @@ bool SetName<TTag>(
 
 } // namespace NOperation
 
-ISubOperation::TPtr CreateNewTable(TOperationId id, const TTxTransaction& tx, const THashSet<TString>& localSequences, bool allowPgForBackup) {
+ISubOperation::TPtr CreateNewTable(TOperationId id, const TTxTransaction& tx, const THashSet<TString>& localSequences, bool allowPgForBackup,
+    TMap<ui32, double> bloomPrefixes) {
     auto obj = MakeSubOperation<TCreateTable>(id, tx);
     auto* table = static_cast<TCreateTable*>(obj.Get());
     table->SetLocalSequences(localSequences);
     table->SetAllowPgForBackup(allowPgForBackup);
+    table->SetBloomPrefixes(std::move(bloomPrefixes));
     return obj;
 }
 

@@ -2709,34 +2709,39 @@ void FillIndexDescriptionImpl(TYdbProto& out, const NKikimrSchemeOp::TTableDescr
         }
     }
 
-    // Synthesize LocalBloomFilter index entries for DataShard tables.
-    // ByKeyFilterPrefixes stores prefix lengths (not index names), so names are generated
-    // as "idx_bloom_<prefixLen>". When the bloom filter is already registered as a named
-    // TTableIndex scheme object (EnableLocalIndexAsSchemeObject), it was rendered above from
-    // GetTableIndexes(); skip those prefix lengths here to avoid double-listing.
+    // DataShard stores physical bloom filters by primary key prefix length.
     if (in.HasPartitionConfig() && in.GetPartitionConfig().ByKeyFilterPrefixesSize() > 0) {
         const auto& pkCols = in.GetKeyColumnNames();
-        // Dedup by prefix length (column count), not column identity. This is exact only because a
-        // bloom filter's columns must be a left prefix of the PK, so a given length maps to exactly
-        // one valid column set. If that invariant is ever relaxed (arbitrary column subsets), this
-        // would need to key on the column set itself.
-        THashSet<ui32> prefixesWithSchemeObject;
+        THashSet<TString> usedNames;
+        THashSet<ui32> listedPrefixes;
         for (const auto& tableIndex : in.GetTableIndexes()) {
+            usedNames.insert(tableIndex.GetName());
             if (tableIndex.GetType() == NKikimrSchemeOp::EIndexTypeLocalBloomFilter) {
-                prefixesWithSchemeObject.insert(tableIndex.GetKeyColumnNames().size());
+                listedPrefixes.insert(tableIndex.GetKeyColumnNames().size());
             }
         }
+        for (const auto& sequence : in.GetSequences()) {
+            usedNames.insert(sequence.GetName());
+        }
+
+        const auto bloomName = [](ui64 suffix) -> TString { return TStringBuilder() << "idx_bloom_" << suffix; };
+        TMap<ui32, int> conflictingIndexes;
         for (auto&& filterPrefix : in.GetPartitionConfig().GetByKeyFilterPrefixes()) {
             const ui32 prefixLen = filterPrefix.GetPrefixLength();
-            if (prefixLen == 0 || static_cast<int>(prefixLen) > pkCols.size()) {
+            if (prefixLen == 0 || prefixLen > static_cast<ui32>(pkCols.size())) {
                 continue;
             }
-            if (prefixesWithSchemeObject.contains(prefixLen)) {
+            if (!listedPrefixes.insert(prefixLen).second) {
                 continue;
             }
 
             auto index = out.add_indexes();
-            index->set_name(TStringBuilder() << "idx_bloom_" << prefixLen);
+            const TString name = bloomName(prefixLen);
+            if (usedNames.insert(name).second) {
+                index->set_name(name);
+            } else {
+                conflictingIndexes.emplace(prefixLen, out.indexes_size() - 1);
+            }
             for (ui32 i = 0; i < prefixLen; ++i) {
                 index->add_index_columns(pkCols[i]);
             }
@@ -2750,6 +2755,17 @@ void FillIndexDescriptionImpl(TYdbProto& out, const NKikimrSchemeOp::TTableDescr
             if constexpr (std::is_same<TYdbProto, Ydb::Table::DescribeTableResult>::value) {
                 index->set_status(Ydb::Table::TableIndexDescription::STATUS_READY);
             }
+        }
+
+        // All free canonical names are now reserved. Resolve collisions in prefix-length order.
+        ui64 nextSuffix = 0;
+        for (const auto& [prefixLen, position] : conflictingIndexes) {
+            nextSuffix = std::max(nextSuffix, static_cast<ui64>(prefixLen) + 1);
+            TString name;
+            do {
+                name = bloomName(nextSuffix++);
+            } while (!usedNames.insert(name).second);
+            out.mutable_indexes(position)->set_name(name);
         }
     }
 }

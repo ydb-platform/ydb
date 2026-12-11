@@ -6,6 +6,9 @@
 #include <ydb/core/base/kmeans_clusters.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
+#include <ydb/core/tablet_flat/base/bloom_filter_defaults.h>
+
+#include <algorithm>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
@@ -122,9 +125,26 @@ TVector<ISubOperation::TPtr> CreateIndexedTable(TOperationId nextId, const TTxTr
 
     const NKikimrSchemeOp::TTableDescription& baseTableDescription = indexedTable.GetTableDescription();
 
+    const bool useLegacyBloomFilters = !tx.GetInternal() && !AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject();
+    THashSet<ui32> configuredBloomPrefixes;
+    if (useLegacyBloomFilters) {
+        // SQL prepared with named indexes supplies both the index and its physical prefix.
+        // Keep that pair even if the feature flag changed after preparation.
+        for (const auto& prefix : baseTableDescription.GetPartitionConfig().GetByKeyFilterPrefixes()) {
+            configuredBloomPrefixes.insert(prefix.GetPrefixLength());
+        }
+    }
+    const auto isPhysicalBloom = [&](const auto& index) {
+        return useLegacyBloomFilters && GetIndexType(index) == NKikimrSchemeOp::EIndexTypeLocalBloomFilter
+            && !configuredBloomPrefixes.contains(index.KeyColumnNamesSize());
+    };
     TIndexObjectCounts totalCounts;
-    ui32 indexCount = indexedTable.IndexDescriptionSize();
+    ui32 indexCount = 0;
     for (const auto& indexDesc : indexedTable.GetIndexDescription()) {
+        if (isPhysicalBloom(indexDesc)) {
+            continue;
+        }
+        ++indexCount;
         auto counts = GetIndexObjectCounts(indexDesc);
         totalCounts.IndexTableCount += counts.IndexTableCount;
         totalCounts.SequenceCount += counts.SequenceCount;
@@ -210,6 +230,7 @@ TVector<ISubOperation::TPtr> CreateIndexedTable(TOperationId nextId, const TTxTr
     }
 
     THashMap<TString, TTableColumns> indexes;
+    TMap<ui32, double> bloomPrefixes;
 
     TTableColumns baseTableColumns = ExtractInfo(baseTableDescription);
     for (auto& indexDescription: *indexedTable.MutableIndexDescription()) {
@@ -217,9 +238,7 @@ TVector<ISubOperation::TPtr> CreateIndexedTable(TOperationId nextId, const TTxTr
         const auto indexType = GetIndexType(indexDescription);
 
         if (TTableIndexInfo::IsLocalIndex(indexType)) {
-            // Row-table local indexes (prefix bloom filters) have no impl table. Full column
-            // validation is done in KQP; here we enforce a valid, unique name and a non-empty
-            // primary-key prefix - drop logic later treats IndexKeys.size() as the prefix length.
+            // Row-table local indexes have no impl table. Their key count is the physical prefix length.
             if (indexType != NKikimrSchemeOp::EIndexTypeLocalBloomFilter || indexDescription.KeyColumnNamesSize() == 0) {
                 return {CreateReject(nextId, NKikimrScheme::EStatus::StatusInvalidParameter,
                     TStringBuilder() << "Local index '" << indexName
@@ -233,6 +252,24 @@ TVector<ISubOperation::TPtr> CreateIndexedTable(TOperationId nextId, const TTxTr
             if (indexes.contains(indexName)) {
                 return {CreateReject(nextId, NKikimrScheme::EStatus::StatusInvalidParameter,
                     TStringBuilder() << "Can't create indexes with not unique names for table, for example: " << indexName)};
+            }
+            if (useLegacyBloomFilters) {
+                const auto& columns = indexDescription.GetKeyColumnNames();
+                const auto& key = baseTableDescription.GetKeyColumnNames();
+                if (indexDescription.DataColumnNamesSize() || columns.size() > key.size()
+                    || !std::equal(columns.begin(), columns.end(), key.begin())) {
+                    return {CreateReject(nextId, NKikimrScheme::StatusInvalidParameter,
+                        "A row bloom filter must cover a primary key prefix and have no data columns")};
+                }
+                const auto& bloom = indexDescription.GetBloomFilterDescription();
+                const double fpp = bloom.HasFalsePositiveProbability() ? bloom.GetFalsePositiveProbability() : NTable::DefaultBloomFilterFpp;
+                if (!(fpp > 0.0 && fpp < 1.0)) {
+                    return {CreateReject(nextId, NKikimrScheme::StatusInvalidParameter,
+                        "false_positive_probability must be in range (0, 1)")};
+                }
+                if (!configuredBloomPrefixes.contains(columns.size())) {
+                    bloomPrefixes[columns.size()] = fpp;
+                }
             }
             indexes.emplace(indexName, TTableColumns{});
             continue;
@@ -408,10 +445,14 @@ TVector<ISubOperation::TPtr> CreateIndexedTable(TOperationId nextId, const TTxTr
             scheme.MutableModifyACL()->CopyFrom(tx.GetModifyACL());
         }
 
-        result.push_back(CreateNewTable(NextPartId(nextId, result), scheme, sequences));
+        result.push_back(CreateNewTable(NextPartId(nextId, result), scheme, sequences,
+            false /* allowPgForBackup */, std::move(bloomPrefixes)));
     }
 
     for (auto& indexDescription: indexedTable.GetIndexDescription()) {
+        if (isPhysicalBloom(indexDescription)) {
+            continue;
+        }
         {
             auto scheme = TransactionTemplate(
                 tx.GetWorkingDir() + "/" + baseTableDescription.GetName(),

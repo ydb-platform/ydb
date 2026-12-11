@@ -2760,10 +2760,13 @@ function getBalancerString(balancer) {
 function fillDataShort(result) {
     try {
         if ("TotalTablets" in result) {
-            var percent = Math.floor(result.RunningTablets * 100 / result.TotalTablets) + '%';
             var values = result.RunningTablets + ' of ' + result.TotalTablets;
+            if (result.TotalTablets > 0) {
+                var percent = Math.floor(result.RunningTablets * 100 / result.TotalTablets) + '%';
+                values = percent + ' (' + values + ')';
+            }
             var warmup = result.WarmUp ? "<span class='glyphicon glyphicon-fire' style='color:red; margin-right:4px'></span>" : "";
-            $('#runningTablets').html(warmup + percent + ' (' + values + ')');
+            $('#runningTablets').html(warmup + values);
             $('#aliveNodes').html(result.AliveNodes);
             $('#bootQueue').html(result.BootQueueSize);
             $('#waitQueue').html(result.WaitQueueSize);

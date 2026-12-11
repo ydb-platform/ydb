@@ -8068,7 +8068,7 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
                 CREATE TABLE TestTable (k Int32 NOT NULL, payload PgText, PRIMARY KEY (k));
             )", "INSERT INTO TestTable (k) VALUES (1);", GeneratedColumnsPgAppConfig());
 
-            const TString error = "VIRTUAL GENERATED columns with PostgreSQL result types are not supported";
+            const TString error = "PostgreSQL types are not supported for columns with DEFAULT or GENERATED expressions: v";
             const std::string type = NotNull ? "PgText NOT NULL" : "PgText";
             const std::string column = "v " + type + " GENERATED ALWAYS AS (payload) VIRTUAL";
 

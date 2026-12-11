@@ -973,7 +973,8 @@ namespace {
             return false;
         }
         if (column.TypeInfo.GetTypeId() == NKikimr::NScheme::NTypeIds::Pg) {
-            ctx.AddError(TIssue(ctx.GetPosition(pos), "VIRTUAL GENERATED columns with PostgreSQL result types are not supported"));
+            ctx.AddError(TIssue(ctx.GetPosition(pos), TStringBuilder()
+                << "PostgreSQL types are not supported for columns with DEFAULT or GENERATED expressions: " << column.Name));
             return false;
         }
         return true;

@@ -228,7 +228,7 @@ protected:
             return ReplyError(ErrorCode::INITIALIZING, TStringBuilder() << "kqp error Marker# PQ50 : " <<  ev->Get()->Record.DebugString(), ctx);
         }
 
-        if (TableHelper.NeedLegacyKeySelect()) { // for SharedTable LegacyKeySelect=false
+        if (TableHelper.NeedLegacyKeySelect()) { // LegacyKeySelect=false for /.metadata/SourceIdMeta2
             // No row for the id key: within the transition window look up the legacy
             // name-based key, continuing the same transaction. Stay in StateSelect.
             LOG_D(
@@ -382,11 +382,9 @@ protected:
             if (MigrationEnabled) {
                 MigrationAccessTime = TAppData::TimeProvider->Now().MilliSeconds();
                 const bool bindingChanged = !PartitionPersisted && TableHelper.PartitionId()
-                    && *TableHelper.PartitionId() != Partition->PartitionId;
+                    && *TableHelper.PartitionId() != Partition->PartitionId; // for splitted partition
                 if (bindingChanged) {
-                    // A local hit did not read T0: preserve the creation time from T1.
-                    // ImportRow does not change the shared transaction or its key.
-                    SharedTableHelper->ImportRow(TableHelper);
+                    SharedTableHelper->ImportRow(TableHelper); // synchronise all changes whith shared table
                 }
                 const auto mode = SharedInsertPending || bindingChanged
                     ? TTableHelper::EUpdateMode::Upsert : TTableHelper::EUpdateMode::AccessTimeOnly;

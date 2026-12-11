@@ -174,7 +174,7 @@ inline constexpr std::string_view kTopicWriterSendingBytes = "Uncompressed body 
 inline constexpr std::string_view kTopicWriterWrittenMessages = "Messages acknowledged by the Topic writer";
 inline constexpr std::string_view kTopicWriterSessionErrors = "Topic writer session errors by recovery decision";
 inline constexpr std::string_view kTopicWriterMessageProcessingDuration =
-    "Seconds from Topic writer admission until the message's compressed block is ready to send or its codec call fails, for each message the SDK compresses.";
+    "Seconds from Topic writer admission until the message's compressed block is ready to send or its codec call fails, for each message written with Write when the writer's codec is not RAW.";
 inline constexpr std::string_view kTopicWriterCompressionDuration =
     "Seconds inside one Topic writer codec call, excluding compression executor queue wait.";
 

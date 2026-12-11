@@ -1254,10 +1254,14 @@ Y_UNIT_TEST_SUITE(WriterMetrics) {
 
         writer->Write(WaitForToken(*writer), TWriteMessage("a"));
         Flush(*writer);
+        // The task records the processing sample after the session took the block, which can follow the ACK.
+        const auto labels = DurationLabels("release", "gzip");
+        WaitDurations(*registry, ProcessingDuration, labels, 1);
+        WaitDurations(*registry, CompressionDuration, labels, 1);
         driver.Stop(true);
 
         for (const auto& name : {ProcessingDuration, CompressionDuration}) {
-            const auto histogram = registry->GetHistogram(name, DurationLabels("release", "gzip"));
+            const auto histogram = registry->GetHistogram(name, labels);
             UNIT_ASSERT(histogram);
             UNIT_ASSERT_VALUES_EQUAL(histogram->Count(), 1u);
             UNIT_ASSERT_VALUES_EQUAL(histogram.use_count(), 2L); // the registry's map and this copy

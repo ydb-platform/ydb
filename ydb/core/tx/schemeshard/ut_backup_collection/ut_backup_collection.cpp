@@ -1294,7 +1294,7 @@ Y_UNIT_TEST_SUITE(TBackupCollectionTests) {
         PqPartitions,
     };
 
-    // Table1 fits the limit, Table1's or Table2's (4 partitions) topic does not
+    // Fails on a part proposed after Table1's backup table is written
     void CheckIncrementalBackupRejectedByLimit(EIncrBackupLimit limit) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableBackupService(true));
@@ -1338,7 +1338,7 @@ Y_UNIT_TEST_SUITE(TBackupCollectionTests) {
             limits.MaxShardsInPath = 2;
             break;
         case EIncrBackupLimit::PqPartitions:
-            limits.MaxPQPartitions = domain.GetPQPartitionsInside() + 2;
+            limits.MaxPQPartitions = domain.GetPQPartitionsInside() + 4;
             break;
         }
         SetSchemeshardSchemaLimits(runtime, limits);

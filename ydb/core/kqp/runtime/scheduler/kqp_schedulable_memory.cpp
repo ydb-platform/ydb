@@ -27,16 +27,16 @@ TRoot* FindRoot(TTreeElement* element) {
     return root;
 }
 
-// The part of the limit given for the extended growth (X), see TSchedulableMemory::ExtendedMemoryPercent.
+// The part of the limit given for the elastic growth (E), see TSchedulableMemory::ElasticMemoryPercent.
 // The infinite limit stays infinite.
-ui64 GetExtendedPart(ui64 limit, double extendedMemoryPercent) {
+ui64 GetElasticPart(ui64 limit, double elasticMemoryPercent) {
     if (limit == NHdrf::Infinity()) {
         return limit;
     }
 
     // Exact for any ui64 value
-    const long double extendedLimit = static_cast<long double>(limit) * extendedMemoryPercent / 100;
-    return extendedLimit >= limit ? limit : static_cast<ui64>(extendedLimit);
+    const long double elasticLimit = static_cast<long double>(limit) * elasticMemoryPercent / 100;
+    return elasticLimit >= limit ? limit : static_cast<ui64>(elasticLimit);
 }
 
 bool TryIncrease(std::atomic<ui64>& usage, ui64 bytes, ui64 limit) {
@@ -74,17 +74,17 @@ i64 CalculateAvailability(ui64 usage, ui64 limit) {
 
 } // namespace
 
-TSchedulableMemory::TSchedulableMemory(const TQueryPtr& query, double extendedMemoryPercent)
+TSchedulableMemory::TSchedulableMemory(const TQueryPtr& query, double elasticMemoryPercent)
     : Leaf(query)
-    , ExtendedMemoryPercent(std::clamp(extendedMemoryPercent, 0.0, 100.0))
+    , ElasticMemoryPercent(std::clamp(elasticMemoryPercent, 0.0, 100.0))
 {
     Y_ENSURE(query);
     FindRoot(query->GetParent());
 }
 
-TSchedulableMemory::TSchedulableMemory(const TPoolPtr& pool, double extendedMemoryPercent)
+TSchedulableMemory::TSchedulableMemory(const TPoolPtr& pool, double elasticMemoryPercent)
     : Leaf(pool)
-    , ExtendedMemoryPercent(std::clamp(extendedMemoryPercent, 0.0, 100.0))
+    , ElasticMemoryPercent(std::clamp(elasticMemoryPercent, 0.0, 100.0))
 {
     Y_ENSURE(dynamic_cast<const TDefaultPool*>(pool.get()),
         "Pool-level TSchedulableMemory without a query is only allowed for the default pool");
@@ -105,13 +105,13 @@ bool TSchedulableMemory::TryIncreaseUsage(ui64 bytes, bool optional) {
         return true;
     }
 
-    // The optional memory is given only within the extended part of the limits
-    const double extendedPercent = optional ? ExtendedMemoryPercent : 100;
+    // The optional memory is given only within the elastic part of the limits
+    const double elasticPercent = optional ? ElasticMemoryPercent : 100;
 
     TTreeElement* leaf = GetLeaf();
     TTreeElement* failed = nullptr;
     for (TTreeElement* node = leaf; node; node = node->GetParent()) {
-        if (!TryIncrease(node->MemoryUsage, bytes, GetExtendedPart(node->MemoryFairShare, extendedPercent))) {
+        if (!TryIncrease(node->MemoryUsage, bytes, GetElasticPart(node->MemoryFairShare, elasticPercent))) {
             failed = node;
             break;
         }
@@ -162,7 +162,7 @@ i64 TSchedulableMemory::GetAvailability() const {
     i64 availability = std::numeric_limits<i64>::max();
     for (const TTreeElement* node = GetLeaf(); node; node = node->GetParent()) {
         availability = Min(availability, CalculateAvailability(
-            node->MemoryUsage, GetExtendedPart(node->MemoryFairShare, ExtendedMemoryPercent)));
+            node->MemoryUsage, GetElasticPart(node->MemoryFairShare, ElasticMemoryPercent)));
     }
     return availability;
 }
@@ -173,15 +173,15 @@ bool IsMemoryScheduled() {
 }
 
 TSchedulableMemoryPtr CreateSchedulableMemory(const TQueryPtr& query, const NHdrf::TDatabaseId& databaseId,
-    double extendedMemoryPercent)
+    double elasticMemoryPercent)
 {
     if (query) {
-        return std::make_shared<TSchedulableMemory>(query, extendedMemoryPercent);
+        return std::make_shared<TSchedulableMemory>(query, elasticMemoryPercent);
     }
     if (const auto& scheduler = AppData()->KqpComputeScheduler) {
         return std::make_shared<TSchedulableMemory>(scheduler->GetOrCreateMemoryPool(
             databaseId.empty() ? CanonizePath(AppData()->TenantName) : databaseId,
-            NResourcePool::DEFAULT_POOL_ID), extendedMemoryPercent);
+            NResourcePool::DEFAULT_POOL_ID), elasticMemoryPercent);
     }
     return nullptr;
 }

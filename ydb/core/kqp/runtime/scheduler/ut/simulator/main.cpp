@@ -4,7 +4,7 @@
 // Commands (ids are given by the simulation, bytes and microseconds are integers):
 //   limits <cpu> <bytes>                     the total limits of the node
 //   pool <pool> <bytes | -1>                 a pool of the only database, -1 = no memory limit
-//   query <qid> <pool> <extended %> [demand] a query and the memory of its tx (SpillingPercent, optional initial demand)
+//   query <qid> <pool> <elastic %> [demand] a query and the memory of its tx (SpillingPercent, optional initial demand)
 //   query_end <qid>
 //   task <tid> <qid>                         a schedulable task, woken up by the callback
 //   task_end <tid>                           stops the task if it executes or is throttled - like PassAway

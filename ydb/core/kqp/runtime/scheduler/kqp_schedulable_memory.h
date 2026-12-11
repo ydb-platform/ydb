@@ -13,19 +13,19 @@ namespace NKikimr::NKqp::NScheduler {
 
 class TSchedulableMemory {
 public:
-    // The extended memory percent is the part of the fair-shares and the total limit
-    // given for the extended growth of the tasks (X): the optional memory is given only within it, and the availability
+    // The elastic memory percent is the part of the fair-shares and the total limit
+    // given for the elastic growth of the tasks (E): the optional memory is given only within it, and the availability
     // is the bytes left in it. The rest is kept for the mandatory memory. The scheduler itself knows nothing about it.
-    // TODO: the same extended part for every task of the tx - give each task its own budget of X instead.
-    explicit TSchedulableMemory(const NHdrf::NDynamic::TQueryPtr& query, double extendedMemoryPercent = 100);
+    // TODO: the same elastic part for every task of the tx - give each task its own budget of E instead.
+    explicit TSchedulableMemory(const NHdrf::NDynamic::TQueryPtr& query, double elasticMemoryPercent = 100);
 
     // Without the query - only for the cheap accounting of the default pool, which may have no query nodes.
     // Then the fair-share of the pool isn't checked, only the total limit. Passing a named pool throws.
-    explicit TSchedulableMemory(const NHdrf::NDynamic::TPoolPtr& pool, double extendedMemoryPercent = 100);
+    explicit TSchedulableMemory(const NHdrf::NDynamic::TPoolPtr& pool, double elasticMemoryPercent = 100);
     ~TSchedulableMemory();
 
     // Refused when the memory doesn't fit into the fair-shares or the total limit; the optional
-    // memory - into their extended parts.
+    // memory - into their elastic parts.
     bool TryIncreaseUsage(ui64 bytes, bool optional = false);
     void DecreaseUsage(ui64 bytes);
 
@@ -35,7 +35,7 @@ public:
     // Absolute expected memory of this consumer. Multiple consumers can share one leaf.
     void SetDemand(ui64 bytes);
 
-    // The least memory left in the extended parts of the fair-shares and the node limit.
+    // The least memory left in the elastic parts of the fair-shares and the node limit.
     // Negative on overuse, |value| is the overuse.
     i64 GetAvailability() const;
 
@@ -48,7 +48,7 @@ private:
     // The query, if there is one, otherwise the pool itself. The query keeps the pointer to its pool even after it's
     // removed from the tree, and the pools are never removed.
     const std::variant<NHdrf::NDynamic::TQueryPtr, NHdrf::NDynamic::TPoolPtr> Leaf;
-    const double ExtendedMemoryPercent;
+    const double ElasticMemoryPercent;
     TAdaptiveLock DemandLock;
     ui64 Demand = 0; // protected by DemandLock
 };
@@ -62,6 +62,6 @@ bool IsMemoryScheduled();
 // The memory of a tx: of its query node, if there is one, otherwise of the default pool of its database
 // (an empty database means the database of the node). Without the scheduler - nullptr. Must be called from an actor.
 TSchedulableMemoryPtr CreateSchedulableMemory(const NHdrf::NDynamic::TQueryPtr& query, const NHdrf::TDatabaseId& databaseId,
-    double extendedMemoryPercent);
+    double elasticMemoryPercent);
 
 } // namespace NKikimr::NKqp::NScheduler

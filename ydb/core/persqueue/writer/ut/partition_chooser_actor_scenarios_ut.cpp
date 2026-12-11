@@ -1116,7 +1116,7 @@ Y_UNIT_TEST(MigrationPhase1_LocalHitDoesNotAccessSharedDatabase) {
     UNIT_ASSERT_VALUES_EQUAL(result->PartitionId, 1);
     UNIT_ASSERT_VALUES_EQUAL(*result->SeqNo, 17);
     UNIT_ASSERT_VALUES_EQUAL(env.Kqp->Queries.size(), 2); // SELECT, UPSERT; no DDL or ACL request.
-    UNIT_ASSERT(env.Kqp->Queries[0].Query.Contains("/Root/local/.metadata/SourceIdMeta2"));
+    UNIT_ASSERT(env.Kqp->Queries[0].Query.Contains("`.metadata/SourceIdMeta2`"));
     UNIT_ASSERT(env.Kqp->Queries[0].Query.Contains("DECLARE $Hash AS Uint32"));
     UNIT_ASSERT(env.Acl->Requests.empty());
     for (const auto& query : env.Kqp->Queries) {
@@ -1190,6 +1190,42 @@ Y_UNIT_TEST(MigrationPhase1_MissingLocalTableWaitsForAclAndRetries) {
     UNIT_ASSERT_VALUES_EQUAL(env.Kqp->Queries.size(), 10);
 }
 
+Y_UNIT_TEST(MigrationPhase1_LocalDatabaseWithBacktickUsesRelativeSqlPaths) {
+    TKqpSettings settings;
+    settings.Migration = true;
+    settings.LocalTableMissing = true;
+    settings.SharedPartition = 1;
+    TEnv env(false, true, settings);
+    SetupMigration(env);
+    const TString database = "/Root/local`database";
+    env.Config.MutablePQTabletConfig()->SetYdbDatabasePath(database);
+    const auto actor = env.StartOld("source");
+    UNIT_ASSERT(env.WaitResult());
+
+    const ui32 updatesBeforeRefresh = env.Kqp->UpdateRequests;
+    env.Runtime.Send(new IEventHandle(actor, env.Edge, new TEvPartitionChooser::TEvRefreshRequest()));
+    TDispatchOptions options;
+    options.CustomFinalCondition = [&]() { return env.Kqp->UpdateRequests > updatesBeforeRefresh; };
+    env.Runtime.DispatchEvents(options, TDuration::Seconds(1));
+    UNIT_ASSERT_VALUES_EQUAL(env.Kqp->UpdateRequests, updatesBeforeRefresh + 1);
+    UNIT_ASSERT(env.Kqp->Queries.back().Query.Contains("SET AccessTime"));
+
+    ui32 localQueries = 0;
+    for (const auto& query : env.Kqp->Queries) {
+        if (query.Database == database) {
+            ++localQueries;
+            UNIT_ASSERT(query.Query.Contains("`.metadata/SourceIdMeta2`"));
+            UNIT_ASSERT(!query.Query.Contains(database));
+        }
+    }
+    // Initial SELECT, CREATE, repeated SELECT, UPSERT, refresh UPDATE.
+    UNIT_ASSERT_VALUES_EQUAL(localQueries, 5);
+    UNIT_ASSERT_VALUES_EQUAL(env.Acl->Requests.size(), 1);
+    const auto& acl = env.Acl->Requests.front();
+    UNIT_ASSERT_VALUES_EQUAL(acl.GetDatabaseName(), database);
+    UNIT_ASSERT_VALUES_EQUAL(acl.GetTransaction().GetModifyScheme().GetWorkingDir(), database + "/.metadata");
+}
+
 Y_UNIT_TEST(MigrationPhase1_CopiesSharedRowWithoutUpdatingIt) {
     TKqpSettings settings;
     settings.Migration = true;
@@ -1229,7 +1265,7 @@ Y_UNIT_TEST(MigrationPhase1_CreatesBothRowsWithSameTimestamps) {
     UNIT_ASSERT_VALUES_EQUAL(queries[3].Database, "/Root/local");
     UNIT_ASSERT_VALUES_EQUAL(queries[2].Hash, queries[3].Hash);
     UNIT_ASSERT_VALUES_EQUAL(queries[2].Topic, queries[3].Topic);
-    UNIT_ASSERT(queries[3].Query.Contains("/Root/local/.metadata/SourceIdMeta2"));
+    UNIT_ASSERT(queries[3].Query.Contains("`.metadata/SourceIdMeta2`"));
     UNIT_ASSERT(!queries[3].Query.Contains("ProducerId"));
     UNIT_ASSERT_VALUES_EQUAL(queries[2].AccessTime, queries[3].AccessTime);
     UNIT_ASSERT_VALUES_EQUAL(queries[2].CreateTime, queries[3].CreateTime);

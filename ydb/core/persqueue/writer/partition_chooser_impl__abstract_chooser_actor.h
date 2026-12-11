@@ -136,7 +136,7 @@ protected:
         request->SetKeepSession(false);
         request->SetDatabase(LocalDatabase);
         ev->Record.SetUserToken(NACLib::TSystemUsers::Metadata().SerializeAsString());
-        request->SetQuery(GetCreateLocalSourceIdMetaQuery(LocalDatabase));
+        request->SetQuery(GetCreateLocalSourceIdMetaQuery());
         ctx.Send(NKqp::MakeKqpProxyID(ctx.SelfID.NodeId()), ev.Release());
     }
 

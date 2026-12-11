@@ -5,7 +5,6 @@
 #include <ydb/library/aclib/aclib.h>
 
 #include <util/string/builder.h>
-#include <util/string/subst.h>
 
 namespace NKikimr::NGRpcProxy::V1 {
 
@@ -102,7 +101,7 @@ namespace NKikimr::NPQ {
 
 void SetLocalSourceIdMetaPermissions(const TString& database, const NActors::TActorContext& ctx) {
     Ydb::Scheme::ModifyPermissionsRequest request;
-    request.set_path(database + "/.metadata/SourceIdMeta2");
+    request.set_path(database + "/" + LocalSourceIdMetaTablePath);
     request.set_clear_permissions(true);
     request.set_interrupt_inheritance(true);
     request.add_actions()->set_change_owner(NACLib::TSystemUsers::Metadata().GetUserSID());
@@ -130,10 +129,8 @@ void SetLocalSourceIdMetaPermissions(const TString& database, const NActors::TAc
     });
 }
 
-TString GetCreateLocalSourceIdMetaQuery(const TString& database) {
-    TString path = database + "/.metadata/SourceIdMeta2";
-    SubstGlobal(path, "`", "``");
-    return TStringBuilder() << "--!syntax_v1\nCREATE TABLE IF NOT EXISTS `" << path << R"(` (
+TString GetCreateLocalSourceIdMetaQuery() {
+    return TStringBuilder() << "--!syntax_v1\nCREATE TABLE IF NOT EXISTS `" << LocalSourceIdMetaTablePath << R"(` (
         Hash Uint32,
         Topic Utf8,
         SourceId Utf8,

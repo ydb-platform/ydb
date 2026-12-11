@@ -87,7 +87,7 @@ public:
     void UseLocalTable(const TString& database) {
         DatabaseOverride = database;
         LegacyKeySelectEnabled = false;
-        SetQueries(database + "/.metadata/SourceIdMeta2");
+        SetQueries(LocalSourceIdMetaTablePath);
     }
 
     void ImportRow(const TTableHelper& source) {

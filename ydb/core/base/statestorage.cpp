@@ -369,7 +369,7 @@ ERingGroupState GetRingGroupState(const NKikimrConfig::TStateStorageConfig::TRin
     }
 }
 TIntrusivePtr<TStateStorageInfo> BuildStateStorageInfoImpl(const TString& namePrefix,
-        const NKikimrConfig::TStateStorageConfig& config) {
+        const NKikimrConfig::TStateStorageConfig& config, ui32 replicaGroup = 1) {
     char name[TActorId::MaxServiceIDLength];
     Y_ABORT_UNLESS(namePrefix.size() < TActorId::MaxServiceIDLength - sizeof(ui32) * 2);
     memcpy(name, namePrefix.c_str(), namePrefix.size());
@@ -386,8 +386,7 @@ TIntrusivePtr<TStateStorageInfo> BuildStateStorageInfoImpl(const TString& namePr
     }
 
     const size_t offset = namePrefix.size() + sizeof(ui32);
-    const ui32 stateStorageGroup = 1;
-    memcpy(name + offset - sizeof(ui32), reinterpret_cast<const char *>(&stateStorageGroup), sizeof(ui32));
+    memcpy(name + offset - sizeof(ui32), &replicaGroup, sizeof(replicaGroup));
     memset(name + offset, 0, TActorId::MaxServiceIDLength - offset);
     for (size_t i = 0; i < config.RingGroupsSize(); i++) {
         auto& ringGroup = config.GetRingGroups(i);
@@ -413,6 +412,12 @@ TIntrusivePtr<TStateStorageInfo> BuildStateStorageBoardInfo(const NKikimrConfig:
 
 TIntrusivePtr<TStateStorageInfo> BuildSchemeBoardInfo(const NKikimrConfig::TStateStorageConfig& config) {
     return BuildStateStorageInfoImpl("sbr", config);
+}
+
+TIntrusivePtr<TStateStorageInfo> BuildSchemeBoardInfoForReplicaGroup(const NKikimrConfig::TStateStorageConfig& config, ui32 replicaGroup) {
+    auto info = BuildStateStorageInfoImpl("sbr", config, Max<ui32>(1, replicaGroup));
+    info->SchemeBoardReplicaGroup = replicaGroup;
+    return info;
 }
 
 void BuildStateStorageInfos(const NKikimrConfig::TStateStorageConfig& config,

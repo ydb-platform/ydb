@@ -7,7 +7,12 @@
 #include "opaque_path_description.h"
 #include "replica.h"
 
+#include <ydb/core/base/appdata.h>
+#include <ydb/core/base/domain.h>
+#include <ydb/core/base/path.h>
 #include <ydb/core/base/statestorage_impl.h>
+#include <ydb/core/base/tablet_pipecache.h>
+#include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/scheme/scheme_pathid.h>
 #include <ydb/core/node_whiteboard/node_whiteboard.h>
 
@@ -19,6 +24,7 @@
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/actors/util/memory_track.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
 #include <util/generic/map.h>
 #include <util/generic/maybe.h>
@@ -92,6 +98,9 @@ private:
             return Type;
         }
 
+        ui64 AbsenceCheckCookie = 0;
+        void SetDomainOwnerId(ui64 owner) { DomainOwnerId = owner; }
+
         ui64 GetDomainOwnerId() const {
             return DomainOwnerId;
         }
@@ -162,7 +171,7 @@ private:
 
     private:
         const ESubscriptionType Type;
-        const ui64 DomainOwnerId;
+        ui64 DomainOwnerId;
         const TCapabilities Capabilities;
 
         bool WaitForAck;
@@ -186,6 +195,13 @@ public:
             TVector<const TActorId*> subscribers(Reserve(Subscribers.size()));
 
             for (auto& [subscriber, info] : Subscribers) {
+                if (info.AbsenceCheckCookie) {
+                    continue;
+                }
+                if (!Owner->CanServeSubscription(this, info.GetDomainOwnerId(), info.GetType())) {
+                    Owner->Send(subscriber, new TEvStateStorage::TEvReplicaShutdown());
+                    continue;
+                }
                 if (!info.EnqueueVersion(notify.Get())) {
                     continue;
                 }
@@ -376,6 +392,14 @@ public:
             return ExplicitlyDeleted;
         }
 
+        bool IsAllocatedTenantStub() const {
+            return PathDescription.IsAllocatedTenantStub;
+        }
+
+        ui64 GetPublisher() const {
+            return PathDescription.Publisher;
+        }
+
         ui64 GetVersion() const {
             if (ExplicitlyDeleted) {
                 return Max<ui64>();
@@ -401,11 +425,12 @@ public:
             return PathDescription.IsEmpty();
         }
 
-        void Clear() {
+        void Clear(ui64 publisher) {
             ExplicitlyDeleted = true;
             UntrackMemory();
             {
                 TOpaquePathDescription empty;
+                empty.Publisher = publisher;
                 std::swap(PathDescription, empty);
             }
             TrackMemory();
@@ -456,6 +481,9 @@ public:
         }
 
         void Unsubscribe(const TActorId& subscriber) {
+            if (const auto* info = Subscribers.FindPtr(subscriber); info && info->AbsenceCheckCookie) {
+                Owner->AbsenceChecks.erase(info->AbsenceCheckCookie);
+            }
             Subscribers.erase(subscriber);
         }
 
@@ -519,6 +547,19 @@ private:
         return false;
     }
 
+    bool CanServeSubscription(const TDescription* desc, ui64 domainOwnerId, ESubscriptionType type) const {
+        if (!Info || !Info->SchemeBoardReplicaGroup) {
+            return true;
+        }
+        // A new group has no prior schema. Wait for the publisher's full snapshot before counting this replica.
+        // With no matching path, only the subscriber's authoritative SchemeShard can certify absence.
+        if (type == SUBSCRIPTION_BY_PATH && desc && desc->IsAllocatedTenantStub()) {
+            return false; // The tenant SchemeShard publishes the database root selected by name.
+        }
+        const ui64 publisher = desc ? desc->GetPublisher() : 0;
+        return IsPopulatorCommited(publisher ? publisher : domainOwnerId);
+    }
+
     // register empty entry by path OR pathId
     template <typename TPath>
     TDescription& UpsertDescription(const TPath& path) {
@@ -560,13 +601,13 @@ private:
         return Descriptions.Upsert(path, pathId, TDescription(this, path, pathId, std::move(pathDescription)));
     }
 
-    void SoftDeleteDescription(const TPathId& pathId, bool createIfNotExists = false) {
+    void SoftDeleteDescription(const TPathId& pathId, ui64 publisher, bool createIfNotExists = false) {
         TDescription* desc = Descriptions.FindPtr(pathId);
 
         if (!desc) {
             if (createIfNotExists) {
                 desc = &UpsertDescription(pathId);
-                desc->Clear(); // mark as deleted
+                desc->Clear(publisher); // mark as deleted
             }
 
             return;
@@ -574,7 +615,7 @@ private:
 
         if (desc->IsEmpty()) {
             if (createIfNotExists && !desc->IsExplicitlyDeleted()) {
-                desc->Clear();
+                desc->Clear(publisher);
             }
             return;
         }
@@ -606,13 +647,13 @@ private:
                         UpsertDescription(path, pathId);
                         RelinkSubscribers(descByPath, path);
 
-                        descByPath->Clear();
+                        descByPath->Clear(publisher);
                     }
                 }
             }
         }
 
-        desc->Clear();
+        desc->Clear(publisher);
     }
 
     void RelinkSubscribers(TDescription* fromDesc, const TString& path) {
@@ -633,7 +674,7 @@ private:
 
         const auto endIt = pathIdIndex.upper_bound(end);
         while (it != endIt) {
-            SoftDeleteDescription(it->first);
+            SoftDeleteDescription(it->first, begin.OwnerId);
             ++it;
         }
     }
@@ -682,8 +723,25 @@ private:
 
     template <typename TPath>
     void SubscribeBy(const TActorId& subscriber, const TPath& path, ui64 domainOwnerId, const TCapabilities& capabilities,
-            bool needNotify = true) {
+            bool needNotify = true, TActorId session = {}) {
         TDescription* desc = Descriptions.FindPtr(path);
+        if (Info && Info->SchemeBoardReplicaGroup) {
+            if constexpr (std::is_same_v<TPath, TPathId>) {
+                if (!desc || !desc->GetPublisher() || !domainOwnerId) {
+                    domainOwnerId = path.OwnerId;
+                }
+            } else if ((!desc || !desc->GetPublisher() || !domainOwnerId) && AppData()->DomainsInfo) {
+                if (const auto* domain = AppData()->DomainsInfo->GetDomainByName(ExtractDomain(path))) {
+                    domainOwnerId = domain->SchemeRoot;
+                }
+            }
+            constexpr auto type = std::is_same_v<TPath, TString> ? SUBSCRIPTION_BY_PATH : SUBSCRIPTION_BY_PATH_ID;
+            if (needNotify && !CanServeSubscription(desc, domainOwnerId, type)) {
+                // SubscriberProxy reports unavailability and retries a fresh subscription with backoff.
+                Send(subscriber, new TEvStateStorage::TEvReplicaShutdown());
+                return;
+            }
+        }
         if (!desc) {
             desc = &UpsertDescription(path);
         }
@@ -695,10 +753,33 @@ private:
         }
 
         ui32 flags = 0;
-        if (IsSingleSubscriberOnNode(subscriber)) {
+        if ((Info && Info->SchemeBoardReplicaGroup) || IsSingleSubscriberOnNode(subscriber)) {
             flags = IEventHandle::FlagSubscribeOnSession;
         }
 
+        if (Info && Info->SchemeBoardReplicaGroup && !desc->GetPublisher()) {
+            auto& info = desc->GetSubscriberInfo(subscriber);
+            if (info.AbsenceCheckCookie) {
+                return;
+            }
+            if (AbsenceChecks.size() >= 128) {
+                UnsubscribeBy(subscriber, path);
+                Send(subscriber, new TEvStateStorage::TEvReplicaShutdown());
+                return;
+            }
+            // The domain hint may be the root SchemeShard even for a tenant path or a migrated path id.
+            // Its completed snapshot alone cannot establish that the object does not exist.
+            const ui64 cookie = ++LastAbsenceCheck;
+            info.AbsenceCheckCookie = cookie;
+            AbsenceChecks.emplace(cookie, TAbsenceCheck{subscriber, {domainOwnerId}});
+            // A healthy miss must wait for Describe before notifying the cache. Track disconnection during that wait.
+            if (session) {
+                Send(session, new TEvents::TEvSubscribe, IEventHandle::FlagTrackDelivery, cookie);
+            }
+            DescribeMissingPath(path, domainOwnerId, cookie);
+            Schedule(TDuration::Seconds(5), new TEvents::TEvWakeup(cookie));
+            return;
+        }
         auto notify = desc->BuildNotify(IsPopulatorCommited(domainOwnerId));
 
         if (!notify->Record.GetStrong()) {
@@ -709,6 +790,98 @@ private:
         }
 
         Send(subscriber, std::move(notify), flags);
+    }
+
+    struct TAbsenceCheck {
+        TActorId Subscriber;
+        TVector<ui64> Owners;
+    };
+
+    template <typename TPath>
+    void DescribeMissingPath(const TPath& path, ui64 owner, ui64 cookie) {
+        auto request = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDescribeScheme>(path);
+        auto* options = request->Record.MutableOptions();
+        options->SetShowPrivateTable(true);
+        options->SetReturnChildren(false);
+        options->SetReturnPartitioningInfo(false);
+        options->SetReturnPartitionConfig(false);
+        options->SetReturnRangeKey(false);
+        // No per-tablet pipe subscription is needed: a lost request expires at the original deadline.
+        Send(MakePipePerNodeCacheID(false), new TEvPipeCache::TEvForward(request.Release(), owner, false), 0, cookie);
+    }
+
+    void FinishAbsenceCheck(ui64 cookie, bool absent = false) {
+        const auto it = AbsenceChecks.find(cookie);
+        if (it == AbsenceChecks.end()) {
+            return;
+        }
+        const auto subscriber = it->second.Subscriber;
+        const ui64 owner = it->second.Owners.back();
+        AbsenceChecks.erase(it);
+        const auto* path = Subscribers.FindPtr(subscriber);
+        if (!path) {
+            return;
+        }
+        auto* desc = std::visit([&](const auto& key) { return Descriptions.FindPtr(key); }, *path);
+        auto& info = desc->GetSubscriberInfo(subscriber);
+        if (info.AbsenceCheckCookie != cookie) {
+            return;
+        }
+        info.AbsenceCheckCookie = 0;
+        if (absent && !desc->GetPublisher() && IsPopulatorCommited(owner)) {
+            info.SetDomainOwnerId(owner);
+            auto notify = desc->BuildNotify(true);
+            info.EnqueueVersion(notify.Get());
+            Send(subscriber, std::move(notify), IEventHandle::FlagSubscribeOnSession);
+        } else {
+            // A publication or a new publisher may have appeared while Describe was in flight.
+            const auto key = *path;
+            std::visit([&](const auto& p) { UnsubscribeBy(subscriber, p); }, key);
+            Send(subscriber, new TEvStateStorage::TEvReplicaShutdown());
+        }
+    }
+
+    void Handle(NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult::TPtr& ev) {
+        const auto it = AbsenceChecks.find(ev->Cookie);
+        if (it == AbsenceChecks.end()) {
+            return;
+        }
+        const auto& result = ev->Get()->GetRecord();
+        auto& check = it->second;
+        const auto status = result.GetStatus();
+        const ui64 owner = result.GetPathDescription().GetDomainDescription().GetProcessingParams().GetSchemeShard();
+        if (status == NKikimrScheme::StatusPathDoesNotExist && (!owner || owner == check.Owners.back())) {
+            return FinishAbsenceCheck(ev->Cookie, true);
+        }
+        if (status == NKikimrScheme::StatusRedirectDomain || status == NKikimrScheme::StatusPathDoesNotExist) {
+            const auto* path = Subscribers.FindPtr(check.Subscriber);
+            if (owner && path && Find(check.Owners, owner) == check.Owners.end() && check.Owners.size() < 8) {
+                check.Owners.push_back(owner);
+                std::visit([&](const auto& key) { DescribeMissingPath(key, owner, ev->Cookie); }, *path);
+                return;
+            }
+            // An external database stub without an allocated SchemeShard cannot have tenant-owned children.
+            const auto& domain = result.GetPathDescription().GetDomainDescription();
+            const auto& prefix = result.GetLastExistedPrefixPath();
+            const auto& entry = result.GetLastExistedPrefixDescription().GetSelf();
+            const auto* name = path ? std::get_if<TString>(path) : nullptr;
+            if (!owner && name && prefix && TStringBuf(*name).StartsWith(prefix + "/") && domain.HasProcessingParams() &&
+                    entry.GetPathType() == NKikimrSchemeOp::EPathTypeExtSubDomain && entry.HasPathId() && entry.HasSchemeshardId() &&
+                    entry.GetPathId() == domain.GetDomainKey().GetPathId() && entry.GetSchemeshardId() == domain.GetDomainKey().GetSchemeShard()) {
+                return FinishAbsenceCheck(ev->Cookie, true);
+            }
+        }
+        FinishAbsenceCheck(ev->Cookie);
+    }
+
+    void Handle(TEvents::TEvWakeup::TPtr& ev) {
+        FinishAbsenceCheck(ev->Get()->Tag);
+    }
+
+    void Handle(TEvents::TEvUndelivered::TPtr& ev) {
+        if (ev->Get()->SourceType == TEvents::TEvSubscribe::EventType) {
+            FinishAbsenceCheck(ev->Cookie);
+        }
     }
 
     template <typename TPath>
@@ -845,7 +1018,7 @@ private:
                 {"deletion", (record.GetIsDeletion() ? "true" : "false")});
 
             if (record.GetIsDeletion()) {
-                SoftDeleteDescription(pathId, true);
+                SoftDeleteDescription(pathId, owner, true);
                 return AckUpdate(ev);
             }
        }
@@ -864,6 +1037,16 @@ private:
         // TEvUpdate is partially consumed here, with DescribeSchemeResult blob being moved out.
         // AckUpdate(ev) calls below are ok, AckUpdate() doesn't use DescribeSchemeResult.
         TOpaquePathDescription pathDescription = ev->Get()->ExtractPathDescription();
+        pathDescription.Publisher = ev->Get()->GetRecord().GetOwner();
+        if (Info && Info->SchemeBoardReplicaGroup && pathId == pathDescription.SubdomainPathId) {
+            // Only a domain root can be a parent SchemeShard stub. Decode its routing metadata once per update.
+            google::protobuf::Arena arena;
+            const auto* body = DeserializeDescribeSchemeResult(pathDescription.DescribeSchemeResultSerialized, &arena);
+            const auto& description = body->GetPathDescription();
+            const ui64 tenant = description.GetDomainDescription().GetProcessingParams().GetSchemeShard();
+            pathDescription.IsAllocatedTenantStub = description.GetSelf().GetPathType() == NKikimrSchemeOp::EPathTypeExtSubDomain &&
+                tenant && tenant != pathDescription.Publisher && !pathDescription.PathAbandonedTenantsSchemeShards.contains(tenant);
+        }
 
         TDescription* desc = Descriptions.FindPtr(path);
         if (!desc) {
@@ -884,7 +1067,7 @@ private:
             }
 
             if (curPathId < pathId) {
-                SoftDeleteDescription(desc->GetPathId());
+                SoftDeleteDescription(desc->GetPathId(), pathDescription.Publisher);
                 Descriptions.DeleteIndex(path);
                 RelinkSubscribers(desc, path);
             }
@@ -952,7 +1135,7 @@ private:
 
             if (curPathId < pathId) {
                 log("Update description by newest path from tenant schemeshard");
-                SoftDeleteDescription(desc->GetPathId());
+                SoftDeleteDescription(desc->GetPathId(), pathDescription.Publisher);
                 Descriptions.DeleteIndex(path);
                 RelinkSubscribers(desc, path);
             }
@@ -1073,6 +1256,10 @@ private:
             if (info.IsNotifiedStrongly() || info.IsWaitForAck()) {
                 continue;
             }
+            if (!CanServeSubscription(desc, info.GetDomainOwnerId(), info.GetType())) {
+                Send(subscriber, new TEvStateStorage::TEvReplicaShutdown());
+                continue;
+            }
 
             auto notify = desc->BuildNotify(true);
             info.EnqueueVersion(notify.Get());
@@ -1097,10 +1284,10 @@ private:
             {"sender", ev->Sender});
 
         if (record.HasPath()) {
-            SubscribeBy(ev->Sender, record.GetPath(), domainOwnerId, capabilities);
+            SubscribeBy(ev->Sender, record.GetPath(), domainOwnerId, capabilities, true, ev->InterconnectSession);
         } else {
             Y_ABORT_UNLESS(record.HasPathOwnerId() && record.HasLocalPathId());
-            SubscribeBy(ev->Sender, TPathId(record.GetPathOwnerId(), record.GetLocalPathId()), domainOwnerId, capabilities);
+            SubscribeBy(ev->Sender, TPathId(record.GetPathOwnerId(), record.GetLocalPathId()), domainOwnerId, capabilities, true, ev->InterconnectSession);
         }
     }
 
@@ -1145,6 +1332,13 @@ private:
         auto& info = desc->GetSubscriberInfo(ev->Sender);
 
         const ui64 version = record.GetVersion();
+        if (info.AbsenceCheckCookie) {
+            return;
+        }
+        if (!CanServeSubscription(desc, info.GetDomainOwnerId(), info.GetType())) {
+            Send(ev->Sender, new TEvStateStorage::TEvReplicaShutdown());
+            return;
+        }
         if (!info.AckVersion(version)) {
             return;
         }
@@ -1172,6 +1366,10 @@ private:
         auto it = Subscribers.find(ev->Sender);
         if (it == Subscribers.end()) {
             // for backward compatibility
+            if (Info && Info->SchemeBoardReplicaGroup) {
+                Send(ev->Sender, new NInternalEvents::TEvSyncVersionResponse(0), 0, ev->Cookie);
+                return;
+            }
             ui64 version = 0;
 
             if (record.HasPath()) {
@@ -1195,6 +1393,10 @@ private:
         Y_ABORT_UNLESS(desc);
         auto& info = desc->GetSubscriberInfo(ev->Sender);
 
+        if (info.AbsenceCheckCookie || !CanServeSubscription(desc, info.GetDomainOwnerId(), info.GetType())) {
+            Send(ev->Sender, new NInternalEvents::TEvSyncVersionResponse(0), 0, ev->Cookie);
+            return;
+        }
         if (!info.EnqueueSyncRequest(ev->Cookie) || info.IsWaitForAck()) {
             return;
         }
@@ -1337,6 +1539,9 @@ public:
     STATEFN(StateWork) {
         switch (ev->GetTypeRewrite()) {
             hFunc(NInternalEvents::TEvHandshakeRequest, Handle);
+            hFunc(NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult, Handle);
+            hFunc(TEvents::TEvWakeup, Handle);
+            hFunc(TEvents::TEvUndelivered, Handle);
             hFunc(NInternalEvents::TEvUpdate, Handle);
             hFunc(NInternalEvents::TEvCommitRequest, Handle);
             hFunc(TEvPrivate::TEvSendStrongNotifications, Handle);
@@ -1356,6 +1561,8 @@ public:
     }
 
 private:
+    THashMap<ui64, TAbsenceCheck> AbsenceChecks;
+    ui64 LastAbsenceCheck = 0;
     THashMap<ui64, TPopulatorInfo> Populators;
     TDoubleIndexedMap<TString, TPathId, TDescription, TMerger, THashMap, TMap> Descriptions;
     TMap<TActorId, std::variant<TString, TPathId>, TActorId::TOrderedCmp> Subscribers;

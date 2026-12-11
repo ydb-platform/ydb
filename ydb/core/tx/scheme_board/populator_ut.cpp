@@ -6,6 +6,7 @@
 
 #include <ydb/core/base/statestorage_impl.h>
 #include <ydb/core/blobstorage/nodewarden/distconf_selfheal.h>
+#include <ydb/core/blobstorage/nodewarden/distconf_statestorage_config_generator.h>
 #include <ydb/core/config/validation/validators.h>
 #include <ydb/core/scheme/scheme_pathid.h>
 #include <ydb/core/testlib/actors/block_events.h>
@@ -1327,6 +1328,135 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
         };
         migrate(makeLayout(true, 4));
         migrate(makeLayout(false, 8));
+    }
+
+    Y_UNIT_TEST(AcknowledgedSchemaSurvivesDataCenterFailover) {
+        TTestBasicRuntime runtime(3, false);
+        SetupMinimalRuntime(runtime);
+        const auto writer = runtime.AllocateEdgeActor();
+        const auto reader = runtime.AllocateEdgeActor();
+        const auto timeout = TDuration::Seconds(10);
+        constexpr ui64 owner = TTestTxConfig::SchemeShard;
+        const TPathId pathId(owner, 100);
+        const TString path = "/Root/Table";
+
+        NKikimrBlobStorage::TStorageConfig config;
+        auto* group = config.MutableSchemeBoardConfig()->AddRingGroups();
+        group->SetNToSelect(9);
+        for (ui32 dc : xrange(3)) {
+            auto* node = config.AddAllNodes();
+            node->SetNodeId(runtime.GetNodeId(dc));
+            node->MutableLocation()->SetDataCenter(ToString(dc));
+            for (ui32 i = 0; i < 3; ++i) {
+                group->AddRing()->AddNode(node->GetNodeId());
+            }
+        }
+
+        THashSet<TActorId> registered;
+        auto apply = [&] {
+            auto info = BuildSchemeBoardInfoForReplicaGroup(config.GetSchemeBoardConfig(), config.GetSchemeBoardReplicaGroup());
+            const auto error = NStorage::ApplyDataCenterStateStorage(config, {info});
+            UNIT_ASSERT_C(!error, error.value_or(""));
+            ui32 index = 0;
+            for (const auto& replica : info->SelectAllReplicas()) {
+                const auto node = replica.NodeId() - runtime.GetNodeId(0);
+                if (registered.insert(replica).second) {
+                    runtime.RegisterService(replica, runtime.Register(CreateSchemeBoardReplica(info, index), node), node);
+                } else {
+                    runtime.Send(replica, writer, new TEvStateStorage::TEvUpdateGroupConfig(nullptr, nullptr, info), node);
+                }
+                ++index;
+            }
+            // Both the populator and subscriber use the proxy in the surviving DC.
+            runtime.Send(MakeStateStorageProxyID(), writer, new TEvStateStorage::TEvUpdateGroupConfig(nullptr, nullptr, info));
+            return info;
+        };
+        auto exclude = [&](const char* dc) {
+            auto next = config;
+            next.SetDataCenterQuorumEnabled(true);
+            auto* state = next.MutableDataCenterStates()->AddDataCenter();
+            state->SetName(dc);
+            state->SetState(NKikimrBlobStorage::TDataCenterState::EXCLUDED);
+            next.SetSchemeBoardReplicaGroup(NStorage::ExpectedSchemeBoardReplicaGroup(config, next));
+            config.Swap(&next);
+            return apply();
+        };
+
+        const auto original = apply();
+        // Delay v2 to all three replicas in DC 0 and one in DC 1. The other five can acknowledge it.
+        const auto fourth = original->RingGroups.front().Rings[3].Replicas.front();
+        THashSet<TActorId> laggingChildren;
+        auto children = runtime.AddObserver<NInternalEvents::TEvRequestDescribe>([&](auto& ev) {
+            const auto& replica = ev->Get()->Replica;
+            if (replica.NodeId() == runtime.GetNodeId(0) || replica == fourth) {
+                laggingChildren.insert(ev->Sender);
+            }
+        });
+        size_t committed = 0;
+        auto commits = runtime.AddObserver<NInternalEvents::TEvCommitResponse>([&](auto&) { ++committed; });
+        auto v1 = GenerateDescribe(path, pathId, 1);
+        v1.SetStatus(NKikimrScheme::StatusSuccess);
+        std::vector<std::pair<TPathId, TTwoPartDescription>> descriptions;
+        descriptions.emplace_back(pathId, TTwoPartDescription("", std::move(v1)));
+        const auto populator = runtime.Register(CreateSchemeBoardPopulator(owner, 1, std::move(descriptions), pathId.LocalPathId + 1));
+        runtime.WaitFor("v1 committed in all nine rings", [&] { return committed == 9; }, timeout);
+        children.Remove();
+        UNIT_ASSERT_VALUES_EQUAL(laggingChildren.size(), 4);
+        TBlockEvents<NInternalEvents::TEvUpdate> delayed(runtime, [&](const auto& ev) {
+            return ev->Sender == populator && laggingChildren.contains(ev->Recipient);
+        });
+        auto v2 = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
+        v2->Record = GenerateDescribe(path, pathId, 2);
+        v2->Record.SetStatus(NKikimrScheme::StatusSuccess);
+        runtime.Send(new IEventHandle(populator, writer, v2.Release(), 0, 2));
+        const auto ack = runtime.GrabEdgeEvent<TUpdateAck>(writer, timeout);
+        UNIT_ASSERT(ack);
+        UNIT_ASSERT_VALUES_EQUAL(ack->Cookie, 2);
+        UNIT_ASSERT_VALUES_EQUAL(ack->Get()->Record.GetVersion(), 2);
+        runtime.WaitFor("four lagging v2 updates", [&] { return delayed.size() == 4; }, timeout);
+
+        // Lose the second DC before the intermediate six replicas receive a snapshot.
+        TBlockEvents<NInternalEvents::TEvRequestDescribe> snapshots(runtime);
+        exclude("2");
+        runtime.WaitFor("six new replicas requesting a snapshot", [&] { return snapshots.size() == 6; }, timeout);
+        snapshots.clear();
+        exclude("1");
+        runtime.WaitFor("three surviving replicas requesting a snapshot", [&] { return snapshots.size() == 3; }, timeout);
+
+        auto retry = runtime.AddObserver<TEvents::TEvGone>([&](auto& ev) {
+            runtime.EnableScheduleForActor(ev->Recipient, true);
+        });
+        const auto subscriber = runtime.Register(CreateSchemeBoardSubscriber(reader, path, owner));
+        auto sync = [&](ui64 cookie) {
+            runtime.Send(new IEventHandle(subscriber, reader, new NInternalEvents::TEvSyncRequest(), 0, cookie), 0, true);
+            const auto response = runtime.GrabEdgeEvent<NInternalEvents::TEvSyncResponse>(reader, timeout);
+            UNIT_ASSERT(response);
+            UNIT_ASSERT_VALUES_EQUAL(response->Cookie, cookie);
+            return response->Get()->Partial;
+        };
+        auto deletions = runtime.AddObserver<TSchemeBoardEvents::TEvNotifyDelete>([&](auto& ev) {
+            if (ev->Recipient == reader) {
+                UNIT_ASSERT_C(!ev->Get()->Strong, "the table exists in the authoritative snapshot");
+            }
+        });
+        TBlockEvents<TSchemeBoardEvents::TEvNotifyUpdate> premature(runtime);
+        UNIT_ASSERT(sync(1));
+        UNIT_ASSERT_C(premature.empty(), "the surviving DC served a description before full sync");
+        premature.Stop();
+
+        THashSet<TActorId> ready;
+        auto notifications = runtime.AddObserver<NInternalEvents::TEvNotify>([&](auto& ev) {
+            if (ev->Recipient == subscriber && !ev->Get()->GetRecord().GetIsDeletion()) {
+                ready.insert(ev->Sender);
+            }
+        });
+        snapshots.Stop().Unblock();
+        const auto update = runtime.GrabEdgeEvent<TSchemeBoardEvents::TEvNotifyUpdate>(reader, timeout);
+        UNIT_ASSERT(update);
+        UNIT_ASSERT_VALUES_EQUAL(update->Get()->PathId, pathId);
+        UNIT_ASSERT_VALUES_EQUAL(update->Get()->DescribeSchemeResult.GetPathDescription().GetSelf().GetPathVersion(), 2);
+        runtime.WaitFor("two ready subscriber proxies", [&] { return ready.size() >= 2; }, timeout);
+        UNIT_ASSERT(!sync(2));
     }
 
     Y_UNIT_TEST(OneRingGroup) {

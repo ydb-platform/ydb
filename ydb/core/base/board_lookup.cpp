@@ -275,7 +275,7 @@ class TBoardLookupActor : public TActorBootstrapped<TBoardLookupActor> {
             case EBoardLookupMode::Majority:
             case EBoardLookupMode::MajorityDoubleTime:
             case EBoardLookupMode::Subscription:
-                replicaGroups.WaitForReplicasToSuccess = msgReplicaGroups.Quorum();
+                replicaGroups.WaitForReplicasToSuccess = msgReplicaGroups.Quorum;
                 break;
             default:
                 Y_ABORT("unsupported mode");

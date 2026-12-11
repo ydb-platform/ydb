@@ -12,22 +12,9 @@
 #define YDB_LOG_THIS_FILE_COMPONENT BS_NODE
 
 namespace NKikimr::NStorage {
-    std::optional<TString> ApplyDataCenterStateStorage(const NKikimrBlobStorage::TStorageConfig& config, TStateStorageInfo& info) {
-        if (!config.GetDataCenterQuorumEnabled()) {
-            return {};
-        }
-        THashSet<TString> excluded;
-        for (const auto& dc : config.GetDataCenterStates().GetDataCenter()) {
-            if (dc.GetState() == NKikimrBlobStorage::TDataCenterState::EXCLUDED) {
-                excluded.insert(dc.GetName());
-            }
-        }
-        THashMap<ui32, TString> dcByNode;
-        for (const auto& node : config.GetAllNodes()) {
-            dcByNode.emplace(node.GetNodeId(), node.GetLocation().GetDataCenter());
-        }
-
-        for (auto& group : info.RingGroups) {
+    namespace {
+        std::optional<TString> ApplyDataCenterRingGroup(TStateStorageInfo::TRingGroup& group, const THashMap<ui32, TString>& dcByNode,
+                const THashSet<TString>& activeDataCenters) {
             THashMap<TString, ui32> ringsPerDc;
             TVector<TString> ringDcs;
             for (const auto& ring : group.Rings) {
@@ -46,9 +33,12 @@ namespace NKikimr::NStorage {
                 ringDcs.emplace_back(std::move(dc));
             }
 
-            const size_t activeDcs = std::ranges::count_if(ringsPerDc, [&](const auto& item) { return !excluded.contains(item.first); });
-            if (activeDcs == ringsPerDc.size()) {
-                continue;
+            const size_t activeDcs = std::ranges::count_if(ringsPerDc, [&](const auto& item) { return activeDataCenters.contains(item.first); });
+            if (activeDataCenters.size() > 2 && activeDcs == ringsPerDc.size()) {
+                return {}; // the excluded DCs do not participate in this ring group
+            }
+            if (activeDataCenters.size() <= 2 && activeDcs != activeDataCenters.size()) {
+                return "DC failover requires State Storage rings in every remaining data center";
             }
             if (!activeDcs || ringsPerDc.size() != 3 || group.NToSelect != group.Rings.size() ||
                     !std::ranges::all_of(ringsPerDc, [&](const auto& item) { return item.second * 3 == group.Rings.size(); })) {
@@ -61,9 +51,11 @@ namespace NKikimr::NStorage {
                 group.MinQuorum = group.Quorum();
             }
             TVector<TStateStorageInfo::TRing> retained;
+            ui32 enabled = 0;
             for (size_t idx : xrange(group.Rings.size())) {
-                if (!excluded.contains(ringDcs[idx])) {
+                if (activeDataCenters.contains(ringDcs[idx])) {
                     auto& ring = group.Rings[idx];
+                    enabled += !ring.IsDisabled;
                     if (group.UseRingIndexForNodeSelection && ring.Replicas.size() > 1) {
                         ring.SelectionIndex = idx;
                     }
@@ -72,22 +64,50 @@ namespace NKikimr::NStorage {
             }
             group.Rings = std::move(retained);
             group.NToSelect = group.Rings.size();
+            // With equal-sized DCs, reaching the original majority in two DCs also requires a majority in each.
+            if (enabled < group.Quorum()) {
+                return TStringBuilder() << "State Storage has " << enabled << " enabled rings in the remaining data centers, but needs "
+                    << group.Quorum() << " for quorum";
+            }
+            return {};
         }
-        return {};
     }
 
-    std::optional<TString> ValidateDataCenterStateStorage(const NKikimrBlobStorage::TStorageConfig& config) {
-        if (config.GetDataCenterQuorumEnabled()) {
-            for (const auto* ss : {&config.GetStateStorageConfig(), &config.GetStateStorageBoardConfig(), &config.GetSchemeBoardConfig()}) {
-                if (auto error = NConfig::ValidateStateStorageConfigLayout("State Storage", *ss)) {
-                    return error;
-                }
-                if (auto error = ApplyDataCenterStateStorage(config, *BuildStateStorageInfo(*ss))) {
+    std::optional<TString> ApplyDataCenterStateStorage(const NKikimrBlobStorage::TStorageConfig& config,
+            std::initializer_list<TIntrusivePtr<TStateStorageInfo>> infos) {
+        if (!config.GetDataCenterQuorumEnabled()) {
+            return {};
+        }
+        THashMap<ui32, TString> dcByNode;
+        THashSet<TString> activeDataCenters;
+        for (const auto& node : config.GetAllNodes()) {
+            const auto& dc = node.GetLocation().GetDataCenter();
+            dcByNode.emplace(node.GetNodeId(), dc);
+            activeDataCenters.insert(dc);
+        }
+        for (const auto& dc : config.GetDataCenterStates().GetDataCenter()) {
+            if (dc.GetState() == NKikimrBlobStorage::TDataCenterState::EXCLUDED) {
+                activeDataCenters.erase(dc.GetName());
+            }
+        }
+        for (const auto& info : infos) {
+            for (auto& group : info->RingGroups) {
+                if (auto error = ApplyDataCenterRingGroup(group, dcByNode, activeDataCenters)) {
                     return error;
                 }
             }
         }
         return {};
+    }
+
+    std::optional<TString> ValidateDataCenterStateStorage(const NKikimrBlobStorage::TStorageConfig& config) {
+        for (const auto* ss : {&config.GetStateStorageConfig(), &config.GetStateStorageBoardConfig(), &config.GetSchemeBoardConfig()}) {
+            if (auto error = NConfig::ValidateStateStorageConfigLayout("State Storage", *ss)) {
+                return error;
+            }
+        }
+        return ApplyDataCenterStateStorage(config, {BuildStateStorageInfo(config.GetStateStorageConfig()),
+            BuildStateStorageBoardInfo(config.GetStateStorageBoardConfig()), BuildSchemeBoardInfo(config.GetSchemeBoardConfig())});
     }
 
     constexpr ui32 defaultReplicasSpecificVolume = 200;

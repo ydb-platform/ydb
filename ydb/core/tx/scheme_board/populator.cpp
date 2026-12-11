@@ -687,7 +687,8 @@ class TPopulator: public TMonitorableActor<TPopulator> {
         const TActorId replicaPopulator = ev->Sender;
         const TActorId replica = ev->Get()->Replica;
 
-        if (ReplicaToReplicaPopulator[replica] != replicaPopulator) {
+        const auto* child = ReplicaToReplicaPopulator.FindPtr(replica);
+        if (!child || *child != replicaPopulator) {
             YDB_LOG_CRIT("Inconsistent replica populator",
                 {"selfId", SelfId()},
                 {"replica", replica},

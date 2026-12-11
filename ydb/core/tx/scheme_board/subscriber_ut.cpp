@@ -714,6 +714,87 @@ Y_UNIT_TEST_SUITE(TSubscriberSinglePathUpdateTest) {
 
 Y_UNIT_TEST_SUITE(TSubscriberSyncQuorumTest) {
 
+    Y_UNIT_TEST(RotatedGroupWaitsForAuthoritativeNotificationQuorum) {
+        for (const bool exists : {false, true}) {
+            TTestBasicRuntime runtime;
+            SetupMinimalRuntime(runtime);
+            const auto edge = runtime.AllocateEdgeActor();
+            const auto timeout = TDuration::Seconds(10);
+            const TPathId pathId(1, 100);
+            const auto info = MakeIntrusive<TStateStorageInfo>(*GetStateStorageInfo(runtime));
+            info->SchemeBoardReplicaGroup = 2;
+            const auto allReplicas = info->SelectAllReplicas();
+            const TVector<TActorId> replicas(allReplicas.begin(), allReplicas.end());
+            UNIT_ASSERT_VALUES_EQUAL(replicas.size(), 3);
+            for (const auto& replica : replicas) {
+                runtime.Send(replica, edge, new TEvStateStorage::TEvUpdateGroupConfig(nullptr, nullptr, info));
+            }
+            runtime.Send(MakeStateStorageProxyID(), edge, new TEvStateStorage::TEvUpdateGroupConfig(nullptr, nullptr, info));
+
+            auto populate = [&](size_t index, ui64 version) {
+                HandshakeReplica(runtime, replicas[index], edge);
+                runtime.Send(replicas[index], edge, GenerateUpdate(GenerateDescribe("/Root/table", pathId, version), 1, 1, !exists));
+                runtime.Send(replicas[index], edge, new NInternalEvents::TEvCommitRequest(1, 1));
+                UNIT_ASSERT(runtime.GrabEdgeEvent<NInternalEvents::TEvCommitResponse>(edge, timeout));
+            };
+            populate(0, 3);
+            const auto subscriber = runtime.Register(CreateSchemeBoardSubscriber(edge, pathId, 1));
+            runtime.EnableScheduleForActor(subscriber, true);
+            // Exercise both a silent group and explicit unavailability while the sync is waiting.
+            TBlockEvents<NInternalEvents::TEvNotify> notifications(runtime, [&](const auto& ev) {
+                return exists && ev->Recipient == subscriber;
+            });
+            runtime.Send(new IEventHandle(subscriber, edge, new NInternalEvents::TEvSyncRequest(), 0, 1), 0, /*viaActorSystem=*/true);
+
+            const auto weak = runtime.GrabEdgeEvent<TEvNotifyDelete>(edge, timeout);
+            UNIT_ASSERT(weak && !weak->Get()->Strong);
+            const auto partial = runtime.GrabEdgeEvent<NInternalEvents::TEvSyncResponse>(edge, timeout);
+            UNIT_ASSERT(partial && partial->Get()->Partial);
+            UNIT_ASSERT_VALUES_EQUAL(partial->Cookie, 1);
+            notifications.Stop().Unblock();
+            UNIT_ASSERT_VALUES_EQUAL(CountEvents<TEvNotifyUpdate>(runtime, false, edge), 0);
+
+            populate(1, 2);
+            if (exists) {
+                const auto update = runtime.GrabEdgeEvent<TEvNotifyUpdate>(edge, timeout);
+                UNIT_ASSERT(update && update->Sender == subscriber);
+                UNIT_ASSERT_VALUES_EQUAL(update->Get()->DescribeSchemeResult.GetPathDescription().GetSelf().GetPathVersion(), 3);
+            } else {
+                const auto deleted = runtime.GrabEdgeEvent<TEvNotifyDelete>(edge, timeout);
+                UNIT_ASSERT(deleted && deleted->Sender == subscriber && deleted->Get()->Strong);
+            }
+            runtime.Send(new IEventHandle(subscriber, edge, new NInternalEvents::TEvSyncRequest(), 0, 2));
+            const auto synced = runtime.GrabEdgeEvent<NInternalEvents::TEvSyncResponse>(edge, timeout);
+            UNIT_ASSERT(synced && !synced->Get()->Partial);
+            UNIT_ASSERT_VALUES_EQUAL(synced->Cookie, 2);
+
+            runtime.Send(replicas[0], edge, new TEvents::TEvPoisonPill());
+            const auto lost = runtime.GrabEdgeEvent<TEvNotifyDelete>(edge, timeout);
+            UNIT_ASSERT(lost && !lost->Get()->Strong);
+        }
+    }
+
+    Y_UNIT_TEST(TwoFailuresPreventFiveOfSixQuorum) {
+        TTestBasicRuntime runtime;
+        SetupMinimalRuntime(runtime, CreateCustomStateStorageSetupper({{.MinQuorum = 5}}, 6));
+        const auto edge = runtime.AllocateEdgeActor();
+        const auto subscriber = runtime.Register(CreateSchemeBoardSubscriber(edge, "TestPath", 1));
+        runtime.GrabEdgeEvent<TSchemeBoardEvents::TEvNotifyDelete>(edge);
+
+        constexpr ui64 cookie = 12345;
+        TBlockEvents<NInternalEvents::TEvSyncVersionResponse> replies(runtime, [&](const auto& ev) {
+            return ev->Recipient == subscriber && ev->Cookie == cookie;
+        });
+        runtime.Send(new IEventHandle(subscriber, edge, new NInternalEvents::TEvSyncRequest(), 0, cookie));
+        runtime.WaitFor("six sync responses", [&] { return replies.size() == 6; }, TDuration::Seconds(10));
+        replies[0]->Get()->Record.SetPartial(true);
+        replies[1]->Get()->Record.SetPartial(true);
+        replies.Unblock(2);
+        const auto partial = runtime.GrabEdgeEvent<NInternalEvents::TEvSyncResponse>(edge, TDuration::Seconds(10));
+        UNIT_ASSERT_VALUES_EQUAL(partial->Cookie, cookie);
+        UNIT_ASSERT(partial->Get()->Partial);
+    }
+
     void TestSyncQuorum(TVector<TStateStorageInfo::TRingGroup>&& ringGroupsConfiguration) {
         TTestBasicRuntime runtime;
         SetupMinimalRuntime(runtime, CreateCustomStateStorageSetupper(ringGroupsConfiguration, ReplicasInRingGroup));

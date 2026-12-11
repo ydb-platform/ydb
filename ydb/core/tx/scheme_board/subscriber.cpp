@@ -478,6 +478,7 @@ public:
 
             hFunc(TSchemeBoardMonEvents::TEvInfoRequest, Handle);
 
+            cFunc(TEvStateStorage::TEvReplicaShutdown::EventType, PassAway);
             cFunc(TEvInterconnect::TEvNodeDisconnected::EventType, PassAway);
             cFunc(TEvents::TEvUndelivered::EventType, PassAway);
             cFunc(TEvents::TEvPoisonPill::EventType, PassAway);
@@ -758,11 +759,12 @@ class TSubscriber: public TMonitorableActor<TDerived> {
     TMap<TActorId, TState>::const_iterator SelectStateImpl() const {
         Y_ABORT_UNLESS(!States.empty());
 
-        auto it = States.begin();
-        auto newest = it;
-
-        while (++it != States.end()) {
-            if (newest->second.LessThan(it->second)) {
+        auto newest = States.end();
+        for (auto it = States.begin(); it != States.end(); ++it) {
+            if (SchemeBoardReplicaGroup && !it->second.Strong) {
+                continue;
+            }
+            if (newest == States.end() || newest->second.LessThan(it->second)) {
                 newest = it;
             }
         }
@@ -770,44 +772,64 @@ class TSubscriber: public TMonitorableActor<TDerived> {
         return newest;
     }
 
-    const TState& SelectState() const {
-        auto it = SelectStateImpl();
-        Y_ABORT_UNLESS(it != States.end());
-        return it->second;
+    enum class ENotificationQuorum { Pending, Ready, Unavailable };
+
+    ENotificationQuorum GetNotificationQuorum() const {
+        bool ready = true;
+        for (const auto& group : ProxyGroups) {
+            ui32 successes = 0;
+            ui32 failures = 0;
+            for (const auto& proxy : group.Proxies) {
+                if (const auto* state = States.FindPtr(proxy.Proxy)) {
+                    if (SchemeBoardReplicaGroup && !state->Strong) {
+                        ++failures;
+                    } else {
+                        ++successes;
+                    }
+                }
+            }
+            if (SchemeBoardReplicaGroup && group.Proxies.size() - failures < group.Quorum) {
+                return ENotificationQuorum::Unavailable;
+            }
+            ready &= successes >= group.Quorum;
+        }
+        return ready ? ENotificationQuorum::Ready : ENotificationQuorum::Pending;
     }
 
-    TNotifyResponse* SelectResponse() {
-        Y_ABORT_UNLESS(IsMajorityReached());
-
-        auto newest = SelectStateImpl();
-        Y_ABORT_UNLESS(newest != States.end());
-
-        auto it = InitialResponses.find(newest->first);
-        Y_ABORT_UNLESS(it != InitialResponses.end());
-
-        return &it->second;
-    }
-
-    bool IsMajorityReached() const {
-        TVector<ui32> responsesByGroup(ProxyGroups.size(), 0);
-        for (const auto& [proxy, _] : InitialResponses) {
-            if (const auto* groupIdx = ProxyToGroupMap.FindPtr(proxy)) {
-                responsesByGroup[*groupIdx]++;
-            } else {
-                YDB_LOG_NOTICE("Previously received response sender is currently unknown",
-                    {"sender", proxy});
-            }
+    void ReportUnavailable() {
+        QuorumWaitCookie = 0;
+        if (!State || State->Strong) {
+            State = TState();
+            State->Deleted = true;
+            this->Send(Owner, new TSchemeBoardEvents::TEvNotifyDelete(Path, false));
         }
-        for (size_t groupIdx : xrange(ProxyGroups.size())) {
-            if (responsesByGroup[groupIdx] < ProxyGroups[groupIdx].Quorum) {
-                return false;
-            }
+        if (CurrentSyncRequest) {
+            this->Send(Owner, new NInternalEvents::TEvSyncResponse(Path, true), 0, CurrentSyncRequest);
+            CurrentSyncRequest = 0;
+            PendingSync.clear();
+            ReceivedSync.clear();
         }
-        return true;
+        if (DelayedSyncRequest) {
+            this->Send(Owner, new NInternalEvents::TEvSyncResponse(Path, true), 0, DelayedSyncRequest);
+            DelayedSyncRequest = 0;
+        }
     }
 
     void EnqueueSyncRequest(NInternalEvents::TEvSyncRequest::TPtr& ev) {
         DelayedSyncRequest = Max(DelayedSyncRequest, ev->Cookie);
+    }
+
+    void StartQuorumWaitTimeout() {
+        if (SchemeBoardReplicaGroup && DelayedSyncRequest && !QuorumWaitCookie) {
+            QuorumWaitCookie = DelayedSyncRequest;
+            this->Schedule(TDuration::Seconds(5), new TEvents::TEvWakeup(QuorumWaitCookie));
+        }
+    }
+
+    void Handle(TEvents::TEvWakeup::TPtr& ev) {
+        if (QuorumWaitCookie && ev->Get()->Tag == QuorumWaitCookie) {
+            ReportUnavailable();
+        }
     }
 
     bool MaybeRunVersionSync() {
@@ -819,6 +841,7 @@ class TSubscriber: public TMonitorableActor<TDerived> {
 
         CurrentSyncRequest = DelayedSyncRequest;
         DelayedSyncRequest = 0;
+        QuorumWaitCookie = 0;
 
         Y_ABORT_UNLESS(PendingSync.empty());
         for (const auto& proxyGroup : ProxyGroups) {
@@ -854,18 +877,34 @@ class TSubscriber: public TMonitorableActor<TDerived> {
         TNotifyResponse notifyResponse = TNotifyResponse::FromNotify(std::move(*ev->Get()->MutableRecord()));
         TNotifyResponse* selectedNotify = &notifyResponse;
 
+        const bool collectResponses = SchemeBoardReplicaGroup || GetNotificationQuorum() != ENotificationQuorum::Ready;
         States[ev->Sender] = TState::FromNotify(notifyResponse);
-        if (!IsMajorityReached()) {
-            InitialResponses[ev->Sender] = std::move(notifyResponse);
-            if (IsMajorityReached()) {
-                MaybeRunVersionSync();
-                selectedNotify = SelectResponse();
-            } else {
+        if (collectResponses) {
+            // Rotated groups can lose and regain a ready quorum as replicas finish populating or reconnect.
+            Responses[ev->Sender] = std::move(notifyResponse);
+            switch (GetNotificationQuorum()) {
+            case ENotificationQuorum::Pending:
+                if (SchemeBoardReplicaGroup && State && State->Strong) {
+                    ReportUnavailable();
+                }
                 return;
+            case ENotificationQuorum::Unavailable:
+                ReportUnavailable();
+                return;
+            case ENotificationQuorum::Ready:
+                break;
+            }
+            if (!CurrentSyncRequest) {
+                MaybeRunVersionSync();
             }
         }
 
-        const TState& newestState = SelectState();
+        const auto newest = SelectStateImpl();
+        Y_ABORT_UNLESS(newest != States.end());
+        if (collectResponses) {
+            selectedNotify = &Responses.at(newest->first);
+        }
+        const TState& newestState = newest->second;
         TString reason;
 
         if (!State) {
@@ -930,9 +969,19 @@ class TSubscriber: public TMonitorableActor<TDerived> {
             YDB_LOG_TRACE("Pending sync");
             return;
         }
-        if (!IsMajorityReached()) {
-            YDB_LOG_TRACE("Haven't reached the majority");
+        switch (GetNotificationQuorum()) {
+        case ENotificationQuorum::Unavailable:
+            ReportUnavailable();
             return;
+        case ENotificationQuorum::Pending:
+            if (SchemeBoardReplicaGroup && State && !State->Strong) {
+                ReportUnavailable();
+            } else {
+                StartQuorumWaitTimeout();
+            }
+            return;
+        case ENotificationQuorum::Ready:
+            break;
         }
 
         Y_ABORT_UNLESS(MaybeRunVersionSync());
@@ -998,43 +1047,28 @@ class TSubscriber: public TMonitorableActor<TDerived> {
             }
         }
         bool syncIsComplete = true;
+        bool syncFailed = false;
         for (size_t groupIdx : xrange(ProxyGroups.size())) {
             const ui32 size = ProxyGroups[groupIdx].Proxies.size();
             const ui32 quorum = ProxyGroups[groupIdx].Quorum;
-            if (successesByGroup[groupIdx] < quorum && failuresByGroup[groupIdx] < quorum &&
-                    successesByGroup[groupIdx] + failuresByGroup[groupIdx] < size) {
-                YDB_LOG_DEBUG("Sync is in progress",
+            if (size - failuresByGroup[groupIdx] < quorum) {
+                YDB_LOG_NOTICE("Sync quorum is unreachable",
                     {"cookie", ev->Cookie},
                     {"group", groupIdx},
                     {"size", size},
                     {"quorum", quorum},
                     {"successes", successesByGroup[groupIdx]},
                     {"failures", failuresByGroup[groupIdx]});
-                return;
+                syncFailed = true;
+                break;
             }
             syncIsComplete &= successesByGroup[groupIdx] >= quorum;
-            const auto finalMessage = TStringBuilder() << "Sync is done in the ring group"
-                << ": cookie# " << ev->Cookie
-                << ", ring group# " << groupIdx
-                << ", size# " << size
-                << ", quorum# " << quorum
-                << ", successes# " << successesByGroup[groupIdx]
-                << ", failures# " << failuresByGroup[groupIdx]
-                << ", partial# " << !syncIsComplete;
-            if (syncIsComplete) {
-                YDB_LOG_DEBUG("Dump logPrefix, SelfId, path, finalMessage",
-                    {"finalMessage", finalMessage});
-            } else {
-                YDB_LOG_NOTICE("Dump logPrefix, SelfId, path, finalMessage",
-                    {"finalMessage", finalMessage});
-            }
         }
-        if (!syncIsComplete) {
-            YDB_LOG_WARN("Sync is incomplete in one of the ring groups",
-                {"cookie", ev->Cookie});
+        if (!syncFailed && !syncIsComplete) {
+            return;
         }
 
-        this->Send(Owner, new NInternalEvents::TEvSyncResponse(Path, !syncIsComplete), 0, ev->Cookie);
+        this->Send(Owner, new NInternalEvents::TEvSyncResponse(Path, syncFailed), 0, ev->Cookie);
 
         CurrentSyncRequest = 0;
         PendingSync.clear();
@@ -1076,7 +1110,14 @@ class TSubscriber: public TMonitorableActor<TDerived> {
         ProxyToGroupMap.clear();
         ProxyGroups.clear();
         States.clear();
-        InitialResponses.clear();
+        Responses.clear();
+        if (ev->Get()->SchemeBoardReplicaGroup && ev->Get()->SchemeBoardReplicaGroup != SchemeBoardReplicaGroup && State && State->Strong) {
+            this->Send(Owner, new TSchemeBoardEvents::TEvNotifyDelete(Path, false));
+        }
+        SchemeBoardReplicaGroup = ev->Get()->SchemeBoardReplicaGroup;
+        if (!SchemeBoardReplicaGroup) {
+            QuorumWaitCookie = 0;
+        }
         State.Clear();
         PendingSync.clear();
         ReceivedSync.clear();
@@ -1090,7 +1131,7 @@ class TSubscriber: public TMonitorableActor<TDerived> {
                 continue;
             }
             auto& proxyGroup = ProxyGroups.emplace_back();
-            proxyGroup.Quorum = replicaGroup.Quorum();
+            proxyGroup.Quorum = replicaGroup.Quorum;
             proxyGroup.Proxies.reserve(replicaGroup.Replicas.size());
             for (size_t i = 0; i < replicaGroup.Replicas.size(); ++i) {
                 auto& proxy = proxyGroup.Proxies.emplace_back();
@@ -1110,6 +1151,7 @@ class TSubscriber: public TMonitorableActor<TDerived> {
             }
         }
 
+        StartQuorumWaitTimeout();
         this->Become(&TDerived::StateWork);
     }
 
@@ -1250,6 +1292,7 @@ public:
             hFunc(NInternalEvents::TEvNotify, Handle);
             hFunc(NInternalEvents::TEvSyncRequest, Handle); // from owner (cache)
             hFunc(NInternalEvents::TEvSyncVersionResponse, Handle); // from proxies
+            hFunc(TEvents::TEvWakeup, Handle);
 
             hFunc(TSchemeBoardMonEvents::TEvInfoRequest, Handle);
 
@@ -1279,11 +1322,13 @@ private:
     THashMap<TActorId, ui32> ProxyToGroupMap;
     TVector<TProxyGroup> ProxyGroups;
     TMap<TActorId, TState> States;
-    TMap<TActorId, TNotifyResponse> InitialResponses;
+    TMap<TActorId, TNotifyResponse> Responses;
     TMaybe<TState> State;
+    ui32 SchemeBoardReplicaGroup = 0;
 
     ui64 DelayedSyncRequest;
     ui64 CurrentSyncRequest;
+    ui64 QuorumWaitCookie = 0;
     TSet<TActorId> PendingSync;
     TMap<TActorId, bool> ReceivedSync;
 

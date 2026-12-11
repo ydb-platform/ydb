@@ -611,6 +611,7 @@ struct TStateStorageInfo : public TThrRefBase {
     ui64 ClusterStateGeneration;
     ui64 ClusterStateGuid;
     ui32 StateStorageVersion;
+    ui32 SchemeBoardReplicaGroup = 0;
     TVector<ui32> CompatibleVersions;
 
     void SelectReplicas(ui64 tabletId, TSelection *selection, ui32 ringGroupIdx) const;
@@ -660,6 +661,7 @@ ui64 GetSchemeBoardSelectionKey(const TPathId& pathId);
 TIntrusivePtr<TStateStorageInfo> BuildStateStorageInfo(const NKikimrConfig::TStateStorageConfig& config);
 TIntrusivePtr<TStateStorageInfo> BuildStateStorageBoardInfo(const NKikimrConfig::TStateStorageConfig& config);
 TIntrusivePtr<TStateStorageInfo> BuildSchemeBoardInfo(const NKikimrConfig::TStateStorageConfig& config);
+TIntrusivePtr<TStateStorageInfo> BuildSchemeBoardInfoForReplicaGroup(const NKikimrConfig::TStateStorageConfig& config, ui32 replicaGroup);
 void BuildStateStorageInfos(const NKikimrConfig::TStateStorageConfig& config,
     TIntrusivePtr<TStateStorageInfo> &stateStorageInfo,
     TIntrusivePtr<TStateStorageInfo> &boardInfo,

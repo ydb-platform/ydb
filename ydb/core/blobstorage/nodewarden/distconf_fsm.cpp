@@ -396,7 +396,13 @@ namespace NKikimr::NStorage {
                         && std::ranges::any_of(item.GetDisks(), [&](const auto& disk) {
                         return !capableNodes.contains(TNodeIdentifier(disk.GetNodeId()));
                     })) {
-                    return {.ErrorReason = "A data center proposal was reported by a node without data center quorum support"};
+                    // Committed records were scanned first. An old node can retain a proposed copy
+                    // after publication or after a newer configuration superseded it.
+                    const auto it = persistentConfigs.find(config);
+                    if (config.GetGeneration() >= maxSeenGeneration &&
+                            (it == persistentConfigs.end() || it->second.HavingDisksCommitted.empty())) {
+                        return {.ErrorReason = "A data center proposal was reported by a node without data center quorum support"};
+                    }
                 }
                 const auto [it, inserted] = persistentConfigs.try_emplace(config);
                 bootstrapProposalSeen |= !isCommitted && IsBootstrapProposition(config) && item.DisksSize();
@@ -876,8 +882,8 @@ namespace NKikimr::NStorage {
     }
 
     bool TDistributedConfigKeeper::IsPropositionCurrent(const TProposition& proposition) const {
-        if (proposition.RecoveryProposition) {
-            return !Binding && (Scepter || IsBridged())
+        if (proposition.Mode != EPropositionMode::Normal) {
+            return !Binding && (Scepter || IsBridged() || proposition.Mode == EPropositionMode::ResumeDataCenterFailover)
                 && proposition.ConfigRecoveryGeneration == ConfigRecoveryGeneration;
         }
         return IsBridged() || ((!ConfigRecoveryRequired || IsConflictingGenerationAdvance(proposition))
@@ -941,7 +947,7 @@ namespace NKikimr::NStorage {
                 return IssueScatterTask(TScatterTaskOriginFsm{}, std::move(task), targets);
             }
             // apply configuration and spread it
-            if (advancesConflict || proposition.RecoveryProposition) {
+            if (advancesConflict || proposition.Mode != EPropositionMode::Normal) {
                 ConfigRecoveryRequired = false;
             }
             ApplyCommittedStorageConfig(proposition.StorageConfig);
@@ -957,7 +963,7 @@ namespace NKikimr::NStorage {
                 {"error", err.Str()});
             const char *reason = proposition.Committing ? "no quorum for config commit:" : "no quorum for ProposedStorageConfig:";
             finishWithError(TStringBuilder() << reason << err.Str(), /*noQuorum=*/ true);
-            if (proposition.RecoveryProposition) {
+            if (proposition.Mode != EPropositionMode::Normal) {
                 ScheduleConfigRecovery();
             }
         }
@@ -1551,13 +1557,26 @@ namespace NKikimr::NStorage {
         }
     }
 
+    std::optional<TString> TDistributedConfigKeeper::PrepareProposition(NKikimrBlobStorage::TStorageConfig& config,
+            const NKikimrBlobStorage::TStorageConfig& parent, bool mindPrev) {
+        if (auto error = TransformConfigBeforeCommit(&config, parent)) {
+            return error;
+        }
+        SetStorageConfigParent(config, parent);
+        if (!mindPrev && parent.GetDataCenterQuorumEnabled() && config.GetDataCenterQuorumEnabled()) {
+            config.MutablePrevConfig()->SetSingleDataCenterFailover(true);
+        }
+        UpdateFingerprint(&config);
+        return std::nullopt;
+    }
+
     std::optional<TString> TDistributedConfigKeeper::StartProposition(NKikimrBlobStorage::TStorageConfig *configToPropose,
             TStorageConfigPtr propositionBase, TActorId actorId, bool mindPrev,
-            bool advancesConflictingGeneration, bool recoveryProposition) {
+            bool advancesConflictingGeneration, EPropositionMode mode) {
         // ensure we are not proposing any other config right now
         Y_ABORT_UNLESS(!CurrentProposition);
 
-        if (recoveryProposition) {
+        if (mode != EPropositionMode::Normal) {
             if (!CheckFingerprint(*configToPropose)) {
                 return "Recovery proposition fingerprint is incorrect";
             }
@@ -1582,15 +1601,9 @@ namespace NKikimr::NStorage {
                 configToPropose->SetGeneration(Max(configToPropose->GetGeneration(), observedGeneration + 1));
             }
 
-            if (auto error = TransformConfigBeforeCommit(configToPropose, *propositionBase)) {
+            if (auto error = PrepareProposition(*configToPropose, *propositionBase, mindPrev)) {
                 return error;
             }
-
-            SetStorageConfigParent(*configToPropose, *propositionBase);
-            if (!mindPrev && propositionBase->GetDataCenterQuorumEnabled() && configToPropose->GetDataCenterQuorumEnabled()) {
-                configToPropose->MutablePrevConfig()->SetSingleDataCenterFailover(true);
-            }
-            UpdateFingerprint(configToPropose);
         }
 
 #define VALIDATE_SELECTION(NAME) \
@@ -1612,7 +1625,7 @@ namespace NKikimr::NStorage {
             {"actorId", actorId});
 
         if (!propositionBase) {
-            Y_ABORT_UNLESS(recoveryProposition && RequiresCommitBarrier(*configToPropose));
+            Y_ABORT_UNLESS(mode != EPropositionMode::Normal && RequiresCommitBarrier(*configToPropose));
             if (auto error = ValidateConfig(*configToPropose)) {
                 return error;
             }
@@ -1634,7 +1647,7 @@ namespace NKikimr::NStorage {
             .MindPrev = mindPrev,
             .ConfigRecoveryGeneration = ConfigRecoveryGeneration,
             .AdvancesConflictingGeneration = advancesConflictingGeneration,
-            .RecoveryProposition = recoveryProposition,
+            .Mode = mode,
         });
 
         Y_ABORT_UNLESS(StorageConfig);

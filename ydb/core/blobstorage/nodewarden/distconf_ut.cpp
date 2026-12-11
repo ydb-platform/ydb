@@ -429,6 +429,29 @@ Y_UNIT_TEST_SUITE(TDistconfNodeRoleTest) {
         UNIT_ASSERT_STRING_CONTAINS(*NStorage::ValidateConfigUpdate(current, next), "cannot be removed");
     }
 
+    Y_UNIT_TEST(SchemeBoardReplicaGroupFollowsDataCenterQuorumChanges) {
+        NKikimrBlobStorage::TStorageConfig normal;
+        auto two = normal;
+        auto* dc = two.MutableDataCenterStates()->AddDataCenter();
+        dc->SetName("dc-3");
+        dc->SetState(NKikimrBlobStorage::TDataCenterState::EXCLUDED);
+        two.SetDataCenterQuorumEnabled(true);
+        UNIT_ASSERT_VALUES_EQUAL(NStorage::ExpectedSchemeBoardReplicaGroup(normal, two), 2);
+        two.SetSchemeBoardReplicaGroup(2);
+        UNIT_ASSERT_VALUES_EQUAL(NStorage::ExpectedSchemeBoardReplicaGroup(two, two), 2);
+        auto solo = two;
+        dc = solo.MutableDataCenterStates()->AddDataCenter();
+        dc->SetName("dc-2");
+        dc->SetState(NKikimrBlobStorage::TDataCenterState::EXCLUDED);
+        UNIT_ASSERT_VALUES_EQUAL(NStorage::ExpectedSchemeBoardReplicaGroup(two, solo), 3);
+        solo.SetSchemeBoardReplicaGroup(3);
+        UNIT_ASSERT_VALUES_EQUAL(NStorage::ExpectedSchemeBoardReplicaGroup(solo, two), 4);
+        two.SetSchemeBoardReplicaGroup(4);
+        UNIT_ASSERT_VALUES_EQUAL(NStorage::ExpectedSchemeBoardReplicaGroup(two, normal), 5);
+        normal.SetSchemeBoardReplicaGroup(5);
+        UNIT_ASSERT_VALUES_EQUAL(NStorage::ExpectedSchemeBoardReplicaGroup(normal, normal), 5);
+    }
+
     Y_UNIT_TEST(DataCenterQuorumsAfterSequentialFailure) {
         auto config = MakeStorageConfig(7, 2, {1, 2, 3}, TBlobStorageGroupType::ErasureMirror3dc);
         // A and B have three config drives each. Only the first drive in each hosts a static realm.
@@ -3514,6 +3537,19 @@ selector_config: []
             }
         }
 
+        void AddDataCenterStateStorage() {
+            for (auto *ss : {Config.MutableStateStorageConfig(), Config.MutableStateStorageBoardConfig(),
+                             Config.MutableSchemeBoardConfig()}) {
+                ss->SetSSId(1);
+                auto *rings = ss->AddRingGroups();
+                rings->SetNToSelect(3);
+                for (ui32 nodeId : {1, 2, 3}) {
+                    rings->AddRing()->AddNode(nodeId);
+                }
+            }
+            NStorage::TDistributedConfigKeeper::UpdateFingerprint(&Config);
+        }
+
         TString MakeReplacementYaml(const NKikimrBlobStorage::TStorageConfig& config, ui64 version,
                                     TStringBuf erasure, bool automaticSchemeBoard = true) const {
             TStringBuilder yaml;
@@ -4737,16 +4773,7 @@ selector_config: []
         using TRole = NKikimrBlobStorage::TDataCenterState;
         TCommitConfirmationFixture fixture;
         fixture.UseMirror3dcGroup();
-        for (auto *ss : {fixture.Config.MutableStateStorageConfig(), fixture.Config.MutableStateStorageBoardConfig(),
-                         fixture.Config.MutableSchemeBoardConfig()}) {
-            ss->SetSSId(1);
-            auto *rings = ss->AddRingGroups();
-            rings->SetNToSelect(3);
-            for (ui32 nodeId : {1, 2, 3}) {
-                rings->AddRing()->AddNode(nodeId);
-            }
-        }
-        NStorage::TDistributedConfigKeeper::UpdateFingerprint(&fixture.Config);
+        fixture.AddDataCenterStateStorage();
         for (ui32 node : {1, 2, 3}) {
             *fixture.Metadata(node).MutableCommittedStorageConfig() = fixture.Config;
         }
@@ -4758,10 +4785,12 @@ selector_config: []
         dc->SetState(TRole::EXCLUDED);
         UNIT_ASSERT(NStorage::ApplyStaticDataCenterStates(&prepared, states));
         prepared.SetDataCenterQuorumEnabled(true);
+        prepared.SetSchemeBoardReplicaGroup(2);
         NStorage::TDistributedConfigKeeper::UpdateFingerprint(&prepared);
         auto rejoin = MakeNextConfig(prepared, 3);
         UNIT_ASSERT(NStorage::ApplyStaticDataCenterStates(&rejoin, {}));
         rejoin.SetDataCenterQuorumEnabled(false);
+        rejoin.SetSchemeBoardReplicaGroup(3);
         NStorage::TDistributedConfigKeeper::UpdateFingerprint(&rejoin);
         for (bool dc2Voted : {false, true}) {
             auto responses = MakeCollectedConfigs(fixture.Config);
@@ -4794,7 +4823,48 @@ selector_config: []
         }
     }
 
-    enum class EDataCenterRecoveryTest { Prepared, Unprepared, ConflictingCommit, OutstandingProposal };
+    Y_UNIT_TEST(DataCenterRecoveryIgnoresLegacyProposalAfterPublication) {
+        TCommitConfirmationFixture fixture;
+        fixture.UseMirror3dcGroup();
+        fixture.AddDataCenterStateStorage();
+        for (ui32 node : {1, 2, 3}) {
+            *fixture.Metadata(node).MutableCommittedStorageConfig() = fixture.Config;
+        }
+        fixture.Start();
+        auto proposal = MakeNextConfig(fixture.Config);
+        NKikimrBlobStorage::TDataCenterStates states;
+        auto *dc = states.AddDataCenter();
+        dc->SetName("dc-3");
+        dc->SetState(NKikimrBlobStorage::TDataCenterState::EXCLUDED);
+        UNIT_ASSERT(NStorage::ApplyStaticDataCenterStates(&proposal, states));
+        proposal.SetDataCenterQuorumEnabled(true);
+        proposal.SetSchemeBoardReplicaGroup(2);
+        NStorage::TDistributedConfigKeeper::UpdateFingerprint(&proposal);
+        const auto next = MakeNextConfig(proposal, proposal.GetGeneration() + 1);
+        for (const auto* published : {&std::as_const(fixture.Config), &std::as_const(proposal), &next}) {
+            auto collected = MakeCollectedConfigs(fixture.Config, {1, 2});
+            collected.MutableNodes(0)->SetSupportsDataCenterQuorum(true);
+            auto* old = collected.AddNodes();
+            *old->MutableBaseConfig() = collected.GetNodes(0).GetBaseConfig();
+            *old->AddNodeIds() = fixture.Config.GetAllNodes(2);
+            AddCollectedConfig(collected, *published, {1, 2});
+            AddCollectedConfig(collected, proposal, {3}, false);
+            for (auto& disk : *collected.MutableCommittedConfigs(0)->MutableDisks()) {
+                disk.SetGuid(disk.GetNodeId().GetNodeId() * 1000 + 1);
+            }
+            const auto result = ProcessCollectedConfigs(fixture, collected, true);
+            if (published == &fixture.Config) {
+                UNIT_ASSERT(result.ErrorReason);
+            } else {
+                UNIT_ASSERT_C(!result.ErrorReason && result.RecoveredConfig, result.ErrorReason.value_or(""));
+                UNIT_ASSERT_VALUES_EQUAL(result.RecoveredConfig->GetFingerprint(), published->GetFingerprint());
+            }
+        }
+    }
+
+    enum class EDataCenterRecoveryTest {
+        Prepared, Unprepared, ConflictingCommit, OutstandingProposal, AfterPrepare, AfterCommitMarker, DifferentProposal
+    };
 
     void CheckSingleDataCenterRecovery(EDataCenterRecoveryTest scenario) {
         using TResult = NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult;
@@ -4802,20 +4872,11 @@ selector_config: []
         TCommitConfirmationFixture fixture;
         fixture.UseMirror3dcGroup();
         auto& runtime = fixture.Runtime;
-        for (auto *ss : {fixture.Config.MutableStateStorageConfig(), fixture.Config.MutableStateStorageBoardConfig(),
-                         fixture.Config.MutableSchemeBoardConfig()}) {
-            ss->SetSSId(1);
-            auto *rings = ss->AddRingGroups();
-            rings->SetNToSelect(3);
-            for (ui32 nodeId : {1, 2, 3}) {
-                rings->AddRing()->AddNode(nodeId);
-            }
-        }
-        NStorage::TDistributedConfigKeeper::UpdateFingerprint(&fixture.Config);
+        fixture.AddDataCenterStateStorage();
         fixture.Metadata(1).MutableCommittedStorageConfig()->CopyFrom(fixture.Config);
         runtime.Start();
         // Only DC1 has a running keeper. Its applied configuration still describes three active DCs.
-        const auto keeper = RegisterKeeper(runtime, fixture.Config, 1, fixture.State);
+        auto keeper = RegisterKeeper(runtime, fixture.Config, 1, fixture.State);
         runtime.RegisterService(MakeTabletResolverID(), runtime.Register(new TIgnoreActor, 1));
         UNIT_ASSERT(SimUntil(runtime, [&] {
             const auto it = fixture.State.NodeWardenConfigs.find(1);
@@ -4833,22 +4894,42 @@ selector_config: []
         group->SetMirror3dcState(NKikimrBlobStorage::TGroupState::DC_FAILURE_INV1);
         group->MutableRings(2)->SetState(TRole::EXCLUDED);
         published.SetDataCenterQuorumEnabled(scenario != EDataCenterRecoveryTest::Unprepared);
+        if (published.GetDataCenterQuorumEnabled()) {
+            published.SetSchemeBoardReplicaGroup(2);
+        }
+        const bool interrupted = scenario == EDataCenterRecoveryTest::AfterPrepare || scenario == EDataCenterRecoveryTest::AfterCommitMarker
+            || scenario == EDataCenterRecoveryTest::DifferentProposal;
+        if (interrupted) {
+            published.MutableSelfManagementConfig()->SetEnableDistconfCommitBarrier(true);
+        }
         if (scenario == EDataCenterRecoveryTest::ConflictingCommit) {
             published.SetGeneration(fixture.Config.GetGeneration());
         }
         NStorage::TDistributedConfigKeeper::UpdateFingerprint(&published);
         fixture.Metadata(1).MutableCommittedStorageConfig()->CopyFrom(published);
+        TString pendingFingerprint;
         if (scenario == EDataCenterRecoveryTest::OutstandingProposal) {
             // DC2 may have accepted the same successor. Its disappearance cannot cancel that proposal.
             *fixture.Metadata(1).MutableProposedStorageConfig() = MakeNextConfig(published, published.GetGeneration() + 1);
         }
 
-        const auto edge = runtime.AllocateEdgeActor(1);
+        auto edge = runtime.AllocateEdgeActor(1);
         std::optional<TResult> result;
         ui32 reads = 0;
         ui32 snapshots = 0;
+        bool interruptWriteAck = interrupted;
         runtime.FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
             SetMetadataDiskGuid(nodeId, *ev);
+            if (interruptWriteAck && ev->GetTypeRewrite() == NStorage::TEvNodeWardenWriteMetadataResult::EventType) {
+                const auto& record = fixture.Metadata(1);
+                const auto& pending = record.GetProposedStorageConfig();
+                const bool commitPending = record.GetCommitPendingFingerprint() == pending.GetFingerprint();
+                if (pending.GetGeneration() > published.GetGeneration()
+                        && (scenario != EDataCenterRecoveryTest::AfterCommitMarker || commitPending)) {
+                    pendingFingerprint = pending.GetFingerprint();
+                    return false;
+                }
+            }
             reads += ev->GetTypeRewrite() == NStorage::TEvNodeWardenReadMetadata::EventType;
             if (CaptureInvokeResult(*ev, edge, result)) {
                 return false;
@@ -4875,24 +4956,52 @@ selector_config: []
             change->SetName("dc-2");
             change->SetFailed(true);
             runtime.Send(new IEventHandle(keeper, edge, request.release()), 1);
-            UNIT_ASSERT(SimUntil(runtime, [&] { return result.has_value(); }));
         };
+        if (interrupted) {
+            failSecondDc();
+            UNIT_ASSERT(SimUntil(runtime, [&] { return !pendingFingerprint.empty(); }));
+            UNIT_ASSERT_VALUES_EQUAL(fixture.Metadata(1).GetCommittedStorageConfig().GetFingerprint(), published.GetFingerprint());
+            interruptWriteAck = false;
+            runtime.StopNode(1);
+            fixture.State.NodeWardenConfigs.erase(1);
+            if (scenario == EDataCenterRecoveryTest::DifferentProposal) {
+                // Same parent and DC transition, but this proposal carries another change.
+                auto *pending = fixture.Metadata(1).MutableProposedStorageConfig();
+                pending->MutableSelfManagementConfig()->SetAutomaticBootstrap(false);
+                NStorage::TDistributedConfigKeeper::UpdateFingerprint(pending);
+            }
+            runtime.StartNode(1);
+            keeper = RegisterKeeper(runtime, fixture.Config, 1, fixture.State);
+            runtime.RegisterService(MakeTabletResolverID(), runtime.Register(new TIgnoreActor, 1));
+            edge = runtime.AllocateEdgeActor(1);
+            UNIT_ASSERT(SimUntil(runtime, [&] {
+                const auto it = fixture.State.NodeWardenConfigs.find(1);
+                return it != fixture.State.NodeWardenConfigs.end() && it->second && it->second->GetFingerprint() == published.GetFingerprint();
+            }));
+        }
         failSecondDc();
+        UNIT_ASSERT(SimUntil(runtime, [&] { return result.has_value(); }));
         UNIT_ASSERT(reads);
         const auto& committed = fixture.Metadata(1).GetCommittedStorageConfig();
-        if (scenario != EDataCenterRecoveryTest::Prepared) {
+        if (scenario != EDataCenterRecoveryTest::Prepared && scenario != EDataCenterRecoveryTest::AfterPrepare
+                && scenario != EDataCenterRecoveryTest::AfterCommitMarker) {
             UNIT_ASSERT_C(result->GetStatus() == TResult::NO_QUORUM, result->DebugString());
             UNIT_ASSERT_VALUES_EQUAL(committed.GetFingerprint(), published.GetFingerprint());
             UNIT_ASSERT_VALUES_EQUAL(snapshots, 0);
             return;
         }
         UNIT_ASSERT_C(result->GetStatus() == TResult::OK, result->DebugString());
+        if (interrupted) {
+            UNIT_ASSERT_VALUES_EQUAL(committed.GetFingerprint(), pendingFingerprint);
+        }
         UNIT_ASSERT_VALUES_EQUAL(committed.GetPrevConfig().GetFingerprint(), published.GetFingerprint());
         UNIT_ASSERT(committed.GetSelfManagementConfig().GetAutomaticBootstrap());
         UNIT_ASSERT_VALUES_EQUAL(committed.GetDataCenterStates().DataCenterSize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(committed.GetSchemeBoardReplicaGroup(), 3);
         UNIT_ASSERT_VALUES_EQUAL(snapshots, 1);
         const auto fingerprint = committed.GetFingerprint();
         failSecondDc();
+        UNIT_ASSERT(SimUntil(runtime, [&] { return result.has_value(); }));
         UNIT_ASSERT_C(result->GetStatus() == TResult::OK, result->DebugString());
         UNIT_ASSERT_VALUES_EQUAL(fixture.Metadata(1).GetCommittedStorageConfig().GetFingerprint(), fingerprint);
         UNIT_ASSERT_VALUES_EQUAL(snapshots, 2);
@@ -4912,6 +5021,12 @@ selector_config: []
 
     Y_UNIT_TEST(DataCenterFailoverPreservesOutstandingProposal) {
         CheckSingleDataCenterRecovery(EDataCenterRecoveryTest::OutstandingProposal);
+    }
+
+    Y_UNIT_TEST(DataCenterFailoverResumesInterruptedCommit) {
+        CheckSingleDataCenterRecovery(EDataCenterRecoveryTest::AfterPrepare);
+        CheckSingleDataCenterRecovery(EDataCenterRecoveryTest::AfterCommitMarker);
+        CheckSingleDataCenterRecovery(EDataCenterRecoveryTest::DifferentProposal);
     }
 
     Y_UNIT_TEST(StaticGroupResumesRepairFromCommittedConfigAndPromotesOnce) {
@@ -13206,7 +13321,7 @@ Y_UNIT_TEST_SUITE(TDistconfGenerateConfigTest) {
             item->SetName(dc);
             item->SetState(NKikimrBlobStorage::TDataCenterState::EXCLUDED);
             auto info = BuildStateStorageInfo(ss);
-            const auto error = NStorage::ApplyDataCenterStateStorage(config, *info);
+            const auto error = NStorage::ApplyDataCenterStateStorage(config, {info});
             UNIT_ASSERT_C(!error, error.value_or(""));
             return info;
         };
@@ -13229,7 +13344,52 @@ Y_UNIT_TEST_SUITE(TDistconfGenerateConfigTest) {
         }
         group.SetNToSelect(5);
         auto invalid = BuildStateStorageInfo(ss);
-        UNIT_ASSERT(NStorage::ApplyDataCenterStateStorage(config, *invalid));
+        UNIT_ASSERT(NStorage::ApplyDataCenterStateStorage(config, {invalid}));
+    }
+
+    Y_UNIT_TEST(DataCenterFailoverValidatesEveryStateStorageLayoutBeforeFirstExclusion) {
+        NKikimrBlobStorage::TStorageConfig config;
+        config.SetDataCenterQuorumEnabled(true);
+        auto* excluded = config.MutableDataCenterStates()->AddDataCenter();
+        excluded->SetName("C");
+        excluded->SetState(NKikimrBlobStorage::TDataCenterState::EXCLUDED);
+
+        NKikimrConfig::TStateStorageConfig layout;
+        layout.SetSSId(1);
+        auto* group = layout.AddRingGroups();
+        group->SetNToSelect(9);
+        for (const char* dc : {"A", "B", "C"}) {
+            for (ui32 i = 0; i < 3; ++i) {
+                const ui32 nodeId = config.AllNodesSize() + 1;
+                auto* node = config.AddAllNodes();
+                node->SetNodeId(nodeId);
+                node->MutableLocation()->SetDataCenter(dc);
+                group->AddRing()->AddNode(nodeId);
+            }
+        }
+
+        // A+B can supply five votes with one disabled ring in A; A alone can still supply two.
+        group->MutableRing(0)->SetIsDisabled(true);
+        auto layouts = {config.MutableStateStorageConfig(), config.MutableStateStorageBoardConfig(), config.MutableSchemeBoardConfig()};
+        for (auto* ss : layouts) {
+            ss->CopyFrom(layout);
+        }
+        UNIT_ASSERT(!NStorage::ValidateDataCenterStateStorage(config));
+
+        for (auto* ss : layouts) {
+            auto* rings = ss->MutableRingGroups(0);
+            rings->MutableRing(1)->SetIsDisabled(true);
+            const auto disabled = NStorage::ValidateDataCenterStateStorage(config);
+            UNIT_ASSERT_C(disabled && disabled->Contains("4 enabled rings"), disabled.value_or("accepted four votes for a quorum of five"));
+
+            rings->MutableRing()->DeleteSubrange(6, 3);
+            rings->SetNToSelect(6); // No rings in C, so the first exclusion would otherwise skip validation.
+            rings->MutableRing(0)->SetIsDisabled(false);
+            rings->MutableRing(1)->SetIsDisabled(false);
+            const auto missingDc = NStorage::ValidateDataCenterStateStorage(config);
+            UNIT_ASSERT_C(missingDc && missingDc->Contains("three data centers"), missingDc.value_or("accepted a layout missing C"));
+            ss->CopyFrom(layout);
+        }
     }
 
     Y_UNIT_TEST(StaticGroupReassignParamsPreserveCommandAndTopology) {

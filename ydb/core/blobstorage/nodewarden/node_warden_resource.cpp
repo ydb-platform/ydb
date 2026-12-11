@@ -353,13 +353,12 @@ void TNodeWarden::ApplyStateStorageConfig() {
 
     FETCH_CONFIG(stateStorage, StateStorage)
     FETCH_CONFIG(board, StateStorageBoard)
-    FETCH_CONFIG(schemeBoard, SchemeBoard)
+    Y_ABORT_UNLESS(StorageConfig->HasSchemeBoardConfig());
+    auto schemeBoardInfo = BuildSchemeBoardInfoForReplicaGroup(StorageConfig->GetSchemeBoardConfig(), StorageConfig->GetSchemeBoardReplicaGroup());
 
-    for (auto* info : {stateStorageInfo.Get(), boardInfo.Get(), schemeBoardInfo.Get()}) {
-        if (auto error = ApplyDataCenterStateStorage(*StorageConfig, *info)) {
-            YDB_LOG_ERROR("Invalid State Storage data center layout", {"error", *error});
-            return;
-        }
+    if (auto error = ApplyDataCenterStateStorage(*StorageConfig, {stateStorageInfo, boardInfo, schemeBoardInfo})) {
+        YDB_LOG_ERROR("Invalid State Storage data center layout", {"error", *error});
+        return;
     }
 
     // Previously committed SUSPENDED configurations can still describe these rings as SYNCHRONIZED.

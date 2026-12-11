@@ -46,6 +46,8 @@ message TStorageConfig { // contents of storage metadata
     bool DataCenterQuorumEnabled = 20;
     // Set on the embedded PrevConfig only for an explicitly authorized two-DC to single-DC transition.
     bool SingleDataCenterFailover = 21;
+    // A DC quorum change starts fresh SchemeBoard replicas. Zero selects the original replica group.
+    uint32 SchemeBoardReplicaGroup = 22;
 }
 
 message TConfigBallot {

@@ -452,6 +452,8 @@ namespace NKikimr::NStorage {
         bool Halted = false; // the keeper takes no part in distconf anymore, see Halt()
         TBackoffTimer CollectConfigsBackoffTimer{10, 1000};
 
+        enum class EPropositionMode { Normal, Recovery, ResumeDataCenterFailover };
+
         struct TProposition {
             NKikimrBlobStorage::TStorageConfig StorageConfig; // storage config being proposed
             TStorageConfigPtr Base;
@@ -460,7 +462,7 @@ namespace NKikimr::NStorage {
             ui64 ConfigRecoveryGeneration;
             ui64 ScatterCookie = 0;
             bool AdvancesConflictingGeneration = false;
-            bool RecoveryProposition = false;
+            EPropositionMode Mode = EPropositionMode::Normal;
             bool Committing = false;
             std::vector<TNodeIdentifier> AddedNodes;
             std::vector<TNodeIdentifier> AddedOrChangedNodeIdentifiers; // identifiers of added nodes or changed endpoints
@@ -722,10 +724,12 @@ namespace NKikimr::NStorage {
 
         std::optional<TString> StartProposition(NKikimrBlobStorage::TStorageConfig *configToPropose,
             TStorageConfigPtr propositionBase, TActorId actorId, bool mindPrev,
-            bool advancesConflictingGeneration = false, bool recoveryProposition = false);
+            bool advancesConflictingGeneration = false, EPropositionMode mode = EPropositionMode::Normal);
 
         void CheckForConfigUpdate();
 
+        static std::optional<TString> PrepareProposition(NKikimrBlobStorage::TStorageConfig& config,
+            const NKikimrBlobStorage::TStorageConfig& parent, bool mindPrev);
         static std::optional<TString> TransformConfigBeforeCommit(NKikimrBlobStorage::TStorageConfig *config,
             const NKikimrBlobStorage::TStorageConfig& prev);
         static std::optional<TString> CheckSynchronizedPiles(NKikimrBlobStorage::TStorageConfig *config);
@@ -1135,9 +1139,9 @@ namespace NKikimr::NStorage {
     void ResetStaticGroupPileParts(NKikimrBlobStorage::TStorageConfig *config, const std::vector<TBridgePileId>& pileIds,
         ui64 becameUnsyncedGeneration);
 
-    // Applies DC availability to ordinary static mirror-3-dc groups on a private config copy.
-    std::optional<TString> ValidateDataCenterStateStorage(const NKikimrBlobStorage::TStorageConfig& config);
+    ui64 ExpectedSchemeBoardReplicaGroup(const NKikimrBlobStorage::TStorageConfig& current, const NKikimrBlobStorage::TStorageConfig& proposed);
 
+    // Applies DC availability to ordinary static mirror-3-dc groups on a private config copy.
     bool ApplyStaticDataCenterStates(NKikimrBlobStorage::TStorageConfig *config,
         const NKikimrBlobStorage::TDataCenterStates& command);
 

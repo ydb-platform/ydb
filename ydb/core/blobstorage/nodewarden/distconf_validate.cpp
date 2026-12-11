@@ -1,4 +1,5 @@
 #include "distconf.h"
+#include "distconf_statestorage_config_generator.h"
 #include <google/protobuf/util/message_differencer.h>
 
 #include <ydb/core/blobstorage/base/infer_pdisk_slot_count_settings.h>
@@ -192,6 +193,15 @@ namespace NKikimr::NStorage {
         return {};
     }
 
+    ui64 ExpectedSchemeBoardReplicaGroup(const NKikimrBlobStorage::TStorageConfig& current, const NKikimrBlobStorage::TStorageConfig& proposed) {
+        if (current.GetDataCenterQuorumEnabled() != proposed.GetDataCenterQuorumEnabled() ||
+                (current.GetDataCenterQuorumEnabled() && !google::protobuf::util::MessageDifferencer::Equals(
+                    current.GetDataCenterStates(), proposed.GetDataCenterStates()))) {
+            return Max<ui64>(1, current.GetSchemeBoardReplicaGroup()) + 1;
+        }
+        return current.GetSchemeBoardReplicaGroup();
+    }
+
     std::optional<TString> ValidateConfigUpdate(const NKikimrBlobStorage::TStorageConfig& current,
             const NKikimrBlobStorage::TStorageConfig& proposed) {
         if (proposed.GetGeneration() <= current.GetGeneration()) {
@@ -201,6 +211,9 @@ namespace NKikimr::NStorage {
 
         if (current.HasDataCenterStates() && !proposed.HasDataCenterStates()) {
             return "DC state snapshot cannot be removed";
+        }
+        if (proposed.GetSchemeBoardReplicaGroup() != ExpectedSchemeBoardReplicaGroup(current, proposed)) {
+            return "Incorrect SchemeBoard replica group for the data center quorum transition";
         }
         if (current.GetDataCenterQuorumEnabled() || proposed.GetDataCenterQuorumEnabled()) {
             const auto equals = google::protobuf::util::MessageDifferencer::Equals;
@@ -554,6 +567,9 @@ namespace NKikimr::NStorage {
     }
 
     std::optional<TString> ValidateConfig(const NKikimrBlobStorage::TStorageConfig& config) {
+        if (config.GetSchemeBoardReplicaGroup() == 1) {
+            return "The original SchemeBoard replica group must use the default identifier";
+        }
         if (config.GetDataCenterQuorumEnabled()) {
             if (!config.HasDataCenterStates() || config.HasClusterState()) {
                 return "Invalid data center quorum policy";

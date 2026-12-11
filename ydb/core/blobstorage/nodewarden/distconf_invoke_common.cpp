@@ -266,7 +266,7 @@ namespace NKikimr::NStorage {
                         Self->ConfigRecoveryRequired = false;
                         Finish(TResult::OK, std::nullopt);
                     } else if (r.ConfigToPropose) {
-                        RecoveryProposition = r.RequiresRecoveryProposition;
+                        PropositionMode = r.RequiresRecoveryProposition ? EPropositionMode::Recovery : EPropositionMode::Normal;
                         StartProposition(&r.ConfigToPropose.value(), !r.RequiresRecoveryProposition,
                             r.PropositionBase ? &r.PropositionBase.value() : nullptr, r.AutomaticBootstrap);
                     } else {
@@ -419,7 +419,7 @@ namespace NKikimr::NStorage {
 
     void TInvokeRequestHandlerActor::StartRecoveryProposition(TProcessCollectConfigsResult& result) {
         Y_ABORT_UNLESS(result.RequiresRecoveryProposition && result.ConfigToPropose);
-        RecoveryProposition = true;
+        PropositionMode = EPropositionMode::Recovery;
         StartPropositionImpl(&*result.ConfigToPropose, false, result.PropositionBase ? &*result.PropositionBase : nullptr, false);
     }
 
@@ -427,7 +427,7 @@ namespace NKikimr::NStorage {
         if (!BridgeFailover) {
             throw TExRace() << "Configuration was recovered; retry the configuration update";
         }
-        RecoveryProposition = false;
+        PropositionMode = EPropositionMode::Normal;
         SwitchBridgeClusterState(std::get<TInvokeExternalOperation>(Query).Command.GetSwitchBridgeClusterState());
     }
 
@@ -548,7 +548,7 @@ namespace NKikimr::NStorage {
             throw TExNoQuorum() << "No quorum to start propose/commit configuration";
         }
 
-        if (const auto *op = std::get_if<TInvokeExternalOperation>(&Query); op && !RecoveryProposition) {
+        if (const auto *op = std::get_if<TInvokeExternalOperation>(&Query); op && PropositionMode == EPropositionMode::Normal) {
             if (const auto& record = op->Command; record.HasReplaceStorageConfig()) {
                 AUDIT_LOG(
                     const auto& replaceConfig = record.GetReplaceStorageConfig();
@@ -591,7 +591,7 @@ namespace NKikimr::NStorage {
         TStorageConfigPtr base;
         if (propositionBase) {
             base = std::make_shared<NKikimrBlobStorage::TStorageConfig>(*propositionBase);
-        } else if (!RecoveryProposition) {
+        } else if (PropositionMode == EPropositionMode::Normal) {
             base = Self->StorageConfig;
         }
         if (base && !base->GetGeneration() && !fromBootstrap) {
@@ -600,7 +600,7 @@ namespace NKikimr::NStorage {
 
         Y_ABORT_UNLESS(InvokePipelineGeneration == Self->InvokePipelineGeneration);
         auto error = InvokeOtherActor(*Self, &TDistributedConfigKeeper::StartProposition, config, std::move(base),
-                                      SelfId(), mindPrev, AdvancesConflictingGeneration, RecoveryProposition);
+                                      SelfId(), mindPrev, AdvancesConflictingGeneration, PropositionMode);
         if (error) {
             YDB_LOG_DEBUG("Config update validation failed",
                 {"marker", "NWDC78"},
@@ -626,7 +626,7 @@ namespace NKikimr::NStorage {
             const bool failover = BridgeFailover || (op && op->Command.HasChangeDataCenterState());
             const auto status = failover && msg.NoQuorum ? TResult::NO_QUORUM : TResult::ERROR;
             return Finish(status, TStringBuilder() << "Config proposition failed: " << *msg.ErrorReason);
-        } else if (RecoveryProposition && !std::holds_alternative<TCollectConfigsAndPropose>(Query)) {
+        } else if (PropositionMode == EPropositionMode::Recovery && !std::holds_alternative<TCollectConfigsAndPropose>(Query)) {
             if (BridgeFailover) {
                 return ResumeAfterBridgeRecovery();
             }

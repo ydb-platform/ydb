@@ -20,13 +20,12 @@ namespace NKikimr::NStorage {
             Y_ENSURE(base.GetGeneration() && base.GetSelfManagementConfig().GetEnabled() && !base.HasClusterState(),
                 "Data center changes require an initialized non-bridged distconf cluster");
             const auto& groups = base.GetBlobStorageConfig().GetServiceSet().GetGroups();
-            Y_ENSURE(!groups.empty() && std::ranges::all_of(groups, [](const auto& group) {
-                return group.GetErasureSpecies() == TBlobStorageGroupType::ErasureMirror3dc
-                    && !group.HasBridgeGroupState() && !group.HasBridgeProxyGroupId();
-            }), "Data center changes require ordinary mirror-3-dc static groups");
+            Y_ENSURE(!groups.empty() && std::ranges::all_of(groups, IsOrdinaryMirror3dcGroup),
+                "Data center changes require ordinary mirror-3-dc static groups");
 
-            auto states = ParseDataCenterStates(base.GetDataCenterStates());
-            Y_ENSURE(states, states.error());
+            const auto previous = ParseDataCenterStates(base.GetDataCenterStates());
+            Y_ENSURE(previous, previous.error());
+            auto states = *previous;
             THashSet<TString> dataCenters;
             for (const auto& node : base.GetAllNodes()) {
                 const auto& dc = node.GetLocation().GetDataCenter();
@@ -36,25 +35,28 @@ namespace NKikimr::NStorage {
             Y_ENSURE(dataCenters.contains(command.GetName()), "Unknown data center: " << command.GetName());
             const auto activeCount = [&] {
                 return std::ranges::count_if(dataCenters, [&](const TString& dc) {
-                    const auto it = states->find(dc);
-                    return it == states->end() || it->second != TState::EXCLUDED;
+                    const auto it = states.find(dc);
+                    return it == states.end() || it->second != TState::EXCLUDED;
                 });
             };
             const auto before = activeCount();
             if (command.GetFailed()) {
-                (*states)[command.GetName()] = TState::EXCLUDED;
+                states[command.GetName()] = TState::EXCLUDED;
             } else {
-                states->erase(command.GetName());
+                states.erase(command.GetName());
             }
             const auto after = activeCount();
             Y_ENSURE(after, "Cannot exclude the last data center");
 
             TDataCenterChange change{.Next = base};
             change.SingleSurvivor = base.GetDataCenterQuorumEnabled() && before == 2 && after == 1;
-            change.Changed = ApplyStaticDataCenterStates(&change.Next, SerializeDataCenterStates(*states));
+            change.Changed = ApplyStaticDataCenterStates(&change.Next, *previous, states);
             const bool quorumEnabled = static_cast<size_t>(after) < dataCenters.size();
             change.Changed |= quorumEnabled != base.GetDataCenterQuorumEnabled();
             change.Next.SetDataCenterQuorumEnabled(quorumEnabled);
+            const ui64 replicaGroup = ExpectedSchemeBoardReplicaGroup(base, change.Next);
+            Y_ENSURE(replicaGroup <= Max<ui32>(), "SchemeBoard replica group number exhausted");
+            change.Next.SetSchemeBoardReplicaGroup(static_cast<ui32>(replicaGroup));
             return change;
         }
     }
@@ -111,15 +113,30 @@ namespace NKikimr::NStorage {
             if (result.ErrorReason || result.IsDistconfDisabledQuorum || !result.RecoveredConfig) {
                 throw TExNoQuorum() << result.ErrorReason.value_or("No recoverable data center configuration");
             }
-            if (result.RequiresRecoveryProposition) {
-                if (!Self->Scepter || !Self->HasConnectedNodeQuorum(*result.ConfigToPropose)) {
-                    throw TExNoQuorum() << "Cannot complete an outstanding configuration change on the surviving quorum";
-                }
+            if (result.RequiresRecoveryProposition && Self->Scepter) {
                 return StartRecoveryProposition(result);
+            }
+            if (result.RequiresRecoveryProposition) {
+                const auto& pending = *result.ConfigToPropose;
+                if (!emergency || pending.GetGeneration() <= base->GetGeneration() ||
+                        TStorageConfigMeta(pending.GetPrevConfig()) != TStorageConfigMeta(*base)) {
+                    throw TExNoQuorum() << "Cannot complete an unrelated proposal on the surviving quorum";
+                }
+                // A restart may leave the original failover on disk before its commit is published.
+                // Recreate the command at that generation, including its compact parent and transition marker.
+                change.Next.SetGeneration(pending.GetGeneration());
+                if (auto error = Self->PrepareProposition(change.Next, *base, /*mindPrev=*/false)) {
+                    throw TExError() << *error;
+                }
+                if (change.Next.GetFingerprint() != pending.GetFingerprint()) {
+                    throw TExNoQuorum() << "The outstanding proposal does not match the requested data center failover";
+                }
+                PropositionMode = EPropositionMode::ResumeDataCenterFailover;
+                return StartPropositionImpl(&*result.ConfigToPropose, /*mindPrev=*/false, base, false);
             }
             const auto& recovered = *result.RecoveredConfig;
             if (recovered.GetGeneration() < base->GetGeneration() || (recovered.GetGeneration() == base->GetGeneration()
-                    && recovered.GetFingerprint() != base->GetFingerprint()) || !recovered.GetGeneration()) {
+                    && recovered.GetFingerprint() != base->GetFingerprint())) {
                 throw TExNoQuorum() << "The latest data center configuration was not recovered";
             }
             if (auto error = ValidateConfig(recovered)) {

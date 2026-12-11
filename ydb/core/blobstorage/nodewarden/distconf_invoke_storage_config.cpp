@@ -322,7 +322,7 @@ namespace NKikimr::NStorage {
     }
 
     void TInvokeRequestHandlerActor::HandleWakeup() {
-        if (RecoveryProposition) {
+        if (PropositionMode == EPropositionMode::Recovery) {
             return;
         }
         if (ConfigAwaitingCommit) {
@@ -901,6 +901,11 @@ namespace NKikimr::NStorage {
         NTabletPipe::SendData(SelfId(), ControllerPipeId, request.release());
     }
 
+    void TInvokeRequestHandlerActor::ScheduleDataCenterRetry() {
+        TActivationContext::Schedule(TDuration::Seconds(1), new IEventHandle(TEvents::TSystem::Wakeup, 0,
+            SelfId(), {}, nullptr, DataCenterRetryCookie));
+    }
+
     void TInvokeRequestHandlerActor::YieldIfValidatingReplace() const {
         if (WaitingForConfigValidation && ControllerOp == EControllerOp::OTHER && Self->ShouldYieldToFailover(SelfId())) {
             throw TExRace() << "Config validation interrupted by bridge failover";
@@ -934,9 +939,7 @@ namespace NKikimr::NStorage {
         if (msg.Status != NKikimrProto::OK) {
             ControllerPipeId = {};
             if (DataCenterReconciliationDeadline) {
-                TActivationContext::Schedule(TDuration::Seconds(1), new IEventHandle(TEvents::TSystem::Wakeup, 0,
-                    SelfId(), {}, nullptr, DataCenterRetryCookie));
-                return;
+                return ScheduleDataCenterRetry();
             }
             throw TExError() << "Failed to connect to BSC with " << msg.Status;
         }
@@ -955,9 +958,7 @@ namespace NKikimr::NStorage {
 
         ControllerPipeId = {};
         if (DataCenterReconciliationDeadline) {
-            TActivationContext::Schedule(TDuration::Seconds(1), new IEventHandle(TEvents::TSystem::Wakeup, 0,
-                SelfId(), {}, nullptr, DataCenterRetryCookie));
-            return;
+            return ScheduleDataCenterRetry();
         }
         throw TExError() << "Pipe to BSC disconnected";
     }
@@ -987,9 +988,7 @@ namespace NKikimr::NStorage {
         const auto& response = ev->Get()->Record.GetResponse();
         if (DataCenterReconciliationDeadline) {
             if (!response.GetSuccess()) {
-                TActivationContext::Schedule(TDuration::Seconds(1), new IEventHandle(TEvents::TSystem::Wakeup, 0,
-                    SelfId(), {}, nullptr, DataCenterRetryCookie));
-                return;
+                return ScheduleDataCenterRetry();
             }
             if (*DataCenterConfigToConfirm != TStorageConfigMeta(*Self->StorageConfig)) {
                 throw TExRace() << "Configuration changed while reconciling DC state with BSC";

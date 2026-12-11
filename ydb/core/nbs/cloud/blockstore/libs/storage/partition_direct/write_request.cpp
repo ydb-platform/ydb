@@ -126,7 +126,7 @@ void TWriteRequestExecutor::SendIndirectWriteRequest(THostMask hosts)
         Bundle->GetVChunkRange(),
         IndirectWriteReplyTimeout,
         Bundle->GetSgList(),
-        TBlockChecksums(),
+        Bundle->GetChecksums(),
         Bundle->GetSpan().GetTraceId(),
         [self = shared_from_this()]   //
         (const TDBGWriteBlocksToManyPBuffersResponse& response)
@@ -141,6 +141,11 @@ void TWriteRequestExecutor::OnIndirectWriteResponse(
     THostMask completedWritesOfCurrentResponse;
     for (const auto& pbufferResponse: response.Responses) {
         const auto host = pbufferResponse.HostIndex;
+
+        // The disk did not fail itself, so a direct write may still land.
+        if (IsCoordinatorFailedError(pbufferResponse.Error)) {
+            continue;
+        }
 
         if (!HasError(pbufferResponse.Error)) {
             LOG_DEBUG(
@@ -290,7 +295,7 @@ void TWriteRequestExecutor::SendDirectWriteRequest(THostIndex host)
         Bundle->GetPBufferKey(),
         Bundle->GetVChunkRange(),
         Bundle->GetSgList(),
-        TBlockChecksums(),
+        Bundle->GetChecksums(),
         span ? span->GetTraceId() : NWilson::TTraceId());
 
     future.Subscribe(

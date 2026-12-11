@@ -1349,8 +1349,13 @@ void TPathDescriber::DescribeDomainRoot(TPathElement::TPtr pathEl) {
 
     // Quotas of an external subdomain are enforced by its tenant schemeshard,
     // the parent schemeshard only keeps a stub without the actual usage and state.
+    // The stub is recognized by its path type too: until the tenant schemeshard is allocated,
+    // the stub has no SchemeShard in its processing params.
+    const bool isExternalSubDomainStub = pathEl->IsExternalSubDomainRoot() && !Self->IsRootPathId(pathEl->PathId);
     const auto tenantSchemeShardId = subDomainInfo->GetTenantSchemeShardID();
-    if (tenantSchemeShardId == InvalidTabletId || tenantSchemeShardId == Self->SelfTabletId()) {
+    if (!isExternalSubDomainStub
+        && (tenantSchemeShardId == InvalidTabletId || tenantSchemeShardId == Self->SelfTabletId()))
+    {
         subDomainInfo->FillDiskSpaceQuotaUsage(*entry->MutableDiskSpaceQuotaUsage());
     }
 
@@ -2021,15 +2026,6 @@ void TSchemeShard::DescribeCdcStream(const TPathId& pathId, const TString& name,
     desc.SetName(name);
     pathId.ToProto(desc.MutablePathId());
     info->Serialize(desc);
-
-    if (const auto& shardIdx = info->AggregatorShardIdx; shardIdx != InvalidShardIdx) {
-        Y_ABORT_UNLESS(ShardInfos.contains(shardIdx));
-        const auto& shardInfo = ShardInfos.at(shardIdx);
-
-        if (shardInfo.TabletID != InvalidTabletId) {
-            desc.SetAggregatorTabletId(ui64(shardInfo.TabletID));
-        }
-    }
 
     Y_ABORT_UNLESS(PathsById.contains(pathId));
     auto path = PathsById.at(pathId);

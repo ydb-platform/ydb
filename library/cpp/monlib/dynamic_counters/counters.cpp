@@ -31,6 +31,12 @@ namespace {
         return VerifyDynamicCast<TCounterForPtr*>(ptr.Get());
     }
 
+    TIntrusivePtr<TCounterForPtr> AsRegisteredCounter(const TIntrusivePtr<TCountableBase>& ptr, const TString& label, bool lazy = false) {
+        auto counter = AsCounterRef(ptr);
+        Y_ENSURE(counter->IsLazy() == lazy, "label '" << label << "' has incompatible lazy rate registration");
+        return counter;
+    }
+
     TIntrusivePtr<TDynamicCounters> AsGroupRef(const TIntrusivePtr<TCountableBase>& ptr) {
         return VerifyDynamicCast<TDynamicCounters*>(ptr.Get());
     }
@@ -41,6 +47,10 @@ namespace {
 
     bool IsExpiringCounter(const TIntrusivePtr<TCountableBase>& ptr) {
         return AsExpiringCounter(ptr) != nullptr || AsExpiringHistogramCounter(ptr) != nullptr;
+    }
+
+    bool IsExpired(const TIntrusivePtr<TCountableBase>& child) {
+        return child->RefCount() == 1 && IsExpiringCounter(child);
     }
 }
 
@@ -59,7 +69,7 @@ TDynamicCounters::TCounterPtr TDynamicCounters::GetExpiringCounter(const TString
 }
 
 TDynamicCounters::TCounterPtr TDynamicCounters::GetExpiringNamedCounter(const TString& name, const TString& value, bool derivative, EVisibility vis, bool memOnly) {
-    return AsCounterRef(GetNamedCounterImpl<true, TExpiringCounter>(name, value, derivative, vis, memOnly));
+    return AsRegisteredCounter(GetNamedCounterImpl<true, TExpiringCounter>(name, value, derivative, vis, memOnly), value);
 }
 
 TDynamicCounters::TCounterPtr TDynamicCounters::GetCounter(const TString& value, bool derivative, EVisibility vis, bool memOnly) {
@@ -67,7 +77,15 @@ TDynamicCounters::TCounterPtr TDynamicCounters::GetCounter(const TString& value,
 }
 
 TDynamicCounters::TCounterPtr TDynamicCounters::GetNamedCounter(const TString& name, const TString& value, bool derivative, EVisibility vis, bool memOnly) {
-    return AsCounterRef(GetNamedCounterImpl<false, TCounterForPtr>(name, value, derivative, vis, memOnly));
+    return AsRegisteredCounter(GetNamedCounterImpl<false, TCounterForPtr>(name, value, derivative, vis, memOnly), value);
+}
+
+TDynamicCounters::TCounterPtr TDynamicCounters::GetLazyRate(const TString& sensor, EVisibility vis, bool memOnly) {
+    return GetNamedLazyRate("sensor", sensor, vis, memOnly);
+}
+
+TDynamicCounters::TCounterPtr TDynamicCounters::GetNamedLazyRate(const TString& name, const TString& value, EVisibility vis, bool memOnly) {
+    return AsRegisteredCounter(GetNamedCounterImpl<false, TCounterForPtr>(name, value, TCounterForPtr::TLazyRateTag{}, vis, memOnly), value, true);
 }
 
 THistogramPtr TDynamicCounters::GetHistogram(const TString& value, IHistogramCollectorPtr collector, bool derivative, EVisibility vis, bool memOnly) {
@@ -108,7 +126,10 @@ void TDynamicCounters::RemoveCounter(const TString &value) {
 
 bool TDynamicCounters::RemoveNamedCounter(const TString& name, const TString &value) {
     auto g = LockForUpdate("RemoveNamedCounter", name, value);
-    if (const auto it = Counters.find({name, value}); it != Counters.end() && AsCounter(it->second)) {
+    if (const auto it = Counters.find(TKeyView{name, value}); it != Counters.end() && AsCounter(it->second)) {
+        if (AsExpiringCounter(it->second)) {
+            AtomicDecrement(ExpiringCount);
+        }
         Counters.erase(it);
     }
     return Counters.empty();
@@ -120,7 +141,10 @@ void TDynamicCounters::RemoveHistogram(const TString &value) {
 
 bool TDynamicCounters::RemoveNamedHistogram(const TString& name, const TString &value) {
     auto g = LockForUpdate("RemoveNamedHistogram", name, value);
-    if (const auto it = Counters.find({name, value}); it != Counters.end() && AsHistogram(it->second)) {
+    if (const auto it = Counters.find(TKeyView{name, value}); it != Counters.end() && AsHistogram(it->second)) {
+        if (AsExpiringHistogramCounter(it->second)) {
+            AtomicDecrement(ExpiringCount);
+        }
         Counters.erase(it);
     }
     return Counters.empty();
@@ -155,7 +179,7 @@ TIntrusivePtr<TDynamicCounters> TDynamicCounters::GetSubgroup(const TString& nam
 
 TIntrusivePtr<TDynamicCounters> TDynamicCounters::FindSubgroup(const TString& name) const {
     TReadGuard g(Lock);
-    const auto it = Counters.lower_bound({name, TString()});
+    const auto it = Counters.lower_bound(TStringBuf(name));
     if (it != Counters.end() && it->first.LabelName == name) {
         const auto it2 = std::next(it);
         if (it2 == Counters.end() || it2->first.LabelName != name) {
@@ -167,13 +191,13 @@ TIntrusivePtr<TDynamicCounters> TDynamicCounters::FindSubgroup(const TString& na
 
 TIntrusivePtr<TDynamicCounters> TDynamicCounters::FindSubgroup(const TString& name, const TString& value) const {
     TReadGuard g(Lock);
-    const auto it = Counters.find({name, value});
+    const auto it = Counters.find(TKeyView{name, value});
     return it != Counters.end() ? AsDynamicCounters(it->second) : nullptr;
 }
 
 bool TDynamicCounters::RemoveSubgroup(const TString& name, const TString& value) {
     auto g = LockForUpdate("RemoveSubgroup", name, value);
-    if (const auto it = Counters.find({name, value}); it != Counters.end() && AsDynamicCounters(it->second)) {
+    if (const auto it = Counters.find(TKeyView{name, value}); it != Counters.end() && AsDynamicCounters(it->second)) {
         Counters.erase(it);
     }
     return Counters.empty();
@@ -181,14 +205,14 @@ bool TDynamicCounters::RemoveSubgroup(const TString& name, const TString& value)
 
 void TDynamicCounters::ReplaceSubgroup(const TString& name, const TString& value, TIntrusivePtr<TDynamicCounters> subgroup) {
     auto g = LockForUpdate("ReplaceSubgroup", name, value);
-    const auto it = Counters.find({name, value});
+    const auto it = Counters.find(TKeyView{name, value});
     Y_ABORT_UNLESS(it != Counters.end() && AsDynamicCounters(it->second));
     it->second = std::move(subgroup);
 }
 
 void TDynamicCounters::MergeWithSubgroup(const TString& name, const TString& value) {
     auto g = LockForUpdate("MergeWithSubgroup", name, value);
-    auto it = Counters.find({name, value});
+    auto it = Counters.find(TKeyView{name, value});
     Y_ABORT_UNLESS(it != Counters.end());
     TIntrusivePtr<TDynamicCounters> subgroup = AsDynamicCounters(it->second);
     Y_ABORT_UNLESS(subgroup);
@@ -202,7 +226,7 @@ void TDynamicCounters::ResetCounters(bool derivOnly) {
     for (auto& [key, value] : Counters) {
         if (auto counter = AsCounter(value)) {
             if (!derivOnly || counter->ForDerivative()) {
-                *counter = 0;
+                counter->Reset();
             }
         } else if (auto subgroup = AsDynamicCounters(value)) {
             subgroup->ResetCounters(derivOnly);
@@ -247,6 +271,9 @@ void TDynamicCounters::OutputPlainText(IOutputStream& os, const TString& indent)
 
     for (const auto& [key, value] : snap) {
         if (const auto counter = AsCounter(value)) {
+            if (counter->IsIdleLazy()) {
+                continue;
+            }
             os << indent
                << key.LabelName << '=' << key.LabelValue
                << ": " << counter->Val()
@@ -294,31 +321,70 @@ void TDynamicCounters::Accept(const TString& labelName, const TString& labelValu
     consumer.OnGroupEnd(labelName, labelValue, this);
 }
 
-void TDynamicCounters::RemoveExpired() const {
-    if (AtomicGet(ExpiringCount) == 0) {
-        return;
-    }
-
-    TWriteGuard g(Lock);
-    TAtomicBase count = 0;
-
-    for (auto it = Counters.begin(); it != Counters.end();) {
-        if (IsExpiringCounter(it->second) && it->second->RefCount() == 1) {
-            it = Counters.erase(it);
-            ++count;
-        } else {
-            ++it;
+template <class TResult, class TSelect>
+void TDynamicCounters::ReadSelected(TResult& result, size_t limit, TSelect select) const {
+    auto read = [&](bool cleanExpired) {
+        const bool hasExpiring = AtomicGet(ExpiringCount) != 0;
+        return select([&](auto it, auto end) {
+            while (it != end && result.size() < limit) {
+                auto current = it++;
+                if (hasExpiring && IsExpired(current->second)) {
+                    if (!cleanExpired) {
+                        return false;
+                    }
+                    Counters.erase(current);
+                    AtomicDecrement(ExpiringCount);
+                } else {
+                    result.push_back(*current);
+                }
+            }
+            return true;
+        });
+    };
+    {
+        TReadGuard guard(Lock);
+        if (read(false)) {
+            return;
         }
     }
+    // Release partial snapshot references before checking expiration again.
+    result.clear();
+    TWriteGuard guard(Lock);
+    read(true);
+}
 
-    AtomicSub(ExpiringCount, count);
+auto TDynamicCounters::ReadSnapshot() const -> TStackVec<TCounters::value_type, 256> {
+    TStackVec<TCounters::value_type, 256> result;
+    ReadSelected(result, Max<size_t>(), [&](auto copy) {
+        return copy(Counters.begin(), Counters.end());
+    });
+    return result;
+}
+
+auto TDynamicCounters::ReadSnapshotExcept(TStringBuf name) const -> TStackVec<TCounters::value_type, 256> {
+    TStackVec<TCounters::value_type, 256> result;
+    ReadSelected(result, Max<size_t>(), [&](auto copy) {
+        return copy(Counters.begin(), Counters.lower_bound(name))
+            && copy(Counters.upper_bound(name), Counters.end());
+    });
+    return result;
+}
+
+auto TDynamicCounters::ReadLabelPage(TStringBuf name, const TString* after) const -> TStackVec<TCounters::value_type, 64> {
+    constexpr size_t PageSize = 64;
+    TStackVec<TCounters::value_type, PageSize> page;
+    ReadSelected(page, PageSize, [&](auto copy) {
+        const auto first = after ? Counters.upper_bound(TKeyView{name, *after}) : Counters.lower_bound(name);
+        return copy(first, Counters.upper_bound(name));
+    });
+    return page;
 }
 
 template <bool expiring, class TCounterType, class... TArgs>
 TDynamicCounters::TCountablePtr TDynamicCounters::GetNamedCounterImpl(const TString& name, const TString& value, TArgs&&... args) {
     {
         TReadGuard g(Lock);
-        auto it = Counters.find({name, value});
+        auto it = Counters.find(TKeyView{name, value});
         if (it != Counters.end()) {
             return it->second;
         }
@@ -340,7 +406,7 @@ TDynamicCounters::TCountablePtr TDynamicCounters::GetNamedCounterImpl(const TStr
 template <class TCounterType>
 TDynamicCounters::TCountablePtr TDynamicCounters::FindNamedCounterImpl(const TString& name, const TString& value) const {
     TReadGuard g(Lock);
-    auto it = Counters.find({name, value});
+    auto it = Counters.find(TKeyView{name, value});
     return it != Counters.end() ? it->second : nullptr;
 }
 

@@ -73,15 +73,38 @@ namespace {
             UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrProto::OK);
         }
 
-        void MultiplePutViaDsProxy(ui32 dataSize1, ui32 dataSize2) {
+        void CheckFirstPutSentIndividually() {
+            const auto probe = Env.SyncQueryFactory<TEvBlobStorage::TEvVPutResult>(PutQueueIds.front(), [&] {
+                auto ev = std::make_unique<TEvBlobStorage::TEvVPut>(TLogoBlobID(BlobId, 1), Parts.front(),
+                    VDiskIds.front(), false, nullptr, TInstant::Max(), NKikimrBlobStorage::TabletLog, false);
+                ev->Record.MutableMsgQoS()->SetSendMeCostSettings(true);
+                return ev;
+            });
+            UNIT_ASSERT_VALUES_EQUAL(probe->Record.GetStatus(), NKikimrProto::OK);
+            const auto& cost = probe->Record.GetMsgQoS().GetCostSettings();
+            UNIT_ASSERT(cost.HasMinHugeBlobInBytes());
+            // A part one byte below the on-disk threshold becomes huge when its header is included.
+            const ui32 partSize = cost.GetMinHugeBlobInBytes() - 1;
+            const TLogoBlobID blobId2{1000, 2, 1, 0, 1024, 0};
+            UNIT_ASSERT_C(partSize && partSize + GType.PartSize(blobId2) <= MaxBatchedPutSize, partSize);
+            const ui32 dataSize1 = partSize * GType.DataParts();
             TString data1 = FastGenDataForLZ4(dataSize1, 1 /*seed*/);
-            TLogoBlobID blobId1{1000, 1, 1, 0, dataSize1, 0};
+            TLogoBlobID blobId1{1000, 1, 2, 0, dataSize1, 0};
+            UNIT_ASSERT_VALUES_EQUAL(GType.PartSize(blobId1), partSize);
+            Runtime.FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+                if (ev->GetTypeRewrite() == TEvBlobStorage::EvVMultiPut) {
+                    for (const auto& item : ev->Get<TEvBlobStorage::TEvVMultiPut>()->Record.GetItems()) {
+                        UNIT_ASSERT_UNEQUAL(LogoBlobIDFromLogoBlobID(item.GetBlobID()).FullID(), blobId1);
+                    }
+                }
+                return true;
+            };
+            Y_DEFER { Runtime.FilterFunction = {}; };
 
             auto* put1 = new TEvBlobStorage::TEvPut(blobId1, data1, TInstant::Max(),
                 NKikimrBlobStorage::TabletLog, TEvBlobStorage::TEvPut::TacticDefault);
 
-            TLogoBlobID blobId2{1000, 2, 1, 0, dataSize2, 0};
-            TString data2 = FastGenDataForLZ4(dataSize2, 1 /*seed*/);
+            TString data2 = FastGenDataForLZ4(blobId2.BlobSize(), 1 /*seed*/);
             auto* put2 = new TEvBlobStorage::TEvPut(blobId2, data2, TInstant::Max(),
                 NKikimrBlobStorage::TabletLog, TEvBlobStorage::TEvPut::TacticDefault);
 
@@ -298,16 +321,9 @@ Y_UNIT_TEST_SUITE(HugeBlobOnlineSizeChange) {
     Y_UNIT_TEST(SendHugeViaDSProxy) {
         // https://github.com/ydb-platform/ydb/issues/30753
         THugeBlobTest test = THugeBlobTest::CreateHugeBlobTest();
-        // On VDisk over MockPDisk HugeBlobSize=32513 will be 28673 because of different chunk and append block size
-        // this makes target part size 28672 (since with header it is 28680 which is > 28673 on VDisk, but DSProxy didn't account for the header)
         test.SetHugeBlobSizeOnAllVDisks(32513);
         test.CreateDSProxy();
-        // Before the fix both puts would go in a one MultiPut which is illegal
-        // since VDisk will treat first blob as huge and huge blobs are prohibited in MultiPuts
-        // DSProxy should receive MinHugeBlobSizeInBytes with header size accounted for
-        test.MultiplePutViaDsProxy(114561 /* PartSize=28672 */, 1024);
-        // In a fixed version 28672 + max header size (8) = 28680, so DSProxy knows that blob is huge
-        // and will not try to batch it in MultiPut
+        test.CheckFirstPutSentIndividually();
     }
 
 }

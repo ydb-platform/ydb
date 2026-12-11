@@ -68,7 +68,19 @@ namespace NKikimr::NStorage {
         return config.GetPrevConfig().GetSelfManagementConfig().GetEnableDistconfCommitBarrier();
     }
 
+    inline bool HasLegacyProposal(const NKikimrBlobStorage::TPDiskMetadataRecord& record) {
+        return record.HasProposedStorageConfig() && !record.HasAcceptedBallot();
+    }
+
+    inline bool HasConfigBallot(const NKikimrBlobStorage::TPDiskMetadataRecord& record) {
+        return record.HasPromisedBallot() || record.HasAcceptedBallot();
+    }
+
     void SetStorageConfigParent(NKikimrBlobStorage::TStorageConfig& config, const NKikimrBlobStorage::TStorageConfig& parent);
+    bool ApplyConfigBallot(NKikimrBlobStorage::TPDiskMetadataRecord& record,
+        const NKikimrBlobStorage::TConfigBallot& ballot, const NKikimrBlobStorage::TStorageConfig* config);
+    bool ApplyConfigCheckpoint(NKikimrBlobStorage::TPDiskMetadataRecord& record,
+        const NKikimrBlobStorage::TStorageConfig& config);
 
 } // NKikimr::NStorage
 
@@ -144,7 +156,15 @@ namespace NKikimr::NStorage {
             };
 
             struct TEvStorageConfigStored : TEventLocal<TEvStorageConfigStored, EvStorageConfigStored> {
-                std::vector<std::tuple<TString, bool, std::optional<ui64>>> StatusPerPath;
+                struct TStatus {
+                    TString Path;
+                    bool Ok;
+                    std::optional<ui64> Guid;
+                    bool Rejected;
+                    std::optional<NKikimrBlobStorage::TPDiskMetadataRecord> Checkpoint;
+                    ECheckpointRetry CheckpointRetry = ECheckpointRetry::Uncertain;
+                };
+                std::vector<TStatus> StatusPerPath;
                 bool Complete = false;
             };
 
@@ -158,14 +178,16 @@ namespace NKikimr::NStorage {
 
             struct TEvConfigProposed : TEventLocal<TEvConfigProposed, EvConfigProposed> {
                 std::optional<TString> ErrorReason;
+                bool NoQuorum = false;
                 NKikimrBlobStorage::TStorageConfig ProposedConfig;
 
                 explicit TEvConfigProposed(NKikimrBlobStorage::TStorageConfig&& config)
                     : ProposedConfig(std::move(config))
                 {}
 
-                explicit TEvConfigProposed(TString errorReason)
+                TEvConfigProposed(TString errorReason, bool noQuorum)
                     : ErrorReason(std::move(errorReason))
+                    , NoQuorum(noQuorum)
                 {}
             };
         };
@@ -336,12 +358,14 @@ namespace NKikimr::NStorage {
         };
         struct TPersistQueueItem {
             THPTimer Timer;
-            NKikimrBlobStorage::TPDiskMetadataRecord Metadata;
+            std::shared_ptr<const NKikimrBlobStorage::TPDiskMetadataRecord> Metadata;
             ui64 Cookie = 0;
+            bool Retrying = false;
+
+            bool CanBeReplacedBy(const TPersistQueueItem& next) const;
         };
         ui64 NextPersistCookie = 1;
         THashMap<ui64, TPersistOperation> PersistOperations;
-        // The front is already writing; only pending callbackless tails may be coalesced.
         THashMap<TString, std::deque<TPersistQueueItem>> PersistQ;
         THashMap<TString, NKikimrBlobStorage::TPDiskMetadataRecord> MetadataByPath;
         THashSet<TString> PathsToRetry;
@@ -409,6 +433,11 @@ namespace NKikimr::NStorage {
         std::set<std::tuple<ui32, ui64>> AddedNodesScatterTasks;
 
         std::optional<TActorId> StateStorageSelfHealActor;
+        struct {
+            bool StateStorage = true;
+            bool StateStorageBoard = true;
+            bool SchemeBoard = true;
+        } StateStorageSelfHealPermissions;
         bool IsCurrentStateStorageSelfHealActor(TActorId actorId) const;
         class TStateStorageSelfHealRefreshActor;
         std::optional<TActorId> StateStorageSelfHealRefreshActor;
@@ -417,6 +446,7 @@ namespace NKikimr::NStorage {
         void CancelStateStorageSelfHealRefresh();
 
         TActorId StaticGroupStateActor;
+        TActorId StartupBridgeFailoverActor;
         THashMap<ui32, ui32> StaticGroupRepairGenerations;
         void RefreshStaticGroupRepairs();
         void StopStaticGroupRepairs();
@@ -521,12 +551,13 @@ namespace NKikimr::NStorage {
         void Handle(TEvNodeWardenUpdateConfigFromPeer::TPtr ev);
         void HandleConfigConfirm(STATEFN_SIG);
         void ReportStorageConfigToNodeWarden();
+        void StartBridgeFailoverOnStartup();
 
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
         // PDisk configuration retrieval and storing
 
         TActorId ReadConfig(std::vector<TString> paths, ui64 cookie = 0);
-        void WriteConfig(TString path, NKikimrBlobStorage::TPDiskMetadataRecord record, ui64 cookie);
+        void WriteConfig(std::unique_ptr<TEvNodeWardenWriteMetadata> request, ui64 cookie);
         void StartPersistWrite(const TString& path);
         ui64 PersistConfig(TPersistCallback callback, const std::vector<TString>& drives);
         void CancelPersistConfig(ui64 cookie);
@@ -784,6 +815,7 @@ namespace NKikimr::NStorage {
             TActorId Sender;
             TActorId SessionId;
             ui64 Cookie;
+            bool LocalStateStorageSelfHealStep = false;
             TStorageConfigPtr SelfHealCommitToConfirm = {};
             std::optional<TStorageConfigMeta> ObservedNewerCommit = {};
             bool FullCommitConfirmationNeeded = false;

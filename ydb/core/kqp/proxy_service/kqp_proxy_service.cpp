@@ -6,6 +6,7 @@
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/counters.h>
 #include <ydb/core/base/feature_flags.h>
+#include <ydb/core/base/feature_flags_service.h>
 #include <ydb/core/base/interconnect_channels.h>
 #include <ydb/core/base/location.h>
 #include <ydb/core/base/path.h>
@@ -285,6 +286,7 @@ class TKqpProxyService : public TActorBootstrapped<TKqpProxyService> {
         CancelScriptExecutionOperation,
         GetScriptExecutionPhysicalGraph,
         FetchScriptResults,
+        EnsureScriptExecutionTables,
     };
 
 public:
@@ -323,6 +325,8 @@ public:
         ctx.Register(CreateVectorIndexLevelsCacheMaintainer(
             VectorIndexLevelsCache, GetKqpResourceManager(), TableServiceConfig.GetResourceManager()));
         FeatureFlags = AppData()->FeatureFlags;
+        SecureScriptExecutions = FeatureFlags.GetEnableSecureScriptExecutions();
+        Send(MakeFeatureFlagsServiceID(), new TEvFeatureFlags::TEvSubscribe("KQP script execution tables"));
         // The implementation is chosen once per node start (EnableCompileCacheV2 requires a restart).
         const bool compileCacheV2 = FeatureFlags.GetEnableCompileCacheV2();
         QueryCache = CreateKqpQueryCache(compileCacheV2,
@@ -630,6 +634,7 @@ public:
     }
 
     void PassAway() override {
+        Send(MakeFeatureFlagsServiceID(), new TEvFeatureFlags::TEvUnsubscribe());
         Send(CompileService, new TEvents::TEvPoisonPill());
 
         Send(KqpTempTablesAgentActor, new TEvents::TEvPoisonPill());
@@ -682,13 +687,7 @@ public:
         UpdateYqlLogLevels();
 
         auto* newFeatureFlags = event.MutableConfig()->MutableFeatureFlags();
-        bool enableSecureChanged = newFeatureFlags->GetEnableSecureScriptExecutions() != FeatureFlags.GetEnableSecureScriptExecutions();
         FeatureFlags.Swap(newFeatureFlags);
-        if (enableSecureChanged && ScriptExecutionsCreationStatus != EScriptExecutionsCreationStatus::NotStarted) {
-            ScriptExecutionsTalesGeneration++;
-            StartScriptExecutionsTablesCreation();
-            Send(NMetadata::NProvider::MakeServiceId(SelfId().NodeId()), new NMetadata::NProvider::TEvResetManagerRegistration(TStreamingQueryBehaviour::GetInstance()));
-        }
 
         if (event.GetConfig().HasQueryServiceConfig()) {
             QueryServiceConfig.Swap(event.MutableConfig()->MutableQueryServiceConfig());
@@ -1784,6 +1783,8 @@ public:
             hFunc(TEvPrivate::TEvOnRequestTimeout, Handle);
             hFunc(TEvKqp::TEvCreateSessionResponse, ForwardEvent);
             hFunc(TEvPrivate::TEvCloseIdleSessions, Handle);
+            sFunc(TEvFeatureFlags::TEvChanged, HandleFeatureFlagsChanged);
+            hFunc(TEvEnsureScriptExecutionTables, Handle);
             hFunc(TEvScriptExecutionsTablesCreationFinished, Handle);
             hFunc(NKqp::TEvForgetScriptExecutionOperation, Handle);
             hFunc(NKqp::TEvGetScriptExecutionOperation, Handle);
@@ -2057,6 +2058,11 @@ private:
                 break;
             }
 
+            case EDelayedRequestType::EnsureScriptExecutionTables:
+                Send(requestEvent->Sender, new TEvScriptExecutionsTablesCreationFinished(/* success */ false, std::move(issues)),
+                    /* flags */ 0, requestEvent->Cookie);
+                break;
+
             case EDelayedRequestType::ScriptRequest:
                 HandleDelayedScriptRequestError<TEvKqp::TEvScriptResponse>(std::move(requestEvent), status, std::move(issues));
                 break;
@@ -2092,9 +2098,26 @@ private:
         Send(requestEvent->Sender, new TResponse(status, std::move(issues)), 0, requestEvent->Cookie);
     }
 
+    void HandleFeatureFlagsChanged() {
+        const bool secure = AppData()->FeatureFlags.GetEnableSecureScriptExecutions();
+        if (secure == SecureScriptExecutions) {
+            return;
+        }
+
+        SecureScriptExecutions = secure;
+        ++ScriptExecutionsTablesGeneration;
+
+        if (ScriptExecutionsCreationStatus == EScriptExecutionsCreationStatus::Finished) {
+            StartScriptExecutionsTablesCreation();
+        }
+
+        Send(NMetadata::NProvider::MakeServiceId(SelfId().NodeId()),
+            new NMetadata::NProvider::TEvResetManagerRegistration(TStreamingQueryBehaviour::GetInstance()));
+    }
+
     void StartScriptExecutionsTablesCreation() {
         ScriptExecutionsCreationStatus = EScriptExecutionsCreationStatus::Pending;
-        Register(CreateScriptExecutionsTablesCreator(FeatureFlags.GetEnableSecureScriptExecutions(), ScriptExecutionsTalesGeneration), TMailboxType::HTSwap, AppData()->SystemPoolId);
+        Register(CreateScriptExecutionsTablesCreator(SecureScriptExecutions, ScriptExecutionsTablesGeneration), TMailboxType::HTSwap, AppData()->SystemPoolId);
     }
 
     template<typename TEvent>
@@ -2110,6 +2133,17 @@ private:
             return false;
         }
 
+        return EnsureScriptExecutionsTablesReady(ev, requestType);
+    }
+
+    void Handle(TEvEnsureScriptExecutionTables::TPtr& ev) {
+        if (EnsureScriptExecutionsTablesReady(ev, EDelayedRequestType::EnsureScriptExecutionTables)) {
+            Send(ev->Sender, new TEvScriptExecutionsTablesCreationFinished(/* success */ true, {}), /* flags */ 0, ev->Cookie);
+        }
+    }
+
+    template<typename TEvent>
+    bool EnsureScriptExecutionsTablesReady(TEvent& ev, EDelayedRequestType requestType) {
         switch (ScriptExecutionsCreationStatus) {
             case EScriptExecutionsCreationStatus::NotStarted:
                 StartScriptExecutionsTablesCreation();
@@ -2132,10 +2166,8 @@ private:
     }
 
     void Handle(TEvScriptExecutionsTablesCreationFinished::TPtr& ev) {
-        if (ev->Cookie != ScriptExecutionsTalesGeneration) {
-            if (ScriptExecutionsCreationStatus == EScriptExecutionsCreationStatus::NotStarted) {
-                StartScriptExecutionsTablesCreation();
-            }
+        if (ev->Cookie != ScriptExecutionsTablesGeneration) {
+            StartScriptExecutionsTablesCreation();
             return;
         }
 
@@ -2488,7 +2520,8 @@ private:
     };
     EScriptExecutionsCreationStatus ScriptExecutionsCreationStatus = EScriptExecutionsCreationStatus::NotStarted;
     std::deque<TDatabasesCache::TDelayedEvent> DelayedEventsQueue;
-    ui64 ScriptExecutionsTalesGeneration = 0;
+    ui64 ScriptExecutionsTablesGeneration = 0;
+    bool SecureScriptExecutions = false;
     TActorId KqpTempTablesAgentActor;
 
     TDatabasesCache DatabasesCache;

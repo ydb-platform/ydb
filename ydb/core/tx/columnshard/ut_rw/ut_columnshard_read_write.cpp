@@ -7,12 +7,15 @@
 #include <ydb/core/protos/long_tx_service_config.pb.h>
 #include <ydb/core/sys_view/common/registry.h>
 #include <ydb/core/testlib/actors/block_events.h>
+#include <ydb/core/tx/columnshard/bg_tasks/events/local.h>
+#include <ydb/core/tx/columnshard/blobs_action/transaction/tx_write_index.h>
 #include <ydb/core/tx/columnshard/columnshard.h>
 #include <ydb/core/tx/columnshard/columnshard_impl.h>
 #include <ydb/core/tx/columnshard/engines/changes/cleanup_portions.h>
 #include <ydb/core/tx/columnshard/engines/changes/compaction.h>
 #include <ydb/core/tx/columnshard/engines/changes/with_appended.h>
 #include <ydb/core/tx/columnshard/engines/portions/portion_info.h>
+#include <ydb/core/tx/columnshard/engines/writer/buffer/events.h>
 #include <ydb/core/tx/columnshard/hooks/abstract/abstract.h>
 #include <ydb/core/tx/columnshard/hooks/testing/controller.h>
 #include <ydb/core/tx/columnshard/operations/write_data.h>
@@ -577,17 +580,10 @@ void TestWriteRead(bool reboots, const TestTableDescription& table = {}, TString
     options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvTablet::EvBoot));
     runtime.DispatchEvents(options);
 
-    auto proposeCommit = [&](TTestBasicRuntime& runtime, TActorId& sender, ui64 txId, const std::vector<ui64>& writeIds) {
-        const auto result = ProposeCommit(runtime, sender, txId, writeIds);
-        if (reboots) {
-            RebootTablet(runtime, TTestTxConfig::TxTablet0, sender);
-        }
-        return result;
-    };
-
     auto planCommit = [&](TTestBasicRuntime& runtime, TActorId& sender, TPlanStep planStep, ui64 txId) {
         PlanCommit(runtime, sender, planStep, txId);
         if (reboots) {
+            // Pending locks break on restart; these read/compaction checks need committed data.
             RebootTablet(runtime, TTestTxConfig::TxTablet0, sender);
         }
     };
@@ -630,7 +626,7 @@ void TestWriteRead(bool reboots, const TestTableDescription& table = {}, TString
     // commit 1: ins:0, cmt:1, idx:0
 
     ui64 txId = 100;
-    planStep = proposeCommit(runtime, sender, txId, intWriteIds);
+    planStep = ProposeCommit(runtime, sender, txId, intWriteIds);
     planCommit(runtime, sender, planStep, txId);
     const auto firstWritePlanStep = planStep;
 
@@ -707,7 +703,7 @@ void TestWriteRead(bool reboots, const TestTableDescription& table = {}, TString
     // commit 2 (init indexation): ins:0, cmt:0, idx:1
 
     ++txId;
-    planStep = proposeCommit(runtime, sender, txId, intWriteIds);
+    planStep = ProposeCommit(runtime, sender, txId, intWriteIds);
     planCommit(runtime, sender, planStep, txId);
 
     // write 3: ins:1, cmt:0, idx:1
@@ -766,7 +762,7 @@ void TestWriteRead(bool reboots, const TestTableDescription& table = {}, TString
     // commit 3: ins:0, cmt:1, idx:1
 
     ++txId;
-    planStep = proposeCommit(runtime, sender, txId, intWriteIds);
+    planStep = ProposeCommit(runtime, sender, txId, intWriteIds);
     planCommit(runtime, sender, planStep, txId);
 
     // write 4: ins:1, cmt:1, idx:1
@@ -797,7 +793,7 @@ void TestWriteRead(bool reboots, const TestTableDescription& table = {}, TString
     // commit 4: ins:0, cmt:2, idx:1 (with duplicates in PK)
 
     ++txId;
-    planStep = proposeCommit(runtime, sender, txId, intWriteIds);
+    planStep = ProposeCommit(runtime, sender, txId, intWriteIds);
     planCommit(runtime, sender, planStep, txId);
 
     // read 10
@@ -897,17 +893,10 @@ void TestCompactionInGranuleImpl(bool reboots, const TestTableDescription& table
     options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvTablet::EvBoot));
     runtime.DispatchEvents(options);
 
-    auto proposeCommit = [&](TTestBasicRuntime& runtime, TActorId& sender, ui64 txId, const std::vector<ui64>& writeIds) {
-        auto result = ProposeCommit(runtime, sender, txId, writeIds);
-        if (reboots) {
-            RebootTablet(runtime, TTestTxConfig::TxTablet0, sender);
-        }
-        return result;
-    };
-
     auto planCommit = [&](TTestBasicRuntime& runtime, TActorId& sender, TPlanStep planStep, ui64 txId) {
         PlanCommit(runtime, sender, planStep, txId);
         if (reboots) {
+            // Pending locks break on restart; these read/compaction checks need committed data.
             RebootTablet(runtime, TTestTxConfig::TxTablet0, sender);
         }
     };
@@ -947,7 +936,7 @@ void TestCompactionInGranuleImpl(bool reboots, const TestTableDescription& table
             UNIT_ASSERT(WriteData(runtime, sender, writeId, tableId, data, ydbSchema, true, &ids));
         }
 
-        planStep = proposeCommit(runtime, sender, txId, ids);
+        planStep = ProposeCommit(runtime, sender, txId, ids);
         planCommit(runtime, sender, planStep, txId);
     }
     std::pair<ui64, ui64> smallWrites = { triggerPortionSize, pos };
@@ -960,7 +949,7 @@ void TestCompactionInGranuleImpl(bool reboots, const TestTableDescription& table
         std::vector<ui64> writeIds;
         UNIT_ASSERT(WriteData(runtime, sender, writeId, tableId, triggerData, ydbSchema, true, &writeIds));
 
-        planStep = proposeCommit(runtime, sender, txId, writeIds);
+        planStep = ProposeCommit(runtime, sender, txId, writeIds);
         planCommit(runtime, sender, planStep, txId);
     }
 
@@ -2679,6 +2668,103 @@ Y_UNIT_TEST_SUITE(EvWrite) {
     }
 }
 
+Y_UNIT_TEST_SUITE(WritingBuffer) {
+    const std::vector<NArrow::NTest::TTestColumn> Schema = { NArrow::NTest::TTestColumn("key", TTypeInfo(NTypeIds::Uint64)),
+        NArrow::NTest::TTestColumn("field", TTypeInfo(NTypeIds::Utf8)) };
+    constexpr ui64 TableId = 1;
+    constexpr ui32 Completed = NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED;
+
+    // Only writes without a lock reach the writing buffer.
+    void SendNoTxWrite(TTestBasicRuntime & runtime, const TActorId& sender, const std::pair<ui64, ui64> keys, const bool isBulk) {
+        auto write = std::make_unique<NEvents::TDataEvents::TEvWrite>(NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE);
+        auto& operation = write->AddOperation(
+            NKikimrDataEvents::TEvWrite::TOperation::OPERATION_REPLACE, TTableId(0, TableId, 1), {}, 0, NKikimrDataEvents::FORMAT_ARROW);
+        *operation.MutablePayloadSchema() = NArrow::SerializeSchema(*NArrow::MakeArrowSchema(Schema));
+        operation.SetIsBulk(isBulk);
+        NEvWrite::TPayloadWriter<NEvents::TDataEvents::TEvWrite> writer(*write);
+        writer.AddDataToPayload(MakeTestBlob(keys, Schema));
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, write.release());
+    }
+
+    ui32 NoTxWrite(TTestBasicRuntime & runtime, const TActorId& sender, const std::pair<ui64, ui64> keys, const bool isBulk) {
+        SendNoTxWrite(runtime, sender, keys, isBulk);
+        return WaitWriteResult(runtime, TTestTxConfig::TxTablet0);
+    }
+
+    class TFlushCounter {
+    public:
+        TTestBasicRuntime Runtime;
+        TActorId Sender;
+        ui32 Flushes = 0;
+
+    private:
+        TTestActorRuntimeBase::TEventObserverHolder Observer;
+        NKikimr::NYDBTest::TControllers::TGuard<TDefaultTestsController> Controller;
+
+    public:
+        TFlushCounter()
+            : Controller(NKikimr::NYDBTest::TControllers::RegisterCSControllerGuard<TDefaultTestsController>())
+        {
+            TTester::Setup(Runtime);
+            Runtime.GetAppData().ColumnShardConfig.SetWritingBufferDurationMs(100);
+            // The buffer actor is not a tablet actor, so the default filter drops its scheduled flushes.
+            auto previous = Runtime.SetScheduledEventFilter(&TTestActorRuntimeBase::NopFilterFunc);
+            Runtime.SetScheduledEventFilter(
+                [previous](TTestActorRuntimeBase& runtime, TAutoPtr<IEventHandle>& event, TDuration delay, TInstant& deadline) {
+                    if (event->GetTypeRewrite() == NOlap::NWritingPortions::TEvFlushBuffer::EventType) {
+                        deadline = runtime.GetTimeProvider()->Now() + delay;
+                        return false;
+                    }
+                    return previous(runtime, event, delay, deadline);
+                });
+            Observer = Runtime.AddObserver<NOlap::NWritingPortions::TEvFlushBuffer>([this](auto&) {
+                ++Flushes;
+            });
+            Y_UNUSED(PrepareTablet(Runtime, TableId, Schema));
+            Sender = Runtime.AllocateEdgeActor();
+        }
+    };
+
+    Y_UNIT_TEST(IdleShardDoesNotFlush) {
+        TFlushCounter test;
+        test.Runtime.SimulateSleep(TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(test.Flushes, 0);
+    }
+
+    Y_UNIT_TEST(ImmediateWritesDoNotScheduleFlush) {
+        TFlushCounter test;
+        for (ui64 i = 0; i < 3; ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(NoTxWrite(test.Runtime, test.Sender, { i * 100, (i + 1) * 100 }, /*isBulk=*/false), Completed);
+        }
+        test.Runtime.SimulateSleep(TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(test.Flushes, 0);
+    }
+
+    Y_UNIT_TEST(BufferedWriteFlushesOnce) {
+        TFlushCounter test;
+        UNIT_ASSERT_VALUES_EQUAL(NoTxWrite(test.Runtime, test.Sender, { 0, 100 }, /*isBulk=*/true), Completed);
+        UNIT_ASSERT_VALUES_EQUAL(test.Flushes, 1);
+
+        test.Runtime.SimulateSleep(TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(test.Flushes, 1);
+
+        UNIT_ASSERT_VALUES_EQUAL(NoTxWrite(test.Runtime, test.Sender, { 100, 200 }, /*isBulk=*/true), Completed);
+        UNIT_ASSERT_VALUES_EQUAL(test.Flushes, 2);
+    }
+
+    Y_UNIT_TEST(BufferedAndImmediateWritesFlushOnce) {
+        TFlushCounter test;
+        SendNoTxWrite(test.Runtime, test.Sender, { 0, 100 }, /*isBulk=*/true);
+        SendNoTxWrite(test.Runtime, test.Sender, { 100, 200 }, /*isBulk=*/false);
+        UNIT_ASSERT_VALUES_EQUAL(WaitWriteResult(test.Runtime, TTestTxConfig::TxTablet0), Completed);
+        UNIT_ASSERT_VALUES_EQUAL(WaitWriteResult(test.Runtime, TTestTxConfig::TxTablet0), Completed);
+        UNIT_ASSERT_VALUES_EQUAL(test.Flushes, 1);
+
+        test.Runtime.SimulateSleep(TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(test.Flushes, 1);
+    }
+}
+
 Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
     Y_UNIT_TEST(Write) {
         TestTableDescription table;
@@ -2921,6 +3007,65 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
             return TString(sb);
         }
     };
+
+    Y_UNIT_TEST(CompactionPublishesAfterScanSnapshot) {
+        TForcedCompactionTest t("tiling++");
+        t.DisableBackground(TForcedCompactionTest::EBackground::Compaction);
+        t.DisableBackground(TForcedCompactionTest::EBackground::Cleanup);
+        t.WriteBatch({ 0, 10 });
+        t.WriteBatch({ 0, 10 });
+        const auto scanSnapshot = NOlap::TSnapshot::MaxForPlanStep(t.Controller->GetTheOnlyShard()->GetSnapshotOrdering().GetMaxObservedStep());
+        const auto visiblePortions = [&](const NOlap::TSnapshot& snapshot) {
+            std::set<ui64> ids;
+            const auto& tables = t.Controller->GetTheOnlyShard()->GetIndexAs<NOlap::TColumnEngineForLogs>().GetTables();
+            UNIT_ASSERT_VALUES_EQUAL(tables.size(), 1);
+            for (const auto& [id, portion] : tables.begin()->second->GetPortions()) {
+                if (portion->IsVisible(snapshot)) {
+                    ids.insert(id);
+                }
+            }
+            return ids;
+        };
+        const auto inputs = visiblePortions(scanSnapshot);
+        UNIT_ASSERT_VALUES_EQUAL(inputs.size(), 2);
+
+        TBlockEvents<NColumnShard::TEvPrivate::TEvWriteIndex> publication(t.Runtime, [](const auto& ev) {
+            return ev->Get()->GetPutStatus() == NKikimrProto::OK &&
+                   dynamic_cast<const NOlap::TCompactColumnEngineChanges*>(ev->Get()->IndexChanges.get());
+        });
+        t.EnableBackground(TForcedCompactionTest::EBackground::Compaction);
+        t.SendCompact(1, false);
+        t.Runtime.WaitFor("compaction ready to publish", [&] {
+            return !publication.empty();
+        }, TDuration::Seconds(10));
+        publication.Stop();
+        const auto shardId = t.Controller->GetTheOnlyShard()->SelfId();
+        auto* shard = dynamic_cast<TColumnShard*>(t.Runtime.FindActor(shardId));
+        UNIT_ASSERT(shard);
+        UNIT_ASSERT(shard->GetSnapshotOrdering().GetSnapshotForInternalModification(shard->GetProgressTxController()) <= scanSnapshot);
+        auto compactTx = std::make_unique<TTxWriteIndex>(shard, publication.front());
+        publication.pop_front();
+
+        const auto read = [&] {
+            TShardReader reader(t.Runtime, TTestTxConfig::TxTablet0, /*tableId=*/1, scanSnapshot);
+            reader.SetReplyColumnIds(TTestSchema::GetColumnIds(TTestSchema::YdbSchema(), { "timestamp" }));
+            reader.ReadAll();
+            UNIT_ASSERT(reader.IsCorrectlyFinished());
+            UNIT_ASSERT_VALUES_EQUAL(reader.GetRecordsCount(), 10);
+        };
+        read();
+        t.Runtime.Send(shardId, t.Sender, new NOlap::NBackground::TEvExecuteGeneralLocalTransaction(std::move(compactTx)));
+        UNIT_ASSERT_VALUES_EQUAL(t.WaitResult(), TForcedCompactionTest::TResult::OK);
+        UNIT_ASSERT(visiblePortions(scanSnapshot) == inputs);
+        t.Reboot();
+        read();
+        UNIT_ASSERT(visiblePortions(scanSnapshot) == inputs);
+        const auto replacements = visiblePortions({ scanSnapshot.GetPlanStep() + 1, 1 });
+        UNIT_ASSERT(!replacements.empty());
+        for (const auto id : inputs) {
+            UNIT_ASSERT(!replacements.contains(id));
+        }
+    }
 
     Y_UNIT_TEST(ForcedCompactionWaitsForMediatorTime) {
         TForcedCompactionTest t("tiling++");
@@ -4649,11 +4794,9 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
         const auto dropPlanStep = ProposeSchemaTx(runtime, sender, dropTxBody, ++txId);
         PlanSchemaTx(runtime, sender, NOlap::TSnapshot(dropPlanStep, txId));
 
-        // Advance the plan step by committing empty plan steps so that
-        // minSnapshotForNewReads (based on GetOutdatedStep() - MaxReadStaleness) can exceed
-        // the dropSnapshot and allow cleanup of the dropped table's portions.
         for (ui32 i = 0; i < 10; ++i) {
-            PlanCommit(runtime, sender, TPlanStep{ dropPlanStep + i + 1 }, TSet<ui64>{});
+            AdvanceMediatorTime(runtime, sender, dropPlanStep.Val() + i + 1);
+            Wakeup(runtime, sender, TTestTxConfig::TxTablet0);
             runtime.SimulateSleep(TDuration::Seconds(1));
         }
 

@@ -337,8 +337,7 @@ public:
         db.Table<Schema::Node>().Key(nodeId).Update<Schema::Node::LastConnectTimestamp>(node.LastConnectTimestamp);
 
         for (const TGroupId groupId : groupsToSubscribe) {
-            node.GroupsRequested.insert(groupId);
-            Self->GroupToNode.emplace(groupId, nodeId);
+            Self->SubscribeNodeToGroup(nodeId, node, groupId);
         }
 
         for (const auto& status : record.GetShredStatus()) {
@@ -459,9 +458,19 @@ void TBlobStorageController::ReadGroups(TSet<TGroupId>& groupIDsToRead, bool dis
         const TGroupId groupId = *it;
         TGroupInfo *group = FindGroup(groupId);
         if (group || discard) {
+            if (group && group->IsBackupPileMember() && nodeId) {
+                // A syncer assignment supplies the child and its parent without a GetGroup request.
+                // The warden can keep using both proxies after the assignment finishes.
+                if (auto* node = FindNode(nodeId); node && node->ConnectedServerId) {
+                    SubscribeNodeToGroup(nodeId, *node, groupId);
+                    if (group->BridgeProxyGroupId) {
+                        SubscribeNodeToGroup(nodeId, *node, *group->BridgeProxyGroupId);
+                    }
+                }
+            }
             NKikimrBlobStorage::TNodeWardenServiceSet *serviceSetProto = result->Record.MutableServiceSet();
-            NKikimrBlobStorage::TGroupInfo *groupProto = serviceSetProto->AddGroups();
             if (!group) {
+                auto *groupProto = serviceSetProto->AddGroups();
                 groupProto->SetGroupID(groupId.GetRawId());
                 groupProto->SetEntityStatus(NKikimrBlobStorage::DESTROY);
             } else if (group->Listable()) {
@@ -474,9 +483,9 @@ void TBlobStorageController::ReadGroups(TSet<TGroupId>& groupIDsToRead, bool dis
                     Y_ABORT_UNLESS(!info.SchemeshardId && !info.PathItemId);
                 }
 
-                SerializeGroupInfo(groupProto, *group, info, scopeId);
+                SerializeGroupInfo(serviceSetProto->AddGroups(), *group, info, scopeId);
             } else if (nodeId) {
-                // group is not listable, so we have to postpone the request from NW
+                // Publish the group once its BlobDepot setup succeeds or fails.
                 group->WaitingNodes.insert(nodeId);
                 GetNode(nodeId).WaitingForGroups.insert(group->ID);
             }
@@ -544,9 +553,7 @@ void TBlobStorageController::ReadVSlot(const TVSlotInfo& vslot, TEvBlobStorage::
         const TStoragePoolInfo& info = StoragePools.at(group->StoragePoolId);
         vDisk->SetStoragePoolName(info.Name);
         vDisk->SetGroupSizeInUnits(group->GroupSizeInUnits);
-        if (info.VDiskHeapAllocatorNumLeadingDisks) {
-            vDisk->SetVDiskHeapAllocatorNumLeadingDisks(*info.VDiskHeapAllocatorNumLeadingDisks);
-        }
+        info.FillVDiskOverrides(vDisk);
 
         const TVSlotFinder vslotFinder{[this](TVSlotId vslotId, auto&& callback) {
             if (const TVSlotInfo *vslot = FindVSlot(vslotId)) {
@@ -609,6 +616,7 @@ void TBlobStorageController::OnWardenConnected(TNodeId nodeId, TActorId serverId
         }
         ScrubState.OnNodeDisconnected(nodeId);
         EraseKnownDrivesOnDisconnected(&node);
+        OnStandbyWriterLost(nodeId);
     }
     node.ConnectedServerId = serverId;
     node.Registered = false;

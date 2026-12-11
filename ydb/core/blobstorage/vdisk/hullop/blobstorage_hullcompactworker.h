@@ -380,7 +380,7 @@ namespace NKikimr {
 
                             // iterator is valid and we have one more item to process; instruct merger whether we want
                             // data or not and proceed to TryProcessItem state
-                            It.PutToMerger(&IndexMerger);
+                            It.PutToMergerAndAdvance(&IndexMerger);
 
                             const bool haveToProcessItem = PreprocessItem();
                             if (!haveToProcessItem) {
@@ -636,7 +636,7 @@ namespace NKikimr {
                 Key = It.GetCurKey();
                 Y_VERIFY_S(!PreviousKey || *PreviousKey < Key, HullCtx->VCtx->VDiskLogPrefix
                     << "duplicate keys: " << PreviousKey->ToString() << " -> " << Key.ToString());
-                It.PutToMerger(&IndexMerger);
+                It.PutToMergerAndAdvance(&IndexMerger);
                 if (PreprocessItem()) {
                     PlanItem();
                 }
@@ -702,7 +702,7 @@ namespace NKikimr {
                 const ui32 subsDoNotKeep = IndexMerger.GetNumDoNotKeepFlags();
 
                 IndexMerger.SetExternalDataStage();
-                LevelSnapIt->PutToMerger(&IndexMerger);
+                LevelSnapIt->PutToMergerAndAdvance(&IndexMerger);
 
                 const ui32 wholeKeep = IndexMerger.GetNumKeepFlags() - subsKeep; // they are counted too
                 const ui32 wholeDoNotKeep = IndexMerger.GetNumDoNotKeepFlags() - subsDoNotKeep; // so are they
@@ -858,9 +858,7 @@ namespace NKikimr {
         void FinishItem() {
             // adjust previous key
             PreviousKey.emplace(Key);
-            // clear merger and on-disk record list and advance both iterators synchronously
             IndexMerger.Clear();
-            It.Next();
             MemRec.reset();
         }
 

@@ -144,11 +144,8 @@ class TBlobStorageGroupCheckIntegrityRequest : public TBlobStorageGroupRequestAc
         PendingResult.reset(new TEvCheckIntegrityResult(NKikimrProto::OK));
         PendingResult->DataStatus = TEvCheckIntegrityResult::DS_UNKNOWN;
 
-        TBlobStorageGroupInfo::TSubgroupVDisks faultyDisks(&Info->GetTopology()); // empty set
-
-        const auto& quorumChecker = Info->GetQuorumChecker();
-        TBlobStorageGroupInfo::EBlobState state = quorumChecker.GetBlobStateWithoutLayoutCheck(
-            PartLayout, faultyDisks);
+        const TBlobStorageGroupInfo::TSubgroupVDisks faultyDisks(&Info->GetTopology());
+        const auto state = Info->GetGeometryBlobStateWithoutLayoutCheck(PartLayout, faultyDisks);
 
         switch (state) {
             case TBlobStorageGroupInfo::EBS_DISINTEGRATED:
@@ -163,8 +160,7 @@ class TBlobStorageGroupCheckIntegrityRequest : public TBlobStorageGroupRequestAc
             case TBlobStorageGroupInfo::EBS_RECOVERABLE_FRAGMENTARY:
             case TBlobStorageGroupInfo::EBS_UNRECOVERABLE_FRAGMENTARY:
             case TBlobStorageGroupInfo::EBS_RECOVERABLE_DOUBTED: {
-                TBlobStorageGroupInfo::EBlobState stateNotYet = quorumChecker.GetBlobStateWithoutLayoutCheck(
-                    PartLayoutWithNotYet, faultyDisks);
+                const auto stateNotYet = Info->GetGeometryBlobStateWithoutLayoutCheck(PartLayoutWithNotYet, faultyDisks);
 
                 if (stateNotYet == TBlobStorageGroupInfo::EBS_FULL) {
                     PendingResult->PlacementStatus = TEvCheckIntegrityResult::PS_REPLICATION_IN_PROGRESS;

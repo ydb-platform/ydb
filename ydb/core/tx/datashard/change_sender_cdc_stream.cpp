@@ -1,4 +1,3 @@
-#include "cdc_aggregated_heartbeats.h"
 #include "cdc_stream_key_range.h"
 #include "change_exchange.h"
 #include "change_exchange_impl.h"
@@ -13,7 +12,6 @@
 #include <ydb/core/persqueue/writer/source_id_encoding.h>
 #include <ydb/core/persqueue/writer/writer.h>
 #include <ydb/core/protos/config.pb.h>
-#include <ydb/core/tx/cdc_aggregator/public/events.h>
 #include <ydb/core/tx/scheme_cache/helpers.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/library/aclib/user_context.h>
@@ -23,8 +21,6 @@
 #include <ydb/services/lib/sharding/sharding.h>
 
 #include <library/cpp/json/json_writer.h>
-
-#include <optional>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::CHANGE_EXCHANGE
 
@@ -420,20 +416,23 @@ class TCdcChangeSenderMain
         }
     }
 
-    void Retry() {
-        Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup());
+    static constexpr TDuration ResolveRetryInterval = TDuration::Seconds(1);
+
+    template <typename T>
+    void Retry(T delay) {
+        Schedule(delay, new TEvents::TEvWakeup());
     }
 
     void LogCritAndRetry(const TString& error) {
         YDB_LOG_CRIT("Critical error during change exchange operation, retrying",
             {"errorMessage", error});
-        Retry();
+        Retry(ResolveRetryInterval);
     }
 
     void LogWarnAndRetry(const TString& error) {
         YDB_LOG_WARN("Recoverable error during change exchange operation, retrying",
             {"errorMessage", error});
-        Retry();
+        Retry(ResolveRetryInterval);
     }
 
     template <typename CheckFunc, typename FailFunc, typename T, typename... Args>
@@ -535,18 +534,12 @@ class TCdcChangeSenderMain
         if (entry.Self && entry.Self->Info.GetPathState() == NKikimrSchemeOp::EPathStateDrop) {
             YDB_LOG_DEBUG("CDC stream is planned to drop, waiting for remove sender command");
 
-            if (AggregatedHeartbeats) {
-                RemoveRecords(AggregatedHeartbeats->Clear());
-            }
             RemoveRecords();
             KillSenders();
             return Become(&TThis::StatePendingRemove);
         }
 
         Stream = TUserTable::TCdcStream(entry.CdcStreamInfo->Description);
-        if (AggregatedHeartbeats) {
-            AggregatedHeartbeats->SetAggregator(Stream.AggregatorTabletId);
-        }
 
         Y_ENSURE(entry.ListNodeEntry->Children.size() == 1);
         const auto& topic = entry.ListNodeEntry->Children.at(0);
@@ -616,6 +609,9 @@ class TCdcChangeSenderMain
 
         const auto topicVersion = entry.Self->Info.GetVersion().GetGeneralVersion();
         if (TopicVersion && TopicVersion == topicVersion) {
+            // PQ may have retired a partition before SchemeCache received the new layout.
+            // Recreate the writer now and space out lookups if it fails again.
+            EarliestLayoutRefresh = TActivationContext::Monotonic() + ResolveRetryInterval;
             CreateSenders();
             return Become(&TThis::StateMain);
         }
@@ -653,6 +649,7 @@ class TCdcChangeSenderMain
             SetPartitionResolver(new TMd5PartitionResolver(KeyDesc->GetPartitions().size()));
         }
 
+        EarliestLayoutRefresh = TMonotonic::Zero();
         CreateSenders(shouldUseKeyRangePartitioning
             ? MakeIntersectingPartitionIds(KeyDesc->GetPartitions(), ShardKeyRange, entry.PQGroupInfo->Schema)
             : NChangeExchange::MakePartitionIds(KeyDesc->GetPartitions()));
@@ -670,7 +667,12 @@ class TCdcChangeSenderMain
     }
 
     void Resolve() override {
-        ResolveCdcStream();
+        if (TActivationContext::Monotonic() >= EarliestLayoutRefresh) {
+            return ResolveCdcStream();
+        }
+
+        Become(&TThis::StateResolveCdcStream);
+        Retry(EarliestLayoutRefresh);
     }
 
     bool IsResolved() const override {
@@ -686,30 +688,18 @@ class TCdcChangeSenderMain
     void Handle(NChangeExchange::TEvChangeExchange::TEvEnqueueRecords::TPtr& ev) {
         YDB_LOG_DEBUG("Handle",
             {"eventDetails", ev->Get()->ToString()});
-        if (AggregatedHeartbeats) {
-            AggregatedHeartbeats->RegisterPendingRecordIds(ev->Get()->Records);
-        }
         EnqueueRecords(std::move(ev->Get()->Records));
     }
 
     void Handle(NChangeExchange::TEvChangeExchange::TEvRecords::TPtr& ev) {
         YDB_LOG_DEBUG("Handle",
             {"eventDetails", ev->Get()->ToString()});
-        if (AggregatedHeartbeats) {
-            auto [records, heartbeats] = AggregatedHeartbeats->BufferHeartbeats(std::move(ev->Get()->Records));
-            ForgetRecords(std::move(heartbeats));
-            ProcessRecords(std::move(records));
-        } else {
-            ProcessRecords(std::move(ev->Get()->Records));
-        }
+        ProcessRecords(std::move(ev->Get()->Records));
     }
 
     void Handle(NChangeExchange::TEvChangeExchange::TEvForgetRecords::TPtr& ev) {
         YDB_LOG_DEBUG("Handle",
             {"eventDetails", ev->Get()->ToString()});
-        if (AggregatedHeartbeats) {
-            AggregatedHeartbeats->RemovePendingRecordIds(ev->Get()->Records);
-        }
         ForgetRecords(std::move(ev->Get()->Records));
     }
 
@@ -730,23 +720,8 @@ class TCdcChangeSenderMain
             {"eventDetails", ev->Get()->ToString()});
         Y_ENSURE(ev->Get()->PathId == GetChangeSenderIdentity());
 
-        if (AggregatedHeartbeats) {
-            RemoveRecords(AggregatedHeartbeats->Clear());
-        }
         RemoveRecords();
         PassAway();
-    }
-
-    void OnRecordsRemoved(const TVector<ui64>& orders) override {
-        if (AggregatedHeartbeats) {
-            AggregatedHeartbeats->RemovePendingRecordIds(orders);
-        }
-    }
-
-    void HandleHeartbeatEvent(TAutoPtr<IEventHandle>& ev) {
-        if (AggregatedHeartbeats) {
-            RemoveRecords(AggregatedHeartbeats->HandleHeartbeatEvent(ev));
-        }
     }
 
     void AutoRemove(NChangeExchange::TEvChangeExchange::TEvEnqueueRecords::TPtr& ev) {
@@ -772,7 +747,6 @@ public:
     explicit TCdcChangeSenderMain(
             const TDataShardId& dataShard,
             const TPathId& streamPathId,
-            const TUserTable::TCdcStream&,
             const TSerializedTableRange& shardKeyRange)
         : TActorBootstrapped()
         , TChangeSender(this, this, this, this, dataShard.ActorId)
@@ -801,9 +775,6 @@ public:
             hFunc(TEvChangeExchange::TEvRemoveSender, Handle);
             hFunc(NChangeExchange::TEvChangeExchangePrivate::TEvReady, Handle);
             hFunc(NChangeExchange::TEvChangeExchangePrivate::TEvGone, Handle);
-            fFunc(NCdcAggregator::TEvCdcAggregatorService::TEvWriteHeartbeatResult::EventType, HandleHeartbeatEvent);
-            fFunc(TEvents::TEvUndelivered::EventType, HandleHeartbeatEvent);
-            fFunc(TCdcAggregatedHeartbeats::TEvRetryHeartbeat::EventType, HandleHeartbeatEvent);
             HFunc(NMon::TEvRemoteHttpInfo, Handle);
             sFunc(TEvents::TEvPoison, PassAway);
         }
@@ -828,20 +799,18 @@ private:
     TUserTable::TCdcStream Stream;
     TPathId TopicPathId;
     ui64 TopicVersion;
+    TMonotonic EarliestLayoutRefresh;
     THolder<NKikimr::TKeyDesc> KeyDesc;
     THashMap<ui32, ui64> PartitionToShard;
-
-    std::optional<TCdcAggregatedHeartbeats> AggregatedHeartbeats;
 
 }; // TCdcChangeSenderMain
 
 IActor* CreateCdcStreamChangeSender(
     const TDataShardId& dataShard,
     const TPathId& streamPathId,
-    const TUserTable::TCdcStream& stream,
     const TSerializedTableRange& shardKeyRange)
 {
-    return new TCdcChangeSenderMain(dataShard, streamPathId, stream, shardKeyRange);
+    return new TCdcChangeSenderMain(dataShard, streamPathId, shardKeyRange);
 }
 
 }

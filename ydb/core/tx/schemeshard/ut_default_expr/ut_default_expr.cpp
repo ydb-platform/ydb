@@ -374,8 +374,6 @@ Y_UNIT_TEST_SUITE(TSchemeShardDefaultExprTest) {
         UNIT_ASSERT_VALUES_EQUAL(shardColumn->GetFamily(), 1u);
     }
 
-    // TTL is rejected on generated columns because their value is derived; a DEFAULT column holds
-    // an ordinary stored value and may be the TTL column
     Y_UNIT_TEST(TtlOnDefaultExpressionColumnAllowed) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);

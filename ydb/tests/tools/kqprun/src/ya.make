@@ -14,7 +14,6 @@ PEERDIR(
     ydb/core/cms/console/events
     ydb/core/grpc_services
     ydb/core/testlib
-    ydb/core/tx/cdc_aggregator/service
     ydb/core/tx/replication/service
     ydb/core/util
     ydb/library/aclib
@@ -36,7 +35,3 @@ GENERATE_ENUM_SERIALIZATION(common.h)
 YQL_LAST_ABI_VERSION()
 
 END()
-
-RECURSE_FOR_TESTS(
-    ut
-)

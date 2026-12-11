@@ -41,6 +41,10 @@ public:
     {}
 
     void Bootstrap() {
+        if (AppData()->FeatureFlags.GetDisableScriptExecutionApi()) {
+            return Reply(Ydb::StatusIds::UNSUPPORTED, "Script execution API is disabled");
+        }
+
         const auto* req = GetProtoRequest();
         if (!req) {
             Reply(Ydb::StatusIds::INTERNAL_ERROR, "Internal error");

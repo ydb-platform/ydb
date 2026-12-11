@@ -25,7 +25,7 @@ To connect to {{ ydb-short-name }} from Apache Superset using the PostgreSQL wir
     * **PASSWORD**. The password for connecting to the {{ ydb-short-name }} database.
     * **DISPLAY NAME**. The {{ ydb-short-name }} connection name in Apache Superset.
 
-    ![](_assets/superset-ydb-connection-details.png =400x)
+    ![](_assets/superset-ydb-connection-details.png){width=400}
 
 1. Click **CONNECT**.
 

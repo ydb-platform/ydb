@@ -2,7 +2,11 @@
 
 {% include notitle [database_internals_tag](../../tags.md#database_internals) %}
 
+<<<<<<< HEAD:ydb/docs/en/core/public-materials/_includes/publications/2024/medium.md
 ![When Postgres is not enough](./_includes/postgresql.webp ={{pub-cover-size}})
+=======
+![When Postgres is not enough](./_assets/2024/postgresql.webp){width=700 height=400}
+>>>>>>> 03fabfc8d18 (docs: replace deprecated image size syntax (#62796)):ydb/docs/en/core/public-materials/publications/2024.md
 
 The [research](https://blog.ydb.tech/when-postgres-is-not-enough-performance-evaluation-of-postgresql-vs-distributed-dbmss-23bf39db2d31) presented is the result of our joint effort and close collaboration with [Evgeny Efimkin](https://www.linkedin.com/in/evgeny-efimkin-4061a893/), an expert in PostgreSQL who doesn’t work on YDB.
 

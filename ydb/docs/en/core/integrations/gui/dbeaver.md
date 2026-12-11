@@ -64,7 +64,7 @@ Perform the following steps to establish a connection:
 
     If all settings are correct, a message indicating successful connection testing will appear:
 
-    ![connection test](./_assets/dbeaver-connection-test.png =400x)
+    ![connection test](./_assets/dbeaver-connection-test.png){width=400}
 
 1. Click **Finish** to save the connection.
 

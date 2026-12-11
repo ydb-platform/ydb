@@ -16,6 +16,9 @@ items:
       href: data-formats/format-arrow.md
   - name: Работа с топиками
     href: topic.md
+    items:
+    - name: Метрики топиков с OpenTelemetry
+      href: observability/metrics/opentelemetry.md
   - name: Работа с узлами координации
     href: coordination.md
   - name: Обработка ошибок в API

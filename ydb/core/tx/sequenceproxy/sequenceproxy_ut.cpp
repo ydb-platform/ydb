@@ -6,6 +6,7 @@
 #include <ydb/core/tx/sequenceshard/public/events.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/testlib/tenant_runtime.h>
 
@@ -319,6 +320,33 @@ Y_UNIT_TEST_SUITE(SequenceProxy) {
         }
 
         UNIT_ASSERT_C(getSequenceEvents < 7 + prevGetSequenceEvents, "Too many TEvSequenceShard::TEvGetSequence events: " << getSequenceEvents - prevGetSequenceEvents);
+    }
+
+    Y_UNIT_TEST(GetSequenceDoesNotReuseOlderInFlightResult) {
+        TTenantTestRuntime runtime(MakeTenantTestConfig(false));
+        StartSchemeCache(runtime);
+
+        CreateSequence(runtime, "/dc-1", R"(
+            Name: "seq"
+        )");
+
+        auto describeSender = runtime.AllocateEdgeActor(0);
+        const auto pathId = DescribeSequence(runtime, describeSender, "/dc-1/seq");
+        auto firstSender = runtime.AllocateEdgeActor(0);
+        auto secondSender = runtime.AllocateEdgeActor(0);
+
+        TBlockEvents<TEvSequenceShard::TEvGetSequenceResult> results(runtime);
+        SendGetSequenceRequest(runtime, firstSender, pathId);
+        runtime.WaitFor("first sequence result", [&] { return !results.empty(); });
+
+        UNIT_ASSERT_VALUES_EQUAL(DoNextVal(runtime, "/dc-1/seq"), 1);
+        SendGetSequenceRequest(runtime, secondSender, pathId);
+
+        results.Unblock(1);
+        UNIT_ASSERT_VALUES_EQUAL(WaitGetSequenceResult(runtime, firstSender), 1);
+
+        results.Stop().Unblock();
+        UNIT_ASSERT_VALUES_EQUAL(WaitGetSequenceResult(runtime, secondSender), 2);
     }
 
     Y_UNIT_TEST(DropRecreate) {

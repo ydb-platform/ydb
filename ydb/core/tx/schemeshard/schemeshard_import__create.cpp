@@ -132,6 +132,10 @@ TString GetDatabase(TSchemeShard& ss) {
     return CanonizePath(ss.RootPathElements);
 }
 
+bool IsImportDatabaseAvailable(const TPath& database) {
+    return database.IsResolved() && !database.IsDeleted() && !database.IsUnderDeleting();
+}
+
 bool ShouldDelayObjectCreationOnError(
     NKikimrSchemeOp::EOperationType operationType,
     NKikimrScheme::EStatus status)
@@ -662,17 +666,21 @@ private:
         }
     }
 
-    void GetScheme(TImportInfo::TPtr importInfo, ui32 itemIdx, const TActorContext& ctx) {
+    void GetScheme(TImportInfo::TPtr importInfo, ui32 itemIdx, NIceDb::TNiceDb& db, const TActorContext& ctx) {
         Y_ABORT_UNLESS(itemIdx < importInfo->Items.size());
         auto& item = importInfo->Items.at(itemIdx);
+        const auto database = TPath::Init(importInfo->DomainPathId, Self);
+        if (!IsImportDatabaseAvailable(database)) {
+            return CancelAndPersist(db, importInfo, itemIdx, "Import database no longer exists", "cannot get scheme");
+        }
 
         YDB_LOG_INFO("TImport::TTxProgress: Get scheme",
             {"info", importInfo->ToString()},
             {"item", item.ToString(itemIdx)},
         );
 
-        item.SchemeGetter = ctx.RegisterWithSameMailbox(
-            CreateSchemeGetter(Self->SelfId(), importInfo, itemIdx, item.ExportItemIV, GetDatabase(*Self)));
+        item.SchemeGetter = ctx.RegisterWithSameMailbox(CreateSchemeGetter(
+            Self->SelfId(), importInfo, itemIdx, item.ExportItemIV, database.PathString()));
         Self->RunningImportSchemeGetters.emplace(item.SchemeGetter);
     }
 
@@ -1746,7 +1754,7 @@ private:
                     if (!Self->TableProfilesLoaded) {
                         Self->WaitForTableProfiles(Id, itemIdx);
                     } else {
-                        GetScheme(importInfo, itemIdx, ctx);
+                        GetScheme(importInfo, itemIdx, db, ctx);
                     }
                     break;
 
@@ -1909,6 +1917,9 @@ private:
         NIceDb::TNiceDb db(txc.DB);
         if (!msg.Success) {
             return CancelAndPersist(db, importInfo, msg.ItemIdx, msg.Error, "cannot get scheme");
+        }
+        if (!IsImportDatabaseAvailable(TPath::Init(importInfo->DomainPathId, Self))) {
+            return CancelAndPersist(db, importInfo, msg.ItemIdx, "Import database no longer exists", "cannot get scheme");
         }
 
         if (IsCreatedByQuery(item)) {

@@ -1,6 +1,7 @@
 #include "schemeshard_import_getters.h"
 
 #include "schemeshard_import_helpers.h"
+#include "schemeshard_impl.h"
 #include "schemeshard_private.h"
 #include "schemeshard_xxport__helpers.h"
 
@@ -716,6 +717,22 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             && ImportInfo->Items.at(ItemIdx).SchemeGetter == SelfId();
     }
 
+    bool CheckColumnExpressionDatabase() {
+        // The getter runs in SchemeShard's mailbox. A rollback can replace the path element.
+        const auto* owner = TlsActivationContext->Mailbox.FindActor(ReplyTo.LocalId());
+        if (!owner) {
+            PassAway();
+            return false;
+        }
+        const auto* schemeShard = static_cast<const TSchemeShard*>(owner);
+        const auto* database = schemeShard->PathsById.FindPtr(ImportInfo->DomainPathId);
+        if (database && !(*database)->Dropped() && !(*database)->PlannedToDrop()) {
+            return true;
+        }
+        Reply(Ydb::StatusIds::SCHEME_ERROR, "Import database no longer exists");
+        return false;
+    }
+
     void ValidateColumnExpressions() {
         if (ColumnExpressionValidator || !IsCurrentSchemeGetter()) {
             return;
@@ -723,6 +740,9 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         const auto& table = ImportInfo->Items.at(ItemIdx).Table;
         if (!table || table->store_type() == Ydb::Table::STORE_TYPE_COLUMN || !HasColumnExpressions(table->columns())) {
             return DownloadSchemeDependencies();
+        }
+        if (!CheckColumnExpressionDatabase()) {
+            return;
         }
 
         NKikimrSchemeOp::TTableDescription schema;
@@ -741,6 +761,9 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             return;
         }
         ColumnExpressionValidator = {};
+        if (!CheckColumnExpressionDatabase()) {
+            return;
+        }
         auto& result = ev->Get()->Record;
         if (NKqp::IsRetryableColumnExpressionValidationStatus(result.GetStatus())) {
             Schedule(TDuration::Seconds(3), new TEvents::TEvWakeup());

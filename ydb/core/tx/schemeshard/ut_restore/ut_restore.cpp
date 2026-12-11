@@ -8,6 +8,7 @@
 #include <ydb/core/backup/common/encryption.h>
 #include <ydb/core/backup/common/metadata.h>
 #include <ydb/core/base/localdb.h>
+#include <ydb/core/base/path.h>
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/kesus/tablet/events.h>
 #include <ydb/core/kqp/common/compilation/column_expressions.h>
@@ -24,6 +25,7 @@
 #include <ydb/core/testlib/actors/wait_events.h>
 #include <ydb/core/testlib/audit_helpers/audit_helper.h>
 #include <ydb/core/tx/datashard/datashard.h>
+#include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/schemeshard/schemeshard_billing_helpers.h>
 #include <ydb/core/tx/schemeshard/schemeshard_private.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
@@ -4703,6 +4705,88 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         const auto desc = DescribePath(runtime, "/MyRoot/Table");
         UNIT_ASSERT_VALUES_EQUAL(desc.GetPathDescription().GetTable().GetReplicationConfig().GetImportState(),
             TTableReplicationConfig::IMPORTING);
+    }
+
+    Y_UNIT_TEST_FLAGS(ImportColumnExpressionValidationUsesDestinationDatabase, DropDatabase, Reboot) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
+
+        ui64 txId = 100;
+        const TString database = "/MyRoot/Tenant";
+        TestCreateSubDomain(runtime, ++txId, "/MyRoot", R"pb(
+            Name: "Tenant"
+            PlanResolution: 50
+            TimeCastBucketsPerMediator: 2
+        )pb");
+        env.TestWaitNotification(runtime, txId);
+
+        const TTestDataWithScheme backup(R"pb(
+            columns {
+                name: "key"
+                type { optional_type { item { type_id: UINT64 } } }
+            }
+            columns {
+                name: "value"
+                type { optional_type { item { type_id: UINT64 } } }
+                default_from_expression { expression: "RandomNumber(1)" }
+            }
+            primary_key: "key"
+        )pb", {TTestData("1,42\n", "")});
+        TPortManager portManager;
+        const ui16 port = portManager.GetPort();
+        TS3Mock s3Mock(ConvertTestData(backup), TS3Mock::TSettings(port));
+        UNIT_ASSERT(s3Mock.Start());
+
+        using TNavigate = NSchemeCache::TSchemeCacheNavigate;
+        // This fixture has no local KQP service, so validation needs to resolve the database's compute nodes.
+        TBlockEvents<TEvTxProxySchemeCache::TEvNavigateKeySet> lookups(runtime, [](const auto& ev) {
+            const auto& entries = ev->Get()->Request->ResultSet;
+            return entries.size() == 1 && entries.front().Operation == TNavigate::OpPath
+                && entries.front().RequestType == TNavigate::TEntry::ERequestType::ByPath
+                && !entries.front().RedirectRequired && !entries.front().SyncVersion;
+        });
+        const ui64 importId = ++txId;
+        TestImport(runtime, importId, database, Sprintf(R"pb(
+            ImportFromS3Settings {
+                endpoint: "localhost:%d"
+                scheme: HTTP
+                items { destination_path: "/MyRoot/Tenant/Table" }
+            }
+        )pb", port));
+
+        const auto waitForDatabaseLookup = [&] {
+            runtime.WaitFor("column expression validation database lookup", [&] { return !lookups.empty(); });
+            const auto& lookup = lookups.front()->Get()->Request->ResultSet.front();
+            UNIT_ASSERT_VALUES_EQUAL(CanonizePath(lookup.Path), database);
+        };
+        waitForDatabaseLookup();
+        const auto validator = lookups.front()->Sender;
+
+        if constexpr (DropDatabase) {
+            TestDropSubDomain(runtime, ++txId, "/MyRoot", "Tenant");
+            env.TestWaitNotification(runtime, txId);
+            TestLs(runtime, database, false, NLs::PathNotExist);
+        }
+        if constexpr (Reboot) {
+            lookups.clear();
+            RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        }
+        if constexpr (DropDatabase) {
+            if constexpr (!Reboot) {
+                runtime.Send(new IEventHandle(validator, runtime.AllocateEdgeActor(), new TEvents::TEvWakeup()));
+            }
+            runtime.SimulateSleep(TDuration::Seconds(5));
+            TestGetImport(runtime, importId, "", Ydb::StatusIds::CANCELLED);
+            return;
+        }
+        if constexpr (Reboot) {
+            waitForDatabaseLookup();
+        }
+
+        TestCancelImport(runtime, ++txId, database, importId);
+        env.TestWaitNotification(runtime, importId);
+        TestGetImport(runtime, importId, database, Ydb::StatusIds::CANCELLED);
     }
 
     Y_UNIT_TEST_FLAG(ShouldSucceedOnParquetTable, EnableDataShardDirectPartImport) {

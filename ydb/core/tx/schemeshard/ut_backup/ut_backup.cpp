@@ -1,5 +1,6 @@
 #include "ut_helpers/ut_backup_restore_common.h"
 
+#include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 #include <ydb/core/wrappers/s3_wrapper.h>
 #include <ydb/core/wrappers/ut_helpers/s3_mock.h>
@@ -454,6 +455,23 @@ Y_UNIT_TEST_SUITE(TBackupTests) {
         env.TestWaitNotification(runtime, txId);
     }
 
+    void TestRejectedYtBackup(TTestActorRuntime& runtime, ui64 txId, const TString& issue) {
+        const auto schemeShard = TTestTxConfig::SchemeShard;
+        auto request = MakeHolder<TEvTx>(txId, schemeShard);
+        auto& tx = *request->Record.AddTransaction();
+        tx.SetOperationType(NKikimrSchemeOp::EOperationType::ESchemeOpBackup);
+        tx.SetWorkingDir("/MyRoot");
+        auto& backup = *tx.MutableBackup();
+        backup.SetTableName("Table");
+        auto& settings = *backup.MutableYTSettings();
+        settings.SetHost("localhost");
+        settings.SetPort(1);
+        settings.SetTablePattern("<append=true>//tmp/table");
+
+        AsyncSend(runtime, schemeShard, request.Release());
+        TestModificationResults(runtime, txId, {{NKikimrScheme::StatusPreconditionFailed, issue}});
+    }
+
     Y_UNIT_TEST(ShouldRejectBackupToYtOfTableWithGeneratedColumn) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
@@ -481,14 +499,7 @@ Y_UNIT_TEST_SUITE(TBackupTests) {
         )");
         env.TestWaitNotification(runtime, txId);
 
-        TestBackup(runtime, ++txId, "/MyRoot", R"(
-            TableName: "Table"
-            YTSettings {
-                Host: "localhost"
-                Port: 1
-            }
-        )",
-            { { NKikimrScheme::StatusPreconditionFailed, "Cannot backup table with generated column 'sum'" } });
+        TestRejectedYtBackup(runtime, ++txId, "Cannot backup table with generated column 'sum'");
     }
 
     Y_UNIT_TEST(ShouldRejectBackupToYtOfTableWithDefaultExpression) {
@@ -514,15 +525,7 @@ Y_UNIT_TEST_SUITE(TBackupTests) {
         )pb");
         env.TestWaitNotification(runtime, txId);
 
-        TestBackup(runtime, ++txId, "/MyRoot", R"pb(
-            TableName: "Table"
-            YTSettings {
-                Host: "localhost"
-                Port: 1
-            }
-        )pb",
-            { { NKikimrScheme::StatusPreconditionFailed,
-                "Cannot backup table with DEFAULT expression column 'ts'" } });
+        TestRejectedYtBackup(runtime, ++txId, "Cannot backup table with DEFAULT expression column 'ts'");
     }
 
 } // TBackupTests

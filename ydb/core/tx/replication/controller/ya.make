@@ -35,6 +35,7 @@ SRCS(
     controller.cpp
     dst_alterer.cpp
     dst_creator.cpp
+    dst_cdc_creation.cpp
     dst_cdc_creator.cpp
     dst_remover.cpp
     event_util.cpp

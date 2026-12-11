@@ -64,6 +64,21 @@ TEvPrivate::TEvCreateDstResult::TEvCreateDstResult(ui64 rid, ui64 tid, const TPa
 {
 }
 
+TEvPrivate::TEvCreateDstResult::TEvCreateDstResult(ui64 rid, ui64 tid,
+        std::unique_ptr<NKikimrReplicationController::TCdcTarget> prepared)
+    : TBase(rid, tid, NKikimrScheme::StatusSuccess)
+    , CdcPrepared(std::move(prepared))
+{
+}
+
+TEvPrivate::TEvCreateDstResult::TEvCreateDstResult(ui64 rid, ui64 tid,
+        const TPathId& topicPathId, const TPathId& streamPathId)
+    : TBase(rid, tid, NKikimrScheme::StatusSuccess)
+    , DstPathId(topicPathId)
+    , CdcStreamPathId(streamPathId)
+{
+}
+
 TEvPrivate::TEvCreateDstResult::TEvCreateDstResult(ui64 rid, ui64 tid, NKikimrScheme::EStatus status, const TString& error)
     : TBase(rid, tid, status, error)
 {

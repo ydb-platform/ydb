@@ -4,6 +4,7 @@
 #include "target_cdc.h"
 #include "target_transfer.h"
 
+#include <ydb/core/tx/replication/controller/protos/cdc_target.pb.h>
 #include <ydb/core/tx/replication/controller/protos/schema_barrier.pb.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
@@ -135,7 +136,7 @@ class TController::TTxInit: public TTxBase {
             case TReplication::ETargetKind::CdcTopic: {
                 NKikimrReplicationController::TCdcTarget cdc;
                 Y_ABORT_UNLESS(cdc.ParseFromString(rowset.GetValue<Schema::Targets::Cdc>()));
-                config = std::make_shared<TTargetCdcTopic::TConfig>(srcPath, dstPath, cdc);
+                config = TTargetCdcTopic::MakeConfig(srcPath, dstPath, cdc);
                 break;
             }
             case TReplication::ETargetKind::Topic:

@@ -8,7 +8,7 @@
 #include <ydb/library/aclib/aclib.h>
 
 #include <library/cpp/json/json_reader.h>
-#include <library/cpp/json/json_writer.h>
+#include <library/cpp/json/writer/json.h>
 
 #include <util/generic/hash_set.h>
 #include <util/generic/string.h>
@@ -63,15 +63,15 @@ namespace {
 
 TString ExtractAuditBody(const NHttp::THttpRequest& request) {
     TStringBuf body = request.Body;
-    TString maskedBody;
     // Mask the credential used by the monitoring login handler. POST /login authenticates with the top-level JSON password.
     if (request.Method == "POST" && request.GetURI() == "/login") {
         NJson::TJsonValue json;
         NJson::TJsonValue* password;
         if (NJson::ReadJsonTree(body, &json) && json.GetValuePointer("password", &password)) {
             *password = "<obfuscated>";
-            maskedBody = NJson::WriteJson(json, false);
-            body = maskedBody;
+            NJsonWriter::TBuf writer(NJsonWriter::HEM_UNSAFE);
+            writer.WriteJsonValue(&json, false, PREC_AUTO_KEEP_FLOAT);
+            body = writer.Str();
         }
     }
     if (body.size() > MAX_AUDIT_BODY_SIZE) {

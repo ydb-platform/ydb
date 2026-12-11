@@ -262,6 +262,14 @@ void ReadContainerToJson(const TContainerCursor& cursor, TJsonWriter& writer) {
     }
 }
 
+TString SerializeToJson(const TContainerCursor& cursor, const TJsonWriterConfig& config) {
+    TStringStream output;
+    TJsonWriter writer(&output, config);
+    ReadContainerToJson(cursor, writer);
+    writer.Flush();
+    return output.Str();
+}
+
 } // namespace
 
 TString SerializeToJson(const TBinaryJson& binaryJson) {
@@ -274,16 +282,16 @@ TString SerializeToJson(const TContainerCursor& cursor) {
     config.FloatNDigits = 8;
     config.WriteNanAsString = true;
 
-    TStringStream output;
-    TJsonWriter writer(&output, config);
-    ReadContainerToJson(cursor, writer);
-    writer.Flush();
-    return output.Str();
+    return SerializeToJson(cursor, config);
 }
 
 TString SerializeToJson(TStringBuf binaryJson) {
     auto reader = TBinaryJsonReader::Make(binaryJson);
     return SerializeToJson(reader->GetRootCursor());
+}
+
+TString SerializeToJson(TStringBuf binaryJson, const TJsonWriterConfig& config) {
+    return SerializeToJson(TBinaryJsonReader::Make(binaryJson)->GetRootCursor(), config);
 }
 
 namespace {

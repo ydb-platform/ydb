@@ -11,6 +11,8 @@
 #include <ydb/library/actors/wilson/wilson_span.h>
 #include <ydb/library/wilson_ids/wilson.h>
 
+#include <list>
+
 namespace NKikimr::NBlobDepot {
 
 #define ENUMERATE_INCOMING_EVENTS(XX) \
@@ -264,6 +266,7 @@ namespace NKikimr::NBlobDepot {
                 EvPendingEventQueueWatchdog,
                 EvPushMetrics,
                 EvS3GetThrottleWakeup,
+                EvS3ReadResult,
             };
         };
 
@@ -314,6 +317,7 @@ namespace NKikimr::NBlobDepot {
 
                 cFunc(TEvPrivate::EvPushMetrics, HandlePushMetrics);
 
+                fFunc(TEvPrivate::EvS3ReadResult, HandleS3ReadResult);
                 cFunc(TEvPrivate::EvS3GetThrottleWakeup, HandleS3GetThrottleWakeup);
             )
 
@@ -328,6 +332,9 @@ namespace NKikimr::NBlobDepot {
             }
             NTabletPipe::CloseAndForgetClient(SelfId(), PipeId);
             ReleaseS3Wrapper();
+            if (ProxyId) {
+                Send(ProxyId, new TEvents::TEvPoison);
+            }
             TActor::PassAway();
         }
 
@@ -341,6 +348,7 @@ namespace NKikimr::NBlobDepot {
         }
 
         void Handle(TEvBlobStorage::TEvConfigureProxy::TPtr ev) {
+            bool done = false;
             if (const auto& info = ev->Get()->Info) {
                 Y_ABORT_UNLESS(info->BlobDepotId);
                 if (TabletId != *info->BlobDepotId) {
@@ -350,14 +358,18 @@ namespace NKikimr::NBlobDepot {
                         ConnectToBlobDepot();
                     }
                 }
-                if (!info->GetTotalVDisksNum()) {
-                    // proxy finishes serving user requests
-                    TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, ProxyId, {}, nullptr, 0));
-                    ProxyId = {};
-                }
+                // decommitted group has lost its physical part, the proxy has nothing to serve anymore; group's VDisk
+                // count can't tell this, as bridge proxy group has no VDisks of its own even before decommission ends
+                done = info->DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::DONE;
             }
             if (ProxyId) {
+                // the proxy gets the configuration even when it is going to be stopped, to pass us requests it has queued
+                // while being unconfigured
                 TActivationContext::Send(ev->Forward(ProxyId));
+                if (done) {
+                    TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, std::exchange(ProxyId, {}), {},
+                        nullptr, 0));
+                }
             }
         }
 
@@ -381,6 +393,7 @@ namespace NKikimr::NBlobDepot {
         template<typename TEvent>
         void HandleOtherResponse(TAutoPtr<TEventHandle<TEvent>> ev);
 
+        TRequestsInFlight::node_type ExtractRequest(ui64 id, TRequestsInFlight& map);
         void OnRequestComplete(ui64 id, TRequestSender::TResponse response, TRequestsInFlight& map,
             std::shared_ptr<TEvBlobStorage::TExecutionRelay> executionRelay = nullptr);
         void DropTabletRequest(ui64 id);
@@ -458,6 +471,8 @@ namespace NKikimr::NBlobDepot {
             const ui64 QueryId;
             mutable TString QueryIdString;
             const TMonotonic StartTime;
+            const TInstant Deadline;
+            const TMonotonic DeadlineMonotonic;
             std::multimap<TMonotonic, TQuery*>::iterator QueryWatchdogMapIter;
             NLog::EPriority WatchdogPriority = NLog::PRI_WARN;
             bool Destroyed = false;
@@ -475,6 +490,8 @@ namespace NKikimr::NBlobDepot {
             virtual ~TQuery();
 
             void CheckQueryExecutionTime(TMonotonic now);
+            bool CheckDeadline(TMonotonic now);
+            void SetResolveDeadline(NKikimrBlobDepot::TEvResolve& resolve) const;
 
             void EndWithError(NKikimrProto::EReplyStatus status, const TString& errorReason,
                 bool isTabletStorageInfoVersionObsolete = false, ui32 actualGeneration = 0);
@@ -486,7 +503,7 @@ namespace NKikimr::NBlobDepot {
 
             virtual void OnUpdateBlock() {}
             virtual void OnRead(ui64 /*tag*/, TReadOutcome&& /*outcome*/) {}
-            virtual void OnIdAllocated(bool /*success*/) {}
+            virtual void OnIdAllocated(bool /*success*/, const TString& /*errorReason*/) {}
             virtual void OnDestroy(bool /*success*/) {}
             virtual void OnPutS3ObjectResponse(std::optional<TString>&& /*error*/, bool /*slowDown*/) { Y_ABORT(); }
             virtual void OnCheckIntegrity(TCheckOutcome&& /*outcome*/) {}
@@ -517,9 +534,14 @@ namespace NKikimr::NBlobDepot {
             bool IssueRead(TReadArg&& arg, TString& error);
             void HandleGetResult(const TRequestContext::TPtr& context, TEvBlobStorage::TEvGetResult& msg);
             void HandleResolveResult(const TRequestContext::TPtr& context, TEvBlobDepot::TEvResolveResult& msg);
+            void HandleResolveDisconnected(const TRequestContext::TPtr& context);
 
             void IssueCheckIntegrity(TReadArg&& arg);
             void HandleCheckIntegrityResult(const TRequestContext::TPtr& context, TEvBlobStorage::TEvCheckIntegrityResult& msg);
+            void HandleCheckIntegrityS3Result(TCheckContext& checkContext, const TString& key, ui32 len,
+                std::optional<TString> data, const char *error);
+            void OnCheckIntegrityPartDone(TCheckContext& checkContext);
+            void HandleCheckIntegrityResolveResult(const TRequestContext::TPtr& context, TEvBlobDepot::TEvResolveResult& msg);
 
         public:
             struct TDeleter {
@@ -555,6 +577,8 @@ namespace NKikimr::NBlobDepot {
         size_t PendingEventBytes = 0;
         static constexpr size_t MaxPendingEventBytes = 32'000'000; // ~32 MB
         static constexpr TDuration EventExpirationTime = TDuration::Seconds(60);
+        // A query cancellation can unlink pending reads during agent destruction.
+        std::list<ui64> PendingS3Reads;
         std::multimap<TMonotonic, TQuery*> QueryWatchdogMap;
         TIntrusiveListWithAutoDelete<TQuery, TQuery::TDeleter, TExecutingQueries> ExecutingQueries;
         TIntrusiveListWithAutoDelete<TQuery, TQuery::TDeleter, TExecutingQueries> DeletePendingQueries;
@@ -571,7 +595,11 @@ namespace NKikimr::NBlobDepot {
         void Handle(TEvBlobStorage::TEvBunchOfEvents::TPtr ev);
         void HandleQueryWatchdog();
 
-        void Invoke(std::function<void()> callback) { callback(); }
+        // called by helper actors through InvokeOtherActor, so no query is on the stack and the ended ones can go
+        void Invoke(std::function<void()> callback) {
+            callback();
+            DeletePendingQueries.Clear();
+        }
 
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
@@ -602,7 +630,7 @@ namespace NKikimr::NBlobDepot {
             void RebuildHeap();
 
             void EnqueueQueryWaitingForId(TQuery *query);
-            void ProcessQueriesWaitingForId(bool success);
+            void ProcessQueriesWaitingForId(bool success, const TString& errorReason = {});
         };
 
         THashMap<NKikimrBlobDepot::TChannelKind::E, TChannelKind> ChannelKinds;
@@ -667,7 +695,10 @@ namespace NKikimr::NBlobDepot {
             }
         }
 
-        struct TPendingS3Read {
+        struct TS3Read : TRequestContext {
+            ui64 RequestId;
+            TMonotonic Deadline;
+            std::optional<std::list<ui64>::iterator> Queued;
             TString Key;
             ui32 Offset;
             ui32 Len;
@@ -696,12 +727,14 @@ namespace NKikimr::NBlobDepot {
         ui32 ConsecutiveSuccessfulGetBatches = 0;
         ui32 S3GetsInFlight = 0;
         ui32 S3PutsInFlight = 0;
-        std::deque<TPendingS3Read> PendingS3Reads;
 
-        void IssueOrEnqueueS3Read(TPendingS3Read&& read);
-        void DispatchS3Read(TPendingS3Read&& read);
+        struct TEvS3ReadResult;
+        class TS3ReadReplyActor;
+        void HandleS3ReadResult(TAutoPtr<IEventHandle> ev);
+        void IssueOrEnqueueS3Read(TS3Read& read);
+        void DispatchS3Read(const TS3Read& read);
         void NotifyS3GetSlowDown();
-        void OnS3GetCompleted(bool success, ui64 bytes);
+        void OnS3GetCompleted(bool success);
         void RunPendingS3ReadsIfPossible();
         void HandleS3GetThrottleWakeup();
 

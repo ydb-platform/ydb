@@ -102,9 +102,8 @@ inline bool SendToBSProxy(const TActorContext &ctx, TGroupId groupId, IEventBase
 
 // A block with generation Max<ui32>() is the persistent tombstone of a complete tablet deletion:
 // Hive sets it (see THive::BlockStorageForDelete) right before collecting the tablet's data, and
-// afterwards nothing can ever be written for that tablet again. So whoever stores data for this
-// tablet may drop all of it, along with any barrier bookkeeping, without waiting for the hard
-// barrier that Hive sends next -- that barrier may legitimately never be observed.
+// afterwards nothing can ever be written for that tablet again. All its blobs can be collected
+// even if the hard barrier that Hive sends next has already been compacted away.
 inline constexpr bool IsCompleteTabletDeletionBlock(ui32 blockedGeneration) {
     return blockedGeneration == Max<ui32>();
 }
@@ -580,6 +579,8 @@ struct TEvBlobStorage {
         EvControllerDDiskInfoGetTabletResult        = 0x10031635,
         EvControllerDDiskInfoTabletRevisionChanged  = 0x10031636,
         EvControllerSubscribeDatabaseSpace          = 0x10031637,
+        EvControllerQueryBridgeStorage             = 0x10031638,
+        EvControllerQueryBridgeStorageResult       = 0x10031639,
 
         // BSC interface result section
         EvControllerNodeServiceSetUpdate            = 0x10031802,
@@ -647,6 +648,9 @@ struct TEvBlobStorage {
         EvNodeWardenAcquireBlobDepotS3Router,
         EvNodeWardenReleaseBlobDepotS3Router,
         EvNodeConfigGetSelfHealState,
+        // Keep the main branch event numbers across the unused slots in this release.
+        EvNodeWardenRegisterBridgeProxy = EvNodeConfigGetSelfHealState + 2,
+        EvBridgeProxyReadLayouts = EvNodeConfigGetSelfHealState + 6,
 
         // Other
         EvRunActor = EvPut + 15 * 512,
@@ -1201,9 +1205,16 @@ struct TEvBlobStorage {
             ui32 RequestedSize;
             TRope Buffer;
             TVector<TPartMapItem> PartMap;
+            // GC metadata reported by the replicas contributing to this response. DoNotKeep overrides Keep.
+            // Both false means no flag was reported. A retained index record can report a flag even on NODATA.
             bool Keep = false;
             bool DoNotKeep = false;
             std::optional<bool> LooksLikePhantom; // filled only when PhantomCheck is true
+
+            void MergeKeepFlags(bool keep, bool doNotKeep) {
+                DoNotKeep |= doNotKeep;
+                Keep = (Keep || keep) && !DoNotKeep;
+            }
 
             TResponse()
                 : Status(NKikimrProto::UNKNOWN)
@@ -1513,6 +1524,7 @@ struct TEvBlobStorage {
         const TWriteSource WriteSource;
         const std::optional<ui32> Version;
         bool IsMonitored = true;
+        bool IsIdempotent = false;
 
         TEvBlock(TCloneEventPolicy, const TEvBlock& origin)
             : TEvRequestCommon(CloneEventPolicy, origin)
@@ -1523,6 +1535,7 @@ struct TEvBlobStorage {
             , WriteSource(origin.WriteSource)
             , Version(origin.Version)
             , IsMonitored(origin.IsMonitored)
+            , IsIdempotent(origin.IsIdempotent)
         {}
 
         TEvBlock(ui64 tabletId, ui32 generation, TInstant deadline,
@@ -1554,6 +1567,7 @@ struct TEvBlobStorage {
             }
             str << " Deadline# " << Deadline.MilliSeconds()
                 << " IsMonitored# " << IsMonitored
+                << " IsIdempotent# " << IsIdempotent
                 << "}";
             return str.Str();
         }
@@ -2584,6 +2598,9 @@ struct TEvBlobStorage {
             TLogoBlobID Id;
             bool Keep = false;
             bool DoNotKeep = false;
+            // some disk has a part of the blob; a disk may have a record of the blob with flags only, e.g. a Keep flag
+            // that has come before the data
+            bool HasData = true;
 
             TString ToString() const {
                 TStringStream str;
@@ -2599,6 +2616,9 @@ struct TEvBlobStorage {
                 if (DoNotKeep) {
                     s << "d";
                 }
+                if (!HasData) {
+                    s << "n";
+                }
             }
 
             auto GetKey() const {
@@ -2609,6 +2629,7 @@ struct TEvBlobStorage {
         std::deque<TBlock> Blocks;
         std::deque<TBarrier> Barriers;
         std::deque<TBlob> Blobs;
+        ui64 ReplyBytes = 0; // total size of the VDisk replies the proxy has got for this result
 
         TEvAssimilateResult(NKikimrProto::EReplyStatus status, TString errorReason = {})
             : TEvResultCommon(status)
@@ -2753,6 +2774,8 @@ struct TEvBlobStorage {
     struct TEvControllerUpdateSyncerState;
     struct TEvControllerSubscribeDatabaseSpace;
     struct TEvControllerDatabaseSpaceState;
+    struct TEvControllerQueryBridgeStorage;
+    struct TEvControllerQueryBridgeStorageResult;
 
     struct TEvControllerAllocateDDiskBlockGroup;
     struct TEvControllerAllocateDDiskBlockGroupResult;

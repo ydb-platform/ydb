@@ -68,7 +68,7 @@ LIMIT 10;
 
 Обратите внимание, что, в отличие от полнотекстового и векторного поиска, гибридный запрос **не** использует `VIEW IndexName`: индексы выбираются по аргументам `HybridRank`, а чтение идёт по основной таблице.
 
-`PRAGMA ydb.KMeansTreeSearchTopSize` управляет полнотой векторной ветви — см. [KMeansTreeSearchTopSize](../yql/reference/syntax/select/vector_index.md#KMeansTreeSearchTopSize). Как и при обычном векторном поиске, его следует задавать явно.
+`PRAGMA ydb.KMeansTreeSearchTopSize` управляет полнотой векторной ветви — см. [KMeansTreeSearchTopSize](../yql/reference/syntax/select/vector_index.md#kmeanstreesearchtopsize). Как и при обычном векторном поиске, его следует задавать явно.
 
 ## Настройка объединения {#tuning}
 

@@ -43,6 +43,9 @@ class TPersQueue : public NKeyValue::TKeyValueFlat, public TLogPrefix {
     void CreatedHook(const TActorContext& ctx) override;
     bool HandleHook(STFUNC_SIG) override;
 
+    bool IsTopicMutateDisabled(const TActorContext& ctx) const;
+    bool IsConsumerOffsetCommitDisabled(const TString& consumerName, const TActorContext& ctx) const;
+
     void ReplyError(const TActorContext& ctx, const ui64 responseCookie, NPersQueue::NErrorCode::EErrorCode errorCode, const TString& error);
 
     void HandleWakeup(const TActorContext&);
@@ -200,6 +203,7 @@ class TPersQueue : public NKeyValue::TKeyValueFlat, public TLogPrefix {
     void ProcessCheckMessageDeduplicationRequests(const TPartitionId& partitionId);
 
     void Handle(TEvPQ::TEvPartitionScaleStatusChanged::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvPQ::TEvApplyReplicationConfig::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPQ::TBroadcastPartitionError::TPtr& ev, const TActorContext& ctx);
 
     TStructuredMessage LogPrefix() const override;

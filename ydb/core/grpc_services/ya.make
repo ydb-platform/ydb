@@ -16,6 +16,9 @@ SRCS(
     rpc_alter_table.cpp
     rpc_begin_transaction.cpp
     rpc_bridge.cpp
+    rpc_bridge_get_cluster_state.cpp
+    rpc_bridge_storage.cpp
+    rpc_bridge_mode.cpp
     rpc_cluster_state.cpp
     rpc_cms.cpp
     rpc_config.cpp
@@ -211,7 +214,7 @@ PEERDIR(
     ydb/core/io_formats/ydb_dump
     ydb/core/kesus/tablet
     ydb/core/kqp/common
-    ydb/core/kqp/opt
+    ydb/core/kqp/query_plan
     ydb/core/local_indexes/bloom
     ydb/core/persqueue/deferred_publish
     ydb/core/protos
@@ -235,6 +238,7 @@ PEERDIR(
     ydb/library/persqueue/topic_parser
     ydb/library/protobuf_printer
     ydb/library/yaml_config
+    ydb/library/yaml_json
     ydb/library/cloud_permissions
     yql/essentials/parser/pg_wrapper/interface
     yql/essentials/public/types

@@ -22,6 +22,8 @@ Sampling (`ANALYZE SAMPLE` with a rate below `1`) does not change the schedule.
 
 ### Change threshold {#background-analyze-change-ratio-threshold-percent}
 
+{% include [background-analyze-experimental-warning](../../_includes/background-analyze-experimental-warning.md) %}
+
 `background_analyze_change_ratio_threshold_percent` allows statistics to be refreshed after data changes without waiting for the scheduled 24-hour interval. It applies when background collection is enabled and sets a threshold as a percentage of the current row count. Row updates and deletes since the last full `ANALYZE` are counted toward the threshold.
 
 For example, if the table currently has 1,000 rows, a 20% threshold corresponds to 200 updates or deletes. Repeated changes to the same row are counted separately.

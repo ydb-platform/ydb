@@ -86,6 +86,10 @@ namespace NKikimr::NStorage {
         std::optional<TString> ErrorReason; // set when BSC hasn't provided base config, BaseConfig is empty then
     };
 
+    struct TEvNodeWardenDynamicConfigSubscribe
+        : TEventPB<TEvNodeWardenDynamicConfigSubscribe, NKikimrBlobStorage::TEvNodeWardenDynamicConfigSubscribe, TEvBlobStorage::EvNodeWardenDynamicConfigSubscribe>
+    {};
+
     struct TEvNodeWardenDynamicConfigPush
         : TEventPB<TEvNodeWardenDynamicConfigPush, NKikimrBlobStorage::TEvNodeWardenDynamicConfigPush, TEvBlobStorage::EvNodeWardenDynamicConfigPush>
     {};
@@ -177,6 +181,18 @@ namespace NKikimr::NStorage {
                 std::optional<NKikimrBlobStorage::TStorageConfig> committedConfig)
             : Config(std::move(config))
             , CommittedConfig(std::move(committedConfig))
+        {}
+    };
+
+    struct TEvNodeWardenRegisterBridgeProxy
+        : TEventLocal<TEvNodeWardenRegisterBridgeProxy, TEvBlobStorage::EvNodeWardenRegisterBridgeProxy>
+    {
+        const TGroupId GroupId;
+        const bool Registered;
+
+        TEvNodeWardenRegisterBridgeProxy(TGroupId groupId, bool registered)
+            : GroupId(groupId)
+            , Registered(registered)
         {}
     };
 

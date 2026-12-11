@@ -404,6 +404,13 @@ public:
                     for (const auto& indexTable : fullText.GetIndexTables()) {
                         addTable(indexTable.GetTable());
                     }
+                    // In rowid mode the plan also pins the schema version of the unique secondary
+                    // index impl table used to resolve __ydb_row_id -> PK (see TUniqueIndexReader).
+                    // It is not part of the fulltext index's own impl tables, and it advances
+                    // independently, so track it as well.
+                    if (fullText.HasUniqueIndexImplTable()) {
+                        addTable(fullText.GetUniqueIndexImplTable().GetTable());
+                    }
                 }
             }
 
@@ -529,6 +536,12 @@ public:
 
     bool ShouldAcquireLocks(const TKqpPhyTxHolder::TConstPtr& tx) {
         Y_UNUSED(tx);
+        AFL_ENSURE(UserRequestContext);
+        if (UserRequestContext->IsStreamingQuery) {
+            // Streaming queries are long-running: held-open read locks would be
+            // broken by any concurrent write and abort the query.
+            return false;
+        }
         if (*TxCtx->EffectiveIsolationLevel != NKqpProto::ISOLATION_LEVEL_SERIALIZABLE &&
                 *TxCtx->EffectiveIsolationLevel != NKqpProto::ISOLATION_LEVEL_STRICT_SERIALIZABLE &&
                 *TxCtx->EffectiveIsolationLevel != NKqpProto::ISOLATION_LEVEL_SNAPSHOT_RW &&

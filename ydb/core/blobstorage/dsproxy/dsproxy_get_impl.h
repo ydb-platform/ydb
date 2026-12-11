@@ -23,6 +23,7 @@ class TGetImpl {
     const TIntrusivePtr<TBlobStorageGroupInfo> Info;
     TArrayHolder<TEvBlobStorage::TEvGet::TQuery> Queries;
     const TNodeLayoutInfoPtr NodeLayout;
+    const TVector<ui32>* const MirrorReadDistances;
     const ui32 QuerySize;
     const bool IsInternal;
     const bool IsVerboseNoDataEnabled;
@@ -70,11 +71,12 @@ public:
     TGetImpl(const TIntrusivePtr<TBlobStorageGroupInfo> &info, const TIntrusivePtr<TGroupQueues> &groupQueues,
             TEvBlobStorage::TEvGet *ev, TNodeLayoutInfoPtr&& nodeLayout,
             const TAccelerationParams& accelerationParams, bool enableChecksumCalcAndValidationOnDsProxy = false,
-            const TString& requestPrefix = {})
+            const TString& requestPrefix = {}, bool usePhysicalBridgeReadLocality = false)
         : Deadline(ev->Deadline)
         , Info(info)
         , Queries(ev->Queries.Release())
         , NodeLayout(std::move(nodeLayout))
+        , MirrorReadDistances(NodeLayout ? &NodeLayout->GetMirrorReadDistances(usePhysicalBridgeReadLocality) : nullptr)
         , QuerySize(ev->QuerySize)
         , IsInternal(ev->IsInternal)
         , IsVerboseNoDataEnabled(ev->IsVerboseNoDataEnabled)

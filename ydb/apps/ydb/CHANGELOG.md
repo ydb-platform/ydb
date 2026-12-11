@@ -1,5 +1,14 @@
+* Fixed a crash when searching documentation in interactive AI mode.
 * `export s3`, `export nfs` and `export yt` now honor `__omit_backup = "true"`; `tools dump` honors it for tables and changefeeds. S3 export/import now skip async replication changefeeds.
 * Async replication descriptions and SQL dumps now include the availability period.
+* Added `--skip-storage-pool-conversion` option to `ydb admin cluster bridge convert` to leave existing storage pools and their groups non-bridged when converting a cluster into a bridged one; only static storage groups are converted then.
+* Added `ydb admin cluster bridge remove-pile` command to remove a DISCONNECTED pile from a bridged cluster along with all its data (asks for confirmation unless `-y` is given).
+* Added `ydb admin cluster bridge add-pile` command to add a pile listed in the bridge config to a running bridged cluster, and the pending pile operation to the output of `ydb admin cluster bridge list`.
+
+* Added `ydb bridge convert` to migrate an ordinary cluster to single-pile bridge mode.
+
+* Added support for repeating `--pile` in `ydb admin cluster bridge failover` to disconnect multiple failed piles in one operation.
+
 
 * Fixed false canonical result mismatches for empty optional `String` and `Utf8` values in `ydb workload ... run --check-canonical`.
 * Fixed a memory leak when closing producers in `ydb workload topic run write|full`.
@@ -7,6 +16,7 @@
 * Added support for column-oriented (OLAP) tables to the `ydb tools dump` and `ydb tools restore` commands. `--import-data` is not supported for column tables and automatically falls back to `--bulk-upsert`.
 * Fixed `ydb tools restore` failing on `Float` and `Double` NaN/infinity values in local backups, and added file, line, column, and value context to parsing errors.
 * Added support for `--format svg` plan format to `ydb sql` command when used with `--explain` or `--explain-analyze` options
+* Fixed text and SVG rendering of structured NewRBO EXPLAIN plan properties.
 * Added `--content-based-deduplication` option to `ydb topic create` and `ydb topic alter` commands.
 * Added `--aws-sdk-log` option to `ydb workload sqs run read|write` commands.
 * Added support for the new `setnotnull` operation in the `ydb operation` subcommands.

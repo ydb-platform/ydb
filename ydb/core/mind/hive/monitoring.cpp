@@ -2595,13 +2595,12 @@ function showConfirmationModal(message, onConfirm, onDismiss) {
         + '</div>'
         + '</div>');
 
-    $('.modal').remove();
     $('body').append(modal);
     modal.modal('show');
 
     modal.find('.confirm-btn').click(function () {
         if (onConfirm) onConfirm();
-        modal.modal('hide').remove();
+        modal.modal('hide');
     });
 
     modal.on('hidden.bs.modal', function () {

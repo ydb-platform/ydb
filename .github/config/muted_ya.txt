@@ -45,6 +45,8 @@ ydb/core/kqp/ut/new_parser/corpus KqpParserCorpus.t1_04a6749313_1
 ydb/core/kqp/ut/new_parser/corpus KqpParserCorpus.t1_04a6749313_2
 ydb/core/kqp/ut/new_parser/corpus KqpParserCorpus.t1_a0d4c3a5a7_1
 ydb/core/kqp/ut/new_parser/corpus KqpParserCorpus.t1_a0d4c3a5a7_2
+ydb/core/kqp/ut/new_parser/fallback KqpYqlCoverage.NamedScalarSubqueryCoalescesEmptyResults
+ydb/core/kqp/ut/new_parser/fallback KqpYqlCoverage.StoredRandomGeneratedSchemaUsesFallback
 ydb/core/kqp/ut/new_parser/fallback KqpYqlCoverage.TemporaryTablesUseSessionMetadata
 ydb/core/kqp/ut/olap KqpOlapColumnDefaults.SparsedDefaultChangeViaPlainKeepsValues
 ydb/core/kqp/ut/olap KqpOlapScanCleanup.ColumnDataRequestAfterCleanupDoesNotCrash

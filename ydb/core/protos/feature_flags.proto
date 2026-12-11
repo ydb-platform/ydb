@@ -471,4 +471,7 @@ message TFeatureFlags {
     // Allow PQ tablets to forward mirrored topic configs to PQRB for schema replication.
     optional bool EnableTopicSchemaReplication = 414 [default = false];
     optional bool EnableFulltextIndexTtl = 418 [default = false];
+    // Enables configuring column-table TTL on DyNumber, Date32, Datetime64 and Timestamp64.
+    // Existing TTL settings continue to execute when the flag is disabled.
+    optional bool EnableColumnShardExtendedTtlTypes = 366 [default = false];
 }

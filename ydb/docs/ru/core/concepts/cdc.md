@@ -182,6 +182,8 @@ Change Data Capture (CDC) обеспечивает захват изменени
 
 ### Переносимый формат JSON {#interoperable-json}
 
+Флаг `enable_changefeed_interoperable_json_format` в разделе `feature_flags` разрешает создание потоков этого формата. По умолчанию флаг выключен. Уже созданные потоки продолжают работать при выключенном флаге.
+
 Укажите `FORMAT = 'INTEROPERABLE_JSON'`, чтобы читать типизированные значения столбцов обычным JSON-парсером. В этом формате каждая запись об изменении строки содержит поле `"format":"INTEROPERABLE_JSON"`. Правила одинаковы для первичного ключа и полей `update`, `reset`, `oldImage`, `newImage`. Потребителю нужна схема таблицы, включая масштаб десятичного числа.
 
 Для целых чисел формат использует рекомендации [RFC 7493 §2.2](https://www.rfc-editor.org/rfc/rfc7493#section-2.2) и [RFC 7951 §6](https://www.rfc-editor.org/rfc/rfc7951#section-6). Как и в [Spanner](https://docs.cloud.google.com/spanner/docs/reference/rest/v1/Type#TypeCode), JSON-документы передаются текстом.

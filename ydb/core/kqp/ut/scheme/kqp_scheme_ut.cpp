@@ -8798,7 +8798,8 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
         TKikimrRunner kikimr(TKikimrSettings()
             .SetPQConfig(DefaultPQConfig())
             .SetEnableChangefeedDynamoDBStreamsFormat(true)
-            .SetEnableChangefeedDebeziumJsonFormat(true));
+            .SetEnableChangefeedDebeziumJsonFormat(true)
+            .SetEnableChangefeedInteroperableJsonFormat(true));
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 
@@ -8853,7 +8854,10 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
     }
 
     Y_UNIT_TEST(InteroperableJsonWithPgColumns) {
-        TKikimrRunner kikimr(TKikimrSettings().SetPQConfig(DefaultPQConfig()).SetDisablePgCompatibility(false));
+        TKikimrRunner kikimr(TKikimrSettings()
+            .SetPQConfig(DefaultPQConfig())
+            .SetDisablePgCompatibility(false)
+            .SetEnableChangefeedInteroperableJsonFormat(true));
         auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
         auto ok = [&](const TString& query) {
             const auto result = session.ExecuteSchemeQuery(query).GetValueSync();

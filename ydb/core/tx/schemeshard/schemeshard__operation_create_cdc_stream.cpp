@@ -242,7 +242,13 @@ public:
         switch (streamDesc.GetFormat()) {
         case NKikimrSchemeOp::ECdcStreamFormatProto:
         case NKikimrSchemeOp::ECdcStreamFormatJson:
+            break;
         case NKikimrSchemeOp::ECdcStreamFormatInteroperableJson:
+            if (!AppData()->FeatureFlags.GetEnableChangefeedInteroperableJsonFormat()) {
+                result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                    "INTEROPERABLE_JSON format is disabled");
+                return result;
+            }
             break;
         case NKikimrSchemeOp::ECdcStreamFormatDynamoDBStreamsJson:
             if (!AppData()->FeatureFlags.GetEnableChangefeedDynamoDBStreamsFormat()) {

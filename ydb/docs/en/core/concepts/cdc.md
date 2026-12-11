@@ -182,6 +182,8 @@ A barrier record contains a single field `resolved` with a virtual timestamp:
 
 ### Interoperable JSON format {#interoperable-json}
 
+To create changefeeds in this format, enable `enable_changefeed_interoperable_json_format` under `feature_flags`. The flag is off by default. Existing streams continue to operate when the flag is turned off.
+
 Set `FORMAT = 'INTEROPERABLE_JSON'` to read typed column values with an ordinary JSON parser. Each row record in this format carries `"format":"INTEROPERABLE_JSON"`. The encoding applies to the primary key and to `update`, `reset`, `oldImage` and `newImage`. The consumer needs the table schema, including the scale of a decimal.
 
 The integer encoding follows [RFC 7493 §2.2](https://www.rfc-editor.org/rfc/rfc7493#section-2.2) and [RFC 7951 §6](https://www.rfc-editor.org/rfc/rfc7951#section-6). JSON documents are sent as text, as in [Spanner](https://docs.cloud.google.com/spanner/docs/reference/rest/v1/Type#TypeCode).

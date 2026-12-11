@@ -31,7 +31,11 @@ namespace {
 
 // Read, write, and execute by owner only
 constexpr int DIR_MODE = S_IRWXU;
+#ifdef _unix_
 constexpr int SHARED_ROOT_MODE = MODE0777 | S_ISVTX;
+#else
+constexpr int SHARED_ROOT_MODE = MODE0777;
+#endif
 
 void MakeDirWithMode(const TFsPath& dir, int mode) {
     if (Mkdir(dir.c_str(), mode) != 0) {

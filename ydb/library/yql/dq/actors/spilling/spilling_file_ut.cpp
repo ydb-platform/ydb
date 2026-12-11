@@ -155,9 +155,11 @@ void AssertEquals(const TBuffer& lhs, const TBuffer& rhs) {
     UNIT_ASSERT_STRINGS_EQUAL(l, r);
 }
 
+#ifdef _unix_
 ui32 DirMode(const TFsPath& dir) {
     return TFileStat(dir).Mode & ~S_IFMT;
 }
+#endif
 
 ui64 CounterVal(TTestActorRuntime& runtime, const TString& name, bool derivative = true) {
     return runtime.Counters()->GetCounter(name, derivative)->Val();
@@ -989,9 +991,11 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
         runtime.WaitBootstrap();
         UNIT_ASSERT(runtime.GetSpillingNodeDir().IsDirectory());
 
+#ifdef _unix_
         UNIT_ASSERT_VALUES_EQUAL(DirMode(parent), 0755u);
         UNIT_ASSERT_VALUES_EQUAL(DirMode(root), 01777u);
         UNIT_ASSERT_VALUES_EQUAL(DirMode(runtime.GetSpillingNodeDir()), 0700u);
+#endif
 
         auto tester = runtime.AllocateEdgeActor();
         auto spillingActor = runtime.StartSpillingActor(tester);
@@ -1004,6 +1008,7 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
         parent.ForceDelete();
     }
 
+#ifdef _unix_
     Y_UNIT_TEST(KeepExistingRootMode) {
         TTestActorRuntime runtime;
         runtime.Initialize();
@@ -1018,6 +1023,7 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
         UNIT_ASSERT(runtime.GetSpillingNodeDir().IsDirectory());
         UNIT_ASSERT_VALUES_EQUAL(DirMode(root), 0750u);
     }
+#endif
 
     Y_UNIT_TEST(RequireExistingRoot) {
         TTestActorRuntime runtime;

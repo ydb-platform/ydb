@@ -707,8 +707,8 @@ void TPCCRunner::UpdateAdaptiveInflight(Clock::time_point now) {
             sample.MaxFailureRate = std::max(sample.MaxFailureRate, double(failed) / (ok + failed));
         }
         if (tx == ETransactionType::NewOrder && ok > 0) {
-            auto histogram = stats.LatencyHistogramMs;
-            histogram.Sub(baseline.LatencyHistogramMs);
+            auto histogram = stats.LatencyHistogramFullMs;
+            histogram.Sub(baseline.LatencyHistogramFullMs);
             sample.NewOrderP99 = histogram.GetValueAtPercentile(99);
         }
     }

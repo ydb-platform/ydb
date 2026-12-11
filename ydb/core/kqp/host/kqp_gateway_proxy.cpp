@@ -972,6 +972,16 @@ public:
 
         modifyScheme.SetWorkingDir(dirname);
 
+        if (settings.DataReadOnly.has_value()) {
+            modifyScheme.SetOperationType(NKikimrSchemeOp::ESchemeOpSetDatabaseReadOnly);
+            auto& readOnly = *modifyScheme.MutableSetDatabaseReadOnly();
+            readOnly.SetName(basename);
+            readOnly.SetReadOnly(*settings.DataReadOnly);
+            TGenericResult result;
+            result.SetSuccess();
+            return result;
+        }
+
         if (settings.Owner) {
             NSchemeHelpers::FillAlterDatabaseOwner(modifyScheme, basename, *settings.Owner);
 
@@ -1011,6 +1021,9 @@ public:
                 phyTx.SetType(NKqpProto::TKqpPhyTx::TYPE_SCHEME);
                 auto& schemeOp = *phyTx.MutableSchemeOperation();
 
+                if (settings.DataReadOnly.has_value()) {
+                    *schemeOp.MutableAlterDatabase() = modifyScheme;
+                }
                 if (settings.Owner) {
                     *schemeOp.MutableModifyPermissions() = modifyScheme;
                 }

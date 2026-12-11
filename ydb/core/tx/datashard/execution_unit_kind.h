@@ -81,6 +81,7 @@ enum class EExecutionUnitKind: ui32 {
     MoveIndex,
     Truncate,
     BuildHnswIndex,
+    SetDatabaseReadOnly,
     Count,
     Unspecified
 };

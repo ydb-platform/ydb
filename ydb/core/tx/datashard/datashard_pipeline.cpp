@@ -1363,6 +1363,15 @@ bool TPipeline::CancelPropose(NIceDb::TNiceDb& db, const TActorContext& ctx, ui6
         GetExecutionUnit(op->GetCurrentUnit()).RemoveOperation(op);
     }
 
+    if (SchemaTx && SchemaTx->TxId == txId
+        && SchemaTx->Type == TSchemaOperation::ETypeSetDatabaseReadOnly)
+    {
+        // A cancelled, unplanned mode must release its schema slot as well as
+        // TxMain; otherwise permitted CDC finalization cannot resume.
+        SchemaTx = nullptr;
+        Self->TransQueue.RemoveSchemaOperation(db, txId);
+    }
+
     ForgetTx(txId);
     Self->CheckDelayedProposeQueue(ctx);
     MaybeActivateWaitingSchemeOps(ctx);

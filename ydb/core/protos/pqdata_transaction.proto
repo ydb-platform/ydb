@@ -151,6 +151,7 @@ message TTransaction {
         KIND_UNKNOWN = 0;
         KIND_DATA = 1;
         KIND_CONFIG = 2;
+        KIND_DATABASE_READ_ONLY = 3;
     };
 
     enum EState {
@@ -209,6 +210,7 @@ message TTransaction {
     optional NActorsProto.TTraceId ExecuteTraceId = 17;
     optional NActorsProto.TTraceId WaitRSTraceId = 18;
     optional NActorsProto.TTraceId WaitRSAcksTraceId = 19;
+    optional TDatabaseReadOnly DatabaseReadOnly = 20;
 };
 
 message TTabletTxInfo {
@@ -226,4 +228,20 @@ message TTabletTxInfo {
     optional uint64 NextSupportivePartitionId = 5;
     optional uint64 ExecStep = 6;
     optional uint64 ExecTxId = 7;
+}
+
+// Durable database mode installed by the owning SchemeShard at a common plan step.
+// Version orders database transitions independently of topic configuration updates.
+message TDatabaseReadOnly {
+    optional uint64 Version = 1;
+    optional bool ReadOnly = 2;
+    optional uint64 SchemeShardId = 3;
+    optional uint64 DomainPathId = 4;
+    optional string DatabasePath = 5;
+    optional bool CdcTopic = 6;
+    repeated uint64 AcceptedTxIds = 7;
+    optional bool AsyncReplication = 8;
+    optional uint64 ModeTxId = 9;
+    optional uint64 ModeStep = 10;
+    optional uint64 CancelledVersion = 11;
 }

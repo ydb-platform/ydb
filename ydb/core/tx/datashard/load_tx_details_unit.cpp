@@ -48,6 +48,13 @@ EExecutionStatus TLoadTxDetailsUnit::Execute(TOperation::TPtr op,
     if (!Pipeline.LoadTxDetails(txc, ctx, tx, tx->GetUserCtx()))
         return EExecutionStatus::Restart;
 
+    if (tx->IsSchemeTx() && tx->GetSchemeTx().HasSetDatabaseReadOnly()) {
+        tx->RewriteExecutionPlan({EExecutionUnitKind::BuildAndWaitDependencies,
+            EExecutionUnitKind::SetDatabaseReadOnly, EExecutionUnitKind::CompleteOperation,
+            EExecutionUnitKind::CompletedOperations});
+        return EExecutionStatus::Executed;
+    }
+
     if (tx->IsSchemeTx() && AppData()->FeatureFlags.GetEnableHnswIndex()
             && tx->GetSchemeTx().HasAlterTable()) {
         const auto& alter = tx->GetSchemeTx().GetAlterTable();

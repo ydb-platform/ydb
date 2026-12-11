@@ -19,7 +19,7 @@ RECURSE_FOR_TESTS(
     ut_consistent_copy_tables
     ut_continuous_backup
     ut_continuous_backup_reboots
-    ut_database_freeze
+    ut_database_read_only
     ut_default_expr
     ut_describe_table_bench
     ut_shred
@@ -249,7 +249,7 @@ SRCS(
     schemeshard__state_changed_reply.cpp
     schemeshard__storage_space.cpp
     schemeshard__sync_update_tenants.cpp
-    schemeshard_database_freeze.cpp
+    schemeshard_database_read_only.cpp
     schemeshard__table_partitions_format.cpp
     schemeshard__table_stats.cpp
     schemeshard__table_stats_histogram.cpp
@@ -353,6 +353,7 @@ SRCS(
     schemeshard_validate_ttl.cpp
     schemeshard_xxport__helpers.cpp
     user_attributes.cpp
+    schemeshard__operation_set_database_read_only.cpp
 )
 
 GENERATE_ENUM_SERIALIZATION(schemeshard_subop_state_types.h)

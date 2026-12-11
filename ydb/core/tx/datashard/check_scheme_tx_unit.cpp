@@ -29,7 +29,7 @@ public:
 
 private:
     bool CheckSchemeTx(TActiveTransaction *activeTx);
-    bool IsDatabaseFreezeUnfreeze(const NKikimrSchemeOp::TTableDescription& alter) const;
+    bool IsDatabaseReadOnlyUnfreeze(const NKikimrSchemeOp::TTableDescription& alter) const;
     bool CheckCreate(TActiveTransaction *activeTx);
     bool CheckDrop(TActiveTransaction *activeTx);
     bool CheckTablePolicies(TActiveTransaction* activeTx, const NTable::TScheme& scheme);
@@ -79,7 +79,7 @@ bool TCheckSchemeTxUnit::IsReadyToExecute(TOperation::TPtr) const
     return true;
 }
 
-bool TCheckSchemeTxUnit::IsDatabaseFreezeUnfreeze(const NKikimrSchemeOp::TTableDescription& alter) const {
+bool TCheckSchemeTxUnit::IsDatabaseReadOnlyUnfreeze(const NKikimrSchemeOp::TTableDescription& alter) const {
     const auto pathId = alter.HasPathId() ? TPathId::FromProto(alter.GetPathId())
         : TPathId(DataShard.GetPathOwnerId(), alter.GetId_Deprecated());
     if (pathId.OwnerId != DataShard.GetPathOwnerId()) {
@@ -149,14 +149,15 @@ EExecutionStatus TCheckSchemeTxUnit::Execute(TOperation::TPtr op,
     }
 
     // Check state is proper for scheme transactions.
+    const bool setDatabaseReadOnly = tx.HasSetDatabaseReadOnly();
     const bool finishCdcScan = tx.HasAlterCdcStreamNotice()
         && tx.GetAlterCdcStreamNotice().GetStreamDescription().GetState() == NKikimrSchemeOp::ECdcStreamStateReady;
     // Finalization changes CDC metadata only. Its retries must also work after
     // DRAIN_CDC, when the shard is ready but SchemeShard may still await its ACK.
-    const bool databaseFreezeUnfreeze = DataShard.IsDatabaseFrozen() && unfreezeTx
-        && IsDatabaseFreezeUnfreeze(tx.GetAlterTable());
-    if (!DataShard.IsStateActive() || (DataShard.IsStateFrozen() && !unfreezeTx)
-        || (DataShard.IsDatabaseFrozen() && !finishCdcScan && !databaseFreezeUnfreeze))
+    const bool databaseReadOnlyUnfreeze = DataShard.IsDatabaseReadOnly() && unfreezeTx
+        && IsDatabaseReadOnlyUnfreeze(tx.GetAlterTable());
+    if (!DataShard.IsStateActive() || (DataShard.IsStateFrozen() && !unfreezeTx && !setDatabaseReadOnly)
+        || (DataShard.IsDatabaseReadOnly() && !finishCdcScan && !databaseReadOnlyUnfreeze && !setDatabaseReadOnly))
     {
         TString error = TStringBuilder()
             << "Wrong shard state for scheme transaction at tablet "
@@ -201,6 +202,17 @@ EExecutionStatus TCheckSchemeTxUnit::Execute(TOperation::TPtr op,
         {"schemeShardId", activeTx->GetSchemeShardId()},
         {"generation", seqNo.Generation},
         {"round", seqNo.Round});
+
+    const auto* currentSchema = Pipeline.GetSchemaOp();
+    if (currentSchema && currentSchema->TxId != op->GetTxId()
+        && (setDatabaseReadOnly || currentSchema->Type == TSchemaOperation::ETypeSetDatabaseReadOnly))
+    {
+        // CDC scan finalization and table unfreeze remain allowed by the mode,
+        // but must not overwrite its prepared/executing schema operation (or
+        // vice versa). Do not advance SeqNo until the occupied slot is free.
+        Pipeline.AddWaitingSchemeOp(op);
+        return EExecutionStatus::Continue;
+    }
 
     // Preserve new seqno to correctly filter out tx duplicates.
     DataShard.UpdateLastSchemeOpSeqNo(seqNo, txc);
@@ -269,7 +281,10 @@ EExecutionStatus TCheckSchemeTxUnit::Execute(TOperation::TPtr op,
         return EExecutionStatus::ExecutedNoMoreRestarts;
     }
 
-    if (!op->IsReadOnly() && DataShard.TxPlanWaiting() > 0) {
+    // READ_ONLY preserves accepted prepares for its later write drain. Unlike
+    // schema changes, installing the admission fence must not cancel them or
+    // wait for their plan deadlines before it can prepare.
+    if (!setDatabaseReadOnly && !op->IsReadOnly() && DataShard.TxPlanWaiting() > 0) {
         // Eagerly stop any waiting volatile transactions
         // Note: this may immediate reactivate this operation
         std::vector<std::unique_ptr<IEventHandle>> replies;
@@ -471,6 +486,28 @@ bool TCheckSchemeTxUnit::CheckSchemeTx(TActiveTransaction *activeTx)
     case TSchemaOperation::ETypeCreateIncrementalBackupSrc:
         res = CheckCreateIncrementalBackupSrc(activeTx);
         break;
+    case TSchemaOperation::ETypeSetDatabaseReadOnly: {
+        const auto& mode = tx.GetSetDatabaseReadOnly();
+        if (!DataShard.SubDomainPathId || !DataShard.GetCurrentSchemeShardId()
+            || DataShard.GetCurrentSchemeShardId() == INVALID_TABLET_ID)
+        {
+            BuildResult(activeTx, NKikimrTxDataShard::TEvProposeTransactionResult::TRY_LATER);
+            return false;
+        }
+        res = mode.GetVersion() && DataShard.SubDomainPathId
+            && !DataShard.SrcSplitDescription
+            && mode.GetSchemeShardId() == DataShard.GetCurrentSchemeShardId()
+            && mode.GetSchemeShardId() == activeTx->GetSchemeShardId()
+            && TPathId(mode.GetDomainOwnerId(), mode.GetDomainLocalPathId()) == *DataShard.SubDomainPathId
+            && (mode.GetStage() == NKikimrTxDataShard::TDatabaseReadOnlyState::OPEN
+                || mode.GetStage() == NKikimrTxDataShard::TDatabaseReadOnlyState::FENCE_WRITES)
+            && mode.GetVersion() > Max(DataShard.DatabaseReadOnly.GetVersion(), DataShard.DatabaseReadOnly.GetCancelledVersion(),
+                DataShard.DatabaseReadOnlyCancellationPending);
+        if (!res) {
+            BuildResult(activeTx, NKikimrTxDataShard::TEvProposeTransactionResult::ERROR);
+        }
+        break;
+    }
     case TSchemaOperation::ETypeTruncate:
         res = CheckTruncate(activeTx);
         break;

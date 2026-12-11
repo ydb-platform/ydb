@@ -56,6 +56,9 @@ TDistributedTransaction::TDistributedTransaction(const NKikimrPQ::TTransaction& 
     case NKikimrPQ::TTransaction::KIND_DATA:
         InitDataTransaction(tx);
         break;
+    case NKikimrPQ::TTransaction::KIND_DATABASE_READ_ONLY:
+        DatabaseReadOnly = tx.GetDatabaseReadOnly();
+        break;
     case NKikimrPQ::TTransaction::KIND_CONFIG:
         InitConfigTransaction(tx);
         break;
@@ -158,6 +161,11 @@ void TDistributedTransaction::OnProposeTransaction(const NKikimrPQ::TEvProposeTr
         TX_ENSURE(event.HasData());
         MaxStep = MinStep + TDuration::Seconds(30).MilliSeconds();
         OnProposeTransaction(event.GetData(), extractTabletId);
+        break;
+    case NKikimrPQ::TEvProposeTransaction::kDatabaseReadOnly:
+        Kind = NKikimrPQ::TTransaction::KIND_DATABASE_READ_ONLY;
+        MaxStep = Max<ui64>();
+        DatabaseReadOnly = event.GetDatabaseReadOnly();
         break;
     case NKikimrPQ::TEvProposeTransaction::kConfig:
         TX_ENSURE(event.HasConfig());
@@ -454,6 +462,9 @@ NKikimrPQ::TTransaction TDistributedTransaction::Serialize(EState state) {
     switch (Kind) {
     case NKikimrPQ::TTransaction::KIND_DATA:
         AddCmdWriteDataTx(tx);
+        break;
+    case NKikimrPQ::TTransaction::KIND_DATABASE_READ_ONLY:
+        *tx.MutableDatabaseReadOnly() = DatabaseReadOnly;
         break;
     case NKikimrPQ::TTransaction::KIND_CONFIG:
         AddCmdWriteConfigTx(tx);

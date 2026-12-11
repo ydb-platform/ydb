@@ -7,6 +7,7 @@ SRCS(
     pq_impl_app.cpp
     pq_impl_app_sendreadset.cpp
     transaction.cpp
+    database_read_only.cpp
 )
 
 

@@ -77,6 +77,24 @@ bool TConfigurePartsAtTable::ProgressState(TOperationContext& context) {
     Y_ABORT_UNLESS(IsExpectedTxType(txState->TxType));
     const auto& pathId = txState->TargetPathId;
 
+    const auto domainId = context.SS->ResolvePathIdForDomain(pathId);
+    if (const auto it = context.SS->DatabaseReadOnlyStates.find(domainId);
+        it != context.SS->DatabaseReadOnlyStates.end()
+        && it->second.GetParticipantsFixed() && !it->second.GetReady())
+    {
+        const auto* mode = context.SS->FindTx(TOperationId(TTxId(it->second.GetOperationTxId()), 0));
+        if (!mode || !mode->PlanStep) {
+            // Prepare the mode on every participant before sending any CDC
+            // prepare. Per-shard schema slots alone can establish opposite
+            // orders on different shards and deadlock both transactions.
+            // The common plan proves all participants have prepared the mode;
+            // CDC must then finish before its drain can complete.
+            context.Ctx.Schedule(TDuration::Seconds(1),
+                new TEvPrivate::TEvProgressOperation(ui64(OperationId.GetTxId()), OperationId.GetSubTxId()));
+            return false;
+        }
+    }
+
     if (NTableState::CheckPartitioningChangedForTableModification(*txState, context)) {
         NTableState::UpdatePartitioningForTableModification(OperationId, *txState, context);
     }

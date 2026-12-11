@@ -36,7 +36,9 @@ TPlanQueueUnit::~TPlanQueueUnit()
 
 bool TPlanQueueUnit::IsReadyToExecute(TOperation::TPtr op) const
 {
-    if (Pipeline.OutOfOrderLimits())
+    const auto* schema = Pipeline.FindSchemaTx(op->GetTxId());
+    const bool modeChange = schema && schema->Type == TSchemaOperation::ETypeSetDatabaseReadOnly;
+    if (Pipeline.OutOfOrderLimits() && !modeChange)
         return false;
     if (!Pipeline.CanRunOp(*op))
         return false;
@@ -48,12 +50,6 @@ bool TPlanQueueUnit::IsReadyToExecute(TOperation::TPtr op) const
 
 TOperation::TPtr TPlanQueueUnit::FindReadyOperation() const
 {
-    if (Pipeline.OutOfOrderLimits()) {
-        YDB_LOG_TRACE_CTX(TActivationContext::AsActorContext(), "TPlanQueueUnit::FindReadyOperation: out-of-order limits exceeded",
-            {"tabletId", DataShard.TabletID()});
-        return nullptr;
-    }
-
     if (!OpsInFly.size()) {
         YDB_LOG_TRACE_CTX(TActivationContext::AsActorContext(), "TPlanQueueUnit::FindReadyOperation: has no attached operations",
             {"tabletId", DataShard.TabletID()});
@@ -69,6 +65,12 @@ TOperation::TPtr TPlanQueueUnit::FindReadyOperation() const
             {"tabletId", DataShard.TabletID()},
             {"step", step},
             {"txId", txId});
+        return nullptr;
+    }
+
+    const auto* schema = Pipeline.FindSchemaTx(op->GetTxId());
+    const bool modeChange = schema && schema->Type == TSchemaOperation::ETypeSetDatabaseReadOnly;
+    if (Pipeline.OutOfOrderLimits() && !modeChange) {
         return nullptr;
     }
 

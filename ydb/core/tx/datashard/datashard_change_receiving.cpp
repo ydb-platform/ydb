@@ -340,7 +340,7 @@ public:
         , Ev(std::move(ev))
         , Status(new TEvChangeExchange::TEvStatus)
     {
-        ++Self->DatabaseFreezeLocalWrites;
+        ++Self->DatabaseReadOnlyLocalWrites;
     }
 
     TTxType GetTxType() const override {
@@ -416,7 +416,7 @@ public:
     void Complete(const TActorContext& ctx) override {
         Y_ENSURE(Status);
 
-        --Self->DatabaseFreezeLocalWrites;
+        --Self->DatabaseReadOnlyLocalWrites;
 
         if (MvccVersion) {
             Pipeline.RemoveCommittingOp(*MvccVersion);

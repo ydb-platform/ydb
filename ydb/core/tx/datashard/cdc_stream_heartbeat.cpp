@@ -32,7 +32,7 @@ public:
     bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
-        if (Self->State != TShardState::Ready || Self->DatabaseFreeze.GetStage() >= NKikimrTxDataShard::TDatabaseFreezeState::DRAIN_CDC) {
+        if (Self->State != TShardState::Ready || Self->DatabaseReadOnly.GetStage() >= NKikimrTxDataShard::TDatabaseReadOnlyState::DRAIN_CDC) {
             return true;
         }
 
@@ -86,7 +86,7 @@ void TDataShard::EmitHeartbeats() {
     YDB_LOG_DEBUG("[CdcStreamHeartbeat] Scheduling CDC stream heartbeat emission",
         {"tabletId", TabletID()});
 
-    if (State != TShardState::Ready || DatabaseFreeze.GetStage() >= NKikimrTxDataShard::TDatabaseFreezeState::DRAIN_CDC) {
+    if (State != TShardState::Ready || DatabaseReadOnly.GetStage() >= NKikimrTxDataShard::TDatabaseReadOnlyState::DRAIN_CDC) {
         return;
     }
 

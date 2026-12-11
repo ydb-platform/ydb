@@ -352,18 +352,24 @@ public:
     THashMap<TTxId, TPublicationInfo> Publications;
     THashMap<TOperationId, TTxState> TxInFlight;
     // One entry per database domain path; a SchemeShard may serve multiple databases.
-    THashMap<TPathId, NKikimrScheme::TDatabaseFreezeState> DatabaseFreezeStates;
-    THashMap<TPathId, TActorId> DatabaseFreezeWorkers;
+    THashMap<TPathId, NKikimrScheme::TDatabaseReadOnlyState> DatabaseReadOnlyStates;
+    THashMap<TPathId, TActorId> DatabaseReadOnlyWorkers;
+    THashMap<ui64, NKikimrScheme::TEvDatabaseReadOnlyResult> DatabaseReadOnlyResults;
+    bool FillDatabaseReadOnlyResult(ui64 txId, NKikimrScheme::TEvNotifyTxCompletionResult& result) const;
+    THashMap<std::pair<TPathId, ui64>, NKikimrScheme::TEvDatabaseReadOnlyResult> DatabaseReadOnlyHistory;
     // Pending progress is rebuilt by the worker after a restart, unlike the
-    // durable result in DatabaseFreezeStates.
-    THashMap<TPathId, TString> DatabaseFreezeProgress;
-    bool IsDatabaseFreezeBlocking(const NKikimrSchemeOp::TModifyScheme& transaction);
-    bool IsDatabaseFreezeBlocking(const TPathId& pathId) const;
-    bool HasDatabaseFreezeSchemaWork(const TPathId& domainId) const;
-    void Handle(TEvSchemeShard::TEvDatabaseFreeze::TPtr& ev, const TActorContext& ctx);
-    void Handle(TEvSchemeShard::TEvDatabaseFreezeResult::TPtr& ev, const TActorContext& ctx);
-    struct TTxDatabaseFreeze;
-    struct TTxDatabaseFreezeDone;
+    // durable result in DatabaseReadOnlyStates.
+    THashMap<TPathId, TString> DatabaseReadOnlyProgress;
+    bool IsDatabaseReadOnlyBlocking(const NKikimrSchemeOp::TModifyScheme& transaction,
+        const TMaybe<NACLib::TUserToken>& userToken = Nothing());
+    bool IsDatabaseReadOnlyServiceTable(const TPathId& pathId) const;
+    bool IsDatabaseReadOnlyBlocking(const TPathId& pathId) const;
+    bool HasDatabaseReadOnlySchemaWork(const TPathId& domainId) const;
+    void Handle(TEvPersQueue::TEvDatabaseReadOnlyResult::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvSchemeShard::TEvDatabaseReadOnly::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvSchemeShard::TEvDatabaseReadOnlyResult::TPtr& ev, const TActorContext& ctx);
+    struct TTxDatabaseReadOnly;
+    struct TTxDatabaseReadOnlyDone;
     THashMap<TPathId, TPathDbRef> OwnDbRefs; // path's own type info record ref
     THashMap<TOperationId, NKikimrSchemeOp::TLongIncrementalRestoreOp> LongIncrementalRestoreOps;
     // Inventory of durable rows, independent of active restore bookkeeping.

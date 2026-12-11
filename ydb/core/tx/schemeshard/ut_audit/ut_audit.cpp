@@ -1,5 +1,6 @@
 #include <ydb/core/testlib/audit_helpers/audit_helper.h>
 #include <ydb/core/tx/schemeshard/schemeshard_audit_log.h>
+#include <ydb/core/tx/schemeshard/schemeshard_audit_log_fragment.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 
@@ -28,6 +29,7 @@ bool AuditSettingsCompare(TString* diff, const NKikimrSubDomains::TAuditSettings
 }   // anonymous namespace
 
 Y_UNIT_TEST_SUITE(TSchemeShardAuditSettings) {
+
 
     const std::vector<TString> CreateTestParams = {
         R"()",
@@ -345,6 +347,18 @@ Y_UNIT_TEST_SUITE(TSchemeShardAuditSettings) {
             Cerr << "TEST AlterSubdomain, '" << atCreate << "' + '" << atAlter << "'" << Endl;
             test(atCreate, atAlter, MessageFromText<NKikimrSubDomains::TDomainDescription>(expected).GetAuditSettings());
         }
+    }
+
+    Y_UNIT_TEST(DatabaseReadOnlyAuditIncludesOperationAndDatabasePath) {
+        NKikimrSchemeOp::TModifyScheme request;
+        request.SetOperationType(NKikimrSchemeOp::ESchemeOpSetDatabaseReadOnly);
+        request.SetWorkingDir("/MyRoot");
+        request.MutableSetDatabaseReadOnly()->SetName("Database");
+        request.MutableSetDatabaseReadOnly()->SetReadOnly(true);
+        const auto fragment = MakeAuditLogFragment(request);
+        UNIT_ASSERT_VALUES_EQUAL(fragment.Operation, "ALTER DATABASE");
+        UNIT_ASSERT_VALUES_EQUAL(fragment.Paths.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(fragment.Paths.front(), "/MyRoot/Database");
     }
 }
 

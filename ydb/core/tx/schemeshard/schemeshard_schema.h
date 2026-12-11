@@ -2760,15 +2760,24 @@ struct Schema : NIceDb::Schema {
         using TColumns = TableColumns<PathId, AlterVersion, TestShards, CmdInitialize>;
     };
 
-    struct DatabaseFreezes : Table<141> {
+    struct DatabaseReadOnlyStates : Table<141> {
         struct PathId : Column<1, NScheme::NTypeIds::Uint64> {};
         struct State : Column<2, NScheme::NTypeIds::String> {};
         using TKey = TableKey<PathId>;
         using TColumns = TableColumns<PathId, State>;
     };
 
+    struct DatabaseReadOnlyHistory : Table<142> {
+        struct PathId : Column<1, NScheme::NTypeIds::Uint64> {};
+        struct TxId : Column<2, NScheme::NTypeIds::Uint64> {};
+        struct Result : Column<3, NScheme::NTypeIds::String> {};
+        using TKey = TableKey<PathId, TxId>;
+        using TColumns = TableColumns<PathId, TxId, Result>;
+    };
+
     using TTables = SchemaTables<
-        DatabaseFreezes,
+        DatabaseReadOnlyHistory,
+        DatabaseReadOnlyStates,
         Paths,
         TxInFlight,
         TxDependencies,

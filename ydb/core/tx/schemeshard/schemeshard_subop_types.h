@@ -142,6 +142,7 @@ enum ESimpleCounters : int;
     item(TxCreateTestShardSet, 125) \
     item(TxDropTestShardSet, 126) \
     item(TxPrepareVectorIndex, 127) \
+    item(TxSetDatabaseReadOnly, 128) \
 
 // TX_STATE_TYPE_ENUM
 

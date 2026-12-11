@@ -1619,17 +1619,39 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
             }
         }
 
-        // Read SubDomains
+        // Restore SQL request results independently of the current transition.
         {
-            Self->DatabaseFreezeStates.clear();
-            auto rows = db.Table<Schema::DatabaseFreezes>().Range().Select();
+            Self->DatabaseReadOnlyHistory.clear();
+            Self->DatabaseReadOnlyResults.clear();
+            auto rows = db.Table<Schema::DatabaseReadOnlyHistory>().Range().Select();
             if (!rows.IsReady()) {
                 return false;
             }
             while (!rows.EndOfSet()) {
-                const TPathId pathId(selfId, rows.GetValue<Schema::DatabaseFreezes::PathId>());
-                auto& state = Self->DatabaseFreezeStates[pathId];
-                Y_ENSURE(state.ParseFromString(rows.GetValue<Schema::DatabaseFreezes::State>()));
+                const TPathId pathId(selfId, rows.GetValue<Schema::DatabaseReadOnlyHistory::PathId>());
+                const ui64 completedTxId = rows.GetValue<Schema::DatabaseReadOnlyHistory::TxId>();
+                auto& result = Self->DatabaseReadOnlyHistory[{pathId, completedTxId}];
+                Y_ENSURE(result.ParseFromString(rows.GetValue<Schema::DatabaseReadOnlyHistory::Result>()));
+                if (result.GetReady()) {
+                    Self->DatabaseReadOnlyResults[completedTxId] = result;
+                }
+                if (!rows.Next()) {
+                    return false;
+                }
+            }
+        }
+
+        // Read SubDomains
+        {
+            Self->DatabaseReadOnlyStates.clear();
+            auto rows = db.Table<Schema::DatabaseReadOnlyStates>().Range().Select();
+            if (!rows.IsReady()) {
+                return false;
+            }
+            while (!rows.EndOfSet()) {
+                const TPathId pathId(selfId, rows.GetValue<Schema::DatabaseReadOnlyStates::PathId>());
+                auto& state = Self->DatabaseReadOnlyStates[pathId];
+                Y_ENSURE(state.ParseFromString(rows.GetValue<Schema::DatabaseReadOnlyStates::State>()));
                 if (!rows.Next()) {
                     return false;
                 }
@@ -4400,6 +4422,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                     if (!Self->SharedShards.contains(shardIdx) &&
                         Self->ShardInfos.at(shardIdx).PathId != txState->TargetPathId &&
                         !txState->SourcePathId &&
+                        txState->TxType != TTxState::TxSetDatabaseReadOnly &&
                         txState->TxType != TTxState::TxForceDropSubDomain &&
                         txState->TxType != TTxState::TxForceDropExtSubDomain &&
                         txState->TxType != TTxState::TxCreateColumnTable &&

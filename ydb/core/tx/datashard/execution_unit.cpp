@@ -164,6 +164,8 @@ THolder<TExecutionUnit> CreateExecutionUnit(EExecutionUnitKind kind,
         return CreateExecuteWriteUnit(dataShard, pipeline);
     case EExecutionUnitKind::Truncate:
         return CreateTruncateUnit(dataShard, pipeline);
+    case EExecutionUnitKind::SetDatabaseReadOnly:
+        return CreateSetDatabaseReadOnlyUnit(dataShard, pipeline);
     default:
         Y_ENSURE(false, "Unexpected execution kind " << kind << " (" << (ui32)kind << ")");
     }
@@ -258,7 +260,7 @@ bool TExecutionUnit::CheckRejectDataTx(TOperation::TPtr op, const TActorContext&
         return true;
     }
 
-    if (!readOnlyAdmission && DataShard.CheckChangesQueueOverflow()) {
+    if (!readOnlyAdmission && !DataShard.IsDatabaseReadOnly() && DataShard.CheckChangesQueueOverflow()) {
         TString err = TStringBuilder()
                 << "Can't execute at blocked shard: " << " tablet id: " << DataShard.TabletID();
 
@@ -324,7 +326,7 @@ bool TExecutionUnit::WillRejectDataTx(TOperation::TPtr op) const {
         return true;
     }
 
-    if (!readOnlyAdmission && DataShard.CheckChangesQueueOverflow()) {
+    if (!readOnlyAdmission && !DataShard.IsDatabaseReadOnly() && DataShard.CheckChangesQueueOverflow()) {
         return true;
     }
 

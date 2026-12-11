@@ -65,6 +65,7 @@
     action(NKesus::TEvKesus, TEvSetConfigResult,          NSchemeShard::TXTYPE_KESUS_CONFIG_RESULT)      \
     action(TEvPersQueue, TEvDropTabletReply,              NSchemeShard::TXTYPE_DROP_TABLET_RESULT)       \
     action(TEvPersQueue, TEvUpdateConfigResponse,         NSchemeShard::TXTYPE_PERSQUEUE_CONFIG_RESULT)  \
+    action(TEvPersQueue, TEvDatabaseReadOnlyResult, NSchemeShard::TXTYPE_DATABASE_READ_ONLY) \
     action(TEvPersQueue, TEvProposeTransactionResult,     NSchemeShard::TXTYPE_PERSQUEUE_PROPOSE_RESULT) \
     action(TEvBlobDepot, TEvApplyConfigResult,            NSchemeShard::TXTYPE_BLOB_DEPOT_CONFIG_RESULT) \
 \
@@ -766,6 +767,8 @@ ISubOperation::TPtr CreateAlterBlobDepot(TOperationId id, TTxState::ETxState sta
 ISubOperation::TPtr CreateDropBlobDepot(TOperationId id, const TTxTransaction& tx);
 ISubOperation::TPtr CreateDropBlobDepot(TOperationId id, TTxState::ETxState state);
 
+ISubOperation::TPtr CreateSetDatabaseReadOnly(TOperationId, const TTxTransaction&);
+ISubOperation::TPtr CreateSetDatabaseReadOnly(TOperationId, TTxState::ETxState);
 ISubOperation::TPtr CreateTruncateTable(TOperationId id, const TTxTransaction& tx);
 ISubOperation::TPtr CreateTruncateTable(TOperationId id, TTxState::ETxState state);
 TVector<ISubOperation::TPtr> CreateConsistentTruncateTable(TOperationId id, const TTxTransaction& tx, TOperationContext& context);

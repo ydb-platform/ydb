@@ -18,6 +18,8 @@ ui32 GetPartitionsCount(const NKikimrPQ::TTransaction& tx)
     switch (tx.GetKind()) {
     case NKikimrPQ::TTransaction::KIND_DATA:
         return tx.OperationsSize();
+    case NKikimrPQ::TTransaction::KIND_DATABASE_READ_ONLY:
+        return 0;
     case NKikimrPQ::TTransaction::KIND_CONFIG:
         return tx.GetTabletConfig().PartitionsSize();
     case NKikimrPQ::TTransaction::KIND_UNKNOWN:
@@ -25,7 +27,9 @@ ui32 GetPartitionsCount(const NKikimrPQ::TTransaction& tx)
     }
 }
 
-THashMap<ui64, NKikimrPQ::TTransaction> CollectTransactions(const TVector<NKikimrClient::TKeyValueResponse::TReadRangeResult>& readRanges)
+THashMap<ui64, NKikimrPQ::TTransaction> CollectTransactions(
+    const TVector<NKikimrClient::TKeyValueResponse::TReadRangeResult>& readRanges,
+    const NKikimrPQ::TDatabaseReadOnly& databaseReadOnly)
 {
     THashMap<ui64, NKikimrPQ::TTransaction> txs;
     TMaybe<ui64> txId;
@@ -72,6 +76,36 @@ THashMap<ui64, NKikimrPQ::TTransaction> CollectTransactions(const TVector<NKikim
     // если основная транзакция в состоянии EXECUTED, то сработает условие выше (EXECUTED)
     // если есть хоть одна субтранзакция, то сработает условие выше (PLANNED)
     // если нет ни одной субтранзакции, то либо останется в PREPARED, либо поменяется на PLANNED
+
+    // Mode transactions have no partition subtransactions from which to
+    // recover their plan. The durable mode record is written only while
+    // executing the planned transaction, so it is also proof of its plan.
+    // This closes the window between applying the mode and deleting the
+    // original PREPARED record, even if the mediator already received its ACK.
+    if (databaseReadOnly.GetVersion() && databaseReadOnly.HasReadOnly()
+        && databaseReadOnly.GetModeTxId() && databaseReadOnly.GetModeStep()
+        && databaseReadOnly.GetModeStep() != Max<ui64>())
+    {
+        const auto it = txs.find(databaseReadOnly.GetModeTxId());
+        if (it != txs.end()) {
+            auto& tx = it->second;
+            const auto& proposed = tx.GetDatabaseReadOnly();
+            if (tx.GetKind() == NKikimrPQ::TTransaction::KIND_DATABASE_READ_ONLY
+                && tx.GetState() == NKikimrPQ::TTransaction::PREPARED
+                && (!tx.HasStep() || tx.GetStep() == databaseReadOnly.GetModeStep())
+                && proposed.HasReadOnly() && proposed.GetVersion() == databaseReadOnly.GetVersion()
+                && proposed.GetReadOnly() == databaseReadOnly.GetReadOnly()
+                && proposed.GetSchemeShardId() == databaseReadOnly.GetSchemeShardId()
+                && proposed.GetDomainPathId() == databaseReadOnly.GetDomainPathId()
+                && proposed.GetDatabasePath() == databaseReadOnly.GetDatabasePath())
+            {
+                // Re-enter the ordinary queue, rather than reporting EXECUTED:
+                // application by all partition actors must be confirmed again.
+                tx.SetStep(databaseReadOnly.GetModeStep());
+                tx.SetState(NKikimrPQ::TTransaction::PLANNED);
+            }
+        }
+    }
 
     return txs;
 }

@@ -2,6 +2,7 @@
 
 #include "kqp_ic_gateway_actors.h"
 #include <ydb/core/kqp/provider/yql_kikimr_gateway.h>
+#include <ydb/core/protos/schemeshard/operations.pb.h>
 
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/core/kqp/common/kqp.h>
@@ -35,6 +36,8 @@ public:
 
 
     void Bootstrap(const TActorContext& ctx) {
+        RequireReadOnlyResult = this->Request->Record.GetTransaction().GetModifyScheme().GetOperationType()
+            == NKikimrSchemeOp::ESchemeOpSetDatabaseReadOnly;
         TActorId txproxy = MakeTxProxyID();
         ctx.Send(txproxy, this->Request.Release(), 0, 0, NWilson::TTraceId(this->TraceId));
 
@@ -61,6 +64,7 @@ public:
 
                 auto request = MakeHolder<NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletion>();
                 request->Record.SetTxId(response.GetTxId());
+                request->Record.SetRequireResult(RequireReadOnlyResult);
                 if (response.HasSchemeShardOperationId()) {
                     OperationId = response.GetSchemeShardOperationId();
                 }
@@ -231,7 +235,15 @@ public:
             {"txId", response.GetTxId()});
 
         TResult result;
-        result.SetSuccess();
+        if (RequireReadOnlyResult && !response.HasStatus()) {
+            result.SetStatus(NYql::TIssuesIds::KIKIMR_INTERNAL_ERROR);
+            result.AddIssue(NYql::TIssue("Missing READ_ONLY operation result"));
+        } else if (response.HasStatus() && response.GetStatus() != Ydb::StatusIds::SUCCESS) {
+            result.SetStatus(NYql::YqlStatusFromYdbStatus(static_cast<Ydb::StatusIds::StatusCode>(response.GetStatus())));
+            result.AddIssue(NYql::TIssue(response.GetIssue()));
+        } else {
+            result.SetSuccess();
+        }
         if (!OperationId.empty()) {
             result.OperationId = OperationId;
         }
@@ -257,6 +269,7 @@ public:
 private:
     TActorId ShemePipeActorId;
     TString OperationId;
+    bool RequireReadOnlyResult = false;
     bool FailedOnAlreadyExists = false;
     bool SuccessOnNotExist = false;
 };

@@ -141,6 +141,7 @@ class TTopicMirroringFixture {
     static TFeatureFlags Flags() {
         TFeatureFlags flags;
         flags.FeatureFlags.SetEnableTopicReplication(true);
+        flags.FeatureFlags.SetEnableAlterDatabase(true);
         flags.FeatureFlags.SetEnableTopicDiskSubDomainQuota(true);
         return flags;
     }
@@ -1227,6 +1228,43 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
 
         test.ReadBack(burst, 1);
         test.WaitForOffsets(end, end);
+    }
+
+    Y_UNIT_TEST(MirroringAndReplicationOffsetCommitsContinueWithBothDatabasesReadOnly) {
+        TMirrorReaderFactory mirrorReader;
+        TTopicMirroringFixture test("localhost", false, &mirrorReader);
+        test.ReplicateFirstMessage();
+        const TVector<TString> backlog{"second", "third", "fourth"};
+        mirrorReader.Pause();
+        Y_DEFER { mirrorReader.Resume(); };
+        test.Write(backlog);
+        UNIT_ASSERT(test.CommitSourceConsumerOffset(1).GetStatus() == NYdb::EStatus::SUCCESS);
+        auto setMode = [](TEnv<>& env, bool readOnly) {
+            env.RunCall([&] {
+                NYdb::NTable::TTableClient client(env.GetDriver());
+                const auto created = client.CreateSession().GetValueSync();
+                UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+                auto session = created.GetSession();
+                const auto result = session.ExecuteSchemeQuery(TStringBuilder()
+                    << "ALTER DATABASE `/Root` SET (READ_ONLY = " << (readOnly ? "TRUE" : "FALSE") << ")").GetValueSync();
+                UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            });
+        };
+        // Waiting for client work must not wait for the intentionally paused
+        // continuous mirroring stream or include its privileged writes.
+        setMode(test.Source, true);
+        setMode(test.Destination, true);
+        const auto rejected = test.CommitSourceConsumerOffset(2);
+        UNIT_ASSERT_VALUES_EQUAL(rejected.GetStatus(), NYdb::EStatus::PRECONDITION_FAILED);
+        test.CheckBacklog(1, 4);
+        mirrorReader.Resume();
+        test.ReadBack(backlog, 1);
+        test.WaitForOffsets(4, 1);
+        UNIT_ASSERT_VALUES_EQUAL(test.GetSourceConsumerOffset(), 1);
+        setMode(test.Destination, false);
+        setMode(test.Source, false);
+        test.Done();
+        test.WaitMirror(false);
     }
 }
 }

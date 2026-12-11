@@ -17,6 +17,7 @@ void TUpdateOffsetsInTransactionActor::Bootstrap(const NActors::TActorContext& c
             "Consumer offset commits are disabled", NKikimrIssues::TIssuesIds::DEFAULT_ERROR, ctx);
     }
     Become(&TUpdateOffsetsInTransactionActor::StateWork);
+    // Offsets are staged here; PQ enforces READ_ONLY when the transaction commits.
     Proceed(ctx);
 }
 

@@ -174,6 +174,11 @@ void TStorageChanges::Apply(TSchemeShard* ss, NTabletFlatExecutor::TTransactionC
     for (const auto& pId : TestShardSets) {
         ss->PersistTestShardSet(db, pId);
     }
+
+    for (const auto& pathId : DatabaseReadOnlyStates) {
+        db.Table<Schema::DatabaseReadOnlyStates>().Key(pathId.LocalPathId)
+            .Update<Schema::DatabaseReadOnlyStates::State>(ss->DatabaseReadOnlyStates.at(pathId).SerializeAsString());
+    }
 }
 
 }

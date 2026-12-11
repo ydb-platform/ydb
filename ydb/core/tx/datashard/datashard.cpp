@@ -995,6 +995,7 @@ void TDataShard::PersistChangeRecord(NIceDb::TNiceDb& db, const TChangeRecord& r
 
         auto res = ChangesQueue.emplace(record.GetOrder(), record);
         Y_ENSURE(res.second, "Duplicate change record: " << record.GetOrder());
+        AddDatabaseReadOnlyCdcQueueRecord(res.first->second);
 
         if (res.first->second.SchemaVersion) {
             res.first->second.SchemaSnapshotAcquired = SchemaSnapshotManager.AcquireReference(
@@ -1017,6 +1018,7 @@ void TDataShard::PersistChangeRecord(NIceDb::TNiceDb& db, const TChangeRecord& r
                         }
                     }
 
+                    RemoveDatabaseReadOnlyCdcQueueRecord(cIt->second);
                     ChangesQueue.erase(cIt);
                 }
 
@@ -1114,6 +1116,7 @@ void TDataShard::CommitLockChangeRecords(NIceDb::TNiceDb& db, ui64 lockId, ui64 
 
         auto res = ChangesQueue.emplace(committed.Order, committed);
         Y_ENSURE(res.second, "Duplicate change record: " << committed.Order);
+        AddDatabaseReadOnlyCdcQueueRecord(res.first->second);
 
         if (res.first->second.SchemaVersion) {
             res.first->second.SchemaSnapshotAcquired = SchemaSnapshotManager.AcquireReference(
@@ -1161,6 +1164,7 @@ void TDataShard::CommitLockChangeRecords(NIceDb::TNiceDb& db, ui64 lockId, ui64 
                 }
             }
 
+            RemoveDatabaseReadOnlyCdcQueueRecord(cIt->second);
             ChangesQueue.erase(cIt);
         }
 
@@ -1241,6 +1245,7 @@ void TDataShard::RemoveChangeRecord(NIceDb::TNiceDb& db, ui64 order) {
     }
 
     UpdateChangeExchangeLag(AppData()->TimeProvider->Now());
+    RemoveDatabaseReadOnlyCdcQueueRecord(it->second);
     ChangesQueue.erase(it);
 
     IncCounter(COUNTER_CHANGE_RECORDS_REMOVED);
@@ -1292,7 +1297,11 @@ void TDataShard::EnqueueChangeRecords(TVector<IDataShardChangeCollector::TChange
 
         forward.emplace_back(record.Order, record.PathId, record.BodySize);
 
-        it->second.PathId = record.PathId;
+        if (it->second.PathId != record.PathId) {
+            RemoveDatabaseReadOnlyCdcQueueRecord(it->second);
+            it->second.PathId = record.PathId;
+            AddDatabaseReadOnlyCdcQueueRecord(it->second);
+        }
         it->second.EnqueuedAt = now;
         it->second.ReservationCookie = cookie;
         ChangesList.PushBack(&it->second);
@@ -1312,11 +1321,12 @@ void TDataShard::EnqueueChangeRecords(TVector<IDataShardChangeCollector::TChange
 
 ui32 TDataShard::GetFreeChangeQueueCapacity(ui64 cookie) const {
     const ui64 sizeLimit = AppData()->DataShardConfig.GetChangesQueueItemsLimit();
-    if (sizeLimit < ChangesQueue.size()) {
+    const auto queueSize = IsDatabaseReadOnly() ? GetDatabaseReadOnlyCdcQueueUsage().first : ChangesQueue.size();
+    if (sizeLimit < queueSize) {
         return 0;
     }
 
-    const ui64 free = Min<ui64>(sizeLimit - ChangesQueue.size(), Max<ui64>(sizeLimit / 2, 1));
+    const ui64 free = Min<ui64>(sizeLimit - queueSize, Max<ui64>(sizeLimit / 2, 1));
 
     ui32 reserved = ChangeQueueReservedCapacity;
     if (auto it = ChangeQueueReservations.find(cookie); it != ChangeQueueReservations.end()) {
@@ -1464,6 +1474,7 @@ bool TDataShard::LoadChangeRecords(NIceDb::TNiceDb& db, TVector<IDataShardChange
 
         auto res = ChangesQueue.emplace(records.back().Order, records.back());
         Y_ENSURE(res.second, "Duplicate change record: " << records.back().Order);
+        AddDatabaseReadOnlyCdcQueueRecord(res.first->second);
 
         if (res.first->second.SchemaVersion) {
             res.first->second.SchemaSnapshotAcquired = SchemaSnapshotManager.AcquireReference(
@@ -1571,6 +1582,7 @@ bool TDataShard::LoadChangeRecordCommits(NIceDb::TNiceDb& db, TVector<IDataShard
 
             auto res = ChangesQueue.emplace(records.back().Order, records.back());
             Y_ENSURE(res.second, "Duplicate change record: " << records.back().Order);
+            AddDatabaseReadOnlyCdcQueueRecord(res.first->second);
 
             if (res.first->second.SchemaVersion) {
                 res.first->second.SchemaSnapshotAcquired = SchemaSnapshotManager.AcquireReference(
@@ -2273,6 +2285,7 @@ void TDataShard::DropUserTable(TTransactionContext& txc, ui64 tableId) {
 
     InvalidateHnswTable(ti->second->LocalTid);
     HnswIndexCache.erase(ti->second->LocalTid);
+    DatabaseReadOnlyCdcQueueStats.reset();
     TableInfos.erase(ti);
 }
 
@@ -2297,6 +2310,7 @@ void TDataShard::DropAllUserTables(TTransactionContext& txc) {
 
     InvalidateHnswIndexes();
     HnswIndexCache.clear();
+    DatabaseReadOnlyCdcQueueStats.reset();
     TableInfos.clear();
 }
 
@@ -3445,7 +3459,18 @@ void TDataShard::Handle(TEvDataShard::TEvProposeTransactionAttach::TPtr &ev, con
         status = NKikimrProto::OK;
     }
 
-    ctx.Send(ev->Sender, new TEvDataShard::TEvProposeTransactionAttachResult(TabletID(), txId, status), 0, ev->Cookie);
+    auto result = MakeHolder<TEvDataShard::TEvProposeTransactionAttachResult>(TabletID(), txId, status);
+    result->Record.SetDatabaseReadOnlyCancelledVersion(DatabaseReadOnly.GetCancelledVersion());
+    if (!IsFollower() && record.GetTabletId() == TabletID() && record.GetDatabaseReadOnlyVersion()
+        && record.GetDatabaseReadOnlyVersion() == DatabaseReadOnlyAppliedVersion
+        && txId == DatabaseReadOnlyAppliedTx.TxId && DatabaseReadOnlyAppliedTx.Step)
+    {
+        // A later CDC finalization may have auto-acked the mode's schema record.
+        // NODATA then describes the operation history, not whether the mode applied.
+        result->Record.SetDatabaseReadOnlyAppliedVersion(DatabaseReadOnlyAppliedVersion);
+        result->Record.SetDatabaseReadOnlyAppliedStep(DatabaseReadOnlyAppliedTx.Step);
+    }
+    ctx.Send(ev->Sender, result.Release(), 0, ev->Cookie);
 }
 
 void TDataShard::HandleAsFollower(TEvDataShard::TEvProposeTransaction::TPtr &ev, const TActorContext &ctx) {

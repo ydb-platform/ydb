@@ -13,6 +13,8 @@
 namespace NKikimr::NPQ {
 
 bool IsMainContextOfTransaction(const TString& key);
-THashMap<ui64, NKikimrPQ::TTransaction> CollectTransactions(const TVector<NKikimrClient::TKeyValueResponse::TReadRangeResult>& readRanges);
+THashMap<ui64, NKikimrPQ::TTransaction> CollectTransactions(
+    const TVector<NKikimrClient::TKeyValueResponse::TReadRangeResult>& readRanges,
+    const NKikimrPQ::TDatabaseReadOnly& databaseReadOnly = {});
 
 }

@@ -29,6 +29,7 @@ SRCS(
     kqp_scheme_index_copy_ut.cpp
     kqp_scheme_type_info_ut.cpp
     kqp_user_management_ut.cpp
+    kqp_database_read_only_ut.cpp
 )
 
 PEERDIR(

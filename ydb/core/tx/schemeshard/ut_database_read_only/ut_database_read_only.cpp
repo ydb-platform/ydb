@@ -1,3 +1,4 @@
+#include <ydb/library/testlib/helpers.h>
 #include <ydb/core/base/tablet.h>
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/change_exchange/change_exchange.h>
@@ -10,6 +11,7 @@
 #include <ydb/core/tablet_flat/flat_sausage_slicer.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
+#include <ydb/core/tx/scheme_board/events_schemeshard.h>
 #include <ydb/core/tx/schemeshard/schemeshard_private.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 #include <ydb/core/wrappers/ut_helpers/s3_mock.h>
@@ -19,14 +21,17 @@
 #include <library/cpp/testing/common/network.h>
 #include <library/cpp/testing/hook/hook.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
 #include <util/generic/maybe.h>
 #include <util/string/cast.h>
 #include <util/string/printf.h>
 
+#include <algorithm>
 #include <cstring>
 #include <utility>
+#include <vector>
 
 using namespace NKikimr;
 using namespace NSchemeShard;
@@ -42,7 +47,7 @@ Y_TEST_HOOK_AFTER_RUN(ShutdownAwsAPI) {
     NKikimr::ShutdownAwsAPI();
 }
 
-using TStage = NKikimrTxDataShard::TDatabaseFreezeState;
+using TStage = NKikimrTxDataShard::TDatabaseReadOnlyState;
 
 struct TFreezeEnv {
     TTestBasicRuntime Runtime;
@@ -51,6 +56,8 @@ struct TFreezeEnv {
     ui64 Owner = TTestTxConfig::SchemeShard;
     ui64 PathId = 1;
     TString Root = "/MyRoot";
+    THashSet<ui64> SubmittedVersions;
+    THashMap<ui64, ui64> ModeTxIds;
 
     explicit TFreezeEnv(TTestEnvOptions options = {})
         : Env(Runtime, options
@@ -87,31 +94,58 @@ struct TFreezeEnv {
         return result;
     }
 
-    NKikimrScheme::TEvDatabaseFreezeResult Request(ui64 epoch, bool freeze, ui64 pathId = 0) {
+    NKikimrScheme::TEvDatabaseReadOnlyResult Request(ui64 version, bool readOnly, ui64 pathId = 0) {
         const auto sender = Runtime.AllocateEdgeActor();
-        auto request = MakeHolder<TEvSchemeShard::TEvDatabaseFreeze>();
+        if (version && !SubmittedVersions.contains(version) && (!pathId || pathId == PathId)) {
+            auto proposal = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(++TxId, Owner);
+            auto& transaction = *proposal->Record.AddTransaction();
+            const auto slash = Root.rfind('/');
+            transaction.SetWorkingDir(Root.substr(0, slash));
+            transaction.SetOperationType(NKikimrSchemeOp::ESchemeOpSetDatabaseReadOnly);
+            transaction.MutableSetDatabaseReadOnly()->SetName(Root.substr(slash + 1));
+            transaction.MutableSetDatabaseReadOnly()->SetReadOnly(readOnly);
+            ForwardToTablet(Runtime, Owner, sender, proposal.Release());
+            const auto proposed = Runtime.GrabEdgeEventRethrow<TEvSchemeShard::TEvModifySchemeTransactionResult>(sender)->Get()->Record;
+            if (proposed.GetStatus() != NKikimrScheme::StatusAccepted) {
+                NKikimrScheme::TEvDatabaseReadOnlyResult rejected;
+                rejected.SetReady(true);
+                rejected.SetStatus(proposed.GetStatus() == NKikimrScheme::StatusMultipleModifications
+                    ? Ydb::StatusIds::UNAVAILABLE : Ydb::StatusIds::PRECONDITION_FAILED);
+                rejected.SetIssue(proposed.GetReason());
+                return rejected;
+            }
+            SubmittedVersions.insert(version);
+            ModeTxIds[version] = TxId;
+        }
+        auto request = MakeHolder<TEvSchemeShard::TEvDatabaseReadOnly>();
         request->Record.SetPathId(pathId ? pathId : PathId);
-        request->Record.SetEpoch(epoch);
-        request->Record.SetFreeze(freeze);
+        request->Record.SetVersion(version);
+        request->Record.SetReadOnly(readOnly);
         ForwardToTablet(Runtime, Owner, sender, request.Release());
-        return Runtime.GrabEdgeEventRethrow<TEvSchemeShard::TEvDatabaseFreezeResult>(sender)->Get()->Record;
+        return Runtime.GrabEdgeEventRethrow<TEvSchemeShard::TEvDatabaseReadOnlyResult>(sender)->Get()->Record;
     }
 
-    void Wait(ui64 epoch, bool freeze, Ydb::StatusIds::StatusCode status = Ydb::StatusIds::SUCCESS) {
+    void Wait(ui64 version, bool freeze, Ydb::StatusIds::StatusCode status = Ydb::StatusIds::SUCCESS) {
+        NKikimrScheme::TEvDatabaseReadOnlyResult result;
         for (ui32 attempt = 0; attempt < 300; ++attempt) {
-            const auto result = Request(epoch, freeze);
+            result = Request(version, freeze);
             if (result.GetReady()) {
                 UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), ui32(status), result.ShortDebugString());
+                if (ModeTxIds.contains(version)) {
+                    Env.TestWaitNotification(Runtime, ModeTxIds.at(version), Owner);
+                }
                 return;
             }
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), ui32(Ydb::StatusIds::SUCCESS), result.ShortDebugString());
+            UNIT_ASSERT_C(result.GetStatus() == ui32(Ydb::StatusIds::SUCCESS) || result.GetStatus() == ui32(status),
+                result.ShortDebugString());
             Runtime.SimulateSleep(TDuration::MilliSeconds(100));
         }
-        UNIT_FAIL("Timed out waiting for SchemeShard freeze: epoch=" << epoch << " freeze=" << freeze);
+        UNIT_FAIL("Timed out waiting for SchemeShard freeze: version=" << version << " freeze=" << freeze
+            << ": " << result.ShortDebugString());
     }
 
-    void CheckPending(ui64 epoch = 1, bool freeze = true) {
-        const auto result = Request(epoch, freeze);
+    void CheckPending(ui64 version = 1, bool freeze = true) {
+        const auto result = Request(version, freeze);
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), ui32(Ydb::StatusIds::SUCCESS), result.ShortDebugString());
         UNIT_ASSERT_C(!result.GetReady(), result.ShortDebugString());
     }
@@ -154,6 +188,94 @@ struct TFreezeEnv {
             }
         )", initialScan ? "ECdcStreamStateScan" : "ECdcStreamStateReady"));
         Env.TestWaitNotification(Runtime, TxId, Owner);
+    }
+};
+
+NKikimrSchemeOp::TTableDescription WorkloadManagerTable(bool delayed) {
+    NKikimrSchemeOp::TTableDescription table;
+    table.SetName(delayed ? "delayed_requests" : "running_requests");
+    auto column = [&](const char* name, const char* type) {
+        auto* description = table.AddColumns();
+        description->SetName(name);
+        description->SetType(type);
+    };
+    column("database", "Utf8");
+    column("pool_id", "Utf8");
+    if (delayed) {
+        column("start_time", "Timestamp");
+    }
+    column("session_id", "Utf8");
+    column("node_id", "Uint32");
+    if (delayed) {
+        column("wait_deadline", "Timestamp");
+    }
+    column("lease_deadline", "Timestamp");
+    for (const auto* key : {"database", "pool_id", "node_id"}) {
+        table.AddKeyColumnNames(key);
+    }
+    if (delayed) {
+        table.AddKeyColumnNames("start_time");
+    }
+    table.AddKeyColumnNames("session_id");
+    return table;
+}
+
+struct TWorkloadManagerReadOnlyEnv : TFreezeEnv {
+    void MkDir(const TString& parent, const TString& name) {
+        TestMkDir(Runtime, Owner, ++TxId, parent, name);
+        Env.TestWaitNotification(Runtime, TxId, Owner);
+    }
+
+    void Create(const TString& directory, const NKikimrSchemeOp::TTableDescription& table, bool metadataOwner = false) {
+        const auto sender = Runtime.AllocateEdgeActor();
+        auto request = THolder<TEvTx>(CreateTableRequest(Owner, ++TxId, directory, table.DebugString()));
+        if (metadataOwner) {
+            request->Record.SetUserToken(NACLib::TSystemUsers::Metadata().SerializeAsString());
+            request->Record.SetOwner(NACLib::TSystemUsers::Metadata().GetUserSID());
+        }
+        ForwardToTablet(Runtime, Owner, sender, request.Release());
+        const auto result = Runtime.GrabEdgeEventRethrow<TEvSchemeShard::TEvModifySchemeTransactionResult>(sender);
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Record.GetStatus(), NKikimrScheme::StatusAccepted,
+            result->Get()->Record.ShortDebugString());
+        Env.TestWaitNotification(Runtime, TxId, Owner);
+    }
+
+    void WriteWorkloadRow(const TString& path, bool success = true) {
+        const auto description = DescribePath(Runtime, Owner, path, true);
+        TestDescribeResult(description, {NLs::PathExist});
+        const auto& table = description.GetPathDescription().GetTable();
+        // DataEvents expects key columns first, in primary-key order.
+        std::vector<ui32> ids(table.GetKeyColumnIds().begin(), table.GetKeyColumnIds().end());
+        UNIT_ASSERT(!ids.empty());
+        for (const auto& column : table.GetColumns()) {
+            if (Find(ids, column.GetId()) == ids.end()) {
+                ids.push_back(column.GetId());
+            }
+        }
+        const TString text = "request";
+        const ui32 node = Runtime.GetNodeId();
+        const ui64 timestamp = (Runtime.GetCurrentTime() + TDuration::Hours(1)).MicroSeconds();
+        TVector<TCell> cells;
+        for (const auto id : ids) {
+            const auto column = FindIf(table.GetColumns(), [&](const auto& item) { return item.GetId() == id; });
+            UNIT_ASSERT(column != table.GetColumns().end());
+            switch (column->GetTypeId()) {
+            case NScheme::NTypeIds::Utf8:
+                cells.emplace_back(text.data(), text.size());
+                break;
+            case NScheme::NTypeIds::Uint32:
+                cells.emplace_back(reinterpret_cast<const char*>(&node), sizeof(node));
+                break;
+            case NScheme::NTypeIds::Uint64:
+            case NScheme::NTypeIds::Timestamp:
+                cells.emplace_back(reinterpret_cast<const char*>(&timestamp), sizeof(timestamp));
+                break;
+            default:
+                UNIT_FAIL("Unexpected WM column type: " << column->ShortDebugString());
+            }
+        }
+        WriteOp(Runtime, Owner, ++TxId, path, 0, NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT,
+            ids, TSerializedCellMatrix(cells, 1, cells.size()), success);
     }
 };
 
@@ -255,7 +377,7 @@ struct TPartitioningFreezeEnv : TFreezeEnv {
         if (!savedStats) {
             // An unfrozen report may have already driven a merge that retired
             // this partition while the runtime dispatched its messages.
-            UNIT_ASSERT(!shard->IsDatabaseFreezeBlocking(tableId));
+            UNIT_ASSERT(!shard->IsDatabaseReadOnlyBlocking(tableId));
             return;
         }
         const auto& stats = *savedStats;
@@ -336,12 +458,12 @@ void CheckFreezePausesAutomaticSplit(bool byLoad, ui32 followerId) {
     )");
     env.Runtime.WaitFor("accepted schema work before freeze", [&] { return !creation.empty(); });
     env.CheckPending();
-    UNIT_ASSERT(!env.SchemeShard()->DatabaseFreezeStates.at(TPathId(env.Owner, env.PathId)).GetParticipantsFixed());
+    UNIT_ASSERT(!env.SchemeShard()->DatabaseReadOnlyStates.at(TPathId(env.Owner, env.PathId)).GetParticipantsFixed());
     sendStats();
     creation.Stop().Unblock();
     env.Env.TestWaitNotification(env.Runtime, createTx);
 
-    TBlockEvents<TEvDataShard::TEvDatabaseFreezeResult> fence(env.Runtime, [](const auto& ev) {
+    TBlockEvents<TEvDataShard::TEvDatabaseReadOnlyResult> fence(env.Runtime, [](const auto& ev) {
         return ev->Get()->Record.GetStage() == TStage::FENCE_WRITES;
     });
     env.CheckPending();
@@ -351,13 +473,13 @@ void CheckFreezePausesAutomaticSplit(bool byLoad, ui32 followerId) {
     env.Wait(1, true);
     sendStats();
 
-    TBlockEvents<TEvDataShard::TEvDatabaseFreezeResult> open(env.Runtime, [](const auto& ev) {
-        return ev->Get()->Record.GetStage() == TStage::OPEN;
-    });
+    TBlockEvents<TEvDataShard::TEvSchemaChanged> open(env.Runtime);
+    TBlockEvents<TEvDataShard::TEvProposeTransactionAttachResult> openProofs(env.Runtime);
     env.CheckPending(2, false);
     env.Runtime.WaitFor("pending thaw acknowledgement", [&] { return !open.empty(); });
     sendStats();
     open.Stop().Unblock();
+    openProofs.Stop().Unblock();
     env.Wait(2, false);
 
     env.SendStats(byLoad ? 100 : 2048, byLoad ? 1000000 : 0, followerId);
@@ -395,25 +517,14 @@ void CheckFreezePausesDeferredPartitioning(bool wantsSplit) {
     UNIT_ASSERT(revisit.empty());
 
     // Only successful thaw may wake the queue. No new periodic stats are sent.
-    TBlockEvents<TEvDataShard::TEvDatabaseFreezeResult> open(env.Runtime, [](const auto& ev) {
-        return ev->Get()->Record.GetStage() == TStage::OPEN;
-    });
+    TBlockEvents<TEvDataShard::TEvSchemaChanged> open(env.Runtime);
+    TBlockEvents<TEvDataShard::TEvProposeTransactionAttachResult> openProofs(env.Runtime);
     env.CheckPending(2, false);
     env.Runtime.WaitFor("pending thaw with a deferred candidate", [&] { return !open.empty(); });
     UNIT_ASSERT(revisit.empty());
-    auto failure = env.Runtime.AddObserver<TEvDataShard::TEvDatabaseFreezeResult>([](auto& ev) {
-        if (ev->Get()->Record.GetStage() == TStage::OPEN) {
-            ev->Get()->Record.SetStatus(Ydb::StatusIds::UNAVAILABLE);
-            ev->Get()->Record.SetIssue("Injected thaw failure with a deferred candidate");
-        }
-    });
     open.Stop().Unblock();
-    env.Wait(2, false, Ydb::StatusIds::UNAVAILABLE);
-    UNIT_ASSERT(revisit.empty());
-    UNIT_ASSERT(env.StatsRequests.empty());
-    UNIT_ASSERT(env.SchemeShard()->CachedTxIds == cachedTxIds);
-    failure.Remove();
-    env.Wait(3, false);
+    openProofs.Stop().Unblock();
+    env.Wait(2, false);
     env.Runtime.WaitFor("deferred partitioning woken by successful thaw", [&] { return !revisit.empty(); });
     revisit.Stop().Unblock();
     if (wantsSplit) {
@@ -491,17 +602,17 @@ void CheckGlobalBarrier(TStage::EStage heldStage) {
 
     bool advanced = false;
     THashSet<ui64> participants;
-    auto requests = env.Runtime.AddObserver<TEvDataShard::TEvDatabaseFreeze>([&](auto& ev) {
+    auto requests = env.Runtime.AddObserver<TEvDataShard::TEvDatabaseReadOnly>([&](auto& ev) {
         const auto& request = ev->Get()->Record;
         UNIT_ASSERT_VALUES_EQUAL(request.GetSchemeShardId(), env.Owner);
         UNIT_ASSERT_VALUES_EQUAL(request.GetDomainOwnerId(), env.Owner);
         UNIT_ASSERT_VALUES_EQUAL(request.GetDomainLocalPathId(), env.PathId);
         advanced |= request.GetStage() > heldStage;
     });
-    auto replies = env.Runtime.AddObserver<TEvDataShard::TEvDatabaseFreezeResult>([&](auto& ev) {
+    auto replies = env.Runtime.AddObserver<TEvDataShard::TEvDatabaseReadOnlyResult>([&](auto& ev) {
         participants.insert(ev->Get()->Record.GetTabletId());
     });
-    TBlockEvents<TEvDataShard::TEvDatabaseFreezeResult> held(env.Runtime, [&](const auto& ev) {
+    TBlockEvents<TEvDataShard::TEvDatabaseReadOnlyResult> held(env.Runtime, [&](const auto& ev) {
         return ev->Get()->Record.GetStage() == heldStage && ev->Get()->Record.GetTabletId() == shards.front();
     });
     env.CheckPending();
@@ -521,22 +632,9 @@ void CheckGlobalBarrier(TStage::EStage heldStage) {
 
 } // anonymous namespace
 
-Y_UNIT_TEST_SUITE(SchemeShardDatabaseFreeze) {
-    Y_UNIT_TEST(EmptyDatabaseAndEpochValidation) {
-        TFreezeEnv env;
-        UNIT_ASSERT_VALUES_EQUAL(env.Request(0, true).GetStatus(), ui32(Ydb::StatusIds::NOT_FOUND));
-        UNIT_ASSERT_VALUES_EQUAL(env.Request(1, true, Max<ui64>()).GetStatus(), ui32(Ydb::StatusIds::NOT_FOUND));
-        env.Wait(1, true);
-        env.CheckSchemaBlocked();
-        const auto conflict = env.Request(1, false);
-        UNIT_ASSERT(conflict.GetReady());
-        UNIT_ASSERT_VALUES_EQUAL(conflict.GetStatus(), ui32(Ydb::StatusIds::BAD_REQUEST));
-        env.Wait(2, false);
-        UNIT_ASSERT_VALUES_EQUAL(env.Request(1, true).GetStatus(), ui32(Ydb::StatusIds::ABORTED));
-        env.CheckSchemaAvailable();
-    }
+Y_UNIT_TEST_SUITE(SchemeShardDatabaseReadOnly) {
 
-    Y_UNIT_TEST(FreezeAllTablesReadWriteAndThaw) {
+    Y_UNIT_TEST(ReadOnlyAllTablesAndRestoreReadWrite) {
         TFreezeEnv env;
         env.CreateTable("Table", 2);
         env.CreateTable("Other");
@@ -602,19 +700,15 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseFreeze) {
         UNIT_ASSERT(requests > frozenRequests);
     }
 
-    Y_UNIT_TEST(AllShardsMustFenceBeforeDrainingIndexes) {
-        CheckGlobalBarrier(TStage::FENCE_WRITES);
-    }
 
-    Y_UNIT_TEST(AllIndexesMustDrainBeforeClosingChangeExchange) {
-        CheckGlobalBarrier(TStage::DRAIN_INDEXES);
-    }
+
+
 
     Y_UNIT_TEST(AlreadyAcceptedSchemaWorkFinishesBeforeFixingParticipants) {
         TFreezeEnv env;
         env.CreateTable();
         ui32 shardRequests = 0;
-        auto observer = env.Runtime.AddObserver<TEvDataShard::TEvDatabaseFreeze>([&](auto&) { ++shardRequests; });
+        auto observer = env.Runtime.AddObserver<TEvDataShard::TEvDatabaseReadOnly>([&](auto&) { ++shardRequests; });
         TBlockEvents<TEvDataShard::TEvProposeTransaction> creation(env.Runtime);
         TestCreateTable(env.Runtime, ++env.TxId, env.Root, R"(
             Name: "NewTable"
@@ -638,7 +732,7 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseFreeze) {
         env.Write("NewTable");
     }
 
-    Y_UNIT_TEST(FreezeWaitsForEarlierCdcRemovalCleanup) {
+    Y_UNIT_TEST(ReadOnlyWaitsForEarlierCdcRemovalCleanup) {
         TFreezeEnv env;
         env.CreateTable();
         env.CreateStream();
@@ -729,9 +823,9 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseFreeze) {
                 cleanupCommitted = true;
             }
         });
-        auto replies = env.Runtime.AddObserver<TEvDataShard::TEvDatabaseFreezeResult>([&](auto& ev) {
+        auto replies = env.Runtime.AddObserver<TEvDataShard::TEvDatabaseReadOnlyResult>([&](auto& ev) {
             const auto& result = ev->Get()->Record;
-            if (result.GetTabletId() == shard && result.GetEpoch() == 1 && result.GetStage() == TStage::FENCE_WRITES
+            if (result.GetTabletId() == shard && result.GetVersion() == 1 && result.GetStage() == TStage::FENCE_WRITES
                 && result.GetStatus() == Ydb::StatusIds::SUCCESS && result.GetReady())
             {
                 fenceInstalled = true;
@@ -779,7 +873,7 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseFreeze) {
         env.Write("Table", true, 2);
     }
 
-    Y_UNIT_TEST(AlreadyRunningExportFinishesBeforeFreeze) {
+    Y_UNIT_TEST(AlreadyRunningExportFinishesBeforeReadOnly) {
         const auto port = NTesting::GetFreePort();
         using NWrappers::NTestHelpers::TS3Mock;
         TS3Mock s3(TS3Mock::TSettings{port});
@@ -825,9 +919,9 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseFreeze) {
         env.Runtime.SimulateSleep(TDuration::Seconds(2));
 
         ui32 fenceRequests = 0;
-        auto fences = env.Runtime.AddObserver<TEvDataShard::TEvDatabaseFreeze>([&](auto& ev) {
+        auto fences = env.Runtime.AddObserver<TEvDataShard::TEvDatabaseReadOnly>([&](auto& ev) {
             const auto& request = ev->Get()->Record;
-            if (request.GetEpoch() == 1 && request.GetStage() == TStage::FENCE_WRITES) {
+            if (request.GetVersion() == 1 && request.GetStage() == TStage::FENCE_WRITES) {
                 ++fenceRequests;
             }
         });
@@ -903,7 +997,7 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseFreeze) {
         UNIT_ASSERT(s3.GetData().contains("/after-thaw/data_00.csv"));
     }
 
-    Y_UNIT_TEST(AlreadyRunningImportBuildsIndexesBeforeFreeze) {
+    Y_UNIT_TEST(AlreadyRunningImportBuildsIndexesBeforeReadOnly) {
         const auto port = NTesting::GetFreePort();
         using NWrappers::NTestHelpers::TS3Mock;
         const THashMap<TString, TString> backup = {
@@ -966,16 +1060,16 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseFreeze) {
             Ydb::Import::ImportProgress::PROGRESS_BUILD_INDEXES);
 
         ui32 fenceRequests = 0;
-        auto fences = env.Runtime.AddObserver<TEvDataShard::TEvDatabaseFreeze>([&](auto& ev) {
+        auto fences = env.Runtime.AddObserver<TEvDataShard::TEvDatabaseReadOnly>([&](auto& ev) {
             const auto& request = ev->Get()->Record;
-            if (request.GetEpoch() == 1 && request.GetStage() == TStage::FENCE_WRITES) {
+            if (request.GetVersion() == 1 && request.GetStage() == TStage::FENCE_WRITES) {
                 ++fenceRequests;
             }
         });
         THashSet<ui64> participants;
-        auto freezeReplies = env.Runtime.AddObserver<TEvDataShard::TEvDatabaseFreezeResult>([&](auto& ev) {
+        auto freezeReplies = env.Runtime.AddObserver<TEvDataShard::TEvDatabaseReadOnlyResult>([&](auto& ev) {
             const auto& result = ev->Get()->Record;
-            if (result.GetEpoch() == 1 && result.GetStage() == TStage::FENCE_WRITES
+            if (result.GetVersion() == 1 && result.GetStage() == TStage::FENCE_WRITES
                 && result.GetStatus() == Ydb::StatusIds::SUCCESS && result.GetReady())
             {
                 participants.insert(result.GetTabletId());
@@ -1038,7 +1132,7 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseFreeze) {
         env.Write("Imported", true, 2);
     }
 
-    Y_UNIT_TEST(AlreadyRunningIndexBuildFinishesBeforeFreeze) {
+    Y_UNIT_TEST(AlreadyRunningIndexBuildFinishesBeforeReadOnly) {
         TFreezeEnv env;
         env.CreateTable();
         env.Write();
@@ -1057,7 +1151,7 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseFreeze) {
         env.Write("Table", true, 2);
     }
 
-    Y_UNIT_TEST(AlreadyRunningSplitFreezesSuccessorsAndExcludesRetiredSource) {
+    Y_UNIT_TEST(AlreadyRunningSplitMakesSuccessorsReadOnlyAndExcludesRetiredSource) {
         TFreezeEnv env;
         env.CreateTable();
         env.CreateStream();
@@ -1073,7 +1167,7 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseFreeze) {
         )", source));
         env.Runtime.WaitFor("accepted split proposal", [&] { return !split.empty(); });
         THashSet<ui64> participants;
-        auto observer = env.Runtime.AddObserver<TEvDataShard::TEvDatabaseFreezeResult>([&](auto& ev) {
+        auto observer = env.Runtime.AddObserver<TEvDataShard::TEvDatabaseReadOnlyResult>([&](auto& ev) {
             participants.insert(ev->Get()->Record.GetTabletId());
         });
         env.CheckPending();
@@ -1134,7 +1228,7 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseFreeze) {
         });
     }
 
-    Y_UNIT_TEST(HistogramRequestedBeforeFreezeIsIgnoredUntilThaw) {
+    Y_UNIT_TEST(HistogramRequestedBeforeReadOnlyIsIgnoredUntilReadWrite) {
         TPartitioningFreezeEnv env;
         env.CreatePartitioningTable();
         const auto tableId = env.TableId();
@@ -1238,10 +1332,10 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseFreeze) {
         UNIT_ASSERT_VALUES_EQUAL(env.Shards().size(), 2);
     }
 
-    Y_UNIT_TEST(PendingFreezeAndCompletedStateSurviveSchemeShardRestart) {
+    Y_UNIT_TEST(PendingReadOnlyAndCompletedStateSurviveSchemeShardRestart) {
         TFreezeEnv env;
         env.CreateTable();
-        TBlockEvents<TEvDataShard::TEvDatabaseFreezeResult> held(env.Runtime, [](const auto& ev) {
+        TBlockEvents<TEvDataShard::TEvDatabaseReadOnlyResult> held(env.Runtime, [](const auto& ev) {
             return ev->Get()->Record.GetStage() == TStage::DRAIN_CDC;
         });
         env.CheckPending();
@@ -1263,11 +1357,11 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseFreeze) {
         env.CheckSchemaAvailable();
     }
 
-    Y_UNIT_TEST(PendingFreezeSurvivesDataShardRestart) {
+    Y_UNIT_TEST(PendingReadOnlySurvivesDataShardRestart) {
         TFreezeEnv env;
         env.CreateTable();
         const auto shard = env.Shards().front();
-        TBlockEvents<TEvDataShard::TEvDatabaseFreeze> held(env.Runtime, [](const auto& ev) {
+        TBlockEvents<TEvDataShard::TEvDatabaseReadOnly> held(env.Runtime, [](const auto& ev) {
             return ev->Get()->Record.GetStage() == TStage::DRAIN_CDC;
         });
         env.CheckPending();
@@ -1281,45 +1375,14 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseFreeze) {
         env.Write();
     }
 
-    Y_UNIT_TEST(ThawSupersedesPendingFreezeAndIgnoresLateReplies) {
+
+
+
+
+    Y_UNIT_TEST(FailedReadOnlyKeepsSchemaFencedUntilReadWrite) {
         TFreezeEnv env;
         env.CreateTable();
-        TBlockEvents<TEvDataShard::TEvDatabaseFreezeResult> held(env.Runtime, [](const auto& ev) {
-            return ev->Get()->Record.GetStage() == TStage::DRAIN_CDC;
-        });
-        env.CheckPending();
-        env.Runtime.WaitFor("late freeze reply", [&] { return !held.empty(); });
-        env.Wait(2, false);
-        env.Write();
-        held.Stop().Unblock();
-        UNIT_ASSERT_VALUES_EQUAL(env.Request(1, true).GetStatus(), ui32(Ydb::StatusIds::ABORTED));
-        env.Wait(2, false);
-        env.CheckSchemaAvailable();
-        env.Write("Table", true, 2);
-    }
-
-    Y_UNIT_TEST(ThawWaitsForAllParticipantsBeforeOpeningSchema) {
-        TFreezeEnv env;
-        env.CreateTable("Table", 2);
-        env.Wait(1, true);
-        const auto shard = env.Shards().front();
-        TBlockEvents<TEvDataShard::TEvDatabaseFreezeResult> held(env.Runtime, [&](const auto& ev) {
-            return ev->Get()->Record.GetStage() == TStage::OPEN && ev->Get()->Record.GetTabletId() == shard;
-        });
-        env.CheckPending(2, false);
-        env.Runtime.WaitFor("pending thaw acknowledgement", [&] { return !held.empty(); });
-        env.CheckSchemaBlocked();
-        env.CheckPending(2, false);
-        held.Stop().Unblock();
-        env.Wait(2, false);
-        env.CheckSchemaAvailable();
-        env.Write();
-    }
-
-    Y_UNIT_TEST(FailedFreezeKeepsSchemaFencedUntilThaw) {
-        TFreezeEnv env;
-        env.CreateTable();
-        auto failure = env.Runtime.AddObserver<TEvDataShard::TEvDatabaseFreezeResult>([](auto& ev) {
+        auto failure = env.Runtime.AddObserver<TEvDataShard::TEvDatabaseReadOnlyResult>([](auto& ev) {
             if (ev->Get()->Record.GetStage() == TStage::DRAIN_CDC) {
                 ev->Get()->Record.SetReady(true);
                 ev->Get()->Record.SetStatus(Ydb::StatusIds::PRECONDITION_FAILED);
@@ -1338,62 +1401,13 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseFreeze) {
         env.Write();
     }
 
-    Y_UNIT_TEST(FailedThawKeepsSchemaFencedUntilSuccessfulRetry) {
-        TFreezeEnv env;
-        env.CreateTable();
-        env.Wait(1, true);
-        auto failure = env.Runtime.AddObserver<TEvDataShard::TEvDatabaseFreezeResult>([](auto& ev) {
-            if (ev->Get()->Record.GetStage() == TStage::OPEN) {
-                ev->Get()->Record.SetReady(true);
-                ev->Get()->Record.SetStatus(Ydb::StatusIds::UNAVAILABLE);
-                ev->Get()->Record.SetIssue("Injected thaw failure");
-            }
-        });
-        env.Wait(2, false, Ydb::StatusIds::UNAVAILABLE);
-        env.CheckSchemaBlocked();
-        RebootTablet(env.Runtime, env.Owner, env.Runtime.AllocateEdgeActor());
-        env.CheckSchemaBlocked();
-        failure.Remove();
-        env.Wait(3, false);
-        env.CheckSchemaAvailable();
-        env.Write();
-    }
-
-    Y_UNIT_TEST(FailedFreezeCanBeRetriedWithNewEpoch) {
-        TFreezeEnv env;
-        env.CreateTable();
-        auto failure = env.Runtime.AddObserver<TEvDataShard::TEvDatabaseFreezeResult>([](auto& ev) {
-            if (ev->Get()->Record.GetStage() == TStage::DRAIN_CDC) {
-                ev->Get()->Record.SetReady(true);
-                ev->Get()->Record.SetStatus(Ydb::StatusIds::PRECONDITION_FAILED);
-                ev->Get()->Record.SetIssue("Injected freeze failure");
-            }
-        });
-        env.Wait(1, true, Ydb::StatusIds::PRECONDITION_FAILED);
-        failure.Remove();
-        // Polling a completed epoch must not restart it, even after recovery.
-        env.Wait(1, true, Ydb::StatusIds::PRECONDITION_FAILED);
-        RebootTablet(env.Runtime, env.Owner, env.Runtime.AllocateEdgeActor());
-        env.Wait(1, true, Ydb::StatusIds::PRECONDITION_FAILED);
-        env.Wait(2, true);
-        const auto completed = env.Request(2, true);
-        UNIT_ASSERT(completed.GetReady());
-        UNIT_ASSERT(completed.GetIssue().empty());
-        env.CheckSchemaBlocked();
-        env.Write("Table", false);
-        env.Wait(3, false);
-        env.AdvancePlanStep();
-        env.CheckSchemaAvailable();
-        env.Write();
-    }
-
-    Y_UNIT_TEST(PendingFreezeReportsParticipantsAndPipeDisconnect) {
+    Y_UNIT_TEST(PendingReadOnlyReportsParticipantsAndPipeDisconnect) {
         TFreezeEnv env;
         env.CreateTable("Table", 2);
         const auto shard = env.Shards().front();
         TActorId worker;
         THashMap<TActorId, THashMap<ui64, TActorId>> connections;
-        auto requests = env.Runtime.AddObserver<TEvDataShard::TEvDatabaseFreeze>([&](auto& ev) {
+        auto requests = env.Runtime.AddObserver<TEvDataShard::TEvDatabaseReadOnly>([&](auto& ev) {
             worker = ev->Sender;
         });
         auto pipes = env.Runtime.AddObserver<TEvTabletPipe::TEvClientConnected>([&](auto& ev) {
@@ -1401,7 +1415,7 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseFreeze) {
                 connections[ev->GetRecipientRewrite()][ev->Get()->TabletId] = ev->Get()->ClientId;
             }
         });
-        TBlockEvents<TEvDataShard::TEvDatabaseFreezeResult> held(env.Runtime, [&](const auto& ev) {
+        TBlockEvents<TEvDataShard::TEvDatabaseReadOnlyResult> held(env.Runtime, [&](const auto& ev) {
             return ev->Get()->Record.GetStage() == TStage::DRAIN_CDC
                 && ev->Get()->Record.GetTabletId() == shard;
         });
@@ -1410,7 +1424,7 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseFreeze) {
         env.Runtime.SimulateSleep(TDuration::Seconds(2));
         auto pending = env.Request(1, true);
         UNIT_ASSERT(!pending.GetReady());
-        UNIT_ASSERT_STRING_CONTAINS(pending.GetIssue(), "DRAIN_CDC: acknowledged 1 of 2 DataShards; pending 1");
+        UNIT_ASSERT_STRING_CONTAINS(pending.GetIssue(), "DRAIN_CDC: acknowledged 1 of 2 tablets (DataShard/PQ); pending 1");
         UNIT_ASSERT_STRING_CONTAINS(pending.GetIssue(), ToString(shard));
 
         const auto pipe = connections.at(worker).at(shard);
@@ -1438,7 +1452,7 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseFreeze) {
     Y_UNIT_TEST(PendingParticipantIssuesAreBoundedAndRebuiltAfterRestart) {
         TFreezeEnv env;
         env.CreateTable();
-        auto issues = env.Runtime.AddObserver<TEvDataShard::TEvDatabaseFreezeResult>([](auto& ev) {
+        auto issues = env.Runtime.AddObserver<TEvDataShard::TEvDatabaseReadOnlyResult>([](auto& ev) {
             if (ev->Get()->Record.GetStage() == TStage::DRAIN_CDC) {
                 ev->Get()->Record.SetReady(false);
                 ev->Get()->Record.SetIssue("Unknown table while draining: " + TString(8192, 'x'));
@@ -1472,7 +1486,7 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseFreeze) {
     Y_UNIT_TEST(PendingProgressLimitsParticipantList) {
         TFreezeEnv env;
         env.CreateTable("Table", 12);
-        TBlockEvents<TEvDataShard::TEvDatabaseFreezeResult> held(env.Runtime, [](const auto& ev) {
+        TBlockEvents<TEvDataShard::TEvDatabaseReadOnlyResult> held(env.Runtime, [](const auto& ev) {
             return ev->Get()->Record.GetStage() == TStage::FENCE_WRITES;
         });
         env.CheckPending();
@@ -1480,7 +1494,7 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseFreeze) {
         env.Runtime.SimulateSleep(TDuration::Seconds(2));
         const auto pending = env.Request(1, true);
         UNIT_ASSERT(!pending.GetReady());
-        UNIT_ASSERT_STRING_CONTAINS(pending.GetIssue(), "FENCE_WRITES: acknowledged 0 of 12 DataShards; pending 12");
+        UNIT_ASSERT_STRING_CONTAINS(pending.GetIssue(), "FENCE_WRITES: acknowledged 0 of 12 tablets (DataShard/PQ); pending 12");
         UNIT_ASSERT_STRING_CONTAINS(pending.GetIssue(), "4 more participants");
         UNIT_ASSERT_C(pending.GetIssue().size() <= 4096, pending.GetIssue().size());
         held.Stop().Unblock();
@@ -1488,50 +1502,7 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseFreeze) {
         env.Wait(2, false);
     }
 
-    Y_UNIT_TEST(ProgressFromReplacedWorkerCannotOverwriteNewEpoch) {
-        TFreezeEnv env;
-        env.CreateTable();
-        TActorId oldWorker;
-        auto requests = env.Runtime.AddObserver<TEvDataShard::TEvDatabaseFreeze>([&](auto& ev) {
-            if (ev->Get()->Record.GetEpoch() == 1) {
-                oldWorker = ev->Sender;
-            }
-        });
-        TBlockEvents<TEvDataShard::TEvDatabaseFreezeResult> cdc(env.Runtime, [](const auto& ev) {
-            return ev->Get()->Record.GetStage() == TStage::DRAIN_CDC;
-        });
-        TBlockEvents<TEvSchemeShard::TEvDatabaseFreezeResult> progress(env.Runtime, [&](const auto& ev) {
-            return oldWorker && ev->Sender == oldWorker && ev->Get()->Record.GetEpoch() == 1
-                && !ev->Get()->Record.GetReady();
-        });
-        env.CheckPending();
-        env.Runtime.WaitFor("old worker CDC request", [&] { return !cdc.empty(); });
-        env.Runtime.WaitFor("old worker progress", [&] { return !progress.empty(); });
-        TBlockEvents<TEvDataShard::TEvDatabaseFreezeResult> thaw(env.Runtime, [](const auto& ev) {
-            return ev->Get()->Record.GetStage() == TStage::OPEN;
-        });
-        env.CheckPending(2, false);
-        env.Runtime.WaitFor("new worker thaw request", [&] { return !thaw.empty(); });
-        env.Runtime.SimulateSleep(TDuration::Seconds(2));
-        UNIT_ASSERT_STRING_CONTAINS(env.Request(2, false).GetIssue(), "OPEN");
 
-        // Even a matching epoch cannot make another actor's progress valid.
-        auto stale = MakeHolder<TEvSchemeShard::TEvDatabaseFreezeResult>();
-        stale->Record.CopyFrom(progress.front()->Get()->Record);
-        stale->Record.SetEpoch(2);
-        stale->Record.SetIssue("Obsolete worker progress");
-        env.Runtime.Send(new IEventHandle(progress.front()->GetRecipientRewrite(), oldWorker, stale.Release()));
-        progress.Stop().Unblock();
-        env.Runtime.SimulateSleep(TDuration::Seconds(1));
-        const auto pending = env.Request(2, false);
-        UNIT_ASSERT(!pending.GetReady());
-        UNIT_ASSERT_STRING_CONTAINS(pending.GetIssue(), "OPEN");
-        UNIT_ASSERT(!pending.GetIssue().Contains("Obsolete"));
-        thaw.Stop().Unblock();
-        env.Wait(2, false);
-        cdc.Stop().Unblock();
-        UNIT_ASSERT(env.Request(2, false).GetIssue().empty());
-    }
 
     Y_UNIT_TEST(UnsupportedColumnTableDoesNotFenceRowTables) {
         TFreezeEnv env;
@@ -1539,14 +1510,14 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseFreeze) {
         CreateTestTable(env.Runtime, ++env.TxId, env.Root, true);
         env.Env.TestWaitNotification(env.Runtime, env.TxId);
         ui32 shardRequests = 0;
-        auto observer = env.Runtime.AddObserver<TEvDataShard::TEvDatabaseFreeze>([&](auto&) { ++shardRequests; });
+        auto observer = env.Runtime.AddObserver<TEvDataShard::TEvDatabaseReadOnly>([&](auto&) { ++shardRequests; });
         env.Wait(1, true, Ydb::StatusIds::UNSUPPORTED);
         UNIT_ASSERT_VALUES_EQUAL(shardRequests, 0);
         env.Write();
         env.CheckSchemaAvailable();
     }
 
-    Y_UNIT_TEST(SharedSchemeShardFreezesOnlyRequestedDatabase) {
+    Y_UNIT_TEST(SharedSchemeShardMakesOnlyRequestedDatabaseReadOnly) {
         TFreezeEnv env;
         for (const auto name : {"First", "Second"}) {
             TestCreateSubDomain(env.Runtime, ++env.TxId, "/MyRoot", Sprintf(R"(
@@ -1568,39 +1539,6 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseFreeze) {
         env.Wait(2, false);
         env.Write();
         env.CheckSchemaAvailable();
-    }
-
-    Y_UNIT_TEST(DroppedDatabaseFreezeStateIsRemoved) {
-        TFreezeEnv env;
-        TestCreateSubDomain(env.Runtime, ++env.TxId, "/MyRoot", R"(Name: "Frozen")");
-        env.Env.TestWaitNotification(env.Runtime, env.TxId);
-        env.Root = "/MyRoot/Frozen";
-        env.PathId = DescribePath(env.Runtime, env.Root).GetPathId();
-        auto freezeRows = [&] {
-            const auto result = ReadSystemTable(env.Runtime, env.Owner, "DatabaseFreezes", {"PathId"}, {"PathId"});
-            return NClient::TValue::Create(result)["Result"]["List"].Size();
-        };
-        UNIT_ASSERT_VALUES_EQUAL(freezeRows(), 0);
-        env.Wait(1, true);
-        env.Wait(2, false);
-        UNIT_ASSERT_VALUES_EQUAL(freezeRows(), 1);
-        const TPathId domainId(env.Owner, env.PathId);
-        env.Env.AddExtSubdomainCleanupObserver(env.Runtime, domainId);
-        TestDropSubDomain(env.Runtime, ++env.TxId, "/MyRoot", "Frozen");
-        env.Env.TestWaitNotification(env.Runtime, env.TxId);
-        env.Env.WaitForExtSubdomainCleanup(env.Runtime, domainId);
-        UNIT_ASSERT_VALUES_EQUAL(freezeRows(), 0);
-        RebootTablet(env.Runtime, env.Owner, env.Runtime.AllocateEdgeActor());
-        UNIT_ASSERT_VALUES_EQUAL(freezeRows(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(env.Request(2, false).GetStatus(), ui32(Ydb::StatusIds::NOT_FOUND));
-
-        // A new database with the same name gets an independent epoch space.
-        TestCreateSubDomain(env.Runtime, ++env.TxId, "/MyRoot", R"(Name: "Frozen")");
-        env.Env.TestWaitNotification(env.Runtime, env.TxId);
-        env.PathId = DescribePath(env.Runtime, env.Root).GetPathId();
-        UNIT_ASSERT(env.PathId != domainId.LocalPathId);
-        env.Wait(1, true);
-        env.Wait(2, false);
     }
 
     Y_UNIT_TEST(PayloadTargetsCannotBypassFrozenDomain) {
@@ -1717,7 +1655,7 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseFreeze) {
         env.Write();
     }
 
-    Y_UNIT_TEST(FreezeWaitsForTopicAcknowledgement) {
+    Y_UNIT_TEST(ReadOnlyWaitsForTopicAcknowledgement) {
         TFreezeEnv env;
         env.CreateTable();
         env.CreateStream();
@@ -1737,7 +1675,7 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseFreeze) {
         env.Write("Table", true, 2);
     }
 
-    Y_UNIT_TEST(UnrelatedCdcScanPayloadCannotBypassFreeze) {
+    Y_UNIT_TEST(UnrelatedCdcScanPayloadCannotBypassReadOnly) {
         TFreezeEnv env;
         env.CreateTable();
         env.Wait(1, true);
@@ -1783,4 +1721,813 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseFreeze) {
         env.Wait(2, false);
         env.Write("Table", true, 2);
     }
+
+    Y_UNIT_TEST(EmptyDatabaseAndVersionValidation) {
+        TFreezeEnv env;
+        UNIT_ASSERT_VALUES_EQUAL(env.Request(0, true).GetStatus(), ui32(Ydb::StatusIds::ABORTED));
+        UNIT_ASSERT_VALUES_EQUAL(env.Request(1, true, Max<ui64>()).GetStatus(), ui32(Ydb::StatusIds::NOT_FOUND));
+        env.Wait(1, true);
+        env.CheckSchemaBlocked();
+        const auto conflict = env.Request(1, false);
+        UNIT_ASSERT(conflict.GetReady());
+        UNIT_ASSERT_VALUES_EQUAL(conflict.GetStatus(), ui32(Ydb::StatusIds::ABORTED));
+        env.Wait(2, false);
+        UNIT_ASSERT_VALUES_EQUAL(env.Request(1, true).GetStatus(), ui32(Ydb::StatusIds::ABORTED));
+        env.CheckSchemaAvailable();
+    }
+
+    Y_UNIT_TEST(AllAcceptedWritesDrainBeforeFinalCdc) {
+        CheckGlobalBarrier(TStage::FENCE_WRITES);
+    }
+
+    Y_UNIT_TEST(FailedReadOnlyCanBeRetriedWithNewVersion) {
+        TFreezeEnv env;
+        env.CreateTable();
+        auto failure = env.Runtime.AddObserver<TEvDataShard::TEvDatabaseReadOnlyResult>([](auto& ev) {
+            if (ev->Get()->Record.GetStage() == TStage::DRAIN_CDC) {
+                ev->Get()->Record.SetReady(true);
+                ev->Get()->Record.SetStatus(Ydb::StatusIds::PRECONDITION_FAILED);
+                ev->Get()->Record.SetIssue("Injected freeze failure");
+            }
+        });
+        env.Wait(1, true, Ydb::StatusIds::PRECONDITION_FAILED);
+        failure.Remove();
+        // Polling a completed version must not restart it, even after recovery.
+        env.Wait(1, true, Ydb::StatusIds::PRECONDITION_FAILED);
+        RebootTablet(env.Runtime, env.Owner, env.Runtime.AllocateEdgeActor());
+        env.Wait(1, true, Ydb::StatusIds::PRECONDITION_FAILED);
+        env.Wait(2, true);
+        const auto completed = env.Request(2, true);
+        UNIT_ASSERT(completed.GetReady());
+        UNIT_ASSERT(completed.GetIssue().empty());
+        env.CheckSchemaBlocked();
+        env.Write("Table", false);
+        env.Wait(3, false);
+        env.AdvancePlanStep();
+        env.CheckSchemaAvailable();
+        env.Write();
+    }
+
+    Y_UNIT_TEST(DroppedDatabaseReadOnlyStateIsRemoved) {
+        TFreezeEnv env;
+        TestCreateSubDomain(env.Runtime, ++env.TxId, "/MyRoot", R"(Name: "Frozen")");
+        env.Env.TestWaitNotification(env.Runtime, env.TxId);
+        env.Root = "/MyRoot/Frozen";
+        env.PathId = DescribePath(env.Runtime, env.Root).GetPathId();
+        auto freezeRows = [&] {
+            const auto result = ReadSystemTable(env.Runtime, env.Owner, "DatabaseReadOnlyStates", {"PathId"}, {"PathId"});
+            return NClient::TValue::Create(result)["Result"]["List"].Size();
+        };
+        UNIT_ASSERT_VALUES_EQUAL(freezeRows(), 0);
+        env.Wait(1, true);
+        env.Wait(2, false);
+        UNIT_ASSERT_VALUES_EQUAL(freezeRows(), 1);
+        const TPathId domainId(env.Owner, env.PathId);
+        env.Env.AddExtSubdomainCleanupObserver(env.Runtime, domainId);
+        TestDropSubDomain(env.Runtime, ++env.TxId, "/MyRoot", "Frozen");
+        env.Env.TestWaitNotification(env.Runtime, env.TxId);
+        env.Env.WaitForExtSubdomainCleanup(env.Runtime, domainId);
+        UNIT_ASSERT_VALUES_EQUAL(freezeRows(), 0);
+        RebootTablet(env.Runtime, env.Owner, env.Runtime.AllocateEdgeActor());
+        UNIT_ASSERT_VALUES_EQUAL(freezeRows(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(env.Request(2, false).GetStatus(), ui32(Ydb::StatusIds::NOT_FOUND));
+
+        // A new database with the same name gets an independent version space.
+        TestCreateSubDomain(env.Runtime, ++env.TxId, "/MyRoot", R"(Name: "Frozen")");
+        env.Env.TestWaitNotification(env.Runtime, env.TxId);
+        env.PathId = DescribePath(env.Runtime, env.Root).GetPathId();
+        UNIT_ASSERT(env.PathId != domainId.LocalPathId);
+        env.SubmittedVersions.clear();
+        env.ModeTxIds.clear();
+        env.Wait(1, true);
+        env.Wait(2, false);
+    }
+
+    Y_UNIT_TEST(PreparedModeHasNoEffectAndOnePlanPrecedesAllAppliedAcks) {
+        TFreezeEnv env;
+        env.CreateTable("Table", 3);
+        const auto shards = env.Shards();
+        TBlockEvents<TEvDataShard::TEvProposeTransactionResult> prepared(env.Runtime, [](const auto& event) {
+            return event->Get()->Record.GetStatus() == NKikimrTxDataShard::TEvProposeTransactionResult::PREPARED;
+        });
+        TBlockEvents<TEvDataShard::TEvSchemaChanged> applied(env.Runtime);
+        TBlockEvents<TEvDataShard::TEvProposeTransactionAttachResult> appliedProofs(env.Runtime);
+        THashMap<ui64, ui64> planSteps;
+        auto plans = env.Runtime.AddObserver<TEvTxProcessing::TEvPlanStep>([&](auto& event) {
+            if (std::find(shards.begin(), shards.end(), event->Get()->Record.GetTabletID()) == shards.end()) {
+                return;
+            }
+            for (const auto& transaction : event->Get()->Record.GetTransactions()) {
+                if (env.ModeTxIds.contains(1) && transaction.GetTxId() == env.ModeTxIds.at(1)) {
+                    planSteps[event->Get()->Record.GetTabletID()] = event->Get()->Record.GetStep();
+                }
+            }
+        });
+        env.CheckPending();
+        env.Runtime.WaitFor("all durable prepare acknowledgements", [&] { return prepared.size() == shards.size(); });
+        env.Write(); // prepare itself must not close data admission
+        UNIT_ASSERT(planSteps.empty());
+        prepared.Stop().Unblock();
+        env.Runtime.WaitFor("all committed mode acknowledgements", [&] { return applied.size() == shards.size(); });
+        env.CheckPending();
+        env.Write("Table", false, 2);
+        UNIT_ASSERT_VALUES_EQUAL(planSteps.size(), shards.size());
+        const auto commonStep = planSteps.begin()->second;
+        for (const auto& [_, step] : planSteps) {
+            UNIT_ASSERT_VALUES_EQUAL(step, commonStep);
+        }
+        applied.Stop().Unblock();
+        appliedProofs.Stop().Unblock();
+        env.Wait(1, true);
+        env.Wait(2, false);
+    }
+
+    Y_UNIT_TEST(PrepareWindowIsBoundedAndRefillsOnAcknowledgement) {
+        TFreezeEnv env;
+        env.CreateTable("Table", 40);
+        TBlockEvents<TEvDataShard::TEvProposeTransactionResult> prepared(env.Runtime, [](const auto& event) {
+            return event->Get()->Record.GetStatus() == NKikimrTxDataShard::TEvProposeTransactionResult::PREPARED;
+        });
+        env.CheckPending();
+        env.Runtime.WaitFor("full prepare window", [&] { return prepared.size() == 32; });
+        env.Runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        UNIT_ASSERT_VALUES_EQUAL(prepared.size(), 32);
+        prepared.Unblock(1);
+        env.Runtime.WaitFor("replacement prepare", [&] { return prepared.size() == 32; });
+        prepared.Stop().Unblock();
+        env.Wait(1, true);
+        env.Wait(2, false);
+    }
+
+    Y_UNIT_TEST(PendingTransitionRejectsBothTargetsAndOpenWaitsForEveryAppliedAck) {
+        TFreezeEnv env;
+        env.CreateTable("Table", 2);
+        TBlockEvents<TEvDataShard::TEvDatabaseReadOnlyResult> held(env.Runtime, [](const auto& event) {
+            return event->Get()->Record.GetStage() == TStage::FENCE_WRITES;
+        });
+        env.CheckPending();
+        env.Runtime.WaitFor("drain acknowledgement", [&] { return !held.empty(); });
+        for (bool target : {true, false}) {
+            const auto conflict = env.Request(2, target);
+            UNIT_ASSERT_VALUES_EQUAL_C(conflict.GetStatus(), ui32(Ydb::StatusIds::UNAVAILABLE), conflict.ShortDebugString());
+        }
+        held.Stop().Unblock();
+        env.Wait(1, true);
+        TBlockEvents<TEvDataShard::TEvSchemaChanged> opened(env.Runtime);
+        TBlockEvents<TEvDataShard::TEvProposeTransactionAttachResult> openedProofs(env.Runtime);
+        env.CheckPending(2, false);
+        env.Runtime.WaitFor("all OPEN commits", [&] { return opened.size() == 2; });
+        opened.Unblock(1);
+        env.Runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        env.CheckPending(2, false);
+        env.CheckSchemaBlocked();
+        RebootTablet(env.Runtime, env.Owner, env.Runtime.AllocateEdgeActor());
+        env.CheckPending(2, false);
+        opened.Stop().Unblock();
+        openedProofs.Stop().Unblock();
+        env.Wait(2, false);
+        env.CheckSchemaAvailable();
+        env.AdvancePlanStep();
+        env.Write();
+    }
+
+    Y_UNIT_TEST(PrepareFailureCancelsDelayedProposalBeforeRestoringSchemaAdmission) {
+        TFreezeEnv env;
+        env.CreateTable("Table", 2);
+        const auto shards = env.Shards();
+        const auto delayedActor = ResolveTablet(env.Runtime, shards.back());
+        TBlockEvents<TEvDataShard::TEvProposeTransaction> delayed(env.Runtime, [&](const auto& event) {
+            return event->Get()->Record.GetTxKind() == NKikimrTxDataShard::TX_KIND_SCHEME
+                && event->GetRecipientRewrite() == delayedActor;
+        });
+        bool injected = false;
+        auto reject = env.Runtime.AddObserver<TEvDataShard::TEvProposeTransactionResult>([&](auto& event) {
+            auto& record = event->Get()->Record;
+            if (!injected && record.GetOrigin() == shards.front()
+                && record.GetStatus() == NKikimrTxDataShard::TEvProposeTransactionResult::PREPARED)
+            {
+                injected = true;
+                record.SetStatus(NKikimrTxDataShard::TEvProposeTransactionResult::ERROR);
+            }
+        });
+        env.Request(1, true);
+        env.Runtime.WaitFor("prepare rejection and delayed proposal", [&] { return injected && !delayed.empty(); });
+        env.Wait(1, true, Ydb::StatusIds::PRECONDITION_FAILED);
+        // The absent proposal was fenced by a durable cancellation watermark,
+        // not mistaken for proof that an in-flight network message cannot arrive.
+        delayed.Stop().Unblock();
+        RebootTablet(env.Runtime, shards.back(), env.Runtime.AllocateEdgeActor());
+        env.CheckSchemaAvailable();
+        env.Write();
+        env.Wait(2, true);
+        env.Wait(3, false);
+    }
+
+    Y_UNIT_TEST(TerminalResultsAreBoundedPerDatabaseAndRestored) {
+        TFreezeEnv env;
+        ui64 first = 0;
+        ui64 last = 0;
+        for (ui64 version = 1; version <= 24; ++version) {
+            // TxIds from different allocation batches need not increase.
+            env.TxId = 100000 - version * 100;
+            env.Wait(version, version % 2);
+            if (version == 1) {
+                first = env.ModeTxIds.at(version);
+            }
+            last = env.ModeTxIds.at(version);
+        }
+        RebootTablet(env.Runtime, env.Owner, env.Runtime.AllocateEdgeActor());
+        const auto sender = env.Runtime.AllocateEdgeActor();
+        for (const auto txId : {first, last}) {
+            auto request = MakeHolder<TEvSchemeShard::TEvNotifyTxCompletion>(txId);
+            request->Record.SetRequireResult(true);
+            ForwardToTablet(env.Runtime, env.Owner, sender, request.Release());
+            const auto result = env.Runtime.GrabEdgeEventRethrow<TEvSchemeShard::TEvNotifyTxCompletionResult>(sender);
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(),
+                ui32(txId == first ? Ydb::StatusIds::NOT_FOUND : Ydb::StatusIds::SUCCESS));
+        }
+    }
+
+    Y_UNIT_TEST(FailedResultSurvivesDelayedPublicationAndLateSubscription) {
+        TFreezeEnv env;
+        env.CreateTable();
+        auto failure = env.Runtime.AddObserver<TEvDataShard::TEvDatabaseReadOnlyResult>([](auto& event) {
+            if (event->Get()->Record.GetStage() == TStage::DRAIN_CDC) {
+                event->Get()->Record.SetStatus(Ydb::StatusIds::PRECONDITION_FAILED);
+                event->Get()->Record.SetIssue("injected CDC failure");
+                event->Get()->Record.SetReady(true);
+            }
+        });
+        TBlockEvents<NSchemeBoard::NSchemeshardEvents::TEvUpdateAck> publication(env.Runtime);
+        env.Request(1, true);
+        env.Runtime.WaitFor("mode result publication", [&] { return !publication.empty(); });
+        const auto txId = env.ModeTxIds.at(1);
+        const auto sender = env.Runtime.AllocateEdgeActor();
+        auto subscribe = [&] {
+            auto request = MakeHolder<TEvSchemeShard::TEvNotifyTxCompletion>(txId);
+            request->Record.SetRequireResult(true);
+            ForwardToTablet(env.Runtime, env.Owner, sender, request.Release());
+        };
+        subscribe();
+        TBlockEvents<TEvSchemeShard::TEvNotifyTxCompletionResult> results(env.Runtime);
+        env.Runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        UNIT_ASSERT(results.empty());
+        UNIT_ASSERT_VALUES_EQUAL(env.Request(2, false).GetStatus(), ui32(Ydb::StatusIds::UNAVAILABLE));
+        publication.Stop().Unblock();
+        env.Runtime.WaitFor("result after publication", [&] { return !results.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(results.front()->Get()->Record.GetStatus(), ui32(Ydb::StatusIds::PRECONDITION_FAILED));
+        UNIT_ASSERT_STRING_CONTAINS(results.front()->Get()->Record.GetIssue(), "injected CDC failure");
+        results.Stop().Unblock();
+        env.Runtime.GrabEdgeEventRethrow<TEvSchemeShard::TEvNotifyTxCompletionResult>(sender);
+        RebootTablet(env.Runtime, env.Owner, env.Runtime.AllocateEdgeActor());
+        subscribe();
+        const auto late = env.Runtime.GrabEdgeEventRethrow<TEvSchemeShard::TEvNotifyTxCompletionResult>(sender);
+        UNIT_ASSERT_VALUES_EQUAL(late->Get()->Record.GetStatus(), ui32(Ydb::StatusIds::PRECONDITION_FAILED));
+        env.Wait(2, false);
+    }
+
+    Y_UNIT_TEST_TWIN(ExistingWorkloadManagerTablesRemainWritable, subdomain) {
+        TWorkloadManagerReadOnlyEnv env;
+        if (subdomain) {
+            TestCreateSubDomain(env.Runtime, ++env.TxId, env.Root, R"(
+                Name: "Database" PlanResolution: 50 Coordinators: 1 Mediators: 1 TimeCastBucketsPerMediator: 2
+            )");
+            env.Env.TestWaitNotification(env.Runtime, env.TxId);
+            env.Root += "/Database";
+            env.PathId = DescribePath(env.Runtime, env.Root).GetPathId();
+        }
+        env.CreateTable();
+        env.MkDir(env.Root, ".metadata");
+        env.MkDir(env.Root + "/.metadata", "workload_manager");
+        const auto directory = env.Root + "/.metadata/workload_manager";
+        TVector<TString> paths;
+        for (const bool delayed : {true, false}) {
+            const auto table = WorkloadManagerTable(delayed);
+            env.Create(directory, table);
+            const auto path = directory + '/' + table.GetName();
+            const auto description = DescribePath(env.Runtime, env.Owner, path);
+            // Reproduce existing tables created without isSystemUser=true.
+            UNIT_ASSERT_VALUES_UNEQUAL(description.GetPathDescription().GetSelf().GetOwner(),
+                NACLib::TSystemUsers::Metadata().GetUserSID());
+            env.WriteWorkloadRow(path);
+            paths.push_back(path);
+        }
+        env.Wait(1, true);
+        env.Write("Table", false);
+        for (const auto& path : paths) {
+            env.WriteWorkloadRow(path);
+            RebootTablet(env.Runtime, env.Shards(path).front(), env.Runtime.AllocateEdgeActor());
+            env.WriteWorkloadRow(path);
+        }
+        RebootTablet(env.Runtime, env.Owner, env.Runtime.AllocateEdgeActor());
+        env.Wait(2, false);
+        env.Wait(3, true); // Rebuild the participant set after recovery.
+        for (const auto& path : paths) {
+            env.WriteWorkloadRow(path);
+        }
+        env.Write("Table", false);
+        env.Wait(4, false);
+        if (!subdomain) {
+            env.AdvancePlanStep();
+        }
+        env.Write();
+    }
+
+    Y_UNIT_TEST_TWIN(WorkloadManagerExemptionRequiresExpectedSchema, delayed) {
+        TWorkloadManagerReadOnlyEnv env;
+        env.MkDir(env.Root, ".metadata");
+        env.MkDir(env.Root + "/.metadata", "workload_manager");
+        const auto directory = env.Root + "/.metadata/workload_manager";
+        ui64 version = 0;
+        for (const auto* mismatch : {"type", "key_order", "key_columns", "column_name", "extra_column", "missing_column", "not_null"}) {
+            auto table = WorkloadManagerTable(delayed);
+            if (TStringBuf(mismatch) == "type") {
+                for (auto& column : *table.MutableColumns()) {
+                    if (column.GetName() == "node_id") {
+                        column.SetType("Uint64");
+                    }
+                }
+            } else if (TStringBuf(mismatch) == "key_order") {
+                table.MutableKeyColumnNames()->SwapElements(0, 1);
+            } else if (TStringBuf(mismatch) == "key_columns") {
+                table.MutableKeyColumnNames()->RemoveLast();
+            } else if (TStringBuf(mismatch) == "column_name") {
+                table.MutableColumns(table.ColumnsSize() - 1)->SetName("user_payload");
+            } else if (TStringBuf(mismatch) == "extra_column") {
+                auto* column = table.AddColumns();
+                column->SetName("user_payload");
+                column->SetType("Utf8");
+            } else if (TStringBuf(mismatch) == "missing_column") {
+                table.MutableColumns()->RemoveLast();
+            } else {
+                table.MutableColumns(0)->SetNotNull(true);
+            }
+            // Even the Metadata SID cannot bypass the WM schema check.
+            env.Create(directory, table, true);
+            const auto path = directory + '/' + table.GetName();
+            env.WriteWorkloadRow(path);
+            env.Wait(++version, true);
+            env.WriteWorkloadRow(path, false);
+            env.Wait(++version, false);
+            env.AdvancePlanStep(path);
+            env.WriteWorkloadRow(path);
+            TestDropTable(env.Runtime, env.Owner, ++env.TxId, directory, table.GetName());
+            env.Env.TestWaitNotification(env.Runtime, env.TxId, env.Owner);
+        }
+    }
+
+    Y_UNIT_TEST(WorkloadManagerExemptionRequiresExactDatabaseRelativePath) {
+        TWorkloadManagerReadOnlyEnv env;
+        env.MkDir(env.Root, ".metadata");
+        env.MkDir(env.Root + "/.metadata", "workload_manager");
+        env.MkDir(env.Root + "/.metadata/workload_manager", "nested");
+        env.MkDir(env.Root, "workload_manager");
+        TVector<TString> paths;
+        for (const auto* relative : {
+                ".metadata/workload_manager/delayed_requests_copy",
+                ".metadata/workload_manager/running_requests_copy",
+                ".metadata/workload_manager/nested/delayed_requests",
+                ".metadata/workload_manager/nested/running_requests",
+                "workload_manager/delayed_requests",
+                "workload_manager/running_requests"})
+        {
+            const auto path = env.Path(relative);
+            const auto slash = path.rfind('/');
+            auto table = WorkloadManagerTable(TStringBuf(relative).Contains("delayed_requests"));
+            table.SetName(path.substr(slash + 1));
+            env.Create(path.substr(0, slash), table, true);
+            env.WriteWorkloadRow(path);
+            paths.push_back(path);
+        }
+        env.Wait(1, true);
+        for (const auto& path : paths) {
+            env.WriteWorkloadRow(path, false);
+        }
+        env.Wait(2, false);
+        for (const auto& path : paths) {
+            env.AdvancePlanStep(path);
+            env.WriteWorkloadRow(path);
+        }
+    }
+
+    Y_UNIT_TEST(OnlyRegisteredMetadataTablesRemainWritableAndMayBeInitializedLazily) {
+        TFreezeEnv env;
+        env.CreateTable();
+        env.Wait(1, true);
+        auto propose = [&](NKikimrSchemeOp::TModifyScheme transaction, bool metadata,
+                NKikimrScheme::EStatus expected = NKikimrScheme::StatusAccepted) {
+            const auto sender = env.Runtime.AllocateEdgeActor();
+            auto event = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(++env.TxId, env.Owner);
+            *event->Record.AddTransaction() = std::move(transaction);
+            if (metadata) {
+                event->Record.SetUserToken(NACLib::TSystemUsers::Metadata().SerializeAsString());
+                event->Record.SetOwner(NACLib::TSystemUsers::Metadata().GetUserSID());
+            }
+            ForwardToTablet(env.Runtime, env.Owner, sender, event.Release());
+            const auto result = env.Runtime.GrabEdgeEventRethrow<TEvSchemeShard::TEvModifySchemeTransactionResult>(sender);
+            UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Record.GetStatus(), expected, result->Get()->Record.ShortDebugString());
+            if (expected == NKikimrScheme::StatusAccepted) {
+                env.Env.TestWaitNotification(env.Runtime, env.TxId, env.Owner);
+            }
+        };
+        NKikimrSchemeOp::TModifyScheme directory;
+        directory.SetOperationType(NKikimrSchemeOp::ESchemeOpMkDir);
+        directory.SetWorkingDir(env.Root);
+        directory.MutableMkDir()->SetName(".metadata");
+        propose(directory, true);
+        NKikimrSchemeOp::TModifyScheme table;
+        table.SetOperationType(NKikimrSchemeOp::ESchemeOpCreateTable);
+        table.SetWorkingDir(env.Root + "/.metadata");
+        table.MutableCreateTable()->SetName("kafka_consumer_groups");
+        auto* key = table.MutableCreateTable()->AddColumns();
+        key->SetName("key"); key->SetType("Uint32");
+        auto* value = table.MutableCreateTable()->AddColumns();
+        value->SetName("value"); value->SetType("Utf8");
+        table.MutableCreateTable()->AddKeyColumnNames("key");
+        // A registered spelling is insufficient without the trusted identity.
+        propose(table, false, NKikimrScheme::StatusPreconditionFailed);
+        propose(table, true);
+        env.Write(".metadata/kafka_consumer_groups");
+        table.MutableCreateTable()->SetName("user_payload");
+        propose(table, true, NKikimrScheme::StatusPreconditionFailed);
+        env.Write("Table", false);
+        env.Wait(2, false);
+        env.Wait(3, true); // The registered service tablet is excluded on repeat.
+        env.Write(".metadata/kafka_consumer_groups", true, 2);
+        env.Wait(4, false);
+    }
+
+    Y_UNIT_TEST_TWIN(ModeApplicationProofSurvivesCdcFinalizationAndDataShardRestart, restartSchemeShard) {
+        TFreezeEnv env;
+        env.Runtime.GetAppData().FeatureFlags.SetEnableDataShardInMemoryStateMigration(false);
+        env.CreateTable();
+        env.Write();
+        TBlockEvents<TEvDataShard::TEvCdcStreamScanResponse> scans(env.Runtime, [](const auto& event) {
+            return event->Get()->Record.GetStatus() == NKikimrTxDataShard::TEvCdcStreamScanResponse::DONE;
+        });
+        env.CreateStream(true);
+        env.Runtime.WaitFor("initial scan finished before finalization", [&] { return !scans.empty(); });
+        const auto shard = env.Shards().front();
+        const auto modeTxId = env.TxId + 1;
+        ui64 modeStep = 0;
+        auto plans = env.Runtime.AddObserver<TEvTxProcessing::TEvPlanStep>([&](auto& event) {
+            for (const auto& transaction : event->Get()->Record.GetTransactions()) {
+                if (transaction.GetTxId() == modeTxId && event->Get()->Record.GetTabletID() == shard) {
+                    modeStep = event->Get()->Record.GetStep();
+                }
+            }
+        });
+        TBlockEvents<TEvDataShard::TEvSchemaChanged> lostNotifications(env.Runtime, [&](const auto& event) {
+            return event->Get()->Record.GetTxId() == modeTxId;
+        });
+        TBlockEvents<TEvDataShard::TEvProposeTransactionAttachResult> replies(env.Runtime, [&](const auto& event) {
+            return event->Get()->Record.GetTxId() == modeTxId;
+        });
+        env.CheckPending();
+        UNIT_ASSERT_VALUES_EQUAL(env.ModeTxIds.at(1), modeTxId);
+        env.Runtime.WaitFor("READ_ONLY applied with its notification withheld", [&] { return !lostNotifications.empty(); });
+        UNIT_ASSERT(modeStep);
+        env.Write("Table", false, 2);
+
+        ui64 cdcTxId = 0;
+        auto finalization = env.Runtime.AddObserver<TEvDataShard::TEvProposeTransaction>([&](auto& event) {
+            if (event->Get()->Record.GetTxKind() != NKikimrTxDataShard::TX_KIND_SCHEME) {
+                return;
+            }
+            NKikimrTxDataShard::TFlatSchemeTransaction body;
+            UNIT_ASSERT(body.ParseFromString(event->Get()->Record.GetTxBody()));
+            if (body.HasAlterCdcStreamNotice()
+                && body.GetAlterCdcStreamNotice().GetStreamDescription().GetState() == NKikimrSchemeOp::ECdcStreamStateReady)
+            {
+                cdcTxId = event->Get()->Record.GetTxId();
+            }
+        });
+        scans.Stop().Unblock();
+        env.Runtime.WaitFor("CDC finalization replacing the completed mode schema record", [&] { return cdcTxId != 0; });
+        env.Env.TestWaitNotification(env.Runtime, cdcTxId, env.Owner);
+        env.CheckPending();
+        const auto thawWhilePending = env.Request(2, false);
+        UNIT_ASSERT_VALUES_EQUAL(thawWhilePending.GetStatus(), ui32(Ydb::StatusIds::UNAVAILABLE));
+        // Discard the original notification. CDC prepare has auto-acked its
+        // schema record, so recovery must use the separately persisted mode.
+        lostNotifications.clear();
+        replies.clear();
+        RebootTablet(env.Runtime, shard, env.Runtime.AllocateEdgeActor());
+        if (restartSchemeShard) {
+            RebootTablet(env.Runtime, env.Owner, env.Runtime.AllocateEdgeActor());
+        }
+        // Drop held replies from either generation and admit only future ones.
+        replies.clear();
+        replies.Stop();
+        bool recovered = false;
+        auto proof = env.Runtime.AddObserver<TEvDataShard::TEvProposeTransactionAttachResult>([&](auto& event) {
+            const auto& result = event->Get()->Record;
+            if (result.GetTabletId() == shard && result.GetTxId() == modeTxId) {
+                UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), NKikimrProto::NODATA);
+                UNIT_ASSERT_VALUES_EQUAL(result.GetDatabaseReadOnlyAppliedVersion(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(result.GetDatabaseReadOnlyAppliedStep(), modeStep);
+                recovered = true;
+            }
+        });
+        env.Wait(1, true);
+        UNIT_ASSERT(recovered);
+        env.Wait(2, false);
+        env.AdvancePlanStep();
+        env.Write("Table", true, 3);
+    }
+
+    Y_UNIT_TEST_TWIN(InvalidAppliedModeAttachProofDoesNotCompleteTransition, wrongVersion) {
+        TFreezeEnv env;
+        env.CreateTable();
+        const auto modeTxId = env.TxId + 1;
+        TBlockEvents<TEvDataShard::TEvSchemaChanged> notices(env.Runtime, [&](const auto& event) {
+            return event->Get()->Record.GetTxId() == modeTxId;
+        });
+        TBlockEvents<TEvDataShard::TEvProposeTransactionAttachResult> proofs(env.Runtime, [&](const auto& event) {
+            return event->Get()->Record.GetTxId() == modeTxId
+                && event->Get()->Record.HasDatabaseReadOnlyAppliedVersion();
+        });
+        env.CheckPending();
+        env.Runtime.WaitFor("durable applied-mode proof", [&] { return !proofs.empty(); });
+        auto& missing = proofs.front()->Get()->Record;
+        missing.SetStatus(NKikimrProto::NODATA);
+        missing.ClearDatabaseReadOnlyAppliedVersion();
+        missing.ClearDatabaseReadOnlyAppliedStep();
+        proofs.Unblock(1);
+        env.Runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        env.CheckPending(); // Bare NODATA is not proof of mode application.
+        env.Runtime.WaitFor("retried applied-mode proof", [&] { return !proofs.empty(); });
+        auto& invalid = proofs.front()->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(invalid.GetDatabaseReadOnlyAppliedVersion(), 1);
+        UNIT_ASSERT(invalid.GetDatabaseReadOnlyAppliedStep());
+        if (wrongVersion) {
+            invalid.SetDatabaseReadOnlyAppliedVersion(2);
+        } else {
+            invalid.SetDatabaseReadOnlyAppliedStep(invalid.GetDatabaseReadOnlyAppliedStep() + 1);
+        }
+        proofs.Unblock(1);
+        env.Runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        env.CheckPending();
+        // All ordinary notifications stay lost: only a valid proof may finish.
+        proofs.Stop().Unblock();
+        env.Wait(1, true);
+        env.Wait(2, false);
+    }
+
+    Y_UNIT_TEST_QUAD(CdcFinalizationWaitsForGlobalReadOnlyPlan, restartSchemeShard, reverseOrder) {
+        TFreezeEnv env;
+        env.CreateTable("Table", 2);
+        env.Write("Table", true, 1, 0);
+        env.Write("Table", true, 2147483648u, 1);
+        TBlockEvents<TEvDataShard::TEvCdcStreamScanResponse> scans(env.Runtime, [](const auto& event) {
+            return event->Get()->Record.GetStatus() == NKikimrTxDataShard::TEvCdcStreamScanResponse::DONE;
+        });
+        env.CreateStream(true);
+        env.Runtime.WaitFor("both initial scans finished before finalization", [&] {
+            THashSet<ui64> completed;
+            for (const auto& event : scans) {
+                completed.insert(event->Get()->Record.GetTabletId());
+            }
+            return completed.size() == 2;
+        });
+        const auto shards = env.Shards();
+        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 2);
+        const auto lateShard = shards[reverseOrder ? 0 : 1];
+        const auto earlyShard = shards[reverseOrder ? 1 : 0];
+        const auto lateActor = ResolveTablet(env.Runtime, lateShard);
+        const auto modeTxId = env.TxId + 1;
+        ui64 cdcTxId = 0;
+        THashSet<ui64> modePrepared;
+        THashSet<ui64> cdcPrepared;
+        auto prepared = env.Runtime.AddObserver<TEvDataShard::TEvProposeTransactionResult>([&](auto& event) {
+            const auto& result = event->Get()->Record;
+            if (result.GetStatus() == NKikimrTxDataShard::TEvProposeTransactionResult::PREPARED) {
+                if (result.GetTxId() == modeTxId) {
+                    modePrepared.insert(result.GetOrigin());
+                } else if (cdcTxId && result.GetTxId() == cdcTxId) {
+                    cdcPrepared.insert(result.GetOrigin());
+                }
+            }
+        });
+        TBlockEvents<TEvDataShard::TEvProposeTransaction> modeProposals(env.Runtime, [&](const auto& event) {
+            return event->Get()->Record.GetTxId() == modeTxId && event->GetRecipientRewrite() == lateActor;
+        });
+        TBlockEvents<TEvDataShard::TEvProposeTransaction> cdcProposals(env.Runtime, [&](const auto& event) {
+            if (event->Get()->Record.GetTxKind() != NKikimrTxDataShard::TX_KIND_SCHEME) {
+                return false;
+            }
+            NKikimrTxDataShard::TFlatSchemeTransaction body;
+            UNIT_ASSERT(body.ParseFromString(event->Get()->Record.GetTxBody()));
+            return body.HasAlterCdcStreamNotice()
+                && body.GetAlterCdcStreamNotice().GetStreamDescription().GetState() == NKikimrSchemeOp::ECdcStreamStateReady;
+        });
+        TBlockEvents<TEvTxProcessing::TEvPlanStep> latePlan(env.Runtime, [&](const auto& event) {
+            if (event->Get()->Record.GetTabletID() != lateShard) {
+                return false;
+            }
+            for (const auto& transaction : event->Get()->Record.GetTransactions()) {
+                if (transaction.GetTxId() == modeTxId) {
+                    return true;
+                }
+            }
+            return false;
+        });
+        env.CheckPending();
+        env.Runtime.WaitFor("mode prepared on only the first participant", [&] {
+            return modePrepared.contains(earlyShard) && !modeProposals.empty();
+        });
+        scans.Stop().Unblock();
+        auto schemeShardActor = ResolveTablet(env.Runtime, env.Owner);
+        const auto finalizationWaiting = [&] {
+            auto* ss = dynamic_cast<TSchemeShard*>(env.Runtime.FindActor(schemeShardActor));
+            UNIT_ASSERT(ss);
+            for (const auto& [id, tx] : ss->TxInFlight) {
+                if (tx.TxType == TTxState::TxAlterCdcStreamAtTableDropSnapshot && tx.State == TTxState::ConfigureParts) {
+                    cdcTxId = ui64(id.GetTxId());
+                    return true;
+                }
+            }
+            return false;
+        };
+        env.Runtime.WaitFor("CDC finalization accepted and waiting to configure shards", finalizationWaiting);
+        const auto checkBarrier = [&] {
+            env.Runtime.SimulateSleep(TDuration::Seconds(2));
+            UNIT_ASSERT(finalizationWaiting());
+            UNIT_ASSERT_C(cdcProposals.empty(), "CDC prepare escaped before every shard prepared READ_ONLY");
+            UNIT_ASSERT(cdcPrepared.empty());
+            UNIT_ASSERT(!modePrepared.contains(lateShard));
+            UNIT_ASSERT(latePlan.empty());
+        };
+        checkBarrier();
+        if (restartSchemeShard) {
+            RebootTablet(env.Runtime, env.Owner, env.Runtime.AllocateEdgeActor());
+            schemeShardActor = ResolveTablet(env.Runtime, env.Owner);
+            checkBarrier();
+        }
+        modeProposals.Stop().Unblock();
+        env.Runtime.WaitFor("common mode plan and CDC prepare for both participants", [&] {
+            THashSet<TActorId> recipients;
+            for (const auto& event : cdcProposals) {
+                recipients.insert(event->GetRecipientRewrite());
+            }
+            return !latePlan.empty() && recipients.size() == shards.size();
+        });
+        UNIT_ASSERT(modePrepared.contains(lateShard));
+        // Deliver CDC to the second shard first, while its mode is prepared
+        // but not applied. The common plan already prevents a cyclic prepare.
+        const auto second = std::find_if(cdcProposals.begin(), cdcProposals.end(), [&](const auto& event) {
+            return event->GetRecipientRewrite() == lateActor;
+        });
+        UNIT_ASSERT(second != cdcProposals.end());
+        std::iter_swap(cdcProposals.begin(), second);
+        cdcProposals.Unblock(1);
+        env.Runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        UNIT_ASSERT(cdcPrepared.empty());
+        cdcProposals.Stop().Unblock();
+        env.Runtime.WaitFor("CDC prepared on the already applied participant", [&] { return cdcPrepared.contains(earlyShard); });
+        UNIT_ASSERT(!cdcPrepared.contains(lateShard));
+        env.CheckPending();
+        latePlan.Stop().Unblock();
+        env.Wait(1, true);
+        UNIT_ASSERT(cdcPrepared.contains(lateShard));
+        env.Wait(2, false);
+        env.AdvancePlanStep();
+        env.Write("Table", true, 3);
+    }
+
+    Y_UNIT_TEST_TWIN(PrepareQueueHandlesDuplicatesTemporaryRejectionAndRecovery, restart) {
+        TFreezeEnv env;
+        env.CreateTable("Table", 40);
+        bool rejected = false;
+        auto rejection = env.Runtime.AddObserver<TEvDataShard::TEvProposeTransactionResult>([&](auto& event) {
+            auto& record = event->Get()->Record;
+            if (!rejected && record.GetStatus() == NKikimrTxDataShard::TEvProposeTransactionResult::PREPARED) {
+                rejected = true;
+                record.SetStatus(NKikimrTxDataShard::TEvProposeTransactionResult::TRY_LATER);
+            }
+        });
+        constexpr ui64 duplicateCookie = 777;
+        TBlockEvents<TEvDataShard::TEvProposeTransactionResult> prepared(env.Runtime, [](const auto& event) {
+            return event->Cookie != duplicateCookie
+                && event->Get()->Record.GetStatus() == NKikimrTxDataShard::TEvProposeTransactionResult::PREPARED;
+        });
+        env.CheckPending();
+        env.Runtime.WaitFor("prepare window refilled after temporary rejection", [&] { return prepared.size() == 32; });
+        UNIT_ASSERT(rejected);
+        THashSet<ui64> acknowledged;
+        for (size_t i = 0; i < 8; ++i) {
+            // Return the newest ACK first, then replay it without consuming
+            // another window slot. The real ACK is unblocked exactly once.
+            std::swap(prepared.front(), prepared.back());
+            const auto& original = prepared.front();
+            auto duplicate = MakeHolder<TEvDataShard::TEvProposeTransactionResult>();
+            duplicate->Record.CopyFrom(original->Get()->Record);
+            const auto recipient = original->GetRecipientRewrite();
+            const auto sender = original->Sender;
+            UNIT_ASSERT(acknowledged.insert(duplicate->Record.GetOrigin()).second);
+            prepared.Unblock(1);
+            env.Runtime.Send(new IEventHandle(recipient, sender, duplicate.Release(), 0, duplicateCookie));
+            env.Runtime.WaitFor("one replacement for a duplicated ACK", [&] { return prepared.size() == 32; });
+            env.Runtime.SimulateSleep(TDuration::MilliSeconds(10));
+            UNIT_ASSERT_VALUES_EQUAL(prepared.size(), 32);
+        }
+        if (restart) {
+            prepared.clear(); // Old replies address the previous SchemeShard actor.
+            RebootTablet(env.Runtime, env.Owner, env.Runtime.AllocateEdgeActor());
+            env.Runtime.WaitFor("pending prepare window restored", [&] { return prepared.size() == 32; });
+            for (const auto& event : prepared) {
+                UNIT_ASSERT_C(!acknowledged.contains(event->Get()->Record.GetOrigin()),
+                    "A durably prepared participant was proposed again after restart");
+            }
+        }
+        prepared.Stop().Unblock();
+        env.Wait(1, true);
+        env.Wait(2, false);
+    }
+
+    Y_UNIT_TEST(StatusWindowRotatesAndSkipsCompletedParticipants) {
+        TFreezeEnv env;
+        env.CreateTable("Table", 40);
+        const auto shards = env.Shards();
+        THashSet<ui64> polled;
+        auto requests = env.Runtime.AddObserver<TEvDataShard::TEvProposeTransactionAttach>([&](auto& event) {
+            if (event->Get()->Record.GetDatabaseReadOnlyVersion() == 1) {
+                polled.insert(event->Get()->Record.GetTabletId());
+            }
+        });
+        TBlockEvents<TEvDataShard::TEvSchemaChanged> applied(env.Runtime);
+        TBlockEvents<TEvDataShard::TEvProposeTransactionAttachResult> proofs(env.Runtime);
+        env.CheckPending();
+        env.Runtime.WaitFor("mode applied on every participant", [&] { return applied.size() == shards.size(); });
+        env.Runtime.WaitFor("status window reaches participants beyond the unanswered first window", [&] {
+            return polled.size() == shards.size();
+        });
+        auto last = std::move(applied.back());
+        applied.pop_back();
+        const auto lastTablet = last->Get()->Record.GetOrigin();
+        applied.Stop().Unblock();
+        const auto schemeShardActor = ResolveTablet(env.Runtime, env.Owner);
+        auto* schemeShard = dynamic_cast<TSchemeShard*>(env.Runtime.FindActor(schemeShardActor));
+        UNIT_ASSERT(schemeShard);
+        env.Runtime.WaitFor("all but one participant acknowledged", [&] {
+            const auto* tx = schemeShard->FindTx(TOperationId(TTxId(env.ModeTxIds.at(1)), 0));
+            return tx && tx->ShardsInProgress.size() == 1;
+        });
+        polled.clear();
+        env.Runtime.SimulateSleep(TDuration::Seconds(2));
+        UNIT_ASSERT_VALUES_EQUAL(polled.size(), 1);
+        UNIT_ASSERT(polled.contains(lastTablet));
+        const auto pending = env.Request(1, true);
+        UNIT_ASSERT(!pending.GetReady());
+        UNIT_ASSERT_STRING_CONTAINS(pending.GetIssue(), ToString(lastTablet));
+        const auto diagnostic = pending.GetIssue();
+        const auto first = diagnostic.find("; tablet ");
+        UNIT_ASSERT(first != TString::npos);
+        UNIT_ASSERT_VALUES_EQUAL(diagnostic.find("; tablet ", first + 1), TString::npos);
+        proofs.Stop().Unblock();
+        env.Runtime.Send(last.Release());
+        env.Wait(1, true);
+        env.Wait(2, false);
+    }
+
+    Y_UNIT_TEST(CancellationWindowRotatesPastUnansweredParticipants) {
+        TFreezeEnv env;
+        env.CreateTable("Table", 40);
+        bool rejected = false;
+        auto rejection = env.Runtime.AddObserver<TEvDataShard::TEvProposeTransactionResult>([&](auto& event) {
+            auto& record = event->Get()->Record;
+            if (!rejected && record.GetStatus() == NKikimrTxDataShard::TEvProposeTransactionResult::PREPARED) {
+                rejected = true;
+                record.SetStatus(NKikimrTxDataShard::TEvProposeTransactionResult::ERROR);
+            }
+        });
+        THashSet<ui64> firstWindow;
+        THashSet<ui64> polled;
+        auto requests = env.Runtime.AddObserver<TEvDataShard::TEvProposeTransactionAttach>([&](auto& event) {
+            if (event->Get()->Record.GetDatabaseReadOnlyVersion() == 1) {
+                const auto tablet = event->Get()->Record.GetTabletId();
+                if (polled.size() < 32) {
+                    firstWindow.insert(tablet);
+                }
+                polled.insert(tablet);
+            }
+        });
+        TBlockEvents<TEvDataShard::TEvProposeTransactionAttachResult> proofs(env.Runtime, [&](const auto& event) {
+            return firstWindow.contains(event->Get()->Record.GetTabletId());
+        });
+        env.CheckPending();
+        env.Runtime.WaitFor("cancellation reaches participants beyond the blocked window", [&] {
+            return polled.size() == 40;
+        });
+        UNIT_ASSERT(rejected);
+        UNIT_ASSERT_VALUES_EQUAL(firstWindow.size(), 32);
+        UNIT_ASSERT(!env.Request(1, true).GetReady());
+        proofs.Stop().Unblock();
+        env.Wait(1, true, Ydb::StatusIds::PRECONDITION_FAILED);
+        env.CheckSchemaAvailable();
+        rejection.Remove();
+        env.Wait(2, true);
+        env.Wait(3, false);
+    }
+
 }

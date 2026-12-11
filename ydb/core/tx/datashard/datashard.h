@@ -410,8 +410,8 @@ namespace TEvDataShard {
         EvS3DirectWriteFinishResult,
         EvS3DirectWriteAbort,
 
-        EvDatabaseFreeze,
-        EvDatabaseFreezeResult,
+        EvDatabaseReadOnly,
+        EvDatabaseReadOnlyResult,
 
         EvDeltaKMeansRequest,
         EvDeltaKMeansResponse,
@@ -420,11 +420,11 @@ namespace TEvDataShard {
     };
 
     static_assert(EvEnd < EventSpaceEnd(TKikimrEvents::ES_TX_DATASHARD), "expect EvEnd < EventSpaceEnd(TKikimrEvents::ES_TX_DATASHARD)");
-    struct TEvDatabaseFreeze : public TEventPB<TEvDatabaseFreeze,
-        NKikimrTxDataShard::TEvDatabaseFreeze, EvDatabaseFreeze> {};
+    struct TEvDatabaseReadOnly : public TEventPB<TEvDatabaseReadOnly,
+        NKikimrTxDataShard::TEvDatabaseReadOnly, EvDatabaseReadOnly> {};
 
-    struct TEvDatabaseFreezeResult : public TEventPB<TEvDatabaseFreezeResult,
-        NKikimrTxDataShard::TEvDatabaseFreezeResult, EvDatabaseFreezeResult> {};
+    struct TEvDatabaseReadOnlyResult : public TEventPB<TEvDatabaseReadOnlyResult,
+        NKikimrTxDataShard::TEvDatabaseReadOnlyResult, EvDatabaseReadOnlyResult> {};
 
     struct TEvGetShardState : public TEventPB<TEvGetShardState, NKikimrTxDataShard::TEvGetShardState,
         TEvDataShard::EvGetShardState> {

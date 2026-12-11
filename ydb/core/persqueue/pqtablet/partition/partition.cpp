@@ -183,7 +183,7 @@ bool SeqnoViolation(TMaybe<i16> lastEpoch, ui64 lastSeqNo, TMaybe<i16> messageEp
 TDuration TPartition::GetOffsetsSnapshotSendInterval(const TActorContext& ctx) const {
     const auto& featureFlags = AppData(ctx)->FeatureFlags;
     bool isTopicMutateDisabled = featureFlags.GetEnableSourceTopicMutateRestricted() ||
-        !featureFlags.GetEnableClientModifications() ||
+        !featureFlags.GetEnableClientModifications() || DatabaseReadOnly ||
         Config.GetWriteMode() == NKikimrPQ::TPQTabletConfig::WRITE_PROHIBITED ||
         Config.GetWriteMode() == NKikimrPQ::TPQTabletConfig::WRITE_UNAVAILABLE;
 
@@ -2970,6 +2970,9 @@ void TPartition::AddImmediateTx(TSimpleSharedPtr<TEvPersQueue::TEvProposeTransac
 {
     const bool skipSrcIdInfo = tx->GetSkipSrcIdInfo();
     UserActionAndTransactionEvents.emplace_back(MakeSimpleShared<TTransaction>(std::move(tx)));
+    auto& transaction = *std::get<TSimpleSharedPtr<TTransaction>>(UserActionAndTransactionEvents.back().Event);
+    transaction.ImmediateSequence = ++ImmediateTxSequence;
+    PendingImmediateTransactions.insert(transaction.ImmediateSequence);
     ++ImmediateTxCount;
     RequestWriteInfoIfRequired(skipSrcIdInfo);
 }
@@ -3558,6 +3561,13 @@ void TPartition::AnswerCurrentReplies(const TActorContext& ctx)
         ctx.Send(actor, reply.release());
     }
     Replies.clear();
+    // Replies follow persistence (or a batch without changes). The resource
+    // counter ImmediateTxCount is released earlier, during execution.
+    for (const auto sequence : ImmediateRepliesPendingPersistence) {
+        PendingImmediateTransactions.erase(sequence);
+    }
+    ImmediateRepliesPendingPersistence.clear();
+    MaybeReportDatabaseReadOnlyDrained(ctx);
 }
 
 TPartition::EProcessResult TPartition::PreProcessUserActionOrTransaction(TSimpleSharedPtr<TTransaction>& t,
@@ -4464,21 +4474,21 @@ TPartition::EProcessResult TPartition::PreProcessImmediateTx(TTransaction& t,
             return EProcessResult::Blocked;
         }
         if (!PendingUsersInfo.contains(user) && AffectedUsers.contains(user)) {
-            ScheduleReplyPropose(tx,
+            ScheduleReplyPropose(t,
                                  NKikimrPQ::TEvProposeTransactionResult::ABORTED,
                                  NKikimrPQ::TError::BAD_REQUEST,
                                  "the consumer has been deleted");
             return EProcessResult::ContinueDrop;
         }
         if (GetReadCommitOffsetsBegin(operation) > GetReadCommitOffsetsEnd(operation)) {
-            ScheduleReplyPropose(tx,
+            ScheduleReplyPropose(t,
                                  NKikimrPQ::TEvProposeTransactionResult::BAD_REQUEST,
                                  NKikimrPQ::TError::BAD_REQUEST,
                                  "incorrect offset range (begin > end)");
             return EProcessResult::ContinueDrop;
         }
         if (IsCommitOffsetForbiddenForMLPConsumer(user, false)) {
-            ScheduleReplyPropose(tx,
+            ScheduleReplyPropose(t,
                                  NKikimrPQ::TEvProposeTransactionResult::BAD_REQUEST,
                                  NKikimrPQ::TError::BAD_REQUEST,
                                  "commit offset for MLP consumer");
@@ -4502,7 +4512,7 @@ void TPartition::ExecImmediateTx(TTransaction& t)
 
     //ToDo - check, this probably wouldn't work any longer.
     if (!t.Predicate.GetRef()) {
-        ScheduleReplyPropose(record,
+        ScheduleReplyPropose(t,
                              NKikimrPQ::TEvProposeTransactionResult::ABORTED,
                              NKikimrPQ::TError::BAD_REQUEST,
                              t.Message);
@@ -4524,7 +4534,7 @@ void TPartition::ExecImmediateTx(TTransaction& t)
 
         const TString& user = GetReadConsumer(operation);
         if (!PendingUsersInfo.contains(user) && AffectedUsers.contains(user)) {
-            ScheduleReplyPropose(record,
+            ScheduleReplyPropose(t,
                                  NKikimrPQ::TEvProposeTransactionResult::ABORTED,
                                  NKikimrPQ::TError::BAD_REQUEST,
                                  "the consumer has been deleted");
@@ -4533,7 +4543,7 @@ void TPartition::ExecImmediateTx(TTransaction& t)
         TUserInfoBase& pendingUserInfo = GetOrCreatePendingUser(user);
 
         if (!GetReadForceCommit(operation) && GetReadCommitOffsetsBegin(operation) > GetReadCommitOffsetsEnd(operation)) {
-            ScheduleReplyPropose(record,
+            ScheduleReplyPropose(t,
                                  NKikimrPQ::TEvProposeTransactionResult::BAD_REQUEST,
                                  NKikimrPQ::TError::BAD_REQUEST,
                                  "incorrect offset range (begin > end)");
@@ -4541,7 +4551,7 @@ void TPartition::ExecImmediateTx(TTransaction& t)
         }
 
         if (!GetReadForceCommit(operation) && pendingUserInfo.Offset != (i64)GetReadCommitOffsetsBegin(operation)) {
-            ScheduleReplyPropose(record,
+            ScheduleReplyPropose(t,
                                  NKikimrPQ::TEvProposeTransactionResult::ABORTED,
                                  NKikimrPQ::TError::BAD_REQUEST,
                                  "incorrect offset range (gap)");
@@ -4549,7 +4559,7 @@ void TPartition::ExecImmediateTx(TTransaction& t)
         }
 
         if (!GetReadForceCommit(operation) && GetReadCommitOffsetsEnd(operation) > GetEndOffset()) {
-            ScheduleReplyPropose(record,
+            ScheduleReplyPropose(t,
                                  NKikimrPQ::TEvProposeTransactionResult::BAD_REQUEST,
                                  NKikimrPQ::TError::BAD_REQUEST,
                                  "incorrect offset range (commit to the future)");
@@ -4558,7 +4568,7 @@ void TPartition::ExecImmediateTx(TTransaction& t)
 
         if (!GetReadSessionId(operation).empty() && GetReadSessionId(operation) != pendingUserInfo.Session) {
             if (IsActive() || GetReadCommitOffsetsEnd(operation) < GetEndOffset() || pendingUserInfo.Offset != i64(GetEndOffset())) {
-                ScheduleReplyPropose(record,
+                ScheduleReplyPropose(t,
                             NKikimrPQ::TEvProposeTransactionResult::BAD_REQUEST,
                             NKikimrPQ::TError::BAD_REQUEST,
                             "session already dead");
@@ -4574,7 +4584,7 @@ void TPartition::ExecImmediateTx(TTransaction& t)
     }
     CommitWriteOperations(t);
 
-    ScheduleReplyPropose(record,
+    ScheduleReplyPropose(t,
                          NKikimrPQ::TEvProposeTransactionResult::COMPLETE,
                          NKikimrPQ::TError::OK,
                          "");
@@ -4995,11 +5005,13 @@ void TPartition::ScheduleReplyError(const TEvPQ::TEvSetClientInfo& act,
     ScheduleReplyError(act.Cookie, act.IsInternal, errorCode, error);
 }
 
-void TPartition::ScheduleReplyPropose(const NKikimrPQ::TEvProposeTransaction& event,
+void TPartition::ScheduleReplyPropose(const TTransaction& transaction,
                                       NKikimrPQ::TEvProposeTransactionResult::EStatus statusCode,
                                       NKikimrPQ::TError::EKind kind,
                                       const TString& reason)
 {
+    const auto& event = transaction.ProposeTransaction->GetRecord();
+    ImmediateRepliesPendingPersistence.push_back(transaction.ImmediateSequence);
     LOG_D(
         "Schedule TEvPersQueue::TEvProposeTransactionResult(",
         {"status", NKikimrPQ::TEvProposeTransactionResult_EStatus_Name(statusCode)},
@@ -5412,6 +5424,25 @@ void TPartition::Handle(TEvPQ::TEvSubDomainStatus::TPtr& ev, const TActorContext
 {
     const TEvPQ::TEvSubDomainStatus& event = *ev->Get();
 
+    if (event.Record.HasDatabaseReadOnly()
+        && (!event.Record.HasDatabaseReadOnlyVersion() || !DatabaseReadOnlyDrainVersion
+            || event.Record.GetDatabaseReadOnlyVersion() >= *DatabaseReadOnlyDrainVersion))
+    {
+        DatabaseReadOnly = event.Record.GetDatabaseReadOnly();
+        if (event.Record.HasDatabaseReadOnlyVersion()) {
+            const auto version = event.Record.GetDatabaseReadOnlyVersion();
+            if (!DatabaseReadOnlyDrainVersion || version > *DatabaseReadOnlyDrainVersion) {
+                DatabaseReadOnlyDrainVersion = version;
+                // The PQ actor sends this after closing client admission and
+                // forwarding earlier proposals. Later replication commits must
+                // not move this finite boundary on repeated notifications.
+                DatabaseReadOnlyDrainLimit = ImmediateTxSequence;
+            }
+            DatabaseReadOnlyDrainRecipient = ev->Sender;
+            ctx.Send(ev->Sender, new TEvPQ::TEvDatabaseReadOnlyApplied(version, DatabaseReadOnly));
+            MaybeReportDatabaseReadOnlyDrained(ctx);
+        }
+    }
     bool statusChanged = SubDomainOutOfSpace != event.SubDomainOutOfSpace();
     SubDomainOutOfSpace = event.SubDomainOutOfSpace();
 
@@ -5764,6 +5795,20 @@ void TPartition::Handle(NKikimr::TEvPersQueue::TEvCheckMessageDeduplicationReque
     }
     response->Record.SetStatus(NKikimrPQ::EStatus::OK);
     Send(ev->Sender, response.Release());
+}
+
+void TPartition::MaybeReportDatabaseReadOnlyDrained(const TActorContext& ctx) {
+    if (!DatabaseReadOnlyDrainRecipient) {
+        return;
+    }
+    if (DatabaseReadOnly && !PendingImmediateTransactions.empty()
+        && *PendingImmediateTransactions.begin() <= DatabaseReadOnlyDrainLimit)
+    {
+        return;
+    }
+    ctx.Send(DatabaseReadOnlyDrainRecipient,
+        new TEvPQ::TEvDatabaseReadOnlyDrained(*DatabaseReadOnlyDrainVersion, DatabaseReadOnly));
+    DatabaseReadOnlyDrainRecipient = {};
 }
 
 } // namespace NKikimr::NPQ

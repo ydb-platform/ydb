@@ -225,6 +225,9 @@ struct TBaseSchemeReq: public TActorBootstrapped<TDerived> {
         case NKikimrSchemeOp::ESchemeOpBackup:
             return *modifyScheme.MutableBackup()->MutableTableName();
 
+        case NKikimrSchemeOp::ESchemeOpSetDatabaseReadOnly:
+            return *modifyScheme.MutableSetDatabaseReadOnly()->MutableName();
+
         case NKikimrSchemeOp::ESchemeOpCreateSubDomain:
         case NKikimrSchemeOp::ESchemeOpAlterSubDomain:
         case NKikimrSchemeOp::ESchemeOpCreateExtSubDomain:
@@ -828,6 +831,14 @@ struct TBaseSchemeReq: public TActorBootstrapped<TDerived> {
         auto workingDir = SplitPath(pbModifyScheme.GetWorkingDir());
 
         switch (pbModifyScheme.GetOperationType()) {
+        case NKikimrSchemeOp::ESchemeOpSetDatabaseReadOnly: {
+            auto toResolve = TPathToResolve(pbModifyScheme);
+            toResolve.Path = Merge(workingDir, SplitPath(GetPathNameForScheme(pbModifyScheme)));
+            toResolve.RequireAccess = NACLib::EAccessRights::CreateDatabase | NACLib::EAccessRights::AlterSchema;
+            toResolve.RequireRedirect = true;
+            ResolveForACL.push_back(toResolve);
+            break;
+        }
         case NKikimrSchemeOp::ESchemeOpUpgradeSubDomain:
         case NKikimrSchemeOp::ESchemeOpUpgradeSubDomainDecision:
         case NKikimrSchemeOp::ESchemeOpAlterSubDomain:
@@ -1578,8 +1589,11 @@ struct TBaseSchemeReq: public TActorBootstrapped<TDerived> {
 
                 // Admins can always change ACLs
                 allowACLBypass = isAdmin;
-            } else if (modifyScheme.GetOperationType() == NKikimrSchemeOp::ESchemeOpAlterExtSubDomain) {
-                if (IsDB(entry) && !IsClusterAdministrator) {
+            } else if (modifyScheme.GetOperationType() == NKikimrSchemeOp::ESchemeOpAlterExtSubDomain
+                || modifyScheme.GetOperationType() == NKikimrSchemeOp::ESchemeOpSetDatabaseReadOnly) {
+                if (!IsClusterAdministrator && (IsDB(entry)
+                    || modifyScheme.GetOperationType() == NKikimrSchemeOp::ESchemeOpSetDatabaseReadOnly))
+                {
                     const auto errString = MakeAccessDeniedError(ctx, entry.Path, TStringBuilder()
                         << "only cluster admins can alter databases"
                     );

@@ -162,6 +162,7 @@ EOperationClass GetOperationClass(NKikimrSchemeOp::EOperationType op) {
         case NKikimrSchemeOp::EOperationType::ESchemeOpIncrementalRestoreLockTargets:
         case NKikimrSchemeOp::EOperationType::ESchemeOpIncrementalRestoreUnlockTargets:
         case NKikimrSchemeOp::EOperationType::ESchemeOpIncrementalRestoreFinalize:
+        case NKikimrSchemeOp::EOperationType::ESchemeOpSetDatabaseReadOnly:
         case NKikimrSchemeOp::EOperationType::ESchemeOpTruncateTable:
             return EOperationClass::Other;
 

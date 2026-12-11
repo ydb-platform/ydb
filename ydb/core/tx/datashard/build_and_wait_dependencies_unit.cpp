@@ -69,10 +69,20 @@ EExecutionStatus TBuildAndWaitDependenciesUnit::Execute(TOperation::TPtr op,
                                                         TTransactionContext &txc,
                                                         const TActorContext &ctx)
 {
+    const auto* activeTx = op->IsSchemeTx() ? dynamic_cast<const TActiveTransaction*>(op.Get()) : nullptr;
+    const bool setDatabaseReadOnly = activeTx
+        && activeTx->GetSchemeTxType() == TSchemaOperation::ETypeSetDatabaseReadOnly;
+
     // Build dependencies if not yet.
     if (!op->IsWaitingDependencies()) {
-        BuildDependencies(op);
-        BuildVolatileDependencies(op);
+        if (setDatabaseReadOnly) {
+            // This changes admission, not table schema or rows. Register the
+            // operation normally, but let accepted writes drain after fencing.
+            op->ResetCurrentTimer();
+        } else {
+            BuildDependencies(op);
+            BuildVolatileDependencies(op);
+        }
 
         // After dependencies are built we can add operation to active ops.
         // For planned operations it means we can load and process the next
@@ -117,7 +127,7 @@ EExecutionStatus TBuildAndWaitDependenciesUnit::Execute(TOperation::TPtr op,
 
             return EExecutionStatus::Continue;
         }
-    } else if (BuildVolatileDependencies(op)) {
+    } else if (!setDatabaseReadOnly && BuildVolatileDependencies(op)) {
         // We acquired new volatile dependencies, wait for them too
         Y_ENSURE(!IsReadyToExecute(op));
         return EExecutionStatus::Continue;

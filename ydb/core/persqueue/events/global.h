@@ -14,6 +14,7 @@
 #include <ydb/public/api/protos/draft/persqueue_common.pb.h>
 
 #include <ydb/core/protos/pqconfig.pb.h>
+#include <ydb/core/protos/pqdata_transaction.pb.h>
 #include <ydb/core/protos/pqevents_global.pb.h>
 
 namespace NKikimr::TEvPersQueue {
@@ -64,6 +65,8 @@ namespace NKikimr::TEvPersQueue {
         EvCheckMessageDeduplicationRequest,
         EvCheckMessageDeduplicationResponse,
         EvReplicationData,
+        EvDatabaseReadOnly,
+        EvDatabaseReadOnlyResult,
         EvResponse = EvRequest + 256,
         EvInternalEvents = EvResponse + 256,
         EvEnd
@@ -331,4 +334,10 @@ namespace NKikimr::TEvPersQueue {
     struct TEvCheckMessageDeduplicationResponse: TEventPB<TEvCheckMessageDeduplicationResponse, NKikimrPQ::TEvCheckMessageDeduplicationResponse, EvCheckMessageDeduplicationResponse> {
         TEvCheckMessageDeduplicationResponse() = default;
     };
+
+    struct TEvDatabaseReadOnly : public TEventPB<TEvDatabaseReadOnly,
+        NKikimrPQ::TDatabaseReadOnly, EvDatabaseReadOnly> {};
+
+    struct TEvDatabaseReadOnlyResult : public TEventPB<TEvDatabaseReadOnlyResult,
+        NKikimrPQ::TDatabaseReadOnlyResult, EvDatabaseReadOnlyResult> {};
 } // namespace NKikimr::TEvPersQueue

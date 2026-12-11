@@ -60,6 +60,7 @@ struct TSchemaOperation {
         ETypeRotateCdcStream = 19,
         ETypeTruncate = 20,
         ETypePrepareIndexValidation = 21,
+        ETypeSetDatabaseReadOnly = 22,
 
         ETypeUnknown = Max<ui32>()
     };

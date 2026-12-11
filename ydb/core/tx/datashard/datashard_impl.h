@@ -294,6 +294,8 @@ class TDataShard
     friend class TDataShardEngineHost;
     friend class TExecuteKqpScanTxUnit;
     friend class TAlterTableUnit;
+    friend class TSetDatabaseReadOnlyUnit;
+    friend class TCheckSchemeTxUnit;
     friend class TFinalizeBuildIndexUnit;
     friend class TTableScan;
     friend class TKqpScan;
@@ -1373,7 +1375,7 @@ class TDataShard
             Sys_VacuumCompletedGeneration = 47,
 
             Sys_SubDomainTablesMetricsLevel = 48,
-            Sys_DatabaseFreeze = 49,
+            Sys_DatabaseReadOnly = 49,
             Sys_LocksFormatVersion = 50,
 
             // reserved
@@ -1837,25 +1839,29 @@ public:
         return State == TShardState::Frozen;
     }
 
-    bool IsDatabaseFrozen() const {
-        return DatabaseFreeze.GetStage() != NKikimrTxDataShard::TDatabaseFreezeState::OPEN;
+    const auto& GetDatabaseReadOnlyState() const { return DatabaseReadOnly; }
+    const auto& GetDatabaseDomainPathId() const { return SubDomainPathId; }
+
+    bool IsDatabaseReadOnly() const {
+        return DatabaseReadOnly.GetStage() != NKikimrTxDataShard::TDatabaseReadOnlyState::OPEN;
     }
 
     bool IsUserTableWriteBlocked() const {
-        return IsStateFrozen() || IsDatabaseFrozen();
+        return IsStateFrozen() || IsDatabaseReadOnly();
     }
 
     bool CanReceiveChangeRecords() const {
         return State == TShardState::Ready
-            && DatabaseFreeze.GetStage() < NKikimrTxDataShard::TDatabaseFreezeState::DRAIN_CDC;
+            && DatabaseReadOnly.GetStage() < NKikimrTxDataShard::TDatabaseReadOnlyState::FENCE_WRITES;
     }
 
     bool IsDatabaseWriteBlocked(const TOperation* op) const;
-    bool HasDatabaseFreezeWrites() const;
-    bool HasDatabaseFreezeIndexRecords() const;
-    bool HasDatabaseFreezeCdcScans() const;
-    void Handle(TEvDataShard::TEvDatabaseFreeze::TPtr& ev, const TActorContext& ctx);
-    class TTxDatabaseFreeze;
+    bool HasDatabaseReadOnlyWrites() const;
+    bool HasDatabaseReadOnlyCdcRecords() const;
+    std::pair<ui64, ui64> GetDatabaseReadOnlyCdcQueueUsage() const;
+    bool HasDatabaseReadOnlyCdcScans() const;
+    void Handle(TEvDataShard::TEvDatabaseReadOnly::TPtr& ev, const TActorContext& ctx);
+    class TTxDatabaseReadOnly;
 
     bool IsReplicated() const {
         for (const auto& [_, info] : TableInfos) {
@@ -1973,6 +1979,7 @@ public:
             InvalidateHnswTable(it->second->LocalTid);
             HnswIndexCache.erase(it->second->LocalTid);
         }
+        DatabaseReadOnlyCdcQueueStats.reset();
         TableInfos.erase(tableId.LocalPathId);
     }
 
@@ -1981,6 +1988,7 @@ public:
         if (auto it = TableInfos.find(tableId.LocalPathId); it != TableInfos.end()) {
             ReconcileHnswIndexes(*it->second, *tableInfo);
         }
+        DatabaseReadOnlyCdcQueueStats.reset();
         TableInfos[tableId.LocalPathId] = tableInfo;
         SysLocks.UpdateSchema(tableId, tableInfo->KeyColumnTypes);
         Pipeline.GetDepTracker().UpdateSchema(tableId, *tableInfo);
@@ -3287,11 +3295,16 @@ private:
     TInstant StopKeyAccessSamplingAt;
 
     TUserTable::TTableInfos TableInfos;  // tableId -> local table info
-    NKikimrTxDataShard::TDatabaseFreezeState DatabaseFreeze;
-    THashSet<ui64> DatabaseFreezeAcceptedTxIds;
+    NKikimrTxDataShard::TDatabaseReadOnlyState DatabaseReadOnly;
+    THashSet<ui64> DatabaseReadOnlyAcceptedTxIds;
+    ui64 DatabaseReadOnlyCancellationPending = 0;
     // Local write transactions from construction through Complete(), including
     // queued requests and requests that finish with an error.
-    ui64 DatabaseFreezeLocalWrites = 0;
+    ui64 DatabaseReadOnlyLocalWrites = 0;
+    // Admission may close before persistence. Only this durable watermark may
+    // confirm mode application after its schema-operation record is auto-acked.
+    ui64 DatabaseReadOnlyAppliedVersion = 0;
+    TRowVersion DatabaseReadOnlyAppliedTx = TRowVersion::Min();
 
     // Independent graphs, journals and build state keyed by local table and
     // logical index path id. Multiple indexes may use the same embedding column.
@@ -3672,6 +3685,12 @@ private:
     THashMap<ui64, TEnqueuedRecord> ChangesQueue; // ui64 is order
     TIntrusiveList<TEnqueuedRecord, TEnqueuedRecordTag> ChangesList;
     ui64 ChangesQueueBytes = 0;
+    // Rebuilt once after recovery/schema changes, then updated with the queue.
+    // Async-index records may remain queued throughout a CDC drain.
+    mutable std::optional<std::pair<ui64, ui64>> DatabaseReadOnlyCdcQueueStats;
+    bool IsDatabaseReadOnlyCdcRecord(const TEnqueuedRecord& record) const;
+    void AddDatabaseReadOnlyCdcQueueRecord(const TEnqueuedRecord& record);
+    void RemoveDatabaseReadOnlyCdcQueueRecord(const TEnqueuedRecord& record);
     THashMap<ui64, ui32> ChangeQueueReservations;
     ui64 NextChangeQueueReservationCookie = 1;
     ui32 ChangeQueueReservedCapacity = 0;
@@ -3864,12 +3883,14 @@ public:
     }
 
     auto TakeChangesQueue() {
+        DatabaseReadOnlyCdcQueueStats.reset();
         auto result = std::move(ChangesQueue);
         ChangesQueue.clear();
         return result;
     }
 
     void SetChangesQueue(THashMap<ui64, TEnqueuedRecord>&& changesQueue) {
+        DatabaseReadOnlyCdcQueueStats.reset();
         ChangesQueue = std::move(changesQueue);
     }
 
@@ -3925,7 +3946,7 @@ protected:
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvents::TEvGone, Handle);
             HFuncTraced(TEvDataShard::TEvGetShardState, Handle);
-            HFuncTraced(TEvDataShard::TEvDatabaseFreeze, Handle);
+            HFuncTraced(TEvDataShard::TEvDatabaseReadOnly, Handle);
             HFuncTraced(TEvDataShard::TEvSchemaChangedResult, Handle);
             HFuncTraced(TEvDataShard::TEvStateChangedResult, Handle);
             HFuncTraced(TEvDataShard::TEvProposeTransaction, Handle);

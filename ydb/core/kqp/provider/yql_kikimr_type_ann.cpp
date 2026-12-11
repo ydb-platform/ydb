@@ -3497,12 +3497,18 @@ private:
         }
 
         static const THashSet<TString> supportedSettings = {
-            "owner", "MAX_SHARDS", "MAX_SHARDS_IN_PATH", "MAX_PATHS", "MAX_CHILDREN_IN_DIR", "TABLES_METRICS_LEVEL"
+            "owner", "MAX_SHARDS", "MAX_SHARDS_IN_PATH", "MAX_PATHS", "MAX_CHILDREN_IN_DIR", "TABLES_METRICS_LEVEL", "READ_ONLY"
         };
 
+        THashSet<TString> seenSettings;
         for (const auto& setting : node.Settings()) {
             auto name = setting.Name().Value();
             auto value = setting.Value();
+            if (!seenSettings.insert(TString(name)).second) {
+                ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()),
+                    TStringBuilder() << "Duplicate ALTER DATABASE setting: " << name));
+                return TStatus::Error;
+            }
 
             if (!supportedSettings.contains(name)) {
                 ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()),
@@ -3510,6 +3516,11 @@ private:
                 return TStatus::Error;
             }
 
+            if (name == "READ_ONLY" && !value.Maybe<TCoBool>()) {
+                const auto pos = value ? value.Ref().Pos() : setting.Name().Pos();
+                ctx.AddError(TIssue(ctx.GetPosition(pos), "READ_ONLY must be a boolean literal."));
+                return TStatus::Error;
+            }
             if (name == "owner" && !EnsureAtom(value.Ref(), ctx)) {
                 return TStatus::Error;
             }

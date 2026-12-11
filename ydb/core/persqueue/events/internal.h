@@ -256,6 +256,8 @@ struct TEvPQ {
         EvUnused,
         EvApplyReplicationConfig,
         EvReadBalancerChanged,
+        EvDatabaseReadOnlyApplied,
+        EvDatabaseReadOnlyDrained,
         EvEnd,
     };
 
@@ -1126,6 +1128,12 @@ struct TEvPQ {
         NPQ::TPartitionId Partition;
 
         NWilson::TSpan Span;
+    };
+
+    struct TEvDatabaseReadOnlyApplied : TEventLocal<TEvDatabaseReadOnlyApplied, EvDatabaseReadOnlyApplied> {
+        const ui64 Version;
+        const bool ReadOnly;
+        TEvDatabaseReadOnlyApplied(ui64 version, bool readOnly) : Version(version), ReadOnly(readOnly) {}
     };
 
     struct TEvSubDomainStatus : public TEventPB<TEvSubDomainStatus, NKikimrPQ::TEvSubDomainStatus, EvSubDomainStatus> {
@@ -2035,6 +2043,11 @@ struct TEvPQ {
 
     struct TEvTopicSqsActionMetrics : TEventPB<TEvTopicSqsActionMetrics, NKikimrPQ::TEvTopicSqsActionMetrics, EvTopicSqsActionMetrics> {
         TEvTopicSqsActionMetrics() = default;
+    };
+    struct TEvDatabaseReadOnlyDrained : TEventLocal<TEvDatabaseReadOnlyDrained, EvDatabaseReadOnlyDrained> {
+        const ui64 Version;
+        const bool ReadOnly;
+        TEvDatabaseReadOnlyDrained(ui64 version, bool readOnly) : Version(version), ReadOnly(readOnly) {}
     };
 };
 

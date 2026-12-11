@@ -230,6 +230,14 @@ void TMemoryChanges::GrabTestShardSet(TSchemeShard* ss, const TPathId& pathId) {
 }
 
 void TMemoryChanges::UnDo(TSchemeShard* ss) {
+    for (const auto& [pathId, previous] : DatabaseReadOnlyStates) {
+        if (previous) {
+            ss->DatabaseReadOnlyStates[pathId] = *previous;
+        } else {
+            ss->DatabaseReadOnlyStates.erase(pathId);
+        }
+    }
+    DatabaseReadOnlyStates.clear();
     // be aware of the order of grab & undo ops
     // stack is the best way to manage it right
 
@@ -463,4 +471,14 @@ void TMemoryChanges::UnDo(TSchemeShard* ss) {
 #endif
 }
 
+void TMemoryChanges::GrabDatabaseReadOnlyState(TSchemeShard* ss, const TPathId& pathId) {
+    if (!DatabaseReadOnlyStates.contains(pathId)) {
+        const auto previous = ss->DatabaseReadOnlyStates.find(pathId);
+        if (previous != ss->DatabaseReadOnlyStates.end()) {
+            DatabaseReadOnlyStates.emplace(pathId, previous->second);
+        } else {
+            DatabaseReadOnlyStates.emplace(pathId, Nothing());
+        }
+    }
+}
 }

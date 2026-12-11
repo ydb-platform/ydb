@@ -477,6 +477,10 @@ TParts MakeAlterStreamingQuery(const TOperation& op, const TTxTransaction& tx, T
     return {CreateAlterStreamingQuery(op.NextPartId(), tx)};
 }
 
+TParts MakeSetDatabaseReadOnly(const TOperation& op, const TTxTransaction& tx, TOperationContext&) {
+    return {CreateSetDatabaseReadOnly(op.NextPartId(), tx)};
+}
+
 TParts MakeTruncateTable(const TOperation& op, const TTxTransaction& tx, TOperationContext& context) {
     return CreateConsistentTruncateTable(op.NextPartId(), tx, context);
 }

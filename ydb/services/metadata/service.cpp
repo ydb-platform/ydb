@@ -2,6 +2,10 @@
 
 #include <ydb/services/metadata/ds_table/config.h>
 
+#include <util/generic/singleton.h>
+
+#include <mutex>
+
 namespace NKikimr::NMetadata::NProvider {
 
 void TServiceOperator::Register(const TConfig& config) {
@@ -9,18 +13,6 @@ void TServiceOperator::Register(const TConfig& config) {
     std::unique_lock<std::shared_mutex> lock(service->Lock);
     service->EnabledFlag = true;
     service->Path = config.GetPath();
-}
-
-bool TServiceOperator::IsEnabled() {
-    auto* service = Singleton<TServiceOperator>();
-    std::shared_lock<std::shared_mutex> lock(service->Lock);
-    return service->EnabledFlag;
-}
-
-TString TServiceOperator::GetPath() {
-    auto* service = Singleton<TServiceOperator>();
-    std::shared_lock<std::shared_mutex> lock(service->Lock);
-    return service->Path;
 }
 
 }   // namespace NKikimr::NMetadata::NProvider

@@ -162,7 +162,7 @@ TDataShard::TTxS3DirectWriteFinish::TTxS3DirectWriteFinish(TDataShard* ds, TEvDa
     : TBase(ds)
     , Ev(std::move(ev))
 {
-    ++Self->DatabaseFreezeLocalWrites;
+    ++Self->DatabaseReadOnlyLocalWrites;
 }
 
 bool TDataShard::TTxS3DirectWriteFinish::Execute(TTransactionContext& txc, const TActorContext&) {
@@ -222,7 +222,7 @@ bool TDataShard::TTxS3DirectWriteFinish::Execute(TTransactionContext& txc, const
 }
 
 void TDataShard::TTxS3DirectWriteFinish::Complete(const TActorContext& ctx) {
-    --Self->DatabaseFreezeLocalWrites;
+    --Self->DatabaseReadOnlyLocalWrites;
     auto* msg = Ev->Get();
     ctx.Send(Ev->Sender, new TEvDataShard::TEvS3DirectWriteFinishResult(msg->TxId, Success, Error), 0, Ev->Cookie);
 

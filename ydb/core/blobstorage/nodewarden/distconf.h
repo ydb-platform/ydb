@@ -743,6 +743,7 @@ namespace NKikimr::NStorage {
             TStorageConfigPtr Checkpoint;
             TStorageConfigPtr Accepted;
             bool NeedsCheckpointSync = false;
+            bool CurrentConfigPublishedByAll = false;
             TString Error;
         };
         TPrepareConfigResult GetPreparedConfig(

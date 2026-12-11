@@ -93,11 +93,17 @@ class TestYdbWorkload(StressFixture):
                         traffic.set_partitions_count(count)
                         traffic.wait_for_partitions(count)
                         traffic.sample(seconds=max(1, int(self.base_duration) // 3))
+                        # Require new checkpoints while the producer is still running.
+                        for query_name in query_names:
+                            wait_completed_checkpoints(
+                                self.cluster,
+                                f"{self.database}/{query_name}",
+                                checkpoints_count=1,
+                                wait_delta=True,
+                            )
                 logger.info(
                     "Acknowledged messages: %s; duplicates by query: %s", len(traffic.expected), traffic.duplicates
                 )
-                for query_name in query_names:
-                    wait_completed_checkpoints(self.cluster, f"{self.database}/{query_name}")
                 states = pool.execute_with_retries(
                     f"SELECT Status FROM `.sys/streaming_queries` WHERE Path LIKE '{self.database}/partition_growth/query_%'"
                 )[0].rows

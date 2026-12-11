@@ -99,7 +99,7 @@ Y_UNIT_TEST_SUITE(TVolumeDirectTest)
         UNIT_ASSERT_VALUES_EQUAL(0u, response->Record.ClientsSize());
     }
 
-    Y_UNIT_TEST(ShouldAnswerWaitReady)
+    Y_UNIT_TEST(ShouldRejectWaitReadyBeforeVolumeIsConfigured)
     {
         TTestBasicRuntime runtime;
         SetupTabletServices(runtime);
@@ -123,9 +123,7 @@ Y_UNIT_TEST_SUITE(TVolumeDirectTest)
             runtime.GrabEdgeEvent<TNbs1Volume::TEvWaitReadyResponse>(handle);
         UNIT_ASSERT(response);
         UNIT_ASSERT_VALUES_EQUAL(42u, handle->Cookie);
-        UNIT_ASSERT_C(
-            !HasError(response->GetError()),
-            FormatError(response->GetError()));
+        UNIT_ASSERT_VALUES_EQUAL(E_REJECTED, response->GetError().GetCode());
     }
 
     Y_UNIT_TEST(ShouldKeepPartitionTabletIdAcrossRestart)
@@ -144,6 +142,10 @@ Y_UNIT_TEST_SUITE(TVolumeDirectTest)
         auto request =
             std::make_unique<NKikimr::TEvBlockStore::TEvUpdateVolumeConfig>();
         request->Record.SetTxId(7);
+        auto* config = request->Record.MutableVolumeConfig();
+        config->SetDiskId("test-volume");
+        config->SetBlockSize(4096);
+        config->AddPartitions()->SetBlockCount(1024);
         auto* partition = request->Record.AddPartitions();
         partition->SetPartitionId(0);
         partition->SetTabletId(StoredPartitionTabletId);
@@ -182,6 +184,22 @@ Y_UNIT_TEST_SUITE(TVolumeDirectTest)
         UNIT_ASSERT_VALUES_EQUAL(
             StoredPartitionTabletId,
             TVolumeActorTestAccessor::PartitionTabletId(restarted));
+
+        auto ready = std::make_unique<TNbs1Volume::TEvWaitReadyRequest>();
+        ready->Record.SetDiskId("test-volume");
+        runtime.SendToPipe(VolumeTabletId, edge, ready.release());
+        auto response =
+            runtime.GrabEdgeEvent<TNbs1Volume::TEvWaitReadyResponse>(edge);
+        UNIT_ASSERT(!HasError(response->Get()->GetError()));
+        UNIT_ASSERT_VALUES_EQUAL(
+            "test-volume",
+            response->Get()->Record.GetVolume().GetDiskId());
+        UNIT_ASSERT_VALUES_EQUAL(
+            4096u,
+            response->Get()->Record.GetVolume().GetBlockSize());
+        UNIT_ASSERT_VALUES_EQUAL(
+            1024u,
+            response->Get()->Record.GetVolume().GetBlocksCount());
     }
 }
 

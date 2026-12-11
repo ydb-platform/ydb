@@ -17,7 +17,8 @@ bool TVolumeActor::PrepareLoadState(
     Y_UNUSED(ctx);
 
     TVolumeDatabase db(tx.DB);
-    return db.ReadPartitionTabletId(&args.PartitionTabletId);
+    return db.ReadPartitionTabletId(&args.PartitionTabletId) &&
+           db.ReadVolumeConfig(&args.VolumeConfig);
 }
 
 void TVolumeActor::ExecuteLoadState(
@@ -35,6 +36,7 @@ void TVolumeActor::CompleteLoadState(
     TTxVolume::TLoadState& args)
 {
     PartitionTabletId = args.PartitionTabletId;
+    VolumeConfig = std::move(args.VolumeConfig);
 
     LOG_INFO(
         ctx,

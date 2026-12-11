@@ -18,6 +18,7 @@
 #include <ydb/library/actors/core/event_load.h>
 #include <ydb/library/actors/core/log.h>
 
+#include <util/generic/hash_set.h>
 #include <util/generic/map.h>
 
 namespace NYdb::NBS::NStorage {
@@ -27,9 +28,9 @@ using namespace NKikimr;
 
 class TVolumeActorTestAccessor;
 
-// NBS 2.0 volume tablet. It stores the single partition tablet id from
-// UpdateVolumeConfig in the local database, so a restart can still reach
-// that partition. Pipes open only after that id is loaded.
+// NBS 2.0 volume tablet. Stores volume metadata and its single partition id
+// from UpdateVolumeConfig. NBS1 client registration is local to this actor;
+// the frontend owns a separate data-path session. Pipes open after LoadState.
 class TVolumeActor
     : public NKikimr::NTabletFlatExecutor::TTabletActor<
           TActorBootstrapped<TVolumeActor>>
@@ -66,6 +67,10 @@ class TVolumeActor
     // received any UpdateVolumeConfig. Every pending event shares the
     // pipe to this tablet.
     ui64 PartitionTabletId = 0;
+    NKikimrBlockStore::TVolumeConfig VolumeConfig;
+    // Registration is process-local. A remount may register the same client
+    // through both A and B until the old service removes its own pipe.
+    THashMap<TString, THashSet<TActorId>> ClientPipes;
     // Open while PendingEvents is not empty.
     TActorId PartitionPipeClient;
     TMap<ui64, TPendingEvent> PendingEvents;   // pendingEventId -> event
@@ -153,11 +158,45 @@ private:
             TPtr& ev,
         const NActors::TActorContext& ctx);
 
-    // TODO: NBS-7763 wait for the partition; nbsd gets an empty OK.
+    // Only configured metadata is checked; partition readiness is not awaited.
     void HandleWaitReady(
         const NNbs1CompatApi::NBlockStore::TEvVolume::TEvWaitReadyRequest::TPtr&
             ev,
         const NActors::TActorContext& ctx);
+
+    // Basic registration without access-mode, mount-flag or sequence handling.
+    void HandleAddClient(
+        const NNbs1CompatApi::NBlockStore::TEvVolume::TEvAddClientRequest::TPtr&
+            ev,
+        const NActors::TActorContext& ctx);
+
+    // Removes only this connection's registration, preserving a remount on B.
+    void HandleRemoveClient(
+        const NNbs1CompatApi::NBlockStore::TEvVolume::TEvRemoveClientRequest::
+            TPtr& ev,
+        const NActors::TActorContext& ctx);
+
+    // The volume has no bridge to the partition's frontend I/O backend yet.
+    void HandleReadBlocks(
+        const NNbs1CompatApi::NBlockStore::TEvService::TEvReadBlocksRequest::
+            TPtr& ev,
+        const NActors::TActorContext& ctx);
+    // Returns E_NOT_IMPLEMENTED until the tablet I/O backend is connected.
+    void HandleWriteBlocks(
+        const NNbs1CompatApi::NBlockStore::TEvService::TEvWriteBlocksRequest::
+            TPtr& ev,
+        const NActors::TActorContext& ctx);
+    // Returns E_NOT_IMPLEMENTED until the tablet I/O backend is connected.
+    void HandleZeroBlocks(
+        const NNbs1CompatApi::NBlockStore::TEvService::TEvZeroBlocksRequest::
+            TPtr& ev,
+        const NActors::TActorContext& ctx);
+
+    // Validates that the requested disk has usable stored metadata.
+    NProto::TError CheckVolume(const TString& diskId) const;
+
+    // Drops registrations immediately when their tablet pipe disconnects.
+    void RemoveClientPipe(const TActorId& pipe);
 
     void ReportTabletState(const TActorContext& ctx);
 

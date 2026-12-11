@@ -59,4 +59,32 @@ void TVolumeDatabase::StorePartitionTabletId(ui64 partitionTabletId)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+bool TVolumeDatabase::ReadVolumeConfig(
+    NKikimrBlockStore::TVolumeConfig* volumeConfig)
+{
+    using TTable = TVolumeSchema::TabletInfo;
+    auto it =
+        Table<TTable>().Key(TabletInfoRowId).Select<TTable::VolumeConfig>();
+    if (!it.IsReady()) {
+        return false;
+    }
+    if (it.IsValid() && it.HaveValue<TTable::VolumeConfig>()) {
+        *volumeConfig = it.GetValue<TTable::VolumeConfig>();
+    } else {
+        volumeConfig->Clear();
+    }
+    return true;
+}
+
+void TVolumeDatabase::StoreVolumeConfig(
+    const NKikimrBlockStore::TVolumeConfig& volumeConfig)
+{
+    using TTable = TVolumeSchema::TabletInfo;
+    Table<TTable>()
+        .Key(TabletInfoRowId)
+        .Update(NKikimr::NIceDb::TUpdate<TTable::VolumeConfig>(volumeConfig));
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 }   // namespace NYdb::NBS::NStorage

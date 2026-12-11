@@ -30,6 +30,7 @@ void TVolumeActor::ExecuteStorePartitionTabletId(
 
     TVolumeDatabase db(tx.DB);
     db.StorePartitionTabletId(args.PartitionTabletId);
+    db.StoreVolumeConfig(args.Record.GetVolumeConfig());
 }
 
 void TVolumeActor::CompleteStorePartitionTabletId(
@@ -37,6 +38,7 @@ void TVolumeActor::CompleteStorePartitionTabletId(
     TTxVolume::TStorePartitionTabletId& args)
 {
     PartitionTabletId = args.PartitionTabletId;
+    VolumeConfig = args.Record.GetVolumeConfig();
     ForwardUpdateVolumeConfig(ctx, args.Record);
 }
 

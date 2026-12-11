@@ -1,16 +1,22 @@
 #include "volume_actor.h"
 
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/core/request_info.h>
+#include <ydb/core/nbs/cloud/blockstore/libs/storage/model/nbs1_compat/classic_volume.h>
 
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/node_whiteboard/node_whiteboard.h>
 
 #include <ydb/library/actors/core/event_pb.h>
 
+#include <util/system/hostname.h>
+
 namespace NYdb::NBS::NStorage {
 
 using namespace NActors;
 using namespace NKikimr;
+
+using TNbs1Volume = NNbs1CompatApi::NBlockStore::TEvVolume;
+using TNbs1Service = NNbs1CompatApi::NBlockStore::TEvService;
 
 TVolumeActor::TVolumeActor(
     const TActorId& tablet,
@@ -109,6 +115,11 @@ STFUNC(TVolumeActor::StateWork)
         HFunc(
             NNbs1CompatApi::NBlockStore::TEvVolume::TEvWaitReadyRequest,
             HandleWaitReady);
+        HFunc(TNbs1Volume::TEvAddClientRequest, HandleAddClient);
+        HFunc(TNbs1Volume::TEvRemoveClientRequest, HandleRemoveClient);
+        HFunc(TNbs1Service::TEvReadBlocksRequest, HandleReadBlocks);
+        HFunc(TNbs1Service::TEvWriteBlocksRequest, HandleWriteBlocks);
+        HFunc(TNbs1Service::TEvZeroBlocksRequest, HandleZeroBlocks);
 
         default:
             if (!HandleDefaultEvents(ev, SelfId())) {
@@ -142,6 +153,8 @@ void TVolumeActor::HandleServerDisconnected(
 {
     const auto* msg = ev->Get();
 
+    RemoveClientPipe(msg->ServerId);
+
     LOG_DEBUG(
         ctx,
         NKikimrServices::NBS_VOLUME,
@@ -155,6 +168,8 @@ void TVolumeActor::HandleServerDestroyed(
     const TActorContext& ctx)
 {
     const auto* msg = ev->Get();
+
+    RemoveClientPipe(msg->ServerId);
 
     LOG_INFO(
         ctx,
@@ -433,9 +448,133 @@ void TVolumeActor::HandleWaitReady(
 {
     LOG_DEBUG(ctx, NKikimrServices::NBS_VOLUME, "Handle WaitReady request");
 
-    auto response = std::make_unique<
-        NNbs1CompatApi::NBlockStore::TEvVolume::TEvWaitReadyResponse>();
-    ctx.Send(ev->Sender, response.release(), 0, ev->Cookie);
+    auto response = std::make_unique<TNbs1Volume::TEvWaitReadyResponse>(
+        CheckVolume(ev->Get()->Record.GetDiskId()));
+    if (!HasError(response->GetError())) {
+        *response->Record.MutableVolume() =
+            NBlockStore::MakeClassicVolume(VolumeConfig);
+    }
+    NYdb::NBS::Reply(ctx, *ev, std::move(response));
+}
+
+void TVolumeActor::HandleAddClient(
+    const TNbs1Volume::TEvAddClientRequest::TPtr& ev,
+    const TActorContext& ctx)
+{
+    const auto& record = ev->Get()->Record;
+    const auto& clientId = record.GetHeaders().GetClientId();
+    auto error = CheckVolume(record.GetDiskId());
+    if (clientId.empty()) {
+        error = MakeError(E_ARGUMENT, "AddClient requires ClientId");
+    }
+    auto response = std::make_unique<TNbs1Volume::TEvAddClientResponse>(error);
+    if (!HasError(error)) {
+        // The pipe server remains in Recipient after forwarding to the tablet.
+        ClientPipes[clientId].insert(ev->Recipient);
+        response->Record.SetTabletId(TabletID());
+        response->Record.SetClientId(clientId);
+        response->Record.SetTabletHost(FQDNHostName());
+        *response->Record.MutableVolume() =
+            NBlockStore::MakeClassicVolume(VolumeConfig);
+    }
+    NYdb::NBS::Reply(ctx, *ev, std::move(response));
+}
+
+void TVolumeActor::HandleRemoveClient(
+    const TNbs1Volume::TEvRemoveClientRequest::TPtr& ev,
+    const TActorContext& ctx)
+{
+    const auto& record = ev->Get()->Record;
+    const auto& clientId = record.GetHeaders().GetClientId();
+    auto error = CheckVolume(record.GetDiskId());
+    if (clientId.empty()) {
+        error = MakeError(E_ARGUMENT, "RemoveClient requires ClientId");
+    }
+    if (!HasError(error)) {
+        auto it = ClientPipes.find(clientId);
+        if (it == ClientPipes.end() || !it->second.erase(ev->Recipient)) {
+            error =
+                MakeError(S_ALREADY, "Client is not registered on this pipe");
+        } else if (it->second.empty()) {
+            ClientPipes.erase(it);
+        }
+    }
+    auto response =
+        std::make_unique<TNbs1Volume::TEvRemoveClientResponse>(error);
+    response->Record.SetTabletId(TabletID());
+    response->Record.SetDiskId(record.GetDiskId());
+    response->Record.SetClientId(clientId);
+    NYdb::NBS::Reply(ctx, *ev, std::move(response));
+}
+
+void TVolumeActor::HandleReadBlocks(
+    const TNbs1Service::TEvReadBlocksRequest::TPtr& ev,
+    const TActorContext& ctx)
+{
+    NYdb::NBS::Reply(
+        ctx,
+        *ev,
+        std::make_unique<TNbs1Service::TEvReadBlocksResponse>(MakeError(
+            E_NOT_IMPLEMENTED,
+            "NBS2 volume tablet I/O is not connected to the partition "
+            "backend")));
+}
+
+void TVolumeActor::HandleWriteBlocks(
+    const TNbs1Service::TEvWriteBlocksRequest::TPtr& ev,
+    const TActorContext& ctx)
+{
+    NYdb::NBS::Reply(
+        ctx,
+        *ev,
+        std::make_unique<TNbs1Service::TEvWriteBlocksResponse>(MakeError(
+            E_NOT_IMPLEMENTED,
+            "NBS2 volume tablet I/O is not connected to the partition "
+            "backend")));
+}
+
+void TVolumeActor::HandleZeroBlocks(
+    const TNbs1Service::TEvZeroBlocksRequest::TPtr& ev,
+    const TActorContext& ctx)
+{
+    NYdb::NBS::Reply(
+        ctx,
+        *ev,
+        std::make_unique<TNbs1Service::TEvZeroBlocksResponse>(MakeError(
+            E_NOT_IMPLEMENTED,
+            "NBS2 volume tablet I/O is not connected to the partition "
+            "backend")));
+}
+
+NProto::TError TVolumeActor::CheckVolume(const TString& diskId) const
+{
+    if (diskId.empty()) {
+        return MakeError(E_ARGUMENT, "DiskId is required");
+    }
+    if (!PartitionTabletId || VolumeConfig.GetDiskId().empty() ||
+        !VolumeConfig.GetBlockSize() || VolumeConfig.PartitionsSize() != 1 ||
+        !VolumeConfig.GetPartitions(0).GetBlockCount())
+    {
+        return MakeError(E_REJECTED, "NBS2 volume metadata is not ready");
+    }
+    if (diskId != VolumeConfig.GetDiskId()) {
+        return MakeError(
+            E_NOT_FOUND,
+            "DiskId does not match the volume tablet");
+    }
+    return {};
+}
+
+void TVolumeActor::RemoveClientPipe(const TActorId& pipe)
+{
+    for (auto it = ClientPipes.begin(); it != ClientPipes.end();) {
+        it->second.erase(pipe);
+        if (it->second.empty()) {
+            ClientPipes.erase(it++);
+        } else {
+            ++it;
+        }
+    }
 }
 
 }   // namespace NYdb::NBS::NStorage

@@ -1,10 +1,16 @@
 # -*- coding: utf-8 -*-
+import json
 import logging
 import os
 import pytest
 import time
 
-from ydb.tests.fq.streaming_common.common import MessageAcceptor, read_and_check_data, wait_zero_checkpoint
+from ydb.tests.fq.streaming_common.common import (
+    MessageAcceptor,
+    read_and_check_data,
+    wait_completed_checkpoints,
+    wait_zero_checkpoint,
+)
 from ydb.tests.library.compatibility.fixtures import (
     MixedClusterFixture,
     RestartToAnotherVersionFixture,
@@ -19,13 +25,14 @@ logger = logging.getLogger(__name__)
 
 
 class StreamingTestBase:
-    def setup_cluster(self):
+    def setup_cluster(self, extra_feature_flags=()):
         logger.debug(f"setup_cluster, versions {self.versions}")
 
         extra_feature_flags = [
             "enable_external_data_sources",
             "enable_streaming_queries",
             "enable_streaming_queries_counters",
+            *extra_feature_flags,
         ]
 
         if min(self.versions) >= (26, 1) and min(self.versions) < (26, 2):
@@ -549,3 +556,62 @@ class TestStreamingRollingUpgradeAndDowngrade(StreamingTestBase, RollingUpgradeA
             self.do_write_read(input, acceptor)
             self.check_multi_output_table(i + 1)
             time.sleep(0.5)
+
+
+class TestStreamingPartitionGrowthCompatibility(StreamingTestBase, RollingUpgradeAndDowngradeFixture):
+    @pytest.fixture(autouse=True, scope="function")
+    def setup(self):
+        if min(self.versions) < (26, 4):
+            pytest.skip("Refreshing partitions in a saved streaming graph is available since 26.4")
+        yield from self.setup_cluster(extra_feature_flags=["enable_updating_partitions_on_streaming_query_restart"])
+
+    @pytest.mark.parametrize("external", [True, False])
+    def test_partition_growth_during_rolling_upgrade_and_downgrade(self, external):
+        self.create_objects(external, with_precompute=False)
+        self.create_simple_streaming_query()
+        wait_completed_checkpoints(
+            self.cluster, f"{self.database_path}/{self.query_name}", checkpoints_count=1, wait_delta=False
+        )
+        try:
+            for step, _ in enumerate(self.roll()):
+                # Each step changes the topic while the saved query keeps running.
+                count = len(self.driver.topic_client.describe_topic(self.input_topic).partitions) + 1
+                self.driver.topic_client.alter_topic(self.input_topic, set_min_active_partitions=count)
+                expected = {f"step-{step}-partition-{partition}" for partition in range(count)}
+                for partition in range(count):
+                    message = json.dumps(
+                        {
+                            "time": "2026-01-01T00:00:00.000000Z",
+                            "level": "error",
+                            "host": f"step-{step}-partition-{partition}",
+                        }
+                    )
+                    writer = self.driver.topic_client.writer(self.input_topic, partition_id=partition)
+                    try:
+                        writer.write_with_ack(message, timeout=60)
+                    finally:
+                        writer.close(flush=False, timeout=30)
+
+                received = set()
+                deadline = time.monotonic() + 120
+                reader = self.driver.topic_client.reader(self.output_topic, consumer=self.consumer_name)
+                try:
+                    while not expected.issubset(received):
+                        assert (
+                            time.monotonic() < deadline
+                        ), f"Missing messages after rolling step {step}: {expected - received}"
+                        try:
+                            batch = reader.receive_batch(timeout=min(1, max(0.01, deadline - time.monotonic())))
+                        except TimeoutError:
+                            continue
+                        if batch is None:
+                            continue
+                        received.update(json.loads(message.data)["host"] for message in batch.messages)
+                        reader.commit(batch)
+                finally:
+                    reader.close(timeout=30)
+                # New partitions must be included in the restored checkpoint graph as well.
+                wait_completed_checkpoints(self.cluster, f"{self.database_path}/{self.query_name}")
+        finally:
+            with ydb.QuerySessionPool(self.driver) as session_pool:
+                session_pool.execute_with_retries(f"DROP STREAMING QUERY `{self.query_name}`;")

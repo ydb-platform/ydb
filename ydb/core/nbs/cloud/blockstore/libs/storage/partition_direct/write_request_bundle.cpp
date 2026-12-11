@@ -39,11 +39,7 @@ TWriteRequestBundle::TWriteRequestBundle(
     , Promise(NThreading::NewPromise<TWriteBlocksLocalResponse>())
 {}
 
-void TWriteRequestBundle::Reply(
-    NProto::TError error,
-    THostMask requestedWrites,
-    THostMask completedWrites,
-    THostMask fullyAnswered)
+void TWriteRequestBundle::Reply(NProto::TError error, TWriteHosts hosts)
 {
     SgList.Close();
 
@@ -53,16 +49,14 @@ void TWriteRequestBundle::Reply(
             TWriteRequestResponse{
                 .Error = std::move(error),
                 .PBufferKey = PBufferKey,
-                .RequestedWrites = requestedWrites,
-                .CompletedWrites = completedWrites,
-                .FullyAnsweredWrites = fullyAnswered});
+                .Hosts = hosts});
     } else {
         SendFinalReply(TWriteBlocksLocalResponse{
             .Error = MakeWriteClientDestroyedError()});
     }
 }
 
-void TWriteRequestBundle::NotifyBelated(TFullyAnsweredHosts hosts)
+void TWriteRequestBundle::NotifyBelated(TWriteHosts hosts)
 {
     if (auto client = WriteClient.lock()) {
         client->OnBelatedWriteBlocksResponse(shared_from_this(), hosts);

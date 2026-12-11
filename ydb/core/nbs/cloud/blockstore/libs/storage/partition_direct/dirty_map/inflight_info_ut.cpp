@@ -1,6 +1,7 @@
 #include "inflight_info.h"
 
 #include "pbuffer_key_test_helpers.h"
+#include "write_hosts_test_helpers.h"
 
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -246,9 +247,7 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
             MakeDDisks(),
             THostMask::MakeEmpty());
         inflightInfo.OnWritten(
-            MakePrimaryHosts(),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
         UNIT_ASSERT_VALUES_EQUAL(
             true,
             readyQueue.ReadyToFlush.contains(MakeKey(123)));
@@ -306,9 +305,7 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
             MakeDDisks(),
             THostMask::MakeEmpty());
         inflightInfo.OnWritten(
-            MakePrimaryHosts(),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
         UNIT_ASSERT_VALUES_EQUAL(
             true,
             readyQueue.ReadyToFlush.contains(MakeKey(123)));
@@ -357,9 +354,7 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
             MakeDDisks(),
             THostMask::MakeEmpty());
         inflightInfo.OnWritten(
-            MakePrimaryHosts(),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         // Flush started
         UNIT_ASSERT_VALUES_EQUAL(
@@ -432,9 +427,7 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
             MakeDDisks(),
             THostMask::MakeMask({THostIndex{2}}));
         inflightInfo.OnWritten(
-            MakePrimaryHosts(),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         // Flush to a disabled host is refused.
         UNIT_ASSERT_VALUES_EQUAL(
@@ -506,9 +499,7 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
                 MakeDDisks(),
                 THostMask::MakeEmpty());
             inflightInfo.OnWritten(
-                MakePrimaryHosts(),
-                MakePrimaryHosts(),
-                MakePrimaryHosts());
+                MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
             UNIT_ASSERT_VALUES_EQUAL(
                 4096,
@@ -546,9 +537,7 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
             MakeDDisks(),
             THostMask::MakeEmpty());
         inflightInfo.OnWritten(
-            MakePrimaryHosts(),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         // Start and confirm flushes to all 3 hosts.
         FlushAll(inflightInfo);
@@ -589,9 +578,7 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
             MakeDDisks(),
             THostMask::MakeEmpty());
         inflightInfo.OnWritten(
-            MakePrimaryHosts(),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         FlushAll(inflightInfo);
 
@@ -630,9 +617,7 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
 
         // After OnWritten, should switch to PBuffer read with non-zero Lsn.
         inflightInfo.OnWritten(
-            MakePrimaryHosts(),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
         UNIT_ASSERT_VALUES_EQUAL(
             TInflightInfo::EState::PBufferWritten,
             inflightInfo.GetState());
@@ -686,9 +671,7 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
             MakeDDisks(),
             THostMask::MakeEmpty());
         inflightInfo.OnWritten(
-            MakePrimaryHosts(),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         FlushAll(inflightInfo);
 
@@ -719,9 +702,7 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
         // OnWritten transitions to Written directly and does not go through the
         // quorum-ready promise (that path is only for PBufferIncompleteWrite).
         inflightInfo.OnWritten(
-            MakePrimaryHosts(),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
         UNIT_ASSERT_VALUES_EQUAL(false, future.IsReady());
     }
 
@@ -767,9 +748,7 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
 
             // After OnWritten, bytes should be accounted on written hosts.
             inflightInfo.OnWritten(
-                MakePrimaryHosts(),
-                MakePrimaryHosts(),
-                MakePrimaryHosts());
+                MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
             UNIT_ASSERT_VALUES_EQUAL(
                 4096,
                 readyQueue.GetTotalBytes(THostIndex{0}));
@@ -806,9 +785,7 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
             MakeDDisks(),
             THostMask::MakeEmpty());
         inflightInfo.OnWritten(
-            MakePrimaryHosts(),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
         FlushAll(inflightInfo);
         UNIT_ASSERT_VALUES_EQUAL(
             true,
@@ -863,9 +840,7 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
             MakeDDisks(),
             THostMask::MakeEmpty());
         inflightInfo.OnWritten(
-            MakePrimaryHosts(),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         // Lock before flushing completes.
         Y_UNUSED(inflightInfo.RequestFlush(THostIndex{0}));
@@ -904,9 +879,7 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
             MakeDDisks(),
             THostMask::MakeEmpty());
         inflightInfo.OnWritten(
-            MakePrimaryHosts(),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         UNIT_ASSERT_VALUES_EQUAL(4096, readyQueue.GetTotalBytes(THostIndex{2}));
 
@@ -936,9 +909,7 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
             MakeDDisks(4),
             THostMask::MakeEmpty());
         inflightInfo.OnWritten(
-            MakePrimaryHosts(4),
-            MakePrimaryHosts(4),
-            MakePrimaryHosts(4));
+            MakeAnsweredHosts(MakePrimaryHosts(4), MakePrimaryHosts(4)));
 
         Y_UNUSED(inflightInfo.RequestFlush(THostIndex{0}));
         Y_UNUSED(inflightInfo.RequestFlush(THostIndex{1}));
@@ -997,9 +968,7 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
             MakeDDisks(4),
             THostMask::MakeEmpty());
         inflightInfo.OnWritten(
-            MakePrimaryHosts(4),
-            MakePrimaryHosts(4),
-            MakePrimaryHosts(4));
+            MakeAnsweredHosts(MakePrimaryHosts(4), MakePrimaryHosts(4)));
 
         for (THostIndex host: MakeDDisks(4)) {
             Y_UNUSED(inflightInfo.RequestFlush(host));
@@ -1052,9 +1021,7 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
             MakeDDisks(4),
             THostMask::MakeEmpty());
         inflightInfo.OnWritten(
-            MakePrimaryHosts(4),
-            MakePrimaryHosts(4),
-            MakePrimaryHosts(4));
+            MakeAnsweredHosts(MakePrimaryHosts(4), MakePrimaryHosts(4)));
 
         for (THostIndex host: MakeDDisks(4)) {
             Y_UNUSED(inflightInfo.RequestFlush(host));
@@ -1088,9 +1055,7 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
             MakeDDisks(4),
             THostMask::MakeEmpty());
         inflightInfo.OnWritten(
-            MakePrimaryHosts(4),
-            MakePrimaryHosts(4),
-            MakePrimaryHosts(4));
+            MakeAnsweredHosts(MakePrimaryHosts(4), MakePrimaryHosts(4)));
 
         for (THostIndex host: MakeDDisks(4)) {
             Y_UNUSED(inflightInfo.RequestFlush(host));
@@ -1128,9 +1093,7 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
             MakeDDisks(),
             THostMask::MakeEmpty());
         inflightInfo.OnWritten(
-            MakePrimaryHosts(),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         FlushAll(inflightInfo);
 
@@ -1170,9 +1133,7 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
             MakeDDisks(),
             THostMask::MakeEmpty());
         inflightInfo.OnWritten(
-            MakePrimaryHosts(),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
         FlushAll(inflightInfo);
 
         // Host 2 is disabled before the erase: only hosts 0 and 1 are erased.
@@ -1224,9 +1185,7 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
             MakeDDisks(),
             THostMask::MakeEmpty());
         inflightInfo.OnWritten(
-            MakePrimaryHosts(),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         inflightInfo.LockPBuffer();
         FlushAll(inflightInfo);
@@ -1267,9 +1226,7 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
             MakeDDisks(),
             THostMask::MakeEmpty());
         inflightInfo.OnWritten(
-            MakePrimaryHosts(),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         Y_UNUSED(inflightInfo.RequestFlush(THostIndex{0}));
         Y_UNUSED(inflightInfo.RequestFlush(THostIndex{1}));
@@ -1297,9 +1254,7 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
             MakeDDisks(),
             THostMask::MakeEmpty());
         inflightInfo.OnWritten(
-            MakePrimaryHosts(),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
         UNIT_ASSERT_VALUES_EQUAL(
             true,
             readyQueue.ReadyToFlush.contains(MakeKey(123)));
@@ -1345,9 +1300,7 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
                 MakeDDisks(),
                 THostMask::MakeEmpty());
             inflightInfo.OnWritten(
-                MakePrimaryHosts(),
-                MakePrimaryHosts(),
-                MakePrimaryHosts());
+                MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
             FlushAll(inflightInfo);
 
             // Hold a lock, then detach. The destructor must not abort on the
@@ -1376,9 +1329,7 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
                 MakeDDisks(),
                 THostMask::MakeEmpty());
             source.OnWritten(
-                MakePrimaryHosts(),
-                MakePrimaryHosts(),
-                MakePrimaryHosts());
+                MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
             UNIT_ASSERT_VALUES_EQUAL(
                 4096,
                 readyQueue.GetTotalBytes(THostIndex{0}));
@@ -1412,9 +1363,7 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
             MakeDDisks(),
             THostMask::MakeEmpty());
         inflightInfo.OnWritten(
-            MakePrimaryHosts(),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         // No notification before the flush completes.
         UNIT_ASSERT_VALUES_EQUAL(
@@ -1448,9 +1397,7 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
             MakeDDisks(4),
             THostMask::MakeEmpty());
         inflightInfo.OnWritten(
-            MakePrimaryHosts(4),
-            MakePrimaryHosts(4),
-            MakePrimaryHosts(4));
+            MakeAnsweredHosts(MakePrimaryHosts(4), MakePrimaryHosts(4)));
 
         Y_UNUSED(inflightInfo.RequestFlush(THostIndex{0}));
         Y_UNUSED(inflightInfo.RequestFlush(THostIndex{1}));
@@ -1509,9 +1456,7 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
             MakeDDisks(4),
             THostMask::MakeEmpty());
         inflightInfo.OnWritten(
-            MakePrimaryHosts(4),
-            MakePrimaryHosts(4),
-            MakePrimaryHosts(4));
+            MakeAnsweredHosts(MakePrimaryHosts(4), MakePrimaryHosts(4)));
 
         for (THostIndex host: MakeDDisks(4)) {
             Y_UNUSED(inflightInfo.RequestFlush(host));
@@ -1550,9 +1495,7 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
             MakeDDisks(4),
             THostMask::MakeEmpty());
         inflightInfo.OnWritten(
-            MakePrimaryHosts(4),
-            MakePrimaryHosts(4),
-            MakePrimaryHosts(4));
+            MakeAnsweredHosts(MakePrimaryHosts(4), MakePrimaryHosts(4)));
 
         for (THostIndex host: MakeDDisks(4)) {
             Y_UNUSED(inflightInfo.RequestFlush(host));
@@ -1595,9 +1538,7 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
             MakeDDisks(),
             THostMask::MakeEmpty());
         inflightInfo.OnWritten(
-            MakePrimaryHosts(),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         // Lock before flushing completes.
         Y_UNUSED(inflightInfo.RequestFlush(THostIndex{0}));
@@ -1644,9 +1585,7 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
             MakeDDisks(),
             THostMask::MakeEmpty());
         inflightInfo.OnWritten(
-            MakePrimaryHosts(),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         // Lock/unlock while still in the written state: no flush happened, so
         // no completion notification may fire.
@@ -1674,9 +1613,7 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
             MakeDDisks(),
             THostMask::MakeEmpty());
         inflightInfo.OnWritten(
-            MakePrimaryHosts(),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         FlushAll(inflightInfo);
         UNIT_ASSERT_VALUES_EQUAL(

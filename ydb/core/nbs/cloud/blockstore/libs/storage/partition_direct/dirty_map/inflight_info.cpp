@@ -89,21 +89,18 @@ void TInflightInfo::RestorePBuffer(THostIndex host)
     }
 }
 
-void TInflightInfo::OnWritten(
-    THostMask writeRequested,
-    THostMask writeConfirmed,
-    THostMask fullyAnswered)
+void TInflightInfo::OnWritten(TWriteHosts hosts)
 {
     Y_ABORT_UNLESS(State == EState::PBufferPendingWrite);
     Y_ABORT_UNLESS(WriteConfirmed.Count() == 0);
-    Y_ABORT_UNLESS(writeConfirmed.Count() >= QuorumDirectBlockGroupHostCount);
+    Y_ABORT_UNLESS(hosts.WithCopy.Count() >= QuorumDirectBlockGroupHostCount);
 
-    Y_ABORT_UNLESS(writeConfirmed.Exclude(writeRequested).Empty());
-    Y_ABORT_UNLESS(fullyAnswered.Exclude(writeRequested).Empty());
+    Y_ABORT_UNLESS(hosts.WithCopy.Exclude(hosts.Requested).Empty());
+    Y_ABORT_UNLESS(hosts.GetFullyAnswered().Exclude(hosts.Requested).Empty());
 
-    WriteRequested = writeRequested;
-    WriteConfirmed = writeConfirmed;
-    WriteFullyAnswered = fullyAnswered;
+    WriteRequested = hosts.Requested;
+    WriteConfirmed = hosts.WithCopy;
+    WriteFullyAnswered = hosts.GetFullyAnswered();
     SetState(EState::PBufferWritten);
 
     ApplyBytes(WriteRequested, IReadyQueue::EPBufferCounter::Total, true);

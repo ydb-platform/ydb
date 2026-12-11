@@ -475,9 +475,7 @@ void TVChunk::OnWriteBlocksResponse(
         BlocksDirtyMap->WriteFinished(
             response.PBufferKey,
             bundle->GetVChunkRange(),
-            response.RequestedWrites,
-            response.CompletedWrites,
-            response.FullyAnsweredWrites);
+            response.Hosts);
     }
 
     bool ok = !HasError(response.Error);
@@ -492,7 +490,7 @@ void TVChunk::OnWriteBlocksResponse(
 
 void TVChunk::OnBelatedWriteBlocksResponse(
     std::shared_ptr<TWriteRequestBundle> bundle,
-    TFullyAnsweredHosts hosts)
+    TWriteHosts hosts)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 

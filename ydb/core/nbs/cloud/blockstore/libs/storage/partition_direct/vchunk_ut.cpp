@@ -44,7 +44,10 @@ void MakeDirtyMapNeedPersist(TBlocksDirtyMap& dirtyMap)
     const auto pBufferKey = MakeKey(100);
     const auto range = TBlockRange16::WithLength(10, 10);
     dirtyMap.RegisterInflightWrite(pBufferKey, range);
-    dirtyMap.WriteFinished(pBufferKey, range, requested, requested, requested);
+    dirtyMap.WriteFinished(
+        pBufferKey,
+        range,
+        MakeAnsweredHosts(requested, requested));
 
     auto flushHints = dirtyMap.MakeFlushHint(1);
     Y_ABORT_UNLESS(!flushHints.Empty());
@@ -69,9 +72,7 @@ void MakeDirtyMapNeedFlush(TBlocksDirtyMap& dirtyMap)
     dirtyMap.WriteFinished(
         MakeKey(100),
         TBlockRange16::WithLength(10, 10),
-        requested,
-        requested,
-        requested);
+        MakeAnsweredHosts(requested, requested));
 }
 
 }   // namespace
@@ -1704,8 +1705,10 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
                 const auto hosts = THostMask::MakeAll(3);
 
                 dirtyMap.RegisterInflightWrite(MakeKey(100), range);
-                dirtyMap
-                    .WriteFinished(MakeKey(100), range, hosts, hosts, hosts);
+                dirtyMap.WriteFinished(
+                    MakeKey(100),
+                    range,
+                    MakeAnsweredHosts(hosts, hosts));
                 const auto flushHints = dirtyMap.MakeFlushHint(1);
                 for (const auto& [route, hint]: flushHints.GetAllHints()) {
                     dirtyMap.FlushFinished(
@@ -1800,9 +1803,9 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
                 dirtyMap.WriteFinished(
                     MakeKey(100),
                     range,
-                    hosts,
-                    hosts,
-                    hosts.Exclude(lateHost));
+                    {.Requested = hosts,
+                     .WithCopy = hosts,
+                     .Confirmed = hosts.Exclude(lateHost)});
                 const auto flushHints = dirtyMap.MakeFlushHint(1);
                 for (const auto& [route, hint]: flushHints.GetAllHints()) {
                     dirtyMap.FlushFinished(

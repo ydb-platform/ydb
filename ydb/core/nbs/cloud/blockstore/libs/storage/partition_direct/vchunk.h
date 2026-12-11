@@ -120,7 +120,7 @@ public:
         const TWriteRequestResponse& response) override;
     void OnBelatedWriteBlocksResponse(
         std::shared_ptr<TWriteRequestBundle> bundle,
-        TFullyAnsweredHosts hosts) override;
+        TWriteHosts hosts) override;
 
     // IRangeSyncClient implementation
     [[nodiscard]] std::optional<TBlockRange16> GetFreshRange(

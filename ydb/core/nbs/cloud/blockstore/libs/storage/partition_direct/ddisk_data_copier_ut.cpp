@@ -958,27 +958,21 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
         DirtyMap->WriteFinished(
             MakeKey(123),
             overlapped_0,
-            MakePrimariesMask(),
-            MakePrimariesMask(),
-            MakePrimariesMask());
+            MakeAnsweredHosts(MakePrimariesMask(), MakePrimariesMask()));
         DirtyMap->RegisterInflightWrite(
             MakeKey(124),
             TBlockRange16::WithLength(250, 10));
         DirtyMap->WriteFinished(
             MakeKey(124),
             overlapped_01,
-            MakePrimariesMask(),
-            MakePrimariesMask(),
-            MakePrimariesMask());
+            MakeAnsweredHosts(MakePrimariesMask(), MakePrimariesMask()));
         DirtyMap->RegisterInflightWrite(
             MakeKey(125),
             TBlockRange16::WithLength(260, 10));
         DirtyMap->WriteFinished(
             MakeKey(125),
             overlapped_1,
-            MakePrimariesMask(),
-            MakePrimariesMask(),
-            MakePrimariesMask());
+            MakeAnsweredHosts(MakePrimariesMask(), MakePrimariesMask()));
 
         // Start data copy
         ExpectedRange = TBlockRange16::WithLength(0, BlocksPerCopy);

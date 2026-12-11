@@ -18,12 +18,8 @@ struct TWriteRequestResponse
 {
     NProto::TError Error;
     TPBufferKey PBufferKey;
-    // The PBuffer hosts where the attempt was made to write the data.
-    THostMask RequestedWrites;
-    // The PBuffer hosts where exactly the data was written and confirmed.
-    THostMask CompletedWrites;
-    // PBuffer hosts whose direct and indirect write requests have all answered.
-    THostMask FullyAnsweredWrites;
+    // The PBuffer hosts of the write as of the reply.
+    TWriteHosts Hosts;
 };
 
 // The class is designed to store the state during the execution of a write
@@ -43,13 +39,9 @@ public:
         TBlockRange16 vchunkRange);
 
     // Respond via WriteClient to VChunk.
-    void Reply(
-        NProto::TError error,
-        THostMask requestedWrites,
-        THostMask completedWrites,
-        THostMask fullyAnswered);
+    void Reply(NProto::TError error, TWriteHosts hosts);
     // Reports hosts whose last write request answered after the client reply.
-    void NotifyBelated(TFullyAnsweredHosts hosts);
+    void NotifyBelated(TWriteHosts hosts);
 
     // Respond via Promise to FastPathService.
     void SendFinalReply(TWriteBlocksLocalResponse response);
@@ -86,7 +78,7 @@ struct IWriteClient
 
     virtual void OnBelatedWriteBlocksResponse(
         std::shared_ptr<TWriteRequestBundle> bundle,
-        TFullyAnsweredHosts hosts) = 0;
+        TWriteHosts hosts) = 0;
 };
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -76,13 +76,23 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
-// Hosts whose last write request has just answered.
-struct TFullyAnsweredHosts
+// What is known about the copies of one write on the PBuffer hosts.
+struct TWriteHosts
 {
-    // Every write to the host succeeded: the copy is there, nothing is late.
+    // A write was sent to the host.
+    THostMask Requested;
+    // At least one write to the host succeeded: the copy is there.
+    THostMask WithCopy;
+    // Every write to the host has answered, all of them succeeded.
     THostMask Confirmed;
-    // At least one write to the host got an error: a copy may land later.
+    // Every write to the host has answered, at least one got an error.
     THostMask Uncertain;
+
+    // Returns hosts with no write request in flight.
+    [[nodiscard]] THostMask GetFullyAnswered() const
+    {
+        return Confirmed.Union(Uncertain);
+    }
 };
 
 ////////////////////////////////////////////////////////////////////////////////

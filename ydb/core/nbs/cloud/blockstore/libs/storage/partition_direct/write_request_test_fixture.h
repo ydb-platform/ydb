@@ -22,7 +22,7 @@ struct TWriteClientMock: IWriteClient
 
     void OnBelatedWriteBlocksResponse(
         std::shared_ptr<TWriteRequestBundle> bundle,
-        TFullyAnsweredHosts hosts) override;
+        TWriteHosts hosts) override;
 };
 
 ////////////////////////////////////////////////////////////////////////////////

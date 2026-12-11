@@ -149,10 +149,7 @@ public:
 
     // Transitions a pending write (see the byteCount-only constructor) to the
     // written state once a quorum of PBuffers confirmed it.
-    void OnWritten(
-        THostMask writeRequested,
-        THostMask writeConfirmed,
-        THostMask fullyAnswered);
+    void OnWritten(TWriteHosts hosts);
 
     // Records hosts whose last outstanding write request has answered.
     void MarkFullyAnswered(THostMask hosts);

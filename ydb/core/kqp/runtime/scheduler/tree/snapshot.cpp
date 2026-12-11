@@ -32,10 +32,6 @@ TTreeElement::TTreeElement(const std::shared_ptr<NDynamic::TTreeElement>& origin
     , Origin(origin)
 {}
 
-TPool* TTreeElement::GetParent() const {
-    return dynamic_cast<TPool*>(Parent);
-}
-
 void TTreeElement::AccountSnapshotDuration(TDuration period) {
     ForEachChild<TTreeElement>([&](TTreeElement* child, size_t) {
         child->AccountSnapshotDuration(period);

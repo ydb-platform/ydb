@@ -32,8 +32,6 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
 
         ui64 GetChildrenCpuGuarantee() const;
 
-        TPool* GetParent() const;
-
         virtual void AccountSnapshotDuration(TDuration period);
         virtual void UpdateBottomUp(ui64 totalCpuLimit, TDuration period);
         TQueriesToResume UpdateTopDown();
@@ -53,6 +51,10 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
 
         void UpdateBottomUp(ui64 totalCpuLimit, TDuration period) override;
         NDynamic::TQueryPtr PublishSnapshot();
+
+        bool IsDetached() const {
+            return !Parent;
+        }
 
         ui64 MemoryPoolFairShare = 0; // also valid in a detached query snapshot
         ui64 CpuUsage = 0;

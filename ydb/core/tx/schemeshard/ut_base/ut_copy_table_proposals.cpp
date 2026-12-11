@@ -2,6 +2,7 @@
 #include <ydb/core/tx/schemeshard/schemeshard__operation.h> // for TOperation::TPreSerializedMessage
 
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
+#include <google/protobuf/descriptor.h>
 #include <ydb/library/actors/core/event_load.h> // for TEventSerializedData
 #include <ydb/library/actors/core/event_pb.h> // for TRopeStream
 
@@ -154,6 +155,10 @@ TVector<TRefProposal> RefBuildProposals(const NCopyTable::TShardProposalInputs& 
                 in.DstPath, in.DstName, in.TargetPathId, createTable,
                 &in.DstDescriptionPatch, &in.DstChildrenTemplate
             );
+            // The impl-table copy's tx must tell the datashard its role.
+            if (in.DstIsAsyncIndexImpl) {
+                newShardTx.MutableAsyncIndexInfo();
+            }
 
             newShardTx.MutableReceiveSnapshot()->SetTableId_Deprecated(in.TargetPathId.LocalPathId);
             newShardTx.MutableReceiveSnapshot()->MutableTableId()->SetOwnerId(in.TargetPathId.OwnerId);
@@ -425,6 +430,55 @@ Y_UNIT_TEST_SUITE(TCopyTableProposalsEquivalence) {
         );
     }
 
+    Y_UNIT_TEST(ChildrenWireContent) {
+        // Content, not just counts: the copied children must reach the wire
+        // byte-identically to the children template (a degenerate index
+        // description would still bump TableIndexesSize()).
+        auto in = MakeTestInputs(2, false);
+        auto* idx = in.EmptyChildren.AddTableIndexes();
+        idx->SetName("byValue");
+        idx->AddKeyColumnNames("value");
+        idx->SetType(NKikimrSchemeOp::EIndexTypeGlobalAsync);
+        auto inputs = in.MakeInputs();
+        auto actual = NCopyTable::BuildConfigurePartsProposals(inputs);
+        AssertProposalsEquivalent(actual, RefBuildProposals(inputs));
+
+        for (size_t p = 0; p < 2; ++p) {
+            NKikimrTxDataShard::TEvProposeTransaction rec;
+            UNIT_ASSERT(rec.ParseFromString(ChainFragments(actual[2 * p])));
+            NKikimrTxDataShard::TFlatSchemeTransaction body;
+            UNIT_ASSERT(body.ParseFromString(rec.GetTxBody()));
+            const auto& createTable = body.GetCreateTable();
+            UNIT_ASSERT_VALUES_EQUAL(createTable.TableIndexesSize(), 1);
+            UNIT_ASSERT_C(
+                createTable.GetTableIndexes(0).SerializeAsString()
+                    == in.EmptyChildren.GetTableIndexes(0).SerializeAsString(),
+                "the copied index description must reach the wire unmodified"
+            );
+        }
+    }
+
+    Y_UNIT_TEST(AsyncIndexImplRole) {
+        // The impl-table copy's tx must carry AsyncIndexInfo: the datashard
+        // applies the collected index calls only when it knows its role.
+        auto in = MakeTestInputs(2, false);
+        auto inputs = in.MakeInputs();
+        inputs.DstIsAsyncIndexImpl = true;
+        auto actual = NCopyTable::BuildConfigurePartsProposals(inputs);
+        AssertProposalsEquivalent(actual, RefBuildProposals(inputs));
+
+        for (size_t p = 0; p < 2; ++p) {
+            NKikimrTxDataShard::TEvProposeTransaction rec;
+            UNIT_ASSERT(rec.ParseFromString(ChainFragments(actual[2 * p])));
+            NKikimrTxDataShard::TFlatSchemeTransaction body;
+            UNIT_ASSERT(body.ParseFromString(rec.GetTxBody()));
+            UNIT_ASSERT_C(
+                body.HasAsyncIndexInfo(),
+                "the impl-table copy tx must carry AsyncIndexInfo"
+            );
+        }
+    }
+
     Y_UNIT_TEST(HnswPostingTable) {
         // A copied HNSW posting table must carry the destination index's graph
         // identity, not the source's.
@@ -500,6 +554,81 @@ Y_UNIT_TEST_SUITE(TCopyTableProposalsEquivalence) {
             UNIT_ASSERT_VALUES_EQUAL(
                 partitionConfig.GetTieringPolicy().GetRules(0).GetTierId(), 7
             );
+        }
+    }
+
+    Y_UNIT_TEST(WireCarriesSourceFields) {
+        // Field-completeness checklist: every field of the cached destination
+        // description must survive into the wire CreateTable, unless the
+        // builders deliberately transform it. A field silently dropped here
+        // is a copy-table bug that no per-field test may notice.
+        auto in = MakeTestInputs(2, false);
+        auto& desc = in.DstTable->TableDescription;
+        auto* col = desc.AddColumns();
+        col->SetName("extra");
+        col->SetId(9);
+        col->SetTypeId(NScheme::NTypeIds::Uint64);
+        desc.AddKeyColumnNames("key");
+        desc.AddKeyColumnIds(1);
+        desc.MutableTTLSettings()->MutableEnabled();
+        desc.MutableDetailedMetricsSettings()->MutableConfigured()->SetMetricsLevel(
+            NKikimrSchemeOp::TTableDetailedMetricsSettings::MetricsLevelPartition);
+        desc.SetCoordinatedSchemaVersion(7);
+        desc.SetOmitFollowers(true);
+        desc.SetTemporary(true);
+        desc.SetSystemColumnNamesAllowed(true);
+        desc.SetAllowUnderSameOperation(true);
+        desc.SetIsBackup(true);
+        desc.SetIsRestore(true);
+
+        auto inputs = in.MakeInputs();
+        auto actual = NCopyTable::BuildConfigurePartsProposals(inputs);
+
+        NKikimrTxDataShard::TEvProposeTransaction rec;
+        UNIT_ASSERT(rec.ParseFromString(ChainFragments(actual[0])));
+        NKikimrTxDataShard::TFlatSchemeTransaction body;
+        UNIT_ASSERT(body.ParseFromString(rec.GetTxBody()));
+        const auto& createTable = body.GetCreateTable();
+
+        // Fields the builders deliberately transform for the dst table.
+        static const THashSet<TString> Transformed = {
+            // dst-specific identity
+            "Name",
+            "Path",
+            // the dst schema version is a builder input, not the cached
+            // description's
+            "TableSchemaVersion",
+            // partition config and ranges are re-derived per partition
+            "PartitionConfig",
+            "PartitionRangeBegin",
+            "PartitionRangeEnd",
+            "PartitionRangeBeginIsInclusive",
+            "PartitionRangeEndIsInclusive",
+            // HNSW identity comes from the dst DescriptionPatch
+            "LocalHnswIndex",
+            "HnswInitialBuildId",
+            "HnswInitialBuildDeadlineUs",
+        };
+
+        const auto* d = desc.GetDescriptor();
+        const auto* r = desc.GetReflection();
+        for (int i = 0; i < d->field_count(); ++i) {
+            const auto* f = d->field(i);
+            if (Transformed.contains(f->name())) {
+                continue;
+            }
+            const bool srcHas = f->is_repeated()
+                ? r->FieldSize(desc, f) > 0
+                : r->HasField(desc, f);
+            if (!srcHas) {
+                continue;
+            }
+            const bool wireHas = f->is_repeated()
+                ? r->FieldSize(createTable, f) > 0
+                : r->HasField(createTable, f);
+            UNIT_ASSERT_C(wireHas,
+                "the dst CreateTable silently dropped the field "
+                    << f->name());
         }
     }
 

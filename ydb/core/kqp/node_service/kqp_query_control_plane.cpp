@@ -65,6 +65,16 @@ public:
         ChannelReservedMemory.fetch_sub(bytes, std::memory_order_relaxed);
     }
 
+    bool TryFreeChannelMemory(ui64 bytes, ui64 minMemory) {
+        ui64 memory = ChannelReservedMemory.load(std::memory_order_relaxed);
+        while (memory >= minMemory && memory - minMemory >= bytes) {
+            if (ChannelReservedMemory.compare_exchange_weak(memory, memory - bytes, std::memory_order_relaxed)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     ui64 GetChannelMemory() const {
         return ChannelReservedMemory.load(std::memory_order_relaxed);
     }
@@ -646,7 +656,6 @@ struct TChannelQuotaManager : public NYql::NDq::IMemoryQuotaManager {
         , ui64 limit, ui64 step = 1_MB)
     : Query(std::move(query))
     , Accounting(Query->MemoryAccounting)
-    , QueryDemand(dynamic_cast<IQueryQuotaManager*>(Query.get()))
     , AvailableQuota(limit)
     , DataMemoryLimit(limit)
     , AllocationStep(step)
@@ -660,9 +669,7 @@ struct TChannelQuotaManager : public NYql::NDq::IMemoryQuotaManager {
         Accounting->FreeChannelMemory(limit);
         if (const ui64 memory = limit - DataMemoryLimit) {
             Query->FreeQuota(memory);
-            if (QueryDemand) {
-                QueryDemand->DecreaseDemand(memory);
-            }
+            Query->DecreaseDemand(memory);
         }
     }
 
@@ -676,9 +683,7 @@ struct TChannelQuotaManager : public NYql::NDq::IMemoryQuotaManager {
 
             // the resource manager refuses an optional request at the spilling threshold
             if (Query->AllocateQuota(memoryRequired, isOptional)) {
-                if (QueryDemand) {
-                    QueryDemand->IncreaseDemand(memoryRequired);
-                }
+                Query->IncreaseDemand(memoryRequired);
                 Accounting->AddChannelMemory(memoryRequired);
                 AvailableQuota.fetch_add(memoryRequired);
             } else {
@@ -703,15 +708,19 @@ struct TChannelQuotaManager : public NYql::NDq::IMemoryQuotaManager {
     }
 
     void FreeQuota(ui64 memorySize) override {
-        auto prevQuota = AllocatedQuota.fetch_sub(memorySize);
+        const ui64 prevQuota = AllocatedQuota.fetch_sub(memorySize);
         Y_DEBUG_ABORT_UNLESS(prevQuota >= memorySize);
-        i64 quota = AvailableQuota.fetch_add(memorySize);
-        if (quota > static_cast<i64>(AllocationStep * 10 + DataMemoryLimit)) {
-            AvailableQuota.fetch_sub(AllocationStep);
-            Accounting->FreeChannelMemory(AllocationStep);
-            Query->FreeQuota(AllocationStep);
-            if (QueryDemand) {
-                QueryDemand->DecreaseDemand(AllocationStep);
+        i64 available = AvailableQuota.fetch_add(memorySize) + static_cast<i64>(memorySize);
+        const i64 threshold = static_cast<i64>(AllocationStep * 10 + DataMemoryLimit);
+        while (available > threshold) {
+            if (AvailableQuota.compare_exchange_weak(available, available - static_cast<i64>(AllocationStep))) {
+                if (Accounting->TryFreeChannelMemory(AllocationStep, DataMemoryLimit)) {
+                    Query->DecreaseDemand(AllocationStep);
+                    Query->FreeQuota(AllocationStep);
+                } else {
+                    AvailableQuota.fetch_add(AllocationStep);
+                }
+                break;
             }
         }
     }
@@ -730,7 +739,6 @@ struct TChannelQuotaManager : public NYql::NDq::IMemoryQuotaManager {
 
     const TQueryQuotaManagerPtr Query;
     const std::shared_ptr<TQueryMemoryAccounting> Accounting;
-    IQueryQuotaManager* const QueryDemand; // owned by Query, absent for a generic quota manager
     std::atomic<ui64> AllocatedQuota = 0;
     std::atomic<i64> AvailableQuota;
     const ui64 DataMemoryLimit;

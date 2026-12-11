@@ -535,7 +535,7 @@ public:
     std::optional<TTxInfo> PopFirstPlannedTx();
     void ProgressOnExecute(const ui64 txId, NTabletFlatExecutor::TTransactionContext& txc);
     void ProgressOnComplete(const TPlanQueueItem& tx);
-    THashSet<ui64> GetTxs() const;   //TODO #8650 GetTxsByPathId
+    THashSet<ui64> GetTxs() const;
 
     std::optional<TPlanQueueItem> GetPlannedTx() const;
     TPlanQueueItem GetFrontTx() const;

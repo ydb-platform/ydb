@@ -4,6 +4,7 @@ import time
 from typing import Callable
 
 from ydb.tests.fq.streaming_common.common import StreamingTestBase, get_streaming_query_diagnostics
+from ydb.tests.tools.datastreams_helpers.control_plane import create_read_rule
 
 logger = logging.getLogger(__name__)
 
@@ -11,8 +12,9 @@ logger = logging.getLogger(__name__)
 class SimpleTest:
     Id = 0
 
-    def __init__(self, prefix):
+    def __init__(self, prefix, shared_reading=False):
         self.prefix = prefix
+        self.shared_reading = shared_reading
         self.id = SimpleTest.Id
         self.filter = self.get_name()
         SimpleTest.Id += 1
@@ -20,12 +22,13 @@ class SimpleTest:
     def get_name(self):
         return f"{self.prefix}_test666_{self.id}"
 
-    def get_query_text(self, inp, out):
+    def get_query_text(self, inp, out, consumer_name=None):
         name = self.get_name()
         sql = (
             R'''
             CREATE STREAMING QUERY `{query_name}` AS
             DO BEGIN
+                {consumer_pragma}
                 '''
             + R'''$in = SELECT time FROM {inp}
                 WITH (
@@ -35,7 +38,13 @@ class SimpleTest:
                 INSERT INTO {out} SELECT time FROM $in;
             END DO;'''
         )
-        return sql.format(query_name=name, inp=inp, out=out, filter=self.filter)
+        return sql.format(
+            query_name=name,
+            inp=inp,
+            out=out,
+            filter=self.filter,
+            consumer_pragma=f'PRAGMA pq.Consumer = "{consumer_name}";' if consumer_name else "",
+        )
 
     def get_test_data(self):
         input_data = [f'{{"time": "{self.filter} time"}}']
@@ -43,7 +52,11 @@ class SimpleTest:
         return input_data, expected_data
 
 
-Queries = [SimpleTest("test_compatibility_")]
+Queries = [
+    SimpleTest("test_compatibility_"),
+    SimpleTest("test_shared_reading_compatibility_", shared_reading=True),
+    SimpleTest("test_shared_reading_compatibility_", shared_reading=True),
+]
 
 
 class TestStreamingCompatibility(StreamingTestBase):
@@ -51,7 +64,9 @@ class TestStreamingCompatibility(StreamingTestBase):
     def start_query(self, kikimr, query):
         self.current_query_name = query.get_name()
         logger.debug(f"Start query {self.current_query_name}")
-        kikimr.ydb_client.query(query.get_query_text(self.inp, self.out))
+        inp = self.shared_inp if query.shared_reading else self.inp
+        consumer_name = self.consumer_name if query.shared_reading else None
+        kikimr.ydb_client.query(query.get_query_text(inp, self.out, consumer_name))
         self.wait_completed_checkpoints(kikimr, self.current_query_name)
 
     def check_data(self, kikimr, query):
@@ -74,7 +89,13 @@ class TestStreamingCompatibility(StreamingTestBase):
 
     @pytest.mark.parametrize(
         "kikimr",
-        [{"is_compatibility_tests": True, "enable_streaming_query_scheme_operations": False}],
+        [
+            {
+                "is_compatibility_tests": True,
+                "enable_streaming_query_scheme_operations": False,
+                "enable_shared_reading_in_streaming_queries": True,
+            }
+        ],
         indirect=["kikimr"],
     )
     @pytest.mark.parametrize("local_topics", [True, False])
@@ -84,6 +105,12 @@ class TestStreamingCompatibility(StreamingTestBase):
         self.inp, self.out, self.topic_endpoint = self.get_io_names(
             kikimr, "test_compatibility", local_topics, entity_name, partitions_count=10
         )
+
+        # Shared reading uses an external source even for topics in the local database.
+        shared_source = entity_name("shared_reading_source")
+        self.create_source(kikimr, shared_source, shared=True, endpoint=self.topic_endpoint)
+        self.shared_inp = f"`{shared_source}`.`{self.input_topic}`"
+        create_read_rule(self.input_topic, self.consumer_name, default_endpoint=self.topic_endpoint)
 
         try:
             for query in Queries:

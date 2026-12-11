@@ -59,7 +59,6 @@ SRCS(
     target_topic.cpp
     target_transfer.cpp
     target_with_stream.cpp
-    tenant_resolver.cpp
     topic_mirror.cpp
     tx_assign_tx_id.cpp
     tx_alter_dst_result.cpp
@@ -78,7 +77,6 @@ SRCS(
     tx_init.cpp
     tx_schema_change.cpp
     tx_init_schema.cpp
-    tx_resolve_database_result.cpp
     tx_resolve_resource_id_result.cpp
     tx_resolve_secret_result.cpp
     tx_run_worker.cpp

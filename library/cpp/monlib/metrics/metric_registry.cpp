@@ -143,11 +143,10 @@ namespace NMonitoring {
         return RateWithOpts(std::move(labels));
     }
     TRate* TMetricRegistry::RateWithOpts(TLabels labels, TMetricOpts opts) {
-        return Metric<TRate, EMetricType::RATE>(
-            std::move(labels),
-            std::move(opts),
-            ui64{0},
-            static_cast<ui32>(TInstant::Now().Seconds()));
+        return RateWithOpts(std::move(labels), opts, static_cast<ui32>(TInstant::Now().Seconds()));
+    }
+    TRate* TMetricRegistry::RateWithOpts(TLabels labels, TMetricOpts opts, ui32 startTimeSeconds) {
+        return Metric<TRate, EMetricType::RATE>(std::move(labels), std::move(opts), ui64{0}, startTimeSeconds);
     }
 
     TRate* TMetricRegistry::Rate(ILabelsPtr labels) {
@@ -216,6 +215,9 @@ namespace NMonitoring {
     }
     THistogram* TMetricRegistry::HistogramRateWithOpts(TLabels labels, IHistogramCollectorPtr collector, TMetricOpts opts) {
         return Metric<THistogram, EMetricType::HIST_RATE>(std::move(labels), std::move(opts), std::move(collector), true);
+    }
+    THistogram* TMetricRegistry::HistogramRateWithOpts(TLabels labels, IHistogramCollectorPtr collector, TMetricOpts opts, ui32 startTimeSeconds) {
+        return Metric<THistogram, EMetricType::HIST_RATE>(std::move(labels), std::move(opts), std::move(collector), true, startTimeSeconds);
     }
 
     THistogram* TMetricRegistry::HistogramRate(ILabelsPtr labels, IHistogramCollectorPtr collector) {

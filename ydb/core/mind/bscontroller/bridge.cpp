@@ -35,7 +35,8 @@ public:
             if (unsyncedBridgePileId == pendingOperationPileId) {
                 continue; // groups don't have all their parts in this pile yet
             }
-            bool somethingUnsynced = false;
+            const auto members = Self->BackupPileConfigs.find(unsyncedBridgePileId);
+            bool somethingUnsynced = members != Self->BackupPileConfigs.end() && !members->second.AllReady();
 
             // find all bridged groups and check their sync states
             State->Groups.ForEach([&](TGroupId groupId, const TGroupInfo& groupInfo) {
@@ -328,7 +329,7 @@ public:
         ConversionId = Self->StorageConfig->GetClusterStateDetails().GetBscConversionId();
 
         // new groups are created bridged from now on
-        auto needsBridgeMode = [](const TStoragePoolInfo& pool) { return !pool.BridgeMode && !pool.DDisk; };
+        auto needsBridgeMode = [](const TStoragePoolInfo& pool) { return !pool.BridgeMode && !pool.DDisk && !pool.BackupPileName; };
         if (std::ranges::any_of(State->StoragePools.Get() | std::views::values, needsBridgeMode)) {
             for (auto& pool : State->StoragePools.Unshare() | std::views::values) {
                 if (needsBridgeMode(pool)) {
@@ -340,6 +341,9 @@ public:
         // turn existing physical groups into inline piles
         bool blocked = false;
         State->Groups.ForEach([&](TGroupId groupId, const TGroupInfo& groupInfo) {
+            if (State->StoragePools.Get().at(groupInfo.StoragePoolId).BackupPileName) {
+                return;
+            }
             if (groupInfo.IsBridgeConversionCandidate()) {
                 State->Groups.FindForUpdate(groupId)->MakeInlinePile(NBridge::GetInlinePileId());
                 State->GroupContentChanged.insert(groupId);
@@ -737,7 +741,8 @@ size_t TBlobStorageController::RemoveBridgePileGroups(TConfigState& state, TBrid
             return;
         } else if (const auto *pile = bridgeInfo->GetPileForNode(vslotId.NodeId); !pile || pile->BridgePileId != pileId) {
             return;
-        } else if (const TGroupInfo *group = state.Groups.Find(vslot.GroupId); !group || group->BridgePileId != pileId) {
+        } else if (const TGroupInfo *group = state.Groups.Find(vslot.GroupId); !group || (group->BridgePileId != pileId &&
+                state.StoragePools.Get().at(group->StoragePoolId).GetBackupPile(bridgeInfo.get()) != pile)) {
             throw TExError() << "GroupId# " << vslot.GroupId << " has VDisks in the pile, but it is not a part of bridged"
                 " group, its data would be lost";
         }
@@ -756,6 +761,30 @@ size_t TBlobStorageController::RemoveBridgePileGroups(TConfigState& state, TBrid
 
     for (const TGroupId proxyGroupId : proxyGroupIds) {
         DropBridgeGroupPart(state, proxyGroupId, pileId);
+    }
+
+    // Removing exclusively owned infrastructure detaches its VSlots durably. The operator's desired capacity
+    // stays in the now dormant pool so provision-pile can fit it again in a new incarnation.
+    std::vector<TBoxStoragePoolId> backingPools;
+    if (const auto* pile = bridgeInfo->FindPile(pileId); pile && !pile->IsFreeSlot && pile->Type == NKikimrBridge::BACKUP) {
+        for (const auto& [id, pool] : state.StoragePools.Get()) {
+            if (pool.BackupPileName == pile->Name) {
+                backingPools.push_back(id);
+            }
+        }
+    }
+    for (const auto& id : backingPools) {
+        auto& pool = state.StoragePools.Unshare().at(id);
+        const ui32 desired = pool.NumGroups;
+        std::vector<TGroupId> groups;
+        const auto& index = state.StoragePoolGroups.Get();
+        for (auto it = index.lower_bound({id, TGroupId::Zero()}); it != index.end() && it->first == id; ++it) {
+            groups.push_back(it->second);
+        }
+        for (const auto groupId : groups) {
+            state.DeleteExistingGroupWithVSlots(*state.Groups.Find(groupId));
+        }
+        pool.NumGroups = desired;
     }
 
     // nodes of the pile can't connect until it is added again, so nobody can tell how their drives are; INACTIVE set by
@@ -1717,7 +1746,20 @@ void TBlobStorageController::HandleRetrySyncers() {
     ProcessSyncers();
 }
 
-void TBlobStorageController::ProcessSyncers(THashSet<TNodeId> nodesToUpdate) {
+void TBlobStorageController::OnBackupPileMemberReady(TGroupId groupId, TBridgePileId pileId) {
+    if (auto it = TargetGroupToSyncerState.find(groupId); it != TargetGroupToSyncerState.end() && !it->second.Empty()) {
+        ProcessSyncers({}, &it->second);
+    }
+    const auto members = BackupPileConfigs.find(pileId);
+    if (members != BackupPileConfigs.end() && members->second.AllReady()) {
+        if (const auto* sync = FindPileSyncState(pileId); sync && sync->GetUnsyncedBSC()) {
+            RecheckUnsyncedBridgePiles = true;
+            CheckUnsyncedBridgePiles();
+        }
+    }
+}
+
+void TBlobStorageController::ProcessSyncers(THashSet<TNodeId> nodesToUpdate, TSyncerState *only) {
     const TMonotonic now = TActivationContext::Monotonic();
     if (now < LoadedAt + SyncerReportingTime) {
         // give nodes some time to connect to BSC and report their syncers: until then BSC doesn't know how many of them
@@ -1745,7 +1787,9 @@ void TBlobStorageController::ProcessSyncers(THashSet<TNodeId> nodesToUpdate) {
     TMonotonic retryAt = TMonotonic::Max();
     // groups being made fully bridged ones take the slots left by the piles getting back, which regain redundancy
     for (const bool upgradePass : {false, true}) {
-        for (auto it = SyncersRequiringAction.begin(); it != SyncersRequiringAction.end(); ) {
+        auto it = only ? decltype(SyncersRequiringAction)::TIterator(only) : SyncersRequiringAction.begin();
+        const auto end = only ? std::next(it) : SyncersRequiringAction.end();
+        for (; it != end; ) {
             TSyncerState& syncerState = *it++;
 
             if (limitReached() && !StaticGroups.contains(syncerState.BridgeProxyGroupId)) {
@@ -1810,6 +1854,10 @@ void TBlobStorageController::ProcessSyncers(THashSet<TNodeId> nodesToUpdate) {
                 const auto targetGroupId = TGroupId::FromProto(&pile, &NKikimrBridge::TGroupState::TPile::GetGroupId);
                 if (targetGroupId != syncerState.TargetGroupId) {
                     continue;
+                }
+                const auto* target = FindGroup(targetGroupId);
+                if (target && target->IsBackupPileMemberAwaitingConfig()) {
+                    continue; // wait for the depot to fence writers using the previous generation
                 }
                 if (pile.GetStage() == NKikimrBridge::TGroupState::SYNCED) {
                     continue; // this group is synced
@@ -1904,8 +1952,14 @@ void TBlobStorageController::ProcessSyncers(THashSet<TNodeId> nodesToUpdate) {
 
                 // find available nodes
                 std::vector<TNodeId> nodes;
-                if (const TGroupInfo *group = FindGroup(targetGroupId)) {
-                    for (const auto& vdisk : group->VDisksInGroup) {
+                if (target && target->IsBackupPileMember()) {
+                    for (const auto nodeId : bridgePile->StaticNodeIds) {
+                        if (const auto* node = FindNode(nodeId); node && node->Registered) {
+                            nodes.push_back(nodeId);
+                        }
+                    }
+                } else if (target) {
+                    for (const auto& vdisk : target->VDisksInGroup) {
                         nodes.push_back(vdisk->VSlotId.NodeId);
                     }
                 } else if (const auto it = StaticGroups.find(targetGroupId); it != StaticGroups.end()) {

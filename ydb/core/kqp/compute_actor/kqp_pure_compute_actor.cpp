@@ -42,7 +42,6 @@ TKqpComputeActor::TKqpComputeActor(
         Meta.ConstructInPlace();
         YQL_ENSURE(GetTask().GetMeta().UnpackTo(Meta.Get()), "Invalid task meta: " << GetTask().GetMeta().DebugString());
         YQL_ENSURE(Meta->GetReads().size() == 1);
-        YQL_ENSURE(!Meta->GetReads()[0].GetKeyRanges().empty());
         YQL_ENSURE(!Meta->GetTable().GetSysViewInfo().empty() || Meta->GetTable().HasSysViewInfo());
     }
 

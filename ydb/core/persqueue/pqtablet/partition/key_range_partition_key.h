@@ -30,7 +30,7 @@ public:
     }
 
 private:
-    struct TData : public TAtomicRefCount<TData> {
+    struct TData : public TSimpleRefCount<TData> {
         TSerializedCellVec Key;
         TConstArrayRef<NScheme::TTypeInfo> KeyTypes;
     };

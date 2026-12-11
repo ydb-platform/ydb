@@ -290,6 +290,72 @@ TEST_F(TTableSchemaCompatibilityTest, CheckTableSchemaCompatibility)
             {.IgnoreSortOrder = false}).first);
 }
 
+TEST_F(TTableSchemaCompatibilityTest, AppendOptionalKeyColumnRequiresOptIn)
+{
+    TTableSchema inputSchema({
+        TColumnSchema("key", Int64(), ESortOrder::Ascending),
+        TColumnSchema("value", String()),
+    }, /*strict*/ true, /*uniqueKeys*/ true);
+    TTableSchema outputSchema({
+        TColumnSchema("key", Int64(), ESortOrder::Ascending),
+        TColumnSchema("extra_key", Optional(Int64()), ESortOrder::Ascending),
+        TColumnSchema("value", String()),
+    }, /*strict*/ true, /*uniqueKeys*/ true);
+
+    EXPECT_EQ(
+        ESchemaCompatibility::Incompatible,
+        CheckTableSchemaCompatibility(inputSchema, outputSchema, {}).first);
+
+    auto [compatibility, error] = CheckTableSchemaCompatibility(inputSchema, outputSchema, {.AllowKeyColumnAppend = true});
+    EXPECT_EQ(ESchemaCompatibility::FullyCompatible, compatibility) << ToString(error);
+}
+
+TEST_F(TTableSchemaCompatibilityTest, AppendKeyColumnToUnsortedSchemaIsIncompatible)
+{
+    TTableSchema inputSchema({
+        TColumnSchema("value", String()),
+    });
+    TTableSchema outputSchema({
+        TColumnSchema("extra_key", Optional(Int64()), ESortOrder::Ascending),
+        TColumnSchema("value", String()),
+    });
+
+    EXPECT_EQ(
+        ESchemaCompatibility::Incompatible,
+        CheckTableSchemaCompatibility(inputSchema, outputSchema, {.AllowKeyColumnAppend = true}).first);
+}
+
+TEST_F(TTableSchemaCompatibilityTest, AppendRequiredKeyColumnIsIncompatible)
+{
+    TTableSchema inputSchema({
+        TColumnSchema("key", Int64(), ESortOrder::Ascending),
+    });
+    TTableSchema outputSchema({
+        TColumnSchema("key", Int64(), ESortOrder::Ascending),
+        TColumnSchema("extra_key", Int64(), ESortOrder::Ascending),
+    });
+
+    EXPECT_EQ(
+        ESchemaCompatibility::Incompatible,
+        CheckTableSchemaCompatibility(inputSchema, outputSchema, {.AllowKeyColumnAppend = true}).first);
+}
+
+TEST_F(TTableSchemaCompatibilityTest, AppendExistingColumnToKeyIsIncompatible)
+{
+    TTableSchema inputSchema({
+        TColumnSchema("key", Int64(), ESortOrder::Ascending),
+        TColumnSchema("value", Optional(String())),
+    });
+    TTableSchema outputSchema({
+        TColumnSchema("key", Int64(), ESortOrder::Ascending),
+        TColumnSchema("value", Optional(String()), ESortOrder::Ascending),
+    });
+
+    EXPECT_EQ(
+        ESchemaCompatibility::Incompatible,
+        CheckTableSchemaCompatibility(inputSchema, outputSchema, {.AllowKeyColumnAppend = true}).first);
+}
+
 TEST_F(TTableSchemaCompatibilityTest, DeletedColumns)
 {
     auto comp = CheckTableSchemaCompatibility(

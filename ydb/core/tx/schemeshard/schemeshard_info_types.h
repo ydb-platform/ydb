@@ -58,6 +58,7 @@
 
 #include <google/protobuf/util/message_differencer.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/guid.h>
 #include <util/generic/ptr.h>
 #include <util/generic/queue.h>
@@ -71,6 +72,9 @@
 namespace NKikimr {
 namespace NSchemeShard {
 using namespace NTableIndex;
+
+// DELETE schedules conditional erases; MOVE-only settings are handled by compaction.
+bool IsDeleteTtlEnabled(const NKikimrSchemeOp::TTTLSettings& ttl);
 
 class TSchemeShard;
 
@@ -258,7 +262,7 @@ struct TTableShardInfo {
 };
 
 struct TColumnFamiliesMerger {
-    TColumnFamiliesMerger(NKikimrSchemeOp::TPartitionConfig &container);
+    TColumnFamiliesMerger(NKikimrSchemeOp::TPartitionConfig &container, ui32 lastReservedId = 0);
 
     bool Has(ui32 familyId) const;
     NKikimrSchemeOp::TFamilyDescription* Get(ui32 familyId, TString &errDescr);
@@ -280,6 +284,18 @@ private:
     ui32 NextAutogenId = 0;
 };
 
+bool ValidateColumnCodecLevel(NKikimrSchemeOp::EColumnCodec codec, i32 level, TString& errDescr);
+
+template <typename TSettings>
+bool ValidateDefaultTierIndexPlacement(const TSettings& settings, TString& errDescr) {
+    if ((settings.HasKeyIndexInDescriptor() && settings.GetKeyIndexInDescriptor())
+        || (settings.HasGroupIndexesInDescriptor() && settings.GetGroupIndexesInDescriptor())) {
+        errDescr = "KeyIndexInDescriptor and GroupIndexesInDescriptor must be false for the default tier";
+        return false;
+    }
+    return true;
+}
+
 struct TPartitionConfigMerger {
     static constexpr ui32 MaxFollowersCount = 3;
 
@@ -295,6 +311,9 @@ struct TPartitionConfigMerger {
         const NKikimrSchemeOp::TPartitionConfig& src, const NKikimrSchemeOp::TPartitionConfig& changes,
         const ::google::protobuf::RepeatedPtrField<NKikimrSchemeOp::TColumnDescription>& columns,
         const bool isServerlessDomain, TString& errDescr);
+    static bool ApplyChangesInTiers(
+        NKikimrSchemeOp::TPartitionConfig& result, const NKikimrSchemeOp::TPartitionConfig& changes,
+        const TAppData* appData, bool isServerlessDomain, TString& errDescr);
 
     static THashMap<ui32, size_t> DeduplicateColumnFamiliesById(NKikimrSchemeOp::TPartitionConfig& config);
     static THashMap<ui32, size_t> DeduplicateStorageRoomsById(NKikimrSchemeOp::TPartitionConfig& config);
@@ -937,6 +956,17 @@ struct TTableInfo : public TSimpleRefCount<TTableInfo> {
         bool IsKey() const { return KeyOrder != Max<ui32>(); }
         bool IsDropped() const { return DeleteVersion != Max<ui64>(); }
 
+        void SetDefaultExpression(const NKikimrSchemeOp::TDefaultExpressionColumnDescription& desc) {
+            DefaultKind = ETableColumnDefaultKind::FromExpression;
+            if (desc.HasExprTextVersion()) {
+                DefaultValue = desc.SerializeAsString();
+            } else {
+                auto versioned = desc;
+                versioned.SetExprTextVersion(desc.GetExprTextVersion());
+                DefaultValue = versioned.SerializeAsString();
+            }
+        }
+
         bool TryGetDefaultExpression(NKikimrSchemeOp::TDefaultExpressionColumnDescription& desc) const {
             return DefaultKind == ETableColumnDefaultKind::FromExpression && desc.ParseFromString(DefaultValue);
         }
@@ -1107,7 +1137,9 @@ struct TTableInfo : public TSimpleRefCount<TTableInfo> {
 
     bool HasTTLSettings() const { return TableDescription.HasTTLSettings(); }
     const NKikimrSchemeOp::TTTLSettings& TTLSettings() const { return TableDescription.GetTTLSettings(); }
-    bool IsTTLEnabled() const { return HasTTLSettings() && TTLSettings().HasEnabled(); }
+    bool IsTTLEnabled() const {
+        return IsDeleteTtlEnabled(TTLSettings());
+    }
 
     NKikimrSchemeOp::TTTLSettings& MutableTTLSettings() {
         TTLColumnId.Clear();
@@ -1258,6 +1290,7 @@ public:
         bool EnableColumnStatistics = false;
         bool EnableGeneratedStored = false;
         bool EnableGeneratedVirtual = false;
+        bool EnableDataTiering = false;
         bool EnableDefaultFromExpression = false;
     };
 
@@ -1268,7 +1301,7 @@ public:
         const TSchemeLimits& limits, const TSubDomainInfo& subDomain,
         const TCreateAlterDataFeatureFlags& featureFlags,
         TString& errStr, const THashSet<TString>& localSequences = {},
-        bool allowReplicationMode = false);
+        bool allowReplicationMode = false, bool tieringPolicySpecified = false);
 
     static ui32 ShardsToCreate(const NKikimrSchemeOp::TTableDescription& descr) {
         if (descr.HasUniformPartitionsCount()) {
@@ -2302,7 +2335,7 @@ struct TSubDomainInfo: TSimpleRefCount<TSubDomainInfo> {
         TDiskSpaceQuotas::TQuotasPair OverallQuotas{.HardQuota = 0, .SoftQuota = 0};
         ui64 OverallUsage = 0;
         THashMap<TString, TDiskSpaceQuotas::TQuotasPair> StoragePoolsQuotas; // by pool kind
-        THashMap<TString, ui64> StoragePoolsUsage; // by pool kind
+        THashMap<TString, ui64> StoragePoolsUsage; // by pool kind, only in the StoragePoolKinds mode
 
         explicit operator bool() const {
             return OverallQuotas.HardQuota || OverallQuotas.SoftQuota || AnyOf(StoragePoolsQuotas, [](const auto& storagePoolQuota) {
@@ -4922,11 +4955,22 @@ struct TTestShardSetInfo : public TSimpleRefCount<TTestShardSetInfo> {
     {}
 };
 
+// Resolve request names and validate the policy against the final table schema.
+// tieringPolicySpecified distinguishes an explicit replacement from inheritance.
+bool PrepareTieringPolicy(NKikimrSchemeOp::TPartitionConfig& config,
+    const NKikimrSchemeOp::TTTLSettings* ttl,
+    bool tieringPolicySpecified,
+    const TSchemeLimits& limits,
+    const TMap<ui32, TTableInfo::TColumn>& sourceColumns,
+    const TMap<ui32, TTableInfo::TColumn>& alterColumns,
+    const THashMap<TString, ui32>& colName2Id,
+    TString& errStr);
+
 bool ValidateTtlSettings(const NKikimrSchemeOp::TTTLSettings& ttl,
     const TMap<ui32, TTableInfo::TColumn>& sourceColumns,
     const TMap<ui32, TTableInfo::TColumn>& alterColumns,
     const THashMap<TString, ui32>& colName2Id,
-    const TSubDomainInfo& subDomain, bool disablePgCompatibility, TString& errStr);
+    const TSubDomainInfo& subDomain, bool disablePgCompatibility, bool enableDataTiering, TString& errStr);
 
 /**
  * Check if the given detailed metrics settings (for a table) are valid.

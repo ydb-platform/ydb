@@ -73,8 +73,9 @@ namespace NKikimr {
         // FreshSegment to compact if any
         TIntrusivePtr<TFreshSegment> FreshSegment;
         std::shared_ptr<TFreshSegmentSnapshot> FreshSegmentSnap;
-        std::optional<TBarriersSnapshot> BarriersSnap;
-        TLevelIndexSnapshot LevelSnap;
+        std::optional<NBarriers::TMemViewSnap> BarriersMemViewSnap;
+        std::optional<TLevelIndexSnapshot> LevelSnap;
+        TMaybe<typename TLevelIndexSnapshot::TForwardIterator> LevelSnapIt;
         TActiveActors ActiveActors;
 
         THandoffMapPtr Hmp;
@@ -118,34 +119,22 @@ namespace NKikimr {
             if constexpr (!std::is_same_v<TKey, TKeyBlock>) {
                 // Blocks compaction does not consult barriers: records are merged, never dropped
                 // (except that a Max generation block later lets us drop barriers of that tablet).
-                Y_VERIFY_S(BarriersSnap, HullCtx->VCtx->VDiskLogPrefix);
-
-                // bool debug output of brs
-                int brsDebugLevel = 0;
-                // debug output of brs
-                {
-                    ::NActors::NLog::TSettings *mSettings = (::NActors::NLog::TSettings*)((ctx).LoggerSettings());
-                    ::NActors::NLog::EPriority mPriority = ::NActors::NLog::PRI_INFO;
-                    ::NActors::NLog::EComponent mComponent = (::NActors::NLog::EComponent)( NKikimrServices::BS_HULLCOMP);
-
-                    bool output = mSettings && mSettings->Satisfies(mPriority, mComponent, 0);
-                    brsDebugLevel = output ? 1 : 0;
-                }
-
-                // build barriers essence
-                brs = BarriersSnap->CreateEssence(HullCtx, 0, Max<ui64>(), brsDebugLevel);
-
-                // free barriers snapshot
-                BarriersSnap->Destroy();
-                BarriersSnap.reset();
+                Y_VERIFY_S(BarriersMemViewSnap, HullCtx->VCtx->VDiskLogPrefix);
+                brs = NGcOpt::TBarriersEssence::Create(HullCtx, std::move(*BarriersMemViewSnap));
+                BarriersMemViewSnap.reset();
             }
 
-            // build handoff map (use LevelSnap by ref)
-            Hmp->BuildMap(LevelSnap, It);
+            if constexpr (std::is_same_v<TKey, TKeyLogoBlob>) {
+                Y_VERIFY_S(LevelSnap, HullCtx->VCtx->VDiskLogPrefix);
+                Hmp->BuildMap(*LevelSnap, It);
+                LevelSnapIt.ConstructInPlace(HullCtx, &*LevelSnap);
+                // The lookup pins Fresh, and LevelSnap keeps its appendices and SSTs alive.
+                LevelSnap->FreshSnap.ReleaseIndexRegistrations();
+            }
 
             if (Planner) {
                 Barriers = std::move(brs);
-                Planner->Prepare(Hmp, Barriers, &LevelSnap);
+                Planner->Prepare(Hmp, Barriers, LevelSnapIt.Get());
                 TThis::Become(&TThis::PlanFunc);
                 ctx.Send(ctx.SelfID, new TEvPlanQuantum);
             } else {
@@ -156,7 +145,7 @@ namespace NKikimr {
         // enter work state, prepare, and kick worker class
         void StartWork(const TActorContext& ctx, TIntrusivePtr<TBarriersSnapshot::TBarriersEssence> brs) {
             TThis::Become(&TThis::WorkFunc);
-            Worker.Prepare(Hmp, std::move(brs), &LevelSnap);
+            Worker.Prepare(Hmp, std::move(brs), LevelSnapIt.Get());
             MainCycle(ctx);
         }
 
@@ -434,14 +423,12 @@ namespace NKikimr {
             return NKikimrServices::TActivity::VDISK_COMPACTION;
         }
 
-        THullCompaction(THullCtxPtr hullCtx,
+        THullCompaction(const THullDs& hullDs,
                         const std::shared_ptr<TLevelIndexRunTimeCtx> &rtCtx,
                         THugeBlobCtxPtr hugeBlobCtx,
                         ui32 minHugeBlobInBytes,
                         TIntrusivePtr<TFreshSegment> freshSegment,
                         std::shared_ptr<TFreshSegmentSnapshot> freshSegmentSnap,
-                        std::optional<TBarriersSnapshot> &&barriersSnap,
-                        TLevelIndexSnapshot &&levelSnap,
                         const TIterator &it,
                         ui64 firstLsn,
                         ui64 lastLsn,
@@ -451,13 +438,11 @@ namespace NKikimr {
                         bool useThrottle,
                         bool planned = false)
             : TActorBootstrapped<TThis>()
-            , HullCtx(std::move(hullCtx))
+            , HullCtx(hullDs.HullCtx)
             , PDiskCtx(rtCtx->PDiskCtx)
             , LIActor(rtCtx->LevelIndex->LIActor)
             , FreshSegment(std::move(freshSegment))
             , FreshSegmentSnap(std::move(freshSegmentSnap))
-            , BarriersSnap(std::move(barriersSnap))
-            , LevelSnap(std::move(levelSnap))
             , Hmp(CreateHandoffMap<TKey, TMemRec>(HullCtx, rtCtx->RunHandoff, rtCtx->SkeletonId))
             , It(it)
             , Worker(HullCtx, PDiskCtx, hugeBlobCtx, minHugeBlobInBytes, rtCtx->LevelIndex, it,
@@ -466,6 +451,13 @@ namespace NKikimr {
             , SkeletonId(rtCtx->SkeletonId)
             , HugeKeeperId(rtCtx->HugeKeeperId)
         {
+            // Capture on the level index mailbox before the worker enters the batch pool.
+            if constexpr (!std::is_same_v<TKey, TKeyBlock>) {
+                BarriersMemViewSnap.emplace(hullDs.Barriers->GetMemViewSnapshot());
+            }
+            if constexpr (std::is_same_v<TKey, TKeyLogoBlob>) {
+                LevelSnap.emplace(rtCtx->LevelIndex->GetIndexSnapshot());
+            }
             if (!(bool)FreshSegment && useThrottle) {
                 Throttler = std::make_shared<TEventsQuoter>();
             }

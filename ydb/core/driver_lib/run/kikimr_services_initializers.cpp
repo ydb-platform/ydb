@@ -17,6 +17,7 @@
 #include <ydb/core/audit/heartbeat_actor/heartbeat_actor.h>
 
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/tx/datashard/hnsw/cache/cache.h>
 #include <ydb/core/base/bridge.h>
 #include <ydb/core/base/config_units.h>
 #include <ydb/core/base/counters.h>
@@ -208,6 +209,7 @@
 #include <ydb/library/aws_init/aws.h>
 
 #include <ydb/public/lib/deprecated/client/msgbus_client.h>
+#include <ydb/public/lib/ydb_cli/common/common.h>
 
 #include <ydb/core/ymq/actor/serviceid.h>
 
@@ -633,6 +635,18 @@ static TInterconnectSettings GetInterconnectSettings(const NKikimrConfig::TInter
         result.V2.MaxReadBufferSize = v2.GetMaxReadBufferSizeKB() << 10;
         result.V2.MinSerializeWindowSize = v2.GetMinSerializeWindowSizeKB() << 10;
         result.V2.MaxSerializeWindowSize = v2.GetMaxSerializeWindowSizeKB() << 10;
+        switch (v2.GetCompressionCodec()) {
+            case NKikimrConfig::TInterconnectConfig::TV2Config::NONE:
+                result.V2.CompressionCodec = TInterconnectSettings::TV2::ECompressionCodec::NONE;
+                break;
+            case NKikimrConfig::TInterconnectConfig::TV2Config::ZSTD:
+                result.V2.CompressionCodec = TInterconnectSettings::TV2::ECompressionCodec::ZSTD;
+                break;
+        }
+        result.V2.CompressionLevel = v2.GetCompressionLevel();
+        result.V2.CompressExternalDataChannel = v2.GetCompressExternalDataChannel();
+        result.V2.CompressionCrossDataCenterOnly = v2.GetCompressionCrossDataCenterOnly();
+        result.V2.CompressionMinSavingsPerMille = Min<ui32>(v2.GetCompressionMinSavingsPerMille(), 1000);
     }
 
     return result;
@@ -833,6 +847,17 @@ void TBasicServicesInitializer::InitializeServices(NActors::TActorSystemSetup* s
             icCommon->Settings = settings;
             icCommon->DestructorId = GetDestructActorID();
 
+            // A dynamic node takes its location from the registration; a node absent from the static table
+            // (e.g. with an external nameservice) has no known data center.
+            if (Config.GetDynamicNodeConfig().HasNodeInfo()) {
+                const auto& nodeInfo = Config.GetDynamicNodeConfig().GetNodeInfo();
+                if (nodeInfo.HasLocation()) {
+                    icCommon->LocalDataCenter = TNodeLocation(nodeInfo.GetLocation()).GetDataCenter();
+                }
+            } else if (const auto it = table->StaticNodeTable.find(NodeId); it != table->StaticNodeTable.end()) {
+                icCommon->LocalDataCenter = it->second.Location.GetDataCenter();
+            }
+
             if (settings.V2.Threads) {
                 // Create the shared v2 io_uring data-plane engine once, at startup, and publish it in Common.
                 // This is keyed on Threads, not on Settings.V2.Enable: Enable only gates handshake
@@ -1000,7 +1025,8 @@ void TBasicServicesInitializer::InitializeServices(NActors::TActorSystemSetup* s
                 const auto& bridge = Config.GetBridgeConfig();
                 std::optional<TString> bridgePileName;
 
-                if (Config.GetDynamicNodeConfig().HasNodeInfo()) {
+                const bool isDynamicNode = Config.GetDynamicNodeConfig().HasNodeInfo();
+                if (isDynamicNode) {
                     const auto& nodeInfo = Config.GetDynamicNodeConfig().GetNodeInfo();
                     Y_ABORT_UNLESS(nodeInfo.HasLocation());
                     bridgePileName = TNodeLocation(nodeInfo.GetLocation()).GetBridgePileName();
@@ -1010,12 +1036,19 @@ void TBasicServicesInitializer::InitializeServices(NActors::TActorSystemSetup* s
                     bridgePileName = it->second.Location.GetBridgePileName();
                 }
 
-                // pile name may be omitted for the implicit pile (the only one of the cluster converted from
-                // non-bridged one); pile id is resolved against local config here as there is no storage config yet,
-                // the actor will correct it when it gets one
+                // Resolve against local config until the connection checker receives the storage config.
                 const auto index = NBridge::ResolvePileIndex(bridge, bridgePileName);
-                Y_VERIFY_S(index, "can't resolve bridge pile for this node BridgePileName# "
-                    << bridgePileName.value_or("<none>"));
+                if (!index) {
+                    const char *setting = isDynamicNode ? "--bridge-pile-name" : "hosts[].location.bridge_pile_name";
+                    if (bridgePileName) {
+                        throw NYdb::NConsoleClient::TInitializationException()
+                            << "Bridge pile '" << *bridgePileName << "' for node " << NodeId
+                            << " is missing from bridge_config.piles. Check " << setting << " and the local bridge_config.";
+                    }
+                    throw NYdb::NConsoleClient::TInitializationException()
+                        << "Bridge pile is missing for node " << NodeId << ". Set " << setting
+                        << " to this node's pile name from bridge_config.piles.";
+                }
                 const auto selfBridgePileId = TBridgePileId::FromPileIndex(*index);
 
                 const TActorId actorId = MakeDistconfBridgeConnectionCheckerActorId();
@@ -1517,6 +1550,8 @@ void TSharedCacheInitializer::InitializeServices(
         const NKikimr::TAppData* appData) {
     const auto config = NSharedCache::ResolveSharedCacheConfig(Config);
 
+    setup->LocalServices.emplace_back(NDataShard::MakeHnswCacheId(),
+        TActorSetupCmd(NDataShard::CreateHnswCache(), TMailboxType::ReadAsFilled, appData->IOPoolId));
     auto* actor = NSharedCache::CreateSharedPageCache(config, appData->Counters);
     setup->LocalServices.emplace_back(NSharedCache::MakeSharedPageCacheId(0),
         TActorSetupCmd(actor, TMailboxType::ReadAsFilled, appData->UserPoolId));

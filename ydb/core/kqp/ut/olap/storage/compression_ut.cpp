@@ -195,7 +195,7 @@ Y_UNIT_TEST_SUITE(KqpOlapCompression) {
                 "pk_int", false));
         auto batch = NArrow::NConstruction::TRecordBatchConstructor(dataBuilders).BuildBatch(100000);
         testHelper.BulkUpsert(testTable, batch);
-        csController->WaitCompactions(TDuration::Seconds(10));
+        CompactColumnTable(testHelper.GetKikimr(), tableName);
         return GetVolumes(testHelper.GetKikimr(), tableName, { "pk_int" });
     }
 

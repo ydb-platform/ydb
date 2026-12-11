@@ -125,14 +125,30 @@ namespace NKikimr::NBsController::NBridgeStorage {
         const ui64 errorBytes = input.Copy.LastError ? input.Copy.LastError->size() : 0;
         const ui64 pileBytes = input.PileName ? input.PileName->size() : 0;
         const ui64 poolBytes = input.Pool ? input.Pool->name().size() : 0;
-        if (!budget.Fits(errorBytes) || !budget.Fits(pileBytes) || !budget.Fits(poolBytes) ||
-            !budget.Fits(errorBytes + pileBytes + poolBytes + 128)) {
+        const ui64 provisioningErrorBytes = input.BackupMember && input.BackupMember->Error ? input.BackupMember->Error->size() : 0;
+        if (!budget.Fits(provisioningErrorBytes) || !budget.Fits(errorBytes) || !budget.Fits(pileBytes) || !budget.Fits(poolBytes) ||
+            !budget.Fits(provisioningErrorBytes + errorBytes + pileBytes + poolBytes + 128)) {
             return false; // reject before copying an arbitrarily long upstream error
         }
         NKikimrBridge::TGroupSynchronization row;
         row.set_group_id(input.GroupId);
-        if (input.PhysicalGroupId) {
-            row.set_physical_group_id(*input.PhysicalGroupId);
+        if (const auto& member = input.BackupMember) {
+            row.set_virtual_group_id(*input.MemberGroupId);
+            row.set_virtual_group_state(NKikimrBlobStorage::EVirtualGroupState_Name(member->State));
+            if (member->BlobDepotId) {
+                row.set_blob_depot_id(*member->BlobDepotId);
+            }
+            if (member->DesiredRevision) {
+                row.set_desired_config_revision(*member->DesiredRevision);
+            }
+            if (member->AppliedRevision) {
+                row.set_applied_config_revision(*member->AppliedRevision);
+            }
+            if (member->Error) {
+                row.set_provisioning_error(*member->Error);
+            }
+        } else if (input.MemberGroupId) {
+            row.set_physical_group_id(*input.MemberGroupId);
         }
         if (input.Pool) {
             row.mutable_storage_pool()->CopyFrom(*input.Pool);
@@ -210,6 +226,12 @@ namespace NKikimr::NBsController {
         auto copy = NBridgeStorage::ObserveCopy(context);
         if (copy.Part && copy.CurrentGeneration && copy.State != NKikimrBridge::NOT_REQUIRED) {
             const auto partId = TGroupId::FromProto(copy.Part, &NKikimrBridge::TGroupState::TPile::GetGroupId);
+            if (copy.State == NKikimrBridge::SYNCED && TGroupID(partId).ConfigurationType() == EGroupConfigurationType::Virtual) {
+                const auto member = GroupLookup.find(partId);
+                if (member != GroupLookup.end() && member->second->IsBackupPileMemberAwaitingConfig()) {
+                    copy.State = NKikimrBridge::PENDING;
+                }
+            }
             if (const auto it = BridgeSyncState.find(partId); it != BridgeSyncState.end() && it->second.Stage == copy.Part->GetStage()) {
                 copy.LastError = &it->second.LastError;
                 copy.LastErrorTimestamp = it->second.LastErrorTimestamp;
@@ -453,6 +475,10 @@ namespace NKikimr::NBsController {
                 return true;
             }
             physical = actual->ID.GetRawId();
+            if (actual->IsBackupPileMember()) {
+                placement.insert(actual->BridgePileId);
+                return true;
+            }
             if (actual->VDisksInGroup.empty()) {
                 return true;
             }
@@ -469,18 +495,26 @@ namespace NKikimr::NBsController {
             }
             return true;
         };
+        const bool countBackupConfigs = query.GetView() == TQuery::PILES &&
+            std::ranges::any_of(piles, [](const auto* pile) { return pile->Type == NKikimrBridge::BACKUP; });
+        std::map<TBridgePileId, ui64> pendingBackupConfigs;
         ui64 unattributedPools = 0;
         const bool scopedDatabase = query.GetView() == TQuery::DATABASES && query.GetFilterPools();
         for (const auto& poolId : selected) {
             const auto& pool = StoragePools.at(poolId);
+            if (pool.BackupPileName && query.GetView() != TQuery::GROUPS) {
+                continue; // these pools back the infrastructure and do not own databases
+            }
+            const TPathId path(pool.SchemeshardId.GetOrElse(0), pool.PathItemId.GetOrElse(0));
+            const bool known = path.OwnerId && path.LocalPathId;
+            const bool unattributed = !known && query.GetView() == TQuery::PILES;
             TOwnerSummary* owner = nullptr;
-            if (query.GetView() != TQuery::GROUPS) {
-                const TPathId path(pool.SchemeshardId.GetOrElse(0), pool.PathItemId.GetOrElse(0));
-                const bool known = path.OwnerId && path.LocalPathId;
-                if (!known && query.GetView() == TQuery::PILES) {
-                    ++unattributedPools;
-                    continue; // a pool without an owner is not a database
+            if (unattributed) {
+                ++unattributedPools;
+                if (!countBackupConfigs) {
+                    continue;
                 }
+            } else if (query.GetView() != TQuery::GROUPS) {
                 // A database selected by path already supplies its complete pool list.
                 const auto ownerPath = known && (!scopedDatabase || query.GetGroupByStoragePool()) ? path : TPathId(0, 0);
                 const auto fallbackPool = query.GetGroupByStoragePool() || (!known && !scopedDatabase)
@@ -518,7 +552,13 @@ namespace NKikimr::NBsController {
                     return fail(Ydb::StatusIds::PRECONDITION_FAILED, TString(LimitError));
                 }
                 const auto* group = FindGroup(it->second);
-                if (!group || ((group->BridgePileId || group->VirtualGroupState) && !group->BridgeGroupInfo)) {
+                if (group && countBackupConfigs && group->IsBackupPileMember()) {
+                    const auto* pile = BridgeInfo->FindPile(group->BridgePileId);
+                    if (pile && (!group->BlobDepotId || group->BackupAppliedRevision.GetOrElse(0) < pile->BackupConfigRevision)) {
+                        ++pendingBackupConfigs[group->BridgePileId];
+                    }
+                }
+                if (!group || unattributed || ((group->BridgePileId || group->VirtualGroupState) && !group->BridgeGroupInfo)) {
                     continue;
                 }
                 const NBridgeStorage::TGroupContext context(group->BridgeGroupInfo ? &group->BridgeGroupInfo->GetBridgeGroupState() : nullptr);
@@ -568,10 +608,17 @@ namespace NKikimr::NBsController {
                             CopyPool(poolId, pool.Name, &reportedPool);
                             poolFilled = true;
                         }
-                        const auto physical = !pool.BridgeMode ? ordinaryPhysical :
+                        const auto memberId = !pool.BridgeMode ? ordinaryPhysical :
                             copy.Part ? std::optional<ui32>(copy.Part->GetGroupId()) : std::nullopt;
-                        if (!NBridgeStorage::AppendGroup({group->ID.GetRawId(), physical, &reportedPool,
-                                                          pile ? std::optional<TStringBuf>(pile->Name) : std::nullopt, copy}, budget, *report.MutableGroups())) {
+                        NBridgeStorage::TGroupRow row{group->ID.GetRawId(), memberId, &reportedPool,
+                            pile ? std::optional<TStringBuf>(pile->Name) : std::nullopt, copy};
+                        if (const auto* member = memberId && TGroupID(*memberId).ConfigurationType() == EGroupConfigurationType::Virtual
+                                ? FindGroup(TGroupId::FromValue(*memberId)) : nullptr; member && member->IsBackupPileMember()) {
+                            row.BackupMember = NBridgeStorage::TBackupMember{*member->VirtualGroupState, member->BlobDepotId,
+                                pile ? MakeMaybe(pile->BackupConfigRevision) : Nothing(), member->BackupAppliedRevision,
+                                member->ErrorReason.Get()};
+                        }
+                        if (!NBridgeStorage::AppendGroup(row, budget, *report.MutableGroups())) {
                             return fail(Ydb::StatusIds::PRECONDITION_FAILED, TString(LimitError));
                         }
                     }
@@ -693,6 +740,7 @@ namespace NKikimr::NBsController {
                 }
                 NKikimrBridge::TPileSynchronization row;
                 row.set_pile_name(pile->Name);
+                row.set_pending_backup_configs(pendingBackupConfigs[pile->BridgePileId]);
                 databaseCounts[pile->BridgePileId].ToProto(row.mutable_databases());
                 if (reportBridgeDatabases) {
                     bridgeDatabaseCounts[pile->BridgePileId].ToProto(row.mutable_bridge_databases());

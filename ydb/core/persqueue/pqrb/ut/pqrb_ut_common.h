@@ -85,6 +85,9 @@ struct TBalancerUpdate {
     TString Path;
     TString Database;
     TMaybe<NKikimrPQ::TMirrorPartitionConfig> MirrorFrom;
+    absl::flat_hash_map<TString, bool> ReplicateOffsets;
+    absl::flat_hash_map<ui32, NKikimrPQ::ETopicPartitionStatus> PartitionStatuses;
+    TMaybe<ui64> ReplicatedConfigVersion;
 };
 
 inline ui32 NextBalancerVersion() {
@@ -116,6 +119,9 @@ inline void SendBalancerUpdate(TTestContext& tc, TBalancerUpdate params) {
         part->SetGroup(p.second.second);
         part->SetTabletId(p.second.first);
         part->SetStatus(::NKikimrPQ::ETopicPartitionStatus::Active);
+        if (auto it = params.PartitionStatuses.find(p.first); it != params.PartitionStatuses.end()) {
+            part->SetStatus(it->second);
+        }
         if (auto it = params.ParentPartitionIds.find(p.first); it != params.ParentPartitionIds.end()) {
             for (auto parent : it->second) {
                 part->AddParentPartitionIds(parent);
@@ -129,7 +135,7 @@ inline void SendBalancerUpdate(TTestContext& tc, TBalancerUpdate params) {
 
         tabletIds.insert(p.second.first);
         auto* pp = record.MutableTabletConfig()->AddPartitions();
-        pp->SetStatus(::NKikimrPQ::ETopicPartitionStatus::Active);
+        pp->SetStatus(part->GetStatus());
     }
     for (auto tabletId : params.ExtraTablets) {
         tabletIds.insert(tabletId);
@@ -150,6 +156,9 @@ inline void SendBalancerUpdate(TTestContext& tc, TBalancerUpdate params) {
     if (params.Database) {
         record.MutableTabletConfig()->SetYdbDatabasePath(params.Database);
     }
+    if (params.ReplicatedConfigVersion) {
+        record.MutableTabletConfig()->SetReplicatedConfigVersion(*params.ReplicatedConfigVersion);
+    }
     if (params.MirrorFrom) {
         record.MutableTabletConfig()->MutablePartitionConfig()->MutableMirrorFrom()->CopyFrom(*params.MirrorFrom);
     }
@@ -164,6 +173,12 @@ inline void SendBalancerUpdate(TTestContext& tc, TBalancerUpdate params) {
             if (params.ReceiveAttemptIdPeriodMs) {
                 consumer->SetReadRequestAttemptIdPeriodMs(params.ReceiveAttemptIdPeriodMs);
             }
+        }
+    }
+
+    for (auto& consumer : *record.MutableTabletConfig()->MutableConsumers()) {
+        if (auto it = params.ReplicateOffsets.find(consumer.GetName()); it != params.ReplicateOffsets.end()) {
+            consumer.SetReplicateOffsets(it->second);
         }
     }
 

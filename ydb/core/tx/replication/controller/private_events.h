@@ -7,12 +7,14 @@
 #include <ydb/core/scheme/scheme_pathid.h>
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
 #include <ydb/core/tx/replication/common/worker_id.h>
+#include <ydb/core/tx/tx_proxy/proxy.h>
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 
 #include <util/generic/hash.h>
 
 #include <optional>
+#include <variant>
 
 namespace NKikimr::NReplication::NController {
 
@@ -25,7 +27,6 @@ struct TEvPrivate {
         EvDropStreamResult,
         EvDropDstResult,
         EvDropReplication,
-        EvResolveTenantResult,
         EvUpdateTenantNodes,
         EvProcessQueues,
         EvResolveSecretResult,
@@ -48,6 +49,7 @@ struct TEvPrivate {
         EvCancelCreateStream,
         EvCancelDropStream,
         EvExpireWorkerLag,
+        EvRetryCommit,
 
         EvEnd,
     };
@@ -187,18 +189,6 @@ struct TEvPrivate {
         TString ToString() const override;
     };
 
-    struct TEvResolveTenantResult: public TEventLocal<TEvResolveTenantResult, EvResolveTenantResult> {
-        const ui64 ReplicationId;
-        const TString Tenant;
-        const bool Success;
-
-        explicit TEvResolveTenantResult(ui64 rid, const TString& tenant);
-        explicit TEvResolveTenantResult(ui64 rid, bool success);
-        TString ToString() const override;
-
-        bool IsSuccess() const;
-    };
-
     struct TEvUpdateTenantNodes: public TEventLocal<TEvUpdateTenantNodes, EvUpdateTenantNodes> {
         const TString Tenant;
 
@@ -207,6 +197,23 @@ struct TEvPrivate {
     };
 
     struct TEvExpireWorkerLag: public TEventLocal<TEvExpireWorkerLag, EvExpireWorkerLag> {};
+
+    struct TEvRetryCommit: public TEventLocal<TEvRetryCommit, EvRetryCommit> {
+        enum class EKind {
+            Index,
+            TargetFlush,
+            Global,
+        };
+
+        const EKind Kind;
+        TEvTxUserProxy::TEvProposeTransactionStatus::TPtr Status;
+
+        explicit TEvRetryCommit(EKind kind, TEvTxUserProxy::TEvProposeTransactionStatus::TPtr status)
+            : Kind(kind)
+            , Status(std::move(status))
+        {
+        }
+    };
 
     struct TEvProcessQueues: public TEventLocal<TEvProcessQueues, EvProcessQueues> {
     };
@@ -300,7 +307,10 @@ struct TEvPrivate {
     };
 
     struct TEvDescribeTargetsResult: public TEventLocal<TEvDescribeTargetsResult, EvDescribeTargetsResult> {
-        using TResult = THashMap<ui64, std::optional<NYdb::NTable::TDescribeTableResult>>;
+        using TTableResult = std::optional<NYdb::NTable::TDescribeTableResult>;
+        using TTopicLagMs = std::optional<ui64>;
+        using TTargetResult = std::variant<TTableResult, TTopicLagMs>;
+        using TResult = THashMap<ui64, TTargetResult>;
 
         const TActorId Sender;
         const ui64 ReplicationId;

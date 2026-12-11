@@ -1458,6 +1458,7 @@ void TMultiDeltaReader::Reset(bool withFreq, bool sign) {
     Sign = sign;
     OneLeft = false;
     Started = false;
+    NextItem = {};
 }
 
 void TMultiDeltaReader::Add(bool added, TDeltaReader* rdr) {

@@ -21,7 +21,7 @@ from threading import Lock
 import pytest
 import yatest.common
 import cyson
-from library.python import resource
+from library.python.func import memoize
 
 import logging
 import getpass
@@ -38,9 +38,6 @@ UNDEFINED_SANITIZER_IGNORE_STRINGS = [
     "Failed to find UDF function",
     "Module not loaded for script type"
 ]
-
-FEATURES = json.loads(resource.find('yql/essentials/data/language/features.json'))
-LANGVER = json.loads(resource.find('yql/essentials/data/language/langver.json'))
 
 
 def get_param(name, default=None):
@@ -575,26 +572,35 @@ def is_xfail(cfg, filename=''):
     )
 
 
-def get_langver(cfg):
-    def decode(langver):
-        if langver == 'max':
-            return LANGVER['max']
-        if langver == 'unknown':
-            return None
-        return langver
+@memoize()
+def _load_langver_data(name):
+    path = 'yql/essentials/data/language/' + name
+    try:
+        with open(yatest.common.source_path(path)) as stream:
+            return json.load(stream)
+    except IOError as error:
+        raise RuntimeError('langver in .cfg requires DATA(arcadia/{}) in the test ya.make: {}'.format(path, error))
 
-    def resolve(alias):
-        if alias in FEATURES:
-            return FEATURES[alias]["min_langver"]
-        if alias[0].isdigit():
-            return alias
+
+def get_langver(cfg):
+    alias = next((item[1] for item in cfg if item[0] == 'langver'), None)
+    if alias is None:
+        return None
+
+    versions = _load_langver_data('langver.json')
+    if alias and alias[0].isdigit():
+        return alias
+
+    features = _load_langver_data('features.json')
+    if alias not in features:
         raise ValueError('Bad alias ' + alias)
 
-    return next((
-        decode(resolve(item[1]))
-        for item in cfg
-        if item[0] == 'langver'
-    ), None)
+    langver = features[alias]['min_langver']
+    if langver == 'max':
+        return versions['max']
+    if langver == 'unknown':
+        return None
+    return langver
 
 
 def get_envs(cfg):

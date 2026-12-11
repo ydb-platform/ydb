@@ -19,11 +19,14 @@ SRCS(
     type_ann_yql.cpp
     type_ann_yql_aggregation.cpp
     type_ann_yql_flatten.cpp
+    type_ann_yql_projection.cpp
+    type_ann_yql_without.cpp
     type_ann_match_recognize.cpp
     type_ann_impl.cpp
 )
 
 PEERDIR(
+    contrib/libs/re2
     yql/essentials/ast
     yql/essentials/minikql
     yql/essentials/utils
@@ -44,6 +47,9 @@ PEERDIR(
     library/cpp/yson/node
 )
 
-PEERDIR_FROM_POLICY(ALLOW classifieds/vsdwh/tools/ci/jobs/yql_udf/parser)
+PEERDIR_FROM_POLICY(
+    ALLOW
+    classifieds/vsdwh/tools/ci/jobs/yql_udf/parser
+)
 
 END()

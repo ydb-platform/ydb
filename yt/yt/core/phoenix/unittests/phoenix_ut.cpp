@@ -1,8 +1,10 @@
 #include <gtest/gtest.h>
 
+#include <yt/yt/core/ytree/fluent.h>
 #include <yt/yt/core/ytree/serialize.h>
 #include <yt/yt/core/ytree/ypath_client.h>
 
+#include <yt/yt/core/phoenix/descriptors.h>
 #include <yt/yt/core/phoenix/schemas.h>
 #include <yt/yt/core/phoenix/type_registry.h>
 #include <yt/yt/core/phoenix/type_decl.h>
@@ -144,7 +146,6 @@ void TDerivedStruct::RegisterMetadata(auto&& registrar)
 
 PHOENIX_DEFINE_TYPE(TDerivedStruct); // <- TRegisterTypeDescriptor() for BaseStruct is not called yet
 PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TDerivedStruct);
-
 PHOENIX_DEFINE_TYPE(TBaseStruct);
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -711,9 +712,12 @@ void S::RegisterMetadata(auto&& registrar)
 {
     PHOENIX_REGISTER_FIELD(1, A);
 
-    registrar.template VirtualField<2>("B", [] (TThis* /*this_*/, auto& context) {
-        Load<int>(context);
-    })
+    registrar.VirtualField(
+        /*tag*/ 2,
+        "B",
+        [] (TThis* /*this_*/, auto& context) {
+            Load<int>(context);
+        })
         .BeforeVersion(RemoveB)();
 
     PHOENIX_REGISTER_FIELD(3, C,
@@ -788,6 +792,512 @@ TEST(TPhoenixTest, YsonDumpableDerived)
     auto ysonStr = ConvertToYsonString(s);
     auto canonicalYsonStr = TYsonString(std::string("{A=123;B=456}"));
     EXPECT_TRUE(AreNodesEqual(ConvertToNode(ysonStr), ConvertToNode(canonicalYsonStr)));
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+namespace NYsonDumpFields {
+
+struct TInner
+{
+    int X = 0;
+
+    PHOENIX_DECLARE_TYPE(TInner, 0xcac8f39d);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TInner);
+};
+
+void TInner::RegisterMetadata(auto&& registrar)
+{
+    PHOENIX_REGISTER_FIELD(1, X);
+}
+
+PHOENIX_DEFINE_TYPE(TInner);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TInner);
+
+struct TCustom
+    : public TInner
+{
+    int Value = 10;
+
+    void Save(auto& context) const
+    {
+        NYT::Save(context, Value);
+    }
+
+    void Load(auto& context)
+    {
+        NYT::Load(context, Value);
+    }
+};
+
+void Serialize(const TCustom& value, IYsonConsumer* consumer)
+{
+    consumer->OnStringScalar(Format("custom-%v", value.Value));
+}
+
+void Serialize(const TCustom* value, IYsonConsumer* consumer)
+{
+    consumer->OnStringScalar(Format("custom-ref-%v", value->Value));
+}
+
+struct TFailing
+    : public TCustom
+{ };
+
+void Serialize(const TFailing& /*value*/, IYsonConsumer* consumer)
+{
+    consumer->OnBeginMap();
+    consumer->OnKeyedItem("partial");
+    THROW_ERROR_EXCEPTION("Dump failed");
+}
+
+struct TFields
+{
+    int Plain = 1;
+    TInner Inner{.X = 2};
+    std::optional<int> Present = 3;
+    std::optional<int> Absent;
+    std::vector<TInner> Vector{{.X = 4}, {.X = 5}};
+    std::map<int, std::string> Map{{6, "six"}};
+    std::pair<int, std::string> Pair{7, "seven"};
+    std::vector<bool> Bits{true, false};
+    TCustom Custom;
+    std::optional<TFailing> Failing;
+    TYsonString NullYson;
+    int Virtual = 8;
+
+    int Property = 9;
+
+    PHOENIX_DECLARE_TYPE(TFields, 0x62cb9df4);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TFields);
+};
+
+void TFields::RegisterMetadata(auto&& registrar)
+{
+    PHOENIX_REGISTER_FIELD(1, Plain);
+    PHOENIX_REGISTER_FIELD(2, Inner);
+    PHOENIX_REGISTER_FIELD(3, Present);
+    PHOENIX_REGISTER_FIELD(4, Absent);
+    PHOENIX_REGISTER_FIELD(5, Vector);
+    PHOENIX_REGISTER_FIELD(6, Map);
+    PHOENIX_REGISTER_FIELD(7, Pair);
+    PHOENIX_REGISTER_FIELD(8, Bits);
+    PHOENIX_REGISTER_FIELD(13, Custom);
+    PHOENIX_REGISTER_FIELD(14, Failing);
+    PHOENIX_REGISTER_FIELD(15, NullYson);
+    registrar.PropertyField(
+        /*tag*/ 10,
+        "Property",
+        &TThis::Property,
+        [] (TThis* this_, int value) {
+            this_->Property = value;
+        })();
+    registrar.VirtualField(
+        /*tag*/ 11,
+        "Virtual",
+        [] (TThis* this_, auto& context) {
+            this_->Virtual = Load<int>(context);
+        },
+        [] (const TThis* this_, auto& context) {
+            NYT::Save(context, this_->Virtual);
+        })();
+    registrar.VirtualField(
+        /*tag*/ 12,
+        "LoadOnly",
+        [] (TThis* /*this_*/, auto& context) {
+            Load<int>(context);
+        })
+        .BeforeVersion(1)
+        .YsonDumper([] (const TThis* this_, IYsonConsumer* consumer) {
+            NYTree::Serialize(this_->Virtual, consumer);
+        })
+        .SinceVersion(0)();
+}
+
+PHOENIX_DEFINE_TYPE(TFields);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TFields);
+
+struct TFailingVirtual
+{
+    int Value = 0;
+
+    PHOENIX_DECLARE_TYPE(TFailingVirtual, 0x6cad3f82);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TFailingVirtual);
+};
+
+void TFailingVirtual::RegisterMetadata(auto&& registrar)
+{
+    registrar.VirtualField(
+        /*tag*/ 1,
+        "FailingVirtual",
+        [] (TThis* this_, auto& context) {
+            this_->Value = Load<int>(context);
+        },
+        [] (const TThis* this_, auto& context) {
+            NYT::Save(context, this_->Value);
+        })
+        .YsonDumper([] (const TThis* /*this_*/, IYsonConsumer* consumer) {
+            Serialize(TFailing(), consumer);
+        })();
+}
+
+PHOENIX_DEFINE_TYPE(TFailingVirtual);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TFailingVirtual);
+
+struct TDeferredVirtual
+{
+    PHOENIX_DECLARE_TYPE(TDeferredVirtual, 0x8e51a6cf);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TDeferredVirtual);
+};
+
+void TDeferredVirtual::RegisterMetadata(auto&& registrar)
+{
+    registrar.VirtualField(
+        /*tag*/ 1,
+        "Virtual",
+        [] (TThis* /*this_*/, auto& /*context*/) { })
+        .YsonDumper([] (const TThis* /*this_*/, IYsonConsumer* consumer) {
+            NYTree::Serialize(1, consumer);
+        })
+        .YsonDumper([value = std::make_unique<int>(2)] (const TThis* /*this_*/, IYsonConsumer* consumer) {
+            NYTree::Serialize(*value, consumer);
+        })();
+
+    static_cast<void>(registrar.VirtualField(
+        /*tag*/ 2,
+        "Unfinalized",
+        [] (TThis* /*this_*/, auto& /*context*/) { })
+        .YsonDumper([] (const TThis* /*this_*/, IYsonConsumer* consumer) {
+            NYTree::Serialize(3, consumer);
+        }));
+}
+
+PHOENIX_DEFINE_TYPE(TDeferredVirtual);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TDeferredVirtual);
+
+} // namespace NYsonDumpFields
+
+TEST(TPhoenixTest, YsonSerializePointerOverload)
+{
+    const NYsonDumpFields::TCustom custom;
+    auto yson = BuildYsonStringFluently()
+        .Do([&] (TFluentAny fluent) {
+            Serialize(&custom, fluent.GetConsumer());
+        });
+    EXPECT_EQ(ConvertTo<std::string>(yson), "custom-ref-10");
+}
+
+TEST(TPhoenixTest, YsonDumpableFields)
+{
+    using namespace NYsonDumpFields;
+
+    auto node = ConvertToNode(ConvertToYsonString(TFields()));
+    auto canonicalNode = BuildYsonNodeFluently()
+        .BeginMap()
+            .Item("Plain").Value(1)
+            .Item("Inner").BeginMap()
+                .Item("X").Value(2)
+            .EndMap()
+            .Item("Present").Value(3)
+            .Item("Absent").Entity()
+            .Item("Vector").BeginList()
+                .Item().BeginMap()
+                    .Item("X").Value(4)
+                .EndMap()
+                .Item().BeginMap()
+                    .Item("X").Value(5)
+                .EndMap()
+            .EndList()
+            .Item("Map").BeginMap()
+                .Item("6").Value("six")
+            .EndMap()
+            .Item("Pair").BeginList()
+                .Item().Value(7)
+                .Item().Value("seven")
+            .EndList()
+            .Item("Bits").BeginList()
+                .Item().Value(true)
+                .Item().Value(false)
+            .EndList()
+            .Item("Custom").Value("custom-10")
+            .Item("Failing").Entity()
+            .Item("NullYson").Entity()
+            .Item("Property").Value(9)
+            .Item("LoadOnly").Value(8)
+        .EndMap();
+
+    EXPECT_TRUE(AreNodesEqual(node, canonicalNode))
+        << ConvertToYsonString(node, EYsonFormat::Text).ToString();
+}
+
+TEST(TPhoenixTest, YsonDumpableFieldError)
+{
+    NYsonDumpFields::TFields fields;
+    fields.Failing.emplace();
+
+    EXPECT_THROW_MESSAGE_HAS_SUBSTR(
+        ConvertToYsonString(fields),
+        TErrorException,
+        "Error dumping field \"Failing\" to YSON");
+    EXPECT_THROW_MESSAGE_HAS_SUBSTR(
+        ConvertToYsonString(fields),
+        TErrorException,
+        "Dump failed");
+}
+
+TEST(TPhoenixTest, YsonDumpableVirtualFieldFinalization)
+{
+    EXPECT_TRUE(AreNodesEqual(
+        ConvertToNode(ConvertToYsonString(NYsonDumpFields::TDeferredVirtual())),
+        BuildYsonNodeFluently()
+            .BeginMap()
+                .Item("Virtual").Value(2)
+            .EndMap()));
+}
+
+TEST(TPhoenixTest, YsonDumpableVirtualFieldError)
+{
+    NYsonDumpFields::TFailingVirtual value;
+    value.Value = 42;
+    auto restored = Deserialize<NYsonDumpFields::TFailingVirtual>(Serialize(value));
+    EXPECT_EQ(restored.Value, 42);
+
+    EXPECT_THROW_MESSAGE_HAS_SUBSTR(
+        ConvertToYsonString(value),
+        TErrorException,
+        "Error dumping field \"FailingVirtual\" to YSON");
+    EXPECT_THROW_MESSAGE_HAS_SUBSTR(
+        ConvertToYsonString(value),
+        TErrorException,
+        "Dump failed");
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+namespace NYsonDumpVirtual {
+
+struct TRoot
+{
+    int A = 1;
+
+    virtual ~TRoot() = default;
+
+    PHOENIX_DECLARE_TYPE(TRoot, 0x9dbfee58);
+    PHOENIX_DECLARE_YSON_DUMPABLE_VIRTUAL_MIXIN(TRoot);
+};
+
+void TRoot::RegisterMetadata(auto&& registrar)
+{
+    PHOENIX_REGISTER_FIELD(1, A);
+}
+
+PHOENIX_DEFINE_TYPE(TRoot);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TRoot);
+
+struct TDerived
+    : public TRoot
+{
+    int B = 2;
+
+    PHOENIX_DECLARE_TYPE(TDerived, 0x62719946);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TDerived);
+};
+
+void TDerived::RegisterMetadata(auto&& registrar)
+{
+    registrar.template BaseType<TRoot>();
+
+    PHOENIX_REGISTER_FIELD(1, B);
+}
+
+PHOENIX_DEFINE_TYPE(TDerived);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TDerived);
+
+struct TDerivedWithoutMixin
+    : public TRoot
+{
+    int C = 3;
+
+    PHOENIX_DECLARE_TYPE(TDerivedWithoutMixin, 0x976848d4);
+};
+
+void TDerivedWithoutMixin::RegisterMetadata(auto&& registrar)
+{
+    registrar.template BaseType<TRoot>();
+
+    PHOENIX_REGISTER_FIELD(1, C);
+}
+
+PHOENIX_DEFINE_TYPE(TDerivedWithoutMixin);
+
+struct TDerivedWithVirtualBase
+    : public TRoot
+{
+    int B = 2;
+
+    PHOENIX_DECLARE_TYPE(TDerivedWithVirtualBase, 0x650469bf);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TDerivedWithVirtualBase);
+};
+
+void TDerivedWithVirtualBase::RegisterMetadata(auto&& registrar)
+{
+    registrar.VirtualField(
+        /*tag*/ 1,
+        "Base",
+        [] (TThis* this_, auto& context) {
+            this_->TRoot::Load(context);
+        },
+        [] (const TThis* this_, auto& context) {
+            this_->TRoot::Save(context);
+        })
+        .YsonDumper([] (const TThis* this_, IYsonConsumer* consumer) {
+            consumer->OnBeginMap();
+            NDetail::YsonSerializeFieldsImpl(static_cast<const TRoot*>(this_), consumer);
+            consumer->OnEndMap();
+        })();
+    PHOENIX_REGISTER_FIELD(2, B);
+}
+
+PHOENIX_DEFINE_TYPE(TDerivedWithVirtualBase);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TDerivedWithVirtualBase);
+
+struct TAnotherRoot
+{
+    int C = 3;
+
+    virtual ~TAnotherRoot() = default;
+
+    PHOENIX_DECLARE_TYPE(TAnotherRoot, 0x78b03c9e);
+    PHOENIX_DECLARE_YSON_DUMPABLE_VIRTUAL_MIXIN(TAnotherRoot);
+};
+
+void TAnotherRoot::RegisterMetadata(auto&& registrar)
+{
+    PHOENIX_REGISTER_FIELD(1, C);
+}
+
+PHOENIX_DEFINE_TYPE(TAnotherRoot);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TAnotherRoot);
+
+struct TMultipleBases
+    : public TRoot
+    , public TAnotherRoot
+{
+    PHOENIX_DECLARE_TYPE(TMultipleBases, 0x54eac38f);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TMultipleBases);
+};
+
+void TMultipleBases::RegisterMetadata(auto&& registrar)
+{
+    registrar.template BaseType<TRoot>();
+    registrar.template BaseType<TAnotherRoot>();
+}
+
+PHOENIX_DEFINE_TYPE(TMultipleBases);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TMultipleBases);
+
+template <class T>
+struct TMultipleBasesTemplate
+    : public TRoot
+    , public TAnotherRoot
+{
+    PHOENIX_DECLARE_TEMPLATE_TYPE(TMultipleBasesTemplate, 0xb7af2d40);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_TEMPLATE_MIXIN(TMultipleBasesTemplate);
+};
+
+template <class T>
+void TMultipleBasesTemplate<T>::RegisterMetadata(auto&& registrar)
+{
+    registrar.template BaseType<TRoot>();
+    registrar.template BaseType<TAnotherRoot>();
+}
+
+PHOENIX_DEFINE_TEMPLATE_TYPE(TMultipleBasesTemplate, (_));
+
+template <class T>
+void CheckMultipleBasesDump()
+{
+    T value;
+    auto expected = BuildYsonNodeFluently()
+        .BeginMap()
+            .Item("A").Value(1)
+            .Item("C").Value(3)
+        .EndMap();
+    EXPECT_TRUE(AreNodesEqual(
+        ConvertToNode(ConvertToYsonString(static_cast<const TRoot&>(value))),
+        expected));
+    EXPECT_TRUE(AreNodesEqual(
+        ConvertToNode(ConvertToYsonString(static_cast<const TAnotherRoot&>(value))),
+        expected));
+
+    struct TWithoutMixin
+        : public T
+    {
+        int D = 4;
+    };
+
+    TWithoutMixin withoutMixin;
+    EXPECT_THROW_MESSAGE_HAS_SUBSTR(
+        ConvertToYsonString(static_cast<const TRoot&>(withoutMixin)),
+        TErrorException,
+        "lacks YSON dumpable mixin");
+    EXPECT_THROW_MESSAGE_HAS_SUBSTR(
+        ConvertToYsonString(static_cast<const TAnotherRoot&>(withoutMixin)),
+        TErrorException,
+        "lacks YSON dumpable mixin");
+}
+
+} // namespace NYsonDumpVirtual
+
+TEST(TPhoenixTest, YsonDumpableMultipleBases)
+{
+    NYsonDumpVirtual::CheckMultipleBasesDump<NYsonDumpVirtual::TMultipleBases>();
+}
+
+TEST(TPhoenixTest, YsonDumpableMultipleBasesTemplate)
+{
+    NYsonDumpVirtual::CheckMultipleBasesDump<NYsonDumpVirtual::TMultipleBasesTemplate<int>>();
+}
+
+TEST(TPhoenixTest, YsonDumpableVirtualBase)
+{
+    using namespace NYsonDumpVirtual;
+
+    TDerivedWithVirtualBase value;
+    value.A = 17;
+    value.B = 23;
+    auto restored = Deserialize<TDerivedWithVirtualBase>(Serialize(value));
+    EXPECT_EQ(restored.A, 17);
+    EXPECT_EQ(restored.B, 23);
+    EXPECT_TRUE(TDerivedWithVirtualBase::GetTypeDescriptor().BaseTypeTags().empty());
+
+    const TRoot& root = restored;
+    EXPECT_TRUE(AreNodesEqual(
+        ConvertToNode(ConvertToYsonString(root)),
+        BuildYsonNodeFluently()
+            .BeginMap()
+                .Item("Base").BeginMap()
+                    .Item("A").Value(17)
+                .EndMap()
+                .Item("B").Value(23)
+            .EndMap()));
+}
+
+TEST(TPhoenixTest, YsonDumpableVirtual)
+{
+    using namespace NYsonDumpVirtual;
+
+    TDerived derived;
+    const TRoot& root = derived;
+    EXPECT_TRUE(AreNodesEqual(
+        ConvertToNode(ConvertToYsonString(root)),
+        ConvertToNode(TYsonString(TStringBuf("{A=1;B=2}")))));
+
+    TDerivedWithoutMixin derivedWithoutMixin;
+    EXPECT_THROW_MESSAGE_HAS_SUBSTR(
+        ConvertToYsonString(static_cast<const TRoot&>(derivedWithoutMixin)),
+        TErrorException,
+        "lacks YSON dumpable mixin");
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -899,9 +1409,12 @@ struct S
 
 void S::RegisterMetadata(auto&& registrar)
 {
-    registrar.template VirtualField<1>("a", [] (TThis* this_, auto& context) {
-        this_->A = Load<int>(context);
-    })();
+    registrar.VirtualField(
+        /*tag*/ 1,
+        "a",
+        [] (TThis* this_, auto& context) {
+            this_->A = Load<int>(context);
+        })();
 }
 
 PHOENIX_DEFINE_TYPE(S);
@@ -935,11 +1448,15 @@ struct S
 
 void S::RegisterMetadata(auto&& registrar)
 {
-    registrar.template VirtualField<1>("a", [] (TThis* this_, auto& context) {
-        this_->A = Load<int>(context);
-    }, [] (const TThis* this_, auto& context) {
-        NYT::Save(context, this_->A);
-    })();
+    registrar.VirtualField(
+        /*tag*/ 1,
+        "a",
+        [] (TThis* this_, auto& context) {
+            this_->A = Load<int>(context);
+        },
+        [] (const TThis* this_, auto& context) {
+            NYT::Save(context, this_->A);
+        })();
 }
 
 PHOENIX_DEFINE_TYPE(S);
@@ -1052,7 +1569,6 @@ public:
         return SetACount_;
     }
 
-    // Persisted as its decimal representation.
     int C = 0;
 
 private:
@@ -1065,15 +1581,26 @@ private:
 
 void TWithAccessors::RegisterMetadata(auto&& registrar)
 {
-    registrar.template PropertyField<1, &TThis::GetA, &TThis::SetA>("A")();
-    registrar.template PropertyField<2, &TThis::GetB, &TThis::SetB>("B")();
-    registrar.template PropertyField<3,
-        [] (const TThis* this_) {
-            return std::to_string(this_->C);
+    registrar.PropertyField(
+        /*tag*/ 1,
+        "A",
+        &TThis::GetA,
+        &TThis::SetA)();
+    registrar.PropertyField(
+        /*tag*/ 2,
+        "B",
+        &TThis::GetB,
+        &TThis::SetB)();
+    auto prefix = std::string("property-");
+    registrar.PropertyField(
+        /*tag*/ 3,
+        "C",
+        [prefix] (const TThis* this_) {
+            return prefix + std::to_string(this_->C);
         },
-        [] (TThis* this_, std::string value) {
-            this_->C = std::stoi(value);
-        }>("C")();
+        [prefix] (TThis* this_, std::string value) {
+            this_->C = std::stoi(value.substr(prefix.size()));
+        })();
 }
 
 PHOENIX_DEFINE_TYPE(TWithAccessors);
@@ -1113,7 +1640,7 @@ TEST(TPhoenixTest, PropertyField)
     TPlain plain;
     plain.A = 123;
     plain.B = {"x", "y"};
-    plain.C = "456";
+    plain.C = "property-456";
     EXPECT_EQ(Serialize(plain), buffer);
 
     auto s2 = Deserialize<TWithAccessors>(buffer);
@@ -1121,6 +1648,33 @@ TEST(TPhoenixTest, PropertyField)
     EXPECT_EQ(s2.GetB(), (std::vector<std::string>{"x", "y"}));
     EXPECT_EQ(s2.C, 456);
     EXPECT_EQ(s2.GetSetACount(), 1);
+}
+
+TEST(TPhoenixTest, PropertyFieldCompatLoad)
+{
+    using namespace NPropertyField;
+
+    auto typeSchema = New<TTypeSchema>();
+    typeSchema->Tag = TWithAccessors::TypeTag;
+    for (auto tag : {3, 1, 2}) {
+        auto fieldSchema = New<TFieldSchema>();
+        fieldSchema->Tag = TFieldTag(tag);
+        typeSchema->Fields.push_back(std::move(fieldSchema));
+    }
+    auto schema = New<TUniverseSchema>();
+    schema->Types.push_back(std::move(typeSchema));
+    EXPECT_TRUE(NDetail::ComputeUniverseLoadSchedule(schema));
+
+    auto buffer = MakeBuffer([] (auto& context) {
+        Save(context, std::string("property-456"));
+        Save(context, 123);
+        Save(context, std::vector<std::string>{"x", "y"});
+    });
+    auto restored = Deserialize<TWithAccessors>(buffer, /*version*/ 0, schema);
+    EXPECT_EQ(restored.GetA(), 123);
+    EXPECT_EQ(restored.GetB(), (std::vector<std::string>{"x", "y"}));
+    EXPECT_EQ(restored.C, 456);
+    EXPECT_EQ(restored.GetSetACount(), 1);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1178,18 +1732,26 @@ void S::RegisterMetadata(auto&& registrar)
         .InVersions(IsOddVersion)
         .template Serializer<TMarkedSerializer>());
 
-    registrar.template VirtualField<4>("D", [] (TThis* this_, auto& context) {
-        this_->D = Load<int>(context);
-    }, [] (const TThis* this_, auto& context) {
-        NYT::Save(context, this_->D);
-    })
+    registrar.VirtualField(
+        /*tag*/ 4,
+        "D",
+        [] (TThis* this_, auto& context) {
+            this_->D = Load<int>(context);
+        },
+        [] (const TThis* this_, auto& context) {
+            NYT::Save(context, this_->D);
+        })
         .BeforeVersion(RemoveBD)();
 
-    registrar.template VirtualField<5>("E", [] (TThis* this_, auto& context) {
-        this_->E = Load<int>(context);
-    }, [] (const TThis* this_, auto& context) {
-        NYT::Save(context, this_->E);
-    })
+    registrar.VirtualField(
+        /*tag*/ 5,
+        "E",
+        [] (TThis* this_, auto& context) {
+            this_->E = Load<int>(context);
+        },
+        [] (const TThis* this_, auto& context) {
+            NYT::Save(context, this_->E);
+        })
         .InVersions(IsOddVersion)();
 }
 
@@ -1792,7 +2354,7 @@ struct B
 
 void B::RegisterMetadata(auto&& registrar)
 {
-    registrar.template Field<1, &B::V>("v")();
+    registrar.template Field<&B::V>(/*tag*/ 1, "v")();
 }
 
 PHOENIX_DEFINE_TYPE(B);
@@ -1850,7 +2412,7 @@ struct B
 
 void B::RegisterMetadata(auto&& registrar)
 {
-    registrar.template Field<1, &B::V>("v")();
+    registrar.template Field<&B::V>(/*tag*/ 1, "v")();
     PHOENIX_REGISTER_FIELD(2, W);
 }
 

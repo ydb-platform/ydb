@@ -365,20 +365,18 @@ bool TController::RenderMonitoring(TStringStream& out, ui64 replicationId, ui32 
     {
         auto table = makeTable("Replications", {"ID", "Path ID", "Database", "State", "Desired state",
             "Credentials ready", "Availability period", "Source offset mismatch", "Lag",
-            "Targets", "Next target ID", "Committed version", "Deferred alter", "DB resolve attempts left", "Issue"});
+            "Targets", "Next target ID", "Committed version", "Deferred alter", "Issue"});
         for (auto id : SortedKeys(Replications)) {
             if (!matches(id)) {
                 continue;
             }
             const auto& replication = *Replications.at(id);
             auto committed = CommittedVersions.find(id);
-            auto unresolved = UnresolvedDatabaseReplications.find(id);
             table.Row(id, replication.GetPathId(), replication.GetDatabase(), replication.GetState(),
                 replication.GetDesiredState(), replication.IsCredentialsReady(), AvailabilityPeriod(replication.GetConfig()),
                 ReplicationsWithSourceOffsetMismatch.contains(id), Lag(replication.GetLag()), replication.GetTargets().size(),
                 replication.GetNextTargetId(), committed == CommittedVersions.end() ? "unknown" : ToString(committed->second),
-                DeferredAlters.contains(id), unresolved == UnresolvedDatabaseReplications.end() ? "resolved" : ToString(ui32(unresolved->second)),
-                replication.GetIssue());
+                DeferredAlters.contains(id), replication.GetIssue());
         }
     }
     {
@@ -738,8 +736,7 @@ bool TController::OnRenderAppHtmlPage(NMon::TEvRemoteHttpInfo::TPtr ev, const TA
     const bool refresh = cgi.Get("refresh") == "15";
     TStringStream out;
     Header(out, TabletID(), SelfId().NodeId(), Executor()->Generation(),
-        CurrentStateFunc() == &TThis::StateWork ? "Working"
-            : CurrentStateFunc() == &TThis::StateDatabaseResolve ? "Resolving databases" : "Initializing",
+        CurrentStateFunc() == &TThis::StateWork ? "Working" : "Initializing",
         false, replicationId, refresh, page);
     if (!validId) {
         out << "<p class='rc-error'>Invalid replication ID. Enter an unsigned integer.</p>";

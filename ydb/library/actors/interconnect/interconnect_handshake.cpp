@@ -23,7 +23,9 @@
 
 #include <google/protobuf/text_format.h>
 
+#include <algorithm>
 #include <limits>
+#include <optional>
 #include <variant>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NActorsServices::INTERCONNECT
@@ -53,6 +55,22 @@ namespace NActors {
                 }
             }
         };
+
+        // Each endpoint applies its own CompressionCrossDataCenterOnly setting. Only the data_center labels are
+        // compared, so nodes with equal labels in different bridge piles count as local.
+        bool IsCompressionAllowedByLocation(const TInterconnectProxyCommon& common,
+                const std::optional<TString>& peerDataCenter) {
+            if (!common.Settings.V2.CompressionCrossDataCenterOnly) {
+                return true;
+            }
+            const std::optional<TString>& localDataCenter = common.LocalDataCenter;
+            return localDataCenter && *localDataCenter && peerDataCenter && *peerDataCenter &&
+                *localDataCenter != *peerDataCenter;
+        }
+
+        bool IsCompressionZstdEnabled(const TInterconnectProxyCommon& common) {
+            return common.Settings.V2.CompressionCodec == TInterconnectSettings::TV2::ECompressionCodec::ZSTD;
+        }
     }
 
     class THandshakeActor
@@ -360,6 +378,7 @@ namespace NActors {
         ui64 NextPacketToPeer = 0;
         TMaybe<ui64> NextPacketFromPeer; // will be obtained from incoming initial packet
         TString PeerHostName;
+        std::optional<TString> PeerDataCenter; // outgoing handshake only, from the proxy's node info
         TString PeerAddr;
         TConnection MainChannel;
         TConnection ExternalDataChannel;
@@ -391,7 +410,8 @@ namespace NActors {
 
     public:
         THandshakeActor(TInterconnectProxyCommon::TPtr common, const TActorId& self, const TActorId& peer,
-                        ui32 nodeId, ui64 nextPacket, TString peerHostName, TSessionParams params)
+                        ui32 nodeId, ui64 nextPacket, TString peerHostName, TSessionParams params,
+                        std::optional<TString> peerDataCenter)
             : TActorCoroImpl(UsePooledStack<StackSize>(), true)
             , Common(std::move(common))
             , SelfVirtualId(self)
@@ -399,6 +419,7 @@ namespace NActors {
             , PeerNodeId(nodeId)
             , NextPacketToPeer(nextPacket)
             , PeerHostName(std::move(peerHostName))
+            , PeerDataCenter(std::move(peerDataCenter))
             , MainChannel(this, nullptr)
             , ExternalDataChannel(this, nullptr)
             , HandshakeKind("outgoing handshake")
@@ -1088,6 +1109,16 @@ namespace NActors {
                     Common->Settings.EncryptionMode == EEncryptionMode::DISABLED &&
                     Common->UringEngineV2;
                 request.SetRequestSessionV2(requestSessionV2);
+                // compression is a v2-only feature; the reply is checked against exactly what is offered here
+                const bool offerCompressionZstd = requestSessionV2 && IsCompressionZstdEnabled(*Common) &&
+                    IsCompressionAllowedByLocation(*Common, PeerDataCenter);
+                const bool offerXdcCompression = offerCompressionZstd &&
+                    Common->Settings.V2.CompressExternalDataChannel && Common->Settings.EnableExternalDataChannel;
+                if (offerCompressionZstd) {
+                    auto *offer = request.MutableCompressionOffer();
+                    offer->AddCodecs(NActorsInterconnect::COMPRESSION_CODEC_ZSTD);
+                    offer->SetExternalDataChannel(offerXdcCompression);
+                }
                 request.SetHandshakeId(*HandshakeId);
 
                 ui32 pending = 0;
@@ -1186,6 +1217,24 @@ namespace NActors {
                 Params.UseXdcShuffle = success.GetUseXdcShuffle();
                 Params.AllowDisablingPayloadChecksums = success.GetAllowDisablingPayloadChecksums();
                 Params.UseSessionV2 = success.GetUseSessionV2();
+                // an absent selection (older or unconfigured peer) means a plain session
+                if (success.HasCompressionSelection()) {
+                    const auto& selection = success.GetCompressionSelection();
+                    if (!success.GetUseSessionV2()) {
+                        generateError("CompressionSelection without UseSessionV2");
+                    } else if (selection.GetCodec() != NActorsInterconnect::COMPRESSION_CODEC_ZSTD) {
+                        generateError(TStringBuilder() << "unsupported compression codec selected by peer: "
+                            << NActorsInterconnect::ECompressionCodec_Name(selection.GetCodec()));
+                    } else if (!offerCompressionZstd) {
+                        generateError("peer selected ZSTD compression, which was not offered");
+                    } else if (selection.GetExternalDataChannel() && !offerXdcCompression) {
+                        generateError("peer selected external data channel compression, which was not offered");
+                    } else if (selection.GetExternalDataChannel() && !Params.UseExternalDataChannel) {
+                        generateError("peer selected external data channel compression without the external data channel");
+                    }
+                    Params.UseCompressionZstd = true;
+                    Params.UseXdcCompression = selection.GetExternalDataChannel();
+                }
                 // Kernel liveness mode is a local transport decision: it depends on whether this side
                 // configured keepalive/user-timeout on its own socket.
                 Params.UseKernelLiveness = MainChannel.IsKernelLivenessReady();
@@ -1478,6 +1527,21 @@ namespace NActors {
                 Params.UseSessionV2 = request.GetRequestSessionV2() &&
                     Common->Settings.V2.Enable && !Params.Encryption &&
                     Common->UringEngineV2;
+                // compression, too, needs both peers to opt in, and each of them applies its own location policy
+                if (Params.UseSessionV2 && request.HasCompressionOffer() && IsCompressionZstdEnabled(*Common)) {
+                    const auto& offer = request.GetCompressionOffer();
+                    const auto& codecs = offer.GetCodecs();
+                    const bool offeredZstd = std::find(codecs.begin(), codecs.end(),
+                        NActorsInterconnect::COMPRESSION_CODEC_ZSTD) != codecs.end();
+                    const std::optional<TString> peerDataCenter = peerNodeInfo
+                        ? peerNodeInfo->Location.GetDataCenter()
+                        : std::nullopt;
+                    if (offeredZstd && IsCompressionAllowedByLocation(*Common, peerDataCenter)) {
+                        Params.UseCompressionZstd = true;
+                        Params.UseXdcCompression = offer.GetExternalDataChannel() &&
+                            Common->Settings.V2.CompressExternalDataChannel && Params.UseExternalDataChannel;
+                    }
+                }
 
                 if (Params.UseExternalDataChannel) {
                     if (request.HasHandshakeId()) {
@@ -1563,6 +1627,11 @@ namespace NActors {
                     success.SetUseXdcShuffle(Params.UseXdcShuffle);
                     success.SetAllowDisablingPayloadChecksums(Params.AllowDisablingPayloadChecksums);
                     success.SetUseSessionV2(Params.UseSessionV2);
+                    if (Params.UseCompressionZstd) {
+                        auto *selection = success.MutableCompressionSelection();
+                        selection->SetCodec(NActorsInterconnect::COMPRESSION_CODEC_ZSTD);
+                        selection->SetExternalDataChannel(Params.UseXdcCompression);
+                    }
 
                     ui32 pending = 0;
                     auto& actors = Common->ConnectionCheckerActorIds;
@@ -2040,10 +2109,11 @@ namespace NActors {
 
     IActor* CreateOutgoingHandshakeActor(TInterconnectProxyCommon::TPtr common, const TActorId& self,
                                          const TActorId& peer, ui32 nodeId, ui64 nextPacket, TString peerHostName,
-                                         TSessionParams params) {
+                                         TSessionParams params, std::optional<TString> peerDataCenter) {
         THandshakeActorCreateTimer timer(common);
         return new TActorCoro(MakeHolder<THandshakeActor>(std::move(common), self, peer, nodeId, nextPacket,
-            std::move(peerHostName), std::move(params)), IActor::EActivityType::INTERCONNECT_HANDSHAKE);
+            std::move(peerHostName), std::move(params), std::move(peerDataCenter)),
+            IActor::EActivityType::INTERCONNECT_HANDSHAKE);
     }
 
     IActor* CreateIncomingHandshakeActor(TInterconnectProxyCommon::TPtr common, TSocketPtr socket) {

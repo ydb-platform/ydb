@@ -1189,17 +1189,23 @@ Arguments:
 
 `TestBit` returns `true/false`. The other functions return a copy of their first argument with the corresponding conversion.
 
-`TestBit` works the following way for the string argument:
+#### String arguments to TestBit {#testbit-strings}
 
-1. For the second argument (the number of the bit) the corresponding byte **from the beginning of the string** is chosen.
-2. Next, for the given byte the corresponding LSB is chosen.
+1. The second argument gives the bit index, which selects a byte from the start of the string.
+2. Within that byte, the bit is selected by counting from the least significant bit.
+
+By default, `TestBit` returns `Bool?` for `String` and `Utf8` arguments before language version 2026.03 and `Bool` starting with 2026.03.
+
+For missing `String?` and `Utf8?` values, the default result is `Just(false)` before 2026.03 and `NULL` starting with 2026.03.
+
+The [TestBitStringSemantics](../syntax/pragma/global.md#testbitstringsemantics) pragma overrides these defaults for string arguments.
 
 #### Examples
 
 ```yql
 SELECT
     TestBit(1u, 0), -- true
-    TestBit('ax', 12) -- true (second byte, fourth bit)
+    TestBit('ax', 12), -- true (second byte, fourth bit)
     SetBit(8u, 0); -- 9
 ```
 

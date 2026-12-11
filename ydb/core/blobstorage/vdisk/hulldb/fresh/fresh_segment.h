@@ -12,11 +12,22 @@
 
 namespace NKikimr {
 
+    enum class EFreshSnapshot {
+        Index,
+        Data,
+    };
+
     /////////////////////////////////////////////////////////////////////////
     // TFreshIndex forward declaration
     /////////////////////////////////////////////////////////////////////////
     template <class TKey, class TMemRec>
     class TFreshIndex;
+
+    template <class TKey, class TMemRec>
+    class TFreshIndexHandle;
+
+    template <class TKey, class TMemRec>
+    class TFreshIndexSnapshot;
 
 
     /////////////////////////////////////////////////////////////////////////
@@ -32,10 +43,7 @@ namespace NKikimr {
     class TFreshIndexAndDataSnapshot {
     public:
         using TFreshIndexAndData = ::NKikimr::TFreshIndexAndData<TKey, TMemRec>;
-        TFreshIndexAndDataSnapshot(const TIntrusivePtr<TFreshIndexAndData> &indexAndData)
-            : IndexAndData(indexAndData)
-            , SnapLsn(indexAndData->GetLastLsn())
-        {}
+        TFreshIndexAndDataSnapshot(const TIntrusivePtr<TFreshIndexAndData> &indexAndData, EFreshSnapshot mode);
         // for non-existen fresh segment
         TFreshIndexAndDataSnapshot() = default;
         TFreshIndexAndDataSnapshot(const TFreshIndexAndDataSnapshot &) = default;
@@ -49,10 +57,17 @@ namespace NKikimr {
 
         void Destroy() {
             IndexAndData.Drop();
+            ReleaseIndexRegistration();
+        }
+
+        void ReleaseIndexRegistration() {
+            IndexSnapshot.reset();
         }
 
     private:
+        class TBaseIterator;
         TIntrusivePtr<TFreshIndexAndData> IndexAndData;
+        std::shared_ptr<TFreshIndexSnapshot<TKey, TMemRec>> IndexSnapshot;
         ui64 SnapLsn = 0;
     };
 
@@ -66,6 +81,7 @@ namespace NKikimr {
         using TFreshIndex = ::NKikimr::TFreshIndex<TKey, TMemRec>;
 
         TFreshIndexAndData(THullCtxPtr hullCtx, std::shared_ptr<TRopeArena> arena);
+        ~TFreshIndexAndData();
 
         ui64 InPlaceSizeApproximation() const {
             ui64 index = (sizeof(TKey) + sizeof(TMemRec)) * Inserts + sizeof(TIdxDiskPlaceHolder);
@@ -93,10 +109,6 @@ namespace NKikimr {
         void GetOwnedChunks(TSet<TChunkIdx>& chunks) const;
         void GetHugeBlobs(TSet<TDiskPart> &hugeBlobs) const;
 
-        class TBaseIterator;
-        class TForwardIterator;
-        class TBackwardIterator;
-
         // FIXME: implement:
         // 0. Implement TRawIterator
         // 1. AddAppendix                                           DONE
@@ -110,19 +122,28 @@ namespace NKikimr {
         // 9. Check performance test (stored data < inserted)
 
     private:
+        friend class TFreshIndexAndDataSnapshot<TKey, TMemRec>;
+
         THullCtxPtr HullCtx;
-        std::unique_ptr<TFreshIndex> Index;
+        TIntrusivePtr<TFreshIndex> Index;
+        std::shared_ptr<TFreshIndexHandle<TKey, TMemRec>> IndexHandle;
 
-        static constexpr size_t RopeExtentSize = 4096;
-        using TRopeExtent = std::array<TRope, RopeExtentSize>;
+        struct TRopeData {
+            static constexpr size_t ExtentSize = 4096;
+            using TExtent = std::array<TRope, ExtentSize>;
 
-        // Track FreshData memory consumption
-        TMemoryConsumerWithDropOnDestroy FreshDataMemConsumer;
-        // arena for small-bounded data allocations
-        std::shared_ptr<TRopeArena> Arena;
-        // a list of extents; only the last one is being filled
-        TList<TRopeExtent> RopeExtents;
-        size_t LastRopeExtentSize = RopeExtentSize;
+            TRopeData(TVDiskContextPtr vctx, std::shared_ptr<TRopeArena> arena)
+                : MemConsumer(vctx->FreshData)
+                , Arena(std::move(arena))
+            {}
+
+            TMemoryConsumerWithDropOnDestroy MemConsumer;
+            std::shared_ptr<TRopeArena> Arena;
+            // Only the last extent accepts new ropes.
+            TList<TExtent> Extents;
+            size_t LastExtentSize = ExtentSize;
+        };
+        std::optional<TRopeData> RopeData;
 
         ui64 FirstLsn = ui64(-1);
         ui64 LastLsn = 0;
@@ -165,6 +186,10 @@ namespace NKikimr {
         void Destroy() {
             IndexAndDataSnap.Destroy();
             AppendixTreeSnap.Destroy();
+        }
+
+        void ReleaseIndexRegistration() {
+            IndexAndDataSnap.ReleaseIndexRegistration();
         }
 
     private:
@@ -317,8 +342,8 @@ namespace NKikimr {
         }
         const TSTreeCompactionStat &GetCompactionStat() const { return AppendixTree.GetCompactionStat(); }
         // Snapshot
-        TFreshSegmentSnapshot GetSnapshot() {
-            return TFreshSegmentSnapshot(TFreshIndexAndDataSnapshot(IndexAndData), AppendixTree.GetSnapshot());
+        TFreshSegmentSnapshot GetSnapshot(EFreshSnapshot mode = EFreshSnapshot::Data) {
+            return TFreshSegmentSnapshot(TFreshIndexAndDataSnapshot(IndexAndData, mode), AppendixTree.GetSnapshot());
         }
 
     private:

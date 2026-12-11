@@ -112,7 +112,7 @@ struct TMkqlCodecFixture {
     TIntrusivePtr<IFunctionRegistry> FunctionRegistry;
     TScopedAlloc Alloc;
     TTypeEnvironment Env;
-    TMemoryUsageInfo MemInfo;
+    TMemoryUsageHolder MemInfo;
     THolderFactory HolderFactory;
     NCommon::TCodecContext CodecCtx;
     TMkqlIOSpecs Specs;
@@ -200,7 +200,7 @@ struct TSkiffCodecFixture {
     TIntrusivePtr<IFunctionRegistry> FunctionRegistry;
     TScopedAlloc Alloc;
     TTypeEnvironment Env;
-    TMemoryUsageInfo MemInfo;
+    TMemoryUsageHolder MemInfo;
     THolderFactory HolderFactory;
     NCommon::TCodecContext CodecCtx;
 

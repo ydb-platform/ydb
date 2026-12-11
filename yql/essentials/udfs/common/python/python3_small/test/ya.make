@@ -8,4 +8,8 @@ DEPENDS(
     yql/essentials/udfs/common/python/python3_small/impl
 )
 
+DATA(
+    arcadia/yql/essentials/data/language/langver.json
+)
+
 END()

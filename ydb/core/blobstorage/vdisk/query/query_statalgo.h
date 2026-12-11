@@ -49,7 +49,7 @@ namespace NKikimr {
     void TraverseDbWithoutMerge(
             const TIntrusivePtr<THullCtx> &hullCtx,
             TAggr *aggr,
-            const ::NKikimr::TLevelIndexSnapshot<TKey, TMemRec> &snap)
+            ::NKikimr::TLevelIndexSnapshot<TKey, TMemRec> snap)
     {
         using TLevelSliceSnapshot = ::NKikimr::TLevelSliceSnapshot<TKey, TMemRec>;
         using TSstIterator = typename TLevelSliceSnapshot::TSstIterator;
@@ -59,9 +59,10 @@ namespace NKikimr {
         using TFreshSegmentSnapshot = ::NKikimr::TFreshSegmentSnapshot<TKey, TMemRec>;
 
         // Fresh Segment Traversal Function
-        auto traverseFreshSeg = [&] (const char *segName, const TFreshSegmentSnapshot &seg) {
+        auto traverseFreshSeg = [&] (const char *segName, TFreshSegmentSnapshot &seg) {
             using TIterator = typename TFreshSegmentSnapshot::TIteratorWOMerge;
             TIterator it(hullCtx, &seg);
+            seg.ReleaseIndexRegistration();
             it.SeekToFirst();
             while (it.Valid()) {
                 aggr->UpdateFresh(segName, it.GetUnmergedKey(), it.GetUnmergedMemRec());
@@ -377,10 +378,11 @@ namespace NKikimr {
             , Constraint(constraint)
         {
             FCurIt.ConstructInPlace(HullCtx, &Snapshot.FreshSnap.Cur);
-            FCurIt->SeekToFirst();
             FDregIt.ConstructInPlace(HullCtx, &Snapshot.FreshSnap.Dreg);
-            FDregIt->SeekToFirst();
             FOldIt.ConstructInPlace(HullCtx, &Snapshot.FreshSnap.Old);
+            Snapshot.FreshSnap.ReleaseIndexRegistrations();
+            FCurIt->SeekToFirst();
+            FDregIt->SeekToFirst();
             FOldIt->SeekToFirst();
 
             SstIt.ConstructInPlace(&Snapshot.SliceSnap);

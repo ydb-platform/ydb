@@ -100,7 +100,7 @@ namespace NActors {
         }
         EngineHandle = Proxy->Common->UringEngineV2->Register(Socket, SelfId(), Params.PeerScopeId,
             onDisconnectCallback, SelfId().NodeId() < Proxy->PeerNodeId, ClockSkew, PingRTT,
-            useXdc ? XdcSocket : TIntrusivePtr<NInterconnect::TStreamSocket>{});
+            useXdc ? XdcSocket : TIntrusivePtr<NInterconnect::TStreamSocket>{}, GetCompressionMode());
         if (!EngineHandle) {
             YDB_LOG_ERROR("V2 io_uring engine failed to register the connection",
                 {"logPrefix", LogPrefix},
@@ -258,6 +258,14 @@ namespace NActors {
         return std::nullopt;
     }
 
+    TV2CompressionMode TInterconnectSessionTCPv2::GetCompressionMode() const {
+        const bool useXdc = Params.UseExternalDataChannel && XdcSocket;
+        return TV2CompressionMode{
+            .Main = Params.UseCompressionZstd,
+            .Xdc = Params.UseCompressionZstd && Params.UseXdcCompression && useXdc,
+        };
+    }
+
     void TInterconnectSessionTCPv2::GenerateHttpInfo(NMon::TEvHttpInfoRes::TPtr& ev) {
         TStringOutput str(const_cast<TString&>(static_cast<NMon::TEvHttpInfoRes*>(ev->Get())->Answer));
         str << "<div class=\"panel panel-info\">"
@@ -267,6 +275,11 @@ namespace NActors {
         str << "<tr><td>EngineHandle</td><td>" << EngineHandle << "</td></tr>";
         str << "<tr><td>Subscribers.size()</td><td>" << Subscribers.size() << "</td></tr>";
         str << "<tr><td>Params.UseExternalDataChannel</td><td>" << Params.UseExternalDataChannel << "</td></tr>";
+        str << "<tr><td>Params.UseCompressionZstd</td><td>" << Params.UseCompressionZstd << "</td></tr>";
+        str << "<tr><td>Params.UseXdcCompression</td><td>" << Params.UseXdcCompression << "</td></tr>";
+        const TV2CompressionMode compression = GetCompressionMode();
+        str << "<tr><td>Compression</td><td>" << (compression.Xdc ? "zstd main+xdc" : compression.Main ? "zstd main" : "none")
+            << "</td></tr>";
         str << "</table>";
         str << "</div></div>";
         Proxy->Common->UringEngineV2->IssueMonRequest(EngineHandle, std::move(ev));

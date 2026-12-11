@@ -736,6 +736,8 @@ public:
                 future = DoMerge(op.Cast(), execCtx);
             } else if (auto op = opBase.Maybe<TYtPersist>()) {
                 future = DoPersist(op.Cast(), execCtx);
+            } else if (auto op = opBase.Maybe<TYtAlter>()) {
+                future = DoAlter(op.Cast(), execCtx);
             } else if (auto op = opBase.Maybe<TYtMap>()) {
                 future = DoMap(op.Cast(), execCtx, ctx);
             } else if (auto op = opBase.Maybe<TYtReduce>()) {
@@ -3672,7 +3674,7 @@ private:
     {
         TScopedAlloc alloc(__LOCATION__);
         alloc.SetLimit(execCtx->Options_.Config()->DefaultCalcMemoryLimit.Get().GetOrElse(0));
-        TMemoryUsageInfo memInfo("Pull");
+        TMemoryUsageHolder memInfo("Pull");
         TTypeEnvironment env(alloc);
         THolderFactory holderFactory(alloc.Ref(), memInfo, execCtx->FunctionRegistry_);
         NCommon::TCodecContext codecCtx(env, *execCtx->FunctionRegistry_, &holderFactory);
@@ -4196,6 +4198,26 @@ private:
 
                 return MakeFuture();
             }
+        });
+    }
+
+    TFuture<void> DoAlter(TYtAlter, const TExecContext<TRunOptions>::TPtr& execCtx) {
+        YQL_ENSURE(execCtx->InputTables_.size() == 1);
+        YQL_ENSURE(execCtx->OutTables_.size() == 1);
+        return execCtx->Session_->Async([execCtx]() {
+            YQL_LOG_CTX_ROOT_SESSION_SCOPE(execCtx->LogCtx_);
+            const auto entry = execCtx->GetEntry();
+            execCtx->QueryCacheItem.reset();
+            auto& out = execCtx->OutTables_.front();
+            entry->DeleteAtFinalize(out.Path);
+            execCtx->PrepareSecureTmpFolder();
+            entry->CreateDefaultTmpFolder();
+            CreateParents({out.Path}, entry->CacheTx);
+            entry->Tx->Copy(execCtx->InputTables_.front().Name, out.Path, TCopyOptions().Force(true));
+
+            const auto nativeYtTypeCompatibility = execCtx->Options_.Config()->NativeYtTypeCompatibility.Get(execCtx->Cluster_).GetOrElse(NTCF_LEGACY);
+            const auto schema = RowSpecToYTSchema(out.Spec[YqlRowSpecAttribute], nativeYtTypeCompatibility);
+            entry->Tx->AlterTable(out.Path, TAlterTableOptions().Schema(schema));
         });
     }
 
@@ -5992,7 +6014,7 @@ private:
 
                 switch (format) {
                     case IDataProvider::EResultFormat::Skiff: {
-                        TMemoryUsageInfo memInfo("Calc");
+                        TMemoryUsageHolder memInfo("Calc");
                         THolderFactory holderFactory(alloc.Ref(), memInfo, execCtx->FunctionRegistry_);
                         TCodecContext codecCtx(builder.GetTypeEnvironment(), *execCtx->FunctionRegistry_, &holderFactory);
 
@@ -6093,7 +6115,7 @@ private:
 
                 TScopedAlloc alloc(__LOCATION__);
                 alloc.SetLimit(execCtx->Options_.Config()->DefaultCalcMemoryLimit.Get().GetOrElse(0));
-                TMemoryUsageInfo memInfo("Calc");
+                TMemoryUsageHolder memInfo("Calc");
                 TTypeEnvironment env(alloc);
                 THolderFactory holderFactory(alloc.Ref(), memInfo, execCtx->FunctionRegistry_);
 
@@ -6391,6 +6413,8 @@ private:
         } else if (op.Maybe<TYtPersist>()) {
             return TOperationProgress::EOpBlockStatus::None;
         } else if (op.Maybe<TYtMerge>()) {
+            return TOperationProgress::EOpBlockStatus::None;
+        } else if (op.Maybe<TYtAlter>()) {
             return TOperationProgress::EOpBlockStatus::None;
         } else if (op.Maybe<TYtTouch>()) {
             return TOperationProgress::EOpBlockStatus::None;

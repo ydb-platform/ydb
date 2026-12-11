@@ -39,6 +39,7 @@ public:
     );
 
     NThreading::TFuture<void> DiscoveryCompleted() const;
+    void RefreshDiscovery();
 
     void SignalDiscoveryCompleted();
     void InitCredentials(std::shared_ptr<ICredentialsProviderFactory> credentialsProviderFactory);

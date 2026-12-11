@@ -71,7 +71,66 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         ev->Database = "/Root/this/db/does/not/exist";
         auto result = BasicTest(ev.release());
         Cerr << result.ShortDebugString() << Endl;
-        UNIT_ASSERT_VALUES_EQUAL(result.issue_log().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(result.issue_log_size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(result.self_check_result(), Ydb::Monitoring::SelfCheck_Result::SelfCheck_Result_UNSPECIFIED);
+        UNIT_ASSERT_VALUES_EQUAL(result.issue_log(0).status(), Ydb::Monitoring::StatusFlag::GREY);
+        UNIT_ASSERT_VALUES_EQUAL(result.issue_log(0).message(), "Database does not exist");
+    }
+
+    void CheckHcResultHasIssueWithMessage(const Ydb::Monitoring::SelfCheckResult& result, const TString& type,
+        Ydb::Monitoring::StatusFlag::Status status, const TString& message);
+
+    void CheckDatabaseSchemeCacheNavigateFailure(bool timeout) {
+        const TString database = "/Root/this/db/does/not/exist";
+        TPortManager portManager;
+        const auto settings = TServerSettings(portManager.GetPort(2134))
+            .SetDomainName("Root")
+            .SetUseRealThreads(false);
+        TServer server(settings);
+        auto& runtime = *server.GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        bool intercepted = false;
+        auto observer = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(
+            [&](auto&& response) {
+                for (auto& entry : response->Get()->Request->ResultSet) {
+                    if (CanonizePath(entry.Path) == database) {
+                        intercepted = true;
+                        if (timeout) {
+                            response.Reset();
+                            return;
+                        }
+                        entry.Status = TSchemeCacheNavigate::EStatus::LookupError;
+                    }
+                }
+            });
+
+        auto ev = std::make_unique<NHealthCheck::TEvSelfCheckRequest>();
+        ev->Database = database;
+        ev->Request.set_return_verbose_status(true);
+        if (timeout) {
+            ev->Request.mutable_operation_params()->mutable_operation_timeout()->set_seconds(5);
+        }
+        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, ev.release(), 0));
+
+        TAutoPtr<IEventHandle> handle;
+        const auto* response = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle, TDuration::Minutes(2));
+        UNIT_ASSERT(response);
+        const auto& result = response->Result;
+        UNIT_ASSERT_VALUES_EQUAL(result.self_check_result(), Ydb::Monitoring::SelfCheck::EMERGENCY);
+        UNIT_ASSERT_VALUES_EQUAL(result.database_status_size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(result.database_status(0).overall(), Ydb::Monitoring::StatusFlag::RED);
+        UNIT_ASSERT(intercepted);
+        CheckHcResultHasIssueWithMessage(result, "DATABASE", Ydb::Monitoring::StatusFlag::RED, timeout
+            ? "SchemeCache could not navigate the requested database: Timeout"
+            : "SchemeCache could not navigate the requested database: LookupError");
+    }
+
+    Y_UNIT_TEST(DatabaseSchemeCacheNavigateFails) {
+        CheckDatabaseSchemeCacheNavigateFailure(false);
+    }
+
+    Y_UNIT_TEST(DatabaseSchemeCacheNavigateTimeout) {
+        CheckDatabaseSchemeCacheNavigateFailure(true);
     }
 
     const int GROUP_START_ID = 0x80000000;
@@ -1726,6 +1785,60 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
             ui64 hiveId = domains->GetHive();
             entry.DomainInfo->Params.SetHive(hiveId);
         }
+    }
+
+    void CheckSpecificServerlessSharedDatabaseNavigateFailure(bool timeout) {
+        bool intercepted = false;
+        TPortManager portManager;
+        const auto settings = TServerSettings(portManager.GetPort(2134))
+            .SetDomainName("Root")
+            .SetUseRealThreads(false);
+        TServer server(settings);
+        auto& runtime = *server.GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+
+        auto observer = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySetResult>([&](auto& response) {
+            auto& entry = response->Get()->Request->ResultSet.front();
+            if (entry.TableId.PathId == SHARED_DOMAIN_KEY) {
+                intercepted = true;
+                if (timeout) {
+                    response.Reset();
+                    return;
+                }
+                entry.Status = TSchemeCacheNavigate::EStatus::PathErrorUnknown;
+            } else {
+                ChangeNavigateKeyResultServerless(&response, NKikimrSubDomains::EServerlessComputeResourcesModeShared, runtime);
+            }
+        });
+
+        auto request = std::make_unique<NHealthCheck::TEvSelfCheckRequest>();
+        request->Database = "/Root/serverless";
+        request->Request.set_return_verbose_status(true);
+        if (timeout) {
+            request->Request.mutable_operation_params()->mutable_operation_timeout()->set_seconds(5);
+        }
+        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, request.release(), 0));
+
+        TAutoPtr<IEventHandle> handle;
+        const auto* response = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle, TDuration::Minutes(2));
+        UNIT_ASSERT(response);
+        UNIT_ASSERT(intercepted);
+        const auto& result = response->Result;
+        UNIT_ASSERT_VALUES_EQUAL(result.self_check_result(), Ydb::Monitoring::SelfCheck::EMERGENCY);
+        UNIT_ASSERT_VALUES_EQUAL(result.database_status_size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(result.database_status(0).name(), "/Root/serverless");
+        UNIT_ASSERT_VALUES_EQUAL(result.database_status(0).overall(), Ydb::Monitoring::StatusFlag::RED);
+        CheckHcResultHasIssueWithMessage(result, "DATABASE", Ydb::Monitoring::StatusFlag::RED, timeout
+            ? "SchemeCache could not navigate the shared database: Timeout"
+            : "SchemeCache could not navigate the shared database: PathErrorUnknown");
+    }
+
+    Y_UNIT_TEST(SpecificServerlessSharedDatabaseNavigateFails) {
+        CheckSpecificServerlessSharedDatabaseNavigateFailure(false);
+    }
+
+    Y_UNIT_TEST(SpecificServerlessSharedDatabaseNavigateTimeout) {
+        CheckSpecificServerlessSharedDatabaseNavigateFailure(true);
     }
 
     void ChangeDescribeSchemeResultServerless(NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult::TPtr* ev) {

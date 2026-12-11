@@ -3685,7 +3685,9 @@ Y_UNIT_TEST_SUITE(KqpJsonIndexes) {
     }
 
     TTtlNotAllowedIndexTestConfig MakeJsonTtlNotAllowedConfig(TKikimrRunner& kikimr) {
-        const bool compact = kikimr.GetTestServer().GetRuntime()->GetAppData(0).FeatureFlags.GetEnableCompactFulltextIndex();
+        const auto& featureFlags = kikimr.GetTestServer().GetRuntime()->GetAppData(0).FeatureFlags;
+        const bool compact = featureFlags.GetEnableCompactFulltextIndex();
+        const bool ttlAllowed = compact && featureFlags.GetEnableFulltextIndexTtl();
         const char* enumType = compact ? "EIndexTypeGlobalJsonCompact" : "EIndexTypeGlobalJson";
         return {
             .TextColumnType = "Json",
@@ -3695,6 +3697,7 @@ Y_UNIT_TEST_SUITE(KqpJsonIndexes) {
                     GLOBAL USING json ON (Text);
             )",
             .ExpectedError = std::format("Table with {} index doesn't support TTL", enumType),
+            .TtlAllowed = ttlAllowed,
         };
     }
 

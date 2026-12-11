@@ -664,6 +664,8 @@ namespace NActors {
         void ShiftDisconnectWindow(TMonotonic now);
 
         std::optional<TString> PeerBridgePileName;
+        // data_center label of the peer location, used by the outgoing handshake for CompressionCrossDataCenterOnly
+        std::optional<TString> PeerDataCenter;
     };
 
 }

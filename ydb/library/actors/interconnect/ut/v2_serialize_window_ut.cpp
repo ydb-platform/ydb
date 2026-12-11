@@ -68,6 +68,23 @@ Y_UNIT_TEST_SUITE(InterconnectV2SerializeWindow) {
         UNIT_ASSERT_VALUES_EQUAL(window.GetXdcSize(), xdcBefore - MinWindow);
     }
 
+    Y_UNIT_TEST(PipelinedCompressedWritesRecoverWindow) {
+        TSerializeWindow window(MinWindow, 2 * MinWindow, /*hasXdc=*/true);
+        for (bool xdc : {false, true}) {
+            const auto target = [&] { return xdc ? window.GetXdcSize() : window.GetMainSize(); };
+            window.CompleteWrite(64, 128, xdc, 2 * MinWindow);
+            UNIT_ASSERT_VALUES_EQUAL(target(), MinWindow);
+
+            // A half-window batch on its own gives no signal to grow.
+            window.CompleteWrite(128, 128, xdc, MinWindow / 2);
+            UNIT_ASSERT_VALUES_EQUAL(target(), MinWindow);
+
+            // The same write succeeds while the next half-window batch is already queued.
+            window.CompleteWrite(128, 128, xdc, MinWindow);
+            UNIT_ASSERT_VALUES_EQUAL(target(), 2 * MinWindow);
+        }
+    }
+
     Y_UNIT_TEST(FullTargetWriteGrowsBack) {
         TSerializeWindow window(MinWindow, MaxWindow);
         window.CompleteWrite(MinWindow, MaxWindow, /*xdc=*/ false);

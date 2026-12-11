@@ -600,7 +600,7 @@ def _prepare_deps_configure(unit: ymake.Unit) -> None:
     pm = _create_pm(unit)
     pj = pm.load_package_json_from_dir(pm.sources_path)
     from lib.nots.package_manager.common_config import common_config_inputs
-    from lib.nots.package_manager.utils import b_rooted, build_ws_config_path, s_rooted
+    from lib.nots.package_manager.utils import b_rooted, s_rooted
 
     local_cli = unit.get_subst("TS_LOCAL_CLI") == "yes"
     use_hermetic_node_modules = _use_hermetic_node_modules(unit)
@@ -637,9 +637,8 @@ def _prepare_deps_configure(unit: ymake.Unit) -> None:
 
     local_peers = pm.get_local_peers_from_package_json(pj, settings)
     if local_peers:
+        # The primary peer output provides the prepared workspace catalogs.
         unit.onpeerdir(local_peers)
-        # build_workspace imports catalogs from prepared direct peer workspaces.
-        ins.extend(b_rooted(build_ws_config_path(peer)) for peer in local_peers)
         if use_hermetic_node_modules:
             # The cached injected snapshot must contain built workspace peers,
             # not their source/pre-build state.

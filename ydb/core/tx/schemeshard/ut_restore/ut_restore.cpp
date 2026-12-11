@@ -8041,6 +8041,27 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         TestImportChangefeeds({{"Table", pkType, countChangefeed, addedScheme, maxPartitions}}, enableDataShardDirectPartImport);
     }
 
+    Y_UNIT_TEST(ImportLegacyContinuousBackupChangefeed) {
+        const auto addLegacyArchive = [](auto& bucket, const TString& pkType, const TString& table) {
+            AddedScheme(bucket, pkType, table);
+            // Keep a user feed whose name has the same suffix as the backup stream.
+            for (const auto& [name, format] : {std::pair{"20261201173517Z_continuousBackupImpl", ""},
+                                               std::pair{"app_continuousBackupImpl", "format: FORMAT_JSON"}}) {
+                NAttr::TAttributes attrs;
+                attrs.emplace(NAttr::EKeys::TOPIC_DESCRIPTION, "retention_period { seconds: 86400 }");
+                const auto description = Sprintf(R"(name: "%s" mode: MODE_UPDATES state: STATE_ENABLED %s)", name, format);
+                bucket.emplace("/" + table + "/" + name, GenerateTestData({EPathTypeCdcStream, description, std::move(attrs)}));
+            }
+            return [table](TTestBasicRuntime& runtime) {
+                const auto result = DescribePath(runtime, "/MyRoot/" + table);
+                const auto& streams = result.GetPathDescription().GetTable().GetCdcStreams();
+                UNIT_ASSERT_VALUES_EQUAL(streams.size(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(streams.Get(0).GetName(), "app_continuousBackupImpl");
+            };
+        };
+        TestImportChangefeeds(false, 0, addLegacyArchive, "UINT32");
+    }
+
     Y_UNIT_TEST_FLAG(ReplicaImportChangefeeds, EnableDataShardDirectPartImport) {
         TestImportChangefeeds({{"Table", "UTF8", 1, AddedScheme, 3}},
             EnableDataShardDirectPartImport, "", Ydb::StatusIds::SUCCESS, true);
@@ -8161,6 +8182,12 @@ Y_UNIT_TEST_SUITE(TImportTests) {
 
         TestCreateCdcStreams(env, runtime, txId, "/MyRoot", 3, isShouldSuccess);
 
+        TestCreateContinuousBackup(runtime, ++txId, "/MyRoot", R"(
+            TableName: "Original"
+            ContinuousBackupDescription { StreamName: "20261201173517Z_continuousBackupImpl" }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
         TestExport(runtime, ++txId, "/MyRoot", Sprintf(R"(
             ExportToS3Settings {
               endpoint: "localhost:%d"
@@ -8173,6 +8200,11 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         )", port));
         env.TestWaitNotification(runtime, txId);
         TestGetExport(runtime, txId, "/MyRoot");
+
+        const auto& archive = s3Mock.GetData();
+        UNIT_ASSERT(!archive.at("/metadata.json").Contains("20261201173517Z_continuousBackupImpl"));
+        UNIT_ASSERT(!archive.contains("/20261201173517Z_continuousBackupImpl/changefeed_description.pb"));
+        UNIT_ASSERT(archive.contains("/Stream_1/changefeed_description.pb"));
 
         TestImport(runtime, ++txId, "/MyRoot", Sprintf(R"(
             ImportFromS3Settings {

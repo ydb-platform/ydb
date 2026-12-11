@@ -36,8 +36,12 @@ class TEndpointPool {
 public:
     TEndpointPool(TListEndpointsResultProvider&& provider, const IInternalClient* client);
     ~TEndpointPool();
-    std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> UpdateAsync(bool forUserRequest = false);
-    std::string GetSnapshotHash();
+    enum class EUpdate { FullRefresh, UserRequest, RenewLongPoll };
+    std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> UpdateAsync(
+        EUpdate reason = EUpdate::FullRefresh, std::function<void(const TEndpointUpdateResult&)> onUpdate = {});
+    std::string GetInFlightSnapshotHash();
+    using TLongPollCallback = std::function<void(TDeadline::TimePoint)>;
+    void SetLongPollCallback(TLongPollCallback callback);
     void SetLongPollContext(const NYdbGrpc::IQueueClientContextPtr& context);
     void CancelLongPoll();
     TEndpointRecord GetEndpoint(const TEndpointKey& preferredEndpoint, bool onlyPreferred = false) const;
@@ -59,11 +63,20 @@ private:
                              const std::string& selfLocation,
                              const std::unordered_map<std::string, Ydb::Bridge::PileState>& pileStates) const;
     EPileState GetPileState(const Ydb::Bridge::PileState::State& state) const;
+    bool NeedsFullRefresh();
+    std::function<void()> PrepareRenewal(TDeadline::TimePoint at);
 
 private:
     TListEndpointsResultProvider Provider_;
     std::mutex Mutex_;
     std::string SnapshotHash_;
+    TLongPollCallback LongPollCallback_;
+    bool RenewalPending_ = false;
+    TDeadline::TimePoint NextPollAt_ = TDeadline::TimePoint::min();
+    TDeadline::TimePoint NextProbeAt_ = TDeadline::TimePoint::min();
+    bool LongPollFailed_ = false;
+    bool LongPollInFlight_ = false;
+    bool FullRefreshRequested_ = false;
     std::weak_ptr<NYdbGrpc::IQueueClientContext> LongPollContext_;
     TEndpointElectorSafe Elector_;
     NThreading::TPromise<TEndpointUpdateResult> DiscoveryPromise_;

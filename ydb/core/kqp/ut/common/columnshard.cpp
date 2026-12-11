@@ -330,5 +330,13 @@ namespace NKqp {
         return "TABLESTORE";
     }
 
+    void CompactColumnTable(TKikimrRunner& kikimr, const TString& tablePath, const TDuration timeout) {
+        const auto result = kikimr.GetQueryClient()
+                                .ExecuteQuery("ALTER TABLE `" + tablePath + "` COMPACT;", NYdb::NQuery::TTxControl::NoTx(),
+                                    NYdb::NQuery::TExecuteQuerySettings().ClientTimeout(timeout))
+                                .GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), tablePath << ": " << result.GetIssues().ToString());
+    }
+
 }
 }

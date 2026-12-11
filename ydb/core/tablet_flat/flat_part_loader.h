@@ -378,6 +378,10 @@ namespace NTable {
 
             // Marks that all data pages from the main group should be loaded
             bool PreloadData = false;
+
+            // A writer that produced a B-tree may have already released the flat index pages.
+            // Use the B-tree when opening its result, even if the feature flags changed meanwhile.
+            bool PreferBTreeIndex = false;
         };
 
         TLoader(TPartComponents components, TVector<TIntrusivePtr<TPageCollection>> prebuiltPageCollections = {});
@@ -399,7 +403,7 @@ namespace NTable {
 
         // Prepare the layout from slot 0 before other collection metadata arrives
         // Index flags are published separately through the environment
-        void PrepareRoot();
+        void PrepareRoot(bool preferBTreeIndex = false);
 
         bool HasOuterCollection() const {
             Y_DEBUG_ABORT_UNLESS(Stage != EStage::Root);
@@ -418,7 +422,7 @@ namespace NTable {
 
                 switch (Stage) {
                     case EStage::Root:
-                        PrepareRoot();
+                        PrepareRoot(options.PreferBTreeIndex);
                         continue;
                     case EStage::Meta:
                         StageParseMeta();

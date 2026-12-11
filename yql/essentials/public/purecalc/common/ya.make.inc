@@ -52,6 +52,7 @@ PEERDIR(
     yql/essentials/providers/common/mkql
     yql/essentials/providers/common/provider
     yql/essentials/providers/common/schema/expr
+    yql/essentials/providers/common/schema/mkql
     yql/essentials/providers/common/udf_resolve
     yql/essentials/providers/common/arrow_resolve
     yql/essentials/providers/config

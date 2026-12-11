@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ydb/core/base/bridge.h>
+#include <ydb/core/protos/blobstorage_base3.pb.h>
 #include <ydb/core/protos/bridge_storage.pb.h>
 
 #include <util/datetime/base.h>
@@ -67,12 +68,21 @@ namespace NKikimr::NBsController::NBridgeStorage {
         bool Account(const google::protobuf::MessageLite& row);
     };
 
+    struct TBackupMember {
+        NKikimrBlobStorage::EVirtualGroupState State;
+        TMaybe<ui64> BlobDepotId;
+        TMaybe<ui64> DesiredRevision;
+        TMaybe<ui64> AppliedRevision;
+        const TString* Error = nullptr;
+    };
+
     struct TGroupRow {
         ui32 GroupId;
-        std::optional<ui32> PhysicalGroupId;
+        std::optional<ui32> MemberGroupId;
         const NKikimrBridge::TStoragePool* Pool = nullptr;
         std::optional<TStringBuf> PileName;
         TCopyObservation Copy;
+        std::optional<TBackupMember> BackupMember = {};
     };
 
     // Used by the live controller path and the synthetic materialization benchmark.

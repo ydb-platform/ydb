@@ -2319,6 +2319,34 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         UNIT_ASSERT(!partitioning.at(1).Range->EndKeyPrefix);
     }
 
+    Y_UNIT_TEST(ShouldRejectMergeOfKeyRangeTopicPartitionsWhenStreamHasSchemaChanges) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions()
+            .EnableProtoSourceIdInfo(true)
+            .EnableCdcKeyRangePartitioning(true));
+        ui64 txId = 100;
+        auto stream = GlobalReplicationStream(false, true);
+        stream.MutableStreamDescription()->SetSchemaChanges(true);
+        CreateReplicationStream(runtime, env, txId, 3, stream);
+
+        // when
+        AlterStreamTopic(runtime, txId, [](auto& alter) {
+            auto* merge = alter.AddMerge();
+            merge->SetPartition(0);
+            merge->SetAdjacentPartition(1);
+        }, {{NKikimrScheme::StatusPreconditionFailed,
+            "Partitions of a key range CDC topic with schema changes cannot be merged"}});
+
+        // then
+        const auto topic = DescribePrivatePath(runtime, "/MyRoot/Table/Stream/streamImpl");
+        const auto& partitions = topic.GetPathDescription().GetPersQueueGroup().GetPartitions();
+        UNIT_ASSERT_VALUES_EQUAL(partitions.size(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(CountIf(partitions, [](const auto& partition) {
+            return partition.GetStatus() == NKikimrPQ::ETopicPartitionStatus::Active;
+        }), 3);
+    }
+
     Y_UNIT_TEST(ShouldRejectKeyColumnsWhenTableHasKeyRangeStream) {
         // given
         TTestBasicRuntime runtime;
@@ -2677,7 +2705,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         });
     }
 
-    Y_UNIT_TEST(ShouldUseDirectPartitioningWhenReplicationStreamHasSchemaChanges) {
+    Y_UNIT_TEST(ShouldUseKeyRangePartitioningWhenReplicationStreamHasSchemaChanges) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
@@ -2694,10 +2722,11 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
 
         // then
         TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {
-            NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeDirect),
+            NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange),
+            NLs::StreamSchemaChanges(true),
         });
         const auto topic = DescribePrivatePath(runtime, "/MyRoot/Table/Stream/streamImpl");
-        UNIT_ASSERT(!topic.GetPathDescription().GetPersQueueGroup().GetPQTabletConfig().GetSplitByPartitionKey());
+        UNIT_ASSERT(topic.GetPathDescription().GetPersQueueGroup().GetPQTabletConfig().GetSplitByPartitionKey());
     }
 
     Y_UNIT_TEST_FLAG(ShouldRejectTopicPartitioningWhenKeyRangePartitioning, topicAutoPartitioning) {
@@ -3263,6 +3292,76 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         });
         TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Index/indexImplTable/Stream/streamImpl"), {
             NLs::PathNotExist,
+        });
+    }
+
+    Y_UNIT_TEST_FLAG(ShouldRejectImplTableStreamWhenSiblingImplTableStreamAltersIndex, VectorIndex) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableChangefeedsOnIndexTables(true));
+        ui64 txId = 100;
+
+        const TString indexDescription = VectorIndex ? R"(
+            Type: EIndexTypeGlobalVectorKmeansTree
+            VectorIndexKmeansTreeDescription {
+                Settings {
+                    settings { metric: DISTANCE_COSINE vector_type: VECTOR_TYPE_FLOAT vector_dimension: 2 }
+                    clusters: 2
+                    levels: 1
+                }
+            }
+        )" : R"(
+            Type: EIndexTypeGlobalFulltextRelevance
+            FulltextIndexDescription {
+                Settings { columns { column: "indexed" analyzers { tokenizer: STANDARD use_filter_lowercase: true } } }
+            }
+        )";
+        const TString siblingImplTable = VectorIndex ? "indexImplLevelTable" : "indexImplDocsTable";
+        const TString implTable = VectorIndex ? "indexImplPostingTable" : "indexImplTable";
+        const auto makeStreamScheme = [](const TString& table) {
+            return Sprintf(R"(
+                TableName: "%s"
+                StreamDescription {
+                  Name: "Stream"
+                  Mode: ECdcStreamModeKeysOnly
+                  Format: ECdcStreamFormatProto
+                }
+            )", table.c_str());
+        };
+
+        TestCreateIndexedTable(runtime, ++txId, "/MyRoot", Sprintf(R"(
+            TableDescription {
+              Name: "Table"
+              Columns { Name: "key" Type: "Uint64" }
+              Columns { Name: "indexed" Type: "String" }
+              KeyColumnNames: ["key"]
+            }
+            IndexDescription {
+              Name: "Index"
+              KeyColumnNames: ["indexed"]
+              %s
+            }
+        )", indexDescription.c_str()));
+        env.TestWaitNotification(runtime, txId);
+
+        const auto siblingStreamTxId = ++txId;
+        TBlockEvents<TEvDataShard::TEvSchemaChanged> siblingSchemaChanged(runtime, [&](const auto& ev) {
+            return ev->Get()->Record.GetTxId() == siblingStreamTxId;
+        });
+        AsyncCreateCdcStream(runtime, siblingStreamTxId, "/MyRoot/Table/Index", makeStreamScheme(siblingImplTable));
+        runtime.WaitFor("sibling stream planned", [&] { return !siblingSchemaChanged.empty(); });
+
+        // when
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot/Table/Index", makeStreamScheme(implTable),
+            {NKikimrScheme::StatusMultipleModifications});
+
+        // then
+        siblingSchemaChanged.Stop().Unblock();
+        env.TestWaitNotification(runtime, siblingStreamTxId);
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot/Table/Index", makeStreamScheme(implTable));
+        env.TestWaitNotification(runtime, txId);
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Index/" + implTable + "/Stream"), {
+            NLs::PathExist,
         });
     }
 

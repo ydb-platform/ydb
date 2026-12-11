@@ -170,9 +170,9 @@ auto MakeChainedProgram(NYql::EBlockEngineMode mode) {
     const auto schema = NYT::TNode::CreateList().Add("StructType").Add(columns);
     auto factory = MakeProgramFactory(TestOptions(mode));
     if constexpr (PullList) {
-        return factory->MakePullListProgram(TArrowInputSpec({schema}), TArrowOutputSpec(schema, true), "SELECT uint64 + 1 AS uint64, int64 FROM Input", ETranslationMode::SQL);
+        return factory->MakePullListProgram(TArrowInputSpec({schema}), TArrowOutputSpec(schema, /*untrackBatches=*/true), "SELECT uint64 + 1 AS uint64, int64 FROM Input", ETranslationMode::SQL);
     } else {
-        return factory->MakePullStreamProgram(TArrowInputSpec({schema}), TArrowOutputSpec(schema, true), "SELECT uint64 + 1 AS uint64, int64 FROM Input", ETranslationMode::SQL);
+        return factory->MakePullStreamProgram(TArrowInputSpec({schema}), TArrowOutputSpec(schema, /*untrackBatches=*/true), "SELECT uint64 + 1 AS uint64, int64 FROM Input", ETranslationMode::SQL);
     }
 }
 

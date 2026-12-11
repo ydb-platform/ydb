@@ -49,6 +49,10 @@ namespace {
             Index->PutToFresh(NextLsn++, MakeKey(step), MakeMemRec());
         }
 
+        i64 RetireFresh() {
+            return Contexts.RetireFresh(*Index);
+        }
+
     private:
         TMemRec MakeMemRec() {
             return TMemRec(TIngress(NextRecordId++));
@@ -121,6 +125,32 @@ namespace {
     };
 
     Y_UNIT_TEST_SUITE(TTraverseDbWithoutMergeYieldTest) {
+        Y_UNIT_TEST(OneShotTraversalPinsFreshWithoutPacking) {
+            TTestDatabase database;
+            struct {
+                TTestDatabase& Database;
+                TVector<ui32> Fresh;
+                TVector<ui32> Level;
+
+                void UpdateFresh(const char*, const TKey& key, const TMemRec&) {
+                    if (Fresh.empty()) {
+                        // Retire while the traversal still needs the remaining fresh records.
+                        UNIT_ASSERT_VALUES_EQUAL(Database.RetireFresh(), 0);
+                    }
+                    Fresh.push_back(key.LogoBlobID().Step());
+                }
+
+                void UpdateLevel(const TLevelSegment::TLevelSstPtr&, const TKey& key, const TMemRec&) {
+                    Level.push_back(key.LogoBlobID().Step());
+                }
+
+                void Finish() {}
+            } aggr{database, {}, {}};
+            TraverseDbWithoutMerge(database.GetHullCtx(), &aggr, database.GetSnapshot());
+            UNIT_ASSERT(aggr.Fresh == TVector<ui32>({10, 20, 20, 30}));
+            UNIT_ASSERT(aggr.Level == TVector<ui32>({15, 20, 40}));
+        }
+
         Y_UNIT_TEST(YieldingAndNonYieldingProcessSameRecords) {
             TTestDatabase database;
 
@@ -136,9 +166,7 @@ namespace {
                 false,
                 &nonYieldingRecords,
             };
-            auto snapshot = database.GetSnapshot();
-            TraverseDbWithoutMerge(database.GetHullCtx(), &nonYieldingAggregator, snapshot);
-            snapshot.Destroy();
+            TraverseDbWithoutMerge(database.GetHullCtx(), &nonYieldingAggregator, database.GetSnapshot());
 
             auto yieldingTimeProvider = MakeIntrusive<TManualMonotonicTimeProvider>();
             TVector<ui32> yieldingSteps;

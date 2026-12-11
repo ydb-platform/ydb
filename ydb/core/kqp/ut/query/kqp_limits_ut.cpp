@@ -838,14 +838,21 @@ Y_UNIT_TEST_SUITE(KqpLimits) {
         auto settings = TExecDataQuerySettings();
         settings.OperationTimeout(TDuration::Seconds(120));
 
+        // Keep the large dictionary out of compile-time literal evaluation.
+        auto params = db.GetParamsBuilder()
+            .AddParam("$count").Uint64(5'000'000).Build()
+            .Build();
+
         auto result = session.ExecuteDataQuery(Q_(R"(
+            DECLARE $count AS Uint64;
+
             SELECT ToDict(
                 ListMap(
-                    ListFromRange(0ul, 5000000ul),
+                    ListFromRange(0ul, $count),
                     ($x) -> { RETURN AsTuple($x, $x + 1); }
                 )
             );
-        )"), TTxControl::BeginTx().CommitTx(), settings).ExtractValueSync();
+        )"), TTxControl::BeginTx().CommitTx(), params, settings).ExtractValueSync();
         result.GetIssues().PrintTo(Cerr);
 
         UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), EStatus::PRECONDITION_FAILED);

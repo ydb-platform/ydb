@@ -134,6 +134,55 @@ class InternalizeLibraryTest(unittest.TestCase):
         self.run_tool('ld.lld', '-shared', main, first, second, '-o', library)
         self.assertEqual(ctypes.CDLL(str(library)).CheckModules(), 0)
 
+    def test_exception_runtime_comes_from_host(self):
+        entry = self.compile(
+            'exception_entry',
+            'extern "C" int ExceptionTls(); extern "C" int UnwindRegistry(); '
+            'extern "C" int CxxrtTls(); extern "C" int AbiParts(); '
+            'extern "C" int CheckRuntime() { return ExceptionTls() + UnwindRegistry() + CxxrtTls() + AbiParts(); }',
+        )
+        runtimes = []
+        for module, symbol in (
+            ('contrib/libs/cxxsupp/libcxxabi', 'ExceptionTls'),
+            ('contrib/libs/cxxsupp/libcxxrt', 'CxxrtTls'),
+            ('contrib/libs/cxxsupp/libcxxabi-parts', 'AbiParts'),
+            ('contrib/libs/libunwind', 'UnwindRegistry'),
+        ):
+            directory = self.path / module
+            directory.mkdir(parents=True)
+            obj = self.compile(symbol, f'extern "C" int {symbol}() {{ return -100; }}')
+            archive = directory / 'runtime.pic.a'
+            self.run_tool('llvm-ar', 'rcs', archive, obj)
+            runtimes.append(archive)
+        host = self.compile(
+            'exception_host',
+            'extern "C" int ExceptionTls() { return 17; } '
+            'extern "C" int UnwindRegistry() { return 29; } '
+            'extern "C" int CxxrtTls() { return 31; } '
+            'extern "C" int AbiParts() { return 37; }',
+        )
+        for global_runtime in (False, True):
+            with self.subTest(global_runtime=global_runtime):
+                archive = self.path / f'exception-{global_runtime}.a'
+                internalize(
+                    self.toolchain,
+                    None,
+                    archive,
+                    'exception',
+                    self.path,
+                    ['CheckRuntime'],
+                    dependency_inputs=[] if global_runtime else runtimes,
+                    global_inputs=[entry, *runtimes] if global_runtime else [entry],
+                )
+                symbols = self.run_tool('llvm-nm', '--undefined-only', '--format=posix', archive)
+                self.assertIn('ExceptionTls U', symbols)
+                self.assertIn('UnwindRegistry U', symbols)
+                self.assertIn('CxxrtTls U', symbols)
+                self.assertIn('AbiParts U', symbols)
+                library = self.path / f'exception-{global_runtime}.so'
+                self.run_tool('ld.lld', '-shared', '-Bsymbolic', host, '--whole-archive', archive, '-o', library)
+                self.assertEqual(ctypes.CDLL(str(library)).CheckRuntime(), 114)
+
     def test_only_abi_definitions_remain_global(self):
         archive = self.make_archive('symbols', 0)
         symbols = self.run_tool('llvm-nm', '--defined-only', '--extern-only', '--format=posix', archive)

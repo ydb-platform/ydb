@@ -7,6 +7,7 @@
 #include <ydb/core/kqp/common/warmup/warmup.h>
 #include <ydb/core/kqp/common/dynamic_function_registry/dynamic_function_registry.h>
 #include <ydb/core/kqp/common/simple/services.h>
+#include <ydb/core/kqp/runtime/kqp_arrow_memory_pool.h>
 #include <ydb/core/kqp/runtime/scheduler/kqp_compute_scheduler_service.h>
 #include <ydb/core/memory_controller/memory_controller.h>
 #include <ydb/core/path_aliasing/path_normalizer.h>
@@ -1587,13 +1588,18 @@ void TKikimrRunner::InitializeAllocator(const TKikimrRunConfig& runConfig) {
         NMalloc::MallocInfo().SetParam(a.first.c_str(), a.second.c_str());
     }
 
-    if (allocConfig.GetEnableDefaultAllocator()) {
-#if defined(ALLOW_DEFAULT_ALLOCATOR)
-        NKikimr::SetArrowAllocator(arrow::default_memory_pool());
-        NKikimr::UseDefaultAllocator();
-#endif
+    const bool useQuotedArrowPool = allocConfig.GetEnableArrowQuotedAllocator();
+    if (useQuotedArrowPool) {
+        NKikimr::SetArrowAllocator(NMiniKQL::GetQuotedArrowMemoryPool());
     }
-
+#if defined(ALLOW_DEFAULT_ALLOCATOR)
+    if (allocConfig.GetEnableDefaultAllocator()) {
+        if (!useQuotedArrowPool) {
+            NKikimr::SetArrowAllocator(arrow::default_memory_pool());
+        }
+        NKikimr::UseDefaultAllocator();
+    }
+#endif
 }
 
 void TKikimrRunner::InitializeAppData(const TKikimrRunConfig& runConfig)
@@ -1922,11 +1928,10 @@ void TKikimrRunner::InitializeLogSettings(const TKikimrRunConfig& runConfig)
         LogSettings->SetUseLocalTimestamps(logConfig.GetUseLocalTimestamps());
     }
 
-    if (LogSettings->Format == NLog::TSettings::JSON_FORMAT) {
-        TString fullHostName = HostName();
-        size_t firstDot = fullHostName.find_first_of('.');
-        LogSettings->ShortHostName = fullHostName.substr(0, firstDot);
-    }
+    // Configure short host name in all log formats
+    TString fullHostName = HostName();
+    size_t firstDot = fullHostName.find_first_of('.');
+    LogSettings->ShortHostName = fullHostName.substr(0, firstDot);
 }
 
 void TKikimrRunner::ApplyLogSettings(const TKikimrRunConfig& runConfig)

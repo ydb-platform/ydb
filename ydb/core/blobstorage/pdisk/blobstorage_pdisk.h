@@ -17,7 +17,9 @@
 #include <library/cpp/monlib/dynamic_counters/counters.h>
 #include <util/generic/map.h>
 
+#include <cstring>
 #include <memory>
+#include <optional>
 
 
 namespace NKikimr {
@@ -968,6 +970,7 @@ struct TEvChunkReserve : TEventLocal<TEvChunkReserve, TEvBlobStorage::EvChunkRes
     EAllocationPurpose Purpose;
     // DDisk waits for a terminal reply even when PDisk stops with this request queued.
     bool IsDDisk = false;
+    bool ReplyOnStop = false;
     // Refuse the reservation unless the owner's colour after it stays strictly better
     // than this, the same sense TSpaceHeadroom::ToPreOrange and GetHeadroomBelow() use.
     // BLACK, the default, is the historical rule: refused only when it would black out
@@ -1052,6 +1055,7 @@ struct TEvChunkForget : TEventLocal<TEvChunkForget, TEvBlobStorage::EvChunkForge
     TVector<TChunkIdx> ForgetChunks;
     // Opt in to DDisk lifecycle replies, execution-time session validation, and cookies.
     bool IsDDisk = false;
+    bool ReplyOnStop = false;
 
     TEvChunkForget(TOwner owner, TOwnerRound ownerRound)
         : Owner(owner)
@@ -1944,6 +1948,7 @@ struct TEvReadMetadataResult : TEventLocal<TEvReadMetadataResult, TEvBlobStorage
     EPDiskMetadataOutcome Outcome;
     TRcBuf Metadata;
     std::optional<ui64> PDiskGuid;
+    bool Uncertain = false;
 
     TEvReadMetadataResult(EPDiskMetadataOutcome outcome, std::optional<ui64> pdiskGuid)
         : Outcome(outcome)
@@ -1957,22 +1962,32 @@ struct TEvReadMetadataResult : TEventLocal<TEvReadMetadataResult, TEvBlobStorage
     {}
 };
 
+inline bool MetadataMatches(const TRcBuf& expected, const TRcBuf* actual) {
+    const size_t size = actual ? actual->size() : 0;
+    return expected.size() == size && (size == 0 || std::memcmp(expected.data(), actual->data(), size) == 0);
+}
+
 struct TEvWriteMetadata : TEventLocal<TEvWriteMetadata, TEvBlobStorage::EvWriteMetadata> {
     TRcBuf Metadata;
+    // An empty expected payload matches NO_METADATA; an absent condition permits any payload.
+    std::optional<TRcBuf> ExpectedMetadata;
 
     // An empty payload clears metadata; subsequent reads return NO_METADATA.
-    TEvWriteMetadata(TRcBuf&& metadata)
+    TEvWriteMetadata(TRcBuf&& metadata, std::optional<TRcBuf> expectedMetadata = {})
         : Metadata(std::move(metadata))
+        , ExpectedMetadata(std::move(expectedMetadata))
     {}
 };
 
 struct TEvWriteMetadataResult : TEventLocal<TEvWriteMetadataResult, TEvBlobStorage::EvWriteMetadataResult> {
     EPDiskMetadataOutcome Outcome;
     std::optional<ui64> PDiskGuid;
+    bool ConditionFailed;
 
-    TEvWriteMetadataResult(EPDiskMetadataOutcome outcome, std::optional<ui64> pdiskGuid)
+    TEvWriteMetadataResult(EPDiskMetadataOutcome outcome, std::optional<ui64> pdiskGuid, bool conditionFailed = false)
         : Outcome(outcome)
         , PDiskGuid(pdiskGuid)
+        , ConditionFailed(conditionFailed)
     {}
 };
 

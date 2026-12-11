@@ -285,17 +285,15 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
             error = "Topic replication supports row consistency only";
             return false;
         }
-        if (description.GetPartitioningSettings().GetAutoPartitioningSettings().GetStrategy()
-            != NYdb::NTopic::EAutoPartitioningStrategy::Disabled)
-        {
-            error = "Topic replication requires fixed partitions";
-            return false;
-        }
 
         const auto& partitions = description.GetPartitions();
         if (partitions.empty()) {
             error = "Source topic has no partitions";
             return false;
+        }
+        if (IsSwitchover(Config)) {
+            // The creator compares the source graph with the existing destination.
+            return true;
         }
         const auto invalidPartition = FindIf(partitions, [&](const auto& partition) {
             return !partition.GetActive() || partition.GetPartitionId() >= partitions.size()

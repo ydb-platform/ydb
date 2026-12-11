@@ -1,6 +1,7 @@
 #include "consumer_attributes.h"
 
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/base/path.h>
 #include <ydb/core/persqueue/public/utils.h>
 #include <ydb/core/ymq/base/limits.h>
 #include <ydb/services/sqs_topic/queue_url/arn.h>
@@ -78,7 +79,20 @@ namespace NKikimr::NSqsTopic::V1 {
                         if (dlqUrl->Database != database) {
                             return std::unexpected(TString::Join("DLQ database '", dlqUrl->Database, "' does not match queue database '", database, "'"));
                         }
-                        result.DeadLetterQueue = dlqUrl->TopicPath;
+                        auto& path = dlqUrl->TopicPath;
+                        if (!path.empty() && !path.StartsWith("sqs://") &&
+                            HasAppData() && AppData()->FeatureFlags.GetEnableRelativePaths())
+                        {
+                            // Keep the original spelling for flag-off retries if it already stores the intended target.
+                            auto resolvedPath = CanonizePath(PrependDomainIfNeeded(database, path));
+                            if (resolvedPath != NPQ::NormalizeDlqTopicPath(path, database)) {
+                                if (resolvedPath != NPQ::NormalizeDlqTopicPath(resolvedPath, database)) {
+                                    return std::unexpected("DLQ topic path is outside the queue database");
+                                }
+                                path = std::move(resolvedPath);
+                            }
+                        }
+                        result.DeadLetterQueue = std::move(path);
                     }
                 } catch (...) {
                     return std::unexpected("Failed to parse RedrivePolicy");
@@ -185,11 +199,14 @@ namespace NKikimr::NSqsTopic::V1 {
         }
 
         if (newConfig.DeadLetterQueue.Defined()) {
-            const auto dlqPath = [&](const TString& path) {
-                return HasAppData() && AppData()->FeatureFlags.GetEnableRelativePaths()
-                    ? NPQ::NormalizeDlqTopicPath(path, existingConfig.GetYdbDatabasePath()) : path;
-            };
-            if (dlqPath(existingConsumer.GetDeadLetterQueue()) != dlqPath(*newConfig.DeadLetterQueue)) {
+            // The parser has encoded the request target for the same decoder as the stored target.
+            const auto& storedPath = existingConsumer.GetDeadLetterQueue();
+            const auto& requestedPath = *newConfig.DeadLetterQueue;
+            const auto& database = existingConfig.GetYdbDatabasePath();
+            const bool sameTarget = HasAppData() && AppData()->FeatureFlags.GetEnableRelativePaths()
+                ? NPQ::NormalizeDlqTopicPath(storedPath, database) == NPQ::NormalizeDlqTopicPath(requestedPath, database)
+                : storedPath == requestedPath;
+            if (!sameTarget) {
                 return std::unexpected(TStringBuilder()
                     << "DeadLetterQueue mismatch: new value is '" << *newConfig.DeadLetterQueue
                     << "', existing value is '" << existingConsumer.GetDeadLetterQueue() << "'");

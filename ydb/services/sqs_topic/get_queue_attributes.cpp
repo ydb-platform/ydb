@@ -7,6 +7,7 @@
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/http_proxy/events.h>
+#include <ydb/core/persqueue/public/utils.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
 #include <ydb/core/ymq/base/limits.h>
 #include <ydb/core/ymq/error/error.h>
@@ -301,11 +302,14 @@ namespace NKikimr::NSqsTopic::V1 {
                 if (HasDlq()) {
                     redrivePolicy["maxReceiveCount"] = ConsumerConfig->GetMaxProcessingAttempts();
                     if (const TString& dlq = ConsumerConfig->GetDeadLetterQueue(); !dlq.empty()) {
+                        const bool enableRelativePaths = AppData()->FeatureFlags.GetEnableRelativePaths();
                         const TString databasePrefix = QueueUrl_->Database + "/";
+                        const auto dlqPath = enableRelativePaths && AppData()->PQConfig.GetTopicsAreFirstClassCitizen()
+                            ? NPQ::NormalizeDlqTopicPath(dlq, QueueUrl_->Database) : dlq;
                         TRichQueueUrl dlqUrl{
                             .Database = QueueUrl_->Database,
-                            .TopicPath = AppData()->FeatureFlags.GetEnableRelativePaths() && dlq.StartsWith(databasePrefix)
-                                ? dlq.substr(databasePrefix.size()) : dlq,
+                            .TopicPath = enableRelativePaths && dlqPath.StartsWith(databasePrefix)
+                                ? dlqPath.substr(databasePrefix.size()) : dlqPath,
                             .Consumer = QueueUrl_->Consumer,
                             .Fifo = QueueUrl_->Fifo,
                         };

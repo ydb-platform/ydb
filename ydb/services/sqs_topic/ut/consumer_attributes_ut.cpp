@@ -17,7 +17,7 @@ Y_UNIT_TEST_SUITE(SqsTopicConsumerAttributes) {
         config.SetYdbDatabasePath("/Root");
         NKikimrPQ::TPQTabletConfig::TConsumer consumer;
         V1::TQueueAttributes attributes;
-        attributes.DeadLetterQueue = "dlq";
+        attributes.DeadLetterQueue = enableRelativePaths ? "/Root/dlq" : "dlq";
 
         consumer.SetDeadLetterQueue("dlq");
         UNIT_ASSERT(V1::CompareWithExistingQueueAttributes(config, consumer, attributes).has_value());

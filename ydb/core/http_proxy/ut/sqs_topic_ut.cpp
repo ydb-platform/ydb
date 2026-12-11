@@ -3436,6 +3436,71 @@ Y_UNIT_TEST_SUITE(TestSqsTopicHttpProxy) {
         }
     }
 
+    Y_UNIT_TEST_F(TestRedrivePolicyDistinguishesRelativeAndLegacyPaths, TFixture) {
+        auto& flags = ActorRuntime->GetAppData().FeatureFlags;
+        flags.SetEnableRelativePaths(true);
+        NYdb::TClient schemeClient(*(KikimrServer->ServerSettings));
+        schemeClient.TestMkDir("/Root", "Root");
+        auto driver = MakeDriver(*this);
+        UNIT_ASSERT(CreateTopic(driver, "/Root/dlq", "consumer"));
+        UNIT_ASSERT(CreateTopic(driver, "/Root/Root/dlq", "consumer"));
+        auto topicClient = TTopicClient(driver);
+        const auto readStoredTarget = [&](const TString& topic) {
+            const auto result = topicClient.DescribeTopic(topic).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            const auto description = result.GetTopicDescription();
+            UNIT_ASSERT_VALUES_EQUAL(description.GetConsumers().size(), 1);
+            return description.GetConsumers()[0].GetDeadLetterPolicy().GetDeadLetterQueue();
+        };
+
+        const TString relativeArn = "yrn:yc:ymq:ru-central1::/v1/5//Root/8/Root/dlq/8/consumer";
+        const TString absoluteArn = "yrn:yc:ymq:ru-central1::/v1/5//Root/9//Root/dlq/8/consumer";
+        const TString shortArn = "yrn:yc:ymq:ru-central1::/v1/5//Root/3/dlq/8/consumer";
+        const auto attributes = [](const TString& arn) {
+            return NJson::TJsonMap{{"RedrivePolicy", TStringBuilder()
+                << R"({"deadLetterTargetArn":")" << arn << R"(","maxReceiveCount":5})"}};
+        };
+        const auto create = [&](const TString& queue, const TString& arn, int expectedCode = 200) {
+            return CreateQueue({{"QueueName", queue}, {"Attributes", attributes(arn)}}, expectedCode);
+        };
+        const auto readTargetArn = [&](const TString& url) {
+            const auto json = GetQueueAttributes({
+                {"QueueUrl", url}, {"AttributeNames", NJson::TJsonArray{"RedrivePolicy"}},
+            });
+            NJson::TJsonValue policy;
+            UNIT_ASSERT(NJson::ReadJsonTree(json["Attributes"]["RedrivePolicy"].GetString(), &policy));
+            return policy["deadLetterTargetArn"].GetString();
+        };
+
+        flags.SetEnableRelativePaths(false);
+        const auto legacyUrl = GetPathFromQueueUrlMap(create("legacy@consumer", relativeArn));
+        UNIT_ASSERT_VALUES_EQUAL(readTargetArn(legacyUrl), relativeArn);
+        UNIT_ASSERT_VALUES_EQUAL(GetPathFromQueueUrlMap(create("legacy@consumer", relativeArn)), legacyUrl);
+        UNIT_ASSERT_VALUES_EQUAL(GetByPath<TString>(create("legacy@consumer", absoluteArn, 400), "__type"), "ValidationError");
+
+        flags.SetEnableRelativePaths(true);
+        UNIT_ASSERT_VALUES_EQUAL(readTargetArn(legacyUrl), shortArn);
+        UNIT_ASSERT_VALUES_EQUAL(GetPathFromQueueUrlMap(create("legacy@consumer", shortArn)), legacyUrl);
+        UNIT_ASSERT_VALUES_EQUAL(GetPathFromQueueUrlMap(create("legacy@consumer", absoluteArn)), legacyUrl);
+        UNIT_ASSERT_VALUES_EQUAL(GetByPath<TString>(create("legacy@consumer", relativeArn, 400), "__type"), "ValidationError");
+        UNIT_ASSERT_VALUES_EQUAL(readStoredTarget("legacy"), "Root/dlq");
+
+        const auto nestedUrl = GetPathFromQueueUrlMap(create("nested@consumer", relativeArn));
+        UNIT_ASSERT_VALUES_EQUAL(readStoredTarget("nested"), "/Root/Root/dlq");
+        UNIT_ASSERT_VALUES_EQUAL(readTargetArn(nestedUrl), relativeArn);
+        UNIT_ASSERT_VALUES_EQUAL(GetPathFromQueueUrlMap(create("nested@consumer", relativeArn)), nestedUrl);
+        SetQueueAttributes({{"QueueUrl", legacyUrl}, {"Attributes", attributes(relativeArn)}});
+        UNIT_ASSERT_VALUES_EQUAL(readStoredTarget("legacy"), "/Root/Root/dlq");
+        UNIT_ASSERT_VALUES_EQUAL(readTargetArn(legacyUrl), relativeArn);
+        UNIT_ASSERT_VALUES_EQUAL(GetByPath<TString>(create("legacy@consumer", absoluteArn, 400), "__type"), "ValidationError");
+
+        const auto rollbackUrl = GetPathFromQueueUrlMap(create("rollback@consumer", shortArn));
+        UNIT_ASSERT_VALUES_EQUAL(GetPathFromQueueUrlMap(create("rollback@consumer", absoluteArn)), rollbackUrl);
+        flags.SetEnableRelativePaths(false);
+        UNIT_ASSERT_VALUES_EQUAL(GetPathFromQueueUrlMap(create("rollback@consumer", shortArn)), rollbackUrl);
+        UNIT_ASSERT_VALUES_EQUAL(GetByPath<TString>(create("rollback@consumer", absoluteArn, 400), "__type"), "ValidationError");
+    }
+
     Y_UNIT_TEST_F(TestCreateQueue, TFixture) {
         auto json = CreateQueue({{"QueueName", "ExampleQueueName"}});
         UNIT_ASSERT(!GetByPath<TString>(json, "QueueUrl").empty());

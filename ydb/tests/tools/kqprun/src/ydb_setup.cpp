@@ -5,13 +5,8 @@
 #include <ydb/core/blob_depot/mon_main.h>
 #include <ydb/core/client/server/msgbus_server_pq_metacache.h>
 #include <ydb/core/grpc_services/grpc_request_proxy.h>
-<<<<<<< HEAD
 #include <ydb/core/kqp/common/kqp_script_executions.h>
 #include <ydb/core/kqp/proxy_service/kqp_script_executions.h>
-=======
-#include <ydb/core/kqp/common/events/script_executions.h>
-#include <ydb/core/kqp/script_executions/common/kqp_script_executions.h>
->>>>>>> 15f3262e510 (YQ-5935 added FF for disabling script executions API (#62677))
 #include <ydb/core/testlib/basics/storage.h>
 #include <ydb/core/testlib/test_client.h>
 #include <ydb/library/aws_init/aws.h>
@@ -703,20 +698,15 @@ public:
         const auto executionId = NKikimr::NKqp::ScriptExecutionIdFromOperation(operation, error);
         Y_ENSURE(executionId, error);
 
-<<<<<<< HEAD
         ui32 nodeIndex = GetNodeIndexForDatabase(database);
         NActors::TActorId edgeActor = GetRuntime()->AllocateEdgeActor(nodeIndex);
         auto rowsLimit = Settings_.AppConfig.GetQueryServiceConfig().GetScriptResultRowsLimit();
         auto sizeLimit = Settings_.AppConfig.GetQueryServiceConfig().GetScriptResultSizeLimit();
         NActors::IActor* fetchActor = NKikimr::NKqp::CreateGetScriptExecutionResultActor(edgeActor, GetDatabasePath(database), *executionId, userSID, resultSetId, 0, rowsLimit, sizeLimit, TInstant::Max());
-=======
-        const auto& config = Settings_.AppConfig.GetQueryServiceConfig();
-        auto event = MakeHolder<NKikimr::NKqp::TEvFetchScriptResultsRequest>(GetDatabasePath(database), *executionId, userSID, resultSetId,
-            /* offset */ 0, config.GetScriptResultRowsLimit(), config.GetScriptResultSizeLimit(), TInstant::Max());
->>>>>>> 15f3262e510 (YQ-5935 added FF for disabling script executions API (#62677))
 
-        return RunKqpProxyRequest<NKikimr::NKqp::TEvFetchScriptResultsRequest, NKikimr::NKqp::TEvFetchScriptResultsResponse>(
-            std::move(event), database);
+        GetRuntime()->Register(fetchActor, nodeIndex, GetRuntime()->GetAppData(nodeIndex).UserPoolId);
+
+        return GetRuntime()->GrabEdgeEvent<NKikimr::NKqp::TEvFetchScriptResultsResponse>(edgeActor);
     }
 
     NKikimr::NKqp::TEvForgetScriptExecutionOperationResponse::TPtr ForgetScriptExecutionOperationRequest(const TString& database, const TString& operation, const TString& userSID) const {

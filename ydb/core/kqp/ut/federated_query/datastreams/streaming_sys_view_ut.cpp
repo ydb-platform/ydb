@@ -38,7 +38,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesSysView) {
 
         StartQuery("streamingQuery");
         pqGateway->WaitReadSession(TString{ InputTopic })->AddDataReceivedEvent(/* offset */ 0, "test");
-        pqGateway->WaitWriteSession(OutputTopic)->ExpectMessage("test");
+        pqGateway->WaitWriteSession(TString{ OutputTopic })->ExpectMessage("test");
         const auto results = ExecQuery("SELECT Status FROM `.sys/streaming_queries` WHERE Path = '/Root/streamingQuery'");
         UNIT_ASSERT_VALUES_EQUAL(results.size(), 1);
         CheckScriptResult(results.front(), /* columnsCount */ 1, /* rowsCount */ 1, [](TResultSetParser& parser) {

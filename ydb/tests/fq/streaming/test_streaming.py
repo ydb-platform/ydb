@@ -1914,7 +1914,11 @@ FROM `{table_name}`"""
         # this part validates access with long user name (that triggered protobuf parsing error)
         query_name = f"{base}_q"
         query_path = f"{database}/{query_name}"
-        client = YdbClient.from_driver_config(endpoint=kikimr.endpoint.endpoint, database=database, token=usernames[0])
+        client = YdbClient(
+            database=kikimr.endpoint.database,
+            endpoint=f"grpc://{kikimr.endpoint.endpoint}",
+            token=usernames[0]
+        )
         client.query(f"""
             CREATE STREAMING QUERY `{query_name}` AS
             DO BEGIN
@@ -1949,7 +1953,11 @@ FROM `{table_name}`"""
             VALUES
                 ("test_data3", "-value-J");
         """)
-        client = YdbClient.from_driver_config(endpoint=kikimr.endpoint.endpoint, database=database, token=usernames[1])
+        client = YdbClient(
+            database=kikimr.endpoint.database,
+            endpoint=f"grpc://{kikimr.endpoint.endpoint}",
+            token=usernames[1]
+        )
         client.query(f"""
             ALTER STREAMING QUERY `{query_name}` SET(RUN=TRUE)
         """)

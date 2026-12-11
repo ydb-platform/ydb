@@ -2600,6 +2600,38 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         UNIT_ASSERT(topic.GetPathDescription().GetPersQueueGroup().GetPQTabletConfig().GetSplitByPartitionKey());
     }
 
+    Y_UNIT_TEST(InteroperableJsonRequiresFeatureFlag) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        ui64 txId = 100;
+        CreateSourceTable(runtime, env, txId);
+
+        auto stream = GlobalReplicationStream(false, false);
+        stream.MutableStreamDescription()->SetFormat(NKikimrSchemeOp::ECdcStreamFormatInteroperableJson);
+        const TVector<TExpectedResult> disabled = {
+            {NKikimrScheme::StatusPreconditionFailed, "INTEROPERABLE_JSON format is disabled"},
+        };
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot", stream.DebugString(), disabled);
+        env.TestWaitNotification(runtime, txId);
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {NLs::PathNotExist});
+
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot", GlobalReplicationStream(false, false).DebugString());
+        env.TestWaitNotification(runtime, txId);
+        stream.MutableStreamDescription()->SetName("RotatedStream");
+        RotateCdcStream(runtime, env, txId, stream, false, disabled);
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {
+            NLs::StreamState(NKikimrSchemeOp::ECdcStreamStateReady),
+        });
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/RotatedStream"), {NLs::PathNotExist});
+
+        runtime.GetAppData().FeatureFlags.SetEnableChangefeedInteroperableJsonFormat(true);
+        RotateCdcStream(runtime, env, txId, stream);
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/RotatedStream"), {
+            NLs::StreamState(NKikimrSchemeOp::ECdcStreamStateReady),
+            NLs::StreamFormat(NKikimrSchemeOp::ECdcStreamFormatInteroperableJson),
+        });
+    }
+
     Y_UNIT_TEST(ShouldRejectRotationWhenTopicIsNotSplitByPartitionKey) {
         // given
         TTestBasicRuntime runtime;

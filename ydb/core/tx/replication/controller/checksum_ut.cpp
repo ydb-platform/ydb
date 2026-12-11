@@ -63,8 +63,9 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
     }
 
-    bool ParseChecksumControl(const TString& body, NKikimrReplication::TSchemaChange& control) {
-        const auto record = NService::TChangeRecordBuilder().WithBody(body).Build();
+    bool ParseChecksumControl(const TString& body, NKikimrReplication::TSchemaChange& control,
+            Ydb::Table::ChangefeedFormat::Format format = Ydb::Table::ChangefeedFormat::FORMAT_JSON) {
+        const auto record = NService::TChangeRecordBuilder().WithStreamFormat(format).WithBody(body).Build();
         using EKind = NService::TChangeRecord::EKind;
         const auto kind = record->GetKind();
         if (kind != EKind::CdcChecksumCheckpoint && kind != EKind::CdcChecksumResult) {
@@ -200,7 +201,8 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         });
     }
 
-    TVector<NKikimrReplication::TSchemaChange> ReadChecksumRecords(TTestEnv & env, const TString& feedPath, ui32 partition, ui64 tablet) {
+    TVector<NKikimrReplication::TSchemaChange> ReadChecksumRecords(TTestEnv & env, const TString& feedPath, ui32 partition, ui64 tablet,
+            Ydb::Table::ChangefeedFormat::Format format = Ydb::Table::ChangefeedFormat::FORMAT_JSON) {
         auto request = MakeHolder<TEvPersQueue::TEvRequest>();
         auto* part = request->Record.MutablePartitionRequest();
         part->SetPartition(partition);
@@ -217,7 +219,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
             NKikimrPQClient::TDataChunk chunk;
             UNIT_ASSERT(chunk.ParseFromString(message.GetData()));
             NKikimrReplication::TSchemaChange control;
-            if (ParseChecksumControl(chunk.GetData(), control)) {
+            if (ParseChecksumControl(chunk.GetData(), control, format)) {
                 result.emplace_back(std::move(control));
             }
         }
@@ -231,12 +233,13 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         UNIT_ASSERT_VALUES_EQUAL(record.GetChecksumResult().GetChecksum().GetHash(), hash);
     }
 
-    void CheckResultOnEveryPartition(TTestEnv & env, const TString& feedPath, const TString& hash, size_t expectedPartitions) {
+    void CheckResultOnEveryPartition(TTestEnv & env, const TString& feedPath, const TString& hash, size_t expectedPartitions,
+            Ydb::Table::ChangefeedFormat::Format format = Ydb::Table::ChangefeedFormat::FORMAT_JSON) {
         const auto topic = env.GetDescription(feedPath + "/streamImpl").GetPathDescription().GetPersQueueGroup();
         UNIT_ASSERT_VALUES_EQUAL(topic.PartitionsSize(), expectedPartitions);
         for (const auto& partition : topic.GetPartitions()) {
             env.GetRuntime().WaitFor("checkpoint and result in topic partition", [&] {
-                const auto records = ReadChecksumRecords(env, feedPath, partition.GetPartitionId(), partition.GetTabletId());
+                const auto records = ReadChecksumRecords(env, feedPath, partition.GetPartitionId(), partition.GetTabletId(), format);
                 if (records.empty()) {
                     return false;
                 }
@@ -250,11 +253,14 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         }
     }
 
-    Y_UNIT_TEST(ResultIsDeliveredToEveryPartition) {
+    Y_UNIT_TEST_TWIN(ResultIsDeliveredToEveryPartition, Interoperable) {
         TEnv env(ChecksumFlags(), true, ERuntimeMode::Simulated);
         auto& runtime = env.GetRuntime();
+        runtime.GetAppData().FeatureFlags.SetEnableChangefeedInteroperableJsonFormat(Interoperable);
+        const auto format = Interoperable ? Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON : Ydb::Table::ChangefeedFormat::FORMAT_JSON;
         auto [client, session] = CreateChecksumSource(env, 2);
-        CreateSourceFeed(env, session);
+        CreateSourceFeed(env, session, "feed", NYdb::NTable::EChangefeedMode::Updates,
+            Interoperable ? NYdb::NTable::EChangefeedFormat::InteroperableJson : NYdb::NTable::EChangefeedFormat::Json);
 
         THashSet<TActorId> checkpointPartitions;
         THashSet<TActorId> resultPartitions;
@@ -265,7 +271,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
             for (const auto& msg : ev->Get()->Msgs) {
                 NKikimrPQClient::TDataChunk chunk;
                 NKikimrReplication::TSchemaChange control;
-                if (!chunk.ParseFromString(msg.Data) || !ParseChecksumControl(chunk.GetData(), control)) {
+                if (!chunk.ParseFromString(msg.Data) || !ParseChecksumControl(chunk.GetData(), control, format)) {
                     continue;
                 }
                 if (control.HasChecksumCheckpoint()) {
@@ -318,7 +324,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         }, TDuration::Seconds(30));
         UNIT_ASSERT_VALUES_EQUAL(checkpointPartitions.size(), 2);
         UNIT_ASSERT_VALUES_EQUAL(resultPartitions, checkpointPartitions);
-        CheckResultOnEveryPartition(env, "/Root/source/feed", hash, 2);
+        CheckResultOnEveryPartition(env, "/Root/source/feed", hash, 2, format);
         UNIT_ASSERT_VALUES_EQUAL(attempts, overloads + 1);
         UNIT_ASSERT_VALUES_EQUAL(retryDelays.size(), overloads);
         auto upper = TDuration::MilliSeconds(10);

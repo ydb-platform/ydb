@@ -267,6 +267,13 @@ public:
         case NKikimrSchemeOp::ECdcStreamFormatProto:
         case NKikimrSchemeOp::ECdcStreamFormatJson:
             break;
+        case NKikimrSchemeOp::ECdcStreamFormatInteroperableJson:
+            if (!AppData()->FeatureFlags.GetEnableChangefeedInteroperableJsonFormat()) {
+                result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                    "INTEROPERABLE_JSON format is disabled");
+                return result;
+            }
+            break;
         case NKikimrSchemeOp::ECdcStreamFormatDynamoDBStreamsJson:
             if (!AppData()->FeatureFlags.GetEnableChangefeedDynamoDBStreamsFormat()) {
                 result->SetError(NKikimrScheme::StatusPreconditionFailed,
@@ -340,6 +347,7 @@ public:
             switch (newStreamDesc.GetFormat()) {
             case NKikimrSchemeOp::ECdcStreamFormatProto:
             case NKikimrSchemeOp::ECdcStreamFormatJson:
+            case NKikimrSchemeOp::ECdcStreamFormatInteroperableJson:
                 break;
             default:
                 result->SetError(NKikimrScheme::StatusInvalidParameter,
@@ -352,6 +360,7 @@ public:
             switch (newStreamDesc.GetFormat()) {
             case NKikimrSchemeOp::ECdcStreamFormatProto:
             case NKikimrSchemeOp::ECdcStreamFormatJson:
+            case NKikimrSchemeOp::ECdcStreamFormatInteroperableJson:
                 break;
             default:
                 result->SetError(NKikimrScheme::StatusInvalidParameter,
@@ -363,6 +372,7 @@ public:
         if (newStreamDesc.GetSchemaChanges()) {
             switch (newStreamDesc.GetFormat()) {
             case NKikimrSchemeOp::ECdcStreamFormatJson:
+            case NKikimrSchemeOp::ECdcStreamFormatInteroperableJson:
                 break;
             default:
                 result->SetError(NKikimrScheme::StatusInvalidParameter,

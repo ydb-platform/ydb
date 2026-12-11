@@ -6,14 +6,17 @@
 #include <ydb/core/io_formats/json/json_number_tokens.h>
 #include <ydb/core/scheme/scheme_tablecell.h>
 
+#include <ydb/public/api/protos/ydb_table.pb.h>
+
 #include <library/cpp/json/json_reader.h>
 
 #include <util/generic/maybe.h>
 #include <util/memory/pool.h>
 
+#include <memory>
+
 namespace NKikimrTxDataShard {
     class TEvApplyReplicationChanges_TChange;
-    class TEvApplyReplicationChanges_TUpdates;
 }
 
 namespace NKikimrReplication {
@@ -50,9 +53,10 @@ public:
 
 private:
     void ParseJsonBody();
-    bool TransformValue(NKikimrTxDataShard::TEvApplyReplicationChanges_TUpdates& to, TStringBuf section,
+    bool DecodeOperation(NKikimrTxDataShard::TEvApplyReplicationChanges_TChange& record,
         TMemoryPool& pool, TString& error) const;
 
+    Ydb::Table::ChangefeedFormat::Format StreamFormat = Ydb::Table::ChangefeedFormat::FORMAT_JSON;
     NJson::TJsonValue JsonBody;
     NFormats::TJsonNumberTokens JsonNumbers;
     bool JsonParsed = false;
@@ -61,6 +65,7 @@ private:
     ui64 WriteTxId = 0;
 
     mutable TMaybe<TOwnedCellVec> Key;
+    std::shared_ptr<NKikimrTxDataShard::TEvApplyReplicationChanges_TChange> InteroperableRow;
 
 }; // TChangeRecord
 
@@ -73,16 +78,17 @@ public:
         return static_cast<TSelf&>(*this);
     }
 
+    TSelf& WithStreamFormat(Ydb::Table::ChangefeedFormat::Format format) {
+        GetRecord()->StreamFormat = format;
+        return static_cast<TSelf&>(*this);
+    }
+
     TSelf& WithSchema(TLightweightSchema::TCPtr schema) {
         GetRecord()->Schema = schema;
         return static_cast<TSelf&>(*this);
     }
 
-    TIntrusivePtr<TChangeRecord> Build() {
-        auto record = TBase::Build();
-        record->ParseJsonBody();
-        return record;
-    }
+    TIntrusivePtr<TChangeRecord> Build();
 
 }; // TChangeRecordBuilder
 

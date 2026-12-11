@@ -1262,6 +1262,7 @@ enum ECdcStreamFormat {
     ECdcStreamFormatJson = 2;
     ECdcStreamFormatDynamoDBStreamsJson = 3;
     ECdcStreamFormatDebeziumJson = 4;
+    ECdcStreamFormatInteroperableJson = 5;
 }
 
 enum ECdcStreamCompression {

@@ -6,6 +6,8 @@
 #include <ydb/core/base/defs.h>
 #include <ydb/core/scheme/scheme_pathid.h>
 
+#include <ydb/public/api/protos/ydb_table.pb.h>
+
 #include <util/datetime/base.h>
 #include <util/generic/hash_set.h>
 #include <util/generic/ptr.h>
@@ -113,6 +115,8 @@ public:
         virtual void SetStreamState(EStreamState value) = 0;
         virtual bool IsExpectedStreamCreator(const TActorId& actorId) const = 0;
 
+        virtual Ydb::Table::ChangefeedFormat::Format GetStreamFormat() const = 0;
+        virtual void SetStreamFormat(Ydb::Table::ChangefeedFormat::Format format) = 0;
         virtual std::optional<bool> GetStreamSchemaChanges() const = 0;
         virtual void SetStreamSchemaChanges(bool value) = 0;
 

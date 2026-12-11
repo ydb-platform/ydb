@@ -3,21 +3,28 @@
 #include "table_writer.h"
 
 #include <ydb/core/change_exchange/resolve_partition.h>
+#include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/tx_datashard.pb.h>
 #include <ydb/library/aclib/user_context.h>
 
 namespace NKikimr::NReplication::NService {
 
 class TParser: public IChangeRecordParser {
+    const Ydb::Table::ChangefeedFormat::Format StreamFormat;
     TLightweightSchema::TCPtr Schema;
 
 public:
+    explicit TParser(Ydb::Table::ChangefeedFormat::Format format)
+        : StreamFormat(format)
+    {}
+
     void SetSchema(TLightweightSchema::TCPtr schema) override {
         Schema = schema;
     }
 
     TChangeRecord::TPtr Parse(const TString& source, ui64 id, TString&& body) override {
         return TChangeRecordBuilder()
+            .WithStreamFormat(StreamFormat)
             .WithSourceId(source)
             .WithOrder(id)
             .WithBody(std::move(body))
@@ -114,7 +121,8 @@ IActor* CreateLocalTableWriter(const TString& database, const TPathId& tablePath
         return new TPartitionResolver(keyDesc);
     };
 
-    return CreateLocalTableWriter(database, tablePathId, MakeHolder<TParser>(), MakeHolder<TSerializer>(), createResolverFn, mode, settings);
+    const auto format = settings ? settings->GetStreamFormat() : Ydb::Table::ChangefeedFormat::FORMAT_JSON;
+    return CreateLocalTableWriter(database, tablePathId, MakeHolder<TParser>(format), MakeHolder<TSerializer>(), createResolverFn, mode, settings);
 }
 
 } // namespace NKikimr::NReplication::NService

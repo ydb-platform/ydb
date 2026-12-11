@@ -268,6 +268,7 @@ class TController::TTxInit: public TTxBase {
             target->SetStreamName(name);
             target->SetStreamState(state);
             target->SetStreamConsumerName(consumerName);
+            target->SetStreamFormat(rowset.GetValueOrDefault<Schema::SrcStreams::Format>(Ydb::Table::ChangefeedFormat::FORMAT_JSON));
             if (rowset.HaveValue<Schema::SrcStreams::SchemaChanges>()) {
                 target->SetStreamSchemaChanges(rowset.GetValue<Schema::SrcStreams::SchemaChanges>());
             }

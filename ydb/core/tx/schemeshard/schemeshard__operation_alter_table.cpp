@@ -100,7 +100,7 @@ TString CheckCdcActivation(const TTxTransaction& tx, const TPath& tablePath, TOp
         const auto stream = context.SS->CdcStreams.at(streamId);
         if (stream->AlterData || stream->State != NKikimrSchemeOp::ECdcStreamStateDisabled
             || stream->ResolvedTimestamps || stream->VirtualTimestamps || stream->SchemaChanges
-            || !EqualToOneOf(stream->Format, NKikimrSchemeOp::ECdcStreamFormatJson,
+            || !EqualToOneOf(stream->Format, NKikimrSchemeOp::ECdcStreamFormatJson, NKikimrSchemeOp::ECdcStreamFormatInteroperableJson,
                 NKikimrSchemeOp::ECdcStreamFormatDynamoDBStreamsJson,
                 NKikimrSchemeOp::ECdcStreamFormatDebeziumJson))
         {

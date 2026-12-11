@@ -1036,6 +1036,7 @@ Y_UNIT_TEST_SUITE(Cdc) {
                 .SetGrpcPort(PortManager.GetPort(2135))
                 .SetEnableChangefeedDynamoDBStreamsFormat(true)
                 .SetEnableChangefeedDebeziumJsonFormat(true)
+                .SetEnableChangefeedInteroperableJsonFormat(true)
                 .SetEnableChangefeedInitialScan(true)
                 .SetEnableUuidAsPrimaryKey(true)
                 .SetEnableTablePgTypes(true)
@@ -2652,6 +2653,22 @@ Y_UNIT_TEST_SUITE(Cdc) {
                 .RetentionPeriodHours(48)).ExtractValueSync();
             UNIT_ASSERT_VALUES_EQUAL(res.GetStatus(), NYdb::EStatus::SCHEME_ERROR);
         }
+    }
+
+    Y_UNIT_TEST(InteroperableJsonUpdates) {
+        const auto table = TShardedTableOptions().Columns({
+            {"id", "Uint64", true, false},
+            {"doc", "Json", false, false},
+        });
+        TopicRunner::Read(table, Updates(NKikimrSchemeOp::ECdcStreamFormatInteroperableJson), {
+            R"(UPSERT INTO `/Root/Table` (id, doc) VALUES (18446744073709551615ul, Json("null"));)",
+            R"(UPSERT INTO `/Root/Table` (id, doc) VALUES (18446744073709551615ul, NULL);)",
+            R"(DELETE FROM `/Root/Table` WHERE id = 18446744073709551615ul;)",
+        }, {
+            R"({"key":["18446744073709551615"],"update":{"doc":"null"}})",
+            R"({"key":["18446744073709551615"],"update":{"doc":null}})",
+            R"({"key":["18446744073709551615"],"erase":{}})",
+        });
     }
 
     Y_UNIT_TEST(SupportedTypes) {

@@ -32,7 +32,8 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
             bool schemaChanges,
             bool initialScan,
             bool enableOmitBackupAttribute,
-            bool supportsKeyRangeAutopartitioning)
+            bool supportsKeyRangeAutopartitioning,
+            NYdb::NTable::EChangefeedFormat format)
     {
         using namespace NYdb::NTable;
 
@@ -40,7 +41,7 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
             attrs["supports_key_range_autopartitioning"] = true;
         }
 
-        auto desc = TChangefeedDescription(name, EChangefeedMode::Updates, EChangefeedFormat::Json)
+        auto desc = TChangefeedDescription(name, EChangefeedMode::Updates, format)
             .WithRetentionPeriod(retentionPeriod)
             .AddAttribute("__async_replication", NJson::WriteJson(attrs, false));
 
@@ -299,7 +300,7 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
     }
 
     void Reply(NYdb::TStatus&& status) {
-        if (status.IsSuccess() && Kind == TReplication::ETargetKind::Table) {
+        if (status.IsSuccess() && IsOwnedChangefeed()) {
             return DescribeStreamTable();
         }
 
@@ -342,7 +343,18 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
 
         for (const auto& stream : result.GetTableDescription().GetChangefeedDescriptions()) {
             if (stream.GetName() == Changefeed.GetName()) {
-                return Finish(NYdb::TStatus(NYdb::EStatus::SUCCESS, NYdb::NIssue::TIssues()), stream.GetSchemaChanges());
+                Ydb::Table::ChangefeedDescription desc;
+                stream.SerializeTo(desc);
+                if (desc.format() != Ydb::Table::ChangefeedFormat::FORMAT_JSON
+                    && desc.format() != Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON)
+                {
+                    NYdb::NIssue::TIssues issues;
+                    issues.AddIssue(TStringBuilder() << "Unsupported replication changefeed format: "
+                        << Ydb::Table::ChangefeedFormat::Format_Name(desc.format()));
+                    return Finish(NYdb::TStatus(NYdb::EStatus::PRECONDITION_FAILED, std::move(issues)));
+                }
+                return Finish(NYdb::TStatus(NYdb::EStatus::SUCCESS, {}),
+                    Kind == TReplication::ETargetKind::Table && stream.GetSchemaChanges(), desc.format());
             }
         }
         NYdb::NIssue::TIssues issues;
@@ -382,9 +394,11 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
         }
     }
 
-    void Finish(NYdb::TStatus&& status, bool schemaChanges = false) {
+    void Finish(NYdb::TStatus&& status, bool schemaChanges = false,
+            Ydb::Table::ChangefeedFormat::Format format = Ydb::Table::ChangefeedFormat::FORMAT_JSON) {
         auto result = MakeHolder<TEvPrivate::TEvCreateStreamResult>(ReplicationId, TargetId, std::move(status));
         result->SchemaChanges = schemaChanges;
+        result->StreamFormat = format;
         Send(Parent, result.Release());
         PassAway();
     }
@@ -421,7 +435,8 @@ public:
             TDuration consumerAvailabilityPeriod,
             bool consumerImportant,
             bool enableOmitBackupAttribute,
-            bool supportsKeyRangeAutopartitioning)
+            bool supportsKeyRangeAutopartitioning,
+            NYdb::NTable::EChangefeedFormat format)
         : Parent(parent)
         , YdbProxy(proxy)
         , ReplicationId(rid)
@@ -436,7 +451,7 @@ public:
             // A schema barrier snapshots its partition membership, so topic
             // repartitioning is unsupported for schema-aware streams.
             {"supports_topic_autopartitioning", supportsTopicAutopartitioning && !schemaChanges},
-        }, schemaChanges, initialScan, enableOmitBackupAttribute, supportsKeyRangeAutopartitioning))
+        }, schemaChanges, initialScan, enableOmitBackupAttribute, supportsKeyRangeAutopartitioning, format))
         , StreamRetentionPeriod(streamRetentionPeriod)
         , ConsumerAvailabilityPeriod(consumerAvailabilityPeriod)
         , ConsumerImportant(consumerImportant)
@@ -524,7 +539,7 @@ IActor* CreateStreamCreator(TReplication* replication, ui64 targetId, const TAct
         supportsTopicAutopartitioning, needCreate, schemaChanges, initialScan, describeOnly,
         TDuration::Seconds(AppData()->ReplicationConfig.GetStreamRetentionPeriodSeconds()),
         consumerAvailabilityPeriod, consumerImportant, AppData()->ReplicationConfig.GetEnableOmitBackupAttribute(),
-        supportsKeyRangeAutopartitioning);
+        supportsKeyRangeAutopartitioning, AppData()->FeatureFlags.GetEnableAsyncReplicationInteroperableJson());
 }
 
 IActor* CreateStreamCreator(const TActorId& parent, const TActorId& proxy, ui64 rid, ui64 tid,
@@ -533,12 +548,13 @@ IActor* CreateStreamCreator(const TActorId& parent, const TActorId& proxy, ui64 
         const std::optional<TDuration>& resolvedTimestamps,
         bool supportsTopicAutopartitioning, bool needCreate, bool schemaChanges, bool initialScan, bool describeOnly,
         TDuration streamRetentionPeriod, TDuration consumerAvailabilityPeriod, bool consumerImportant, bool enableOmitBackupAttribute,
-        bool supportsKeyRangeAutopartitioning)
+        bool supportsKeyRangeAutopartitioning, bool interoperableJson)
 {
     return new TStreamCreator(parent, proxy, rid, tid, config,
         streamName, streamPath, consumerName, retentionPeriod, resolvedTimestamps, supportsTopicAutopartitioning,
         schemaChanges, needCreate, initialScan, describeOnly, streamRetentionPeriod, consumerAvailabilityPeriod, consumerImportant,
-        enableOmitBackupAttribute, supportsKeyRangeAutopartitioning);
+        enableOmitBackupAttribute, supportsKeyRangeAutopartitioning,
+        interoperableJson ? NYdb::NTable::EChangefeedFormat::InteroperableJson : NYdb::NTable::EChangefeedFormat::Json);
 }
 
 }

@@ -64,7 +64,17 @@ struct TEvRowDispatcher {
         EvPurecalcCompileResponse,
         EvPurecalcCompileAbort,
         EvCoordinatorDistributionReset,
+        EvRefreshParser,
         EvEnd,
+    };
+
+    struct TEvRefreshParser: NActors::TEventLocal<TEvRefreshParser, EvRefreshParser> {
+        explicit TEvRefreshParser(const TString& parsingFormat)
+            : ParsingFormat(parsingFormat)
+        {
+        }
+
+        TString ParsingFormat;
     };
 
     struct TEvCoordinatorChanged: NActors::TEventLocal<TEvCoordinatorChanged, EEv::EvCoordinatorChanged> {

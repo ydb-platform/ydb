@@ -431,6 +431,7 @@ private:
 
     void QueueWork(std::function<void()> work);
     void ExecuteNextWork();
+    void Handle(TEvRowDispatcher::TEvRefreshParser::TPtr& ev);
     void Handle(NMessageStream::TEvExecuteMessageStreamCallback::TPtr& ev);
     void Handle(TEvPrivate::TEvResumeWork::TPtr& ev);
     void Handle(TEvents::TEvWakeup::TPtr& ev);
@@ -459,6 +460,7 @@ private:
         hFunc(TEvPrivate::TEvResumeWork, Handle);
         hFunc(TEvents::TEvWakeup, Handle);
         hFunc(TEvPrivate::TEvPqEventsReady, Handle);
+        hFunc(TEvRowDispatcher::TEvRefreshParser, Handle);
         hFunc(TEvPrivate::TEvCreateSession, Handle);
         hFunc(TEvPrivate::TEvSendStatistic, Handle);
         hFunc(TEvPrivate::TEvReconnectSession, Handle);
@@ -477,6 +479,7 @@ private:
         hFunc(TEvPrivate::TEvResumeWork, Handle);
         hFunc(TEvents::TEvWakeup, Handle);
         IgnoreFunc(TEvPrivate::TEvPqEventsReady);
+        IgnoreFunc(TEvRowDispatcher::TEvRefreshParser);
         IgnoreFunc(TEvPrivate::TEvCreateSession);
         IgnoreFunc(TEvRowDispatcher::TEvGetNextBatch);
         hFunc(TEvRowDispatcher::TEvStartSession, HandleError);
@@ -691,6 +694,16 @@ void TTopicSession::ExecuteNextWork() {
     if (delay) {
         Schedule(*delay, new TEvPrivate::TEvResumeWork(++ResumeGeneration));
     }
+}
+
+void TTopicSession::Handle(TEvRowDispatcher::TEvRefreshParser::TPtr& ev) {
+    QueueWork([this, settings = ITopicFormatHandler::TSettings{ ev->Get()->ParsingFormat }, sender = ev->Sender] {
+        // The last client may have left and a new handler for this format may already exist.
+        const auto it = FormatHandlers.find(settings);
+        if (it != FormatHandlers.end() && it->second->GetSelfId() == sender) {
+            it->second->TimedRefresh();
+        }
+    });
 }
 
 void TTopicSession::Handle(NMessageStream::TEvExecuteMessageStreamCallback::TPtr& ev) {

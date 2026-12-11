@@ -6,13 +6,13 @@
 #include <ydb/core/fq/libs/ydb/ydb.h>
 #include <ydb/core/kqp/federated_query/kqp_federated_query_helpers.h>
 #include <ydb/core/kqp/runtime/scheduler/kqp_compute_scheduler_service.h>
-#include <ydb/services/workload_manager/gateway.h>
 #include <ydb/core/testlib/actor_helpers.h>
 #include <ydb/core/testlib/actors/test_runtime.h>
 #include <ydb/core/testlib/basics/helpers.h>
 
 #include <ydb/library/testlib/helpers.h>
 #include <ydb/library/yql/providers/pq/gateway/native/yql_pq_gateway.h>
+#include <ydb/services/workload_manager/gateway.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 #include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>
@@ -62,7 +62,8 @@ public:
     {
     }
 
-    virtual void ConfigureReadPool(TRowDispatcherSettings&) {}
+    virtual void ConfigureReadPool(TRowDispatcherSettings&) {
+    }
 
     void SetUp(NUnitTest::TTestContext&) override {
         TIntrusivePtr<TTableNameserverSetup> nameserverTable(new TTableNameserverSetup());
@@ -282,19 +283,25 @@ public:
     ui32 PartitionId1 = 101;
 };
 
-class TReadPoolFixture : public TFixture {
+class TReadPoolFixture: public TFixture {
 public:
-    class TGateway : public NWorkloadManager::IGateway {
+    class TGateway: public NWorkloadManager::IGateway {
     public:
         void TrackPool(const TString& database, const TString& pool) override {
             UNIT_ASSERT_VALUES_EQUAL(database, "Tenant");
             UNIT_ASSERT_VALUES_EQUAL(pool, "rd_pool");
             ++Calls;
         }
+
         NWorkloadManager::IQueryClassifierPtr TryCreateQueryClassifier(
-            const TString&, NWorkloadManager::TClassifyContext) override { return {}; }
+            const TString&, NWorkloadManager::TClassifyContext) override {
+            return {};
+        }
+
         NWorkloadManager::IClassifierPtr TryCreateBulkUpsertClassifier(
-            const TString&, NWorkloadManager::TBulkUpsertContext) override { return {}; }
+            const TString&, NWorkloadManager::TBulkUpsertContext) override {
+            return {};
+        }
 
         size_t Calls = 0;
     };
@@ -304,8 +311,8 @@ public:
     void ConfigureReadPool(TRowDispatcherSettings& config) override {
         config.SetResourcePoolForSharedReading("rd_pool");
         Runtime.GetAppData().WorkloadManagerGateway = Gateway;
-        Runtime.GetAppData().KqpComputeScheduler = std::make_shared<NKqp::NScheduler::TComputeScheduler>(
-            MakeIntrusive<NMonitoring::TDynamicCounters>(), NKqp::NScheduler::TOptions{});
+        Runtime.GetAppData().KqpComputeScheduler =
+            std::make_shared<NKqp::NScheduler::TComputeScheduler>(MakeIntrusive<NMonitoring::TDynamicCounters>(), NKqp::NScheduler::TOptions{});
     }
 };
 

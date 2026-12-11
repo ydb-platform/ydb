@@ -432,12 +432,14 @@ private:
     };
 
 public:
-    TTopicFormatHandler(const TFormatHandlerConfig& config, const TSettings& settings, const TCountersDesc& counters)
+    TTopicFormatHandler(
+        const TFormatHandlerConfig& config, const TSettings& settings, const TCountersDesc& counters, NActors::TActorId owner = {})
         : TBase(&TTopicFormatHandler::StateFunc)
         , TTypeParser(__LOCATION__, config.FunctionRegistry, counters.CopyWithNewMkqlCountersName("row_dispatcher"), config.MemoryQuotaManager,
               "FormatHandlerAlloc")
         , Config(config)
         , Settings(settings)
+        , Owner(owner)
         , LogPrefix(TStringBuilder() << "TTopicFormatHandler [" << Settings.ParsingFormat << "]: ")
         , Counters(counters, settings)
     {
@@ -456,6 +458,7 @@ public:
     STRICT_STFUNC_EXC(StateFunc,
         hFunc(TEvRowDispatcher::TEvPurecalcCompileResponse, Handle);
         hFunc(NActors::TEvents::TEvWakeup, Handle);
+        cFunc(TEvRowDispatcher::TEvRefreshParser::EventType, TimedRefresh);
         hFunc(NActors::TEvents::TEvPoison, Handle);,
         ExceptionFunc(NKikimr::TMemoryLimitExceededException, HandleMemoryLimitException)
         ExceptionFunc(std::exception, HandleException)
@@ -474,13 +477,33 @@ public:
     }
 
     void Handle(NActors::TEvents::TEvWakeup::TPtr&) {
-        RefreshScheduled = false;
+        if (!Parser || FatalErrorStatus) {
+            RefreshScheduled = false;
+            return;
+        }
 
-        if (Parser && !FatalErrorStatus) {
-            YDB_LOG_TRACE("Refresh parser",
-                {"logPrefix", LogPrefix});
+        if (Parser->NeedsTimedRefresh(TInstant::Now())) {
+            // Keep RefreshScheduled set while this request waits in the session FIFO.
+            Send(Owner ? Owner : SelfId(), new TEvRowDispatcher::TEvRefreshParser(Settings.ParsingFormat));
+        } else {
+            RefreshScheduled = false;
+            ScheduleRefresh();
+        }
+    }
+
+    void TimedRefresh() override {
+        RefreshScheduled = false;
+        if (!Parser || FatalErrorStatus) {
+            return;
+        }
+
+        try {
             Parser->Refresh();
             ScheduleRefresh();
+        } catch (const NKikimr::TMemoryLimitExceededException& error) {
+            HandleMemoryLimitException(error);
+        } catch (const std::exception& error) {
+            HandleException(error);
         }
     }
 
@@ -803,6 +826,7 @@ private:
 private:
     const TFormatHandlerConfig Config;
     const TSettings Settings;
+    const NActors::TActorId Owner;
     const TString LogPrefix;
 
     // Columns indexes
@@ -842,7 +866,7 @@ void ITopicFormatHandler::TDestroy::Destroy(ITopicFormatHandler* handler) {
 
 ITopicFormatHandler::TPtr CreateTopicFormatHandler(const NActors::TActorContext& owner, const TFormatHandlerConfig& config,
     const ITopicFormatHandler::TSettings& settings, const TCountersDesc& counters) {
-    const auto handler = new TTopicFormatHandler(config, settings, counters);
+    const auto handler = new TTopicFormatHandler(config, settings, counters, owner.SelfID);
     owner.RegisterWithSameMailbox(handler);
     return ITopicFormatHandler::TPtr(handler);
 }

@@ -646,7 +646,7 @@ static TInterconnectSettings GetInterconnectSettings(const NKikimrConfig::TInter
         result.V2.CompressionLevel = v2.GetCompressionLevel();
         result.V2.CompressExternalDataChannel = v2.GetCompressExternalDataChannel();
         result.V2.CompressionCrossDataCenterOnly = v2.GetCompressionCrossDataCenterOnly();
-        result.V2.CompressionMinSavingsPerMille = Min<ui32>(v2.GetCompressionMinSavingsPerMille(), 1000);
+        result.V2.CompressionMinSavingsPerMille = v2.GetCompressionMinSavingsPerMille();
     }
 
     return result;
@@ -1262,13 +1262,15 @@ void TImmediateControlBoardInitializer::InitializeServices(NActors::TActorSystem
 // TBSNodeWardenInitializer
 
 TBSNodeWardenInitializer::TBSNodeWardenInitializer(const TKikimrRunConfig& runConfig)
-    : IKikimrServicesInitializer(runConfig) {
+    : IKikimrServicesInitializer(runConfig)
+    , BridgeFailoverOnStartup(runConfig.BridgeFailoverOnStartup) {
 }
 
 void TBSNodeWardenInitializer::InitializeServices(NActors::TActorSystemSetup* setup,
                                                   const NKikimr::TAppData* appData) {
     setup->RegisterSubSystem<IPDiskSubsystem>(CreatePDiskSubsystem());
     TIntrusivePtr<TNodeWardenConfig> nodeWardenConfig(new TNodeWardenConfig());
+    nodeWardenConfig->BridgeFailoverOnStartup = BridgeFailoverOnStartup;
     const auto& selfHealConfig = Config.GetCmsConfig().GetSentinelConfig().GetStateStorageSelfHealConfig();
     if (const ui32 timeout = selfHealConfig.GetSelfHealStateRequestTimeout()) {
         nodeWardenConfig->SelfHealStateRequestTimeout = TDuration::MicroSeconds(timeout);

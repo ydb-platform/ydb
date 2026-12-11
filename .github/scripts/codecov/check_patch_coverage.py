@@ -426,6 +426,28 @@ class Totals:
             f"{self.hits}/{self.lines} covered; {self.misses} missed, {self.partials} partial"
         )
 
+    def check_result(self, policy: PatchPolicy) -> dict:
+        if not self.lines:
+            return {"conclusion": "neutral", "description": "patch n/a (no measured lines)"}
+
+        def compact(value: str) -> str:
+            return value.rstrip("0").rstrip(".") if "." in value else value
+
+        passed = self.passes(policy.minimum)
+        # Floor the display only: rounding up can show the target on a red
+        # status, or 100% on a patch that still has uncovered lines.
+        measured = 100 * self.hits // self.lines
+        limit = f"target {compact(format(policy.target, 'f'))}%"
+        if policy.tolerance:
+            limit += f", min {compact(format(policy.minimum, 'f'))}%"
+        if passed and measured < policy.minimum:
+            # A fractional configured minimum may not fit the whole-percent display.
+            limit += "; patch rounded down"
+        return {
+            "conclusion": "success" if passed else "failure",
+            "description": f"patch {measured}% ({limit})",
+        }
+
 
 def check(args: argparse.Namespace) -> int:
     policy = load_patch_policy(args.policy_file, args.flag)
@@ -460,6 +482,15 @@ def check(args: argparse.Namespace) -> int:
                 for path in absent:
                     output.write(f"- {json.dumps(path).replace('<', '&lt;').replace('>', '&gt;')}\n")
                 output.write("\n")
+    if args.check_result:
+        # A low score is a valid measurement. The commit status gets the
+        # failing conclusion; the job that produced the result succeeds.
+        try:
+            result = {**totals.check_result(policy), "upload_name": receipt.name}
+            args.check_result.write_text(json.dumps(result) + "\n", encoding="utf-8")
+        except OSError as exc:
+            raise CoverageError("could not write the patch check result") from exc
+        return 0
     return 0 if totals.passes(policy.minimum) else 1
 
 
@@ -479,6 +510,7 @@ def main(argv: list[str] | None = None) -> int:
     check_parser.add_argument("--run-id", type=positive, required=True, help="expected workflow run ID")
     check_parser.add_argument("--changed-lines-file", type=Path, required=True)
     check_parser.add_argument("--policy-file", type=Path, required=True, help="trusted .github/codecov.yml converted to JSON")
+    check_parser.add_argument("--check-result", type=Path, help="write a coverage verdict as JSON instead of failing below target")
     args = parser.parse_args(argv)
     try:
         if args.command == "collect":

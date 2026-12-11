@@ -1,7 +1,9 @@
 #include "yt_codec_io.h"
+#include "yt_codec_io_ut_helpers.h"
 
 #include <yt/yql/providers/yt/lib/yson_helpers/yson_helpers.h>
 #include <yql/essentials/providers/common/codec/yql_codec.h>
+#include <yql/essentials/minikql/aligned_page_pool.h>
 #include <yql/essentials/minikql/mkql_function_registry.h>
 #include <yql/essentials/minikql/mkql_alloc.h>
 #include <yql/essentials/minikql/mkql_node.h>
@@ -34,6 +36,11 @@ using namespace NKikimr;
 using namespace NKikimr::NMiniKQL;
 
 namespace {
+
+using NCodecTesting::TEncodingError;
+using NCodecTesting::TFailingRow;
+using NCodecTesting::TFullBlockSkiffRowFixture;
+using NCodecTesting::TSkiffCodecFixtureBase;
 
 class TTestInput: public NYT::TRawTableReader {
 public:
@@ -196,14 +203,7 @@ private:
     size_t Pos = 0;
 };
 
-struct TSkiffCodecFixture {
-    TIntrusivePtr<IFunctionRegistry> FunctionRegistry;
-    TScopedAlloc Alloc;
-    TTypeEnvironment Env;
-    TMemoryUsageHolder MemInfo;
-    THolderFactory HolderFactory;
-    NCommon::TCodecContext CodecCtx;
-
+struct TSkiffCodecFixture: public TSkiffCodecFixtureBase {
     static const TString ROW_SPEC;
     static constexpr size_t BLOCK_SIZE = 1ULL << 20;
 
@@ -220,16 +220,6 @@ struct TSkiffCodecFixture {
         TString NestedStr;
         TVector<i32> List;
     };
-
-    TSkiffCodecFixture()
-        : FunctionRegistry(CreateFunctionRegistry(IBuiltinFunctionRegistry::TPtr()))
-        , Alloc(__LOCATION__)
-        , Env(Alloc)
-        , MemInfo("Test")
-        , HolderFactory(Alloc.Ref(), MemInfo, FunctionRegistry.Get())
-        , CodecCtx(Env, *FunctionRegistry, &HolderFactory)
-    {
-    }
 
     static TVector<TRow> Generate(size_t numRecords) {
         TVector<TRow> rows;
@@ -364,6 +354,59 @@ const TString TSkiffCodecFixture::ROW_SPEC = R"({
         }
     }]
 })";
+
+class TTransportError: public yexception {};
+
+class TTestRawWriter: public NYT::TRawTableWriter {
+public:
+    bool ThrowOnWrite = false;
+    bool ThrowOnFinish = false;
+    size_t WriteCalls = 0;
+    size_t FinishCalls = 0;
+    size_t SuccessfulFinishes = 0;
+    size_t AbortCalls = 0;
+    size_t RowEndCalls = 0;
+    TString Data;
+
+    void NotifyRowEnd() override {
+        ++RowEndCalls;
+    }
+
+    void Abort() noexcept override {
+        ++AbortCalls;
+    }
+
+private:
+    void DoWrite(const void* data, size_t len) override {
+        ++WriteCalls;
+        if (ThrowOnWrite) {
+            throw TTransportError() << "raw write";
+        }
+        Data.append(static_cast<const char*>(data), len);
+    }
+
+    void DoFinish() override {
+        ++FinishCalls;
+        if (ThrowOnFinish) {
+            throw TTransportError() << "raw finish";
+        }
+        ++SuccessfulFinishes;
+    }
+};
+
+struct TRawWriterFixture: public TSkiffCodecFixture {
+    TMkqlIOSpecs Specs;
+
+    TRawWriterFixture() {
+        Specs.SetUseSkiff("OFF");
+        Specs.Init(CodecCtx, ROW_SPEC);
+    }
+
+    void AddRow(TMkqlWriterImpl& writer) {
+        const NUdf::TUnboxedValue row = MakeRow(Generate(1).front());
+        writer.AddRow(row);
+    }
+};
 
 } // unnamed
 
@@ -519,6 +562,94 @@ Y_UNIT_TEST_SUITE(TMkqlCodec) {
 
 Y_UNIT_TEST_SUITE(TMkqlSkiffCodec) {
 
+    Y_UNIT_TEST(RpcFlatRowWriteFailureAbortsWithoutRetryingOrClosing) {
+        TFullBlockSkiffRowFixture fixture;
+        auto stream = MakeIntrusive<TTestRawWriter>();
+        TMkqlWriterImpl writer(stream, fixture.BlockSize, TMkqlWriterImpl::ERawWriterMode::RpcSkiff);
+        writer.SetSpecs(fixture.Specs);
+        const NUdf::TUnboxedValue row = MakeString(fixture.Value);
+
+        // Encoding 32 bytes with a 16-byte codec block writes before Finish.
+        stream->ThrowOnWrite = true;
+        UNIT_ASSERT_EXCEPTION_CONTAINS(writer.AddFlatRow(&row), TTransportError, "raw write");
+        UNIT_ASSERT_VALUES_EQUAL(stream->WriteCalls, 1);
+        UNIT_ASSERT_VALUES_EQUAL(stream->AbortCalls, 1);
+
+        stream->ThrowOnWrite = false;
+        UNIT_ASSERT_EXCEPTION_CONTAINS(writer.AddFlatRow(&row), TTransportError, "raw write");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(writer.Finish(), TTransportError, "raw write");
+        UNIT_ASSERT_VALUES_EQUAL(stream->WriteCalls, 1);
+        UNIT_ASSERT_VALUES_EQUAL(stream->AbortCalls, 1);
+        UNIT_ASSERT_VALUES_EQUAL(stream->FinishCalls, 0);
+    }
+
+    Y_UNIT_TEST(RpcSkiffBatchesShortRowsUntilFinish) {
+        TFullBlockSkiffRowFixture fixture;
+        NUdf::TUnboxedValue* items = nullptr;
+        const NUdf::TUnboxedValue row = fixture.HolderFactory.CreateDirectArrayHolder(1, items);
+        constexpr char expected[] =
+            "\0\0\x02\0\0\0" "ab"
+            "\0\0\x01\0\0\0" "c"
+            "\0\0\x03\0\0\0" "def";
+
+        for (bool flat : {false, true}) {
+            auto stream = MakeIntrusive<TTestRawWriter>();
+            TMkqlWriterImpl writer(stream, /*blockSize*/ 64, TMkqlWriterImpl::ERawWriterMode::RpcSkiff);
+            writer.SetSpecs(fixture.Specs);
+            for (const TString value : {"ab", "c", "def"}) {
+                items[0] = MakeString(value);
+                if (flat) {
+                    writer.AddFlatRow(items);
+                } else {
+                    writer.AddRow(row);
+                }
+            }
+            UNIT_ASSERT_VALUES_EQUAL(stream->WriteCalls, 0);
+            UNIT_ASSERT_VALUES_EQUAL(stream->RowEndCalls, 0);
+
+            writer.Finish();
+            UNIT_ASSERT_VALUES_EQUAL(TStringBuf(stream->Data), TStringBuf(expected, sizeof(expected) - 1));
+            UNIT_ASSERT_VALUES_EQUAL(stream->FinishCalls, 1);
+        }
+    }
+
+    Y_UNIT_TEST(RpcFinalFlushFailureDoesNotSignalRowEnd) {
+        TFullBlockSkiffRowFixture fixture;
+        auto stream = MakeIntrusive<TTestRawWriter>();
+        TMkqlWriterImpl writer(stream, /*blockSize*/ 64, TMkqlWriterImpl::ERawWriterMode::RpcSkiff);
+        writer.SetSpecs(fixture.Specs);
+        const NUdf::TUnboxedValue row = MakeString(fixture.Value);
+        writer.AddFlatRow(&row);
+        stream->ThrowOnWrite = true;
+
+        UNIT_ASSERT_EXCEPTION_CONTAINS(writer.Finish(), TTransportError, "raw write");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(writer.Finish(), TTransportError, "raw write");
+        UNIT_ASSERT_VALUES_EQUAL(stream->WriteCalls, 1);
+        UNIT_ASSERT_VALUES_EQUAL(stream->RowEndCalls, 0);
+        UNIT_ASSERT_VALUES_EQUAL(stream->FinishCalls, 0);
+        UNIT_ASSERT_VALUES_EQUAL(stream->AbortCalls, 1);
+    }
+
+    Y_UNIT_TEST(WriteLimitRejectsFullSkiffRow) {
+        TFullBlockSkiffRowFixture fixture;
+        NUdf::TUnboxedValue* items = nullptr;
+        const NUdf::TUnboxedValue row = fixture.HolderFactory.CreateDirectArrayHolder(1, items);
+        items[0] = MakeString(fixture.Value);
+
+        for (bool flat : {false, true}) {
+            auto stream = MakeIntrusive<TTestRawWriter>();
+            TMkqlWriterImpl writer(stream, fixture.BlockSize);
+            writer.SetSpecs(fixture.Specs);
+            writer.SetWriteLimit(31); // A 32-byte row exceeds the limit.
+            if (flat) {
+                UNIT_ASSERT_EXCEPTION(writer.AddFlatRow(items), TMemoryLimitExceededException);
+            } else {
+                UNIT_ASSERT_EXCEPTION(writer.AddRow(row), TMemoryLimitExceededException);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(stream->FinishCalls, 0);
+        }
+    }
+
     Y_UNIT_TEST(WriterLLVMSameAsNoLLVM) {
         TSkiffCodecFixture fixture;
         const auto rows = TSkiffCodecFixture::Generate(32);
@@ -535,4 +666,67 @@ Y_UNIT_TEST_SUITE(TMkqlSkiffCodec) {
         fixture.DecodeAndValidate("OFF", data, rows);
     }
 
+}
+
+Y_UNIT_TEST_SUITE(TMkqlRawWriterCleanup) {
+
+    Y_UNIT_TEST(RawWriteFailureCanBeAbortedWithoutClose) {
+        TRawWriterFixture fixture;
+        auto stream = MakeIntrusive<TTestRawWriter>();
+        stream->ThrowOnWrite = true;
+        TMkqlWriterImpl writer(stream, TSkiffCodecFixture::BLOCK_SIZE);
+        writer.SetSpecs(fixture.Specs);
+        fixture.AddRow(writer);
+        UNIT_ASSERT_EXCEPTION_CONTAINS(writer.Finish(), TTransportError, "raw write");
+        UNIT_ASSERT_VALUES_EQUAL(stream->FinishCalls, 0);
+        stream->Abort();
+        writer.Abort();
+        UNIT_ASSERT_VALUES_EQUAL(stream->AbortCalls, 1);
+        UNIT_ASSERT_VALUES_EQUAL(stream->SuccessfulFinishes, 0);
+    }
+
+    Y_UNIT_TEST(RawFinishFailureCanBeAbortedWithoutRetryingClose) {
+        TRawWriterFixture fixture;
+        auto stream = MakeIntrusive<TTestRawWriter>();
+        stream->ThrowOnFinish = true;
+        TMkqlWriterImpl writer(stream, TSkiffCodecFixture::BLOCK_SIZE);
+        writer.SetSpecs(fixture.Specs);
+        fixture.AddRow(writer);
+        UNIT_ASSERT_EXCEPTION_CONTAINS(writer.Finish(), TTransportError, "raw finish");
+        stream->Abort();
+        writer.Abort();
+        writer.Finish();
+        UNIT_ASSERT_VALUES_EQUAL(stream->AbortCalls, 1);
+        UNIT_ASSERT_VALUES_EQUAL(stream->FinishCalls, 1);
+        UNIT_ASSERT_VALUES_EQUAL(stream->SuccessfulFinishes, 0);
+    }
+
+    Y_UNIT_TEST(EncodingFailureIsAbortedWithoutFlushingPartialRow) {
+        TRawWriterFixture fixture;
+        auto stream = MakeIntrusive<TTestRawWriter>();
+        TMkqlWriterImpl writer(stream, TSkiffCodecFixture::BLOCK_SIZE);
+        writer.SetSpecs(fixture.Specs);
+        const NUdf::TUnboxedValue row = NUdf::TUnboxedValuePod(new TFailingRow());
+        UNIT_ASSERT_EXCEPTION_CONTAINS(writer.AddRow(row), TEncodingError, "row encoding");
+        stream->Abort();
+        writer.Abort();
+        UNIT_ASSERT_VALUES_EQUAL(stream->WriteCalls, 0);
+        UNIT_ASSERT_VALUES_EQUAL(stream->FinishCalls, 0);
+        UNIT_ASSERT_VALUES_EQUAL(stream->AbortCalls, 1);
+    }
+
+    Y_UNIT_TEST(AbortDoesNotFlushBufferedRows) {
+        TRawWriterFixture fixture;
+        auto stream = MakeIntrusive<TTestRawWriter>();
+        TMkqlWriterImpl writer(stream, TSkiffCodecFixture::BLOCK_SIZE);
+        writer.SetSpecs(fixture.Specs);
+        fixture.AddRow(writer);
+        stream->Abort();
+        writer.Abort();
+        writer.Finish();
+        UNIT_ASSERT_VALUES_EQUAL(stream->AbortCalls, 1);
+        UNIT_ASSERT_VALUES_EQUAL(stream->WriteCalls, 0);
+        UNIT_ASSERT_VALUES_EQUAL(stream->FinishCalls, 0);
+        UNIT_ASSERT_VALUES_EQUAL(stream->SuccessfulFinishes, 0);
+    }
 }

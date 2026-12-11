@@ -94,6 +94,7 @@ public:
         }
 
         HasRenames_ = false;
+        RestartPending_.clear();
         if (Mode_ == ETypeCheckMode::Initial && status == TStatus::Ok) {
             IsComplete_ = true;
         }
@@ -150,6 +151,7 @@ public:
         CallableInputs_.clear();
         Processed_.clear();
         HasRenames_ = false;
+        RestartPending_.clear();
         RepeatCallableCount_.clear();
         FunctionStack_.Reset();
         CallableTimes_.clear();
@@ -186,11 +188,15 @@ private:
 
     TStatus TransformNode(const TExprNode::TPtr& start, TExprNode::TPtr& output, TExprContext& ctx) {
         output = start;
+        // Shared nodes awaiting earlier pipeline stages must keep their restart status.
+        if (RestartPending_.contains(start.Get())) {
+            return TStatus(TStatus::Repeat, /*hasRestart=*/true);
+        }
         auto processedPair = Processed_.emplace(start.Get(), nullptr); // by default node is not changed
         if (!processedPair.second) {
             if (processedPair.first->second) {
                 output = processedPair.first->second;
-                return TStatus::Repeat;
+                return TStatus(TStatus::Repeat, RestartPending_.contains(output.Get()));
             }
 
             switch (start->GetState()) {
@@ -539,6 +545,9 @@ private:
             }
 
             if (retStatus.Level != TStatus::Repeat || retStatus.HasRestart) {
+                if (retStatus.HasRestart) {
+                    RestartPending_.insert(output.Get());
+                }
                 return retStatus;
             }
 
@@ -723,6 +732,7 @@ private:
     TDeque<TExprNode::TPtr> CallableInputs_;
     TNodeOnNodeOwnedMap Processed_;
     bool HasRenames_ = false;
+    THashSet<const TExprNode*> RestartPending_;
     THashMap<TString, ui64> RepeatCallableCount_;
     TFunctionStack FunctionStack_;
     THashMap<TStringBuf, std::pair<ui64, ui64>> CallableTimes_;

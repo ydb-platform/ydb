@@ -598,7 +598,7 @@ class TDqYtReadBlockWrapper : public TMutableComputationNode<TDqYtReadBlockWrapp
 using TBaseComputation =  TMutableComputationNode<TDqYtReadBlockWrapper>;
 public:
 
-    TDqYtReadBlockWrapper(const TComputationNodeFactoryContext& ctx, const TString& clusterName,
+    TDqYtReadBlockWrapper(const TComputationNodeFactoryContext& ctx, const TString& clusterUrl,
         const TString& token, const NYT::TNode& inputSpec, const NYT::TNode& samplingSpec,
         const TVector<ui32>& inputGroups,
         TType* itemType, const TVector<TString>& tableNames, TVector<std::pair<NYT::TRichYPath, NYT::TFormat>>&& tables,
@@ -607,7 +607,7 @@ public:
         : TBaseComputation(ctx.Mutables, EValueRepresentation::Boxed)
         , Width_(AS_TYPE(TStructType, itemType)->GetMembersCount())
         , CodecCtx_(ctx.Env, ctx.FunctionRegistry, &ctx.HolderFactory)
-        , ClusterName_(clusterName)
+        , ClusterUrl_(clusterUrl)
         , Token_(token)
         , SamplingSpec_(samplingSpec)
         , Tables_(std::move(tables))
@@ -627,7 +627,7 @@ public:
     }
 
      NUdf::TUnboxedValuePod DoCalculate(TComputationContext& ctx) const {
-        auto settings = CreateInputStreams(true, Token_, ClusterName_, Timeout_, Inflight_ > 1, Tables_, SamplingSpec_);
+        auto settings = CreateInputStreams(true, Token_, ClusterUrl_, Timeout_, Inflight_ > 1, Tables_, SamplingSpec_);
         settings->Specs = &Specs_;
         settings->Pool = arrow::default_memory_pool();
         settings->PgBuilder = &ctx.Builder->GetPgBuilder();
@@ -649,7 +649,7 @@ private:
     NCommon::TCodecContext CodecCtx_;
     TMkqlIOSpecs Specs_;
 
-    TString ClusterName_;
+    TString ClusterUrl_;
     TString Token_;
     NYT::TNode SamplingSpec_;
     TVector<std::pair<NYT::TRichYPath, NYT::TFormat>> Tables_;
@@ -659,14 +659,14 @@ private:
     NKikimr::NMiniKQL::IStatsRegistry* JobStats_;
 };
 
-IComputationNode* CreateDqYtReadBlockWrapper(const TComputationNodeFactoryContext& ctx, const TString& clusterName,
+IComputationNode* CreateDqYtReadBlockWrapper(const TComputationNodeFactoryContext& ctx, const TString& clusterUrl,
         const TString& token, const NYT::TNode& inputSpec, const NYT::TNode& samplingSpec,
         const TVector<ui32>& inputGroups,
         TType* itemType, const TVector<TString>& tableNames, TVector<std::pair<NYT::TRichYPath, NYT::TFormat>>&& tables,
         NKikimr::NMiniKQL::IStatsRegistry* jobStats, size_t inflight, size_t timeout, const TVector<ui64>& tableOffsets,
         const TString& optLLVM)
 {
-    return new TDqYtReadBlockWrapper(ctx, clusterName, token, inputSpec, samplingSpec, inputGroups, itemType,
+    return new TDqYtReadBlockWrapper(ctx, clusterUrl, token, inputSpec, samplingSpec, inputGroups, itemType,
                                                 tableNames, std::move(tables), jobStats, inflight, timeout, tableOffsets, optLLVM);
 }
 }

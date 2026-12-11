@@ -43,6 +43,7 @@ SRCS(
     ut_columnshard_prepare_deferred_portion_loading.cpp
     ut_columnshard_read_write.cpp
     ut_not_proposed_transactions.cpp
+    ut_snapshot_ordering.cpp
     ut_scan_snapshot_guard_integration.cpp
     ut_normalizer.cpp
     ut_leaked_operations_normalizer.cpp

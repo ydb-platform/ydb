@@ -88,7 +88,6 @@ Y_UNIT_TEST_SUITE(DiscoveryMutator) {
         TManualEvent mutated;
         TDriver driver(TDriverConfig().SetEndpoint(address).SetDatabase("/Root")
             .SetDiscoveryMode(EDiscoveryMode::Sync)
-            .SetDiscoveryLongPolling(true, TDuration::Minutes(5))
             .SetBalancingPolicy(TBalancingPolicy::UseAllNodes()));
         Y_DEFER { service.ReleasePolls.Signal(); };
         UNIT_ASSERT(service.PollStarted.WaitT(TDuration::Seconds(10)));

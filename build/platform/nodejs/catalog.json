@@ -2,7 +2,7 @@
   "title": "Node.js",
   "description": "Интерпретатор JS.\n\nНаравне с pnpm является основополагающими ресурсами.\nИменно он запускается во всех процессах сборки, линтинга и тестирования под капотом у `ya tool nots`.",
   "type": "NODE_JS",
-  "default": "24.22.3",
+  "default": "24.23.0",
   "links": {
     "Home": "https://nodejs.org/",
     "Sources": "https://github.com/nodejs/node",
@@ -156,6 +156,56 @@
         },
         {
           "id": 14359621374,
+          "platform": "darwin",
+          "arch": "arm64"
+        }
+      ]
+    },
+    "24.23.0": {
+      "add_date": "2026-12-08T10:21:47",
+      "resources": [
+        {
+          "id": 14470021807,
+          "platform": "linux",
+          "arch": "x64"
+        },
+        {
+          "id": 14470022788,
+          "platform": "linux",
+          "arch": "arm64"
+        },
+        {
+          "id": 14470023717,
+          "platform": "darwin",
+          "arch": "x64"
+        },
+        {
+          "id": 14470024557,
+          "platform": "darwin",
+          "arch": "arm64"
+        }
+      ]
+    },
+    "26.14.0": {
+      "add_date": "2026-12-08T10:22:46",
+      "resources": [
+        {
+          "id": 14470032748,
+          "platform": "linux",
+          "arch": "x64"
+        },
+        {
+          "id": 14470034026,
+          "platform": "linux",
+          "arch": "arm64"
+        },
+        {
+          "id": 14470035201,
+          "platform": "darwin",
+          "arch": "x64"
+        },
+        {
+          "id": 14470036274,
           "platform": "darwin",
           "arch": "arm64"
         }

@@ -856,11 +856,11 @@ namespace NKikimr::NStorage {
         auto proposition = *std::exchange(CurrentProposition, std::nullopt);
         Y_ABORT_UNLESS(proposition.ActorId);
 
-        auto finishWithError = [&](TString error) {
+        auto finishWithError = [&](TString error, bool noQuorum = false) {
             if (ShouldYieldToFailover(proposition.ActorId)) {
                 MaxObservedConfigGeneration = Max(MaxObservedConfigGeneration, proposition.StorageConfig.GetGeneration());
             }
-            Send(proposition.ActorId, new TEvPrivate::TEvConfigProposed(std::move(error)));
+            Send(proposition.ActorId, new TEvPrivate::TEvConfigProposed(std::move(error), noQuorum));
         };
 
         std::vector<TSuccessfulDisk> successfulDisks;
@@ -913,7 +913,7 @@ namespace NKikimr::NStorage {
                 {"actorId", proposition.ActorId},
                 {"error", err.Str()});
             const char *reason = proposition.Committing ? "no quorum for config commit:" : "no quorum for ProposedStorageConfig:";
-            finishWithError(TStringBuilder() << reason << err.Str());
+            finishWithError(TStringBuilder() << reason << err.Str(), /*noQuorum=*/ true);
             if (proposition.RecoveryProposition) {
                 ScheduleConfigRecovery();
             }

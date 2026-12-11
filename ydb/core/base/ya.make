@@ -20,6 +20,7 @@ SRCS(
     boot_type.h
     bridge.cpp
     bridge.h
+    bridge_failover_on_startup.h
     channel_profiles.h
     counters.cpp
     counters.h

@@ -1183,17 +1183,24 @@ def is_sorted_table(table):
     return False
 
 
+def is_unordered_result_bytes(res_bytes):
+    if not res_bytes:
+        return False
+    for r in cyson.loads(res_bytes):
+        if b'Unordered' in r:
+            return True
+        for data in r[b'Write']:
+            if b'Unordered' in data:
+                return True
+    return False
+
+
 def is_unordered_result(res):
     path = res.results_file
     assert os.path.exists(path)
     with open(path, 'rb') as f:
         res = f.read()
-    res = cyson.loads(res)
-    for r in res:
-        for data in r[b'Write']:
-            if b'Unordered' in data:
-                return True
-    return False
+    return is_unordered_result_bytes(res)
 
 
 def stable_write(writer, node):

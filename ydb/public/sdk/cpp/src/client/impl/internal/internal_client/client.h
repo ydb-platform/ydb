@@ -27,7 +27,12 @@ struct TListEndpointsResult;
 
 class IInternalClient {
 public:
-    virtual NThreading::TFuture<TListEndpointsResult> GetEndpoints(std::shared_ptr<TDbDriverState> dbState) = 0;
+    virtual NYdbGrpc::IQueueClientContextPtr CreateContext() = 0;
+    virtual NThreading::TFuture<TListEndpointsResult> GetEndpoints(std::shared_ptr<TDbDriverState> dbState,
+        const std::string& hash, TDeadline deadline, NYdbGrpc::IQueueClientContextPtr context) = 0;
+    virtual void CompleteDiscovery(NThreading::TPromise<TPlainStatus> completed,
+        TPlainStatus status, NThreading::TPromise<void> ready) = 0;
+    virtual TListEndpointsResult MutateDiscovery(TListEndpointsResult result, const TDbDriverState* dbState) = 0;
     virtual void AddPeriodicTask(TPeriodicCb&& cb, TDeadline::Duration period) = 0;
     virtual void PostToResponseQueue(std::function<void()>&& f) = 0;
 #ifndef YDB_GRPC_BYPASS_CHANNEL_POOL

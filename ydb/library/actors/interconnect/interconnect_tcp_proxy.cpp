@@ -1373,6 +1373,7 @@ namespace NActors {
         stats.TotalOutputQueueSize = Session ? Session->GetTotalOutputQueueSize() : 0;
         stats.Connected = Session ? (bool)Session->GetSocket() : false;
         if (Session) {
+            stats.Compression = Session->GetParams().GetCompressionName();
             if (const auto xdcFlags = Session->GetXDCFlags()) {
                 stats.ExternalDataChannel = true;
                 stats.XDCFlags = *xdcFlags;

@@ -7,12 +7,14 @@
 
 #include <library/cpp/lwtrace/all.h>
 #include <library/cpp/testing/common/env.h>
+#include <library/cpp/testing/unittest/registar.h>
 
 #include <util/generic/algorithm.h>
 #include <util/generic/singleton.h>
 #include <util/generic/vector.h>
 #include <util/stream/file.h>
 #include <util/stream/str.h>
+#include <util/string/builder.h>
 #include <util/string/cast.h>
 #include <util/system/thread.h>
 
@@ -21,6 +23,18 @@
 #include <vector>
 
 namespace NActors::NV2SessionTest {
+
+    template <typename TCallback>
+    void WaitFor(TDuration timeout, TCallback&& cb, TStringBuf what) {
+        const TInstant deadline = TInstant::Now() + timeout;
+        while (TInstant::Now() < deadline) {
+            if (cb()) {
+                return;
+            }
+            Sleep(TDuration::MilliSeconds(10));
+        }
+        UNIT_FAIL(TStringBuilder() << "condition not met: " << what);
+    }
 
     // Counts disconnect notifications for a peer, re-subscribing after each one.
     class TConnectionMonitorActor : public TActorBootstrapped<TConnectionMonitorActor> {
@@ -67,13 +81,13 @@ namespace NActors::NV2SessionTest {
     struct TIoRecord {
         ui64 Cycles = 0;
         TThread::TId Tid = 0;
-        ui64 Session = 0; // 0 for ring-level records ("ring-submit")
+        ui64 Session = 0; // 0 for ring-level records
         TString Operation;
         bool Xdc = false;
         i64 Size = 0;
 
         bool IsCompress() const {
-            return Operation == "compress-main" || Operation == "compress-xdc";
+            return Operation == "compress-main" || Operation == "compress-xdc" || Operation == "compress-xdc-miss";
         }
     };
 
@@ -113,9 +127,12 @@ namespace NActors::NV2SessionTest {
 
         // IO probe records of all threads in timestamp order.
         std::vector<TIoRecord> ReadIo() {
-            Stop();
+            return ReadIo(Manager, "io");
+        }
+
+        static std::vector<TIoRecord> ReadIo(NLWTrace::TManager& manager, const TString& query) {
             TIoReader reader;
-            Manager.ReadLog("io", reader);
+            manager.ReadLog(query, reader);
             StableSortBy(reader.Records, [](const TIoRecord& r) { return r.Cycles; });
             return std::move(reader.Records);
         }

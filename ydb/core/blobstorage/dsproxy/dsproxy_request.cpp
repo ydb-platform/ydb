@@ -607,6 +607,9 @@ namespace NKikimr {
     }
 
     void TBlobStorageGroupProxy::Handle(TEvDeathNote::TPtr ev) {
+        if (const auto& latency = ev->Get()->Latency; latency.Count) {
+            latency.ApplyTo(Stat, TActivationContext::Now());
+        }
         const bool wasEmpty = ResponsivenessTracker.IsEmpty();
         for (const auto &item : ev->Get()->Responsiveness) {
             ResponsivenessTracker.Register(item.first, TActivationContext::Now(), item.second);
@@ -1022,6 +1025,13 @@ namespace NKikimr {
         SendResponseAndDie(std::move(ev), timeStats, Source, Cookie);
     }
 
+    void TBlobStorageGroupRequestActor::SendLatencyReport() {
+        if (Latency.Count) {
+            SendToProxy(std::make_unique<TEvLatencyReport>(Latency));
+            Latency.Count = 0;
+        }
+    }
+
     void TBlobStorageGroupRequestActor::PassAway() {
         // ensure we didn't keep execution relay on occasion
         Y_VERIFY_DEBUG_S(!ExecutionRelay, LogCtx.RequestPrefix << " actor died without properly sending response");
@@ -1030,7 +1040,9 @@ namespace NKikimr {
         Y_ABORT_UNLESS(!std::exchange(Dead, true));
         GetActiveCounter()->Dec();
         if (DoSendDeathNote) {
-            SendToProxy(std::make_unique<TEvDeathNote>(Responsiveness));
+            SendToProxy(std::make_unique<TEvDeathNote>(Responsiveness, Latency));
+        } else {
+            SendLatencyReport();
         }
         for (auto& [nodeId, sessionId] : NodeSubscriptions) {
             TActivationContext::Send(new IEventHandle(TEvents::TSystem::Unsubscribe, 0,
@@ -1091,9 +1103,8 @@ namespace NKikimr {
             SendToProxy(std::make_unique<TEvTimeStats>(std::move(*timeStats)));
         }
 
-        if (LatencyQueueKind) {
-            SendToProxy(std::make_unique<TEvLatencyReport>(*LatencyQueueKind,
-                    TActivationContext::Monotonic() - RequestStartTime));
+        if (Latency.Kind) {
+            Latency.Add(TActivationContext::Monotonic() - RequestStartTime);
         }
 
         // KIKIMR-6737

@@ -1,5 +1,6 @@
 #include "ydb_common_ut.h"
 
+#include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/tx/columnshard/test_helper/controllers.h>
 #include <ydb/core/wrappers/ut_helpers/s3_mock.h>
@@ -485,6 +486,27 @@ std::vector<TChangefeedDescription> DescribeChangefeeds(TSession& session, const
     auto describeResult = session.DescribeTable(tablePath).ExtractValueSync();
     UNIT_ASSERT_C(describeResult.IsSuccess(), describeResult.GetIssues().ToString());
     return describeResult.GetTableDescription().GetChangefeedDescriptions();
+}
+
+// CMS reports RUNNING before the tenant node's KQP compile service is registered. SchemeShard
+// compiles an imported external data source by a local send to that service.
+void WaitForCompileServices(NActors::TTestActorRuntime& runtime, const TVector<ui32>& nodeIndexes) {
+    const TInstant deadline = TInstant::Now() + TDuration::Seconds(30);
+    while (TInstant::Now() < deadline) {
+        bool ready = !nodeIndexes.empty();
+        for (ui32 nodeIdx : nodeIndexes) {
+            const auto serviceId = NKikimr::NKqp::MakeKqpCompileServiceID(runtime.GetNodeId(nodeIdx));
+            if (!runtime.GetLocalServiceId(serviceId, nodeIdx)) {
+                ready = false;
+                break;
+            }
+        }
+        if (ready) {
+            return;
+        }
+        Sleep(TDuration::MilliSeconds(100));
+    }
+    UNIT_FAIL("KQP compile service was not registered");
 }
 
 // note: the storage pool kind must be preconfigured in the server
@@ -5421,6 +5443,13 @@ Y_UNIT_TEST_SUITE(BackupRestoreS3) {
             restoredConfig.MutableFeatureFlags()->SetEnableColumnTableImportDependencyRetry(true);
             TBasicKikimrWithGrpcAndRootSchema<TTenantsTestSettings> restoredServer(restoredConfig);
             CreateDatabase(*restoredServer.Tenants_, "/Root/restored", "ssd");
+            TVector<ui32> databaseNodes;
+            for (ui32 nodeIdx = 0; nodeIdx < restoredServer.GetServer().StaticNodes(); ++nodeIdx) {
+                databaseNodes.push_back(nodeIdx);
+            }
+            const auto& tenantNodes = restoredServer.Tenants_->List("/Root/restored");
+            databaseNodes.insert(databaseNodes.end(), tenantNodes.begin(), tenantNodes.end());
+            WaitForCompileServices(*restoredServer.GetRuntime(), databaseNodes);
             auto restoredDriver = TDriver(TDriverConfig().SetEndpoint(Sprintf("localhost:%u", restoredServer.GetPort()))
                 .SetDatabase("/Root/restored").SetAuthToken("root@builtin").SetDiscoveryMode(EDiscoveryMode::Off));
             NQuery::TQueryClient restoredQueryClient(restoredDriver);

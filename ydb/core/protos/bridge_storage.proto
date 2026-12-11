@@ -57,6 +57,7 @@ message TPileSynchronizationResult {
     // Each fully bridged storage owner is counted once, using all required copies in all piles.
     // Omitted for pool- or pile-filtered reports.
     TDatabaseSyncCounts bridge_databases_by_sync_status = 6;
+    optional uint64 non_bridge_databases = 7;
 }
 
 message TDatabaseSynchronizationResult {
@@ -127,6 +128,7 @@ message TPileSynchronization {
     // Same classification as databases, restricted to fully bridged storage owners.
     // Shared storage counts once. Omitted for pool-filtered reports.
     TDatabaseSyncCounts bridge_databases = 3;
+    // Number of backup group members in this pile awaiting configuration.
     uint64 pending_backup_configs = 5;
 }
 

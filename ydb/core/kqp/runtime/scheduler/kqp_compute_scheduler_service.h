@@ -42,7 +42,7 @@ public:
 
     // The memory of all the queries on the node.
     ui64 GetTotalMemoryUsage() const;
-    // The expected memory of all the queries on the node: the initial (M) and the extended (X) memory of their tasks.
+    // The expected memory of all the queries on the node: the initial (M) and the elastic (E) memory of their tasks.
     ui64 GetTotalMemoryDemand() const;
 
     // The pool which accounts the memory of the queries of the given pool - the memory of any query is accounted,

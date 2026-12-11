@@ -51,7 +51,7 @@ const TDuration KQP_TASK_DEFAULT_DURATION = TDuration::Seconds(5);
 constexpr ui64 QUERY_MEMORY_LIMIT = 1'000;
 constexpr ui64 POOL_MEMORY_LIMIT = 500;
 // the part of the limits given for the optional memory, like the default SpillingPercent
-constexpr double EXTENDED_MEMORY_PERCENT = 80;
+constexpr double ELASTIC_MEMORY_PERCENT = 80;
 const TString DATABASE_ID = "db";
 const TString POOL_ID = "pool";
 
@@ -542,7 +542,7 @@ public:
         UNIT_TEST(SchedulerQueryQuotaManagerWithoutMemory);
         UNIT_TEST(SchedulerTaskQuotaManagerOptional);
         UNIT_TEST(SchedulerConcurrentChannels);
-        UNIT_TEST(TaskExtendedMemory);
+        UNIT_TEST(TaskElasticMemory);
     UNIT_TEST_SUITE_END();
 
     void SingleTask();
@@ -627,7 +627,7 @@ public:
     void SchedulerQueryQuotaManagerWithoutMemory();
     void SchedulerTaskQuotaManagerOptional();
     void SchedulerConcurrentChannels();
-    void TaskExtendedMemory();
+    void TaskElasticMemory();
 
 private:
     THolder<TTestBasicRuntime> Runtime;
@@ -999,7 +999,7 @@ void KqpRm::SchedulerQueryMemoryAccounting() {
     auto scheduler = MakeComputeScheduler();
     auto schedulerQuery = scheduler->AddOrUpdateQuery(DATABASE_ID, POOL_ID, 1);
     scheduler->UpdateFairShare();
-    auto memory = std::make_shared<NScheduler::TSchedulableMemory>(schedulerQuery, EXTENDED_MEMORY_PERCENT);
+    auto memory = std::make_shared<NScheduler::TSchedulableMemory>(schedulerQuery, ELASTIC_MEMORY_PERCENT);
     CheckQueryMemoryAccounting(CreateQueryQuotaManager(MakeTx(1, rm, POOL_ID, 100, DATABASE_ID), memory));
     CheckQueryMemoryAccounting(CreateQueryQuotaManager(MakeTx(2, rm, POOL_ID, 100, DATABASE_ID), memory, false), false);
 }
@@ -3603,14 +3603,14 @@ void KqpRm::SchedulerQueryQuotaManager() {
 
     {
         auto tx = MakeTx(1, rm, POOL_ID, 100, DATABASE_ID);
-        auto memory = std::make_shared<NScheduler::TSchedulableMemory>(schedulerQuery, EXTENDED_MEMORY_PERCENT);
+        auto memory = std::make_shared<NScheduler::TSchedulableMemory>(schedulerQuery, ELASTIC_MEMORY_PERCENT);
         auto query = CreateQueryQuotaManager(tx, memory);
         auto usage = [&]() -> ui64 {
             return scheduler->GetTotalMemoryUsage();
         };
 
         // the node service allocates 2 tasks (100 each, expected to grow by 150 each) and the channels (50): the
-        // scheduler accounts the external memory of the tasks, the extended memory is only the demand
+        // scheduler accounts the external memory of the tasks, the elastic memory is only the demand
         UNIT_ASSERT(query->AllocateTasks(2, 100 + 100 + 50, 150 + 150));
         UNIT_ASSERT_VALUES_EQUAL(query->GetCurrentQuota(), 250);
         UNIT_ASSERT_VALUES_EQUAL(usage(), 250);
@@ -3620,7 +3620,7 @@ void KqpRm::SchedulerQueryQuotaManager() {
         UNIT_ASSERT_VALUES_EQUAL(tx->TxExecutionUnits.load(), 2);
         UNIT_ASSERT_VALUES_EQUAL(RmGauge("RM/ExternalMemory"), 250);
         AssertSchedulerTxStats(rm, 0, 98);
-        // the extended part of the pool fair-share is 400: 150 left, the extended part of the total limit (800) is farther
+        // the elastic part of the pool fair-share is 400: 150 left, the elastic part of the total limit (800) is farther
         UNIT_ASSERT_VALUES_EQUAL(query->GetMemoryAvailability(), 150);
         UNIT_ASSERT_VALUES_EQUAL(query->GetMemoryAvailability(), memory->GetAvailability());
 
@@ -3641,7 +3641,7 @@ void KqpRm::SchedulerQueryQuotaManager() {
         UNIT_ASSERT_VALUES_EQUAL(RmGauge("RM/Memory"), 128);
         UNIT_ASSERT_VALUES_EQUAL(query->GetMemoryAvailability(), 22);
 
-        // the optional memory is refused quietly past the extended part of the pool fair-share
+        // the optional memory is refused quietly past the elastic part of the pool fair-share
         UNIT_ASSERT(!query->AllocateQuota(100, /* isOptional = */ true));
         UNIT_ASSERT_VALUES_EQUAL(RmRate("RM/OptionalMemoryRefused"), 1);
         UNIT_ASSERT_VALUES_EQUAL(RmRate("RM/NotEnoughMemory"), 0);
@@ -3691,7 +3691,7 @@ void KqpRm::SchedulerQueryQuotaManager() {
         // the children outlive the owner (the query manager actor dies before the compute actors are destroyed)
         std::weak_ptr<IQueryQuotaManager> weak = query;
         query.reset();
-        // the compute actor of task 1 terminates: its execution unit, initial limit and extended memory come back
+        // the compute actor of task 1 terminates: its execution unit, initial limit and elastic memory come back
         weak.lock()->FreeTasks(1, 100, 150);
         UNIT_ASSERT_VALUES_EQUAL(weak.lock()->GetCurrentQuota(), 278);
         UNIT_ASSERT_VALUES_EQUAL(usage(), 278);
@@ -3721,7 +3721,7 @@ void KqpRm::SchedulerQueryQuotaManager() {
     AssertSchedulerTxStats(rm, 0, 100);
 }
 
-// Dynamic task allocations beyond initial ExternalMemory + ExtendedMemory raise published MemoryDemand,
+// Dynamic task allocations beyond initial ExternalMemory + ElasticMemory raise published MemoryDemand,
 // and multiple transactions sharing the default pool each contribute Max(AllocatedMemory, expected).
 void KqpRm::SchedulerQueryQuotaManagerGrowthUpdatesDemand() {
     SetComputeSchedulerMemoryFlag(true);
@@ -3736,11 +3736,11 @@ void KqpRm::SchedulerQueryQuotaManagerGrowthUpdatesDemand() {
 
     {
         auto tx = MakeTx(1, rm, POOL_ID, 100, DATABASE_ID);
-        auto memory = std::make_shared<NScheduler::TSchedulableMemory>(schedulerQuery, EXTENDED_MEMORY_PERCENT);
+        auto memory = std::make_shared<NScheduler::TSchedulableMemory>(schedulerQuery, ELASTIC_MEMORY_PERCENT);
         auto query = CreateQueryQuotaManager(tx, memory);
 
-        // Light task with zero extended estimate grows via TaskQuotaManager allocations.
-        UNIT_ASSERT(query->AllocateTasks(1, 100, /* extendedMemory = */ 0));
+        // Light task with zero elastic estimate grows via TaskQuotaManager allocations.
+        UNIT_ASSERT(query->AllocateTasks(1, 100, /* elasticMemory = */ 0));
         UNIT_ASSERT_VALUES_EQUAL(schedulerQuery->MemoryDemand.load(), 100);
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 100);
 
@@ -3757,16 +3757,16 @@ void KqpRm::SchedulerQueryQuotaManagerGrowthUpdatesDemand() {
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 100);
     }
 
-    // Two transactions sharing the default pool leaf: tx1 grows past extended=0, tx2 holds extended=300.
+    // Two transactions sharing the default pool leaf: tx1 grows past elastic=0, tx2 holds elastic=300.
     {
         auto tx1 = MakeTx(2, rm, "", 100, DATABASE_ID);
         auto tx2 = MakeTx(3, rm, "", 100, DATABASE_ID);
-        auto q1 = CreateQueryQuotaManager(tx1, std::make_shared<NScheduler::TSchedulableMemory>(defaultPool, EXTENDED_MEMORY_PERCENT));
-        auto q2 = CreateQueryQuotaManager(tx2, std::make_shared<NScheduler::TSchedulableMemory>(defaultPool, EXTENDED_MEMORY_PERCENT));
+        auto q1 = CreateQueryQuotaManager(tx1, std::make_shared<NScheduler::TSchedulableMemory>(defaultPool, ELASTIC_MEMORY_PERCENT));
+        auto q2 = CreateQueryQuotaManager(tx2, std::make_shared<NScheduler::TSchedulableMemory>(defaultPool, ELASTIC_MEMORY_PERCENT));
 
-        UNIT_ASSERT(q1->AllocateTasks(1, 100, /* extendedMemory = */ 0));
+        UNIT_ASSERT(q1->AllocateTasks(1, 100, /* elasticMemory = */ 0));
         UNIT_ASSERT(q1->AllocateQuota(300, /* isOptional = */ false)); // used=400, expected=100 -> demand=400
-        UNIT_ASSERT(q2->AllocateTasks(1, 100, /* extendedMemory = */ 300)); // used=100, expected=400 -> demand=400
+        UNIT_ASSERT(q2->AllocateTasks(1, 100, /* elasticMemory = */ 300)); // used=100, expected=400 -> demand=400
 
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryUsage(), 500);
         UNIT_ASSERT_VALUES_EQUAL(defaultPool->MemoryDemand.load(), 800);
@@ -3796,7 +3796,7 @@ void KqpRm::SchedulerQueryQuotaManagerDefaultPool() {
 
     {
         auto tx = MakeTx(1, rm, "", 100, DATABASE_ID);
-        auto memory = std::make_shared<NScheduler::TSchedulableMemory>(pool, EXTENDED_MEMORY_PERCENT);
+        auto memory = std::make_shared<NScheduler::TSchedulableMemory>(pool, ELASTIC_MEMORY_PERCENT);
         auto query = CreateQueryQuotaManager(tx, memory);
 
         UNIT_ASSERT(query->AllocateTasks(1, 700));
@@ -3878,8 +3878,8 @@ void KqpRm::SchedulerQueryQuotaManagerWithoutMemory() {
 }
 
 // The task and channel quota managers pass the optional flag on to the scheduler through the query quota manager:
-// the optional memory is refused quietly past the extended part of the limits (the default pool here: the total limit
-// 1000, the extended part 800), RM/OptionalMemoryRefused counts it, RM/NotEnoughMemory does not
+// the optional memory is refused quietly past the elastic part of the limits (the default pool here: the total limit
+// 1000, the elastic part 800), RM/OptionalMemoryRefused counts it, RM/NotEnoughMemory does not
 void KqpRm::SchedulerTaskQuotaManagerOptional() {
     SetComputeSchedulerMemoryFlag(true);
     StartRms();
@@ -3888,7 +3888,7 @@ void KqpRm::SchedulerTaskQuotaManagerOptional() {
     auto rm = GetKqpResourceManager(ResourceManagers.front().NodeId());
     auto scheduler = MakeComputeScheduler();
     auto memory = std::make_shared<NScheduler::TSchedulableMemory>(
-        scheduler->GetOrCreateMemoryPool(DATABASE_ID, ""), EXTENDED_MEMORY_PERCENT);
+        scheduler->GetOrCreateMemoryPool(DATABASE_ID, ""), ELASTIC_MEMORY_PERCENT);
     scheduler->UpdateFairShare();
     auto usage = [&]() -> ui64 {
         return scheduler->GetTotalMemoryUsage();
@@ -3908,7 +3908,7 @@ void KqpRm::SchedulerTaskQuotaManagerOptional() {
             auto qm = CreateTaskQuotaManager(query, 1, initialLimit);
             UNIT_ASSERT(qm->AllocateQuota(50, /* isOptional = */ true)); // fits in the initial limit
             UNIT_ASSERT_VALUES_EQUAL(qm->GetMemoryAvailability(), 700 + 50); // the scheduler value plus the local leftover
-            UNIT_ASSERT(!qm->AllocateQuota(1500, /* isOptional = */ true)); // the 1 MB step is past the extended part
+            UNIT_ASSERT(!qm->AllocateQuota(1500, /* isOptional = */ true)); // the 1 MB step is past the elastic part
             UNIT_ASSERT_VALUES_EQUAL(RmRate("RM/OptionalMemoryRefused"), 1); // the flag reached the scheduler
             UNIT_ASSERT_VALUES_EQUAL(RmRate("RM/NotEnoughMemory"), 0);
             UNIT_ASSERT_VALUES_EQUAL(usage(), 100);
@@ -3945,7 +3945,7 @@ void KqpRm::SchedulerTaskQuotaManagerOptional() {
             UNIT_ASSERT(!cm->AllocateQuota(100, /* isOptional = */ true)); // 100 - 10 prepaid = 90, aligned to 96 > 40
             UNIT_ASSERT_VALUES_EQUAL(RmRate("RM/OptionalMemoryRefused"), 3);
             UNIT_ASSERT_VALUES_EQUAL(cm->GetMemoryAvailability(), 10 + 40); // the prepaid quota is restored
-            UNIT_ASSERT(cm->AllocateQuota(100, /* isOptional = */ false)); // mandatory: past the extended part, up to the limit
+            UNIT_ASSERT(cm->AllocateQuota(100, /* isOptional = */ false)); // mandatory: past the elastic part, up to the limit
             UNIT_ASSERT_VALUES_EQUAL(query->GetMemoryAvailability(), -56);
             UNIT_ASSERT_VALUES_EQUAL(cm->GetMemoryAvailability(), -56); // a negative value dominates the 6 prepaid
             UNIT_ASSERT_VALUES_EQUAL(usage(), 600 + 160 + 96);
@@ -3990,7 +3990,7 @@ void KqpRm::SchedulerConcurrentChannels() {
     auto rm = GetKqpResourceManager(ResourceManagers.front().NodeId());
     auto scheduler = MakeComputeScheduler();
     auto memory = std::make_shared<NScheduler::TSchedulableMemory>(
-        scheduler->GetOrCreateMemoryPool(DATABASE_ID, ""), EXTENDED_MEMORY_PERCENT);
+        scheduler->GetOrCreateMemoryPool(DATABASE_ID, ""), ELASTIC_MEMORY_PERCENT);
     scheduler->UpdateFairShare();
 
     {
@@ -4051,16 +4051,16 @@ void KqpRm::SchedulerConcurrentChannels() {
 
 // A heavy program (MapJoin or StateAggregation) is expected to grow up to the heavy limit, a light one - up to the
 // light limit, both only beyond their initial limits
-void KqpRm::TaskExtendedMemory() {
+void KqpRm::TaskElasticMemory() {
     const ui64 lightLimit = 1'000;
     const ui64 heavyLimit = 30'000;
 
     NYql::NDqProto::TDqTask light;
     UNIT_ASSERT(!IsHeavyProgram(light));
-    UNIT_ASSERT_VALUES_EQUAL(EstimateTaskExtendedMemory(light, lightLimit, lightLimit, heavyLimit), 0);
-    UNIT_ASSERT_VALUES_EQUAL(EstimateTaskExtendedMemory(light, 2 * lightLimit, lightLimit, heavyLimit), 0);
-    UNIT_ASSERT_VALUES_EQUAL(EstimateTaskExtendedMemory(light, heavyLimit, lightLimit, heavyLimit), 0);
-    UNIT_ASSERT_VALUES_EQUAL(EstimateTaskExtendedMemory(light, 400, lightLimit, heavyLimit), lightLimit - 400);
+    UNIT_ASSERT_VALUES_EQUAL(EstimateTaskElasticMemory(light, lightLimit, lightLimit, heavyLimit), 0);
+    UNIT_ASSERT_VALUES_EQUAL(EstimateTaskElasticMemory(light, 2 * lightLimit, lightLimit, heavyLimit), 0);
+    UNIT_ASSERT_VALUES_EQUAL(EstimateTaskElasticMemory(light, heavyLimit, lightLimit, heavyLimit), 0);
+    UNIT_ASSERT_VALUES_EQUAL(EstimateTaskElasticMemory(light, 400, lightLimit, heavyLimit), lightLimit - 400);
 
     NYql::NDqProto::TDqTask mapJoin;
     mapJoin.MutableProgram()->MutableSettings()->SetHasMapJoin(true);
@@ -4069,10 +4069,10 @@ void KqpRm::TaskExtendedMemory() {
 
     for (const auto* heavy : {&mapJoin, &stateAggregation}) {
         UNIT_ASSERT(IsHeavyProgram(*heavy));
-        UNIT_ASSERT_VALUES_EQUAL(EstimateTaskExtendedMemory(*heavy, lightLimit, lightLimit, heavyLimit), heavyLimit - lightLimit);
-        UNIT_ASSERT_VALUES_EQUAL(EstimateTaskExtendedMemory(*heavy, 0, lightLimit, heavyLimit), heavyLimit);
-        UNIT_ASSERT_VALUES_EQUAL(EstimateTaskExtendedMemory(*heavy, heavyLimit, lightLimit, heavyLimit), 0);
-        UNIT_ASSERT_VALUES_EQUAL(EstimateTaskExtendedMemory(*heavy, heavyLimit + 1, lightLimit, heavyLimit), 0);
+        UNIT_ASSERT_VALUES_EQUAL(EstimateTaskElasticMemory(*heavy, lightLimit, lightLimit, heavyLimit), heavyLimit - lightLimit);
+        UNIT_ASSERT_VALUES_EQUAL(EstimateTaskElasticMemory(*heavy, 0, lightLimit, heavyLimit), heavyLimit);
+        UNIT_ASSERT_VALUES_EQUAL(EstimateTaskElasticMemory(*heavy, heavyLimit, lightLimit, heavyLimit), 0);
+        UNIT_ASSERT_VALUES_EQUAL(EstimateTaskElasticMemory(*heavy, heavyLimit + 1, lightLimit, heavyLimit), 0);
     }
 }
 

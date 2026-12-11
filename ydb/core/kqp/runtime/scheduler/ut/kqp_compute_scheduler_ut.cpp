@@ -3487,9 +3487,9 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         auto q2 = scheduler->AddOrUpdateQuery("db1", NResourcePool::DEFAULT_POOL_ID, 2);
         auto qNamed = scheduler->AddOrUpdateQuery("db1", "pool1", 3);
 
-        TSchedulableMemory m1(q1, /* extendedMemoryPercent */ 80);
-        TSchedulableMemory m2(q2, /* extendedMemoryPercent */ 80);
-        TSchedulableMemory mNamed(qNamed, /* extendedMemoryPercent */ 80);
+        TSchedulableMemory m1(q1, /* elasticMemoryPercent */ 80);
+        TSchedulableMemory m2(q2, /* elasticMemoryPercent */ 80);
+        TSchedulableMemory mNamed(qNamed, /* elasticMemoryPercent */ 80);
 
         m1.SetDemand(1'000);
         UNIT_ASSERT(m1.TryIncreaseUsage(200));
@@ -3622,20 +3622,20 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         mOther.SetDemand(0);
     }
 
-    Y_UNIT_TEST(OptionalMemoryStopsAtExtendedPart) {
+    Y_UNIT_TEST(OptionalMemoryStopsAtElasticPart) {
         /*
             Scenario:
-            - The extended part is 80% of the pool fair-share and of the total limit
+            - The elastic part is 80% of the pool fair-share and of the total limit
             - The optional memory is refused past it, the mandatory one is not
-            - The availability is the rest of the nearest extended part, negative past it
+            - The availability is the rest of the nearest elastic part, negative past it
         */
         auto scheduler = MakeScheduler(1'000);
         scheduler->AddOrUpdatePool("db1", "pool1", {.MemoryLimit = 500});
         auto query = scheduler->AddOrUpdateQuery("db1", "pool1", 1);
         scheduler->UpdateFairShare();
 
-        TSchedulableMemory poolMemory(query, /* extendedMemoryPercent */ 80);
-        TSchedulableMemory defaultMemory(scheduler->GetOrCreateMemoryPool("db1", ""), /* extendedMemoryPercent */ 80);
+        TSchedulableMemory poolMemory(query, /* elasticMemoryPercent */ 80);
+        TSchedulableMemory defaultMemory(scheduler->GetOrCreateMemoryPool("db1", ""), /* elasticMemoryPercent */ 80);
 
         UNIT_ASSERT_VALUES_EQUAL(query->GetSnapshot()->MemoryFairShare, 500);
 
@@ -3961,7 +3961,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
             UNIT_ASSERT(scheduler->GetReadQuery("db1", poolId));
         }
         auto query1 = scheduler->AddOrUpdateQuery("db1", "p0", 1);
-        TSchedulableMemory memory1(query1, /* extendedMemoryPercent */ 80);
+        TSchedulableMemory memory1(query1, /* elasticMemoryPercent */ 80);
         memory1.SetDemand(10);
         scheduler->UpdateFairShare();
 
@@ -4048,7 +4048,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         UNIT_ASSERT(scheduler->GetReadQuery("db2", "p_db2"));
 
         auto query1 = scheduler->AddOrUpdateQuery("db1", "p0", 1);
-        TSchedulableMemory memory1(query1, /* extendedMemoryPercent */ 80);
+        TSchedulableMemory memory1(query1, /* elasticMemoryPercent */ 80);
         memory1.SetDemand(10);
         scheduler->UpdateFairShare();
 
@@ -4247,9 +4247,9 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         childPool1->AddQuery(q1);
         childPool2->AddQuery(q2);
 
-        TSchedulableMemory m1(q1, /* extendedMemoryPercent */ 80);
-        TSchedulableMemory m2(q2, /* extendedMemoryPercent */ 80);
-        TSchedulableMemory mDefault(defaultPool, /* extendedMemoryPercent */ 80);
+        TSchedulableMemory m1(q1, /* elasticMemoryPercent */ 80);
+        TSchedulableMemory m2(q2, /* elasticMemoryPercent */ 80);
+        TSchedulableMemory mDefault(defaultPool, /* elasticMemoryPercent */ 80);
 
         auto update = [&] {
             NHdrf::NSnapshot::TRootPtr snap(root->TakeSnapshot());
@@ -4274,7 +4274,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         UNIT_ASSERT_VALUES_EQUAL(q2->MemoryFairShare.load(), 250);
 
         // Child1 fills its 250 share and overshoots unconditionally by 100 -> parentPool usage is 350/500.
-        // Extended part (80%) of parentPool is 400 -> only 50 optional / 150 mandatory left on parentPool,
+        // Elastic part (80%) of parentPool is 400 -> only 50 optional / 150 mandatory left on parentPool,
         // even though q2/childPool2 have 200 optional / 250 mandatory and root has 150 optional / 350 mandatory.
         UNIT_ASSERT(m1.TryIncreaseUsage(250));
         m1.IncreaseUsage(100);
@@ -4282,7 +4282,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         UNIT_ASSERT_VALUES_EQUAL(db->MemoryUsage.load(), 650); // 300 default + 350 parentPool
         UNIT_ASSERT_VALUES_EQUAL(m2.GetAvailability(), 50);
 
-        // Optional allocation past intermediate parentPool's extended part (400) fails with clean rollback.
+        // Optional allocation past intermediate parentPool's elastic part (400) fails with clean rollback.
         UNIT_ASSERT(!m2.TryIncreaseUsage(51, /* optional */ true));
         UNIT_ASSERT_VALUES_EQUAL(q2->MemoryUsage.load(), 0);
         UNIT_ASSERT_VALUES_EQUAL(childPool2->MemoryUsage.load(), 0);

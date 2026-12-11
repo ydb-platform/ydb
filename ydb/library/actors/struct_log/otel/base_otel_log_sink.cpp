@@ -61,7 +61,7 @@ void TBaseOtelLogSink::FillLogRequest(
     FillResourceAttributes(*resource_logs->mutable_resource()->mutable_attributes());
 
     otel_logs_v1::ScopeLogs* scope_logs = resource_logs->add_scope_logs();
-    scope_logs->mutable_scope()->set_name(Settings.ScopeName);
+    scope_logs->mutable_scope()->set_name(EncodeOtelProtoStringField(Settings.ScopeName));
     FillScopeAttributes(*scope_logs->mutable_scope()->mutable_attributes());
 
     for(size_t i = startIndex; i < finishIndex; i++) {

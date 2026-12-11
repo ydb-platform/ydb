@@ -81,7 +81,7 @@ protected:
         const TString& key,
         TValue&& val) {
         auto* kv = attrs.Add();
-        kv->set_key(key);
+        kv->set_key(EncodeOtelProtoStringField(key));
         *kv->mutable_value() = CreateAnyValue(std::forward<TValue>(val));
     }
     static otel_logs_v1::SeverityNumber GetOtelSeverity(NActors::NLog::EPrio priority);

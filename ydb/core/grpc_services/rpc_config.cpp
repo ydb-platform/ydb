@@ -329,8 +329,13 @@ public:
         return NACLib::GenericManage;
     }
 
+    bool IsMainConfigDryRun() const override {
+        const auto* request = GetProtoRequest();
+        return request->dry_run() && request->action_case() == Ydb::Config::ReplaceConfigRequest::kReplace;
+    }
+
     void FillDistconfQuery(NStorage::TEvNodeConfigInvokeOnRoot& ev) {
-        auto *cmd = ev.Record.MutableReplaceStorageConfig();
+        auto *cmd = IsMainConfigDryRun() ? ev.Record.MutableValidateStorageConfig() : ev.Record.MutableReplaceStorageConfig();
 
         auto *protoRequest = GetProtoRequest();
         auto shim = ConvertConfigReplaceRequest(*protoRequest);

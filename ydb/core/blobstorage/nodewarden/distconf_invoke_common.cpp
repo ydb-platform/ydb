@@ -170,6 +170,13 @@ namespace NKikimr::NStorage {
                     case TQuery::kFetchStorageConfig:
                         return FetchStorageConfig(op.Command.GetFetchStorageConfig());
 
+                    case TQuery::kValidateStorageConfig: {
+                        // This handler executes only at the root, after forwarding has ended.
+                        auto request = std::move(*op.Command.MutableValidateStorageConfig());
+                        request.SetDryRun(true);
+                        op.Command.MutableReplaceStorageConfig()->Swap(&request);
+                        [[fallthrough]];
+                    }
                     case TQuery::kReplaceStorageConfig:
                         return ReplaceStorageConfig(op.Command.GetReplaceStorageConfig());
 
@@ -1072,7 +1079,7 @@ namespace NKikimr::NStorage {
     TDistributedConfigKeeper::TInvokeOperation::EKind TInvokeRequestHandlerActor::ClassifyForQueue() {
         using EKind = TInvokeOperation::EKind;
         if (const auto* op = std::get_if<TInvokeExternalOperation>(&Query)) {
-            if (op->Command.HasReplaceStorageConfig()) {
+            if (op->Command.HasReplaceStorageConfig() || op->Command.HasValidateStorageConfig()) {
                 return EKind::ConfigUpdate;
             }
             if (op->Command.HasSwitchBridgeClusterState() && Self->IsBridged() && Self->StorageConfig->GetGeneration()) {

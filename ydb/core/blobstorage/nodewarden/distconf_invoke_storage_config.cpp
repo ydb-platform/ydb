@@ -1049,6 +1049,9 @@ namespace NKikimr::NStorage {
                 break;
 
             case EControllerOp::DISABLE_DISTCONF:
+                if (IsDryRun && response.GetStatus(0).GetInterfaceVersion() < BSC_INTERFACE_REPLACE_CONFIG_DRY_RUN) {
+                    throw TExError() << "BS_CONTROLLER is too old for dry-run config replacement";
+                }
                 ValidateReplaceStorageConfig(Self->StorageConfigYaml,
                     Self->MainConfigYamlVersion ? *Self->MainConfigYamlVersion + 1 : 0,
                     Self->StorageConfig->GetExpectedStorageYamlVersion());

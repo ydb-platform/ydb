@@ -1,5 +1,6 @@
 from pathlib import Path
 import os
+import runpy
 import sys
 import tempfile
 import unittest
@@ -7,7 +8,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import graph_compare
-from ydb.ci.build_profiles.build_profiles import resolve_build
+profiles_path = Path(__file__).resolve().parents[3] / 'ydb/ci/build_profiles/build_profiles.py'
+resolve_build = runpy.run_path(str(profiles_path))['resolve_build']
 
 
 class GraphCompareTest(unittest.TestCase):

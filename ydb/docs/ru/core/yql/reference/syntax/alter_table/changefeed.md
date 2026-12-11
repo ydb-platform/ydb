@@ -18,7 +18,6 @@
     * `NEW_AND_OLD_IMAGES` - комбинация режимов `NEW_IMAGE` и `OLD_IMAGE`. Будут записаны значения всех столбцов _до_ и _в результате_ изменения.
 * `FORMAT` — формат данных, в котором будут записаны данные:
     * `JSON` — записывать данные в формате {% if oss == true and backend_name == "YDB" %}[JSON](../../../../concepts/cdc.md#json-record-structure){% else %}JSON{% endif %}.
-    * `INTEROPERABLE_JSON` — сохранять типизированные значения столбцов в {% if oss == true and backend_name == "YDB" %}[формате INTEROPERABLE_JSON](../../../../concepts/cdc.md#interoperable-json){% else %}формате INTEROPERABLE_JSON{% endif %}.
 
     {% if audience == "tech" %}
 

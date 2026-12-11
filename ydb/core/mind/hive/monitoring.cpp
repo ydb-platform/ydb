@@ -1270,7 +1270,7 @@ public:
             case google::protobuf::FieldDescriptor::CPPTYPE_DOUBLE:
                 {
                     out << "<div class='col-sm-2' style='padding-top:5px'><input id='" << param << "' class='form-control' type='number' step='0.01' style='max-width:170px' value='"
-                        << reflection->GetDouble(Self->CurrentConfig, field) << "' onkeydown='edit(this);' onchange='edit(this);'></div>";
+                        << reflection->GetDouble(Self->CurrentConfig, field) << "' oninput='edit(this);' onchange='edit(this);'></div>";
                     out << "<div class='col-sm-1'><button type='button' class='btn' style='margin-top:5px' onclick='applyVal(this, \"" << param << "\");' disabled='true'>Apply</button></div>";
                     out << "<div class='col-sm-1'><button type='button' class='btn' style='margin-top:5px' onclick='resetVal(this, \"" << param << "\");' " << (localOverrided ? "" : "disabled='true'") << ">Reset</button></div>";
                     if (reflection->HasField(Self->ClusterConfig, field)) {
@@ -1284,7 +1284,7 @@ public:
             case google::protobuf::FieldDescriptor::CPPTYPE_UINT64:
                 {
                     out << "<div class='col-sm-2' style='padding-top:5px'><input id='" << param << "' class='form-control' type='number' style='max-width:170px' value='"
-                        << reflection->GetUInt64(Self->CurrentConfig, field) << "' onkeydown='edit(this);' onchange='edit(this);'></div>";
+                        << reflection->GetUInt64(Self->CurrentConfig, field) << "' oninput='edit(this);' onchange='edit(this);'></div>";
                     out << "<div class='col-sm-1'><button type='button' class='btn' style='margin-top:5px' onclick='applyVal(this, \"" << param << "\");' disabled='true'>Apply</button></div>";
                     out << "<div class='col-sm-1'><button type='button' class='btn' style='margin-top:5px' onclick='resetVal(this, \"" << param << "\");' " << (localOverrided ? "" : "disabled='true'") << ">Reset</button></div>";
                     if (reflection->HasField(Self->ClusterConfig, field)) {
@@ -1298,7 +1298,7 @@ public:
             case google::protobuf::FieldDescriptor::CPPTYPE_BOOL:
                 {
                     out << "<div class='col-sm-2' style='padding-top:5px'><input id='" << param << "' class='form-control' type='checkbox' style='width:20px;height:20px'"
-                        << (reflection->GetBool(Self->CurrentConfig, field) ? " checked" : "") << " onkeydown='edit(this);' onchange='edit(this);'></div>";
+                        << (reflection->GetBool(Self->CurrentConfig, field) ? " checked" : "") << " oninput='edit(this);' onchange='edit(this);'></div>";
                     out << "<div class='col-sm-1'><button type='button' class='btn' style='margin-top:5px' onclick=\"applyVal(this, '" << param << "', $('#" << param << "').is(':checked') ? 1 : 0);\" disabled='true'>Apply</button></div>";
                     out << "<div class='col-sm-1'><button type='button' class='btn' style='margin-top:5px' onclick=\"resetVal(this, '" << param << "'," << (reflection->GetBool(Self->ClusterConfig, field) ? "true" : "false") << ");\" " << (localOverrided ? "" : "disabled='true'") << ">Reset</button></div>";
                     if (reflection->HasField(Self->ClusterConfig, field)) {
@@ -1382,7 +1382,7 @@ public:
                  << descriptionIcon << ":</div>";
             // editable current value
             out << "<div class='col-sm-2' style='padding-top:5px'>"
-                << "<input id='" << param << "' style='max-width:170px;margin-top:7px' onkeydown='edit(this);' onchange='edit(this);'"
+                << "<input id='" << param << "' style='max-width:170px;margin-top:7px' oninput='edit(this);' onchange='edit(this);'"
                 << " value='" << currentValue << "'>"
                 << "</div>";
             // apply button
@@ -1540,46 +1540,65 @@ public:
                });
 
                function edit(button) {
-                   $(button).parents('div').next().children('button').prop('disabled', false);
+                   var row = $(button).closest('.row');
+                   row.data('editRevision', {});
+                   row.children('div').children('button').first().prop('disabled', false);
+               }
+
+               function updateConfig(button, url, reset) {
+                   var row = $(button).closest('.row');
+                   var apply = row.children('div').children('button').first();
+                   var resetButton = apply.parent().next().children('button');
+                   var revision = row.data('editRevision');
+                   var request = {};
+                   row.data('configRequest', request);
+                   $.ajax({
+                       type: 'POST',
+                       url: url,
+                       success: function() {
+                           if (row.data('configRequest') !== request) {
+                               return;
+                           }
+                           row.removeData('configRequest');
+                           if (row.data('editRevision') === revision) {
+                               if (reset) {
+                                   reset();
+                               }
+                               apply.prop('disabled', true).removeClass('btn-danger').removeAttr('title');
+                           }
+                           resetButton.prop('disabled', !!reset).removeClass('btn-danger');
+                           row.find('label').css('font-weight', reset ? 'normal' : '');
+                       },
+                       error: function() {
+                           if (row.data('configRequest') === request) {
+                               row.removeData('configRequest');
+                               if (reset || row.data('editRevision') === revision) {
+                                   $(button).addClass('btn-danger');
+                               }
+                           }
+                       }
+                   });
                }
 
                function applyVal(button, name, val) {
                    var input = $('#' + name);
-                   $.ajax({
-                       type: 'POST',
-                       url: document.URL + '&' + name + '=' + (val === undefined ? input.val() : val),
-                       success: function() {
-                         $(button).prop('disabled', true).removeClass('btn-danger');
-                         $(button).parent().next().children().prop('disabled', false);
-                         $(button).parent().parent().find('label').removeAttr('style');
-                       },
-                       error: function() { $(button).addClass('btn-danger'); }
-                   });
+                   updateConfig(button, document.URL + '&' + name + '=' + (val === undefined ? input.val() : val));
                }
 
                function resetVal(button, name, val) {
                    var input = $('#' + name);
-                   $.ajax({
-                       type: 'POST',
-                       url: document.URL + '&' + name + '=',
-                       success: function() {
-                         if (val == undefined) {
-                            var v = $('#CMS' + name).text();
-                            if (v == '-') {
-                                v = $('#Default' + name).text();
-                            }
-                            input.val(v);
-                         } else {
-                            if (val === false || val === true) {
-                                input.prop('checked', val);
-                            } else {
-                                input.val(val);
-                            }
-                         }
-                         $(button).prop('disabled', true).removeClass('btn-danger');
-                         $(button).parent().parent().find('label').attr('style', 'font-weight:normal');
-                       },
-                       error: function() { $(button).addClass('btn-danger'); }
+                   updateConfig(button, document.URL + '&' + name + '=', function() {
+                       if (val === undefined) {
+                           val = $('#CMS' + name).text();
+                           if (val === '-') {
+                               val = $('#Default' + name).text();
+                           }
+                       }
+                       if (typeof val === 'boolean') {
+                           input.prop('checked', val);
+                       } else {
+                           input.val(val);
+                       }
                    });
                }
 
@@ -1597,25 +1616,28 @@ public:
                            val += ';';
                        val += type + ':' + cpu + mem + net;
                    }
-                   var name = 'allowedMetrics';
-                   $.ajax({
-                       type: 'POST',
-                       url: document.URL + '&' + name + '=' + val,
-                       success: function() {
-                         $(button).prop('disabled', true).removeClass('btn-danger');
-                         $(button).parent().next().children('button').prop('disabled', false);
-                         $(button).parent().parent().find('label').removeAttr('style');
-                       },
-                       error: function() { $(button).addClass('btn-danger'); }
-                   });
+                   updateConfig(button, document.URL + '&allowedMetrics=' + val);
                }
 
                function resetTab(button) {
+                   var row = $(button).closest('.row');
+                   var request = {};
+                   row.data('configRequest', request);
                    $.ajax({
                        type: 'POST',
                        url: document.URL + '&resetAllowedMetrics=1',
-                       success: function() { document.location.reload(); },
-                       error: function() { $(button).addClass('btn-danger'); }
+                       success: function() {
+                           if (row.data('configRequest') === request) {
+                               row.removeData('configRequest');
+                               document.location.reload();
+                           }
+                       },
+                       error: function() {
+                           if (row.data('configRequest') === request) {
+                               row.removeData('configRequest');
+                               $(button).addClass('btn-danger');
+                           }
+                       }
                    });
                }
 

@@ -3499,15 +3499,16 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         // Both default queries get the full node memory budget; read-only query stays at 0.
         UNIT_ASSERT_VALUES_EQUAL(q1->GetSnapshot()->MemoryFairShare, 1'000);
         UNIT_ASSERT_VALUES_EQUAL(q1->GetSnapshot()->MemoryStartShare, 1'000);
-        UNIT_ASSERT_VALUES_EQUAL(q1->GetSnapshot()->MemoryPoolFairShare, 1'000);
+        UNIT_ASSERT_VALUES_EQUAL(q1->MemoryFairShare.load(), 1'000);
         UNIT_ASSERT_VALUES_EQUAL(q2->GetSnapshot()->MemoryFairShare, 1'000);
         UNIT_ASSERT_VALUES_EQUAL(q2->GetSnapshot()->MemoryStartShare, 1'000);
-        UNIT_ASSERT_VALUES_EQUAL(q2->GetSnapshot()->MemoryPoolFairShare, 1'000);
+        UNIT_ASSERT_VALUES_EQUAL(q2->MemoryFairShare.load(), 1'000);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetOrCreateMemoryPool("db1", "")->MemoryFairShare.load(), NHdrf::Infinity());
 
         const auto readQuery = scheduler->GetReadQuery("db1", NResourcePool::DEFAULT_POOL_ID);
         UNIT_ASSERT(readQuery && readQuery->GetSnapshot());
         UNIT_ASSERT_VALUES_EQUAL(readQuery->GetSnapshot()->MemoryFairShare, 0);
-        UNIT_ASSERT_VALUES_EQUAL(readQuery->GetSnapshot()->MemoryPoolFairShare, 0);
+        UNIT_ASSERT_VALUES_EQUAL(readQuery->MemoryFairShare.load(), 0);
 
         // Named pool gets node budget minus default usage.
         UNIT_ASSERT_VALUES_EQUAL(qNamed->GetSnapshot()->MemoryFairShare, 800);
@@ -3586,8 +3587,9 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         UNIT_ASSERT_VALUES_EQUAL(pool1Snap->LocalMemoryDemand, 200);
         UNIT_ASSERT_VALUES_EQUAL(q1->GetSnapshot()->MemoryFairShare, 100);
         UNIT_ASSERT_VALUES_EQUAL(q2->GetSnapshot()->MemoryFairShare, 300);
-        UNIT_ASSERT_VALUES_EQUAL(q1->GetSnapshot()->MemoryPoolFairShare, 600);
-        UNIT_ASSERT_VALUES_EQUAL(q2->GetSnapshot()->MemoryPoolFairShare, 600);
+        UNIT_ASSERT_VALUES_EQUAL(q1->MemoryFairShare.load(), 100);
+        UNIT_ASSERT_VALUES_EQUAL(q2->MemoryFairShare.load(), 300);
+        UNIT_ASSERT_VALUES_EQUAL(namedPool->MemoryFairShare.load(), 600);
 
         // Both live queries can allocate their full promised share without hitting the pool cap early.
         UNIT_ASSERT(m1.TryIncreaseUsage(100));
@@ -4069,7 +4071,8 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         auto query2 = scheduler->AddOrUpdateQuery("db1", "p1", 2);
         UNIT_ASSERT(query2->GetSnapshot());
         UNIT_ASSERT_VALUES_EQUAL(query2->GetSnapshot()->MemoryFairShare, 250);
-        UNIT_ASSERT_VALUES_EQUAL(query2->GetSnapshot()->MemoryPoolFairShare, 250);
+        UNIT_ASSERT_VALUES_EQUAL(query2->MemoryFairShare.load(), 250);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetOrCreateMemoryPool("db1", "p1")->MemoryFairShare.load(), 250);
         TSchedulableMemory memory2(query2);
         UNIT_ASSERT(memory2.TryIncreaseUsage(200));
         UNIT_ASSERT(!memory2.TryIncreaseUsage(51)); // cannot exceed weighted MemoryStartShare
@@ -4203,6 +4206,115 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         UNIT_ASSERT(scheduler->GetReadQuery("db1", "pool1"));
         UNIT_ASSERT_EQUAL(pool, scheduler->GetOrCreateMemoryPool("db1", "pool1"));
         UNIT_ASSERT_VALUES_EQUAL(pool->GetConfiguredAttributes().GetMemoryLimit(), 100);
+    }
+
+    Y_UNIT_TEST(ArbitraryDepthMemoryFairShareEnforcement) {
+        /*
+            Scenario:
+            - Multi-level hierarchy: Root -> Database -> ParentPool -> {ChildPool1, ChildPool2} -> Query,
+              plus a sibling TDefaultPool under the same Database.
+            - MemoryFairShare is published onto every named pool level and leaf query, while TDatabase and
+              TDefaultPool stay Infinity() and TRoot holds the node total limit directly.
+            - Unconditional overshoot in ChildPool1 reduces ParentPool headroom, so ChildPool2 is blocked
+              by the intermediate ParentPool (with clean atomic rollback and matching GetAvailability)
+              even when ChildPool2's own share and Root's total limit still have plenty of room.
+            - Coexisting TDefaultPool usage in the same TDatabase is never double-subtracted on TDatabase.
+        */
+        auto counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
+        auto root = std::make_shared<NHdrf::NDynamic::TRoot>(counters);
+
+        auto staticTree = std::make_shared<NHdrf::NStatic::TRoot>(12, 1'000);
+        auto& staticDb = staticTree->GetOrCreateDatabase("db1");
+        auto& staticParent = staticDb.GetOrCreatePool("parent");
+        staticParent.MemoryLimit = 500;
+        staticParent.GetOrCreatePool("child1").MemoryLimit = 400;
+        staticParent.GetOrCreatePool("child2").MemoryLimit = 400;
+        root->SetStaticTree(staticTree);
+
+        auto db = std::make_shared<NHdrf::NDynamic::TDatabase>("db1");
+        auto defaultPool = std::make_shared<NHdrf::NDynamic::TDefaultPool>(NResourcePool::DEFAULT_POOL_ID, counters);
+        auto parentPool = std::make_shared<NHdrf::NDynamic::TPool>("parent", counters);
+        auto childPool1 = std::make_shared<NHdrf::NDynamic::TPool>("child1", counters);
+        auto childPool2 = std::make_shared<NHdrf::NDynamic::TPool>("child2", counters);
+        auto q1 = std::make_shared<NHdrf::NDynamic::TQuery>(1, &kDefaultDelayParams, false);
+        auto q2 = std::make_shared<NHdrf::NDynamic::TQuery>(2, &kDefaultDelayParams, false);
+
+        root->AddDatabase(db);
+        db->AddPool(defaultPool);
+        db->AddPool(parentPool);
+        parentPool->AddPool(childPool1);
+        parentPool->AddPool(childPool2);
+        childPool1->AddQuery(q1);
+        childPool2->AddQuery(q2);
+
+        TSchedulableMemory m1(q1, /* extendedMemoryPercent */ 80);
+        TSchedulableMemory m2(q2, /* extendedMemoryPercent */ 80);
+        TSchedulableMemory mDefault(defaultPool, /* extendedMemoryPercent */ 80);
+
+        auto update = [&] {
+            NHdrf::NSnapshot::TRootPtr snap(root->TakeSnapshot());
+            snap->Update(root->GetSnapshot());
+            root->SetSnapshot(snap);
+        };
+
+        // Default pool holds 300 bytes in db1; remaining node budget for named pools is 700,
+        // and parentPool is capped at its configured 500 -> split 250 / 250 between child1 and child2.
+        UNIT_ASSERT(mDefault.TryIncreaseUsage(300));
+        m1.SetDemand(250);
+        m2.SetDemand(250);
+        update();
+
+        UNIT_ASSERT_VALUES_EQUAL(root->MemoryFairShare.load(), 1'000);
+        UNIT_ASSERT_VALUES_EQUAL(db->MemoryFairShare.load(), NHdrf::Infinity());
+        UNIT_ASSERT_VALUES_EQUAL(defaultPool->MemoryFairShare.load(), NHdrf::Infinity());
+        UNIT_ASSERT_VALUES_EQUAL(parentPool->MemoryFairShare.load(), 500);
+        UNIT_ASSERT_VALUES_EQUAL(childPool1->MemoryFairShare.load(), 250);
+        UNIT_ASSERT_VALUES_EQUAL(childPool2->MemoryFairShare.load(), 250);
+        UNIT_ASSERT_VALUES_EQUAL(q1->MemoryFairShare.load(), 250);
+        UNIT_ASSERT_VALUES_EQUAL(q2->MemoryFairShare.load(), 250);
+
+        // Child1 fills its 250 share and overshoots unconditionally by 100 -> parentPool usage is 350/500.
+        // Extended part (80%) of parentPool is 400 -> only 50 optional / 150 mandatory left on parentPool,
+        // even though q2/childPool2 have 200 optional / 250 mandatory and root has 150 optional / 350 mandatory.
+        UNIT_ASSERT(m1.TryIncreaseUsage(250));
+        m1.IncreaseUsage(100);
+        UNIT_ASSERT_VALUES_EQUAL(parentPool->MemoryUsage.load(), 350);
+        UNIT_ASSERT_VALUES_EQUAL(db->MemoryUsage.load(), 650); // 300 default + 350 parentPool
+        UNIT_ASSERT_VALUES_EQUAL(m2.GetAvailability(), 50);
+
+        // Optional allocation past intermediate parentPool's extended part (400) fails with clean rollback.
+        UNIT_ASSERT(!m2.TryIncreaseUsage(51, /* optional */ true));
+        UNIT_ASSERT_VALUES_EQUAL(q2->MemoryUsage.load(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(childPool2->MemoryUsage.load(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(parentPool->MemoryUsage.load(), 350);
+        UNIT_ASSERT_VALUES_EQUAL(db->MemoryUsage.load(), 650);
+        UNIT_ASSERT_VALUES_EQUAL(root->MemoryUsage.load(), 650);
+
+        // Mandatory allocation up to intermediate parentPool's limit (500) succeeds, then stops at 500.
+        UNIT_ASSERT(m2.TryIncreaseUsage(50, /* optional */ true));
+        UNIT_ASSERT(m2.TryIncreaseUsage(100, /* optional */ false));
+        UNIT_ASSERT(!m2.TryIncreaseUsage(1, /* optional */ false));
+        UNIT_ASSERT_VALUES_EQUAL(parentPool->MemoryUsage.load(), 500);
+        UNIT_ASSERT_VALUES_EQUAL(db->MemoryUsage.load(), 800);
+        UNIT_ASSERT_VALUES_EQUAL(root->MemoryUsage.load(), 800);
+
+        // Default pool in the same db1 can still take the remaining 200 up to Root's 1000 (not blocked by db1).
+        UNIT_ASSERT(mDefault.TryIncreaseUsage(200));
+        UNIT_ASSERT(!mDefault.TryIncreaseUsage(1));
+        UNIT_ASSERT_VALUES_EQUAL(root->MemoryUsage.load(), 1'000);
+
+        // Lowering TotalMemoryLimit via SetStaticTree takes effect immediately without UpdateFairShare().
+        auto tighterTree = std::make_shared<NHdrf::NStatic::TRoot>(12, 900);
+        root->SetStaticTree(tighterTree);
+        UNIT_ASSERT_VALUES_EQUAL(root->MemoryFairShare.load(), 900);
+        UNIT_ASSERT_VALUES_EQUAL(mDefault.GetAvailability(), -280); // 80% of 900 = 720; 720 - 1000 = -280
+
+        mDefault.DecreaseUsage(500);
+        m2.DecreaseUsage(150);
+        m1.DecreaseUsage(350);
+        m1.SetDemand(0);
+        m2.SetDemand(0);
+        UNIT_ASSERT_VALUES_EQUAL(root->MemoryUsage.load(), 0);
     }
 
 }

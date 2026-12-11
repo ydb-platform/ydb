@@ -37,10 +37,11 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
         TQueriesToResume UpdateTopDown();
 
     protected:
-        virtual void UpdateMemoryTopDown();
+        virtual void PublishMemoryFairShare() {}
+        virtual void DistributeMemoryFairShare();
 
     private:
-        void DistributeMemoryFairShare();
+        void UpdateMemoryTopDown();
         void UpdateCpuTopDown(TQueriesToResume& queriesToResume);
         void DistributeFairShare();
     };
@@ -56,13 +57,15 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
             return !Parent;
         }
 
-        ui64 MemoryPoolFairShare = 0; // also valid in a detached query snapshot
         ui64 CpuUsage = 0;
         ui64 CpuThrottle = 0;
 
         // The actual demand before smoothing, in micro-cores - PreciseCpuActualDemand is the max of these two.
         ui64 RawCpuActualDemand = 0;     // measured over the latest period by UpdateBottomUp(), read by the next snapshot
         ui64 PrevRawCpuActualDemand = 0; // copied from the previous snapshot by NDynamic::TQuery::TakeSnapshot()
+
+    protected:
+        void PublishMemoryFairShare() override;
 
     private:
         ui64 CalculateRawCpuActualDemand(TDuration period) const;
@@ -81,6 +84,9 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
 
         bool ResumeOne(NDynamic::TQuery* preferred = nullptr) const;
         void AccountSnapshotDuration(TDuration period) override;
+
+    protected:
+        void PublishMemoryFairShare() override;
     };
 
     // The memory of the default pool is not limited by the pool itself. Always a child of its database.
@@ -89,12 +95,17 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
         TDefaultPool(const NDynamic::TPoolPtr& origin, const std::optional<TPoolCounters>& counters, const NStatic::TPoolPtr& pool = {});
 
     protected:
-        void UpdateMemoryTopDown() override;
+        void PublishMemoryFairShare() override {}
+        void DistributeMemoryFairShare() override;
     };
 
     class TDatabase : public TPool {
     public:
         explicit TDatabase(const NDynamic::TPoolPtr& origin, const NStatic::TPoolPtr& pool = {});
+
+    protected:
+        // NDynamic::TDatabase::MemoryUsage includes TDefaultPool, while snapshot MemoryFairShare is for named pools only.
+        void PublishMemoryFairShare() override {}
     };
 
     class TRoot : public TPool {
@@ -111,6 +122,11 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
 
         // Returns runtime queries whose CPU fair share became positive, with their new shares.
         TQueriesToResume Update(const TRootPtr& previous);
+
+    protected:
+        // NDynamic::TRoot::MemoryFairShare holds the node total limit directly (updated by SetStaticTree),
+        // whereas snapshot MemoryFairShare has defaultPoolsUsage subtracted for named-pool distribution.
+        void PublishMemoryFairShare() override {}
 
     public:
         const TMonotonic Timestamp;

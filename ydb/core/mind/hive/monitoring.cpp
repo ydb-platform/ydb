@@ -2297,7 +2297,7 @@ function initReassignGroups() {
 
 initReassignGroups();
 
-var tablets_found;
+var tablets_found = [];
 var Nodes = {};
 var should_refresh_types = false;
 

@@ -6,6 +6,7 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/executor.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/exceptions/exceptions.h>
 #include <ydb/public/sdk/cpp/src/client/topic/impl/deferred_publication_ack_tracker.h>
+#include <ydb/public/sdk/cpp/src/client/topic/impl/writer_metrics.h>
 #include <ydb/public/sdk/cpp/tests/common/fake_metric_registry.h>
 
 #include <grpcpp/server.h>
@@ -767,17 +768,27 @@ Y_UNIT_TEST_SUITE(WriterMetrics) {
         UNIT_ASSERT(registry->GetRegistrations().empty());
     }
 
-    Y_UNIT_TEST(DestroyedWriterFreesItsName) {
+    Y_UNIT_TEST(ClosedWriterFreesItsName) {
         TWriterMetricServer server;
         auto registry = std::make_shared<TWriterRegistry>();
         TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
         TTopicClient client(driver);
-        auto first = client.CreateWriteSession(WriteSettings("reuse-first", "reused"));
+        auto freeInHandler = NThreading::NewPromise<bool>();
+        auto settings = WriteSettings("reuse-first", "reused");
+        // A sync executor runs the handler inside the close, where an application would create the next writer.
+        settings.EventHandlers_.HandlersExecutor(CreateSyncExecutor()).SessionClosedHandler(
+            [registry, freeInHandler](const TSessionClosedEvent&) mutable {
+                TWriterNameLease probe;
+                freeInHandler.TrySetValue(probe.TryAcquire(registry.get(), "reused"));
+            });
+        auto first = client.CreateWriteSession(settings);
         first->Write(WaitForToken(*first), TWriteMessage("one"));
         Flush(*first);
         UNIT_ASSERT(first->Close(Timeout));
-        first.reset();
+        UNIT_ASSERT(freeInHandler.GetFuture().Wait(Timeout));
+        UNIT_ASSERT(freeInHandler.GetFuture().GetValue());
 
+        // `first` is closed and still alive.
         auto second = client.CreateWriteSession(WriteSettings("reuse-second", "reused"));
         second->Write(WaitForToken(*second), TWriteMessage("two"));
         Flush(*second);
@@ -790,7 +801,7 @@ Y_UNIT_TEST_SUITE(WriterMetrics) {
         UNIT_ASSERT_VALUES_EQUAL(Value(*registry, WrittenMessages, labels), 2);
     }
 
-    Y_UNIT_TEST(ProducerWithTakenNameThrows) {
+    Y_UNIT_TEST(ProducerNameIsTakenUntilClose) {
         TWriterMetricServer server;
         auto registry = std::make_shared<TWriterRegistry>();
         TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
@@ -802,6 +813,9 @@ Y_UNIT_TEST_SUITE(WriterMetrics) {
 
         UNIT_ASSERT_EXCEPTION(client.CreateProducer(settings), TContractViolation);
         UNIT_ASSERT(first->Close(Timeout).IsSuccess());
+        // `first` is closed and still alive.
+        auto second = client.CreateProducer(settings);
+        UNIT_ASSERT(second->Close(Timeout).IsSuccess());
     }
 
     Y_UNIT_TEST(BytesRequireADeltaCounter) {

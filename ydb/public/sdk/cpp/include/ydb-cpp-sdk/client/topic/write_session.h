@@ -77,10 +77,10 @@ struct TWriteSessionSettings : public TRequestSettings<TWriteSessionSettings> {
     FLUENT_SETTING(std::string, Path);
 
     //! Name of this writer in metrics. Empty (the default) disables writer metrics; with a driver metric
-    //! registry, a non-empty name enables them and must be unique among the live named writers (write sessions
-    //! and producers) of that registry. A write session whose name is taken closes with BAD_REQUEST and exports
-    //! nothing; CreateProducer with a taken name throws TContractViolation. The name is free again when the
-    //! write session or producer object is destroyed.
+    //! registry, a non-empty name enables them and must be unique among the named writers (write sessions and
+    //! producers) of that registry that are not closed. A write session whose name is taken closes with
+    //! BAD_REQUEST and exports nothing; CreateProducer with a taken name throws TContractViolation. The name is
+    //! free again when the write session or producer is closed or destroyed.
     //! A producer counts its partition-inactive retries and its terminal stop in session errors, not the
     //! retries of its internal sessions. Federated write sessions export no writer metrics.
     FLUENT_SETTING(std::string, WriterName);

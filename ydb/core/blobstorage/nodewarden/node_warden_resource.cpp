@@ -246,10 +246,12 @@ void TNodeWarden::Handle(TEvNodeWardenQueryStorageConfig::TPtr ev) {
         return;
     }
 
-    Send(ev->Sender, NActors::NewEvent<TEvNodeWardenStorageConfig>(StorageConfig, SelfManagementEnabled, BridgeInfo));
-    if (ev->Get()->Subscribe) {
+    const bool subscribe = ev->Get()->Subscribe;
+    if (subscribe) {
         StorageConfigSubscribers.insert(ev->Sender);
     }
+    Send(ev->Sender, NActors::NewEvent<TEvNodeWardenStorageConfig>(StorageConfig, SelfManagementEnabled, BridgeInfo),
+        subscribe ? IEventHandle::FlagTrackDelivery : 0);
 }
 
 void TNodeWarden::Handle(TEvNodeWardenStorageConfig::TPtr ev) {
@@ -295,7 +297,8 @@ void TNodeWarden::Handle(TEvNodeWardenStorageConfig::TPtr ev) {
     }
 
     for (const TActorId& subscriber : StorageConfigSubscribers) {
-        Send(subscriber, NActors::NewEvent<TEvNodeWardenStorageConfig>(StorageConfig, SelfManagementEnabled, BridgeInfo, CommittedStorageConfig));
+        Send(subscriber, NActors::NewEvent<TEvNodeWardenStorageConfig>(StorageConfig, SelfManagementEnabled, BridgeInfo, CommittedStorageConfig),
+            IEventHandle::FlagTrackDelivery);
     }
 
     if (StorageConfig->HasConfigComposite()) {
@@ -325,6 +328,9 @@ void TNodeWarden::Handle(TEvNodeWardenStorageConfig::TPtr ev) {
 
 void TNodeWarden::HandleUnsubscribe(STATEFN_SIG) {
     StorageConfigSubscribers.erase(ev->Sender);
+    std::erase_if(PendingQueryStorageConfigQ, [&](const auto& query) {
+        return query->Sender == ev->Sender && query->Get()->Subscribe;
+    });
 }
 
 void TNodeWarden::ApplyStorageConfig(const NKikimrBlobStorage::TNodeWardenServiceSet& current) {

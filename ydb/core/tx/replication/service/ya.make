@@ -20,6 +20,7 @@ PEERDIR(
     ydb/core/wrappers
     ydb/library/actors/core
     ydb/library/services
+    ydb/library/table_digest
 )
 
 SRCS(

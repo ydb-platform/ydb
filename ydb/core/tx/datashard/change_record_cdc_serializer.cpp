@@ -285,8 +285,7 @@ protected:
         case Double:
             return InteroperableFloat(cell.AsValue<double>());
         case Date:
-            return NJson::TJsonValue(TInstant::Days(cell.AsValue<ui16>()).ToString().substr(0, 10));
-        case Utf8:
+            return NJson::TJsonValue(TInstant::Days(cell.AsValue<ui16>()).FormatGmTime("%Y-%m-%d"));
         case Json:
             return NJson::TJsonValue(cell.AsBuf());
         case JsonDocument: {
@@ -296,9 +295,28 @@ protected:
         }
         case Yson:
             return NJson::TJsonValue(Base64Encode(cell.AsBuf()));
-        default:
+        case Bool:
+        case Int8:
+        case Uint8:
+        case Int16:
+        case Uint16:
+        case Int32:
+        case Uint32:
+        case Datetime:
+        case Timestamp:
+        case Interval:
+        case Date32:
+        case Decimal:
+        case DyNumber:
+        case String:
+        case String4k:
+        case String2m:
+        case Utf8:
+        case Uuid:
+        case Pg:
             return ToJson(cell, type);
         }
+        Y_ENSURE(false, "Unsupported INTEROPERABLE_JSON type id: " << type.GetTypeId());
     }
 
     static void SerializeJsonKey(TUserTable::TCPtr schema, NJson::TJsonValue& key,

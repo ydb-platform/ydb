@@ -4,6 +4,7 @@
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
+#include <ydb/core/tx/schemeshard/ut_helpers/schemeshard_counters.h>
 #include <ydb/library/aclib/aclib.h>
 #include <ydb/public/lib/deprecated/kicli/kicli.h>
 
@@ -1004,6 +1005,33 @@ Y_UNIT_TEST_SUITE(RebuildIndexLifecycle) {
             TestDescribeResult(description, {NLs::ColumnFamiliesHas(42, "archive")});
         }
         UNIT_ASSERT_VALUES_EQUAL(describeConfig().GetCompactionPolicy().DebugString(), expected.GetCompactionPolicy().DebugString());
+    }
+
+    Y_UNIT_TEST_FLAG(CompactRebuildReleasesTemporaryLocks, Cancel) {
+        TRebuildTest test(EKind::JsonCompact);
+        auto locks = [&] {
+            return ReadSystemTable(test.Runtime, test.SchemeShard, "LongLocks",
+                {"PathOwnerId", "PathLocalId"}, {"PathOwnerId", "PathLocalId", "LockId"});
+        };
+        auto initial = locks();
+        const auto initialCount = NClient::TValue::Create(initial)["Result"]["List"].Size();
+        TFillingBlocker filling(test.Runtime);
+        const auto build = test.Start();
+        test.Runtime.WaitFor("scan", [&] { return !filling.Empty(); });
+        test.Reboot();
+        auto active = locks();
+        const auto activeCount = NClient::TValue::Create(active)["Result"]["List"].Size();
+        UNIT_ASSERT(activeCount > initialCount);
+        CheckSimpleCounter(test.Runtime, "SchemeShard/Locks", activeCount);
+        if (Cancel) {
+            test.Cancel(build);
+        }
+        filling.Release();
+        test.Wait(build, Cancel ? Ydb::Table::IndexBuildState::STATE_CANCELLED : Ydb::Table::IndexBuildState::STATE_DONE);
+        CheckSimpleCounter(test.Runtime, "SchemeShard/Locks", initialCount);
+        test.Reboot();
+        UNIT_ASSERT_VALUES_EQUAL(locks().SerializeAsString(), initial.SerializeAsString());
+        CheckSimpleCounter(test.Runtime, "SchemeShard/Locks", initialCount);
     }
 
     Y_UNIT_TEST(PreserveExplicitKeepEraseMarkers) {

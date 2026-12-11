@@ -5911,6 +5911,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                 }
             }
         }
+        Self->TabletCounters->Simple()[COUNTER_LOCKS_COUNT].Set(Self->LockedPaths.size());
         YDB_LOG_NOTICE_CTX(ctx, "LongLocks",
             {"records", Self->LockedPaths.size()},
             {"schemeshard", Self->TabletID()},

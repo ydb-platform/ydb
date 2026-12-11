@@ -102,6 +102,89 @@ Y_UNIT_TEST_SUITE(KqpReattach) {
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::UNDETERMINED, result.GetIssues().ToString());
         }
     }
+
+    // A GLOBAL UNIQUE index write always takes two-phase commit, so it never sits in
+    // EMode::WRITE where the only retry lives. Inject one TEvDeliveryProblem with
+    // NotDelivered == false after the propose was forwarded; the write must survive.
+    Y_UNIT_TEST(IndexedWriteDeliveryProblem) {
+        TKikimrSettings settings;
+        settings.SetUseRealThreads(false).SetEnableDataShardVolatileTransactions(false);
+
+        TKikimrRunner kikimr(settings);
+        auto db = kikimr.GetQueryClient();
+        auto session = kikimr.RunCall([&] { return db.GetSession().GetValueSync().GetSession(); });
+
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+
+        {
+            // RunCall pumps the runtime; ExtractValueSync on the test thread would not.
+            auto create = kikimr.RunCall([&] {
+                return session.ExecuteQuery(Q1_(R"(
+                    CREATE TABLE `/Root/IndexedWrite` (
+                        key Uint64 NOT NULL,
+                        uniq String NOT NULL,
+                        PRIMARY KEY (key),
+                        INDEX idx_uniq GLOBAL UNIQUE ON (uniq)
+                    );
+                )"), TTxControl::NoTx()).ExtractValueSync();
+            });
+            UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
+        }
+
+        {
+            const TString query(Q1_(R"(
+                INSERT INTO `/Root/IndexedWrite` (key, uniq) VALUES (1u, "1");
+            )"));
+
+            TActorId writeActor;
+            ui64 tablet = 0;
+            ui32 problemsInjected = 0;
+
+            auto grab = [&](TAutoPtr<IEventHandle> &ev) -> auto {
+                if (tablet == 0 && ev->GetTypeRewrite() == NEvents::TDataEvents::TEvWriteResult::EventType) {
+                    auto* msg = ev->Get<NEvents::TDataEvents::TEvWriteResult>();
+
+                    writeActor = ev->Recipient;
+                    tablet = msg->Record.GetOrigin();
+
+                    return TTestActorRuntime::EEventAction::PROCESS;
+                } else if (ev->GetTypeRewrite() == TEvTxProxy::TEvProposeTransaction::EventType
+                        && tablet != 0 && !problemsInjected) {
+                    ++problemsInjected;
+                    auto deliveryProblem = std::make_unique<TEvPipeCache::TEvDeliveryProblem>(
+                        tablet,
+                        /* notDelivered = */ false);
+
+                    runtime.Send(writeActor, ev->Sender, deliveryProblem.release());
+                }
+
+                return TTestActorRuntime::EEventAction::PROCESS;
+            };
+
+            // The observer must not outlive the state it captures: the runtime keeps
+            // dispatching through it while kikimr tears down.
+            auto previousObserver = runtime.SetObserverFunc(grab);
+
+            auto future = kikimr.RunInThreadPool([&]{
+                return session.ExecuteQuery(query,
+                    TTxControl::BeginTx(TTxSettings::SerializableRW()).CommitTx()).ExtractValueSync();
+            });
+
+            TDispatchOptions opts;
+            opts.FinalEvents.emplace_back([&](IEventHandle&) {
+                return problemsInjected > 0;
+            });
+            runtime.DispatchEvents(opts, TDuration::Seconds(30));
+            UNIT_ASSERT_VALUES_EQUAL(problemsInjected, 1u);
+
+            auto result = runtime.WaitFuture(future, TDuration::Seconds(30));
+            UNIT_ASSERT_C(result.GetStatus() == EStatus::SUCCESS,
+                "write did not survive the delivery problem: status=" << result.GetStatus()
+                << " issues=" << result.GetIssues().ToString());
+
+            runtime.SetObserverFunc(previousObserver);
+        }
+    }
 }
 }
 }

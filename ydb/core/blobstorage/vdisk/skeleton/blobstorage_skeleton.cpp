@@ -2628,8 +2628,8 @@ namespace NKikimr {
                     {"marker", "BSVS38"});
             }
 
-            bool writeMetadata = (ev->Get()->HasMetadata || AppData(ctx)->FeatureFlags.GetEnableTinyDisks()
-                || LeaderElectionEnabled);
+            const bool writeMetadata = !Config->BaseInfo.ReadOnly
+                && (ev->Get()->HasMetadata || AppData(ctx)->FeatureFlags.GetEnableTinyDisks() || LeaderElectionEnabled);
             if (LeaderElectionEnabled && ev->Get()->MetadataEntryPoint.HasElection()) {
                 RecoveredElection = ev->Get()->MetadataEntryPoint.GetElection();
             }

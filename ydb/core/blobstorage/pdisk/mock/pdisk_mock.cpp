@@ -863,7 +863,7 @@ public:
     std::deque<std::tuple<TActorId, THolder<NPDisk::TEvLog>>> LogQ;
 
     void Handle(NPDisk::TEvLog::TPtr ev) {
-        Y_VERIFY(!Impl.CheckIsReadOnlyOwner(ev->Get()));
+        Y_VERIFY(Impl.IsDiskReadOnly || !Impl.CheckIsReadOnlyOwner(ev->Get()));
         if (LogQ.empty()) {
             TActivationContext::Send(new IEventHandle(EvResume, 0, SelfId(), TActorId(), nullptr, 0));
         }
@@ -875,15 +875,26 @@ public:
             TActivationContext::Send(new IEventHandle(EvResume, 0, SelfId(), TActorId(), nullptr, 0));
         }
         for (auto& [msg, _] : ev->Get()->Logs) {
-            Y_VERIFY(!Impl.CheckIsReadOnlyOwner(msg.Get()));
+            Y_VERIFY(Impl.IsDiskReadOnly || !Impl.CheckIsReadOnlyOwner(msg.Get()));
             LogQ.emplace_back(ev->Sender, std::move(msg));
         }
     }
 
     void HandleLogQ() {
+        auto logs = std::exchange(LogQ, {});
+        if (Impl.IsDiskReadOnly) {
+            for (const auto& [recipient, log] : logs) {
+                auto result = std::make_unique<NPDisk::TEvLogResult>(NKikimrProto::CORRUPTED, 0,
+                    "PDisk is in read-only mode", 0);
+                result->Results.emplace_back(log->Lsn, log->Cookie);
+                Send(recipient, result.release());
+            }
+            return;
+        }
+
         std::deque<std::unique_ptr<IEventHandle>> results; // per sender actor
         std::deque<std::tuple<NPDisk::TEvLog::TCallback, NPDisk::TEvLogResult*>> callbacks; // just queue
-        for (auto& item : std::exchange(LogQ, {})) {
+        for (auto& item : logs) {
             auto& recipient = std::get<0>(item);
             auto& msg = std::get<1>(item);
             NPDisk::TEvLogResult *res = nullptr;
@@ -1635,6 +1646,10 @@ public:
         bool restartAllowed = ev->Get()->RestartAllowed;
 
         if (restartAllowed) {
+            if (Impl.IsDiskReadOnly && !ev->Get()->Config->ReadOnly) {
+                // Reject pending writes before making the disk writable.
+                HandleLogQ();
+            }
             Become(&TThis::StateNormal);
             Impl.StateErrorReason = "";
             Impl.IsDiskReadOnly = ev->Get()->Config->ReadOnly;

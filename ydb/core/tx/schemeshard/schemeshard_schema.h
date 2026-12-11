@@ -1148,9 +1148,10 @@ struct Schema : NIceDb::Schema {
         struct State :          Column<5, NScheme::NTypeIds::Uint32> { using Type = NKikimrSchemeOp::EIndexState; static constexpr Type Default = NKikimrSchemeOp::EIndexStateInvalid; };
         // One of the SpecializedIndexDescription protobufs serialized as a string.
         struct Description :    Column<6, NScheme::NTypeIds::String> {};
+        struct IsRebuildShadow : Column<7, NScheme::NTypeIds::Bool> {};
 
         using TKey = TableKey<PathId>;
-        using TColumns = TableColumns<PathId, AlterVersion, IndexType, State, Description>;
+        using TColumns = TableColumns<PathId, AlterVersion, IndexType, State, Description, IsRebuildShadow>;
     };
 
     struct MigratedTableIndex : Table<67> {
@@ -1159,9 +1160,10 @@ struct Schema : NIceDb::Schema {
         struct AlterVersion :   Column<3, NScheme::NTypeIds::Uint64> {};
         struct IndexType :      Column<4, NScheme::NTypeIds::Uint32> { using Type = NKikimrSchemeOp::EIndexType; static constexpr Type Default = NKikimrSchemeOp::EIndexTypeInvalid; };
         struct State :          Column<5, NScheme::NTypeIds::Uint32> { using Type = NKikimrSchemeOp::EIndexState; static constexpr Type Default = NKikimrSchemeOp::EIndexStateInvalid; };
+        struct IsRebuildShadow : Column<7, NScheme::NTypeIds::Bool> {};
 
         using TKey = TableKey<OwnerPathId, LocalPathId>;
-        using TColumns = TableColumns<OwnerPathId, LocalPathId, AlterVersion, IndexType, State>;
+        using TColumns = TableColumns<OwnerPathId, LocalPathId, AlterVersion, IndexType, State, IsRebuildShadow>;
     };
 
     struct TableIndexAlterData : Table<39> {
@@ -1171,9 +1173,10 @@ struct Schema : NIceDb::Schema {
         struct State :          Column<5, NScheme::NTypeIds::Uint32> { using Type = NKikimrSchemeOp::EIndexState; static constexpr Type Default = NKikimrSchemeOp::EIndexStateInvalid; };
         // One of the SpecializedIndexDescription protobufs serialized as a string.
         struct Description :    Column<6, NScheme::NTypeIds::String> {};
+        struct IsRebuildShadow : Column<7, NScheme::NTypeIds::Bool> {};
 
         using TKey = TableKey<PathId>;
-        using TColumns = TableColumns<PathId, AlterVersion, IndexType, State, Description>;
+        using TColumns = TableColumns<PathId, AlterVersion, IndexType, State, Description, IsRebuildShadow>;
     };
 
     struct TableIndexKeys : Table<40> {

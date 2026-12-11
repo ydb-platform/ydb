@@ -135,6 +135,26 @@ bool TIndexBuildInfo::HasPartitionSettings() const {
         ImplTableDescriptions[0].GetPartitionConfig().HasPartitioningPolicy());
 }
 
+std::span<const std::string_view> TIndexBuildInfo::GetImplTableDescriptionNames() const {
+    // The public relevance index has a dictionary settings slot even in the compact format.
+    const auto layoutType = IndexType == NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance
+        ? NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance : IndexType;
+    return NTableIndex::GetImplTables(layoutType, IndexColumns);
+}
+
+bool TIndexBuildInfo::HasRebuildPartitionLayout(std::string_view tableName) const {
+    if (IsRebuild) {
+        const auto names = GetImplTableDescriptionNames();
+        for (size_t i = 0; i < names.size() && i < ImplTableDescriptions.size(); ++i) {
+            if (names[i] == tableName) {
+                const auto& layout = ImplTableDescriptions[i];
+                return layout.HasUniformPartitionsCount() || layout.SplitBoundarySize();
+            }
+        }
+    }
+    return false;
+}
+
 void TIndexBuildInfo::RestoreSpecializedIndexDescription(const NKikimrSchemeOp::TIndexCreationConfig& config) {
     SpecializedIndexDescription.emplace<std::monostate>();
     switch (config.GetSpecializedIndexDescriptionCase()) {

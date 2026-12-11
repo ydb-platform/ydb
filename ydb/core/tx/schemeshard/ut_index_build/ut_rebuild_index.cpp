@@ -105,8 +105,9 @@ struct TFillingBlocker {
 
 struct TRebuildTest {
     static constexpr ui64 SchemeShard = TTestTxConfig::SchemeShard;
-    static constexpr ui64 RowCount = 32;
-    const TString Table = "/MyRoot/Table";
+    const ui64 RowCount;
+    const TString Database;
+    const TString Table = Database + "/Table";
     const TString IndexPath = Table + "/idx";
     const EKind Kind;
     TTestBasicRuntime Runtime;
@@ -118,15 +119,29 @@ struct TRebuildTest {
     TMap<TString, ui32> LiveRows;
     TVector<TString> SecondaryRows;
 
-    explicit TRebuildTest(EKind kind, Ydb::Table::TableIndex initialIndex = {}, bool storageConfig = false)
-        : Kind(kind)
+    explicit TRebuildTest(EKind kind, Ydb::Table::TableIndex initialIndex = {}, bool storageConfig = false, bool inTenant = false)
+        : RowCount(inTenant ? 0 : 32)
+        , Database(inTenant ? "/MyRoot/Tenant" : "/MyRoot")
+        , Kind(kind)
         , Env(Runtime, TTestEnvOptions().EnableRebuildGlobalSyncIndexes(true).EnableCompactFulltextIndex(IsCompact(kind)))
     {
         if (kind == EKind::UniqueOffline) {
             Runtime.GetAppData().FeatureFlags.SetEnableOnlineAddUniqueIndex(false);
             Reboot(); // This feature flag is cached by SchemeShard at activation.
         }
-        TestCreateTable(Runtime, ++TxId, "/MyRoot", TStringBuilder() << R"(
+        if (inTenant) {
+            TestCreateSubDomain(Runtime, ++TxId, "/MyRoot", R"(Name: "Tenant")");
+            Env.TestWaitNotification(Runtime, TxId);
+            TestAlterSubDomain(Runtime, ++TxId, "/MyRoot", R"(
+                Name: "Tenant"
+                PlanResolution: 50
+                Coordinators: 1
+                Mediators: 1
+                TimeCastBucketsPerMediator: 2
+            )");
+            Env.TestWaitNotification(Runtime, TxId);
+        }
+        TestCreateTable(Runtime, ++TxId, Database, TStringBuilder() << R"(
             Name: "Table"
             Columns { Name: "id" Type: "Uint64" }
             Columns { Name: "value" Type: "Uint64" }
@@ -176,13 +191,13 @@ struct TRebuildTest {
         }
         UNIT_ASSERT(!LiveRows.empty());
         for (const auto& [name, rows] : LiveRows) {
-            UNIT_ASSERT_C(rows > 0, name);
+            UNIT_ASSERT_VALUES_EQUAL_C(rows > 0, RowCount > 0, name);
         }
         if (IsSecondary()) {
             SecondaryRows = ReadShards(Runtime, SchemeShard, IndexPath + "/indexImplTable");
             UNIT_ASSERT_VALUES_EQUAL(LiveRows.at("indexImplTable"), RowCount);
         }
-        TestForgetBuildIndex(Runtime, ++TxId, SchemeShard, "/MyRoot", buildId);
+        TestForgetBuildIndex(Runtime, ++TxId, SchemeShard, Database, buildId);
     }
 
     bool IsSecondary() const {
@@ -193,7 +208,7 @@ struct TRebuildTest {
         Ydb::StatusIds::StatusCode expected = Ydb::StatusIds::SUCCESS)
     {
         const ui64 id = ++TxId;
-        auto* request = CreateBuildIndexRequest(id, "/MyRoot", Table, index);
+        auto* request = CreateBuildIndexRequest(id, Database, Table, index);
         request->Record.MutableSettings()->set_is_rebuild(rebuild);
         const auto sender = Runtime.AllocateEdgeActor();
         Runtime.SendToPipe(SchemeShard, sender, request);
@@ -211,7 +226,7 @@ struct TRebuildTest {
     }
 
     void State(ui64 id, Ydb::Table::IndexBuildState::State expected) {
-        const auto result = TestGetBuildIndex(Runtime, SchemeShard, "/MyRoot", id);
+        const auto result = TestGetBuildIndex(Runtime, SchemeShard, Database, id);
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetIndexBuild().GetState(), expected, result.DebugString());
     }
 
@@ -278,7 +293,7 @@ struct TRebuildTest {
     }
 
     void Cancel(ui64 id, Ydb::StatusIds::StatusCode expected = Ydb::StatusIds::SUCCESS) {
-        TestCancelBuildIndex(Runtime, ++TxId, SchemeShard, "/MyRoot", id, {expected});
+        TestCancelBuildIndex(Runtime, ++TxId, SchemeShard, Database, id, {expected});
     }
 };
 
@@ -537,15 +552,22 @@ void Cancellation(EKind kind, bool preparing = false) {
     test.CheckFinished(retry, true);
 }
 
-void Rejection(EKind kind, bool finalized = true) {
-    TRebuildTest test(kind);
+void Rejection(EKind kind, bool finalized = true, bool rejectCleanup = false) {
+    TRebuildTest test(kind, {}, /*storageConfig=*/false, /*inTenant=*/rejectCleanup);
     auto& runtime = test.Runtime;
     const auto operation = finalized ? NKikimrSchemeOp::ESchemeOpMoveIndex : NKikimrSchemeOp::ESchemeOpApplyIndexBuild;
     TSchemeBlocker application(runtime, IsOperation(operation));
     TSchemeBlocker cleanup(runtime, IsOperation(finalized
         ? NKikimrSchemeOp::ESchemeOpDropIndex : NKikimrSchemeOp::ESchemeOpCancelIndexBuild));
+    if (rejectCleanup) {
+        // Seed the base table directly after the original index was built. Only the
+        // replacement scan can insert this row into its implementation table.
+        const ui64 key = 1, value = 10;
+        UploadRow(runtime, test.Table, 0, {1}, {2}, {TCell::Make(key)}, {TCell::Make(value)});
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, test.SchemeShard, test.Table), 1);
+    }
     const ui64 id = test.Start();
-    runtime.WaitFor("rebuild application", [&] { return !application.empty(); });
+    runtime.WaitFor("rebuild application", [&] { return !application.empty(); }, TDuration::Seconds(60));
     test.CheckLive();
     test.State(id, Ydb::Table::IndexBuildState::STATE_APPLYING);
     TestDescribeResult(DescribePrivatePath(runtime, test.TemporaryPath(id)), {NLs::PathExist,
@@ -560,13 +582,15 @@ void Rejection(EKind kind, bool finalized = true) {
             } else {
                 tx->MutableApplyIndexBuild()->SetForReplication(true);
             }
+        } else if (rejectCleanup && IsOperation(NKikimrSchemeOp::ESchemeOpDropIndex)(ev)) {
+            ev->Get()->Record.MutableTransaction(0)->MutableDropIndex()->SetIndexName("missing");
         }
     });
     application.Stop().Unblock();
     runtime.WaitFor("rejected rebuild cleanup", [&] { return !cleanup.empty(); });
     test.State(id, Ydb::Table::IndexBuildState::STATE_REJECTION);
     test.CheckLive();
-    const auto rejected = TestGetBuildIndex(runtime, test.SchemeShard, "/MyRoot", id);
+    const auto rejected = TestGetBuildIndex(runtime, test.SchemeShard, test.Database, id);
     UNIT_ASSERT_STRING_CONTAINS(rejected.DebugString(), finalized
         ? "overwrite flag has not been set"
         : "Replication index finalization requires an internal operation on a replica");
@@ -575,6 +599,39 @@ void Rejection(EKind kind, bool finalized = true) {
     test.CheckLive();
     cleanup.Stop().Unblock();
     test.Wait(id, Ydb::Table::IndexBuildState::STATE_REJECTED);
+    if (rejectCleanup) {
+        TestForgetBuildIndex(runtime, ++test.TxId, test.SchemeShard, test.Database, id);
+        test.Reboot();
+        const auto temporary = DescribePrivatePath(runtime, test.TemporaryPath(id));
+        TestDescribeResult(temporary, {NLs::PathExist, NLs::IndexState(NKikimrSchemeOp::EIndexStateReady)});
+        UNIT_ASSERT(temporary.GetPathDescription().GetTableIndex().GetIsRebuildShadow());
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, test.SchemeShard, test.TemporaryPath(id) + "/indexImplTable"), 1);
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, test.SchemeShard, test.IndexPath + "/indexImplTable"), 0);
+        auto retry = MakeIndex(kind, true);
+        retry.set_name(temporary.GetPathDescription().GetTableIndex().GetName());
+        test.Start(retry, true, Ydb::StatusIds::PRECONDITION_FAILED);
+        const auto live = DescribePrivatePath(runtime, test.IndexPath);
+        UNIT_ASSERT(!live.GetPathDescription().GetTableIndex().GetIsRebuildShadow());
+        test.CheckLive();
+
+        TestUpgradeSubDomain(runtime, ++test.TxId, "/MyRoot", "Tenant");
+        test.Env.TestWaitNotification(runtime, test.TxId);
+        TestUpgradeSubDomainDecision(runtime, ++test.TxId, "/MyRoot", "Tenant", NKikimrSchemeOp::TUpgradeSubDomain::Commit);
+        test.Env.TestWaitNotification(runtime, test.TxId);
+        ui64 tenantSchemeShard = 0;
+        TestDescribeResult(DescribePath(runtime, test.Database), {
+            NLs::IsExternalSubDomain("Tenant"), NLs::ExtractTenantSchemeshard(&tenantSchemeShard)
+        });
+        RebootTablet(runtime, tenantSchemeShard, runtime.AllocateEdgeActor());
+        const auto migrated = DescribePrivatePath(runtime, tenantSchemeShard, test.TemporaryPath(id));
+        TestDescribeResult(migrated, {NLs::PathExist, NLs::IndexState(NKikimrSchemeOp::EIndexStateReady)});
+        UNIT_ASSERT(migrated.GetPathDescription().GetTableIndex().GetIsRebuildShadow());
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, tenantSchemeShard, test.TemporaryPath(id) + "/indexImplTable"), 1);
+        const auto migratedLive = DescribePrivatePath(runtime, tenantSchemeShard, test.IndexPath);
+        TestDescribeResult(migratedLive, {NLs::PathExist, NLs::IndexState(NKikimrSchemeOp::EIndexStateReady)});
+        UNIT_ASSERT(!migratedLive.GetPathDescription().GetTableIndex().GetIsRebuildShadow());
+        return;
+    }
     test.CheckFinished(id, false);
     test.Reboot();
     test.State(id, Ydb::Table::IndexBuildState::STATE_REJECTED);
@@ -583,6 +640,7 @@ void Rejection(EKind kind, bool finalized = true) {
     const ui64 retry = test.Start();
     test.Wait(retry, Ydb::Table::IndexBuildState::STATE_DONE);
     test.CheckFinished(retry, true);
+    UNIT_ASSERT(!DescribePrivatePath(runtime, test.IndexPath).GetPathDescription().GetTableIndex().GetIsRebuildShadow());
 }
 
 } // namespace
@@ -608,6 +666,45 @@ Y_UNIT_TEST_SUITE(RebuildIndexLifecycle) {
     REBUILD_INDEX_TESTS(JsonCompact)
 
 #undef REBUILD_INDEX_TESTS
+
+    Y_UNIT_TEST(RejectedCleanupPreservesShadowAfterForget) {
+        Rejection(EKind::Sync, true, true);
+    }
+
+    Y_UNIT_TEST(PreserveOwnerOfReplacedIndexPaths) {
+        TRebuildTest test(EKind::JsonCompact);
+        const auto posting = test.IndexPath + "/" + NTableIndex::ImplTable;
+        const TVector<TString> paths = {test.IndexPath, posting, posting + "/" + NTableIndex::NFulltext::GenSequence};
+        TestModifyACL(test.Runtime, ++test.TxId, "/MyRoot", "Table", {}, "owner@staff");
+        test.Env.TestWaitNotification(test.Runtime, test.TxId);
+        auto checkOwners = [&](const TString& expected) {
+            for (const auto& path : paths) {
+                const auto description = DescribePrivatePath(test.Runtime, path);
+                UNIT_ASSERT_VALUES_EQUAL_C(description.GetPathDescription().GetSelf().GetOwner(), expected, path);
+            }
+        };
+        checkOwners("owner@staff");
+        TBlockEvents<TEvDataShard::TEvProposeTransaction> move(test.Runtime, [](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.GetTxKind() != NKikimrTxDataShard::TX_KIND_SCHEME) {
+                return false;
+            }
+            NKikimrTxDataShard::TFlatSchemeTransaction tx;
+            UNIT_ASSERT(tx.ParseFromString(record.GetTxBody()));
+            return tx.HasMoveIndex();
+        });
+        const auto build = test.Start();
+        test.Runtime.WaitFor("replacement paths allocated", [&] { return !move.empty(); }, TDuration::Seconds(60));
+        TestModifyACL(test.Runtime, ++test.TxId, "/MyRoot", "Table", {}, "next@staff",
+            NKikimrScheme::StatusMultipleModifications);
+        move.Stop().Unblock();
+        test.Wait(build, Ydb::Table::IndexBuildState::STATE_DONE);
+        test.Reboot();
+        checkOwners("owner@staff");
+        TestModifyACL(test.Runtime, ++test.TxId, "/MyRoot", "Table", {}, "next@staff");
+        test.Env.TestWaitNotification(test.Runtime, test.TxId);
+        checkOwners("next@staff");
+    }
 
     Y_UNIT_TEST(RejectRebuildWithPendingImplTableAlter) {
         auto index = MakeIndex(EKind::Sync, false);
@@ -658,6 +755,69 @@ Y_UNIT_TEST_SUITE(RebuildIndexLifecycle) {
         test.Wait(retry, Ydb::Table::IndexBuildState::STATE_DONE);
         test.CheckFinished(retry, true);
         UNIT_ASSERT_VALUES_EQUAL(sizeToSplit(), 32ull << 20);
+    }
+
+    Y_UNIT_TEST(ImplTablePartitionChangesDuringGlobalIndexRebuild) {
+        auto index = MakeIndex(EKind::Sync, false);
+        auto* policy = index.mutable_global_index()->mutable_settings()->mutable_partitioning_settings();
+        policy->set_min_partitions_count(1);
+        policy->set_partitioning_by_size(Ydb::FeatureFlag::DISABLED);
+        TRebuildTest test(EKind::Sync, index);
+        const TString impl = test.IndexPath + "/indexImplTable";
+        auto describe = [&] { return DescribePrivatePath(test.Runtime, impl, true, true); };
+        const auto initial = describe();
+        const TString split = TStringBuilder() << "SourceTabletId: "
+            << initial.GetPathDescription().GetTablePartitions(0).GetDatashardId() << R"(
+            SplitBoundary { KeyPrefix { Tuple { Optional { Uint64: 160 } } } }
+        )";
+        TBlockEvents<TEvDataShard::TEvInitSplitMergeDestination> destination(test.Runtime);
+        const ui64 splitId = ++test.TxId;
+        TestSplitTable(test.Runtime, splitId, impl, split);
+        test.Runtime.WaitFor("accepted split reaches its destination", [&] { return !destination.empty(); });
+        test.Start(MakeIndex(EKind::Sync, true), true, Ydb::StatusIds::PRECONDITION_FAILED);
+        destination.Stop().Unblock();
+        test.Env.TestWaitNotification(test.Runtime, splitId);
+        const auto afterSplit = describe();
+        const auto& partitions = afterSplit.GetPathDescription().GetTablePartitions();
+        UNIT_ASSERT_VALUES_EQUAL(partitions.size(), 2);
+        const TString merge = TStringBuilder() << "SourceTabletId: " << partitions.Get(0).GetDatashardId()
+            << " SourceTabletId: " << partitions.Get(1).GetDatashardId();
+
+        TSchemeBlocker lock(test.Runtime, IsOperation(NKikimrSchemeOp::ESchemeOpCreateLock));
+        const auto buildId = ++test.TxId;
+        const auto sender = test.Runtime.AllocateEdgeActor();
+        auto* create = CreateBuildIndexRequest(buildId, "/MyRoot", test.Table, MakeIndex(EKind::Sync, true));
+        create->Record.MutableSettings()->set_is_rebuild(true);
+        test.Runtime.SendToPipe(test.SchemeShard, sender, create);
+        test.Runtime.WaitFor("rebuild requests base-table lock", [&] { return !lock.empty(); });
+        TestSplitTable(test.Runtime, ++test.TxId, impl, merge, {NKikimrScheme::StatusMultipleModifications});
+        TFillingBlocker filling(test.Runtime);
+        lock.Stop().Unblock();
+        const auto response = test.Runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvCreateResponse>(sender);
+        UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+        test.Runtime.WaitFor("build reaches filling", [&] { return !filling.Empty(); });
+        test.Reboot();
+        TestSplitTable(test.Runtime, ++test.TxId, impl, merge, {NKikimrScheme::StatusMultipleModifications});
+        TSchemeBlocker move(test.Runtime, IsOperation(NKikimrSchemeOp::ESchemeOpMoveIndex));
+        filling.Release();
+        test.Runtime.WaitFor("replacement ready to move", [&] { return !move.empty(); });
+        const TString shadow = test.TemporaryPath(buildId) + "/indexImplTable";
+        const auto ready = DescribePrivatePath(test.Runtime, shadow, true, true);
+        const auto& shadowParts = ready.GetPathDescription().GetTablePartitions();
+        UNIT_ASSERT_VALUES_EQUAL(shadowParts.size(), 2);
+        TestSplitTable(test.Runtime, ++test.TxId, shadow, TStringBuilder() << "SourceTabletId: "
+            << shadowParts.Get(0).GetDatashardId() << " SourceTabletId: " << shadowParts.Get(1).GetDatashardId(),
+            {NKikimrScheme::StatusMultipleModifications});
+        move.Stop().Unblock();
+        test.Wait(buildId, Ydb::Table::IndexBuildState::STATE_DONE);
+        const auto replacement = describe();
+        const auto& rebuilt = replacement.GetPathDescription().GetTablePartitions();
+        UNIT_ASSERT_VALUES_EQUAL(rebuilt.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(rebuilt.Get(0).GetEndOfRangeKeyPrefix(), partitions.Get(0).GetEndOfRangeKeyPrefix());
+        TestSplitTable(test.Runtime, ++test.TxId, impl, TStringBuilder() << "SourceTabletId: "
+            << rebuilt.Get(0).GetDatashardId() << " SourceTabletId: " << rebuilt.Get(1).GetDatashardId());
+        test.Env.TestWaitNotification(test.Runtime, test.TxId);
+        TestDescribeResult(describe(), {NLs::PartitionCount(1)});
     }
 
     Y_UNIT_TEST(SchemaChangesDuringGlobalIndexRebuild) {
@@ -844,6 +1004,73 @@ Y_UNIT_TEST_SUITE(RebuildIndexLifecycle) {
             TestDescribeResult(description, {NLs::ColumnFamiliesHas(42, "archive")});
         }
         UNIT_ASSERT_VALUES_EQUAL(describeConfig().GetCompactionPolicy().DebugString(), expected.GetCompactionPolicy().DebugString());
+    }
+
+    Y_UNIT_TEST(SyncPreservesPhysicalSettings) {
+        TRebuildTest test(EKind::Sync);
+        auto& appData = test.Runtime.GetAppData();
+        appData.AdministrationAllowedSIDs.push_back("root@builtin");
+        appData.FeatureFlags.SetEnableDataShardDetailedMetrics(true);
+        appData.FeatureFlags.SetEnableColumnStatistics(true);
+        auto* request = AlterTableRequest(++test.TxId, test.IndexPath, R"(
+            Name: "indexImplTable"
+            PartitionConfig {
+                ExecutorFastLogPolicy: false
+                TxReadSizeLimit: 1048576
+                ByKeyFilterPrefixes { PrefixLength: 1 FalsePositiveProbability: 0.02 }
+            }
+            DetailedMetricsSettings { Configured { MetricsLevel: MetricsLevelPartition } }
+            MultiColumnStatistics { Name: "value_payload" ColumnNames: ["value", "payload"] Types: COUNT_MIN_SKETCH }
+        )");
+        request->Record.SetUserToken(NACLib::TUserToken("root@builtin", {}).SerializeAsString());
+        AsyncSend(test.Runtime, test.SchemeShard, request);
+        TestModificationResult(test.Runtime, test.TxId);
+        test.Env.TestWaitNotification(test.Runtime, test.TxId);
+
+        auto check = [&] {
+            const auto description = DescribePrivatePath(test.Runtime, test.IndexPath + "/indexImplTable", true);
+            const auto& table = description.GetPathDescription().GetTable();
+            const auto& config = table.GetPartitionConfig();
+            UNIT_ASSERT(!config.GetExecutorFastLogPolicy());
+            UNIT_ASSERT_VALUES_EQUAL(config.GetTxReadSizeLimit(), 1048576u);
+            UNIT_ASSERT_VALUES_EQUAL(config.ByKeyFilterPrefixesSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(config.GetByKeyFilterPrefixes(0).GetPrefixLength(), 1u);
+            UNIT_ASSERT_DOUBLES_EQUAL(config.GetByKeyFilterPrefixes(0).GetFalsePositiveProbability(), 0.02, 1e-9);
+            UNIT_ASSERT(!config.GetShadowData());
+            UNIT_ASSERT(!config.GetCompactionPolicy().GetKeepEraseMarkers());
+            UNIT_ASSERT(table.GetDetailedMetricsSettings().GetConfigured().GetMetricsLevel()
+                == NKikimrSchemeOp::TTableDetailedMetricsSettings::MetricsLevelPartition);
+            UNIT_ASSERT_VALUES_EQUAL(table.MultiColumnStatisticsSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(table.GetMultiColumnStatistics(0).GetName(), "value_payload");
+        };
+        check();
+        const auto build = test.Start();
+        test.Wait(build, Ydb::Table::IndexBuildState::STATE_DONE);
+        test.Reboot();
+        test.CheckFinished(build, true);
+        check();
+
+        appData.FeatureFlags.SetEnableDataShardDetailedMetrics(false);
+        const auto rejected = test.Start();
+        test.Wait(rejected, Ydb::Table::IndexBuildState::STATE_REJECTED);
+        const auto result = TestGetBuildIndex(test.Runtime, test.SchemeShard, "/MyRoot", rejected);
+        UNIT_ASSERT_STRING_CONTAINS(result.DebugString(), "EnableDataShardDetailedMetrics");
+        appData.FeatureFlags.SetEnableDataShardDetailedMetrics(true);
+        check();
+    }
+
+    Y_UNIT_TEST(UniqueRecalculatesKeySizeOnRebuild) {
+        TRebuildTest test(EKind::Unique);
+        auto describe = [&] {
+            return DescribePrivatePath(test.Runtime, test.IndexPath + "/indexImplTable", true)
+                .GetPathDescription().GetTable().GetPartitionConfig();
+        };
+        UNIT_ASSERT_VALUES_EQUAL(describe().GetUniqueIndexKeySize(), 1u);
+        auto index = MakeIndex(EKind::Unique, true);
+        index.add_index_columns("value");
+        index.add_index_columns("id"); // The unique key now covers the entire physical primary key.
+        test.Wait(test.Start(index), Ydb::Table::IndexBuildState::STATE_DONE);
+        UNIT_ASSERT(!describe().HasUniqueIndexKeySize());
     }
 
     Y_UNIT_TEST(SyncPreservesLegacyFollowerCount) {

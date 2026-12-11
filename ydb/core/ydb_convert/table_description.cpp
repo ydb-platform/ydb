@@ -2572,6 +2572,11 @@ template <typename TYdbProto>
 void FillIndexDescriptionImpl(TYdbProto& out, const NKikimrSchemeOp::TTableDescription& in) {
 
     for (const auto& tableIndex : in.GetTableIndexes()) {
+        if constexpr (std::is_same_v<TYdbProto, Ydb::Table::DescribeTableResult>) {
+            if (tableIndex.GetIsRebuildShadow()) {
+                continue;
+            }
+        }
         auto index = out.add_indexes();
 
         index->set_name(tableIndex.GetName());

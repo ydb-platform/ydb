@@ -501,7 +501,7 @@ public:
     }
 
     TSettings::TAnalyzers CheckSettings(TTokenizer tokenizer, bool lowercase,
-        std::optional<std::pair<i32, i32>> length = {}, size_t indexCount = 1)
+        std::optional<std::pair<i32, i32>> length = {})
     {
         auto result = Kikimr.RunCall([&] {
             auto session = Kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
@@ -509,7 +509,7 @@ public:
         });
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         const auto& indexes = result.GetTableDescription().GetIndexDescriptions();
-        UNIT_ASSERT_VALUES_EQUAL(indexes.size(), indexCount);
+        UNIT_ASSERT_VALUES_EQUAL(indexes.size(), 1u);
         const auto it = std::find_if(indexes.begin(), indexes.end(), [](const auto& index) {
             return index.GetIndexName() == "idx";
         });
@@ -696,7 +696,7 @@ void TestFulltextRebuildParametersWithWrites(bool relevance, bool compact, bool 
     });
     runtime.WaitFor("fulltext rebuild filling", [&] { return !scan.empty() || rebuild.HasValue(); });
     UNIT_ASSERT_C(!rebuild.HasValue(), rebuild.GetValueSync().GetIssues().ToString());
-    test.CheckSettings(TTokenizer::Whitespace, false, {}, 2);
+    test.CheckSettings(TTokenizer::Whitespace, false);
 
     test.Execute(R"(UPDATE `/Root/TestTable` SET Text = "NEW-item", Value = "changed" WHERE Key = 1u;)");
     test.Execute("DELETE FROM `/Root/TestTable` WHERE Key = 3u;");
@@ -797,8 +797,8 @@ Y_UNIT_TEST_SUITE(KqpRebuildIndex) {
         testIndex("ByAsyncText", SecondaryIndex("ASYNC").Definition, false, {});
     }
 
-    Y_UNIT_TEST_TWIN(RepairInconsistentIndexWithConcurrentWrites, Unique) {
-        TKikimrRunner kikimr(RebuildSettings(false, true, true).SetEnableRebuildGlobalSyncIndexes(true));
+    Y_UNIT_TEST_OCTET(RepairInconsistentIndexWithConcurrentWrites, Unique, StreamWrite, UpdateDamagedRows) {
+        TKikimrRunner kikimr(RebuildSettings(false, true, StreamWrite).SetEnableRebuildGlobalSyncIndexes(true));
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
         auto db = kikimr.RunCall([&] { return kikimr.GetQueryClient(); });
         auto execute = [&](const TString& sql) {
@@ -847,15 +847,24 @@ Y_UNIT_TEST_SUITE(KqpRebuildIndex) {
         });
         runtime.WaitFor("replacement scan", [&] { return !scan.empty() || rebuild.HasValue(); });
         UNIT_ASSERT_C(!scan.empty(), rebuild.GetValueSync().GetIssues().ToString());
-        execute("UPDATE Items SET Tag = 31, V = 301 WHERE Id = 3;");
+        if (UpdateDamagedRows) {
+            execute("UPDATE Items SET Tag = 11, V = 101 WHERE Id = 1;");
+            execute("UPDATE Items SET V = 202 WHERE Id = 2;");
+        } else {
+            execute("UPDATE Items SET Tag = 31, V = 301 WHERE Id = 3;");
+        }
         execute("DELETE FROM Items WHERE Id = 4;");
-        execute("INSERT INTO Items (Id, Tag, V) VALUES (5, 50, 500);");
+        execute(UpdateDamagedRows
+            ? "INSERT INTO Items (Id, Tag, V) VALUES (5, 10, 500);"
+            : "INSERT INTO Items (Id, Tag, V) VALUES (5, 50, 500);");
         UNIT_ASSERT(!rebuild.HasValue());
         scan.Stop().Unblock();
         const auto rebuilt = runtime.WaitFuture(rebuild);
         UNIT_ASSERT_C(rebuilt.IsSuccess(), rebuilt.GetIssues().ToString());
         const auto expected = read(readBase);
-        CompareYson("[[1u;10u;100u];[2u;20u;200u];[3u;31u;301u];[5u;50u;500u]]", expected);
+        CompareYson(UpdateDamagedRows
+            ? "[[1u;11u;101u];[2u;20u;202u];[3u;30u;300u];[5u;10u;500u]]"
+            : "[[1u;10u;100u];[2u;20u;200u];[3u;31u;301u];[5u;50u;500u]]", expected);
         CompareYson(expected, read(readImpl));
     }
 

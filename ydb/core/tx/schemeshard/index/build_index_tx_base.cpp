@@ -32,6 +32,7 @@ void TSchemeShard::TIndexBuilder::TTxBase::ApplyState(NTabletFlatExecutor::TTran
             state == TIndexBuildInfo::EState::Cancelled ||
             state == TIndexBuildInfo::EState::Done) {
             buildInfo.EndTime = TAppData::TimeProvider->Now();
+            Self->ActiveGlobalRebuildsByTable.erase({buildInfo.TablePathId, buildId});
         }
         if (buildInfo.State == TIndexBuildInfo::EState::Applying && state != buildInfo.State) {
             Self->ClearHnswProbeAlias(buildInfo);
@@ -414,11 +415,26 @@ void TSchemeShard::AddIndexBuild(const std::shared_ptr<TIndexBuildInfo>& buildIn
     Y_ASSERT(!IndexBuilds.contains(buildInfo->Id));
     IndexBuilds[buildInfo->Id] = buildInfo;
     IndexBuildsByTime.emplace(buildInfo->StartTime, buildInfo->Id);
+    if (buildInfo->IsRebuild && !buildInfo->IsBuildVectorIndex() && !buildInfo->IsFinished()) {
+        ActiveGlobalRebuildsByTable.emplace(buildInfo->TablePathId, buildInfo->Id);
+    }
 
     if (buildInfo->Uid) {
         Y_ASSERT(!IndexBuildsByUid.contains(buildInfo->Uid));
         IndexBuildsByUid[buildInfo->Uid] = buildInfo;
     }
+}
+
+bool TSchemeShard::IsPartitioningFrozenForRebuild(const TPathElement& index, std::string_view tableName) const {
+    auto it = ActiveGlobalRebuildsByTable.lower_bound({index.ParentPathId, TIndexBuildId(0)});
+    for (; it != ActiveGlobalRebuildsByTable.end() && it->first == index.ParentPathId; ++it) {
+        const auto& build = *IndexBuilds.at(it->second);
+        if (build.IndexName == index.Name ||
+            (build.RebuildIndexName == index.Name && build.HasRebuildPartitionLayout(tableName))) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void TSchemeShard::AddSetColumnConstraintOperation(const std::shared_ptr<TSetColumnConstraintOperationInfo>& operationInfo) {
@@ -433,6 +449,7 @@ void TSchemeShard::AddSetColumnConstraintOperation(const std::shared_ptr<TSetCol
 }
 
 void TSchemeShard::TIndexBuilder::TTxBase::EraseBuildInfo(const TIndexBuildInfo& indexBuildInfo) {
+    Self->ActiveGlobalRebuildsByTable.erase({indexBuildInfo.TablePathId, indexBuildInfo.Id});
     Self->TxIdToIndexBuilds.erase(indexBuildInfo.LockTxId);
     Self->TxIdToIndexBuilds.erase(indexBuildInfo.InitiateTxId);
     Self->TxIdToIndexBuilds.erase(indexBuildInfo.ApplyTxId);

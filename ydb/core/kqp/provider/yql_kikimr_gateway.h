@@ -153,6 +153,7 @@ public:
     const TVector<TString> DataColumns;
     const EType Type;
     const EIndexState State;
+    const bool IsRebuildShadow = false;
     const ui64 SchemaVersion;
     const ui64 LocalPathId;
     const ui64 PathOwnerId;
@@ -185,6 +186,7 @@ public:
         , DataColumns(index.GetDataColumnNames().begin(), index.GetDataColumnNames().end())
         , Type(ConvertIndexType(index.GetType()))
         , State(static_cast<EIndexState>(index.GetState()))
+        , IsRebuildShadow(index.GetIsRebuildShadow())
         , SchemaVersion(index.GetSchemaVersion())
         , LocalPathId(index.GetLocalPathId())
         , PathOwnerId(index.HasPathOwnerId() ? index.GetPathOwnerId() : 0ul)
@@ -250,6 +252,7 @@ public:
         , DataColumns(message->GetDataColumns().begin(), message->GetDataColumns().end())
         , Type(static_cast<EType>(message->GetType()))
         , State(static_cast<EIndexState>(message->GetState()))
+        , IsRebuildShadow(message->GetIsRebuildShadow())
         , SchemaVersion(message->GetSchemaVersion())
         , LocalPathId(message->GetLocalPathId())
         , PathOwnerId(message->GetPathOwnerId())
@@ -378,6 +381,9 @@ public:
         message->SetName(Name);
         message->SetType(static_cast<ui32>(Type));
         message->SetState(static_cast<ui32>(State));
+        if (IsRebuildShadow) {
+            message->SetIsRebuildShadow(true);
+        }
         message->SetSchemaVersion(SchemaVersion);
         message->SetLocalPathId(LocalPathId);
         message->SetPathOwnerId(PathOwnerId);
@@ -433,6 +439,10 @@ public:
             KeyColumns == other.KeyColumns &&
             DataColumns == other.DataColumns &&
             Type == other.Type;
+    }
+
+    bool IsReadyForRead() const {
+        return State == EIndexState::Ready && !IsRebuildShadow;
     }
 
     bool ItUsedForWrite() const {
@@ -1293,7 +1303,10 @@ struct TKikimrTableMetadata : public TThrRefBase {
 
     std::pair<TIntrusivePtr<TKikimrTableMetadata>, TIndexDescription::EIndexState> GetIndexMetadata(std::string_view indexName) const {
         auto [implTable, index] = GetIndex(indexName);
-        return {std::move(implTable), index ? index->State : TIndexDescription::EIndexState::Invalid};
+        if (!index || index->IsRebuildShadow) {
+            return {nullptr, TIndexDescription::EIndexState::Invalid};
+        }
+        return {std::move(implTable), index->State};
     }
 
     bool IsOlap() const {

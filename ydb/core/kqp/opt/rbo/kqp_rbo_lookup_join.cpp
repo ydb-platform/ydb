@@ -14,7 +14,7 @@ namespace {
 // table of a full-text index, for example, has a row per token, so a lookup into it would duplicate or lose rows.
 bool IsValidIndex(const TIndexDescription& index) {
     return (index.Type == TIndexDescription::EType::GlobalSync || index.Type == TIndexDescription::EType::GlobalSyncUnique)
-        && index.State == TIndexDescription::EIndexState::Ready;
+        && index.IsReadyForRead();
 }
 
 bool IsCoveringIndex(const TVector<TString>& readColumns, const TVector<TString>& keyColumns, const TVector<TString>& dataColumns) {
@@ -102,8 +102,7 @@ bool IsSecondaryIndexOf(const TKikimrTableMetadata& mainMeta, const TString& ind
         const auto& index = mainMeta.Indexes[i];
         const auto& implTable = mainMeta.ImplTables[i];
         if (implTable && implTable->Name == indexTable) {
-            return (index.Type == TIndexDescription::EType::GlobalSync || index.Type == TIndexDescription::EType::GlobalSyncUnique)
-                && index.State == TIndexDescription::EIndexState::Ready;
+            return IsValidIndex(index);
         }
     }
     return false;

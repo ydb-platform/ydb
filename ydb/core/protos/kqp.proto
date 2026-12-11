@@ -234,6 +234,7 @@ message TIndexDescriptionProto {
         NKikimrSchemeOp.TBloomFilter BloomFilterDescription = 11;
         NKikimrSchemeOp.TBloomNGrammFilter BloomNGrammFilterDescription = 12;
     }
+    optional bool IsRebuildShadow = 13;
 };
 
 message TKqpTableMetadataProto {

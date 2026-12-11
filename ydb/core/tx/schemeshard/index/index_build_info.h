@@ -239,6 +239,11 @@ struct TIndexBuildInfo: public TSimpleRefCount<TIndexBuildInfo> {
     TLocalPathId RebuildSourceLocalId = InvalidLocalPathId;
     ui64 RebuildSourceVersion = 0;
 
+    bool OwnsRebuildShadow(const TPathId& table, const TString& name, TTxId createTxId) const {
+        return !RebuildIndexName.empty() && RebuildIndexName == name
+            && InitiateTxId == createTxId && TablePathId == table;
+    }
+
     const TString& GetBuildIndexName() const {
         return RebuildIndexName.empty() ? IndexName : RebuildIndexName;
     }
@@ -1086,6 +1091,8 @@ public:
     std::vector<ui32> GetSecondaryIndexKeyTags(TSchemeShard* ss) const;
     void FillIndexPresharding(TSchemeShard* ss, NKikimrSchemeOp::TTableDescription& implDesc) const;
     bool HasPartitionSettings() const;
+    std::span<const std::string_view> GetImplTableDescriptionNames() const;
+    bool HasRebuildPartitionLayout(std::string_view tableName) const;
     void SerializeToProto(TSchemeShard* ss, NKikimrIndexBuilder::TColumnBuildSettings* to) const;
     void SerializeToProto(TSchemeShard* ss, NKikimrSchemeOp::TIndexBuildConfig* to) const;
 

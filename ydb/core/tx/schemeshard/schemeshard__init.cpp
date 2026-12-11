@@ -1057,7 +1057,34 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
         return LoadBackupStatusesImpl(statuses, byShardBackupStatus, byMigratedShardBackupStatus, byTxShardStatus);
     }
 
-    typedef std::tuple<TPathId, ui64, NKikimrSchemeOp::EIndexType, NKikimrSchemeOp::EIndexState, TString> TTableIndexRec;
+    // A rebuild started by an older SchemeShard has no persisted shadow marker.
+    // Recover it while the build record still identifies the original creation transaction.
+    void RestoreRebuildShadow(NIceDb::TNiceDb& db, const TIndexBuildInfo& build) {
+        if (build.RebuildIndexName.empty() || !Self->PathsById.contains(build.TablePathId)) {
+            return;
+        }
+        const auto* id = Self->PathsById.at(build.TablePathId)->FindChild(build.RebuildIndexName);
+        if (!id || !Self->Indexes.contains(*id)) {
+            return;
+        }
+        const auto& path = *Self->PathsById.at(*id);
+        if (!build.OwnsRebuildShadow(path.ParentPathId, path.Name, path.CreateTxId)) {
+            return;
+        }
+        const auto& index = Self->Indexes.at(*id);
+        if (index->AlterVersion && !index->IsRebuildShadow) {
+            index->IsRebuildShadow = true;
+            db.Table<Schema::TableIndex>().Key(id->LocalPathId).Update(
+                NIceDb::TUpdate<Schema::TableIndex::IsRebuildShadow>(true));
+        }
+        if (index->AlterData && !index->AlterData->IsRebuildShadow) {
+            index->AlterData->IsRebuildShadow = true;
+            db.Table<Schema::TableIndexAlterData>().Key(id->LocalPathId).Update(
+                NIceDb::TUpdate<Schema::TableIndexAlterData::IsRebuildShadow>(true));
+        }
+    }
+
+    typedef std::tuple<TPathId, ui64, NKikimrSchemeOp::EIndexType, NKikimrSchemeOp::EIndexState, TString, bool> TTableIndexRec;
     typedef TDeque<TTableIndexRec> TTableIndexRows;
 
     bool LoadTableIndexes(NIceDb::TNiceDb& db, TTableIndexRows& tableIndexes) const {
@@ -1073,7 +1100,8 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                     rowSet.GetValue<Schema::TableIndex::AlterVersion>(),
                     rowSet.GetValue<Schema::TableIndex::IndexType>(),
                     rowSet.GetValue<Schema::TableIndex::State>(),
-                    rowSet.GetValue<Schema::TableIndex::Description>()
+                    rowSet.GetValue<Schema::TableIndex::Description>(),
+                    rowSet.GetValueOrDefault<Schema::TableIndex::IsRebuildShadow>(false)
                 );
 
                 if (!rowSet.Next()) {
@@ -1096,7 +1124,8 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                     rowSet.GetValue<Schema::MigratedTableIndex::AlterVersion>(),
                     rowSet.GetValue<Schema::MigratedTableIndex::IndexType>(),
                     rowSet.GetValue<Schema::MigratedTableIndex::State>(),
-                    TString{}
+                    TString{},
+                    rowSet.GetValueOrDefault<Schema::MigratedTableIndex::IsRebuildShadow>(false)
                 );
 
                 if (!rowSet.Next()) {
@@ -3278,13 +3307,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
 
             // See KIKIMR-25153
             TVector<std::pair<TPathId, ui64>> migratedAlteredIndexes;
-            for (auto& rec: indexes) {
-                TPathId pathId = std::get<0>(rec);
-                ui64 alterVersion = std::get<1>(rec);
-                TTableIndexInfo::EType indexType = std::get<2>(rec);
-                TTableIndexInfo::EState state = std::get<3>(rec);
-                auto description = std::get<4>(rec);
-
+            for (const auto& [pathId, alterVersion, indexType, state, description, isRebuildShadow] : indexes) {
                 if (Self->PathsById.contains(pathId)) {
                     TPathElement::TPtr path = Self->PathsById.at(pathId);
                     Y_VERIFY_S(path->IsTableIndex(), "Path is not a table index"
@@ -3292,7 +3315,9 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                                    << ", path type: " << NKikimrSchemeOp::EPathType_Name(path->PathType));
 
                     Y_ABORT_UNLESS(!Self->Indexes.contains(pathId));
-                    Self->Indexes.Set(pathId, new TTableIndexInfo(alterVersion, indexType, state, description));
+                    auto index = MakeIntrusive<TTableIndexInfo>(alterVersion, indexType, state, description);
+                    index->IsRebuildShadow = isRebuildShadow;
+                    Self->Indexes.Set(pathId, std::move(index));
                 } else {
                     migratedAlteredIndexes.emplace_back(pathId, alterVersion);
                 }
@@ -3341,6 +3366,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                     Y_ABORT_UNLESS(tableIndex->AlterData == nullptr);
                     Y_ABORT_UNLESS(tableIndex->AlterVersion < alterVersion);
                     tableIndex->AlterData = new TTableIndexInfo(alterVersion, indexType, state, description);
+                    tableIndex->AlterData->IsRebuildShadow = rowset.GetValueOrDefault<Schema::TableIndexAlterData::IsRebuildShadow>(false);
 
                     Y_VERIFY_S(Self->PathsById.contains(path->ParentPathId), "Parent path is not found"
                                    << ", index pathId: " << pathId
@@ -5423,6 +5449,8 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
 
                         buildInfo->TargetName = TPath::Init(buildInfo->TablePathId, Self).PathString();
                     }
+
+                    RestoreRebuildShadow(db, *buildInfo);
 
                     // Note: broken build are also added to IndexBuilds
                     Self->AddIndexBuild(buildInfo);

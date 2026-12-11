@@ -136,6 +136,9 @@ public:
                 }
 
                 const auto& existingIndex = Self->Indexes.at(indexPath.Base()->PathId);
+                if (existingIndex->IsRebuildShadow) {
+                    return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "Cannot rebuild a temporary replacement index");
+                }
                 switch (existingIndex->Type) {
                     case EIndexType::EIndexTypeGlobalVectorKmeansTree:
                     case EIndexType::EIndexTypeGlobalHnsw:
@@ -153,6 +156,13 @@ public:
                     case EIndexType::EIndexTypeGlobalJsonCompact:
                         if (!Self->EnableRebuildGlobalSyncIndexes) {
                             return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "REBUILD INDEX is disabled (EnableRebuildGlobalSyncIndexes)");
+                        }
+                        for (const auto& [name, pathId] : indexPath->GetChildren()) {
+                            const auto& child = Self->PathsById.at(pathId);
+                            if (child->IsTable() && !child->Dropped() && !Self->Tables.at(pathId)->GetSplitOpsInFlight().empty()) {
+                                return Reply(Ydb::StatusIds::PRECONDITION_FAILED, TStringBuilder()
+                                    << "REBUILD INDEX: a split/merge is in progress on implementation table '" << name << "'");
+                            }
                         }
                         buildInfo->RebuildSourceLocalId = indexPath.Base()->PathId.LocalPathId;
                         buildInfo->RebuildSourceVersion = existingIndex->AlterVersion;
@@ -692,10 +702,7 @@ private:
             return false;
         }
         if (rebuildGlobal) {
-            // The public relevance index has a dictionary settings slot even in the compact format.
-            const auto layoutType = existingIndex->Type == EIndexType::EIndexTypeGlobalFulltextCompactRelevance
-                ? EIndexType::EIndexTypeGlobalFulltextRelevance : existingIndex->Type;
-            const auto names = NTableIndex::GetImplTables(layoutType, buildInfo.IndexColumns);
+            const auto names = buildInfo.GetImplTableDescriptionNames();
             Y_ENSURE(names.size() == buildInfo.ImplTableDescriptions.size());
             for (size_t i = 0; i < names.size(); ++i) {
                 const auto implPath = indexPath.Child(TString(names[i]));

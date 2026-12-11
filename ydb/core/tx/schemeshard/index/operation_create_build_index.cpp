@@ -2,6 +2,7 @@
 #include <ydb/core/tx/schemeshard/schemeshard__operation_part.h>
 #include <ydb/core/tx/schemeshard/index/index_utils.h>
 
+#include <ydb/core/base/domain.h>
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
@@ -51,6 +52,88 @@ ISubOperation::TPtr CreateBuildColumn(TOperationId opId, const TTxTransaction& t
         return CreateInitializeBuildIndexMainTable(opId, outTx);
     }
 }
+
+namespace {
+
+std::optional<TString> PrepareRebuildImplTable(const TTableInfo& source, NKikimrSchemeOp::TTableDescription& replacement) {
+    // The impl table can be tuned independently of its base table. Only partitioning and
+    // replicas have REBUILD overrides; the index builder supplies the new schema and build flags.
+    auto config = source.PartitionConfig();
+    const auto& generated = replacement.GetPartitionConfig();
+    *config.MutablePartitioningPolicy() = generated.GetPartitioningPolicy();
+    if (generated.FollowerGroupsSize()) {
+        config.MutableFollowerGroups()->CopyFrom(generated.GetFollowerGroups());
+        config.ClearFollowerCount();
+        config.ClearCrossDataCenterFollowerCount();
+        config.ClearAllowFollowerPromotion();
+    }
+
+    if (config.GetFreezeState() == NKikimrSchemeOp::Freeze) {
+        return "REBUILD INDEX: cannot replace a frozen implementation table";
+    }
+    config.ClearFreezeState();
+    config.ClearStorageRooms(); // Recomputed for the new shards.
+    config.ClearDropByKeyFilterPrefixLengths(); // ALTER command.
+    config.ClearShadowData();
+    config.ClearUniqueIndexKeySize();
+    if (generated.HasUniqueIndexKeySize()) {
+        config.SetUniqueIndexKeySize(generated.GetUniqueIndexKeySize());
+    }
+    config.ClearSpecialTableType();
+    if (generated.HasSpecialTableType()) {
+        config.SetSpecialTableType(generated.GetSpecialTableType());
+    }
+    if (!config.HasCompactionPolicy()) {
+        AppData()->DomainsInfo->GetDefaultUserTablePolicy()->Serialize(*config.MutableCompactionPolicy());
+    }
+    if (replacement.GetName() == NTableIndex::ImplTable) {
+        config.MutableCompactionPolicy()->SetKeepEraseMarkers(generated.GetCompactionPolicy().GetKeepEraseMarkers());
+    }
+
+    for (const auto& prefix : config.GetByKeyFilterPrefixes()) {
+        if (prefix.GetPrefixLength() > replacement.KeyColumnNamesSize()) {
+            return TStringBuilder() << "REBUILD INDEX: cannot preserve bloom filter prefix of length " << prefix.GetPrefixLength();
+        }
+    }
+    if (config.ByKeyFilterPrefixesSize() && !config.GetEnableFilterByKey()) {
+        // An explicit false is an ALTER command to remove all prefixes. On CREATE false is the default.
+        config.ClearEnableFilterByKey();
+    }
+    for (const auto& [id, column] : source.Columns) {
+        if (column.IsDropped() || column.Family == 0 || IsIn(replacement.GetKeyColumnNames(), column.Name)) {
+            continue;
+        }
+        for (auto& desc : *replacement.MutableColumns()) {
+            if (desc.GetName() == column.Name) {
+                desc.SetFamily(column.Family);
+                break;
+            }
+        }
+    }
+    if (config.HasTieringPolicy()) {
+        auto* policy = config.MutableTieringPolicy();
+        const auto* column = source.Columns.FindPtr(policy->GetColumnTag());
+        if (!column || column->IsDropped()) {
+            return TStringBuilder() << "REBUILD INDEX: missing tiering policy column " << policy->GetColumnTag();
+        }
+        const auto* desc = FindIfPtr(replacement.GetColumns(), [&](const auto& c) { return c.GetName() == column->Name; });
+        if (!desc || desc->GetType() != NScheme::TypeName(column->PType, column->PTypeMod)) {
+            return TStringBuilder() << "REBUILD INDEX: cannot preserve tiering policy on column '" << column->Name << "'";
+        }
+        // CREATE resolves the column name to its replacement tag.
+        policy->ClearColumnTag();
+        policy->SetColumnName(column->Name);
+    }
+    for (const auto& stat : source.MultiColumnStatistics()) {
+        auto* copy = replacement.AddMultiColumnStatistics();
+        *copy = stat;
+        copy->ClearColumnIds(); // CREATE resolves the column names against the replacement schema.
+    }
+    *replacement.MutablePartitionConfig() = std::move(config);
+    return {};
+}
+
+} // namespace
 
 TVector<ISubOperation::TPtr> CreateBuildIndex(TOperationId opId, const TTxTransaction& tx, TOperationContext& context) {
     Y_ABORT_UNLESS(tx.GetOperationType() == NKikimrSchemeOp::EOperationType::ESchemeOpCreateIndexBuild);
@@ -277,72 +360,24 @@ TVector<ISubOperation::TPtr> CreateBuildIndex(TOperationId opId, const TTxTransa
     }
 
     auto createImplTable = [&](NKikimrSchemeOp::TTableDescription&& implTableDesc, const THashSet<TString>& localSequences = {}) {
+        auto settingsSource = tableInfo;
         if (rebuildGlobal) {
             const auto source = table.Child(op.GetIndex().GetName()).Child(implTableDesc.GetName());
             if (!source.IsResolved() || source.IsDeleted() || !source->IsTable()) {
                 return CreateReject(NextPartId(opId, result), NKikimrScheme::StatusPreconditionFailed,
                     TStringBuilder() << "REBUILD INDEX: source implementation table is missing: " << source.PathString());
             }
-            const auto& sourceTable = *context.SS->Tables.at(source.Base()->PathId);
-            const auto& original = sourceTable.PartitionConfig();
-            auto& config = *implTableDesc.MutablePartitionConfig();
-            // The live implementation table may have been altered independently of its base table.
-            config.MutableColumnFamilies()->CopyFrom(original.GetColumnFamilies());
-            config.MutableTiers()->CopyFrom(original.GetTiers());
-            if (original.HasTieringPolicy()) {
-                const auto& policy = original.GetTieringPolicy();
-                const auto* column = sourceTable.Columns.FindPtr(policy.GetColumnTag());
-                if (!column || column->IsDropped()) {
-                    return CreateReject(NextPartId(opId, result), NKikimrScheme::StatusPreconditionFailed,
-                        TStringBuilder() << "REBUILD INDEX: missing tiering policy column " << policy.GetColumnTag()
-                            << " in " << source.PathString());
-                }
-                const auto* replacement = FindIfPtr(implTableDesc.GetColumns(), [&](const auto& desc) {
-                    return desc.GetName() == column->Name;
-                });
-                if (!replacement || replacement->GetType() != NScheme::TypeName(column->PType, column->PTypeMod)) {
-                    return CreateReject(NextPartId(opId, result), NKikimrScheme::StatusPreconditionFailed,
-                        TStringBuilder() << "REBUILD INDEX: cannot preserve tiering policy on column '" << column->Name
-                            << "' of " << source.PathString());
-                }
-                // Column tags are local to each implementation table. Resolve the name during creation.
-                auto* tiering = config.MutableTieringPolicy();
-                tiering->CopyFrom(policy);
-                tiering->ClearColumnTag();
-                tiering->SetColumnName(column->Name);
-            }
-            if (original.HasCompactionPolicy()) {
-                // Generation tier ids refer to the live implementation table's families and named tiers.
-                // The posting table retains tombstones until this build is finalized.
-                const bool keepEraseMarkers = config.GetCompactionPolicy().GetKeepEraseMarkers();
-                *config.MutableCompactionPolicy() = original.GetCompactionPolicy();
-                if (implTableDesc.GetName() == NTableIndex::ImplTable) {
-                    config.MutableCompactionPolicy()->SetKeepEraseMarkers(keepEraseMarkers);
-                }
-            }
-            if (original.HasEnableFilterByKey()) {
-                config.SetEnableFilterByKey(original.GetEnableFilterByKey());
-            } else {
-                config.ClearEnableFilterByKey();
-            }
-            if (!config.FollowerGroupsSize()) {
-                config.MutableFollowerGroups()->CopyFrom(original.GetFollowerGroups());
-                if (original.HasFollowerCount()) {
-                    config.SetFollowerCount(original.GetFollowerCount());
-                }
-                if (original.HasCrossDataCenterFollowerCount()) {
-                    config.SetCrossDataCenterFollowerCount(original.GetCrossDataCenterFollowerCount());
-                }
-                if (original.HasAllowFollowerPromotion()) {
-                    config.SetAllowFollowerPromotion(original.GetAllowFollowerPromotion());
-                }
+            settingsSource = context.SS->Tables.at(source.Base()->PathId);
+            if (auto error = PrepareRebuildImplTable(*settingsSource, implTableDesc)) {
+                return CreateReject(NextPartId(opId, result), NKikimrScheme::StatusPreconditionFailed,
+                    TStringBuilder() << *error << " in " << source.PathString());
             }
         }
-        // Index impl tables inherit their base table's detailed metrics level. Gated on the
-        // feature flag: the base table's setting may have been persisted while the flag was on,
-        // and an unguarded copy would make the impl table's TCreateTable reject the whole build.
-        if (AppData()->FeatureFlags.GetEnableDataShardDetailedMetrics() && tableInfo->HasDetailedMetricsSettings()) {
-            *implTableDesc.MutableDetailedMetricsSettings()->MutableConfigured() = tableInfo->GetDetailedMetricsSettings();
+        // A rebuild must preserve configured metrics. Let CREATE reject the replacement
+        // if the metrics flag was disabled after those settings were stored.
+        if (settingsSource->HasDetailedMetricsSettings()
+            && (rebuildGlobal || AppData()->FeatureFlags.GetEnableDataShardDetailedMetrics())) {
+            *implTableDesc.MutableDetailedMetricsSettings()->MutableConfigured() = settingsSource->GetDetailedMetricsSettings();
         }
 
         // Only the posting table is written incrementally (by the build, the delta scan

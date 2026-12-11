@@ -888,13 +888,8 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> AlterIndexPartitioningPropos
 {
     Y_ENSURE(buildInfo.IsBuildFulltextCompact(), "Unknown operation kind while building AlterIndexPartitioningPropose");
 
-    const size_t posting = buildInfo.IndexType == NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance
-        ? NTableIndex::NFulltext::PostingTablePosition : 0;
-    if (buildInfo.IsRebuild && posting < buildInfo.ImplTableDescriptions.size()) {
-        const auto& layout = buildInfo.ImplTableDescriptions[posting];
-        if (layout.HasUniformPartitionsCount() || layout.SplitBoundarySize()) {
-            return nullptr;
-        }
+    if (buildInfo.HasRebuildPartitionLayout(NTableIndex::ImplTable)) {
+        return nullptr;
     }
 
     auto implPath = GetBuildPath(ss, buildInfo, NTableIndex::ImplTable);
@@ -1858,6 +1853,15 @@ private:
         );
     }
 
+    TString GetUploadDatabase(const TIndexBuildInfo& buildInfo) const {
+        if (!buildInfo.RebuildIndexName.empty() && !buildInfo.IsBuildVectorIndex()) {
+            // A tenant may still share its parent SchemeShard. Resolve replacement tables
+            // against the database that owns the index build.
+            return TPath::Init(buildInfo.DomainPathId, Self).PathString();
+        }
+        return CanonizePath(Self->RootPathElements);
+    }
+
     void SendBuildSecondaryIndexRequest(TShardIdx shardIdx, TIndexBuildInfo& buildInfo) {
         auto ev = MakeHolder<TEvDataShard::TEvBuildIndexCreateRequest>();
         ev->Record.SetId(ui64(BuildId));
@@ -1886,7 +1890,7 @@ private:
             };
         }
 
-        ev->Record.SetDatabaseName(CanonizePath(Self->RootPathElements));
+        ev->Record.SetDatabaseName(GetUploadDatabase(buildInfo));
         ev->Record.SetTargetName(buildInfo.TargetName);
 
         auto shardId = FillScanRequestCommon(ev->Record, shardIdx, buildInfo);
@@ -2070,7 +2074,7 @@ private:
             ev->Record.AddDataColumns(column);
         }
 
-        ev->Record.SetDatabaseName(CanonizePath(Self->RootPathElements));
+        ev->Record.SetDatabaseName(GetUploadDatabase(buildInfo));
         ev->Record.SetTargetName(implTable.PathString());
 
         auto shardId = FillScanRequestCommon(ev->Record, shardIdx, buildInfo);
@@ -2089,7 +2093,7 @@ private:
         // The scanned table is the main table, except the compact rowid-mode posting fill, which scans
         // the row-id source table built by the prepass (see GetShardsPath).
         GetShardsPath(Self, buildInfo)->PathId.ToProto(ev->Record.MutablePathId());
-        ev->Record.SetDatabaseName(CanonizePath(Self->RootPathElements));
+        ev->Record.SetDatabaseName(GetUploadDatabase(buildInfo));
 
         if (buildInfo.IndexType == NKikimrSchemeOp::EIndexType::EIndexTypeGlobalJson ||
             buildInfo.IndexType == NKikimrSchemeOp::EIndexType::EIndexTypeGlobalJsonCompact) {
@@ -2174,7 +2178,7 @@ private:
     void SendBuildFulltextDictRequest(TShardIdx shardIdx, TIndexBuildInfo& buildInfo) {
         auto ev = MakeHolder<TEvDataShard::TEvBuildFulltextDictRequest>();
         ev->Record.SetId(ui64(BuildId));
-        ev->Record.SetDatabaseName(CanonizePath(Self->RootPathElements));
+        ev->Record.SetDatabaseName(GetUploadDatabase(buildInfo));
 
         auto path = GetBuildPath(Self, buildInfo, NTableIndex::ImplTable);
 
@@ -2258,7 +2262,7 @@ private:
         (*types)[2] = {NTableIndex::NFulltext::SumDocLengthColumn, type};
 
         auto path = GetBuildPath(Self, buildInfo, NTableIndex::NFulltext::StatsTable);
-        auto actor = new TUploadSampleK(CanonizePath(Self->RootPathElements), path.PathString(),
+        auto actor = new TUploadSampleK(GetUploadDatabase(buildInfo), path.PathString(),
             buildInfo.ScanSettings, Self->SelfId(), BuildId, types, std::move(uploadRows));
 
         TActivationContext::AsActorContext().MakeFor(Self->SelfId()).Register(actor);
@@ -2309,7 +2313,7 @@ private:
         (*types)[1] = {NTableIndex::NFulltext::FreqColumn, type};
 
         auto path = GetBuildPath(Self, buildInfo, NTableIndex::NFulltext::DictTable);
-        auto actor = new TUploadSampleK(CanonizePath(Self->RootPathElements), path.PathString(),
+        auto actor = new TUploadSampleK(GetUploadDatabase(buildInfo), path.PathString(),
             buildInfo.ScanSettings, Self->SelfId(), BuildId, types, std::move(uploadRows));
 
         TActivationContext::AsActorContext().MakeFor(Self->SelfId()).Register(actor);
@@ -2365,7 +2369,7 @@ private:
         types->emplace_back(NTableIndex::NFulltext::SumDocLengthColumn, type);
 
         auto path = GetBuildPath(Self, buildInfo, NTableIndex::NFulltext::StatsTable);
-        auto actor = new TUploadSampleK(CanonizePath(Self->RootPathElements), path.PathString(),
+        auto actor = new TUploadSampleK(GetUploadDatabase(buildInfo), path.PathString(),
             buildInfo.ScanSettings, Self->SelfId(), BuildId, types, std::move(uploadRows));
 
         TActivationContext::AsActorContext().MakeFor(Self->SelfId()).Register(actor);

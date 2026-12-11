@@ -1,3 +1,6 @@
+#include <ydb/core/testlib/actors/block_events.h>
+#include <ydb/core/tx/datashard/datashard.h>
+#include <ydb/core/tx/replication/controller/private_events.h>
 #include <ydb/core/tx/replication/controller/public_events.h>
 #include <ydb/core/tx/replication/service/service.h>
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
@@ -95,80 +98,9 @@ Y_UNIT_TEST_SUITE(TIndexRebuildWithReplication) {
         )", type == NKikimrSchemeOp::EIndexTypeGlobalUnique ? "UNIQUE SYNC" : "SYNC"));
         write(R"(UPSERT INTO `/Root/source` (key, value, payload) VALUES
             (1u, "old"u, "keep"u), (2u, "deleted"u, "remove"u);)");
-        scheme(Sprintf(R"(
-            CREATE ASYNC REPLICATION `/Root/replication`
-                FOR `/Root/source` AS `/Root/replica`
-                WITH (CONNECTION_STRING="grpc://%s/?database=/Root", TOKEN="root@builtin",
-                      CONSISTENCY_LEVEL="ROW", INITIAL_SCAN=TRUE);
-        )", pipeline.GetEndpoint().c_str()));
-
-        const auto replicationPath = pipeline.GetPathId("/Root/replication");
-        const ui64 controller = pipeline.GetDescription("/Root/replication")
-            .GetPathDescription().GetReplicationDescription().GetControllerId();
-        bool replicationActive = true;
-        const auto checkController = [&] {
-            if (!replicationActive) {
-                return;
-            }
-            auto request = MakeHolder<TEvController::TEvDescribeReplication>();
-            replicationPath.ToProto(request->Record.MutablePathId());
-            const auto result = pipeline.Send<TEvController::TEvDescribeReplicationResult>(controller, std::move(request));
-            UNIT_ASSERT_C(result->Get()->Record.GetStatus() == NKikimrReplication::TEvDescribeReplicationResult::SUCCESS,
-                result->Get()->Record.DebugString());
-            UNIT_ASSERT_C(!result->Get()->Record.GetState().HasError(), result->Get()->Record.DebugString());
-        };
-        const auto waitRows = [&](const TString& table, const TRows& expected) {
-            std::optional<TRows> rows;
-            std::optional<TRows> indexed;
-            const auto deadline = TInstant::Now() + TDuration::Seconds(30);
-            do {
-                checkController();
-                const auto plainResult = execute(TStringBuilder()
-                    << "SELECT key, value, payload FROM `" << table << "` ORDER BY key;");
-                const auto indexResult = execute(TStringBuilder()
-                    << "SELECT key, value, payload FROM `" << table << "` VIEW by_value ORDER BY key;");
-                if (plainResult.IsSuccess()) {
-                    rows = ReadRows(plainResult);
-                }
-                if (indexResult.IsSuccess()) {
-                    indexed = ReadRows(indexResult);
-                }
-                if (rows && indexed && *rows == expected && *indexed == expected) {
-                    return;
-                }
-                runtime.SimulateSleep(TDuration::MilliSeconds(50));
-            } while (TInstant::Now() < deadline);
-            UNIT_ASSERT_C(rows && indexed, "Cannot read table and index: " << table);
-            UNIT_ASSERT_VALUES_EQUAL_C(*rows, expected, table);
-            UNIT_ASSERT_VALUES_EQUAL_C(*indexed, expected, table << " VIEW by_value");
-        };
-
-        TRows expected = {{1, {"old", "keep"}}, {2, {"deleted", "remove"}}};
-        waitRows("/Root/replica", expected); // Initial scan must copy pre-existing rows.
         const ui64 schemeShard = pipeline.GetSchemeshardId("/Root/source");
         const auto subscriber = CreateNotificationSubscriber(runtime, schemeShard);
         const TString sourceIndex = "/Root/source/by_value";
-        const TString replicaIndex = "/Root/replica/by_value";
-        const auto replicaDescription = DescribePrivatePath(runtime, schemeShard, replicaIndex);
-        TestDescribeResult(replicaDescription, {NLs::IndexType(type),
-            NLs::IndexState(NKikimrSchemeOp::EIndexStateReady)});
-        const ui64 replicaIndexId = replicaDescription.GetPathDescription().GetSelf().GetPathId();
-        const auto sourceDescription = DescribePath(runtime, schemeShard, "/Root/source");
-        UNIT_ASSERT_VALUES_EQUAL(sourceDescription.GetPathDescription().GetTable().CdcStreamsSize(), 1);
-        const TString streamName = sourceDescription.GetPathDescription().GetTable().GetCdcStreams(0).GetName();
-        const TString streamPath = "/Root/source/" + streamName;
-        const ui64 streamId = DescribePrivatePath(runtime, schemeShard, streamPath).GetPathDescription().GetSelf().GetPathId();
-        TMap<TString, ui64> indexPaths;
-        const TString impl = sourceIndex + "/indexImplTable";
-        const auto description = DescribePrivatePath(runtime, schemeShard, impl);
-        UNIT_ASSERT_VALUES_EQUAL(description.GetPathDescription().GetTable().CdcStreamsSize(), 1);
-        const TString indexStream = impl + "/" + description.GetPathDescription().GetTable().GetCdcStreams(0).GetName();
-        for (const auto& path : {sourceIndex, impl, indexStream, indexStream + "/streamImpl"}) {
-            const auto described = DescribePrivatePath(runtime, schemeShard, path);
-            TestDescribeResult(described, {NLs::PathExist});
-            indexPaths[path] = described.GetPathDescription().GetSelf().GetPathId();
-        }
-
         ui64 txId = 100500;
         const auto start = [&](Ydb::StatusIds::StatusCode expectedStatus) {
             Ydb::Table::TableIndex index;
@@ -211,6 +143,98 @@ Y_UNIT_TEST_SUITE(TIndexRebuildWithReplication) {
             TestForgetBuildIndex(runtime, ++txId, schemeShard, "/Root", build);
             UNIT_ASSERT_VALUES_EQUAL(TestListBuildIndex(runtime, schemeShard, "/Root").EntriesSize(), 0);
         };
+        {
+            // Let discovery describe the source while the replacement exists, then create
+            // its targets after the move. Every discovered path must still be usable.
+            TBlockEvents<TEvDataShard::TEvBuildIndexCreateRequest> scan(runtime);
+            Y_DEFER { scan.Stop().Unblock(); };
+            const auto previousId = DescribePrivatePath(runtime, schemeShard, sourceIndex)
+                .GetPathDescription().GetSelf().GetPathId();
+            const auto build = start(Ydb::StatusIds::SUCCESS);
+            runtime.WaitFor("replacement scan", [&] { return !scan.empty(); });
+            using TDiscovery = NReplication::NController::TEvPrivate::TEvDiscoveryTargetsResult;
+            TBlockEvents<TDiscovery> discovery(runtime, [](const auto& event) {
+                return event->HasEvent() && dynamic_cast<TDiscovery*>(event->GetBase()) != nullptr;
+            });
+            Y_DEFER { discovery.Stop().Unblock(); };
+            scheme(Sprintf(R"(
+                CREATE ASYNC REPLICATION `/Root/replication`
+                    FOR `/Root/source` AS `/Root/replica`
+                    WITH (CONNECTION_STRING="grpc://%s/?database=/Root", TOKEN="root@builtin",
+                          CONSISTENCY_LEVEL="ROW", INITIAL_SCAN=TRUE);
+            )", pipeline.GetEndpoint().c_str()));
+            runtime.WaitFor("source replication targets", [&] { return !discovery.empty(); });
+            TSet<TString> paths;
+            for (const auto& target : discovery.front()->Get()->ToAdd) {
+                paths.insert(target.Config->GetSrcPath());
+            }
+            const TSet<TString> expectedPaths = {"/Root/source", sourceIndex};
+            UNIT_ASSERT_VALUES_EQUAL(paths, expectedPaths);
+            scan.Stop().Unblock();
+            finish(build, previousId);
+            discovery.Stop().Unblock();
+        }
+
+        const auto replicationPath = pipeline.GetPathId("/Root/replication");
+        const ui64 controller = pipeline.GetDescription("/Root/replication")
+            .GetPathDescription().GetReplicationDescription().GetControllerId();
+        bool replicationActive = true;
+        const auto checkController = [&] {
+            if (!replicationActive) {
+                return;
+            }
+            auto request = MakeHolder<TEvController::TEvDescribeReplication>();
+            replicationPath.ToProto(request->Record.MutablePathId());
+            const auto result = pipeline.Send<TEvController::TEvDescribeReplicationResult>(controller, std::move(request));
+            UNIT_ASSERT_C(result->Get()->Record.GetStatus() == NKikimrReplication::TEvDescribeReplicationResult::SUCCESS,
+                result->Get()->Record.DebugString());
+            UNIT_ASSERT_C(!result->Get()->Record.GetState().HasError(), result->Get()->Record.DebugString());
+        };
+        const auto waitRows = [&](const TString& table, const TRows& expected) {
+            std::optional<TRows> rows;
+            std::optional<TRows> indexed;
+            const auto deadline = TInstant::Now() + TDuration::Seconds(30);
+            do {
+                checkController();
+                const auto plainResult = execute(TStringBuilder()
+                    << "SELECT key, value, payload FROM `" << table << "` ORDER BY key;");
+                const auto indexResult = execute(TStringBuilder()
+                    << "SELECT key, value, payload FROM `" << table << "` VIEW by_value ORDER BY key;");
+                rows = plainResult.IsSuccess() ? ReadRows(plainResult) : std::nullopt;
+                indexed = indexResult.IsSuccess() ? ReadRows(indexResult) : std::nullopt;
+                if (rows && indexed && *rows == expected && *indexed == expected) {
+                    return;
+                }
+                runtime.SimulateSleep(TDuration::MilliSeconds(50));
+            } while (TInstant::Now() < deadline);
+            UNIT_ASSERT_C(rows && indexed, "Cannot read table and index: " << table);
+            UNIT_ASSERT_VALUES_EQUAL_C(*rows, expected, table);
+            UNIT_ASSERT_VALUES_EQUAL_C(*indexed, expected, table << " VIEW by_value");
+        };
+
+        TRows expected = {{1, {"old", "keep"}}, {2, {"deleted", "remove"}}};
+        waitRows("/Root/replica", expected); // Initial scan must copy pre-existing rows.
+        const TString replicaIndex = "/Root/replica/by_value";
+        const auto replicaDescription = DescribePrivatePath(runtime, schemeShard, replicaIndex);
+        TestDescribeResult(replicaDescription, {NLs::IndexType(type),
+            NLs::IndexState(NKikimrSchemeOp::EIndexStateReady)});
+        const ui64 replicaIndexId = replicaDescription.GetPathDescription().GetSelf().GetPathId();
+        const auto sourceDescription = DescribePath(runtime, schemeShard, "/Root/source");
+        UNIT_ASSERT_VALUES_EQUAL(sourceDescription.GetPathDescription().GetTable().CdcStreamsSize(), 1);
+        const TString streamName = sourceDescription.GetPathDescription().GetTable().GetCdcStreams(0).GetName();
+        const TString streamPath = "/Root/source/" + streamName;
+        const ui64 streamId = DescribePrivatePath(runtime, schemeShard, streamPath).GetPathDescription().GetSelf().GetPathId();
+        TMap<TString, ui64> indexPaths;
+        const TString impl = sourceIndex + "/indexImplTable";
+        const auto description = DescribePrivatePath(runtime, schemeShard, impl);
+        UNIT_ASSERT_VALUES_EQUAL(description.GetPathDescription().GetTable().CdcStreamsSize(), 1);
+        const TString indexStream = impl + "/" + description.GetPathDescription().GetTable().GetCdcStreams(0).GetName();
+        for (const auto& path : {sourceIndex, impl, indexStream, indexStream + "/streamImpl"}) {
+            const auto described = DescribePrivatePath(runtime, schemeShard, path);
+            TestDescribeResult(described, {NLs::PathExist});
+            indexPaths[path] = described.GetPathDescription().GetSelf().GetPathId();
+        }
+
         const auto checkIndexPaths = [&] {
             for (const auto& [path, id] : indexPaths) {
                 const auto description = DescribePrivatePath(runtime, schemeShard, path);

@@ -2013,7 +2013,7 @@ public:
                                        </div>
                                        <label for='tablet_reassign_inflight_group' style='margin-top:20px'>Inflight</label>
                                        <div id='tablet_reassign_inflight_group' class='input-group'>
-                                           <input id='tablet_reassign_inflight' type='number' value='1' min='1' max='10' class='form-control'>
+                                           <input id='tablet_reassign_inflight' type='number' value='1' min='1' max='10' required class='form-control'>
                                            <span class='input-group-addon'>1-10</span>
                                        </div>
                                    </div>
@@ -2093,7 +2093,7 @@ public:
                            <div class='modal-footer'>
                                <span id='status_text' style='float:left'></span>
                                <button id='button_query' type='submit' class='btn btn-default' onclick='queryTablets();'>Query</button>
-                               <button id='button_reassign' type='submit' class='btn btn-default disabled' onclick='reassignGroups();'>Reassign</button>
+                               <button id='button_reassign' type='submit' disabled class='btn btn-default disabled' onclick='reassignGroups();'>Reassign</button>
                                <button type='button' class='btn btn-default' data-dismiss='modal' onclick='cancel();'>Cancel</button>
                            </div>
                        </div>
@@ -2298,60 +2298,116 @@ function initReassignGroups() {
 initReassignGroups();
 
 var tablets_found = [];
+var tablets_found_filters = null;
+var reassign_query_id = 0;
 var Nodes = {};
 var lastTypesHtml;
 
+function getReassignFilters() {
+    return {
+        storage_pool: $('#tablet_storage_pool').val(),
+        storage_group: $('#tablet_storage_group').val(),
+        tablet_type: $('#tablet_type').val(),
+        channel_from: $('#tablet_from_channel').val(),
+        channel_to: $('#tablet_to_channel').val(),
+        percent: $('#tablet_percent').val()
+    };
+}
+
+function reassignFiltersMatch(filters) {
+    return filters !== null && JSON.stringify(filters) === JSON.stringify(getReassignFilters());
+}
+
+function invalidateReassignQuery() {
+    ++reassign_query_id;
+    tablets_found = [];
+    tablets_found_filters = null;
+    updateReassignControls();
+    $('#tablets_found_group').parent().css({visibility: 'hidden'});
+    $('#confirm_tablets_group').css({visibility: 'hidden'});
+    $('#confirm_tablets').val('');
+    $('#status_text').text('');
+}
+
+$('#tablet_storage_pool, #tablet_storage_group, #tablet_type, #tablet_from_channel, #tablet_to_channel, #tablet_percent')
+    .on('input change', invalidateReassignQuery);
+
 function queryTablets() {
-    var storage_pool = $('#tablet_storage_pool').val();
-    var storage_group = $('#tablet_storage_group').val();
-    var tablet_type = $('#tablet_type').val();
-    var channel_from = $('#tablet_from_channel').val();
-    var channel_to = $('#tablet_to_channel').val();
-    var percent = $('#tablet_percent').val();
+    if (reassign_operation) {
+        return;
+    }
+    invalidateReassignQuery();
+    var query_id = reassign_query_id;
+    var filters = getReassignFilters();
     var url = ('?TabletID=' + hiveId + '&page=FindTablet');
-    if (storage_pool) {
-        url = url + '&storagePool=' + storage_pool;
+    if (filters.storage_pool) {
+        url = url + '&storagePool=' + filters.storage_pool;
     }
-    if (storage_group) {
-        url = url + '&group=' + storage_group;
+    if (filters.storage_group) {
+        url = url + '&group=' + filters.storage_group;
     }
-    if (tablet_type) {
-        url = url + '&type=' + tablet_type;
+    if (filters.tablet_type) {
+        url = url + '&type=' + filters.tablet_type;
     }
-    if (channel_from) {
-        url = url + '&channelFrom=' + channel_from;
+    if (filters.channel_from) {
+        url = url + '&channelFrom=' + filters.channel_from;
     }
-    if (channel_to) {
-        url = url + '&channelTo=' + channel_to;
+    if (filters.channel_to) {
+        url = url + '&channelTo=' + filters.channel_to;
     }
-    if (percent) {
-        url = url + '&percent=' + percent;
+    if (filters.percent) {
+        url = url + '&percent=' + filters.percent;
     }
     $.ajax({
         url: url,
         success: function(result) {
+            if (reassign_operation || query_id !== reassign_query_id || !reassignFiltersMatch(filters)) {
+                return;
+            }
             tablets_found = result;
+            tablets_found_filters = filters;
             var num_tablets_found = tablets_found.length;
             $('#tablets_found_group').parent().css({visibility: 'visible'});
             $('#tablets_found').text(num_tablets_found);
-            $('#button_reassign').removeClass('disabled');
+            updateReassignControls();
             if (num_tablets_found > maxReassigns) {
                 $('#confirm_tablets_group').css({visibility: 'visible'});
             }
         },
         error: function(jqXHR, status) {
+            if (reassign_operation || query_id !== reassign_query_id || !reassignFiltersMatch(filters)) {
+                return;
+            }
             $('#status_text').text(status);
         }
     });
 }
 
-var tables_processed;
-var current_inflight;
+var tablets_processed = 0;
+var current_inflight = 0;
+var reassign_operation = null;
+
+function updateReassignControls() {
+    var active = reassign_operation !== null;
+    var disabled = active || !reassignFiltersMatch(tablets_found_filters);
+    $('#button_query').toggleClass('disabled', active).prop('disabled', active);
+    $('#button_reassign').toggleClass('disabled', disabled).prop('disabled', disabled);
+}
+
+function updateReassignProgress() {
+    var completed = tablets_processed - current_inflight;
+    var total = reassign_operation.tablets.length;
+    var value = total ? Math.floor(completed * 100 / total) : 100;
+    $('#tablets_processed').text(completed);
+    $('#current_inflight').text(current_inflight);
+    $('#progress_bar').css('width', value + '%').attr('aria-valuenow', value).text(value + '%');
+}
 
 function continueReassign() {
-    var max_inflight = $('#tablet_reassign_inflight').val();
-    while (tablets_processed < tablets_found.length && current_inflight < max_inflight) {
-        var tablet = tablets_found[tablets_processed];
+    while (!reassign_operation.cancelled
+        && tablets_processed < reassign_operation.tablets.length
+        && current_inflight < reassign_operation.max_inflight) {
+        var tablet = reassign_operation.tablets[tablets_processed];
         tablets_processed++;
         current_inflight++;
         $('#current_inflight').text(current_inflight);
@@ -2361,30 +2417,30 @@ function continueReassign() {
                 + '&page=ReassignTablet&tablet=' + tablet.tabletId
                 + '&channel=' + tablet.channels
                 + '&wait=1'
-                + '&async=' + ($('#reassign_async')[0].checked ? '1' : '0')),
-            success: function() {
-
-            },
+                + '&async=' + (reassign_operation.async ? '1' : '0')),
             error: function(jqXHR, status) {
                 $('#status_text').text(status);
             },
             complete: function() {
-                $('#tablets_processed').text(tablets_processed);
-                var value = Number(tablets_processed * 100 / tablets_found.length).toFixed();
-                $('#progress_bar').css('width', value + '%').attr('aria-valuenow', value).text(value + '%');
                 current_inflight--;
+                updateReassignProgress();
                 continueReassign();
             },
         });
     }
-    if (tablets_processed >= tablets_found.length) {
-        $('#button_query').removeClass('disabled');
-        $('#button_reassign').removeClass('disabled');
+    if (current_inflight === 0
+        && (reassign_operation.cancelled || tablets_processed >= reassign_operation.tablets.length)) {
+        reassign_operation = null;
+        updateReassignControls();
     }
 }
 
 function cancel() {
-    tablets_processed = tablets_found.length;
+    ++reassign_query_id;
+    if (reassign_operation) {
+        reassign_operation.cancelled = true;
+        continueReassign();
+    }
     $('#tablets_processed_group').parent().css({visibility: 'hidden'});
     $('#current_inflight_group').parent().css({visibility: 'hidden'});
     $('#time_left_group').parent().css({visibility: 'hidden'});
@@ -2392,24 +2448,44 @@ function cancel() {
 }
 
 function reassignGroups() {
+    if (reassign_operation) {
+        return;
+    }
+    if (!reassignFiltersMatch(tablets_found_filters)) {
+        invalidateReassignQuery();
+        return;
+    }
+    var inflight = document.getElementById('tablet_reassign_inflight');
+    if (!inflight.reportValidity()) {
+        return;
+    }
+    var max_inflight = inflight.valueAsNumber;
+    var filters = tablets_found_filters;
+
     if ($('#store_state').val() == 'browser') {
+        reassign_operation = {
+            tablets: tablets_found.slice(),
+            max_inflight: max_inflight,
+            async: $('#reassign_async')[0].checked,
+            cancelled: false
+        };
         $('#tablets_processed_group').parent().css({visibility: 'visible'});
         $('#current_inflight_group').parent().css({visibility: 'visible'});
         //$('#time_left_group').parent().css({visibility: 'visible'});
         $('#progress_bar_group').parent().css({visibility: 'visible'});
-        $('#button_query').addClass('disabled');
-        $('#button_reassign').addClass('disabled');
+        updateReassignControls();
+        $('#status_text').text('');
         tablets_processed = 0;
         current_inflight = 0;
+        updateReassignProgress();
         continueReassign();
     } else {
-        var storage_pool = $('#tablet_storage_pool').val();
-        var storage_group = $('#tablet_storage_group').val();
-        var tablet_type = $('#tablet_type').val();
-        var channel_from = parseInt($('#tablet_from_channel').val());
-        var channel_to = parseInt($('#tablet_to_channel').val());
-        var percent = $('#tablet_percent').val();
-        var max_inflight = $('#tablet_reassign_inflight').val();
+        var storage_pool = filters.storage_pool;
+        var storage_group = filters.storage_group;
+        var tablet_type = filters.tablet_type;
+        var channel_from = parseInt(filters.channel_from);
+        var channel_to = parseInt(filters.channel_to);
+        var percent = filters.percent;
         var async = $('#reassign_async')[0].checked;
         var num_tablets = $('#confirm_tablets').val();
         var url = ('?TabletID=' + hiveId + '&page=ReassignTablet' + '&tablet=all' + '&wait=0');

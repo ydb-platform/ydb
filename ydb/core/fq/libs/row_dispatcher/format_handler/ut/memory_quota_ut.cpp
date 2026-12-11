@@ -53,8 +53,7 @@ Y_UNIT_TEST_SUITE(RowDispatcherMemoryQuota) {
         NYql::NPureCalc::TMemoryException error;
         UNIT_ASSERT_VALUES_EQUAL(GetMemoryLimitExceededMessage(error), "Row dispatcher memory limit exceeded");
         error << "Memory limit exceeded";
-        UNIT_ASSERT_VALUES_EQUAL(GetMemoryLimitExceededMessage(error),
-            "Row dispatcher memory limit exceeded: Memory limit exceeded");
+        UNIT_ASSERT_VALUES_EQUAL(GetMemoryLimitExceededMessage(error), "Row dispatcher memory limit exceeded: Memory limit exceeded");
         UNIT_ASSERT_VALUES_EQUAL(GetMemoryLimitExceededMessage(error, "while preparing a filter"),
             "Row dispatcher memory limit exceeded while preparing a filter: Memory limit exceeded");
         UNIT_ASSERT_VALUES_EQUAL(GetMemoryLimitExceededMessage(error, "while parsing or filtering messages"),

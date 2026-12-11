@@ -1,6 +1,5 @@
 #include "data_packer.h"
 #include "format_handler.h"
-#include <yql/essentials/public/purecalc/interface/exception.h>
 
 #include <ydb/core/fq/libs/row_dispatcher/format_handler/filters/consumer.h>
 #include <ydb/core/fq/libs/row_dispatcher/format_handler/filters/purecalc_filter.h>
@@ -11,6 +10,7 @@
 #include <ydb/library/yql/dq/common/rope_over_buffer.h>
 
 #include <util/generic/queue.h>
+#include <yql/essentials/public/purecalc/interface/exception.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT ::NKikimrServices::FQ_ROW_DISPATCHER
 

@@ -334,14 +334,15 @@ Y_UNIT_TEST_SUITE(TestPurecalcFilter) {
         auto program = CreateProgramHolder(consumer, manager);
         CheckSuccess(MakeProgram(consumer, program));
         UNIT_ASSERT_GT(manager->GetCurrentQuota(), 0);
-        UNIT_ASSERT_EXCEPTION_SATISFIES(Push({ MakeStringVector({ TString(8_MB, 'a') }) }), NYql::NPureCalc::TMemoryException, [](const auto& error) {
-            const TStringBuf message(error.what());
-            UNIT_ASSERT_STRING_CONTAINS(message, "failed to reserve ");
-            UNIT_ASSERT_STRING_CONTAINS(message, " bytes for FilterAlloc");
-            UNIT_ASSERT_STRING_CONTAINS(message, "already reserved: ");
-            UNIT_ASSERT_STRING_CONTAINS(message, "actually used bytes ");
-            return true;
-        });
+        UNIT_ASSERT_EXCEPTION_SATISFIES(
+            Push({ MakeStringVector({ TString(8_MB, 'a') }) }), NYql::NPureCalc::TMemoryException, [](const auto& error) {
+                const TStringBuf message(error.what());
+                UNIT_ASSERT_STRING_CONTAINS(message, "failed to reserve ");
+                UNIT_ASSERT_STRING_CONTAINS(message, " bytes for FilterAlloc");
+                UNIT_ASSERT_STRING_CONTAINS(message, "already reserved: ");
+                UNIT_ASSERT_STRING_CONTAINS(message, "actually used bytes ");
+                return true;
+            });
         RemoveProgram();
         program.Reset();
         UNIT_ASSERT_VALUES_EQUAL(manager->GetCurrentQuota(), 0);

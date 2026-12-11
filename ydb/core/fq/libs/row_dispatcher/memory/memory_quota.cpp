@@ -94,7 +94,7 @@ TString GetMemoryLimitExceededMessage(const NYql::NPureCalc::TMemoryException& e
 
 NYql::NPureCalc::NAbi::TExceptionClassifierV1 GetMemoryExceptionRefiner() {
     namespace NAbi = NYql::NPureCalc::NAbi;
-    return {.Classify = [](const void*, NAbi::TExceptionDetailsV1* details, NAbi::TExceptionMessageConsumerV1 consume) noexcept {
+    return { .Classify = [](const void*, NAbi::TExceptionDetailsV1* details, NAbi::TExceptionMessageConsumerV1 consume) noexcept {
         *details = {};
         try {
             throw;
@@ -104,7 +104,7 @@ NYql::NPureCalc::NAbi::TExceptionClassifierV1 GetMemoryExceptionRefiner() {
         } catch (...) {
             return NAbi::EExceptionKindV1::Generic;
         }
-    }};
+    } };
 }
 
 void LimitAllocator(NKikimr::NMiniKQL::TScopedAlloc& alloc, const NYql::NDq::IMemoryQuotaManager::TPtr& manager, TString memoryName,

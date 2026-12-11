@@ -1,5 +1,4 @@
 #include "topic_session.h"
-#include <yql/essentials/public/purecalc/interface/exception.h>
 
 #include <ydb/core/base/appdata_fwd.h>
 #include <ydb/core/base/feature_flags.h>
@@ -16,6 +15,7 @@
 #include <ydb/library/yql/providers/pq/gateway/clients/message_stream/yql_pq_message_stream_client.h>
 
 #include <util/generic/queue.h>
+#include <yql/essentials/public/purecalc/interface/exception.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT ::NKikimrServices::FQ_ROW_DISPATCHER
 

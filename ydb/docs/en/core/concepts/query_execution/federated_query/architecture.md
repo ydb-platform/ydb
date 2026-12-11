@@ -21,7 +21,7 @@ The functions of connectors include:
 * Establishing network connections to data sources.
 * Conversion of data extracted from external sources into a columnar representation in the [Arrow IPC Stream](https://arrow.apache.org/docs/format/Columnar.html#serialization-and-interprocess-communication-ipc) format supported by {{ ydb-short-name }}.
 
-![YDB Federated Query architecture](_assets/architecture.png "YDB Federated Query architecture" =640x)
+![YDB Federated Query architecture](_assets/architecture.png "YDB Federated Query architecture"){width=640}
 
 Thus, connectors form an abstraction layer that hides the specifics of external data sources from {{ ydb-short-name }}. The conciseness of the connector interface makes it easy to expand the list of supported sources with minimal changes to the {{ ydb-short-name }} code.
 

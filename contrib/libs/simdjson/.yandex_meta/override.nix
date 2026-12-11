@@ -1,11 +1,11 @@
 pkgs: attrs: with pkgs; rec {
-  version = "4.6.11";
+  version = "5.4.1";
 
   src = fetchFromGitHub {
     owner = "simdjson";
     repo = "simdjson";
     rev = "v${version}";
-    hash = "sha256-JjcvJldWQTTFq9PU1F0IafL7GVoMfVUDz6hVb5Po/A4=";
+    hash = "sha256-Z147rvuVhUnmnSUegib+3bVK4ph+JN4R5dv69MU1hlo=";
   };
 
   cmakeFlags = [

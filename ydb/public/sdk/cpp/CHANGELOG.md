@@ -1,3 +1,9 @@
+* Added draft `TBridgeClient::SetBackupCredentials()` to install or rotate the S3 keys for a backup pile.
+
+## v3.30.0
+
+* Added Topic reader counters `ydb.topic.reader.received.bytes` and `ydb.topic.reader.session.errors` for named readers, and `NMetrics::IDeltaCounter`, an `ICounter` whose `Add(delta)` is one operation for any delta. `received.bytes` is published only when the registry's counters implement `IDeltaCounter` (the OpenTelemetry plugin's do); with other registries the SDK requests that counter once and never increments it. `ICounter` is unchanged.
+
 * Added `TReadSessionEvent::TDataReceivedEvent::GetLogicalMessagesCount()`: the number of logical messages in a data event. It equals `GetMessagesCount()` for decompressed messages and is the sum of the batch sizes when reading with `Decompress(false)`.
 
 * Added Topic reader metrics `ydb.topic.reader.received.messages`, `ydb.topic.reader.delivered.messages`, `ydb.topic.reader.commit.queued` and `ydb.topic.reader.commit.acknowledged`, published when `TReadSessionSettings::ReaderName` is set and the driver has a metric registry. Non-empty reader names must be unique per metric registry until the owning read session is destroyed; a duplicate closes the new session with `BAD_REQUEST`.

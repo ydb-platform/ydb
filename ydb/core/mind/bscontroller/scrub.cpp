@@ -753,7 +753,7 @@ public:
                 working += {&*group->Topology, slot->GetShortVDiskId()};
             }
         }
-        return group->Topology->QuorumChecker->OneStepFromDegradedOrWorse(~working);
+        return TBlobStorageGroupInfo::OneStepFromDegradedOrWorse(~working);
     }
 
     void UpdateVDiskState(const TVSlotInfo *slot, TInstant now) {

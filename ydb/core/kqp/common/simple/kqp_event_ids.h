@@ -189,6 +189,7 @@ struct TKqpScriptExecutionEvents {
         EvGetScriptExecutionPhysicalGraph,
         EvDescribeResourceIdResponse,
         EvFetchScriptResultsRequest,
+        EvEnsureScriptExecutionTables,
     };
 };
 

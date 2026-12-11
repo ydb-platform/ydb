@@ -1,0 +1,1 @@
+SELECT a, b FROM `/Root/t1` WHERE a > 5 ORDER BY b DESC, a ASC LIMIT 5;

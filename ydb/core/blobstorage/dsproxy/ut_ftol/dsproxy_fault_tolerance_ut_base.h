@@ -46,7 +46,7 @@ public:
         const ui32 numDisks = Runtime.VDisks.size();
         for (ui64 mask = 0; mask < ((ui64)1 << numDisks); ++mask) {
             TBlobStorageGroupInfo::TGroupVDisks disks = TBlobStorageGroupInfo::TGroupVDisks::CreateFromMask(&Info->GetTopology(), mask);
-            bool fits = Info->GetQuorumChecker().CheckFailModelForGroup(disks);
+            bool fits = TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(disks);
             (fits ? FaultsFittingFailModel : FaultsExceedingFailModel).emplace(std::move(disks));
         }
     }

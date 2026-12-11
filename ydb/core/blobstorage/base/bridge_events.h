@@ -30,4 +30,12 @@ namespace NKikimr {
     struct TEvBlobStorage::TEvControllerQueryBridgeStorageResult: TEventPB<TEvControllerQueryBridgeStorageResult,
                                                                            NKikimrBridge::TStorageState, TEvBlobStorage::EvControllerQueryBridgeStorageResult> {};
 
+    struct TEvBlobStorage::TEvControllerSetBackupCredentials : TEventPB<TEvControllerSetBackupCredentials,
+            NKikimrBridge::TSetBackupCredentials, TEvBlobStorage::EvControllerSetBackupCredentials> {
+        TString ToString() const override { return ToStringHeader(); }
+    };
+
+    struct TEvBlobStorage::TEvControllerSetBackupCredentialsResult : TEventPB<TEvControllerSetBackupCredentialsResult,
+            NKikimrBridge::TSetBackupCredentialsResult, TEvBlobStorage::EvControllerSetBackupCredentialsResult> {};
+
 } // namespace NKikimr

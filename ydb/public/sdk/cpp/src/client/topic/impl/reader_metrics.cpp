@@ -5,6 +5,9 @@
 #undef INCLUDE_YDB_INTERNAL_H
 
 #include <ydb/public/sdk/cpp/src/client/impl/observability/constants.h>
+#include <ydb/public/sdk/cpp/src/client/impl/observability/error_category/error_category.h>
+
+#include <util/generic/serialized_enum.h>
 
 #include <algorithm>
 #include <limits>
@@ -115,6 +118,44 @@ std::shared_ptr<TReaderMetrics::TTopic> TReaderMetrics::GetTopic(const std::stri
     }
 }
 
+void TReaderMetrics::AddReceivedBytes(std::int64_t bytes) noexcept {
+    if (bytes > 0) {
+        ReceivedBytes.Bytes.Add(static_cast<std::uint64_t>(bytes));
+    }
+}
+
+void TReaderMetrics::MarkSessionErrorsTerminal() noexcept {
+    SessionErrorsTerminal.store(true);
+}
+
+void TReaderMetrics::RecordSessionError(ESessionErrorRetryDecision decision, EStatus status) noexcept {
+    if (status == EStatus::SUCCESS || SessionErrorsTerminal.load()) {
+        return;
+    }
+    try {
+        const auto& names = GetEnumNames<EStatus>();
+        if (names.find(status) == names.end()) {
+            status = EStatus::STATUS_UNDEFINED;
+        }
+        TSessionError* error = nullptr;
+        {
+            std::lock_guard guard(SessionErrorsLock);
+            if (decision == ESessionErrorRetryDecision::Stop
+                    ? SessionErrorsTerminal.exchange(true) : SessionErrorsTerminal.load()) {
+                return;
+            }
+            auto& slot = SessionErrors[{decision, status}];
+            if (!slot) {
+                slot.reset(new TSessionError(*this, decision, status));
+            }
+            error = slot.get();
+        }
+        error->Errors.Add(1); // after the lock: marking may take the exporter mutex
+    } catch (...) {
+        // Out of memory: this error is not counted; the stream's recovery decision is unchanged.
+    }
+}
+
 void TReaderMetrics::AddNode(TNode& node) noexcept {
     node.NextNode = Nodes.load();
     while (!Nodes.compare_exchange_weak(node.NextNode, &node)) {
@@ -198,8 +239,41 @@ void TReaderMetrics::TTopic::Release() noexcept {
     }
 }
 
+bool TReaderMetrics::TReceivedBytes::Export(size_t& budget, bool final) {
+    return ExportCounter(Bytes, Owner.Labels, NObs::MetricName::kTopicReaderReceivedBytes,
+        NObs::MetricDescription::kTopicReaderReceivedBytes, NObs::MetricUnit::kBytes, budget, final,
+        /* deltaOnly */ true);
+}
+
+void TReaderMetrics::TReceivedBytes::Release() noexcept {
+    ReleaseCounter(Bytes);
+}
+
+bool TReaderMetrics::TSessionError::Export(size_t& budget, bool final) {
+    if (Labels.empty()) {
+        Labels = Owner.SessionErrorLabels(Decision, Status);
+    }
+    return ExportCounter(Errors, Labels, NObs::MetricName::kTopicReaderSessionErrors,
+        NObs::MetricDescription::kTopicReaderSessionErrors, NObs::MetricUnit::kError, budget, final);
+}
+
+void TReaderMetrics::TSessionError::Release() noexcept {
+    ReleaseCounter(Errors);
+}
+
+NMetrics::TLabels TReaderMetrics::SessionErrorLabels(ESessionErrorRetryDecision decision, EStatus status) const {
+    auto labels = Labels;
+    labels.emplace(std::string(NObs::MetricLabel::kRetryDecision),
+        decision == ESessionErrorRetryDecision::Retry ? "retry" : "stop");
+    labels.emplace(std::string(NObs::MetricLabel::kStatusCode),
+        status == EStatus::STATUS_UNDEFINED ? "unknown" : std::string(GetEnumNames<EStatus>().at(status)));
+    labels.emplace(std::string(NObs::SpanAttr::kErrorType), NObs::CategorizeErrorType(status));
+    return labels;
+}
+
 bool TReaderMetrics::TNode::ExportCounter(TCounter& counter, const NMetrics::TLabels& labels,
-    std::string_view name, std::string_view description, std::string_view unit, size_t& budget, bool final)
+    std::string_view name, std::string_view description, std::string_view unit, size_t& budget, bool final,
+    bool deltaOnly)
 {
     const auto pending = counter.Pending.load();
     if (!pending) {
@@ -213,6 +287,10 @@ bool TReaderMetrics::TNode::ExportCounter(TCounter& counter, const NMetrics::TLa
         try {
             counter.Instrument = Owner.Registry->Counter(
                 std::string(name), labels, std::string(description), std::string(unit));
+            counter.Delta = dynamic_cast<NMetrics::IDeltaCounter*>(counter.Instrument.get()) != nullptr;
+            if (deltaOnly && !counter.Delta) {
+                counter.Instrument.reset(); // its Add() may be one Inc() per unit
+            }
             counter.Refused = !counter.Instrument; // null: the registry does not provide this counter
         } catch (...) {
             if (final) {
@@ -230,11 +308,11 @@ bool TReaderMetrics::TNode::ExportCounter(TCounter& counter, const NMetrics::TLa
     if (!budget) {
         return false;
     }
-    // One unit per item for every counter: an O(1) Add cannot be told from ICounter's default Add, which calls Inc()
-    // for each, so all counters get this conservative bound. The rest waits for the next turn.
-    const auto delta = std::min<std::uint64_t>(pending, budget);
+    // An IDeltaCounter takes the whole delta for one unit. Any other counter takes one unit per item, because
+    // ICounter's default Add() may call Inc() for each; the rest waits for the next turn.
+    const auto delta = counter.Delta ? pending : std::min<std::uint64_t>(pending, budget);
     counter.Pending.fetch_sub(delta); // hooks only add, so Pending still holds at least `pending`
-    budget -= delta;
+    budget -= counter.Delta ? 1u : delta;
     try {
         counter.Instrument->Add(delta);
     } catch (...) {

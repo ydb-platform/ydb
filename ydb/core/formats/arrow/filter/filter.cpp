@@ -219,7 +219,9 @@ void VerifyFilterSize(const TColumnFilter& filter, const ui32 recordsCount, cons
                 {"filterSize", filter.GetRecordsCountVerified()},
                 {"start", context.GetStartPos()},
                 {"count", context.GetCount()});
-            AFL_VERIFY(*context.GetCount() == (size_t)recordsCount)("count", context.GetCount())("batch_size", recordsCount);
+            YDB_LOG_VERIFY(*context.GetCount() == (size_t)recordsCount,
+                {"count", context.GetCount()},
+                {"batchSize", recordsCount});
         } else {
             YDB_LOG_VERIFY(filter.GetRecordsCountVerified() == (size_t)recordsCount,
                 {"filterSize", filter.GetRecordsCountVerified()},

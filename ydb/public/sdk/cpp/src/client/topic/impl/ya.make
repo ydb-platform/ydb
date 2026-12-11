@@ -32,6 +32,7 @@ SRCS(
 )
 
 PEERDIR(
+    ydb/public/sdk/cpp/src/client/impl/observability/error_category
     ydb/public/sdk/cpp/src/library/kafka
     ydb/public/sdk/cpp/src/library/grpc/client
     library/cpp/monlib/dynamic_counters

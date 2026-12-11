@@ -24,6 +24,7 @@ class NodeInfo:
     rack: str | None
     datacenter: str | None
     bridge_pile_id: int | None = None
+    viewer_url: str | None = None
 
 
 @dataclass(frozen=True)
@@ -43,6 +44,7 @@ class ClusterInventory:
         topology: ClusterTopologyModel,
         *,
         agent_hosts: Iterable[str] | None = None,
+        resources: Iterable[NodeInfo | SlotInfo] | None = None,
     ) -> None:
         self._topology = topology
         self._agent_hosts = [h for h in (agent_hosts or []) if h]
@@ -52,7 +54,20 @@ class ClusterInventory:
         self.slots: dict[int, SlotInfo] = {}
         # Set when nodes had to be synthesized: ids and ports are guesses, and there are no slots.
         self.degraded_reason: str | None = None
-        self._load_from_harness()
+        if resources is None:
+            self._load_from_harness()
+        else:
+            for resource in resources:
+                if isinstance(resource, NodeInfo):
+                    self.nodes[resource.node_id] = resource
+                else:
+                    self.slots[resource.slot_idx] = resource
+
+    def replace(self, snapshot):
+        self._topology = snapshot._topology
+        self._agent_hosts = list(snapshot._agent_hosts)
+        self.nodes, self.slots = dict(snapshot.nodes), dict(snapshot.slots)
+        self.degraded_reason = snapshot.degraded_reason
 
     # -- loading ------------------------------------------------------------
 
@@ -76,7 +91,8 @@ class ClusterInventory:
                     ic_port=int(node.ic_port) if getattr(node, "ic_port", None) else None,
                     rack=getattr(node, "rack", None) or self._topology.rack_of(host),
                     datacenter=getattr(node, "datacenter", None) or self._topology.dc_of(host),
-                    bridge_pile_id=getattr(node, "bridge_pile_id", None),
+                    bridge_pile_id=(getattr(node, "bridge_pile_id", None)
+                                    if getattr(node, "bridge_pile_id", None) is not None else self._topology.pile_of(host)),
                 )
             for slot_idx, slot in cluster.slots.items():
                 host = str(slot.host)
@@ -87,7 +103,8 @@ class ClusterInventory:
                     node_id=int(slot.node_id) if getattr(slot, "node_id", None) is not None else None,
                     rack=getattr(slot, "rack", None) or self._topology.rack_of(host),
                     datacenter=getattr(slot, "datacenter", None) or self._topology.dc_of(host),
-                    bridge_pile_id=getattr(slot, "bridge_pile_id", None),
+                    bridge_pile_id=(getattr(slot, "bridge_pile_id", None)
+                                    if getattr(slot, "bridge_pile_id", None) is not None else self._topology.pile_of(host)),
                 )
         except Exception as e:  # noqa: BLE001
             logger.warning("ClusterInventory: failed to read nodes/slots (%s); host-only", e)
@@ -118,6 +135,7 @@ class ClusterInventory:
                 ic_port=19001,
                 rack=self._topology.rack_of(host),
                 datacenter=self._topology.dc_of(host),
+                bridge_pile_id=self._topology.pile_of(host),
             )
 
     # -- lookups ------------------------------------------------------------
@@ -150,11 +168,11 @@ class ClusterInventory:
                 if s.host in self._agent_hosts or not self._agent_hosts
             ]
         if kind is TargetKind.DISK:
-            # Disk path chosen on agent; plan at node granularity.
             return [
-                ChaosTarget.for_disk(n.host, node_id=n.node_id, ic_port=n.ic_port)
+                ChaosTarget.for_disk(n.host, node_id=n.node_id, ic_port=n.ic_port, disk_path=path)
                 for n in self.nodes.values()
                 if n.host in self._agent_hosts or not self._agent_hosts
+                for path in (self._topology.drives_for(n) if self._topology.fail_domain_type == "disk" else (None,))
             ]
         if kind is TargetKind.TABLET:
             h = self.control_host()

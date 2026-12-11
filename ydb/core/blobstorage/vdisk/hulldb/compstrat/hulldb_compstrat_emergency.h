@@ -11,6 +11,8 @@ namespace NKikimr {
         // NHullComp::TStrategyEmergency
         // Pick a small SST set whose estimated output fits FreeChunksBudget and
         // is expected to free index chunks (or a chunk of huge-blob garbage).
+        // In emergency mode Level 0 is a source too: Balance, which otherwise
+        // drains it, is skipped there.
         ////////////////////////////////////////////////////////////////////////////
         template <class TKey, class TMemRec>
         class TStrategyEmergency {
@@ -23,6 +25,7 @@ namespace NKikimr {
             using TSortedLevel = typename TLevelSliceSnapshot::TSortedLevel;
             using TSegments = typename TLevelSliceSnapshot::TSegments;
             using TUtils = ::NKikimr::NHullComp::TUtils<TKey, TMemRec>;
+            using TSstLiveData = typename TUtils::TSstLiveData;
 
             TStrategyEmergency(
                     TIntrusivePtr<THullCtx> hullCtx,
@@ -84,6 +87,7 @@ namespace NKikimr {
                     Pack,
                     Squeeze,
                     CrossLevel,
+                    Level0,
                 };
 
                 EKind Kind = EKind::None;
@@ -121,6 +125,7 @@ namespace NKikimr {
                         case EKind::Pack: str << "Pack"; break;
                         case EKind::Squeeze: str << "Squeeze"; break;
                         case EKind::CrossLevel: str << "CrossLevel"; break;
+                        case EKind::Level0: str << "Level0"; break;
                     }
                     str << " SrcLevel# " << SrcLevel
                         << " TargetLevel# " << TargetLevel
@@ -141,6 +146,8 @@ namespace NKikimr {
             TCompactionYield* const Yield;
             const ui32 MaxSsts;
             const ui32 ChunkSize;
+            // Level 0 SSTs of the snapshot in write order; Level0 candidates point into it.
+            TSegments Level0Ssts;
             TCandidate Best;
 
             bool FitsBudget(ui32 outputChunks) const {
@@ -163,22 +170,60 @@ namespace NKikimr {
                 }
             }
 
-            void AddRangeMetrics(
-                    typename TSegments::const_iterator first,
-                    typename TSegments::const_iterator last,
-                    ui32 &inputChunks,
-                    ui32 &stripeBlocks,
-                    ui64 &keepBytes,
-                    ui64 &hugeGarbage) const
-            {
-                for (auto it = first; it != last; ++it) {
-                    CheckCompactionYield(Yield);
-                    inputChunks += TUtils::SstInputChunks(**it);
-                    stripeBlocks += TUtils::SstReleasedStripeBlocks(**it, Params.AppendBlockSize);
-                    keepBytes += TUtils::SstKeepBytes(**it);
-                    hugeGarbage += TUtils::SstHugeGarbageBytes(**it);
+            // Live huge payload a merge of the input SSTs writes inline (see TSstLiveData): a blob with inline
+            // parts in one of them and huge parts in another one. Only SSTs with overlapping key ranges can share a
+            // blob. Of two bounds the lesser one counts:
+            // - the live huge payload of each SST that overlaps another one with live inline data;
+            // - the storage ratio's count for each SST that overlaps another one, which goes by keys, or, for an
+            //   SST not counted yet, its share of the first bound plus, if it has live inline data, the live huge
+            //   payload of the SSTs it overlaps.
+            // Of two SSTs with a blob in common, the one counted later was counted with the other one in the index,
+            // so the second bound takes the blob into account even if the earlier count does not.
+            class TInlinedHuge {
+                struct TInput {
+                    TKey FirstKey;
+                    TKey LastKey;
+                    TSstLiveData Live;
+                    bool Overlaps = false; // with another input
+                    bool MeetsInplaced = false; // overlaps another input with live inline data
+                    ui64 OverlappedHugeBytes = 0; // live huge payload of the inputs it overlaps
+                };
+
+                std::vector<TInput> Inputs;
+
+            public:
+                void Add(const TLevelSegment &sst) {
+                    TInput x{sst.FirstKey(), sst.LastKey(), TUtils::SstLiveData(sst)};
+                    for (TInput &y : Inputs) {
+                        if (x.LastKey < y.FirstKey || y.LastKey < x.FirstKey) {
+                            continue;
+                        }
+                        x.Overlaps = y.Overlaps = true;
+                        x.MeetsInplaced |= y.Live.Inplaced;
+                        y.MeetsInplaced |= x.Live.Inplaced;
+                        x.OverlappedHugeBytes += y.Live.HugeBytes;
+                        y.OverlappedHugeBytes += x.Live.HugeBytes;
+                    }
+                    Inputs.push_back(std::move(x));
                 }
-            }
+
+                ui64 Bytes() const {
+                    ui64 byRanges = 0;
+                    ui64 byKeys = 0;
+                    for (const TInput &x : Inputs) {
+                        const ui64 meetingInplaced = x.MeetsInplaced ? x.Live.HugeBytes : 0;
+                        byRanges += meetingInplaced;
+                        if (!x.Overlaps) {
+                            continue;
+                        } else if (x.Live.InlinableHugeBytes) {
+                            byKeys += *x.Live.InlinableHugeBytes;
+                        } else {
+                            byKeys += meetingInplaced + (x.Live.Inplaced ? x.OverlappedHugeBytes : 0);
+                        }
+                    }
+                    return Min(byRanges, byKeys);
+                }
+            };
 
             void SetOutput(TCandidate &c, ui64 keepBytes) const {
                 c.OutputChunks = TUtils::EstimateJobOutputChunks(keepBytes, ChunkSize,
@@ -190,17 +235,17 @@ namespace NKikimr {
             void ScanSameLevel(ui32 levelIdx) {
                 const TLevelSliceSnapshot &slice = LevelSnap.SliceSnap;
                 const TSortedLevel &sorted = slice.GetLevelXRef(levelIdx);
-                const TSegments &segs = sorted.Segs->Segments;
-                if (segs.size() < 1) {
-                    return;
-                }
+                ScanRuns(sorted.Segs->Segments, levelIdx + 1, levelIdx + 1);
+            }
 
-                const ui32 level = levelIdx + 1;
+            // Every contiguous run of up to MaxSsts SSTs of segs, rewritten into targetLevel.
+            void ScanRuns(const TSegments &segs, ui32 srcLevel, ui32 targetLevel) {
                 const ui32 n = segs.size();
                 for (ui32 i = 0; i < n; ++i) {
                     ui32 inputChunks = 0;
                     ui32 stripeBlocks = 0;
                     ui64 keepBytes = 0;
+                    TInlinedHuge inlinedHuge;
                     ui64 hugeGarbage = 0;
                     const ui32 maxW = Min(MaxSsts, n - i);
                     for (ui32 w = 1; w <= maxW; ++w) {
@@ -209,21 +254,48 @@ namespace NKikimr {
                         inputChunks += TUtils::SstInputChunks(*sst);
                         stripeBlocks += TUtils::SstReleasedStripeBlocks(*sst, Params.AppendBlockSize);
                         keepBytes += TUtils::SstKeepBytes(*sst);
+                        if (srcLevel == 0) {
+                            // Level 0 SSTs may overlap; the SSTs of a sorted level do not, so no blob of
+                            // theirs meets parts of itself in another one
+                            inlinedHuge.Add(*sst);
+                        }
                         hugeGarbage += TUtils::SstHugeGarbageBytes(*sst);
 
                         TCandidate c;
-                        c.SrcLevel = level;
-                        c.TargetLevel = level;
+                        c.SrcLevel = srcLevel;
+                        c.TargetLevel = targetLevel;
                         c.SrcFirst = segs.begin() + i;
                         c.SrcLast = segs.begin() + i + w;
                         c.InputChunks = inputChunks;
                         c.StripeBlocksReleased = stripeBlocks;
-                        SetOutput(c, keepBytes);
+                        SetOutput(c, keepBytes + inlinedHuge.Bytes());
                         c.HugeGarbage = hugeGarbage;
-                        c.Kind = (w == 1) ? TCandidate::EKind::Squeeze : TCandidate::EKind::Pack;
+                        if (srcLevel == 0) {
+                            c.Kind = TCandidate::EKind::Level0;
+                        } else {
+                            c.Kind = (w == 1) ? TCandidate::EKind::Squeeze : TCandidate::EKind::Pack;
+                        }
                         Consider(std::move(c));
                     }
                 }
+            }
+
+            // A Level 0 SST may hold live records together with references to huge blobs that
+            // barriers have already collected. Only a rewrite releases those, and with writes
+            // stopped by the lack of space Level 0 does not grow to the rank Balance needs.
+            // A run of Level 0 SSTs goes, as in TBalanceLevel0, into an empty partially sorted
+            // level. Balance, which drains those levels, is skipped in emergency mode too, so
+            // with none of them empty the run goes back to Level 0, as an explicit compaction
+            // of Level 0 does. The run need not start at the oldest SST: as for an explicit
+            // Level 0 compaction, huge-blob parts are checked against the rest of the index by LSN.
+            void ScanLevel0() {
+                const ui32 targetLevel = FindEmptyPartiallySortedLevel(LevelSnap.SliceSnap, *Params.Boundaries);
+                auto it = LevelSnap.SliceSnap.GetLevel0SstIterator();
+                for (it.SeekToFirst(); it.Valid(); it.Next()) {
+                    CheckCompactionYield(Yield);
+                    Level0Ssts.push_back(it.Get());
+                }
+                ScanRuns(Level0Ssts, 0, targetLevel);
             }
 
             std::pair<typename TSegments::const_iterator, typename TSegments::const_iterator>
@@ -275,9 +347,20 @@ namespace NKikimr {
                     c.NextFirst = nextFirst;
                     c.NextLast = nextLast;
                     ui64 keepBytes = 0;
-                    AddRangeMetrics(c.SrcFirst, c.SrcLast, c.InputChunks, c.StripeBlocksReleased, keepBytes, c.HugeGarbage);
-                    AddRangeMetrics(c.NextFirst, c.NextLast, c.InputChunks, c.StripeBlocksReleased, keepBytes, c.HugeGarbage);
-                    SetOutput(c, keepBytes);
+                    TInlinedHuge inlinedHuge;
+                    auto addInput = [&](const TLevelSegment &sst) {
+                        CheckCompactionYield(Yield);
+                        c.InputChunks += TUtils::SstInputChunks(sst);
+                        c.StripeBlocksReleased += TUtils::SstReleasedStripeBlocks(sst, Params.AppendBlockSize);
+                        keepBytes += TUtils::SstKeepBytes(sst);
+                        c.HugeGarbage += TUtils::SstHugeGarbageBytes(sst);
+                        inlinedHuge.Add(sst);
+                    };
+                    addInput(**srcIt);
+                    for (auto it = nextFirst; it != nextLast; ++it) {
+                        addInput(**it);
+                    }
+                    SetOutput(c, keepBytes + inlinedHuge.Bytes());
                     Consider(std::move(c));
                 }
             }
@@ -289,6 +372,13 @@ namespace NKikimr {
                     compactSsts.PushSstFromLevelX(Best.SrcLevel, Best.SrcFirst, Best.SrcLast, Yield);
                     compactSsts.LastCompactedKey = (*Best.SrcFirst)->LastKey();
                     compactSsts.PushSstFromLevelX(Best.SrcLevel + 1, Best.NextFirst, Best.NextLast, Yield);
+                } else if (Best.Kind == TCandidate::EKind::Level0) {
+                    // Level 0 SSTs overlap, so each one is a chain of its own, as in TBalanceLevel0.
+                    compactSsts.TargetLevel = Best.TargetLevel;
+                    for (auto it = Best.SrcFirst; it != Best.SrcLast; ++it) {
+                        CheckCompactionYield(Yield);
+                        compactSsts.PushOneSst(0, *it);
+                    }
                 } else {
                     TUtils::CompactContiguousSsts(
                         LevelSnap.SliceSnap,
@@ -302,9 +392,6 @@ namespace NKikimr {
             EAction Choose() {
                 const TLevelSliceSnapshot &slice = LevelSnap.SliceSnap;
                 const ui32 nLevels = slice.GetLevelXNumber();
-                if (nLevels == 0) {
-                    return ActNothing;
-                }
 
                 // Prefer last populated level first (typical "all data on 17/18" case).
                 for (i32 i = static_cast<i32>(nLevels) - 1; i >= 0; --i) {
@@ -312,6 +399,10 @@ namespace NKikimr {
                 }
                 for (i32 i = static_cast<i32>(nLevels) - 2; i >= 0; --i) {
                     ScanCrossLevel(static_cast<ui32>(i));
+                }
+                // Outside emergency mode Balance owns Level 0 and batches it by its rank.
+                if (Params.EmergencyMode) {
+                    ScanLevel0();
                 }
 
                 if (Best.Kind == TCandidate::EKind::None) {

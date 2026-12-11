@@ -24,9 +24,10 @@ namespace {
 
     public:
 
-        static THugeBlobTest CreateHugeBlobTest() {
+        static THugeBlobTest CreateHugeBlobTest(bool plannedCompaction = true) {
             TFeatureFlags ff;
             ff.SetForceDistconfDisable(true);
+            ff.SetEnableVDiskPlannedCompaction(plannedCompaction);
             return THugeBlobTest(std::move(ff));
         }
 
@@ -61,10 +62,14 @@ namespace {
         }
 
         void Put(ui8 subgroupNodeId, ui8 partIdx) {
-            Cerr << "writing partIdx# " << (int)partIdx << " to " << (int)subgroupNodeId << Endl;
+            Put(subgroupNodeId, BlobId, partIdx);
+        }
+
+        void Put(ui8 subgroupNodeId, const TLogoBlobID& blobId, ui8 partIdx) {
+            Cerr << "writing " << blobId << " partIdx# " << (int)partIdx << " to " << (int)subgroupNodeId << Endl;
             const TActorId queueActorId = PutQueueIds[subgroupNodeId];
             auto edge = Runtime.AllocateEdgeActor(queueActorId.NodeId(), __FILE__, __LINE__);
-            const TLogoBlobID putId(BlobId, partIdx + 1);
+            const TLogoBlobID putId(blobId, partIdx + 1);
             Runtime.Send(new IEventHandle(queueActorId, edge, new TEvBlobStorage::TEvVPut(putId, Parts[partIdx],
                 VDiskIds[subgroupNodeId], false, nullptr, TInstant::Max(),
                 NKikimrBlobStorage::EPutHandleClass::TabletLog, false)), queueActorId.NodeId());
@@ -193,10 +198,11 @@ namespace {
             }
         }
 
-        void CheckPartsInPlace(ui32 mask, ui32 numDistinctSST) {
+        void CheckPartsInPlace(ui32 mask, ui32 numDistinctSST, std::optional<ui32> numLevel0Ssts = std::nullopt) {
             Cerr << "checking parts in place mask# " << mask << Endl;
 
             std::set<ui64> sstIds;
+            std::set<ui64> level0SstIds;
             const TActorId serviceId = ServiceIds[TestSubgroupNodeId];
             auto captureRes = Env.SyncQuery<TEvBlobStorage::TEvCaptureVDiskLayoutResult,
                 TEvBlobStorage::TEvCaptureVDiskLayout>(serviceId);
@@ -206,10 +212,16 @@ namespace {
                     Cerr << item.ToString() << Endl;
                     if (item.RecordType == T::ERecordType::IndexRecord && item.SstId) {
                         sstIds.insert(item.SstId);
+                        if (item.Level == 0) {
+                            level0SstIds.insert(item.SstId);
+                        }
                     }
                 }
             }
             UNIT_ASSERT_VALUES_EQUAL(sstIds.size(), numDistinctSST);
+            if (numLevel0Ssts) {
+                UNIT_ASSERT_VALUES_EQUAL(level0SstIds.size(), *numLevel0Ssts);
+            }
 
             auto getQuery = TEvBlobStorage::TEvVGet::CreateExtremeDataQuery(VDiskIds[TestSubgroupNodeId],
                 TInstant::Max(), NKikimrBlobStorage::EGetHandleClass::FastRead, {}, {}, {{BlobId}});
@@ -283,6 +295,93 @@ namespace {
             }
         }
 
+        // A part of the blob the test VDisk may keep: its own one when it is a main replica, any when a handoff.
+        ui8 PartForTestVDisk(const TLogoBlobID& blobId) const {
+            const ui32 idx = Info->GetIdxInSubgroup(VDiskIds[TestSubgroupNodeId], blobId.Hash());
+            return idx < GType.TotalPartCount() ? idx : 0;
+        }
+
+        void CollectHard(ui64 tabletId, ui32 collectStep) {
+            Cerr << "hard barrier for tablet " << tabletId << Endl;
+            const TActorId queueActorId = PutQueueIds[TestSubgroupNodeId];
+            auto edge = Runtime.AllocateEdgeActor(queueActorId.NodeId(), __FILE__, __LINE__);
+            Runtime.Send(new IEventHandle(queueActorId, edge, new TEvBlobStorage::TEvVCollectGarbage(tabletId, 1, 1, 0,
+                true, 1, collectStep, true, nullptr, nullptr, VDiskIds[TestSubgroupNodeId], TInstant::Max())),
+                queueActorId.NodeId());
+            auto res = Env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVCollectGarbageResult>(edge);
+            UNIT_ASSERT_VALUES_EQUAL(res->Get()->Record.GetStatus(), NKikimrProto::OK);
+        }
+
+        ui32 CountLevel0Ssts() {
+            std::set<ui64> sstIds;
+            auto captureRes = Env.SyncQuery<TEvBlobStorage::TEvCaptureVDiskLayoutResult,
+                TEvBlobStorage::TEvCaptureVDiskLayout>(ServiceIds[TestSubgroupNodeId]);
+            for (const auto& item : captureRes->Layout) {
+                using T = TEvBlobStorage::TEvCaptureVDiskLayoutResult;
+                if (item.Database == T::EDatabase::LogoBlobs && item.RecordType == T::ERecordType::IndexRecord &&
+                        item.SstId && item.Level == 0) {
+                    sstIds.insert(item.SstId);
+                }
+            }
+            return sstIds.size();
+        }
+
+        // huge slots the test VDisk has allocated: {total, ones no index record refers to}
+        std::pair<ui64, ui64> GetHugeSlots() {
+            const TActorId serviceId = ServiceIds[TestSubgroupNodeId];
+            const TActorId edge = Runtime.AllocateEdgeActor(serviceId.NodeId(), __FILE__, __LINE__);
+            auto request = std::make_unique<TEvGetVDiskSpaceReportRequest>();
+            request->Record.SetForceRecalculation(true);
+            Runtime.Send(new IEventHandle(serviceId, edge, request.release()), serviceId.NodeId());
+            const auto res = Env.WaitForEdgeActorEvent<TEvGetVDiskSpaceReportResponse>(edge);
+            const auto& record = res->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrProto::EReplyStatus_Name(NKikimrProto::OK));
+            ui64 total = 0;
+            ui64 unreferenced = 0;
+            for (const auto& sizeClass : record.GetReport().GetHuge().GetSizeClasses()) {
+                total += sizeClass.GetLiveSlotCount() + sizeClass.GetGcDeadSlotCount()
+                    + sizeClass.GetMergeRedundantSlotCount() + sizeClass.GetUnclassifiedSlotCount();
+                unreferenced += sizeClass.GetUnclassifiedSlotCount();
+            }
+            Cerr << "huge slots total# " << total << " unreferenced# " << unreferenced << Endl;
+            return {total, unreferenced};
+        }
+
+        // A table was dropped while its VDisk was short of space: blob G of the dropped tablet is collected, but its
+        // huge slot is referenced from a Level 0 SST that also holds live data. The live blob is split between two
+        // Level 0 SSTs: parts 0 and 2 inline in the older one, as they were written before the huge blob size went
+        // down, and parts 0 and 1 in huge slots in the newer one. Under space pressure the two are compacted together.
+        // The job takes no new huge slot, which part 2 would need, so the blob is written inline and all three huge
+        // slots go.
+        void RunEmergencyLevel0Test() {
+            SwitchHugeBlobSize(false);
+            Put(TestSubgroupNodeId, 0);
+            Put(TestSubgroupNodeId, 2);
+            CompactFresh();
+
+            SwitchHugeBlobSize(true);
+            Put(TestSubgroupNodeId, 0);
+            Put(TestSubgroupNodeId, 1);
+            const TLogoBlobID droppedId(2000, 1, 1, 0, DataSize, 0);
+            Put(TestSubgroupNodeId, droppedId, PartForTestVDisk(droppedId));
+            CompactFresh();
+            CollectHard(droppedId.TabletID(), droppedId.Step());
+
+            CheckPartsInPlace(0b111, 2, 2);
+            UNIT_ASSERT_EQUAL(GetHugeSlots(), std::make_pair(ui64(3), ui64(0)));
+
+            for (const auto& [key, state] : Env.PDiskMockStates) {
+                state->SetStatusFlags(NKikimrBlobStorage::TPDiskSpaceColor::YELLOW);
+            }
+            for (TInstant deadline = Env.Now() + TDuration::Minutes(10); CountLevel0Ssts(); ) {
+                UNIT_ASSERT_C(Env.Now() < deadline, "Level 0 was not compacted");
+                Env.Sim(TDuration::Seconds(10));
+            }
+
+            CheckPartsInPlace(0b111, 1);
+            UNIT_ASSERT_EQUAL(GetHugeSlots(), std::make_pair(ui64(0), ui64(0)));
+        }
+
         static void CompactionTest(ui32 fresh1) {
             for (ui32 fresh2 = 0; fresh2 < 2; ++fresh2) {
             for (ui32 huge1 = 0; huge1 < 4; ++huge1) {
@@ -317,6 +416,18 @@ Y_UNIT_TEST_SUITE(HugeBlobOnlineSizeChange) {
     Y_UNIT_TEST(Compaction5) { THugeBlobTest::CompactionTest(5); }
     Y_UNIT_TEST(Compaction6) { THugeBlobTest::CompactionTest(6); }
     Y_UNIT_TEST(Compaction7) { THugeBlobTest::CompactionTest(7); }
+
+    Y_UNIT_TEST(EmergencyLevel0RunPlanned) {
+        THugeBlobTest test = THugeBlobTest::CreateHugeBlobTest(true);
+        test.RunEmergencyLevel0Test();
+    }
+
+    // An unplanned job (planned compaction off, or no pressure from the PDisk yet) takes no new huge slot either,
+    // though an ordinary compaction moves part 2 into one at this huge blob size.
+    Y_UNIT_TEST(EmergencyLevel0RunUnplanned) {
+        THugeBlobTest test = THugeBlobTest::CreateHugeBlobTest(false);
+        test.RunEmergencyLevel0Test();
+    }
 
     Y_UNIT_TEST(SendHugeViaDSProxy) {
         // https://github.com/ydb-platform/ydb/issues/30753

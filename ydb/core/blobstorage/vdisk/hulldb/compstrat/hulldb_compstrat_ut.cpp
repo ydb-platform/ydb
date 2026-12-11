@@ -9,6 +9,8 @@
 #include <ydb/core/blobstorage/vdisk/hulldb/test/testhull_index.h>
 #include <ydb/core/blobstorage/vdisk/hulldb/base/hullds_ut.h>
 #include <ydb/core/blobstorage/vdisk/hulldb/base/hullds_arena.h>
+#include <ydb/core/blobstorage/vdisk/hulldb/base/blobstorage_blob.h>
+#include <ydb/core/blobstorage/vdisk/ingress/blobstorage_ingress.h>
 #include <ydb/core/blobstorage/vdisk/hulldb/generic/hullds_leveledssts.h>
 #include <library/cpp/testing/unittest/registar.h>
 #include <ydb/library/actors/testlib/test_runtime.h>
@@ -1065,6 +1067,497 @@ namespace NKikimr {
             UNIT_ASSERT_VALUES_EQUAL(task.Forecast.StripeBlocksReleased, 3u);
             UNIT_ASSERT_VALUES_EQUAL(task.Forecast.StripeBlocksAllocated, 0u);
             UNIT_ASSERT_VALUES_EQUAL(task.Forecast.NetChunks(), 1);
+        }
+
+        // SSTs made of real records: full blob ids, a local part each unless a test says otherwise, record sizes that
+        // match the blob ids. Each SST takes one chunk, as TWriter writes them (HullSstSizeInChunksFresh,
+        // HullSstSizeInChunksLevel). Blobs are two chunks long unless a test says otherwise, so a part takes a little
+        // over half a chunk, inline or in a huge slot, and an SST holds one inline part at most.
+        struct TLevel0Hull {
+            static constexpr ui32 Chunk = 8 << 20;
+
+            TSynthHull Hull{17, Chunk};
+            const TBlobStorageGroupType GType = Hull.Ctx.GetVCtx()->Top->GType;
+            const EBlobHeaderMode HeaderMode = Hull.Ctx.GetHullCtx()->VCfg->BlobHeaderMode;
+            const ui32 BlobSize;
+            ui64 Lsn = 0;
+
+            struct TRecord {
+                ui64 TabletId;
+                ui32 Step;
+                ui8 PartIdx;
+                bool Huge;
+                ui8 Parts = 1; // from PartIdx on; several huge ones are a record with an outbound array
+            };
+
+            explicit TLevel0Hull(ui32 blobSize = 2 * Chunk)
+                : BlobSize(blobSize)
+            {}
+
+            TLogoBlobID BlobId(ui64 tabletId, ui32 step) const {
+                return TLogoBlobID(tabletId, 1, step, 0, BlobSize, 0);
+            }
+
+            ui32 PartRecordSize() const {
+                return TDiskBlob::CalculateBlobSize(GType, BlobId(1, 1), NMatrix::TVectorType::MakeOneHot(0,
+                    GType.TotalPartCount()), HeaderMode);
+            }
+
+            // An SST in chunk `chunkIdx`, its huge parts in slots of their own. The records must fit the chunk, as
+            // TWriter writes them.
+            TLogoBlobsSstPtr MakeSst(std::vector<TRecord> records, ui32 chunkIdx) {
+                std::sort(records.begin(), records.end(), [&](const TRecord& x, const TRecord& y) {
+                    return BlobId(x.TabletId, x.Step) < BlobId(y.TabletId, y.Step);
+                });
+                auto sst = MakeIntrusive<TLogoBlobsSst>(Hull.Ctx.GetVCtx());
+                TTrackableVector<TLogoBlobsSst::TRec> index(TMemoryConsumer(Hull.Ctx.GetVCtx()->SstIndex));
+                ui32 inlineOffset = 0;
+                for (const TRecord& r : records) {
+                    const TLogoBlobID id = BlobId(r.TabletId, r.Step);
+                    NMatrix::TVectorType parts(0, GType.TotalPartCount());
+                    for (ui8 partIdx = r.PartIdx; partIdx < r.PartIdx + r.Parts; ++partIdx) {
+                        parts.Set(partIdx);
+                    }
+                    const ui32 size = TDiskBlob::CalculateBlobSize(GType, id, parts, HeaderMode);
+                    TMemRecLogoBlob memRec(TIngress().ReplaceLocal(GType, parts));
+                    if (r.Huge && r.Parts > 1) {
+                        ui32 hugeSize = 0;
+                        for (ui8 partIdx : parts) {
+                            const ui32 partSize = TDiskBlob::CalculateBlobSize(GType, id,
+                                NMatrix::TVectorType::MakeOneHot(partIdx, GType.TotalPartCount()), HeaderMode);
+                            sst->LoadedOutbound.emplace_back(HugeChunkIdx(r.TabletId, r.Step, partIdx), 0, partSize);
+                            hugeSize += partSize;
+                        }
+                        memRec.SetManyHugeBlobs(static_cast<ui32>(sst->LoadedOutbound.size() - r.Parts), r.Parts, hugeSize);
+                        sst->Info.HugeDataTotalSize += hugeSize + r.Parts * sizeof(TDiskPart);
+                        sst->Info.OutboundItems += r.Parts;
+                        ++sst->Info.ItemsWithHugeData;
+                    } else if (r.Huge) {
+                        memRec.SetHugeBlob(TDiskPart(HugeChunkIdx(r.TabletId, r.Step, r.PartIdx), 0, size));
+                        sst->Info.HugeDataTotalSize += size;
+                        ++sst->Info.ItemsWithHugeData;
+                    } else {
+                        memRec.SetDiskBlob(TDiskPart(chunkIdx, inlineOffset, size));
+                        inlineOffset += size;
+                        sst->Info.InplaceDataTotalSize += size;
+                        ++sst->Info.ItemsWithInplacedData;
+                    }
+                    index.emplace_back(TKeyLogoBlob(id), memRec);
+                }
+                // the inline data and the index share the chunk
+                UNIT_ASSERT(inlineOffset + records.size() * sizeof(TLogoBlobsSst::TRec) <= Chunk);
+                sst->LoadLinearIndex(index);
+                sst->AllChunks = {chunkIdx};
+                sst->Info.Chunks = 1;
+                sst->Info.Items = records.size();
+                sst->Info.IdxTotalSize = sizeof(TLogoBlobsSst::TRec) * records.size();
+                sst->Info.FirstLsn = Lsn + 1;
+                Lsn += records.size();
+                sst->Info.LastLsn = Lsn;
+                // the placeholder ratio TWriter leaves, recalculated against the barriers by the selector
+                auto ratio = MakeIntrusive<NHullComp::TSstRatio>();
+                ratio->IndexItemsTotal = ratio->IndexItemsKeep = sst->Info.Items;
+                ratio->IndexBytesTotal = ratio->IndexBytesKeep = sst->Info.IdxTotalSize;
+                ratio->InplacedDataTotal = ratio->InplacedDataKeep = sst->Info.InplaceDataTotalSize;
+                ratio->HugeDataTotal = ratio->HugeDataKeep = sst->Info.HugeDataTotalSize;
+                sst->StorageRatio.Set(ratio, TInstant::Zero());
+                return sst;
+            }
+
+            static ui32 HugeChunkIdx(ui64 tabletId, ui32 step, ui8 partIdx) {
+                return static_cast<ui32>(1000 + tabletId * 1000 + step * 10 + partIdx);
+            }
+
+            // Keeps the ratio TWriter left for the SST, as for one written since the selector last calculated ratios.
+            static void KeepWritersRatio(const TLogoBlobsSstPtr& sst) {
+                sst->StorageRatio.Set(sst->StorageRatio.Get(), TInstant::Max());
+            }
+
+            TLogoBlobsSstPtr PutL0(std::vector<TRecord> records, ui32 chunkIdx) {
+                TLogoBlobsSstPtr sst = MakeSst(std::move(records), chunkIdx);
+                Hull.PutL0(sst);
+                return sst;
+            }
+
+            TLogoBlobsSstPtr PutLevel(ui32 levelIdx, std::vector<TRecord> records, ui32 chunkIdx) {
+                TLogoBlobsSstPtr sst = MakeSst(std::move(records), chunkIdx);
+                Hull.PutLevel(levelIdx, sst);
+                return sst;
+            }
+
+            // What a compaction of the whole Level 0 leaves: Level 0 empty, its output on a sorted level.
+            TLogoBlobsSstPtr CompactLevel0(ui32 levelIdx, std::vector<TRecord> output, ui32 chunkIdx) {
+                auto& level0 = Hull.Ds->LogoBlobs->CurSlice->Level0;
+                level0.Segs = MakeIntrusive<TUnorderedLevelSegments<TKeyLogoBlob, TMemRecLogoBlob>>(Hull.Ctx.GetVCtx());
+                return PutLevel(levelIdx, std::move(output), chunkIdx);
+            }
+
+            // a hard barrier covering every blob the tablet wrote
+            void Drop(ui64 tabletId) {
+                Hull.Ds->Barriers->PutToFresh(++Lsn, TKeyBarrier(tabletId, 0, 1, 1, true),
+                    TMemRecBarrier(1, 1000, TBarrierIngress()));
+            }
+
+            NHullComp::EAction Select(TTask &task, ui32 budget, bool emergencyMode) {
+                auto snap = Hull.Ds->GetIndexSnapshot();
+                NHullComp::TSelectorParams params = {Hull.Boundaries, 1.0, TInstant::Seconds(0), {}};
+                params.FreeChunksBudget = budget;
+                params.EmergencyMode = emergencyMode;
+                TStrategy strategy(snap.HullCtx, params, std::move(snap.LogoBlobsSnap),
+                    snap.BarriersSnap.GetMemViewSnap(), &task, true);
+                return SelectInActorContext(strategy);
+            }
+
+            std::vector<std::pair<ui32, const TLogoBlobsSst*>> SstsToDelete(const TTask& task) const {
+                std::vector<std::pair<ui32, const TLogoBlobsSst*>> res;
+                TLeveledSstsIterator it(&task.GetSstsToDelete());
+                for (it.SeekToFirst(); it.Valid(); it.Next()) {
+                    res.emplace_back(it.Get().Level, it.Get().SstPtr.Get());
+                }
+                return res;
+            }
+
+            static bool Contains(const std::vector<std::pair<ui32, const TLogoBlobsSst*>>& ssts, ui32 level,
+                    const TLogoBlobsSstPtr& sst) {
+                const std::pair<ui32, const TLogoBlobsSst*> item(level, sst.Get());
+                return std::find(ssts.begin(), ssts.end(), item) != ssts.end();
+            }
+        };
+
+        // A table was dropped while writes were stopped for lack of space. Its tablet's huge
+        // blobs are referenced from a Level 0 SST that also holds a live record of another
+        // tablet, so the SST can be neither deleted whole nor left as it is. Level 0 is far
+        // below the rank Balance needs, and nothing new arrives to fill it.
+        struct TDroppedTabletInLevel0 : TLevel0Hull {
+            static constexpr ui64 DroppedTablet = 1;
+            static constexpr ui64 LiveTablet = 2;
+            static constexpr ui32 HugeBlobs = 3;
+            TLogoBlobsSstPtr Mixed;
+
+            // Fresh compaction writes the dropped tablet's huge blobs, 1.5 chunks of garbage, and
+            // the first live record into one SST; the second live record does not fit its chunk and
+            // starts another one.
+            TDroppedTabletInLevel0() {
+                std::vector<TRecord> records;
+                for (ui32 step = 1; step <= HugeBlobs; ++step) {
+                    records.push_back({DroppedTablet, step, 0, true});
+                }
+                records.push_back({LiveTablet, 1, 0, false});
+                Mixed = PutL0(std::move(records), 10);
+                PutL0({{LiveTablet, 2, 0, false}}, 11);
+
+                // Unrelated live data on the first partially sorted level and on the last level.
+                PutLevel(0, {{3, 1, 0, false}}, 20);
+                PutLevel(Hull.LastLevelIdx(), {{3, 2, 0, false}}, 21);
+
+                Drop(DroppedTablet);
+            }
+
+            // Every partially sorted level in use, with no level overlapping the next one.
+            void FillPartiallySortedLevels() {
+                const ui32 partiallySortedLevels = Hull.Boundaries->SortedParts * 2;
+                for (ui32 i = 1; i < partiallySortedLevels; ++i) {
+                    PutLevel(i, {{4, i, 0, false}}, 30 + i);
+                }
+            }
+        };
+
+        Y_UNIT_TEST(EmergencyRewritesMixedLevel0SstWithCollectedHugeBlobs) {
+            TDroppedTabletInLevel0 f;
+            TTask task;
+            AssertAction(f.Select(task, 2, true), NHullComp::ActCompactSsts);
+            AssertStrategy(task.SelectStrategy, NHullComp::ESelectStrategy::Emergency);
+
+            // The selector itself found the SST to be mixed: live index, collected huge data.
+            const NHullComp::TSstRatioPtr ratio = f.Mixed->StorageRatio.Get();
+            UNIT_ASSERT(ratio);
+            UNIT_ASSERT_VALUES_EQUAL(ratio->IndexItemsKeep, 1u);
+            UNIT_ASSERT_VALUES_EQUAL(ratio->HugeDataTotal, ui64(TDroppedTabletInLevel0::HugeBlobs) * f.PartRecordSize());
+            UNIT_ASSERT_VALUES_EQUAL(ratio->HugeDataKeep, 0u);
+
+            // Level 0 goes to the first empty partially sorted level, the way Balance takes it. Only
+            // the mixed SST is rewritten: taking the other one too would write another chunk and
+            // reclaim nothing more.
+            UNIT_ASSERT_VALUES_EQUAL(task.CompactSsts.TargetLevel, 2u);
+            const auto deleted = f.SstsToDelete(task);
+            UNIT_ASSERT_VALUES_EQUAL(deleted.size(), 1u);
+            UNIT_ASSERT(f.Contains(deleted, 0, f.Mixed));
+
+            // Rewriting the live record costs as many chunks as it releases; the collected huge
+            // blobs are what makes the job worth it.
+            UNIT_ASSERT(task.Forecast.Valid);
+            UNIT_ASSERT_VALUES_EQUAL(task.Forecast.OutputChunks, 1u);
+            UNIT_ASSERT_VALUES_EQUAL(task.Forecast.InputChunks, 1u);
+            UNIT_ASSERT_VALUES_EQUAL(task.Forecast.HugeGarbageBytes,
+                ui64(TDroppedTabletInLevel0::HugeBlobs) * f.PartRecordSize());
+        }
+
+        Y_UNIT_TEST(EmergencyLevel0RewriteRespectsTheBudget) {
+            TDroppedTabletInLevel0 f;
+            TTask task;
+            AssertAction(f.Select(task, 0, true), NHullComp::ActNothing);
+            UNIT_ASSERT(!task.Forecast.Valid);
+        }
+
+        // Without space pressure Level 0 stays with Balance, which batches it by its rank.
+        Y_UNIT_TEST(Level0RewriteNeedsEmergencyMode) {
+            TDroppedTabletInLevel0 f;
+            TTask task;
+            AssertAction(f.Select(task, 2, false), NHullComp::ActNothing);
+        }
+
+        // Balance, which drains the partially sorted levels, does not run in emergency mode either. With none of
+        // them empty the SST is rewritten into Level 0, as an explicit compaction of Level 0 is, rather than left
+        // for good once an earlier rewrite has taken the last empty one.
+        Y_UNIT_TEST(EmergencyLevel0RewriteStaysInLevel0WithoutAnEmptyPartiallySortedLevel) {
+            TDroppedTabletInLevel0 f;
+            f.FillPartiallySortedLevels();
+            TTask task;
+            AssertAction(f.Select(task, 2, true), NHullComp::ActCompactSsts);
+            AssertStrategy(task.SelectStrategy, NHullComp::ESelectStrategy::Emergency);
+            UNIT_ASSERT_VALUES_EQUAL(task.CompactSsts.TargetLevel, 0u);
+            const auto deleted = f.SstsToDelete(task);
+            UNIT_ASSERT_VALUES_EQUAL(deleted.size(), 1u);
+            UNIT_ASSERT(f.Contains(deleted, 0, f.Mixed));
+            UNIT_ASSERT_VALUES_EQUAL(task.Forecast.OutputChunks, 1u);
+        }
+
+        // Two overlapping Level 0 SSTs with huge parts of a dropped tablet: two in the older one, five in the newer one.
+        // Blobs X1..X3 of a live tablet have part 0 inline in the older one and part 1 in huge slots in the newer one,
+        // as after the huge blob size has changed. A blob is a chunk long, so a part takes a quarter of a chunk.
+        // Rewriting both SSTs together writes X1..X3 inline, half a chunk each: their output is three parts bigger
+        // than the inline data they hold, and takes two chunks.
+        struct TBlobSplitBetweenLevel0Ssts : TLevel0Hull {
+            static constexpr ui64 DroppedTablet = 1;
+            static constexpr ui64 LiveTablet = 2;
+            static constexpr ui32 SplitBlobs = 3;
+            TLogoBlobsSstPtr Older;
+            TLogoBlobsSstPtr Newer;
+
+            TBlobSplitBetweenLevel0Ssts()
+                : TLevel0Hull(Chunk)
+            {
+                std::vector<TRecord> older;
+                std::vector<TRecord> newer;
+                for (ui32 step = 1; step <= SplitBlobs; ++step) {
+                    older.push_back({LiveTablet, step, 0, false});
+                    newer.push_back({LiveTablet, step, 1, true});
+                }
+                for (ui32 step = 1; step <= 7; ++step) {
+                    (step <= 2 ? older : newer).push_back({DroppedTablet, step, 0, true});
+                }
+                Older = PutL0(std::move(older), 10);
+                Newer = PutL0(std::move(newer), 11);
+                Drop(DroppedTablet);
+            }
+        };
+
+        // One chunk of budget: each SST alone fits it, both together do not. Only the newer one has a chunk of garbage.
+        Y_UNIT_TEST(EmergencyLevel0RunCountsHugePartsItInlines) {
+            TBlobSplitBetweenLevel0Ssts f;
+            TTask task;
+            AssertAction(f.Select(task, 1, true), NHullComp::ActCompactSsts);
+            AssertStrategy(task.SelectStrategy, NHullComp::ESelectStrategy::Emergency);
+            const auto deleted = f.SstsToDelete(task);
+            UNIT_ASSERT_VALUES_EQUAL(deleted.size(), 1u);
+            UNIT_ASSERT(f.Contains(deleted, 0, f.Newer));
+            UNIT_ASSERT_VALUES_EQUAL(task.Forecast.OutputChunks, 1u);
+            UNIT_ASSERT_VALUES_EQUAL(task.Forecast.InputChunks, 1u);
+            UNIT_ASSERT_VALUES_EQUAL(task.Forecast.HugeGarbageBytes, 5 * f.PartRecordSize());
+        }
+
+        // Two chunks of budget: both SSTs together, which release all the garbage.
+        Y_UNIT_TEST(EmergencyLevel0RunWithItsInlinedHugeParts) {
+            TBlobSplitBetweenLevel0Ssts f;
+            TTask task;
+            AssertAction(f.Select(task, 2, true), NHullComp::ActCompactSsts);
+            const auto deleted = f.SstsToDelete(task);
+            UNIT_ASSERT_VALUES_EQUAL(deleted.size(), 2u);
+            UNIT_ASSERT(f.Contains(deleted, 0, f.Older));
+            UNIT_ASSERT(f.Contains(deleted, 0, f.Newer));
+            UNIT_ASSERT_VALUES_EQUAL(task.Forecast.OutputChunks, 2u);
+            UNIT_ASSERT_VALUES_EQUAL(task.Forecast.InputChunks, 2u);
+            UNIT_ASSERT_VALUES_EQUAL(task.Forecast.HugeGarbageBytes, 7 * f.PartRecordSize());
+        }
+
+        // Two Level 0 SSTs with no inline data, each with a huge part of live blob X and one of a dropped tablet: too
+        // little garbage to rewrite either alone. Nothing inline meets the huge parts of X, so rewriting both keeps
+        // them in their slots and writes just the index, in one chunk.
+        Y_UNIT_TEST(EmergencyLevel0RunOfHugeOnlySstsKeepsItsHugeParts) {
+            TLevel0Hull f;
+            const TLogoBlobsSstPtr older = f.PutL0({{2, 1, 0, true}, {1, 1, 0, true}}, 10);
+            const TLogoBlobsSstPtr newer = f.PutL0({{2, 1, 1, true}, {1, 2, 0, true}}, 11);
+            f.Drop(1);
+
+            TTask task;
+            AssertAction(f.Select(task, 1, true), NHullComp::ActCompactSsts);
+            AssertStrategy(task.SelectStrategy, NHullComp::ESelectStrategy::Emergency);
+            const auto deleted = f.SstsToDelete(task);
+            UNIT_ASSERT_VALUES_EQUAL(deleted.size(), 2u);
+            UNIT_ASSERT(f.Contains(deleted, 0, older));
+            UNIT_ASSERT(f.Contains(deleted, 0, newer));
+            UNIT_ASSERT_VALUES_EQUAL(task.Forecast.OutputChunks, 1u);
+            UNIT_ASSERT_VALUES_EQUAL(task.Forecast.InputChunks, 2u);
+            UNIT_ASSERT_VALUES_EQUAL(task.Forecast.HugeGarbageBytes, 2 * f.PartRecordSize());
+        }
+
+        // Blobs X1..X9 of a live tablet have part 0 inline on level 2, three blobs to an SST, and part 1 in huge slots,
+        // in a Level 0 SST next to six huge parts of a dropped tablet. The last level holds five more of those next to
+        // a live record. A blob is a chunk long, so a part takes a quarter of a chunk: an SST of level 2 holds three
+        // quarters of one, and packing the SSTs of a level saves nothing.
+        struct TSplitBlobsUnderLevel0 : TLevel0Hull {
+            static constexpr ui64 DroppedTablet = 1;
+            static constexpr ui64 LiveTablet = 2;
+            static constexpr ui32 SplitBlobs = 9;
+            static constexpr ui32 BlobsPerSst = 3;
+            TLogoBlobsSstPtr Level0Sst;
+            TLogoBlobsSstPtr LastLevelSst;
+
+            TSplitBlobsUnderLevel0()
+                : TLevel0Hull(Chunk)
+            {
+                std::vector<TRecord> lastLevel = {{3, 1, 0, false}};
+                for (ui32 step = 11; step <= 15; ++step) {
+                    lastLevel.push_back({DroppedTablet, step, 0, true});
+                }
+                LastLevelSst = PutLevel(Hull.LastLevelIdx(), std::move(lastLevel), 30);
+                for (ui32 first = 1; first <= SplitBlobs; first += BlobsPerSst) {
+                    std::vector<TRecord> records;
+                    for (ui32 step = first; step < first + BlobsPerSst; ++step) {
+                        records.push_back({LiveTablet, step, 0, false});
+                    }
+                    PutLevel(1, std::move(records), 20 + first);
+                }
+                std::vector<TRecord> records = Level0Output();
+                for (ui32 step = 1; step <= 6; ++step) {
+                    records.push_back({DroppedTablet, step, 0, true});
+                }
+                Level0Sst = PutL0(std::move(records), 10);
+                Drop(DroppedTablet);
+            }
+
+            std::vector<TRecord> Level0Output() const {
+                std::vector<TRecord> records;
+                for (ui32 step = 1; step <= SplitBlobs; ++step) {
+                    records.push_back({LiveTablet, step, 1, true});
+                }
+                return records;
+            }
+        };
+
+        // The Level 0 SST goes to level 1, its huge parts right above the inline ones on level 2. Merging the two
+        // levels then writes the blobs inline: eighteen parts, five chunks, more than the four of budget and more
+        // than the merge releases. The next job is one that fits.
+        Y_UNIT_TEST(EmergencyCrossLevelCountsHugePartsItInlines) {
+            TSplitBlobsUnderLevel0 f;
+            {
+                TTask task;
+                AssertAction(f.Select(task, 4, true), NHullComp::ActCompactSsts);
+                AssertStrategy(task.SelectStrategy, NHullComp::ESelectStrategy::Emergency);
+                UNIT_ASSERT_VALUES_EQUAL(task.CompactSsts.TargetLevel, 1u);
+                const auto deleted = f.SstsToDelete(task);
+                UNIT_ASSERT_VALUES_EQUAL(deleted.size(), 1u);
+                UNIT_ASSERT(f.Contains(deleted, 0, f.Level0Sst));
+            }
+
+            f.CompactLevel0(0, f.Level0Output(), 40);
+            {
+                TTask task;
+                AssertAction(f.Select(task, 4, true), NHullComp::ActCompactSsts);
+                AssertStrategy(task.SelectStrategy, NHullComp::ESelectStrategy::Emergency);
+                UNIT_ASSERT_VALUES_EQUAL(task.CompactSsts.TargetLevel, f.Hull.LastPhysicalLevel());
+                const auto deleted = f.SstsToDelete(task);
+                UNIT_ASSERT_VALUES_EQUAL(deleted.size(), 1u);
+                UNIT_ASSERT(f.Contains(deleted, f.Hull.LastPhysicalLevel(), f.LastLevelSst));
+                UNIT_ASSERT_VALUES_EQUAL(task.Forecast.OutputChunks, 1u);
+            }
+        }
+
+        // Huge parts of tablets 100 and 300 on level 1, an inline record of tablet 200 on level 2: the key ranges
+        // overlap, but no blob is in both SSTs. Merging them keeps the huge parts in their slots and writes one chunk
+        // instead of two.
+        Y_UNIT_TEST(EmergencyCrossLevelCountsOnlyHugePartsOfSharedBlobs) {
+            TLevel0Hull f(TLevel0Hull::Chunk);
+            const TLogoBlobsSstPtr upper = f.PutLevel(0, {{100, 1, 0, true}, {100, 2, 0, true}, {300, 1, 0, true},
+                {300, 2, 0, true}}, 10);
+            const TLogoBlobsSstPtr lower = f.PutLevel(1, {{200, 1, 0, false}}, 20);
+
+            TTask task;
+            AssertAction(f.Select(task, 1, true), NHullComp::ActCompactSsts);
+            AssertStrategy(task.SelectStrategy, NHullComp::ESelectStrategy::Emergency);
+            UNIT_ASSERT_VALUES_EQUAL(task.CompactSsts.TargetLevel, 2u);
+            const auto deleted = f.SstsToDelete(task);
+            UNIT_ASSERT_VALUES_EQUAL(deleted.size(), 2u);
+            UNIT_ASSERT(f.Contains(deleted, 1, upper));
+            UNIT_ASSERT(f.Contains(deleted, 2, lower));
+            UNIT_ASSERT_VALUES_EQUAL(task.Forecast.OutputChunks, 1u);
+            UNIT_ASSERT_VALUES_EQUAL(task.Forecast.InputChunks, 2u);
+            // the selector's ratio pass found no other SST with the blobs
+            const NHullComp::TSstRatioPtr ratio = upper->StorageRatio.Get();
+            UNIT_ASSERT(ratio && ratio->InlinableHugeDataKeep);
+            UNIT_ASSERT_VALUES_EQUAL(*ratio->InlinableHugeDataKeep, 0u);
+        }
+
+        // Two sparse Level 0 SSTs: huge parts of a live tablet's blobs in one, an inline record of another blob of it
+        // in the other one, its key among theirs. Packing them writes one chunk instead of two, the huge parts staying
+        // in their slots.
+        Y_UNIT_TEST(EmergencyLevel0RunCountsOnlyHugePartsOfSharedBlobs) {
+            TLevel0Hull f(TLevel0Hull::Chunk);
+            const TLogoBlobsSstPtr huge = f.PutL0({{2, 1, 0, true}, {2, 2, 0, true}, {2, 4, 0, true},
+                {2, 5, 0, true}}, 10);
+            const TLogoBlobsSstPtr inplaced = f.PutL0({{2, 3, 0, false}}, 11);
+
+            TTask task;
+            AssertAction(f.Select(task, 1, true), NHullComp::ActCompactSsts);
+            AssertStrategy(task.SelectStrategy, NHullComp::ESelectStrategy::Emergency);
+            const auto deleted = f.SstsToDelete(task);
+            UNIT_ASSERT_VALUES_EQUAL(deleted.size(), 2u);
+            UNIT_ASSERT(f.Contains(deleted, 0, huge));
+            UNIT_ASSERT(f.Contains(deleted, 0, inplaced));
+            UNIT_ASSERT_VALUES_EQUAL(task.Forecast.OutputChunks, 1u);
+            UNIT_ASSERT_VALUES_EQUAL(task.Forecast.InputChunks, 2u);
+        }
+
+        // As above, with SSTs of different tablets and the ratios TWriter left: not calculated yet, they don't say
+        // which blobs the SSTs share, but SSTs whose key ranges don't overlap share none.
+        Y_UNIT_TEST(EmergencyLevel0RunOfDisjointSstsCountsNoHugeParts) {
+            TLevel0Hull f(TLevel0Hull::Chunk);
+            const TLogoBlobsSstPtr huge = f.PutL0({{2, 1, 0, true}, {2, 2, 0, true}, {2, 3, 0, true},
+                {2, 4, 0, true}}, 10);
+            const TLogoBlobsSstPtr inplaced = f.PutL0({{3, 1, 0, false}}, 11);
+            f.KeepWritersRatio(huge);
+            f.KeepWritersRatio(inplaced);
+
+            TTask task;
+            AssertAction(f.Select(task, 1, true), NHullComp::ActCompactSsts);
+            AssertStrategy(task.SelectStrategy, NHullComp::ESelectStrategy::Emergency);
+            UNIT_ASSERT(!huge->StorageRatio.Get()->InlinableHugeDataKeep);
+            const auto deleted = f.SstsToDelete(task);
+            UNIT_ASSERT_VALUES_EQUAL(deleted.size(), 2u);
+            UNIT_ASSERT(f.Contains(deleted, 0, huge));
+            UNIT_ASSERT(f.Contains(deleted, 0, inplaced));
+            UNIT_ASSERT_VALUES_EQUAL(task.Forecast.OutputChunks, 1u);
+            UNIT_ASSERT_VALUES_EQUAL(task.Forecast.InputChunks, 2u);
+        }
+
+        // Fresh wrote two huge parts of a blob into one record, their locations in the SST's outbound array, and a
+        // hard barrier collected everything in the SST. Rewriting it writes nothing, so it needs no chunk; whole-SST
+        // deletion doesn't take Level 0.
+        Y_UNIT_TEST(EmergencyLevel0RewriteOfCollectedSstWritesNothing) {
+            TLevel0Hull f;
+            const TLogoBlobsSstPtr sst = f.PutL0({{1, 1, 0, true, 2}, {1, 2, 0, true}}, 10);
+            UNIT_ASSERT_VALUES_EQUAL(sst->Info.OutboundItems, 2u);
+            f.Drop(1);
+
+            TTask task;
+            AssertAction(f.Select(task, 0, true), NHullComp::ActCompactSsts);
+            AssertStrategy(task.SelectStrategy, NHullComp::ESelectStrategy::Emergency);
+            UNIT_ASSERT(sst->StorageRatio.Get()->CanDeleteSst());
+            const auto deleted = f.SstsToDelete(task);
+            UNIT_ASSERT_VALUES_EQUAL(deleted.size(), 1u);
+            UNIT_ASSERT(f.Contains(deleted, 0, sst));
+            UNIT_ASSERT_VALUES_EQUAL(task.Forecast.OutputChunks, 0u);
+            UNIT_ASSERT_VALUES_EQUAL(task.Forecast.InputChunks, 1u);
         }
     }
 

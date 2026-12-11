@@ -7,13 +7,57 @@
 #include <ydb/public/sdk/cpp/src/client/impl/observability/constants.h>
 
 #include <algorithm>
+#include <initializer_list>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace NYdb::inline Dev::NTopic {
 
 namespace NObs = NObservability;
+
+namespace {
+
+struct TActiveWriterNames {
+    std::mutex Lock;
+    std::unordered_map<const NMetrics::IMetricRegistry*, std::unordered_set<std::string_view>> Names;
+};
+
+TActiveWriterNames& ActiveWriterNames() {
+    // Sessions owned by static objects can release leases during process shutdown.
+    static auto* const names = new TActiveWriterNames;
+    return *names;
+}
+
+} // namespace
+
+bool TWriterNameLease::TryAcquire(const NMetrics::IMetricRegistry* registry, std::string_view name) {
+    auto& active = ActiveWriterNames();
+    std::lock_guard guard(active.Lock);
+    auto [it, inserted] = active.Names.try_emplace(registry, std::initializer_list<std::string_view>{name});
+    if (!inserted && !it->second.insert(name).second) {
+        return false;
+    }
+
+    Registry = registry;
+    Name = name;
+    return true;
+}
+
+TWriterNameLease::~TWriterNameLease() {
+    if (Registry) {
+        auto& active = ActiveWriterNames();
+        std::lock_guard guard(active.Lock);
+        auto it = active.Names.find(Registry);
+        it->second.erase(Name);
+        if (it->second.empty()) {
+            active.Names.erase(it);
+        }
+    }
+}
 
 std::shared_ptr<TWriterMetrics> TWriterMetrics::Create(
     const std::shared_ptr<TGRpcConnectionsImpl>& connections,
@@ -44,9 +88,9 @@ TWriterMetrics::TWriterMetrics(std::shared_ptr<NObs::TMetricExporter> exporter,
     : TTopicMetricsSource(std::move(exporter), std::move(registry), std::move(labels),
         NObs::MetricName::kTopicWriterSessionErrors, NObs::MetricDescription::kTopicWriterSessionErrors)
     , Buffer(*this, bufferLimit)
-    , BufferWait(*this, NObs::MetricName::kTopicWriterBufferWaitDuration,
+    , BufferWait(*this, Labels, NObs::MetricName::kTopicWriterBufferWaitDuration,
         NObs::MetricDescription::kTopicWriterBufferWaitDuration)
-    , AckDuration(*this, NObs::MetricName::kTopicWriterMessageAckDuration,
+    , AckDuration(*this, Labels, NObs::MetricName::kTopicWriterMessageAckDuration,
         NObs::MetricDescription::kTopicWriterMessageAckDuration)
 {
 }
@@ -71,14 +115,15 @@ void TWriterMetrics::TCounts::Release() noexcept {
 bool TWriterMetrics::TBuffer::Export(size_t& budget, bool final) {
     // A closed writer, and every writer at the final visit, takes its contribution back from both series.
     const bool open = !final && !Closed.load();
-    const bool done = ExportUsed(open ? static_cast<double>(Used.load()) : 0, budget, final);
+    const bool done = ExportUsed(open ? static_cast<double>(Used.load()) : 0, open, budget, final);
     return ExportGauge(LimitGauge, open, BaseLabels(), NObs::MetricName::kTopicWriterBufferLimitBytes,
         NObs::MetricDescription::kTopicWriterBufferLimitBytes, NObs::MetricUnit::kBytes, budget,
         [limit = Limit] { return std::optional<double>(limit); }) && done;
 }
 
-bool TWriterMetrics::TBuffer::ExportUsed(double value, size_t& budget, bool final) {
-    if (value == UsedPublished || UsedRefused) {
+bool TWriterMetrics::TBuffer::ExportUsed(double value, bool open, size_t& budget, bool final) {
+    // An open writer registers the series even at 0, so that an idle writer publishes a point.
+    if (UsedRefused || (value == UsedPublished && (UsedGauge || !open))) {
         return true;
     }
     if (!UsedGauge) {

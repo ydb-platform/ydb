@@ -143,7 +143,7 @@ public:
     THolder<TProposeResponse> Propose(const TString& owner, TProposeContext& context) override {
         const auto& workingDir = Transaction.GetWorkingDir();
         const auto& op = Transaction.GetCreateCdcStream();
-        const auto& streamDesc = op.GetStreamDescription();
+        auto streamDesc = op.GetStreamDescription();
         const auto& streamName = streamDesc.GetName();
         const auto acceptExisted = !Transaction.GetFailOnExist();
 
@@ -246,8 +246,11 @@ public:
         case NKikimrSchemeOp::ECdcStreamFormatInteroperableJson: {
             TString error;
             if (!NCdcStreamAtTable::CheckInteroperableJsonColumns(context.SS->Tables.at(tablePath.Base()->PathId)->Columns, error)) {
-                result->SetError(NKikimrScheme::StatusPreconditionFailed, error);
-                return result;
+                if (!IsReplicationSupport(streamDesc, "allow_json_format_fallback")) {
+                    result->SetError(NKikimrScheme::StatusPreconditionFailed, error);
+                    return result;
+                }
+                streamDesc.SetFormat(NKikimrSchemeOp::ECdcStreamFormatJson);
             }
             break;
         }

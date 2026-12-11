@@ -423,6 +423,31 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
         Basic();
     }
 
+    Y_UNIT_TEST(PgColumnUsesJsonForReplication) {
+        TEnv env(TFeatureFlags().SetEnableTablePgTypes(true).SetDisablePgCompatibility(false));
+        env.CreateTable("/Root", *MakeTableDescription(TTestTableDescription{
+            .Name = "Table",
+            .KeyColumns = {"key"},
+            .Columns = {{.Name = "key", .Type = "Uint32"}, {.Name = "value", .Type = "pgint4"}},
+            .ReplicationConfig = Nothing(),
+        }));
+
+        auto& runtime = env.GetRuntime();
+        const auto creator = runtime.Register(CreateStreamCreator(
+            env.GetSender(), env.GetYdbProxy(), 1, 1,
+            std::make_shared<TTargetTable::TTableConfig>("/Root/Table", "/Root/Replica"),
+            "Stream", "/Root/Table/Stream", "replicationConsumer", TDuration::Hours(1), TDuration::Seconds(10)));
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvPrivate::TEvRequestCreateStream>(env.GetSender()));
+        runtime.Send(creator, env.GetSender(), new TEvPrivate::TEvAllowCreateStream());
+        const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvCreateStreamResult>(env.GetSender());
+        UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Status.GetIssues().ToString());
+
+        const auto desc = env.GetDescription("/Root/Table/Stream");
+        const auto& stream = desc.GetPathDescription().GetCdcStreamDescription();
+        UNIT_ASSERT_VALUES_EQUAL(stream.GetFormat(), NKikimrSchemeOp::ECdcStreamFormatJson);
+        UNIT_ASSERT_VALUES_EQUAL(stream.GetResolvedTimestampsIntervalMs(), 10000);
+    }
+
     Y_UNIT_TEST(OmitBackupAttributeEnabled) {
         Basic({}, true);
     }

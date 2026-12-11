@@ -210,7 +210,7 @@ The integer encoding follows [RFC 7493 §2.2](https://www.rfc-editor.org/rfc/rfc
 
 The format is unavailable on tables with PostgreSQL columns. Base64 uses the standard alphabet with padding. UTF-8 strings may contain Unicode noncharacters, which a strict I-JSON consumer can reject.
 
-New table replications request `INTEROPERABLE_JSON`. If an older source rejects the changefeed format, replication repeats the request once with `JSON` and the original settings. The reader uses the row marker to select the decoder and uses the existing JSON rules for unmarked rows.
+When creating a replication, the source uses `JSON` if the table has any PostgreSQL columns, including primary key columns. Replication uses `INTEROPERABLE_JSON` for other tables. If an older source rejects the changefeed format, replication repeats the request once with `JSON` and the original settings. The reader uses the row marker to select the decoder and uses the existing JSON rules for unmarked rows.
 
 The interoperable representation covers column values. Consumers that use `ts`, `resolved` or `schemaVersion` for ordering or schema tracking should parse those numeric metadata fields with full integer precision.
 

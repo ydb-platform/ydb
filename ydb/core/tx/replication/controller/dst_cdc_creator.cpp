@@ -1,3 +1,4 @@
+#include "dst_scheme_tx_actor.h"
 #include "dst_cdc_creator.h"
 #include "dst_cdc_creation.h"
 #include "dst_creator.h"
@@ -29,7 +30,9 @@ namespace NKikimr::NReplication::NController {
 
 using namespace NSchemeShard;
 
-class TDstCdcCreator: public TActorBootstrapped<TDstCdcCreator> {
+class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
+    friend class TDstSchemeTxActor<TDstCdcCreator>;
+
     enum class EMode {
         Prepare,
         Attach,
@@ -136,25 +139,7 @@ class TDstCdcCreator: public TActorBootstrapped<TDstCdcCreator> {
         AllocateTxId();
     }
 
-    void AllocateTxId() {
-        WaitingTxId = 0;
-        Send(MakeTxProxyID(), new TEvTxUserProxy::TEvAllocateTxId);
-        Become(&TThis::StateAllocateTxId);
-    }
-
-    STATEFN(StateAllocateTxId) {
-        YDB_LOG_CREATE_CONTEXT(LogPrefix,
-            {"actorState", "StateAllocateTxId"});
-        switch (ev->GetTypeRewrite()) {
-            hFunc(TEvTxUserProxy::TEvAllocateTxIdResult, Handle);
-        default:
-            return StateBase(ev);
-        }
-    }
-
-    void Handle(TEvTxUserProxy::TEvAllocateTxIdResult::TPtr& ev) {
-        TxId = ev->Get()->TxId;
-        PipeCache = ev->Get()->Services.LeaderPipeCache;
+    void OnTxIdAllocated() {
         if (Mode == EMode::Prepare) {
             if (!PathId || !Cdc.Settings.TablePathId || Cdc.Settings.TablePathId.OwnerId != SchemeShardId) {
                 return Error(NKikimrScheme::StatusInvalidParameter, "CDC creation requires a local destination table");
@@ -290,36 +275,10 @@ class TDstCdcCreator: public TActorBootstrapped<TDstCdcCreator> {
         if (TxBody.HasCreateCdcStream() && Cdc.InitialCreateTxId) {
             TxId = Cdc.InitialCreateTxId;
         }
-        auto ev = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(TxId, SchemeShardId);
-        *ev->Record.AddTransaction() = TxBody;
-        if (Owner) {
-            ev->Record.SetOwner(Owner);
-        }
-
-        Send(PipeCache, new TEvPipeCache::TEvForward(ev.Release(), SchemeShardId, true));
-        Become(&TThis::StateExecuteSchemeTx);
+        ExecuteSchemeTx(TxBody);
     }
 
-    STATEFN(StateExecuteSchemeTx) {
-        YDB_LOG_CREATE_CONTEXT(LogPrefix,
-            {"actorState", "StateExecuteSchemeTx"});
-        switch (ev->GetTypeRewrite()) {
-            hFunc(TEvSchemeShard::TEvModifySchemeTransactionResult, Handle);
-            hFunc(TEvSchemeShard::TEvNotifyTxCompletionResult, Handle);
-            hFunc(TEvents::TEvWakeup, Handle);
-        default:
-            return StateBase(ev);
-        }
-    }
-
-    void Handle(TEvSchemeShard::TEvModifySchemeTransactionResult::TPtr& ev) {
-        YDB_LOG_TRACE("Handle",
-            {"ev", ev->Get()->ToString()});
-        const auto& record = ev->Get()->Record;
-        if (record.GetTxId() != TxId) {
-            return;
-        }
-
+    void OnSchemeTxResult(const NKikimrScheme::TEvModifySchemeTransactionResult& record) {
         switch (record.GetStatus()) {
         case NKikimrScheme::StatusAccepted:
             return SubscribeTx(record.GetTxId());
@@ -341,22 +300,8 @@ class TDstCdcCreator: public TActorBootstrapped<TDstCdcCreator> {
         }
     }
 
-    void Handle(TEvSchemeShard::TEvNotifyTxCompletionResult::TPtr& ev) {
-        YDB_LOG_TRACE("Handle",
-            {"ev", ev->Get()->ToString()});
-
-        if (!WaitingTxId || ev->Get()->Record.GetTxId() != WaitingTxId) {
-            return;
-        }
-
+    void OnSchemeTxComplete() {
         AllocateTxId();
-    }
-
-    void SubscribeTx(ui64 txId) {
-        YDB_LOG_DEBUG("Subscribe tx",
-            {"txId", txId});
-        WaitingTxId = txId;
-        Send(PipeCache, new TEvPipeCache::TEvForward(new TEvSchemeShard::TEvNotifyTxCompletion(txId), SchemeShardId));
     }
 
     void Prepared() {
@@ -530,10 +475,7 @@ private:
     TCdcCreation Cdc;
     EPath Describe = EPath::Table;
     TString Owner;
-    ui64 TxId = 0;
-    ui64 WaitingTxId = 0;
     ui64 RetryGeneration = 0;
-    TActorId PipeCache;
     TActorId TopicPreparer;
     NKikimrSchemeOp::TModifyScheme TxBody;
     struct TRefusal {

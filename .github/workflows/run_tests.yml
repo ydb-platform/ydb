@@ -163,12 +163,12 @@ jobs:
           pin_pr() {
             local n="$1" data merge base
             echo "Processing pull request: $n"
-            data=$(curl --retry 5 --retry-all-errors --retry-delay 10 -s \
+            if data=$(curl --retry 5 --retry-all-errors --retry-delay 10 -s \
               -H "Authorization: token $GITHUB_TOKEN" \
-              "${api}/pulls/${n}")
-            merge=$(echo "$data" | jq -r '.merge_commit_sha // empty')
-            base=$(echo "$data" | jq -r '.base.ref // empty')
-            if [ -n "$merge" ] && [ "$merge" != "null" ]; then
+              "${api}/pulls/${n}") \
+              && merge=$(echo "$data" | jq -r '.merge_commit_sha // empty') \
+              && [ -n "$merge" ] && [ "$merge" != "null" ]; then
+              base=$(echo "$data" | jq -r '.base.ref // empty')
               echo "Replaced pull/$n with merge commit: $merge (base: $base)"
               append_row "pull/$n" "$merge" "$base" "$n" ""
               if [ -z "$COMMIT_SHA" ]; then

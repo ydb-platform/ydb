@@ -71,12 +71,12 @@ namespace NKikimr::NStorage {
                     const auto& piles = bridge->GetPiles();
                     for (int i = 0; i < piles.size(); ++i) {
                         if (piles.Get(i).GetType() == NKikimrBridge::BACKUP) {
-                            group->MutableBridgeGroupState()->AddPile()->SetAbsent(true);
                             continue; // provision-pile allocates its static group part
                         }
                         prefix << "pile# " << i << ' ';
-                        allocateGroup(TBridgePileId::FromPileIndex(i), bridgeProxyGroupId);
-                        auto *pile = group->MutableBridgeGroupState()->AddPile();
+                        const auto pileId = TBridgePileId::FromPileIndex(i);
+                        allocateGroup(pileId, bridgeProxyGroupId);
+                        auto *pile = NBridge::AddGroupPile(group->MutableBridgeGroupState(), pileId);
                         groupId.CopyToProto(pile, &NKikimrBridge::TGroupState::TPile::SetGroupId);
                         pile->SetGroupGeneration(1);
                         pile->SetStage(NKikimrBridge::TGroupState::SYNCED);

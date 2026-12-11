@@ -56,18 +56,6 @@ namespace NKikimr::NStorage {
             }
         }
 
-        // Clusters predating the persisted registry used regular physical members in every pile. Startup
-        // YAML may already describe a proposed change which has not gone through configuration replacement.
-        NKikimrBridge::TPileRegistry MakeLegacyPileRegistry(const NKikimrConfig::TBridgeConfig& bridgeConfig) {
-            auto registry = NBridge::MakeImpliedPileRegistry(bridgeConfig);
-            for (auto& pile : *registry.MutablePiles()) {
-                pile.ClearType();
-                pile.ClearBackup();
-                pile.ClearBackupConfigRevision();
-            }
-            return registry;
-        }
-
     } // anonymous
 
     bool TDistributedConfigKeeper::UpdateBridgeConfig(NKikimrBlobStorage::TStorageConfig *config) {
@@ -125,7 +113,7 @@ namespace NKikimr::NStorage {
             // BridgeConfig, so pile ids stay the same
             if (auto *details = config->MutableClusterStateDetails(); !details->HasPileRegistry() && Cfg &&
                     Cfg->BridgeConfig) {
-                auto registry = MakeLegacyPileRegistry(*Cfg->BridgeConfig);
+                auto registry = NBridge::MakePileNameRegistry(*Cfg->BridgeConfig);
                 if (!NBridge::ValidatePileRegistry(registry, *clusterState)) {
                     details->MutablePileRegistry()->Swap(&registry);
                     changes = true;
@@ -154,7 +142,9 @@ namespace NKikimr::NStorage {
                 }
             }
         }
-        return config.HasClusterState() ? MakeLegacyPileRegistry(*bridgeConfig) : NBridge::MakeImpliedPileRegistry(*bridgeConfig);
+        // A cluster bridged before registries were persisted has regular piles regardless of proposed startup settings.
+        return config.HasClusterState() ? NBridge::MakePileNameRegistry(*bridgeConfig)
+            : NBridge::MakeImpliedPileRegistry(*bridgeConfig);
     }
 
     std::optional<TString> ValidateBackupPileConfig(NKikimrBridge::EPileType type,
@@ -325,6 +315,10 @@ namespace NKikimr::NStorage {
                 pileId.CopyToProto(state, &NKikimrBridge::TClusterState::SetPromotedPile);
                 primarySet = true;
             }
+        }
+        if (!primarySet) {
+            // With backup-only YAML a fresh node must reach an existing peer to learn the committed pile states.
+            std::ranges::fill(*state->MutablePerPileState(), NKikimrBridge::TClusterState::SYNCHRONIZED);
         }
         if (cfg.BridgeConfig->GetEnableNonUniformStorage()) {
             auto *details = config->MutableClusterStateDetails();

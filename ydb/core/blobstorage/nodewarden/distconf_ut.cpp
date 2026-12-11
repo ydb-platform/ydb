@@ -219,6 +219,9 @@ namespace {
                         State.Metadata[key] = msg->Record;
                     }
                     Send(ev->Sender, result.release(), 0, ev->Cookie);
+                } else if (type == NStorage::TEvNodeWardenUpdateConfigFromPeer::EventType) {
+                    ev->Rewrite(type, KeeperId);
+                    TActivationContext::Send(ev.Release());
                 } else if (type == TEvNodeWardenStorageConfig::EventType) {
                     State.NodeWardenConfigs[SelfId().NodeId()] = ev->Get<TEvNodeWardenStorageConfig>()->Config;
                 }
@@ -1207,6 +1210,21 @@ Y_UNIT_TEST_SUITE(TDistconfNodeRoleTest) {
         UNIT_ASSERT(!QueryKeeper(runtime, keepers.front()).GetQueryConfig().GetConfig().HasClusterState());
     }
 
+    NKikimrBridge::TBackupPileConfig MakeBackupPileConfig() {
+        NKikimrBridge::TBackupPileConfig backup;
+        auto *system = backup.AddChannelProfiles();
+        system->SetStoragePoolName("archive-local");
+        system->SetCount(2);
+        auto *data = backup.AddChannelProfiles();
+        data->SetStoragePoolName("archive-local");
+        data->SetChannelKind(NKikimrBlobDepot::TChannelKind::Data);
+        auto *s3 = backup.MutableS3();
+        s3->MutableAsyncMode();
+        s3->MutableSettings()->SetBucket("bucket");
+        s3->MutableSettings()->SetEndpoint("first");
+        return backup;
+    }
+
     Y_UNIT_TEST(BackupPileConfiguration) {
         NKikimrConfig::TBridgeConfig bridge;
         bridge.AddPiles()->SetName("pile0");
@@ -1226,17 +1244,8 @@ Y_UNIT_TEST_SUITE(TDistconfNodeRoleTest) {
         archive->SetName("archive");
         archive->SetType(NKikimrBridge::BACKUP);
         UNIT_ASSERT(update(desired));
-        auto *backup = archive->MutableBackup();
-        auto *system = backup->AddChannelProfiles();
-        system->SetStoragePoolName("archive-local");
-        system->SetCount(2);
-        auto *data = backup->AddChannelProfiles();
-        data->SetStoragePoolName("archive-local");
-        data->SetChannelKind(NKikimrBlobDepot::TChannelKind::Data);
-        auto *s3 = backup->MutableS3();
-        s3->MutableAsyncMode();
-        s3->MutableSettings()->SetBucket("bucket");
-        s3->MutableSettings()->SetEndpoint("first");
+        *archive->MutableBackup() = MakeBackupPileConfig();
+        auto *s3 = archive->MutableBackup()->MutableS3();
         {
             auto cold = desired;
             cold.MutablePiles()->SwapElements(0, 2); // archive comes first in YAML
@@ -1250,6 +1259,18 @@ Y_UNIT_TEST_SUITE(TDistconfNodeRoleTest) {
                 TBridgePileId::FromPileIndex(1));
             UNIT_ASSERT_VALUES_EQUAL(state.GetPromotedPile(), state.GetPrimaryPile());
             UNIT_ASSERT_VALUES_EQUAL(NStorage::GetRequiredBridgeFeatureLevel(initial), ui32(NStorage::BridgeFeatureLevelBackupPile));
+        }
+        {
+            auto startup = bridge;
+            auto *pile = startup.MutablePiles(1);
+            pile->SetType(NKikimrBridge::BACKUP);
+            *pile->MutableBackup() = MakeBackupPileConfig();
+            const auto legacy = NStorage::GetPileRegistry(MakeTwoPileBridgedConfigWithoutRegistry(), &startup);
+            UNIT_ASSERT(legacy);
+            UNIT_ASSERT_VALUES_EQUAL(legacy->GetPiles(1).GetName(), "pile1");
+            UNIT_ASSERT_EQUAL(legacy->GetPiles(1).GetType(), NKikimrBridge::REGULAR);
+            UNIT_ASSERT(!legacy->GetPiles(1).HasBackup());
+            UNIT_ASSERT_VALUES_EQUAL(legacy->GetPiles(1).GetBackupConfigRevision(), 0);
         }
         UNIT_ASSERT(!update(desired));
         UNIT_ASSERT_VALUES_EQUAL(NStorage::GetRequiredBridgeFeatureLevel(config), ui32(NStorage::BridgeFeatureLevelBackupPile));
@@ -1565,6 +1586,84 @@ Y_UNIT_TEST_SUITE(TDistconfNodeRoleTest) {
             }
         }
     };
+
+    Y_UNIT_TEST(FreshNodeJoinsBackupOnlyCluster) {
+        TTestActorSystem runtime(2);
+        auto& bridge = runtime.GetAppDataBridgeConfig();
+        auto *archive = bridge.AddPiles();
+        archive->SetName("archive");
+        archive->SetType(NKikimrBridge::BACKUP);
+        *archive->MutableBackup() = MakeBackupPileConfig();
+
+        auto fresh = MakeStorageConfig(2, 0);
+        for (auto& node : *fresh.MutableAllNodes()) {
+            node.MutableLocation()->SetBridgePileName("archive");
+        }
+        fresh.MutableSelfManagementConfig()->SetEnabled(true);
+        const auto warden = MakeNodeWardenConfig(fresh, &bridge);
+        NStorage::TDistributedConfigKeeper::GenerateBridgeInitialState(*warden, &fresh);
+        NStorage::TDistributedConfigKeeper::UpdateFingerprint(&fresh);
+
+        NStorage::TDistributedConfigKeeper bootstrap(warden,
+            std::make_shared<const NKikimrBlobStorage::TStorageConfig>(fresh), true);
+        auto initial = fresh;
+        const auto error = bootstrap.GenerateFirstConfig(&initial, "new-cluster");
+        UNIT_ASSERT(error);
+        UNIT_ASSERT_STRING_CONTAINS(*error, "requires a REGULAR pile");
+
+        // The surviving backup keeps its original slot after the regular pile is removed from YAML.
+        auto committed = fresh;
+        auto *registry = committed.MutableClusterStateDetails()->MutablePileRegistry();
+        registry->AddPiles();
+        registry->MutablePiles()->SwapElements(0, 1);
+        registry->ClearImplicitPileId();
+        registry->SetPileListChanged(true);
+        auto *cs = committed.MutableClusterState();
+        cs->SetPerPileState(0, NKikimrBridge::TClusterState::INACTIVE);
+        cs->AddPerPileState(NKikimrBridge::TClusterState::SYNCHRONIZED);
+        const auto backupId = TBridgePileId::FromPileIndex(1);
+        backupId.CopyToProto(cs, &NKikimrBridge::TClusterState::SetPrimaryPile);
+        backupId.CopyToProto(cs, &NKikimrBridge::TClusterState::SetPromotedPile);
+        cs->SetGeneration(4);
+        committed.SetGeneration(7);
+        NStorage::TDistributedConfigKeeper::UpdateFingerprint(&committed);
+
+        TNodeWardenTestState state;
+        runtime.Start();
+        Y_DEFER { runtime.Stop(); };
+        RegisterKeeper(runtime, fresh, 2, state, {}, &bridge);
+        UNIT_ASSERT(SimUntil(runtime, [&] { return state.NodeWardenConfigs.contains(2); }));
+        UNIT_ASSERT_VALUES_EQUAL(state.NodeWardenConfigs.at(2)->GetGeneration(), 0);
+
+        const auto info = [&](const auto& config, ui32 nodeId) {
+            return NStorage::TDistributedConfigKeeper::GenerateBridgeInfo(config, *warden, nodeId);
+        };
+        runtime.RegisterService(MakeBlobStorageNodeWardenID(1), runtime.Register(new TStorageConfigProvider(
+            std::make_shared<const NKikimrBlobStorage::TStorageConfig>(committed), info(committed, 1)), 1));
+        const auto peer = runtime.Register(CreateDistconfBridgeConnectionCheckerActor(backupId, "archive"), 1);
+        const auto replacement = runtime.Register(CreateDistconfBridgeConnectionCheckerActor(
+            TBridgePileId::FromPileIndex(0), "archive"), 2);
+        const auto edge = runtime.AllocateEdgeActor(2);
+        runtime.Send(new IEventHandle(replacement, {}, new TEvNodeWardenStorageConfig(state.NodeWardenConfigs.at(2),
+            false, info(fresh, 2))), 2);
+        runtime.Send(new IEventHandle(replacement, edge, new TEvInterconnect::TEvPrepareOutgoingConnection(1)), 2);
+        const auto outgoing = runtime.WaitForEdgeActorEvent<TEvInterconnect::TEvPrepareOutgoingConnectionResult>(edge, false);
+        if (const auto *failure = std::get_if<TString>(&outgoing->Get()->Conclusion)) {
+            UNIT_FAIL(*failure);
+        }
+
+        const auto peerEdge = runtime.AllocateEdgeActor(1);
+        runtime.Send(new IEventHandle(peer, peerEdge, new TEvInterconnect::TEvCheckIncomingConnection(2,
+            std::get<THashMap<TString, TString>>(std::move(outgoing->Get()->Conclusion)))), 1);
+        const auto incoming = runtime.WaitForEdgeActorEvent<TEvInterconnect::TEvCheckIncomingConnectionResult>(peerEdge);
+        UNIT_ASSERT_C(!incoming->Get()->ErrorReason, incoming->Get()->ErrorReason.value_or(""));
+        runtime.Send(new IEventHandle(replacement, edge, new TEvInterconnect::TEvNotifyOutgoingConnectionEstablished(
+            1, true, std::move(incoming->Get()->ParamsToSend))), 2);
+        UNIT_ASSERT(SimUntil(runtime, [&] {
+            return state.NodeWardenConfigs.at(2)->GetGeneration() == committed.GetGeneration();
+        }));
+        UNIT_ASSERT_VALUES_EQUAL(state.NodeWardenConfigs.at(2)->GetFingerprint(), committed.GetFingerprint());
+    }
 
     // nodes of the pile that is listed in BridgeConfig, but not added to the cluster, connect neither to other piles,
     // nor to each other; the ones trying to connect get the cluster config to learn that

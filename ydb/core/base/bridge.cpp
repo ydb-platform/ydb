@@ -39,12 +39,19 @@ namespace NKikimr {
 
         std::optional<size_t> ResolvePileIndex(const NKikimrConfig::TBridgeConfig& bridgeConfig,
                 const std::optional<TString>& pileName) {
-            const auto bridgePileId = ResolvePileId(MakeImpliedPileRegistry(bridgeConfig), pileName);
-            return bridgePileId ? std::make_optional(bridgePileId.GetPileIndex()) : std::nullopt;
+            if (!pileName) {
+                return GetImplicitPileIndex(bridgeConfig.PilesSize());
+            }
+            const auto& piles = bridgeConfig.GetPiles();
+            for (int i = 0; i < piles.size(); ++i) {
+                if (piles.Get(i).GetName() == *pileName) {
+                    return i;
+                }
+            }
+            return std::nullopt;
         }
 
         static void CopyPileSettings(NKikimrBridge::TPileRegistry::TPile *slot, const NKikimrConfig::TBridgeConfig::TPile& pile) {
-            slot->SetName(pile.GetName());
             slot->SetType(pile.GetType());
             if (pile.HasBackup()) {
                 if (!slot->HasBackup() || !google::protobuf::util::MessageDifferencer::Equals(slot->GetBackup(), pile.GetBackup())) {
@@ -58,14 +65,22 @@ namespace NKikimr {
             }
         }
 
-        NKikimrBridge::TPileRegistry MakeImpliedPileRegistry(const NKikimrConfig::TBridgeConfig& bridgeConfig) {
+        NKikimrBridge::TPileRegistry MakePileNameRegistry(const NKikimrConfig::TBridgeConfig& bridgeConfig) {
             NKikimrBridge::TPileRegistry registry;
             for (const auto& pile : bridgeConfig.GetPiles()) {
-                CopyPileSettings(registry.AddPiles(), pile);
+                registry.AddPiles()->SetName(pile.GetName());
             }
             if (const auto index = GetImplicitPileIndex(bridgeConfig.PilesSize())) {
                 TBridgePileId::FromPileIndex(*index).CopyToProto(&registry,
                     &NKikimrBridge::TPileRegistry::SetImplicitPileId);
+            }
+            return registry;
+        }
+
+        NKikimrBridge::TPileRegistry MakeImpliedPileRegistry(const NKikimrConfig::TBridgeConfig& bridgeConfig) {
+            auto registry = MakePileNameRegistry(bridgeConfig);
+            for (int i = 0; i < bridgeConfig.GetPiles().size(); ++i) {
+                CopyPileSettings(registry.MutablePiles(i), bridgeConfig.GetPiles(i));
             }
             return registry;
         }
@@ -112,6 +127,7 @@ namespace NKikimr {
                     ++freeIndex;
                 }
                 auto *slot = freeIndex < res.PilesSize() ? res.MutablePiles(freeIndex) : res.AddPiles();
+                slot->SetName(pile.GetName());
                 CopyPileSettings(slot, pile);
             }
 

@@ -10,6 +10,7 @@
 #include <ydb/core/protos/blob_depot_config.pb.h>
 #include <ydb/core/protos/s3_settings.pb.h>
 #include <ydb/core/wrappers/fake_storage.h>
+#include <ydb/library/yaml_config/yaml_config_parser.h>
 #endif
 
 #include <util/generic/scope.h>
@@ -39,10 +40,8 @@ namespace {
     }
 
 #if !defined(KIKIMR_DISABLE_S3_OPS) && !defined(_win_)
-    void AddBackupPileToConfig(TEnvironmentSetup& env, const TString& bucket) {
-        auto add = [&](YAML::Node& config) {
-            auto pile = YAML::Load(R"(
-name: pile_3
+    YAML::Node MakeBackupPile(const TString& name, const TString& bucket) {
+        auto pile = YAML::Load(R"(
 type: BACKUP
 backup:
   channel_profiles:
@@ -52,8 +51,14 @@ backup:
     settings: {endpoint: fake.fake, object_key_pattern: bridge}
     async_mode: {max_pending_bytes: 1073741824}
 )");
-            pile["backup"]["s3"]["settings"]["bucket"] = bucket;
-            config["bridge_config"]["piles"].push_back(pile);
+        pile["name"] = name;
+        pile["backup"]["s3"]["settings"]["bucket"] = bucket;
+        return pile;
+    }
+
+    void AddBackupPileToConfig(TEnvironmentSetup& env, const TString& bucket) {
+        auto add = [&](YAML::Node& config) {
+            config["bridge_config"]["piles"].push_back(MakeBackupPile("pile_3", bucket));
             AddPileHosts(config, "pile_3", FirstThirdPileNodeId, LastThirdPileNodeId);
         };
         WaitUntil(env, [&] {
@@ -72,6 +77,50 @@ backup:
 
 Y_UNIT_TEST_SUITE(BridgeAddPile) {
 #if !defined(KIKIMR_DISABLE_S3_OPS) && !defined(_win_)
+    Y_UNIT_TEST(RemoveUnprovisionedBackupAfterBootstrap) {
+        YAML::Node config;
+        auto piles = config["bridge_config"]["piles"];
+        piles.push_back(YAML::Load("{name: pile_1}"));
+        piles.push_back(MakeBackupPile("interior", "interior-backup"));
+        piles.push_back(YAML::Load("{name: pile_2}"));
+        piles.push_back(MakeBackupPile("trailing", "trailing-backup"));
+        TEnvironmentSetup env({
+            .NodeCount = 16,
+            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+            .ConfigPreprocessor = [&](ui32, TNodeWardenConfig& warden) {
+                auto yaml = YAML::Load(warden.StartupConfigYaml);
+                yaml["config"]["bridge_config"] = config["bridge_config"];
+                warden.StartupConfigYaml = TString(YAML::Dump(yaml));
+            },
+            .PrepareRuntime = [&](TTestActorSystem& runtime) {
+                runtime.GetAppDataBridgeConfig() = NYaml::Parse(TString(YAML::Dump(config)), false).GetBridgeConfig();
+            },
+            .LocationGenerator = GetBridgedLocation,
+            .SelfManagementConfig = true,
+            .NumPiles = 4,
+            .AutomaticBootstrap = true,
+        });
+
+        const auto initial = QueryStorageConfig(env);
+        UNIT_ASSERT_VALUES_EQUAL(GetPileStates(initial),
+            "pile_1:SYNCHRONIZED interior:INACTIVE pile_2:SYNCHRONIZED trailing:INACTIVE");
+        const auto& original = initial.GetBlobStorageConfig().GetServiceSet().GetGroups(0).GetBridgeGroupState();
+        UNIT_ASSERT_VALUES_EQUAL(original.PileSize(), 3);
+        UNIT_ASSERT(original.GetPile(1).GetAbsent());
+
+        const auto response = DropPileFromConfig(env, "trailing");
+        UNIT_ASSERT_EQUAL_C(response.GetStatus(), TResult::OK, response.GetErrorReason());
+        const auto updated = QueryStorageConfig(env);
+        UNIT_ASSERT_VALUES_EQUAL(GetPileStates(updated), "pile_1:SYNCHRONIZED interior:INACTIVE pile_2:SYNCHRONIZED");
+        const auto& group = updated.GetBlobStorageConfig().GetServiceSet().GetGroups(0).GetBridgeGroupState();
+        UNIT_ASSERT_VALUES_EQUAL(group.PileSize(), original.PileSize());
+        UNIT_ASSERT(group.GetPile(1).GetAbsent());
+        for (int i : {0, 2}) {
+            UNIT_ASSERT(!group.GetPile(i).GetAbsent());
+            UNIT_ASSERT_VALUES_EQUAL(group.GetPile(i).GetGroupId(), original.GetPile(i).GetGroupId());
+        }
+    }
+
     Y_UNIT_TEST(BackupPileJoinsExportsAndBecomesPrimary) {
         const TString bucket = "bridge-backup-pile";
         const TString secretKey = "bridge-backup-key";
@@ -291,16 +340,15 @@ Y_UNIT_TEST_SUITE(BridgeAddPile) {
         isolated.SetPerPileState(1, NKikimrBridge::TClusterState::DISCONNECTED);
         isolated.SetGeneration(isolated.GetGeneration() + 1);
         // Bound the immediate retries of the fixture's pinned system tablet bootstrappers during the transition.
-        std::vector<std::pair<ui32, std::unique_ptr<IEventHandle>>> deaths;
-        env.Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& event) {
-            if (event->GetTypeRewrite() == TEvTablet::TEvTabletDead::EventType) {
-                const auto tablet = event->Get<TEvTablet::TEvTabletDead>()->TabletID;
-                if (tablet == env.TabletId || tablet == MakeDefaultHiveID()) {
-                    deaths.emplace_back(nodeId, std::move(event));
-                    return false;
-                }
+        TEventHold deaths(env, [&](IEventHandle& event) {
+            if (event.GetTypeRewrite() != TEvTablet::TEvTabletDead::EventType) {
+                return false;
             }
-            return true;
+            const auto tablet = event.Get<TEvTablet::TEvTabletDead>()->TabletID;
+            return tablet == env.TabletId || tablet == MakeDefaultHiveID();
+        });
+        env.Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& event) {
+            return deaths.Filter(nodeId, event);
         };
         Y_DEFER { env.Runtime->FilterFunction = {}; };
         for (ui32 nodeId = 1; nodeId < backupNode; ++nodeId) {
@@ -319,9 +367,7 @@ Y_UNIT_TEST_SUITE(BridgeAddPile) {
 
         waitForBackupConfig(isolated);
         env.Runtime->FilterFunction = {};
-        for (auto& [nodeId, event] : deaths) {
-            env.Runtime->Send(event.release(), nodeId);
-        }
+        deaths.Release();
         // The test fixture pins both system tablet bootstrappers to the lost first node.
         env.Runtime->CreateTestBootstrapper(TTestActorSystem::CreateTestTabletInfo(env.TabletId,
             TTabletTypes::BSController, env.Settings.Erasure.GetErasure(), env.GroupId, 3),

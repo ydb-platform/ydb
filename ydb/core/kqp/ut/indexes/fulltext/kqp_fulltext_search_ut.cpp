@@ -3295,7 +3295,7 @@ Y_UNIT_TEST(NgramScanFallback) {
     UpsertTexts(db);
     auto upsert = db.ExecuteQuery(R"sql(
         UPSERT INTO `/Root/Texts` (Key, Text) VALUES
-            (0, NULL), (1, ""), (2, "unrelated RELEASES!\\ydb"), (500, "ab"),
+            (0, NULL), (1, ""), (2, "unrelated RELEASES!\\ydb a:א\u200D.!\\ abc"u), (500, "ab"),
             (600, "é releaſeſ!\\ydb"u);
     )sql", NQuery::TTxControl::NoTx()).ExtractValueSync();
     UNIT_ASSERT_VALUES_EQUAL_C(upsert.GetStatus(), EStatus::SUCCESS, upsert.GetIssues().ToString());
@@ -3388,6 +3388,23 @@ Y_UNIT_TEST(NgramScanFallback) {
         CompareYson(expected, FormatResultSetYson(scanned.GetResultSet(0)));
         AssertTableStats(scanned, "/Root/Texts", {.ExpectedReads = 9});
         AssertTableStats(scanned, postingTable, {.ExpectedReads = 0});
+
+        const TString like = "Text LIKE $pattern ESCAPE '!'";
+        for (bool hasSafeTerm : {false, true}) {
+            std::string pattern = "%א\u200D.!!\\";
+            pattern += hasSafeTerm ? " abc%" : "%";
+            const auto primary = execute("PRIMARY KEY", like, pattern);
+            const auto result = execute("fulltext_idx", like, pattern);
+            const auto expectedKeys = FormatResultSetYson(primary.GetResultSet(0));
+            CompareYson("[[[2u]]]", expectedKeys);
+            CompareYson(expectedKeys, FormatResultSetYson(result.GetResultSet(0)));
+            if (hasSafeTerm) {
+                AssertTableStats(result, "/Root/Texts", {.ExpectedReads = 1});
+            } else {
+                AssertTableStats(result, "/Root/Texts", {.ExpectedReads = 9});
+                AssertTableStats(result, postingTable, {.ExpectedReads = 0});
+            }
+        }
 
         const TString keywords = "FulltextMatch(Text, $pattern)";
         const auto keyOnly = execute("fulltext_idx", keywords, "cats");

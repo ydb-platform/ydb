@@ -1130,6 +1130,12 @@ namespace NKikimr::NFulltext {
                                      (TVector<TString>{}));
             UNIT_ASSERT_VALUES_EQUAL(BuildLikeSearchTerms("%\"א\"ב def%", analyzers, std::nullopt),
                                      (TVector<TString>{"def"}));
+            for (const auto* mode : {"LIKE", "ILIKE"}) {
+                UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms("%א\u200D.!!\\%", mode, '!', analyzers),
+                                         (TVector<TString>{}));
+                UNIT_ASSERT_VALUES_EQUAL(BuildStringMatchTerms("%א\u200D.!!\\ abc%", mode, '!', analyzers),
+                                         (TVector<TString>{"abc"}));
+            }
 
             analyzers.set_tokenizer(Ydb::Table::FulltextIndexSettings::WHITESPACE);
             analyzers.set_use_filter_stopwords(true);

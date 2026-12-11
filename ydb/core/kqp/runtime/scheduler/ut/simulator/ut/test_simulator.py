@@ -362,3 +362,38 @@ class TestSimulator(unittest.TestCase):
             self.assertEqual(second("at 50"), "ok")
             self.assertRegex(second("avail 1"), "^error .*Unknown query 1.*$")
             self.assertEqual(first("avail 1"), "500")
+
+    def test_extended_protocol_pool_attrs_default_mem_force_and_states(self):
+        self.check_transcript(
+            [
+                ("limits 10 1000", "ok"),
+                # Weighted pools with CPU limit & guarantee
+                ("pool heavy 1000 3.0 8 2", "ok"),
+                ("pool light 1000 1.0 4 1", "ok"),
+                ("query 1 heavy 80", "ok"),
+                ("query 2 light 80", "ok"),
+                ("demand 1 1000", "ok"),
+                ("demand 2 1000", "ok"),
+                # Pool-level default memory consumer without TQuery
+                ("default_mem 10 80", "ok"),
+                ("mem 10 200 0", "ok"),
+                ("update", "ok"),
+                # Remaining 800 split 3:1 -> heavy=600, light=200
+                (
+                    "state_full",
+                    r"ok root:1000:200:2200:200 heavy:8:600:600:600:0:1000 light:2:200:200:200:0:1000 default:0:1000:1000:-1:200:200",
+                ),
+                (
+                    "qstate",
+                    "ok 1:heavy:600:600:0:1000:480 2:light:200:200:0:1000:160 10:default:-1:-1:200:0:600",
+                ),
+                # force_mem overshoots light pool's 200 share unconditionally -> negative avail
+                ("force_mem 2 250", "ok"),
+                ("avail 2", "-90"),
+                ("qstate", "ok 1:heavy:600:600:0:1000:350 2:light:200:200:250:1000:-90 10:default:-1:-1:200:0:350"),
+                ("free 2 50", "ok"),
+                ("query_end 10", "ok"),
+                ("update", "ok"),
+                ("state_full", r"ok root:1000:200:2000:0 heavy:7:750:750:750:0:1000 light:3:250:250:250:200:1000 default:0:1000:1000:-1:0:0"),
+            ]
+        )

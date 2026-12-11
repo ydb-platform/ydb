@@ -2,24 +2,24 @@
 
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/tablet_pipe.h>
+#include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/schemeshard/schemeshard_path.h>
-#include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
-#include <yql/essentials/public/issue/yql_issue_message.h>
-#include <ydb/public/api/protos/ydb_issue_message.pb.h>
-#include <ydb/public/lib/scheme_types/scheme_type_id.h>
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/actors/core/interconnect.h>
 #include <ydb/library/actors/core/log.h>
-#include <library/cpp/retry/retry_policy.h>
+#include <ydb/public/api/protos/ydb_issue_message.pb.h>
+#include <ydb/public/lib/scheme_types/scheme_type_id.h>
 
+#include <library/cpp/retry/retry_policy.h>
 #include <util/generic/guid.h>
 #include <util/generic/utility.h>
 #include <util/random/random.h>
+#include <yql/essentials/public/issue/yql_issue_message.h>
 
 #include <algorithm>
 
@@ -29,22 +29,14 @@ namespace NKikimr {
 
 namespace {
 
-class TTableCreator : public NActors::TActorBootstrapped<TTableCreator> {
-
-using TTableCreatorRetryPolicy = IRetryPolicy<bool>;
+class TTableCreator: public NActors::TActorBootstrapped<TTableCreator> {
+    using TTableCreatorRetryPolicy = IRetryPolicy<bool>;
 
 public:
-    TTableCreator(
-        TVector<TString> pathComponents,
-        TVector<NKikimrSchemeOp::TColumnDescription> columns,
-        TVector<TString> keyColumns,
-        NKikimrServices::EServiceKikimr logService,
-        TMaybe<NKikimrSchemeOp::TTTLSettings> ttlSettings = Nothing(),
-        const TString& database = {},
-        bool isSystemUser = false,
-        TMaybe<NKikimrSchemeOp::TPartitioningPolicy> partitioningPolicy = Nothing(),
-        TMaybe<NACLib::TDiffACL> tableAclDiff = Nothing(),
-        TVector<NKikimrSchemeOp::TIndexDescription> tableIndexes = {},
+    TTableCreator(TVector<TString> pathComponents, TVector<NKikimrSchemeOp::TColumnDescription> columns, TVector<TString> keyColumns,
+        NKikimrServices::EServiceKikimr logService, TMaybe<NKikimrSchemeOp::TTTLSettings> ttlSettings = Nothing(), const TString& database = {},
+        bool isSystemUser = false, TMaybe<NKikimrSchemeOp::TPartitioningPolicy> partitioningPolicy = Nothing(),
+        TMaybe<NACLib::TDiffACL> tableAclDiff = Nothing(), TVector<NKikimrSchemeOp::TIndexDescription> tableIndexes = {},
         TVector<NKikimrSchemeOp::TSequenceDescription> tableSequences = {})
         : PathComponents(std::move(pathComponents))
         , Columns(std::move(columns))
@@ -95,9 +87,9 @@ public:
     }
 
     void CheckTableExistence() {
-        Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(NTableCreator::BuildSchemeCacheNavigateRequest(
-            {PathComponents}, Database
-        ).Release()), IEventHandle::FlagTrackDelivery);
+        auto request = NTableCreator::BuildSchemeCacheNavigateRequest({ PathComponents }, Database);
+        request->ResultSet.front().SyncVersion = TableAclDiff.Defined();
+        Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()), IEventHandle::FlagTrackDelivery);
     }
 
     void RunTableRequest() {
@@ -135,9 +127,8 @@ public:
             case NKikimrSchemeOp::ESchemeOpCreateTable: {
                 TableCreateAttempted = true;
                 const bool useIndexedTable = !TableSequences.empty() || !TableIndexes.empty();
-                auto& modifyScheme = *getModifyScheme(useIndexedTable
-                    ? NKikimrSchemeOp::ESchemeOpCreateIndexedTable
-                    : NKikimrSchemeOp::ESchemeOpCreateTable);
+                auto& modifyScheme =
+                    *getModifyScheme(useIndexedTable ? NKikimrSchemeOp::ESchemeOpCreateIndexedTable : NKikimrSchemeOp::ESchemeOpCreateTable);
 
                 if (useIndexedTable) {
                     auto& indexedTable = *modifyScheme.MutableCreateIndexedTable();
@@ -171,10 +162,8 @@ public:
         Send(MakeTxProxyID(), std::move(request));
     }
 
-    void RunTableModification(
-        const THashMap<ui32, TSysTables::TTableColumnInfo>& existingColumns,
-        TIntrusivePtr<TSecurityObject> securityObject,
-        const TVector<NKikimrSchemeOp::TIndexDescription>& existingIndexes,
+    void RunTableModification(const THashMap<ui32, TSysTables::TTableColumnInfo>& existingColumns,
+        const NSchemeCache::TSchemeCacheNavigate::TDirEntryInfo* self, const TVector<NKikimrSchemeOp::TIndexDescription>& existingIndexes,
         const TVector<NKikimrSchemeOp::TSequenceDescription>& existingSequences)
     {
         if (!TableIndexes.empty() || !TableSequences.empty()) {
@@ -191,10 +180,10 @@ public:
         ExcludeExistingColumns(existingColumns);
         bool aclChanged = false;
 
-        if (TableAclDiff && securityObject) {
-            auto changedObject = *securityObject;
-            changedObject.ApplyDiff(*TableAclDiff);
-            aclChanged = changedObject != *securityObject || (IsSystemUser && securityObject->GetOwnerSID() != BUILTIN_ACL_METADATA);
+        if (TableAclDiff && self) {
+            NACLib::TACL acl(self->Info.GetACL());
+            acl.ApplyDiff(*TableAclDiff);
+            aclChanged = acl.SerializeAsString() != self->Info.GetACL();
         }
 
         if (Columns.empty() && !aclChanged) {
@@ -226,7 +215,7 @@ public:
         using EStatus = NSchemeCache::TSchemeCacheNavigate::EStatus;
         const NSchemeCache::TSchemeCacheNavigate& request = *ev->Get()->Request;
         Y_ABORT_UNLESS(request.ResultSet.size() == 1);
-        const NSchemeCache::TSchemeCacheNavigate::TEntry& result  = request.ResultSet[0];
+        const NSchemeCache::TSchemeCacheNavigate::TEntry& result = request.ResultSet[0];
         if (result.Status != EStatus::Ok) {
             YDB_LOG_DEBUG("Describe failed",
                 {"logPrefix", LogPrefix},
@@ -264,7 +253,7 @@ public:
                     {"logPrefix", LogPrefix},
                     {"columnsCount", result.Columns.size()},
                     {"hasSecurityObject", (result.SecurityObject ? "true" : "false")});
-                RunTableModification(result.Columns, result.SecurityObject, result.Indexes, result.Sequences);
+                RunTableModification(result.Columns, result.Self.Get(), result.Indexes, result.Sequences);
                 break;
         }
     }
@@ -279,9 +268,9 @@ public:
                 [[fallthrough]];
             case NTxProxy::TResultStatus::ExecAlready:
                 if (ssStatus == NKikimrScheme::EStatus::StatusSuccess || ssStatus == NKikimrScheme::EStatus::StatusAlreadyExists) {
-                    if ((ssStatus == NKikimrScheme::EStatus::StatusAlreadyExists
-                            && (!TableIndexes.empty() || !TableSequences.empty()))
-                        || PartialModification)
+                    if ((ssStatus == NKikimrScheme::EStatus::StatusAlreadyExists &&
+                            (TableAclDiff || !TableIndexes.empty() || !TableSequences.empty())) ||
+                        PartialModification)
                     {
                         FallBack();
                     } else {
@@ -297,11 +286,11 @@ public:
             case NTxProxy::TResultStatus::ExecError:
                 if (ssStatus == NKikimrScheme::EStatus::StatusMultipleModifications) {
                     SubscribeOnTransactionOrFallback(ev);
-                // In the process of creating a database, errors of the form may occur -
-                // database doesn't have storage pools at all to create tablet
-                // channels to storage pool binding by profile id
-                // Also, this status is returned when column types mismatch -
-                // need to fallback to rebuild column diff
+                    // In the process of creating a database, errors of the form may occur -
+                    // database doesn't have storage pools at all to create tablet
+                    // channels to storage pool binding by profile id
+                    // Also, this status is returned when column types mismatch -
+                    // need to fallback to rebuild column diff
                 } else if (ssStatus == NKikimrScheme::EStatus::StatusInvalidParameter) {
                     FallBack(true /* long delay */);
                 } else {
@@ -326,7 +315,7 @@ public:
     }
 
     void FallBack(bool longDelay = false) {
-        if (SchemePipeActorId){
+        if (SchemePipeActorId) {
             PipeClientClosedByUs = true;
             NTabletPipe::CloseClient(SelfId(), SchemePipeActorId);
         }
@@ -335,7 +324,8 @@ public:
     }
 
     void SubscribeOnTransactionOrFallback(TEvTxUserProxy::TEvProposeTransactionStatus::TPtr& ev) {
-        const ui64 txId = ev->Get()->Status() == NTxProxy::TResultStatus::ExecInProgress ? ev->Get()->Record.GetTxId() : ev->Get()->Record.GetPathCreateTxId();
+        const ui64 txId =
+            ev->Get()->Status() == NTxProxy::TResultStatus::ExecInProgress ? ev->Get()->Record.GetTxId() : ev->Get()->Record.GetPathCreateTxId();
         if (txId == 0) {
             YDB_LOG_DEBUG("Unable to subscribe to concurrent transaction, falling back",
                 {"logPrefix", LogPrefix});
@@ -401,7 +391,8 @@ public:
     }
 
     void Fail(TEvTxUserProxy::TEvProposeTransactionStatus::TPtr& ev) {
-        TString message = TStringBuilder() << "Failed " << GetOperationType() << " request: " << ev->Get()->Status() << ". Response: " << ev->Get()->Record;
+        TString message = TStringBuilder() << "Failed " << GetOperationType() << " request: " << ev->Get()->Status()
+                                           << ". Response: " << ev->Get()->Record;
         YDB_LOG_ERROR("Failed operation",
             {"logPrefix", LogPrefix},
             {"operation", GetOperationType()},
@@ -429,7 +420,7 @@ public:
     }
 
     void Reply(bool success, const TString& message) {
-        Reply(success, {NYql::TIssue(message)});
+        Reply(success, { NYql::TIssue(message) });
     }
 
     void Reply(bool success, NYql::TIssues issues = {}) {
@@ -444,27 +435,24 @@ public:
         return PathComponents.back();
     }
 
-    bool HasRequestedIndexedSchema(
-        const TVector<NKikimrSchemeOp::TIndexDescription>& existingIndexes,
-        const TVector<NKikimrSchemeOp::TSequenceDescription>& existingSequences) const
-    {
+    bool HasRequestedIndexedSchema(const TVector<NKikimrSchemeOp::TIndexDescription>& existingIndexes,
+        const TVector<NKikimrSchemeOp::TSequenceDescription>& existingSequences) const {
         if (TableIndexes.empty() && TableSequences.empty()) {
             return true;
         }
 
         for (const auto& requiredIndex : TableIndexes) {
-            const auto it = std::find_if(existingIndexes.begin(), existingIndexes.end(),
-                [&](const NKikimrSchemeOp::TIndexDescription& index) {
-                    return index.GetName() == requiredIndex.GetName();
-                });
+            const auto it = std::find_if(existingIndexes.begin(), existingIndexes.end(), [&](const NKikimrSchemeOp::TIndexDescription& index) {
+                return index.GetName() == requiredIndex.GetName();
+            });
             if (it == existingIndexes.end() || !IndexDefinitionsMatch(requiredIndex, *it)) {
                 return false;
             }
         }
 
         for (const auto& requiredSequence : TableSequences) {
-            const auto it = std::find_if(existingSequences.begin(), existingSequences.end(),
-                [&](const NKikimrSchemeOp::TSequenceDescription& sequence) {
+            const auto it =
+                std::find_if(existingSequences.begin(), existingSequences.end(), [&](const NKikimrSchemeOp::TSequenceDescription& sequence) {
                     return sequence.GetName() == requiredSequence.GetName();
                 });
             if (it == existingSequences.end() || !SequenceDefinitionsMatch(requiredSequence, *it)) {
@@ -490,9 +478,7 @@ private:
         return true;
     }
 
-    static bool IndexDefinitionsMatch(
-        const NKikimrSchemeOp::TIndexDescription& required,
-        const NKikimrSchemeOp::TIndexDescription& existing)
+    static bool IndexDefinitionsMatch(const NKikimrSchemeOp::TIndexDescription& required, const NKikimrSchemeOp::TIndexDescription& existing)
     {
         if (required.GetType() != existing.GetType()) {
             return false;
@@ -507,44 +493,40 @@ private:
             return false;
         }
         if (required.GetSpecializedIndexDescriptionCase() != existing.GetSpecializedIndexDescriptionCase()) {
-            if (required.GetSpecializedIndexDescriptionCase()
-                != NKikimrSchemeOp::TIndexDescription::SPECIALIZEDINDEXDESCRIPTION_NOT_SET)
+            if (required.GetSpecializedIndexDescriptionCase() != NKikimrSchemeOp::TIndexDescription::SPECIALIZEDINDEXDESCRIPTION_NOT_SET)
             {
                 return false;
             }
         } else {
             switch (required.GetSpecializedIndexDescriptionCase()) {
                 case NKikimrSchemeOp::TIndexDescription::kVectorIndexKmeansTreeDescription:
-                    if (required.GetVectorIndexKmeansTreeDescription().SerializeAsString()
-                        != existing.GetVectorIndexKmeansTreeDescription().SerializeAsString())
+                    if (required.GetVectorIndexKmeansTreeDescription().SerializeAsString() !=
+                        existing.GetVectorIndexKmeansTreeDescription().SerializeAsString())
                     {
                         return false;
                     }
                     break;
                 case NKikimrSchemeOp::TIndexDescription::kHnswIndexDescription:
-                    if (required.GetHnswIndexDescription().SerializeAsString()
-                        != existing.GetHnswIndexDescription().SerializeAsString())
+                    if (required.GetHnswIndexDescription().SerializeAsString() != existing.GetHnswIndexDescription().SerializeAsString())
                     {
                         return false;
                     }
                     break;
                 case NKikimrSchemeOp::TIndexDescription::kFulltextIndexDescription:
-                    if (required.GetFulltextIndexDescription().SerializeAsString()
-                        != existing.GetFulltextIndexDescription().SerializeAsString())
+                    if (required.GetFulltextIndexDescription().SerializeAsString() != existing.GetFulltextIndexDescription().SerializeAsString())
                     {
                         return false;
                     }
                     break;
                 case NKikimrSchemeOp::TIndexDescription::kBloomFilterDescription:
-                    if (required.GetBloomFilterDescription().SerializeAsString()
-                        != existing.GetBloomFilterDescription().SerializeAsString())
+                    if (required.GetBloomFilterDescription().SerializeAsString() != existing.GetBloomFilterDescription().SerializeAsString())
                     {
                         return false;
                     }
                     break;
                 case NKikimrSchemeOp::TIndexDescription::kBloomNGrammFilterDescription:
-                    if (required.GetBloomNGrammFilterDescription().SerializeAsString()
-                        != existing.GetBloomNGrammFilterDescription().SerializeAsString())
+                    if (required.GetBloomNGrammFilterDescription().SerializeAsString() !=
+                        existing.GetBloomNGrammFilterDescription().SerializeAsString())
                     {
                         return false;
                     }
@@ -555,14 +537,13 @@ private:
         }
 
         if (!required.GetIndexImplTableDescriptions().empty()) {
-            if (required.GetIndexImplTableDescriptions().size()
-                != existing.GetIndexImplTableDescriptions().size())
+            if (required.GetIndexImplTableDescriptions().size() != existing.GetIndexImplTableDescriptions().size())
             {
                 return false;
             }
             for (int i = 0; i < required.GetIndexImplTableDescriptions().size(); ++i) {
-                if (required.GetIndexImplTableDescriptions(i).SerializeAsString()
-                    != existing.GetIndexImplTableDescriptions(i).SerializeAsString())
+                if (required.GetIndexImplTableDescriptions(i).SerializeAsString() !=
+                    existing.GetIndexImplTableDescriptions(i).SerializeAsString())
                 {
                     return false;
                 }
@@ -573,13 +554,12 @@ private:
     }
 
     static bool SequenceDefinitionsMatch(
-        const NKikimrSchemeOp::TSequenceDescription& required,
-        const NKikimrSchemeOp::TSequenceDescription& existing)
+        const NKikimrSchemeOp::TSequenceDescription& required, const NKikimrSchemeOp::TSequenceDescription& existing)
     {
-#define REQUIRE_MATCHING_SEQUENCE_FIELD(field) \
-        if (required.Has##field() && required.Get##field() != existing.Get##field()) { \
-            return false; \
-        }
+#define REQUIRE_MATCHING_SEQUENCE_FIELD(field)                                     \
+    if (required.Has##field() && required.Get##field() != existing.Get##field()) { \
+        return false;                                                              \
+    }
 
         REQUIRE_MATCHING_SEQUENCE_FIELD(MinValue);
         REQUIRE_MATCHING_SEQUENCE_FIELD(MaxValue);
@@ -595,8 +575,7 @@ private:
         return true;
     }
 
-    static NKikimrSchemeOp::TIndexCreationConfig ToIndexCreationConfig(
-        const NKikimrSchemeOp::TIndexDescription& index)
+    static NKikimrSchemeOp::TIndexCreationConfig ToIndexCreationConfig(const NKikimrSchemeOp::TIndexDescription& index)
     {
         NKikimrSchemeOp::TIndexCreationConfig config;
         config.SetName(index.GetName());
@@ -604,18 +583,14 @@ private:
         if (index.HasState()) {
             config.SetState(index.GetState());
         }
-        config.MutableKeyColumnNames()->Assign(
-            index.GetKeyColumnNames().begin(), index.GetKeyColumnNames().end());
-        config.MutableDataColumnNames()->Assign(
-            index.GetDataColumnNames().begin(), index.GetDataColumnNames().end());
+        config.MutableKeyColumnNames()->Assign(index.GetKeyColumnNames().begin(), index.GetKeyColumnNames().end());
+        config.MutableDataColumnNames()->Assign(index.GetDataColumnNames().begin(), index.GetDataColumnNames().end());
         config.MutableIndexImplTableDescriptions()->Assign(
-            index.GetIndexImplTableDescriptions().begin(),
-            index.GetIndexImplTableDescriptions().end());
+            index.GetIndexImplTableDescriptions().begin(), index.GetIndexImplTableDescriptions().end());
 
         switch (index.GetSpecializedIndexDescriptionCase()) {
             case NKikimrSchemeOp::TIndexDescription::kVectorIndexKmeansTreeDescription:
-                *config.MutableVectorIndexKmeansTreeDescription() =
-                    index.GetVectorIndexKmeansTreeDescription();
+                *config.MutableVectorIndexKmeansTreeDescription() = index.GetVectorIndexKmeansTreeDescription();
                 break;
             case NKikimrSchemeOp::TIndexDescription::kHnswIndexDescription:
                 *config.MutableHnswIndexDescription() = index.GetHnswIndexDescription();
@@ -627,8 +602,7 @@ private:
                 *config.MutableBloomFilterDescription() = index.GetBloomFilterDescription();
                 break;
             case NKikimrSchemeOp::TIndexDescription::kBloomNGrammFilterDescription:
-                *config.MutableBloomNGrammFilterDescription() =
-                    index.GetBloomNGrammFilterDescription();
+                *config.MutableBloomNGrammFilterDescription() = index.GetBloomNGrammFilterDescription();
                 break;
             default:
                 break;
@@ -684,10 +658,6 @@ private:
         auto& acl = *modifyScheme.MutableModifyACL();
         acl.SetName(TableName());
         acl.SetDiffACL(TableAclDiff->SerializeAsString());
-
-        if (IsSystemUser) {
-            acl.SetNewOwner(BUILTIN_ACL_METADATA);
-        }
     }
 
     void ExcludeExistingColumns(const THashMap<ui32, TSysTables::TTableColumnInfo>& existingColumns) {
@@ -722,7 +692,6 @@ private:
                 {"exists", columns});
         }
 
-
         Columns = std::move(filteredColumns);
     }
 
@@ -739,13 +708,11 @@ private:
 
     static TTableCreatorRetryPolicy::IRetryState::TPtr CreateRetryState() {
         return TTableCreatorRetryPolicy::GetExponentialBackoffPolicy(
-                  [](bool longDelay){return longDelay ? ERetryErrorClass::LongRetry : ERetryErrorClass::ShortRetry;}
-                , TDuration::MilliSeconds(100)
-                , TDuration::MilliSeconds(300)
-                , TDuration::Seconds(1)
-                , std::numeric_limits<size_t>::max()
-                , TDuration::Seconds(10)
-            )->CreateRetryState();
+            [](bool longDelay) {
+                return longDelay ? ERetryErrorClass::LongRetry : ERetryErrorClass::ShortRetry;
+            }, TDuration::MilliSeconds(100), TDuration::MilliSeconds(300), TDuration::Seconds(1), std::numeric_limits<size_t>::max(),
+            TDuration::Seconds(10))
+            ->CreateRetryState();
     }
 
     const TVector<TString> PathComponents;
@@ -769,11 +736,12 @@ private:
     TTableCreatorRetryPolicy::IRetryState::TPtr RetryState;
 };
 
-} // namespace
+}   // namespace
 
 namespace NTableCreator {
 
-THolder<NSchemeCache::TSchemeCacheNavigate> BuildSchemeCacheNavigateRequest(const TVector<TVector<TString>>& pathsComponents, const TString& database, TIntrusiveConstPtr<NACLib::TUserToken> userToken) {
+THolder<NSchemeCache::TSchemeCacheNavigate> BuildSchemeCacheNavigateRequest(
+    const TVector<TVector<TString>>& pathsComponents, const TString& database, TIntrusiveConstPtr<NACLib::TUserToken> userToken) {
     auto request = MakeHolder<NSchemeCache::TSchemeCacheNavigate>();
     auto databasePath = SplitPath(database);
     request->DatabaseName = database;
@@ -863,25 +831,16 @@ STRICT_STFUNC(TMultiTableCreator::StateFunc,
     hFunc(TEvTableCreator::TEvCreateTableResponse, Handle);
 );
 
-} // namespace NTableCreator
+}   // namespace NTableCreator
 
-NActors::IActor* CreateTableCreator(
-    TVector<TString> pathComponents,
-    TVector<NKikimrSchemeOp::TColumnDescription> columns,
-    TVector<TString> keyColumns,
-    NKikimrServices::EServiceKikimr logService,
-    TMaybe<NKikimrSchemeOp::TTTLSettings> ttlSettings,
-    const TString& database,
-    bool isSystemUser,
-    TMaybe<NKikimrSchemeOp::TPartitioningPolicy> partitioningPolicy,
-    TMaybe<NACLib::TDiffACL> tableAclDiff,
-    TVector<NKikimrSchemeOp::TIndexDescription> tableIndexes,
+NActors::IActor* CreateTableCreator(TVector<TString> pathComponents, TVector<NKikimrSchemeOp::TColumnDescription> columns,
+    TVector<TString> keyColumns, NKikimrServices::EServiceKikimr logService, TMaybe<NKikimrSchemeOp::TTTLSettings> ttlSettings,
+    const TString& database, bool isSystemUser, TMaybe<NKikimrSchemeOp::TPartitioningPolicy> partitioningPolicy,
+    TMaybe<NACLib::TDiffACL> tableAclDiff, TVector<NKikimrSchemeOp::TIndexDescription> tableIndexes,
     TVector<NKikimrSchemeOp::TSequenceDescription> tableSequences)
 {
-    return new TTableCreator(std::move(pathComponents), std::move(columns),
-        std::move(keyColumns), logService, std::move(ttlSettings), database,
-        isSystemUser, std::move(partitioningPolicy), std::move(tableAclDiff),
-        std::move(tableIndexes), std::move(tableSequences));
+    return new TTableCreator(std::move(pathComponents), std::move(columns), std::move(keyColumns), logService, std::move(ttlSettings), database,
+        isSystemUser, std::move(partitioningPolicy), std::move(tableAclDiff), std::move(tableIndexes), std::move(tableSequences));
 }
 
-} // namespace NKikimr
+}   // namespace NKikimr

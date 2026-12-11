@@ -1,4 +1,5 @@
 #include "export/export.h"
+#include <ydb/core/driver_lib/federated_query/grpc/grpc_factory.h>
 #include <ydb/core/driver_lib/run/main.h>
 #include <ydb/core/security/ticket_parser.h>
 #include <ydb/core/security/token_manager/token_manager.h>
@@ -29,6 +30,7 @@ int main(int argc, char **argv) {
     factories->SchemeOperationFactory.reset(NKikimr::NSchemeShard::DefaultOperationFactory());
     factories->SqlBackupProvider.reset(NKikimr::NSchemeShard::NSqlBackup::CreateProvider());
     factories->SystemViewScanFactory.reset(NKikimr::NSysView::CreateSystemViewScanFactory());
+    factories->FederatedQueryGrpcServicesFactory.reset(NKikimr::CreateFederatedQueryGrpcServicesFactory());
     factories->ConfigSwissKnife = NKikimr::NYamlConfig::CreateDefaultConfigSwissKnife();
     factories->TransferWriterFactory = std::make_shared<NKikimr::NReplication::NTransfer::TTransferWriterFactory>();
 

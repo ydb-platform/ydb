@@ -13,7 +13,7 @@ namespace NKikimr::NStorage {
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
     static bool UsesDataCenterQuorum(const NKikimrBlobStorage::TStorageConfig& config) {
-        return config.GetDataCenterQuorumVersion() == 1 && config.GetGeneration() && !config.HasClusterState();
+        return config.GetDataCenterQuorumEnabled() && config.GetGeneration() && !config.HasClusterState();
     }
 
     static THashMap<TBridgePileId, THashMap<TString, std::tuple<ui32, ui32>>> PrepareStatusMap(

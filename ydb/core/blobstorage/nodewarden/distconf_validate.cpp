@@ -202,7 +202,7 @@ namespace NKikimr::NStorage {
         if (current.HasDataCenterStates() && !proposed.HasDataCenterStates()) {
             return "DC state snapshot cannot be removed";
         }
-        if (current.GetDataCenterQuorumVersion() || proposed.GetDataCenterQuorumVersion()) {
+        if (current.GetDataCenterQuorumEnabled() || proposed.GetDataCenterQuorumEnabled()) {
             const auto equals = google::protobuf::util::MessageDifferencer::Equals;
             if (!equals(current.GetStateStorageConfig(), proposed.GetStateStorageConfig())
                     || !equals(current.GetStateStorageBoardConfig(), proposed.GetStateStorageBoardConfig())
@@ -219,7 +219,7 @@ namespace NKikimr::NStorage {
                 }
             }
         }
-        if (current.GetDataCenterQuorumVersion() && !proposed.GetDataCenterQuorumVersion()
+        if (current.GetDataCenterQuorumEnabled() && !proposed.GetDataCenterQuorumEnabled()
                 && std::ranges::any_of(proposed.GetDataCenterStates().GetDataCenter(), [](const auto& dc) {
                     return dc.GetState() == NKikimrBlobStorage::TDataCenterState::EXCLUDED;
                 })) {
@@ -554,11 +554,10 @@ namespace NKikimr::NStorage {
     }
 
     std::optional<TString> ValidateConfig(const NKikimrBlobStorage::TStorageConfig& config) {
-        if (config.GetDataCenterQuorumVersion() && (config.GetDataCenterQuorumVersion() != 1
-                || !config.HasDataCenterStates() || config.HasClusterState())) {
-            return "Invalid data center quorum policy";
-        }
-        if (config.GetDataCenterQuorumVersion()) {
+        if (config.GetDataCenterQuorumEnabled()) {
+            if (!config.HasDataCenterStates() || config.HasClusterState()) {
+                return "Invalid data center quorum policy";
+            }
             if (auto error = ValidateDataCenterStateStorage(config)) {
                 return error;
             }

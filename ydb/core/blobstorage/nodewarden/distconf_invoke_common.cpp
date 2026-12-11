@@ -325,7 +325,7 @@ namespace NKikimr::NStorage {
         const NKikimrBlobStorage::TStorageConfig& proposed = request->GetConfig();
         std::expected<TDataCenterStates, TString> before = ParseDataCenterStates(current.GetDataCenterStates());
         std::expected<TDataCenterStates, TString> after = ParseDataCenterStates(proposed.GetDataCenterStates());
-        if (current.GetDataCenterQuorumVersion() != proposed.GetDataCenterQuorumVersion()
+        if (current.GetDataCenterQuorumEnabled() != proposed.GetDataCenterQuorumEnabled()
                 || current.HasDataCenterStates() != proposed.HasDataCenterStates()
                 || !before || !after || *before != *after) {
             throw TExError() << "Use ApplyDataCenterStates to change DC availability";

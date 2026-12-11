@@ -456,7 +456,7 @@ Y_UNIT_TEST_SUITE(TDistconfNodeRoleTest) {
 
         exclude("dc-3");
         UNIT_ASSERT(HasQuorum(config, {1, 2})); // Old DC policies use the ordinary node quorum.
-        config.SetDataCenterQuorumVersion(1);
+        config.SetDataCenterQuorumEnabled(true);
         UNIT_ASSERT(!HasQuorum(config, {1, 2, 3}));
         UNIT_ASSERT(HasQuorum(config, {1, 2, 4, 6}));
         UNIT_ASSERT(!quorum(disks({1, 2, 3, 4}))); // B has one of three drives. C cannot vote for B.
@@ -475,7 +475,7 @@ Y_UNIT_TEST_SUITE(TDistconfNodeRoleTest) {
         auto wrongGuid = disks({1, 4});
         std::get<2>(wrongGuid.front()) = 42;
         UNIT_ASSERT(!quorum(wrongGuid));
-        config.SetDataCenterQuorumVersion(0);
+        config.SetDataCenterQuorumEnabled(false);
         UNIT_ASSERT(!HasQuorum(config, {1, 4}));
     }
 
@@ -4757,11 +4757,11 @@ selector_config: []
         dc->SetName("dc-3");
         dc->SetState(TRole::EXCLUDED);
         UNIT_ASSERT(NStorage::ApplyStaticDataCenterStates(&prepared, states));
-        prepared.SetDataCenterQuorumVersion(1);
+        prepared.SetDataCenterQuorumEnabled(true);
         NStorage::TDistributedConfigKeeper::UpdateFingerprint(&prepared);
         auto rejoin = MakeNextConfig(prepared, 3);
         UNIT_ASSERT(NStorage::ApplyStaticDataCenterStates(&rejoin, {}));
-        rejoin.SetDataCenterQuorumVersion(0);
+        rejoin.SetDataCenterQuorumEnabled(false);
         NStorage::TDistributedConfigKeeper::UpdateFingerprint(&rejoin);
         for (bool dc2Voted : {false, true}) {
             auto responses = MakeCollectedConfigs(fixture.Config);
@@ -4832,7 +4832,7 @@ selector_config: []
         auto *group = published.MutableBlobStorageConfig()->MutableServiceSet()->MutableGroups(0);
         group->SetMirror3dcState(NKikimrBlobStorage::TGroupState::DC_FAILURE_INV1);
         group->MutableRings(2)->SetState(TRole::EXCLUDED);
-        published.SetDataCenterQuorumVersion(scenario == EDataCenterRecoveryTest::Unprepared ? 0 : 1);
+        published.SetDataCenterQuorumEnabled(scenario != EDataCenterRecoveryTest::Unprepared);
         if (scenario == EDataCenterRecoveryTest::ConflictingCommit) {
             published.SetGeneration(fixture.Config.GetGeneration());
         }
@@ -13200,7 +13200,7 @@ Y_UNIT_TEST_SUITE(TDistconfGenerateConfigTest) {
         }
 
         const auto all = BuildStateStorageInfo(ss);
-        config.SetDataCenterQuorumVersion(1);
+        config.SetDataCenterQuorumEnabled(true);
         auto exclude = [&](const char* dc) {
             auto* item = config.MutableDataCenterStates()->AddDataCenter();
             item->SetName(dc);

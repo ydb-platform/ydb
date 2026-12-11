@@ -23,7 +23,7 @@ namespace NKikimr::NStorage {
 
     static bool RequiresPreviousDataCenterQuorum(const NKikimrBlobStorage::TStorageConfig& config) {
         const auto& parent = config.GetPrevConfig();
-        return (config.GetDataCenterQuorumVersion() || parent.GetDataCenterQuorumVersion()) && !parent.GetSingleDataCenterFailover();
+        return (config.GetDataCenterQuorumEnabled() || parent.GetDataCenterQuorumEnabled()) && !parent.GetSingleDataCenterFailover();
     }
 
     void TDistributedConfigKeeper::UpdateQuorums() {
@@ -392,7 +392,7 @@ namespace NKikimr::NStorage {
                 }
                 // A legacy voter might have persisted the bytes without understanding the quorum.
                 // A recovery collect must not turn a rejected activation into a chosen configuration.
-                if (!isCommitted && (config.GetDataCenterQuorumVersion() || config.GetPrevConfig().GetDataCenterQuorumVersion())
+                if (!isCommitted && (config.GetDataCenterQuorumEnabled() || config.GetPrevConfig().GetDataCenterQuorumEnabled())
                         && std::ranges::any_of(item.GetDisks(), [&](const auto& disk) {
                         return !capableNodes.contains(TNodeIdentifier(disk.GetNodeId()));
                     })) {
@@ -906,7 +906,7 @@ namespace NKikimr::NStorage {
             if (item.GetCommit() != proposition.Committing || item.GetStatus() != TEvGather::TProposeStorageConfig::ACCEPTED) {
                 continue;
             }
-            if ((proposition.StorageConfig.GetDataCenterQuorumVersion() || proposition.Base->GetDataCenterQuorumVersion())
+            if ((proposition.StorageConfig.GetDataCenterQuorumEnabled() || proposition.Base->GetDataCenterQuorumEnabled())
                     && !item.GetSupportsDataCenterQuorum()) {
                 continue;
             }
@@ -1130,7 +1130,7 @@ namespace NKikimr::NStorage {
                 const bool duplicate = proposed.GetGeneration() && LocalCommittedStorageConfig
                     && proposedMeta == TStorageConfigMeta(*StorageConfig)
                     && proposedMeta == TStorageConfigMeta(*LocalCommittedStorageConfig);
-                if ((StorageConfig->GetDataCenterQuorumVersion() || proposed.GetDataCenterQuorumVersion())
+                if ((StorageConfig->GetDataCenterQuorumEnabled() || proposed.GetDataCenterQuorumEnabled())
                         && !request.GetSupportsDataCenterQuorum()) {
                     // A legacy root would count disks in excluded DCs using its old quorum rules.
                     auto *status = task.Response.MutableProposeStorageConfig()->AddStatus();
@@ -1587,7 +1587,7 @@ namespace NKikimr::NStorage {
             }
 
             SetStorageConfigParent(*configToPropose, *propositionBase);
-            if (!mindPrev && propositionBase->GetDataCenterQuorumVersion() && configToPropose->GetDataCenterQuorumVersion()) {
+            if (!mindPrev && propositionBase->GetDataCenterQuorumEnabled() && configToPropose->GetDataCenterQuorumEnabled()) {
                 configToPropose->MutablePrevConfig()->SetSingleDataCenterFailover(true);
             }
             UpdateFingerprint(configToPropose);

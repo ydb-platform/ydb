@@ -50,11 +50,11 @@ namespace NKikimr::NStorage {
             Y_ENSURE(after, "Cannot exclude the last data center");
 
             TDataCenterChange change{.Next = base};
-            change.SingleSurvivor = base.GetDataCenterQuorumVersion() == 1 && before == 2 && after == 1;
+            change.SingleSurvivor = base.GetDataCenterQuorumEnabled() && before == 2 && after == 1;
             change.Changed = ApplyStaticDataCenterStates(&change.Next, SerializeDataCenterStates(*states));
-            const ui32 version = static_cast<size_t>(after) < dataCenters.size() ? 1 : 0;
-            change.Changed |= version != base.GetDataCenterQuorumVersion();
-            change.Next.SetDataCenterQuorumVersion(version);
+            const bool quorumEnabled = static_cast<size_t>(after) < dataCenters.size();
+            change.Changed |= quorumEnabled != base.GetDataCenterQuorumEnabled();
+            change.Next.SetDataCenterQuorumEnabled(quorumEnabled);
             return change;
         }
     }
@@ -133,7 +133,7 @@ namespace NKikimr::NStorage {
             if (!change.Changed) {
                 return StartDataCenterReconciliation(recovered);
             }
-            if ((!base->GetDataCenterQuorumVersion() && change.Next.GetDataCenterQuorumVersion()) || !command.GetFailed()) {
+            if ((!base->GetDataCenterQuorumEnabled() && change.Next.GetDataCenterQuorumEnabled()) || !command.GetFailed()) {
                 THashSet<TNodeIdentifier> capable;
                 for (const auto& item : collected->GetNodes()) {
                     if (!item.GetSupportsDataCenterQuorum() && item.NodeIdsSize()) {

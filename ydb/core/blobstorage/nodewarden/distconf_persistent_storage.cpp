@@ -151,7 +151,7 @@ namespace NKikimr::NStorage {
         NKikimrBlobStorage::TStorageConfig prev;
         prev.SetGeneration(parent.GetGeneration());
         prev.SetFingerprint(parent.GetFingerprint());
-        prev.SetDataCenterQuorumVersion(parent.GetDataCenterQuorumVersion());
+        prev.SetDataCenterQuorumEnabled(parent.GetDataCenterQuorumEnabled());
         if (parent.GetSelfManagementConfig().GetEnableDistconfCommitBarrier()) {
             prev.MutableSelfManagementConfig()->SetEnableDistconfCommitBarrier(true);
         }

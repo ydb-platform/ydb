@@ -13,7 +13,7 @@
 
 namespace NKikimr::NStorage {
     std::optional<TString> ApplyDataCenterStateStorage(const NKikimrBlobStorage::TStorageConfig& config, TStateStorageInfo& info) {
-        if (!config.GetDataCenterQuorumVersion()) {
+        if (!config.GetDataCenterQuorumEnabled()) {
             return {};
         }
         THashSet<TString> excluded;
@@ -77,7 +77,7 @@ namespace NKikimr::NStorage {
     }
 
     std::optional<TString> ValidateDataCenterStateStorage(const NKikimrBlobStorage::TStorageConfig& config) {
-        if (config.GetDataCenterQuorumVersion()) {
+        if (config.GetDataCenterQuorumEnabled()) {
             for (const auto* ss : {&config.GetStateStorageConfig(), &config.GetStateStorageBoardConfig(), &config.GetSchemeBoardConfig()}) {
                 if (auto error = NConfig::ValidateStateStorageConfigLayout("State Storage", *ss)) {
                     return error;

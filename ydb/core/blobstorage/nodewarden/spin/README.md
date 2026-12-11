@@ -8,10 +8,12 @@ python3 ydb/core/blobstorage/nodewarden/spin/config_versions/check_tree.py --dec
 python3 ydb/core/blobstorage/nodewarden/spin/silent_parent/check.py --timeout 90
 python3 ydb/core/blobstorage/nodewarden/spin/run_three_node.py --suite baseline
 python3 ydb/core/blobstorage/nodewarden/spin/test_spin_runner.py
+python3 ydb/core/blobstorage/nodewarden/spin/fixed_voters/model.py
 ```
 
 | Model | Scope |
 |---|---|
+| [Fixed voters](fixed_voters/README.md) | Proposed protocol for root turnover, checkpoints and publication on a fixed set of voters. |
 | [Configuration versions](config_versions/README.md) | Recovery, persistence, Replace, refill, old/new rules; separate admission checks. |
 | [Tree](three_node_convergence.pml) | Three-node bindings, quorum, timeout and disconnect fencing; `CONFIG_VERSIONS=1` adds configuration operations. |
 | [Silent parent](silent_parent/README.md) | Heartbeat, rebinding, late callbacks and one queued bridge-proposal history. |

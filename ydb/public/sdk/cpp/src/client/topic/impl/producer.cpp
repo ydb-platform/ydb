@@ -751,7 +751,7 @@ bool TProducer::TEventsWorker::TransferEventsToOutputQueue() {
         }
         Producer->MessagesWritten++;
         if (Producer->WriterMetrics) {
-            Producer->WriterMetrics->OnCompleted(&messagesWorker->GetFrontInFlightMessage());
+            Producer->WriterMetrics->OnCompleted(messagesWorker->GetFrontInFlightMessage().FirstHandOffAt);
         }
         messagesWorker->HandleAck();
     };
@@ -1269,7 +1269,9 @@ void TProducer::TMessagesWorker::DoWork() {
                 }
 
                 Producer->Metrics.AddWriteLag((TInstant::Now() - head->CreateTimestamp.value_or(TInstant::Now())).MilliSeconds());
-                if (Producer->WriterMetrics) { Producer->WriterMetrics->OnFirstHandOff(&*head); }
+                if (Producer->WriterMetrics) {
+                    Producer->WriterMetrics->OnHandOff(head->FirstHandOffAt);
+                }
                 head->Sent = true;
                 messages.pop_front();
             }

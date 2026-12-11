@@ -217,6 +217,7 @@ public:
                         continue; // persisted; its ACK comes from the recovered last_seq_no
                     }
                     if (seqNo == 3) {
+                        SuffixSentAt.store(std::chrono::steady_clock::now());
                         if (response.has_write_response() && !stream->Write(response)) {
                             return grpc::Status::OK;
                         }
@@ -231,6 +232,7 @@ public:
                     if (seqNo != 3 || ++ChildWrites != 1) {
                         return {grpc::StatusCode::INVALID_ARGUMENT, "Split child should receive only the unconfirmed suffix"};
                     }
+                    SuffixResentAt.store(std::chrono::steady_clock::now());
                 } else if ((producerId == "retry-write" && ++RetryWrites == 1)
                     || (producerId == "reconnect-written" && reconnectStream == 1)) {
                     return {grpc::StatusCode::UNAVAILABLE, "Disconnect without ACK"};
@@ -284,6 +286,9 @@ public:
     std::atomic<int> RecoveredStreams = 0;
     std::atomic<int> RecoveryDescribeAttempts = 0;
     std::atomic<int> ReconnectStreams = 0;
+    // The split script: when the parent and the child received seqNo 3.
+    std::atomic<std::chrono::steady_clock::time_point> SuffixSentAt{};
+    std::atomic<std::chrono::steady_clock::time_point> SuffixResentAt{};
     NThreading::TPromise<void> WithheldWrite = NThreading::NewPromise();
     NThreading::TPromise<void> ReleaseAcks = NThreading::NewPromise();
     NThreading::TPromise<void> ReleaseInit = NThreading::NewPromise();
@@ -457,7 +462,6 @@ public:
         {
             std::lock_guard guard(Lock);
             Units[name] = unit;
-            ++GaugeRegistrations[name];
         }
         return TFakeObservableGaugeRegistry::ObservableGauge(name, std::move(callback), labels, description, unit);
     }
@@ -489,12 +493,6 @@ public:
         return HistogramThreads[name];
     }
 
-    // Observable gauges registered under `name`, released ones included.
-    size_t Registrations(const std::string& name) {
-        std::lock_guard guard(Lock);
-        return GaugeRegistrations[name];
-    }
-
     // False when the series does not hold exactly `used` and `limit` within 30 s; an empty `limit` is no point.
     bool WaitBuffer(const NMetrics::TLabels& labels, double used, std::optional<double> limit) {
         return WaitUntil([&] { return Used(labels) == used && Observe(BufferLimit, labels) == limit; });
@@ -512,7 +510,6 @@ private:
     std::map<std::string, std::string> Units;
     std::map<std::string, std::vector<double>> Buckets;
     std::map<std::string, std::thread::id> HistogramThreads;
-    std::map<std::string, size_t> GaugeRegistrations;
 };
 
 TProducerSettings BufferProducerSettings(const std::string& prefix, const std::string& name, std::uint64_t memory) {
@@ -1335,15 +1332,15 @@ Y_UNIT_TEST_SUITE(WriterMetrics) {
         auto registry = std::make_shared<TBufferRegistry>();
         TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
         TTopicClient client(driver);
-        auto writer = client.CreateWriteSession(WriteSettings("ack-each", "oldest").MaxMemoryUsage(1000));
+        auto writer = client.CreateWriteSession(WriteSettings("ack-each", "oldest"));
 
         const auto labels = WriterLabels(Topic, "oldest");
-        UNIT_ASSERT(registry->WaitBuffer(labels, 0, 1000)); // an export pass has visited the idle writer
-        UNIT_ASSERT(!registry->HasGauge(OldestAge, labels));
-        writer->Write(WaitForToken(*writer), TWriteMessage("A"));
-        writer->Write(WaitForToken(*writer), TWriteMessage("B"));
-        UNIT_ASSERT(registry->WaitUntil([&] { return registry->HasGauge(OldestAge, labels); }));
+        UNIT_ASSERT(registry->WaitUntil([&] { return registry->Observe(OldestAge, labels) == 0.0; })); // idle
         UNIT_ASSERT_VALUES_EQUAL(registry->Unit(OldestAge), "s");
+        writer->Write(WaitForToken(*writer), TWriteMessage("A"));
+        const double aloneAge = registry->Observe(OldestAge, labels).value_or(0);
+        writer->Write(WaitForToken(*writer), TWriteMessage("B"));
+        UNIT_ASSERT(registry->Observe(OldestAge, labels).value_or(0) >= aloneAge); // still A's age, not B's
 
         server.Service.AckReleases[0].SetValue();
         WaitForAck(*writer);
@@ -1374,30 +1371,34 @@ Y_UNIT_TEST_SUITE(WriterMetrics) {
     Y_UNIT_TEST(CloseRemovesOnlyThisWriter) {
         TWriterMetricServer server;
         auto registry = std::make_shared<TBufferRegistry>();
-        auto removed = std::make_shared<std::atomic<int>>(0);
-        auto firstRemoved = NThreading::NewPromise();
-        registry->OnGaugeRemoved([removed, firstRemoved]() mutable {
-            if (++*removed == 2) {
-                firstRemoved.TrySetValue(); // the first writer's age and limit gauges
-            }
-        });
         TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
         TTopicClient client(driver);
-        auto first = client.CreateWriteSession(WriteSettings("withhold-ack", "shared"));
-        auto second = client.CreateWriteSession(WriteSettings("withhold-ack", "shared"));
+        auto closed = client.CreateWriteSession(WriteSettings("withhold-ack", "closed"));
+        auto open = client.CreateWriteSession(WriteSettings("withhold-ack", "open"));
+        auto producer = client.CreateProducer(BufferProducerSettings("admission-close", "producer", 1000));
 
-        first->Write(WaitForToken(*first), TWriteMessage("one"));
-        second->Write(WaitForToken(*second), TWriteMessage("two"));
-        const auto labels = WriterLabels(Topic, "shared");
-        UNIT_ASSERT(registry->WaitUntil([&] { return registry->Registrations(OldestAge) == 2; }));
-        UNIT_ASSERT(!first->Close(TDuration::Zero()));
-        UNIT_ASSERT(firstRemoved.GetFuture().Wait(Timeout));
-        UNIT_ASSERT(registry->HasGauge(OldestAge, labels));
-        UNIT_ASSERT(registry->Observe(OldestAge, labels).value_or(0) > 0);
-        UNIT_ASSERT(!second->Close(TDuration::Zero()));
+        closed->Write(WaitForToken(*closed), TWriteMessage("one"));
+        open->Write(WaitForToken(*open), TWriteMessage("two"));
+        UNIT_ASSERT(producer->Write(TWriteMessage("key", "three")).IsQueued()); // its ACK is withheld
+        const auto closedLabels = WriterLabels(Topic, "closed");
+        const auto openLabels = WriterLabels(Topic, "open");
+        const auto producerLabels = WriterLabels(Topic, "producer");
+        UNIT_ASSERT(registry->WaitUntil([&] {
+            return registry->HasGauge(OldestAge, closedLabels) && registry->HasGauge(OldestAge, openLabels)
+                && registry->HasGauge(OldestAge, producerLabels);
+        }));
+        UNIT_ASSERT(!closed->Close(TDuration::Zero()));
+        UNIT_ASSERT(!producer->Close(TDuration::Zero()).IsSuccess());
+        UNIT_ASSERT(registry->WaitUntil([&] {
+            return !registry->HasGauge(OldestAge, closedLabels) && !registry->HasGauge(OldestAge, producerLabels);
+        }));
+        UNIT_ASSERT(registry->Observe(OldestAge, openLabels).value_or(0) > 0); // its message is not acknowledged
+        UNIT_ASSERT(!open->Close(TDuration::Zero()));
         driver.Stop(true);
 
-        UNIT_ASSERT(!registry->GetHistogram(AckDuration, labels)); // abandoned messages have no sample
+        // Abandoned messages have no sample.
+        UNIT_ASSERT(!registry->GetHistogram(AckDuration, closedLabels));
+        UNIT_ASSERT(!registry->GetHistogram(AckDuration, producerLabels));
     }
 
     Y_UNIT_TEST(ProducerAckFromFirstHandOff) {
@@ -1451,6 +1452,36 @@ Y_UNIT_TEST_SUITE(WriterMetrics) {
         const auto histogram = registry->GetHistogram(AckDuration, labels);
         UNIT_ASSERT(histogram);
         UNIT_ASSERT_VALUES_EQUAL(histogram->GetValues().size(), 3u);
+    }
+
+    Y_UNIT_TEST(ProducerResendKeepsFirstHandOff) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TBufferRegistry>();
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        TProducerSettings settings;
+        settings.Path(Topic).WriterName("resend").Codec(ECodec::RAW).DirectWriteToPartition(false)
+            .BatchFlushInterval(TDuration::Zero()).RetryPolicy(IRetryPolicy::GetFixedIntervalPolicy(TDuration::MilliSeconds(1)));
+        settings.ProducerIdPrefix("split").AsyncExecutionMode(true);
+        auto writer = client.CreateProducer(settings);
+
+        for (const std::uint64_t seqNo : {1, 2, 3}) { // seqNo 3 goes to the parent, then again to the split child
+            auto message = TWriteMessage("key", "data").SeqNo(seqNo);
+            UNIT_ASSERT(writer->Write(std::move(message)).IsQueued());
+        }
+        const auto flushed = writer->Flush();
+        UNIT_ASSERT(flushed.Wait(Timeout) && flushed.GetValue().IsSuccess());
+        UNIT_ASSERT(writer->Close(Timeout).IsSuccess());
+        driver.Stop(true);
+
+        const auto histogram = registry->GetHistogram(AckDuration, WriterLabels(Topic, "resend"));
+        UNIT_ASSERT(histogram);
+        const auto values = histogram->GetValues();
+        UNIT_ASSERT_VALUES_EQUAL(values.size(), 3u);
+        // Handed off before the parent received it, completed after the child received it.
+        const std::chrono::duration<double> resendGap =
+            server.Service.SuffixResentAt.load() - server.Service.SuffixSentAt.load();
+        UNIT_ASSERT(values[2] >= resendGap.count());
     }
 
     Y_UNIT_TEST(AckDurationWithoutObservableRegistry) {

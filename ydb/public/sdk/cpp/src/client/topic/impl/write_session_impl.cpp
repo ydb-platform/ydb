@@ -2231,7 +2231,9 @@ void TWriteSessionImpl::SendImpl() {
         const size_t requestMemoryUsage = clientMessage.SpaceUsedLong();
         WriteToProcessorImpl(std::move(clientMessage), requestMemoryUsage);
     }
-    if (WriterMetrics) { WriterMetrics->OnSent(SentOriginalMessages.size()); }
+    if (WriterMetrics) {
+        WriterMetrics->OnSent(SentOriginalMessages.size());
+    }
 }
 
 // Client method, no Lock

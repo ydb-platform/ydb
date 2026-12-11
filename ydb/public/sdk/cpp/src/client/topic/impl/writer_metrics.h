@@ -12,7 +12,6 @@
 #include <memory>
 #include <mutex>
 #include <string_view>
-#include <unordered_map>
 
 namespace NYdb::inline Dev {
 
@@ -68,14 +67,17 @@ public:
         Delivery.Sent(inFlight);
     }
 
-    // Producer, main worker: the in-flight record `message` goes to a partition session.
-    void OnFirstHandOff(const void* message) noexcept {
-        Delivery.HandOff(message);
+    // Producer, main worker: an in-flight record goes to a partition session. `firstHandOffAt` is the record's
+    // field; only the first hand-off sets it, so a resend keeps it.
+    void OnHandOff(std::chrono::steady_clock::time_point& firstHandOffAt) noexcept {
+        if (firstHandOffAt == TClock::time_point{}) {
+            firstHandOffAt = TClock::now();
+        }
     }
 
-    // Producer, main worker: the head in-flight record `message` completes.
-    void OnCompleted(const void* message) noexcept {
-        Delivery.Complete(message);
+    // Producer, main worker: the head in-flight record completes; `firstHandOffAt` is {} if it was never handed off.
+    void OnCompleted(std::chrono::steady_clock::time_point firstHandOffAt) noexcept {
+        Delivery.Complete(firstHandOffAt);
         Counts.Written.Add(1);
     }
 
@@ -165,7 +167,10 @@ private:
         std::shared_ptr<NMetrics::IObservableGauge> LimitGauge;
     };
 
-    // sending.oldest_age, and the intervals of message.ack.duration.
+    // sending.oldest_age is the age of the oldest admitted message that is not finished, 0 when there is none,
+    // from the writer's creation on. message.ack.duration runs, for a write session, from the first send pass of a
+    // message to its acknowledgement and, for a producer, from the record's first hand-off to a partition session to
+    // its completion in write order. A message that the closed writer abandons gives no sample.
     class TDelivery final : public TNode {
     public:
         TDelivery(TWriterMetrics& owner, TDurationHistogram& ackDuration) noexcept
@@ -177,9 +182,8 @@ private:
 
         void Accept() noexcept;
         void Sent(size_t inFlight) noexcept;
-        void HandOff(const void* message) noexcept;
         void Complete(std::uint64_t count) noexcept;
-        void Complete(const void* message) noexcept;
+        void Complete(TClock::time_point firstHandOffAt) noexcept;
         void Close() noexcept;
 
     private:
@@ -202,8 +206,6 @@ private:
         std::mutex Lock; // hooks only: never taken by a pass or a collection
         std::deque<TUnfinished> Unfinished; // admission order
         size_t Stamped = 0; // direct writer: Unfinished[0, Stamped) have a FirstSentAt
-        std::uint64_t EarlyCompletions = 0; // producer: completions that overtook their admission hook
-        std::unordered_map<const void*, TClock::time_point> FirstHandOff; // producer: by in-flight record
         bool Closed = false;
         const std::shared_ptr<TAge> Age = std::make_shared<TAge>();
         std::shared_ptr<NMetrics::IObservableGauge> AgeGauge; // export thread only

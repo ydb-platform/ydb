@@ -14,6 +14,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 namespace NYdb::inline Dev::NTopic {
 
@@ -78,7 +79,9 @@ std::shared_ptr<TWriterMetrics> TWriterMetrics::Create(
     auto metrics = Adopt(new TWriterMetrics(connections->GetMetricExporter(), std::move(registry), std::move(labels),
         bufferLimit));
     if (metrics) {
-        metrics->Buffer.MarkDirty(); // after Attach: an idle writer publishes its limit too
+        // After Attach: an idle writer publishes its limit and an age of 0 too.
+        metrics->Buffer.MarkDirty();
+        metrics->Delivery.MarkDirty();
     }
     return metrics;
 }
@@ -165,19 +168,11 @@ void TWriterMetrics::TDelivery::PublishLocked() noexcept {
 
 void TWriterMetrics::TDelivery::Accept() noexcept {
     const auto now = TClock::now();
-    {
-        std::lock_guard guard(Lock);
-        if (Closed) {
-            return;
-        }
-        if (EarlyCompletions) {
-            --EarlyCompletions; // its completion already ran
-            return;
-        }
+    std::lock_guard guard(Lock);
+    if (!Closed) {
         Unfinished.push_back({.AcceptedAt = now, .FirstSentAt = {}});
         PublishLocked();
     }
-    MarkDirty(); // the next pass registers the age gauge
 }
 
 void TWriterMetrics::TDelivery::Sent(size_t inFlight) noexcept {
@@ -188,44 +183,33 @@ void TWriterMetrics::TDelivery::Sent(size_t inFlight) noexcept {
     }
 }
 
-void TWriterMetrics::TDelivery::HandOff(const void* message) noexcept {
-    const auto now = TClock::now();
-    std::lock_guard guard(Lock);
-    if (!Closed) {
-        FirstHandOff.emplace(message, now); // a resend keeps the first hand-off
-    }
-}
-
 void TWriterMetrics::TDelivery::Complete(std::uint64_t count) noexcept {
     const auto now = TClock::now();
+    std::vector<double> samples;
     std::lock_guard guard(Lock);
     const auto completed = static_cast<size_t>(std::min<std::uint64_t>(count, Unfinished.size()));
     for (size_t i = 0; i < completed; ++i) {
         if (const auto sent = Unfinished.front().FirstSentAt; sent != TClock::time_point{}) {
-            AckDuration.Record(std::chrono::duration<double>(now - sent).count());
+            samples.push_back(std::chrono::duration<double>(now - sent).count());
         }
         Unfinished.pop_front();
     }
     Stamped -= std::min(Stamped, completed);
     PublishLocked();
+    AckDuration.Record(samples); // one histogram lock for the whole acknowledgement
 }
 
-void TWriterMetrics::TDelivery::Complete(const void* message) noexcept {
+void TWriterMetrics::TDelivery::Complete(TClock::time_point firstHandOffAt) noexcept {
     const auto now = TClock::now();
     std::lock_guard guard(Lock);
     if (Closed) {
         return;
     }
-    if (const auto it = FirstHandOff.find(message); it != FirstHandOff.end()) {
-        AckDuration.Record(std::chrono::duration<double>(now - it->second).count());
-        FirstHandOff.erase(it); // before the record and its address are freed
+    if (firstHandOffAt != TClock::time_point{}) {
+        AckDuration.Record(std::chrono::duration<double>(now - firstHandOffAt).count());
     }
-    if (Unfinished.empty()) {
-        ++EarlyCompletions;
-    } else {
-        Unfinished.pop_front();
-        PublishLocked();
-    }
+    Unfinished.pop_front(); // the record was admitted before it entered the producer's queues
+    PublishLocked();
 }
 
 void TWriterMetrics::TDelivery::Close() noexcept {
@@ -235,7 +219,6 @@ void TWriterMetrics::TDelivery::Close() noexcept {
             return;
         }
         Unfinished.clear(); // abandoned: no acknowledgement sample
-        FirstHandOff.clear();
         Age->Closed.store(true); // collections stop reporting before the gauge is released
     }
     MarkDirty(); // the next pass releases the age gauge

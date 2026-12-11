@@ -224,8 +224,7 @@ struct IProviderContext {
         const std::shared_ptr<IBaseOptimizerNode>&,
         const TVector<NDq::TJoinColumn>&,
         const TVector<NDq::TJoinColumn>&,
-        EJoinKind) const
-    {
+        EJoinKind) const {
         return true;
     }
 

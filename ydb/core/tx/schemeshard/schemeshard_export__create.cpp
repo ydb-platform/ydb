@@ -801,6 +801,59 @@ private:
         return true;
     }
 
+    void EndFailedDrop(const TExportInfo::TPtr& exportInfo, NIceDb::TNiceDb& db) {
+        if (exportInfo->IsDropping()) {
+            // Older in-flight Forget requests did not record the original outcome.
+            exportInfo->State = exportInfo->StateBeforeForget == EState::Invalid
+                ? EState::Cancelled : exportInfo->StateBeforeForget;
+            Self->PersistExportState(db, *exportInfo);
+            return SendNotificationsIfFinished(exportInfo);
+        }
+
+        if (exportInfo->Issue.empty()) {
+            exportInfo->Issue = exportInfo->DropIssue;
+        }
+        EndExport(exportInfo, EState::Cancelled, db);
+    }
+
+    void FinishDropTable(const TExportInfo::TPtr& exportInfo, ui32 itemIdx, bool success, NIceDb::TNiceDb& db) {
+        auto& item = exportInfo->Items.at(itemIdx);
+        if (success) {
+            item.State = EState::Dropped;
+            item.WaitTxId = InvalidTxId;
+            Self->PersistExportItemState(db, *exportInfo, itemIdx);
+        } else {
+            // Keep the durable state Dropping. Recovery retries the rejected proposal.
+            item.SubState = ESubState::DropFailed;
+        }
+
+        if (AnyOf(exportInfo->Items, [](const auto& other) {
+            return other.State == EState::Dropping && other.SubState != ESubState::DropFailed;
+        })) {
+            return;
+        }
+        if (exportInfo->AllItemsAreDropped()) {
+            AllocateTxId(*exportInfo);
+        } else {
+            EndFailedDrop(exportInfo, db);
+        }
+    }
+
+    void OnDropRejected(const TExportInfo::TPtr& exportInfo, ui32 itemIdx, const TString& reason, NIceDb::TNiceDb& db) {
+        YDB_LOG_WARN("TExport::TTxProgress: cleanup failed",
+            {"id", exportInfo->Id},
+            {"itemIdx", itemIdx},
+            {"reason", reason},
+        );
+        if (exportInfo->DropIssue.empty()) {
+            exportInfo->DropIssue = reason;
+        }
+        if (itemIdx < exportInfo->Items.size()) {
+            return FinishDropTable(exportInfo, itemIdx, false, db);
+        }
+        EndFailedDrop(exportInfo, db);
+    }
+
     void DropTable(const TExportInfo& exportInfo, ui32 itemIdx, TTxId txId) {
         Y_ABORT_UNLESS(itemIdx < exportInfo.Items.size());
         const auto& item = exportInfo.Items.at(itemIdx);
@@ -1438,6 +1491,8 @@ private:
 
                         return;
                     }
+                } else {
+                    return OnDropRejected(exportInfo, itemIdx, record.GetReason(), db);
                 }
                 break;
 
@@ -1839,17 +1894,14 @@ private:
 
         case EState::AutoDropping:
         case EState::Dropping:
-            if (!exportInfo->AllItemsAreDropped()) {
-                Y_ABORT_UNLESS(itemIdx < exportInfo->Items.size());
-                auto& item = exportInfo->Items.at(itemIdx);
-
-                item.State = EState::Dropped;
-                item.WaitTxId = InvalidTxId;
-                Self->PersistExportItemState(db, *exportInfo, itemIdx);
-
-                if (exportInfo->AllItemsAreDropped()) {
-                    AllocateTxId(*exportInfo);
+            if (itemIdx < exportInfo->Items.size()) {
+                const auto& item = exportInfo->Items.at(itemIdx);
+                // Cancellation and Forget may have started a new cleanup while an
+                // earlier table drop was still waiting for completion notification.
+                if (item.State != EState::Dropping || item.WaitTxId != txId) {
+                    return;
                 }
+                FinishDropTable(exportInfo, itemIdx, true, db);
             } else {
                 SendNotificationsIfFinished(exportInfo, true); // for tests
 

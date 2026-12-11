@@ -75,6 +75,9 @@ struct TSchemeShard::TExport::TTxForget: public TSchemeShard::TXxport::TTxBase {
                 {"info", exportInfo->ToString()},
             );
 
+            exportInfo->StateBeforeForget = exportInfo->State;
+            db.Table<Schema::Exports>().Key(exportInfo->Id).Update(
+                NIceDb::TUpdate<Schema::Exports::StateBeforeForget>(ui8(exportInfo->StateBeforeForget)));
             PrepareDropping(Self, *exportInfo, db);
 
             Progress = true;

@@ -87,7 +87,7 @@ TWriterMetrics::TWriterMetrics(std::shared_ptr<NObs::TMetricExporter> exporter,
     : TTopicMetricsSource(std::move(exporter), std::move(registry), std::move(labels),
         NObs::MetricName::kTopicWriterSessionErrors, NObs::MetricDescription::kTopicWriterSessionErrors)
     , Buffer(*this, bufferLimit)
-    , BufferWait(*this, NObs::MetricName::kTopicWriterBufferWaitDuration,
+    , BufferWait(*this, Labels, NObs::MetricName::kTopicWriterBufferWaitDuration,
         NObs::MetricDescription::kTopicWriterBufferWaitDuration)
 {
 }

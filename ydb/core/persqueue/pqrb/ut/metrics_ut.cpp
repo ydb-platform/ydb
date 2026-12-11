@@ -1,10 +1,12 @@
 #include <ydb/core/base/counters.h>
+#include <ydb/core/persqueue/common/percentiles.h>
 #include <ydb/core/persqueue/pqrb/read_balancer.h>
 #include <ydb/core/persqueue/public/constants.h>
 #include <ydb/core/persqueue/pqrb/read_balancer__metrics.h>
 #include <ydb/core/persqueue/pqrb/read_balancer__sqs_metrics.h>
 #include <ydb/core/protos/counters_pq.pb.h>
 #include <ydb/core/protos/pqconfig.pb.h>
+#include <ydb/core/tablet/tablet_counters_protobuf.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/testlib/basics/runtime.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
@@ -222,6 +224,77 @@ Y_UNIT_TEST_TWIN(SqsGaugeKeepsQueueLeaderContribution, cloud) {
         config.SetMetricsLevel(METRICS_LEVEL_DISABLED);
         handler.UpdateConfig(config, database, topicPath, ctx);
         UNIT_ASSERT_VALUES_EQUAL(messagesCount->Val(), 7);
+    }));
+    auto done = runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge, TDuration::Seconds(5));
+    UNIT_ASSERT(done);
+}
+
+Y_UNIT_TEST(SqsHistogramKeepsQueueLeaderSamples) {
+    NActors::TTestBasicRuntime runtime(1, false);
+    runtime.Initialize(TAppPrepare().Unwrap());
+    runtime.GetAppData().Counters = new NMonitoring::TDynamicCounters();
+    const auto edge = runtime.AllocateEdgeActor();
+    runtime.Register(new TRunMetricsTest(edge, [&](const TActorContext& ctx) {
+        // The YMQ queue leader collects the messages it serves from tables into the same histogram.
+        const auto reside = GetServiceCounters(AppData(ctx)->Counters, "sqs")->GetSubgroup("subsystem", "core")->GetSubgroup("user", "account")->GetSubgroup("queue", "queue")->GetExpiringNamedHistogram("sensor", "MessageReside_Duration", NMonitoring::ExplicitHistogram(SLOW_LATENCY_BOUNDS));
+        reside->Collect(SLOW_LATENCY_BOUNDS[0], 3);
+        const auto total = [&] {
+            const auto snapshot = reside->Snapshot();
+            ui64 sum = 0;
+            for (ui32 i = 0; i < snapshot->Count(); ++i) {
+                sum += snapshot->Value(i);
+            }
+            return sum;
+        };
+
+        TTopicSqsMetricsHandler handler(MakeSqsTopicConfig(), ctx);
+        const TTabletLabeledCountersBase empty;
+        const TVector<ui64> lockAttempts(MLP_LOCKS_BOUNDS.size() + 1, 0);
+        const TVector<ui64> lockingDuration(SLOW_LATENCY_BOUNDS.size() + 1, 0);
+        TVector<ui64> topicReside(SLOW_LATENCY_BOUNDS.size() + 1, 0);
+        // The first update of a restarted read balancer only sets the baseline; a partition restart drops the sum.
+        for (const auto [topicCount, expectedTotal] : {std::pair<ui64, ui64>{10, 3}, {14, 7}, {2, 7}, {5, 10}}) {
+            topicReside.back() = topicCount;
+            handler.Update(empty, empty, lockAttempts, lockingDuration, topicReside, 0);
+            UNIT_ASSERT_VALUES_EQUAL(total(), expectedTotal);
+        }
+    }));
+    auto done = runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge, TDuration::Seconds(5));
+    UNIT_ASSERT(done);
+}
+
+Y_UNIT_TEST(SqsDerivativeAddsOnlyTopicGrowth) {
+    NActors::TTestBasicRuntime runtime(1, false);
+    runtime.Initialize(TAppPrepare().Unwrap());
+    runtime.GetAppData().Counters = new NMonitoring::TDynamicCounters();
+    const auto edge = runtime.AllocateEdgeActor();
+    runtime.Register(new TRunMetricsTest(edge, [&](const TActorContext& ctx) {
+        // The YMQ queue leader adds the messages it moves and purges from tables to the same sensors.
+        const auto queue = GetServiceCounters(AppData(ctx)->Counters, "sqs")->GetSubgroup("subsystem", "core")->GetSubgroup("user", "account")->GetSubgroup("queue", "queue");
+        const auto movedToDlq = queue->GetExpiringNamedCounter("sensor", "MessagesMovedToDLQ", true);
+        const auto purged = queue->GetExpiringNamedCounter("sensor", "MessagesPurged", true);
+        *movedToDlq += 5;
+        *purged += 5;
+
+        const TTabletLabeledCountersBase empty;
+        const TVector<ui64> lockAttempts(MLP_LOCKS_BOUNDS.size() + 1, 0);
+        const TVector<ui64> durations(SLOW_LATENCY_BOUNDS.size() + 1, 0);
+        const auto update = [&](TTopicSqsMetricsHandler& handler, ui64 topicCount, i64 expected) {
+            TTabletLabeledCountersBase mlpConsumerCounters(CreateProtobufTabletLabeledCounters<EMLPConsumerLabeledCounters_descriptor>());
+            mlpConsumerCounters.GetCounters()[METRIC_PURGED_COUNT].Set(topicCount);
+            handler.Update(empty, mlpConsumerCounters, lockAttempts, durations, durations, topicCount);
+            UNIT_ASSERT_VALUES_EQUAL(movedToDlq->Val(), expected);
+            UNIT_ASSERT_VALUES_EQUAL(purged->Val(), expected);
+        };
+        {
+            TTopicSqsMetricsHandler handler(MakeSqsTopicConfig(), ctx);
+            update(handler, 100, 5);
+            update(handler, 110, 15);
+        }
+        TTopicSqsMetricsHandler restarted(MakeSqsTopicConfig(), ctx);
+        update(restarted, 120, 15);
+        update(restarted, 15, 15);
+        update(restarted, 25, 25);
     }));
     auto done = runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge, TDuration::Seconds(5));
     UNIT_ASSERT(done);

@@ -585,6 +585,18 @@ public:
             NYdb::NTopic::TDescribeTopicResult(NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(proto))));
     }
 
+    // Answers the SchemeShard lookup of the topic path with the topic created by the given tx.
+    void DescribePath(ui64 txId) {
+        const auto request = Runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribePathRequest>(Proxy);
+        UNIT_ASSERT_VALUES_EQUAL(std::get<TString>(request->Get()->GetArgs()), "/Root/topic");
+        NYdb::NScheme::TSchemeEntry topic;
+        topic.Name = "topic";
+        topic.Type = NYdb::NScheme::ESchemeEntryType::Topic;
+        topic.CreatedAt.TxId = txId;
+        Runtime.Send(Remover, Proxy, new TEvYdbProxy::TEvDescribePathResponse(
+            NYdb::NScheme::TDescribePathResult(NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), topic)));
+    }
+
     void DenyDescribe() {
         Runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTopicRequest>(Proxy);
         Runtime.Send(Remover, Proxy, new TEvYdbProxy::TEvDescribeTopicResponse(
@@ -770,7 +782,7 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         test.DescribeTopic(20);
         test.Deny();
         test.DescribeTopic(40);
-        test.ListTopic(40);
+        test.DescribePath(40);
         test.CheckFinished();
     }
 
@@ -778,7 +790,7 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
     Y_UNIT_TEST(ConsumerCleanupConfirmsStaleDescribe) {
         TConsumerRemovalFixture test("40");
         test.DescribeTopic(20);
-        test.ListTopic(40);
+        test.DescribePath(40);
         test.ExpectDrop();
         test.FinishWithMissingConsumer();
     }

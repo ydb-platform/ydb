@@ -2746,7 +2746,7 @@ function onFreshDataLong(result) {
                     old_nodes[id] = true;
                 }
             }
-            var was_append = false;
+            var needs_sort = false;
             nlen = result.Nodes.length;
             for (i = 0; i < nlen; i++) {
                 var node = result.Nodes[i];
@@ -2768,7 +2768,6 @@ function onFreshDataLong(result) {
                         + '</tr>').appendTo('#node_table > tbody').get(0);
                     nodeElement.cells[1].innerHTML = nodeMonitoringLink(node);
                     nodeElement.cells[2].innerHTML = node.DataCenter;
-                    was_append = true;
                 }
                 delete old_nodes[node.Id];
                 if (!old_node || old_node.Alive != node.Alive) {
@@ -2806,6 +2805,7 @@ function onFreshDataLong(result) {
                 }
                 if (!old_node || old_node.Domain != node.Domain) {
                     nodeElement.cells[3].innerHTML = node.Domain;
+                    needs_sort = true;
                 }
                 if (!old_node || old_node.Uptime != node.Uptime) {
                     nodeElement.cells[4].innerHTML = node.Uptime;
@@ -2844,13 +2844,13 @@ function onFreshDataLong(result) {
                 $('#node' + id).remove();
                 delete Nodes[id];
             }
-            if (was_append) {
+            if (needs_sort) {
                 $('#node_table > tbody > tr').sort(function(a,b) {
                     if (a.cells[3].innerHTML > b.cells[3].innerHTML)
                         return 1;
                     if (a.cells[3].innerHTML < b.cells[3].innerHTML)
                         return -1;
-                    return parseInt(a.cells[0].innerHTML, 10) - parseInt(b.cells[0].innerHTML, 10);
+                    return parseInt(a.cells[0].textContent, 10) - parseInt(b.cells[0].textContent, 10);
                 }).appendTo('#node_table > tbody');
             }
         }

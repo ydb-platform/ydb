@@ -133,7 +133,7 @@ struct TScriptExecutionsYdbSetup {
         NYdb::TDriverConfig driverCfg;
         driverCfg
             .SetEndpoint(TStringBuilder() << "localhost:" << GrpcPort)
-            .SetDatabase(Tests::TestDomainName)
+            .SetDatabase(TestDatabase)
             .SetAuthToken(BUILTIN_ACL_ROOT);
         YdbDriver = MakeHolder<NYdb::TDriver>(driverCfg);
         TableClient = MakeHolder<NYdb::NTable::TTableClient>(*YdbDriver);
@@ -866,7 +866,6 @@ Y_UNIT_TEST_SUITE(ScriptExecutionsTest) {
         auto configure = MakeHolder<NConsole::TEvConsole::TEvConfigureRequest>();
         auto* item = configure->Record.AddActions()->MutableAddConfigItem()->MutableConfigItem();
         item->SetKind(NKikimrConsole::TConfigItem::FeatureFlagsItem);
-        item->MutableUsageScope()->MutableTenantAndNodeTypeFilter()->SetTenant(TestDatabase);
         item->MutableConfig()->MutableFeatureFlags()->SetEnableSecureScriptExecutions(true);
         runtime.SendToPipe(MakeConsoleID(), sender, configure.Release());
         const auto response = runtime.GrabEdgeEventRethrow<NConsole::TEvConsole::TEvConfigureResponse>(sender, TestTimeout);

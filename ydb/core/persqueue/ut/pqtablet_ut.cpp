@@ -2576,6 +2576,43 @@ Y_UNIT_TEST_F(ProposeTx_MutateDisabled_AbortsNewTransactions, TPQTabletFixture)
     }
 }
 
+Y_UNIT_TEST_F(ProposeTx_MutateDisabled_AllowsOnlyReplicationOffsetCommits, TPQTabletFixture)
+{
+    const TVector<TConsumerPreparationParameters> consumers{
+        {.Name="replication", .Type=NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION},
+    };
+    PQTabletPrepare({.partitions=1}, consumers, *Ctx->Runtime, Ctx->TabletId, Ctx->Edge);
+    Ctx->Runtime->GetAppData(0).FeatureFlags.SetEnableSourceTopicMutateRestricted(true);
+
+    const NHelpers::TTxOperation replicationCommit{
+        .Partition=0, .Consumer="replication", .Begin=0, .End=0, .Path="/topic",
+    };
+    SendProposeTransactionRequest({.TxId=2,
+                                  .TxOps={replicationCommit},
+                                  .Immediate=true});
+    WaitProposeTransactionResponse({.TxId=2,
+                                   .Status=NKikimrPQ::TEvProposeTransactionResult::COMPLETE});
+
+    const NHelpers::TTxOperation ordinaryCommit{
+        .Partition=0, .Consumer="user", .Begin=0, .End=0, .Path="/topic",
+    };
+    ui64 txId = 3;
+    for (const auto& operations : {
+        TVector<NHelpers::TTxOperation>{replicationCommit, ordinaryCommit},
+        TVector<NHelpers::TTxOperation>{replicationCommit, {.Partition=0, .Path="/topic"}},
+    }) {
+        SendProposeTransactionRequest({.TxId=txId,
+                                      .TxOps=operations,
+                                      .Immediate=true});
+        auto response = Ctx->Runtime->GrabEdgeEvent<TEvPersQueue::TEvProposeTransactionResult>();
+        UNIT_ASSERT_VALUES_EQUAL(response->Record.GetTxId(), txId);
+        UNIT_ASSERT_VALUES_EQUAL(response->Record.GetStatus(), NKikimrPQ::TEvProposeTransactionResult::ABORTED);
+        UNIT_ASSERT_VALUES_EQUAL(response->Record.ErrorsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(response->Record.GetErrors(0).GetReason(), "Topic mutations are temporarily disabled");
+        ++txId;
+    }
+}
+
 Y_UNIT_TEST_F(ProposeTx_WriteMode_AbortsNewTransactions, TPQTabletFixture)
 {
     PQTabletPrepare({.partitions=1}, {}, *Ctx);

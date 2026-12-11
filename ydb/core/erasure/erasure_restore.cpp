@@ -1,4 +1,5 @@
-#include "erasure.h"
+#include "erasure_impl.h"
+#include "kernels/kernels.h"
 #include <util/string/printf.h>
 
 #include <bit>
@@ -387,7 +388,8 @@ namespace NKikimr {
         }
     }
 
-    void ErasureRestoreBlock42(ui32 fullSize, TRope *whole, std::span<TRope> parts, ui32 restoreMask) {
+    void ErasureRestoreBlock42(ui32 fullSize, TRope *whole, std::span<TRope> parts, ui32 restoreMask,
+            EErasureBackend backend) {
         const ui32 blockSize = 32;
         const ui32 fullBlockSize = 4 * blockSize;
         const ui32 fullBlocks = fullSize / fullBlockSize;
@@ -408,6 +410,13 @@ namespace NKikimr {
             }
         }
 
+        if (!fullSize) {
+            Y_ABORT_UNLESS(!size);
+            if (whole) {
+                whole->clear();
+            }
+            return;
+        }
         Y_ABORT_UNLESS(std::popcount(availableMask) >= 4);
         Y_ABORT_UNLESS(size % 32 == 0);
 
@@ -426,7 +435,17 @@ namespace NKikimr {
             }
         }
 
-        switch (restoreMask) {
+        const auto kernel = restoreMask
+            ? NErasure::GetSimdKernel(backend, 4, 63 & ~availableMask, restoreMask) : nullptr;
+        if (kernel) {
+            NErasure::TOutput output{};
+            for (ui32 part = 0; part < 6; ++part) {
+                if (restoreMask >> part & 1) {
+                    output[part] = parts[part].GetContiguousSpanMut().data();
+                }
+            }
+            NErasure::Process(parts, availableMask, output, 0, size, blockSize, kernel);
+        } else switch (restoreMask) {
             case 0: break;
 
 #define SINGLE(I) \
@@ -559,13 +578,15 @@ namespace NKikimr {
         }
     }
 
-    void ErasureRestore(TErasureType::ECrcMode crcMode, TErasureType erasure, ui32 fullSize, TRope *whole,
-            std::span<TRope> parts, ui32 restoreMask, ui32 offset, bool isFragment) {
+    void ErasureRestore(TErasureType::ECrcMode crcMode, TErasureType erasure, ui32 fullSize, TRope* whole,
+            std::span<TRope> parts, ui32 restoreMask, ui32 offset, bool isFragment, EErasureBackend backend) {
         if (crcMode == TErasureType::CrcModeNone && erasure.GetErasure() == TErasureType::Erasure4Plus2Block) {
             Y_ABORT_UNLESS(parts.size() == erasure.TotalPartCount());
             Y_ABORT_UNLESS(!isFragment || !whole);
             Y_ABORT_UNLESS(offset % 32 == 0);
-            ErasureRestoreBlock42(fullSize, whole, parts, restoreMask);
+            ErasureRestoreBlock42(fullSize, whole, parts, restoreMask, backend);
+        } else if (crcMode == TErasureType::CrcModeNone && erasure.ErasureFamily() == TErasureType::ErasureParityBlock) {
+            ErasureRestoreBlock(erasure, fullSize, whole, parts, restoreMask, offset, isFragment, backend);
         } else {
             ErasureRestoreFallback(crcMode, erasure, fullSize, whole, parts, restoreMask, offset, isFragment);
         }

@@ -29,8 +29,7 @@ public:
             std::shared_ptr<TTopicClient::TImpl> client,
             std::shared_ptr<TGRpcConnectionsImpl> connections,
             TDbDriverStatePtr dbDriverState,
-            bool closeOnInactivePartition = false,
-            std::shared_ptr<TWriterMetrics> writerMetrics = {});
+            bool closeOnInactivePartition = false);
 
     std::optional<TWriteSessionEvent::TEvent> GetEvent(bool block = false) override;
     std::vector<TWriteSessionEvent::TEvent> GetEvents(bool block = false,
@@ -72,8 +71,7 @@ public:
             const TWriteSessionSettings& settings,
             std::shared_ptr<TTopicClient::TImpl> client,
             std::shared_ptr<TGRpcConnectionsImpl> connections,
-            TDbDriverStatePtr dbDriverState,
-            std::shared_ptr<TWriterMetrics> writerMetrics);
+            TDbDriverStatePtr dbDriverState);
 
     bool Write(std::string_view data, std::optional<uint64_t> seqNo = std::nullopt, std::optional<TInstant> createTimestamp = std::nullopt,
                const TDuration& blockTimeout = TDuration::Max()) override;

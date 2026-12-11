@@ -31,10 +31,8 @@ TWriteSession::TWriteSession(
     std::shared_ptr<TTopicClient::TImpl> client,
     std::shared_ptr<TGRpcConnectionsImpl> connections,
     TDbDriverStatePtr dbDriverState,
-    bool closeOnInactivePartition,
-    std::shared_ptr<TWriterMetrics> writerMetrics)
-    : TContextOwner(settings, std::move(client), std::move(connections), std::move(dbDriverState), closeOnInactivePartition,
-          std::move(writerMetrics))
+    bool closeOnInactivePartition)
+    : TContextOwner(settings, std::move(client), std::move(connections), std::move(dbDriverState), closeOnInactivePartition)
 {
 }
 
@@ -118,8 +116,7 @@ TSimpleBlockingWriteSession::TSimpleBlockingWriteSession(
     const TWriteSessionSettings& settings,
     std::shared_ptr<TTopicClient::TImpl> client,
     std::shared_ptr<TGRpcConnectionsImpl> connections,
-    TDbDriverStatePtr dbDriverState,
-    std::shared_ptr<TWriterMetrics> writerMetrics) {
+    TDbDriverStatePtr dbDriverState) {
     auto subSettings = settings;
     if (settings.EventHandlers_.AcksHandler_) {
         LOG_LAZY(dbDriverState->Log, TLOG_WARNING, "TSimpleBlockingWriteSession: Cannot use AcksHandler, resetting.");
@@ -137,7 +134,7 @@ TSimpleBlockingWriteSession::TSimpleBlockingWriteSession(
         LOG_LAZY(dbDriverState->Log, TLOG_WARNING, "TSimpleBlockingWriteSession: Cannot use CommonHandler, resetting.");
         subSettings.EventHandlers_.CommonHandler({});
     }
-    Writer = std::make_shared<TWriteSession>(subSettings, client, connections, dbDriverState, false, std::move(writerMetrics));
+    Writer = std::make_shared<TWriteSession>(subSettings, client, connections, dbDriverState);
     Writer->Start(TDuration::Zero());
 }
 

@@ -4,6 +4,7 @@
 #include <ydb/public/api/grpc/ydb_topic_v1.grpc.pb.h>
 #include <ydb/public/api/protos/persqueue_error_codes_v1.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/executor.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/exceptions/exceptions.h>
 #include <ydb/public/sdk/cpp/src/client/topic/impl/deferred_publication_ack_tracker.h>
 #include <ydb/public/sdk/cpp/src/library/kafka/kafka_records.h>
 #include <ydb/public/sdk/cpp/tests/common/fake_metric_registry.h>
@@ -23,6 +24,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <variant>
 #include <vector>
@@ -628,10 +630,14 @@ Y_UNIT_TEST_SUITE(WriterMetrics) {
         auto registry = std::make_shared<TWriterRegistry>();
         TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
         TTopicClient client(driver);
+        // The three messages leave in one write request, so all of them are in flight when the stream breaks.
         auto writer = client.CreateWriteSession(WriteSettings("retry-write", "retry")
+            .BatchFlushInterval(TDuration::Hours(1)).BatchFlushMessageCount(3)
             .RetryPolicy(IRetryPolicy::GetFixedIntervalPolicy(TDuration::Hours(1), TDuration::Hours(1))));
 
-        writer->Write(WaitForToken(*writer), TWriteMessage("body"));
+        for (std::string_view body : {"one", "two", "three"}) {
+            writer->Write(WaitForToken(*writer), TWriteMessage(body));
+        }
         const auto labels = ErrorLabels(Topic, "retry", "retry", "TRANSPORT_UNAVAILABLE", "transport_error");
         UNIT_ASSERT(registry->WaitCounter(SessionErrors, labels, 1));
         UNIT_ASSERT(!writer->Close(TDuration::Zero()));
@@ -658,7 +664,7 @@ Y_UNIT_TEST_SUITE(WriterMetrics) {
         UNIT_ASSERT_VALUES_EQUAL(registry->CountRegistrations(SessionErrors), 1u);
     }
 
-    Y_UNIT_TEST(ValidationCloseIsStop) {
+    Y_UNIT_TEST(InvalidSettingsExportNothing) {
         TWriterMetricServer server;
         auto registry = std::make_shared<TWriterRegistry>();
         TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
@@ -668,8 +674,28 @@ Y_UNIT_TEST_SUITE(WriterMetrics) {
         UNIT_ASSERT_VALUES_EQUAL(WaitForClose(*writer).GetStatus(), EStatus::BAD_REQUEST);
         driver.Stop(true);
 
-        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, SessionErrors, ErrorLabels(Topic, "invalid", "stop", "BAD_REQUEST", "ydb_error")), 1);
-        UNIT_ASSERT_VALUES_EQUAL(registry->CountRegistrations(SessionErrors), 1u);
+        UNIT_ASSERT(registry->GetRegistrations().empty());
+    }
+
+    Y_UNIT_TEST(RefusedWriteIsNotAccepted) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TWriterRegistry>();
+        TDeferredPublication publication(42u);
+        const auto& ackState = TDeferredPublication::TAccess::AckState(publication);
+        UNIT_ASSERT(ackState->TryOnWrite());
+        ackState->OnAck();
+        UNIT_ASSERT(ackState->WaitAllAcks().GetValue().IsSuccess());
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        auto writer = client.CreateWriteSession(WriteSettings("direct", "refused"));
+
+        auto message = TWriteMessage("refused").DeferredPublication(publication);
+        writer->Write(WaitForToken(*writer), std::move(message));
+        UNIT_ASSERT_VALUES_EQUAL(WaitForClose(*writer).GetStatus(), EStatus::BAD_REQUEST);
+        driver.Stop(true);
+
+        UNIT_ASSERT_VALUES_EQUAL(registry->CountRegistrations(SendingMessages), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, SessionErrors, ErrorLabels(Topic, "refused", "stop", "BAD_REQUEST", "ydb_error")), 1);
     }
 
     Y_UNIT_TEST(GracefulCloseIsNotAnError) {
@@ -809,28 +835,57 @@ Y_UNIT_TEST_SUITE(WriterMetrics) {
         UNIT_ASSERT(named->Close(Timeout));
     }
 
-    Y_UNIT_TEST(EqualWriterLabelsAdd) {
+    Y_UNIT_TEST(TakenNameRefusesSecondSession) {
         TWriterMetricServer server;
         auto registry = std::make_shared<TWriterRegistry>();
         TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
         TTopicClient client(driver);
-        auto first = client.CreateWriteSession(WriteSettings("equal-first", "shared"));
-        auto second = client.CreateWriteSession(WriteSettings("equal-second", "shared"));
+        auto first = client.CreateWriteSession(WriteSettings("taken-first", "taken"));
+        auto second = client.CreateWriteSession(WriteSettings("taken-second", "taken"));
 
-        first->Write(WaitForToken(*first), TWriteMessage("one"));
-        second->Write(WaitForToken(*second), TWriteMessage("two"));
-        Flush(*first);
-        Flush(*second);
+        UNIT_ASSERT_VALUES_EQUAL(WaitForClose(*second).GetStatus(), EStatus::BAD_REQUEST);
+        WaitForToken(*first);
         UNIT_ASSERT(first->Close(Timeout));
-        second->Write(WaitForToken(*second), TWriteMessage("three"));
+        driver.Stop(true);
+
+        UNIT_ASSERT(registry->GetRegistrations().empty());
+    }
+
+    Y_UNIT_TEST(DestroyedWriterFreesItsName) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TWriterRegistry>();
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        auto first = client.CreateWriteSession(WriteSettings("reuse-first", "reused"));
+        first->Write(WaitForToken(*first), TWriteMessage("one"));
+        Flush(*first);
+        UNIT_ASSERT(first->Close(Timeout));
+        first.reset();
+
+        auto second = client.CreateWriteSession(WriteSettings("reuse-second", "reused"));
+        second->Write(WaitForToken(*second), TWriteMessage("two"));
         Flush(*second);
         UNIT_ASSERT(second->Close(Timeout));
         driver.Stop(true);
 
-        const auto labels = WriterLabels(Topic, "shared");
-        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, SendingMessages, labels), 3);
-        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, SendingBytes, labels), 11);
-        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, WrittenMessages, labels), 3);
+        const auto labels = WriterLabels(Topic, "reused");
+        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, SendingMessages, labels), 2);
+        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, SendingBytes, labels), 6);
+        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, WrittenMessages, labels), 2);
+    }
+
+    Y_UNIT_TEST(ProducerWithTakenNameThrows) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TWriterRegistry>();
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        TProducerSettings settings;
+        settings.Path(Topic).WriterName("taken-producer").Codec(ECodec::RAW).DirectWriteToPartition(false);
+        settings.ProducerIdPrefix("taken-producer");
+        auto first = client.CreateProducer(settings);
+
+        UNIT_ASSERT_EXCEPTION(client.CreateProducer(settings), TContractViolation);
+        UNIT_ASSERT(first->Close(Timeout).IsSuccess());
     }
 
     Y_UNIT_TEST(BytesRequireADeltaCounter) {
@@ -889,7 +944,8 @@ Y_UNIT_TEST_SUITE(WriterMetrics) {
         TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
         TTopicClient client(driver);
         auto settings = WriteSettings("direct", "drain");
-        settings.EventHandlers_.AcksHandler([ackThread](auto&) mutable {
+        // A sync executor runs the handler on the thread that pushes the ACK, which is where the ACK hook runs.
+        settings.EventHandlers_.HandlersExecutor(CreateSyncExecutor()).AcksHandler([ackThread](auto&) mutable {
             ackThread.TrySetValue(std::this_thread::get_id());
         });
         auto writer = client.CreateWriteSession(settings);

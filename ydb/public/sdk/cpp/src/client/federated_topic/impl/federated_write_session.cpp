@@ -191,6 +191,7 @@ std::shared_ptr<NTopic::IWriteSession> TFederatedWriteSessionImpl::OpenSubsessio
     NTopic::TWriteSessionSettings wsSettings = Settings;
     wsSettings
         // .MaxMemoryUsage(Settings.MaxMemoryUsage_)  // to fix if split not by half on creation
+        .WriterName({})
         .EventHandlers(handlers);
 
     Subsession = subclient->CreateWriteSession(wsSettings);

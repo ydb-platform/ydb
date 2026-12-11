@@ -3812,6 +3812,17 @@ void TPartitionFixture::TestOffsetsSnapshotSendInterval(bool clientModifications
     Ctx->Runtime->GetAppData(0).FeatureFlags.SetEnableSourceTopicMutateRestricted(false);
     Ctx->Runtime->GetAppData(0).FeatureFlags.SetEnableClientModifications(clientModificationsEnabled);
 
+    // Keep normal scheduling, but bypass RequestTimeoutFilter's eager clock advance.
+    TTestActorRuntimeBase::TScheduledEventFilter prevScheduledFilter;
+    prevScheduledFilter = Ctx->Runtime->SetScheduledEventFilter(
+        [&](TTestActorRuntimeBase& runtime, TAutoPtr<IEventHandle>& event, TDuration delay, TInstant& deadline) {
+            if (event->GetTypeRewrite() == TEvPQ::EvUpdateAvailableSize) {
+                return false;
+            }
+            return prevScheduledFilter(runtime, event, delay, deadline);
+        });
+    Y_DEFER { Ctx->Runtime->SetScheduledEventFilter(prevScheduledFilter); };
+
     const TConfigParams initialConfig{.Version = 1, .Consumers = {
         {.Consumer = "reader", .Offset = 1}, {.Consumer = "other", .Offset = 4},
         {.Consumer = "replication"}}};
@@ -3825,14 +3836,20 @@ void TPartitionFixture::TestOffsetsSnapshotSendInterval(bool clientModifications
     WaitPartitionConfigChanged();
 
     TVector<NKikimrPQ::TReplicationDataPayload> payloads;
-    Ctx->Runtime->SetObserverFunc([&](TAutoPtr<IEventHandle>& event) {
+    TInstant firstSnapshotTime;
+    TTestActorRuntimeBase::TEventFilter prevFilter;
+    prevFilter = Ctx->Runtime->SetEventFilter([&](TTestActorRuntimeBase& runtime, TAutoPtr<IEventHandle>& event) {
         if (event->GetTypeRewrite() == TEvPersQueue::TEvReplicationData::EventType) {
+            if (payloads.empty()) {
+                firstSnapshotTime = runtime.GetCurrentTime();
+            }
             auto& payload = payloads.emplace_back();
             UNIT_ASSERT(payload.ParseFromString(event->Get<TEvPersQueue::TEvReplicationData>()->Record.GetPayload()));
-            return TTestActorRuntimeBase::EEventAction::DROP;
+            return true;
         }
-        return TTestActorRuntimeBase::EEventAction::PROCESS;
+        return prevFilter(runtime, event);
     });
+    Y_DEFER { Ctx->Runtime->SetEventFilter(prevFilter); };
 
     const auto readSessionActor = Ctx->Runtime->AllocateEdgeActor();
     auto event = MakeHolder<TEvPQ::TEvSetClientInfo>(101, "replication", 0, "replication-session",
@@ -3842,7 +3859,6 @@ void TPartitionFixture::TestOffsetsSnapshotSendInterval(bool clientModifications
     WaitCmdWrite();
     SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
     WaitProxyResponse({.Cookie = 101});
-    Ctx->Runtime->SimulateSleep(TDuration::MilliSeconds(100));
     UNIT_ASSERT_VALUES_EQUAL(payloads.size(), 1);
 
     ui64 cookie = 102;
@@ -3852,16 +3868,19 @@ void TPartitionFixture::TestOffsetsSnapshotSendInterval(bool clientModifications
         SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
         WaitProxyResponse({.Cookie = cookie});
         ++cookie;
-        Ctx->Runtime->SimulateSleep(TDuration::MilliSeconds(100));
     };
 
     if (advancingReader) {
-        // Every update is closer than the full-snapshot interval. The fourth update
-        // crosses that interval, including the 100 ms dispatch after each persist.
-        const auto step = clientModificationsEnabled ? TDuration::Seconds(8) : TDuration::MilliSeconds(200);
+        // Send at 1/4, 1/2, 3/4 and 5/4 of the interval since the first full snapshot.
+        // Each gap is shorter than the interval, but the last update must send a full snapshot.
+        const auto interval = TDuration::Seconds(clientModificationsEnabled ? 30 : 1);
+        const auto step = interval / 4;
         for (ui64 offset = 2; offset <= 5; ++offset) {
-            Ctx->Runtime->AdvanceCurrentTime(step);
+            const auto sendTime = firstSnapshotTime + step * (offset == 5 ? 5 : offset - 1);
+            UNIT_ASSERT(Ctx->Runtime->GetCurrentTime() <= sendTime);
+            Ctx->Runtime->UpdateCurrentTime(sendTime);
             persistOffset(offset);
+            UNIT_ASSERT_VALUES_EQUAL(Ctx->Runtime->GetCurrentTime(), sendTime);
             UNIT_ASSERT_VALUES_EQUAL(payloads.size(), offset);
             UNIT_ASSERT_VALUES_EQUAL(payloads.back().GetOffsetsByConsumers().at("reader"), offset);
             if (offset < 5) {
@@ -3885,7 +3904,6 @@ void TPartitionFixture::TestOffsetsSnapshotSendInterval(bool clientModifications
     UNIT_ASSERT_VALUES_EQUAL(payloads.back().GetOffsetsByConsumers().at("reader"), advancingReader ? 5 : 1);
     UNIT_ASSERT_VALUES_EQUAL(payloads.back().GetOffsetsByConsumers().at("other"), 4);
     UNIT_ASSERT(payloads.back().HasConfig());
-    Ctx->Runtime->SetObserverFunc(TTestActorRuntimeBase::DefaultObserverFunc);
 }
 
 Y_UNIT_TEST_F(ReplicationDataFullSnapshotUsesRegularInterval, TPartitionFixture)

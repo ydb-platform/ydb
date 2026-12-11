@@ -193,6 +193,7 @@ protected:
     THashMap<TString, NScheme::TTypeInfo> ColumnsToConvertInplace;
 
     bool WriteToTableShadow = false;
+    bool SeedIndexBuildCounters = false;
     bool AllowWriteToPrivateTable = false;
     bool AllowWriteToIndexImplTable = false;
     bool DisableChangeCollection = false;
@@ -1335,7 +1336,11 @@ private:
                     UserCtx->SerializeToEvent(ev->Record);
                 }
 
-                ev->Record.SetTableId(keyRange->TableId.PathId.LocalPathId);
+                if (SeedIndexBuildCounters) {
+                    ev->Record.SetIndexBuildCounterTableId(keyRange->TableId.PathId.LocalPathId);
+                } else {
+                    ev->Record.SetTableId(keyRange->TableId.PathId.LocalPathId);
+                }
                 if (keyRange->TableId.SchemaVersion) {
                     ev->Record.SetSchemaVersion(keyRange->TableId.SchemaVersion);
                 }

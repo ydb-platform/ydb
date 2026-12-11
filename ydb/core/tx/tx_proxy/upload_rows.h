@@ -17,6 +17,7 @@ enum class EUploadRowsMode {
     Normal,
     WriteToTableShadow,
     UpsertIfExists,
+    SeedIndexBuildCounters,
 };
 
 using TUploadTypes = TVector<std::pair<TString, Ydb::Type>>;

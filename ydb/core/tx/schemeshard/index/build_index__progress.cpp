@@ -61,6 +61,7 @@ class TUploadSampleK: public TActorBootstrapped<TUploadSampleK> {
 protected:
     const TString DatabaseName;
     const TString TargetTable;
+    const NTxProxy::EUploadRowsMode UploadMode;
 
     const NKikimrIndexBuilder::TIndexBuildScanSettings ScanSettings;
 
@@ -86,9 +87,11 @@ public:
                    const TActorId& responseActorId,
                    TIndexBuildId buildId,
                    std::shared_ptr<NTxProxy::TUploadTypes> types,
-                   TVector<std::pair<TSerializedCellVec, TSerializedCellVec>>&& rows)
+                   TVector<std::pair<TSerializedCellVec, TSerializedCellVec>>&& rows,
+                   NTxProxy::EUploadRowsMode mode = NTxProxy::EUploadRowsMode::WriteToTableShadow)
         : DatabaseName(databaseName)
         , TargetTable(targetTable)
+        , UploadMode(mode)
         , ScanSettings(scanSettings)
         , ResponseActorId(responseActorId)
         , BuildId(buildId)
@@ -209,7 +212,7 @@ private:
             TargetTable,
             Types,
             UploadRows,
-            NTxProxy::EUploadRowsMode::WriteToTableShadow, // TODO(mbkkt) is it fastest?
+            UploadMode,
             true /*writeToPrivateTable*/,
             true /*writeToIndexImplTable*/);
 
@@ -1240,6 +1243,7 @@ using namespace NTabletFlatExecutor;
 struct TSchemeShard::TIndexBuilder::TTxProgress: public TSchemeShard::TIndexBuilder::TTxBase {
 private:
     TMap<TTabletId, THolder<IEventBase>> ToTabletSend;
+    THolder<TUploadSampleK> PendingFulltextStatsUpload;
     TActorId HnswProbeReplyTo;
     bool CloseHnswPipes = false;
     bool ScheduleHnswProgress = false;
@@ -2191,7 +2195,12 @@ private:
 
         auto path = GetBuildPath(Self, buildInfo, NTableIndex::ImplTable);
 
-        ev->Record.SetIndexType(ConvertFulltextType(buildInfo.IndexType));
+        if (buildInfo.UseCounterSeedReceipts && (buildInfo.IndexType == NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance
+                || buildInfo.IsBuildFulltextPrefixedRelevance())) {
+            ev->Record.SetCounterSeedIndexType(ConvertFulltextType(buildInfo.IndexType));
+        } else {
+            ev->Record.SetIndexType(ConvertFulltextType(buildInfo.IndexType));
+        }
 
         if (buildInfo.IsBuildFulltextCompact()) {
             ev->Record.SetPostingTableName(path.PathString());
@@ -2250,6 +2259,11 @@ private:
         ToTabletSend.emplace(shardId, std::move(ev));
     }
 
+    static NTxProxy::EUploadRowsMode FulltextCounterUploadMode(const TIndexBuildInfo& buildInfo) {
+        return buildInfo.UseCounterSeedReceipts
+            ? NTxProxy::EUploadRowsMode::SeedIndexBuildCounters : NTxProxy::EUploadRowsMode::WriteToTableShadow;
+    }
+
     void SendUploadFulltextStatsRequest(TIndexBuildInfo& buildInfo) {
         ui64 totalDocLength = 0;
         ui64 docCount = 0;
@@ -2271,10 +2285,15 @@ private:
         (*types)[2] = {NTableIndex::NFulltext::SumDocLengthColumn, type};
 
         auto path = GetBuildPath(Self, buildInfo, NTableIndex::NFulltext::StatsTable);
-        auto actor = new TUploadSampleK(GetUploadDatabase(buildInfo), path.PathString(),
-            buildInfo.ScanSettings, Self->SelfId(), BuildId, types, std::move(uploadRows));
+        auto actor = MakeHolder<TUploadSampleK>(GetUploadDatabase(buildInfo), path.PathString(),
+            buildInfo.ScanSettings, Self->SelfId(), BuildId, types, std::move(uploadRows), FulltextCounterUploadMode(buildInfo));
 
-        TActivationContext::AsActorContext().MakeFor(Self->SelfId()).Register(actor);
+        if (buildInfo.UseCounterSeedReceipts) {
+            // Wait for the persisted protocol before sending the first seed.
+            PendingFulltextStatsUpload = std::move(actor);
+        } else {
+            TActivationContext::AsActorContext().MakeFor(Self->SelfId()).Register(actor.Release());
+        }
 
         YDB_LOG_NOTICE(LogPrefix << "TTxBuildProgress: TUploadFulltextStats",
             {"buildInfo", buildInfo},
@@ -2323,7 +2342,7 @@ private:
 
         auto path = GetBuildPath(Self, buildInfo, NTableIndex::NFulltext::DictTable);
         auto actor = new TUploadSampleK(GetUploadDatabase(buildInfo), path.PathString(),
-            buildInfo.ScanSettings, Self->SelfId(), BuildId, types, std::move(uploadRows));
+            buildInfo.ScanSettings, Self->SelfId(), BuildId, types, std::move(uploadRows), FulltextCounterUploadMode(buildInfo));
 
         TActivationContext::AsActorContext().MakeFor(Self->SelfId()).Register(actor);
 
@@ -2379,7 +2398,7 @@ private:
 
         auto path = GetBuildPath(Self, buildInfo, NTableIndex::NFulltext::StatsTable);
         auto actor = new TUploadSampleK(GetUploadDatabase(buildInfo), path.PathString(),
-            buildInfo.ScanSettings, Self->SelfId(), BuildId, types, std::move(uploadRows));
+            buildInfo.ScanSettings, Self->SelfId(), BuildId, types, std::move(uploadRows), FulltextCounterUploadMode(buildInfo));
 
         TActivationContext::AsActorContext().MakeFor(Self->SelfId()).Register(actor);
 
@@ -3381,6 +3400,8 @@ private:
                 buildInfo.DoneShards.size() == buildInfo.Shards.size();
             if (done) {
                 YDB_LOG_DEBUG(LogPrefix << "FillFulltextIndex Posting Done");
+                // Pin the protocol before the first counter upload.
+                buildInfo.UseCounterSeedReceipts = !buildInfo.RebuildIndexName.empty() && buildInfo.IsBuildFulltextRelevance();
                 if (buildInfo.IsBuildFulltextRelevance() && !buildInfo.IsBuildFulltextPrefixedRelevance()) {
                     NIceDb::TNiceDb db{txc.DB};
                     buildInfo.Sample.State = TIndexBuildInfo::TSample::EState::Collect;
@@ -4316,6 +4337,9 @@ public:
     }
 
     void DoComplete(const TActorContext& ctx) override {
+        if (PendingFulltextStatsUpload) {
+            ctx.Register(PendingFulltextStatsUpload.Release());
+        }
         if (CloseHnswPipes) {
             Self->IndexBuildPipes.CloseAll(BuildId, ctx);
         }

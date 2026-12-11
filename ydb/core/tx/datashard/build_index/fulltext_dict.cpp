@@ -154,6 +154,8 @@ public:
         YDB_LOG_INFO("Scan actor created",
             {"debug", Debug()});
 
+        const auto counterMode = request.HasCounterSeedIndexType()
+            ? NTxProxy::EUploadRowsMode::SeedIndexBuildCounters : NTxProxy::EUploadRowsMode::WriteToTableShadow;
         NumPrefixColumns = request.PrefixColumnsSize();
 
         auto types = GetAllTypes(table);
@@ -175,7 +177,7 @@ public:
                 type.set_type_id(DocCountType);
                 uploadTypes->emplace_back(FreqColumn, type);
             }
-            DictBuf = Uploader.AddDestination(request.GetDictTableName(), uploadTypes);
+            DictBuf = Uploader.AddDestination(request.GetDictTableName(), uploadTypes, counterMode);
         }
 
         if (request.GetStatsTableName())
@@ -195,7 +197,7 @@ public:
                 type.set_type_id(DocCountType);
                 uploadTypes->emplace_back(SumDocLengthColumn, type);
             }
-            StatsBuf = Uploader.AddDestination(request.GetStatsTableName(), uploadTypes);
+            StatsBuf = Uploader.AddDestination(request.GetStatsTableName(), uploadTypes, counterMode);
         }
 
         if (request.GetIndexType() == NKikimrTxDataShard::EFulltextIndexType::FulltextCompact ||
@@ -653,6 +655,14 @@ void TDataShard::HandleSafe(TEvDataShard::TEvBuildFulltextDictRequest::TPtr& ev,
         }
 
         // 3. Validating fulltext index settings
+        if (request.HasCounterSeedIndexType()) {
+            const auto type = request.GetCounterSeedIndexType();
+            if (request.HasIndexType() || (type != NKikimrTxDataShard::FulltextRelevance
+                    && type != NKikimrTxDataShard::FulltextCompactRelevance)) {
+                badRequest("Invalid index type for a counter seed scan");
+            }
+            request.SetIndexType(type);
+        }
         if (request.GetIndexType() != NKikimrTxDataShard::EFulltextIndexType::FulltextRelevance &&
             request.GetIndexType() != NKikimrTxDataShard::EFulltextIndexType::FulltextCompact &&
             request.GetIndexType() != NKikimrTxDataShard::EFulltextIndexType::FulltextCompactRelevance &&

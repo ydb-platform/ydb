@@ -220,6 +220,9 @@ struct TIndexBuildInfo: public TSimpleRefCount<TIndexBuildInfo> {
         BuildFulltext = 30,
     };
 
+    // Older coordinators suspend builds with an unknown persisted kind.
+    static constexpr ui32 PersistedFulltextBuildWithCounterReceipts = 31;
+
     TActorId CreateSender;
     ui64 SenderCookie = 0;
 
@@ -233,6 +236,7 @@ struct TIndexBuildInfo: public TSimpleRefCount<TIndexBuildInfo> {
 
     EBuildKind BuildKind = EBuildKind::BuildKindUnspecified;
     bool IsRebuild = false;
+    bool UseCounterSeedReceipts = false;
 
     TString IndexName;
     // Empty for builds started before online rebuilds were supported.
@@ -657,9 +661,11 @@ public:
 
         // note: please note that here we specify BuildSecondaryIndex as operation default,
         // because previously this table was dedicated for build secondary index operations only.
-        indexInfo->BuildKind = TIndexBuildInfo::EBuildKind(
-            row.template GetValueOrDefault<Schema::IndexBuild::BuildKind>(
-                ui32(TIndexBuildInfo::EBuildKind::BuildSecondaryIndex)));
+        const auto persistedKind = row.template GetValueOrDefault<Schema::IndexBuild::BuildKind>(
+            ui32(TIndexBuildInfo::EBuildKind::BuildSecondaryIndex));
+        indexInfo->UseCounterSeedReceipts = persistedKind == PersistedFulltextBuildWithCounterReceipts;
+        indexInfo->BuildKind = indexInfo->UseCounterSeedReceipts
+            ? EBuildKind::BuildFulltext : EBuildKind(persistedKind);
         if (!IsValidBuildKind(indexInfo->BuildKind)) {
             indexInfo->IsBroken = true;
             indexInfo->AddIssue(TStringBuilder() << "Unknown build kind: " << ui32(indexInfo->BuildKind));

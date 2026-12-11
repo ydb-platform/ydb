@@ -1165,6 +1165,52 @@ Y_UNIT_TEST_SUITE(RebuildIndexLifecycle) {
         CheckSimpleCounter(test.Runtime, "SchemeShard/Locks", initialCount);
     }
 
+    Y_UNIT_TEST_FLAG(RelevanceCounterProtocolSurvivesReboot, UseReceipts) {
+        TRebuildTest test(EKind::FulltextRelevance);
+        TActorId firstUploader;
+        TBlockEvents<TEvDataShard::TEvUploadRowsRequest> seed(test.Runtime, [&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (!firstUploader && record.HasIndexBuildCounterTableId() && record.GetRowScheme().ValueColumnIdsSize() == 2) {
+                firstUploader = ev->Sender;
+            }
+            return firstUploader && ev->Sender == firstUploader;
+        });
+        const auto build = test.Start();
+        test.Runtime.WaitFor("stats upload before reboot", [&] { return !seed.empty(); });
+        const ui64 statsId = seed.front()->Get()->Record.GetIndexBuildCounterTableId();
+
+        if (!UseReceipts) {
+            LocalMiniKQL(test.Runtime, test.SchemeShard, Sprintf(R"(
+                (
+                    (let key '( '('Id (Uint64 '%lu)) ))
+                    (let value '( '('BuildKind (Uint32 '30)) ))
+                    (return (AsList (UpdateRow 'IndexBuild key value)))
+                )
+            )", build));
+        }
+
+        bool uploadedStats = false;
+        auto uploads = test.Runtime.AddObserver<TEvDataShard::TEvUploadRowsRequest>([&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (ev->Sender != firstUploader && (record.GetTableId() == statsId || record.GetIndexBuildCounterTableId() == statsId)) {
+                UNIT_ASSERT_VALUES_EQUAL(record.HasIndexBuildCounterTableId(), UseReceipts);
+                UNIT_ASSERT_VALUES_EQUAL(record.GetWriteToTableShadow(), !UseReceipts);
+                uploadedStats = true;
+            }
+        });
+        bool scannedDictionary = false;
+        auto dictionary = test.Runtime.AddObserver<TEvDataShard::TEvBuildFulltextDictRequest>([&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL(record.HasCounterSeedIndexType(), UseReceipts);
+            UNIT_ASSERT_VALUES_EQUAL(record.HasIndexType(), !UseReceipts);
+            scannedDictionary = true;
+        });
+        test.Reboot();
+        test.Wait(build, Ydb::Table::IndexBuildState::STATE_DONE);
+        UNIT_ASSERT(uploadedStats && scannedDictionary);
+        test.CheckFinished(build, true);
+    }
+
     Y_UNIT_TEST(PreserveExplicitKeepEraseMarkers) {
         for (const auto kind : {EKind::Sync, EKind::Unique, EKind::UniqueOffline, EKind::FulltextCompactRelevance}) {
             TRebuildTest test(kind);

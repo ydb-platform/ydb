@@ -606,6 +606,30 @@ private:
 void FillTableStats(NKikimrTableStats::TTableStats* stats, const TPartitionStats& tableStats);
 void FillTableMetrics(NKikimrTabletBase::TMetrics* metrics, const TPartitionStats& tableStats);
 
+// A run of concatenated ready wire entries [tag + len + payload] of one
+// repeated-field section (see the PreserializedTable*Chunks members). The
+// chunk covers `Count` consecutive partition positions; a chunk's position is
+// the prefix sum of the Counts before it. Empty Bytes = dirty: the chunk
+// re-serializes all its entries from the current state on the next describe.
+struct TDescribeChunk {
+    TString Bytes;
+    ui32 Count = 0;
+};
+
+// Splice the chunk vector together with a partitioning mutation: chunks
+// overlapping the removed window [splitFirstIdx, splitFirstIdx + kRemoved)
+// are marked dirty (Bytes cleared) and their Counts absorb the
+// kAdded - kRemoved delta (distributed back-to-front, clamped at 0); a stale
+// tiling (Counts do not sum to sectionEntryCount) drops the whole vector.
+// Bytes content is irrelevant to this function - only emptiness matters.
+void SpliceChunks(
+    TVector<TDescribeChunk>& chunks,
+    ui64 sectionEntryCount,
+    ui64 splitFirstIdx,
+    ui64 kRemoved,
+    ui64 kAdded
+);
+
 // Per-shard ready wire entries of TablePartitionStats/TablePartitionMetrics
 // (see BuildTableDescribe); element-wise so a stats report renews one shard.
 struct TShardStatsElems {
@@ -1069,26 +1093,19 @@ struct TTableInfo : public TSimpleRefCount<TTableInfo> {
     TMap<TTxId, TBackupRestoreResult> BackupHistory;
     TMap<TTxId, TBackupRestoreResult> RestoreHistory;
 
-    // Per-partition ready wire entries that the describe concatenates into
-    // one PathDescription chunk (BuildTableDescribe). Boundaries are
-    // partition-aligned (last slot unused). Empty entries rebuild lazily;
-    // split/merge splices so only touched positions rebuild.
-    //
-    // Compacts: the sections concatenated in assembly order (see the members
-    // below), rebuilt lazily after any mutation.
-    TVector<TString> PreserializedTablePartitionsElems;
-    TVector<TString> PreserializedTablePartitionsNoKeysElems;
-    TVector<TString> PreserializedTableSplitBoundariesElems;
-    // The sections above concatenated in assembly order, rebuilt lazily after
-    // any mutation; lets a warm describe append the whole section in one bulk
-    // copy instead of per entry. Cleared by every mutation path, so a stale
-    // compact cannot match the section size (the validity token at use).
-    TString PreserializedTablePartitionsCompact;
-    TString PreserializedTablePartitionsNoKeysCompact;
-    TString PreserializedTableSplitBoundariesCompact;
-    // Positional twin of the caches above, for TablePartitionStats/Metrics.
-    // Renewed eagerly on leader stats reports (RenewShardStatsElems); not on
-    // follower reports (TopCpuUsage is not serialized).
+    // Per-partition ready wire entries, grouped into chunks of ~1000
+    // concatenated entries (TDescribeChunk). Empty chunk bytes = dirty chunk:
+    // it rebuilds lazily from the current partitioning. Split/merge marks the
+    // chunks overlapping the mutation window dirty; survivor bytes are
+    // immutable wire entries and stay valid as their positional range drifts
+    // (chunk positioning is the prefix sum of Counts).
+    TVector<TDescribeChunk> PreserializedTablePartitionsChunks;
+    TVector<TDescribeChunk> PreserializedTablePartitionsNoKeysChunks;
+    TVector<TDescribeChunk> PreserializedTableSplitBoundariesChunks;
+    // Positional twin of the chunk caches above, for
+    // TablePartitionStats/Metrics, kept per-element (not chunked): stats
+    // reports renew one shard eagerly (~2 us) via RenewShardStatsElems;
+    // follower reports do not renew (TopCpuUsage is not serialized).
     TVector<TShardStatsElems> PreserializedTablePartitionStatsElems;
 
 

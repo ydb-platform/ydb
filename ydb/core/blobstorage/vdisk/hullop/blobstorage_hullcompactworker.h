@@ -756,6 +756,7 @@ namespace NKikimr {
             if (keep.KeepIndex) {
                 Hmp->Transform(Key, MemRec.emplace(IndexMerger.GetMemRec()), IndexMerger.GetDataMerger());
             }
+            Hmp->Next();
 
             if constexpr (LogoBlobs) {
                 CollectRemovedHugeBlobs(IndexMerger.GetDataMerger().GetDeletedHugeBlobs());

@@ -10,6 +10,18 @@ namespace {
 
 constexpr ui64 MIN_MEMORY_DELTA = 1_MB;
 
+TString FormatMemoryLimitExceededMessage(TStringBuf details, TStringBuf context) {
+    TStringBuilder message;
+    message << "Row dispatcher memory limit exceeded";
+    if (context) {
+        message << " " << context;
+    }
+    if (details) {
+        message << ": " << details;
+    }
+    return message;
+}
+
 class TMemoryQuotaExceededException: public NKikimr::TMemoryLimitExceededException {
 public:
     explicit TMemoryQuotaExceededException(TString details)
@@ -70,15 +82,29 @@ ui64 TMemoryQuota::GetSize() const {
 }
 
 TString GetMemoryLimitExceededMessage(const NKikimr::TMemoryLimitExceededException& error, TStringBuf context) {
-    TStringBuilder message;
-    message << "Row dispatcher memory limit exceeded";
-    if (context) {
-        message << " " << context;
-    }
     if (const auto* quotaError = dynamic_cast<const TMemoryQuotaExceededException*>(&error)) {
-        message << ": " << quotaError->Details;
+        return FormatMemoryLimitExceededMessage(quotaError->Details, context);
     }
-    return message;
+    return FormatMemoryLimitExceededMessage({}, context);
+}
+
+TString GetMemoryLimitExceededMessage(const NYql::NPureCalc::TMemoryException& error, TStringBuf context) {
+    return FormatMemoryLimitExceededMessage(error.what(), context);
+}
+
+NYql::NPureCalc::NAbi::TExceptionClassifierV1 GetMemoryExceptionRefiner() {
+    namespace NAbi = NYql::NPureCalc::NAbi;
+    return { .Classify = [](const void*, NAbi::TExceptionDetailsV1* details, NAbi::TExceptionMessageConsumerV1 consume) noexcept {
+        *details = {};
+        try {
+            throw;
+        } catch (const TMemoryQuotaExceededException& error) {
+            details->Diagnostic = consume(error.Details.data(), error.Details.size());
+            return NAbi::EExceptionKindV1::Memory;
+        } catch (...) {
+            return NAbi::EExceptionKindV1::Generic;
+        }
+    } };
 }
 
 void LimitAllocator(NKikimr::NMiniKQL::TScopedAlloc& alloc, const NYql::NDq::IMemoryQuotaManager::TPtr& manager, TString memoryName,

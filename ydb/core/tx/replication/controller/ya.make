@@ -11,8 +11,10 @@ PEERDIR(
     ydb/services/scheme_secret
     ydb/core/persqueue/public/schema
     ydb/core/protos
+    ydb/core/scheme
     ydb/core/tablet
     ydb/core/tablet_flat
+    ydb/core/tx/replication/checksum
     ydb/core/tx/replication/common
     ydb/core/tx/replication/controller/protos
     ydb/core/tx/replication/ydb_proxy
@@ -22,6 +24,7 @@ PEERDIR(
     ydb/core/util
     ydb/core/ydb_convert
     ydb/library/naming_conventions
+    ydb/library/yql/public/ydb_issue
     ydb/public/api/protos
     ydb/public/sdk/cpp/src/client/proto
     ydb/services/metadata
@@ -45,6 +48,8 @@ SRCS(
     nodes_manager.cpp
     partition_split_merge_transitions.cpp
     private_events.cpp
+    replica_checksum_table.cpp
+    replica_checksum_table_proto.cpp
     replication.cpp
     schema_sync.cpp
     schema_sync_reporter.cpp
@@ -79,6 +84,7 @@ SRCS(
     tx_heartbeat.cpp
     tx_index_build.cpp
     tx_init.cpp
+    tx_checksum.cpp
     tx_schema_change.cpp
     tx_schema_sync_round.cpp
     tx_init_schema.cpp

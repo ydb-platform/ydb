@@ -272,6 +272,33 @@ class TestSimulator(unittest.TestCase):
             ]
         )
 
+    def test_query_end_stops_and_cleans_up_active_tasks(self):
+        self.check_transcript(
+            [
+                ("limits 1 1000", "ok"),
+                ("pool batch 1000", "ok"),
+                ("query 1 batch 100", "ok"),
+                ("query 2 batch 100", "ok"),
+                ("task 10 1", "ok"),
+                ("task 11 1", "ok"),
+                ("task 20 2", "ok"),
+                ("update", "ok"),
+                ("start 10", "ok"),
+                ("start 11", r"delay [1-9]\d*"),
+                ("start 20", r"delay [1-9]\d*"),
+                # Ending query 1 cancels its throttled task 11 first, then stops executing task 10,
+                # waking query 2's waiting task 20 (and not task 11).
+                ("query_end 1", r"ok \| 20"),
+                ("stop 10", "error .*Unknown task 10.*"),
+                ("stop 11", "error .*Unknown task 11.*"),
+                ("resumed 20 1", "ok"),
+                ("start 20", "ok"),
+                ("task 10 2", "ok"),
+                ("stop 20", "ok"),
+                ("query_end 2", "ok"),
+            ]
+        )
+
     def test_invalid_commands_leave_state_unchanged(self):
         self.check_transcript(
             [

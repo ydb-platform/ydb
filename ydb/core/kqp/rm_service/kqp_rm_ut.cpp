@@ -4043,6 +4043,7 @@ void KqpRm::SchedulerConcurrentChannels() {
 
         UNIT_ASSERT_VALUES_EQUAL(query->GetCurrentQuota(), 0);
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryUsage(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 0);
     }
 
     AssertSchedulerTxStats(rm, 0, 100);

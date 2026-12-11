@@ -3872,7 +3872,7 @@ Y_UNIT_TEST(NgramScanFallback) {
     UpsertTexts(db);
     auto upsert = db.ExecuteQuery(R"sql(
         UPSERT INTO `/Root/Texts` (Key, Text) VALUES
-            (0, NULL), (1, ""), (2, "unrelated"), (500, "ab"), (600, "é");
+            (0, NULL), (1, ""), (2, "unrelated RELEASES!\\yt abc\\w"u), (500, "ab"), (600, "é releaſeſ!\\yt abcXw"u);
     )sql", NQuery::TTxControl::NoTx()).ExtractValueSync();
     UNIT_ASSERT_VALUES_EQUAL_C(upsert.GetStatus(), EStatus::SUCCESS, upsert.GetIssues().ToString());
 
@@ -3946,6 +3946,21 @@ Y_UNIT_TEST(NgramScanFallback) {
         UNIT_ASSERT_VALUES_EQUAL(lookup["lookup_by"].GetArraySafe().size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(lookup["lookup_by"][0].GetStringSafe(), "Key");
         UNIT_ASSERT(FindPlanNodeByKv(table["reads"], "type", "FullScan").IsDefined());
+
+        const auto checkEscapedLike = [&](const char* predicate, const char* expected) {
+            const auto primary = execute("PRIMARY KEY", predicate, "");
+            const auto indexed = execute("fulltext_idx", predicate, "");
+            CompareYson(expected, FormatResultSetYson(primary.GetResultSet(0)), predicate);
+            CompareYson(expected, FormatResultSetYson(indexed.GetResultSet(0)), predicate);
+            // Both rows contain each trigram, but only key 2 matches the full abc pattern.
+            AssertTableStats(indexed, "/Root/Texts", {.ExpectedReads = edge ? 9u : 2u});
+            if (edge) {
+                const auto scan = FindPlanNodeByKv(explain(predicate, ""), "IndexSelectionInfo", fallbackInfo);
+                UNIT_ASSERT_VALUES_EQUAL(scan["Name"].GetStringSafe(), "TableFullScan");
+            }
+        };
+        checkEscapedLike(R"sql(Text ILIKE "%abc!\\w%"u ESCAPE '!')sql", "[[[2u]]]");
+        checkEscapedLike(R"sql(Text ILIKE "%releases!!\\yt%"u ESCAPE '!')sql", "[[[2u]];[[600u]]]");
 
         const TString keywords = "FulltextMatch(Text, $pattern)";
         const auto keyOnly = execute("fulltext_idx", keywords, "cats");

@@ -66,7 +66,7 @@ public:
             .MaxFileSize = maxFileSize,
             .MaxFilePartSize = maxFilePartSize,
             .IoThreadPoolQueueSize = ioThreadPoolQueueSize
-        }, std::move(ioThreadPool));
+        });
     }
 
     TActorId StartSpillingServiceWithoutRoot(const TFsPath& root, bool requireExistingRoot) {
@@ -76,10 +76,10 @@ public:
             .MaxFileSize = 500,
             .MaxFilePartSize = 100,
             .RequireExistingRoot = requireExistingRoot
-        }, {});
+        });
     }
 
-    TActorId RegisterSpillingService(TFileSpillingServiceConfig config, THolder<IThreadPool> ioThreadPool) {
+    TActorId RegisterSpillingService(TFileSpillingServiceConfig config) {
         SpillingRoot_ = config.Root;
         SpillingSessionId_ = CreateGuidAsString();
         config.SpillingSessionId = SpillingSessionId_;

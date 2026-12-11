@@ -11,3 +11,5 @@ items:
     path: spilling/toc_p.yaml
 - name: Расхождение времени между клиентскими хостами и кластером
   href: client-clock-skew.md
+- name: Диагностика клиентов топиков по метрикам SDK
+  href: topic-sdk-metrics.md

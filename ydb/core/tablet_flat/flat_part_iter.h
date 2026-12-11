@@ -1263,17 +1263,6 @@ namespace NTable {
             return EReady::Data;
         }
 
-        // All physical deltas precede the materialized versions of this key.
-        bool NextVersionScanRecord()
-        {
-            Y_DEBUG_ABORT_UNLESS(!SkipMainVersion);
-            if (IsDelta()) {
-                return SkipDelta() == EReady::Data;
-            }
-            SkipMainDeltas = 0;
-            return false;
-        }
-
         void Apply(TRowState& row,
                    NTable::ITransactionMapSimplePtr committedTransactions,
                    NTable::ITransactionObserverSimplePtr transactionObserver) const
@@ -1818,12 +1807,6 @@ namespace NTable {
         {
             Y_DEBUG_ABORT_UNLESS(CurrentIt);
             return CurrentIt->SkipDelta();
-        }
-
-        bool NextVersionScanRecord()
-        {
-            Y_DEBUG_ABORT_UNLESS(CurrentIt);
-            return CurrentIt->NextVersionScanRecord();
         }
 
     private:

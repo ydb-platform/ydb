@@ -218,14 +218,6 @@ namespace NTable {
             return bool(CurrentVersion);
         }
 
-        // Walk physical updates without consulting their transaction status.
-        // At the end, rewind for the committed-version pass on the same key.
-        bool NextVersionScanRecord()
-        {
-            CurrentVersion = GetCurrentVersion()->Next;
-            return CurrentVersion != nullptr;
-        }
-
         void Apply(TRowState& row,
                    NTable::ITransactionMapSimplePtr committedTransactions,
                    NTable::ITransactionObserverSimplePtr transactionObserver) const

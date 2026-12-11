@@ -54,7 +54,7 @@ Y_UNIT_TEST_SUITE(TCompaction) {
         UNIT_ASSERT(!eggs.Parts && eggs.NoResult());
     }
 
-    Y_UNIT_TEST(LockOnCommittedDeltaBeforeOpenDelta)
+    Y_UNIT_TEST(LockOnCommittedSavepointDelta)
     {
         using namespace NTest;
 
@@ -63,23 +63,20 @@ Y_UNIT_TEST_SUITE(TCompaction) {
             .Col(0, 1, NScheme::NTypeIds::Uint32)
             .Key({ 0 });
 
-        constexpr ui64 openTx = 10, committedTx = 20, lockTx = 30;
-        auto older = TPartCook(lay, { false, 4096 }, { }, TEpoch::FromIndex(1))
-            .Lock(ELockMode::Shared, lockTx).Delta(openTx, 1).AddN(1_u64, 10_u32)
-            .Finish();
-        auto newer = TPartCook(lay, { false, 4096 }, { }, TEpoch::FromIndex(2))
+        constexpr ui64 committedTx = 20, lockTx = 30;
+        auto part = TPartCook(lay, { false, 4096 })
             .Lock(ELockMode::Exclusive, lockTx).Delta(committedTx, 2).AddN(1_u64, 20_u32)
             .Finish();
 
-        TSubset subset(TEpoch::Zero(), older.Scheme, TVector<TPartView>{ older.ToPartView(), newer.ToPartView() });
+        TSubset subset(TEpoch::Zero(), part.Scheme, TVector<TPartView>{ part.ToPartView() });
         subset.CommittedTransactions.Add(committedTx, TRowVersion(1, 1));
         auto result = TCompaction().Do(subset);
 
         TTestEnv env;
         TPartIter it(result.Lone().Get(), {1}, result.Scheme->Keys, &env);
         UNIT_ASSERT_VALUES_EQUAL(it.Seek(0), EReady::Data);
-        UNIT_ASSERT(it.IsDelta());
-        UNIT_ASSERT_VALUES_EQUAL(it.GetDeltaTxId(), openTx);
+        UNIT_ASSERT(!it.IsDelta());
+        UNIT_ASSERT_VALUES_EQUAL(it.GetRowVersion(), TRowVersion(1, 1));
         const auto [mode, owner] = it.GetLockInfo();
         UNIT_ASSERT(mode == ELockMode::Exclusive);
         UNIT_ASSERT_VALUES_EQUAL(owner, lockTx);

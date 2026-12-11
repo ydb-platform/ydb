@@ -21,7 +21,6 @@ enum class ENext {
     All,
     Data,
     Uncommitted,
-    ScanVersions, // enumerate all uncommitted deltas before reconstructing committed versions
 };
 
 template<class TIterOps>
@@ -38,13 +37,6 @@ class TTableIterBase : TNonCopyable {
         Turn    = 2,
         Snap    = 3,
         Fill    = 4,
-    };
-
-    enum class EVersionScanPhase : ui8 {
-        None,
-        BeforeCommitted,
-        AfterCommitted,
-        CommittedHead,
     };
 
     class TEraseCachingState {
@@ -290,10 +282,7 @@ public:
             } else if (Stage == EStage::Turn) {
                 Ready = Turn();
             } else if (Stage == EStage::Snap) {
-                if (mode == ENext::ScanVersions) {
-                    VersionScanPhase = EVersionScanPhase::BeforeCommitted;
-                    Stage = EStage::Fill;
-                } else if (mode != ENext::Uncommitted) {
+                if (mode != ENext::Uncommitted) {
                     Ready = Snap();
                     // Interrupt range when key state might change between iterations
                     if (ErasedKeysCache && mode == ENext::Data && Stats.UncertainErase) {
@@ -484,20 +473,12 @@ private:
     bool Delta = false;
     bool Uncommitted = false;
 
-    EVersionScanPhase VersionScanPhase = EVersionScanPhase::None;
-    bool VersionScanLockVisible = false;
-
-    bool ScanningDeltas() const {
-        return VersionScanPhase == EVersionScanPhase::BeforeCommitted || VersionScanPhase == EVersionScanPhase::AfterCommitted;
-    }
-
     EReady Start();
     EReady Turn();
     EReady Snap();
     EReady Snap(TRowVersion rowVersion);
     EReady DoSkipUncommitted();
-    EReady Apply(bool advanceScanRecord = false);
-    bool ApplyVersionScanDelta(bool advance);
+    EReady Apply();
     void InitLastKey(ERowOp op);
     void AddReadyIterator(TArrayRef<const TCell> key, TIteratorId itId);
     void AddNotReadyIterator(TIteratorId itId);
@@ -660,7 +641,6 @@ inline EReady TTableIterBase<TIteratorOps>::Start()
     }
 
     Stage = EStage::Snap;
-    VersionScanPhase = EVersionScanPhase::None;
     Stats.UncertainErase = false;
     Inactive = Iterators.end();
     return EReady::Data;
@@ -804,10 +784,6 @@ inline EReady TTableIterBase<TIteratorOps>::SkipUncommitted()
         return Ready = Apply();
     }
 
-    if (ScanningDeltas()) {
-        return Ready = Apply(true);
-    }
-
     switch (DoSkipUncommitted()) {
         case EReady::Data:
             return Ready = Apply();
@@ -830,10 +806,6 @@ inline std::tuple<ELockMode, ui64> TTableIterBase<TIteratorOps>::GetLockInfo() c
 
     // There must be at least one active iterator
     Y_DEBUG_ABORT_UNLESS(Active != Inactive);
-
-    if (ScanningDeltas() && !VersionScanLockVisible) {
-        return { ELockMode::None, 0 };
-    }
 
     TIteratorId ai = TReverseIter(Inactive)->IteratorId;
     switch (ai.Type) {
@@ -1019,59 +991,7 @@ inline EReady TTableIterBase<TIteratorOps>::DoSkipUncommitted()
 }
 
 template<class TIteratorOps>
-inline bool TTableIterBase<TIteratorOps>::ApplyVersionScanDelta(bool advance)
-{
-    auto visit = [&](auto& it) {
-        if (advance && !it.NextVersionScanRecord()) {
-            return false;
-        }
-
-        do {
-            VersionScanLockVisible = VersionScanPhase == EVersionScanPhase::BeforeCommitted;
-            if (it.IsDelta()) {
-                const ui64 txId = it.GetDeltaTxId();
-                if (!CommittedTransactions.Find(txId)) {
-                    DeltaTxId = txId;
-                    DeltaSavepointSeqNum = it.GetDeltaSavepointSeqNum();
-                    it.ApplyDelta(State);
-                    return true;
-                }
-                if (it.IsDeltaLockOnly()) {
-                    continue; // lock-only deltas disappear on commit
-                }
-            }
-
-            if (VersionScanLockVisible) {
-                // Row locks are visible down to and including the first committed row.
-                VersionScanPhase = EVersionScanPhase::AfterCommitted;
-                const auto [mode, lockTxId] = it.GetLockInfo();
-                if (mode != ELockMode::None && !CommittedTransactions.Find(lockTxId)) {
-                    // This row may carry a different transaction's lock. Emit it
-                    // as a lock-only delta before processing any older updates.
-                    DeltaTxId = lockTxId;
-                    DeltaSavepointSeqNum = 0;
-                    return true;
-                }
-            }
-        } while (it.NextVersionScanRecord());
-        return false;
-    };
-
-    while (Inactive != Active) {
-        const auto id = TReverseIter(Inactive)->IteratorId;
-        Y_DEBUG_ABORT_UNLESS(id.Type == EType::Mem || id.Type == EType::Run);
-        if (id.Type == EType::Mem ? visit(*MemIters[id.Index]) : visit(*RunIters[id.Index])) {
-            Delta = Uncommitted = true;
-            return true;
-        }
-        --Inactive;
-        advance = false;
-    }
-    return false;
-}
-
-template<class TIteratorOps>
-inline EReady TTableIterBase<TIteratorOps>::Apply(bool advanceScanRecord)
+inline EReady TTableIterBase<TIteratorOps>::Apply()
 {
     State.Reset(Remap.CellDefaults());
 
@@ -1079,27 +999,6 @@ inline EReady TTableIterBase<TIteratorOps>::Apply(bool advanceScanRecord)
 
     for (auto &pin: Remap.KeyPins())
         State.Set(pin.Pos, { ECellOp::Set, ELargeObj::Inline }, key[pin.Key]);
-
-    if (ScanningDeltas()) {
-        // A committed delta can precede an open one in this or an older layer.
-        if (ApplyVersionScanDelta(advanceScanRecord)) {
-            if (State.Need()) {
-                return EReady::Page;
-            }
-            Stage = EStage::Done;
-            return EReady::Data;
-        }
-        // Each exhausted source has rewound its cursor to the head of this key.
-        Inactive = Iterators.end();
-        VersionScanPhase = EVersionScanPhase::CommittedHead;
-    }
-    if (VersionScanPhase == EVersionScanPhase::CommittedHead) {
-        const auto ready = Snap(TRowVersion::Max());
-        if (ready != EReady::Data) {
-            return ready;
-        }
-        VersionScanPhase = EVersionScanPhase::None;
-    }
 
     // We must have at least one active iterator
     Y_DEBUG_ABORT_UNLESS(Active != Inactive);

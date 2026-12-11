@@ -42,12 +42,10 @@ namespace NMem {
     struct TMemTableSnapshot {
         TIntrusiveConstPtr<TMemTable> MemTable;
         NMem::TTreeSnapshot Snapshot;
-        bool HasTxData; // captured with the snapshot while the table may still be mutable
 
         TMemTableSnapshot(TIntrusiveConstPtr<TMemTable> memTable, NMem::TTreeSnapshot snapshot)
             : MemTable(std::move(memTable))
             , Snapshot(std::move(snapshot))
-            , HasTxData(!MemTable->GetTxIdStats().empty())
         { }
 
         const TMemTable& operator*() const {

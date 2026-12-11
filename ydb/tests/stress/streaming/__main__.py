@@ -18,7 +18,22 @@ if __name__ == '__main__':
     parser.add_argument('--duration', default=60, type=int, help='A duration of workload in seconds.')
     parser.add_argument('--partitions-count', default=10, type=int, help='Partitions count.')
     parser.add_argument('--prefix', default=None, type=str, help='Topic/source name prefix')
+    parser.add_argument(
+        '--monitoring-endpoint',
+        action='append',
+        default=[],
+        help='Node monitoring URL (repeat for all execution nodes)',
+    )
+    parser.add_argument('--seed', default=0, type=int, help='SLJ probe random seed')
     args = parser.parse_args()
 
-    with Workload(args.endpoint, args.database, args.duration, args.partitions_count, args.prefix) as workload:
+    with Workload(
+        args.endpoint,
+        args.database,
+        args.duration,
+        args.partitions_count,
+        args.prefix,
+        monitoring_endpoints=args.monitoring_endpoint,
+        seed=args.seed,
+    ) as workload:
         workload.loop()

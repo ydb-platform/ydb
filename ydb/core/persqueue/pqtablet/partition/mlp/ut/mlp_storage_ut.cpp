@@ -944,6 +944,7 @@ Y_UNIT_TEST(FifoReadDelayedMessageAfterRetentionExpiredHead) {
 
     utils.TimeProvider->Tick(TDuration::Seconds(6));
     utils.Storage.ProccessDeadlines();
+    utils.Storage.Compact();
 
     UNIT_ASSERT(utils.ReadMessages(10).empty());
 }

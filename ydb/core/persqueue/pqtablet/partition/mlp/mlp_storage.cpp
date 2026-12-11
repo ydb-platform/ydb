@@ -184,13 +184,6 @@ TStorage::TTryGetMessageResult TStorage::TryGetMessage(ui64 offset, const std::o
     YDB_LOG_ENSURE(message != nullptr,
         {"offset", offset},
         {"case", caseDescription});
-    if (message->GetStatus() == EMessageStatus::Delayed && KeepMessageOrder) {
-        return TTryGetMessageResult{
-            .Message = message,
-            .TryNextInGroup = false,
-            .Usable = false,
-        };
-    }
     if (message->GetStatus() != EMessageStatus::Unprocessed) {
         // in FIFO mode the first message in the group always Unprocessed
         YDB_LOG_ENSURE(!KeepMessageOrder,

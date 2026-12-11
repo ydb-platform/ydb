@@ -2903,14 +2903,28 @@ void TKqpTasksGraph::BuildFullTextScanTasksFromSource(TStageInfo& stageInfo, TQu
 
     {
         TStringBuilder queryBuilder;
-        for (const auto& query : fullTextSource.GetQuerySettings().GetQueryValue()) {
+        const auto& queryValues = fullTextSource.GetQuerySettings().GetQueryValue();
+        auto* querySettings = settings->MutableQuerySettings();
+        // Logical planning interleaves explicit query values with single-space separators.
+        // Validate that contract before using positions to distinguish query arguments.
+        YQL_ENSURE(queryValues.empty() || queryValues.size() % 2 == 1,
+            "Expected fulltext query values interleaved with separators");
+        bool explicitQuery = true;
+        for (const auto& query : queryValues) {
             auto value = ExtractPhyValue(
                 stageInfo, query,
                 TxAlloc->HolderFactory, TxAlloc->TypeEnv, NUdf::TUnboxedValuePod());
-            queryBuilder << TString(value.AsStringRef());
+            const TStringBuf resolved(value.AsStringRef());
+            if (!explicitQuery) {
+                YQL_ENSURE(resolved == " ", "Expected a single-space fulltext query separator");
+            } else if (queryValues.size() > 1) {
+                querySettings->AddQueryArguments(TString(resolved));
+            }
+            queryBuilder << resolved;
+            explicitQuery = !explicitQuery;
         }
 
-        settings->MutableQuerySettings()->SetQuery(TString(queryBuilder));
+        querySettings->SetQuery(TString(queryBuilder));
     }
 
     for (const auto& query : fullTextSource.GetQuerySettings().GetPatternQueries()) {

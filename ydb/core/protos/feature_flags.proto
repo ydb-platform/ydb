@@ -469,5 +469,7 @@ message TFeatureFlags {
     optional bool EnableChecksumTable = 402 [default = false];
     optional bool EnableCdcKeyRangePartitioning = 407 [default = false];
     optional bool EnableDiscoveryLongPolling = 408 [default = false];
+    // Allow PQ tablets to forward mirrored topic configs to PQRB for schema replication.
+    optional bool EnableTopicSchemaReplication = 414 [default = false];
     optional bool EnableFulltextIndexTtl = 418 [default = false];
 }

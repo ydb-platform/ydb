@@ -273,20 +273,26 @@ Y_UNIT_TEST_SUITE(TDescriberTests) {
         UNIT_ASSERT_VALUES_EQUAL(topicInfo.RealPath, "/Root/topic1");
     }
 
-    Y_UNIT_TEST(TopicNotCanonizedPath) {
+    Y_UNIT_TEST_TWIN(TopicNotCanonizedPath, enableRelativePaths) {
         auto setup = std::make_shared<TTopicSdkTestSetup>(TEST_CASE_NAME);
         EnableDescriberLogs(*setup);
 
         ExecuteDDL(*setup, "CREATE TOPIC topic1");
 
         auto& runtime = setup->GetRuntime();
-        StartDescribe(runtime, {"Root/topic1"});
+        runtime.GetAppData().FeatureFlags.SetEnableRelativePaths(enableRelativePaths);
+        StartDescribe(runtime, {"Root/topic1", "/Root/topic1"});
         auto topics = WaitResult(runtime);
 
         UNIT_ASSERT(topics.contains("Root/topic1"));
-        auto& topicInfo = topics["Root/topic1"];
-        UNIT_ASSERT_VALUES_EQUAL(topicInfo.Status, NDescriber::EStatus::Success);
-        UNIT_ASSERT_VALUES_EQUAL(topicInfo.RealPath, "/Root/topic1");
+        UNIT_ASSERT_VALUES_EQUAL(topics.at("Root/topic1").Status,
+            enableRelativePaths ? NDescriber::EStatus::NotFound : NDescriber::EStatus::Success);
+        if (!enableRelativePaths) {
+            UNIT_ASSERT_VALUES_EQUAL(topics.at("Root/topic1").RealPath, "/Root/topic1");
+        }
+        UNIT_ASSERT(topics.contains("/Root/topic1"));
+        UNIT_ASSERT_VALUES_EQUAL(topics.at("/Root/topic1").Status, NDescriber::EStatus::Success);
+        UNIT_ASSERT_VALUES_EQUAL(topics.at("/Root/topic1").RealPath, "/Root/topic1");
     }
 
     // -------------------------------------------------------------------------

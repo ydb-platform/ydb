@@ -29,6 +29,7 @@
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/datetime/base.h>
 #include <util/generic/algorithm.h>
+#include <util/generic/hash_set.h>
 #include <util/generic/scope.h>
 #include <util/string/builder.h>
 #include <util/string/printf.h>
@@ -1075,10 +1076,10 @@ Y_UNIT_TEST_SUITE(ReplicationCreation) {
 }
 
 Y_UNIT_TEST_SUITE(StatsDescription) {
-    TReplicationTestInfo StartPausedReplicationWithSourceStreams(TTestEnv& env, ui32 targetCount = 1) {
+    TReplicationTestInfo StartReplicationWithSourceStreams(TTestEnv& env, ui32 targetCount, bool initialScan) {
         auto& runtime = env.GetRuntime();
         UNIT_ASSERT(!runtime.IsRealThreads());
-        runtime.GetAppData().ReplicationConfig.SetInitialScan(false);
+        runtime.GetAppData().ReplicationConfig.SetInitialScan(initialScan);
         for (ui32 i = 1; i <= targetCount; ++i) {
             CreateSourceTable(env, Sprintf("bootstrap%u", i));
         }
@@ -1095,6 +1096,10 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
         const auto info = StartReplication(env, targetCount);
         runtime.WaitFor("source stream setup", [&] { return streams.size() == targetCount; }, TDuration::Seconds(60));
         return info;
+    }
+
+    TReplicationTestInfo StartPausedReplicationWithSourceStreams(TTestEnv& env) {
+        return StartReplicationWithSourceStreams(env, 1, /*initialScan=*/false);
     }
 
     THolder<TEvController::TEvDescribeReplication> MakeStatsRequest(const TReplicationTestInfo& info) {
@@ -1248,27 +1253,32 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
             TDuration::MilliSeconds(100)));
     }
 
-    Y_UNIT_TEST(UnresponsiveProxyReturnsPartialStats) {
+    void CheckScanProgress(bool replyFromBothTables) {
         TTestEnv env(true, NTestHelpers::ERuntimeMode::Simulated);
         auto& runtime = env.GetRuntime();
-        const auto info = StartPausedReplicationWithSourceStreams(env, 2);
+        const auto info = StartReplicationWithSourceStreams(env, 2, /*initialScan=*/true);
         const auto description = DescribeReplication(env, info);
         UNIT_ASSERT_VALUES_EQUAL(description->Get()->Record.TargetsSize(), 2);
         const auto first = description->Get()->Record.GetTargets(0);
-        ui32 requests = 0;
+        const auto second = description->Get()->Record.GetTargets(1);
+        UNIT_ASSERT_UNEQUAL(first.GetId(), second.GetId());
+        const THashSet<ui64> expected{first.GetId(), second.GetId()};
+        auto pendingRequests = expected;
         auto observer = runtime.AddObserver<TEvYdbProxy::TEvDescribeTableRequest>(
             [&](TEvYdbProxy::TEvDescribeTableRequest::TPtr& ev) {
                 const auto activity = runtime.FindActor(ev->Sender)->GetActivityType();
                 if (activity != NKikimrServices::TActivity::REPLICATION_CONTROLLER_TARGET_DESCRIBER) {
                     return;
                 }
-                ++requests;
-                if (ev->Cookie == first.GetId()) {
+                UNIT_ASSERT_C(pendingRequests.erase(ev->Cookie), "Unexpected target cookie " << ev->Cookie);
+                const bool isFirst = ev->Cookie == first.GetId();
+                if (isFirst || replyFromBothTables) {
                     Ydb::Table::DescribeTableResult table;
                     auto& stream = *table.add_changefeeds();
-                    stream.set_name(first.GetSrcStreamName());
-                    stream.mutable_initial_scan_progress()->set_parts_total(4);
-                    stream.mutable_initial_scan_progress()->set_parts_completed(1);
+                    stream.set_name(isFirst ? first.GetSrcStreamName() : second.GetSrcStreamName());
+                    auto* progress = stream.mutable_initial_scan_progress();
+                    progress->set_parts_total(isFirst ? 4 : 6);
+                    progress->set_parts_completed(isFirst ? 1 : 3);
                     runtime.Send(new IEventHandle(
                         ev->Sender,
                         ev->GetRecipientRewrite(),
@@ -1279,7 +1289,6 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
                         0,
                         ev->Cookie));
                 }
-                // The other request is accepted but never answered.
                 ev.Reset();
             });
         env.SendAsync(info.ControllerId, MakeStatsRequest(info));
@@ -1287,16 +1296,34 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
             env.GetSender(),
             TDuration::Seconds(6));
         UNIT_ASSERT(result);
-        UNIT_ASSERT_VALUES_EQUAL(requests, 2);
+        UNIT_ASSERT(pendingRequests.empty());
         UNIT_ASSERT(result->Get()->Record.GetStatus() == NKikimrReplication::TEvDescribeReplicationResult::SUCCESS);
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.TargetsSize(), 2);
+        auto pendingTargets = expected;
         for (const auto& target : result->Get()->Record.GetTargets()) {
-            UNIT_ASSERT_VALUES_EQUAL(target.HasInitialScanProgress(), target.GetId() == first.GetId());
-            if (target.GetId() == first.GetId()) {
-                UNIT_ASSERT_VALUES_EQUAL(target.GetInitialScanProgress(), 25);
+            UNIT_ASSERT_C(pendingTargets.erase(target.GetId()), "Unexpected target ID " << target.GetId());
+            const bool isFirst = target.GetId() == first.GetId();
+            UNIT_ASSERT_VALUES_EQUAL(target.HasInitialScanProgress(), isFirst || replyFromBothTables);
+            if (target.HasInitialScanProgress()) {
+                UNIT_ASSERT_VALUES_EQUAL(target.GetInitialScanProgress(), isFirst ? 25 : 50);
             }
         }
-        UNIT_ASSERT(!result->Get()->Record.GetState().GetStandBy().HasInitialScanProgress());
+        UNIT_ASSERT(pendingTargets.empty());
+        const auto& state = result->Get()->Record.GetState();
+        UNIT_ASSERT(state.HasStandBy());
+        UNIT_ASSERT_VALUES_EQUAL(state.GetStandBy().HasInitialScanProgress(), replyFromBothTables);
+        if (replyFromBothTables) {
+            // Four completed partitions out of ten across both tables.
+            UNIT_ASSERT_VALUES_EQUAL(state.GetStandBy().GetInitialScanProgress(), 40);
+        }
+    }
+
+    Y_UNIT_TEST(UnresponsiveProxyReturnsPartialStats) {
+        CheckScanProgress(false);
+    }
+
+    Y_UNIT_TEST(ReportsAggregateScanProgressForBothTables) {
+        CheckScanProgress(true);
     }
 }
 

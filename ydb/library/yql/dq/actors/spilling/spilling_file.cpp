@@ -19,6 +19,8 @@
 #include <util/generic/deque.h>
 #include <util/generic/vector.h>
 #include <util/folder/dirut.h>
+#include <util/system/error.h>
+#include <util/system/sysstat.h>
 #include <util/system/user.h>
 
 namespace NYql::NDq {
@@ -29,6 +31,31 @@ namespace {
 
 // Read, write, and execute by owner only
 constexpr int DIR_MODE = S_IRWXU;
+// Like /tmp: nodes running under different OS users create their session directories in the root,
+// and the sticky bit prevents them from deleting each other's directories
+constexpr int SHARED_ROOT_MODE = MODE0777 | S_ISVTX;
+
+// Sets the mode explicitly, since mkdir applies the umask of the process.
+// An existing directory is left as is: it may belong to another user or be prepared by the administrator.
+void MakeDirWithMode(const TFsPath& dir, int mode) {
+    if (Mkdir(dir.c_str(), mode) != 0) {
+        if (LastSystemError() != EEXIST) {
+            ythrow TIoSystemError() << "could not create directory " << dir;
+        }
+        return;
+    }
+    if (Chmod(dir.c_str(), mode) != 0) {
+        ythrow TIoSystemError() << "could not change mode of directory " << dir;
+    }
+}
+
+void MakeDirsWithMode(const TFsPath& dir, int mode, int parentMode) {
+    if (dir.Exists()) {
+        return;
+    }
+    MakeDirsWithMode(dir.Parent(), parentMode, parentMode);
+    MakeDirWithMode(dir, mode);
+}
 
 #define LOG_D(s) LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, s)
 #define LOG_I(s) LOG_INFO_S(*TlsActivationContext,  NKikimrServices::KQP_COMPUTE, s)
@@ -277,7 +304,9 @@ private:
                 throw TIoException() << SessionRoot_ << " is a symlink, can not start Spilling Service";
             }
             SessionRoot_.ForceDelete();
-            // SpillingRoot_ must already exist, create only the directory of this session inside it
+            if (!Config_.RequireExistingRoot) {
+                MakeDirsWithMode(SpillingRoot_, SHARED_ROOT_MODE, MODE0755);
+            }
             SessionRoot_.MkDir(DIR_MODE);
         } catch (const yexception& e) {
             const TString root = SessionRoot_.GetPath();

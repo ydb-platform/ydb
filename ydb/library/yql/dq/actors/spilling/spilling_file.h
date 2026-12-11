@@ -26,6 +26,8 @@ struct TFileSpillingServiceConfig {
     ui32 IoThreadPoolWorkersCount = 2;
     ui32 IoThreadPoolQueueSize = 1000;
     bool CleanupOnShutdown = false;
+    // Root must already exist, only the session directory is created inside it
+    bool RequireExistingRoot = false;
 };
 
 inline NActors::TActorId MakeDqLocalFileSpillingServiceID(ui32 nodeId) {

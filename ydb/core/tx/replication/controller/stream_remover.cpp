@@ -12,6 +12,8 @@
 
 #include <util/generic/algorithm.h>
 
+#include <optional>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
 namespace NKikimr::NReplication::NController {
@@ -99,11 +101,15 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
             if (IsTopicTarget(Kind)) {
                 if (result.GetStatus() == NYdb::EStatus::SCHEME_ERROR) {
                     if (Kind == TReplication::ETargetKind::CdcTopic) {
-                        return CheckSourceTable();
+                        return CheckStreamAbsent(std::move(result));
                     }
                     return CheckParentDirectory(SrcPath);
                 }
                 return Schedule(RetryInterval, new TEvents::TEvWakeup(ProxyGeneration));
+            }
+            // Only a confirmed absence counts as removed: a failure keeps the stream for a retry.
+            if (EqualToOneOf(result.GetStatus(), NYdb::EStatus::SCHEME_ERROR, NYdb::EStatus::NOT_FOUND)) {
+                return CheckStreamAbsent(std::move(result));
             }
         } else {
             YDB_LOG_INFO("Success",
@@ -113,29 +119,40 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
         Reply(std::move(result));
     }
 
-    void CheckSourceTable() {
-        const TString tablePath(ExtractParent(SrcPath));
+    void CheckStreamAbsent(NYdb::TStatus failure) {
+        Failure = std::move(failure);
+        const TString tablePath = Kind == TReplication::ETargetKind::CdcTopic ? TString(ExtractParent(SrcPath)) : SrcPath;
         Send(YdbProxy, new TEvYdbProxy::TEvDescribeTableRequest(tablePath, {}), 0, ProxyGeneration);
     }
 
     void Handle(TEvYdbProxy::TEvDescribeTableResponse::TPtr& ev) {
-        if (ev->Cookie != ProxyGeneration) {
+        if (ev->Cookie != ProxyGeneration || !Failure) {
             return;
         }
 
+        const bool cdc = Kind == TReplication::ETargetKind::CdcTopic;
         const auto& result = ev->Get()->Result;
         if (result.IsSuccess()) {
-            const auto streams = result.GetTableDescription().GetChangefeedDescriptions();
-            const auto name = ExtractBase(SrcPath);
-            if (!AnyOf(streams, [&](const auto& stream) { return TStringBuf(stream.GetName()) == name; })) {
+            const auto changefeeds = result.GetTableDescription().GetChangefeedDescriptions();
+            const auto name = cdc ? ExtractBase(SrcPath) : TStringBuf(StreamName);
+            const bool present = AnyOf(changefeeds, [&](const auto& changefeed) {
+                return TStringBuf(changefeed.GetName()) == name;
+            });
+            if (!present) {
                 return Reply(NYdb::TStatus(NYdb::EStatus::SUCCESS, {}));
             }
         } else if (EqualToOneOf(result.GetStatus(), NYdb::EStatus::SCHEME_ERROR, NYdb::EStatus::NOT_FOUND)) {
-            // Check the table's directory, never enumerate the table as if its CDCs were ordinary topics.
-            return CheckParentDirectory(TString(ExtractParent(SrcPath)));
+            if (cdc) {
+                // Check the table's directory to confirm that its CDC consumer is gone.
+                return CheckParentDirectory(TString(ExtractParent(SrcPath)));
+            }
+            return Reply(NYdb::TStatus(NYdb::EStatus::SUCCESS, {}));
         }
 
-        Schedule(RetryInterval, new TEvents::TEvWakeup(ProxyGeneration));
+        if (cdc || IsRetryableError(result)) {
+            return Schedule(RetryInterval, new TEvents::TEvWakeup(ProxyGeneration));
+        }
+        Reply(std::move(*Failure));
     }
 
     void CheckParentDirectory(TString childPath) {
@@ -201,6 +218,7 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
 
     void Handle(TEvents::TEvWakeup::TPtr& ev) {
         if (ev->Get()->Tag == ProxyGeneration) {
+            Failure.reset();
             DropStream();
         }
     }
@@ -276,6 +294,7 @@ private:
     const TString SrcPath;
     const TString StreamName;
     TString ChildPath;
+    std::optional<NYdb::TStatus> Failure; // a drop error waiting for the stream's absence to be checked
     const NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
     static constexpr auto RetryInterval = TDuration::Seconds(10);

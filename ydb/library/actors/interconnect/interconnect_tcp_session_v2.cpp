@@ -81,7 +81,8 @@ namespace NActors {
             {"sender", ev->Sender},
             {"self", ev->Get()->Self},
             {"peer", ev->Get()->Peer},
-            {"socket", i64(*ev->Get()->Socket)});
+            {"socket", i64(*ev->Get()->Socket)},
+            {"compression", Params.GetCompressionName()});
 
         Socket = std::move(ev->Get()->Socket);
         XdcSocket = std::move(ev->Get()->XdcSocket);
@@ -277,9 +278,7 @@ namespace NActors {
         str << "<tr><td>Params.UseExternalDataChannel</td><td>" << Params.UseExternalDataChannel << "</td></tr>";
         str << "<tr><td>Params.UseCompressionZstd</td><td>" << Params.UseCompressionZstd << "</td></tr>";
         str << "<tr><td>Params.UseXdcCompression</td><td>" << Params.UseXdcCompression << "</td></tr>";
-        const TV2CompressionMode compression = GetCompressionMode();
-        str << "<tr><td>Compression</td><td>" << (compression.Xdc ? "zstd main+xdc" : compression.Main ? "zstd main" : "none")
-            << "</td></tr>";
+        str << "<tr><td>Compression</td><td>" << Params.GetCompressionName() << "</td></tr>";
         str << "</table>";
         str << "</div></div>";
         Proxy->Common->UringEngineV2->IssueMonRequest(EngineHandle, std::move(ev));

@@ -308,7 +308,7 @@ bool Insert(TColumnEngineForLogs& engine, TTestDbWrapper& db, TSnapshot snap, st
 
     AddIdsToBlobs(changes->MutableAppendedPortions(), blobs, step);
 
-    const bool result = engine.ApplyChangesOnTxCreate(changes, snap) && engine.ApplyChangesOnExecute(db, changes, snap);
+    const bool result = engine.ApplyChangesOnExecute(db, changes, snap, snap);
 
     NOlap::TWriteIndexContext contextExecute(nullptr, db, engine, snap);
     changes->WriteIndexOnExecute(nullptr, contextExecute);
@@ -372,7 +372,7 @@ bool Compact(TColumnEngineForLogs& engine, TTestDbWrapper& db, TSnapshot snap, N
 
     //    UNIT_ASSERT_VALUES_EQUAL(changes->GetTmpGranuleIds().size(), expected.NewGranules);
 
-    const bool result = engine.ApplyChangesOnTxCreate(changes, snap) && engine.ApplyChangesOnExecute(db, changes, snap);
+    const bool result = engine.ApplyChangesOnExecute(db, changes, snap, snap);
     NOlap::TWriteIndexContext contextExecute(nullptr, db, engine, snap);
     changes->WriteIndexOnExecute(nullptr, contextExecute);
     NOlap::TWriteIndexCompleteContext contextComplete(NActors::TActivationContext::AsActorContext(), 0, 0, TDuration::Zero(), engine, snap);
@@ -401,7 +401,7 @@ bool Cleanup(TColumnEngineForLogs& engine, TTestDbWrapper& db, TSnapshot snap, u
     UNIT_ASSERT_VALUES_EQUAL(changes->GetPortionsToDrop().size(), expectedToDrop);
 
     changes->StartEmergency();
-    const bool result = engine.ApplyChangesOnTxCreate(changes, snap) && engine.ApplyChangesOnExecute(db, changes, snap);
+    const bool result = engine.ApplyChangesOnExecute(db, changes, snap, snap);
     NOlap::TWriteIndexContext contextExecute(nullptr, db, engine, snap);
     changes->WriteIndexOnExecute(nullptr, contextExecute);
     NOlap::TWriteIndexCompleteContext contextComplete(NActors::TActivationContext::AsActorContext(), 0, 0, TDuration::Zero(), engine, snap);
@@ -459,7 +459,7 @@ bool Ttl(TColumnEngineForLogs& engine, TTestDbWrapper& db, const THashMap<TInter
             std::make_shared<TTestCompactionAccessorsSubscriber>(changes, std::make_shared<NOlap::TVersionedIndex>(engine.GetVersionedIndex())));
         engine.FetchDataAccessors(request);
     }
-    const bool result = engine.ApplyChangesOnTxCreate(changes, TSnapshot(1, 1)) && engine.ApplyChangesOnExecute(db, changes, TSnapshot(1, 1));
+    const bool result = engine.ApplyChangesOnExecute(db, changes, TSnapshot(1, 1), TSnapshot(1, 1));
     NOlap::TWriteIndexContext contextExecute(nullptr, db, engine, TSnapshot(1, 1));
     changes->WriteIndexOnExecute(nullptr, contextExecute);
     NOlap::TWriteIndexCompleteContext contextComplete(

@@ -99,14 +99,6 @@ simdjson_inline bool is_ascii(const simd8x64<uint8_t>& input) {
   return input.reduce_or().is_ascii();
 }
 
-simdjson_unused simdjson_inline simd8<bool> must_be_continuation(const simd8<uint8_t> prev1, const simd8<uint8_t> prev2, const simd8<uint8_t> prev3) {
-  simd8<uint8_t> is_second_byte = prev1.saturating_sub(0xc0u-1); // Only 11______ will be > 0
-  simd8<uint8_t> is_third_byte  = prev2.saturating_sub(0xe0u-1); // Only 111_____ will be > 0
-  simd8<uint8_t> is_fourth_byte = prev3.saturating_sub(0xf0u-1); // Only 1111____ will be > 0
-  // Caller requires a bool (all 1's). All values resulting from the subtraction will be <= 64, so signed comparison is fine.
-  return simd8<int8_t>(is_second_byte | is_third_byte | is_fourth_byte) > int8_t(0);
-}
-
 simdjson_inline simd8<uint8_t> must_be_2_3_continuation(const simd8<uint8_t> prev2, const simd8<uint8_t> prev3) {
   simd8<uint8_t> is_third_byte  = prev2.saturating_sub(0xe0u-0x80); // Only 111_____ will be >= 0x80
   simd8<uint8_t> is_fourth_byte = prev3.saturating_sub(0xf0u-0x80); // Only 1111____ will be >= 0x80
@@ -131,6 +123,7 @@ simdjson_inline void bit_indexer::write(uint32_t idx, uint64_t bits) {
     // Unfortunately, in other cases,
     // it helps tremendously.
     if (bits == 0) { return; }
+    uint32_t *dst = this->tail;
 
     const __m512i indexes = _mm512_maskz_compress_epi8(bits, _mm512_set_epi32(
       0x3f3e3d3c, 0x3b3a3938, 0x37363534, 0x33323130,
@@ -142,21 +135,21 @@ simdjson_inline void bit_indexer::write(uint32_t idx, uint64_t bits) {
 
     const auto count = count_ones(bits);
     __m512i t0 = _mm512_cvtepu8_epi32(_mm512_castsi512_si128(indexes));
-    _mm512_storeu_si512(this->tail, _mm512_add_epi32(t0, start_index));
+    _mm512_storeu_si512(dst, _mm512_add_epi32(t0, start_index));
 
     if(count > 16) {
       const __m512i t1 = _mm512_cvtepu8_epi32(_mm512_extracti32x4_epi32(indexes, 1));
-      _mm512_storeu_si512(this->tail + 16, _mm512_add_epi32(t1, start_index));
+      _mm512_storeu_si512(dst + 16, _mm512_add_epi32(t1, start_index));
       if(count > 32) {
         const __m512i t2 = _mm512_cvtepu8_epi32(_mm512_extracti32x4_epi32(indexes, 2));
-        _mm512_storeu_si512(this->tail + 32, _mm512_add_epi32(t2, start_index));
+        _mm512_storeu_si512(dst + 32, _mm512_add_epi32(t2, start_index));
         if(count > 48) {
           const __m512i t3 = _mm512_cvtepu8_epi32(_mm512_extracti32x4_epi32(indexes, 3));
-          _mm512_storeu_si512(this->tail + 48, _mm512_add_epi32(t3, start_index));
+          _mm512_storeu_si512(dst + 48, _mm512_add_epi32(t3, start_index));
         }
       }
     }
-    this->tail += count;
+    this->tail = dst + count;
 }
 }}}}
 SIMDJSON_POP_DISABLE_WARNINGS
@@ -190,7 +183,11 @@ simdjson_warn_unused error_code dom_parser_implementation::stage2(dom::document 
 }
 
 simdjson_warn_unused error_code dom_parser_implementation::stage2_next(dom::document &_doc) noexcept {
-  return stage2::tape_builder::parse_document<true>(*this, _doc);
+  return stage2::tape_builder::parse_next_document(*this, _doc);
+}
+
+internal::dom_parser_implementation::stage2_next_function_t dom_parser_implementation::stage2_next_function(bool bounded) const noexcept {
+  return bounded ? stage2::tape_builder::parse_next_bounded_document : stage2::tape_builder::parse_next_document;
 }
 
 SIMDJSON_NO_SANITIZE_MEMORY

@@ -1,6 +1,7 @@
 #include "dst_alterer.h"
 #include "dst_remover.h"
 #include "private_events.h"
+#include "schema_sync.h"
 #include "target_base.h"
 #include "target_cdc.h"
 #include "util.h"
@@ -17,6 +18,25 @@ using EDstState = TReplication::EDstState;
 using EStreamState = TReplication::EStreamState;
 
 namespace {
+
+// Under DONE a leaving schema-sync object only needs to know whether a destination at its path is ours.
+bool IsLeavingUnderDone(const TReplication* replication, const TReplication::ITarget& target) {
+    if (replication->GetDesiredState() != TReplication::EState::Done
+        || replication->GetState() == TReplication::EState::Removing || !IsSchemaSync(replication->GetConfig()))
+    {
+        return false;
+    }
+    const auto* table = target.GetKind() == ETargetKind::IndexTable ? replication->FindBaseTableTarget(target) : &target;
+    if (!table) {
+        return false;
+    }
+    for (const auto& [_, object] : replication->GetSchemaSync().Objects) {
+        if (object.TargetId == table->GetId()) {
+            return object.State == ESchemaObjectState::Dropping || object.State == ESchemaObjectState::Blocked;
+        }
+    }
+    return false;
+}
 
 bool CanAttachDestination(const TReplication* replication, ETargetKind kind) {
     if (replication->GetState() == TReplication::EState::Removing
@@ -274,7 +294,7 @@ void TTargetBase::Progress(const TActorContext& ctx) {
             break;
         }
         if (!DstCreator) {
-            DstCreator = ctx.Register(MakeDstCreator(ctx));
+            DstCreator = ctx.Register(MakeDstCreator(ctx, IsLeavingUnderDone(Replication, *this)));
         }
         break;
     case EDstState::PreparingCdc:
@@ -300,12 +320,13 @@ void TTargetBase::Progress(const TActorContext& ctx) {
         if (Workers) {
             RemoveWorkers(ctx);
         } else if (!DstCreator) {
-            if (ShouldWaitForCdcBeforeAlter()) {
+            const bool probeOnly = !DstPathId && IsLeavingUnderDone(Replication, *this);
+            if (!probeOnly && ShouldWaitForCdcBeforeAlter()) {
                 break;
             }
             const bool canAttach = !DstPathId && CanAttachDestination(Replication, Kind);
-            if (canAttach) {
-                DstCreator = ctx.Register(MakeDstCreator(ctx));
+            if (canAttach || probeOnly) {
+                DstCreator = ctx.Register(MakeDstCreator(ctx, probeOnly));
             } else if (!DstAlterer) {
                 DstAlterer = ctx.Register(CreateDstAlterer(Replication, Id, ctx));
             }

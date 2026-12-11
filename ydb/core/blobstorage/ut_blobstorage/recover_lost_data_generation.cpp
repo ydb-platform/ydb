@@ -1,8 +1,57 @@
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
 #include <ydb/core/blobstorage/ut_blobstorage/lib/common.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_events.h>
+#include <ydb/library/testlib/helpers.h>
 
 Y_UNIT_TEST_SUITE(RecoverLostDataGeneration) {
+
+    Y_UNIT_TEST_TWIN(GuidRecoveryCompletesAcrossGenerationChange, firstRun) {
+        TEnvironmentSetup env(TEnvironmentSetup::TSettings{
+            .NodeCount = 8,
+            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+        });
+        const auto replyType = firstRun ? TEvBlobStorage::EvVDiskGuidWritten : TEvBlobStorage::EvVDiskGuidObtained;
+        TActorId recoveryActor;
+        TVDiskID updatedDisk;
+        std::vector<std::unique_ptr<IEventHandle>> held;
+        env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == replyType) {
+                if (!recoveryActor) {
+                    recoveryActor = ev->GetRecipientRewrite(); // deliver the first peer reply
+                } else if (ev->GetRecipientRewrite() == recoveryActor) {
+                    held.push_back(std::move(ev));
+                    return false;
+                }
+            } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvVGenerationChange && ev->GetRecipientRewrite() == recoveryActor) {
+                updatedDisk = ev->Get<TEvVGenerationChange>()->NewVDiskId;
+            }
+            return true;
+        };
+        env.CreateBoxAndPool(1, 1);
+        env.Sim(TDuration::Seconds(10));
+        UNIT_ASSERT(!held.empty());
+
+        NKikimrBlobStorage::TConfigRequest request;
+        auto* resize = request.AddCommand()->MutableChangeGroupSizeInUnits();
+        resize->SetBoxId(1);
+        resize->SetStoragePoolId(1);
+        resize->SetItemConfigGeneration(1);
+        resize->SetSizeInUnits(2);
+        const auto result = env.Invoke(request);
+        UNIT_ASSERT_C(result.GetSuccess(), result.GetErrorDescription());
+        env.Sim(TDuration::Seconds(10));
+        UNIT_ASSERT_VALUES_EQUAL(updatedDisk.GroupGeneration, 2u);
+
+        env.Runtime->FilterFunction = {};
+        for (auto& ev : held) {
+            env.Runtime->Send(ev.release(), recoveryActor.NodeId());
+        }
+        env.Sim(TDuration::Seconds(10));
+        const auto info = env.GetGroupInfo(updatedDisk.GroupID.GetRawId());
+        const auto status = env.SyncQuery<TEvBlobStorage::TEvVStatusResult, TEvBlobStorage::TEvVStatus>(
+            info->GetActorId(updatedDisk), updatedDisk);
+        UNIT_ASSERT_VALUES_EQUAL(status->Record.GetStatus(), NKikimrProto::OK);
+    }
 
     // A VDisk that lost its data runs one full sync proxy per peer. Hold the first requests of these proxies until
     // the group generation changes, so that no peer is synced in the old generation, then let them go. Every retry

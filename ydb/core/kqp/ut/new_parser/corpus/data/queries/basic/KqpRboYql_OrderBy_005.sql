@@ -1,0 +1,4 @@
+SELECT a FROM `/Root/t1`
+UNION ALL
+SELECT a FROM `/Root/t2`
+ORDER BY a DESC;

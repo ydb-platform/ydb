@@ -1,7 +1,6 @@
 #include "dsproxy.h"
 #include "dsproxy_mon.h"
 #include "dsproxy_quorum_tracker.h"
-#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_write_quorum.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_events.h>
 #include <ydb/core/blobstorage/lwtrace_probes/blobstorage_probes.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_sets.h>
@@ -331,7 +330,7 @@ private:
                 failedGroupDisks += TBlobStorageGroupInfo::TGroupVDisks(&Info->GetTopology(), worker.GetVDiskId());
             }
         }
-        return TMirror3dcWriteQuorumChecker::CheckFailModelForGroup(*Info, failedGroupDisks);
+        return Info->CheckFailureModelForGroup(failedGroupDisks);
     }
 
     bool ProcessDiscovery() {
@@ -391,13 +390,13 @@ private:
             TBlobStorageGroupInfo::TSubgroupVDisks failedSubgroupDisks(&Info->GetTopology());
             CollectFailedDisks(perDiskStatus.data(), perDiskStatus.size(), failedSubgroupDisks);
             auto layout = TSubgroupPartLayout::CreateFromIngress(mergedIngress, Info->Type);
-            auto checker = TMirror3dcWriteQuorumChecker::TryCreate(*Info, maxId.Hash());
-            if (!checker || !checker->CheckFailModelForSubgroup(failedSubgroupDisks)) {
+            const auto quorum = Info->TryPrepareBlobQuorum(maxId.Hash());
+            if (!quorum || !quorum->CheckFailModelForSubgroup(failedSubgroupDisks)) {
                 return false;
             }
             const TBlobStorageGroupInfo::TSubgroupVDisks none(&Info->GetTopology());
-            bool mustExist = checker->CheckEnsuredLayout(layout, none);
-            if (mustExist || checker->CheckEnsuredLayout(layout, failedSubgroupDisks)) {
+            const bool mustExist = quorum->CheckEnsuredLayout(layout, none);
+            if (mustExist || quorum->CheckEnsuredLayout(layout, failedSubgroupDisks)) {
                 StateQ.push(TDiscoveryState{maxId, mustExist});
             }
         }

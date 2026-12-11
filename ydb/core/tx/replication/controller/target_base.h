@@ -25,7 +25,7 @@ protected:
         return Replication;
     }
 
-    virtual IActor* MakeDstCreator(const TActorContext& ctx) const;
+    virtual IActor* MakeDstCreator(const TActorContext& ctx, bool probeOnly) const;
 
     bool HasWorkers() const;
     bool HasWorker(ui64 id) const;

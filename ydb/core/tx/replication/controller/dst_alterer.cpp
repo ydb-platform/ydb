@@ -10,6 +10,7 @@
 
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/tablet_pipecache.h>
+#include <ydb/core/persqueue/public/constants.h>
 #include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
@@ -270,9 +271,50 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
             mirror.CopyFrom(*TopicMirror.Config);
             if (Kind == TReplication::ETargetKind::CdcTopic) {
                 mirror.SetMirrorProducerId(false);
+            } else {
+                ui32 rootPartitions = 0;
+                for (const auto& p : desc.GetPersQueueGroup().GetPartitions()) {
+                    if (p.ParentPartitionIdsSize() == 0) {
+                        ++rootPartitions;
+                    }
+                }
+                auto* strategy = updated.MutablePartitionStrategy();
+                if (!strategy->HasPartitionStrategyType()) {
+                    strategy->SetPartitionStrategyType(NKikimrPQ::TPQTabletConfig::DISABLED);
+                }
+                strategy->SetMinPartitionCount(rootPartitions);
+                strategy->SetMaxPartitionCount(NPQ::MAX_TOPIC_PARTITIONS);
             }
         } else if (owned || Kind == TReplication::ETargetKind::CdcTopic) {
             partition.ClearMirrorFrom();
+            if (Kind == TReplication::ETargetKind::Topic && config.HasAfterReplicationConfig()
+                && EqualToOneOf(DesiredState, TReplication::EState::Done, TReplication::EState::Removing))
+            {
+                const auto& after = config.GetAfterReplicationConfig();
+                if (after.HasMirrorFrom()) {
+                    partition.MutableMirrorFrom()->CopyFrom(after.GetMirrorFrom());
+                }
+                if (updated.HasPartitionStrategy() || after.HasMinPartitionCount() || after.HasMaxPartitionCount()) {
+                    auto* strategy = updated.MutablePartitionStrategy();
+                    if (!strategy->HasPartitionStrategyType()) {
+                        strategy->SetPartitionStrategyType(NKikimrPQ::TPQTabletConfig::DISABLED);
+                    }
+                    if (after.HasMinPartitionCount()) {
+                        strategy->SetMinPartitionCount(after.GetMinPartitionCount());
+                    } else {
+                        strategy->ClearMinPartitionCount();
+                    }
+                    if (after.HasMaxPartitionCount()) {
+                        strategy->SetMaxPartitionCount(after.GetMaxPartitionCount());
+                    } else {
+                        strategy->ClearMaxPartitionCount();
+                    }
+                }
+                updated.ClearAfterReplicationConfig();
+                updated.ClearReplicatedConfigVersion();
+                // Later cleanup of this replication must not detach the restored mirror.
+                updated.ClearReplicationSourceConsumer();
+            }
             if (DesiredState == TReplication::EState::Removing) {
                 updated.ClearReplicationSourceConsumer();
             }

@@ -2,7 +2,6 @@
 #include <util/system/thread.h>
 #include <ydb/public/sdk/cpp/src/client/topic/common/log_lazy.h>
 #include <ydb/public/sdk/cpp/src/client/topic/impl/producer.h>
-#include <ydb/public/sdk/cpp/src/client/topic/impl/writer_metrics.h>
 #include <library/cpp/string_utils/url/url.h>
 #include <util/digest/murmur.h>
 #include <util/string/hex.h>
@@ -553,13 +552,17 @@ void TProducer::TEventsWorker::HandleSessionClosedEvent(TSessionClosedEvent&& ev
     }
 
     if (IsInactivePartitionError(event.GetStatus(), event.GetIssues())) {
-        if (Producer->WriterMetrics) { Producer->WriterMetrics->RecordSessionError(ESessionErrorRetryDecision::Retry, event.GetStatus()); }
+        if (Producer->WriterMetrics) {
+            Producer->WriterMetrics->RecordSessionError(ESessionErrorRetryDecision::Retry, event.GetStatus());
+        }
         Producer->HandleAutoPartitioning(partition);
         return;
     }
 
     if (!CloseEvent.has_value()) {
-        if (Producer->WriterMetrics) { Producer->WriterMetrics->RecordSessionError(ESessionErrorRetryDecision::Stop, event.GetStatus()); }
+        if (Producer->WriterMetrics) {
+            Producer->WriterMetrics->RecordSessionError(ESessionErrorRetryDecision::Stop, event.GetStatus());
+        }
         CloseEvent = std::move(event);
     }
     Producer->NonBlockingClose();
@@ -747,7 +750,9 @@ bool TProducer::TEventsWorker::TransferEventsToOutputQueue() {
             }
         }
         Producer->MessagesWritten++;
-        if (Producer->WriterMetrics) { Producer->WriterMetrics->OnWritten(1); }
+        if (Producer->WriterMetrics) {
+            Producer->WriterMetrics->OnWritten(1);
+        }
         messagesWorker->HandleAck();
     };
 
@@ -960,9 +965,9 @@ TProducer::WrappedWriteSessionPtr TProducer::TSessionsWorker::CreateWriteSession
     auto partitionId = partitionIt->second.PartitionId_;
     auto producerId = GetProducerId(partitionId);
     TWriteSessionSettings alteredSettings = Producer->Settings;
-    if (!alteredSettings.WriterName_.empty()) { alteredSettings.WriterName({}); }
 
     alteredSettings
+        .WriterName({})
         .ProducerId(producerId)
         .MessageGroupId(producerId)
         .MaxMemoryUsage(std::numeric_limits<std::uint64_t>::max())
@@ -1622,13 +1627,11 @@ TProducer::TProducer(
     const TProducerSettings& settings,
     std::shared_ptr<TTopicClient::TImpl> client,
     std::shared_ptr<TGRpcConnectionsImpl> connections,
-    TDbDriverStatePtr dbDriverState,
-    std::shared_ptr<TWriterMetrics> writerMetrics)
+    TDbDriverStatePtr dbDriverState)
     : Id(CreateGuidAsString()),
     Connections(connections),
     Client(client),
     DbDriverState(dbDriverState),
-    WriterMetrics(std::move(writerMetrics)),
     Metrics(this),
     Settings(settings)
 {
@@ -1647,6 +1650,13 @@ TProducer::TProducer(
     if (IsFederation(DbDriverState->DiscoveryEndpoint)) {
         ythrow TContractViolation("Producer is not supported for federation");
     }
+
+    if (auto registry = Connections->GetExternalMetricRegistry();
+        registry && !Settings.WriterName_.empty() && !WriterNameLease.TryAcquire(registry.get(), Settings.WriterName_))
+    {
+        ythrow TContractViolation("Writer name '" + Settings.WriterName_ + "' is already in use for this metric registry");
+    }
+    WriterMetrics = TWriterMetrics::Create(Connections, Settings);
 
     TDescribeTopicSettings describeTopicSettings;
     auto topicConfig = DescribeTopicWithRetries(client.get(), settings.Path_, describeTopicSettings, DbDriverState, LogPrefix());
@@ -2140,9 +2150,11 @@ TWriteResult TProducer::WriteToExplicitPartition(
             return *error;
         }
 
+        if (WriterMetrics) {
+            WriterMetrics->OnAccepted(message);
+        }
         Metrics.IncIncomingMessages();
         MessagesWorker->AddMessage(std::string{}, std::string{}, std::move(message), partition);
-        if (WriterMetrics) { WriterMetrics->OnAccepted(message); }
         RunUserEventLoop();
     }
 
@@ -2370,6 +2382,9 @@ TWriteResult TProducer::WriteInternal(TWriteMessage& message, bool checkMemory) 
             return *error;
         }
 
+        if (WriterMetrics) {
+            WriterMetrics->OnAccepted(message);
+        }
         try {
             ClientRequests.Enqueue(TClientRequest(TMessageInfo(std::move(message))));
         } catch (...) {
@@ -2378,7 +2393,6 @@ TWriteResult TProducer::WriteInternal(TWriteMessage& message, bool checkMemory) 
         }
 
         Metrics.IncIncomingMessages();
-        if (WriterMetrics) { WriterMetrics->OnAccepted(message); }
         RequestMainWorkerRun(-1);
 
         return TWriteResult{

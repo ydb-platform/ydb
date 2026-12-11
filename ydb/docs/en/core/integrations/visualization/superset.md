@@ -25,7 +25,7 @@ To connect to {{ ydb-short-name }} from Apache Superset **version 5.0.0 and high
     * **Display Name**. The {{ ydb-short-name }} connection name in Apache Superset.
     * **SQLAlchemy URI**. A string in the format `ydb://{host}:{port}/{database_name}`, where **host** and **port** are parts of the [endpoint](../../concepts/connect.md#endpoint) of the {{ ydb-short-name }} cluster to which the connection will be made, and **database_name** is the path to the [database](../../concepts/glossary.md#database).
 
-    ![](_assets/superset-ydb-connection-details.png =400x)
+    ![](_assets/superset-ydb-connection-details.png){width=400}
 
 1. To enhance security, you can specify credentials parameters in the **Secure Extra** field under the **Advanced / Security** tab.
 

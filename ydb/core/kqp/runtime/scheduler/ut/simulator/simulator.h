@@ -95,6 +95,10 @@ public:
             return static_cast<ui64>(value);
         };
 
+        const auto formatLimit = [](ui64 value) -> TString {
+            return value == NHdrf::Infinity() ? TString("-1") : ToString(value);
+        };
+
         if (cmd == "quit") {
             StopTasks();
             return false;
@@ -109,35 +113,79 @@ public:
             if (const auto bytes = num(2); bytes >= 0) {
                 attrs.MemoryLimit = bytes;
             }
+            if (args.size() > 3) {
+                const auto weight = FromString<double>(arg(3));
+                Y_ENSURE(std::isfinite(weight) && weight > 0, "Weight must be finite and positive");
+                attrs.Weight = weight;
+            }
+            if (args.size() > 4) {
+                if (const auto cpuLimit = num(4); cpuLimit >= 0) {
+                    attrs.CpuLimit = cpuLimit;
+                }
+            }
+            if (args.size() > 5) {
+                attrs.CpuGuarantee = nonNegative(5, "CpuGuarantee");
+            }
             auto config = Scheduler.GetStaticTree()->Clone();
             config->GetOrCreateDatabase(kDatabaseId).GetOrCreatePool(arg(1)).SetAttributes(attrs);
             Scheduler.UpdateConfiguration(std::move(config));
             Y_ENSURE(Scheduler.GetReadQuery(kDatabaseId, arg(1)), "Unable to initialize pool " << arg(1));
+            if (arg(1) == NResourcePool::DEFAULT_POOL_ID) {
+                DefaultPool = Scheduler.GetOrCreateMemoryPool(kDatabaseId, arg(1)).get();
+            }
             if (std::ranges::find(Pools, arg(1)) == Pools.end()) {
                 Pools.push_back(arg(1));
             }
             reply << "ok";
         } else if (cmd == "query") {
             const auto qid = num(1);
-            Y_ENSURE(!Queries.contains(qid), "Query already exists " << qid);
+            Y_ENSURE(!Memories.contains(qid), "Query already exists " << qid);
             const auto elasticPercent = FromString<double>(arg(3));
             Y_ENSURE(std::isfinite(elasticPercent) && elasticPercent >= 0 && elasticPercent <= 100,
                 "Elastic percent must be between 0 and 100");
             const ui64 initialDemand = args.size() > 4 ? nonNegative(4, "InitialDemand") : 0;
             auto query = Scheduler.AddOrUpdateQuery(kDatabaseId, arg(2), qid, initialDemand);
-            Memories[qid] = TMemoryEntry{.Memory = std::make_shared<TSchedulableMemory>(query, elasticPercent)};
+            Memories[qid] = TMemoryEntry{
+                .Memory = std::make_shared<TSchedulableMemory>(query, elasticPercent),
+                .Pool = query->GetParent(),
+            };
             Queries[qid] = query;
+            if (arg(2) == NResourcePool::DEFAULT_POOL_ID) {
+                DefaultPool = query->GetParent();
+            }
+            if (std::ranges::find(Pools, arg(2)) == Pools.end()) {
+                Pools.push_back(arg(2));
+            }
+            reply << "ok";
+        } else if (cmd == "default_mem") {
+            const auto qid = num(1);
+            Y_ENSURE(!Memories.contains(qid), "Memory consumer already exists " << qid);
+            const auto elasticPercent = FromString<double>(arg(2));
+            Y_ENSURE(std::isfinite(elasticPercent) && elasticPercent >= 0 && elasticPercent <= 100,
+                "Elastic percent must be between 0 and 100");
+            const TString defaultPoolId(NResourcePool::DEFAULT_POOL_ID);
+            auto pool = Scheduler.GetOrCreateMemoryPool(kDatabaseId, defaultPoolId);
+            DefaultPool = pool.get();
+            Memories[qid] = TMemoryEntry{
+                .Memory = std::make_shared<TSchedulableMemory>(pool, elasticPercent),
+                .Pool = pool.get(),
+            };
+            if (std::ranges::find(Pools, defaultPoolId) == Pools.end()) {
+                Pools.push_back(defaultPoolId);
+            }
             reply << "ok";
         } else if (cmd == "query_end") {
             const auto qid = num(1);
-            if (const auto query = Queries.find(qid); query != Queries.end()) {
+            if (const auto memIt = Memories.find(qid); memIt != Memories.end()) {
                 StopTasksForQuery(qid);
-                if (const ui64 bytes = query->second->MemoryUsage) {
-                    GetMemory(qid).DecreaseUsage(bytes);
+                if (const ui64 bytes = memIt->second.Usage) {
+                    memIt->second.Memory->DecreaseUsage(bytes);
                 }
-                Memories.erase(qid);
-                Queries.erase(query);
-                Scheduler.RemoveQuery(qid, /* isForceRemove = */ true);
+                Memories.erase(memIt);
+                if (const auto queryIt = Queries.find(qid); queryIt != Queries.end()) {
+                    Queries.erase(queryIt);
+                    Scheduler.RemoveQuery(qid, /* isForceRemove = */ true);
+                }
             }
             reply << "ok";
         } else if (cmd == "task") {
@@ -179,7 +227,21 @@ public:
             GetTask(num(1)).NotifyResumed(num(2) != 0);
             reply << "ok";
         } else if (cmd == "mem") {
-            reply << (GetMemory(num(1)).TryIncreaseUsage(nonNegative(2, "Bytes"), num(3) != 0) ? "ok" : "no");
+            const auto qid = num(1);
+            const auto bytes = nonNegative(2, "Bytes");
+            auto& entry = GetMemoryEntry(qid);
+            const bool ok = entry.Memory->TryIncreaseUsage(bytes, num(3) != 0);
+            if (ok) {
+                entry.Usage += bytes;
+            }
+            reply << (ok ? "ok" : "no");
+        } else if (cmd == "force_mem") {
+            const auto qid = num(1);
+            const auto bytes = nonNegative(2, "Bytes");
+            auto& entry = GetMemoryEntry(qid);
+            entry.Memory->IncreaseUsage(bytes);
+            entry.Usage += bytes;
+            reply << "ok";
         } else if (cmd == "demand") {
             const auto qid = num(1);
             const auto bytes = nonNegative(2, "Demand");
@@ -194,12 +256,13 @@ public:
         } else if (cmd == "free") {
             const auto qid = num(1);
             const auto bytes = nonNegative(2, "Bytes");
-            const ui64 usage = GetQuery(qid)->MemoryUsage;
-            Y_ENSURE(bytes <= usage, "Cannot free " << bytes << " bytes: query holds " << usage);
-            GetMemory(qid).DecreaseUsage(bytes);
+            auto& entry = GetMemoryEntry(qid);
+            Y_ENSURE(bytes <= entry.Usage, "Cannot free " << bytes << " bytes: query holds " << entry.Usage);
+            entry.Memory->DecreaseUsage(bytes);
+            entry.Usage -= bytes;
             reply << "ok";
         } else if (cmd == "avail") {
-            reply << GetMemory(num(1)).GetAvailability();
+            reply << GetMemoryEntry(num(1)).Memory->GetAvailability();
         } else if (cmd == "update") {
             LastSnapshot = Scheduler.UpdateFairShare();
             reply << "ok";
@@ -213,6 +276,55 @@ public:
                 if (pool) {
                     reply << " " << poolId << ":" << pool->CpuFairShare << ":" << pool->MemoryFairShare << ":" << pool->MemoryUsage;
                 }
+            }
+        } else if (cmd == "state_full") {
+            const auto database = LastSnapshot ? LastSnapshot->GetDatabase(kDatabaseId) : nullptr;
+            const ui64 defaultUsage = DefaultPool ? ui64(DefaultPool->MemoryUsage) : 0;
+            reply << "ok root:" << formatLimit(Scheduler.GetTotalMemoryLimit())
+                  << ":" << Scheduler.GetTotalMemoryUsage()
+                  << ":" << Scheduler.GetTotalMemoryDemand()
+                  << ":" << defaultUsage;
+            for (const auto& poolId : Pools) {
+                const auto pool = database
+                    ? std::static_pointer_cast<NHdrf::NSnapshot::TPool>(database->GetPool(poolId))
+                    : nullptr;
+                if (pool) {
+                    const auto origin = pool->Origin.lock();
+                    const ui64 liveShare = origin ? ui64(origin->MemoryFairShare) : NHdrf::Infinity();
+                    const ui64 liveUsage = origin ? ui64(origin->MemoryUsage) : pool->MemoryUsage;
+                    reply << " " << poolId
+                          << ":" << pool->CpuFairShare
+                          << ":" << formatLimit(pool->MemoryFairShare)
+                          << ":" << formatLimit(pool->MemoryStartShare)
+                          << ":" << formatLimit(liveShare)
+                          << ":" << liveUsage
+                          << ":" << pool->MemoryDemand;
+                }
+            }
+        } else if (cmd == "qstate") {
+            reply << "ok";
+            TVector<i64> qids;
+            qids.reserve(Memories.size());
+            for (const auto& [qid, _] : Memories) {
+                qids.push_back(qid);
+            }
+            std::ranges::sort(qids);
+            for (const auto qid : qids) {
+                const auto& entry = Memories.at(qid);
+                const auto queryIt = Queries.find(qid);
+                const TString& poolId = std::get<NHdrf::TPoolId>(entry.Pool->GetId());
+                const ui64 parentShare = entry.Pool->MemoryFairShare;
+                const ui64 queryShare = queryIt != Queries.end() ? ui64(queryIt->second->MemoryFairShare) : parentShare;
+                const ui64 liveDemand = queryIt != Queries.end()
+                    ? Max<ui64>(queryIt->second->MemoryDemand, queryIt->second->InitialMemoryDemand)
+                    : entry.Demand;
+                reply << " " << qid
+                      << ":" << poolId
+                      << ":" << formatLimit(queryShare)
+                      << ":" << formatLimit(parentShare)
+                      << ":" << entry.Usage
+                      << ":" << liveDemand
+                      << ":" << entry.Memory->GetAvailability();
             }
         } else {
             reply << "error unknown command " << cmd;
@@ -274,22 +386,14 @@ private:
         return it->second;
     }
 
-    TSchedulableMemory& GetMemory(i64 qid) const {
-        return *GetMemoryEntry(qid).Memory;
-    }
-
     struct TMemoryEntry {
         TSchedulableMemoryPtr Memory;
+        NHdrf::NDynamic::TPool* Pool = nullptr;
+        ui64 Usage = 0;
         ui64 Demand = 0;
     };
 
     TMemoryEntry& GetMemoryEntry(i64 qid) {
-        const auto it = Memories.find(qid);
-        Y_ENSURE(it != Memories.end(), "Unknown query " << qid);
-        return it->second;
-    }
-
-    const TMemoryEntry& GetMemoryEntry(i64 qid) const {
         const auto it = Memories.find(qid);
         Y_ENSURE(it != Memories.end(), "Unknown query " << qid);
         return it->second;
@@ -312,6 +416,7 @@ private:
     TComputeScheduler Scheduler;
     NHdrf::NSnapshot::TRootPtr LastSnapshot;
 
+    NHdrf::NDynamic::TPool* DefaultPool = nullptr;
     TVector<TString> Pools;
     THashMap<i64, NHdrf::NDynamic::TQueryPtr> Queries;
     THashMap<i64, TMemoryEntry> Memories;

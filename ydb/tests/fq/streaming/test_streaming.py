@@ -3976,35 +3976,66 @@ FROM `{table_name}`"""
             UPSERT INTO `{join_table}`
                 (Data, Value)
             VALUES
+                ("TEST_DATA2", "-VALUE-J"),
                 ("test_data2", "-value-j");
         """)
 
         # this part validates access with long user name (that triggered protobuf parsing error)
         query_name = f"{base}_q"
+        query_path = f"{database}/{query_name}"
         client = YdbClient.from_driver_config(endpoint=kikimr.endpoint.endpoint, database=database, token=usernames[0])
         client.query(f"""
             CREATE STREAMING QUERY `{query_name}` AS
             DO BEGIN
                 PRAGMA ydb.CostBasedOptimizationLevel="0"; -- TODO YQ-5898
                 INSERT INTO {out}
-                SELECT i.Data || (db.Value ?? "NULL") FROM {inp} AS i
-                  LEFT JOIN /*+streamlookup()*/ {join_table} AS db
+                SELECT i.Data || (db.Value ?? "NULL") || (db2.Value ?? "NULL")
+                  FROM {inp} AS i
+                  LEFT JOIN /*+streamlookup(MaxCachedRows 0)*/ {join_table} AS db
                          ON i.Data = db.Data
+                  LEFT JOIN /*+streamlookup(MaxCachedRows 0)*/ ANY {join_table} AS db2
+                         ON String::AsciiToUpper(i.Data) = db2.Data
             END DO;
         """)
+        client.stop()
+
+        def query_state():
+            rows = kikimr.ydb_client.query(statement=f"""
+                SELECT Status, Issues, RetryCount, LastExecutionId
+                FROM `.sys/streaming_queries`
+                WHERE Path = "{query_path}";
+            """)[0].rows
+            assert len(rows) == 1, rows
+            return rows[0]
 
         self.wait_completed_checkpoints(kikimr, query_name)
 
         self.write_stream(["test_data2"], endpoint=endpoint)
-        assert self.read_stream(1, topic_path=self.output_topic, endpoint=endpoint) == ["test_data2-value-j"]
+        assert self.read_stream(1, topic_path=self.output_topic, endpoint=endpoint) == ["test_data2-value-j-VALUE-J"]
 
-        client.query(f"""
+        assert wait_for(lambda: query_state()['Status'] == 'RUNNING')
+        self.wait_completed_checkpoints(kikimr, query_name)
+        revoke_permissions(usernames[0])
+
+        self.write_stream(["test_data3"], endpoint=endpoint)
+
+        # this parts validate that query is fails after revoke
+        def predicate():
+            state = query_state()
+            logger.debug(state)
+            if state['Status'] != 'SUSPENDED':
+                return False
+            assert 'because it does not exist or you do not have access permissions.' in state['Issues']
+            return True
+
+        assert wait_for(predicate, timeout_seconds=60, step_seconds=1), "Query was not suspended on failed lookup"
+
+        kikimr.ydb_client.query(f"""
             ALTER STREAMING QUERY `{query_name}` SET(RUN=FALSE)
         """)
-        client.stop()
+        assert wait_for(lambda: query_state()['Status'] == 'STOPPED', timeout_seconds=60)
 
         # this parts validate that query is executed under user that invoked ALTER
-        revoke_permissions(usernames[0])
 
         grant_permissions(usernames[1])
         kikimr.ydb_client.query(f"""
@@ -4021,11 +4052,11 @@ FROM `{table_name}`"""
             ALTER STREAMING QUERY `{query_name}` SET(RUN=TRUE)
         """)
         client.stop()
+        assert wait_for(lambda: query_state()['Status'] == 'RUNNING', timeout_seconds=60)
 
         self.wait_completed_checkpoints(kikimr, query_name)
 
-        self.write_stream(["test_data3"], endpoint=endpoint)
-        assert self.read_stream(1, topic_path=self.output_topic, endpoint=endpoint) == ["test_data3-value-J"]
+        assert self.read_stream(1, topic_path=self.output_topic, endpoint=endpoint) == ["test_data3-value-JNULL"]
 
         kikimr.ydb_client.query(f"""
             DROP STREAMING QUERY `{query_name}`;

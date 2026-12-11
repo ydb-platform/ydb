@@ -165,8 +165,8 @@ void TBaseOtelLogSink::ScheduleRetryRequest(TRequestSPtr request) {
     }
 }
 
-void TBaseOtelLogSink::ScheduleFlush() {
-    if (!Settings.AutoFlushInterval.has_value()) {
+void TBaseOtelLogSink::ScheduleFlush(bool immediate) {
+    if (!immediate && !Settings.AutoFlushInterval.has_value()) {
         return;
     }
 
@@ -181,7 +181,8 @@ void TBaseOtelLogSink::ScheduleFlush() {
     // Create alarm
     auto flushAlarm = std::make_shared<grpc::Alarm>();
     FlushAlarm.SetAtomic(flushAlarm);
-    const auto t = std::chrono::system_clock::now() + std::chrono::milliseconds(Settings.AutoFlushInterval.value().MilliSeconds());
+    const auto t = std::chrono::system_clock::now() + 
+        (immediate ? std::chrono::milliseconds(0) : std::chrono::milliseconds(Settings.AutoFlushInterval.value().MilliSeconds()));
     flushAlarm->Set(t, [self](bool expired) {
         self->FlushAlarm.ResetAtomic();
         self->FlushScheduled.store(false);
@@ -265,9 +266,9 @@ void TBaseOtelLogSink::Write(const TLogMessage& message) {
     }
 
     if (shouldFlush) {
-        Flush();
+        ScheduleFlush(true);
     } else if (Settings.AutoFlushInterval.has_value()) {
-        ScheduleFlush();
+        ScheduleFlush(false);
     }
 
     bool expected {true};

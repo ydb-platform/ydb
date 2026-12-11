@@ -168,7 +168,7 @@ private:
     void RetryRequest(TRequestSPtr request, bool alarmExpired);
     void RemoveActiveRequest(ui64 requestId);
     bool CheckRetryCount(TRequestSPtr request);
-    void ScheduleFlush();
+    void ScheduleFlush(bool immediate = false);
     void ProcessLogResponse(TRequestSPtr request, const grpc::Status& status);
 
     TLockedSharedPtr<grpc::Channel> Channel;

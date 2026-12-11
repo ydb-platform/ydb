@@ -453,6 +453,10 @@ TRestoreResult TRestoreClient::Restore(const TString& fsPath, const TString& dbP
         return Result<TRestoreResult>(dbPath, EStatus::BAD_REQUEST, "Restore destination must not be empty");
     }
 
+    if (HasParentPathComponent(dbPath)) {
+        return Result<TRestoreResult>(dbPath, EStatus::BAD_REQUEST, "Restore destination must not contain '..' path components");
+    }
+
     // Restore queries and directory listings must use the same absolute paths.
     TString dbRestorePath = dbPath;
     if (!dbRestorePath.StartsWith('/')) {

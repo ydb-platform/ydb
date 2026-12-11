@@ -125,6 +125,7 @@ class TController::TTxAlterReplication: public TTxBase {
     THolder<TEvController::TEvAlterReplicationResult> Result;
     TReplication::TPtr Replication;
     bool ResetFailedSchemaBarriers = false;
+    bool ChecksumsAborted = false;
     TVector<std::pair<ui64, ui64>> AlterersToStop;
     THashSet<TWorkerId> BarrierWorkersToRestart;
     bool RetriedRemovals = false;
@@ -393,6 +394,10 @@ public:
                 }
             }
         }
+
+        if (alter && (desiredState == TReplication::EState::Paused || desiredState == TReplication::EState::Done)) {
+            ChecksumsAborted = Self->AbortChecksums(*Replication, db, ctx.Now());
+        }
         if (!alter && RetryPausedBootstrap(*Replication, db, ctx)) {
             issue.clear();
         }
@@ -527,6 +532,9 @@ public:
             Replication->Progress(ctx);
         }
 
+        if (ChecksumsAborted) {
+            Self->RunTxChecksum(ctx);
+        }
         Self->RunTxIndexBuild(ctx);
 
         for (const auto& id : BarrierWorkersToRestart) {

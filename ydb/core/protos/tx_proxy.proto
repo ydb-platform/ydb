@@ -1,3 +1,4 @@
+import "ydb/core/protos/change_exchange.proto";
 import "ydb/core/protos/export.proto";
 import "ydb/core/protos/flat_scheme_op.proto";
 import "ydb/core/protos/query_stats.proto";
@@ -84,6 +85,12 @@ message TCreateVolatileSnapshotTx {
     optional string Name = 2;
     optional uint64 TimeoutMs = 3;
     optional bool IgnoreSystemViews = 4;
+    optional NKikimrChangeExchange.TCdcChecksumCheckpoint ChecksumCheckpoint = 5;
+}
+
+message TPublishChecksumResult {
+    optional string TablePath = 1;
+    optional NKikimrChangeExchange.TCdcChecksumResult Result = 2;
 }
 
 message TRefreshVolatileSnapshotTx {
@@ -183,6 +190,8 @@ message TTransaction {
     optional TCreateVolatileSnapshotTx CreateVolatileSnapshot = 30;
     optional TRefreshVolatileSnapshotTx RefreshVolatileSnapshot = 31;
     optional TDiscardVolatileSnapshotTx DiscardVolatileSnapshot = 32;
+
+    optional TPublishChecksumResult PublishChecksumResult = 33;
 
     optional TCommitWritesTx CommitWrites = 40;
 }

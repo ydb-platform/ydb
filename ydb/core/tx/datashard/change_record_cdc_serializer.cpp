@@ -371,18 +371,9 @@ protected:
 
     void FillDataChunk(NKikimrPQClient::TDataChunk& data, const TChangeRecord& record) override {
         NJson::TJsonValue json;
-<<<<<<< HEAD
-        SerializeToJson(json, record);
-        data.SetData(JsonToString(json));
-=======
         TRawJsonNodes rawJson;
         SerializeToJson(json, record, rawJson);
-        if (record.GetKind() == TChangeRecord::EKind::CdcHeartbeat) {
-            data.SetData(JsonToString(json, rawJson));
-        } else {
-            SetJsonData(data, JsonToString(json, rawJson));
-        }
->>>>>>> d9424b00c57 (Preserve numeric literals in Json columns during CDC and replication (#62523))
+        data.SetData(JsonToString(json, rawJson));
     }
 
     virtual void SerializeToJson(NJson::TJsonValue& json, const TChangeRecord& record, TRawJsonNodes& rawJson) = 0;
@@ -766,11 +757,7 @@ protected:
             messageMeta.set_key("__key");
             messageMeta.set_value(JsonToString(json["key"]));
         }
-<<<<<<< HEAD
-        data.SetData(JsonToString(json["value"]));
-=======
-        SetJsonData(data, JsonToString(json["value"], rawJson));
->>>>>>> d9424b00c57 (Preserve numeric literals in Json columns during CDC and replication (#62523))
+        data.SetData(JsonToString(json["value"], rawJson));
     }
 
 public:

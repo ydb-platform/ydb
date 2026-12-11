@@ -10,16 +10,7 @@
 
 namespace NKikimr::NReplication::NService {
 
-<<<<<<< HEAD
-=======
 namespace {
-
-bool IsSupportedSetting(TStringBuf setting) {
-    return setting == "data"
-        || setting == "compression"
-        || setting == "compressionLevel"
-        || setting == "cacheMode";
-}
 
 class TChangeRecordParser: public NJson::TParserCallbacks {
 public:
@@ -43,31 +34,7 @@ public:
         return InJsonColumn ? SaveNumber() : TParserCallbacks::OnDouble(value);
     }
 
-    bool OnOpenMap() override {
-        const bool isSchemaMap = CurrentState == AFTER_MAP_KEY && (Key == "columnFamilies" || Key == "indexes");
-        const TString mapKind = isSchemaMap ? Key : TString();
-        if (!TParserCallbacks::OnOpenMap()) {
-            return false;
-        }
-
-        if (isSchemaMap) {
-            SchemaMaps.push_back(ValuesStack.back());
-            MapKind = mapKind;
-        }
-
-        return true;
-    }
-
     bool OnMapKey(const TStringBuf& key) override {
-        if (!SchemaMaps.empty() && ValuesStack.back()->Has(key)) {
-            if (SchemaMaps.back() == ValuesStack.back()) {
-                DuplicateName = key;
-            } else {
-                DuplicateSetting = key;
-            }
-            return false;
-        }
-
         constexpr size_t RecordKeyDepth = 1;
         constexpr size_t RowColumnDepth = RecordKeyDepth + 1;
         if (ValuesStack.size() == RecordKeyDepth) {
@@ -81,18 +48,6 @@ public:
         return TParserCallbacks::OnMapKey(key);
     }
 
-    bool OnCloseMap() override {
-        if (!SchemaMaps.empty() && SchemaMaps.back() == ValuesStack.back()) {
-            SchemaMaps.pop_back();
-        }
-
-        return TParserCallbacks::OnCloseMap();
-    }
-
-    TString DuplicateName;
-    TString DuplicateSetting;
-    TString MapKind;
-
 private:
     bool SaveNumber() {
         return TParserCallbacks::OnInteger(Numbers.AddEndingAt(Input.Data, Input.Tell()));
@@ -103,12 +58,10 @@ private:
     NFormats::TJsonNumberTokens& Numbers;
     bool InRow = false;
     bool InJsonColumn = false;
-    TVector<const NJson::TJsonValue*> SchemaMaps;
 };
 
 } // namespace
 
->>>>>>> d9424b00c57 (Preserve numeric literals in Json columns during CDC and replication (#62523))
 static bool ValidateYsonMetadata(const NJson::TJsonValue& json, TString& error) {
     if (!json.Has("yson")) {
         return true;
@@ -147,39 +100,32 @@ static bool ValidateYsonMetadata(const NJson::TJsonValue& json, TString& error) 
     return true;
 }
 
-<<<<<<< HEAD
-bool TChangeRecordBuilder::ParseJsonBody(TStringBuf body, NJson::TJsonValue& json, TString& error) {
-    NJson::TParserCallbacks parser(json);
-    if (NFormats::ReadJsonWithFullPrecision(body, parser)) {
+static bool ReadJsonBody(NJson::TStringBufStreamWrapper& input, NJson::TParserCallbacks& parser,
+        const NJson::TJsonValue& json, TString& error)
+{
+    if (NFormats::ReadJsonWithFullPrecision(input, parser)) {
         return ValidateYsonMetadata(json, error);
     }
 
     error = "cannot parse JSON";
     return false;
-=======
+}
+
+bool TChangeRecordBuilder::ParseJsonBody(TStringBuf body, NJson::TJsonValue& json, TString& error) {
+    NJson::TStringBufStreamWrapper input(body);
+    NJson::TParserCallbacks parser(json);
+    return ReadJsonBody(input, parser, json, error);
+}
+
 void TChangeRecord::ParseJsonBody() {
     JsonBody.SetType(NJson::JSON_UNDEFINED);
     JsonNumbers = {};
     Key.Clear();
-    JsonError.clear();
     NJson::TStringBufStreamWrapper input(GetBody());
     TChangeRecordParser parser(JsonBody, Schema.Get(), input, JsonNumbers);
-    JsonParsed = NFormats::ReadJsonWithFullPrecision(input, parser);
-    if (JsonParsed) {
-        JsonParsed = ValidateYsonMetadata(JsonBody, JsonError);
-        return;
-    }
-
-    if (parser.DuplicateName) {
-        JsonError = TStringBuilder() << (parser.MapKind == "indexes" ? "duplicate index: " : "duplicate column family: ")
-            << parser.DuplicateName;
-    } else if (parser.DuplicateSetting) {
-        JsonError = TStringBuilder() << (parser.MapKind == "indexes" ? "duplicate index setting: " : "duplicate column family setting: ")
-            << parser.DuplicateSetting;
-    } else {
-        JsonError = "cannot parse JSON";
-    }
->>>>>>> d9424b00c57 (Preserve numeric literals in Json columns during CDC and replication (#62523))
+    TString error;
+    const bool parsed = ReadJsonBody(input, parser, JsonBody, error);
+    Y_ABORT_UNLESS(parsed, "%s", error.c_str());
 }
 
 ui64 TChangeRecord::GetGroup() const {

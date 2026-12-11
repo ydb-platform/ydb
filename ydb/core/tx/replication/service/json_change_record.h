@@ -43,12 +43,7 @@ private:
         TMemoryPool& pool, TString& error) const;
 
     NJson::TJsonValue JsonBody;
-<<<<<<< HEAD
-=======
     NFormats::TJsonNumberTokens JsonNumbers;
-    bool JsonParsed = false;
-    TString JsonError;
->>>>>>> d9424b00c57 (Preserve numeric literals in Json columns during CDC and replication (#62523))
     TLightweightSchema::TCPtr Schema;
     ui64 WriteTxId = 0;
 
@@ -67,31 +62,17 @@ public:
         return static_cast<TSelf&>(*this);
     }
 
-<<<<<<< HEAD
-    template <typename T>
-    TSelf& WithBody(T&& body) {
-        TString error;
-        auto res = ParseJsonBody(body, GetRecord()->JsonBody, error);
-        Y_ABORT_UNLESS(res, "%s", error.c_str());
-        return static_cast<TBase*>(this)->WithBody(std::forward<T>(body));
-    }
-
-=======
->>>>>>> d9424b00c57 (Preserve numeric literals in Json columns during CDC and replication (#62523))
     TSelf& WithSchema(TLightweightSchema::TCPtr schema) {
         GetRecord()->Schema = schema;
         return static_cast<TSelf&>(*this);
     }
 
-<<<<<<< HEAD
-=======
     TIntrusivePtr<TChangeRecord> Build() {
         auto record = TBase::Build();
         record->ParseJsonBody();
         return record;
     }
 
->>>>>>> d9424b00c57 (Preserve numeric literals in Json columns during CDC and replication (#62523))
 }; // TChangeRecordBuilder
 
 }

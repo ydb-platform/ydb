@@ -147,6 +147,7 @@ class TCounterSampler final : public TActorBootstrapped<TCounterSampler> {
     };
     TIntrusivePtr<TDynamicCounters> Counters;
     THashMap<uint128, TWriter> Writers;
+    ui64 NextPageGeneration = 0;
     THashMap<uint128, ui64> PreviousTotals;
 
     void Collect() {
@@ -169,7 +170,7 @@ class TCounterSampler final : public TActorBootstrapped<TCounterSampler> {
                 }
                 if (!writer.Line) {
                     const TString name = TStringBuilder() << DynamicCountersPrefix << "page."
-                        << page.SchemaId.first << '.' << page.SchemaId.second;
+                        << page.SchemaId.first << '.' << page.SchemaId.second << '.' << ++NextPageGeneration;
                     writer.Line = TDynamicGroupLine::Create(metrics, name, std::move(page.Fields));
                 }
                 if (writer.Line && !writer.Line.Append(page.Values)) {

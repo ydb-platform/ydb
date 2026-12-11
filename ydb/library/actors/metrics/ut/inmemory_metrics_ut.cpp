@@ -15,6 +15,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <thread>
 #include <algorithm>
 #include <limits>
@@ -118,6 +119,54 @@ Y_UNIT_TEST_SUITE(InMemoryMetrics) {
     }
 
 #ifdef _unix_
+    Y_UNIT_TEST(SharedOnChangeRetainsTheObservedInterval) {
+        for (const bool graceful : {false, true}) {
+            TTempDir dir;
+            const TInMemoryMetricsConfig config{.AllowedMetricPrefixes = {"shared."}, .Pools = {
+                {.Name = "shared", .Prefixes = {"shared."}, .MemoryBytes = 8192,
+                    .SharedMemoryPath = (dir.Path() / "metrics").GetPath()},
+            }};
+            const pid_t child = fork();
+            UNIT_ASSERT(child >= 0);
+            if (!child) {
+                TInMemoryMetricsBackend backend(config);
+                auto gauge = backend.CreateLine<TOnChangeLineFrontend<>>("shared.gauge", {});
+                Pump(&backend);
+                if (!gauge.Append(42)) {
+                    _exit(1);
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                if (graceful) {
+                    gauge.Close();
+                    Pump(&backend);
+                } else {
+                    backend.UpdateSelfMetrics(); // Last manager tick before abrupt process exit.
+                }
+                _exit(0);
+            }
+            int status = 0;
+            UNIT_ASSERT_VALUES_EQUAL(waitpid(child, &status, 0), child);
+            UNIT_ASSERT(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+            TInMemoryMetricsBackend backend(config);
+            auto gauge = backend.CreateLine<TOnChangeLineFrontend<>>("shared.gauge", {});
+            backend.ReadSnapshot([](const TSnapshotView& view) {
+                UNIT_ASSERT_VALUES_EQUAL(view.LinesSize(), 1);
+                const auto& line = view.GetLine(0);
+                UNIT_ASSERT(line.Closed);
+                const auto records = line.ReadRecordsAs<ui64>();
+                UNIT_ASSERT_VALUES_EQUAL(records.size(), 1);
+                const auto begin = records.front().Timestamp + TDuration::MilliSeconds(10);
+                UNIT_ASSERT(begin < line.ClosedAt);
+                const auto tail = line.ReadRecordsAsInRange<ui64>(begin, line.ClosedAt + TDuration::Seconds(1));
+                UNIT_ASSERT_VALUES_EQUAL(tail.size(), 2);
+                UNIT_ASSERT_VALUES_EQUAL(tail.front().Timestamp, begin);
+                UNIT_ASSERT_VALUES_EQUAL(tail.back().Timestamp, line.ClosedAt);
+                UNIT_ASSERT_VALUES_EQUAL(tail.back().Value, 42);
+            });
+        }
+    }
+
     Y_UNIT_TEST(SharedPoolRecoversCommittedPrefixAfterSigkill) {
         TTempDir dir;
         const TInMemoryMetricsConfig config{.MemoryBytes = 4096, .ChunkSizeBytes = 64,

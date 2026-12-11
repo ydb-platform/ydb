@@ -124,12 +124,23 @@ namespace NActors {
             return name.StartsWith(RegistryMetricsPrefix);
         }
 
+        void CheckpointOnChange(const TLineReader& line, NHPTimer::STime until) {
+            if (line.Meta.FrontendName() != "on_change") {
+                return;
+            }
+            auto* chunk = line.WriteState->LastMaterializedChunk.load(std::memory_order_acquire);
+            if (chunk && chunk->Owner.load(std::memory_order_relaxed) == &line
+                && chunk->CommittedBytes.load(std::memory_order_acquire)) {
+                chunk->SharedSlot->ObserveUntil(until);
+            }
+        }
+
         bool RemoveChunkFromLine(TLineReader* line, TChunk* chunk) {
             line->Storage.Chunks.Remove(chunk);
             return line->State.load(std::memory_order_acquire) == ELineState::Closed && line->Storage.Chunks.Empty();
         }
 
-        bool TryAccessChunkMemory(TChunk* chunk, void* opaque, TAccessChunkMemoryFn accessChunkMemory) {
+        bool TryAccessChunkMemory(const TLineReader& line, TChunk* chunk, void* opaque, TAccessChunkMemoryFn accessChunkMemory) {
             const ui32 previousUsedPayloadBytes = chunk->CommittedBytes.load(std::memory_order_relaxed);
             TWritableChunkMemory chunkMemory{
                 .Payload = std::span<char>(chunk->Payload.data(), chunk->Payload.size()),
@@ -150,7 +161,7 @@ namespace NActors {
                 chunk->LastTs.store(chunkMemory.LastTs, std::memory_order_relaxed);
             }
             if (chunk->SharedSlot) {
-                chunk->SharedSlot->Commit(usedPayloadBytes, chunkMemory.FirstTs, chunkMemory.LastTs);
+                chunk->SharedSlot->Commit(usedPayloadBytes, chunkMemory.FirstTs, chunkMemory.LastTs, line.Meta.FrontendName() == "on_change");
             }
             chunk->CommittedBytes.store(usedPayloadBytes, std::memory_order_release);
             return true;
@@ -227,6 +238,7 @@ namespace NActors {
             chunk->LastTs.store(0, std::memory_order_relaxed);
             if (auto* slot = chunk->SharedSlot) {
                 slot->Invalidate();
+                slot->LastTs[0] = slot->LastTs[1] = 0;
                 slot->KeyLow = line->StorageKey.first;
                 slot->KeyHigh = line->StorageKey.second;
                 slot->LineGeneration = line->LineGeneration;
@@ -295,6 +307,18 @@ namespace NActors {
             return *Pools[selected];
         }
 
+        void CheckpointOpenLines(NHPTimer::STime now) {
+            for (const auto& pool : Pools) {
+                if (pool->Mapping) {
+                    for (const auto* line : pool->OpenLines) {
+                        auto& state = *line->WriteState;
+                        const auto closed = state.Status.load(std::memory_order_acquire) == ELineWriterStatus::Closed;
+                        CheckpointOnChange(*line, closed ? state.ClosedAtTs : now);
+                    }
+                }
+            }
+        }
+
         TInMemoryMetricsConfig Config;
         std::atomic<ui32> NextLineId = 1;
         std::atomic<ui64> ReuseWatermark = 0;
@@ -352,6 +376,7 @@ namespace NActors {
         }
 
         StopManagement();
+        Impl->CheckpointOpenLines(CurrentTimestampTs());
         Impl->PoolMetrics.clear();
         Impl->SelfMetrics = {};
         Impl->SelfMetricsInitialized = false;
@@ -647,7 +672,7 @@ namespace NActors {
             return false;
         };
         TChunk* current = line->Storage.Writable.load(std::memory_order_relaxed);
-        if (current && TryAccessChunkMemory(current, opaque, accessChunkMemory)) {
+        if (current && TryAccessChunkMemory(*line, current, opaque, accessChunkMemory)) {
             return true;
         }
         // An unusably small chunk cannot be repaired by consuming more reserves.
@@ -668,7 +693,7 @@ namespace NActors {
         }
         // Queue this line on every consumption, or retry after an empty reserve.
         RequestLineMaintenance(state);
-        return next && TryAccessChunkMemory(next, opaque, accessChunkMemory) ? true : fail();
+        return next && TryAccessChunkMemory(*line, next, opaque, accessChunkMemory) ? true : fail();
     }
 
     bool TInMemoryMetricsBackend::IsMetricAllowed(TStringBuf name) const noexcept {
@@ -707,6 +732,7 @@ namespace NActors {
     }
 
     void TInMemoryMetricsBackend::UpdateSelfMetrics() {
+        Impl->CheckpointOpenLines(CurrentTimestampTs());
         if (!Impl->SelfMetricsInitialized) {
             TVector<TDynamicGroupField> fields;
             for (size_t i = 0; i < std::size(StatFields); ++i) {
@@ -930,6 +956,9 @@ namespace NActors {
             line->WaitingForRefill = false;
         }
         auto& pool = *line->Pool;
+        if (pool.Mapping) {
+            CheckpointOnChange(*line, state->ClosedAtTs);
+        }
         pool.OpenLines.erase(line);
         line->Pool->ClosedLines.insert(line);
         if (!IsRegistryMetricName(line->Key.Name)) {

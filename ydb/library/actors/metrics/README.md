@@ -64,7 +64,8 @@ A steady total produces zero. The first observation, a decrease, or a return
 after an absent tick establishes a new baseline and emits no delta. Baselines
 are local to the sampler process. Gauges and gauge histograms store their
 current values. A delta is a count per sampling interval, without time normalization.
-The sampler packs up to 128 logical fields into a group line. Configure the
+The sampler packs up to 128 logical fields into a group line. Reopening a page
+starts a new generation and preserves earlier samples until normal eviction. Configure the
 named pool in the actor system config to override its budget or set a tmpfs path.
 
 The YDB server routes `actor_system.*` (including `actor_system.harmonizer.*`)
@@ -99,7 +100,10 @@ For older segments without descriptors and for other frontends, a producer
 registering the same canonical key, common labels and compatible frontend
 schema makes its retained generations readable in the catalog under separate
 closed line IDs. Selection by key returns the current generation. Historical
-timestamps use the writer's saved clock conversion and codec step. A changed
+timestamps use the writer's saved clock conversion and codec step. Shared
+on-change lines checkpoint their validity once per registry tick and at close.
+Recovery uses that boundary to display an unchanged value through its last
+confirmed observation. Existing segments retain their original format. A changed
 schema or compiler type signature leaves the old slots available for eviction.
 Custom frontends using shared storage must specify a stable, pointer-free chunk
 format identity and support independent reads of committed chunk prefixes.

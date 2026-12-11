@@ -115,17 +115,18 @@ void CopyFromConfigResponse(const NKikimrBlobStorage::TConfigResponse &from, Ydb
 template <typename TDerived>
 class TBaseBSConfigRequest {
 protected:
-    void OnBootstrap() {
+    bool OnBootstrap() {
         auto self = static_cast<TDerived*>(this);
         Ydb::StatusIds::StatusCode status = Ydb::StatusIds::STATUS_CODE_UNSPECIFIED;
         NYql::TIssues issues;
         if (!self->ValidateRequest(status, issues)) {
             self->Reply(status, issues, self->ActorContext());
-            return;
+            return false;
         }
         if (const auto& userToken = self->Request_->GetSerializedToken()) {
             UserToken = new NACLib::TUserToken(userToken);
         }
+        return true;
     }
 
     bool CheckAccess(const TString& path, TIntrusivePtr<TSecurityObject> securityObject, ui32 access) {
@@ -157,13 +158,17 @@ class TBSConfigRequestGrpc : public TRpcOperationRequestActor<TDerived, TRequest
 
     friend class TBaseBSConfigRequest<TBSConfigRequestGrpc<TDerived, TRequest, TResultRecord>>;
 public:
-    TBSConfigRequestGrpc(IRequestOpCtx* request)
-        : TBase(request) {}
+    TBSConfigRequestGrpc(IRequestOpCtx* request, bool validateOnly = false)
+        : TBase(request)
+        , ValidateOnly(validateOnly)
+    {}
 
     void Bootstrap(const TActorContext &ctx) {
         TBase::Bootstrap(ctx);
         auto *self = Self();
-        self->OnBootstrap();
+        if (!self->OnBootstrap()) {
+            return;
+        }
         self->Become(&TBSConfigRequestGrpc::StateFunc);
         // ask Node Warden for configuration to see whether we are using distconf
         self->Send(MakeBlobStorageNodeWardenID(ctx.SelfID.NodeId()), new TEvNodeWardenQueryStorageConfig(false));
@@ -254,6 +259,10 @@ protected:
                     // unexpected number of response statuses (?)
                 } else {
                     InterfaceVersion = response.GetStatus(0).GetInterfaceVersion();
+                }
+                if (ValidateOnly && InterfaceVersion < BSC_INTERFACE_VALIDATE_CONFIGURATION_REPLACEMENT) {
+                    return self->Reply(Ydb::StatusIds::UNSUPPORTED, "BlobStorageController does not support config validation",
+                        NKikimrIssues::TIssuesIds::DEFAULT_ERROR, self->ActorContext());
                 }
                 if (InterfaceVersion >= BSC_INTERFACE_REPLACE_CONFIG) {
                     // ask to replace/fetch config if needed
@@ -481,6 +490,7 @@ private:
     ui32 InterfaceVersion = 0;
 
 protected:
+    const bool ValidateOnly;
     bool RequireSelfManagement = false;
 };
 

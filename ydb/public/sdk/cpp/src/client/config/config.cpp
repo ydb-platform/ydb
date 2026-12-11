@@ -66,6 +66,19 @@ public:
             TRpcRequestSettings::Make(settings));
     }
 
+    TAsyncStatus ValidateConfig(const std::string& mainConfig, const TReplaceConfigSettings& settings) {
+        auto request = MakeOperationRequest<Ydb::Config::ReplaceConfigRequest>(settings);
+        request.set_replace(mainConfig);
+
+        ApplyReplaceSettings(request, settings);
+        request.set_dry_run(true);
+
+        return RunSimple<Ydb::Config::V1::ConfigService, Ydb::Config::ReplaceConfigRequest, Ydb::Config::ReplaceConfigResponse>(
+            std::move(request),
+            &Ydb::Config::V1::ConfigService::Stub::AsyncValidateConfig,
+            TRpcRequestSettings::Make(settings));
+    }
+
     TAsyncFetchConfigResult FetchAllConfigs(const std::vector<std::string>& requestor_host_options,
             std::int32_t requestor_port, bool seed_node_fetch, const TFetchAllConfigsSettings& settings = {}) {
         auto request = MakeOperationRequest<Ydb::Config::FetchConfigRequest>(settings);
@@ -208,6 +221,13 @@ TAsyncStatus TConfigClient::ReplaceConfigEnableDedicatedStorageSection(
     const TReplaceConfigSettings& settings)
 {
     return Impl_->ReplaceConfigEnableDedicatedStorageSection(mainConfig, storageConfig, settings);
+}
+
+TAsyncStatus TConfigClient::ValidateConfig(
+    const std::string& mainConfig,
+    const TReplaceConfigSettings& settings)
+{
+    return Impl_->ValidateConfig(mainConfig, settings);
 }
 
 TAsyncFetchConfigResult TConfigClient::FetchAllConfigs(const TFetchAllConfigsSettings& settings) {

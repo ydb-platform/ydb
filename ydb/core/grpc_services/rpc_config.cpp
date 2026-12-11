@@ -16,6 +16,8 @@
 #include <ydb/core/cms/console/configs_dispatcher.h>
 #include <ydb/library/services/services.pb.h>
 
+#include <variant>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::GRPC_SERVER
 
 namespace {
@@ -284,7 +286,9 @@ public:
     void Bootstrap(const TActorContext& ctx) {
         TRpcBase::Bootstrap(ctx);
         auto *self = Self();
-        self->OnBootstrap();
+        if (!self->OnBootstrap()) {
+            return;
+        }
         const auto& request = *GetProtoRequest();
         auto shim = ConvertConfigReplaceRequest(request);
         if (shim.MainConfig) {
@@ -316,6 +320,13 @@ public:
     bool ValidateRequest(Ydb::StatusIds::StatusCode& status, NYql::TIssues& issues) override {
         const auto& request = *GetProtoRequest();
 
+        if (ValidateOnly && (request.action_case() != Ydb::Config::ReplaceConfigRequest::kReplace ||
+                !std::holds_alternative<NYamlConfig::TMainMetadata>(NYamlConfig::GetGenericMetadata(request.replace())))) {
+            status = Ydb::StatusIds::BAD_REQUEST;
+            issues.AddIssue("ValidateConfig requires a main cluster configuration");
+            return false;
+        }
+
         auto* csk = AppData()->ConfigSwissKnife;
 
         if (csk && !csk->VerifyReplaceRequest(request, status, issues)) {
@@ -330,7 +341,7 @@ public:
     }
 
     void FillDistconfQuery(NStorage::TEvNodeConfigInvokeOnRoot& ev) {
-        auto *cmd = ev.Record.MutableReplaceStorageConfig();
+        auto *cmd = ValidateOnly ? ev.Record.MutableValidateStorageConfig() : ev.Record.MutableReplaceStorageConfig();
 
         auto *protoRequest = GetProtoRequest();
         auto shim = ConvertConfigReplaceRequest(*protoRequest);
@@ -347,7 +358,7 @@ public:
         cmd->SetDedicatedStorageSectionConfigMode(shim.DedicatedConfigMode);
         cmd->SetUserToken(Request_->GetSerializedToken());
         cmd->SetPeerName(Request_->GetPeerName());
-        cmd->SetDryRun(protoRequest->dry_run());
+        cmd->SetDryRun(ValidateOnly || protoRequest->dry_run());
         cmd->SetAllowUnknownFields(protoRequest->allow_unknown_fields() || protoRequest->bypass_checks());
     }
 
@@ -382,21 +393,23 @@ public:
 
         const auto& ff = AppData()->FeatureFlags;
 
-        return std::make_unique<TEvBlobStorage::TEvControllerReplaceConfigRequest>(
-            TEvBlobStorage::TEvControllerReplaceConfigRequest::TArgs {
-                .ClusterYaml = shim.MainConfig,
-                .StorageYaml = shim.StorageConfig,
-                .SwitchDedicatedStorageSection = shim.SwitchDedicatedStorageSection,
-                .DedicatedConfigMode = shim.DedicatedConfigMode,
-                .AllowUnknownFields = request->allow_unknown_fields() || request->bypass_checks(),
-                .BypassMetadataChecks = request->bypass_checks(),
-                .DryRun = request->dry_run(),
-                .EnableConfigV2 = ff.GetSwitchToConfigV2(),
-                .DisableConfigV2 = ff.GetSwitchToConfigV1(),
-                .PeerName = Request_->GetPeerName(),
-                .UserToken = Request_->GetSerializedToken()
-            }
-        );
+        TEvBlobStorage::TEvControllerReplaceConfigRequest::TArgs args{
+            .ClusterYaml = shim.MainConfig,
+            .StorageYaml = shim.StorageConfig,
+            .SwitchDedicatedStorageSection = shim.SwitchDedicatedStorageSection,
+            .DedicatedConfigMode = shim.DedicatedConfigMode,
+            .AllowUnknownFields = request->allow_unknown_fields() || request->bypass_checks(),
+            .BypassMetadataChecks = request->bypass_checks(),
+            .DryRun = ValidateOnly || request->dry_run(),
+            .EnableConfigV2 = ff.GetSwitchToConfigV2(),
+            .DisableConfigV2 = ff.GetSwitchToConfigV1(),
+            .PeerName = Request_->GetPeerName(),
+            .UserToken = Request_->GetSerializedToken()
+        };
+        if (ValidateOnly) {
+            return std::make_unique<TEvBlobStorage::TEvControllerValidateReplacementRequest>(args);
+        }
+        return std::make_unique<TEvBlobStorage::TEvControllerReplaceConfigRequest>(args);
     }
 
     void SendRequestToConsole() {
@@ -524,7 +537,9 @@ public:
     void Bootstrap(const TActorContext &ctx) {
         TRpcBase::Bootstrap(ctx);
         auto *self = Self();
-        self->OnBootstrap();
+        if (!self->OnBootstrap()) {
+            return;
+        }
 
         if (const auto& databaseName = self->Request_->GetDatabaseName()) {
             // Database YAML config (Ydb::DynamicConfig::ConfigIdentity::TypeCase::kDatabase)
@@ -697,6 +712,10 @@ private:
 
 void DoReplaceConfig(std::unique_ptr<IRequestOpCtx> p, const IFacilityProvider&) {
     TActivationContext::AsActorContext().Register(new TReplaceStorageConfigRequest(p.release()));
+}
+
+void DoValidateConfig(std::unique_ptr<IRequestOpCtx> p, const IFacilityProvider&) {
+    TActivationContext::AsActorContext().Register(new TReplaceStorageConfigRequest(p.release(), true));
 }
 
 void DoFetchConfig(std::unique_ptr<IRequestOpCtx> p, const IFacilityProvider&) {

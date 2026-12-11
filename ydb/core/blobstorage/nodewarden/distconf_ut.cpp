@@ -5973,33 +5973,52 @@ selector_config: []
             AppData()->ClusterName = "2452520";
         }));
 
-        const auto edge = runtime.AllocateEdgeActor(root.NodeId());
+        const ui32 followerNodeId = root.NodeId() == 1 ? 2 : 1;
+        const auto edge = runtime.AllocateEdgeActor(followerNodeId);
         std::optional<TResult> response;
+        bool forwardedValidation = false;
         runtime.FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+            if (nodeId == root.NodeId() && ev->Sender.NodeId() != nodeId
+                    && ev->GetTypeRewrite() == NStorage::TEvNodeConfigInvokeOnRoot::EventType) {
+                const auto& record = ev->Get<NStorage::TEvNodeConfigInvokeOnRoot>()->Record;
+                forwardedValidation |= record.HasValidateStorageConfig();
+            }
             return !HandleReplaceEvent(runtime, nodeId, *ev, edge, response);
         };
         Y_DEFER { runtime.FilterFunction = {}; };
 
-        const auto replace = [&](const char* clusterField) {
+        const auto validate = [&](const char* clusterField, bool legacy) {
             response.reset();
-            auto request = fixture.MakeReplaceRequest();
-            auto& command = *request->Record.MutableReplaceStorageConfig();
-            command.SetDryRun(true);
+            auto request = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
+            auto& command = legacy ? *request->Record.MutableReplaceStorageConfig()
+                                   : *request->Record.MutableValidateStorageConfig();
+            if (legacy) {
+                command.SetDryRun(true);
+            }
+            command.SetYAML(fixture.MakeReplacementYaml());
+            command.SetSkipConsoleValidation(true);
             auto& yaml = *command.MutableYAML();
             constexpr TStringBuf emptyCluster = "cluster: ''";
             const auto pos = yaml.find(emptyCluster);
             UNIT_ASSERT(pos != TString::npos);
             yaml.replace(pos, emptyCluster.size(), clusterField);
-            runtime.Send(new IEventHandle(root, edge, request.release()), root.NodeId());
+            runtime.Send(new IEventHandle(fixture.Keepers[followerNodeId - 1], edge, request.release()), followerNodeId);
             UNIT_ASSERT(SimUntil(runtime, [&] { return response.has_value(); }));
             return std::move(*response);
         };
 
-        const auto accepted = replace("cluster: \"2452520\"");
-        UNIT_ASSERT_C(accepted.GetStatus() == TResult::OK, accepted.DebugString());
-        const auto rejected = replace("cluster: \"+2452520\"");
-        UNIT_ASSERT_C(rejected.GetStatus() == TResult::ERROR, rejected.DebugString());
-        UNIT_ASSERT_STRING_CONTAINS(rejected.GetErrorReason(), "cluster name mismatch: provided# \"+2452520\" expected# 2452520");
+        for (const bool legacy : {true, false}) {
+            const auto accepted = validate("cluster: \"2452520\"", legacy);
+            UNIT_ASSERT_C(accepted.GetStatus() == TResult::OK, accepted.DebugString());
+            const auto rejected = validate("cluster: \"+2452520\"", legacy);
+            UNIT_ASSERT_C(rejected.GetStatus() == TResult::ERROR, rejected.DebugString());
+            UNIT_ASSERT_STRING_CONTAINS(rejected.GetErrorReason(), "cluster name mismatch: provided# \"+2452520\" expected# 2452520");
+        }
+        UNIT_ASSERT(forwardedValidation);
+        const auto config = QueryKeeper(runtime, root).GetQueryConfig().GetConfig();
+        UNIT_ASSERT_VALUES_EQUAL(config.GetFingerprint(), fixture.Config.GetFingerprint());
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Metadata(root.NodeId()).GetCommittedStorageConfig().GetFingerprint(),
+            fixture.Config.GetFingerprint());
     }
 
     auto ReplaceStateStorageYaml(TCommitConfirmationFixture& fixture, ui64 version, const TString& suffix,
@@ -6280,6 +6299,45 @@ selector_config: []
 
     Y_UNIT_TEST(DisableDistconfAcceptsNextYamlVersion) {
         CheckDisableDistconfVersion(5);
+    }
+
+    Y_UNIT_TEST(ValidateDisableDistconfDoesNotContactController) {
+        using TResult = NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult;
+        TCommitConfirmationFixture fixture(true);
+        fixture.State.RequiredRootNodeId = 1;
+        fixture.Start();
+        auto& runtime = fixture.Runtime;
+        const auto root = fixture.Root();
+        const auto edge = runtime.AllocateEdgeActor(root.NodeId());
+        std::optional<TResult> response;
+        runtime.FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+            SetMetadataDiskGuid(nodeId, *ev);
+            if (ev->GetTypeRewrite() == TEvTabletPipe::EvSend) {
+                UNIT_ASSERT_UNEQUAL(ev->Type, TEvBlobStorage::TEvControllerConfigRequest::EventType);
+                UNIT_ASSERT_UNEQUAL(ev->Type, TEvBlobStorage::TEvControllerDistconfRequest::EventType);
+            }
+            return !CaptureInvokeResult(*ev, edge, response);
+        };
+        Y_DEFER { runtime.FilterFunction = {}; };
+
+        TString yaml = fixture.MakeReplacementYaml();
+        const TStringBuf enabled = "enabled: true";
+        const size_t pos = yaml.find(enabled);
+        UNIT_ASSERT(pos != TString::npos);
+        yaml.replace(pos, enabled.size(), "enabled: false");
+
+        auto request = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
+        auto *command = request->Record.MutableValidateStorageConfig();
+        command->SetYAML(yaml);
+        command->SetSkipConsoleValidation(true);
+        runtime.Send(new IEventHandle(root, edge, request.release()), root.NodeId());
+        UNIT_ASSERT(SimUntil(runtime, [&] { return response.has_value(); }));
+        UNIT_ASSERT_C(response->GetStatus() == TResult::OK, response->DebugString());
+
+        const auto config = QueryKeeper(runtime, root).GetQueryConfig().GetConfig();
+        UNIT_ASSERT_VALUES_EQUAL(config.GetFingerprint(), fixture.Config.GetFingerprint());
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Metadata(root.NodeId()).GetCommittedStorageConfig().GetFingerprint(),
+            fixture.Config.GetFingerprint());
     }
 
     Y_UNIT_TEST(QueuedDisableDistconfConfirmsCommit) {

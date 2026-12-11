@@ -893,7 +893,7 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerConfigResponse:
                         {"marker", "BSC38"});
                     return;
                 }
-                ConsoleInteraction->ProcessDryRunResponse(rollbackSuccess, std::move(errorReason));
+                ConsoleInteraction->ProcessDryRunResponse(req.Cookie, rollbackSuccess, std::move(errorReason));
                 break;
         }
 
@@ -1289,6 +1289,7 @@ STFUNC(TBlobStorageController::StateWork) {
         hFunc(TEvBlobStorage::TEvControllerConsoleCommitResponse, ConsoleInteraction->Handle);
         fFunc(TConsoleInteraction::TEvPrivate::EvValidationTimeout, ConsoleInteraction->HandleValidationTimeout);
         hFunc(TEvBlobStorage::TEvControllerReplaceConfigRequest, ConsoleInteraction->Handle);
+        hFunc(TEvBlobStorage::TEvControllerValidateReplacementRequest, ConsoleInteraction->Handle);
         hFunc(TEvBlobStorage::TEvControllerFetchConfigRequest, ConsoleInteraction->Handle);
         hFunc(TEvBlobStorage::TEvControllerValidateConfigResponse, ConsoleInteraction->Handle);
         hFunc(TEvTabletPipe::TEvClientConnected, Handle);

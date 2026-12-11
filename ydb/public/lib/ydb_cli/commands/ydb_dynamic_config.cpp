@@ -529,12 +529,13 @@ TCommandConfigReplace::TCommandConfigReplace(
 
 void TCommandConfigReplace::Config(TConfig& config) {
     TYdbCommand::Config(config);
+    Mode = EReplaceMode::Replace;
     config.Opts->AddLongOption('f', "filename", "Path to the file containing configuration")
         .Required().RequiredArgument("[config.yaml]").StoreResult(&Filename);
     config.Opts->AddLongOption("ignore-local-validation", "Ignore local config validation checks")
         .StoreTrue(&IgnoreCheck);
     config.Opts->AddLongOption("dry-run", "Validate the config without applying changes")
-        .StoreTrue(&DryRun);
+        .NoArgument().StoreValue(&Mode, EReplaceMode::ReplaceDryRun);
     config.Opts->AddLongOption("allow-unknown-fields", "Allow fields not present in config")
         .StoreTrue(&AllowUnknownFields);
     config.Opts->AddLongOption("force", "Ignore metadata on config replacement")
@@ -560,13 +561,20 @@ void TCommandConfigReplace::Parse(TConfig& config) {
 
         NYamlConfig::ValidateResolve(tree);
     }
+
+    if (Mode == EReplaceMode::ReplaceDryRun && !UseLegacyApi) {
+        const auto metadata = NYamlConfig::GetGenericMetadata(DynamicConfig);
+        if (const auto* error = std::get_if<NYamlConfig::TError>(&metadata)) {
+            throw TMisuseException() << "Cannot determine config kind for dry run: " << error->Error;
+        }
+        if (std::holds_alternative<NYamlConfig::TMainMetadata>(metadata)) {
+            Mode = EReplaceMode::ValidateMainConfig;
+        }
+    }
 }
 
 bool TCommandConfigReplace::Prompt(TConfig& config) {
-    if (DryRun && std::holds_alternative<NYamlConfig::TMainMetadata>(NYamlConfig::GetGenericMetadata(DynamicConfig))) {
-        return true;
-    }
-    return TYdbCommand::Prompt(config);
+    return Mode == EReplaceMode::ValidateMainConfig || TYdbCommand::Prompt(config);
 }
 
 int TCommandConfigReplace::Run(TConfig& config) {
@@ -579,7 +587,8 @@ int TCommandConfigReplace::Run(TConfig& config) {
         settings.BypassChecks();
     }
 
-    if (DryRun) {
+    const bool dryRun = Mode == EReplaceMode::ReplaceDryRun;
+    if (dryRun) {
         settings.DryRun();
     }
 
@@ -589,11 +598,14 @@ int TCommandConfigReplace::Run(TConfig& config) {
 
     auto status = TStatus(EStatus::CLIENT_CALL_UNIMPLEMENTED, {});
 
-    if (!UseLegacyApi) {
+    if (Mode == EReplaceMode::ValidateMainConfig) {
+        status = client.ValidateConfig(DynamicConfig, settings).GetValueSync();
+    } else if (!UseLegacyApi) {
         status = client.ReplaceConfig(DynamicConfig, settings).GetValueSync();
     }
 
-    if (status.GetStatus() == EStatus::CLIENT_CALL_UNIMPLEMENTED || status.GetStatus() == EStatus::UNSUPPORTED) {
+    if (Mode != EReplaceMode::ValidateMainConfig &&
+        (status.GetStatus() == EStatus::CLIENT_CALL_UNIMPLEMENTED || status.GetStatus() == EStatus::UNSUPPORTED)) {
         Cerr << "Warning: Fallback to DynamicConfig API" << Endl;
 
         auto client = NYdb::NDynamicConfig::TDynamicConfigClient(driver);
@@ -602,13 +614,13 @@ int TCommandConfigReplace::Run(TConfig& config) {
             if (Force) {
                 return client.SetConfig(
                     DynamicConfig,
-                    DryRun,
+                    dryRun,
                     AllowUnknownFields).GetValueSync();
             }
 
             return client.ReplaceConfig(
                 DynamicConfig,
-                DryRun,
+                dryRun,
                 AllowUnknownFields).GetValueSync();
         }();
     }

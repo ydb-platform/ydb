@@ -171,7 +171,8 @@ namespace NKikimr::NStorage {
                         return FetchStorageConfig(op.Command.GetFetchStorageConfig());
 
                     case TQuery::kReplaceStorageConfig:
-                        return ReplaceStorageConfig(op.Command.GetReplaceStorageConfig());
+                    case TQuery::kValidateStorageConfig:
+                        return ReplaceStorageConfig();
 
                     case TQuery::kBootstrapCluster:
                         return BootstrapCluster(op.Command.GetBootstrapCluster());
@@ -1072,7 +1073,7 @@ namespace NKikimr::NStorage {
     TDistributedConfigKeeper::TInvokeOperation::EKind TInvokeRequestHandlerActor::ClassifyForQueue() {
         using EKind = TInvokeOperation::EKind;
         if (const auto* op = std::get_if<TInvokeExternalOperation>(&Query)) {
-            if (op->Command.HasReplaceStorageConfig()) {
+            if (op->Command.HasReplaceStorageConfig() || op->Command.HasValidateStorageConfig()) {
                 return EKind::ConfigUpdate;
             }
             if (op->Command.HasSwitchBridgeClusterState() && Self->IsBridged() && Self->StorageConfig->GetGeneration()) {

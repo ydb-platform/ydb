@@ -162,7 +162,6 @@ namespace NKikimr::NStorage {
         std::optional<TString> NewStorageYaml;
         std::optional<ui64> MainYamlVersion;
         std::optional<ui64> StorageYamlVersion;
-        bool IsDryRun = false;
 
         static constexpr TDuration CommitConfirmationTimeout = TDuration::Seconds(30);
         TDuration NextDisableRetryOffset = TDuration::Seconds(1);
@@ -203,7 +202,9 @@ namespace NKikimr::NStorage {
         void HandleWakeup(STFUNC_SIG);
         void ReplyToFetchStorageConfig(const std::optional<TString>& mainConfigYaml,
             const std::optional<TString>& storageConfigYaml, bool transient);
-        void ReplaceStorageConfig(const TQuery::TReplaceStorageConfig& request);
+        const TQuery::TReplaceStorageConfig& GetReplaceStorageConfigRequest() const;
+        bool IsDryRun() const;
+        void ReplaceStorageConfig();
         void ValidateReplaceStorageConfig(const std::optional<TString>& storageConfigYaml, ui64 expectedMainYamlVersion,
                 ui64 expectedStorageYamlVersion);
         void ReplaceStorageConfigResume(const std::optional<TString>& storageConfigYaml, ui64 expectedMainYamlVersion,
@@ -215,6 +216,7 @@ namespace NKikimr::NStorage {
         void CollectCommittedConfig();
         void TryEnableDistconf();
         void YieldIfValidatingReplace() const;
+        void StartConfigValidation();
         void ConnectToController();
         void Handle(TEvTabletPipe::TEvClientConnected::TPtr ev);
         void Handle(TEvTabletPipe::TEvClientDestroyed::TPtr ev);

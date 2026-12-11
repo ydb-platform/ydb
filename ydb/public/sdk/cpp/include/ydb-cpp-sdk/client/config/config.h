@@ -114,6 +114,11 @@ public:
         const std::string& storageConfig,
         const TReplaceConfigSettings& settings = {});
 
+    // Validate a main config without applying changes, regardless of the DryRun setting.
+    TAsyncStatus ValidateConfig(
+        const std::string& mainConfig,
+        const TReplaceConfigSettings& settings = {});
+
     // Fetch current cluster storage config
     TAsyncFetchConfigResult FetchAllConfigs(const TFetchAllConfigsSettings& settings = {});
 

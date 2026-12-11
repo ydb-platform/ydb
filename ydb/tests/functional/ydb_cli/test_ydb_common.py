@@ -17,6 +17,18 @@ import yatest
 logger = logging.getLogger(__name__)
 
 
+def test_dry_run_rejects_unrecognized_metadata(tmp_path):
+    config_path = tmp_path / "main.yaml"
+    config_path.write_text("metadata: {kind: MainConfig, version: invalid}\nconfig: {}\n")
+    result = yatest.common.execute(
+        [ydb_bin(), "-y", "-e", "grpc://127.0.0.1:1", "admin", "cluster", "config", "replace",
+         "--dry-run", "--force", "--ignore-local-validation", "-f", str(config_path)],
+        check_exit_code=False, text=True, timeout=10,
+    )
+    assert result.exit_code != 0
+    assert "Cannot determine config kind for dry run" in result.stderr
+
+
 def test_database_config_dry_run_requires_confirmation(tmp_path):
     config_path = tmp_path / "database.yaml"
     config_path.write_text("metadata: {kind: DatabaseConfig, database: /Root/db, version: 0}\nconfig: {}\n")

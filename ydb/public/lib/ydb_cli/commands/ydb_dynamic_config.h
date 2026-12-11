@@ -40,10 +40,16 @@ public:
     int Run(TConfig& config) override;
 
 private:
+    enum class EReplaceMode {
+        Replace,
+        ReplaceDryRun,
+        ValidateMainConfig,
+    };
+
     bool UseLegacyApi = false;
     bool IgnoreCheck = false;
     bool Force = false;
-    bool DryRun = false;
+    EReplaceMode Mode = EReplaceMode::Replace;
     bool AllowUnknownFields = false;
     TString DynamicConfig;
     TString Filename;

@@ -1178,7 +1178,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardTTLTests) {
         });
         TestDescribeResult(DescribePath(runtime, "/MyRoot/vectors/idx"), {
             NLs::PathExist,
-            NLs::IndexState(NKikimrSchemeOp::EIndexStateNotReady),
+            NLs::IndexState(NKikimrSchemeOp::EIndexStateWriteOnly),
         });
 
         // The next TTL run happens while the index is still under construction.

@@ -346,6 +346,7 @@ jobs:
 
           import os
           import re
+          import shutil
           import signal
           import subprocess
           import sys
@@ -440,6 +441,7 @@ jobs:
                           except ProcessLookupError:
                               pass
                           clone.wait()
+                      shutil.rmtree(temp_dir, ignore_errors=True)
 
 
           def report(route, result):

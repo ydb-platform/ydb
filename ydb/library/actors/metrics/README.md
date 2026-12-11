@@ -70,7 +70,8 @@ named pool in the actor system config to override its budget or set a tmpfs path
 The YDB server routes `actor_system.*` (including `actor_system.harmonizer.*`)
 and `inmemory_metrics.*` into a 1 MiB pool named `system` by default.
 Set its `shared_memory_path` or supply `YDB_SYSTEM_METRICS_SHMEM_PATH` to the
-node process. An explicit pool path takes precedence. Both paths use the node ID suffix.
+node process. An explicit pool setting takes precedence, including an empty path
+for heap storage. Both path sources use the node ID suffix.
 Each pool, including `default`, publishes `inmemory_metrics.pool.*` with a
 `pool` label. The counters use the registry's units and line counts exclude
 self-monitoring. The pool page reads history from these series.

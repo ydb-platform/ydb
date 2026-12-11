@@ -126,6 +126,26 @@ Y_UNIT_TEST_SUITE(TInMemoryMetricsViewerTest) {
         UNIT_ASSERT_VALUES_EQUAL(render("default")["lines"][0]["name"].GetString(), "other");
     }
 
+    Y_UNIT_TEST(PoolCatalogIncludesOnlyItsOwnHistoryFromSystemStorage) {
+        TInMemoryMetricsBackend backend({.MemoryBytes = 64 * 1024, .Pools = {
+            {.Name = "system", .Prefixes = {"inmemory_metrics."}, .MemoryBytes = 1 << 20}}});
+        backend.UpdateSelfMetrics();
+        Pump(&backend);
+        backend.UpdateSelfMetrics();
+        auto snapshot = backend.CaptureSnapshot();
+        for (const TStringBuf pool : {"default", "system"}) {
+            NJson::TJsonValue json;
+            UNIT_ASSERT(NJson::ReadJsonTree(SerializeSnapshot(snapshot, backend.GetStats(), backend.GetConfig(),
+                TInstant::Now(), TDuration::Minutes(5), false, backend.GetPoolUsage(), pool), &json, true));
+            const auto& history = json["history_lines"].GetArray();
+            UNIT_ASSERT_VALUES_EQUAL(history.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(history[0]["pool"].GetString(), "system");
+            UNIT_ASSERT_VALUES_EQUAL(history[0]["labels"][0]["value"].GetString(), pool);
+            UNIT_ASSERT_VALUES_EQUAL(history[0]["fields"].GetArray().size(), 11);
+            UNIT_ASSERT_VALUES_EQUAL(json["lines"].GetArray().empty(), pool == "default");
+        }
+    }
+
     Y_UNIT_TEST(ScalarTypesKeepValuesAndLabels) {
         TInMemoryMetricsBackend backend({.MemoryBytes = 64 * 1024, .MaxLines = 8});
         const std::array<TLabel, 1> labels = {{{"name", "<unsafe>"}}};

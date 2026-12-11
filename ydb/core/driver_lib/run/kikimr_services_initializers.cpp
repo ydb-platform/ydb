@@ -673,6 +673,7 @@ void TBasicServicesInitializer::InitializeServices(NActors::TActorSystemSetup* s
         .MaxLines = 4096,
         .AllowedMetricPrefixes = {"ddisk.", "actor_system.", "inmemory_metrics.", TString(NInMemoryMetricsMonitoring::DynamicCountersPrefix)},
     };
+    bool hasSystemStorageSetting = false;
     for (const auto& source : systemConfig.GetInMemoryMetricPool()) {
         auto& pool = metricConfig.Pools.emplace_back();
         pool.Name = source.GetName();
@@ -680,6 +681,7 @@ void TBasicServicesInitializer::InitializeServices(NActors::TActorSystemSetup* s
         pool.MemoryBytes = pool.Name == "system" && !source.HasMemoryBytes() ? 1ull << 20 : source.GetMemoryBytes();
         pool.ChunkSizeBytes = source.GetChunkSizeBytes();
         pool.MaxLines = source.GetMaxLines();
+        hasSystemStorageSetting |= pool.Name == "system" && source.HasSharedMemoryPath();
         if (!source.GetSharedMemoryPath().empty()) {
             pool.SharedMemoryPath = TStringBuilder() << source.GetSharedMemoryPath() << "." << NodeId;
         }
@@ -703,7 +705,7 @@ void TBasicServicesInitializer::InitializeServices(NActors::TActorSystemSetup* s
     // A node-local path also works for dynamic nodes receiving centralized actor settings.
     const auto systemPath = GetEnv("YDB_SYSTEM_METRICS_SHMEM_PATH");
     for (auto& pool : metricConfig.Pools) {
-        if (pool.Name == "system" && pool.SharedMemoryPath.empty() && systemPath) {
+        if (pool.Name == "system" && !hasSystemStorageSetting && systemPath) {
             pool.SharedMemoryPath = TStringBuilder() << systemPath << "." << NodeId;
         }
     }

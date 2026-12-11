@@ -157,8 +157,7 @@ message TActorSystemConfig {
         optional uint32 ChunkSizeBytes = 4 [default = 4096];
         optional uint32 MaxLines = 5;
         // A private tmpfs file prefix. The node appends its ID to the path.
-        // The built-in system pool also accepts YDB_SYSTEM_METRICS_SHMEM_PATH
-        // as a node-local default. Without a path, storage uses the heap.
+        // Leave empty for a volatile heap-backed pool.
         optional string SharedMemoryPath = 6;
     }
     repeated TInMemoryMetricPool InMemoryMetricPool = 27;

@@ -20,7 +20,6 @@ PEERDIR(
     ydb/core/testlib/default
     ydb/core/tx/datashard/ut_common
     ydb/public/api/grpc
-    ydb/public/sdk/cpp/src/client/cms
     ydb/public/sdk/cpp/src/client/topic
     yql/essentials/public/udf/service/exception_policy
 )

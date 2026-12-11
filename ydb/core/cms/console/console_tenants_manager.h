@@ -3,6 +3,7 @@
 #include "defs.h"
 
 #include "console.h"
+#include "console_database_read_only.h"
 #include "console__scheme.h"
 #include "tx_processor.h"
 
@@ -30,8 +31,6 @@
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/actors/protos/interconnect.pb.h>
 
-#include <util/generic/set.h>
-
 namespace NKikimr::NConsole {
 
 using NTabletFlatExecutor::TTabletExecutedFlat;
@@ -47,6 +46,8 @@ class TConsole;
 
 class TTenantsManager : public TActorBootstrapped<TTenantsManager> {
 private:
+    friend class TDatabaseReadOnlyOperations;
+
     using TBase = TActorBootstrapped<TTenantsManager>;
 
 public:
@@ -752,18 +753,7 @@ public:
 public:
     class TTxAlterTenant;
     class TTxSetTenantDataReadOnly;
-    class TTxSetTenantDataReadOnlyDone;
     ITransaction* CreateTxSetTenantDataReadOnly(TEvConsole::TEvAlterTenantRequest::TPtr& ev);
-    ITransaction* CreateTxSetTenantDataReadOnlyDone(ui64 epoch, ui32 status, const TString& issue);
-    void StartDatabaseReadOnly(ui64 epoch, const TActorContext& ctx);
-    static constexpr size_t DatabaseReadOnlyHistoryLimit = 20;
-    void IndexDatabaseReadOnlyOperation(const NKikimrConsole::TDatabaseReadOnlyOperation& operation);
-    TVector<ui64> DbPruneDatabaseReadOnlyOperations(const TDomainId& domainId, size_t keepCount,
-                                                   TTransactionContext& txc) const;
-    void RemoveDatabaseReadOnlyOperations(const TVector<ui64>& epochs);
-    void FillDatabaseReadOnlyOperation(ui64 epoch, Ydb::Operations::Operation& result);
-    void NotifyDatabaseReadOnly(ui64 epoch, const TActorContext& ctx);
-    bool IsDatabaseReadOnlyPending(TTenant::TPtr tenant) const;
     void Handle(NSchemeShard::TEvSchemeShard::TEvDatabaseFreezeResult::TPtr& ev, const TActorContext& ctx);
     class TTxCreateTenant;
     class TTxRemoveComputationalUnits;
@@ -1057,6 +1047,7 @@ public:
                     NKikimrConfig::TFeatureFlags featureFlags)
         : Self(self)
         , Domain(domain)
+        , ReadOnlyOperations(*this)
         , Counters(counters)
         , FeatureFlags(std::move(featureFlags))
     {
@@ -1089,13 +1080,7 @@ private:
     THashMap<TString, TTenant::TPtr> Tenants;
     THashMap<TDomainId, TString> TenantIdToName;
     THashMap<TString, TRemovedTenant> RemovedTenants;
-    ui64 NextDatabaseReadOnlyEpoch = 1;
-    THashMap<ui64, NKikimrConsole::TDatabaseReadOnlyOperation> DatabaseReadOnlyOperations;
-    THashMap<TDomainId, TSet<ui64>> DatabaseReadOnlyHistory;
-    THashMap<std::pair<TDomainId, TString>, ui64> DatabaseReadOnlyIdempotencyKeys;
-    THashMap<ui64, Ydb::Cms::DatabaseReadOnlyMetadata> DatabaseReadOnlyProgress;
-    THashMap<ui64, TActorId> DatabaseReadOnlyWorkers;
-    THashMap<ui64, TVector<TActorId>> DatabaseReadOnlySubscribers;
+    TDatabaseReadOnlyOperations ReadOnlyOperations;
     TTenantsConfig Config;
     TTxProcessor::TPtr TxProcessor;
     TQueue<THolder<ITransaction>> DelayedTxs;

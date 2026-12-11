@@ -9,7 +9,6 @@ PEERDIR(
     ydb/public/api/protos
     ydb/public/sdk/cpp/src/client/common_client/impl
     ydb/public/sdk/cpp/src/client/driver
-    ydb/public/sdk/cpp/src/client/impl/internal/make_request
 )
 
 END()

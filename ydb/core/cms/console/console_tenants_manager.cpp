@@ -1897,12 +1897,7 @@ void TTenantsManager::ClearState()
     Tenants.clear();
     TenantIdToName.clear();
     RemovedTenants.clear();
-    DatabaseReadOnlyOperations.clear();
-    DatabaseReadOnlyHistory.clear();
-    DatabaseReadOnlyIdempotencyKeys.clear();
-    DatabaseReadOnlyProgress.clear();
-    DatabaseReadOnlySubscribers.clear();
-    NextDatabaseReadOnlyEpoch = 1;
+    ReadOnlyOperations.ClearState();
     SlotStats.Clear();
     DecommittedGroups.clear();
 }
@@ -1919,10 +1914,7 @@ void TTenantsManager::Bootstrap(const TActorContext &ctx)
 
 void TTenantsManager::Detach()
 {
-    for (const auto& [_, worker] : DatabaseReadOnlyWorkers) {
-        Send(worker, new TEvents::TEvPoisonPill);
-    }
-    DatabaseReadOnlyWorkers.clear();
+    ReadOnlyOperations.Detach();
     PassAway();
 }
 
@@ -2725,12 +2717,12 @@ TTenantsManager::TTenant::TPtr TTenantsManager::FillOperationStatus(const TStrin
             return nullptr;
         }
 
-        auto it = DatabaseReadOnlyOperations.find(txId);
-        if (it == DatabaseReadOnlyOperations.end() || it->second.GetPath() != path) {
+        const auto* saved = ReadOnlyOperations.Find(txId);
+        if (!saved || saved->GetPath() != path) {
             operation.set_ready(true);
             operation.set_status(Ydb::StatusIds::NOT_FOUND);
         } else {
-            FillDatabaseReadOnlyOperation(txId, operation);
+            ReadOnlyOperations.FillOperation(txId, operation);
             tenant = GetTenant(path);
         }
     } else if (action == TTenant::REMOVE) {
@@ -3020,8 +3012,6 @@ bool TTenantsManager::DbLoadState(TTransactionContext &txc, const TActorContext 
     auto slotRowset = db.Table<Schema::TenantUnits>().Range().Select<Schema::TenantUnits::TColumns>();
     auto registeredRowset = db.Table<Schema::RegisteredUnits>().Range().Select<Schema::RegisteredUnits::TColumns>();
     auto decommitRowset = db.Table<Schema::DecommittedGroups>().Range().Select<Schema::DecommittedGroups::TColumns>();
-    auto readOnlyRowset = db.Table<Schema::DatabaseReadOnlyOperations>().Range().Select();
-    auto nextReadOnlyEpochRow = db.Table<Schema::Config>().Key(TConsole::ConfigKeyNextDatabaseReadOnlyEpoch).Select<Schema::Config::Value>();
 
     if (!tenantRowset.IsReady()
         || !removedRowset.IsReady()
@@ -3029,8 +3019,6 @@ bool TTenantsManager::DbLoadState(TTransactionContext &txc, const TActorContext 
         || !slotRowset.IsReady()
         || !registeredRowset.IsReady()
         || !decommitRowset.IsReady()
-        || !readOnlyRowset.IsReady()
-        || !nextReadOnlyEpochRow.IsReady()
         )
         return false;
 
@@ -3119,29 +3107,6 @@ bool TTenantsManager::DbLoadState(TTransactionContext &txc, const TActorContext 
         auto sharedTenant = GetTenant(tenant->SharedDomainId);
         Y_ABORT_UNLESS(sharedTenant);
         sharedTenant->HostedTenants.emplace(tenant);
-    }
-
-    if (nextReadOnlyEpochRow.IsValid()) {
-        NextDatabaseReadOnlyEpoch = FromString<ui64>(nextReadOnlyEpochRow.GetValue<Schema::Config::Value>());
-        Y_ENSURE(NextDatabaseReadOnlyEpoch);
-    }
-    while (!readOnlyRowset.EndOfSet()) {
-        NKikimrConsole::TDatabaseReadOnlyOperation operation;
-        Y_ENSURE(operation.ParseFromString(readOnlyRowset.GetValue<Schema::DatabaseReadOnlyOperations::State>()));
-        const auto epoch = readOnlyRowset.GetValue<Schema::DatabaseReadOnlyOperations::Epoch>();
-        Y_ENSURE(operation.GetEpoch() == epoch && epoch < Max<ui64>());
-        NextDatabaseReadOnlyEpoch = Max(NextDatabaseReadOnlyEpoch, epoch + 1);
-        if (auto tenant = GetTenant(operation.GetPath()); tenant
-            && tenant->DomainId.OwnerId == operation.GetDomainOwnerId()
-            && tenant->DomainId.LocalPathId == operation.GetDomainLocalPathId())
-        {
-            tenant->DataReadOnlyEpoch = Max(tenant->DataReadOnlyEpoch, epoch);
-        }
-        IndexDatabaseReadOnlyOperation(operation);
-        DatabaseReadOnlyOperations[epoch] = std::move(operation);
-        if (!readOnlyRowset.Next()) {
-            return false;
-        }
     }
 
     while (!removedRowset.EndOfSet()) {
@@ -3276,25 +3241,7 @@ bool TTenantsManager::DbLoadState(TTransactionContext &txc, const TActorContext 
         SlotStats.AllocateSlots(pr.second->Slots);
     }
 
-    // Apply retention to existing history on recovery as well. Loading is not
-    // externally visible until the enclosing transaction commits.
-    TVector<ui64> removedOperations;
-    for (const auto& [domainId, history] : DatabaseReadOnlyHistory) {
-        if (GetTenant(domainId)) {
-            const auto removed = DbPruneDatabaseReadOnlyOperations(domainId, DatabaseReadOnlyHistoryLimit, txc);
-            removedOperations.insert(removedOperations.end(), removed.begin(), removed.end());
-        } else {
-            for (const auto epoch : history) {
-                db.Table<Schema::DatabaseReadOnlyOperations>().Key(epoch).Delete();
-                removedOperations.push_back(epoch);
-            }
-        }
-    }
-    RemoveDatabaseReadOnlyOperations(removedOperations);
-    db.Table<Schema::Config>().Key(TConsole::ConfigKeyNextDatabaseReadOnlyEpoch)
-        .Update<Schema::Config::Value>(ToString(NextDatabaseReadOnlyEpoch));
-
-    return true;
+    return ReadOnlyOperations.DbLoadState(txc);
 }
 
 void TTenantsManager::DbRemoveComputationalUnit(TTenant::TPtr tenant,
@@ -3854,7 +3801,7 @@ void TTenantsManager::Handle(TEvConsole::TEvNotifyOperationCompletionRequest::TP
             const auto& actions = operationId.GetValue("action");
             if (actions.size() == 1 && *actions[0] == ToString(ui32(TTenant::SET_DATA_READ_ONLY))) {
                 const auto& ids = operationId.GetValue("txid");
-                DatabaseReadOnlySubscribers[FromString<ui64>(*ids[0])].push_back(ev->Sender);
+                ReadOnlyOperations.Subscribe(FromString<ui64>(*ids[0]), ev->Sender);
             } else {
                 tenant->Subscribers.push_back(ev->Sender);
             }
@@ -3997,11 +3944,7 @@ void TTenantsManager::Handle(TEvPrivate::TEvStateLoaded::TPtr &/*ev*/, const TAc
 {
     for (auto &pr : Tenants)
         ProcessTenantActions(pr.second, ctx);
-    for (const auto& [epoch, operation] : DatabaseReadOnlyOperations) {
-        if (!operation.GetReady()) {
-            StartDatabaseReadOnly(epoch, ctx);
-        }
-    }
+    ReadOnlyOperations.Resume(ctx);
 }
 
 void TTenantsManager::Handle(TEvPrivate::TEvSubdomainFailed::TPtr &ev, const TActorContext &ctx)

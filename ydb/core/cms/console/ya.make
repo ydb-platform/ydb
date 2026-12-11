@@ -26,6 +26,8 @@ SRCS(
     console_configuration_info_collector.cpp
     console_configuration_info_collector.h
     console_impl.h
+    console_database_read_only.cpp
+    console_database_read_only.h
     console_tenants_manager.cpp
     console_tenants_manager.h
     console__add_config_subscription.cpp

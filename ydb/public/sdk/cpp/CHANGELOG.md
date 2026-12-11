@@ -1,6 +1,3 @@
-
-* Added `TAlterDatabaseSettings::DataReadOnly(bool)` to enable data-read-only mode, wait for outstanding row-table updates and CDC delivery to topics, or resume writes. `OperationTimeout` limits the wait without cancelling the accepted operation. Operation history and idempotency keys are retained for the latest 20 mode transitions per database, or until database removal.
-
 * Added `TReadSessionEvent::TDataReceivedEvent::GetLogicalMessagesCount()`: the number of logical messages in a data event. It equals `GetMessagesCount()` for decompressed messages and is the sum of the batch sizes when reading with `Decompress(false)`.
 
 * Added Topic reader metrics `ydb.topic.reader.received.messages`, `ydb.topic.reader.delivered.messages`, `ydb.topic.reader.commit.queued` and `ydb.topic.reader.commit.acknowledged`, published when `TReadSessionSettings::ReaderName` is set and the driver has a metric registry. Non-empty reader names must be unique per metric registry until the owning read session is destroyed; a duplicate closes the new session with `BAD_REQUEST`.

@@ -26,7 +26,7 @@ public:
         Self->DbRemoveComputationalUnits(Tenant, txc, ctx);
         Self->DbRemoveTenantAndPools(Tenant, txc, ctx);
         Self->DbUpdateRemovedTenant(Tenant, Ydb::StatusIds::SUCCESS, txc, ctx);
-        RemovedOperations = Self->DbPruneDatabaseReadOnlyOperations(Tenant->DomainId, 0, txc);
+        RemovedOperations = Self->ReadOnlyOperations.DbPrune(Tenant->DomainId, 0, txc);
 
         return true;
     }
@@ -40,7 +40,7 @@ public:
         Self->Counters.Inc(Ydb::StatusIds::SUCCESS, COUNTER_REMOVE_RESPONSES);
 
         Self->RemoveTenant(Tenant);
-        Self->RemoveDatabaseReadOnlyOperations(RemovedOperations);
+        Self->ReadOnlyOperations.RemoveOperations(RemovedOperations);
 
         Self->TxProcessor->TxCompleted(this, ctx);
     }

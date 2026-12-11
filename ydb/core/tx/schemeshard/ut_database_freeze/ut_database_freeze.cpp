@@ -1241,22 +1241,41 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseFreeze) {
     Y_UNIT_TEST(PendingFreezeAndCompletedStateSurviveSchemeShardRestart) {
         TFreezeEnv env;
         env.CreateTable();
+        THashSet<TActorId> workers;
+        auto requests = env.Runtime.AddObserver<TEvDataShard::TEvDatabaseFreeze>([&](auto& ev) {
+            workers.insert(ev->Sender);
+        });
         TBlockEvents<TEvDataShard::TEvDatabaseFreezeResult> held(env.Runtime, [](const auto& ev) {
             return ev->Get()->Record.GetStage() == TStage::DRAIN_CDC;
         });
         env.CheckPending();
         env.Runtime.WaitFor("pending CDC stage", [&] { return !held.empty(); });
+        for (ui32 attempt = 0; attempt < 3; ++attempt) {
+            env.CheckPending();
+        }
+        UNIT_ASSERT_VALUES_EQUAL(workers.size(), 1);
+        const auto conflict = env.Request(1, false);
+        UNIT_ASSERT(conflict.GetReady());
+        UNIT_ASSERT_VALUES_EQUAL(conflict.GetStatus(), ui32(Ydb::StatusIds::BAD_REQUEST));
+        env.CheckPending();
         const auto oldReplies = held.size();
         RebootTablet(env.Runtime, env.Owner, env.Runtime.AllocateEdgeActor());
         env.CheckPending();
         env.Runtime.WaitFor("restarted coordinator CDC stage", [&] { return held.size() > oldReplies; });
+        for (ui32 attempt = 0; attempt < 3; ++attempt) {
+            env.CheckPending();
+        }
+        UNIT_ASSERT_VALUES_EQUAL(workers.size(), 2);
         env.CheckSchemaBlocked();
         held.Stop().Unblock();
         env.Wait(1, true);
         RebootTablet(env.Runtime, env.Owner, env.Runtime.AllocateEdgeActor());
-        const auto completed = env.Request(1, true);
-        UNIT_ASSERT(completed.GetReady());
-        UNIT_ASSERT_VALUES_EQUAL(completed.GetStatus(), ui32(Ydb::StatusIds::SUCCESS));
+        for (ui32 attempt = 0; attempt < 3; ++attempt) {
+            const auto completed = env.Request(1, true);
+            UNIT_ASSERT(completed.GetReady());
+            UNIT_ASSERT_VALUES_EQUAL(completed.GetStatus(), ui32(Ydb::StatusIds::SUCCESS));
+        }
+        UNIT_ASSERT_VALUES_EQUAL(workers.size(), 2);
         env.CheckSchemaBlocked();
         env.Write("Table", false);
         env.Wait(2, false);

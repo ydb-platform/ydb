@@ -17,7 +17,6 @@
 #include <ydb/public/api/grpc/ydb_cms_v1.grpc.pb.h>
 #include <ydb/public/api/grpc/ydb_operation_v1.grpc.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
-#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/cms/cms.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/library/operation_id/operation_id.h>
 #include <library/cpp/json/json_reader.h>
 #include <util/string/builder.h>
@@ -282,6 +281,14 @@ namespace NKikimr::NGRpcService {
                 });
             }
 
+            void WriteWithBlockedCdc(TBlockEvents<NPQ::TEvPartitionWriter::TEvWriteRequest>& delivery,
+                                     TDuration timeout = TDuration::Max())
+            {
+                const auto write = Write("UPSERT INTO `Table` (key, value) VALUES (1, 10);");
+                UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
+                Runtime.WaitFor("undelivered CDC write", [&] { return !delivery.empty(); }, timeout);
+            }
+
             NYdb::NQuery::TExecuteQueryResult Scheme(const TString& sql) {
                 auto client = Kikimr.GetQueryClient(NYdb::NQuery::TClientSettings().Database(Database).DiscoveryMode(NYdb::EDiscoveryMode::Off));
                 return Kikimr.RunCall([&] {
@@ -322,26 +329,58 @@ namespace NKikimr::NGRpcService {
             }
         };
 
+        ui64 CheckPendingTransitionIdempotency(TEnv& env, bool readOnly,
+                                               const Ydb::Operations::Operation& operation,
+                                               const TString& key, const TString& nextKey,
+                                               const TString& progress = {})
+        {
+            const auto generation = env.DatabaseStatus().generation();
+            for (const bool reboot : {false, true}) {
+                if (reboot) {
+                    RebootTablet(env.Runtime, MakeConsoleID(), env.Sender);
+                }
+                if (progress) {
+                    env.WaitProgress(operation.id(), progress);
+                }
+                const auto repeated = env.SetDataReadOnly(readOnly, Ydb::Operations::OperationParams::ASYNC, key);
+                UNIT_ASSERT_VALUES_EQUAL(repeated.id(), operation.id());
+                UNIT_ASSERT(!repeated.ready());
+                const auto unkeyed = env.SetDataReadOnly(readOnly);
+                UNIT_ASSERT_VALUES_EQUAL(unkeyed.id(), operation.id());
+                UNIT_ASSERT(!unkeyed.ready());
+
+                const auto rejected = env.SetDataReadOnly(readOnly, Ydb::Operations::OperationParams::ASYNC, nextKey);
+                UNIT_ASSERT_C(rejected.ready(), rejected.DebugString());
+                UNIT_ASSERT_VALUES_EQUAL_C(rejected.status(), Ydb::StatusIds::UNAVAILABLE, rejected.DebugString());
+                UNIT_ASSERT(rejected.id().empty());
+                UNIT_ASSERT_VALUES_EQUAL(rejected.issues_size(), 1);
+                UNIT_ASSERT_STRING_CONTAINS(rejected.issues(0).message(), "already in progress");
+                UNIT_ASSERT(!env.Get(operation.id()).ready());
+                UNIT_ASSERT_VALUES_EQUAL(env.DatabaseStatus().generation(), generation);
+            }
+
+            return generation;
+        }
+
+        void CheckCompletedTransitionIdempotency(TEnv& env, bool readOnly,
+                                                const Ydb::Operations::Operation& operation,
+                                                const TString& key, const TString& nextKey, ui64 generation)
+        {
+            // Reuse the rejected key after completion: a new epoch must be accepted.
+            const auto next = env.SetDataReadOnly(readOnly, Ydb::Operations::OperationParams::ASYNC, nextKey);
+            UNIT_ASSERT(!next.id().empty());
+            UNIT_ASSERT(next.id() != operation.id());
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(next.id()).status(), Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(env.DatabaseStatus().generation(), generation + 1);
+            UNIT_ASSERT_VALUES_EQUAL(env.SetDataReadOnly(readOnly, Ydb::Operations::OperationParams::ASYNC, nextKey).id(), next.id());
+            UNIT_ASSERT_VALUES_EQUAL(env.SetDataReadOnly(readOnly, Ydb::Operations::OperationParams::ASYNC, key).id(), operation.id());
+            UNIT_ASSERT_VALUES_EQUAL(env.Get(operation.id()).status(), Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(env.DatabaseStatus().generation(), generation + 1);
+        }
+
     } // anonymous namespace
 
     Y_UNIT_TEST_SUITE(CmsDatabaseReadOnly) {
-        Y_UNIT_TEST(SdkPreservesDataReadOnlyPresence) {
-            Ydb::Cms::AlterDatabaseRequest request;
-            NYdb::NCms::TAlterDatabaseSettings().SerializeTo(request);
-            UNIT_ASSERT(!request.has_data_read_only());
-            NYdb::NCms::TAlterDatabaseSettings().DataReadOnly(false).SerializeTo(request);
-            UNIT_ASSERT(request.has_data_read_only());
-            UNIT_ASSERT(!request.data_read_only());
-            NYdb::NCms::TAlterDatabaseSettings().DataReadOnly(true).SerializeTo(request);
-            UNIT_ASSERT(request.has_data_read_only() && request.data_read_only());
-            const auto settings = NYdb::NCms::TAlterDatabaseSettings().DataReadOnly(false);
-            const auto copy = settings;
-            request.Clear();
-            copy.SerializeTo(request);
-            UNIT_ASSERT(request.has_data_read_only());
-            UNIT_ASSERT(!request.data_read_only());
-        }
-
         Y_UNIT_TEST(OperationWaitsForTopicAckAndDisablingReadOnlyRestoresWrites) {
             TEnv env;
             const auto [shards, tableId] = env.CreateTable(true);
@@ -453,8 +492,7 @@ namespace NKikimr::NGRpcService {
             TEnv env;
             env.CreateTable(true);
             TBlockEvents<NPQ::TEvPartitionWriter::TEvWriteRequest> delivery(env.Runtime);
-            UNIT_ASSERT(env.Write("UPSERT INTO `Table` (key, value) VALUES (1, 10);").IsSuccess());
-            env.Runtime.WaitFor("undelivered CDC write", [&] { return !delivery.empty(); });
+            env.WriteWithBlockedCdc(delivery);
             const auto readOnly = env.SetDataReadOnly(true);
             UNIT_ASSERT(!readOnly.ready());
             UNIT_ASSERT_VALUES_EQUAL(env.SetDataReadOnly(true).id(), readOnly.id());
@@ -505,8 +543,7 @@ namespace NKikimr::NGRpcService {
             TEnv env;
             env.CreateTable(true);
             TBlockEvents<NPQ::TEvPartitionWriter::TEvWriteRequest> delivery(env.Runtime);
-            UNIT_ASSERT(env.Write("UPSERT INTO `Table` (key, value) VALUES (1, 10);").IsSuccess());
-            env.Runtime.WaitFor("undelivered CDC write", [&] { return !delivery.empty(); });
+            env.WriteWithBlockedCdc(delivery);
             Ydb::Cms::AlterDatabaseRequest request;
             request.set_data_read_only(true);
             request.set_idempotency_key("timeout");
@@ -520,72 +557,6 @@ namespace NKikimr::NGRpcService {
             UNIT_ASSERT(!operation.ready());
             delivery.Stop().Unblock();
             UNIT_ASSERT_VALUES_EQUAL(env.Wait(operation.id()).status(), Ydb::StatusIds::SUCCESS);
-            const auto readWrite = env.SetDataReadOnly(false);
-            UNIT_ASSERT_VALUES_EQUAL(env.Wait(readWrite.id()).status(), Ydb::StatusIds::SUCCESS);
-        }
-
-        Y_UNIT_TEST(SdkOperationTimeoutDoesNotCancelDurableReadOnlyOperation) {
-            TEnv env;
-            env.CreateTable(true);
-            TBlockEvents<NPQ::TEvPartitionWriter::TEvWriteRequest> delivery(env.Runtime);
-            UNIT_ASSERT(env.Write("UPSERT INTO `Table` (key, value) VALUES (1, 10);").IsSuccess());
-            env.Runtime.WaitFor("undelivered CDC write", [&] { return !delivery.empty(); });
-
-            // Start an explicitly keyed operation through the public API;
-            // the unkeyed SDK request must join this same pending read-only.
-            const auto operation = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "sdk-timeout");
-            UNIT_ASSERT(!operation.id().empty());
-            UNIT_ASSERT(!env.Get(operation.id()).ready());
-            TString sdkOperationId;
-            auto observer = env.Runtime.AddObserver<NConsole::TEvConsole::TEvAlterTenantResponse>([&](auto& ev) {
-                const auto& response = ev->Get()->Record.GetResponse().operation();
-                if (!response.ready()) {
-                    sdkOperationId = response.id();
-                }
-            });
-
-            NYdb::TDriver driver(NYdb::TDriverConfig().SetEndpoint(env.Kikimr.GetEndpoint()).SetDatabase("/Root"));
-            NYdb::NCms::TCmsClient client(driver, NYdb::TCommonClientSettings().DiscoveryMode(NYdb::EDiscoveryMode::Off));
-            const auto result = client.AlterDatabase(Database,
-                NYdb::NCms::TAlterDatabaseSettings().DataReadOnly(true).OperationTimeout(TDuration::Seconds(1)));
-            // Do not set ClientTimeout or Deadline: neither may mask a missing
-            // OperationTimeout. This wait only bounds the test itself.
-            const auto deadline = TInstant::Now() + TDuration::Seconds(10);
-            // Let gRPC threads run between bounded simulation steps. An
-            // unpaced simulation can hit the runtime's scheduled-event limit
-            // before the wall-clock guard expires.
-            while (!result.Wait(TDuration::MilliSeconds(1)) && TInstant::Now() < deadline) {
-                env.Runtime.SimulateSleep(TDuration::MilliSeconds(10));
-            }
-            const bool completed = result.HasValue() || result.HasException();
-            if (!completed) {
-                delivery.Stop().Unblock();
-            }
-            // Cancel any pending SDK poll before asserting, so a regression
-            // cannot leave an unbounded request running during test teardown.
-            env.Kikimr.RunCall([&] {
-                driver.Stop(true);
-                return true;
-            });
-            observer.Remove();
-            UNIT_ASSERT_VALUES_EQUAL(sdkOperationId, operation.id());
-            UNIT_ASSERT_C(completed, "SDK read-only ignored OperationTimeout(1s): future is still pending after 10s without ClientTimeout");
-            const auto timedOut = result.GetValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(timedOut.GetStatus(), NYdb::EStatus::TIMEOUT, timedOut.GetIssues().ToString());
-
-            // Timeout finishes only the SDK wait. The original operation and
-            // its idempotency key must survive while CDC delivery is blocked.
-            UNIT_ASSERT(!env.Get(operation.id()).ready());
-            const auto pending = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "sdk-timeout");
-            UNIT_ASSERT_VALUES_EQUAL(pending.id(), operation.id());
-            UNIT_ASSERT(!pending.ready());
-            delivery.Stop().Unblock();
-            UNIT_ASSERT_VALUES_EQUAL(env.Wait(operation.id()).status(), Ydb::StatusIds::SUCCESS);
-            const auto repeated = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "sdk-timeout");
-            UNIT_ASSERT_VALUES_EQUAL(repeated.id(), operation.id());
-            UNIT_ASSERT(repeated.ready());
-            UNIT_ASSERT_VALUES_EQUAL(repeated.status(), Ydb::StatusIds::SUCCESS);
-
             const auto readWrite = env.SetDataReadOnly(false);
             UNIT_ASSERT_VALUES_EQUAL(env.Wait(readWrite.id()).status(), Ydb::StatusIds::SUCCESS);
         }
@@ -618,8 +589,7 @@ namespace NKikimr::NGRpcService {
             const auto [shards, tableId] = env.CreateTable(true);
             Y_UNUSED(tableId);
             TBlockEvents<NPQ::TEvPartitionWriter::TEvWriteRequest> delivery(env.Runtime);
-            UNIT_ASSERT(env.Write("UPSERT INTO `Table` (key, value) VALUES (1, 10);").IsSuccess());
-            env.Runtime.WaitFor("undelivered CDC write", [&] { return !delivery.empty(); });
+            env.WriteWithBlockedCdc(delivery);
             ui64 pendingShard = 0;
             THashSet<ui64> participants;
             auto issues = env.Runtime.AddObserver<TEvDataShard::TEvDatabaseFreezeResult>([&](auto& ev) {
@@ -892,8 +862,7 @@ namespace NKikimr::NGRpcService {
             // Keep read-only pending across the reboot. Blocking the write itself
             // ensures that a topic cannot acknowledge it during recovery.
             TBlockEvents<NPQ::TEvPartitionWriter::TEvWriteRequest> delivery(env.Runtime);
-            UNIT_ASSERT(env.Write("UPSERT INTO `Table` (key, value) VALUES (1, 10);").IsSuccess());
-            env.Runtime.WaitFor("undelivered CDC write", [&] { return !delivery.empty(); });
+            env.WriteWithBlockedCdc(delivery);
             const auto readOnly = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "after-failed-removal");
             UNIT_ASSERT(!readOnly.id().empty());
             UNIT_ASSERT(!env.Get(readOnly.id()).ready());
@@ -969,8 +938,7 @@ namespace NKikimr::NGRpcService {
             TEnv env;
             env.CreateTable(true);
             TBlockEvents<NPQ::TEvPartitionWriter::TEvWriteRequest> delivery(env.Runtime);
-            UNIT_ASSERT(env.Write("UPSERT INTO `Table` (key, value) VALUES (1, 10);").IsSuccess());
-            env.Runtime.WaitFor("undelivered CDC write", [&] { return !delivery.empty(); });
+            env.WriteWithBlockedCdc(delivery);
             const auto readOnly = env.SetDataReadOnly(true);
             UNIT_ASSERT(!env.Get(readOnly.id()).ready());
 
@@ -1020,8 +988,7 @@ namespace NKikimr::NGRpcService {
             // persisted record through MaxSeqNo without replaying its old ACK.
             TBlockEvents<NPQ::TEvPartitionWriter::TEvWriteRequest> delivery(env.Runtime);
             TBlockEvents<NPQ::TEvPartitionWriter::TEvWriteResponse> ack(env.Runtime);
-            UNIT_ASSERT(env.Write("UPSERT INTO `Table` (key, value) VALUES (1, 10);").IsSuccess());
-            env.Runtime.WaitFor("undelivered CDC write", [&] { return !delivery.empty(); });
+            env.WriteWithBlockedCdc(delivery);
             const auto readOnly = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "restart");
             UNIT_ASSERT(!env.Get(readOnly.id()).ready());
             RebootTablet(env.Runtime, MakeConsoleID(), env.Sender);
@@ -1225,48 +1192,16 @@ namespace NKikimr::NGRpcService {
             TEnv env;
             env.CreateTable(true);
             TBlockEvents<NPQ::TEvPartitionWriter::TEvWriteRequest> delivery(env.Runtime);
-            UNIT_ASSERT(env.Write("UPSERT INTO `Table` (key, value) VALUES (1, 10);").IsSuccess());
-            env.Runtime.WaitFor("undelivered CDC write", [&] { return !delivery.empty(); });
+            env.WriteWithBlockedCdc(delivery);
             const auto readOnly = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "pending-read-only");
             UNIT_ASSERT(!readOnly.id().empty());
             UNIT_ASSERT(!readOnly.ready());
-            env.WaitProgress(readOnly.id(), "DRAIN_CDC");
-            const auto generation = env.DatabaseStatus().generation();
-
-            for (const bool reboot : {false, true}) {
-                if (reboot) {
-                    RebootTablet(env.Runtime, MakeConsoleID(), env.Sender);
-                    env.WaitProgress(readOnly.id(), "DRAIN_CDC");
-                }
-                const auto repeated = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "pending-read-only");
-                UNIT_ASSERT_VALUES_EQUAL(repeated.id(), readOnly.id());
-                UNIT_ASSERT(!repeated.ready());
-                const auto unkeyed = env.SetDataReadOnly(true);
-                UNIT_ASSERT_VALUES_EQUAL(unkeyed.id(), readOnly.id());
-                UNIT_ASSERT(!unkeyed.ready());
-
-                const auto rejected = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "next-read-only");
-                UNIT_ASSERT_C(rejected.ready(), rejected.DebugString());
-                UNIT_ASSERT_VALUES_EQUAL_C(rejected.status(), Ydb::StatusIds::UNAVAILABLE, rejected.DebugString());
-                UNIT_ASSERT(rejected.id().empty());
-                UNIT_ASSERT_VALUES_EQUAL(rejected.issues_size(), 1);
-                UNIT_ASSERT_STRING_CONTAINS(rejected.issues(0).message(), "already in progress");
-                UNIT_ASSERT(!env.Get(readOnly.id()).ready());
-                UNIT_ASSERT_VALUES_EQUAL(env.DatabaseStatus().generation(), generation);
-            }
-
+            const auto generation = CheckPendingTransitionIdempotency(env, true, readOnly,
+                "pending-read-only", "next-read-only", "DRAIN_CDC");
             delivery.Stop().Unblock();
             UNIT_ASSERT_VALUES_EQUAL(env.Wait(readOnly.id()).status(), Ydb::StatusIds::SUCCESS);
-            // Reuse the rejected key after completion: a new epoch must be accepted.
-            const auto next = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "next-read-only");
-            UNIT_ASSERT(!next.id().empty());
-            UNIT_ASSERT(next.id() != readOnly.id());
-            UNIT_ASSERT_VALUES_EQUAL(env.Wait(next.id()).status(), Ydb::StatusIds::SUCCESS);
-            UNIT_ASSERT_VALUES_EQUAL(env.DatabaseStatus().generation(), generation + 1);
-            UNIT_ASSERT_VALUES_EQUAL(env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "next-read-only").id(), next.id());
-            UNIT_ASSERT_VALUES_EQUAL(env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "pending-read-only").id(), readOnly.id());
-            UNIT_ASSERT_VALUES_EQUAL(env.Get(readOnly.id()).status(), Ydb::StatusIds::SUCCESS);
-            UNIT_ASSERT_VALUES_EQUAL(env.DatabaseStatus().generation(), generation + 1);
+            CheckCompletedTransitionIdempotency(env, true, readOnly,
+                "pending-read-only", "next-read-only", generation);
             const auto readWrite = env.SetDataReadOnly(false);
             UNIT_ASSERT_VALUES_EQUAL(env.Wait(readWrite.id()).status(), Ydb::StatusIds::SUCCESS);
         }
@@ -1283,90 +1218,13 @@ namespace NKikimr::NGRpcService {
             UNIT_ASSERT(!readWrite.id().empty());
             UNIT_ASSERT(!readWrite.ready());
             env.Runtime.WaitFor("pending DataShard read-write", [&] { return !open.empty(); });
-            const auto generation = env.DatabaseStatus().generation();
-
-            for (const bool reboot : {false, true}) {
-                if (reboot) {
-                    RebootTablet(env.Runtime, MakeConsoleID(), env.Sender);
-                }
-                const auto repeated = env.SetDataReadOnly(false, Ydb::Operations::OperationParams::ASYNC, "pending-read-write");
-                UNIT_ASSERT_VALUES_EQUAL(repeated.id(), readWrite.id());
-                UNIT_ASSERT(!repeated.ready());
-                const auto unkeyed = env.SetDataReadOnly(false);
-                UNIT_ASSERT_VALUES_EQUAL(unkeyed.id(), readWrite.id());
-                UNIT_ASSERT(!unkeyed.ready());
-
-                const auto rejected = env.SetDataReadOnly(false, Ydb::Operations::OperationParams::ASYNC, "next-read-write");
-                UNIT_ASSERT_C(rejected.ready(), rejected.DebugString());
-                UNIT_ASSERT_VALUES_EQUAL_C(rejected.status(), Ydb::StatusIds::UNAVAILABLE, rejected.DebugString());
-                UNIT_ASSERT(rejected.id().empty());
-                UNIT_ASSERT(!env.Get(readWrite.id()).ready());
-                UNIT_ASSERT_VALUES_EQUAL(env.DatabaseStatus().generation(), generation);
-            }
-
+            const auto generation = CheckPendingTransitionIdempotency(env, false, readWrite,
+                "pending-read-write", "next-read-write");
             open.Stop().Unblock();
             UNIT_ASSERT_VALUES_EQUAL(env.Wait(readWrite.id()).status(), Ydb::StatusIds::SUCCESS);
             UNIT_ASSERT(env.Write("UPSERT INTO `Table` (key, value) VALUES (1, 10);").IsSuccess());
-            const auto next = env.SetDataReadOnly(false, Ydb::Operations::OperationParams::ASYNC, "next-read-write");
-            UNIT_ASSERT(!next.id().empty());
-            UNIT_ASSERT(next.id() != readWrite.id());
-            UNIT_ASSERT_VALUES_EQUAL(env.Wait(next.id()).status(), Ydb::StatusIds::SUCCESS);
-            UNIT_ASSERT_VALUES_EQUAL(env.DatabaseStatus().generation(), generation + 1);
-            UNIT_ASSERT_VALUES_EQUAL(env.SetDataReadOnly(false, Ydb::Operations::OperationParams::ASYNC, "next-read-write").id(), next.id());
-            UNIT_ASSERT_VALUES_EQUAL(env.SetDataReadOnly(false, Ydb::Operations::OperationParams::ASYNC, "pending-read-write").id(), readWrite.id());
-            UNIT_ASSERT_VALUES_EQUAL(env.Get(readWrite.id()).status(), Ydb::StatusIds::SUCCESS);
-            UNIT_ASSERT_VALUES_EQUAL(env.DatabaseStatus().generation(), generation + 1);
-        }
-
-        Y_UNIT_TEST(SdkUidRetryAfterWritesResumeDoesNotChangeMode) {
-            TEnv env;
-            env.CreateTable();
-            NYdb::TDriver driver(NYdb::TDriverConfig().SetEndpoint(env.Kikimr.GetEndpoint()).SetDatabase("/Root"));
-            NYdb::NCms::TCmsClient client(driver, NYdb::TCommonClientSettings().DiscoveryMode(NYdb::EDiscoveryMode::Off));
-            TString sdkOperationId;
-            auto observer = env.Runtime.AddObserver<NConsole::TEvConsole::TEvAlterTenantResponse>([&](auto& ev) {
-                sdkOperationId = ev->Get()->Record.GetResponse().operation().id();
-            });
-            auto alter = [&](bool readOnly, const char* uid) {
-                sdkOperationId.clear();
-                return env.Kikimr.RunCall([&] {
-                    return client.AlterDatabase(Database, NYdb::NCms::TAlterDatabaseSettings()
-                        .DataReadOnly(readOnly).AddLabel("uid", uid).ClientTimeout(TDuration::Seconds(10))).GetValueSync();
-                });
-            };
-
-            const auto readOnly = alter(true, "sdk-read-only");
-            UNIT_ASSERT_C(readOnly.IsSuccess(), readOnly.GetIssues().ToString());
-            const TString readOnlyId = sdkOperationId;
-            UNIT_ASSERT(!readOnlyId.empty());
-            UNIT_ASSERT(!env.Write("UPSERT INTO `Table` (key, value) VALUES (1, 10);").IsSuccess());
-            const auto readWrite = alter(false, "sdk-read-write");
-            UNIT_ASSERT_C(readWrite.IsSuccess(), readWrite.GetIssues().ToString());
-            const TString readWriteId = sdkOperationId;
-            UNIT_ASSERT(!readWriteId.empty());
-            UNIT_ASSERT(readWriteId != readOnlyId);
-            const auto generation = env.DatabaseStatus().generation();
-
-            for (const bool reboot : {false, true}) {
-                if (reboot) {
-                    RebootTablet(env.Runtime, MakeConsoleID(), env.Sender);
-                }
-                // A caller that lost the first response retries its original
-                // SDK request after another operation has already restored writes.
-                const auto repeated = alter(true, "sdk-read-only");
-                UNIT_ASSERT_C(repeated.IsSuccess(), repeated.GetIssues().ToString());
-                UNIT_ASSERT_VALUES_EQUAL(sdkOperationId, readOnlyId);
-                const auto conflict = alter(false, "sdk-read-only");
-                UNIT_ASSERT_VALUES_EQUAL_C(conflict.GetStatus(), NYdb::EStatus::BAD_REQUEST, conflict.GetIssues().ToString());
-                UNIT_ASSERT_VALUES_EQUAL(env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "sdk-read-only").id(), readOnlyId);
-                UNIT_ASSERT_VALUES_EQUAL(env.SetDataReadOnly(false, Ydb::Operations::OperationParams::ASYNC, "sdk-read-write").id(), readWriteId);
-                UNIT_ASSERT_VALUES_EQUAL(env.DatabaseStatus().generation(), generation);
-                UNIT_ASSERT(env.Write("UPSERT INTO `Table` (key, value) VALUES (1, 10);").IsSuccess());
-            }
-            env.Kikimr.RunCall([&] {
-                driver.Stop(true);
-                return true;
-            });
+            CheckCompletedTransitionIdempotency(env, false, readWrite,
+                "pending-read-write", "next-read-write", generation);
         }
 
         Y_UNIT_TEST(UidAndExplicitIdempotencyKeysMustAgree) {
@@ -1477,8 +1335,7 @@ namespace NKikimr::NGRpcService {
             TEnv env;
             env.CreateTable(true);
             TBlockEvents<NPQ::TEvPartitionWriter::TEvWriteRequest> delivery(env.Runtime);
-            UNIT_ASSERT(env.Write("UPSERT INTO `Table` (key, value) VALUES (1, 10);").IsSuccess());
-            env.Runtime.WaitFor("undelivered CDC write", [&] { return !delivery.empty(); }, TDuration::Seconds(30));
+            env.WriteWithBlockedCdc(delivery, TDuration::Seconds(30));
 
             TActorId worker;
             ui64 epoch = 0;
@@ -1762,8 +1619,7 @@ namespace NKikimr::NGRpcService {
                 history.push_back(operation);
             }
             TBlockEvents<NPQ::TEvPartitionWriter::TEvWriteRequest> delivery(env.Runtime);
-            UNIT_ASSERT(env.Write("UPSERT INTO `Table` (key, value) VALUES (1, 10);").IsSuccess());
-            env.Runtime.WaitFor("undelivered CDC write", [&] { return !delivery.empty(); }, TDuration::Seconds(30));
+            env.WriteWithBlockedCdc(delivery, TDuration::Seconds(30));
             const auto pending = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "retained-pending");
             env.WaitProgress(pending.id(), "DRAIN_CDC");
             UNIT_ASSERT_VALUES_EQUAL(env.Get(history[0].id()).status(), Ydb::StatusIds::NOT_FOUND);
@@ -1790,8 +1646,7 @@ namespace NKikimr::NGRpcService {
             TEnv env;
             env.CreateTable(true);
             TBlockEvents<NPQ::TEvPartitionWriter::TEvWriteRequest> delivery(env.Runtime);
-            UNIT_ASSERT(env.Write("UPSERT INTO `Table` (key, value) VALUES (1, 10);").IsSuccess());
-            env.Runtime.WaitFor("undelivered CDC write", [&] { return !delivery.empty(); }, TDuration::Seconds(30));
+            env.WriteWithBlockedCdc(delivery, TDuration::Seconds(30));
 
             const TString adminSid = "read-only-admin";
             const TString adminToken = NACLib::TUserToken(adminSid, {}).SerializeAsString();
@@ -1928,8 +1783,7 @@ namespace NKikimr::NGRpcService {
             checkCounters();
 
             TBlockEvents<NPQ::TEvPartitionWriter::TEvWriteRequest> delivery(env.Runtime);
-            UNIT_ASSERT(env.Write("UPSERT INTO `Table` (key, value) VALUES (1, 10);").IsSuccess());
-            env.Runtime.WaitFor("undelivered CDC write", [&] { return !delivery.empty(); }, TDuration::Seconds(30));
+            env.WriteWithBlockedCdc(delivery, TDuration::Seconds(30));
             const auto pending = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "counter-pending");
             ++expectedRequests;
             env.WaitProgress(pending.id(), "DRAIN_CDC");
@@ -2000,6 +1854,73 @@ namespace NKikimr::NGRpcService {
             UNIT_ASSERT_VALUES_EQUAL(env.Wait(resumed.id()).status(), Ydb::StatusIds::SUCCESS);
             ++expectedResponses["SUCCESS"];
             checkCounters();
+        }
+
+        Y_UNIT_TEST(CompletionAndCancellationNotifySyncWaiters) {
+            TEnv env;
+            env.CreateTable(true);
+            TBlockEvents<NPQ::TEvPartitionWriter::TEvWriteRequest> delivery(env.Runtime);
+            env.WriteWithBlockedCdc(delivery, TDuration::Seconds(30));
+            const auto readOnly = env.SetDataReadOnly(true, Ydb::Operations::OperationParams::ASYNC, "waiter-read-only");
+            UNIT_ASSERT(!readOnly.id().empty());
+            UNIT_ASSERT(!readOnly.ready());
+            env.WaitProgress(readOnly.id(), "DRAIN_CDC");
+
+            THashSet<TString> subscriptions;
+            auto subscribed = env.Runtime.AddObserver<NConsole::TEvConsole::TEvNotifyOperationCompletionRequest>([&](auto& ev) {
+                subscriptions.insert(ev->Get()->Record.GetRequest().id());
+            });
+            auto startSync = [&](bool value, const TString& key) {
+                Ydb::Cms::AlterDatabaseRequest request;
+                request.set_data_read_only(value);
+                request.set_idempotency_key(key);
+                request.mutable_operation_params()->set_operation_mode(Ydb::Operations::OperationParams::SYNC);
+                return env.StartAlter(std::move(request));
+            };
+            auto freezeWaiter = startSync(true, "waiter-read-only");
+            env.Runtime.WaitFor("read-only completion subscription", [&] {
+                return subscriptions.contains(readOnly.id());
+            }, TDuration::Seconds(30));
+            UNIT_ASSERT(!freezeWaiter.IsReady());
+
+            TBlockEvents<TEvDataShard::TEvDatabaseFreeze> open(env.Runtime, [](const auto& ev) {
+                return ev->Get()->Record.GetStage() == NKikimrTxDataShard::TDatabaseFreezeState::OPEN;
+            });
+            TString readWriteId;
+            auto responses = env.Runtime.AddObserver<NConsole::TEvConsole::TEvAlterTenantResponse>([&](auto& ev) {
+                const auto& operation = ev->Get()->Record.GetResponse().operation();
+                if (!operation.id().empty() && operation.id() != readOnly.id()) {
+                    readWriteId = operation.id();
+                }
+            });
+            auto thawWaiter = startSync(false, "waiter-read-write");
+            env.Runtime.WaitFor("read-write completion subscription", [&] {
+                return readWriteId && subscriptions.contains(readWriteId) && !open.empty();
+            }, TDuration::Seconds(30));
+            env.Runtime.WaitFor("superseded read-only waiter notified", [&] {
+                return freezeWaiter.IsReady();
+            }, TDuration::Seconds(30));
+            const auto cancelled = env.Runtime.WaitFuture(freezeWaiter).operation();
+            UNIT_ASSERT_VALUES_EQUAL(cancelled.id(), readOnly.id());
+            UNIT_ASSERT(cancelled.ready());
+            UNIT_ASSERT_VALUES_EQUAL_C(cancelled.status(), Ydb::StatusIds::CANCELLED, cancelled.DebugString());
+            UNIT_ASSERT_VALUES_EQUAL(env.Get(readOnly.id()).status(), Ydb::StatusIds::CANCELLED);
+            UNIT_ASSERT(!thawWaiter.IsReady());
+            UNIT_ASSERT(!env.Get(readWriteId).ready());
+
+            open.Stop().Unblock();
+            env.Runtime.WaitFor("read-write waiter notified after completion", [&] {
+                return thawWaiter.IsReady();
+            }, TDuration::Seconds(30));
+            const auto completed = env.Runtime.WaitFuture(thawWaiter).operation();
+            UNIT_ASSERT_VALUES_EQUAL(completed.id(), readWriteId);
+            UNIT_ASSERT(completed.ready());
+            UNIT_ASSERT_VALUES_EQUAL_C(completed.status(), Ydb::StatusIds::SUCCESS, completed.DebugString());
+            delivery.Stop().Unblock();
+            UNIT_ASSERT(env.Write("UPSERT INTO `Table` (key, value) VALUES (2, 20);").IsSuccess());
+            RebootTablet(env.Runtime, MakeConsoleID(), env.Sender);
+            UNIT_ASSERT_VALUES_EQUAL(env.Get(readOnly.id()).status(), Ydb::StatusIds::CANCELLED);
+            UNIT_ASSERT_VALUES_EQUAL(env.Get(readWriteId).status(), Ydb::StatusIds::SUCCESS);
         }
 
     } // Y_UNIT_TEST_SUITE(CmsDatabaseReadOnly)

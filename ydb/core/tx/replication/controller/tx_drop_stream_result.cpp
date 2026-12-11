@@ -1,4 +1,5 @@
 #include "controller_impl.h"
+#include "target_cdc.h"
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
@@ -95,7 +96,9 @@ public:
         // A failed drop of our destination keeps the target for a retry; only the stream is done.
         const bool keepForDstRetry = target->GetDstState() == TReplication::EDstState::Error && target->GetDstPathId()
             && Replication->GetState() != TReplication::EState::Removing && Self->FindSchemaObject(*Replication, *target);
-        if (target->GetDstState() == TReplication::EDstState::Removing || keepForDstRetry) {
+        const bool handoffPending = target->GetDstState() == TReplication::EDstState::Alter
+            && (TTargetCdcTopic::Cast(target) || !Replication->GetCdcChildren(tid).empty());
+        if (target->GetDstState() == TReplication::EDstState::Removing || keepForDstRetry || handoffPending) {
             Self->DeleteProcessedSourceOffsets(rid, tid, db);
             target->SetStreamState(TReplication::EStreamState::Removed);
             db.Table<Schema::SrcStreams>().Key(rid, tid).Update<Schema::SrcStreams::State>(target->GetStreamState());

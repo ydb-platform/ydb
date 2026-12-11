@@ -26,6 +26,8 @@ namespace Ydb::Table {
 
 namespace NKikimr::NReplication::NController {
 
+enum class EConsistencyLevel;
+
 struct TCdcCreation {
     TCdcCreation(NKikimrSchemeOp::TCreateCdcStream& definition, NKikimrPQ::TPQTabletConfig& topic)
         : Definition(definition)
@@ -52,7 +54,7 @@ struct TCdcCreation {
     bool Prepare(const NYdb::NTopic::TTopicDescription& topic, const Ydb::Table::ChangefeedDescription& source, TString& error);
     bool SetTopicSetup(const NKikimrPQ::TPQTabletConfig& config, TString& error);
     bool CheckTable(const NKikimrScheme::TEvDescribeSchemeResult& record,
-        const TPathId& replicationPathId, ui64 schemeShardId, TString& owner, TString& error);
+        const TPathId& replicationPathId, ui64 schemeShardId, EConsistencyLevel consistency, TString& owner, TString& error);
     bool CheckStream(const NKikimrScheme::TEvDescribeSchemeResult& record, ui64 schemeShardId,
         const TString& owner, TString& error);
     bool CheckTopic(const NKikimrScheme::TEvDescribeSchemeResult& record, ui64 schemeShardId,

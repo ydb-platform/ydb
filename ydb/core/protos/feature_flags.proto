@@ -550,4 +550,7 @@ message TFeatureFlags {
     optional bool DisableScriptExecutionApi = 426 [default = false];
     optional bool EnableRebuildGlobalSyncIndexes = 427 [default = false];
     optional bool EnableFulltextRegex = 428 [default = false];
+
+    // Enable only after the destination meets the EnableCdcHandoff rollout requirements.
+    optional bool EnableCdcReplication = 429 [default = false];
 }

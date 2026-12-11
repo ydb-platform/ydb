@@ -132,7 +132,7 @@ bool TCdcCreation::SetTopicSetup(const NKikimrPQ::TPQTabletConfig& config, TStri
 }
 
 bool TCdcCreation::CheckTable(const NKikimrScheme::TEvDescribeSchemeResult& record,
-        const TPathId& replicationPathId, ui64 schemeShardId, TString& owner, TString& error)
+        const TPathId& replicationPathId, ui64 schemeShardId, EConsistencyLevel consistency, TString& owner, TString& error)
 {
     const auto& desc = record.GetPathDescription();
     const auto& self = desc.GetSelf();
@@ -143,7 +143,7 @@ bool TCdcCreation::CheckTable(const NKikimrScheme::TEvDescribeSchemeResult& reco
     const bool ownedReplica = replicationPathId && config.HasOwnerPathId()
         && TPathId::FromProto(config.GetOwnerPathId()) == replicationPathId;
     if (!expectedTable || id.OwnerId != schemeShardId || !ownedReplica) {
-        error = "CDC destination must be the final owned ROW replica";
+        error = "CDC destination must be the owned replica table";
         return false;
     }
 
@@ -152,7 +152,7 @@ bool TCdcCreation::CheckTable(const NKikimrScheme::TEvDescribeSchemeResult& reco
         return false;
     }
 
-    if (!CheckReplicationConfig(config, EReplicationMode::ReadOnly, EConsistencyLevel::Row, error)) {
+    if (!CheckReplicationConfig(config, EReplicationMode::ReadOnly, consistency, error)) {
         return false;
     }
 

@@ -175,6 +175,8 @@ struct TEvPrivate {
         TVector<TString> NotReplicatedIndexes; // source indexes left out of the destination
 
         bool PreparingCdc = false;
+        // The reserved CREATE cannot own a stream, so DROP or FORCE DONE can finish this child.
+        bool ManagedStreamAbsent = false;
         const std::unique_ptr<NKikimrReplicationController::TCdcTarget> CdcPrepared;
         const TPathId CdcStreamPathId;
 

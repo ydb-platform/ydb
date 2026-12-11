@@ -4,6 +4,10 @@
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/status_codes.h>
 
+namespace NKikimrReplication {
+    class TConsistencySettings;
+}
+
 namespace NKikimrScheme {
     enum EStatus : int;
 }
@@ -26,6 +30,8 @@ enum class EConsistencyLevel {
 };
 
 NKikimrScheme::EStatus ConvertDstCreateStatus(NYdb::EStatus status);
+
+EConsistencyLevel ConvertConsistencyLevel(const NKikimrReplication::TConsistencySettings& settings);
 
 void FillReplicationConfig(
     NKikimrSchemeOp::TTableReplicationConfig& out,

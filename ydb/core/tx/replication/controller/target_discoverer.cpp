@@ -10,9 +10,13 @@
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/table_index.h>
+#include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/protos/metrics_config.pb.h>
 #include <ydb/core/protos/replication.pb.h>
+#include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
+#include <ydb/core/tx/schemeshard/schemeshard.h>
+#include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/core/util/backoff.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
@@ -22,9 +26,13 @@
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
 
+#include <utility>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
 namespace NKikimr::NReplication::NController {
+
+namespace TEvSchemeShard = NSchemeShard::TEvSchemeShard;
 
 TVector<TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry> ExpandTableTargets(const TString& srcPath,
     const TString& dstPath, const NYdb::NTable::TTableDescription& desc)
@@ -33,11 +41,6 @@ TVector<TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry> ExpandTableTargets(con
 
     auto& target = result.emplace_back(TReplication::ETargetKind::Table,
         std::make_shared<TTargetTable::TTableConfig>(srcPath, dstPath));
-    target.CdcStreams = desc.GetChangefeedDescriptions();
-    EraseIf(target.CdcStreams, [](const auto& stream) {
-        return !TTargetCdcTopic::IsUserStream(stream);
-    });
-
     YDB_LOG_INFO("Add target",
         {"srcPath", target.Config->GetSrcPath()},
         {"dstPath", target.Config->GetDstPath()},
@@ -226,6 +229,14 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
                 {"path", path.first});
 
             auto targets = ExpandTableTargets(path.first, path.second, result.GetTableDescription());
+            if (CdcOwner && AllowsTopicMirroring()) {
+                auto& streams = targets.front().CdcStreams;
+                streams = result.GetTableDescription().GetChangefeedDescriptions();
+                EraseIf(streams, [](const auto& stream) {
+                    return !TTargetCdcTopic::IsUserStream(stream);
+                });
+            }
+
             std::move(targets.begin(), targets.end(), std::back_inserter(ToAdd));
         } else {
             YDB_LOG_ERROR("Describe table failed",
@@ -297,9 +308,14 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
         MaybeReply();
     }
 
+    bool AllowsTopicMirroring() const {
+        const auto& consistency = Config.GetConsistencySettings();
+        return consistency.HasRow() || (consistency.HasGlobal() && Config.GetAllowRowForTopicsInGlobal());
+    }
+
     bool CheckTopic(const NYdb::NTopic::TTopicDescription& description, TString& error) const {
-        if (Config.GetConsistencySettings().GetLevelCase() != NKikimrReplication::TConsistencySettings::kRow) {
-            error = "Topic replication supports row consistency only";
+        if (!AllowsTopicMirroring()) {
+            error = "Mirroring topics in GLOBAL replication requires AllowRowForTopicsInGlobal";
             return false;
         }
 
@@ -336,6 +352,14 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
             return;
         }
 
+        if (Failed.empty() && !Paths.empty() && CdcOwner && AllowsTopicMirroring()) {
+            Become(&TThis::StateRegisterChangefeeds);
+            return AllocateRegistrationTx();
+        }
+        Reply();
+    }
+
+    void Reply() {
         if (Failed) {
             Send(Parent, new TEvPrivate::TEvDiscoveryTargetsResult(ReplicationId, std::move(Failed)));
         } else {
@@ -343,6 +367,79 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
         }
 
         PassAway();
+    }
+
+    void AllocateRegistrationTx() {
+        Send(MakeTxProxyID(), new TEvTxUserProxy::TEvAllocateTxId);
+    }
+
+    void RegisterChangefeeds(TEvTxUserProxy::TEvAllocateTxIdResult::TPtr& ev) {
+        RegistrationTxId = ev->Get()->TxId;
+        auto request = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(RegistrationTxId, CdcOwner.OwnerId);
+        auto& tx = *request->Record.AddTransaction();
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterReplication);
+        tx.SetInternal(true);
+        auto& alter = *tx.MutableAlterReplication();
+        CdcOwner.ToProto(alter.MutablePathId());
+        alter.SetManagesChangefeeds(AnyOf(ToAdd, [](const auto& target) { return !target.CdcStreams.empty(); }));
+        alter.SetChangefeedDiscoveryRevision(DiscoveryRevision);
+
+        PipeCache = ev->Get()->Services.LeaderPipeCache;
+        Send(PipeCache, new TEvPipeCache::TEvForward(request.Release(), CdcOwner.OwnerId));
+    }
+
+    void HandleRegistration(TEvSchemeShard::TEvModifySchemeTransactionResult::TPtr& ev) {
+        const auto& record = ev->Get()->Record;
+        if (record.GetTxId() != RegistrationTxId) {
+            return;
+        }
+        switch (record.GetStatus()) {
+        case NKikimrScheme::StatusSuccess:
+            return Reply();
+        case NKikimrScheme::StatusAccepted:
+            Send(PipeCache, new TEvPipeCache::TEvForward(
+                new TEvSchemeShard::TEvNotifyTxCompletion(RegistrationTxId), CdcOwner.OwnerId));
+            return;
+        case NKikimrScheme::StatusMultipleModifications:
+        case NKikimrScheme::StatusNotAvailable:
+        case NKikimrScheme::StatusResourceExhausted:
+            return RetryRegistration();
+        default:
+            NYdb::NIssue::TIssues issues;
+            issues.AddIssue(record.GetReason());
+            Failed.emplace_back(Paths.front().second, NYdb::TStatus(NYdb::EStatus::SCHEME_ERROR, std::move(issues)));
+            return Reply();
+        }
+    }
+
+    void RegistrationComplete(TEvSchemeShard::TEvNotifyTxCompletionResult::TPtr& ev) {
+        if (RegistrationTxId && ev->Get()->Record.GetTxId() == RegistrationTxId) {
+            Reply();
+        }
+    }
+
+    void RetryRegistration() {
+        if (std::exchange(RegistrationTxId, 0)) {
+            Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup());
+        }
+    }
+
+    STATEFN(StateRegisterChangefeeds) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvTxUserProxy::TEvAllocateTxIdResult, RegisterChangefeeds);
+            hFunc(TEvSchemeShard::TEvModifySchemeTransactionResult, HandleRegistration);
+            hFunc(TEvSchemeShard::TEvNotifyTxCompletionResult, RegistrationComplete);
+            sFunc(TEvPipeCache::TEvDeliveryProblem, RetryRegistration);
+            sFunc(TEvents::TEvWakeup, AllocateRegistrationTx);
+            sFunc(TEvents::TEvPoison, PassAway);
+        }
+    }
+
+    void PassAway() override {
+        if (PipeCache) {
+            Send(PipeCache, new TEvPipeCache::TEvUnlink(CdcOwner.OwnerId));
+        }
+        TActorBootstrapped<TTargetDiscoverer>::PassAway();
     }
 
     void ListDirectory(const std::pair<TString, TString>& path) {
@@ -456,11 +553,13 @@ public:
     }
 
     explicit TTargetDiscoverer(const TActorId& parent, ui64 rid, const TActorId& proxy,
-        const NKikimrReplication::TReplicationConfig& config)
+        const NKikimrReplication::TReplicationConfig& config, TPathId cdcOwner, ui64 discoveryRevision)
         : Parent(parent)
         , ReplicationId(rid)
         , YdbProxy(proxy)
         , Config(config)
+        , CdcOwner(cdcOwner)
+        , DiscoveryRevision(discoveryRevision)
         , LogPrefix(CreateActorLogPrefix("TargetDiscoverer", ReplicationId))
         , Backoff(5)
     {
@@ -503,6 +602,10 @@ private:
     const ui64 ReplicationId;
     const TActorId YdbProxy;
     const NKikimrReplication::TReplicationConfig Config;
+    const TPathId CdcOwner;
+    const ui64 DiscoveryRevision;
+    TActorId PipeCache;
+    ui64 RegistrationTxId = 0;
     TVector<std::pair<TString, TString>> Paths;
     const NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
@@ -521,9 +624,9 @@ private:
 }; // TTargetDiscoverer
 
 IActor* CreateTargetDiscoverer(const TActorId& parent, ui64 rid, const TActorId& proxy,
-    const NKikimrReplication::TReplicationConfig& config)
+    const NKikimrReplication::TReplicationConfig& config, TPathId cdcOwner, ui64 discoveryRevision)
 {
-    return new TTargetDiscoverer(parent, rid, proxy, config);
+    return new TTargetDiscoverer(parent, rid, proxy, config, cdcOwner, discoveryRevision);
 }
 
 }

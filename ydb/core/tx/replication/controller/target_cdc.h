@@ -37,6 +37,12 @@ public:
 
     NKikimrReplicationController::TCdcTarget& GetCdc();
     const NKikimrReplicationController::TCdcTarget& GetCdc() const;
+    bool FinishAfterDetach();
+    bool ActivateOnDetach() const;
+    bool PrepareForceDone(const TActorContext& ctx);
+    bool PrepareDirectDrop();
+    bool FinishAbsentStream(const TActorContext& ctx);
+    bool OnDstAltered(const TActorContext& ctx);
     bool IsExpectedDstCreator(const TActorId& actor) const override;
     void Progress(const TActorContext& ctx) override;
     void Shutdown(const TActorContext& ctx) override;

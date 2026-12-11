@@ -31,8 +31,11 @@ ydb/library/yql/providers/generic/connector/tests/datasource/mysql py3test.sole 
 ydb/library/yql/providers/generic/connector/tests/datasource/postgresql py3test.sole chunk
 ydb/library/yql/providers/generic/connector/tests/join py3test.sole chunk
 ydb/public/tools/local_ydb/ut test_local_ydb.py.test_actor_system_config_changes_after_restart
+ydb/services/persqueue_cluster_discovery/ut TPQCDTest.TestDroppedVersionsTableIsRecreated
+ydb/services/ydb/backup_ut EncryptedExportTest.EncryptedExportAndImportWithLargeDataBatch-WithCompression-DirectPartImport
 ydb/tests/fq/generic/analytics py3test.sole chunk
 ydb/tests/fq/restarts test_insert_restarts.py.TestS3.test_atomic_upload_commit[v1-client0]
+ydb/tests/fq/yds test_disposition.py.TestDisposition.test_disposition_time_ago[v1-mvp_external_ydb_endpoint0]
 ydb/tests/fq/yds test_watermarks.py.TestWatermarks.test_watermarks[no_shared]
 ydb/tests/fq/yt/yt_integration py3test.sole chunk
 ydb/tests/functional/bridge test_skipper.py.TestSkipperLiveStorageFailure.test_storage_error_candidate_is_not_promoted

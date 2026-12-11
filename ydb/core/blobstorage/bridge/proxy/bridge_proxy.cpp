@@ -653,7 +653,11 @@ namespace NKikimr {
                 if (MustRestoreFirst) {
                     // we are going to restore data, so we have to collect answers from all piles
                 } else if (!payload.IsGetFallback && completeTrustedResponse) {
-                    // this is response from synced pile having every blob asked for, we can fully trust it
+                    // Use the trusted pile's payload and retain the GC flags already observed.
+                    for (size_t i = 0; i < responses.size(); ++i) {
+                        responses[i].MergeKeepFlags(state.Responses && state.Responses[i].Keep,
+                            state.Responses && state.Responses[i].DoNotKeep);
+                    }
                     return ev;
                 } else {
                     // the blob missing in the synced pile may be in other ones: the node knowing newer cluster state,
@@ -664,10 +668,14 @@ namespace NKikimr {
                 }
 
                 if (!state.Responses) {
-                    // this is the first response, we just repeat what we got in response
+                    // Seed the batch with the first pile's responses and normalized GC flags.
                     Y_ABORT_UNLESS(!payload.IsGetFallback);
                     state.Responses.Reset(new TEvBlobStorage::TEvGetResult::TResponse[state.NumResponses]);
-                    std::move(&ev->Responses[0], &ev->Responses[state.NumResponses], &state.Responses[0]);
+                    for (size_t i = 0; i < state.NumResponses; ++i) {
+                        auto& existing = state.Responses[i];
+                        existing = std::move(ev->Responses[i]);
+                        existing.MergeKeepFlags(false, false);
+                    }
                 } else {
                     // this is additional response, merge data with already received responses
                     for (size_t i = 0; i < ev->ResponseSz; ++i) {
@@ -706,8 +714,7 @@ namespace NKikimr {
                             existing = current;
                         }
 
-                        existing.Keep = keep;
-                        existing.DoNotKeep = doNotKeep;
+                        existing.MergeKeepFlags(keep, doNotKeep);
                     }
                 }
 

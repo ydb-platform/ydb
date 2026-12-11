@@ -465,7 +465,7 @@ message TFeatureFlags {
     optional bool EnablePQWriteQuotaAccountingFix = 394 [default = false];
     optional bool EnableTopicReplication = 396 [default = false];
     optional bool ShareShardedMkqlProgram = 399 [default = false];
-    optional bool EnableBridgeProxyLocalPileFirstGet = 401 [default = false];
+    optional bool EnableBridgeProxyLocalPileFirstGet = 401 [default = true];
     optional bool EnableChecksumTable = 402 [default = false];
     optional bool EnableDiscoveryLongPolling = 408 [default = false];
     // Allow PQ tablets to forward mirrored topic configs to PQRB for schema replication.

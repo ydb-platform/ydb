@@ -616,7 +616,9 @@ SELECT FormatType(ListTypeHandle(
 )); -- List<Bool>
 ```
 
-### EmptyListTypeHandle и EmptyDictTypeHandle
+<a id="emptylisttypehandle-i-emptydicttypehandle"></a>
+
+### EmptyListTypeHandle и EmptyDictTypeHandle {#empty-list-dict-type-handle}
 
 #### Сигнатура
 
@@ -856,7 +858,9 @@ SELECT FormatType(VariantTypeHandle(
 )); -- Variant<Int32, String>
 ```
 
-### VoidTypeHandle и NullTypeHandle
+<a id="voidtypehandle-i-nulltypehandle"></a>
+
+### VoidTypeHandle и NullTypeHandle {#void-null-type-handle}
 
 #### Сигнатура
 

@@ -1,5 +1,17 @@
 # WITH
 
+{% if backend_name == "YDB" %}
+
+In {{ backend_name }}, the available `WITH` parameters depend on the data source type. Format and schema parameters apply when reading external data sources. They do not change the schema of a row-oriented or column-oriented table: use [ALTER TABLE](../alter_table/index.md) for that.
+
+{% if feature_federated_queries %}
+
+* `SCHEMA` type: the data schema when reading directly from an external data source. Reading an external table uses its schema stored in metadata.
+
+{% endif %}
+
+{% else %}
+
 It's set after the data source in `FROM` and is used for additional hints for tables. You can't use hints for subqueries and [named expressions](../expressions.md#named-nodes).
 
 The following values are supported:
@@ -60,3 +72,20 @@ SELECT key, value FROM my_table WITH COLUMNS Struct<value:Int32?>;
 ```yql
 SELECT key, value FROM EACH($my_tables) WITH SCHEMA Struct<key:String, value:List<Int32>>;
 ```
+
+{% endif %}
+
+{% if backend_name == "YDB" and feature_federated_queries %}
+
+## Examples
+
+```yql
+SELECT key, value
+FROM my_source.`path/to/data/`
+WITH (
+    FORMAT = json_each_row,
+    SCHEMA = (key String, value Int32)
+);
+```
+
+{% endif %}

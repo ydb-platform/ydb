@@ -70,19 +70,20 @@ export function createInMemoryMetricsClient({endpoint}){
    const selected=new Map(),limit=Math.min(16,64-result.length);
    for(const line of lines){
     const sampled=line.name.startsWith('monium.page.')&&line.frontend==='group';
+    const mergeHistory=sampled||line.name.startsWith('inmemory_metrics.');
     for(const [index,field] of line.fields.entries()){
      if(!matchesMetric(field))continue;
      const labels=[...common,...line.labels,...field.labels];
      if(!queryMatches(labels,query.filters))continue;
-     const id=sampled?JSON.stringify([field.name,labels.map(l=>[l.name,l.value]).sort(([a],[b])=>a.localeCompare(b))]):JSON.stringify([line.id,index]);
+     const id=mergeHistory?JSON.stringify([field.name,labels.map(l=>[l.name,l.value]).sort(([a],[b])=>a.localeCompare(b))]):JSON.stringify([line.id,index]);
      if(!selected.has(id)){
       if(selected.size>=limit){limited=true;continue;}
-      selected.set(id,{line,field,labels,sampled,parts:[]});
+      selected.set(id,{line,field,labels,sampled,mergeHistory,parts:[]});
      }
      selected.get(id).parts.push({lineId:line.id,index});
     }
    }
-   for(const [id,{line,field,labels:labelValues,sampled,parts}] of selected){
+   for(const [id,{line,field,labels:labelValues,sampled,mergeHistory,parts}] of selected){
     // Visit the preferred (live or most recently closed) page last so it
     // wins if multiple generations contain the same sampling timestamp.
     const samples=new Map(),points=[];let end=catalog.timestamp_ms??0,truncated=false;
@@ -94,19 +95,19 @@ export function createInMemoryMetricsClient({endpoint}){
      truncated||=!!row.truncated;
      for(const p of row.points){
       const point={time:p.timestamp_ms,raw:p.values[index],value:numeric(p.values[index])};
-      if(sampled)samples.set(point.time,point);
+      if(mergeHistory)samples.set(point.time,point);
       else points.push(point);
      }
     }
-    if(sampled){
+    if(mergeHistory){
      for(const point of [...samples.values()].sort((a,b)=>a.time-b.time)){
       // The sampler ticks every 15 seconds. Leave a gap for a missed tick.
       const last=points.at(-1);
-      if(last&&point.time-last.time>22500)points.push({time:last.time+15000,value:null,raw:null});
+      if(sampled&&last&&point.time-last.time>22500)points.push({time:last.time+15000,value:null,raw:null});
       points.push(point);
      }
     }
-    const k=sampled?JSON.stringify([query.id,id]):query.id+'|'+query.metric+'|'+line.name+'|'+JSON.stringify([...line.labels].sort((a,b)=>a.name.localeCompare(b.name)))+'|'+parts[0].index;
+    const k=mergeHistory?JSON.stringify([query.id,id]):query.id+'|'+query.metric+'|'+line.name+'|'+JSON.stringify([...line.labels].sort((a,b)=>a.name.localeCompare(b.name)))+'|'+parts[0].index;
     const labels=labelText(labelValues),queryLabel=String.fromCharCode(65+queryIndex);
     result.push({key:k,queryId:query.id,color:queries.length===1?color(k,{...line,labels:labelValues}):palette[result.length%palette.length],
      name:line.name,metric:field.name,queryLabel,labelValues,labels,display:queryLabel+' · '+field.name+(labels?' · '+labels:''),

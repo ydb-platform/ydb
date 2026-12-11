@@ -304,6 +304,7 @@
 #include <util/generic/algorithm.h>
 #include <util/generic/size_literals.h>
 
+#include <util/system/env.h>
 #include <util/system/hostname.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD
@@ -670,33 +671,41 @@ void TBasicServicesInitializer::InitializeServices(NActors::TActorSystemSetup* s
     NActors::TInMemoryMetricsConfig metricConfig{
         .MemoryBytes = systemConfig.GetDefaultMetricPoolBytes(),
         .MaxLines = 4096,
-        .AllowedMetricPrefixes = {"ddisk.", "harmonizer.", "actor_system.", "inmemory_metrics.", TString(NInMemoryMetricsMonitoring::DynamicCountersPrefix)},
+        .AllowedMetricPrefixes = {"ddisk.", "actor_system.", "inmemory_metrics.", TString(NInMemoryMetricsMonitoring::DynamicCountersPrefix)},
     };
     for (const auto& source : systemConfig.GetInMemoryMetricPool()) {
         auto& pool = metricConfig.Pools.emplace_back();
         pool.Name = source.GetName();
         pool.Prefixes.assign(source.GetPrefix().begin(), source.GetPrefix().end());
-        pool.MemoryBytes = source.GetMemoryBytes();
+        pool.MemoryBytes = pool.Name == "system" && !source.HasMemoryBytes() ? 1ull << 20 : source.GetMemoryBytes();
         pool.ChunkSizeBytes = source.GetChunkSizeBytes();
         pool.MaxLines = source.GetMaxLines();
         if (!source.GetSharedMemoryPath().empty()) {
             pool.SharedMemoryPath = TStringBuilder() << source.GetSharedMemoryPath() << "." << NodeId;
         }
     }
-    const auto counterPrefix = NInMemoryMetricsMonitoring::DynamicCountersPrefix;
-    bool counterPoolConfigured = false;
-    for (auto& pool : metricConfig.Pools) {
-        if (pool.Name == "dynamic_counters") {
-            if (!IsIn(pool.Prefixes, counterPrefix)) {
-                pool.Prefixes.emplace_back(counterPrefix);
+    auto ensurePool = [&](TStringBuf name, ui64 bytes, std::initializer_list<TStringBuf> prefixes) {
+        auto& pools = metricConfig.Pools;
+        for (const auto prefix : prefixes) {
+            if (AnyOf(pools, [&](const auto& pool) { return IsIn(pool.Prefixes, prefix); })) {
+                continue;
             }
+            auto it = FindIf(pools, [&](const auto& pool) { return pool.Name == name; });
+            if (it == pools.end()) {
+                pools.push_back({.Name = TString(name), .MemoryBytes = bytes});
+                it = std::prev(pools.end());
+            }
+            it->Prefixes.emplace_back(prefix);
         }
-        counterPoolConfigured |= IsIn(pool.Prefixes, counterPrefix);
-    }
-    if (!counterPoolConfigured) {
-        metricConfig.Pools.push_back({
-            .Name = "dynamic_counters", .Prefixes = {TString(counterPrefix)}, .MemoryBytes = 32ull << 20,
-        });
+    };
+    ensurePool("dynamic_counters", 32ull << 20, {NInMemoryMetricsMonitoring::DynamicCountersPrefix});
+    ensurePool("system", 1ull << 20, {"actor_system.", "inmemory_metrics."});
+    // A node-local path also works for dynamic nodes receiving centralized actor settings.
+    const auto systemPath = GetEnv("YDB_SYSTEM_METRICS_SHMEM_PATH");
+    for (auto& pool : metricConfig.Pools) {
+        if (pool.Name == "system" && pool.SharedMemoryPath.empty() && systemPath) {
+            pool.SharedMemoryPath = TStringBuilder() << systemPath << "." << NodeId;
+        }
     }
     setup->RegisterSubSystem(NActors::MakeInMemoryMetricsRegistry(std::move(metricConfig)));
 

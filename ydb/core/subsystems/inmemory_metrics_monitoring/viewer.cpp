@@ -107,6 +107,9 @@ TString SerializeSnapshot(const TInMemorySnapshot& snapshot, const TInMemoryMetr
     usage["append_failures_total"] = stats.AppendFailuresTotal;
     auto& lines = root["lines"];
     lines.SetType(NJson::JSON_ARRAY);
+    if (!selectedPool.empty()) {
+        root["history_lines"].SetType(NJson::JSON_ARRAY);
+    }
     struct TLineCounts {
         ui64 Open = 0;
         ui64 Closed = 0;
@@ -122,10 +125,14 @@ TString SerializeSnapshot(const TInMemorySnapshot& snapshot, const TInMemoryMetr
         });
         root["common_labels"] = std::move(common);
         view.ForEachLine([&](const TLineSnapshot& line) {
+            const bool poolHistory = !selectedPool.empty() && line.Name == "inmemory_metrics.pool.stats"
+                && std::any_of(line.Labels.begin(), line.Labels.end(), [&](const TLabel& label) {
+                    return label.Name == "pool" && label.Value == selectedPool;
+                });
             if (!poolUsage.empty()) {
                 auto& count = counts[line.PoolName];
                 ++(line.Closed ? count.Closed : count.Open);
-                if (selectedPool.empty() ? !line.Name.StartsWith("inmemory_metrics.") : line.PoolName != selectedPool) {
+                if (selectedPool.empty() ? !line.Name.StartsWith("inmemory_metrics.") : line.PoolName != selectedPool && !poolHistory) {
                     return;
                 }
             }
@@ -144,7 +151,7 @@ TString SerializeSnapshot(const TInMemorySnapshot& snapshot, const TInMemoryMetr
             item["readable"] = frontend && frontend->ReadNumericRange;
             auto& fields = item["fields"];
             fields.SetType(NJson::JSON_ARRAY);
-            if (!selectedPool.empty()) {
+            if (!selectedPool.empty() && !poolHistory) {
                 const auto fieldCount = frontend && !frontend->Fields.empty() ? frontend->Fields.size() : 1;
                 item["field_count"] = ui64(fieldCount);
                 THashSet<TStringBuf> seen;
@@ -183,7 +190,13 @@ TString SerializeSnapshot(const TInMemorySnapshot& snapshot, const TInMemoryMetr
                     points.AppendValue(std::move(point));
                 }
             }
-            lines.AppendValue(std::move(item));
+            if (poolHistory) {
+                item["field_count"] = ui64(fields.GetArray().size());
+                root["history_lines"].AppendValue(item);
+            }
+            if (!poolHistory || line.PoolName == selectedPool) {
+                lines.AppendValue(std::move(item));
+            }
         });
     });
     if (!poolUsage.empty()) {
@@ -282,7 +295,7 @@ import {createInMemoryMetricsClient,parseQuery,formatQuery,metricMatcher} from '
  const $=id=>document.getElementById('imm-'+id);
  $('root').closest('.container')?.classList.add('imm-page');
  const params=new URLSearchParams(location.search);
- let field=params.get('metric')||'harmonizer.budget', lines=[], metricNames=[], series=[], common=[], hidden=new Set(), fixed=null, begin=0,end=0,controller,timer,version=0,sort='name',direction=1,lastToggle=null,limited=false;
+ let field=params.get('metric')||'actor_system.harmonizer.budget', lines=[], metricNames=[], series=[], common=[], hidden=new Set(), fixed=null, begin=0,end=0,controller,timer,version=0,sort='name',direction=1,lastToggle=null,limited=false;
  const text=(tag,value,cls)=>{const n=document.createElement(tag);n.textContent=value;if(cls)n.className=cls;return n;};
  const numeric=v=>v===null||v===undefined?null:Number.isFinite(Number(v))?Number(v):null;
  const visible=()=>series.map(s=>({...s,...lineSettings.get(s.key)})).map(s=>({...s,display:formatSeriesName(s,s.format??settingsFor(s.queryId).format)})).filter(s=>(s.display+' '+s.metric+' '+s.name+' '+s.labels).toLowerCase().includes($('filter').value.toLowerCase()));
@@ -521,6 +534,7 @@ import {createInMemoryMetricsClient,parseQuery,formatQuery,metricMatcher} from '
   if(!Array.isArray(sources)||sources.length>8||sources.some(q=>typeof q!=='string'))throw Error('Expected at most 8 queries.');
   const initial=sources.map(source=>{
    const query=parseQuery(source);
+   if(query.metric.startsWith('harmonizer.'))query.metric='actor_system.'+query.metric;
    if(query.metric.startsWith('dynamic_counters.'))query.metric='monium.'+query.metric.slice('dynamic_counters.'.length);
    return query;
   });for(const query of initial)addEditor(query);if(!initial.length)addEditor({metric:field,filters:[]});
@@ -557,6 +571,7 @@ TString RenderOverviewPage() {
 </template>
 <template id='imo-pool-template'>
 <section><h3>Pool configuration</h3><dl id='imo-config'></dl></section>
+<h3>Pool history</h3><div class='imo-grid' id='imo-cards'></div>
 <section><h3>Chunk allocation by storage line</h3><div id='imo-allocation'></div></section>
 <h3>Metric lines</h3><input id='imo-filter' type='search' aria-label='Filter metric lines' placeholder='Filter by metric or labels'>
 <label><input id='imo-hide-closed' type='checkbox'> Hide closed lines</label>

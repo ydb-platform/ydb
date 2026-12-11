@@ -4,6 +4,7 @@
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/thread/lfqueue.h>
 #include <util/folder/tempdir.h>
+#include <util/generic/hash.h>
 
 #ifdef _unix_
 #include <csignal>
@@ -802,6 +803,46 @@ Y_UNIT_TEST_SUITE(InMemoryMetrics) {
         UNIT_ASSERT(!Values(backend.CaptureSnapshot(), "inmemory_metrics.memory_used_bytes").empty());
         UNIT_ASSERT_VALUES_EQUAL(backend.GetStats().Lines, 0); // Self metrics excluded.
     }
+    Y_UNIT_TEST(PoolSelfMetricsDescribeTheLabeledPool) {
+        TInMemoryMetricsBackend backend({.MemoryBytes = 4096, .FreeChunkReservePercent = 0, .Pools = {
+            {.Name = "system", .Prefixes = {"inmemory_metrics."}, .MemoryBytes = 1 << 20},
+            {.Name = "disk", .Prefixes = {"disk."}, .MemoryBytes = 256, .ChunkSizeBytes = 64},
+        }});
+        auto line = backend.CreateLine("disk.test", {});
+        backend.UpdateSelfMetrics();
+        Pump(&backend);
+        UNIT_ASSERT(line.Append(1));
+        UNIT_ASSERT(line.Append(2));
+        UNIT_ASSERT(line.Append(3));
+        UNIT_ASSERT(!line.Append(4));
+        line.Close();
+        Pump(&backend);
+        backend.UpdateSelfMetrics();
+
+        const TLabel labels[] = {{"pool", "disk"}};
+        backend.CaptureSnapshot("inmemory_metrics.pool.stats", labels).Read([&](const TSnapshotView& view) {
+            UNIT_ASSERT_VALUES_EQUAL(view.LinesSize(), 1);
+            const auto& stats = view.GetLine(0);
+            UNIT_ASSERT_VALUES_EQUAL(stats.PoolName, "system");
+            TVector<TLineNumericValue> last;
+            stats.Meta.Frontend->ReadNumericRange(stats, TInstant::Zero(), TInstant::Max(), &last,
+                [](void* opaque, TInstant, std::span<const TLineNumericValue> values) {
+                    static_cast<TVector<TLineNumericValue>*>(opaque)->assign(values.begin(), values.end());
+                });
+            THashMap<TStringBuf, ui64> fields;
+            UNIT_ASSERT_VALUES_EQUAL(last.size(), stats.Meta.Frontend->Fields.size());
+            for (size_t i = 0; i < last.size(); ++i) {
+                fields[stats.Meta.Frontend->Fields[i].Name] = std::get<ui64>(last[i]);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(fields.at("inmemory_metrics.pool.lines"), 1);
+            UNIT_ASSERT_VALUES_EQUAL(fields.at("inmemory_metrics.pool.closed_lines"), 1);
+            UNIT_ASSERT_VALUES_EQUAL(fields.at("inmemory_metrics.pool.append_failures_total"), 1);
+            UNIT_ASSERT_VALUES_EQUAL(fields.at("inmemory_metrics.pool.memory_used_bytes"), 64);
+            UNIT_ASSERT_VALUES_EQUAL(fields.at("inmemory_metrics.pool.used_chunks"), 1);
+            UNIT_ASSERT_VALUES_EQUAL(fields.at("inmemory_metrics.pool.free_chunks"), 3);
+        });
+    }
+
     Y_UNIT_TEST(StatsFollowSealRetirementAndReturn) {
         TInMemoryMetricsBackend backend({.MemoryBytes = 64 * 5, .ChunkSizeBytes = 64,
             .MaxLines = 1, .FreeChunkReservePercent = 0});

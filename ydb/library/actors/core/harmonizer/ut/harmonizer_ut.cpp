@@ -219,7 +219,8 @@ Y_UNIT_TEST_SUITE(HarmonizerTests) {
                     .MemoryBytes = 16384,
                     .ChunkSizeBytes = 256,
                     .MaxLines = 32,
-                    .AllowedMetricPrefixes = {"harmonizer."},
+                    .AllowedMetricPrefixes = {"actor_system.harmonizer."},
+                    .Pools = {{.Name = "system", .Prefixes = {"actor_system."}, .MemoryBytes = 16384, .ChunkSizeBytes = 256}},
                 }));
             };
             runtime.Initialize();
@@ -255,6 +256,7 @@ Y_UNIT_TEST_SUITE(HarmonizerTests) {
             const auto checkCaptured = [&](const TSnapshotView& snapshot) {
                 UNIT_ASSERT_VALUES_EQUAL(snapshot.LinesSize(), 3);
                 snapshot.ForEachLine([&](const TLineSnapshot& line) {
+                    UNIT_ASSERT_VALUES_EQUAL(line.PoolName, "system");
                     UNIT_ASSERT(!line.Closed);
                     UNIT_ASSERT(line.Labels.empty());
                     if (line.Name == TGlobal::Name) {
@@ -267,10 +269,10 @@ Y_UNIT_TEST_SUITE(HarmonizerTests) {
                         UNIT_ASSERT_DOUBLES_EQUAL(values.Get<TGlobal::TSharedFreeCpu>(), stats.SharedFreeCpu, 0.0051);
                         const auto fields = line.Meta.Frontend->Fields;
                         UNIT_ASSERT_VALUES_EQUAL(fields.size(), 4);
-                        UNIT_ASSERT_VALUES_EQUAL(fields[0].Name, "harmonizer.avg_awakening_time_us");
-                        UNIT_ASSERT_VALUES_EQUAL(fields[1].Name, "harmonizer.avg_waking_up_time_us");
-                        UNIT_ASSERT_VALUES_EQUAL(fields[2].Name, "harmonizer.budget");
-                        UNIT_ASSERT_VALUES_EQUAL(fields[3].Name, "harmonizer.shared_free_cpu");
+                        UNIT_ASSERT_VALUES_EQUAL(fields[0].Name, "actor_system.harmonizer.avg_awakening_time_us");
+                        UNIT_ASSERT_VALUES_EQUAL(fields[1].Name, "actor_system.harmonizer.avg_waking_up_time_us");
+                        UNIT_ASSERT_VALUES_EQUAL(fields[2].Name, "actor_system.harmonizer.budget");
+                        UNIT_ASSERT_VALUES_EQUAL(fields[3].Name, "actor_system.harmonizer.shared_free_cpu");
                     } else {
                         TVector<TLineNumericValue> values;
                         line.Meta.Frontend->ReadNumericRange(line, TInstant::Zero(), TInstant::Max(), &values,
@@ -285,16 +287,16 @@ Y_UNIT_TEST_SUITE(HarmonizerTests) {
                             UNIT_ASSERT_VALUES_EQUAL(field.Labels[1].Name, "pool_id");
                             UNIT_ASSERT_VALUES_EQUAL(field.Labels[1].Value, "0");
                         }
-                        if (line.Name == "harmonizer.pools.cpu") {
+                        if (line.Name == "actor_system.harmonizer.pools.cpu") {
                             UNIT_ASSERT_VALUES_EQUAL(fields.size(), 3);
-                            UNIT_ASSERT_VALUES_EQUAL(fields[0].Name, "harmonizer.pool.avg_used_cpu");
+                            UNIT_ASSERT_VALUES_EQUAL(fields[0].Name, "actor_system.harmonizer.pool.avg_used_cpu");
                             UNIT_ASSERT_DOUBLES_EQUAL(std::get<double>(values[0]), poolStats.AvgUsedCpu, 0.0051);
                             UNIT_ASSERT_DOUBLES_EQUAL(std::get<double>(values[1]), poolStats.AvgElapsedCpu, 0.0051);
                             UNIT_ASSERT_DOUBLES_EQUAL(std::get<double>(values[2]), poolStats.PotentialMaxThreadCount, 0.0051);
                         } else {
-                            UNIT_ASSERT_VALUES_EQUAL(line.Name, "harmonizer.pools.state");
+                            UNIT_ASSERT_VALUES_EQUAL(line.Name, "actor_system.harmonizer.pools.state");
                             UNIT_ASSERT_VALUES_EQUAL(fields.size(), 4);
-                            UNIT_ASSERT_VALUES_EQUAL(fields[0].Name, "harmonizer.pool.shared_cpu_quota");
+                            UNIT_ASSERT_VALUES_EQUAL(fields[0].Name, "actor_system.harmonizer.pool.shared_cpu_quota");
                             UNIT_ASSERT_DOUBLES_EQUAL(std::get<double>(values[0]), poolStats.SharedCpuQuota, 0.0051);
                             UNIT_ASSERT_VALUES_EQUAL(std::get<bool>(values[1]), poolStats.IsNeedy);
                             UNIT_ASSERT_VALUES_EQUAL(std::get<bool>(values[2]), poolStats.IsStarved);

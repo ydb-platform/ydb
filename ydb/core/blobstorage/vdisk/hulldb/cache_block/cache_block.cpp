@@ -77,7 +77,7 @@ namespace NKikimr {
         }
     }
 
-    void TBlocksCache::Build(const THullDs *hullDs) {
+    void TBlocksCache::Build(const THullDsBase *hullDs) {
         Y_ABORT_UNLESS(!Initialized);
         Initialized = true;
 

@@ -10,11 +10,10 @@ namespace NKikimr {
     ////////////////////////////////////////////////////////////////////////////
     class TVDiskContext;
     using TVDiskContextPtr = TIntrusivePtr<TVDiskContext>;
-    struct THullDs;
 
     IActor* CreateHullLogCutterNotifier(
             const TVDiskContextPtr &vctx,
             const TActorId &logCutterId,
-            TIntrusivePtr<THullDs> hullDs);
+            std::function<ui64()> getFirstLsnToKeep);
 
 } // NKikimr

@@ -423,7 +423,7 @@ namespace NKikimr {
             return NKikimrServices::TActivity::VDISK_COMPACTION;
         }
 
-        THullCompaction(const THullDs& hullDs,
+        THullCompaction(const THullDsBase& hullDs,
                         const std::shared_ptr<TLevelIndexRunTimeCtx> &rtCtx,
                         THugeBlobCtxPtr hugeBlobCtx,
                         ui32 minHugeBlobInBytes,

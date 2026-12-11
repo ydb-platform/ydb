@@ -1,6 +1,6 @@
 #include "blobstorage_hulllogcutternotify.h"
 #include <ydb/core/blobstorage/vdisk/common/blobstorage_dblogcutter.h>
-#include <ydb/core/blobstorage/vdisk/hulldb/hull_ds_all.h>
+#include <ydb/core/blobstorage/vdisk/common/vdisk_context.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::BS_LOGCUTTER
 
@@ -13,7 +13,7 @@ namespace NKikimr {
     class THullLogCutterNotifier : public TActor<THullLogCutterNotifier> {
         const TVDiskContextPtr VCtx;
         const TActorId LogCutterId;
-        TIntrusivePtr<THullDs> HullDs;
+        std::function<ui64()> GetFirstLsnToKeep;
         TMaybe<ui64> PreviousCutLsn;
 
         TString PreviousCutLsnToString() const {
@@ -25,7 +25,7 @@ namespace NKikimr {
         void Handle(TEvents::TEvCompleted::TPtr &ev, const TActorContext &ctx) {
             Y_UNUSED(ev);
 
-            const ui64 lsn = HullDs->GetFirstLsnToKeep();
+            const ui64 lsn = GetFirstLsnToKeep();
             YDB_LOG_DEBUG_CTX(ctx, VDISKP(VCtx->VDiskLogPrefix, "THullLogCutterNotifier: lsn# %" PRIu64 " PreviousCutLsn# %s", lsn, PreviousCutLsnToString().data()));
 
             if (lsn != ui64(-1)) {
@@ -55,11 +55,11 @@ namespace NKikimr {
         THullLogCutterNotifier(
                 const TVDiskContextPtr &vctx,
                 const TActorId &logCutterId,
-                TIntrusivePtr<THullDs> hullDs)
+                std::function<ui64()> getFirstLsnToKeep)
             : TActor<THullLogCutterNotifier>(&TThis::StateFunc)
             , VCtx(vctx)
             , LogCutterId(logCutterId)
-            , HullDs(std::move(hullDs))
+            , GetFirstLsnToKeep(std::move(getFirstLsnToKeep))
         {}
     };
 
@@ -70,9 +70,9 @@ namespace NKikimr {
     IActor* CreateHullLogCutterNotifier(
             const TVDiskContextPtr &vctx,
             const TActorId &logCutterId,
-            TIntrusivePtr<THullDs> hullDs) {
+            std::function<ui64()> getFirstLsnToKeep) {
         Y_VERIFY_S(logCutterId, vctx->VDiskLogPrefix);
-        return new THullLogCutterNotifier(vctx, logCutterId, hullDs);
+        return new THullLogCutterNotifier(vctx, logCutterId, std::move(getFirstLsnToKeep));
     }
 
 } // NKikimr

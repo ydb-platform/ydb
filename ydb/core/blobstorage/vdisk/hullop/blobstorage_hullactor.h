@@ -90,7 +90,7 @@ namespace NKikimr {
     ////////////////////////////////////////////////////////////////////////////
     template <class TKey, class TMemRec>
     void CompactFreshSegment(
-            TIntrusivePtr<THullDs> &hullDs,
+            const THullDsBase &hullDs,
             THugeBlobCtxPtr hugeBlobCtx,
             ui32 minHugeBlobInBytes,
             std::shared_ptr<TLevelIndexRunTimeCtx<TKey, TMemRec>> &rtCtx,
@@ -99,7 +99,7 @@ namespace NKikimr {
 
     template <class TKey, class TMemRec>
     bool CompactFreshSegmentIfRequired(
-            TIntrusivePtr<THullDs> &hullDs,
+            const THullDsBase &hullDs,
             THugeBlobCtxPtr hugeBlobCtx,
             ui32 minHugeBlobInBytes,
             std::shared_ptr<TLevelIndexRunTimeCtx<TKey, TMemRec>> &rtCtx,
@@ -108,7 +108,7 @@ namespace NKikimr {
             bool allowGarbageCollection)
     {
         ui64 yardFreeUpToLsn = rtCtx->GetFreeUpToLsn();
-        bool compact = hullDs->HullCtx->FreshCompaction && rtCtx->LevelIndex->NeedsFreshCompaction(yardFreeUpToLsn, force);
+        bool compact = hullDs.HullCtx->FreshCompaction && rtCtx->LevelIndex->NeedsFreshCompaction(yardFreeUpToLsn, force);
         YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::BS_HULLCOMP, "CompactFreshSegmentIfRequired",
             {"required", compact},
             {"yardFreeUpToLsn", yardFreeUpToLsn},
@@ -126,7 +126,7 @@ namespace NKikimr {
     ////////////////////////////////////////////////////////////////////////////
     NActors::IActor* CreateLogoBlobsActor(
             TIntrusivePtr<TVDiskConfig> config,
-            TIntrusivePtr<THullDs> hullDs,
+            TIntrusivePtr<THullDsBase> hullDs,
             std::shared_ptr<THullLogCtx> hullLogCtx,
             THugeBlobCtxPtr hugeBlobCtx,
             ui32 minHugeBlobInBytes,
@@ -136,7 +136,7 @@ namespace NKikimr {
 
     NActors::IActor* CreateBlocksActor(
             TIntrusivePtr<TVDiskConfig> config,
-            TIntrusivePtr<THullDs> hullDs,
+            TIntrusivePtr<THullDsBase> hullDs,
             std::shared_ptr<THullLogCtx> hullLogCtx,
             TActorId loggerId,
             std::shared_ptr<TLevelIndexRunTimeCtx<TKeyBlock, TMemRecBlock>> rtCtx,
@@ -144,7 +144,7 @@ namespace NKikimr {
 
     NActors::IActor* CreateBarriersActor(
             TIntrusivePtr<TVDiskConfig> config,
-            TIntrusivePtr<THullDs> hullDs,
+            TIntrusivePtr<THullDsBase> hullDs,
             std::shared_ptr<THullLogCtx> hullLogCtx,
             TActorId loggerId,
             std::shared_ptr<TLevelIndexRunTimeCtx<TKeyBarrier, TMemRecBarrier>> rtCtx,

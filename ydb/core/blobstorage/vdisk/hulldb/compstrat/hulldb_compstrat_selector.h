@@ -260,7 +260,7 @@ namespace NKikimr {
         };
 
         template <class TKey, class TMemRec>
-        IActor* CreateSelectorActor(bool useCoroutine, const THullDs& hullDs, TLevelIndex<TKey, TMemRec>& index,
+        IActor* CreateSelectorActor(bool useCoroutine, const THullDsBase& hullDs, TLevelIndex<TKey, TMemRec>& index,
                 const TSelectorParams& params, const TActorId& recipient, std::unique_ptr<TTask<TKey, TMemRec>> task,
                 bool allowGarbageCollection) {
             // Only LogoBlob storage ratios merge SSTs with Fresh and consult barriers.

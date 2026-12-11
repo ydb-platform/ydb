@@ -98,7 +98,7 @@ namespace NKikimr {
     ////////////////////////////////////////////////////////////////////////////
     template <class TKey, class TMemRec>
     void CompactFreshSegment(
-            TIntrusivePtr<THullDs> &hullDs,
+            const THullDsBase &hullDs,
             THugeBlobCtxPtr hugeBlobCtx,
             ui32 minHugeBlobInBytes,
             std::shared_ptr<TLevelIndexRunTimeCtx<TKey, TMemRec>> &rtCtx,
@@ -110,7 +110,7 @@ namespace NKikimr {
         using TIterator = typename TFreshSegmentSnapshot::TForwardIterator;
         using TFreshCompaction = ::NKikimr::THullCompaction<TKey, TMemRec, TIterator>;
 
-        auto &hullCtx = hullDs->HullCtx;
+        auto &hullCtx = hullDs.HullCtx;
         Y_VERIFY_S(hullCtx->FreshCompaction, hullCtx->VCtx->VDiskLogPrefix);
 
         // get fresh segment to compact
@@ -124,7 +124,7 @@ namespace NKikimr {
         ui64 firstLsn = freshSegment->GetFirstLsn();
         ui64 lastLsn = freshSegment->GetLastLsn();
         std::unique_ptr<TFreshCompaction> compaction(new TFreshCompaction(
-            *hullDs, rtCtx, std::move(hugeBlobCtx), minHugeBlobInBytes, freshSegment, freshSegmentSnap,
+            hullDs, rtCtx, std::move(hugeBlobCtx), minHugeBlobInBytes, freshSegment, freshSegmentSnap,
             it, firstLsn, lastLsn, TDuration::Max(), {}, allowGarbageCollection, false));
         // It writes into the chunks reserved for this segment before its records were admitted. A retry after an
         // abort finds none left, since the aborted attempt forgot them, and reserves for itself.
@@ -179,7 +179,7 @@ namespace NKikimr {
         //      +--------------------------------------------------------------------------+
 
         TIntrusivePtr<TVDiskConfig> Config;
-        TIntrusivePtr<THullDs> HullDs;
+        TIntrusivePtr<THullDsBase> HullDs;
         std::shared_ptr<THullLogCtx> HullLogCtx;
         std::shared_ptr<TRunTimeCtx> RTCtx;
         std::shared_ptr<NSyncLog::TSyncLogFirstLsnToKeep> SyncLogFirstLsnToKeep;
@@ -461,7 +461,7 @@ namespace NKikimr {
 
         bool ScheduleCompaction(const TActorContext &ctx, bool level = true) {
             // schedule fresh if required
-            const bool res = CompactFreshSegmentIfRequired<TKey, TMemRec>(HullDs, HugeBlobCtx, MinHugeBlobInBytes, RTCtx,
+            const bool res = CompactFreshSegmentIfRequired<TKey, TMemRec>(*HullDs, HugeBlobCtx, MinHugeBlobInBytes, RTCtx,
                 ctx, !RTCtx->LevelIndex->IsWrittenToSstBeforeLsn(ForceFreshCompactLsn), AllowGarbageCollection);
             if (level && !Config->BaseInfo.ReadOnly) {
                 if (InPlannedMode() || Planned.Leased) {
@@ -1289,7 +1289,7 @@ namespace NKikimr {
 
         TLevelIndexActor(
                 TIntrusivePtr<TVDiskConfig> config,
-                TIntrusivePtr<THullDs> hullDs,
+                TIntrusivePtr<THullDsBase> hullDs,
                 std::shared_ptr<THullLogCtx> hullLogCtx,
                 THugeBlobCtxPtr hugeBlobCtx,
                 ui32 minHugeBlobInBytes,
@@ -1325,7 +1325,7 @@ namespace NKikimr {
 
     NActors::IActor* CreateLogoBlobsActor(
             TIntrusivePtr<TVDiskConfig> config,
-            TIntrusivePtr<THullDs> hullDs,
+            TIntrusivePtr<THullDsBase> hullDs,
             std::shared_ptr<THullLogCtx> hullLogCtx,
             THugeBlobCtxPtr hugeBlobCtx,
             ui32 minHugeBlobInBytes,
@@ -1338,7 +1338,7 @@ namespace NKikimr {
 
     NActors::IActor* CreateBlocksActor(
             TIntrusivePtr<TVDiskConfig> config,
-            TIntrusivePtr<THullDs> hullDs,
+            TIntrusivePtr<THullDsBase> hullDs,
             std::shared_ptr<THullLogCtx> hullLogCtx,
             TActorId loggerId,
             std::shared_ptr<TLevelIndexRunTimeCtx<TKeyBlock, TMemRecBlock>> rtCtx,
@@ -1349,7 +1349,7 @@ namespace NKikimr {
 
     NActors::IActor* CreateBarriersActor(
             TIntrusivePtr<TVDiskConfig> config,
-            TIntrusivePtr<THullDs> hullDs,
+            TIntrusivePtr<THullDsBase> hullDs,
             std::shared_ptr<THullLogCtx> hullLogCtx,
             TActorId loggerId,
             std::shared_ptr<TLevelIndexRunTimeCtx<TKeyBarrier, TMemRecBarrier>> rtCtx,

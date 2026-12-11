@@ -49,7 +49,7 @@ namespace NKikimr {
         THashMap<TKey, TValue> Cache;
 
     public:
-        void Build(const THullDs *hullDs) {
+        void Build(const THullDsBase *hullDs) {
             // take a snapshot of all barriers; we don't care about LSN's here, because there should be no data in fresh
             // segment at this point of time
             TBarriersSnapshot snapshot(hullDs->Barriers->GetIndexSnapshot());

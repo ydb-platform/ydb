@@ -56,17 +56,29 @@ namespace NKikimr {
     };
 
     ////////////////////////////////////////////////////////////////////////////
-    // THullDs
-    // Union of all data structure types
+    // THullDsBase
+    // Hull context with the Blocks and Barriers databases, for users that
+    // don't need LogoBlobs
     ////////////////////////////////////////////////////////////////////////////
-    struct THullDs : public TThrRefBase {
+    struct THullDsBase : public TThrRefBase {
         TIntrusivePtr<THullCtx> HullCtx;
-        TIntrusivePtr<TLogoBlobsDs> LogoBlobs;
         TIntrusivePtr<TBlocksDs> Blocks;
         TIntrusivePtr<TBarriersDs> Barriers;
 
-        THullDs(TIntrusivePtr<THullCtx> hullCtx)
+        THullDsBase(TIntrusivePtr<THullCtx> hullCtx)
             : HullCtx(std::move(hullCtx))
+        {}
+    };
+
+    ////////////////////////////////////////////////////////////////////////////
+    // THullDs
+    // Union of all data structure types
+    ////////////////////////////////////////////////////////////////////////////
+    struct THullDs : public THullDsBase {
+        TIntrusivePtr<TLogoBlobsDs> LogoBlobs;
+
+        THullDs(TIntrusivePtr<THullCtx> hullCtx)
+            : THullDsBase(std::move(hullCtx))
         {}
 
         ui64 GetFirstLsnToKeep() const {

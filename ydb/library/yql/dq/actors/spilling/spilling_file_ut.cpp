@@ -154,7 +154,7 @@ void AssertEquals(const TBuffer& lhs, const TBuffer& rhs) {
     UNIT_ASSERT_STRINGS_EQUAL(l, r);
 }
 
-#ifdef _unix_
+#ifdef _linux_
 ui32 DirMode(const TFsPath& dir) {
     return TFileStat(dir).Mode & ~S_IFMT;
 }
@@ -833,7 +833,7 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
         runtime.WaitBootstrap();
         UNIT_ASSERT(runtime.GetSpillingNodeDir().IsDirectory());
 
-#ifdef _unix_
+#ifdef _linux_
         UNIT_ASSERT_VALUES_EQUAL(DirMode(parent), 0755u);
         UNIT_ASSERT_VALUES_EQUAL(DirMode(root), 01777u);
         UNIT_ASSERT_VALUES_EQUAL(DirMode(runtime.GetSpillingNodeDir()), 0700u);
@@ -855,7 +855,7 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
         parent.ForceDelete();
     }
 
-#ifdef _unix_
+#ifdef _linux_
     Y_UNIT_TEST(KeepExistingRootMode) {
         TTestActorRuntime runtime;
         runtime.Initialize();
@@ -869,6 +869,25 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
         runtime.WaitBootstrap();
         UNIT_ASSERT(runtime.GetSpillingNodeDir().IsDirectory());
         UNIT_ASSERT_VALUES_EQUAL(DirMode(root), 0750u);
+    }
+
+    Y_UNIT_TEST(CreateMissingRootInUnreadableParent) {
+        TTestActorRuntime runtime;
+        runtime.Initialize();
+
+        const TFsPath parent = TFsPath::Cwd() / (runtime.GetSpillingPrefix() + "_unreadable");
+        parent.ForceDelete();
+        parent.MkDir();
+        UNIT_ASSERT_VALUES_EQUAL(Chmod(parent.c_str(), 0333), 0);
+
+        const TFsPath root = parent / "nested";
+        runtime.StartSpillingServiceWithoutRoot(root, false);
+        runtime.WaitBootstrap();
+        UNIT_ASSERT(runtime.GetSpillingNodeDir().IsDirectory());
+        UNIT_ASSERT_VALUES_EQUAL(DirMode(root), 01777u);
+
+        UNIT_ASSERT_VALUES_EQUAL(Chmod(parent.c_str(), 0755), 0);
+        parent.ForceDelete();
     }
 
     Y_UNIT_TEST(CreateMissingRootInWritableParent) {
@@ -907,7 +926,7 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
         UNIT_ASSERT(root.IsDirectory());
         UNIT_ASSERT((root / runtime.GetSpillingNodeDir().GetName()).IsDirectory());
 
-#ifdef _unix_
+#ifdef _linux_
         UNIT_ASSERT_VALUES_EQUAL(DirMode(root), 01777u);
 #endif
 

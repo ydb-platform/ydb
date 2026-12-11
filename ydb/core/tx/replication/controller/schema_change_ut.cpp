@@ -1033,10 +1033,8 @@ Y_UNIT_TEST_SUITE(ReplicationCreation) {
             if (restart) {
                 flags.SetEnableAsyncReplicationInteroperableJson(!Interoperable);
                 RestartController(env, info.ControllerId);
+                env.SendAsync(info.ControllerId, new TEvService::TEvStatus());
             }
-            auto status = MakeHolder<TEvService::TEvStatus>();
-            status->Record.SetSupportsInteroperableJson(true);
-            env.SendAsync(info.ControllerId, status.Release());
             const auto run = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender(), TDuration::Seconds(60));
             UNIT_ASSERT(run);
             const auto& command = run->Get()->Record.GetCommand();

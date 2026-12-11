@@ -407,7 +407,6 @@ message TEvHandshake {
 message TEvStatus {
     repeated TWorkerIdentity Workers = 1;
     optional bool SupportsSourceOffsets = 2 [default = false];
-    optional bool SupportsInteroperableJson = 3 [default = false];
 }
 
 message TEvSourceOffsetReport {

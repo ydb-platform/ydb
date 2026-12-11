@@ -16,7 +16,6 @@ public:
     void SetReady();
     bool IsReady() const;
     bool SupportsSourceOffsets = false;
-    bool SupportsInteroperableJson = false;
 
     void AttachWorker(const TWorkerId& id);
     void DetachWorker(const TWorkerId& id);

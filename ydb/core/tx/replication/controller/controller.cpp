@@ -543,15 +543,12 @@ void TController::Handle(TEvService::TEvStatus::TPtr& ev, const TActorContext& c
     auto& session = Sessions[nodeId];
     session.SetReady();
     session.SupportsSourceOffsets = ev->Get()->Record.GetSupportsSourceOffsets();
-    session.SupportsInteroperableJson = ev->Get()->Record.GetSupportsInteroperableJson();
 
     for (const auto& protoId : ev->Get()->Record.GetWorkers()) {
         const auto id = TWorkerId::Parse(protoId);
         // Storage rollback requires restarting destination processes.
         if (!IsValidWorker(id)
-            || (ProcessedSourceOffsets.contains(id) && !session.SupportsSourceOffsets)
-            || (!session.SupportsInteroperableJson && Find(id.ReplicationId())->FindTarget(id.TargetId())->GetStreamFormat()
-                == Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON))
+            || (ProcessedSourceOffsets.contains(id) && !session.SupportsSourceOffsets))
         {
             StopQueue.emplace(id, nodeId);
             continue;
@@ -962,10 +959,7 @@ void TController::ProcessBootQueue(const TActorContext&) {
             continue;
         }
 
-        const auto& session = Sessions[nodeId];
-        if ((!session.SupportsInteroperableJson && target->GetStreamFormat() == Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON)
-            || (TracksSourceOffsets(id) && ProcessedSourceOffsets.contains(id) && !session.SupportsSourceOffsets))
-        {
+        if (TracksSourceOffsets(id) && ProcessedSourceOffsets.contains(id) && !Sessions[nodeId].SupportsSourceOffsets) {
             ++iter;
             continue;
         }

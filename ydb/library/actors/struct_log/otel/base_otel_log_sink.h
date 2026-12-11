@@ -20,6 +20,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -183,6 +184,32 @@ private:
 
     std::atomic<ui64> SkipedRecords{0};
     std::atomic<bool> StatisticsDumpStarted{false};
+
+    std::atomic<ui32> InCallbacks{0};
+    std::mutex InCallbacksMutex;
+    std::condition_variable InCallbacksDrained;
+
+    class TInCallbackGuard {
+    public:
+        explicit TInCallbackGuard(TBaseOtelLogSink& sink)
+            : Sink(sink)
+        {
+            Sink.InCallbacks.fetch_add(1, std::memory_order_acq_rel);
+        }
+
+        ~TInCallbackGuard() {
+            if (Sink.InCallbacks.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                std::lock_guard lock(Sink.InCallbacksMutex);
+                Sink.InCallbacksDrained.notify_all();
+            }
+        }
+
+        TInCallbackGuard(const TInCallbackGuard&) = delete;
+        TInCallbackGuard& operator=(const TInCallbackGuard&) = delete;
+
+    private:
+        TBaseOtelLogSink& Sink;
+    };
 };
 
 }  // namespace NActors::NStructuredLog

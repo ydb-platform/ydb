@@ -1,6 +1,5 @@
 import ydb.apps.dstool.lib.common as common
 from argparse import FileType
-import google.protobuf.json_format as pb_json
 
 description = 'Reconfigure a virtual group backed by BlobDepot'
 
@@ -26,7 +25,7 @@ def do(args):
     cmd.ConfirmS3RouteChange = args.confirm_s3_route_change
 
     if s3_settings is not None:
-        pb_json.Parse(s3_settings, cmd.S3BackendSettings)
+        common.parse_s3_settings(s3_settings, cmd.S3BackendSettings)
         # An explicit {} removes the route. Parsing it alone leaves the protobuf field absent.
         cmd.S3BackendSettings.SetInParent()
 

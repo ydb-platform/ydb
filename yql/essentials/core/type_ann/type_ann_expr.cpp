@@ -6,7 +6,7 @@
 #include <yql/essentials/core/yql_expr_optimize.h>
 #include <yql/essentials/core/yql_func_stack.h>
 #include <yql/essentials/core/yql_opt_utils.h>
-#include <yql/essentials/utils/exception_utils.h>
+#include <yql/essentials/public/exception_utils/exception_utils.h>
 #include <yql/essentials/utils/log/log.h>
 
 #include <util/datetime/cputimer.h>

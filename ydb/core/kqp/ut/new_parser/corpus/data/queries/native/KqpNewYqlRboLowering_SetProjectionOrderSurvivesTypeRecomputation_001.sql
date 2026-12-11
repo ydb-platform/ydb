@@ -1,0 +1,1 @@
+SELECT DISTINCT value AS z, id AS a FROM t UNION SELECT value AS z, a AS a FROM t ORDER BY a + 1 DESC, z LIMIT 2 OFFSET 1;

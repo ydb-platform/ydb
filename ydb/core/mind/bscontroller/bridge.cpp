@@ -325,6 +325,20 @@ public:
     TTxType GetTxType() const override { return NBlobStorageController::TXTYPE_CONVERT_TO_BRIDGE; }
 
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
+        // Keep pools ordinary until their mirror-3-dc groups can switch without losing state management.
+        for (const auto& [groupId, group] : Self->GroupMap) {
+            if ((group->IsBridgeConversionCandidate() || (group->BlocksBridgeConversion() &&
+                    !group->BridgeProxyGroupId && !group->BridgePileId)) &&
+                    !Self->StoragePools.at(group->StoragePoolId).BackupPileName &&
+                    group->NeedsMirror3dcRecoveryBeforeBridgeConversion()) {
+                YDB_LOG_INFO("Waiting for mirror-3-dc group recovery before bridge conversion",
+                    {"marker", "BSCBR24"},
+                    {"groupId", groupId});
+                Failed = true; // retry even if the group disappears without an update notification
+                return true;
+            }
+        }
+
         State.emplace(*Self, Self->HostRecords, TActivationContext::Now(), TActivationContext::Monotonic());
         ConversionId = Self->StorageConfig->GetClusterStateDetails().GetBscConversionId();
 

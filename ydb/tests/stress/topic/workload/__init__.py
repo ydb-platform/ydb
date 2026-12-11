@@ -199,7 +199,7 @@ class YdbTopicWorkload(WorkloadBase):
                             tx_commit_interval=None, use_tx=True,
                             codec="raw", batch_flush_message_count=1,
                             batch_flush_interval="1s", batch_flush_size=None,
-                            batch_inner_codec=None) -> None:
+                            batch_inner_codec=None, tx_commit_messages=None) -> None:
         if tx_commit_interval is None:
             tx_commit_interval = self.config.TX_COMMIT_INTERVAL
 
@@ -219,6 +219,8 @@ class YdbTopicWorkload(WorkloadBase):
             args.extend(['--batch-inner-codec', batch_inner_codec])
         if use_tx:
             args.extend(['--use-tx', '--tx-commit-interval', tx_commit_interval])
+            if tx_commit_messages is not None:
+                args.extend(['--tx-commit-messages', str(tx_commit_messages)])
         if keyed_writes:
             args.append('--keyed-writes')
         if producer_keys_count is not None:
@@ -241,20 +243,23 @@ class YdbTopicWorkload(WorkloadBase):
         }
         return parents_by_partition, end_offsets
 
-    def _read_topic_records_from_beginning(self, topic_name, end_offsets, timeout):
-        topic_selector = ydb.TopicReaderSelector(
-            path=topic_name,
-            partitions=list(end_offsets),
-        )
-        expected_count = sum(end_offsets.values())
+    def _read_topic_records(self, topic_name, end_offsets, timeout, start_offsets=None):
+        start_offsets = start_offsets or {}
+        next_offsets = {
+            partition_id: start_offsets.get(partition_id, 0)
+            for partition_id, end_offset in end_offsets.items()
+            if end_offset > start_offsets.get(partition_id, 0)
+        }
+        if not next_offsets:
+            return []
+        topic_selector = ydb.TopicReaderSelector(path=topic_name, partitions=list(next_offsets))
+        expected_count = sum(end_offsets[partition_id] - offset for partition_id, offset in next_offsets.items())
         records = []
         deadline = time.time() + timeout
         with self._get_driver().topic_client.reader(
             topic_selector,
             consumer=None,
-            event_handler=StartFromOffsetsEventHandler(
-                {partition_id: 0 for partition_id in end_offsets}
-            ),
+            event_handler=StartFromOffsetsEventHandler(next_offsets),
         ) as reader:
             while len(records) < expected_count and time.time() < deadline:
                 try:
@@ -264,9 +269,13 @@ class YdbTopicWorkload(WorkloadBase):
                 if batch is None:
                     continue
                 for message in batch.messages:
+                    partition_id = message.partition_id
+                    if not next_offsets[partition_id] <= message.offset < end_offsets[partition_id]:
+                        continue
+                    next_offsets[partition_id] = message.offset + 1
                     records.append({
                         "key": message.metadata_items.get("__key"),
-                        "partition_id": message.partition_id,
+                        "partition_id": partition_id,
                         "seqno": message.seqno,
                     })
 
@@ -616,18 +625,74 @@ class YdbTopicWorkload(WorkloadBase):
                 producers=1,
                 keyed_writes=True,
                 producer_keys_count=producer_keys_count,
+                use_tx=False,
             )
 
             parents_by_partition, end_offsets = self._describe_partition_tree(topic_name)
             if sum(end_offsets.values()) == 0:
                 raise AssertionError(f"No messages were written to {topic_name}")
 
-            records = self._read_topic_records_from_beginning(
+            records = self._read_topic_records(
                 topic_name,
                 end_offsets,
                 timeout=read_timeout + 30,
             )
             self._validate_keyed_records(topic_name, records, parents_by_partition)
+        finally:
+            self._cleanup_test_topic(topic_name)
+
+    def __keyed_producer_transactions_after_split_workload(self):
+        topic_name = "workload_keyed_producer_transactions_after_split"
+        keys_count = 32
+        duration = max(10, int(self.duration))
+        read_timeout = duration + 30
+
+        self._create_test_topic(
+            topic_name,
+            partitions=1,
+            partitions_per_tablet=1,
+            auto_partitioning_stabilization_window="5",
+            auto_partitioning_up_utilization="1",
+            auto_partitioning_max_partitions=2,
+        )
+        try:
+            self._configure_topic_retention(topic_name, f"{duration + read_timeout + 120}s")
+            # Fill the partition limit before starting transactions, so no commit races with a split.
+            self._run_write_workload(
+                topic_name, 10, "1M", producers=2, keyed_writes=True,
+                producer_keys_count=keys_count, use_tx=False,
+            )
+            deadline = time.monotonic() + 30
+            while True:
+                tree, start_offsets = self._describe_partition_tree(topic_name)
+                children = {partition for partition, parents in tree.items() if parents == {0}}
+                if len(children) == 2:
+                    break
+                if time.monotonic() >= deadline:
+                    raise AssertionError(f"Expected a split of partition 0 in {topic_name}, got {tree}")
+                time.sleep(0.25)
+
+            # Each full transaction covers one complete cycle through the keys.
+            self._run_write_workload(
+                topic_name, duration, "1M", producers=1, keyed_writes=True,
+                producer_keys_count=keys_count, use_tx=True,
+                tx_commit_interval=str((duration + 30) * 1000), tx_commit_messages=keys_count,
+            )
+            parents_by_partition, end_offsets = self._describe_partition_tree(topic_name)
+            records = self._read_topic_records(topic_name, end_offsets, read_timeout, start_offsets=start_offsets)
+            self._validate_keyed_records(topic_name, records, parents_by_partition)
+
+            records.sort(key=lambda record: record["seqno"])
+            if len(records) < 2 * keys_count:
+                raise AssertionError(f"Expected at least two full transactions in {topic_name}, got {len(records)} records")
+            for seqno, record in enumerate(records, start=1):
+                expected_key = f"message_key_{(seqno - 1) % keys_count}".encode()
+                if record["seqno"] != seqno or record["key"] != expected_key:
+                    raise AssertionError(f"Expected key {expected_key!r} with seqNo {seqno} in {topic_name}, got {record}")
+            for start in (0, keys_count):
+                partitions = {record["partition_id"] for record in records[start:start + keys_count]}
+                if partitions != children:
+                    raise AssertionError(f"Expected transaction to span children {children} in {topic_name}, got {partitions}")
         finally:
             self._cleanup_test_topic(topic_name)
 
@@ -906,6 +971,7 @@ class YdbTopicWorkload(WorkloadBase):
             self.__batched_transactional_workload,
             self.__mixed_transactional_and_batched_workload,
             self.__mixed_transactional_and_batched_validated_workload,
+            self.__keyed_producer_transactions_after_split_workload,
         ]
         if (self.chunk_index is None) or (self.chunk_size is None):
             return tests

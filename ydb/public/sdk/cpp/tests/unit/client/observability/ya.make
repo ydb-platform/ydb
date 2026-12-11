@@ -9,6 +9,7 @@ ENDIF()
 
 SRCS(
     metric_buffer_ut.cpp
+    metric_exporter_ut.cpp
     metrics_ut.cpp
     spans_ut.cpp
 )

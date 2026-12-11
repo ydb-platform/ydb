@@ -32,6 +32,10 @@ namespace NMetrics {
     class IMetricRegistry;
 } // namespace NMetrics
 
+namespace NObservability {
+    class TMetricExporter;
+} // namespace NObservability
+
 namespace NTrace {
     class ITraceProvider;
 } // namespace NTrace
@@ -786,6 +790,9 @@ public:
     void RegisterExtension(IExtension* extension);
     void RegisterExtensionApi(IExtensionApi* api);
     std::shared_ptr<NMetrics::IMetricRegistry> GetExternalMetricRegistry() const override;
+    std::shared_ptr<NObservability::TMetricExporter> GetMetricExporter() const {
+        return MetricExporter_;
+    }
     std::shared_ptr<NTrace::ITraceProvider> GetTraceProvider() const;
 
     void SetDiscoveryMutator(IDiscoveryMutatorApi::TMutatorCb&& cb);
@@ -954,6 +961,7 @@ private:
     std::vector<std::unique_ptr<IExtension>> Extensions_;
     std::vector<std::unique_ptr<IExtensionApi>> ExtensionApis_;
     std::shared_ptr<NMetrics::IMetricRegistry> MetricRegistry_;
+    std::shared_ptr<NObservability::TMetricExporter> MetricExporter_; // set when MetricRegistry_ is
     std::shared_ptr<NTrace::ITraceProvider> TraceProvider_;
 
     IDiscoveryMutatorApi::TMutatorCb DiscoveryMutatorCb;

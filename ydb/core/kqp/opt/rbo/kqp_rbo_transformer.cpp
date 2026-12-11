@@ -1,4 +1,6 @@
+#include "kqp_native_query.h"
 #include "kqp_rbo_transformer.h"
+#include "kqp_plan_observer.h"
 #include "kqp_operator.h"
 #include "kqp_plan_conversion_utils.h"
 #include "kqp_rbo_rules.h"
@@ -304,79 +306,86 @@ IGraphTransformer::TStatus TKqpNewRBOTransformer::DoTransform(TExprNode::TPtr in
     std::optional<TCompileTraceScope> traceScope(std::in_place, KqpCtx.GetCompileTrace(), TCompileTraceLevels::Step,
         "Convert to new RBO operators");
     Roots.clear();
-    // A query block contains a list of (value, column hints) results and a
-    // separate list of effects. Walk those slots explicitly: an effects list
-    // with two roots is not a result tuple.
-    ui64 physicalTxGroup = 0;
-    ui64 effectPriority = 0;
-    auto addRoot = [&](TExprNode::TPtr root, TExprNode::TPtr columns) {
-        if (TCoUnordered::Match(root.Get())) {
-            root = root->HeadPtr();
+    if (TransformCtx && TransformCtx->NativeQuery) {
+        Roots = TransformCtx->NativeQuery->Roots;
+        for (auto& root : Roots) {
+            root->ComputeParents();
         }
-        Y_ENSURE(TKqpOpRoot::Match(root.Get()), "Expected an RBO query root, got " << root->Content());
-        auto opRoot = PlanConverter(TypeCtx, ctx).ConvertRoot(root, columns);
-        opRoot->PlanProps.PhysicalTxGroup = physicalTxGroup;
-        opRoot->PlanProps.EffectPriority = effectPriority;
-        opRoot->ComputeParents();
-        Roots.push_back(opRoot);
-        return opRoot;
-    };
-    ui32 resultIndex = 0;
-    for (const auto query : TKqlQueryList(input)) {
-        struct TReturningResult {
-            ui32 Index;
-            TExprNode::TPtr Columns;
-            TExprNode::TPtr Hints;
-            TExprNode::TPtr RowsLimit;
+    } else {
+        // A query block contains a list of (value, column hints) results and a
+        // separate list of effects. Walk those slots explicitly: an effects list
+        // with two roots is not a result tuple.
+        ui64 physicalTxGroup = 0;
+        ui64 effectPriority = 0;
+        auto addRoot = [&](TExprNode::TPtr root, TExprNode::TPtr columns) {
+            if (TCoUnordered::Match(root.Get())) {
+                root = root->HeadPtr();
+            }
+            Y_ENSURE(TKqpOpRoot::Match(root.Get()), "Expected an RBO query root, got " << root->Content());
+            auto opRoot = PlanConverter(TypeCtx, ctx).ConvertRoot(root, columns);
+            opRoot->PlanProps.PhysicalTxGroup = physicalTxGroup;
+            opRoot->PlanProps.EffectPriority = effectPriority;
+            opRoot->ComputeParents();
+            Roots.push_back(opRoot);
+            return opRoot;
         };
-        THashMap<const TExprNode*, TReturningResult> returningResults;
-        for (const auto result : query.Results()) {
-            auto value = result.Value().Ptr();
-            TExprNode::TPtr rowsLimit;
-            bool unordered = false;
-            while (TCoUnordered::Match(value.Get()) || TCoTake::Match(value.Get())) {
-                if (auto take = TMaybeNode<TCoTake>(value)) {
-                    Y_ENSURE(!rowsLimit, "Nested result limits are not supported");
-                    rowsLimit = take.Cast().Count().Ptr();
-                } else if (TCoUnordered::Match(value.Get())) {
-                    unordered = true;
+        ui32 resultIndex = 0;
+        for (const auto query : TKqlQueryList(input)) {
+            struct TReturningResult {
+                ui32 Index;
+                TExprNode::TPtr Columns;
+                TExprNode::TPtr Hints;
+                TExprNode::TPtr RowsLimit;
+            };
+            THashMap<const TExprNode*, TReturningResult> returningResults;
+            for (const auto result : query.Results()) {
+                auto value = result.Value().Ptr();
+                TExprNode::TPtr rowsLimit;
+                bool unordered = false;
+                while (TCoUnordered::Match(value.Get()) || TCoTake::Match(value.Get())) {
+                    if (auto take = TMaybeNode<TCoTake>(value)) {
+                        Y_ENSURE(!rowsLimit, "Nested result limits are not supported");
+                        rowsLimit = take.Cast().Count().Ptr();
+                    } else if (TCoUnordered::Match(value.Get())) {
+                        unordered = true;
+                    }
+                    value = value->HeadPtr();
                 }
-                value = value->HeadPtr();
+                if (auto returning = TMaybeNode<TKqlReturningList>(value)) {
+                    // RETURNING is a view of an effect's output, not another write.
+                    // Import that effect only in the effects phase, retaining the
+                    // result's original slot for mixed SELECT/RETURNING queries.
+                    Y_ENSURE(returningResults.emplace(returning.Cast().Update().Raw(),
+                        TReturningResult{resultIndex, returning.Cast().Columns().Ptr(), result.ColumnHints().Ptr(), rowsLimit}).second);
+                } else {
+                    // Ordinary result limits were pushed into their logical root
+                    // during rewriting. Only RETURNING keeps a post-write limit.
+                    Y_ENSURE(!rowsLimit, "Unexpected result limit outside an RBO root");
+                    auto& planProps = addRoot(value, result.ColumnHints().Ptr())->PlanProps;
+                    planProps.ResultIndex = resultIndex;
+                    planProps.UnorderedResult = unordered;
+                }
+                ++resultIndex;
             }
-            if (auto returning = TMaybeNode<TKqlReturningList>(value)) {
-                // RETURNING is a view of an effect's output, not another write.
-                // Import that effect only in the effects phase, retaining the
-                // result's original slot for mixed SELECT/RETURNING queries.
-                Y_ENSURE(returningResults.emplace(returning.Cast().Update().Raw(),
-                    TReturningResult{resultIndex, returning.Cast().Columns().Ptr(), result.ColumnHints().Ptr(), rowsLimit}).second);
-            } else {
-                // Ordinary result limits were pushed into their logical root
-                // during rewriting. Only RETURNING keeps a post-write limit.
-                Y_ENSURE(!rowsLimit, "Unexpected result limit outside an RBO root");
-                auto& planProps = addRoot(value, result.ColumnHints().Ptr())->PlanProps;
-                planProps.ResultIndex = resultIndex;
-                planProps.UnorderedResult = unordered;
+            ++physicalTxGroup;
+            effectPriority = 0;
+            for (const auto effect : query.Effects()) {
+                auto root = effect.Ptr();
+                const auto returning = returningResults.find(root.Get());
+                if (returning != returningResults.end()) {
+                    root = ctx.ChangeChild(*root, TKqpOpRoot::idx_ColumnOrder, std::move(returning->second.Columns));
+                    auto converted = addRoot(root, returning->second.Hints);
+                    converted->PlanProps.ResultIndex = returning->second.Index;
+                    converted->PlanProps.ReturningRowsLimit = returning->second.RowsLimit;
+                    returningResults.erase(returning);
+                } else {
+                    addRoot(root, nullptr);
+                }
+                ++effectPriority;
             }
-            ++resultIndex;
+            Y_ENSURE(returningResults.empty(), "RETURNING must reference an effect in the same query block");
+            ++physicalTxGroup;
         }
-        ++physicalTxGroup;
-        effectPriority = 0;
-        for (const auto effect : query.Effects()) {
-            auto root = effect.Ptr();
-            const auto returning = returningResults.find(root.Get());
-            if (returning != returningResults.end()) {
-                root = ctx.ChangeChild(*root, TKqpOpRoot::idx_ColumnOrder, std::move(returning->second.Columns));
-                auto converted = addRoot(root, returning->second.Hints);
-                converted->PlanProps.ResultIndex = returning->second.Index;
-                converted->PlanProps.ReturningRowsLimit = returning->second.RowsLimit;
-                returningResults.erase(returning);
-            } else {
-                addRoot(root, nullptr);
-            }
-            ++effectPriority;
-        }
-        Y_ENSURE(returningResults.empty(), "RETURNING must reference an effect in the same query block");
-        ++physicalTxGroup;
     }
     if (Roots.size() > 1) {
         Y_ENSURE(!KqpCtx.Config->GetEnableFallbackOnMultipleStatements(),
@@ -850,22 +859,33 @@ IGraphTransformer::TStatus TKqpNewRBOTransformer::ContinueOptimizations(TExprNod
             TypeCtx.BlockEngineMode = RestoredBlockEngineModes.at(rootIndex);
             return nullptr;
         }
-        if (!snapshot) {
+        // The observer also records later roots if caching was abandoned after
+        // an earlier serialization failure. It uses the same serializer here.
+        if (!snapshot && !TransformCtx->RBOPlanObserver) {
             return nullptr;
         }
         try {
-            auto& proto = *snapshot->AddRoots();
-            proto = SerializePlanRoot(root, ctx);
+            auto proto = SerializePlanRoot(root, ctx);
             proto.SetBlockEngineMode(static_cast<ui32>(TypeCtx.BlockEngineMode));
+            TIntrusivePtr<TOpRoot> restored;
             if (roundTrip) {
-                auto restored = DeserializePlanRoot(proto, rboCtx);
+                restored = DeserializePlanRoot(proto, rboCtx);
                 auto again = SerializePlanRoot(*restored, ctx);
                 again.SetBlockEngineMode(proto.GetBlockEngineMode());
                 Y_ENSURE(again.SerializeAsString() == proto.SerializeAsString(),
                     "Pre-CBO snapshot does not round-trip:\n" << DescribePlanRootDifference(proto, again, ctx));
-                return restored;
             }
+            if (TransformCtx->RBOPlanObserver) {
+                TransformCtx->RBOPlanObserver->OnPlanSerialized(proto);
+            }
+            if (snapshot) {
+                *snapshot->AddRoots() = std::move(proto);
+            }
+            return restored;
         } catch (const std::exception& e) {
+            if (TransformCtx->RBOPlanObserver) {
+                TransformCtx->RBOPlanObserver->OnPlanSerializationFailed(e.what());
+            }
             if (roundTrip) {
                 throw;
             }

@@ -32,6 +32,17 @@ class TDefaultTestsController: public NKikimr::NYDBTest::NColumnShard::TControll
 public:
     std::function<void(const TColumnShard&)> OnTabletInit;
     ui64 CommitPreparationsFinished = 0;
+    mutable ui64 OptimizedEvictionChecks = 0;
+    mutable ui64 UnoptimizedEvictionChecks = 0;
+
+    bool CheckPortionForEvict(const NOlap::TPortionInfo& portion) const override {
+        if (portion.HasRuntimeFeature(NOlap::TPortionInfo::ERuntimeFeature::Optimized)) {
+            ++OptimizedEvictionChecks;
+        } else {
+            ++UnoptimizedEvictionChecks;
+        }
+        return TController::CheckPortionForEvict(portion);
+    }
 
     void DoOnTabletInitCompleted(const TColumnShard& shard) override {
         TController::DoOnTabletInitCompleted(shard);
@@ -67,6 +78,7 @@ struct TShardOptions {
     TString TilingJson;
     bool DeferredLoading = true;
     bool DecimalKey = false;
+    bool WithTtl = false;
 };
 
 TestTableDescription MakeTable(const TShardOptions& shardOptions) {
@@ -123,6 +135,11 @@ public:
             auto* table = init->AddTables();
             TSchemeShardLocalPathId::FromRawValue(TableId + i).ToProto(*table);
             TTestSchema::InitSchema(Table.Schema, Table.Pk, {}, table->MutableSchema());
+            if (shardOptions.WithTtl) {
+                TTestSchema::TTableSpecials specials;
+                specials.SetTtl(TDuration::Days(365));
+                TTestSchema::InitTiersAndTtl(specials, table->MutableTtlSettings());
+            }
             if (shardOptions.InMemMetadata) {
                 table->MutableSchema()->MutableOptions()->MutableMetadataManagerConstructor()->SetClassName("in_mem");
             }
@@ -356,6 +373,19 @@ public:
 }   // namespace
 
 Y_UNIT_TEST_SUITE(TColumnShardDeferredPortionLoading) {
+    Y_UNIT_TEST(DeferredLoadRegistersOptimizedPortionsWithTiering) {
+        TShardWithPortions shard({ .TilingJson = R"({"accumulator_portion_size_limit":1})", .WithTtl = true });
+        shard.AllowBatches(0);
+        shard.Reboot();
+        shard.Controller->OptimizedEvictionChecks = 0;
+        shard.Controller->UnoptimizedEvictionChecks = 0;
+
+        shard.AllowBatches(std::nullopt);
+        shard.WaitBatchesLoaded(3);
+        UNIT_ASSERT_VALUES_EQUAL(shard.Controller->UnoptimizedEvictionChecks, 0);
+        UNIT_ASSERT(shard.Controller->OptimizedEvictionChecks > 0);
+    }
+
     Y_UNIT_TEST(LoadsEveryPortionWhileMediatorTimeIsUnavailable) {
         TShardWithPortions shard;
         TBlockEvents<TEvMediatorTimecast::TEvSubscribeReadStepResult> coordinatorReplies(shard.Runtime);

@@ -76,13 +76,13 @@ void TGranuleMeta::OnAddCommittedPortion(const std::shared_ptr<TPortionInfo>& po
     }
     if (!portion->HasRemoveSnapshot()) {
         PortionsIndex.AddPortion(portion);
-        // a loaded portion goes to the optimizer together with the rest of its batch
+        // Loaded portions are registered with the optimizer and actualizer by batch.
         if (!onLoad) {
             OptimizerPlanner->StartModificationGuard().AddPortion(portion);
-        }
-        if (ActualizationIndex->IsStarted()) {
-            NActualizer::TAddExternalContext context(HasAppData() ? AppDataVerified().TimeProvider->Now() : TInstant::Now(), Portions);
-            ActualizationIndex->AddPortion(portion, context);
+            if (ActualizationIndex->IsStarted()) {
+                NActualizer::TAddExternalContext context(HasAppData() ? AppDataVerified().TimeProvider->Now() : TInstant::Now(), Portions);
+                ActualizationIndex->AddPortion(portion, context);
+            }
         }
     }
     if (!onLoad && LoadedKeyRanges.CoversAll()) {
@@ -220,6 +220,12 @@ std::vector<std::shared_ptr<TPortionInfo>> TGranuleMeta::AddPortionsLoadedInBatc
         }
     }
     AddPortionsToOptimizer(active);
+    if (ActualizationIndex->IsStarted()) {
+        NActualizer::TAddExternalContext context(HasAppData() ? AppDataVerified().TimeProvider->Now() : TInstant::Now(), Portions);
+        for (const auto& portion : active) {
+            ActualizationIndex->AddPortion(portion, context);
+        }
+    }
     SetLoadedKeyRanges(std::move(loadedKeyRanges));
     if (!firstBatch && LoadedKeyRanges.CoversAll()) {
         OptimizerPlanner->OnAllPortionsLoadedInBatches();

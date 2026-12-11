@@ -4,6 +4,7 @@
 #include "service.h"
 
 #include <ydb/core/scheme/scheme_pathid.h>
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/replication/common/schema_change.h>
 
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
@@ -1415,7 +1416,6 @@ class TServiceFixture {
 
 public:
     TServiceFixture() {
-        Runtime.SetFastSimulatedTime(false);
         Runtime.Send(new IEventHandle(Service, Controller, new TEvService::TEvHandshake(42, 1)), 0, true);
         UNIT_ASSERT(Runtime.GrabEdgeEvent<TEvService::TEvStatus>(Controller, TDuration::Seconds(30)));
     }

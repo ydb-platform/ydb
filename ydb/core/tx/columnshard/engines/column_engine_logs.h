@@ -190,10 +190,6 @@ public:
     std::shared_ptr<TCleanupTablesColumnEngineChanges> StartCleanupTables(
         const THashSet<TInternalPathId>& pathsToDrop, const std::shared_ptr<NDataLocks::TManager>& dataLocksManager) noexcept override;
 
-    bool IsActualizationStarted() const {
-        return ActualizationStarted;
-    }
-
     NActualizer::TTieringProcessContext CreateActualizationContext(const std::shared_ptr<NDataLocks::TManager>& locks, ui64 memoryLimit) const;
     std::vector<std::shared_ptr<TTTLColumnEngineChanges>> StartTtl(const THashMap<TInternalPathId, TTiering>& pathEviction,
         const std::shared_ptr<NDataLocks::TManager>& locksManager, const ui64 memoryUsageLimit) noexcept override;
@@ -291,15 +287,37 @@ public:
         GetGranulePtrVerified(portion->GetPathId())->ModifyPortionOnComplete(portion, modifier);
     }
 
-    void SetOnPortionErased(std::function<void(ui64, TColumnEngineChanges&)> callback) {
-        OnPortionErased = std::move(callback);
+    using TChangesFinishedCallback = std::function<void(const TColumnEngineChanges&, const TActorContext&)>;
+
+    void SetOnChangesFinished(TChangesFinishedCallback callback) {
+        OnChangesFinishedCallback = std::move(callback);
+    }
+
+    void OnChangesFinished(const TColumnEngineChanges& changes, const TActorContext& ctx) const {
+        // The subscriber can unsubscribe while handling the last cleanup.
+        if (auto callback = OnChangesFinishedCallback) {
+            callback(changes, ctx);
+        }
+    }
+
+    using TInsertedPortionResolvedCallback = std::function<void(ui64)>;
+
+    void SetOnInsertedPortionResolved(TInsertedPortionResolvedCallback callback) {
+        OnInsertedPortionResolvedCallback = std::move(callback);
+    }
+
+    void OnInsertedPortionResolved(ui64 portionId) const {
+        if (auto callback = OnInsertedPortionResolvedCallback) {
+            callback(portionId);
+        }
     }
 
     void AppendPortion(const std::shared_ptr<TPortionDataAccessor>& portionInfo);
     void AppendPortion(const std::shared_ptr<TPortionInfo>& portionInfo);
 
 private:
-    std::function<void(ui64, TColumnEngineChanges&)> OnPortionErased;
+    TChangesFinishedCallback OnChangesFinishedCallback;
+    TInsertedPortionResolvedCallback OnInsertedPortionResolvedCallback;
     ui64 TabletId;
     std::map<TInstant, std::vector<TPortionInfo::TConstPtr>> CleanupPortions;
     std::shared_ptr<NColumnShard::TShardDataStats> DataStats;
@@ -310,7 +328,7 @@ private:
     bool Loaded = false;
 
 private:
-    bool ErasePortion(const TPortionInfo& portionInfo, TColumnEngineChanges& changes);
+    bool ErasePortion(const TPortionInfo& portionInfo);
 
     template <class TPortionPtr>
     void RegisterPortion(const TPortionPtr& portion) {

@@ -807,7 +807,7 @@ void TColumnEngineForLogs::AppendPortion(const std::shared_ptr<TPortionDataAcces
     SignalCounters.OnPortionAdded((TAppData::TimeProvider->Now() - appendPortionStart));
 }
 
-bool TColumnEngineForLogs::ErasePortion(const TPortionInfo& portionInfo, TColumnEngineChanges& changes) {
+bool TColumnEngineForLogs::ErasePortion(const TPortionInfo& portionInfo) {
     const ui64 portion = portionInfo.GetPortionId();
     auto& spg = MutableGranuleVerified(portionInfo.GetPathId());
     auto p = spg.GetPortionOptional(portion);
@@ -819,9 +819,6 @@ bool TColumnEngineForLogs::ErasePortion(const TPortionInfo& portionInfo, TColumn
         return false;
     } else {
         Y_ABORT_UNLESS(spg.ErasePortion(portion));
-        if (OnPortionErased) {
-            OnPortionErased(portion, changes);
-        }
         return true;
     }
 }

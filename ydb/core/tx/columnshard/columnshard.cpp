@@ -356,7 +356,6 @@ void TColumnShard::Handle(TEvPrivate::TEvPingSnapshotsUsage::TPtr& /*ev*/, const
 }
 
 void TColumnShard::Handle(TEvPrivate::TEvPeriodicWakeup::TPtr& ev, const TActorContext& ctx) {
-    MoveDataCoordinator->RequestStep(ctx);
     if (ev->Get()->Manual) {
         YDB_LOG_DEBUG("",
             {"event", "TEvPrivate::TEvPeriodicWakeup::MANUAL"},

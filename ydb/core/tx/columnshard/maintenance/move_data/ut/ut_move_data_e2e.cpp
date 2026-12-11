@@ -166,14 +166,6 @@ public:
         flags.SetEnableColumnshardCutHistory(true);
         flags.SetEnableColumnshardCutHistorySending(true);
 
-        auto previous = Runtime.SetScheduledEventFilter({});
-        Runtime.SetScheduledEventFilter(
-            [previous](TTestActorRuntimeBase& r, TAutoPtr<IEventHandle>& event, TDuration delay, TInstant& deadline) {
-                if (event->HasEvent() && dynamic_cast<TEvFindEmptyHistoryIntervals::TEvContinue*>(event->GetBase())) {
-                    return false;
-                }
-                return previous(r, event, delay, deadline);
-            });
         bool cut = false;
         auto observer = Runtime.AddObserver<TEvTablet::TEvCutTabletHistory>([&](auto& ev) {
             const auto& request = ev->Get()->Record;
@@ -290,6 +282,15 @@ private:
         Runtime.SetScheduledLimit(10'000);
         TTester::Setup(Runtime, { new NFake::TProxyDS(TGroupId::FromValue(0)), OldGroupProxy, NewGroupProxy, MidGroupProxy,
                                     new NFake::TProxyDS(TGroupId::FromValue(Max<ui32>())) });
+        auto previous = Runtime.SetScheduledEventFilter({});
+        Runtime.SetScheduledEventFilter(
+            [previous](TTestActorRuntimeBase& r, TAutoPtr<IEventHandle>& event, TDuration delay, TInstant& deadline) {
+                if (event->HasEvent() && (dynamic_cast<TEvFindEmptyHistoryIntervals::TEvContinue*>(event->GetBase()) ||
+                                             dynamic_cast<TEvMoveData::TEvRetryPortionRewrites*>(event->GetBase()))) {
+                    return false;
+                }
+                return previous(r, event, delay, deadline);
+            });
         Runtime.GetAppData().FeatureFlags.SetEnableColumnshardMoveData(moveDataEnabled);
         // A controller the test registered before the runtime came up is adopted, as TWaitCompactionController requires.
         if (NYDBTest::TControllers::GetControllerAs<NYDBTest::NColumnShard::TController>()) {
@@ -364,7 +365,7 @@ ui64 RunMoveWithPreparedWrite(const bool commit) {
         f.CancelProposedCommit(3);
     }
     f.Write(4, 1001, 1002);
-    const auto response = f.DriveGate(150);
+    const auto response = f.WaitForCleanupAndResponse(150);
     UNIT_ASSERT_C(response, "no TEvMoveDataResponse after the write " << (commit ? "committed" : "aborted"));
     f.AssertSuccess(response);
     // Write 4 lands in the plan step ReadRows skips; only a committed prepared write adds its ten rows.
@@ -411,6 +412,21 @@ Y_UNIT_TEST_SUITE(TColumnShardMoveDataE2E) {
         f.AssertSuccess(next);
         f.Write(2, 1000, 1001);
         UNIT_ASSERT_VALUES_EQUAL(f.ReadRows(), 1000u);
+    }
+
+    Y_UNIT_TEST(RewriteReportsNotEnoughSpaceOnYellowStop) {
+        TMoveDataFixture f;
+        f.WriteAndReassignPastData();
+        f.Controller->DisableBackground(EBackground::Compaction);
+        f.Controller->DisableBackground(EBackground::TTL);
+        f.NewGroupProxy->SetStorageStatusFlags(
+            TStorageStatusFlags(NKikimrBlobStorage::StatusIsValid | NKikimrBlobStorage::StatusDiskSpaceYellowStop));
+        f.Write(2, 1000, 1001);
+        f.StartMove();
+        const auto response = f.Runtime.GrabEdgeEvent<TEvTablet::TEvMoveDataResponse>(f.Sender, TDuration::Seconds(10));
+        UNIT_ASSERT(response);
+        UNIT_ASSERT_VALUES_EQUAL(
+            static_cast<int>(response->Get()->Record.GetStatus()), static_cast<int>(NKikimrTabletBase::TEvMoveDataResponse::NotEnoughSpace));
     }
 
     Y_UNIT_TEST(RestartIgnoresAnUndeliveredScanBatch) {

@@ -27,7 +27,6 @@
 #include <util/stream/str.h>
 
 #include <compare>
-#include <functional>
 
 namespace NKikimr::NTabletFlatExecutor {
 class TTransactionContext;
@@ -281,7 +280,6 @@ class TColumnEngineChanges: public TMoveOnly {
 private:
     std::shared_ptr<NDataLocks::TManager::TGuard> LockGuard;
     TString AbortedReason;
-    std::function<void(const TActorContext&)> OnWriteIndexCompleteCallback;
     const TString TaskIdentifier = TGUID::CreateTimebased().AsGuidString();
     std::shared_ptr<const TAtomicCounter> ActivityFlag;
     NCounters::TStateSignalsOperator<NChanges::EStage>::TGuard StateGuard;
@@ -367,16 +365,6 @@ public:
 
     virtual bool NeedDiskWriteLimiter() const {
         return false;
-    }
-
-    void SetOnWriteIndexComplete(std::function<void(const TActorContext&)> callback) {
-        OnWriteIndexCompleteCallback = std::move(callback);
-    }
-
-    void OnWriteIndexComplete(const TActorContext& ctx) {
-        if (OnWriteIndexCompleteCallback) {
-            OnWriteIndexCompleteCallback(ctx);
-        }
     }
 
     void OnFinish(NColumnShard::TColumnShard& self, TChangesFinishContext& context);

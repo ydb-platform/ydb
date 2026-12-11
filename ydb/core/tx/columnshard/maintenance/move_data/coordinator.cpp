@@ -3,6 +3,7 @@
 
 #include <ydb/core/tx/columnshard/blobs_action/abstract/storages_manager.h>
 #include <ydb/core/tx/columnshard/columnshard_impl.h>
+#include <ydb/core/tx/columnshard/engines/changes/cleanup_portions.h>
 #include <ydb/core/tx/columnshard/engines/column_engine_logs.h>
 #include <ydb/core/tx/columnshard/engines/storage/actualizer/move/move.h>
 #include <ydb/core/tx/columnshard/hooks/abstract/abstract.h>
@@ -17,48 +18,75 @@ TMoveDataCoordinator& TMoveDataCoordinator::Get(TColumnShard& shard) {
     return *shard.MoveDataCoordinator;
 }
 
-bool TMoveDataCoordinator::HasPendingPortions() const {
-    return State->Pending || State->Portions.ReadyCount() || State->Portions.UncommittedCount();
+void TMoveDataCoordinator::OnChangesFinished(const NOlap::TColumnEngineChanges& changes, const TActorContext& ctx) {
+    AFL_VERIFY(State->Phase == EPhase::ProcessingPortions);
+    if (const auto* ttl = dynamic_cast<const NOlap::TTTLColumnEngineChanges*>(&changes)) {
+        State->RewriteTaskIds.erase(changes.GetTaskIdentifier());
+        if (changes.IsAborted()) {
+            TryStartPortionRewrites(ctx);
+            return;
+        }
+        for (const auto& [address, _] : ttl->GetPortionsToRemove().GetPortions()) {
+            const ui64 id = address.GetPortionId();
+            State->Portions.OnRetired(id);
+        }
+        TryStartPortionRewrites(ctx);
+        TryTransitFromProcessingPortions(ctx);
+    } else if (const auto* cleanup = dynamic_cast<const NOlap::TCleanupPortionsColumnEngineChanges*>(&changes)) {
+        if (changes.IsAborted()) {
+            return;
+        }
+        for (const auto& portion : cleanup->GetPortionsToDrop()) {
+            const ui64 id = portion->GetPortionId();
+            State->Portions.OnErased(id);
+        }
+        TryTransitFromProcessingPortions(ctx);
+    }
 }
 
-void TMoveDataCoordinator::OnPortionErased(ui64 portionId, NOlap::TColumnEngineChanges& cleanup) {
-    if (!State->Portions.Remove(portionId)) {
+void TMoveDataCoordinator::TryTransitFromProcessingPortions(const TActorContext& ctx) {
+    AFL_VERIFY(State->Phase == EPhase::ProcessingPortions);
+    if (State->UnclassifiedPortionCount || !State->Portions.Empty()) {
+        ReportProgress();
         return;
     }
-    if (!HasPendingPortions()) {
-        // Cleanup publishes blob deletions later in the same WriteIndex completion.
-        State->Phase = EPhase::WaitingForWriteIndexComplete;
-        cleanup.SetOnWriteIndexComplete([this](const TActorContext& ctx) {
-            OnCleanupWriteIndexComplete(ctx);
-        });
-    } else {
-        RequestStep(Self->ActorContext());
-    }
+    UnsubscribeFromChanges();
+    State->Phase = EPhase::WaitingForSharedBlobs;
+    TryTransitFromWaitingForSharedBlobs(ctx);
 }
 
-void TMoveDataCoordinator::OnCleanupWriteIndexComplete(const TActorContext& ctx) {
-    Self->MutableIndexAs<NOlap::TColumnEngineForLogs>().SetOnPortionErased({});
-    State->Phase = EPhase::ReadyToCheckDeletes;
-    if (GetCompletionBlocker() == ECompletionBlocker::None) {
-        StartWaitingForGC();
-    }
-    RequestStep(ctx);
-}
-
-void TMoveDataCoordinator::StartWaitingForGC() {
-    if (State->Request.Groups.empty()) {
-        State->Phase = EPhase::BlobsCollected;
+void TMoveDataCoordinator::TryTransitFromWaitingForSharedBlobs(const TActorContext& ctx) {
+    AFL_VERIFY(State->Phase == EPhase::WaitingForSharedBlobs);
+    if (HasSharedBlobs()) {
+        static constexpr auto SharedBlobsRetryDelay = TDuration::Seconds(5);
+        ctx.Schedule(SharedBlobsRetryDelay, new TEvMoveData::TEvRecheckSharedBlobs());
+        ReportProgress();
         return;
     }
+    if (ShouldCollectPendingBlobDeletes()) {
+        CollectPendingBlobDeletes();
+        // A running task has already extracted its deletes from the manager.
+        if (!State->PendingBlobDeletes.empty() || Self->GetStoragesManager()->GetDefaultOperator()->IsGCInProgress()) {
+            State->Phase = EPhase::WaitingForGC;
+            ReportProgress();
+            return;
+        }
+    }
+    State->Phase = EPhase::WaitingForVacuum;
+    TryFinishAfterVacuum(ctx);
+}
+
+bool TMoveDataCoordinator::ShouldCollectPendingBlobDeletes() const {
+    return !State->Request.Groups.empty();
+}
+
+void TMoveDataCoordinator::CollectPendingBlobDeletes() {
     const auto& storage = Self->GetStoragesManager()->GetDefaultOperator();
     for (const auto& [blob, _] : storage->GetBlobsToDelete()) {
         if (blob.GetLogoBlobId().TabletID() == Self->TabletID() && State->Request.Groups.contains(blob.GetDsGroup())) {
             State->PendingBlobDeletes.insert(blob);
         }
     }
-    // A running task has already extracted its deletes from the manager.
-    const bool wait = !State->PendingBlobDeletes.empty() || storage->IsGCInProgress();
-    State->Phase = wait ? EPhase::WaitingForGC : EPhase::BlobsCollected;
 }
 
 void TMoveDataCoordinator::OnGCTaskFinished(const TActorContext& ctx) {
@@ -72,8 +100,8 @@ void TMoveDataCoordinator::OnGCTaskFinished(const TActorContext& ctx) {
         });
     }
     if (State->PendingBlobDeletes.empty()) {
-        State->Phase = EPhase::BlobsCollected;
-        RequestStep(ctx);
+        State->Phase = EPhase::WaitingForVacuum;
+        ctx.Send(Self->SelfId(), new TEvMoveData::TEvCheckVacuumCompletion());
     }
 }
 
@@ -86,15 +114,18 @@ void TMoveDataCoordinator::TryStartNextRequest(const TActorContext& ctx) {
     if (!AllPortionsLoaded || Requests.empty() || State) {
         return;
     }
+    ++RequestId;
     State.emplace();
     State->Request = std::move(Requests.front());
     Requests.pop_front();
+    State->Phase = EPhase::Started;
     Self->Counters.GetCSCounters().OnMoveDataStarted();
     Self->Executor()->StartMoveDataVacuumFromOwner();
+    State->Phase = EPhase::ProcessingPortions;
     if (Self->HasIndex() && !State->Request.Groups.empty()) {
         StartScan(ctx);
     }
-    RequestStep(ctx);
+    TryTransitFromProcessingPortions(ctx);
 }
 
 void TMoveDataCoordinator::OnAllPortionsLoaded(const TActorContext& ctx) {
@@ -102,9 +133,17 @@ void TMoveDataCoordinator::OnAllPortionsLoaded(const TActorContext& ctx) {
     TryStartNextRequest(ctx);
 }
 
+void TMoveDataCoordinator::UnsubscribeFromChanges() {
+    if (Self->HasIndex() && !State->Request.Groups.empty()) {
+        auto& index = Self->MutableIndexAs<NOlap::TColumnEngineForLogs>();
+        index.SetOnChangesFinished({});
+        index.SetOnInsertedPortionResolved({});
+    }
+}
+
 void TMoveDataCoordinator::Stop(const TActorContext& ctx) {
-    if (IsActive() && Self->HasIndex() && !State->Request.Groups.empty()) {
-        Self->MutableIndexAs<NOlap::TColumnEngineForLogs>().SetOnPortionErased({});
+    if (State && State->Phase == EPhase::ProcessingPortions) {
+        UnsubscribeFromChanges();
     }
     if (State && State->ScanActor) {
         ctx.Send(State->ScanActor, new TEvents::TEvPoisonPill());
@@ -114,8 +153,13 @@ void TMoveDataCoordinator::Stop(const TActorContext& ctx) {
 
 void TMoveDataCoordinator::StartScan(const TActorContext& ctx) {
     auto& index = Self->MutableIndexAs<NOlap::TColumnEngineForLogs>();
-    index.SetOnPortionErased([this](ui64 portionId, NOlap::TColumnEngineChanges& cleanup) {
-        OnPortionErased(portionId, cleanup);
+    index.SetOnChangesFinished([this](const NOlap::TColumnEngineChanges& changes, const TActorContext& ctx) {
+        OnChangesFinished(changes, ctx);
+    });
+    index.SetOnInsertedPortionResolved([this](ui64 portionId) {
+        if (State->Portions.OnInsertedPortionResolved(portionId)) {
+            TryStartPortionRewrites(Self->ActorContext());
+        }
     });
     std::vector<TMoveDataScanPortion> portions;
     const auto append = [&](const auto& source) {
@@ -130,8 +174,8 @@ void TMoveDataCoordinator::StartScan(const TActorContext& ctx) {
         append(granule->GetPortions());
         append(granule->GetInsertedPortions());
     }
-    State->Pending = portions.size();
-    if (State->Pending) {
+    State->UnclassifiedPortionCount = portions.size();
+    if (State->UnclassifiedPortionCount) {
         State->ScanActor = ctx.Register(CreateMoveDataScan(Self->SelfId(), std::move(portions), State->Request.Groups,
                                             NYDBTest::TControllers::GetColumnShardController()->GetMetadataRequestSoftMemoryLimit()),
             TMailboxType::HTSwap, AppDataVerified().BatchPoolId);
@@ -148,14 +192,16 @@ void TMoveDataCoordinator::OnBatch(TEvMoveData::TEvBatch::TPtr& ev, const TActor
     const auto visit = [&](const TMoveDataScanPortion& item, bool missing) {
         const auto granule = index.GetGranuleOptional(item.PathId);
         const auto portion = granule ? granule->GetPortionOptional(item.PortionId, false) : nullptr;
-        const bool inserted = granule && granule->HasInsertedPortion(item.PortionId);
-        if (portion) {
-            if (missing) {
-                next->Retry.push_back(item);
-            } else {
-                State->Portions.Add(portion, !inserted);
-            }
+        if (!portion) {
+            return;
         }
+        if (missing) {
+            next->Retry.push_back(item);
+            return;
+        }
+
+        const bool inserted = granule->HasInsertedPortion(item.PortionId);
+        State->Portions.Add(portion, inserted);
     };
     for (const auto& item : batch.Matches) {
         visit(item, false);
@@ -165,135 +211,132 @@ void TMoveDataCoordinator::OnBatch(TEvMoveData::TEvBatch::TPtr& ev, const TActor
     }
     const size_t missingWithoutRetry = batch.Missing.size() - next->Retry.size();
     const size_t classified = batch.Expired + batch.Matches.size() + batch.Rejected + missingWithoutRetry;
-    AFL_VERIFY(State->Pending >= classified);
-    State->Pending -= classified;
+    AFL_VERIFY(State->UnclassifiedPortionCount >= classified);
+    State->UnclassifiedPortionCount -= classified;
     Self->Counters.GetCSCounters().OnMoveDataPortionsRejected(batch.Rejected);
     ctx.Send(State->ScanActor, next.release());
-    if (!State->Pending) {
+    if (!State->UnclassifiedPortionCount) {
         State->ScanActor = {};
     }
-    RequestStep(ctx);
+    TryStartPortionRewrites(ctx);
+    TryTransitFromProcessingPortions(ctx);
 }
 
-void TMoveDataCoordinator::RequestStep(const TActorContext& ctx) {
-    if (State && State->Phase != EPhase::WaitingForGC && !PokeScheduled) {
-        PokeScheduled = true;
-        ctx.Send(Self->SelfId(), new TEvMoveData::TEvPoke());
+void TMoveDataCoordinator::OnRetryPortionRewrites(const TEvMoveData::TEvRetryPortionRewrites& retry, const TActorContext& ctx) {
+    if (State && State->Phase == EPhase::ProcessingPortions && retry.RequestId == RequestId &&
+        State->Portions.RequeueForRetry(retry.PortionIds)) {
+        TryStartPortionRewrites(ctx);
     }
 }
 
 void TMoveDataCoordinator::OnVacuumCompleted(const TActorContext& ctx) {
     State->VacuumCompleted = true;
-    RequestStep(ctx);
+    if (State->Phase == EPhase::WaitingForVacuum || State->Phase == EPhase::Finished) {
+        // The executor clears its vacuum flag after this callback returns.
+        ctx.Send(Self->SelfId(), new TEvMoveData::TEvCheckVacuumCompletion());
+    }
 }
 
-TMoveDataCoordinator::ECompletionBlocker TMoveDataCoordinator::GetCompletionBlocker() const {
-    if (!State->VacuumCompleted) {
-        return ECompletionBlocker::Vacuum;
+void TMoveDataCoordinator::OnCheckVacuumCompletion(const TActorContext& ctx) {
+    if (State && State->Phase == EPhase::Finished && State->VacuumCompleted) {
+        State.reset();
+        TryStartNextRequest(ctx);
+    } else if (State && State->Phase == EPhase::WaitingForVacuum) {
+        TryFinishAfterVacuum(ctx);
     }
-    if (State->Phase == EPhase::ProcessingPortions || State->Phase == EPhase::WaitingForWriteIndexComplete) {
-        return ECompletionBlocker::Portions;
-    }
+}
+
+bool TMoveDataCoordinator::HasSharedBlobs() const {
     const auto& sharedBlobs = Self->GetStoragesManager()->GetDefaultOperator()->GetSharedBlobs();
     AFL_VERIFY(sharedBlobs);
-    if (sharedBlobs->HasBlobsForGroups(State->Request.Groups)) {
-        return ECompletionBlocker::SharedBlobs;
-    }
-    if (State->Phase == EPhase::WaitingForGC) {
-        return ECompletionBlocker::PendingBlobDeletes;
-    }
-    return ECompletionBlocker::None;
+    return sharedBlobs->HasBlobsForGroups(State->Request.Groups);
 }
 
-void TMoveDataCoordinator::ReportProgress(ECompletionBlocker blocker) {
+void TMoveDataCoordinator::TryFinishAfterVacuum(const TActorContext& ctx) {
+    AFL_VERIFY(State->Phase == EPhase::WaitingForVacuum);
+    if (!State->VacuumCompleted) {
+        ReportProgress();
+        return;
+    }
+    if (HasSharedBlobs()) {
+        State->Phase = EPhase::WaitingForSharedBlobs;
+        TryTransitFromWaitingForSharedBlobs(ctx);
+        return;
+    }
+    YDB_LOG_INFO("MoveData gate passed", {"tabletId", Self->TabletID()});
+    ReplyAndFinish(NKikimrTabletBase::TEvMoveDataResponse::Success, ctx);
+}
+
+void TMoveDataCoordinator::ReportProgress() {
     Self->Counters.GetCSCounters().OnMoveDataGateChecked();
-    Self->Counters.GetCSCounters().OnMoveDataQueues(State->Pending, State->Portions.ReadyCount() - State->Portions.StartedCount(),
-        State->Portions.StartedCount(), State->Portions.UncommittedCount());
-    switch (blocker) {
-        case ECompletionBlocker::None:
+    switch (State->Phase) {
+        case EPhase::Inited:
+        case EPhase::Started:
+            AFL_VERIFY(false);
             break;
-        case ECompletionBlocker::PendingBlobDeletes:
-            YDB_LOG_DEBUG("MoveData gate waits for blob deletions", {"tabletId", Self->TabletID()});
+        case EPhase::Finished:
             break;
-        case ECompletionBlocker::Vacuum:
+        case EPhase::WaitingForGC:
+            YDB_LOG_DEBUG("MoveData gate waits for GC", {"tabletId", Self->TabletID()});
+            break;
+        case EPhase::WaitingForVacuum:
             Self->Counters.GetCSCounters().OnMoveDataGateBlockedByVacuum();
             break;
-        case ECompletionBlocker::Portions:
+        case EPhase::ProcessingPortions:
             Self->Counters.GetCSCounters().OnMoveDataGateBlockedByPortions();
-            if (State->Portions.UncommittedCount()) {
-                YDB_LOG_INFO("MoveData gate waits for uncommitted writes", {"tabletId", Self->TabletID()}, {"uncommitted", State->Portions.UncommittedCount()});
+            if (const auto count = State->Portions.GetWritesAwaitingResolution()) {
+                YDB_LOG_INFO("MoveData gate waits for write resolution", {"tabletId", Self->TabletID()}, {"writesAwaitingResolution", count});
             }
             break;
-        case ECompletionBlocker::SharedBlobs:
+        case EPhase::WaitingForSharedBlobs:
             Self->Counters.GetCSCounters().OnMoveDataGateBlockedByShared();
             YDB_LOG_INFO("MoveData gate waits for shared blobs", {"tabletId", Self->TabletID()});
             break;
     }
 }
 
-void TMoveDataCoordinator::FinishMigration(const TActorContext& ctx) {
-    YDB_LOG_INFO("MoveData gate passed", {"tabletId", Self->TabletID()});
-
-    ctx.Send(State->Request.Sender, new TEvTablet::TEvMoveDataResponse(Self->TabletID(), NKikimrTabletBase::TEvMoveDataResponse::Success));
-    Self->Counters.GetCSCounters().OnMoveDataFinished();
-    Stop(ctx);
-    State.reset();
-    TryStartNextRequest(ctx);
+void TMoveDataCoordinator::OnWriteIndexOutOfSpace(const NOlap::TColumnEngineChanges& changes, const TActorContext& ctx) {
+    if (State && State->Phase == EPhase::ProcessingPortions && State->RewriteTaskIds.contains(changes.GetTaskIdentifier())) {
+        Stop(ctx);
+        ReplyAndFinish(NKikimrTabletBase::TEvMoveDataResponse::NotEnoughSpace, ctx);
+    }
 }
 
-void TMoveDataCoordinator::StartPortionRewrites() {
-    auto& index = Self->MutableIndexAs<NOlap::TColumnEngineForLogs>();
-    auto batch = State->Portions.NextBatch(MaxMoveDataPortionsPerBatch, [&](const NOlap::TPortionInfo& portion) {
-        const auto granule = index.GetGranuleOptional(portion.GetPathId());
-        return granule && granule->HasInsertedPortion(portion.GetPortionId());
-    });
-    if (batch.empty() || !index.IsActualizationStarted() ||
+void TMoveDataCoordinator::ReplyAndFinish(NKikimrTabletBase::TEvMoveDataResponse::EStatus status, const TActorContext& ctx) {
+    State->Phase = EPhase::Finished;
+    if (status == NKikimrTabletBase::TEvMoveDataResponse::Success) {
+        ReportProgress();
+    }
+    ctx.Send(State->Request.Sender, new TEvTablet::TEvMoveDataResponse(Self->TabletID(), status));
+    Self->Counters.GetCSCounters().OnMoveDataFinished();
+    if (State->VacuumCompleted) {
+        State.reset();
+        TryStartNextRequest(ctx);
+    }
+}
+
+void TMoveDataCoordinator::TryStartPortionRewrites(const TActorContext& ctx) {
+    if (!State->Portions.HasRewriteCandidates() ||
         !NYDBTest::TControllers::GetColumnShardController()->IsBackgroundEnabled(NYDBTest::ICSController::EBackground::MoveData)) {
         return;
     }
+    auto& index = Self->MutableIndexAs<NOlap::TColumnEngineForLogs>();
+    auto portions = State->Portions.NextBatch(MaxMoveDataPortionsPerBatch);
+    if (portions.empty()) {
+        return;
+    }
     auto tasks = index.CreateActualizationContext(Self->DataLocksManager, AppDataVerified().ColumnShardConfig.GetTieringsMemoryLimit());
-    auto changes = NOlap::NActualizer::TMoveDataActualizer::BuildTasks(tasks, batch, index.GetVersionedIndex());
-    for (const auto& change : changes) {
-        change->SetOnWriteIndexComplete([this](const TActorContext& ctx) {
-            RequestStep(ctx);
-        });
-        for (const auto& portion : change->GetPortionsToAccess()) {
-            State->Portions.MarkStarted(portion->GetPortionId());
+    auto result = NOlap::NActualizer::TMoveDataActualizer::BuildTasks(tasks, portions, index.GetVersionedIndex());
+    if (!result.LockedPortionIds.empty()) {
+        State->Portions.DeferLocked(result.LockedPortionIds);
+        static constexpr auto RewriteRetryDelay = TDuration::Seconds(5);
+        ctx.Schedule(RewriteRetryDelay, new TEvMoveData::TEvRetryPortionRewrites(RequestId, std::move(result.LockedPortionIds)));
+    }
+    if (!result.Tasks.empty()) {
+        for (const auto& task : result.Tasks) {
+            State->RewriteTaskIds.insert(task->GetTaskIdentifier());
         }
-    }
-    if (!changes.empty()) {
-        Self->StartTtlChanges(std::move(changes));
-    }
-}
-
-void TMoveDataCoordinator::RunMigrationStep(const TActorContext& ctx) {
-    if (State->Phase == EPhase::ProcessingPortions) {
-        if (!HasPendingPortions()) {
-            if (Self->HasIndex()) {
-                Self->MutableIndexAs<NOlap::TColumnEngineForLogs>().SetOnPortionErased({});
-            }
-            State->Phase = EPhase::ReadyToCheckDeletes;
-        } else if (State->Portions.ReadyCount() || State->Portions.UncommittedCount()) {
-            StartPortionRewrites();
-        }
-    }
-    auto blocker = GetCompletionBlocker();
-    if (blocker == ECompletionBlocker::None && State->Phase == EPhase::ReadyToCheckDeletes) {
-        StartWaitingForGC();
-        if (State->Phase == EPhase::WaitingForGC) {
-            blocker = ECompletionBlocker::PendingBlobDeletes;
-        }
-    }
-    ReportProgress(blocker);
-    if (blocker == ECompletionBlocker::None) {
-        FinishMigration(ctx);
-    }
-}
-
-void TMoveDataCoordinator::OnPoke(const TActorContext& ctx) {
-    PokeScheduled = false;
-    if (State) {
-        RunMigrationStep(ctx);
+        Self->StartTtlChanges(std::move(result.Tasks));
     }
 }
 

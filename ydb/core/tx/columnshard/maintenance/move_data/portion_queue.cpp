@@ -4,53 +4,102 @@
 
 namespace NKikimr::NColumnShard {
 
-void TPortionQueue::Add(const NOlap::TPortionInfo::TConstPtr& portion, bool committed) {
-    auto it = Entries.insert(Entries.end(), { portion, committed });
-    AFL_VERIFY(IteratorByPortionId.emplace(portion->GetPortionId(), it).second);
-    Uncommitted += !committed;
-}
-
-bool TPortionQueue::Remove(ui64 id) {
-    auto it = IteratorByPortionId.find(id);
-    if (it != IteratorByPortionId.end()) {
-        Uncommitted -= !it->second->Committed;
-        Started -= it->second->Started;
-        Entries.erase(it->second);
-        IteratorByPortionId.erase(it);
-        return true;
+void TPortionQueue::Add(const NOlap::TPortionInfo::TConstPtr& portion, bool inserted) {
+    const auto id = portion->GetPortionId();
+    auto [it, added] = Entries.emplace(id, TEntry{ EState::WaitingForCleanup, {}, RewriteQueue.end() });
+    AFL_VERIFY(added);
+    if (!inserted && portion->HasRemoveSnapshot()) {
+        return;
     }
-    return false;
-}
-
-void TPortionQueue::MarkStarted(ui64 id) {
-    auto& entry = *IteratorByPortionId.at(id);
-    if (!entry.Started) {
-        entry.Started = true;
-        ++Started;
+    auto& entry = it->second;
+    entry.State = inserted ? EState::AwaitingWriteResolution : EState::ReadyToRewrite;
+    entry.Portion = portion;
+    if (inserted) {
+        ++WritesAwaitingResolution;
+    } else {
+        entry.Position = RewriteQueue.insert(RewriteQueue.end(), id);
     }
 }
 
-std::vector<NOlap::TPortionInfo::TConstPtr> TPortionQueue::NextBatch(
-    size_t limit, const std::function<bool(const NOlap::TPortionInfo&)>& isInserted) {
-    std::vector<NOlap::TPortionInfo::TConstPtr> batch;
-    const auto count = Min(limit, Entries.size());
-    batch.reserve(count);
+bool TPortionQueue::OnInsertedPortionResolved(ui64 id) {
+    auto* entry = Entries.FindPtr(id);
+    if (!entry || entry->State != EState::AwaitingWriteResolution) {
+        return false;
+    }
+    if (entry->Portion->HasRemoveSnapshot()) {
+        WaitForCleanup(*entry);
+        return false;
+    }
+    --WritesAwaitingResolution;
+    entry->State = EState::ReadyToRewrite;
+    entry->Position = RewriteQueue.insert(RewriteQueue.begin(), id);
+    return true;
+}
+
+std::vector<NOlap::TPortionInfo::TConstPtr> TPortionQueue::NextBatch(size_t limit) {
+    std::vector<NOlap::TPortionInfo::TConstPtr> portions;
+    const auto count = Min(limit, RewriteQueue.size());
+    portions.reserve(count);
     for (size_t i = 0; i < count; ++i) {
-        auto it = Entries.begin();
-        Entries.splice(Entries.end(), Entries, it);
-        if (!it->Committed) {
-            // An abort can set RemoveSnapshot during Execute while the write is still in the inserted index.
-            if (isInserted(*it->Portion)) {
-                continue;
-            }
-            it->Committed = true;
-            --Uncommitted;
-        }
-        if (!it->Portion->HasRemoveSnapshot()) {
-            batch.push_back(it->Portion);
+        auto& entry = Entries.at(RewriteQueue.front());
+        if (entry.Portion->HasRemoveSnapshot()) {
+            WaitForCleanup(entry);
+        } else {
+            portions.push_back(entry.Portion);
+            RewriteQueue.splice(RewriteQueue.end(), RewriteQueue, entry.Position);
         }
     }
-    return batch;
+    return portions;
+}
+
+void TPortionQueue::WaitForCleanup(TEntry& entry) {
+    if (entry.State == EState::WaitingForCleanup) {
+        return;
+    }
+    WritesAwaitingResolution -= entry.State == EState::AwaitingWriteResolution;
+    if (entry.Position != RewriteQueue.end()) {
+        RewriteQueue.erase(entry.Position);
+    }
+    entry = { EState::WaitingForCleanup, {}, RewriteQueue.end() };
+}
+
+void TPortionQueue::DeferLocked(const std::vector<ui64>& ids) {
+    for (const auto id : ids) {
+        auto& entry = Entries.at(id);
+        AFL_VERIFY(entry.State == EState::ReadyToRewrite);
+        RewriteQueue.erase(entry.Position);
+        entry.Position = RewriteQueue.end();
+        entry.State = EState::WaitingForLockRetry;
+    }
+}
+
+bool TPortionQueue::RequeueForRetry(const std::vector<ui64>& ids) {
+    bool requeued = false;
+    const auto first = RewriteQueue.begin();
+    for (const auto id : ids) {
+        auto* entry = Entries.FindPtr(id);
+        if (!entry || entry->State != EState::WaitingForLockRetry) {
+            continue;
+        }
+        entry->Position = RewriteQueue.insert(first, id);
+        entry->State = EState::ReadyToRewrite;
+        requeued = true;
+    }
+    return requeued;
+}
+
+void TPortionQueue::OnRetired(ui64 id) {
+    if (auto* entry = Entries.FindPtr(id)) {
+        WaitForCleanup(*entry);
+    }
+}
+
+void TPortionQueue::OnErased(ui64 id) {
+    const auto it = Entries.find(id);
+    if (it != Entries.end()) {
+        WaitForCleanup(it->second);
+        Entries.erase(it);
+    }
 }
 
 }   // namespace NKikimr::NColumnShard

@@ -103,10 +103,6 @@ private:
 
     // Aggregation clients, not gauges: tablets share one module_id=CS subgroup, Set() would race.
     std::shared_ptr<TValueAggregationClient> MoveDataActive;
-    std::shared_ptr<TValueAggregationClient> MoveDataPortionsPending;
-    std::shared_ptr<TValueAggregationClient> MoveDataPortionsConfirmedToMove;
-    std::shared_ptr<TValueAggregationClient> MoveDataPortionsRewriteStarted;
-    std::shared_ptr<TValueAggregationClient> MoveDataPortionsUncommitted;
     NMonitoring::TDynamicCounters::TCounterPtr MoveDataFinishedCount;
     // The denominator for every GateBlocked counter below.
     NMonitoring::TDynamicCounters::TCounterPtr MoveDataGateCheckedCount;
@@ -194,13 +190,6 @@ public:
         MoveDataActive->SetValue(1);
     }
 
-    void OnMoveDataQueues(ui64 pending, ui64 confirmedToMove, ui64 rewriteStarted, ui64 uncommitted) const {
-        MoveDataPortionsPending->SetValue(pending);
-        MoveDataPortionsConfirmedToMove->SetValue(confirmedToMove);
-        MoveDataPortionsRewriteStarted->SetValue(rewriteStarted);
-        MoveDataPortionsUncommitted->SetValue(uncommitted);
-    }
-
     void OnMoveDataGateChecked() const {
         MoveDataGateCheckedCount->Add(1);
     }
@@ -226,10 +215,6 @@ public:
     void OnMoveDataFinished() const {
         MoveDataFinishedCount->Add(1);
         MoveDataActive->SetValue(0);
-        MoveDataPortionsPending->SetValue(0);
-        MoveDataPortionsConfirmedToMove->SetValue(0);
-        MoveDataPortionsRewriteStarted->SetValue(0);
-        MoveDataPortionsUncommitted->SetValue(0);
     }
 
     void OnWriteOverloadMetadata(const ui64 size) const {

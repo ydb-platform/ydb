@@ -4,40 +4,51 @@
 
 #include <util/generic/hash.h>
 
-#include <functional>
 #include <list>
+#include <vector>
 
 namespace NKikimr::NColumnShard {
 
 class TPortionQueue {
-    struct TEntry {
-        NOlap::TPortionInfo::TConstPtr Portion;
-        bool Committed;
-        bool Started = false;
+    enum class EState {
+        AwaitingWriteResolution,
+        ReadyToRewrite,
+        WaitingForLockRetry,
+        WaitingForCleanup,
     };
 
-    using TEntryList = std::list<TEntry>;
-    TEntryList Entries;
-    THashMap<ui64, TEntryList::iterator> IteratorByPortionId;
-    size_t Uncommitted = 0;
-    size_t Started = 0;
+    struct TEntry {
+        EState State;
+        NOlap::TPortionInfo::TConstPtr Portion;
+        std::list<ui64>::iterator Position;
+    };
+
+    THashMap<ui64, TEntry> Entries;
+    std::list<ui64> RewriteQueue;
+    size_t WritesAwaitingResolution = 0;
+
+    void WaitForCleanup(TEntry& entry);
 
 public:
-    void Add(const NOlap::TPortionInfo::TConstPtr& portion, bool committed);
-    bool Remove(ui64 id);
-    void MarkStarted(ui64 id);
-    std::vector<NOlap::TPortionInfo::TConstPtr> NextBatch(size_t limit, const std::function<bool(const NOlap::TPortionInfo&)>& isInserted);
+    void Add(const NOlap::TPortionInfo::TConstPtr& portion, bool inserted);
+    bool OnInsertedPortionResolved(ui64 id);
+    void DeferLocked(const std::vector<ui64>& ids);
+    bool RequeueForRetry(const std::vector<ui64>& ids);
+    void OnRetired(ui64 id);
+    void OnErased(ui64 id);
 
-    size_t ReadyCount() const {
-        return Entries.size() - Uncommitted;
+    bool HasRewriteCandidates() const {
+        return !RewriteQueue.empty();
     }
 
-    size_t StartedCount() const {
-        return Started;
+    std::vector<NOlap::TPortionInfo::TConstPtr> NextBatch(size_t limit);
+
+    bool Empty() const {
+        return Entries.empty();
     }
 
-    size_t UncommittedCount() const {
-        return Uncommitted;
+    size_t GetWritesAwaitingResolution() const {
+        return WritesAwaitingResolution;
     }
 };
 

@@ -58,7 +58,7 @@ void TCleanupPortionsColumnEngineChanges::DoWriteIndexOnExecute(NColumnShard::TC
 void TCleanupPortionsColumnEngineChanges::DoWriteIndexOnComplete(NColumnShard::TColumnShard* self, TWriteIndexCompleteContext& context) {
     PortionsToRemove.ApplyOnComplete(self, context, *FetchedDataAccessors);
     for (auto& portionInfo : PortionsToDrop) {
-        if (!context.EngineLogs.ErasePortion(*portionInfo, *this)) {
+        if (!context.EngineLogs.ErasePortion(*portionInfo)) {
             YDB_LOG_WARN("",
                 {"event", "Cannot erase portion"},
                 {"portion", portionInfo->DebugString()});

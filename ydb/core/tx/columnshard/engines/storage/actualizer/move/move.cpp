@@ -23,20 +23,23 @@ TTieringProcessContext::EAddPortionResult AddPortionToMove(
 
 }   // anonymous namespace
 
-std::vector<std::shared_ptr<TTTLColumnEngineChanges>> TMoveDataActualizer::BuildTasks(
+TMoveDataActualizer::TResult TMoveDataActualizer::BuildTasks(
     TTieringProcessContext& tasks, const std::vector<TPortionInfo::TConstPtr>& batch, const TVersionedIndex& index) {
+    TResult result;
     for (const auto& portion : batch) {
-        if (AddPortionToMove(tasks, portion, index) == TTieringProcessContext::EAddPortionResult::TASK_LIMIT_EXCEEDED) {
+        const auto status = AddPortionToMove(tasks, portion, index);
+        if (status == TTieringProcessContext::EAddPortionResult::PORTION_LOCKED) {
+            result.LockedPortionIds.push_back(portion->GetPortionId());
+        } else if (status == TTieringProcessContext::EAddPortionResult::TASK_LIMIT_EXCEEDED) {
             break;
         }
     }
-    std::vector<std::shared_ptr<TTTLColumnEngineChanges>> changes;
     for (const auto& [_, group] : tasks.GetTasks()) {
         for (const auto& task : group) {
-            changes.push_back(task.GetTask());
+            result.Tasks.push_back(task.GetTask());
         }
     }
-    return changes;
+    return result;
 }
 
 }   // namespace NKikimr::NOlap::NActualizer

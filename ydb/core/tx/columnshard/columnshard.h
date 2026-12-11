@@ -103,7 +103,9 @@ enum EEv {
 
     EvFindEmptyHistoryIntervalsScanFinished,
     EvMoveDataBatch,
-    EvMoveDataPoke,
+    EvMoveDataRetryPortionRewrites,
+    EvMoveDataCheckVacuumCompletion,
+    EvMoveDataRecheckSharedBlobs,
 
     EvEnd
 };

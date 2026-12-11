@@ -60,8 +60,16 @@ void TColumnShard::Handle(TEvMoveData::TEvBatch::TPtr& ev, const TActorContext& 
     MoveDataCoordinator->OnBatch(ev, ctx);
 }
 
-void TColumnShard::Handle(TEvMoveData::TEvPoke::TPtr&, const TActorContext& ctx) {
-    MoveDataCoordinator->OnPoke(ctx);
+void TColumnShard::Handle(TEvMoveData::TEvRetryPortionRewrites::TPtr& ev, const TActorContext& ctx) {
+    MoveDataCoordinator->OnRetryPortionRewrites(*ev->Get(), ctx);
+}
+
+void TColumnShard::Handle(TEvMoveData::TEvCheckVacuumCompletion::TPtr&, const TActorContext& ctx) {
+    MoveDataCoordinator->OnCheckVacuumCompletion(ctx);
+}
+
+void TColumnShard::Handle(TEvMoveData::TEvRecheckSharedBlobs::TPtr&, const TActorContext& ctx) {
+    MoveDataCoordinator->TryTransitFromWaitingForSharedBlobs(ctx);
 }
 
 }   // namespace NKikimr::NColumnShard

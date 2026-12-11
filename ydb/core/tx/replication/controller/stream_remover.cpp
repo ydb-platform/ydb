@@ -81,6 +81,7 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
             hFunc(TEvYdbProxy::TEvListDirectoryResponse, Handle);
             hFunc(TEvYdbProxy::TEvDescribeTableResponse, Handle);
             hFunc(TEvYdbProxy::TEvDescribeTopicResponse, Handle);
+            hFunc(TEvYdbProxy::TEvDescribePathResponse, Handle);
             hFunc(TEvents::TEvWakeup, Handle);
         default:
             return StateBase(ev);
@@ -162,11 +163,12 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
         if (result.IsSuccess()) {
             const auto txId = result.GetTopicDescription().GetCreationTimestamp().TxId;
             if (txId && ToString(txId) != SrcIdentity) {
-                // A cached describe may lag behind: only a fresh listing proves the followed topic is gone.
+                // A cached describe may lag behind: confirm with SchemeShard before taking the topic for gone.
                 YDB_LOG_DEBUG("Described topic differs from the followed one",
                     {"identity", SrcIdentity},
                     {"described", txId});
-                return CheckParentDirectory(SrcPath);
+                Send(YdbProxy, new TEvYdbProxy::TEvDescribePathRequest(SrcPath, {}), 0, ProxyGeneration);
+                return;
             }
             Verifying = false;
             return SendDrop();
@@ -175,6 +177,29 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
             return Schedule(RetryInterval, new TEvents::TEvWakeup(ProxyGeneration));
         }
         // Gone, or not describable by this account: the listing tells.
+        CheckParentDirectory(SrcPath);
+    }
+
+    void Handle(TEvYdbProxy::TEvDescribePathResponse::TPtr& ev) {
+        if (ev->Cookie != ProxyGeneration || !Verifying) {
+            return;
+        }
+        using EType = NYdb::NScheme::ESchemeEntryType;
+        const auto& result = ev->Get()->Result;
+        if (result.IsSuccess()) {
+            const auto& entry = result.GetEntry();
+            if (!EqualToOneOf(entry.Type, EType::Topic, EType::PqGroup) || ToString(entry.CreatedAt.TxId) != SrcIdentity) {
+                YDB_LOG_INFO("Source topic was replaced, its consumer went with it",
+                    {"identity", SrcIdentity},
+                    {"current", entry.CreatedAt.TxId});
+                return Reply(NYdb::TStatus(NYdb::EStatus::SUCCESS, {}));
+            }
+            Verifying = false;
+            return SendDrop();
+        }
+        if (IsRetryableError(result)) {
+            return Schedule(RetryInterval, new TEvents::TEvWakeup(ProxyGeneration));
+        }
         CheckParentDirectory(SrcPath);
     }
 

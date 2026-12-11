@@ -54,10 +54,11 @@ struct TYdbExternalFixture {
 
     explicit TYdbExternalFixture(const TString& sourceType = "YdbExternal", const TString& token = "root@builtin",
         const TString& hostnamePattern = {}, bool createSource = true, bool enableLookup = false,
-        const std::set<TString>& available = { "Ydb", "YdbExternal" })
+        const std::set<TString>& available = { "Ydb", "YdbExternal" }, bool enableCompilerOptimizations = false)
         : SourceType(sourceType)
     {
         NKikimrConfig::TAppConfig config;
+        config.MutableTableServiceConfig()->SetEnableCompilerOptimizations(enableCompilerOptimizations);
         config.MutableTableServiceConfig()->SetEnableDqSourceStreamLookupJoin(enableLookup);
         config.MutableQueryServiceConfig()->SetAllExternalDataSourcesAreAvailable(false);
         for (const auto& type : available) {
@@ -177,7 +178,7 @@ void CheckTlsCertificateRejected(bool wrongHostname) {
 }   // namespace
 
 Y_UNIT_TEST_SUITE(KqpYdbExternal) {
-    void PrepareWithMinimalFederatedSetup(bool script, bool newRbo) {
+    void PrepareWithMinimalFederatedSetup(bool script, bool newRbo, bool compilerOptimizations, bool missingResources = false) {
         TActorSystemStub actorSystem;
         UNIT_ASSERT(actorSystem.AppData.FeatureFlags.GetEnableExternalDataSources());
         const NKikimrConfig::TQueryServiceConfig queryServiceConfig;
@@ -189,6 +190,7 @@ Y_UNIT_TEST_SUITE(KqpYdbExternal) {
         auto config = MakeIntrusive<NYql::TKikimrConfiguration>();
         config->Init(settings.DefaultSettings.GetDefaultSettings(), cluster, settings.Settings, true);
         config->SetEnableNewRBO(newRbo);
+        config->SetEnableCompilerOptimizations(compilerOptimizations);
 
         NYql::TExprContext moduleCtx;
         NYql::IModuleResolver::TPtr moduleResolver;
@@ -204,9 +206,12 @@ Y_UNIT_TEST_SUITE(KqpYdbExternal) {
                 actorSystem.System.Get(), 0, counters, queryServiceConfig);
 
         // Query replay supplies only an HTTP gateway and uses the default query service config.
-        // Queries without external sources must not initialize unused providers.
-        auto host = CreateKqpHost(gateway, cluster, database, config, moduleResolver,
-            TKqpFederatedQuerySetup{ .HttpGateway = NYql::IHTTPGateway::Make() }, nullptr, std::make_shared<TGUCSettings>(), queryServiceConfig);
+        TKqpFederatedQuerySetup federatedSetup{ .HttpGateway = NYql::IHTTPGateway::Make() };
+        if (missingResources) {
+            federatedSetup.YdbExternalResources.reset();
+        }
+        auto host = CreateKqpHost(gateway, cluster, database, config, moduleResolver, std::move(federatedSetup), nullptr,
+            std::make_shared<TGUCSettings>(), queryServiceConfig);
         // Reuse the host to exercise disposal of the previous lazy registrations.
         for (const TString& query : { "SELECT 1;", "SELECT 2;", "SELECT 3;" }) {
             auto preparing = script ? host->PrepareGenericScript(query, {}) : host->PrepareGenericQuery(query, {});
@@ -214,6 +219,12 @@ Y_UNIT_TEST_SUITE(KqpYdbExternal) {
                 preparing->Continue().GetValueSync();
             }
             const auto result = preparing->GetResult();
+            if (missingResources && !compilerOptimizations) {
+                // Eager initialization requires resources even for unused providers.
+                UNIT_ASSERT(!result.Success());
+                UNIT_ASSERT_STRING_CONTAINS(result.Issues().ToString(), "Missing YdbExternal resources");
+                continue;
+            }
             UNIT_ASSERT_C(result.Success(), result.Issues().ToString());
             UNIT_ASSERT(result.PreparingQuery);
             UNIT_ASSERT(result.PreparingQuery->HasPhysicalQuery());
@@ -222,16 +233,26 @@ Y_UNIT_TEST_SUITE(KqpYdbExternal) {
     }
 
     Y_UNIT_TEST_TWIN(PrepareWithMinimalFederatedSetup, NewRbo) {
-        PrepareWithMinimalFederatedSetup(/* script */ false, NewRbo);
+        for (bool compilerOptimizations : { false, true }) {
+            PrepareWithMinimalFederatedSetup(/* script */ false, NewRbo, compilerOptimizations);
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(PrepareWithoutUnusedExternalResources, NewRbo) {
+        for (bool compilerOptimizations : { false, true }) {
+            PrepareWithMinimalFederatedSetup(/* script */ false, NewRbo, compilerOptimizations, /* missingResources */ true);
+        }
     }
 
     Y_UNIT_TEST(PrepareScriptWithMinimalFederatedSetup) {
         // The direct host has no fallback retry, and NewRBO does not support generic scripts yet.
-        PrepareWithMinimalFederatedSetup(/* script */ true, /* newRbo */ false);
+        for (bool compilerOptimizations : { false, true }) {
+            PrepareWithMinimalFederatedSetup(/* script */ true, /* newRbo */ false, compilerOptimizations);
+        }
     }
 
-    Y_UNIT_TEST(ReadWithoutConnector) {
-        TYdbExternalFixture fixture;
+    Y_UNIT_TEST_TWIN(ReadWithoutConnector, CompilerOptimizations) {
+        TYdbExternalFixture fixture("YdbExternal", "root@builtin", {}, true, false, { "Ydb", "YdbExternal" }, CompilerOptimizations);
         fixture.Populate();
         const auto result = fixture.Read("SELECT Key, Value FROM remote_db.`items` ORDER BY Key;");
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());

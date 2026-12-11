@@ -586,6 +586,15 @@ public:
             return THolder<IGraphTransformer>(CreateKiSinkConstraintsTransformer(sessionCtx).Release());
         })
     {
+        if (!sessionCtx->Config().GetEnableCompilerOptimizations()) {
+            IntentDeterminationTransformer.Get();
+            TypeAnnotationTransformer.Get();
+            LogicalOptProposalTransformer.Get();
+            PhysicalOptProposalTransformer.Get();
+            CallableExecutionTransformer.Get();
+            DqTypeAnnTransformer.Get();
+            ConstraintsTransformer.Get();
+        }
         Y_UNUSED(FunctionRegistry);
         Y_UNUSED(Types);
 

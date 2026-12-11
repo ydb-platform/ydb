@@ -19,9 +19,10 @@ bool HasOptimizerFallbackIssue(const NYdb::NIssue::TIssues& issues) {
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpNewYqlParserFallback) {
-    Y_UNIT_TEST(SharedVolatileBindingsUseExplicitFrontendFallback) {
+    Y_UNIT_TEST_TWIN(SharedVolatileBindingsUseExplicitFrontendFallback, CompilerOptimizations) {
         NKikimrConfig::TAppConfig app;
         auto* config = app.MutableTableServiceConfig();
+        config->SetEnableCompilerOptimizations(CompilerOptimizations);
         config->SetEnableNewYqlParser(true);
         config->SetEnableNewRBO(true);
         config->SetEnableFallbackOnRowTables(false);
@@ -323,9 +324,10 @@ Y_UNIT_TEST_SUITE(KqpNewYqlParserFallback) {
         }
     }
 
-    Y_UNIT_TEST(NativeCatalogAndResultContract) {
+    Y_UNIT_TEST_TWIN(NativeCatalogAndResultContract, CompilerOptimizations) {
         NKikimrConfig::TAppConfig appConfig;
         auto* config = appConfig.MutableTableServiceConfig();
+        config->SetEnableCompilerOptimizations(CompilerOptimizations);
         config->SetEnableNewYqlParser(true);
         config->SetEnableNewRBO(true);
         config->SetEnableFallbackOnRowTables(false);

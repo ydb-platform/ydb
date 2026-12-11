@@ -2189,9 +2189,15 @@ private:
         return providers;
     }
 
-    void RegisterLazyProvider(TStringBuf name, TStringBuf callablePrefix,
+    void RegisterExternalProvider(TStringBuf name, TStringBuf callablePrefix,
         std::function<TDataProviderInfo()> factory, bool hasLayers = false)
     {
+        if (!SessionCtx->Config().GetEnableCompilerOptimizations()) {
+            auto providers = factory();
+            TypesCtx->AddDataSource(name, std::move(providers.Source));
+            TypesCtx->AddDataSink(name, std::move(providers.Sink));
+            return;
+        }
         auto providers = CreateLazyProvider(name, callablePrefix, [this, name = TString(name), factory = std::move(factory)] {
             TCompileTraceScope trace(SessionCtx->Query().CompileTrace.Get(), TCompileTraceLevels::Step,
                 TStringBuilder() << "Initialize " << name << " provider");
@@ -2412,26 +2418,26 @@ private:
             };
             if (AppData()->FeatureFlags.GetEnableExternalDataSources()) {
                 if (available(S3ProviderName)) {
-                    RegisterLazyProvider(S3ProviderName, "S3", [this, queryType] { return CreateS3Provider(queryType); });
+                    RegisterExternalProvider(S3ProviderName, "S3", [this, queryType] { return CreateS3Provider(queryType); });
                 }
                 if (available(GenericProviderName) && FederatedQuerySetup->ConnectorClient) {
-                    RegisterLazyProvider(GenericProviderName, "Generic", [this] { return CreateGenericProvider(); });
+                    RegisterExternalProvider(GenericProviderName, "Generic", [this] { return CreateGenericProvider(); });
                 }
                 if (available(YdbExternalProviderName)) {
-                    RegisterLazyProvider(YdbExternalProviderName, "YdbExternal", [this] { return CreateYdbExternalProvider(); });
+                    RegisterExternalProvider(YdbExternalProviderName, "YdbExternal", [this] { return CreateYdbExternalProvider(); });
                 }
                 if (available(SolomonProviderName)) {
-                    RegisterLazyProvider(SolomonProviderName, "So", [this] { return CreateSolomonProvider(); });
+                    RegisterExternalProvider(SolomonProviderName, "So", [this] { return CreateSolomonProvider(); });
                 }
                 if (available(YtProviderName) && FederatedQuerySetup->YtGateway) {
-                    RegisterLazyProvider(YtProviderName, "Yt", [this, finalizers] { return CreateYtProvider(*finalizers); }, true);
+                    RegisterExternalProvider(YtProviderName, "Yt", [this, finalizers] { return CreateYtProvider(*finalizers); }, true);
                 }
             }
             const bool topicsEnabled = AppData()->FeatureFlags.GetEnableTopicsSqlIoOperations();
             if (FederatedQuerySetup->PqGatewayFactory
                 && (AppData()->FeatureFlags.GetEnableExternalDataSources() || topicsEnabled)
                 && (available(PqProviderName) || topicsEnabled)) {
-                RegisterLazyProvider(PqProviderName, "Pq", [this, finalizers] { return CreatePqProvider(*finalizers); });
+                RegisterExternalProvider(PqProviderName, "Pq", [this, finalizers] { return CreatePqProvider(*finalizers); });
             }
             DataProvidersFinalizer = [finalizers](const NYql::IGraphTransformer::TStatus&) {
                 TVector<TFuture<void>> futures;
@@ -2488,6 +2494,11 @@ private:
         TypesCtx->MatchRecognize = QueryServiceConfig.GetEnableMatchRecognize();
 
         YQL_ENSURE(TypesCtx->Initialize(*ExprCtx));
+        if (!SessionCtx->Config().GetEnableCompilerOptimizations()) {
+            GetYqlTransformer(false);
+            GetYqlTransformer(true);
+            GetDataQueryAstTransformer();
+        }
     }
 
     IGraphTransformer& GetYqlTransformer(bool newRbo = false) {
@@ -2546,7 +2557,7 @@ private:
                 .Add(endPass("Annotate types"), "TraceEndTypeAnnotation")
                 .Add(beginPass("Apply provider optimizations"), "TraceBeginProviderOptimization")
                 .AddOptimization(true, false)
-                .Add(CreateLazyTransformer(providerPeephole), "DqIntegrationPeephole")
+                .Add(SessionCtx->Config().GetEnableCompilerOptimizations() ? CreateLazyTransformer(providerPeephole) : providerPeephole(), "DqIntegrationPeephole")
                 .Add(endPass("Apply provider optimizations"), "TraceEndProviderOptimization")
                 .Add(TLogExprTransformer::Sync("Optimized expr"), "LogExpr")
                 .Add(beginTrace("Prepare physical query"), "TraceBeginPreparePhysicalQuery")
@@ -2621,7 +2632,7 @@ private:
             .Add(beginPass("Apply provider optimizations"), "TraceBeginProviderOptimization")
             //.AddOptimization(true, false, TIssuesIds::CORE_OPTIMIZATION)
             .Add(RBOOptimizationTransformer.Release(), "RBOOptimizationTransformer")
-            .Add(CreateLazyTransformer(providerPeephole), "DqIntegrationPeephole")
+            .Add(SessionCtx->Config().GetEnableCompilerOptimizations() ? CreateLazyTransformer(providerPeephole) : providerPeephole(), "DqIntegrationPeephole")
             .Add(endPass("Apply provider optimizations"), "TraceEndProviderOptimization")
             .Add(TLogExprTransformer::Sync("Optimized expr"), "LogExpr")
             .Add(beginTrace("Prepare physical query"), "TraceBeginPreparePhysicalQuery")
@@ -3028,6 +3039,10 @@ private:
     void SetupYqlTransformer(EKikimrQueryType queryType, TCompileTrace::TPtr trace = {}) {
         SetupSession(queryType, std::move(trace));
 
+        if (!SessionCtx->Config().GetEnableCompilerOptimizations()) {
+            YqlTransformer->Rewind();
+            YqlTransformerNewRBO->Rewind();
+        }
         ResultProviderConfig->FillSettings = FillSettings;
         ResultProviderConfig->CommittedResults.clear();
     }
@@ -3036,6 +3051,9 @@ private:
         TCompileTrace::TPtr trace = {}) {
         SetupSession(queryType, std::move(trace));
 
+        if (!SessionCtx->Config().GetEnableCompilerOptimizations()) {
+            DataQueryAstTransformer->Rewind();
+        }
         ExecuteCtx->Reset(settings);
     }
 

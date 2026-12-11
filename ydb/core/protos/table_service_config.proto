@@ -677,4 +677,6 @@ message TTableServiceConfig {
     // Try the native YQL frontend; unsupported constructs fall back to the existing frontend.
     // Syntax, name resolution and type errors remain user diagnostics.
     optional bool EnableNewYqlParser = 162 [default = false, (InvalidateCompileCache) = true];
+    // Enable optional compiler initialization, allocation and plan-finalization optimizations.
+    optional bool EnableCompilerOptimizations = 163 [default = false, (InvalidateCompileCache) = true];
 };

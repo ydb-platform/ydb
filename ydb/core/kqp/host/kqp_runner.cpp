@@ -211,6 +211,10 @@ public:
             Config))
         , ActorSystem(actorSystem)
     {
+        if (!Config->GetEnableCompilerOptimizations()) {
+            CreateGraphTransformer(typesCtx, sessionCtx, funcRegistry);
+            return;
+        }
         // Providers need this annotator during frontend compilation. The runner
         // pipelines are built by PrepareQueryInternal/PrepareNativeQuery after
         // query settings and the frontend choice are known; building them here
@@ -395,6 +399,9 @@ private:
 
         TransformCtx->Reset();
         BuildQueryCtx->Reset();
+        if (!Config->GetEnableCompilerOptimizations()) {
+            Transformer->Rewind();
+        }
 
         TransformCtx->DataQueryBlocks = dataQueryBlocks;
 
@@ -405,7 +412,9 @@ private:
             return MakeIntrusive<TPrepareQueryAsyncResult>(query, *NewRBOTransformer, ctx, *TransformCtx);
         } else {
             YQL_CLOG(INFO, CoreDq) << "Taking the old RBO branch";
-            Transformer->Rewind();
+            if (Config->GetEnableCompilerOptimizations()) {
+                Transformer->Rewind();
+            }
             return MakeIntrusive<TPrepareQueryAsyncResult>(query, *Transformer, ctx, *TransformCtx);
         }
     }
@@ -423,7 +432,7 @@ private:
         };
         sessionCtx->SetInternalTypeAnnTransformer(CreateKqpTypeAnnotationTransformer(Cluster, sessionCtx->TablesPtr(), Config));
         // Build only the optimizer pipeline selected for this compilation.
-        if (!Config->GetEnableNewRBO()) {
+        if (!Config->GetEnableCompilerOptimizations() || !Config->GetEnableNewRBO()) {
             TCompileTraceScope pipelineTrace(queryCtx->CompileTrace.Get(), TCompileTraceLevels::Step,
                 "Create legacy runner pipeline");
             const TCompileTraceAttributes oldRbo{{TString(OptimizerAttribute), TString(OldRboOptimizer)}};

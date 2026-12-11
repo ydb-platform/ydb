@@ -771,6 +771,14 @@ public:
             return THolder<IGraphTransformer>(CreateKiSourceConstraintsTransformer(sessionCtx).Release());
         })
     {
+        if (!sessionCtx->Config().GetEnableCompilerOptimizations()) {
+            ConfigurationTransformer.Get();
+            IntentDeterminationTransformer.Get();
+            LoadTableMetadataTransformer.Get();
+            TypeAnnotationTransformer.Get();
+            CallableExecutionTransformer.Get();
+            ConstraintsTransformer.Get();
+        }
         Y_UNUSED(FunctionRegistry);
         Y_UNUSED(Types);
 

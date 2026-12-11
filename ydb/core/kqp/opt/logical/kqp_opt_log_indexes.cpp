@@ -3133,6 +3133,43 @@ TExprBase BuildFulltextFallbackScan(const TCoFlatMap& flatMap, const TReadMatch&
     return scanInput;
 }
 
+// Check the options in the range expression so an absent primary key cannot hide an error.
+TExprNode::TPtr ValidateFulltextScanOptions(TPositionHandle pos, TExprContext& ctx,
+    const TExprNode::TPtr& defaultOperator, const TExprNode::TPtr& minimumShouldMatch, const TExprNode::TPtr& noSearchTerms)
+{
+    auto valid = MakeBool<true>(pos, ctx);
+    if (!defaultOperator && !minimumShouldMatch) {
+        return valid;
+    }
+    const auto optionValue = [&](const TExprNode::TPtr& setting) {
+        if (!setting) {
+            return Build<TCoString>(ctx, pos).Literal().Build("").Done().Ptr();
+        }
+        auto value = setting->TailPtr();
+        if (value->IsCallable("Just")) {
+            value = value->HeadPtr();
+        }
+        return value->IsAtom() ? ctx.NewCallable(value->Pos(), "String", {value}) : value;
+    };
+    auto op = optionValue(defaultOperator);
+    TString value, error;
+    if (!minimumShouldMatch && ExtractLiteral(op, value) &&
+        NTableIndex::NFulltext::DefaultOperatorFromString(value, error) != NTableIndex::NFulltext::EDefaultOperator::Invalid) {
+        return valid;
+    }
+    const auto diagnostic = Build<TKqpFulltextOptionsError>(ctx, pos)
+        .DefaultOperator(op)
+        .MinimumShouldMatch(optionValue(minimumShouldMatch))
+        .HasTerms(minimumShouldMatch ? ctx.NewCallable(pos, "Not", {noSearchTerms}) : MakeBool<false>(pos, ctx))
+        .Done().Ptr();
+    return Build<TKqpEnsure>(ctx, pos)
+        .Value(valid)
+        .Predicate(ctx.NewCallable(pos, "Not", {ctx.NewCallable(pos, "Exists", {diagnostic})}))
+        .IssueCode().Build(ToString(static_cast<ui32>(EYqlIssueCode::TIssuesIds_EIssueCode_KIKIMR_BAD_REQUEST)))
+        .Message(ctx.NewCallable(pos, "Coalesce", {diagnostic, Build<TCoUtf8>(ctx, pos).Literal().Build("").Done().Ptr()}))
+        .Done().Ptr();
+}
+
 TMaybeNode<TExprBase> KqpRewriteFlatMapOverFullTextMatch(const NYql::NNodes::TExprBase& node, NYql::TExprContext& ctx,
     const TKqpOptimizeContext& kqpCtx, TTypeAnnotationContext& typesCtx)
 {
@@ -3283,40 +3320,24 @@ TMaybeNode<TExprBase> KqpRewriteFlatMapOverFullTextMatch(const NYql::NNodes::TEx
     const auto& lastKey = tableDesc.Metadata->KeyColumnNames.back();
     const auto& options = result.Queries.front().NamedOptions;
     const auto defaultOperator = options ? GetSetting(*options, TKqpReadTableFullTextIndexSettings::DefaultOperatorSettingName) : nullptr;
-    auto primaryCondition = MakeBool<true>(node.Pos(), ctx);
-    if (hasRegex && defaultOperator) {
-        auto op = defaultOperator->TailPtr();
-        if (op->IsCallable("Just")) {
-            op = op->HeadPtr();
-        }
-        if (op->IsAtom()) {
-            op = ctx.NewCallable(op->Pos(), "String", {op});
-        }
-        TString value, error;
-        if (!ExtractLiteral(op, value) ||
-            NTableIndex::NFulltext::DefaultOperatorFromString(value, error) == NTableIndex::NFulltext::EDefaultOperator::Invalid) {
-            // Validate even when the primary-key range contains no rows.
-            primaryCondition = ctx.NewCallable(node.Pos(), "KqpValidateFulltextDefaultOperator", {op});
-        }
-    }
+    TStringBuf scanReason;
     for (const auto& query : result.Queries) {
-        if (const auto reason = query.RegexScanReason(columnType->GetSlot() == EDataSlot::String)) {
-            auto scan = BuildFulltextFallbackScan(flatMap, read, matchContext.PrefixColumns, result.PrefixColumns,
-                primaryCondition, reason, ctx, kqpCtx, typesCtx);
-            return filterRows(scan);
+        scanReason = query.RegexScanReason(columnType->GetSlot() == EDataSlot::String);
+        if (scanReason) {
+            break;
         }
     }
     // Pattern options include Mode. Other settings may depend on how many terms the reader extracts.
     const bool checkPrimaryKey = compactRegex && (IsIn(matchContext.PrefixColumns, lastKey)
         || AnyOf(read.Columns(), [&](const auto& column) { return column.Value() == lastKey; }))
         && (!options || options->ChildrenSize() <= (defaultOperator ? 2u : 1u));
-    if (canUseScanFallback && (exactMatchers.empty() || checkPrimaryKey)) {
+    if (scanReason || (canUseScanFallback && (exactMatchers.empty() || checkPrimaryKey))) {
         // Use exactly the source's pattern extraction, including escapes and literal modes.
         TString analyzers;
         YQL_ENSURE(textColumn.analyzers().SerializeToString(&analyzers));
         auto analyzerSettings = Build<TCoString>(ctx, node.Pos()).Literal().Build(analyzers).Done().Ptr();
         auto hasTerms = [&](const TFulltextQuery& query, TStringBuf mode) {
-            auto tokens = ctx.NewCallable(node.Pos(), "FulltextAnalyze", {
+            auto tokens = ctx.NewCallable(node.Pos(), TFulltextAnalyze::CallableName(), {
                 query.Query,
                 analyzerSettings,
                 ctx.NewAtom(node.Pos(), ToString(static_cast<ui32>(NFulltext::EIndexMode::FulltextQuery))),
@@ -3331,6 +3352,16 @@ TMaybeNode<TExprBase> KqpRewriteFlatMapOverFullTextMatch(const NYql::NNodes::TEx
         auto noSearchTerms = emptyPatterns.size() == 1 ? emptyPatterns.front()
             : ctx.NewCallable(node.Pos(), "And", std::move(emptyPatterns));
 
+        auto primaryCondition = MakeBool<true>(node.Pos(), ctx);
+        if (hasRegex && options) {
+            const auto minimumShouldMatch = GetSetting(*options, TKqpReadTableFullTextIndexSettings::MinimumShouldMatchSettingName);
+            primaryCondition = ValidateFulltextScanOptions(node.Pos(), ctx, defaultOperator, minimumShouldMatch, noSearchTerms);
+        }
+        if (scanReason) {
+            auto scan = BuildFulltextFallbackScan(flatMap, read, matchContext.PrefixColumns, result.PrefixColumns,
+                primaryCondition, scanReason, ctx, kqpCtx, typesCtx);
+            return filterRows(scan);
+        }
         bool preferPrimary = false;
         auto scanInput = BuildFulltextFallbackScan(flatMap, read, matchContext.PrefixColumns, result.PrefixColumns,
             noSearchTerms, "fallback when analyzer extracts no search terms", ctx, kqpCtx, typesCtx,

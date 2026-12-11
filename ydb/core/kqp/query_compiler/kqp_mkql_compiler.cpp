@@ -571,9 +571,11 @@ TIntrusivePtr<IMkqlCallableCompiler> CreateKqlCompiler(const TKqlCompileContext&
         return pgmBuilder.DqWatermarkGenerator(input, watermarkExtractor, partitionKeyExtractor, writeTimeExtractor, watermarkSettings, partitionKeys);
     });
 
-    compiler->AddCallable("KqpValidateFulltextDefaultOperator", [](const TExprNode& node, TMkqlBuildContext& ctx) {
+    compiler->AddCallable(TKqpFulltextOptionsError::CallableName(), [](const TExprNode& node, TMkqlBuildContext& ctx) {
         TCallableBuilder call(ctx.ProgramBuilder.GetTypeEnvironment(), node.Content(), ctx.BuildType(node, *node.GetTypeAnn()));
-        call.Add(MkqlBuildExpr(node.Head(), ctx));
+        for (const auto& child : node.Children()) {
+            call.Add(MkqlBuildExpr(*child, ctx));
+        }
         return TRuntimeNode(call.Build(), false);
     });
 

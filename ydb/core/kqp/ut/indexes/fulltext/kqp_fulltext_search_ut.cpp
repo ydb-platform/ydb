@@ -3758,6 +3758,29 @@ Y_UNIT_TEST_TWIN(RegexNgramBinaryString, Compact) {
     UNIT_ASSERT_VALUES_EQUAL_C(invalid.GetStatus(), EStatus::BAD_REQUEST, invalid.GetIssues().ToString());
     UNIT_ASSERT_STRING_CONTAINS(invalid.GetIssues().ToString(), "Unsupported default operator");
 
+    for (const auto* column : {"Text", "CAST(Text AS Utf8)"}) {
+        const auto checkMinimum = [&](const char* regex, const char* wildcard, const char* op, const char* minimum,
+                                      ui64 key, const char* error) {
+            const auto sql = TStringBuilder() << "DECLARE $minimum AS String; SELECT Key FROM Texts VIEW fulltext_idx WHERE Key = "
+                << key << "ul AND " << column << " REGEXP '" << regex << "' AND FulltextMatch(Text, '" << wildcard
+                << "', 'Wildcard' AS Mode, '" << op << "' AS DefaultOperator, $minimum AS MinimumShouldMatch)";
+            const auto params = TParamsBuilder().AddParam("$minimum").String(minimum).Build().Build();
+            const auto result = db.ExecuteQuery(sql, NQuery::TTxControl::NoTx(), params).ExtractValueSync();
+            if (error) {
+                UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::BAD_REQUEST, sql << ": " << result.GetIssues().ToString());
+                UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), error);
+            } else {
+                UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+                CompareYson("[[[3u]]]", FormatResultSetYson(result.GetResultSet(0)));
+            }
+        };
+        checkMinimum("timeout", "%timeout%", "and", "1", 3, "MinimumShouldMatch is not supported for AND");
+        checkMinimum("timeout", "%", "or", "bad", 99, "MinimumShouldMatch is incorrect. Invalid value: `bad`");
+        checkMinimum("t", "%timeout%", "and", "1", 3, "MinimumShouldMatch is not supported for AND");
+        checkMinimum("t", "%t%", "and", "1", 3, nullptr);
+        checkMinimum("timeout", "%timeout%", "or", "1", 3, nullptr);
+    }
+
     const auto explain = db.ExecuteQuery(R"(
         SELECT Key FROM `/Root/Texts` VIEW fulltext_idx WHERE Text REGEXP "timeout";
     )", NQuery::TTxControl::NoTx(), NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).ExtractValueSync();

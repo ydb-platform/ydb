@@ -2282,11 +2282,14 @@ TStatus AnnotateKqpStreamEnumerate(const TExprNode::TPtr& node, TExprContext& ct
     return TStatus::Ok;
 }
 
-TStatus AnnotateValidateFulltextDefaultOperator(const TExprNode::TPtr& node, TExprContext& ctx) {
-    if (!EnsureArgsCount(*node, 1, ctx) || !EnsureStringOrUtf8Type(node->Head(), ctx)) {
+TStatus AnnotateFulltextOptionsError(const TExprNode::TPtr& node, TExprContext& ctx) {
+    if (!EnsureArgsCount(*node, 3, ctx)
+        || !EnsureStringOrUtf8Type(*node->Child(TKqpFulltextOptionsError::idx_DefaultOperator), ctx)
+        || !EnsureStringOrUtf8Type(*node->Child(TKqpFulltextOptionsError::idx_MinimumShouldMatch), ctx)
+        || !EnsureSpecificDataType(*node->Child(TKqpFulltextOptionsError::idx_HasTerms), EDataSlot::Bool, ctx)) {
         return TStatus::Error;
     }
-    node->SetTypeAnn(ctx.MakeType<TDataExprType>(EDataSlot::Bool));
+    node->SetTypeAnn(ctx.MakeType<TOptionalExprType>(ctx.MakeType<TDataExprType>(EDataSlot::Utf8)));
     return TStatus::Ok;
 }
 
@@ -4219,7 +4222,7 @@ public:
         AddHandler({TKqpEnsure::CallableName()}, Hndl(&AnnotateKqpEnsure));
         AddHandler({TKqpLockAndCheck::CallableName()}, HndlInt(&AnnotateKqpLockAndCheck));
         AddHandler({TFulltextAnalyze::CallableName()}, Hndl(&AnnotateFulltextAnalyze));
-        AddHandler({"KqpValidateFulltextDefaultOperator"}, Hndl(&AnnotateValidateFulltextDefaultOperator));
+        AddHandler({TKqpFulltextOptionsError::CallableName()}, Hndl(&AnnotateFulltextOptionsError));
         AddHandler({TKqpStreamEnumerate::CallableName()}, Hndl(&AnnotateKqpStreamEnumerate));
         AddHandler({TKqpStreamingAggregation::CallableName()}, Hndl(&TKiTypeAnnotationTransformer::HandleStreamingAggregation));
         AddHandler({TKqpReadTableFullTextIndexSourceSettings::CallableName()}, HndlInt(&AnnotateReadTableFullTextIndexSourceSettings));

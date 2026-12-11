@@ -26,6 +26,13 @@
 #   include "curl_config-x64.h"
 #endif
 
+// Bundled ngtcp2 uses quictls APIs absent from upstream OpenSSL.
+#if defined(ARCADIA_CURL_DISABLE_HTTP3)
+#   undef USE_NGHTTP3
+#   undef USE_NGTCP2
+#   undef USE_NGTCP2_CRYPTO_QUICTLS
+#endif
+
 // Do not misrepresent host on Android and iOS.
 #undef OS
 #define OS "arcadia"

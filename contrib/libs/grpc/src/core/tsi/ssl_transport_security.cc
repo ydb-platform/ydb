@@ -770,7 +770,7 @@ static tsi_result ssl_ctx_load_verification_certs(SSL_CTX* context,
 }
 
 // Populates the SSL context with a private key and a cert chain, and sets the
-// cipher list and the ephemeral ECDH key.
+// cipher list and the allowed key exchange groups.
 static tsi_result populate_ssl_context(
     SSL_CTX* context, const tsi_ssl_pem_key_cert_pair* key_cert_pair,
     const char* cipher_list) {
@@ -798,6 +798,19 @@ static tsi_result populate_ssl_context(
     gpr_log(GPR_ERROR, "Invalid cipher list: %s.", cipher_list);
     return TSI_INVALID_ARGUMENT;
   }
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+  // Require hybrid post-quantum key exchange on both clients and servers.
+  if (!SSL_CTX_set1_groups_list(context,
+                               "SecP384r1MLKEM1024:X25519MLKEM768")) {
+    gpr_log(GPR_ERROR, "Could not configure the required hybrid PQ groups.");
+    return TSI_INTERNAL_ERROR;
+  }
+  // These groups require TLS 1.3; older TLS key exchanges must not bypass them.
+  if (!SSL_CTX_set_min_proto_version(context, TLS1_3_VERSION)) {
+    gpr_log(GPR_ERROR, "Could not require TLS 1.3 for hybrid PQ key exchange.");
+    return TSI_INTERNAL_ERROR;
+  }
+#else
   {
     EC_KEY* ecdh = EC_KEY_new_by_curve_name(NID_X9_62_prime256v1);
     if (!SSL_CTX_set_tmp_ecdh(context, ecdh)) {
@@ -808,6 +821,7 @@ static tsi_result populate_ssl_context(
     SSL_CTX_set_options(context, SSL_OP_SINGLE_ECDH_USE);
     EC_KEY_free(ecdh);
   }
+#endif
   return TSI_OK;
 }
 

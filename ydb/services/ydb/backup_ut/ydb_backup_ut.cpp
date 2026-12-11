@@ -2469,6 +2469,32 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
         }
     }
 
+    Y_UNIT_TEST(DumpAbsoluteSourceWithUnsetDatabase) {
+        NKikimrConfig::TAppConfig config;
+        config.MutableFeatureFlags()->SetEnableRelativePaths(true);
+        TKikimrWithGrpcAndRootSchema server(config);
+        auto driver = TDriver(TDriverConfig().SetEndpoint(Sprintf("localhost:%u", server.GetPort())).SetDatabase("/Root"));
+        TSchemeClient scheme(driver);
+        const auto directory = scheme.MakeDirectory("/Root/Root").ExtractValueSync();
+        UNIT_ASSERT_C(directory.IsSuccess(), directory.GetIssues().ToString());
+
+        TTableClient tables(driver);
+        auto session = tables.GetSession().ExtractValueSync().GetSession();
+        ExecuteDataDefinitionQuery(session, "CREATE TABLE `/Root/orders` (SourceKey Uint32, PRIMARY KEY (SourceKey));");
+        ExecuteDataDefinitionQuery(session, "CREATE TABLE `/Root/Root/orders` (DecoyKey Uint32, PRIMARY KEY (DecoyKey));");
+
+        NDump::TClient client(driver);
+        TTempDir dump;
+        const auto result = client.Dump("/Root/orders", dump.Path(), NDump::TDumpSettings().SchemaOnly(true));
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+
+        Ydb::Table::CreateTableRequest schema;
+        const auto contents = TFileInput(dump.Path().Child("orders").Child(NDump::NFiles::TableScheme().FileName)).ReadAll();
+        UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(contents, &schema));
+        UNIT_ASSERT_VALUES_EQUAL(schema.primary_key_size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(schema.primary_key(0), "SourceKey");
+    }
+
     Y_UNIT_TEST(RestoreTablePartitioningSettings) {
         TKikimrWithGrpcAndRootSchema server;
         auto driver = TDriver(TDriverConfig().SetEndpoint(Sprintf("localhost:%u", server.GetPort())).SetDatabase("/Root"));

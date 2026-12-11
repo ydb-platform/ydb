@@ -1130,7 +1130,8 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CancelPropose(
     auto propose = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(ui64(buildInfo.ApplyTxId), ss->TabletID());
     propose->Record.SetFailOnExist(true);
 
-    if (buildInfo.SubState == TIndexBuildInfo::ESubState::RebuildReplacing) {
+    if (buildInfo.SubState == TIndexBuildInfo::ESubState::RebuildRestoringPolicy
+        || buildInfo.SubState == TIndexBuildInfo::ESubState::RebuildReplacing) {
         // The build snapshot has already been finalized. Only the replacement index remains.
         auto table = TPath::Init(buildInfo.TablePathId, ss);
         auto& modifyScheme = *propose->Record.AddTransaction();
@@ -4049,6 +4050,14 @@ public:
             }
             break;
         case TIndexBuildInfo::EState::Applying:
+            if (buildInfo.SubState == TIndexBuildInfo::ESubState::RebuildReplacing
+                && buildInfo.ApplyTxStatus == NKikimrScheme::StatusSuccess
+                && FindRebuildPolicyRestoreTable(Self, buildInfo)) {
+                // Older builds may have completed finalization before this SchemeShard restarted.
+                buildInfo.SubState = TIndexBuildInfo::ESubState::RebuildRestoringPolicy;
+                NIceDb::TNiceDb db(txc.DB);
+                Self->PersistBuildIndexState(db, buildInfo);
+            }
             if (buildInfo.ApplyTxId == InvalidTxId) {
                 AllocateTxId(BuildId);
             } else if (buildInfo.ApplyTxStatus == NKikimrScheme::StatusSuccess) {
@@ -5431,6 +5440,12 @@ public:
         {
             Y_ENSURE(txId == buildInfo.ApplyTxId);
 
+            if (buildInfo.SubState == TIndexBuildInfo::ESubState::RebuildRestoringPolicy
+                && record.GetStatus() == NKikimrScheme::StatusAlreadyExists) {
+                buildInfo.ApplyTxStatus = NKikimrScheme::StatusAccepted;
+                Self->PersistBuildIndexApplyTx(db, buildInfo);
+                break;
+            }
             if (shouldRetry()) {
                 buildInfo.ApplyTxId = InvalidTxId;
                 buildInfo.ApplyTxStatus = NKikimrScheme::StatusSuccess;

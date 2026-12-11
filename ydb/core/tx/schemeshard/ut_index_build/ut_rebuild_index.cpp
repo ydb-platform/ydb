@@ -1006,6 +1006,90 @@ Y_UNIT_TEST_SUITE(RebuildIndexLifecycle) {
         UNIT_ASSERT_VALUES_EQUAL(describeConfig().GetCompactionPolicy().DebugString(), expected.GetCompactionPolicy().DebugString());
     }
 
+    Y_UNIT_TEST(PreserveExplicitKeepEraseMarkers) {
+        for (const auto kind : {EKind::Sync, EKind::Unique, EKind::UniqueOffline, EKind::FulltextCompactRelevance}) {
+            TRebuildTest test(kind);
+            test.Runtime.GetAppData().AdministrationAllowedSIDs.push_back("root@builtin");
+            auto describe = [&](const TString& impl) {
+                return DescribePrivatePath(test.Runtime, test.SchemeShard, impl, true);
+            };
+            TSet<TString> retained = {NTableIndex::ImplTable};
+            if (IsCompact(kind)) {
+                for (const auto& [name, _] : test.LiveRows) {
+                    if (name != NTableIndex::ImplTable) {
+                        retained.insert(name);
+                        break;
+                    }
+                }
+                UNIT_ASSERT_VALUES_EQUAL(retained.size(), 2);
+            }
+            for (const auto& name : retained) {
+                auto* request = AlterTableRequest(++test.TxId, test.IndexPath, "");
+                auto& alter = *request->Record.MutableTransaction(0)->MutableAlterTable();
+                alter.SetName(name);
+                auto& policy = *alter.MutablePartitionConfig()->MutableCompactionPolicy();
+                const auto description = describe(test.IndexPath + "/" + name);
+                policy = description.GetPathDescription().GetTable().GetPartitionConfig().GetCompactionPolicy();
+                policy.SetKeepEraseMarkers(true);
+                request->Record.SetUserToken(NACLib::TUserToken("root@builtin", {}).SerializeAsString());
+                AsyncSend(test.Runtime, test.SchemeShard, request);
+                TestModificationResult(test.Runtime, test.TxId);
+                test.Env.TestWaitNotification(test.Runtime, test.TxId);
+            }
+            auto checkPolicies = [&] {
+                for (const auto& [name, _] : test.LiveRows) {
+                    const auto impl = test.IndexPath + "/" + name;
+                    const bool expected = retained.contains(name);
+                    const auto description = describe(impl);
+                    const auto& d = description.GetPathDescription();
+                    UNIT_ASSERT_VALUES_EQUAL_C(d.GetTable().GetPartitionConfig().GetCompactionPolicy().GetKeepEraseMarkers(),
+                        expected, impl);
+                    UNIT_ASSERT(d.TablePartitionsSize());
+                    for (const auto& partition : d.GetTablePartitions()) {
+                        const auto sender = test.Runtime.AllocateEdgeActor();
+                        test.Runtime.SendToPipe(partition.GetDatashardId(), sender,
+                            new TEvDataShard::TEvGetInfoRequest(), 0, GetPipeConfigWithRetries());
+                        const auto response = test.Runtime.GrabEdgeEventRethrow<TEvDataShard::TEvGetInfoResponse>(sender);
+                        UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.UserTablesSize(), 1);
+                        const auto& table = response->Get()->Record.GetUserTables(0).GetDescription();
+                        UNIT_ASSERT_VALUES_EQUAL_C(table.GetPartitionConfig().GetCompactionPolicy().GetKeepEraseMarkers(),
+                            expected, impl);
+                    }
+                }
+            };
+            checkPolicies();
+            ui64 finalizeTx = 0;
+            TSchemeBlocker restore(test.Runtime, [&](const auto& ev) {
+                if (!IsOperation(NKikimrSchemeOp::ESchemeOpApplyIndexBuild)(ev)) {
+                    return false;
+                }
+                const auto txId = ev->Get()->Record.GetTxId();
+                if (!finalizeTx) {
+                    finalizeTx = txId;
+                }
+                return txId != finalizeTx;
+            });
+            const auto build = test.Start();
+            test.Runtime.WaitFor("restore implementation policies", [&] { return !restore.empty(); });
+            test.Reboot();
+            const auto firstRestore = restore.front()->Get()->Record.GetTxId();
+            TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> accepted(test.Runtime, [&](const auto& ev) {
+                return IsCompact(kind) && ev->Get()->Record.GetTxId() == firstRestore;
+            });
+            restore.Stop().Unblock();
+            if (IsCompact(kind)) {
+                test.Runtime.WaitFor("first policy restoration accepted", [&] { return !accepted.empty(); });
+                test.Env.TestWaitNotification(test.Runtime, firstRestore);
+                // Lose the builder's reply after the first table changed on disk.
+                accepted.Stop().clear();
+                test.Reboot();
+            }
+            test.Wait(build, Ydb::Table::IndexBuildState::STATE_DONE);
+            test.Reboot();
+            checkPolicies();
+        }
+    }
+
     Y_UNIT_TEST(SyncPreservesPhysicalSettings) {
         TRebuildTest test(EKind::Sync);
         auto& appData = test.Runtime.GetAppData();

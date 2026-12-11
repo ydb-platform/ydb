@@ -151,6 +151,7 @@ struct TIndexBuildInfo: public TSimpleRefCount<TIndexBuildInfo> {
         FulltextIndexPrefixBorders = 204,
 
         RebuildReplacing = 300,
+        RebuildRestoringPolicy = 301,
     };
 
     struct TColumnBuildInfo {

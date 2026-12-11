@@ -602,6 +602,7 @@ bool TIndexBuildInfo::IsValidSubState(ESubState value)
         case ESubState::FulltextIndexBorders:
         case ESubState::FulltextRowIdSrc:
         case ESubState::FulltextIndexPrefixBorders:
+        case ESubState::RebuildRestoringPolicy:
         case ESubState::RebuildReplacing:
             return true;
     }

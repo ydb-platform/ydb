@@ -43,6 +43,32 @@ bool IsRequiredFulltextRowIdIndex(TSchemeShard* ss, const TPath& indexPath) {
     return hasDependentIndex;
 }
 
+std::optional<TPath> FindRebuildPolicyRestoreTable(TSchemeShard* ss, const TIndexBuildInfo& build) {
+    if (build.RebuildIndexName.empty() || build.IsBuildVectorIndex()) {
+        return {};
+    }
+    const auto table = TPath::Init(build.TablePathId, ss);
+    const auto shadow = table.Child(build.RebuildIndexName);
+    if (!shadow.IsResolved() || shadow.IsDeleted() || shadow.IsUnderOperation()) {
+        return {};
+    }
+    const auto source = table.Child(build.IndexName);
+    std::optional<TPath> next;
+    for (const auto& [name, id] : source->GetChildren()) {
+        const auto* original = ss->Tables.FindPtr(id);
+        const auto target = shadow.Child(name);
+        if (!original || !target.IsResolved() || target.IsDeleted() || !target->IsTable()) {
+            continue;
+        }
+        const bool keep = (*original)->PartitionConfig().GetCompactionPolicy().GetKeepEraseMarkers();
+        if (keep != ss->Tables.at(target->PathId)->PartitionConfig().GetCompactionPolicy().GetKeepEraseMarkers()
+            && (!next || target->PathId < (*next)->PathId)) {
+            next = target;
+        }
+    }
+    return next;
+}
+
 TPath GetBuildPath(TSchemeShard* ss, const TIndexBuildInfo& buildInfo, const TString& tableName) {
     return TPath::Init(buildInfo.TablePathId, ss)
         .Dive(buildInfo.GetBuildIndexName())

@@ -8,6 +8,8 @@
 #include <ydb/core/tx/columnshard/engines/storage/actualizer/move/move.h>
 #include <ydb/core/tx/columnshard/hooks/abstract/abstract.h>
 
+#include <ydb/library/actors/core/log.h>
+
 #include <util/generic/algorithm.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD
@@ -19,7 +21,7 @@ TMoveDataCoordinator& TMoveDataCoordinator::Get(TColumnShard& shard) {
 }
 
 void TMoveDataCoordinator::OnChangesFinished(const NOlap::TColumnEngineChanges& changes, const TActorContext& ctx) {
-    AFL_VERIFY(State->Phase == EPhase::ProcessingPortions);
+    YDB_LOG_VERIFY(State->Phase == EPhase::ProcessingPortions);
     if (const auto* ttl = dynamic_cast<const NOlap::TTTLColumnEngineChanges*>(&changes)) {
         State->RewriteTaskIds.erase(changes.GetTaskIdentifier());
         if (changes.IsAborted()) {
@@ -45,7 +47,7 @@ void TMoveDataCoordinator::OnChangesFinished(const NOlap::TColumnEngineChanges& 
 }
 
 void TMoveDataCoordinator::TryTransitFromProcessingPortions(const TActorContext& ctx) {
-    AFL_VERIFY(State->Phase == EPhase::ProcessingPortions);
+    YDB_LOG_VERIFY(State->Phase == EPhase::ProcessingPortions);
     if (State->UnclassifiedPortionCount || !State->Portions.Empty()) {
         ReportProgress();
         return;
@@ -56,7 +58,7 @@ void TMoveDataCoordinator::TryTransitFromProcessingPortions(const TActorContext&
 }
 
 void TMoveDataCoordinator::TryTransitFromWaitingForSharedBlobs(const TActorContext& ctx) {
-    AFL_VERIFY(State->Phase == EPhase::WaitingForSharedBlobs);
+    YDB_LOG_VERIFY(State->Phase == EPhase::WaitingForSharedBlobs);
     if (HasSharedBlobs()) {
         static constexpr auto SharedBlobsRetryDelay = TDuration::Seconds(5);
         ctx.Schedule(SharedBlobsRetryDelay, new TEvMoveData::TEvRecheckSharedBlobs());
@@ -211,7 +213,7 @@ void TMoveDataCoordinator::OnBatch(TEvMoveData::TEvBatch::TPtr& ev, const TActor
     }
     const size_t missingWithoutRetry = batch.Missing.size() - next->Retry.size();
     const size_t classified = batch.Expired + batch.Matches.size() + batch.Rejected + missingWithoutRetry;
-    AFL_VERIFY(State->UnclassifiedPortionCount >= classified);
+    YDB_LOG_VERIFY(State->UnclassifiedPortionCount >= classified);
     State->UnclassifiedPortionCount -= classified;
     Self->Counters.GetCSCounters().OnMoveDataPortionsRejected(batch.Rejected);
     ctx.Send(State->ScanActor, next.release());
@@ -248,12 +250,12 @@ void TMoveDataCoordinator::OnCheckVacuumCompletion(const TActorContext& ctx) {
 
 bool TMoveDataCoordinator::HasSharedBlobs() const {
     const auto& sharedBlobs = Self->GetStoragesManager()->GetDefaultOperator()->GetSharedBlobs();
-    AFL_VERIFY(sharedBlobs);
+    YDB_LOG_VERIFY(sharedBlobs);
     return sharedBlobs->HasBlobsForGroups(State->Request.Groups);
 }
 
 void TMoveDataCoordinator::TryFinishAfterVacuum(const TActorContext& ctx) {
-    AFL_VERIFY(State->Phase == EPhase::WaitingForVacuum);
+    YDB_LOG_VERIFY(State->Phase == EPhase::WaitingForVacuum);
     if (!State->VacuumCompleted) {
         ReportProgress();
         return;
@@ -272,7 +274,7 @@ void TMoveDataCoordinator::ReportProgress() {
     switch (State->Phase) {
         case EPhase::Inited:
         case EPhase::Started:
-            AFL_VERIFY(false);
+            YDB_LOG_VERIFY(false);
             break;
         case EPhase::Finished:
             break;

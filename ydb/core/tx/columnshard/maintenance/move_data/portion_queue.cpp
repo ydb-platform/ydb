@@ -1,5 +1,7 @@
 #include "portion_queue.h"
 
+#include <ydb/library/actors/core/log.h>
+
 #include <util/generic/algorithm.h>
 
 namespace NKikimr::NColumnShard {
@@ -7,7 +9,7 @@ namespace NKikimr::NColumnShard {
 void TPortionQueue::Add(const NOlap::TPortionInfo::TConstPtr& portion, bool inserted) {
     const auto id = portion->GetPortionId();
     auto [it, added] = Entries.emplace(id, TEntry{ EState::WaitingForCleanup, {}, RewriteQueue.end() });
-    AFL_VERIFY(added);
+    YDB_LOG_VERIFY(added);
     if (!inserted && portion->HasRemoveSnapshot()) {
         return;
     }
@@ -66,7 +68,7 @@ void TPortionQueue::WaitForCleanup(TEntry& entry) {
 void TPortionQueue::DeferLocked(const std::vector<ui64>& ids) {
     for (const auto id : ids) {
         auto& entry = Entries.at(id);
-        AFL_VERIFY(entry.State == EState::ReadyToRewrite);
+        YDB_LOG_VERIFY(entry.State == EState::ReadyToRewrite);
         RewriteQueue.erase(entry.Position);
         entry.Position = RewriteQueue.end();
         entry.State = EState::WaitingForLockRetry;

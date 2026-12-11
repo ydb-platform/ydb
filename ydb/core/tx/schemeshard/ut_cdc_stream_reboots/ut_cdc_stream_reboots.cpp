@@ -191,7 +191,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamWithRebootsTests) {
     Y_UNIT_TEST_WITH_REBOOTS_BUCKETS(CreateStreamWithKeyRangePartitioning, 2 /*rebootBuckets*/, 1 /*pipeResetBuckets*/, false /*killOnCommit*/) {
         t.GetTestEnvOptions().EnableCdcKeyRangePartitioning(true);
 
-        RunWithoutDefaultDirectory(t, [&](TTestActorRuntime& runtime, bool& activeZone) {
+        t.Run([&](TTestActorRuntime& runtime, bool& activeZone) {
             {
                 TInactiveZone inactive(activeZone);
                 TestCreateTable(runtime, ++t.TxId, "/MyRoot", R"(

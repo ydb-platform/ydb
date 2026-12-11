@@ -550,4 +550,7 @@ message TFeatureFlags {
     optional bool DisableScriptExecutionApi = 426 [default = false];
     optional bool EnableRebuildGlobalSyncIndexes = 427 [default = false];
     optional bool EnableFulltextRegex = 428 [default = false];
+    // The spilling service no longer creates a missing spilling root recursively: the root must exist
+    // before the node starts, otherwise the node fails. Only the session directory is created inside it.
+    optional bool EnableStrictSpillingRoot = 429 [default = false, (RequireRestart) = true];
 }

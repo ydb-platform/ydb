@@ -1,6 +1,5 @@
 #include "blobstorage_synclogkeeper_state.h"
 
-#include <ydb/core/blobstorage/vdisk/hulldb/generic/hullds_sst_it.h>
 #include <ydb/core/blobstorage/vdisk/synclog/blobstorage_synclog_private_events.h>
 #include <ydb/core/blobstorage/vdisk/synclog/phantom_flag_storage/phantom_flag_chunk_extractor.h>
 #include <ydb/core/blobstorage/vdisk/synclog/phantom_flag_storage/phantom_flag_storage_builder.h>
@@ -156,26 +155,6 @@ namespace NKikimr {
             if (SyncLogPtr->GetNumberOfPagesInMemory() > MaxMemPages) {
                 DelayedActions.MemOverflow = true;
             }
-        }
-
-        // put the whole level into SyncLog
-        void TSyncLogKeeperState::PutLevelSegment(const TLevelSegment<TKeyLogoBlob, TMemRecLogoBlob> *seg) {
-            char buffer[MaxRecFullSize];
-            TLevelSegment<TKeyLogoBlob, TMemRecLogoBlob>::TMemIterator it(seg);
-            ui64 lsn = seg->Info.FirstLsn;
-            it.SeekToFirst();
-            while (it.Valid()) {
-                ui32 len = TSerializeRoutines::SetLogoBlob(SlCtx->VCtx->Top->GType,
-                        buffer,
-                        lsn,
-                        it.GetCurKey().LogoBlobID(),
-                        it.GetMemRec().GetIngress());
-                Y_DEBUG_ABORT_UNLESS(len <= sizeof(buffer));
-                PutOne(reinterpret_cast<const TRecordHdr *>(buffer), len);
-                it.Next();
-                ++lsn;
-            }
-            Y_VERIFY_S(lsn <= seg->Info.LastLsn + 1, SlCtx->VCtx->VDiskLogPrefix);
         }
 
         void TSyncLogKeeperState::AdvanceRecoveryBase(ui64 lsn) {

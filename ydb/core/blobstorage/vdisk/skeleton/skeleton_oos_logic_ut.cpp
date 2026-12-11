@@ -12,7 +12,7 @@ namespace NKikimr {
     Y_UNIT_TEST_SUITE(TOosLogicTests) {
 
         Y_UNIT_TEST(RenderHtml) {
-            TOutOfSpaceLogic logic(nullptr, nullptr);
+            TOutOfSpaceLogic logic(nullptr);
             TStringStream str;
             logic.RenderHtml(str);
         }

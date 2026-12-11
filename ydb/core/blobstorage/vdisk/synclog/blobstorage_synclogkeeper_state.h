@@ -70,8 +70,6 @@ namespace NKikimr {
             TString CalculateFirstLsnToKeepDecomposed() const;
             void PutOne(const TRecordHdr *rec, ui32 size);
             void PutMany(const void *buf, ui32 size);
-            // put the whole level into SyncLog
-            void PutLevelSegment(const TLevelSegment<TKeyLogoBlob, TMemRecLogoBlob> *seg);
 
             // incoming events
             void TrimTailEvent(ui64 trimTailLsn);

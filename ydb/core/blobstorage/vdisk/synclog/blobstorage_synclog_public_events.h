@@ -6,7 +6,6 @@
 #include <ydb/core/blobstorage/base/blobstorage_syncstate.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_pdiskctx.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_lsnmngr.h>
-#include <ydb/core/blobstorage/vdisk/hulldb/generic/hullds_sst.h>
 #include <ydb/core/blobstorage/vdisk/hulldb/base/hullbase_logoblob.h>
 
 namespace NKikimr {
@@ -53,22 +52,6 @@ namespace NKikimr {
 
         private:
             TSequenceOfRecs SeqOfRecs;
-        };
-
-        ////////////////////////////////////////////////////////////////////////////
-        // TEvSyncLogPutSst -- put a sst to synclog
-        ////////////////////////////////////////////////////////////////////////////
-        struct TEvSyncLogPutSst :
-            public TEventLocal<TEvSyncLogPutSst, TEvBlobStorage::EvSyncLogPutSst>
-        {
-            using TLevelSegment = NKikimr::TLevelSegment<TKeyLogoBlob, TMemRecLogoBlob>;
-            using TLevelSegmentPtr = TIntrusivePtr<TLevelSegment>;
-
-            TEvSyncLogPutSst(TLevelSegmentPtr levelSegment)
-                : LevelSegment(std::move(levelSegment))
-            {}
-
-            TLevelSegmentPtr LevelSegment;
         };
 
         ////////////////////////////////////////////////////////////////////////////

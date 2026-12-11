@@ -2761,7 +2761,7 @@ namespace NKikimr {
                 Hull->GetHullDs()->Barriers->LIActor);
 
             // initialize Out Of Space Logic
-            OutOfSpaceLogic = std::make_shared<TOutOfSpaceLogic>(VCtx, Hull);
+            OutOfSpaceLogic = std::make_shared<TOutOfSpaceLogic>(VCtx);
 
             // initialize QueryCtx
             QueryCtx = std::make_shared<TQueryCtx>(HullCtx, PDiskCtx, SelfId());

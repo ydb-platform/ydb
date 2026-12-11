@@ -4,42 +4,6 @@
 
 namespace NKikimr {
     ////////////////////////////////////////////////////////////////////////////
-    // TLevelSliceSnapshotForwardIteratorWithStopper
-    // It's a TLevelSliceSnapshot::TForwardIterator with ability to stop
-    // before the end of the database via provided TStopper. We use it split
-    // a whole job to a number of quantums.
-    ////////////////////////////////////////////////////////////////////////////
-    template <class TKey, class TMemRec, class TStopper>
-    class TLevelSliceSnapshotForwardIteratorWithStopper
-        : public ::NKikimr::TLevelIndexSnapshot<TKey, TMemRec>::TForwardIterator
-    {
-    public:
-        using TLevelIndexSnapshot = typename ::NKikimr::TLevelIndexSnapshot<TKey, TMemRec>;
-        using TBase = typename TLevelIndexSnapshot::TForwardIterator;
-
-        TLevelSliceSnapshotForwardIteratorWithStopper(TStopper *stopper,
-                                                      const THullCtxPtr &settings,
-                                                      const TLevelIndexSnapshot *snap)
-            : TBase(settings, snap)
-            , Stopper(stopper)
-        {}
-
-        bool Valid() const {
-            return TBase::Valid() && !Stopper->Enough();
-        }
-
-        void Next() {
-            TBase::Next();
-            if (TBase::Valid()) {
-                Stopper->SetPos(TBase::GetCurKey());
-            }
-        }
-
-    private:
-        TStopper *Stopper;
-    };
-
-    ////////////////////////////////////////////////////////////////////////////
     // TAnubisCandidatesFinder
     ////////////////////////////////////////////////////////////////////////////
     class TAnubisCandidatesFinder {

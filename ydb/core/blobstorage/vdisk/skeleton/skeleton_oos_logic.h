@@ -9,14 +9,13 @@
 namespace NKikimr {
 
     class TVDiskContext;
-    class THull;
 
     ////////////////////////////////////////////////////////////////////////////
     // TOutOfSpaceState -- logic of whether we accept writes or not
     ////////////////////////////////////////////////////////////////////////////
     class TOutOfSpaceLogic {
     public:
-        TOutOfSpaceLogic(TIntrusivePtr<TVDiskContext> vctx, std::shared_ptr<THull> hull);
+        TOutOfSpaceLogic(TIntrusivePtr<TVDiskContext> vctx);
         ~TOutOfSpaceLogic();
 
         // Every write is judged by the color the disk is in right now. What compacting Fresh will
@@ -46,7 +45,6 @@ namespace NKikimr {
 
     private:
         TIntrusivePtr<TVDiskContext> VCtx;
-        std::shared_ptr<THull> Hull;
         class TStat;
         mutable std::unique_ptr<TStat> Stat;
 

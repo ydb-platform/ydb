@@ -177,14 +177,6 @@ namespace NKikimr {
                 PerformActions(ctx);
             }
 
-            void Handle(TEvSyncLogPutSst::TPtr& ev, const TActorContext& ctx) {
-                if (SlCtx->VCtx->Top->GType.GetErasure() == TBlobStorageGroupType::ErasureNone) {
-                    return;
-                }
-                KeepState.PutLevelSegment(ev->Get()->LevelSegment.Get());
-                PerformActions(ctx);
-            }
-
             void Handle(TEvSyncLogDbBirthLsn::TPtr& ev, const TActorContext& ctx) {
                 KeepState.AdvanceRecoveryBase(ev->Get()->DbBirthLsn);
                 PerformActions(ctx);
@@ -357,7 +349,6 @@ namespace NKikimr {
 
             STRICT_STFUNC(StateFunc,
                 HFunc(TEvSyncLogPut, Handle)
-                HFunc(TEvSyncLogPutSst, Handle)
                 HFunc(TEvSyncLogTrim, Handle)
                 HFunc(TEvSyncLogDbBirthLsn, Handle)
                 HFunc(TEvSyncLogFreeChunk, Handle)

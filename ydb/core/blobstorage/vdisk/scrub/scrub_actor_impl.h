@@ -76,7 +76,6 @@ namespace NKikimr {
         ui64 GenerateRestoreCorruptedBlobQuery();
         void Handle(TAutoPtr<TEventHandle<TEvRestoreCorruptedBlobResult>> ev);
         void Handle(TAutoPtr<TEventHandle<TEvNonrestoredCorruptedBlobNotify>> ev);
-        void HandleGenerateRestoreCorruptedBlobQuery();
 
     public:
         TScrubCoroImpl(TScrubContext::TPtr scrubCtx, NKikimrVDiskData::TScrubEntrypoint scrubEntrypoint,

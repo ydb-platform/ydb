@@ -204,11 +204,6 @@ namespace NKikimr {
                 ctx.Send(ev.Release());
             }
 
-            void Handle(TEvSyncLogPutSst::TPtr& ev, const TActorContext& ctx) {
-                ++SlCtx->IFaceMonGroup.SyncPutSstMsgs();
-                ctx.Send(ev->Forward(KeeperId));
-            }
-
             void Handle(TEvSyncLogReadFinished::TPtr &ev, const TActorContext &ctx) {
                 Y_UNUSED(ctx);
                 NeighborsPtr->Unlock(ev->Get()->VDiskID);
@@ -317,7 +312,6 @@ namespace NKikimr {
                 hFunc(TEvSyncLogReserveFullSync, Handle)
                 hFunc(TEvSyncLogWatch, Handle)
                 HFunc(TEvSyncLogPut, Handle)
-                HFunc(TEvSyncLogPutSst, Handle)
                 HFunc(TEvSyncLogCommitDone, Handle)
                 HFunc(TEvSyncLogDiskOutOfSpace, Handle)
                 HFunc(TEvBlobStorage::TEvVSync, Handle)

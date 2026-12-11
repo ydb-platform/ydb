@@ -5,7 +5,8 @@
 #include "blobstorage_hullcompactdeferredqueue.h"
 #include <ydb/core/blobstorage/vdisk/balance/handoff_map.h>
 #include <ydb/core/blobstorage/vdisk/hulldb/generic/blobstorage_hullwritesst.h>
-#include <ydb/core/blobstorage/vdisk/hulldb/blobstorage_hullgcmap.h>
+#include <ydb/core/blobstorage/vdisk/hulldb/hull_ds_all_snap.h>
+#include <ydb/core/blobstorage/vdisk/hulldb/generic/blobstorage_hullmergeits.h>
 #include <ydb/core/blobstorage/vdisk/scrub/restore_corrupted_blob_actor.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_hugeblobctx.h>
 #include <ydb/core/base/appdata.h>

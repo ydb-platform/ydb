@@ -16,11 +16,12 @@ on:
         type: string
         default: "2"
 
-# One exporter at a time: overlapping runs can overwrite open_runs / watermark.
-# Long workflow=all backfills: prefer local CLI — a newer schedule can replace a pending dispatch.
+# One exporter at a time: overlapping runs can overwrite open_runs / cursors.
+# queue:max keeps a pending dispatch when the next cron arrives. Long workflow=all → CLI.
 concurrency:
   group: collect-analytics-fast
   cancel-in-progress: false
+  queue: max
 
 defaults:
   run:
@@ -398,7 +399,8 @@ jobs:
         GITHUB_TOKEN: ${{ secrets.YDBOT_TOKEN }}
         # Empty → DEFAULT_METRICS_WORKFLOWS. Schedule must not fall back to 'all'.
         CI_METRICS_WORKFLOW: ${{ github.event_name == 'workflow_dispatch' && inputs.workflow || '' }}
-      run: python3 .github/scripts/utils/analytics/github_actions/export_github_job_metrics.py --hours ${{ github.event_name == 'workflow_dispatch' && inputs.hours || 2 }}
+        CI_METRICS_HOURS: ${{ github.event_name == 'workflow_dispatch' && inputs.hours || 2 }}
+      run: python3 .github/scripts/utils/analytics/github_actions/export_github_job_metrics.py --hours "$CI_METRICS_HOURS"
     - name: Export runner capacity
       continue-on-error: true
       env:

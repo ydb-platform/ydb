@@ -1,4 +1,4 @@
-"""GitHub REST/GraphQL with retry and a rate-limit budget. No YDB imports."""
+"""GitHub REST with retry and a rate-limit budget. No YDB imports."""
 
 from __future__ import annotations
 
@@ -16,7 +16,6 @@ RETRYABLE_STATUS = frozenset({429, 502, 503, 504})
 # Stop while there is still headroom, so a caller that has to finish a few more
 # requests to leave its state consistent can do so.
 RATE_LIMIT_RESERVE = 50
-GRAPHQL_URL = "https://api.github.com/graphql"
 RATE_LIMIT_URL = "https://api.github.com/rate_limit"
 
 
@@ -152,79 +151,6 @@ def github_get(
             time.sleep(backoff)
             backoff = min(backoff * 2, 30)
     raise RuntimeError(f"GitHub API request failed for {url}: {last_error}")
-
-
-def github_graphql(
-    query: str,
-    variables: Optional[Dict[str, Any]] = None,
-    *,
-    token: Optional[str] = None,
-    retries: int = 5,
-    timeout: int = 60,
-) -> Dict[str, Any]:
-    """POST /graphql. Raises RateLimitExhausted when GraphQL points hit the reserve."""
-    token = _resolve_token(token)
-    body = json.dumps({"query": query, "variables": variables or {}}).encode("utf-8")
-    headers = _auth_headers(token)
-    headers["Content-Type"] = "application/json"
-    backoff = 2.0
-    last_error: Optional[BaseException] = None
-    for attempt in range(1, retries + 1):
-        try:
-            request = Request(GRAPHQL_URL, data=body, headers=headers, method="POST")
-            with urlopen(request, timeout=timeout) as response:
-                payload = json.loads(response.read().decode("utf-8"))
-            remaining = _int_header(response.headers, "x-ratelimit-remaining")
-            if remaining is not None and remaining <= RATE_LIMIT_RESERVE:
-                raise RateLimitExhausted(
-                    remaining,
-                    _int_header(response.headers, "x-ratelimit-reset"),
-                    resource="GraphQL",
-                )
-            errors = payload.get("errors") if isinstance(payload, dict) else None
-            if errors:
-                msg = "; ".join(
-                    str(err.get("message") or err) for err in errors if isinstance(err, dict)
-                )
-                joined = msg.lower()
-                if "rate limit" in joined or "api rate limit" in joined:
-                    raise RateLimitExhausted(
-                        remaining if remaining is not None else 0,
-                        _int_header(response.headers, "x-ratelimit-reset"),
-                        resource="GraphQL",
-                    )
-                raise RuntimeError(f"GitHub GraphQL errors: {msg}")
-            data = payload.get("data") if isinstance(payload, dict) else None
-            if not isinstance(data, dict):
-                raise RuntimeError("GitHub GraphQL response missing data")
-            return data
-        except RateLimitExhausted:
-            raise
-        except HTTPError as exc:
-            last_error = exc
-            snippet = _error_snippet(exc)
-            if _is_rate_limited(exc, snippet):
-                raise RateLimitExhausted(
-                    _int_header(exc.headers, "x-ratelimit-remaining") or 0,
-                    _int_header(exc.headers, "x-ratelimit-reset"),
-                    resource="GraphQL",
-                ) from exc
-            if _should_retry(exc, snippet) and attempt < retries:
-                retry_after = exc.headers.get("Retry-After") if exc.headers else None
-                sleep_for = float(retry_after) if retry_after and str(retry_after).isdigit() else backoff
-                time.sleep(sleep_for)
-                backoff = min(backoff * 2, 30)
-                continue
-            raise RuntimeError(f"GitHub GraphQL HTTP {exc.code}: {snippet}") from exc
-        except (URLError, TimeoutError, json.JSONDecodeError, OSError, RuntimeError) as exc:
-            if isinstance(exc, RuntimeError) and "GraphQL errors" in str(exc):
-                raise
-            last_error = exc
-            if attempt >= retries:
-                break
-            time.sleep(backoff)
-            backoff = min(backoff * 2, 30)
-    raise RuntimeError(f"GitHub GraphQL request failed: {last_error}")
 
 
 def fetch_rate_limit(*, token: Optional[str] = None) -> Dict[str, Any]:

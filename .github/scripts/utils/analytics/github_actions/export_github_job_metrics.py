@@ -26,7 +26,6 @@ from github_actions.github_api import (
     RateLimitExhausted,
     fetch_rate_limit,
     github_get,
-    github_graphql,
     print_rate_limit,
 )
 from github_actions.state import (
@@ -276,6 +275,7 @@ DEFAULT_METRICS_WORKFLOWS = (
     "gate_postcommits.yml",
     "build_analytics.yml",
     "pr_like_test_benchmark.yml",
+    "compare_configs.yml",
 )
 
 
@@ -305,43 +305,10 @@ REPO_RUN_MAX_PAGES = 30
 # Filtered Actions run lists stop after this many hits; further pages look empty.
 GITHUB_FILTERED_RUN_CAP = 1000
 CREATED_CHUNK = timedelta(hours=6)
-GQL_JOBS_BATCH = 20
+MIN_CREATED_CHUNK = timedelta(minutes=1)
+HOURS_MIN = 1
+HOURS_MAX = 168
 # shortcut: attempt-level skip needs a completion marker; upgrade when upload is transactional per attempt.
-
-WORKFLOW_RUN_JOBS_GQL = """
-query ($ids: [ID!]!) {
-  nodes(ids: $ids) {
-    ... on WorkflowRun {
-      databaseId
-      runAttempt
-      checkSuite {
-        checkRuns(first: 100) {
-          pageInfo { hasNextPage }
-          nodes {
-            databaseId
-            name
-            status
-            conclusion
-            startedAt
-            completedAt
-            steps(first: 50) {
-              pageInfo { hasNextPage }
-              nodes {
-                name
-                status
-                conclusion
-                startedAt
-                completedAt
-                number
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-}
-"""
 
 
 def active_workflow_files(org: str, repo: str) -> List[str]:
@@ -463,117 +430,29 @@ def list_run_jobs(
     return jobs
 
 
-def _gql_enum(value: Any) -> Optional[str]:
-    if value is None:
-        return None
-    text = str(value).strip()
-    return text.lower() if text else None
-
-
-def check_run_to_job(node: Dict[str, Any]) -> tuple:
-    """Map a GraphQL CheckRun to the REST job shape. Second value is True if steps were truncated."""
-    steps_conn = node.get("steps") or {}
-    if not isinstance(steps_conn, dict):
-        steps_conn = {}
-    truncated = bool((steps_conn.get("pageInfo") or {}).get("hasNextPage"))
-    steps = []
-    for step in steps_conn.get("nodes") or []:
-        if not isinstance(step, dict):
-            continue
-        steps.append(
-            {
-                "name": step.get("name") or "",
-                "status": _gql_enum(step.get("status")),
-                "conclusion": _gql_enum(step.get("conclusion")),
-                "started_at": step.get("startedAt"),
-                "completed_at": step.get("completedAt"),
-                "number": step.get("number"),
-            }
-        )
-    job = {
-        "id": node.get("databaseId"),
-        "name": node.get("name") or "",
-        "status": _gql_enum(node.get("status")),
-        "conclusion": _gql_enum(node.get("conclusion")),
-        "started_at": node.get("startedAt"),
-        "completed_at": node.get("completedAt"),
-        "steps": steps,
-    }
-    return job, truncated
-
-
-def jobs_from_workflow_run_node(node: Dict[str, Any]) -> tuple:
-    """Return (jobs, truncated) from a WorkflowRun GraphQL node."""
-    suite = node.get("checkSuite") or {}
-    runs_conn = suite.get("checkRuns") if isinstance(suite, dict) else {}
-    if not isinstance(runs_conn, dict):
-        runs_conn = {}
-    truncated = bool((runs_conn.get("pageInfo") or {}).get("hasNextPage"))
-    jobs: List[Dict[str, Any]] = []
-    for check in runs_conn.get("nodes") or []:
-        if not isinstance(check, dict):
-            continue
-        job, steps_cut = check_run_to_job(check)
-        truncated = truncated or steps_cut
-        jobs.append(job)
-    return jobs, truncated
-
-
-def fetch_jobs_graphql_batch(runs: List[Dict[str, Any]]) -> Dict[int, List[Dict[str, Any]]]:
-    """Jobs via GraphQL. Truncated nodes are omitted so the caller can use REST."""
-    node_ids = [str(run["node_id"]) for run in runs if run.get("node_id")]
-    if not node_ids:
-        return {}
-    data = github_graphql(WORKFLOW_RUN_JOBS_GQL, {"ids": node_ids})
-    out: Dict[int, List[Dict[str, Any]]] = {}
-    for node in data.get("nodes") or []:
-        if not isinstance(node, dict) or node.get("databaseId") is None:
-            continue
-        try:
-            run_id = int(node["databaseId"])
-        except (TypeError, ValueError):
-            continue
-        jobs, truncated = jobs_from_workflow_run_node(node)
-        if not truncated:
-            out[run_id] = jobs
-    return out
-
-
 def list_jobs_for_runs(
     org: str,
     repo: str,
     runs: List[Dict[str, Any]],
 ) -> Dict[int, Optional[List[Dict[str, Any]]]]:
-    """GraphQL batch; REST per run when GQL is incomplete. None → queue in failed_runs."""
+    """REST jobs per run/attempt. None → queue in failed_runs."""
     by_id: Dict[int, Optional[List[Dict[str, Any]]]] = {}
-    for offset in range(0, len(runs), GQL_JOBS_BATCH):
-        batch = runs[offset : offset + GQL_JOBS_BATCH]
+    for run in runs:
+        ref = run_ref(run)
+        if ref is None:
+            continue
+        run_id, attempt = ref
         try:
-            mapped = fetch_jobs_graphql_batch(batch)
+            by_id[run_id] = list_run_jobs(org, repo, run_id, attempt=attempt)
         except RateLimitExhausted:
             raise
-        except Exception as exc:  # noqa: BLE001 — fall back per run
-            print(f"Warning: GraphQL jobs batch failed, using REST: {exc}")
-            mapped = {}
-        for run in batch:
-            ref = run_ref(run)
-            if ref is None:
-                continue
-            run_id, attempt = ref
-            if run_id in mapped:
-                by_id[run_id] = mapped[run_id]
-                continue
-            try:
-                by_id[run_id] = list_run_jobs(org, repo, run_id, attempt=attempt)
-            except RateLimitExhausted:
-                raise
-            except NotFound:
-                print(f"Run {run_id} is gone, not retrying")
-                by_id[run_id] = []
-            except Exception as exc:  # noqa: BLE001 — caller queues retry
-                print(f"Warning: failed to list jobs for run {run_id}: {exc}")
-                by_id[run_id] = None
-            time.sleep(0.02)
+        except NotFound:
+            print(f"Run {run_id} is gone, not retrying")
+            by_id[run_id] = []
+        except Exception as exc:  # noqa: BLE001 — caller queues retry
+            print(f"Warning: failed to list jobs for run {run_id}: {exc}")
+            by_id[run_id] = None
+        time.sleep(0.02)
     return by_id
 
 
@@ -699,14 +578,23 @@ def list_repo_runs(
     runs: List[Dict[str, Any]] = []
     seen = set()
     empty_streak = 0
+    total_count: Optional[int] = None
     for page in range(1, max_pages + 1):
         params = dict(params_base)
         params["page"] = page
-        batch = get(url, params=params).get("workflow_runs") or []
+        payload = get(url, params=params) or {}
+        if total_count is None:
+            try:
+                total_count = int(payload.get("total_count"))
+            except (TypeError, ValueError):
+                total_count = None
+        batch = payload.get("workflow_runs") or []
         if not batch:
             empty_streak += 1
             if empty_streak >= 2:
-                # status/created filters are capped; empty tail can hide older runs.
+                # Exact 1000 with total_count=1000 is complete; >1000 (or unknown) is capped.
+                if total_count is not None:
+                    return runs, total_count > GITHUB_FILTERED_RUN_CAP
                 return runs, len(runs) >= GITHUB_FILTERED_RUN_CAP
             continue
         empty_streak = 0
@@ -719,6 +607,35 @@ def list_repo_runs(
         if page < max_pages:
             time.sleep(0.05)
     return runs, True
+
+
+def _list_completed_runs_bisect(
+    org: str,
+    repo: str,
+    workflow: str,
+    chunk_start: datetime,
+    chunk_end: datetime,
+) -> List[Dict[str, Any]]:
+    """List completed runs; bisect capped windows until each slice is complete."""
+    runs, truncated = list_workflow_runs_window(
+        org,
+        repo,
+        workflow,
+        chunk_start,
+        created_until=chunk_end,
+        status="completed",
+    )
+    if not truncated:
+        return runs
+    if chunk_end - chunk_start <= MIN_CREATED_CHUNK:
+        raise RuntimeError(
+            f"workflow {workflow} created {chunk_start.isoformat()}.."
+            f"{chunk_end.isoformat()} hit GitHub's {GITHUB_FILTERED_RUN_CAP}-run cap"
+        )
+    mid = chunk_start + (chunk_end - chunk_start) / 2
+    return _list_completed_runs_bisect(org, repo, workflow, chunk_start, mid) + _list_completed_runs_bisect(
+        org, repo, workflow, mid, chunk_end
+    )
 
 
 def collect_rows(
@@ -735,21 +652,16 @@ def collect_rows(
     run_count = 0
     skip_job_ids = skip_job_ids or set()
     until = created_until or datetime.now(timezone.utc)
+    seen_refs: set = set()
     for chunk_start, chunk_end in created_chunks(created_since, until):
-        chunk_runs, truncated = list_workflow_runs_window(
-            org,
-            repo,
-            workflow,
-            chunk_start,
-            created_until=chunk_end,
-            status="completed",
-        )
-        if truncated:
-            raise RuntimeError(
-                f"workflow {workflow} created {chunk_start.isoformat()}.."
-                f"{chunk_end.isoformat()} hit GitHub's {GITHUB_FILTERED_RUN_CAP}-run cap"
-            )
-        ready = [run for run in chunk_runs if run_ref(run) is not None]
+        chunk_runs = _list_completed_runs_bisect(org, repo, workflow, chunk_start, chunk_end)
+        ready = []
+        for run in chunk_runs:
+            ref = run_ref(run)
+            if ref is None or ref in seen_refs:
+                continue
+            seen_refs.add(ref)
+            ready.append(run)
         if not ready:
             continue
         try:
@@ -805,6 +717,16 @@ def fetch_run(org: str, repo: str, run_id: int, attempt: Optional[int] = None) -
     return github_get(base)
 
 
+def _parse_hours(value: str) -> int:
+    try:
+        hours = int(value)
+    except (TypeError, ValueError) as exc:
+        raise argparse.ArgumentTypeError("hours must be an integer") from exc
+    if hours < HOURS_MIN or hours > HOURS_MAX:
+        raise argparse.ArgumentTypeError(f"hours must be {HOURS_MIN}..{HOURS_MAX}")
+    return hours
+
+
 def parse_args(argv=None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Export GitHub job/step timings as CI metrics")
     parser.add_argument("--org", default=os.environ.get("CI_METRICS_ORG", DEFAULT_ORG))
@@ -818,7 +740,12 @@ def parse_args(argv=None) -> argparse.Namespace:
             "Default: built-in whitelist. Pass 'all' for every active workflow."
         ),
     )
-    parser.add_argument("--hours", type=int, default=2, help="Cold-start lookback in hours (default 2)")
+    parser.add_argument(
+        "--hours",
+        type=_parse_hours,
+        default=2,
+        help=f"Cold-start lookback in hours ({HOURS_MIN}..{HOURS_MAX}, default 2)",
+    )
     parser.add_argument("--table-path", default=None)
     return parser.parse_args(argv)
 
@@ -921,6 +848,9 @@ def since_for_workflow(
         return completed_since(hours, None)
     if workflow in cursors:
         return completed_since(hours, cursors[workflow])
+    # Allowlist files keep the legacy watermark even for a named --workflow export.
+    if workflow in DEFAULT_METRICS_WORKFLOWS and last_export is not None:
+        return completed_since(hours, last_export)
     if is_default_allowlist:
         return completed_since(hours, last_export)
     return completed_since(hours, None)
@@ -950,10 +880,8 @@ def main(argv=None) -> int:
             )
             return 1
         last_export, watermark_ok = load_watermark()
-        needs_watermark = (
-            not export_all
-            and is_default_allowlist
-            and any(wf not in cursors for wf in workflows)
+        needs_watermark = not export_all and any(
+            wf in DEFAULT_METRICS_WORKFLOWS and wf not in cursors for wf in workflows
         )
         if needs_watermark and not watermark_ok:
             print(
@@ -1084,7 +1012,7 @@ def main(argv=None) -> int:
             print("Warning: in-progress runs stay on the previous open-run list")
         if not save_failed_runs(failed):
             state_ok = False
-        if advanced and not rate_limited:
+        if advanced and not rate_limited and state_ok:
             merged = dict(cursors)
             merged.update(advanced)
             if not save_export_cursors(merged):

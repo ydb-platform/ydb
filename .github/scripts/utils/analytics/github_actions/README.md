@@ -203,8 +203,9 @@ python3 .github/scripts/utils/analytics/github_actions/export_runner_capacity.py
 `export_github_job_metrics.py`: whitelist по умолчанию; `--workflow all` —
 ручной backfill (`--hours`, cursors не двигает). Прогресс — `export_cursors`
 (overlap 30m); `export_watermark` только cold-read пока курсора нет.
-Completed runs — REST по файлу (чанки 6ч); jobs — GraphQL, REST при truncate/error.
-In-flight — `open_runs`. Перед/после — REST+GraphQL rate limit.
+Schedule — каждые 30 минут. Completed runs — REST по файлу (чанки 6ч, bisect
+при cap 1000); jobs — REST `/runs/{id}/attempts/{n}/jobs`.
+In-flight — `open_runs`. Перед/после — rate limit (REST+GraphQL budgets).
 
 `export_runner_capacity.py` пишет снимок в `analytics/ci_capacity` (отдельная
 таблица, TTL 1 год, как у `ci_metrics`). В снимке квота Compute, сколько

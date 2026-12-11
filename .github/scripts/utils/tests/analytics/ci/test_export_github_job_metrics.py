@@ -22,16 +22,16 @@ from github_actions.export_github_job_metrics import (
     DEFAULT_METRICS_WORKFLOWS,
     already_exported,
     attach_pull_requests,
-    check_run_to_job,
     completed_since,
     created_chunks,
-    jobs_from_workflow_run_node,
     list_jobs_for_runs,
     list_repo_runs,
     metrics_from_workflow_run,
     open_runs_to_save,
+    parse_args,
     pull_requests_have_target,
     selected_workflows,
+    since_for_workflow,
 )
 from github_actions.github_api import format_rate_limit
 
@@ -49,6 +49,7 @@ class WorkflowNamesTest(unittest.TestCase):
         try:
             os.environ.pop("CI_METRICS_WORKFLOW", None)
             self.assertEqual(selected_workflows(None), list(DEFAULT_METRICS_WORKFLOWS))
+            self.assertIn("compare_configs.yml", DEFAULT_METRICS_WORKFLOWS)
             self.assertEqual(selected_workflows(["ALL"]), ["all"])
             os.environ["CI_METRICS_WORKFLOW"] = "all"
             self.assertEqual(selected_workflows(None), ["all"])
@@ -555,18 +556,37 @@ class HeldRunTest(unittest.TestCase):
 
 
 class ListRepoRunsTest(unittest.TestCase):
-    def test_filtered_cap_is_truncated(self):
+    def test_over_cap_total_count_is_truncated(self):
         def fetcher(_url, params=None):
             page = params["page"]
             if page <= 10:
-                return {"workflow_runs": [{"id": (page - 1) * 100 + i} for i in range(100)]}
-            return {"workflow_runs": []}
+                return {
+                    "total_count": 2500,
+                    "workflow_runs": [{"id": (page - 1) * 100 + i} for i in range(100)],
+                }
+            return {"total_count": 2500, "workflow_runs": []}
 
         runs, truncated = list_repo_runs(
             "ydb-platform", "ydb", "in_progress", per_page=100, max_pages=30, fetcher=fetcher
         )
         self.assertEqual(len(runs), 1000)
         self.assertTrue(truncated)
+
+    def test_exact_thousand_total_count_is_complete(self):
+        def fetcher(_url, params=None):
+            page = params["page"]
+            if page <= 10:
+                return {
+                    "total_count": 1000,
+                    "workflow_runs": [{"id": (page - 1) * 100 + i} for i in range(100)],
+                }
+            return {"total_count": 1000, "workflow_runs": []}
+
+        runs, truncated = list_repo_runs(
+            "ydb-platform", "ydb", "in_progress", per_page=100, max_pages=30, fetcher=fetcher
+        )
+        self.assertEqual(len(runs), 1000)
+        self.assertFalse(truncated)
 
 
 class CreatedChunksTest(unittest.TestCase):
@@ -579,121 +599,87 @@ class CreatedChunksTest(unittest.TestCase):
         self.assertEqual(parts[-1][1], end)
 
 
-class CheckRunMappingTest(unittest.TestCase):
-    # Paired REST / GraphQL shapes for one Actions job (same fields metrics use).
-    REST_JOB = {
-        "id": 99,
-        "name": "build",
-        "status": "completed",
-        "conclusion": "success",
-        "started_at": "2026-12-01T10:00:00Z",
-        "completed_at": "2026-12-01T10:05:00Z",
-        "steps": [
-            {
-                "name": "checkout",
-                "status": "completed",
-                "conclusion": "success",
-                "started_at": "2026-12-01T10:00:01Z",
-                "completed_at": "2026-12-01T10:00:10Z",
-                "number": 1,
-            }
-        ],
-    }
-    GQL_CHECK = {
-        "databaseId": 99,
-        "name": "build",
-        "status": "COMPLETED",
-        "conclusion": "SUCCESS",
-        "startedAt": "2026-12-01T10:00:00Z",
-        "completedAt": "2026-12-01T10:05:00Z",
-        "steps": {
-            "pageInfo": {"hasNextPage": False},
-            "nodes": [
-                {
-                    "name": "checkout",
-                    "status": "COMPLETED",
-                    "conclusion": "SUCCESS",
-                    "startedAt": "2026-12-01T10:00:01Z",
-                    "completedAt": "2026-12-01T10:00:10Z",
-                    "number": 1,
-                }
-            ],
-        },
-    }
-
-    def test_graphql_matches_rest_job_fields(self):
-        job, truncated = check_run_to_job(self.GQL_CHECK)
-        self.assertFalse(truncated)
-        for key in ("id", "name", "status", "conclusion", "started_at", "completed_at"):
-            self.assertEqual(job[key], self.REST_JOB[key], key)
-        self.assertEqual(job["steps"][0]["name"], self.REST_JOB["steps"][0]["name"])
-        self.assertEqual(job["steps"][0]["number"], self.REST_JOB["steps"][0]["number"])
-
-    def test_metrics_rows_match_for_graphql_and_rest(self):
-        run = {
-            "id": 1,
-            "run_attempt": 1,
-            "event": "push",
-            "name": "PR-check",
-            "head_sha": "abc",
-            "head_branch": "main",
-            "html_url": "https://example.test/run/1",
-        }
-        gql_job, _ = check_run_to_job(self.GQL_CHECK)
-        rest_rows = metrics_from_workflow_run(run, [self.REST_JOB])
-        gql_rows = metrics_from_workflow_run(run, [gql_job])
-        key = lambda r: (r["github_job_id"], r["source"], r["name"])
-        self.assertEqual({key(r) for r in rest_rows}, {key(r) for r in gql_rows})
-
-    def test_truncated_check_runs_force_rest(self):
-        jobs, truncated = jobs_from_workflow_run_node(
-            {
-                "checkSuite": {
-                    "checkRuns": {
-                        "pageInfo": {"hasNextPage": True},
-                        "nodes": [self.GQL_CHECK],
-                    }
-                }
-            }
-        )
-        self.assertTrue(truncated)
-        self.assertEqual(jobs[0]["id"], 99)
-
-
 class ListJobsForRunsTest(unittest.TestCase):
-    def test_rest_fallback_when_graphql_omits_run(self):
+    def test_lists_each_run_attempt_over_rest(self):
         runs = [
-            {"id": 1, "run_attempt": 1, "node_id": "R_1"},
-            {"id": 2, "run_attempt": 3, "node_id": "R_2"},
+            {"id": 1, "run_attempt": 1},
+            {"id": 2, "run_attempt": 3},
         ]
-        with patch.object(
-            export_github_job_metrics,
-            "fetch_jobs_graphql_batch",
-            return_value={1: [{"id": 11, "name": "a", "steps": []}]},
-        ), patch.object(
-            export_github_job_metrics,
-            "list_run_jobs",
-            return_value=[{"id": 22, "name": "b", "steps": []}],
-        ) as rest:
-            out = list_jobs_for_runs("ydb-platform", "ydb", runs)
-        self.assertEqual(out[1][0]["id"], 11)
-        self.assertEqual(out[2][0]["id"], 22)
-        rest.assert_called_once_with("ydb-platform", "ydb", 2, attempt=3)
+        calls = []
 
-    def test_rest_fallback_when_graphql_batch_errors(self):
-        runs = [{"id": 7, "run_attempt": 2, "node_id": "R_7"}]
-        with patch.object(
-            export_github_job_metrics,
-            "fetch_jobs_graphql_batch",
-            side_effect=RuntimeError("complexity"),
-        ), patch.object(
-            export_github_job_metrics,
-            "list_run_jobs",
-            return_value=[{"id": 70, "steps": []}],
-        ) as rest:
+        def fake_jobs(org, repo, run_id, per_page=100, attempt=None):
+            calls.append((run_id, attempt))
+            return [{"id": run_id * 10, "steps": []}]
+
+        with patch.object(export_github_job_metrics, "list_run_jobs", fake_jobs):
             out = list_jobs_for_runs("ydb-platform", "ydb", runs)
-        self.assertEqual(out[7][0]["id"], 70)
-        rest.assert_called_once_with("ydb-platform", "ydb", 7, attempt=2)
+        self.assertEqual(out[1][0]["id"], 10)
+        self.assertEqual(out[2][0]["id"], 20)
+        self.assertEqual(calls, [(1, 1), (2, 3)])
+
+
+class HoursArgTest(unittest.TestCase):
+    def test_hours_out_of_range_is_rejected(self):
+        with self.assertRaises(SystemExit):
+            parse_args(["--hours", "0"])
+        with self.assertRaises(SystemExit):
+            parse_args(["--hours", "999"])
+
+    def test_hours_ok(self):
+        self.assertEqual(parse_args(["--hours", "24"]).hours, 24)
+
+
+class SinceForWorkflowTest(unittest.TestCase):
+    def test_named_allowlist_file_uses_watermark_without_cursor(self):
+        wm = datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)
+        since = since_for_workflow(
+            "pr_check.yml",
+            2,
+            export_all=False,
+            is_default_allowlist=False,
+            cursors={},
+            last_export=wm,
+        )
+        self.assertEqual(since, wm - timedelta(minutes=30))
+
+    def test_non_allowlist_file_uses_hours(self):
+        wm = datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)
+        before = datetime.now(timezone.utc)
+        since = since_for_workflow(
+            "docs_preview.yaml",
+            2,
+            export_all=False,
+            is_default_allowlist=False,
+            cursors={},
+            last_export=wm,
+        )
+        after = datetime.now(timezone.utc)
+        self.assertGreaterEqual(since, before - timedelta(hours=2, seconds=2))
+        self.assertLessEqual(since, after - timedelta(hours=2, seconds=-2))
+
+
+class BisectChunksTest(unittest.TestCase):
+    def test_bisects_a_capped_window(self):
+        start = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        end = start + timedelta(hours=6)
+        mid = start + timedelta(hours=3)
+        calls = []
+
+        def fake_window(org, repo, workflow, created_since, **kwargs):
+            created_until = kwargs.get("created_until")
+            calls.append((created_since, created_until))
+            if created_since == start and created_until == end:
+                return [{"id": 1, "run_attempt": 1}] * 1000, True
+            return [{"id": 2, "run_attempt": 1}], False
+
+        with patch.object(export_github_job_metrics, "list_workflow_runs_window", fake_window):
+            runs = export_github_job_metrics._list_completed_runs_bisect(
+                "ydb-platform", "ydb", "pr_check.yml", start, end
+            )
+        self.assertEqual(len(runs), 2)
+        self.assertEqual(calls[0], (start, end))
+        self.assertIn((start, mid), calls)
+        self.assertIn((mid, end), calls)
 
 
 class RateLimitFormatTest(unittest.TestCase):
@@ -822,6 +808,15 @@ class CursorDisciplineTest(unittest.TestCase):
         ) as save:
             self.assertEqual(export_github_job_metrics.main([]), 1)
         save.assert_not_called()
+
+    def test_failed_retry_state_keeps_cursors(self):
+        with self._patch_main(), patch.object(
+            export_github_job_metrics, "save_failed_runs", return_value=False
+        ), patch.object(
+            export_github_job_metrics, "save_export_cursors"
+        ) as save_cursors:
+            self.assertEqual(export_github_job_metrics.main([]), 0)
+        save_cursors.assert_not_called()
 
 
 class ReadStateTest(unittest.TestCase):

@@ -31,8 +31,6 @@ class TestConfigValidation(RestartToAnotherVersionFixture):
             erasure=Erasure.MIRROR_3_DC,
             nodes=3,
             use_self_management=True,
-            extra_grpc_services=["config"],
-            simple_config=True,
             use_config_store=True,
             separate_node_configs=True,
         )
@@ -69,7 +67,6 @@ class TestConfigValidation(RestartToAnotherVersionFixture):
         active = run_config(root, "fetch").stdout
         persisted = root.read_node_config()
         changed = yaml.safe_load(active)
-        changed["metadata"]["version"] += 1
         log = changed["config"].setdefault("log_config", {})
         log["default_level"] = 6 if log.get("default_level") != 6 else 4
         candidate = tmp_path / "config.yaml"

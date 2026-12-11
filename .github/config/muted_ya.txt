@@ -143,6 +143,8 @@ ydb/tests/functional/bridge test_state_storage_selfheal_piles.py.TestBridgeState
 ydb/tests/functional/bridge test_state_storage_selfheal_piles.py.TestBridgeStateStorageSelfHealPileTransitions.test_disconnected_pile_waits_for_rejoin[reassign]
 ydb/tests/functional/bridge test_three_piles.py.TestBridgeThreePiles.test_takedown_and_rejoin[r2]
 ydb/tests/functional/bridge test_three_piles.py.TestBridgeThreePiles.test_takedown_and_rejoin[r3]
+ydb/tests/functional/config test_distconf_reassign_state_storage.py.TestKiKiMRChangeRingGroupWithConfigDistconfBadCases.test
+ydb/tests/functional/config test_distconf_reassign_state_storage.py.TestKiKiMRDistConfReassignStateStorageBadCases.test_cluster_change_state_storage
 ydb/tests/functional/dstool test_canonical_requests.py.Test.test_group_take_snapshot
 ydb/tests/functional/hive py3test.[*/*] chunk
 ydb/tests/functional/hive test_create_tablets.py.TestHive.test_when_create_tablets_then_can_lookup_them
@@ -161,6 +163,7 @@ ydb/tests/functional/secrets test_read_secret.py.test_admin_read_rejects_missing
 ydb/tests/functional/secrets test_read_secret.py.test_database_create_and_drop_are_scoped_to_one_database
 ydb/tests/functional/secrets test_read_secret.py.test_database_create_and_drop_read_secret_without_describe_schema[]
 ydb/tests/functional/secrets test_read_secret.py.test_database_create_and_drop_read_secret_without_describe_schema[test-value]
+ydb/tests/functional/secrets test_read_secret.py.test_read_follows_secret_ownership
 ydb/tests/functional/serializable py3test.sole chunk
 ydb/tests/functional/serializable test.py.test_local
 ydb/tests/functional/sqs/cloud test_yandex_cloud_mode.py.TestSqsYandexCloudMode.test_fifo_groups_with_dlq_in_cloud[tables_format_v1]

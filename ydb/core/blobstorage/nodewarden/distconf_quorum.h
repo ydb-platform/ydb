@@ -4,11 +4,11 @@
 
 namespace NKikimr::NStorage {
 
+    bool HasSameConfigVoters(const NKikimrBlobStorage::TStorageConfig& lhs, const NKikimrBlobStorage::TStorageConfig& rhs);
+
     bool HasNodeQuorum(const NKikimrBlobStorage::TStorageConfig& config, std::span<TNodeIdentifier> successful,
         TBridgePileId singleBridgePileId, const TNodeWardenConfig& nwConfig, TStringStream *out,
         bool allowConfigQuorum = false);
-
-    using TSuccessfulDisk = std::tuple<TNodeIdentifier, TString, std::optional<ui64>>;
 
     bool HasDiskQuorum(const NKikimrBlobStorage::TStorageConfig& config, std::span<TSuccessfulDisk> successful,
         TBridgePileId singleBridgePileId, const TNodeWardenConfig& nwConfig, IOutputStream *out, const char *name);

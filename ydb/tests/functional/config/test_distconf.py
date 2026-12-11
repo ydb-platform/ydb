@@ -645,19 +645,30 @@ class TestKiKiMRDistConfBasic(DistConfKiKiMRTest):
     def test_replace_config_unknown_fields(self, location):
         check_replace_config_unknown_fields(self.cluster, self.cluster.config_client, location)
 
-    def test_replace_toggles_commit_barrier(self):
+    def test_replace_enables_voting_and_rejects_disabling_it(self):
         client = self.cluster.config_client
         current = yaml.safe_load(fetch_config(client))
         barrier = 'enable_distconf_commit_barrier'
         policy = current['config']['self_management_config']
         assert not policy.get(barrier, False)
 
-        for field, value in ((barrier, True), (barrier, False), ('automatic_state_storage_management', False)):
+        for field, value in ((barrier, True), ('automatic_state_storage_management', False)):
             policy[field] = value
             bump_config_version(current)
             operation = client.replace_config(yaml.dump(current)).operation
             assert operation.status == StatusIds.SUCCESS, operation
             assert yaml.safe_load(fetch_config(client)) == current
+
+        operation = client.replace_config(yaml.dump(current)).operation
+        assert operation.status == StatusIds.SUCCESS, operation
+        published = yaml.safe_load(fetch_config(client))
+        assert published == current
+        policy[barrier] = False
+        bump_config_version(current)
+        operation = client.replace_config(yaml.dump(current)).operation
+        assert operation.status != StatusIds.SUCCESS, operation
+        assert any("Disabling configuration voting" in issue.message for issue in operation.issues), operation
+        assert yaml.safe_load(fetch_config(client)) == published
 
     def test_dry_run_valid_config_not_applied(self):
         fetched_config = fetch_config(self.cluster.config_client)

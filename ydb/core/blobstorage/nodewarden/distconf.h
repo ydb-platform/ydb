@@ -42,6 +42,8 @@ namespace NKikimr::NStorage {
         }
     };
 
+    using TSuccessfulDisk = std::tuple<TNodeIdentifier, TString, std::optional<ui64>>;
+
     struct TStorageConfigMeta : NKikimrBlobStorage::TStorageConfigMeta {
         TStorageConfigMeta(const NKikimrBlobStorage::TStorageConfigMeta& m)
             : NKikimrBlobStorage::TStorageConfigMeta(m)
@@ -68,6 +70,14 @@ namespace NKikimr::NStorage {
         return config.GetPrevConfig().GetSelfManagementConfig().GetEnableDistconfCommitBarrier();
     }
 
+    inline bool IsVotingConfig(const NKikimrBlobStorage::TStorageConfig& config) {
+        return config.GetGeneration() && !config.HasClusterState() && config.GetSelfManagementConfig().GetEnabled()
+            && config.GetSelfManagementConfig().GetEnableDistconfCommitBarrier();
+    }
+
+    bool CanPersistVotingConfig(const NKikimrBlobStorage::TPDiskMetadataRecord& current,
+        const NKikimrBlobStorage::TPDiskMetadataRecord& update, bool checkpoint);
+
     inline bool HasLegacyProposal(const NKikimrBlobStorage::TPDiskMetadataRecord& record) {
         return record.HasProposedStorageConfig() && !record.HasAcceptedBallot();
     }
@@ -77,8 +87,17 @@ namespace NKikimr::NStorage {
     }
 
     void SetStorageConfigParent(NKikimrBlobStorage::TStorageConfig& config, const NKikimrBlobStorage::TStorageConfig& parent);
+    inline auto ConfigBallotOrder(const NKikimrBlobStorage::TConfigBallot& ballot) {
+        return std::pair{ballot.GetRound(), ActorIdFromProto(ballot.GetRootId())};
+    }
+
+    bool IsValidConfigBallot(const NKikimrBlobStorage::TConfigBallot& ballot);
+    bool IsValidConfigBallotRecord(const NKikimrBlobStorage::TPDiskMetadataRecord& record);
     bool ApplyConfigBallot(NKikimrBlobStorage::TPDiskMetadataRecord& record,
-        const NKikimrBlobStorage::TConfigBallot& ballot, const NKikimrBlobStorage::TStorageConfig* config);
+        const NKikimrBlobStorage::TConfigBallot& ballot, const NKikimrBlobStorage::TStorageConfig* config, bool commit = false,
+        const std::optional<TString>& votingCluster = {});
+    ui64 GetHigherPromisedRound(const NKikimrBlobStorage::TPDiskMetadataRecord& record,
+        const NKikimrBlobStorage::TConfigBallot& ballot);
     bool ApplyConfigCheckpoint(NKikimrBlobStorage::TPDiskMetadataRecord& record,
         const NKikimrBlobStorage::TStorageConfig& config);
 
@@ -179,10 +198,12 @@ namespace NKikimr::NStorage {
             struct TEvConfigProposed : TEventLocal<TEvConfigProposed, EvConfigProposed> {
                 std::optional<TString> ErrorReason;
                 bool NoQuorum = false;
+                bool BallotCommitted = false;
                 NKikimrBlobStorage::TStorageConfig ProposedConfig;
 
-                explicit TEvConfigProposed(NKikimrBlobStorage::TStorageConfig&& config)
-                    : ProposedConfig(std::move(config))
+                explicit TEvConfigProposed(NKikimrBlobStorage::TStorageConfig&& config, bool ballotCommitted = false)
+                    : BallotCommitted(ballotCommitted)
+                    , ProposedConfig(std::move(config))
                 {}
 
                 TEvConfigProposed(TString errorReason, bool noQuorum)
@@ -284,6 +305,28 @@ namespace NKikimr::NStorage {
             TScatterTaskOriginTargeted // when targeted scatter is issued by cluster leader to newly added nodes
         >;
 
+        struct TConfigVoteDisks {
+            THashSet<std::pair<ui32, TString>> Paths;
+            THashSet<ui64> Guids;
+
+            bool Add(ui32 nodeId, const auto& disk) {
+                if (!nodeId || disk.GetPath().empty() || (disk.HasGuid() && Guids.contains(disk.GetGuid()))
+                        || !Paths.emplace(nodeId, disk.GetPath()).second) {
+                    return false;
+                }
+                if (disk.HasGuid()) {
+                    Guids.insert(disk.GetGuid());
+                }
+                return true;
+            }
+        };
+
+        struct TConfigVoteState {
+            THashSet<TString> PendingPaths;
+            TConfigVoteDisks Disks;
+            THashMap<std::tuple<TStorageConfigMeta, TStorageConfigMeta, ui64, TActorId, bool>, ui32> Groups;
+        };
+
         struct TScatterTask {
             const TScatterTaskOrigin Origin;
             const ui64 ScepterCounter;
@@ -297,6 +340,7 @@ namespace NKikimr::NStorage {
             TActorId TargetedPropositionValidationActor;
             bool TargetedPropositionAdmitted = false;
             TActorId ConfigReaderActor;
+            std::unique_ptr<TConfigVoteState> ConfigVote;
             ui64 PersistCookie = 0;
             bool LocalContributionExpired = false;
 
@@ -361,12 +405,14 @@ namespace NKikimr::NStorage {
             std::shared_ptr<const NKikimrBlobStorage::TPDiskMetadataRecord> Metadata;
             ui64 Cookie = 0;
             bool Retrying = false;
+            bool MayConfirmAccept = false;
 
             bool CanBeReplacedBy(const TPersistQueueItem& next) const;
         };
         ui64 NextPersistCookie = 1;
         THashMap<ui64, TPersistOperation> PersistOperations;
         THashMap<TString, std::deque<TPersistQueueItem>> PersistQ;
+        THashMap<TString, ui64> PendingAcceptParents;
         THashMap<TString, NKikimrBlobStorage::TPDiskMetadataRecord> MetadataByPath;
         THashSet<TString> PathsToRetry;
         bool PersistRetryScheduled = false;
@@ -464,9 +510,17 @@ namespace NKikimr::NStorage {
         bool Halted = false; // the keeper takes no part in distconf anymore, see Halt()
         TBackoffTimer CollectConfigsBackoffTimer{10, 1000};
 
+        struct TPreparedBallot {
+            NKikimrBlobStorage::TConfigBallot Ballot;
+            TStorageConfigMeta Base;
+        };
+        std::optional<TPreparedBallot> PreparedBallot;
+        ui64 LastConfigRound = 0;
+
         struct TProposition {
             NKikimrBlobStorage::TStorageConfig StorageConfig; // storage config being proposed
             TStorageConfigPtr Base;
+            TStorageConfigPtr RootConfigAtStart;
             TActorId ActorId; // actor id waiting for this operation to complete
             bool MindPrev; // mind previous configuration quorum
             ui64 ConfigRecoveryGeneration;
@@ -474,6 +528,7 @@ namespace NKikimr::NStorage {
             bool AdvancesConflictingGeneration = false;
             bool RecoveryProposition = false;
             bool Committing = false;
+            std::optional<NKikimrBlobStorage::TConfigBallot> Ballot;
             std::vector<TNodeIdentifier> AddedNodes;
             std::vector<TNodeIdentifier> AddedOrChangedNodeIdentifiers; // identifiers of added nodes or changed endpoints
         };
@@ -665,7 +720,24 @@ namespace NKikimr::NStorage {
             std::optional<TString> selfAssemblyUUID, bool dryRun = false, bool allowConflictingGenerationAdvance = false,
             const NKikimrBlobStorage::TStorageConfig *collectionQuorumConfig = nullptr, bool bridgeFailover = false);
 
-        void ProcessProposeStorageConfig(TEvGather::TProposeStorageConfig *res);
+        void ProcessProposeStorageConfig(const TEvGather::TProposeStorageConfig& response);
+        bool UsesConfigBallot(const NKikimrBlobStorage::TStorageConfig& base) const;
+        bool HasPreparedBallot() const;
+        bool CheckProposalResponse(const TEvGather::TProposeStorageConfig& response, const NKikimrBlobStorage::TStorageConfig& config,
+            const NKikimrBlobStorage::TConfigBallot* ballot);
+        static std::vector<TSuccessfulDisk> GetProposalAcks(const TEvGather::TProposeStorageConfig& response, bool commit);
+        void IssuePropositionScatter(std::span<const TNodeIdentifier> targets);
+        void CompleteProposition(std::vector<TSuccessfulDisk> successfulDisks);
+        struct TPrepareConfigResult {
+            TStorageConfigPtr Checkpoint;
+            TStorageConfigPtr Accepted;
+            bool NeedsCheckpointSync = false;
+            bool CheckpointPublished = false;
+            TString Error;
+        };
+        TPrepareConfigResult GetPreparedConfig(
+            const NKikimrBlobStorage::TStorageConfig& base, const NKikimrBlobStorage::TConfigBallot& ballot,
+            const TEvGather::TPrepareStorageConfig& response) const;
         bool IsBelowKnownAppliedConfig(const NKikimrBlobStorage::TStorageConfig& config) const;
         bool IsConflictingGenerationAdvance(const TProposition& proposition) const;
         bool IsPropositionCurrent(const TProposition& proposition) const;
@@ -718,6 +790,18 @@ namespace NKikimr::NStorage {
         bool UpdateConfig(NKikimrBlobStorage::TStorageConfig *config);
 
         void PrepareScatterTask(ui64 cookie, TScatterTask& task);
+        void WriteConfigVotes(ui64 cookie, TScatterTask& task, const NKikimrBlobStorage::TConfigBallot& ballot,
+            const NKikimrBlobStorage::TStorageConfig* proposed = nullptr, bool commit = false);
+        TEvGather::TProposeStorageConfig::TStatus *GetLocalProposeStatus(TScatterTask& task) const;
+        static void SetDiskPathAndGuid(auto *disk, const TString& path, std::optional<ui64> guid) {
+            disk->SetPath(path);
+            if (guid) {
+                disk->SetGuid(*guid);
+            }
+        }
+        void Handle(TEvNodeWardenWriteMetadataResult::TPtr ev);
+        void MergePreparedGroup(TScatterTask& task, TEvGather::TPrepareStorageConfig::TGroup& source);
+        void Perform(TEvGather::TPrepareStorageConfig *response, const NKikimrBlobStorage::TConfigBallot& ballot, TScatterTask& task);
         class TTargetedPropositionValidationActor;
         void CompleteTargetedPropositionValidation(ui64 cookie, TActorId actorId,
                                                   const TStorageConfigMeta& meta, bool confirmed);

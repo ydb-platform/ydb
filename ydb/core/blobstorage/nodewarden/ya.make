@@ -31,6 +31,7 @@ SRCS(
     distconf_statestorage_config_generator.h
     distconf_statestorage_config_generator.cpp
     distconf_validate.cpp
+    distconf_vote.cpp
     node_warden.h
     node_warden_blob_depot_s3.cpp
     node_warden_cache.cpp

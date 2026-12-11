@@ -403,6 +403,9 @@ namespace NKikimr::NStorage {
 
     void TInvokeRequestHandlerActor::ReplaceStorageConfig(const TQuery::TReplaceStorageConfig& request) {
         RunCommonChecks();
+        if (ConfigAwaitingCommit && TStorageConfigMeta(*ConfigAwaitingCommit) != TStorageConfigMeta(*Self->StorageConfig)) {
+            throw TExRace() << "Configuration changed while confirming the repeated Replace";
+        }
 
         IsDryRun = request.GetDryRun();
 
@@ -422,6 +425,13 @@ namespace NKikimr::NStorage {
                 throw TExError() << "Switching dedicated storage section mode without providing any new config";
             } else if (!IsDryRun && Self->StorageConfig->GetGeneration()
                     && (Self->SelfManagementEnabled || IsDisablingDistconf(*Self->StorageConfig))) {
+                if (Self->UsesConfigBallot(*Self->StorageConfig)) {
+                    if (CommitQuorumConfirmed) {
+                        return FinishConfigChange();
+                    }
+                    ConfigAwaitingCommit = Self->StorageConfig;
+                    return PrepareConfigBallot();
+                }
                 return StartCommitConfirmation();
             } else { // finish this request prematurely: no configs are actually changed
                 return Finish(TResult::OK, std::nullopt);

@@ -2,6 +2,9 @@
 
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_sets.h>
 
+#include <iterator>
+#include <map>
+
 #define YDB_LOG_THIS_FILE_COMPONENT BS_NODE
 
 namespace NKikimr::NStorage {
@@ -70,6 +73,9 @@ namespace NKikimr::NStorage {
                     successfulDisks.emplace_back(node, drive.GetPath(), std::nullopt /* don't care about guids here */);
                 }
             });
+            if (IsVotingConfig(config)) {
+                return HasDiskQuorum(config, successfulDisks, singleBridgePileId, nwConfig, out, "voters");
+            }
             if (auto q = HasStorageQuorum(config, successfulDisks, singleBridgePileId, nwConfig, true, out, "config")) {
                 return *q;
             }
@@ -312,6 +318,111 @@ namespace NKikimr::NStorage {
             HasStorageQuorum(config, successful, singleBridgePileId, nwConfig, true, out, "new").value_or(true) &&
             (!prev || HasStorageQuorum(*prev, successful,
                 singleBridgePileId, nwConfig, false, out, "prev").value_or(true));
+    }
+
+    bool HasSameConfigVoters(const NKikimrBlobStorage::TStorageConfig& lhs, const NKikimrBlobStorage::TStorageConfig& rhs) {
+        const auto voters = [](const auto& config) {
+            std::vector<std::tuple<TNodeIdentifier, TString, TString>> result;
+            EnumerateConfigDrives(config, 0, [&](const auto& node, const auto& drive) {
+                result.emplace_back(node, drive.GetPath(), TNodeLocation(node.GetLocation()).GetDataCenterId());
+            });
+            std::ranges::sort(result);
+            return result;
+        };
+        return voters(lhs) == voters(rhs);
+    }
+
+    TDistributedConfigKeeper::TPrepareConfigResult TDistributedConfigKeeper::GetPreparedConfig(
+            const NKikimrBlobStorage::TStorageConfig& base, const NKikimrBlobStorage::TConfigBallot& ballot,
+            const TEvGather::TPrepareStorageConfig& response) const {
+        if (!UsesConfigBallot(base) || !IsValidConfigBallot(ballot) || !IsValidConfigBallot(response.GetBallot())
+                || ConfigBallotOrder(response.GetBallot()) != ConfigBallotOrder(ballot)) {
+            return {.Error = "Invalid prepare response"};
+        }
+        THashSet<std::pair<TNodeIdentifier, TString>> voters;
+        EnumerateConfigDrives(base, 0, [&](const auto& node, const auto& drive) {
+            voters.emplace(node, drive.GetPath());
+        });
+        using TConfig = NKikimrBlobStorage::TStorageConfig;
+        const TStorageConfigMeta baseMeta(base);
+        std::vector<TSuccessfulDisk> promises;
+        std::vector<std::pair<const NKikimrBlobStorage::TPDiskMetadataRecord*, size_t>> records;
+        std::map<ui64, const TConfig*> checkpoints;
+        const auto addCheckpoint = [&](const TConfig& config) {
+            const auto [it, inserted] = checkpoints.emplace(config.GetGeneration(), &config);
+            return inserted || it->second->GetFingerprint() == config.GetFingerprint();
+        };
+        for (const auto& group : response.GetGroups()) {
+            const auto& record = group.GetRecord();
+            const auto& published = record.GetCommittedStorageConfig();
+            const size_t before = promises.size();
+            for (const auto& disk : group.GetDisks()) {
+                if (voters.erase({disk.GetNodeId(), disk.GetPath()})) {
+                    promises.emplace_back(disk.GetNodeId(), disk.GetPath(),
+                        disk.HasGuid() ? std::make_optional(disk.GetGuid()) : std::nullopt);
+                }
+            }
+            if (promises.size() == before) {
+                continue;
+            }
+            if (!IsValidConfigBallotRecord(record) || !IsVotingConfig(published) || published.GetClusterUUID() != base.GetClusterUUID()
+                    || published.GetSelfAssemblyUUID() != base.GetSelfAssemblyUUID()
+                    || ConfigBallotOrder(record.GetPromisedBallot()) != ConfigBallotOrder(ballot)) {
+                return {.Error = "Invalid disk promise"};
+            }
+            if (!addCheckpoint(record.GetCommitPendingFingerprint().empty() ? published : record.GetProposedStorageConfig())) {
+                return {.Error = "Conflicting committed configurations"};
+            }
+            records.emplace_back(&record, promises.size() - before);
+        }
+        const auto hasQuorum = [&](std::span<TSuccessfulDisk> disks) {
+            return !disks.empty() && HasDiskQuorum(base, disks, TBridgePileId(), *Cfg, nullptr, "prepare");
+        };
+        if (!hasQuorum(promises)) {
+            return {.Error = "No quorum for prepare"};
+        }
+        const ui64 oldestReported = checkpoints.begin()->first;
+        const bool basePublishedLocally = LocalCommittedStorageConfig && TStorageConfigMeta(*LocalCommittedStorageConfig) == baseMeta;
+        if (basePublishedLocally && !addCheckpoint(*LocalCommittedStorageConfig)) {
+            return {.Error = "Conflicting committed configurations"};
+        }
+        const TConfig& checkpoint = *checkpoints.rbegin()->second;
+        const TStorageConfigMeta head(checkpoint);
+        if (head != baseMeta && (base.GetGeneration() >= head.GetGeneration() || !UsesConfigBallot(checkpoint)
+                || checkpoint.GetSelfAssemblyUUID() != base.GetSelfAssemblyUUID() || checkpoint.GetClusterUUID() != base.GetClusterUUID()
+                || !HasSameConfigVoters(checkpoint, base) || ValidateConfig(checkpoint))) {
+            return {.Error = "Prepared checkpoint conflicts with the active configuration"};
+        }
+        std::map<std::pair<ui64, TActorId>, const TConfig*> accepted;
+        const bool publishedLocally = basePublishedLocally && head == baseMeta;
+        std::vector<TSuccessfulDisk> publishedPromises;
+        std::span remaining(promises);
+        for (const auto& [record, count] : records) {
+            auto disks = remaining.first(count);
+            remaining = remaining.subspan(count);
+            if (!publishedLocally && TStorageConfigMeta(record->GetCommittedStorageConfig()) == head) {
+                publishedPromises.insert(publishedPromises.end(), std::make_move_iterator(disks.begin()), std::make_move_iterator(disks.end()));
+            }
+            if (!record->HasAcceptedBallot() || !record->GetCommitPendingFingerprint().empty()) {
+                continue;
+            }
+            const auto& value = record->GetProposedStorageConfig();
+            const TStorageConfigMeta parent(value.GetPrevConfig());
+            if (parent.GetGeneration() < head.GetGeneration()) {
+                continue;
+            }
+            if (parent != head) {
+                return {.Error = "Accepted configuration has an unknown parent"};
+            }
+            const auto [it, inserted] = accepted.emplace(ConfigBallotOrder(record->GetAcceptedBallot()), &value);
+            if (!inserted && TStorageConfigMeta(*it->second) != TStorageConfigMeta(value)) {
+                return {.Error = "Different configurations accepted in the same ballot"};
+            }
+        }
+        return {.Checkpoint = std::make_shared<const TConfig>(checkpoint),
+            .Accepted = accepted.empty() ? nullptr : std::make_shared<const TConfig>(*accepted.rbegin()->second),
+            .NeedsCheckpointSync = oldestReported < checkpoint.GetGeneration(),
+            .CheckpointPublished = publishedLocally || publishedPromises.size() == promises.size() || hasQuorum(publishedPromises)};
     }
 
 } // NKikimr::NStorage

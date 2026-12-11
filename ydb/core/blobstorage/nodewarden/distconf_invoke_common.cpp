@@ -71,6 +71,9 @@ namespace NKikimr::NStorage {
             if (FreshConfigQueryGroup) {
                 FreshConfigQueryGroup->Started = true;
             }
+            if (Self->Scepter && Self->UsesConfigBallot(*Self->StorageConfig) && NeedsConfigPrepare()) {
+                return PrepareConfigBallot();
+            }
             ExecuteQuery();
         } else {
             // TEvAbortQuery will come soon (must be already in mailbox)
@@ -80,6 +83,140 @@ namespace NKikimr::NStorage {
 
     void TInvokeRequestHandlerActor::Handle(TEvPrivate::TEvAbortQuery::TPtr ev) {
         Finish(TResult::RACE, ev->Get()->ErrorReason);
+    }
+
+    bool TInvokeRequestHandlerActor::NeedsConfigPrepare() const {
+        const auto *op = std::get_if<TInvokeExternalOperation>(&Query);
+        if (op && op->Command.GetQueryConfig().GetRequireFresh()) {
+            return true;
+        }
+        if (Self->HasPreparedBallot()) {
+            return false;
+        }
+        if (!op || !Self->LocalCommittedStorageConfig
+                || TStorageConfigMeta(*Self->LocalCommittedStorageConfig) != TStorageConfigMeta(*Self->StorageConfig)) {
+            return true;
+        }
+        if (op->Command.HasFetchStorageConfig() || op->Command.HasQueryConfig()) {
+            return false;
+        }
+        const auto& replace = op->Command.GetReplaceStorageConfig();
+        return !replace.GetDryRun() || replace.HasSwitchDedicatedStorageSection()
+            || (replace.HasYAML() && replace.GetYAML() != Self->MainConfigYaml)
+            || (replace.HasStorageYAML() && Self->StorageConfigYaml != replace.GetStorageYAML());
+    }
+
+    bool TInvokeRequestHandlerActor::AdoptVotingBase(const TProcessCollectConfigsResult& result) {
+        if (!result.RecoveredConfig || !Self->UsesConfigBallot(*result.RecoveredConfig)) {
+            return false;
+        }
+        if (!Self->UsesConfigBallot(*Self->StorageConfig)) {
+            Self->ConfigRecoveryRequired = false;
+            InvokeOtherActor(*Self, &TDistributedConfigKeeper::ApplyCommittedStorageConfig, *result.RecoveredConfig);
+        }
+        return Self->UsesConfigBallot(*Self->StorageConfig);
+    }
+
+    void TInvokeRequestHandlerActor::PrepareConfigBallot(bool retryHigher) {
+        if (!Self->Scepter || Self->Binding) {
+            throw TExNoQuorum() << "No working root to prepare a configuration ballot";
+        }
+        Self->PreparedBallot.reset();
+        Self->ConfigRecoveryRequired = true;
+        if (Self->LastConfigRound == Max<ui64>()) {
+            throw TExError() << "Configuration ballot exhausted";
+        }
+        NKikimrBlobStorage::TConfigBallot ballot;
+        ballot.SetRound(++Self->LastConfigRound);
+        ActorIdToProto(Self->SelfId(), ballot.MutableRootId());
+        const auto base = Self->StorageConfig;
+        const auto recoveryGeneration = Self->ConfigRecoveryGeneration;
+        auto current = [this, base, recoveryGeneration] {
+            return Self->Scepter && !Self->Binding && InvokePipelineGeneration == Self->InvokePipelineGeneration
+                && Self->ConfigRecoveryGeneration == recoveryGeneration && TStorageConfigMeta(*Self->StorageConfig) == TStorageConfigMeta(*base);
+        };
+        TEvScatter prepare;
+        *prepare.MutablePrepareStorageConfig() = ballot;
+        IssueScatterTask(std::move(prepare), [this, base, ballot, current, retryHigher](TEvGather *res) {
+            if (!current() || !res->HasPrepareStorageConfig()) {
+                throw TExRace() << "Root changed while preparing a configuration ballot";
+            }
+            const auto& response = res->GetPrepareStorageConfig();
+            if (!IsValidConfigBallot(response.GetBallot()) || ConfigBallotOrder(response.GetBallot()) != ConfigBallotOrder(ballot)) {
+                throw TExRace() << "Unexpected ballot in prepare response";
+            }
+            Self->LastConfigRound = Max(Self->LastConfigRound, response.GetHigherRound());
+            if (response.GetHigherRound() >= ballot.GetRound()) {
+                if (retryHigher) {
+                    return PrepareConfigBallot(false);
+                }
+                throw TExRace() << "A newer configuration ballot is required";
+            }
+            auto prepared = Self->GetPreparedConfig(*base, ballot, response);
+            if (prepared.Error) {
+                if (Self->LocalCommittedStorageConfig) {
+                    InvokeOtherActor(*Self, &TDistributedConfigKeeper::FanOutReversePush, Self->LocalCommittedStorageConfig.get(), true);
+                }
+                throw TExNoQuorum() << prepared.Error;
+            }
+            const auto checkpoint = prepared.Checkpoint;
+            if (!checkpoint || Self->IsBelowKnownAppliedConfig(*checkpoint)) {
+                throw TExRace() << "Prepared checkpoint is behind the published configuration";
+            }
+            if (prepared.Accepted && !prepared.NeedsCheckpointSync) {
+                return RecoverAcceptedConfig(ballot, prepared);
+            }
+            const auto* op = std::get_if<TInvokeExternalOperation>(&Query);
+            const bool usePublishedBase = !prepared.Accepted && prepared.CheckpointPublished && !ConfigAwaitingCommit
+                && !(op && op->Command.GetQueryConfig().GetRequireFresh());
+            if (usePublishedBase && !prepared.NeedsCheckpointSync) {
+                return CompletePrepare(ballot, *checkpoint);
+            }
+            TEvScatter commit;
+            auto *request = commit.MutableProposeStorageConfig();
+            *request->MutableBallot() = ballot;
+            *request->MutableConfig() = *checkpoint;
+            request->SetCommit(true);
+            IssueScatterTask(std::move(commit), [this, current, ballot, usePublishedBase, prepared = std::move(prepared)](TEvGather *res) {
+                const auto& checkpoint = prepared.Checkpoint;
+                const auto& response = res->GetProposeStorageConfig();
+                if (!current() || !res->HasProposeStorageConfig() || Self->IsBelowKnownAppliedConfig(*checkpoint)
+                        || !Self->CheckProposalResponse(response, *checkpoint, &ballot)) {
+                    throw TExRace() << "Configuration changed during ballot recovery";
+                }
+                if (prepared.Accepted) {
+                    return RecoverAcceptedConfig(ballot, prepared);
+                }
+                if (usePublishedBase) {
+                    return CompletePrepare(ballot, *checkpoint);
+                }
+                auto acks = Self->GetProposalAcks(response, true);
+                if (acks.empty() || !HasConfigQuorum(*checkpoint, acks, TBridgePileId(), *Self->Cfg)) {
+                    throw TExNoQuorum() << "No quorum for the recovered checkpoint";
+                }
+                CommitQuorumConfirmed = true;
+                CompletePrepare(ballot, *checkpoint);
+            });
+        });
+    }
+
+    void TInvokeRequestHandlerActor::CompletePrepare(const NKikimrBlobStorage::TConfigBallot& ballot,
+            const NKikimrBlobStorage::TStorageConfig& checkpoint) {
+        Self->ConfigRecoveryRequired = false;
+        InvokeOtherActor(*Self, &TDistributedConfigKeeper::ApplyCommittedStorageConfig, checkpoint);
+        if (!Self->Scepter || Self->Binding || TStorageConfigMeta(*Self->StorageConfig) != TStorageConfigMeta(checkpoint)) {
+            throw TExRace() << "Root changed during checkpoint publication";
+        }
+        Self->PreparedBallot.emplace(TPreparedBallot{ballot, TStorageConfigMeta(checkpoint)});
+        ExecuteQuery();
+    }
+
+    void TInvokeRequestHandlerActor::RecoverAcceptedConfig(const NKikimrBlobStorage::TConfigBallot& ballot,
+            const TPrepareConfigResult& prepared) {
+        Self->PreparedBallot.emplace(TPreparedBallot{ballot, TStorageConfigMeta(*prepared.Checkpoint)});
+        RecoveryProposition = ResumeAfterConfigVote = true;
+        NKikimrBlobStorage::TStorageConfig proposed(*prepared.Accepted);
+        StartPropositionImpl(&proposed, false, prepared.Checkpoint.get(), false);
     }
 
     void TInvokeRequestHandlerActor::Handle(TEvNodeConfigInvokeOnRootResult::TPtr ev) {
@@ -243,6 +380,12 @@ namespace NKikimr::NStorage {
                 throw TExError() << "Unhandled request";
             },
             [&](TCollectConfigsAndPropose&) {
+                if (Self->UsesConfigBallot(*Self->StorageConfig)) {
+                    if (Self->HasPreparedBallot()) {
+                        return Finish(TResult::OK, std::nullopt);
+                    }
+                    return PrepareConfigBallot();
+                }
                 YDB_LOG_DEBUG("Starting config collection",
                     {"marker", "NWDC19"});
 
@@ -262,6 +405,8 @@ namespace NKikimr::NStorage {
                     } else if (r.IsDistconfDisabledQuorum) {
                         Self->ConfigRecoveryRequired = false;
                         Finish(TResult::OK, std::nullopt);
+                    } else if (AdoptVotingBase(r)) {
+                        PrepareConfigBallot();
                     } else if (r.ConfigToPropose) {
                         RecoveryProposition = r.RequiresRecoveryProposition;
                         StartProposition(&r.ConfigToPropose.value(), !r.RequiresRecoveryProposition,
@@ -320,6 +465,10 @@ namespace NKikimr::NStorage {
         RunCommonChecks();
         const NKikimrBlobStorage::TStorageConfig& current = *Self->StorageConfig;
         const NKikimrBlobStorage::TStorageConfig& proposed = request->GetConfig();
+        if (proposed.GetGeneration() < current.GetGeneration()) {
+            throw TExRace() << "UpdateConfig generation " << proposed.GetGeneration()
+                << " is behind current generation " << current.GetGeneration();
+        }
         std::expected<TDataCenterStates, TString> before = ParseDataCenterStates(current.GetDataCenterStates());
         std::expected<TDataCenterStates, TString> after = ParseDataCenterStates(proposed.GetDataCenterStates());
         if (current.HasDataCenterStates() != proposed.HasDataCenterStates()
@@ -365,6 +514,9 @@ namespace NKikimr::NStorage {
     }
 
     void TInvokeRequestHandlerActor::QueryConfig(const TQuery::TQueryConfig& request) {
+        if (request.GetRequireFresh() && Self->UsesConfigBallot(*Self->StorageConfig) && (!Self->Scepter || !Self->HasPreparedBallot())) {
+            throw TExNoQuorum() << "No prepared root for a fresh configuration query";
+        }
         auto reply = [this, fresh = request.GetRequireFresh() && !Self->IsBridged()] {
             Finish(TResult::OK, std::nullopt, [&](auto *record) {
                 auto *response = record->MutableQueryConfig();
@@ -374,7 +526,7 @@ namespace NKikimr::NStorage {
                 response->SetFresh(fresh);
             });
         };
-        if (request.GetRequireFresh() && !Self->IsBridged()) {
+        if (request.GetRequireFresh() && !Self->IsBridged() && !Self->UsesConfigBallot(*Self->StorageConfig)) {
             CollectConfig([reply = std::move(reply)](TProcessCollectConfigsResult&&) { reply(); });
         } else {
             reply();
@@ -401,6 +553,10 @@ namespace NKikimr::NStorage {
                                                      allowConflictingGenerationAdvance);
             if (result.ErrorReason || result.IsDistconfDisabledQuorum || !result.RecoveredConfig) {
                 throw TExNoQuorum() << result.ErrorReason.value_or("No recoverable configuration");
+            }
+            if (AdoptVotingBase(result)) {
+                InvokeOtherActor(*Self, &TDistributedConfigKeeper::RequestConfigRecovery, true);
+                throw TExRace() << "Configuration voting was activated; retry the operation";
             }
             if (result.RequiresRecoveryProposition) {
                 return StartRecoveryProposition(result);
@@ -510,7 +666,7 @@ namespace NKikimr::NStorage {
 
     void TInvokeRequestHandlerActor::StartProposition(NKikimrBlobStorage::TStorageConfig *config, bool mindPrev,
             const NKikimrBlobStorage::TStorageConfig *propositionBase, bool fromBootstrap) {
-        if ((Self->IsBridged() || Self->SelfManagementEnabled) && Self->StorageConfig->GetGeneration()
+        if (!Self->UsesConfigBallot(*Self->StorageConfig) && (Self->IsBridged() || Self->SelfManagementEnabled) && Self->StorageConfig->GetGeneration()
             && !std::holds_alternative<TCollectConfigsAndPropose>(Query)) {
             const TStorageConfigMeta base(*Self->StorageConfig);
             auto savedBase = propositionBase ? std::make_optional(*propositionBase) : std::nullopt;
@@ -618,8 +774,13 @@ namespace NKikimr::NStorage {
 
         YieldToQueuedFailover();
         if (msg.ErrorReason) {
-            const auto status = BridgeFailover && msg.NoQuorum ? TResult::NO_QUORUM : TResult::ERROR;
+            const bool voting = Self->StorageConfig && Self->UsesConfigBallot(*Self->StorageConfig);
+            const auto status = (voting || BridgeFailover) && msg.NoQuorum ? TResult::NO_QUORUM : TResult::ERROR;
             return Finish(status, TStringBuilder() << "Config proposition failed: " << *msg.ErrorReason);
+        } else if (ResumeAfterConfigVote) {
+            RecoveryProposition = ResumeAfterConfigVote = false;
+            CommitQuorumConfirmed = true;
+            return ExecuteQuery();
         } else if (RecoveryProposition && !std::holds_alternative<TCollectConfigsAndPropose>(Query)) {
             if (BridgeFailover) {
                 return ResumeAfterBridgeRecovery();
@@ -628,6 +789,8 @@ namespace NKikimr::NStorage {
         } else if (const auto *op = std::get_if<TInvokeExternalOperation>(&Query)) {
             if (op->Command.HasApplyDataCenterStates()) {
                 StartDataCenterReconciliation(msg.ProposedConfig);
+            } else if (msg.BallotCommitted) {
+                FinishConfigChange();
             } else {
                 StartCommitConfirmation(&msg.ProposedConfig);
             }
@@ -746,6 +909,11 @@ namespace NKikimr::NStorage {
         }, Query);
 
         // terminate this actor
+        if (status != TResult::OK && Self->Scepter && !Detached && InvokePipelineGeneration == Self->InvokePipelineGeneration
+                && Self->UsesConfigBallot(*Self->StorageConfig) && Self->ConfigRecoveryRequired
+                && !std::holds_alternative<TCollectConfigsAndPropose>(Query)) {
+            InvokeOtherActor(*Self, &TDistributedConfigKeeper::ScheduleConfigRecovery);
+        }
         PassAway();
 
         // reset root state in keeper actor if this query is still valid and there is no pending proposition
@@ -878,7 +1046,7 @@ namespace NKikimr::NStorage {
                     confirmed = std::holds_alternative<TScatterTaskOriginFsm>(task.Origin)
                                 && task.ScepterCounter == ScepterCounter
                                 && task.Request.HasTaskId() && task.Request.GetTaskId() == request.GetTaskId()
-                                && task.Request.HasProposeStorageConfig()
+                                && task.Request.HasProposeStorageConfig() && !task.Request.GetProposeStorageConfig().HasBallot()
                                 && TStorageConfigMeta(task.Request.GetProposeStorageConfig().GetConfig())
                                    == TStorageConfigMeta(proposed)
                                 && AddedNodesScatterTasks.contains({nodeId, request.GetScatterCookie()})

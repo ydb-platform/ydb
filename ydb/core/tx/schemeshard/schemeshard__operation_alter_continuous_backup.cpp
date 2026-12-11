@@ -78,7 +78,7 @@ void DoCreateIncrBackupTable(const TOperationId& opId, const TPath& dst, NKikimr
     result.push_back(CreateNewTable(NextPartId(opId, result), outTx, {}, /*allowPgForBackup*/ true));
 }
 
-bool CreateAlterContinuousBackup(TOperationId opId, const TTxTransaction& tx, TOperationContext& context, TVector<ISubOperation::TPtr>& result, TPathId& outStream) {
+bool CreateAlterContinuousBackup(TOperationId opId, const TTxTransaction& tx, TOperationContext& context, TVector<ISubOperation::TPtr>& result, TPathId& outStream, TIncrBackupQuota& quota) {
     Y_ABORT_UNLESS(tx.GetOperationType() == NKikimrSchemeOp::EOperationType::ESchemeOpAlterContinuousBackup);
 
     const auto workingDirPath = TPath::Resolve(tx.GetWorkingDir(), context.SS);
@@ -199,6 +199,13 @@ bool CreateAlterContinuousBackup(TOperationId opId, const TTxTransaction& tx, TO
         }
 
         NCdc::DoCreatePqPart(result, createCdcStreamOp, opId, newStreamPath, newStreamName, table, boundaries, false);
+
+        const auto pqParams = NCdc::MakeCdcPqPartParams(createCdcStreamOp, partitions.size(),
+            newStreamPath.DomainInfo()->GetSchemeLimits().MaxShardsInPath, AppData()->FeatureFlags);
+        // Backup table datashards, PQ tablets and the PQ balancer
+        quota.Shards += TTableInfo::ShardsToCreate(schema)
+            + (pqParams.TotalGroupCount + pqParams.PartitionPerTablet - 1) / pqParams.PartitionPerTablet + 1;
+        quota.PqPartitions += pqParams.TotalGroupCount;
     } else if (cbOp.GetActionCase() == NKikimrSchemeOp::TAlterContinuousBackup::kStop) {
         NKikimrSchemeOp::TAlterCdcStream alterCdcStreamOp;
         alterCdcStreamOp.SetTableName(tableName);
@@ -211,9 +218,29 @@ bool CreateAlterContinuousBackup(TOperationId opId, const TTxTransaction& tx, TO
     return true;
 }
 
+bool CheckIncrBackupQuota(TOperationId opId, const TPath& path, const TIncrBackupQuota& quota, TVector<ISubOperation::TPtr>& result) {
+    // Parts make direct writes on propose, so a limit hit by a later part cannot be undone
+    const auto checks = path.Check();
+    checks
+        .ShardsLimit(quota.Shards)
+        .PQPartitionsLimit(quota.PqPartitions);
+
+    if (!checks) {
+        result = {CreateReject(opId, checks.GetStatus(), checks.GetError())};
+        return false;
+    }
+
+    return true;
+}
+
 bool CreateAlterContinuousBackup(TOperationId opId, const TTxTransaction& tx, TOperationContext& context, TVector<ISubOperation::TPtr>& result) {
     TPathId unused;
-    return CreateAlterContinuousBackup(opId, tx, context, result, unused);
+    TIncrBackupQuota quota;
+    if (!CreateAlterContinuousBackup(opId, tx, context, result, unused, quota)) {
+        return false;
+    }
+
+    return CheckIncrBackupQuota(opId, TPath::Resolve(tx.GetWorkingDir(), context.SS), quota, result);
 }
 
 TVector<ISubOperation::TPtr> CreateAlterContinuousBackup(TOperationId opId, const TTxTransaction& tx, TOperationContext& context) {

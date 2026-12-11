@@ -7,6 +7,7 @@
 #include <ydb/core/backup/common/checksum.h>
 #include <ydb/core/backup/common/encryption.h>
 #include <ydb/core/backup/common/metadata.h>
+#include <ydb/core/base/counters.h>
 #include <ydb/core/base/localdb.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/table_index.h>
@@ -4382,7 +4383,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         )";
     }
 
-    THashMap<TString, TString> ColumnExpressionBackup(const TString& literal = "fallback") {
+    THashMap<TString, TString> ColumnExpressionBackup(const TString& literal = "fallback", bool withVirtual = false) {
         Ydb::Table::CreateTableRequest scheme;
         auto* key = scheme.add_columns();
         key->set_name("key");
@@ -4396,6 +4397,13 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         payload->mutable_type()->mutable_optional_type()->mutable_item()->set_type_id(Ydb::Type::STRING);
         payload->mutable_from_literal()->mutable_type()->set_type_id(Ydb::Type::STRING);
         payload->mutable_from_literal()->mutable_value()->set_bytes_value(literal);
+        if (withVirtual) {
+            auto* generated = scheme.add_columns();
+            generated->set_name("generated");
+            generated->mutable_type()->mutable_optional_type()->mutable_item()->set_type_id(Ydb::Type::UINT64);
+            generated->mutable_generated_from_expression()->set_expression("key + 1ul");
+            generated->mutable_generated_from_expression()->set_mode(Ydb::Table::GeneratedExpression::MODE_VIRTUAL);
+        }
         scheme.add_primary_key("key");
         TString text;
         UNIT_ASSERT(google::protobuf::TextFormat::PrintToString(scheme, &text));
@@ -4452,6 +4460,50 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         const auto table = DescribePath(runtime, "/MyRoot/Table");
         UNIT_ASSERT_VALUES_EQUAL(table.GetPathDescription().GetTable().GetColumns(1)
             .GetDefaultFromExpression().GetExprText(), "RandomNumber(1) * 0ul + 42ul");
+    }
+
+    Y_UNIT_TEST(ColumnExpressionSchemaCommitSizeLimit) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true));
+        runtime.GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
+        runtime.GetAppData().FeatureFlags.SetEnableGeneratedVirtual(true);
+        TControlBoard::SetValue(8, runtime.GetAppData().Icb->TabletControls.MaxCommitRedoMB);
+        const auto broken = GetServiceCounters(runtime.GetAppData().Counters, "tablets")->GetCounter("alerts_broken", true);
+        const auto initialBroken = broken->Val();
+        const TString literal(5 * 1024 * 1024, 'x');
+        TPortManager ports;
+        const auto port = ports.GetPort();
+        TS3Mock s3(ColumnExpressionBackup(literal, /*withVirtual=*/true), TS3Mock::TSettings(port));
+        UNIT_ASSERT(s3.Start());
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> creates(runtime, [](const auto& ev) {
+            return AnyOf(ev->Get()->Record.GetTransaction(), [](const auto& tx) {
+                return tx.HasCreateTable() || tx.HasCreateIndexedTable();
+            });
+        });
+
+        constexpr ui64 importId = 100;
+        TestImport(runtime, importId, "/MyRoot", Sprintf(ImportTableRequest().c_str(), port));
+        runtime.WaitFor("large import schema persisted before table creation", [&] {
+            return !creates.empty() || broken->Val() != initialBroken;
+        }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL_C(broken->Val(), initialBroken, "Persisting the column expression schema broke a tablet executor");
+
+        // The small limit covers persisting the import schema. The subsequent create has its own redo.
+        TControlBoard::SetValue(256, runtime.GetAppData().Icb->TabletControls.MaxCommitRedoMB);
+        creates.Stop();
+        creates.clear();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        env.TestWaitNotification(runtime, importId);
+        TestGetImport(runtime, importId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        const auto table = DescribePath(runtime, "/MyRoot/Table");
+        const auto& columns = table.GetPathDescription().GetTable().GetColumns();
+        UNIT_ASSERT_VALUES_EQUAL(columns.size(), 4);
+        UNIT_ASSERT_VALUES_EQUAL(columns[1].GetDefaultFromExpression().GetExprText(), "RandomNumber(1) * 0ul + 42ul");
+        UNIT_ASSERT_C(columns[2].GetDefaultFromLiteral().value().bytes_value() == literal, "Literal default was not preserved");
+        const auto& generated = columns[3].GetDefaultFromExpression();
+        UNIT_ASSERT_VALUES_EQUAL(generated.GetExprText(), "key + 1ul");
+        UNIT_ASSERT_VALUES_EQUAL(generated.DependencyColumnNamesSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(generated.GetDependencyColumnNames(0), "key");
     }
 
     void CreateReplicaPlaceholder(TTestBasicRuntime& runtime, TTestEnv& env, ui64 txId,

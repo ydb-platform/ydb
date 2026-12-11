@@ -1620,9 +1620,9 @@ bool HasColumnExpressions(const google::protobuf::RepeatedPtrField<Ydb::Table::C
     });
 }
 
-bool FillColumnDescription(NKikimrSchemeOp::TTableDescription& out,
+static bool FillColumnDescription(NKikimrSchemeOp::TTableDescription& out,
     const google::protobuf::RepeatedPtrField<Ydb::Table::ColumnMeta>& in,
-    Ydb::StatusIds::StatusCode& status, TString& error, bool allowExpressions)
+    Ydb::StatusIds::StatusCode& status, TString& error, bool allowExpressions, bool checkNotNullFeature)
 {
 
     for (const auto& column : in) {
@@ -1644,7 +1644,7 @@ bool FillColumnDescription(NKikimrSchemeOp::TTableDescription& out,
             }
             cd->SetNotNull(column.not_null());
         }
-        if (cd->GetNotNull() && !AppData()->FeatureFlags.GetEnableNotNullColumns()) {
+        if (checkNotNullFeature && cd->GetNotNull() && !AppData()->FeatureFlags.GetEnableNotNullColumns()) {
             status = Ydb::StatusIds::UNSUPPORTED;
             error = "Not null columns feature is not supported yet";
             return false;
@@ -1711,6 +1711,13 @@ bool FillColumnDescription(NKikimrSchemeOp::TTableDescription& out,
     }
 
     return true;
+}
+
+bool FillColumnDescription(NKikimrSchemeOp::TTableDescription& out,
+    const google::protobuf::RepeatedPtrField<Ydb::Table::ColumnMeta>& in,
+    Ydb::StatusIds::StatusCode& status, TString& error, bool allowExpressions)
+{
+    return FillColumnDescription(out, in, status, error, allowExpressions, /*checkNotNullFeature=*/true);
 }
 
 NKikimrSchemeOp::TOlapColumnDescription* GetAddColumn(NKikimrSchemeOp::TColumnTableDescription& out) {
@@ -3629,9 +3636,34 @@ bool FillTableDescription(NKikimrSchemeOp::TModifyScheme& out,
     }
 
     if (validatedColumnSchema) {
-        tableDesc->MutableColumns()->CopyFrom(validatedColumnSchema->GetColumns());
-    } else if (!FillColumnDescription(*tableDesc, in.columns(), status, error)) {
+        tableDesc->MutableColumns()->Clear();
+    }
+    // Feature checks ran when the source columns were first converted for validation.
+    if (!FillColumnDescription(*tableDesc, in.columns(), status, error,
+            /*allowExpressions=*/validatedColumnSchema != nullptr, /*checkNotNullFeature=*/validatedColumnSchema == nullptr)) {
         return false;
+    }
+    if (validatedColumnSchema) {
+        // Both the full and compact validation records supply the derived dependencies.
+        THashMap<TStringBuf, const NKikimrSchemeOp::TDefaultExpressionColumnDescription*> expressions;
+        for (const auto& column : validatedColumnSchema->GetColumns()) {
+            if (column.HasDefaultFromExpression()) {
+                expressions.emplace(column.GetName(), &column.GetDefaultFromExpression());
+            }
+        }
+        for (auto& column : *tableDesc->MutableColumns()) {
+            if (!column.HasDefaultFromExpression()) {
+                continue;
+            }
+            const auto expression = expressions.find(column.GetName());
+            if (expression == expressions.end()) {
+                status = Ydb::StatusIds::BAD_REQUEST;
+                error = "Missing validated expression for column: " + column.GetName();
+                return false;
+            }
+            column.MutableDefaultFromExpression()->MutableDependencyColumnNames()->CopyFrom(
+                expression->second->GetDependencyColumnNames());
+        }
     }
 
     tableDesc->MutableKeyColumnNames()->CopyFrom(in.primary_key());

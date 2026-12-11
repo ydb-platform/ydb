@@ -764,7 +764,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         if (!CheckColumnExpressionDatabase()) {
             return;
         }
-        auto& result = ev->Get()->Record;
+        const auto& result = ev->Get()->Record;
         if (NKqp::IsRetryableColumnExpressionValidationStatus(result.GetStatus())) {
             Schedule(TDuration::Seconds(3), new TEvents::TEvWakeup());
             return;
@@ -772,7 +772,18 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         if (result.GetStatus() != Ydb::StatusIds::SUCCESS) {
             return Reply(result.GetStatus(), result.GetError());
         }
-        ImportInfo->Items.at(ItemIdx).ValidatedTableColumns = std::move(*result.MutableSchema());
+        NKikimrSchemeOp::TTableDescription expressions;
+        // The backup already contains the column definitions. Keep the dependencies derived by validation.
+        for (const auto& column : result.GetSchema().GetColumns()) {
+            if (!column.HasDefaultFromExpression()) {
+                continue;
+            }
+            auto& validated = *expressions.AddColumns();
+            validated.SetName(column.GetName());
+            validated.MutableDefaultFromExpression()->MutableDependencyColumnNames()->CopyFrom(
+                column.GetDefaultFromExpression().GetDependencyColumnNames());
+        }
+        ImportInfo->Items.at(ItemIdx).ValidatedTableColumns = std::move(expressions);
         DownloadSchemeDependencies();
     }
 

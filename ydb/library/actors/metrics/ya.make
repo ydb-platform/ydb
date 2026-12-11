@@ -1,6 +1,8 @@
 LIBRARY()
 
 SRCS(
+    shared_catalog.h
+    shared_catalog.cpp
     shared_pool.h
     shared_pool.cpp
     chunk_reserve.h
@@ -26,6 +28,7 @@ SRCS(
 )
 
 PEERDIR(
+    ydb/library/actors/metrics/protos
     ydb/library/actors/util
 )
 

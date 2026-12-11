@@ -1,5 +1,6 @@
 #include "inmemory_backend.h"
 #include "shared_pool.h"
+#include "shared_catalog.h"
 #include "lines/on_change_line_frontend.h"
 #include "lines/raw_line_frontend.h"
 
@@ -153,8 +154,13 @@ namespace NActors {
             , Name(config.Name)
             , ChunkSize(config.ChunkSizeBytes)
             , MaxLines(config.MaxLines ? config.MaxLines : (count ? Max(1u, count / 2) : 0))
-        {}
+        {
+            if (Mapping) {
+                Catalog.emplace(config.SharedMemoryPath);
+            }
+        }
 
+        std::optional<TSharedMetricCatalog> Catalog;
         TString Name;
         ui32 ChunkSize;
         ui32 MaxLines;
@@ -350,7 +356,17 @@ namespace NActors {
                 line->State = ELineState::Closed;
                 line->WriteState = std::make_shared<TLineWriterState>(this);
                 line->WriteState->Status = ELineWriterStatus::Closed;
-                pool.Unbound[line->StorageKey].insert(line);
+                if (const auto* descriptor = pool.Catalog->RetainRecovered(line->StorageKey, Impl->CommonLabels)) {
+                    line->Key = descriptor->Key;
+                    line->Meta = descriptor->Meta;
+                    line->Bound = true;
+                    if (!IsRegistryMetricName(line->Key.Name)) {
+                        ++Impl->UserLines;
+                        ++Impl->ClosedUserLines;
+                    }
+                } else {
+                    pool.Unbound[line->StorageKey].insert(line);
+                }
                 Impl->LinesById.emplace(line->LineId, std::move(owner));
             }
 
@@ -367,6 +383,7 @@ namespace NActors {
             line->Storage.Chunks.PushBack(chunk);
             pool.VictimHeap.Push(chunk);
         }
+        pool.Catalog->RemoveOrphans();
     }
 
     void TInMemoryMetricsBackend::BindRecoveredLines(const TLineReader& current) {
@@ -428,6 +445,10 @@ namespace NActors {
         line->Pool = &pool;
         if (pool.Mapping) {
             line->StorageKey = MetricStorageKey(line->Key, *meta.Frontend, Impl->CommonLabels);
+            if (!pool.Catalog->RetainWriter(line->StorageKey, line->Key, meta)) {
+                reject();
+                return;
+            }
             line->LineGeneration = pool.Mapping->NextSequence();
             BindRecoveredLines(*line);
         }
@@ -761,6 +782,9 @@ namespace NActors {
         if ((!line->Recovered || line->Bound) && !IsRegistryMetricName(line->Key.Name)) {
             --Impl->UserLines;
             --Impl->ClosedUserLines;
+        }
+        if (pool.Catalog) {
+            pool.Catalog->Release(line->StorageKey);
         }
         Impl->LinesById.erase(line->LineId);
     }

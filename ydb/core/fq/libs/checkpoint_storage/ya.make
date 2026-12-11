@@ -20,6 +20,7 @@ PEERDIR(
     ydb/core/fq/libs/checkpointing_common
     ydb/core/fq/libs/shared_resources
     ydb/library/security
+    ydb/library/table_creator
     ydb/library/yql/dq/actors/compute
     ydb/library/yql/dq/proto
     ydb/public/sdk/cpp/adapters/issue

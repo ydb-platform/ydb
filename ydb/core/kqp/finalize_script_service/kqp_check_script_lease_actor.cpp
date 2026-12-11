@@ -1,6 +1,11 @@
 #include "kqp_finalize_script_actor.h"
 
+<<<<<<< HEAD:ydb/core/kqp/finalize_script_service/kqp_check_script_lease_actor.cpp
 #include <ydb/core/kqp/proxy_service/kqp_script_executions.h>
+=======
+#include <ydb/core/kqp/common/simple/services.h>
+#include <ydb/core/kqp/script_executions/table_queries/kqp_script_executions.h>
+>>>>>>> c0e78ee9136 (YDBBUGS-1420 fixed secure script executions (#62644)):ydb/core/kqp/script_executions/finalization/kqp_check_script_lease_actor.cpp
 #include <ydb/core/mind/tenant_node_enumeration.h>
 #include <ydb/core/protos/config.pb.h>
 #include <ydb/library/actors/core/interconnect.h>
@@ -36,10 +41,11 @@ public:
             {"logPrefix", LogPrefix()});
         Become(&TScriptExecutionLeaseCheckActor::MainState);
 
-        const auto& creatorId = Register(CreateScriptExecutionsTablesCreator(AppData()->FeatureFlags.GetEnableSecureScriptExecutions()));
-        YDB_LOG_DEBUG("Starting script execution tables creation",
-            {"logPrefix", LogPrefix()},
-            {"creator", creatorId});
+        EnsureTables();
+    }
+
+    void EnsureTables() {
+        Send(MakeKqpProxyID(SelfId().NodeId()), new TEvEnsureScriptExecutionTables());
     }
 
     STRICT_STFUNC(MainState,
@@ -64,13 +70,9 @@ public:
                     {"checker", checkerId});
                 break;
             }
-            case EWakeup::CreateTables: {
-                const auto& creatorId = Register(CreateScriptExecutionsTablesCreator(AppData()->FeatureFlags.GetEnableSecureScriptExecutions()));
-                YDB_LOG_DEBUG("Starting script execution tables creation",
-                    {"logPrefix", LogPrefix()},
-                    {"creator", creatorId});
+            case EWakeup::CreateTables:
+                EnsureTables();
                 break;
-            }
         }
     }
 

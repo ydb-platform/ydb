@@ -43,14 +43,7 @@ jobs:
             build_target: "ydb/"
             test_size: small,medium
             scenario: new-action
-            checkout_sha: ed0e4f05b7365e0d90aaa529a2697c8d09eb15bc
-          - build_profile: ci-tests
-            threads_count: 64
-            timeout: 240
-            build_target: "ydb/"
-            test_size: small,medium
-            scenario: old-action
-            checkout_sha: df5c6be25ed27bf80bc4b2ccf2f41cae39e78a18
+            checkout_sha: refs/heads/dev/iddqdex/pr-check-new-fixture
     runs-on: [ self-hosted, auto-provisioned, "${{ format('build-preset-{0}', fromJSON(needs.resolve-build-presets.outputs.presets)[matrix.build_profile]) }}" ]
     name: Build and test ${{ matrix.scenario }} · ${{ fromJSON(needs.resolve-build-presets.outputs.presets)[matrix.build_profile] }}
     steps:
@@ -224,6 +217,7 @@ jobs:
         build_preset: ${{ fromJSON(needs.resolve-build-presets.outputs.presets)[matrix.build_profile] }}
         build_target: ${{ matrix.build_target }}
         increment: true
+        custom_branch_name: pr-check-new-action
         run_tests: ${{ contains(fromJSON('["ci-tests", "ci-tests-asan", "ci-tests-tsan", "ci-tests-msan"]'), matrix.build_profile) }}
         test_size: ${{ matrix.test_size }}
         test_threads: ${{ matrix.threads_count }}

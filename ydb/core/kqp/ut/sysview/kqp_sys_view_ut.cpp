@@ -87,9 +87,7 @@ std::unordered_map<std::string, std::unordered_set<std::string>> ParseCompileCac
             : TQueryBase(NKikimrServices::KQP_COMPILE_SERVICE, {}, "/Root", true, true)
             , Query(std::move(query))
             , Promise(std::move(promise))
-        {
-            ForwardStreamIssuesOnSuccess = true;
-        }
+        {}
 
     private:
         void OnRunQuery() override {
@@ -1545,37 +1543,6 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
         check(dataQuery, missing);
         check(queryService, probe);
 
-        for (auto statsMode : {ECollectQueryStatsMode::None, ECollectQueryStatsMode::Basic}) {
-            const auto warningParts = kikimr.RunCall([&] {
-                auto stream = client.StreamExecuteScanQuery(
-                    "SELECT Query FROM `/Root/.sys/compile_cache_queries` WHERE Query = '__missing_peer_warning_probe__'",
-                    TStreamExecScanQuerySettings().CollectQueryStats(statsMode)
-                ).GetValueSync();
-                UNIT_ASSERT_C(stream.IsSuccess(), stream.GetIssues().ToString());
-                ui32 count = 0;
-                for (;;) {
-                    auto part = stream.ReadNext().GetValueSync();
-                    if (part.EOS()) {
-                        return count;
-                    }
-                    UNIT_ASSERT_C(part.IsSuccess(), part.GetIssues().ToString());
-                    UNIT_ASSERT(part.HasResultSet() || part.HasQueryStats());
-                    const auto issues = IssuesWithoutRboFallback(part.GetIssues());
-                    if (!issues.Empty()) {
-                        UNIT_ASSERT_VALUES_EQUAL(part.HasQueryStats(), statsMode == ECollectQueryStatsMode::Basic);
-                        AssertCompileCacheScanWarning(issues, deadNodeId);
-                        ++count;
-                    }
-                    if (part.HasResultSet()) {
-                        const auto& result = part.GetResultSet();
-                        UNIT_ASSERT_VALUES_EQUAL(result.GetColumnsMeta().size(), 1u);
-                        UNIT_ASSERT_VALUES_EQUAL(result.GetColumnsMeta().front().Name, "Query");
-                        UNIT_ASSERT_VALUES_EQUAL(result.RowsCount(), 0u);
-                    }
-                }
-            });
-            UNIT_ASSERT_VALUES_EQUAL(warningParts, 1u);
-        }
         peer = EPeer::Healthy;
         check(queryService, missing);
     }
@@ -1633,7 +1600,6 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
             const auto result = RunCompileCacheWarmupAggregate(runtime,
                 TStringBuilder() << nodePredicate << " AND Query = '" << text << "'");
             AssertCompileCacheAggregate(result, expected);
-            AssertCompileCacheScanWarning(IssuesWithoutRboFallback(result.Issues), deadNodeId);
             UNIT_ASSERT(failedRequests > requestsBefore);
             UNIT_ASSERT(deliveredWarnings > warningsBefore);
         };

@@ -11425,6 +11425,155 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         UNIT_ASSERT_STRING_CONTAINS(landing->Get()->Html, "runningTablets");
     }
 
+    struct TMonDiagnosticsTest {
+        TTestBasicRuntime Runtime{1, false};
+        const ui64 HiveTablet = MakeDefaultHiveID();
+        TActorId Sender;
+        NHive::TTestHive* Hive = nullptr;
+        TVector<ui64> Tablets;
+
+        explicit TMonDiagnosticsTest(bool local = true) {
+            Setup(Runtime, local, 1);
+            Sender = Runtime.AllocateEdgeActor();
+            CreateTestBootstrapper(Runtime, CreateTestTabletInfo(HiveTablet, TTabletTypes::Hive),
+                [&](const TActorId& tablet, TTabletStorageInfo* info) -> IActor* {
+                    Hive = new NHive::TTestHive(info, tablet);
+                    return Hive;
+                });
+            MakeSureTabletIsUp(Runtime, HiveTablet, 0);
+            for (ui64 index = 0; index < 3; ++index) {
+                auto request = MakeHolder<TEvHive::TEvCreateTablet>(MakeTabletID(false, 1), index,
+                    TTabletTypes::Dummy, BINDED_CHANNELS);
+                Tablets.push_back(SendCreateTestTablet(Runtime, HiveTablet, MakeTabletID(false, 1),
+                    std::move(request), 0, local));
+                if (local) {
+                    MakeSureTabletIsUp(Runtime, Tablets.back(), 0);
+                }
+            }
+            Sort(Tablets);
+        }
+
+        void Send(const TString& query) {
+            Runtime.SendToPipe(HiveTablet, Sender, new NMon::TEvRemoteHttpInfo("/app?" + query),
+                0, GetPipeConfigWithRetries());
+        }
+
+        TString Html(const TString& query) {
+            Send(query);
+            return Runtime.GrabEdgeEventRethrow<NMon::TEvRemoteHttpInfoRes>(Sender)->Get()->Html;
+        }
+
+        NJson::TJsonValue Json(const TString& query) {
+            Send(query);
+            const auto response = Runtime.GrabEdgeEventRethrow<NMon::TEvRemoteJsonInfoRes>(Sender);
+            NJson::TJsonValue result;
+            UNIT_ASSERT(NJson::ReadJsonTree(response->Get()->Json, &result));
+            return result;
+        }
+    };
+
+    Y_UNIT_TEST(TestMonDiagnosticsCurrentWeightAndIdOrder) {
+        TMonDiagnosticsTest test;
+        test.Runtime.RunCall([&] {
+            for (ui64 id : test.Tablets) {
+                auto* tablet = test.Hive->FindTablet(id);
+                tablet->GetMutableResourceValues().Memory = 0;
+                tablet->Weight = 100;
+            }
+            auto* heaviest = test.Hive->FindTablet(test.Tablets.back());
+            heaviest->GetMutableResourceValues().Memory = 1ULL << 30;
+            heaviest->Weight = 0;
+            return 0;
+        });
+        const TString top = test.Html("page=MemStateTablets&sort=weight&max=1");
+        UNIT_ASSERT_STRING_CONTAINS(top, TStringBuilder() << ">" << test.Tablets.back() << ".0</a>");
+        UNIT_ASSERT(!top.Contains(TStringBuilder() << ">" << test.Tablets.front() << ".0</a>"));
+        const TString all = test.Html("page=MemStateTablets");
+        size_t previous = 0;
+        for (ui64 id : test.Tablets) {
+            const auto position = all.find(TStringBuilder() << ">" << id << ".0</a>");
+            UNIT_ASSERT(position != TString::npos && position > previous);
+            previous = position;
+        }
+        test.Runtime.RunCall([&] {
+            for (ui64 id : test.Tablets) {
+                test.Hive->FindTablet(id)->GetMutableResourceValues() = {};
+            }
+            return 0;
+        });
+        const TString equalWeights = test.Html("page=MemStateTablets&sort=weight");
+        previous = 0;
+        for (ui64 id : test.Tablets) {
+            const auto position = equalWeights.find(TStringBuilder() << ">" << id << ".0</a>");
+            UNIT_ASSERT(position != TString::npos && position > previous);
+            previous = position;
+        }
+    }
+
+    Y_UNIT_TEST(TestMonDiagnosticsGroupsValidationAndActiveChannels) {
+        TMonDiagnosticsTest test;
+        for (TStringBuf name : {"tablet_id", "group_id"}) {
+            for (TStringBuf value : {"", "oops", "-1", "+1", "1.5", "18446744073709551616"}) {
+                test.Send(TStringBuilder() << "page=Groups&" << name << "=" << value);
+                const auto response = test.Runtime.GrabEdgeEventRethrow<NMon::TEvRemoteBinaryInfoRes>(test.Sender);
+                UNIT_ASSERT_STRING_CONTAINS(response->Get()->Blob, "400 Bad Request");
+            }
+        }
+        test.Send("page=Groups&group_id=4294967296");
+        UNIT_ASSERT_STRING_CONTAINS(test.Runtime.GrabEdgeEventRethrow<NMon::TEvRemoteBinaryInfoRes>(test.Sender)->Get()->Blob,
+            "400 Bad Request");
+        for (TStringBuf query : {"tablet_id=0", "tablet_id=18446744073709551615", "group_id=0", "group_id=4294967295"}) {
+            UNIT_ASSERT_STRING_CONTAINS(test.Html(TStringBuilder() << "page=Groups&" << query), "<tbody>");
+        }
+        const TString groups = test.Html(TStringBuilder() << "page=Groups&tablet_id=" << test.Tablets.front());
+        UNIT_ASSERT(groups.Contains("font-weight:bold"));
+        // A storage version change must not make unchanged channels appear historical.
+        test.Runtime.RunCall([&] {
+            ++test.Hive->FindTablet(test.Tablets.front())->TabletStorageInfo->Version;
+            return 0;
+        });
+        UNIT_ASSERT_VALUES_EQUAL(groups, test.Html(TStringBuilder() << "page=Groups&tablet_id=" << test.Tablets.front()));
+        const TString intersection = test.Html(TStringBuilder() << "page=Groups&tablet_id=" << test.Tablets.front() << "&group_id=4294967295");
+        UNIT_ASSERT(!intersection.Contains("font-weight:bold"));
+        UNIT_ASSERT(!intersection.Contains(TStringBuilder() << ">" << test.Tablets.front() << "</a>"));
+    }
+
+    Y_UNIT_TEST(TestMonDiagnosticsUnassignedDbState) {
+        TMonDiagnosticsTest test(false);
+        const TString html = test.Html("page=DbState");
+        UNIT_ASSERT_STRING_CONTAINS(html, "w/o leader node");
+        const auto unassigned = html.find("w/o leader node");
+        UNIT_ASSERT_STRING_CONTAINS(html.substr(unassigned, html.find("</tr>", unassigned) - unassigned), "<td>3</td>");
+        for (ui64 id : test.Tablets) {
+            UNIT_ASSERT_STRING_CONTAINS(html, TStringBuilder() << ">" << id << "</a>");
+        }
+    }
+
+    Y_UNIT_TEST(TestMonDiagnosticsExactJsonIds) {
+        TMonDiagnosticsTest test;
+        test.Runtime.RunCall([&] {
+            for (ui64 id : test.Tablets) {
+                test.Hive->RecordTabletEvent(*test.Hive->FindTablet(id), NHive::EHiveEventType::Starting,
+                    NHive::EHiveEventReason::BootQueue);
+            }
+            return 0;
+        });
+        auto check = [&](const NJson::TJsonValue& tablets) {
+            THashSet<TString> ids;
+            for (const auto& tablet : tablets.GetArraySafe()) {
+                UNIT_ASSERT_VALUES_EQUAL(tablet["TabletIdString"].GetString(), ToString(tablet["TabletId"].GetUInteger()));
+                ids.insert(tablet["TabletIdString"].GetString());
+            }
+            for (ui64 id : test.Tablets) {
+                UNIT_ASSERT(id > (1ULL << 53));
+                UNIT_ASSERT(ids.contains(ToString(id)));
+            }
+        };
+        check(test.Json("page=Events&kind=tablet&format=json")["Events"]);
+        const auto node = test.Json(TStringBuilder() << "page=NodeInfo&format=json&node=" << test.Runtime.GetNodeId(0));
+        check(node["Tablets"]["Dummy"]["Tablets"]);
+    }
+
     Y_UNIT_TEST(TestMonResumeTabletTxType) {
         TTestBasicRuntime runtime(1, false);
         Setup(runtime, true);

@@ -124,8 +124,7 @@ void TWriteOperation::FromProto(const NKikimrTxColumnShard::TInternalOperationDa
         InsertWriteIds.push_back(TInsertWriteId(writeId));
     }
     PortionIds.assign(proto.GetPortionIds().begin(), proto.GetPortionIds().end());
-    // TODO: drop empty() once the normalizer (C10) fills the portion ids of older operations
-    YDB_LOG_VERIFY(PortionIds.empty() || PortionIds.size() == InsertWriteIds.size(),
+    YDB_LOG_VERIFY(PortionIds.size() == InsertWriteIds.size(),
         {"insertWriteIds", InsertWriteIds.size()},
         {"portionIds", PortionIds.size()});
     PathId.InternalPathId = TInternalPathId::FromProto(proto);
@@ -147,7 +146,7 @@ void TWriteOperation::AbortOnExecute(TColumnShard& owner, NTabletFlatExecutor::T
     TBlobGroupSelector dsGroupSelector(owner.Info());
     NOlap::TDbWrapper dbTable(txc.DB, &dsGroupSelector);
 
-    auto abortSnapshot = owner.GetCurrentSnapshotForInternalModification();
+    auto abortSnapshot = owner.SnapshotOrdering.GetSnapshotForInternalModification();
     for (auto&& i : InsertWriteIds) {
         owner.MutableIndexAs<NOlap::TColumnEngineForLogs>().MutableGranuleVerified(PathId.InternalPathId).AbortPortionOnExecute(txc, i,
             abortSnapshot);

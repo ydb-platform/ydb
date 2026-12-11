@@ -1,5 +1,7 @@
 #include "storage_transport_mock.h"
 
+#include "ddisk_helpers.h"
+
 #include <ydb/core/nbs/cloud/blockstore/libs/common/block_checksums.h>
 
 #include <ydb/core/nbs/cloud/storage/core/libs/common/error_utils.h>
@@ -279,14 +281,13 @@ void TStorageTransportMock::WriteToManyPBuffers(
         r.MutablePersistentBufferId()->SetDDiskSlotId(ddiskId.GetDDiskSlotId());
     };
 
-    if (WriteToManyPBufferCoordinatorOnlyStatus) {
-        // Emulate the node-disconnection / undelivery path: the actor replies
-        // only for the coordinator (first DDisk in the request).
-        if (!persistentBufferIds.empty()) {
-            addResult(
-                persistentBufferIds.front(),
-                *WriteToManyPBufferCoordinatorOnlyStatus);
-        }
+    if (WriteToManyPBuffersUndelivered) {
+        result = MakeFailedIndirectWriteResult(
+                     TReplyStatus::ERROR,
+                     UndeliveryErrorMessage,
+                     persistentBufferIds.front(),
+                     {persistentBufferIds.begin(), persistentBufferIds.end()})
+                     ->Record;
     } else {
         for (const auto& ddiskId: persistentBufferIds) {
             addResult(ddiskId, WriteToManyPBufferStatus);

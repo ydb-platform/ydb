@@ -21,6 +21,7 @@ RECURSE_FOR_TESTS(
     ut_continuous_backup_reboots
     ut_database_freeze
     ut_default_expr
+    ut_describe_table_bench
     ut_shred
     ut_shred_reboots
     ut_export
@@ -311,6 +312,7 @@ SRCS(
     schemeshard_import_kesus_restorer.cpp
     schemeshard_import_scheme_query_executor.cpp
     schemeshard_info_types.cpp
+    schemeshard_tiers.cpp
     schemeshard_info_types.h
     schemeshard_path.cpp
     schemeshard_path.h

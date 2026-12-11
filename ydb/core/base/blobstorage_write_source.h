@@ -103,6 +103,8 @@ namespace NKikimr {
     XX(BridgeProxyRestorePut, 1035) \
     /* VDisk Skeleton VMovedPatch fallback writes fully patched blobs through regular Put. */ \
     XX(SkeletonVMovedPatch, 1036) \
+    /* VDisk syncer stages uncommitted incremental fragments during full recovery. */ \
+    XX(SyncerTailSpill, 1037) \
     \
     /* PDisk: */ \
     \

@@ -62,6 +62,7 @@ private:
     const TScanTarget Target;
 };
 
-TConclusion<TScanTarget> BuildScanTarget(NColumnShard::TColumnShard& shard, const NKikimrTxDataShard::TEvKqpScan& request);
+TConclusion<TScanTarget> BuildScanTarget(
+    NColumnShard::TColumnShard& shard, const NKikimrTxDataShard::TEvKqpScan& request, const TSnapshot& snapshot);
 
 }   // namespace NKikimr::NOlap::NReader

@@ -923,6 +923,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         TActorId Sender;
         TActorId Registrar;
         ui64 ReportedCpuMaximum = 0;
+        std::function<void(NKikimrWhiteboard::TSystemStateInfo&)> AdjustSystemState;
         TVector<TPacket> Packets;
         THashSet<IEventHandle*> InjectedAcks;
         TBlockEvents<TEvLocal::TEvTabletMetricsAck> Acks;
@@ -952,6 +953,9 @@ Y_UNIT_TEST_SUITE(THiveTest) {
                         for (auto& pool : *info.MutablePoolStats()) {
                             pool.set_limit(16);
                             pool.set_usage(0);
+                        }
+                        if (AdjustSystemState) {
+                            AdjustSystemState(info);
                         }
                     }
                 }
@@ -1533,6 +1537,37 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         test.Advance(TDuration::Seconds(12));
         test.CheckCPU(200);
         UNIT_ASSERT_VALUES_EQUAL(test.TabletRecords(), 2);
+    }
+
+    Y_UNIT_TEST(TestLocalNodeCpuUsageDenominator) {
+        TLocalMetricsSnapshotTest test(false, 0, false);
+        auto reported = [&](ui32 numberOfCpus, ui32 coresTotal) {
+            test.AdjustSystemState = [=](NKikimrWhiteboard::TSystemStateInfo& info) {
+                info.SetNumberOfCpus(numberOfCpus);
+                info.ClearPoolStats();
+                if (coresTotal != 0) {
+                    info.SetCoresTotal(coresTotal);
+                    info.SetCoresUsed(12);
+                } else {
+                    info.ClearCoresTotal();
+                    info.ClearCoresUsed();
+                    auto* pool = info.AddPoolStats();
+                    pool->SetUsage(0.5);
+                    pool->SetLimit(24);
+                }
+            };
+            test.Advance(TDuration::Seconds(3));
+            test.Packets.clear();
+            test.Advance(TDuration::Seconds(15));
+            UNIT_ASSERT(!test.Packets.empty());
+            return test.Packets.back().Record.GetTotalNodeCpuUsage();
+        };
+        // no visible cgroup quota: the machine has far more CPUs than the actor system is configured to use
+        UNIT_ASSERT_DOUBLES_EQUAL(reported(384, 24), 0.5, 1e-9);
+        // more threads than CPUs
+        UNIT_ASSERT_DOUBLES_EQUAL(reported(16, 24), 0.75, 1e-9);
+        // no aggregated cores in the whiteboard
+        UNIT_ASSERT_DOUBLES_EQUAL(reported(48, 0), 0.25, 1e-9);
     }
 
     Y_UNIT_TEST(TestLocalMetricsSnapshotKeepsNodeHeartbeat) {
@@ -5794,6 +5829,136 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         }
     }
 
+    // DC = [1,1,2,2,3,3], the nodes of the third data center are down while the tablets start.
+    // Returns the tablets in each data center, the tablets preferring the first data center separately.
+    std::pair<std::map<TString, std::vector<ui64>>, std::vector<ui64>> RunDataCenterBalancer(bool enabled) {
+        static constexpr int NUM_NODES = 6;
+        static constexpr int NUM_TABLETS = 24;
+        static constexpr int NUM_PREFERRING_TABLETS = 2;
+        TTestBasicRuntime runtime(NUM_NODES, false);
+        runtime.LocationCallback = GetLocation;
+        Setup(runtime, true, 1, [enabled](TAppPrepare& app) {
+            app.HiveConfig.SetTabletKickCooldownPeriod(0);
+            app.HiveConfig.SetResourceChangeReactionPeriod(0);
+            app.HiveConfig.SetMetricsWindowSize(1);
+            if (!enabled) {
+                app.HiveConfig.SetDataCenterImbalanceToBalance(1); // the imbalance never exceeds 1
+            }
+            app.HiveConfig.SetMaxMovementsOnDataCenterBalancer(0);
+        });
+        const int nodeBase = runtime.GetNodeId(0);
+        TActorId sender = runtime.AllocateEdgeActor();
+        const ui64 hiveTablet = MakeDefaultHiveID();
+        const ui64 testerTablet = MakeTabletID(false, 1);
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive), &CreateDefaultHive);
+
+        {
+            TDispatchOptions options;
+            options.FinalEvents.emplace_back(TEvLocal::EvStatus, NUM_NODES);
+            runtime.DispatchEvents(options);
+        }
+        auto setDown = [&](bool down) {
+            for (int i = 4; i < NUM_NODES; ++i) {
+                runtime.SendToPipe(hiveTablet, sender, new TEvHive::TEvSetDown(runtime.GetNodeId(i), down));
+                TAutoPtr<IEventHandle> handle;
+                runtime.GrabEdgeEventRethrow<TEvHive::TEvSetDownReply>(handle);
+            }
+        };
+        setDown(true);
+
+        std::vector<ui64> tablets;
+        std::vector<ui64> preferringTablets;
+        for (int i = 0; i < NUM_TABLETS + NUM_PREFERRING_TABLETS; ++i) {
+            THolder<TEvHive::TEvCreateTablet> ev(new TEvHive::TEvCreateTablet(testerTablet, 100500 + i, TTabletTypes::Dummy, BINDED_CHANNELS));
+            ev->Record.SetObjectId(i);
+            if (i >= NUM_TABLETS) {
+                ev->Record.MutableDataCentersPreference()->AddDataCentersGroups()->AddDataCenter(ToString(1));
+            }
+            ui64 tabletId = SendCreateTestTablet(runtime, hiveTablet, testerTablet, std::move(ev), 0, true);
+            MakeSureTabletIsUp(runtime, tabletId, 0);
+            (i >= NUM_TABLETS ? preferringTablets : tablets).push_back(tabletId);
+        }
+
+        // Tablets with metrics are not balanced by count between nodes,
+        // and the usage is too low for balancing by resources
+        auto reportMetricsAndWaitForBalancer = [&]() {
+            for (ui64 tabletId : tablets) {
+                THolder<TEvHive::TEvTabletMetrics> metrics = MakeHolder<TEvHive::TEvTabletMetrics>();
+                NKikimrHive::TTabletMetrics* metric = metrics->Record.AddTabletMetrics();
+                metric->SetTabletID(tabletId);
+                metric->MutableResourceUsage()->SetCPU(1000);
+                runtime.SendToPipe(hiveTablet, sender, metrics.Release());
+            }
+            TDispatchOptions options;
+            options.FinalEvents.emplace_back(NHive::TEvPrivate::EvBalancerOut);
+            runtime.DispatchEvents(options, TDuration::Seconds(10));
+        };
+        reportMetricsAndWaitForBalancer();
+
+        setDown(false);
+
+        auto getDistribution = [&]() {
+            std::map<TString, std::vector<ui64>> dataCenterTablets;
+            runtime.SendToPipe(hiveTablet, sender, new TEvHive::TEvRequestHiveInfo());
+            TAutoPtr<IEventHandle> handle;
+            TEvHive::TEvResponseHiveInfo* response = runtime.GrabEdgeEventRethrow<TEvHive::TEvResponseHiveInfo>(handle);
+            for (const NKikimrHive::TTabletInfo& tablet : response->Record.GetTablets()) {
+                if (tablet.GetNodeID() == 0) {
+                    continue; // the tablet is being moved, it is counted on the next check
+                }
+                UNIT_ASSERT_C(((int)tablet.GetNodeID() - nodeBase >= 0) && (tablet.GetNodeID() - nodeBase < NUM_NODES),
+                        "nodeId# " << tablet.GetNodeID() << " nodeBase# " << nodeBase);
+                TString dataCenter = GetLocation(tablet.GetNodeID() - nodeBase).GetDataCenterId();
+                dataCenterTablets[dataCenter].push_back(tablet.GetTabletID());
+            }
+            return dataCenterTablets;
+        };
+
+        auto isBalanced = [&](const auto& distribution) {
+            if (!distribution.contains("1") || !distribution.contains("2") || !distribution.contains("3")) {
+                return false;
+            }
+            constexpr i64 ideal = NUM_TABLETS / 3;
+            const i64 first = static_cast<i64>(distribution.at("1").size()) - NUM_PREFERRING_TABLETS;
+            const i64 second = distribution.at("2").size();
+            const i64 third = distribution.at("3").size();
+            return first + second + third == NUM_TABLETS
+                && std::abs(first - ideal) <= 1
+                && std::abs(second - ideal) <= 1
+                && std::abs(third - ideal) <= 1;
+        };
+
+        auto distribution = getDistribution();
+        for (int i = 0; i < 20; ++i) {
+            if (isBalanced(distribution)) {
+                break;
+            }
+            reportMetricsAndWaitForBalancer();
+            distribution = getDistribution();
+        }
+        for (const auto& [dataCenter, dataCenterTablets] : distribution) {
+            Ctest << "DC " << dataCenter << ": " << dataCenterTablets.size() << " tablets" << Endl;
+        }
+        if (enabled) {
+            UNIT_ASSERT_C(isBalanced(distribution), "Expected each DC to be within one tablet of its balanced share");
+        }
+        return {distribution, preferringTablets};
+    }
+
+    Y_UNIT_TEST(TestDataCenterBalancer) {
+        auto [distribution, preferringTablets] = RunDataCenterBalancer(true);
+        // the tablets preferring the first data center are neither counted nor moved
+        for (ui64 tabletId : preferringTablets) {
+            UNIT_ASSERT(std::ranges::find(distribution["1"], tabletId) != distribution["1"].end());
+        }
+    }
+
+    Y_UNIT_TEST(TestDataCenterBalancerDisabled) {
+        // without the data center balancer nothing moves the busy tablets to the new data center
+        auto [distribution, preferringTablets] = RunDataCenterBalancer(false);
+        UNIT_ASSERT_VALUES_EQUAL(distribution["3"].size(), 0);
+    }
+
     Y_UNIT_TEST(TestHiveFollowersWithChangingDC) {
         static const int NUM_NODES = 6;
         static const int NUM_TABLETS = 1;
@@ -7992,6 +8157,69 @@ Y_UNIT_TEST_SUITE(THiveTest) {
 
         test.SetTracking(true);
         test.WaitFor("queue usage was not reported to hive again", [&] { return test.GetUsage() == 3 && test.HasMaximum(); });
+    }
+
+    Y_UNIT_TEST(TestExcludeSharedCacheFromNodeMemoryUsage) {
+        constexpr ui64 allocated = 10ull << 30;
+        constexpr ui64 sharedCache = 4ull << 30;
+        const ui64 hiveTablet = MakeDefaultHiveID();
+        TTestBasicRuntime runtime(1, false);
+        THashSet<TActorId> localActors;
+        NHive::TTestHive* liveHive = nullptr;
+        ui64 reportedMemory = 0;
+        double reportedNodeUsage = 0;
+        auto systemUsage = runtime.AddObserver<NNodeWhiteboard::TEvWhiteboard::TEvSystemStateResponse>([&](auto& ev) {
+            for (auto& info : *ev->Get()->Record.MutableSystemStateInfo()) {
+                info.SetMemoryUsedInAlloc(allocated);
+                info.SetMemoryLimit(64ull << 30);
+                info.MutableSharedCacheStats()->SetUsedBytes(sharedCache);
+                for (auto& pool : *info.MutablePoolStats()) {
+                    pool.set_usage(0);
+                }
+            }
+        });
+        auto capture = runtime.AddObserver<TEvHive::TEvTabletMetrics>([&](auto& ev) {
+            reportedMemory = ev->Get()->Record.GetTotalResourceUsage().GetMemory();
+            reportedNodeUsage = ev->Get()->Record.GetTotalNodeUsage();
+        });
+        // see TestNamedResourcesReportedByLocal
+        runtime.SetRegistrationObserverFunc([&](TTestActorRuntimeBase& rt, const TActorId& parentId, const TActorId& actorId) {
+            TTestActorRuntimeBase::DefaultRegistrationObserver(rt, parentId, actorId);
+            if (parentId == rt.GetLocalServiceId(MakeLocalID(rt.GetNodeId(0)), 0) || localActors.contains(parentId)) {
+                localActors.insert(actorId);
+                rt.EnableScheduleForActor(actorId, true);
+            }
+        });
+        Setup(runtime, true, 1);
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive),
+            [&](const TActorId& tablet, TTabletStorageInfo* info) -> IActor* {
+                liveHive = new NHive::TTestHive(info, tablet);
+                return liveHive;
+            });
+        {
+            TDispatchOptions options;
+            options.FinalEvents.emplace_back(TEvLocal::EvStatus, 1);
+            runtime.DispatchEvents(options);
+        }
+        auto setExclude = [&](bool exclude) {
+            runtime.RunCall([&] {
+                liveHive->UpdateConfig([&](auto& config) { config.SetExcludeSharedCacheFromNodeMemoryUsage(exclude); });
+                return 0;
+            });
+        };
+        auto waitFor = [&](ui64 memory) {
+            for (int i = 0; i < 30 && reportedMemory != memory; ++i) {
+                runtime.SimulateSleep(TDuration::Seconds(1));
+            }
+            UNIT_ASSERT_VALUES_EQUAL(reportedMemory, memory);
+            UNIT_ASSERT_DOUBLES_EQUAL(reportedNodeUsage, static_cast<double>(memory) / (64ull << 30), 1e-9);
+        };
+
+        waitFor(allocated);
+        setExclude(true);
+        waitFor(allocated - sharedCache);
+        setExclude(false);
+        waitFor(allocated);
     }
 
     Y_UNIT_TEST(TestNamedResourcesIgnoredFromOtherNode) {
@@ -12549,7 +12777,20 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             Observer = Runtime.AddObserver<TEvNodeWardenStorageConfig>([this](auto&& ev) {
                 if (!IgnoreActors.contains(ev->Recipient)) {
                     auto pile = (ev->Sender.NodeId() - Runtime.GetNodeId(0)) % 2;
-                    ev->Get()->BridgeInfo = BridgeInfos[pile];
+                    const auto& info = BridgeInfos[pile];
+                    ev->Get()->BridgeInfo = info;
+                    if (info->Piles[1].Type == NKikimrBridge::BACKUP) {
+                        const auto& recipient = ev->GetRecipientRewrite();
+                        const auto* actor = recipient.NodeId() ? Runtime.FindActor(recipient) : nullptr;
+                        if (!actor || actor->GetActivityType() != NKikimrServices::TActivity::HIVE_ACTOR) {
+                            // Only Hive uses backup placement. The fixture has two regular physical storage piles.
+                            auto physical = std::make_shared<TBridgeInfo>();
+                            physical->Piles = info->Piles;
+                            physical->Piles[1].Type = NKikimrBridge::REGULAR;
+                            SetPilePointers(*physical, pile);
+                            ev->Get()->BridgeInfo = std::move(physical);
+                        }
+                    }
                 }
                 return TTestActorRuntime::EEventAction::PROCESS;
             });
@@ -13994,6 +14235,28 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         test.SetDown(1, false);
         UNIT_ASSERT_C(WaitUntil(test.Runtime, [&] { return test.IsRunningInPile(tabletId, 1) && !test.DrainPending(); }),
             "pile drain did not resume after its target became Up");
+    }
+
+    Y_UNIT_TEST(TestBridgePileDrainMovesTabletAboveOverloadThreshold) {
+        TBridgeDrainTest test(2, [](NKikimrConfig::THiveConfig& config) {
+            config.SetMaxNodeUsageToKick(0.5);
+            config.SetMetricsWindowSize(1);
+        });
+        const ui64 tabletId = test.CreateTablet();
+        TBlockEvents<TEvLocal::TEvStatus> blockNodeStatus(test.Runtime);
+        test.Runtime.SimulateSleep(TDuration::MilliSeconds(100));
+
+        SendTabletCpuMetrics(test.Runtime, test.HiveTablet, tabletId, 750'000, test.Sender, 0);
+        const TActorId targetSender = test.Runtime.AllocateEdgeActor(1);
+        auto metrics = MakeHolder<TEvHive::TEvTabletMetrics>();
+        metrics->Record.MutableResourceMaximum()->SetCPU(1'000'000);
+        test.Runtime.SendToPipe(test.HiveTablet, targetSender, metrics.Release(), 1);
+        TAutoPtr<IEventHandle> handle;
+        test.Runtime.GrabEdgeEventRethrow<TEvLocal::TEvTabletMetricsAck>(handle);
+
+        test.Bridge.Promote(1);
+        UNIT_ASSERT_C(WaitUntil(test.Runtime, [&] { return test.IsRunningInPile(tabletId, 1) && !test.DrainPending(); }),
+            "pile drain did not move the tablet when its projected CPU usage exceeded the move threshold");
     }
 
     Y_UNIT_TEST(TestBridgePileDrainResumesOnPileUpdateAfterResourcesBecomeAvailable) {

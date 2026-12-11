@@ -116,6 +116,9 @@ TConclusionStatus TProgramContainer::ParseProgram(const NArrow::NSSA::IColumnRes
     if (PatternIndexHintsEnabled || (HasAppData() && AppData()->FeatureFlags.GetEnableCsPatternIndexHints())) {
         programBuilder.EnablePatternIndexHints();
     }
+    if (DeduplicationEnabled) {
+        programBuilder.EnableDeduplication();
+    }
     bool hasProjection = false;
     for (auto& cmd : program.GetCommand()) {
         switch (cmd.GetLineCase()) {

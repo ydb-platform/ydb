@@ -650,6 +650,8 @@ Y_UNIT_TEST_SUITE(BridgePoolMode) {
         UNIT_ASSERT_VALUES_EQUAL(mixedOverview.GetPiles().unattributed_storage_pools(), 0);
         UNIT_ASSERT(mixedOverview.GetPiles().has_bridge_databases());
         UNIT_ASSERT_VALUES_EQUAL(mixedOverview.GetPiles().bridge_databases(), 0);
+        UNIT_ASSERT(mixedOverview.GetPiles().has_non_bridge_databases());
+        UNIT_ASSERT_VALUES_EQUAL(mixedOverview.GetPiles().non_bridge_databases(), 0);
         UNIT_ASSERT_VALUES_EQUAL(mixedOverview.GetPiles().bridge_databases_by_sync_status().total(), 0);
         for (const auto& row : mixedOverview.GetPiles().piles()) {
             UNIT_ASSERT_VALUES_EQUAL(row.databases().total(), 1); // two groups and two pools, one storage owner
@@ -664,6 +666,7 @@ Y_UNIT_TEST_SUITE(BridgePoolMode) {
         const auto filteredOverview = QueryStorageDiagnostics(env, query);
         UNIT_ASSERT_C(filteredOverview.GetStatus() == Ydb::StatusIds::SUCCESS, filteredOverview.DebugString());
         UNIT_ASSERT(!filteredOverview.GetPiles().has_bridge_databases());
+        UNIT_ASSERT(!filteredOverview.GetPiles().has_non_bridge_databases());
         UNIT_ASSERT(!filteredOverview.GetPiles().has_bridge_databases_by_sync_status());
         for (const auto& row : filteredOverview.GetPiles().piles()) {
             UNIT_ASSERT(!row.has_bridge_databases());
@@ -683,6 +686,7 @@ Y_UNIT_TEST_SUITE(BridgePoolMode) {
         UNIT_ASSERT_VALUES_EQUAL(separateOverview.GetPiles().unattributed_storage_pools(), 0);
         UNIT_ASSERT(separateOverview.GetPiles().has_bridge_databases());
         UNIT_ASSERT_VALUES_EQUAL(separateOverview.GetPiles().bridge_databases(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(separateOverview.GetPiles().non_bridge_databases(), 1);
         UNIT_ASSERT_VALUES_EQUAL(separateOverview.GetPiles().bridge_databases_by_sync_status().synced(), 1);
         for (const auto& row : separateOverview.GetPiles().piles()) {
             UNIT_ASSERT(row.has_pile_name());
@@ -706,6 +710,7 @@ Y_UNIT_TEST_SUITE(BridgePoolMode) {
         const auto withUnplaced = QueryStorageDiagnostics(env, query);
         UNIT_ASSERT_C(withUnplaced.GetStatus() == Ydb::StatusIds::SUCCESS, withUnplaced.DebugString());
         UNIT_ASSERT_VALUES_EQUAL(withUnplaced.GetPiles().piles_size(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(withUnplaced.GetPiles().non_bridge_databases(), 2);
         bool foundUnplaced = false;
         for (const auto& row : withUnplaced.GetPiles().piles()) {
             if (!row.has_pile_name()) {

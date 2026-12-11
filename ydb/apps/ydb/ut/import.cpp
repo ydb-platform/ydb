@@ -469,6 +469,9 @@ Y_UNIT_TEST_SUITE(ImportTest) {
         PutS3Object("/" + TEST_BUCKET + "/source/prefix/keep/data_00.csv");
         PutS3Object("/" + TEST_BUCKET + "/source/prefix/report/create_view.sql");
         PutS3Object("/" + TEST_BUCKET + "/source/prefix/updates/create_topic.pb");
+        PutS3Object("/" + TEST_BUCKET + "/source/prefix/nested/source/create_external_data_source.sql");
+        PutS3Object("/" + TEST_BUCKET + "/source/prefix/nested/source/create_external_data_source.sql.sha256");
+        PutS3Object("/" + TEST_BUCKET + "/source/prefix/skip_source/create_external_data_source.sql");
 
         const TString s3Endpoint = GetS3Endpoint();
 
@@ -483,6 +486,7 @@ Y_UNIT_TEST_SUITE(ImportTest) {
                 .ExpectS3AccessKey("test-key").ExpectS3SecretKey("test-access-key")
                 .ExpectDisableVirtualAddressing(true).ExpectCommonDestinationPath(root)
                 .ExpectItem("source/prefix/keep", expected + "/keep")
+                .ExpectItem("source/prefix/nested/source", expected + "/nested/source")
                 .ExpectItem("source/prefix/report", expected + "/report")
                 .ExpectItem("source/prefix/updates", expected + "/updates")
                 .ExpectItem("source/standalone", "/test_database/import-root/renamed");
@@ -852,5 +856,26 @@ Y_UNIT_TEST_SUITE(ImportTest) {
                 }
             );
         }
+    }
+
+    Y_UNIT_TEST_F(PreservesTrailingDotInDestinationTableName, TImportFixture) {
+        PutS3TableExport("source/orders");
+        PutS3TableExport("source/orders_absolute");
+        const TString s3Endpoint = GetS3Endpoint();
+        const TString absoluteDestination = GetDatabase() + "/orders.";
+
+        Service<TImportImpl>().ExpectBucket(TEST_BUCKET).ExpectS3Endpoint(s3Endpoint)
+            .ExpectScheme(Ydb::Import::ImportFromS3Settings::HTTP)
+            .ExpectS3AccessKey("test-key").ExpectS3SecretKey("test-access-key")
+            .ExpectDisableVirtualAddressing(true)
+            .ExpectItem("source/orders", "orders.")
+            .ExpectItem("source/orders_absolute", absoluteDestination);
+
+        RunCli({"-e", GetEndpoint(), "-d", "tenant", "import", "s3",
+            "--bucket", TEST_BUCKET, "--s3-endpoint", s3Endpoint, "--scheme", "http",
+            "--access-key", "test-key", "--secret-key", "test-access-key",
+            "--use-virtual-addressing", "false",
+            "--item", "src=source/orders,dst=orders.",
+            "--item", "src=source/orders_absolute,dst=" + absoluteDestination});
     }
 }

@@ -93,7 +93,7 @@ std::shared_ptr<TFetchingScript> TSpecialReadContext::BuildColumnsFetchingPlan(c
             // product of scanning it. So no need to do anything after TConflictDetector.
             acc.AddStep(std::make_shared<TConflictDetector>());
         } else {
-            if (preventDuplicates) {
+            if (preventDuplicates && !GetReadMetadata()->GetProgram().HasDeduplication()) {
                 acc.AddStep(std::make_shared<TDuplicateFilter>());
             }
             if (const auto& chainProgram = GetReadMetadata()->GetProgram().GetGraphOptional()) {
@@ -101,6 +101,9 @@ std::shared_ptr<TFetchingScript> TSpecialReadContext::BuildColumnsFetchingPlan(c
             } else {
                 acc.AddFetchingStep(*GetFFColumns(), NArrow::NSSA::IMemoryCalculationPolicy::EStage::Fetching);
                 acc.AddAssembleStep(*GetFFColumns(), "LAST", NArrow::NSSA::IMemoryCalculationPolicy::EStage::Fetching, false);
+                if (const auto& resultColumns = GetReadMetadata()->GetProgram().GetOverrideProcessingColumnsVector()) {
+                    acc.AddStep(std::make_shared<TProjectionStep>(*resultColumns));
+                }
             }
         }
     }

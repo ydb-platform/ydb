@@ -22,6 +22,7 @@ private:
     friend class TSimpleBlockingWriteSession;
     friend class TTopicClient;
     friend struct TProducerRetryPolicyTestHelper;
+    friend struct TWriteSessionConnectTestHelper;
 
 public:
     TWriteSession(const TWriteSessionSettings& settings,

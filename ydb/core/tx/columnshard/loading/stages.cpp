@@ -105,7 +105,7 @@ bool TInFlightReadsInitializer::DoExecute(NTabletFlatExecutor::TTransactionConte
     return true;
 }
 
-bool TSpecialValuesInitializer::DoExecute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& /*ctx*/) {
+bool TSpecialValuesInitializer::DoExecute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& ctx) {
     NIceDb::TNiceDb db(txc.DB);
     if (!Schema::GetSpecialValueOpt(db, Schema::EValueIds::CurrentSchemeShardId, Self->CurrentSchemeShardId)) {
         return false;
@@ -119,12 +119,13 @@ bool TSpecialValuesInitializer::DoExecute(NTabletFlatExecutor::TTransactionConte
     if (!Schema::GetSpecialProtoValue(db, Schema::EValueIds::ProcessingParams, Self->ProcessingParams)) {
         return false;
     }
-    if (!Schema::GetSpecialValueOpt(db, Schema::EValueIds::LastPlannedStep, Self->LastPlannedStep)) {
+    ui64 lastPlannedStep = 0;
+    ui64 lastPlannedTxId = 0;
+    if (!Schema::GetSpecialValueOpt(db, Schema::EValueIds::LastPlannedStep, lastPlannedStep) ||
+        !Schema::GetSpecialValueOpt(db, Schema::EValueIds::LastPlannedTxId, lastPlannedTxId)) {
         return false;
     }
-    if (!Schema::GetSpecialValueOpt(db, Schema::EValueIds::LastPlannedTxId, Self->LastPlannedTxId)) {
-        return false;
-    }
+    Self->SnapshotOrdering.SetLastPlannedSnapshot({ lastPlannedStep, lastPlannedTxId });
     if (!Schema::GetSpecialValueOpt(db, Schema::EValueIds::LastExportNumber, Self->LastExportNo)) {
         return false;
     }
@@ -157,7 +158,7 @@ bool TSpecialValuesInitializer::DoExecute(NTabletFlatExecutor::TTransactionConte
         if (!Schema::GetSpecialValueOpt(db, Schema::EValueIds::LastCompletedTxId, lastCompletedTx)) {
             return false;
         }
-        Self->LastCompletedTx = NOlap::TSnapshot(lastCompletedStep, lastCompletedTx);
+        Self->SnapshotOrdering.SetLastCompletedTx({ lastCompletedStep, lastCompletedTx });
     }
     {
         ui64 lastCleanupStep = 0;
@@ -199,6 +200,11 @@ bool TSpecialValuesInitializer::DoExecute(NTabletFlatExecutor::TTransactionConte
         }
     }
 
+    // a finished stage does not run again
+    if (Self->ProcessingParams) {
+        Self->StartupTimeline.OnMediatorTimeRegistrationStarted();
+        Self->MediatorTime.RegisterAndStartCatchUp(*Self->ProcessingParams, ctx);
+    }
     return true;
 }
 

@@ -87,10 +87,6 @@ class TController::TTxInit: public TTxBase {
                 Self->DeferredAlters.insert(rid);
             }
 
-            if (!database) {
-                Self->UnresolvedDatabaseReplications.emplace(replication->GetId(), ResolveDatabaseAttemptsLimit);
-            }
-
             if (!rowset.Next()) {
                 return false;
             }
@@ -161,15 +157,19 @@ class TController::TTxInit: public TTxBase {
             const auto barrierPhase = rowset.GetValueOrDefault<Schema::Targets::SchemaBarrierPhase>(0);
             if (barrierPhase) {
                 auto& barrier = Self->SchemaBarriers[{rid, tid}];
-                barrier.Phase = static_cast<ESchemaBarrierPhase>(barrierPhase);
+                constexpr ui8 LegacyFlushingTargetPhase = 5;
+                barrier.Phase = barrierPhase == LegacyFlushingTargetPhase
+                    ? ESchemaBarrierPhase::Altering
+                    : static_cast<ESchemaBarrierPhase>(barrierPhase);
                 Y_ABORT_UNLESS(barrier.Schema.ParseFromString(
                     rowset.GetValue<Schema::Targets::SchemaBarrierChange>()));
                 barrier.DstAlterTxId = rowset.GetValueOrDefault<Schema::Targets::DstAlterTxId>(0);
-                NKikimrReplicationController::TSchemaBarrierFlushTxIds flushTxIds;
-                Y_ABORT_UNLESS(flushTxIds.ParseFromString(
+                NKikimrReplicationController::TSchemaBarrierFlushTxIds writeTxIdsBeforeSchemaChange;
+                Y_ABORT_UNLESS(writeTxIdsBeforeSchemaChange.ParseFromString(
                     rowset.GetValueOrDefault<Schema::Targets::SchemaBarrierFlushTxIds>(TString())));
-                Y_ABORT_UNLESS(barrier.Phase != ESchemaBarrierPhase::FlushingTarget || flushTxIds.WriteTxIdsSize());
-                barrier.TargetFlushTxIds.assign(flushTxIds.GetWriteTxIds().begin(), flushTxIds.GetWriteTxIds().end());
+                barrier.WriteTxIdsBeforeSchemaChange.assign(
+                    writeTxIdsBeforeSchemaChange.GetWriteTxIds().begin(),
+                    writeTxIdsBeforeSchemaChange.GetWriteTxIds().end());
             }
 
             if (!rowset.Next()) {
@@ -425,17 +425,7 @@ public:
         YDB_LOG_CREATE_CONTEXT(TxLogPrefix);
         YDB_LOG_DEBUG_CTX(ctx, "Complete");
 
-        if (Self->UnresolvedDatabaseReplications.empty()) {
-            Self->SwitchToWork(ctx);
-        } else {
-            for (auto& [rid, resolveAttempts] : Self->UnresolvedDatabaseReplications) {
-                auto replication = Self->Find(rid);
-                replication->ResolveDatabase(ctx);
-                --resolveAttempts;
-            }
-
-            Self->SwitchToDatabaseResolve(ctx);
-        }
+        Self->SwitchToWork(ctx);
     }
 
 }; // TTxInit

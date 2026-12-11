@@ -25,6 +25,7 @@ SRCS(
 )
 
 PEERDIR(
+    ydb/core/tx/datashard/hnsw/cache
     contrib/libs/protobuf
     library/cpp/containers/absl
     library/cpp/getopt/small
@@ -79,6 +80,7 @@ PEERDIR(
     ydb/core/kqp/common/warmup
     ydb/core/kqp/federated_query/actors
     ydb/core/kqp/rm_service
+    ydb/core/kqp/runtime
     ydb/core/kqp/runtime/scheduler
     ydb/core/kqp/script_executions/finalization
     ydb/core/load_test
@@ -178,6 +180,7 @@ PEERDIR(
     ydb/services/bridge
     ydb/services/cms
     ydb/services/config
+    ydb/services/database_management
     ydb/services/datastreams
     ydb/services/deprecated/persqueue_v0
     ydb/services/discovery

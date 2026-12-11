@@ -11,8 +11,6 @@
 #include <util/generic/map.h>
 #include <util/generic/vector.h>
 
-#include <optional>
-
 namespace NYdb::NBS::NBlockStore::NStorage::NTransport {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -53,11 +51,8 @@ public:
     // checksums on. Set: these values, including a wrong or empty count.
     std::optional<TVector<ui64>> ReadChecksums;
 
-    // When set, WriteToManyPBuffers replies only for the first (coordinator)
-    // DDisk in the request with the given status, emulating the node
-    // disconnection / undelivery path where the actor answers only for the
-    // coordinator.
-    std::optional<TReplyStatusE> WriteToManyPBufferCoordinatorOnlyStatus;
+    // When set, WriteToManyPBuffers replies as an undelivered request.
+    bool WriteToManyPBuffersUndelivered = false;
 
     // Every barrier erase sent: (pbuffer node id, barrier lsn).
     TVector<std::pair<ui32, ui64>> BarrierErases;

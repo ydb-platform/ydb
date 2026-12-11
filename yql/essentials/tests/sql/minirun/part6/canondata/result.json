@@ -741,6 +741,20 @@
             "uri": "https://{canondata_backend}/1781765/9444ef104df1b6ee2520183ac39c358f27a08663/resource.tar.gz#test.test_expr-convert_to_lambda_optional_args-default.txt-Results_/results.txt"
         }
     ],
+    "test.test[expr-core_func_test_bit-pragma_new_2026_03-Debug]": [
+        {
+            "checksum": "16bb21f5621d690a0f3e0bc0a8824fd7",
+            "size": 1667,
+            "uri": "https://{canondata_backend}/1900335/db8d40b290daf30bbff52e8f82cadfd24139159a/resource.tar.gz#test.test_expr-core_func_test_bit-pragma_new_2026_03-Debug_/opt.yql"
+        }
+    ],
+    "test.test[expr-core_func_test_bit-pragma_new_2026_03-Results]": [
+        {
+            "checksum": "4b39c7622ecb396ddf6f8b3bda9a21cb",
+            "size": 4096,
+            "uri": "https://{canondata_backend}/1900335/db8d40b290daf30bbff52e8f82cadfd24139159a/resource.tar.gz#test.test_expr-core_func_test_bit-pragma_new_2026_03-Results_/results.txt"
+        }
+    ],
     "test.test[expr-distinct_from-default.txt-Debug]": [
         {
             "checksum": "90f5a4382f31458137ad010fd9ab2833",

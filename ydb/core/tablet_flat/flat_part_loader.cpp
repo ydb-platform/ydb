@@ -72,7 +72,7 @@ void TLoader::ApplyIndexSelection()
     }
 }
 
-void TLoader::PrepareRoot()
+void TLoader::PrepareRoot(bool preferBTreeIndex)
 {
     if (Stage != EStage::Root) {
         return;
@@ -174,10 +174,15 @@ void TLoader::PrepareRoot()
             }
         }
 
+        PartLayout.LegacyGroupIndexPlacement = PartLayout.SeparateDescriptorCollection
+            && Max(BTreeGroupIndexes.size(), FlatGroupIndexes.size()) > 1
+            && !PartLayout.GroupIndexesInDescriptor
+            && (!Root.HasEvol() || Root.GetEvol().GetTail() < SharedGroupIndexCollectionEvolution);
+
         // Offline readers of a page collection have no feature flags to consult, and then whatever
         // index the part holds is kept, the V2 root included.
         if (HasAppData()) {
-            if (!AppData()->FeatureFlags.GetEnableLocalDBBtreeIndex() && FlatGroupIndexes) {
+            if (FlatGroupIndexes && !preferBTreeIndex && !AppData()->FeatureFlags.GetEnableLocalDBBtreeIndex()) {
                 BTreeGroupIndexes.clear();
                 BTreeHistoricIndexes.clear();
             }
@@ -273,8 +278,7 @@ void TLoader::StageParseMeta()
 
     if (!HasBasics() || (Rooted && SchemeId != metaPages - 1)
         || (LargeId == Max<TPageId>()) != (GlobsId == Max<TPageId>())
-        || (slots.OuterSlot() + (SmallId == Max<TPageId>() ? 0 : 1)) != LoaderEnv->GetCollectionCount()
-        || (!PartLayout.SeparateDescriptorCollection && !(PartLayout.KeyIndexInDescriptor && PartLayout.GroupIndexesInDescriptor)))
+        || slots.SlotsCount() + isOuterSlot != LoaderEnv->GetCollectionCount())
     {
         Y_TABLET_ERROR("Part " << LoaderEnv->GetCollection(0)->Label() << " has"
             << " invalid layout : " << (Rooted ? "rooted" : "legacy")

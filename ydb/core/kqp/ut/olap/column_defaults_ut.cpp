@@ -68,6 +68,13 @@ void WaitActualizedSince(TController& cs, const i64 before, const TString& messa
     UNIT_ASSERT_C(done(), message);
 }
 
+// Asks the table to compact. The request is answered once the planner has nothing left to merge.
+void Compact(TQueryClient& db, const TString& path) {
+    const auto result = db.ExecuteQuery("ALTER TABLE `" + path + "` COMPACT;", NQuery::TTxControl::NoTx(),
+        NQuery::TExecuteQuerySettings().ClientTimeout(TDuration::Seconds(60))).GetValueSync();
+    UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+}
+
 TString ShowCreateQuery(TQueryClient& db, const TString& path) {
     auto result = db.ExecuteQuery("SHOW CREATE TABLE `" + path + "`;", NQuery::TTxControl::NoTx()).GetValueSync();
     UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
@@ -660,7 +667,7 @@ Y_UNIT_TEST_SUITE(KqpOlapColumnDefaults) {
             ExecDml(db, TStringBuilder() << "INSERT INTO `/Root/DsNanAct` (Key) VALUES (" << key << ");");
             ExecDml(db, TStringBuilder() << "INSERT INTO `/Root/CsNanAct` (Key) VALUES (" << key << ");");
         }
-        UNIT_ASSERT(cs->WaitCompactions(TDuration::Seconds(20)));
+        Compact(db, "/Root/CsNanAct");
         const auto actualized = cs->GetActualizationsCount().Val();
         ExecScheme(db, "ALTER TABLE `/Root/DsNanAct` ALTER COLUMN Value SET DEFAULT 5.0;");
         ExecScheme(db, "ALTER TABLE `/Root/CsNanAct` ALTER COLUMN Value SET DEFAULT 5.0;");
@@ -788,7 +795,7 @@ Y_UNIT_TEST_SUITE(KqpOlapColumnDefaults) {
         ExecDml(db, "UPSERT INTO `/Root/CsKeep` (Key, Name) VALUES (3, 'new');");
         ExecDml(db, "UPSERT INTO `/Root/CsKeep` (Key, Name, Value) VALUES (1, 'omit', 'kept');");
         ExecDml(db, "UPSERT INTO `/Root/CsKeep` (Key, Name) VALUES (1, 'renamed');");
-        UNIT_ASSERT(cs->WaitCompactions(TDuration::Seconds(20)));
+        Compact(db, "/Root/CsKeep");
         {
             const auto row = SelectYson(db, "SELECT Name, Value, Note FROM `/Root/CsKeep` WHERE Key = 1;");
             UNIT_ASSERT_STRING_CONTAINS(row, "renamed");
@@ -808,7 +815,7 @@ Y_UNIT_TEST_SUITE(KqpOlapColumnDefaults) {
         ExecDml(db, "UPDATE `/Root/CsKeep` SET Name = 'updated' WHERE Key = 2;");
         ExecDml(db, "DELETE FROM `/Root/CsKeep` WHERE Key = 3;");
         ExecDml(db, "UPSERT INTO `/Root/CsKeep` (Key, Name) VALUES (3, 'again');");
-        UNIT_ASSERT(cs->WaitCompactions(TDuration::Seconds(20)));
+        Compact(db, "/Root/CsKeep");
         UNIT_ASSERT_STRING_CONTAINS(SelectYson(db, "SELECT Value FROM `/Root/CsKeep` WHERE Key = 3;"), "born");
         UNIT_ASSERT_STRING_CONTAINS(SelectYson(db, "SELECT Name, Value, Note FROM `/Root/CsKeep` WHERE Key = 2;"), "updated");
         UNIT_ASSERT_STRING_CONTAINS(SelectYson(db, "SELECT Value FROM `/Root/CsKeep` WHERE Key = 2;"), "stored");
@@ -890,7 +897,7 @@ Y_UNIT_TEST_SUITE(KqpOlapColumnDefaults) {
             "ALTER OBJECT `/Root/DefSparsePlain` (TYPE TABLE) SET (ACTION=ALTER_COLUMN, NAME=Value, `DATA_ACCESSOR_CONSTRUCTOR.CLASS_NAME`=`SPARSED`, `DEFAULT_VALUE`=`5`);");
         ExecDml(db, "INSERT INTO `/Root/DefSparsePlain` (Key) VALUES (1);");
         ExecDml(db, "INSERT INTO `/Root/DefSparsePlain` (Key, Value) VALUES (4, 7);");
-        UNIT_ASSERT(cs->WaitCompactions(TDuration::Seconds(20)));
+        Compact(db, "/Root/DefSparsePlain");
         CompareYson(R"([[1u;[5u]];[4u;[7u]]])",
             SelectYson(db, "SELECT Key, Value FROM `/Root/DefSparsePlain` ORDER BY Key;"));
         const auto actualized = cs->GetActualizationsCount().Val();
@@ -928,7 +935,7 @@ Y_UNIT_TEST_SUITE(KqpOlapColumnDefaults) {
         ExecScheme(db, "ALTER TABLE `/Root/BigFill` ALTER COLUMN Value SET DEFAULT 'x';");
         ExecDml(db, "INSERT INTO `/Root/BigFill` (Key) VALUES (3000u);");
         const TString check = TStringBuilder() << "SELECT COUNT_IF(Value = '" << big << "'), COUNT_IF(Value = 'x'), COUNT(*) FROM `/Root/BigFill`;";
-        UNIT_ASSERT(cs->WaitCompactions(TDuration::Seconds(20)));
+        Compact(db, "/Root/BigFill");
         CompareYson(R"([[3000u;1u;3001u]])", SelectYson(db, check));
         ExecScheme(db,
             "ALTER OBJECT `/Root/BigFill` (TYPE TABLE) SET (ACTION=UPSERT_OPTIONS, SCHEME_NEED_ACTUALIZATION=`true`);");
@@ -1095,7 +1102,7 @@ Y_UNIT_TEST_SUITE(KqpOlapColumnDefaults) {
             ExecDml(db, TStringBuilder() << "INSERT INTO `/Root/DsDoc` (Key) VALUES (" << key << ");");
             ExecDml(db, TStringBuilder() << "INSERT INTO `/Root/CsDoc` (Key) VALUES (" << key << ");");
         }
-        UNIT_ASSERT(cs->WaitCompactions(TDuration::Seconds(20)));
+        Compact(db, "/Root/CsDoc");
         const auto actualized = cs->GetActualizationsCount().Val();
         ExecScheme(db, "ALTER TABLE `/Root/DsDoc` ALTER COLUMN Doc SET DEFAULT JsonDocument('{\"a\":\"later\"}');");
         ExecScheme(db, "ALTER TABLE `/Root/CsDoc` ALTER COLUMN Doc SET DEFAULT JsonDocument('{\"a\":\"later\"}');");

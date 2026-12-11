@@ -1,14 +1,24 @@
+#include <ydb/core/base/fulltext.h>
+#include <ydb/core/base/tablet.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
+#include <ydb/core/kqp/ut/indexes/common/kqp_indexes_compact_common.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/scheme/scheme_tablecell.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/tablet_helpers/runtime.h>
+#include <ydb/core/tx/data_events/events.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
+#include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
+#include <ydb/core/tx/tx_processing.h>
 
+#include <util/generic/map.h>
+#include <util/string/escape.h>
 #include <util/string/subst.h>
 
 #include <algorithm>
+#include <atomic>
+#include <memory>
 
 namespace NKikimr::NKqp {
 namespace {
@@ -46,15 +56,17 @@ TRebuildIndexCase VectorIndex(bool prefixed) {
     };
 }
 
-TRebuildIndexCase FulltextIndex(bool relevance) {
+TRebuildIndexCase FulltextIndex(bool relevance, bool prefixed = false) {
     return {
         TStringBuilder() << "GLOBAL USING fulltext_" << (relevance ? "relevance" : "plain")
-            << " ON (Text) COVER (Value) WITH (tokenizer=standard, use_filter_lowercase=true)",
+            << " ON (" << (prefixed ? "Bucket, " : "") << "Text) COVER (Value) WITH (tokenizer=standard, use_filter_lowercase=true)",
         TStringBuilder() << "SELECT Key, Value FROM `/Root/TestTable` VIEW idx WHERE "
+            << (prefixed ? "Bucket = 7u AND " : "")
             << (relevance ? "FulltextScore(Text, \"alpha\") > 0" : "FulltextMatch(Text, \"alpha\")")
             << " ORDER BY Key;",
         false, false,
         TStringBuilder() << "SELECT Key, Value FROM `/Root/TestTable` VIEW idx WHERE "
+            << (prefixed ? "Bucket = 7u AND " : "")
             << (relevance ? "FulltextScore(Text, \"beta\") > 0" : "FulltextMatch(Text, \"beta\")")
             << " ORDER BY Key;"
     };
@@ -454,6 +466,365 @@ void TestRebuildEmpty(const TRebuildIndexCase& index, bool compact = false) {
         });
         UNIT_ASSERT_VALUES_EQUAL_C(duplicate.GetStatus(), EStatus::PRECONDITION_FAILED,
             duplicate.GetIssues().ToString());
+    }
+}
+
+TString FormatPrefixedRelevancePostings(const TResultSet& result) {
+    // Overlapping segments, including removal deltas, belong to one (Bucket, token) list.
+    TMap<std::pair<ui64, TString>, TVector<std::pair<bool, std::string>>> groups;
+    TResultSetParser parser(result);
+    while (parser.TryNextRow()) {
+        const auto bucket = parser.ColumnParser("Bucket").GetOptionalUint64();
+        UNIT_ASSERT(bucket);
+        const auto token = parser.ColumnParser("__ydb_token").GetString();
+        groups[{*bucket, TString(token)}].emplace_back(
+            parser.ColumnParser("__ydb_added").GetBool(), parser.ColumnParser("__ydb_segment").GetString());
+    }
+
+    TStringBuilder rows;
+    rows << "[";
+    bool first = true;
+    for (const auto& [key, segments] : groups) {
+        NFulltext::TMultiDeltaReader reader;
+        reader.Reset(/*withFreq=*/true, /*sign=*/false);
+        for (const auto& [added, bytes] : segments) {
+            reader.Add(added, TConstArrayRef<ui8>(reinterpret_cast<const ui8*>(bytes.data()), bytes.size()));
+        }
+        reader.Start();
+        ui64 docId = 0;
+        ui32 frequency = 0;
+        while (reader.ReadPositive(docId, frequency)) {
+            if (!first) {
+                rows << ";";
+            }
+            first = false;
+            rows << "[" << key.first << "u;\"" << EscapeC(key.second) << "\";"
+                << docId << "u;" << frequency << "u]";
+        }
+    }
+    return rows << "]";
+}
+
+void TestRepairPostingIndex(NYdb::NTable::EIndexType type, bool compact, bool streamWrite, bool prefixed = false,
+        bool overlapCounterSeed = false) {
+    const bool json = type == NYdb::NTable::EIndexType::GlobalJson;
+    const bool relevance = type == NYdb::NTable::EIndexType::GlobalFulltextRelevance;
+    const auto index = json ? JsonIndex() : FulltextIndex(relevance, prefixed);
+    auto settings = RebuildSettings(compact, true, streamWrite);
+    settings.FeatureFlags.SetEnableFulltextIndexPrefix(prefixed);
+    TKikimrRunner kikimr(settings.SetEnableRebuildGlobalSyncIndexes(true));
+    auto& runtime = *kikimr.GetTestServer().GetRuntime();
+    auto db = kikimr.RunCall([&] { return kikimr.GetQueryClient(); });
+    auto execute = [&](const TString& query) {
+        auto result = kikimr.RunCall([&] {
+            return db.ExecuteQuery(query, TTxControl::NoTx(), NoRetryExecuteQuerySettings()).ExtractValueSync();
+        });
+        UNIT_ASSERT_C(result.IsSuccess(), query << ": " << result.GetIssues().ToString());
+        return result;
+    };
+    auto read = [&](const TString& query) { return FormatResultSetYson(execute(query).GetResultSet(0)); };
+    execute(TStringBuilder() << "CREATE TABLE TestTable (Key Uint64 NOT NULL, Bucket Uint64, Text String, Value String, Payload Json,"
+        " INDEX idx " << index.Definition << ", PRIMARY KEY (Key));");
+    auto postings = [&] {
+        if (prefixed) {
+            auto result = execute("SELECT Bucket, __ydb_token, __ydb_added, __ydb_segment FROM `/Root/TestTable/idx/indexImplTable`;");
+            return FormatPrefixedRelevancePostings(result.GetResultSet(0));
+        }
+        return kikimr.RunCall([&] { return FormatFulltextIndex(kikimr, "TestTable/idx", relevance); });
+    };
+    // Capture the exact final posting lists on a healthy index maintained by ordinary DML.
+    execute(R"(INSERT INTO TestTable (Key, Bucket, Text, Value, Payload) VALUES
+        (1u, 7u, "beta", "keep", Json('{"tag":"beta"}')), (3u, 7u, NULL, "changed", NULL),
+        (4u, 7u, "beta", "new", Json('{"tag":"beta"}'));)");
+    const TString postSeedWrite = R"(INSERT INTO TestTable (Key, Bucket, Text, Value, Payload)
+        VALUES (5u, 7u, "other", "late", Json('{"tag":"other"}'));)";
+    execute(postSeedWrite);
+    const TString writerInsert = R"(INSERT INTO TestTable (Key, Bucket, Text, Value, Payload)
+        VALUES (8u, 7u, "other other", "writer", Json('{"tag":"other"}'));)";
+    const TString writerDelete = "DELETE FROM TestTable WHERE Key = 8u;";
+    if (overlapCounterSeed) {
+        execute(writerInsert);
+    }
+    if (prefixed) {
+        execute(R"(INSERT INTO TestTable (Key, Bucket, Text, Value) VALUES (6u, 9u, "beta beta", "isolated");)");
+    }
+    const TString otherBucket = R"(SELECT Key, Value FROM TestTable VIEW idx
+        WHERE Bucket = 9u AND FulltextScore(Text, "beta") > 0 ORDER BY Key;)";
+    if (prefixed) {
+        CompareYson(R"([[6u;["isolated"]]])", read(otherBucket));
+    }
+    const auto expectedPostings = postings();
+    if (prefixed) {
+        CompareYsonUnordered(R"([[7u;"beta";1u;1u];[7u;"beta";4u;1u];[7u;"other";5u;1u];[9u;"beta";6u;2u]])",
+            expectedPostings);
+    }
+    const TString scores = TStringBuilder() << R"(SELECT Key, FulltextScore(Text, "beta") FROM TestTable VIEW idx WHERE )"
+        << (prefixed ? "Bucket = 7u AND " : "") << R"(FulltextScore(Text, "beta") > 0 ORDER BY Key;)";
+    const auto expectedScores = relevance ? read(scores) : TString{};
+    const TString statsQuery = prefixed
+        ? "SELECT Bucket, __ydb_doc_count, __ydb_sum_doc_length FROM `/Root/TestTable/idx/indexImplStatsTable` ORDER BY Bucket;"
+        : "SELECT __ydb_doc_count, __ydb_sum_doc_length FROM `/Root/TestTable/idx/indexImplStatsTable`;";
+    const TString docsQuery = "SELECT Key, __ydb_length, Value FROM `/Root/TestTable/idx/indexImplDocsTable` ORDER BY Key;";
+    const TString dictQuery = "SELECT __ydb_token, __ydb_freq FROM `/Root/TestTable/idx/indexImplDictTable` ORDER BY __ydb_token;";
+    const auto expectedStats = relevance ? read(statsQuery) : TString{};
+    const auto expectedDocs = relevance ? read(docsQuery) : TString{};
+    const auto expectedDict = relevance && !compact ? read(dictQuery) : TString{};
+    if (overlapCounterSeed) {
+        execute(writerDelete);
+    }
+    execute("DELETE FROM TestTable WHERE Key = 5u;");
+    execute("DELETE FROM TestTable WHERE Key = 4u;");
+    execute(R"(UPDATE TestTable SET Text = "alpha", Payload = Json('{"tag":"alpha"}') WHERE Key = 1u;)");
+    execute(R"(UPSERT INTO TestTable (Key, Bucket, Text, Value, Payload) VALUES
+        (2u, 7u, "beta", "delete", Json('{"tag":"beta"}')), (3u, 7u, "beta", "update", Json('{"tag":"beta"}'));)");
+    const auto stalePostings = postings();
+
+    // Update the base shard directly so the index retains an obsolete posting and lacks its replacement.
+    const auto description = DescribeTable(&kikimr.GetTestServer(), runtime.AllocateEdgeActor(), "/Root/TestTable");
+    const auto& table = description.GetPathDescription().GetTable();
+    const auto* column = FindIfPtr(table.GetColumns(), [&](const auto& c) { return c.GetName() == (json ? "Payload" : "Text"); });
+    UNIT_ASSERT(column);
+    const TString changed = json ? R"({"tag":"beta"})" : "beta";
+    UNIT_ASSERT_UNEQUAL(expectedPostings, stalePostings);
+    NSchemeShardUT_Private::UploadRow(runtime, description, 0, {table.GetKeyColumnIds(0)}, {column->GetId()},
+        {TCell::Make<ui64>(1)}, {TCell(changed.data(), changed.size())});
+
+    const TString base = TStringBuilder() << "SELECT Key, Value FROM TestTable VIEW PRIMARY KEY WHERE "
+        << (prefixed ? "Bucket = 7u AND " : "")
+        << (json ? R"(JSON_VALUE(Payload, '$.tag' RETURNING Utf8) = "beta"u)" : R"(Text = "beta")") << " ORDER BY Key;";
+    CompareYson(R"([[1u;["keep"]];[2u;["delete"]];[3u;["update"]]])", read(base));
+    CompareYson(R"([[2u;["delete"]];[3u;["update"]]])", read(index.ReadMoved));
+    CompareYsonUnordered(stalePostings, postings());
+
+    TBlockEvents<TEvDataShard::TEvBuildFulltextIndexRequest> scan(runtime);
+    TBlockEvents<NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction> move(runtime, [](const auto& ev) {
+        const auto& record = ev->Get()->Record;
+        return record.TransactionSize() && record.GetTransaction(0).GetInternal()
+            && record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpMoveIndex;
+    });
+    Y_DEFER {
+        scan.Stop().Unblock();
+        move.Stop().Unblock();
+    };
+    auto rebuild = kikimr.RunInThreadPool([&] {
+        return db.ExecuteQuery("ALTER TABLE TestTable REBUILD INDEX idx;", TTxControl::NoTx(),
+            NoRetryExecuteQuerySettings()).ExtractValueSync();
+    });
+    runtime.WaitFor("posting scan", [&] { return !scan.empty() || rebuild.HasValue(); });
+    UNIT_ASSERT_C(!rebuild.HasValue(), rebuild.GetValueSync().GetIssues().ToString());
+    execute(R"(DELETE FROM TestTable WHERE Key = 2u;)");
+    execute(R"(UPDATE TestTable SET Text = NULL, Payload = NULL, Value = "changed" WHERE Key = 3u;)");
+    execute(R"(INSERT INTO TestTable (Key, Bucket, Text, Value, Payload) VALUES (4u, 7u, "beta", "new", Json('{"tag":"beta"}'));)");
+
+    // Replay each counter seed and retain its payload for a late retry after publication.
+    const auto retrySender = runtime.AllocateEdgeActor();
+    THashMap<ui64, TVector<NKikimrTxDataShard::TEvUploadRowsRequest>> uploads;
+    size_t retried = 0;
+    auto retry = runtime.AddObserver<TEvDataShard::TEvUploadRowsRequest>([&](auto& ev) {
+        if (relevance && ev->Sender != retrySender && ev->Get()->Record.HasIndexBuildCounterTableId()) {
+            UNIT_ASSERT(!ev->Get()->Record.HasTableId());
+            auto copy = MakeHolder<TEvDataShard::TEvUploadRowsRequest>();
+            copy->Record = ev->Get()->Record;
+            uploads[copy->Record.GetIndexBuildCounterTableId()].push_back(copy->Record);
+            runtime.Send(new IEventHandle(ev->GetRecipientRewrite(), retrySender, copy.Release()), 0, true);
+            ++retried;
+        }
+    });
+    if (overlapCounterSeed) {
+        // The global stats seed contains document count and total length. The dictionary seed has one value.
+        TBlockEvents<TEvDataShard::TEvUploadRowsRequest> seed(runtime, [](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            return record.HasIndexBuildCounterTableId() && record.GetRowScheme().ValueColumnIdsSize() == 2;
+        });
+        Y_DEFER { seed.Stop().Unblock(); };
+        scan.Stop().Unblock();
+        runtime.WaitFor("global stats seed", [&] { return !seed.empty() || rebuild.HasValue(); });
+        UNIT_ASSERT_C(!seed.empty(), rebuild.GetValueSync().GetIssues().ToString());
+        const auto statsActor = seed.front()->GetRecipientRewrite();
+        const auto seedSender = seed.front()->Sender;
+        const auto& baseDescription = description.GetPathDescription();
+        UNIT_ASSERT_VALUES_EQUAL(baseDescription.TablePartitionsSize(), 1);
+        const ui64 baseShard = baseDescription.GetTablePartitions(0).GetDatashardId();
+        auto committed = std::make_shared<std::atomic<ui32>>(0);
+        THashMap<ui64, THashSet<ui64>> prepared;
+        auto rememberPrepare = [&](const auto& record) {
+            if (committed->load() == 2) {
+                prepared[record.GetTxId()].insert(record.GetOrigin());
+            }
+        };
+        auto writes = runtime.AddObserver<NEvents::TDataEvents::TEvWriteResult>([&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.GetStatus() == NKikimrDataEvents::TEvWriteResult::STATUS_PREPARED) {
+                rememberPrepare(record);
+            }
+        });
+        auto proposals = runtime.AddObserver<TEvDataShard::TEvProposeTransactionResult>([&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if ((record.GetTxKind() == NKikimrTxDataShard::TX_KIND_DATA
+                || record.GetTxKind() == NKikimrTxDataShard::TX_KIND_COMMIT_WRITES)
+                && record.GetStatus() == NKikimrTxDataShard::TEvProposeTransactionResult::PREPARED)
+            {
+                rememberPrepare(record);
+            }
+        });
+        // Only the writer changes the base table. Capture its plan on the stats participant
+        // after both shards have returned PREPARED for the same transaction.
+        TBlockEvents<TEvTxProcessing::TEvPlanStep> plan(runtime, [&](const auto& ev) {
+            if (ev->GetRecipientRewrite() != statsActor || committed->load() != 2) {
+                return false;
+            }
+            const auto& record = ev->Get()->Record;
+            for (const auto& tx : record.GetTransactions()) {
+                const auto* shards = prepared.FindPtr(tx.GetTxId());
+                if (shards && shards->contains(baseShard) && shards->contains(record.GetTabletID())) {
+                    return true;
+                }
+            }
+            return false;
+        });
+        Y_DEFER { plan.Stop().Unblock(); };
+        auto writer = kikimr.RunInThreadPool([db, committed, writerInsert, writerDelete]() mutable {
+            for (ui32 op = 0; ; ++op) {
+                auto send = [&] {
+                    return db.ExecuteQuery(op % 2 == 0 ? writerInsert : writerDelete, TTxControl::NoTx(),
+                        NoRetryExecuteQuerySettings()).ExtractValueSync();
+                };
+                auto result = send();
+                // A competing snapshot write may invalidate a serializable DML transaction.
+                for (ui32 attempt = 0; result.GetStatus() == EStatus::ABORTED && attempt < 4; ++attempt) {
+                    result = send();
+                }
+                if (!result.IsSuccess() || ++*committed == 5) {
+                    return result;
+                }
+            }
+        });
+        runtime.WaitFor("prepared writer on stats shard", [&] { return !plan.empty() || writer.HasValue(); });
+        UNIT_ASSERT_C(!plan.empty(), writer.GetValueSync().GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(committed->load(), 2u);
+        const ui64 statsShard = plan.front()->Get()->Record.GetTabletID();
+        TBlockEvents<TEvDataShard::TEvUploadRowsResponse> ack(runtime, [&](const auto& ev) {
+            return ev->Recipient == seedSender && ev->Get()->Record.GetTabletID() == statsShard;
+        });
+        Y_DEFER { ack.Stop().Unblock(); };
+        const auto monitor = runtime.AllocateEdgeActor();
+        auto countUploads = [&] {
+            runtime.Send(statsActor, monitor, new TEvTablet::TEvGetCounters(), 0, true);
+            const auto response = runtime.GrabEdgeEventRethrow<TEvTablet::TEvGetCountersResponse>(monitor);
+            const auto& counters = response->Get()->Record.GetTabletCounters().GetAppCounters();
+            auto get = [](const auto& values, TStringBuf name) {
+                const auto* counter = FindIfPtr(values, [&](const auto& value) { return value.GetName() == name; });
+                UNIT_ASSERT_C(counter, name);
+                return counter->GetValue();
+            };
+            const auto& simple = counters.GetSimpleCounters();
+            const auto& cumulative = counters.GetCumulativeCounters();
+            return get(simple, "DataShard/MediatorStateQueueSize")
+                + get(simple, "DataShard/DelayedProposeQueueSize")
+                + get(simple, "DataShard/TTxUploadRows/InFly")
+                + get(cumulative, "DataShard/TTxUploadRows/RoCompleted")
+                + get(cumulative, "DataShard/TTxUploadRows/RwCompleted");
+        };
+        // The counter request follows the seed in the same mailbox. Completed uploads
+        // count even when the mediator holds the reply. Duplicates stay blocked.
+        const auto beforeSeed = countUploads();
+        seed.Unblock(1);
+        UNIT_ASSERT_VALUES_EQUAL(countUploads(), beforeSeed + 1);
+        UNIT_ASSERT_VALUES_EQUAL(committed->load(), 2u);
+        UNIT_ASSERT(!writer.HasValue());
+        plan.Stop().Unblock();
+        runtime.WaitFor("stats seed reply", [&] { return !ack.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(ack.front()->Get()->Record.GetStatus(), ui32(NKikimrTxDataShard::TError::OK));
+        // Keep snapshot finalization behind the writer's remaining transactions.
+        const auto written = runtime.WaitFuture(writer);
+        UNIT_ASSERT_C(written.IsSuccess(), written.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(committed->load(), 5u);
+        UNIT_ASSERT(!rebuild.HasValue());
+        ack.Stop().Unblock();
+        seed.Stop().Unblock();
+    } else {
+        scan.Stop().Unblock();
+    }
+    runtime.WaitFor("replacement publication", [&] { return !move.empty() || rebuild.HasValue(); });
+    UNIT_ASSERT_C(!move.empty(), rebuild.GetValueSync().GetIssues().ToString());
+    // Backfill has finished; both indexes still receive DML until the move commits.
+    execute(postSeedWrite);
+    retry.Remove();
+    THashMap<TString, TVector<NKikimrTxDataShard::TEvUploadRowsRequest>> counterUploads;
+    if (relevance) {
+        const auto& op = move.front()->Get()->Record.GetTransaction(0).GetMoveIndex();
+        const TString replacement = TStringBuilder() << op.GetTablePath() << "/" << op.GetSrcPath();
+        auto saveUploads = [&](const TString& implTable) {
+            const auto description = DescribeTable(&kikimr.GetTestServer(), retrySender, replacement + "/" + implTable);
+            const auto* records = uploads.FindPtr(description.GetPathId());
+            UNIT_ASSERT_C(records && !records->empty(), implTable);
+            counterUploads[implTable] = *records;
+        };
+        saveUploads("indexImplStatsTable");
+        if (!compact) {
+            saveUploads("indexImplDictTable");
+        }
+    }
+    move.Stop().Unblock();
+    const auto result = runtime.WaitFuture(rebuild);
+    UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+    const auto expected = read(base);
+    CompareYson(R"([[1u;["keep"]];[4u;["new"]]])", expected);
+    CompareYson(expected, read(index.ReadMoved));
+    CompareYson("[]", read(index.Read));
+    CompareYsonUnordered(expectedPostings, postings());
+    if (relevance) {
+        UNIT_ASSERT(retried > 0);
+        for (size_t i = 0; i < retried; ++i) {
+            auto response = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvUploadRowsResponse>(retrySender);
+            UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetStatus(), ui32(NKikimrTxDataShard::TError::OK));
+        }
+        auto checkRelevance = [&] {
+            CompareYson(expectedStats, read(statsQuery));
+            if (overlapCounterSeed) {
+                CompareYson(R"([[8u;["other other"];["writer"]]])",
+                    read("SELECT Key, Text, Value FROM TestTable VIEW PRIMARY KEY WHERE Key = 8u;"));
+            }
+            CompareYson(expectedDocs, read(docsQuery));
+            if (!compact) {
+                CompareYson(expectedDict, read(dictQuery));
+            }
+            CompareYson(expectedScores, read(scores));
+            if (prefixed) {
+                CompareYson(R"([[6u;["isolated"]]])", read(otherBucket));
+            }
+            CompareYsonUnordered(expectedPostings, postings());
+        };
+        checkRelevance();
+
+        for (const auto& [implTable, records] : counterUploads) {
+            const TString path = "/Root/TestTable/idx/" + implTable;
+            const auto description = DescribeTable(&kikimr.GetTestServer(), retrySender, path);
+            const auto& table = description.GetPathDescription();
+            UNIT_ASSERT_VALUES_EQUAL_C(ui32(table.GetTable().GetPartitionConfig().GetSpecialTableType()),
+                ui32(NKikimrSchemeOp::ESpecialTableTypeNone), implTable);
+            UNIT_ASSERT_VALUES_EQUAL(table.TablePartitionsSize(), 1);
+            const ui64 shard = table.GetTablePartitions(0).GetDatashardId();
+            if (implTable == "indexImplStatsTable") {
+                const auto oldActor = ResolveTablet(runtime, shard);
+                RebootTablet(runtime, shard, retrySender);
+                UNIT_ASSERT_UNEQUAL(oldActor, ResolveTablet(runtime, shard));
+            }
+            for (const auto& record : records) {
+                // Model an uploader retry after resolving the published table's new path id and version.
+                auto late = MakeHolder<TEvDataShard::TEvUploadRowsRequest>();
+                late->Record = record;
+                late->Record.SetIndexBuildCounterTableId(description.GetPathId());
+                late->Record.SetSchemaVersion(table.GetTable().GetTableSchemaVersion());
+                late->Record.ClearCancelDeadlineMs();
+                ForwardToTablet(runtime, shard, retrySender, late.Release());
+                const auto ack = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvUploadRowsResponse>(retrySender);
+                UNIT_ASSERT_VALUES_EQUAL_C(ack->Get()->Record.GetStatus(), ui32(NKikimrTxDataShard::TError::OK), implTable);
+            }
+        }
+        checkRelevance();
+        execute("ALTER TABLE TestTable REBUILD INDEX idx;");
+        checkRelevance();
     }
 }
 
@@ -910,6 +1281,24 @@ Y_UNIT_TEST_SUITE(KqpRebuildIndex) {
             ? "[[1u;11u;101u];[2u;20u;202u];[3u;30u;300u];[5u;10u;500u]]"
             : "[[1u;10u;100u];[2u;20u;200u];[3u;31u;301u];[5u;50u;500u]]", expected);
         CompareYson(expected, read(readImpl));
+    }
+
+    Y_UNIT_TEST_OCTET(RepairInconsistentFulltextIndexWithConcurrentWrites, Relevance, Compact, StreamWrite) {
+        TestRepairPostingIndex(Relevance ? NYdb::NTable::EIndexType::GlobalFulltextRelevance
+            : NYdb::NTable::EIndexType::GlobalFulltextPlain, Compact, StreamWrite);
+    }
+
+    Y_UNIT_TEST_QUAD(RepairInconsistentJsonIndexWithConcurrentWrites, Compact, StreamWrite) {
+        TestRepairPostingIndex(NYdb::NTable::EIndexType::GlobalJson, Compact, StreamWrite);
+    }
+
+    Y_UNIT_TEST_QUAD(ConcurrentRelevanceCounterSeedAndDml, Compact, StreamWrite) {
+        TestRepairPostingIndex(NYdb::NTable::EIndexType::GlobalFulltextRelevance, Compact, StreamWrite,
+            /*prefixed=*/false, /*overlapCounterSeed=*/true);
+    }
+
+    Y_UNIT_TEST_TWIN(RepairInconsistentPrefixedRelevanceIndexWithConcurrentWrites, StreamWrite) {
+        TestRepairPostingIndex(NYdb::NTable::EIndexType::GlobalFulltextRelevance, true, StreamWrite, true);
     }
 
     Y_UNIT_TEST_QUAD(FulltextDisablesInheritedFilters, Relevance, Compact) {

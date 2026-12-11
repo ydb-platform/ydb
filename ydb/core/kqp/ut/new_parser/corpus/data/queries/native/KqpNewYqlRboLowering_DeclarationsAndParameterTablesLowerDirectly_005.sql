@@ -1,0 +1,1 @@
+SELECT a, MIN_BY(value, id) FROM t GROUP BY ROLLUP(a);

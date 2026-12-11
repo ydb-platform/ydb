@@ -2415,6 +2415,7 @@ void TWriteSessionImpl::TPendingWrites::Cancel() {
 
 TWriteSessionImpl::TCloseNotification TWriteSessionImpl::PrepareCloseImpl(TSessionClosedEvent event, bool failInitSeqNo) {
     Y_ABORT_UNLESS(Lock.IsLocked());
+    WriterNameLease.Release();
     LOG_LAZY(DbDriverState->Log, TLOG_INFO, LogPrefixImpl() << "Write session will now close");
     auto waiter = EventsQueue->PrepareClose(event);
     return {SelfContext->TryGet(), std::move(event), std::move(waiter), AbortImpl(), failInitSeqNo};

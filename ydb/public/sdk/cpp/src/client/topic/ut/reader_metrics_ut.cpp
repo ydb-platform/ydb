@@ -2104,6 +2104,19 @@ Y_UNIT_TEST_SUITE(TopicDurationHistogram) {
         UNIT_ASSERT(state.Exported() == (std::vector<double>{1.0, 2.0}));
     }
 
+    Y_UNIT_TEST(FinalPassTakesSamplesRecordedBehindAWaitingBatch) {
+        auto registry = std::make_shared<TDurationRegistry>();
+        registry->Throws = 1;
+        TDurationState state(registry);
+        state.Histogram.Record(1.0);
+        state.State.Exporter->Start();
+        UNIT_ASSERT(registry->Wait([&] { return registry->Registrations.size() == 1; })); // the batch waits for a retry
+        state.Histogram.Record(2.0);
+        state.State.Exporter->Stop();
+
+        UNIT_ASSERT(state.Exported() == (std::vector<double>{1.0, 2.0}));
+    }
+
     Y_UNIT_TEST(StopReleasesTheHandleOnTheExportThread) {
         auto registry = std::make_shared<TDurationRegistry>();
         TDurationState state(registry);

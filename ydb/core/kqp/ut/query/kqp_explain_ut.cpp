@@ -881,7 +881,8 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
         )", TTxControl::BeginTx().CommitTx()).GetValueSync();
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
 
-        const TString prefix = NewRbo ? "/Root/TwoKeys." : "item.";
+        const TString prefix = NewRbo ? "`/Root/TwoKeys`." : "item.";
+        const TString castKey = NewRbo ? "CAST(" + prefix + "Key2 AS Int64?)" : prefix + "Key2";
         TVector<std::pair<TString, TString>> testData = {
             {
                 "SELECT * FROM `/Root/TwoKeys` WHERE Value > 5 And Value <= 10",
@@ -889,7 +890,7 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
             },
             {
                 "SELECT * FROM `/Root/TwoKeys` WHERE Key2 < 100 Or Value == 5",
-                prefix + "Key2 < 100 OR " + prefix + "Value == 5"
+                prefix + "Key2 < 100 OR " + prefix + (NewRbo ? "Value = 5" : "Value == 5")
             },
             {
                 "SELECT * FROM `/Root/TwoKeys` WHERE Key2 < 100 And Key2 >= 10 And Value != 5",
@@ -897,7 +898,7 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
             },
             {
                 "SELECT * FROM `/Root/TwoKeys` WHERE Key2 < 10 Or Cast(Key2 As Int64) < Value",
-                prefix + "Key2 < 10 OR " + prefix + "Key2 < " + prefix + "Value"
+                prefix + "Key2 < 10 OR " + castKey + " < " + prefix + "Value"
             }
         };
 
@@ -998,7 +999,7 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
             UNIT_ASSERT_VALUES_EQUAL(read["ReadColumns"].GetArraySafe().size(), 2);
             UNIT_ASSERT_VALUES_EQUAL(read["ReadColumns"][0].GetStringSafe(), "Key");
             UNIT_ASSERT_VALUES_EQUAL(read["ReadColumns"][1].GetStringSafe(), "Value");
-            UNIT_ASSERT_VALUES_EQUAL(read["Predicate"].GetStringSafe(), "/Root/OlapTable.Value > 0");
+            UNIT_ASSERT_VALUES_EQUAL(read["Predicate"].GetStringSafe(), "`/Root/OlapTable`.Value > 0");
             const TOlapPhysicalPlan physical(TString(streamRes.QueryStats->Getquery_ast()));
             UNIT_ASSERT_C(physical.FindInProcess("KqpOlapFilter"), *streamRes.PlanJson);
             return;

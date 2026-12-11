@@ -1,5 +1,6 @@
 #include "../kqp_operator.h"
 #include "../kqp_expression.h"
+#include "kqp_explain_format.h"
 #include "kqp_explain_json.h"
 #include "../kqp_olap_expr_inspection.h"
 #include "kqp_read_ranges_explain.h"
@@ -14,6 +15,27 @@ using namespace NYql;
 using namespace NYql::NNodes;
 
 namespace {
+
+// Plan renders supply a shared context. A standalone ToJson call still needs
+// one namespace for all its placeholders, e.g. both LIMIT and OFFSET.
+struct TOperatorExpressions {
+    TOperatorExpressions(const TInfoUnitRegistry& registry, TExplainContext* explain)
+        : Registry(registry)
+        , Context(explain ? *explain : Local.emplace())
+    {}
+
+    TString Value(const TExpression& expr) const {
+        return Context.FormatExpression(expr, Registry);
+    }
+
+    TString Predicate(const TExpression& expr) const {
+        return Context.FormatExpression(expr, Registry, TExplainContext::EExpressionUse::Predicate);
+    }
+
+    const TInfoUnitRegistry& Registry;
+    std::optional<TExplainContext> Local;
+    TExplainContext& Context;
+};
 
 template <typename TRange>
 TString FormatIds(const TRange& ids, const TInfoUnitRegistry* registry = nullptr, bool debug = false) {
@@ -69,18 +91,6 @@ NJson::TJsonValue TOpEmptySource::ToJson(ui32 explainFlags, const TInfoUnitRegis
     return res;
 }
 
-static std::optional<TString> GetUint64Literal(const TExprNode::TPtr& node) {
-    if (!node) {
-        return std::nullopt;
-    }
-
-    if (auto maybeUint64 = TExprBase(node).Maybe<TCoUint64>()) {
-        return TString(maybeUint64.Cast().Literal().Cast<TCoAtom>().Value());
-    }
-
-    return std::nullopt;
-}
-
 void SetRboReadTable(NJson::TJsonValue& res, const TString& path) {
     res["Path"] = path;
     auto slash = path.rfind('/');
@@ -98,6 +108,7 @@ void SetRboReadTable(NJson::TJsonValue& res, const TString& path) {
 
 NJson::TJsonValue TOpRead::ToJson(ui32 explainFlags, const TInfoUnitRegistry& registry, TExplainContext* explain) {
     auto res = IOperator::ToJson(explainFlags, registry, explain);
+    TOperatorExpressions expressions(registry, explain);
 
     SetRboReadTable(res, TKqpTable(TableCallable).Path().StringValue());
     res["Storage"] = StorageType == NYql::EStorageType::RowStorage ? "Row" : "Column";
@@ -108,12 +119,12 @@ NJson::TJsonValue TOpRead::ToJson(ui32 explainFlags, const TInfoUnitRegistry& re
     if (SortDir != ESortDir::None) {
         res["SortDirection"] = SortDir == ESortDir::Asc ? "asc" : "desc";
     }
-    if (const auto limit = GetUint64Literal(Limit)) {
-        res["Limit"] = *limit;
+    if (Limit) {
+        res["Limit"] = expressions.Context.FormatScalar(Limit);
     }
 
     if (OriginalPredicate && !HasRanges()) {
-        res["Predicate"] = OriginalPredicate->ToExplainString(registry);
+        res["Predicate"] = expressions.Predicate(*OriginalPredicate);
     }
 
     // Build ReadColumns: for range scans, list ranged key columns first, then remaining columns.
@@ -129,7 +140,7 @@ NJson::TJsonValue TOpRead::ToJson(ui32 explainFlags, const TInfoUnitRegistry& re
         }
 
         const auto description = NOpt::DescribeReadRanges(RangeInfo->LiteralRange, RangeInfo->ComputeNode,
-                                                          RangeInfo->KeyColumns, RangeInfo->ExpectedMaxRanges, explain);
+                                                          RangeInfo->KeyColumns, RangeInfo->ExpectedMaxRanges, &expressions.Context);
         if (description.Ranges) {
             NJson::TJsonValue readRanges(NJson::EJsonValueType::JSON_ARRAY);
             for (const auto& range : *description.Ranges) {
@@ -229,13 +240,44 @@ TString TOpMap::ToString(TExprContext& ctx, const TInfoUnitRegistry& registry, T
 
 NJson::TJsonValue TOpMap::ToJson(ui32 explainFlags, const TInfoUnitRegistry& registry, TExplainContext* explain) {
     auto result = IOperator::ToJson(explainFlags, registry, explain);
+    if (MapElements.Keys().Empty()) {
+        return result;
+    }
+    // The operator name is repeated in plan views. Bound its preview even
+    // when thousands of assignments share the same cached expression.
+    constexpr size_t MaxAssignments = 8;
+    constexpr size_t MaxMapBytes = 512;
+    // Reserve room for ", ... (4294967295 more)]" when more keys follow.
+    constexpr size_t MaxSuffixBytes = sizeof(", ... (4294967295 more)]") - 1;
+    const auto count = MapElements.Keys().Size();
+    TOperatorExpressions expressions(registry, explain);
     TStringBuilder name;
     name << "Map [";
-    TStringBuf separator;
+    size_t printed = 0;
     for (const auto id : MapElements.Keys()) {
-        const auto& element = *MapElements.Find(id);
-        name << separator << registry.GetDisplayName(id) << " := " << element.GetExpression().ToExplainString(registry);
-        separator = ", ";
+        if (printed == MaxAssignments || registry.GetDisplayName(id).size() > MaxMapBytes) {
+            break;
+        }
+        const auto column = NExplain::FormatColumn(registry, id);
+        const TStringBuf separator = printed ? ", " : "";
+        const size_t suffix = printed + 1 == count ? 1 : MaxSuffixBytes;
+        const size_t overhead = name.size() + separator.size() + column.size() + 4 + suffix;
+        if (overhead + TStringBuf("…").size() > MaxMapBytes) {
+            break;
+        }
+        const auto value = expressions.Value(MapElements.Find(id)->GetExpression());
+        if (overhead + value.size() <= MaxMapBytes) {
+            name << separator << column << " := " << value;
+        } else if (!printed) {
+            // A large first expression can still leave room for later assignments.
+            name << column << " := …";
+        } else {
+            break;
+        }
+        ++printed;
+    }
+    if (printed < count) {
+        name << (printed ? ", " : "") << "... (" << count - printed << " more)";
     }
     result["Name"] = name << "]";
     return result;
@@ -260,7 +302,7 @@ TString TOpFilter::ToString(TExprContext& ctx, const TInfoUnitRegistry&, TExplai
 
 NJson::TJsonValue TOpFilter::ToJson(ui32 explainFlags, const TInfoUnitRegistry& registry, TExplainContext* explain) {
     auto res = IOperator::ToJson(explainFlags, registry, explain);
-    res["Predicate"] = FilterExpr.ToExplainString(registry);
+    res["Predicate"] = TOperatorExpressions(registry, explain).Predicate(FilterExpr);
     return res;
 }
 
@@ -337,8 +379,11 @@ TString TOpJoin::ToString(TExprContext& ctx, const TInfoUnitRegistry& registry, 
 static TString FormatJoinKeys(const TJoinIUs& keys, const TInfoUnitRegistry& registry, bool debug = false) {
     TStringBuilder result;
     TStringBuf separator;
+    const auto column = [&](TInfoUnitId id) {
+        return debug ? registry.GetDebugName(id) : NExplain::FormatColumn(registry, id);
+    };
     for (const auto& [left, right, equalNulls] : keys.Items()) {
-        result << separator << (debug ? registry.GetDebugName(left) : registry.GetDisplayName(left)) << (equalNulls ? " IS NOT DISTINCT FROM " : " = ") << (debug ? registry.GetDebugName(right) : registry.GetDisplayName(right));
+        result << separator << column(left) << (equalNulls ? " IS NOT DISTINCT FROM " : " = ") << column(right);
         separator = ", ";
     }
     return result;
@@ -362,9 +407,10 @@ NJson::TJsonValue TOpJoin::ToJson(ui32 explainFlags, const TInfoUnitRegistry& re
         res["MarkCondition"] = FormatJoinKeys(MarkKeys, registry);
     }
     if (!JoinFilters.empty()) {
+        TOperatorExpressions expressions(registry, explain);
         NJson::TJsonValue filters(NJson::EJsonValueType::JSON_ARRAY);
         for (const auto& filter : JoinFilters) {
-            filters.AppendValue(filter.ToExplainString(registry));
+            filters.AppendValue(expressions.Predicate(filter));
         }
         res["Filters"] = filters;
     }
@@ -402,9 +448,10 @@ TString TOpLimit::ToString(TExprContext& ctx, const TInfoUnitRegistry&, TExplain
 
 NJson::TJsonValue TOpLimit::ToJson(ui32 explainFlags, const TInfoUnitRegistry& registry, TExplainContext* explain) {
     auto res = IOperator::ToJson(explainFlags, registry, explain);
-    res["Limit"] = LimitCond.ToExplainString(registry);
+    TOperatorExpressions expressions(registry, explain);
+    res["Limit"] = expressions.Value(LimitCond);
     if (OffsetCond) {
-        res["Offset"] = OffsetCond->ToExplainString(registry);
+        res["Offset"] = expressions.Value(*OffsetCond);
     }
     if (LimitPhase != EOpPhase::Undefined) {
         res["Phase"] = ToStringPhase(LimitPhase);
@@ -428,11 +475,11 @@ TString TOpSort::ToString(TExprContext& ctx, const TInfoUnitRegistry& registry, 
     return text << " Phase: " << ToStringPhase(SortPhase);
 }
 
-static TString FormatLookupKeys(const TOpTableLookup::TLookupKeys& keys, const TInfoUnitRegistry* registry = nullptr, bool debug = false) {
+static TString FormatLookupKeys(const TOpTableLookup::TLookupKeys& keys, const TInfoUnitRegistry& registry) {
     TStringBuilder text;
     TStringBuf separator;
     for (const auto& [id, column] : keys.Items()) {
-        text << separator << FormatIds(std::views::single(id), registry, debug) << " = " << column;
+        text << separator << NExplain::FormatColumn(registry, id) << " = " << NExplain::QuoteIdentifier(column);
         separator = ", ";
     }
     return text;
@@ -476,10 +523,10 @@ NJson::TJsonValue TOpTableLookup::ToJson(ui32 explainFlags, const TInfoUnitRegis
     if (IsJoin()) {
         result["JoinKind"] = JoinKind;
         TStringBuilder condition;
-        condition << FormatLookupKeys(LookupKeys, &registry);
+        condition << FormatLookupKeys(LookupKeys, registry);
         if (Prefix) {
             if (!Prefix->Equalities.Items().empty()) {
-                condition << ", " << FormatLookupKeys(Prefix->Equalities, &registry);
+                condition << ", " << FormatLookupKeys(Prefix->Equalities, registry);
             }
             NJson::TJsonValue prefix(NJson::EJsonValueType::JSON_ARRAY);
             for (const auto& column : Prefix->Columns) {
@@ -493,7 +540,7 @@ NJson::TJsonValue TOpTableLookup::ToJson(ui32 explainFlags, const TInfoUnitRegis
         result["Condition"] = condition;
     }
     if (FetchedRowFilter) {
-        result["Predicate"] = FetchedRowFilter->ToExplainString(registry);
+        result["Predicate"] = TOperatorExpressions(registry, explain).Predicate(*FetchedRowFilter);
     }
     return result;
 }
@@ -521,7 +568,7 @@ NJson::TJsonValue TOpSort::ToJson(ui32 explainFlags, const TInfoUnitRegistry& re
     if (IsTopSort()) {
         res["TopSortBy"] = MakeSortColumnsJson(SortElements, registry);
         if (LimitCond) {
-            res["Limit"] = LimitCond->ToExplainString(registry);
+            res["Limit"] = TOperatorExpressions(registry, explain).Value(*LimitCond);
         }
     } else {
         res["SortBy"] = MakeSortColumnsJson(SortElements, registry);

@@ -8,12 +8,8 @@
 #include <ydb/core/kqp/proxy_service/script_executions_utils/kqp_script_execution_compression.h>
 #include <ydb/core/kqp/proxy_service/kqp_script_executions.h>
 #include <ydb/core/tx/datashard/const.h>
-<<<<<<< HEAD:ydb/core/kqp/finalize_script_service/kqp_finalize_script_actor.cpp
 #include <ydb/core/protos/config.pb.h>
-=======
-
 #include <ydb/library/yql/dq/actors/compute/dq_checkpoints.h>
->>>>>>> 03b8cd04387 (YDBBUGS-1240 allowed streaming query retry after zero checkpoint save (#62634)):ydb/core/kqp/script_executions/finalization/kqp_finalize_script_actor.cpp
 #include <ydb/library/yql/providers/s3/actors/yql_s3_applicator_actor.h>
 #include <ydb/library/yql/providers/s3/proto/sink.pb.h>
 

@@ -54,21 +54,11 @@ IActor* CreateSaveScriptExecutionResultActor(const TActorId& runScriptActorId, T
 IActor* CreateGetScriptExecutionResultActor(const TActorId& replyActorId, TString database, TString executionId, std::optional<TString> userSID, const i32 resultSetIndex, const i64 offset, const i64 rowsLimit, const i64 sizeLimit, const TInstant operationDeadline);
 
 // Compute external effects and updates status in database
-<<<<<<< HEAD:ydb/core/kqp/proxy_service/kqp_script_executions.h
 IActor* CreateSaveScriptExternalEffectActor(const TActorId& replyActorId, TString database, TString executionId, TEvSaveScriptExternalEffectRequest::TDescription&& info, const i64 leaseGeneration);
-IActor* CreateSaveScriptFinalStatusActor(const TActorId& finalizationActorId, TEvScriptFinalizeRequest::TPtr&& ev);
-IActor* CreateScriptFinalizationFinisherActor(const TActorId& finalizationActorId, TString database, TString executionId, const std::optional<Ydb::StatusIds::StatusCode> operationStatus, NYql::TIssues operationIssues, const i64 leaseGeneration);
-IActor* CreateScriptProgressActor(TString database, TString executionId, std::optional<TString> queryPlan, std::optional<TString> ast, const i64 leaseGeneration, const NKikimrConfig::TQueryServiceConfig& queryServiceConfig);
-=======
-IActor* CreateSaveScriptExternalEffectActor(const TActorId& replyActorId, TString database, TString executionId,
-    TEvSaveScriptExternalEffectRequest::TDescription&& info, const i64 leaseGeneration);
 IActor* CreateSaveScriptFinalStatusActor(const TActorId& finalizationActorId, const TEvScriptFinalizeRequest::TDescription& request,
     std::optional<TString> checkedCheckpointGraphId = std::nullopt);
-IActor* CreateScriptFinalizationFinisherActor(const TActorId& finalizationActorId, TString database, TString executionId,
-    const std::optional<Ydb::StatusIds::StatusCode> operationStatus, NYql::TIssues operationIssues, const i64 leaseGeneration);
-IActor* CreateScriptProgressActor(TString database, TString executionId, std::optional<TString> queryPlan, std::optional<TString> ast,
-    const i64 leaseGeneration, const NKikimrConfig::TQueryServiceConfig& queryServiceConfig);
->>>>>>> 03b8cd04387 (YDBBUGS-1240 allowed streaming query retry after zero checkpoint save (#62634)):ydb/core/kqp/script_executions/table_queries/kqp_script_executions.h
+IActor* CreateScriptFinalizationFinisherActor(const TActorId& finalizationActorId, TString database, TString executionId, const std::optional<Ydb::StatusIds::StatusCode> operationStatus, NYql::TIssues operationIssues, const i64 leaseGeneration);
+IActor* CreateScriptProgressActor(TString database, TString executionId, std::optional<TString> queryPlan, std::optional<TString> ast, const i64 leaseGeneration, const NKikimrConfig::TQueryServiceConfig& queryServiceConfig);
 
 // Check lease expiration for running script execution operations
 IActor* CreateRefreshScriptExecutionLeasesActor(const TActorId& replyActorId, NKikimrConfig::TQueryServiceConfig queryServiceConfig, TIntrusivePtr<TKqpCounters> counters);

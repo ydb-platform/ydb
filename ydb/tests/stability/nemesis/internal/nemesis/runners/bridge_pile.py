@@ -19,6 +19,7 @@ import time
 
 from ydb.public.api.protos.ydb_bridge_common_pb2 import PileState
 from ydb.tests.library.clients.kikimr_bridge_client import bridge_client_factory
+from ydb.tests.stability.nemesis.internal.config import Settings
 from ydb.tests.stability.nemesis.internal.nemesis.cluster_context import require_external_cluster
 from ydb.tests.stability.nemesis.internal.nemesis.monitored_actor import MonitoredAgentActor
 from ydb.tests.stability.nemesis.internal.nemesis.runners.local_kikimr import (
@@ -270,8 +271,10 @@ class ClusterBridgePileIptablesBlockPortsNemesis(_BridgePileActor):
     def __init__(self, duration=60):
         super().__init__(duration)
 
+        # --ports matches either end. Keep both API requests and replies reachable.
+        port = Settings().app_port
         self._block_ports_cmd = (
-            "sudo /sbin/ip6tables -w -A YDB_FW -p tcp -m multiport "
+            f"sudo /sbin/ip6tables -w -A YDB_FW -p tcp -m tcp ! --sport {port} ! --dport {port} -m multiport "
             "--ports 2135,2136,8765,19001,31000:32000 -j REJECT"
         )
 

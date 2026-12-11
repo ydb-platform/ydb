@@ -265,6 +265,9 @@ def main():
         argv_kwargs['app_host'] = args.app_host
     if args.app_port is not None:
         argv_kwargs['app_port'] = args.app_port
+        if args.command == "run":
+            # The agent runners and orchestrator router also read Settings directly.
+            os.environ["APP_PORT"] = str(args.app_port)
     if args.yaml_config_location is not None:
         argv_kwargs['yaml_config_location'] = args.yaml_config_location
     if args.database_config_location is not None:

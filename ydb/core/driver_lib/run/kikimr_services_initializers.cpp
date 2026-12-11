@@ -17,6 +17,7 @@
 #include <ydb/core/audit/heartbeat_actor/heartbeat_actor.h>
 
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/base/bridge.h>
 #include <ydb/core/base/config_units.h>
 #include <ydb/core/base/counters.h>
 #include <ydb/core/base/event_filter.h>
@@ -201,6 +202,7 @@
 #include <ydb/library/aws_init/aws.h>
 
 #include <ydb/public/lib/deprecated/client/msgbus_client.h>
+#include <ydb/public/lib/ydb_cli/common/common.h>
 
 #include <ydb/core/ymq/actor/serviceid.h>
 
@@ -971,35 +973,37 @@ void TBasicServicesInitializer::InitializeServices(NActors::TActorSystemSetup* s
             if (Config.HasBridgeConfig()) {
                 // when we work in Bridge mode, we need special actor to ensure connectivity check between nodes
                 const auto& bridge = Config.GetBridgeConfig();
-                TString name;
+                std::optional<TString> bridgePileName;
 
-                if (Config.GetDynamicNodeConfig().HasNodeInfo()) {
+                const bool isDynamicNode = Config.GetDynamicNodeConfig().HasNodeInfo();
+                if (isDynamicNode) {
                     const auto& nodeInfo = Config.GetDynamicNodeConfig().GetNodeInfo();
                     Y_ABORT_UNLESS(nodeInfo.HasLocation());
-                    const auto& bridgePileName = TNodeLocation(nodeInfo.GetLocation()).GetBridgePileName();
-                    Y_ABORT_UNLESS(bridgePileName);
-                    name = *bridgePileName;
+                    bridgePileName = TNodeLocation(nodeInfo.GetLocation()).GetBridgePileName();
                 } else {
                     const auto it = table->StaticNodeTable.find(NodeId);
                     Y_ABORT_UNLESS(it != table->StaticNodeTable.end());
-                    const auto& entry = it->second;
-                    const auto& bridgePileName = entry.Location.GetBridgePileName();
-                    Y_ABORT_UNLESS(bridgePileName);
-                    name = *bridgePileName;
+                    bridgePileName = it->second.Location.GetBridgePileName();
                 }
 
-                size_t i;
-                for (i = 0; i < bridge.PilesSize(); ++i) {
-                    if (bridge.GetPiles(i).GetName() == name) {
-                        break;
+                // Resolve against local config until the connection checker receives the storage config.
+                const auto index = NBridge::ResolvePileIndex(bridge, bridgePileName);
+                if (!index) {
+                    const char *setting = isDynamicNode ? "--bridge-pile-name" : "hosts[].location.bridge_pile_name";
+                    if (bridgePileName) {
+                        throw NYdb::NConsoleClient::TInitializationException()
+                            << "Bridge pile '" << *bridgePileName << "' for node " << NodeId
+                            << " is missing from bridge_config.piles. Check " << setting << " and the local bridge_config.";
                     }
+                    throw NYdb::NConsoleClient::TInitializationException()
+                        << "Bridge pile is missing for node " << NodeId << ". Set " << setting
+                        << " to this node's pile name from bridge_config.piles.";
                 }
-                Y_ABORT_UNLESS(i != bridge.PilesSize());
-                const auto selfBridgePileId = TBridgePileId::FromPileIndex(i);
+                const auto selfBridgePileId = TBridgePileId::FromPileIndex(*index);
 
                 const TActorId actorId = MakeDistconfBridgeConnectionCheckerActorId();
                 setup->LocalServices.emplace_back(actorId, TActorSetupCmd(
-                    CreateDistconfBridgeConnectionCheckerActor(selfBridgePileId),
+                    CreateDistconfBridgeConnectionCheckerActor(selfBridgePileId, bridgePileName),
                     TMailboxType::ReadAsFilled,
                     interconnectPoolId));
                 icCommon->ConnectionCheckerActorIds.push_back(actorId);

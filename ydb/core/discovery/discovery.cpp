@@ -13,6 +13,9 @@
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 
+#include <library/cpp/digest/md5/md5.h>
+
+#include <util/generic/algorithm.h>
 #include <util/generic/xrange.h>
 #include <util/random/shuffle.h>
 
@@ -136,6 +139,9 @@ namespace NDiscovery {
                 case NKikimrBridge::TClusterState::SUSPENDED:
                     pileInfo->set_state(Ydb::Bridge::PileState::SUSPENDED);
                     break;
+                case NKikimrBridge::TClusterState::INACTIVE:
+                    pileInfo->set_state(Ydb::Bridge::PileState::INACTIVE);
+                    break;
                 case NKikimrBridge::TClusterState_EPileState_TClusterState_EPileState_INT_MIN_SENTINEL_DO_NOT_USE_:
                 case NKikimrBridge::TClusterState_EPileState_TClusterState_EPileState_INT_MAX_SENTINEL_DO_NOT_USE_:
                     Y_ABORT("Unknown pile state");
@@ -158,11 +164,6 @@ namespace NDiscovery {
     }
 
     void TCachedMessageData::UpdateEntries(TMap<TActorId, TEvStateStorage::TBoardInfoEntry>&& newInfoEntries) {
-        if (InfoEntries.empty()) {
-            InfoEntries = std::move(newInfoEntries);
-            return;
-        }
-
         for (auto& [actorId, info] : newInfoEntries) {
             if (info.Dropped) {
                 InfoEntries.erase(actorId);
@@ -175,7 +176,7 @@ namespace NDiscovery {
     void TCachedMessageData::UpdateCache(const THolder<TEvInterconnect::TEvNodeInfo>& nameserviceResponse,
                                          const TBridgeInfo::TPtr& bridgeInfo,
                                          const TString& endpointId,
-                                         const TSet<TString>& services) {
+                                         const TSet<TString>& services, bool longPolling) {
         TStackVec<const TString*> entries;
         entries.reserve(InfoEntries.size());
         for (auto& xpair : InfoEntries) {
@@ -204,12 +205,47 @@ namespace NDiscovery {
             if (!CheckEndpointId(endpointId, entry)) {
                 continue;
             }
+            if (const auto implicitPileId = NBridge::GetImplicitPileId(bridgeInfo.get());
+                    implicitPileId && entry.GetBridgePileName().empty()) {
+                // single-pile cluster (converted from non-bridged one) may contain nodes without pile name
+                entry.SetBridgePileName(bridgeInfo->GetPile(implicitPileId)->Name);
+            }
             if (entry.GetSsl()) {
                 AddEndpoint(cachedMessageSsl, statesSsl, entry);
             } else {
                 AddEndpoint(cachedMessage, states, entry);
             }
         }
+
+        if (bridgeInfo) {
+            for (const auto& pile : bridgeInfo->Piles) {
+                if (pile.State == NKikimrBridge::TClusterState::INACTIVE) {
+                    continue; // the pile is not part of the cluster, it has no endpoints for clients
+                }
+                AddPileState(cachedMessage, pile);
+                AddPileState(cachedMessageSsl, pile);
+            }
+        }
+
+        if (longPolling) {
+            auto stamp = [](auto& result, const auto& states) {
+                // Merged endpoints use the first shuffled publisher's node ID and IP addresses.
+                if (AnyOf(states, [](const auto& endpoint) { return endpoint.second.Count > 1; })) {
+                    return;
+                }
+                auto* endpoints = result.mutable_endpoints();
+                Sort(endpoints->pointer_begin(), endpoints->pointer_end(), [](const auto* a, const auto* b) {
+                    return a->address() == b->address() ? a->port() < b->port() : a->address() < b->address();
+                });
+                result.set_snapshot_hash(MD5::CalcRaw(result.SerializeAsString()));
+                Shuffle(endpoints->pointer_begin(), endpoints->pointer_end());
+            };
+            stamp(cachedMessage, states);
+            stamp(cachedMessageSsl, statesSsl);
+        }
+        LongPollingEnabled = longPolling;
+        SnapshotHash = cachedMessage.snapshot_hash();
+        SnapshotHashSsl = cachedMessageSsl.snapshot_hash();
 
         const auto &nodeInfo = nameserviceResponse->Node;
         if (nodeInfo && nodeInfo->Location.GetDataCenterId()) {
@@ -220,19 +256,12 @@ namespace NDiscovery {
             }
         }
 
-        if (bridgeInfo) {
-            for (const auto& pile : bridgeInfo->Piles) {
-                AddPileState(cachedMessage, pile);
-                AddPileState(cachedMessageSsl, pile);
-            }
-        }
-
         CachedMessage = SerializeResult(cachedMessage);
         CachedMessageSsl = SerializeResult(cachedMessageSsl);
         BridgeInfo = bridgeInfo;
     }
 
-    TEvDiscovery::TEvDiscoveryData* TCachedMessageData::ToEvent(bool returnSerializedMessage) const {
+    TEvDiscovery::TEvDiscoveryData* TCachedMessageData::ToEvent(bool returnSerializedMessage, bool allowEmpty) const {
         auto event = std::make_unique<TEvDiscovery::TEvDiscoveryData>();
         if (returnSerializedMessage && !CachedMessage.empty() && !CachedMessageSsl.empty()) {
             event->CachedMessage = CachedMessage;
@@ -242,7 +271,7 @@ namespace NDiscovery {
             event->BridgeInfo = BridgeInfo;
         }
 
-        if (InfoEntries.empty()) {
+        if (InfoEntries.empty() && !allowEmpty) {
             event->Status = TEvStateStorage::TEvBoardInfo::EStatus::Unknown;
         } else {
             event->Status = Status;
@@ -251,7 +280,15 @@ namespace NDiscovery {
     }
 }
 
+bool IsDiscoveryLongPollingEnabled() {
+    const auto& flags = AppData()->FeatureFlags;
+    return flags.GetEnableDiscoveryLongPolling() && flags.GetEnableSubscriptionsInDiscovery();
+}
+
 namespace NDiscoveryPrivate {
+    // The discoverer owns the token only while waiting on this lookup.
+    using TPendingPoll = std::optional<std::weak_ptr<const NDiscovery::TDiscoveryPoll>>;
+
     struct TEvPrivate {
         enum EEv {
             EvRequest = EventSpaceBegin(TKikimrEvents::ES_PRIVATE),
@@ -261,10 +298,12 @@ namespace NDiscoveryPrivate {
         struct TEvRequest: public TEventLocal<TEvRequest, EvRequest> {
             const TString Database;
             bool ReturnSerializedMessage = true;
+            TPendingPoll Poll;
 
-            TEvRequest(const TString& db, bool returnSerializedMessage)
+            TEvRequest(const TString& db, bool returnSerializedMessage, TPendingPoll poll)
                 : Database(db)
                 , ReturnSerializedMessage(returnSerializedMessage)
+                , Poll(std::move(poll))
             {
             }
         };
@@ -284,6 +323,10 @@ namespace NDiscoveryPrivate {
             TActorId ActorId;
             ui64 Cookie;
             bool ReturnSerializedMessage;
+            TPendingPoll Poll;
+            bool Parked = false;
+
+            bool Cancelled() const { return Poll && Poll->expired(); }
         };
 
         struct TAwaitingRequest {
@@ -327,6 +370,52 @@ namespace NDiscoveryPrivate {
             it->second.push_back(waiter);
         }
 
+        bool LongPolling() const {
+            return EndpointId.GetOrElse({}).empty() && IsDiscoveryLongPollingEnabled();
+        }
+
+        bool ReplyIfChanged(const TWaiter& waiter, const NDiscovery::TCachedMessageData& data) {
+            if (waiter.Poll) {
+                const auto poll = waiter.Poll->lock();
+                if (!poll) {
+                    return true;
+                }
+                if (waiter.ReturnSerializedMessage && data.Status == TEvStateStorage::TEvBoardInfo::EStatus::Ok
+                        && poll->SnapshotHash == (poll->Ssl ? data.SnapshotHashSsl : data.SnapshotHash)) {
+                    return false;
+                }
+            }
+            Send(waiter.ActorId, data.ToEvent(waiter.ReturnSerializedMessage, waiter.Poll.has_value()), 0, waiter.Cookie);
+            return true;
+        }
+
+        void NotifyWaiters(const TString& path, const NDiscovery::TCachedMessageData& data) {
+            if (auto it = Requested.find(path); it != Requested.end()) {
+                EraseIf(it->second, [&](const TWaiter& waiter) { return ReplyIfChanged(waiter, data); });
+                for (auto& waiter : it->second) {
+                    waiter.Parked = true;
+                }
+                if (it->second.empty()) {
+                    Requested.erase(it);
+                }
+            }
+        }
+
+        void Handle(TEvDiscovery::TEvTriggerRediscovery::TPtr& ev) {
+            for (auto& [path, waiters] : Requested) {
+                EraseIf(waiters, [&](const TWaiter& waiter) {
+                    const auto poll = waiter.Parked ? waiter.Poll->lock() : nullptr;
+                    if (!poll || poll->DatabaseId != ev->Get()->DatabaseId) {
+                        return false;
+                    }
+                    Send(waiter.ActorId, new TEvDiscovery::TEvError(TEvDiscovery::TEvError::REDISCOVERY_REQUESTED,
+                        "Repeat ListEndpoints at the configured discovery address without a snapshot hash."), 0, waiter.Cookie);
+                    return true;
+                });
+            }
+            Send(ev->Sender, new TEvDiscovery::TEvRediscoveryComplete(), 0, ev->Cookie);
+        }
+
         void Handle(TEvInterconnect::TEvNodeInfo::TPtr &ev) {
             NameserviceResponse.Reset(ev->Release().Release());
             TryFinishInitialization();
@@ -342,6 +431,11 @@ namespace NDiscoveryPrivate {
             const auto& path = msg->Path;
 
             if (msg->Status != TEvStateStorage::TEvBoardInfo::EStatus::Ok) {
+                if (auto* current = CurrentCachedMessages.FindPtr(path)) {
+                    (*current)->Status = msg->Status;
+                    NotifyWaiters(path, **current);
+                }
+                DirtyCachedMessages.erase(path);
                 CurrentCachedMessages.erase(path);
                 return;
             }
@@ -353,9 +447,6 @@ namespace NDiscoveryPrivate {
                 currentCachedMessage->UpdateEntries(std::move(msg->Updates));
                 DirtyCachedMessages[path] = currentCachedMessage;
             }
-
-            auto it = Requested.find(path);
-            Y_ABORT_UNLESS(it == Requested.end());
         }
 
         void Handle(TEvStateStorage::TEvBoardInfo::TPtr ev) {
@@ -378,7 +469,7 @@ namespace NDiscoveryPrivate {
 
             auto newCachedData = std::make_shared<NDiscovery::TCachedMessageData>(
                 NDiscovery::TCachedMessageData(std::move(msg->InfoEntries), NameserviceResponse, BridgeInfo,
-                EndpointId.GetOrElse({}), {}, msg->Status)
+                EndpointId.GetOrElse({}), {}, msg->Status, LongPolling())
             );
 
             DirtyCachedMessages.erase(path);
@@ -395,18 +486,22 @@ namespace NDiscoveryPrivate {
                 OldCachedMessages.erase(path);
             }
 
-            if (auto it = Requested.find(path); it != Requested.end()) {
-                for (const auto& waiter : it->second) {
-                    Send(waiter.ActorId,
-                        newCachedData->ToEvent(waiter.ReturnSerializedMessage), 0, waiter.Cookie);
-                }
-                Requested.erase(it);
-            }
+            NotifyWaiters(path, *newCachedData);
         }
 
         void Wakeup() {
             auto enableSubscriptions = AppData()->FeatureFlags.GetEnableSubscriptionsInDiscovery();
 
+            const bool longPolling = LongPolling();
+            EraseNodesIf(Requested, [&](auto& entry) {
+                auto& [path, waiters] = entry;
+                EraseIf(waiters, [](const TWaiter& waiter) { return waiter.Cancelled(); });
+                auto* data = CurrentCachedMessages.FindPtr(path);
+                if (data && (!longPolling || (*data)->BridgeInfo != BridgeInfo)) {
+                    DirtyCachedMessages[path] = *data;
+                }
+                return data && waiters.empty(); // A cold path still has a board lookup in flight.
+            });
             if (enableSubscriptions) {
                 CachedNotAvailable.clear();
             } else {
@@ -417,8 +512,9 @@ namespace NDiscoveryPrivate {
             Y_ABORT_UNLESS(NameserviceResponse);
             Y_ABORT_UNLESS(!IsBridgeMode(ActorContext()) || BridgeInfo);
 
-            for (auto& [_, cachedData] : DirtyCachedMessages) {
-                cachedData->UpdateCache(NameserviceResponse, BridgeInfo, EndpointId.GetOrElse({}));
+            for (auto& [path, cachedData] : DirtyCachedMessages) {
+                cachedData->UpdateCache(NameserviceResponse, BridgeInfo, EndpointId.GetOrElse({}), {}, longPolling);
+                NotifyWaiters(path, *cachedData);
             }
 
             DirtyCachedMessages.clear();
@@ -432,7 +528,7 @@ namespace NDiscoveryPrivate {
 
             const auto* msg = ev->Get();
 
-            AwaitingRequests.push_back(TAwaitingRequest{msg->Database, {ev->Sender, ev->Cookie, msg->ReturnSerializedMessage}});
+            AwaitingRequests.push_back(TAwaitingRequest{msg->Database, {ev->Sender, ev->Cookie, msg->ReturnSerializedMessage, msg->Poll}});
         }
 
         void HandleOnWork(TEvPrivate::TEvRequest::TPtr& ev) {
@@ -443,25 +539,40 @@ namespace NDiscoveryPrivate {
 
             auto enableSubscriptions = AppData()->FeatureFlags.GetEnableSubscriptionsInDiscovery();
 
+            TWaiter waiter{ev->Sender, ev->Cookie, msg->ReturnSerializedMessage, msg->Poll};
+            if (waiter.Cancelled()) {
+                return;
+            }
             const auto* cachedData = CurrentCachedMessages.FindPtr(msg->Database);
             if (cachedData == nullptr) {
                 if (enableSubscriptions) {
                     cachedData = CachedNotAvailable.FindPtr(msg->Database);
                     if (cachedData == nullptr) {
-                        Request(msg->Database, {ev->Sender, ev->Cookie, msg->ReturnSerializedMessage});
+                        Request(msg->Database, waiter);
                         return;
                     }
                 } else {
                     cachedData = OldCachedMessages.FindPtr(msg->Database);
                     if (cachedData == nullptr) {
-                        Request(msg->Database, {ev->Sender, ev->Cookie, msg->ReturnSerializedMessage});
+                        Request(msg->Database, waiter);
                         return;
                     }
                     Request(msg->Database);
                 }
             }
 
-            Send(ev->Sender, (*cachedData)->ToEvent(msg->ReturnSerializedMessage), 0, ev->Cookie);
+            const bool longPolling = LongPolling();
+            if ((*cachedData)->BridgeInfo != BridgeInfo || (*cachedData)->LongPollingEnabled != longPolling) {
+                // A pile can stop serving requests without changing its endpoint-board entries.
+                (*cachedData)->UpdateCache(NameserviceResponse, BridgeInfo, EndpointId.GetOrElse({}), {}, longPolling);
+                if (CurrentCachedMessages.contains(msg->Database)) {
+                    NotifyWaiters(msg->Database, **cachedData);
+                }
+            }
+            if (!ReplyIfChanged(waiter, **cachedData)) {
+                waiter.Parked = true;
+                Requested[msg->Database].push_back(std::move(waiter));
+            }
         }
 
         void HandleOnInitialization(TEvNodeWardenStorageConfig::TPtr& ev) {
@@ -500,6 +611,12 @@ namespace NDiscoveryPrivate {
                 NMonitoring::ExponentialHistogram(20, 2, 1));
 
             Become(&TThis::Initializing);
+            Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup());
+        }
+
+        void WakeupOnInitialization() {
+            EraseIf(AwaitingRequests, [](const auto& request) { return request.Waiter.Cancelled(); });
+            Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup());
         }
 
         void TryFinishInitialization() {
@@ -513,16 +630,18 @@ namespace NDiscoveryPrivate {
             Become(&TThis::StateWork);
 
             for (const auto& request : AwaitingRequests) {
-                Request(request.Database, request.Waiter);
+                if (!request.Waiter.Cancelled()) {
+                    Request(request.Database, request.Waiter);
+                }
             }
-
             AwaitingRequests.clear();
-            Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup());
         }
 
         STATEFN(Initializing) {
             switch (ev->GetTypeRewrite()) {
+                sFunc(TEvents::TEvWakeup, WakeupOnInitialization);
                 hFunc(TEvPrivate::TEvRequest, HandleOnInitialization);
+                hFunc(TEvDiscovery::TEvTriggerRediscovery, Handle);
                 hFunc(TEvInterconnect::TEvNodeInfo, Handle);
                 hFunc(TEvNodeWardenStorageConfig, HandleOnInitialization);
                 sFunc(TEvents::TEvPoison, PassAway);
@@ -532,6 +651,7 @@ namespace NDiscoveryPrivate {
         STATEFN(StateWork) {
             switch (ev->GetTypeRewrite()) {
                 hFunc(TEvPrivate::TEvRequest, HandleOnWork);
+                hFunc(TEvDiscovery::TEvTriggerRediscovery, Handle);
                 hFunc(TEvStateStorage::TEvBoardInfo, Handle);
                 hFunc(TEvStateStorage::TEvBoardInfoUpdate, Handle);
                 hFunc(TEvNodeWardenStorageConfig, HandleOnWork);
@@ -548,12 +668,18 @@ class TDiscoverer: public TActorBootstrapped<TDiscoverer> {
     const bool ReturnSerializedMessage;
     const TActorId ReplyTo;
     const TActorId CacheId;
+    NDiscovery::TDiscoveryPoll Poll;
+    std::shared_ptr<const NDiscovery::TDiscoveryPoll> ActivePoll;
 
     THolder<TEvDiscovery::TEvDiscoveryData> LookupResponse;
     THolder<TEvTxProxySchemeCache::TEvNavigateKeySetResult> SchemeCacheResponse;
 
     bool ResolveResources = false;
     ui64 LookupCookie = 0;
+
+    bool IsLongPoll() const {
+        return ReturnSerializedMessage && !Poll.SnapshotHash.empty();
+    }
 
     void Reply(IEventBase* ev) {
         Send(ReplyTo, ev);
@@ -568,17 +694,20 @@ public:
     explicit TDiscoverer(
             TLookupPathFunc f, const TString& database,
             bool returnSerializedMessage,
-            const TActorId& replyTo, const TActorId& cacheId)
+            const TActorId& replyTo, const TActorId& cacheId, NDiscovery::TDiscoveryPoll poll)
         : MakeLookupPath(f)
         , Database(database)
         , ReturnSerializedMessage(returnSerializedMessage)
         , ReplyTo(replyTo)
         , CacheId(cacheId)
+        , Poll(std::move(poll))
     {
     }
 
     void Bootstrap() {
-        Lookup(Database);
+        if (!IsLongPoll()) {
+            Lookup(Database);
+        }
         Navigate(Database);
 
         Become(&TThis::StateWork);
@@ -587,8 +716,15 @@ public:
     STATEFN(StateWork) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvDiscovery::TEvDiscoveryData, Handle);
+            hFunc(TEvDiscovery::TEvError, Handle);
             hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, Handle);
             sFunc(TEvents::TEvPoison, PassAway);
+        }
+    }
+
+    void Handle(TEvDiscovery::TEvError::TPtr& ev) {
+        if (ev->Cookie == LookupCookie) {
+            Reply(ev->Release().Release());
         }
     }
 
@@ -604,6 +740,7 @@ public:
             return;
         }
 
+        ActivePoll.reset();
         LookupResponse.Reset(ev->Release().Release());
 
         MaybeReply();
@@ -654,6 +791,9 @@ public:
         }
 
         auto info = entry.DomainInfo;
+        if (IsLongPoll() && !ResolveResources) {
+            Poll.DatabaseId = info->DomainKey;
+        }
         if (NeedResolveResources(info)) {
             YDB_LOG_DEBUG_COMP(NKikimrServices::DISCOVERY, "Resolve resources domain",
                 {"domainKey", info->DomainKey},
@@ -661,7 +801,7 @@ public:
 
             Navigate(info->ResourcesDomainKey);
             ResolveResources = true;
-        } else if (ResolveResources) {
+        } else if (ResolveResources || IsLongPoll()) {
             Lookup(CanonizePath(entry.Path));
         }
 
@@ -726,7 +866,12 @@ public:
 
         const auto reqPath = MakeLookupPath(database);
 
-        Send(CacheId, new NDiscoveryPrivate::TEvPrivate::TEvRequest(reqPath, ReturnSerializedMessage), 0, ++LookupCookie);
+        NDiscoveryPrivate::TPendingPoll pending;
+        if (!Poll.SnapshotHash.empty()) {
+            ActivePoll = std::make_shared<const NDiscovery::TDiscoveryPoll>(Poll);
+            pending = ActivePoll;
+        }
+        Send(CacheId, new NDiscoveryPrivate::TEvPrivate::TEvRequest(reqPath, ReturnSerializedMessage, std::move(pending)), 0, ++LookupCookie);
         LookupResponse.Reset();
     }
 
@@ -763,8 +908,8 @@ IActor* CreateDiscoverer(
         const TString& database,
         bool returnSerializedMessage,
         const TActorId& replyTo,
-        const TActorId& cacheId) {
-    return new TDiscoverer(f, database, returnSerializedMessage, replyTo, cacheId);
+        const TActorId& cacheId, NDiscovery::TDiscoveryPoll poll) {
+    return new TDiscoverer(f, database, returnSerializedMessage, replyTo, cacheId, std::move(poll));
 }
 
 IActor* CreateDiscoveryCache(const TString& endpointId, const TMaybe<TActorId>& nameserviceActorId) {

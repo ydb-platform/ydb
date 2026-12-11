@@ -148,10 +148,13 @@ NKikimrSchemeOp::TPartitionConfig PartitionConfigForIndexes(
     // KIKIMR-6687
     NKikimrSchemeOp::TPartitionConfig result;
 
-    if (baseTablePartitionConfig.HasNamedCompactionPolicy()) {
+    if (indexTableDesc.GetPartitionConfig().HasCompactionPolicy()) {
+        // An explicitly provided impl table compaction policy (e.g. the import keeps erase markers
+        // while the index data is being restored) takes precedence over the base table one
+        result.MutableCompactionPolicy()->CopyFrom(indexTableDesc.GetPartitionConfig().GetCompactionPolicy());
+    } else if (baseTablePartitionConfig.HasNamedCompactionPolicy()) {
         result.SetNamedCompactionPolicy(baseTablePartitionConfig.GetNamedCompactionPolicy());
-    }
-    if (baseTablePartitionConfig.HasCompactionPolicy()) {
+    } else if (baseTablePartitionConfig.HasCompactionPolicy()) {
         result.MutableCompactionPolicy()->CopyFrom(baseTablePartitionConfig.GetCompactionPolicy());
     }
     // skip optional uint64 FollowerCount = 3;

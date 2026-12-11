@@ -124,6 +124,7 @@
 #include <ydb/services/bridge/grpc_service.h>
 #include <ydb/services/cms/grpc_service.h>
 #include <ydb/services/config/grpc_service.h>
+#include <ydb/services/database_management/grpc_service.h>
 #include <ydb/services/dynamic_config/grpc_service.h>
 #include <ydb/services/datastreams/grpc_service.h>
 #include <ydb/services/discovery/grpc_service.h>
@@ -195,6 +196,7 @@
 
 #include <util/charset/wide.h>
 #include <util/folder/dirut.h>
+#include <util/generic/hash_set.h>
 #include <util/system/file.h>
 #include <util/system/getpid.h>
 #include <util/system/hostname.h>
@@ -310,7 +312,7 @@ class TGRpcServersManager : public TActorBootstrapped<TGRpcServersManager> {
     bool Started = false;
     bool StopScheduled = false;
     bool RetiredServersCheckScheduled = false;
-    bool WaitingForDisconnectRequest = false;
+    THashSet<TActorId> DisconnectRequests;
     TDuration WarmupTimeout = TDuration::Zero();
     bool WarmupReceived = false;
 
@@ -361,12 +363,12 @@ public:
         }
     }
 
-    void HandleDisconnectRequestStarted() {
-        WaitingForDisconnectRequest = true;
+    void Handle(TEvGRpcServersManager::TEvDisconnectRequestStarted::TPtr& ev) {
+        DisconnectRequests.insert(ev->Sender);
     }
 
-    void HandleDisconnectRequestFinished() {
-        WaitingForDisconnectRequest = false;
+    void Handle(TEvGRpcServersManager::TEvDisconnectRequestFinished::TPtr& ev) {
+        DisconnectRequests.erase(ev->Sender);
         CheckAndExecuteStop();
     }
 
@@ -385,19 +387,18 @@ public:
     }
 
     void CheckAndExecuteStop() {
-        if (StopScheduled && !WaitingForDisconnectRequest) {
+        if (StopScheduled && DisconnectRequests.empty()) {
             StopScheduled = false;
             Stop();
         }
     }
 
     void Start() {
+        StopScheduled = false;
         if (Started) {
             return;
         }
         Started = true;
-        StopScheduled = false;
-        WaitingForDisconnectRequest = false;
         auto wrapper = GRpcServersWrapper.lock();
         if (!wrapper) {
             return;
@@ -489,8 +490,8 @@ public:
     STRICT_STFUNC(StateFunc,
         hFunc(TEvNodeWardenStorageConfig, Handle)
         hFunc(TEvStop, HandleStop)
-        cFunc(TEvGRpcServersManager::EvDisconnectRequestStarted, HandleDisconnectRequestStarted)
-        cFunc(TEvGRpcServersManager::EvDisconnectRequestFinished, HandleDisconnectRequestFinished)
+        hFunc(TEvGRpcServersManager::TEvDisconnectRequestStarted, Handle)
+        hFunc(TEvGRpcServersManager::TEvDisconnectRequestFinished, Handle)
         hFunc(NKqp::TEvKqpWarmupComplete, HandleWarmupComplete)
         cFunc(EvWarmupTimeout, HandleWarmupTimeout)
         cFunc(TEvents::TSystem::Wakeup, HandleRetiredServersCheck)
@@ -928,6 +929,8 @@ TGRpcServers TKikimrRunner::CreateGRpcServers(const TKikimrRunConfig& runConfig)
         names["cms"] = &hasCms;
         TServiceCfg hasMaintenance = services.empty();
         names["maintenance"] = &hasMaintenance;
+        TServiceCfg hasDatabaseManagement = false;
+        names["database_management"] = &hasDatabaseManagement;
         TServiceCfg hasKesus = services.empty();
         names["locking"] = names["kesus"] = &hasKesus;
         TServiceCfg hasMonitoring = services.empty();
@@ -1234,6 +1237,11 @@ TGRpcServers TKikimrRunner::CreateGRpcServers(const TKikimrRunConfig& runConfig)
         if (hasMaintenance) {
             server.AddService(new NGRpcService::TGRpcMaintenanceService(ActorSystem.Get(), Counters,
                 grpcRequestProxies[0], hasMaintenance.IsRlAllowed()));
+        }
+
+        if (hasDatabaseManagement) {
+            server.AddService(new NGRpcService::TGRpcDatabaseManagementService(ActorSystem.Get(), Counters,
+                grpcRequestProxies[0], hasDatabaseManagement.IsRlAllowed()));
         }
 
         if (hasDiscovery) {

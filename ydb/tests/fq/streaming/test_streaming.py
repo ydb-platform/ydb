@@ -3946,6 +3946,7 @@ FROM `{table_name}`"""
         local_topics: bool = True,
     ) -> None:
         assert not (skip1 and skip2)
+        timeout = plain_or_under_sanitizer(plain=60, sanitized=300)
         base = f"test_slj_local_with_token{local_topics!s:.1}{skip1!s:.1}{skip2!s:.1}"
         usernames = [*map(lambda x: (x * 128) + "@builtin", "ab")]
         inp, out, endpoint = self.get_io_names(kikimr, base, local_topics, entity_name)
@@ -3982,6 +3983,8 @@ FROM `{table_name}`"""
 
         def revoke_permissions(username: str, skip1: bool = False, skip2: bool = False) -> None:
             if not skip1:
+                # Note: revoking only SELECT ROW results in Retrievable error;
+                # Eventually, it fails query, but it takes too much time to complete test
                 kikimr.ydb_client.query(f"""
                     REVOKE SELECT ROW ON {join_table} FROM `{username}`;
                     REVOKE DESCRIBE SCHEMA ON {join_table} FROM `{username}`;
@@ -3992,19 +3995,19 @@ FROM `{table_name}`"""
                     REVOKE DESCRIBE SCHEMA ON {join_table2} FROM `{username}`;
                 """)
 
-        def predicate_revoked(client: YdbClient, skip1: bool, skip2: bool) -> bool:
+        def get_is_revoked(client: YdbClient, skip1: bool, skip2: bool) -> bool:
             def inner():
                 if not skip1:
                     try:
                         client.query(f"SELECT * FROM {join_table}")
                         return False
-                    except (ydb.issues.Unauthorized, ydb.issues.SchemeError):
-                        pass
+                    except (ydb.issues.Unauthorized, ydb.issues.SchemeError, ydb.issues.Aborted) as ex:
+                        logger.debug("expected error: %r", ex)
                 if not skip2:
                     try:
                         client.query(f"SELECT * FROM {join_table2}")
-                    except (ydb.issues.Unauthorized, ydb.issues.SchemeError):
-                        pass
+                    except (ydb.issues.Unauthorized, ydb.issues.SchemeError, ydb.issues.Aborted) as ex:
+                        logger.debug("expected error: %r", ex)
                 # note that ACL propagation wait is still racy and impossible to perform property
                 # (and this sleep is also stupid and insufficient)
                 time.sleep(1)
@@ -4060,13 +4063,13 @@ FROM `{table_name}`"""
         assert wait_for(lambda: query_state()['Status'] == 'RUNNING')
         self.wait_completed_checkpoints(kikimr, query_name)
         revoke_permissions(usernames[0], skip1, skip2)
-        assert wait_for(predicate_revoked(client, skip1, skip2))
+        assert wait_for(get_is_revoked(client, skip1, skip2), timeout_seconds=timeout)
         client.stop()
 
         self.write_stream(["test_data3"], endpoint=endpoint)
 
         # this parts validate that query is fails after revoke
-        def predicate():
+        def query_is_suspended():
             state = query_state()
             logger.debug(state)
             if state['Status'] != 'SUSPENDED':
@@ -4074,12 +4077,12 @@ FROM `{table_name}`"""
             assert 'because it does not exist or you do not have access permissions.' in state['Issues']
             return True
 
-        assert wait_for(predicate, timeout_seconds=60, step_seconds=1), "Query was not suspended on failed lookup"
+        assert wait_for(query_is_suspended, timeout_seconds=timeout, step_seconds=1)
 
         kikimr.ydb_client.query(f"""
             ALTER STREAMING QUERY `{query_name}` SET(RUN=FALSE)
         """)
-        assert wait_for(lambda: query_state()['Status'] == 'STOPPED', timeout_seconds=60, step_seconds=1)
+        assert wait_for(lambda: query_state()['Status'] == 'STOPPED', timeout_seconds=timeout, step_seconds=1)
 
         # this parts validate that query is executed under user that invoked ALTER
 
@@ -4097,7 +4100,7 @@ FROM `{table_name}`"""
         client.query(f"""
             ALTER STREAMING QUERY `{query_name}` SET(RUN=TRUE)
         """)
-        assert wait_for(lambda: query_state()['Status'] == 'RUNNING', timeout_seconds=60, step_seconds=1)
+        assert wait_for(lambda: query_state()['Status'] == 'RUNNING', timeout_seconds=timeout, step_seconds=1)
 
         self.wait_completed_checkpoints(kikimr, query_name)
 
@@ -4106,7 +4109,7 @@ FROM `{table_name}`"""
         assert wait_for(lambda: query_state()['Status'] == 'RUNNING')
         self.wait_completed_checkpoints(kikimr, query_name)
         revoke_permissions(usernames[1], skip1, skip2)
-        assert wait_for(predicate_revoked(client, skip1, skip2))
+        assert wait_for(get_is_revoked(client, skip1, skip2), timeout_seconds=timeout)
         client.stop()
 
         kikimr.ydb_client.query(f"""
@@ -4118,7 +4121,7 @@ FROM `{table_name}`"""
         self.write_stream(["test_data4"], endpoint=endpoint)
 
         # this parts validate that query is fails after revoke
-        assert wait_for(predicate, timeout_seconds=60, step_seconds=1), "Query was not suspended on failed lookup"
+        assert wait_for(query_is_suspended, timeout_seconds=timeout, step_seconds=1)
 
         # and validate query resumed after re-grant
         kikimr.ydb_client.query(f"""
@@ -4128,7 +4131,7 @@ FROM `{table_name}`"""
                 ("TEST_DATA4", "-VALUE-j");
         """)
         grant_permissions(usernames[1])
-        assert wait_for(lambda: query_state()['Status'] == 'RUNNING', timeout_seconds=60, step_seconds=1)
+        assert wait_for(lambda: query_state()['Status'] == 'RUNNING', timeout_seconds=timeout, step_seconds=1)
         assert self.read_stream(1, topic_path=self.output_topic, endpoint=endpoint) == ["test_data4-Value-J-VALUE-j"]
 
         kikimr.ydb_client.query(f"""

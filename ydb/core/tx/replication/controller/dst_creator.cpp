@@ -1,3 +1,4 @@
+#include "dst_scheme_tx_actor.h"
 #include "dst_creator.h"
 #include "logging.h"
 #include "private_events.h"
@@ -63,7 +64,9 @@ bool IsImported(const NKikimrSchemeOp::TTableDescription& table) {
 
 } // anonymous namespace
 
-class TDstCreator: public TActorBootstrapped<TDstCreator> {
+class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
+    friend class TDstSchemeTxActor<TDstCreator>;
+
     bool IsStandby() const {
         return DesiredState == TReplication::EState::Ready;
     }
@@ -425,28 +428,7 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         }
     }
 
-    void AllocateTxId() {
-        WaitingTxId = 0;
-        Send(MakeTxProxyID(), new TEvTxUserProxy::TEvAllocateTxId);
-        Become(&TThis::StateAllocateTxId);
-    }
-
-    STATEFN(StateAllocateTxId) {
-        YDB_LOG_CREATE_CONTEXT(LogPrefix,
-            {"actorState", "StateAllocateTxId"});
-        switch (ev->GetTypeRewrite()) {
-            hFunc(TEvTxUserProxy::TEvAllocateTxIdResult, Handle);
-        default:
-            return StateBase(ev);
-        }
-    }
-
-    void Handle(TEvTxUserProxy::TEvAllocateTxIdResult::TPtr& ev) {
-        YDB_LOG_TRACE("Handle",
-            {"ev", ev->Get()->ToString()});
-
-        TxId = ev->Get()->TxId;
-        PipeCache = ev->Get()->Services.LeaderPipeCache;
+    void OnTxIdAllocated() {
         if (SwitchoverTx.HasAlterTable()) {
             ExecuteSchemeTx(SwitchoverTx);
         } else if (InitialScan || CreatePlaceholder) {
@@ -484,38 +466,7 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         AllocateTxId();
     }
 
-    void ExecuteSchemeTx(const NKikimrSchemeOp::TModifyScheme& tx) {
-        auto ev = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(TxId, SchemeShardId);
-        *ev->Record.AddTransaction() = tx;
-
-        if (Owner) {
-            ev->Record.SetOwner(Owner);
-        }
-
-        Send(PipeCache, new TEvPipeCache::TEvForward(ev.Release(), SchemeShardId, true));
-        Become(&TThis::StateExecuteSchemeTx);
-    }
-
-    STATEFN(StateExecuteSchemeTx) {
-        YDB_LOG_CREATE_CONTEXT(LogPrefix,
-            {"actorState", "StateExecuteSchemeTx"});
-        switch (ev->GetTypeRewrite()) {
-            hFunc(TEvSchemeShard::TEvModifySchemeTransactionResult, Handle);
-            hFunc(TEvSchemeShard::TEvNotifyTxCompletionResult, Handle);
-            hFunc(TEvents::TEvWakeup, Handle);
-        default:
-            return StateBase(ev);
-        }
-    }
-
-    void Handle(TEvSchemeShard::TEvModifySchemeTransactionResult::TPtr& ev) {
-        YDB_LOG_TRACE("Handle",
-            {"ev", ev->Get()->ToString()});
-        const auto& record = ev->Get()->Record;
-        if (record.GetTxId() != TxId) {
-            return;
-        }
-
+    void OnSchemeTxResult(const NKikimrScheme::TEvModifySchemeTransactionResult& record) {
         switch (record.GetStatus()) {
         case NKikimrScheme::StatusAccepted:
             if (!NeedToCheck) {
@@ -559,21 +510,7 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         }
     }
 
-    void SubscribeTx(ui64 txId) {
-        YDB_LOG_DEBUG("Subscribe tx",
-            {"txId", txId});
-        WaitingTxId = txId;
-        Send(PipeCache, new TEvPipeCache::TEvForward(new TEvSchemeShard::TEvNotifyTxCompletion(txId), SchemeShardId));
-    }
-
-    void Handle(TEvSchemeShard::TEvNotifyTxCompletionResult::TPtr& ev) {
-        YDB_LOG_TRACE("Handle",
-            {"ev", ev->Get()->ToString()});
-
-        if (!WaitingTxId || ev->Get()->Record.GetTxId() != WaitingTxId) {
-            return;
-        }
-
+    void OnSchemeTxComplete() {
         if (NeedToCheck) {
             DescribeDstPath();
         } else {
@@ -1172,8 +1109,6 @@ private:
     TString Database;
     TString Owner;
     TTableProfiles TableProfiles;
-    ui64 TxId = 0;
-    ui64 WaitingTxId = 0;
     NKikimrSchemeOp::TModifyScheme TxBody;
     NKikimrSchemeOp::TModifyScheme SwitchoverTx;
     ui64 SwitchoverPathVersion = 0;
@@ -1183,7 +1118,6 @@ private:
         TString Reason;
     };
     std::optional<TRefusal> SwitchoverRefusal;
-    TActorId PipeCache;
     bool NeedToCheck = false;
     bool AssignOwner = false;
     ui64 RetryGeneration = 0;

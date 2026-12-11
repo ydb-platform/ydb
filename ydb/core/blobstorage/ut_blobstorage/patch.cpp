@@ -495,7 +495,7 @@ Y_UNIT_TEST_SUITE(BlobPatching) {
                 }
             }
 
-            UNIT_ASSERT_EQUAL(info->GetQuorumChecker().GetBlobState(layout, {&info->GetTopology()}), TBlobStorageGroupInfo::EBS_FULL);
+            UNIT_ASSERT_EQUAL(TBlobStorageGroupInfo::GetGeometryBlobState(layout, {&info->GetTopology()}), TBlobStorageGroupInfo::EBS_FULL);
         };
 
         for (const TLogoBlobID& id : putBlobs) {

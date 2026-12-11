@@ -21,7 +21,7 @@
 
 #include <util/system/hostname.h>
 
-#define MLOG_D(stream) LOG_DEBUG_S((NMVP::InstanceMVP->ActorSystem), EService::MVP, stream)
+#define YDB_LOG_THIS_FILE_COMPONENT EService::MVP
 
 using namespace NMVP;
 using namespace NActors;
@@ -108,32 +108,44 @@ bool GetCacheOwnership(const TString& id, NMeta::TGetCacheOwnershipCallback cb) 
                                             TString forward = rsParser.ColumnParser(0).GetOptionalUtf8().value();
                                             TInstant deadline = rsParser.ColumnParser(1).GetOptionalTimestamp().value();
                                             if (forward == LocalEndpoint) {
-                                                MLOG_D("GetCacheOwnership(" << id << ") - got data (forward to myself until " << deadline << ")");
+                                                YDB_LOG_DEBUG_CTX((NMVP::InstanceMVP->ActorSystem), "GetCacheOwnership got data (forward to myself until)",
+                                                    {"id", id},
+                                                    {"deadline", deadline});
                                                 cb({.Deadline = deadline});
                                             } else {
-                                                MLOG_D("GetCacheOwnership(" << id << ") - got data (forward to " << forward << " until " << deadline << ")");
+                                                YDB_LOG_DEBUG_CTX((NMVP::InstanceMVP->ActorSystem), "GetCacheOwnership got data (forward to until)",
+                                                    {"id", id},
+                                                    {"forward", forward},
+                                                    {"deadline", deadline});
                                                 cb({.ForwardUrl = forward, .Deadline = deadline});
                                             }
                                         } else {
                                             // no data
-                                            MLOG_D("GetCacheOwnership(" << id << ") - failed to get data");
+                                            YDB_LOG_DEBUG_CTX((NMVP::InstanceMVP->ActorSystem), "GetCacheOwnership failed to get data",
+                                                {"id", id});
                                             cb({});
                                         }
                                     } catch (const std::exception& e) {
                                         // exception
-                                        MLOG_D("GetCacheOwnership(" << id << ") - exception: " << e.what());
+                                        YDB_LOG_DEBUG_CTX((NMVP::InstanceMVP->ActorSystem), "GetCacheOwnership",
+                                            {"id", id},
+                                            {"exception", e.what()});
                                         cb({});
                                     }
                                 } else {
                                     // no result
-                                    MLOG_D("GetCacheOwnership(" << id << ") - failed to get result:\n" << (NYdb::TStatus&)res);
+                                    YDB_LOG_DEBUG_CTX((NMVP::InstanceMVP->ActorSystem), "GetCacheOwnership( - failed to get result:\n",
+                                        {"id", id},
+                                        {"res", (NYdb::TStatus&)res});
                                     cb({});
                                 }
                                 session.Close();
                             });
                     } else {
                         // no session
-                        MLOG_D("GetCacheOwnership(" << id << ") - failed to get session:\n" << (NYdb::TStatus&)res);
+                        YDB_LOG_DEBUG_CTX((NMVP::InstanceMVP->ActorSystem), "GetCacheOwnership( - failed to get session:\n",
+                            {"id", id},
+                            {"res", (NYdb::TStatus&)res});
                         cb({});
                     }
                 });

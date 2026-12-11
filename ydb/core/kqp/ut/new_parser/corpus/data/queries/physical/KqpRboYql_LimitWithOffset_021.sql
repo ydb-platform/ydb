@@ -1,0 +1,1 @@
+PRAGMA YqlSelect = "force"; select a from `/Root/olap` order by a limit 18446744073709551615;

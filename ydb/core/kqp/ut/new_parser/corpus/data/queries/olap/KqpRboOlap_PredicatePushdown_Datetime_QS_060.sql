@@ -1,0 +1,3 @@
+SELECT * FROM `/Root/foo`
+    WHERE
+CAST(dt32 AS Timestamp) <= (CAST('1998-12-01' AS Date32) - Interval("P100D"));

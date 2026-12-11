@@ -1,0 +1,1 @@
+UPSERT INTO G (k) VALUES (1), (2);

@@ -139,6 +139,9 @@ inline constexpr std::string_view kTopicReaderCommitAcknowledged    = "ydb.topic
 inline constexpr std::string_view kTopicReaderPartitionSessionCount = "ydb.topic.reader.partition_session.count";
 inline constexpr std::string_view kTopicReaderCommitOffsetLagMax    = "ydb.topic.reader.commit_offset.lag.max";
 
+inline constexpr std::string_view kTopicReaderReceivedBytes = "ydb.topic.reader.received.bytes";
+inline constexpr std::string_view kTopicReaderSessionErrors = "ydb.topic.reader.session.errors";
+
 } // namespace MetricName
 
 // ---------------------------------------------------------------------------
@@ -159,6 +162,11 @@ inline constexpr std::string_view kTopicReaderCommitOffsetLagMax =
 inline constexpr std::string_view kTopicReaderPartitionSessionCount =
     "Current number of partition sessions assigned to the reader, including sessions awaiting start confirmation or graceful release; terminal readers contribute zero.";
 
+inline constexpr std::string_view kTopicReaderReceivedBytes =
+    "The number of bytes reported by received Topic read responses.";
+inline constexpr std::string_view kTopicReaderSessionErrors =
+    "The number of Topic reader stream errors that lead to recovery or termination.";
+
 } // namespace MetricDescription
 
 // ---------------------------------------------------------------------------
@@ -173,6 +181,9 @@ inline constexpr std::string_view kTimeout   = "{timeout}";
 inline constexpr std::string_view kSession   = "{session}";
 inline constexpr std::string_view kMessage   = "{message}";
 inline constexpr std::string_view kOffset    = "{offset}";
+
+inline constexpr std::string_view kBytes = "By";
+inline constexpr std::string_view kError = "{error}";
 
 } // namespace MetricUnit
 
@@ -194,6 +205,9 @@ inline constexpr std::string_view kDatabase   = "database";
 inline constexpr std::string_view kTopic      = "topic";
 inline constexpr std::string_view kConsumer   = "consumer";
 inline constexpr std::string_view kReaderName = "reader.name";
+
+inline constexpr std::string_view kRetryDecision = "retry_decision";
+inline constexpr std::string_view kStatusCode = "status_code";
 
 } // namespace MetricLabel
 

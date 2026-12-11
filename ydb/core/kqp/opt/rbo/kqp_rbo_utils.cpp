@@ -6,6 +6,15 @@ namespace NKqp {
 
 using namespace NYql;
 
+void FinalizeRoot(TOpRoot& root, TPlanProps&& props) {
+    root.PlanProps = std::move(props);
+    for (const auto& item : IterateSubtreeWithSubplans(&root, root.PlanProps)) {
+        item.Current->BindExpressionPlanProps(&root.PlanProps);
+    }
+    root.RecomputeOutputIUsSubtree();
+    root.ComputeParents();
+}
+
 bool ReferencesUnresolvedSubplan(const TExpression& expr, const TPlanProps& props) {
     return expr.GetRawInputIUs().HasAny(props.Subplans.Bindings());
 }

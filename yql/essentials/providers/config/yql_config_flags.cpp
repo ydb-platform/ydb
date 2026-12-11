@@ -405,7 +405,7 @@ void TConfigFlags::InitFlags() {
     });
 
     AddFlag("UseTableMetaFromGraph", {}, /*system=*/true, /*allowInProjectSettings=*/false, OptionalBoolHandler(&Types_.UseTableMetaFromGraph));
-    AddFlag("FixedPartitionsByKeysBehavior", {}, /*system=*/true, /*allowInProjectSettings=*/false, OptionalBoolHandler(&Types_.FixedPartitionsByKeysBehavior));
+    AddFlag("FixedPartitionsByKeysAndLMapBehavior", {}, /*system=*/true, /*allowInProjectSettings=*/false, OptionalBoolHandler(&Types_.FixedPartitionsByKeysAndLMapBehavior));
 
     AddFlag("DiscoveryMode", {}, /*system=*/false, /*allowInProjectSettings=*/false, BoolHandler(&Types_.DiscoveryMode, /*value=*/true));
 
@@ -861,8 +861,8 @@ bool TConfigFlags::AddFileByUrlImpl(const TStringBuf alias, const TStringBuf url
     }
 
     auto key = TUserDataStorage::ComposeUserDataKey(alias);
-    if (Types_.UserDataStorage->ContainsUserDataBlock(key)) {
-        // Don't overwrite.
+    if (Types_.UserDataStorage->ContainsUserDataBlock(key, /*includeProjectData=*/false)) {
+        // A query file may override a project file.
         return true;
     }
 

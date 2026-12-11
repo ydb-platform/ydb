@@ -1,0 +1,1 @@
+PRAGMA YqlSelect = "force"; PRAGMA Kikimr.OptEnableOlapPushdownAggregate = "true"; select o.a, r.d from (select a, b, c from `/Root/olap` order by c) as o join `/Root/row` as r on o.a = r.a order by o.a, r.d;

@@ -6,12 +6,10 @@
 #include <ydb/core/client/server/msgbus_server_pq_metacache.h>
 #include <ydb/core/cms/console/immediate_controls_configurator.h>
 #include <ydb/core/grpc_services/grpc_request_proxy.h>
+#include <ydb/core/kqp/common/events/script_executions.h>
 #include <ydb/core/kqp/script_executions/common/kqp_script_executions.h>
-#include <ydb/core/kqp/script_executions/table_queries/kqp_script_executions.h>
 #include <ydb/core/testlib/basics/storage.h>
 #include <ydb/core/testlib/test_client.h>
-#include <ydb/core/tx/cdc_aggregator/public/events.h>
-#include <ydb/core/tx/cdc_aggregator/service/service.h>
 #include <ydb/core/tx/replication/service/service.h>
 
 #include <ydb/library/aws_init/aws.h>
@@ -586,9 +584,6 @@ private:
             const auto replication =
                 GetRuntime()->Register(NKikimr::NReplication::CreateReplicationService(), node, userPool, NActors::TMailboxType::HTSwap);
             GetRuntime()->RegisterService(NKikimr::NReplication::MakeReplicationServiceId(nodeId), replication, node);
-            const auto cdc =
-                GetRuntime()->Register(NKikimr::NCdcAggregator::CreateCdcAggregatorService(), node, userPool, NActors::TMailboxType::HTSwap);
-            GetRuntime()->RegisterService(NKikimr::NCdcAggregator::MakeCdcAggregatorServiceId(nodeId), cdc, node);
 
             // The basic runtime can send its control subscription before the tenant dispatcher exists.
             GetRuntime()->Register(NKikimr::NConsole::CreateImmediateControlsConfigurator(
@@ -764,16 +759,12 @@ public:
         const auto executionId = NKikimr::NKqp::ScriptExecutionIdFromOperation(operation, error);
         Y_ENSURE(executionId, error);
 
-        ui32 nodeIndex = GetNodeIndexForDatabase(database);
-        NActors::TActorId edgeActor = GetRuntime()->AllocateEdgeActor(nodeIndex);
-        auto rowsLimit = Settings_.AppConfig.GetQueryServiceConfig().GetScriptResultRowsLimit();
-        auto sizeLimit = Settings_.AppConfig.GetQueryServiceConfig().GetScriptResultSizeLimit();
-        NActors::IActor* fetchActor = NKikimr::NKqp::CreateGetScriptExecutionResultActor(
-            edgeActor, GetDatabasePath(database), *executionId, userSID, resultSetId, 0, rowsLimit, sizeLimit, TInstant::Max());
+        const auto& config = Settings_.AppConfig.GetQueryServiceConfig();
+        auto event = MakeHolder<NKikimr::NKqp::TEvFetchScriptResultsRequest>(GetDatabasePath(database), *executionId, userSID, resultSetId,
+            /* offset */ 0, config.GetScriptResultRowsLimit(), config.GetScriptResultSizeLimit(), TInstant::Max());
 
-        GetRuntime()->Register(fetchActor, nodeIndex, GetRuntime()->GetAppData(nodeIndex).UserPoolId);
-
-        return GetRuntime()->GrabEdgeEvent<NKikimr::NKqp::TEvFetchScriptResultsResponse>(edgeActor);
+        return RunKqpProxyRequest<NKikimr::NKqp::TEvFetchScriptResultsRequest, NKikimr::NKqp::TEvFetchScriptResultsResponse>(
+            std::move(event), database);
     }
 
     NKikimr::NKqp::TEvForgetScriptExecutionOperationResponse::TPtr ForgetScriptExecutionOperationRequest(

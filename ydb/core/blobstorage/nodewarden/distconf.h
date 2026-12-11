@@ -723,8 +723,9 @@ namespace NKikimr::NStorage {
         void ProcessProposeStorageConfig(const TEvGather::TProposeStorageConfig& response);
         bool UsesConfigBallot(const NKikimrBlobStorage::TStorageConfig& base) const;
         bool HasPreparedBallot() const;
-        std::vector<TSuccessfulDisk> GetProposalAcks(const TEvGather::TProposeStorageConfig& response,
-            const NKikimrBlobStorage::TStorageConfig& config, bool commit, const NKikimrBlobStorage::TConfigBallot* ballot);
+        bool CheckProposalResponse(const TEvGather::TProposeStorageConfig& response, const NKikimrBlobStorage::TStorageConfig& config,
+            const NKikimrBlobStorage::TConfigBallot* ballot);
+        static std::vector<TSuccessfulDisk> GetProposalAcks(const TEvGather::TProposeStorageConfig& response, bool commit);
         void IssuePropositionScatter(std::span<const TNodeIdentifier> targets);
         void CompleteProposition(std::vector<TSuccessfulDisk> successfulDisks);
         struct TPrepareConfigResult {

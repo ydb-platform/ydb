@@ -1957,6 +1957,23 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
                 const auto empty = runtime.GrabEdgeEventRethrow<NStorage::TEvNodeWardenReadMetadataResult>(edge, TDuration::Seconds(30));
                 UNIT_ASSERT(empty && empty->Get()->Outcome == NPDisk::EPDiskMetadataOutcome::NO_METADATA);
                 write(new TWrite(path, initial));
+                const auto checkForeignCheckpoints = [&] {
+                    for (bool differentAssembly : {false, true}) {
+                        auto parent = published.GetCommittedStorageConfig();
+                        parent.MutableSelfManagementConfig()->SetEnabled(true);
+                        parent.MutableSelfManagementConfig()->SetEnableDistconfCommitBarrier(true);
+                        if (differentAssembly) {
+                            parent.SetSelfAssemblyUUID("other-assembly");
+                        } else {
+                            parent.SetClusterUUID("other-cluster");
+                        }
+                        NStorage::TDistributedConfigKeeper::UpdateFingerprint(&parent);
+                        TPDiskMetadataRecord foreign;
+                        *foreign.MutableCommittedStorageConfig() = successor(parent);
+                        write(new TWrite(path, std::move(foreign), true), true);
+                    }
+                };
+                checkForeignCheckpoints();
                 for (ui64 generation : {40, 41, 42}) {
                     auto oversized = initial;
                     auto* config = oversized.MutableCommittedStorageConfig();
@@ -1977,6 +1994,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
                 auto previous = promise;
                 previous.SetRound(7);
                 write(new TWrite(path, previous, std::nullopt));
+                checkForeignCheckpoints();
                 TBlockEvents<NPDisk::TEvWriteMetadata> delayed(runtime,
                     [](const auto& ev) { return ev->Get()->ExpectedMetadata.has_value(); });
                 const auto attempt = runtime.AllocateEdgeActor();

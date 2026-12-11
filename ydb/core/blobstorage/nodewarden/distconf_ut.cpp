@@ -6440,6 +6440,71 @@ selector_config: []
         }
     }
 
+    Y_UNIT_TEST(ReplaceActivatesVotingAcrossQuorumTurnover) {
+        using TResult = NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult;
+        TCommitConfirmationFixture fixture(true);
+        fixture.UseMirror3dcGroup();
+        fixture.State.RequiredRootNodeId = 1;
+        auto& runtime = fixture.Runtime;
+        TActorId edge;
+        std::optional<TResult> response;
+        bool missedPrepare = false;
+        runtime.FilterFunction = [&](ui32 node, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->Sender.NodeId() == 3 && ev->GetTypeRewrite() == NStorage::TEvNodeConfigGather::EventType) {
+                const auto& gather = ev->Get<NStorage::TEvNodeConfigGather>()->Record;
+                if (gather.HasPrepareStorageConfig()) {
+                    const auto& prepare = gather.GetPrepareStorageConfig();
+                    missedPrepare |= !prepare.GroupsSize() && ActorIdFromProto(prepare.GetBallot().GetRootId()).NodeId() == 2;
+                }
+            }
+            return !HandleReplaceEvent(runtime, node, *ev, edge, response);
+        };
+        Y_DEFER { runtime.FilterFunction = {}; };
+        fixture.Start();
+        runtime.StopNode(3);
+
+        auto voting = fixture.Config;
+        voting.MutableSelfManagementConfig()->SetEnableDistconfCommitBarrier(true);
+        auto replace = [&](ui32 root, ui64 version) {
+            auto request = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
+            auto* command = request->Record.MutableReplaceStorageConfig();
+            command->SetYAML(fixture.MakeReplacementYaml(voting, version, "mirror-3-dc", version == 0));
+            command->SetSkipConsoleValidation(true);
+            response.reset();
+            edge = runtime.AllocateEdgeActor(root);
+            runtime.Send(new IEventHandle(fixture.Keepers[root - 1], edge, request.release()), root);
+            UNIT_ASSERT(SimUntil(runtime, [&] { return response.has_value(); }, TDuration::Seconds(30), root));
+            UNIT_ASSERT_C(response->GetStatus() == TResult::OK, response->ShortDebugString());
+        };
+        replace(1, 0);
+        UNIT_ASSERT(SimUntil(runtime, [&] {
+            return NStorage::IsVotingConfig(fixture.Metadata(1).GetCommittedStorageConfig())
+                && NStorage::IsVotingConfig(fixture.Metadata(2).GetCommittedStorageConfig());
+        }));
+        const auto activated = fixture.Metadata(2).GetCommittedStorageConfig();
+        UNIT_ASSERT_VALUES_EQUAL(activated.GetGeneration(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Metadata(3).GetCommittedStorageConfig().GetFingerprint(), fixture.Config.GetFingerprint());
+
+        runtime.StopNode(1);
+        fixture.State.RequiredRootNodeId = 2;
+        runtime.StartNode(3);
+        fixture.Keepers[2] = RegisterKeeper(runtime, fixture.Config, 3, fixture.State);
+        UNIT_ASSERT_C(SimUntil(runtime, [&] {
+            const auto& disk = fixture.Metadata(3);
+            return disk.HasPromisedBallot() && ActorIdFromProto(disk.GetPromisedBallot().GetRootId()) == fixture.Keepers[1]
+                && disk.GetCommittedStorageConfig().GetFingerprint() == activated.GetFingerprint();
+        }, TDuration::Seconds(90), 2), "new root could not prepare the node that missed activation");
+        UNIT_ASSERT(missedPrepare);
+
+        replace(2, 1);
+        UNIT_ASSERT(SimUntil(runtime, [&] {
+            const auto& left = fixture.Metadata(2).GetCommittedStorageConfig();
+            const auto& right = fixture.Metadata(3).GetCommittedStorageConfig();
+            return left.GetGeneration() == 3 && left.GetFingerprint() == right.GetFingerprint()
+                && left.GetPrevConfig().GetFingerprint() == activated.GetFingerprint();
+        }, TDuration::Seconds(30), 2));
+    }
+
     Y_UNIT_TEST(RepeatedVotingReplaceConfirmsCommitBeforeCheckpoints) {
         using TWrite = NStorage::TEvNodeWardenWriteMetadata;
         using TWriteResult = NStorage::TEvNodeWardenWriteMetadataResult;
@@ -11119,6 +11184,108 @@ selector_config: []
             UNIT_ASSERT_VALUES_EQUAL(before->RingGroups[0].Rings[i].Replicas,
                 after->RingGroups[0].Rings[i].Replicas);
         }
+    }
+
+    Y_UNIT_TEST(VotingReassignReturnsVSlotsAfterOldDisksFail) {
+        using TWrite = NStorage::TEvNodeWardenWriteMetadata;
+        using TWriteResult = NStorage::TEvNodeWardenWriteMetadataResult;
+        using TResult = NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult;
+        TCommitConfirmationFixture fixture(true, 9);
+        fixture.State.RequiredRootNodeId = 1;
+        fixture.Config = MakeStorageConfig(9, 1, {1, 2, 3, 4, 5, 6, 7, 8}, TBlobStorageGroupType::Erasure4Plus2Block);
+        fixture.Config.MutableSelfManagementConfig()->SetEnabled(true);
+        fixture.Config.MutableSelfManagementConfig()->SetPDiskType(NKikimrBlobStorage::ROT);
+        NKikimrBlobStorage::TBaseConfig base;
+        for (auto& node : *fixture.Config.MutableAllNodes()) {
+            const ui32 id = node.GetNodeId();
+            node.MutableLocation()->SetDataCenter("dc-1");
+            node.MutableLocation()->SetRack("rack-" + std::to_string(id));
+            auto *host = base.AddNode();
+            host->SetNodeId(id);
+            host->SetConnected(true);
+            auto *disk = base.AddPDisk();
+            disk->SetNodeId(id);
+            disk->SetPDiskId(1);
+            disk->SetPath("/dev/disk" + std::to_string(id) + "_1");
+            disk->SetGuid(id * 1000 + 1);
+            disk->SetType(NKikimrBlobStorage::ROT);
+            disk->SetDriveStatus(NKikimrBlobStorage::ACTIVE);
+            disk->SetDecommitStatus(NKikimrBlobStorage::DECOMMIT_NONE);
+        }
+        EnableCommitBarrier(fixture);
+        auto& runtime = fixture.Runtime;
+        TActorId edge;
+        std::optional<TResult> response;
+        std::set<ui32> polled;
+        bool holdCommit = true;
+        std::unique_ptr<IEventHandle> targetCommit;
+        runtime.FilterFunction = [&](ui32 node, std::unique_ptr<IEventHandle>& ev) {
+            SetMetadataDiskGuid(node, *ev);
+            if (edge && CaptureInvokeResult(*ev, edge, response)) {
+                return false;
+            }
+            if (ev->GetTypeRewrite() == TEvBlobStorage::TEvVStatus::EventType) {
+                polled.insert(node);
+                const auto id = VDiskIDFromVDiskID(ev->Get<TEvBlobStorage::TEvVStatus>()->Record.GetVDiskID());
+                auto result = std::make_unique<TEvBlobStorage::TEvVStatusResult>(NKikimrProto::OK, id, true, true, false, 1);
+                runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, result.release(), 0, ev->Cookie), node);
+                return false;
+            }
+            if (ev->GetTypeRewrite() == NStorage::TEvNodeWardenQueryBaseConfig::EventType) {
+                auto result = std::make_unique<NStorage::TEvNodeWardenBaseConfig>();
+                result->BaseConfig = base;
+                runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, result.release()), node);
+                return false;
+            }
+            if (ev->GetTypeRewrite() == TWrite::EventType) {
+                const auto& write = *ev->Get<TWrite>();
+                if (write.Vote && write.Vote->Config && write.Vote->Config->GetGeneration() == 2) {
+                    UNIT_ASSERT_VALUES_EQUAL(polled.size(), 8u);
+                    if (node <= 3) {
+                        runtime.Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(),
+                            new TWriteResult(write, std::nullopt, NPDisk::EPDiskMetadataOutcome::ERROR), 0, ev->Cookie), node);
+                        return false;
+                    }
+                    if (node == 9 && write.Vote->Commit && holdCommit) {
+                        targetCommit = std::move(ev);
+                        return false;
+                    }
+                }
+            }
+            return true;
+        };
+        Y_DEFER { runtime.FilterFunction = {}; };
+        fixture.Start();
+        RegisterStaticTestVDisks(runtime, fixture.Config);
+        const auto root = fixture.Root();
+        auto fresh = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
+        fresh->Record.MutableQueryConfig()->SetRequireFresh(true);
+        InvokeKeeper(runtime, root, std::move(fresh));
+        auto request = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
+        auto *reassign = request->Record.MutableReassignGroupDisk();
+        VDiskIDFromVDiskID(TVDiskID(TGroupId::Zero(), 1, 0, 0, 0), reassign->MutableVDiskId());
+        reassign->MutablePDiskId()->SetNodeId(9);
+        reassign->MutablePDiskId()->SetPDiskId(1);
+        edge = runtime.AllocateEdgeActor(1);
+        runtime.Send(new IEventHandle(root, edge, request.release()), 1);
+        UNIT_ASSERT(SimUntil(runtime, [&] { return targetCommit || response; }));
+        UNIT_ASSERT_C(targetCommit && !response, (response ? response->ShortDebugString() : "missing target commit"));
+        const auto& proposed = *targetCommit->Get<TWrite>()->Vote->Config;
+        const std::vector<ui32> healthy{4, 5, 6, 7, 8, 9};
+        UNIT_ASSERT(!HasTestConfigQuorum(fixture.Config, healthy));
+        UNIT_ASSERT(HasTestConfigQuorum(proposed, healthy));
+        UNIT_ASSERT_VALUES_EQUAL(fixture.State.NodeWardenConfigs.at(1)->GetGeneration(), 1u);
+        holdCommit = false;
+        runtime.Send(targetCommit.release(), 9);
+        UNIT_ASSERT(SimUntil(runtime, [&] { return response.has_value(); }));
+        UNIT_ASSERT_C(response->GetStatus() == TResult::OK, response->ShortDebugString());
+        const auto& result = response->GetReassignGroupDisk();
+        UNIT_ASSERT_VALUES_EQUAL(result.GetSourceSlotId().GetNodeId(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetSourceSlotId().GetPDiskId(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetSourceSlotId().GetVSlotId(), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetTargetSlotId().GetNodeId(), 9u);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetTargetSlotId().GetPDiskId(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetTargetSlotId().GetVSlotId(), 1u);
     }
 
     Y_UNIT_TEST(ReassignVDiskStatusTimeoutReleasesQueue) {

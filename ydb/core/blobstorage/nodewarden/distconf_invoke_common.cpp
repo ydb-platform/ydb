@@ -136,6 +136,9 @@ namespace NKikimr::NStorage {
             }
             auto prepared = Self->GetPreparedConfig(*base, ballot, response);
             if (prepared.Error) {
+                if (Self->LocalCommittedStorageConfig) {
+                    InvokeOtherActor(*Self, &TDistributedConfigKeeper::FanOutReversePush, Self->LocalCommittedStorageConfig.get(), true);
+                }
                 throw TExNoQuorum() << prepared.Error;
             }
             const auto checkpoint = prepared.Checkpoint;
@@ -152,13 +155,15 @@ namespace NKikimr::NStorage {
             request->SetCommit(true);
             IssueScatterTask(std::move(commit), [this, current, ballot, prepared = std::move(prepared)](TEvGather *res) {
                 const auto& checkpoint = prepared.Checkpoint;
-                if (!current() || !res->HasProposeStorageConfig() || Self->IsBelowKnownAppliedConfig(*checkpoint)) {
+                const auto& response = res->GetProposeStorageConfig();
+                if (!current() || !res->HasProposeStorageConfig() || Self->IsBelowKnownAppliedConfig(*checkpoint)
+                        || !Self->CheckProposalResponse(response, *checkpoint, &ballot)) {
                     throw TExRace() << "Configuration changed during ballot recovery";
                 }
-                auto acks = Self->GetProposalAcks(res->GetProposeStorageConfig(), *checkpoint, true, &ballot);
                 if (prepared.Accepted) {
                     return RecoverAcceptedConfig(ballot, prepared);
                 }
+                auto acks = Self->GetProposalAcks(response, true);
                 if (acks.empty() || !HasConfigQuorum(*checkpoint, acks, TBridgePileId(), *Self->Cfg)) {
                     throw TExNoQuorum() << "No quorum for the recovered checkpoint";
                 }

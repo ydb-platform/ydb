@@ -12,10 +12,19 @@ from unittest import mock
 
 WORKFLOWS = Path(__file__).resolve().parents[2] / "workflows"
 PROBE = re.compile(r"^ +python3 -(?: --export-fetch-url)? <<'PY'\n(.*?)^ +PY$", re.M | re.S)
+SWITCH = re.compile(
+    r'^ +cd "\$\{RUNNER_TEMP\}"\n(?:^ .*\n)*?^ +fi\n',
+    re.M,
+)
 
 
 def probe_source(workflow):
     source, = PROBE.findall(workflow.read_text())
+    return textwrap.dedent(source)
+
+
+def switch_source(workflow):
+    source, = SWITCH.findall(workflow.read_text())
     return textwrap.dedent(source)
 
 
@@ -35,6 +44,14 @@ class ProbeTest(unittest.TestCase):
         for name in ("cherry_pick_v2", "collect_analytics_fast", "rebase", "run_tests"):
             with self.subTest(workflow=name):
                 self.assertEqual(probe_source(WORKFLOWS / f"{name}.yml"), expected)
+
+    def test_workflows_embed_the_same_switch(self):
+        expected = switch_source(workflow)
+        self.assertIn('cd "${RUNNER_TEMP}"', expected)
+        self.assertIn("GH_FETCH_PROXY_URL=", expected)
+        for name in ("cherry_pick_v2", "collect_analytics_fast", "rebase", "run_tests"):
+            with self.subTest(workflow=name):
+                self.assertEqual(switch_source(WORKFLOWS / f"{name}.yml"), expected)
 
     def sample(self, frames, git_progress=b""):
         timestamps, sizes, statuses = zip(*frames)
@@ -106,7 +123,7 @@ class ProbeTest(unittest.TestCase):
             ("unmeasured direct", [quick], False),
             ("slow with faster proxy", [slow, fast], True),
             ("slow with equally slow proxy", [slow, slow], False),
-            ("slow with unmeasured proxy", [slow, quick], False),
+            ("slow with unmeasured proxy", [slow, quick], True),
             ("stalled with working proxy", [stalled, slow], True),
             ("failed with working proxy", [failed, quick], True),
             ("both failed", [failed, failed], False),

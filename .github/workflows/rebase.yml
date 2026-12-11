@@ -296,8 +296,8 @@ jobs:
               use_proxy = False
               if direct.failed or (direct.bps is not None and direct.bps < MIN_DIRECT_BPS):
                   proxy = probe(["-c", f"{rewrite}=https://github.com/"])
-                  # A completed but unmeasured proxy is usable only if the direct route failed.
-                  use_proxy = not proxy.failed and (direct.failed or (proxy.bps is not None and proxy.bps > direct.bps))
+                  # A completed but unmeasured proxy is treated as faster than a measured-slow direct route.
+                  use_proxy = not proxy.failed and (direct.failed or proxy.bps is None or proxy.bps > direct.bps)
               report("proxy", proxy)
               print(f"use_proxy={str(use_proxy).lower()}")
               with open(os.environ["GITHUB_ENV"], "a") as env:
@@ -341,6 +341,18 @@ jobs:
           GH_PROXY_URL: ${{ vars.GH_PROXY_URL }}
         shell: bash
         run: |
+          cd "${RUNNER_TEMP}"
+          workspace="${GITHUB_WORKSPACE}"
+          # Timed-out actions/checkout can leave git alive after the Node step dies.
+          for name in git git-remote-http git-remote-https git-index-pack; do
+            for pid in $(pgrep -x "$name" || true); do
+              cwd=$(readlink -f "/proc/$pid/cwd" 2>/dev/null || true)
+              case "$cwd" in
+                "$workspace"|"$workspace"/*) kill -9 "$pid" 2>/dev/null || true ;;
+              esac
+            done
+          done
+          find "$workspace" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
           if [[ "${GH_PROXY_USED:-}" == true ]]; then
             echo "Retrying checkout directly from GitHub"
             printf 'GIT_CONFIG_COUNT=0\nGH_PROXY_USED=false\nGH_FETCH_PROXY_URL=\n' >> "$GITHUB_ENV"

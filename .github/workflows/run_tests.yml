@@ -124,6 +124,24 @@ jobs:
           PULL_REQUEST_NUMBER: '${{ inputs.pull_number }}'
           GITHUB_TOKEN: '${{ github.token }}'
         run: |
+          # Pin every checkout ref to a GitHub SHA so proxy retry cannot serve a stale tip.
+          resolve_ref_to_sha() {
+            local ref="$1" encoded sha
+            if [[ "$ref" =~ ^[0-9a-fA-F]{40}$ ]]; then
+              echo "$ref"
+              return 0
+            fi
+            encoded=$(jq -nr --arg r "$ref" '$r|@uri')
+            sha=$(curl --retry 5 --retry-all-errors --retry-delay 10 --fail --show-error -s \
+              -H "Authorization: token $GITHUB_TOKEN" \
+              "https://api.github.com/repos/ydb-platform/ydb/commits/${encoded}" | jq -r '.sha')
+            if [ -z "$sha" ] || [ "$sha" = "null" ]; then
+              echo "Failed to resolve ref to SHA: $ref" >&2
+              return 1
+            fi
+            echo "$sha"
+          }
+
           # Check if branches parameter was passed from calling workflow
           if [[ -n "$CALLED_BRANCHES" ]]; then
             echo "Branches parameter provided from calling workflow: $CALLED_BRANCHES"
@@ -169,8 +187,10 @@ jobs:
                   echo "Failed to get merge commit for PR $PULL_REQUEST_NUMBER, discarding"
                 fi
               else
-                # Just add the branch as-is
-                processed_branches+=("\"$branch\"")
+                SHA=$(resolve_ref_to_sha "$branch") || exit 1
+                echo "Resolved $branch to $SHA"
+                processed_branches+=("\"$SHA\"")
+                branch_name_map=$(echo "$branch_name_map" | jq -c --arg sha "$SHA" --arg name "$branch" '. + {($sha): $name}')
               fi
             done
 
@@ -187,9 +207,18 @@ jobs:
             echo "pr_number_map=$pr_number_map_compact" >> $GITHUB_OUTPUT
             echo "Created pr_number_map: $pr_number_map_compact"
           elif [[ -n "$BRANCHES_CONFIG_PATH" ]]; then
-            echo "branch_array=$(jq -c "." "$BRANCHES_CONFIG_PATH")" >> $GITHUB_OUTPUT
-            # No mapping for branches from config file - use branches as-is for test history
-            echo "branch_name_map={}" >> $GITHUB_OUTPUT
+            processed_branches=()
+            branch_name_map="{}"
+            while IFS= read -r branch; do
+              [ -z "$branch" ] && continue
+              SHA=$(resolve_ref_to_sha "$branch") || exit 1
+              echo "Resolved $branch to $SHA"
+              processed_branches+=("\"$SHA\"")
+              branch_name_map=$(echo "$branch_name_map" | jq -c --arg sha "$SHA" --arg name "$branch" '. + {($sha): $name}')
+            done < <(jq -r '.[]' "$BRANCHES_CONFIG_PATH")
+            branch_array=$(IFS=, ; echo "[${processed_branches[*]}]")
+            echo "branch_array=$branch_array" >> $GITHUB_OUTPUT
+            echo "branch_name_map=$(echo "$branch_name_map" | jq -c .)" >> $GITHUB_OUTPUT
             echo "pr_number_map={}" >> $GITHUB_OUTPUT
           elif [[ -n "$PULL_REQUEST_NUMBER" ]] && [[ $PULL_REQUEST_NUMBER =~ ^[0-9]+$ ]]; then
             PR_DATA=$(curl --retry 5 --retry-all-errors --retry-delay 10 --fail --show-error -s -H "Authorization: token $GITHUB_TOKEN" \
@@ -216,10 +245,12 @@ jobs:
             fi
           else
             # If no branches specified, this is a direct workflow_dispatch run
-            echo "No branches specified, using current branch: ${{ github.ref_name }}"
-            echo "branch_array=[\"${{ github.ref_name }}\"]" >> $GITHUB_OUTPUT
-            # No mapping for direct workflow_dispatch - use branch as-is for test history
-            echo "branch_name_map={}" >> $GITHUB_OUTPUT
+            REF="${{ github.ref_name }}"
+            SHA=$(resolve_ref_to_sha "$REF") || exit 1
+            echo "No branches specified, using current branch: $REF -> $SHA"
+            echo "branch_array=[\"$SHA\"]" >> $GITHUB_OUTPUT
+            branch_name_map=$(jq -c -n --arg sha "$SHA" --arg name "$REF" '{($sha): $name}')
+            echo "branch_name_map=$branch_name_map" >> $GITHUB_OUTPUT
             echo "pr_number_map={}" >> $GITHUB_OUTPUT
           fi
           
@@ -428,8 +459,8 @@ jobs:
               use_proxy = False
               if direct.failed or (direct.bps is not None and direct.bps < MIN_DIRECT_BPS):
                   proxy = probe(["-c", f"{rewrite}=https://github.com/"])
-                  # A completed but unmeasured proxy is usable only if the direct route failed.
-                  use_proxy = not proxy.failed and (direct.failed or (proxy.bps is not None and proxy.bps > direct.bps))
+                  # A completed but unmeasured proxy is treated as faster than a measured-slow direct route.
+                  use_proxy = not proxy.failed and (direct.failed or proxy.bps is None or proxy.bps > direct.bps)
               report("proxy", proxy)
               print(f"use_proxy={str(use_proxy).lower()}")
               with open(os.environ["GITHUB_ENV"], "a") as env:
@@ -467,9 +498,21 @@ jobs:
           GH_PROXY_URL: ${{ vars.GH_PROXY_URL }}
         shell: bash
         run: |
+          cd "${RUNNER_TEMP}"
+          workspace="${GITHUB_WORKSPACE}"
+          # Timed-out actions/checkout can leave git alive after the Node step dies.
+          for name in git git-remote-http git-remote-https git-index-pack; do
+            for pid in $(pgrep -x "$name" || true); do
+              cwd=$(readlink -f "/proc/$pid/cwd" 2>/dev/null || true)
+              case "$cwd" in
+                "$workspace"|"$workspace"/*) kill -9 "$pid" 2>/dev/null || true ;;
+              esac
+            done
+          done
+          find "$workspace" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
           if [[ "${GH_PROXY_USED:-}" == true ]]; then
             echo "Retrying checkout directly from GitHub"
-            printf 'GIT_CONFIG_COUNT=0\nGH_PROXY_USED=false\n' >> "$GITHUB_ENV"
+            printf 'GIT_CONFIG_COUNT=0\nGH_PROXY_USED=false\nGH_FETCH_PROXY_URL=\n' >> "$GITHUB_ENV"
           else
             echo "Retrying checkout through the GitHub proxy"
             {
@@ -477,6 +520,7 @@ jobs:
               echo "GH_PROXY_USED=true"
               printf 'GIT_CONFIG_KEY_0=url.%s/https://github.com/.insteadOf\n' "${GH_PROXY_URL%/}"
               echo "GIT_CONFIG_VALUE_0=https://github.com/"
+              printf 'GH_FETCH_PROXY_URL=%s\n' "${GH_PROXY_URL%/}"
             } >> "$GITHUB_ENV"
           fi
       - name: Retry checkout

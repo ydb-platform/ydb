@@ -4,7 +4,6 @@
 #include <ydb/core/kqp/provider/yql_kikimr_gateway.h>
 #include <ydb/core/protos/config.pb.h>
 #include <ydb/core/protos/kqp.pb.h>
-#include <ydb/core/protos/table_service_config.pb.h>
 #include <ydb/core/scheme/scheme_pathid.h>
 #include <ydb/core/testlib/actor_helpers.h>
 #include <ydb/library/formats/arrow/protos/accessor.pb.h>
@@ -528,25 +527,19 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
         addExpression("d", "Uint64", "RandomNumber(1) * 0ul + 42ul", true, true);
         addExpression("s", "Uint64", "key + 1ul", true, false);
         addExpression("v", "Uint64", "key + 2ul", false, false);
-        // Existing definitions may use functions excluded by current DEFAULT DDL checks.
-        addExpression("legacy", "String", "CurrentLanguageVersion() || CAST(RandomNumber(1) * 0ul AS String)", true, true);
-        addExpression("null_if", "Uint64", "NullIf(RandomNumber(1), 0ul)", true, true);
 
         Ydb::Table::CreateTableRequest scheme;
         NKikimrMiniKQL::TType splitKeyType;
         FillColumnDescription(scheme, splitKeyType, source);
         scheme.add_primary_key("key");
         UNIT_ASSERT(scheme.columns(1).has_default_from_expression());
-        UNIT_ASSERT_VALUES_EQUAL(scheme.columns(2).generated_from_expression().mode(), Ydb::Table::GeneratedExpression::MODE_STORED);
-        UNIT_ASSERT_VALUES_EQUAL(scheme.columns(3).generated_from_expression().mode(), Ydb::Table::GeneratedExpression::MODE_VIRTUAL);
+        UNIT_ASSERT(scheme.columns(2).generated_from_expression().mode() == Ydb::Table::GeneratedExpression::MODE_STORED);
+        UNIT_ASSERT(scheme.columns(3).generated_from_expression().mode() == Ydb::Table::GeneratedExpression::MODE_VIRTUAL);
 
-        NKikimrSchemeOp::TModifyScheme restored;
+        NKikimrSchemeOp::TTableDescription table;
         auto status = Ydb::StatusIds::SUCCESS;
         TString error;
-        NKikimrConfig::TTableServiceConfig config;
-        config.SetDefaultLangVer(202504);
-        UNIT_ASSERT_C(FillTableDescription(restored, scheme, TTableProfiles{}, status, error, false, &config), error);
-        const auto& table = restored.GetCreateTable();
+        UNIT_ASSERT_C(FillColumnDescription(table, scheme.columns(), status, error, /*allowExpressions=*/true), error);
         UNIT_ASSERT_VALUES_EQUAL(table.ColumnsSize(), source.ColumnsSize());
         for (ui32 i = 1; i < table.ColumnsSize(); ++i) {
             const auto& expected = source.GetColumns(i).GetDefaultFromExpression();
@@ -555,34 +548,7 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
             UNIT_ASSERT_VALUES_EQUAL(actual.GetStored(), expected.GetStored());
             UNIT_ASSERT_VALUES_EQUAL(actual.GetWritable(), expected.GetWritable());
             UNIT_ASSERT_VALUES_EQUAL(actual.GetExprTextVersion(), expected.GetExprTextVersion());
-            UNIT_ASSERT_VALUES_EQUAL(actual.DependencyColumnNamesSize(), expected.DependencyColumnNamesSize());
-            if (!expected.GetWritable()) {
-                UNIT_ASSERT_VALUES_EQUAL(actual.GetDependencyColumnNames(0), "key");
-            }
         }
-    }
-
-    Y_UNIT_TEST_TWIN(InvalidDefaultExpressionInTableSchema, NullableExpression) {
-        TActorSystemStub actorSystem;
-        actorSystem.AppData.FeatureFlags.SetEnableNotNullColumns(true);
-
-        Ydb::Table::CreateTableRequest scheme;
-        auto& column = *scheme.add_columns();
-        column.set_name("key");
-        column.mutable_type()->set_type_id(Ydb::Type::UINT64);
-        column.mutable_default_from_expression()->set_expression(NullableExpression
-            ? "IF(RandomNumber(1) = 0ul, 1ul, NULL)"
-            : "ListLength(RandomNumber(2))");
-        scheme.add_primary_key("key");
-
-        NKikimrSchemeOp::TModifyScheme restored;
-        auto status = Ydb::StatusIds::SUCCESS;
-        TString error;
-        UNIT_ASSERT(!FillTableDescription(restored, scheme, TTableProfiles{}, status, error, false));
-        UNIT_ASSERT_VALUES_EQUAL(status, Ydb::StatusIds::BAD_REQUEST);
-        UNIT_ASSERT_STRING_CONTAINS(error, NullableExpression
-            ? "expression can evaluate to NULL"
-            : "Expected (optional) list or dict type");
     }
 
     Y_UNIT_TEST_TWIN(PublicColumnExpressionsRejected, Generated) {

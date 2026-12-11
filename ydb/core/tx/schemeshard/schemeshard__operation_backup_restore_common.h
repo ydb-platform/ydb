@@ -731,8 +731,7 @@ public:
         }
 
         if (TxType == TTxState::TxBackup && context.SS->Tables.contains(path.Base()->PathId)
-            && (!AppData()->FeatureFlags.GetEnableBackupAndReplicationColumnExpressions()
-                || !(Transaction.GetBackup().HasS3Settings() || Transaction.GetBackup().HasFSSettings())))
+            && !Transaction.GetBackup().HasS3Settings() && !Transaction.GetBackup().HasFSSettings())
         {
             TTableInfo::TPtr table = context.SS->Tables.at(path.Base()->PathId);
             for (const auto& [_, column] : table->Columns) {

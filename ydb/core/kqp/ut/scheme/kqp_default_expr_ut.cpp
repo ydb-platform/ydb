@@ -3,12 +3,14 @@
 #include <ydb/core/cms/console/console.h>
 #include <ydb/core/grpc_services/local_rpc/local_rpc.h>
 #include <ydb/core/grpc_services/service_table.h>
+#include <ydb/core/kqp/common/compilation/column_expressions.h>
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tx/data_events/events.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/base/statestorage.h>
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/tablet_helpers.h>
@@ -810,6 +812,71 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             "[[1;%true];[2;%true]]");
         fixture.Rejects(TStringBuilder() << "ALTER TABLE TestTable ALTER COLUMN v SET DEFAULT " << expression,
             "uses CurrentLanguageVersion");
+    }
+
+    Y_UNIT_TEST_TWIN(ValidateBackupColumnExpressions, Remote) {
+        auto config = DefaultExprAppConfig();
+        config.MutableTableServiceConfig()->SetDefaultLangVer(NYql::MakeLangVersion(2025, 4));
+        TTestFixture fixture(TKikimrSettings(config).SetWithSampleTables(false).SetNodeCount(Remote ? 2 : 1).SetUseRealThreads(Remote));
+        auto& kikimr = fixture.Runner();
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        const auto edge = runtime.AllocateEdgeActor();
+        if constexpr (Remote) {
+            runtime.RegisterService(MakeKqpColumnExpressionValidationID(runtime.GetNodeId()), {});
+            runtime.Register(CreateBoardPublishActor(
+                MakeKqpResourceExchangeBoardPath("/Root"), "", runtime.AllocateEdgeActor(1), 0, true), 1);
+        }
+
+        NKikimrSchemeOp::TTableDescription schema;
+        auto& key = *schema.AddColumns();
+        key.SetName("key");
+        key.SetType("Uint64");
+        key.SetNotNull(true);
+
+        const auto addExpression = [&](const TString& name, const TString& type, const TString& text, bool writable, bool stored) {
+            auto& column = *schema.AddColumns();
+            column.SetName(name);
+            column.SetType(type);
+            auto& expression = *column.MutableDefaultFromExpression();
+            expression.SetExprText(text);
+            expression.SetWritable(writable);
+            expression.SetStored(stored);
+        };
+        addExpression("default_value", "Uint64", "NullIf(RandomNumber(1), 0ul)", true, true);
+        addExpression("stored_value", "Uint64", "key + 1ul", false, true);
+        addExpression("virtual_value", "Uint64", "key + 2ul", false, false);
+        addExpression("legacy_value", "String", "CurrentLanguageVersion() || CAST(RandomNumber(1) * 0ul AS String)", true, true);
+
+        const auto validate = [&](bool delayResponse = false) {
+            const auto registerValidator = [&] { return runtime.Register(CreateColumnExpressionValidator(edge, "/Root", schema)); };
+            if (delayResponse) {
+                NActors::TBlockEvents<NPrivateEvents::TEvValidateColumnExpressionsResponse> replies(runtime);
+                const auto validator = registerValidator();
+                runtime.WaitFor("KQP column expression validation result", [&] { return !replies.empty(); });
+                runtime.Send(validator, edge, new TEvents::TEvWakeup(replies.front()->Cookie));
+                replies.Stop().Unblock();
+            } else {
+                registerValidator();
+            }
+            auto result = runtime.GrabEdgeEvent<NPrivateEvents::TEvValidateColumnExpressionsResponse>(edge, TDuration::Seconds(30));
+            UNIT_ASSERT(result);
+            return result;
+        };
+        const auto valid = validate(!Remote);
+        UNIT_ASSERT_VALUES_EQUAL_C(valid->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, valid->Get()->Record.GetError());
+        const auto& validated = valid->Get()->Record.GetSchema();
+        for (ui32 i : {2, 3}) {
+            const auto& expression = validated.GetColumns(i).GetDefaultFromExpression();
+            UNIT_ASSERT_VALUES_EQUAL(expression.DependencyColumnNamesSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(expression.GetDependencyColumnNames(0), "key");
+        }
+
+        addExpression("invalid_default", "Uint64", "ListLength(RandomNumber(2))", true, true);
+        UNIT_ASSERT_STRING_CONTAINS(validate()->Get()->Record.GetError(), "Expected (optional) list or dict type");
+        auto& invalid = *schema.MutableColumns(5);
+        invalid.SetNotNull(true);
+        invalid.MutableDefaultFromExpression()->SetExprText("IF(RandomNumber(1) = 0ul, 1ul, NULL)");
+        UNIT_ASSERT_STRING_CONTAINS(validate()->Get()->Record.GetError(), "expression can evaluate to NULL");
     }
 
     Y_UNIT_TEST(PreparedWritesUseExecutionTimeDefaults) {
@@ -3948,9 +4015,8 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         fixture.Check("INSERT INTO TestTable (k) VALUES (1) RETURNING v;", "[[[7u]]]");
     }
 
-    Y_UNIT_TEST_TWIN(ReplicationChangefeedWithExpressionDefault, SupportsExpressions) {
+    Y_UNIT_TEST(ReplicationChangefeedWithExpressionDefault) {
         TTestFixture fixture;
-        fixture.Runner().GetTestServer().GetRuntime()->GetAppData(0).FeatureFlags.SetEnableBackupAndReplicationColumnExpressions(true);
         fixture.Exec(ValueTableDDL());
         auto sessionResult = fixture.Runner().GetTableClient().CreateSession().ExtractValueSync();
         UNIT_ASSERT_C(sessionResult.IsSuccess(), sessionResult.GetIssues().ToString());
@@ -3958,16 +4024,9 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
 
         NYdb::NTable::TChangefeedDescription changefeed("feed", NYdb::NTable::EChangefeedMode::Updates,
             NYdb::NTable::EChangefeedFormat::Json);
-        changefeed.AddAttribute("__async_replication", SupportsExpressions
-            ? R"({"id":"1","path":"/Root/Replication","supports_column_expressions":true})"
-            : R"({"id":"1","path":"/Root/Replication"})");
+        changefeed.AddAttribute("__async_replication", R"({"id":"1","path":"/Root/Replication"})");
         const auto created = session.AlterTable("/Root/TestTable",
             NYdb::NTable::TAlterTableSettings().AppendAddChangefeeds(changefeed)).ExtractValueSync();
-        if constexpr (!SupportsExpressions) {
-            UNIT_ASSERT_VALUES_EQUAL_C(created.GetStatus(), EStatus::PRECONDITION_FAILED, created.GetIssues().ToString());
-            UNIT_ASSERT_STRING_CONTAINS(created.GetIssues().ToString(), "replication changefeed on a table with column expressions");
-            return;
-        }
         UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
 
         const auto described = session.DescribeTable("/Root/TestTable").ExtractValueSync();

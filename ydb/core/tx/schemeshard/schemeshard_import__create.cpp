@@ -671,7 +671,8 @@ private:
             {"item", item.ToString(itemIdx)},
         );
 
-        item.SchemeGetter = ctx.RegisterWithSameMailbox(CreateSchemeGetter(Self->SelfId(), importInfo, itemIdx, item.ExportItemIV));
+        item.SchemeGetter = ctx.RegisterWithSameMailbox(
+            CreateSchemeGetter(Self->SelfId(), importInfo, itemIdx, item.ExportItemIV, GetDatabase(*Self)));
         Self->RunningImportSchemeGetters.emplace(item.SchemeGetter);
     }
 

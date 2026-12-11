@@ -2914,13 +2914,12 @@ partitioning_settings {
 )");
     }
 
-    Y_UNIT_TEST_TWIN(ExportTableWithColumnExpressions, Enabled) {
+    Y_UNIT_TEST(ExportTableWithColumnExpressions) {
         Env();
         auto& flags = Runtime().GetAppData().FeatureFlags;
         flags.SetEnableDefaultFromExpression(true);
         flags.SetEnableGeneratedStored(true);
         flags.SetEnableGeneratedVirtual(true);
-        flags.SetEnableBackupAndReplicationColumnExpressions(Enabled);
 
         const TVector<TString> tables = { R"pb(
             Name: "Table"
@@ -2952,18 +2951,14 @@ partitioning_settings {
                 destination_prefix: ""
               }
             }
-        )pb", Enabled ? Ydb::StatusIds::SUCCESS : Ydb::StatusIds::CANCELLED);
-
-        if constexpr (!Enabled) {
-            return;
-        }
+        )pb", Ydb::StatusIds::SUCCESS);
 
         Ydb::Table::CreateTableRequest scheme;
         UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(GetS3FileContent("/scheme.pb"), &scheme));
         UNIT_ASSERT_VALUES_EQUAL(scheme.columns_size(), 4);
         UNIT_ASSERT_VALUES_EQUAL(scheme.columns(1).default_from_expression().expression(), "RandomNumber(1)");
-        UNIT_ASSERT_VALUES_EQUAL(scheme.columns(2).generated_from_expression().mode(), Ydb::Table::GeneratedExpression::MODE_VIRTUAL);
-        UNIT_ASSERT_VALUES_EQUAL(scheme.columns(3).generated_from_expression().mode(), Ydb::Table::GeneratedExpression::MODE_STORED);
+        UNIT_ASSERT(scheme.columns(2).generated_from_expression().mode() == Ydb::Table::GeneratedExpression::MODE_VIRTUAL);
+        UNIT_ASSERT(scheme.columns(3).generated_from_expression().mode() == Ydb::Table::GeneratedExpression::MODE_STORED);
     }
 
     Y_UNIT_TEST(ShouldPreserveIncrBackupFlag) {

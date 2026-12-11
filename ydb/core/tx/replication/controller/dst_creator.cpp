@@ -8,6 +8,7 @@
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/cms/console/configs_dispatcher.h>
+#include <ydb/core/kqp/common/compilation/column_expressions.h>
 #include <ydb/core/persqueue/public/constants.h>
 #include <ydb/core/persqueue/public/schema/schema.h>
 #include <ydb/core/persqueue/public/utils.h>
@@ -15,7 +16,6 @@
 #include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
-#include <ydb/core/protos/table_service_config.pb.h>
 #include <ydb/core/tx/replication/common/family_settings.h>
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
 #include <ydb/core/tx/scheme_board/events.h>
@@ -213,7 +213,6 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         using namespace NKikimrConsole;
         auto ev = MakeHolder<TEvConfigsDispatcher::TEvGetConfigRequest>(TVector<ui32>{
             (ui32)TConfigItem::TableProfilesConfigItem,
-            (ui32)TConfigItem::TableServiceConfigItem,
         });
         Send(MakeConfigsDispatcherID(SelfId().NodeId()), std::move(ev), IEventHandle::FlagTrackDelivery);
 
@@ -235,7 +234,6 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         YDB_LOG_TRACE("Handle",
             {"ev", ev->Get()->ToString()});
         TableProfiles.Load(ev->Get()->Config->GetTableProfilesConfig());
-        TableServiceConfig = ev->Get()->Config->GetTableServiceConfig();
         DescribeSrcPath();
     }
 
@@ -250,8 +248,6 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
             } else {
                 Send(YdbProxy, new TEvYdbProxy::TEvDescribeTableRequest(SrcPath, NYdb::NTable::TDescribeTableSettings()
                     .WithSetVal(true)
-                    .RequestType("replication")
-                    .Header({{ReplicationColumnExpressionsHeader, "1"}})
                     .WithKeyShardBoundary(true)),
                     0,
                     RetryGeneration);
@@ -323,13 +319,9 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
 
         // Preserve the defaults carried by the source DescribeTable result.
         const auto& source = NYdb::TProtoAccessor::GetProto(description);
-        const bool allowExpressions = AppData()->FeatureFlags.GetEnableBackupAndReplicationColumnExpressions();
         THashMap<TStringBuf, const Ydb::Table::ColumnMeta*> defaults;
         for (const auto& column : source.columns()) {
             const bool hasExpression = column.has_default_from_expression() || column.has_generated_from_expression();
-            if (hasExpression && !allowExpressions) {
-                return Error(NKikimrScheme::StatusPreconditionFailed, "Replication of tables with column expressions is disabled");
-            }
             if (column.has_from_literal() || hasExpression) {
                 defaults.emplace(column.name(), &column);
             }
@@ -347,6 +339,54 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
             }
         }
 
+        if (HasColumnExpressions(scheme.columns())) {
+            return ValidateColumnExpressions(std::move(scheme));
+        }
+        PrepareCreateTable(std::move(scheme));
+    }
+
+    void ValidateColumnExpressions(Ydb::Table::CreateTableRequest scheme) {
+        NKikimrSchemeOp::TTableDescription schema;
+        Ydb::StatusIds::StatusCode status;
+        TString error;
+        if (!FillColumnDescription(schema, scheme.columns(), status, error, /*allowExpressions=*/true)) {
+            return Error(NKikimrScheme::StatusSchemeError, error);
+        }
+
+        PendingTableScheme = std::move(scheme);
+        ColumnExpressionValidator = Register(NKqp::CreateColumnExpressionValidator(SelfId(), Database, std::move(schema)));
+        Become(&TThis::StateValidateColumnExpressions);
+    }
+
+    STATEFN(StateValidateColumnExpressions) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(NKqp::NPrivateEvents::TEvValidateColumnExpressionsResponse, Handle);
+        default:
+            return StateBase(ev);
+        }
+    }
+
+    void Handle(NKqp::NPrivateEvents::TEvValidateColumnExpressionsResponse::TPtr& ev) {
+        if (ev->Sender != ColumnExpressionValidator) {
+            return;
+        }
+        ColumnExpressionValidator = {};
+        const auto& result = ev->Get()->Record;
+        if (result.GetStatus() != Ydb::StatusIds::SUCCESS) {
+            return Error(ConvertStatus(static_cast<NYdb::EStatus>(result.GetStatus())), result.GetError());
+        }
+        PrepareCreateTable(std::move(PendingTableScheme), &result.GetSchema());
+    }
+
+    void StopColumnExpressionValidation() {
+        if (const auto& actor = std::exchange(ColumnExpressionValidator, {})) {
+            Send(actor, new TEvents::TEvPoisonPill);
+        }
+    }
+
+    void PrepareCreateTable(Ydb::Table::CreateTableRequest scheme,
+            const NKikimrSchemeOp::TTableDescription* validatedColumnSchema = nullptr)
+    {
         // async indexes are unsupported if the EnableAsyncIndexReplication feature flag is unset,
         // others are always supported
         auto& indexes = *scheme.mutable_indexes();
@@ -376,7 +416,7 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         }
         const bool indexedTable = scheme.indexes_size() || hasSequences;
 
-        if (!FillTableDescription(TxBody, scheme, TableProfiles, status, error, indexedTable, &TableServiceConfig)) {
+        if (!FillTableDescription(TxBody, scheme, TableProfiles, status, error, indexedTable, validatedColumnSchema)) {
             return Error(NKikimrScheme::StatusSchemeError, error);
         }
 
@@ -1383,8 +1423,10 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         YdbProxy = ev->Get()->YdbProxy;
         // The old proxy discards its outstanding requests on shutdown.
         // Ignore late replies/retries and validate using the new credentials.
-        if (CurrentStateFunc() == &TThis::StateDescribeSrcPath) {
+        if (CurrentStateFunc() == &TThis::StateDescribeSrcPath || CurrentStateFunc() == &TThis::StateValidateColumnExpressions) {
             ++RetryGeneration;
+            StopColumnExpressionValidation();
+            PendingTableScheme.Clear();
             DescribeSrcPath();
         } else if (CurrentStateFunc() == &TThis::StateDescribeStream) {
             ++RetryGeneration;
@@ -1395,6 +1437,7 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
     }
 
     void PassAway() override {
+        StopColumnExpressionValidation();
         if (const auto& actorId = std::exchange(TopicPreparer, {})) {
             Send(actorId, new TEvents::TEvPoison());
         }
@@ -1570,7 +1613,8 @@ private:
     TString Owner;
     TVector<TString> NotReplicatedIndexes;
     TTableProfiles TableProfiles;
-    NKikimrConfig::TTableServiceConfig TableServiceConfig;
+    TActorId ColumnExpressionValidator;
+    Ydb::Table::CreateTableRequest PendingTableScheme;
     ui64 TxId = 0;
     ui64 WaitingTxId = 0;
     NKikimrSchemeOp::TModifyScheme TxBody;

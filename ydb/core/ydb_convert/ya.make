@@ -22,7 +22,6 @@ PEERDIR(
     ydb/core/external_sources
     ydb/core/formats/arrow
     ydb/core/formats/arrow/switch
-    ydb/core/kqp/provider/generated_columns
     ydb/core/local_indexes/bloom
     ydb/core/persqueue/events
     ydb/core/protos
@@ -36,7 +35,6 @@ PEERDIR(
     ydb/public/lib/ydb_cli/dump/util
     yql/essentials/core
     yql/essentials/minikql/dom
-    yql/essentials/providers/common/udf_resolve
     yql/essentials/providers/result/expr_nodes
     yql/essentials/public/udf
     yql/essentials/types/binary_json

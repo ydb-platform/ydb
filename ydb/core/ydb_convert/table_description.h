@@ -11,10 +11,6 @@
 #include <ydb/core/scheme/scheme_type_info.h>
 #include <ydb/public/api/protos/ydb_table.pb.h>
 
-namespace NKikimrConfig {
-    class TTableServiceConfig;
-}
-
 namespace NKikimrKqp {
     class TKqpAlterTableRequest;
 }
@@ -39,8 +35,6 @@ namespace NYql{
 }
 
 namespace NKikimr {
-
-inline constexpr char ReplicationColumnExpressionsHeader[] = "x-ydb-replication-column-expressions";
 
 enum class EAlterOperationKind {
     // columns, column families, storage, ttl
@@ -153,7 +147,9 @@ bool FillColumnDescription(NKikimrSchemeOp::TTableDescription& out,
     const google::protobuf::RepeatedPtrField<NKikimrKqp::TKqpColumnMetadataProto>& in,
     Ydb::StatusIds::StatusCode& status, TString& error);
 bool FillColumnDescription(NKikimrSchemeOp::TTableDescription& out,
-    const google::protobuf::RepeatedPtrField<Ydb::Table::ColumnMeta>& in, Ydb::StatusIds::StatusCode& status, TString& error);
+    const google::protobuf::RepeatedPtrField<Ydb::Table::ColumnMeta>& in, Ydb::StatusIds::StatusCode& status, TString& error,
+    bool allowExpressions = false);
+bool HasColumnExpressions(const google::protobuf::RepeatedPtrField<Ydb::Table::ColumnMeta>& columns);
 bool FillColumnDescription(NKikimrSchemeOp::TColumnTableDescription& out, const google::protobuf::RepeatedPtrField<Ydb::Table::ColumnMeta>& in,
     Ydb::StatusIds::StatusCode& status, TString& error);
 bool FillColumnDescription(NKikimrSchemeOp::TAlterColumnTable& out, const google::protobuf::RepeatedPtrField<Ydb::Table::ColumnMeta>& in,
@@ -264,7 +260,7 @@ void FillMetricsSettings(Ydb::Table::CreateTableRequest& out,
 bool FillTableDescription(NKikimrSchemeOp::TModifyScheme& out,
     const Ydb::Table::CreateTableRequest& in, const TTableProfiles& profiles,
     Ydb::StatusIds::StatusCode& status, TString& error, bool indexedTable = false,
-    const NKikimrConfig::TTableServiceConfig* tableServiceConfig = nullptr);
+    const NKikimrSchemeOp::TTableDescription* validatedColumnSchema = nullptr);
 bool FillColumnTableDescription(NKikimrSchemeOp::TModifyScheme& out,
     const Ydb::Table::CreateTableRequest& in, Ydb::StatusIds::StatusCode& status, TString& error,
     const TString& sourceDatabase = {}, const TString& targetDatabase = {});

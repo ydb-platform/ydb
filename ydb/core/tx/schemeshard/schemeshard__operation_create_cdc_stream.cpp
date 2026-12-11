@@ -26,13 +26,12 @@ bool IsReplicationSupport(const NKikimrSchemeOp::TCdcStreamDescription& streamDe
             }
 
             NJson::TJsonValue result;
-            if (!NJson::ReadJsonFastTree(attribute.GetValue(), &result) || !result.IsMap()) {
+            if (!NJson::ReadJsonFastTree(attribute.GetValue(), &result)) {
                 break;
             }
 
-            const auto& map = result.GetMap();
-            const auto it = map.find(capability);
-            return it != map.end() && it->second.IsBoolean() && it->second.GetBoolean();
+            auto map = result.GetMap();
+            return map[capability].GetBoolean();
         }
     }
 
@@ -1105,21 +1104,6 @@ TVector<ISubOperation::TPtr> CreateNewCdcStream(TOperationId opId, const TTxTran
     }
 
     const auto [tablePath, streamPath] = std::get<TStreamPaths>(checksResult);
-
-    const bool isAsyncReplication = AnyOf(streamDesc.GetUserAttributes(), [](const auto& attribute) {
-        return attribute.GetKey() == ATTR_ASYNC_REPLICATION;
-    });
-    if (isAsyncReplication && (!AppData()->FeatureFlags.GetEnableBackupAndReplicationColumnExpressions()
-            || !IsReplicationSupport(streamDesc, "supports_column_expressions")))
-    {
-        const auto& table = context.SS->Tables.at(tablePath.Base()->PathId);
-        for (const auto& [_, column] : table->Columns) {
-            if (!column.IsDropped() && column.DefaultKind == ETableColumnDefaultKind::FromExpression) {
-                return {CreateReject(opId, NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
-                    << "Cannot create a replication changefeed on a table with column expressions. Column: " << column.Name)};
-            }
-        }
-    }
 
     switch (streamDesc.GetMode()) {
     case NKikimrSchemeOp::ECdcStreamModeKeysOnly:

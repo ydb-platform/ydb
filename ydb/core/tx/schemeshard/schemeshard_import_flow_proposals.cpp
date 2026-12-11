@@ -253,7 +253,7 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
 
         Y_ABORT_UNLESS(ss->TableProfilesLoaded);
         Ydb::StatusIds::StatusCode status;
-        if (!FillTableDescription(modifyScheme, *item.Table, ss->TableProfiles, status, error, true, &ss->TableServiceConfig)) {
+        if (!FillTableDescription(modifyScheme, *item.Table, ss->TableProfiles, status, error, true, item.ValidatedTableColumns.Get())) {
             return nullptr;
         }
 

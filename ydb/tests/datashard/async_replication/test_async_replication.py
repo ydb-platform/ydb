@@ -280,7 +280,6 @@ class TestAsyncReplicationColumnExpressions(TestAsyncReplicationBase):
             "enable_generated_stored",
             "enable_generated_virtual",
             "enable_fs_backups",
-            "enable_backup_and_replication_column_expressions",
             "enable_async_replication_schema_changes",
         ]
 

@@ -183,19 +183,14 @@ private:
                         << ": exporting tables with data tiering settings is not supported"));
                     return Reply(Ydb::StatusIds::UNSUPPORTED, ctx);
                 }
-                const bool replication = requestType == "replication";
-                const bool allowReplicationExpressions = replication
-                    && AppData()->FeatureFlags.GetEnableBackupAndReplicationColumnExpressions()
-                    && Request_->GetPeerMetaValues(ReplicationColumnExpressionsHeader).GetOrElse("") == "1";
-                if (requestType == "dump" || (replication && !allowReplicationExpressions)) {
+                if (requestType == "dump") {
                     for (const auto& column : tableDescription.GetColumns()) {
                         if (column.HasDefaultFromExpression()) {
                             Request_->RaiseIssue(NYql::TIssue(TStringBuilder()
-                                << "Cannot " << (replication ? "replicate" : "dump") << " table " << TablePath.Quote()
-                                << ": " << (replication ? "replicating" : "exporting") << " tables with "
+                                << "Cannot dump table " << TablePath.Quote() << ": exporting tables with "
                                 << (column.GetDefaultFromExpression().GetWritable()
                                     ? "DEFAULT expressions" : "generated columns") << " is not supported"));
-                            return Reply(replication ? Ydb::StatusIds::BAD_REQUEST : Ydb::StatusIds::UNSUPPORTED, ctx);
+                            return Reply(Ydb::StatusIds::UNSUPPORTED, ctx);
                         }
                     }
                 }

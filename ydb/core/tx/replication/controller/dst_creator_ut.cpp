@@ -686,10 +686,9 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         Basic("/Root/Replicated");
     }
 
-    Y_UNIT_TEST_TWIN(CreateTableWithExpressionDefault, Enabled) {
+    Y_UNIT_TEST(CreateTableWithExpressionDefault) {
         TFeatureFlags flags;
         flags.FeatureFlags.SetEnableDefaultFromExpression(true);
-        flags.FeatureFlags.SetEnableBackupAndReplicationColumnExpressions(Enabled);
         TEnv env(flags);
         auto source = MakeTableDescription(TTestTableDescription{
             .Name = "Table",
@@ -710,11 +709,6 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             1 /* rid */, 1 /* tid */, TReplication::ETargetKind::Table,
             "/Root/Table", "/Root/Replica", EReplicationMode::ReadOnly, EConsistencyLevel::Row));
         auto result = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
-        if constexpr (!Enabled) {
-            UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, NKikimrScheme::StatusInvalidParameter, result->Get()->Error);
-            UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "replicating tables with DEFAULT expressions is not supported");
-            return;
-        }
         UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Error);
         const auto replica = env.GetDescription("/Root/Replica");
         const auto* column = FindIfPtr(replica.GetPathDescription().GetTable().GetColumns(), [](const auto& column) {

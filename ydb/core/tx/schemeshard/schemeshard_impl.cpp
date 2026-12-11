@@ -9103,7 +9103,6 @@ void TSchemeShard::SubscribeConsoleConfigs(const TActorContext &ctx) {
             (ui32)NKikimrConsole::TConfigItem::CompactionConfigItem,
             (ui32)NKikimrConsole::TConfigItem::SchemeShardConfigItem,
             (ui32)NKikimrConsole::TConfigItem::TableProfilesConfigItem,
-            (ui32)NKikimrConsole::TConfigItem::TableServiceConfigItem,
             (ui32)NKikimrConsole::TConfigItem::QueryServiceConfigItem,
         }),
         IEventHandle::FlagTrackDelivery
@@ -9157,10 +9156,6 @@ void TSchemeShard::ApplyConsoleConfigs(const NKikimrConfig::TAppConfig& appConfi
         MaxBuildIndexShardsInFlight = schemeShardConfig.GetMaxBuildIndexShardsInFlight();
         MaxStoredIndexBuilds = schemeShardConfig.GetMaxStoredIndexBuilds();
         ConfigureCondErase(schemeShardConfig, ctx);
-    }
-
-    if (appConfig.HasTableServiceConfig()) {
-        TableServiceConfig = appConfig.GetTableServiceConfig();
     }
 
     if (appConfig.HasTableProfilesConfig()) {

@@ -14,10 +14,12 @@
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/kesus/tablet/quoter_resource_tree.h>
 #include <ydb/core/kesus/tablet/semaphore_limits.h>
+#include <ydb/core/kqp/common/compilation/column_expressions.h>
 #include <ydb/core/wrappers/retry_policy.h>
 #include <ydb/core/wrappers/s3_storage_config.h>
 #include <ydb/core/wrappers/s3_wrapper.h>
 #include <ydb/core/ydb_convert/kesus_description.h>
+#include <ydb/core/ydb_convert/table_description.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/backup/proto/proto.h>
@@ -700,18 +702,54 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
                 TStringBuilder() << SchemeKey << ": unsupported scheme object type");
         }
 
-        auto nextStep = [this]() {
-            if (NeedDownloadPermissions) {
-                StartDownloadingPermissions();
-            } else {
-                StartDownloadingAdditionalObjects();
-            }
-        };
+        auto nextStep = [this]() { ValidateColumnExpressions(); };
 
         if (NeedValidateChecksums) {
             StartValidatingChecksum(SchemeKey, content, nextStep);
         } else {
             nextStep();
+        }
+    }
+
+    void ValidateColumnExpressions() {
+        const auto& table = ImportInfo->Items.at(ItemIdx).Table;
+        if (!table || table->store_type() == Ydb::Table::STORE_TYPE_COLUMN || !HasColumnExpressions(table->columns())) {
+            return DownloadSchemeDependencies();
+        }
+
+        NKikimrSchemeOp::TTableDescription schema;
+        Ydb::StatusIds::StatusCode status;
+        TString error;
+        if (!FillColumnDescription(schema, table->columns(), status, error, /*allowExpressions=*/true)) {
+            return Reply(status, error);
+        }
+
+        ColumnExpressionValidator = Register(NKqp::CreateColumnExpressionValidator(SelfId(), Database, std::move(schema)));
+        Become(&TThis::StateValidateColumnExpressions);
+    }
+
+    void HandleColumnExpressions(NKqp::NPrivateEvents::TEvValidateColumnExpressionsResponse::TPtr& ev) {
+        ColumnExpressionValidator = {};
+        auto& result = ev->Get()->Record;
+        if (result.GetStatus() != Ydb::StatusIds::SUCCESS) {
+            return Reply(result.GetStatus(), result.GetError());
+        }
+        ImportInfo->Items.at(ItemIdx).ValidatedTableColumns = std::move(*result.MutableSchema());
+        DownloadSchemeDependencies();
+    }
+
+    void PassAway() override {
+        if (ColumnExpressionValidator) {
+            Send(ColumnExpressionValidator, new TEvents::TEvPoisonPill);
+        }
+        TGetterFromS3<TSchemeGetter>::PassAway();
+    }
+
+    void DownloadSchemeDependencies() {
+        if (NeedDownloadPermissions) {
+            StartDownloadingPermissions();
+        } else {
+            StartDownloadingAdditionalObjects();
         }
     }
 
@@ -1271,11 +1309,12 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
     }
 
 public:
-    explicit TSchemeGetter(const TActorId& replyTo, TImportInfo::TPtr importInfo, ui32 itemIdx, TMaybe<NBackup::TEncryptionIV> iv)
+    explicit TSchemeGetter(const TActorId& replyTo, TImportInfo::TPtr importInfo, ui32 itemIdx, TMaybe<NBackup::TEncryptionIV> iv, TString database)
         : TGetterFromS3<TSchemeGetter>(TGetterSettings::FromImportInfo(importInfo, std::move(iv)))
         , ImportInfo(std::move(importInfo))
         , ReplyTo(replyTo)
         , ItemIdx(itemIdx)
+        , Database(std::move(database))
         , MetadataKey(MetadataKeyFromSettings(*ImportInfo, itemIdx))
         , SchemeKey(SchemeKeyFromSettings(*ImportInfo, itemIdx, "scheme.pb"))
         , PermissionsKey(PermissionsKeyFromSettings(*ImportInfo, itemIdx))
@@ -1316,6 +1355,13 @@ public:
             hFunc(TEvExternalStorage::TEvGetObjectResponse, HandlePermissions);
 
             sFunc(TEvents::TEvWakeup, DownloadPermissions);
+            sFunc(TEvents::TEvPoisonPill, PassAway);
+        }
+    }
+
+    STATEFN(StateValidateColumnExpressions) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(NKqp::NPrivateEvents::TEvValidateColumnExpressionsResponse, HandleColumnExpressions);
             sFunc(TEvents::TEvPoisonPill, PassAway);
         }
     }
@@ -1365,6 +1411,8 @@ private:
     TImportInfo::TPtr ImportInfo;
     const TActorId ReplyTo;
     const ui32 ItemIdx;
+    const TString Database;
+    TActorId ColumnExpressionValidator;
 
     const TString MetadataKey;
     TString SchemeKey;
@@ -2008,8 +2056,8 @@ public:
     }
 };
 
-IActor* CreateSchemeGetter(const TActorId& replyTo, TImportInfo::TPtr importInfo, ui32 itemIdx, TMaybe<NBackup::TEncryptionIV> iv) {
-    return new TSchemeGetter(replyTo, std::move(importInfo), itemIdx, std::move(iv));
+IActor* CreateSchemeGetter(const TActorId& replyTo, TImportInfo::TPtr importInfo, ui32 itemIdx, TMaybe<NBackup::TEncryptionIV> iv, TString database) {
+    return new TSchemeGetter(replyTo, std::move(importInfo), itemIdx, std::move(iv), std::move(database));
 }
 
 IActor* CreateSchemaMappingGetter(const TActorId& replyTo, TImportInfo::TPtr importInfo) {

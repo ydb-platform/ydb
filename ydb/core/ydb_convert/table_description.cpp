@@ -7,8 +7,6 @@
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/path.h>
-#include <ydb/core/kqp/provider/generated_columns/default_column.h>
-#include <ydb/core/kqp/provider/generated_columns/generated_column.h>
 #include <ydb/core/kqp/provider/yql_kikimr_gateway.h>
 #include <ydb/core/tablet_flat/base/bloom_filter_defaults.h>
 #include <ydb/core/base/table_index.h>
@@ -23,7 +21,6 @@
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/protos/sys_view_types.pb.h>
 #include <ydb/core/protos/table_metrics_settings.pb.h>
-#include <ydb/core/protos/table_service_config.pb.h>
 #include <ydb/core/protos/table_stats.pb.h>
 #include <ydb/core/scheme/protos/type_info.pb.h>
 #include <ydb/core/scheme/scheme_pathid.h>
@@ -34,9 +31,6 @@
 #include <ydb/library/formats/arrow/protos/accessor.pb.h>
 #include <ydb/library/ydb_issue/proto/issue_id.pb.h>
 #include <ydb/public/lib/ydb_cli/dump/util/query_utils.h>
-#include <yql/essentials/core/yql_type_annotation.h>
-#include <yql/essentials/core/yql_user_data_storage.h>
-#include <yql/essentials/providers/common/udf_resolve/yql_simple_udf_resolver.h>
 #include <yql/essentials/public/issue/yql_issue.h>
 
 #include <library/cpp/protobuf/json/util.h>
@@ -1620,7 +1614,13 @@ bool FillColumnDescription(NKikimrSchemeOp::TTableDescription& out,
     return true;
 }
 
-static bool FillRowTableColumnDescription(NKikimrSchemeOp::TTableDescription& out,
+bool HasColumnExpressions(const google::protobuf::RepeatedPtrField<Ydb::Table::ColumnMeta>& columns) {
+    return AnyOf(columns, [](const auto& column) {
+        return column.has_default_from_expression() || column.has_generated_from_expression();
+    });
+}
+
+bool FillColumnDescription(NKikimrSchemeOp::TTableDescription& out,
     const google::protobuf::RepeatedPtrField<Ydb::Table::ColumnMeta>& in,
     Ydb::StatusIds::StatusCode& status, TString& error, bool allowExpressions)
 {
@@ -1711,13 +1711,6 @@ static bool FillRowTableColumnDescription(NKikimrSchemeOp::TTableDescription& ou
     }
 
     return true;
-}
-
-bool FillColumnDescription(NKikimrSchemeOp::TTableDescription& out,
-    const google::protobuf::RepeatedPtrField<Ydb::Table::ColumnMeta>& in,
-    Ydb::StatusIds::StatusCode& status, TString& error)
-{
-    return FillRowTableColumnDescription(out, in, status, error, /*allowExpressions=*/false);
 }
 
 NKikimrSchemeOp::TOlapColumnDescription* GetAddColumn(NKikimrSchemeOp::TColumnTableDescription& out) {
@@ -3623,117 +3616,10 @@ void FillMetricsSettings(Ydb::Table::CreateTableRequest& out,
     FillMetricsSettingsImpl(out, in);
 }
 
-static const NYql::TTypeAnnotationNode* MakeColumnExpressionType(const Ydb::Type& type, bool notNull, NYql::TExprContext& ctx) {
-    const auto& item = type.has_optional_type() ? type.optional_type().item() : type;
-    if (item.has_pg_type()) {
-        const auto* desc = NPg::TypeDescFromPgTypeName(item.pg_type().type_name());
-        return ctx.MakeType<NYql::TPgExprType>(NPg::PgTypeIdFromTypeDesc(desc));
-    }
-
-    const NYql::TTypeAnnotationNode* result = nullptr;
-    if (item.has_decimal_type()) {
-        const auto& decimal = item.decimal_type();
-        result = ctx.MakeType<NYql::TDataExprParamsType>(NYql::EDataSlot::Decimal,
-            ToString(decimal.precision()), ToString(decimal.scale()));
-    } else {
-        const auto slot = NUdf::FindDataSlot(item.type_id());
-        if (!slot) {
-            return nullptr;
-        }
-        result = ctx.MakeType<NYql::TDataExprType>(*slot);
-    }
-    return notNull ? result : ctx.MakeType<NYql::TOptionalExprType>(result);
-}
-
-static bool ValidateColumnExpressions(NKikimrSchemeOp::TTableDescription& out,
-    const google::protobuf::RepeatedPtrField<Ydb::Table::ColumnMeta>& columns,
-    Ydb::StatusIds::StatusCode& status, TString& error,
-    const NKikimrConfig::TTableServiceConfig* tableServiceConfig)
-{
-    if (!AnyOf(out.GetColumns(), [](const auto& column) { return column.HasDefaultFromExpression(); })) {
-        return true;
-    }
-
-    NYql::TExprContext ctx;
-    NYql::TTypeAnnotationContext types;
-    const auto& config = tableServiceConfig ? *tableServiceConfig : NKikimrConfig::TTableServiceConfig::default_instance();
-    types.LangVer = config.GetDefaultLangVer();
-    types.BackportMode = config.GetBackportMode() == NKikimrConfig::TTableServiceConfig::All
-        ? NYql::EBackportCompatibleFeaturesMode::All
-        : NYql::EBackportCompatibleFeaturesMode::Released;
-    const auto* registry = AppData()->FunctionRegistry;
-    if (registry) {
-        types.UdfResolver = NYql::NCommon::CreateSimpleUdfResolver(registry);
-        types.UserDataStorage = MakeIntrusive<NYql::TUserDataStorage>(nullptr, NYql::TUserDataTable{}, nullptr, nullptr);
-    }
-    types.JsonQueryReturnsJsonDocument = true;
-
-    NYql::TColumnExpressionSql sql;
-    sql.Settings.LangVer = types.LangVer;
-    sql.Settings.BackportMode = types.BackportMode;
-    sql.Settings.DefaultCluster = "/Root";
-    sql.Settings.ClusterMapping.emplace("/Root", "kikimr");
-    sql.Settings.Flags.insert("FlexibleTypes");
-    sql.Settings.Flags.insert("AnsiOptionalAs");
-    sql.Settings.Flags.insert("AnsiLike");
-
-    TVector<const NYql::TItemExprType*> rowItems;
-    THashSet<TString> columnNames;
-    THashSet<TString> generated;
-    for (int i = 0; i < columns.size(); ++i) {
-        const auto& column = out.GetColumns(i);
-        if (!columnNames.insert(column.GetName()).second) {
-            status = Ydb::StatusIds::BAD_REQUEST;
-            error = "Duplicate column: " + column.GetName();
-            return false;
-        }
-        const auto* type = MakeColumnExpressionType(columns.Get(i).type(), column.GetNotNull(), ctx);
-        if (!type) {
-            status = Ydb::StatusIds::BAD_REQUEST;
-            error = "Unsupported type for column: " + column.GetName();
-            return false;
-        }
-        rowItems.push_back(ctx.MakeType<NYql::TItemExprType>(column.GetName(), type));
-        if (column.HasDefaultFromExpression() && !column.GetDefaultFromExpression().GetWritable()) {
-            generated.insert(column.GetName());
-        }
-    }
-
-    const auto* row = ctx.MakeType<NYql::TStructExprType>(rowItems);
-    const NYql::TGeneratedColumnValidation validation{*row, generated, types, registry,
-        AppData()->FeatureFlags.GetDisablePgCompatibility()};
-    for (int i = 0; i < columns.size(); ++i) {
-        auto& column = *out.MutableColumns(i);
-        if (!column.HasDefaultFromExpression()) {
-            continue;
-        }
-        auto& expression = *column.MutableDefaultFromExpression();
-        const TString text = expression.GetExprText();
-        const auto version = expression.GetExprTextVersion();
-        if (expression.GetWritable()) {
-            const TString name = column.GetName();
-            auto compiled = NYql::CompileStoredDefaultExprs({&text, 1}, version, {&name, 1}, ctx, sql);
-            if (compiled && NYql::ValidateDefaultColumnLambda(name, *rowItems[i]->GetItemType(),
-                    compiled->front(), ctx, types, validation.DisablePgCompatibility))
-            {
-                continue;
-            }
-        } else if (auto compiled = NYql::ValidateGeneratedColumn(
-                {column.GetName(), text, rowItems[i]->GetItemType(), version}, sql, validation, ctx)) {
-            expression.MutableDependencyColumnNames()->Assign(compiled->Dependencies.begin(), compiled->Dependencies.end());
-            continue;
-        }
-        status = Ydb::StatusIds::BAD_REQUEST;
-        error = ctx.IssueManager.GetIssues().ToOneLineString();
-        return false;
-    }
-    return true;
-}
-
 bool FillTableDescription(NKikimrSchemeOp::TModifyScheme& out,
         const Ydb::Table::CreateTableRequest& in, const TTableProfiles& profiles,
         Ydb::StatusIds::StatusCode& status, TString& error, bool indexedTable,
-        const NKikimrConfig::TTableServiceConfig* tableServiceConfig)
+        const NKikimrSchemeOp::TTableDescription* validatedColumnSchema)
 {
     NKikimrSchemeOp::TTableDescription* tableDesc = nullptr;
     if (indexedTable) {
@@ -3742,9 +3628,9 @@ bool FillTableDescription(NKikimrSchemeOp::TModifyScheme& out,
         tableDesc = out.MutableCreateTable();
     }
 
-    if (!FillRowTableColumnDescription(*tableDesc, in.columns(), status, error, /*allowExpressions=*/true)
-        || !ValidateColumnExpressions(*tableDesc, in.columns(), status, error, tableServiceConfig))
-    {
+    if (validatedColumnSchema) {
+        tableDesc->MutableColumns()->CopyFrom(validatedColumnSchema->GetColumns());
+    } else if (!FillColumnDescription(*tableDesc, in.columns(), status, error)) {
         return false;
     }
 

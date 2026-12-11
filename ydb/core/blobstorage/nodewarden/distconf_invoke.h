@@ -92,6 +92,7 @@ namespace NKikimr::NStorage {
         // Query execution logic
 
         void ExecuteQuery();
+        bool NeedsConfigPrepare() const;
         void PrepareConfigBallot(bool retryHigher = true);
         void CompletePrepare(const NKikimrBlobStorage::TConfigBallot& ballot, const NKikimrBlobStorage::TStorageConfig& checkpoint);
         void RecoverAcceptedConfig(const NKikimrBlobStorage::TConfigBallot& ballot, const TPrepareConfigResult& prepared);

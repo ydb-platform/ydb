@@ -595,6 +595,11 @@ namespace NKikimr::NStorage {
             Send(WhiteboardId, new NNodeWhiteboard::TEvWhiteboard::TEvPDiskStateDelete(pdiskId));
             const auto jt = PDiskByPath.find(it->second.Record.GetPath());
             Y_ABORT_UNLESS(jt != PDiskByPath.end() && jt->second.RunningPDiskId == it->first);
+            for (const auto& actor : it->second.ConfigVoteActors) {
+                if (actor) {
+                    Send(actor, new TEvents::TEvPoison);
+                }
+            }
             MetadataReadsInFlight.erase(jt->first);
             if (it->second.Temporary) { // it has already stopped
                 pending = std::move(jt->second.Pending);
@@ -1089,7 +1094,7 @@ namespace NKikimr::NStorage {
             Become(&TThis::StateFunc, TDuration::Seconds(30), new TEvents::TEvWakeup);
         }
 
-        void Handle(TEvents::TEvUndelivered::TPtr /*ev*/) {
+        void ForwardOriginalRequest() {
             Forward = std::move(OriginalEv);
             PassAway();
         }
@@ -1247,7 +1252,8 @@ namespace NKikimr::NStorage {
         }
 
         STRICT_STFUNC(StateFunc,
-            hFunc(TEvents::TEvUndelivered, Handle);
+            cFunc(TEvents::TEvUndelivered::EventType, ForwardOriginalRequest);
+            cFunc(TEvents::TEvPoison::EventType, ForwardOriginalRequest);
             hFunc(NPDisk::TEvReadMetadataResult, Handle);
             hFunc(NPDisk::TEvWriteMetadataResult, Handle);
             cFunc(TEvents::TSystem::Wakeup, HandleWakeup);
@@ -1292,7 +1298,8 @@ namespace NKikimr::NStorage {
             {"path", path},
             {"metadataSize", msg->Record.ByteSizeLong()},
             {"vote", bool(msg->Vote)});
-        if (DelayMetadataRequestOnReleasingPath(path, ev)) {
+        const bool vote = bool(msg->Vote);
+        if (!vote && DelayMetadataRequestOnReleasingPath(path, ev)) {
             return;
         }
         if (!msg->Vote && !msg->IsCheckpoint && HasConfigBallot(msg->Record)) {
@@ -1300,7 +1307,7 @@ namespace NKikimr::NStorage {
                 0, ev->Cookie);
             return;
         }
-        const auto key = GetPDiskForMetadata(path);
+        const auto key = GetPDiskForMetadata(path, vote);
         if (!key) {
             Send(ev->Sender, new TEvNodeWardenWriteMetadataResult(*msg, std::nullopt, NPDisk::EPDiskMetadataOutcome::ERROR),
                 0, ev->Cookie);
@@ -1315,13 +1322,20 @@ namespace NKikimr::NStorage {
             Y_ABORT_UNLESS(msg->Record.SerializeToString(&data));
             request = std::make_unique<NPDisk::TEvWriteMetadata>(TRcBuf(std::move(data)), std::nullopt, AllowsLegacyConfigWrite);
         }
-        Register(new TPDiskMetadataInteractionActor(*key, LocalPDisks.at(*key).LifetimeToken, ev.Release(),
+        auto& pdisk = LocalPDisks.at(*key);
+        const auto actor = Register(new TPDiskMetadataInteractionActor(*key, pdisk.LifetimeToken, ev.Release(),
             std::move(request), "TEvNodeWardenWriteMetadata"));
+        if (vote) {
+            *std::ranges::find(pdisk.ConfigVoteActors, TActorId()) = actor;
+        }
     }
 
-    std::optional<TPDiskKey> TNodeWarden::GetPDiskForMetadata(const TString& path) {
+    std::optional<TPDiskKey> TNodeWarden::GetPDiskForMetadata(const TString& path, bool vote) {
         TPDiskKey key(LocalNodeId, Max<ui32>());
         if (const auto it = PDiskByPath.find(path); it != PDiskByPath.end()) {
+            if (it->second.Releasing) {
+                return std::nullopt;
+            }
             key = it->second.RunningPDiskId;
         } else {
             while (LocalPDisks.contains(key)) {
@@ -1338,7 +1352,7 @@ namespace NKikimr::NStorage {
         const auto it = LocalPDisks.find(key);
         Y_ABORT_UNLESS(it != LocalPDisks.end());
         TPDiskRecord& pdisk = it->second;
-        if (pdisk.StopCookie) {
+        if (pdisk.StopCookie || (vote && std::ranges::find(pdisk.ConfigVoteActors, TActorId()) == pdisk.ConfigVoteActors.end())) {
             return std::nullopt;
         }
         ++pdisk.RefCount;
@@ -1364,6 +1378,7 @@ namespace NKikimr::NStorage {
             const auto it = LocalPDisks.find(msg.PDiskKey);
             Y_ABORT_UNLESS(it != LocalPDisks.end());
             TPDiskRecord& pdisk = it->second;
+            std::ranges::replace(pdisk.ConfigVoteActors, ev->Sender, TActorId());
             Y_ABORT_UNLESS(pdisk.RefCount);
             --pdisk.RefCount;
             if (!pdisk.RefCount && pdisk.Temporary) {

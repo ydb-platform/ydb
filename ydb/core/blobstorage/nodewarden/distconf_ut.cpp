@@ -6550,9 +6550,9 @@ selector_config: []
         auto& runtime = fixture.Runtime;
         TActorId edge;
         std::optional<TResult> response;
-        bool oldDiskDown = false;
+        ui32 failedDisks = 0;
         runtime.FilterFunction = [&](ui32 node, std::unique_ptr<IEventHandle>& ev) {
-            if (oldDiskDown && node == 1 && ev->GetTypeRewrite() == TWrite::EventType) {
+            if (node <= failedDisks && ev->GetTypeRewrite() == TWrite::EventType) {
                 const auto& write = *ev->Get<TWrite>();
                 if (write.Vote) {
                     runtime.Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(),
@@ -6575,12 +6575,32 @@ selector_config: []
         invoke(fixture.MakeReplaceRequest(), TResult::OK);
         const auto published = fixture.State.NodeWardenConfigs.at(1);
         CheckDurableConfigConverges(fixture, *published);
-        oldDiskDown = true;
+        failedDisks = 1;
         auto fresh = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
         fresh->Record.MutableQueryConfig()->SetRequireFresh(true);
         invoke(std::move(fresh), TResult::NO_QUORUM);
         invoke(fixture.MakeReplaceRequest(), TResult::NO_QUORUM);
         UNIT_ASSERT_VALUES_EQUAL(fixture.State.NodeWardenConfigs.at(1)->GetFingerprint(), published->GetFingerprint());
+
+        failedDisks = 3;
+        auto query = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
+        query->Record.MutableQueryConfig()->SetRequireFresh(true);
+        invoke(std::move(query), TResult::NO_QUORUM);
+
+        query = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
+        query->Record.MutableQueryConfig();
+        invoke(std::move(query), TResult::OK);
+        UNIT_ASSERT(!response->GetQueryConfig().GetFresh());
+        UNIT_ASSERT_VALUES_EQUAL(response->GetQueryConfig().GetConfig().GetFingerprint(), published->GetFingerprint());
+
+        auto fetch = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
+        fetch->Record.MutableFetchStorageConfig()->SetMainConfig(true);
+        invoke(std::move(fetch), TResult::OK);
+        UNIT_ASSERT_VALUES_EQUAL(response->GetFetchStorageConfig().GetYAML(), fixture.MakeReplacementYaml());
+
+        auto dryRun = fixture.MakeReplaceRequest();
+        dryRun->Record.MutableReplaceStorageConfig()->SetDryRun(true);
+        invoke(std::move(dryRun), TResult::OK);
     }
 
     Y_UNIT_TEST(RepeatedVotingReplaceConfirmsCommitBeforeCheckpoints) {
@@ -6789,6 +6809,55 @@ selector_config: []
                     && fixture.State.NodeWardenConfigs.at(node)->GetFingerprint() == original.GetFingerprint();
             });
         }, TDuration::Seconds(30), 2));
+    }
+
+    Y_UNIT_TEST_TWIN(QueuedUpdateConfigRacesWithRecoveredGeneration, loseCommitAck) {
+        using TWriteResult = NStorage::TEvNodeWardenWriteMetadataResult;
+        using TResult = NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult;
+        TCommitConfirmationFixture fixture(true);
+        fixture.UseMirror3dcGroup();
+        EnableCommitBarrier(fixture);
+        fixture.State.RequiredRootNodeId = 1;
+        auto& runtime = fixture.Runtime;
+        ui64 failedRound = 0;
+        runtime.FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+            SetMetadataDiskGuid(nodeId, *ev);
+            if (ev->GetTypeRewrite() == TWriteResult::EventType) {
+                auto& result = *ev->Get<TWriteResult>();
+                if (!result.VotePath.empty() && result.Record && result.Record->GetProposedStorageConfig().GetGeneration() == 2
+                        && (!result.Record->GetCommitPendingFingerprint().empty()) == loseCommitAck) {
+                    const ui64 round = result.Record->GetPromisedBallot().GetRound();
+                    if (!failedRound) {
+                        failedRound = round;
+                    }
+                    if (round == failedRound) {
+                        result.Outcome = NPDisk::EPDiskMetadataOutcome::ERROR;
+                    }
+                }
+            }
+            return true;
+        };
+        Y_DEFER { runtime.FilterFunction = {}; };
+        fixture.Start();
+        const auto root = fixture.Root();
+        const auto sendUpdate = [&](bool automaticBootstrap) {
+            const auto edge = runtime.AllocateEdgeActor(root.NodeId());
+            auto request = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
+            auto* config = request->Record.MutableUpdateConfig()->MutableConfig();
+            *config = fixture.Config;
+            config->MutableSelfManagementConfig()->SetAutomaticBootstrap(automaticBootstrap);
+            runtime.Send(new IEventHandle(root, edge, request.release()), root.NodeId());
+            return edge;
+        };
+        const auto first = sendUpdate(true);
+        const auto queued = sendUpdate(false);
+        const auto firstReply = runtime.WaitForEdgeActorEvent<NStorage::TEvNodeConfigInvokeOnRootResult>(first);
+        UNIT_ASSERT_C(firstReply->Get()->Record.GetStatus() == TResult::NO_QUORUM, firstReply->Get()->Record.ShortDebugString());
+        const auto queuedReply = runtime.WaitForEdgeActorEvent<NStorage::TEvNodeConfigInvokeOnRootResult>(queued);
+        UNIT_ASSERT_C(queuedReply->Get()->Record.GetStatus() == TResult::RACE, queuedReply->Get()->Record.ShortDebugString());
+        const auto published = QueryKeeper(runtime, root).GetQueryConfig().GetConfig();
+        UNIT_ASSERT_VALUES_EQUAL(published.GetGeneration(), 2);
+        UNIT_ASSERT(published.GetSelfManagementConfig().GetAutomaticBootstrap());
     }
 
     Y_UNIT_TEST(ReplaceDryRunWithNumericClusterName) {

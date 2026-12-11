@@ -71,11 +71,8 @@ namespace NKikimr::NStorage {
             if (FreshConfigQueryGroup) {
                 FreshConfigQueryGroup->Started = true;
             }
-            if (Self->Scepter && Self->UsesConfigBallot(*Self->StorageConfig)) {
-                const auto *op = std::get_if<TInvokeExternalOperation>(&Query);
-                if (!Self->HasPreparedBallot() || (op && op->Command.GetQueryConfig().GetRequireFresh())) {
-                    return PrepareConfigBallot();
-                }
+            if (Self->Scepter && Self->UsesConfigBallot(*Self->StorageConfig) && NeedsConfigPrepare()) {
+                return PrepareConfigBallot();
             }
             ExecuteQuery();
         } else {
@@ -86,6 +83,27 @@ namespace NKikimr::NStorage {
 
     void TInvokeRequestHandlerActor::Handle(TEvPrivate::TEvAbortQuery::TPtr ev) {
         Finish(TResult::RACE, ev->Get()->ErrorReason);
+    }
+
+    bool TInvokeRequestHandlerActor::NeedsConfigPrepare() const {
+        const auto *op = std::get_if<TInvokeExternalOperation>(&Query);
+        if (op && op->Command.GetQueryConfig().GetRequireFresh()) {
+            return true;
+        }
+        if (Self->HasPreparedBallot()) {
+            return false;
+        }
+        if (!op || !Self->LocalCommittedStorageConfig
+                || TStorageConfigMeta(*Self->LocalCommittedStorageConfig) != TStorageConfigMeta(*Self->StorageConfig)) {
+            return true;
+        }
+        if (op->Command.HasFetchStorageConfig() || op->Command.HasQueryConfig()) {
+            return false;
+        }
+        const auto& replace = op->Command.GetReplaceStorageConfig();
+        return !replace.GetDryRun() || replace.HasSwitchDedicatedStorageSection()
+            || (replace.HasYAML() && replace.GetYAML() != Self->MainConfigYaml)
+            || (replace.HasStorageYAML() && Self->StorageConfigYaml != replace.GetStorageYAML());
     }
 
     bool TInvokeRequestHandlerActor::AdoptVotingBase(const TProcessCollectConfigsResult& result) {
@@ -447,6 +465,10 @@ namespace NKikimr::NStorage {
         RunCommonChecks();
         const NKikimrBlobStorage::TStorageConfig& current = *Self->StorageConfig;
         const NKikimrBlobStorage::TStorageConfig& proposed = request->GetConfig();
+        if (proposed.GetGeneration() < current.GetGeneration()) {
+            throw TExRace() << "UpdateConfig generation " << proposed.GetGeneration()
+                << " is behind current generation " << current.GetGeneration();
+        }
         std::expected<TDataCenterStates, TString> before = ParseDataCenterStates(current.GetDataCenterStates());
         std::expected<TDataCenterStates, TString> after = ParseDataCenterStates(proposed.GetDataCenterStates());
         if (current.HasDataCenterStates() != proposed.HasDataCenterStates()

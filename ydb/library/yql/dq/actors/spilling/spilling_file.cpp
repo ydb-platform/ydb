@@ -24,15 +24,11 @@
 #include <util/system/sysstat.h>
 #include <util/system/user.h>
 
-#ifdef _unix_
-#include <fcntl.h>
-#include <stdio.h>
-#include <sys/stat.h>
-#include <unistd.h>
-#endif
-
 #ifdef _linux_
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
+#include <unistd.h>
 #endif
 
 namespace NYql::NDq {
@@ -44,41 +40,24 @@ namespace {
 // Read, write, and execute by owner only
 constexpr int DIR_MODE = S_IRWXU;
 
-#ifdef _unix_
-void MoveDirKeepingNonEmpty(int fromDirFd, const TString& from, int toDirFd, const TString& to) {
-    if (renameat(fromDirFd, from.c_str(), toDirFd, to.c_str()) == 0) {
-        return;
-    }
-    if (LastSystemError() == EEXIST || LastSystemError() == ENOTEMPTY) {
-        return;
-    }
-    ythrow TIoSystemError() << "could not move directory " << from << " to " << to;
-}
-#endif
+#ifdef _linux_
+constexpr int SHARED_ROOT_MODE = MODE0777 | S_ISVTX;
 
-#if defined(_linux_)
-void MoveDirNoReplace(int fromDirFd, const TString& from, int toDirFd, const TString& to) {
+void MoveDirNoReplace(int fromDirFd, int toDirFd, const TFsPath& dir) {
     constexpr unsigned int renameNoReplace = 1;
-    if (syscall(SYS_renameat2, fromDirFd, from.c_str(), toDirFd, to.c_str(), renameNoReplace) == 0) {
+    const TString name = dir.GetName();
+    if (syscall(SYS_renameat2, fromDirFd, name.c_str(), toDirFd, name.c_str(), renameNoReplace) == 0) {
         return;
     }
     if (LastSystemError() == EEXIST) {
         return;
     }
     if (LastSystemError() == EINVAL) {
-        MoveDirKeepingNonEmpty(fromDirFd, from, toDirFd, to);
-        return;
+        ythrow TIoSystemError() << "could not create " << dir
+            << ": the file system does not support RENAME_NOREPLACE, create the directory manually";
     }
-    ythrow TIoSystemError() << "could not move directory " << from << " to " << to;
+    ythrow TIoSystemError() << "could not move directory to " << dir;
 }
-#elif defined(_unix_)
-void MoveDirNoReplace(int fromDirFd, const TString& from, int toDirFd, const TString& to) {
-    MoveDirKeepingNonEmpty(fromDirFd, from, toDirFd, to);
-}
-#endif
-
-#ifdef _unix_
-constexpr int SHARED_ROOT_MODE = MODE0777 | S_ISVTX;
 
 int OpenDir(int dirFd, const TString& name, int flags) {
     const int fd = openat(dirFd, name.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | flags);
@@ -90,7 +69,7 @@ int OpenDir(int dirFd, const TString& name, int flags) {
 
 void MakeDirWithMode(const TFsPath& dir, int mode) {
     const TFsPath parent = dir.Parent();
-    const int parentFd = OpenDir(AT_FDCWD, parent.GetPath(), 0);
+    const int parentFd = OpenDir(AT_FDCWD, parent.GetPath(), O_PATH);
     Y_DEFER {
         close(parentFd);
     };
@@ -131,7 +110,7 @@ void MakeDirWithMode(const TFsPath& dir, int mode) {
         ythrow TIoSystemError() << "could not change mode of directory " << dir;
     }
 
-    MoveDirNoReplace(stagingFd, name, parentFd, name);
+    MoveDirNoReplace(stagingFd, parentFd, dir);
 }
 
 void MakeDirsWithMode(const TFsPath& dir, int mode, int parentMode) {

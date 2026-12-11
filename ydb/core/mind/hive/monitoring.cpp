@@ -2515,16 +2515,24 @@ function startMoveData() {
     });
 }
 
-function setDown(element, nodeId, down) {
-    if (down && $(element).hasClass('glyphicon-ok')) {
-        $(element).removeClass('glyphicon-ok');
-        element.inProgress = true;
-        $.ajax({type: 'POST', url: ('?TabletID=' + hiveId + '&node=' + nodeId + '&page=SetDown&down=1'), success: function(){ $(element).addClass('glyphicon-remove'); element.inProgress = false; }});
-    } else if (!down && $(element).hasClass('glyphicon-remove')) {
-        $(element).removeClass('glyphicon-remove');
-        element.inProgress = true;
-        $.ajax({type: 'POST', url: ('?TabletID=' + hiveId + '&node=' + nodeId + '&page=SetDown&down=0'), success: function(){ $(element).addClass('glyphicon-ok'); element.inProgress = false; }});
+function changeNodeState(element, url, oldClass, newClass) {
+    if (element.inProgress || !$(element).hasClass(oldClass)) {
+        return;
     }
+    element.inProgress = true;
+    $(element).removeClass(oldClass);
+    $.ajax({
+        type: 'POST',
+        url: url,
+        success: function() { $(element).addClass(newClass); },
+        error: function() { $(element).addClass(oldClass); },
+        complete: function() { element.inProgress = false; }
+    });
+}
+
+function setDown(element, nodeId, down) {
+    changeNodeState(element, '?TabletID=' + hiveId + '&node=' + nodeId + '&page=SetDown&down=' + (down ? 1 : 0),
+        down ? 'glyphicon-ok' : 'glyphicon-remove', down ? 'glyphicon-remove' : 'glyphicon-ok');
 }
 
 function toggleDown(element, nodeId) {
@@ -2532,15 +2540,9 @@ function toggleDown(element, nodeId) {
 }
 
 function toggleFreeze(element, nodeId) {
-    if ($(element).hasClass('glyphicon-play')) {
-        $(element).removeClass('glyphicon-play');
-        element.inProgress = true;
-        $.ajax({type: 'POST', url: ('?TabletID=' + hiveId + '&node=' + nodeId + '&page=SetFreeze&freeze=1'), success: function(){ $(element).addClass('glyphicon-pause'); element.inProgress = false; }});
-    } else if ($(element).hasClass('glyphicon-pause')) {
-        $(element).removeClass('glyphicon-pause');
-        element.inProgress = true;
-        $.ajax({type: 'POST', url: ('?TabletID=' + hiveId + '&node=' + nodeId + '&page=SetFreeze&freeze=0'), success: function(){ $(element).addClass('glyphicon-play'); element.inProgress = false; }});
-    }
+    var freeze = $(element).hasClass('glyphicon-play');
+    changeNodeState(element, '?TabletID=' + hiveId + '&node=' + nodeId + '&page=SetFreeze&freeze=' + (freeze ? 1 : 0),
+        freeze ? 'glyphicon-play' : 'glyphicon-pause', freeze ? 'glyphicon-pause' : 'glyphicon-play');
 }
 
 function kickNode(element, nodeId) {
@@ -2777,28 +2779,14 @@ function onFreshDataLong(result) {
                     }
                 }
                 var element = $(nodeElement.cells[14].children[0]);
-                if (!element.hasOwnProperty("inProgress") || !element.inProgress) {
-                    if (!old_node || old_node.Down != node.Down) {
-                        if (node.Down) {
-                            element.removeClass('glyphicon-ok');
-                            element.addClass('glyphicon-remove');
-                        } else {
-                            element.removeClass('glyphicon-remove');
-                            element.addClass('glyphicon-ok');
-                        }
-                    }
+                if (!element[0].inProgress) {
+                    element.toggleClass('glyphicon-ok', !node.Down);
+                    element.toggleClass('glyphicon-remove', !!node.Down);
                 }
                 element = $(nodeElement.cells[15].children[0]);
-                if (!element.hasOwnProperty("inProgress") || !element.inProgress) {
-                    if (!old_node || old_node.Freeze != node.Freeze) {
-                        if (node.Freeze) {
-                            element.removeClass('glyphicon-play');
-                            element.addClass('glyphicon-pause');
-                        } else {
-                            element.removeClass('glyphicon-pause');
-                            element.addClass('glyphicon-play');
-                        }
-                    }
+                if (!element[0].inProgress) {
+                    element.toggleClass('glyphicon-play', !node.Freeze);
+                    element.toggleClass('glyphicon-pause', !!node.Freeze);
                 }
                 element = $(nodeElement.cells[17].children[0]);
                 if (!element.hasOwnProperty("inProgress") || !element.inProgress) {

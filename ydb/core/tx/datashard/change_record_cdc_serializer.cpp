@@ -14,7 +14,6 @@
 #include <ydb/public/api/protos/draft/persqueue_common.pb.h>
 #include <ydb/public/api/protos/ydb_topic.pb.h>
 #include <yql/essentials/types/binary_json/read.h>
-#include <yql/essentials/types/dynumber/dynumber.h>
 #include <yql/essentials/types/uuid/uuid.h>
 
 #include <library/cpp/digest/md5/md5.h>
@@ -260,8 +259,6 @@ protected:
             return NJson::TJsonValue(Base64Encode(cell.AsBuf()));
         case Pg:
             Y_ENSURE(false, "INTEROPERABLE_JSON does not support PostgreSQL columns");
-        case DyNumber:
-            return NJson::TJsonValue(NDyNumber::DyNumberToDecimalString(cell.AsBuf()));
         default:
             return ToJson(cell, type);
         }

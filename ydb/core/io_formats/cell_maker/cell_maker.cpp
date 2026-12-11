@@ -605,10 +605,6 @@ bool MakeInteroperableJsonCell(TCell& cell, const NJson::TJsonValue& value, cons
             const NScheme::TDecimalType storageType(NYql::NDecimal::MaxPrecision, type.GetDecimalType().GetScale());
             return MakeCell(cell, value, storageType, pool, err) && CheckCellValue(cell, type);
         }
-        case DyNumber: {
-            const auto bytes = NDyNumber::DyNumberFromDecimalString(value.GetStringSafe());
-            return bytes && TCellMaker<TString, TStringBuf>::MakeDirect(cell, *bytes, pool, err);
-        }
         case Json:
             return TCellMaker<TString, TStringBuf>::MakeDirect(cell, value.GetStringSafe(), pool, err)
                 && CheckCellValue(cell, type);

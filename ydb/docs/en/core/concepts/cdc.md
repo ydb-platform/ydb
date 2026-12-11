@@ -200,7 +200,7 @@ The integer encoding follows [RFC 7493 §2.2](https://www.rfc-editor.org/rfc/rfc
 | `Interval64` | Decimal string | Parse the duration in microseconds as a signed 64-bit integer. |
 | `Float`, `Double` | Shortest round-trip decimal for the column width, `"nan"`, `"inf"` or `"-inf"` | Parse finite numbers with correctly rounded binary64 conversion and convert to the column width. Negative zero is written as `-0.0`. All NaNs decode to a quiet NaN. Its sign, signalling bit and payload are discarded. |
 | `Decimal(p,s)` | Decimal string, including `"inf"`, `"-inf"` and `"nan"` | Parse at the column scale. A binary import may store a coefficient wider than the declared precision. The replication reader accepts up to 35 digits. |
-| `DyNumber` | Decimal string, e.g. `"0.10e1"` | Canonical zero is `"0"`. Other encodings retain the sign, every pair of significand digits and the exponent, including redundant zeros in imported keys. |
+| `DyNumber` | Standard YDB `DyNumber` string, such as `".1"` for 0.1 | Parse with the YDB `DyNumber` parser, as in the `JSON` format. Numerically equal keys with different imported binary encodings can map to the same key on the replica. |
 | `String`, legacy `String4k` and `String2m` | Base64 string | Decode the original bytes. An empty value is `""`. |
 | `Utf8` | JSON string | Encode the decoded string as UTF-8. JSON escapes preserve control characters. |
 | `Uuid` | Hyphenated UUID string | Parse its 32 hexadecimal digits as a YDB UUID. |

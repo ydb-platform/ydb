@@ -12298,9 +12298,14 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         };
         TAutoPtr<IEventHandle> handle;
         for (const TString& filters : {
-                "&channelFrom=5&channelTo=2", "&channelFrom=&channelTo=2", "&channelFrom=0&channelTo=",
-                "&channelFrom=-1&channelTo=2", "&channelFrom=0&channelTo=256", "&channelFrom=1.5&channelTo=2",
-                "&channelFrom=0&channelTo=bad"}) {
+                "&channelFrom=5&channelTo=2",
+                "&channelFrom=&channelTo=2",
+                "&channelFrom=0&channelTo=",
+                "&channelFrom=-1&channelTo=2",
+                "&channelFrom=0&channelTo=256",
+                "&channelFrom=1.5&channelTo=2",
+                "&channelFrom=0&channelTo=bad",
+        }) {
             send(filters);
             const auto* response = runtime.GrabEdgeEventRethrow<NMon::TEvRemoteBinaryInfoRes>(handle);
             UNIT_ASSERT_STRING_CONTAINS(response->Blob, "400 Bad Request");
@@ -12321,7 +12326,12 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         UNIT_ASSERT(find("&channelFrom=255&channelTo=255").GetArraySafe().empty());
 
         // Omitted bounds keep the API defaults, including one-sided ranges.
-        for (const TString& filters : {"", "&channelFrom=0&channelTo=255", "&channelFrom=0", "&channelTo=2"}) {
+        for (const TString& filters : {
+                "",
+                "&channelFrom=0&channelTo=255",
+                "&channelFrom=0",
+                "&channelTo=2",
+        }) {
             const auto found = find(filters).GetArraySafe();
             UNIT_ASSERT_VALUES_EQUAL(found.size(), 1);
             const auto& channels = found[0]["channels"].GetArraySafe();

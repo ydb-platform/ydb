@@ -21,16 +21,6 @@ namespace NHive {
 static constexpr ui64 MAX_REASSIGNS_WITHOUT_CONFIRMATION = 1000;
 static constexpr i64 REASSIGN_CONFIRMATION_ERROR_MARGIN = 10;
 
-static bool ParseMonChannelRange(const TCgiParameters& params, ui32& from, ui32& to) {
-    if (params.Has("channelFrom") && !TryFromString(params.Get("channelFrom"), from)) {
-        return false;
-    }
-    if (params.Has("channelTo") && !TryFromString(params.Get("channelTo"), to)) {
-        return false;
-    }
-    return from <= to && to < MAX_TABLET_CHANNELS;
-}
-
 TString GetMonUser(const NMon::TEvRemoteHttpInfo* ev) {
     const auto& query = ev->ExtendedQuery;
     if (!query) {
@@ -4443,7 +4433,10 @@ public:
         auto cgi = GetParams(Event.Get());
         TabletId = FromStringWithDefault<TTabletId>(cgi.Get("tablet"), TabletId);
         TabletType = (TTabletTypes::EType)FromStringWithDefault<int>(cgi.Get("type"), TabletType);
-        if (!ParseMonChannelRange(cgi, ChannelFrom, ChannelTo)) {
+        if ((cgi.Has("channelFrom") && !TryFromString(cgi.Get("channelFrom"), ChannelFrom))
+            || (cgi.Has("channelTo") && !TryFromString(cgi.Get("channelTo"), ChannelTo))
+            || ChannelFrom > ChannelTo || ChannelTo >= MAX_TABLET_CHANNELS)
+        {
             Error = "invalid channel range";
         }
         GroupId = FromStringWithDefault(cgi.Get("group"), GroupId);

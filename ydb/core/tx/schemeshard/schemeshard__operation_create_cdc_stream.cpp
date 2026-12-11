@@ -26,12 +26,13 @@ bool IsReplicationSupport(const NKikimrSchemeOp::TCdcStreamDescription& streamDe
             }
 
             NJson::TJsonValue result;
-            if (!NJson::ReadJsonFastTree(attribute.GetValue(), &result)) {
+            if (!NJson::ReadJsonFastTree(attribute.GetValue(), &result) || !result.IsMap()) {
                 break;
             }
 
-            auto map = result.GetMap();
-            return map[capability].GetBoolean();
+            const auto& map = result.GetMap();
+            const auto it = map.find(capability);
+            return it != map.end() && it->second.IsBoolean() && it->second.GetBoolean();
         }
     }
 
@@ -1042,24 +1043,11 @@ std::variant<TStreamPaths, ISubOperation::TPtr> DoNewStreamPathChecks(
     const TString& tableName,
     const TString& streamName,
     bool acceptExisted,
-    bool internal,
-    bool isAsyncReplication)
+    bool internal)
 {
     const auto tablePath = workingDirPath.Child(tableName, TPath::TSplitChildTag{});
     if (auto reject = RejectOnTablePathChecks(context, opId, tablePath, internal)) {
         return reject;
-    }
-
-    // An existing changefeed can return success on a bootstrap retry.
-    if (isAsyncReplication) {
-        const auto& table = context.SS->Tables.at(tablePath.Base()->PathId);
-        for (const auto& [_, column] : table->Columns) {
-            NKikimrSchemeOp::TDefaultExpressionColumnDescription expression;
-            if (!column.IsDropped() && column.TryGetDefaultExpression(expression) && expression.GetWritable()) {
-                return CreateReject(opId, NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
-                    << "Cannot create a replication changefeed on a table with DEFAULT expressions. Column: " << column.Name);
-            }
-        }
     }
 
     const auto streamPath = tablePath.Child(streamName);
@@ -1110,17 +1098,28 @@ TVector<ISubOperation::TPtr> CreateNewCdcStream(TOperationId opId, const TTxTran
     const auto& streamDesc = op.GetStreamDescription();
     const auto& streamName = streamDesc.GetName();
     const auto workingDirPath = TPath::Resolve(tx.GetWorkingDir(), context.SS);
-    const bool isAsyncReplication = AnyOf(streamDesc.GetUserAttributes(), [](const auto& attribute) {
-        return attribute.GetKey() == ATTR_ASYNC_REPLICATION;
-    });
-
     const auto checksResult = DoNewStreamPathChecks(
-        context, opId, workingDirPath, tableName, streamName, acceptExisted, tx.GetInternal(), isAsyncReplication);
+        context, opId, workingDirPath, tableName, streamName, acceptExisted, tx.GetInternal());
     if (std::holds_alternative<ISubOperation::TPtr>(checksResult)) {
         return {std::get<ISubOperation::TPtr>(checksResult)};
     }
 
     const auto [tablePath, streamPath] = std::get<TStreamPaths>(checksResult);
+
+    const bool isAsyncReplication = AnyOf(streamDesc.GetUserAttributes(), [](const auto& attribute) {
+        return attribute.GetKey() == ATTR_ASYNC_REPLICATION;
+    });
+    if (isAsyncReplication && (!AppData()->FeatureFlags.GetEnableBackupAndReplicationColumnExpressions()
+            || !IsReplicationSupport(streamDesc, "supports_column_expressions")))
+    {
+        const auto& table = context.SS->Tables.at(tablePath.Base()->PathId);
+        for (const auto& [_, column] : table->Columns) {
+            if (!column.IsDropped() && column.DefaultKind == ETableColumnDefaultKind::FromExpression) {
+                return {CreateReject(opId, NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
+                    << "Cannot create a replication changefeed on a table with column expressions. Column: " << column.Name)};
+            }
+        }
+    }
 
     switch (streamDesc.GetMode()) {
     case NKikimrSchemeOp::ECdcStreamModeKeysOnly:

@@ -304,6 +304,10 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
         }
 
         for (const auto& column : current.GetColumns()) {
+            // CDC schema records are produced by datashards and describe physical columns.
+            if (column.HasDefaultFromExpression() && !column.GetDefaultFromExpression().GetStored()) {
+                continue;
+            }
             if (!currentColumns.insert(column.GetName()).second) {
                 error = "destination table has duplicate column names";
                 return false;

@@ -183,11 +183,13 @@ private:
                         << ": exporting tables with data tiering settings is not supported"));
                     return Reply(Ydb::StatusIds::UNSUPPORTED, ctx);
                 }
-                // Neither the dump schema nor replication's public schema can represent expressions.
-                if (requestType == "dump" || requestType == "replication") {
+                const bool replication = requestType == "replication";
+                const bool allowReplicationExpressions = replication
+                    && AppData()->FeatureFlags.GetEnableBackupAndReplicationColumnExpressions()
+                    && Request_->GetPeerMetaValues(ReplicationColumnExpressionsHeader).GetOrElse("") == "1";
+                if (requestType == "dump" || (replication && !allowReplicationExpressions)) {
                     for (const auto& column : tableDescription.GetColumns()) {
                         if (column.HasDefaultFromExpression()) {
-                            const bool replication = requestType == "replication";
                             Request_->RaiseIssue(NYql::TIssue(TStringBuilder()
                                 << "Cannot " << (replication ? "replicate" : "dump") << " table " << TablePath.Quote()
                                 << ": " << (replication ? "replicating" : "exporting") << " tables with "

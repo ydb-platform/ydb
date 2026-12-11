@@ -15,6 +15,7 @@
 #include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
+#include <ydb/core/protos/table_service_config.pb.h>
 #include <ydb/core/tx/replication/common/family_settings.h>
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
 #include <ydb/core/tx/scheme_board/events.h>
@@ -116,6 +117,29 @@ bool AreLiteralDefaultsEqual(
     return expectedDefault.SerializeAsString() == actualDefault.SerializeAsString();
 }
 
+bool AreExpressionDefaultsEqual(
+        const NKikimrSchemeOp::TColumnDescription& expected,
+        const NKikimrSchemeOp::TColumnDescription& actual)
+{
+    if (expected.HasDefaultFromExpression() != actual.HasDefaultFromExpression()) {
+        return false;
+    }
+    if (!expected.HasDefaultFromExpression()) {
+        return true;
+    }
+
+    const auto& lhs = expected.GetDefaultFromExpression();
+    const auto& rhs = actual.GetDefaultFromExpression();
+    const auto& expectedDependencies = lhs.GetDependencyColumnNames();
+    const auto& actualDependencies = rhs.GetDependencyColumnNames();
+    return lhs.GetExprText() == rhs.GetExprText()
+        && lhs.GetExprTextVersion() == rhs.GetExprTextVersion()
+        && lhs.GetStored() == rhs.GetStored()
+        && lhs.GetWritable() == rhs.GetWritable()
+        && std::is_permutation(expectedDependencies.begin(), expectedDependencies.end(),
+            actualDependencies.begin(), actualDependencies.end());
+}
+
 bool IsImported(const NKikimrSchemeOp::TTableDescription& table) {
     return table.GetReplicationConfig().GetImportState() == NKikimrSchemeOp::TTableReplicationConfig::IMPORTED;
 }
@@ -187,7 +211,10 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         YDB_LOG_TRACE("Get table profiles");
 
         using namespace NKikimrConsole;
-        auto ev = MakeHolder<TEvConfigsDispatcher::TEvGetConfigRequest>((ui32)TConfigItem::TableProfilesConfigItem);
+        auto ev = MakeHolder<TEvConfigsDispatcher::TEvGetConfigRequest>(TVector<ui32>{
+            (ui32)TConfigItem::TableProfilesConfigItem,
+            (ui32)TConfigItem::TableServiceConfigItem,
+        });
         Send(MakeConfigsDispatcherID(SelfId().NodeId()), std::move(ev), IEventHandle::FlagTrackDelivery);
 
         Become(&TThis::StateGetTableProfiles);
@@ -208,6 +235,7 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         YDB_LOG_TRACE("Handle",
             {"ev", ev->Get()->ToString()});
         TableProfiles.Load(ev->Get()->Config->GetTableProfilesConfig());
+        TableServiceConfig = ev->Get()->Config->GetTableServiceConfig();
         DescribeSrcPath();
     }
 
@@ -223,6 +251,7 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
                 Send(YdbProxy, new TEvYdbProxy::TEvDescribeTableRequest(SrcPath, NYdb::NTable::TDescribeTableSettings()
                     .WithSetVal(true)
                     .RequestType("replication")
+                    .Header({{ReplicationColumnExpressionsHeader, "1"}})
                     .WithKeyShardBoundary(true)),
                     0,
                     RetryGeneration);
@@ -292,17 +321,29 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         const auto description = result.GetTableDescription();
         description.SerializeTo(scheme);
 
-        // SDK table descriptions do not retain literal defaults when serialized.
+        // Preserve the defaults carried by the source DescribeTable result.
         const auto& source = NYdb::TProtoAccessor::GetProto(description);
-        THashMap<TStringBuf, const Ydb::TypedValue*> literalDefaults;
+        const bool allowExpressions = AppData()->FeatureFlags.GetEnableBackupAndReplicationColumnExpressions();
+        THashMap<TStringBuf, const Ydb::Table::ColumnMeta*> defaults;
         for (const auto& column : source.columns()) {
-            if (column.has_from_literal()) {
-                literalDefaults.emplace(column.name(), &column.from_literal());
+            const bool hasExpression = column.has_default_from_expression() || column.has_generated_from_expression();
+            if (hasExpression && !allowExpressions) {
+                return Error(NKikimrScheme::StatusPreconditionFailed, "Replication of tables with column expressions is disabled");
+            }
+            if (column.has_from_literal() || hasExpression) {
+                defaults.emplace(column.name(), &column);
             }
         }
         for (auto& column : *scheme.mutable_columns()) {
-            if (const auto it = literalDefaults.find(column.name()); it != literalDefaults.end()) {
-                column.mutable_from_literal()->CopyFrom(*it->second);
+            if (const auto it = defaults.find(column.name()); it != defaults.end()) {
+                const auto& original = *it->second;
+                if (original.has_from_literal()) {
+                    column.mutable_from_literal()->CopyFrom(original.from_literal());
+                } else if (original.has_default_from_expression()) {
+                    column.mutable_default_from_expression()->CopyFrom(original.default_from_expression());
+                } else {
+                    column.mutable_generated_from_expression()->CopyFrom(original.generated_from_expression());
+                }
             }
         }
 
@@ -335,7 +376,7 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         }
         const bool indexedTable = scheme.indexes_size() || hasSequences;
 
-        if (!FillTableDescription(TxBody, scheme, TableProfiles, status, error, indexedTable)) {
+        if (!FillTableDescription(TxBody, scheme, TableProfiles, status, error, indexedTable, &TableServiceConfig)) {
             return Error(NKikimrScheme::StatusSchemeError, error);
         }
 
@@ -978,6 +1019,10 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
                     << ": name: " << column.GetName();
                 return false;
             }
+            if (!AreExpressionDefaultsEqual(column, *it->second)) {
+                error = TStringBuilder() << "Column expression mismatch: " << column.GetName();
+                return false;
+            }
 
             const auto expectedFamily = GetColumnFamilyName(column);
             const auto name = gotFamilyNames.find(it->second->GetFamily());
@@ -1525,6 +1570,7 @@ private:
     TString Owner;
     TVector<TString> NotReplicatedIndexes;
     TTableProfiles TableProfiles;
+    NKikimrConfig::TTableServiceConfig TableServiceConfig;
     ui64 TxId = 0;
     ui64 WaitingTxId = 0;
     NKikimrSchemeOp::TModifyScheme TxBody;

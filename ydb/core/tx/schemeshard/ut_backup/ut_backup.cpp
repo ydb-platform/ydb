@@ -454,7 +454,7 @@ Y_UNIT_TEST_SUITE(TBackupTests) {
         env.TestWaitNotification(runtime, txId);
     }
 
-    Y_UNIT_TEST(ShouldRejectBackupOfTableWithGeneratedColumn) {
+    Y_UNIT_TEST(ShouldRejectBackupToYtOfTableWithGeneratedColumn) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
 
@@ -483,15 +483,15 @@ Y_UNIT_TEST_SUITE(TBackupTests) {
 
         TestBackup(runtime, ++txId, "/MyRoot", R"(
             TableName: "Table"
-            S3Settings {
-                Endpoint: "localhost:1"
-                Scheme: HTTP
+            YTSettings {
+                Host: "localhost"
+                Port: 1
             }
         )",
             { { NKikimrScheme::StatusPreconditionFailed, "Cannot backup table with generated column 'sum'" } });
     }
 
-    Y_UNIT_TEST(ShouldRejectBackupOfTableWithDefaultExpression) {
+    Y_UNIT_TEST(ShouldRejectBackupToYtOfTableWithDefaultExpression) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
 
@@ -516,9 +516,9 @@ Y_UNIT_TEST_SUITE(TBackupTests) {
 
         TestBackup(runtime, ++txId, "/MyRoot", R"pb(
             TableName: "Table"
-            S3Settings {
-                Endpoint: "localhost:1"
-                Scheme: HTTP
+            YTSettings {
+                Host: "localhost"
+                Port: 1
             }
         )pb",
             { { NKikimrScheme::StatusPreconditionFailed,

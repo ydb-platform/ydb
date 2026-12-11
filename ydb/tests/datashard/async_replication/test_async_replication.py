@@ -126,7 +126,10 @@ class TestAsyncReplicationBase(MulticlusterTestBase):
             "--use-virtual-addressing", "false",
             "--item", f"Source={source},Destination={destination}",
             "--format", "proto-json-base64", *extra_args))
-        operation_id = result["id"]
+        self.wait_for_operation(cluster, result["id"])
+
+    def wait_for_operation(self, cluster, operation_id):
+        result = {}
 
         def completed():
             nonlocal result
@@ -137,7 +140,7 @@ class TestAsyncReplicationBase(MulticlusterTestBase):
             assert result.get("status") == "SUCCESS", result
             return True
 
-        assert wait_for(completed, timeout_seconds=100), f"{operation} did not finish: {result}"
+        assert wait_for(completed, timeout_seconds=100), f"Operation {operation_id} did not finish: {result}"
         self.run_cli(cluster, "operation", "forget", operation_id)
 
     # The destination of a replication created with INITIAL_SCAN = FALSE is seeded with a dump of
@@ -257,6 +260,133 @@ class TestAsyncReplicationSchemaChanges(TestAsyncReplicationBase):
         rows = destination.query(f"SELECT key, extra FROM `{table_name}` ORDER BY key")
         assert len(rows) == 2
         assert rows[1].key == 2 and rows[1].extra == 42
+
+
+class TestAsyncReplicationColumnExpressions(TestAsyncReplicationBase):
+    columns = {
+        "d": "d Uint64 DEFAULT RandomNumber(1) * 0ul + 42ul",
+        "v": "v Uint64 GENERATED ALWAYS AS (value + 20ul) VIRTUAL",
+        "s": "s Uint64 GENERATED ALWAYS AS (value + 10ul) STORED",
+    }
+
+    @classmethod
+    def get_extra_grpc_services(cls):
+        return ["replication"]
+
+    @classmethod
+    def get_extra_feature_flags(cls):
+        return super().get_extra_feature_flags() + [
+            "enable_default_from_expression",
+            "enable_generated_stored",
+            "enable_generated_virtual",
+            "enable_fs_backups",
+            "enable_backup_and_replication_column_expressions",
+            "enable_async_replication_schema_changes",
+        ]
+
+    def create_table_with_expressions(self, cluster, table, expressions):
+        definitions = ["key Uint64", "value Uint64"] + [self.columns[name] for name in expressions]
+        cluster.query(f"CREATE TABLE `{table}` ({', '.join(definitions)}, PRIMARY KEY (key))")
+        if "d" in expressions:
+            cluster.query(f"INSERT INTO `{table}` (key, value, d) VALUES (1, 7, 77)")
+        else:
+            cluster.query(f"INSERT INTO `{table}` (key, value) VALUES (1, 7)")
+        cluster.query(f"INSERT INTO `{table}` (key, value) VALUES (2, 8)")
+
+    @staticmethod
+    def select_rows(cluster, table, expressions):
+        columns = ["key", "value", *expressions]
+        rows = cluster.query(f"SELECT {', '.join(columns)} FROM `{table}` ORDER BY key")
+        return [tuple(row[name] for name in columns) for row in rows]
+
+    def check_new_row(self, cluster, table, expressions):
+        generated_and_default = {"d": 42, "s": 19, "v": 29}
+        expected = (3, 9, *(generated_and_default[name] for name in expressions))
+        assert self.select_rows(cluster, table, expressions)[-1] == expected
+        if "s" in expressions or "v" in expressions:
+            generated = "s" if "s" in expressions else "v"
+            with pytest.raises(ydb.issues.Error, match="(?i)generated column"):
+                cluster.query(f"ALTER TABLE `{table}` ALTER COLUMN {generated} SET DEFAULT 5ul")
+            with pytest.raises(ydb.issues.Error, match="(?i)used by generated column"):
+                cluster.query(f"ALTER TABLE `{table}` DROP COLUMN value")
+
+    @pytest.mark.parametrize("expressions", ["d", "s", "v", "dvs"])
+    @pytest.mark.parametrize("backend", ["s3", "nfs"])
+    def test_backup_column_expressions(self, expressions, backend, tmp_path):
+        cluster = self.clusters[0]
+        database = self.get_database()
+        query = Query.create(database, self.get_endpoint(cluster))
+        table = f"expressions_{self.hash_short}"
+        restored = f"{table}_restored"
+        self.create_table_with_expressions(query, table, expressions)
+
+        if backend == "s3":
+            bucket = f"expression-backup-{self.hash_short}"
+            s3 = boto3.client(
+                "s3", endpoint_url=os.environ["S3_ENDPOINT"],
+                aws_access_key_id="test", aws_secret_access_key="test", region_name="us-east-1",
+            )
+            s3.create_bucket(Bucket=bucket)
+            self.run_s3_operation(cluster, "export", bucket, f"{database}/{table}", "table")
+            data = s3.get_object(Bucket=bucket, Key="table/data_00.csv")["Body"].read().decode()
+            self.run_s3_operation(cluster, "import", bucket, "table", f"{database}/{restored}")
+        else:
+            for operation, path_option, item in [
+                ("export", "--root-path", f"source={table},destination=table"),
+                ("import", "--destination-path", f"source=table,destination={restored}"),
+            ]:
+                result = json.loads(self.run_cli(
+                    cluster, operation, "nfs", "--fs-path", str(tmp_path), path_option, database,
+                    "--item", item, "--format", "proto-json-base64",
+                ))
+                self.wait_for_operation(cluster, result["id"])
+            data = (tmp_path / "table" / "data_00.csv").read_text()
+
+        physical = [name for name in expressions if name != "v"]
+        assert [tuple(map(int, row.split(","))) for row in data.splitlines()] == self.select_rows(query, table, physical)
+        assert self.select_rows(query, restored, expressions) == self.select_rows(query, table, expressions)
+
+        query.query(f"INSERT INTO `{restored}` (key, value) VALUES (3, 9)")
+        self.check_new_row(query, restored, expressions)
+
+    @pytest.mark.parametrize("expressions, initial_scan", [
+        ("d", True), ("s", True), ("v", True), ("dvs", True), ("dvs", False),
+    ])
+    def test_replicated_column_expressions(self, expressions, initial_scan):
+        database = self.get_database()
+        table = f"expressions_{self.hash_short}"
+        table_path = f"{database}/{table}"
+        source = Query.create(database, self.get_endpoint(self.clusters[0]))
+        destination = Query.create(database, self.get_endpoint(self.clusters[1]))
+        self.create_table_with_expressions(source, table, expressions)
+        destination.query(f"""
+            CREATE ASYNC REPLICATION `replication_{table}`
+            FOR `{table_path}` AS `{table_path}`
+            WITH (
+                CONNECTION_STRING = 'grpc://{self.get_endpoint(self.clusters[0])}/?database={database}',
+                INITIAL_SCAN = {str(initial_scan).upper()}
+            )
+        """)
+        assert wait_for(lambda: DMLOperations(destination).table_exists(table), timeout_seconds=100)
+        if not initial_scan:
+            self.seed_destination_from_dump(table, table_path, source, destination)
+
+        def check_replica():
+            expected = self.select_rows(source, table, expressions)
+            assert wait_for(lambda: self.select_rows(destination, table, expressions) == expected,
+                            timeout_seconds=100)
+
+        check_replica()
+        if "v" in expressions:
+            source.query(f"ALTER TABLE `{table}` ADD COLUMN extra Uint64")
+        update = "value = 12, d = 99" if "d" in expressions else "value = 12"
+        source.query(f"UPDATE `{table}` SET {update} WHERE key = 1")
+        source.query(f"DELETE FROM `{table}` WHERE key = 2")
+        check_replica()
+
+        assert wait_for(lambda: self.replication_done(destination, table), timeout_seconds=100)
+        self.write_after_done(destination, table, f"INSERT INTO `{table}` (key, value) VALUES (3, 9)")
+        self.check_new_row(destination, table, expressions)
 
 
 class TestAsyncReplicationSerial(TestAsyncReplicationBase):

@@ -1,5 +1,6 @@
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
+#include "schemeshard_generated_column_utils.h"
 #include "schemeshard_impl.h"
 
 #include "index/index_utils.h"
@@ -1025,6 +1026,14 @@ public:
         // CDC schema records contain the resulting column name/type/key
         // snapshot, but cannot reproduce defaults or NOT NULL transitions.
         if (hasSchemaReplicationStream) {
+            for (const auto& drop : alter.GetDropColumns()) {
+                const auto* column = table->Columns.FindPtr(table->GetColumnIdByNameSlow(drop.GetName()));
+                if (column && IsVirtualGeneratedColumn(*column)) {
+                    result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                        "Cannot drop a virtual generated column from a replicated table");
+                    return result;
+                }
+            }
             for (const auto& column : alter.GetColumns()) {
                 const bool altersExistingColumn = table->GetColumnIdByNameSlow(column.GetName())
                     != TTableInfo::InvalidColumnId;

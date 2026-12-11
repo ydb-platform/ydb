@@ -11,6 +11,10 @@
 #include <ydb/core/scheme/scheme_type_info.h>
 #include <ydb/public/api/protos/ydb_table.pb.h>
 
+namespace NKikimrConfig {
+    class TTableServiceConfig;
+}
+
 namespace NKikimrKqp {
     class TKqpAlterTableRequest;
 }
@@ -35,6 +39,8 @@ namespace NYql{
 }
 
 namespace NKikimr {
+
+inline constexpr char ReplicationColumnExpressionsHeader[] = "x-ydb-replication-column-expressions";
 
 enum class EAlterOperationKind {
     // columns, column families, storage, ttl
@@ -257,7 +263,8 @@ void FillMetricsSettings(Ydb::Table::CreateTableRequest& out,
 // in
 bool FillTableDescription(NKikimrSchemeOp::TModifyScheme& out,
     const Ydb::Table::CreateTableRequest& in, const TTableProfiles& profiles,
-    Ydb::StatusIds::StatusCode& status, TString& error, bool indexedTable = false);
+    Ydb::StatusIds::StatusCode& status, TString& error, bool indexedTable = false,
+    const NKikimrConfig::TTableServiceConfig* tableServiceConfig = nullptr);
 bool FillColumnTableDescription(NKikimrSchemeOp::TModifyScheme& out,
     const Ydb::Table::CreateTableRequest& in, Ydb::StatusIds::StatusCode& status, TString& error,
     const TString& sourceDatabase = {}, const TString& targetDatabase = {});

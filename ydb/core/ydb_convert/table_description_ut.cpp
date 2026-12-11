@@ -501,6 +501,89 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
         }
     }
 
+    Y_UNIT_TEST(ColumnExpressionsInTableSchema) {
+        TActorSystemStub actorSystem;
+        NKikimrSchemeOp::TTableDescription source;
+        auto& key = *source.AddColumns();
+        key.SetName("key");
+        key.SetId(1);
+        key.SetType("Uint64");
+        source.AddKeyColumnIds(1);
+        source.AddKeyColumnNames("key");
+
+        const auto addExpression = [&](const char* name, const char* type, const char* text, bool stored, bool writable) {
+            auto& column = *source.AddColumns();
+            column.SetName(name);
+            column.SetId(source.ColumnsSize());
+            column.SetType(type);
+            auto& expression = *column.MutableDefaultFromExpression();
+            expression.SetExprText(text);
+            expression.SetStored(stored);
+            expression.SetWritable(writable);
+            if (!writable) {
+                expression.AddDependencyColumnNames("key");
+            }
+        };
+        addExpression("d", "Uint64", "RandomNumber(1) * 0ul + 42ul", true, true);
+        addExpression("s", "Uint64", "key + 1ul", true, false);
+        addExpression("v", "Uint64", "key + 2ul", false, false);
+        // Existing definitions may use functions excluded by current DEFAULT DDL checks.
+        addExpression("legacy", "String", "CurrentLanguageVersion() || CAST(RandomNumber(1) * 0ul AS String)", true, true);
+        addExpression("null_if", "Uint64", "NullIf(RandomNumber(1), 0ul)", true, true);
+
+        Ydb::Table::CreateTableRequest scheme;
+        NKikimrMiniKQL::TType splitKeyType;
+        FillColumnDescription(scheme, splitKeyType, source);
+        scheme.add_primary_key("key");
+        UNIT_ASSERT(scheme.columns(1).has_default_from_expression());
+        UNIT_ASSERT_VALUES_EQUAL(scheme.columns(2).generated_from_expression().mode(), Ydb::Table::GeneratedExpression::MODE_STORED);
+        UNIT_ASSERT_VALUES_EQUAL(scheme.columns(3).generated_from_expression().mode(), Ydb::Table::GeneratedExpression::MODE_VIRTUAL);
+
+        NKikimrSchemeOp::TModifyScheme restored;
+        auto status = Ydb::StatusIds::SUCCESS;
+        TString error;
+        NKikimrConfig::TTableServiceConfig config;
+        config.SetDefaultLangVer(202504);
+        UNIT_ASSERT_C(FillTableDescription(restored, scheme, TTableProfiles{}, status, error, false, &config), error);
+        const auto& table = restored.GetCreateTable();
+        UNIT_ASSERT_VALUES_EQUAL(table.ColumnsSize(), source.ColumnsSize());
+        for (ui32 i = 1; i < table.ColumnsSize(); ++i) {
+            const auto& expected = source.GetColumns(i).GetDefaultFromExpression();
+            const auto& actual = table.GetColumns(i).GetDefaultFromExpression();
+            UNIT_ASSERT_VALUES_EQUAL(actual.GetExprText(), expected.GetExprText());
+            UNIT_ASSERT_VALUES_EQUAL(actual.GetStored(), expected.GetStored());
+            UNIT_ASSERT_VALUES_EQUAL(actual.GetWritable(), expected.GetWritable());
+            UNIT_ASSERT_VALUES_EQUAL(actual.GetExprTextVersion(), expected.GetExprTextVersion());
+            UNIT_ASSERT_VALUES_EQUAL(actual.DependencyColumnNamesSize(), expected.DependencyColumnNamesSize());
+            if (!expected.GetWritable()) {
+                UNIT_ASSERT_VALUES_EQUAL(actual.GetDependencyColumnNames(0), "key");
+            }
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(InvalidDefaultExpressionInTableSchema, NullableExpression) {
+        TActorSystemStub actorSystem;
+        actorSystem.AppData.FeatureFlags.SetEnableNotNullColumns(true);
+
+        Ydb::Table::CreateTableRequest scheme;
+        auto& column = *scheme.add_columns();
+        column.set_name("key");
+        column.mutable_type()->set_type_id(Ydb::Type::UINT64);
+        column.mutable_default_from_expression()->set_expression(NullableExpression
+            ? "IF(RandomNumber(1) = 0ul, 1ul, NULL)"
+            : "ListLength(RandomNumber(2))");
+        scheme.add_primary_key("key");
+
+        NKikimrSchemeOp::TModifyScheme restored;
+        auto status = Ydb::StatusIds::SUCCESS;
+        TString error;
+        UNIT_ASSERT(!FillTableDescription(restored, scheme, TTableProfiles{}, status, error, false));
+        UNIT_ASSERT_VALUES_EQUAL(status, Ydb::StatusIds::BAD_REQUEST);
+        UNIT_ASSERT_STRING_CONTAINS(error, NullableExpression
+            ? "expression can evaluate to NULL"
+            : "Expected (optional) list or dict type");
+    }
+
     Y_UNIT_TEST_TWIN(PublicColumnExpressionsRejected, Generated) {
         TActorSystemStub actorSystem;
         Ydb::Table::CreateTableRequest create;

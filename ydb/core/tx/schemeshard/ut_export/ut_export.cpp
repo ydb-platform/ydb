@@ -2914,30 +2914,36 @@ partitioning_settings {
 )");
     }
 
-    Y_UNIT_TEST(ShouldRejectExportOfTableWithGeneratedColumn) {
+    Y_UNIT_TEST_TWIN(ExportTableWithColumnExpressions, Enabled) {
         Env();
-        Runtime().GetAppData().FeatureFlags.SetEnableGeneratedStored(true);
-        Runtime().GetAppData().FeatureFlags.SetEnableGeneratedVirtual(true);
+        auto& flags = Runtime().GetAppData().FeatureFlags;
+        flags.SetEnableDefaultFromExpression(true);
+        flags.SetEnableGeneratedStored(true);
+        flags.SetEnableGeneratedVirtual(true);
+        flags.SetEnableBackupAndReplicationColumnExpressions(Enabled);
 
-        const TVector<TString> tables = { R"(
+        const TVector<TString> tables = { R"pb(
             Name: "Table"
-            Columns { Name: "key" Type: "Uint32" }
-            Columns { Name: "a"   Type: "Int32"  }
-            Columns { Name: "b"   Type: "Int32"  }
+            Columns { Name: "key" Type: "Uint64" }
             Columns {
-              Name: "sum"
-              Type: "Int32"
-              DefaultFromExpression {
-                ExprText: "a + b"
-                Stored: true
-                DependencyColumnNames: ["a", "b"]
-              }
+                Name: "d"
+                Type: "Uint64"
+                DefaultFromExpression { ExprText: "RandomNumber(1)" Stored: true Writable: true }
+            }
+            Columns {
+                Name: "v"
+                Type: "Uint64"
+                DefaultFromExpression { ExprText: "key + 1ul" DependencyColumnNames: ["key"] }
+            }
+            Columns {
+                Name: "s"
+                Type: "Uint64"
+                DefaultFromExpression { ExprText: "key + 2ul" Stored: true DependencyColumnNames: ["key"] }
             }
             KeyColumnNames: ["key"]
-        )" };
+        )pb" };
 
-        Run(Runtime(), Env(), tables,
-            Sprintf(R"(
+        RunS3(tables, R"pb(
             ExportToS3Settings {
               endpoint: "localhost:%d"
               scheme: HTTP
@@ -2946,54 +2952,18 @@ partitioning_settings {
                 destination_prefix: ""
               }
             }
-        )",
-                S3Port()),
-            Ydb::StatusIds::CANCELLED);
-    }
+        )pb", Enabled ? Ydb::StatusIds::SUCCESS : Ydb::StatusIds::CANCELLED);
 
-    Y_UNIT_TEST(ShouldRejectExportOfTableWithDefaultExpression) {
-        Env();
-        Runtime().GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
-        ui64 txId = 100;
+        if constexpr (!Enabled) {
+            return;
+        }
 
-        TestCreateTable(Runtime(), ++txId, "/MyRoot", R"pb(
-            Name: "Table"
-            Columns { Name: "key" Type: "Uint32" }
-            Columns {
-              Name: "ts"
-              Type: "Timestamp"
-              DefaultFromExpression {
-                ExprText: "CurrentUtcTimestamp()"
-                Stored: true Writable: true
-              }
-            }
-            KeyColumnNames: ["key"]
-        )pb");
-        Env().TestWaitNotification(Runtime(), txId);
-
-        TestExport(Runtime(), ++txId, "/MyRoot",
-            Sprintf(R"pb(
-            ExportToS3Settings {
-              endpoint: "localhost:%d"
-              scheme: HTTP
-              items {
-                source_path: "/MyRoot/Table"
-                destination_prefix: ""
-              }
-            }
-        )pb",
-                S3Port()));
-        const ui64 exportId = txId;
-        Env().TestWaitNotification(Runtime(), exportId);
-        const auto response = TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::CANCELLED);
-        const auto& entry = response.GetResponse().GetEntry();
-        UNIT_ASSERT_VALUES_EQUAL(entry.IssuesSize(), 1);
-        UNIT_ASSERT_STRING_CONTAINS(entry.GetIssues(0).message(),
-            "Cannot backup table with DEFAULT expression column 'ts'");
-
-        TestForgetExport(Runtime(), ++txId, "/MyRoot", exportId);
-        Env().TestWaitNotification(Runtime(), exportId);
-        TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::NOT_FOUND);
+        Ydb::Table::CreateTableRequest scheme;
+        UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(GetS3FileContent("/scheme.pb"), &scheme));
+        UNIT_ASSERT_VALUES_EQUAL(scheme.columns_size(), 4);
+        UNIT_ASSERT_VALUES_EQUAL(scheme.columns(1).default_from_expression().expression(), "RandomNumber(1)");
+        UNIT_ASSERT_VALUES_EQUAL(scheme.columns(2).generated_from_expression().mode(), Ydb::Table::GeneratedExpression::MODE_VIRTUAL);
+        UNIT_ASSERT_VALUES_EQUAL(scheme.columns(3).generated_from_expression().mode(), Ydb::Table::GeneratedExpression::MODE_STORED);
     }
 
     Y_UNIT_TEST(ShouldPreserveIncrBackupFlag) {

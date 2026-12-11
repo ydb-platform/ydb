@@ -7,6 +7,7 @@
 #include <ydb/core/protos/msgbus_pq.pb.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/tx_datashard.pb.h>
+#include <ydb/core/scheme_types/scheme_type_registry.h>
 #include <ydb/core/tx/datashard/change_record.h>
 #include <ydb/core/tx/datashard/change_record_cdc_serializer.h>
 #include <ydb/library/aclib/user_context.h>
@@ -177,7 +178,8 @@ void CheckInteroperableJsonCell(NScheme::TTypeInfo type, TCell cell, const NJson
         UNIT_ASSERT_C(NFormats::ReadJsonWithFullPrecision(chunk.GetData(), parser), chunk.GetData());
         UNIT_ASSERT_VALUES_EQUAL(json["format"].GetStringSafe(), "INTEROPERABLE_JSON");
         UNIT_ASSERT_VALUES_EQUAL(json["key"][0].GetStringSafe(), "18446744073709551615");
-        UNIT_ASSERT_C(json[reset ? "reset" : "update"]["v"] == expected, chunk.GetData());
+        const auto* value = json.GetValueByPath(reset ? "reset.v" : "update.v");
+        UNIT_ASSERT_C(value && *value == expected, "type id " << type.GetTypeId() << ", record " << chunk.GetData());
 
         if (expected.GetType() == NJson::JSON_DOUBLE && expected.GetDouble() == 0.1) {
             UNIT_ASSERT_STRING_CONTAINS(chunk.GetData(), R"("v":0.1})");
@@ -195,6 +197,7 @@ void CheckInteroperableJsonCell(NScheme::TTypeInfo type, TCell cell, const NJson
         dst->Serialize(applied, pool);
         UNIT_ASSERT_VALUES_EQUAL(applied.GetKey(), body.GetKey().GetData());
         const auto& updates = reset ? applied.GetReset() : applied.GetUpsert();
+        UNIT_ASSERT_VALUES_EQUAL(updates.TagsSize(), 1);
         UNIT_ASSERT_VALUES_EQUAL(updates.GetTags(0), 2);
         if (type.GetTypeId() == NScheme::NTypeIds::JsonDocument && !cell.IsNull()) {
             TSerializedCellVec cells;
@@ -218,8 +221,10 @@ void CheckInteroperableJsonCell(NScheme::TTypeInfo type, TCell cell, const NJson
         NJson::TJsonValue imageJson;
         NJson::TParserCallbacks imageParser(imageJson);
         UNIT_ASSERT(NFormats::ReadJsonWithFullPrecision(chunk.GetData(), imageParser));
-        UNIT_ASSERT_C(imageJson["oldImage"]["v"] == expected, chunk.GetData());
-        UNIT_ASSERT_C(imageJson["newImage"]["v"] == expected, chunk.GetData());
+        for (const auto path : {"oldImage.v", "newImage.v"}) {
+            const auto* imageValue = imageJson.GetValueByPath(path);
+            UNIT_ASSERT_C(imageValue && *imageValue == expected, "type id " << type.GetTypeId() << ", record " << chunk.GetData());
+        }
     }
 }
 
@@ -399,11 +404,32 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         UNIT_FAIL("Add an INTEROPERABLE_JSON round-trip case for " << Ydb::Type::PrimitiveTypeId_Name(type));
     }
 
-    Y_UNIT_TEST(InteroperableJsonRowTableTypesHaveRoundTripTests) {
-        for (const auto type : NScheme::NTypeIds::YqlIds) {
-            // Decimal has its own round-trip test because it carries precision and scale.
-            UNIT_ASSERT_C(type == NScheme::NTypeIds::Decimal || Ydb::Type::PrimitiveTypeId_IsValid(type), NScheme::TypeName(type));
+    Y_UNIT_TEST(InteroperableJsonSchemeTypeNullRoundTrip) {
+        using namespace NScheme::NTypeIds;
+        const NJson::TJsonValue null(NJson::JSON_NULL);
+        for (const auto id : YqlIds) {
+            if (id == Decimal) {
+                CheckInteroperableJsonCell(NScheme::TDecimalType::Default(), TCell(), null);
+                continue;
+            }
+            UNIT_ASSERT_C(Ydb::Type::PrimitiveTypeId_IsValid(id),
+                "Add an INTEROPERABLE_JSON round-trip case for scheme type " << id << " (" << NScheme::TypeName(id) << ")");
+            CheckInteroperableJsonCell(id, TCell(), null);
         }
+
+        const NScheme::TTypeRegistry registry;
+        for (const auto* type : registry.GetTypes()) {
+            const auto id = type->GetTypeId();
+            if (IsYqlType(id) || id == PairUi64Ui64) {
+                continue; // YqlIds are covered above. The deprecated pair is not a supported column type.
+            }
+            UNIT_ASSERT_C(id == String4k || id == String2m,
+                "Add an INTEROPERABLE_JSON round-trip case for registered scheme type " << id << " (" << type->GetName() << ")");
+            CheckInteroperableJsonCell(id, TCell(), null);
+        }
+
+        // PostgreSQL column types are resolved by their type descriptor outside the scheme registry.
+        CheckInteroperableJsonCell(NPg::TypeDescFromPgTypeName("pgtext"), TCell(), null);
     }
 
     Y_UNIT_TEST(InteroperableJsonString4kRoundTrip) {
@@ -434,7 +460,6 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
             UNIT_ASSERT_C(!binary.Error, binary.Error.GetOrElse(""));
             CheckInteroperableJsonCell(type, TCell(binary.Str.data(), binary.Str.size()), text);
         }
-        CheckInteroperableJsonCell(NPg::TypeDescFromPgTypeName("pgtext"), TCell(), NJson::TJsonValue(NJson::JSON_NULL));
         const auto* pgFloat = NPg::TypeDescFromPgTypeName("pgfloat8");
         const auto pgNan = NPg::PgNativeBinaryFromNativeText("NaN", pgFloat);
         UNIT_ASSERT(!pgNan.Error);

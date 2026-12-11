@@ -3,6 +3,7 @@ UNITTEST_FOR(ydb/core/tx/replication/service)
 SIZE(SMALL)
 
 PEERDIR(
+    ydb/core/scheme_types
     ydb/core/tx/datashard
     library/cpp/digest/md5
     library/cpp/json/yson

@@ -31,14 +31,6 @@
 #include <unistd.h>
 #endif
 
-#ifdef _linux_
-#include <sys/syscall.h>
-#endif
-
-#ifndef RENAME_NOREPLACE
-#define RENAME_NOREPLACE (1 << 0)
-#endif
-
 namespace NYql::NDq {
 
 using namespace NActors;
@@ -47,20 +39,6 @@ namespace {
 
 // Read, write, and execute by owner only
 constexpr int DIR_MODE = S_IRWXU;
-#if defined(_linux_)
-int RenameAtNoReplace(int fromDirFd, const char* from, int toDirFd, const char* to) {
-    int result = syscall(SYS_renameat2, fromDirFd, from, toDirFd, to, RENAME_NOREPLACE);
-    if (result != 0 && (errno == EINVAL || errno == ENOSYS)) {
-        result = renameat(fromDirFd, from, toDirFd, to);
-    }
-    return result;
-}
-#elif defined(_unix_)
-int RenameAtNoReplace(int fromDirFd, const char* from, int toDirFd, const char* to) {
-    return renameat(fromDirFd, from, toDirFd, to);
-}
-#endif
-
 #ifdef _unix_
 constexpr int SHARED_ROOT_MODE = MODE0777 | S_ISVTX;
 
@@ -115,9 +93,22 @@ void MakeDirWithMode(const TFsPath& dir, int mode) {
         ythrow TIoSystemError() << "could not change mode of directory " << dir;
     }
 
-    if (RenameAtNoReplace(stagingFd, name.c_str(), parentFd, name.c_str()) != 0 && errno != EEXIST && errno != ENOTEMPTY) {
+    if (mkdirat(parentFd, name.c_str(), S_IRWXU) != 0) {
+        if (errno == EEXIST) {
+            return;
+        }
+        ythrow TIoSystemError() << "could not create directory " << dir;
+    }
+    bool placed = false;
+    Y_DEFER {
+        if (!placed) {
+            unlinkat(parentFd, name.c_str(), AT_REMOVEDIR);
+        }
+    };
+    if (renameat(stagingFd, name.c_str(), parentFd, name.c_str()) != 0 && errno != EEXIST && errno != ENOTEMPTY) {
         ythrow TIoSystemError() << "could not move directory to " << dir;
     }
+    placed = true;
 }
 
 void MakeDirsWithMode(const TFsPath& dir, int mode, int parentMode) {

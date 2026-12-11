@@ -155,6 +155,7 @@ jobs:
                 print(f"GH_PROXY_USED={str(use_proxy).lower()}", file=env)
                 print(f"GH_PROXY_DIRECT_MBPS={(direct.bps or 0) / 1e6:.2f}", file=env)
                 print(f"GH_PROXY_PROXY_MBPS={(proxy.bps or 0) / 1e6:.2f}", file=env)
+                print(f"GH_PROXY_PROXY_STATUS={proxy.reason}", file=env)
                 if not use_proxy:
                     return
                 print("GIT_CONFIG_COUNT=1", file=env)
@@ -196,6 +197,19 @@ jobs:
               "$workspace"|"$workspace"/*) kill -9 "$pid" 2>/dev/null || true ;;
             esac
           done
+        done
+        for _ in $(seq 1 50); do
+          left=
+          for name in git git-remote-http git-remote-https git-index-pack; do
+            for pid in $(pgrep -x "$name" || true); do
+              cwd=$(readlink -f "/proc/$pid/cwd" 2>/dev/null || true)
+              case "$cwd" in
+                "$workspace"|"$workspace"/*) left=1; kill -9 "$pid" 2>/dev/null || true ;;
+              esac
+            done
+          done
+          [ -z "$left" ] && break
+          sleep 0.1
         done
         find "$workspace" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
         if [[ "${GH_PROXY_USED:-}" == true ]]; then

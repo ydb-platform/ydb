@@ -145,6 +145,7 @@ class ProbeTest(unittest.TestCase):
                         "GH_PROXY_USED": str(uses_proxy).lower(),
                         "GH_PROXY_DIRECT_MBPS": f"{(results[0].bps or 0) / MB:.2f}",
                         "GH_PROXY_PROXY_MBPS": f"{(results[1].bps or 0) / MB:.2f}" if len(results) == 2 else "0.00",
+                        "GH_PROXY_PROXY_STATUS": results[1].reason if len(results) == 2 else "skipped",
                     }
                     if uses_proxy:
                         expected.update(

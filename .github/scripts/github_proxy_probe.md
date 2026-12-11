@@ -10,13 +10,13 @@ Probe проверяет proxy при скорости GitHub ниже 1 МБ/с
 Успешный proxy без замера скорости берём только если прямой маршрут упал;
 иначе остаёмся на GitHub. При успешном прямом clone без замера — GitHub.
 
-`GH_PROXY_PROXY_MBPS=0.00` при `GH_PROXY_USED=false` чаще всего значит, что
-proxy не меряли (direct уже был достаточно быстрым), а не что transfer был
-нулевым.
+`GH_PROXY_PROXY_STATUS` — причина замера proxy (`skipped`, `sample completed`,
+`pack stalled`, `git error (...)` и т.п.). `GH_PROXY_PROXY_MBPS=0.00` при
+`status=skipped` значит, что proxy не меряли, а не нулевой transfer.
 
 После сбоя checkout повторяется один раз через другой маршрут, если задан
 `GH_PROXY_URL`. Перед повтором шаг `Switch checkout route` останавливает
-оставшийся git с cwd в workspace и очищает каталог. Лимит на попытку —
+оставшийся git с cwd в workspace, дожидается его выхода и очищает каталог. Лимит на попытку —
 15 минут, а для `rebase` с полной историей — 60 минут. Git прерывает
 HTTP-передачу при скорости ниже 1 КиБ/с в течение минуты.
 

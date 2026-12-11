@@ -548,4 +548,5 @@ message TFeatureFlags {
     // Include resource pools and classifiers in server-side S3 and FS backup/restore.
     optional bool EnableWorkloadManagerBackupRestore = 425 [default = true];
     optional bool DisableScriptExecutionApi = 426 [default = false];
+    optional bool EnableRebuildGlobalSyncIndexes = 427 [default = false];
 }

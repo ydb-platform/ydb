@@ -95,9 +95,9 @@ public:
     }
 
     void CheckTableExistence() {
-        Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(NTableCreator::BuildSchemeCacheNavigateRequest(
-            {PathComponents}, Database
-        ).Release()), IEventHandle::FlagTrackDelivery);
+        auto request = NTableCreator::BuildSchemeCacheNavigateRequest({PathComponents}, Database);
+        request->ResultSet.front().SyncVersion = TableAclDiff.Defined();
+        Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()), IEventHandle::FlagTrackDelivery);
     }
 
     void RunTableRequest() {
@@ -173,7 +173,7 @@ public:
 
     void RunTableModification(
         const THashMap<ui32, TSysTables::TTableColumnInfo>& existingColumns,
-        TIntrusivePtr<TSecurityObject> securityObject,
+        const NSchemeCache::TSchemeCacheNavigate::TDirEntryInfo* self,
         const TVector<NKikimrSchemeOp::TIndexDescription>& existingIndexes,
         const TVector<NKikimrSchemeOp::TSequenceDescription>& existingSequences)
     {
@@ -191,10 +191,10 @@ public:
         ExcludeExistingColumns(existingColumns);
         bool aclChanged = false;
 
-        if (TableAclDiff && securityObject) {
-            auto changedObject = *securityObject;
-            changedObject.ApplyDiff(*TableAclDiff);
-            aclChanged = changedObject != *securityObject || (IsSystemUser && securityObject->GetOwnerSID() != BUILTIN_ACL_METADATA);
+        if (TableAclDiff && self) {
+            NACLib::TACL acl(self->Info.GetACL());
+            acl.ApplyDiff(*TableAclDiff);
+            aclChanged = acl.SerializeAsString() != self->Info.GetACL();
         }
 
         if (Columns.empty() && !aclChanged) {
@@ -264,7 +264,7 @@ public:
                     {"logPrefix", LogPrefix},
                     {"columnsCount", result.Columns.size()},
                     {"hasSecurityObject", (result.SecurityObject ? "true" : "false")});
-                RunTableModification(result.Columns, result.SecurityObject, result.Indexes, result.Sequences);
+                RunTableModification(result.Columns, result.Self.Get(), result.Indexes, result.Sequences);
                 break;
         }
     }
@@ -280,7 +280,7 @@ public:
             case NTxProxy::TResultStatus::ExecAlready:
                 if (ssStatus == NKikimrScheme::EStatus::StatusSuccess || ssStatus == NKikimrScheme::EStatus::StatusAlreadyExists) {
                     if ((ssStatus == NKikimrScheme::EStatus::StatusAlreadyExists
-                            && (!TableIndexes.empty() || !TableSequences.empty()))
+                            && (TableAclDiff || !TableIndexes.empty() || !TableSequences.empty()))
                         || PartialModification)
                     {
                         FallBack();
@@ -684,10 +684,6 @@ private:
         auto& acl = *modifyScheme.MutableModifyACL();
         acl.SetName(TableName());
         acl.SetDiffACL(TableAclDiff->SerializeAsString());
-
-        if (IsSystemUser) {
-            acl.SetNewOwner(BUILTIN_ACL_METADATA);
-        }
     }
 
     void ExcludeExistingColumns(const THashMap<ui32, TSysTables::TTableColumnInfo>& existingColumns) {

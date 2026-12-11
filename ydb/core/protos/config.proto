@@ -2670,6 +2670,18 @@ message TImmediateControlsConfig {
                 MaxValue: 1,
                 DefaultValue: 0 }];
 
+            optional uint64 EnableSecretsExport = 13 [(ControlOptions) = {
+                Description: "Enable secret export",
+                MinValue: 0,
+                MaxValue: 1,
+                DefaultValue: 0 }];
+
+            optional uint64 EnableSecretsImport = 14 [(ControlOptions) = {
+                Description: "Enable secret import",
+                MinValue: 0,
+                MaxValue: 1,
+                DefaultValue: 0 }];
+
         }
 
         optional TBackupToS3Controls S3Controls = 1;

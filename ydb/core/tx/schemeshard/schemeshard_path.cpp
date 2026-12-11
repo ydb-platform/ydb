@@ -1950,7 +1950,7 @@ bool TPath::IsSupportedInExports() const {
         case NKikimrSchemeOp::EPathTypeKesus:
             return SS->BackupSettings.S3Settings.EnableKesusExport;
         case NKikimrSchemeOp::EPathTypeSecret:
-            return AppData()->FeatureFlags.GetEnableSecretsExport();
+            return SS->BackupSettings.S3Settings.EnableSecretsExport;
         case NKikimrSchemeOp::EPathTypePersQueueGroup:
         case NKikimrSchemeOp::EPathTypeTable:
             return true;

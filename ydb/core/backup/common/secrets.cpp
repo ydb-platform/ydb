@@ -8,7 +8,7 @@ namespace NKikimr::NBackup {
 namespace {
 
 bool ShouldExportSecrets(bool noSecrets, const TAppData& appData) {
-    return appData.FeatureFlags.GetEnableSecretsExport() && !noSecrets;
+    return !noSecrets && appData.Icb->BackupControls.S3Controls.EnableSecretsExport.AtomicLoad()->Get();
 }
 
 } // namespace

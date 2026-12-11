@@ -54,8 +54,8 @@ public:
         Runtime.AuditLogBackends = NKikimr::Tests::CreateTestAuditLogBackends(AuditLines);
         Env.ConstructInPlace(Runtime);
 
+        SetSecretsExport(true);
         auto& flags = Runtime.GetAppData().FeatureFlags;
-        flags.SetEnableSecretsExport(true);
         flags.SetEnableEncryptedExport(true);
         flags.SetEnableFsBackups(true);
 
@@ -72,6 +72,10 @@ public:
 
         GrantExportAccess(OWNER_SID);
         CreateSecret("secret", OWNER_SID, /* inherit */ false);
+    }
+
+    void SetSecretsExport(const bool enabled) {
+        TControlBoard::SetValue(enabled, Runtime.GetAppData().Icb->BackupControls.S3Controls.EnableSecretsExport);
     }
 
     void GrantExportAccess(const TString& sid) {
@@ -293,7 +297,7 @@ void CheckExportUnauthorized(TSecretExportEnv& t, Ydb::Export::ExportToS3Request
 Y_UNIT_TEST_SUITE_F(TSchemaSecretsExport, TSecretExportFixture) {
     Y_UNIT_TEST_TWIN(SchemeShardChecksLocalSecretsExportFlag, IsFs) {
         auto observer = Backup->Runtime.AddObserver<TEvExport::TEvCreateExportRequest>([&](auto&) {
-            Backup->Runtime.GetAppData().FeatureFlags.SetEnableSecretsExport(false);
+            Backup->SetSecretsExport(false);
         });
 
         auto request = Backup->BuildExportRequest<IsFs>(/* noSecrets */ false, /* encrypted */ false, "/MyRoot/secret");
@@ -364,7 +368,7 @@ Y_UNIT_TEST_SUITE_F(TSchemaSecretsExportSelection, TSecretExportFixture) {
         TestCreateView(Backup->Runtime, ++Backup->TxId, "/MyRoot", R"(Name: "view" QueryText: "SELECT 1")");
         Backup->Env->TestWaitNotification(Backup->Runtime, Backup->TxId);
 
-        Backup->Runtime.GetAppData().FeatureFlags.SetEnableSecretsExport(SecretsEnabled);
+        Backup->SetSecretsExport(SecretsEnabled);
         auto request = Backup->BuildExportRequest<IsFs>(NoSecrets, /* encrypted */ false, "/MyRoot");
         const auto operation = Backup->Call(std::move(request), OWNER_SID, /* groups */ {}, "/MyRoot");
         UNIT_ASSERT_VALUES_EQUAL_C(operation.status(), Ydb::StatusIds::SUCCESS, operation.ShortDebugString());
@@ -379,12 +383,12 @@ Y_UNIT_TEST_SUITE_F(TSchemaSecretsExportSelection, TSecretExportFixture) {
     Y_UNIT_TEST(RecursiveExportUsesInitialSecretsSetting) {
         TestCreateView(Backup->Runtime, ++Backup->TxId, "/MyRoot", R"(Name: "view" QueryText: "SELECT 1")");
         Backup->Env->TestWaitNotification(Backup->Runtime, Backup->TxId);
-        auto& flags = Backup->Runtime.GetAppData().FeatureFlags;
-        flags.SetEnableSecretsExport(false);
+        auto& control = Backup->Runtime.GetAppData().Icb->BackupControls.S3Controls.EnableSecretsExport;
+        Backup->SetSecretsExport(false);
         auto observer = Backup->Runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySetResult>([&](auto& ev) {
             for (const auto& entry : ev->Get()->Request->ResultSet) {
                 if (entry.Kind == NSchemeCache::TSchemeCacheNavigate::KindSecret) {
-                    flags.SetEnableSecretsExport(true);
+                    Backup->SetSecretsExport(true);
                     return;
                 }
             }
@@ -393,7 +397,7 @@ Y_UNIT_TEST_SUITE_F(TSchemaSecretsExportSelection, TSecretExportFixture) {
         auto request = Backup->BuildExportRequest<false>(/* noSecrets */ false, /* encrypted */ false, "/MyRoot");
         const auto operation = Backup->Call(std::move(request), OWNER_SID, /* groups */ {}, "/MyRoot");
         UNIT_ASSERT_VALUES_EQUAL_C(operation.status(), Ydb::StatusIds::SUCCESS, operation.ShortDebugString());
-        UNIT_ASSERT(flags.GetEnableSecretsExport());
+        UNIT_ASSERT_VALUES_EQUAL(control.AtomicLoad()->Get(), 1);
         Backup->Wait();
         for (const auto& [path, _] : Backup->Files<false>()) {
             UNIT_ASSERT_C(!path.EndsWith("/secret.pb"), path);
@@ -401,7 +405,7 @@ Y_UNIT_TEST_SUITE_F(TSchemaSecretsExportSelection, TSecretExportFixture) {
     }
 
     Y_UNIT_TEST_QUAD(SecretExclusionLeavesNoExportItems, SecretsEnabled, IsFs) {
-        Backup->Runtime.GetAppData().FeatureFlags.SetEnableSecretsExport(SecretsEnabled);
+        Backup->SetSecretsExport(SecretsEnabled);
         auto request = Backup->BuildExportRequest<IsFs>(SecretsEnabled, /* encrypted */ false, "/MyRoot");
         const auto operation = Backup->Call(std::move(request), OWNER_SID, /* groups */ {}, "/MyRoot");
         UNIT_ASSERT_VALUES_EQUAL(operation.status(), Ydb::StatusIds::BAD_REQUEST);
@@ -413,7 +417,7 @@ Y_UNIT_TEST_SUITE_F(TSchemaSecretsExportSelection, TSecretExportFixture) {
     Y_UNIT_TEST_QUAD(ExplicitSecretSelectionWithDisabledFlag, NoSecrets, IsFs) {
         TestCreateView(Backup->Runtime, ++Backup->TxId, "/MyRoot", R"(Name: "view" QueryText: "SELECT 1")");
         Backup->Env->TestWaitNotification(Backup->Runtime, Backup->TxId);
-        Backup->Runtime.GetAppData().FeatureFlags.SetEnableSecretsExport(false);
+        Backup->SetSecretsExport(false);
 
         auto request = Backup->BuildExportRequest<IsFs>(NoSecrets, /* encrypted */ false, "/MyRoot/view");
         auto* secret = request.mutable_settings()->add_items();
@@ -434,7 +438,7 @@ Y_UNIT_TEST_SUITE_F(TSchemaSecretsExportSelection, TSecretExportFixture) {
     Y_UNIT_TEST_QUAD(ExcludedSecretsDoNotRequirePermissionsExport, SecretsEnabled, IsFs) {
         TestCreateView(Backup->Runtime, ++Backup->TxId, "/MyRoot", R"(Name: "view" QueryText: "SELECT 1")");
         Backup->Env->TestWaitNotification(Backup->Runtime, Backup->TxId);
-        Backup->Runtime.GetAppData().FeatureFlags.SetEnableSecretsExport(SecretsEnabled);
+        Backup->SetSecretsExport(SecretsEnabled);
         Backup->Runtime.GetAppData().FeatureFlags.SetEnablePermissionsExport(false);
         Backup->GrantExportAccess(EXPORTER_SID);
         auto request = Backup->BuildExportRequest<IsFs>(SecretsEnabled, /* encrypted */ false, "/MyRoot");
@@ -469,7 +473,7 @@ Y_UNIT_TEST_SUITE_F(TSchemaSecretsExportSelection, TSecretExportFixture) {
             } }
         )");
         Backup->Env->TestWaitNotification(Backup->Runtime, Backup->TxId);
-        Backup->Runtime.GetAppData().FeatureFlags.SetEnableSecretsExport(false);
+        Backup->SetSecretsExport(false);
         auto exportRequest = Backup->BuildExportRequest<false>(/* noSecrets */ false, /* encrypted */ false, "/MyRoot/source");
         const auto operation = Backup->Call(std::move(exportRequest), OWNER_SID, /* groups */ {}, "/MyRoot");
         UNIT_ASSERT_VALUES_EQUAL_C(operation.status(), Ydb::StatusIds::SUCCESS, operation.ShortDebugString());

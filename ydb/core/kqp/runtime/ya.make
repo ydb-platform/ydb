@@ -53,6 +53,7 @@ PEERDIR(
     ydb/core/kqp/common/buffer
     ydb/core/kqp/common/result_set_format
     ydb/core/kqp/common/result_set_format/settings
+    ydb/core/kqp/expr_nodes
     ydb/core/kqp/runtime/common
     ydb/core/kqp/runtime/scheduler
     ydb/core/kqp/runtime/streaming

@@ -19,8 +19,8 @@ class TGRpcConnectionsImpl;
 
 namespace NTopic {
 
-// Holds a writer name among the live named writers of one metric registry until it is destroyed.
-// Writer names and reader names are separate sets.
+// Holds a writer name among the named writers of one metric registry that are not closed, until Release()
+// or destruction. Writer names and reader names are separate sets.
 class TWriterNameLease {
 public:
     TWriterNameLease() = default;
@@ -29,9 +29,11 @@ public:
     TWriterNameLease& operator=(const TWriterNameLease&) = delete;
 
     bool TryAcquire(const NMetrics::IMetricRegistry* registry, std::string_view name);
+    // Any thread, any lock; idempotent: the writer is closed, so its name is free again.
+    void Release() noexcept;
 
 private:
-    const NMetrics::IMetricRegistry* Registry = nullptr;
+    const NMetrics::IMetricRegistry* Registry = nullptr; // under the lock of the name sets
     std::string_view Name;
 };
 

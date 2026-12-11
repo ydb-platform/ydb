@@ -1822,6 +1822,7 @@ TCloseResult TProducer::Close(TDuration closeTimeout) {
     ShutdownFuture.Wait(CloseDeadline);
     RunUserEventLoop();
     Done.store(true);
+    WriterNameLease.Release();
     if (WriterMetrics) {
         WriterMetrics->OnClosed();
     }
@@ -1848,6 +1849,7 @@ TCloseResult TProducer::Close(TDuration closeTimeout) {
 void TProducer::NonBlockingClose() {
     Closed.store(true);
     Done.store(true);
+    WriterNameLease.Release();
     if (WriterMetrics) {
         WriterMetrics->OnClosed();
     }

@@ -4062,10 +4062,27 @@ FROM `{table_name}`"""
         self.wait_completed_checkpoints(kikimr, query_name)
         revoke_permissions(usernames[1])
 
+        kikimr.ydb_client.query(f"""
+            UPSERT INTO `{join_table}`
+                (Data, Value)
+            VALUES
+                ("test_data4", "-Value-J");
+        """)
         self.write_stream(["test_data4"], endpoint=endpoint)
 
         # this parts validate that query is fails after revoke
         assert wait_for(predicate, timeout_seconds=60, step_seconds=1), "Query was not suspended on failed lookup"
+
+        # and validate query resumed after re-grant
+        kikimr.ydb_client.query(f"""
+            UPSERT INTO `{join_table}`
+                (Data, Value)
+            VALUES
+                ("TEST_DATA4", "-VALUE-j");
+        """)
+        grant_permissions(usernames[1])
+        assert wait_for(lambda: query_state()['Status'] == 'RUNNING', timeout_seconds=60, step_seconds=1)
+        assert self.read_stream(1, topic_path=self.output_topic, endpoint=endpoint) == ["test_data4-Value-J-VALUE-j"]
 
         kikimr.ydb_client.query(f"""
             DROP STREAMING QUERY `{query_name}`;

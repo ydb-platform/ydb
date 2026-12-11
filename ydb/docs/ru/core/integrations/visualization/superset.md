@@ -32,7 +32,7 @@
     * **Display Name** — наименование соединения с {{ ydb-short-name }} в Apache Superset;
     * **SQLAlchemy URI** — строка вида `ydb://{host}:{port}/{database_name}`, где **host** и **port** — соответствующие значения из [эндпоинта](../../concepts/connect.md#endpoint) кластера {{ ydb-short-name }}, **database_name** — путь к [базе данных](../../concepts/glossary.md#database).
 
-    ![](_assets/superset-ydb-connection-details.png =400x)
+    ![](_assets/superset-ydb-connection-details.png){width=400}
 
 1. Опционально, с помощью поля `Secure Extra` на вкладке `Advanced / Security` можно указать параметры аутентификации.
 
@@ -106,7 +106,7 @@
     * **PASSWORD** — пароль для подключения к базе данных {{ ydb-short-name }}.
     * **DISPLAY NAME** — наименование соединения с {{ ydb-short-name }} в Apache Superset.
 
-    ![](_assets/superset-ydb-pg-connection-details.png =400x)
+    ![](_assets/superset-ydb-pg-connection-details.png){width=400}
 
 1. Нажмите кнопку **CONNECT**.
 1. Нажмите кнопку **FINISH**, чтобы сохранить подключение.

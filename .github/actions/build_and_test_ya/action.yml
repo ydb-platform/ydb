@@ -6,6 +6,9 @@ inputs:
     description: "limit build and test to specific target"
   build_preset:
     type: string
+  build_profile:
+    description: Optional named build profile
+    default: ""
   run_tests:
     type: boolean
     default: true
@@ -250,6 +253,8 @@ runs:
       id: build
       shell: bash
       env:
+        BUILD_PROFILE: ${{ inputs.build_profile }}
+        ADDITIONAL_YA_MAKE_ARGS: ${{ inputs.additional_ya_make_args }}
         # Python and C++ PortManager read VALID_PORT_RANGE when allocating ports
         # for tests and recipes. Keep them away from standard service ports
         # (e.g. PostgreSQL 5432) and the default Linux ephemeral port range
@@ -337,57 +342,70 @@ runs:
         IS_TEST_RESULT_IGNORED=0
         DASHBOARD_SANITIZER=""
 
-        case "$BUILD_PRESET" in
-          debug)
-            params+=(--build "debug")
-            ;;
-          relwithdebinfo)
-            params+=(--build "relwithdebinfo")
-            ;;
-          release)
-            params+=(--build "release")
-            ;;
-          release-asan)
-            params+=(
-              --build "release" --sanitize="address"
-            )
-            DASHBOARD_SANITIZER="address"
-            ;;
-          release-tsan)
-            params+=(
-              --build "release" --sanitize="thread"
-            )
-            DASHBOARD_SANITIZER="thread"
-            if [ -z "$TEST_RETRY_COUNT" ]; then
-              TEST_RETRY_COUNT=1
-            fi
-            IS_TEST_RESULT_IGNORED=1
-            ;;
-          release-msan)
-            params+=(
-              --build "release" --sanitize="memory"
-            )
-            DASHBOARD_SANITIZER="memory"
-            if [ -z "$TEST_RETRY_COUNT" ]; then
-              TEST_RETRY_COUNT=1
-            fi
-            IS_TEST_RESULT_IGNORED=1
-            ;;
-          *)
-            echo "Invalid preset: $BUILD_PRESET"
+        if [[ -n "$BUILD_PROFILE" ]]; then
+          if [[ -n "$ADDITIONAL_YA_MAKE_ARGS" && "$ADDITIONAL_YA_MAKE_ARGS" != "-DDEBUGINFO_LINES_ONLY" ]]; then
+            echo "::error::With build_profile, additional_ya_make_args must be empty or -DDEBUGINFO_LINES_ONLY"
             exit 1
-            ;;
-        esac
+          fi
+
+          profile_dir=$(mktemp -d)
+          python3 -I "$BUILD_PROFILES_SNAPSHOT" "$BUILD_PROFILE" --output-dir "$profile_dir"
+          mapfile -t profile_args < "$profile_dir/args"
+          params+=("${profile_args[@]}")
+          DASHBOARD_SANITIZER=$(<"$profile_dir/sanitize")
+          rm -r -- "$profile_dir"
+        else
+          case "$BUILD_PRESET" in
+            debug)
+              params+=(--build "debug")
+              ;;
+            relwithdebinfo)
+              params+=(--build "relwithdebinfo")
+              ;;
+            release)
+              params+=(--build "release")
+              ;;
+            release-asan)
+              params+=(
+                --build "release" --sanitize="address"
+              )
+              DASHBOARD_SANITIZER="address"
+              ;;
+            release-tsan)
+              params+=(
+                --build "release" --sanitize="thread"
+              )
+              DASHBOARD_SANITIZER="thread"
+              ;;
+            release-msan)
+              params+=(
+                --build "release" --sanitize="memory"
+              )
+              DASHBOARD_SANITIZER="memory"
+              ;;
+            *)
+              echo "Invalid preset: $BUILD_PRESET"
+              exit 1
+              ;;
+          esac
+
+          if [[ -n "$ADDITIONAL_YA_MAKE_ARGS" ]]; then
+            params+=($ADDITIONAL_YA_MAKE_ARGS)
+          fi
+        fi
+
+        if [[ "$DASHBOARD_SANITIZER" == thread || "$DASHBOARD_SANITIZER" == memory ]]; then
+          if [ -z "$TEST_RETRY_COUNT" ]; then
+            TEST_RETRY_COUNT=1
+          fi
+          IS_TEST_RESULT_IGNORED=1
+        fi
 
         echo "IS_TEST_RESULT_IGNORED=$IS_TEST_RESULT_IGNORED" >> $GITHUB_ENV
 
         if [ -z "$TEST_RETRY_COUNT" ]; then
           # Default: 3 attempts; TSAN/MSAN select 1 above.
           TEST_RETRY_COUNT=3
-        fi
-
-        if [ ! -z "${{ inputs.additional_ya_make_args }}" ]; then
-          params+=(${{ inputs.additional_ya_make_args }})
         fi
 
         params+=(

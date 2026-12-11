@@ -372,6 +372,37 @@ jobs:
       with:
         ci_ydb_service_account_key_file_credentials: ${{ secrets.CI_YDB_SERVICE_ACCOUNT_KEY_FILE_CREDENTIALS }}
         ydb_qa_config: ${{ vars.YDB_QA_CONFIG }}
+    - &resolve_build_profile
+      name: Resolve build profile
+      id: resolve-profile
+      shell: python3 -I {0}
+      env:
+        LEGACY_BUILD_PRESET: ${{ matrix.build_preset }}
+      run: |
+        import os
+        import runpy
+        import subprocess
+        import tempfile
+        from pathlib import Path
+
+        workflow_sha = os.environ["GITHUB_WORKFLOW_SHA"]
+        profile_path = "ydb/ci/build_profiles/build_profiles.py"
+        if subprocess.run(["git", "cat-file", "-e", f"{workflow_sha}^{{commit}}"]).returncode:
+            subprocess.run(["git", "fetch", "--no-tags", "--depth=1", "origin", workflow_sha], check=True)
+
+        directory = Path(tempfile.mkdtemp(prefix="ydb-build-profile.", dir=os.environ["RUNNER_TEMP"]))
+        snapshot = directory / "build_profiles.py"
+        snapshot.write_bytes(subprocess.check_output(["git", "show", f"{workflow_sha}:{profile_path}"]))
+        profiles = runpy.run_path(str(snapshot))
+        name = profiles["profile_for_preset"](os.environ["LEGACY_BUILD_PRESET"])
+        profile = profiles["get_profile"](name)
+        if profile is None:
+            raise SystemExit(f"Unknown build profile: {name}")
+
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            print(f"name={name}", file=output)
+            print(f"preset={profile['legacy_build_preset']}", file=output)
+            print(f"snapshot={snapshot}", file=output)
     - name: Build and test
       if: |
           (matrix.build_preset == 'release-asan') || 
@@ -385,8 +416,11 @@ jobs:
             contains(github.event.pull_request.labels.*.name, 'run-msan-tests') || 
             contains(github.event.pull_request.labels.*.name, 'run-sanitizer-tests'))
       uses: ./.github/actions/build_and_test_ya
+      env:
+        BUILD_PROFILES_SNAPSHOT: ${{ steps.resolve-profile.outputs.snapshot }}
       with:
-        build_preset: ${{ matrix.build_preset }}
+        build_profile: ${{ steps.resolve-profile.outputs.name }}
+        build_preset: ${{ steps.resolve-profile.outputs.preset }}
         build_target: ${{ matrix.build_target }}
         increment: true
         run_tests: ${{ contains(fromJSON('["relwithdebinfo", "release-asan", "release-tsan", "release-msan"]'), matrix.build_preset) }}
@@ -538,11 +572,15 @@ jobs:
       with:
         ci_ydb_service_account_key_file_credentials: ${{ secrets.CI_YDB_SERVICE_ACCOUNT_KEY_FILE_CREDENTIALS }}
         ydb_qa_config: ${{ vars.YDB_QA_CONFIG }}
+    - *resolve_build_profile
     - name: Build and test
       if: fromJSON(vars.CHECKS_SWITCH)[matrix.switch_key] == true
       uses: ./.github/actions/build_and_test_ya
+      env:
+        BUILD_PROFILES_SNAPSHOT: ${{ steps.resolve-profile.outputs.snapshot }}
       with:
-        build_preset: ${{ matrix.build_preset }}
+        build_profile: ${{ steps.resolve-profile.outputs.name }}
+        build_preset: ${{ steps.resolve-profile.outputs.preset }}
         build_target: "ydb/"
         increment: true
         run_tests: true

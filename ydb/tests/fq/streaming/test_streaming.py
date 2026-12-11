@@ -4009,7 +4009,7 @@ FROM `{table_name}`"""
                         return False
                     except (ydb.issues.Unauthorized, ydb.issues.SchemeError, ydb.issues.Aborted) as ex:
                         logger.debug("expected error: %r", ex)
-                # note that ACL propagation wait is still racy and impossible to perform property
+                # note that ACL propagation wait is still racy and impossible to perform properly
                 # (and this sleep is also stupid and insufficient)
                 time.sleep(1)
                 return True

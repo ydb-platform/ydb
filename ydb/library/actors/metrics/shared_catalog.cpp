@@ -1,7 +1,7 @@
 #include "shared_catalog.h"
 #include "shared_pool.h"
 #include "lines/dynamic_group_line.h"
-#include "protos/shared_schema.pb.h"
+#include <ydb/library/actors/metrics/protos/shared_schema.pb.h>
 
 #include <util/generic/hash_set.h>
 #include <util/stream/file.h>
@@ -15,9 +15,9 @@ namespace NActors {
         }
 
         template <class TMessage>
-        void WriteLabels(TMessage& message, const TVector<TLabel>& labels) {
+        void WriteLabels(TMessage* output, const TVector<TLabel>& labels) {
             for (const auto& label : labels) {
-                auto* item = message.AddLabels();
+                auto* item = output->Add();
                 item->SetName(label.Name);
                 item->SetValue(label.Value);
             }
@@ -37,17 +37,13 @@ namespace NActors {
                 const TDynamicGroupSchema& schema) {
             NProto::TSharedGroupSchema message;
             message.SetLineName(line.Name);
-            for (const auto& label : line.Labels) {
-                auto* item = message.AddLineLabels();
-                item->SetName(label.Name);
-                item->SetValue(label.Value);
-            }
+            WriteLabels(message.MutableLineLabels(), line.Labels);
             message.SetMode(static_cast<ui32>(schema.Mode));
             for (const auto& field : schema.Definitions) {
                 auto* item = message.AddFields();
                 item->SetName(field.Name);
                 item->SetType(static_cast<ui32>(field.Type));
-                WriteLabels(*item, field.Labels);
+                WriteLabels(item->MutableLabels(), field.Labels);
             }
             directory.MkDir(0700);
             const auto temp = directory / "pending";
@@ -91,9 +87,10 @@ namespace NActors {
 
     const TSharedMetricCatalog::TDescriptor* TSharedMetricCatalog::RetainRecovered(uint128 key, std::span<const TLabel> commonLabels) {
         auto& entry = Entries[key];
-        if (!entry.References++) {
+        if (entry.References == 0) {
             entry.Descriptor = ReadDescriptor(Directory / FileName(key), key, commonLabels);
         }
+        ++entry.References;
         return entry.Descriptor ? &*entry.Descriptor : nullptr;
     }
 
@@ -116,7 +113,8 @@ namespace NActors {
 
     void TSharedMetricCatalog::Release(uint128 key) {
         auto it = Entries.find(key);
-        if (!--it->second.References) {
+        Y_ASSERT(it != Entries.end() && it->second.References);
+        if (--it->second.References == 0) {
             if (it->second.Descriptor) {
                 NFs::Remove((Directory / FileName(key)).GetPath());
             }

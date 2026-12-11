@@ -80,6 +80,11 @@ Y_UNIT_TEST_SUITE(TInMemoryMetricsViewerTest) {
             UNIT_ASSERT(recovered["points"] == expected["points"]);
         };
         verify(); // Before the sampler has registered anything.
+        const auto directory = dir.Path() / "counts.schemas-v1";
+        TVector<TString> descriptors;
+        directory.ListNames(descriptors);
+        UNIT_ASSERT_VALUES_EQUAL(descriptors.size(), 1);
+
         auto next = TDynamicGroupLine::Create(&backend, "monium.page.new", {
             {"monium.utils", {{"sensor", "elapsed"}, {"execpool", "User"}}, EGroupValueType::Unsigned},
         });

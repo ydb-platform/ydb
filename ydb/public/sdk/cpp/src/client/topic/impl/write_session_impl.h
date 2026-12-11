@@ -2,6 +2,7 @@
 
 #include "transaction.h"
 #include "deferred_publication_ack_tracker.h"
+#include "writer_metrics.h"
 
 #include <ydb/public/sdk/cpp/src/client/topic/common/callback_context.h>
 #include <ydb/public/sdk/cpp/src/client/topic/impl/common.h>
@@ -12,8 +13,6 @@
 #include <variant>
 
 namespace NYdb::inline Dev::NTopic {
-
-class TWriterMetrics;
 
 bool IsInactivePartitionError(EStatus status, const NIssue::TIssues& issues);
 
@@ -385,8 +384,7 @@ public:
             std::shared_ptr<TTopicClient::TImpl> client,
             std::shared_ptr<TGRpcConnectionsImpl> connections,
             TDbDriverStatePtr dbDriverState,
-            bool closeOnInactivePartition,
-            std::shared_ptr<TWriterMetrics> writerMetrics);
+            bool closeOnInactivePartition);
 
     std::optional<TWriteSessionEvent::TEvent> GetEvent(bool block = false);
     std::vector<TWriteSessionEvent::TEvent> GetEvents(bool block = false,
@@ -515,9 +513,11 @@ private:
 private:
     TWriteSessionSettings Settings;
     const bool CloseOnInactivePartition;
-    const std::shared_ptr<TWriterMetrics> WriterMetrics;
     std::shared_ptr<TTopicClient::TImpl> Client;
     std::shared_ptr<TGRpcConnectionsImpl> Connections;
+    // The lease refers to the registry in Connections and the name in Settings.
+    TWriterNameLease WriterNameLease;
+    std::shared_ptr<TWriterMetrics> WriterMetrics;
 
     std::shared_ptr<IWriteSessionConnectionProcessorFactory> ConnectionFactory;
     TDbDriverStatePtr DbDriverState;

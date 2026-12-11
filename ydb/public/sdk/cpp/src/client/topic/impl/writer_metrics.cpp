@@ -6,13 +6,57 @@
 
 #include <ydb/public/sdk/cpp/src/client/impl/observability/constants.h>
 
+#include <initializer_list>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace NYdb::inline Dev::NTopic {
 
 namespace NObs = NObservability;
+
+namespace {
+
+struct TActiveWriterNames {
+    std::mutex Lock;
+    std::unordered_map<const NMetrics::IMetricRegistry*, std::unordered_set<std::string_view>> Names;
+};
+
+TActiveWriterNames& ActiveWriterNames() {
+    // Sessions owned by static objects can release leases during process shutdown.
+    static auto* const names = new TActiveWriterNames;
+    return *names;
+}
+
+} // namespace
+
+bool TWriterNameLease::TryAcquire(const NMetrics::IMetricRegistry* registry, std::string_view name) {
+    auto& active = ActiveWriterNames();
+    std::lock_guard guard(active.Lock);
+    auto [it, inserted] = active.Names.try_emplace(registry, std::initializer_list<std::string_view>{name});
+    if (!inserted && !it->second.insert(name).second) {
+        return false;
+    }
+
+    Registry = registry;
+    Name = name;
+    return true;
+}
+
+TWriterNameLease::~TWriterNameLease() {
+    if (Registry) {
+        auto& active = ActiveWriterNames();
+        std::lock_guard guard(active.Lock);
+        auto it = active.Names.find(Registry);
+        it->second.erase(Name);
+        if (it->second.empty()) {
+            active.Names.erase(it);
+        }
+    }
+}
 
 std::shared_ptr<TWriterMetrics> TWriterMetrics::Create(
     const std::shared_ptr<TGRpcConnectionsImpl>& connections,

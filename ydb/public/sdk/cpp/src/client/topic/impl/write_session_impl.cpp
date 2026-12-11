@@ -2,7 +2,6 @@
 
 #include "deferred_publication_ack_tracker.h"
 #include "topic_path.h"
-#include "writer_metrics.h"
 
 #include <ydb/public/sdk/cpp/src/client/topic/common/log_lazy.h>
 #include <ydb/public/sdk/cpp/src/client/topic/common/trace_lazy.h>
@@ -215,11 +214,9 @@ TWriteSessionImpl::TWriteSessionImpl(
          std::shared_ptr<TTopicClient::TImpl> client,
          std::shared_ptr<TGRpcConnectionsImpl> connections,
          TDbDriverStatePtr dbDriverState,
-         bool closeOnInactivePartition,
-         std::shared_ptr<TWriterMetrics> writerMetrics)
+         bool closeOnInactivePartition)
     : Settings(settings)
     , CloseOnInactivePartition(closeOnInactivePartition)
-    , WriterMetrics(std::move(writerMetrics))
     , Client(std::move(client))
     , Connections(std::move(connections))
     , DbDriverState(std::move(dbDriverState))
@@ -273,6 +270,17 @@ void TWriteSessionImpl::Start(const TDuration& delay) {
             }
             return;
         }
+        if (auto registry = Connections->GetExternalMetricRegistry();
+            registry && !Settings.WriterName_.empty() && !WriterNameLease.TryAcquire(registry.get(), Settings.WriterName_))
+        {
+            issues.AddIssue(std::string("Writer name '") + Settings.WriterName_
+                + "' is already in use for this metric registry.");
+            with_lock(Lock) {
+                CloseImpl(EStatus::BAD_REQUEST, MakeIssueWithSubIssues("Invalid write session settings", issues));
+            }
+            return;
+        }
+        WriterMetrics = TWriterMetrics::Create(Connections, Settings, Settings.MaxMemoryUsage_);
 
         with_lock(Lock) {
             HandleWakeUpImpl();
@@ -376,7 +384,10 @@ TWriteSessionImpl::THandleResult TWriteSessionImpl::RestartImpl(const TPlainStat
         }
         nextDelay = RetryState->GetNextRetryDelay(status.Status);
     }
-    if (WriterMetrics) { WriterMetrics->RecordSessionError(nextDelay ? ESessionErrorRetryDecision::Retry : ESessionErrorRetryDecision::Stop, status.Status); }
+    if (WriterMetrics) {
+        WriterMetrics->RecordSessionError(
+            nextDelay ? ESessionErrorRetryDecision::Retry : ESessionErrorRetryDecision::Stop, status.Status);
+    }
 
     if (nextDelay) {
         KeepRetryStateUntilAck = KeepRetryStateUntilAck || writeOverloaded;
@@ -915,7 +926,9 @@ void TWriteSessionImpl::WriteInternal(TContinuationToken&&, TWriteMessage&& mess
                 message.MessageMeta_,
                 std::move(writeContext)
         );
-        if (WriterMetrics) { WriterMetrics->OnAccepted(message); }
+        if (WriterMetrics) {
+            WriterMetrics->OnAccepted(message);
+        }
 
         ContinuationTokenIssued = false;
         OnMemoryUsageChangedImpl(static_cast<i64>(bufferSize));
@@ -1542,7 +1555,9 @@ TWriteSessionImpl::TProcessSrvMessageResult TWriteSessionImpl::ProcessServerMess
                 OnErrorResolved();
             }
             //EventsQueue->PushEvent(std::move(acksEvent));
-            if (WriterMetrics) { WriterMetrics->OnWritten(acksEvent.Acks.size()); }
+            if (WriterMetrics) {
+                WriterMetrics->OnWritten(acksEvent.Acks.size());
+            }
             result.Events.emplace_back(std::move(acksEvent));
             break;
         }
@@ -2407,7 +2422,9 @@ void TWriteSessionImpl::CloseImpl(TPlainStatus&& status) {
     if (EventsQueue->IsClosed()) {
         return;
     }
-    if (WriterMetrics && !Aborting) { WriterMetrics->RecordSessionError(ESessionErrorRetryDecision::Stop, status.Status); }
+    if (WriterMetrics) {
+        WriterMetrics->RecordSessionError(ESessionErrorRetryDecision::Stop, status.Status);
+    }
     LOG_LAZY(DbDriverState->Log, TLOG_INFO, LogPrefixImpl() << "Write session will now close");
     EventsQueue->Close(TSessionClosedEvent(std::move(status)));
     AbortImpl().Cancel();

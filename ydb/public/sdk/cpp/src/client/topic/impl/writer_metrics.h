@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string_view>
 
 namespace NYdb::inline Dev {
 
@@ -16,8 +17,25 @@ class TGRpcConnectionsImpl;
 
 namespace NTopic {
 
-// Topic writer metrics of the SDK metrics contract. Writer threads only add to the counters; the
-// driver's export thread publishes them.
+// Holds a writer name among the live named writers of one metric registry until it is destroyed.
+// Writer names and reader names are separate sets.
+class TWriterNameLease {
+public:
+    TWriterNameLease() = default;
+    ~TWriterNameLease();
+    TWriterNameLease(const TWriterNameLease&) = delete;
+    TWriterNameLease& operator=(const TWriterNameLease&) = delete;
+
+    bool TryAcquire(const NMetrics::IMetricRegistry* registry, std::string_view name);
+
+private:
+    const NMetrics::IMetricRegistry* Registry = nullptr;
+    std::string_view Name;
+};
+
+// Topic writer metrics of the SDK metrics contract for one write session or producer whose settings
+// passed validation and whose name is leased. Writer threads only add to the counters; the driver's
+// export thread publishes them.
 class TWriterMetrics final : public TTopicMetricsSource {
 public:
     using TClock = std::chrono::steady_clock;

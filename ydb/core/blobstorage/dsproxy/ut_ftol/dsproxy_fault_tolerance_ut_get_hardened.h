@@ -79,7 +79,7 @@ public:
                         lostDisks |= {&Info->GetTopology(), Info->GetVDiskId(diskIdx)};
                     }
                 }
-                const bool fitsFailModel = Info->GetQuorumChecker().CheckFailModelForGroup(failedDisks);
+                const bool fitsFailModel = TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(failedDisks);
 
                 TString data;
                 const NKikimrProto::EReplyStatus status = GetBlob(id, false, &data,
@@ -133,7 +133,7 @@ public:
                     if (!blobInfo.AlmostWritten && !blobInfo.Unwritten) {
                         // it's okay if proxy returns DATA for fully written blob with excessive failures, but it
                         // must reply with ERROR in phantom check mode
-                        if (Info->GetQuorumChecker().CheckFailModelForGroup(lostDisks)) {
+                        if (TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(lostDisks)) {
                             failure = true;
                             UNIT_ASSERT(restorable);
                         } else if (const NKikimrProto::EReplyStatus status = GetBlob(id, false, &data, true); status == NKikimrProto::NODATA) {
@@ -233,13 +233,12 @@ public:
     void WriteParts() {
         const TBlobStorageGroupType type = Info->Type;
         const TBlobStorageGroupInfo::TTopology *topology = &Info->GetTopology();
-        const TBlobStorageGroupInfo::IQuorumChecker& checker = topology->GetQuorumChecker();
 
         TSubgroupPartLayout::GeneratePossibleLayouts(type, 1, [&](const TSubgroupPartLayout& layout) {
             bool almostWritten = false;
             bool unwritten = false;
 
-            if (checker.GetBlobState(layout, {topology}) == TBlobStorageGroupInfo::EBS_FULL) {
+            if (TBlobStorageGroupInfo::GetGeometryBlobState(layout, {topology}) == TBlobStorageGroupInfo::EBS_FULL) {
                 almostWritten = false; // blob is fully written
             } else {
                 // try to add one more part to make it fully written, if possible
@@ -268,7 +267,7 @@ public:
                         if (match) {
                             TSubgroupPartLayout temp(layout);
                             temp.AddItem(idxInSubgroup, partIdx, type);
-                            if (checker.GetBlobState(temp, {topology}) == TBlobStorageGroupInfo::EBS_FULL) {
+                            if (TBlobStorageGroupInfo::GetGeometryBlobState(temp, {topology}) == TBlobStorageGroupInfo::EBS_FULL) {
                                 found = true;
                             }
                         }

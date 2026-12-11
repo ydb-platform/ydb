@@ -6,6 +6,13 @@ import os
 import library.python.svn_version as vcs
 
 
+def nemesis_orchestrator_url(hosts) -> str:
+    """Match the sorted host and APP_PORT used by nemesis install."""
+    if not hosts:
+        raise RuntimeError("Cannot determine orchestrator host: no hosts")
+    return f"http://{min(hosts)}:{int(os.getenv('APP_PORT', '31434'))}"
+
+
 def get_external_param(name: str, default: Any) -> Any:
     """Get external test parameter with fallback to default.
 

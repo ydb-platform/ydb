@@ -9,11 +9,10 @@ TSharedPageRef UnUse(TSharedPageRef sharedBody) {
     return sharedBody;
 }
 
-TPrivatePageCache::TPage::TPage(TPageOffset offset, size_t size, TSharedPageRef sharedBody, TPageCollection* pageCollection)
+TPrivatePageCache::TPage::TPage(TPageOffset offset, size_t size, TSharedPageRef sharedBody)
     : Offset(offset)
     , Size(size)
     , SharedBody(UnUse(std::move(sharedBody)))
-    , PageCollection(pageCollection)
 {
     Y_ENSURE(SharedBody);
 }
@@ -33,8 +32,7 @@ TPrivatePageCache::TPageCollection::TPageCollection(const TPageCollection &pageC
 {
     PageMap.reserve(pageCollection.PageMap.size());
     for (const auto& page : pageCollection.PageMap) {
-        Y_ASSERT(page);
-        AddPage(page->Offset, page->Size, page->SharedBody);
+        AddPage(page.Offset, page.Size, page.SharedBody);
     }
 }
 
@@ -56,15 +54,13 @@ THashMap<TLogoBlobID, THashSet<TPageOffset>> TPrivatePageCache::AddPageCollectio
 
     THashMap<TLogoBlobID, THashSet<TPageOffset>> sharedCacheTouches;
     for (const auto& page : pageCollection->GetPageMap()) {
-        Y_ASSERT(page);
-
-        Stats.SharedBodyBytes += page->Size;
-        if (pageCollection->IsStickyPage(page->Offset)) {
-            Stats.StickyBytes += page->Size;
+        Stats.SharedBodyBytes += page.Size;
+        if (pageCollection->IsStickyPage(page.Offset)) {
+            Stats.StickyBytes += page.Size;
         }
 
         // notify shared cache that we have a page handle
-        sharedCacheTouches[page->PageCollection->Id].insert(page->Offset);
+        sharedCacheTouches[pageCollection->Id].insert(page.Offset);
     }
 
     if (pageCollection->GetCacheMode() == ECacheMode::TryKeepInMemory) {
@@ -76,11 +72,9 @@ THashMap<TLogoBlobID, THashSet<TPageOffset>> TPrivatePageCache::AddPageCollectio
 
 void TPrivatePageCache::DropPageCollection(TPageCollection *pageCollection) {
     for (const auto& page : pageCollection->GetPageMap()) {
-        Y_ASSERT(page);
-
-        Stats.SharedBodyBytes -= page->Size;
-        if (pageCollection->IsStickyPage(page->Offset)) {
-            Stats.StickyBytes -= page->Size;
+        Stats.SharedBodyBytes -= page.Size;
+        if (pageCollection->IsStickyPage(page.Offset)) {
+            Stats.StickyBytes -= page.Size;
         }
     }
 

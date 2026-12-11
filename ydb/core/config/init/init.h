@@ -1,6 +1,6 @@
 #pragma once
 
-#include <ydb/core/driver_lib/run/service_mask.h>
+#include <ydb/core/driver_lib/service_initializer/service_mask.h>
 #include <ydb/core/base/event_filter.h>
 #include <ydb/core/util/source_location.h>
 #include <ydb/core/protos/config.pb.h>

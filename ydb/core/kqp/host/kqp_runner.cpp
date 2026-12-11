@@ -528,7 +528,7 @@ private:
             static const char passes = 0;
             
             auto newRBOPreparedExplainTransformer = traced(CreateKqpRBOExplainPreparedTransformer(
-                Gateway, Cluster, TransformCtx, &funcRegistry, *typesCtx, OptimizeCtx), "Build explain plan");
+                Cluster, SessionCtx->GetDatabase(), TransformCtx, *typesCtx, OptimizeCtx), "Build explain plan");
 
             auto rboKqpTypeAnnTransformer = TTransformationPipeline(typesCtx, CreateKqpTypeAnnCallableFactory(*typesCtx, Config->FeatureFlags.GetDisablePgCompatibility()))
                 .Add(TAutoPtr<IGraphTransformer>(new TRboGcTransformer()), "GC")

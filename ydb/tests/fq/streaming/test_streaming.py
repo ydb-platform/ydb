@@ -4058,6 +4058,15 @@ FROM `{table_name}`"""
 
         assert self.read_stream(1, topic_path=self.output_topic, endpoint=endpoint) == ["test_data3-value-JNULL"]
 
+        assert wait_for(lambda: query_state()['Status'] == 'RUNNING')
+        self.wait_completed_checkpoints(kikimr, query_name)
+        revoke_permissions(usernames[1])
+
+        self.write_stream(["test_data4"], endpoint=endpoint)
+
+        # this parts validate that query is fails after revoke
+        assert wait_for(predicate, timeout_seconds=60, step_seconds=1), "Query was not suspended on failed lookup"
+
         kikimr.ydb_client.query(f"""
             DROP STREAMING QUERY `{query_name}`;
         """)

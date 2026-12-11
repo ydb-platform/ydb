@@ -1051,6 +1051,50 @@ Y_UNIT_TEST_SUITE(KqpRebuildIndex) {
         CompareYson(expectedScores, read(scores));
     }
 
+    Y_UNIT_TEST_TWIN(RelevanceRebuildKeepsDeletesThroughCompaction, Compact) {
+        TFulltextRebuildE2E test(true, Compact);
+        test.Create(true);
+        auto& server = test.Kikimr.GetTestServer();
+        auto& runtime = *server.GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        const TString docsPath = "/Root/TestTable/idx/indexImplDocsTable";
+        auto keepsEraseMarkers = [&](const TString& path) {
+            const auto description = DescribeTable(&server, sender, path);
+            UNIT_ASSERT_VALUES_EQUAL(description.GetStatus(), NKikimrScheme::StatusSuccess);
+            return description.GetPathDescription().GetTable().GetPartitionConfig().GetCompactionPolicy().GetKeepEraseMarkers();
+        };
+        UNIT_ASSERT(!keepsEraseMarkers(docsPath));
+
+        TBlockEvents<TEvDataShard::TEvBuildFulltextIndexRequest> scan(runtime);
+        Y_DEFER { scan.Stop().Unblock(); };
+        auto rebuild = test.Kikimr.RunInThreadPool([&] {
+            return test.Db.ExecuteQuery("ALTER TABLE TestTable REBUILD INDEX idx;", TTxControl::NoTx(),
+                NoRetryExecuteQuerySettings()).ExtractValueSync();
+        });
+        runtime.WaitFor("rebuild posting scan", [&] { return !scan.empty() || rebuild.HasValue(); });
+        UNIT_ASSERT_C(!scan.empty(), rebuild.GetValueSync().GetIssues().ToString());
+
+        test.Execute("DELETE FROM TestTable WHERE Key = 2u;");
+        const auto description = DescribeTable(&server, sender, scan.front()->Get()->Record.GetDocsTableName());
+        UNIT_ASSERT_VALUES_EQUAL(description.GetStatus(), NKikimrScheme::StatusSuccess);
+        const auto& docs = description.GetPathDescription();
+        UNIT_ASSERT_VALUES_EQUAL(docs.TablePartitionsSize(), 1);
+        const auto& path = docs.GetSelf();
+        auto compact = MakeHolder<TEvDataShard::TEvCompactTable>(TPathId(path.GetSchemeshardId(), path.GetPathId()));
+        compact->Record.SetCompactSinglePartedShards(true);
+        runtime.SendToPipe(docs.GetTablePartitions(0).GetDatashardId(), sender, compact.Release());
+        auto compacted = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvCompactTableResult>(sender);
+        UNIT_ASSERT_VALUES_EQUAL_C(compacted->Get()->Record.GetStatus(),
+            NKikimrTxDataShard::TEvCompactTableResult::OK, compacted->Get()->Record.DebugString());
+
+        scan.Stop().Unblock();
+        const auto result = runtime.WaitFuture(rebuild);
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        const auto rows = test.Execute("SELECT Key FROM `" + docsPath + "` WHERE Key <= 3u ORDER BY Key;");
+        CompareYson("[[1u];[3u]]", FormatResultSetYson(rows.GetResultSet(0)));
+        UNIT_ASSERT(!keepsEraseMarkers(docsPath));
+    }
+
     Y_UNIT_TEST_QUAD(FulltextParametersWithConcurrentWrites, Relevance, Compact) {
         TestFulltextRebuildParametersWithWrites(Relevance, Compact);
     }

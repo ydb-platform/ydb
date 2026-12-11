@@ -88,6 +88,8 @@ std::optional<TString> PrepareRebuildImplTable(const TTableInfo& source, NKikimr
     }
     if (replacement.GetName() == NTableIndex::ImplTable) {
         config.MutableCompactionPolicy()->SetKeepEraseMarkers(generated.GetCompactionPolicy().GetKeepEraseMarkers());
+    } else if (replacement.GetName() == NTableIndex::NFulltext::DocsTable) {
+        config.MutableCompactionPolicy()->SetKeepEraseMarkers(true);
     }
 
     for (const auto& prefix : config.GetByKeyFilterPrefixes()) {

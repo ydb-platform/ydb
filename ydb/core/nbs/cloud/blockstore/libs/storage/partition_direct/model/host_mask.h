@@ -93,6 +93,15 @@ struct TWriteHostsState
     {
         return Confirmed.Union(Uncertain);
     }
+
+    // Adds what has become known about the hosts.
+    void Merge(TWriteHostsState other)
+    {
+        Requested = Requested.Union(other.Requested);
+        WithCopy = WithCopy.Union(other.WithCopy);
+        Confirmed = Confirmed.Union(other.Confirmed);
+        Uncertain = Uncertain.Union(other.Uncertain);
+    }
 };
 
 ////////////////////////////////////////////////////////////////////////////////

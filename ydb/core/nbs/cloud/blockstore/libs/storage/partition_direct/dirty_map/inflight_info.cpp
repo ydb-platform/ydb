@@ -105,12 +105,9 @@ void TInflightInfo::OnWritten(TWriteHostsState hosts)
 
 void TInflightInfo::OnBelatedWrite(TWriteHostsState hosts)
 {
-    Y_ABORT_UNLESS(
-        hosts.GetFullyAnswered().Exclude(WriteHosts.Requested).Empty());
+    Y_ABORT_UNLESS(hosts.Requested.Exclude(WriteHosts.Requested).Empty());
 
-    // A copy that lands after the reply is not used for reads or flushes.
-    WriteHosts.Confirmed = WriteHosts.Confirmed.Union(hosts.Confirmed);
-    WriteHosts.Uncertain = WriteHosts.Uncertain.Union(hosts.Uncertain);
+    WriteHosts.Merge(hosts);
     if (State == EState::PBufferFlushed || State == EState::PBufferErasing) {
         MaybeQueryErase();
     }
@@ -383,7 +380,7 @@ void TInflightInfo::LockPBuffer()
         // When lsn locked for reading, we should not erase it.
         ReadyQueue->UnRegister(*this, IReadyQueue::EQueueType::Erase);
         ApplyBytes(
-            WriteHosts.WithCopy,
+            WriteHosts.Requested,
             IReadyQueue::EPBufferCounter::Locked,
             true);
     }
@@ -400,7 +397,7 @@ void TInflightInfo::UnlockPBuffer()
 
     if (PBuffersLockCount == 0) {
         ApplyBytes(
-            WriteHosts.WithCopy,
+            WriteHosts.Requested,
             IReadyQueue::EPBufferCounter::Locked,
             false);
         MaybeQueryErase();

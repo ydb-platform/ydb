@@ -106,9 +106,9 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         // H1 failed.
         dirtyMap->OnBelatedWrite(
             MakeKey(5),
-            TWriteHostsState{
-                .Confirmed = THostMask::MakeOne(THostIndex{0}),
-                .Uncertain = THostMask::MakeOne(THostIndex{1})});
+            MakeAnsweredHosts(
+                THostMask::MakeMask({THostIndex{0}, THostIndex{1}}),
+                THostMask::MakeOne(THostIndex{0})));
 
         UNIT_ASSERT_VALUES_EQUAL(
             "H0:1:5;",
@@ -147,7 +147,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         FlushAll(dirtyMap->MakeFlushHint(1), *dirtyMap);
         UNIT_ASSERT(dirtyMap->MakeEraseHint(1).GetAllHints().empty());
 
-        dirtyMap->OnBelatedWrite(key, {.Confirmed = pending});
+        dirtyMap->OnBelatedWrite(key, MakeAnsweredHosts(pending, pending));
         UNIT_ASSERT(dirtyMap->MakeEraseBelatedHint().GetAllHints().empty());
         eraseHints = dirtyMap->MakeEraseHint(1);
         UNIT_ASSERT_VALUES_EQUAL("H0:1:5;", eraseHints.DebugPrint());
@@ -181,7 +181,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         EraseAll(dirtyMap->MakeEraseHint(1), *dirtyMap);
         UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
 
-        dirtyMap->OnBelatedWrite(key, {.Uncertain = pending});
+        dirtyMap->OnBelatedWrite(key, MakeAnsweredHosts(pending, THostMask{}));
         auto eraseHints = dirtyMap->MakeEraseHint(1);
         UNIT_ASSERT_VALUES_EQUAL("H3:1:5;", eraseHints.DebugPrint());
         EraseAll(eraseHints, *dirtyMap);

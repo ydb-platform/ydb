@@ -16,6 +16,7 @@
 #include <util/generic/algorithm.h>
 #include <util/stream/str.h>
 
+#include <algorithm>
 #include <functional>
 #include <memory>
 #include <util/string/cast.h>
@@ -159,8 +160,8 @@ bool DescribeSlots(const TFdwPlanRequest& request, TKikimrSessionContext& sessio
         (session.Tables().ResolveFdwSlotPath(path) == path ? fixed : bound).push_back(path);
     }
     // Logical names sort the same way as the slot paths, which share one prefix.
-    Sort(bound);
-    Sort(fixed);
+    std::sort(bound.begin(), bound.end());
+    std::sort(fixed.begin(), fixed.end());
     TStringOutput boundOut(boundSignature);
     TStringOutput fixedOut(fixedSignature);
     THashSet<TString> physicalIds;
@@ -534,14 +535,15 @@ bool BindFdwPlanOutsideCompiler(const TFdwGenericPlan& plan, const TTableBinding
             reason = TStringBuilder() << "operation on an unknown table " << op.GetTable();
             return false;
         }
-        op.SetTable(ref->RealPath);
+        // The operation names the table the way its info does: by the loaded metadata.
+        op.SetTable(ref->Metadata->Name);
         TKikimrTableDescription desc;
         desc.Metadata = TKikimrTableMetadataPtr(const_cast<TKikimrTableMetadata*>(ref->Metadata));
         TableDescriptionToTableInfo(desc, static_cast<TYdbOperation>(op.GetOperation()), *physical.MutableTableInfos());
     }
     // Public result names and diagnostic texts speak about the physical tables.
     const auto render = [&](TString* text) {
-        if (text->Contains(TTableBindings::Prefix)) {
+        if (text->Contains(TTableBindings::Stem)) {
             *text = bindings.Render(*text);
         }
     };
@@ -613,6 +615,9 @@ TAutoPtr<NYql::IGraphTransformer> WrapFdwPhysicalPlan(TAutoPtr<NYql::IGraphTrans
         if (!physical.ParseFromString(request->Candidate->PhysicalQuery) || !BindPhysicalTables(physical, state->Tables, true)) {
             return IGraphTransformer::TStatus::Error;
         }
+        // The stored operations name slots; the compiler describes the tables of this request itself.
+        physical.ClearTableOps();
+        physical.ClearTableInfos();
         for (const auto& block : *transform.DataQueryBlocks) {
             FillQueryTableAccess(block, cluster, session->Tables(), physical, ctx);
         }

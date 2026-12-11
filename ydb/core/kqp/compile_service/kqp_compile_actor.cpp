@@ -11,6 +11,7 @@
 #include <ydb/core/kqp/counters/kqp_counters.h>
 #include <ydb/core/kqp/gateway/kqp_metadata_loader.h>
 #include <ydb/core/kqp/host/kqp_host.h>
+#include <ydb/core/kqp/common/simple/table_bindings.h>
 #include <ydb/core/path_aliasing/path_normalizer.h>
 #include <ydb/core/kqp/session_actor/kqp_worker_common.h>
 
@@ -541,6 +542,31 @@ private:
         ReplayMessage = std::move(message);
     }
 
+    // A plan bound outside the compiler is served to EXPLAIN from the query cache, so it carries the
+    // explain plan of this compilation with the bound tables under their logical names.
+    void StoreExplainInCapturedPlan(TFdwGenericPlan& captured) const {
+        if (!KqpCompileResult->PreparedQuery || !KqpCompileResult->Query) {
+            return;
+        }
+        // The actor's QueryId was moved into the result; the text lives there now.
+        const auto& compiled = KqpCompileResult->PreparedQuery->GetPhysicalQuery();
+        const auto value = TTableBindings::ExtractPragmaValue(KqpCompileResult->Query->Text());
+        if (compiled.GetQueryPlan().empty() || !value) {
+            return;
+        }
+        TString error;
+        const auto bindings = TTableBindings::Parse(*value, error);
+        NKqpProto::TKqpPhyQuery physical;
+        if (!bindings || !physical.ParseFromString(captured.PhysicalQuery)) {
+            return;
+        }
+        physical.SetQueryPlan(bindings->Normalize(compiled.GetQueryPlan()));
+        captured.PhysicalQuery = physical.SerializeAsString();
+        YDB_LOG_DEBUG("Stored the explain plan in the captured generic plan",
+            {"self", SelfId()},
+            {"planBytes", physical.GetQueryPlan().size()});
+    }
+
     void Reply(std::optional<TString> preCboSnapshot = std::nullopt) {
         Y_ENSURE(KqpCompileResult);
         YDB_LOG_DEBUG("Send response",
@@ -557,14 +583,18 @@ private:
         responseEv->PreCboSnapshot = std::move(preCboSnapshot);
 
         if (FdwPlan && KqpCompileResult->Status == Ydb::StatusIds::SUCCESS) {
+            if (FdwPlan->Captured) {
+                StoreExplainInCapturedPlan(*FdwPlan->Captured);
+            }
             responseEv->CapturedGenericPlan = std::move(FdwPlan->Captured);
         }
         responseEv->ReplayMessage = std::move(ReplayMessage);
         ReplayMessage = std::nullopt;
         ReplayMessageUserView = std::nullopt;
         auto& stats = responseEv->Stats;
-        stats.FromCache = false;
-        if (FdwPlan && FdwPlan->Reused && KqpCompileResult->Status == Ydb::StatusIds::SUCCESS) {
+        // A reused generic plan is a cache hit for the client; the server counts it separately.
+        stats.FromCache = FdwPlan && FdwPlan->Reused && KqpCompileResult->Status == Ydb::StatusIds::SUCCESS;
+        if (stats.FromCache) {
             Counters->ReportFdwTempTablePlanHit(DbCounters);
             CompileActorSpan.Attribute("ydb.compile.fdw_temp_table_plan_hit", true);
         }

@@ -74,7 +74,7 @@ public:
             // ColumnHints and ItemType describe the compiled row layout. Only public
             // result names and diagnostic text use the current request's table names.
             const auto render = [&](TString* text) {
-                if (text->Contains(TTableBindings::Prefix)) {
+                if (text->Contains(TTableBindings::Stem)) {
                     *text = bindings->Render(*text);
                 }
             };

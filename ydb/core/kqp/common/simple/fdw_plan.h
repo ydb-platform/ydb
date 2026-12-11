@@ -123,7 +123,7 @@ struct TFdwPlanRequest {
     // Canonical paths of the tables of the query, logical names included, in operation order.
     TVector<TString> Paths;
     std::shared_ptr<const TFdwGenericPlan> Candidate;
-    std::shared_ptr<const TFdwGenericPlan> Captured;
+    std::shared_ptr<TFdwGenericPlan> Captured; // mutable until the compile actor publishes it
     bool Reused = false;
 };
 

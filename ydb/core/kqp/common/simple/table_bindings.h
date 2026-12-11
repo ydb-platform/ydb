@@ -14,16 +14,20 @@ namespace NKikimr::NKqp {
 // the logical tables, so queries that differ only in the bound tables share one text and one plan.
 // The client declares the map in the first line of the query:
 //
-//   PRAGMA ydb.TableBindings = '{"__ydb_bind/0":"/Root/_temp/_pool_17","__ydb_bind/1":"/Root/_temp/_pool_93"}';
+//   PRAGMA ydb.TableBindings = '{"version":1,"tables":{"__ydb_bind/0":"/Root/_temp/_pool_17","__ydb_bind/1":"/Root/_temp/_pool_93"}}';
 //
-// A logical name is `__ydb_bind/` followed by letters, digits and underscores. A physical path is
-// absolute: the request is resolved before compilation, where TablePathPrefix is not known yet.
+// The JSON is an object with the format version (1) and the map `tables`; other top level fields are
+// an error, so that a typo does not pass silently. A logical name is `__ydb_bind/` followed by letters,
+// digits and underscores. A physical path is absolute: the request is resolved before compilation,
+// where TablePathPrefix is not known yet.
 class TTableBindings {
 public:
     static constexpr TStringBuf Prefix = "__ydb_bind/";
+    static constexpr TStringBuf Stem = "__ydb_bind"; // the prefix without its slash: what a JSON text with escaped slashes contains
     static constexpr TStringBuf PragmaName = "TableBindings";
     static constexpr size_t MaxBytes = 16 * 1024;
     static constexpr size_t MaxEntries = 256;
+    static constexpr long long Version = 1;
 
     using TPtr = std::shared_ptr<const TTableBindings>;
 
@@ -75,10 +79,15 @@ public:
     TString Resolve(TStringBuf path) const;
 
     // Replaces every logical name in a free text (an EXPLAIN plan, a result column name) with its
-    // physical path. Display only: the physical path keeps the spelling of the bindings.
+    // physical path. Display only: the physical path keeps the spelling of the bindings. JSON text
+    // with escaped slashes (`__ydb_bind\/0`) is handled, the replacement is escaped the same way.
     TString Render(TStringBuf text) const;
 
-    // Canonical JSON, with the entries in the order of the logical names.
+    // The inverse of Render for a text to store with a generic plan: every bound physical path
+    // becomes its logical name, in plain and in JSON-escaped spelling.
+    TString Normalize(TStringBuf text) const;
+
+    // Canonical JSON in the pragma format, with the entries in the order of the logical names.
     TString ToJson() const;
 
 private:

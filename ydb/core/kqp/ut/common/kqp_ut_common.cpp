@@ -833,11 +833,11 @@ TString BindTables(const TVector<TString>& physicalPaths) {
         return {};
     }
     TStringBuilder line;
-    line << "PRAGMA ydb.TableBindings = '{";
+    line << "PRAGMA ydb.TableBindings = '{\"version\":1,\"tables\":{";
     for (size_t i = 0; i < physicalPaths.size(); ++i) {
         line << (i ? "," : "") << "\"__ydb_bind/" << i << "\":\"" << physicalPaths[i] << "\"";
     }
-    line << "}';\n";
+    line << "}}';\n";
     return line;
 }
 

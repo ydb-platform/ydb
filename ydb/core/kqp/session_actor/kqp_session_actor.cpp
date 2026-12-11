@@ -1126,20 +1126,27 @@ public:
         compileResult->PreparedQuery = holder;
         compileResult->UsedNewRbo = msg.NewRbo;
 
-        // The bound plan is a compiled query of its own: the exact cache serves repeats of this text.
-        QueryCache->Insert(compileResult);
+        // The plan was just used: promote it before the new entry can evict it. The bound plan is a
+        // compiled query of its own: the exact cache serves repeats of this text.
         QueryCache->TouchFdwPlan(*chosen);
+        QueryCache->Insert(compileResult);
         Counters->ReportFdwTempTablePlanHit(Settings.DbCounters);
+        YDB_LOG_DEBUG("Bound a generic plan",
+            {"marker", "KQPSA"},
+            {"logPrefix", LogPrefix()},
+            {"uid", compileResult->Uid},
+            {"planBytes", compileResult->PreparedQuery->GetPhysicalQuery().GetQueryPlan().size()});
         span.Attribute("ydb.compile.fdw_temp_table_plan_hit", true);
         span.EndOk();
 
         QueryState->CompileStats = {};
         QueryState->CompileStats.UsedNewRbo = msg.NewRbo;
+        // To the client this is a cache hit; the server counts generic plan hits separately.
+        QueryState->CompileStats.FromCache = true;
         YQL_ENSURE(QueryState->SaveAndCheckCompileResult(compileResult));
         LWTRACK(KqpSessionQueryCompiled, QueryState->Orbit, TStringBuilder() << compileResult->Status);
         compileResult->IncUsage();
-        // The plan was bound to metadata read a moment ago; the usual version check stays as the last word.
-        QueryState->ForceTableVersionCheck = true;
+        // The plan was bound to metadata read a moment ago; the usual version check of a cache hit stays as the last word.
         auto navigate = QueryState->BuildNavigateKeySet();
         Send(MakeSchemeCacheID(), navigate.release(), 0, 0, QueryState->KqpSessionSpan.GetTraceId());
     }

@@ -1780,9 +1780,22 @@ private:
         return true;
     }
 
+    // Table bindings describe data access only: a scheme operation on a logical name has no table to act on.
+    bool RejectBoundTable(TPositionHandle pos, TStringBuf table, TExprContext& ctx) const {
+        if (!SessionCtx->Tables().IsBoundPath(table)) {
+            return true;
+        }
+        ctx.AddError(TIssue(ctx.GetPosition(pos), TStringBuilder()
+            << "Scheme operations are not supported for bound table name: " << table));
+        return false;
+    }
+
     virtual TStatus HandleCreateTable(TKiCreateTable create, TExprContext& ctx) override {
         TString cluster = TString(create.DataSink().Cluster());
         TString table = TString(create.Table());
+        if (!RejectBoundTable(create.Pos(), table, ctx)) {
+            return TStatus::Error;
+        }
         TString tableType = TString(create.TableType());
 
         auto columnTypeError = GetColumnTypeErrorFn(ctx);
@@ -2526,6 +2539,9 @@ private:
 
 
     virtual TStatus HandleDropTable(TKiDropTable node, TExprContext& ctx) override {
+        if (!RejectBoundTable(node.Pos(), node.Table().Value(), ctx)) {
+            return TStatus::Error;
+        }
         bool missingOk = (node.MissingOk().Value() == "1");
         if (!missingOk) {
             auto table = SessionCtx->Tables().EnsureTableExists(TString(node.DataSink().Cluster()), TString(node.Table().Value()), node.Pos(), ctx);
@@ -2545,6 +2561,9 @@ private:
     }
 
     virtual TStatus HandleAlterTable(TKiAlterTable node, TExprContext& ctx) override {
+        if (!RejectBoundTable(node.Pos(), node.Table().Value(), ctx)) {
+            return TStatus::Error;
+        }
         auto table = SessionCtx->Tables().EnsureTableExists(TString(node.DataSink().Cluster()), TString(node.Table().Value()), node.Pos(), ctx);
         if (!table) {
             return TStatus::Error;

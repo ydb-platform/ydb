@@ -211,14 +211,19 @@ namespace {
 
 // tablePath is the key of the table in tables: temporary tables and FDW slots are already resolved.
 template <typename TTables>
-auto FindExistingTable(TTables& tables, const TString& cluster, const TString& tablePath, TPositionHandle pos, TExprContext& ctx)
+auto FindExistingTable(TTables& tables, const TString& cluster, const TString& tablePath, TPositionHandle pos, TExprContext& ctx,
+    const NKikimr::NKqp::TTableBindings* bindings)
 {
     auto* desc = tables.FindPtr(std::make_pair(cluster, tablePath));
     if (!desc || (desc->GetTableType() == ETableType::Table && !desc->DoesExist())) {
-        ctx.AddError(YqlIssue(ctx.GetPosition(pos), TIssuesIds::KIKIMR_SCHEME_ERROR, TStringBuilder()
-            << "Cannot find table '" << NCommon::FullTableName(cluster, tablePath)
-            << "' because it does not exist or you do not have access permissions."
-            << " Please check correctness of table path and user permissions."));
+        TStringBuilder message;
+        message << "Cannot find table '" << NCommon::FullTableName(cluster, tablePath) << "'";
+        if (bindings && bindings->IsBound(tablePath)) {
+            message << " bound to '" << bindings->Resolve(tablePath) << "'";
+        }
+        message << " because it does not exist or you do not have access permissions."
+            << " Please check correctness of table path and user permissions.";
+        ctx.AddError(YqlIssue(ctx.GetPosition(pos), TIssuesIds::KIKIMR_SCHEME_ERROR, message));
         desc = nullptr;
     }
     return desc;
@@ -229,13 +234,13 @@ auto FindExistingTable(TTables& tables, const TString& cluster, const TString& t
 TKikimrTableDescription* TKikimrTablesData::EnsureTableExists(const TString& cluster, const TString& table,
     TPositionHandle pos, TExprContext& ctx)
 {
-    return FindExistingTable(Tables, cluster, TableKey(table), pos, ctx);
+    return FindExistingTable(Tables, cluster, TableKey(table), pos, ctx, Bindings.get());
 }
 
 const TKikimrTableDescription* TKikimrTablesData::EnsureTableExists(const TString& cluster, const TString& table,
     TPositionHandle pos, TExprContext& ctx) const
 {
-    return FindExistingTable(Tables, cluster, TableKey(table), pos, ctx);
+    return FindExistingTable(Tables, cluster, TableKey(table), pos, ctx, Bindings.get());
 }
 
 TKikimrTableDescription& TKikimrTablesData::GetOrAddTable(const TString& cluster, const TString& database,

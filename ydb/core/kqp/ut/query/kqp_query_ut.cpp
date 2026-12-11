@@ -550,7 +550,7 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
                 UNIT_ASSERT(result.GetStats());
                 const auto& stats = TProtoAccessor::GetProto(*result.GetStats());
                 UNIT_ASSERT(stats.has_compilation());
-                UNIT_ASSERT(!stats.compilation().from_cache());
+                UNIT_ASSERT_VALUES_EQUAL_C(stats.compilation().from_cache(), reuse, sql);
                 auto rows = result.GetResultSetParser(0);
                 THashSet<ui64> ids;
                 while (rows.TryNextRow()) {
@@ -652,7 +652,7 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
                 UNIT_ASSERT_VALUES_EQUAL_C(accessed, expectedPaths, query);
             }
             if (hit) {
-                UNIT_ASSERT_VALUES_EQUAL_C(stats.compilation().from_cache(), *hit == EHit::Exact, query);
+                UNIT_ASSERT_VALUES_EQUAL_C(stats.compilation().from_cache(), *hit != EHit::Miss, query);
                 UNIT_ASSERT_VALUES_EQUAL_C(hits->Val() - before, *hit == EHit::GenericPlan ? 1 : 0, query);
             }
         };
@@ -800,7 +800,9 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         constexpr TStringBuf secondKey = " AND t1.v = t2.v";
         checkJoin("tmp_1", "tmp_2", EHit::Miss, "[]", secondKey);
         checkJoin(poolC, poolD, EHit::GenericPlan, "[]", secondKey);
-        checkJoin("tmp_2", "tmp_1", EHit::GenericPlan, "[[22u;11u]]", " /* read _temp/tmp_99 */");
+        // The plan key is the text below the bindings line: a different comment is a different text.
+        checkJoin("tmp_2", "tmp_1", EHit::Miss, "[[22u;11u]]", " /* read _temp/tmp_99 */");
+        checkJoin("tmp_1", "tmp_2", EHit::GenericPlan, "[[11u;22u]]", " /* read _temp/tmp_99 */");
         checkJoin("tmp_1", "tmp_2", EHit::Miss, "[[11u;22u]]", " WHERE t1.v = 11ul");
         checkJoin(poolC, poolD, EHit::Miss, "[[33u;44u]]", " WHERE t1.v = 33ul");
 
@@ -954,8 +956,10 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         }
         // Malformed bindings and unbound logical names are errors, never silent reads of another table.
         for (const TString& bad : {TString("PRAGMA ydb.TableBindings = '[1]';\nSELECT 1"),
-                                   TString("PRAGMA ydb.TableBindings = '{\"tmp\":\"/Root/_temp/tmp_1\"}';\nSELECT 1"),
-                                   TString("PRAGMA ydb.TableBindings = '{\"__ydb_bind/0\":\"_temp/tmp_1\"}';\nSELECT 1"),
+                                   TString("PRAGMA ydb.TableBindings = '{\"__ydb_bind/0\":\"/Root/_temp/tmp_1\"}';\nSELECT 1"),
+                                   TString("PRAGMA ydb.TableBindings = '{\"version\":2,\"tables\":{\"__ydb_bind/0\":\"/Root/_temp/tmp_1\"}}';\nSELECT 1"),
+                                   TString("PRAGMA ydb.TableBindings = '{\"version\":1,\"tables\":{\"tmp\":\"/Root/_temp/tmp_1\"}}';\nSELECT 1"),
+                                   TString("PRAGMA ydb.TableBindings = '{\"version\":1,\"tables\":{\"__ydb_bind/0\":\"_temp/tmp_1\"}}';\nSELECT 1"),
                                    BindTables({"/Root/_temp/tmp_1"}) + "SELECT t.v FROM " + BoundTable(5) + " AS t",
                                    BindTables({"/Root/_temp/tmp_1"}) + "CREATE TABLE " + BoundTable(0) + " (id Uint64 NOT NULL, PRIMARY KEY (id))",
                                    BindTables({"/Root/_temp/tmp_1"}) + "DROP TABLE " + BoundTable(0)}) {
@@ -994,7 +998,7 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
             const auto result = session.ExecuteQuery(sql, tx,
                 NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Basic)).GetValueSync();
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-            UNIT_ASSERT(!TProtoAccessor::GetProto(*result.GetStats()).compilation().from_cache());
+            UNIT_ASSERT_VALUES_EQUAL(TProtoAccessor::GetProto(*result.GetStats()).compilation().from_cache(), expectedHits > 0);
             UNIT_ASSERT_VALUES_EQUAL(hits->Val() - before, expectedHits);
         };
         select("tmp_1", 0);

@@ -180,8 +180,6 @@ public:
     TKqpCompileResult::TConstPtr CompileResult;
     TVector<NKikimrKqp::TParameterDescription> ResultParams;
     TKqpStatsCompile CompileStats;
-    // A plan bound outside the compiler is checked against the current schema like a cached one.
-    bool ForceTableVersionCheck = false;
     TIntrusivePtr<TKqpTransactionContext> TxCtx;
     TQueryData::TPtr QueryData;
     NKikimrKqp::EQueryAction QueryAction;
@@ -464,7 +462,7 @@ public:
     void FiilTablesAndViews(const google::protobuf::RepeatedPtrField< ::NKqpProto::TKqpTableInfo>& infos);
 
     bool NeedCheckTableVersions() const {
-        return CompileStats.FromCache || ForceTableVersionCheck;
+        return CompileStats.FromCache;
     }
 
     TString ExtractQueryText() const {

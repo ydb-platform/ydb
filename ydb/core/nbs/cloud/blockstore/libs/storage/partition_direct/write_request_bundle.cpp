@@ -39,7 +39,7 @@ TWriteRequestBundle::TWriteRequestBundle(
     , Promise(NThreading::NewPromise<TWriteBlocksLocalResponse>())
 {}
 
-void TWriteRequestBundle::Reply(NProto::TError error, TWriteHosts hosts)
+void TWriteRequestBundle::Reply(NProto::TError error, TWriteHostsState hosts)
 {
     SgList.Close();
 
@@ -56,7 +56,7 @@ void TWriteRequestBundle::Reply(NProto::TError error, TWriteHosts hosts)
     }
 }
 
-void TWriteRequestBundle::NotifyBelated(TWriteHosts hosts)
+void TWriteRequestBundle::NotifyBelated(TWriteHostsState hosts)
 {
     if (auto client = WriteClient.lock()) {
         client->OnBelatedWriteBlocksResponse(shared_from_this(), hosts);

@@ -77,7 +77,7 @@ private:
 ////////////////////////////////////////////////////////////////////////////////
 
 // What is known about the copies of one write on the PBuffer hosts.
-struct TWriteHosts
+struct TWriteHostsState
 {
     // A write was sent to the host.
     THostMask Requested;

@@ -106,7 +106,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         // H1 failed.
         dirtyMap->OnBelatedWrite(
             MakeKey(5),
-            TWriteHosts{
+            TWriteHostsState{
                 .Confirmed = THostMask::MakeOne(THostIndex{0}),
                 .Uncertain = THostMask::MakeOne(THostIndex{1})});
 
@@ -525,7 +525,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->UpdateConfig(vchunkConfig, true);
 
         readHint = dirtyMap->MakeReadHint(TBlockRange16::WithLength(10, 10));
-        // WriteConfirmed mask is {0, 1, 2}; host 0 is disabled, so it is
+        // WriteHosts.WithCopy mask is {0, 1, 2}; host 0 is disabled, so it is
         // excluded from the read mask.
         UNIT_ASSERT_VALUES_EQUAL(
             "1:123{[H1,H2][10..19][0..9]};",
@@ -2679,7 +2679,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         // Host 0 is evacuated after the write is registered but before the
         // write response arrives. EvacuateHost disables host 0 and demotes it
         // out of the DDisk set (promoting host 3 as replacement). The write is
-        // still pending (WriteRequested is empty), so UpdateConfig's
+        // still pending (WriteHosts.Requested is empty), so UpdateConfig's
         // RemoveHosts is a no-op and the inflight item survives.
         vchunkConfig.EvacuateHost(0);
         dirtyMap->UpdateConfig(vchunkConfig, true);

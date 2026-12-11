@@ -1084,7 +1084,8 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
     }
 
     // In the erasing state, disabling the last non-erased host lets the erase
-    // complete because EraseConfirmed\Disabled == WriteRequested\Disabled.
+    // complete because EraseConfirmed\Disabled ==
+    // WriteHosts.Requested\Disabled.
     Y_UNIT_TEST(ShouldWaitForRestoreBarrierWhenDisablingPendingHost)
     {
         TTestReadyQueue readyQueue;

@@ -357,7 +357,7 @@ void TBlocksDirtyMap::RegisterInflightWrite(
 void TBlocksDirtyMap::WriteFinished(
     TPBufferKey pBufferKey,
     TBlockRange16 range,
-    TWriteHosts hosts)
+    TWriteHostsState hosts)
 {
     // Every write is pre-registered as pending at generation time (see
     // RegisterInflightWrite), so the entry always exists here.
@@ -461,10 +461,12 @@ void TBlocksDirtyMap::EraseFinished(
     MaybeAdvanceRestoreBarrier();
 }
 
-void TBlocksDirtyMap::OnBelatedWrite(TPBufferKey pBufferKey, TWriteHosts hosts)
+void TBlocksDirtyMap::OnBelatedWrite(
+    TPBufferKey pBufferKey,
+    TWriteHostsState hosts)
 {
     if (auto item = Inflight.GetValue(pBufferKey)) {
-        item->Value.MarkFullyAnswered(hosts.GetFullyAnswered());
+        item->Value.MarkFullyAnswered(hosts);
         return;
     }
 

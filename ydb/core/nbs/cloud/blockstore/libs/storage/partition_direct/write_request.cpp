@@ -578,7 +578,7 @@ THostMask TWriteRequestExecutor::GetFullyAnsweredHosts() const
         .Exclude(unansweredIndirect);
 }
 
-TWriteHosts TWriteRequestExecutor::DescribeHosts(THostMask hosts) const
+TWriteHostsState TWriteRequestExecutor::DescribeHosts(THostMask hosts) const
 {
     const auto requested = RequestedDirectWrites.Union(RequestedIndirectWrites);
     const auto fullyAnswered = hosts.LogicalAnd(GetFullyAnsweredHosts());

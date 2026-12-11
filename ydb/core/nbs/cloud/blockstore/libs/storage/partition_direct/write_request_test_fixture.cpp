@@ -17,7 +17,7 @@ void TWriteClientMock::OnWriteBlocksResponse(
 
 void TWriteClientMock::OnBelatedWriteBlocksResponse(
     std::shared_ptr<TWriteRequestBundle> bundle,
-    TWriteHosts hosts)
+    TWriteHostsState hosts)
 {
     Y_UNUSED(bundle);
     AllCompletedWrites = AllCompletedWrites.Union(hosts.WithCopy);

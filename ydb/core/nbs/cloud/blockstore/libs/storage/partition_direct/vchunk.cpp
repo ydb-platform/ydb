@@ -490,7 +490,7 @@ void TVChunk::OnWriteBlocksResponse(
 
 void TVChunk::OnBelatedWriteBlocksResponse(
     std::shared_ptr<TWriteRequestBundle> bundle,
-    TWriteHosts hosts)
+    TWriteHostsState hosts)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 

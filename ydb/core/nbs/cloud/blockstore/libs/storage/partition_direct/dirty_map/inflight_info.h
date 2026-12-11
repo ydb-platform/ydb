@@ -149,10 +149,10 @@ public:
 
     // Transitions a pending write (see the byteCount-only constructor) to the
     // written state once a quorum of PBuffers confirmed it.
-    void OnWritten(TWriteHosts hosts);
+    void OnWritten(TWriteHostsState hosts);
 
     // Records hosts whose last outstanding write request has answered.
-    void MarkFullyAnswered(THostMask hosts);
+    void MarkFullyAnswered(TWriteHostsState hosts);
 
     [[nodiscard]] EState GetState() const;
 
@@ -233,10 +233,8 @@ private:
 
     THostMask DesiredDDisks;
     THostMask Disabled;
-    THostMask WriteRequested;
-    THostMask WriteConfirmed;
-    // Hosts whose direct and indirect write requests have all answered.
-    THostMask WriteFullyAnswered;
+    // What is known about the copies of the write on the PBuffer hosts.
+    TWriteHostsState WriteHosts;
     THostMask FlushRequested;
     THostMask FlushConfirmed;
     THostMask EraseRequested;

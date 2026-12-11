@@ -7,7 +7,9 @@ namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect {
 ////////////////////////////////////////////////////////////////////////////////
 
 // Makes hosts whose writes have all answered: with a copy or with an error.
-inline TWriteHosts MakeAnsweredHosts(THostMask requested, THostMask withCopy)
+inline TWriteHostsState MakeAnsweredHosts(
+    THostMask requested,
+    THostMask withCopy)
 {
     return {
         .Requested = requested,

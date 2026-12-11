@@ -118,11 +118,14 @@ void TMoveDataCoordinator::OnGCTaskFinished(const TActorContext& ctx) {
 
 void TMoveDataCoordinator::AcceptRequest(const TActorId& sender, THashSet<ui32> requested, const TActorContext& ctx) {
     Requests.push_back({ sender, std::move(requested) });
-    TryStartNextRequest(ctx);
+    if (AllPortionsLoaded && !State) {
+        TryStartNextRequest(ctx);
+    }
 }
 
 void TMoveDataCoordinator::TryStartNextRequest(const TActorContext& ctx) {
-    if (!AllPortionsLoaded || Requests.empty() || State) {
+    YDB_LOG_VERIFY(!State);
+    if (Requests.empty()) {
         return;
     }
     State.emplace();
@@ -131,10 +134,13 @@ void TMoveDataCoordinator::TryStartNextRequest(const TActorContext& ctx) {
     State->Phase = EPhase::Started;
     Self->Counters.GetCSCounters().OnMoveDataStarted();
     Self->Executor()->StartMoveDataVacuumFromOwner();
-    State->Phase = EPhase::ProcessingPortions;
-    if (Self->HasIndex() && !State->Request.Groups.empty()) {
-        StartScan(ctx);
+    if (State->Request.Groups.empty() || !Self->HasIndex()) {
+        State->Phase = EPhase::WaitingForSharedBlobs;
+        TryTransitFromWaitingForSharedBlobs(ctx);
+        return;
     }
+    State->Phase = EPhase::ProcessingPortions;
+    StartScan(ctx);
     TryTransitFromProcessingPortions(ctx);
 }
 
@@ -144,11 +150,9 @@ void TMoveDataCoordinator::OnAllPortionsLoaded(const TActorContext& ctx) {
 }
 
 void TMoveDataCoordinator::UnsubscribeFromChanges() {
-    if (Self->HasIndex() && !State->Request.Groups.empty()) {
-        auto& index = Self->MutableIndexAs<NOlap::TColumnEngineForLogs>();
-        index.SetOnChangesFinished({});
-        index.SetOnPortionAdded({});
-    }
+    auto& index = Self->MutableIndexAs<NOlap::TColumnEngineForLogs>();
+    index.SetOnChangesFinished({});
+    index.SetOnPortionAdded({});
 }
 
 void TMoveDataCoordinator::Stop(const TActorContext& ctx) {

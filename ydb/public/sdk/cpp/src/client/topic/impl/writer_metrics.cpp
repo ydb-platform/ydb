@@ -150,8 +150,9 @@ void TWriterMetrics::TCompressionTiming::OnStarted() noexcept {
 }
 
 void TWriterMetrics::TCompressionTiming::OnFinished() noexcept {
-    Metrics->CompressionOk.Record(std::chrono::duration<double>(TClock::now() - *StartedAt).count());
-    StartedAt.reset();
+    if (const auto startedAt = std::exchange(StartedAt, std::nullopt)) {
+        Metrics->CompressionOk.Record(std::chrono::duration<double>(TClock::now() - *startedAt).count());
+    }
 }
 
 void TWriterMetrics::TCompressionTiming::OnReady() {

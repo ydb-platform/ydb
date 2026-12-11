@@ -2,20 +2,12 @@
 #include "kqp_script_executions_impl.h"
 
 #include <ydb/core/base/backtrace.h>
-<<<<<<< HEAD:ydb/core/kqp/proxy_service/kqp_script_executions_ut.cpp
 #include <ydb/core/cms/console/console.h>
+#include <ydb/core/fq/libs/checkpoint_storage/events/events.h>
 #include <ydb/core/kqp/common/kqp_script_executions.h>
 #include <ydb/core/kqp/finalize_script_service/kqp_finalize_script_service.h>
+#include <ydb/core/kqp/proxy_service/script_executions_utils/kqp_script_execution_compression.h>
 #include <ydb/core/kqp/proxy_service/script_executions_utils/kqp_script_execution_retries.h>
-=======
-#include <ydb/core/cms/console/events/console.h>
-#include <ydb/core/fq/libs/checkpoint_storage/events/events.h>
-#include <ydb/core/kqp/script_executions/common/kqp_script_execution_compression.h>
-#include <ydb/core/kqp/script_executions/common/kqp_script_execution_retries.h>
-#include <ydb/core/kqp/script_executions/common/kqp_script_executions.h>
-#include <ydb/core/kqp/script_executions/finalization/kqp_finalize_script_service.h>
-#include <ydb/core/testlib/basics/appdata.h>
->>>>>>> 03b8cd04387 (YDBBUGS-1240 allowed streaming query retry after zero checkpoint save (#62634)):ydb/core/kqp/script_executions/table_queries/kqp_script_executions_ut.cpp
 #include <ydb/core/testlib/test_client.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/util/proto_duration.h>

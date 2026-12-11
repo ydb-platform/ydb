@@ -1722,7 +1722,6 @@ private:
             {"issues", issues.ToOneLineString()},
             {"leaseGeneration", event.LeaseGeneration});
 
-<<<<<<< HEAD:ydb/core/kqp/proxy_service/kqp_script_executions.cpp
         ScriptFinalizeRequest = std::make_unique<TEvScriptFinalizeRequest>(
             finalizationStatus,
             ExecutionId,
@@ -1736,14 +1735,7 @@ private:
             event.LeaseGeneration,
             /* cancelledByUser */ false
         );
-=======
-        ScriptFinalizeRequest = std::make_unique<TEvScriptFinalizeRequest>(finalizationStatus, ExecutionId, Database, status, execStatus,
-            std::move(issues), std::nullopt,   // queryStats
-            std::nullopt,   // queryPlan
-            std::nullopt,   // queryAst
-            event.LeaseGeneration, /* cancelledByUser */ false);
         ScriptFinalizeRequest->Description.RunnerLost = !event.OperationStatus.Defined();
->>>>>>> 03b8cd04387 (YDBBUGS-1240 allowed streaming query retry after zero checkpoint save (#62634)):ydb/core/kqp/script_executions/table_queries/kqp_script_executions.cpp
 
         CheckAliveFlags = IEventHandle::FlagTrackDelivery;
         if (RunScriptActorId.NodeId() != SelfId().NodeId()) {
@@ -4087,14 +4079,8 @@ protected:
 
 class TSaveScriptFinalStatusActor final : public TScriptFinalizationActorBase<TSaveScriptFinalStatusActor, TEvSaveScriptFinalStatusResponse> {
 public:
-<<<<<<< HEAD:ydb/core/kqp/proxy_service/kqp_script_executions.cpp
-    explicit TSaveScriptFinalStatusActor(TEvScriptFinalizeRequest::TDescription request)
-        : TScriptFinalizationActorBase(__func__, {.Database = request.Database, .ExecutionId = request.ExecutionId, .LeaseGeneration = request.LeaseGeneration})
-=======
     TSaveScriptFinalStatusActor(TEvScriptFinalizeRequest::TDescription request, std::optional<TString> checkedCheckpointGraphId)
-        : TScriptFinalizationActorBase(
-              __func__, { .Database = request.Database, .ExecutionId = request.ExecutionId, .LeaseGeneration = request.LeaseGeneration })
->>>>>>> 03b8cd04387 (YDBBUGS-1240 allowed streaming query retry after zero checkpoint save (#62634)):ydb/core/kqp/script_executions/table_queries/kqp_script_executions.cpp
+        : TScriptFinalizationActorBase(__func__, {.Database = request.Database, .ExecutionId = request.ExecutionId, .LeaseGeneration = request.LeaseGeneration})
         , Request(std::move(request))
         , CheckedCheckpointGraphId(std::move(checkedCheckpointGraphId))
         , Response(std::make_unique<TEvSaveScriptFinalStatusResponse>())
@@ -4223,11 +4209,6 @@ private:
                 }
 
                 if (!*stateSaved) {
-<<<<<<< HEAD:ydb/core/kqp/proxy_service/kqp_script_executions.cpp
-                    DisableRetries(result.ColumnParser("graph_compressed").GetOptionalString()
-                        ? "Zero checkpoint is not saved while checkpointing is enabled"
-                        : "Query physical graph is not saved");
-=======
                     if (!result.ColumnParser("graph_compressed").GetOptionalString()) {
                         DisableRetries("Query physical graph is not saved");
                     } else if (Request.RunnerLost && !meta.GetStreamingQueryPath().empty() && !meta.GetCheckpointId().empty() &&
@@ -4250,7 +4231,6 @@ private:
                     } else {
                         DisableRetries("Zero checkpoint is not saved while checkpointing is enabled");
                     }
->>>>>>> 03b8cd04387 (YDBBUGS-1240 allowed streaming query retry after zero checkpoint save (#62634)):ydb/core/kqp/script_executions/table_queries/kqp_script_executions.cpp
                 }
             }
 
@@ -4393,11 +4373,6 @@ private:
             {"leaseState", leaseState},
             {"operationTtl", TDuration::MicroSeconds(operationTtl)});
 
-<<<<<<< HEAD:ydb/core/kqp/proxy_service/kqp_script_executions.cpp
-        auto params = CreateParams();
-=======
-        // clang-format off
->>>>>>> 03b8cd04387 (YDBBUGS-1240 allowed streaming query retry after zero checkpoint save (#62634)):ydb/core/kqp/script_executions/table_queries/kqp_script_executions.cpp
         params
             .AddParam("$operation_status")
                 .Int32(Request.OperationStatus)

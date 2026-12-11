@@ -7,6 +7,8 @@
 #include <ydb/library/actors/core/log.h>
 #include <ydb/core/base/appdata.h>
 
+#include <algorithm>
+
 namespace NKikimr {
 namespace NPQ {
 
@@ -159,7 +161,16 @@ void TBatch::AddBlob(const TClientBlob &b) {
         offsetDelta += b.LogicalMessageCount;
     }
 
+    ui64 offsetFromBatchStart = 0;
+    if (!Blobs.empty()) {
+        const auto& previous = Blobs.back();
+        offsetFromBatchStart = previous.OffsetFromBatchStart;
+        if (previous.IsLastPart()) {
+            offsetFromBatchStart += previous.LogicalMessageCount;
+        }
+    }
     Blobs.push_back(b);
+    Blobs.back().OffsetFromBatchStart = offsetFromBatchStart;
     unpackedSize += b.GetSerializedSize();
     if (b.IsLastPart()) {
         count += b.LogicalMessageCount;
@@ -238,9 +249,14 @@ ui32 TBatch::GetPackedSize() const {
 }
 
 TPosition TBatch::FindPos(const ui64 offset, const ui16 partNo) const {
+<<<<<<< HEAD
     AFL_ENSURE(!Packed);
+=======
+    YDB_LOG_ENSURE(!Packed);
+    const TPosition notFound{Max<ui32>(), 0, 0};
+>>>>>>> a803257d0d2 (optimize looking for position inside batch (#62791))
     if (offset < GetOffset() || (offset == GetOffset() && partNo < GetPartNo())) {
-        return TPosition{Max<ui32>(), 0, 0};
+        return notFound;
     }
 
     if (!HasOffsetDelta()) {
@@ -256,34 +272,49 @@ TPosition TBatch::FindPos(const ui64 offset, const ui16 partNo) const {
         }
 
         if (pos >= Blobs.size()) {
-            return TPosition{Max<ui32>(), 0, 0};
+            return notFound;
         }
 
         if (!Blobs[pos].PartData && partNo == 0) {
             return TPosition{pos, offset, partNo};
         } else if (!Blobs[pos].PartData) {
-            return TPosition{Max<ui32>(), 0, 0};
+            return notFound;
         }
 
         return partNo == Blobs[pos].GetPartNo() ?
             TPosition{pos, offset, partNo} :
-            TPosition{Max<ui32>(), 0, 0};
+            notFound;
     }
 
-    ui64 curOffset = GetOffset();
-    ui16 curPartNo = GetPartNo();
-    for (size_t i = 0; i < Blobs.size(); ++i) {
-        if (curOffset <= offset && curOffset + Blobs[i].LogicalMessageCount > offset && curPartNo == partNo) {
-            return TPosition{static_cast<ui32>(i), curOffset, curPartNo};
-        }
-        if (Blobs[i].IsLastPart()) {
-            curOffset += Blobs[i].LogicalMessageCount;
-            curPartNo = 0;
-        } else {
-            ++curPartNo;
-        }
+    const ui64 relativeOffset = offset - GetOffset();
+    if (GetPartNo() == 0 && InternalPartsPos.empty() && GetOffsetDelta() == Blobs.size()) {
+        return relativeOffset < Blobs.size() && partNo == 0
+            ? TPosition{static_cast<ui32>(relativeOffset), offset, partNo}
+            : notFound;
     }
-    return TPosition{Max<ui32>(), 0, 0};
+
+    const auto next = std::ranges::upper_bound(Blobs, relativeOffset, {}, &TClientBlob::OffsetFromBatchStart);
+    if (next == Blobs.begin()) {
+        return notFound;
+    }
+
+    // Parts of the same record share an offset and are stored in consecutive order.
+    const size_t lastPos = next - Blobs.begin() - 1;
+    const auto& last = Blobs[lastPos];
+    const ui16 lastPartNo = last.GetPartNo();
+    if (partNo > lastPartNo || static_cast<size_t>(lastPartNo - partNo) > lastPos) {
+        return notFound;
+    }
+
+    const size_t pos = lastPos - (lastPartNo - partNo);
+    const auto& blob = Blobs[pos];
+    const ui64 blobOffsetFromBatchStart = blob.OffsetFromBatchStart;
+    if (blobOffsetFromBatchStart != last.OffsetFromBatchStart || blob.GetPartNo() != partNo
+        || relativeOffset - blobOffsetFromBatchStart >= blob.LogicalMessageCount) {
+        return notFound;
+    }
+
+    return TPosition{static_cast<ui32>(pos), GetOffset() + blobOffsetFromBatchStart, partNo};
 }
 
 

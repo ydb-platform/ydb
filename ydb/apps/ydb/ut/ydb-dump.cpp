@@ -96,13 +96,15 @@ Y_UNIT_TEST_F(DumpRejectsEmptyAndParentPaths, TCliTestFixture) {
 }
 
 Y_UNIT_TEST_F(DumpPreservesEmptyDatabaseSourceAndExclusions, TCliTestFixture) {
-    const TString source = TString(TStringBuf(TEST_DATABASE).SubStr(1)) + "/orders";
+    const TString source = TEST_DATABASE + "/orders";
     Service<TSchemeImpl>().ExpectListDirectory(source, Ydb::Scheme::Entry::TABLE);
     NYdb::TDriver driver(NYdb::TDriverConfig().SetEndpoint(GetAddress()).SetDatabase(TEST_DATABASE));
     NYdb::NDump::TClient client(driver);
     TTempDir dump;
-    const auto result = client.Dump("/" + source, dump.Name(),
-        NYdb::NDump::TDumpSettings().SchemaOnly(true).ExclusionPatterns({TRegExMatch(("^" + source + "$").c_str())}));
+    const auto result = client.Dump(source, dump.Name(),
+        NYdb::NDump::TDumpSettings().SchemaOnly(true).ExclusionPatterns({
+            TRegExMatch("^" + TString(TStringBuf(source).SubStr(1)) + "$")
+        }));
     UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
     UNIT_ASSERT(!TFsPath(dump.Name()).Child("orders").Exists());
     CheckExpectations();

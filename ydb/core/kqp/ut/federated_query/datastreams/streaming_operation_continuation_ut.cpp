@@ -5,11 +5,8 @@
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/kqp/common/events/events.h>
-<<<<<<< HEAD
-#include <ydb/core/kqp/common/kqp_script_executions.h>
-=======
 #include <ydb/core/kqp/common/events/script_executions.h>
->>>>>>> c0e78ee9136 (YDBBUGS-1420 fixed secure script executions (#62644))
+#include <ydb/core/kqp/common/kqp_script_executions.h>
 #include <ydb/core/kqp/gateway/behaviour/streaming_query/common/utils.h>
 #include <ydb/core/kqp/gateway/behaviour/streaming_query/object.h>
 #include <ydb/core/kqp/ut/federated_query/common/common.h>
@@ -1948,7 +1945,6 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
 
     Y_UNIT_TEST(RecoversAfterLosingAccessToStreamingScriptExecution) {
         TContinuationTest f(/* initializeMetadata */ false);
-        f.Runtime.SetFastSimulatedTime(false);
         f.Exec(f.CreateQuery());
         auto denied = f.Runtime.AddObserver<TEvGetScriptExecutionOperation>([&](auto& ev) {
             f.Runtime.Send(new IEventHandle(ev->Sender, ev->Recipient,
@@ -1975,7 +1971,6 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
 
     Y_UNIT_TEST(ClearsMissingStreamingScriptExecution) {
         TContinuationTest f(/* initializeMetadata */ false);
-        f.Runtime.SetFastSimulatedTime(false);
         f.Exec(f.CreateQuery());
         auto acknowledgeWithoutCreating = f.Runtime.AddObserver<TEvKqp::TEvScriptRequest>([&](auto& ev) {
             const auto& id = ev->Get()->ExecutionId.value();
@@ -1998,7 +1993,6 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
 
     Y_UNIT_TEST(StopsExistingStreamingQueryDuringSecureScriptMigration) {
         TContinuationTest f(/* initializeMetadata */ false);
-        f.Runtime.SetFastSimulatedTime(false);
         const auto setSecure = [&](bool secure) {
             f.Runtime.GetAppData().FeatureFlags.SetEnableSecureScriptExecutions(secure);
             f.Runtime.Send(MakeKqpProxyID(f.Runtime.GetNodeId()), f.Runtime.AllocateEdgeActor(), new TEvFeatureFlags::TEvChanged());

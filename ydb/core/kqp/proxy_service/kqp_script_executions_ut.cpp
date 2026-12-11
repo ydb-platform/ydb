@@ -2,31 +2,17 @@
 #include "kqp_script_executions_impl.h"
 
 #include <ydb/core/base/backtrace.h>
-<<<<<<< HEAD:ydb/core/kqp/proxy_service/kqp_script_executions_ut.cpp
+#include <ydb/core/base/feature_flags_service.h>
+#include <ydb/core/base/tabletid.h>
 #include <ydb/core/cms/console/console.h>
 #include <ydb/core/kqp/common/kqp_script_executions.h>
 #include <ydb/core/kqp/finalize_script_service/kqp_finalize_script_service.h>
 #include <ydb/core/kqp/proxy_service/script_executions_utils/kqp_script_execution_retries.h>
-=======
-#include <ydb/core/base/feature_flags_service.h>
-#include <ydb/core/base/tabletid.h>
-#include <ydb/core/cms/console/events/console.h>
-#include <ydb/core/fq/libs/checkpoint_storage/events/events.h>
-#include <ydb/core/kqp/script_executions/common/kqp_script_execution_compression.h>
-#include <ydb/core/kqp/script_executions/common/kqp_script_execution_retries.h>
-#include <ydb/core/kqp/script_executions/common/kqp_script_executions.h>
-#include <ydb/core/kqp/script_executions/finalization/kqp_finalize_script_service.h>
-#include <ydb/core/testlib/basics/appdata.h>
->>>>>>> c0e78ee9136 (YDBBUGS-1420 fixed secure script executions (#62644)):ydb/core/kqp/script_executions/table_queries/kqp_script_executions_ut.cpp
 #include <ydb/core/testlib/test_client.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/util/proto_duration.h>
 #include <ydb/library/table_creator/table_creator.h>
-<<<<<<< HEAD:ydb/core/kqp/proxy_service/kqp_script_executions_ut.cpp
-=======
 #include <ydb/library/testlib/common/test_utils.h>
-#include <ydb/library/yql/dq/actors/compute/dq_checkpoints.h>
->>>>>>> c0e78ee9136 (YDBBUGS-1420 fixed secure script executions (#62644)):ydb/core/kqp/script_executions/table_queries/kqp_script_executions_ut.cpp
 #include <ydb/library/yql/providers/common/http_gateway/ut_helpers/http_gateway_holder.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/driver/driver.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/operation/operation.h>
@@ -93,15 +79,9 @@ const TVector<TString> TEST_TABLE_PATH = { "test", "test_table" };
 const TVector<TString> TEST_KEY_COLUMNS = {"col1"};
 
 struct TScriptExecutionsYdbSetup {
-<<<<<<< HEAD:ydb/core/kqp/proxy_service/kqp_script_executions_ut.cpp
     explicit TScriptExecutionsYdbSetup(bool enableScriptExecutionBackgroundChecks = false, bool secureScriptExecutions = false,
-        bool enableDataShardCreateTableAs = false) {
-        Init(enableScriptExecutionBackgroundChecks, secureScriptExecutions, enableDataShardCreateTableAs);
-=======
-    explicit TScriptExecutionsYdbSetup(
-        bool enableScriptExecutionBackgroundChecks = false, bool secureScriptExecutions = false, bool enableFeatureFlagsConfigurator = false) {
-        Init(enableScriptExecutionBackgroundChecks, secureScriptExecutions, enableFeatureFlagsConfigurator);
->>>>>>> c0e78ee9136 (YDBBUGS-1420 fixed secure script executions (#62644)):ydb/core/kqp/script_executions/table_queries/kqp_script_executions_ut.cpp
+        bool enableDataShardCreateTableAs = false, bool enableFeatureFlagsConfigurator = false) {
+        Init(enableScriptExecutionBackgroundChecks, secureScriptExecutions, enableDataShardCreateTableAs, enableFeatureFlagsConfigurator);
     }
 
     static void BackTraceSignalHandler(int signal) {
@@ -114,11 +94,7 @@ struct TScriptExecutionsYdbSetup {
         abort();
     }
 
-<<<<<<< HEAD:ydb/core/kqp/proxy_service/kqp_script_executions_ut.cpp
-    void Init(bool enableScriptExecutionBackgroundChecks, bool secureScriptExecutions, bool enableDataShardCreateTableAs) {
-=======
-    void Init(bool enableScriptExecutionBackgroundChecks, bool secureScriptExecutions, bool enableFeatureFlagsConfigurator) {
->>>>>>> c0e78ee9136 (YDBBUGS-1420 fixed secure script executions (#62644)):ydb/core/kqp/script_executions/table_queries/kqp_script_executions_ut.cpp
+    void Init(bool enableScriptExecutionBackgroundChecks, bool secureScriptExecutions, bool enableDataShardCreateTableAs, bool enableFeatureFlagsConfigurator) {
         EnableYDBBacktraceFormat();
         for (auto sig : {SIGILL, SIGSEGV}) {
             signal(sig, &TScriptExecutionsYdbSetup::BackTraceSignalHandler);
@@ -870,7 +846,8 @@ Y_UNIT_TEST_SUITE(ScriptExecutionsTest) {
 
     Y_UNIT_TEST(UpdatesExistingTablePermissionsOnConsoleFeatureFlagChange) {
         TScriptExecutionsYdbSetup ydb(
-            /* enableScriptExecutionBackgroundChecks */ false, /* secureScriptExecutions */ false, /* enableFeatureFlagsConfigurator */ true);
+            /* enableScriptExecutionBackgroundChecks */ false, /* secureScriptExecutions */ false, /* enableDataShardCreateTableAs */ false,
+            /* enableFeatureFlagsConfigurator */ true);
         const auto interruptsInheritance = [&](const TString& path) {
             const auto result = ydb.TableClientSession->DescribeTable(path).ExtractValueSync();
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::SUCCESS, result.GetIssues().ToString());
@@ -916,16 +893,6 @@ Y_UNIT_TEST_SUITE(ScriptExecutionsTest) {
         const auto executionId = executeScript();
         ydb.WaitQueryFinish(executionId);
 
-<<<<<<< HEAD:ydb/core/kqp/proxy_service/kqp_script_executions_ut.cpp
-        const auto result = ydb.TableClientSession->ExecuteSchemeQuery(fmt::format(R"(
-                GRANT ALL ON `/dc-1/.metadata` TO `{user}`;
-            )", "user"_a = BUILTIN_ACL_ROOT
-        )).ExtractValueSync();
-        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::SUCCESS, result.GetIssues().ToOneLineString());
-
-        const std::vector<TString> tables = {"script_executions", "script_execution_leases", "result_sets"};
-        const auto testNoAccess = [&]() {
-=======
         constexpr char reader[] = "reader@" BUILTIN_ACL_DOMAIN;
         for (const auto* path : { "/dc-1", "/dc-1/.metadata" }) {
             const auto result =
@@ -938,23 +905,15 @@ Y_UNIT_TEST_SUITE(ScriptExecutionsTest) {
         NYdb::NOperation::TOperationClient readerOperations(*ydb.YdbDriver, NYdb::TCommonClientSettings().AuthToken(reader));
         const std::vector<TString> tables = { "script_executions", "script_execution_leases", "result_sets" };
         const auto checkInheritedAccess = [&](bool allowed) {
->>>>>>> c0e78ee9136 (YDBBUGS-1420 fixed secure script executions (#62644)):ydb/core/kqp/script_executions/table_queries/kqp_script_executions_ut.cpp
             for (const auto& table : tables) {
                 const auto sql = fmt::format("SELECT COUNT(*) FROM `.metadata/{table}`", "table"_a = table);
                 const auto result = readerClient.ExecuteQuery(sql, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
                 UNIT_ASSERT_VALUES_EQUAL_C(
                     result.GetStatus(), allowed ? NYdb::EStatus::SUCCESS : NYdb::EStatus::SCHEME_ERROR, result.GetIssues().ToString());
 
-<<<<<<< HEAD:ydb/core/kqp/proxy_service/kqp_script_executions_ut.cpp
-                const auto result = ydb.TableClientSession->ExecuteDataQuery(sql, NYdb::NTable::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
-                const auto& issues = result.GetIssues().ToString();
-                UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::SCHEME_ERROR, issues);
-                UNIT_ASSERT_STRING_CONTAINS(issues, "Cannot find table");
-=======
                 if (!allowed) {
                     UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Cannot find table");
                 }
->>>>>>> c0e78ee9136 (YDBBUGS-1420 fixed secure script executions (#62644)):ydb/core/kqp/script_executions/table_queries/kqp_script_executions_ut.cpp
             }
         };
         const auto checkTableSecurity = [&](bool secure, bool expectAdminGrants) {
@@ -964,10 +923,6 @@ Y_UNIT_TEST_SUITE(ScriptExecutionsTest) {
                 paths.push_back({ ".metadata", table });
             }
 
-<<<<<<< HEAD:ydb/core/kqp/proxy_service/kqp_script_executions_ut.cpp
-                const auto result = ydb.TableClientSession->ExecuteDataQuery(sql, NYdb::NTable::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
-                UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::SUCCESS, result.GetIssues().ToOneLineString());
-=======
             auto request = NTableCreator::BuildSchemeCacheNavigateRequest(paths, TestDatabase);
             for (auto& entry : request->ResultSet) {
                 entry.SyncVersion = true;
@@ -991,7 +946,6 @@ Y_UNIT_TEST_SUITE(ScriptExecutionsTest) {
                         UNIT_ASSERT(entry.SecurityObject->CheckAccess(NACLib::GenericUse, token));
                     }
                 }
->>>>>>> c0e78ee9136 (YDBBUGS-1420 fixed secure script executions (#62644)):ydb/core/kqp/script_executions/table_queries/kqp_script_executions_ut.cpp
             }
         };
         const auto switchAccess = [&](bool allowed) {

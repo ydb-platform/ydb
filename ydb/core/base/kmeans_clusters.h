@@ -76,6 +76,9 @@ enum class EClustersMode {
     AssignOnly,
 };
 
+// The inputs must use the same validated vector format and dimension.
+double CalcSquaredEuclideanDistance(TStringBuf a, TStringBuf b);
+
 std::unique_ptr<IClusters> CreateClusters(const Ydb::Table::VectorIndexSettings& settings, ui32 maxRounds, TString& error,
     EClustersMode mode = EClustersMode::Accumulate);
 

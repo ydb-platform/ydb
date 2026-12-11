@@ -1363,7 +1363,7 @@ public:
 
         for (auto& col : Params_.Columns) {
             auto columnDesc = Y();
-            columnDesc = L(columnDesc, BuildQuotedAtom(Pos_, col.Name));
+            columnDesc = L(columnDesc, BuildQuotedAtom(col.Pos, col.Name));
             auto type = col.Type;
 
             if (type) {
@@ -1738,7 +1738,7 @@ public:
             auto columns = Y();
             for (auto& col : Params_.AddColumns) {
                 auto columnDesc = Y();
-                columnDesc = L(columnDesc, BuildQuotedAtom(Pos_, col.Name));
+                columnDesc = L(columnDesc, BuildQuotedAtom(col.Pos, col.Name));
                 auto type = col.Type;
                 if (col.Nullable) {
                     type = Y("AsOptionalType", type);

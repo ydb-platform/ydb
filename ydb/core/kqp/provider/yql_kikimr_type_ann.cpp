@@ -945,12 +945,15 @@ namespace {
     bool CheckGeneratedColumnSettings(const TKikimrColumnMetadata& column, const TKikimrConfiguration& config,
         TPositionHandle pos, TExprContext& ctx)
     {
+        const bool stored = column.DefaultExpression->Stored;
+        if (!config.GetEnableIndexStreamWrite()) {
+            ctx.AddError(TIssue(ctx.GetPosition(pos), TStringBuilder()
+                << (stored ? "STORED" : "VIRTUAL") << " GENERATED columns require EnableIndexStreamWrite. Column: " << column.Name));
+            return false;
+        }
+
         const auto& flags = config.FeatureFlags;
-        if (column.DefaultExpression->Stored) {
-            if (!config.GetEnableIndexStreamWrite()) {
-                ctx.AddError(TIssue(ctx.GetPosition(pos), "STORED GENERATED columns require EnableIndexStreamWrite"));
-                return false;
-            }
+        if (stored) {
             if (flags.GetEnableGeneratedStored()) {
                 return true;
             }
@@ -1024,7 +1027,8 @@ namespace {
         TStringBuf checkedDefaultPrefix;
         for (auto item : create.Columns()) {
             auto columnTuple = item.Cast<TExprList>();
-            auto columnName = TString(columnTuple.Item(0).Cast<TCoAtom>().Value());
+            const auto nameNode = columnTuple.Item(0).Cast<TCoAtom>();
+            auto columnName = TString(nameNode.Value());
             if (!expressionColumns.contains(columnName)) {
                 continue;
             }
@@ -1050,7 +1054,7 @@ namespace {
                     return IGraphTransformer::TStatus::Error;
                 }
             } else {
-                if (!CheckGeneratedColumnSettings(columnMeta, sessionCtx.Config(), columnTuple.Pos(), ctx)) {
+                if (!CheckGeneratedColumnSettings(columnMeta, sessionCtx.Config(), nameNode.Pos(), ctx)) {
                     return IGraphTransformer::TStatus::Error;
                 }
 
@@ -3142,11 +3146,12 @@ private:
 
         for (const auto& item : addedColumns) {
             const TExprList tuple(item);
-            auto& column = columns.at(TString(tuple.Item(0).Cast<TCoAtom>().Value()));
+            const auto nameNode = tuple.Item(0).Cast<TCoAtom>();
+            auto& column = columns.at(TString(nameNode.Value()));
             if (!column.IsDefaultFromExpression() || !column.DefaultExpression->IsGenerated()) {
                 continue;
             }
-            if (!CheckGeneratedColumnSettings(column, config, tuple.Pos(), ctx)) {
+            if (!CheckGeneratedColumnSettings(column, config, nameNode.Pos(), ctx)) {
                 return TStatus::Error;
             }
 

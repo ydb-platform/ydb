@@ -6670,39 +6670,27 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
             CheckVirtualGeneratedReturning(EnableStreamWrite, AlterAddColumn);
         }
 
-        Y_UNIT_TEST_TWIN(IndexStreamWriteDisabled, AlterAddColumn) {
-            TTestFixture fixture(TStringBuilder() << R"(
-                CREATE TABLE TestTable (
+        Y_UNIT_TEST(IndexStreamWriteDisabled) {
+            TTestFixture fixture("CREATE TABLE TestTable (k Int32 NOT NULL, PRIMARY KEY (k));",
+                "", GeneratedColumnsAppConfig(/* enableIndexStreamWrite */ false));
+            const TString error = "VIRTUAL GENERATED columns require EnableIndexStreamWrite. Column: v";
+
+            fixture.Rejects(R"(
+                CREATE TABLE WithVirtual (
                     k Int32 NOT NULL,
-                    a Int32,
-                    b Int32 DEFAULT 7,
-            )" << (AlterAddColumn ? "" : "v Int32 AS (COALESCE(a, 0) + COALESCE(b, 0)),") << R"(
-                    PRIMARY KEY (k),
-                    INDEX by_a GLOBAL SYNC ON (a)
+                    v Int32 GENERATED ALWAYS AS (k + 1) VIRTUAL,
+                    PRIMARY KEY (k)
                 );
-            )", "", GeneratedColumnsAppConfig(/* enableIndexStreamWrite */ false));
+            )", error);
+            fixture.Rejects("ALTER TABLE TestTable ADD COLUMN v Int32 AS (k + 1);", error);
 
-            fixture.Exec("INSERT INTO TestTable (k, a, b) VALUES (1, 10, 4);");
-            if constexpr (AlterAddColumn) {
-                fixture.Exec(R"(
-                    ALTER TABLE TestTable ADD COLUMN plain Int32, ADD COLUMN v Int32 AS (COALESCE(a, 0) + COALESCE(b, 0));
-                )");
-            }
+            const auto issues = fixture.Rejects(
+                "ALTER TABLE TestTable\n"
+                "ADD COLUMN plain Int32,\n"
+                "ADD COLUMN v Int32 AS (k + 1);", error);
+            UNIT_ASSERT_STRING_CONTAINS(issues, "<main>:3:12: Error: " + error);
 
-            fixture.Check("SELECT k, v FROM TestTable VIEW by_a WHERE a = 10;", "[[1;[14]]]");
-            fixture.CheckReturning(
-                "INSERT INTO TestTable (k, a) VALUES (2, 20) RETURNING k, v;",
-                "SELECT k, v FROM TestTable WHERE k = 2;", "[[2;[27]]]");
-            fixture.CheckReturning(
-                "UPSERT INTO TestTable (k, a) VALUES (1, 11) RETURNING k, v;",
-                "SELECT k, v FROM TestTable WHERE k = 1;", "[[1;[15]]]");
-            fixture.CheckReturning(
-                "REPLACE INTO TestTable (k, a) VALUES (1, 12) RETURNING k, v;",
-                "SELECT k, v FROM TestTable WHERE k = 1;", "[[1;[19]]]");
-            fixture.CheckReturning(
-                "UPDATE TestTable SET a = 13 WHERE k = 1 RETURNING k, v;",
-                "SELECT k, v FROM TestTable WHERE k = 1;", "[[1;[20]]]");
-            fixture.Check("DELETE FROM TestTable WHERE k = 1 RETURNING k, v;", "[[1;[20]]]");
+            fixture.Exec("ALTER TABLE TestTable ADD COLUMN plain Int32;");
         }
 
         Y_UNIT_TEST_TWIN(ReturningReplaceExistingRowUsesPostReplaceDefault, AlterAddColumn) {

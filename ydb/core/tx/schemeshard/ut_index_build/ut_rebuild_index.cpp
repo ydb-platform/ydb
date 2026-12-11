@@ -1,10 +1,12 @@
 #include <ydb/core/base/table_index.h>
+#include <ydb/core/protos/counters_schemeshard.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/schemeshard_counters.h>
+#include <ydb/core/tx/sequenceshard/public/events.h>
 #include <ydb/library/aclib/aclib.h>
 #include <ydb/public/lib/deprecated/kicli/kicli.h>
 
@@ -1005,6 +1007,44 @@ Y_UNIT_TEST_SUITE(RebuildIndexLifecycle) {
             TestDescribeResult(description, {NLs::ColumnFamiliesHas(42, "archive")});
         }
         UNIT_ASSERT_VALUES_EQUAL(describeConfig().GetCompactionPolicy().DebugString(), expected.GetCompactionPolicy().DebugString());
+    }
+
+    Y_UNIT_TEST_FLAG(CancelCompactRebuildDropsOwnedSequence, Json) {
+        TRebuildTest test(Json ? EKind::JsonCompact : EKind::FulltextCompact);
+        auto* limit = test.Runtime.GetAppData().SchemeShardConfig.AddInFlightCounterConfig();
+        limit->SetType(COUNTER_IN_FLIGHT_OPS_TxDropSequence);
+        limit->SetInFlightLimit(1);
+        test.Reboot();
+        auto sequences = [&] {
+            return ReadSystemTable(test.Runtime, test.SchemeShard, "Sequences", {"PathId"}, {"PathId"}).SerializeAsString();
+        };
+        const auto initial = sequences();
+        TFillingBlocker filling(test.Runtime);
+        const auto build = test.Start();
+        test.Runtime.WaitFor("scan", [&] { return !filling.Empty(); });
+        const auto sequence = test.TemporaryPath(build) + "/" + NTableIndex::ImplTable + "/" + NTableIndex::NFulltext::GenSequence;
+        TestDescribeResult(DescribePrivatePath(test.Runtime, sequence), {NLs::PathExist});
+        UNIT_ASSERT_UNEQUAL(sequences(), initial);
+        TestCreateSequence(test.Runtime, ++test.TxId, "/MyRoot", R"(Name: "busy")");
+        test.Env.TestWaitNotification(test.Runtime, test.TxId);
+        TBlockEvents<NSequenceShard::TEvSequenceShard::TEvDropSequence> occupied(test.Runtime);
+        const auto competing = ++test.TxId;
+        AsyncDropSequence(test.Runtime, competing, "/MyRoot", "busy");
+        test.Runtime.WaitFor("sequence drop occupies the slot", [&] { return !occupied.empty(); });
+        bool deferred = false;
+        auto observe = test.Runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransactionResult>([&](auto& ev) {
+            const auto& result = ev->Get()->Record;
+            deferred |= result.GetStatus() == NKikimrScheme::StatusResourceExhausted;
+        });
+        test.Cancel(build);
+        filling.Release();
+        test.Runtime.WaitFor("cleanup waits for sequence drop", [&] { return deferred; });
+        occupied.Stop().Unblock();
+        test.Env.TestWaitNotification(test.Runtime, competing);
+        test.Wait(build, Ydb::Table::IndexBuildState::STATE_CANCELLED);
+        test.Reboot();
+        TestDescribeResult(DescribePrivatePath(test.Runtime, sequence), {NLs::PathNotExist});
+        UNIT_ASSERT_VALUES_EQUAL(sequences(), initial);
     }
 
     Y_UNIT_TEST_FLAG(CompactRebuildReleasesTemporaryLocks, Cancel) {

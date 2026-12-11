@@ -336,6 +336,8 @@ TVector<ISubOperation::TPtr> CancelBuildIndex(TOperationId nextId, const TTxTran
         result.push_back(CreateDropTableIndex(NextPartId(nextId, result), tableIndexDropping));
 
         Y_ABORT_UNLESS(index.Base()->GetChildren().size() >= 1);
+        const auto& indexInfo = *context.SS->Indexes.at(index->PathId);
+        const bool dropOwnedSequence = indexInfo.IsRebuildShadow && NTableIndex::IsCompactFulltextIndex(indexInfo.Type);
         for (auto& indexChildItems : index.Base()->GetChildren()) {
             const auto partId = NextPartId(nextId, result);
             bool rejected = false;
@@ -344,6 +346,17 @@ TVector<ISubOperation::TPtr> CancelBuildIndex(TOperationId nextId, const TTxTran
                 return {std::move(op)};
             }
             result.push_back(std::move(op));
+            if (dropOwnedSequence) {
+                if (auto reject = CascadeDropTableChildren(result, nextId, index.Child(indexChildItems.first))) {
+                    return {std::move(reject)};
+                }
+            }
+        }
+        // The snapshot finalizer writes during Propose. Check the additional sequence part
+        // before proposing anything so an occupied slot cannot leave a partial operation.
+        TString error;
+        if (dropOwnedSequence && !context.SS->CheckInFlightLimit(TTxState::TxDropSequence, error)) {
+            return {CreateReject(nextId, NKikimrScheme::StatusResourceExhausted, error)};
         }
     }
 

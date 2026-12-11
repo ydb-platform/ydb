@@ -5121,6 +5121,18 @@ public:
 
         NIceDb::TNiceDb db(txc.DB);
 
+        if (txId == buildInfo.ApplyTxId && buildInfo.ApplyTxStatus == NKikimrScheme::StatusResourceExhausted
+            && (buildInfo.State == TIndexBuildInfo::EState::Cancellation_Applying || buildInfo.State == TIndexBuildInfo::EState::Rejection_Applying)
+            && !buildInfo.RebuildIndexName.empty() && buildInfo.IsBuildFulltextCompact()) {
+            Self->TxIdToIndexBuilds.erase(txId);
+            buildInfo.ApplyTxId = InvalidTxId;
+            buildInfo.ApplyTxStatus = NKikimrScheme::StatusSuccess;
+            buildInfo.ApplyTxDone = false;
+            Self->PersistBuildIndexApplyTx(db, buildInfo);
+            Progress(BuildId);
+            return true;
+        }
+
         switch (const auto state = buildInfo.State; state) {
         case TIndexBuildInfo::EState::Locking:
         {
@@ -5212,11 +5224,19 @@ public:
 struct TSchemeShard::TIndexBuilder::TTxReplyModify: public TSchemeShard::TIndexBuilder::TTxReply {
 private:
     TEvSchemeShard::TEvModifySchemeTransactionResult::TPtr ModifyResult;
+    TTxId RetryCleanupTx;
+
 public:
     explicit TTxReplyModify(TSelf* self, TEvSchemeShard::TEvModifySchemeTransactionResult::TPtr& modifyResult)
         : TTxReply(self, InvalidIndexBuildId)
         , ModifyResult(modifyResult)
     {}
+
+    void DoComplete(const TActorContext& ctx) override {
+        if (RetryCleanupTx) {
+            ctx.Schedule(TDuration::Seconds(1), new TEvSchemeShard::TEvNotifyTxCompletionResult(ui64(RetryCleanupTx)));
+        }
+    }
 
     void ReplyOnCreation(const TIndexBuildInfo& buildInfo,
                          const Ydb::StatusIds::StatusCode status = Ydb::StatusIds::SUCCESS) {
@@ -5293,6 +5313,15 @@ public:
             ReplyOnCreation(buildInfo, statusCode);
             return true;
         };
+
+        if (record.GetStatus() == NKikimrScheme::StatusResourceExhausted
+            && (state == TIndexBuildInfo::EState::Cancellation_Applying || state == TIndexBuildInfo::EState::Rejection_Applying)
+            && !buildInfo.RebuildIndexName.empty() && buildInfo.IsBuildFulltextCompact() && txId == buildInfo.ApplyTxId) {
+            buildInfo.ApplyTxStatus = record.GetStatus();
+            Self->PersistBuildIndexApplyTx(db, buildInfo);
+            RetryCleanupTx = txId;
+            return true;
+        }
 
         auto shouldRetry = [&]() {
             if (record.GetStatus() == NKikimrScheme::StatusMultipleModifications) {

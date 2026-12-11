@@ -30,6 +30,10 @@
 #include <unistd.h>
 #endif
 
+#ifdef _linux_
+#include <sys/syscall.h>
+#endif
+
 namespace NYql::NDq {
 
 using namespace NActors;
@@ -38,6 +42,40 @@ namespace {
 
 // Read, write, and execute by owner only
 constexpr int DIR_MODE = S_IRWXU;
+
+#ifdef _unix_
+void MoveDirKeepingNonEmpty(int fromDirFd, const TString& from, int toDirFd, const TString& to) {
+    if (renameat(fromDirFd, from.c_str(), toDirFd, to.c_str()) == 0) {
+        return;
+    }
+    if (LastSystemError() == EEXIST || LastSystemError() == ENOTEMPTY) {
+        return;
+    }
+    ythrow TIoSystemError() << "could not move directory " << from << " to " << to;
+}
+#endif
+
+#if defined(_linux_)
+void MoveDirNoReplace(int fromDirFd, const TString& from, int toDirFd, const TString& to) {
+    constexpr unsigned int renameNoReplace = 1;
+    if (syscall(SYS_renameat2, fromDirFd, from.c_str(), toDirFd, to.c_str(), renameNoReplace) == 0) {
+        return;
+    }
+    if (LastSystemError() == EEXIST) {
+        return;
+    }
+    if (LastSystemError() == EINVAL) {
+        MoveDirKeepingNonEmpty(fromDirFd, from, toDirFd, to);
+        return;
+    }
+    ythrow TIoSystemError() << "could not move directory " << from << " to " << to;
+}
+#elif defined(_unix_)
+void MoveDirNoReplace(int fromDirFd, const TString& from, int toDirFd, const TString& to) {
+    MoveDirKeepingNonEmpty(fromDirFd, from, toDirFd, to);
+}
+#endif
+
 #ifdef _unix_
 constexpr int SHARED_ROOT_MODE = MODE0777 | S_ISVTX;
 
@@ -92,25 +130,7 @@ void MakeDirWithMode(const TFsPath& dir, int mode) {
         ythrow TIoSystemError() << "could not change mode of directory " << dir;
     }
 
-    if (mkdirat(parentFd, name.c_str(), S_IRWXU) != 0) {
-        if (LastSystemError() == EEXIST) {
-            return;
-        }
-        ythrow TIoSystemError() << "could not create directory " << dir;
-    }
-    bool placed = false;
-    Y_DEFER {
-        if (!placed) {
-            unlinkat(parentFd, name.c_str(), AT_REMOVEDIR);
-        }
-    };
-    if (renameat(stagingFd, name.c_str(), parentFd, name.c_str()) != 0) {
-        const int error = LastSystemError();
-        if (error != EEXIST && error != ENOTEMPTY) {
-            ythrow TIoSystemError() << "could not move directory to " << dir;
-        }
-    }
-    placed = true;
+    MoveDirNoReplace(stagingFd, name, parentFd, name);
 }
 
 void MakeDirsWithMode(const TFsPath& dir, int mode, int parentMode) {

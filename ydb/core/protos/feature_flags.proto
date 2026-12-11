@@ -471,7 +471,8 @@ message TFeatureFlags {
     // Allow PQ tablets to forward mirrored topic configs to PQRB for schema replication.
     optional bool EnableTopicSchemaReplication = 414 [default = false];
     optional bool EnableFulltextIndexTtl = 418 [default = false];
-    // The spilling service no longer creates a missing spilling root recursively: the root must exist
-    // before the node starts, otherwise the node fails. Only the session directory is created inside it.
+    // When enabled, the spilling service does not create a missing spilling root recursively: the root must
+    // exist before the node starts, otherwise the node fails. Only the session directory is created inside it.
+    // When disabled, a missing root is created.
     optional bool EnableStrictSpillingRoot = 428 [default = false, (RequireRestart) = true];
 }

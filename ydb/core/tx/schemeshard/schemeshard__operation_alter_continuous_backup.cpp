@@ -202,10 +202,12 @@ bool CreateAlterContinuousBackup(TOperationId opId, const TTxTransaction& tx, TO
 
         const auto pqParams = NCdc::MakeCdcPqPartParams(createCdcStreamOp, partitions.size(),
             newStreamPath.DomainInfo()->GetSchemeLimits().MaxShardsInPath, AppData()->FeatureFlags);
-        // Backup table datashards, PQ tablets and the PQ balancer
-        quota.Shards += TTableInfo::ShardsToCreate(schema)
-            + (pqParams.TotalGroupCount + pqParams.PartitionPerTablet - 1) / pqParams.PartitionPerTablet + 1;
+        const ui64 tableShards = TTableInfo::ShardsToCreate(schema);
+        // PQ tablets and the PQ balancer
+        const ui64 topicShards = (pqParams.TotalGroupCount + pqParams.PartitionPerTablet - 1) / pqParams.PartitionPerTablet + 1;
+        quota.Shards += tableShards + topicShards;
         quota.PqPartitions += pqParams.TotalGroupCount;
+        quota.MaxPathShards = Max(quota.MaxPathShards, tableShards, topicShards);
     } else if (cbOp.GetActionCase() == NKikimrSchemeOp::TAlterContinuousBackup::kStop) {
         NKikimrSchemeOp::TAlterCdcStream alterCdcStreamOp;
         alterCdcStreamOp.SetTableName(tableName);
@@ -227,6 +229,16 @@ bool CheckIncrBackupQuota(TOperationId opId, const TPath& path, const TIncrBacku
 
     if (!checks) {
         result = {CreateReject(opId, checks.GetStatus(), checks.GetError())};
+        return false;
+    }
+
+    // New paths start with no shards, so the largest one decides
+    const ui64 maxShardsInPath = path.DomainInfo()->GetSchemeLimits().MaxShardsInPath;
+    if (quota.MaxPathShards > maxShardsInPath) {
+        result = {CreateReject(opId, NKikimrScheme::StatusResourceExhausted, TStringBuilder()
+            << "shards count limit exceeded (in dir)"
+            << ", limit: " << maxShardsInPath
+            << ", delta: " << quota.MaxPathShards)};
         return false;
     }
 

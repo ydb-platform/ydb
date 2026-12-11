@@ -9,8 +9,7 @@
 namespace NKikimr::NKqp::NScheduler {
 
 // The proxy-object between the memory consumers of a tx and the scheduler - like TSchedulableTask for the CPU.
-// The usage is accounted for the query and all its parents. Allocations check the query and pool shares from the
-// same snapshot, and atomically reserve the node budget independently of snapshots. Thread safe.
+// The usage is accounted and checked against MemoryFairShare at the leaf and every ancestor up to the root. Thread safe.
 
 class TSchedulableMemory {
 public:
@@ -44,18 +43,11 @@ private:
     NHdrf::NDynamic::TTreeElement* GetLeaf() const;
     // nullptr without the query
     NHdrf::NDynamic::TQuery* GetQuery() const;
-    struct TMemoryLimits {
-        ui64 Query;
-        ui64 Pool;
-    };
-    TMemoryLimits GetMemoryLimits() const;
 
 private:
     // The query, if there is one, otherwise the pool itself. The query keeps the pointer to its pool even after it's
     // removed from the tree, and the pools are never removed.
     const std::variant<NHdrf::NDynamic::TQueryPtr, NHdrf::NDynamic::TPoolPtr> Leaf;
-    NHdrf::NDynamic::TPool* const Pool;
-    NHdrf::NDynamic::TRoot* const Root; // owned by the scheduler, which outlives any tx
     const double ExtendedMemoryPercent;
     TAdaptiveLock DemandLock;
     ui64 Demand = 0; // protected by DemandLock

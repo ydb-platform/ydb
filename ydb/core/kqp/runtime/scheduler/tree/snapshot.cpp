@@ -247,15 +247,13 @@ TQueriesToResume TTreeElement::UpdateTopDown() {
 }
 
 void TTreeElement::UpdateMemoryTopDown() {
+    PublishMemoryFairShare();
     if (!IsPool()) {
         return;
     }
 
     DistributeMemoryFairShare();
     ForEachChild<TTreeElement>([&](TTreeElement* child, size_t) {
-        if (auto* query = dynamic_cast<TQuery*>(child); query && query->GetMemoryLimit() > 0) {
-            query->MemoryPoolFairShare = MemoryFairShare;
-        }
         child->UpdateMemoryTopDown();
     });
 }
@@ -386,6 +384,12 @@ TQuery::TQuery(const NDynamic::TQueryPtr& origin)
 {
 }
 
+void TQuery::PublishMemoryFairShare() {
+    if (const auto origin = Origin.lock()) {
+        origin->MemoryFairShare = MemoryFairShare;
+    }
+}
+
 NDynamic::TQueryPtr TQuery::PublishSnapshot() {
     if (auto origin = std::static_pointer_cast<NDynamic::TQuery>(Origin.lock())) {
         const auto previous = origin->SetSnapshot(shared_from_this());
@@ -480,6 +484,13 @@ bool TPool::ResumeOne(NDynamic::TQuery* preferred) const {
     return false;
 }
 
+void TPool::PublishMemoryFairShare() {
+    if (const auto origin = Origin.lock()) {
+        // MemoryStartShare equals MemoryFairShare when positive and holds the weighted cold-start share otherwise.
+        origin->MemoryFairShare = MemoryStartShare;
+    }
+}
+
 void TPool::AccountSnapshotDuration(TDuration period) {
     if (Counters) {
         const auto fairShare = CpuFairShare * period.MicroSeconds();
@@ -516,14 +527,13 @@ TDefaultPool::TDefaultPool(const NDynamic::TPoolPtr& origin, const std::optional
 {
 }
 
-void TDefaultPool::UpdateMemoryTopDown() {
+void TDefaultPool::DistributeMemoryFairShare() {
     // Queries in the default pool are not isolated from each other by memory - each is limited
     // only by the node budget already stored in MemoryFairShare.
     ForEachChild<TQuery>([&](TQuery* query, size_t) {
         if (query->GetMemoryLimit() > 0) {
             query->MemoryFairShare = MemoryFairShare;
             query->MemoryStartShare = MemoryFairShare;
-            query->MemoryPoolFairShare = MemoryFairShare;
         }
     });
 }

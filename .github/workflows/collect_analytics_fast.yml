@@ -398,6 +398,9 @@ jobs:
     - name: Provision CI metrics tables
       run: python3 .github/scripts/utils/analytics/github_actions/provision_tables.py
     - name: Export GitHub job metrics
+      id: job_metrics
+      # Keep going so capacity can still snapshot; fail the job at the end if this failed.
+      continue-on-error: true
       env:
         GITHUB_TOKEN: ${{ secrets.YDBOT_TOKEN }}
         # Empty → DEFAULT_METRICS_WORKFLOWS. Schedule must not fall back to 'all'.
@@ -405,7 +408,13 @@ jobs:
         CI_METRICS_HOURS: ${{ github.event_name == 'workflow_dispatch' && inputs.hours || 2 }}
       run: python3 .github/scripts/utils/analytics/github_actions/export_github_job_metrics.py --hours "$CI_METRICS_HOURS"
     - name: Export runner capacity
+      if: ${{ !cancelled() }}
       continue-on-error: true
       env:
         GITHUB_TOKEN: ${{ secrets.YDBOT_TOKEN }}
       run: python3 .github/scripts/utils/analytics/github_actions/export_runner_capacity.py
+    - name: Fail if job metrics export failed
+      if: ${{ steps.job_metrics.outcome == 'failure' }}
+      run: |
+        echo "Export GitHub job metrics failed; see that step's log"
+        exit 1

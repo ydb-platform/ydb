@@ -205,8 +205,38 @@ def already_exported(run_id: Any, run_attempt: Any, exported: set) -> bool:
         return False
 
 
+def attempt_complete_row(run: Dict[str, Any], *, now: Optional[datetime] = None) -> Optional[Dict[str, Any]]:
+    """Marker written with job rows after a successful attempt export; skips later jobs GETs."""
+    run_id = _as_uint(run.get("id"))
+    run_attempt = _as_uint(run.get("run_attempt"))
+    if run_id is None or run_attempt is None:
+        return None
+    clock = now or datetime.now(timezone.utc)
+    # github_job_id is required by ci_metrics; 0 is a sentinel for completion markers.
+    return normalize_metric(
+        {
+            "run_id": run_id,
+            "run_attempt": run_attempt,
+            "github_job_id": 0,
+            "kind": "marker",
+            "name": ATTEMPT_COMPLETE,
+            "source": "github_job",
+            "span_id": f"attempt-complete-{run_id}-{run_attempt}",
+            "workflow": run.get("name"),
+            "event_name": run.get("event"),
+            "commit": run.get("head_sha"),
+            "branch": run.get("head_branch"),
+            "run_url": run.get("html_url"),
+            "started_at": clock,
+            "value": 0,
+            "exported_at": clock,
+        },
+        now=clock,
+    )
+
+
 def exported_ids(since: datetime, table_path: Optional[str] = None) -> tuple:
-    """Known (run_id, attempt) pairs and github_job_ids in the window. One YDB scan."""
+    """Complete attempts (skip jobs GET) and known github_job_ids. One YDB scan."""
     empty = (set(), set())
     if not has_send_credentials():
         return empty
@@ -218,11 +248,11 @@ def exported_ids(since: datetime, table_path: Optional[str] = None) -> tuple:
             path = table_path or resolve_table_path(wrapper)
             rows = wrapper.execute_scan_query(
                 f"""
-                SELECT run_id, run_attempt, github_job_id
+                SELECT run_id, run_attempt, github_job_id, name
                 FROM `{path}`
                 WHERE event_ts >= Timestamp("{ts}")
                   AND source = "github_job"
-                  AND name = "job"
+                  AND (name = "job" OR name = "{ATTEMPT_COMPLETE}")
                 """
             )
     except Exception as exc:  # noqa: BLE001 — re-export the window
@@ -233,10 +263,15 @@ def exported_ids(since: datetime, table_path: Optional[str] = None) -> tuple:
     for row in rows or []:
         if not isinstance(row, dict):
             continue
-        try:
-            runs.add((int(row["run_id"]), int(row["run_attempt"])))
-        except (KeyError, TypeError, ValueError):
-            pass
+        name = row.get("name")
+        if name == ATTEMPT_COMPLETE:
+            try:
+                runs.add((int(row["run_id"]), int(row["run_attempt"])))
+            except (KeyError, TypeError, ValueError):
+                pass
+            continue
+        if name != "job":
+            continue
         job_id = _as_uint(row.get("github_job_id"))
         if job_id:
             jobs.add(job_id)
@@ -316,7 +351,7 @@ CREATED_CHUNK = timedelta(hours=6)
 MIN_CREATED_CHUNK = timedelta(minutes=1)
 HOURS_MIN = 1
 HOURS_MAX = 168
-# shortcut: attempt-level skip needs a completion marker; upgrade when upload is transactional per attempt.
+ATTEMPT_COMPLETE = "attempt_complete"
 
 
 def active_workflow_files(org: str, repo: str) -> List[str]:
@@ -654,11 +689,15 @@ def collect_rows(
     skip_job_ids: Optional[set] = None,
     failed: Optional[Dict[tuple, int]] = None,
     created_until: Optional[datetime] = None,
+    exported_attempts: Optional[set] = None,
+    unresolved: Optional[List[tuple]] = None,
 ) -> List[Dict[str, Any]]:
     """Completed-run metrics for one workflow. Unlistable runs go into `failed`."""
     rows: List[Dict[str, Any]] = []
     run_count = 0
+    skipped = 0
     skip_job_ids = skip_job_ids or set()
+    exported_attempts = exported_attempts or set()
     until = created_until or datetime.now(timezone.utc)
     seen_refs: set = set()
     for chunk_start, chunk_end in created_chunks(created_since, until):
@@ -669,6 +708,9 @@ def collect_rows(
             if ref is None or ref in seen_refs:
                 continue
             seen_refs.add(ref)
+            if ref in exported_attempts:
+                skipped += 1
+                continue
             ready.append(run)
         if not ready:
             continue
@@ -693,24 +735,33 @@ def collect_rows(
             jobs = jobs_by_ref.get(ref)
             if jobs is None:
                 print(f"Warning: no jobs payload for run {run_id}, queued for retry")
+                if unresolved is not None:
+                    remember_ref(unresolved, ref)
                 if failed is not None and not record_failure(failed, ref):
                     print(
                         f"Run {run_id} attempt {attempt} gave up after {MAX_RETRY_ATTEMPTS} tries"
                     )
                 continue
+            attached = attach_pull_requests(org, repo, run)
             rows.extend(
                 metrics_from_workflow_run(
-                    attach_pull_requests(org, repo, run),
+                    attached,
                     jobs,
                     skip_job_ids=skip_job_ids,
                 )
             )
+            marker = attempt_complete_row(attached)
+            if marker is not None:
+                rows.append(marker)
             if failed is not None:
                 failed.pop(ref, None)
             run_count += 1
             if run_count % 20 == 0:
                 print(f"Collected {len(rows)} metric rows from {run_count} runs...")
-    print(f"Collected {len(rows)} metric rows from {run_count} workflow runs")
+    print(
+        f"Collected {len(rows)} metric rows from {run_count} workflow runs"
+        + (f" (skipped {skipped} complete attempts)" if skipped else "")
+    )
     return rows
 
 
@@ -802,6 +853,8 @@ def export_held_runs(
     still_open: List[tuple],
     known_jobs: set,
     failed: Dict[tuple, int],
+    exported_attempts: Optional[set] = None,
+    unresolved: Optional[List[tuple]] = None,
 ) -> tuple:
     """Read runs that were open last time and have finished since.
 
@@ -810,9 +863,13 @@ def export_held_runs(
     """
     rows: List[Dict[str, Any]] = []
     held: List[tuple] = []
+    exported_attempts = exported_attempts or set()
     for run_id, attempt in previous:
         ref = (run_id, attempt)
         if ref in still_open:
+            continue
+        if ref in exported_attempts:
+            failed.pop(ref, None)
             continue
         try:
             run = fetch_run(org, repo, run_id, attempt)
@@ -824,6 +881,8 @@ def export_held_runs(
             continue
         except Exception as exc:  # noqa: BLE001
             print(f"Warning: failed to refresh run {run_id}: {exc}")
+            if unresolved is not None:
+                remember_ref(unresolved, ref)
             if record_failure(failed, ref):
                 remember_ref(held, ref)
             else:
@@ -834,13 +893,17 @@ def export_held_runs(
             continue
         try:
             jobs = list_run_jobs(org, repo, run_id, attempt=attempt)
+            attached = attach_pull_requests(org, repo, run)
             rows.extend(
                 metrics_from_workflow_run(
-                    attach_pull_requests(org, repo, run),
+                    attached,
                     jobs,
                     skip_job_ids=known_jobs,
                 )
             )
+            marker = attempt_complete_row(attached)
+            if marker is not None:
+                rows.append(marker)
             failed.pop(ref, None)
         except RateLimitExhausted:
             raise
@@ -849,6 +912,8 @@ def export_held_runs(
             failed.pop(ref, None)
         except Exception as exc:  # noqa: BLE001
             print(f"Warning: failed to export finished run {run_id}: {exc}")
+            if unresolved is not None:
+                remember_ref(unresolved, ref)
             if record_failure(failed, ref):
                 remember_ref(held, ref)
             else:
@@ -936,11 +1001,12 @@ def main(argv=None) -> int:
         print(
             f"Exporting {args.org}/{args.repo} workflows={workflows} "
             f"since {since.isoformat()} skip_jobs={len(known_jobs)} "
-            f"exported_runs={len(exported)} retry={len(failed)}"
+            f"complete_attempts={len(exported)} retry={len(failed)}"
             + (" backfill=all" if export_all else "")
         )
         rows: List[Dict[str, Any]] = []
         still_open: List[tuple] = []
+        unresolved: List[tuple] = []
         list_failed = False
         rate_limited = False
         open_since = started_at - OPEN_RUN_LOOKBACK
@@ -969,6 +1035,8 @@ def main(argv=None) -> int:
                             known_jobs,
                             failed,
                             created_until=started_at,
+                            exported_attempts=exported,
+                            unresolved=unresolved,
                         )
                     )
                 except RateLimitExhausted:
@@ -1018,7 +1086,14 @@ def main(argv=None) -> int:
                 if wf_ok and not export_all:
                     advanced[workflow] = started_at
             held_rows, held = export_held_runs(
-                args.org, args.repo, previous, still_open, known_jobs, failed
+                args.org,
+                args.repo,
+                previous,
+                still_open,
+                known_jobs,
+                failed,
+                exported_attempts=exported,
+                unresolved=unresolved,
             )
             rows.extend(held_rows)
         except RateLimitExhausted as exc:
@@ -1061,6 +1136,15 @@ def main(argv=None) -> int:
             print("Cursors left in place: this window was not fully exported")
         if rate_limited:
             print("Error: export interrupted by rate limit; window incomplete", file=sys.stderr)
+            return 1
+        if export_all and (list_failed or unresolved):
+            sample = ", ".join(f"{r}/{a}" for r, a in unresolved[:20])
+            print(
+                "Error: workflow=all backfill incomplete"
+                + (f"; unresolved attempts: {sample}" if sample else "")
+                + ("; workflow listing failed" if list_failed else ""),
+                file=sys.stderr,
+            )
             return 1
         if list_failed and uploaded == 0 and not rows:
             return 1

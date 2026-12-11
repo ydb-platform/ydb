@@ -19,8 +19,10 @@ from github_actions import export_github_job_metrics
 from github_actions import state
 from github_actions.github_api import NotFound, RateLimitExhausted
 from github_actions.export_github_job_metrics import (
+    ATTEMPT_COMPLETE,
     DEFAULT_METRICS_WORKFLOWS,
     already_exported,
+    attempt_complete_row,
     attach_pull_requests,
     completed_since,
     created_chunks,
@@ -522,7 +524,7 @@ class HeldRunTest(unittest.TestCase):
             rows, held = export_github_job_metrics.export_held_runs(
                 "ydb-platform", "ydb", [(10, 2)], [], set(), {}
             )
-        self.assertEqual(rows, [])
+        self.assertEqual([r["name"] for r in rows], [ATTEMPT_COMPLETE])
         self.assertEqual(held, [])
         self.assertEqual(calls, [("run", 10, 2), ("jobs", 10, 2)])
 
@@ -800,6 +802,83 @@ class CollectRowsFailureTest(unittest.TestCase):
         self.assertTrue(ctx.exception.partial_rows)
         self.assertEqual(ctx.exception.partial_rows[0]["run_id"], 5)
 
+    def test_skips_jobs_fetch_for_complete_attempts(self):
+        run = {
+            "id": 5,
+            "run_attempt": 1,
+            "event": "push",
+            "name": "PR-check",
+            "head_sha": "abc",
+            "head_branch": "main",
+            "html_url": "https://example.test/run/5",
+        }
+        with patch.object(
+            export_github_job_metrics,
+            "list_workflow_runs_window",
+            return_value=([run], False),
+        ), patch.object(
+            export_github_job_metrics, "list_jobs_for_runs"
+        ) as list_jobs, patch.object(
+            export_github_job_metrics, "created_chunks", return_value=[(
+                datetime.now(timezone.utc) - timedelta(hours=1),
+                datetime.now(timezone.utc),
+            )]
+        ):
+            rows = export_github_job_metrics.collect_rows(
+                "ydb-platform",
+                "ydb",
+                "pr_check.yml",
+                datetime.now(timezone.utc),
+                set(),
+                {},
+                exported_attempts={(5, 1)},
+            )
+        self.assertEqual(rows, [])
+        list_jobs.assert_not_called()
+
+    def test_attempt_complete_marker_is_emitted(self):
+        run = {
+            "id": 5,
+            "run_attempt": 1,
+            "event": "push",
+            "name": "PR-check",
+            "head_sha": "abc",
+            "head_branch": "main",
+            "html_url": "https://example.test/run/5",
+        }
+        job = {
+            "id": 50,
+            "name": "build",
+            "started_at": "2026-09-28T10:00:00Z",
+            "completed_at": "2026-09-28T10:05:00Z",
+            "conclusion": "success",
+            "steps": [],
+        }
+        with patch.object(
+            export_github_job_metrics,
+            "list_workflow_runs_window",
+            return_value=([run], False),
+        ), patch.object(
+            export_github_job_metrics,
+            "list_jobs_for_runs",
+            return_value={(5, 1): [job]},
+        ), patch.object(
+            export_github_job_metrics, "created_chunks", return_value=[(
+                datetime.now(timezone.utc) - timedelta(hours=1),
+                datetime.now(timezone.utc),
+            )]
+        ), patch.object(
+            export_github_job_metrics, "attach_pull_requests", side_effect=lambda o, r, run: run
+        ):
+            rows = export_github_job_metrics.collect_rows(
+                "ydb-platform", "ydb", "pr_check.yml", datetime.now(timezone.utc), set(), {}
+            )
+        names = [r.get("name") for r in rows]
+        self.assertIn(ATTEMPT_COMPLETE, names)
+        marker = attempt_complete_row(run)
+        self.assertIsNotNone(marker)
+        self.assertEqual(marker["name"], ATTEMPT_COMPLETE)
+
 
 class CursorDisciplineTest(unittest.TestCase):
     def _patch_main(self, *, collect_raises=None, uploaded=1, workflows=None, wanted=None):
@@ -872,6 +951,17 @@ class CursorDisciplineTest(unittest.TestCase):
         save_cursors.assert_not_called()
         save_open.assert_not_called()
         save_failed.assert_not_called()
+
+    def test_workflow_all_incomplete_returns_error(self):
+        def collect(*_a, unresolved=None, **_k):
+            if unresolved is not None:
+                unresolved.append((9, 1))
+            return []
+
+        with self._patch_main(wanted=["all"], workflows=["pr_check.yml"]), patch.object(
+            export_github_job_metrics, "collect_rows", side_effect=collect
+        ):
+            self.assertEqual(export_github_job_metrics.main([]), 1)
 
     def test_listing_failure_keeps_cursors(self):
         with self._patch_main(collect_raises=RuntimeError("boom")), patch.object(

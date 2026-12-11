@@ -149,8 +149,9 @@ namespace NKikimr::NStorage {
                 return RecoverAcceptedConfig(ballot, prepared);
             }
             const auto* op = std::get_if<TInvokeExternalOperation>(&Query);
-            if (!prepared.Accepted && prepared.CurrentConfigPublishedByAll && !ConfigAwaitingCommit
-                    && !(op && op->Command.GetQueryConfig().GetRequireFresh())) {
+            const bool usePublishedBase = !prepared.Accepted && prepared.CurrentConfigPublishedByQuorum && !ConfigAwaitingCommit
+                && !(op && op->Command.GetQueryConfig().GetRequireFresh());
+            if (usePublishedBase && !prepared.NeedsCheckpointSync) {
                 return CompletePrepare(ballot, *checkpoint);
             }
             TEvScatter commit;
@@ -158,7 +159,7 @@ namespace NKikimr::NStorage {
             *request->MutableBallot() = ballot;
             *request->MutableConfig() = *checkpoint;
             request->SetCommit(true);
-            IssueScatterTask(std::move(commit), [this, current, ballot, prepared = std::move(prepared)](TEvGather *res) {
+            IssueScatterTask(std::move(commit), [this, current, ballot, usePublishedBase, prepared = std::move(prepared)](TEvGather *res) {
                 const auto& checkpoint = prepared.Checkpoint;
                 const auto& response = res->GetProposeStorageConfig();
                 if (!current() || !res->HasProposeStorageConfig() || Self->IsBelowKnownAppliedConfig(*checkpoint)
@@ -167,6 +168,9 @@ namespace NKikimr::NStorage {
                 }
                 if (prepared.Accepted) {
                     return RecoverAcceptedConfig(ballot, prepared);
+                }
+                if (usePublishedBase) {
+                    return CompletePrepare(ballot, *checkpoint);
                 }
                 auto acks = Self->GetProposalAcks(response, true);
                 if (acks.empty() || !HasConfigQuorum(*checkpoint, acks, TBridgePileId(), *Self->Cfg)) {

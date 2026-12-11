@@ -2,6 +2,7 @@
 
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_sets.h>
 
+#include <iterator>
 #include <map>
 
 #define YDB_LOG_THIS_FILE_COMPONENT BS_NODE
@@ -343,10 +344,15 @@ namespace NKikimr::NStorage {
             voters.emplace(node, drive.GetPath());
         });
         using TConfig = NKikimrBlobStorage::TStorageConfig;
-        std::vector<TSuccessfulDisk> promises;
+        const TStorageConfigMeta baseMeta(base);
+        std::vector<TSuccessfulDisk> publishedPromises;
+        std::vector<TSuccessfulDisk> otherPromises;
         std::vector<const NKikimrBlobStorage::TPDiskMetadataRecord*> records;
         std::map<ui64, const TConfig*> checkpoints;
         for (const auto& group : response.GetGroups()) {
+            const auto& record = group.GetRecord();
+            const auto& published = record.GetCommittedStorageConfig();
+            auto& promises = TStorageConfigMeta(published) == baseMeta ? publishedPromises : otherPromises;
             const size_t before = promises.size();
             for (const auto& disk : group.GetDisks()) {
                 if (voters.erase({disk.GetNodeId(), disk.GetPath()})) {
@@ -357,8 +363,6 @@ namespace NKikimr::NStorage {
             if (promises.size() == before) {
                 continue;
             }
-            const auto& record = group.GetRecord();
-            const auto& published = record.GetCommittedStorageConfig();
             if (!IsValidConfigBallotRecord(record) || !IsVotingConfig(published) || published.GetClusterUUID() != base.GetClusterUUID()
                     || published.GetSelfAssemblyUUID() != base.GetSelfAssemblyUUID()
                     || ConfigBallotOrder(record.GetPromisedBallot()) != ConfigBallotOrder(ballot)) {
@@ -371,20 +375,26 @@ namespace NKikimr::NStorage {
             }
             records.push_back(&record);
         }
-        if (promises.empty() || !HasDiskQuorum(base, promises, TBridgePileId(), *Cfg, nullptr, "prepare")) {
-            return {.Error = "No quorum for prepare"};
+        const auto hasQuorum = [&](std::span<TSuccessfulDisk> disks) {
+            return !disks.empty() && HasDiskQuorum(base, disks, TBridgePileId(), *Cfg, nullptr, "prepare");
+        };
+        const bool publishedByQuorum = hasQuorum(publishedPromises);
+        if (!publishedByQuorum) {
+            otherPromises.insert(otherPromises.end(), std::make_move_iterator(publishedPromises.begin()),
+                std::make_move_iterator(publishedPromises.end()));
+            if (!hasQuorum(otherPromises)) {
+                return {.Error = "No quorum for prepare"};
+            }
         }
         const TConfig& checkpoint = *checkpoints.rbegin()->second;
         const TStorageConfigMeta head(checkpoint);
-        if (head != TStorageConfigMeta(base) && (base.GetGeneration() >= head.GetGeneration() || !UsesConfigBallot(checkpoint)
+        if (head != baseMeta && (base.GetGeneration() >= head.GetGeneration() || !UsesConfigBallot(checkpoint)
                 || checkpoint.GetSelfAssemblyUUID() != base.GetSelfAssemblyUUID() || checkpoint.GetClusterUUID() != base.GetClusterUUID()
                 || !HasSameConfigVoters(checkpoint, base) || ValidateConfig(checkpoint))) {
             return {.Error = "Prepared checkpoint conflicts with the active configuration"};
         }
         std::map<std::pair<ui64, TActorId>, const TConfig*> accepted;
-        bool currentConfigPublishedByAll = head == TStorageConfigMeta(base);
         for (const auto* record : records) {
-            currentConfigPublishedByAll &= TStorageConfigMeta(record->GetCommittedStorageConfig()) == head;
             if (!record->HasAcceptedBallot() || !record->GetCommitPendingFingerprint().empty()) {
                 continue;
             }
@@ -404,7 +414,7 @@ namespace NKikimr::NStorage {
         return {.Checkpoint = std::make_shared<const TConfig>(checkpoint),
             .Accepted = accepted.empty() ? nullptr : std::make_shared<const TConfig>(*accepted.rbegin()->second),
             .NeedsCheckpointSync = checkpoints.size() > 1,
-            .CurrentConfigPublishedByAll = currentConfigPublishedByAll};
+            .CurrentConfigPublishedByQuorum = head == baseMeta && publishedByQuorum};
     }
 
 } // NKikimr::NStorage

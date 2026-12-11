@@ -345,14 +345,16 @@ namespace NKikimr::NStorage {
         });
         using TConfig = NKikimrBlobStorage::TStorageConfig;
         const TStorageConfigMeta baseMeta(base);
-        std::vector<TSuccessfulDisk> publishedPromises;
-        std::vector<TSuccessfulDisk> otherPromises;
-        std::vector<const NKikimrBlobStorage::TPDiskMetadataRecord*> records;
+        std::vector<TSuccessfulDisk> promises;
+        std::vector<std::pair<const NKikimrBlobStorage::TPDiskMetadataRecord*, size_t>> records;
         std::map<ui64, const TConfig*> checkpoints;
+        const auto addCheckpoint = [&](const TConfig& config) {
+            const auto [it, inserted] = checkpoints.emplace(config.GetGeneration(), &config);
+            return inserted || it->second->GetFingerprint() == config.GetFingerprint();
+        };
         for (const auto& group : response.GetGroups()) {
             const auto& record = group.GetRecord();
             const auto& published = record.GetCommittedStorageConfig();
-            auto& promises = TStorageConfigMeta(published) == baseMeta ? publishedPromises : otherPromises;
             const size_t before = promises.size();
             for (const auto& disk : group.GetDisks()) {
                 if (voters.erase({disk.GetNodeId(), disk.GetPath()})) {
@@ -368,23 +370,21 @@ namespace NKikimr::NStorage {
                     || ConfigBallotOrder(record.GetPromisedBallot()) != ConfigBallotOrder(ballot)) {
                 return {.Error = "Invalid disk promise"};
             }
-            const auto* checkpoint = record.GetCommitPendingFingerprint().empty() ? &published : &record.GetProposedStorageConfig();
-            const auto [it, inserted] = checkpoints.emplace(checkpoint->GetGeneration(), checkpoint);
-            if (!inserted && it->second->GetFingerprint() != checkpoint->GetFingerprint()) {
+            if (!addCheckpoint(record.GetCommitPendingFingerprint().empty() ? published : record.GetProposedStorageConfig())) {
                 return {.Error = "Conflicting committed configurations"};
             }
-            records.push_back(&record);
+            records.emplace_back(&record, promises.size() - before);
         }
         const auto hasQuorum = [&](std::span<TSuccessfulDisk> disks) {
             return !disks.empty() && HasDiskQuorum(base, disks, TBridgePileId(), *Cfg, nullptr, "prepare");
         };
-        const bool publishedByQuorum = hasQuorum(publishedPromises);
-        if (!publishedByQuorum) {
-            otherPromises.insert(otherPromises.end(), std::make_move_iterator(publishedPromises.begin()),
-                std::make_move_iterator(publishedPromises.end()));
-            if (!hasQuorum(otherPromises)) {
-                return {.Error = "No quorum for prepare"};
-            }
+        if (!hasQuorum(promises)) {
+            return {.Error = "No quorum for prepare"};
+        }
+        const ui64 oldestReported = checkpoints.begin()->first;
+        const bool basePublishedLocally = LocalCommittedStorageConfig && TStorageConfigMeta(*LocalCommittedStorageConfig) == baseMeta;
+        if (basePublishedLocally && !addCheckpoint(*LocalCommittedStorageConfig)) {
+            return {.Error = "Conflicting committed configurations"};
         }
         const TConfig& checkpoint = *checkpoints.rbegin()->second;
         const TStorageConfigMeta head(checkpoint);
@@ -394,7 +394,15 @@ namespace NKikimr::NStorage {
             return {.Error = "Prepared checkpoint conflicts with the active configuration"};
         }
         std::map<std::pair<ui64, TActorId>, const TConfig*> accepted;
-        for (const auto* record : records) {
+        const bool publishedLocally = basePublishedLocally && head == baseMeta;
+        std::vector<TSuccessfulDisk> publishedPromises;
+        std::span remaining(promises);
+        for (const auto& [record, count] : records) {
+            auto disks = remaining.first(count);
+            remaining = remaining.subspan(count);
+            if (!publishedLocally && TStorageConfigMeta(record->GetCommittedStorageConfig()) == head) {
+                publishedPromises.insert(publishedPromises.end(), std::make_move_iterator(disks.begin()), std::make_move_iterator(disks.end()));
+            }
             if (!record->HasAcceptedBallot() || !record->GetCommitPendingFingerprint().empty()) {
                 continue;
             }
@@ -413,8 +421,8 @@ namespace NKikimr::NStorage {
         }
         return {.Checkpoint = std::make_shared<const TConfig>(checkpoint),
             .Accepted = accepted.empty() ? nullptr : std::make_shared<const TConfig>(*accepted.rbegin()->second),
-            .NeedsCheckpointSync = checkpoints.size() > 1,
-            .CurrentConfigPublishedByQuorum = head == baseMeta && publishedByQuorum};
+            .NeedsCheckpointSync = oldestReported < checkpoint.GetGeneration(),
+            .CheckpointPublished = publishedLocally || publishedPromises.size() == promises.size() || hasQuorum(publishedPromises)};
     }
 
 } // NKikimr::NStorage

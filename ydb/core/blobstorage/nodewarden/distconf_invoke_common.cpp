@@ -149,7 +149,7 @@ namespace NKikimr::NStorage {
                 return RecoverAcceptedConfig(ballot, prepared);
             }
             const auto* op = std::get_if<TInvokeExternalOperation>(&Query);
-            const bool usePublishedBase = !prepared.Accepted && prepared.CurrentConfigPublishedByQuorum && !ConfigAwaitingCommit
+            const bool usePublishedBase = !prepared.Accepted && prepared.CheckpointPublished && !ConfigAwaitingCommit
                 && !(op && op->Command.GetQueryConfig().GetRequireFresh());
             if (usePublishedBase && !prepared.NeedsCheckpointSync) {
                 return CompletePrepare(ballot, *checkpoint);

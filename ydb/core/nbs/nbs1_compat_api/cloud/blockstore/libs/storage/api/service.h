@@ -3,6 +3,7 @@
 #include <ydb/core/nbs/cloud/blockstore/libs/kikimr/events.h>
 
 #include <ydb/core/base/events.h>
+#include <ydb/core/nbs/nbs1_compat_api/cloud/blockstore/public/api/protos/io.pb.h>
 #include <ydb/core/nbs/nbs1_compat_api/cloud/blockstore/public/api/protos/volume.pb.h>
 
 namespace NYdb::NBS::NNbs1CompatApi::NBlockStore {
@@ -27,6 +28,12 @@ struct TEvService
 
         EvStatVolumeRequest = SERVICE_START + 9,
         EvStatVolumeResponse = SERVICE_START + 10,
+        EvReadBlocksRequest = SERVICE_START + 17,
+        EvReadBlocksResponse = SERVICE_START + 18,
+        EvWriteBlocksRequest = SERVICE_START + 19,
+        EvWriteBlocksResponse = SERVICE_START + 20,
+        EvZeroBlocksRequest = SERVICE_START + 21,
+        EvZeroBlocksResponse = SERVICE_START + 22,
     };
 
     static_assert(
@@ -45,6 +52,20 @@ struct TEvService
 
     using TEvStatVolumeResponse = NYdb::NBS::NBlockStore::
         TProtoResponseEvent<NProto::TStatVolumeResponse, EvStatVolumeResponse>;
+
+    using TEvReadBlocksRequest = NYdb::NBS::NBlockStore::
+        TProtoRequestEvent<NProto::TReadBlocksRequest, EvReadBlocksRequest>;
+    using TEvReadBlocksResponse = NYdb::NBS::NBlockStore::
+        TProtoResponseEvent<NProto::TReadBlocksResponse, EvReadBlocksResponse>;
+    using TEvWriteBlocksRequest = NYdb::NBS::NBlockStore::
+        TProtoRequestEvent<NProto::TWriteBlocksRequest, EvWriteBlocksRequest>;
+    using TEvWriteBlocksResponse = NYdb::NBS::NBlockStore::TProtoResponseEvent<
+        NProto::TWriteBlocksResponse,
+        EvWriteBlocksResponse>;
+    using TEvZeroBlocksRequest = NYdb::NBS::NBlockStore::
+        TProtoRequestEvent<NProto::TZeroBlocksRequest, EvZeroBlocksRequest>;
+    using TEvZeroBlocksResponse = NYdb::NBS::NBlockStore::
+        TProtoResponseEvent<NProto::TZeroBlocksResponse, EvZeroBlocksResponse>;
 };
 
 }   // namespace NYdb::NBS::NNbs1CompatApi::NBlockStore

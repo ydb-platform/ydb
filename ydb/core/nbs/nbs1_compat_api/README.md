@@ -22,7 +22,19 @@ Keep protobuf field numbers, field encodings and enum values compatible with
 NBS1. An original NBS1 client must work without knowing the internal package.
 
 `cloud/blockstore/libs/storage/api` declares the NBS1 tablet-pipe events that
-the NBS2 volume tablet answers (`TEvService::StatVolume`,
-`TEvVolume::WaitReady`) with the NBS1 numeric event ids, and
+the NBS2 volume tablet answers (`TEvVolume::AddClient`, `RemoveClient`,
+`WaitReady` and `TEvService::StatVolume`, `ReadBlocks`, `WriteBlocks`,
+`ZeroBlocks`) with the NBS1 numeric event ids, and
 `cloud/blockstore/libs/storage/protos` holds the messages they carry, copied
 with the NBS1 field numbers.
+
+The volume's client registrations are in memory and scoped to each tablet
+pipe. They do not mount the separate frontend session or enforce access modes,
+mount flags or sequence numbers. `WaitReady` checks stored volume metadata,
+without waiting for the partition. Tablet I/O replies with `E_NOT_IMPLEMENTED`:
+the frontend/fast path backend is not connected to this tablet interface yet.
+
+`ReadBlocksLocal` and `WriteBlocksLocal` are process-local buffer operations,
+not tablet-pipe messages. NBS1 converts them to serializable `ReadBlocks` and
+`WriteBlocks` before a tablet-pipe hop. NBS2's frontend already uses its own
+local storage operations; no additional local events are declared here.

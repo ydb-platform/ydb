@@ -25,6 +25,10 @@ struct TEvVolume
         VOLUME_START =
             EventSpaceBegin(NKikimr::TKikimrEvents::ES_BLOCKSTORE) + 304,
 
+        EvAddClientRequest = VOLUME_START + 5,
+        EvAddClientResponse = VOLUME_START + 6,
+        EvRemoveClientRequest = VOLUME_START + 7,
+        EvRemoveClientResponse = VOLUME_START + 8,
         EvWaitReadyRequest = VOLUME_START + 9,
         EvWaitReadyResponse = VOLUME_START + 10,
     };
@@ -39,6 +43,16 @@ struct TEvVolume
             EventSpaceBegin(NKikimr::TKikimrEvents::ES_BLOCKSTORE) + 314,
         "EvWaitReadyResponse expected to be == EventSpaceBegin(ES_BLOCKSTORE) "
         "+ 314");
+
+    using TEvAddClientRequest = NYdb::NBS::NBlockStore::
+        TProtoRequestEvent<NProto::TAddClientRequest, EvAddClientRequest>;
+    using TEvAddClientResponse = NYdb::NBS::NBlockStore::
+        TProtoResponseEvent<NProto::TAddClientResponse, EvAddClientResponse>;
+    using TEvRemoveClientRequest = NYdb::NBS::NBlockStore::
+        TProtoRequestEvent<NProto::TRemoveClientRequest, EvRemoveClientRequest>;
+    using TEvRemoveClientResponse = NYdb::NBS::NBlockStore::TProtoResponseEvent<
+        NProto::TRemoveClientResponse,
+        EvRemoveClientResponse>;
 
     using TEvWaitReadyRequest = NYdb::NBS::NBlockStore::
         TProtoRequestEvent<NProto::TWaitReadyRequest, EvWaitReadyRequest>;

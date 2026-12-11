@@ -1,5 +1,6 @@
 #include <ydb/core/mon/audit/audit.h>
 
+#include <library/cpp/json/json_reader.h>
 #include <library/cpp/testing/unittest/registar.h>
 #include <library/cpp/testing/unittest/tests_data.h>
 
@@ -19,9 +20,34 @@ NHttp::THttpIncomingRequestPtr MakeRequest(TString method, TString url) {
     return request;
 }
 
+TString LoginAuditBody(TStringBuf body) {
+    return ExtractAuditBody({.Method = "POST", .URL = "/login", .Body = body});
+}
+
 } // namespace
 
 Y_UNIT_TEST_SUITE(TAuditTest) {
+    Y_UNIT_TEST(MaskPasswordInJsonAuditBody) {
+        const TStringBuf body = R"({"user":"password","password" : "test-password","database":"/Root/Admin"})";
+        NJson::TJsonValue json;
+        UNIT_ASSERT(NJson::ReadJsonTree(LoginAuditBody(body), &json));
+        UNIT_ASSERT_VALUES_EQUAL(json["password"].GetStringSafe(), "<obfuscated>");
+        UNIT_ASSERT_VALUES_EQUAL(json["user"].GetStringSafe(), "password");
+        UNIT_ASSERT_VALUES_EQUAL(json["database"].GetStringSafe(), "/Root/Admin");
+    }
+
+    Y_UNIT_TEST(MaskingPreservesOriginalRequestBody) {
+        constexpr TStringBuf expectedBody = R"({ "user": "test_user", "password": "test-password", "database": "/Root" })";
+        TString body(expectedBody);
+        NHttp::THttpRequest request{.Method = "POST", .URL = "/login", .Body = body};
+
+        const TString auditBody = ExtractAuditBody(request);
+        UNIT_ASSERT_VALUES_EQUAL(request.Body, expectedBody);
+        NJson::TJsonValue json;
+        UNIT_ASSERT(NJson::ReadJsonTree(auditBody, &json));
+        UNIT_ASSERT_VALUES_EQUAL(json["password"].GetStringSafe(), "<obfuscated>");
+    }
+
     Y_UNIT_TEST(AuditDisabledWithoutAppData) {
         UNIT_ASSERT(!TAuditCtx::AuditEnabled(NKikimrConfig::TAuditConfig::TLogClassConfig::Completed, NACLibProto::SUBJECT_TYPE_ANONYMOUS));
     }

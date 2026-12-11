@@ -7,6 +7,9 @@
 #include <ydb/core/util/address_classifier.h>
 #include <ydb/library/aclib/aclib.h>
 
+#include <library/cpp/json/json_reader.h>
+#include <library/cpp/json/json_writer.h>
+
 #include <util/generic/hash_set.h>
 #include <util/generic/string.h>
 
@@ -56,6 +59,25 @@ namespace {
         }
         return policy;
     }
+}
+
+TString ExtractAuditBody(const NHttp::THttpRequest& request) {
+    TStringBuf body = request.Body;
+    TString maskedBody;
+    // Mask the credential used by the monitoring login handler. POST /login authenticates with the top-level JSON password.
+    if (request.Method == "POST" && request.GetURI() == "/login") {
+        NJson::TJsonValue json;
+        NJson::TJsonValue* password;
+        if (NJson::ReadJsonTree(body, &json) && json.GetValuePointer("password", &password)) {
+            *password = "<obfuscated>";
+            maskedBody = NJson::WriteJson(json, false);
+            body = maskedBody;
+        }
+    }
+    if (body.size() > MAX_AUDIT_BODY_SIZE) {
+        return TStringBuilder() << body.Head(MAX_AUDIT_BODY_SIZE) << TRUNCATED_SUFFIX;
+    }
+    return TString(body);
 }
 
 TString ExtractRemoteAddress(const NHttp::THttpIncomingRequest* request) {
@@ -116,17 +138,7 @@ void TAuditCtx::InitAudit(const NHttp::TEvHttpProxy::TEvHttpIncomingRequest::TPt
     Method = TString(request->Method);
     Url = TString(request->URL.Before('?'));
     Params = ToString(request->URL.After('?'));
-    if (!request->Body.Empty()) {
-        TStringBuilder auditBody;
-        TStringBuf body = request->Body;
-        if (body.size() > MAX_AUDIT_BODY_SIZE) {
-            auditBody << body.SubString(0, MAX_AUDIT_BODY_SIZE) << TRUNCATED_SUFFIX;
-        } else {
-            auditBody << body;
-        }
-
-        Body = auditBody;
-    }
+    Body = ExtractAuditBody(*request);
 }
 
 void TAuditCtx::AddAuditLogParts(const TAuditParts& parts) {

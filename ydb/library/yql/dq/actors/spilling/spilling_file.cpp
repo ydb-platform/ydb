@@ -18,9 +18,24 @@
 #include <util/folder/iterator.h>
 #include <util/generic/vector.h>
 #include <util/folder/dirut.h>
+#include <util/generic/scope.h>
 #include <util/system/error.h>
 #include <util/system/sysstat.h>
 #include <util/system/user.h>
+
+#ifdef _unix_
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+#ifdef _linux_
+#include <sys/syscall.h>
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE (1 << 0)
+#endif
+#endif
 
 namespace NYql::NDq {
 
@@ -32,19 +47,78 @@ namespace {
 constexpr int DIR_MODE = S_IRWXU;
 #ifdef _unix_
 constexpr int SHARED_ROOT_MODE = MODE0777 | S_ISVTX;
-#else
-constexpr int SHARED_ROOT_MODE = MODE0777;
+
+bool CanReplaceEntries(const struct stat& dirStat) {
+    const bool trustedOwner = dirStat.st_uid == 0 || dirStat.st_uid == geteuid();
+    const bool writableByOthers = dirStat.st_mode & (S_IWGRP | S_IWOTH);
+    const bool sticky = dirStat.st_mode & S_ISVTX;
+    return !trustedOwner || (writableByOthers && !sticky);
+}
+
+bool RenameNoReplaceAt(int dirFd, const TString& from, const TString& to) {
+#ifdef _linux_
+    if (syscall(SYS_renameat2, dirFd, from.c_str(), dirFd, to.c_str(), RENAME_NOREPLACE) == 0) {
+        return true;
+    }
+    if (errno == EEXIST) {
+        return false;
+    }
+    if (errno != ENOSYS && errno != EINVAL) {
+        ythrow TIoSystemError() << "could not rename " << from << " to " << to;
+    }
 #endif
+    if (renameat(dirFd, from.c_str(), dirFd, to.c_str()) == 0) {
+        return true;
+    }
+    if (errno == EEXIST || errno == ENOTEMPTY) {
+        return false;
+    }
+    ythrow TIoSystemError() << "could not rename " << from << " to " << to;
+}
 
 void MakeDirWithMode(const TFsPath& dir, int mode) {
-    if (Mkdir(dir.c_str(), mode) != 0) {
-        if (LastSystemError() != EEXIST) {
-            ythrow TIoSystemError() << "could not create directory " << dir;
-        }
-        return;
+    const TFsPath parent = dir.Parent();
+    const int parentFd = open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (parentFd < 0) {
+        ythrow TIoSystemError() << "could not open directory " << parent;
     }
-    if (Chmod(dir.c_str(), mode) != 0) {
-        ythrow TIoSystemError() << "could not change mode of directory " << dir;
+    Y_DEFER {
+        close(parentFd);
+    };
+
+    struct stat parentStat;
+    if (fstat(parentFd, &parentStat) != 0) {
+        ythrow TIoSystemError() << "could not stat directory " << parent;
+    }
+
+    const TString name = dir.GetName();
+    const TString tmpName = TStringBuilder() << "." << name << "." << CreateGuidAsString();
+    if (mkdirat(parentFd, tmpName.c_str(), mode) != 0) {
+        ythrow TIoSystemError() << "could not create directory " << parent / tmpName;
+    }
+
+    bool placed = false;
+    try {
+        if (!CanReplaceEntries(parentStat)) {
+            const int fd = openat(parentFd, tmpName.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (fd < 0) {
+                ythrow TIoSystemError() << "could not open directory " << parent / tmpName;
+            }
+            Y_DEFER {
+                close(fd);
+            };
+            if (fchmod(fd, mode) != 0) {
+                ythrow TIoSystemError() << "could not change mode of directory " << parent / tmpName;
+            }
+        }
+        placed = RenameNoReplaceAt(parentFd, tmpName, name);
+    } catch (...) {
+        unlinkat(parentFd, tmpName.c_str(), AT_REMOVEDIR);
+        throw;
+    }
+
+    if (!placed) {
+        unlinkat(parentFd, tmpName.c_str(), AT_REMOVEDIR);
     }
 }
 
@@ -54,6 +128,15 @@ void MakeDirsWithMode(const TFsPath& dir, int mode, int parentMode) {
     }
     MakeDirsWithMode(dir.Parent(), parentMode, parentMode);
     MakeDirWithMode(dir, mode);
+}
+#endif
+
+void CreateSpillingRoot(const TFsPath& root) {
+#ifdef _unix_
+    MakeDirsWithMode(root, SHARED_ROOT_MODE, MODE0755);
+#else
+    root.MkDirs();
+#endif
 }
 
 #define LOG_D(s) LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, s)
@@ -295,7 +378,7 @@ private:
             }
             SessionRoot_.ForceDelete();
             if (!Config_.RequireExistingRoot) {
-                MakeDirsWithMode(SpillingRoot_, SHARED_ROOT_MODE, MODE0755);
+                CreateSpillingRoot(SessionRoot_.Parent());
             }
             SessionRoot_.MkDir(DIR_MODE);
         } catch (const yexception& e) {

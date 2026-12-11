@@ -52,6 +52,7 @@ YTEST_FIELDS_BASE = (
     df.TestIosDeviceType.value,
     df.TestIosRuntimeType.value,
     df.TestRecipes.value,
+    df.TestRequiredGlobalResources.value,
     df.TestPersistentRecipes.value,
 )
 
@@ -85,6 +86,7 @@ PY_EXEC_FIELDS_BASE = (
     df.TestFiles.test_srcs,
     df.TestPartition.value,
     df.TestRecipes.value,
+    df.TestRequiredGlobalResources.value,
     df.TestPersistentRecipes.value,
     df.TestTimeout.from_unit_with_default,
     df.UseArcadiaPython.value,
@@ -96,6 +98,7 @@ CHECK_FIELDS_BASE = (
     df.ScriptRelPath.first_flat,
     df.TestEnv.value,
     df.TestName.first_flat,
+    df.TestRequiredGlobalResources.value,
     df.UseArcadiaPython.value,
 )
 
@@ -111,6 +114,7 @@ LINTER_FIELDS_BASE = (
     df.LintFileProcessingTime.from_macro_args,
     df.CustomDependencies.depends_with_linter,
     df.LintGlobalResources.value,
+    df.TestRequiredGlobalResources.from_linter,
 )
 
 tidy_config_map = None
@@ -945,6 +949,7 @@ def ADD_PYTEST_BIN(fields: typing.Any, unit: ymake.Unit, *args: str):
         df.TestJar.value,
         df.DockerImage.value,
         df.ParallelTestsInSingleNode.value,
+        df.TestRequiredGlobalResources.value,
     )
 )
 def JAVA_TEST(fields: typing.Any, unit: ymake.Unit, *args: str):
@@ -985,6 +990,7 @@ def JAVA_TEST(fields: typing.Any, unit: ymake.Unit, *args: str):
         df.ModuleType.value,
         df.ModuleLang.value,
         df.Classpath.value,
+        df.TestRequiredGlobalResources.value,
     )
 )
 def JAVA_TEST_DEPS(fields: typing.Any, unit: ymake.Unit, *args: str):

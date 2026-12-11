@@ -317,7 +317,8 @@ namespace NKikimr {
                 TRcBuf Buffer;
                 TBridgePileId ReadFrom;
                 TDynBitMap WriteTo;
-                bool IssueKeepFlag = false;
+                bool Keep = false;
+                bool DoNotKeep = false;
 
                 TRestoreItem() = default;
 
@@ -325,6 +326,11 @@ namespace NKikimr {
                     : Id(id)
                     , Buffer(buffer)
                 {}
+
+                void MergeKeepFlags(const auto& response) {
+                    Keep |= response.Keep;
+                    DoNotKeep |= response.DoNotKeep;
+                }
             };
             std::vector<TRestoreItem> RestoreQueue;
             THashMap<TLogoBlobID, size_t> RestoreQueueIndex;
@@ -603,15 +609,19 @@ namespace NKikimr {
 
                 if (IsRestoring) {
                     Y_ABORT_UNLESS(ev->ResponseSz == 1);
-                    if (auto& response = ev->Responses[0]; response.Status == NKikimrProto::OK) {
-                        Y_ABORT_UNLESS(response.Id == RestoreQueue[payload.Index].Id);
+                    auto& response = ev->Responses[0];
+                    auto& item = RestoreQueue[payload.Index];
+                    Y_ABORT_UNLESS(response.Id == item.Id);
+                    if (getState) {
+                        getState->Responses[payload.Index].MergeKeepFlags(response.Keep, response.DoNotKeep);
+                    }
+                    if (response.Status == NKikimrProto::OK) {
                         Y_ABORT_UNLESS(response.Buffer.size() == response.Id.BlobSize());
-                        RestoreQueue[payload.Index].Buffer = static_cast<TRcBuf>(response.Buffer);
-                        // the flag may be known from the earlier response about this blob, while this read may come from
-                        // VDisks not knowing it yet
-                        RestoreQueue[payload.Index].IssueKeepFlag |= response.DoNotKeep < response.Keep;
-                        DropRestoreTargetsOutOfDataQuorum(self, RestoreQueue[payload.Index]);
-                        if (RestoreQueue[payload.Index].WriteTo.Empty()) {
+                        item.Buffer = static_cast<TRcBuf>(response.Buffer);
+                        // Either read may see a DoNotKeep that the other misses.
+                        item.MergeKeepFlags(response);
+                        DropRestoreTargetsOutOfDataQuorum(self, item);
+                        if (item.WriteTo.Empty()) {
                             return IssueNextRestoreGet(self); // the piles to restore have left while the blob was read
                         }
                         IssueRestorePut(self, payload.Index);
@@ -651,7 +661,20 @@ namespace NKikimr {
                 Y_ABORT_UNLESS(ev->ResponseSz == expectedResponses);
 
                 if (MustRestoreFirst) {
-                    // we are going to restore data, so we have to collect answers from all piles
+                    // Save the body for repairs before transferring the response to the client result.
+                    for (size_t i = 0; i < state.NumResponses; ++i) {
+                        auto& current = ev->Responses[i];
+                        auto& item = RestoreQueue[i];
+                        if (current.Status == NKikimrProto::OK) {
+                            item.Id = current.Id;
+                            item.Buffer = TRcBuf(current.Buffer);
+                            item.ReadFrom = pile.BridgePileId;
+                        } else if (current.Status == NKikimrProto::NODATA) {
+                            item.WriteTo.Set(pile.BridgePileId.GetPileIndex());
+                            RestoreIndex = Min(RestoreIndex, i);
+                        }
+                        item.MergeKeepFlags(current);
+                    }
                 } else if (!payload.IsGetFallback && completeTrustedResponse) {
                     // Use the trusted pile's payload and retain the GC flags already observed.
                     for (size_t i = 0; i < responses.size(); ++i) {
@@ -668,14 +691,12 @@ namespace NKikimr {
                 }
 
                 if (!state.Responses) {
-                    // Seed the batch with the first pile's responses and normalized GC flags.
+                    // this is the first response, we just repeat what we got in response
                     Y_ABORT_UNLESS(!payload.IsGetFallback);
-                    state.Responses.Reset(new TEvBlobStorage::TEvGetResult::TResponse[state.NumResponses]);
-                    for (size_t i = 0; i < state.NumResponses; ++i) {
-                        auto& existing = state.Responses[i];
-                        existing = std::move(ev->Responses[i]);
-                        existing.MergeKeepFlags(false, false);
+                    for (auto& response : std::span(ev->Responses.Get(), ev->ResponseSz)) {
+                        response.MergeKeepFlags(false, false);
                     }
+                    state.Responses = std::move(ev->Responses);
                 } else {
                     // this is additional response, merge data with already received responses
                     for (size_t i = 0; i < ev->ResponseSz; ++i) {
@@ -738,23 +759,6 @@ namespace NKikimr {
                             TrustedPileFailure, TrustedPileFailureReason, self.GroupId);
                     }
                     return MakeGetResult(self, state);
-                }
-
-                for (size_t i = 0; i < state.NumResponses; ++i) {
-                    auto& current = ev->Responses[i];
-                    auto& merged = state.Responses[i];
-                    auto& item = RestoreQueue[i];
-
-                    if (current.Status == NKikimrProto::OK) {
-                        item.Id = current.Id;
-                        item.Buffer = TRcBuf(current.Buffer);
-                        item.ReadFrom = pile.BridgePileId;
-                    } else if (current.Status == NKikimrProto::NODATA) {
-                        item.WriteTo.Set(pile.BridgePileId.GetPileIndex());
-                        RestoreIndex = Min(RestoreIndex, i); // we gonna restore this
-                    }
-                    // the flag seen by any pile goes with the restored copy, as the pile we read from may not know it
-                    item.IssueKeepFlag = merged.DoNotKeep < merged.Keep;
                 }
 
                 return IssueNextRestoreGet(self);
@@ -854,7 +858,7 @@ namespace NKikimr {
                             .Tactic = TEvBlobStorage::TEvPut::TacticDefault,
                             .WriteSource = TWriteSource::BridgeProxyRestorePut,
                             .DataKind = DataKind,
-                            .IssueKeepFlag = item.IssueKeepFlag,
+                            .IssueKeepFlag = item.Keep && !item.DoNotKeep,
                             .IgnoreBlock = true,
                         }), {.Index = index});
                 }
@@ -971,7 +975,7 @@ namespace NKikimr {
                                 auto& item = getRestoreItem(*sourceIt);
                                 item.ReadFrom = pile.BridgePileId;
                                 item.WriteTo |= Processed;
-                                item.IssueKeepFlag = sourceIt->DoNotKeep < sourceIt->Keep;
+                                item.MergeKeepFlags(*sourceIt);
                             }
                             itemsToAdd.push_back(std::move(*sourceIt));
                             ++sourceIt;
@@ -981,8 +985,7 @@ namespace NKikimr {
                             // the flag seen by any pile goes with the restored copy, as the pile we read from may not
                             // know it
                             if (MustRestoreFirst) {
-                                RestoreQueue[RestoreQueueIndex.at(targetIt->Id)].IssueKeepFlag =
-                                    targetIt->DoNotKeep < targetIt->Keep;
+                                RestoreQueue[RestoreQueueIndex.at(targetIt->Id)].MergeKeepFlags(*sourceIt);
                             }
                             if (targetIt->Buffer != sourceIt->Buffer && !divergedId) {
                                 divergedId.emplace(targetIt->Id);

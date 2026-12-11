@@ -16,8 +16,8 @@ bool HasProperty(ui32 props, ui32 property) {
     return (props & property) == property;
 }
 
-std::pair<NJson::TJsonValue, NJson::TJsonValue> BuildPlans(const TVector<TIntrusivePtr<TOpRoot>>& roots) {
-    TExplainContext explain;
+std::pair<NJson::TJsonValue, NJson::TJsonValue> BuildPlans(const TVector<TIntrusivePtr<TOpRoot>>& roots, bool enableCompilerOptimizations) {
+    TExplainContext explain(enableCompilerOptimizations);
     ui64 counter = 0;
     ui32 operatorIdx = 0;
     THashMap<IOperator*, ui32> operatorIds;
@@ -30,7 +30,9 @@ std::pair<NJson::TJsonValue, NJson::TJsonValue> BuildPlans(const TVector<TIntrus
     }
 
     if (roots.size()==1) {
-        return std::make_pair(std::move(executionJsons[0]), std::move(explainJsons[0]));
+        return std::make_pair(
+            enableCompilerOptimizations ? std::move(executionJsons[0]) : executionJsons[0],
+            enableCompilerOptimizations ? std::move(explainJsons[0]) : explainJsons[0]);
     } else {
         NJson::TJsonValue execResult;
         execResult["PlanNodeId"] = counter++;
@@ -39,9 +41,9 @@ std::pair<NJson::TJsonValue, NJson::TJsonValue> BuildPlans(const TVector<TIntrus
 
         auto execList = NJson::TJsonValue(NJson::EJsonValueType::JSON_ARRAY);
         for (auto & execJson : executionJsons) {
-            execList.AppendValue(std::move(execJson));
+            execList.AppendValue(enableCompilerOptimizations ? std::move(execJson) : execJson);
         }
-        execResult["Plans"] = std::move(execList);
+        execResult["Plans"] = enableCompilerOptimizations ? std::move(execList) : execList;
 
         NJson::TJsonValue explainResult;
         explainResult["PlanNodeId"] = counter++;
@@ -50,11 +52,13 @@ std::pair<NJson::TJsonValue, NJson::TJsonValue> BuildPlans(const TVector<TIntrus
 
         auto explainList = NJson::TJsonValue(NJson::EJsonValueType::JSON_ARRAY);
         for (auto & explainJson : explainJsons) {
-            explainList.AppendValue(std::move(explainJson));
+            explainList.AppendValue(enableCompilerOptimizations ? std::move(explainJson) : explainJson);
         }
-        explainResult["Plans"] = std::move(explainList);
+        explainResult["Plans"] = enableCompilerOptimizations ? std::move(explainList) : explainList;
 
-        return std::make_pair(std::move(execResult), std::move(explainResult));
+        return std::make_pair(
+            enableCompilerOptimizations ? std::move(execResult) : execResult,
+            enableCompilerOptimizations ? std::move(explainResult) : explainResult);
     }
 }
 } // namespace
@@ -301,9 +305,10 @@ TExprNode::TPtr TRuleBasedOptimizer::Optimize(TVector<TIntrusivePtr<TOpRoot>>& r
 
     {
         TCompileTraceScope traceScope(trace, TCompileTraceLevels::Step, "Build plan JSON");
-        auto [execJson, explainJson] = BuildPlans(roots);
-        rboCtx.ExecutionJson = std::move(execJson);
-        rboCtx.ExplainJson = std::move(explainJson);
+        const bool enableCompilerOptimizations = rboCtx.KqpCtx.Config->GetEnableCompilerOptimizations();
+        auto [execJson, explainJson] = BuildPlans(roots, enableCompilerOptimizations);
+        rboCtx.ExecutionJson = enableCompilerOptimizations ? std::move(execJson) : execJson;
+        rboCtx.ExplainJson = enableCompilerOptimizations ? std::move(explainJson) : explainJson;
     }
 
     return ConvertToPhysical(roots, rboCtx);

@@ -82,6 +82,7 @@ IOperator* SkipReplicatePorts(IOperator* op) {
 }
 
 NJson::TJsonValue GetExplainJsonRec(IOperator* op, TExplainJsonContext& ctx) {
+    const bool enableCompilerOptimizations = ctx.Explain.EnableCompilerOptimizations;
     op = SkipReplicatePorts(op);
     NJson::TJsonValue result;
     result["PlanNodeId"] = ctx.NextNodeId();
@@ -93,7 +94,7 @@ NJson::TJsonValue GetExplainJsonRec(IOperator* op, TExplainJsonContext& ctx) {
         operatorJson["OperatorId"] = operatorId->second;
     }
     operatorList.AppendValue(std::move(operatorJson));
-    result["Operators"] = std::move(operatorList);
+    result["Operators"] = enableCompilerOptimizations ? std::move(operatorList) : operatorList;
 
     auto getChildJson = [&](const auto& child, ui32 childIndex) {
         auto childJson = GetExplainJsonRec(child, ctx);
@@ -106,8 +107,8 @@ NJson::TJsonValue GetExplainJsonRec(IOperator* op, TExplainJsonContext& ctx) {
             connectionJson["PlanNodeId"] = ctx.NextNodeId();
 
             NJson::TJsonValue plans(NJson::EJsonValueType::JSON_ARRAY);
-            plans.AppendValue(std::move(childJson));
-            connectionJson["Plans"] = std::move(plans);
+            plans.AppendValue(enableCompilerOptimizations ? std::move(childJson) : childJson);
+            connectionJson["Plans"] = enableCompilerOptimizations ? std::move(plans) : plans;
 
             return connectionJson;
         }
@@ -120,7 +121,7 @@ NJson::TJsonValue GetExplainJsonRec(IOperator* op, TExplainJsonContext& ctx) {
         for (ui32 i = 0; i < op->GetChildren().size(); ++ i) {
             plans.AppendValue(getChildJson(op->GetChildren()[i], i));
         }
-        result["Plans"] = std::move(plans);
+        result["Plans"] = enableCompilerOptimizations ? std::move(plans) : plans;
     }
 
     return result;
@@ -131,6 +132,7 @@ NJson::TJsonValue GetExplainJsonRec(IOperator* op, TExplainJsonContext& ctx) {
 NJson::TJsonValue TOpRoot::GetExecutionJson(ui64& nodeCounter, ui32& operatorIdx, THashMap<IOperator*, ui32>& operatorIds, ui32 explainFlags, TExplainContext* explain) {
     TExplainContext local;
     if (!explain) explain = &local;
+    const bool enableCompilerOptimizations = explain->EnableCompilerOptimizations;
 
     // First construct the ResultSet
     NJson::TJsonValue result;
@@ -178,7 +180,8 @@ NJson::TJsonValue TOpRoot::GetExecutionJson(ui64& nodeCounter, ui32& operatorIdx
         if (!stages.contains(stageId)) {
             continue;
         }
-        const auto& ops = stageOpMap.at(stageId);
+        const auto copiedOps = enableCompilerOptimizations ? TVector<IOperator*>() : stageOpMap.at(stageId);
+        const auto& ops = enableCompilerOptimizations ? stageOpMap.at(stageId) : copiedOps;
         TString stageName;
 
         // First, build the list of operators in the stage
@@ -207,7 +210,7 @@ NJson::TJsonValue TOpRoot::GetExecutionJson(ui64& nodeCounter, ui32& operatorIdx
         const auto& stageInputs = PlanProps.StageGraph.IncomingEdges(*graphStage);
         for (const auto* edge : stageInputs) {
             // Each edge has one consumer, so its subtree can be transferred.
-            planList.AppendValue(std::move(processedStages.at(edge->Id())));
+            planList.AppendValue(enableCompilerOptimizations ? std::move(processedStages.at(edge->Id())) : processedStages.at(edge->Id()));
         }
         const auto& stageOutputs = PlanProps.StageGraph.OutgoingEdges(*graphStage);
 
@@ -216,10 +219,10 @@ NJson::TJsonValue TOpRoot::GetExecutionJson(ui64& nodeCounter, ui32& operatorIdx
             finalStage["Node Type"] = stageName;
             finalStage["StageGuid"] = graphStage->Guid();
             if (ops.size()) {
-                finalStage["Operators"] = std::move(operatorList);
+                finalStage["Operators"] = enableCompilerOptimizations ? std::move(operatorList) : operatorList;
             }
             if (stageInputs.size()) {
-                finalStage["Plans"] = std::move(planList);
+                finalStage["Plans"] = enableCompilerOptimizations ? std::move(planList) : planList;
             }
         }
 
@@ -238,10 +241,10 @@ NJson::TJsonValue TOpRoot::GetExecutionJson(ui64& nodeCounter, ui32& operatorIdx
                     stage["StageGuid"] = graphStage->Guid();
 
                     if (ops.size()) {
-                        stage["Operators"] = std::move(operatorList);
+                        stage["Operators"] = enableCompilerOptimizations ? std::move(operatorList) : operatorList;
                     }
                     if (stageInputs.size()) {
-                        stage["Plans"] = std::move(planList);
+                        stage["Plans"] = enableCompilerOptimizations ? std::move(planList) : planList;
                     }
                     if (stageOutputs.size() > 1) {
                         cteName = TStringBuilder() << stageName << "_" << stageId;
@@ -258,8 +261,8 @@ NJson::TJsonValue TOpRoot::GetExecutionJson(ui64& nodeCounter, ui32& operatorIdx
         }
     }
 
-    plans.AppendValue(std::move(finalStage));
-    result["Plans"] = std::move(plans);
+    plans.AppendValue(enableCompilerOptimizations ? std::move(finalStage) : finalStage);
+    result["Plans"] = enableCompilerOptimizations ? std::move(plans) : plans;
 
     return result;
 }
@@ -268,6 +271,7 @@ NJson::TJsonValue TOpRoot::GetExecutionJson(ui64& nodeCounter, ui32& operatorIdx
 NJson::TJsonValue TOpRoot::GetExplainJson(ui64& nodeCounter, const THashMap<IOperator*, ui32>& operatorIds, ui32 explainFlags, TExplainContext* explain) {
     TExplainContext local;
     if (!explain) explain = &local;
+    const bool enableCompilerOptimizations = explain->EnableCompilerOptimizations;
     NJson::TJsonValue result;
     result["PlanNodeId"] = nodeCounter++;
     result["PlanNodeType"] = "ResultSet";
@@ -276,7 +280,7 @@ NJson::TJsonValue TOpRoot::GetExplainJson(ui64& nodeCounter, const THashMap<IOpe
     NJson::TJsonValue plans = NJson::TJsonValue(NJson::EJsonValueType::JSON_ARRAY);
     TExplainJsonContext ctx{PlanProps, PlanProps.InfoUnitRegistry, nodeCounter, operatorIds, explainFlags, *explain};
     plans.AppendValue(GetExplainJsonRec(GetInput().Get(), ctx));
-    result["Plans"] = std::move(plans);
+    result["Plans"] = enableCompilerOptimizations ? std::move(plans) : plans;
 
     return result;
 }

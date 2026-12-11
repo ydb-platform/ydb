@@ -79,7 +79,7 @@ public:
             NYql::TTypeAnnotationContext& typeCtx, TIntrusivePtr<NOpt::TKqpOptimizeContext> optCtx) {
 
         PhyQuerySetTxPlans(queryProto, query, peepHoleOptimizedQuery, pureTxResults, ctx, database, cluster, tablesData, config, typeCtx, optCtx);
-        queryProto.SetQueryAst(KqpExprToPrettyString(*input, ctx));
+        queryProto.SetQueryAst(KqpExprToPrettyString(*input, ctx, config->GetEnableCompilerOptimizations()));
         TransformCtx->ExplainTransformerInput = nullptr;
     }
 
@@ -153,7 +153,9 @@ public:
         // transaction so statistics are available before the final one runs.
         if (TransformCtx->PlanJson.has_value()) {
             YQL_CLOG(TRACE, CoreDq) << "Set query plan";
-            auto& plan = TransformCtx->PlanJson.value();
+            const bool enableCompilerOptimizations = config->GetEnableCompilerOptimizations();
+            auto copiedPlan = enableCompilerOptimizations ? NJson::TJsonValue() : TransformCtx->PlanJson.value();
+            auto& plan = enableCompilerOptimizations ? TransformCtx->PlanJson.value() : copiedPlan;
             plan["tables"] = PhyQueryGetTableSummary(queryProto, query, peepHoleOptimizedQuery,
                 std::move(pureTxResults), ctx, database, cluster, tablesData, config, typeCtx, optCtx);
             NJsonWriter::TBuf txWriter;
@@ -166,9 +168,9 @@ public:
             if (optCtx && optCtx->UserRequestContext && optCtx->UserRequestContext->PoolId) {
                 queryStats["ResourcePoolId"] = optCtx->UserRequestContext->PoolId;
             }
-            queryProto.SetQueryPlan(SerializeRBOExplainPlan(std::move(plan), queryStats));
+            queryProto.SetQueryPlan(SerializeRBOExplainPlan(enableCompilerOptimizations ? std::move(plan) : plan, queryStats, enableCompilerOptimizations));
         }
-        queryProto.SetQueryAst(KqpExprToPrettyString(*input, ctx));
+        queryProto.SetQueryAst(KqpExprToPrettyString(*input, ctx, config->GetEnableCompilerOptimizations()));
     }
 
 };

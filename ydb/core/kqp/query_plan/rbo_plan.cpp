@@ -302,16 +302,16 @@ void RemoveOperatorMetadata(NJson::TJsonValue& planNode) {
 
 } // anonymous namespace
 
-TString SerializeRBOExplainPlan(NJson::TJsonValue txPlan, const NJson::TJsonValue& queryStats) {
+TString SerializeRBOExplainPlan(NJson::TJsonValue txPlan, const NJson::TJsonValue& queryStats, bool enableCompilerOptimizations) {
     NJson::TJsonValue queryPlan;
     NJson::TJsonValue meta;
 
     meta["version"] = "0.2";
     meta["type"] = "query";
 
-    queryPlan["meta"] = std::move(meta);
+    queryPlan["meta"] = enableCompilerOptimizations ? std::move(meta) : meta;
     queryPlan["tables"] = txPlan.Has("tables")
-        ? std::move(txPlan["tables"]) : NJson::TJsonValue(NJson::JSON_ARRAY);
+        ? (enableCompilerOptimizations ? std::move(txPlan["tables"]) : txPlan["tables"]) : NJson::TJsonValue(NJson::JSON_ARRAY);
 
     // Correlation metadata is internal to ANALYZE, not part of the published plan.
     RemoveOperatorMetadata(txPlan["SimplifiedPlan"]);
@@ -319,25 +319,28 @@ TString SerializeRBOExplainPlan(NJson::TJsonValue txPlan, const NJson::TJsonValu
         RemoveOperatorMetadata(plan);
     }
 
-    queryPlan["SimplifiedPlan"] = std::move(txPlan.GetMapSafe().at("SimplifiedPlan"));
+    queryPlan["SimplifiedPlan"] = enableCompilerOptimizations ? std::move(txPlan.GetMapSafe().at("SimplifiedPlan")) : txPlan.GetMapSafe().at("SimplifiedPlan");
     txPlan.EraseValue("SimplifiedPlan");
 
     NJson::TJsonValue queryNode;
     queryNode["Node Type"] = "Query";
     queryNode["PlanNodeType"] = "Query";
-    queryNode["Plans"] = std::move(txPlan.GetMapSafe().at("Plans"));
+    if (!enableCompilerOptimizations) {
+        queryNode["Plans"] = NJson::TJsonValue(NJson::EJsonValueType::JSON_ARRAY);
+    }
+    queryNode["Plans"] = enableCompilerOptimizations ? std::move(txPlan.GetMapSafe().at("Plans")) : txPlan.GetMapSafe().at("Plans");
 
     if (queryStats.IsDefined()) {
         queryNode["Stats"] = queryStats;
     }
-    queryPlan["Plan"] = std::move(queryNode);
+    queryPlan["Plan"] = enableCompilerOptimizations ? std::move(queryNode) : queryNode;
 
     NJsonWriter::TBuf writer;
     writer.WriteJsonValue(&queryPlan, true, PREC_NDIGITS, 17);
     return writer.Str();
 }
 
-TString SerializeRBOAnalyzePlan(const TVector<const TString>& txPlans, const NKqpProto::TKqpStatsQuery& queryStats, const TString& poolId) {
+TString SerializeRBOAnalyzePlan(const TVector<const TString>& txPlans, const NKqpProto::TKqpStatsQuery& queryStats, const TString& poolId, bool enableCompilerOptimizations) {
     YQL_CLOG(TRACE, CoreDq) << "Serialize analyze plan";
 
     // Commit-only transactions may have no plan. Each other transaction has
@@ -387,7 +390,7 @@ TString SerializeRBOAnalyzePlan(const TVector<const TString>& txPlans, const NKq
     applyStats(applyStats, txPlanJson);
 
     AddStatsToSimplifiedPlan(txPlanJson);
-    return SerializeRBOExplainPlan(std::move(txPlanJson), BuildQueryStats(queryStats, poolId));
+    return SerializeRBOExplainPlan(enableCompilerOptimizations ? std::move(txPlanJson) : txPlanJson, BuildQueryStats(queryStats, poolId), enableCompilerOptimizations);
 }
 
 } // namespace NKikimr::NKqp

@@ -45,7 +45,7 @@ const TString LegacyTxPlan = R"({
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpQueryPlanSerialization) {
-    Y_UNIT_TEST(RboExplainPreservesPlanStructureAndSource) {
+    Y_UNIT_TEST_TWIN(RboExplainPreservesPlanStructureAndSource, CompilerOptimizations) {
         const auto source = ParsePlan(R"({
             "SimplifiedPlan": {
                 "PlanNodeId": 1,
@@ -88,13 +88,13 @@ Y_UNIT_TEST_SUITE(KqpQueryPlanSerialization) {
             }
         })");
 
-        UNIT_ASSERT(ParsePlan(SerializeRBOExplainPlan(source, source["Stats"])) == expected);
+        UNIT_ASSERT(ParsePlan(SerializeRBOExplainPlan(source, source["Stats"], CompilerOptimizations)) == expected);
         UNIT_ASSERT(source == original);
         auto consumed = source;
-        UNIT_ASSERT(ParsePlan(SerializeRBOExplainPlan(std::move(consumed), source["Stats"])) == expected);
+        UNIT_ASSERT(ParsePlan(SerializeRBOExplainPlan(std::move(consumed), source["Stats"], CompilerOptimizations)) == expected);
     }
 
-    Y_UNIT_TEST(RboExplainAndAnalyzePreserveTableSummary) {
+    Y_UNIT_TEST_TWIN(RboExplainAndAnalyzePreserveTableSummary, CompilerOptimizations) {
         auto txPlan = MakeRboPlan("stage");
         const auto tables = ParsePlan(R"json([
             {"name":"/Root/T", "reads":[{"type":"Scan", "scan_by":["key (1, +inf)"],
@@ -103,12 +103,12 @@ Y_UNIT_TEST_SUITE(KqpQueryPlanSerialization) {
             {"name":"/Root/T/index/indexImplTable", "writes":[{"type":"MultiUpsert"}]}
         ])json");
         txPlan["tables"] = tables;
-        UNIT_ASSERT_VALUES_EQUAL(ParsePlan(SerializeRBOExplainPlan(txPlan))["tables"], tables);
+        UNIT_ASSERT_VALUES_EQUAL(ParsePlan(SerializeRBOExplainPlan(txPlan, {}, CompilerOptimizations))["tables"], tables);
 
         NKqpProto::TKqpStatsQuery queryStats;
         const TString tx = NJson::WriteJson(txPlan, false);
         // Each transaction carries the same whole-query summary; do not duplicate it.
-        UNIT_ASSERT_VALUES_EQUAL(ParsePlan(SerializeRBOAnalyzePlan({tx, tx}, queryStats))["tables"], tables);
+        UNIT_ASSERT_VALUES_EQUAL(ParsePlan(SerializeRBOAnalyzePlan({tx, tx}, queryStats, {}, CompilerOptimizations))["tables"], tables);
     }
 
     Y_UNIT_TEST(RboPlansIncludeEmptyTableSummary) {

@@ -7,6 +7,8 @@
 
 #include <util/memory/pool.h>
 
+#include <optional>
+
 namespace NYql {
 
 using namespace NKikimr;
@@ -763,16 +765,20 @@ TKqpReadTableExplainPrompt TKqpReadTableExplainPrompt::Parse(const NNodes::TCoNa
     return prompt;
 }
 
-TString KqpExprToPrettyString(const TExprNode& expr, TExprContext& ctx) {
+TString KqpExprToPrettyString(const TExprNode& expr, TExprContext& ctx, bool enableCompilerOptimizations) {
     try {
         // Conversion tables and AST nodes live only until printing finishes.
         // Release their allocations together; the expression owns atom text
         // for the entire conversion and printing interval.
-        TMemoryPool pool(4096);
-        TMemoryPoolAllocator allocator(&pool);
+        std::optional<TMemoryPool> pool;
+        std::optional<TMemoryPoolAllocator> allocator;
         TConvertToAstSettings settings;
-        settings.Allocator = &allocator;
-        settings.RefAtoms = true;
+        if (enableCompilerOptimizations) {
+            pool.emplace(4096);
+            allocator.emplace(&*pool);
+            settings.Allocator = &*allocator;
+            settings.RefAtoms = true;
+        }
         settings.AllowFreeArgs = true;
         settings.NoInlineFunc = [] (const TExprNode& exprNode) {
             TExprBase node(&exprNode);
@@ -808,8 +814,8 @@ TString KqpExprToPrettyString(const TExprNode& expr, TExprContext& ctx) {
     }
 }
 
-TString KqpExprToPrettyString(const TExprBase& expr, TExprContext& ctx) {
-    return KqpExprToPrettyString(expr.Ref(), ctx);
+TString KqpExprToPrettyString(const TExprBase& expr, TExprContext& ctx, bool enableCompilerOptimizations) {
+    return KqpExprToPrettyString(expr.Ref(), ctx, enableCompilerOptimizations);
 }
 
 TString PrintKqpStageOnly(const TDqStageBase& stage, TExprContext& ctx) {

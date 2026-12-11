@@ -377,7 +377,7 @@ Y_UNIT_TEST_SUITE(BatchMemory) {
         batch.AddBlob(MakeSimpleBlob("sidC", 5, "data-c1", 3, true, 100, "pk", "hk"));
         batch.AddBlob(MakeSimpleBlob("sidB", 2, "data-b2", 2));
         batch.Pack();
-        UNIT_ASSERT_VALUES_EQUAL(batch.Header.GetFormat(), NKikimrPQ::TBatchHeader::ECompressed);
+        UNIT_ASSERT_VALUES_EQUAL(batch.Header.GetFormat(), static_cast<ui32>(NKikimrPQ::TBatchHeader::ECompressed));
 
         TVector<TClientBlob> blobs;
         batch.UnpackTo(&blobs);

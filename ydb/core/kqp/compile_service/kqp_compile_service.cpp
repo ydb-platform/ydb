@@ -111,12 +111,13 @@ struct TKqpCompileRequest {
 
     bool UsePessimisticLocks;
     bool CollectDiagnostics = false;
+    // Internal recompiles do not count as client cache accesses, including after a retry.
+    bool IsRecompile = false;
     // Per-attempt cache state. A PREPARE restarted from text keeps its client context and deadline.
     struct TCompileAttempt {
         std::optional<TPreCboCacheEntry> SourceEntry;
         ui64 SourceConfigGeneration = 0;
         TQueryCacheEntryToken StaleEntry;
-        bool IsRecompile = false;    // Internal recompiles do not count as client cache accesses.
         bool RecompileByUid = false; // PG revalidation on a client compile request also requires the original UID.
         bool RevalidatePgCompatibility = false;
         bool HasExecutionSettingsOverride = false;
@@ -163,6 +164,10 @@ struct TKqpCompileRequest {
     }
 
     TInstant CompileQueueEnqueuedAt = TInstant::Now();
+
+    bool IsPastDeadline(TInstant now) const {
+        return CompileSettings.Deadline && CompileSettings.Deadline < now;
+    }
 
     bool IsIntrestedInResult() const {
         return IntrestedInResult->load();
@@ -243,7 +248,12 @@ public:
     TJoinable GetJoinable(const TKqpCompileRequest& active, bool isolateContexts) const {
         TJoinable result;
         if (const auto* waiting = QueryIndex.FindPtr(active.Query)) {
+            const auto now = TAppData::TimeProvider->Now();
             for (auto it : *waiting) {
+                // Leave canceled and expired V2 waiters to the regular dequeue path.
+                if (isolateContexts && (!it->IsIntrestedInResult() || it->IsPastDeadline(now))) {
+                    continue;
+                }
                 if ((!it->Attempt.RecompileByUid || it->Uid == active.Uid)
                     && (!isolateContexts || CanJoinCompilation(active, *it))) {
                     result.push_back(it);
@@ -337,12 +347,14 @@ class TKqpCompileService : public TActorBootstrapped<TKqpCompileService> {
 
         if (CompileCacheV2) {
             const auto countDelivery = [&](const TKqpCompileRequest& request) {
-                if (!request.Attempt.IsRecompile && !request.CompileSettings.IsWarmupCompilation && request.IsIntrestedInResult()) {
+                if (!request.IsRecompile && !request.CompileSettings.IsWarmupCompilation) {
                     ++rule.Deliveries.Count;
                     rule.Deliveries.RefreshTtl |= request.CompileSettings.KeepInCache;
                 }
             };
-            countDelivery(active);
+            if (active.IsIntrestedInResult()) {
+                countDelivery(active);
+            }
             for (auto it : waiting) {
                 countDelivery(*it);
                 rule.ExplicitPrepare |= it->IsClientPrepare();
@@ -350,7 +362,7 @@ class TKqpCompileService : public TActorBootstrapped<TKqpCompileService> {
             insertOnMiss = insertOnMiss || rule.ExplicitPrepare;
             rule.WaitForUid = EWaitForUid::ClientPrepares;
             rule.RetryUnpublishedPrepare = active.IsClientPrepare() && (active.Attempt.SourceEntry
-                || (stale && allowCache && !tableClash && !active.Attempt.RecompileByUid));
+                || (stale && allowCache && !tableClash));
             const bool canShare = active.CanShareCompilation();
             const bool uncacheable = !allowCache && !tableClash && !active.Attempt.RevalidatePgCompatibility;
             rule.KeepSourceIfCurrent = !stale && active.Attempt.SourceEntry && (!canShare || uncacheable);
@@ -866,7 +878,7 @@ private:
             compileRequest.Attempt.RecompileByUid = true;
             compileRequest.Attempt.RevalidatePgCompatibility = modeChanged;
 
-            compileRequest.Attempt.IsRecompile = true;
+            compileRequest.IsRecompile = true;
             if (record && CompileCacheV2) {
                 if (const auto* source = record.GetPreCboEntry()) {
                     compileRequest.SetSourceGraph(*source, ConfigGeneration);
@@ -992,7 +1004,8 @@ private:
                     LinkDependsOn(request.WaitSpan, ev->TraceId);
                     EndQueryTraceSpan(request.WaitSpan, compileResult->Status);
                     Reply(request.Sender, compileResult, compileStats, ctx,
-                        request.Cookie, std::move(request.Orbit), std::move(request.CompileServiceSpan), published.GetPreCboEntry());
+                        request.Cookie, std::move(request.Orbit), std::move(request.CompileServiceSpan), published.GetPreCboEntry(),
+                        request.IsClientPrepare() && request.Attempt.SourceEntry.has_value());
                 }
                 if (!hasPreparedUid && rule.RetryUnpublishedPrepare) {
                     // Compile under the current configuration with the original client deadline.
@@ -1002,12 +1015,11 @@ private:
                 }
             } else if (compileRequest.Attempt.SourceEntry) {
                 eraseRejectedGraph();
-            } else {
-                // A stale failure must not erase a fresh entry with the same UID: after the
-                // config change a new compile may have already succeeded under this UID
-                // (e.g. a recompile reuses the UID of the cached query).
-                if (!isStale && !hasTempTablesNameClashes && !compileRequest.Attempt.RevalidatePgCompatibility
-                    && !compileRequest.Attempt.HasExecutionSettingsOverride) {
+            } else if (!isStale && !hasTempTablesNameClashes && !compileRequest.Attempt.RevalidatePgCompatibility
+                && !compileRequest.Attempt.HasExecutionSettingsOverride) {
+                if (CompileCacheV2) {
+                    QueryCache->EraseIfCurrent(compileResult->Uid, compileRequest.Attempt.StaleEntry);
+                } else {
                     const auto current = QueryCache->FindByUid(compileResult->Uid, false);
                     if (current && current->Query->DisablePgCompatibility() == compileRequest.Query.DisablePgCompatibility()) {
                         QueryCache->EraseByUid(compileResult->Uid);
@@ -1179,7 +1191,7 @@ private:
                 break;
             }
 
-            if (request->CompileSettings.Deadline && request->CompileSettings.Deadline < TAppData::TimeProvider->Now()) {
+            if (request->IsPastDeadline(TAppData::TimeProvider->Now())) {
                 YDB_LOG_DEBUG_CTX(ctx, "Compilation timed out",
                     {"sender", request->Sender},
                     {"deadline", request->CompileSettings.Deadline});
@@ -1233,7 +1245,7 @@ private:
 
     void Reply(const TActorId& sender, const TKqpCompileResult::TConstPtr& compileResult,
         const TKqpStatsCompile& compileStats, const TActorContext& ctx, ui64 cookie,
-        NLWTrace::TOrbit orbit, NWilson::TSpan span, const TPreCboCacheEntry* source = nullptr)
+        NLWTrace::TOrbit orbit, NWilson::TSpan span, const TPreCboCacheEntry* source = nullptr, bool checkTableVersions = false)
     {
         const auto& query = compileResult->Query;
         LWTRACK(KqpCompileServiceReply,
@@ -1248,6 +1260,7 @@ private:
 
         auto responseEv = MakeHolder<TEvKqp::TEvCompileResponse>(compileResult, std::move(orbit));
         responseEv->Stats = compileStats;
+        responseEv->CheckTableVersions = checkTableVersions;
         if (source) {
             responseEv->PublishedEntry = source->Info;
         }

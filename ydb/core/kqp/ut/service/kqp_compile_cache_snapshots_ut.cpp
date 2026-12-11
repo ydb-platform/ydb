@@ -1,4 +1,5 @@
 #include <ydb/core/base/path.h>
+#include <ydb/core/cms/console/events/console.h>
 #include <ydb/core/kqp/common/compilation/events.h>
 #include <ydb/core/kqp/common/compile_cache/types.h>
 #include <ydb/core/kqp/common/events/events.h>
@@ -81,13 +82,15 @@ struct TPreCboFixture {
         NTesting::RboCacheHook = nullptr;
     }
 
-    void Send(const TString& user = "root@builtin", TKqpTempTablesState::TConstPtr tempTables = nullptr,
-        const TString& text = Query, bool prepare = false, bool keepInCache = true) {
+    std::shared_ptr<std::atomic<bool>> Send(const TString& user = "root@builtin", TKqpTempTablesState::TConstPtr tempTables = nullptr,
+        const TString& text = Query, bool prepare = false, bool keepInCache = true, TInstant deadline = TInstant::Max()) {
+        auto interest = std::make_shared<std::atomic<bool>>(true);
         TMaybe<TKqpQueryId> query = TKqpQueryId(TString(DefaultKikimrPublicClusterName), "/Root", "", user, text,
             TKqpQuerySettings(NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY), nullptr, TGUCSettings{});
         Runtime.Send(new IEventHandle(ServiceActor, Edge, new TEvKqp::TEvCompileRequest(Token(user), "", Nothing(),
-            std::move(query), keepInCache, prepare, TInstant::Max(), nullptr, std::make_shared<TGUCSettings>(), Nothing(),
-            std::make_shared<std::atomic<bool>>(true), Context(), {}, std::move(tempTables))));
+            std::move(query), keepInCache, prepare, deadline, nullptr, std::make_shared<TGUCSettings>(), Nothing(),
+            interest, Context(), {}, std::move(tempTables))));
+        return interest;
     }
 
     void SendByUid(const TString& uid, const TString& user = "root@builtin", bool usePessimisticLocks = false,
@@ -190,6 +193,25 @@ struct TPreCboFixture {
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
+
+    Y_UNIT_TEST(NativeFrontendReusesPhysicalPlan) {
+        auto settings = MakeSettings(true, true, 100, {});
+        auto* config = settings.AppConfig.MutableTableServiceConfig();
+        config->SetEnableNewYqlParser(true);
+        config->SetEnableNewRboPreCboSnapshot(true);
+        TCapturedLog logs(true);
+        settings.SetLogCapture(logs);
+        settings.LogSettings = TTestLogSettings().AddLogPriority(NKikimrServices::KQP_YQL, NActors::NLog::PRI_INFO);
+        TPreCboFixture f(settings, /*mockOptimizer=*/false);
+
+        const auto start = logs.Snapshot().size();
+        f.Send();
+        const auto plan = f.Receive(false);
+        UNIT_ASSERT(plan->UsedNewRbo);
+        UNIT_ASSERT_STRING_CONTAINS(logs.Snapshot().substr(start), "New YQL native execution contract built");
+        f.Send();
+        UNIT_ASSERT_EQUAL(f.Receive(true), plan);
+    }
 
     Y_UNIT_TEST(RestoresPreparedGraphAfterMetadataFailure) {
         auto settings = MakeSettings(true, true, 100, {});
@@ -384,6 +406,50 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::NOT_FOUND);
     }
 
+    Y_UNIT_TEST(FailedRecompileEvictsOnlyRejectedPhysicalPlan) {
+        TPreCboFixture f(true);
+        f.Send();
+        const auto first = f.Receive(false);
+        f.SendRecompile(first->Uid, "root@builtin", first);
+        const auto replacement = f.Receive(false);
+        UNIT_ASSERT_VALUES_EQUAL(first->Uid, replacement->Uid);
+        UNIT_ASSERT(first != replacement);
+
+        f.RboHook = [](const TOptimizerInput&, TOptimizerCacheOutput&) {
+            ythrow NYql::TErrorException(NYql::YqlStatusFromYdbStatus(Ydb::StatusIds::SCHEME_ERROR)) << "schema changed";
+        };
+        auto failRecompile = [&](const auto& rejected) {
+            f.SendRecompile(first->Uid, "root@builtin", rejected);
+            UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::SCHEME_ERROR);
+            f.SendByUid(first->Uid);
+        };
+        failRecompile(first);
+        UNIT_ASSERT_EQUAL(f.Receive(true), replacement);
+        failRecompile(replacement);
+        UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::NOT_FOUND);
+    }
+
+    Y_UNIT_TEST(PhysicalPlanPrepareRetriesAfterConfigChange) {
+        TPreCboFixture f(true);
+        f.Send();
+        const auto first = f.Receive(false);
+        f.SendRecompile(first->Uid, "root@builtin", first, /*prepare=*/true);
+        f.Hold();
+
+        auto change = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
+        auto& config = *change->Record.MutableConfig()->MutableTableServiceConfig();
+        config = f.Kikimr.GetTestServer().GetSettings().AppConfig->GetTableServiceConfig();
+        config.SetEnableKqpScanQuerySourceRead(!config.GetEnableKqpScanQuerySourceRead());
+        f.Runtime.Send(new IEventHandle(f.ServiceActor, f.Edge, change.Release()));
+        UNIT_ASSERT(f.Runtime.GrabEdgeEvent<NConsole::TEvConsole::TEvConfigNotificationResponse>(f.Edge, TDuration::Seconds(30)));
+        f.Release();
+
+        const auto prepared = f.Receive(false);
+        UNIT_ASSERT_UNEQUAL(prepared->Uid, first->Uid);
+        f.SendByUid(prepared->Uid);
+        UNIT_ASSERT_EQUAL(f.Receive(true), prepared);
+    }
+
     Y_UNIT_TEST(RecompileWithDifferentSettingsPreservesPhysicalPlan) {
         TPreCboFixture f(true, /*readCommitted=*/false);
         f.Send();
@@ -536,6 +602,28 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         f.Release();
         UNIT_ASSERT_VALUES_EQUAL(f.Receive(false)->Uid, uid);
         UNIT_ASSERT_VALUES_UNEQUAL(f.Receive(false)->Uid, uid);
+    }
+
+    Y_UNIT_TEST(JoinedGraphPrepareChecksDroppedTable) {
+        TPreCboFixture f(true);
+        f.Output = std::make_shared<NTest::TFakePreCboGraph>();
+        auto client = f.Kikimr.GetTableClient();
+        auto first = f.Runtime.WaitFuture(client.CreateSession()).GetSession();
+        auto second = f.Runtime.WaitFuture(client.CreateSession()).GetSession();
+        AssertSuccessResult(f.Runtime.WaitFuture(first.PrepareDataQuery(Query.c_str())));
+
+        auto active = first.PrepareDataQuery(Query.c_str());
+        f.Hold();
+        AssertSuccessResult(f.Runtime.WaitFuture(second.ExecuteSchemeQuery("DROP TABLE `/Root/foo`;")));
+        auto waiting = second.PrepareDataQuery(Query.c_str());
+        TDispatchOptions queued;
+        queued.FinalEvents.emplace_back(TEvKqp::TEvCompileRequest::EventType);
+        f.Runtime.DispatchEvents(queued, TDuration::Seconds(30));
+        f.Release();
+        AssertSuccessResult(f.Runtime.WaitFuture(active));
+        const auto result = f.Runtime.WaitFuture(waiting);
+        UNIT_ASSERT_C(!result.IsSuccess(), "PREPARE accepted metadata loaded before DROP TABLE");
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "foo");
     }
 
     Y_UNIT_TEST_TWIN(QueuedPreparePublicationByCacheVersion, CompileCacheV2) {
@@ -710,7 +798,7 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         for (size_t i = 0; i < 2; ++i) {
             UNIT_ASSERT_VALUES_EQUAL(f.Receive(false)->Uid, uid);
         }
-        UNIT_ASSERT_VALUES_EQUAL(f.Row(uid).GetAccessCount(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(f.Row(uid).GetAccessCount(), 2);
         f.SendByUid(uid);
         UNIT_ASSERT_VALUES_EQUAL(f.Receive(false)->Uid, uid);
     }
@@ -723,6 +811,32 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         UNIT_ASSERT_UNEQUAL(f.Receive(false)->Uid, uid);
         f.SendByUid(uid);
         UNIT_ASSERT_VALUES_EQUAL(f.Receive(true)->Uid, uid);
+    }
+
+    Y_UNIT_TEST(AbandonedQueuedPreparePreservesCachedUid) {
+        TPreCboFixture f(true, true, 0);
+        f.Send("root@builtin", nullptr, Query, /*prepare=*/true);
+        const TString original = f.Receive(false)->Uid;
+        for (const bool expired : {false, true}) {
+            const TString text = "SELECT 43;";
+            f.Send("root@builtin", nullptr, text, /*prepare=*/false, /*keepInCache=*/false);
+            f.Hold();
+            const auto deadline = expired ? f.Runtime.GetCurrentTime() + TDuration::Seconds(10) : TInstant::Max();
+            auto interest = f.Send("root@builtin", nullptr, text, /*prepare=*/true, /*keepInCache=*/true, deadline);
+            f.Row(original); // Wait for the service to enqueue PREPARE before abandoning it.
+            if (expired) {
+                f.Runtime.AdvanceCurrentTime(TDuration::Seconds(11));
+            } else {
+                interest->store(false);
+            }
+            f.Release();
+            f.Receive(false);
+            if (expired) {
+                UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::TIMEOUT);
+            }
+            f.SendByUid(original);
+            UNIT_ASSERT_VALUES_EQUAL(f.Receive(true)->Uid, original);
+        }
     }
 
     Y_UNIT_TEST(PreparedSnapshotRejectsShadowedTable) {

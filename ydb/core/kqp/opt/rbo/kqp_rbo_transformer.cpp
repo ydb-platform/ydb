@@ -857,7 +857,9 @@ IGraphTransformer::TStatus TKqpNewRBOTransformer::ContinueOptimizations(TExprNod
     TRBOTraceOutput traceOutput(rboCtx);
     // A compiled plan captures a pre-CBO snapshot; a restored plan replays what it captured.
     std::optional<NKikimrKqpRbo::TPreCboSnapshot> snapshot;
-    if (!RestoredFromSnapshot && KqpCtx.Config->GetEnableNewRboPreCboSnapshot()) {
+    const bool captureSnapshot = !RestoredFromSnapshot && KqpCtx.Config->GetEnableNewRboPreCboSnapshot();
+    // The native pipeline skips RewriteSelect, which restores cached graphs. Publish its physical plan.
+    if (captureSnapshot && !(TransformCtx->NativeQuery && KqpCtx.OptimizerInput.EnablePreCboCache)) {
         snapshot.emplace();
         if (IsSuitableToRequestStatistics()) {
             WriteColumnStatisticsRequest(*snapshot->MutableColumnStatistics());
@@ -872,7 +874,7 @@ IGraphTransformer::TStatus TKqpNewRBOTransformer::ContinueOptimizations(TExprNod
         }
         // The observer also records later roots if caching was abandoned after
         // an earlier serialization failure. It uses the same serializer here.
-        if (!snapshot && !TransformCtx->RBOPlanObserver) {
+        if (!snapshot && !TransformCtx->RBOPlanObserver && !(roundTrip && captureSnapshot)) {
             return nullptr;
         }
         try {

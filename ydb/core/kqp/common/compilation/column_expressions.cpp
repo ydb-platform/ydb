@@ -56,8 +56,9 @@ private:
             const auto nodeId = Candidates.back();
             Candidates.pop_back();
             Outstanding.insert(Attempt);
-            Send(MakeKqpColumnExpressionValidationID(nodeId),
-                new TEvValidateColumnExpressionsRequest(Schema, Deadline), IEventHandle::FlagTrackDelivery, Attempt);
+            auto request = MakeHolder<TEvValidateColumnExpressionsRequest>(Schema, Deadline);
+            NActors::ActorIdToProto(ReplyTo, request->Record.MutableOwner());
+            Send(MakeKqpColumnExpressionValidationID(nodeId), request.Release(), IEventHandle::FlagTrackDelivery, Attempt);
             Schedule(TDuration::Seconds(10), new TEvents::TEvWakeup(Attempt));
         } else if (!DiscoveryTried) {
             DiscoveryTried = true;

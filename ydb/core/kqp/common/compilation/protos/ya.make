@@ -3,6 +3,7 @@ PROTOC_FATAL_WARNINGS()
 
 PEERDIR(
     ydb/core/protos
+    ydb/library/actors/protos
     ydb/public/api/protos
 )
 

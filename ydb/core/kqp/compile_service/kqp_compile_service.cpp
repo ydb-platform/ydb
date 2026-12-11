@@ -141,6 +141,23 @@ TString ValidateColumnExpressions(NKikimrSchemeOp::TTableDescription& schema, co
     return {};
 }
 
+struct TEvColumnExpressionValidationDone
+    : TEventLocal<TEvColumnExpressionValidationDone, EventSpaceBegin(TEvents::ES_PRIVATE)>
+{
+    TEvColumnExpressionValidationDone(TActorId owner, TActorId replyTo, ui64 cookie,
+        THolder<NPrivateEvents::TEvValidateColumnExpressionsResponse> response)
+        : Owner(owner)
+        , ReplyTo(replyTo)
+        , Cookie(cookie)
+        , Response(std::move(response))
+    {}
+
+    const TActorId Owner;
+    const TActorId ReplyTo;
+    const ui64 Cookie;
+    THolder<NPrivateEvents::TEvValidateColumnExpressionsResponse> Response;
+};
+
 class TColumnExpressionValidationWorker : public TActorBootstrapped<TColumnExpressionValidationWorker> {
 public:
     static constexpr NKikimrServices::TActivity::EType ActorActivityType() {
@@ -149,21 +166,15 @@ public:
 
     TColumnExpressionValidationWorker(NPrivateEvents::TEvValidateColumnExpressionsRequest::TPtr request,
         const TTableServiceConfig& tableServiceConfig, TKqpSettings::TConstPtr settings,
-        TIntrusivePtr<TModuleResolverState> modules, std::shared_ptr<std::atomic<ui32>> active)
+        TIntrusivePtr<TModuleResolverState> modules, TActorId owner)
         : Request(std::move(request))
         , TableServiceConfig(tableServiceConfig)
         , Settings(std::move(settings))
         , Modules(std::move(modules))
-        , Active(std::move(active))
-    {
-        Active->fetch_add(1, std::memory_order_relaxed);
-    }
+        , Owner(owner)
+    {}
 
-    ~TColumnExpressionValidationWorker() override {
-        Active->fetch_sub(1, std::memory_order_relaxed);
-    }
-
-    void Bootstrap() {
+    void Bootstrap(const TActorId& parent) {
         auto response = MakeHolder<NPrivateEvents::TEvValidateColumnExpressionsResponse>();
         auto& record = response->Record;
         const auto deadline = TInstant::MicroSeconds(Request->Get()->Record.GetDeadlineMicros());
@@ -191,7 +202,7 @@ public:
             record.SetStatus(Ydb::StatusIds::SUCCESS);
             record.MutableSchema()->Swap(Request->Get()->Record.MutableSchema());
         }
-        Send(Request->Sender, response.Release(), 0, Request->Cookie);
+        Send(parent, new TEvColumnExpressionValidationDone(Owner, Request->Sender, Request->Cookie, std::move(response)));
         PassAway();
     }
 
@@ -200,7 +211,7 @@ private:
     const TTableServiceConfig TableServiceConfig;
     const TKqpSettings::TConstPtr Settings;
     const TIntrusivePtr<TModuleResolverState> Modules;
-    const std::shared_ptr<std::atomic<ui32>> Active;
+    const TActorId Owner;
 };
 
 } // namespace
@@ -483,6 +494,7 @@ private:
             HFunc(TEvKqp::TEvRecompileRequest, Handle);
             HFunc(TEvKqp::TEvSplitResponse, Handle);
             hFunc(NPrivateEvents::TEvValidateColumnExpressionsRequest, Handle);
+            HFunc(TEvColumnExpressionValidationDone, Handle);
 
             hFunc(NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionResponse, HandleConfig);
             hFunc(NConsole::TEvConsole::TEvConfigNotificationRequest, HandleConfig);
@@ -503,15 +515,28 @@ private:
 
 private:
     void Handle(NPrivateEvents::TEvValidateColumnExpressionsRequest::TPtr& ev) {
-        if (ActiveColumnExpressionValidations->load(std::memory_order_relaxed) >= TableServiceConfig.GetCompileMaxActiveRequests()) {
-            auto response = MakeHolder<NPrivateEvents::TEvValidateColumnExpressionsResponse>();
-            response->Record.SetStatus(Ydb::StatusIds::OVERLOADED);
-            response->Record.SetError("KQP column expression validation is busy");
-            Send(ev->Sender, response.Release(), 0, ev->Cookie);
-            return;
+        // A saturated service can reject a remote request without parsing its schema.
+        if (CanStartCompilation()) {
+            const auto requestOwner = NActors::ActorIdFromProto(ev->Get()->Record.GetOwner());
+            const auto owner = requestOwner ? requestOwner : ev->Sender;
+            if (ActiveColumnExpressionValidations.insert(owner).second) {
+                Register(new TColumnExpressionValidationWorker(std::move(ev), TableServiceConfig, KqpSettings,
+                    ModuleResolverState, owner));
+                return;
+            }
         }
-        Register(new TColumnExpressionValidationWorker(std::move(ev), TableServiceConfig, KqpSettings,
-            ModuleResolverState, ActiveColumnExpressionValidations));
+        auto response = MakeHolder<NPrivateEvents::TEvValidateColumnExpressionsResponse>();
+        response->Record.SetStatus(Ydb::StatusIds::OVERLOADED);
+        response->Record.SetError("KQP column expression validation is busy");
+        Send(ev->Sender, response.Release(), 0, ev->Cookie);
+    }
+
+    void Handle(TEvColumnExpressionValidationDone::TPtr& ev, const TActorContext& ctx) {
+        auto& done = *ev->Get();
+        const auto erased = ActiveColumnExpressionValidations.erase(done.Owner);
+        Y_ABORT_UNLESS(erased == 1);
+        Send(done.ReplyTo, done.Response.Release(), 0, done.Cookie);
+        ProcessQueue(ctx);
     }
 
     void CheckDatabaseType() {
@@ -1123,6 +1148,7 @@ private:
         EndQueryTraceSpan(compileRequest.WaitSpan, ev->Get()->Status);
         EndQueryTraceSpan(compileRequest.CompileServiceSpan, ev->Get()->Status);
         ctx.Send(compileRequest.Sender, ev->Release(), 0, compileRequest.Cookie);
+        ProcessQueue(ctx);
     }
 
 private:
@@ -1155,10 +1181,14 @@ private:
         return QueryCache->Insert(newCompileResult);
     }
 
+    bool CanStartCompilation() const {
+        return RequestsQueue.ActiveRequestsCount() + ActiveColumnExpressionValidations.size()
+            < TableServiceConfig.GetCompileMaxActiveRequests();
+    }
+
     void ProcessQueue(const TActorContext& ctx) {
-        auto maxActiveRequests = TableServiceConfig.GetCompileMaxActiveRequests();
         TInstant processStartedAt = TInstant::Now();
-        while (RequestsQueue.ActiveRequestsCount() < maxActiveRequests) {
+        while (CanStartCompilation()) {
             auto request = RequestsQueue.Dequeue(processStartedAt);
             if (!request) {
                 break;
@@ -1282,7 +1312,7 @@ private:
     TDuration DatabaseTypeRetryDelay = TDuration::Seconds(1);
 
     TTableServiceConfig TableServiceConfig;
-    const std::shared_ptr<std::atomic<ui32>> ActiveColumnExpressionValidations = std::make_shared<std::atomic<ui32>>(0);
+    THashSet<TActorId> ActiveColumnExpressionValidations;
     std::shared_ptr<const NPathAliasing::TPathNormalizer> PathNormalizer;
 
     ui64 ConfigGeneration = 0;

@@ -1,5 +1,8 @@
 name: PR-check
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+  push:
+    branches: [dev/iddqdex/pr-check-manual-62825]
 jobs:
   resolve-build-presets:
     runs-on: [self-hosted, tiny-worker]

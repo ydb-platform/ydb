@@ -195,15 +195,15 @@ public:
         } else if (cmd == "avail") {
             reply << GetMemory(num(1)).GetAvailability();
         } else if (cmd == "update") {
-            Scheduler.UpdateFairShare();
+            LastSnapshot = Scheduler.UpdateFairShare();
             reply << "ok";
         } else if (cmd == "state") {
             reply << "ok";
+            const auto database = LastSnapshot ? LastSnapshot->GetDatabase(kDatabaseId) : nullptr;
             for (const auto& poolId : Pools) {
-                // The read query of the pool has the snapshot of the pool as its parent
-                const auto query = Scheduler.GetReadQuery(kDatabaseId, poolId);
-                const auto snapshot = query ? query->GetSnapshot() : nullptr;
-                const auto* pool = snapshot ? snapshot->GetParent() : nullptr;
+                const auto pool = database
+                    ? std::static_pointer_cast<NHdrf::NSnapshot::TPool>(database->GetPool(poolId))
+                    : nullptr;
                 if (pool) {
                     reply << " " << poolId << ":" << pool->CpuFairShare << ":" << pool->MemoryFairShare << ":" << pool->MemoryUsage;
                 }
@@ -289,6 +289,7 @@ private:
     const TIntrusivePtr<TManualTimeProvider> Clock;
     const TIntrusivePtr<IRandomProvider> Random;
     TComputeScheduler Scheduler;
+    NHdrf::NSnapshot::TRootPtr LastSnapshot;
 
     TVector<TString> Pools;
     THashMap<i64, NHdrf::NDynamic::TQueryPtr> Queries;

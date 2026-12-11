@@ -61,11 +61,23 @@ Y_UNIT_TEST_SUITE(YdbRelativeResourcePaths) {
 Y_UNIT_TEST_TWIN(FlagControlsPaths, enableRelativePaths) {
     NKikimrConfig::TAppConfig config;
     config.MutableFeatureFlags()->SetEnableRelativePaths(enableRelativePaths);
+    auto* rule = config.MutableResourcePathPrefixMapping()->AddRules();
+    rule->SetSrc("/relpath-alias");
+    rule->SetDst("/Root");
     TKikimrWithGrpcAndRootSchema server(config);
     const TString endpoint = TStringBuilder() << "localhost:" << server.GetPort();
     TDriver driver(TDriverConfig().SetEndpoint(endpoint).SetDatabase("/Root"));
     NYdb::NScheme::TSchemeClient schemeClient(driver);
     AssertSuccess(schemeClient.MakeDirectory("/Root/path").GetValueSync());
+
+    TDriver aliasDriver(TDriverConfig().SetEndpoint(endpoint).SetDatabase("/relpath-alias"));
+    NYdb::NScheme::TSchemeClient alias(aliasDriver);
+    const auto mkdir = alias.MakeDirectory("relative_mkdir").GetValueSync();
+    UNIT_ASSERT_VALUES_EQUAL(mkdir.GetStatus(),
+        enableRelativePaths ? EStatus::SUCCESS : EStatus::BAD_REQUEST);
+    if (enableRelativePaths) {
+        AssertSuccess(schemeClient.DescribePath("/Root/relative_mkdir").GetValueSync());
+    }
 
     auto stub = Ydb::Scheme::V1::SchemeService::NewStub(
         grpc::CreateChannel(endpoint, grpc::InsecureChannelCredentials()));

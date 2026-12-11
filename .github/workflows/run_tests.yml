@@ -105,11 +105,9 @@ jobs:
   prepare:
     runs-on: ubuntu-latest
     outputs:
-      branch_array: ${{ steps.set-branches.outputs.branch_array }}
-      branch_name_map: ${{ steps.set-branches.outputs.branch_name_map }}
-      pr_number_map: ${{ steps.set-branches.outputs.pr_number_map }}
+      matrix: ${{ steps.set-branches.outputs.matrix }}
     steps:
-      - name: Checkout ${{ matrix.branch }}
+      - name: Checkout
         uses: actions/checkout@v5
         with:
           sparse-checkout: |
@@ -119,142 +117,102 @@ jobs:
       - name: Set branches
         id: set-branches
         env:
-          CALLED_BRANCHES: '${{ inputs.branches }}'
-          BRANCHES_CONFIG_PATH: '${{ inputs.branches_config_path }}'
-          PULL_REQUEST_NUMBER: '${{ inputs.pull_number }}'
-          GITHUB_TOKEN: '${{ github.token }}'
+          CALLED_BRANCHES: ${{ inputs.branches }}
+          BRANCHES_CONFIG_PATH: ${{ inputs.branches_config_path }}
+          PULL_REQUEST_NUMBER: ${{ inputs.pull_number }}
+          GITHUB_TOKEN: ${{ github.token }}
+          DEFAULT_REF: ${{ github.ref_name }}
         run: |
-          # Pin every checkout ref to a GitHub SHA so proxy retry cannot serve a stale tip.
-          resolve_ref_to_sha() {
+          # One matrix row per requested ref. Pin SHA in this repository so
+          # proxy retry cannot serve a stale tip, and a dead ref fails only its job.
+          api="${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}"
+          rows='[]'
+
+          append_row() {
+            rows=$(jq -c --arg ref "$1" --arg sha "$2" --arg history "$3" --arg pr "$4" --arg error "$5" \
+              '. + [{ref:$ref, sha:$sha, history:$history, pr:$pr, error:$error}]' <<<"$rows")
+          }
+
+          resolve_sha() {
             local ref="$1" encoded sha
             if [[ "$ref" =~ ^[0-9a-fA-F]{40}$ ]]; then
               echo "$ref"
               return 0
             fi
             encoded=$(jq -nr --arg r "$ref" '$r|@uri')
-            sha=$(curl --retry 5 --retry-all-errors --retry-delay 10 --fail --show-error -s \
+            sha=$(curl --retry 5 --retry-all-errors --retry-delay 10 -s \
               -H "Authorization: token $GITHUB_TOKEN" \
-              "https://api.github.com/repos/ydb-platform/ydb/commits/${encoded}" | jq -r '.sha')
+              "${api}/commits/${encoded}" | jq -r '.sha // empty')
             if [ -z "$sha" ] || [ "$sha" = "null" ]; then
-              echo "Failed to resolve ref to SHA: $ref" >&2
               return 1
             fi
             echo "$sha"
           }
 
-          # Check if branches parameter was passed from calling workflow
+          pin_ref() {
+            local ref="$1" history="$2" pr="$3" sha
+            if sha=$(resolve_sha "$ref"); then
+              echo "Resolved $ref to $sha"
+              append_row "$ref" "$sha" "$history" "$pr" ""
+            else
+              echo "Failed to resolve ref: $ref" >&2
+              append_row "$ref" "" "$history" "$pr" "Failed to resolve ref: $ref"
+            fi
+          }
+
+          pin_pr() {
+            local n="$1" data merge base
+            echo "Processing pull request: $n"
+            data=$(curl --retry 5 --retry-all-errors --retry-delay 10 -s \
+              -H "Authorization: token $GITHUB_TOKEN" \
+              "${api}/pulls/${n}")
+            merge=$(echo "$data" | jq -r '.merge_commit_sha // empty')
+            base=$(echo "$data" | jq -r '.base.ref // empty')
+            if [ -n "$merge" ] && [ "$merge" != "null" ]; then
+              echo "Replaced pull/$n with merge commit: $merge (base: $base)"
+              append_row "pull/$n" "$merge" "$base" "$n" ""
+              if [ -z "$COMMIT_SHA" ]; then
+                echo "COMMIT_SHA=$merge" >> "$GITHUB_ENV"
+                echo "PR_BASE_BRANCH=$base" >> "$GITHUB_ENV"
+                echo "PR_NUMBER=$n" >> "$GITHUB_ENV"
+              fi
+            else
+              echo "Failed to get merge commit for PR $n" >&2
+              append_row "pull/$n" "" "" "$n" "Failed to get merge commit for PR $n"
+            fi
+          }
+
           if [[ -n "$CALLED_BRANCHES" ]]; then
             echo "Branches parameter provided from calling workflow: $CALLED_BRANCHES"
-            
-            # Check if input is already a JSON array
             if [[ $CALLED_BRANCHES == \[* ]]; then
-              # This is a JSON array - parse it
-              branches=($(echo "$CALLED_BRANCHES" | jq -r '.[]'))
+              mapfile -t branches < <(echo "$CALLED_BRANCHES" | jq -r '.[]')
             else
-              # If it's a single branch, create array with one element
               branches=("$CALLED_BRANCHES")
             fi
-
-            processed_branches=()
-            branch_name_map="{}"
-            pr_number_map="{}"
             for branch in "${branches[@]}"; do
-              # Check if branch starts with pull/ and contains numbers
               if [[ $branch =~ ^pull/([0-9]+)$ ]]; then
-                PULL_REQUEST_NUMBER=${BASH_REMATCH[1]}
-                echo "Processing pull request: $PULL_REQUEST_NUMBER"
-                
-                # Get PR data from GitHub API
-                PR_DATA=$(curl --retry 5 --retry-all-errors --retry-delay 10 --fail --show-error -s -H "Authorization: token $GITHUB_TOKEN" \
-                  "https://api.github.com/repos/ydb-platform/ydb/pulls/$PULL_REQUEST_NUMBER")
-                MERGE_SHA=$(echo "$PR_DATA" | jq -r '.merge_commit_sha')
-                BASE_BRANCH=$(echo "$PR_DATA" | jq -r '.base.ref')
-                
-                if [ -n "$MERGE_SHA" ] && [ "$MERGE_SHA" != "null" ]; then
-                  echo "Replaced pull/$PULL_REQUEST_NUMBER with merge commit: $MERGE_SHA (base: $BASE_BRANCH)"
-                  processed_branches+=("\"$MERGE_SHA\"")
-                  # Add to mapping: checkout_branch (SHA) -> test_history_branch (base branch for PR, or same for regular branches)
-                  branch_name_map=$(echo "$branch_name_map" | jq -c --arg sha "$MERGE_SHA" --arg base "$BASE_BRANCH" '. + {($sha): $base}')
-                  # Add to mapping: checkout_branch (SHA) -> PR number
-                  pr_number_map=$(echo "$pr_number_map" | jq -c --arg sha "$MERGE_SHA" --arg pr "$PULL_REQUEST_NUMBER" '. + {($sha): $pr}')
-                  # Save merge commit SHA, base branch, and PR number for comment step (use first PR)
-                  if [ -z "$COMMIT_SHA" ]; then
-                    echo "COMMIT_SHA=$MERGE_SHA" >> $GITHUB_ENV
-                    echo "PR_BASE_BRANCH=$BASE_BRANCH" >> $GITHUB_ENV
-                    echo "PR_NUMBER=$PULL_REQUEST_NUMBER" >> $GITHUB_ENV
-                  fi
-                else
-                  echo "Failed to get merge commit for PR $PULL_REQUEST_NUMBER, discarding"
-                fi
+                pin_pr "${BASH_REMATCH[1]}"
               else
-                SHA=$(resolve_ref_to_sha "$branch") || exit 1
-                echo "Resolved $branch to $SHA"
-                processed_branches+=("\"$SHA\"")
-                branch_name_map=$(echo "$branch_name_map" | jq -c --arg sha "$SHA" --arg name "$branch" '. + {($sha): $name}')
+                pin_ref "$branch" "$branch" ""
               fi
             done
-
-            # Reassemble into JSON array
-            branch_array=$(IFS=, ; echo "[${processed_branches[*]}]")
-            echo "branch_array=$branch_array" >> $GITHUB_OUTPUT
-            # Output mapping of checkout_branch -> test_history_branch (for PR: SHA -> base_branch, for regular branches: empty {})
-            # Use compact JSON format (no newlines) for GitHub Actions output
-            branch_name_map_compact=$(echo "$branch_name_map" | jq -c .)
-            echo "branch_name_map=$branch_name_map_compact" >> $GITHUB_OUTPUT
-            echo "Created branch_name_map: $branch_name_map_compact"
-            # Output mapping of checkout_branch -> PR number (for PR: SHA -> PR number, for regular branches: empty {})
-            pr_number_map_compact=$(echo "$pr_number_map" | jq -c .)
-            echo "pr_number_map=$pr_number_map_compact" >> $GITHUB_OUTPUT
-            echo "Created pr_number_map: $pr_number_map_compact"
           elif [[ -n "$BRANCHES_CONFIG_PATH" ]]; then
-            processed_branches=()
-            branch_name_map="{}"
             while IFS= read -r branch; do
               [ -z "$branch" ] && continue
-              SHA=$(resolve_ref_to_sha "$branch") || exit 1
-              echo "Resolved $branch to $SHA"
-              processed_branches+=("\"$SHA\"")
-              branch_name_map=$(echo "$branch_name_map" | jq -c --arg sha "$SHA" --arg name "$branch" '. + {($sha): $name}')
+              pin_ref "$branch" "$branch" ""
             done < <(jq -r '.[]' "$BRANCHES_CONFIG_PATH")
-            branch_array=$(IFS=, ; echo "[${processed_branches[*]}]")
-            echo "branch_array=$branch_array" >> $GITHUB_OUTPUT
-            echo "branch_name_map=$(echo "$branch_name_map" | jq -c .)" >> $GITHUB_OUTPUT
-            echo "pr_number_map={}" >> $GITHUB_OUTPUT
           elif [[ -n "$PULL_REQUEST_NUMBER" ]] && [[ $PULL_REQUEST_NUMBER =~ ^[0-9]+$ ]]; then
-            PR_DATA=$(curl --retry 5 --retry-all-errors --retry-delay 10 --fail --show-error -s -H "Authorization: token $GITHUB_TOKEN" \
-                  "https://api.github.com/repos/ydb-platform/ydb/pulls/$PULL_REQUEST_NUMBER")
-            MERGE_SHA=$(echo "$PR_DATA" | jq -r '.merge_commit_sha')
-            BASE_BRANCH=$(echo "$PR_DATA" | jq -r '.base.ref')
-            if [ -n "$MERGE_SHA" ] && [ "$MERGE_SHA" != "null" ]; then
-              # Use merge commit SHA for checkout, but base branch for test history and results
-              echo "branch_array=[\"$MERGE_SHA\"]" >> $GITHUB_OUTPUT
-              # Save merge commit SHA, base branch, and PR number for comment step
-              echo "COMMIT_SHA=$MERGE_SHA" >> $GITHUB_ENV
-              echo "PR_BASE_BRANCH=$BASE_BRANCH" >> $GITHUB_ENV
-              echo "PR_NUMBER=$PULL_REQUEST_NUMBER" >> $GITHUB_ENV
-              # Output mapping of checkout_branch -> test_history_branch (SHA -> base_branch for PR)
-              # Use compact JSON format (no newlines) for GitHub Actions output
-              branch_name_map=$(jq -c -n --arg sha "$MERGE_SHA" --arg base "$BASE_BRANCH" '{($sha): $base}')
-              echo "branch_name_map=$branch_name_map" >> $GITHUB_OUTPUT
-              # Output mapping of checkout_branch -> PR number (SHA -> PR number for PR)
-              pr_number_map=$(jq -c -n --arg sha "$MERGE_SHA" --arg pr "$PULL_REQUEST_NUMBER" '{($sha): $pr}')
-              echo "pr_number_map=$pr_number_map" >> $GITHUB_OUTPUT
-            else
-              echo "Failed to get merge commit for PR $PULL_REQUEST_NUMBER"
-              exit 1
-            fi
+            pin_pr "$PULL_REQUEST_NUMBER"
           else
-            # If no branches specified, this is a direct workflow_dispatch run
-            REF="${{ github.ref_name }}"
-            SHA=$(resolve_ref_to_sha "$REF") || exit 1
-            echo "No branches specified, using current branch: $REF -> $SHA"
-            echo "branch_array=[\"$SHA\"]" >> $GITHUB_OUTPUT
-            branch_name_map=$(jq -c -n --arg sha "$SHA" --arg name "$REF" '{($sha): $name}')
-            echo "branch_name_map=$branch_name_map" >> $GITHUB_OUTPUT
-            echo "pr_number_map={}" >> $GITHUB_OUTPUT
+            echo "No branches specified, using current branch: $DEFAULT_REF"
+            pin_ref "$DEFAULT_REF" "$DEFAULT_REF" ""
           fi
-          
-          echo "Final branches to use: $(cat $GITHUB_OUTPUT | grep branch_array | cut -d= -f2)"
+
+          if [ "$rows" = "[]" ]; then
+            append_row "" "" "" "" "No branches to test"
+          fi
+          echo "matrix=$rows" >> "$GITHUB_OUTPUT"
+          echo "Final matrix: $rows"
 
       - name: Install dependencies
         if: always()
@@ -305,14 +263,21 @@ jobs:
 
   run_tests:
     needs: prepare
-    name: ${{ matrix.branch }}:${{ inputs.build_preset }}
+    name: ${{ matrix.ref }}:${{ inputs.build_preset }}
     timeout-minutes: 1200
     runs-on: [ self-hosted, auto-provisioned, "${{ format('build-preset-{0}', inputs.build_preset) }}" ]
     strategy:
       fail-fast: false
       matrix:
-        branch: ${{ fromJson(needs.prepare.outputs.branch_array) }}
+        include: ${{ fromJson(needs.prepare.outputs.matrix) }}
     steps:
+      - name: Unresolved ref
+        if: matrix.error != ''
+        env:
+          RESOLVE_ERROR: ${{ matrix.error }}
+        run: |
+          echo "$RESOLVE_ERROR" >&2
+          exit 1
       - name: Set variables based on build_preset
         id: set-vars
         run: |
@@ -483,7 +448,7 @@ jobs:
           if __name__ == "__main__":
               main(sys.argv[1:] == ["--export-fetch-url"])
           PY
-      - name: Checkout ${{ matrix.branch }}
+      - name: Checkout ${{ matrix.ref }}
         id: checkout
         continue-on-error: ${{ vars.GH_PROXY_URL != '' }}
         timeout-minutes: ${{ vars.GH_PROXY_URL != '' && 30 || 360 }}
@@ -493,7 +458,7 @@ jobs:
           GIT_HTTP_LOW_SPEED_LIMIT: "1024"
           GIT_HTTP_LOW_SPEED_TIME: "60"
         with: &checkout_inputs
-          ref: ${{ matrix.branch }}
+          ref: ${{ matrix.sha }}
       - name: Switch checkout route
         id: switch_checkout_route
         if: ${{ !cancelled() && steps.checkout.outcome == 'failure' && vars.GH_PROXY_URL != '' }}
@@ -561,48 +526,6 @@ jobs:
           ci_ydb_service_account_key_file_credentials: ${{ secrets.CI_YDB_SERVICE_ACCOUNT_KEY_FILE_CREDENTIALS }}
           ydb_qa_config: ${{ vars.YDB_QA_CONFIG }}
 
-      - name: Determine branch name and PR number for test history
-        id: determine-branch
-        run: |
-          # Get the mapping of checkout_branch -> test_history_branch
-          # For PR: checkout_branch is merge commit SHA, test_history_branch is base branch (e.g., stable-25-3)
-          # For regular branches: mapping is empty {}, so use checkout_branch as-is for test history
-          branch_name_map='${{ needs.prepare.outputs.branch_name_map }}'
-          pr_number_map='${{ needs.prepare.outputs.pr_number_map }}'
-          current_branch="${{ matrix.branch }}"
-          
-          # Check if current branch is in the mapping
-          # If mapping is empty {} or branch not found, use branch as-is (regular branch, not a PR)
-          if [ "$branch_name_map" != "{}" ] && [ -n "$branch_name_map" ]; then
-            test_history_branch=$(echo "$branch_name_map" | jq -r --arg branch "$current_branch" '.[$branch] // empty')
-            if [ -n "$test_history_branch" ] && [ "$test_history_branch" != "null" ]; then
-              echo "branch_name=$test_history_branch" >> $GITHUB_OUTPUT
-              echo "Using test history branch from mapping: $test_history_branch (checkout branch: $current_branch)"
-            else
-              echo "branch_name=$current_branch" >> $GITHUB_OUTPUT
-              echo "Branch not in mapping, using as-is: $current_branch"
-            fi
-          else
-            # No mapping (empty {} or not set) - this is a regular branch, use checkout branch for test history
-            echo "branch_name=$current_branch" >> $GITHUB_OUTPUT
-            echo "No mapping (regular branch), using checkout branch for test history: $current_branch"
-          fi
-          
-          # Get PR number from mapping if available
-          if [ "$pr_number_map" != "{}" ] && [ -n "$pr_number_map" ]; then
-            pr_number=$(echo "$pr_number_map" | jq -r --arg branch "$current_branch" '.[$branch] // empty')
-            if [ -n "$pr_number" ] && [ "$pr_number" != "null" ]; then
-              echo "pr_number=$pr_number" >> $GITHUB_OUTPUT
-              echo "Using PR number from mapping: $pr_number (checkout branch: $current_branch)"
-            else
-              echo "pr_number=" >> $GITHUB_OUTPUT
-              echo "Branch not in PR mapping"
-            fi
-          else
-            echo "pr_number=" >> $GITHUB_OUTPUT
-            echo "No PR mapping (regular branch)"
-          fi
-
       - name: Create blacklist file
         id: create-blacklist
         if: inputs.blacklist_paths != ''
@@ -633,11 +556,11 @@ jobs:
           test_size: ${{ inputs.test_size }}
           test_type: ${{ inputs.test_type }}
           test_threads: ${{ env.threads_count }}
-          custom_branch_name: ${{ steps.determine-branch.outputs.branch_name }}
+          custom_branch_name: ${{ matrix.history }}
           put_build_results_to_cache: true
           collect_coredumps: ${{ inputs.collect_coredumps != false }}
           additional_ya_make_args: -DDEBUGINFO_LINES_ONLY ${{ inputs.additional_ya_make_args }} ${{ steps.create-blacklist.outputs.blacklist_file && format('--test-blacklist-path {0}', steps.create-blacklist.outputs.blacklist_file) || '' }}
-          pull_number: ${{ steps.determine-branch.outputs.pr_number || inputs.pull_number || '' }}
+          pull_number: ${{ matrix.pr || inputs.pull_number || '' }}
           secs: ${{ format('{{"AWS_KEY_ID":"{0}","AWS_KEY_VALUE":"{1}","REMOTE_CACHE_USERNAME":"{2}","REMOTE_CACHE_PASSWORD":"{3}","YDBOT_TELEGRAM_BOT_TOKEN":"{4}"}}',
             secrets.AWS_KEY_ID, secrets.AWS_KEY_VALUE, secrets.REMOTE_CACHE_USERNAME, secrets.REMOTE_CACHE_PASSWORD, secrets.YDBOT_TELEGRAM_BOT_TOKEN ) }}
           vars: ${{ format('{{"AWS_BUCKET":"{0}","AWS_ENDPOINT":"{1}","REMOTE_CACHE_URL":"{2}","GH_ALERTS_TG_LOGINS":"{3}","GH_ALERTS_TG_CHAT":"{4}"}}',

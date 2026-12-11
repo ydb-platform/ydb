@@ -544,4 +544,20 @@ Y_UNIT_TEST_SUITE(DatabasePathFromRequestUrl) {
             ParseDatabasePathFromRequestUrl("/Root/federation/"),
             "/Root/federation");
     }
+
+    Y_UNIT_TEST(QueueUrlPath) {
+        UNIT_ASSERT_VALUES_EQUAL(
+            ParseDatabasePathFromRequestUrl("/v1/5//Root/16/ExampleQueueName/16/ydb-sqs-consumer"),
+            "/Root");
+        UNIT_ASSERT_VALUES_EQUAL(
+            ParseDatabasePathFromRequestUrl("/v1/5//Root/16/ExampleQueueName/16/ydb-sqs-consumer?Action=SendMessage"),
+            "/Root");
+        // /Root/federation is 16 bytes, so the length prefix is followed by "//".
+        UNIT_ASSERT_VALUES_EQUAL(
+            ParseDatabasePathFromRequestUrl("/v1/16//Root/federation/5/topic/8/consumer"),
+            "/Root/federation");
+        UNIT_ASSERT_VALUES_EQUAL(
+            ParseDatabasePathFromRequestUrl("/v1/not-a-queue"),
+            "/v1/not-a-queue");
+    }
 }

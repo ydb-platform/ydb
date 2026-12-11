@@ -321,6 +321,9 @@ public:
     }
 
     void CountThroughput(NKikimrBlobStorage::EPutHandleClass cls, ui32 size) {
+        if (IsLimitedMon) {
+            return;
+        }
         switch (cls) {
             case NKikimrBlobStorage::EPutHandleClass::TabletLog:
                 PutTabletLogThroughput->Count(size);

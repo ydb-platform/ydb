@@ -129,8 +129,6 @@ message TFeatureFlags {
     optional bool SuppressCompatibilityCheck = 103 [default = false, (RequireRestart) = true];
     optional bool EnableUniqConstraint = 104 [default = true];
     optional bool EnableChangefeedDebeziumJsonFormat = 105 [default = true];
-    // Allow creating INTEROPERABLE_JSON changefeeds. Existing streams keep their format.
-    optional bool EnableChangefeedInteroperableJsonFormat = 428 [default = false];
     optional bool EnableStatistics = 106 [default = true];
     optional bool EnableUuidAsPrimaryKey = 107 [default = true];
     optional bool EnableTablePgTypes = 108 [default = false];
@@ -290,7 +288,7 @@ message TFeatureFlags {
     optional bool EnableOnlineAddUniqueIndex = 247 [default = true];
     optional bool EnableSharedReadingInStreamingQueries = 248 [default = false];
     optional bool EnableCsDictionaryEncoding = 249 [default = true];
-    optional bool EnableTopicPartitionSplitBasedOnKllSketch = 250 [default = false];
+    optional bool EnableTopicPartitionSplitBasedOnKllSketch = 250 [default = true];
     reserved 251; // EnableOltpSinkForTopicOnlyTx
     optional bool EnableExternalDataSourceAuthMethodIam = 252 [default = false];
     optional bool EnableInterpileTrafficOptimization = 253 [default = false];
@@ -359,7 +357,7 @@ message TFeatureFlags {
     optional bool EnableHasPredicatesInResourcePoolClassifiers = 303 [default = true];
     optional bool EnableRejectActionInResourcePoolClassifiers = 304 [default = true];
     optional bool EnableMoveWithColumnTableReplace = 305 [default = true];
-    optional bool DisableOldSecrets = 306 [default = false];
+    optional bool DisableOldSecrets = 306 [default = true];
     optional bool EnableKafkaServerlessTransactions = 307 [default = false];
     optional bool EnableGeneratedStored = 308 [default = false];
     optional bool EnableGeneratedVirtual = 309 [default = false];
@@ -542,4 +540,16 @@ message TFeatureFlags {
     optional bool EnableStateStorageSelfHealRingIndexSelection = 420 [default = false];
     // Check cluster/account write policy through cluster tracker during federated write-session init.
     optional bool EnablePQWriteSessionClusterTrackerCheck = 421 [default = false];
+    optional bool EnableFdwTempTableCache = 422 [default = false];
+    // Enable after all nodes support per-pool thresholds and rollback to older binaries is ruled out.
+    // Disabling the flag stops new overrides. Existing overrides stay in effect and can be reset.
+    optional bool EnablePerPoolHugeBlobSize = 423 [default = false];
+    optional bool EnableResourcePoolsForBulkUpsert = 424 [default = false];
+    // Include resource pools and classifiers in server-side S3 and FS backup/restore.
+    optional bool EnableWorkloadManagerBackupRestore = 425 [default = true];
+    optional bool DisableScriptExecutionApi = 426 [default = false];
+    optional bool EnableRebuildGlobalSyncIndexes = 427 [default = false];
+    optional bool EnableFulltextRegex = 428 [default = false];
+    // Allow creating INTEROPERABLE_JSON changefeeds. Existing streams keep their format.
+    optional bool EnableChangefeedInteroperableJsonFormat = 429 [default = false];
 }

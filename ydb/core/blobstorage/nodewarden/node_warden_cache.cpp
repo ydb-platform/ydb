@@ -43,6 +43,14 @@ void TNodeWarden::EnqueueSyncOp(std::function<std::function<void()>(const TActor
     }
 }
 
+bool TNodeWarden::ParseCache(const TString& data, NKikimrBlobStorage::TNodeWardenCache& cache) {
+    google::protobuf::TextFormat::Parser parser;
+    parser.AllowUnknownField(true);
+    // Unknown wire fields are printed by number. An upgraded node can now recognize them.
+    parser.AllowFieldNumber(true);
+    return parser.ParseFromString(data, &cache);
+}
+
 std::function<std::function<void()>(const TActorContext&)> TNodeWarden::WrapCacheOp(TWrappedCacheOp operation) {
     return [cfg = Cfg, op = std::move(operation), instanceId = InstanceId, availDomainId = AvailDomainId,
             writeError = CacheFileWriteError](const TActorContext&) {
@@ -54,7 +62,7 @@ std::function<std::function<void()>(const TActorContext&)> TNodeWarden::WrapCach
                     // some error and needs to be rebuilt from scratch; unlikely case
 
                     NKikimrBlobStorage::TNodeWardenCache proto;
-                    if (!google::protobuf::TextFormat::ParseFromString(data, &proto)) {
+                    if (!ParseCache(data, proto)) {
                         proto.Clear();
                     }
 

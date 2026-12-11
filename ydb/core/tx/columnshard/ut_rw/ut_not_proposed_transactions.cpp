@@ -94,9 +94,8 @@ public:
         WaitTransactionsAborted();
     }
 
-    void PlanCommitAfterLastPlannedStep(const ui64 txId) {
-        const ui64 lastPlannedStep = Shard().GetSnapshotOrdering().GetLastPlannedSnapshot().GetPlanStep();
-        PlanCommit(Runtime, Sender, TPlanStep{ lastPlannedStep + 1 }, txId);
+    void PlanCommitAtNextStep(const ui64 txId) {
+        PlanCommit(Runtime, Sender, TPlanStep{ Shard().GetSnapshotOrdering().GetMaxObservedStep() + 1 }, txId);
     }
 
     TInternalPathId DropTable() {
@@ -122,7 +121,7 @@ public:
         const auto registryLag =
             TDuration::Seconds(longTx.GetLocalSnapshotPromotionTimeSeconds()) + TDuration::MilliSeconds(longTx.GetMaxClockSkewMs());
         Runtime.SimulateSleep(registryLag + TDuration::Seconds(1));
-        PlanCommit(Runtime, Sender, TPlanStep{ Runtime.GetCurrentTime().MilliSeconds() }, TSet<ui64>{});
+        AdvanceMediatorTime(Runtime, Sender, Runtime.GetCurrentTime().MilliSeconds());
     }
 
     void TryCleanupTables(const TInternalPathId pathId, const ui32 attempts) {
@@ -232,7 +231,7 @@ Y_UNIT_TEST_SUITE(TColumnShardNotProposedTransactions) {
         UNIT_ASSERT(shard.IsPendingDrop(pathId));
         UNIT_ASSERT_VALUES_EQUAL(shard.CountOperations(), 1);
 
-        shard.PlanCommitAfterLastPlannedStep(TxId);
+        shard.PlanCommitAtNextStep(TxId);
         shard.PassReadWindow();
         shard.TryCleanupTables(pathId, 60);
         UNIT_ASSERT(!shard.IsPendingDrop(pathId));

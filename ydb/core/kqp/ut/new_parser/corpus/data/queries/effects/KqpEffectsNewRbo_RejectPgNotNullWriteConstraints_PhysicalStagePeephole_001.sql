@@ -1,0 +1,2 @@
+SELECT Key, A, B FROM Checked ORDER BY Key;
+SELECT COUNT(*) FROM Audit;

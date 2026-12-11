@@ -80,6 +80,7 @@ PEERDIR(
 END()
 
 RECURSE_FOR_TESTS(
+    bench_fresh_logo_blob
     ut_balancing
     ut_blob_depot
     ut_blob_depot_fat

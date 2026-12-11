@@ -4,7 +4,13 @@
 #include "flat_part_iface.h"
 
 namespace NKikimr::NTable {
-    
+
+namespace NPage {
+
+struct TPageRef;
+
+}
+
     struct IPartGroupIndexIter {
         using TCells = NPage::TCells;
 
@@ -19,6 +25,11 @@ namespace NKikimr::NTable {
 
         virtual TRowId GetEndRowId() const = 0;
         virtual TPageLocation GetLocation() const = 0;
+
+        // A stored reference remains valid until the iterator changes position or is destroyed
+        virtual const NPage::TPageRef* GetStoredPageRef() const {
+            return nullptr;
+        }
         virtual TRowId GetRowId() const = 0;
         virtual TRowId GetNextRowId() const = 0;
 

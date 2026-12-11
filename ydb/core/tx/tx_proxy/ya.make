@@ -5,6 +5,7 @@ ADDINCL(
 )
 
 SRCS(
+    upload_workload_manager.cpp
     mon.cpp
     proxy_impl.cpp
     schemereq.cpp
@@ -15,6 +16,7 @@ SRCS(
     read_table_impl.cpp
     resolvereq.cpp
     rpc_long_tx.cpp
+    publish_checksum_result.cpp
     snapshotreq.cpp
     commitreq.cpp
     upload_columns.cpp
@@ -28,6 +30,7 @@ GENERATE_ENUM_SERIALIZATION(read_table_impl.h)
 GENERATE_ENUM_SERIALIZATION(upload_rows_counters.h)
 
 PEERDIR(
+    library/cpp/retry
     util/draft
     ydb/core/actorlib_impl
     ydb/core/base

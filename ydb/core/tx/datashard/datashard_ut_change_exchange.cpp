@@ -2761,7 +2761,7 @@ Y_UNIT_TEST_SUITE(Cdc) {
             R"({"key":[14],"update":{"dynumber_value":".3321e1"}})",
             Sprintf(R"({"key":[15],"update":{"string_value":"%s"}})", Base64Encode("lorem ipsum").c_str()),
             R"({"key":[16],"update":{"utf8_value":"lorem ipsum"}})",
-            TJsonString::Raw(R"({"update":{"json_value":{"numbers":[93.829127966695111,9007199254740991]}},"key":[17]})"),
+            TJsonString::Raw(R"({"update":{"json_value":{"numbers":[93.829127966695111,9007199254740991.0]}},"key":[17]})"),
             TJsonString::Raw(R"({"update":{"jsondoc_value":{"numbers":[1.0000000000000002,10000000000000002,93.829127966695111,9007199254740991]}},"key":[18]})"),
             R"({"key":[19],"update":{"uuid_value":"65df1ec1-a97d-47b2-ae56-3c023da6ee8c"}})",
             R"({"key":[20],"update":{"date32_value":18486}})",
@@ -6206,7 +6206,7 @@ Y_UNIT_TEST_SUITE(Cdc) {
         {
             const auto shard = GetTableShards(GetServer(), Edge, "/Root/Table").at(0);
             // Use the edge actor as the change server so tests can observe body requests.
-            Sender = Runtime.Register(CreateCdcStreamChangeSender({ shard, 1, Edge }, StreamId, {}, {}));
+            Sender = Runtime.Register(CreateCdcStreamChangeSender({ shard, 1, Edge }, StreamId, {}));
 
             ReadyObserver = Runtime.AddObserver<NChangeExchange::TEvChangeExchangePrivate::TEvReady>([this](auto& ev) {
                 if (ev->Recipient != Sender) {

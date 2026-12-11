@@ -502,6 +502,40 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
         CheckReturningAfterBlindUpsert(EnableIndexStreamWrite, "UPSERT INTO T (k, v) VALUES (1, 20) RETURNING v");
     }
 
+    static void CheckUpsertPreservesDefaultFromPreviousStatement(TStringBuf columnDefinition, bool enableIndexStreamWrite, bool withReturning) {
+        auto settings = TReturningAfterBlindUpsertFixture::MakeSettings(enableIndexStreamWrite);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableCompileTimeDefaults(true);
+        TKikimrRunner kikimr(settings);
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        AssertSuccessResult(session.ExecuteQuery(
+            TStringBuilder() << "CREATE TABLE T (k Int32 NOT NULL, d " << columnDefinition << ", p Int32 NOT NULL, PRIMARY KEY (k))",
+            TTxControl::NoTx()).ExtractValueSync());
+
+        const TString query = TStringBuilder()
+            << "UPSERT INTO T (k, d, p) VALUES (7, 77, 10);"
+            << "UPSERT INTO T (k, p) VALUES (7, 20)" << (withReturning ? " RETURNING p;" : ";");
+        auto write = session.ExecuteQuery(query, TTxControl::BeginTx(TTxSettings::SerializableRW()).CommitTx()).ExtractValueSync();
+        AssertSuccessResult(write);
+        if (withReturning) {
+            UNIT_ASSERT_VALUES_EQUAL(write.GetResultSets().size(), 1u);
+            CompareYson("[[20]]", FormatResultSetYson(write.GetResultSet(0)));
+        }
+
+        // RETURNING p cannot reveal a stale lookup of d. Check the row in a new transaction.
+        auto read = session.ExecuteQuery("SELECT k, d, p FROM T", TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        AssertSuccessResult(read);
+        CompareYson("[[7;77;20]]", FormatResultSetYson(read.GetResultSet(0)));
+    }
+
+    Y_UNIT_TEST_QUAD(UpsertPreservesSerialFromPreviousStatement, EnableIndexStreamWrite, WithReturning) {
+        CheckUpsertPreservesDefaultFromPreviousStatement("Serial", EnableIndexStreamWrite, WithReturning);
+    }
+
+    Y_UNIT_TEST(LegacyUpsertPreservesLiteralDefaultFromPreviousStatement) {
+        CheckUpsertPreservesDefaultFromPreviousStatement("Int32 NOT NULL DEFAULT 42",
+            /* enableIndexStreamWrite */ false, /* withReturning */ false);
+    }
+
     Y_UNIT_TEST_TWIN(BlindUpsertThenReplaceReturningAcrossRequests, EnableIndexStreamWrite) {
         CheckReturningAfterBlindUpsert(EnableIndexStreamWrite, "REPLACE INTO T (k, v) VALUES (1, 20) RETURNING v");
     }

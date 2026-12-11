@@ -4,6 +4,7 @@
 #include "service_initializer.h"
 #include "kikimr_services_initializers.h"
 
+#include <ydb/core/driver_lib/federated_query/grpc/grpc_factory.h>
 #include <ydb/core/kqp/common/warmup/warmup.h>
 #include <ydb/core/kqp/common/dynamic_function_registry/dynamic_function_registry.h>
 #include <ydb/core/kqp/common/simple/services.h>
@@ -92,14 +93,13 @@
 #include <ydb/core/base/tablet_resolver.h>
 #include <ydb/core/security/login_page.h>
 #include <ydb/core/sys_view/factory.h>
+#include <ydb/core/tx/schemeshard/sql_backup/impl/factory.h>
 #include <ydb/core/tablet/bootstrapper.h>
 #include <ydb/core/tablet/resource_broker.h>
 #include <ydb/core/tablet/node_tablet_monitor.h>
 #include <ydb/core/tablet/tablet_list_renderer.h>
 #include <ydb/core/tablet/tablet_monitoring_proxy.h>
 #include <ydb/core/tablet/tablet_counters_aggregator.h>
-
-#include <ydb/core/transfer/transfer_writer.h>
 
 #include <ydb/core/tx/tx.h>
 #include <ydb/core/tx/datashard/datashard.h>
@@ -130,9 +130,6 @@
 #include <ydb/services/dynamic_config/grpc_service.h>
 #include <ydb/services/datastreams/grpc_service.h>
 #include <ydb/services/discovery/grpc_service.h>
-#include <ydb/services/fq/grpc_service.h>
-#include <ydb/services/fq/private_grpc.h>
-#include <ydb/services/fq/ydb_over_fq.h>
 #include <ydb/services/kesus/grpc_service.h>
 #include <ydb/services/keyvalue/grpc_service_v1.h>
 #include <ydb/services/keyvalue/grpc_service_v2.h>
@@ -315,6 +312,7 @@ class TGRpcServersManager : public TActorBootstrapped<TGRpcServersManager> {
     std::weak_ptr<TGRpcServersWrapper> GRpcServersWrapper;
     TIntrusivePtr<NMemory::IProcessMemoryInfoProvider> ProcessMemoryInfoProvider;
     bool Started = false;
+    bool BridgeAllowsStart = true;
     bool StopScheduled = false;
     bool RetiredServersCheckScheduled = false;
     THashSet<TActorId> DisconnectRequests;
@@ -359,7 +357,8 @@ public:
 
     void Handle(TEvNodeWardenStorageConfig::TPtr ev) {
         if (const auto& bridgeInfo = ev->Get()->BridgeInfo) {
-            if (NBridge::PileStateTraits(bridgeInfo->SelfNodePile->State).RequiresConfigQuorum) {
+            BridgeAllowsStart = NBridge::PileStateTraits(bridgeInfo->SelfNodePile->State).RequiresConfigQuorum;
+            if (BridgeAllowsStart) {
                 Start();
             } else if (!StopScheduled) {
                 StopScheduled = true;
@@ -399,6 +398,9 @@ public:
     }
 
     void Start() {
+        if (!BridgeAllowsStart) {
+            return;
+        }
         StopScheduled = false;
         if (Started) {
             return;
@@ -1276,16 +1278,20 @@ TGRpcServers TKikimrRunner::CreateGRpcServers(const TKikimrRunConfig& runConfig)
                 grpcRequestProxies[0], hasDataStreams.IsRlAllowed()));
         }
 
-        if (hasYandexQuery) {
-            server.AddService(new NGRpcService::TGRpcFederatedQueryService(ActorSystem.Get(), Counters, grpcRequestProxies[0]));
-            server.AddService(new NGRpcService::TGRpcFqPrivateTaskService(ActorSystem.Get(), Counters, grpcRequestProxies[0]));
-
-            if (!hasTableService && !hasSchemeService) {
-                server.AddService(new NGRpcService::TGrpcTableOverFqService(ActorSystem.Get(), Counters, grpcRequestProxies[0]));
-                server.AddService(new NGRpcService::TGrpcSchemeOverFqService(ActorSystem.Get(), Counters, grpcRequestProxies[0]));
+        if (hasYandexQuery || hasYandexQueryPrivate) {
+            Y_ENSURE(ModuleFactories && ModuleFactories->FederatedQueryGrpcServicesFactory,
+                "Federated Query gRPC services are not configured");
+            const TFederatedQueryGrpcConfig fqConfig{
+                .Public = hasYandexQuery,
+                .Private = hasYandexQueryPrivate,
+                .Table = hasTableService,
+                .Scheme = hasSchemeService,
+            };
+            for (const auto& service : ModuleFactories->FederatedQueryGrpcServicesFactory->CreateGrpcServices(
+                fqConfig, ActorSystem.Get(), Counters, grpcRequestProxies[0]))
+            {
+                server.AddService(service);
             }
-        }   /* REMOVE */ else /* THIS else as well and separate ifs */ if (hasYandexQueryPrivate) {
-            server.AddService(new NGRpcService::TGRpcFqPrivateTaskService(ActorSystem.Get(), Counters, grpcRequestProxies[0]));
         }
 
         if (hasQueryService) {
@@ -1659,11 +1665,20 @@ void TKikimrRunner::InitializeAppData(const TKikimrRunConfig& runConfig)
         ModuleFactories->SystemViewScanFactory.reset(NSysView::CreateSystemViewScanFactory());
     }
     AppData->SystemViewScanFactory = ModuleFactories->SystemViewScanFactory.get();
+    // TODO: Remove this backward-compatible initialization once all applications
+    // explicitly configure their SQL backup provider.
+    if (!ModuleFactories->SqlBackupProvider) {
+        ModuleFactories->SqlBackupProvider.reset(NSchemeShard::NSqlBackup::CreateProvider());
+    }
+    AppData->SqlBackupProvider = ModuleFactories->SqlBackupProvider.get();
+    // TODO: Remove this backward-compatible initialization once all applications
+    // explicitly configure their Federated Query gRPC services factory.
+    if (!ModuleFactories->FederatedQueryGrpcServicesFactory) {
+        ModuleFactories->FederatedQueryGrpcServicesFactory.reset(CreateFederatedQueryGrpcServicesFactory());
+    }
     AppData->ConfigSwissKnife = ModuleFactories ? ModuleFactories->ConfigSwissKnife.get() : nullptr;
 
-    AppData->TransferWriterFactory = ModuleFactories && ModuleFactories->TransferWriterFactory
-        ? ModuleFactories->TransferWriterFactory
-        : std::make_shared<NKikimr::NReplication::NTransfer::TTransferWriterFactory>();
+    AppData->TransferWriterFactory = ModuleFactories ? ModuleFactories->TransferWriterFactory : nullptr;
 
     AppData->SqsAuthFactory = ModuleFactories
         ? ModuleFactories->SqsAuthFactory.get()

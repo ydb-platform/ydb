@@ -1,51 +1,41 @@
 #include "table_creator.h"
 
-#include <library/cpp/testing/unittest/registar.h>
-
 #include <ydb/core/testlib/test_client.h>
+
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/driver/driver.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
+
+#include <library/cpp/testing/unittest/registar.h>
 
 namespace NKikimr {
 
 namespace {
 
-class TTestTablesCreator : public NTableCreator::TMultiTableCreator {
+class TTestTablesCreator: public NTableCreator::TMultiTableCreator {
     using TBase = NTableCreator::TMultiTableCreator;
 
 public:
     explicit TTestTablesCreator(NThreading::TPromise<void> promise)
-        : TBase({
-            GetFirstCreator(),
-            GetSecondCreator()
-        })
+        : TBase({ GetFirstCreator(), GetSecondCreator() })
         , Promise(promise)
-    {}
+    {
+    }
 
 private:
     static IActor* GetFirstCreator() {
-        return CreateTableCreator(
-            { "path", "to", "table" },
+        return CreateTableCreator({ "path", "to", "table" },
             {
-                Col("key", "Uint32"),
-                Col("value", "String"),
+                Col("key", "Uint32"), Col("value", "String"),
             },
-            { "key" },
-            NKikimrServices::STATISTICS
-        );
+            { "key" }, NKikimrServices::STATISTICS);
     }
 
     static IActor* GetSecondCreator() {
-        return CreateTableCreator(
-            { "path", "to", "other", "table" },
+        return CreateTableCreator({ "path", "to", "other", "table" },
             {
-                Col("key", NScheme::NTypeIds::Uint32),
-                Col("expire_at", NScheme::NTypeIds::Timestamp),
+                Col("key", NScheme::NTypeIds::Uint32), Col("expire_at", NScheme::NTypeIds::Timestamp),
             },
-            { "key" },
-            NKikimrServices::STATISTICS,
-            TtlCol("expire_at", TDuration::Zero(), TDuration::Minutes(60))
-        );
+            { "key" }, NKikimrServices::STATISTICS, TtlCol("expire_at", TDuration::Zero(), TDuration::Minutes(60)));
     }
 
     void OnTablesCreated(bool success, NYql::TIssues issues) override {
@@ -57,7 +47,7 @@ private:
     NThreading::TPromise<void> Promise;
 };
 
-class TIndexedTableCreator : public NTableCreator::TMultiTableCreator {
+class TIndexedTableCreator: public NTableCreator::TMultiTableCreator {
     using TBase = NTableCreator::TMultiTableCreator;
 
 public:
@@ -69,7 +59,8 @@ public:
     explicit TIndexedTableCreator(NThreading::TPromise<TResult> promise)
         : TBase({ GetCreator() })
         , Promise(std::move(promise))
-    {}
+    {
+    }
 
 private:
     static IActor* GetCreator() {
@@ -89,37 +80,27 @@ private:
         auto extIdColumn = Col("ext_id", NScheme::NTypeIds::Text);
         extIdColumn.SetNotNull(true);
 
-        return CreateTableCreator(
-            { "path", "to", "indexed", "table" },
-            { idColumn, extIdColumn },
-            { "id" },
-            NKikimrServices::STATISTICS,
-            Nothing(),
-            {},
-            false,
-            Nothing(),
-            Nothing(),
-            { index },
-            { sequence }
-        );
+        return CreateTableCreator({ "path", "to", "indexed", "table" }, { idColumn, extIdColumn }, { "id" }, NKikimrServices::STATISTICS,
+            Nothing(), {}, false, Nothing(), Nothing(), { index }, { sequence });
     }
 
     void OnTablesCreated(bool success, NYql::TIssues issues) override {
-        Promise.SetValue({success, std::move(issues)});
+        Promise.SetValue({ success, std::move(issues) });
     }
 
 private:
     NThreading::TPromise<TResult> Promise;
 };
 
-class TIndexedTableCreatorWithWrongIndexKey : public NTableCreator::TMultiTableCreator {
+class TIndexedTableCreatorWithWrongIndexKey: public NTableCreator::TMultiTableCreator {
     using TBase = NTableCreator::TMultiTableCreator;
 
 public:
     explicit TIndexedTableCreatorWithWrongIndexKey(NThreading::TPromise<TIndexedTableCreator::TResult> promise)
         : TBase({ GetCreator() })
         , Promise(std::move(promise))
-    {}
+    {
+    }
 
 private:
     static IActor* GetCreator() {
@@ -139,37 +120,27 @@ private:
         auto extIdColumn = Col("ext_id", NScheme::NTypeIds::Text);
         extIdColumn.SetNotNull(true);
 
-        return CreateTableCreator(
-            { "path", "to", "indexed", "table" },
-            { idColumn, extIdColumn },
-            { "id" },
-            NKikimrServices::STATISTICS,
-            Nothing(),
-            {},
-            false,
-            Nothing(),
-            Nothing(),
-            { index },
-            { sequence }
-        );
+        return CreateTableCreator({ "path", "to", "indexed", "table" }, { idColumn, extIdColumn }, { "id" }, NKikimrServices::STATISTICS,
+            Nothing(), {}, false, Nothing(), Nothing(), { index }, { sequence });
     }
 
     void OnTablesCreated(bool success, NYql::TIssues issues) override {
-        Promise.SetValue({success, std::move(issues)});
+        Promise.SetValue({ success, std::move(issues) });
     }
 
 private:
     NThreading::TPromise<TIndexedTableCreator::TResult> Promise;
 };
 
-class TPlainIndexedPathTableCreator : public NTableCreator::TMultiTableCreator {
+class TPlainIndexedPathTableCreator: public NTableCreator::TMultiTableCreator {
     using TBase = NTableCreator::TMultiTableCreator;
 
 public:
     explicit TPlainIndexedPathTableCreator(NThreading::TPromise<void> promise)
         : TBase({ GetCreator() })
         , Promise(std::move(promise))
-    {}
+    {
+    }
 
 private:
     static IActor* GetCreator() {
@@ -179,12 +150,7 @@ private:
         auto extIdColumn = Col("ext_id", NScheme::NTypeIds::Text);
         extIdColumn.SetNotNull(true);
 
-        return CreateTableCreator(
-            { "path", "to", "indexed", "table" },
-            { idColumn, extIdColumn },
-            { "id" },
-            NKikimrServices::STATISTICS
-        );
+        return CreateTableCreator({ "path", "to", "indexed", "table" }, { idColumn, extIdColumn }, { "id" }, NKikimrServices::STATISTICS);
     }
 
     void OnTablesCreated(bool success, NYql::TIssues issues) override {
@@ -196,7 +162,7 @@ private:
     NThreading::TPromise<void> Promise;
 };
 
-} // namespace
+}   // namespace
 
 Y_UNIT_TEST_SUITE(TableCreator) {
     Y_UNIT_TEST(CreateTables) {
@@ -215,8 +181,7 @@ Y_UNIT_TEST_SUITE(TableCreator) {
 
         auto promise = NThreading::NewPromise();
         TActorId edgeActor = server.GetRuntime()->AllocateEdgeActor(0);
-        runtime->Register(new TTestTablesCreator(promise),
-            0, 0, TMailboxType::Simple, 0, edgeActor);
+        runtime->Register(new TTestTablesCreator(promise), 0, 0, TMailboxType::Simple, 0, edgeActor);
         promise.GetFuture().GetValueSync();
 
         NYdb::TDriverConfig cfg;
@@ -227,7 +192,7 @@ Y_UNIT_TEST_SUITE(TableCreator) {
         UNIT_ASSERT_C(createSessionResult.IsSuccess(), createSessionResult.GetIssues().ToString());
         NYdb::NTable::TSession session(createSessionResult.GetSession());
 
-        {  // First table
+        {   // First table
             auto path = TStringBuilder() << "/" << Tests::TestDomainName << "/path/to/table";
             auto result = session.DescribeTable(path).ExtractValueSync();
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
@@ -238,7 +203,7 @@ Y_UNIT_TEST_SUITE(TableCreator) {
             UNIT_ASSERT_VALUES_EQUAL_C(createdColumns[1].Type.ToString(), "String?", "expected type string");
         }
 
-        {  // Second table
+        {   // Second table
             auto path = TStringBuilder() << "/" << Tests::TestDomainName << "/path/to/other/table";
             auto result = session.DescribeTable(path).ExtractValueSync();
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
@@ -291,18 +256,16 @@ Y_UNIT_TEST_SUITE(TableCreator) {
 
         NYdb::TParamsBuilder insertParams;
         insertParams.AddParam("$ext").Utf8("ext-1").Build();
-        const auto insertResult = session.ExecuteDataQuery(
-            TStringBuilder() << "DECLARE $ext AS Text; INSERT INTO `" << path << "` (ext_id) VALUES ($ext);",
-            NYdb::NTable::TTxControl::BeginTx().CommitTx(),
-            insertParams.Build()).ExtractValueSync();
+        const auto insertResult =
+            session.ExecuteDataQuery(TStringBuilder() << "DECLARE $ext AS Text; INSERT INTO `" << path << "` (ext_id) VALUES ($ext);",
+                NYdb::NTable::TTxControl::BeginTx().CommitTx(), insertParams.Build()).ExtractValueSync();
         UNIT_ASSERT_C(insertResult.IsSuccess(), insertResult.GetIssues().ToString());
 
         NYdb::TParamsBuilder selectParams;
         selectParams.AddParam("$ext").Utf8("ext-1").Build();
-        const auto selectResult = session.ExecuteDataQuery(
-            TStringBuilder() << "DECLARE $ext AS Text; SELECT id FROM `" << path << "` WHERE ext_id = $ext;",
-            NYdb::NTable::TTxControl::BeginTx().CommitTx(),
-            selectParams.Build()).ExtractValueSync();
+        const auto selectResult =
+            session.ExecuteDataQuery(TStringBuilder() << "DECLARE $ext AS Text; SELECT id FROM `" << path << "` WHERE ext_id = $ext;",
+                NYdb::NTable::TTxControl::BeginTx().CommitTx(), selectParams.Build()).ExtractValueSync();
         UNIT_ASSERT_C(selectResult.IsSuccess(), selectResult.GetIssues().ToString());
         UNIT_ASSERT(!selectResult.GetResultSets().empty());
 
@@ -368,8 +331,7 @@ Y_UNIT_TEST_SUITE(TableCreator) {
             runtime->Register(new TIndexedTableCreator(promise), 0, 0, TMailboxType::Simple, 0, edgeActor);
             const auto result = promise.GetFuture().GetValueSync();
             UNIT_ASSERT(!result.Success);
-            UNIT_ASSERT_STRING_CONTAINS(result.Issues.ToString(),
-                "Table already exists; index and sequence upgrade is not supported");
+            UNIT_ASSERT_STRING_CONTAINS(result.Issues.ToString(), "Table already exists; index and sequence upgrade is not supported");
         }
     }
 
@@ -398,9 +360,8 @@ Y_UNIT_TEST_SUITE(TableCreator) {
 
         UNIT_ASSERT(correctResult.Success != wrongResult.Success);
         const auto& failedResult = correctResult.Success ? wrongResult : correctResult;
-        UNIT_ASSERT_STRING_CONTAINS(failedResult.Issues.ToString(),
-            "Existing table schema does not match requested indexes or sequences");
+        UNIT_ASSERT_STRING_CONTAINS(failedResult.Issues.ToString(), "Existing table schema does not match requested indexes or sequences");
     }
 }
 
-} // namespace NKikimr
+}   // namespace NKikimr

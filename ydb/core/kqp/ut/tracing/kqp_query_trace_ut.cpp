@@ -932,6 +932,7 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
         config->SetEnableNewRBO(NewRbo);
         NKqp::DisableRowTableDmlFallbacks(*config);
         config->SetCompileMaxActiveRequests(2);
+        settings.FeatureFlags.SetEnableFdwTempTableCache(true);
         NKqp::TKikimrRunner kikimr(settings);
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
         RegisterUploader(runtime);
@@ -939,7 +940,7 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
         const auto dir = runtime.WaitFuture(kikimr.GetSchemeClient().MakeDirectory("/Root/_temp"));
         UNIT_ASSERT_C(dir.IsSuccess(), dir.GetIssues().ToString());
         const auto tx = NYdb::NQuery::TTxControl::BeginTx().CommitTx();
-        auto path = [](ui32 table) -> TString { return TStringBuilder() << "`/Root/_temp/_pool_" << table << "`"; };
+        auto path = [](ui32 table) -> TString { return TStringBuilder() << "`/Root/_temp/tmp_" << table << "`"; };
         for (ui32 table : {17, 93}) {
             const auto create = runtime.WaitFuture(client.ExecuteQuery("CREATE TABLE " + path(table) + " (id Uint32 NOT NULL, PRIMARY KEY (id))",
                 NYdb::NQuery::TTxControl::NoTx()));
@@ -950,8 +951,10 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
         const TString firstTrace = "00-17171717171717171717171717171717-1717171717171717-01";
         const TString secondTrace = "00-93939393939393939393939393939393-9393939393939393-01";
         auto read = [&](ui32 table, const TString& traceparent) {
-            return client.ExecuteQuery("SELECT id FROM " + path(table), tx,
-                NYdb::NQuery::TExecuteQuerySettings().TraceParent(traceparent));
+            // Both requests bind `__ydb_bind/0` to their own table and share the text below the first line.
+            const TString sql = TStringBuilder() << NKqp::BindTables({TStringBuilder() << "/Root/_temp/tmp_" << table})
+                << "SELECT id FROM " << NKqp::BoundTable(0);
+            return client.ExecuteQuery(sql, tx, NYdb::NQuery::TExecuteQuerySettings().TraceParent(traceparent));
         };
 
         // Hold the first plan before publication until the second request has looked it up.
@@ -984,8 +987,28 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
             UNIT_ASSERT_VALUES_EQUAL_C(hit && hit->value().bool_value(), reuse, trace.PrintTraces());
             UNIT_ASSERT_VALUES_EQUAL_C(FindSpan(trace, "Build MiniKQL stage program") != nullptr, !reuse, trace.PrintTraces());
         };
+        // The second request found the plan under construction and waited for it inside the compiler.
         check(first, 17, firstTrace, false);
         check(second, 93, secondTrace, true);
+
+        // A published plan is bound in the session actor: no compile actor runs for the third table.
+        const auto create = runtime.WaitFuture(client.ExecuteQuery("CREATE TABLE " + path(42) + " (id Uint32 NOT NULL, PRIMARY KEY (id))",
+            NYdb::NQuery::TTxControl::NoTx()));
+        UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
+        const auto write = runtime.WaitFuture(client.ExecuteQuery("UPSERT INTO " + path(42) + " (id) VALUES (42u)", tx));
+        UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
+        const TString thirdTrace = "00-42424242424242424242424242424242-4242424242424242-01";
+        const auto third = runtime.WaitFuture(read(42, thirdTrace));
+        UNIT_ASSERT_C(third.IsSuccess(), third.GetIssues().ToString());
+        auto rows = third.GetResultSetParser(0);
+        UNIT_ASSERT(rows.TryNextRow());
+        UNIT_ASSERT_VALUES_EQUAL(rows.ColumnParser(0).GetUint32(), 42);
+        const auto trace = kikimr.RunCall([&] {
+            return WaitForExternalTrace(runtime, thirdTrace, {"Bind FDW plan"});
+        });
+        const auto* bound = FindAttribute(*FindSpan(trace, "Bind FDW plan"), "ydb.compile.fdw_temp_table_plan_hit");
+        UNIT_ASSERT_C(bound && bound->value().bool_value(), trace.PrintTraces());
+        UNIT_ASSERT_C(FindSpan(trace, "Compile query") == nullptr, trace.PrintTraces());
     }
 
     Y_UNIT_TEST_TWIN(CompilerPhasesAtProductionLevel, NewRbo) {

@@ -17,7 +17,10 @@ PEERDIR(
     ydb/core/engine
     ydb/core/kqp/common
     ydb/core/kqp/common/simple
+    ydb/core/kqp/compile_service
     ydb/core/kqp/federated_query
+    ydb/core/kqp/gateway
+    ydb/core/kqp/opt
     ydb/core/kqp/tracing
     ydb/core/path_aliasing
     ydb/core/tx/schemeshard

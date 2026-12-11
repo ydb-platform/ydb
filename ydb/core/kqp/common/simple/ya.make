@@ -12,6 +12,7 @@ SRCS(
     services.cpp
     session_id.cpp
     settings.cpp
+    table_bindings.cpp
     temp_tables.cpp
     tx_request.h
     user_request_context.cpp

@@ -18,7 +18,10 @@
 #include <ydb/services/workload_manager/events.h>
 #include <ydb/services/workload_manager/gateway.h>
 #include <ydb/core/kqp/common/simple/mvcc_version.h>
+#include <ydb/core/kqp/common/simple/table_bindings.h>
 #include <ydb/core/kqp/compile_service/kqp_compile_service.h>
+#include <ydb/core/kqp/gateway/kqp_metadata_loader.h>
+#include <ydb/core/kqp/opt/kqp_fdw_plan.h>
 #include <ydb/core/kqp/executer_actor/kqp_executer.h>
 #include <ydb/core/kqp/executer_actor/kqp_locks_helper.h>
 #include <ydb/core/kqp/executer_actor/kqp_partitioned_executer.h>
@@ -39,6 +42,7 @@
 #include <ydb/core/kqp/common/kqp_yql.h>
 
 #include <ydb/core/util/ulid.h>
+#include <util/generic/guid.h>
 
 #include <ydb/core/actorlib_impl/long_timer.h>
 #include <ydb/core/base/appdata.h>
@@ -194,6 +198,24 @@ private:
     const ui32 BreakerNodeId;
     const TString TraceId;
     const bool IsCommitAction;
+};
+
+struct TEvSessionPrivate {
+    enum EEv {
+        EvBoundPlanMetadata = EventSpaceBegin(TEvents::ES_PRIVATE),
+        EvEnd
+    };
+
+    // Metadata of the tables a request binds, loaded to try a generic plan found by the query text.
+    struct TEvBoundPlanMetadata : public TEventLocal<TEvBoundPlanMetadata, EvBoundPlanMetadata> {
+        ui64 QueryId = 0;
+        TMaybe<TKqpQueryId> Query;
+        TTableBindings::TPtr Bindings;
+        TVector<TFdwPlanPtr> Candidates;
+        TFdwLoadedTables Loaded;
+        bool NewRbo = false;
+        bool Failed = false;
+    };
 };
 
 class TKqpSessionActor : public NActors::TActorWithExceptionHandler<TActorBootstrapped<TKqpSessionActor>> {
@@ -946,6 +968,15 @@ public:
             return;
         }
 
+        // A query over bound tables may fit a plan compiled for other tables of the same shape.
+        if (TryBindGenericPlan(query)) {
+            return;
+        }
+
+        SendCompileRequest(std::move(query), txCtx);
+    }
+
+    void SendCompileRequest(TMaybe<TKqpQueryId> query, TKqpTransactionContext* txCtx) {
         // TODO: in some cases we could reply right here (e.g. there is uid and query is missing), but
         // for extra sanity we make extra hop to the compile service, which might handle the issue better
 
@@ -957,6 +988,160 @@ public:
 
         Send(MakeKqpCompileServiceID(SelfId().NodeId()), ev.release(), 0, QueryState->QueryId,
             QueryState->KqpSessionSpan.GetTraceId());
+    }
+
+    // Starts loading the metadata of the bound and the fixed tables when the plan cache holds a generic
+    // plan for this text. The hit itself is decided in Handle(TEvBoundPlanMetadata). False means the
+    // query goes to the compile service right away.
+    bool TryBindGenericPlan(const TMaybe<TKqpQueryId>& query) {
+        if (!query || !AppData()->FeatureFlags.GetEnableFdwTempTableCache()) {
+            return false;
+        }
+        if (QueryState->GetAction() != NKikimrKqp::QUERY_ACTION_EXECUTE || QueryState->GetCollectDiagnostics()
+            || !QueryState->GetQueryKeepInCache() || QueryState->IsWarmupCompilation_) {
+            return false;
+        }
+        const auto& settings = query->Settings();
+        if (settings.Syntax != Ydb::Query::Syntax::SYNTAX_YQL_V1
+            || (settings.QueryType != NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY
+                && settings.QueryType != NKikimrKqp::QUERY_TYPE_SQL_GENERIC_CONCURRENT_QUERY)) {
+            return false;
+        }
+        const auto value = TTableBindings::ExtractPragmaValue(query->Text());
+        if (!value) {
+            return false;
+        }
+        TString error;
+        auto parsed = TTableBindings::Parse(*value, error);
+        if (!parsed) {
+            return false; // the compiler reports the malformed pragma
+        }
+        const bool newRbo = ShouldUseNewRBO(Settings.TableService, *query);
+        // The compile service stores the PG compatibility mode of the request in the same key field.
+        const TFdwGenericPlanKey textKey(query->CompilationContextKey(), QueryState->GetDisablePgCompatibility(),
+            QueryCache->GetConfigGeneration(), MakeFdwTextKey(newRbo, TTableBindings::StripFirstLine(query->Text())));
+        auto candidates = QueryCache->FindFdwPlansByText(textKey);
+        if (candidates.empty()) {
+            return false;
+        }
+
+        auto ev = std::make_shared<TEvSessionPrivate::TEvBoundPlanMetadata>();
+        ev->QueryId = QueryState->QueryId;
+        ev->Query = *query;
+        ev->Bindings = std::make_shared<const TTableBindings>(std::move(*parsed));
+        ev->Candidates = std::move(candidates);
+        ev->NewRbo = newRbo;
+
+        THashSet<TString> paths;
+        for (const auto& [_, physical] : ev->Bindings->Entries()) {
+            paths.insert(CanonizePath(physical));
+        }
+        bool withStats = false;
+        for (const auto& candidate : ev->Candidates) {
+            withStats = withStats || !candidate->Sizes.empty();
+            for (const auto& table : candidate->FixedTables) {
+                paths.insert(table.Path);
+            }
+        }
+        YDB_LOG_DEBUG("Looking up a generic plan for bound tables",
+            {"marker", "KQPSA"},
+            {"logPrefix", LogPrefix()},
+            {"candidates", ev->Candidates.size()},
+            {"tables", paths.size()});
+        // The loader navigates the scheme cache; the tables are checked against the plan on arrival.
+        auto loader = std::make_shared<TKqpTableMetadataLoader>(Settings.Cluster, TlsActivationContext->ActorSystem(), nullptr,
+            false, QueryState->TempTablesState, FederatedQuerySetup, QueryState->KqpSessionSpan.GetTraceId());
+        TVector<NThreading::TFuture<NYql::IKikimrGateway::TTableMetadataResult>> futures;
+        for (const auto& path : paths) {
+            futures.push_back(loader->LoadTableMetadata(Settings.Cluster, path,
+                NYql::IKikimrGateway::TLoadTableMetadataSettings().WithTableStats(withStats), Settings.Database, QueryState->UserToken));
+        }
+        NThreading::WaitExceptionOrAll(futures).Subscribe(
+            [actorSystem = TlsActivationContext->ActorSystem(), selfId = SelfId(), futures, loader, ev](const auto&) mutable {
+                auto out = std::make_unique<TEvSessionPrivate::TEvBoundPlanMetadata>();
+                out->QueryId = ev->QueryId;
+                out->Query = std::move(ev->Query);
+                out->Bindings = std::move(ev->Bindings);
+                out->Candidates = std::move(ev->Candidates);
+                out->NewRbo = ev->NewRbo;
+                for (auto& future : futures) {
+                    if (future.HasException()) {
+                        out->Failed = true;
+                        continue;
+                    }
+                    auto result = future.ExtractValue();
+                    if (!result.Success() || !result.Metadata) {
+                        out->Failed = true;
+                        continue;
+                    }
+                    out->Loaded[CanonizePath(result.Metadata->Name)] = result.Metadata;
+                    for (const auto& impl : result.Metadata->ImplTables) {
+                        for (auto table = impl; table; table = table->Next) {
+                            out->Loaded[CanonizePath(table->Name)] = table;
+                        }
+                    }
+                }
+                actorSystem->Send(selfId, out.release());
+            });
+        return true;
+    }
+
+    void Handle(TEvSessionPrivate::TEvBoundPlanMetadata::TPtr& ev) {
+        auto& msg = *ev->Get();
+        if (!QueryState || msg.QueryId != QueryState->QueryId || !QueryState->CompilationRunning) {
+            return; // an earlier request, already answered
+        }
+        auto txCtx = GetTxContextForCompilation();
+        NKqpProto::TKqpPhyQuery physical;
+        TFdwPlanPtr chosen;
+        TString reason = msg.Failed ? "metadata not loaded" : "no candidates";
+        if (!msg.Failed) {
+            for (const auto& candidate : msg.Candidates) {
+                if (BindFdwPlanOutsideCompiler(*candidate, *msg.Bindings, msg.Loaded, !candidate->Sizes.empty(), physical, reason)) {
+                    chosen = candidate;
+                    break;
+                }
+                physical.Clear();
+            }
+        }
+        if (!chosen) {
+            YDB_LOG_DEBUG("No generic plan fits the bound tables",
+                {"marker", "KQPSA"},
+                {"logPrefix", LogPrefix()},
+                {"reason", reason});
+            SendCompileRequest(std::move(msg.Query), txCtx);
+            return;
+        }
+
+        auto span = QueryState->KqpSessionSpan.CreateChild(TWilsonKqp::CompileActor, "Bind FDW plan");
+        auto prepared = std::make_unique<NKikimrKqp::TPreparedQuery>();
+        prepared->SetVersion(NKikimrKqp::TPreparedQuery::VERSION_PHYSICAL_V1);
+        prepared->SetText(QueryState->GetQuery());
+        *prepared->MutablePhysicalQuery() = std::move(physical);
+        const auto maxReadType = ExtractMostHeavyReadType(prepared->GetPhysicalQuery().GetQueryPlan());
+        auto compileResult = TKqpCompileResult::Make(CreateGuidAsString(), Ydb::StatusIds::SUCCESS, {}, maxReadType, {}, std::move(msg.Query));
+        auto holder = std::make_shared<TPreparedQueryHolder>(prepared.release(), AppData()->FunctionRegistry);
+        holder->SetUseKqpTasksGraphV2(Settings.TableService.GetUseKqpTasksGraphV2());
+        holder->MutableLlvmSettings().Fill(*Config, QueryState->GetType());
+        compileResult->PreparedQuery = holder;
+        compileResult->UsedNewRbo = msg.NewRbo;
+
+        // The bound plan is a compiled query of its own: the exact cache serves repeats of this text.
+        QueryCache->Insert(compileResult);
+        QueryCache->TouchFdwPlan(*chosen);
+        Counters->ReportFdwTempTablePlanHit(Settings.DbCounters);
+        span.Attribute("ydb.compile.fdw_temp_table_plan_hit", true);
+        span.EndOk();
+
+        QueryState->CompileStats = {};
+        QueryState->CompileStats.UsedNewRbo = msg.NewRbo;
+        YQL_ENSURE(QueryState->SaveAndCheckCompileResult(compileResult));
+        LWTRACK(KqpSessionQueryCompiled, QueryState->Orbit, TStringBuilder() << compileResult->Status);
+        compileResult->IncUsage();
+        // The plan was bound to metadata read a moment ago; the usual version check stays as the last word.
+        QueryState->ForceTableVersionCheck = true;
+        auto navigate = QueryState->BuildNavigateKeySet();
+        Send(MakeSchemeCacheID(), navigate.release(), 0, 0, QueryState->KqpSessionSpan.GetTraceId());
     }
 
     void CompileSplittedQuery() {
@@ -4316,6 +4501,7 @@ public:
                 // forgotten messages from previous aborted request
                 hFunc(TEvKqp::TEvCompileResponse, HandleNoop);
                 hFunc(TEvKqp::TEvSplitResponse, HandleNoop);
+                hFunc(TEvSessionPrivate::TEvBoundPlanMetadata, HandleNoop);
                 hFunc(TEvKqpExecuter::TEvTxResponse, HandleNoop);
                 hFunc(TEvKqpExecuter::TEvExecuterProgress, HandleNoop)
                 hFunc(TEvKqpExecuter::TEvCurrentExecutionStats, HandleNoop);
@@ -4375,6 +4561,7 @@ public:
                 // forgotten messages from previous aborted request
                 hFunc(TEvKqp::TEvCompileResponse, Handle);
                 hFunc(TEvKqp::TEvSplitResponse, Handle);
+                hFunc(TEvSessionPrivate::TEvBoundPlanMetadata, Handle);
                 hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, Handle);
 
                 // always come from WorkerActor
@@ -4413,6 +4600,7 @@ public:
                 // forgotten messages from previous aborted request
                 hFunc(TEvKqp::TEvCompileResponse, HandleNoop);
                 hFunc(TEvKqp::TEvSplitResponse, HandleNoop);
+                hFunc(TEvSessionPrivate::TEvBoundPlanMetadata, HandleNoop);
                 hFunc(NYql::NDq::TEvDq::TEvAbortExecution, HandleNoop);
                 hFunc(TEvKqpBuffer::TEvError, HandleCleanup);
                 hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, HandleNoop);

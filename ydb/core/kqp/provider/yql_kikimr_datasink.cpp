@@ -82,33 +82,46 @@ private:
     }
 
     TStatus HandleCreateTable(TKiCreateTable node, TExprContext& ctx) override {
-        Y_UNUSED(ctx);
-
         auto cluster = node.DataSink().Cluster();
         auto table = node.Table();
 
+        if (!RejectBoundTable(node.Pos(), table, ctx)) {
+            return TStatus::Error;
+        }
         SessionCtx->Tables().GetOrAddTable(TString(cluster), SessionCtx->GetDatabase(), TString(table));
         return TStatus::Ok;
     }
 
     TStatus HandleAlterTable(TKiAlterTable node, TExprContext& ctx) override {
-        Y_UNUSED(ctx);
-
         auto cluster = node.DataSink().Cluster();
         auto table = node.Table();
 
+        if (!RejectBoundTable(node.Pos(), table, ctx)) {
+            return TStatus::Error;
+        }
         SessionCtx->Tables().GetOrAddTable(TString(cluster), SessionCtx->GetDatabase(), TString(table));
         return TStatus::Ok;
     }
 
     TStatus HandleDropTable(TKiDropTable node, TExprContext& ctx) override {
-        Y_UNUSED(ctx);
-
         auto cluster = node.DataSink().Cluster();
         auto table = node.Table();
 
+        if (!RejectBoundTable(node.Pos(), table, ctx)) {
+            return TStatus::Error;
+        }
         SessionCtx->Tables().GetOrAddTable(TString(cluster), SessionCtx->GetDatabase(), TString(table));
         return TStatus::Ok;
+    }
+
+    // Table bindings describe data access only: a scheme operation on a logical name has no table to act on.
+    bool RejectBoundTable(TPositionHandle pos, TStringBuf table, TExprContext& ctx) const {
+        if (!SessionCtx->Tables().IsBoundPath(table)) {
+            return true;
+        }
+        ctx.AddError(TIssue(ctx.GetPosition(pos), TStringBuilder()
+            << "Scheme operations are not supported for bound table name: " << table));
+        return false;
     }
 
     TStatus HandleAnalyze(TKiAnalyzeTable node, TExprContext& ctx) override {

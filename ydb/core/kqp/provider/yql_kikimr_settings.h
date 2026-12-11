@@ -1,5 +1,6 @@
 #pragma once
 
+#include <ydb/core/kqp/common/simple/table_bindings.h>
 #include <ydb/core/kqp/opt/cbo/cbo_optimizer_new.h>
 #include <ydb/core/protos/feature_flags.pb.h>
 #include <ydb/core/protos/kqp_physical.pb.h>
@@ -88,6 +89,8 @@ public:
 
     NCommon::TConfSetting<TString, Static> OptOverrideStatistics;
     NCommon::TConfSetting<NKikimr::NKqp::TOptimizerHints, Static> OptimizerHints;
+    // Logical table names of this request bound to physical paths; see TTableBindings.
+    NCommon::TConfSetting<NKikimr::NKqp::TTableBindings, Static> TableBindings;
 
     /* Disable optimizer rules */
     NCommon::TConfSetting<bool, Static> OptDisableTopSort;

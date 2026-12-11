@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ydb/core/kqp/common/simple/fdw_plan.h>
+#include <ydb/core/kqp/common/simple/table_bindings.h>
 
 #include "yql_kikimr_gateway.h"
 
@@ -268,7 +269,7 @@ public:
 
     void Reset() {
         Tables.clear();
-        FdwPoolNames.clear();
+        Bindings.reset();
         FdwSlots.clear();
     }
 
@@ -276,16 +277,23 @@ public:
         TempTablesState = std::move(tempTablesState);
     }
 
-    // PostgreSQL FDW pool tables are compiled under slot names. The loader fetches the real table
-    // and stores it under the slot, BindFdwSlots renames the metadata back before the physical
-    // build, and lookups by real path keep finding the slot entries.
-    void SetFdwPoolNames(TVector<TString> poolNames) {
-        FdwPoolNames = std::move(poolNames);
+    // Bound tables are compiled under their logical names (TTableBindings). The loader fetches the
+    // physical table and stores it under the logical name, BindFdwSlots renames the metadata back
+    // before the physical build, and lookups by physical path keep finding the logical entries.
+    void SetBindings(NKikimr::NKqp::TTableBindings::TPtr bindings) {
+        Bindings = std::move(bindings);
+    }
+    const NKikimr::NKqp::TTableBindings* GetBindings() const {
+        return Bindings.get();
     }
     bool HasFdwSlots() const {
         return !FdwSlots.empty();
     }
-    // Real path of a slot path or of a table under it; any other path unchanged.
+    // True for a logical name or a path under it.
+    bool IsBoundPath(TStringBuf path) const {
+        return Bindings && Bindings->IsBound(path);
+    }
+    // Physical path of a logical name or of a table under it; any other path unchanged.
     TString ResolveFdwSlotPath(TStringBuf path) const;
     void RecordFdwSlot(const TString& slotPath, const TString& realPath);
     void BindFdwSlots();
@@ -295,8 +303,8 @@ private:
 
     THashMap<std::pair<TString, TString>, TKikimrTableDescription> Tables;
     NKikimr::NKqp::TKqpTempTablesState::TConstPtr TempTablesState;
-    TVector<TString> FdwPoolNames;
-    THashMap<TString, TString> FdwSlots; // canonical real path -> slot key
+    NKikimr::NKqp::TTableBindings::TPtr Bindings;
+    THashMap<TString, TString> FdwSlots; // canonical physical path -> logical key
 
     THashMap<TString, TString> IndexTableToMainTable;
 };

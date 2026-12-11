@@ -99,6 +99,14 @@ TKikimrConfiguration::TKikimrConfiguration() {
     REGISTER_SETTING(*this, OptEnableOlapProvideComputeSharding);
     REGISTER_SETTING(*this, OptOverrideStatistics);
     REGISTER_SETTING(*this, OptimizerHints).Parser([](const TString& v) { return NKikimr::NKqp::TOptimizerHints::Parse(v); });
+    REGISTER_SETTING(*this, TableBindings).Parser([](const TString& v) {
+        TString error;
+        auto bindings = NKikimr::NKqp::TTableBindings::Parse(v, error);
+        if (!bindings) {
+            throw yexception() << error;
+        }
+        return *bindings;
+    });
     REGISTER_SETTING(*this, OptShuffleElimination);
     REGISTER_SETTING(*this, OptShuffleEliminationWithMap);
     REGISTER_SETTING(*this, OptShuffleEliminationForAggregation);

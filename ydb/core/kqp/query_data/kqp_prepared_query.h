@@ -168,7 +168,7 @@ private:
     YDB_READONLY(bool, DisableLlvmForUdfStages, false);
     YDB_READONLY_DEF(std::optional<bool>, UseLlvmExternalDirective);
 public:
-    void Fill(TIntrusivePtr<NYql::TKikimrConfiguration> config, const NKikimrKqp::EQueryType qType);
+    void Fill(const NYql::TKikimrConfiguration& config, const NKikimrKqp::EQueryType qType);
 
     bool GetUseLlvm(const NYql::NDqProto::TProgram::TSettings& kqpSettingsProto) const;
 };

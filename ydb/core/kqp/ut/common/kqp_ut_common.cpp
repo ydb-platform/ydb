@@ -828,6 +828,23 @@ void CompareYson(const TString& expected, const TString& actual, const TString& 
     UNIT_ASSERT_VALUES_EQUAL_C(ReformatYson(expected), ReformatYson(actual), message);
 }
 
+TString BindTables(const TVector<TString>& physicalPaths) {
+    if (physicalPaths.empty()) {
+        return {};
+    }
+    TStringBuilder line;
+    line << "PRAGMA ydb.TableBindings = '{";
+    for (size_t i = 0; i < physicalPaths.size(); ++i) {
+        line << (i ? "," : "") << "\"__ydb_bind/" << i << "\":\"" << physicalPaths[i] << "\"";
+    }
+    line << "}';\n";
+    return line;
+}
+
+TString BoundTable(size_t n) {
+    return TStringBuilder() << "`__ydb_bind/" << n << "`";
+}
+
 void CompareYsonUnordered(const TString& expected, const TString& actual, const TString& message) {
     UNIT_ASSERT_VALUES_EQUAL_C(
         ReformatYson(SortYsonList(expected)),

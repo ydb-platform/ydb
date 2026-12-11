@@ -108,6 +108,18 @@ public:
     bool Insert(const std::shared_ptr<const TFdwGenericPlan>& plan);
     TFdwPlanFuture FindOrStartFdwBuild(const TFdwGenericPlanKey& key, const TVector<TFdwTableSize>& sizes, TFdwPlanBuild& build);
     void EraseIfCurrent(const TFdwGenericPlan& candidate);
+    // Every generic plan compiled from this text, whatever the schemas of its tables were. The caller
+    // picks the one whose signature fits its own tables and promotes it with TouchFdwPlan.
+    TVector<TFdwPlanPtr> FindFdwPlansByText(const TFdwGenericPlanKey& textKey);
+    void TouchFdwPlan(const TFdwGenericPlan& plan);
+
+    // The compile service bumps it on every table service config change; keys of generic plans carry it.
+    ui64 GetConfigGeneration() const {
+        return AtomicGet(ConfigGeneration);
+    }
+    void SetConfigGeneration(ui64 generation) {
+        AtomicSet(ConfigGeneration, generation);
+    }
 
     TKqpCompileResult::TConstPtr FindByQuery(const TKqpQueryId& query, bool promote) {
         TGuard<TAdaptiveLock> guard(Lock);
@@ -205,6 +217,8 @@ private:
         NThreading::TPromise<TFdwPlanPtr> Result;
     };
     THashMap<TFdwGenericPlanKey, TVector<std::shared_ptr<TPendingFdwPlan>>> PendingFdwPlans;
+    THashMap<TFdwGenericPlanKey, TVector<TFdwPlanPtr>> FdwPlansByText; // text key -> entries of Index
+    TAtomic ConfigGeneration = 0;
     TList List;
     THashSet<TItem, TItem::THash> Index;
     THashMap<TKqpQueryId, TString, THash<TKqpQueryId>> QueryIndex;
@@ -257,6 +271,9 @@ bool HasTempTablesNameClashes(
     TKqpCompileResult::TConstPtr compileResult,
     TKqpTempTablesState::TConstPtr tempTablesState,
     bool withSessionId = false);
+
+// Whether a query of this shape compiles with the new RBO; the compile actor and the session actor agree.
+bool ShouldUseNewRBO(const NKikimrConfig::TTableServiceConfig& config, const TKqpQueryId& queryId);
 
 IActor* CreateKqpCompileService(
     TKqpQueryCachePtr queryCache,

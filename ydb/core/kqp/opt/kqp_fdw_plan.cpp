@@ -15,6 +15,9 @@
 #include <yql/essentials/utils/log/log.h>
 #include <util/generic/algorithm.h>
 #include <util/stream/str.h>
+
+#include <functional>
+#include <memory>
 #include <util/string/cast.h>
 #include <util/ysaveload.h>
 
@@ -25,13 +28,14 @@ using namespace NYql;
 using namespace NYql::NNodes;
 
 // Only logical tables have numbered slots. An index is identified within its owning slot by name.
-struct TTableBindings {
+struct TSlotTables {
     struct TPhysicalTable {
         const TKikimrTableMetadata* Metadata;
         size_t Owner;
         TString IndexName;
         TString RealPath;
         bool Fixed;
+        TString SlotPath; // the path of the table in the generic plan
     };
 
     TVector<TIntrusivePtr<TKikimrTableMetadata>> Roots;
@@ -47,7 +51,7 @@ struct TTableBindings {
 constexpr size_t MaxFdwGenericPlanBytes = 256 * 1024;
 
 bool DescribeTable(const TKikimrTableMetadata& meta, bool fixed, bool immutable, bool compareStatistics,
-        TStringOutput& out, TVector<TFdwTableSize>& sizes, TTypeAnnotationContext& types) {
+        TStringOutput& out, TVector<TFdwTableSize>& sizes, const TTypeAnnotationContext* types) {
     if (!meta.DoesExist || meta.Kind != EKikimrTableKind::Datashard || meta.TableType != ETableType::Table
         || meta.StoreType != EStoreType::Row || meta.Temporary || !meta.SysView.empty()
         || !meta.Attributes.empty() || meta.WritesToTableAreDisabled) {
@@ -56,8 +60,13 @@ bool DescribeTable(const TKikimrTableMetadata& meta, bool fixed, bool immutable,
     if (compareStatistics && !meta.MultiColumnStatistics.empty()) {
         return false;
     }
-    auto stats = types.ColumnStatisticsByTableName.find(meta.Name);
-    const auto* columnStats = compareStatistics && stats != types.ColumnStatisticsByTableName.end() ? stats->second.Get() : nullptr;
+    const auto* columnStats = [&]() -> decltype(types->ColumnStatisticsByTableName.begin()->second.Get()) {
+        if (!compareStatistics || !types) {
+            return nullptr;
+        }
+        const auto stats = types->ColumnStatisticsByTableName.find(meta.Name);
+        return stats == types->ColumnStatisticsByTableName.end() ? nullptr : stats->second.Get();
+    }();
     if (columnStats && !columnStats->MultiData.empty()) {
         return false;
     }
@@ -96,66 +105,132 @@ bool DescribeTable(const TKikimrTableMetadata& meta, bool fixed, bool immutable,
     return true;
 }
 
+// Describes a bound table with its indexes. Called by the compiler for its slots and by the session
+// actor for a plan found by text, so both must see the same bytes for the same table shape.
+bool DescribeBoundTableImpl(const TKikimrTableMetadata& root, bool compareStatistics, const TTypeAnnotationContext* types,
+        TStringOutput& out, TVector<TFdwTableSize>& sizes, const std::function<bool(const TKikimrTableMetadata&, const TString&)>& onTable) {
+    if (root.IsIndexImplTable || root.ImplTables.size() != root.Indexes.size()) {
+        return false;
+    }
+    if (!DescribeTable(root, /*fixed=*/false, /*immutable=*/false, compareStatistics, out, sizes, types) || !onTable(root, {})) {
+        return false;
+    }
+    ::Save(&out, root.Indexes.size());
+    for (size_t i = 0; i < root.Indexes.size(); ++i) {
+        const auto& index = root.Indexes[i];
+        auto impl = root.ImplTables[i];
+        using EType = TIndexDescription::EType;
+        if ((index.Type != EType::GlobalSync && index.Type != EType::GlobalAsync && index.Type != EType::GlobalSyncUnique)
+            || index.State != TIndexDescription::EIndexState::Ready || !impl || impl->Next) {
+            return false;
+        }
+        NKikimrKqp::TIndexDescriptionProto proto;
+        index.ToMessage(&proto);
+        proto.ClearPathOwnerId();
+        proto.ClearLocalPathId();
+        proto.ClearSchemaVersion();
+        ::Save(&out, TString(proto.SerializeAsString()));
+        if (!DescribeTable(*impl, /*fixed=*/false, /*immutable=*/false, compareStatistics, out, sizes, types) || !onTable(*impl, index.Name)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+bool DescribeBoundTable(const TKikimrTableMetadata& root, bool compareStatistics, TStringOutput& out, TVector<TFdwTableSize>& sizes) {
+    return DescribeBoundTableImpl(root, compareStatistics, nullptr, out, sizes, [](const TKikimrTableMetadata&, const TString&) { return true; });
+}
+
+namespace {
+
+// Bound tables first, in the order of their logical names, then the fixed ones by path: the session
+// actor computes the bound part without knowing which fixed tables the query reads.
 bool DescribeSlots(const TFdwPlanRequest& request, TKikimrSessionContext& session, const TString& cluster,
-        TTableBindings& tables, TString& signature, TVector<TFdwTableSize>& sizes, TTypeAnnotationContext& types) {
+        TSlotTables& tables, TString& boundSignature, TString& fixedSignature, TVector<TFdwFixedTable>& fixedTables,
+        TVector<TFdwTableSize>& sizes, TTypeAnnotationContext& types) {
     const auto& loaded = session.Tables().GetTables();
     // At level 3 and above large changes in estimates can change the best join strategy.
     const bool compareStatistics = session.Config().CostBasedOptimizationLevel.Get()
         .GetOrElse(session.Config().GetDefaultCostBasedOptimizationLevel()) >= 3;
-    TStringOutput out(signature);
-    THashSet<TString> physicalIds;
+    TVector<TString> bound, fixed;
     for (const auto& path : request.Paths) {
+        (session.Tables().ResolveFdwSlotPath(path) == path ? fixed : bound).push_back(path);
+    }
+    // Logical names sort the same way as the slot paths, which share one prefix.
+    Sort(bound);
+    Sort(fixed);
+    TStringOutput boundOut(boundSignature);
+    TStringOutput fixedOut(fixedSignature);
+    THashSet<TString> physicalIds;
+    const auto find = [&](const TString& path) {
         const auto it = FindIf(loaded, [&](const auto& entry) {
             return entry.first.first == cluster && CanonizePath(entry.first.second) == path;
         });
-        if (it == loaded.end() || !it->second.Metadata) {
-            return false;
-        }
-        const auto& root = *it->second.Metadata;
-        if (CanonizePath(root.Name) != path || root.IsIndexImplTable || root.ImplTables.size() != root.Indexes.size()) {
+        return it == loaded.end() || !it->second.Metadata || CanonizePath(it->second.Metadata->Name) != path ? loaded.end() : it;
+    };
+    for (const auto& path : bound) {
+        const auto it = find(path);
+        if (it == loaded.end()) {
             return false;
         }
         const size_t slot = tables.Roots.size();
         tables.Roots.push_back(it->second.Metadata);
-        const auto realPath = session.Tables().ResolveFdwSlotPath(path);
-        const bool fixed = realPath == path || !IsFdwTablePath(realPath);
-        // Keep the slot's identity in the key even when the optimizer refers to it only by ordinal.
-        ::Save(&out, path);
-        auto add = [&](const TKikimrTableMetadata& meta, const TString& indexName, const TString& loadedPath) {
+        const auto* bindings = session.Tables().GetBindings();
+        const TMaybe<TString> logical = bindings ? bindings->LogicalNameOf(path) : TMaybe<TString>();
+        if (!logical) {
+            return false;
+        }
+        ::Save(&boundOut, *logical);
+        const auto record = [&](const TKikimrTableMetadata& meta, const TString& indexName) {
             // Two differently spelled slots can resolve to the same table in just one request.
             const auto real = session.Tables().ResolveFdwSlotPath(meta.Name);
             tables.SlotByRealPath.emplace(real, meta.Name);
             return physicalIds.insert(meta.PathId.ToString()).second
-                && tables.ByPath.emplace(meta.Name, TTableBindings::TPhysicalTable{
-                    &meta, slot, indexName, session.Tables().ResolveFdwSlotPath(meta.Name), fixed}).second
-                && DescribeTable(meta, fixed, session.Tables().IsTableImmutable(cluster, loadedPath),
-                    compareStatistics, out, sizes, types);
+                && tables.ByPath.emplace(meta.Name, TSlotTables::TPhysicalTable{&meta, slot, indexName, real, false, meta.Name}).second;
         };
-        if (!add(root, {}, it->first.second)) {
+        if (!DescribeBoundTableImpl(*it->second.Metadata, compareStatistics, &types, boundOut, sizes, record)) {
             return false;
         }
-        ::Save(&out, root.Indexes.size());
+        // The compiler registers the index tables under their own names as well.
+        for (const auto& impl : it->second.Metadata->ImplTables) {
+            const auto* desc = impl ? loaded.FindPtr(std::make_pair(cluster, impl->Name)) : nullptr;
+            if (!desc || desc->Metadata.Get() != impl.Get()) {
+                return false;
+            }
+        }
+    }
+    for (const auto& path : fixed) {
+        const auto it = find(path);
+        if (it == loaded.end()) {
+            return false;
+        }
+        const auto& root = *it->second.Metadata;
+        if (root.IsIndexImplTable || root.ImplTables.size() != root.Indexes.size()) {
+            return false;
+        }
+        const size_t slot = tables.Roots.size();
+        tables.Roots.push_back(it->second.Metadata);
+        ::Save(&fixedOut, path);
+        const auto record = [&](const TKikimrTableMetadata& meta, const TString& indexName, const TString& loadedPath) {
+            tables.SlotByRealPath.emplace(meta.Name, meta.Name);
+            fixedTables.push_back({CanonizePath(meta.Name), meta.PathId.OwnerId(), meta.PathId.TableId(), meta.SchemaVersion});
+            return physicalIds.insert(meta.PathId.ToString()).second
+                && tables.ByPath.emplace(meta.Name, TSlotTables::TPhysicalTable{&meta, slot, indexName, meta.Name, true, meta.Name}).second
+                && DescribeTable(meta, true, session.Tables().IsTableImmutable(cluster, loadedPath), compareStatistics, fixedOut, sizes, &types);
+        };
+        if (!record(root, {}, it->first.second)) {
+            return false;
+        }
+        ::Save(&fixedOut, root.Indexes.size());
         for (size_t i = 0; i < root.Indexes.size(); ++i) {
-            const auto& index = root.Indexes[i];
-            auto impl = root.ImplTables[i];
-            if (!fixed) {
-                using EType = TIndexDescription::EType;
-                if ((index.Type != EType::GlobalSync && index.Type != EType::GlobalAsync && index.Type != EType::GlobalSyncUnique)
-                    || index.State != TIndexDescription::EIndexState::Ready || !impl || impl->Next) {
-                    return false;
-                }
-            }
             NKikimrKqp::TIndexDescriptionProto proto;
-            index.ToMessage(&proto);
-            if (!fixed) {
-                proto.ClearPathOwnerId();
-                proto.ClearLocalPathId();
-                proto.ClearSchemaVersion();
-            }
-            ::Save(&out, TString(proto.SerializeAsString()));
-            for (; impl; impl = impl->Next) {
+            root.Indexes[i].ToMessage(&proto);
+            ::Save(&fixedOut, TString(proto.SerializeAsString()));
+            for (auto impl = root.ImplTables[i]; impl; impl = impl->Next) {
                 const auto* desc = loaded.FindPtr(std::make_pair(cluster, impl->Name));
-                if (!desc || desc->Metadata.Get() != impl.Get() || !add(*impl, index.Name, impl->Name)) {
+                if (!desc || desc->Metadata.Get() != impl.Get() || !record(*impl, root.Indexes[i].Name, impl->Name)) {
                     return false;
                 }
             }
@@ -165,7 +240,7 @@ bool DescribeSlots(const TFdwPlanRequest& request, TKikimrSessionContext& sessio
 }
 
 // Only FDW tables get slots. Keep every other KqpTable bound to its original path, ID and version.
-TExprNode::TPtr NormalizeTables(TExprNode::TPtr graph, const TTableBindings& tables, TExprContext& ctx) {
+TExprNode::TPtr NormalizeTables(TExprNode::TPtr graph, const TSlotTables& tables, TExprContext& ctx) {
     TNodeOnNodeOwnedMap replace;
     bool valid = true;
     VisitExpr(graph, [&](const TExprNode::TPtr& node) {
@@ -200,7 +275,7 @@ TExprNode::TPtr NormalizeTables(TExprNode::TPtr graph, const TTableBindings& tab
     return ctx.ReplaceNodes(std::move(graph), replace);
 }
 
-TExprNode::TPtr BindFdwGenericPlan(const TFdwGenericPlan& plan, const TTableBindings& tables, TPositionHandle pos, TExprContext& ctx) {
+TExprNode::TPtr BindFdwGenericPlan(const TFdwGenericPlan& plan, const TSlotTables& tables, TPositionHandle pos, TExprContext& ctx) {
     auto graph = DeserializeGraph(pos, plan.Graph, ctx);
     if (!graph) {
         return {};
@@ -222,10 +297,18 @@ TExprNode::TPtr BindFdwGenericPlan(const TFdwGenericPlan& plan, const TTableBind
 
 // All native physical table operands (including index tables in sinks) have this
 // message type. Walk populated messages only; external provider payloads are opaque.
-bool BindPhysicalTables(google::protobuf::Message& message, const TTableBindings& tables, bool bind) {
+using TPhysicalTableResolver = std::function<const TSlotTables::TPhysicalTable*(TStringBuf path)>;
+
+bool BindPhysicalTables(google::protobuf::Message& message, const TPhysicalTableResolver& find, bool bind);
+
+bool BindPhysicalTables(google::protobuf::Message& message, const TSlotTables& tables, bool bind) {
+    return BindPhysicalTables(message, [&](TStringBuf path) { return tables.Find(path); }, bind);
+}
+
+bool BindPhysicalTables(google::protobuf::Message& message, const TPhysicalTableResolver& find, bool bind) {
     if (message.GetDescriptor() == NKqpProto::TKqpPhyTableId::descriptor()) {
         auto& table = static_cast<NKqpProto::TKqpPhyTableId&>(message);
-        const auto* ref = tables.Find(table.GetPath());
+        const auto* ref = find(table.GetPath());
         if (!ref) {
             return false;
         }
@@ -242,7 +325,7 @@ bool BindPhysicalTables(google::protobuf::Message& message, const TTableBindings
                     return false;
                 }
                 table.Clear();
-                table.SetPath(tables.SlotByRealPath.at(ref->RealPath));
+                table.SetPath(ref->SlotPath);
             }
         }
         return true;
@@ -259,11 +342,11 @@ bool BindPhysicalTables(google::protobuf::Message& message, const TTableBindings
         }
         if (field->is_repeated()) {
             for (int i = 0; i < reflection->FieldSize(message, field); ++i) {
-                if (!BindPhysicalTables(*reflection->MutableRepeatedMessage(&message, field, i), tables, bind)) {
+                if (!BindPhysicalTables(*reflection->MutableRepeatedMessage(&message, field, i), find, bind)) {
                     return false;
                 }
             }
-        } else if (!BindPhysicalTables(*reflection->MutableMessage(&message, field), tables, bind)) {
+        } else if (!BindPhysicalTables(*reflection->MutableMessage(&message, field), find, bind)) {
             return false;
         }
     }
@@ -347,16 +430,10 @@ bool BuildFdwPlanKey(TKikimrQueryContext& query, const TKiDataQueryBlocks& block
     })) {
         return false;
     }
-    // MiniKQL may embed any source location in the executable. Include the
-    // template's positions in the key so the cached literals are valid on a hit.
-    auto key = SerializeGraph(*program, ctx, TSerializedExprGraphComponents::Positions);
-    if (key.size() > 65536) {
-        YQL_CLOG(DEBUG, ProviderKqp) << "FDW generic plan skipped: YQL key exceeds 64 KiB";
-        return false;
-    }
-    auto& request = query.FdwPlan;
-    request->Paths = std::move(paths);
-    request->Key = std::move(key);
+    Y_UNUSED(ctx);
+    // The text below the bindings line identifies the program: the translator is deterministic, and
+    // the bindings line stands alone, so it moves no source positions that MiniKQL may embed.
+    query.FdwPlan->Paths = std::move(paths);
     return true;
 }
 
@@ -387,14 +464,111 @@ TAutoPtr<NYql::IGraphTransformer> CreateKqpBindFdwSlotsTransformer(TIntrusivePtr
     }).Release();
 }
 
+bool BindFdwPlanOutsideCompiler(const TFdwGenericPlan& plan, const TTableBindings& bindings, const TFdwLoadedTables& loaded,
+        bool compareStatistics, NKqpProto::TKqpPhyQuery& physical, TString& reason) {
+    // The bound tables, in the order of their logical names, must describe the same bytes as the plan.
+    TString signature;
+    TStringOutput out(signature);
+    TVector<TFdwTableSize> sizes;
+    for (const auto& [logical, physicalPath] : bindings.Entries()) {
+        const auto* meta = loaded.FindPtr(CanonizePath(physicalPath));
+        if (!meta || !*meta || !(*meta)->DoesExist) {
+            reason = TStringBuilder() << "no metadata for " << physicalPath;
+            return false;
+        }
+        ::Save(&out, logical);
+        if (!DescribeBoundTable(**meta, compareStatistics, out, sizes)) {
+            reason = TStringBuilder() << "unsupported table " << physicalPath;
+            return false;
+        }
+    }
+    if (signature != plan.BoundSignature) {
+        reason = "schema differs";
+        return false;
+    }
+    // Sizes of the bound tables come first; the fixed tables are the same objects as before.
+    if (sizes.size() > plan.Sizes.size()
+        || !std::equal(sizes.begin(), sizes.end(), plan.Sizes.begin(), [](const TFdwTableSize& a, const TFdwTableSize& b) { return a.Fits(b); })) {
+        reason = "sizes differ";
+        return false;
+    }
+    THashMap<TString, const TFdwFixedTable*> fixed;
+    for (const auto& table : plan.FixedTables) {
+        const auto* meta = loaded.FindPtr(table.Path);
+        if (!meta || !*meta || (*meta)->PathId.OwnerId() != table.OwnerId || (*meta)->PathId.TableId() != table.TableId
+            || (*meta)->SchemaVersion != table.SchemaVersion) {
+            reason = TStringBuilder() << "fixed table changed: " << table.Path;
+            return false;
+        }
+        fixed.emplace(table.Path, &table);
+    }
+    if (!physical.ParseFromString(plan.PhysicalQuery)) {
+        reason = "plan does not parse";
+        return false;
+    }
+    // Physical tables of the plan are named by slot path; their metadata is found by the physical path.
+    TVector<std::unique_ptr<TSlotTables::TPhysicalTable>> refs;
+    THashMap<TString, const TSlotTables::TPhysicalTable*> byPath;
+    const auto find = [&](TStringBuf path) -> const TSlotTables::TPhysicalTable* {
+        if (const auto* known = byPath.FindPtr(path)) {
+            return *known;
+        }
+        const bool bound = bindings.IsBound(path);
+        const auto real = bound ? bindings.Resolve(path) : TString(path);
+        const auto* meta = loaded.FindPtr(CanonizePath(real));
+        if (!meta || !*meta || (!bound && !fixed.contains(CanonizePath(real)))) {
+            return nullptr;
+        }
+        refs.push_back(std::make_unique<TSlotTables::TPhysicalTable>(
+            TSlotTables::TPhysicalTable{meta->Get(), 0, {}, real, !bound, TString(path)}));
+        return byPath.emplace(TString(path), refs.back().get()).first->second;
+    };
+    if (!BindPhysicalTables(physical, find, /*bind=*/true)) {
+        reason = "plan names a table outside the bindings";
+        return false;
+    }
+    physical.ClearTableInfos();
+    for (auto& op : *physical.MutableTableOps()) {
+        const auto* ref = find(op.GetTable());
+        if (!ref) {
+            reason = TStringBuilder() << "operation on an unknown table " << op.GetTable();
+            return false;
+        }
+        op.SetTable(ref->RealPath);
+        TKikimrTableDescription desc;
+        desc.Metadata = TKikimrTableMetadataPtr(const_cast<TKikimrTableMetadata*>(ref->Metadata));
+        TableDescriptionToTableInfo(desc, static_cast<TYdbOperation>(op.GetOperation()), *physical.MutableTableInfos());
+    }
+    // Public result names and diagnostic texts speak about the physical tables.
+    const auto render = [&](TString* text) {
+        if (text->Contains(TTableBindings::Prefix)) {
+            *text = bindings.Render(*text);
+        }
+    };
+    for (auto& binding : *physical.MutableResultBindings()) {
+        for (auto& column : *binding.MutableResultSetMeta()->Mutablecolumns()) {
+            render(column.Mutablename());
+        }
+    }
+    render(physical.MutableQueryAst());
+    render(physical.MutableQueryPlan());
+    for (auto& tx : *physical.MutableTransactions()) {
+        render(tx.MutablePlan());
+    }
+    return true;
+}
+
 TAutoPtr<NYql::IGraphTransformer> WrapFdwPhysicalPlan(TAutoPtr<NYql::IGraphTransformer> prepare, TAutoPtr<NYql::IGraphTransformer> annotateBoundPlan,
         TIntrusivePtr<TKikimrSessionContext> session, const TString& cluster, TTypeAnnotationContext& types,
         TKqlTransformContext& transform, bool newRbo) {
     auto request = session->Query().FdwPlan;
     struct TSlotState {
-        TTableBindings Tables;
+        TSlotTables Tables;
         TVector<TFdwTableSize> Sizes;
+        TString BoundSignature;
+        TVector<TFdwFixedTable> FixedTables;
         std::optional<TFdwGenericPlanKey> Key;
+        std::optional<TFdwGenericPlanKey> TextKey;
     };
     auto state = std::make_shared<TSlotState>();
     auto lookup = [request, state, session, cluster, &types, newRbo](const TExprNode::TPtr& input, TExprContext& ctx) -> TFdwPlanFuture {
@@ -403,26 +577,25 @@ TAutoPtr<NYql::IGraphTransformer> WrapFdwPhysicalPlan(TAutoPtr<NYql::IGraphTrans
         request->Reused = false;
         state->Tables = {};
         state->Sizes.clear();
-        TString schemas;
+        state->BoundSignature.clear();
+        state->FixedTables.clear();
+        TString fixedSignature;
         state->Key.reset();
-        if (!DescribeSlots(*request, *session, cluster, state->Tables, schemas, state->Sizes, types)) {
+        state->TextKey.reset();
+        if (!DescribeSlots(*request, *session, cluster, state->Tables, state->BoundSignature, fixedSignature, state->FixedTables, state->Sizes, types)) {
             YQL_CLOG(DEBUG, ProviderKqp) << "FDW generic plan skipped: unsupported table metadata";
             return {};
         }
         // Earlier passes may have folded input expressions. Reuse only the same optimizer input.
-        auto normalized = NormalizeTables(input, state->Tables, ctx);
-        if (!normalized) {
+        if (!NormalizeTables(input, state->Tables, ctx)) {
             YQL_CLOG(DEBUG, ProviderKqp) << "FDW generic plan skipped: optimizer input has an unrecognized table reference";
             return {};
         }
-        const auto inputGraph = SerializeGraph(*normalized, ctx, TSerializedExprGraphComponents::Positions);
-        if (inputGraph.empty() || inputGraph.size() + schemas.size() > MaxFdwGenericPlanBytes) {
-            YQL_CLOG(DEBUG, ProviderKqp) << "FDW generic plan skipped: unsupported or oversized optimizer input";
-            return {};
-        }
+        state->TextKey.emplace(request->QueryContext, request->DisablePgCompatibility, request->ConfigGeneration,
+            MakeFdwTextKey(newRbo, request->LogicalText));
         TString key;
         TStringOutput out(key);
-        ::SaveMany(&out, newRbo, request->Key, inputGraph, schemas);
+        ::SaveMany(&out, newRbo, request->LogicalText, state->BoundSignature, fixedSignature);
         state->Key.emplace(request->QueryContext, request->DisablePgCompatibility, request->ConfigGeneration, std::move(key));
         if (!request->Lookup) {
             return {};
@@ -482,10 +655,15 @@ TAutoPtr<NYql::IGraphTransformer> WrapFdwPhysicalPlan(TAutoPtr<NYql::IGraphTrans
         if (!normalized) {
             return IGraphTransformer::TStatus::Ok;
         }
-        auto plan = std::make_shared<TFdwGenericPlan>(TFdwGenericPlan{
-            *state->Key, SerializeGraph(*normalized, ctx, TSerializedExprGraphComponents::Positions), state->Sizes, {}, {}});
+        auto plan = std::make_shared<TFdwGenericPlan>(TFdwGenericPlan{*state->Key, *state->TextKey, state->BoundSignature,
+            state->FixedTables, SerializeGraph(*normalized, ctx, TSerializedExprGraphComponents::Positions), state->Sizes, {}, {}});
         NKqpProto::TKqpPhyQuery physical(compiled);
-        physical.ClearTableOps();
+        // Operations keep their slot names; the table infos are rebuilt from the bound metadata.
+        for (auto& op : *physical.MutableTableOps()) {
+            if (const auto* slot = state->Tables.SlotByRealPath.FindPtr(op.GetTable())) {
+                op.SetTable(*slot);
+            }
+        }
         physical.ClearTableInfos();
         for (auto& tx : *physical.MutableTransactions()) {
             for (auto& stage : *tx.MutableStages()) {

@@ -1,6 +1,8 @@
 #include "kqp_compile_service.h"
 #include "helpers/kqp_compile_service_helpers.h"
 
+#include <ydb/core/kqp/common/simple/table_bindings.h>
+
 #include <ydb/core/kqp/tracing/kqp_trace_flow.h>
 #include <ydb/core/kqp/tracing/kqp_query_rendering.h>
 #include <ydb/core/actorlib_impl/long_timer.h>
@@ -531,6 +533,7 @@ private:
 
             QueryCache->Clear();
             ++ConfigGeneration;
+            QueryCache->SetConfigGeneration(ConfigGeneration);
         }
 
         TableServiceConfig.Swap(event.MutableConfig()->MutableTableServiceConfig());
@@ -1038,14 +1041,17 @@ private:
     void StartCompilation(TKqpCompileRequest&& request, const TActorContext& ctx) {
         request.WaitSpan.EndOk();
         std::shared_ptr<TFdwPlanRequest> fdwPlan;
-        // FDW emits literal pool paths in its SQL. Skip FDW plan setup for ordinary queries.
-        // The YQL provider checks the resolved table paths before assigning slots.
+        // A query over bound tables declares the bindings in its first line. Ordinary queries skip the
+        // generic plan setup; the translator parses the same pragma during compilation.
         if (request.CompileSettings.KeepInCache && !request.CompileSettings.IsQueryActionPrepare
-            && !request.RecompileByUid && !request.CollectDiagnostics && request.Query.Text().Contains("_temp/_pool_")) {
+            && !request.RecompileByUid && !request.CollectDiagnostics
+            && AppData(ctx)->FeatureFlags.GetEnableFdwTempTableCache()
+            && TTableBindings::ExtractPragmaValue(request.Query.Text())) {
             fdwPlan = std::make_shared<TFdwPlanRequest>();
             fdwPlan->QueryContext = request.Query.CompilationContextKey();
             fdwPlan->DisablePgCompatibility = request.Query.DisablePgCompatibility();
             fdwPlan->ConfigGeneration = ConfigGeneration;
+            fdwPlan->LogicalText = TString(TTableBindings::StripFirstLine(request.Query.Text()));
             request.FdwBuild = std::make_shared<TFdwPlanBuild>();
             fdwPlan->Lookup = [cache = QueryCache, build = request.FdwBuild](const TFdwGenericPlanKey& key, const TVector<TFdwTableSize>& sizes) {
                 return cache->FindOrStartFdwBuild(key, sizes, *build);
@@ -1247,6 +1253,12 @@ bool TKqpQueryCache::AddToLru(TItem& item) {
 void TKqpQueryCache::Forget(const TItem& unlinked) {
     if (const auto& plan = unlinked.Value.GenericPlan) {
         DecBytes(plan->ByteSize());
+        if (const auto it = FdwPlansByText.find(plan->TextKey); it != FdwPlansByText.end()) {
+            EraseIf(it->second, [&](const TFdwPlanPtr& entry) { return entry.get() == plan.get(); });
+            if (it->second.empty()) {
+                FdwPlansByText.erase(it);
+            }
+        }
     } else {
         const auto& result = *unlinked.Value.CompileResult;
         DecBytes(result.PreparedQuery->ByteSize() + unlinked.Value.ReplayMessage.size());
@@ -1588,7 +1600,25 @@ bool TKqpQueryCache::Insert(const std::shared_ptr<const TFdwGenericPlan>& plan) 
     auto [it, inserted] = Index.emplace(std::move(item));
     Y_ABORT_UNLESS(inserted);
     IncBytes(plan->ByteSize());
+    FdwPlansByText[plan->TextKey].push_back(plan);
     return AddToLru(const_cast<TItem&>(*it));
+}
+
+TVector<TFdwPlanPtr> TKqpQueryCache::FindFdwPlansByText(const TFdwGenericPlanKey& textKey) {
+    TGuard<TAdaptiveLock> guard(Lock);
+    const auto* plans = FdwPlansByText.FindPtr(textKey);
+    return plans ? *plans : TVector<TFdwPlanPtr>{};
+}
+
+void TKqpQueryCache::TouchFdwPlan(const TFdwGenericPlan& plan) {
+    const TItem lookup(plan.Key);
+    TGuard<TAdaptiveLock> guard(Lock);
+    const auto it = Index.find(lookup);
+    if (it != Index.end() && it->Value.GenericPlan.get() == &plan) {
+        auto& item = const_cast<TItem&>(*it);
+        item.Value.ExpiredAt = TAppData::TimeProvider->Now() + Ttl;
+        List.Promote(&item);
+    }
 }
 
 TFdwPlanFuture TKqpQueryCache::FindOrStartFdwBuild(const TFdwGenericPlanKey& key, const TVector<TFdwTableSize>& sizes, TFdwPlanBuild& build) {

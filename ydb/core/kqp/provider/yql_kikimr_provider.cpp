@@ -328,10 +328,10 @@ TString TKikimrTablesData::TableKey(TStringBuf table) const {
 }
 
 TString TKikimrTablesData::ResolveFdwSlotPath(TStringBuf path) const {
-    if (FdwPoolNames.empty() || !path.Contains(NKikimr::NKqp::FdwSlotPrefix)) {
+    if (!Bindings) {
         return TString(path);
     }
-    return NKikimr::NKqp::ReplaceFdwSlots(path, FdwPoolNames);
+    return Bindings->Resolve(path);
 }
 
 void TKikimrTablesData::RecordFdwSlot(const TString& slotPath, const TString& realPath) {
@@ -339,9 +339,12 @@ void TKikimrTablesData::RecordFdwSlot(const TString& slotPath, const TString& re
 }
 
 void TKikimrTablesData::BindFdwSlots() {
+    if (!Bindings) {
+        return;
+    }
     for (auto& [key, desc] : Tables) {
-        if (desc.Metadata && desc.Metadata->Name.Contains(NKikimr::NKqp::FdwSlotPrefix)) {
-            desc.Metadata->Name = ResolveFdwSlotPath(desc.Metadata->Name);
+        if (desc.Metadata && Bindings->IsBound(desc.Metadata->Name)) {
+            desc.Metadata->Name = Bindings->Resolve(desc.Metadata->Name);
         }
     }
 }

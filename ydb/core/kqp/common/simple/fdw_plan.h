@@ -12,15 +12,6 @@
 
 namespace NKikimr::NKqp {
 
-bool IsFdwTablePath(TStringBuf path);
-
-// During compilation a pool table is named `<directory>/__fdw_slot_<N>`; N indexes TFdwPlanRequest::PoolNames.
-constexpr TStringBuf FdwSlotPrefix = "__fdw_slot_";
-TString FdwSlotName(size_t slot);
-// Replaces every `__fdw_slot_<N>` in text with poolNames[N], wherever it stands: the template admits
-// no such text of its own, so each occurrence came from a table name. Unknown N stays as it is.
-TString ReplaceFdwSlots(TStringBuf text, const TVector<TString>& poolNames);
-
 class TFdwGenericPlanKey {
 public:
     TFdwGenericPlanKey(const TString& queryContext, bool disablePgCompatibility, ui64 configGeneration, TString normalizedPlan)
@@ -72,17 +63,45 @@ struct TFdwTableSize {
     }
 };
 
+// The text-level part of a generic plan key: the optimizer choice and the query text below the
+// bindings line. The same bytes are produced by the compiler and by the session actor.
+inline TString MakeFdwTextKey(bool newRbo, TStringBuf logicalText) {
+    TString key;
+    key.reserve(logicalText.size() + 1);
+    key.push_back(newRbo ? '1' : '0');
+    key.append(logicalText);
+    return key;
+}
+
+// A table of the plan that keeps its identity: every table the request did not bind.
+struct TFdwFixedTable {
+    TString Path; // canonical
+    ui64 OwnerId = 0;
+    ui64 TableId = 0;
+    ui64 SchemaVersion = 0;
+};
+
 struct TFdwGenericPlan {
+    // Full identity of the entry: TextKey plus the signatures of the bound and the fixed tables.
     TFdwGenericPlanKey Key;
+    // The part of the key a request can compute from its text alone, before compilation.
+    TFdwGenericPlanKey TextKey;
+    // Schema signature of the bound tables in the order of their logical names.
+    TString BoundSignature;
+    TVector<TFdwFixedTable> FixedTables;
     TString Graph;
     TVector<TFdwTableSize> Sizes;
-    TString PhysicalQuery; // Serialized TKqpPhyQuery, with table references relative to the template.
+    TString PhysicalQuery; // Serialized TKqpPhyQuery with logical table references.
     TString ExplainJson; // NewRBO emits its explain plan together with the physical graph.
 
     size_t ByteSize() const {
-        size_t bytes = Key.ByteSize() + Graph.size() + PhysicalQuery.size() + ExplainJson.size() + Sizes.size() * sizeof(TFdwTableSize);
+        size_t bytes = Key.ByteSize() + TextKey.ByteSize() + BoundSignature.size() + Graph.size() + PhysicalQuery.size()
+            + ExplainJson.size() + Sizes.size() * sizeof(TFdwTableSize) + FixedTables.size() * sizeof(TFdwFixedTable);
         for (const auto& size : Sizes) {
             bytes += size.ColumnEstimates.size() * sizeof(double);
+        }
+        for (const auto& table : FixedTables) {
+            bytes += table.Path.size();
         }
         return bytes;
     }
@@ -98,10 +117,11 @@ struct TFdwPlanRequest {
     TString QueryContext;
     bool DisablePgCompatibility = false;
     ui64 ConfigGeneration = 0;
-    TString Key;
+    // The query text without its first line, the one with the bindings. Shared by every request
+    // that differs only in the bound tables.
+    TString LogicalText;
+    // Canonical paths of the tables of the query, logical names included, in operation order.
     TVector<TString> Paths;
-    // Original last path component of each slot in the query template.
-    TVector<TString> PoolNames;
     std::shared_ptr<const TFdwGenericPlan> Candidate;
     std::shared_ptr<const TFdwGenericPlan> Captured;
     bool Reused = false;

@@ -615,11 +615,11 @@ TString TPreparedQueryHolder::GetText() const {
     return Proto->GetText();
 }
 
-void TLlvmSettings::Fill(NYql::TKikimrConfiguration::TPtr config, const NKikimrKqp::EQueryType qType) {
-    DisableLlvmForUdfStages = config->DisableLlvmForUdfStages();
-    if (config->GetUseLlvm() == NYql::EOptionalFlag::Disabled) {
+void TLlvmSettings::Fill(const NYql::TKikimrConfiguration& config, const NKikimrKqp::EQueryType qType) {
+    DisableLlvmForUdfStages = config.DisableLlvmForUdfStages();
+    if (config.GetUseLlvm() == NYql::EOptionalFlag::Disabled) {
         UseLlvmExternalDirective = false;
-    } else if (config->GetUseLlvm() == NYql::EOptionalFlag::Enabled) {
+    } else if (config.GetUseLlvm() == NYql::EOptionalFlag::Enabled) {
         UseLlvmExternalDirective = true;
     }
     if (!IsSqlQuery(qType)) {

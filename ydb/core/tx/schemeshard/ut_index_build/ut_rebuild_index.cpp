@@ -184,10 +184,9 @@ struct TRebuildTest {
         auto description = DescribePrivatePath(Runtime, IndexPath);
         TestDescribeResult(description, {NLs::PathExist, NLs::IndexState(NKikimrSchemeOp::EIndexStateReady),
             NLs::IndexType(NTableIndex::ConvertIndexType(initialIndex.type_case(), IsCompact(kind)))});
-        LivePathId = description.GetPathDescription().GetSelf().GetPathId();
+        RememberLivePaths(description.GetPathDescription());
         LiveDescription = description.GetPathDescription().GetTableIndex();
         for (const auto& child : description.GetPathDescription().GetChildren()) {
-            LiveChildren.emplace(child.GetName(), child.GetPathId());
             if (child.GetPathType() == NKikimrSchemeOp::EPathTypeTable) {
                 LiveRows.emplace(child.GetName(), CountRows(Runtime, SchemeShard, IndexPath + "/" + child.GetName()));
             }
@@ -203,6 +202,14 @@ struct TRebuildTest {
         TestForgetBuildIndex(Runtime, ++TxId, SchemeShard, Database, buildId);
     }
 
+    void RememberLivePaths(const NKikimrSchemeOp::TPathDescription& path) {
+        LivePathId = path.GetSelf().GetPathId();
+        LiveChildren.clear();
+        for (const auto& child : path.GetChildren()) {
+            LiveChildren.emplace(child.GetName(), child.GetPathId());
+        }
+    }
+
     bool IsSecondary() const {
         return Kind == EKind::Sync || Kind == EKind::Unique || Kind == EKind::UniqueOffline;
     }
@@ -210,6 +217,9 @@ struct TRebuildTest {
     ui64 Start(const Ydb::Table::TableIndex& index, bool rebuild = true,
         Ydb::StatusIds::StatusCode expected = Ydb::StatusIds::SUCCESS)
     {
+        if (rebuild && expected == Ydb::StatusIds::SUCCESS) {
+            RememberLivePaths(DescribePrivatePath(Runtime, IndexPath).GetPathDescription());
+        }
         const ui64 id = ++TxId;
         auto* request = CreateBuildIndexRequest(id, Database, Table, index);
         request->Record.MutableSettings()->set_is_rebuild(rebuild);

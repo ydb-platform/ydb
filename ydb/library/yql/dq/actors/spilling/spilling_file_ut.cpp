@@ -979,6 +979,7 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
         }
     }
 
+#ifdef _linux_
     Y_UNIT_TEST(CreateMissingRoot) {
         TTestActorRuntime runtime;
         runtime.Initialize();
@@ -991,11 +992,9 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
         runtime.WaitBootstrap();
         UNIT_ASSERT(runtime.GetSpillingNodeDir().IsDirectory());
 
-#ifdef _linux_
         UNIT_ASSERT_VALUES_EQUAL(DirMode(parent), 0755u);
         UNIT_ASSERT_VALUES_EQUAL(DirMode(root), 01777u);
         UNIT_ASSERT_VALUES_EQUAL(DirMode(runtime.GetSpillingNodeDir()), 0700u);
-#endif
 
         TVector<TString> names;
         parent.ListNames(names);
@@ -1013,7 +1012,6 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
         parent.ForceDelete();
     }
 
-#ifdef _linux_
     Y_UNIT_TEST(KeepExistingRootMode) {
         TTestActorRuntime runtime;
         runtime.Initialize();
@@ -1069,7 +1067,6 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
 
         parent.ForceDelete();
     }
-#endif
 
     Y_UNIT_TEST(CreateMissingRootWithTrailingDot) {
         TTestActorRuntime runtime;
@@ -1083,13 +1080,24 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
         runtime.WaitBootstrap();
         UNIT_ASSERT(root.IsDirectory());
         UNIT_ASSERT((root / runtime.GetSpillingNodeDir().GetName()).IsDirectory());
-
-#ifdef _linux_
         UNIT_ASSERT_VALUES_EQUAL(DirMode(root), 01777u);
-#endif
 
         parent.ForceDelete();
     }
+#else
+    Y_UNIT_TEST(RequireMissingRootOnOtherPlatforms) {
+        TTestActorRuntime runtime;
+        runtime.Initialize();
+
+        const TFsPath root = TFsPath::Cwd() / (runtime.GetSpillingPrefix() + "_missing");
+        root.ForceDelete();
+
+        runtime.StartSpillingServiceWithoutRoot(root, false);
+        runtime.WaitBootstrap();
+        UNIT_ASSERT(!root.Exists());
+        UNIT_ASSERT(CounterVal(runtime, "Spilling/StartupErrors") >= 1);
+    }
+#endif
 
     Y_UNIT_TEST(RequireExistingRoot) {
         TTestActorRuntime runtime;

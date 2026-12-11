@@ -126,7 +126,9 @@ void CreateSpillingRoot(const TFsPath& root) {
 }
 #else
 void CreateSpillingRoot(const TFsPath& root) {
-    root.MkDirs();
+    if (!root.IsDirectory()) {
+        ythrow yexception() << "spilling root " << root << " does not exist, create it before the node starts";
+    }
 }
 #endif
 

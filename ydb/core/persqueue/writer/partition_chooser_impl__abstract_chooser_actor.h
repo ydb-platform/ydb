@@ -9,6 +9,8 @@
 #include <ydb/core/persqueue/writer/metadata_initializers.h>
 #include <ydb/library/wilson_ids/wilson.h>
 
+#include <ydb/library/aclib/aclib.h>
+
 #include <memory>
 
 namespace NKikimr::NPQ::NPartitionChooser {
@@ -111,14 +113,7 @@ protected:
             {"useSrcIdMetaMappingInFirstClass", pqConfig.GetUseSrcIdMetaMappingInFirstClass()}
         );
         if (MigrationEnabled) {
-            auto ev = MakeHolder<NKqp::TEvKqp::TEvQueryRequest>();
-            auto* request = ev->Record.MutableRequest();
-            request->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
-            request->SetType(NKikimrKqp::QUERY_TYPE_SQL_DDL);
-            request->SetKeepSession(false);
-            request->SetDatabase(LocalDatabase);
-            request->SetQuery(GetCreateLocalSourceIdMetaQuery(LocalDatabase));
-            ctx.Send(NKqp::MakeKqpProxyID(ctx.SelfID.NodeId()), ev.Release());
+            StartKqpSession(ctx);
         } else if (SourceId && pqConfig.GetTopicsAreFirstClassCitizen() && pqConfig.GetUseSrcIdMetaMappingInFirstClass()) {
             TableHelper.SendInitTableRequest(ctx);
         } else {
@@ -130,12 +125,43 @@ protected:
         StartKqpSession(ctx);
     }
 
+    void CreateLocalTable(const TActorContext& ctx) {
+        LocalTableCreationAttempted = true;
+        TableHelper.CloseKqpSession(ctx);
+        TThis::Become(&TThis::StateInitTable);
+        auto ev = MakeHolder<NKqp::TEvKqp::TEvQueryRequest>();
+        auto* request = ev->Record.MutableRequest();
+        request->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
+        request->SetType(NKikimrKqp::QUERY_TYPE_SQL_DDL);
+        request->SetKeepSession(false);
+        request->SetDatabase(LocalDatabase);
+        ev->Record.SetUserToken(NACLib::TSystemUsers::Metadata().SerializeAsString());
+        request->SetQuery(GetCreateLocalSourceIdMetaQuery(LocalDatabase));
+        ctx.Send(NKqp::MakeKqpProxyID(ctx.SelfID.NodeId()), ev.Release());
+    }
+
     void HandleLocalTableCreated(NKqp::TEvKqp::TEvQueryResponse::TPtr& ev, const TActorContext& ctx) {
         if (ev->Get()->Record.GetYdbStatus() != Ydb::StatusIds::SUCCESS) {
             return ReplyError(ErrorCode::INITIALIZING,
                 TStringBuilder() << "Cannot initialize local SourceIdMeta2: " << ev->Get()->Record.DebugString(), ctx);
         }
+        TThis::Become(&TThis::StateSetLocalTablePermissions);
+        SetLocalSourceIdMetaPermissions(LocalDatabase, ctx);
+    }
+
+    void HandleLocalTablePermissionsSet(TEvPartitionChooser::TEvLocalTablePermissionsSet::TPtr& ev, const TActorContext& ctx) {
+        if (ev->Get()->Status != Ydb::StatusIds::SUCCESS) {
+            return ReplyError(ErrorCode::INITIALIZING,
+                TStringBuilder() << "Cannot set local SourceIdMeta2 permissions: " << ev->Get()->Error, ctx);
+        }
         StartKqpSession(ctx);
+    }
+
+    STATEFN(StateSetLocalTablePermissions) {
+        switch (ev->GetTypeRewrite()) {
+            HFunc(TEvPartitionChooser::TEvLocalTablePermissionsSet, HandleLocalTablePermissionsSet);
+            SFunc(TEvents::TEvPoison, TThis::Die);
+        }
     }
 
     STATEFN(StateInitTable) {
@@ -190,6 +216,11 @@ protected:
     }
 
     void HandleSelect(NKqp::TEvKqp::TEvQueryResponse::TPtr& ev, const TActorContext& ctx) {
+        if (MigrationEnabled && !LocalTableCreationAttempted
+                && ev->Get()->Record.GetYdbStatus() == Ydb::StatusIds::SCHEME_ERROR) {
+            CreateLocalTable(ctx);
+            return;
+        }
         if (MigrationEnabled && ev->Get()->Record.GetYdbStatus() == Ydb::StatusIds::ABORTED) {
             return RestartSelection(ctx);
         }
@@ -546,6 +577,7 @@ protected:
 
     const TString LocalDatabase;
     bool MigrationEnabled = false;
+    bool LocalTableCreationAttempted = false;
     std::unique_ptr<TTableHelper> SharedTableHelper;
     bool SharedInsertPending = false;
     std::optional<ui64> MigrationAccessTime;

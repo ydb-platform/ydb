@@ -465,7 +465,7 @@ public:
         out << "<table class='table table-sortable'>";
         out << "<thead>";
         out << "<tr><th>NodeId</th><th>Local</th><th>Domains</th><th>TabletsScheduled</th><th>TabletsRunning</th>"
-               "<th>Values</th><th>Total</th><th>Total</th><th>Maximum</th><th>VolatileState</th><th>Location</th><th>LastAlive</th><th>Restarts</th>"
+               "<th>Values</th><th>Total resources</th><th>Total usage</th><th>Maximum</th><th>VolatileState</th><th>Location</th><th>LastAlive</th><th>Restarts</th>"
             << "</tr>";
         out << "</thead>";
         out << "<tbody>";
@@ -1819,10 +1819,7 @@ public:
         THashMap<TTabletTypes::EType, ui32> tabletTypesToChannels;
 
         for (const auto& pr : Self->Tablets) {
-            if (pr.second.IsRunning()) {
-                ++runningTablets;
-            }
-            if (pr.second.IsLockedToActor()) {
+            if (pr.second.IsRunning() || pr.second.IsLockedToActor()) {
                 ++runningTablets;
             }
             for (const auto& sl : pr.second.Followers) {
@@ -1864,6 +1861,9 @@ public:
         out << "@keyframes blinkingText { 0% { color: #000; } 49% { color: #000; } 60% { color: transparent; } 99% { color:transparent; } 100% { color: #000; } }";
         out <<  ".box { border: 1px solid grey; border-radius: 5px; padding-left: 2px; padding-right: 2px; display: inline-block; font: 11px Arial; cursor: pointer }";
         out << ".box-disabled { text-decoration: line-through; }";
+        out << ".hive-commands { display:flex; flex-wrap:wrap; gap:10px; }";
+        out << ".hive-commands > div { flex:0 0 138px; }";
+        out << "[role=button]:focus-visible { outline:2px solid #337ab7; outline-offset:2px; }";
         out << "</style>";
         out << "</head>";
         out << "<body>";
@@ -1968,59 +1968,59 @@ public:
         out << "</tbody>";
         out << "</table>";
 
-        out << "<div class='row' style='margin-top:100px'>";
-        out << "<div class='col-sm-1 col-md-1' style='text-align:center'>";
+        out << "<div class='hive-commands' style='margin-top:100px'>";
+        out << "<div style='text-align:center'>";
         out << "<button type='button' class='btn btn-info' onclick='location.href=\"?TabletID=" << Self->HiveId << "&page=MemStateTablets&bad=1&max=1000\";' style='width:138px'>Bad Tablets</button>";
         out << "</div>";
-        out << "<div class='col-sm-1 col-md-1' style='text-align:center'>";
+        out << "<div style='text-align:center'>";
         out << "<button type='button' class='btn btn-info' onclick='location.href=\"?TabletID=" << Self->HiveId << "&page=MemStateTablets&sort=weight&max=1000\";' style='width:138px'>Heavy Tablets</button>";
         out << "</div>";
-        out << "<div class='col-sm-1 col-md-1' style='text-align:center'>";
+        out << "<div style='text-align:center'>";
         out << "<button type='button' class='btn btn-info' onclick='location.href=\"?TabletID=" << Self->HiveId << "&page=MemStateTablets&wait=1&max=1000\";' style='width:138px'>Waiting Tablets</button>";
         out << "</div>";
-        out << "<div class='col-sm-1 col-md-1' style='text-align:center'>";
+        out << "<div style='text-align:center'>";
         out << "<button type='button' class='btn btn-info' onclick='location.href=\"?TabletID=" << Self->HiveId << "&page=Resources\";' style='width:138px'>Resources</button>";
         out << "</div>";
-        out << "<div class='col-sm-1 col-md-1' style='text-align:center'>";
+        out << "<div style='text-align:center'>";
         out << "<button type='button' class='btn btn-info' onclick='location.href=\"?TabletID=" << Self->HiveId << "&page=MemStateDomains\";' style='width:138px'>Tenants</button>";
         out << "</div>";
-        out << "<div class='col-sm-1 col-md-1' style='text-align:center'>";
+        out << "<div style='text-align:center'>";
         out << "<button type='button' class='btn btn-info' data-toggle='modal' data-target='#rebalance' style='width:138px'>Balancer</button>";
         out << "</div>";
-        out << "<div class='col-sm-1 col-md-1' style='text-align:center'>";
+        out << "<div style='text-align:center'>";
         out << "<button type='button' class='btn btn-info' onclick='location.href=\"?TabletID=" << Self->HiveId << "&page=OperationsLog&max=100\";' style='width:138px'>Operations Log</button>";
         out << "</div>";
-        out << "<div class='col-sm-1 col-md-1' style='text-align:center'>";
+        out << "<div style='text-align:center'>";
         out << "<button type='button' class='btn btn-info' onclick='location.href=\"?TabletID=" << Self->HiveId << "&page=Events\";' style='width:138px'>Events</button>";
         out << "</div>";
         out << "</div>";
 
-        out << "<div class='row' style='margin-top:10px'>";
-        out << "<div class='col-sm-1 col-md-1' style='text-align:center'>";
+        out << "<div class='hive-commands' style='margin-top:10px'>";
+        out << "<div style='text-align:center'>";
         out << "<button type='button' class='btn btn-info' onclick='location.href=\"?TabletID=" << Self->HiveId << "&page=MemStateNodes\";' style='width:138px'>Nodes</button>";
         out << "</div>";
-        out << "<div class='col-sm-1 col-md-1' style='text-align:center'>";
+        out << "<div style='text-align:center'>";
         out << "<button type='button' class='btn btn-info' onclick='location.href=\"?TabletID=" << Self->HiveId << "&page=Storage\";' style='width:138px'>Storage</button>";
         out << "</div>";
-        out << "<div class='col-sm-1 col-md-1' style='text-align:center'>";
+        out << "<div style='text-align:center'>";
         out << "<button type='button' class='btn btn-info' onclick='location.href=\"?TabletID=" << Self->HiveId << "&page=Groups\";' style='width:138px'>Groups</button>";
         out << "</div>";
-        out << "<div class='col-sm-1 col-md-1' style='text-align:center'>";
+        out << "<div style='text-align:center'>";
         out << "<button type='button' class='btn btn-info' onclick='location.href=\"?TabletID=" << Self->HiveId << "&page=Settings\";' style='width:138px'>Settings</button>";
         out << "</div>";
-        out << "<div class='col-sm-1 col-md-1' style='text-align:center'>";
+        out << "<div style='text-align:center'>";
         out << "<button type='button' class='btn btn-info' data-toggle='modal' data-target='#reassign-groups' style='width:138px'>Reassign Groups</button>";
         out << "</div>";
-        out << "<div class='col-sm-1 col-md-1' style='text-align:center'>";
+        out << "<div style='text-align:center'>";
         out << "<button type='button' class='btn btn-info' data-toggle='modal' data-target='#move-data' style='width:138px'>Move Data</button>";
         out << "</div>";
-        out << "<div class='col-sm-1 col-md-1' style='text-align:center'>";
+        out << "<div style='text-align:center'>";
         out << "<button type='button' class='btn btn-info' onclick='location.href=\"?TabletID=" << Self->HiveId << "&page=Subactors\";' style='width:138px'>SubActors</button>";
         out << "</div>";
-        out << "<div class='col-sm-1 col-md-1' style='text-align:center'>";
+        out << "<div style='text-align:center'>";
         out << "<button type='button' class='btn btn-info' onclick='location.href=\"?TabletID=" << Self->HiveId << "&page=ManualOperations\";' style='width:138px'>Manual Ops</button>";
         out << "</div>";
-        out << "<div class='col-sm-1 col-md-1' style='text-align:center'>";
+        out << "<div style='text-align:center'>";
         out << "<button type='button' class='btn btn-info' onclick='location.href=\"?TabletID=" << Self->HiveId << "&page=ShrinkPool\";' style='width:138px'>Shrink Pool</button>";
         out << "</div>";
         out << "</div>";
@@ -2621,14 +2621,56 @@ function changeNodeState(element, url, oldClass, newClass) {
     if (element.inProgress || !$(element).hasClass(oldClass)) {
         return;
     }
+    var row = element.closest('tr');
+    var params = new URLSearchParams(url.substring(1));
+    var nodeId = Number(params.get('node'));
+    var action = params.get('page');
+    var title = element.title;
+    var request = {};
+    element.nodeRequest = request;
     element.inProgress = true;
-    $(element).removeClass(oldClass);
+    $(element).siblings('.node-request-error').remove();
+    $(element).removeClass(oldClass).attr('aria-disabled', 'true');
+
+    function isCurrent() {
+        return element.nodeRequest === request && Nodes[nodeId] && Nodes[nodeId].NodeElement === row;
+    }
+
+    function finish(ok, message) {
+        if (!isCurrent()) {
+            return;
+        }
+        $(element).addClass(ok ? newClass : oldClass);
+        if (!ok) {
+            $('<span class="node-request-error text-danger" role="alert"></span>')
+                .text(' ' + title + ' failed: ' + (message || 'request failed') + '. Activate the control to retry.')
+                .insertAfter(element);
+        }
+    }
+
     $.ajax({
         type: 'POST',
         url: url,
-        success: function() { $(element).addClass(newClass); },
-        error: function() { $(element).addClass(oldClass); },
-        complete: function() { element.inProgress = false; }
+        dataType: 'json',
+        success: function(result) {
+            var ok = result && !result.error;
+            if (action === 'KickNode') {
+                ok = ok && Number.isSafeInteger(result.TabletsKicked) && result.TabletsKicked >= 0;
+            } else {
+                var field = action === 'SetDown' ? 'Down' : 'Freeze';
+                ok = ok && result.NodeId === nodeId && result[field] === (params.get(field.toLowerCase()) === '1');
+            }
+            finish(ok, result && result.error || 'unexpected server response');
+        },
+        error: function(xhr, status) {
+            finish(false, xhr.responseJSON && xhr.responseJSON.error || status);
+        },
+        complete: function() {
+            if (isCurrent()) {
+                element.inProgress = false;
+                $(element).removeAttr('aria-disabled');
+            }
+        }
     });
 }
 
@@ -2674,13 +2716,42 @@ function rebalanceTabletsFromScratch(element) {
 }
 
 function toggleAlert() {
-    $('#alert-placeholder').toggleClass('glyphicon-refresh');
+    $('#alert-placeholder').addClass('glyphicon-refresh');
 }
+
+var updatingNodes = false;
 
 function clearAlert() {
-    $('#alert-placeholder').removeClass('glyphicon-refresh');
+    if (!updatingNodes) {
+        $('#alert-placeholder').removeClass('glyphicon-refresh');
+    }
 }
 
+
+$('#types .box').attr({role: 'button', tabindex: '0'});
+
+$(document).on('keydown', '[role="button"][tabindex="0"]', function(event) {
+    if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        if (!event.repeat && this.getAttribute('aria-disabled') !== 'true') {
+            this.click();
+        }
+    }
+});
+
+$(document).on('show.bs.modal', '.modal', function() {
+    this.modalTrigger = document.activeElement;
+    $(this).attr('tabindex', '-1');
+}).on('shown.bs.modal', '.modal', function() {
+    if (!this.contains(document.activeElement)) {
+        var target = $(this).find('input:enabled, select:enabled, button:enabled').first()[0] || this;
+        target.focus();
+    }
+}).on('hidden.bs.modal', '.modal', function() {
+    if (this.modalTrigger && this.modalTrigger.isConnected) {
+        this.modalTrigger.focus({preventScroll: true});
+    }
+});
 
 function showConfirmationModal(message, onConfirm, onDismiss) {
     var modal = $('<div class="modal fade" tabindex="-1" role="dialog" data-backdrop="static">'
@@ -2703,8 +2774,9 @@ function showConfirmationModal(message, onConfirm, onDismiss) {
     modal.modal('show');
 
     modal.find('.confirm-btn').click(function () {
-        if (onConfirm) onConfirm();
-        modal.modal('hide');
+        if (!onConfirm || onConfirm(modal) !== false) {
+            modal.modal('hide');
+        }
     });
 
     modal.on('hidden.bs.modal', function () {
@@ -2758,6 +2830,10 @@ function getBalancerString(balancer) {
 }
 
 function fillDataShort(result) {
+    if (!result || typeof result !== 'object' || !("TotalTablets" in result)) {
+        toggleAlert();
+        return false;
+    }
     try {
         if ("TotalTablets" in result) {
             var percent = Math.floor(result.RunningTablets * 100 / result.TotalTablets) + '%';
@@ -2793,6 +2869,7 @@ function fillDataShort(result) {
 
             $('#named_resource_rows').html(result.NamedResourceRows);
             $('#named_resources').prop('hidden', !result.NamedResourceRows);
+            $('#types .box').attr({role: 'button', tabindex: '0'});
 
             $('#current_balancers > tbody > tr').remove();
             for (var b = 0; b < result.Balancers.length; b++) {
@@ -2821,7 +2898,9 @@ function fillDataShort(result) {
     }
     catch(err) {
         toggleAlert();
+        return false;
     }
+    return true;
 }
 
 function onFreshDataShort(result) {
@@ -2832,7 +2911,10 @@ function onFreshDataShort(result) {
 function onFreshDataLong(result) {
     var nlen;
     try {
-        fillDataShort(result);
+        updatingNodes = true;
+        if (!fillDataShort(result)) {
+            throw new Error('Invalid LandingData response');
+        }
         if ("Nodes" in result) {
             $('#move_history > tbody > tr').remove();
             for (var i in result.Moves) {
@@ -2849,9 +2931,10 @@ function onFreshDataLong(result) {
                 }
             }
             var needs_sort = false;
-            nlen = result.Nodes.length;
+            var nodes = Array.isArray(result.Nodes) ? result.Nodes : [];
+            nlen = nodes.length;
             for (i = 0; i < nlen; i++) {
-                var node = result.Nodes[i];
+                var node = nodes[i];
                 var old_node = Nodes[node.Id];
                 var nodeElement = $('#node' + node.Id).get(0);
                 var nodeElement;
@@ -2863,13 +2946,13 @@ function onFreshDataLong(result) {
                         + '<td></td>'
                         + '<td></td>'
                         + '<td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td>'
-                        + '<td style="text-align:center"><span title="Toggle node availability" onclick="toggleDown(this,' + node.Id + ')" style="cursor:pointer" class="active-mark glyphicon glyphicon-ok"></span></td>'
-                        + '<td style="text-align:center"><span title="Toggle node freeze" onclick="toggleFreeze(this,' + node.Id + ')" style="cursor:pointer" class="glyphicon glyphicon-play"></span></td>'
-                        + '<td style="text-align:center"><span title="Kick tablets on this node" onclick="kickNode(this,' + node.Id + ')" style="cursor:pointer" class="glyphicon glyphicon-transfer"></span></td>'
-                        + '<td style="text-align:center"><span title="Drain this node" onclick="drainNode(this,' + node.Id + ')" style="cursor:pointer" class="glyphicon glyphicon-log-out"></span></td>'
+                        + '<td style="text-align:center"><span role="button" tabindex="0" title="Toggle node availability" onclick="toggleDown(this,' + node.Id + ')" style="cursor:pointer" class="active-mark glyphicon glyphicon-ok"></span></td>'
+                        + '<td style="text-align:center"><span role="button" tabindex="0" title="Toggle node freeze" onclick="toggleFreeze(this,' + node.Id + ')" style="cursor:pointer" class="glyphicon glyphicon-play"></span></td>'
+                        + '<td style="text-align:center"><span role="button" tabindex="0" title="Kick tablets on this node" onclick="kickNode(this,' + node.Id + ')" style="cursor:pointer" class="glyphicon glyphicon-transfer"></span></td>'
+                        + '<td style="text-align:center"><span role="button" tabindex="0" title="Drain this node" onclick="drainNode(this,' + node.Id + ')" style="cursor:pointer" class="glyphicon glyphicon-log-out"></span></td>'
                         + '</tr>').appendTo('#node_table > tbody').get(0);
                     nodeElement.cells[1].innerHTML = nodeMonitoringLink(node);
-                    nodeElement.cells[2].innerHTML = node.DataCenter;
+                    nodeElement.cells[2].textContent = node.DataCenter || '';
                 }
                 delete old_nodes[node.Id];
                 if (!old_node || old_node.Alive != node.Alive) {
@@ -2903,7 +2986,7 @@ function onFreshDataLong(result) {
                     nodeElement.cells[1].innerHTML = nodeMonitoringLink(node);
                 }
                 if (!old_node || old_node.DataCenter != node.DataCenter) {
-                    nodeElement.cells[2].innerHTML = node.DataCenter;
+                    nodeElement.cells[2].textContent = node.DataCenter || '';
                 }
                 if (!old_node || old_node.Domain != node.Domain) {
                     nodeElement.cells[3].innerHTML = node.Domain;
@@ -2956,12 +3039,14 @@ function onFreshDataLong(result) {
                 }).appendTo('#node_table > tbody');
             }
         }
+        updatingNodes = false;
         clearAlert();
     }
     catch(err) {
+        updatingNodes = false;
         toggleAlert();
     }
-    setTimeout(function(){updateDataLong();}, 500 + nlen * 10);
+    setTimeout(function(){updateDataLong();}, 500 + (nlen || 0) * 10);
 }
 
 var switchToLong = false;
@@ -3040,7 +3125,7 @@ public:
         TString ToHTML() const {
             auto totalCount = LeaderCount + FollowerCount;
             TStringBuilder str;
-            str << "<span title='" << TTabletTypes::EType_Name(TabletType)
+            str << "<span role='button' tabindex='0' title='" << TTabletTypes::EType_Name(TabletType)
                 << (Explicit ? " (set on node)" : " (default)") << "' ";
             if (MaxCount > 0) {
                 str << " class='box' ";
@@ -3112,7 +3197,7 @@ public:
 
         for (const auto& pr : Self->Tablets) {
             ++tablets;
-            if (pr.second.IsRunning()) {
+            if (pr.second.IsRunning() || pr.second.IsLockedToActor()) {
                 ++runningTablets;
             }
             for (const auto& follower : pr.second.Followers) {
@@ -3197,6 +3282,7 @@ public:
             TInstant aliveLine = TInstant::Now() - TDuration::Minutes(10);
 
             NJson::TJsonValue& jsonNodes = jsonData["Nodes"];
+            jsonNodes.SetType(NJson::JSON_ARRAY);
             for (TNodeInfo* nodeInfo : nodeInfos) {
                 TNodeInfo& node = *nodeInfo;
                 TNodeId id = node.Id;

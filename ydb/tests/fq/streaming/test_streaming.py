@@ -3995,8 +3995,8 @@ FROM `{table_name}`"""
                     REVOKE DESCRIBE SCHEMA ON {join_table2} FROM `{username}`;
                 """)
 
-        def get_is_revoked(client: YdbClient, skip1: bool, skip2: bool) -> bool:
-            def inner():
+        def get_is_revoked(client: YdbClient, skip1: bool, skip2: bool) -> Callable[[], bool]:
+            def inner() -> bool:
                 if not skip1:
                     try:
                         client.query(f"SELECT * FROM {join_table}")
@@ -4070,7 +4070,7 @@ FROM `{table_name}`"""
         self.write_stream(["test_data3"], endpoint=endpoint)
 
         # this parts validate that query is fails after revoke
-        def query_is_suspended():
+        def query_is_suspended() -> bool:
             state = query_state()
             logger.debug(state)
             if state['Status'] != 'SUSPENDED':

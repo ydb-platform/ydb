@@ -2121,7 +2121,9 @@ Y_UNIT_TEST_SUITE(KqpVectorIndexes) {
     }
 
     Y_UNIT_TEST(TtlWithVectorIndex) {
-        auto kikimr = TKikimrRunner{TKikimrSettings{}.SetWithSampleTables(false)};
+        NKikimrConfig::TFeatureFlags featureFlags;
+        featureFlags.SetEnableVectorIndexTtl(true);
+        auto kikimr = TKikimrRunner{TKikimrSettings{}.SetWithSampleTables(false).SetFeatureFlags(featureFlags)};
         auto db = kikimr.GetQueryClient();
 
         auto expectSuccess = [&](const std::string& query) {

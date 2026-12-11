@@ -996,7 +996,8 @@ Y_UNIT_TEST_SUITE(TSchemeShardTTLTests) {
 
     Y_UNIT_TEST(ConditionalEraseRequestContainsVectorIndex) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime);
+        TTestEnv env(runtime, TTestEnvOptions()
+            .EnableVectorIndexTtl(true));
         ui64 txId = 100;
 
         TVector<TEvCondEraseReq::ProtoRecordType> requests;
@@ -1085,6 +1086,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardTTLTests) {
     Y_UNIT_TEST(ConditionalEraseSkipsVectorIndexUnderConstruction) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
+            .EnableVectorIndexTtl(true)
             .DataShardStatsReportIntervalSeconds(3600));
         ui64 txId = 100;
 
@@ -1232,7 +1234,8 @@ Y_UNIT_TEST_SUITE(TSchemeShardTTLTests) {
 
     Y_UNIT_TEST(ConditionalEraseRemovesVectorIndexPostings) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime);
+        TTestEnv env(runtime, TTestEnvOptions()
+            .EnableVectorIndexTtl(true));
         ui64 txId = 100;
 
         const TInstant now = TInstant::ParseIso8601("2020-09-18T18:00:00.000000Z");
@@ -1328,6 +1331,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardTTLTests) {
     Y_UNIT_TEST(ConditionalEraseRemovesRowWithNullEmbedding) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
+            .EnableVectorIndexTtl(true)
             .DataShardStatsReportIntervalSeconds(3600));
         ui64 txId = 100;
 
@@ -1380,7 +1384,8 @@ Y_UNIT_TEST_SUITE(TSchemeShardTTLTests) {
 
     Y_UNIT_TEST(ConditionalEraseRemovesPrefixedVectorIndexPostings) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime);
+        TTestEnv env(runtime, TTestEnvOptions()
+            .EnableVectorIndexTtl(true));
         ui64 txId = 100;
 
         const TInstant now = TInstant::ParseIso8601("2020-09-18T18:00:00.000000Z");

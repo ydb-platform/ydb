@@ -169,6 +169,7 @@ ydb/tests/functional/secrets test_read_secret.py.test_database_create_and_drop_r
 ydb/tests/functional/secrets test_read_secret.py.test_read_follows_secret_ownership
 ydb/tests/functional/serializable py3test.sole chunk
 ydb/tests/functional/serializable test.py.test_local
+ydb/tests/functional/sqs/cloud test_yandex_cloud_mode.py.TestSqsYandexCloudMode.test_dlq_message_counters_in_cloud[tables_format_v1-std]
 ydb/tests/functional/sqs/cloud test_yandex_cloud_mode.py.TestSqsYandexCloudMode.test_fifo_groups_with_dlq_in_cloud[tables_format_v1]
 ydb/tests/functional/tenants test_system_views.py.TestQueryMetricsOneHourRestart.test_case
 ydb/tests/functional/tpc/large test_tpcds.py.TestTpcdsS0_1.test_tpcds[10]

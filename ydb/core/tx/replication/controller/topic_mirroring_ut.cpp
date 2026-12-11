@@ -605,6 +605,10 @@ public:
             NYdb::NScheme::TListDirectoryResult(NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), parent, {topic})));
     }
 
+    void ExpectDrop() {
+        Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(Proxy);
+    }
+
     void Deny() {
         Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(Proxy);
         Reply(NYdb::EStatus::UNAUTHORIZED);
@@ -766,7 +770,17 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         test.DescribeTopic(20);
         test.Deny();
         test.DescribeTopic(40);
+        test.ListTopic(40);
         test.CheckFinished();
+    }
+
+    // A stale describe of the previous topic is not taken for the followed one being gone.
+    Y_UNIT_TEST(ConsumerCleanupConfirmsStaleDescribe) {
+        TConsumerRemovalFixture test("40");
+        test.DescribeTopic(20);
+        test.ListTopic(40);
+        test.ExpectDrop();
+        test.FinishWithMissingConsumer();
     }
 
     // A replacement this account cannot describe is told apart by the listing.

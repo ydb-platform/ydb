@@ -162,10 +162,11 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
         if (result.IsSuccess()) {
             const auto txId = result.GetTopicDescription().GetCreationTimestamp().TxId;
             if (txId && ToString(txId) != SrcIdentity) {
-                YDB_LOG_INFO("Source topic was replaced, its consumer went with it",
+                // A cached describe may lag behind: only a fresh listing proves the followed topic is gone.
+                YDB_LOG_DEBUG("Described topic differs from the followed one",
                     {"identity", SrcIdentity},
                     {"described", txId});
-                return Reply(NYdb::TStatus(NYdb::EStatus::SUCCESS, {}));
+                return CheckParentDirectory(SrcPath);
             }
             Verifying = false;
             return SendDrop();

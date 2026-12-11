@@ -30,7 +30,7 @@ std::pair<NJson::TJsonValue, NJson::TJsonValue> BuildPlans(const TVector<TIntrus
     }
 
     if (roots.size()==1) {
-        return std::make_pair(executionJsons[0], explainJsons[0]);
+        return std::make_pair(std::move(executionJsons[0]), std::move(explainJsons[0]));
     } else {
         NJson::TJsonValue execResult;
         execResult["PlanNodeId"] = counter++;
@@ -39,9 +39,9 @@ std::pair<NJson::TJsonValue, NJson::TJsonValue> BuildPlans(const TVector<TIntrus
 
         auto execList = NJson::TJsonValue(NJson::EJsonValueType::JSON_ARRAY);
         for (auto & execJson : executionJsons) {
-            execList.AppendValue(execJson);
+            execList.AppendValue(std::move(execJson));
         }
-        execResult["Plans"] = execList;
+        execResult["Plans"] = std::move(execList);
 
         NJson::TJsonValue explainResult;
         explainResult["PlanNodeId"] = counter++;
@@ -50,11 +50,11 @@ std::pair<NJson::TJsonValue, NJson::TJsonValue> BuildPlans(const TVector<TIntrus
 
         auto explainList = NJson::TJsonValue(NJson::EJsonValueType::JSON_ARRAY);
         for (auto & explainJson : explainJsons) {
-            explainList.AppendValue(explainJson);
+            explainList.AppendValue(std::move(explainJson));
         }
-        explainResult["Plans"] = explainList;
+        explainResult["Plans"] = std::move(explainList);
 
-        return std::make_pair(execResult, explainResult);
+        return std::make_pair(std::move(execResult), std::move(explainResult));
     }
 }
 } // namespace
@@ -302,8 +302,8 @@ TExprNode::TPtr TRuleBasedOptimizer::Optimize(TVector<TIntrusivePtr<TOpRoot>>& r
     {
         TCompileTraceScope traceScope(trace, TCompileTraceLevels::Step, "Build plan JSON");
         auto [execJson, explainJson] = BuildPlans(roots);
-        rboCtx.ExecutionJson = execJson;
-        rboCtx.ExplainJson = explainJson;
+        rboCtx.ExecutionJson = std::move(execJson);
+        rboCtx.ExplainJson = std::move(explainJson);
     }
 
     return ConvertToPhysical(roots, rboCtx);

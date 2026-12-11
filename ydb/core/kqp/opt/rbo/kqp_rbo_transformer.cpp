@@ -899,7 +899,7 @@ IGraphTransformer::TStatus TKqpNewRBOTransformer::ContinueOptimizations(TExprNod
     // rather than replacing differently shaped result/effect tuples in place.
     output = RBO.Optimize(Roots, rboCtx, onCheckpoint, RestoredFromSnapshot);
     traceOutput.Flush();
-    AddPlans(rboCtx.ExecutionJson, rboCtx.ExplainJson);
+    AddPlans(std::move(rboCtx.ExecutionJson), std::move(rboCtx.ExplainJson));
     if (snapshot) {
         TransformCtx->PreCboSnapshot = snapshot->SerializeAsString();
     }
@@ -941,12 +941,12 @@ void TKqpNewRBOTransformer::AddPlans(std::optional<NJson::TJsonValue> execPlan, 
 
     auto planJson = NJson::TJsonValue(NJson::EJsonValueType::JSON_MAP);
     auto plans = NJson::TJsonValue(NJson::EJsonValueType::JSON_ARRAY);
-    plans.AppendValue(execPlan.value());
-    planJson["Plans"] = plans;
-    planJson["SimplifiedPlan"] = explainPlan.value();
+    plans.AppendValue(std::move(execPlan.value()));
+    planJson["Plans"] = std::move(plans);
+    planJson["SimplifiedPlan"] = std::move(explainPlan.value());
     planJson["SimplifiedPlan"]["OptimizerStats"] = MakeNewRBOOptimizerStats(KqpCtx);
 
-    TransformCtx->PlanJson = planJson;
+    TransformCtx->PlanJson = std::move(planJson);
 }
 
 void TKqpNewRBOTransformer::Rewind() {

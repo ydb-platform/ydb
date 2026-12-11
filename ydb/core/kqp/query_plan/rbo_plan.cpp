@@ -309,9 +309,9 @@ TString SerializeRBOExplainPlan(NJson::TJsonValue txPlan, const NJson::TJsonValu
     meta["version"] = "0.2";
     meta["type"] = "query";
 
-    queryPlan["meta"] = meta;
+    queryPlan["meta"] = std::move(meta);
     queryPlan["tables"] = txPlan.Has("tables")
-        ? txPlan["tables"] : NJson::TJsonValue(NJson::JSON_ARRAY);
+        ? std::move(txPlan["tables"]) : NJson::TJsonValue(NJson::JSON_ARRAY);
 
     // Correlation metadata is internal to ANALYZE, not part of the published plan.
     RemoveOperatorMetadata(txPlan["SimplifiedPlan"]);
@@ -319,19 +319,18 @@ TString SerializeRBOExplainPlan(NJson::TJsonValue txPlan, const NJson::TJsonValu
         RemoveOperatorMetadata(plan);
     }
 
-    queryPlan["SimplifiedPlan"] = txPlan.GetMapSafe().at("SimplifiedPlan");
+    queryPlan["SimplifiedPlan"] = std::move(txPlan.GetMapSafe().at("SimplifiedPlan"));
     txPlan.EraseValue("SimplifiedPlan");
 
     NJson::TJsonValue queryNode;
     queryNode["Node Type"] = "Query";
     queryNode["PlanNodeType"] = "Query";
-    queryNode["Plans"] = NJson::TJsonValue(NJson::EJsonValueType::JSON_ARRAY);
-    queryNode["Plans"] = txPlan.GetMapSafe().at("Plans");
+    queryNode["Plans"] = std::move(txPlan.GetMapSafe().at("Plans"));
 
     if (queryStats.IsDefined()) {
         queryNode["Stats"] = queryStats;
     }
-    queryPlan["Plan"] = queryNode;
+    queryPlan["Plan"] = std::move(queryNode);
 
     NJsonWriter::TBuf writer;
     writer.WriteJsonValue(&queryPlan, true, PREC_NDIGITS, 17);
@@ -388,7 +387,7 @@ TString SerializeRBOAnalyzePlan(const TVector<const TString>& txPlans, const NKq
     applyStats(applyStats, txPlanJson);
 
     AddStatsToSimplifiedPlan(txPlanJson);
-    return SerializeRBOExplainPlan(txPlanJson, BuildQueryStats(queryStats, poolId));
+    return SerializeRBOExplainPlan(std::move(txPlanJson), BuildQueryStats(queryStats, poolId));
 }
 
 } // namespace NKikimr::NKqp

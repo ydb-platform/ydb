@@ -153,7 +153,7 @@ public:
         // transaction so statistics are available before the final one runs.
         if (TransformCtx->PlanJson.has_value()) {
             YQL_CLOG(TRACE, CoreDq) << "Set query plan";
-            auto plan = TransformCtx->PlanJson.value();
+            auto& plan = TransformCtx->PlanJson.value();
             plan["tables"] = PhyQueryGetTableSummary(queryProto, query, peepHoleOptimizedQuery,
                 std::move(pureTxResults), ctx, database, cluster, tablesData, config, typeCtx, optCtx);
             NJsonWriter::TBuf txWriter;
@@ -166,7 +166,7 @@ public:
             if (optCtx && optCtx->UserRequestContext && optCtx->UserRequestContext->PoolId) {
                 queryStats["ResourcePoolId"] = optCtx->UserRequestContext->PoolId;
             }
-            queryProto.SetQueryPlan(SerializeRBOExplainPlan(plan, queryStats));
+            queryProto.SetQueryPlan(SerializeRBOExplainPlan(std::move(plan), queryStats));
         }
         queryProto.SetQueryAst(KqpExprToPrettyString(*input, ctx));
     }

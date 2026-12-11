@@ -391,7 +391,8 @@ public:
                     .MaxTotalSize = cfg.GetMaxTotalSize(),
                     .IoThreadPoolWorkersCount = cfg.GetIoThreadPool().GetWorkersCount(),
                     .IoThreadPoolQueueSize = cfg.GetIoThreadPool().GetQueueSize(),
-                    .CleanupOnShutdown = false
+                    .CleanupOnShutdown = false,
+                    .RequireExistingRoot = FeatureFlags.GetEnableStrictSpillingRoot()
                 },
                 Counters));
             TActivationContext::ActorSystem()->RegisterLocalService(

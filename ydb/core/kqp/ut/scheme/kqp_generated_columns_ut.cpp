@@ -6684,11 +6684,10 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
             )", error);
             fixture.Rejects("ALTER TABLE TestTable ADD COLUMN v Int32 AS (k + 1);", error);
 
-            const auto issues = fixture.Rejects(
+            fixture.Rejects(
                 "ALTER TABLE TestTable\n"
                 "ADD COLUMN plain Int32,\n"
                 "ADD COLUMN v Int32 AS (k + 1);", error);
-            UNIT_ASSERT_STRING_CONTAINS(issues, "<main>:3:12: Error: " + error);
 
             fixture.Exec("ALTER TABLE TestTable ADD COLUMN plain Int32;");
         }

@@ -1,0 +1,632 @@
+#include "replication.h"
+#include "schema_sync.h"
+#include "schema_sync_ut_env.h"
+
+#include <ydb/core/protos/replication.pb.h>
+
+#include <library/cpp/testing/unittest/registar.h>
+
+namespace NKikimr::NReplication::NController {
+
+Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
+    Y_UNIT_TEST(LateTableJoinsWithRowsAndLaterWrites) {
+        TSchemaSyncEnv env;
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetInitialRoundDone(); }, "initial round");
+
+        env.Exec(env.Source, "CREATE TABLE `/Root/src/late` (key Uint32, value Utf8, PRIMARY KEY (key));");
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/late` (key, value) VALUES (1u, "a"u), (2u, "b"u);)");
+
+        env.WaitFor([&] {
+            return env.Read(env.Destination, "/Root/dst/late") == R"([[[1u];["a"]];[[2u];["b"]]])";
+        }, "initial scan of the late table");
+
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/late` (key, value) VALUES (3u, "c"u);)");
+        env.WaitFor([&] {
+            return env.Read(env.Destination, "/Root/dst/late") == R"([[[1u];["a"]];[[2u];["b"]];[[3u];["c"]]])";
+        }, "later writes");
+
+        const auto desc = env.Describe();
+        UNIT_ASSERT_VALUES_EQUAL(desc.GetSchemaSync().GetObjectCount(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(desc.GetSchemaSync().ObjectsSize(), 0);
+        UNIT_ASSERT(desc.GetState().HasStandBy());
+    }
+
+    Y_UNIT_TEST(LateTableInNestedDirectoryWithSyncIndex) {
+        TSchemaSyncEnv env;
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetInitialRoundDone(); }, "initial round");
+
+        env.Exec(env.Source, R"(CREATE TABLE `/Root/src/a/b/x` (
+            key Uint32, value Utf8, PRIMARY KEY (key), INDEX by_value GLOBAL SYNC ON (value));)");
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/a/b/x` (key, value) VALUES (1u, "a"u), (2u, "b"u);)");
+
+        env.WaitFor([&] {
+            return env.Read(env.Destination, "/Root/dst/a/b/x/by_value/indexImplTable") == R"([[[1u];["a"]];[[2u];["b"]]])"
+                || env.Read(env.Destination, "/Root/dst/a/b/x/by_value/indexImplTable") == R"([[["a"];[1u]];[["b"];[2u]]])";
+        }, "index impl table of the late table");
+        const auto desc = env.Describe();
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 2, desc.ShortDebugString());
+    }
+
+    size_t SrcStreams(TSchemaSyncEnv& env, const TString& path) {
+        return env.Source.GetDescription(path).GetPathDescription().GetTable().CdcStreamsSize();
+    }
+
+    bool HasObject(TSchemaSyncEnv& env, NKikimrReplication::TSchemaSyncState::EObjectState state) {
+        const auto desc = env.Describe();
+        for (const auto& object : desc.GetSchemaSync().GetObjects()) {
+            if (object.GetSrcPath() == "/Root/src/late" && object.GetState() == state) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void WaitBlockedAndClean(TSchemaSyncEnv& env, bool indexed = true) {
+        env.WaitFor([&] { return HasObject(env, NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED); },
+            "blocked object");
+        env.WaitFor([&] {
+            return env.Describe().TargetsSize() == 0
+                && SrcStreams(env, "/Root/src/late") == 0
+                && (!indexed || SrcStreams(env, "/Root/src/late/by_value/indexImplTable") == 0);
+        }, "blocked table and index targets and their changefeeds removed");
+        const auto desc = env.Describe();
+        UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+    }
+
+    void UpsertWithRetry(TSchemaSyncEnv& env, const TString& query) {
+        NYdb::NTable::TTableClient client(env.Source.GetDriver());
+        env.WaitFor([&] {
+            auto session = env.Source.RunCall([&] { return client.CreateSession().GetValueSync().GetSession(); });
+            return env.Source.RunCall([&] {
+                return session.ExecuteDataQuery(query, NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            }).IsSuccess();
+        }, "source write while changefeeds are being added");
+    }
+
+    const TString CreateLateIndexed = R"(CREATE TABLE `/Root/src/late` (
+        key Uint32, value Utf8, PRIMARY KEY (key), INDEX by_value GLOBAL SYNC ON (value));)";
+
+    Y_UNIT_TEST(ForeignTableBlocksJoinOfIndexedTableThenPathFreed) {
+        TSchemaSyncEnv env;
+        env.Exec(env.Destination, "CREATE TABLE `/Root/dst/late` (key Uint32, value Utf8, PRIMARY KEY (key));");
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetInitialRoundDone(); }, "initial round");
+
+        env.Exec(env.Source, CreateLateIndexed);
+        UpsertWithRetry(env, R"(UPSERT INTO `/Root/src/late` (key, value) VALUES (1u, "a"u);)");
+        WaitBlockedAndClean(env);
+
+        // A restart retries the join at once: it is blocked again and leaves nothing behind again.
+        env.RebootController();
+        env.WaitRound();
+        env.WaitRound();
+        WaitBlockedAndClean(env);
+
+        env.Exec(env.Destination, "DROP TABLE `/Root/dst/late`;");
+        env.RebootController();
+        env.WaitFor([&] {
+            const auto rows = env.Read(env.Destination, "/Root/dst/late/by_value/indexImplTable");
+            return rows == R"([[["a"];[1u]]])" || rows == R"([[[1u];["a"]]])";
+        }, "index impl table replicated after the path is freed");
+        UpsertWithRetry(env, R"(UPSERT INTO `/Root/src/late` (key, value) VALUES (2u, "b"u);)");
+        env.WaitFor([&] {
+            return env.Read(env.Destination, "/Root/dst/late") == R"([[[1u];["a"]];[[2u];["b"]]])";
+        }, "later writes");
+
+        const auto desc = env.Describe();
+        UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 2, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(SrcStreams(env, "/Root/src/late"), 1);
+        UNIT_ASSERT_VALUES_EQUAL(SrcStreams(env, "/Root/src/late/by_value/indexImplTable"), 1);
+    }
+
+    Y_UNIT_TEST(ForeignTableBlocksJoinOfIndexedTableThenSourceDropped) {
+        TSchemaSyncEnv env;
+        env.Exec(env.Destination, "CREATE TABLE `/Root/dst/late` (key Uint32, value Utf8, PRIMARY KEY (key));");
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetInitialRoundDone(); }, "initial round");
+
+        env.Exec(env.Source, CreateLateIndexed);
+        env.WaitFor([&] { return HasObject(env, NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED); },
+            "blocked object");
+        env.RebootController();
+        env.Exec(env.Source, "DROP TABLE `/Root/src/late`;");
+
+        env.WaitFor([&] {
+            const auto desc = env.Describe();
+            return desc.TargetsSize() == 0 && desc.GetSchemaSync().GetObjectCount() == 0;
+        }, "targets and catalog row gone with the source");
+        env.WaitRound();
+        const auto desc = env.Describe();
+        UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 0, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(env.Read(env.Destination, "/Root/dst/late"), "[]");
+    }
+
+    struct TInjectedTarget {
+        TReplication::ETargetKind Kind;
+        TString SrcPath;
+        TString DstPath;
+        TReplication::EDstState DstState;
+        TReplication::EStreamState StreamState;
+    };
+
+    // Persists targets of the blocked /Root/src/late object without a destination path id, as a restart would find them.
+    void InjectTargets(TSchemaSyncEnv& env, const TVector<TInjectedTarget>& targets) {
+        const auto rid = env.GetReplicationId();
+        const auto replications = env.LocalQuery(R"((
+            (let range '('('Id (Null) (Void))))
+            (return (AsList (SetResult 'R (SelectRange 'Replications range '('Id 'NextTargetId) '()))))
+        ))").GetValue().GetStruct(0).GetOptional().GetStruct(0);
+        UNIT_ASSERT_VALUES_EQUAL(replications.ListSize(), 1);
+        const auto& next = replications.GetList(0).GetStruct(1);
+        const ui64 first = next.HasOptional() ? next.GetOptional().GetUint64() : 1;
+
+        const auto objects = env.LocalQuery(Sprintf(R"((
+            (let range '('('ReplicationId (Uint64 '%lu) (Uint64 '%lu)) '('Id (Null) (Void))))
+            (return (AsList (SetResult 'R (SelectRange 'SchemaObjects range '('Id 'SrcPath 'TargetId) '()))))
+        ))", rid, rid)).GetValue().GetStruct(0).GetOptional().GetStruct(0);
+        std::optional<ui64> objectId;
+        for (ui32 i = 0; i < objects.ListSize(); ++i) {
+            const auto& row = objects.GetList(i);
+            if (row.GetStruct(1).GetOptional().GetText() == "/Root/src/late") {
+                const auto& targetId = row.GetStruct(2);
+                UNIT_ASSERT(!targetId.HasOptional() || targetId.GetOptional().GetUint64() == 0);
+                objectId = row.GetStruct(0).GetOptional().GetUint64();
+            }
+        }
+        UNIT_ASSERT(objectId);
+
+        ui64 tid = first;
+        for (const auto& target : targets) {
+            env.LocalQuery(Sprintf(R"((
+                (let key '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
+                (let stream '('('ReplicationId (Uint64 '%lu)) '('TargetId (Uint64 '%lu))))
+                (return (AsList
+                    (UpdateRow 'Targets key '(
+                        '('Kind (Uint8 '%u))
+                        '('SrcPath (Utf8 '@@%s@@))
+                        '('DstPath (Utf8 '@@%s@@))
+                        '('DstState (Uint8 '%u))
+                        '('DstPathOwnerId (Uint64 '%lu))
+                        '('DstPathLocalId (Uint64 '%lu))
+                        '('SrcIsImpl (Bool 'false))))
+                    (UpdateRow 'SrcStreams stream '(
+                        '('Name (Utf8 '@@replicationFeed%lu@@))
+                        '('State (Uint8 '%u))))))
+            ))", rid, tid, rid, tid, ui32(target.Kind), target.SrcPath.c_str(), target.DstPath.c_str(),
+                ui32(target.DstState), InvalidOwnerId, InvalidLocalPathId, tid, ui32(target.StreamState)));
+            ++tid;
+        }
+        env.LocalQuery(Sprintf(R"((
+            (let replication '('('Id (Uint64 '%lu))))
+            (let object '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
+            (return (AsList
+                (UpdateRow 'Replications replication '('('NextTargetId (Uint64 '%lu))))
+                (UpdateRow 'SchemaObjects object '('('TargetId (Uint64 '%lu))))))
+        ))", rid, rid, *objectId, tid, first));
+    }
+
+    // After cleanup the join is retried once the path is freed and replicates the table and its index.
+    void FreePathAndRejoin(TSchemaSyncEnv& env, bool indexed = true) {
+        env.Exec(env.Destination, "DROP TABLE `/Root/dst/late`;");
+        env.RebootController();
+        if (!indexed) {
+            env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/late") == R"([[[1u];["a"]]])"; },
+                "table replicated after the path is freed");
+            const auto desc = env.Describe();
+            UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 1, desc.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(SrcStreams(env, "/Root/src/late"), 1);
+            return;
+        }
+        env.WaitFor([&] {
+            const auto rows = env.Read(env.Destination, "/Root/dst/late/by_value/indexImplTable");
+            return rows == R"([[["a"];[1u]]])" || rows == R"([[[1u];["a"]]])";
+        }, "index impl table replicated after the path is freed");
+        const auto desc = env.Describe();
+        UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 2, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(SrcStreams(env, "/Root/src/late"), 1);
+        UNIT_ASSERT_VALUES_EQUAL(SrcStreams(env, "/Root/src/late/by_value/indexImplTable"), 1);
+    }
+
+    // ALTER cannot change credentials together with the state, so the stored config is edited.
+    void SetSourceTokenSecretName(TSchemaSyncEnv& env, const TString& name) {
+        const auto rid = env.GetReplicationId();
+        const auto row = env.LocalQuery(Sprintf(R"((
+            (let key '('('Id (Uint64 '%lu))))
+            (return (AsList (SetResult 'R (SelectRow 'Replications key '('Config)))))
+        ))", rid)).GetValue().GetStruct(0).GetOptional().GetOptional();
+        NKikimrReplication::TReplicationConfig config;
+        UNIT_ASSERT(config.ParseFromString(row.GetStruct(0).GetOptional().GetBytes()));
+        auto& token = *config.MutableSrcConnectionParams()->MutableOAuthToken();
+        token.ClearToken();
+        token.SetTokenSecretName(name);
+        TStringBuilder escaped;
+        for (const unsigned char c : config.SerializeAsString()) {
+            escaped << Sprintf("\\x%02x", c);
+        }
+        env.LocalQuery(Sprintf(R"((
+            (let key '('('Id (Uint64 '%lu))))
+            (return (AsList (UpdateRow 'Replications key '('('Config (String '"%s"))))))
+        ))", rid, escaped.c_str()));
+    }
+
+    void BlockJoin(TSchemaSyncEnv& env, bool indexed = true) {
+        env.Exec(env.Destination, "CREATE TABLE `/Root/dst/late` (key Uint32, value Utf8, PRIMARY KEY (key));");
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetInitialRoundDone(); }, "initial round");
+        env.Exec(env.Source, indexed ? CreateLateIndexed : "CREATE TABLE `/Root/src/late` (key Uint32, value Utf8, PRIMARY KEY (key));");
+        UpsertWithRetry(env, R"(UPSERT INTO `/Root/src/late` (key, value) VALUES (1u, "a"u);)");
+        WaitBlockedAndClean(env, indexed);
+    }
+
+    void WaitTargetsGone(TSchemaSyncEnv& env) {
+        NKikimrReplication::TEvDescribeReplicationResult desc;
+        env.WaitFor([&] {
+            desc = env.Describe();
+            return desc.TargetsSize() == 0;
+        }, "targets of the blocked join removed");
+        UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+        UNIT_ASSERT(HasObject(env, NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED));
+    }
+
+    // ALTER/PAUSE/RESUME during the join moved both targets to Alter; the table create then fails on the foreign table.
+    Y_UNIT_TEST(IndexTargetMovedToAlterIsStoppedWhenJoinFails) {
+        TSchemaSyncEnv env;
+        BlockJoin(env);
+        InjectTargets(env, {
+            {TReplication::ETargetKind::Table, "/Root/src/late", "/Root/dst/late",
+                TReplication::EDstState::Creating, TReplication::EStreamState::Removed},
+            {TReplication::ETargetKind::IndexTable, "/Root/src/late/by_value", "/Root/dst/late/by_value/indexImplTable",
+                TReplication::EDstState::Alter, TReplication::EStreamState::Removed},
+        });
+        env.RebootController();
+        WaitTargetsGone(env);
+        FreePathAndRejoin(env);
+    }
+
+    // A restart while the table target is parked behind an index target still being removed; the setup parks nothing.
+    Y_UNIT_TEST(ParkedTableTargetSurvivesRestart) {
+        TSchemaSyncEnv env;
+        BlockJoin(env, false);
+        InjectTargets(env, {
+            {TReplication::ETargetKind::Table, "/Root/src/late", "/Root/dst/late",
+                TReplication::EDstState::Done, TReplication::EStreamState::Removed},
+            {TReplication::ETargetKind::IndexTable, "/Root/src/late/by_value", "/Root/dst/late/by_value/indexImplTable",
+                TReplication::EDstState::Error, TReplication::EStreamState::Removing},
+        });
+        env.RebootController();
+        WaitTargetsGone(env);
+        env.WaitRound();
+        UNIT_ASSERT_VALUES_EQUAL(env.Describe().TargetsSize(), 0);
+        FreePathAndRejoin(env, false);
+    }
+
+    // A parked table defers DONE until its index target leaves; that target's stream create result arrives after DONE.
+    void DoneWaitsForIndexStreamCreate(bool reboot) {
+        TSchemaSyncEnv env;
+        BlockJoin(env);
+        InjectTargets(env, {
+            {TReplication::ETargetKind::Table, "/Root/src/late", "/Root/dst/late",
+                TReplication::EDstState::Done, TReplication::EStreamState::Removed},
+            {TReplication::ETargetKind::IndexTable, "/Root/src/late/by_value", "/Root/dst/late/by_value/indexImplTable",
+                TReplication::EDstState::Creating, TReplication::EStreamState::Creating},
+        });
+        env.SetCreateStreamLimit(0);
+        env.RebootController();
+        env.WaitRound();
+
+        env.Exec(env.Destination, TStringBuilder() << "ALTER ASYNC REPLICATION `" << TSchemaSyncEnv::ReplicationPath
+            << "` SET (STATE = 'DONE', FAILOVER_MODE = 'FORCE');");
+        if (reboot) {
+            env.RebootController();
+        }
+        Sleep(TDuration::Seconds(3));
+        auto desc = env.Describe();
+        UNIT_ASSERT_C(!desc.GetState().HasDone(), desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 2, desc.ShortDebugString());
+
+        env.SetCreateStreamLimit(1);
+        env.PokeCreateStreamQueue();
+        env.WaitFor([&] {
+            desc = env.Describe();
+            return desc.GetState().HasDone();
+        }, "done");
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 0, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(desc.GetSchemaSync().GetObjectCount(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(SrcStreams(env, "/Root/src/late"), 0);
+        UNIT_ASSERT_VALUES_EQUAL(SrcStreams(env, "/Root/src/late/by_value/indexImplTable"), 0);
+    }
+
+    Y_UNIT_TEST(DoneWaitsForIndexStreamCreateOfParkedTable) {
+        DoneWaitsForIndexStreamCreate(false);
+    }
+
+    Y_UNIT_TEST(DoneWaitsForIndexStreamCreateOfParkedTableAcrossReboot) {
+        DoneWaitsForIndexStreamCreate(true);
+    }
+
+    // After a restart the secret-named source credentials leave DONE without a source connection for that create.
+    Y_UNIT_TEST(DoneWithoutSourceConnectionCancelsIndexStreamCreate) {
+        TSchemaSyncEnv env;
+        BlockJoin(env);
+        InjectTargets(env, {
+            {TReplication::ETargetKind::Table, "/Root/src/late", "/Root/dst/late",
+                TReplication::EDstState::Done, TReplication::EStreamState::Removed},
+            {TReplication::ETargetKind::IndexTable, "/Root/src/late/by_value", "/Root/dst/late/by_value/indexImplTable",
+                TReplication::EDstState::Creating, TReplication::EStreamState::Creating},
+        });
+        env.SetCreateStreamLimit(0);
+        env.RebootController();
+        env.WaitRound();
+
+        env.Exec(env.Destination, TStringBuilder() << "ALTER ASYNC REPLICATION `" << TSchemaSyncEnv::ReplicationPath
+            << "` SET (STATE = 'DONE', FAILOVER_MODE = 'FORCE');");
+        Sleep(TDuration::Seconds(3));
+        SetSourceTokenSecretName(env, "missing-secret");
+        auto desc = env.Describe();
+        UNIT_ASSERT_C(!desc.GetState().HasDone(), desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 2, desc.ShortDebugString());
+
+        env.RebootController();
+        env.SetCreateStreamLimit(1);
+        env.PokeCreateStreamQueue();
+        env.WaitFor([&] {
+            desc = env.Describe();
+            return desc.GetState().HasDone();
+        }, "done");
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 0, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(desc.GetSchemaSync().GetObjectCount(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(SrcStreams(env, "/Root/src/late/by_value/indexImplTable"), 0);
+    }
+
+    // DONE persisted as deferred, as a restart would find it.
+    void SetDeferredDone(TSchemaSyncEnv& env) {
+        env.LocalQuery(Sprintf(R"((
+            (let key '('('Id (Uint64 '%lu))))
+            (return (AsList (UpdateRow 'Replications key '(
+                '('DesiredState (Uint8 '%u))
+                '('DeferredAlter (Bool 'true))))))
+        ))", env.GetReplicationId(), ui32(TReplication::EState::Done)));
+    }
+
+    // A restart under DONE finds the join's destination create unfinished and its source stream ready.
+    void DoneAfterRebootFinishesDstCreate(bool noConnection) {
+        TSchemaSyncEnv env;
+        BlockJoin(env, false);
+        InjectTargets(env, {
+            {TReplication::ETargetKind::Table, "/Root/src/late", "/Root/dst/late",
+                TReplication::EDstState::Creating, TReplication::EStreamState::Ready},
+        });
+        SetDeferredDone(env);
+        if (noConnection) {
+            SetSourceTokenSecretName(env, "missing-secret");
+        }
+        env.RebootController();
+
+        NKikimrReplication::TEvDescribeReplicationResult desc;
+        env.WaitFor([&] {
+            desc = env.Describe();
+            return desc.GetState().HasDone();
+        }, "done");
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 0, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(desc.GetSchemaSync().GetObjectCount(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(env.Read(env.Destination, "/Root/dst/late"), "[]");
+    }
+
+    Y_UNIT_TEST(DoneAfterRebootFinishesDstCreate) {
+        DoneAfterRebootFinishesDstCreate(false);
+    }
+
+    Y_UNIT_TEST(DoneAfterRebootWithoutSourceConnectionCancelsDstCreate) {
+        DoneAfterRebootFinishesDstCreate(true);
+    }
+
+    // A restart under deferred DONE finds a dropping table without its destination path id, though its create committed.
+    void DoneAfterRebootDropsOwnDst(TReplication::EDstState dstState, bool noConnection) {
+        TSchemaSyncEnv env;
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetInitialRoundDone(); }, "initial round");
+        env.Exec(env.Source, "CREATE TABLE `/Root/src/late` (key Uint32, value Utf8, PRIMARY KEY (key));");
+        UpsertWithRetry(env, R"(UPSERT INTO `/Root/src/late` (key, value) VALUES (1u, "a"u);)");
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/late") == R"([[[1u];["a"]]])"; }, "joined");
+
+        const auto rid = env.GetReplicationId();
+        const auto desc = env.Describe();
+        UNIT_ASSERT_VALUES_EQUAL(desc.TargetsSize(), 1);
+        const auto tid = desc.GetTargets(0).GetId();
+        const auto workers = env.LocalQuery(Sprintf(R"((
+            (let range '('('ReplicationId (Uint64 '%lu) (Uint64 '%lu)) '('TargetId (Uint64 '%lu) (Uint64 '%lu)) '('WorkerId (Null) (Void))))
+            (return (AsList (SetResult 'R (SelectRange 'Workers range '('WorkerId) '()))))
+        ))", rid, rid, tid, tid)).GetValue().GetStruct(0).GetOptional().GetStruct(0);
+        for (ui32 i = 0; i < workers.ListSize(); ++i) {
+            env.LocalQuery(Sprintf(R"((
+                (let key '('('ReplicationId (Uint64 '%lu)) '('TargetId (Uint64 '%lu)) '('WorkerId (Uint64 '%lu))))
+                (return (AsList (EraseRow 'Workers key)))
+            ))", rid, tid, workers.GetList(i).GetStruct(0).GetOptional().GetUint64()));
+        }
+        const auto objects = env.LocalQuery(Sprintf(R"((
+            (let range '('('ReplicationId (Uint64 '%lu) (Uint64 '%lu)) '('Id (Null) (Void))))
+            (return (AsList (SetResult 'R (SelectRange 'SchemaObjects range '('Id) '()))))
+        ))", rid, rid)).GetValue().GetStruct(0).GetOptional().GetStruct(0);
+        UNIT_ASSERT_VALUES_EQUAL(objects.ListSize(), 1);
+        env.LocalQuery(Sprintf(R"((
+            (let target '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
+            (let object '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
+            (return (AsList
+                (UpdateRow 'Targets target '(
+                    '('DstState (Uint8 '%u))
+                    '('DstPathOwnerId (Uint64 '%lu))
+                    '('DstPathLocalId (Uint64 '%lu))))
+                (UpdateRow 'SchemaObjects object '('('State (Uint8 '%u))))))
+        ))", rid, tid, rid, objects.GetList(0).GetStruct(0).GetOptional().GetUint64(), ui32(dstState),
+            InvalidOwnerId, InvalidLocalPathId, ui32(ESchemaObjectState::Dropping)));
+        SetDeferredDone(env);
+        if (noConnection) {
+            SetSourceTokenSecretName(env, "missing-secret");
+        }
+        env.RebootController();
+
+        NKikimrReplication::TEvDescribeReplicationResult last;
+        env.WaitFor([&] {
+            last = env.Describe();
+            return last.GetState().HasDone();
+        }, "done");
+        UNIT_ASSERT_VALUES_EQUAL_C(last.TargetsSize(), 0, last.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(env.Destination.GetDescription("/Root/dst/late").GetSchemeStatus(),
+            NKikimrScheme::StatusPathDoesNotExist);
+    }
+
+    Y_UNIT_TEST(DoneAfterRebootWithoutSourceConnectionDropsOwnDst) {
+        DoneAfterRebootDropsOwnDst(TReplication::EDstState::Creating, true);
+    }
+
+    Y_UNIT_TEST(DoneAfterRebootDropsOwnDstOfPathlessAlter) {
+        DoneAfterRebootDropsOwnDst(TReplication::EDstState::Alter, false);
+    }
+
+    Y_UNIT_TEST(DoneAfterRebootWithoutSourceConnectionDropsOwnDstOfPathlessAlter) {
+        DoneAfterRebootDropsOwnDst(TReplication::EDstState::Alter, true);
+    }
+
+    // A failed join still removing its source stream is not a failed removal: DONE waits for it.
+    Y_UNIT_TEST(DoneWaitsForStreamCleanupOfBlockedJoin) {
+        TSchemaSyncEnv env;
+        BlockJoin(env, false);
+        InjectTargets(env, {
+            {TReplication::ETargetKind::Table, "/Root/src/late", "/Root/dst/late",
+                TReplication::EDstState::Error, TReplication::EStreamState::Removing},
+        });
+        env.SetDropStreamLimit(0);
+        env.RebootController();
+        env.WaitRound();
+
+        env.Exec(env.Destination, TStringBuilder() << "ALTER ASYNC REPLICATION `" << TSchemaSyncEnv::ReplicationPath
+            << "` SET (STATE = 'DONE', FAILOVER_MODE = 'FORCE');");
+        Sleep(TDuration::Seconds(3));
+        auto desc = env.Describe();
+        UNIT_ASSERT_C(!desc.GetState().HasDone(), desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 1, desc.ShortDebugString());
+
+        env.SetDropStreamLimit(1);
+        env.PokeDropStreamQueue();
+        env.WaitFor([&] {
+            desc = env.Describe();
+            return desc.GetState().HasDone();
+        }, "done");
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 0, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(desc.GetSchemaSync().GetObjectCount(), 0);
+    }
+
+    // The real remover fails and exits: the retry of a later round must start a new one for the same stream.
+    Y_UNIT_TEST(FailedStreamDropOfBlockedJoinIsRetriedByNewRemover) {
+        TSchemaSyncEnv env;
+        env.Exec(env.Destination, "CREATE TABLE `/Root/dst/late` (key Uint32, value Utf8, PRIMARY KEY (key));");
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetInitialRoundDone(); }, "initial round");
+        env.SetDropStreamLimit(0);
+        env.Exec(env.Source, "CREATE TABLE `/Root/src/late` (key Uint32, value Utf8, PRIMARY KEY (key));");
+        env.WaitFor([&] {
+            return HasObject(env, NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED)
+                && env.Describe().TargetsSize() == 1 && SrcStreams(env, "/Root/src/late") == 1;
+        }, "blocked join holding its stream drop");
+        const auto rid = env.GetReplicationId();
+        const auto tid = env.Describe().GetTargets(0).GetId();
+        const auto streamState = [&] {
+            const auto row = env.LocalQuery(Sprintf(R"((
+                (let key '('('ReplicationId (Uint64 '%lu)) '('TargetId (Uint64 '%lu))))
+                (return (AsList (SetResult 'R (SelectRow 'SrcStreams key '('State)))))
+            ))", rid, tid)).GetValue().GetStruct(0).GetOptional();
+            UNIT_ASSERT_C(row.HasOptional(), "stream row removed");
+            return row.GetOptional().GetStruct(0).GetOptional().GetUint32();
+        };
+        const auto alter = [&](const TString& settings) {
+            env.Exec(env.Destination, TStringBuilder() << "ALTER ASYNC REPLICATION `" << TSchemaSyncEnv::ReplicationPath
+                << "` SET (" << settings << ");");
+        };
+
+        alter("STATE = 'PAUSED'");
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+        alter("TOKEN = 'nobody@builtin'");
+        env.SetDropStreamLimit(1);
+        env.PokeDropStreamQueue();
+        env.WaitFor([&] { return streamState() == ui32(TReplication::EStreamState::Error); }, "stream drop failed");
+        UNIT_ASSERT_VALUES_EQUAL(SrcStreams(env, "/Root/src/late"), 1);
+
+        alter("TOKEN = 'root@builtin'");
+        alter("STATE = 'STANDBY'");
+        env.WaitFor([&] {
+            return env.Describe().TargetsSize() == 0 && SrcStreams(env, "/Root/src/late") == 0;
+        }, "stream dropped by a new remover");
+        UNIT_ASSERT(HasObject(env, NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED));
+    }
+
+    // A blocked join waiting out its backoff, its cleanup done, leaves the rounds to the version check.
+    Y_UNIT_TEST(BlockedJoinInBackoffDoesNotForceWalks) {
+        TSchemaSyncEnv env;
+        BlockJoin(env, false);
+        auto desc = env.WaitRound();
+        const auto lastWalk = desc.GetSchemaSync().GetLastWalkTime().seconds() * 1000000ull
+            + desc.GetSchemaSync().GetLastWalkTime().nanos() / 1000;
+        const auto lastRound = desc.GetSchemaSync().GetLastRoundTime().seconds();
+        env.WaitRound();
+        env.WaitRound();
+        desc = env.WaitRound();
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetLastWalkTime().seconds() * 1000000ull
+            + desc.GetSchemaSync().GetLastWalkTime().nanos() / 1000, lastWalk, desc.ShortDebugString());
+        UNIT_ASSERT_C(desc.GetSchemaSync().GetLastRoundTime().seconds() > lastRound, desc.ShortDebugString());
+        UNIT_ASSERT(HasObject(env, NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED));
+    }
+
+    // PAUSE moved the joining table to Alter; its create then fails on a foreign table and nothing else is left.
+    Y_UNIT_TEST(PauseCompletesWhenTheLastJoinFails) {
+        TSchemaSyncEnv env;
+        BlockJoin(env, false);
+        InjectTargets(env, {
+            {TReplication::ETargetKind::Table, "/Root/src/late", "/Root/dst/late",
+                TReplication::EDstState::Alter, TReplication::EStreamState::Removed},
+        });
+        env.LocalQuery(Sprintf(R"((
+            (let key '('('Id (Uint64 '%lu))))
+            (return (AsList (UpdateRow 'Replications key '('('DesiredState (Uint8 '%u))))))
+        ))", env.GetReplicationId(), ui32(TReplication::EState::Paused)));
+        env.RebootController();
+        WaitTargetsGone(env);
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+    }
+
+    Y_UNIT_TEST(ForeignTableAtDestinationBlocksJoin) {
+        TSchemaSyncEnv env;
+        env.Exec(env.Destination, "CREATE TABLE `/Root/dst/late` (key Uint32, value Utf8, PRIMARY KEY (key));");
+        env.ExecData(env.Destination, R"(UPSERT INTO `/Root/dst/late` (key, value) VALUES (7u, "mine"u);)");
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetInitialRoundDone(); }, "initial round");
+
+        env.Exec(env.Source, "CREATE TABLE `/Root/src/late` (key Uint32, value Utf8, PRIMARY KEY (key));");
+
+        NKikimrReplication::TEvDescribeReplicationResult desc;
+        env.WaitFor([&] {
+            desc = env.Describe();
+            for (const auto& object : desc.GetSchemaSync().GetObjects()) {
+                if (object.GetSrcPath() == "/Root/src/late"
+                    && object.GetState() == NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }, "blocked object");
+
+        UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(env.Read(env.Destination, "/Root/dst/late"), R"([[[7u];["mine"]]])");
+        env.WaitFor([&] {
+            return env.Describe().TargetsSize() == 0
+                && env.Source.GetDescription("/Root/src/late").GetPathDescription().GetTable().CdcStreamsSize() == 0;
+        }, "blocked target and its changefeed removed");
+
+        // A blocked join backs off: no changefeed is created again for the next rounds.
+        env.WaitRound();
+        env.WaitRound();
+        UNIT_ASSERT_VALUES_EQUAL(env.Describe().TargetsSize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(env.Source.GetDescription("/Root/src/late").GetPathDescription().GetTable().CdcStreamsSize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(env.Read(env.Destination, "/Root/dst/late"), R"([[[7u];["mine"]]])");
+    }
+}
+
+}

@@ -10,7 +10,7 @@ Budget per erasure mode from ``cluster.yaml`` (``static_erasure`` or ``erasure``
 A fail domain is ``"<dc>/<rack>"`` by default (:func:`fail_domain_key`): rack labels repeat across
 DCs, so the realm must be part of the key. With ``fail_domain_type: disk``, every configured drive is
 a separate fail domain. Slot (dynamic node) kills cost no redundancy and draw from a separate budget
-instead: ≤30% of the cluster's slots at once.
+instead: ≤30% of slots in each pile at once (cluster-wide without bridge).
 
 An unusable config raises :class:`FailureModelConfigError` and the orchestrator refuses to start
 (``app.require_failure_model_or_die``) — there is no unguarded mode.
@@ -33,6 +33,11 @@ from ydb.tests.stability.nemesis.internal.orchestrator.nemesis.chaos_target impo
     TargetKind,
 )
 from ydb.tools.cfg.config_yaml import load as load_cluster_yaml
+
+from ydb.tests.stability.nemesis.internal.orchestrator.nemesis.target_topology import (
+    TargetTopology,
+    fail_domain_key,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -67,7 +72,6 @@ DEFAULT_SLOT_FRACTION: float = 0.3
 
 _UNKNOWN_DC = "?"                      # host with no ``location.data_center``
 _SYNTHETIC_DOMAIN_PREFIX = "__host__:"  # host with no rack in ``cluster.yaml``
-_DISK_DOMAIN_PREFIX = "__disk__:"
 
 # ``ydb/tools/cfg`` accepts either spelling of the erasure mode -- see the ``anyOf`` on
 # CLUSTER_DETAILS_SCHEMA in ``ydb/tools/cfg/validation.py`` -- and a V2 config renames
@@ -95,21 +99,27 @@ def _slots_within_budget(active_slots: int, add_slots: int, max_slots: int) -> b
     return active_slots + add_slots <= max_slots
 
 
-def fail_domain_key(datacenter: str | None, rack: str) -> str:
-    """``"<dc>/<rack>"`` — rack labels are only unique inside a datacenter."""
-    return f"{datacenter or _UNKNOWN_DC}/{rack}"
-
-
 @dataclass(frozen=True)
 class Footprint:
     """What one fault consumes: fail-domain keys and/or slots. A tablet fault consumes neither."""
 
     racks: frozenset[str] = frozenset()
     slots: int = 0
+    slots_by_pile: tuple[tuple[int, int], ...] = ()
+    whole_piles: frozenset[int] = frozenset()
 
     def __bool__(self) -> bool:
         """True if this represents a real impairment (used to decide fact-based recovery)."""
-        return bool(self.racks) or self.slots > 0
+        return bool(self.whole_piles or self.racks) or self.slots > 0
+
+
+def _footprint_slots_fit(footprint, active, limit, pile_active, pile_limits) -> bool:
+    if pile_limits is None:
+        return _slots_within_budget(active, footprint.slots, limit)
+    counts = dict(footprint.slots_by_pile)
+    if sum(counts.values()) != footprint.slots or any(n < 0 for n in counts.values()):
+        return False
+    return all(p in pile_limits and pile_active.get(p, 0) + n <= pile_limits[p] for p, n in counts.items())
 
 
 @dataclass(frozen=True)
@@ -148,29 +158,37 @@ class HostTopology:
     host: str
     rack: str | None
     datacenter: str | None
-    disks: int = 0
+    bridge_pile_id: int | None = None
+    drive_paths: tuple[str, ...] = ()
+
+    @property
+    def disks(self) -> int:
+        return len(self.drive_paths)
 
 
 class ClusterTopologyModel:
     """``cluster.yaml`` -> erasure mode + host/rack/datacenter map, or :class:`FailureModelConfigError`.
 
     ``rack_of`` / ``dc_of`` give the raw ``location`` labels (inventory, UI); the guard reasons in
-    fail-domain keys via ``domain_of`` / ``failure_domains_in_dc`` / ``disk_domains_of``.
+    fail-domain keys resolved by TargetTopology for each affected resource.
     """
 
-    def __init__(self, yaml_path: str | None) -> None:
+    def __init__(self, yaml_path: str | None = None, *, document=None, node_drives=None) -> None:
         self.yaml_path = yaml_path or ""
         self.hosts: dict[str, HostTopology] = {}
+        self.pile_names: dict[int, str] = {}
         # fail-domain key ("<dc>/<rack>") -> datacenter
         self._domain_to_dc: dict[str, str | None] = {}
         self.tolerance = FailureTolerance.from_erasure("")
-        self.fail_domain_type = "rack"
-        self._parse()
+        # The viewer identifies static processes by node ID even when they share localhost.
+        self.node_drives = node_drives or {}
+        self.fail_domain_type = "disk" if self.node_drives else "rack"
+        self._parse(document)
 
     # -- parsing ------------------------------------------------------------
 
-    def _parse(self) -> None:
-        doc = self._load_doc(self.yaml_path)
+    def _parse(self, document=None) -> None:
+        doc = self._load_doc(self.yaml_path) if document is None else document
         erasure, erasure_key = _find_erasure(doc)
         self.tolerance = FailureTolerance.from_erasure(erasure)
         config = doc.get("config") if isinstance(doc.get("config"), dict) else {}
@@ -189,16 +207,18 @@ class ClusterTopologyModel:
                 f"failure model understands (expected mirror-3-dc, block-4-2 or none)"
             )
 
-        drive_counts: dict[str, int] = {}
-        host_configs = doc.get("host_configs", config.get("host_configs"))
-        if isinstance(host_configs, list):
-            for host_config in host_configs:
-                if not isinstance(host_config, dict):
-                    continue
-                config_id = host_config.get("host_config_id")
-                drives = host_config.get("drive")
-                if config_id is not None and isinstance(drives, list):
-                    drive_counts[str(config_id)] = len(drives)
+        drive_paths = {}
+        if self.fail_domain_type == "disk":
+            for cfg in doc.get("host_configs", config.get("host_configs")) or []:
+                if not isinstance(cfg, dict) or cfg.get("host_config_id") is None:
+                    raise FailureModelConfigError("Missing host_config_id for disk failure domains")
+                key = str(cfg["host_config_id"])
+                if key in drive_paths:
+                    raise FailureModelConfigError(f"Duplicate host_config_id {key}")
+                drives = cfg.get("drive")
+                if not isinstance(drives, list) or any(not isinstance(d, dict) for d in drives):
+                    raise FailureModelConfigError(f"Invalid drive list for host_config_id {key}")
+                drive_paths[key] = tuple(d.get("path") for d in drives)
 
         hosts = doc.get("hosts")
         if not isinstance(hosts, list) or not hosts:
@@ -206,6 +226,16 @@ class ClusterTopologyModel:
         if not isinstance(hosts, list) or not hosts:
             raise FailureModelConfigError(f"{self.yaml_path}: no 'hosts' list to build a topology from")
 
+        bridge = doc.get("bridge_config", (doc.get("config") or {}).get("bridge_config"))
+        if bridge is not None:
+            piles = bridge.get("piles") if isinstance(bridge, dict) else None
+            if not isinstance(piles, list) or not piles:
+                raise FailureModelConfigError("bridge_config must declare piles")
+            names = [p.get("name") if isinstance(p, dict) else None for p in piles]
+            if any(not isinstance(n, str) or not n for n in names) or len(set(names)) != len(names):
+                raise FailureModelConfigError("bridge pile names must be non-empty and unique")
+            self.pile_names = dict(enumerate(names))
+        pile_ids = {name: idx for idx, name in self.pile_names.items()}
         needs_realm = self.tolerance.kind == "realm_plus_domain"
         for h in hosts:
             if not isinstance(h, dict):
@@ -230,17 +260,25 @@ class ClusterTopologyModel:
                 )
             rack = str(rack)
             dc = str(dc) if dc is not None else None
-            disks = drive_counts.get(str(h.get("host_config_id")), 0)
-            if self.fail_domain_type == "disk" and disks <= 0:
+            paths = drive_paths.get(str(h.get("host_config_id")), ())
+            if self.fail_domain_type == "disk" and not self.node_drives and not paths:
                 raise FailureModelConfigError(
                     f"{self.yaml_path}: host {name} has no configured drives; "
                     "fail_domain_type=disk requires host_config_id with a non-empty drive list"
                 )
-            self.hosts[name] = HostTopology(host=name, rack=rack, datacenter=dc, disks=disks)
-            self._domain_to_dc[fail_domain_key(dc, rack)] = dc
+            if any(not isinstance(path, str) or not path for path in paths) or len(set(paths)) != len(paths):
+                raise FailureModelConfigError(f"Invalid or duplicate drive paths on {name}")
+            pile_id = None
+            if self.pile_names:
+                pile_name = loc.get("bridge_pile_name")
+                if pile_name not in pile_ids:
+                    raise FailureModelConfigError(f"host {name} has unknown location.bridge_pile_name: {pile_name!r}")
+                pile_id = pile_ids[pile_name]
+            self.hosts[name] = HostTopology(host=name, rack=rack, datacenter=dc, bridge_pile_id=pile_id, drive_paths=paths)
+            self._domain_to_dc[fail_domain_key(dc, rack, pile_id)] = dc
 
         failure_domain_count = (
-            sum(host.disks for host in self.hosts.values())
+            sum(map(len, self.node_drives.values())) + sum(host.disks for host in self.hosts.values())
             if self.fail_domain_type == "disk" else len(self._domain_to_dc)
         )
         logger.info(
@@ -282,46 +320,37 @@ class ClusterTopologyModel:
         t = self.hosts.get(host)
         return t.datacenter if t else None
 
+    def pile_of(self, host: str) -> int | None:
+        t = self.hosts.get(host)
+        return t.bridge_pile_id if t else None
+
     def domain_of(self, host: str) -> str | None:
         """Rack-domain key of ``host``, or None if it is not in ``cluster.yaml``."""
         t = self.hosts.get(host)
         if t is None or t.rack is None:
             return None
-        return fail_domain_key(t.datacenter, t.rack)
+        return fail_domain_key(t.datacenter, t.rack, t.bridge_pile_id)
 
     def domains_in_dc(self, dc: str | None) -> set[str]:
         """Rack-domain keys of realm ``dc``."""
         return {d for d, ddc in self._domain_to_dc.items() if ddc == dc}
 
-    def disk_domains_of(self, host: str) -> set[str]:
-        topology = self.hosts.get(host)
-        if self.fail_domain_type != "disk" or topology is None:
-            return set()
-        return {
-            f"{_DISK_DOMAIN_PREFIX}{fail_domain_key(topology.datacenter, host)}/{drive}"
-            for drive in range(topology.disks)
-        }
-
-    def failure_domains_in_dc(self, dc: str | None) -> set[str]:
-        if self.fail_domain_type != "disk":
-            return self.domains_in_dc(dc)
-        result: set[str] = set()
-        for host, topology in self.hosts.items():
-            if topology.datacenter == dc:
-                result |= self.disk_domains_of(host)
-        return result
+    def drives_for(self, resource) -> tuple[str, ...]:
+        if self.node_drives:
+            return self.node_drives[resource.node_id]
+        return self.hosts[resource.host].drive_paths
 
     def dc_of_domain(self, domain: str) -> str | None:
         return self._domain_to_dc.get(domain)
 
 
 class BudgetView:
-    """Read-only budget snapshot: one lock for a whole menu of candidates.
+    """Detached budget snapshot: one lock for a whole menu of candidates.
 
     Advisory — :meth:`FailureModelGuard.reserve` re-checks atomically before anything is injected.
     """
 
-    __slots__ = ("impaired_racks", "impaired_slots", "touched", "_is_tolerable", "_max_slots")
+    __slots__ = ("impaired_racks", "impaired_slots", "touched", "whole_piles", "_is_tolerable", "_max_slots", "_pile_slots", "_pile_limits")
 
     def __init__(
         self,
@@ -331,17 +360,38 @@ class BudgetView:
         touched: frozenset[str],
         is_tolerable,
         max_slots: int,
+        pile_slots=None,
+        pile_limits=None,
+        whole_piles=frozenset(),
     ) -> None:
         self.impaired_racks = impaired_racks
         self.impaired_slots = impaired_slots
         self.touched = touched
+        self.whole_piles = whole_piles
         self._is_tolerable = is_tolerable
         self._max_slots = max_slots
+        self._pile_slots = dict(pile_slots or {})
+        self._pile_limits = None if pile_limits is None else dict(pile_limits)
 
     def fits(self, footprint: Footprint) -> bool:
+        if self.whole_piles:
+            return False
+        if footprint.whole_piles:
+            return (len(footprint.whole_piles) == 1 and self._pile_limits is not None
+                    and len(self._pile_limits) >= 2 and footprint.whole_piles.issubset(self._pile_limits)
+                    and not self.touched and not self.impaired_racks and not self.impaired_slots)
         return self._is_tolerable(
             set(self.impaired_racks) | set(footprint.racks)
-        ) and _slots_within_budget(self.impaired_slots, footprint.slots, self._max_slots)
+        ) and _footprint_slots_fit(footprint, self.impaired_slots, self._max_slots, self._pile_slots, self._pile_limits)
+
+    def account(self, key: str, footprint: Footprint) -> None:
+        """Simulate a reservation in this detached view while filtering a batch."""
+        self.touched |= {key}
+        self.whole_piles |= footprint.whole_piles
+        self.impaired_racks |= footprint.racks
+        self.impaired_slots += footprint.slots
+        for pile, count in footprint.slots_by_pile:
+            self._pile_slots[pile] = self._pile_slots.get(pile, 0) + count
 
 
 @dataclass
@@ -349,9 +399,9 @@ class _Impairment:
     """One recorded fault; held until release / record_extract (no timer expiry)."""
 
     execution_id: str
-    racks: set[str]
+    footprint: Footprint
     identity_key: str
-    slots: int = 0
+    identity_keys: frozenset[str] = frozenset()
 
 
 class FailureModelGuard:
@@ -362,6 +412,7 @@ class FailureModelGuard:
         topology: ClusterTopologyModel,
         *,
         total_slots: int = 0,
+        inventory=None,
         slot_fraction: float = DEFAULT_SLOT_FRACTION,
         metrics=None,
     ) -> None:
@@ -369,15 +420,37 @@ class FailureModelGuard:
         self._lock = threading.Lock()
         self._impairments: list[_Impairment] = []
         self._metrics = metrics
-        slots = max(0, int(total_slots))
+        self._placement = TargetTopology(
+            topology,
+            nodes=inventory.nodes.values() if inventory is not None else (),
+            slots=inventory.slots.values() if inventory is not None else (),
+        )
+        self._pile_totals = {p: self._placement.slots_per_pile.get(p, 0) for p in topology.pile_names}
+        if topology.pile_names and total_slots and inventory is None:
+            raise FailureModelConfigError("Bridge slot budgets require per-slot inventory")
+        self._pile_limits = {
+            p: max(1, int(n * float(slot_fraction))) if n else 0 for p, n in self._pile_totals.items()
+        } if topology.pile_names else None
+        slots = sum(self._pile_totals.values()) if topology.pile_names else max(0, int(total_slots))
         self._total_slots = slots
         # ≥1 on small clusters; 0 (unknown) never blocks.
-        self._max_slots = max(1, int(slots * float(slot_fraction))) if slots else 0
+        self._max_slots = (sum(self._pile_limits.values()) if self._pile_limits is not None
+                           else (max(1, int(slots * float(slot_fraction))) if slots else 0))
 
     @property
     def enabled(self) -> bool:
         """Always True — an unusable topology raises at construction. Reported in :meth:`snapshot`."""
         return self._topology.guards
+
+    def reconfigure(self, replacement):
+        """Replace budget placement only after all leases have recovered."""
+        with self._lock:
+            if self._impairments:
+                raise RuntimeError("Cannot refresh topology with active leases")
+            for name in ("_topology", "_placement", "_pile_totals", "_pile_limits", "_total_slots", "_max_slots"):
+                setattr(self, name, getattr(replacement, name))
+            if self._metrics:
+                self._metrics.sync_budget_gauges(replacement.snapshot())
 
     def set_metrics(self, metrics) -> None:
         """Attach orchestrator metrics emitter (late bind from app init)."""
@@ -385,65 +458,23 @@ class FailureModelGuard:
 
     # -- failure-domain resolution ------------------------------------------
 
-    def _racks_for_host(self, host: str, scope: ImpactScope) -> set[str]:
-        """Fail domains touched by injecting ``scope`` on ``host``."""
-        if scope == ImpactScope.DATACENTER:
-            dc = self._topology.dc_of(host)
-            domains = self._topology.failure_domains_in_dc(dc)
-            return set(domains) if domains else {self._synthetic_key(host)}
-        if self._topology.fail_domain_type == "disk":
-            domains = self._topology.disk_domains_of(host)
-            if domains:
-                return domains
-            tolerance = self._topology.tolerance
-            count = tolerance.max_domains + 1 if tolerance.kind == "domains" else 1
-            dc = self._topology.dc_of(host)
-            return {
-                f"{_DISK_DOMAIN_PREFIX}{fail_domain_key(dc, host)}/unknown-{drive}"
-                for drive in range(count)
-            }
-        # Everything else collapses to the host's own domain (SLOT is routed to the slot budget).
-        domain = self._topology.domain_of(host)
-        return {domain if domain is not None else self._synthetic_key(host)}
-
     @staticmethod
     def _is_slot(target: ChaosTarget, scope: ImpactScope) -> bool:
-        """A slot fault: draws from the slot budget, not from a fail domain."""
         return scope is ImpactScope.SLOT or target.kind is TargetKind.SLOT
 
-    def _racks_for_target(self, target: ChaosTarget, scope: ImpactScope) -> set[str]:
-        if target.kind is TargetKind.TABLET or self._is_slot(target, scope):
-            return set()
-        if (
-            (target.kind is TargetKind.DISK or scope == ImpactScope.DISK)
-            and self._topology.fail_domain_type == "disk"
-        ):
-            dc = self._topology.dc_of(target.host)
-            disk = target.disk_path or f"node-{target.node_id}"
-            return {f"{_DISK_DOMAIN_PREFIX}{fail_domain_key(dc, target.host)}/{disk}"}
-        if target.kind is TargetKind.DATACENTER or scope == ImpactScope.DATACENTER:
-            dc = target.group_id or self._topology.dc_of(target.host)
-            domains = self._topology.failure_domains_in_dc(dc)
-            return set(domains) if domains else {self._synthetic_key(target.host)}
-        return self._racks_for_host(target.host, scope)
-
-    def _synthetic_key(self, host: str) -> str:
-        """Fail-domain key for a host with no rack in ``cluster.yaml``; still namespaced by realm."""
-        return f"{_SYNTHETIC_DOMAIN_PREFIX}{fail_domain_key(self._topology.dc_of(host), host)}"
-
     def _realm_of_domain(self, domain: str) -> str | None:
-        """Realm of a fail-domain key, synthetic ones included."""
-        for prefix in (_SYNTHETIC_DOMAIN_PREFIX, _DISK_DOMAIN_PREFIX):
-            if domain.startswith(prefix):
-                dc = domain[len(prefix) :].split("/", 1)[0]
-                return None if dc == _UNKNOWN_DC else dc
-        return self._topology.dc_of_domain(domain)
+        if domain.startswith(_SYNTHETIC_DOMAIN_PREFIX):
+            dc = domain[len(_SYNTHETIC_DOMAIN_PREFIX):].split("/", 1)[0]
+            return None if dc == _UNKNOWN_DC else dc
+        return self._placement.domain_to_dc.get(domain)
 
     def footprint_for(self, target: ChaosTarget, scope: ImpactScope) -> Footprint:
-        """Empty for tablets, one slot for slot kills, the host's fail domain(s) otherwise."""
+        racks, counts = self._placement.resolve(target, scope.value)
         return Footprint(
-            racks=frozenset(self._racks_for_target(target, scope)),
-            slots=1 if self._is_slot(target, scope) else 0,
+            whole_piles=frozenset({int(target.group_id)}) if target.kind is TargetKind.PILE else frozenset(),
+            racks=racks,
+            slots=sum(n for _, n in counts),
+            slots_by_pile=counts if self._pile_limits is not None else (),
         )
 
     # -- impairment bookkeeping (call under _lock) --------------------------
@@ -451,24 +482,42 @@ class FailureModelGuard:
     def _active_racks(self) -> set[str]:
         active: set[str] = set()
         for imp in self._impairments:
-            active |= imp.racks
+            if not imp.footprint.whole_piles:
+                active |= imp.footprint.racks
         return active
 
     def _active_slots(self) -> int:
-        return sum(imp.slots for imp in self._impairments)
+        return sum(imp.footprint.slots for imp in self._impairments if not imp.footprint.whole_piles)
 
-    def _slots_ok(self, add_slots: int) -> bool:
-        """Whether ``add_slots`` more slots stay within the budget."""
-        if add_slots <= 0 or self._max_slots <= 0:
-            return True
-        return _slots_within_budget(self._active_slots(), add_slots, self._max_slots)
+    def _active_slots_by_pile(self) -> dict[int, int]:
+        counts = {}
+        for imp in self._impairments:
+            if imp.footprint.whole_piles:
+                continue
+            for pile, count in imp.footprint.slots_by_pile:
+                counts[pile] = counts.get(pile, 0) + count
+        return counts
+
+    def _whole_piles(self):
+        return frozenset(p for imp in self._impairments for p in imp.footprint.whole_piles)
 
     def _touched_keys(self) -> set[str]:
-        return {imp.identity_key for imp in self._impairments}
+        return {key for imp in self._impairments for key in (imp.identity_keys | {imp.identity_key})}
 
     # -- tolerance check ----------------------------------------------------
 
     def _is_tolerable(self, impaired_racks: set[str]) -> bool:
+        if self._topology.pile_names:
+            by_pile = {}
+            for domain in impaired_racks:
+                pile = self._placement.domain_to_pile.get(domain)
+                if pile not in self._topology.pile_names:
+                    return False
+                by_pile.setdefault(pile, set()).add(domain)
+            return all(self._pile_is_tolerable(domains) for domains in by_pile.values())
+        return self._pile_is_tolerable(impaired_racks)
+
+    def _pile_is_tolerable(self, impaired_racks: set[str]) -> bool:
         tol = self._topology.tolerance
         n = len(impaired_racks)
         if tol.kind == "none":
@@ -499,8 +548,8 @@ class FailureModelGuard:
     ) -> list[ChaosTarget]:
         """Safe subset of ``candidates`` against the current fail-domain budget.
 
-        Skips already-impaired identities. Fail domains only — a slot candidate has none, so it is
-        always admitted here and :meth:`reserve` is what refuses it.
+        Skips already-impaired identities and checks storage and slot budgets in every pile.
+        :meth:`reserve` re-checks atomically before dispatch.
 
         ``jointly=True`` (default): each admission narrows the budget for the next — a maximal
         packing in candidate order (first hosts win). Use when a planner may act on several
@@ -509,58 +558,66 @@ class FailureModelGuard:
         ``jointly=False``: each candidate is checked only against the current impairments — for
         single-inject ticks that then ``random.choice`` among the result.
         """
-        candidates = list(candidates)
         safe: list[ChaosTarget] = []
-        with self._lock:
-            active = self._active_racks()
-            touched = self._touched_keys()
-            for target in candidates:
-                if target.identity_key() in touched:
-                    continue
-                racks = self._racks_for_target(target, scope)
-                if not racks:
-                    # e.g. TABLET — always safe for erasure budget
-                    safe.append(target)
-                    continue
-                hypothetical = active | racks
-                if self._is_tolerable(hypothetical):
-                    safe.append(target)
-                    if jointly:
-                        active = hypothetical
+        view = self.budget_view()
+        for target in candidates:
+            key = target.identity_key()
+            if key in view.touched:
+                continue
+            fp = self.footprint_for(target, scope)
+            if view.fits(fp):
+                safe.append(target)
+                if jointly:
+                    view.account(key, fp)
         return safe
 
     # -- lease-based budget API ---------------------------------------------
 
     def _snapshot_unlocked(self) -> dict:
         active = sorted(self._active_racks())
-        return {
+        result = {
             "enabled": self.enabled,
             "erasure": self._topology.tolerance.erasure,
+            "fail_domain_type": self._topology.fail_domain_type,
             "impaired_racks": active,
             "impaired_slots": self._active_slots(),
             "total_slots": self._total_slots,
             "max_slots": self._max_slots,
             "tracked_executions": len(self._impairments),
         }
+        if self._pile_limits is not None:
+            result["max_pile_faults"] = 1
+            result["impaired_piles"] = sorted(self._whole_piles())
+            counts = self._active_slots_by_pile()
+            result["piles"] = {
+                str(pile): {
+                    "name": name,
+                    "erasure": self._topology.tolerance.erasure,
+                    "impaired_racks": [d for d in active if self._placement.domain_to_pile.get(d) == pile],
+                    "impaired_slots": counts.get(pile, 0),
+                    "total_slots": self._pile_totals[pile],
+                    "max_slots": self._pile_limits[pile],
+                }
+                for pile, name in self._topology.pile_names.items()
+            }
+        return result
 
     def reserve(
         self,
         footprint: Footprint,
         identity_key: str | None = None,
         *,
+        identity_keys: Iterable[str] = (),
         target: ChaosTarget | None = None,
         nemesis_type: str | None = None,
         source: str | None = None,
     ) -> str | None:
         """Claim ``footprint``; return lease id or None. Held until :meth:`release`."""
+        keys = frozenset(identity_keys) | ({identity_key} if identity_key else set())
         metrics = self._metrics
         with self._lock:
-            if not self._is_tolerable(self._active_racks() | set(footprint.racks)):
-                snap = self._snapshot_unlocked() if metrics is not None else None
-                rejected = True
-                lease_id = None
-                key = identity_key
-            elif not self._slots_ok(footprint.slots):
+            view = self._budget_view_unlocked()
+            if keys & view.touched or not view.fits(footprint):
                 snap = self._snapshot_unlocked() if metrics is not None else None
                 rejected = True
                 lease_id = None
@@ -572,9 +629,9 @@ class FailureModelGuard:
                 self._impairments.append(
                     _Impairment(
                         execution_id=lease_id,
-                        racks=set(footprint.racks),
+                        footprint=footprint,
                         identity_key=key,
-                        slots=footprint.slots,
+                        identity_keys=keys,
                     )
                 )
                 snap = self._snapshot_unlocked() if metrics is not None else None
@@ -604,13 +661,19 @@ class FailureModelGuard:
     def budget_view(self) -> BudgetView:
         """Snapshot both budgets and the impaired identities under one lock."""
         with self._lock:
-            return BudgetView(
-                impaired_racks=frozenset(self._active_racks()),
-                impaired_slots=self._active_slots(),
-                touched=frozenset(self._touched_keys()),
-                is_tolerable=self._is_tolerable,
-                max_slots=self._max_slots,
-            )
+            return self._budget_view_unlocked()
+
+    def _budget_view_unlocked(self):
+        return BudgetView(
+            impaired_racks=frozenset(self._active_racks()),
+            impaired_slots=self._active_slots(),
+            whole_piles=self._whole_piles(),
+            touched=frozenset(self._touched_keys()),
+            is_tolerable=self._is_tolerable,
+            max_slots=self._max_slots,
+            pile_slots=self._active_slots_by_pile(),
+            pile_limits=self._pile_limits,
+        )
 
     def release(
         self,
@@ -639,7 +702,7 @@ class FailureModelGuard:
         if metrics is not None:
             metrics.budget_released(
                 lease_id=lease_id,
-                footprint=Footprint(racks=frozenset(removed.racks), slots=removed.slots),
+                footprint=removed.footprint,
                 identity_key=removed.identity_key,
                 budget_after=snap,
                 reason=reason,
@@ -674,9 +737,8 @@ class FailureModelGuard:
             self._impairments.append(
                 _Impairment(
                     execution_id=execution_id,
-                    racks=set(footprint.racks),
+                    footprint=footprint,
                     identity_key=identity,
-                    slots=footprint.slots,
                 )
             )
             snap = self._snapshot_unlocked() if metrics is not None else None
@@ -731,7 +793,7 @@ class FailureModelGuard:
         if removed is not None and metrics is not None:
             metrics.budget_released(
                 lease_id=removed.execution_id,
-                footprint=Footprint(racks=frozenset(removed.racks), slots=removed.slots),
+                footprint=removed.footprint,
                 identity_key=removed.identity_key,
                 budget_after=snap,
                 reason=reason,

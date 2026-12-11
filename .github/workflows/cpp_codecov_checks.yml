@@ -3,7 +3,8 @@ name: C++ coverage retry statuses
 on:
   workflow_run:
     # Keep listening for retries of runs created before the display-name change.
-    workflows: ["Codecov C++", "Codecov C++ (SDK / CLI / workload)"]
+    # Workflow names are glob patterns; escape literal plus signs.
+    workflows: ['Codecov C\+\+', 'Codecov C\+\+ (SDK / CLI / workload)']
     types: [in_progress, completed]
 
 permissions: {}

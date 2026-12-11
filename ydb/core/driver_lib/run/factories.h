@@ -1,5 +1,6 @@
 #pragma once
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_util_devicemode.h>
+#include <ydb/core/driver_lib/federated_query/federated_query.h>
 #include <ydb/core/mon/mon.h>
 #include <ydb/core/tx/datashard/export_iface.h>
 #include <ydb/core/tx/replication/service/transfer_writer_factory.h>
@@ -62,6 +63,8 @@ struct TModuleFactories {
     IActor*(*CreateTicketParser)(const TTicketParserSettings&);
     IActor*(*FolderServiceFactory)(const NKikimrProto::NFolderService::TFolderServiceConfig&);
     IActor*(*CreateTokenManager)(const TTokenManagerSettings&);
+
+    std::shared_ptr<const IFederatedQueryGrpcServicesFactory> FederatedQueryGrpcServicesFactory;
 
     // Factory for grpc services
     TGrpcServiceFactory GrpcServiceFactory;

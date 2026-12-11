@@ -59,7 +59,9 @@ private:
 
     const bool AllowEmptyDatabase;
     EView View = EView::Piles;
-    bool Detailed = false;
+    bool AllColumns = false;
+    TString ColumnsOption;
+    TVector<TString> Columns;
     bool NotSynced = false;
     TString DatabasePath;
     TString StoragePool;
@@ -142,6 +144,18 @@ public:
 private:
     bool AllowEmptyDatabase = false;
     bool SkipStoragePoolConversion = false;
+};
+
+class TCommandBridgeSetS3Keys : public TYdbCommand {
+public:
+    explicit TCommandBridgeSetS3Keys(bool allowEmptyDatabase);
+    void Config(TConfig& config) override;
+    bool Prompt(TConfig& config) override;
+    int Run(TConfig& config) override;
+
+private:
+    bool AllowEmptyDatabase;
+    TString Pile;
 };
 
 class TCommandBridgeProvisionPile : public TYdbCommand {

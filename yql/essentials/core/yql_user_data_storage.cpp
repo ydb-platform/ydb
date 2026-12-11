@@ -1,5 +1,7 @@
 #include "yql_user_data_storage.h"
 
+#include <yql/essentials/core/project_settings/yql_project_settings.h>
+#include <yql/essentials/core/user_data/file_name.h>
 #include <yql/essentials/utils/log/profile.h>
 
 #include <yql/essentials/utils/future_action.h>
@@ -13,33 +15,36 @@
 
 namespace {
 const auto Sep = '/';
-const TString Root(1, Sep);
-const TString Home = "home";
-const TString HomePath = Root + Home + Sep;
+const TString HomePath(NYql::NUserData::HomePath);
 
-template <typename DataMapType, typename F>
-void EnumFolderContent(DataMapType& data, const TString& folderPath, ui32 maxFileCount, F&& f) {
+template <typename F>
+bool EnumFolderContent(const NYql::TUserDataTable& userData, const NYql::TUserDataTable* projectData, const TString& folderPath, ui32 maxFileCount, F&& f) {
     ui32 count = 0;
-    for (auto& p : data) {
-        if (!p.first.IsFile() || !p.first.Alias().StartsWith(folderPath)) {
-            continue;
-        }
-
-        f(p.first, p.second);
-
-        if (count++ >= maxFileCount) {
+    for (const auto* data : {&userData, projectData}) {
+        if (!data) {
             break;
         }
+        for (const auto& [key, block] : *data) {
+            if (!key.IsFile() || !key.Alias().StartsWith(folderPath) || (data == projectData && userData.contains(key))) {
+                continue;
+            }
+
+            if (!f(key, block) || count++ >= maxFileCount) {
+                return true;
+            }
+        }
     }
+    return count != 0;
 }
 
 } // namespace
 
 namespace NYql {
 
-TUserDataStorage::TUserDataStorage(TFileStoragePtr fileStorage, TUserDataTable data, IUdfResolver::TPtr udfResolver, TUdfIndex::TPtr udfIndex)
+TUserDataStorage::TUserDataStorage(TFileStoragePtr fileStorage, TUserDataTable data, IUdfResolver::TPtr udfResolver, TUdfIndex::TPtr udfIndex, TUserDataTable projectData)
     : FileStorage_(std::move(fileStorage))
     , UserData_(std::move(data))
+    , ProjectData_(std::move(projectData))
     , UdfResolver_(std::move(udfResolver))
     , UdfIndex_(std::move(udfIndex))
 {
@@ -77,8 +82,8 @@ bool TUserDataStorage::ContainsUserDataBlock(const TStringBuf& name) const {
     return ContainsUserDataBlock(key);
 }
 
-bool TUserDataStorage::ContainsUserDataBlock(const TUserDataKey& key) const {
-    return UserData_.contains(key);
+bool TUserDataStorage::ContainsUserDataBlock(const TUserDataKey& key, bool includeProjectData) const {
+    return UserData_.contains(key) || (includeProjectData && ProjectData_.contains(key));
 }
 
 TUserDataBlock& TUserDataStorage::GetUserDataBlock(const TUserDataKey& key) {
@@ -105,11 +110,17 @@ TUserDataBlock* TUserDataStorage::FindUserDataBlock(const TStringBuf& name) {
 }
 
 const TUserDataBlock* TUserDataStorage::FindUserDataBlock(const TUserDataKey& key) const {
-    return FindUserDataBlock(UserData_, key);
+    if (auto* block = UserData_.FindPtr(key)) {
+        return block;
+    }
+    return ProjectData_.FindPtr(key);
 }
 
 TUserDataBlock* TUserDataStorage::FindUserDataBlock(const TUserDataKey& key) {
-    return FindUserDataBlock(UserData_, key);
+    if (auto* block = UserData_.FindPtr(key)) {
+        return block;
+    }
+    return ProjectData_.FindPtr(key);
 }
 
 const TUserDataBlock* TUserDataStorage::FindUserDataBlock(const TUserDataTable& userData, const TStringBuf& name) {
@@ -142,7 +153,7 @@ TUserDataBlock TUserDataStorage::GetUserDataBlockForDownload(const TUserDataKey&
 }
 
 TString TUserDataStorage::MakeFullName(const TStringBuf& name) {
-    return name.StartsWith(Sep) ? TString(name) : HomePath + name;
+    return NUserData::MakeFullName(name);
 }
 
 TString TUserDataStorage::MakeFolderName(const TStringBuf& name) {
@@ -167,22 +178,23 @@ TUserDataKey TUserDataStorage::ComposeUserDataKey(const TStringBuf& name) {
 }
 
 bool TUserDataStorage::ContainsUserDataFolder(const TStringBuf& name) const {
-    return FindUserDataFolder(name, 1).Defined();
+    return EnumFolderContent(UserData_, &ProjectData_, MakeFolderName(name), 0, [](const auto&, const auto&) { return false; });
 }
 
 TMaybe<std::map<TUserDataKey, const TUserDataBlock*>> TUserDataStorage::FindUserDataFolder(const TStringBuf& name, ui32 maxFileCount) const {
-    return FindUserDataFolder(UserData_, name, maxFileCount);
+    return FindUserDataFolder(UserData_, name, maxFileCount, &ProjectData_);
 }
 
-TMaybe<std::map<TUserDataKey, const TUserDataBlock*>> TUserDataStorage::FindUserDataFolder(const TUserDataTable& userData, const TStringBuf& name, ui32 maxFileCount) {
+TMaybe<std::map<TUserDataKey, const TUserDataBlock*>> TUserDataStorage::FindUserDataFolder(const TUserDataTable& userData, const TStringBuf& name, ui32 maxFileCount, const TUserDataTable* projectData) {
     auto fullName = MakeFolderName(name);
     TMaybe<std::map<TUserDataKey, const TUserDataBlock*>> res;
-    EnumFolderContent(userData, fullName, maxFileCount, [&](auto& key, auto& block) {
+    EnumFolderContent(userData, projectData, fullName, maxFileCount, [&](auto& key, auto& block) {
         if (!res) {
             res.ConstructInPlace();
         }
 
         res->emplace(key, &block);
+        return true;
     });
 
     return res;
@@ -210,7 +222,7 @@ std::map<TString, const TUserDataBlock*> TUserDataStorage::GetDirectoryContent(c
     const auto fullPath = MakeFolderName(path);
 
     std::map<TString, const TUserDataBlock*> result;
-    EnumFolderContent(UserData_, fullPath, maxFileCount, [&](auto& key, auto& block) {
+    EnumFolderContent(UserData_, &ProjectData_, fullPath, maxFileCount, [&](auto& key, auto& block) {
         const auto name = key.Alias().substr(fullPath.size());
         const auto pos = name.find(Sep);
         if (TString::npos == pos) {
@@ -218,6 +230,7 @@ std::map<TString, const TUserDataBlock*> TUserDataStorage::GetDirectoryContent(c
         } else {
             result.emplace(name.substr(0U, pos), nullptr);
         }
+        return true;
     });
 
     return result;
@@ -298,6 +311,15 @@ TUserDataBlock& TUserDataStorage::RegisterLink(const TUserDataKey& key, TFileLin
         block->FrozenFile = link;
     }
     return *block;
+}
+
+TUserDataTable ProjectFilesToUserDataTable(const TProjectSettings& settings) {
+    settings.ValidateFiles();
+    TUserDataTable files;
+    for (const auto& file : settings.Files) {
+        files[TUserDataStorage::ComposeUserDataKey(file.Name)] = {.Type = EUserDataType::RAW_INLINE_DATA, .Data = file.Content};
+    }
+    return files;
 }
 
 const TString& GetDefaultFilePrefix() {
@@ -405,12 +427,12 @@ NThreading::TFuture<std::function<TUserDataTable()>> FreezeUserDataTableIfNeeded
 
 TVector<TString> TUserDataStorage::GetLibraries() const {
     TVector<TString> result;
-    for (const auto& x : UserData_) {
-        if (x.first.IsFile() && x.first.Alias().StartsWith(HomePath) &&
-            x.second.Usage.Test(EUserDataBlockUsage::Library)) {
-            result.push_back(x.first.Alias().substr(HomePath.size()));
+    EnumFolderContent(UserData_, &ProjectData_, HomePath, Max<ui32>(), [&](const auto& key, const auto& block) {
+        if (block.Usage.Test(EUserDataBlockUsage::Library)) {
+            result.push_back(key.Alias().substr(HomePath.size()));
         }
-    }
+        return true;
+    });
 
     return result;
 }

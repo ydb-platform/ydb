@@ -140,6 +140,9 @@ inline constexpr std::string_view kTopicReaderCommitAcknowledged = "ydb.topic.re
 inline constexpr std::string_view kTopicReaderCompressionDuration = "ydb.topic.reader.compression.duration";
 inline constexpr std::string_view kTopicReaderMessageProcessingDuration = "ydb.topic.reader.message.processing.duration";
 
+inline constexpr std::string_view kTopicReaderReceivedBytes = "ydb.topic.reader.received.bytes";
+inline constexpr std::string_view kTopicReaderSessionErrors = "ydb.topic.reader.session.errors";
+
 } // namespace MetricName
 
 // ---------------------------------------------------------------------------
@@ -161,6 +164,11 @@ inline constexpr std::string_view kTopicReaderCompressionDuration =
 inline constexpr std::string_view kTopicReaderMessageProcessingDuration =
     "Seconds from SDK receipt to readiness for each prepared Topic message that required decompression.";
 
+inline constexpr std::string_view kTopicReaderReceivedBytes =
+    "The number of bytes reported by received Topic read responses.";
+inline constexpr std::string_view kTopicReaderSessionErrors =
+    "The number of Topic reader stream errors that lead to recovery or termination.";
+
 } // namespace MetricDescription
 
 // ---------------------------------------------------------------------------
@@ -174,6 +182,9 @@ inline constexpr std::string_view kRequest   = "{request}";
 inline constexpr std::string_view kTimeout   = "{timeout}";
 inline constexpr std::string_view kSession   = "{session}";
 inline constexpr std::string_view kMessage   = "{message}";
+
+inline constexpr std::string_view kBytes = "By";
+inline constexpr std::string_view kError = "{error}";
 
 } // namespace MetricUnit
 
@@ -199,6 +210,9 @@ inline constexpr std::string_view kReaderName = "reader.name";
 inline constexpr std::string_view kCodec = "codec";
 inline constexpr std::string_view kOutcome = "outcome";
 using SpanAttr::kErrorType;
+
+inline constexpr std::string_view kRetryDecision = "retry_decision";
+inline constexpr std::string_view kStatusCode = "status_code";
 
 } // namespace MetricLabel
 

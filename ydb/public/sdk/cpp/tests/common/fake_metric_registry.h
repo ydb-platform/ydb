@@ -23,7 +23,7 @@ struct TFakeMetricUpdates {
     std::condition_variable Changed;
 };
 
-class TFakeCounter : public NMetrics::ICounter {
+class TFakeCounter : public NMetrics::IDeltaCounter {
 public:
     TFakeCounter() = default;
 

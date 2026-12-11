@@ -1,0 +1,3 @@
+UPSERT INTO `TestTable` (Key, Value1) VALUES
+    (1u, "First"),
+    (2u, "Second");

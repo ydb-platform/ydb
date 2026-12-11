@@ -25,7 +25,7 @@ namespace NActors {
         Stride = AlignUp(size_t(chunkSize), Alignment);
         Y_ENSURE(count && Stride <= (ui64(Max<i64>()) - PayloadOffset) / count,
             "oversized metrics segment " << path);
-        const ui64 length = PayloadOffset + ui64(count) * Stride;
+        ui64 length = PayloadOffset + ui64(count) * Stride;
         if (!File.GetLength()) {
             File.FallocateNoResize(length);
             File.Resize(length);
@@ -47,7 +47,7 @@ namespace NActors {
             && header->Count == count && header->SlotSize == sizeof(TSharedMetricSlot),
             "incompatible metrics segment: " << path);
         for (ui32 i = 0; i < count; ++i) {
-            const auto* slot = Slot(i);
+            const TSharedMetricSlot* slot = Slot(i);
             if (slot->Publication) {
                 Y_ENSURE((slot->Publication >> 1) <= chunkSize && (slot->Publication >> 1)
                     && slot->TimestampStep && slot->CyclesPerSecond > 0 && slot->LineGeneration
@@ -58,7 +58,7 @@ namespace NActors {
     }
 
     TSharedMetricSlot* TSharedMetricMapping::Slot(ui32 id) const {
-        auto* base = static_cast<char*>(Map->Ptr()) + sizeof(THeader);
+        char* base = static_cast<char*>(Map->Ptr()) + sizeof(THeader);
         return reinterpret_cast<TSharedMetricSlot*>(base) + id;
     }
 

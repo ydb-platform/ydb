@@ -74,14 +74,14 @@ Y_UNIT_TEST_SUITE(TInMemoryMetricsViewerTest) {
         }
         TInMemoryMetricsBackend backend(config);
         auto verify = [&] {
-            auto json = Json(backend.CaptureSnapshot(), backend);
+            NJson::TJsonValue json = Json(backend.CaptureSnapshot(), backend);
             const auto& recovered = Line(json, "monium.page.old");
             UNIT_ASSERT(recovered["closed"].GetBoolean());
             UNIT_ASSERT(recovered["fields"] == expected["fields"]);
             UNIT_ASSERT(recovered["points"] == expected["points"]);
         };
         verify(); // Before the sampler has registered anything.
-        const auto directory = dir.Path() / "counts.schemas-v1";
+        TFsPath directory = dir.Path() / "counts.schemas-v1";
         TVector<TString> descriptors;
         directory.ListNames(descriptors);
         UNIT_ASSERT_VALUES_EQUAL(descriptors.size(), 1);
@@ -102,14 +102,14 @@ Y_UNIT_TEST_SUITE(TInMemoryMetricsViewerTest) {
         Pump(&backend);
         UNIT_ASSERT(group.Append({TTestFrontend::Value<TTestFields::TValue>(1.0), TTestFrontend::Value<TTestFields::TCount>(2)}));
         UNIT_ASSERT(other.Append(5));
-        auto snapshot = backend.CaptureSnapshot();
+        TInMemorySnapshot snapshot = backend.CaptureSnapshot();
         auto render = [&](TStringBuf pool) {
             NJson::TJsonValue json;
             UNIT_ASSERT(NJson::ReadJsonTree(SerializeSnapshot(snapshot, backend.GetStats(), backend.GetConfig(), "test-instance",
                 TInstant::Now(), TDuration::Minutes(5), false, backend.GetPoolUsage(), pool), &json, true));
             return json;
         };
-        auto overview = render({});
+        NJson::TJsonValue overview = render({});
         UNIT_ASSERT(overview["lines"].GetArray().empty());
         const auto& pools = overview["pools"];
         UNIT_ASSERT_VALUES_EQUAL(pools.GetArray().size(), 2);
@@ -121,7 +121,7 @@ Y_UNIT_TEST_SUITE(TInMemoryMetricsViewerTest) {
         UNIT_ASSERT_VALUES_EQUAL(pools[1]["open_lines"].GetUInteger(), 1);
         UNIT_ASSERT_VALUES_EQUAL(pools[1]["used_chunks"].GetUInteger()+pools[1]["free_chunks"].GetUInteger(), 32);
         UNIT_ASSERT(pools[1]["used_chunks"].GetUInteger() > 0);
-        auto detail = render("custom");
+        NJson::TJsonValue detail = render("custom");
         UNIT_ASSERT_VALUES_EQUAL(detail["lines"].GetArray().size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(Line(detail, "test.group")["field_count"].GetUInteger(), 2);
         UNIT_ASSERT_VALUES_EQUAL(render("default")["lines"][0]["name"].GetString(), "other");
@@ -133,8 +133,8 @@ Y_UNIT_TEST_SUITE(TInMemoryMetricsViewerTest) {
         backend.UpdateSelfMetrics();
         Pump(&backend);
         backend.UpdateSelfMetrics();
-        auto snapshot = backend.CaptureSnapshot();
-        for (const TStringBuf pool : {"default", "system"}) {
+        TInMemorySnapshot snapshot = backend.CaptureSnapshot();
+        for (TStringBuf pool : {"default", "system"}) {
             NJson::TJsonValue json;
             UNIT_ASSERT(NJson::ReadJsonTree(SerializeSnapshot(snapshot, backend.GetStats(), backend.GetConfig(), "test-instance",
                 TInstant::Now(), TDuration::Minutes(5), false, backend.GetPoolUsage(), pool), &json, true));
@@ -228,8 +228,8 @@ Y_UNIT_TEST_SUITE(TInMemoryMetricsViewerTest) {
         auto group = counters->GetSubgroup("counters", "storage");
         auto gauge = group->GetNamedCounter("sensor", "depth");
         gauge->Set(-42);
-        auto sampler = runtime.Register(CreateCounterSampler(counters));
-        auto edge = runtime.AllocateEdgeActor();
+        TActorId sampler = runtime.Register(CreateCounterSampler(counters));
+        TActorId edge = runtime.AllocateEdgeActor();
         auto* registry = GetInMemoryMetrics(*runtime.GetActorSystem(0));
         auto capture = [&] {
             UNIT_ASSERT(registry->RequestSnapshot(edge));
@@ -241,10 +241,10 @@ Y_UNIT_TEST_SUITE(TInMemoryMetricsViewerTest) {
         capture();
         gauge->Set(13);
         runtime.Send(sampler, edge, new TEvents::TEvWakeup());
-        auto snapshot = capture();
+        TInMemorySnapshot snapshot = capture();
         snapshot.Read([](const TSnapshotView& view) {
             UNIT_ASSERT_VALUES_EQUAL(view.LinesSize(), 1);
-            const auto& line = view.GetLine(0);
+            const TLineSnapshot& line = view.GetLine(0);
             UNIT_ASSERT_VALUES_EQUAL(line.PoolName, "dynamic_counters");
             const auto& field = line.Meta.Frontend->Fields[0];
             UNIT_ASSERT_VALUES_EQUAL(field.Name, "monium.storage");
@@ -262,7 +262,7 @@ Y_UNIT_TEST_SUITE(TInMemoryMetricsViewerTest) {
         });
 
         // A temporary replacement followed by the original schema must keep both generations.
-        const auto tick = [&] {
+        auto tick = [&] {
             runtime.Send(sampler, edge, new TEvents::TEvWakeup());
             capture();
             runtime.Send(sampler, edge, new TEvents::TEvWakeup(1));
@@ -345,8 +345,8 @@ Y_UNIT_TEST_SUITE(TInMemoryMetricsViewerTest) {
         other->Set(9000);
         depth->Set(-4);
         hist->Collect(5., 100);
-        auto actor = runtime.Register(CreateCounterSampler(counters));
-        auto edge = runtime.AllocateEdgeActor();
+        TActorId actor = runtime.Register(CreateCounterSampler(counters));
+        TActorId edge = runtime.AllocateEdgeActor();
         auto* registry = GetInMemoryMetrics(*runtime.GetActorSystem(0));
         auto capture = [&] {
             UNIT_ASSERT(registry->RequestSnapshot(edge));
@@ -358,7 +358,7 @@ Y_UNIT_TEST_SUITE(TInMemoryMetricsViewerTest) {
             }
             capture();
             runtime.Send(actor, edge, new TEvents::TEvWakeup(1));
-            const auto snapshot = capture();
+            TInMemorySnapshot snapshot = capture();
             THashMap<TString, TLineNumericValue> latest;
             snapshot.Read([&](const TSnapshotView& view) {
                 view.ForEachLine([&](const TLineSnapshot& line) {

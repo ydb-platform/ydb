@@ -677,7 +677,7 @@ void TBasicServicesInitializer::InitializeServices(NActors::TActorSystemSetup* s
     constexpr ui64 counterPoolBytes = 32ull << 20;
     bool hasSystemStorageSetting = false;
     for (const auto& source : systemConfig.GetInMemoryMetricPool()) {
-        auto& pool = metricConfig.Pools.emplace_back();
+        NActors::TMetricPoolConfig& pool = metricConfig.Pools.emplace_back();
         pool.Name = source.GetName();
         pool.Prefixes.assign(source.GetPrefix().begin(), source.GetPrefix().end());
         pool.MemoryBytes = source.GetMemoryBytes();
@@ -697,11 +697,11 @@ void TBasicServicesInitializer::InitializeServices(NActors::TActorSystemSetup* s
     }
     auto ensurePool = [&](TStringBuf name, ui64 bytes, std::initializer_list<TStringBuf> prefixes) {
         auto& pools = metricConfig.Pools;
-        for (const auto prefix : prefixes) {
-            if (AnyOf(pools, [&](const auto& pool) { return IsIn(pool.Prefixes, prefix); })) {
+        for (TStringBuf prefix : prefixes) {
+            if (AnyOf(pools, [&](const NActors::TMetricPoolConfig& pool) { return IsIn(pool.Prefixes, prefix); })) {
                 continue;
             }
-            auto it = FindIf(pools, [&](const auto& pool) { return pool.Name == name; });
+            auto it = FindIf(pools, [&](const NActors::TMetricPoolConfig& pool) { return pool.Name == name; });
             if (it == pools.end()) {
                 pools.push_back({.Name = TString(name), .MemoryBytes = bytes});
                 it = std::prev(pools.end());
@@ -712,8 +712,8 @@ void TBasicServicesInitializer::InitializeServices(NActors::TActorSystemSetup* s
     ensurePool("dynamic_counters", counterPoolBytes, {NInMemoryMetricsMonitoring::DynamicCountersPrefix});
     ensurePool("system", systemPoolBytes, {"actor_system.", "inmemory_metrics."});
     // A node-local path also works for dynamic nodes receiving centralized actor settings.
-    const auto systemPath = GetEnv("YDB_SYSTEM_METRICS_SHMEM_PATH");
-    for (auto& pool : metricConfig.Pools) {
+    TString systemPath = GetEnv("YDB_SYSTEM_METRICS_SHMEM_PATH");
+    for (NActors::TMetricPoolConfig& pool : metricConfig.Pools) {
         if (pool.Name == "system" && !hasSystemStorageSetting && systemPath) {
             pool.SharedMemoryPath = TStringBuilder() << systemPath << "." << NodeId;
         }

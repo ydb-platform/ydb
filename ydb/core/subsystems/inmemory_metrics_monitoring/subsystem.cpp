@@ -50,8 +50,8 @@ class TViewer : public TActorBootstrapped<TViewer> {
 
     void Handle(NMon::TEvHttpInfo::TPtr ev) {
         const auto& params = ev->Get()->Request.GetParams();
-        const auto page = params.Get("page");
-        const bool overview = page == "overview" || page == "dashboard" || page == "pool";
+        TStringBuf page = params.Get("page");
+        bool overview = page == "overview" || page == "dashboard" || page == "pool";
         if (params.Get("format") != "json") {
             Send(ev->Sender, new NMon::TEvHttpInfoRes(
                 overview ? RenderOverviewPage() : RenderPage(),
@@ -81,7 +81,7 @@ class TViewer : public TActorBootstrapped<TViewer> {
             request.Pool = params.Get("pool");
             if (registry && request.Pool != "default") {
                 const auto& pools = registry->GetConfig().Pools;
-                if (std::none_of(pools.begin(), pools.end(), [&](const auto& pool) { return pool.Name == request.Pool; })) {
+                if (std::none_of(pools.begin(), pools.end(), [&](const TMetricPoolConfig& pool) { return pool.Name == request.Pool; })) {
                     Error(request, "404 Not Found", "Unknown metric pool");
                     return;
                 }
@@ -166,7 +166,7 @@ public:
     }
 
     void OnBeforeStop(TActorSystem& system) override {
-        for (auto actor : {Viewer, Sampler}) {
+        for (TActorId actor : {Viewer, Sampler}) {
             if (actor) {
                 system.Send(new IEventHandle(actor, {}, new TEvents::TEvPoison()));
             }

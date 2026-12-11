@@ -528,17 +528,23 @@ Y_UNIT_TEST_SUITE(FulltextIndexBuildTest) {
         env.TestWaitNotification(runtime, txId);
     }
 
-    Y_UNIT_TEST(RowIdOptIn_AutoProvisionsMissingUniqueIndex) {
+    Y_UNIT_TEST_TWIN(RowIdOptIn_AutoProvisionsMissingUniqueIndex, ReadyShadow) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         ui64 txId = 100;
-
-        // __ydb_row_id is well-formed (Uint64 NOT NULL) but has no unique index yet. With the unique-index
-        // feature enabled (TTestEnv enables it), the build auto-provisions the missing unique index.
-        DoCreateTextTableWithRowId(runtime, env, txId,
-            /*rowIdType=*/ "Uint64",
-            /*rowIdNotNull=*/ true,
-            /*createUniqueIndex=*/ false);
+        DoCreateTextTableWithRowId(runtime, env, txId, "Uint64", true, ReadyShadow);
+        if (ReadyShadow) {
+            // Recover a database containing only a hidden Ready resolver from an earlier rebuild.
+            const auto shadow = DescribePrivatePath(runtime, "/MyRoot/texts/uniq_rowid");
+            const auto pathId = shadow.GetPathDescription().GetSelf().GetPathId();
+            LocalMiniKQL(runtime, TTestTxConfig::SchemeShard, Sprintf(R"((
+                (let key '('('PathId (Uint64 '%lu))))
+                (let row '('('IsRebuildShadow (Bool 'true))))
+                (return (AsList (UpdateRow 'TableIndex key row)))
+            ))", pathId));
+            RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+            UNIT_ASSERT(DescribePrivatePath(runtime, "/MyRoot/texts/uniq_rowid").GetPathDescription().GetTableIndex().GetIsRebuildShadow());
+        }
 
         Ydb::Table::TableIndex index = FulltextIndexConfig(false);
         const ui64 buildIndexTx = ++txId;
@@ -556,6 +562,8 @@ Y_UNIT_TEST_SUITE(FulltextIndexBuildTest) {
             NLs::IndexType(NKikimrSchemeOp::EIndexTypeGlobalUnique),
             NLs::IndexState(NKikimrSchemeOp::EIndexStateReady),
         });
+        TestDropTableIndex(runtime, ++txId, "/MyRoot", Sprintf(R"(TableName: "texts" IndexName: "%s")",
+            NTableIndex::NFulltext::RowIdUniqueIndexName), {NKikimrScheme::StatusPreconditionFailed});
     }
 
     Y_UNIT_TEST(RowIdOptIn_AutoProvisionsWhenUniqueIndexOnDifferentColumn) {

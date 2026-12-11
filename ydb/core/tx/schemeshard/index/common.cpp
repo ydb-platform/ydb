@@ -13,7 +13,7 @@ bool IsRequiredFulltextRowIdIndex(TSchemeShard* ss, const TPath& indexPath) {
             && index.IndexKeys.front() == NTableIndex::NFulltext::RowIdColumn;
     };
     const auto* source = ss->Indexes.FindPtr(indexPath->PathId);
-    if (!source || !isRowIdUnique(**source)) {
+    if (!source || (*source)->IsRebuildShadow || !isRowIdUnique(**source)) {
         return false;
     }
 
@@ -28,7 +28,7 @@ bool IsRequiredFulltextRowIdIndex(TSchemeShard* ss, const TPath& indexPath) {
             continue;
         }
         const auto* sibling = ss->Indexes.FindPtr(childId);
-        if (!sibling) {
+        if (!sibling || (*sibling)->IsRebuildShadow) {
             continue;
         }
         const auto& index = **sibling;

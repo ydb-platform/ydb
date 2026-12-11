@@ -877,6 +877,9 @@ Y_UNIT_TEST_SUITE(KqpRebuildIndex) {
         CompareYson("[[1u;10u;100u];[2u;20u;200u];[3u;30u;300u];[4u;40u;400u]]", read(readBase));
         CompareYson("[[2u;20u;999u];[3u;30u;300u];[4u;40u;400u];[99u;990u;100u]]", read(readImpl));
 
+        const TString showCreate = "SHOW CREATE TABLE Items;";
+        const auto originalDdl = read(showCreate);
+        UNIT_ASSERT_STRING_CONTAINS(originalDdl, "idx");
         TBlockEvents<TEvDataShard::TEvBuildIndexCreateRequest> scan(runtime);
         Y_DEFER { scan.Stop().Unblock(); };
         auto rebuild = kikimr.RunInThreadPool([&] {
@@ -885,6 +888,7 @@ Y_UNIT_TEST_SUITE(KqpRebuildIndex) {
         });
         runtime.WaitFor("replacement scan", [&] { return !scan.empty() || rebuild.HasValue(); });
         UNIT_ASSERT_C(!scan.empty(), rebuild.GetValueSync().GetIssues().ToString());
+        const auto ddlDuringRebuild = read(showCreate);
         if (UpdateDamagedRows) {
             execute("UPDATE Items SET Tag = 11, V = 101 WHERE Id = 1;");
             execute("UPDATE Items SET V = 202 WHERE Id = 2;");
@@ -899,6 +903,7 @@ Y_UNIT_TEST_SUITE(KqpRebuildIndex) {
         scan.Stop().Unblock();
         const auto rebuilt = runtime.WaitFuture(rebuild);
         UNIT_ASSERT_C(rebuilt.IsSuccess(), rebuilt.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(ddlDuringRebuild, originalDdl);
         const auto expected = read(readBase);
         CompareYson(UpdateDamagedRows
             ? "[[1u;11u;101u];[2u;20u;202u];[3u;30u;300u];[5u;10u;500u]]"

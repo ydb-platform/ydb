@@ -25,6 +25,8 @@
 
 #include <contrib/libs/apache/arrow/cpp/src/arrow/type_fwd.h>
 
+#include <util/generic/algorithm.h>
+#include <util/generic/maybe.h>
 #include <util/generic/yexception.h>
 #include <util/string/builder.h>
 
@@ -315,9 +317,17 @@ private:
     TStringStream& Stream;
 };
 
-TFormatResult TCreateTableFormatter::Format(const TString& tablePath, const TString& fullPath, const NKikimrSchemeOp::TTableDescription& tableDesc,
+TFormatResult TCreateTableFormatter::Format(const TString& tablePath, const TString& fullPath, const NKikimrSchemeOp::TTableDescription& description,
         bool temporary, const THashMap<TString, THolder<NKikimrSchemeOp::TPersQueueGroupDescription>>& persQueues,
         const THashMap<TPathId, THolder<NSequenceProxy::TEvSequenceProxy::TEvGetSequenceResult>>& sequences) {
+    const auto isShadow = [](const NKikimrSchemeOp::TIndexDescription& index) { return index.GetIsRebuildShadow(); };
+    TMaybe<NKikimrSchemeOp::TTableDescription> visibleTable;
+    if (AnyOf(description.GetTableIndexes(), isShadow)) {
+        visibleTable.ConstructInPlace(description);
+        EraseIf(*visibleTable->MutableTableIndexes(), isShadow);
+    }
+    const auto& tableDesc = visibleTable.GetOrElse(description);
+
     Stream.Clear();
 
     TStringStreamWrapper wrapper(Stream);

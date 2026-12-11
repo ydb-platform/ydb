@@ -49,6 +49,18 @@ public:
 }   // namespace
 
 Y_UNIT_TEST_SUITE(RowDispatcherMemoryQuota) {
+    Y_UNIT_TEST(PurecalcMemoryErrorMessage) {
+        NYql::NPureCalc::TMemoryException error;
+        UNIT_ASSERT_VALUES_EQUAL(GetMemoryLimitExceededMessage(error), "Row dispatcher memory limit exceeded");
+        error << "Memory limit exceeded";
+        UNIT_ASSERT_VALUES_EQUAL(GetMemoryLimitExceededMessage(error),
+            "Row dispatcher memory limit exceeded: Memory limit exceeded");
+        UNIT_ASSERT_VALUES_EQUAL(GetMemoryLimitExceededMessage(error, "while preparing a filter"),
+            "Row dispatcher memory limit exceeded while preparing a filter: Memory limit exceeded");
+        UNIT_ASSERT_VALUES_EQUAL(GetMemoryLimitExceededMessage(error, "while parsing or filtering messages"),
+            "Row dispatcher memory limit exceeded while parsing or filtering messages: Memory limit exceeded");
+    }
+
     Y_UNIT_TEST(ReservationFailureAndRelease) {
         auto manager = std::make_shared<TCountingQuotaManager>(2_MB, 2_MB);
         {

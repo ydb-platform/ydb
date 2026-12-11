@@ -1,5 +1,6 @@
 #include "data_packer.h"
 #include "format_handler.h"
+#include <yql/essentials/public/purecalc/interface/exception.h>
 
 #include <ydb/core/fq/libs/row_dispatcher/format_handler/filters/consumer.h>
 #include <ydb/core/fq/libs/row_dispatcher/format_handler/filters/purecalc_filter.h>
@@ -458,6 +459,7 @@ public:
         hFunc(NActors::TEvents::TEvWakeup, Handle);
         hFunc(NActors::TEvents::TEvPoison, Handle);,
         ExceptionFunc(NKikimr::TMemoryLimitExceededException, HandleMemoryLimitException)
+        ExceptionFunc(NYql::NPureCalc::TMemoryException, HandlePurecalcMemoryException)
         ExceptionFunc(std::exception, HandleException)
     )
 
@@ -495,6 +497,10 @@ public:
     }
 
     void HandleMemoryLimitException(const NKikimr::TMemoryLimitExceededException& error) {
+        FatalError(TStatus::Fail(EStatusId::OVERLOADED, GetMemoryLimitExceededMessage(error)));
+    }
+
+    void HandlePurecalcMemoryException(const NYql::NPureCalc::TMemoryException& error) {
         FatalError(TStatus::Fail(EStatusId::OVERLOADED, GetMemoryLimitExceededMessage(error)));
     }
 

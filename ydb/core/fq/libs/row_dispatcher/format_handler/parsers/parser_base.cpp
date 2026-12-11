@@ -1,4 +1,5 @@
 #include "parser_base.h"
+#include <yql/essentials/public/purecalc/interface/exception.h>
 
 #include <util/generic/scope.h>
 #include <yql/essentials/minikql/mkql_node_cast.h>
@@ -108,6 +109,10 @@ if (status.IsSuccess()) {
 }   // namespace NFq::NRowDispatcher
 
 catch (const NKikimr::TMemoryLimitExceededException& error) {
+    Consumer->OnParsingError(TStatus::Fail(EStatusId::OVERLOADED, GetMemoryLimitExceededMessage(error, "while parsing or filtering messages")));
+}
+
+catch (const NYql::NPureCalc::TMemoryException& error) {
     Consumer->OnParsingError(TStatus::Fail(EStatusId::OVERLOADED, GetMemoryLimitExceededMessage(error, "while parsing or filtering messages")));
 }
 

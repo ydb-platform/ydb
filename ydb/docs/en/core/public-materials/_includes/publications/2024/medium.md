@@ -2,7 +2,7 @@
 
 {% include notitle [database_internals_tag](../../tags.md#database_internals) %}
 
-![When Postgres is not enough](./_includes/postgresql.webp ={{pub-cover-size}})
+![When Postgres is not enough](./_includes/postgresql.webp){width=700 height=400}
 
 The [research](https://blog.ydb.tech/when-postgres-is-not-enough-performance-evaluation-of-postgresql-vs-distributed-dbmss-23bf39db2d31) presented is the result of our joint effort and close collaboration with [Evgeny Efimkin](https://www.linkedin.com/in/evgeny-efimkin-4061a893/), an expert in PostgreSQL who doesn’t work on YDB.
 

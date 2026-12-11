@@ -25,7 +25,7 @@ Apache Superset — это современная платформа для ан
     * **PASSWORD** — пароль для подключения к базе данных {{ ydb-short-name }}.
     * **DISPLAY NAME** — наименование соединения с {{ ydb-short-name }} в Apache Superset.
 
-    ![](_assets/superset-ydb-connection-details.png =400x)
+    ![](_assets/superset-ydb-connection-details.png){width=400}
 
 1. Нажмите кнопку **CONNECT**.
 1. Нажмите кнопку **FINISH**, чтобы сохранить подключение.

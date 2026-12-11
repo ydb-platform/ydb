@@ -40,7 +40,7 @@ bool IsHeavyProgram(const TDqTask& task) {
     return opts.GetHasMapJoin() || opts.GetHasStateAggregation();
 }
 
-ui64 EstimateTaskExtendedMemory(const TDqTask& task, ui64 initialLimit, ui64 lightLimit, ui64 heavyLimit) {
+ui64 EstimateTaskElasticMemory(const TDqTask& task, ui64 initialLimit, ui64 lightLimit, ui64 heavyLimit) {
     const ui64 expectedLimit = IsHeavyProgram(task) ? heavyLimit : lightLimit;
     return expectedLimit > initialLimit ? expectedLimit - initialLimit : 0;
 }

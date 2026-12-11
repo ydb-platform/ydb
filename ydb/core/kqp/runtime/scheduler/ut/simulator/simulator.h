@@ -120,12 +120,12 @@ public:
         } else if (cmd == "query") {
             const auto qid = num(1);
             Y_ENSURE(!Queries.contains(qid), "Query already exists " << qid);
-            const auto extendedPercent = FromString<double>(arg(3));
-            Y_ENSURE(std::isfinite(extendedPercent) && extendedPercent >= 0 && extendedPercent <= 100,
-                "Extended percent must be between 0 and 100");
+            const auto elasticPercent = FromString<double>(arg(3));
+            Y_ENSURE(std::isfinite(elasticPercent) && elasticPercent >= 0 && elasticPercent <= 100,
+                "Elastic percent must be between 0 and 100");
             const ui64 initialDemand = args.size() > 4 ? nonNegative(4, "InitialDemand") : 0;
             auto query = Scheduler.AddOrUpdateQuery(kDatabaseId, arg(2), qid, initialDemand);
-            Memories[qid] = std::make_shared<TSchedulableMemory>(query, extendedPercent);
+            Memories[qid] = std::make_shared<TSchedulableMemory>(query, elasticPercent);
             Queries[qid] = query;
             reply << "ok";
         } else if (cmd == "query_end") {

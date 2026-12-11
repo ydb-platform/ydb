@@ -4816,6 +4816,15 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         const auto validator = lookups.front()->Sender;
 
         if constexpr (DropDatabase) {
+            // Rolling back the implicit directory replaces the database path element.
+            TestCreateTable(runtime, ++txId, database, R"pb(
+                Name: "RolledBack/Table"
+                IsBackup: true
+                Columns { Name: "key" Type: "Uint64" }
+                KeyColumnNames: "key"
+            )pb", {{NKikimrScheme::StatusInvalidParameter, "explicit 'IsBackup' property"}});
+            TestLs(runtime, database + "/RolledBack", false, NLs::PathNotExist);
+
             TestDropSubDomain(runtime, ++txId, "/MyRoot", "Tenant");
             env.TestWaitNotification(runtime, txId);
             TestLs(runtime, database, false, NLs::PathNotExist);

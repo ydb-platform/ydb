@@ -7,7 +7,8 @@
 namespace NKikimr {
 namespace NSchemeShard {
 
-IActor* CreateSchemeGetter(const TActorId& replyTo, TImportInfo::TPtr importInfo, ui32 itemIdx, TMaybe<NBackup::TEncryptionIV> iv, TString database);
+IActor* CreateSchemeGetter(const TActorId& replyTo, TImportInfo::TPtr importInfo, ui32 itemIdx,
+    TMaybe<NBackup::TEncryptionIV> iv, TString database, std::weak_ptr<const TImportDatabaseCheck> databaseCheck);
 
 IActor* CreateSchemaMappingGetter(const TActorId& replyTo, TImportInfo::TPtr importInfo);
 

@@ -1,7 +1,6 @@
 #include "schemeshard_import_getters.h"
 
 #include "schemeshard_import_helpers.h"
-#include "schemeshard_impl.h"
 #include "schemeshard_private.h"
 #include "schemeshard_xxport__helpers.h"
 
@@ -718,15 +717,12 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
     }
 
     bool CheckColumnExpressionDatabase() {
-        // The getter runs in SchemeShard's mailbox. A rollback can replace the path element.
-        const auto* owner = TlsActivationContext->Mailbox.FindActor(ReplyTo.LocalId());
-        if (!owner) {
+        const auto check = DatabaseCheck.lock();
+        if (!check) {
             PassAway();
             return false;
         }
-        const auto* schemeShard = static_cast<const TSchemeShard*>(owner);
-        const auto* database = schemeShard->PathsById.FindPtr(ImportInfo->DomainPathId);
-        if (database && !(*database)->Dropped() && !(*database)->PlannedToDrop()) {
+        if ((*check)(ImportInfo->DomainPathId)) {
             return true;
         }
         Reply(Ydb::StatusIds::SCHEME_ERROR, "Import database no longer exists");
@@ -1358,12 +1354,14 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
     }
 
 public:
-    explicit TSchemeGetter(const TActorId& replyTo, TImportInfo::TPtr importInfo, ui32 itemIdx, TMaybe<NBackup::TEncryptionIV> iv, TString database)
+    explicit TSchemeGetter(const TActorId& replyTo, TImportInfo::TPtr importInfo, ui32 itemIdx,
+        TMaybe<NBackup::TEncryptionIV> iv, TString database, std::weak_ptr<const TImportDatabaseCheck> databaseCheck)
         : TGetterFromS3<TSchemeGetter>(TGetterSettings::FromImportInfo(importInfo, std::move(iv)))
         , ImportInfo(std::move(importInfo))
         , ReplyTo(replyTo)
         , ItemIdx(itemIdx)
         , Database(std::move(database))
+        , DatabaseCheck(std::move(databaseCheck))
         , MetadataKey(MetadataKeyFromSettings(*ImportInfo, itemIdx))
         , SchemeKey(SchemeKeyFromSettings(*ImportInfo, itemIdx, "scheme.pb"))
         , PermissionsKey(PermissionsKeyFromSettings(*ImportInfo, itemIdx))
@@ -1462,6 +1460,7 @@ private:
     const TActorId ReplyTo;
     const ui32 ItemIdx;
     const TString Database;
+    const std::weak_ptr<const TImportDatabaseCheck> DatabaseCheck;
     TActorId ColumnExpressionValidator;
 
     const TString MetadataKey;
@@ -2106,8 +2105,10 @@ public:
     }
 };
 
-IActor* CreateSchemeGetter(const TActorId& replyTo, TImportInfo::TPtr importInfo, ui32 itemIdx, TMaybe<NBackup::TEncryptionIV> iv, TString database) {
-    return new TSchemeGetter(replyTo, std::move(importInfo), itemIdx, std::move(iv), std::move(database));
+IActor* CreateSchemeGetter(const TActorId& replyTo, TImportInfo::TPtr importInfo, ui32 itemIdx,
+    TMaybe<NBackup::TEncryptionIV> iv, TString database, std::weak_ptr<const TImportDatabaseCheck> databaseCheck)
+{
+    return new TSchemeGetter(replyTo, std::move(importInfo), itemIdx, std::move(iv), std::move(database), std::move(databaseCheck));
 }
 
 IActor* CreateSchemaMappingGetter(const TActorId& replyTo, TImportInfo::TPtr importInfo) {

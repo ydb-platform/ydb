@@ -4,8 +4,16 @@
 
 #include <ydb/core/protos/import.pb.h>
 
+#include <functional>
+#include <memory>
+
 namespace NKikimr {
+
+struct TPathId;
+
 namespace NSchemeShard {
+
+using TImportDatabaseCheck = std::function<bool(TPathId)>;
 
 struct TEvImport {
     enum EEv {

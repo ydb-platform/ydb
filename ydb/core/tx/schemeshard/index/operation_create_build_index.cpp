@@ -283,11 +283,34 @@ TVector<ISubOperation::TPtr> CreateBuildIndex(TOperationId opId, const TTxTransa
                 return CreateReject(NextPartId(opId, result), NKikimrScheme::StatusPreconditionFailed,
                     TStringBuilder() << "REBUILD INDEX: source implementation table is missing: " << source.PathString());
             }
-            const auto& original = context.SS->Tables.at(source.Base()->PathId)->PartitionConfig();
+            const auto& sourceTable = *context.SS->Tables.at(source.Base()->PathId);
+            const auto& original = sourceTable.PartitionConfig();
             auto& config = *implTableDesc.MutablePartitionConfig();
             // The live implementation table may have been altered independently of its base table.
             config.MutableColumnFamilies()->CopyFrom(original.GetColumnFamilies());
             config.MutableTiers()->CopyFrom(original.GetTiers());
+            if (original.HasTieringPolicy()) {
+                const auto& policy = original.GetTieringPolicy();
+                const auto* column = sourceTable.Columns.FindPtr(policy.GetColumnTag());
+                if (!column || column->IsDropped()) {
+                    return CreateReject(NextPartId(opId, result), NKikimrScheme::StatusPreconditionFailed,
+                        TStringBuilder() << "REBUILD INDEX: missing tiering policy column " << policy.GetColumnTag()
+                            << " in " << source.PathString());
+                }
+                const auto* replacement = FindIfPtr(implTableDesc.GetColumns(), [&](const auto& desc) {
+                    return desc.GetName() == column->Name;
+                });
+                if (!replacement || replacement->GetType() != NScheme::TypeName(column->PType, column->PTypeMod)) {
+                    return CreateReject(NextPartId(opId, result), NKikimrScheme::StatusPreconditionFailed,
+                        TStringBuilder() << "REBUILD INDEX: cannot preserve tiering policy on column '" << column->Name
+                            << "' of " << source.PathString());
+                }
+                // Column tags are local to each implementation table. Resolve the name during creation.
+                auto* tiering = config.MutableTieringPolicy();
+                tiering->CopyFrom(policy);
+                tiering->ClearColumnTag();
+                tiering->SetColumnName(column->Name);
+            }
             if (original.HasCompactionPolicy()) {
                 // Generation tier ids refer to the live implementation table's families and named tiers.
                 // The posting table retains tombstones until this build is finalized.

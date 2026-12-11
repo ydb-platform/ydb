@@ -771,9 +771,8 @@ Y_UNIT_TEST_SUITE(RebuildIndexLifecycle) {
         test.Runtime.GetAppData().FeatureFlags.SetEnableDataTiering(true);
         test.Runtime.GetAppData().AdministrationAllowedSIDs.push_back("root@builtin");
         const auto path = test.IndexPath + "/indexImplTable";
-        auto describePolicy = [&] {
-            auto description = DescribePrivatePath(test.Runtime, path, true);
-            return description.GetPathDescription().GetTable().GetPartitionConfig().GetCompactionPolicy();
+        auto describeConfig = [&] {
+            return DescribePrivatePath(test.Runtime, path, true).GetPathDescription().GetTable().GetPartitionConfig();
         };
         auto* request = AlterTableRequest(++test.TxId, test.IndexPath, R"(Name: "indexImplTable")");
         request->Record.SetUserToken(NACLib::TUserToken("root@builtin", {}).SerializeAsString());
@@ -782,19 +781,29 @@ Y_UNIT_TEST_SUITE(RebuildIndexLifecycle) {
         family->SetId(42);
         family->SetName("archive");
         auto& policy = *changes.MutableCompactionPolicy();
-        policy = describePolicy();
+        policy = describeConfig().GetCompactionPolicy();
         const auto generationId = policy.GenerationSize();
         UNIT_ASSERT(generationId > 0);
         auto* generation = policy.AddGeneration();
         *generation = policy.GetGeneration(0);
         generation->SetGenerationId(generationId);
         generation->SetTierId(42);
+        if (NamedTier) {
+            auto* tiering = changes.MutableTieringPolicy();
+            tiering->SetColumnName("value");
+            tiering->SetUnit(NKikimrSchemeOp::TTTLSettings::UNIT_SECONDS);
+            auto* rule = tiering->AddRules();
+            rule->SetTierName("archive");
+            auto* range = rule->AddRanges();
+            range->MutableTo()->SetRelativeOffsetUs(TDuration::Days(7).MicroSeconds());
+            range->SetToInclusive(true);
+        }
         AsyncSend(test.Runtime, test.SchemeShard, request);
         TestModificationResult(test.Runtime, test.TxId);
         test.Env.TestWaitNotification(test.Runtime, test.TxId);
 
-        const auto expected = describePolicy();
-        UNIT_ASSERT_VALUES_EQUAL(expected.GetGeneration(generationId).GetTierId(), 42u);
+        const auto expected = describeConfig();
+        UNIT_ASSERT_VALUES_EQUAL(expected.GetCompactionPolicy().GetGeneration(generationId).GetTierId(), 42u);
         const ui64 build = test.Start();
         test.Wait(build, Ydb::Table::IndexBuildState::STATE_DONE);
         test.Reboot();
@@ -805,10 +814,36 @@ Y_UNIT_TEST_SUITE(RebuildIndexLifecycle) {
             UNIT_ASSERT_VALUES_EQUAL(tiers.size(), 1);
             UNIT_ASSERT_VALUES_EQUAL(tiers.Get(0).GetFamily().GetId(), 42u);
             UNIT_ASSERT_VALUES_EQUAL(tiers.Get(0).GetFamily().GetName(), "archive");
+            UNIT_ASSERT_VALUES_EQUAL(expected.GetTieringPolicy().RulesSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(describeConfig().GetTieringPolicy().DebugString(), expected.GetTieringPolicy().DebugString());
+
+            auto index = MakeIndex(EKind::Sync, true);
+            index.add_index_columns("text"); // Removes the column used by the policy.
+            const ui64 rejected = test.Start(index);
+            test.Wait(rejected, Ydb::Table::IndexBuildState::STATE_REJECTED);
+            const auto result = TestGetBuildIndex(test.Runtime, test.SchemeShard, "/MyRoot", rejected);
+            UNIT_ASSERT_GT(result.GetIndexBuild().IssuesSize(), 0u);
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIndexBuild().GetIssues(0).message(), "cannot preserve tiering policy on column 'value'");
+            UNIT_ASSERT_VALUES_EQUAL(DescribePrivatePath(test.Runtime, path).GetPathDescription().GetSelf().GetPathId(),
+                description.GetPathDescription().GetSelf().GetPathId());
+            UNIT_ASSERT_VALUES_EQUAL(describeConfig().GetTieringPolicy().DebugString(), expected.GetTieringPolicy().DebugString());
+
+            index.add_data_columns("value"); // The same column now gets a different implementation-table tag.
+            const ui64 retry = test.Start(index);
+            test.Wait(retry, Ydb::Table::IndexBuildState::STATE_DONE);
+            test.Reboot();
+            const auto replacement = DescribePrivatePath(test.Runtime, path, true);
+            const auto& table = replacement.GetPathDescription().GetTable();
+            const auto* value = FindIfPtr(table.GetColumns(), [](const auto& column) { return column.GetName() == "value"; });
+            UNIT_ASSERT(value);
+            auto remapped = expected.GetTieringPolicy();
+            UNIT_ASSERT_VALUES_UNEQUAL(remapped.GetColumnTag(), value->GetId());
+            remapped.SetColumnTag(value->GetId());
+            UNIT_ASSERT_VALUES_EQUAL(table.GetPartitionConfig().GetTieringPolicy().DebugString(), remapped.DebugString());
         } else {
             TestDescribeResult(description, {NLs::ColumnFamiliesHas(42, "archive")});
         }
-        UNIT_ASSERT_VALUES_EQUAL(describePolicy().DebugString(), expected.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(describeConfig().GetCompactionPolicy().DebugString(), expected.GetCompactionPolicy().DebugString());
     }
 
     Y_UNIT_TEST(SyncPreservesLegacyFollowerCount) {

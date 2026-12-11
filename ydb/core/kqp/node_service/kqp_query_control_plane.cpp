@@ -301,7 +301,7 @@ public:
         }
 
         if (!TryIncreaseUsage(externalMemory, /* isOptional = */ false)) {
-            PublishDemand();
+            IncreaseDemand(0);
             Tx->ResourceManager->FreeResources(*Tx, 0, NRm::TKqpResourcesRequest{.ExecutionUnits = executionUnits});
             Tx->Counters->RmNotEnoughMemory->Inc();
             AckFailedAllocation(externalMemory);
@@ -314,7 +314,7 @@ public:
         ExternalMemory.fetch_add(externalMemory);
         ElasticMemory.fetch_add(elasticMemory);
         Allocated(externalMemory);
-        PublishDemand();
+        IncreaseDemand(externalMemory + elasticMemory);
         Tx->Counters->RmExternalMemory->Add(externalMemory);
         return result;
     }
@@ -332,7 +332,7 @@ public:
             Tx->TxId, executionUnits, prevUnits, externalMemory, prevExternal, elasticMemory, prevElastic);
 
         DecreaseUsage(externalMemory);
-        PublishDemand();
+        DecreaseDemand(externalMemory + elasticMemory);
         Tx->Counters->RmExternalMemory->Sub(externalMemory);
         if (executionUnits) {
             Tx->ResourceManager->FreeResources(*Tx, 0, NRm::TKqpResourcesRequest{.ExecutionUnits = executionUnits});
@@ -340,14 +340,15 @@ public:
     }
 
     void IncreaseDemand(ui64 bytes) override {
-        ExtraDemand += bytes;
-        PublishDemand();
+        if (Memory) {
+            Memory->IncreaseDemand(bytes);
+        }
     }
 
     void DecreaseDemand(ui64 bytes) override {
-        [[maybe_unused]] const auto previous = ExtraDemand.fetch_sub(bytes);
-        Y_DEBUG_ABORT_UNLESS(previous >= bytes);
-        PublishDemand();
+        if (Memory) {
+            Memory->DecreaseDemand(bytes);
+        }
     }
 
     const TIntrusivePtr<NRm::TTxState>& GetTx() const override {
@@ -373,7 +374,6 @@ public:
         }
 
         Allocated(memorySize);
-        PublishDemand();
         Tx->Counters->RmMemory->Add(memorySize);
         Tx->Counters->RmExtraMemAllocs->Inc();
         AckAllocation(memorySize);
@@ -386,7 +386,6 @@ public:
         Y_DEBUG_ABORT_UNLESS(prev >= memorySize, "TxId: %" PRIu64 ", freeing %" PRIu64 " bytes of %" PRIu64 " allocated",
             Tx->TxId, memorySize, prev);
         DecreaseUsage(memorySize);
-        PublishDemand();
         Tx->Counters->RmMemory->Sub(memorySize);
         Tx->Counters->RmExtraMemFree->Inc();
     }
@@ -448,15 +447,6 @@ public:
     }
 
 private:
-    void PublishDemand() {
-        if (Memory) {
-            // Serialize read + publish: a delayed publisher must not overwrite a newer value.
-            std::lock_guard lock(PublishDemandMutex);
-            const ui64 expected = ExternalMemory.load() + ElasticMemory.load() + ExtraDemand.load();
-            Memory->SetDemand(Max(AllocatedMemory.load(), expected));
-        }
-    }
-
     bool TryIncreaseUsage(ui64 bytes, bool isOptional) {
         return !Memory || Memory->TryIncreaseUsage(bytes, isOptional);
     }
@@ -520,8 +510,6 @@ private:
     std::atomic<ui64> ExecutionUnits = 0;
     std::atomic<ui64> ExternalMemory = 0;
     std::atomic<ui64> ElasticMemory = 0;
-    std::atomic<ui64> ExtraDemand = 0;
-    std::mutex PublishDemandMutex;
     // Memory + ExternalMemory
     std::atomic<ui64> AllocatedMemory = 0;
     std::atomic<ui64> MaxAllocatedMemory = 0;

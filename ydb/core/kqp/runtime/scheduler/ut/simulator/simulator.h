@@ -125,7 +125,7 @@ public:
                 "Elastic percent must be between 0 and 100");
             const ui64 initialDemand = args.size() > 4 ? nonNegative(4, "InitialDemand") : 0;
             auto query = Scheduler.AddOrUpdateQuery(kDatabaseId, arg(2), qid, initialDemand);
-            Memories[qid] = std::make_shared<TSchedulableMemory>(query, elasticPercent);
+            Memories[qid] = TMemoryEntry{.Memory = std::make_shared<TSchedulableMemory>(query, elasticPercent)};
             Queries[qid] = query;
             reply << "ok";
         } else if (cmd == "query_end") {
@@ -183,7 +183,13 @@ public:
         } else if (cmd == "demand") {
             const auto qid = num(1);
             const auto bytes = nonNegative(2, "Demand");
-            GetMemory(qid).SetDemand(bytes);
+            auto& entry = GetMemoryEntry(qid);
+            if (bytes >= entry.Demand) {
+                entry.Memory->IncreaseDemand(bytes - entry.Demand);
+            } else {
+                entry.Memory->DecreaseDemand(entry.Demand - bytes);
+            }
+            entry.Demand = bytes;
             reply << "ok";
         } else if (cmd == "free") {
             const auto qid = num(1);
@@ -269,9 +275,24 @@ private:
     }
 
     TSchedulableMemory& GetMemory(i64 qid) const {
+        return *GetMemoryEntry(qid).Memory;
+    }
+
+    struct TMemoryEntry {
+        TSchedulableMemoryPtr Memory;
+        ui64 Demand = 0;
+    };
+
+    TMemoryEntry& GetMemoryEntry(i64 qid) {
         const auto it = Memories.find(qid);
         Y_ENSURE(it != Memories.end(), "Unknown query " << qid);
-        return *it->second;
+        return it->second;
+    }
+
+    const TMemoryEntry& GetMemoryEntry(i64 qid) const {
+        const auto it = Memories.find(qid);
+        Y_ENSURE(it != Memories.end(), "Unknown query " << qid);
+        return it->second;
     }
 
     TSchedulableBase& GetTask(i64 tid) const {
@@ -293,7 +314,7 @@ private:
 
     TVector<TString> Pools;
     THashMap<i64, NHdrf::NDynamic::TQueryPtr> Queries;
-    THashMap<i64, TSchedulableMemoryPtr> Memories;
+    THashMap<i64, TMemoryEntry> Memories;
     TVector<i64> Woken;
     THashMap<i64, TTaskEntry> Tasks;
 };

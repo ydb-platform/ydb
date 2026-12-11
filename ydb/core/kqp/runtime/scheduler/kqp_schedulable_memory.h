@@ -2,8 +2,7 @@
 
 #include "fwd.h"
 
-#include <util/system/spinlock.h>
-
+#include <atomic>
 #include <variant>
 
 namespace NKikimr::NKqp::NScheduler {
@@ -32,8 +31,9 @@ public:
     // Increases the usage unconditionally - may exceed any limit.
     void IncreaseUsage(ui64 bytes);
 
-    // Absolute expected memory of this consumer. Multiple consumers can share one leaf.
-    void SetDemand(ui64 bytes);
+    // Expected memory of this consumer. Multiple consumers can share one leaf.
+    void IncreaseDemand(ui64 bytes);
+    void DecreaseDemand(ui64 bytes);
 
     // The least memory left in the elastic parts of the fair-shares and the node limit.
     // Negative on overuse, |value| is the overuse.
@@ -49,8 +49,7 @@ private:
     // removed from the tree, and the pools are never removed.
     const std::variant<NHdrf::NDynamic::TQueryPtr, NHdrf::NDynamic::TPoolPtr> Leaf;
     const double ElasticMemoryPercent;
-    TAdaptiveLock DemandLock;
-    ui64 Demand = 0; // protected by DemandLock
+    std::atomic<ui64> Demand = 0;
 };
 
 using TSchedulableMemoryPtr = std::shared_ptr<TSchedulableMemory>;

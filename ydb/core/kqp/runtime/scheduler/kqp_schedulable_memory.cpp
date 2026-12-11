@@ -134,21 +134,28 @@ void TSchedulableMemory::IncreaseUsage(ui64 bytes) {
 }
 
 TSchedulableMemory::~TSchedulableMemory() {
-    SetDemand(0);
+    DecreaseDemand(Demand);
 }
 
-void TSchedulableMemory::SetDemand(ui64 bytes) {
-    TGuard lock(DemandLock);
-    if (bytes > Demand) {
-        GetLeaf()->MemoryDemand += bytes - Demand;
-    } else if (bytes < Demand) {
-        GetLeaf()->MemoryDemand -= Demand - bytes;
+void TSchedulableMemory::IncreaseDemand(ui64 bytes) {
+    if (bytes) {
+        GetLeaf()->MemoryDemand += bytes;
+        Demand += bytes;
     }
-    Demand = bytes;
     // Hand over demand tracking from registration-time InitialMemoryDemand without a transient zero.
     if (auto* query = GetQuery()) {
         query->InitialMemoryDemand = 0;
     }
+}
+
+void TSchedulableMemory::DecreaseDemand(ui64 bytes) {
+    if (!bytes) {
+        return;
+    }
+    [[maybe_unused]] const auto prevDemand = Demand.fetch_sub(bytes);
+    Y_DEBUG_ABORT_UNLESS(prevDemand >= bytes);
+    [[maybe_unused]] const auto prevLeafDemand = GetLeaf()->MemoryDemand.fetch_sub(bytes);
+    Y_DEBUG_ABORT_UNLESS(prevLeafDemand >= bytes);
 }
 
 void TSchedulableMemory::DecreaseUsage(ui64 bytes) {

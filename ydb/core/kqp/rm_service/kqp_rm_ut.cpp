@@ -3721,8 +3721,8 @@ void KqpRm::SchedulerQueryQuotaManager() {
     AssertSchedulerTxStats(rm, 0, 100);
 }
 
-// Dynamic task allocations beyond initial ExternalMemory + ElasticMemory raise published MemoryDemand,
-// and multiple transactions sharing the default pool each contribute Max(AllocatedMemory, expected).
+// Dynamic task allocations beyond initial ExternalMemory + ElasticMemory are reflected in scheduler demand
+// via live MemoryUsage without modifying declared MemoryDemand on the hot AllocateQuota/FreeQuota path.
 void KqpRm::SchedulerQueryQuotaManagerGrowthUpdatesDemand() {
     SetComputeSchedulerMemoryFlag(true);
     StartRms();
@@ -3747,8 +3747,11 @@ void KqpRm::SchedulerQueryQuotaManagerGrowthUpdatesDemand() {
         auto t1 = CreateTaskQuotaManager(query, 1, 100, 16);
         UNIT_ASSERT(t1->AllocateQuota(300, /* isOptional = */ false)); // +208 aligned to 16 -> 308
         UNIT_ASSERT_VALUES_EQUAL(query->GetCurrentQuota(), 308);
-        UNIT_ASSERT_VALUES_EQUAL(schedulerQuery->MemoryDemand.load(), 308);
+        // Declared demand stays lock-free at 100 while live total demand and snapshots see Max(demand, usage) = 308.
+        UNIT_ASSERT_VALUES_EQUAL(schedulerQuery->MemoryDemand.load(), 100);
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 308);
+        scheduler->UpdateFairShare();
+        UNIT_ASSERT_VALUES_EQUAL(schedulerQuery->GetSnapshot()->MemoryDemand, 308);
 
         // Shrinking back lowers demand down to the remaining allocated/expected floor.
         t1.reset();
@@ -3757,7 +3760,7 @@ void KqpRm::SchedulerQueryQuotaManagerGrowthUpdatesDemand() {
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 100);
     }
 
-    // Two transactions sharing the default pool leaf: tx1 grows past elastic=0, tx2 holds elastic=300.
+    // Two transactions sharing the default pool leaf: declared demand sums cleanly and live usage floors total demand.
     {
         auto tx1 = MakeTx(2, rm, "", 100, DATABASE_ID);
         auto tx2 = MakeTx(3, rm, "", 100, DATABASE_ID);
@@ -3765,14 +3768,14 @@ void KqpRm::SchedulerQueryQuotaManagerGrowthUpdatesDemand() {
         auto q2 = CreateQueryQuotaManager(tx2, std::make_shared<NScheduler::TSchedulableMemory>(defaultPool, ELASTIC_MEMORY_PERCENT));
 
         UNIT_ASSERT(q1->AllocateTasks(1, 100, /* elasticMemory = */ 0));
-        UNIT_ASSERT(q1->AllocateQuota(300, /* isOptional = */ false)); // used=400, expected=100 -> demand=400
-        UNIT_ASSERT(q2->AllocateTasks(1, 100, /* elasticMemory = */ 300)); // used=100, expected=400 -> demand=400
+        UNIT_ASSERT(q1->AllocateQuota(500, /* isOptional = */ false)); // used=600, declared=100
+        UNIT_ASSERT(q2->AllocateTasks(1, 100, /* elasticMemory = */ 300)); // used=100, declared=400
 
-        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryUsage(), 500);
-        UNIT_ASSERT_VALUES_EQUAL(defaultPool->MemoryDemand.load(), 800);
-        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 800);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryUsage(), 700);
+        UNIT_ASSERT_VALUES_EQUAL(defaultPool->MemoryDemand.load(), 500);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 700);
 
-        q1->FreeQuota(300);
+        q1->FreeQuota(500);
         UNIT_ASSERT_VALUES_EQUAL(defaultPool->MemoryDemand.load(), 500);
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 500);
     }

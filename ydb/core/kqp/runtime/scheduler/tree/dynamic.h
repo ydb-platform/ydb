@@ -82,7 +82,7 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NDynamic {
     public:
         std::atomic<ui64> CurrentTasksTime = 0; // sum of average execution time for all active tasks
         std::atomic<ui64> WaitingTasksTime = 0; // sum of average execution time for all throttled tasks
-        // Startup memory demand supplied at registration until TSchedulableMemory::SetDemand() takes over.
+        // Startup memory demand supplied at registration until TSchedulableMemory::IncreaseDemand() takes over.
         std::atomic<ui64> InitialMemoryDemand = 0;
 
         const TDelayParams* const DelayParams; // owned by scheduler

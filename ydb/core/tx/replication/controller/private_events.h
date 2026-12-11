@@ -172,13 +172,14 @@ struct TEvPrivate {
         bool PreparingCdc = false;
         // The reserved CREATE cannot own a stream, so DROP or FORCE DONE can finish this child.
         bool ManagedStreamAbsent = false;
-        // An invalid DstPathId carries prepared CDC creation; persist it before local CREATE.
-        // A completed creation carries the identities and reset definition to persist before START.
-        std::unique_ptr<NKikimrReplicationController::TCdcTarget> CdcState;
+        const std::unique_ptr<NKikimrReplicationController::TCdcTarget> CdcPrepared;
+        const TPathId CdcStreamPathId;
 
         ~TEvCreateDstResult() override;
 
         explicit TEvCreateDstResult(ui64 rid, ui64 tid, const TPathId& dstPathId, bool waitingImport);
+        explicit TEvCreateDstResult(ui64 rid, ui64 tid, std::unique_ptr<NKikimrReplicationController::TCdcTarget> prepared);
+        explicit TEvCreateDstResult(ui64 rid, ui64 tid, const TPathId& topicPathId, const TPathId& streamPathId);
         explicit TEvCreateDstResult(ui64 rid, ui64 tid, NKikimrScheme::EStatus status, const TString& error);
         TString ToString() const override;
     };

@@ -1,6 +1,8 @@
 #include "controller_impl.h"
 #include "target_cdc.h"
 
+#include <ydb/core/tx/replication/controller/protos/cdc_target.pb.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
 namespace NKikimr::NReplication::NController {
@@ -72,8 +74,14 @@ public:
                 return true;
             }
 
-            Y_ABORT_UNLESS(Ev->Get()->CdcState);
-            cdc->ApplyDstCreateResult(Ev->Get()->DstPathId, *Ev->Get()->CdcState);
+            const auto& result = *Ev->Get();
+            if (result.CdcPrepared) {
+                cdc->SaveCreateIntent(*result.CdcPrepared);
+            } else {
+                Y_ABORT_UNLESS(result.DstPathId && result.CdcStreamPathId);
+                cdc->CompleteCreate(result.DstPathId, result.CdcStreamPathId);
+            }
+
             cdc->Shutdown(ctx);
             db.Table<Schema::Targets>().Key(rid, tid).Update(
                 NIceDb::TUpdate<Schema::Targets::Cdc>(cdc->GetCdc().SerializeAsString()));

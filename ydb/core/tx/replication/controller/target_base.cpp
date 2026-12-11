@@ -251,6 +251,22 @@ const std::optional<TDuration> TTargetBase::GetLag() const {
     return TLagProvider::GetLag();
 }
 
+bool TTargetBase::ShouldWaitForCdcBeforeAlter() const {
+    if (Kind != ETargetKind::Table) {
+        return false;
+    }
+
+    if (Replication->GetDesiredState() != TReplication::EState::Done
+        && Replication->GetState() != TReplication::EState::Removing)
+    {
+        return false;
+    }
+
+    return AnyOf(Replication->GetCdcChildren(Id), [](const auto* child) {
+        return !child->IsPrepared();
+    });
+}
+
 void TTargetBase::Progress(const TActorContext& ctx) {
     switch (DstState) {
     case EDstState::Creating:
@@ -284,11 +300,7 @@ void TTargetBase::Progress(const TActorContext& ctx) {
         if (Workers) {
             RemoveWorkers(ctx);
         } else if (!DstCreator) {
-            if ((Replication->GetDesiredState() == TReplication::EState::Done
-                    || Replication->GetState() == TReplication::EState::Removing)
-                && Kind == ETargetKind::Table
-                && !AllOf(Replication->GetCdcChildren(Id), [](const auto* child) { return child->IsPrepared(); }))
-            {
+            if (ShouldWaitForCdcBeforeAlter()) {
                 break;
             }
             const bool canAttach = !DstPathId && CanAttachDestination(Replication, Kind);

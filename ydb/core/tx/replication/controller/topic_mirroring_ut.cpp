@@ -585,10 +585,9 @@ public:
         Runtime.Initialize(TAppPrepare().Unwrap());
         Parent = Runtime.AllocateEdgeActor();
         Proxy = Runtime.AllocateEdgeActor();
-        Remover = Runtime.Register(cdc
-            ? CreateCdcStreamConsumerRemover(Parent, Proxy, 1, 1, "/Root/table", "feed", "consumer")
-            : CreateStreamRemover(Parent, Proxy, 1, 1,
-                TReplication::ETargetKind::Topic, "/Root/topic", "consumer"));
+        const auto kind = cdc ? TReplication::ETargetKind::CdcTopic : TReplication::ETargetKind::Topic;
+        const auto path = cdc ? "/Root/table/feed" : "/Root/topic";
+        Remover = Runtime.Register(CreateStreamRemover(Parent, Proxy, 1, 1, kind, path, "consumer"));
         Runtime.EnableScheduleForActor(Remover);
         Runtime.GrabEdgeEvent<TEvPrivate::TEvRequestDropStream>(Parent);
         Runtime.Send(Remover, Parent, new TEvPrivate::TEvAllowDropStream());

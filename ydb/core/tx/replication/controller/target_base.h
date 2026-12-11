@@ -100,6 +100,8 @@ public:
     TString GetSrcIndexPath() const override;
 
 private:
+    bool ShouldWaitForCdcBeforeAlter() const;
+
     TReplication* const Replication;
     const ETargetKind Kind;
     const ui64 Id;

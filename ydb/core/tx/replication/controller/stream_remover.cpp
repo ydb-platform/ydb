@@ -98,7 +98,7 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
             // Keep cleanup pending: the important consumer still retains source data.
             if (IsTopicTarget(Kind)) {
                 if (result.GetStatus() == NYdb::EStatus::SCHEME_ERROR) {
-                    if (!CdcTablePath.empty()) {
+                    if (Kind == TReplication::ETargetKind::CdcTopic) {
                         return CheckSourceTable();
                     }
                     return CheckParentDirectory(SrcPath);
@@ -114,7 +114,8 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
     }
 
     void CheckSourceTable() {
-        Send(YdbProxy, new TEvYdbProxy::TEvDescribeTableRequest(CdcTablePath, {}), 0, ProxyGeneration);
+        const TString tablePath(ExtractParent(SrcPath));
+        Send(YdbProxy, new TEvYdbProxy::TEvDescribeTableRequest(tablePath, {}), 0, ProxyGeneration);
     }
 
     void Handle(TEvYdbProxy::TEvDescribeTableResponse::TPtr& ev) {
@@ -131,7 +132,7 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
             }
         } else if (EqualToOneOf(result.GetStatus(), NYdb::EStatus::SCHEME_ERROR, NYdb::EStatus::NOT_FOUND)) {
             // Check the table's directory, never enumerate the table as if its CDCs were ordinary topics.
-            return CheckParentDirectory(CdcTablePath);
+            return CheckParentDirectory(TString(ExtractParent(SrcPath)));
         }
 
         Schedule(RetryInterval, new TEvents::TEvWakeup(ProxyGeneration));
@@ -161,11 +162,15 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
         const auto child = FindIf(children, [&](const auto& entry) {
             return TStringBuf(entry.Name) == name;
         });
-        return child == children.end()
-            || (ChildPath == CdcTablePath
-                && !EqualToOneOf(child->Type, EType::Table, EType::Unknown))
-            || (ChildPath == SrcPath
-                && !EqualToOneOf(child->Type, EType::Topic, EType::PqGroup, EType::Unknown));
+        if (child == children.end()) {
+            return true;
+        }
+
+        if (Kind == TReplication::ETargetKind::CdcTopic) {
+            return ChildPath == ExtractParent(SrcPath) && !EqualToOneOf(child->Type, EType::Table, EType::Unknown);
+        }
+
+        return ChildPath == SrcPath && !EqualToOneOf(child->Type, EType::Topic, EType::PqGroup, EType::Unknown);
     }
 
     void Handle(TEvYdbProxy::TEvListDirectoryResponse::TPtr& ev) {
@@ -227,8 +232,7 @@ public:
             ui64 tid,
             TReplication::ETargetKind kind,
             const TString& srcPath,
-            const TString& streamName,
-            const TString& cdcTablePath = {})
+            const TString& streamName)
         : Parent(parent)
         , YdbProxy(proxy)
         , ReplicationId(rid)
@@ -236,7 +240,6 @@ public:
         , Kind(kind)
         , SrcPath(srcPath)
         , StreamName(streamName)
-        , CdcTablePath(cdcTablePath)
         , LogPrefix(CreateActorLogPrefix("StreamRemover", ReplicationId, TargetId))
     {
     }
@@ -272,21 +275,12 @@ private:
     const TReplication::ETargetKind Kind;
     const TString SrcPath;
     const TString StreamName;
-    const TString CdcTablePath;
     TString ChildPath;
     const NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
     static constexpr auto RetryInterval = TDuration::Seconds(10);
 
 }; // TStreamRemover
-
-IActor* CreateCdcStreamConsumerRemover(const TActorId& parent, const TActorId& proxy, ui64 rid, ui64 tid,
-        const TString& sourceTablePath, const TString& streamName, const TString& consumerName)
-{
-    const TString streamPath = TStringBuilder() << sourceTablePath << "/" << streamName;
-    return new TStreamRemover(parent, proxy, rid, tid, TReplication::ETargetKind::Topic,
-        streamPath, consumerName, sourceTablePath);
-}
 
 IActor* CreateStreamRemover(const TActorId& parent, const TActorId& proxy, ui64 rid, ui64 tid,
         TReplication::ETargetKind kind, const TString& srcPath, const TString& streamName)

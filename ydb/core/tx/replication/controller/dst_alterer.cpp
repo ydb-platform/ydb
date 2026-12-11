@@ -4,6 +4,8 @@
 #include "topic_mirror.h"
 #include "target_cdc.h"
 
+#include <ydb/core/tx/replication/controller/protos/cdc_target.pb.h>
+
 #include <util/generic/algorithm.h>
 
 #include <ydb/core/base/path.h>
@@ -99,11 +101,11 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
 
         const auto& table = desc.GetTable();
         const auto& replication = table.GetReplicationConfig();
-        const bool detached = replication.GetMode() == NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE;
-        if ((!detached && (replication.GetMode() != NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY
-                || TPathId::FromProto(replication.GetOwnerPathId()) != ReplicationPathId))
-            || (detached && replication.HasOwnerPathId()))
-        {
+        using TConfig = NKikimrSchemeOp::TTableReplicationConfig;
+        const bool detached = replication.GetMode() == TConfig::REPLICATION_MODE_NONE && !replication.HasOwnerPathId();
+        const bool ownedReplica = replication.GetMode() == TConfig::REPLICATION_MODE_READ_ONLY
+            && TPathId::FromProto(replication.GetOwnerPathId()) == ReplicationPathId;
+        if (!detached && !ownedReplica) {
             return Error(NKikimrScheme::StatusPreconditionFailed, "CDC parent ownership changed");
         }
 
@@ -576,8 +578,12 @@ IActor* CreateDstAlterer(TReplication* replication, ui64 targetId, const TActorC
     const auto* target = replication->FindTarget(targetId);
     Y_ABORT_UNLESS(target);
 
-    const auto desiredState = replication->GetState() == TReplication::EState::Removing
-        ? TReplication::EState::Done : replication->GetDesiredState();
+    const bool removing = replication->GetState() == TReplication::EState::Removing;
+    auto desiredState = replication->GetDesiredState();
+    if (removing) {
+        desiredState = target->GetKind() == TReplication::ETargetKind::Topic
+            ? TReplication::EState::Removing : TReplication::EState::Done;
+    }
     if (IsTopicTarget(target->GetKind())) {
         TTopicMirrorSettings topicMirror(replication->GetConfig().GetSrcConnectionParams(),
             target->GetSrcPath(), target->GetStreamConsumerName());
@@ -586,8 +592,7 @@ IActor* CreateDstAlterer(TReplication* replication, ui64 targetId, const TActorC
                 target->GetKind(), target->GetDstPathId(), desiredState, replication->GetPathId(), std::move(topicMirror));
         }
         return CreateDstTopicAlterer(ctx.SelfID, replication->GetSchemeShardId(), replication->GetId(), targetId,
-            target->GetDstPathId(), replication->GetState() == TReplication::EState::Removing
-                ? TReplication::EState::Removing : desiredState, std::move(topicMirror),
+            target->GetDstPathId(), desiredState, std::move(topicMirror),
             IsSwitchover(replication->GetConfig()), replication->GetPathId());
     }
 

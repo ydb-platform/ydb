@@ -18,6 +18,22 @@ namespace NKikimr::NReplication::NController {
 namespace {
 using namespace NTestHelpers;
 
+template <typename TEv>
+const TEv* GetPrivateEvent(IEventHandle& ev) {
+    // Private event ids are reused by other actors in this runtime.
+    if (ev.GetTypeRewrite() != TEv::EventType || !ev.HasEvent()) {
+        return nullptr;
+    }
+    return dynamic_cast<const TEv*>(ev.GetBase());
+}
+
+TFeatureFlags CdcReplicationFlags(bool handoff = false) {
+    auto flags = TopicReplicationFlags();
+    flags.FeatureFlags.SetEnableCdcReplication(true);
+    flags.FeatureFlags.SetEnableCdcHandoff(handoff);
+    return flags;
+}
+
 class TLiveCdcMirror {
     static constexpr const char* Consumer = "application";
     static constexpr const char* SourceFeed = "/Root/source/feed";
@@ -112,9 +128,7 @@ public:
     }
 
     static void RediscoverAfterRegisteredFeedDisappears() {
-        auto flags = TopicReplicationFlags();
-        flags.FeatureFlags.SetEnableCdcReplication(true);
-        TEnv<> env(flags, true, ERuntimeMode::Simulated);
+        TEnv<> env(CdcReplicationFlags(), true, ERuntimeMode::Simulated);
         auto& runtime = env.GetRuntime();
         runtime.RegisterService(MakeReplicationServiceId(runtime.GetNodeId(0)), runtime.Register(CreateReplicationService()));
         env.RunCall([&] {
@@ -124,9 +138,7 @@ public:
 
         bool blocked = false;
         auto observer = runtime.AddObserver([&](IEventHandle::TPtr& ev) {
-            if (!blocked && ev->GetTypeRewrite() == TEvPrivate::EvDiscoveryTargetsResult && ev->HasEvent()
-                && dynamic_cast<TEvPrivate::TEvDiscoveryTargetsResult*>(ev->GetBase()))
-            {
+            if (!blocked && GetPrivateEvent<TEvPrivate::TEvDiscoveryTargetsResult>(*ev)) {
                 blocked = true;
                 ev.Reset();
             }
@@ -152,9 +164,7 @@ public:
     }
 
     static void ResumeBeforeParentAttachment() {
-        auto flags = TopicReplicationFlags();
-        flags.FeatureFlags.SetEnableCdcReplication(true);
-        TEnv<> env(flags, true, ERuntimeMode::Simulated);
+        TEnv<> env(CdcReplicationFlags(), true, ERuntimeMode::Simulated);
         auto& runtime = env.GetRuntime();
         runtime.RegisterService(MakeReplicationServiceId(runtime.GetNodeId(0)), runtime.Register(CreateReplicationService()));
         env.RunCall([&] {
@@ -165,10 +175,10 @@ public:
 
         ui32 blocked = 0;
         auto observer = runtime.AddObserver([&](IEventHandle::TPtr& ev) {
-            if (blocked == 2 || ev->GetTypeRewrite() != TEvPrivate::EvCreateDstResult || !ev->HasEvent()) {
+            if (blocked == 2) {
                 return;
             }
-            const auto* result = dynamic_cast<TEvPrivate::TEvCreateDstResult*>(ev->GetBase());
+            const auto* result = GetPrivateEvent<TEvPrivate::TEvCreateDstResult>(*ev);
             if (result && result->PreparingCdc) {
                 ++blocked;
                 ev.Reset();
@@ -336,10 +346,7 @@ Y_UNIT_TEST_SUITE(CdcLiveMirroring) {
     }
 
     Y_UNIT_TEST_TWIN(DropAfterCdcCreationFailed, ForceDone) {
-        auto flags = TopicReplicationFlags();
-        flags.FeatureFlags.SetEnableCdcReplication(true);
-        flags.FeatureFlags.SetEnableCdcHandoff(ForceDone);
-        TLiveCdcMirror test(flags, 2);
+        TLiveCdcMirror test(CdcReplicationFlags(ForceDone), 2);
         test.DropAfterCdcCreationFailed(ForceDone);
     }
 
@@ -348,17 +355,16 @@ Y_UNIT_TEST_SUITE(CdcLiveMirroring) {
         test.CheckTableReplicationWithoutChangefeed();
     }
 
-    Y_UNIT_TEST_TWIN(InitialScanMirrorsCdcHistoryAndConsumerOffset, DirectDrop) {
-        auto flags = TopicReplicationFlags();
-        flags.FeatureFlags.SetEnableCdcReplication(true);
-        flags.FeatureFlags.SetEnableCdcHandoff(true);
-        TLiveCdcMirror test(flags);
-        test.InitialScanAndMirror(/* global */ DirectDrop);
-        if (DirectDrop) {
-            test.DropPreservesHistory();
-        } else {
-            test.ForceDonePreservesHistory();
-        }
+    Y_UNIT_TEST(ForceDonePreservesMirroredCdcHistoryAndConsumerOffset) {
+        TLiveCdcMirror test(CdcReplicationFlags(/* handoff */ true));
+        test.InitialScanAndMirror(/* global */ false);
+        test.ForceDonePreservesHistory();
+    }
+
+    Y_UNIT_TEST(DropPreservesMirroredCdcHistoryAndConsumerOffsetInGlobal) {
+        TLiveCdcMirror test(CdcReplicationFlags(/* handoff */ true));
+        test.InitialScanAndMirror(/* global */ true);
+        test.DropPreservesHistory();
     }
 }
 }

@@ -1,6 +1,8 @@
 #include "controller_impl.h"
 #include "target_cdc.h"
 
+#include <ydb/core/tx/replication/controller/protos/cdc_target.pb.h>
+
 #include <util/generic/algorithm.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
@@ -79,33 +81,29 @@ bool RetryPausedBootstrap(
 bool KeepCdcStateDuringAlter(TReplication& replication, TReplication::ITarget& target,
         NIceDb::TNiceDb& db, const TActorContext& ctx)
 {
-    if (replication.GetDesiredState() == TReplication::EState::Done
-        && target.GetDstState() == TReplication::EDstState::Done
-        && (TTargetCdcTopic::Cast(&target) || !replication.GetCdcChildren(target.GetId()).empty()))
-    {
-        return true;
+    const auto desiredState = replication.GetDesiredState();
+    const auto dstState = target.GetDstState();
+    const auto* child = TTargetCdcTopic::Cast(&target);
+    if (desiredState == TReplication::EState::Done && dstState == TReplication::EDstState::Done) {
+        return child || !replication.GetCdcChildren(target.GetId()).empty();
     }
 
-    if (target.GetDstState() == TReplication::EDstState::PreparingCdc
-        && replication.GetDesiredState() != TReplication::EState::Done)
-    {
+    if (dstState == TReplication::EDstState::PreparingCdc && desiredState != TReplication::EState::Done) {
         target.Shutdown(ctx);
         return true;
     }
 
-    const auto* child = TTargetCdcTopic::Cast(&target);
-    if (!child || !child->GetCdc().HasSourceStream() || target.GetDstPathId()
-        || target.GetDstState() == TReplication::EDstState::Done)
-    {
+    if (!child || !child->GetCdc().HasSourceStream()) {
+        return false;
+    }
+    if (target.GetDstPathId() || dstState == TReplication::EDstState::Done) {
         return false;
     }
 
-    const auto desiredState = replication.GetDesiredState();
-    const bool retrySource = desiredState == TReplication::EState::Ready
-        && target.GetStreamState() == TReplication::EStreamState::Error;
-    const bool retryDestination = target.GetDstState() == TReplication::EDstState::Error
-        && (desiredState == TReplication::EState::Ready
-            || (desiredState == TReplication::EState::Done && child->GetCdc().HasInitialCreateTxId()));
+    const bool resuming = desiredState == TReplication::EState::Ready;
+    const bool finishingSavedCreate = desiredState == TReplication::EState::Done && child->GetCdc().HasInitialCreateTxId();
+    const bool retrySource = resuming && target.GetStreamState() == TReplication::EStreamState::Error;
+    const bool retryDestination = dstState == TReplication::EDstState::Error && (resuming || finishingSavedCreate);
     if (retrySource || retryDestination) {
         target.Shutdown(ctx);
         target.SetDstState(TReplication::EDstState::Creating);

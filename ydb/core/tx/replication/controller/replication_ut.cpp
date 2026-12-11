@@ -5,6 +5,7 @@
 #include "util.h"
 
 #include <ydb/core/protos/replication.pb.h>
+#include <ydb/core/tx/replication/controller/protos/cdc_target.pb.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -115,7 +116,7 @@ Y_UNIT_TEST_SUITE(Replication) {
             NKikimrReplicationController::TCdcTarget cdc;
             cdc.SetParentTargetId(parentId);
             replication->AddTarget(id, TReplication::ETargetKind::CdcTopic,
-                std::make_shared<TTargetCdcTopic::TConfig>("source", "destination", cdc));
+                TTargetCdcTopic::MakeConfig("source", "destination", cdc));
         };
         addFeed(3, 1);
         addFeed(4, 1);
@@ -189,7 +190,7 @@ Y_UNIT_TEST_SUITE(Replication) {
             if (kind == TReplication::ETargetKind::CdcTopic) {
                 NKikimrReplicationController::TCdcTarget cdc;
                 cdc.SetParentTargetId(s.Target->GetId());
-                config = std::make_shared<TTargetCdcTopic::TConfig>("source", "destination", cdc);
+                config = TTargetCdcTopic::MakeConfig("source", "destination", cdc);
             } else {
                 config = std::make_shared<TTargetTopic::TTopicConfig>("source", "destination");
             }

@@ -13,6 +13,7 @@ message TCdcTarget {
         PREPARED = 2;
         FINISHED = 3;
     }
+
     optional uint64 ParentTargetId = 1;
     optional bool ActivateOnDetach = 2;
     optional NKikimrProto.TPathID StreamPathId = 3;

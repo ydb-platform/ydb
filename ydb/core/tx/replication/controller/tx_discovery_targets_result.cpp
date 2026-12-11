@@ -2,6 +2,8 @@
 #include "target_cdc.h"
 #include "target_transfer.h"
 
+#include <ydb/core/tx/replication/controller/protos/cdc_target.pb.h>
+
 #include <util/string/join.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
@@ -22,7 +24,7 @@ class TController::TTxDiscoveryTargetsResult: public TTxBase {
             cdc.SetParentTargetId(parentId);
             stream.SerializeTo(*cdc.MutableSourceStream());
 
-            const auto config = std::make_shared<TTargetCdcTopic::TConfig>(
+            const auto config = TTargetCdcTopic::MakeConfig(
                 childPath(table.Config->GetSrcPath()), childPath(table.Config->GetDstPath()), cdc);
             const auto id = Replication->AddTarget(TReplication::ETargetKind::CdcTopic, config);
 

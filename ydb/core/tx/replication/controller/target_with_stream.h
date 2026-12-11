@@ -106,6 +106,7 @@ protected:
 
 private:
     bool ProgressRemoving(const TActorContext& ctx);
+    bool ShouldWaitForCdcBeforeStartingWorkers() const;
 
     std::unique_ptr<TTargetWithStreamStats> Stats;
     std::unique_ptr<TTargetWithStreamCounters> Counters;

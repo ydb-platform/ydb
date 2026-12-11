@@ -93,7 +93,7 @@ void MakeDirWithMode(const TFsPath& dir, int mode) {
     }
 
     if (mkdirat(parentFd, name.c_str(), S_IRWXU) != 0) {
-        if (errno == EEXIST) {
+        if (LastSystemError() == EEXIST) {
             return;
         }
         ythrow TIoSystemError() << "could not create directory " << dir;
@@ -104,8 +104,11 @@ void MakeDirWithMode(const TFsPath& dir, int mode) {
             unlinkat(parentFd, name.c_str(), AT_REMOVEDIR);
         }
     };
-    if (renameat(stagingFd, name.c_str(), parentFd, name.c_str()) != 0 && errno != EEXIST && errno != ENOTEMPTY) {
-        ythrow TIoSystemError() << "could not move directory to " << dir;
+    if (renameat(stagingFd, name.c_str(), parentFd, name.c_str()) != 0) {
+        const int error = LastSystemError();
+        if (error != EEXIST && error != ENOTEMPTY) {
+            ythrow TIoSystemError() << "could not move directory to " << dir;
+        }
     }
     placed = true;
 }

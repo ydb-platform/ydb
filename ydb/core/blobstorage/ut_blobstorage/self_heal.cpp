@@ -627,16 +627,15 @@ Y_UNIT_TEST_SUITE(SelfHeal) {
     EExpectedResult EvaluateReassign(const TBlobStorageGroupInfo::TTopology& topology,
             const TVector<TVDiskState>& states, ui32 targetOrderNumber, bool selfHeal,
             bool treatPhantomsOnlyAsWorking = false) {
-        const TBlobStorageGroupInfo::IQuorumChecker& checker = topology.GetQuorumChecker();
         TBlobStorageGroupInfo::TGroupVDisks nonOperational(&topology);
         for (ui32 orderNumber = 0; orderNumber < states.size(); ++orderNumber) {
             if (!states[orderNumber].IsOperational()) {
                 nonOperational |= {&topology, topology.GetVDiskId(orderNumber)};
             }
         }
-        if (!checker.CheckFailModelForGroup(nonOperational)) {
+        if (!TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(nonOperational)) {
             return EExpectedResult::FitDisintegrated;
-        } else if (checker.IsDegraded(nonOperational)) {
+        } else if (TBlobStorageGroupInfo::IsDegraded(nonOperational)) {
             return EExpectedResult::FitDegraded;
         }
 
@@ -649,7 +648,7 @@ Y_UNIT_TEST_SUITE(SelfHeal) {
         }
         failed |= {&topology, topology.GetVDiskId(targetOrderNumber)}; // new VDisk is not ready yet
 
-        if (!checker.CheckFailModelForGroup(failed)) {
+        if (!TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(failed)) {
             return EExpectedResult::Disintegrated;
         }
 
@@ -661,7 +660,7 @@ Y_UNIT_TEST_SUITE(SelfHeal) {
                 }
             }
         }
-        return checker.IsDegraded(failed) ? EExpectedResult::Degraded : EExpectedResult::Success;
+        return TBlobStorageGroupInfo::IsDegraded(failed) ? EExpectedResult::Degraded : EExpectedResult::Success;
     }
 
     void AssertReassignResult(const NKikimrBlobStorage::TConfigResponse& response, EExpectedResult expected,

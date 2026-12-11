@@ -90,10 +90,6 @@ public:
         return *ConstraintsTransformer_;
     }
 
-    bool EnableDqSource() const {
-        return !State_->IsRtmrMode();
-    }
-
     TExprNode::TPtr RewriteIO(const TExprNode::TPtr& node, TExprContext& ctx) override {
         Y_UNUSED(ctx);
         YQL_CLOG(INFO, ProviderPq) << "RewriteIO";

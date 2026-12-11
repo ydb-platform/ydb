@@ -766,9 +766,6 @@ void TPartition::AddMetaKey(TEvKeyValue::TEvRequest* request) {
     meta.SetSubDomainOutOfSpace(SubDomainOutOfSpace);
     meta.SetEndWriteTimestamp(PendingWriteTimestamp.MilliSeconds());
     meta.SetNextMessageIdDeduplicatorWAL(MessageIdDeduplicator.NextMessageIdDeduplicatorWAL);
-    if (!LastEmittedHeartbeat.IsMin()) {
-        LastEmittedHeartbeat.ToProto(meta.MutableLastEmittedHeartbeat());
-    }
 
     if (IsSupportive()) {
         auto* counterData = meta.MutableCounterData();
@@ -3635,7 +3632,11 @@ TPartition::EProcessResult TPartition::PreProcessUserActionOrTransaction(TSimple
         t->State = ECommitState::Committed;
         return EProcessResult::Break;
     }
-    AFL_ENSURE(false)("reason", "unreachable transaction kind")("tablet_id", TabletId)("partition_id", Partition)("topic", TopicName());
+    YDB_LOG_ENSURE(false,
+        {"reason", "unreachable transaction kind"},
+        {"tabletId", TabletId},
+        {"partitionId", Partition},
+        {"topic", TopicName()});
     return result;
 }
 
@@ -4615,8 +4616,6 @@ TPartition::EProcessResult TPartition::PreProcessUserActionOrTransaction(TMessag
         result = PreProcessRequest(msg.GetDeregisterMessageGroup(), affectedSourceIdsAndConsumers);
     } else if (msg.IsSplitMessageGroup()) {
         result = PreProcessRequest(msg.GetSplitMessageGroup(), affectedSourceIdsAndConsumers);
-    } else if (msg.IsEmitHeartbeat()) {
-        result = PreProcessRequest(msg.GetEmitHeartbeat(), affectedSourceIdsAndConsumers);
     } else {
         PQ_ENSURE(msg.IsOwnership());
     }
@@ -4646,8 +4645,6 @@ bool TPartition::ExecUserActionOrTransaction(TMessage& msg,
         ExecRequest(msg.GetDeregisterMessageGroup(), *Parameters);
     } else if (msg.IsSplitMessageGroup()) {
         ExecRequest(msg.GetSplitMessageGroup(), *Parameters);
-    } else if (msg.IsEmitHeartbeat()) {
-        ExecRequest(msg.GetEmitHeartbeat(), *Parameters, request);
     } else {
         PQ_ENSURE(msg.IsOwnership());
     }
@@ -5614,10 +5611,14 @@ void TPartition::AttachPersistRequestSpan(NWilson::TSpan& span)
 }
 
 void TPartition::SendCompacterWriteRequest(THolder<TEvKeyValue::TEvRequest>&& request) {
-    AFL_ENSURE(!CompacterKvRequestInflight)
-        ("tablet_id", TabletId)("partition_id", Partition)("topic", TopicName());
-    AFL_ENSURE(!CompacterKvRequest)
-        ("tablet_id", TabletId)("partition_id", Partition)("topic", TopicName());
+    YDB_LOG_ENSURE(!CompacterKvRequestInflight,
+        {"tabletId", TabletId},
+        {"partitionId", Partition},
+        {"topic", TopicName()});
+    YDB_LOG_ENSURE(!CompacterKvRequest,
+        {"tabletId", TabletId},
+        {"partitionId", Partition},
+        {"topic", TopicName()});
     LOG_D(
         "Topic partition Acquire RW Lock",
         {"clientSideName", TopicConverter->GetClientsideName()});

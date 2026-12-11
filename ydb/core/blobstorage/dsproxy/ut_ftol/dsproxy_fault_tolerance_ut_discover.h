@@ -65,7 +65,7 @@ public:
                     failedSubgroupDisks += TBlobStorageGroupInfo::TSubgroupVDisks(&Info->GetTopology(), nodeId);
                 }
             }
-            const bool restorable = Info->GetQuorumChecker().CheckFailModelForSubgroup(failedSubgroupDisks);
+            const bool restorable = TBlobStorageGroupInfo::CheckGeometryFailModelForSubgroup(failedSubgroupDisks);
 
             SetFailedDisks(failedDisks);
             SendToBSProxy(GetActorContext(), Info->GroupID, new TEvBlobStorage::TEvDiscover(tabletId, 0, false, false,

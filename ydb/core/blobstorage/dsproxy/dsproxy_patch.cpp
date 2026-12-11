@@ -4,7 +4,6 @@
 #include "root_cause.h"
 #include <ydb/core/blobstorage/lwtrace_probes/blobstorage_probes.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_partlayout.h>
-#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_state.h>
 
 #include <bit>
 
@@ -20,17 +19,16 @@ namespace NKikimr {
 
 namespace NVPatch {
 
-bool HasMirror3dcQuorum(const TBlobStorageGroupInfo& info, ui32 successfulSubgroupMask) {
-    Y_ABORT_UNLESS(info.Type.GetErasure() == TErasureType::ErasureMirror3dc);
+bool HasQuorum(const TBlobStorageGroupInfo& info, ui32 blobHash, ui32 successfulSubgroupMask) {
     const auto successful = TBlobStorageGroupInfo::TSubgroupVDisks::CreateFromMask(
         &info.GetTopology(), successfulSubgroupMask);
-    return info.GetQuorumChecker().CheckQuorumForSubgroup(successful);
+    return info.CheckQuorumForSubgroup(blobHash, successful);
 }
 
-ui32 SelectMirror3dcQuorum(const TBlobStorageGroupInfo& info, ui32 availableSubgroupMask) {
+ui32 SelectMirror3dcQuorum(const TBlobStorageGroupInfo& info, ui32 blobHash, ui32 availableSubgroupMask) {
     for (ui32 diskCount = 3; diskCount <= 4; ++diskCount) {
         for (ui32 candidate = availableSubgroupMask; candidate; candidate = (candidate - 1) & availableSubgroupMask) {
-            if (static_cast<ui32>(std::popcount(candidate)) == diskCount && HasMirror3dcQuorum(info, candidate)) {
+            if (static_cast<ui32>(std::popcount(candidate)) == diskCount && HasQuorum(info, blobHash, candidate)) {
                 return candidate;
             }
         }
@@ -449,53 +447,28 @@ public:
             return;
         }
 
-        bool hasQuorum;
-        if (Info->Type.GetErasure() == TErasureType::ErasureMirror3dc) {
-            Y_ABORT_UNLESS(subgroupIdx < 32);
-            SuccessfulVPatchResultsMask |= ui32{1} << subgroupIdx;
-            hasQuorum = NVPatch::HasMirror3dcQuorum(*Info, SuccessfulVPatchResultsMask);
-        } else {
-            hasQuorum = ReceivedResults == Info->Type.TotalPartCount();
-        }
-        if (hasQuorum) {
+        Y_ABORT_UNLESS(subgroupIdx < 32);
+        SuccessfulVPatchResultsMask |= ui32{1} << subgroupIdx;
+        if (NVPatch::HasQuorum(*Info, PatchedId.Hash(), SuccessfulVPatchResultsMask)) {
             YDB_LOG_PATCH_LOG(PRI_DEBUG, "Got successful quorum, make own success response",
                 {"marker", "BPPA25"});
             ReplyAndDie(NKikimrProto::OK);
         }
     }
 
-    bool VerifyPartPlacementForMirror3dc() const {
-        ui32 subgroupMask = 0;
-        for (const TPartPlacement& placement : FoundParts) {
-            Y_ABORT_UNLESS(placement.VDiskIdxInSubgroup < 32);
-            subgroupMask |= ui32{1} << placement.VDiskIdxInSubgroup;
-        }
-        const bool hasQuorum = NVPatch::HasMirror3dcQuorum(*Info, subgroupMask);
-        YDB_LOG_PATCH_LOG(PRI_DEBUG, "VerifyPartPlacement {mirror-3-dc}",
-            {"marker", "BPPA00"},
-            {"SubgroupMask", subgroupMask},
-            {"HasQuorum", hasQuorum});
-        return hasQuorum;
-    }
-
     bool VerifyPartPlacement() const {
-        if (Info->Type.GetErasure() == TErasureType::ErasureMirror3dc) {
-            return VerifyPartPlacementForMirror3dc();
-        } else {
-            TSubgroupPartLayout layout;
-            for (auto &placement : FoundParts) {
-                YDB_LOG_PATCH_LOG(PRI_TRACE, "Get part",
-                    {"marker", "BPPA31"},
-                    {"SubgroupIdx", (ui32)placement.VDiskIdxInSubgroup},
-                    {"PartId", (ui32)placement.PartId});
-                layout.AddItem(placement.VDiskIdxInSubgroup, placement.PartId - 1, Info->Type);
-            }
-            YDB_LOG_PATCH_LOG(PRI_DEBUG, "VerifyPartPlacement",
-                {"marker", "BPPA21"},
-                {"EffectiveReplicas", layout.CountEffectiveReplicas(Info->Type)},
-                {"TotalPartount", Info->Type.TotalPartCount()});
-            return layout.CountEffectiveReplicas(Info->Type) == Info->Type.TotalPartCount();
+        TSubgroupPartLayout layout;
+        for (const auto& placement : FoundParts) {
+            YDB_LOG_PATCH_LOG(PRI_TRACE, "Get part",
+                {"marker", "BPPA31"},
+                {"SubgroupIdx", (ui32)placement.VDiskIdxInSubgroup},
+                {"PartId", (ui32)placement.PartId});
+            layout.AddItem(placement.VDiskIdxInSubgroup, placement.PartId - 1, Info->Type);
         }
+        const bool hasQuorum = TBlobStorageGroupInfo::GetGeometryBlobState(layout, {&Info->GetTopology()})
+            == TBlobStorageGroupInfo::EBS_FULL;
+        YDB_LOG_PATCH_LOG(PRI_DEBUG, "VerifyPartPlacement", {"marker", "BPPA21"}, {"HasQuorum", hasQuorum});
+        return hasQuorum;
     }
 
     void SendStopDiffs() {
@@ -805,7 +778,7 @@ public:
             availableSubgroupMask |= ui32{1} << placement.VDiskIdxInSubgroup;
         }
 
-        const ui32 selectedSubgroupMask = NVPatch::SelectMirror3dcQuorum(*Info, availableSubgroupMask);
+        const ui32 selectedSubgroupMask = NVPatch::SelectMirror3dcQuorum(*Info, OriginalId.Hash(), availableSubgroupMask);
         ui32 pendingSubgroupMask = selectedSubgroupMask;
         for (const TPartPlacement& placement : FoundParts) {
             const ui32 bit = ui32{1} << placement.VDiskIdxInSubgroup;
@@ -960,10 +933,8 @@ public:
         Info->PickSubgroup(OriginalId.Hash(), &VDisks, nullptr);
         IsSecured = (Info->GetEncryptionMode() != TBlobStorageGroupInfo::EEM_NONE);
 
-        if (Info->Type.GetErasure() == TErasureType::ErasureMirror3dc) {
-            // Both VPatch and VMovedPatch require NORMAL; otherwise use ordinary Get/Put.
-            UseVPatch &= Info->GetMirror3dcState().State == NKikimrBlobStorage::TGroupState::NORMAL;
-        }
+        // A group with restricted realm participation uses ordinary Get/Put for patching.
+        UseVPatch &= Info->IsInNormalState();
 
         IsGoodPatchedBlobId = result;
         IsAllowedErasure = (Info->Type.ErasureFamily() == TErasureType::ErasureParityBlock

@@ -12,6 +12,8 @@
 
 #include <util/generic/algorithm.h>
 
+#include <optional>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
 namespace NKikimr::NReplication::NController {
@@ -65,6 +67,7 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
             hFunc(TEvYdbProxy::TEvAlterTableResponse, HandleResult);
             hFunc(TEvYdbProxy::TEvAlterTopicResponse, HandleResult);
             hFunc(TEvYdbProxy::TEvListDirectoryResponse, Handle);
+            hFunc(TEvYdbProxy::TEvDescribeTableResponse, Handle);
             hFunc(TEvents::TEvWakeup, Handle);
         default:
             return StateBase(ev);
@@ -100,12 +103,42 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
                 }
                 return Schedule(RetryInterval, new TEvents::TEvWakeup(ProxyGeneration));
             }
+            // Only a confirmed absence counts as removed: a failure keeps the stream for a retry.
+            if (EqualToOneOf(result.GetStatus(), NYdb::EStatus::SCHEME_ERROR, NYdb::EStatus::NOT_FOUND)) {
+                Failure = std::move(result);
+                return CheckStreamAbsent();
+            }
         } else {
             YDB_LOG_INFO("Success",
                 {"issues", result.GetIssues().ToOneLineString()});
         }
 
         Reply(std::move(result));
+    }
+
+    void CheckStreamAbsent() {
+        Send(YdbProxy, new TEvYdbProxy::TEvDescribeTableRequest(SrcPath, {}), 0, ProxyGeneration);
+    }
+
+    void Handle(TEvYdbProxy::TEvDescribeTableResponse::TPtr& ev) {
+        if (ev->Cookie != ProxyGeneration || !Failure) {
+            return;
+        }
+        const auto& result = ev->Get()->Result;
+        if (result.IsSuccess()) {
+            const auto changefeeds = result.GetTableDescription().GetChangefeedDescriptions();
+            const bool present = AnyOf(changefeeds, [&](const auto& changefeed) {
+                return TStringBuf(changefeed.GetName()) == StreamName;
+            });
+            if (!present) {
+                return Reply(NYdb::TStatus(NYdb::EStatus::SUCCESS, {}));
+            }
+        } else if (EqualToOneOf(result.GetStatus(), NYdb::EStatus::SCHEME_ERROR, NYdb::EStatus::NOT_FOUND)) {
+            return Reply(NYdb::TStatus(NYdb::EStatus::SUCCESS, {}));
+        } else if (IsRetryableError(result)) {
+            return Schedule(RetryInterval, new TEvents::TEvWakeup(ProxyGeneration));
+        }
+        Reply(std::move(*Failure));
     }
 
     void CheckParentDirectory(TString childPath) {
@@ -165,6 +198,7 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
 
     void Handle(TEvents::TEvWakeup::TPtr& ev) {
         if (ev->Get()->Tag == ProxyGeneration) {
+            Failure.reset();
             DropStream();
         }
     }
@@ -239,6 +273,7 @@ private:
     const TString SrcPath;
     const TString StreamName;
     TString ChildPath;
+    std::optional<NYdb::TStatus> Failure; // a drop error waiting for the stream's absence to be checked
     const NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
     static constexpr auto RetryInterval = TDuration::Seconds(10);

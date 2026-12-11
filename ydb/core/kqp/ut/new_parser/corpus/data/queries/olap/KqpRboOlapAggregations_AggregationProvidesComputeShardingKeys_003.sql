@@ -1,0 +1,1 @@
+PRAGMA Kikimr.OptEnableOlapPushdownAggregate = "true";PRAGMA Kikimr.OptEnableOlapProvideComputeSharding = "true";SELECT level, COUNT(*) AS c FROM `/Root/olapStore/olapTable` WHERE `timestamp` >= Timestamp("1970-01-01T00:00:01.000100Z") GROUP BY level ORDER BY level

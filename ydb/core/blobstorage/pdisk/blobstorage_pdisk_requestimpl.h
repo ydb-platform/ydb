@@ -854,6 +854,8 @@ public:
         , ReplyOnStop(ev.IsDDisk || ev.ReplyOnStop)
     {}
 
+    void DeduplicateChunks();
+
     ERequestType GetType() const override {
         return ERequestType::RequestChunkForget;
     }
@@ -1177,6 +1179,7 @@ public:
     const NMeta::TSlotKey Key;
     std::optional<TString> ErrorReason;
     bool UnknownSequenceNumber = false;
+    ui64 LastPartSequence = 0;
     std::optional<TMetadataHeader> Header;
     TRcBuf Payload;
 
@@ -1194,13 +1197,15 @@ class TWriteMetadata : public TRequestBase {
 public:
     TRcBuf Metadata;
     std::optional<TRcBuf> ExpectedMetadata;
+    TMetadataWriteGuard Guard;
     TMainKey MainKey;
 
     TWriteMetadata(TActorId sender, TRcBuf&& metadata, std::optional<TRcBuf> expectedMetadata,
-            const TMainKey& mainKey, TAtomicBase reqIdx)
+            TMetadataWriteGuard guard, const TMainKey& mainKey, TAtomicBase reqIdx)
         : TRequestBase(sender, TReqId(TReqId::WriteMetadata, reqIdx), OwnerSystem, 0, NPriInternal::Other)
         , Metadata(std::move(metadata))
         , ExpectedMetadata(std::move(expectedMetadata))
+        , Guard(guard)
         , MainKey(mainKey)
     {}
 

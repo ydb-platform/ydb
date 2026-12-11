@@ -319,6 +319,43 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
         UNIT_ASSERT(add(2) == changed);
     }
 
+    Y_UNIT_TEST_TWIN(SchemeObservationDuringRemoval, ObservedBeforeConfirmation) {
+        TCpuLimitFixture f;
+        const auto wm = f.Runtime.GetLocalServiceId(NWorkloadManager::MakeServiceId(f.Runtime.GetNodeId()));
+        auto expectSubscription = [&] {
+            auto ev = f.Runtime.GrabEdgeEvent<NWorkloadManager::TEvSubscribeOnPoolChanges>(wm, TDuration::Seconds(1));
+            UNIT_ASSERT(ev);
+            UNIT_ASSERT_VALUES_EQUAL(ev->Get()->PoolId, "pool");
+        };
+        auto remove = [&] {
+            f.Runtime.Send(new IEventHandle(f.Service, wm, new TEvUpdatePoolInfo("db", "pool", std::nullopt, std::nullopt)));
+        };
+        auto pool = [&] { return f.Scheduler->GetStaticTree()->GetDatabase("db")->GetPool("pool"); };
+
+        f.AddPool("pool", 50, -1);
+        expectSubscription();
+        remove();
+        expectSubscription();
+        if (!ObservedBeforeConfirmation) {
+            // An ordinary duplicate must not cancel a pending removal.
+            f.Runtime.Send(new IEventHandle(f.Service, f.Sender, new NScheduler::TEvAddPool("db", "pool")));
+            remove();
+            UNIT_ASSERT(!pool());
+        }
+
+        f.Runtime.Send(new IEventHandle(f.Service, f.Sender, new NScheduler::TEvAddPool("db", "pool", /*stopRemoving=*/true)));
+        if (ObservedBeforeConfirmation) {
+            UNIT_ASSERT_VALUES_EQUAL(pool()->GetCpuLimit(), 4);
+            remove(); // Delayed confirmation for the old pool.
+            UNIT_ASSERT(pool());
+        }
+        expectSubscription();
+        NResourcePool::TPoolSettings settings;
+        settings.TotalCpuLimitPercentPerNode = 25;
+        f.Runtime.Send(new IEventHandle(f.Service, wm, new TEvUpdatePoolInfo("db", "pool", settings, std::nullopt)));
+        UNIT_ASSERT_VALUES_EQUAL(pool()->GetCpuLimit(), 2);
+    }
+
     Y_UNIT_TEST_TWIN(QueryRegistersPoolAfterRemoval, DefaultPool) {
         TTestBasicRuntime runtime;
         runtime.Initialize(TAppPrepare().Unwrap());

@@ -105,7 +105,7 @@ private:
         auto& pool = it->second;
         pool.PathId = pathId;
         Send(NKqp::MakeKqpSchedulerServiceId(SelfId().NodeId()),
-            new NKqp::NScheduler::TEvAddPool(pool.DatabaseId, pool.PoolId));
+            new NKqp::NScheduler::TEvAddPool(pool.DatabaseId, pool.PoolId, /*stopRemoving=*/true));
     }
 
     void Handle(TSchemeBoardEvents::TEvNotifyDelete::TPtr& ev) {

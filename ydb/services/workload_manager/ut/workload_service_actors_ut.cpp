@@ -50,7 +50,7 @@ private:
     STFUNC(StateWork) {
         if (ev->Sender == Guard && ev->GetTypeRewrite() == NKqp::NScheduler::TEvAddPool::EventType) {
             const auto* msg = ev->Get<NKqp::NScheduler::TEvAddPool>();
-            Send(Edge, new NKqp::NScheduler::TEvAddPool(msg->DatabaseId, msg->PoolId));
+            Send(Edge, new NKqp::NScheduler::TEvAddPool(msg->DatabaseId, msg->PoolId, msg->StopRemoving));
         }
         Send(ev->Forward(Scheduler));
     }
@@ -116,6 +116,7 @@ Y_UNIT_TEST_SUITE(KqpWorkloadServiceActors) {
             UNIT_ASSERT(event);
             UNIT_ASSERT_VALUES_EQUAL(event->Get()->DatabaseId, databaseId);
             UNIT_ASSERT_VALUES_EQUAL(event->Get()->PoolId, poolId);
+            UNIT_ASSERT(event->Get()->StopRemoving);
             TSampleQueries::CheckSuccess(ydb->ExecuteQuery("DROP RESOURCE POOL guard_test;"));
         }
         runtime.Send(guard, edge, new TEvents::TEvPoison);

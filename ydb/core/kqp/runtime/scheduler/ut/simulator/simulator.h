@@ -131,6 +131,7 @@ public:
         } else if (cmd == "query_end") {
             const auto qid = num(1);
             if (const auto query = Queries.find(qid); query != Queries.end()) {
+                StopTasksForQuery(qid);
                 if (const ui64 bytes = query->second->MemoryUsage) {
                     GetMemory(qid).DecreaseUsage(bytes);
                 }
@@ -141,9 +142,10 @@ public:
             reply << "ok";
         } else if (cmd == "task") {
             const auto tid = num(1);
+            const auto qid = num(2);
             Y_ENSURE(!Tasks.contains(tid), "Task already exists " << tid);
             auto task = std::make_unique<TSchedulableBase>(TSchedulableOptions{
-                .Query = GetQuery(num(2)),
+                .Query = GetQuery(qid),
                 .IsSchedulable = true,
                 .TimeProvider = Clock,
                 .Random = [this] { return Random->GenRand(); },
@@ -151,7 +153,7 @@ public:
             task->RegisterForResume([this, tid] {
                 Woken.push_back(tid);
             });
-            Tasks[tid] = std::move(task);
+            Tasks[tid] = TTaskEntry{.QueryId = qid, .Task = std::move(task)};
             reply << "ok";
         } else if (cmd == "task_end") {
             const auto tid = num(1);
@@ -227,14 +229,35 @@ public:
 private:
     void StopTasks() {
         // Cancel waiting tasks first so releasing CPU slots does not queue wake-ups during shutdown.
-        for (auto& [_, task] : Tasks) {
-            if (task->IsThrottled()) {
-                task->StopExecution();
+        for (auto& [_, entry] : Tasks) {
+            if (entry.Task->IsThrottled()) {
+                entry.Task->StopExecution();
             }
         }
-        for (auto& [_, task] : Tasks) {
-            if (task->IsExecuting()) {
-                task->StopExecution();
+        for (auto& [_, entry] : Tasks) {
+            if (entry.Task->IsExecuting()) {
+                entry.Task->StopExecution();
+            }
+        }
+    }
+
+    void StopTasksForQuery(i64 qid) {
+        // Cancel waiting tasks of this query first so releasing its CPU slots wakes other queries, not itself.
+        for (auto& [_, entry] : Tasks) {
+            if (entry.QueryId == qid && entry.Task->IsThrottled()) {
+                entry.Task->StopExecution();
+            }
+        }
+        for (auto& [_, entry] : Tasks) {
+            if (entry.QueryId == qid && entry.Task->IsExecuting()) {
+                entry.Task->StopExecution();
+            }
+        }
+        for (auto it = Tasks.begin(); it != Tasks.end(); ) {
+            if (it->second.QueryId == qid) {
+                Tasks.erase(it++);
+            } else {
+                ++it;
             }
         }
     }
@@ -254,10 +277,15 @@ private:
     TSchedulableBase& GetTask(i64 tid) const {
         const auto it = Tasks.find(tid);
         Y_ENSURE(it != Tasks.end(), "Unknown task " << tid);
-        return *it->second;
+        return *it->second.Task;
     }
 
 private:
+    struct TTaskEntry {
+        i64 QueryId = 0;
+        std::unique_ptr<TSchedulableBase> Task;
+    };
+
     const TIntrusivePtr<TManualTimeProvider> Clock;
     const TIntrusivePtr<IRandomProvider> Random;
     TComputeScheduler Scheduler;
@@ -266,7 +294,7 @@ private:
     THashMap<i64, NHdrf::NDynamic::TQueryPtr> Queries;
     THashMap<i64, TSchedulableMemoryPtr> Memories;
     TVector<i64> Woken;
-    THashMap<i64, std::unique_ptr<TSchedulableBase>> Tasks;
+    THashMap<i64, TTaskEntry> Tasks;
 };
 
 }  // namespace NKikimr::NKqp::NSimulator

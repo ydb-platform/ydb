@@ -385,7 +385,7 @@ void TGranuleMeta::CommitPortionOnComplete(const TInsertWriteId insertWriteId, I
     auto portion = ExtractInsertedPortion(insertWriteId);
     auto& index = static_cast<TColumnEngineForLogs&>(engine);
     index.AppendPortion(portion);
-    index.OnInsertedPortionResolved(portion->GetPortionId());
+    index.OnWriteResolved(portion->GetPortionId());
 }
 
 void TGranuleMeta::CommitImmediateOnExecute(

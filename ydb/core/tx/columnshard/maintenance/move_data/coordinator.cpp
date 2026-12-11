@@ -139,7 +139,7 @@ void TMoveDataCoordinator::UnsubscribeFromChanges() {
     if (Self->HasIndex() && !State->Request.Groups.empty()) {
         auto& index = Self->MutableIndexAs<NOlap::TColumnEngineForLogs>();
         index.SetOnChangesFinished({});
-        index.SetOnInsertedPortionResolved({});
+        index.SetOnWriteResolved({});
     }
 }
 
@@ -158,8 +158,8 @@ void TMoveDataCoordinator::StartScan(const TActorContext& ctx) {
     index.SetOnChangesFinished([this](const NOlap::TColumnEngineChanges& changes, const TActorContext& ctx) {
         OnChangesFinished(changes, ctx);
     });
-    index.SetOnInsertedPortionResolved([this](ui64 portionId) {
-        if (State->Portions.OnInsertedPortionResolved(portionId)) {
+    index.SetOnWriteResolved([this](ui64 portionId) {
+        if (State->Portions.OnWriteResolved(portionId)) {
             TryStartPortionRewrites(Self->ActorContext());
         }
     });

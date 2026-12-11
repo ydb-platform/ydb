@@ -31,7 +31,7 @@ class TPortionQueue {
 
 public:
     void Add(const NOlap::TPortionInfo::TConstPtr& portion, bool inserted);
-    bool OnInsertedPortionResolved(ui64 id);
+    bool OnWriteResolved(ui64 id);
     void DeferLocked(const std::vector<ui64>& ids);
     bool RequeueForRetry(const std::vector<ui64>& ids);
     void OnRetired(ui64 id);

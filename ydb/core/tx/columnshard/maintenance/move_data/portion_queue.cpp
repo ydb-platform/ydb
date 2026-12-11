@@ -23,7 +23,7 @@ void TPortionQueue::Add(const NOlap::TPortionInfo::TConstPtr& portion, bool inse
     }
 }
 
-bool TPortionQueue::OnInsertedPortionResolved(ui64 id) {
+bool TPortionQueue::OnWriteResolved(ui64 id) {
     auto* entry = Entries.FindPtr(id);
     if (!entry || entry->State != EState::AwaitingWriteResolution) {
         return false;

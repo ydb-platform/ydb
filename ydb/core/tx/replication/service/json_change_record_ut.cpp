@@ -7,7 +7,7 @@
 #include <ydb/core/protos/msgbus_pq.pb.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/tx_datashard.pb.h>
-#include <ydb/core/scheme_types/scheme_type_registry.h>
+#include <ydb/core/scheme_types/scheme_types_defs.h>
 #include <ydb/core/tx/datashard/change_record.h>
 #include <ydb/core/tx/datashard/change_record_cdc_serializer.h>
 #include <ydb/library/aclib/user_context.h>
@@ -276,6 +276,37 @@ void CheckInteroperableJsonDocument() {
     CheckInteroperableJsonCell(type, extendedDoc, "null");
 }
 
+void CheckInteroperableSchemeType(NScheme::TTypeId id) {
+    using namespace NScheme::NTypeIds;
+    const NJson::TJsonValue null(NJson::JSON_NULL);
+
+    if (id == PairUi64Ui64) {
+        // This deprecated internal type cannot be used for a row-table column.
+        UNIT_ASSERT(!IsYqlType(id));
+        return;
+    }
+    if (id == Decimal) {
+        const NScheme::TDecimalType decimal(35, 10);
+        for (const auto* text : {"-9999999999999999999999999.123456789", "inf", "-inf", "nan", "0"}) {
+            const auto value = NYql::NDecimal::FromString(text, 35, 10);
+            CheckInteroperableJsonCell(decimal, TCell::Make(value), text);
+        }
+        const NYql::NDecimal::TInt128 oversized = 10000;
+        const auto oversizedCell = TCell::Make(oversized);
+        CheckInteroperableJsonCell(NScheme::TDecimalType(3, 1), oversizedCell, "1000");
+        CheckInteroperableJsonCell(decimal, TCell(), null);
+        return;
+    }
+    if (id == String4k || id == String2m) {
+        CheckInteroperableBinaryString(id);
+    } else {
+        // The primitive enum test checks non-null values for these types.
+        UNIT_ASSERT_C(IsYqlType(id) && Ydb::Type::PrimitiveTypeId_IsValid(id),
+            "Add an INTEROPERABLE_JSON round-trip case for scheme type " << id << " (" << NScheme::TypeName(id) << ")");
+    }
+    CheckInteroperableJsonCell(id, TCell(), null);
+}
+
 } // namespace
 
 Y_UNIT_TEST_SUITE(JsonChangeRecord) {
@@ -404,52 +435,12 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         UNIT_FAIL("Add an INTEROPERABLE_JSON round-trip case for " << Ydb::Type::PrimitiveTypeId_Name(type));
     }
 
-    Y_UNIT_TEST(InteroperableJsonSchemeTypeNullRoundTrip) {
-        using namespace NScheme::NTypeIds;
-        const NJson::TJsonValue null(NJson::JSON_NULL);
-        for (const auto id : YqlIds) {
-            if (id == Decimal) {
-                CheckInteroperableJsonCell(NScheme::TDecimalType::Default(), TCell(), null);
-                continue;
-            }
-            UNIT_ASSERT_C(Ydb::Type::PrimitiveTypeId_IsValid(id),
-                "Add an INTEROPERABLE_JSON round-trip case for scheme type " << id << " (" << NScheme::TypeName(id) << ")");
-            CheckInteroperableJsonCell(id, TCell(), null);
-        }
-
-        const NScheme::TTypeRegistry registry;
-        for (const auto* type : registry.GetTypes()) {
-            const auto id = type->GetTypeId();
-            if (IsYqlType(id) || id == PairUi64Ui64) {
-                continue; // YqlIds are covered above. The deprecated pair is not a supported column type.
-            }
-            UNIT_ASSERT_C(id == String4k || id == String2m,
-                "Add an INTEROPERABLE_JSON round-trip case for registered scheme type " << id << " (" << type->GetName() << ")");
-            CheckInteroperableJsonCell(id, TCell(), null);
-        }
-
-        // PostgreSQL column types are resolved by their type descriptor outside the scheme registry.
-        CheckInteroperableJsonCell(NPg::TypeDescFromPgTypeName("pgtext"), TCell(), null);
+#define CHECK_INTEROPERABLE_SCHEME_TYPE(name, type, ...)                      \
+    Y_UNIT_TEST(InteroperableJsonSchemeTypeRoundTrip_##name) {                \
+        CheckInteroperableSchemeType(NScheme::NTypeIds::name);                \
     }
-
-    Y_UNIT_TEST(InteroperableJsonString4kRoundTrip) {
-        CheckInteroperableBinaryString(NScheme::NTypeIds::String4k);
-    }
-
-    Y_UNIT_TEST(InteroperableJsonString2mRoundTrip) {
-        CheckInteroperableBinaryString(NScheme::NTypeIds::String2m);
-    }
-
-    Y_UNIT_TEST(InteroperableJsonDecimalRoundTrip) {
-        const NScheme::TDecimalType decimal(35, 10);
-        for (const auto* text : {"-9999999999999999999999999.123456789", "inf", "-inf", "nan", "0"}) {
-            const auto value = NYql::NDecimal::FromString(text, 35, 10);
-            CheckInteroperableJsonCell(decimal, TCell::Make(value), text);
-        }
-        const NYql::NDecimal::TInt128 oversized = 10000;
-        const auto oversizedCell = TCell::Make(oversized);
-        CheckInteroperableJsonCell(NScheme::TDecimalType(3, 1), oversizedCell, "1000");
-    }
+    KIKIMR_FOREACH_MINIKQL_TYPE(CHECK_INTEROPERABLE_SCHEME_TYPE)
+#undef CHECK_INTEROPERABLE_SCHEME_TYPE
 
     Y_UNIT_TEST(InteroperableJsonPgRoundTrip) {
         for (const auto& [name, text] : {std::pair{"pgint8", "9223372036854775807"}, {"pgbool", "t"},
@@ -460,6 +451,7 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
             UNIT_ASSERT_C(!binary.Error, binary.Error.GetOrElse(""));
             CheckInteroperableJsonCell(type, TCell(binary.Str.data(), binary.Str.size()), text);
         }
+        CheckInteroperableJsonCell(NPg::TypeDescFromPgTypeName("pgtext"), TCell(), NJson::TJsonValue(NJson::JSON_NULL));
         const auto* pgFloat = NPg::TypeDescFromPgTypeName("pgfloat8");
         const auto pgNan = NPg::PgNativeBinaryFromNativeText("NaN", pgFloat);
         UNIT_ASSERT(!pgNan.Error);

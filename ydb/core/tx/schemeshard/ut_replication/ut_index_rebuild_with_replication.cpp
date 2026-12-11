@@ -120,7 +120,7 @@ Y_UNIT_TEST_SUITE(TIndexRebuildWithReplication) {
                 created->Get()->Record.DebugString());
             if (expectedStatus == Ydb::StatusIds::PRECONDITION_FAILED) {
                 UNIT_ASSERT_STRING_CONTAINS(created->Get()->Record.DebugString(),
-                    "Cannot rebuild index with cdc streams");
+                    "Cannot rebuild an index on a source of async replication");
             }
             return build;
         };

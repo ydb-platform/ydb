@@ -1047,6 +1047,11 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> PrepareVectorIndexPropose(
 
 static TString CheckRebuildSource(TSchemeShard* ss, const TIndexBuildInfo& buildInfo) {
     const auto indexPath = TPath::Init(buildInfo.TablePathId, ss).Dive(buildInfo.IndexName);
+    if (indexPath.IsResolved() && !indexPath.IsDeleted() && indexPath.IsTableIndex()) {
+        if (const auto issue = NCdcStreamAtTable::CheckIndexRebuildReplication(indexPath)) {
+            return issue;
+        }
+    }
     // Builds persisted by an older SchemeShard have no captured source version.
     if (buildInfo.RebuildSourceLocalId != InvalidLocalPathId) {
         if (!indexPath.IsResolved() || indexPath.IsDeleted() || indexPath->PathId.LocalPathId != buildInfo.RebuildSourceLocalId) {
@@ -1064,9 +1069,6 @@ static TString CheckRebuildSource(TSchemeShard* ss, const TIndexBuildInfo& build
             return TStringBuilder() << "REBUILD INDEX cannot change the key of '" << indexPath.LeafName()
                 << "': a fulltext or JSON index requires its unique index over " << NTableIndex::NFulltext::RowIdColumn;
         }
-    }
-    if (indexPath.IsResolved() && !indexPath.IsDeleted() && NCdcStreamAtTable::HasCdcStreamOnImplTables(indexPath)) {
-        return "Cannot rebuild index with cdc streams";
     }
     return {};
 }

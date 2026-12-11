@@ -38,6 +38,29 @@ bool HasCdcStreamOnImplTables(const TPath& indexPath) {
     return false;
 }
 
+TString CheckIndexRebuildReplication(const TPath& indexPath) {
+    const auto table = indexPath.Parent();
+    if (table.IsAsyncReplicaTable()) {
+        return "Cannot rebuild an index on an async replica table";
+    }
+    for (const auto& [name, _] : table->GetChildren()) {
+        const auto child = table.Child(name);
+        if (!child.IsDeleted() && child.IsCdcStream() && child->AsyncReplication.IsDefined()) {
+            return "Cannot rebuild an index on a source of async replication";
+        }
+    }
+    for (const auto& [name, _] : indexPath->GetChildren()) {
+        const auto impl = indexPath.Child(name);
+        if (!impl.IsDeleted() && impl.IsAsyncReplicaTable()) {
+            return "Cannot rebuild an index with an async replica implementation table";
+        }
+    }
+    if (HasCdcStreamOnImplTables(indexPath)) {
+        return "Cannot rebuild index with cdc streams";
+    }
+    return {};
+}
+
 bool CheckIndexBaseLock(const NKikimrSchemeOp::TModifyScheme& tx, const TPath& workingDirPath,
     TOperationContext& context, TString& errStr)
 {

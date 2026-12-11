@@ -59,7 +59,7 @@ struct TIndexRebuildOnReplica {
         UNIT_ASSERT_VALUES_EQUAL(CountRows(Runtime, IndexPath + "/indexImplTable"), 3);
     }
 
-    ui64 Start(bool rebuild = true, Ydb::StatusIds::StatusCode expected = Ydb::StatusIds::SUCCESS) {
+    TActorId SendBuild(ui64 id, bool rebuild) {
         Ydb::Table::TableIndex index;
         index.set_name("Index");
         index.mutable_global_index();
@@ -67,11 +67,16 @@ struct TIndexRebuildOnReplica {
             index.add_index_columns("value");
             index.add_data_columns("payload");
         }
-        const ui64 id = ++TxId;
         auto* request = CreateBuildIndexRequest(id, "/MyRoot", Table, index);
         request->Record.MutableSettings()->set_is_rebuild(rebuild);
         const auto sender = Runtime.AllocateEdgeActor();
         Runtime.SendToPipe(TTestTxConfig::SchemeShard, sender, request);
+        return sender;
+    }
+
+    ui64 Start(bool rebuild = true, Ydb::StatusIds::StatusCode expected = Ydb::StatusIds::SUCCESS) {
+        const ui64 id = ++TxId;
+        const auto sender = SendBuild(id, rebuild);
         const auto response = Runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvCreateResponse>(sender);
         UNIT_ASSERT_VALUES_EQUAL_C(response->Get()->Record.GetStatus(), expected, response->Get()->Record.DebugString());
         if (expected == Ydb::StatusIds::BAD_REQUEST) {
@@ -1712,20 +1717,6 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
     Y_UNIT_TEST(RebuildIndexProtectsReplicationAttachment) {
         TIndexRebuildOnReplica test;
         auto& runtime = test.Runtime;
-        TestCreateCdcStream(runtime, ++test.TxId, "/MyRoot", R"(
-            TableName: "Table"
-            StreamDescription {
-                Name: "ReplicationStream"
-                Mode: ECdcStreamModeUpdate
-                Format: ECdcStreamFormatJson
-                UserAttributes {
-                    Key: "__async_replication"
-                    Value: "{\"id\":\"replication-id\",\"path\":\"/MyRoot/Replication\"}"
-                }
-            }
-        )");
-        test.Env.TestWaitNotification(runtime, test.TxId);
-        const auto stream = DescribePrivatePath(runtime, test.Table + "/ReplicationStream");
         const ui64 liveId = test.CheckIndex();
         TBlockEvents<TEvDataShard::TEvBuildIndexCreateRequest> filling(runtime);
         Y_DEFER { filling.Stop().Unblock(); };
@@ -1755,20 +1746,49 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
 
         filling.Stop().Unblock();
         test.Wait(build);
-        UNIT_ASSERT(test.CheckIndex() != liveId);
+        const ui64 rebuiltId = test.CheckIndex();
+        UNIT_ASSERT(rebuiltId != liveId);
         test.CheckReplica(false);
         test.Forget(build);
+        // A replication stream can attach after admission, before the table lock is granted.
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> lock(runtime, [](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            return record.TransactionSize() && record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpCreateLock;
+        });
+        const ui64 racing = ++test.TxId;
+        const auto sender = test.SendBuild(racing, true);
+        runtime.WaitFor("rebuild requests table lock", [&] { return !lock.empty(); }, TDuration::Seconds(60));
+        TestCreateCdcStream(runtime, ++test.TxId, "/MyRoot", R"(
+            TableName: "Table"
+            StreamDescription {
+                Name: "ReplicationStream"
+                Mode: ECdcStreamModeUpdate
+                Format: ECdcStreamFormatJson
+                UserAttributes {
+                    Key: "__async_replication"
+                    Value: "{\"id\":\"replication-id\",\"path\":\"/MyRoot/Replication\"}"
+                }
+            }
+        )");
+        test.Env.TestWaitNotification(runtime, test.TxId);
+        lock.Stop().Unblock();
+        const auto admitted = runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvCreateResponse>(sender);
+        UNIT_ASSERT_VALUES_EQUAL(admitted->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+        test.Env.TestWaitNotification(runtime, racing);
+        const auto result = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", racing);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_REJECTED);
+        UNIT_ASSERT_STRING_CONTAINS(result.DebugString(), "source of async replication");
+        test.Forget(racing);
+        UNIT_ASSERT_VALUES_EQUAL(test.CheckIndex(), rebuiltId);
+        const auto rejectedSource = test.Start(true, Ydb::StatusIds::PRECONDITION_FAILED);
+        test.CheckNoTemporaryIndex(rejectedSource);
+        UNIT_ASSERT_VALUES_EQUAL(TestListBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot").EntriesSize(), 0);
         const auto currentStream = DescribePrivatePath(runtime, test.Table + "/ReplicationStream");
         TestDescribeResult(currentStream, {NLs::StreamState(NKikimrSchemeOp::ECdcStreamStateReady),
             NLs::UserAttrsHas({{"__async_replication", "{\"id\":\"replication-id\",\"path\":\"/MyRoot/Replication\"}"}})});
-        UNIT_ASSERT_VALUES_EQUAL(currentStream.GetPathDescription().GetSelf().GetPathId(),
-            stream.GetPathDescription().GetSelf().GetPathId());
-
-        // The legacy replication stream still forbids column changes after the rebuild lock is gone.
         TestAlterTable(runtime, ++test.TxId, "/MyRoot", R"(
             Name: "Table" Columns { Name: "extra" Type: "Uint64" }
         )", {NKikimrScheme::StatusPreconditionFailed});
-        const ui64 rebuiltId = test.CheckIndex();
         test.SetMode("/MyRoot", "Table", true);
         test.SetMode(test.IndexPath, "indexImplTable", true);
         test.CheckReplica(true);
@@ -1777,6 +1797,14 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
         UNIT_ASSERT_VALUES_EQUAL(test.CheckIndex(), rebuiltId);
         test.SetMode(test.IndexPath, "indexImplTable", false);
         test.SetMode("/MyRoot", "Table", false);
+        test.CheckNoTemporaryIndex(test.Start(true, Ydb::StatusIds::PRECONDITION_FAILED));
+        TestDropCdcStream(runtime, ++test.TxId, "/MyRoot", R"(
+            TableName: "Table" StreamName: "ReplicationStream"
+        )");
+        test.Env.TestWaitNotification(runtime, test.TxId);
+        test.SetMode(test.IndexPath, "indexImplTable", true);
+        test.CheckNoTemporaryIndex(test.Start(true, Ydb::StatusIds::PRECONDITION_FAILED));
+        test.SetMode(test.IndexPath, "indexImplTable", false);
         const ui64 retry = test.Start();
         test.Wait(retry);
         UNIT_ASSERT(test.CheckIndex() != rebuiltId);

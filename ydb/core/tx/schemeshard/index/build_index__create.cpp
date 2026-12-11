@@ -178,8 +178,8 @@ public:
                 if (existingIndex->State != NKikimrSchemeOp::EIndexStateReady) {
                     return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "REBUILD INDEX requires a Ready index");
                 }
-                if (NCdcStreamAtTable::HasCdcStreamOnImplTables(indexPath)) {
-                    return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "Cannot rebuild index with cdc streams");
+                if (const auto issue = NCdcStreamAtTable::CheckIndexRebuildReplication(indexPath)) {
+                    return Reply(Ydb::StatusIds::PRECONDITION_FAILED, issue);
                 }
             } else {
                 const auto checks = indexPath.Check();

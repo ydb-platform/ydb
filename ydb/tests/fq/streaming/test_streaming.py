@@ -4006,6 +4006,7 @@ FROM `{table_name}`"""
                 if not skip2:
                     try:
                         client.query(f"SELECT * FROM {join_table2}")
+                        return False
                     except (ydb.issues.Unauthorized, ydb.issues.SchemeError, ydb.issues.Aborted) as ex:
                         logger.debug("expected error: %r", ex)
                 # note that ACL propagation wait is still racy and impossible to perform property

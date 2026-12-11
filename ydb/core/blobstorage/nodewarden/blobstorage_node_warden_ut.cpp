@@ -2689,6 +2689,59 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         runtime.FilterEnqueue = {};
     }
 
+    CUSTOM_UNIT_TEST(StalledPDiskBoundsConfigVotes) {
+        using TWrite = NStorage::TEvNodeWardenWriteMetadata;
+        using TResult = NStorage::TEvNodeWardenWriteMetadataResult;
+        TTestActorSystem runtime(1, NLog::PRI_ERROR, MakeIntrusive<TDomainsInfo>());
+        const auto warden = SetupNodeWardenForSlayTest(runtime);
+        const TString path = "/tmp/scripted-metadata-device";
+        const ui32 id = 2095;
+        AddMetadataTestPDisk(runtime, warden, id, path);
+        const auto pdisk = runtime.AllocateEdgeActor(1);
+        runtime.RegisterService(MakeBlobStoragePDiskID(1, id), pdisk);
+        const auto client = runtime.AllocateEdgeActor(1);
+        auto config = std::make_shared<NKikimrBlobStorage::TStorageConfig>();
+        config->SetGeneration(1);
+        NStorage::TDistributedConfigKeeper::UpdateFingerprint(config.get());
+        const auto sendVote = [&](ui64 round, bool commit) {
+            NKikimrBlobStorage::TConfigBallot ballot;
+            ballot.SetRound(round);
+            ActorIdToProto(client, ballot.MutableRootId());
+            runtime.Send(new IEventHandle(warden, client, new TWrite(path, ballot, commit ? config : nullptr, commit),
+                0, round), 1);
+        };
+        sendVote(1, false);
+        const auto prepare = runtime.WaitForEdgeActorEvent<NPDisk::TEvReadMetadata>(pdisk, false);
+        sendVote(1, true);
+        const auto commit = runtime.WaitForEdgeActorEvent<NPDisk::TEvReadMetadata>(pdisk, false);
+        for (ui64 round = 2; round < 12; ++round) {
+            sendVote(round, round % 2 == 0);
+            const auto response = runtime.WaitForEdgeActorEvent({client, pdisk});
+            UNIT_ASSERT_VALUES_EQUAL(response->GetTypeRewrite(), TResult::EventType);
+            UNIT_ASSERT_VALUES_EQUAL(response->Cookie, round);
+            const auto& result = *response->Get<TResult>();
+            UNIT_ASSERT_VALUES_EQUAL(result.Outcome, NPDisk::EPDiskMetadataOutcome::ERROR);
+            UNIT_ASSERT_VALUES_EQUAL(result.VotePath, path);
+            UNIT_ASSERT(!result.Rejected && !result.Record);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(GetMetadataTestPDiskRefs(runtime, warden, id), 2);
+        for (const auto& actor : {prepare->Sender, commit->Sender}) {
+            runtime.Send(new IEventHandle(actor, pdisk,
+                new NPDisk::TEvReadMetadataResult(NPDisk::EPDiskMetadataOutcome::ERROR, id)), 1);
+            runtime.WaitForEdgeActorEvent<TResult>(client, false);
+        }
+        sendVote(12, false);
+        const auto next = runtime.WaitForEdgeActorEvent<NPDisk::TEvReadMetadata>(pdisk, false);
+        NKikimrBlobStorage::TPDiskMetadataRecord record;
+        record.MutableCommittedStorageConfig()->CopyFrom(*config);
+        runtime.Send(new IEventHandle(next->Sender, pdisk, new NPDisk::TEvReadMetadataResult(TRcBuf(record.SerializeAsString()), id)), 1);
+        const auto write = runtime.WaitForEdgeActorEvent<NPDisk::TEvWriteMetadata>(pdisk, false);
+        runtime.Send(new IEventHandle(write->Sender, pdisk, new NPDisk::TEvWriteMetadataResult(NPDisk::EPDiskMetadataOutcome::OK, id)), 1);
+        const auto result = runtime.WaitForEdgeActorEvent<TResult>(client);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Outcome, NPDisk::EPDiskMetadataOutcome::OK);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record->GetPromisedBallot().GetRound(), 12u);
+    }
+
     CUSTOM_UNIT_TEST(TestMetadataReadAdmissionPreservesInterposedWrite) {
         TTestActorSystem runtime(1, NLog::PRI_ERROR, MakeIntrusive<TDomainsInfo>());
         const auto warden = SetupNodeWardenForSlayTest(runtime);
@@ -2822,6 +2875,14 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         NKikimrBlobStorage::TPDiskMetadataRecord record;
         runtime.Send(new IEventHandle(warden, requester, new NStorage::TEvNodeWardenReadMetadata(path)), 1);
         runtime.Send(new IEventHandle(warden, requester, new NStorage::TEvNodeWardenWriteMetadata(path, record)), 1);
+        const auto voter = runtime.AllocateEdgeActor(1);
+        NKikimrBlobStorage::TConfigBallot ballot;
+        ballot.SetRound(1);
+        ActorIdToProto(voter, ballot.MutableRootId());
+        runtime.Send(new IEventHandle(warden, voter, new NStorage::TEvNodeWardenWriteMetadata(path, ballot, std::nullopt)), 1);
+        const auto busy = runtime.WaitForEdgeActorEvent<NStorage::TEvNodeWardenWriteMetadataResult>(voter);
+        UNIT_ASSERT_VALUES_EQUAL(busy->Get()->Outcome, NPDisk::EPDiskMetadataOutcome::ERROR);
+        UNIT_ASSERT_VALUES_EQUAL(busy->Get()->VotePath, path);
         runtime.Sim([&] { return runtime.HasImmediateEvents(); });
         UNIT_ASSERT_VALUES_EQUAL(reads + writes, 0);
 

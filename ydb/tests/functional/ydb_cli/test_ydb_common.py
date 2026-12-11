@@ -23,7 +23,7 @@ def test_database_config_dry_run_requires_confirmation(tmp_path):
     args = ["-e", "grpc://127.0.0.1:1", "admin", "cluster", "config", "replace", "--dry-run", "-f", str(config_path)]
     with pexpect.spawn(ydb_bin(), args, encoding="utf-8", timeout=10) as child:
         child.expect_exact("[y/N]")
-        child.sendline("n")
+        child.send("n\r")
         child.expect(pexpect.EOF)
     assert child.exitstatus == 1
 

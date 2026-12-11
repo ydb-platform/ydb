@@ -357,7 +357,7 @@ namespace NKikimr {
             Become(&TThis::InconsistentancyStateFunc);
             Phase = TPhaseVal::PhaseInconsistency;
             // notify Skeleton about SyncGuid recovery state
-            ctx.Send(SyncerData->NotifyId, new TEvSyncGuidRecoveryDone(NKikimrProto::ERROR, 0));
+            ctx.Send(SyncerData->NotifyId, new TEvSyncGuidRecoveryDone(NKikimrProto::ERROR, 0, false));
         }
 
         STRICT_STFUNC(InconsistentancyStateFunc,
@@ -465,7 +465,8 @@ namespace NKikimr {
             RunPropagators(ctx);
             // notify Skeleton about SyncGuid recovery state
             ctx.Send(SyncerData->NotifyId,
-                     new TEvSyncGuidRecoveryDone(NKikimrProto::OK, LocalSyncerState.DbBirthLsn));
+                     new TEvSyncGuidRecoveryDone(NKikimrProto::OK, LocalSyncerState.DbBirthLsn,
+                         GuidRecovOutcome->Decision == EDecision::Good));
             SyncerData->Neighbors->DbBirthLsn = LocalSyncerState.DbBirthLsn;
             Phase = TPhaseVal::PhaseStandardMode;
             if (!SyncerCtx->Config->BaseInfo.ReadOnly) {

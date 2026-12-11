@@ -353,6 +353,7 @@ enum class EMirror3dcDisconnectionScenario {
     Circular,
     SwitchToRestoredRealm,
     DelayedGenerationBoundary,
+    RestartBeforeGenerationBoundary,
 };
 
 void DoMirror3dcRealmDisconnectionTest(EMirror3dcDisconnectionScenario scenario) {
@@ -473,7 +474,8 @@ void DoMirror3dcRealmDisconnectionTest(EMirror3dcDisconnectionScenario scenario)
         }
         UNIT_ASSERT_C(replicated, "Realm must complete replication; realm# " << realm);
     };
-    if (scenario == EMirror3dcDisconnectionScenario::DelayedGenerationBoundary) {
+    if (scenario == EMirror3dcDisconnectionScenario::DelayedGenerationBoundary ||
+            scenario == EMirror3dcDisconnectionScenario::RestartBeforeGenerationBoundary) {
         TBlobStorageGroupInfo::TOrderNums subgroup;
         originalInfo->GetTopology().PickSubgroup(blobId.Hash(), subgroup);
         TVDiskID source = originalInfo->GetVDiskId(subgroup[0]);
@@ -532,6 +534,20 @@ void DoMirror3dcRealmDisconnectionTest(EMirror3dcDisconnectionScenario scenario)
         UNIT_ASSERT_VALUES_EQUAL(heldWrites.size(), 2);
         UNIT_ASSERT_C(osirisDone.empty(), "Osiris ran before the old LogoBlob record was applied");
         UNIT_ASSERT_C(replDone.empty(), "Replication finished before the old LogoBlob record was applied");
+
+        if (scenario == EMirror3dcDisconnectionScenario::RestartBeforeGenerationBoundary) {
+            ui32 node = originalInfo->GetActorId(subgroup[3]).NodeId();
+            // The local write belonged to the old Skeleton. The restarted disk must fetch it again.
+            TActorId oldSkeleton = heldWrites.at(node)->GetRecipientRewrite();
+            env.StopNode(node);
+            heldWrites.erase(node);
+            env.StartNode(node);
+            env.Sim(TDuration::Seconds(30));
+            UNIT_ASSERT(heldWrites.contains(node));
+            UNIT_ASSERT(heldWrites.at(node)->GetRecipientRewrite() != oldSkeleton);
+            UNIT_ASSERT_C(!replDone.contains(node), "Restarted replication finished before the old record was applied");
+            UNIT_ASSERT_C(!osirisDone.contains(node), "Restarted Osiris ran before the old record was applied");
+        }
 
         hold = false;
         for (auto& [node, event] : heldWrites) {
@@ -1083,6 +1099,10 @@ Y_UNIT_TEST_SUITE(Osiris) {
 
     Y_UNIT_TEST(Mirror3dcWaitsForOldRecordBeforeOsiris) {
         DoMirror3dcRealmDisconnectionTest(EMirror3dcDisconnectionScenario::DelayedGenerationBoundary);
+    }
+
+    Y_UNIT_TEST(Mirror3dcWaitsForOldRecordAfterRestart) {
+        DoMirror3dcRealmDisconnectionTest(EMirror3dcDisconnectionScenario::RestartBeforeGenerationBoundary);
     }
 
     Y_UNIT_TEST(Mirror3dcReadsFromRestoredRealmAfterSourceDisconnection) {

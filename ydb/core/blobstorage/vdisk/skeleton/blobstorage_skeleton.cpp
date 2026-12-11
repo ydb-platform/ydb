@@ -2241,7 +2241,8 @@ namespace NKikimr {
 
         void TryRepeatRecovery(const TActorContext& ctx) {
             if (CurrentStateFunc() != &TThis::StateNormal
-                    || !RepeatRecoveryPeers || RepeatOsirisId || !Db->ReplID || !DurabilityReplDone
+                    || !RepeatRecoveryPeers || RepeatOsirisId || !Config->RunRepl || !DbBirthLsn
+                    || (Db->ReplID && !DurabilityReplDone)
                     || Config->BaseInfo.ReadOnly || GInfo->IsFailRealmExcluded(SelfVDiskId.FailRealm)) {
                 return;
             }
@@ -2268,9 +2269,10 @@ namespace NKikimr {
                 return;
             }
             DurabilityReplDone = false;
-            // The old scheduler has finished; recreate it to scan Hull from the beginning.
-            ctx.Send(Db->ReplID, new TEvents::TEvPoisonPill);
-            ActiveActors.Erase(Db->ReplID);
+            if (Db->ReplID) {
+                ctx.Send(Db->ReplID, new TEvents::TEvPoisonPill);
+                ActiveActors.Erase(Db->ReplID);
+            }
             StartReplActor(ctx);
         }
 
@@ -2755,6 +2757,7 @@ namespace NKikimr {
                     Config->EnablePersistentPhantomFlagStorage,
                     Config->PhantomFlagStorageLimit,
                     Config->VolatilePhantomFlagStorageBlobSizeLimit);
+            GenerationStartLsn = Db->LsnMngr->GetLastAllocatedLsnForSyncLog();
             Db->SyncLogID.Set(ctx.Register(CreateSyncLogActor(slCtx, GInfo, SelfVDiskId, std::move(repairedSyncLog))));
             ActiveActors.Insert(Db->SyncLogID, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE); // keep forever
 
@@ -2881,8 +2884,17 @@ namespace NKikimr {
                     {"marker", "BSVS31"});
                 DbBirthLsn = ev->Get()->DbBirthLsn;
                 Db->LsnMngr->AdvanceSyncLogRecoveryBase(*DbBirthLsn);
+                // An intact disk may have restarted before the previous Skeleton completed its Osiris pass.
+                bool waitForSync = ev->Get()->IntactRestart && Config->RunRepl && !Config->BaseInfo.ReadOnly
+                    && GInfo->Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc
+                    && GInfo->GetTopology().GetTotalFailRealmsNum() == 3 && !GInfo->IsFailRealmExcluded(SelfVDiskId.FailRealm);
+                if (waitForSync && !RepeatRecoveryPeers) {
+                    RepeatRecoveryPeers.emplace(&GInfo->GetTopology());
+                }
                 SkeletonIsUpAndRunning(ctx, Config->RunRepl);
-                if (Config->RunRepl) {
+                if (waitForSync) {
+                    TryRepeatRecovery(ctx);
+                } else if (Config->RunRepl) {
                     StartReplActor(ctx);
                 }
             } else {
@@ -3293,7 +3305,9 @@ namespace NKikimr {
             // send command to Syncer
             ctx.Send(Db->SyncerID, ev->Get()->Clone());
             // send command to Repl
-            ctx.Send(Db->ReplID, ev->Get()->Clone());
+            if (Db->ReplID) {
+                ctx.Send(Db->ReplID, ev->Get()->Clone());
+            }
             // send command to AnubisRunner
             ctx.Send(Db->AnubisRunnerID, ev->Get()->Clone());
             // send command to scrub actor

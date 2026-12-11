@@ -123,6 +123,19 @@ Y_UNIT_TEST_SUITE(TMoveDataTest) {
         UNIT_ASSERT_C(!HasBlobInGroups({ outsideTarget, thirdParty }, targets), "no blob in a target group means the portion stays put");
     }
 
+    Y_UNIT_TEST(PreparedPortionBecomesEligibleForRewriteOnCommit) {
+        NColumnShard::TPortionQueue queue;
+        const auto portion = NOlap::NTest::MakeTestUncommittedPortion(TestPathId(), 1, 10);
+        queue.Add(portion, true);
+        UNIT_ASSERT(queue.NextBatch(1).empty());
+
+        portion->SetCommitSnapshot(NOlap::TSnapshot(1, 1));
+        UNIT_ASSERT(queue.OnInsertedPortionResolved(portion->GetPortionId()));
+        const auto batch = queue.NextBatch(1);
+        UNIT_ASSERT_VALUES_EQUAL(batch.size(), 1u);
+        UNIT_ASSERT(batch.front() == portion);
+    }
+
     Y_UNIT_TEST(RewriteRetriesOnlyRemainingPortionsAfterLockRelease) {
         TRewriteFixture f;
         f.AddPortion(1);

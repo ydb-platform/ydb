@@ -15,6 +15,7 @@
 #include <ydb/core/tx/columnshard/maintenance/move_data/events.h>
 #include <ydb/core/tx/columnshard/test_helper/columnshard_ut_common.h>
 #include <ydb/core/tx/columnshard/test_helper/controllers.h>
+#include <ydb/core/tx/data_events/events.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/generic/algorithm.h>
@@ -124,10 +125,12 @@ public:
         Y_UNUSED(ProposeCommit(Runtime, Sender, TabletId, txId, writeIds, lockId));
     }
 
-    // The proposal's own min step is long past by now, so plan at the step after the shard's latest.
-    void PlanProposedCommit(const ui64 txId) {
-        ReadStep = TPlanStep{ Controller->GetTheOnlyShard()->GetSnapshotOrdering().GetLastPlannedSnapshot().GetPlanStep() + 1 };
-        PlanCommit(Runtime, Sender, TabletId, ReadStep, TSet<ui64>{ txId });
+    void PlanCommitWithRecoveredLock(const ui64 txId) {
+        const auto step = Controller->GetTheOnlyShard()->GetSnapshotOrdering().GetMaxObservedStep() + 1;
+        PlanWriteTx(Runtime, Sender, NOlap::TSnapshot(step, txId), /*waitResult=*/false);
+        const auto result = Runtime.GrabEdgeEvent<NEvents::TDataEvents::TEvWriteResult>(Sender);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetTxId(), txId);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN);
     }
 
     // What kqp sends when it gives up on a proposal: the shard aborts the writes under the lock.
@@ -190,8 +193,7 @@ public:
     // Stand in for the mediator so cleanup can advance past the rewrite's removal snapshot.
     TEvTablet::TEvMoveDataResponse::TPtr WaitForCleanupAndResponse(ui32 steps, TActorId recipient = {}) {
         return DriveGate(steps, [&](ui32) {
-            const auto step = Controller->GetTheOnlyShard()->GetSnapshotOrdering().GetLastPlannedSnapshot().GetPlanStep() + 1;
-            PlanCommit(Runtime, Sender, TabletId, TPlanStep{ step }, TSet<ui64>{});
+            AdvanceMediatorTime(Runtime, Sender, Runtime.GetCurrentTime().MilliSeconds());
         },
             {}, recipient);
     }
@@ -360,15 +362,15 @@ ui64 RunMoveWithPreparedWrite(const bool commit) {
     UNIT_ASSERT_C(!f.DriveGateWithWrite(150, 2, 1000, 1001), "answered Success while an uncommitted write held blobs in the old group");
 
     if (commit) {
-        f.PlanProposedCommit(3);
+        f.PlanCommitWithRecoveredLock(3);
     } else {
         f.CancelProposedCommit(3);
     }
     f.Write(4, 1001, 1002);
     const auto response = f.WaitForCleanupAndResponse(150);
-    UNIT_ASSERT_C(response, "no TEvMoveDataResponse after the write " << (commit ? "committed" : "aborted"));
+    UNIT_ASSERT_C(response, "no TEvMoveDataResponse after the prepared write was resolved");
     f.AssertSuccess(response);
-    // Write 4 lands in the plan step ReadRows skips; only a committed prepared write adds its ten rows.
+    // Write 4 lands in the plan step ReadRows skips.
     return f.ReadRows();
 }
 
@@ -508,9 +510,9 @@ Y_UNIT_TEST_SUITE(TColumnShardMoveDataE2E) {
         UNIT_ASSERT_VALUES_EQUAL(f.ReadRows(), 2001);
     }
 
-    // A committed prepared write must be rewritten out of the old group.
-    Y_UNIT_TEST(UncommittedWriteCommitsAfterFirstGCDrainedKeepQueue) {
-        UNIT_ASSERT_VALUES_EQUAL(RunMoveWithPreparedWrite(/*commit=*/true), 1011);
+    // A recovered simple lock is broken when its commit is planned.
+    Y_UNIT_TEST(SuccessAfterRecoveredCommitIsRejected) {
+        UNIT_ASSERT_VALUES_EQUAL(RunMoveWithPreparedWrite(/*commit=*/true), 1001);
     }
 
     // Aborting the prepared write releases its MoveData obligation.

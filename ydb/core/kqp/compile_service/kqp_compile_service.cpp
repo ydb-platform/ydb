@@ -75,15 +75,15 @@ TString ValidateColumnExpressions(NKikimrSchemeOp::TTableDescription& schema, co
     const auto* appData = AppData();
     const auto* registry = appData->FunctionRegistry;
     TExprContext ctx;
-    TTypeAnnotationContext types;
-    types.LangVer = config.GetDefaultLangVer();
-    types.BackportMode = config.GetYqlBackportMode();
-    types.Modules = modules;
+    auto types = MakeIntrusive<TTypeAnnotationContext>();
+    types->LangVer = config.GetDefaultLangVer();
+    types->BackportMode = config.GetYqlBackportMode();
+    types->Modules = modules;
     if (registry) {
-        types.UdfResolver = NCommon::CreateSimpleUdfResolver(registry);
+        types->UdfResolver = NCommon::CreateSimpleUdfResolver(registry);
     }
-    types.UserDataStorage = MakeIntrusive<TUserDataStorage>(nullptr, TUserDataTable{}, nullptr, nullptr);
-    types.JsonQueryReturnsJsonDocument = true;
+    types->UserDataStorage = MakeIntrusive<TUserDataStorage>(nullptr, TUserDataTable{}, nullptr, nullptr);
+    types->JsonQueryReturnsJsonDocument = true;
 
     TKqpTranslationSettingsBuilder builder(EKikimrQueryType::Query, cluster, {}, config.GetYqlBindingsMode(), nullptr);
     builder.SetFromConfig(config);
@@ -110,7 +110,7 @@ TString ValidateColumnExpressions(NKikimrSchemeOp::TTableDescription& schema, co
     }
 
     const auto* row = ctx.MakeType<TStructExprType>(rowItems);
-    const TGeneratedColumnValidation validation{*row, generated, types, registry,
+    const TGeneratedColumnValidation validation{*row, generated, *types, registry,
         appData->FeatureFlags.GetDisablePgCompatibility()};
     for (ui32 i = 0; i < schema.ColumnsSize(); ++i) {
         if (TActivationContext::Now() >= deadline) {
@@ -128,7 +128,7 @@ TString ValidateColumnExpressions(NKikimrSchemeOp::TTableDescription& schema, co
         if (expression.GetWritable()) {
             // These expressions have already been stored, so use the same compiler as writes.
             auto compiled = CompileStoredDefaultExprs({&text, 1}, version, {&name, 1}, ctx, sql);
-            if (compiled && ValidateDefaultColumnLambda(name, type, compiled->front(), ctx, types, validation.DisablePgCompatibility)) {
+            if (compiled && ValidateDefaultColumnLambda(name, type, compiled->front(), ctx, *types, validation.DisablePgCompatibility)) {
                 continue;
             }
         } else if (auto compiled = ValidateGeneratedColumn({name, text, &type, version}, sql, validation, ctx)) {

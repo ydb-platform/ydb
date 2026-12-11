@@ -817,7 +817,10 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
     Y_UNIT_TEST_TWIN(ValidateBackupColumnExpressions, Remote) {
         auto config = DefaultExprAppConfig();
         config.MutableTableServiceConfig()->SetDefaultLangVer(NYql::MakeLangVersion(2025, 4));
-        TTestFixture fixture(TKikimrSettings(config).SetWithSampleTables(false).SetNodeCount(Remote ? 2 : 1).SetUseRealThreads(Remote));
+        TKikimrSettings settings(config);
+        settings.SetWithSampleTables(false).SetNodeCount(Remote ? 2 : 1).SetUseRealThreads(Remote);
+        settings.FeatureFlags.SetDisablePgCompatibility(true);
+        TTestFixture fixture(settings);
         auto& kikimr = fixture.Runner();
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
         const auto edge = runtime.AllocateEdgeActor();

@@ -330,12 +330,12 @@ class TestAsyncReplicationColumnExpressions(TestAsyncReplicationBase):
             data = s3.get_object(Bucket=bucket, Key="table/data_00.csv")["Body"].read().decode()
             self.run_s3_operation(cluster, "import", bucket, "table", f"{database}/{restored}")
         else:
-            for operation, path_option, item in [
-                ("export", "--root-path", f"source={table},destination=table"),
-                ("import", "--destination-path", f"source=table,destination={restored}"),
+            for operation, item in [
+                ("export", f"source={database}/{table},destination=table"),
+                ("import", f"source=table,destination={database}/{restored}"),
             ]:
                 result = json.loads(self.run_cli(
-                    cluster, operation, "nfs", "--fs-path", str(tmp_path), path_option, database,
+                    cluster, operation, "nfs", "--fs-path", str(tmp_path),
                     "--item", item, "--format", "proto-json-base64",
                 ))
                 self.wait_for_operation(cluster, result["id"])

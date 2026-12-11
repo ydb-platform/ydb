@@ -186,7 +186,7 @@ jobs:
       - name: checkout
         id: checkout
         continue-on-error: ${{ vars.GH_PROXY_URL != '' }}
-        timeout-minutes: 15
+        timeout-minutes: ${{ vars.GH_PROXY_URL != '' && 30 || 360 }}
         uses: actions/checkout@v5
         env: &checkout_env
           GIT_TRACE: "1"
@@ -244,7 +244,7 @@ jobs:
           fi
       - name: Retry checkout
         if: steps.switch_checkout_route.outcome == 'success'
-        timeout-minutes: 15
+        timeout-minutes: ${{ vars.GH_PROXY_URL != '' && 30 || 360 }}
         uses: actions/checkout@v5
         env: *checkout_env
         with: *checkout_inputs

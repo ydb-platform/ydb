@@ -323,7 +323,7 @@ jobs:
       - name: Checkout PR branch
         id: checkout
         continue-on-error: ${{ vars.GH_PROXY_URL != '' }}
-        timeout-minutes: 60
+        timeout-minutes: ${{ vars.GH_PROXY_URL != '' && 60 || 360 }}
         uses: actions/checkout@v4
         env: &checkout_http_env
           GIT_HTTP_LOW_SPEED_LIMIT: "1024"
@@ -384,7 +384,7 @@ jobs:
           fi
       - name: Retry checkout
         if: steps.switch_checkout_route.outcome == 'success'
-        timeout-minutes: 60
+        timeout-minutes: ${{ vars.GH_PROXY_URL != '' && 60 || 360 }}
         uses: actions/checkout@v4
         env: *checkout_http_env
         with: *checkout_inputs

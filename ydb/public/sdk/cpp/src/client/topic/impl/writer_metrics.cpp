@@ -79,9 +79,9 @@ TWriterMetrics::TWriterMetrics(std::shared_ptr<NObs::TMetricExporter> exporter,
     std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels)
     : TTopicMetricsSource(std::move(exporter), std::move(registry), std::move(labels),
         NObs::MetricName::kTopicWriterSessionErrors, NObs::MetricDescription::kTopicWriterSessionErrors)
-    , ProcessingDuration(*this, NObs::MetricName::kTopicWriterMessageProcessingDuration,
+    , ProcessingDuration(*this, Labels, NObs::MetricName::kTopicWriterMessageProcessingDuration,
         NObs::MetricDescription::kTopicWriterMessageProcessingDuration)
-    , CompressionDuration(*this, NObs::MetricName::kTopicWriterCompressionDuration,
+    , CompressionDuration(*this, Labels, NObs::MetricName::kTopicWriterCompressionDuration,
         NObs::MetricDescription::kTopicWriterCompressionDuration)
 {
 }

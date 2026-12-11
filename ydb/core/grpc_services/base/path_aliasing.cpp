@@ -27,25 +27,13 @@ namespace NKikimr::NGRpcService {
         PathNormalizer_ = std::move(normalizer);
     }
 
-    bool IRequestCtxBaseMtSafe::IsRelativePathResolutionEnabled() const {
-        if (StreamWriteRelativePaths_.Defined()) {
-            return *StreamWriteRelativePaths_;
-        }
-        const auto* appData = HasAppData() ? AppData() : nullptr;
-        return appData && appData->FeatureFlags.GetEnableRelativePaths();
-    }
-
     TString IRequestCtxBaseMtSafe::NormalizePath(TStringBuf path, TStringBuf base) const {
         TString resolved(path);
-        const bool relativePathsEnabled = IsRelativePathResolutionEnabled();
-        if (relativePathsEnabled && !path.empty() && !path.StartsWith('/')) {
-            auto database = StreamWriteDatabaseBase_;
-            if (database.empty()) {
-                database = GetDatabaseName().GetOrElse(TString());
-                const auto* appData = HasAppData() ? AppData() : nullptr;
-                if (const auto header = GetPeerMetaValues(NYdb::YDB_DATABASE_HEADER); header && !header->empty() && appData && appData->DomainsInfo && appData->DomainsInfo->Domain) {
-                    database = PrependDomainIfNeeded("/" + appData->DomainsInfo->Domain->Name, CGIUnescapeRet(*header));
-                }
+        const auto* appData = HasAppData() ? AppData() : nullptr;
+        if (appData && appData->FeatureFlags.GetEnableRelativePaths() && !path.empty() && !path.StartsWith('/')) {
+            auto database = GetDatabaseName().GetOrElse(TString());
+            if (const auto header = GetPeerMetaValues(NYdb::YDB_DATABASE_HEADER); header && !header->empty() && appData->DomainsInfo && appData->DomainsInfo->Domain) {
+                database = PrependDomainIfNeeded("/" + appData->DomainsInfo->Domain->Name, CGIUnescapeRet(*header));
             }
             resolved = PrependDomainIfNeeded(
                 base.empty() ? database : PrependDomainIfNeeded(database, base), path);
@@ -53,7 +41,7 @@ namespace NKikimr::NGRpcService {
                 resolved = CanonizePath(resolved);
             }
         }
-        if (relativePathsEnabled && resolved.Contains('.')) {
+        if (appData && appData->FeatureFlags.GetEnableRelativePaths() && resolved.Contains('.')) {
             auto parts = NKikimr::SplitPath(resolved);
             if (std::erase(parts, TString("."))) {
                 resolved = (resolved.StartsWith('/') ? "/" : "") + JoinPath(parts);
@@ -77,9 +65,8 @@ namespace NKikimr::NGRpcService {
 
         auto database = GetDatabaseNameFromRequest();
         const auto* appData = HasAppData() ? AppData() : nullptr;
-        const bool relativePathsEnabled = appData && appData->FeatureFlags.GetEnableRelativePaths();
         const bool relativeDatabase = database && !database->empty() && !database->StartsWith('/')
-            && relativePathsEnabled
+            && appData && appData->FeatureFlags.GetEnableRelativePaths()
             && appData->DomainsInfo && appData->DomainsInfo->Domain;
 
         if (method.StartsWith("Ydb.PersQueue.V1.") ||
@@ -90,20 +77,10 @@ namespace NKikimr::NGRpcService {
             return;
         }
 
-        if (relativeDatabase) {
-            database = PrependDomainIfNeeded("/" + appData->DomainsInfo->Domain->Name, *database);
-        }
-        if (method == "Ydb.Topic.V1.TopicService/StreamWrite") {
-            // Init must use the same path rules as admission, even after a config update.
-            StreamWriteRelativePaths_ = relativePathsEnabled;
-            if (relativePathsEnabled && appData->DomainsInfo && appData->DomainsInfo->Domain) {
-                // Keep the database base before aliasing so topic-specific rules match the joined path.
-                StreamWriteDatabaseBase_ = database && !database->empty()
-                    ? CanonizePath(*database)
-                    : "/" + appData->DomainsInfo->Domain->Name;
-            }
-        }
         if (database) {
+            if (relativeDatabase) {
+                database = PrependDomainIfNeeded("/" + appData->DomainsInfo->Domain->Name, *database);
+            }
             database = IsPathNormalizationEnabled() && normalizer ? normalizer->NormalizePath(*database) : *database;
         }
 

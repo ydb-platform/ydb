@@ -19,6 +19,7 @@
 #include <ydb/core/persqueue/public/write_sessions_quoter/quoter.h>
 #include <ydb/core/base/feature_flags.h>
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/base/domain.h>
 #include <ydb/core/persqueue/deferred_publish/constants.h>
 #include <ydb/library/services/services.pb.h>
 #include <ydb/public/lib/deprecated/kicli/kicli.h>
@@ -424,7 +425,14 @@ void TWriteSessionActor<Protocol>::Handle(typename TEvWriteInit::TPtr& ev, const
     }
     if constexpr (Protocol == EProtocol::Topic) {
         if (TopicsController.GetConverterFactory()->GetNoDCMode()) {
-            topic_path = Request->NormalizePath(topic_path);
+            TString defaultBase;
+            if (Request->GetDatabaseName().GetOrElse("").empty()) {
+                const auto& domains = AppData(ctx)->DomainsInfo;
+                if (domains && domains->Domain) {
+                    defaultBase = "/" + domains->GetDomain()->Name;
+                }
+            }
+            topic_path = Request->NormalizePath(topic_path, defaultBase);
             InitRequest.set_path(topic_path);
         }
     }
@@ -458,7 +466,7 @@ void TWriteSessionActor<Protocol>::Handle(typename TEvWriteInit::TPtr& ev, const
     }
 
     DiscoveryConverter = TopicsController.GetWriteTopicConverter(topic_path, Request->GetDatabaseName().GetOrElse("/Root"),
-        Protocol == EProtocol::Topic && Request->IsRelativePathResolutionEnabled());
+        Protocol == EProtocol::Topic && AppData(ctx)->FeatureFlags.GetEnableRelativePaths());
     if (!DiscoveryConverter->IsValid()) {
         CloseSession(
                 TStringBuilder() << "topic " << topic_path << " could not be recognized: " << DiscoveryConverter->GetReason(),

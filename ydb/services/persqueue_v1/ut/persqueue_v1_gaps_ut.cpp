@@ -464,6 +464,23 @@ Y_UNIT_TEST(UnaryRpcsRejectEmptyAndMissingDatabase) {
     }
 }
 
+Y_UNIT_TEST(StreamWriteResolvesRelativeTopicAgainstStaticRootWithoutDatabase) {
+    auto settings = PQSettings();
+    settings.PQConfig.SetTopicsAreFirstClassCitizen(true);
+    settings.FeatureFlags.SetForbidRequestsToStaticNodesWithoutDatabase(false);
+    NPersQueue::TTestServer server(settings);
+    server.AnnoyingClient->CreateTopicNoLegacy("/Root/PQ/events", 1);
+    server.GetRuntime()->GetAppData().FeatureFlags.SetEnableRelativePaths(true);
+    auto stub = MakeTopicStub(server);
+
+    for (const auto& database : {TMaybe<TString>(TString()), TMaybe<TString>()}) {
+        auto session = TStreamWriteSession::Open(*stub, database, /*withAuthTicket=*/true);
+        auto resp = InitStreamWrite(*session->Stream, "PQ/events", "producer");
+        UNIT_ASSERT_VALUES_EQUAL_C(resp.status(), Ydb::StatusIds::SUCCESS, resp);
+        UNIT_ASSERT_C(resp.has_init_response(), resp);
+    }
+}
+
 Y_UNIT_TEST(StreamWriteRejectsEmptyAndMissingDatabase) {
     auto server = MakeServerWithTopic(1, /*forbidEmptyDatabase=*/true);
     server.AnnoyingClient->GrantConnect("root@builtin");

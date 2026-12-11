@@ -177,6 +177,28 @@ namespace NKikimr::NGRpcService {
             UNIT_ASSERT_VALUES_EQUAL(request.GetDatabaseName().GetOrElse(""), "/rewritten");
         }
 
+        Y_UNIT_TEST_TWIN(StreamWriteKeepsPathSemanticsAfterFlagFlip, relativePathsAtAdmission) {
+            TActorSystemStub actorSystem;
+            actorSystem.AppData.DomainsInfo = new TDomainsInfo;
+            actorSystem.AppData.DomainsInfo->AddDomain(TDomainsInfo::TDomain::ConstructEmptyDomain("Root").Release());
+            actorSystem.AppData.FeatureFlags.SetEnableRelativePaths(relativePathsAtAdmission);
+
+            TNamedRequest request("Ydb.Topic.V1.TopicService/StreamWrite", relativePathsAtAdmission ? "db" : "Root/db");
+            request.EnablePathNormalization();
+            NKikimrConfig::TPathRewriteConfig config;
+            auto* rule = config.AddRules();
+            rule->SetSrc("/Root/db/old-events");
+            rule->SetDst("/Root/tenant/events");
+            rule = config.AddRules();
+            rule->SetSrc("/Root/db");
+            rule->SetDst("/Root/tenant");
+            request.InitializePathNormalization(std::make_shared<const NPathAliasing::TPathNormalizer>(config));
+
+            actorSystem.AppData.FeatureFlags.SetEnableRelativePaths(!relativePathsAtAdmission);
+            UNIT_ASSERT_VALUES_EQUAL(request.NormalizePath("old-events"),
+                relativePathsAtAdmission ? "/Root/tenant/events" : "old-events");
+        }
+
         Y_UNIT_TEST(EmptyMappingKeepsCachedDatabase) {
             TNamedRequest request("Ydb.Query.V1.QueryService/ExecuteQuery");
             request.EnablePathNormalization();

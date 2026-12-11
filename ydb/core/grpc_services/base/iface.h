@@ -3,6 +3,8 @@
 #include <ydb/core/audit/audit_log.h>
 
 #include <util/generic/fwd.h>
+#include <util/generic/maybe.h>
+#include <util/generic/string.h>
 #include <ydb/library/actors/wilson/wilson_span.h>
 
 #include <memory>
@@ -36,6 +38,7 @@ class IRequestCtxBaseMtSafe {
 public:
     void EnablePathNormalization() noexcept;
     void DisablePathNormalization() noexcept;
+    bool IsRelativePathResolutionEnabled() const;
     // With relative paths enabled, resolve relative paths against base.
     // An empty base means the request's database path. A relative base is resolved
     // against that database; an absolute base is used as-is.
@@ -74,7 +77,11 @@ protected:
     void SetPathNormalizer(std::shared_ptr<const NPathAliasing::TPathNormalizer> normalizer) noexcept;
 
 private:
+    friend class IRequestProxyCtx;
+
     std::shared_ptr<const NPathAliasing::TPathNormalizer> PathNormalizer_;
+    TMaybe<bool> StreamWriteRelativePaths_;
+    TString StreamWriteDatabaseBase_;
     bool PathNormalizationEnabled_ = false;
 };
 

@@ -1540,58 +1540,65 @@ public:
                });
 
                function edit(button) {
-                   $(button).parents('div').next().children('button').removeData('saveRequest').prop('disabled', false);
+                   var row = $(button).closest('.row');
+                   row.data('editRevision', {});
+                   row.children('div').children('button').first().prop('disabled', false);
                }
 
-               function applyConfig(button, url) {
+               function updateConfig(button, url, reset) {
+                   var row = $(button).closest('.row');
+                   var apply = row.children('div').children('button').first();
+                   var resetButton = apply.parent().next().children('button');
+                   var revision = row.data('editRevision');
                    var request = {};
-                   var apply = $(button).data('saveRequest', request);
+                   row.data('configRequest', request);
                    $.ajax({
                        type: 'POST',
                        url: url,
                        success: function() {
-                         if (apply.data('saveRequest') === request) {
-                             apply.prop('disabled', true).removeClass('btn-danger');
-                         }
-                         apply.parent().next().children('button').prop('disabled', false);
-                         apply.parent().parent().find('label').removeAttr('style');
+                           if (row.data('configRequest') !== request) {
+                               return;
+                           }
+                           row.removeData('configRequest');
+                           if (row.data('editRevision') === revision) {
+                               if (reset) {
+                                   reset();
+                               }
+                               apply.prop('disabled', true).removeClass('btn-danger').removeAttr('title');
+                           }
+                           resetButton.prop('disabled', !!reset).removeClass('btn-danger');
+                           row.find('label').css('font-weight', reset ? 'normal' : '');
                        },
                        error: function() {
-                         if (apply.data('saveRequest') === request) {
-                             apply.addClass('btn-danger');
-                         }
+                           if (row.data('configRequest') === request) {
+                               row.removeData('configRequest');
+                               if (reset || row.data('editRevision') === revision) {
+                                   $(button).addClass('btn-danger');
+                               }
+                           }
                        }
                    });
                }
 
                function applyVal(button, name, val) {
                    var input = $('#' + name);
-                   applyConfig(button, document.URL + '&' + name + '=' + (val === undefined ? input.val() : val));
+                   updateConfig(button, document.URL + '&' + name + '=' + (val === undefined ? input.val() : val));
                }
 
                function resetVal(button, name, val) {
                    var input = $('#' + name);
-                   $.ajax({
-                       type: 'POST',
-                       url: document.URL + '&' + name + '=',
-                       success: function() {
-                         if (val == undefined) {
-                            var v = $('#CMS' + name).text();
-                            if (v == '-') {
-                                v = $('#Default' + name).text();
-                            }
-                            input.val(v);
-                         } else {
-                            if (val === false || val === true) {
-                                input.prop('checked', val);
-                            } else {
-                                input.val(val);
-                            }
-                         }
-                         $(button).prop('disabled', true).removeClass('btn-danger');
-                         $(button).parent().parent().find('label').attr('style', 'font-weight:normal');
-                       },
-                       error: function() { $(button).addClass('btn-danger'); }
+                   updateConfig(button, document.URL + '&' + name + '=', function() {
+                       if (val === undefined) {
+                           val = $('#CMS' + name).text();
+                           if (val === '-') {
+                               val = $('#Default' + name).text();
+                           }
+                       }
+                       if (typeof val === 'boolean') {
+                           input.prop('checked', val);
+                       } else {
+                           input.val(val);
+                       }
                    });
                }
 
@@ -1609,15 +1616,28 @@ public:
                            val += ';';
                        val += type + ':' + cpu + mem + net;
                    }
-                   applyConfig(button, document.URL + '&allowedMetrics=' + val);
+                   updateConfig(button, document.URL + '&allowedMetrics=' + val);
                }
 
                function resetTab(button) {
+                   var row = $(button).closest('.row');
+                   var request = {};
+                   row.data('configRequest', request);
                    $.ajax({
                        type: 'POST',
                        url: document.URL + '&resetAllowedMetrics=1',
-                       success: function() { document.location.reload(); },
-                       error: function() { $(button).addClass('btn-danger'); }
+                       success: function() {
+                           if (row.data('configRequest') === request) {
+                               row.removeData('configRequest');
+                               document.location.reload();
+                           }
+                       },
+                       error: function() {
+                           if (row.data('configRequest') === request) {
+                               row.removeData('configRequest');
+                               $(button).addClass('btn-danger');
+                           }
+                       }
                    });
                }
 

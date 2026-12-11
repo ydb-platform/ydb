@@ -47,7 +47,7 @@ public:
             YDB_LOG_INFO("Disabled on start");
         }
 
-        Scheduler->SetTotalCpuLimit(CalculateTotalCpuLimit()); // TODO: take total cpu limit from outside
+        Scheduler->SetTotalCpuLimit(ReadUserPoolCpuLimit());
 
         Become(&TComputeSchedulerService::State);
         Schedule(UpdateFairSharePeriod, new NActors::TEvents::TEvWakeup());
@@ -115,15 +115,8 @@ public:
             .Weight = ev->Get()->Weight, // TODO: weight shouldn't be negative!
         };
 
-        if (const auto& cpuLimitPercent = ev->Get()->Params.TotalCpuLimitPercentPerNode; cpuLimitPercent >= 0) {
-            if (cpuLimitPercent == 0) {
-                attrs.CpuLimit = 0;
-                attrs.ReadLimit = TDuration::Zero();
-            } else {
-                attrs.CpuLimit = std::max<ui64>(1, cpuLimitPercent * Scheduler->GetTotalCpuLimit() / 100);
-                attrs.ReadLimit = TDuration::MilliSeconds(cpuLimitPercent * 10);
-            }
-        }
+        const double cpuLimitPercent = ev->Get()->Params.TotalCpuLimitPercentPerNode;
+        SetPoolCpuLimit(attrs, cpuLimitPercent, Scheduler->GetTotalCpuLimit());
 
         Y_ASSERT(!poolId.empty());
 
@@ -132,9 +125,10 @@ public:
             {"poolId", poolId},
             {"attrs", attrs});
 
-        if (PoolSubscribtions.insert({NHdrf::TFullPoolId{databaseId, poolId}, {.IsFirstRemoval=false, .ExternalWeight=resourceWeight}}).second) {
+        if (PoolSubscribtions.insert({NHdrf::TFullPoolId{databaseId, poolId}, {
+                .ExternalWeight = resourceWeight, .CpuLimitPercent = cpuLimitPercent}}).second) {
             PoolExternalWeightSum += resourceWeight;
-            Scheduler->AddOrUpdatePool(databaseId, poolId, attrs);
+            Scheduler->ApplyPoolConfig(databaseId, poolId, attrs);
             Send(NWorkloadManager::MakeServiceId(SelfId().NodeId()), new NWorkloadManager::TEvSubscribeOnPoolChanges(databaseId, poolId));
             if (resourceWeight > Epsilon) {
                 UpdatePoolsGuarantee();
@@ -155,26 +149,17 @@ public:
             Y_ENSURE(poolIt != PoolSubscribtions.end());
             poolIt->second.IsFirstRemoval = false;
 
-            NHdrf::TStaticAttributes attrs;
-
             // Update external weight
             PoolExternalWeightSum -= poolIt->second.ExternalWeight;
             poolIt->second.ExternalWeight = ev->Get()->Config->ResourceWeight;
             PoolExternalWeightSum += poolIt->second.ExternalWeight;
+            const double cpuLimitPercent = ev->Get()->Config->TotalCpuLimitPercentPerNode;
+            poolIt->second.CpuLimitPercent = cpuLimitPercent;
+
             UpdatePoolsGuarantee();
-
-            // Update limit
-            if (const auto& cpuLimitPercent = ev->Get()->Config->TotalCpuLimitPercentPerNode; cpuLimitPercent >= 0) {
-                if (cpuLimitPercent == 0) {
-                    attrs.CpuLimit = 0;
-                    attrs.ReadLimit = TDuration::Zero();
-                } else {
-                    attrs.CpuLimit = std::max<ui64>(1, cpuLimitPercent * Scheduler->GetTotalCpuLimit() / 100);
-                    attrs.ReadLimit = TDuration::MilliSeconds(cpuLimitPercent * 10);
-                }
-            }
-
-            Scheduler->AddOrUpdatePool(databaseId, poolId, attrs);
+            NHdrf::TStaticAttributes attrs;
+            SetPoolCpuLimit(attrs, cpuLimitPercent, Scheduler->GetTotalCpuLimit());
+            Scheduler->ApplyPoolConfig(databaseId, poolId, attrs);
 
             YDB_LOG_DEBUG("Update",
                 {"pool", databaseId},
@@ -231,17 +216,37 @@ public:
     }
 
     void Handle(NActors::TEvents::TEvWakeup::TPtr&) {
+        const ui64 cpu = ReadUserPoolCpuLimit();
+        if (cpu != Scheduler->GetTotalCpuLimit()) {
+            Scheduler->SetTotalCpuLimit(cpu);
+            for (const auto& [id, params] : PoolSubscribtions) {
+                if (params.CpuLimitPercent >= 0) {
+                    Scheduler->AddOrUpdatePool(id.DatabaseId, id.PoolId, {
+                        .CpuLimit = ToCpuLimit(params.CpuLimitPercent, cpu)});
+                }
+            }
+            UpdatePoolsGuarantee();
+        }
         Scheduler->UpdateFairShare();
         Schedule(UpdateFairSharePeriod, new NActors::TEvents::TEvWakeup());
     }
 
 private:
-    ui64 CalculateTotalCpuLimit() {
-        auto poolId = SelfId().PoolID();
-        NActors::TExecutorPoolStats poolStats;
-        TVector<NActors::TExecutorThreadStats> threadsStats;
-        NActors::GetActorSystemStats().GetPoolStats(poolId, poolStats, threadsStats);
-        return Max<ui64>(poolStats.MaxThreadCount, 1);
+    ui64 ReadUserPoolCpuLimit() const {
+        NActors::TExecutorPoolState state;
+        NActors::GetActorSystemStats().GetExecutorPoolState(AppData()->UserPoolId, state);
+        return static_cast<ui64>(std::max(1.f, std::ceil(state.PossibleMaxLimit)));
+    }
+
+    static ui64 ToCpuLimit(double percent, ui64 totalCpu) {
+        return percent == 0 ? 0 : std::max<ui64>(1, percent * totalCpu / 100);
+    }
+
+    static void SetPoolCpuLimit(NHdrf::TStaticAttributes& attrs, double percent, ui64 totalCpu) {
+        if (percent >= 0) {
+            attrs.CpuLimit = ToCpuLimit(percent, totalCpu);
+            attrs.ReadLimit = TDuration::MilliSeconds(percent * 10);
+        }
     }
 
     void UpdatePoolsGuarantee() {
@@ -264,6 +269,7 @@ private:
     struct TPoolParams {
         bool IsFirstRemoval = false;
         double ExternalWeight = 0.0;
+        double CpuLimitPercent = -1;
     };
     THashMap<NHdrf::TFullPoolId, TPoolParams> PoolSubscribtions;
     double PoolExternalWeightSum = 0.0;
@@ -306,10 +312,21 @@ void TComputeScheduler::AddOrUpdateDatabase(const TString& databaseId, const NHd
     }
 }
 
-void TComputeScheduler::AddOrUpdatePool(const TString& databaseId, const TString& poolId, const NHdrf::TStaticAttributes& attrs) {
-    Y_ENSURE(!poolId.empty());
-
+void TComputeScheduler::ApplyPoolConfig(const TString& databaseId, const TString& poolId, const NHdrf::TStaticAttributes& attrs) {
     TWriteGuard lock(Mutex);
+    auto& pool = AddOrUpdatePoolLocked(databaseId, poolId, attrs);
+    // A full pool configuration replaces both limits, including unset values.
+    pool.CpuLimit = attrs.CpuLimit;
+    pool.ReadLimit = attrs.ReadLimit;
+}
+
+void TComputeScheduler::AddOrUpdatePool(const TString& databaseId, const TString& poolId, const NHdrf::TStaticAttributes& attrs) {
+    TWriteGuard lock(Mutex);
+    AddOrUpdatePoolLocked(databaseId, poolId, attrs);
+}
+
+NHdrf::TStaticAttributes& TComputeScheduler::AddOrUpdatePoolLocked(const TString& databaseId, const TString& poolId, const NHdrf::TStaticAttributes& attrs) {
+    Y_ENSURE(!poolId.empty());
     auto database = Root->GetDatabase(databaseId);
     Y_ENSURE(database, "Database not found: " << databaseId);
 
@@ -317,6 +334,7 @@ void TComputeScheduler::AddOrUpdatePool(const TString& databaseId, const TString
 
     if (auto pool = database->GetPool(poolId)) {
         pool->Update(attrs);
+        return *pool;
     } else {
         pool = std::make_shared<TPool>(poolId, KqpCounters, attrs);
         database->AddPool(pool);
@@ -330,6 +348,7 @@ void TComputeScheduler::AddOrUpdatePool(const TString& databaseId, const TString
 
         // Add read query
         ReadQueries.emplace(NHdrf::TFullPoolId{databaseId, poolId}, query);
+        return *pool;
     }
 }
 
@@ -359,7 +378,7 @@ TQueryPtr TComputeScheduler::AddOrUpdateQuery(const NHdrf::TDatabaseId& database
     return query;
 }
 
-NHdrf::NDynamic::TQueryPtr TComputeScheduler::GetReadQuery(const NHdrf::TDatabaseId& databaseId, const NHdrf::TPoolId& poolId) const {
+std::pair<NHdrf::NDynamic::TQueryPtr, std::optional<TDuration>> TComputeScheduler::GetReadQuery(const NHdrf::TDatabaseId& databaseId, const NHdrf::TPoolId& poolId) const {
     if (!IsEnabled()) {
         return {};
     }
@@ -367,7 +386,8 @@ NHdrf::NDynamic::TQueryPtr TComputeScheduler::GetReadQuery(const NHdrf::TDatabas
     TReadGuard lock(Mutex);
 
     if (auto queryIt = ReadQueries.find(NHdrf::TFullPoolId{databaseId, poolId}); queryIt != ReadQueries.end()) {
-        return queryIt->second;
+        const auto& query = queryIt->second;
+        return {query, query->GetParent()->ReadLimit};
     }
 
     return {};
@@ -387,14 +407,11 @@ bool TComputeScheduler::RemoveQuery(const NHdrf::TQueryId& queryId) {
 
 THashMap<NHdrf::TFullPoolId, double> TComputeScheduler::GetLeafPoolFairShares() const {
     THashMap<NHdrf::TFullPoolId, double> result;
-    const auto totalCpu = GetTotalCpuLimit();
-    if (!totalCpu) {
-        return result;
-    }
     auto snapshot = Root->GetSnapshot();
-    if (!snapshot) {
+    if (!snapshot || !snapshot->TotalLimit) {
         return result;
     }
+    const auto totalCpu = snapshot->TotalLimit;
 
     auto visitPool = [&](auto self, const NHdrf::TDatabaseId& databaseId, const auto* pool) -> void {
         if (pool->IsLeaf()) {
@@ -425,8 +442,9 @@ void TComputeScheduler::UpdateFairShare() {
         snapshot = NHdrf::NSnapshot::TRootPtr(Root->TakeSnapshot());
     }
 
-    snapshot->UpdateBottomUp(Root->TotalLimit);
-    snapshot->UpdateTopDown(FairShareMode);
+    snapshot->UpdateBottomUp(snapshot->TotalLimit);
+    NHdrf::NSnapshot::TQueriesToResume queriesToResume;
+    snapshot->UpdateTopDown(FairShareMode, Root->GetSnapshot().get(), queriesToResume);
 
     {
         TWriteGuard lock(Mutex);
@@ -435,6 +453,9 @@ void TComputeScheduler::UpdateFairShare() {
         }
     }
 
+    for (const auto& [query, share] : queriesToResume) {
+        query->ResumeTasks(Min<ui64>(share, Max<ui32>()));
+    }
     Counters.UpdateFairShare->Add((TMonotonic::Now() - startTime).MicroSeconds());
 }
 

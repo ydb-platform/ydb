@@ -128,6 +128,57 @@ Y_UNIT_TEST_SUITE(KqpReadQuotaRegression) {
 
 Y_UNIT_TEST_SUITE(KqpComputeScheduler) {
 
+    Y_UNIT_TEST(ResumeWithoutActorContext) {
+        auto counters = MakeIntrusive<TKqpCounters>(MakeIntrusive<NMonitoring::TDynamicCounters>());
+        TComputeScheduler scheduler(counters, TOptions{.DelayParams = kDefaultDelayParams});
+        scheduler.SetTotalCpuLimit(1);
+        scheduler.AddOrUpdateDatabase("db", {});
+        scheduler.AddOrUpdatePool("db", "pool", {.CpuLimit = 0});
+        auto query = scheduler.AddOrUpdateQuery("db", "pool", 1, {});
+        auto task = std::make_shared<TSchedulableTask>(query);
+        task->RegisterForResume({});
+        task->IncreaseThrottle();
+        scheduler.UpdateFairShare();
+        UNIT_ASSERT_VALUES_EQUAL(query->GetSnapshot()->FairShare, 0);
+
+        scheduler.AddOrUpdatePool("db", "pool", {.CpuLimit = 1});
+        scheduler.UpdateFairShare();
+        UNIT_ASSERT_VALUES_EQUAL(query->GetSnapshot()->FairShare, 1);
+        UNIT_ASSERT_VALUES_EQUAL(query->ResumeTasks(1), 0);
+        task->DecreaseThrottle();
+    }
+
+    Y_UNIT_TEST(PoolsKeepRoundingBalanceWhenDatabaseGetsNoCpu) {
+        auto counters = MakeIntrusive<TKqpCounters>(MakeIntrusive<NMonitoring::TDynamicCounters>());
+        TComputeScheduler scheduler(counters, TOptions{.DelayParams = kDefaultDelayParams});
+        scheduler.SetTotalCpuLimit(1);
+        scheduler.AddOrUpdateDatabase("db1", {.CpuLimit = 1});
+        scheduler.AddOrUpdateDatabase("db2", {.CpuLimit = 1});
+
+        auto addTask = [&](const TString& db, const TString& pool, ui64 id) {
+            scheduler.AddOrUpdatePool(db, pool, {});
+            return std::make_shared<TSchedulableTask>(scheduler.AddOrUpdateQuery(db, pool, id, {}));
+        };
+        auto a = addTask("db1", "a", 1);
+        auto b = addTask("db1", "b", 2);
+        auto c = addTask("db2", "c", 3);
+
+        ui64 slotsA = 0, slotsB = 0, slotsC = 0;
+        for (size_t tick = 0; tick < 4; ++tick) {
+            scheduler.UpdateFairShare();
+            const auto shareA = a->Query->GetSnapshot()->FairShare;
+            const auto shareB = b->Query->GetSnapshot()->FairShare;
+            const auto shareC = c->Query->GetSnapshot()->FairShare;
+            UNIT_ASSERT_VALUES_EQUAL(shareA + shareB + shareC, 1);
+            slotsA += shareA;
+            slotsB += shareB;
+            slotsC += shareC;
+        }
+        UNIT_ASSERT_VALUES_EQUAL(slotsA, 1);
+        UNIT_ASSERT_VALUES_EQUAL(slotsB, 1);
+        UNIT_ASSERT_VALUES_EQUAL(slotsC, 2);
+    }
+
     Y_UNIT_TEST_TWIN(SingleDatabasePoolQueryStructure, DefaultFairShareMode) {
         /*
             Scenario:
@@ -1060,13 +1111,12 @@ Y_UNIT_TEST_SUITE(KqpComputeScheduler) {
             Scenario:
             - 1 database with 3 pool, each having 1 query with demand 3
             - With 3 pool total demand is under CPU limit so FairShare equals demand
-            - Adding one more pool with query with demand 3 should redistribute FairShares with everyone getting 3/12 * 10 = 5/2 = 2(rounded down)
+            - Adding one more pool gives two slots to each pool and distributes the two remaining slots
             - Updating the first pool's weight to 2 once again redistribute FairShares, but now it gets FairShare 6/15 * 10 = 4 and others 3/15 * 10 = 2. And first query underutilize this FairShare
         */
         constexpr ui64 kCpuLimit = 10;
         constexpr size_t kNQueries = 3;
         constexpr ui64 kQueryDemand = 3;
-        constexpr ui64 kRoundedDemand = 2;
 
         auto counters = MakeIntrusive<TKqpCounters>(MakeIntrusive<NMonitoring::TDynamicCounters>());
         TOptions options{
@@ -1122,15 +1172,18 @@ Y_UNIT_TEST_SUITE(KqpComputeScheduler) {
 
         scheduler->UpdateFairShare();
 
+        ui64 allocated = 0;
         for (const auto& query : queries) {
             auto querySnapshot = query->GetSnapshot();
             UNIT_ASSERT(querySnapshot);
-            UNIT_ASSERT_VALUES_EQUAL(querySnapshot->FairShare, kRoundedDemand);
 
             auto* poolSnapshot = querySnapshot->GetParent();
             UNIT_ASSERT(poolSnapshot);
-            UNIT_ASSERT_VALUES_EQUAL(poolSnapshot->FairShare, kRoundedDemand);
+            UNIT_ASSERT(poolSnapshot->FairShare == 2 || poolSnapshot->FairShare == 3);
+            UNIT_ASSERT_VALUES_EQUAL(querySnapshot->FairShare, poolSnapshot->FairShare);
+            allocated += poolSnapshot->FairShare;
         }
+        UNIT_ASSERT_VALUES_EQUAL(allocated, kCpuLimit);
 
         databaseSnapshot = queries[0]->GetSnapshot()->GetParent()->GetParent();
         UNIT_ASSERT(databaseSnapshot);
@@ -1267,4 +1320,3 @@ Y_UNIT_TEST_SUITE(KqpComputeScheduler) {
 }
 
 } // namespace NKikimr::NKqp::NScheduler
-

@@ -561,6 +561,10 @@ void TCommandConfigReplace::Parse(TConfig& config) {
     }
 }
 
+bool TCommandConfigReplace::Prompt(TConfig& config) {
+    return DryRun || TYdbCommand::Prompt(config);
+}
+
 int TCommandConfigReplace::Run(TConfig& config) {
     auto driver = CreateDriver(config);
     auto client = NYdb::NConfig::TConfigClient(driver);

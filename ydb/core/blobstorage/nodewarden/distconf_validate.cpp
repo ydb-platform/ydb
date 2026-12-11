@@ -204,6 +204,11 @@ namespace NKikimr::NStorage {
         if (auto error = ValidateConfig(proposed)) {
             return TStringBuilder() << "proposed config validation failed: " << *error;
         }
+        // Every proposition passes here, including a direct UpdateConfig that never consults BSC.
+        if (auto error = ValidateProposedStoragePoolPileOverrides(proposed.GetBlobStorageConfig(),
+                &current.GetBlobStorageConfig())) {
+            return TStringBuilder() << "proposed config validation failed: " << *error;
+        }
         if (current.GetBlobStorageConfig().StoragePoolPileOverridesSize()) {
             if (auto error = ValidateStaticPileOverrides(proposed)) {
                 return error;

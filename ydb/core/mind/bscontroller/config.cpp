@@ -1525,12 +1525,23 @@ namespace NKikimr::NBsController {
         TBlobStorageController::TStoragePoolInfo::ParsePDiskFilters(ui64 boxId, ui64 storagePoolId,
                 const google::protobuf::RepeatedPtrField<NKikimrBlobStorage::TPDiskFilter>& filters,
                 const TPDiskFilters* previous) {
+            // The conjunction is a set: a client such as Console may resend its entries in another order. Entries
+            // are compared by their exact bytes, since the wire order inside an opaque property can decide which
+            // oneof member a newer reader sees.
+            auto conjunctionKey = [](const NKikimrBlobStorage::TPDiskFilter& proto) {
+                NKikimrBlobStorage::TPDiskFilter sorted = proto;
+                auto& entries = *sorted.MutableProperty();
+                std::sort(entries.pointer_begin(), entries.pointer_end(), [](const auto* x, const auto* y) {
+                    return x->SerializeAsString() < y->SerializeAsString();
+                });
+                return sorted.SerializeAsString();
+            };
             std::map<TString, std::vector<const TPDiskFilter*>> stored;
             if (previous) {
                 for (const auto& filter : *previous) {
                     NKikimrBlobStorage::TPDiskFilter proto;
                     Serialize(&proto, filter);
-                    stored[proto.SerializeAsString()].push_back(&filter);
+                    stored[conjunctionKey(proto)].push_back(&filter);
                 }
             }
             struct TRequestedFilter {
@@ -1539,7 +1550,7 @@ namespace NKikimr::NBsController {
             };
             std::map<TString, TRequestedFilter> requested;
             for (const auto& proto : filters) {
-                auto& request = requested[proto.SerializeAsString()];
+                auto& request = requested[conjunctionKey(proto)];
                 request.Proto = &proto;
                 ++request.Count;
             }

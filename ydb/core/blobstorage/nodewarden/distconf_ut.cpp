@@ -939,6 +939,96 @@ Y_UNIT_TEST_SUITE(TDistconfNodeRoleTest) {
         }
     }
 
+    NKikimrBlobStorage::TStorageConfig MakeTwoPileConfigWithInheritedOverride() {
+        auto config = MakeTwoPileBridgedConfig("pile0", "pile1");
+        config.MutableClusterStateDetails()->MutablePileRegistry()->SetRequiredFeatureLevel(
+            NStorage::BridgeFeatureLevelPileOverrides);
+        // A rule a newer version committed: its property carries a field this binary does not know.
+        auto *rule = config.MutableBlobStorageConfig()->AddStoragePoolPileOverrides();
+        rule->AddPileName("pile1");
+        rule->SetAllKinds(true);
+        auto *property = rule->MutablePDiskFilters()->AddPDiskFilter()->AddProperty();
+        property->SetType(NKikimrBlobStorage::SSD);
+        property->GetReflection()->MutableUnknownFields(property)->AddVarint(100, 7);
+        NStorage::TDistributedConfigKeeper::UpdateFingerprint(&config);
+        return config;
+    }
+
+    void AddPileOverride(NKikimrBlobStorage::TStorageConfig& config, bool withType) {
+        auto *rule = config.MutableBlobStorageConfig()->AddStoragePoolPileOverrides();
+        rule->AddPileName("pile0");
+        rule->SetAllKinds(true);
+        auto *property = rule->MutablePDiskFilters()->AddPDiskFilter()->AddProperty();
+        if (withType) {
+            property->SetType(NKikimrBlobStorage::SSD);
+            property->GetReflection()->MutableUnknownFields(property)->AddVarint(100, 7);
+        } else {
+            property->SetKind(7);
+        }
+    }
+
+    Y_UNIT_TEST(ValidateConfigUpdateKeepsInheritedPileOverride) {
+        const auto current = MakeTwoPileConfigWithInheritedOverride();
+        UNIT_ASSERT(!NStorage::ValidateConfig(current)); // The committed config stays valid after a rollback.
+        auto next = current;
+        next.SetGeneration(current.GetGeneration() + 1);
+        UNIT_ASSERT(!NStorage::ValidateConfigUpdate(current, next)); // The inherited rule is carried verbatim.
+        AddPileOverride(next, false);
+        UNIT_ASSERT_STRING_CONTAINS(*NStorage::ValidateConfigUpdate(current, next), "missing Type property");
+        next = current;
+        next.SetGeneration(current.GetGeneration() + 1);
+        AddPileOverride(next, true);
+        UNIT_ASSERT_STRING_CONTAINS(*NStorage::ValidateConfigUpdate(current, next), "unsupported property");
+    }
+
+    Y_UNIT_TEST(UpdateConfigRejectsUnsupportedPileOverride) {
+        const auto config = MakeTwoPileConfigWithInheritedOverride();
+        TNodeWardenTestState state;
+        state.RequiredRootNodeId = 1;
+        FillTwoPileBridgedMetadata(state, config);
+        TTestActorSystem runtime(4);
+        auto& bridge = runtime.GetAppDataBridgeConfig();
+        bridge.AddPiles()->SetName("pile0");
+        bridge.AddPiles()->SetName("pile1");
+        runtime.Start();
+        Y_DEFER { runtime.Stop(); };
+        std::vector<TActorId> keepers;
+        for (ui32 nodeId = 1; nodeId <= 4; ++nodeId) {
+            keepers.push_back(RegisterKeeper(runtime, config, nodeId, state, {}, &bridge));
+        }
+        UNIT_ASSERT(SimUntil(runtime, [&] { return FindConvergedRoot(runtime, keepers) == 1; }));
+        const auto committed = QueryKeeper(runtime, keepers[0]).GetQueryConfig().GetConfig();
+        UNIT_ASSERT_VALUES_EQUAL(committed.GetFingerprint(), config.GetFingerprint());
+
+        auto update = [&](auto&& edit) {
+            auto request = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
+            auto *proposed = request->Record.MutableUpdateConfig()->MutableConfig();
+            *proposed = committed;
+            edit(*proposed);
+            const TActorId edge = runtime.AllocateEdgeActor(1);
+            runtime.Send(new IEventHandle(keepers[0], edge, request.release()), 1);
+            return runtime.WaitForEdgeActorEvent<NStorage::TEvNodeConfigInvokeOnRootResult>(edge)->Get()->Record;
+        };
+        auto generation = [&] {
+            return QueryKeeper(runtime, keepers[0]).GetQueryConfig().GetConfig().GetGeneration();
+        };
+        // The direct update path never consults BSC, so the proposal-time check has to run here.
+        auto result = update([](auto& proposed) { AddPileOverride(proposed, false); });
+        UNIT_ASSERT_C(result.GetStatus() == NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::ERROR, result.DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetErrorReason(), "missing Type property");
+        result = update([](auto& proposed) { AddPileOverride(proposed, true); });
+        UNIT_ASSERT_C(result.GetStatus() == NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::ERROR, result.DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetErrorReason(), "unsupported property");
+        UNIT_ASSERT_VALUES_EQUAL(generation(), committed.GetGeneration());
+        // An unrelated update carrying the inherited rule verbatim passes the same check after a rollback. This
+        // runtime has no quorum to commit a proposition, so only the validation outcome is observable here; the
+        // accepted update itself is covered by ValidateConfigUpdateKeepsInheritedPileOverride.
+        result = update([](auto& proposed) {
+            proposed.MutableBlobStorageConfig()->MutableDefineBox()->SetName("box-after-rollback");
+        });
+        UNIT_ASSERT_C(!result.GetErrorReason().Contains("validation failed"), result.DebugString());
+    }
+
     Y_UNIT_TEST(DynamicNodeRejectsUnknownPileName) {
         const auto config = MakeTwoPileBridgedConfig("pile0", "pile1");
         TNodeWardenTestState state;

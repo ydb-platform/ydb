@@ -183,6 +183,33 @@ Y_UNIT_TEST_SUITE(BsControllerPDiskFilterCompatibility) {
         UNIT_ASSERT(f.V2Keys().empty());
     }
 
+    Y_UNIT_TEST(ConjunctionOrderDoesNotChangeStoredOpaqueKey) {
+        TFixture f;
+        f.Transaction([&] { f.Db.Materialize<Schema>(); });
+        // A newer writer stored [Type, future property]; Console keeps its own order and resends [future, Type].
+        NKikimrBlobStorage::TPDiskFilter stored;
+        stored.AddProperty()->SetType(NKikimrBlobStorage::ROT);
+        auto *future = stored.AddProperty();
+        future->GetReflection()->MutableUnknownFields(future)->AddVarint(100, 7);
+        const TString key = stored.SerializeAsString();
+        f.InsertV2(key);
+        const auto loaded = f.Load(7, 11);
+        UNIT_ASSERT_VALUES_EQUAL(loaded.size(), 1);
+        UNIT_ASSERT(loaded.begin()->IsUnsupported);
+        NKikimrBlobStorage::TDefineStoragePool command;
+        auto *swapped = command.AddPDiskFilter();
+        *swapped = stored;
+        swapped->MutableProperty()->SwapElements(0, 1);
+        UNIT_ASSERT(swapped->SerializeAsString() != key);
+        const auto edited = TPool::ParsePDiskFilters(7, 11, command.GetPDiskFilter(), &loaded);
+        CheckFilters(edited, loaded); // The exact stored key is retained.
+        f.Update(loaded, edited);
+        UNIT_ASSERT(f.V2Keys() == TSet<TString>{key});
+        // Without the stored branch the same request is still a new opaque constraint.
+        UNIT_ASSERT_EXCEPTION_CONTAINS(TPool::ParsePDiskFilters(7, 11, command.GetPDiskFilter(), nullptr),
+            yexception, "unsupported PDisk filter");
+    }
+
     Y_UNIT_TEST(InvalidStoredFiltersRemainInactiveAndRemovable) {
         TFixture f;
         f.Transaction([&] { f.Db.Materialize<Schema>(); });

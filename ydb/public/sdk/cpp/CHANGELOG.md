@@ -1,5 +1,3 @@
-* Added `TConfigClient::ValidateConfig()` to validate a main cluster configuration without applying changes.
-
 * Added draft `TBridgeClient::SetBackupCredentials()` to install or rotate the S3 keys for a backup pile.
 
 ## v3.30.0

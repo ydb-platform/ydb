@@ -401,26 +401,10 @@ namespace NKikimr::NStorage {
         return appConfig.GetBridgeConfig();
     }
 
-    const TInvokeRequestHandlerActor::TQuery::TReplaceStorageConfig&
-            TInvokeRequestHandlerActor::GetReplaceStorageConfigRequest() const {
-        const auto& command = std::get<TInvokeExternalOperation>(Query).Command;
-        return command.HasValidateStorageConfig() ? command.GetValidateStorageConfig() : command.GetReplaceStorageConfig();
-    }
-
-    bool TInvokeRequestHandlerActor::IsDryRun() const {
-        const auto& command = std::get<TInvokeExternalOperation>(Query).Command;
-        return command.HasValidateStorageConfig() || command.GetReplaceStorageConfig().GetDryRun();
-    }
-
-    void TInvokeRequestHandlerActor::ReplaceStorageConfig() {
+    void TInvokeRequestHandlerActor::ReplaceStorageConfig(const TQuery::TReplaceStorageConfig& request) {
         RunCommonChecks();
 
-        const auto& request = GetReplaceStorageConfigRequest();
-        const bool validateOnly = std::get<TInvokeExternalOperation>(Query).Command.HasValidateStorageConfig();
-        if (validateOnly && (!request.HasYAML() || request.HasStorageYAML()
-                || request.HasSwitchDedicatedStorageSection() || request.GetDedicatedStorageSectionConfigMode())) {
-            throw TExError() << "ValidateStorageConfig requires a main cluster configuration";
-        }
+        IsDryRun = request.GetDryRun();
 
         // extract YAML files provided by the user
         NewYaml = request.HasYAML() ? std::make_optional(request.GetYAML()) : std::nullopt;
@@ -436,7 +420,7 @@ namespace NKikimr::NStorage {
         if (!NewYaml && !NewStorageYaml) {
             if (request.HasSwitchDedicatedStorageSection()) {
                 throw TExError() << "Switching dedicated storage section mode without providing any new config";
-            } else if (!IsDryRun() && Self->StorageConfig->GetGeneration()
+            } else if (!IsDryRun && Self->StorageConfig->GetGeneration()
                     && (Self->SelfManagementEnabled || IsDisablingDistconf(*Self->StorageConfig))) {
                 return StartCommitConfirmation();
             } else { // finish this request prematurely: no configs are actually changed
@@ -558,10 +542,10 @@ namespace NKikimr::NStorage {
         // make it proposed one
         ProposedStorageConfig = std::move(config);
 
-        auto proceed = [this, validateOnly] {
+        auto proceed = [this] {
             // check if we are enabling distconf by this operation and handle it accordingly
             if (!Self->SelfManagementEnabled && ProposedStorageConfig.GetSelfManagementConfig().GetEnabled()) {
-                if (IsDryRun()) {
+                if (IsDryRun) {
                     throw TExError() << "DryRun is not supported when enabling distconf";
                 }
                 ControllerOp = EControllerOp::ENABLE_DISTCONF;
@@ -569,13 +553,6 @@ namespace NKikimr::NStorage {
                 TryEnableDistconf();
             } else {
                 if (Self->SelfManagementEnabled && !ProposedStorageConfig.GetSelfManagementConfig().GetEnabled()) {
-                    if (validateOnly) {
-                        ControllerOp = EControllerOp::OTHER;
-                        StartConfigValidation();
-                        return ReplaceStorageConfigResume(Self->StorageConfigYaml,
-                            Self->MainConfigYamlVersion ? *Self->MainConfigYamlVersion + 1 : 0,
-                            Self->StorageConfig->GetExpectedStorageYamlVersion(), false);
-                    }
                     ControllerOp = EControllerOp::DISABLE_DISTCONF;
                 } else {
                     ControllerOp = EControllerOp::OTHER;
@@ -620,7 +597,9 @@ namespace NKikimr::NStorage {
 
     void TInvokeRequestHandlerActor::ValidateReplaceStorageConfig(const std::optional<TString>& storageConfigYaml,
             ui64 expectedMainYamlVersion, ui64 expectedStorageYamlVersion) {
-        const auto& request = GetReplaceStorageConfigRequest();
+        auto *op = std::get_if<TInvokeExternalOperation>(&Query);
+        Y_ABORT_UNLESS(op);
+        const auto& request = op->Command.GetReplaceStorageConfig();
 
         auto switchDedicatedStorageSection = request.HasSwitchDedicatedStorageSection()
             ? std::make_optional(request.GetSwitchDedicatedStorageSection())
@@ -670,7 +649,9 @@ namespace NKikimr::NStorage {
             ui64 expectedMainYamlVersion, ui64 expectedStorageYamlVersion, bool enablingDistconf) {
         ValidateReplaceStorageConfig(storageConfigYaml, expectedMainYamlVersion, expectedStorageYamlVersion);
 
-        const auto& request = GetReplaceStorageConfigRequest();
+        auto *op = std::get_if<TInvokeExternalOperation>(&Query);
+        Y_ABORT_UNLESS(op);
+        const auto& request = op->Command.GetReplaceStorageConfig();
         const bool targetDedicatedStorageSection = request.HasSwitchDedicatedStorageSection()
             ? request.GetSwitchDedicatedStorageSection()
             : storageConfigYaml.has_value();
@@ -706,7 +687,7 @@ namespace NKikimr::NStorage {
         Y_ABORT_UNLESS(!LifetimeToken.expired());
         WaitingForConfigValidation = false;
 
-        if (IsDryRun()) {
+        if (IsDryRun) {
             return Finish(TResult::OK, std::nullopt);
         }
 
@@ -882,7 +863,7 @@ namespace NKikimr::NStorage {
 
             if (!res->HasCollectConfigs()) {
                 throw TExError() << "Incorrect CollectConfigs response";
-            } else if (auto r = Self->ProcessCollectConfigs(res->MutableCollectConfigs(), std::nullopt); r.ErrorReason) {
+            } else if (auto r = Self->ProcessCollectConfigs(res->MutableCollectConfigs(), std::nullopt, IsDryRun); r.ErrorReason) {
                 throw TExError() << *r.ErrorReason;
             } else if (r.ConfigToPropose) {
                 throw TExError() << "Unexpected config proposition";
@@ -924,15 +905,11 @@ namespace NKikimr::NStorage {
         }
     }
 
-    void TInvokeRequestHandlerActor::StartConfigValidation() {
+    void TInvokeRequestHandlerActor::ConnectToController() {
         WaitingForConfigValidation = true;
         YieldIfValidatingReplace();
         TActivationContext::Schedule(TDuration::Minutes(10), new IEventHandle(TEvents::TSystem::Wakeup, 0,
             SelfId(), {}, nullptr, ConfigValidationTimeoutCookie));
-    }
-
-    void TInvokeRequestHandlerActor::ConnectToController() {
-        StartConfigValidation();
         ControllerPipeId = Register(NTabletPipe::CreateClient(SelfId(), MakeBSControllerID(),
             NTabletPipe::TClientRetryPolicy::WithRetries()));
         auto ev = std::make_unique<TEvBlobStorage::TEvControllerConfigRequest>();
@@ -1045,7 +1022,9 @@ namespace NKikimr::NStorage {
             return;
         }
 
-        const auto& replaceStorageConfig = GetReplaceStorageConfigRequest();
+        auto *op = std::get_if<TInvokeExternalOperation>(&Query);
+        Y_ABORT_UNLESS(op);
+        const auto& replaceStorageConfig = op->Command.GetReplaceStorageConfig();
 
         // provide the full main config to the recipient (in case when user changes it, or when we are managing it)
         if (NewYaml) {
@@ -1074,7 +1053,7 @@ namespace NKikimr::NStorage {
                     Self->MainConfigYamlVersion ? *Self->MainConfigYamlVersion + 1 : 0,
                     Self->StorageConfig->GetExpectedStorageYamlVersion());
                 record.SetOperation(NKikimrBlobStorage::TEvControllerDistconfRequest::DisableDistconf);
-                record.SetDryRun(IsDryRun());
+                record.SetDryRun(IsDryRun);
                 if (ProposedStorageConfig.HasExpectedStorageYamlVersion()) {
                     record.SetExpectedStorageConfigVersion(ProposedStorageConfig.GetExpectedStorageYamlVersion());
                     record.SetPeerName(replaceStorageConfig.GetPeerName());

@@ -2,7 +2,6 @@
 
 #include <ydb/library/yaml_config/public/yaml_config.h>
 
-#include <ydb/core/cms/console/events/console.h>
 #include <ydb/core/protos/config.pb.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/testlib/test_client.h>
@@ -284,19 +283,6 @@ Y_UNIT_TEST_SUITE(ConfigGRPCService) {
         checker(response);
     }
 
-    Ydb::Config::ReplaceConfigResponse ValidateConfig(auto& channel, const TString& yaml) {
-        auto stub = Ydb::Config::V1::ConfigService::NewStub(channel);
-        Ydb::Config::ReplaceConfigRequest request;
-        request.set_replace(yaml);
-
-        Ydb::Config::ReplaceConfigResponse response;
-        grpc::ClientContext ctx;
-        AdjustCtxForDB(ctx);
-        const auto status = stub->ValidateConfig(&ctx, request, &response);
-        UNIT_ASSERT_C(status.ok(), status.error_message());
-        return response;
-    }
-
     void EnableConfigV2(TKikimrWithGrpcAndRootSchema* server) {
         TString enableV2Config = R"(
 metadata:
@@ -465,29 +451,6 @@ config:
                     UNIT_ASSERT_STRING_CONTAINS(resp.operation().issues(0).message(), "'config' must be an object");
                 });
         }
-    }
-
-    Y_UNIT_TEST(ValidateConfigRejectsInvalidYamlAndDatabaseConfig) {
-        TKikimrWithGrpcAndRootSchema server({}, {}, false);
-        auto& runtime = *server.GetRuntime();
-        bool sentConsoleReplacement = false;
-        auto observer = runtime.AddObserver<NConsole::TEvConsole::TEvReplaceYamlConfigRequest>([&](auto&) {
-            sentConsoleReplacement = true;
-        });
-
-        Dispatched(runtime, [&] {
-            for (const auto* yaml : {
-                    "metadata: [",
-                    "metadata: {kind: DatabaseConfig, database: /Root/database, version: 0}\nconfig: {}",
-                }) {
-                const auto response = ValidateConfig(server.GetChannel(), yaml);
-                UNIT_ASSERT_CHECK_STATUS(response.operation(), Ydb::StatusIds::BAD_REQUEST);
-                UNIT_ASSERT_VALUES_EQUAL(response.operation().issues_size(), 1);
-                UNIT_ASSERT_STRING_CONTAINS(response.operation().issues(0).message(),
-                    "ValidateConfig requires a main cluster configuration");
-            }
-        });
-        UNIT_ASSERT(!sentConsoleReplacement);
     }
 
     Y_UNIT_TEST(ForceReplaceOnV1WithoutClusterAndVersion) {
@@ -740,9 +703,6 @@ config:
             [](const auto& resp) {
                 UNIT_ASSERT_CHECK_STATUS(resp.operation(), Ydb::StatusIds::SUCCESS);
             });
-
-        const auto validation = ValidateConfig(server.GetChannel(), yamlConfigV2);
-        UNIT_ASSERT_CHECK_STATUS(validation.operation(), Ydb::StatusIds::SUCCESS);
 
         FetchConfig(server.GetChannel(), false, false, yamlConfigFetched, storageYamlConfigFetched);
         UNIT_ASSERT(yamlConfigFetched);
@@ -1225,78 +1185,6 @@ config:
             WaitFor(runtime, [&] { return runtime.GetAppData(0).FeatureFlags.GetSwitchToConfigV2(); });
         }
     };
-
-    Y_UNIT_TEST(ValidateConfigRejectsOldControllerWithoutReplacement) {
-        TRaceServer server;
-        auto& runtime = *server.GetRuntime();
-        const TString yaml = TStringBuilder()
-            << "metadata: {kind: MainConfig, cluster: '', version: 1}\nconfig:\n"
-            << HostsYaml(runtime);
-
-        bool sawInterfaceVersion = false;
-        bool sentGenericMutation = false;
-        bool sentLegacyReplacement = false;
-        auto version = runtime.AddObserver<TEvBlobStorage::TEvControllerConfigResponse>([&](auto& ev) {
-            for (auto& status : *ev->Get()->Record.MutableResponse()->MutableStatus()) {
-                if (status.GetInterfaceVersion()) {
-                    sawInterfaceVersion = true;
-                    status.SetInterfaceVersion(0);
-                }
-            }
-        });
-        auto config = runtime.AddObserver<TEvBlobStorage::TEvControllerConfigRequest>([&](auto& ev) {
-            for (const auto& command : ev->Get()->Record.GetRequest().GetCommand()) {
-                sentGenericMutation |= command.HasDefineHostConfig() || command.HasDefineBox();
-            }
-        });
-        auto replace = runtime.AddObserver<TEvBlobStorage::TEvControllerReplaceConfigRequest>([&](auto&) {
-            sentLegacyReplacement = true;
-        });
-
-        Dispatched(runtime, [&] {
-            const auto response = ValidateConfig(server.GetChannel(), yaml);
-            UNIT_ASSERT_CHECK_STATUS(response.operation(), Ydb::StatusIds::UNSUPPORTED);
-        });
-        UNIT_ASSERT(sawInterfaceVersion);
-        UNIT_ASSERT(!sentGenericMutation);
-        UNIT_ASSERT(!sentLegacyReplacement);
-    }
-
-    Y_UNIT_TEST(ValidationDoesNotEnableConfigV2) {
-        TRaceServer server;
-        auto& runtime = *server.GetRuntime();
-        const TString yaml = R"(
-metadata:
-  kind: MainConfig
-  cluster: ""
-  version: 1
-config:
-  feature_flags:
-    switch_to_config_v2: true
-  log_config:
-    cluster_name: validate-before-enable
-)" + HostsYaml(runtime);
-
-        const auto before = Fetch(runtime, server);
-        UNIT_ASSERT_CHECK_STATUS(before.operation(), Ydb::StatusIds::UNSUPPORTED);
-
-        const auto staleYaml = NYamlConfig::ReplaceMetadata(yaml, NYamlConfig::TMainMetadata{.Version = 0, .Cluster = ""});
-        Ydb::Config::ReplaceConfigResponse validation;
-        Dispatched(runtime, [&] { validation = ValidateConfig(server.GetChannel(), staleYaml); });
-        UNIT_ASSERT_C(validation.operation().status() != Ydb::StatusIds::SUCCESS, validation.operation().DebugString());
-        UNIT_ASSERT_STRING_CONTAINS(validation.operation().DebugString(), "cluster YAML config version mismatch");
-
-        Dispatched(runtime, [&] { validation = ValidateConfig(server.GetChannel(), yaml); });
-        UNIT_ASSERT_CHECK_STATUS(validation.operation(), Ydb::StatusIds::SUCCESS);
-        const auto after = Fetch(runtime, server);
-        UNIT_ASSERT_CHECK_STATUS(after.operation(), Ydb::StatusIds::UNSUPPORTED);
-
-        const auto replaced = Replace(runtime, server, yaml);
-        UNIT_ASSERT_CHECK_STATUS(replaced.operation(), Ydb::StatusIds::SUCCESS);
-        const auto fetched = FetchMainConfig(runtime, server);
-        UNIT_ASSERT(fetched);
-        UNIT_ASSERT_VALUES_EQUAL(*fetched, yaml);
-    }
 
     // The reply of Console validating the main YAML for BSC is held until the replacement times out. It says then that
     // the YAML is not valid; BSC has no request for it any more and must drop the reply, then serve the next request.

@@ -17,7 +17,4 @@ service ConfigService {
 
     // Start cluster initialization process.
     rpc BootstrapCluster(Config.BootstrapClusterRequest) returns (Config.BootstrapClusterResponse);
-
-    // Validate a main config without applying changes. Only the replace action is supported.
-    rpc ValidateConfig(Config.ReplaceConfigRequest) returns (Config.ReplaceConfigResponse);
 }

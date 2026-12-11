@@ -36,25 +36,6 @@ public:
         return grpc::Status::OK;
     }
 
-    grpc::Status ValidateConfig(grpc::ServerContext*,
-                                const Ydb::Config::ReplaceConfigRequest* request,
-                                Ydb::Config::ReplaceConfigResponse* response) override {
-        {
-            std::lock_guard lock(Mutex_);
-            ValidateRequest_ = *request;
-        }
-
-        auto* operation = response->mutable_operation();
-        operation->set_ready(true);
-        operation->set_status(Ydb::StatusIds::SUCCESS);
-        return grpc::Status::OK;
-    }
-
-    Ydb::Config::ReplaceConfigRequest GetValidateRequest() {
-        std::lock_guard lock(Mutex_);
-        return ValidateRequest_;
-    }
-
     Ydb::Config::FetchConfigRequest GetRequest() {
         std::lock_guard lock(Mutex_);
         Ydb::Config::FetchConfigRequest request;
@@ -65,7 +46,6 @@ public:
 private:
     std::mutex Mutex_;
     std::string Request_;
-    Ydb::Config::ReplaceConfigRequest ValidateRequest_;
 };
 
 template <typename TCallback>
@@ -122,30 +102,6 @@ Y_UNIT_TEST_SUITE(ConfigFetchRequest) {
                 }
                 UNIT_ASSERT_VALUES_EQUAL_C(requestor.port(), testCase.Port, testCase.Name);
             }
-        });
-    }
-}
-
-Y_UNIT_TEST_SUITE(ConfigValidateRequest) {
-    Y_UNIT_TEST(UsesDedicatedRpcAndForcesDryRun) {
-        WithClient([](TConfigClient& client, TMockConfigService& service) {
-            const std::string config = "metadata: {kind: MainConfig}\nconfig: {}\n";
-            const auto settings = TReplaceConfigSettings()
-                .DryRun(false)
-                .BypassChecks()
-                .AllowUnknownFields()
-                .OperationTimeout(TDuration::Seconds(2));
-            auto future = client.ValidateConfig(config, settings);
-            UNIT_ASSERT(future.Wait(TDuration::Seconds(10)));
-            UNIT_ASSERT(future.ExtractValueSync().IsSuccess());
-
-            const auto request = service.GetValidateRequest();
-            UNIT_ASSERT(request.has_replace());
-            UNIT_ASSERT_VALUES_EQUAL(request.replace(), config);
-            UNIT_ASSERT(request.dry_run());
-            UNIT_ASSERT(request.bypass_checks());
-            UNIT_ASSERT(request.allow_unknown_fields());
-            UNIT_ASSERT_VALUES_EQUAL(request.operation_params().operation_timeout().seconds(), 2);
         });
     }
 }

@@ -609,7 +609,6 @@ struct TEvBlobStorage {
         EvControllerQueryBridgeStorageResult       = 0x10031639,
         EvControllerSetBackupCredentials             = 0x1003163a,
         EvControllerSetBackupCredentialsResult       = 0x1003163b,
-        EvControllerValidateReplacementRequest      = 0x1003163c,
 
         // BSC interface result section
         EvControllerNodeServiceSetUpdate            = 0x10031802,
@@ -2845,7 +2844,6 @@ struct TEvBlobStorage {
     struct TEvControllerValidateConfigRequest;
     struct TEvControllerValidateConfigResponse;
     struct TEvControllerReplaceConfigRequest;
-    struct TEvControllerValidateReplacementRequest;
     struct TEvControllerReplaceConfigResponse;
     struct TEvControllerShredRequest;
     struct TEvControllerShredResponse;

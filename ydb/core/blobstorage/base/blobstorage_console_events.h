@@ -124,15 +124,6 @@ namespace NKikimr {
         }
     };
 
-    struct TEvBlobStorage::TEvControllerValidateReplacementRequest : TEventPB<TEvControllerValidateReplacementRequest,
-            NKikimrBlobStorage::TEvControllerReplaceConfigRequest, EvControllerValidateReplacementRequest> {
-        TEvControllerValidateReplacementRequest() = default;
-
-        explicit TEvControllerValidateReplacementRequest(const TEvControllerReplaceConfigRequest::TArgs& args) {
-            Record = std::move(TEvControllerReplaceConfigRequest(args).Record);
-        }
-    };
-
     struct TEvBlobStorage::TEvControllerReplaceConfigResponse : TEventPB<TEvControllerReplaceConfigResponse,
             NKikimrBlobStorage::TEvControllerReplaceConfigResponse, EvControllerReplaceConfigResponse> {
         TEvControllerReplaceConfigResponse() = default;

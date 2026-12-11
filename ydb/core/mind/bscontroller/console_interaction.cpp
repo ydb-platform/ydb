@@ -295,7 +295,7 @@ namespace NKikimr::NBsController {
 
             case NKikimrBlobStorage::TEvControllerConsoleCommitResponse::Committed:
                 MaybeDisableConfigV2();
-                if (ClientId && !IsDryRun) {
+                if (ClientId) {
                     IssueGRpcResponse(NKikimrBlobStorage::TEvControllerReplaceConfigResponse::Success);
                 }
                 break;
@@ -305,21 +305,14 @@ namespace NKikimr::NBsController {
         }
     }
 
-    void TBlobStorageController::TConsoleInteraction::HandleReplaceConfig(const TActorId& sender,
-            const NKikimrBlobStorage::TEvControllerReplaceConfigRequest& record,
-            TEvBlobStorage::TEvControllerReplaceConfigRequest::TPtr* legacyRequest) {
-        const bool validateOnly = !legacyRequest;
+    void TBlobStorageController::TConsoleInteraction::Handle(TEvBlobStorage::TEvControllerReplaceConfigRequest::TPtr &ev) {
         YDB_LOG_DEBUG("Console replace config request",
             {"marker", "BSC24"},
-            {"request", record});
+            {"request", ev->Get()->Record});
 
-        if (validateOnly && !record.HasClusterYaml()) {
-            using TResponse = TEvBlobStorage::TEvControllerReplaceConfigResponse;
-            Self.Send(sender, new TResponse(TResponse::ProtoRecordType::InvalidRequest, TString("missing main config YAML")));
-            return;
-        }
+        auto& record = ev->Get()->Record;
 
-        const bool reasonOngoingCommit = CommitInProgress || (ClientId && ClientId != sender);
+        const bool reasonOngoingCommit = CommitInProgress || (ClientId && ClientId != ev->Sender);
         if (!ConsolePipe || reasonOngoingCommit || (!Self.EnableConfigV2 && !record.GetSwitchEnableConfigV2())) {
             // reply to newly came query; the state of the request going on, if any, stays as it is
             auto reject = [&](NKikimrBlobStorage::TEvControllerReplaceConfigResponse::EStatus status, TString errorReason,
@@ -329,7 +322,7 @@ namespace NKikimr::NBsController {
                 if (disabledConfigV2) {
                     resp->Record.SetDisabledConfigV2(true);
                 }
-                Self.Send(sender, resp.release());
+                Self.Send(ev->Sender, resp.release());
             };
             if (!ConsolePipe) {
                 reject(NKikimrBlobStorage::TEvControllerReplaceConfigResponse::SessionClosed,
@@ -342,8 +335,7 @@ namespace NKikimr::NBsController {
             return;
         }
 
-        ClientId = sender;
-        IsDryRun = validateOnly || record.GetDryRun();
+        ClientId = ev->Sender;
         ++ExpectedValidationTimeoutCookie;
 
         // audit log settings
@@ -368,7 +360,7 @@ namespace NKikimr::NBsController {
                 "can't revert to configuration v1 with dedicated storage section enabled");
         }
 
-        if (legacyRequest && !Self.EnableConfigV2 && !PendingReplaceRequest) {
+        if (!Self.EnableConfigV2 && !PendingReplaceRequest) {
             Y_ABORT_UNLESS(SwitchEnableConfigV2);
             Y_ABORT_UNLESS(*SwitchEnableConfigV2);
             YDB_LOG_DEBUG("Switching to configuration v2 with ReplaceConfig",
@@ -380,7 +372,7 @@ namespace NKikimr::NBsController {
 
             // just ask console for the latest config
             NTabletPipe::SendData(Self.SelfId(), ConsolePipe, new TEvBlobStorage::TEvControllerProposeConfigRequest);
-            PendingReplaceRequest = std::move(*legacyRequest);
+            PendingReplaceRequest = std::move(ev);
             return;
         }
 
@@ -432,6 +424,7 @@ namespace NKikimr::NBsController {
         }
 
         AllowUnknownFields = record.GetAllowUnknownFields();
+        IsDryRun = record.GetDryRun();
 
         if (record.HasClusterYaml()) {
             PendingYamlConfig.emplace(record.GetClusterYaml());
@@ -458,8 +451,7 @@ namespace NKikimr::NBsController {
             if (!NYamlConfig::IsMainConfig(*PendingYamlConfig)) {
                 return IssueGRpcResponse(NKikimrBlobStorage::TEvControllerReplaceConfigResponse::InvalidRequest,
                     "cluster YAML config is not of MainConfig kind");
-            } else if (const auto& meta = NYamlConfig::GetMainMetadata(*PendingYamlConfig);
-                    (Self.EnableConfigV2 || !validateOnly) && meta.Version != expected) {
+            } else if (const auto& meta = NYamlConfig::GetMainMetadata(*PendingYamlConfig); meta.Version != expected) {
                 return IssueGRpcResponse(NKikimrBlobStorage::TEvControllerReplaceConfigResponse::InvalidRequest,
                      TStringBuilder() << "cluster YAML config version mismatch got# " << meta.Version
                          << " expected# " << expected);
@@ -487,12 +479,12 @@ namespace NKikimr::NBsController {
            }
         }
 
-        if (!validateOnly && (record.GetSkipConsoleValidation() || !record.HasClusterYaml())) {
+        if (record.GetSkipConsoleValidation() || !record.HasClusterYaml()) {
             // TODO(alexvru): INCORRECT!!!
             Y_DEBUG_ABORT();
             auto validateConfigResponse = std::make_unique<TEvBlobStorage::TEvControllerValidateConfigResponse>();
             validateConfigResponse->Record.SetStatus(NKikimrBlobStorage::TEvControllerValidateConfigResponse::ConfigIsValid);
-            Self.Send(sender, validateConfigResponse.release());
+            Self.Send(ev->Sender, validateConfigResponse.release());
             return;
         }
 
@@ -505,22 +497,13 @@ namespace NKikimr::NBsController {
         auto validateConfigEv = std::make_unique<TEvBlobStorage::TEvControllerValidateConfigRequest>();
         validateConfigEv->Record.SetYAML(record.GetClusterYaml());
         validateConfigEv->Record.SetAllowUnknownFields(record.GetAllowUnknownFields());
-        // During migration, validate against Console's metadata and compare it with the request on reply.
-        validateConfigEv->Record.SetBypassMetadataChecks(record.GetBypassMetadataChecks() || (validateOnly && !Self.EnableConfigV2));
+        validateConfigEv->Record.SetBypassMetadataChecks(record.GetBypassMetadataChecks());
         YDB_LOG_DEBUG("Sending TEvControllerValidateConfigRequest to console",
             {"marker", "BSC36"},
             {"consolePipe", ConsolePipe});
         // the reply comes with the cookie of the request, so a late one is told from the reply to a newer request
         ValidationRequestCookie = ExpectedValidationTimeoutCookie;
         NTabletPipe::SendData(Self.SelfId(), ConsolePipe, validateConfigEv.release(), ExpectedValidationTimeoutCookie);
-    }
-
-    void TBlobStorageController::TConsoleInteraction::Handle(TEvBlobStorage::TEvControllerReplaceConfigRequest::TPtr& ev) {
-        HandleReplaceConfig(ev->Sender, ev->Get()->Record, &ev);
-    }
-
-    void TBlobStorageController::TConsoleInteraction::Handle(TEvBlobStorage::TEvControllerValidateReplacementRequest::TPtr& ev) {
-        HandleReplaceConfig(ev->Sender, ev->Get()->Record, nullptr);
     }
 
     void TBlobStorageController::TConsoleInteraction::Handle(TEvBlobStorage::TEvControllerFetchConfigRequest::TPtr &ev) {
@@ -591,10 +574,7 @@ namespace NKikimr::NBsController {
         PendingYamlConfig.reset();
     }
 
-    void TBlobStorageController::TConsoleInteraction::ProcessDryRunResponse(ui64 requestCookie, bool success, TString errorReason) {
-        if (!ClientId || requestCookie != ExpectedValidationTimeoutCookie) {
-            return;
-        }
+    void TBlobStorageController::TConsoleInteraction::ProcessDryRunResponse(bool success, TString errorReason) {
         if (success) {
             if (IsDryRun) {
                 IssueGRpcResponse(NKikimrBlobStorage::TEvControllerReplaceConfigResponse::Success);
@@ -635,17 +615,6 @@ namespace NKikimr::NBsController {
 
             default:
                 Y_FAIL("Unexpected console validate config response status: %d", status);
-        }
-
-        if (IsDryRun && !Self.EnableConfigV2 && PendingYamlConfig) {
-            const auto metadata = NYamlConfig::GetMainMetadata(*PendingYamlConfig);
-            const auto consoleMetadata = NYamlConfig::GetMainMetadata(record.GetYAML());
-            if (metadata.Cluster != consoleMetadata.Cluster) {
-                return IssueGRpcResponse(TResponseProto::InvalidRequest, "cluster YAML config cluster name mismatch");
-            }
-            if (!metadata.Version || !consoleMetadata.Version || *metadata.Version + 1 != *consoleMetadata.Version) {
-                return IssueGRpcResponse(TResponseProto::InvalidRequest, "cluster YAML config version mismatch");
-            }
         }
 
         struct TExError : std::exception {
@@ -713,21 +682,26 @@ namespace NKikimr::NBsController {
             PendingCommitState->StorageConfig = std::move(storageConfig);
             PendingCommitState->ExpectedStorageYamlConfigVersion = expectedStorageYamlConfigVersion;
 
+            const ui64 cookie = Self.NextValidationCookie++;
+            Self.PendingValidationRequests.emplace(cookie, TConfigValidationInfo{
+                .Sender = Self.SelfId(),
+                .Cookie = ev->Cookie,
+                .InterconnectSession = ev->InterconnectSession,
+                .Source = TConfigValidationInfo::ESource::ConsoleInteraction,
+            });
+
             if (PendingCommitState->StorageConfig) {
                 auto tempHostRecords = std::make_shared<THostRecordMap::element_type>(*PendingCommitState->StorageConfig);
                 if (auto req = Self.BuildConfigRequestFromStorageConfig(*PendingCommitState->StorageConfig, tempHostRecords, true)) {
-                    const ui64 cookie = Self.NextValidationCookie++;
-                    Self.PendingValidationRequests.emplace(cookie, TConfigValidationInfo{
-                        .Sender = Self.SelfId(),
-                        .Cookie = ExpectedValidationTimeoutCookie,
-                        .InterconnectSession = {},
-                        .Source = TConfigValidationInfo::ESource::ConsoleInteraction,
-                    });
                     Self.Send(Self.SelfId(), req.release(), 0, cookie);
-                    return;
+                } else {
+                    Self.PendingValidationRequests.erase(cookie);
+                    ProcessDryRunResponse(true);
                 }
+            } else {
+                Self.PendingValidationRequests.erase(cookie);
+                ProcessDryRunResponse(true);
             }
-            ProcessDryRunResponse(ExpectedValidationTimeoutCookie, true);
         } catch (const TExError& error) {
             IssueGRpcResponse(TResponseProto::BSCInvalidConfig, error.ErrorReason);
         }
@@ -789,7 +763,6 @@ namespace NKikimr::NBsController {
         PendingStorageYamlConfig.reset();
         ExpectedYamlConfigVersion.reset();
         PendingReplaceRequest.Reset();
-        PendingCommitState.reset();
     }
 
 }

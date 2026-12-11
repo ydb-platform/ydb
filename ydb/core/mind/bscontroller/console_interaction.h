@@ -22,12 +22,11 @@ namespace NKikimr::NBsController {
         void Start();
         void OnConfigCommit();
         void Stop();
-        void ProcessDryRunResponse(ui64 requestCookie, bool success, TString errorReason = {});
+        void ProcessDryRunResponse(bool success, TString errorReason = {});
 
         void Handle(TEvBlobStorage::TEvControllerProposeConfigResponse::TPtr& ev);
         void Handle(TEvBlobStorage::TEvControllerConsoleCommitResponse::TPtr& ev);
         void Handle(TEvBlobStorage::TEvControllerReplaceConfigRequest::TPtr& ev);
-        void Handle(TEvBlobStorage::TEvControllerValidateReplacementRequest::TPtr& ev);
         void Handle(TEvBlobStorage::TEvControllerFetchConfigRequest::TPtr& ev);
         void HandleValidationTimeout(TAutoPtr<IEventHandle>& ev);
         void Handle(TEvBlobStorage::TEvControllerValidateConfigResponse::TPtr& ev);
@@ -70,8 +69,6 @@ namespace NKikimr::NBsController {
         void MakeGetBlock();
         void MaybeDisableConfigV2();
 
-        void HandleReplaceConfig(const TActorId& sender, const NKikimrBlobStorage::TEvControllerReplaceConfigRequest& record,
-            TEvBlobStorage::TEvControllerReplaceConfigRequest::TPtr* legacyRequest);
         void CommitConfig();
         void IssueGRpcResponse(NKikimrBlobStorage::TEvControllerReplaceConfigResponse::EStatus status,
             std::optional<TString> errorReason = std::nullopt, bool disabledConfigV2 = false);

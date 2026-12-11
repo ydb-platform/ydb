@@ -24,8 +24,6 @@ void TConfigGRpcService::InitService(grpc::ServerCompletionQueue* cq, NYdbGrpc::
 
 void TConfigGRpcService::SetupIncomingRequests(NYdbGrpc::TLoggerPtr logger) {
     using namespace Ydb::Config;
-    using ValidateConfigRequest = ReplaceConfigRequest;
-    using ValidateConfigResponse = ReplaceConfigResponse;
     auto getCounterBlock = CreateCounterCb(Counters_, ActorSystem_);
 
 #ifdef SETUP_BS_METHOD
@@ -57,7 +55,6 @@ void TConfigGRpcService::SetupIncomingRequests(NYdbGrpc::TLoggerPtr logger) {
         nullptr)
 
     SETUP_BS_METHOD(ReplaceConfig, DoReplaceConfig, RLMODE(Rps), CONFIG_REPLACECONFIG, TAuditMode::Modifying(TAuditMode::TLogClassConfig::ClusterAdmin));
-    SETUP_BS_METHOD(ValidateConfig, DoValidateConfig, RLMODE(Rps), CONFIG_VALIDATECONFIG, TAuditMode::NonModifying());
     SETUP_BS_METHOD(FetchConfig, DoFetchConfig, RLMODE(Rps), CONFIG_FETCHCONFIG, TAuditMode::NonModifying());
     SETUP_BOOTSTRAP_CLUSTER_METHOD(BootstrapCluster, DoBootstrapCluster, RLMODE(Rps), CONFIG_BOOTSTRAP, TAuditMode::Modifying(TAuditMode::TLogClassConfig::ClusterAdmin));
 

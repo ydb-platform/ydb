@@ -1650,6 +1650,7 @@ private:
             }
 
             TKqpReadTableFullTextIndexSettings settingsObj = TKqpReadTableFullTextIndexSettings::Parse(settings.Settings().Cast());
+            fullTextProto.SetSorted(settingsObj.IsSorted());
             if (settingsObj.ItemsLimit) {
                 auto itemsLimit = TExprBase(settingsObj.ItemsLimit);
                 if (itemsLimit.Maybe<TCoParameter>()) {

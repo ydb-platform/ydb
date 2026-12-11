@@ -1074,6 +1074,7 @@ message TKqpFullTextSourceSettings {
     optional NKikimrDataEvents.ELockMode LockMode = 22;
     optional uint64 QuerySpanId = 23;
     optional bool MainTableCovered = 24;
+    optional bool Sorted = 25;
 };
 
 message TKqpSysViewSourceSettings {

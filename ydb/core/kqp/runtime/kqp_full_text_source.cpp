@@ -2559,7 +2559,7 @@ private:
     ui64 ProducedItemsCount = 0;                           // Rows already delivered to compute actor
     ui64 MatchedItemsCount = 0;                            // Includes pending lookups and buffered rows
     static constexpr ui64 MatchBatchSize = 256;
-    std::deque<TDocInfoPtr> ResultQueue;                   // Ready-to-deliver document rows
+    std::deque<TDocInfoPtr> ResultQueue;                   // Sorted reads reserve entries before issuing lookups
 
     TActorId PipeCacheId;  // Per-node pipe cache for datashard communication
 
@@ -2719,8 +2719,10 @@ private:
             // source has no pushed limit, and resume as the consumer drains rows.
             YQL_ENSURE(ProducedItemsCount <= MatchedItemsCount);
             const ui64 inFlight = MatchedItemsCount - ProducedItemsCount;
-            YQL_ENSURE(inFlight <= MatchBatchSize);
-            maxMatches = MatchBatchSize - inFlight;
+            // Start with two candidates and grow read-ahead as the consumer drains them.
+            const ui64 window = Settings->GetSorted() ? std::clamp<ui64>(ProducedItemsCount, 2, MatchBatchSize) : MatchBatchSize;
+            YQL_ENSURE(inFlight <= window);
+            maxMatches = window - inFlight;
             if (Limit > 0) {
                 YQL_ENSURE(MatchedItemsCount <= static_cast<ui64>(Limit));
                 maxMatches = std::min<ui64>(maxMatches, Limit - MatchedItemsCount);
@@ -2890,6 +2892,9 @@ private:
             return;
         }
 
+        if (Settings->GetSorted()) {
+            ResultQueue.insert(ResultQueue.end(), docInfos.begin(), docInfos.end());
+        }
         DocsReadingQueue.Enqueue(MainTableReader.Get(), EReadKind_Document, docInfos, 0);
         if (ReadsState.Empty()) {
             NotifyCA();
@@ -3073,6 +3078,8 @@ public:
             Limit = Settings->GetLimit();
         }
 
+        YQL_ENSURE(!Settings->GetSorted() || (IndexTableReader->GetIsCompact() && !UseRowIdAsDocId && !MainTableReader->GetWithRelevance()));
+
         // Plain search with LIMIT likely needs only a few documents, so read in small batches.
         if (Limit > 0 && !MainTableReader->GetWithRelevance() && IndexTableReader->GetIsCompact()) {
             IndexTableReader->SetReadMaxBytes(gFulltextPostingReadMaxBytesWithLimit);
@@ -3149,7 +3156,7 @@ public:
         auto guard = BindAllocator();
         i64 computeBytes = 0;
 
-        while(!ResultQueue.empty()) {
+        while (HasReadyRow()) {
             TDocInfo& documentInfo = ResultQueue.front().GetRef();
             ProducedItemsCount++;
 
@@ -3223,10 +3230,15 @@ public:
             || (Limit > 0 && ProducedItemsCount >= static_cast<ui64>(Limit));
     }
 
+    // Shard replies can arrive out of order. Deliver the ready prefix in posting order.
+    bool HasReadyRow() const {
+        return !ResultQueue.empty() && ResultQueue.front()->IsCovered(MainTableCovered);
+    }
+
     // Send TEvNewAsyncInputDataArrived to the compute actor so it calls
     // GetAsyncInputData().  Coalesced: only one notification in flight at a time.
     void NotifyCA() {
-        if (!PendingNotify && (!ResultQueue.empty() || IsFinished())) {
+        if (!PendingNotify && (HasReadyRow() || IsFinished())) {
             this->Send(ComputeActorId, new TEvNewAsyncInputDataArrived(InputIndex));
             PendingNotify = true;
         }
@@ -3458,7 +3470,7 @@ public:
         ui64 rows = 0;
         ui64 bytes = 0;
         for(size_t i = 0; i < msg.GetRowsCount(); ++i) {
-            if (Limit > 0 && ProducedItemsCount + ResultQueue.size() >= static_cast<ui64>(Limit)) {
+            if (!Settings->GetSorted() && Limit > 0 && ProducedItemsCount + ResultQueue.size() >= static_cast<ui64>(Limit)) {
                 DocsReadingQueue.ClearReadItems(readItems);
                 break;
             }
@@ -3478,7 +3490,9 @@ public:
                 YQL_ENSURE(doc->DocumentNumId == row.at(0).AsValue<TDocId>(), "detected out of order document reading");
             }
             doc->AddRow(row);
-            ResultQueue.push_back(std::move(doc));
+            if (!Settings->GetSorted()) {
+                ResultQueue.push_back(std::move(doc));
+            }
             readItems.PopItem();
         }
 

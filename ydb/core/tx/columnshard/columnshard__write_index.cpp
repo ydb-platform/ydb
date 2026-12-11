@@ -4,8 +4,8 @@
 #include "blobs_action/transaction/tx_draft.h"
 #include "blobs_action/transaction/tx_write_index.h"
 #include "engines/changes/abstract/abstract.h"
+#include "engines/column_engine_logs.h"
 #include "engines/writer/compacted_blob_constructor.h"
-#include "maintenance/move_data/coordinator.h"
 
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/slide_limiter/usage/abstract.h>
@@ -53,7 +53,7 @@ void TColumnShard::Handle(TEvPrivate::TEvWriteIndex::TPtr& ev, const TActorConte
             ev->Get()->SetPutStatus(NKikimrProto::TRYLATER);
             NOlap::TChangesFinishContext context("out of disk space");
             change->Abort(*this, context);
-            MoveDataCoordinator->OnWriteIndexOutOfSpace(*change, ctx);
+            MutableIndexAs<NOlap::TColumnEngineForLogs>().OnChangesFinished(*change, ctx);
             ctx.Schedule(FailActivationDelay, new TEvPrivate::TEvPeriodicWakeup(true));
         } else {
             YDB_LOG_DEBUG_COMP(NActors::NStructuredLog::TLogStack::GetComponent(), "",

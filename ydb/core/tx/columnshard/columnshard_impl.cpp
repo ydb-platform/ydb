@@ -1971,7 +1971,6 @@ STFUNC(TColumnShard::StateWork) {
         HFunc(TEvPrivate::TEvStartCompaction, Handle);
         HFunc(TEvPrivate::TEvMetadataAccessorsInfo, Handle);
         HFunc(TEvMoveData::TEvBatch, Handle);
-        HFunc(TEvMoveData::TEvRetryPortionRewrites, Handle);
         HFunc(TEvMoveData::TEvCheckVacuumCompletion, Handle);
         HFunc(TEvMoveData::TEvRecheckSharedBlobs, Handle);
         HFunc(TEvFindEmptyHistoryIntervals::TEvScanFinished, Handle);

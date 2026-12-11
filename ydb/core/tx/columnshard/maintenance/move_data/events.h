@@ -31,17 +31,6 @@ struct TEvMoveData {
         std::vector<TMoveDataScanPortion> Retry;
     };
 
-    struct TEvRetryPortionRewrites: NActors::TEventLocal<TEvRetryPortionRewrites, TEvColumnShard::EvMoveDataRetryPortionRewrites> {
-        ui64 RequestId;
-        std::vector<ui64> PortionIds;
-
-        TEvRetryPortionRewrites(ui64 requestId, std::vector<ui64>&& ids)
-            : RequestId(requestId)
-            , PortionIds(std::move(ids))
-        {
-        }
-    };
-
     struct TEvCheckVacuumCompletion: NActors::TEventLocal<TEvCheckVacuumCompletion, TEvColumnShard::EvMoveDataCheckVacuumCompletion> {};
 
     struct TEvRecheckSharedBlobs: NActors::TEventLocal<TEvRecheckSharedBlobs, TEvColumnShard::EvMoveDataRecheckSharedBlobs> {};

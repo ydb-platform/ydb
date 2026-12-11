@@ -299,14 +299,14 @@ public:
         }
     }
 
-    using TWriteResolvedCallback = std::function<void(ui64)>;
+    using TPortionAddedCallback = std::function<void(ui64)>;
 
-    void SetOnWriteResolved(TWriteResolvedCallback callback) {
-        OnWriteResolvedCallback = std::move(callback);
+    void SetOnPortionAdded(TPortionAddedCallback callback) {
+        OnPortionAddedCallback = std::move(callback);
     }
 
-    void OnWriteResolved(ui64 portionId) const {
-        if (auto callback = OnWriteResolvedCallback) {
+    void OnPortionAdded(ui64 portionId) const {
+        if (auto callback = OnPortionAddedCallback) {
             callback(portionId);
         }
     }
@@ -316,7 +316,7 @@ public:
 
 private:
     TChangesFinishedCallback OnChangesFinishedCallback;
-    TWriteResolvedCallback OnWriteResolvedCallback;
+    TPortionAddedCallback OnPortionAddedCallback;
     ui64 TabletId;
     std::map<TInstant, std::vector<TPortionInfo::TConstPtr>> CleanupPortions;
     std::shared_ptr<NColumnShard::TShardDataStats> DataStats;

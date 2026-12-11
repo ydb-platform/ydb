@@ -11,9 +11,9 @@ namespace NKikimr::NColumnShard {
 
 class TPortionQueue {
     enum class EState {
-        AwaitingWriteResolution,
+        WaitingForCommit,
         ReadyToRewrite,
-        WaitingForLockRetry,
+        Rewriting,
         WaitingForCleanup,
     };
 
@@ -25,17 +25,21 @@ class TPortionQueue {
 
     THashMap<ui64, TEntry> Entries;
     std::list<ui64> RewriteQueue;
-    size_t WritesAwaitingResolution = 0;
+    size_t PortionsWaitingForCommit = 0;
 
     void WaitForCleanup(TEntry& entry);
 
 public:
     void Add(const NOlap::TPortionInfo::TConstPtr& portion, bool inserted);
-    bool OnWriteResolved(ui64 id);
-    void DeferLocked(const std::vector<ui64>& ids);
-    bool RequeueForRetry(const std::vector<ui64>& ids);
-    void OnRetired(ui64 id);
-    void OnErased(ui64 id);
+    bool OnPortionAdded(ui64 id);
+    void OnRewriteStarted(ui64 id);
+    void OnRewriteFinished(ui64 id);
+    void OnPortionRetired(ui64 id);
+    void OnPortionErased(ui64 id);
+
+    bool OnlyRewriteCandidatesRemain() const {
+        return !RewriteQueue.empty() && RewriteQueue.size() == Entries.size();
+    }
 
     bool HasRewriteCandidates() const {
         return !RewriteQueue.empty();
@@ -47,8 +51,8 @@ public:
         return Entries.empty();
     }
 
-    size_t GetWritesAwaitingResolution() const {
-        return WritesAwaitingResolution;
+    size_t GetWaitingForCommitCount() const {
+        return PortionsWaitingForCommit;
     }
 };
 

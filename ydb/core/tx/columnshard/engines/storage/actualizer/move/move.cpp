@@ -23,20 +23,18 @@ TTieringProcessContext::EAddPortionResult AddPortionToMove(
 
 }   // anonymous namespace
 
-TMoveDataActualizer::TResult TMoveDataActualizer::BuildTasks(
+std::vector<std::shared_ptr<TTTLColumnEngineChanges>> TMoveDataActualizer::BuildTasks(
     TTieringProcessContext& tasks, const std::vector<TPortionInfo::TConstPtr>& batch, const TVersionedIndex& index) {
-    TResult result;
+    std::vector<std::shared_ptr<TTTLColumnEngineChanges>> result;
     for (const auto& portion : batch) {
         const auto status = AddPortionToMove(tasks, portion, index);
-        if (status == TTieringProcessContext::EAddPortionResult::PORTION_LOCKED) {
-            result.LockedPortionIds.push_back(portion->GetPortionId());
-        } else if (status == TTieringProcessContext::EAddPortionResult::TASK_LIMIT_EXCEEDED) {
+        if (status == TTieringProcessContext::EAddPortionResult::TASK_LIMIT_EXCEEDED) {
             break;
         }
     }
     for (const auto& [_, group] : tasks.GetTasks()) {
         for (const auto& task : group) {
-            result.Tasks.push_back(task.GetTask());
+            result.push_back(task.GetTask());
         }
     }
     return result;

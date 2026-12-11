@@ -6,10 +6,12 @@
 #include <ydb/core/protos/tablet.pb.h>
 #include <ydb/core/tx/columnshard/common/blob.h>
 
+#include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
 
 #include <deque>
 #include <optional>
+#include <vector>
 
 namespace NKikimr::NOlap {
 class TColumnEngineChanges;
@@ -42,7 +44,7 @@ private:
         EPhase Phase = EPhase::Inited;
         THashSet<NOlap::TUnifiedBlobId> PendingBlobDeletes;
         TPortionQueue Portions;
-        THashSet<TString> RewriteTaskIds;
+        THashMap<TString, std::vector<ui64>> InFlightRewrites;
         TActorId ScanActor;
         size_t UnclassifiedPortionCount = 0;
         bool VacuumCompleted = false;
@@ -52,7 +54,6 @@ private:
     std::deque<TRequest> Requests;
     std::optional<TRequestState> State;
     bool AllPortionsLoaded = false;
-    ui64 RequestId = 0;
 
     void TryStartNextRequest(const TActorContext& ctx);
     void StartScan(const TActorContext& ctx);
@@ -66,7 +67,8 @@ private:
     void OnChangesFinished(const NOlap::TColumnEngineChanges& changes, const TActorContext& ctx);
     void TryTransitFromProcessingPortions(const TActorContext& ctx);
     void TryFinishAfterVacuum(const TActorContext& ctx);
-    void TryStartPortionRewrites(const TActorContext& ctx);
+    void TryStartPortionRewrites();
+    bool FinishIfYellowStop(const TActorContext& ctx);
 
 public:
     explicit TMoveDataCoordinator(TColumnShard* self)
@@ -84,9 +86,8 @@ public:
     void OnAllPortionsLoaded(const TActorContext& ctx);
     void Stop(const TActorContext& ctx);
     void OnGCTaskFinished(const TActorContext& ctx);
-    void OnWriteIndexOutOfSpace(const NOlap::TColumnEngineChanges& changes, const TActorContext& ctx);
+    void OnShardWakeup();
     void OnVacuumCompleted(const TActorContext& ctx);
-    void OnRetryPortionRewrites(const TEvMoveData::TEvRetryPortionRewrites& retry, const TActorContext& ctx);
     void OnCheckVacuumCompletion(const TActorContext& ctx);
     void TryTransitFromWaitingForSharedBlobs(const TActorContext& ctx);
     void OnBatch(TEvMoveData::TEvBatch::TPtr& ev, const TActorContext& ctx);

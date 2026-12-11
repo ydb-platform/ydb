@@ -22,33 +22,35 @@ TMoveDataCoordinator& TMoveDataCoordinator::Get(TColumnShard& shard) {
 
 void TMoveDataCoordinator::OnChangesFinished(const NOlap::TColumnEngineChanges& changes, const TActorContext& ctx) {
     YDB_LOG_VERIFY(State->Phase == EPhase::ProcessingPortions);
-    if (const auto* ttl = dynamic_cast<const NOlap::TTTLColumnEngineChanges*>(&changes)) {
-        State->RewriteTaskIds.erase(changes.GetTaskIdentifier());
-        if (changes.IsAborted()) {
-            TryStartPortionRewrites(ctx);
-            return;
-        }
-        for (const auto& [address, _] : ttl->GetPortionsToRemove().GetPortions()) {
-            const ui64 id = address.GetPortionId();
-            State->Portions.OnRetired(id);
-        }
-        TryStartPortionRewrites(ctx);
-        TryTransitFromProcessingPortions(ctx);
-    } else if (const auto* cleanup = dynamic_cast<const NOlap::TCleanupPortionsColumnEngineChanges*>(&changes)) {
-        if (changes.IsAborted()) {
-            return;
-        }
-        for (const auto& portion : cleanup->GetPortionsToDrop()) {
-            const ui64 id = portion->GetPortionId();
-            State->Portions.OnErased(id);
-        }
-        TryTransitFromProcessingPortions(ctx);
+    if (FinishIfYellowStop(ctx)) {
+        return;
     }
+    if (!changes.IsAborted()) {
+        if (const auto* ttl = dynamic_cast<const NOlap::TTTLColumnEngineChanges*>(&changes)) {
+            for (const auto& [address, _] : ttl->GetPortionsToRemove().GetPortions()) {
+                State->Portions.OnPortionRetired(address.GetPortionId());
+            }
+        } else if (const auto* cleanup = dynamic_cast<const NOlap::TCleanupPortionsColumnEngineChanges*>(&changes)) {
+            for (const auto& portion : cleanup->GetPortionsToDrop()) {
+                State->Portions.OnPortionErased(portion->GetPortionId());
+            }
+        }
+    }
+
+    auto task = State->InFlightRewrites.find(changes.GetTaskIdentifier());
+    if (task != State->InFlightRewrites.end()) {
+        for (ui64 id : task->second) {
+            State->Portions.OnRewriteFinished(id);
+        }
+        State->InFlightRewrites.erase(task);
+    }
+    TryStartPortionRewrites();
+    TryTransitFromProcessingPortions(ctx);
 }
 
 void TMoveDataCoordinator::TryTransitFromProcessingPortions(const TActorContext& ctx) {
     YDB_LOG_VERIFY(State->Phase == EPhase::ProcessingPortions);
-    if (State->UnclassifiedPortionCount || !State->Portions.Empty()) {
+    if (State->UnclassifiedPortionCount || !State->InFlightRewrites.empty() || !State->Portions.Empty()) {
         ReportProgress();
         return;
     }
@@ -116,7 +118,6 @@ void TMoveDataCoordinator::TryStartNextRequest(const TActorContext& ctx) {
     if (!AllPortionsLoaded || Requests.empty() || State) {
         return;
     }
-    ++RequestId;
     State.emplace();
     State->Request = std::move(Requests.front());
     Requests.pop_front();
@@ -139,7 +140,7 @@ void TMoveDataCoordinator::UnsubscribeFromChanges() {
     if (Self->HasIndex() && !State->Request.Groups.empty()) {
         auto& index = Self->MutableIndexAs<NOlap::TColumnEngineForLogs>();
         index.SetOnChangesFinished({});
-        index.SetOnWriteResolved({});
+        index.SetOnPortionAdded({});
     }
 }
 
@@ -158,9 +159,9 @@ void TMoveDataCoordinator::StartScan(const TActorContext& ctx) {
     index.SetOnChangesFinished([this](const NOlap::TColumnEngineChanges& changes, const TActorContext& ctx) {
         OnChangesFinished(changes, ctx);
     });
-    index.SetOnWriteResolved([this](ui64 portionId) {
-        if (State->Portions.OnWriteResolved(portionId)) {
-            TryStartPortionRewrites(Self->ActorContext());
+    index.SetOnPortionAdded([this](ui64 portionId) {
+        if (!FinishIfYellowStop(Self->ActorContext()) && State->Portions.OnPortionAdded(portionId)) {
+            TryStartPortionRewrites();
         }
     });
     std::vector<TMoveDataScanPortion> portions;
@@ -220,14 +221,14 @@ void TMoveDataCoordinator::OnBatch(TEvMoveData::TEvBatch::TPtr& ev, const TActor
     if (!State->UnclassifiedPortionCount) {
         State->ScanActor = {};
     }
-    TryStartPortionRewrites(ctx);
+    TryStartPortionRewrites();
     TryTransitFromProcessingPortions(ctx);
 }
 
-void TMoveDataCoordinator::OnRetryPortionRewrites(const TEvMoveData::TEvRetryPortionRewrites& retry, const TActorContext& ctx) {
-    if (State && State->Phase == EPhase::ProcessingPortions && retry.RequestId == RequestId &&
-        State->Portions.RequeueForRetry(retry.PortionIds)) {
-        TryStartPortionRewrites(ctx);
+void TMoveDataCoordinator::OnShardWakeup() {
+    if (State && State->Phase == EPhase::ProcessingPortions && !State->ScanActor && State->InFlightRewrites.empty() &&
+        State->Portions.OnlyRewriteCandidatesRemain()) {
+        TryStartPortionRewrites();
     }
 }
 
@@ -286,7 +287,7 @@ void TMoveDataCoordinator::ReportProgress() {
             break;
         case EPhase::ProcessingPortions:
             Self->Counters.GetCSCounters().OnMoveDataGateBlockedByPortions();
-            if (const auto count = State->Portions.GetWritesAwaitingResolution()) {
+            if (const auto count = State->Portions.GetWaitingForCommitCount()) {
                 YDB_LOG_INFO("MoveData gate waits for write resolution", {"tabletId", Self->TabletID()}, {"writesAwaitingResolution", count});
             }
             break;
@@ -297,11 +298,13 @@ void TMoveDataCoordinator::ReportProgress() {
     }
 }
 
-void TMoveDataCoordinator::OnWriteIndexOutOfSpace(const NOlap::TColumnEngineChanges& changes, const TActorContext& ctx) {
-    if (State && State->Phase == EPhase::ProcessingPortions && State->RewriteTaskIds.contains(changes.GetTaskIdentifier())) {
-        Stop(ctx);
-        ReplyAndFinish(NKikimrTabletBase::TEvMoveDataResponse::NotEnoughSpace, ctx);
+bool TMoveDataCoordinator::FinishIfYellowStop(const TActorContext& ctx) {
+    if (!Self->IsAnyChannelYellowStop()) {
+        return false;
     }
+    Stop(ctx);
+    ReplyAndFinish(NKikimrTabletBase::TEvMoveDataResponse::NotEnoughSpace, ctx);
+    return true;
 }
 
 void TMoveDataCoordinator::ReplyAndFinish(NKikimrTabletBase::TEvMoveDataResponse::EStatus status, const TActorContext& ctx) {
@@ -317,8 +320,8 @@ void TMoveDataCoordinator::ReplyAndFinish(NKikimrTabletBase::TEvMoveDataResponse
     }
 }
 
-void TMoveDataCoordinator::TryStartPortionRewrites(const TActorContext& ctx) {
-    if (!State->Portions.HasRewriteCandidates() ||
+void TMoveDataCoordinator::TryStartPortionRewrites() {
+    if (!State->InFlightRewrites.empty() || !State->Portions.HasRewriteCandidates() ||
         !NYDBTest::TControllers::GetColumnShardController()->IsBackgroundEnabled(NYDBTest::ICSController::EBackground::MoveData)) {
         return;
     }
@@ -328,18 +331,20 @@ void TMoveDataCoordinator::TryStartPortionRewrites(const TActorContext& ctx) {
         return;
     }
     auto tasks = index.CreateActualizationContext(Self->DataLocksManager, AppDataVerified().ColumnShardConfig.GetTieringsMemoryLimit());
-    auto result = NOlap::NActualizer::TMoveDataActualizer::BuildTasks(tasks, portions, index.GetVersionedIndex());
-    if (!result.LockedPortionIds.empty()) {
-        State->Portions.DeferLocked(result.LockedPortionIds);
-        static constexpr auto RewriteRetryDelay = TDuration::Seconds(5);
-        ctx.Schedule(RewriteRetryDelay, new TEvMoveData::TEvRetryPortionRewrites(RequestId, std::move(result.LockedPortionIds)));
+    auto rewrites = NOlap::NActualizer::TMoveDataActualizer::BuildTasks(tasks, portions, index.GetVersionedIndex());
+    if (rewrites.empty()) {
+        return;
     }
-    if (!result.Tasks.empty()) {
-        for (const auto& task : result.Tasks) {
-            State->RewriteTaskIds.insert(task->GetTaskIdentifier());
+    for (const auto& task : rewrites) {
+        auto [it, added] = State->InFlightRewrites.emplace(task->GetTaskIdentifier(), std::vector<ui64>{});
+        YDB_LOG_VERIFY(added);
+        for (const auto& portion : task->GetPortionsToAccess()) {
+            const ui64 id = portion->GetPortionId();
+            State->Portions.OnRewriteStarted(id);
+            it->second.push_back(id);
         }
-        Self->StartTtlChanges(std::move(result.Tasks));
     }
+    Self->StartTtlChanges(std::move(rewrites));
 }
 
 }   // namespace NKikimr::NColumnShard

@@ -55,7 +55,6 @@ struct TActualizerSchema {
 struct TRewriteFixture {
     TActualizerSchema Schema{ NOlap::NTest::MakePortionTestIndexInfo() };
     NColumnShard::TPortionQueue Queue;
-    std::vector<ui64> LockedPortionIds;
     std::shared_ptr<NOlap::NDataLocks::TManager> Locks = std::make_shared<NOlap::NDataLocks::TManager>();
     THashMap<ui64, NOlap::TPortionInfo::TPtr> Portions;
     NColumnShard::TEngineLogsCounters Counters;
@@ -73,11 +72,10 @@ struct TRewriteFixture {
         NOlap::NActualizer::TTieringProcessContext tasks(
             512_MB, NOlap::TSaverContext(NOlap::TTestStoragesManager::GetInstance()), Locks, Schema.Index, Counters, Controller);
         auto result = NOlap::NActualizer::TMoveDataActualizer::BuildTasks(tasks, batch, Schema.Index);
-        LockedPortionIds = std::move(result.LockedPortionIds);
-        Queue.DeferLocked(LockedPortionIds);
         std::vector<ui64> ids;
-        for (const auto& change : result.Tasks) {
+        for (const auto& change : result) {
             for (const auto& portion : change->GetPortionsToAccess()) {
+                Queue.OnRewriteStarted(portion->GetPortionId());
                 ids.push_back(portion->GetPortionId());
             }
         }
@@ -130,7 +128,7 @@ Y_UNIT_TEST_SUITE(TMoveDataTest) {
         UNIT_ASSERT(queue.NextBatch(1).empty());
 
         portion->SetCommitSnapshot(NOlap::TSnapshot(1, 1));
-        UNIT_ASSERT(queue.OnWriteResolved(portion->GetPortionId()));
+        UNIT_ASSERT(queue.OnPortionAdded(portion->GetPortionId()));
         const auto batch = queue.NextBatch(1);
         UNIT_ASSERT_VALUES_EQUAL(batch.size(), 1u);
         UNIT_ASSERT(batch.front() == portion);
@@ -145,28 +143,25 @@ Y_UNIT_TEST_SUITE(TMoveDataTest) {
             "move", std::vector<NOlap::TPortionInfo::TConstPtr>{ blocked, erased }, NOlap::NDataLocks::ELockCategory::Actualization);
         const std::vector<ui64> first{ 1 };
         UNIT_ASSERT_VALUES_EQUAL(f.ExtractPortionIds(), first);
-        const auto retryIds = f.LockedPortionIds;
-        UNIT_ASSERT_VALUES_EQUAL(retryIds, (std::vector<ui64>{ 2, 3 }));
-        f.Queue.OnErased(3);
-        f.Queue.OnRetired(1);
+        UNIT_ASSERT(!f.Queue.OnlyRewriteCandidatesRemain());
+        f.Queue.OnPortionErased(3);
+        f.Queue.OnPortionRetired(1);
+        f.Queue.OnRewriteFinished(1);
+        f.Queue.OnPortionErased(1);
         UNIT_ASSERT(f.ExtractPortionIds().empty());
+        UNIT_ASSERT(f.Queue.OnlyRewriteCandidatesRemain());
 
         lock->Release(*f.Locks);
-        const std::vector<ui64> second{ 2 };
         f.AddPortion(4);
-        UNIT_ASSERT(f.Queue.RequeueForRetry(retryIds));
-        const auto batch = f.Queue.NextBatch(2);
-        UNIT_ASSERT_VALUES_EQUAL(batch.size(), 2u);
-        UNIT_ASSERT_VALUES_EQUAL(batch[0]->GetPortionId(), 2u);
-        UNIT_ASSERT_VALUES_EQUAL(batch[1]->GetPortionId(), 4u);
-        f.Queue.OnErased(4);
-        // An aborted attempt reports no retirement.
-        UNIT_ASSERT_VALUES_EQUAL(f.ExtractPortionIds(), second);
-        f.Queue.OnRetired(2);
+        UNIT_ASSERT_VALUES_EQUAL(f.ExtractPortionIds(), (std::vector<ui64>{ 2, 4 }));
+        f.Queue.OnPortionErased(4);
+        f.Queue.OnRewriteFinished(4);
+        f.Queue.OnRewriteFinished(2);
+        UNIT_ASSERT_VALUES_EQUAL(f.ExtractPortionIds(), (std::vector<ui64>{ 2 }));
+        f.Queue.OnPortionRetired(2);
         UNIT_ASSERT(!f.Queue.HasRewriteCandidates());
         UNIT_ASSERT(!f.Queue.Empty());
-        f.Queue.OnErased(1);
-        f.Queue.OnErased(2);
+        f.Queue.OnPortionErased(2);
         UNIT_ASSERT(f.Queue.Empty());
     }
 

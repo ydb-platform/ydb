@@ -14,25 +14,25 @@ void TPortionQueue::Add(const NOlap::TPortionInfo::TConstPtr& portion, bool inse
         return;
     }
     auto& entry = it->second;
-    entry.State = inserted ? EState::AwaitingWriteResolution : EState::ReadyToRewrite;
+    entry.State = inserted ? EState::WaitingForCommit : EState::ReadyToRewrite;
     entry.Portion = portion;
     if (inserted) {
-        ++WritesAwaitingResolution;
+        ++PortionsWaitingForCommit;
     } else {
         entry.Position = RewriteQueue.insert(RewriteQueue.end(), id);
     }
 }
 
-bool TPortionQueue::OnWriteResolved(ui64 id) {
+bool TPortionQueue::OnPortionAdded(ui64 id) {
     auto* entry = Entries.FindPtr(id);
-    if (!entry || entry->State != EState::AwaitingWriteResolution) {
+    if (!entry || entry->State != EState::WaitingForCommit) {
         return false;
     }
     if (entry->Portion->HasRemoveSnapshot()) {
         WaitForCleanup(*entry);
         return false;
     }
-    --WritesAwaitingResolution;
+    --PortionsWaitingForCommit;
     entry->State = EState::ReadyToRewrite;
     entry->Position = RewriteQueue.insert(RewriteQueue.begin(), id);
     return true;
@@ -58,45 +58,38 @@ void TPortionQueue::WaitForCleanup(TEntry& entry) {
     if (entry.State == EState::WaitingForCleanup) {
         return;
     }
-    WritesAwaitingResolution -= entry.State == EState::AwaitingWriteResolution;
+    if (entry.State == EState::WaitingForCommit) {
+        --PortionsWaitingForCommit;
+    }
     if (entry.Position != RewriteQueue.end()) {
         RewriteQueue.erase(entry.Position);
     }
     entry = { EState::WaitingForCleanup, {}, RewriteQueue.end() };
 }
 
-void TPortionQueue::DeferLocked(const std::vector<ui64>& ids) {
-    for (const auto id : ids) {
-        auto& entry = Entries.at(id);
-        YDB_LOG_VERIFY(entry.State == EState::ReadyToRewrite);
-        RewriteQueue.erase(entry.Position);
-        entry.Position = RewriteQueue.end();
-        entry.State = EState::WaitingForLockRetry;
-    }
+void TPortionQueue::OnRewriteStarted(ui64 id) {
+    auto& entry = Entries.at(id);
+    YDB_LOG_VERIFY(entry.State == EState::ReadyToRewrite);
+    RewriteQueue.erase(entry.Position);
+    entry.Position = RewriteQueue.end();
+    entry.State = EState::Rewriting;
 }
 
-bool TPortionQueue::RequeueForRetry(const std::vector<ui64>& ids) {
-    bool requeued = false;
-    const auto first = RewriteQueue.begin();
-    for (const auto id : ids) {
-        auto* entry = Entries.FindPtr(id);
-        if (!entry || entry->State != EState::WaitingForLockRetry) {
-            continue;
-        }
-        entry->Position = RewriteQueue.insert(first, id);
+void TPortionQueue::OnRewriteFinished(ui64 id) {
+    auto* entry = Entries.FindPtr(id);
+    if (entry && entry->State == EState::Rewriting) {
+        entry->Position = RewriteQueue.insert(RewriteQueue.end(), id);
         entry->State = EState::ReadyToRewrite;
-        requeued = true;
     }
-    return requeued;
 }
 
-void TPortionQueue::OnRetired(ui64 id) {
+void TPortionQueue::OnPortionRetired(ui64 id) {
     if (auto* entry = Entries.FindPtr(id)) {
         WaitForCleanup(*entry);
     }
 }
 
-void TPortionQueue::OnErased(ui64 id) {
+void TPortionQueue::OnPortionErased(ui64 id) {
     const auto it = Entries.find(id);
     if (it != Entries.end()) {
         WaitForCleanup(it->second);

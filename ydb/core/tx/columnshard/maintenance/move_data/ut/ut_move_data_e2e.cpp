@@ -287,8 +287,7 @@ private:
         auto previous = Runtime.SetScheduledEventFilter({});
         Runtime.SetScheduledEventFilter(
             [previous](TTestActorRuntimeBase& r, TAutoPtr<IEventHandle>& event, TDuration delay, TInstant& deadline) {
-                if (event->HasEvent() && (dynamic_cast<TEvFindEmptyHistoryIntervals::TEvContinue*>(event->GetBase()) ||
-                                             dynamic_cast<TEvMoveData::TEvRetryPortionRewrites*>(event->GetBase()))) {
+                if (event->HasEvent() && dynamic_cast<TEvFindEmptyHistoryIntervals::TEvContinue*>(event->GetBase())) {
                     return false;
                 }
                 return previous(r, event, delay, deadline);

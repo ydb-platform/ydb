@@ -794,6 +794,7 @@ void TColumnEngineForLogs::AppendPortion(const std::shared_ptr<TPortionInfo>& po
     granule->AppendPortion(portionInfo);
     RegisterPortion(portionInfo);
     SignalCounters.OnPortionAdded((TAppData::TimeProvider->Now() - appendPortionStart));
+    OnPortionAdded(portionInfo->GetPortionId());
 }
 
 void TColumnEngineForLogs::AppendPortion(const std::shared_ptr<TPortionDataAccessor>& portionInfo) {

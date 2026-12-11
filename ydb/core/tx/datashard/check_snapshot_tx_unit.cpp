@@ -2,6 +2,8 @@
 #include "datashard_pipeline.h"
 #include "execution_unit_ctors.h"
 
+#include <ydb/library/table_digest/aggregate.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_DATASHARD
 
 namespace NKikimr {
@@ -66,6 +68,59 @@ public:
         return true;
     }
 
+    bool CheckChecksumCheckpoint(const TOperation::TPtr& op, const NKikimrChangeExchange::TCdcChecksumMetadata& metadata, const TActorContext& ctx) {
+        const auto tableId = TPathId::FromProto(metadata.GetTableId());
+        if (!CheckTable(op, tableId.OwnerId, tableId.LocalPathId)) {
+            return false;
+        }
+
+        using TError = NKikimrTxDataShard::TError;
+        auto reject = [&](TStringBuf reason, TError::EKind kind = TError::BAD_ARGUMENT) {
+            BuildResult(op, NKikimrTxDataShard::TEvProposeTransactionResult::BAD_REQUEST)->AddError(kind, reason);
+            op->Abort(EExecutionUnitKind::FinishPropose);
+            return false;
+        };
+
+        if (op->IsImmediate()) {
+            return reject("A checksum checkpoint requires a planned transaction");
+        }
+        if (!AppData(ctx)->FeatureFlags.GetEnableAsyncReplicationChecksumCheck()) {
+            return reject("Checksum publication is disabled");
+        }
+        if (!NYql::NDigest::TryParseAlgorithm(metadata.GetAlgorithm())) {
+            return reject(TStringBuilder() << "Unsupported checksum algorithm: " << metadata.GetAlgorithm());
+        }
+        if (metadata.GetAlgorithmVersion() != 1) {
+            return reject(TStringBuilder() << "Unsupported checksum algorithm version: " << metadata.GetAlgorithmVersion());
+        }
+
+        const auto& table = *DataShard.GetUserTables().at(tableId.LocalPathId);
+        if (table.IsBackup) {
+            return reject("Cannot publish a checksum for a backup table");
+        }
+        if (table.IsReplicated()) {
+            return reject("Cannot publish a checksum for a replicated table");
+        }
+        if (table.GetTableSchemaVersion() != metadata.GetTableSchemaVersion()) {
+            return reject("Checksum table schema version changed");
+        }
+
+        for (const auto& pathId : metadata.GetStreamPathIds()) {
+            const auto feedId = TPathId::FromProto(pathId);
+            const auto* feed = table.CdcStreams.FindPtr(feedId);
+            if (!feed) {
+                return reject(TStringBuilder() << "Changefeed " << feedId << " does not exist on the checksum table", TError::SCHEME_ERROR);
+            }
+            if (feed->State != NKikimrSchemeOp::ECdcStreamStateReady) {
+                return reject(TStringBuilder() << "Changefeed " << feedId << " is not ready", TError::SCHEME_ERROR);
+            }
+            if (feed->Format != NKikimrSchemeOp::ECdcStreamFormatJson) {
+                return reject(TStringBuilder() << "Changefeed " << feedId << " must use JSON format for checksum publication", TError::SCHEME_ERROR);
+            }
+        }
+        return true;
+    }
+
     EExecutionStatus Execute(TOperation::TPtr op, TTransactionContext&, const TActorContext& ctx) override {
         Y_ENSURE(op->IsSnapshotTx());
         Y_ENSURE(!op->IsAborted());
@@ -81,9 +136,10 @@ public:
 
         const auto& txBody = tx->GetSnapshotTx();
 
-        size_t count = (
-            (size_t)txBody.HasCreateVolatileSnapshot() +
-            (size_t)txBody.HasDropVolatileSnapshot());
+        size_t count = 0;
+        count += txBody.HasChecksumCheckpoint();
+        count += txBody.HasCreateVolatileSnapshot();
+        count += txBody.HasDropVolatileSnapshot();
 
         if (count != 1) {
             BuildResult(op, NKikimrTxDataShard::TEvProposeTransactionResult::BAD_REQUEST)->AddError(
@@ -95,6 +151,9 @@ public:
             return EExecutionStatus::Executed;
         }
 
+        if (txBody.HasChecksumCheckpoint() && !CheckChecksumCheckpoint(op, txBody.GetChecksumCheckpoint().GetMeta(), ctx)) {
+            return EExecutionStatus::Executed;
+        }
         if (txBody.HasCreateVolatileSnapshot()) {
             const auto& params = txBody.GetCreateVolatileSnapshot();
 

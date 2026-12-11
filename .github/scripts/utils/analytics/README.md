@@ -26,7 +26,7 @@ flowchart LR
     jsonl -->|"flush / send"| ydb
   end
   subgraph after [После того как run закончился]
-    cron["collect_analytics_fast.yml, раз в час"] --> exp["export_github_job_metrics.py"]
+    cron["collect_analytics_fast.yml, каждые 30 мин"] --> exp["export_github_job_metrics.py"]
     gh["GitHub REST API"] --> exp
     exp --> ydb
     exp <--> st[("analytics/ci_metrics_state")]
@@ -36,12 +36,12 @@ flowchart LR
 
 1. **Внутри job.** Шаги пишут JSONL и заливают закрытые строки. Так измеряются
    фазы `ya make` — того, чего нет в GitHub API.
-2. **После run.** Тот же hourly job спрашивает у GitHub, сколько шли job и
-   step, и пишет те же колонки. Чтобы не выгружать одно и то же каждый час,
-   крон помнит «до какого момента уже залил» в `analytics/ci_metrics_state`.
-   Это не измерения — дашборд туда не смотрит. В том же job
-   `export_runner_capacity.py` пишет снимок квоты и пула в
-   `analytics/ci_capacity`.
+2. **После run.** Collect-analytics-fast (каждые 30 мин) спрашивает у GitHub
+   REST, сколько шли job и step, и пишет те же колонки. Чтобы не выгружать
+   одно и то же, крон помнит прогресс в `analytics/ci_metrics_state`
+   (`export_cursors` / open / failed). Это не измерения — дашборд туда не
+   смотрит. В том же job `export_runner_capacity.py` пишет снимок квоты и
+   пула в `analytics/ci_capacity`.
 
 Чтобы на дашборде связать фазу с job: у фазы в `labels` лежит
 `parent_span_id = job-456`, у строки этого job в колонке `span_id` то же

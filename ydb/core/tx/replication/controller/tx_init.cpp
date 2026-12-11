@@ -457,6 +457,35 @@ class TController::TTxInit: public TTxBase {
         return true;
     }
 
+    bool LoadChecksumResults(NIceDb::TNiceDb& db) {
+        using T = Schema::ChecksumResults;
+        auto rows = db.Table<T>().Select();
+        if (!rows.IsReady()) {
+            return false;
+        }
+
+        while (!rows.EndOfSet()) {
+            const auto key = std::make_pair(rows.GetValue<T::ReplicationId>(), rows.GetValue<T::TargetId>());
+            const TRowVersion version(rows.GetValue<T::SourceStep>(), rows.GetValue<T::SourceTxId>());
+            auto& checksums = Self->ChecksumStates[key];
+            if (rows.HaveValue<T::ReplicaChecksumTable>()) {
+                checksums.RestoreCheck(version, rows.GetValue<T::ReplicaChecksumTable>());
+            }
+            if (rows.HaveValue<T::Result>()) {
+                checksums.RestoreResult(version, rows.GetValue<T::Result>());
+            }
+            if (!rows.Next()) {
+                return false;
+            }
+        }
+
+        for (auto& [key, checksums] : Self->ChecksumStates) {
+            checksums.PruneResults(key, db);
+        }
+
+        return true;
+    }
+
     inline bool Load(NIceDb::TNiceDb& db) {
         Self->Reset();
         return LoadSysParams(db)
@@ -471,6 +500,7 @@ class TController::TTxInit: public TTxBase {
             && LoadSchemaBarrierWorkers(db)
             && LoadIndexBuildWorkers(db)
             && LoadProcessedSourceOffsets(db)
+            && LoadChecksumResults(db)
             && ForgetTransitionsOfLoadedWorkers(db)
             && MarkCatalogTargetsLate();
     }
@@ -502,11 +532,6 @@ class TController::TTxInit: public TTxBase {
         return true;
     }
 
-    inline bool Load(NTable::TDatabase& toughDb) {
-        NIceDb::TNiceDb db(toughDb);
-        return Load(db);
-    }
-
 public:
     explicit TTxInit(TSelf* self)
         : TTxBase("TxInit", self)
@@ -520,7 +545,9 @@ public:
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         YDB_LOG_CREATE_CONTEXT(TxLogPrefix);
         YDB_LOG_DEBUG_CTX(ctx, "Execute");
-        return Load(txc.DB);
+
+        NIceDb::TNiceDb db(txc.DB);
+        return Load(db);
     }
 
     void Complete(const TActorContext& ctx) override {

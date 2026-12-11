@@ -357,7 +357,7 @@ message TFeatureFlags {
     optional bool EnableHasPredicatesInResourcePoolClassifiers = 303 [default = true];
     optional bool EnableRejectActionInResourcePoolClassifiers = 304 [default = true];
     optional bool EnableMoveWithColumnTableReplace = 305 [default = true];
-    optional bool DisableOldSecrets = 306 [default = false];
+    optional bool DisableOldSecrets = 306 [default = true];
     optional bool EnableKafkaServerlessTransactions = 307 [default = false];
     optional bool EnableGeneratedStored = 308 [default = false];
     optional bool EnableGeneratedVirtual = 309 [default = false];
@@ -548,4 +548,6 @@ message TFeatureFlags {
     // Include resource pools and classifiers in server-side S3 and FS backup/restore.
     optional bool EnableWorkloadManagerBackupRestore = 425 [default = true];
     optional bool DisableScriptExecutionApi = 426 [default = false];
+    optional bool EnableRebuildGlobalSyncIndexes = 427 [default = false];
+    optional bool EnableFulltextRegex = 428 [default = false];
 }

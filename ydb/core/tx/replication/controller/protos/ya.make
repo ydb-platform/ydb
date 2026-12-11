@@ -9,6 +9,7 @@ PEERDIR(
 
 SRCS(
     cdc_target.proto
+    checksum.proto
     schema_barrier.proto
 )
 

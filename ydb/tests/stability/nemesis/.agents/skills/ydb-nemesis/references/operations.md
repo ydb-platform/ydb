@@ -30,15 +30,15 @@ Set NEMESIS_URL to the verified orchestrator URL, without a trailing slash. Thes
 
 ```bash
 curl --fail-with-body --silent --show-error --max-time 15 "$NEMESIS_URL/api/inventory"
-curl --fail-with-body --silent --show-error --max-time 15 "$NEMESIS_URL/api/process_types"
+curl --fail-with-body --silent --show-error --max-time 15 "$NEMESIS_URL/api/faults"
 curl --fail-with-body --silent --show-error --max-time 15 "$NEMESIS_URL/api/scheduler"
-curl --fail-with-body --silent --show-error --max-time 15 "$NEMESIS_URL/api/schedule"
+curl --fail-with-body --silent --show-error --max-time 15 "$NEMESIS_URL/api/operations"
 curl --fail-with-body --silent --show-error --max-time 15 "$NEMESIS_URL/api/problems"
 ```
 
-1. Compare nodes/slots and their ports with the stand. Inventory is built at initialization; investigate degraded inventory or stale mappings before enabling affected faults.
+1. Compare nodes/slots and their ports with the stand. Investigate degraded inventory or stale mappings before enabling affected faults.
 2. Check /api/hosts/health for agent reachability and /api/healthcheck for YDB health. Resolve a blind recovery probe before guarded faults; an empty problems list alone is insufficient.
-3. /api/scheduler is the boundary scheduler. /api/schedule is an independent legacy per-type scheduler. Use one scheduling path for a campaign and inspect both to avoid overlapping injections.
+3. Check /api/scheduler for the active profile and /api/operations for ongoing faults and recovery before starting a campaign.
 4. Select only catalog types appropriate to the requested failure model. A start request with omitted enabled retains the current profile, which initially includes disk, network, and clock faults. Never use an empty start body as a smoke check.
 
 ## Start and observe a bounded campaign
@@ -54,23 +54,20 @@ curl --fail-with-body --silent --show-error --max-time 30 \
 
 1. The API has no campaign-duration field. The caller must enforce the chosen deadline and execute shutdown in a finally/cleanup path, including when the start response times out.
 2. Tablet faults use BYPASS and do not consume the storage failure budget. They are not restricted to the workload's tables by this profile. Use explicit targeting in a reviewed stand adapter when other databases share the cluster.
-3. FULL-guarded faults use separate storage-domain and slot budgets. erasure=none allows no storage-domain failures; compute-slot failures use their own budget. Do not answer a guard rejection with force=true automatically.
-4. For manual actions, use the orchestrator POST /api/hosts/process with type, action, and target. Check supports_manual first. Set target.kind to the catalog's target_kind and copy host and required IDs/ports from the matching inventory entity. Inventory rows do not include kind. See ydb/tests/stability/nemesis/internal/orchestrator/nemesis/chaos_target.py for the target schema. Direct agent POST /api/processes bypasses orchestrator planning/accounting.
-5. Capture /api/hosts/processes before and after each smoke injection. Find new host-local process id values and require status=finished with ret_code=0; inspect type and logs. These process IDs are not the planner execution_id returned by a manual POST. Run smoke injections one at a time; if concurrent identical actions cannot be correlated, record the outcome as unknown. A successful POST means dispatch, not successful execution. On timeout, observe existing processes before retrying.
-6. /api/schedule/history returns only the latest 15 entries. Preserve continuous orchestrator logs and fault timestamps for longer runs; nemesis_metric records describe lifecycle and budget transitions. Monitor /api/problems and /api/scheduler for stuck faults and held leases.
+3. FULL-guarded faults use separate storage-domain and slot budgets. erasure=none allows no storage-domain failures; compute-slot failures use their own budget.
+4. For a manual fault, choose an available type from GET /api/faults and copy a target from `GET /api/targets?type=<name>`. POST /api/operations with type and target. For extract-mode faults, optionally include hold_sec.
+5. Track the returned operation_id in GET /api/operations. Check execution.status and each command result alongside recovery state. On timeout, inspect ongoing operations before retrying. To restore a toggle early, `POST /api/operations/<operation_id>/restore`.
+6. GET /api/history lists recent command deliveries. Preserve continuous orchestrator logs and fault timestamps for longer runs; nemesis_metric records describe lifecycle and budget transitions. Monitor /api/problems and /api/scheduler for stuck faults and held leases.
 
 ## Stop, recover, then stop services
 
-Do both operations while the orchestrator and agents remain alive:
+Stop the scheduler and keep the orchestrator and agents running until recovery completes.
 
 ```bash
 curl --fail-with-body --silent --show-error --max-time 60 -X POST "$NEMESIS_URL/api/scheduler/stop"
-curl --fail-with-body --silent --show-error --max-time 60 \
-  -H 'Content-Type: application/json' --data '{"enabled":false}' \
-  "$NEMESIS_URL/api/schedule/all"
 ```
 
-1. Verify the boundary scheduler is stopped and every legacy schedule disabled. Wait for in-flight actions and extracts; the app-owned recovery probe continues after scheduler stop.
+1. Verify that the scheduler is stopped. Wait for in-flight actions and extracts; the app-owned recovery probe continues after scheduler stop.
 2. Inspect scheduler recovery_probe (tracked, confirming, stuck, blind, faults), failure_budget, host processes, healthcheck, and problems until recovery is confirmed or the experiment's recovery deadline expires. Nonzero tracked/confirming means recovery is pending; blind means health evidence is unavailable. Keep the services alive for pending extracts. Do not clear stuck state or restart the orchestrator merely to erase a held budget.
 3. Request the experiment's time window: POST /api/hosts/warden/start with start_time/end_time Unix seconds (or since/until ISO timestamps), then poll GET /api/hosts/warden/results. Match started_at/completed_at to the new check run. Inspect every check's status, violations, errors, and missing hosts; top-level completed does not mean all checks passed. The default requested window is the last 24 hours, but some log wardens ignore it or filter only by file modification time. Check violation timestamps before attributing them to this campaign.
 4. Run the independent workload/data audit described in experiments.md. Preserve failure evidence and distinguish recovered availability from correct data.
@@ -80,4 +77,4 @@ curl --fail-with-body --silent --show-error --max-time 60 \
    ./ydb/tests/stability/nemesis/nemesis stop --yaml-config-location /absolute/cluster.yaml
    ```
 
-   The current CLI stop disables the legacy scheduler, waits 30 seconds, and stops agents before the orchestrator. It is not a replacement for the explicit two-scheduler drain above. Verify service states on all targeted hosts: the CLI can print a success summary after individual stop warnings. On a custom stand, stop its actual service instead of the installer's fixed service name.
+   The CLI stops the orchestrator first, then the agents. Verify service states on all targeted hosts. On a custom stand, stop its actual service instead of the installer's fixed service name.

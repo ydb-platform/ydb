@@ -2830,9 +2830,6 @@ namespace NKikimr {
                     Db->LoggerID,
                     Db->LogCutterID,
                     Db->SyncLogID,
-                    Hull->GetHullDs()->LogoBlobs,
-                    Hull->GetHullDs()->Blocks,
-                    Hull->GetHullDs()->Barriers,
                     Config,
                     StartupDataSyncBlockedUntilCutLsn);
                 // syncer performes sync recovery

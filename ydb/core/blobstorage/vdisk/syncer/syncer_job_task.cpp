@@ -52,12 +52,10 @@ namespace NKikimr {
                          EJobType type,
                          const TVDiskID &vdisk,
                          const TActorId &service,
-                         const TActorId &sstWriterId,
                          const NSyncer::TPeerSyncState &peerState,
                          const std::shared_ptr<TSjCtx> &ctx)
             : VDiskId(vdisk)
             , ServiceId(service)
-            , SstWriterId(sstWriterId)
             , Type(type)
             , OldSyncState(peerState.SyncState)
             , Current(peerState)
@@ -123,9 +121,6 @@ namespace NKikimr {
         }
 
         TSjOutcome TSyncerJobTask::ContinueInFullRecoveryMode() {
-#ifdef USE_MERGE_FULL_SYNC_SCHEME
-            return ReplyAndDie(TSyncStatusVal::FullRecover);
-#endif
             if (RedirCounter > 3) {
                 return ReplyAndDie(TSyncStatusVal::RedirLoop);
             } else {
@@ -466,10 +461,6 @@ namespace NKikimr {
                 return ReplyAndDie(Current.LastSyncStatus);
             }
             return NextRequest();
-        }
-
-        TSjOutcome TSyncerJobTask::Handle(TEvFullSyncFinished::TPtr& /*ev*/) {
-            return ReplyAndDie(TSyncStatusVal::SyncDone);
         }
 
         TSjOutcome TSyncerJobTask::Terminate(ESyncStatus status) {

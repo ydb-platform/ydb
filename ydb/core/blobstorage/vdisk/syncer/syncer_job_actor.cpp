@@ -98,12 +98,10 @@ namespace NKikimr {
                     return;
                 }
                 // if full sync, notify AnubisRunner about it
-#ifndef USE_MERGE_FULL_SYNC_SCHEME
                 if (Task->IsFullRecoveryTask() && !QuorumCancelled) {
                     TVDiskIdShort vd = Task->VDiskId;
                     ctx.Send(SyncerCtx->AnubisRunnerId, new TEvFullSyncedWith(vd));
                 }
-#endif
                 ctx.Send(NotifyId, new TEvSyncerJobDone(std::move(Task)));
                 Die(ctx);
             }
@@ -527,11 +525,6 @@ namespace NKikimr {
             }
         }
 
-        void Handle(TEvFullSyncFinished::TPtr &ev, const TActorContext &ctx) {
-            TSjOutcome outcome = Task->Handle(ev);
-            Handle(std::move(outcome), ctx);
-        }
-
         void HandleWakeup(const TActorContext &ctx) {
             YDB_LOG_DEBUG_CTX_COMP(ctx, BS_SYNCER, VDISKP(SyncerCtx->VCtx->VDiskLogPrefix, "TSyncerJob: job timed out"));
 
@@ -583,7 +576,6 @@ namespace NKikimr {
             HFunc(TEvBlobStorage::TEvVSyncFullResult, Handle)
             HFunc(TEvBlobStorage::TEvVSyncResult, Handle)
             HFunc(TEvLocalSyncDataResult, Handle)
-            HFunc(TEvFullSyncFinished, Handle)
             HFunc(TEvDrainFullSyncTail, Handle)
             CFunc(TEvSyncToken::EventType, SyncTokenGranted)
             HFunc(TEvAdoptFullSyncTail, Handle)
@@ -604,7 +596,6 @@ namespace NKikimr {
             IgnoreFunc(TEvBlobStorage::TEvVSyncFullResult)
             IgnoreFunc(TEvBlobStorage::TEvVSyncResult)
             IgnoreFunc(TEvLocalSyncDataResult)
-            IgnoreFunc(TEvFullSyncFinished)
             IgnoreFunc(TEvTailAppended)
             IgnoreFunc(TEvTailFragment)
             IgnoreFunc(TEvTailSpoolError)

@@ -97,30 +97,6 @@ namespace NKikimr {
     } // NSyncer
 
     ////////////////////////////////////////////////////////////////////////////
-    // TEvSyncerFullSyncFinished
-    ////////////////////////////////////////////////////////////////////////////
-    struct TEvSyncerFullSyncFinished :
-            public TEventLocal<TEvSyncerFullSyncFinished, TEvBlobStorage::EvSyncerFullSyncFinished>
-    {
-        std::unordered_map<TVDiskID, NSyncer::TPeerSyncState> PeerSyncStates;
-    };
-
-    ////////////////////////////////////////////////////////////////////////////
-    // TEvSyncerFullSyncCancelled
-    ////////////////////////////////////////////////////////////////////////////
-    struct TEvSyncerFullSyncDiskCancelled :
-            public TEventLocal<TEvSyncerFullSyncDiskCancelled, TEvBlobStorage::EvSyncerFullSyncDiskCancelled>
-    {
-        TVDiskID VDiskId;
-        NSyncer::TPeerSyncState PeerSyncState;
-
-        TEvSyncerFullSyncDiskCancelled(const TVDiskID& vdiskId, const NSyncer::TPeerSyncState& peerSyncState)
-            : VDiskId(vdiskId)
-            , PeerSyncState(peerSyncState)
-        {}
-    };
-
-    ////////////////////////////////////////////////////////////////////////////
     // TSyncNeighbors
     ////////////////////////////////////////////////////////////////////////////
     static const ui32 OldSyncerDataSignature = 0x4567FEDC;

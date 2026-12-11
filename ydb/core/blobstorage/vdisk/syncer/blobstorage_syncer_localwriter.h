@@ -55,14 +55,6 @@ namespace NKikimr {
         static void Squeeze(TFreshAppendixBarriers::TVec &vec);
     };
 
-    struct TEvLocalSyncFinished :
-        public TEventLocal<TEvLocalSyncFinished, TEvBlobStorage::EvLocalSyncFinished>
-    {};
-
-    struct TEvFullSyncFinished :
-        public TEventLocal<TEvFullSyncFinished, TEvBlobStorage::EvFullSyncFinished>
-    {};
-
     ////////////////////////////////////////////////////////////////////////////
     // TEvLocalSyncDataResult
     // Hull replies with this message.

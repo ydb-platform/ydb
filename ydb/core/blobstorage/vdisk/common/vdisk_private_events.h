@@ -16,7 +16,6 @@ namespace NKikimr {
             CommitLevel,
             CommitAdvanceLsn,
             CommitReplSst,
-            CommitSyncSst,
         };
 
         EType Type;
@@ -31,7 +30,6 @@ namespace NKikimr {
                 case CommitLevel:      return "CommitLevel";
                 case CommitAdvanceLsn: return "CommitAdvanceLsn";
                 case CommitReplSst:    return "CommitReplSst";
-                case CommitSyncSst:    return "CommitSyncSst";
                 default:               return "<invalid>";
             }
         }

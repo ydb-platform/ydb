@@ -59,7 +59,6 @@ namespace NKikimr {
                 TSyncerJobTask::EFullRecover,
                 TargetVDiskId,
                 TargetActorId,
-                TActorId(),
                 Prior,
                 JobCtx);
             // run task

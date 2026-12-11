@@ -1,10 +1,8 @@
 #include "blobstorage_syncer_scheduler.h"
 #include "blobstorage_syncer_localwriter.h"
 #include "blobstorage_syncer_committer.h"
-#include "index_sst_writer.h"
 #include "syncer_job_task.h"
 #include "syncer_job_actor.h"
-#include "syncer_merger.h"
 #include <ydb/core/blobstorage/vdisk/common/blobstorage_dblogcutter.h>
 #include <ydb/core/blobstorage/vdisk/common/blobstorage_status.h>
 
@@ -214,8 +212,6 @@ namespace NKikimr {
 
         using TSchedulerQueue = TPriorityQueue<TVDiskInfoPtr, TVector<TVDiskInfoPtr>, TGreater>;
 
-        using TPeerSyncStateMap = std::unordered_map<TVDiskID, NSyncer::TPeerSyncState>;
-
         TIntrusivePtr<TSyncerContext> SyncerContext;
         TIntrusivePtr<TBlobStorageGroupInfo> GInfo;
         TIntrusivePtr<TSyncerData> SyncerData;
@@ -231,23 +227,7 @@ namespace NKikimr {
         bool StartupDataSyncDoneReported = false;
         std::shared_ptr<TSjCtx> JobCtx;
 
-        bool FullSyncGatherMode = false;
-        TPeerSyncStateMap GatheredDisksForFullSync;
-        std::unordered_map<TActorId, TPeerSyncStateMap> FullSyncsInProgress;
-
         friend class TActorBootstrapped<TSyncerScheduler>;
-
-        struct TEvPrivate {
-            enum EEv {
-                EvFullSyncGatherTimeout = EventSpaceBegin(TKikimrEvents::ES_PRIVATE),
-                EvEnd
-            };
-            static_assert(EvEnd < EventSpaceEnd(TKikimrEvents::ES_PRIVATE),
-                "expect EvEnd < EventSpaceEnd(TKikimrEvents::ES_PRIVATE)");
-
-            struct TEvFullSyncGatherTimeout :
-                public TEventLocal<TEvFullSyncGatherTimeout, EvFullSyncGatherTimeout> {};
-        };
 
         void ReportStartupDataSyncDone(const TActorContext& ctx) {
             if (!StartupDataSyncDoneReported) {
@@ -332,13 +312,6 @@ namespace NKikimr {
             Schedule(ctx);
         }
 
-        void HandleFullSyncGatherTimeout(TEvPrivate::TEvFullSyncGatherTimeout::TPtr& /*ev*/, const TActorContext& ctx) {
-            Y_VERIFY_S(FullSyncGatherMode, SyncerContext->VCtx->VDiskLogPrefix);
-            FullSyncGatherMode = false;
-            StartFullSyncJob(ctx);
-            Schedule(ctx);
-        }
-
         void ApplyChanges(
                 const TActorContext &ctx,
                 const TVDiskID& vDiskId,
@@ -390,52 +363,11 @@ namespace NKikimr {
             // After a durable baseline, a failed tail handoff can resume at the committed cursor.
             const bool fullRecovery = task.IsFullRecoveryTask() &&
                     (!task.HasCommittedBaseline() || NSyncer::TPeerSyncState::Good(current.LastSyncStatus));
-#ifdef USE_MERGE_FULL_SYNC_SCHEME
-            if (fullRecovery && !task.HasCommittedBaseline()) {
-                YDB_LOG_INFO_CTX(ctx, VDISKP(SyncerContext->VCtx->VDiskLogPrefix, "SyncerScheduler: need full sync for vDiskId# %s", task.VDiskId.ToString().data()));
-
-                GatheredDisksForFullSync[task.VDiskId] = current;
-                if (!FullSyncGatherMode) {
-                    EnterFullSyncGatherMode(ctx);
-                }
-                return;
-            }
-#endif
             if (task.NeedCommit()) {
                 Commit(ctx, task.VDiskId, current, fullRecovery);
             } else {
                 ApplyChanges(ctx, task.VDiskId, current, fullRecovery);
             }
-        }
-
-        void Handle(TEvSyncerFullSyncFinished::TPtr& ev, const TActorContext& ctx) {
-            ActiveActors.Erase(ev->Sender);
-
-            Y_VERIFY_S(FullSyncsInProgress.contains(ev->Sender), SyncerContext->VCtx->VDiskLogPrefix);
-            auto& oldSyncStates = FullSyncsInProgress[ev->Sender];
-
-            for (const auto& [vDiskId, peerSyncState] : ev->Get()->PeerSyncStates) {
-                auto it = oldSyncStates.find(vDiskId);
-                if (it == oldSyncStates.end()) {
-                    continue;
-                }
-
-                YDB_LOG_INFO_CTX(ctx, VDISKP(SyncerContext->VCtx->VDiskLogPrefix, "SyncerScheduler: full sync finished: vDiskId# %s oldSyncState# %s newSyncState# %s", vDiskId.ToString().data(), it->second.SyncState.ToString().data(), peerSyncState.SyncState.ToString().data()));
-
-                if (it->second.SyncState != peerSyncState.SyncState) {
-                    Commit(ctx, vDiskId, peerSyncState, false);
-                } else {
-                    ApplyChanges(ctx, vDiskId, peerSyncState, false);
-                }
-            }
-            FullSyncsInProgress.erase(ev->Sender);
-        }
-
-        void Handle(TEvSyncerFullSyncDiskCancelled::TPtr& ev, const TActorContext& ctx) {
-            const auto vDiskId = ev->Get()->VDiskId;
-            const auto peerSyncState = ev->Get()->PeerSyncState;
-            YDB_LOG_INFO_CTX(ctx, VDISKP(SyncerContext->VCtx->VDiskLogPrefix, "SyncerScheduler: full sync disk cancelled: vDiskId# %s status# %s", vDiskId.ToString().data(), NKikimrVDiskData::TSyncerVDiskEntry::ESyncStatus_Name(peerSyncState.LastSyncStatus).data()));
-            ApplyChanges(ctx, vDiskId, peerSyncState, true);
         }
 
         void Handle(TEvSyncerCommitProxyDone::TPtr &ev, const TActorContext &ctx) {
@@ -452,37 +384,12 @@ namespace NKikimr {
                     jobType,
                     vDiskId,
                     GInfo->GetActorId(info->OrderNumber),
-                    TActorId(),
                     info->Get().PeerSyncState,
                     JobCtx);
             const TActorId aid = ctx.Register(CreateSyncerJob(SyncerContext, std::move(task), ctx.SelfID, CommitterId));
             ActiveActors.Insert(aid, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
 
             YDB_LOG_INFO_CTX(ctx, VDISKP(SyncerContext->VCtx->VDiskLogPrefix, "SyncerScheduler: start sync job: vDiskId# %s", vDiskId.ToString().data()));
-        }
-
-        void StartFullSyncJob(const TActorContext& ctx) {
-            YDB_LOG_INFO_CTX(ctx, VDISKP(SyncerContext->VCtx->VDiskLogPrefix, "SyncerScheduler: start full sync job: %u disks", (ui32)GatheredDisksForFullSync.size()));
-
-            for (const auto& [vDiskId, peerSyncState] : GatheredDisksForFullSync) {
-                YDB_LOG_INFO_CTX(ctx, VDISKP(SyncerContext->VCtx->VDiskLogPrefix, "SyncerScheduler: full sync started: vDiskId# %s syncState# %s", vDiskId.ToString().data(), peerSyncState.SyncState.ToString().data()));
-            }
-
-            auto mergerActor = ctx.Register(CreateIndexMergerActor(SyncerContext, ctx.SelfID, GatheredDisksForFullSync, GInfo));
-            ActiveActors.Insert(mergerActor, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
-
-            FullSyncsInProgress[mergerActor].swap(GatheredDisksForFullSync);
-        }
-
-        void EnterFullSyncGatherMode(const TActorContext &ctx) {
-            while (!SchedulerQueue.empty()) {
-                TVDiskInfoPtr info = SchedulerQueue.top();
-                SchedulerQueue.pop();
-                Y_DEBUG_ABORT_UNLESS(info->Get().PeerSyncState.LastSyncStatus != TSyncStatusVal::Running);
-                StartSyncJob(ctx, info);
-            }
-            FullSyncGatherMode = true;
-            ctx.Schedule(SyncTimeInterval, new TEvPrivate::TEvFullSyncGatherTimeout);
         }
 
         void Schedule(const TActorContext &ctx) {
@@ -586,9 +493,6 @@ namespace NKikimr {
             HFunc(NPDisk::TEvCutLog, Handle)
             HFunc(TEvVGenerationChange, Handle)
             HFunc(TEvents::TEvGone, Handle)
-            HFunc(TEvPrivate::TEvFullSyncGatherTimeout, HandleFullSyncGatherTimeout)
-            HFunc(TEvSyncerFullSyncFinished, Handle)
-            HFunc(TEvSyncerFullSyncDiskCancelled, Handle)
             CFunc(TEvents::TSystem::Wakeup, HandleWakeup)
         )
 

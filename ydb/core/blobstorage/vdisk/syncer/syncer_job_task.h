@@ -141,7 +141,6 @@ namespace NKikimr {
                     EJobType type,
                     const TVDiskID &vdisk,
                     const TActorId &service,
-                    const TActorId &sstWriterId,
                     const NSyncer::TPeerSyncState &peerState,
                     const std::shared_ptr<TSjCtx> &ctx);
             void Output(IOutputStream &str) const;
@@ -150,7 +149,6 @@ namespace NKikimr {
             TSjOutcome Handle(TEvBlobStorage::TEvVSyncResult::TPtr &ev, const TActorId &parentId);
             TSjOutcome Handle(TEvBlobStorage::TEvVSyncFullResult::TPtr &ev, const TActorId &parentId);
             TSjOutcome Handle(TEvLocalSyncDataResult::TPtr &ev);
-            TSjOutcome Handle(TEvFullSyncFinished::TPtr &ev);
             TSjOutcome Terminate(ESyncStatus status);
 
             TSjOutcome WriteLocalData(const TVDiskID& vdisk, TString data, const TSyncState& previous,
@@ -199,8 +197,6 @@ namespace NKikimr {
         public:
             const TVDiskID VDiskId;
             const TActorId ServiceId;
-            // full sync sst writer for a new scheme
-            const TActorId SstWriterId;
 
         private:
             // job type

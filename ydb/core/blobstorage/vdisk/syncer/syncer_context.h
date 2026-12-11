@@ -8,7 +8,6 @@
 #include <ydb/core/blobstorage/vdisk/hulldb/base/hullbase_logoblob.h>
 #include <ydb/core/blobstorage/vdisk/hulldb/base/hullbase_block.h>
 #include <ydb/core/blobstorage/vdisk/hulldb/base/hullbase_barrier.h>
-#include <ydb/core/blobstorage/vdisk/hulldb/generic/hullds_idx.h>
 
 namespace NKikimr {
 
@@ -22,9 +21,6 @@ namespace NKikimr {
         const TActorId LoggerId;
         const TActorId LogCutterId;
         const TActorId SyncLogId;
-        const TIntrusivePtr<TLevelIndex<TKeyLogoBlob, TMemRecLogoBlob>> LevelIndexLogoBlob;
-        const TIntrusivePtr<TLevelIndex<TKeyBlock, TMemRecBlock>> LevelIndexBlock;
-        const TIntrusivePtr<TLevelIndex<TKeyBarrier, TMemRecBarrier>> LevelIndexBarrier;
         const TIntrusivePtr<TVDiskConfig> Config;
         const ui64 StartupDataSyncBlockedUntilCutLsn;
         NMonGroup::TSyncerGroup MonGroup;
@@ -37,9 +33,6 @@ namespace NKikimr {
                 const TActorId &loggerId,
                 const TActorId &logCutterId,
                 const TActorId &syncLogId,
-                TIntrusivePtr<TLevelIndex<TKeyLogoBlob, TMemRecLogoBlob>> levelIndexLogoBlob,
-                TIntrusivePtr<TLevelIndex<TKeyBlock, TMemRecBlock>> levelIndexBlock,
-                TIntrusivePtr<TLevelIndex<TKeyBarrier, TMemRecBarrier>> levelIndexBarrier,
                 TIntrusivePtr<TVDiskConfig> config,
                 ui64 startupDataSyncBlockedUntilCutLsn = 0)
             : VCtx(std::move(vctx))
@@ -50,9 +43,6 @@ namespace NKikimr {
             , LoggerId(loggerId)
             , LogCutterId(logCutterId)
             , SyncLogId(syncLogId)
-            , LevelIndexLogoBlob(levelIndexLogoBlob)
-            , LevelIndexBlock(levelIndexBlock)
-            , LevelIndexBarrier(levelIndexBarrier)
             , Config(std::move(config))
             , StartupDataSyncBlockedUntilCutLsn(startupDataSyncBlockedUntilCutLsn)
             , MonGroup(VCtx->VDiskCounters, "subsystem", "syncer")

@@ -7,7 +7,6 @@
 #include <ydb/core/blobstorage/vdisk/hulldb/compstrat/hulldb_compstrat_selector.h>
 #include <ydb/core/blobstorage/vdisk/hullop/hullcompdelete/blobstorage_hullcompdelete.h>
 #include <ydb/core/blobstorage/vdisk/hulldb/bulksst_add/hulldb_bulksst_add.h>
-#include <ydb/core/blobstorage/vdisk/hulldb/bulksst_add/hulldb_fullsyncsst_add.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_outofspace.h>
 
 #include <type_traits>
@@ -168,8 +167,6 @@ namespace NKikimr {
         typedef ::NKikimr::TAsyncFreshCommitter<TKey, TMemRec> TAsyncFreshCommitter;
         typedef ::NKikimr::TAsyncAdvanceLsnCommitter<TKey, TMemRec> TAsyncAdvanceLsnCommitter;
         typedef ::NKikimr::TAsyncReplSstCommitter<TKey, TMemRec> TAsyncReplSstCommitter;
-        typedef ::NKikimr::TAsyncSyncSstCommitter<TKey, TMemRec> TAsyncSyncSstCommitter;
-        typedef ::NKikimr::TEvAddFullSyncSsts<TKey, TMemRec> TEvAddFullSyncSsts;
 
         using TRunTimeCtx = TLevelIndexRunTimeCtx<TKey, TMemRec>;
         using THullOpUtil = ::NKikimr::THullOpUtil<TKey, TMemRec>;
@@ -1094,43 +1091,6 @@ namespace NKikimr {
             ActiveActors.Insert(aid, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
         }
 
-        void Handle(TEvAddFullSyncSsts::TPtr& ev, const TActorContext& ctx) {
-            auto *msg = ev->Get();
-
-            // put ssts into zero level
-            for (auto& seg : msg->LevelSegments) {
-                RTCtx->LevelIndex->InsertSstAtLevel0(seg, HullDs->HullCtx);
-
-                // Blocks and Barriers have in-memory state derived from them (TBlocksCache and
-                // NBarriers::TMemView) which is normally maintained record by record in PutToFresh;
-                // an sst placed into the level index directly bypasses it.
-                if constexpr (std::is_same_v<TKey, TKeyBarrier>) {
-                    HullDs->Barriers->UpdateMemView(*seg);
-                } else if constexpr (std::is_same_v<TKey, TKeyBlock>) {
-                    // TBlocksCache belongs to THull and is not reachable from here. This path is
-                    // currently dead -- the full sync sst scheme is compiled out, see
-                    // USE_MERGE_FULL_SYNC_SCHEME, and every live full sync flow applies data through
-                    // the skeleton -- and it must not be revived before the blocks cache is refreshed
-                    // too, or the disk would serve writes it has to block and would never learn that
-                    // a tablet has been deleted for good.
-                    Y_DEBUG_ABORT_UNLESS(false, "%s blocks cache is not updated for full sync ssts",
-                        HullDs->HullCtx->VCtx->VDiskLogPrefix.data());
-                }
-            }
-
-            // run full sync sst committer
-            auto committer = std::make_unique<TAsyncSyncSstCommitter>(
-                    HullLogCtx,
-                    HullDbCommitterCtx,
-                    RTCtx->LevelIndex,
-                    ctx.SelfID,
-                    msg->SstWriterId,
-                    std::move(msg->CommitChunks));
-
-            auto aid = ctx.RegisterWithSameMailbox(committer.release());
-            ActiveActors.Insert(aid, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
-        }
-
         // The tail of a level compaction, shared by the job that committed its result and
         // the one that was aborted with nothing to commit: give the token back, return to
         // the idle state and look for the next job. Only a committed job has produced a new
@@ -1186,8 +1146,6 @@ namespace NKikimr {
                     // Replication may add a level-0 SST after the last planned bid. Let the arbiter
                     // re-evaluate this bidder even when no fresh compaction event follows.
                     NotifyDirty(ctx);
-                    break;
-                case THullCommitFinished::CommitSyncSst:
                     break;
                 default:
                     Y_ABORT("Unexpected case");
@@ -1314,7 +1272,6 @@ namespace NKikimr {
             HTemplFunc(THullChange, Handle)
             HTemplFunc(TFreshAppendixCompactionDone, Handle)
             HTemplFunc(TEvAddBulkSst, Handle)
-            HTemplFunc(TEvAddFullSyncSsts, Handle)
             HTemplFunc(TSelected, Handle)
             HFunc(TEvents::TEvPoisonPill, HandlePoison)
             CFunc(TEvBlobStorage::EvPermitGarbageCollection, HandlePermitGarbageCollection)

@@ -866,6 +866,8 @@ void TConsumerActor::ProcessEventQueue() {
     UpdateExternalLockedMessageGroupsIdRequestsQueue.clear();
 
     Storage->ProccessDeadlines();
+    // remove messages expired by retention so that a FIFO group whose first live message is delayed is not readable
+    Storage->Compact();
     LOG_T(
         "Dump NPQLOGPREFIX, afterDeadlinesDump",
         {"afterDeadlinesDump", Storage->DebugString()}
@@ -925,8 +927,6 @@ void TConsumerActor::ProcessEventQueue() {
 
 void TConsumerActor::Persist() {
     LOG_D("Persist");
-
-    Storage->Compact();
 
     auto batch = Storage->ExtractBatch();
     if (batch.Empty()) {

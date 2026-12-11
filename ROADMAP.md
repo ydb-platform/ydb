@@ -66,6 +66,8 @@ We use the following symbols as abbreviations:
 1. ㉗ **SnapshotRW isolation level** (stronger than read-committed; snapshot reads and writes use a consistent snapshot)
 1. ㉗ **CHECKSUM TABLE** (verify data integrity)
 1. ㉗ **Functional (expression-based) secondary indexes** for row tables
+1. ✅ ㉕ Aggregations (GROUP BY statements) spill intermediate state to disk when under memory pressure
+1. 🚧 ㉗ Reduce CPU and RAM usage in queries with aggregations by switching to native vectorized implementation with spilling support
 
 ## Database Core (Tablets, etc)
 1. ✅ ㉔ **Exact Nearest Neighbor Vector Search**

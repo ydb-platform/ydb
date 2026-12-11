@@ -26,7 +26,7 @@ class SimpleTest:
         name = self.get_name()
         sql = (
             R'''
-            CREATE STREAMING QUERY `{query_name}` AS
+            CREATE STREAMING QUERY IF NOT EXISTS `{query_name}` AS
             DO BEGIN
                 {consumer_pragma}
                 '''

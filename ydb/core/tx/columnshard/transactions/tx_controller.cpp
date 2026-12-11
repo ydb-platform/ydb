@@ -32,9 +32,10 @@ ui64 TTxController::GetMemoryUsage() const {
            DeadlineQueue.size() * sizeof(TPlanQueueItem) + (PlanQueue.size() + RunningQueue.size()) * sizeof(TPlanQueueItem);
 }
 
-std::optional<TTxController::TPlanQueueItem> TTxController::GetFirstPlannedTx() const {
+std::optional<NOlap::TSnapshot> TTxController::GetFirstPlannedTx() const {
     if (!RunningQueue.empty()) {
-        return *RunningQueue.begin();
+        const auto& first = *RunningQueue.begin();
+        return NOlap::TSnapshot(first.Step, first.TxId);
     }
     return GetNextTxToExecute();
 }
@@ -263,11 +264,12 @@ THashSet<ui64> TTxController::GetTxs() const {
     return result;
 }
 
-std::optional<TTxController::TPlanQueueItem> TTxController::GetNextTxToExecute() const {
+std::optional<NOlap::TSnapshot> TTxController::GetNextTxToExecute() const {
     if (PlanQueue.empty()) {
         return std::nullopt;
     }
-    return *PlanQueue.begin();
+    const auto& next = *PlanQueue.begin();
+    return NOlap::TSnapshot(next.Step, next.TxId);
 }
 
 TTxController::ITransactionOperator::TPtr TTxController::GetTxOperator(const ui64 txId, ETxOperatorStatus status, const bool optional) const {

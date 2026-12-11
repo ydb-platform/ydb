@@ -2,7 +2,6 @@ import "ydb/public/api/protos/draft/persqueue_error_codes.proto";
 
 import "ydb/public/api/protos/annotations/sensitive.proto";
 
-import "ydb/core/protos/base.proto";
 import "ydb/core/protos/msgbus_kv.proto";
 import "ydb/core/protos/netclassifier.proto";
 import "ydb/core/protos/node_limits.proto";
@@ -34,7 +33,6 @@ message TPartitionMeta {
     optional uint64 EndWriteTimestamp = 5;
     optional uint64 FirstUncompactedOffset = 6; //deprecated
     optional uint64 NextMessageIdDeduplicatorWAL = 7 [default = 1];
-    optional NKikimrProto.TRowVersion LastEmittedHeartbeat = 9;
 }
 
 message TPartitionTxMeta {
@@ -235,6 +233,10 @@ message TPQConfig {
     optional TCloudEventsConfig CloudEventsConfig = 61;
     optional uint64 MinOffset = 63;
     optional uint64 WriteSessionsInitRps = 66 [default = 1000];
+    repeated string GoodBalancers = 67;
+    // Exact incoming authority values, including the port when sent by the client.
+    // Take precedence over GoodBalancers when hostname prefixes are enabled.
+    repeated string TemporaryBalancers = 68;
 }
 
 message TChannelProfile {
@@ -393,6 +395,15 @@ message TPQTabletConfig {
 
     // Source topic config version successfully applied by replication; excludes split/merge progress.
     optional uint64 ReplicatedConfigVersion = 53;
+
+    message TAfterReplicationConfig {
+        optional uint32 MinPartitionCount = 1;
+        optional uint32 MaxPartitionCount = 2;
+        optional TMirrorPartitionConfig MirrorFrom = 3;
+    }
+    // Original source settings from the snapshot identified by ReplicatedConfigVersion.
+    // A present message without MirrorFrom means the source is not a mirror.
+    optional TAfterReplicationConfig AfterReplicationConfig = 54;
 
     optional uint64 CacheSize = 1 [default = 104857600]; //100Mb, per tablet
     optional TPartitionConfig PartitionConfig = 2; //mandatory

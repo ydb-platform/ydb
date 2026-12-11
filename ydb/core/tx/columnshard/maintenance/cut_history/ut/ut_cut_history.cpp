@@ -238,7 +238,7 @@ public:
         UNIT_ASSERT(droppedPath);
         const auto dropStep = SetupSchema(Runtime, Sender, TTestSchema::DropTableTxBody(TableId, 2), 1001);
         for (ui32 i = 0; i < 60 && index.IsGranuleExists(*droppedPath); ++i) {
-            PlanCommit(Runtime, Sender, TPlanStep{ dropStep.Val() + i + 1 }, TSet<ui64>{});
+            AdvanceMediatorTime(Runtime, Sender, dropStep.Val() + i + 1);
             WakeupAndDispatch(1);
         }
         UNIT_ASSERT_C(!index.IsGranuleExists(*droppedPath), "drop must remove the populated path before continuing");
@@ -525,7 +525,7 @@ public:
         }
         UNIT_ASSERT(livePortions);
         ReadStep = TPlanStep{ cleanupStep + 1 };
-        PlanCommit(Runtime, Sender, TabletId, ReadStep, TSet<ui64>{});
+        AdvanceMediatorTime(Runtime, Sender, ReadStep.Val());
         WakeupAndDispatch();
         ui32 obsoletePortions = 0;
         for (ui32 i = 0; i < 60; ++i) {

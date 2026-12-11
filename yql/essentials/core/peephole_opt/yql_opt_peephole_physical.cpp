@@ -3200,10 +3200,111 @@ TExprNode::TPtr ExpandRightOverCons(const TExprNode::TPtr& node, TExprContext& c
     return node;
 }
 
-TExprNode::TPtr ExpandPartitionsByKeys(const TExprNode::TPtr& node, TExprContext& ctx) {
+TExprNode::TPtr ConvertPartitionSequence(TExprNode::TPtr sequence, ETypeAnnotationKind kind, const TExprNode::TPtr& parent, TExprContext& ctx) {
+    const auto pos = sequence->Pos();
+    if (kind == ETypeAnnotationKind::List) {
+        // clang-format off
+        sequence = ctx.Builder(pos)
+            .Callable("Collect")
+                .Add(0, std::move(sequence))
+            .Seal()
+            .Build();
+        // clang-format on
+    }
+    // clang-format off
+    return ctx.Builder(pos)
+        .Callable("Block")
+            .Lambda(0)
+                .Param("parent")
+                .ApplyPartial({}, std::move(sequence))
+                    .WithNode(*parent, "parent")
+                .Seal()
+            .Seal()
+        .Seal().Build();
+    // clang-format on
+}
+
+TExprNode::TPtr ApplyPartitionHandlerToNonEmptyInput(const TExprNode::TPtr& node, TExprNode::TPtr sorted, TExprContext& ctx) {
+    const auto parent = ctx.NewArgument(node->Pos(), "parent");
+    // clang-format off
+    const auto dependsOn = ctx.Builder(node->Pos())
+        .Callable("DependsOn")
+            .Add(0, parent)
+        .Seal().Build();
+    // clang-format on
+    const auto inputKind = node->Head().GetTypeAnn()->GetKind();
+    const TStringBuf sequenceAdapter = inputKind == ETypeAnnotationKind::Flow ? "ToFlow" : "ToStream";
+    const bool handlerReturnsFlow = node->Tail().Tail().GetTypeAnn()->GetKind() == ETypeAnnotationKind::Flow;
+    const TStringBuf handlerAdapter = inputKind != ETypeAnnotationKind::Flow && handlerReturnsFlow ? "FromFlow" : sequenceAdapter;
+    TStringBuf groupAdapter = sequenceAdapter;
+    if (inputKind == ETypeAnnotationKind::List) {
+        // List handlers may iterate their argument repeatedly; the list-backed group cannot yield.
+        groupAdapter = "Collect";
+    }
+    // A single Chopper group starts only after the first input row, without buffering the stream.
+    // clang-format off
+    auto adaptedHandler = ctx.Builder(node->Pos())
+        .Lambda()
+            .Param("group")
+            .Callable(handlerAdapter)
+                .Apply(0, node->Tail())
+                    .With(0)
+                        .Callable(groupAdapter)
+                            .Arg(0, "group")
+                            .Do([&](TExprNodeBuilder& builder) -> TExprNodeBuilder& {
+                                return inputKind == ETypeAnnotationKind::Flow ? builder.Add(1, dependsOn) : builder;
+                            })
+                        .Seal()
+                    .Done()
+                .Seal()
+                .Do([&](TExprNodeBuilder& builder) -> TExprNodeBuilder& {
+                    return handlerAdapter == "FromFlow" ? builder : builder.Add(1, dependsOn);
+                })
+            .Seal()
+        .Seal()
+        .Build();
+    auto result = ctx.Builder(node->Pos())
+        .Apply(*MakeSingleGroupChopper(adaptedHandler, ctx))
+            .With(0)
+                .Callable(sequenceAdapter)
+                    .Add(0, std::move(sorted))
+                    .Add(1, dependsOn)
+                .Seal()
+            .Done()
+        .Seal().Build();
+    // clang-format on
+    return ConvertPartitionSequence(std::move(result), node->GetTypeAnn()->GetKind(), parent, ctx);
+}
+
+TExprNode::TPtr ExpandPartitionsByKeys(const TExprNode::TPtr& node, TExprContext& ctx, TTypeAnnotationContext& types) {
     YQL_CLOG(DEBUG, CorePeepHole) << "Expand " << node->Content();
+    if (types.FixedPartitionsByKeysAndLMapBehavior && !IsDepended(node->Tail().Tail(), node->Tail().Head().Head())) {
+        // An independent handler needs only the emptiness check, not partitioning or sorting.
+        auto handlerBody = node->Tail().TailPtr();
+        if (node->Head().GetTypeAnn()->GetKind() == ETypeAnnotationKind::Stream &&
+            handlerBody->GetTypeAnn()->GetKind() == ETypeAnnotationKind::Flow) {
+            // clang-format off
+            handlerBody = ctx.Builder(node->Pos())
+                .Callable("FromFlow")
+                    .Add(0, std::move(handlerBody))
+                .Seal().Build();
+            // clang-format on
+        }
+        // clang-format off
+        auto handler = ctx.Builder(node->Pos())
+            .Lambda()
+                .Param("item")
+                .Set(std::move(handlerBody))
+            .Seal().Build();
+        auto result = ctx.Builder(node->Pos())
+            .Apply(*MakeFirstRowFlatMap(handler, ctx))
+                .With(0, node->HeadPtr())
+            .Seal().Build();
+        // clang-format on
+        return PreserveConstraints(std::move(result), *node, ctx);
+    }
     const bool isStream = node->Head().GetTypeAnn()->GetKind() == ETypeAnnotationKind::Flow ||
-        node->Head().GetTypeAnn()->GetKind() == ETypeAnnotationKind::Stream;
+                          node->Head().GetTypeAnn()->GetKind() == ETypeAnnotationKind::Stream;
     TExprNode::TPtr sort;
     const auto keyExtractor = node->Child(TCoPartitionsByKeys::idx_KeySelectorLambda);
     const bool isConstKey = !IsDepended(keyExtractor->Tail(), keyExtractor->Head().Head());
@@ -3321,7 +3422,10 @@ TExprNode::TPtr ExpandPartitionsByKeys(const TExprNode::TPtr& node, TExprContext
         }
     }
 
-    return ctx.ReplaceNode(node->Tail().TailPtr(), node->Tail().Head().Head(), std::move(sort));
+    if (!types.FixedPartitionsByKeysAndLMapBehavior) {
+        return ctx.ReplaceNode(node->Tail().TailPtr(), node->Tail().Head().Head(), std::move(sort));
+    }
+    return ApplyPartitionHandlerToNonEmptyInput(node, std::move(sort), ctx);
 }
 
 TExprNode::TPtr ExpandLPartitionsByKeys(const TExprNode::TPtr& node, TExprContext& ctx) {
@@ -3422,15 +3526,17 @@ TExprNode::TPtr ExpandMux(const TExprNode::TPtr& node, TExprContext& ctx) {
     return node;
 }
 
-TExprNode::TPtr ExpandLMapOrShuffleByKeys(const TExprNode::TPtr& node, TExprContext& ctx) {
+TExprNode::TPtr ExpandLMapOrShuffleByKeys(const TExprNode::TPtr& node, TExprContext& ctx, const TTypeAnnotationContext& types) {
     YQL_CLOG(DEBUG, CorePeepHole) << "Expand " << node->Content();
+    const bool guardEmptyInput = types.FixedPartitionsByKeysAndLMapBehavior && !node->IsCallable("ShuffleByKeys");
+    const auto handler = guardEmptyInput ? MakeNonEmptyLMapHandler(node->TailPtr(), ctx) : node->TailPtr();
     // clang-format off
-    return ctx.Builder(node->Pos())
+    auto result = ctx.Builder(node->Pos())
         .Callable("Block")
             .Lambda(0)
                 .Param("parent")
                 .Callable("Collect")
-                    .Apply(0, node->Tail())
+                    .Apply(0, *handler)
                         .With(0)
                             .Callable("Iterator")
                                 .Add(0, node->HeadPtr())
@@ -3444,6 +3550,7 @@ TExprNode::TPtr ExpandLMapOrShuffleByKeys(const TExprNode::TPtr& node, TExprCont
             .Seal()
         .Seal().Build();
     // clang-format on
+    return guardEmptyInput ? PreserveConstraints(std::move(result), *node, ctx) : result;
 }
 
 bool ShouldUseLPartitionsByKeysForWindowsPeepHole(const TTypeAnnotationContext& types) {
@@ -3462,14 +3569,14 @@ bool IsExpandLMapOrShuffleByKeysPromoted(const TTypeAnnotationContext& types) {
 
 TExprNode::TPtr ExpandLMapOrShuffleByKeysAtCommonStage(const TExprNode::TPtr& node, TExprContext& ctx, TTypeAnnotationContext& types) {
     if (IsExpandLMapOrShuffleByKeysPromoted(types)) {
-        return ExpandLMapOrShuffleByKeys(node, ctx);
+        return ExpandLMapOrShuffleByKeys(node, ctx, types);
     }
     return node;
 }
 
 TExprNode::TPtr ExpandLMapOrShuffleByKeysAtFinalStage(const TExprNode::TPtr& node, TExprContext& ctx, TTypeAnnotationContext& types) {
     if (!IsExpandLMapOrShuffleByKeysPromoted(types)) {
-        return ExpandLMapOrShuffleByKeys(node, ctx);
+        return ExpandLMapOrShuffleByKeys(node, ctx, types);
     }
     return node;
 }
@@ -9302,7 +9409,6 @@ struct TPeepHoleRules {
         {"FoldMap", &CleckClosureOnUpperLambdaOverList<2U>},
         {"Fold1Map", &CleckClosureOnUpperLambdaOverList<1U, 2U>},
         {"Chain1Map", &CleckClosureOnUpperLambdaOverList<1U, 2U>},
-        {"PartitionsByKeys", &ExpandPartitionsByKeys},
         {"LPartitionsByKeys", &ExpandLPartitionsByKeys},
         {"DictItems", &MapForOptionalContainer},
         {"DictKeys", &MapForOptionalContainer},
@@ -9367,6 +9473,7 @@ struct TPeepHoleRules {
     };
 
     const TExtPeepHoleOptimizerMap CommonStageExtRules = {
+        {"PartitionsByKeys", &ExpandPartitionsByKeys},
         {"EquiJoin", &ExpandEquiJoin},
         {"SqlIn", &ExpandSqlIn},
         {"Aggregate", &ExpandAggregatePeephole},

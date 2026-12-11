@@ -34,6 +34,7 @@ $launch_times = (
             ROW_NUMBER() OVER (PARTITION BY Db, Version ORDER BY Min(RunId) ASC) AS Run_number_in_version,
             JSON_VALUE(MAX_BY(Info, RunId), "$.ci_version") AS CiVersion,
             JSON_VALUE(MAX_BY(Info, RunId), "$.test_tools_version") AS TestToolsVersion,
+            MAX(JSON_VALUE(Info, "$.ci_launch_url")) AS CiLaunchUrl,
         FROM `perfomance/olap/tests_results`
         WHERE Timestamp >= $start_timestamp
         GROUP BY
@@ -153,6 +154,11 @@ SELECT
         WHEN Db LIKE '%static-node-1.ydb-cluster.com/Root/db%' THEN 'ansible_'
         WHEN Db LIKE '%ydb-vla-dev04-002%' THEN 'oltp-vla-perf1_'
         WHEN Db LIKE '%ydb-vla-dev04-005%' THEN 'oltp-vla-perf2_'
+        -- TPC-C acceptance and the full 2dc cluster share an endpoint.
+        WHEN Db LIKE '%ydb-qa-01-klg-009%' AND FIND(CiLaunchUrl, '&id=tpcc_acceptance&') IS NOT NULL THEN 'acceptance_klg_tpcc_'
+        WHEN Db LIKE '%ydb-qa-01-klg-009%' AND FIND(CiLaunchUrl, '&id=tpcc_regular_flow_2dc_4_2&') IS NOT NULL THEN 'nemesis_2dc_4_2_'
+        WHEN Db LIKE '%ydb-qa-01-klg-028%' THEN 'acceptance_klg_jepsen_'
+        WHEN Db LIKE '%ydb-qa-01-klg-012%' THEN 'acceptance_klg_nemesis_'
         WHEN Db LIKE '%ydb-qa-01-klg-015%' THEN 'oltp-klg-perf3_'
         WHEN Db LIKE '%ydb-qa-01-klg-014%' THEN 'oltp-klg-perf4_'
         WHEN Db LIKE '%ydb-qa-01-klg-022%' THEN 'oltp-klg-perf5_'
@@ -172,6 +178,7 @@ SELECT
 FROM (
     SELECT
         null_template.Db AS Db,  --only from null_template
+        null_template.CiLaunchUrl AS CiLaunchUrl,
         COALESCE(real_data.Kind, null_template.Kind) AS Kind,
         COALESCE(real_data.MaxDuration, null_template.MaxDuration) AS MaxDuration,
         COALESCE(real_data.MeanDuration, null_template.MeanDuration) AS MeanDuration,

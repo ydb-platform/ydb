@@ -4320,15 +4320,16 @@ NKikimrTxDataShard::TError::EKind ConvertErrCode(NMiniKQL::IEngineFlat::EResult 
 Ydb::StatusIds::StatusCode ConvertToYdbStatusCode(NKikimrTxDataShard::TError::EKind);
 
 template <class T>
-void SetStatusError(T &rec,
-                    Ydb::StatusIds::StatusCode status,
-                    const TString &msg,
-                    ui32 severity = NYql::TSeverityIds::S_ERROR)
+auto* SetStatusError(T &rec,
+                     Ydb::StatusIds::StatusCode status,
+                     const TString &msg,
+                     ui32 severity = NYql::TSeverityIds::S_ERROR)
 {
     rec.MutableStatus()->SetCode(status);
     auto *issue = rec.MutableStatus()->AddIssues();
     issue->set_severity(severity);
     issue->set_message(msg);
+    return issue;
 }
 
 void SendViaSession(const TActorId& sessionId,

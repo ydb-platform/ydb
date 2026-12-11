@@ -22,6 +22,8 @@ enum class element_type {
   STRING = '"',    ///< std::string_view
   BOOL = 't',      ///< bool
   NULL_VALUE = 'n', ///< null
+  /// The BIGINT type is for integers that do not fit in 64 bits. It is only present
+  // if you set parser.number_as_string(true).
   BIGINT = 'Z'     ///< std::string_view: big integer stored as raw digit string
 };
 
@@ -90,6 +92,20 @@ public:
    *          Returns INCORRECT_TYPE if the JSON element is not a string.
    */
   inline simdjson_result<std::string_view> get_string() const noexcept;
+
+  #if SIMDJSON_SUPPORTS_CHAR8_T
+  /**
+   * Cast this element to a C++20 UTF-8 string.
+   *
+   * The string is guaranteed to be valid UTF-8.
+   *
+   * @returns A std::u8string_view. The string is stored in the parser and will be invalidated the next time it
+   *          parses a document or when it is destroyed.
+   *          Returns INCORRECT_TYPE if the JSON element is not a string.
+   */
+  inline simdjson_result<std::u8string_view> get_u8string() const noexcept;
+  #endif
+
   /**
    * Cast this element to a signed integer.
    *
@@ -195,7 +211,7 @@ public:
    * Supported types:
    * - Boolean: bool
    * - Number: double, uint64_t, int64_t
-   * - String: std::string_view, const char *
+   * - String: std::string_view, const char *, std::u8string_view (C++20)
    * - Array: dom::array
    * - Object: dom::object
    *
@@ -210,7 +226,7 @@ public:
    * Supported types:
    * - Boolean: bool
    * - Number: double, uint64_t, int64_t
-   * - String: std::string_view, const char *
+   * - String: std::string_view, const char *, std::u8string_view (C++20)
    * - Array: dom::array
    * - Object: dom::object
    *
@@ -240,7 +256,7 @@ public:
    * Supported types:
    * - Boolean: bool
    * - Number: double, uint64_t, int64_t
-   * - String: std::string_view, const char *
+   * - String: std::string_view, const char *, std::u8string_view (C++20)
    * - Array: dom::array
    * - Object: dom::object
    *
@@ -259,7 +275,7 @@ public:
    * Supported types:
    * - Boolean: bool
    * - Number: double, uint64_t, int64_t
-   * - String: std::string_view, const char *
+   * - String: std::string_view, const char *, std::u8string_view (C++20)
    * - Array: dom::array
    * - Object: dom::object
    *
@@ -357,6 +373,22 @@ public:
    * @exception simdjson_error(INCORRECT_TYPE) if the JSON element is not an array
    */
   inline dom::array::iterator end() const noexcept(false);
+
+  /**
+   * Iterate over each element in this array in reverse order.
+   *
+   * @return The beginning of the reverse iteration.
+   * @exception simdjson_error(INCORRECT_TYPE) if the JSON element is not an array
+   */
+  inline dom::array::reverse_iterator rbegin() const noexcept(false);
+
+  /**
+   * Iterate over each element in this array in reverse order.
+   *
+   * @return The end of the reverse iteration.
+   * @exception simdjson_error(INCORRECT_TYPE) if the JSON element is not an array
+   */
+  inline dom::array::reverse_iterator rend() const noexcept(false);
 #endif // SIMDJSON_EXCEPTIONS
 
   /**
@@ -372,7 +404,7 @@ public:
    *         - NO_SUCH_FIELD if the field does not exist in the object
    *         - INCORRECT_TYPE if this is not an object
    */
-  inline simdjson_result<element> operator[](std::string_view key) const noexcept;
+  simdjson_inline simdjson_result<element> operator[](std::string_view key) const noexcept;
 
   /**
    * Get the value associated with the given key.
@@ -387,7 +419,7 @@ public:
    *         - NO_SUCH_FIELD if the field does not exist in the object
    *         - INCORRECT_TYPE if this is not an object
    */
-  inline simdjson_result<element> operator[](const char *key) const noexcept;
+  simdjson_inline simdjson_result<element> operator[](const char *key) const noexcept;
   simdjson_result<element> operator[](int) const noexcept = delete;
 
 
@@ -477,7 +509,7 @@ public:
    * @return The value associated with this field, or:
    *         - NO_SUCH_FIELD if the field does not exist in the object
    */
-  inline simdjson_result<element> at_key(std::string_view key) const noexcept;
+  simdjson_inline simdjson_result<element> at_key(std::string_view key) const noexcept;
 
   /**
    * Get the value associated with the given key in a case-insensitive manner.
@@ -543,6 +575,9 @@ public:
   simdjson_inline simdjson_result<const char *> get_c_str() const noexcept;
   simdjson_inline simdjson_result<size_t> get_string_length() const noexcept;
   simdjson_inline simdjson_result<std::string_view> get_string() const noexcept;
+  #if SIMDJSON_SUPPORTS_CHAR8_T
+  simdjson_inline simdjson_result<std::u8string_view> get_u8string() const noexcept;
+  #endif
   simdjson_inline simdjson_result<int64_t> get_int64() const noexcept;
   simdjson_inline simdjson_result<uint64_t> get_uint64() const noexcept;
   simdjson_inline simdjson_result<double> get_double() const noexcept;
@@ -584,6 +619,8 @@ public:
 
   simdjson_inline dom::array::iterator begin() const noexcept(false);
   simdjson_inline dom::array::iterator end() const noexcept(false);
+  simdjson_inline dom::array::reverse_iterator rbegin() const noexcept(false);
+  simdjson_inline dom::array::reverse_iterator rend() const noexcept(false);
 #endif // SIMDJSON_EXCEPTIONS
 };
 

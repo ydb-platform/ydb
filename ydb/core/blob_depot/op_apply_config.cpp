@@ -9,7 +9,8 @@ namespace NKikimr::NBlobDepot {
         YDB_LOG_DEBUG("TEvApplyConfig",
             {"marker", "BDT15"},
             {"id", GetLogId()},
-            {"msg", ev->Get()->Record});
+            {"txId", ev->Get()->Record.GetTxId()},
+            {"groupId", ev->Get()->Record.GetConfig().GetVirtualGroupId()});
 
         class TTxApplyConfig : public NTabletFlatExecutor::TTransactionBase<TBlobDepot> {
             std::unique_ptr<IEventHandle> Response;

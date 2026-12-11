@@ -1,12 +1,15 @@
 # -*- coding: utf-8 -*-
 
 from dataclasses import dataclass
+import csv
+import json
 
 import pytest
 import yaml
 import yatest
 
 from ydb.tests.functional.ydb_cli.ydb_cli_helpers import BaseCliTestWithDatabase, ydb_bin
+from ydb.tests.library.harness.kikimr_config import KikimrConfigGenerator
 
 
 @dataclass
@@ -251,6 +254,43 @@ def test_reenable_and_disable_do_not_require_layout_migration(tmp_path):
     assert output_config(disabled)["self_management_config"]["enabled"] is False
 
 
+def test_merge_config_for_migration(tmp_path):
+    static = tmp_path / "static.yaml"
+    dynamic = tmp_path / "dynamic.yaml"
+    merged = tmp_path / "merged.yaml"
+    static_settings = {"nameservice_config": {"cluster_uuid": "static-cluster"}}
+    static.write_text(yaml.safe_dump(static_settings), encoding="utf-8")
+    dynamic_config = {
+        "metadata": {"kind": "MainConfig", "cluster": "", "version": 7},
+        "config": {"log_config": {"default_level": 4}, "nameservice_config": {"cluster_uuid": "old-cluster"}},
+    }
+    dynamic.write_text(yaml.safe_dump(dynamic_config), encoding="utf-8")
+    merge = [
+        ydb_bin(), "admin", "cluster", "config", "migration", "merge",
+        "--static-config", str(static), "--dynamic-config", "-", "--output", str(merged),
+    ]
+
+    with dynamic.open("rb") as src:
+        rejected = yatest.common.execute(merge, stdin=src, check_exit_code=False)
+    assert rejected.exit_code == 1
+    assert b"Resolve all conflict markers" in rejected.std_err
+    conflict = merged.read_text(encoding="utf-8")
+    assert f"<<<<<<< {static}" in conflict
+    assert ">>>>>>> <stdin>" in conflict
+    assert "cluster_uuid: static-cluster" in conflict
+    assert "cluster_uuid: old-cluster" in conflict
+
+    # Keep the on-disk cluster identity and carry over only the dynamic settings.
+    del dynamic_config["config"]["nameservice_config"]
+    dynamic.write_text(yaml.safe_dump(dynamic_config), encoding="utf-8")
+    with dynamic.open("rb") as src:
+        yatest.common.execute(merge, stdin=src)
+    assert yaml.safe_load(merged.read_text(encoding="utf-8")) == {
+        "metadata": dynamic_config["metadata"],
+        "config": {**static_settings, **dynamic_config["config"]},
+    }
+
+
 class TestConfigRolloutPreview(BaseCliTestWithDatabase):
     def test_review_tenant_overrides(self, tmp_path):
         draft = tmp_path / "candidate.yaml"
@@ -293,3 +333,113 @@ selector_config:
             "label_sets": [{"tenant": {"type": "COMMON", "value": "/Root/canary"}}],
             "config": {"log_config": {"default_level": 7}},
         }
+
+    def test_legacy_config_dry_run_keeps_active_config(self, tmp_path):
+        execute = self.execute_ydb_cli_command
+        cluster_config = ["admin", "cluster", "config"]
+        legacy_config = ["admin", "config"]
+
+        # Verify the cluster's configuration mode before preparing a V1 change.
+        generated = yaml.safe_load(execute(cluster_config + ["generate"]).stdout)
+        assert generated["metadata"] == {"kind": "MainConfig", "cluster": "", "version": 0}
+        node = self.cluster.nodes[1]
+        nameservice = node.read_node_config()["nameservice_config"]
+        assert generated["config"]["nameservice_config"] == nameservice
+        topology, = nameservice["node"]
+        version = cluster_config + ["version", "--list-nodes"]
+        versions = json.loads(execute(version + ["--format", "json"]).stdout)
+        assert versions == {
+            "v1_nodes_count": 1,
+            "v1_nodes_list": [{
+                "node_id": topology["node_id"], "hostname": topology["host"], "port": topology["port"],
+            }],
+            "v2_nodes_count": 0,
+            "v2_nodes_list": [],
+            "unknown_nodes_count": 0,
+            "unknown_nodes_list": [],
+        }
+        listing = execute(version + ["--format", "csv"]).stdout.splitlines()
+        assert list(csv.DictReader(listing)) == [{
+            "config_version": "v1",
+            "node_id": str(topology["node_id"]),
+            "hostname": topology["host"],
+            "port": str(topology["port"]),
+        }]
+
+        candidate = tmp_path / "config.yaml"
+        overrides = {"yaml_config_enabled": True, "log_config": {"default_level": 4}}
+        rollout = {
+            "metadata": generated["metadata"], "config": overrides, "allowed_labels": {"tenant": {"type": "string"}},
+        }
+        candidate.write_text(yaml.safe_dump(rollout), encoding="utf-8")
+        execute(legacy_config + ["replace", "--filename", str(candidate), "--force"])
+
+        saved = tmp_path / "saved"
+        execute(legacy_config + ["fetch", "--output-directory", str(saved)])
+        active = yaml.safe_load((saved / "dynconfig.yaml").read_text(encoding="utf-8"))
+        assert active["metadata"]["kind"] == "MainConfig"
+        assert active["config"] == overrides
+
+        candidate.write_text(yaml.safe_dump({
+            "metadata": active["metadata"],
+            "config": {**overrides, "log_config": {"default_level": 6}},
+        }), encoding="utf-8")
+        with candidate.open("rb") as src:
+            execute(legacy_config + ["replace", "--filename", "-", "--dry-run"], stdin=src)
+
+        assert yaml.safe_load(execute(legacy_config + ["fetch"]).stdout) == active
+        assert yaml.safe_load(execute(legacy_config + ["fetch", "--strip-metadata"]).stdout) == {
+            "config": overrides, "allowed_labels": rollout["allowed_labels"],
+        }
+
+        # Turn on additional logging temporarily and compare the exported settings with the live resolver.
+        volatile = ["-y", "admin", "volatile-config"]
+        selector = {"description": "debug the canary tenant", "selector": {"tenant": "/Root/canary"},
+                    "config": {"log_config": {"default_level": 7}}}
+        overlay = {"metadata": {**active["metadata"], "kind": "VolatileConfig", "id": 1}, "selector_config": [selector]}
+        candidate.write_text(yaml.safe_dump(overlay), encoding="utf-8")
+        execute(volatile + ["add", "--filename", str(candidate)])
+        execute(volatile + ["fetch", "--all", "--output-directory", str(saved)])
+        backup, = saved.glob("volatile_*.yaml")
+        assert yaml.safe_load(backup.read_text()) == overlay
+        resolve = cluster_config + ["resolve", "--label", "tenant=/Root/canary"]
+        local = yaml.safe_load(execute(resolve + ["--directory", str(saved)]).stdout)
+        live = yaml.safe_load(execute(resolve + ["--from-cluster", "--remote-resolve"]).stdout)
+        assert local == live
+        assert live["config"]["log_config"]["default_level"] == 7
+        execute(volatile + ["drop", "--directory", str(saved)])
+        assert not execute(volatile + ["fetch", "--id", "1"]).stdout
+        restored = yaml.safe_load(execute(resolve + ["--from-cluster"]).stdout)
+        assert restored["config"]["log_config"] == overrides["log_config"]
+
+
+class TestNodeConfigBootstrap(BaseCliTestWithDatabase):
+    @classmethod
+    def get_cluster_configurator(cls):
+        return KikimrConfigGenerator(nodes=1, use_self_management=True, use_config_store=True, simple_config=True)
+
+    def test_prepare_config_for_replacement_node(self, tmp_path):
+        execute = self.execute_ydb_cli_command
+        fetch = ["-y", "admin", "storage", "fetch", "--dedicated-cluster-section"]
+        original = yaml.safe_load(execute(fetch).stdout)
+        config = yaml.safe_load(execute(["admin", "cluster", "config", "fetch"]).stdout)
+        assert config["config"] == original["config"]
+        current_level = original["config"].get("log_config", {}).get("default_level")
+        config["config"].setdefault("log_config", {})["default_level"] = 4 if current_level != 4 else 5
+        candidate = tmp_path / "candidate.yaml"
+        candidate.write_text(yaml.safe_dump(config, sort_keys=False))
+        execute(["-y", "admin", "storage", "replace", "--filename", str(candidate)])
+        published = yaml.safe_load(execute(fetch).stdout)
+        assert published["config"] == config["config"]
+        assert published["metadata"]["version"] == original["metadata"]["version"] + 1
+
+        directory = tmp_path / "new-node"
+        bootstrap = ["-y", "admin", "node", "config", "init", "--config-dir", str(directory)]
+        execute(bootstrap + ["--seed-node", f"localhost:{self.grpc_port()}"])
+        installed = directory / "config.yaml"
+        assert yaml.safe_load(installed.read_text())["config"] == published["config"]
+        assert installed.stat().st_mode & 0o777 == 0o444
+
+        # A replacement can also be prepared offline from the operator's saved config.
+        execute(bootstrap + ["--from-config", str(candidate)])
+        assert installed.read_bytes() == candidate.read_bytes()

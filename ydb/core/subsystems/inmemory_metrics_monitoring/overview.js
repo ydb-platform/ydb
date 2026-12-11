@@ -42,15 +42,59 @@ function entries(id,values){
     $(id).replaceChildren();
     for(const [label,value] of values)$(id).append(text('dt',label),text('dd',value));
 }
+const lineColumns=[
+    {title:'ID',value:r=>r.line.id},
+    {title:'Line',value:r=>r.line.name},
+    {title:'Metrics',value:r=>r.names.join(', ')},
+    {title:'Series',value:r=>r.line.field_count,descending:true},
+    {title:'Labels',value:r=>r.lineLabels},
+    {title:'Frontend',value:r=>r.line.frontend},
+    {title:'Chunks',value:r=>r.line.chunks,descending:true},
+    {title:'State',value:r=>r.state},
+];
+const lineCollator=new Intl.Collator(undefined,{numeric:true});
+let sortColumn=lineColumns[0],sortDirection=1;
+if(poolPage){
+    const header=$('line-head');
+    for(const column of lineColumns){
+        const cell=text('th',''),button=text('button',column.title);
+        cell.scope='col';
+        button.type='button';
+        if(column===sortColumn)cell.setAttribute('aria-sort','ascending');
+        button.addEventListener('click',()=>{
+            if(column===sortColumn)sortDirection=-sortDirection;
+            else sortDirection=column.descending?-1:1;
+            sortColumn=column;
+            header.querySelector('[aria-sort]').removeAttribute('aria-sort');
+            cell.setAttribute('aria-sort',sortDirection===1?'ascending':'descending');
+            drawLines();
+        });
+        cell.append(button);
+        header.append(cell);
+    }
+}
 function drawLines(){
     if(!data)return;
     const needle=$('filter').value.toLowerCase(),rows=document.createDocumentFragment();
     const hideClosed=$('hide-closed').checked;
+    const matches=[];
     for(const line of data.lines){
         if(hideClosed&&line.closed)continue;
         if(selectedLine!==null&&line.id!==selectedLine)continue;
         const names=line.fields.map(field=>field.name),lineLabels=labels(line.labels);
         if(![line.name,...names,lineLabels].join(' ').toLowerCase().includes(needle))continue;
+        const state=(line.closed?'Closed':'Active')+(line.readable?'':' / Unsupported');
+        const match={line,names,lineLabels,state};
+        match.sortValue=sortColumn.value(match);
+        matches.push(match);
+    }
+    matches.sort((a,b)=>{
+        const x=a.sortValue,y=b.sortValue;
+        if((x==='')!==(y===''))return x===''?1:-1;
+        const order=typeof x==='number'?x-y:lineCollator.compare(x,y);
+        return sortDirection*order||a.line.id-b.line.id;
+    });
+    for(const {line,names,lineLabels,state} of matches){
         const key='line-'+line.id,row=document.createElement('tr'),name=text('td',line.name),dot=text('span','');
         dot.className='ymc-dot';dot.style.background=allocation.getColor(key);name.prepend(dot);
         row.addEventListener('pointerenter',()=>allocation.highlight(key));
@@ -60,7 +104,7 @@ function drawLines(){
             const link=text('a',metric);link.href='metrics?'+new URLSearchParams({metric});metrics.append(link);
         }
         row.append(text('td',line.id),name,metrics,text('td',line.field_count),text('td',lineLabels),text('td',line.frontend),
-            text('td',line.chunks),text('td',(line.closed?'Closed':'Active')+(line.readable?'':' / Unsupported')));
+            text('td',line.chunks),text('td',state));
         rows.append(row);
     }
     $('lines').replaceChildren(rows);

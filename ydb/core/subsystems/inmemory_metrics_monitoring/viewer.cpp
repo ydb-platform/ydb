@@ -539,6 +539,9 @@ TString RenderOverviewPage() {
 <link rel='stylesheet' href='../static/metric-chart/chart.css'>
 <style>
 .container.imo-page{width:100%;max-width:none;margin:0;padding:0 12px;box-sizing:border-box}.imo{font:13px/1.4 Arial,sans-serif;color:#30343b;margin:8px 0}.imo header{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.imo #imo-status{margin-left:auto;color:#707985}.imo h2{margin:10px 0}.imo progress{display:block;width:100%;max-width:12em;height:7px;accent-color:#2678bc}.imo td{font-variant-numeric:tabular-nums}.imo a{color:#246da2}.imo button,.imo input,.imo select{font:inherit;padding:3px 7px;border:1px solid #cbd2dc;border-radius:4px;background:white}.imo h3{font-size:14px;margin:14px 0 6px}.imo table{width:100%;border-collapse:collapse}.imo th,.imo td{text-align:left;padding:5px 8px;border-bottom:1px solid #e4e8ee;vertical-align:top}.imo th{background:#f5f7fa}.imo-scroll{overflow:auto}.imo #imo-summary{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}.imo-summary-item{padding:8px 12px;background:#f5f7fa;border:1px solid #e3e7ed;border-radius:5px}.imo dl{display:grid;grid-template-columns:max-content 1fr;gap:4px 16px;margin:8px 0}.imo dd{margin:0;overflow-wrap:anywhere}.imo td a,.imo td small{display:block}.imo td small{color:#626d79;margin-top:3px}.imo-error{color:#a32828!important}.imo-details{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px}.imo-details section{min-width:0}.imo-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}.imo-card{min-width:0;border:1px solid #e3e7ed;border-radius:8px;padding:8px;background:white}.imo-card h3{margin:0 0 6px}.imo-card nav{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px}.imo-card nav a{font-size:12px}@media(max-width:1200px){.imo-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(max-width:800px){.imo-grid{grid-template-columns:1fr}}@media(max-width:700px){.imo-details{grid-template-columns:1fr;gap:0}}
+.imo th button{border:0;background:transparent;padding:0;font:inherit;color:inherit;cursor:pointer;white-space:nowrap}
+.imo th[aria-sort=ascending] button::after{content:'\00a0\2191'}
+.imo th[aria-sort=descending] button::after{content:'\00a0\2193'}
 </style>
 <div class='imo' id='imo-root'>
 <nav><a href='metrics'>Metric viewer</a><span id='imo-back' hidden> / <a href='metrics?page=overview'>Overview</a></span></nav>
@@ -557,7 +560,7 @@ TString RenderOverviewPage() {
 <section><h3>Chunk allocation by storage line</h3><div id='imo-allocation'></div></section>
 <h3>Metric lines</h3><input id='imo-filter' type='search' aria-label='Filter metric lines' placeholder='Filter by metric or labels'>
 <label><input id='imo-hide-closed' type='checkbox'> Hide closed lines</label>
-<div class='imo-scroll'><table aria-label='Metric lines'><thead><tr><th>ID</th><th>Line</th><th>Metrics</th><th>Series</th><th>Labels</th><th>Frontend</th><th>Chunks</th><th>State</th></tr></thead><tbody id='imo-lines'></tbody></table></div>
+<div class='imo-scroll'><table aria-label='Metric lines'><thead><tr id='imo-line-head'></tr></thead><tbody id='imo-lines'></tbody></table></div>
 <p id='imo-empty' hidden>No matching lines.</p>
 </template>
 </div>

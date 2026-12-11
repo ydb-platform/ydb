@@ -38,8 +38,6 @@ private:
 // export thread publishes them.
 class TWriterMetrics final : public TTopicMetricsSource {
 public:
-    using TClock = std::chrono::steady_clock;
-
     // Returns nullptr unless the writer has a name and the driver has a metric registry, and when the
     // driver is stopping. `bufferLimit` is the budget the writer admits messages against.
     static std::shared_ptr<TWriterMetrics> Create(
@@ -71,26 +69,33 @@ public:
         Buffer.MarkDirty();
     }
 
-    // Direct writer, under the session lock: a continuation token is withheld because the budget is exceeded.
-    void OnBufferFull() noexcept {
-        if (BufferWaitStart.load() == TClock::time_point{}) {
+    // Direct writer, under the session lock: a continuation token is withheld (budget exceeded or session
+    // aborting). `tokenIssued`: the application still holds the previous token, so nothing waits.
+    void OnBufferFull(bool tokenIssued) noexcept {
+        if (!tokenIssued && BufferWaitStart.load() == TClock::time_point{}) {
             BufferWaitStart.store(TClock::now());
         }
     }
 
-    // Direct writer, under the session lock: a continuation token is issued.
+    // Direct writer, under the session lock: a continuation token is issued; the withheld interval is recorded
+    // with the next admitted write.
     void OnBufferSpace() noexcept {
         if (const auto start = BufferWaitStart.exchange({}); start != TClock::time_point{}) {
             BufferWaited.store(TClock::now() - start);
         }
     }
 
-    // Producer: an admitted write slept `waited` for budget.
-    void OnBufferWaited(TDuration waited) noexcept {
-        BufferWait.Record(waited.SecondsFloat());
+    // Producer, after each attempt of a blocking Write: `waited` is the sum of its backoff sleeps so far, recorded
+    // when the attempt admitted the write after at least one sleep.
+    void OnBufferWaited(bool admitted, TDuration waited) noexcept {
+        if (admitted && waited != TDuration::Zero()) {
+            BufferWait.Record(waited.SecondsFloat());
+        }
     }
 
 private:
+    using TClock = std::chrono::steady_clock;
+
     class TCounts final : public TNode {
     public:
         explicit TCounts(TWriterMetrics& owner) noexcept
@@ -108,7 +113,7 @@ private:
         void Release() noexcept override;
     };
 
-    // buffer.used.bytes is this writer's contribution to a series that writers with equal labels sum;
+    // buffer.used.bytes gets the writer's budget in use as deltas, taken back when the writer closes;
     // buffer.limit.bytes is an observable gauge of the writer's constant limit.
     class TBuffer final : public TNode {
     public:
@@ -125,7 +130,7 @@ private:
     private:
         bool Export(size_t& budget, bool final) override;
         void Release() noexcept override;
-        bool ExportUsed(double value, size_t& budget, bool final);
+        bool ExportUsed(double value, bool open, size_t& budget, bool final);
 
         const double Limit;
 

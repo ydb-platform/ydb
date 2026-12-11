@@ -166,14 +166,14 @@ public:
         bool Refused = false; // Histogram() returned null, so it is never asked again
     };
 
+    // Any thread, any lock.
+    void MarkSessionErrorsTerminal() noexcept;
+    void RecordSessionError(ESessionErrorRetryDecision decision, EStatus status) noexcept;
+
     // Any thread, any lock. False when the registry cannot observe gauges: no gauge state needs to be kept.
     bool ObservesGauges() const noexcept {
         return GaugeRegistry && !GaugesRefused.load(std::memory_order_relaxed);
     }
-
-    // Any thread, any lock.
-    void MarkSessionErrorsTerminal() noexcept;
-    void RecordSessionError(ESessionErrorRetryDecision decision, EStatus status) noexcept;
 
 protected:
     // `errorName` and `errorDescription` name the session.errors instrument; they have static lifetime.

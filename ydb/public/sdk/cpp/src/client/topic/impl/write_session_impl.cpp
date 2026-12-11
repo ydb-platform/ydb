@@ -1287,11 +1287,15 @@ void TWriteSessionImpl::OnWriteRequestDone(size_t requestMemoryUsage) {
 bool TWriteSessionImpl::TryIssueContinuationTokenImpl() {
     Y_ABORT_UNLESS(Lock.IsLocked());
     if (Aborting || ContinuationTokenIssued || MemoryUsage > Settings.MaxMemoryUsage_) {
-        if (WriterMetrics && !ContinuationTokenIssued) { WriterMetrics->OnBufferFull(); }
+        if (WriterMetrics) {
+            WriterMetrics->OnBufferFull(ContinuationTokenIssued);
+        }
         return false;
     }
     ContinuationTokenIssued = true;
-    if (WriterMetrics) { WriterMetrics->OnBufferSpace(); }
+    if (WriterMetrics) {
+        WriterMetrics->OnBufferSpace();
+    }
     return true;
 }
 
@@ -1647,7 +1651,9 @@ TMemoryUsageChange TWriteSessionImpl::OnMemoryUsageChangedImpl(i64 diff) {
         MemoryUsage -= dec;
     }
     (*Counters->BytesInflightTotal) = MemoryUsage;
-    if (WriterMetrics) { WriterMetrics->AddBufferUsed(diff); }
+    if (WriterMetrics) {
+        WriterMetrics->AddBufferUsed(diff);
+    }
     
     bool nowOk = MemoryUsage <= Settings.MaxMemoryUsage_;
     if (wasOk != nowOk) {
@@ -2355,7 +2361,9 @@ auto TWriteSessionImpl::AbortImpl() -> TPendingWrites {
     if (Aborting.exchange(1)) {
         return {};
     }
-    if (WriterMetrics) { WriterMetrics->OnBufferClosed(); }
+    if (WriterMetrics) {
+        WriterMetrics->OnBufferClosed();
+    }
     LOG_LAZY(DbDriverState->Log, TLOG_DEBUG, LogPrefixImpl() << "Write session: aborting");
     ++ConnectionGeneration;
     Cancel(DescribePartitionContext);

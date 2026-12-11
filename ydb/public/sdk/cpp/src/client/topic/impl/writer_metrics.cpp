@@ -112,14 +112,15 @@ void TWriterMetrics::TCounts::Release() noexcept {
 bool TWriterMetrics::TBuffer::Export(size_t& budget, bool final) {
     // A closed writer, and every writer at the final visit, takes its contribution back from both series.
     const bool open = !final && !Closed.load();
-    const bool done = ExportUsed(open ? static_cast<double>(Used.load()) : 0, budget, final);
+    const bool done = ExportUsed(open ? static_cast<double>(Used.load()) : 0, open, budget, final);
     return ExportGauge(LimitGauge, open, BaseLabels(), NObs::MetricName::kTopicWriterBufferLimitBytes,
         NObs::MetricDescription::kTopicWriterBufferLimitBytes, NObs::MetricUnit::kBytes, budget,
         [limit = Limit] { return std::optional<double>(limit); }) && done;
 }
 
-bool TWriterMetrics::TBuffer::ExportUsed(double value, size_t& budget, bool final) {
-    if (value == UsedPublished || UsedRefused) {
+bool TWriterMetrics::TBuffer::ExportUsed(double value, bool open, size_t& budget, bool final) {
+    // An open writer registers the series even at 0, so that an idle writer publishes a point.
+    if (UsedRefused || (value == UsedPublished && (UsedGauge || !open))) {
         return true;
     }
     if (!UsedGauge) {

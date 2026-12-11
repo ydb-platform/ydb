@@ -11,9 +11,21 @@ import uuid
 
 from ydb.tests.functional.ydb_cli.ydb_cli_helpers import BaseCliTestWithDatabase, ydb_bin
 
+import pexpect
 import yatest
 
 logger = logging.getLogger(__name__)
+
+
+def test_database_config_dry_run_requires_confirmation(tmp_path):
+    config_path = tmp_path / "database.yaml"
+    config_path.write_text("metadata: {kind: DatabaseConfig, database: /Root/db, version: 0}\nconfig: {}\n")
+    args = ["-e", "grpc://127.0.0.1:1", "admin", "cluster", "config", "replace", "--dry-run", "-f", str(config_path)]
+    with pexpect.spawn(ydb_bin(), args, encoding="utf-8", timeout=10) as child:
+        child.expect_exact("[y/N]")
+        child.sendline("n")
+        child.expect(pexpect.EOF)
+    assert child.exitstatus == 1
 
 
 def test_shell_completion_for_topic_and_bridge_commands(tmp_path):

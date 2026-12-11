@@ -5,7 +5,7 @@
 #include <ydb/core/tablet_flat/flat_fwd_conf.h>
 #include <ydb/core/tablet_flat/flat_fwd_sieve.h>
 #include <ydb/core/tablet_flat/flat_part_index_iter_iface.h>
-#include <ydb/core/tablet_flat/flat_sausage_record.h>
+#include <ydb/core/tablet_flat/flat_part_iter.h>
 #include <ydb/core/tablet_flat/flat_writer_blocks.h>
 #include <ydb/core/tablet_flat/shared_cache_pages.h>
 #include <ydb/core/tablet_flat/test/libs/table/test_writer.h>
@@ -36,12 +36,37 @@ namespace {
             return Label_;
         }
 
+        NTable::TPageLocation GetLocation(ui32 pageId) const override {
+            ++LocationReads;
+            return TStorePageCollection::GetLocation(pageId);
+        }
+
+        std::pair<NTable::TPageOffset, NTable::EPage> GetPageOffsetAndType(
+            ui32 pageId) const override
+        {
+            ++OffsetReads;
+            return TStorePageCollection::GetPageOffsetAndType(pageId);
+        }
+
+        NTable::TPageLocation CompleteLocation(
+            ui32 pageId,
+            NTable::TPageOffset offset,
+            NTable::EPage type) const override
+        {
+            ++LocationCompletions;
+            return TStorePageCollection::CompleteLocation(pageId, offset, type);
+        }
+
+        mutable size_t LocationReads = 0;
+        mutable size_t OffsetReads = 0;
+        mutable size_t LocationCompletions = 0;
+
     private:
         const TLogoBlobID Label_;
     };
 
     struct TReadFixture {
-        TReadFixture()
+        explicit TReadFixture(bool v1 = false, bool separateIndex = false)
             : Seat(1, TAutoPtr<ITransaction>(new TReadTransaction))
             , Env(Cache, Seat)
         {
@@ -52,6 +77,15 @@ namespace {
             conf.Group(0).PageSize = 128;
             conf.SmallEdge = 8;
             conf.LargeEdge = 128;
+            if (v1) {
+                conf.WriteBTreeIndexV1 = true;
+                conf.WriteBTreeIndexV2 = false;
+            }
+            if (separateIndex) {
+                conf.Layout.SeparateDescriptorCollection = true;
+                conf.Layout.KeyIndexInDescriptor = true;
+                conf.Group(0).PageRows = 1;
+            }
             NTable::NTest::TPartCook cook(layout, conf);
             for (ui32 key : xrange(32)) {
                 cook.AddN(key, TString(32, 'x'));
@@ -116,60 +150,6 @@ namespace {
 } // namespace
 
 Y_UNIT_TEST_SUITE(TLegacyPageReadEnv) {
-    Y_UNIT_TEST(IndexedCollectionKeepsPagesAcrossGrowthAndRemovesStalePageOnce) {
-        constexpr ui32 PageCount = 512;
-        NPageCollection::TRecord record(0);
-        record.Push(TLogoBlobID(1, 1, 1, 1, PageCount, 1));
-        for (ui32 page : xrange(PageCount)) {
-            const auto pageId = record.Push(ui32(EPage::DataPage), { "p", 1 });
-            UNIT_ASSERT_VALUES_EQUAL(pageId, page);
-        }
-        auto raw = record.Finish();
-        const NPageCollection::TLargeGlobId largeGlobId(0, TLogoBlobID(1, 1, 1, 1, raw.size(), 0));
-        auto descriptor =
-            MakeIntrusiveConst<NPageCollection::TPageIndexCollection>(largeGlobId, std::move(raw));
-        auto collection = MakeIntrusive<TPrivatePageCache::TPageCollection>(std::move(descriptor));
-        collection->SetCacheMode(ECacheMode::TryKeepInMemory);
-        UNIT_ASSERT_VALUES_EQUAL(collection->GetCacheMode(), ECacheMode::TryKeepInMemory);
-        TPrivatePageCache cache;
-        cache.AddPageCollection(collection);
-
-        const auto last = collection->GetLocation(PageCount - 1);
-        auto stale = TSharedPageRef::MakePrivate(TSharedData::Copy("p", 1));
-        cache.AddPage(last.Offset, last.Size, stale, collection.Get());
-        const auto* lastPage = collection->FindPage(last.Offset);
-        UNIT_ASSERT(lastPage);
-
-        const auto regular = TSharedPageRef::MakePrivate(TSharedData::Copy("p", 1));
-        for (ui32 id : xrange(PageCount - 1)) {
-            const auto location = collection->GetLocation(id);
-            cache.AddPage(location.Offset, location.Size, regular, collection.Get());
-        }
-        UNIT_ASSERT_VALUES_EQUAL(collection->FindPage(last.Offset), lastPage);
-        UNIT_ASSERT_VALUES_EQUAL(cache.GetStats().SharedBodyBytes, PageCount);
-        ui32 iterated = 0;
-        for (const auto& page : collection->GetPages()) {
-            UNIT_ASSERT_VALUES_EQUAL(collection->FindPage(page->Offset), page.Get());
-            ++iterated;
-        }
-        UNIT_ASSERT_VALUES_EQUAL(iterated, PageCount);
-
-        const auto& handle = stale.GetHandle();
-        handle->UnUse();
-        stale.UnUse();
-        UNIT_ASSERT_VALUES_EQUAL(handle->UseCount(), 0);
-        UNIT_ASSERT(handle->TryDrop());
-        UNIT_ASSERT(!cache.TryGetPage(last.Offset, collection.Get()));
-        UNIT_ASSERT(!collection->FindPage(last.Offset));
-        UNIT_ASSERT_VALUES_EQUAL(cache.GetStats().SharedBodyBytes, PageCount - 1);
-        UNIT_ASSERT(!cache.TryGetPage(last.Offset, collection.Get()));
-        UNIT_ASSERT_VALUES_EQUAL(cache.GetStats().SharedBodyBytes, PageCount - 1);
-
-        cache.DropPageCollection(collection.Get());
-        UNIT_ASSERT(collection->GetPages().begin() == collection->GetPages().end());
-        UNIT_ASSERT_VALUES_EQUAL(cache.GetStats().SharedBodyBytes, 0);
-    }
-
     Y_UNIT_TEST(BackendSupportsPrebootSeatsAndSynchronousFrames) {
         THolder<TPrivatePageCache> cache;
         TPrivatePageCacheBackend backend(cache);
@@ -784,7 +764,7 @@ Y_UNIT_TEST_SUITE(TLegacyPageReadEnv) {
         }
         UNIT_ASSERT(pageCache.ProcessLoadedPages(result, false) == EPageResultStatus::Ready);
         UNIT_ASSERT(pageCache.AdoptLoadedPages(f.Seat, &result));
-        const auto& pinned = f.Seat.Pinned.at(collection->Id);
+        const auto& pinned = f.Seat.GetPinnedPages().at(collection->Id);
         const auto* bytes = pinned.at(f.Locations[0].Offset).PinnedBody.data();
         NSharedCache::TEvUpdated update;
         update.DroppedPages[collection->Id] = { f.Locations[0].Offset, f.Locations[2].Offset };
@@ -870,7 +850,7 @@ Y_UNIT_TEST_SUITE(TLegacyPageReadEnv) {
         UNIT_ASSERT_VALUES_EQUAL(stats.SharedBodyBytes, regularLocation.Size + stickyLocation.Size);
         UNIT_ASSERT_VALUES_EQUAL(stats.StickyBytes, stickyLocation.Size);
         UNIT_ASSERT_VALUES_EQUAL(stats.TryKeepInMemoryBytes, 0);
-        UNIT_ASSERT(f.Seat.Pinned.empty());
+        UNIT_ASSERT(f.Seat.GetPinnedPages().empty());
     }
 
     Y_UNIT_TEST(BackendIgnoresRemovedCollectionsBeforeCheckingErrors) {
@@ -918,8 +898,9 @@ Y_UNIT_TEST_SUITE(TLegacyPageReadEnv) {
         UNIT_ASSERT(!backend.AdoptLoadedPages(f.Seat, nullptr));
         UNIT_ASSERT(backend.AdoptLoadedPages(f.Seat, &result));
         UNIT_ASSERT(!result.Pages.front().Page);
-        UNIT_ASSERT_VALUES_EQUAL(f.Seat.Pinned.at(collection->Id).size(), 1);
-        UNIT_ASSERT(f.Seat.Pinned.at(collection->Id).at(location.Offset).PinnedBody.data() == bytes);
+        const auto& pinned = f.Seat.GetPinnedPages().at(collection->Id);
+        UNIT_ASSERT_VALUES_EQUAL(pinned.size(), 1);
+        UNIT_ASSERT(pinned.at(location.Offset).PinnedBody.data() == bytes);
         UNIT_ASSERT(backend.AdoptLoadedPages(f.Seat, nullptr));
         backend.ReleasePins(f.Seat);
         UNIT_ASSERT(!backend.AdoptLoadedPages(f.Seat, nullptr));
@@ -948,7 +929,7 @@ Y_UNIT_TEST_SUITE(TLegacyPageReadEnv) {
         UNIT_ASSERT_VALUES_EQUAL(f.Env.GetStats().NewlyPinnedBytes, location.Size);
 
         auto* collection = f.Part->PageCollections[f.Part->DataSlot({})].Get();
-        UNIT_ASSERT_VALUES_EQUAL(f.Seat.Pinned.at(collection->Id).size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(f.Seat.GetPinnedPages().at(collection->Id).size(), 1);
         f.Cache.DropPage(location.Offset, collection);
         TPageCollectionReadEnv retry(f.Cache, f.Seat);
         NTable::IPages& retryPages = retry;
@@ -956,6 +937,178 @@ Y_UNIT_TEST_SUITE(TLegacyPageReadEnv) {
         UNIT_ASSERT_VALUES_EQUAL(retry.GetStats().NewlyPinnedPages, 0);
         UNIT_ASSERT_VALUES_EQUAL(retry.GetStats().NewlyPinnedBytes, 0);
         UNIT_ASSERT_VALUES_EQUAL(owner.GetHandle()->GetFrequency(), pinnedFrequency);
+    }
+
+    Y_UNIT_TEST(ClearPinsAllowsRepinningInTheSameEnvironment) {
+        TReadFixture f;
+        const auto& location = f.Locations.front();
+        auto owner = f.Load(location);
+        const auto* bytes = TPinnedPageRef(owner).GetData().data();
+        NTable::IPages& pages = f.Env;
+        const auto* first = pages.TryGetPage(f.Part.Get(), location, {});
+        UNIT_ASSERT(first);
+        UNIT_ASSERT(first->data() == bytes);
+        UNIT_ASSERT_VALUES_EQUAL(f.Env.GetStats().NewlyPinnedPages, 1);
+        UNIT_ASSERT_VALUES_EQUAL(f.Env.GetStats().NewlyPinnedBytes, location.Size);
+
+        f.Seat.ClearPins();
+        UNIT_ASSERT(f.Seat.GetPinnedPages().empty());
+        const auto* repinned = pages.TryGetPage(f.Part.Get(), location, {});
+        UNIT_ASSERT(repinned);
+        UNIT_ASSERT(repinned->data() == bytes);
+        UNIT_ASSERT_VALUES_EQUAL(repinned->size(), location.Size);
+        UNIT_ASSERT_VALUES_EQUAL(f.Env.GetStats().NewlyPinnedPages, 2);
+        UNIT_ASSERT_VALUES_EQUAL(f.Env.GetStats().NewlyPinnedBytes, 2 * location.Size);
+        UNIT_ASSERT_VALUES_EQUAL(f.Env.GetStats().ToLoadPages, 0);
+
+        const auto& collection = f.Part->PageCollections[f.Part->DataSlot({})];
+        const auto& pinned = f.Seat.GetPinnedPages().at(collection->Id);
+        UNIT_ASSERT_VALUES_EQUAL(pinned.size(), 1);
+        UNIT_ASSERT(&pinned.at(location.Offset).PinnedBody == repinned);
+    }
+
+    Y_UNIT_TEST(V1ReadsResolveFullLocationsOnlyOnMiss) {
+        TReadFixture f(true);
+        const auto& meta = f.Part->IndexPages.GetBTree({});
+        UNIT_ASSERT(meta.HasRootV1());
+        UNIT_ASSERT(!meta.HasRootV2());
+        UNIT_ASSERT(meta.LevelCount() > 0);
+
+        const ui32 indexSlot = f.Part->IndexSlot({});
+        const ui32 dataSlot = f.Part->DataSlot({});
+        UNIT_ASSERT_VALUES_EQUAL(indexSlot, dataSlot);
+        auto* indexCollection = f.Part->PageCollections[indexSlot].Get();
+        const auto& descriptor =
+            *CheckedCast<const TReadPageCollection*>(indexCollection->PageCollection.Get());
+
+        auto checkRequest = [&](const TLogoBlobID& id, const NTable::TPageLocation& expected) {
+            const auto requests = f.Env.ObtainToLoad();
+            UNIT_ASSERT_VALUES_EQUAL(requests.size(), 1);
+            const auto& locations = requests.at(id);
+            UNIT_ASSERT_VALUES_EQUAL(locations.size(), 1);
+            UNIT_ASSERT(locations.front().Offset == expected.Offset);
+            UNIT_ASSERT(locations.front().Type == expected.Type);
+            UNIT_ASSERT_VALUES_EQUAL(locations.front().Size, expected.Size);
+            UNIT_ASSERT_VALUES_EQUAL(locations.front().Crc32, expected.Crc32);
+        };
+
+        auto checkReads = [&](size_t offsetReads, size_t completions) {
+            UNIT_ASSERT_VALUES_EQUAL(descriptor.OffsetReads, offsetReads);
+            UNIT_ASSERT_VALUES_EQUAL(descriptor.LocationCompletions, completions);
+            UNIT_ASSERT_VALUES_EQUAL(descriptor.LocationReads, 0);
+        };
+
+        const auto rootLocation = f.Source->Store->GetPageLocation(indexSlot, meta.RootV1PageId());
+        NTable::TPartGroupRowIter coldIndex(f.Part.Get(), &f.Env, {});
+        UNIT_ASSERT(coldIndex.Seek(0) == NTable::EReady::Page);
+        checkRequest(indexCollection->Id, rootLocation);
+        checkReads(1, 1);
+
+        NTable::IPages& pages = f.Env;
+        UNIT_ASSERT_EXCEPTION_CONTAINS(
+            pages.TryGetPageById(f.Part.Get(), meta.RootV1PageId(), {}), yexception,
+            "is requested as a data page");
+        UNIT_ASSERT(f.Env.ObtainToLoad().empty());
+        checkReads(2, 2);
+
+        for (ui32 id : xrange(f.Source->Store->PageCollectionPagesCount(dataSlot))) {
+            const auto type = f.Source->Store->GetPageType(dataSlot, id);
+            if (NTable::NPage::IsIndexPage(type) || type == NTable::EPage::DataPage) {
+                const auto location = f.Source->Store->GetPageLocation(dataSlot, id);
+                auto owner = TSharedPageRef::MakePrivate(
+                    *f.Source->Store->GetPage(dataSlot, location.Offset));
+                f.Cache.AddPage(location.Offset, location.Size, owner, indexCollection);
+            }
+        }
+
+        NTable::TPartGroupRowIter warm(f.Part.Get(), &f.Env, {});
+        UNIT_ASSERT(warm.Seek(0) == NTable::EReady::Data);
+        UNIT_ASSERT_VALUES_EQUAL(warm.GetRowId(), 0);
+        UNIT_ASSERT(f.Env.ObtainToLoad().empty());
+        const size_t pathPages = meta.LevelCount() + 1;
+        checkReads(2 + pathPages, 2);
+
+        f.Seat.ClearPins();
+        const auto& first = f.Locations.front();
+        f.Cache.DropPage(first.Offset, indexCollection);
+        NTable::TPartGroupRowIter coldData(f.Part.Get(), &f.Env, {});
+        UNIT_ASSERT(coldData.Seek(0) == NTable::EReady::Page);
+        checkRequest(indexCollection->Id, first);
+        checkReads(2 + 2 * pathPages, 3);
+    }
+
+    Y_UNIT_TEST(V1ReadsByIdUseSeparateIndexAndDataCollections) {
+        TReadFixture f(/* v1 */ true, /* separateIndex */ true);
+        const auto& meta = f.Part->IndexPages.GetBTree({});
+        UNIT_ASSERT(meta.HasRootV1());
+        UNIT_ASSERT(!meta.HasRootV2());
+        UNIT_ASSERT(meta.LevelCount() > 0);
+
+        const ui32 indexSlot = f.Part->IndexSlot({});
+        const ui32 dataSlot = f.Part->DataSlot({});
+        UNIT_ASSERT(indexSlot != dataSlot);
+        auto* indexCollection = f.Part->PageCollections[indexSlot].Get();
+        auto* dataCollection = f.Part->PageCollections[dataSlot].Get();
+        UNIT_ASSERT(indexCollection->Id != dataCollection->Id);
+
+        const auto& store = *f.Source->Store;
+        const ui32 commonPages = Min(
+            store.PageCollectionPagesCount(indexSlot), store.PageCollectionPagesCount(dataSlot));
+        auto hasBothPageKinds = [&](NTable::TPageId pageId) {
+            return pageId < commonPages
+                && store.GetPageType(indexSlot, pageId) == NTable::EPage::BTreeIndex
+                && store.GetPageType(dataSlot, pageId) == NTable::EPage::DataPage;
+        };
+        auto pageId = meta.RootV1PageId();
+        if (!hasBothPageKinds(pageId)) {
+            pageId = 0;
+            while (pageId < commonPages && !hasBothPageKinds(pageId)) {
+                ++pageId;
+            }
+        }
+        UNIT_ASSERT(hasBothPageKinds(pageId));
+
+        const auto indexLocation = store.GetPageLocation(indexSlot, pageId);
+        const auto dataLocation = store.GetPageLocation(dataSlot, pageId);
+        auto checkRequest = [&](const TLogoBlobID& id, const NTable::TPageLocation& expected) {
+            const auto requests = f.Env.ObtainToLoad();
+            UNIT_ASSERT_VALUES_EQUAL(requests.size(), 1);
+            const auto& locations = requests.at(id);
+            UNIT_ASSERT_VALUES_EQUAL(locations.size(), 1);
+            const auto& location = locations.front();
+            UNIT_ASSERT(location.Offset == expected.Offset);
+            UNIT_ASSERT(location.Type == expected.Type);
+            UNIT_ASSERT_VALUES_EQUAL(location.Size, expected.Size);
+            UNIT_ASSERT_VALUES_EQUAL(location.Crc32, expected.Crc32);
+        };
+
+        NTable::IPages& pages = f.Env;
+        UNIT_ASSERT(!pages.TryGetIndexPageById(f.Part.Get(), pageId, {}));
+        checkRequest(indexCollection->Id, indexLocation);
+        UNIT_ASSERT(!pages.TryGetPageById(f.Part.Get(), pageId, {}));
+        checkRequest(dataCollection->Id, dataLocation);
+
+        const auto& indexBody = *store.GetPage(indexSlot, pageId);
+        const auto& dataBody = *store.GetPage(dataSlot, pageId);
+        UNIT_ASSERT(indexBody.data() != dataBody.data());
+        f.Cache.AddPage(
+            indexLocation.Offset, indexLocation.Size, TSharedPageRef::MakePrivate(indexBody),
+            indexCollection);
+        f.Cache.AddPage(
+            dataLocation.Offset, dataLocation.Size, TSharedPageRef::MakePrivate(dataBody),
+            dataCollection);
+
+        const auto* pinnedIndex = pages.TryGetIndexPageById(f.Part.Get(), pageId, {});
+        const auto* pinnedData = pages.TryGetPageById(f.Part.Get(), pageId, {});
+        UNIT_ASSERT(pinnedIndex && pinnedIndex->data() == indexBody.data());
+        UNIT_ASSERT(pinnedData && pinnedData->data() == dataBody.data());
+        UNIT_ASSERT_VALUES_EQUAL(pinnedIndex->size(), indexBody.size());
+        UNIT_ASSERT_VALUES_EQUAL(pinnedData->size(), dataBody.size());
+        UNIT_ASSERT(pages.TryGetPageById(f.Part.Get(), pageId, {}) == pinnedData);
+        UNIT_ASSERT(pages.TryGetIndexPageById(f.Part.Get(), pageId, {}) == pinnedIndex);
+        UNIT_ASSERT_VALUES_EQUAL(f.Env.GetStats().NewlyPinnedPages, 2);
+        UNIT_ASSERT_VALUES_EQUAL(f.Env.GetStats().ToLoadPages, 2);
+        UNIT_ASSERT(f.Env.ObtainToLoad().empty());
     }
 
     Y_UNIT_TEST(StickyPinsDoNotChargeTransactionBytes) {

@@ -143,6 +143,9 @@ inline constexpr std::string_view kTopicReaderLocalBufferMessages = "ydb.topic.r
 inline constexpr std::string_view kTopicReaderLocalBufferMessageAgeMax = "ydb.topic.reader.local_buffer.message_age.max";
 inline constexpr std::string_view kTopicReaderCreditBalanceBytes = "ydb.topic.reader.credit_balance_bytes";
 
+inline constexpr std::string_view kTopicReaderReceivedBytes = "ydb.topic.reader.received.bytes";
+inline constexpr std::string_view kTopicReaderSessionErrors = "ydb.topic.reader.session.errors";
+
 } // namespace MetricName
 
 // ---------------------------------------------------------------------------
@@ -170,6 +173,11 @@ inline constexpr std::string_view kTopicReaderLocalBufferMessageAgeMax =
 inline constexpr std::string_view kTopicReaderCreditBalanceBytes =
     "Reader-wide signed sum of requested bytes minus received bytes for active Topic read streams.";
 
+inline constexpr std::string_view kTopicReaderReceivedBytes =
+    "The number of bytes reported by received Topic read responses.";
+inline constexpr std::string_view kTopicReaderSessionErrors =
+    "The number of Topic reader stream errors that lead to recovery or termination.";
+
 } // namespace MetricDescription
 
 // ---------------------------------------------------------------------------
@@ -186,6 +194,7 @@ inline constexpr std::string_view kMessage   = "{message}";
 inline constexpr std::string_view kOffset    = "{offset}";
 
 inline constexpr std::string_view kBytes = "By";
+inline constexpr std::string_view kError = "{error}";
 
 } // namespace MetricUnit
 
@@ -207,6 +216,9 @@ inline constexpr std::string_view kDatabase   = "database";
 inline constexpr std::string_view kTopic      = "topic";
 inline constexpr std::string_view kConsumer   = "consumer";
 inline constexpr std::string_view kReaderName = "reader.name";
+
+inline constexpr std::string_view kRetryDecision = "retry_decision";
+inline constexpr std::string_view kStatusCode = "status_code";
 
 } // namespace MetricLabel
 

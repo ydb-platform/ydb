@@ -46,7 +46,7 @@ std::string MakeKey(const std::string& name, const TLabels& labels) {
     return key;
 }
 
-class TOtelCounter : public ICounter {
+class TOtelCounter : public IDeltaCounter {
 public:
     TOtelCounter(nostd::shared_ptr<metrics::Counter<uint64_t>> counter, const TLabels& labels)
         : Counter_(std::move(counter))

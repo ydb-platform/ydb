@@ -457,6 +457,10 @@ bool TSingleClusterReadSessionImpl<UseMigrationProtocol>::Reconnect(const TPlain
         }
         if (!status.Ok()) {
             auto nextDelay = RetryState->GetNextRetryDelay(status.Status);
+            if (ReaderMetrics && !ClientContext->IsCancelled()) {
+                ReaderMetrics->RecordSessionError(
+                    nextDelay ? ESessionErrorRetryDecision::Retry : ESessionErrorRetryDecision::Stop, status.Status);
+            }
 
             if (!nextDelay) {
                 return false;
@@ -1129,6 +1133,7 @@ void TSingleClusterReadSessionImpl<UseMigrationProtocol>::OnReadDone(NYdbGrpc::T
                         if (ReaderMetrics) {
                             ReaderMetrics->GetBufferMetrics().AdjustCredit(
                                 connectionGeneration, -ServerMessage->read_response().bytes_size());
+                            ReaderMetrics->AddReceivedBytes(ServerMessage->read_response().bytes_size());
                         }
                         OnReadDoneImpl(std::move(*ServerMessage->mutable_read_response()), deferred);
                         break;
@@ -2208,6 +2213,7 @@ void TSingleClusterReadSessionImpl<UseMigrationProtocol>::AbortImpl(TDeferredAct
         Aborting = true;
         if (ReaderMetrics) {
             ReaderMetrics->ResetOnAbort();
+            ReaderMetrics->MarkSessionErrorsTerminal();
         }
         CallCloseCallbackImpl(deferred);
 

@@ -607,6 +607,11 @@ private:
     THolder<TVisitorTransformerBase> InternalTypeAnnTransformer;
 };
 
+// Compile generated expressions in the current query context before native
+// lowering, using the same validation and coercions as provider annotation.
+IGraphTransformer::TStatus CompileTableGeneratedColumnExpressions(TKikimrTableDescription& table,
+    const TString& cluster, TKikimrSessionContext& sessionCtx, TTypeAnnotationContext& typeCtx, TExprContext& ctx);
+
 TIntrusivePtr<IDataProvider> CreateKikimrDataSource(
     const NKikimr::NMiniKQL::IFunctionRegistry& functionRegistry,
     TTypeAnnotationContext& types,

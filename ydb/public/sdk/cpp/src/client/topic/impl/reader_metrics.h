@@ -8,6 +8,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -24,6 +25,8 @@ class TGRpcConnectionsImpl;
 namespace NTopic {
 
 class TReaderBufferMetrics;
+
+enum class ESessionErrorRetryDecision { Retry, Stop };
 
 // Topic reader metrics of the SDK metrics contract.
 //
@@ -68,8 +71,10 @@ public:
         }
 
         // Export thread. False while the counter holds a delta that is not published.
+        // `deltaOnly`: a counter that is not an IDeltaCounter is refused.
         bool ExportCounter(TCounter& counter, const NMetrics::TLabels& labels, std::string_view name,
-            std::string_view description, std::string_view unit, size_t& budget, bool final);
+            std::string_view description, std::string_view unit, size_t& budget, bool final,
+            bool deltaOnly = false);
 
         // Export thread. Drops the counter's instrument handle.
         void ReleaseCounter(TCounter& counter) noexcept;
@@ -118,6 +123,7 @@ public:
         std::atomic<std::uint64_t> Pending = 0;
         std::shared_ptr<NMetrics::ICounter> Instrument; // export thread only
         bool Refused = false; // export thread only: Counter() returned null, so it is never asked again
+        bool Delta = false; // export thread only: Instrument is an IDeltaCounter
     };
 
     class TTopic final : public TNode {
@@ -228,8 +234,50 @@ public:
         return *Buffer;
     }
 
+    // Reader threads, any lock.
+    void AddReceivedBytes(std::int64_t bytes) noexcept;
+    void MarkSessionErrorsTerminal() noexcept;
+    void RecordSessionError(ESessionErrorRetryDecision decision, EStatus status) noexcept;
+
 private:
     friend class TReaderBufferMetrics; // Registry, Labels, GaugeRegistry, GaugesRefused, GetExporter()
+
+    class TReceivedBytes final : public TNode {
+    public:
+        explicit TReceivedBytes(TReaderMetrics& owner) noexcept
+            : TNode(owner)
+        {
+            Enlist();
+        }
+
+        TCounter Bytes{*this};
+
+    private:
+        bool Export(size_t& budget, bool final) override;
+        void Release() noexcept override;
+    };
+
+    // One series of session.errors. Created on its first error and never removed while the state lives.
+    class TSessionError final : public TNode {
+    public:
+        TSessionError(TReaderMetrics& owner, ESessionErrorRetryDecision decision, EStatus status)
+            : TNode(owner)
+            , Decision(decision)
+            , Status(status)
+        {
+            Enlist();
+        }
+
+        TCounter Errors{*this};
+
+    private:
+        bool Export(size_t& budget, bool final) override;
+        void Release() noexcept override;
+
+        const ESessionErrorRetryDecision Decision;
+        const EStatus Status;
+        NMetrics::TLabels Labels; // export thread; built at the first visit
+    };
 
     using EPass = NObservability::TMetricExporter::EPass;
 
@@ -242,6 +290,7 @@ private:
     void PushDirty(TNode& node) noexcept;
     EPass Export(size_t budget) override;
     void Detach() noexcept override;
+    NMetrics::TLabels SessionErrorLabels(ESessionErrorRetryDecision decision, EStatus status) const;
 
     std::shared_ptr<NMetrics::IMetricRegistry> Registry; // export thread only; Detach() resets it
     NMetrics::IObservableGaugeRegistry* const GaugeRegistry; // owned by Registry; null without observable gauges
@@ -258,6 +307,10 @@ private:
 
     std::chrono::steady_clock::time_point DirectReceivedAt; // session lock
 
+    TReceivedBytes ReceivedBytes{*this}; // enlists itself: declared after Nodes
+    std::atomic<bool> SessionErrorsTerminal = false;
+    std::mutex SessionErrorsLock; // RecordSessionError only; the export thread never takes it
+    std::map<std::pair<ESessionErrorRetryDecision, EStatus>, std::unique_ptr<TSessionError>> SessionErrors;
     const std::unique_ptr<TReaderBufferMetrics> Buffer; // last: its constructor enlists it in Nodes
 };
 

@@ -10,6 +10,8 @@
 #define XXH_INLINE_ALL
 #include <contrib/libs/xxhash/xxhash.h>
 
+#include <algorithm>
+
 namespace NKikimr::NDDisk {
 
     static constexpr ui32 MaxLsnsPerPack = (DataAlignment - sizeof(TPersistentBufferHeader))
@@ -639,7 +641,12 @@ namespace NKikimr::NDDisk {
             auto headerData = TRcBuf::UninitializedPageAligned(SectorSize);
             auto sigPos = dataPos;
             sigPos.ExtractPlainDataAndAdvance(headerData.GetDataMut(), SectorSize);
-            if (memcmp(headerData.GetDataMut(), TPersistentBufferHeader::PersistentBufferHeaderSignature, 16) == 0) {
+            constexpr auto& signature = TPersistentBufferHeader::PersistentBufferHeaderSignature;
+            if (memcmp(headerData.GetData(), signature, sizeof(signature)) == 0) {
+                // A zeroing erase overwrites the first data sector with the signature followed by zeros.
+                if (std::all_of(headerData.begin() + sizeof(signature), headerData.end(), [](char byte) { return byte == 0; })) {
+                    continue;
+                }
                 TRope headerRope(std::move(headerData));
                 TPersistentBufferHeader* header = reinterpret_cast<TPersistentBufferHeader*>(headerRope.Begin().ContiguousDataMut());
                 ui64 headerChecksum = header->Checksum;

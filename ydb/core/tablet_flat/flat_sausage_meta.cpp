@@ -35,6 +35,11 @@ TMeta::TMeta(TSharedData raw, ui32 group)
     SkippedPages_ = (Extra[0].Type == ui32(NTable::NPage::EPage::Skip) ? Extra[0].Crc32 : 0);
 }
 
+TMeta::~TMeta()
+{
+
+}
+
 size_t TMeta::BackingSize() const noexcept
 {
     return Steps ? Steps.back() : 0;
@@ -77,33 +82,46 @@ ui64 TMeta::GetPageSize(ui32 pageId) const
     return Index[pageId].Page - begin;
 }
 
-NTable::NPage::TPageLocation TMeta::GetLocation(ui32 pageId) const
+std::pair<NTable::NPage::TPageOffset, NTable::NPage::EPage> TMeta::GetPageOffsetAndType(
+    ui32 pageId) const
 {
     Y_ENSURE(pageId < Header->Pages);
-    Y_ENSURE(Extra[pageId].Type != ui32(NTable::NPage::EPage::Skip),
+    const auto type = Extra[pageId].Type;
+    Y_ENSURE(
+        type != ui32(NTable::NPage::EPage::Skip),
         "Cannot get location for skip page entry by pageId");
 
-    const ui64 offset = (pageId == 0) ? 0 : Index[pageId - 1].Page;
-    const ui64 size = Index[pageId].Page - offset;
-
-    return NTable::NPage::TPageLocation::FromByteOffset(offset, size, static_cast<NTable::NPage::EPage>(Extra[pageId].Type), Extra[pageId].Crc32);
+    const ui64 offset = pageId ? Index[pageId - 1].Page : 0;
+    return {
+        NTable::NPage::TPageOffset::FromByteOffset(offset),
+        static_cast<NTable::NPage::EPage>(type),
+    };
 }
 
-TPageLocation TMeta::GetPageIndexLocation(ui32 pageId) const {
-    Y_ENSURE(
-        pageId < Header->Pages,
-        "Requested page " << pageId << " out of " << Header->Pages << " total pages");
+NTable::NPage::TPageLocation TMeta::CompleteLocation(
+    ui32 pageId,
+    NTable::NPage::TPageOffset offset,
+    NTable::NPage::EPage type) const
+{
+    Y_DEBUG_ABORT_UNLESS(pageId < Header->Pages);
+    Y_DEBUG_ABORT_UNLESS(
+        offset.IsByteOffset() || (offset.IsPageIndex() && offset.AsPageIndex() == pageId));
+    const ui64 size =
+        offset.IsByteOffset() ? Index[pageId].Page - offset.AsByteOffset() : GetPageSize(pageId);
+    return { offset, size, type, Extra[pageId].Crc32 };
+}
 
-    const auto& entry = Extra[pageId];
-    return TPageLocation::FromPageIndex(
-        pageId, GetPageSize(pageId), static_cast<NTable::NPage::EPage>(entry.Type), entry.Crc32);
+NTable::NPage::TPageLocation TMeta::GetLocation(ui32 pageId) const {
+    const auto [offset, type] = GetPageOffsetAndType(pageId);
+    return CompleteLocation(pageId, offset, type);
 }
 
 TBorder TMeta::Bounds(const NTable::NPage::TPageLocation& location) const
 {
     Y_ENSURE(!location.Offset.IsMax());
     if (!location.Offset.IsByteOffset()) {
-        // Resolve the page index to a byte range and validate the size against metadata.
+        // Page-index path (blob forward cache, outer collections):
+        //   resolve byte offset from Index, validate size against metadata.
         const auto pageId = location.Offset.AsPageIndex();
         Y_ENSURE(pageId < Header->Pages,
             "Requested page " << pageId << " out of " << Header->Pages << " total pages");

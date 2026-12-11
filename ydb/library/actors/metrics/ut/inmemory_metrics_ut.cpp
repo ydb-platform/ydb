@@ -120,13 +120,13 @@ Y_UNIT_TEST_SUITE(InMemoryMetrics) {
 
 #ifdef _unix_
     Y_UNIT_TEST(SharedOnChangeRetainsTheObservedInterval) {
-        for (const bool graceful : {false, true}) {
+        for (bool graceful : {false, true}) {
             TTempDir dir;
             const TInMemoryMetricsConfig config{.AllowedMetricPrefixes = {"shared."}, .Pools = {
                 {.Name = "shared", .Prefixes = {"shared."}, .MemoryBytes = 8192,
                     .SharedMemoryPath = (dir.Path() / "metrics").GetPath()},
             }};
-            const pid_t child = fork();
+            pid_t child = fork();
             UNIT_ASSERT(child >= 0);
             if (!child) {
                 TInMemoryMetricsBackend backend(config);
@@ -152,11 +152,11 @@ Y_UNIT_TEST_SUITE(InMemoryMetrics) {
             auto gauge = backend.CreateLine<TOnChangeLineFrontend<>>("shared.gauge", {});
             backend.ReadSnapshot([](const TSnapshotView& view) {
                 UNIT_ASSERT_VALUES_EQUAL(view.LinesSize(), 1);
-                const auto& line = view.GetLine(0);
+                const TLineSnapshot& line = view.GetLine(0);
                 UNIT_ASSERT(line.Closed);
                 const auto records = line.ReadRecordsAs<ui64>();
                 UNIT_ASSERT_VALUES_EQUAL(records.size(), 1);
-                const auto begin = records.front().Timestamp + TDuration::MilliSeconds(10);
+                TInstant begin = records.front().Timestamp + TDuration::MilliSeconds(10);
                 UNIT_ASSERT(begin < line.ClosedAt);
                 const auto tail = line.ReadRecordsAsInRange<ui64>(begin, line.ClosedAt + TDuration::Seconds(1));
                 UNIT_ASSERT_VALUES_EQUAL(tail.size(), 2);
@@ -175,7 +175,7 @@ Y_UNIT_TEST_SUITE(InMemoryMetrics) {
                     .SharedMemoryPath = (dir.Path() / "metrics").GetPath()},
             }};
 
-        const pid_t child = fork();
+        pid_t child = fork();
         UNIT_ASSERT(child >= 0);
         if (!child) {
             TInMemoryMetricsBackend backend(config);
@@ -871,7 +871,7 @@ Y_UNIT_TEST_SUITE(InMemoryMetrics) {
         const TLabel labels[] = {{"pool", "disk"}};
         backend.CaptureSnapshot("inmemory_metrics.pool.stats", labels).Read([&](const TSnapshotView& view) {
             UNIT_ASSERT_VALUES_EQUAL(view.LinesSize(), 1);
-            const auto& stats = view.GetLine(0);
+            const TLineSnapshot& stats = view.GetLine(0);
             UNIT_ASSERT_VALUES_EQUAL(stats.PoolName, "system");
             TVector<TLineNumericValue> last;
             stats.Meta.Frontend->ReadNumericRange(stats, TInstant::Zero(), TInstant::Max(), &last,

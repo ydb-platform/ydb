@@ -37,11 +37,11 @@ namespace NActors {
         }
         void Commit(ui32 bytes, i64 first, i64 last, bool onChange) noexcept {
             std::atomic_ref publication(Publication);
-            const ui64 old = publication.load(std::memory_order_relaxed);
+            ui64 old = publication.load(std::memory_order_relaxed);
             if (!old) {
                 FirstTs = first;
             }
-            const size_t index = (old ^ 1) & 1;
+            size_t index = (old ^ 1) & 1;
             if (onChange) {
                 Extend(LastTs[index], last);
             } else {

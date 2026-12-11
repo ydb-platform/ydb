@@ -128,7 +128,7 @@ namespace NActors {
             if (line.Meta.FrontendName() != "on_change") {
                 return;
             }
-            auto* chunk = line.WriteState->LastMaterializedChunk.load(std::memory_order_acquire);
+            TChunk* chunk = line.WriteState->LastMaterializedChunk.load(std::memory_order_acquire);
             if (chunk && chunk->Owner.load(std::memory_order_relaxed) == &line
                 && chunk->CommittedBytes.load(std::memory_order_acquire)) {
                 chunk->SharedSlot->ObserveUntil(until);
@@ -189,15 +189,15 @@ namespace NActors {
             stats.RetiringChunks = RetiringCount;
             stats.SealedChunks = VictimHeap.Size();
             stats.CommittedBytes = AccountedCommittedBytes;
-            for (const auto* chunk : UnaccountedChunks) {
-                const auto state = chunk->State.load(std::memory_order_acquire);
+            for (const TChunk* chunk : UnaccountedChunks) {
+                EChunkState state = chunk->State.load(std::memory_order_acquire);
                 stats.CommittedBytes += chunk->CommittedBytes.load(std::memory_order_acquire);
                 stats.WritableChunks += state == EChunkState::Writable;
                 stats.SealedChunks += state == EChunkState::PendingSeal;
             }
             stats.Lines = UserLines;
             stats.ClosedLines = ClosedUserLines;
-            for (const auto* line : OpenLines) {
+            for (const TLineReader* line : OpenLines) {
                 if (!IsRegistryMetricName(line->Key.Name)
                     && line->WriteState->Status.load(std::memory_order_acquire) == ELineWriterStatus::Closed) {
                     ++stats.ClosedLines;
@@ -236,7 +236,7 @@ namespace NActors {
             chunk->Readers.store(0, std::memory_order_relaxed);
             chunk->FirstTs.store(0, std::memory_order_relaxed);
             chunk->LastTs.store(0, std::memory_order_relaxed);
-            if (auto* slot = chunk->SharedSlot) {
+            if (TSharedMetricSlot* slot = chunk->SharedSlot) {
                 slot->Invalidate();
                 slot->LastTs[0] = slot->LastTs[1] = 0;
                 slot->KeyLow = line->StorageKey.first;
@@ -276,11 +276,11 @@ namespace NActors {
                 .ChunkSizeBytes = Config.ChunkSizeBytes, .MaxLines = Config.MaxLines});
             THashSet<TString> names{"default"};
             THashSet<TString> prefixes;
-            for (const auto& config : Config.Pools) {
+            for (const TMetricPoolConfig& config : Config.Pools) {
                 Y_ENSURE(config.Name && names.insert(config.Name).second, "duplicate or empty metrics pool name");
                 Y_ENSURE(config.ChunkSizeBytes && config.MemoryBytes >= config.ChunkSizeBytes
                     && !config.Prefixes.empty(), "empty metrics pool: " << config.Name);
-                for (const auto& prefix : config.Prefixes) {
+                for (const TString& prefix : config.Prefixes) {
                     Y_ENSURE(prefix && prefixes.insert(prefix).second, "ambiguous metrics pool prefix: " << prefix);
                 }
                 AddPool(config);
@@ -288,7 +288,7 @@ namespace NActors {
         }
 
         void AddPool(const TMetricPoolConfig& config) {
-            const ui64 count = config.ChunkSizeBytes ? config.MemoryBytes / config.ChunkSizeBytes : 0;
+            ui64 count = config.ChunkSizeBytes ? config.MemoryBytes / config.ChunkSizeBytes : 0;
             Y_ENSURE(count <= Max<ui32>(), "too many chunks in metrics pool " << config.Name);
             Pools.push_back(std::make_shared<TMetricPool>(config, count));
         }
@@ -297,7 +297,7 @@ namespace NActors {
             size_t selected = 0;
             size_t longest = 0;
             for (size_t i = 0; i < Config.Pools.size(); ++i) {
-                for (const auto& prefix : Config.Pools[i].Prefixes) {
+                for (const TString& prefix : Config.Pools[i].Prefixes) {
                     if (prefix.size() > longest && name.StartsWith(prefix)) {
                         longest = prefix.size();
                         selected = i + 1;
@@ -310,9 +310,9 @@ namespace NActors {
         void CheckpointOpenLines(NHPTimer::STime now) {
             for (const auto& pool : Pools) {
                 if (pool->Mapping) {
-                    for (const auto* line : pool->OpenLines) {
-                        auto& state = *line->WriteState;
-                        const auto closed = state.Status.load(std::memory_order_acquire) == ELineWriterStatus::Closed;
+                    for (const TLineReader* line : pool->OpenLines) {
+                        TLineWriterState& state = *line->WriteState;
+                        bool closed = state.Status.load(std::memory_order_acquire) == ELineWriterStatus::Closed;
                         CheckpointOnChange(*line, closed ? state.ClosedAtTs : now);
                     }
                 }
@@ -349,8 +349,8 @@ namespace NActors {
         TInMemoryMetricsStats CollectStats(TCallback&& visitPool) const {
             TInMemoryMetricsStats total;
             for (size_t i = 0; i < Pools.size(); ++i) {
-                const auto stats = Pools[i]->GetStats();
-                for (const auto& field : StatFields) {
+                TInMemoryMetricsStats stats = Pools[i]->GetStats();
+                for (const TStatField& field : StatFields) {
                     total.*field.Member += stats.*field.Member;
                 }
                 visitPool(i, stats);
@@ -404,13 +404,13 @@ namespace NActors {
         }
         // Reserves are delivered FIFO. Their allocation order is the write
         // order within each line, even when timestamps repeat or go backwards.
-        Sort(retained, [](const auto* lhs, const auto* rhs) {
+        Sort(retained, [](const TChunk* lhs, const TChunk* rhs) {
             return lhs->SharedSlot->Sequence < rhs->SharedSlot->Sequence;
         });
         THashMap<ui64, TLineReader*> generations;
-        for (auto* chunk : retained) {
-            const auto& slot = *chunk->SharedSlot;
-            auto& line = generations[slot.LineGeneration];
+        for (TChunk* chunk : retained) {
+            const TSharedMetricSlot& slot = *chunk->SharedSlot;
+            TLineReader*& line = generations[slot.LineGeneration];
             if (!line) {
                 auto owner = std::make_shared<TLineReader>();
                 line = owner.get();
@@ -437,7 +437,7 @@ namespace NActors {
                 Impl->LinesById.emplace(line->LineId, std::move(owner));
             }
 
-            const auto last = slot.LastTs[slot.Publication & 1];
+            i64 last = slot.LastTs[slot.Publication & 1];
             line->WriteState->ClosedAtTs = Max(line->WriteState->ClosedAtTs, last);
             chunk->FirstTs = slot.FirstTs;
             chunk->LastTs = last;
@@ -454,13 +454,13 @@ namespace NActors {
     }
 
     void TInMemoryMetricsBackend::BindRecoveredLines(const TLineReader& current) {
-        auto& pool = *current.Pool;
+        TMetricPool& pool = *current.Pool;
         auto& pending = pool.Unbound;
         auto it = pending.find(current.StorageKey);
         if (it == pending.end()) {
             return;
         }
-        for (auto* previous : it->second) {
+        for (TLineReader* previous : it->second) {
             previous->Key = current.Key;
             previous->Meta = current.Meta;
             previous->Bound = true;
@@ -484,7 +484,7 @@ namespace NActors {
             reject();
             return;
         }
-        auto& pool = Impl->SelectPool(key.Name);
+        TMetricPool& pool = Impl->SelectPool(key.Name);
         if (pool.Mapping && (!meta.Frontend || meta.Frontend->StorageFormat.empty() || !meta.Frontend->TimestampStep)) {
             reject();
             return;
@@ -667,7 +667,7 @@ namespace NActors {
             return false;
         }
         TLineReader* line = state->Reader;
-        const auto fail = [&] {
+        auto fail = [&] {
             line->Pool->AppendFailures.fetch_add(1, std::memory_order_relaxed);
             return false;
         };
@@ -720,7 +720,7 @@ namespace NActors {
     TVector<TMetricPoolUsage> TInMemoryMetricsBackend::GetPoolUsage() const {
         TVector<TMetricPoolUsage> result;
         for (const auto& pool : Impl->Pools) {
-            const ui32 count = pool->Storage.size();
+            ui32 count = pool->Storage.size();
             result.push_back({pool->Name, pool->ChunkSize,
                 count, static_cast<ui32>(pool->FreeCount()), pool->MaxLines});
         }
@@ -748,7 +748,7 @@ namespace NActors {
             Impl->SelfMetricsInitialized = true;
         }
 
-        const auto total = Impl->CollectStats([&](size_t i, const TInMemoryMetricsStats& stats) {
+        TInMemoryMetricsStats total = Impl->CollectStats([&](size_t i, const TInMemoryMetricsStats& stats) {
             auto& line = Impl->PoolMetrics[i];
             if (line) {
                 std::array<TLineNumericValue, std::size(StatFields)> values;
@@ -798,7 +798,7 @@ namespace NActors {
             || !Impl->LinesById.contains(line->LineId)) {
             return;
         }
-        auto& pool = *line->Pool;
+        TMetricPool& pool = *line->Pool;
         if (line->Recovered) {
             if (!line->Bound) {
                 auto it = pool.Unbound.find(line->StorageKey);
@@ -889,7 +889,7 @@ namespace NActors {
 
     void TInMemoryMetricsBackend::DrainSealedChunks(TMetricPool& pool) {
         for (ui32 budget = NInMemoryMetricsPrivate::MaintenanceBatchSize; budget; --budget) {
-            const auto result = pool.Sealed.TryPop();
+            auto result = pool.Sealed.TryPop();
             if (result.Status == TIntrusiveFunnelQueue<TChunk>::ETryPopStatus::Empty) {
                 return;
             }
@@ -911,7 +911,7 @@ namespace NActors {
         if (Impl->Stopping.load(std::memory_order_acquire)) {
             return;
         }
-        const size_t target = ui64(pool.Storage.size()) * Impl->Config.FreeChunkReservePercent / 100;
+        size_t target = ui64(pool.Storage.size()) * Impl->Config.FreeChunkReservePercent / 100;
         const size_t low = (target + 1) / 2;
         if (pool.FreeCount() < low) {
             pool.FreeReserveRefilling = true;
@@ -955,7 +955,7 @@ namespace NActors {
             line->Pool->RefillLines.Remove(line);
             line->WaitingForRefill = false;
         }
-        auto& pool = *line->Pool;
+        TMetricPool& pool = *line->Pool;
         if (pool.Mapping) {
             CheckpointOnChange(*line, state->ClosedAtTs);
         }

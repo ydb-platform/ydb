@@ -77,7 +77,7 @@ TString SerializeSnapshot(const TInMemorySnapshot& snapshot, const TInMemoryMetr
     ui64 budget = config.MemoryBytes;
     auto& pools = limits["pools"];
     pools.SetType(NJson::JSON_ARRAY);
-    for (const auto& pool : config.Pools) {
+    for (const TMetricPoolConfig& pool : config.Pools) {
         budget += pool.MemoryBytes;
         NJson::TJsonValue item(NJson::JSON_MAP);
         item["name"] = pool.Name;
@@ -126,12 +126,12 @@ TString SerializeSnapshot(const TInMemorySnapshot& snapshot, const TInMemoryMetr
         });
         root["common_labels"] = std::move(common);
         view.ForEachLine([&](const TLineSnapshot& line) {
-            const bool poolHistory = !selectedPool.empty() && line.Name == "inmemory_metrics.pool.stats"
+            bool poolHistory = !selectedPool.empty() && line.Name == "inmemory_metrics.pool.stats"
                 && std::any_of(line.Labels.begin(), line.Labels.end(), [&](const TLabel& label) {
                     return label.Name == "pool" && label.Value == selectedPool;
                 });
             if (!poolUsage.empty()) {
-                auto& count = counts[line.PoolName];
+                TLineCounts& count = counts[line.PoolName];
                 ++(line.Closed ? count.Closed : count.Open);
                 if (selectedPool.empty() ? !line.Name.StartsWith("inmemory_metrics.") : line.PoolName != selectedPool && !poolHistory) {
                     return;
@@ -153,7 +153,7 @@ TString SerializeSnapshot(const TInMemorySnapshot& snapshot, const TInMemoryMetr
             auto& fields = item["fields"];
             fields.SetType(NJson::JSON_ARRAY);
             if (!selectedPool.empty() && !poolHistory) {
-                const auto fieldCount = frontend && !frontend->Fields.empty() ? frontend->Fields.size() : 1;
+                size_t fieldCount = frontend && !frontend->Fields.empty() ? frontend->Fields.size() : 1;
                 item["field_count"] = ui64(fieldCount);
                 THashSet<TStringBuf> seen;
                 for (size_t i = 0; i < fieldCount; ++i) {
@@ -203,16 +203,16 @@ TString SerializeSnapshot(const TInMemorySnapshot& snapshot, const TInMemoryMetr
     if (!poolUsage.empty()) {
         auto& summaries = root["pools"];
         summaries.SetType(NJson::JSON_ARRAY);
-        for (const auto& pool : poolUsage) {
-            const auto named = std::find_if(config.Pools.begin(), config.Pools.end(),
-                [&](const auto& entry) { return entry.Name == pool.Name; });
+        for (const TMetricPoolUsage& pool : poolUsage) {
+            auto named = std::find_if(config.Pools.begin(), config.Pools.end(),
+                [&](const TMetricPoolConfig& entry) { return entry.Name == pool.Name; });
             NJson::TJsonValue item(NJson::JSON_MAP);
             item["name"] = pool.Name;
             item["memory_bytes"] = named == config.Pools.end() ? config.MemoryBytes : named->MemoryBytes;
             item["storage"] = named != config.Pools.end() && named->SharedMemoryPath ? "shmem" : "heap";
             item["prefixes"].SetType(NJson::JSON_ARRAY);
             if (named != config.Pools.end()) {
-                for (const auto& prefix : named->Prefixes) {
+                for (const TString& prefix : named->Prefixes) {
                     item["prefixes"].AppendValue(prefix);
                 }
             }

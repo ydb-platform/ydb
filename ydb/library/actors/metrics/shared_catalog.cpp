@@ -16,7 +16,7 @@ namespace NActors {
 
         template <class TMessage>
         void WriteLabels(TMessage* output, const TVector<TLabel>& labels) {
-            for (const auto& label : labels) {
+            for (const TLabel& label : labels) {
                 auto* item = output->Add();
                 item->SetName(label.Name);
                 item->SetValue(label.Value);
@@ -39,15 +39,15 @@ namespace NActors {
             message.SetLineName(line.Name);
             WriteLabels(message.MutableLineLabels(), line.Labels);
             message.SetMode(static_cast<ui32>(schema.Mode));
-            for (const auto& field : schema.Definitions) {
+            for (const TDynamicGroupField& field : schema.Definitions) {
                 auto* item = message.AddFields();
                 item->SetName(field.Name);
                 item->SetType(static_cast<ui32>(field.Type));
                 WriteLabels(item->MutableLabels(), field.Labels);
             }
             directory.MkDir(0700);
-            const auto temp = directory / "pending";
-            const auto bytes = message.SerializeAsString();
+            TFsPath temp = directory / "pending";
+            TString bytes = message.SerializeAsString();
             TFile file(temp.GetPath(), CreateAlways | WrOnly | CloseOnExec | ARUser | AWUser);
             file.Write(bytes.data(), bytes.size());
             file.Close();
@@ -86,7 +86,7 @@ namespace NActors {
     {}
 
     const TSharedMetricCatalog::TDescriptor* TSharedMetricCatalog::RetainRecovered(uint128 key, std::span<const TLabel> commonLabels) {
-        auto& entry = Entries[key];
+        TEntry& entry = Entries[key];
         if (entry.References == 0) {
             entry.Descriptor = ReadDescriptor(Directory / FileName(key), key, commonLabels);
         }
@@ -95,7 +95,7 @@ namespace NActors {
     }
 
     bool TSharedMetricCatalog::RetainWriter(uint128 key, const TLineKey& line, const TLineMeta& meta) {
-        auto& entry = Entries[key];
+        TEntry& entry = Entries[key];
         if (!entry.Descriptor && meta.Frontend->ReadNumericRange == &TDynamicGroupFrontend::ReadNumericRange) {
             try {
                 WriteDescriptor(Directory, key, line, *static_cast<const TDynamicGroupSchema*>(meta.Frontend));
@@ -132,7 +132,7 @@ namespace NActors {
         }
         TVector<TString> files;
         Directory.ListNames(files);
-        for (const auto& file : files) {
+        for (const TString& file : files) {
             if (file == "pending" || (file.EndsWith(".schema") && !retained.contains(file))) {
                 (Directory / file).DeleteIfExists();
             }

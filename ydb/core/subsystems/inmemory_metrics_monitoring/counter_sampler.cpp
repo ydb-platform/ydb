@@ -60,9 +60,9 @@ private:
         if (pages.empty() || pages.back().Fields.size() == TDynamicGroupSchema::MaxFields) {
             pages.emplace_back();
         }
-        auto& page = pages.back();
+        TPage& page = pages.back();
         // Keep delta chunks distinct from previously stored totals for the same fields.
-        const ui64 format = static_cast<ui64>(type) | (ui64(delta) << 8);
+        ui64 format = static_cast<ui64>(type) | (ui64(delta) << 8);
         const ui64 identity[] = {id.first, id.second, format};
         page.SchemaId = CityHash128WithSeed(reinterpret_cast<const char*>(identity), sizeof(identity), page.SchemaId);
         page.Fields.push_back({std::move(fieldName), Labels, type});
@@ -78,7 +78,7 @@ private:
     }
 
     TString ServiceMetric() const {
-        for (const auto& label : Labels) {
+        for (const NActors::TLabel& label : Labels) {
             if (label.Name == "counters" && !label.Value.empty()) {
                 return TStringBuilder() << DynamicCountersPrefix << label.Value;
             }
@@ -88,7 +88,7 @@ private:
 
     void PushSensor(const TString& name, const TString& value) {
         if (name != "sensor" && std::none_of(Labels.begin(), Labels.end(),
-                [](const auto& label) { return label.Name == "sensor"; })) {
+                [](const NActors::TLabel& label) { return label.Name == "sensor"; })) {
             Labels.push_back({"sensor", value});
         }
         Labels.push_back({name, value});
@@ -99,11 +99,11 @@ private:
         if (fieldName.empty()) {
             return;
         }
-        const auto depth = Labels.size();
+        size_t depth = Labels.size();
         PushSensor(name, value);
-        const auto id = HashLabel(GroupIds.back(), name, value);
+        uint128 id = HashLabel(GroupIds.back(), name, value);
         if (counter->ForDerivative()) {
-            const auto total = counter->Val();
+            TCounterForPtr::TValueBase total = counter->Val();
             if (total >= 0) {
                 AddDelta(fieldName, id, total);
             }
@@ -114,21 +114,21 @@ private:
     }
 
     void OnHistogram(const TString& name, const TString& value, IHistogramSnapshotPtr snapshot, bool derivative) override {
-        const TString field = ServiceMetric();
+        TString field = ServiceMetric();
         if (field.empty()) {
             return;
         }
-        const auto depth = Labels.size();
+        size_t depth = Labels.size();
         PushSensor(name, value);
         Labels.push_back({"histogram_type", derivative ? "rate" : "gauge"});
-        const auto histogram = HashLabel(HashLabel(GroupIds.back(), name, value),
+        uint128 histogram = HashLabel(HashLabel(GroupIds.back(), name, value),
             Labels.back().Name, Labels.back().Value);
         for (ui32 i = 0; i < snapshot->Count(); ++i) {
-            const double bound = snapshot->UpperBound(i);
-            const TString upper = bound == Max<double>() ? TString("+Inf") : ToString(bound);
+            TBucketBound bound = snapshot->UpperBound(i);
+            TString upper = bound == Max<double>() ? TString("+Inf") : ToString(bound);
             Labels.push_back({"upper_bound", upper});
-            const auto id = HashLabel(histogram, field, upper);
-            const auto count = snapshot->Value(i);
+            uint128 id = HashLabel(histogram, field, upper);
+            TBucketValue count = snapshot->Value(i);
             if (derivative) {
                 AddDelta(field, id, count);
             } else {
@@ -152,7 +152,7 @@ class TCounterSampler final : public TActorBootstrapped<TCounterSampler> {
 
     void Collect() {
         Schedule(TDuration::Seconds(15), new TEvents::TEvWakeup());
-        auto* metrics = GetMetricSystem();
+        IMetricSystem* metrics = GetMetricSystem();
         if (!metrics) {
             return;
         }
@@ -163,13 +163,13 @@ class TCounterSampler final : public TActorBootstrapped<TCounterSampler> {
         THashMap<uint128, TWriter> next;
         bool pending = false;
         for (auto& bucket : sample.Buckets) {
-            for (auto& page : bucket) {
-                auto& writer = next[page.SchemaId];
+            for (TPage& page : bucket) {
+                TWriter& writer = next[page.SchemaId];
                 if (auto old = Writers.find(page.SchemaId); old != Writers.end()) {
                     writer.Line = std::move(old->second.Line);
                 }
                 if (!writer.Line) {
-                    const TString name = TStringBuilder() << DynamicCountersPrefix << "page."
+                    TString name = TStringBuilder() << DynamicCountersPrefix << "page."
                         << page.SchemaId.first << '.' << page.SchemaId.second << '.' << ++NextPageGeneration;
                     writer.Line = TDynamicGroupLine::Create(metrics, name, std::move(page.Fields));
                 }

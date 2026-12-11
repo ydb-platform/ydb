@@ -107,7 +107,7 @@ namespace {
                 if (!TCodec::Unpack(&cursor, end, &delta, &tag) || (first && tag != 0)) return;
                 if (tag == 0) timestamp = delta;
                 else {
-                    const ui64 step = snapshot.TimestampStep;
+                    ui64 step = snapshot.TimestampStep;
                     if (delta > (((ui64(1) << 62) - 1) - timestamp) / step) return;
                     timestamp += delta * step;
                 }

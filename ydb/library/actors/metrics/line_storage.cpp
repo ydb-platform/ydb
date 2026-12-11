@@ -128,7 +128,7 @@ namespace NActors {
         TInstant DecodeTs(const TTimeAnchor& anchor, NHPTimer::STime ts) noexcept {
             // Quantized timestamps can precede the registry's clock anchor.
             // Convert the magnitude before constructing an unsigned duration.
-            const auto micros = [&](ui64 cycles) {
+            auto micros = [&](ui64 cycles) {
                 return TDuration::MicroSeconds(anchor.CyclesPerSecond
                     ? double(cycles) / anchor.CyclesPerSecond * 1e6 : Ts2Us(cycles));
             };

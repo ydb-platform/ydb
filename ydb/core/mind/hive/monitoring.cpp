@@ -21,6 +21,16 @@ namespace NHive {
 static constexpr ui64 MAX_REASSIGNS_WITHOUT_CONFIRMATION = 1000;
 static constexpr i64 REASSIGN_CONFIRMATION_ERROR_MARGIN = 10;
 
+static bool ParseMonChannelRange(const TCgiParameters& params, ui32& from, ui32& to) {
+    if (params.Has("channelFrom") && !TryFromString(params.Get("channelFrom"), from)) {
+        return false;
+    }
+    if (params.Has("channelTo") && !TryFromString(params.Get("channelTo"), to)) {
+        return false;
+    }
+    return from <= to && to < MAX_TABLET_CHANNELS;
+}
+
 TString GetMonUser(const NMon::TEvRemoteHttpInfo* ev) {
     const auto& query = ev->ExtendedQuery;
     if (!query) {
@@ -1999,9 +2009,9 @@ public:
                                        </select>
                                        <label for='tablet_from_channel_group' style='margin-top:20px'>Channels</label>
                                        <div in='tablet_from_channel_group' class='input-group'>
-                                           <input id='tablet_from_channel' type='number' value='0' min='0' max='255' class='form-control'>
+                                           <input id='tablet_from_channel' type='number' value='0' min='0' max='255' step='1' required class='form-control'>
                                            <span class='input-group-addon'>from</span>
-                                           <input id='tablet_to_channel' type='number' value='255' min='0' max='255' class='form-control'>
+                                           <input id='tablet_to_channel' type='number' value='255' min='0' max='255' step='1' required class='form-control'>
                                            <span class='input-group-addon'>to</span>
                                        </div>
                                    </div>
@@ -2301,12 +2311,23 @@ var tablets_found = [];
 var Nodes = {};
 var lastTypesHtml;
 
+function validateReassignChannels() {
+    var from = document.getElementById('tablet_from_channel');
+    var to = document.getElementById('tablet_to_channel');
+    to.setCustomValidity(from.valueAsNumber > to.valueAsNumber ? 'Channel range must be ordered from lowest to highest.' : '');
+    return from.reportValidity() && to.reportValidity();
+}
+
 function queryTablets() {
+    $('#button_reassign').addClass('disabled').prop('disabled', true);
+    if (!validateReassignChannels()) {
+        return;
+    }
     var storage_pool = $('#tablet_storage_pool').val();
     var storage_group = $('#tablet_storage_group').val();
     var tablet_type = $('#tablet_type').val();
-    var channel_from = $('#tablet_from_channel').val();
-    var channel_to = $('#tablet_to_channel').val();
+    var channel_from = document.getElementById('tablet_from_channel').valueAsNumber;
+    var channel_to = document.getElementById('tablet_to_channel').valueAsNumber;
     var percent = $('#tablet_percent').val();
     var url = ('?TabletID=' + hiveId + '&page=FindTablet');
     if (storage_pool) {
@@ -2318,12 +2339,7 @@ function queryTablets() {
     if (tablet_type) {
         url = url + '&type=' + tablet_type;
     }
-    if (channel_from) {
-        url = url + '&channelFrom=' + channel_from;
-    }
-    if (channel_to) {
-        url = url + '&channelTo=' + channel_to;
-    }
+    url = url + '&channelFrom=' + channel_from + '&channelTo=' + channel_to;
     if (percent) {
         url = url + '&percent=' + percent;
     }
@@ -2334,7 +2350,7 @@ function queryTablets() {
             var num_tablets_found = tablets_found.length;
             $('#tablets_found_group').parent().css({visibility: 'visible'});
             $('#tablets_found').text(num_tablets_found);
-            $('#button_reassign').removeClass('disabled');
+            $('#button_reassign').toggleClass('disabled', num_tablets_found === 0).prop('disabled', num_tablets_found === 0);
             if (num_tablets_found > maxReassigns) {
                 $('#confirm_tablets_group').css({visibility: 'visible'});
             }
@@ -2392,6 +2408,12 @@ function cancel() {
 }
 
 function reassignGroups() {
+    if (!validateReassignChannels() || tablets_found.length === 0) {
+        return;
+    }
+    if (tablets_found.some(function(tablet) { return !Array.isArray(tablet.channels) || tablet.channels.length === 0; })) {
+        return;
+    }
     if ($('#store_state').val() == 'browser') {
         $('#tablets_processed_group').parent().css({visibility: 'visible'});
         $('#current_inflight_group').parent().css({visibility: 'visible'});
@@ -2406,8 +2428,8 @@ function reassignGroups() {
         var storage_pool = $('#tablet_storage_pool').val();
         var storage_group = $('#tablet_storage_group').val();
         var tablet_type = $('#tablet_type').val();
-        var channel_from = parseInt($('#tablet_from_channel').val());
-        var channel_to = parseInt($('#tablet_to_channel').val());
+        var channel_from = document.getElementById('tablet_from_channel').valueAsNumber;
+        var channel_to = document.getElementById('tablet_to_channel').valueAsNumber;
         var percent = $('#tablet_percent').val();
         var max_inflight = $('#tablet_reassign_inflight').val();
         var async = $('#reassign_async')[0].checked;
@@ -4328,7 +4350,8 @@ public:
     TTabletId TabletId = 0;
     TTabletTypes::EType TabletType = TTabletTypes::TypeInvalid;
     ui32 ChannelFrom = 0;
-    ui32 ChannelTo = 255;
+    ui32 ChannelTo = MAX_TABLET_CHANNELS - 1;
+    TString Error;
     ui32 GroupId = 0;
     TString StoragePool;
     TVector<ui32> ForcedGroupIds;
@@ -4343,8 +4366,9 @@ public:
         auto cgi = GetParams(Event.Get());
         TabletId = FromStringWithDefault<TTabletId>(cgi.Get("tablet"), TabletId);
         TabletType = (TTabletTypes::EType)FromStringWithDefault<int>(cgi.Get("type"), TabletType);
-        ChannelFrom = FromStringWithDefault<ui32>(cgi.Get("channelFrom"), ChannelFrom);
-        ChannelTo = FromStringWithDefault<ui32>(cgi.Get("channelTo"), ChannelTo);
+        if (!ParseMonChannelRange(cgi, ChannelFrom, ChannelTo)) {
+            Error = "invalid channel range";
+        }
         GroupId = FromStringWithDefault(cgi.Get("group"), GroupId);
         StoragePool = cgi.Get("storagePool");
         TabletPercent = FromStringWithDefault<int>(cgi.Get("percent"), TabletPercent);
@@ -4367,6 +4391,9 @@ public:
     }
 
     bool Execute(TTransactionContext&, const TActorContext&) override {
+        if (Error) {
+            return true;
+        }
         TDeque<TLeaderTabletInfo*> tablets;
         if (TabletId != 0) {
             TLeaderTabletInfo* tablet = Self->FindTablet(TabletId);
@@ -4425,7 +4452,13 @@ public:
     }
 
     void Complete(const TActorContext& ctx) override {
-        ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes(NJson::WriteJson(Result, false)));
+        if (Error) {
+            NJson::TJsonValue response;
+            response["error"] = Error;
+            ctx.Send(Source, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, NJson::WriteJson(response, false)));
+        } else {
+            ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes(NJson::WriteJson(Result, false)));
+        }
     }
 };
 

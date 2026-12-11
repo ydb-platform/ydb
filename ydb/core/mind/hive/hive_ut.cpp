@@ -12280,6 +12280,58 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         UNIT_ASSERT_VALUES_EQUAL(runtime.GrabEdgeEventRethrow<NMon::TEvRemoteJsonInfoRes>(handle)->Json, "{}");
     }
 
+    Y_UNIT_TEST(TestMonFindTabletChannelRange) {
+        TTestBasicRuntime runtime(1, false);
+        Setup(runtime, true, 3);
+        const ui64 hiveTablet = MakeDefaultHiveID();
+        const ui64 owner = MakeTabletID(false, 1);
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive), &CreateDefaultHive);
+        MakeSureTabletIsUp(runtime, hiveTablet, 0);
+        const auto sender = runtime.AllocateEdgeActor();
+        auto create = MakeHolder<TEvHive::TEvCreateTablet>(owner, 1, TTabletTypes::Dummy,
+            TVector<TChannelBind>(3, GetChannelBind("def1")));
+        const auto tabletId = SendCreateTestTablet(runtime, hiveTablet, owner, std::move(create), 0, true);
+        MakeSureTabletIsUp(runtime, tabletId, 0);
+        auto send = [&](const TString& filters) {
+            runtime.SendToPipe(hiveTablet, sender, new NMon::TEvRemoteHttpInfo(
+                TStringBuilder() << "/app?page=FindTablet&tablet=" << tabletId << filters, HTTP_METHOD_GET), 0, GetPipeConfigWithRetries());
+        };
+        TAutoPtr<IEventHandle> handle;
+        for (const TString& filters : {
+                "&channelFrom=5&channelTo=2", "&channelFrom=&channelTo=2", "&channelFrom=0&channelTo=",
+                "&channelFrom=-1&channelTo=2", "&channelFrom=0&channelTo=256", "&channelFrom=1.5&channelTo=2",
+                "&channelFrom=0&channelTo=bad"}) {
+            send(filters);
+            const auto* response = runtime.GrabEdgeEventRethrow<NMon::TEvRemoteBinaryInfoRes>(handle);
+            UNIT_ASSERT_STRING_CONTAINS(response->Blob, "400 Bad Request");
+            UNIT_ASSERT_STRING_CONTAINS(response->Blob, "invalid channel range");
+        }
+
+        auto find = [&](const TString& filters) {
+            send(filters);
+            const auto* response = runtime.GrabEdgeEventRethrow<NMon::TEvRemoteJsonInfoRes>(handle);
+            NJson::TJsonValue result;
+            UNIT_ASSERT(ReadJsonTree(response->Json, &result, false));
+            return result;
+        };
+        const auto single = find("&channelFrom=1&channelTo=1").GetArraySafe();
+        UNIT_ASSERT_VALUES_EQUAL(single.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(single[0]["channels"].GetArraySafe().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(single[0]["channels"][0].GetIntegerSafe(), 1);
+        UNIT_ASSERT(find("&channelFrom=255&channelTo=255").GetArraySafe().empty());
+
+        // Omitted bounds keep the API defaults, including one-sided ranges.
+        for (const TString& filters : {"", "&channelFrom=0&channelTo=255", "&channelFrom=0", "&channelTo=2"}) {
+            const auto found = find(filters).GetArraySafe();
+            UNIT_ASSERT_VALUES_EQUAL(found.size(), 1);
+            const auto& channels = found[0]["channels"].GetArraySafe();
+            UNIT_ASSERT_VALUES_EQUAL(channels.size(), 3);
+            for (ui32 channel = 0; channel < channels.size(); ++channel) {
+                UNIT_ASSERT_VALUES_EQUAL(channels[channel].GetIntegerSafe(), channel);
+            }
+        }
+    }
+
     Y_UNIT_TEST(TestMonReassignFilters) {
         TTestBasicRuntime runtime(1, false);
         Setup(runtime, true, 3);

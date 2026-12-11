@@ -642,42 +642,30 @@ ui32 TBlobStorageGroupInfo::GetReplTokenPriority(const TGroupVDisks& failedDisks
         return 0;
     }
 
-    std::array<TVector<ui32>, 3> healthyDomainRepresentatives;
-    std::array<ui32, 3> maxAdditionalFailures{};
+    Y_ABORT_UNLESS(Mirror3dcQuorum);
+    std::array<ui32, 3> failedByRealm{};
+    std::array<ui32, 3> capacity{};
     for (ui32 realmIdx = 0; realmIdx != Topology->FailRealms.size(); ++realmIdx) {
         const TFailRealm& realm = Topology->FailRealms[realmIdx];
-        ui32 numFailedDomains = 0;
+        capacity[realmIdx] = Min<ui32>(3, realm.FailDomains.size());
         for (const TFailDomain& domain : realm.FailDomains) {
-            if (failedDomains[domain.FailDomainOrderNumber]) {
-                ++numFailedDomains;
-            } else {
-                Y_ABORT_UNLESS(!domain.VDisks.empty());
-                healthyDomainRepresentatives[realmIdx].push_back(domain.VDisks.front().OrderNumber);
-            }
+            failedByRealm[realmIdx] += failedDomains[domain.FailDomainOrderNumber];
         }
-        // The active checker clamps failed-domain counts at three, so larger additions are indistinguishable and
-        // never need to be enumerated. This keeps the calculation bounded even for wide group geometries.
-        maxAdditionalFailures[realmIdx] = Min<ui32>(3 - Min<ui32>(3, numFailedDomains),
-            healthyDomainRepresentatives[realmIdx].size());
+        failedByRealm[realmIdx] = Min(failedByRealm[realmIdx], capacity[realmIdx]);
     }
 
+    const ui32 initialFailures = failedByRealm[0] + failedByRealm[1] + failedByRealm[2];
     ui32 tokenPriority = Max<ui32>();
-    for (ui32 first = 0; first <= maxAdditionalFailures[0]; ++first) {
-        for (ui32 second = 0; second <= maxAdditionalFailures[1]; ++second) {
-            for (ui32 third = 0; third <= maxAdditionalFailures[2]; ++third) {
-                const std::array additions{first, second, third};
-                const ui32 numAdditionalFailures = first + second + third;
+    // CheckFailureModel distinguishes at most three failed domains per realm, so this examines at most 4^3 states.
+    for (ui32 first = failedByRealm[0]; first <= capacity[0]; ++first) {
+        for (ui32 second = failedByRealm[1]; second <= capacity[1]; ++second) {
+            for (ui32 third = failedByRealm[2]; third <= capacity[2]; ++third) {
+                const std::array candidate{first, second, third};
+                const ui32 numAdditionalFailures = first + second + third - initialFailures;
                 if (!numAdditionalFailures || numAdditionalFailures >= tokenPriority) {
                     continue;
                 }
-                TGroupVDisks candidate = failedDisks;
-                for (ui32 realmIdx = 0; realmIdx != additions.size(); ++realmIdx) {
-                    for (ui32 i = 0; i != additions[realmIdx]; ++i) {
-                        candidate += TGroupVDisks(Topology.get(),
-                            GetVDiskId(healthyDomainRepresentatives[realmIdx][i]));
-                    }
-                }
-                if (!CheckFailureModelForGroup(candidate)) {
+                if (!Mirror3dcQuorum->CheckFailureModel(candidate)) {
                     tokenPriority = numAdditionalFailures;
                 }
             }

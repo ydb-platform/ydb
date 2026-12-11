@@ -1270,7 +1270,7 @@ public:
             case google::protobuf::FieldDescriptor::CPPTYPE_DOUBLE:
                 {
                     out << "<div class='col-sm-2' style='padding-top:5px'><input id='" << param << "' class='form-control' type='number' step='0.01' style='max-width:170px' value='"
-                        << reflection->GetDouble(Self->CurrentConfig, field) << "' onkeydown='edit(this);' onchange='edit(this);'></div>";
+                        << reflection->GetDouble(Self->CurrentConfig, field) << "' oninput='edit(this);' onchange='edit(this);'></div>";
                     out << "<div class='col-sm-1'><button type='button' class='btn' style='margin-top:5px' onclick='applyVal(this, \"" << param << "\");' disabled='true'>Apply</button></div>";
                     out << "<div class='col-sm-1'><button type='button' class='btn' style='margin-top:5px' onclick='resetVal(this, \"" << param << "\");' " << (localOverrided ? "" : "disabled='true'") << ">Reset</button></div>";
                     if (reflection->HasField(Self->ClusterConfig, field)) {
@@ -1284,7 +1284,7 @@ public:
             case google::protobuf::FieldDescriptor::CPPTYPE_UINT64:
                 {
                     out << "<div class='col-sm-2' style='padding-top:5px'><input id='" << param << "' class='form-control' type='number' style='max-width:170px' value='"
-                        << reflection->GetUInt64(Self->CurrentConfig, field) << "' onkeydown='edit(this);' onchange='edit(this);'></div>";
+                        << reflection->GetUInt64(Self->CurrentConfig, field) << "' oninput='edit(this);' onchange='edit(this);'></div>";
                     out << "<div class='col-sm-1'><button type='button' class='btn' style='margin-top:5px' onclick='applyVal(this, \"" << param << "\");' disabled='true'>Apply</button></div>";
                     out << "<div class='col-sm-1'><button type='button' class='btn' style='margin-top:5px' onclick='resetVal(this, \"" << param << "\");' " << (localOverrided ? "" : "disabled='true'") << ">Reset</button></div>";
                     if (reflection->HasField(Self->ClusterConfig, field)) {
@@ -1298,7 +1298,7 @@ public:
             case google::protobuf::FieldDescriptor::CPPTYPE_BOOL:
                 {
                     out << "<div class='col-sm-2' style='padding-top:5px'><input id='" << param << "' class='form-control' type='checkbox' style='width:20px;height:20px'"
-                        << (reflection->GetBool(Self->CurrentConfig, field) ? " checked" : "") << " onkeydown='edit(this);' onchange='edit(this);'></div>";
+                        << (reflection->GetBool(Self->CurrentConfig, field) ? " checked" : "") << " oninput='edit(this);' onchange='edit(this);'></div>";
                     out << "<div class='col-sm-1'><button type='button' class='btn' style='margin-top:5px' onclick=\"applyVal(this, '" << param << "', $('#" << param << "').is(':checked') ? 1 : 0);\" disabled='true'>Apply</button></div>";
                     out << "<div class='col-sm-1'><button type='button' class='btn' style='margin-top:5px' onclick=\"resetVal(this, '" << param << "'," << (reflection->GetBool(Self->ClusterConfig, field) ? "true" : "false") << ");\" " << (localOverrided ? "" : "disabled='true'") << ">Reset</button></div>";
                     if (reflection->HasField(Self->ClusterConfig, field)) {
@@ -1382,7 +1382,7 @@ public:
                  << descriptionIcon << ":</div>";
             // editable current value
             out << "<div class='col-sm-2' style='padding-top:5px'>"
-                << "<input id='" << param << "' style='max-width:170px;margin-top:7px' onkeydown='edit(this);' onchange='edit(this);'"
+                << "<input id='" << param << "' style='max-width:170px;margin-top:7px' oninput='edit(this);' onchange='edit(this);'"
                 << " value='" << currentValue << "'>"
                 << "</div>";
             // apply button
@@ -1540,21 +1540,33 @@ public:
                });
 
                function edit(button) {
-                   $(button).parents('div').next().children('button').prop('disabled', false);
+                   $(button).parents('div').next().children('button').removeData('saveRequest').prop('disabled', false);
+               }
+
+               function applyConfig(button, url) {
+                   var request = {};
+                   var apply = $(button).data('saveRequest', request);
+                   $.ajax({
+                       type: 'POST',
+                       url: url,
+                       success: function() {
+                         if (apply.data('saveRequest') === request) {
+                             apply.prop('disabled', true).removeClass('btn-danger');
+                         }
+                         apply.parent().next().children('button').prop('disabled', false);
+                         apply.parent().parent().find('label').removeAttr('style');
+                       },
+                       error: function() {
+                         if (apply.data('saveRequest') === request) {
+                             apply.addClass('btn-danger');
+                         }
+                       }
+                   });
                }
 
                function applyVal(button, name, val) {
                    var input = $('#' + name);
-                   $.ajax({
-                       type: 'POST',
-                       url: document.URL + '&' + name + '=' + (val === undefined ? input.val() : val),
-                       success: function() {
-                         $(button).prop('disabled', true).removeClass('btn-danger');
-                         $(button).parent().next().children().prop('disabled', false);
-                         $(button).parent().parent().find('label').removeAttr('style');
-                       },
-                       error: function() { $(button).addClass('btn-danger'); }
-                   });
+                   applyConfig(button, document.URL + '&' + name + '=' + (val === undefined ? input.val() : val));
                }
 
                function resetVal(button, name, val) {
@@ -1597,17 +1609,7 @@ public:
                            val += ';';
                        val += type + ':' + cpu + mem + net;
                    }
-                   var name = 'allowedMetrics';
-                   $.ajax({
-                       type: 'POST',
-                       url: document.URL + '&' + name + '=' + val,
-                       success: function() {
-                         $(button).prop('disabled', true).removeClass('btn-danger');
-                         $(button).parent().next().children('button').prop('disabled', false);
-                         $(button).parent().parent().find('label').removeAttr('style');
-                       },
-                       error: function() { $(button).addClass('btn-danger'); }
-                   });
+                   applyConfig(button, document.URL + '&allowedMetrics=' + val);
                }
 
                function resetTab(button) {

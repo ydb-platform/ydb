@@ -808,7 +808,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             const auto& settings = std::get<NYdb::NTable::TAlterTableSettings>(request->Get()->GetArgs());
             Ydb::Table::Changefeed changefeed;
             settings.AddChangefeeds_.at(0).SerializeTo(changefeed);
-            UNIT_ASSERT_VALUES_EQUAL(changefeed.format(), Ydb::Table::ChangefeedFormat::FORMAT_JSON);
+            UNIT_ASSERT_C(changefeed.format() == Ydb::Table::ChangefeedFormat::FORMAT_JSON, changefeed.ShortDebugString());
             UNIT_ASSERT_VALUES_EQUAL(changefeed.retention_period().seconds(), TDuration::Days(1).Seconds());
             Reply<TEvYdbProxy::TEvAlterTableResponse>(request->Cookie);
             return Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(Proxy);

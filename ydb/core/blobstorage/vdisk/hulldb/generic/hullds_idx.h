@@ -497,101 +497,82 @@ namespace NKikimr {
     ///////////////////////////////////////////////////////////////////////////////////////////
     // Custom implementation of GetSnapshot for every Hull Database (optimization applies)
     ///////////////////////////////////////////////////////////////////////////////////////////
-    template <>
-    inline TLevelIndexSnapshot<TKeyLogoBlob, TMemRecLogoBlob> TLevelIndex<TKeyLogoBlob, TMemRecLogoBlob>::GetSnapshot(TActorSystem *as) {
-        return PrivateGetSnapshot(as, EFreshSnapshot::Data);
-    }
-
-    template <>
-    inline TLevelIndexSnapshot<TKeyBlock, TMemRecBlock> TLevelIndex<TKeyBlock, TMemRecBlock>::GetSnapshot(TActorSystem *) {
-        return GetIndexSnapshot();
-    }
-
-    template <>
-    inline TLevelIndexSnapshot<TKeyBarrier, TMemRecBarrier> TLevelIndex<TKeyBarrier, TMemRecBarrier>::GetSnapshot(TActorSystem *) {
-        return GetIndexSnapshot();
+    template <class TKey, class TMemRec>
+    inline TLevelIndexSnapshot<TKey, TMemRec> TLevelIndex<TKey, TMemRec>::GetSnapshot(TActorSystem *as) {
+        if constexpr (std::is_same_v<TKey, TKeyLogoBlob>) {
+            return PrivateGetSnapshot(as, EFreshSnapshot::Data);
+        } else {
+            Y_UNUSED(as);
+            return GetIndexSnapshot();
+        }
     }
 
     ///////////////////////////////////////////////////////////////////////////////////////////
     // Custom implementation of UpdateLevelStat
     ///////////////////////////////////////////////////////////////////////////////////////////
-    template <>
-    inline void TLevelIndex<TKeyLogoBlob, TMemRecLogoBlob>::UpdateLevelStat(NMonGroup::TLsmAllLevelsStat &stat) {
-        using TLevelGroupInfo = NMonGroup::TLsmLevelStats;
-        std::array<TLevelGroupInfo, NMonGroup::TLsmAllLevelsStat::MaxCounterLevels> levels;
+    template <class TKey, class TMemRec>
+    inline void TLevelIndex<TKey, TMemRec>::UpdateLevelStat(NMonGroup::TLsmAllLevelsStat &stat) {
+        if constexpr (std::is_same_v<TKey, TKeyLogoBlob>) {
+            using TLevelGroupInfo = NMonGroup::TLsmLevelStats;
+            std::array<TLevelGroupInfo, NMonGroup::TLsmAllLevelsStat::MaxCounterLevels> levels;
 
-        TLevelGroupInfo sorted;
+            TLevelGroupInfo sorted;
 
-        auto process = [](TLevelGroupInfo& info, TLevelSegment *seg) {
-            info.SstNum += 1;
-            info.NumItems += seg->Info.Items;
-            info.NumItemsInplaced += seg->Info.ItemsWithInplacedData;
-            info.NumItemsHuge += seg->Info.ItemsWithHugeData;
-            info.DataInplaced += seg->Info.InplaceDataTotalSize;
-            info.DataHuge += seg->Info.HugeDataTotalSize;
-        };
+            auto process = [](TLevelGroupInfo& info, TLevelSegment *seg) {
+                info.SstNum += 1;
+                info.NumItems += seg->Info.Items;
+                info.NumItemsInplaced += seg->Info.ItemsWithInplacedData;
+                info.NumItemsHuge += seg->Info.ItemsWithHugeData;
+                info.DataInplaced += seg->Info.InplaceDataTotalSize;
+                info.DataHuge += seg->Info.HugeDataTotalSize;
+            };
 
-        for (const auto& seg : CurSlice->Level0.Segs->Segments) {
-            process(levels[0], seg.Get());
-        }
-
-        ui32 levelIndex = 1;
-        for (const auto& level : CurSlice->SortedLevels) {
-            TLevelGroupInfo info;
-            for (const auto& seg : level.Segs->Segments) {
-                process(info, seg.Get());
+            for (const auto& seg : CurSlice->Level0.Segs->Segments) {
+                process(levels[0], seg.Get());
             }
-            sorted += info;
-            if (levelIndex < levels.size()) {
-                levels[levelIndex] = info;
+
+            ui32 levelIndex = 1;
+            for (const auto& level : CurSlice->SortedLevels) {
+                TLevelGroupInfo info;
+                for (const auto& seg : level.Segs->Segments) {
+                    process(info, seg.Get());
+                }
+                sorted += info;
+                if (levelIndex < levels.size()) {
+                    levels[levelIndex] = info;
+                }
+                ++levelIndex;
             }
-            ++levelIndex;
+
+            AllLevelsDataInplaced = levels[0].DataInplaced + sorted.DataInplaced;
+
+            stat.Update(levels, sorted);
+        } else {
+            // intentionally empty
+            Y_UNUSED(stat);
         }
-
-        AllLevelsDataInplaced = levels[0].DataInplaced + sorted.DataInplaced;
-
-        stat.Update(levels, sorted);
-    }
-
-    template <>
-    inline void TLevelIndex<TKeyBlock, TMemRecBlock>::UpdateLevelStat(NMonGroup::TLsmAllLevelsStat &) {
-        // intentionally empty
-    }
-
-    template <>
-    inline void TLevelIndex<TKeyBarrier, TMemRecBarrier>::UpdateLevelStat(NMonGroup::TLsmAllLevelsStat &) {
-        // intentionally empty
     }
 
     template <class TKey, class TMemRec>
-    inline void TLevelIndex<TKey, TMemRec>::OutputHugeStatButton(const TString& /*name*/, IOutputStream& /*str*/) const {
-        // by default don't output HugeStat button
-    }
-
-    template <>
-    inline void TLevelIndex<TKeyLogoBlob, TMemRecLogoBlob>::OutputHugeStatButton(const TString& /*name*/, IOutputStream &str) const
-    {
-        str << "<a class=\"btn btn-primary btn-xs navbar-right\""
-            << " href=\"?type=hugestat\">Huge Stat</a>";
+    inline void TLevelIndex<TKey, TMemRec>::OutputHugeStatButton(const TString& /*name*/, IOutputStream &str) const {
+        if constexpr (std::is_same_v<TKey, TKeyLogoBlob>) {
+            str << "<a class=\"btn btn-primary btn-xs navbar-right\""
+                << " href=\"?type=hugestat\">Huge Stat</a>";
+        } else {
+            // don't output HugeStat button
+            Y_UNUSED(str);
+        }
     }
 
     template <class TKey, class TMemRec>
-    inline void TLevelIndex<TKey, TMemRec>::OutputQueryDbButton(const TString& /*name*/, IOutputStream& /*str*/) const {
-        // by default don't output QueryDb button
-    }
-
-    template <>
-    inline void TLevelIndex<TKeyLogoBlob, TMemRecLogoBlob>::OutputQueryDbButton(const TString &name, IOutputStream &str) const
-    {
-        str << "<a class=\"btn btn-primary btn-xs navbar-right\""
-            << " href=\"?type=query&dbname=" << name << "&form=1\">Query Database</a>";
-    }
-
-    template <>
-    inline void TLevelIndex<TKeyBarrier, TMemRecBarrier>::OutputQueryDbButton(const TString &name, IOutputStream &str) const
-    {
-        str << "<a class=\"btn btn-primary btn-xs navbar-right\""
-            << " href=\"?type=query&dbname=" << name << "&form=1\">Query Database</a>";
+    inline void TLevelIndex<TKey, TMemRec>::OutputQueryDbButton(const TString &name, IOutputStream &str) const {
+        if constexpr (std::is_same_v<TKey, TKeyLogoBlob> || std::is_same_v<TKey, TKeyBarrier>) {
+            str << "<a class=\"btn btn-primary btn-xs navbar-right\""
+                << " href=\"?type=query&dbname=" << name << "&form=1\">Query Database</a>";
+        } else {
+            // don't output QueryDb button
+            Y_UNUSED(name, str);
+        }
     }
 
     extern template class TLevelIndex<TKeyLogoBlob, TMemRecLogoBlob>;

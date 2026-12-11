@@ -83,7 +83,7 @@ namespace NKikimr {
         private:
             using TUtils = ::NKikimr::NHullComp::TUtils<TKey, TMemRec>;
 
-            // The strategy chain proper; specialized per key type.
+            // The strategy chain proper; defined in the .cpp file for every database.
             EAction SelectAction();
 
             TIntrusivePtr<THullCtx> HullCtx;
@@ -96,11 +96,9 @@ namespace NKikimr {
             TCompactionYield* const Yield;
         };
 
-        // Declared here so that Select() above always calls the specialization, whatever
-        // translation unit it is instantiated in.
-        template <> EAction TStrategy<TKeyLogoBlob, TMemRecLogoBlob>::SelectAction();
-        template <> EAction TStrategy<TKeyBlock, TMemRecBlock>::SelectAction();
-        template <> EAction TStrategy<TKeyBarrier, TMemRecBarrier>::SelectAction();
+        extern template EAction TStrategy<TKeyLogoBlob, TMemRecLogoBlob>::SelectAction();
+        extern template EAction TStrategy<TKeyBlock, TMemRecBlock>::SelectAction();
+        extern template EAction TStrategy<TKeyBarrier, TMemRecBarrier>::SelectAction();
 
         ////////////////////////////////////////////////////////////////////////////
         // TSelected

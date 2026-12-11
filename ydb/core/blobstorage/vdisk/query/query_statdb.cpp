@@ -263,30 +263,16 @@ namespace NKikimr {
     template <class TKey, class TMemRec>
     void EmplaceSnapshot(
             std::optional<TLevelIndexSnapshot<TKey, TMemRec>>& snapshot,
-            THullDsSnap&& fullSnapshot);
-
-    template <>
-    void EmplaceSnapshot<TKeyLogoBlob, TMemRecLogoBlob>(
-            std::optional<TLevelIndexSnapshot<TKeyLogoBlob, TMemRecLogoBlob>>& snapshot,
             THullDsSnap&& fullSnapshot)
     {
-        snapshot.emplace(std::move(fullSnapshot.LogoBlobsSnap));
-    }
-
-    template <>
-    void EmplaceSnapshot<TKeyBlock, TMemRecBlock>(
-            std::optional<TLevelIndexSnapshot<TKeyBlock, TMemRecBlock>>& snapshot,
-            THullDsSnap&& fullSnapshot)
-    {
-        snapshot.emplace(std::move(fullSnapshot.BlocksSnap));
-    }
-
-    template <>
-    void EmplaceSnapshot<TKeyBarrier, TMemRecBarrier>(
-            std::optional<TLevelIndexSnapshot<TKeyBarrier, TMemRecBarrier>>& snapshot,
-            THullDsSnap&& fullSnapshot)
-    {
-        snapshot.emplace(std::move(fullSnapshot.BarriersSnap));
+        if constexpr (std::same_as<TKey, TKeyLogoBlob>) {
+            snapshot.emplace(std::move(fullSnapshot.LogoBlobsSnap));
+        } else if constexpr (std::same_as<TKey, TKeyBlock>) {
+            snapshot.emplace(std::move(fullSnapshot.BlocksSnap));
+        } else {
+            static_assert(std::same_as<TKey, TKeyBarrier>);
+            snapshot.emplace(std::move(fullSnapshot.BarriersSnap));
+        }
     }
 
     template <
@@ -647,9 +633,7 @@ namespace NKikimr {
         TMonotonic AckDeadline = TMonotonic::Max();
     };
 
-    template <>
-    void TLevelIndexStatActor<TKeyLogoBlob, TMemRecLogoBlob>::PrepareStat(IOutputStream& str,
-                                                                          bool pretty) {
+    static auto MakeLogoBlobsStatAggr(IOutputStream& str, bool pretty) {
         // aggregation class
         struct TAggr {
             TAggr(IOutputStream &str, bool pretty)
@@ -687,13 +671,10 @@ namespace NKikimr {
             bool Pretty;
         };
 
-        SetAggregator(std::make_shared<TAggr>(str, pretty));
+        return std::make_shared<TAggr>(str, pretty);
     }
 
-    template <>
-    void TLevelIndexStatActor<TKeyLogoBlob, TMemRecLogoBlob,
-            TEvGetLogoBlobIndexStatRequest, TEvGetLogoBlobIndexStatResponse
-    >::PrepareStat(std::unique_ptr<TEvGetLogoBlobIndexStatResponse>& result) {
+    static auto MakeLogoBlobIndexStatAggr(std::unique_ptr<TEvGetLogoBlobIndexStatResponse>& result) {
         // aggregation class
         struct TAggr {
             TAggr(std::unique_ptr<TEvGetLogoBlobIndexStatResponse> &result)
@@ -730,12 +711,10 @@ namespace NKikimr {
             std::unique_ptr<TEvGetLogoBlobIndexStatResponse> &Result;
         };
 
-        SetAggregator(std::make_shared<TAggr>(result));
+        return std::make_shared<TAggr>(result);
     }
 
-    template <>
-    void TLevelIndexStatActor<TKeyBlock, TMemRecBlock>::PrepareStat(IOutputStream& str,
-                                                                    bool pretty) {
+    static auto MakeBlocksStatAggr(IOutputStream& str, bool pretty) {
         // aggregation class
         struct TAggr {
             TAggr(IOutputStream &str, bool pretty)
@@ -814,12 +793,10 @@ namespace NKikimr {
         };
 
 
-        SetAggregator(std::make_shared<TAggr>(str, pretty));
+        return std::make_shared<TAggr>(str, pretty);
     }
 
-    template <>
-    void TLevelIndexStatActor<TKeyBarrier, TMemRecBarrier>::PrepareStat(IOutputStream& str,
-                                                                        bool pretty) {
+    static auto MakeBarriersStatAggr(IOutputStream& str, bool pretty) {
         // aggregation class
         struct TAggr {
             TAggr(IOutputStream &str, bool pretty)
@@ -912,7 +889,26 @@ namespace NKikimr {
         };
 
 
-        SetAggregator(std::make_shared<TAggr>(str, pretty));
+        return std::make_shared<TAggr>(str, pretty);
+    }
+
+    template <class TKey, class TMemRec, class TRequest, class TResponse>
+        requires CStatDb<TKey, TMemRec>
+    void TLevelIndexStatActor<TKey, TMemRec, TRequest, TResponse>::PrepareStat(IOutputStream& str, bool pretty) {
+        if constexpr (std::same_as<TKey, TKeyLogoBlob>) {
+            SetAggregator(MakeLogoBlobsStatAggr(str, pretty));
+        } else if constexpr (std::same_as<TKey, TKeyBlock>) {
+            SetAggregator(MakeBlocksStatAggr(str, pretty));
+        } else {
+            SetAggregator(MakeBarriersStatAggr(str, pretty));
+        }
+    }
+
+    template <class TKey, class TMemRec, class TRequest, class TResponse>
+        requires CStatDb<TKey, TMemRec>
+    void TLevelIndexStatActor<TKey, TMemRec, TRequest, TResponse>::PrepareStat(std::unique_ptr<TResponse>& result) {
+        static_assert(std::same_as<TKey, TKeyLogoBlob> && std::same_as<TResponse, TEvGetLogoBlobIndexStatResponse>);
+        SetAggregator(MakeLogoBlobIndexStatAggr(result));
     }
 
     template <class TKey, class TMemRec, class TRequest, class TResponse>

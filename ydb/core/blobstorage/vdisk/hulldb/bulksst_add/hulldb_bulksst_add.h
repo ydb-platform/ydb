@@ -90,24 +90,16 @@ namespace NKikimr {
         }
     };
 
-    template <>
-    inline TAddBulkSstEssence::TSstAndRecsNum<TLevelSegment<TKeyLogoBlob, TMemRecLogoBlob>>
-    TAddBulkSstEssence::EnsureOnlyOneSst<TKeyLogoBlob, TMemRecLogoBlob>() const {
-        Y_ABORT_UNLESS(BlocksAdditions.empty() && BarriersAdditions.empty() && LogoBlobsAdditions.size() == 1);
-        const auto &addition = LogoBlobsAdditions.at(0);
-        return addition;
-    }
-
-    template <>
-    inline TAddBulkSstEssence::TSstAndRecsNum<TLevelSegment<TKeyBlock, TMemRecBlock>>
-    TAddBulkSstEssence::EnsureOnlyOneSst<TKeyBlock, TMemRecBlock>() const {
-        Y_ABORT("Must not be called");
-    }
-
-    template <>
-    inline TAddBulkSstEssence::TSstAndRecsNum<TLevelSegment<TKeyBarrier, TMemRecBarrier>>
-    TAddBulkSstEssence::EnsureOnlyOneSst<TKeyBarrier, TMemRecBarrier>() const {
-        Y_ABORT("Must not be called");
+    template <class TKey, class TMemRec>
+    inline TAddBulkSstEssence::TSstAndRecsNum<TLevelSegment<TKey, TMemRec>>
+    TAddBulkSstEssence::EnsureOnlyOneSst() const {
+        if constexpr (std::is_same_v<TKey, TKeyLogoBlob>) {
+            Y_ABORT_UNLESS(BlocksAdditions.empty() && BarriersAdditions.empty() && LogoBlobsAdditions.size() == 1);
+            const auto &addition = LogoBlobsAdditions.at(0);
+            return addition;
+        } else {
+            Y_ABORT("Must not be called");
+        }
     }
 
     ////////////////////////////////////////////////////////////////////////////////

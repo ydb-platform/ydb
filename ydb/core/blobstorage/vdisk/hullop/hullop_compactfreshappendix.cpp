@@ -52,37 +52,25 @@ namespace NKikimr {
         {}
     };
 
-   template <>
-   void RunFreshAppendixCompaction<TKeyLogoBlob, TMemRecLogoBlob>(
+   template <class TKey, class TMemRec>
+   void RunFreshAppendixCompaction(
            const TActorContext &ctx,
            const TIntrusivePtr<TVDiskContext> &vctx,
            TActorId recipient,
-           typename ::NKikimr::TFreshData<TKeyLogoBlob, TMemRecLogoBlob>::TCompactionJob &&job)
+           typename ::NKikimr::TFreshData<TKey, TMemRec>::TCompactionJob &&job)
    {
-       using TCompaction = TFreshAppendixCompaction<TKeyLogoBlob, TMemRecLogoBlob>;
+       using TCompaction = TFreshAppendixCompaction<TKey, TMemRec>;
        RunInBatchPool(ctx, new TCompaction(vctx, recipient, std::move(job)));
    }
 
-   template <>
-   void RunFreshAppendixCompaction<TKeyBlock, TMemRecBlock>(
-           const TActorContext &ctx,
-           const TIntrusivePtr<TVDiskContext> &vctx,
-           TActorId recipient,
-           typename ::NKikimr::TFreshData<TKeyBlock, TMemRecBlock>::TCompactionJob &&job)
-   {
-        using TCompaction = TFreshAppendixCompaction<TKeyBlock, TMemRecBlock>;
-        RunInBatchPool(ctx, new TCompaction(vctx, recipient, std::move(job)));
-   }
-
-   template <>
-   void RunFreshAppendixCompaction<TKeyBarrier, TMemRecBarrier>(
-           const TActorContext &ctx,
-           const TIntrusivePtr<TVDiskContext> &vctx,
-           TActorId recipient,
-           typename ::NKikimr::TFreshData<TKeyBarrier, TMemRecBarrier>::TCompactionJob &&job)
-   {
-        using TCompaction = TFreshAppendixCompaction<TKeyBarrier, TMemRecBarrier>;
-        RunInBatchPool(ctx, new TCompaction(vctx, recipient, std::move(job)));
-   }
+   template void RunFreshAppendixCompaction<TKeyLogoBlob, TMemRecLogoBlob>(const TActorContext &ctx,
+           const TIntrusivePtr<TVDiskContext> &vctx, TActorId recipient,
+           typename ::NKikimr::TFreshData<TKeyLogoBlob, TMemRecLogoBlob>::TCompactionJob &&job);
+   template void RunFreshAppendixCompaction<TKeyBlock, TMemRecBlock>(const TActorContext &ctx,
+           const TIntrusivePtr<TVDiskContext> &vctx, TActorId recipient,
+           typename ::NKikimr::TFreshData<TKeyBlock, TMemRecBlock>::TCompactionJob &&job);
+   template void RunFreshAppendixCompaction<TKeyBarrier, TMemRecBarrier>(const TActorContext &ctx,
+           const TIntrusivePtr<TVDiskContext> &vctx, TActorId recipient,
+           typename ::NKikimr::TFreshData<TKeyBarrier, TMemRecBarrier>::TCompactionJob &&job);
 
 } // NKikimr

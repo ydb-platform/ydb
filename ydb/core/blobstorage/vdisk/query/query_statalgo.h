@@ -215,10 +215,18 @@ namespace NKikimr {
                 , Channel(channel)
             {}
 
-            // default implementation
             bool Check(const TKey &key) const {
-                Y_UNUSED(key);
-                return true;
+                if constexpr (std::is_same_v<TKey, TKeyLogoBlob>) {
+                    const auto &id = key.LogoBlobID();
+                    return id.TabletID() == TabletId && id.Channel() == Channel;
+                } else if constexpr (std::is_same_v<TKey, TKeyBarrier>) {
+                    return key.TabletId == TabletId && key.Channel == Channel;
+                } else if constexpr (std::is_same_v<TKey, TKeyBlock>) {
+                    return key.TabletId == TabletId;
+                } else {
+                    Y_UNUSED(key);
+                    return true;
+                }
             }
 
             void Output(IOutputStream &str) const {
@@ -352,16 +360,19 @@ namespace NKikimr {
             }
         }
 
-        // default implementation
         static TString IngressToString(const TBlobStorageGroupInfo::TTopology *top,
                                        const TVDiskIdShort &vdisk,
                                        const TKey &key,
                                        const TMemRec &memRec) {
-            Y_UNUSED(top);
-            Y_UNUSED(vdisk);
-            Y_UNUSED(key);
-            Y_UNUSED(memRec);
-            return TString();
+            if constexpr (std::is_same_v<TKey, TKeyLogoBlob>) {
+                return memRec.GetIngress().ToString(top, vdisk, key.LogoBlobID());
+            } else {
+                Y_UNUSED(top);
+                Y_UNUSED(vdisk);
+                Y_UNUSED(key);
+                Y_UNUSED(memRec);
+                return TString();
+            }
         }
 
     public:
@@ -423,34 +434,5 @@ namespace NKikimr {
         TMaybe<TSstIterator> SstIt;
         TMaybe<TMemIterator> MemIt;
     };
-
-    template <>
-    inline TString
-    TDbDumper<TKeyLogoBlob, TMemRecLogoBlob>::IngressToString(const TBlobStorageGroupInfo::TTopology *top,
-                                                              const TVDiskIdShort &vdisk,
-                                                              const TKeyLogoBlob &key,
-                                                              const TMemRecLogoBlob &memRec) {
-        return memRec.GetIngress().ToString(top, vdisk, key.LogoBlobID());
-    }
-
-    // specialization for TDbDumper::TConstraint::Check
-    template <>
-    inline bool
-    TDbDumper<TKeyLogoBlob, TMemRecLogoBlob>::TConstraint::Check(const TKeyLogoBlob &key) const {
-        const auto &id = key.LogoBlobID();
-        return id.TabletID() == TabletId && id.Channel() == Channel;
-    }
-
-    template <>
-    inline bool
-    TDbDumper<TKeyBarrier, TMemRecBarrier>::TConstraint::Check(const TKeyBarrier &key) const {
-        return key.TabletId == TabletId && key.Channel == Channel;
-    }
-
-    template <>
-    inline bool
-    TDbDumper<TKeyBlock, TMemRecBlock>::TConstraint::Check(const TKeyBlock &key) const {
-        return key.TabletId == TabletId;
-    }
 
 } // NKikimr

@@ -63,9 +63,16 @@ We use the following symbols as abbreviations:
 1. ✅ **Allow administrators to stop another user’s query**.
 1. ✅ ㉖ **TRUNCATE TABLE**
 1. ✅ ㉖ **`SET NOT NULL` for existing table columns**
+1. ✅ ㉖ **`DISCARD SELECT`** (execute a statement without returning results, 26.2)
+1. ㉖ **Compilation cache warmup** on node startup (opt-in since 26.1; enabled by default in 26.4)
+1. 🚧 ㉕ **Graceful node shutdown** (finish in-flight queries, enabled by default in 26.2; notify SDKs before shutdown in 26.4)
+1. ㉔ **Query tracing** with configurable detail levels (compilation and execution spans, 26.4)
+1. ㉖ **Hourly query metrics** in `.sys/query_metrics_one_hour` (enabled by default in main; disabled by default in 26.4)
+1. ㉖ **Progress of running queries** in `.sys/query_sessions` (enabled by default in main; disabled by default in 26.4)
 1. ㉗ **SnapshotRW isolation level** (stronger than read-committed; snapshot reads and writes use a consistent snapshot)
 1. ㉗ **CHECKSUM TABLE** (verify data integrity)
 1. ㉗ **Functional (expression-based) secondary indexes** for row tables
+1. ㉗ **Query plan cache v2** (query re-optimization without full recompilation)
 
 ## Database Core (Tablets, etc)
 1. ✅ ㉔ **Exact Nearest Neighbor Vector Search**
@@ -123,7 +130,7 @@ storage
 1. ㉗ **BigString support in DataShard** and large BLOB/CLOB/UTF8 (>8MB)
 
 ### Hardcore or system wide
-1. ✅ ㉔ **Tracing** capabilities (basic request tracing released in 24.3; user-facing KQP spans are a separate code-ready increment)
+1. ✅ ㉔ **Tracing** capabilities (basic request tracing released in 24.3)
 1. ㉔ Automatically **balance tablet channels** via BlobStorage groups
 1. ✅ ㉓ **Datashard iterator reads via MVCC**
 1. 🚧 ㉓ **Avoid Node Broker as SPF** (72-hour Data Plane operation without NodeBroker is confirmed; the broader emergency-mode project and the NBS-specific guarantee are not established as complete)

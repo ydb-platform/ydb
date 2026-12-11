@@ -54,7 +54,7 @@ public:
     NHdrf::NDynamic::TQueryPtr GetReadQuery(const NHdrf::TDatabaseId& databaseId, const NHdrf::TPoolId& poolId);
     bool RemoveQuery(const NHdrf::TQueryId& queryId, bool isForceRemove = false);
 
-    void UpdateFairShare();
+    NHdrf::NSnapshot::TRootPtr UpdateFairShare();
 
     // Returns per-leaf-pool CpuFairShare / TotalCpu, normalized to [0..1].
     THashMap<NHdrf::TFullPoolId, double> GetLeafPoolFairShares() const;

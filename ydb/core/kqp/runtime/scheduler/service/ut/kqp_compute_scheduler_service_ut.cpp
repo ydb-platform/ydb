@@ -120,7 +120,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
                 UNIT_ASSERT_VALUES_EQUAL(attrs.GetCpuGuarantee(), cpu / 2);
                 UNIT_ASSERT_VALUES_EQUAL(attrs.GetReadLimit(), TDuration::MilliSeconds(500));
                 UNIT_ASSERT_VALUES_EQUAL(attrs.GetMemoryLimit(), 300_MB);
-                UNIT_ASSERT_VALUES_EQUAL(query->GetSnapshot()->GetParent()->CpuFairShare, cpu / 2);
+                UNIT_ASSERT_VALUES_EQUAL(query->GetSnapshot()->CpuFairShare, cpu / 2);
             }
         }
         f.Tick(2.25f);
@@ -136,18 +136,16 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
         const auto a = f.AddDemand("a", 1, 8);
         const auto b = f.AddDemand("b", 2, 8);
         f.Tick(8);
-        UNIT_ASSERT_VALUES_EQUAL(b->GetSnapshot()->GetParent()->GetCpuGuarantee(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(b->GetParent()->GetConfiguredAttributes().GetCpuGuarantee(), 1);
         UNIT_ASSERT_VALUES_EQUAL(b->GetSnapshot()->CpuFairShare, 1);
 
         // The balance from the 8-CPU snapshot survives the policy update.
         for (ui64 expectedB : {1, 0}) {
             f.Tick(4);
-            const auto* poolA = a->GetSnapshot()->GetParent();
-            const auto* poolB = b->GetSnapshot()->GetParent();
-            UNIT_ASSERT_VALUES_EQUAL(poolA->GetCpuGuarantee(), 3);
-            UNIT_ASSERT_VALUES_EQUAL(poolB->GetCpuGuarantee(), 0);
-            UNIT_ASSERT_VALUES_EQUAL(poolA->CpuFairShare + poolB->CpuFairShare, 4);
-            UNIT_ASSERT_VALUES_EQUAL(poolB->CpuFairShare, expectedB);
+            UNIT_ASSERT_VALUES_EQUAL(a->GetParent()->GetConfiguredAttributes().GetCpuGuarantee(), 3);
+            UNIT_ASSERT_VALUES_EQUAL(b->GetParent()->GetConfiguredAttributes().GetCpuGuarantee(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(a->GetSnapshot()->CpuFairShare + b->GetSnapshot()->CpuFairShare, 4);
+            UNIT_ASSERT_VALUES_EQUAL(b->GetSnapshot()->CpuFairShare, expectedB);
         }
     }
 
@@ -407,7 +405,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
             auto first = registerQuery(2);
             UNIT_ASSERT(first);
             UNIT_ASSERT(first->GetSnapshot());
-            UNIT_ASSERT(first->GetSnapshot()->GetParent());
+            UNIT_ASSERT(!first->GetSnapshot()->IsDetached());
             UNIT_ASSERT(existing->GetSnapshot() != previous);
             const auto updated = existing->GetSnapshot();
             auto second = registerQuery(3);

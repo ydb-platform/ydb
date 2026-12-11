@@ -334,7 +334,7 @@ THashMap<NHdrf::TFullPoolId, double> TComputeScheduler::GetLeafPoolFairShares() 
     return result;
 }
 
-void TComputeScheduler::UpdateFairShare() {
+NHdrf::NSnapshot::TRootPtr TComputeScheduler::UpdateFairShare() {
     TGuard updateLock(UpdateMutex);
     auto startTime = TMonotonic::Now();
 
@@ -357,6 +357,7 @@ void TComputeScheduler::UpdateFairShare() {
     }
 
     Counters.UpdateFairShare->Add((TMonotonic::Now() - startTime).MicroSeconds());
+    return snapshot;
 }
 
 } // namespace NScheduler

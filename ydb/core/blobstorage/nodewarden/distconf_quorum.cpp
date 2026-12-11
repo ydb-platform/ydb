@@ -382,7 +382,9 @@ namespace NKikimr::NStorage {
             return {.Error = "Prepared checkpoint conflicts with the active configuration"};
         }
         std::map<std::pair<ui64, TActorId>, const TConfig*> accepted;
+        bool currentConfigPublishedByAll = head == TStorageConfigMeta(base);
         for (const auto* record : records) {
+            currentConfigPublishedByAll &= TStorageConfigMeta(record->GetCommittedStorageConfig()) == head;
             if (!record->HasAcceptedBallot() || !record->GetCommitPendingFingerprint().empty()) {
                 continue;
             }
@@ -401,7 +403,8 @@ namespace NKikimr::NStorage {
         }
         return {.Checkpoint = std::make_shared<const TConfig>(checkpoint),
             .Accepted = accepted.empty() ? nullptr : std::make_shared<const TConfig>(*accepted.rbegin()->second),
-            .NeedsCheckpointSync = checkpoints.size() > 1};
+            .NeedsCheckpointSync = checkpoints.size() > 1,
+            .CurrentConfigPublishedByAll = currentConfigPublishedByAll};
     }
 
 } // NKikimr::NStorage

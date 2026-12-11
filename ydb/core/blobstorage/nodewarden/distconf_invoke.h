@@ -93,6 +93,7 @@ namespace NKikimr::NStorage {
 
         void ExecuteQuery();
         void PrepareConfigBallot(bool retryHigher = true);
+        void CompletePrepare(const NKikimrBlobStorage::TConfigBallot& ballot, const NKikimrBlobStorage::TStorageConfig& checkpoint);
         void RecoverAcceptedConfig(const NKikimrBlobStorage::TConfigBallot& ballot, const TPrepareConfigResult& prepared);
         bool AdoptVotingBase(const TProcessCollectConfigsResult& result);
         void IssueScatterTask(TEvScatter&& task, TGatherCallback callback, TMonotonic gatherDeadline = TMonotonic::Max());

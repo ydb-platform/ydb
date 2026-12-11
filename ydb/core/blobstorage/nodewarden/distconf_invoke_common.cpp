@@ -148,6 +148,11 @@ namespace NKikimr::NStorage {
             if (prepared.Accepted && !prepared.NeedsCheckpointSync) {
                 return RecoverAcceptedConfig(ballot, prepared);
             }
+            const auto* op = std::get_if<TInvokeExternalOperation>(&Query);
+            if (!prepared.Accepted && prepared.CurrentConfigPublishedByAll && !ConfigAwaitingCommit
+                    && !(op && op->Command.GetQueryConfig().GetRequireFresh())) {
+                return CompletePrepare(ballot, *checkpoint);
+            }
             TEvScatter commit;
             auto *request = commit.MutableProposeStorageConfig();
             *request->MutableBallot() = ballot;
@@ -167,16 +172,21 @@ namespace NKikimr::NStorage {
                 if (acks.empty() || !HasConfigQuorum(*checkpoint, acks, TBridgePileId(), *Self->Cfg)) {
                     throw TExNoQuorum() << "No quorum for the recovered checkpoint";
                 }
-                Self->ConfigRecoveryRequired = false;
-                InvokeOtherActor(*Self, &TDistributedConfigKeeper::ApplyCommittedStorageConfig, *checkpoint);
-                if (!Self->Scepter || Self->Binding || TStorageConfigMeta(*Self->StorageConfig) != TStorageConfigMeta(*checkpoint)) {
-                    throw TExRace() << "Root changed during checkpoint publication";
-                }
-                Self->PreparedBallot.emplace(TPreparedBallot{ballot, TStorageConfigMeta(*checkpoint)});
                 CommitQuorumConfirmed = true;
-                ExecuteQuery();
+                CompletePrepare(ballot, *checkpoint);
             });
         });
+    }
+
+    void TInvokeRequestHandlerActor::CompletePrepare(const NKikimrBlobStorage::TConfigBallot& ballot,
+            const NKikimrBlobStorage::TStorageConfig& checkpoint) {
+        Self->ConfigRecoveryRequired = false;
+        InvokeOtherActor(*Self, &TDistributedConfigKeeper::ApplyCommittedStorageConfig, checkpoint);
+        if (!Self->Scepter || Self->Binding || TStorageConfigMeta(*Self->StorageConfig) != TStorageConfigMeta(checkpoint)) {
+            throw TExRace() << "Root changed during checkpoint publication";
+        }
+        Self->PreparedBallot.emplace(TPreparedBallot{ballot, TStorageConfigMeta(checkpoint)});
+        ExecuteQuery();
     }
 
     void TInvokeRequestHandlerActor::RecoverAcceptedConfig(const NKikimrBlobStorage::TConfigBallot& ballot,

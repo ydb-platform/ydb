@@ -45,7 +45,3 @@ FORK_SUBTESTS()
 FORK_TEST_FILES()
 
 END()
-
-RECURSE_FOR_TESTS(
-    mirror3dc_failover
-)

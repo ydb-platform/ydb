@@ -1894,20 +1894,19 @@ private:
             return;
         }
 
-        NIceDb::TNiceDb db(txc.DB);
-
         auto& item = importInfo->Items.at(msg.ItemIdx);
-        Self->RunningImportSchemeGetters.erase(std::exchange(item.SchemeGetter, {}));
-
-        if (importInfo->State == EState::Cancelled || importInfo->State == EState::Done) {
-            // A late getter reply must not resurrect a finished import
-            YDB_LOG_DEBUG("TImport::TTxProgress: OnSchemeResult dropped, import is finished",
+        if (importInfo->State != EState::Waiting || item.SchemeGetter != SchemeResult->Sender) {
+            Self->RunningImportSchemeGetters.erase(SchemeResult->Sender);
+            YDB_LOG_DEBUG("TImport::TTxProgress: OnSchemeResult ignored stale getter reply",
                 {"id", msg.ImportId},
                 {"item", msg.ItemIdx},
+                {"sender", SchemeResult->Sender},
             );
             return;
         }
+        Self->RunningImportSchemeGetters.erase(std::exchange(item.SchemeGetter, {}));
 
+        NIceDb::TNiceDb db(txc.DB);
         if (!msg.Success) {
             return CancelAndPersist(db, importInfo, msg.ItemIdx, msg.Error, "cannot get scheme");
         }

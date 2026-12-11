@@ -361,6 +361,7 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
     STATEFN(StateValidateColumnExpressions) {
         switch (ev->GetTypeRewrite()) {
             hFunc(NKqp::NPrivateEvents::TEvValidateColumnExpressionsResponse, Handle);
+            hFunc(TEvents::TEvWakeup, Handle);
         default:
             return StateBase(ev);
         }
@@ -372,6 +373,9 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         }
         ColumnExpressionValidator = {};
         const auto& result = ev->Get()->Record;
+        if (NKqp::IsRetryableColumnExpressionValidationStatus(result.GetStatus())) {
+            return Retry();
+        }
         if (result.GetStatus() != Ydb::StatusIds::SUCCESS) {
             return Error(ConvertStatus(static_cast<NYdb::EStatus>(result.GetStatus())), result.GetError());
         }
@@ -1393,6 +1397,8 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         const auto state = CurrentStateFunc();
         if (state == &TThis::StateDescribeSrcPath) {
             DescribeSrcPath();
+        } else if (state == &TThis::StateValidateColumnExpressions && !ColumnExpressionValidator) {
+            ValidateColumnExpressions(std::move(PendingTableScheme));
         } else if (state == &TThis::StateDescribeStream) {
             DescribeStream();
         } else if (state == &TThis::StateDescribeDstPath) {

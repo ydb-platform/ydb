@@ -6,11 +6,13 @@
 
 
 #include <ydb/core/base/tablet_pipecache.h>
+#include <ydb/core/kqp/common/compilation/column_expressions.h>
 #include <ydb/core/persqueue/public/cluster_tracker/cluster_tracker.h>
 #include <ydb/core/persqueue/public/constants.h>
 #include <ydb/core/persqueue/public/partition_key_range/partition_key_range.h>
 #include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/core/protos/replication.pb.h>
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/actors/test_runtime.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
@@ -686,10 +688,10 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         Basic("/Root/Replicated");
     }
 
-    Y_UNIT_TEST(CreateTableWithExpressionDefault) {
+    Y_UNIT_TEST_TWIN(CreateTableWithExpressionDefault, RetryValidation) {
         TFeatureFlags flags;
         flags.FeatureFlags.SetEnableDefaultFromExpression(true);
-        TEnv env(flags);
+        TEnv env(flags, true, RetryValidation ? ERuntimeMode::Simulated : ERuntimeMode::RealThreads);
         auto source = MakeTableDescription(TTestTableDescription{
             .Name = "Table",
             .KeyColumns = {"key"},
@@ -703,11 +705,21 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         expression->SetWritable(true);
         env.CreateTable("/Root", *source);
 
-        env.GetRuntime().Register(CreateDstCreator(
+        auto& runtime = env.GetRuntime();
+        NActors::TBlockEvents<NKqp::NPrivateEvents::TEvValidateColumnExpressionsRequest> requests(runtime,
+            [](const auto&) { return RetryValidation; });
+        runtime.Register(CreateDstCreator(
             env.GetSender(), env.GetSchemeshardId("/Root/Table"), env.GetYdbProxy(),
             "/Root", env.GetPathId("/Root"),
             1 /* rid */, 1 /* tid */, TReplication::ETargetKind::Table,
             "/Root/Table", "/Root/Replica", EReplicationMode::ReadOnly, EConsistencyLevel::Row));
+        if constexpr (RetryValidation) {
+            runtime.WaitFor("column expression validation started", [&] { return !requests.empty(); });
+            const auto validator = requests.front()->Sender;
+            requests.Stop();
+            requests.clear();
+            runtime.Send(new IEventHandle(validator, env.GetSender(), new TEvents::TEvWakeup()));
+        }
         auto result = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
         UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Error);
         const auto replica = env.GetDescription("/Root/Replica");

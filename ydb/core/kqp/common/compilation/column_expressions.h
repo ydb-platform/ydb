@@ -32,6 +32,12 @@ struct TEvValidateColumnExpressionsResponse
 
 namespace NKikimr::NKqp {
 
+inline bool IsRetryableColumnExpressionValidationStatus(Ydb::StatusIds::StatusCode status) {
+    return status == Ydb::StatusIds::UNAVAILABLE
+        || status == Ydb::StatusIds::OVERLOADED
+        || status == Ydb::StatusIds::TIMEOUT;
+}
+
 NActors::IActor* CreateColumnExpressionValidator(NActors::TActorId replyTo, TString database,
     NKikimrSchemeOp::TTableDescription schema);
 

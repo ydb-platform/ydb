@@ -10,6 +10,7 @@
 #include <ydb/core/base/localdb.h>
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/kesus/tablet/events.h>
+#include <ydb/core/kqp/common/compilation/column_expressions.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/metering/metering.h>
 #include <ydb/core/persqueue/public/constants.h>
@@ -4377,6 +4378,78 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             }
             primary_key: "key"
         )";
+    }
+
+    THashMap<TString, TString> ColumnExpressionBackup(const TString& literal = "fallback") {
+        Ydb::Table::CreateTableRequest scheme;
+        auto* key = scheme.add_columns();
+        key->set_name("key");
+        key->mutable_type()->mutable_optional_type()->mutable_item()->set_type_id(Ydb::Type::UINT64);
+        auto* value = scheme.add_columns();
+        value->set_name("value");
+        value->mutable_type()->mutable_optional_type()->mutable_item()->set_type_id(Ydb::Type::UINT64);
+        value->mutable_default_from_expression()->set_expression("RandomNumber(1) * 0ul + 42ul");
+        auto* payload = scheme.add_columns();
+        payload->set_name("payload");
+        payload->mutable_type()->mutable_optional_type()->mutable_item()->set_type_id(Ydb::Type::STRING);
+        payload->mutable_from_literal()->mutable_type()->set_type_id(Ydb::Type::STRING);
+        payload->mutable_from_literal()->mutable_value()->set_bytes_value(literal);
+        scheme.add_primary_key("key");
+        TString text;
+        UNIT_ASSERT(google::protobuf::TextFormat::PrintToString(scheme, &text));
+        return {
+            {"/metadata.json", R"({"version": 0})"},
+            {"/scheme.pb", std::move(text)},
+            {"/data_00.csv", "1,7,\"body\"\n"},
+        };
+    }
+
+    Y_UNIT_TEST_TWIN(ColumnExpressionValidationRetriesAfterUnavailable, CancelBeforeRetry) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true));
+        runtime.GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
+        TPortManager ports;
+        const auto port = ports.GetPort();
+        TS3Mock s3(ColumnExpressionBackup(), TS3Mock::TSettings(port));
+        UNIT_ASSERT(s3.Start());
+
+        NActors::TBlockEvents<NKqp::NPrivateEvents::TEvValidateColumnExpressionsRequest> requests(runtime);
+        constexpr ui64 importId = 100;
+        TestImport(runtime, importId, "/MyRoot", Sprintf(ImportTableRequest().c_str(), port));
+        runtime.WaitFor("column expression validation started", [&] { return !requests.empty(); });
+        const auto validator = requests.front()->Sender;
+        requests.clear();
+        if constexpr (!CancelBeforeRetry) {
+            requests.Stop();
+        }
+        NActors::TBlockEvents<NKqp::NPrivateEvents::TEvValidateColumnExpressionsResponse> replies(runtime,
+            [validator](const auto& ev) { return CancelBeforeRetry && ev->Sender == validator; });
+        runtime.Send(new IEventHandle(validator, runtime.AllocateEdgeActor(), new TEvents::TEvWakeup()));
+
+        if constexpr (CancelBeforeRetry) {
+            runtime.WaitFor("validator reported a timeout", [&] { return !replies.empty(); });
+            const auto getter = replies.front()->Recipient;
+            TBlockEvents<TEvents::TEvWakeup> retries(runtime, [getter](const auto& ev) { return ev->Recipient == getter; });
+            replies.Stop().Unblock();
+            runtime.WaitFor("getter scheduled a retry", [&] { return !retries.empty(); });
+            TBlockEvents<TEvents::TEvPoisonPill> cancellations(runtime, [getter](const auto& ev) { return ev->Recipient == getter; });
+            TestCancelImport(runtime, importId + 1, "/MyRoot", importId);
+            runtime.WaitFor("getter was cancelled", [&] { return !cancellations.empty(); });
+
+            retries.Stop().Unblock();
+            runtime.SimulateSleep(TDuration::Seconds(1));
+            UNIT_ASSERT_C(requests.empty(), "Cancelled import restarted column expression validation");
+            cancellations.Stop().Unblock();
+            env.TestWaitNotification(runtime, importId);
+            TestGetImport(runtime, importId, "/MyRoot", Ydb::StatusIds::CANCELLED);
+            return;
+        }
+
+        env.TestWaitNotification(runtime, importId);
+        TestGetImport(runtime, importId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        const auto table = DescribePath(runtime, "/MyRoot/Table");
+        UNIT_ASSERT_VALUES_EQUAL(table.GetPathDescription().GetTable().GetColumns(1)
+            .GetDefaultFromExpression().GetExprText(), "RandomNumber(1) * 0ul + 42ul");
     }
 
     void CreateReplicaPlaceholder(TTestBasicRuntime& runtime, TTestEnv& env, ui64 txId,

@@ -711,7 +711,15 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         }
     }
 
+    bool IsCurrentSchemeGetter() const {
+        return ImportInfo->State == TImportInfo::EState::Waiting
+            && ImportInfo->Items.at(ItemIdx).SchemeGetter == SelfId();
+    }
+
     void ValidateColumnExpressions() {
+        if (ColumnExpressionValidator || !IsCurrentSchemeGetter()) {
+            return;
+        }
         const auto& table = ImportInfo->Items.at(ItemIdx).Table;
         if (!table || table->store_type() == Ydb::Table::STORE_TYPE_COLUMN || !HasColumnExpressions(table->columns())) {
             return DownloadSchemeDependencies();
@@ -729,8 +737,15 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
     }
 
     void HandleColumnExpressions(NKqp::NPrivateEvents::TEvValidateColumnExpressionsResponse::TPtr& ev) {
+        if (ev->Sender != ColumnExpressionValidator || !IsCurrentSchemeGetter()) {
+            return;
+        }
         ColumnExpressionValidator = {};
         auto& result = ev->Get()->Record;
+        if (NKqp::IsRetryableColumnExpressionValidationStatus(result.GetStatus())) {
+            Schedule(TDuration::Seconds(3), new TEvents::TEvWakeup());
+            return;
+        }
         if (result.GetStatus() != Ydb::StatusIds::SUCCESS) {
             return Reply(result.GetStatus(), result.GetError());
         }
@@ -1362,6 +1377,7 @@ public:
     STATEFN(StateValidateColumnExpressions) {
         switch (ev->GetTypeRewrite()) {
             hFunc(NKqp::NPrivateEvents::TEvValidateColumnExpressionsResponse, HandleColumnExpressions);
+            sFunc(TEvents::TEvWakeup, ValidateColumnExpressions);
             sFunc(TEvents::TEvPoisonPill, PassAway);
         }
     }

@@ -454,6 +454,7 @@ public:
     bool EnableBorrowedSplitCompaction = false;
     bool EnableMoveIndex = true;
     bool EnableRebuildIndex = false;
+    bool EnableRebuildGlobalSyncIndexes = false;
     bool EnableAlterDatabaseCreateHiveFirst = false;
     bool EnableStatistics = false;
     bool EnableWasmCompileController = false;

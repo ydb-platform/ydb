@@ -3412,6 +3412,7 @@ public:
                     auto add_index = alterTableRequest.add_add_indexes();
                     TString rebuildIndexName;
                     bool hasUserColumns = false;
+                    bool hasUserSettings = false;
 
                     // Parse the same way as addIndex
                     for (size_t i = 0; i < listNode.Size(); ++i) {
@@ -3436,6 +3437,7 @@ public:
                                 add_index->add_data_columns(TString(column.Value()));
                             }
                         } else if (n == "indexSettings") {
+                            hasUserSettings = true;
                             // Defer settings parsing until after we resolve the index type
                         }
                     }
@@ -3455,9 +3457,21 @@ public:
                         return SyncError();
                     }
 
+                    if (existingIndex->Type == NYql::TIndexDescription::EType::GlobalSync) {
+                        if (hasUserSettings) {
+                            ctx.AddError(TIssue(ctx.GetPosition(action.Pos()),
+                                "REBUILD INDEX does not support column or settings overrides for GLOBAL SYNC indexes"));
+                            return SyncError();
+                        }
+                        // SchemeShard gets the definition from the live index.
+                        add_index->mutable_global_index();
+                        alterTableFlags |= NKqpProto::TKqpSchemeOperation::FLAG_REBUILD_INDEX;
+                        continue;
+                    }
+
                     if (!NYql::TIndexDescription::IsVectorIndex(existingIndex->Type)) {
                         ctx.AddError(TIssue(ctx.GetPosition(action.Pos()),
-                            TStringBuilder() << "REBUILD INDEX is only supported for vector indexes"));
+                            "REBUILD INDEX is only supported for GLOBAL SYNC and vector indexes"));
                         return SyncError();
                     }
 

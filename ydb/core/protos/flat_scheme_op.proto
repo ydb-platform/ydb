@@ -1586,6 +1586,8 @@ message TBuildIndexOutcome {
     message TApply {
         // Path id of the index whose creation was done
         optional NKikimrProto.TPathID IndexPathId = 1;
+        // Rebuilding an unchanged index does not change the public table schema.
+        optional bool SuppressCdcSchemaChange = 2;
     }
 
     reserved 1; // Apply type was changed from Empty to TApply

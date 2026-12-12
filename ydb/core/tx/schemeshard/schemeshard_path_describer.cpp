@@ -8,6 +8,7 @@
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
 #include <ydb/core/protos/table_stats.pb.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
+#include <ydb/core/tx/schemeshard/index/index_build_info.h>
 
 #include <util/stream/format.h>
 
@@ -1967,6 +1968,18 @@ void TSchemeShard::DescribeTableIndex(const TPathId& pathId, const TString& name
     const auto* indexPathPtr = PathsById.FindPtr(pathId);
     Y_ABORT_UNLESS(indexPathPtr);
     const auto& indexPath = *indexPathPtr->Get();
+
+    if (indexInfo->Type == NKikimrSchemeOp::EIndexTypeGlobal && indexInfo->State == NKikimrSchemeOp::EIndexStateReady) {
+        if (const auto* buildId = TxIdToIndexBuilds.FindPtr(indexPath.CreateTxId)) {
+            const auto* build = IndexBuilds.FindPtr(*buildId);
+            if (build && (*build)->IsGlobalSyncRebuild() && (*build)->InitiateTxId == indexPath.CreateTxId &&
+                (*build)->TablePathId == indexPath.ParentPathId && (*build)->RebuildIndexName == name)
+            {
+                // MoveIndex can publish the persisted Ready state under the original name.
+                entry.SetState(NKikimrSchemeOp::EIndexStateWriteOnly);
+            }
+        }
+    }
 
     ui64 dataSize = 0;
     for (const auto& indexImplTablePathId : indexPath.GetChildren()) {

@@ -369,7 +369,8 @@ static bool BuildAlterTableAddIndexRequestImpl(const TRequest* req, NKikimrIndex
         return false;
     }
 
-    if (!desc.index_columns_size()) {
+    const bool isRebuild = flags & NKqpProto::TKqpSchemeOperation::FLAG_REBUILD_INDEX;
+    if (!desc.index_columns_size() && !(isRebuild && desc.has_global_index())) {
         code = Ydb::StatusIds::BAD_REQUEST;
         error = "At least one column must be specified";
         return false;
@@ -389,7 +390,7 @@ static bool BuildAlterTableAddIndexRequestImpl(const TRequest* req, NKikimrIndex
         settings->set_if_not_exist(true);
     }
 
-    if (flags & NKqpProto::TKqpSchemeOperation::FLAG_REBUILD_INDEX) {
+    if (isRebuild) {
         settings->set_is_rebuild(true);
     }
 

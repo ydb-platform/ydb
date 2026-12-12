@@ -358,6 +358,12 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateIndexPropose(
     if (buildInfo.IsBuildIndex()) {
         auto path = TPath::Init(buildInfo.TablePathId, ss);
         const auto& tableInfo = ss->Tables.at(path->PathId);
+        if (buildInfo.IsGlobalSyncRebuild()) {
+            const auto source = path.Child(buildInfo.IndexName);
+            if (source.IsResolved() && !source.IsDeleted()) {
+                propose->Record.SetOwner(source->Owner);
+            }
+        }
         // For TIndexBuildInfo::FillIndexPresharding()
         buildInfo.IndexPartitions = tableInfo->GetPartitionStore().size();
         modifyScheme.SetOperationType(NKikimrSchemeOp::ESchemeOpCreateIndexBuild);

@@ -237,6 +237,10 @@ struct TIndexBuildInfo: public TSimpleRefCount<TIndexBuildInfo> {
     // Empty for builds started before online rebuilds were supported.
     TString RebuildIndexName;
 
+    bool IsGlobalSyncRebuild() const {
+        return IsRebuild && !RebuildIndexName.empty() && IndexType == NKikimrSchemeOp::EIndexTypeGlobal;
+    }
+
     const TString& GetBuildIndexName() const {
         return RebuildIndexName.empty() ? IndexName : RebuildIndexName;
     }

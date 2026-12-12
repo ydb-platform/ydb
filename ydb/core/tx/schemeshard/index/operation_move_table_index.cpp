@@ -473,6 +473,7 @@ public:
         newIndexData->AlterData = srcIndexInfo->GetNextVersion();
 
 
+
         IncParentDirAlterVersionWithRepublishSafeWithUndo(OperationId, dstPath, context.SS, context.OnComplete);
         IncParentDirAlterVersionWithRepublishSafeWithUndo(OperationId, srcPath, context.SS, context.OnComplete);
 

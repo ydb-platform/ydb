@@ -7,6 +7,8 @@
 #include <util/generic/ptr.h>
 #include <util/generic/vector.h>
 
+#include <type_traits>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
 namespace NKikimr {
@@ -31,6 +33,8 @@ protected:
     void Send(const TActorId& recipient, THolder<TEvent> ev, ui32 flags = 0, ui64 cookie = 0) {
         return Send(recipient, static_cast<IEventBase*>(ev.Release()), flags, cookie);
     }
+
+    void CancelExportItemPublication(NIceDb::TNiceDb& db, TExportInfo& exportInfo, ui32 itemIdx);
 
     TPathId DomainPathId(const TString& dbName) const {
         const TPath domainPath = TPath::Resolve(dbName, Self);

@@ -9,10 +9,15 @@ namespace Ydb::Operations {
 
 namespace NKikimr::NBackup {
     enum class EBackupFileType : unsigned char;
+    struct TTableChecksum;
 }
 
 namespace NKikimrSchemeOp {
     enum EPathType : int;
+}
+
+namespace NYql::NDigest {
+    class TState;
 }
 
 namespace NKikimr::NSchemeShard {
@@ -26,6 +31,8 @@ struct TEvModifySchemeTransaction;
 }
 
 TString GetUid(const Ydb::Operations::OperationParams& operationParams);
+
+NBackup::TTableChecksum ToTableChecksum(const NYql::NDigest::TState& digest);
 
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> MakeModifySchemeTransaction(TSchemeShard* ss, TTxId txId, const TExportInfo& exportInfo);
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> MakeModifySchemeTransaction(TSchemeShard* ss, TTxId txId, const TImportInfo& importInfo);

@@ -1,12 +1,16 @@
 #include "schemeshard_xxport__helpers.h"
 
 #include <ydb/core/base/auth.h>
+#include <ydb/core/backup/common/table_checksum.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
 #include <ydb/core/tx/schemeshard/schemeshard_info_types.h>
+#include <ydb/library/table_digest/aggregate.h>
 
 #include <ydb/public/api/protos/ydb_operation.pb.h>
 #include <ydb/public/lib/ydb_cli/dump/files/files.h>
+
+#include <util/string/hex.h>
 
 namespace NKikimr::NSchemeShard {
 
@@ -17,6 +21,48 @@ TString GetUid(const Ydb::Operations::OperationParams& operationParams) {
         return it->second;
     }
     return {};
+}
+
+NBackup::TTableChecksum ToTableChecksum(const NYql::NDigest::TState& digest) {
+    return {
+        .Count = digest.GetCount(),
+        .Hash = HexEncode(digest.GetHashBytes()),
+        .Algorithm = TString(NYql::NDigest::GetAlgorithmName(digest.GetAlgorithm())),
+    };
+}
+
+NYql::NDigest::TState TTxState::TShardStatus::GetValidatedDataDigest(
+    TStringBuf algorithm,
+    bool validateRowCount) const
+{
+    Y_ENSURE(!DataDigest.empty(), "shard did not provide a table digest");
+    const auto state = NYql::NDigest::TState::Deserialize(DataDigest);
+    Y_ENSURE(
+        state.GetAlgorithm() == NYql::NDigest::ParseAlgorithm(algorithm),
+        "table digest algorithm mismatch");
+    Y_ENSURE(
+        !validateRowCount || state.GetCount() == RowsProcessed,
+        "table digest does not match its restore progress");
+    return state;
+}
+
+NYql::NDigest::TState TTableInfo::TBackupRestoreResult::GetMergedTableDigest(
+    TStringBuf algorithm,
+    bool validateRowCount) const
+{
+    Y_ENSURE(ShardStatuses.size() == TotalShardCount, "some shards did not provide a table digest");
+    TMaybe<NYql::NDigest::TState> digest;
+    for (const auto& [shardIdx, status] : ShardStatuses) {
+        Y_ENSURE(status.Success, "shard " << shardIdx << " did not provide a table digest");
+        const auto state = status.GetValidatedDataDigest(algorithm, validateRowCount);
+        if (digest) {
+            digest->Merge(state);
+        } else {
+            digest = state;
+        }
+    }
+    Y_ENSURE(digest, "shards did not provide a table digest");
+    return *digest;
 }
 
 template <class TInfo>

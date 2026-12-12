@@ -3,6 +3,7 @@
 #include <ydb/core/protos/grpc_pq_old.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/datashard/datashard.h>
+#include <ydb/core/tx/schemeshard/index/build_index.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 
 #include <util/generic/scope.h>
@@ -72,6 +73,7 @@ Y_UNIT_TEST_SUITE(KqpRebuildSyncIndex) {
         });
         runtime.WaitFor("rebuild snapshot scan", [&] { return !scan.empty() || rebuild.HasValue(); });
         UNIT_ASSERT_C(!scan.empty(), rebuild.GetValueSync().GetIssues().ToString());
+        const auto buildId = scan.front()->Get()->Record.GetId();
 
         execute(R"(UPDATE TestTable SET Tag = 20u, Value = "moved" WHERE Key = 1u;)");
         execute("DELETE FROM TestTable WHERE Key = 2u;");
@@ -84,8 +86,7 @@ Y_UNIT_TEST_SUITE(KqpRebuildSyncIndex) {
         if (!StreamWrite) {
             publish.clear();
             RestartSchemeShardAndSyncCache(runtime, "/Root/TestTable");
-            runtime.WaitFor("replayed rebuild publication", [&] { return !publish.empty() || rebuild.HasValue(); });
-            UNIT_ASSERT_C(!publish.empty(), rebuild.GetValueSync().GetIssues().ToString());
+            runtime.WaitFor("replayed rebuild publication", [&] { return !publish.empty(); });
         }
         UNIT_ASSERT_VALUES_EQUAL(implId(), originalId);
         const auto live = execute("SELECT Key, COALESCE(Value, \"\") FROM TestTable VIEW idx WHERE Tag = 10u ORDER BY Key;");
@@ -100,7 +101,27 @@ Y_UNIT_TEST_SUITE(KqpRebuildSyncIndex) {
 
         publish.Stop().Unblock();
         const auto result = runtime.WaitFuture(rebuild);
-        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        if (!StreamWrite) {
+            if (!result.IsSuccess()) {
+                UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::UNAVAILABLE, result.GetIssues().ToString());
+                UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Connection to tablet was lost");
+            }
+            // The request may lose its pipe on reboot while the same build keeps running.
+            const auto subscriber = runtime.AllocateEdgeActor();
+            runtime.SendToPipe(Tests::SchemeRoot, subscriber, new NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletion(buildId));
+            const auto done = runtime.GrabEdgeEventRethrow<NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletionResult>(
+                subscriber, TDuration::Seconds(30));
+            UNIT_ASSERT(done);
+            UNIT_ASSERT_VALUES_EQUAL(done->Get()->Record.GetTxId(), buildId);
+            runtime.SendToPipe(Tests::SchemeRoot, subscriber, new NSchemeShard::TEvIndexBuilder::TEvGetRequest("/Root", buildId));
+            const auto response = runtime.GrabEdgeEventRethrow<NSchemeShard::TEvIndexBuilder::TEvGetResponse>(
+                subscriber, TDuration::Seconds(30));
+            UNIT_ASSERT(response);
+            UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE);
+        } else {
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        }
         UNIT_ASSERT_UNEQUAL(implId(), originalId);
 
         const auto rows = execute("SELECT COALESCE(Tag, 0ul), COALESCE(Key, 0ul), COALESCE(Value, \"\") FROM `"

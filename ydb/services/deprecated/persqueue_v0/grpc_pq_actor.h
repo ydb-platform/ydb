@@ -116,17 +116,19 @@ struct TEvPQProxy {
 
 
     struct TEvWriteInit : public NActors::TEventLocal<TEvWriteInit, EvWriteInit> {
-        TEvWriteInit(const NPersQueue::TWriteRequest& req, const TString& peerName, const TString& database, const TString& requestId)
+        TEvWriteInit(const NPersQueue::TWriteRequest& req, const TString& peerName, const TString& database, const TString& requestId, const TString& authority = {})
             : Request(req)
             , PeerName(peerName)
             , Database(database)
             , RequestId(requestId)
+            , Authority(authority)
         { }
 
         NPersQueue::TWriteRequest Request;
         TString PeerName;
         TString Database;
         TString RequestId;
+        TString Authority;
     };
 
     struct TEvWrite : public NActors::TEventLocal<TEvWrite, EvWrite> {
@@ -517,6 +519,7 @@ private:
     TString PeerName;
     TString Database;
     TString RequestId;
+    TString Authority;
     ui64 Cookie;
 
     ui32 Partition;
@@ -740,6 +743,7 @@ private:
     [[nodiscard]] bool ProcessAnswer(const NActors::TActorContext& ctx, TIntrusivePtr<TFormedReadResponse> formedResponse); // returns false if actor died
 
     void RegisterSessions(const NActors::TActorContext& ctx);
+    void LogSession(const TActorContext& ctx);
     void RegisterSession(const TActorId& pipe, const TString& topic, const TActorContext& ctx);
 
     struct TPartitionActorInfo;
@@ -960,6 +964,7 @@ private:
     NKikimr::NPQ::TMultiCounter SLITotal;
     NKikimr::NPQ::TMultiCounter SLIErrors;
     TInstant StartTime;
+    TInstant LogSessionDeadline = TInstant::Zero();
     NKikimr::NPQ::TPercentileCounter InitLatency;
     NKikimr::NPQ::TPercentileCounter CommitLatency;
     NKikimr::NPQ::TMultiCounter SLIBigLatency;

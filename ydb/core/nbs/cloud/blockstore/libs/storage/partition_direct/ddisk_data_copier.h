@@ -49,6 +49,7 @@ public:
         Stopped,
         Stopping,
         Running,
+        Waiting,   // No transport request has been submitted for this range.
     };
 
     TDDiskDataCopier(
@@ -98,6 +99,8 @@ private:
 
     TLogTitle LogTitle;
     EState State = EState::Stopped;
+    // A range reserved while waiting for a flush or for the bandwidth budget.
+    std::optional<ui64> PendingSyncId;
     TBackoffDelayProvider BackoffDelayProvider;
     NThreading::TPromise<EResult> Complete;
     ui64 BytesCopied = 0;

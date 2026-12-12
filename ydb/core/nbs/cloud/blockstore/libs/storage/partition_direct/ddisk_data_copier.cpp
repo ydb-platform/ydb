@@ -13,6 +13,8 @@
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/services/services.pb.h>
 
+#include <utility>
+
 namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect {
 
 using namespace NThreading;
@@ -110,6 +112,7 @@ TFuture<TDDiskDataCopier::EResult> TDDiskDataCopier::Start()
             State = EState::Running;
             return Complete.GetFuture();
         }
+        case EState::Waiting:
         case EState::Running: {
             return Complete.GetFuture();
         }
@@ -125,6 +128,15 @@ TFuture<TDDiskDataCopier::EResult> TDDiskDataCopier::Stop()
     switch (State) {
         case EState::Stopped: {
             return MakeFuture(EResult::Ok);
+        }
+        case EState::Waiting: {
+            if (auto syncId = std::exchange(PendingSyncId, std::nullopt)) {
+                Client->EndRangeSync(*syncId, false);
+            }
+            State = EState::Stopped;
+            auto complete = Complete;
+            complete.SetValue(EResult::Interrupted);
+            return complete.GetFuture();
         }
         case EState::Stopping: {
             return Complete.GetFuture();
@@ -185,6 +197,7 @@ void TDDiskDataCopier::StartCopyRange()
             Complete.SetValue(EResult::Interrupted);
             return;
         }
+        case EState::Waiting:
         case EState::Running:
             if (!freshRange) {
                 State = EState::Stopped;
@@ -197,6 +210,8 @@ void TDDiskDataCopier::StartCopyRange()
     auto timeWaitBeforeExecution = DirectBlockGroup->TakeCopyRangeBudget(
         freshRange->Size() * VolumeConfig->BlockSize);
     auto hint = Client->BeginRangeSync(Destination, *freshRange);
+    State = EState::Waiting;
+    PendingSyncId = hint.SyncId;
     hint.ReadyToStart.Subscribe(
         [weakSelf = weak_from_this(),
          syncId = hint.SyncId,
@@ -217,6 +232,10 @@ void TDDiskDataCopier::CopyRange(
     ui64 syncId,
     TBlockRange16 range)
 {
+    // Ignore late readiness notifications and budget timers from a stopped run.
+    if (PendingSyncId != syncId) {
+        return;
+    }
     if (timeWaitBeforeExecution) {
         LOG_DEBUG(
             *ActorSystem,
@@ -247,6 +266,7 @@ void TDDiskDataCopier::CopyRange(
         syncId,
         range.Print().c_str());
 
+    PendingSyncId.reset();
     auto copyRangeState = std::make_shared<TCopyRangeRequestState>(
         syncId,
         range,
@@ -260,18 +280,19 @@ void TDDiskDataCopier::CopyRange(
         auto waitReadyFuture = readHint.WaitReady;
         Y_ABORT_UNLESS(!waitReadyFuture.HasValue());
         waitReadyFuture.Subscribe(
-            [weakSelf = weak_from_this()]   //
+            [weakSelf = weak_from_this(), run = Complete.GetFuture()]   //
             (const NThreading::TFuture<void>& f)
             {
                 Y_UNUSED(f);
 
-                if (auto self = weakSelf.lock()) {
+                if (auto self = weakSelf.lock(); self && !run.IsReady()) {
                     self->StartCopyRange();
                 }
             });
         return;
     }
 
+    State = EState::Running;
     const ui64 requestId = Random();
     std::shared_ptr<TReadBlocksLocalRequest> readRequest =
         std::make_shared<TReadBlocksLocalRequest>(TRequestHeaders{
@@ -423,11 +444,12 @@ void TDDiskDataCopier::ScheduleStartCopyRange(TDuration delay)
         return;
     }
 
+    State = EState::Waiting;
     DirectBlockGroup->Schedule(
         delay,
-        [weakSelf = weak_from_this()]()
+        [weakSelf = weak_from_this(), run = Complete.GetFuture()]()
         {
-            if (auto self = weakSelf.lock()) {
+            if (auto self = weakSelf.lock(); self && !run.IsReady()) {
                 self->StartCopyRange();
             }
         });

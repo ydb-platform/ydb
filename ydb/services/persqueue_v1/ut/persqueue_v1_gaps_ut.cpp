@@ -464,6 +464,56 @@ Y_UNIT_TEST(UnaryRpcsRejectEmptyAndMissingDatabase) {
     }
 }
 
+Y_UNIT_TEST(StreamWriteResolvesRelativeTopicAgainstStaticRootWithoutDatabase) {
+    auto settings = PQSettings();
+    settings.PQConfig.SetTopicsAreFirstClassCitizen(true);
+    settings.FeatureFlags.SetForbidRequestsToStaticNodesWithoutDatabase(false);
+    settings.FeatureFlags.SetEnableRelativePaths(false);
+    NPersQueue::TTestServer server(settings);
+    server.AnnoyingClient->CreateTopicNoLegacy("/Root/PQ/events", 1);
+    server.AnnoyingClient->TestMkDir("/Root", "Root");
+    server.AnnoyingClient->TestMkDir("/Root/Root", "PQ");
+    server.AnnoyingClient->CreateTopicNoLegacy("/Root/Root/PQ/events", 1);
+    server.AnnoyingClient->TestMkDir("/Root", "Root2");
+    server.AnnoyingClient->CreateTopicNoLegacy("/Root/Root2/events", 1);
+    auto stub = MakeTopicStub(server);
+
+    ui32 producer = 0;
+    auto writeAtOffset = [&](const TString& path, const TMaybe<TString>& database, i64 offset) {
+        auto session = TStreamWriteSession::Open(*stub, database, /*withAuthTicket=*/true);
+        auto resp = InitStreamWrite(*session->Stream, path, "producer-" + ToString(++producer));
+        UNIT_ASSERT_VALUES_EQUAL_C(resp.status(), Ydb::StatusIds::SUCCESS, path << ": " << resp);
+        UNIT_ASSERT_C(resp.has_init_response(), resp);
+
+        Ydb::Topic::StreamWriteMessage::FromClient req;
+        auto* write = req.mutable_write_request();
+        write->set_codec(Ydb::Topic::CODEC_RAW);
+        auto* message = write->add_messages();
+        message->set_seq_no(1);
+        message->mutable_created_at()->set_seconds(TInstant::Now().Seconds());
+        message->set_data("data");
+        message->set_uncompressed_size(message->data().size());
+        UNIT_ASSERT(session->Stream->Write(req));
+        UNIT_ASSERT(session->Stream->Read(&resp));
+        UNIT_ASSERT_VALUES_EQUAL_C(resp.status(), Ydb::StatusIds::SUCCESS, resp);
+        UNIT_ASSERT_VALUES_EQUAL_C(resp.write_response().acks_size(), 1, resp);
+        UNIT_ASSERT_C(resp.write_response().acks(0).has_written(), resp);
+        UNIT_ASSERT_VALUES_EQUAL_C(resp.write_response().acks(0).written().offset(), offset, path);
+    };
+
+    // Both destinations exist; the persisted offsets distinguish them even if both writes succeed.
+    writeAtOffset("Root/PQ/events", Nothing(), 0);
+    server.GetRuntime()->GetAppData().FeatureFlags.SetEnableRelativePaths(true);
+    writeAtOffset("Root/PQ/events", Nothing(), 1);
+    writeAtOffset("PQ/events", Nothing(), 2);
+    writeAtOffset("Root2/events", Nothing(), 0);
+    writeAtOffset("/Root/Root/PQ/events", TString("/Root"), 0);
+    writeAtOffset("Root/PQ/events", TString("/Root"), 1);
+    writeAtOffset("Root/PQ/events", TString(), 3);
+    writeAtOffset("PQ/events", TString(), 4);
+    writeAtOffset("./Root/PQ/events", Nothing(), 5);
+}
+
 Y_UNIT_TEST(StreamWriteRejectsEmptyAndMissingDatabase) {
     auto server = MakeServerWithTopic(1, /*forbidEmptyDatabase=*/true);
     server.AnnoyingClient->GrantConnect("root@builtin");

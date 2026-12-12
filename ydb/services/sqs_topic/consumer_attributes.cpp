@@ -1,6 +1,7 @@
 #include "consumer_attributes.h"
 
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/base/path.h>
 #include <ydb/core/persqueue/public/utils.h>
 #include <ydb/core/ymq/base/limits.h>
 #include <ydb/services/sqs_topic/queue_url/arn.h>
@@ -78,7 +79,14 @@ namespace NKikimr::NSqsTopic::V1 {
                         if (dlqUrl->Database != database) {
                             return std::unexpected(TString::Join("DLQ database '", dlqUrl->Database, "' does not match queue database '", database, "'"));
                         }
-                        result.DeadLetterQueue = dlqUrl->TopicPath;
+                        result.CompareDlqByPath = HasAppData() && AppData()->FeatureFlags.GetEnableRelativePaths();
+                        const auto& path = dlqUrl->TopicPath;
+                        if (result.CompareDlqByPath && path.StartsWith('/') &&
+                            CanonizePath(path) != NPQ::NormalizeDlqTopicPath(path, database))
+                        {
+                            return std::unexpected("DLQ topic path is outside the queue database");
+                        }
+                        result.DeadLetterQueue = std::move(dlqUrl->TopicPath);
                     }
                 } catch (...) {
                     return std::unexpected("Failed to parse RedrivePolicy");
@@ -185,11 +193,13 @@ namespace NKikimr::NSqsTopic::V1 {
         }
 
         if (newConfig.DeadLetterQueue.Defined()) {
-            const auto dlqPath = [&](const TString& path) {
-                return HasAppData() && AppData()->FeatureFlags.GetEnableRelativePaths()
-                    ? NPQ::NormalizeDlqTopicPath(path, existingConfig.GetYdbDatabasePath()) : path;
-            };
-            if (dlqPath(existingConsumer.GetDeadLetterQueue()) != dlqPath(*newConfig.DeadLetterQueue)) {
+            const auto& storedPath = existingConsumer.GetDeadLetterQueue();
+            const auto& requestedPath = *newConfig.DeadLetterQueue;
+            const auto& database = existingConfig.GetYdbDatabasePath();
+            const bool sameTarget = newConfig.CompareDlqByPath
+                ? NPQ::NormalizeDlqTopicPath(storedPath, database) == NPQ::NormalizeDlqTopicPath(requestedPath, database)
+                : storedPath == requestedPath;
+            if (!sameTarget) {
                 return std::unexpected(TStringBuilder()
                     << "DeadLetterQueue mismatch: new value is '" << *newConfig.DeadLetterQueue
                     << "', existing value is '" << existingConsumer.GetDeadLetterQueue() << "'");

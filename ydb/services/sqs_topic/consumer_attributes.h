@@ -26,6 +26,7 @@ namespace NKikimr::NSqsTopic::V1 {
         TMaybe<ui32> MaxReceiveCount;
         TMaybe<TString> DeadLetterQueue;
         bool FifoQueue = false;
+        bool CompareDlqByPath = false; // Keep the parse-time mode across CreateQueue's topic lookup.
     };
 
     enum class EConsumerAttributeUsageTarget {

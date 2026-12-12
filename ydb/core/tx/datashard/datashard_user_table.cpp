@@ -118,8 +118,11 @@ bool TUserTable::FinishColumnBuilding() {
     bool changed = false;
     for (auto& column : *schema.MutableColumns()) {
         if (column.GetIsBuildInProgress()) {
-            Columns.at(column.GetId()).IsBuildInProgress = false;
+            auto& userColumn = Columns.at(column.GetId());
+            userColumn.IsBuildInProgress = false;
+            userColumn.BuildIndexId = 0;
             column.SetIsBuildInProgress(false);
+            column.ClearBuildIndexId();
             changed = true;
         }
     }

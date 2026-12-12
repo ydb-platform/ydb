@@ -129,6 +129,35 @@ public:
         UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, Ydb::StatusIds::SUCCESS, result->Get()->Issues.ToString());
     }
 
+    void FillWithUploadActor(std::initializer_list<ui32> keys, ui32 value) {
+        Ydb::Type type;
+        type.set_type_id(Ydb::Type::UINT32);
+        auto types = std::make_shared<NTxProxy::TUploadTypes>(NTxProxy::TUploadTypes{{"key", type}, {"value", type}});
+        auto rows = std::make_shared<NTxProxy::TUploadRows>();
+        const auto cells = TSerializedCellVec::Serialize({TCell::Make(value)});
+        for (ui32 key : keys) {
+            rows->emplace_back(TSerializedCellVec({TCell::Make(key)}), cells);
+        }
+
+        bool sentFill = false;
+        auto inspectUpload = Runtime.AddObserver<TUpload>([&](const auto& event) {
+            const auto& record = event->Get()->Record;
+            UNIT_ASSERT(record.HasFillIfUnset());
+            UNIT_ASSERT_VALUES_EQUAL(record.GetFillIfUnset().GetBuildIndexId(), BuildId);
+            UNIT_ASSERT_VALUES_EQUAL(record.GetFillIfUnset().GetColumnId(), ValueColumn);
+            UNIT_ASSERT(record.GetUpsertIfExists());
+            UNIT_ASSERT(record.GetDisableChangeCollection());
+            UNIT_ASSERT(!record.GetWriteToTableShadow());
+            sentFill = true;
+        });
+
+        Runtime.Register(NTxProxy::CreateUploadColumnBuild(Uploader, "/Root", "/Root/Table", std::move(types), std::move(rows),
+            NTxProxy::TColumnBuildTarget{BuildId, ValueColumn}));
+        const auto result = Runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvUploadRowsResponse>(Uploader);
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, Ydb::StatusIds::SUCCESS, result->Get()->Issues.ToString());
+        UNIT_ASSERT(sentFill);
+    }
+
     void StartVolatileWrite(ui64 txId, const TRows& values) {
         UNIT_ASSERT_VALUES_EQUAL(Shards.size(), 2u);
         auto prepare = [&](size_t partition, const TRows& rows) {
@@ -163,6 +192,12 @@ public:
 
     TActorId ResolveFirstShard() {
         return ResolveTablet(Runtime, Shards.front());
+    }
+
+    NDataShard::TDataShard& FirstShard() {
+        auto* shard = dynamic_cast<NDataShard::TDataShard*>(Runtime.FindActor(ResolveFirstShard()));
+        UNIT_ASSERT(shard);
+        return *shard;
     }
 
     THolder<TUpload> MakeFillRequest(std::initializer_list<ui32> keys, ui32 value) const {
@@ -269,19 +304,23 @@ public:
     }
 
     void PublishColumnForReads() {
-        // Model publication after all fills have finished so ordinary snapshot reads can see the column.
-        auto* shard = dynamic_cast<NDataShard::TDataShard*>(Runtime.FindActor(ResolveFirstShard()));
-        UNIT_ASSERT(shard);
-        const auto& table = *shard->GetUserTables().at(TableId.PathId.LocalPathId);
+        auto& shard = FirstShard();
+        const auto& active = *shard.GetUserTables().at(TableId.PathId.LocalPathId);
+        UNIT_ASSERT(active.Columns.at(ValueColumn).MatchesActiveBuild(BuildId));
+
         NKikimrSchemeOp::TTableDescription schema;
-        table.GetSchema(schema);
-        for (auto& column : *schema.MutableColumns()) {
-            if (column.GetId() == ValueColumn) {
-                column.SetIsBuildInProgress(false);
-                column.ClearBuildIndexId();
-            }
-        }
-        shard->SetUserTable(TableId.PathId, MakeIntrusive<NDataShard::TUserTable>(table, schema));
+        active.GetSchema(schema);
+        auto ready = MakeIntrusive<NDataShard::TUserTable>(active, schema);
+        UNIT_ASSERT(ready->FinishColumnBuilding());
+        UNIT_ASSERT(!ready->Columns.at(ValueColumn).IsBuildInProgress);
+        UNIT_ASSERT_VALUES_EQUAL(ready->Columns.at(ValueColumn).BuildIndexId, 0u);
+
+        ready->GetSchema(schema);
+        const auto* column = FindIfPtr(schema.GetColumns(), [](const auto& column) { return column.GetId() == ValueColumn; });
+        UNIT_ASSERT(column);
+        UNIT_ASSERT(!column->GetIsBuildInProgress());
+        UNIT_ASSERT(!column->HasBuildIndexId());
+        shard.SetUserTable(TableId.PathId, std::move(ready));
     }
 
     std::unique_ptr<TEvDataShard::TEvReadResult> ReadRows(const TRowVersion& snapshot = {}) {
@@ -374,6 +413,52 @@ private:
     ui64 ReadId = 0;
 };
 
+void CheckFillWaitsForVolatileWrite(bool commit) {
+    TFillIfUnsetTest test(2);
+    test.InsertKeys({1, 2, 3});
+    const auto& shard = test.FirstShard();
+
+    constexpr ui64 txId = 1001;
+    TBlockEvents<TEvTxProcessing::TEvReadSet> readSets(test.Runtime, [](const auto& event) {
+        return event->Get()->Record.GetTxId() == txId
+            && !(event->Get()->Record.GetFlags() & NKikimrTx::TEvReadSet::FLAG_NO_DATA);
+    });
+    test.StartVolatileWrite(txId, {{1, 11}, {2, std::nullopt}});
+    test.Runtime.WaitFor("two volatile write decisions", [&] { return readSets.size() >= 2; }, TDuration::Seconds(10));
+    const auto* pending = shard.GetVolatileTxManager().FindByTxId(txId);
+    UNIT_ASSERT(pending && pending->BlockedOperations.empty());
+
+    bool replied = false;
+    auto observeReply = test.Runtime.AddObserver<TEvDataShard::TEvUploadRowsResponse>([&](const auto&) {
+        replied = true;
+    });
+    test.SendFill({1, 2, 3}, 100);
+    test.Runtime.WaitFor("conditional upload blocked by the volatile write", [&] {
+        const auto* pending = shard.GetVolatileTxManager().FindByTxId(txId);
+        return replied || (pending && !pending->BlockedOperations.empty());
+    }, TDuration::Seconds(10));
+    UNIT_ASSERT_C(!replied, "conditional upload replied before the volatile write resolved");
+
+    if (!commit) {
+        NKikimrTx::TReadSetData abort;
+        abort.SetDecision(NKikimrTx::TReadSetData::DECISION_ABORT);
+        const auto decision = abort.SerializeAsString();
+        for (const auto& event : readSets) {
+            event->Get()->Record.SetReadSet(decision);
+        }
+    }
+    readSets.Stop().Unblock();
+
+    if (commit) {
+        test.WaitVolatileWrite();
+        test.WaitFill();
+        test.ExpectRows({{1, 11}, {2, std::nullopt}, {3, 100}});
+    } else {
+        test.WaitFill();
+        test.ExpectRows({{1, 100}, {2, 100}, {3, 100}});
+    }
+}
+
 } // namespace
 
 Y_UNIT_TEST_SUITE(DataShardFillIfUnset) {
@@ -383,6 +468,16 @@ Y_UNIT_TEST_SUITE(DataShardFillIfUnset) {
         test.InsertKeys({3});
 
         test.Fill({1, 2, 3, 4}, 100);
+        test.ExpectRows({{1, 11}, {2, std::nullopt}, {3, 100}});
+    }
+
+    Y_UNIT_TEST(UploadActorFillsUnsetCellsOfExistingRows) {
+        TFillIfUnsetTest test;
+        test.UpsertRows({{1, 11}, {2, std::nullopt}});
+        test.InsertKeys({3, 4});
+        test.DeleteKeys({4});
+
+        test.FillWithUploadActor({1, 2, 3, 4, 5}, 100);
         test.ExpectRows({{1, 11}, {2, std::nullopt}, {3, 100}});
     }
 
@@ -434,29 +529,11 @@ Y_UNIT_TEST_SUITE(DataShardFillIfUnset) {
     }
 
     Y_UNIT_TEST(PreservesWritesAfterVolatileCommit) {
-        TFillIfUnsetTest test(2);
-        test.InsertKeys({1, 2, 3});
-        const auto shardActor = test.ResolveFirstShard();
+        CheckFillWaitsForVolatileWrite(true);
+    }
 
-        constexpr ui64 txId = 1001;
-        TBlockEvents<TEvTxProcessing::TEvReadSet> readSets(test.Runtime, [](const auto& event) {
-            return event->Get()->Record.GetTxId() == txId;
-        });
-        test.StartVolatileWrite(txId, {{1, 11}, {2, std::nullopt}});
-        test.Runtime.WaitFor("pending write exchanged readsets", [&] { return readSets.size() >= 2; }, TDuration::Seconds(10));
-
-        // Deliver the upload to the tablet while the conflicting write is still pending.
-        bool delivered = false;
-        auto observeUpload = test.Runtime.AddObserver<TUpload>([&](const auto& event) {
-            delivered |= event->GetRecipientRewrite() == shardActor;
-        });
-        test.SendFill({1, 2, 3}, 100);
-        test.Runtime.WaitFor("conditional upload delivered", [&] { return delivered; }, TDuration::Seconds(10));
-
-        readSets.Stop().Unblock();
-        test.WaitVolatileWrite();
-        test.WaitFill();
-        test.ExpectRows({{1, 11}, {2, std::nullopt}, {3, 100}});
+    Y_UNIT_TEST(FillsUnsetCellsAfterVolatileAbort) {
+        CheckFillWaitsForVolatileWrite(false);
     }
 
     Y_UNIT_TEST(PreservesSnapshotsBeforeAndAfterFill) {

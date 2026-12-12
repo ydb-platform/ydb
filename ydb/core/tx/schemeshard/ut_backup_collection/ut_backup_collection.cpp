@@ -1288,6 +1288,87 @@ Y_UNIT_TEST_SUITE(TBackupCollectionTests) {
         // Current test verifies basic incremental backup drop functionality
     }
 
+    enum class EIncrBackupLimit {
+        Shards,
+        PathShards,
+        PqPartitions,
+    };
+
+    // Fails on a part proposed after Table1's backup table is written
+    void CheckIncrementalBackupRejectedByLimit(EIncrBackupLimit limit) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableBackupService(true));
+        ui64 txId = 100;
+
+        PrepareDirs(runtime, env, txId);
+
+        TestCreateBackupCollection(runtime, ++txId, "/MyRoot/.backups/collections/", R"(
+            Name: ")" DEFAULT_NAME_1 R"("
+            ExplicitEntryList {
+                Entries { Type: ETypeTable Path: "/MyRoot/Table1" }
+                Entries { Type: ETypeTable Path: "/MyRoot/Table2" }
+            }
+            Cluster: {}
+            IncrementalBackupConfig: {}
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        for (const auto& [name, partitions] : TVector<std::pair<TString, ui32>>{{"Table1", 1}, {"Table2", 4}}) {
+            TestCreateTable(runtime, ++txId, "/MyRoot", Sprintf(R"(
+                Name: "%s"
+                Columns { Name: "key" Type: "Uint32" }
+                Columns { Name: "value" Type: "Utf8" }
+                KeyColumnNames: ["key"]
+                UniformPartitionsCount: %u
+            )", name.c_str(), partitions));
+            env.TestWaitNotification(runtime, txId);
+        }
+
+        TestBackupBackupCollection(runtime, ++txId, "/MyRoot",
+            R"(Name: ".backups/collections/)" DEFAULT_NAME_1 R"(")");
+        env.TestWaitNotification(runtime, txId);
+
+        const auto domain = DescribePath(runtime, "/MyRoot").GetPathDescription().GetDomainDescription();
+        NSchemeShard::TSchemeLimits limits;
+        switch (limit) {
+        case EIncrBackupLimit::Shards:
+            limits.MaxShards = domain.GetShardsInside() + 1;
+            break;
+        case EIncrBackupLimit::PathShards:
+            limits.MaxShardsInPath = 2;
+            break;
+        case EIncrBackupLimit::PqPartitions:
+            limits.MaxPQPartitions = domain.GetPQPartitionsInside() + 4;
+            break;
+        }
+        SetSchemeshardSchemaLimits(runtime, limits);
+
+        runtime.AdvanceCurrentTime(TDuration::Seconds(1));
+        TestBackupIncrementalBackupCollection(runtime, ++txId, "/MyRoot",
+            R"(Name: ".backups/collections/)" DEFAULT_NAME_1 R"(")",
+            {NKikimrScheme::StatusResourceExhausted});
+        env.TestWaitNotification(runtime, txId);
+
+        SetSchemeshardSchemaLimits(runtime, NSchemeShard::TSchemeLimits());
+
+        runtime.AdvanceCurrentTime(TDuration::Seconds(1));
+        TestBackupIncrementalBackupCollection(runtime, ++txId, "/MyRoot",
+            R"(Name: ".backups/collections/)" DEFAULT_NAME_1 R"(")");
+        env.TestWaitNotification(runtime, txId);
+    }
+
+    Y_UNIT_TEST(IncrementalBackupRejectedByShardsLimit) {
+        CheckIncrementalBackupRejectedByLimit(EIncrBackupLimit::Shards);
+    }
+
+    Y_UNIT_TEST(IncrementalBackupRejectedByPathShardsLimit) {
+        CheckIncrementalBackupRejectedByLimit(EIncrBackupLimit::PathShards);
+    }
+
+    Y_UNIT_TEST(IncrementalBackupRejectedByPqPartitionsLimit) {
+        CheckIncrementalBackupRejectedByLimit(EIncrBackupLimit::PqPartitions);
+    }
+
     Y_UNIT_TEST(VerifyCdcStreamCleanupInIncrementalDrop) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableBackupService(true));

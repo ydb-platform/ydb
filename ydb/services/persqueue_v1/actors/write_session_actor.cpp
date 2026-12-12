@@ -20,6 +20,7 @@
 #include <ydb/core/base/feature_flags.h>
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/domain.h>
+#include <ydb/core/base/path.h>
 #include <ydb/core/persqueue/deferred_publish/constants.h>
 #include <ydb/library/services/services.pb.h>
 #include <ydb/public/lib/deprecated/kicli/kicli.h>
@@ -426,10 +427,15 @@ void TWriteSessionActor<Protocol>::Handle(typename TEvWriteInit::TPtr& ev, const
     if constexpr (Protocol == EProtocol::Topic) {
         if (TopicsController.GetConverterFactory()->GetNoDCMode()) {
             TString defaultBase;
-            if (Request->GetDatabaseName().GetOrElse("").empty()) {
+            if (!topic_path.StartsWith('/') && Request->GetDatabaseName().GetOrElse("").empty()) {
                 const auto& domains = AppData(ctx)->DomainsInfo;
                 if (domains && domains->Domain) {
-                    defaultBase = "/" + domains->GetDomain()->Name;
+                    TStringBuf relative(topic_path);
+                    while (relative.SkipPrefix("./")) {
+                        while (relative.SkipPrefix("/")) {}
+                    }
+                    const auto& domain = domains->Domain->Name;
+                    defaultBase = ExtractDomain(relative) == domain ? TString("/") : "/" + domain;
                 }
             }
             topic_path = Request->NormalizePath(topic_path, defaultBase);

@@ -6,6 +6,18 @@ void TServiceInitializersList::AddServiceInitializer(TIntrusivePtr<IServiceIniti
     ServiceInitializersList.push_back(serviceInitializer);
 }
 
+void TServiceInitializersList::OnActorSystemCreated(NActors::TActorSystem* actorSystem) {
+    for (auto& initializer : ServiceInitializersList) {
+        initializer->OnActorSystemCreated(actorSystem);
+    }
+}
+
+void TServiceInitializersList::Stop() {
+    for (auto it = ServiceInitializersList.rbegin(); it != ServiceInitializersList.rend(); ++it) {
+        (*it)->Stop();
+    }
+}
+
 void TServiceInitializersList::InitializeServices(
         NActors::TActorSystemSetup* setup,
         const NKikimr::TAppData* appData) {

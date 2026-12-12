@@ -20,16 +20,24 @@ namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+// Schedules request callbacks independently of the partition service lifetime.
+struct IDelayedScheduler
+{
+    virtual ~IDelayedScheduler() = default;
+
+    // A null executor runs the callback on the scheduler's default queue.
+    virtual void
+    Schedule(TExecutorPtr executor, TDuration delay, TCallback callback) = 0;
+};
+
 struct IPartitionDirectService: public IDiskStateProvider
 {
     virtual ~IPartitionDirectService() = default;
 
     [[nodiscard]] virtual TVolumeConfigPtr GetVolumeConfig() const = 0;
 
-    virtual void ScheduleAfterDelay(
-        TExecutorPtr executor,
-        TDuration delay,
-        TCallback callback) = 0;
+    // The scheduler remains usable after the partition service is destroyed.
+    virtual IDelayedSchedulerPtr GetDelayedScheduler() const = 0;
 
     // Asynchronously persists the vchunk config and dirty-map state in one
     // partition Local DB transaction. Caller must ensure cfg.IsValid().
@@ -64,11 +72,11 @@ struct IPartitionDirectService: public IDiskStateProvider
     // Registers a starting vchunk write and mints its lsn. Called by a vchunk
     // on its executor thread when it starts processing a write, so generation
     // and dirty-map registration happen on the same thread. Every call must
-    // be paired with OnWriteFinished().
+    // be accounted for by OnWritesFinished().
     virtual ui64 OnWriteStarted() = 0;
 
-    // Releases the in-flight write registered by OnWriteStarted().
-    virtual void OnWriteFinished() = 0;
+    // Releases writes that completed or were abandoned by a stopping vchunk.
+    virtual void OnWritesFinished(size_t count) = 0;
 
     // Called when DDisk replied BLOCKED, meaning DDisk has already
     // seen a newer tablet generation. The current tablet instance must suicide.

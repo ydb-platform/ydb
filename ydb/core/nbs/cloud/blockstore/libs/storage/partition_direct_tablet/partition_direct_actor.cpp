@@ -506,8 +506,12 @@ void TPartitionActor::Start(
     FastPathService->Run().Subscribe(
         [actorSystem = TActivationContext::ActorSystem(),
          selfId = SelfId()]   //
-        (const NThreading::TFuture<void>&) mutable
+        (const NThreading::TFuture<void>& ready)
         {
+            if (!ready.HasValue()) {
+                return;
+            }
+
             // This callback runs OUTSIDE the actor thread - on the DBG's
             // executor-thread
             auto event = std::make_unique<

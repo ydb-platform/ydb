@@ -540,24 +540,6 @@ void TBlocksDirtyMap::EndRangeSync(ui64 syncId, bool success)
     }
 }
 
-void TBlocksDirtyMap::ClearRangeSyncs(THostIndex host)
-{
-    TVector<ui64> syncIds;
-    InflightDDiskSyncMap.Enumerate(
-        [&](TInflightDDiskSyncMap::TFindItem& item)
-        {
-            if (item.Value.DestinationHost == host) {
-                item.Value.SyncStartTrigger.TrySetValue();
-                syncIds.push_back(item.Key);
-            }
-
-            return TInflightDDiskSyncMap::EEnumerateContinuation::Continue;
-        });
-    for (ui64 syncId: syncIds) {
-        InflightDDiskSyncMap.RemoveRange(syncId);
-    }
-}
-
 size_t TBlocksDirtyMap::GetHostCount() const
 {
     return DDiskStates.size();

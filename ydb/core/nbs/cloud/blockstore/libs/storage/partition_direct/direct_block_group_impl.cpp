@@ -18,6 +18,11 @@
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/services/services.pb.h>
 
+#include <util/generic/yexception.h>
+
+#include <exception>
+#include <utility>
+
 namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect {
 
 using namespace NKikimr;
@@ -50,6 +55,11 @@ EDBGConnectionType ToDBGConnectionType(
 NProto::TError MakeDirectBlockGroupDestroyedError()
 {
     return MakeError(E_REJECTED, "TDirectBlockGroup destroyed");
+}
+
+NProto::TError MakeDirectBlockGroupStoppedError()
+{
+    return MakeError(E_REJECTED, "TDirectBlockGroup stopped");
 }
 
 NProto::TError MakeSessionError(ui32 nodeId, THostIndex host)
@@ -361,9 +371,7 @@ IOraclePtr TDirectBlockGroup::GetOracle()
 
 void TDirectBlockGroup::Schedule(TDuration delay, TCallback callback)
 {
-    Y_ABORT_UNLESS(Service);
-
-    Service->ScheduleAfterDelay(Executor, delay, std::move(callback));
+    DelayedScheduler->Schedule(Executor, delay, std::move(callback));
 }
 
 std::shared_ptr<NWilson::TSpan> TDirectBlockGroup::CreateChildSpan(
@@ -387,6 +395,7 @@ NThreading::TFuture<void> TDirectBlockGroup::Run(
 {
     TraceService = traceService;
     Service = service;
+    DelayedScheduler = service->GetDelayedScheduler();
     Oracle.SetDiskStateProvider(service);
 
     ScheduleOracleThinking();
@@ -401,6 +410,12 @@ NThreading::TFuture<void> TDirectBlockGroup::Run(
         });
 
     return InitialReadyPromise.GetFuture();
+}
+
+NThreading::TFuture<void> TDirectBlockGroup::Stop()
+{
+    Executor->ExecuteSimple([self = shared_from_this()] { self->DoStop(); });
+    return StopPromise.GetFuture();
 }
 
 NThreading::TFuture<TDBGReadBlocksResponse>
@@ -1288,6 +1303,9 @@ std::optional<TPBufferKey> TDirectBlockGroup::ComputeSafeBarrierForErase() const
 void TDirectBlockGroup::PBufferCleanup()
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
+    if (Stopped) {
+        return;
+    }
 
     const auto safeBarrier = ComputeSafeBarrierForErase();
     if (!safeBarrier || safeBarrier->Lsn == 0 ||
@@ -1404,44 +1422,54 @@ NThreading::TFuture<TListPBufferResponse> TDirectBlockGroup::ListPBuffers(
     }
     Y_ABORT_UNLESS(!Connections.IsSlotDead(hostIndex));
 
-    const auto& connection = Connections.GetPBuffer(hostIndex);
-    // Hold a local copy of the connect future,
-    // do not put an address of changeable field into a wait.
-    auto connectFuture = connection.GetFuture();
-    // Switch co-routine context if needed.
-    const NProto::TError& connectError = Executor->WaitFor(connectFuture);
+    if (Stopped) {
+        return MakeFuture(
+            TListPBufferResponse{.Error = MakeDirectBlockGroupStoppedError()});
+    }
+
+    // The connection slot may move while this coroutine is suspended.
+    auto connectFuture = Connections.GetPBuffer(hostIndex).GetFuture();
+    const auto& connectError = Executor->WaitFor(connectFuture);
+    if (Stopped) {
+        return MakeFuture(
+            TListPBufferResponse{.Error = MakeDirectBlockGroupStoppedError()});
+    }
     if (HasError(connectError)) {
         return MakeFuture(TListPBufferResponse{.Error = connectError});
     }
 
-    auto promise = NewPromise<TListPBufferResponse>();
+    const auto requestId = NextListRequestId++;
+    auto& promise = PendingLists[requestId];
+    promise = NewPromise<TListPBufferResponse>();
     auto result = promise.GetFuture();
 
     using TEvListPersistentBufferResult =
         NKikimrBlobStorage::NDDisk::TEvListPersistentBufferResult;
-
+    const auto& connection = Connections.GetPBuffer(hostIndex);
     auto future =
         StorageTransport->ListPBufferEntries(connection.HostConnection);
-
     future.Subscribe(
-        [promise = std::move(promise),
-         executor = Executor,
-         threadChecker = ExecutorThreadChecker.CreateDelegate(),
-         blockSize = BlockSize]   //
-        (const TFuture<TEvListPersistentBufferResult>& f) mutable
+        [weakSelf = weak_from_this(), executor = Executor, requestId](
+            const TFuture<TEvListPersistentBufferResult>& f)
         {
-            // ActorSystem thread
             executor->ExecuteSimple(
-                [promise = std::move(promise),
-                 threadChecker,
-                 f,
-                 blockSize]   //
-                () mutable
+                [weakSelf, requestId, f]
                 {
-                    Y_ABORT_UNLESS(threadChecker.Check());
+                    auto self = weakSelf.lock();
+                    if (!self) {
+                        return;
+                    }
 
+                    auto& lists = self->PendingLists;
+                    auto it = lists.find(requestId);
+                    if (it == lists.end()) {
+                        return;
+                    }
+
+                    auto promise = std::move(it->second);
+                    lists.erase(it);
                     promise.SetValue(
-                        MakeListPBufferResponse(f.GetValue(), blockSize));
+                        MakeListPBufferResponse(f.GetValue(), self->BlockSize));
                 });
         });
 
@@ -1524,7 +1552,8 @@ TDuration TDirectBlockGroup::TakeCopyRangeBudget(ui64 byteCount)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
-    return Service->TakeVolumeCopyRangeBudget(byteCount);
+    return Stopped ? TDuration::Zero()
+                   : Service->TakeVolumeCopyRangeBudget(byteCount);
 }
 
 ui32 TDirectBlockGroup::GetNodeId(THostIndex host) const
@@ -1618,6 +1647,9 @@ void TDirectBlockGroup::PersistHostHealth(
     const EHostHealth newHealth)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
+    if (Stopped) {
+        return;
+    }
     Y_ABORT_UNLESS(Service);
 
     LOG_WARN(
@@ -1662,6 +1694,9 @@ void TDirectBlockGroup::SetHostState(
 void TDirectBlockGroup::QueryAddHost()
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
+    if (Stopped) {
+        return;
+    }
     Y_ABORT_UNLESS(Service);
 
     LOG_INFO(
@@ -1677,6 +1712,9 @@ void TDirectBlockGroup::QueryAddHost()
 void TDirectBlockGroup::QueryRemoveHost(THostIndex hostIndex)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
+    if (Stopped) {
+        return;
+    }
     Y_ABORT_UNLESS(Service);
 
     if (const auto reason = ValidateRemoveHost(hostIndex); !reason.empty()) {
@@ -1737,9 +1775,52 @@ void TDirectBlockGroup::AddDDiskAndPBufferConnection(
     }
 }
 
+void TDirectBlockGroup::DoStop()
+{
+    Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
+    if (Stopped) {
+        return;
+    }
+
+    Stopped = true;
+    Oracle.SetDiskStateProvider(nullptr);
+    Service = nullptr;
+    TraceService = nullptr;
+
+    const auto error = MakeDirectBlockGroupStoppedError();
+    for (size_t host = 0; host < Connections.GetSlotCount(); ++host) {
+        Connections.GetDDisk(host).ConnectPromise.TrySetValue(error);
+        Connections.GetPBuffer(host).ConnectPromise.TrySetValue(error);
+    }
+
+    auto pendingLists = std::exchange(PendingLists, {});
+    for (auto& [id, promise]: pendingLists) {
+        Y_UNUSED(id);
+        promise.SetValue(TListPBufferResponse{.Error = error});
+    }
+    RestoredPBuffersPromise.TrySetValue();
+    InitialReadyPromise.TrySetException(
+        std::make_exception_ptr(yexception() << error.GetMessage()));
+
+    // A listing coroutine may still need to resume after canceling its connect.
+    if (ActivePBufferListing.Initialized()) {
+        ActivePBufferListing.Subscribe(
+            [promise = StopPromise](const auto& future) mutable
+            {
+                Y_UNUSED(future);
+                promise.SetValue();
+            });
+    } else {
+        StopPromise.SetValue();
+    }
+}
+
 void TDirectBlockGroup::DoEstablishConnections()
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
+    if (Stopped) {
+        return;
+    }
 
     Y_ABORT_UNLESS(
         Connections.GetLiveSlotCount() == Connections.GetSlotCount());
@@ -1760,6 +1841,9 @@ void TDirectBlockGroup::DoEstablishConnection(
     EConnectionType connectionType)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
+    if (Stopped) {
+        return;
+    }
 
     Counters.OnConnectAttempt(ToDBGConnectionType(connectionType));
 
@@ -1830,6 +1914,9 @@ void TDirectBlockGroup::OnConnectResponse(
     const NKikimrBlobStorage::NDDisk::TEvConnectResult& result)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
+    if (Stopped) {
+        return;
+    }
 
     TDDiskConnection& connection = Connections.Get(connectionType, hostIndex);
 
@@ -1921,6 +2008,9 @@ void TDirectBlockGroup::ReEstablishConnection(
     THostIndex hostIndex)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
+    if (Stopped) {
+        return;
+    }
     TDDiskConnection& connection = Connections.Get(connectionType, hostIndex);
 
     if (Connections.IsSlotDead(hostIndex)) {
@@ -1955,6 +2045,9 @@ void TDirectBlockGroup::ReEstablishConnection(
 void TDirectBlockGroup::OnNodeDisconnected(THostIndex hostIndex, ui32 nodeId)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
+    if (Stopped) {
+        return;
+    }
 
     LOG_WARN(
         *ActorSystem,
@@ -2067,8 +2160,8 @@ void TDirectBlockGroup::DoListPBuffers(THostMask hosts)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
-    if (BlockedGenerationDetected) {
-        return;   // the tablet generation is stale, suicide in progress
+    if (Stopped || BlockedGenerationDetected) {
+        return;
     }
 
     THostMask hostsToList;
@@ -2083,8 +2176,7 @@ void TDirectBlockGroup::DoListPBuffers(THostMask hosts)
         shared_from_this(),
         hostsToList);
 
-    auto future = restoreExecutor->GetFuture();
-    future.Subscribe(
+    ActivePBufferListing = restoreExecutor->GetFuture().Apply(
         [weakSelf = weak_from_this()]   //
         (const NThreading::TFuture<TAggregatedListPBufferResponse>& f) mutable
         {
@@ -2102,8 +2194,8 @@ void TDirectBlockGroup::OnPBuffersListed(
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
-    if (BlockedGenerationDetected) {
-        return;   // the tablet generation is stale, suicide in progress
+    if (Stopped || BlockedGenerationDetected) {
+        return;
     }
 
     for (const auto& [hostIndex, metaVector]: response.ListOk) {
@@ -2145,6 +2237,11 @@ void TDirectBlockGroup::DoRestore(
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
+    if (Stopped) {
+        promise.SetValue(
+            TDBGRestoreResponse{.Error = MakeDirectBlockGroupStoppedError()});
+        return;
+    }
     promise.SetValue(std::move(RestoredPBuffers[vChunkIndex]));
 }
 
@@ -2288,7 +2385,7 @@ void TDirectBlockGroup::ScheduleOracleThinking()
         delay ? delay : DefaultOracleThinkInterval,
         [weakSelf = weak_from_this()]()
         {
-            if (auto self = weakSelf.lock()) {
+            if (auto self = weakSelf.lock(); self && !self->Stopped) {
                 self->Thinking();
                 self->ScheduleOracleThinking();
             }
@@ -2301,7 +2398,7 @@ void TDirectBlockGroup::HandleBlockedGeneration(
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
-    if (BlockedGenerationDetected) {
+    if (Stopped || BlockedGenerationDetected) {
         return;
     }
     BlockedGenerationDetected = true;

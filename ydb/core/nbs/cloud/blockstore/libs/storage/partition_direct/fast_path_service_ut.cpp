@@ -1,11 +1,19 @@
 #include "fast_path_service.h"
 
 #include "direct_block_group_mock.h"
+#include "direct_block_group_test_fixture.h"
+#include "vchunk.h"
 
 #include <ydb/core/nbs/cloud/blockstore/config/config.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/common/constants.h>
+#include <ydb/core/nbs/cloud/blockstore/libs/service/context.h>
+#include <ydb/core/nbs/cloud/blockstore/libs/service/request.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/protos/dirty_map.pb.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/storage_transport/chaos_injector_control.h>
+
+#include <ydb/core/nbs/cloud/storage/core/libs/common/scheduler_test.h>
+#include <ydb/core/nbs/cloud/storage/core/libs/common/timer_test.h>
+#include <ydb/core/nbs/cloud/storage/core/libs/coroutine/executor_ut.h>
 
 #include <ydb/core/base/appdata_fwd.h>
 #include <ydb/core/base/counters.h>
@@ -18,6 +26,7 @@
 #include <util/generic/vector.h>
 
 #include <algorithm>
+#include <atomic>
 #include <thread>
 
 namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect {
@@ -28,22 +37,163 @@ namespace {
 
 using EChaosMode = TChaosConfig::TChaosNodeConfig::EChaosMode;
 
-// Provides an empty touched-vchunk mask for fast-path service tests.
-class TEmptyTouchedProvider final: public ITouchedProvider
+// Supplies the persisted touched state for the first region.
+class TTouchedProvider final: public ITouchedProvider
 {
 public:
-    // Implemented ITouchedProvider.
+    explicit TTouchedProvider(TRegionVChunks touched)
+        : Touched(std::move(touched))
+    {}
+
     [[nodiscard]] bool Get(ui32 vChunkIndex) const override
     {
-        Y_UNUSED(vChunkIndex);
-        return false;
+        return vChunkIndex < VChunkPerRegionCount && Touched.Get(vChunkIndex);
     }
 
     [[nodiscard]] TRegionVChunks GetTouchedVChunks(
         ui32 regionIndex) const override
     {
-        Y_UNUSED(regionIndex);
-        return {};
+        return regionIndex == 0 ? Touched : TRegionVChunks{};
+    }
+
+private:
+    const TRegionVChunks Touched;
+};
+
+// Completes persistence without a partition tablet in the fixture.
+class TFastPathServiceWithImmediatePersistence final: public TFastPathService
+{
+public:
+    using TFastPathService::TFastPathService;
+
+    TPersistResultFuture UpdateVChunkState(
+        const TVChunkConfig& config,
+        TDirtyMapStateProto state) override
+    {
+        Y_UNUSED(config);
+        Y_UNUSED(state);
+        return NThreading::MakeFuture(EPersistResult::Success);
+    }
+
+    TPersistResultFuture UpdateDirtyMapState(
+        ui32 vChunkIndex,
+        TDirtyMapStateProto state) override
+    {
+        Y_UNUSED(vChunkIndex);
+        Y_UNUSED(state);
+        return NThreading::MakeFuture(EPersistResult::Success);
+    }
+};
+
+// Keeps I/O pending until the test delivers the transport replies.
+class TShutdownTransport final: public NTransport::TStorageTransportMock
+{
+public:
+    NThreading::TPromise<void> ListStarted = NThreading::NewPromise();
+    NThreading::TPromise<void> ReadStarted = NThreading::NewPromise();
+    NThreading::TPromise<TEvReadResult> ReadResponse =
+        NThreading::NewPromise<TEvReadResult>();
+
+    // Signals that the real DBG has started listing persistent buffers.
+    NThreading::TFuture<TEvListPersistentBufferResult> ListPBufferEntries(
+        const NTransport::THostConnection& connection) override
+    {
+        auto result = TStorageTransportMock::ListPBufferEntries(connection);
+        ListStarted.TrySetValue();
+        return result;
+    }
+
+    // Returns a reply controlled by the test once the read reaches transport.
+    NThreading::TFuture<TEvReadResult> ReadFromDDisk(
+        const NTransport::THostConnection& connection,
+        const NKikimr::NDDisk::TBlockSelector& selector,
+        NKikimr::NDDisk::TReadInstruction instruction,
+        const TGuardedSgList& data,
+        NWilson::TSpan* span) override
+    {
+        Y_UNUSED(connection, selector, instruction, data, span);
+        ReadStarted.TrySetValue();
+        return ReadResponse.GetFuture();
+    }
+};
+
+// Supplies an idle group and lets a test delay its shutdown.
+class TStoppingDirectBlockGroupMock final: public TDirectBlockGroupMock
+{
+public:
+    TStoppingDirectBlockGroupMock()
+    {
+        RestoreDBGPBuffersHandler = [](ui32)
+        {
+            return NThreading::MakeFuture(TDBGRestoreResponse{});
+        };
+        ScheduleHandler = [](TDuration, TCallback) {
+        };
+    }
+
+    std::atomic<ui32> StopCalls{0};
+    NThreading::TFuture<void> StopResult = NThreading::MakeFuture();
+
+    NThreading::TFuture<void> Stop() override
+    {
+        ++StopCalls;
+        return StopResult;
+    }
+};
+
+// Runs one real DBG through the fast-path service with manual timer delivery.
+struct TShutdownFixture: public TDBGFixture
+{
+    const std::shared_ptr<TTestScheduler> Scheduler =
+        std::make_shared<TTestScheduler>();
+    const std::shared_ptr<TTestTimer> Timer = std::make_shared<TTestTimer>();
+
+    // Starts with one touched vchunk so a clean range is read from DDisk.
+    std::shared_ptr<TFastPathService> MakeService(IDirectBlockGroupPtr group)
+    {
+        TRegionVChunks touched;
+        touched.Set(0);
+        TTouchedProvider touchedProvider(touched);
+
+        // The other vchunks in the region need groups even though only
+        // the first vchunk exercises the real DBG and its transport.
+        TVector<IDirectBlockGroupPtr> groups;
+        groups.reserve(DefaultVolumeDirectBlockGroupCount);
+        groups.push_back(std::move(group));
+        for (size_t i = 1; i < DefaultVolumeDirectBlockGroupCount; ++i) {
+            groups.push_back(std::make_shared<TStoppingDirectBlockGroupMock>());
+        }
+
+        return std::make_shared<TFastPathServiceWithImmediatePersistence>(
+            Runtime->GetActorSystem(0),
+            NActors::TActorId(),
+            DiskDescription,
+            MaxVChunkBlockCount,
+            DefaultBlockSize,
+            std::move(groups),
+            TVector<NTransport::IChaosInjectorControlPtr>(
+                DefaultVolumeDirectBlockGroupCount),
+            TVChunkConfigs{},
+            &touchedProvider,
+            TDirtyMapStateProtos{},
+            std::make_shared<TStorageConfig>(StorageServiceConfig),
+            Scheduler,
+            Timer,
+            MakeIntrusive<NMonitoring::TDynamicCounters>());
+    }
+
+    // Runs the queued callbacks on the same executor as the real scheduler.
+    void DeliverTimers(const TExecutorPtr& executor)
+    {
+        RunOnExecutor(
+            executor,
+            [&]
+            {
+                Scheduler->RunAllScheduledTasks();
+                return true;
+            })
+            .GetValue(DefaultWaitFutureTimeout);
+        DrainExecutor(executor, DefaultWaitFutureTimeout);
     }
 };
 
@@ -107,6 +257,7 @@ struct TFixture: public NUnitTest::TBaseFixture
     TIntrusivePtr<NMonitoring::TDynamicCounters> Counters{
         new NMonitoring::TDynamicCounters()};
     TVector<std::shared_ptr<TChaosInjectorControlMock>> ChaosInjectorControls;
+    TVector<std::shared_ptr<TStoppingDirectBlockGroupMock>> Groups;
 
     void SetUp(NUnitTest::TTestContext& context) override
     {
@@ -122,7 +273,10 @@ struct TFixture: public NUnitTest::TBaseFixture
             .Dcb = {}});
     }
 
-    std::shared_ptr<TFastPathService> MakeService(ui64 copyRangeBandwidthMbs)
+    std::shared_ptr<TFastPathService> MakeService(
+        ui64 copyRangeBandwidthMbs,
+        ui64 blockCount = 0,
+        TRegionVChunks touched = {})
     {
         NProto::TStorageServiceConfig storageServiceConfig;
         storageServiceConfig.SetCopyRangeBandwidthMbs(copyRangeBandwidthMbs);
@@ -133,25 +287,28 @@ struct TFixture: public NUnitTest::TBaseFixture
         chaosInjectorControls.reserve(VChunkPerRegionCount);
         ChaosInjectorControls.clear();
         ChaosInjectorControls.reserve(VChunkPerRegionCount);
+        Groups.clear();
+        Groups.reserve(VChunkPerRegionCount);
 
         for (ui32 i = 0; i < VChunkPerRegionCount; ++i) {
-            directBlockGroups.push_back(
-                std::make_shared<TDirectBlockGroupMock>());
+            auto group = std::make_shared<TStoppingDirectBlockGroupMock>();
+            directBlockGroups.push_back(group);
+            Groups.push_back(std::move(group));
             auto control = std::make_shared<TChaosInjectorControlMock>();
             chaosInjectorControls.push_back(control);
             ChaosInjectorControls.push_back(std::move(control));
         }
 
-        TEmptyTouchedProvider touchedProvider;
+        TTouchedProvider touchedProvider(std::move(touched));
 
-        return std::make_shared<TFastPathService>(
+        return std::make_shared<TFastPathServiceWithImmediatePersistence>(
             Runtime->GetActorSystem(0),
             NActors::TActorId(),
             TDiskDescription{
                 .DiskId = "disk-id",
                 .TabletId = 100,
                 .Generation = 1},
-            0,
+            blockCount,
             DefaultBlockSize,
             std::move(directBlockGroups),
             std::move(chaosInjectorControls),
@@ -194,6 +351,238 @@ struct TFixture: public NUnitTest::TBaseFixture
 
 Y_UNIT_TEST_SUITE(TFastPathServiceTest)
 {
+    Y_UNIT_TEST_F(ShouldCancelDBGRecoveryWhenStoppingService, TShutdownFixture)
+    {
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TShutdownTransport>();
+        const auto buffers = transport->GetPBufferIds();
+        auto list = NThreading::NewPromise<
+            TShutdownTransport::TEvListPersistentBufferResult>();
+        transport->ListResponsesByPBufferId[buffers.front()] = list.GetFuture();
+        auto connect = transport->SetPendingConnect(
+            TShutdownTransport::EConnectionType::PBuffer,
+            buffers.back());
+
+        auto group = MakeDirectBlockGroup(executor, transport);
+        auto service = MakeService(group);
+        service->Run();
+        transport->ListStarted.GetFuture().GetValue(DefaultWaitFutureTimeout);
+        auto recovered = RunOnExecutor(
+                             executor,
+                             [&] { return group->RestoreDBGPBuffers(0); })
+                             .GetValue(DefaultWaitFutureTimeout);
+        UNIT_ASSERT(!recovered.IsReady());
+
+        service->Stop().GetValue(DefaultWaitFutureTimeout);
+        UNIT_ASSERT(recovered.IsReady());
+        UNIT_ASSERT_VALUES_EQUAL(
+            E_REJECTED,
+            recovered.GetValue().Error.GetCode());
+        service.reset();
+
+        // Keep the group alive so late callbacks exercise its stopped state.
+        list.SetValue(TShutdownTransport::MakeListing({}));
+        connect.SetValue(TShutdownTransport::MakeConnectResult());
+        DeliverTimers(executor);
+        const auto listed = RunOnExecutor(
+                                executor,
+                                [&] { return transport->RequestedPBufferIds; })
+                                .GetValue(DefaultWaitFutureTimeout);
+        UNIT_ASSERT(
+            listed == TVector<TShutdownTransport::TDDiskId>(
+                          buffers.begin(),
+                          buffers.end() - 1));
+    }
+
+    Y_UNIT_TEST_F(ShouldTimeOutReadAfterServiceIsReleased, TShutdownFixture)
+    {
+        using EConnectionType = TShutdownTransport::EConnectionType;
+
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TShutdownTransport>();
+        auto group = MakeDirectBlockGroup(executor, transport);
+        std::weak_ptr<TDirectBlockGroup> weakGroup = group;
+        auto service = MakeService(std::move(group));
+        service->Run().GetValue(DefaultWaitFutureTimeout);
+
+        TString buffer(DefaultBlockSize, 'r');
+        auto request =
+            std::make_shared<TReadBlocksLocalRequest>(TRequestHeaders{
+                .VolumeConfig = service->GetVolumeConfig(),
+                .RequestId = 1,
+                .Range = TBlockRange64::WithLength(0, 1)});
+        request->Sglist = TGuardedSgList(
+            TSgList{TBlockDataRef{buffer.data(), buffer.size()}});
+        auto callContext = MakeIntrusive<TCallContext>(ui64{1});
+        auto read = service->ReadBlocksLocal(
+            std::move(callContext),
+            std::move(request));
+        transport->ReadStarted.GetFuture().GetValue(DefaultWaitFutureTimeout);
+
+        // Queue a reconnect before stopping the group.
+        const auto disk = transport->GetDDiskIds().back();
+        auto reconnectScheduled = Scheduler->WaitForTaskSchedule();
+        RunOnExecutor(
+            executor,
+            [&]
+            {
+                transport->FireDisconnect(EConnectionType::DDisk, disk);
+                return true;
+            })
+            .GetValue(DefaultWaitFutureTimeout);
+        reconnectScheduled.GetValue(DefaultWaitFutureTimeout);
+
+        auto stopped = service->Stop();
+        stopped.GetValue(DefaultWaitFutureTimeout);
+        std::weak_ptr<TFastPathService> weakService = service;
+        service.reset();
+        DrainExecutor(executor, DefaultWaitFutureTimeout);
+        UNIT_ASSERT(weakService.expired());
+        UNIT_ASSERT(!weakGroup.expired());
+        UNIT_ASSERT(!read.IsReady());
+
+        // The timeout must still reply. The Oracle must not arm another timer.
+        auto newTimer = Scheduler->WaitForTaskSchedule();
+        DeliverTimers(executor);
+        const auto readError = read.GetValue(DefaultWaitFutureTimeout).Error;
+        const auto connectAttempts =
+            RunOnExecutor(
+                executor,
+                [&]
+                {
+                    return transport
+                        ->GetConnectCredentials(EConnectionType::DDisk, disk)
+                        .size();
+                })
+                .GetValue(DefaultWaitFutureTimeout);
+        const bool timerRearmed = newTimer.IsReady();
+
+        TShutdownTransport::TEvReadResult lateReply;
+        lateReply.SetStatus(TShutdownTransport::TReplyStatus::OK);
+        transport->ReadResponse.SetValue(std::move(lateReply));
+        DeliverTimers(executor);
+
+        UNIT_ASSERT_VALUES_EQUAL(E_TIMEOUT, readError.GetCode());
+        UNIT_ASSERT_VALUES_EQUAL(E_TIMEOUT, read.GetValue().Error.GetCode());
+        UNIT_ASSERT_VALUES_EQUAL(1, connectAttempts);
+        UNIT_ASSERT(!timerRearmed);
+        UNIT_ASSERT(!newTimer.IsReady());
+        UNIT_ASSERT(weakGroup.expired());
+    }
+
+    Y_UNIT_TEST_F(
+        ShouldStopWhileCopierWaitsForDDiskConnection,
+        TShutdownFixture)
+    {
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TShutdownTransport>();
+        // With host 0 offline, vchunk 0 promotes host 3 to replace it.
+        constexpr THostIndex targetHost = 3;
+        auto targetConnect = transport->SetPendingConnect(
+            TShutdownTransport::EConnectionType::DDisk,
+            transport->GetDDiskIds()[targetHost]);
+        auto group = MakeDirectBlockGroup(executor, transport);
+        auto service = MakeService(group);
+        service->Run().GetValue(DefaultWaitFutureTimeout);
+
+        RunOnExecutor(
+            executor,
+            [group]
+            {
+                group->SetHostState(0, EHostState::Online, EHostState::Offline);
+                return true;
+            })
+            .GetValue(DefaultWaitFutureTimeout);
+        transport->ReadStarted.GetFuture().GetValue(DefaultWaitFutureTimeout);
+        const auto snapshot = service->GatherVChunkMonSnapshot(0).GetValue(
+            DefaultWaitFutureTimeout);
+        UNIT_ASSERT(
+            snapshot && snapshot->VChunkConfig.GetDDisks().Get(targetHost));
+
+        TShutdownTransport::TEvReadResult read;
+        read.SetStatus(TShutdownTransport::TReplyStatus::OK);
+        transport->ReadResponse.SetValue(std::move(read));
+        DrainExecutor(executor, DefaultWaitFutureTimeout);
+
+        // The copier has data to write, but its target has not connected.
+        // Shutdown must finish before the reply or any retry timer.
+        service->Stop().GetValue(DefaultWaitFutureTimeout);
+        targetConnect.SetValue(TShutdownTransport::MakeConnectResult());
+        DrainExecutor(executor, DefaultWaitFutureTimeout);
+    }
+
+    Y_UNIT_TEST_F(ShouldStopWhileDDiskRecoveryReadIsPending, TFixture)
+    {
+        const auto timeout = TDuration::Seconds(10);
+        TRegionVChunks touched;
+        touched.Set(0);
+        auto service = MakeService(0, MaxVChunkBlockCount, touched);
+        const auto& group = Groups.front();
+        auto readStarted = NThreading::NewPromise();
+        auto readResponse = NThreading::NewPromise<TDBGReadBlocksResponse>();
+        group->ReadBlocksFromDDiskHandler = [&](const auto&...)
+        {
+            readStarted.TrySetValue();
+            return readResponse.GetFuture();
+        };
+        group->WriteBlocksToDDiskHandler = [](const auto&...)
+        {
+            return NThreading::MakeFuture(TDBGWriteBlocksResponse{});
+        };
+
+        service->Run().GetValue(timeout);
+        const auto executor = group->GetExecutor();
+        RunOnExecutor(
+            executor,
+            [&]
+            {
+                auto vChunk = group->VChunks.front().lock();
+                vChunk->BalanceDDisks(0, 3);
+                return true;
+            })
+            .GetValue(timeout);
+        readStarted.GetFuture().GetValue(timeout);
+
+        auto stopped = service->Stop();
+        DrainExecutor(executor, timeout);
+        const bool stoppedBeforeRead = stopped.HasValue();
+
+        RunOnExecutor(
+            executor,
+            [&]
+            {
+                readResponse.SetValue(TDBGReadBlocksResponse{});
+                return true;
+            })
+            .GetValue(timeout);
+
+        UNIT_ASSERT(!stoppedBeforeRead);
+        stopped.GetValue(timeout);
+        for (const auto& directBlockGroup: Groups) {
+            UNIT_ASSERT_VALUES_EQUAL(1u, directBlockGroup->StopCalls.load());
+            DrainExecutor(directBlockGroup->GetExecutor(), timeout);
+        }
+    }
+
+    Y_UNIT_TEST_F(ShouldKeepServiceAliveUntilLastGroupStops, TFixture)
+    {
+        const auto timeout = TDuration::Seconds(10);
+        auto service = MakeService(0);
+        service->Run().GetValue(timeout);
+        auto groupStopped = NThreading::NewPromise();
+        Groups.back()->StopResult = groupStopped.GetFuture();
+
+        auto stopped = service->Stop();
+        std::weak_ptr<TFastPathService> weakService = service;
+        service.reset();
+        UNIT_ASSERT(!stopped.IsReady());
+        UNIT_ASSERT(!weakService.expired());
+
+        groupStopped.SetValue();
+        stopped.GetValue(timeout);
+        UNIT_ASSERT(weakService.expired());
+    }
+
     Y_UNIT_TEST_F(ShouldNotThrottleCopyRangeWhenDisabled, TFixture)
     {
         auto service = MakeService(0);
@@ -306,11 +695,11 @@ Y_UNIT_TEST_SUITE(TFastPathServiceTest)
         UNIT_ASSERT_VALUES_EQUAL(2u, service->GetInflightWriteCount());
         UNIT_ASSERT_VALUES_EQUAL(2u, service->GetMonInfo().InflightWriteCount);
 
-        service->OnWriteFinished();
+        service->OnWritesFinished(1);
         UNIT_ASSERT_VALUES_EQUAL(1u, service->GetInflightWriteCount());
         UNIT_ASSERT_VALUES_EQUAL(1u, service->GetMonInfo().InflightWriteCount);
 
-        service->OnWriteFinished();
+        service->OnWritesFinished(1);
         UNIT_ASSERT_VALUES_EQUAL(0u, service->GetInflightWriteCount());
         UNIT_ASSERT_VALUES_EQUAL(0u, service->GetMonInfo().InflightWriteCount);
     }

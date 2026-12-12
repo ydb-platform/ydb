@@ -428,8 +428,8 @@ STFUNC(TPartitionActor::StateDelete)
         HFunc(
             TEvPartitionDirectPrivate::TEvRemoveHostFromDBG,
             HandleRemoveHostFromDBGDuringDelete);
-        // The Run() future is not cancelled by Stop(); ignore a late ready
-        // signal
+        // A successful ready notification may already be queued when deletion
+        // starts.
         IgnoreFunc(TEvPartitionDirectPrivate::TEvFastPathServiceReady);
         default:
             HandleCommonEvents(ev);

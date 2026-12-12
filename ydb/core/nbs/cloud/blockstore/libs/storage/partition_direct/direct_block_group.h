@@ -159,6 +159,9 @@ public:
         ITraceService* traceService,
         IPartitionDirectService* service) = 0;
 
+    // Cancels startup recovery and detaches the group from the service.
+    virtual NThreading::TFuture<void> Stop() = 0;
+
     virtual NThreading::TFuture<TDBGReadBlocksResponse> ReadBlocksFromDDisk(
         ui32 vChunkIndex,
         THostIndex hostIndex,

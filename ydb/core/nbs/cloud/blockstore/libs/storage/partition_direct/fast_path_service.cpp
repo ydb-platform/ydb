@@ -93,6 +93,7 @@ ui32 CheckedBlockSize(ui32 blockSize, const TStorageConfig& storageConfig)
 }
 
 TVector<TRegionPtr> CreateRegions(
+    NActors::TActorSystem* actorSystem,
     ITraceService* traceService,
     IPartitionDirectService* partitionDirectService,
     const TDiskDescription& diskDescription,
@@ -110,7 +111,7 @@ TVector<TRegionPtr> CreateRegions(
     TVector<TRegionPtr> regions(regionCount);
     for (size_t i = 0; i < regionCount; i++) {
         regions[i] = std::make_shared<TRegion>(
-            TActorContext::ActorSystem(),
+            actorSystem,
             traceService,
             partitionDirectService,
             diskDescription,
@@ -126,6 +127,31 @@ TVector<TRegionPtr> CreateRegions(
 
     return regions;
 }
+
+// Adapts the shared NBS scheduler to partition-relative delays.
+class TDelayedScheduler final: public IDelayedScheduler
+{
+public:
+    TDelayedScheduler(ISchedulerPtr scheduler, ITimerPtr timer)
+        : Scheduler(std::move(scheduler))
+        , Timer(std::move(timer))
+    {}
+
+    void Schedule(
+        TExecutorPtr executor,
+        TDuration delay,
+        TCallback callback) override
+    {
+        Scheduler->Schedule(
+            executor.get(),
+            Timer->Now() + delay,
+            std::move(callback));
+    }
+
+private:
+    const ISchedulerPtr Scheduler;
+    const ITimerPtr Timer;
+};
 
 }   // namespace
 
@@ -150,13 +176,17 @@ TFastPathService::TFastPathService(
     , PartitionActorId(partitionActorId)
     , StorageConfig(std::move(storageConfig))
     , DiskDescription(diskDescription)
-    , Scheduler(std::move(scheduler))
-    , Timer(std::move(timer))
+    , DelayedScheduler(
+          scheduler ? std::make_shared<TDelayedScheduler>(
+                          std::move(scheduler),
+                          std::move(timer))
+                    : nullptr)
     , DirectBlockGroups(std::move(directBlockGroups))
     , ArenaAllocator(
           DirectBlockGroups.front()->GetArenaAllocatorPool()->GetAllocator())
     , ChaosInjectorControls(std::move(chaosInjectorControls))
     , Regions(CreateRegions(
+          actorSystem,
           this,
           this,
           DiskDescription,
@@ -249,6 +279,10 @@ IDirectBlockGroupPtr TFastPathService::GetDirectBlockGroup(ui32 dbgIndex) const
 
 NThreading::TFuture<void> TFastPathService::Stop()
 {
+    if (StopFuture.Initialized()) {
+        return StopFuture;
+    }
+
     LOG_INFO(
         *ActorSystem,
         NKikimrServices::NBS_PARTITION,
@@ -269,17 +303,23 @@ NThreading::TFuture<void> TFastPathService::Stop()
         stopFutures.push_back(stopFuture);
     }
 
-    auto result = NThreading::WaitAll(stopFutures);
+    // A region may be waiting for a copier whose target DDisk is still
+    // connecting. Stopping its group releases that connection wait.
+    for (const auto& group: DirectBlockGroups) {
+        stopFutures.push_back(group->Stop());
+    }
 
-    result.Subscribe(
-        [self = shared_from_this()]   //
-        (const NThreading::TFuture<void>& f)
-        {
-            Y_UNUSED(f);
-            self->OnAllRegionsStopped();
-        });
-
-    return result;
+    // Groups and vchunks use raw service pointers. Keep the service alive
+    // until both have finished, even if the partition actor releases it.
+    StopFuture = NThreading::WaitAll(stopFutures)
+                     .Apply(
+                         [self = shared_from_this()](
+                             const NThreading::TFuture<void>& stopped)
+                         {
+                             stopped.GetValue();
+                             self->OnStopped();
+                         });
+    return StopFuture;
 }
 
 NThreading::TFuture<TReadBlocksLocalResponse> TFastPathService::ReadBlocksLocal(
@@ -423,15 +463,9 @@ NWilson::TSpan TFastPathService::CreateRootSpan(TStringBuf name)
         ActorSystem);
 }
 
-void TFastPathService::ScheduleAfterDelay(
-    TExecutorPtr executor,
-    TDuration delay,
-    TCallback callback)
+IDelayedSchedulerPtr TFastPathService::GetDelayedScheduler() const
 {
-    Scheduler->Schedule(
-        executor.get(),
-        Timer->Now() + delay,
-        std::move(callback));
+    return DelayedScheduler;
 }
 
 TPersistResultFuture TFastPathService::UpdateVChunkState(
@@ -499,10 +533,10 @@ ui64 TFastPathService::OnWriteStarted()
     return ++SequenceGenerator;
 }
 
-void TFastPathService::OnWriteFinished()
+void TFastPathService::OnWritesFinished(size_t count)
 {
-    const size_t previous = InflightWriteCount.fetch_sub(1);
-    Y_ABORT_UNLESS(previous > 0);
+    const size_t previous = InflightWriteCount.fetch_sub(count);
+    Y_ABORT_UNLESS(previous >= count);
 }
 
 size_t TFastPathService::GetInflightWriteCount() const
@@ -710,12 +744,12 @@ void TFastPathService::OnRegionStopped(size_t regionIndex)
         regionIndex);
 }
 
-void TFastPathService::OnAllRegionsStopped()
+void TFastPathService::OnStopped()
 {
     LOG_INFO(
         *ActorSystem,
         NKikimrServices::NBS_PARTITION,
-        "%s OnAllRegionsStopped",
+        "%s OnStopped",
         LogTitle.GetWithTime().c_str());
 }
 
@@ -727,7 +761,7 @@ void TFastPathService::ScheduleDirtyMapDebugPrint()
         return;
     }
 
-    ScheduleAfterDelay(
+    DelayedScheduler->Schedule(
         nullptr,
         delay,
         [weakSelf = weak_from_this()]()
@@ -785,11 +819,11 @@ void TFastPathService::OnDebugDump(size_t dbgIndex, TDBGDumpResponse dump)
 void TFastPathService::ScheduleVChunkCountersUpdate()
 {
     auto delay = StorageConfig->GetVChunkCountersUpdateInterval();
-    if (!delay || !Scheduler) {
+    if (!delay || !DelayedScheduler) {
         return;
     }
 
-    ScheduleAfterDelay(
+    DelayedScheduler->Schedule(
         nullptr,
         delay,
         [weakSelf = weak_from_this()]()

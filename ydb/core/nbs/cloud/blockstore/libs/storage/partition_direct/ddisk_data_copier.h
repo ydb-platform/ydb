@@ -44,11 +44,19 @@ public:
         Interrupted,
     };
 
+    enum class EStopMode
+    {
+        FinishRange,    // Finish copying a range already being read or written.
+        DiscardRange,   // The target changed. Drain submitted I/O only.
+    };
+
     enum class EState
     {
         Stopped,
         Stopping,
+        Discarding,   // Waiting for the last response for the obsolete range.
         Running,
+        Waiting,   // No transport request has been submitted for this range.
     };
 
     TDDiskDataCopier(
@@ -64,7 +72,7 @@ public:
     // Starts processing at the first range in DirtyMap's Behind field.
     NThreading::TFuture<EResult> Start();
     // Stops processing. After stopping, the processing can be started again.
-    NThreading::TFuture<EResult> Stop();
+    NThreading::TFuture<EResult> Stop(EStopMode mode = EStopMode::FinishRange);
 
     [[nodiscard]] ui64 GetBytesCopied() const;
 
@@ -85,8 +93,13 @@ private:
     void OnRangeWritten(
         TCopyRangeRequestStatePtr copyRangeState,
         const TDBGWriteBlocksResponse& response);
+    // Returns true if this range can advance after the transport reply.
+    bool OnRangeIOCompleted(
+        const TCopyRangeRequestState& range,
+        const NProto::TError& error,
+        const char* operation);
+    NThreading::TFuture<EResult> FinishRun(EResult result);
     void ScheduleStartCopyRange(TDuration delay);
-    void CompleteWithError();
 
     NActors::TActorSystem* const ActorSystem = nullptr;
     ITraceService* const TraceService = nullptr;
@@ -98,6 +111,8 @@ private:
 
     TLogTitle LogTitle;
     EState State = EState::Stopped;
+    // A range reserved while waiting for a flush or for the bandwidth budget.
+    std::optional<ui64> PendingSyncId;
     TBackoffDelayProvider BackoffDelayProvider;
     NThreading::TPromise<EResult> Complete;
     ui64 BytesCopied = 0;

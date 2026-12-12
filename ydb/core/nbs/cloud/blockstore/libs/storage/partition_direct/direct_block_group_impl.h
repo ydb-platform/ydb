@@ -1,5 +1,7 @@
 #pragma once
 
+#include "public.h"
+
 #include "dbg_connections.h"
 #include "direct_block_group.h"
 
@@ -83,6 +85,8 @@ public:
     NThreading::TFuture<void> Run(
         ITraceService* traceService,
         IPartitionDirectService* service) override;
+
+    NThreading::TFuture<void> Stop() override;
 
     NThreading::TFuture<TDBGReadBlocksResponse> ReadBlocksFromDDisk(
         ui32 vChunkIndex,
@@ -201,6 +205,7 @@ private:
         const NKikimr::NBsController::TDDiskId& ddiskId,
         const NKikimr::NBsController::TDDiskId& pbufferId,
         ui32 dbgConnectionsConfigGeneration);
+    void DoStop();
     void DoEstablishConnections();
     void DoEstablishConnection(
         THostIndex hostIndex,
@@ -318,6 +323,7 @@ private:
     TLogTitle LogTitle;
     ITraceService* TraceService = nullptr;
     IPartitionDirectService* Service = nullptr;
+    IDelayedSchedulerPtr DelayedScheduler;
 
     TDBGConnections Connections;
     TVector<TVChunkWeakPtr> VChunks;
@@ -328,12 +334,17 @@ private:
     TDirectBlockGroupCounters Counters;
 
     bool BlockedGenerationDetected = false;
+    bool Stopped = false;
+    NThreading::TPromise<void> StopPromise = NThreading::NewPromise();
 
     // One-shot signal of the FIRST time the locked quorum was reached. Used
     // ONLY to gate the synchronous tablet start (wait for readiness before
     // opening the endpoint). It does NOT reflect the current runtime readiness.
     NThreading::TPromise<void> InitialReadyPromise = NThreading::NewPromise();
 
+    NThreading::TFuture<void> ActivePBufferListing;
+    ui64 NextListRequestId = 0;
+    THashMap<ui64, NThreading::TPromise<TListPBufferResponse>> PendingLists;
     THashMap<ui32, TDBGRestoreResponse> RestoredPBuffers;
     NThreading::TPromise<void> RestoredPBuffersPromise =
         NThreading::NewPromise();

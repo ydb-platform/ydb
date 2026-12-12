@@ -13,6 +13,8 @@
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/services/services.pb.h>
 
+#include <utility>
+
 namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect {
 
 using namespace NThreading;
@@ -110,6 +112,8 @@ TFuture<TDDiskDataCopier::EResult> TDDiskDataCopier::Start()
             State = EState::Running;
             return Complete.GetFuture();
         }
+        case EState::Discarding:
+        case EState::Waiting:
         case EState::Running: {
             return Complete.GetFuture();
         }
@@ -120,17 +124,25 @@ TFuture<TDDiskDataCopier::EResult> TDDiskDataCopier::Start()
     return Complete.GetFuture();
 }
 
-TFuture<TDDiskDataCopier::EResult> TDDiskDataCopier::Stop()
+TFuture<TDDiskDataCopier::EResult> TDDiskDataCopier::Stop(EStopMode mode)
 {
     switch (State) {
         case EState::Stopped: {
             return MakeFuture(EResult::Ok);
         }
-        case EState::Stopping: {
+        case EState::Waiting: {
+            if (auto syncId = std::exchange(PendingSyncId, std::nullopt)) {
+                Client->EndRangeSync(*syncId, false);
+            }
+            return FinishRun(EResult::Interrupted);
+        }
+        case EState::Discarding: {
             return Complete.GetFuture();
         }
+        case EState::Stopping:
         case EState::Running: {
-            State = EState::Stopping;
+            State = mode == EStopMode::DiscardRange ? EState::Discarding
+                                                    : EState::Stopping;
             return Complete.GetFuture();
         }
     }
@@ -166,6 +178,12 @@ NWilson::TSpan TDDiskDataCopier::CreateSpan(TBlockRange16 range) const
 
 void TDDiskDataCopier::StartCopyRange()
 {
+    if (State == EState::Stopping) {
+        FinishRun(EResult::Interrupted);
+        return;
+    }
+    Y_ABORT_UNLESS(State == EState::Running || State == EState::Waiting);
+
     auto freshRange = GetFreshRange();
 
     LOG_DEBUG(
@@ -175,28 +193,16 @@ void TDDiskDataCopier::StartCopyRange()
         LogTitle.GetWithTime().c_str(),
         freshRange ? freshRange->Print().c_str() : "<empty>");
 
-    switch (State) {
-        case EState::Stopped: {
-            Y_ABORT_UNLESS(false);
-            break;
-        }
-        case EState::Stopping: {
-            State = EState::Stopped;
-            Complete.SetValue(EResult::Interrupted);
-            return;
-        }
-        case EState::Running:
-            if (!freshRange) {
-                State = EState::Stopped;
-                Complete.SetValue(EResult::Ok);
-                return;
-            }
-            break;
+    if (!freshRange) {
+        FinishRun(EResult::Ok);
+        return;
     }
 
     auto timeWaitBeforeExecution = DirectBlockGroup->TakeCopyRangeBudget(
         freshRange->Size() * VolumeConfig->BlockSize);
     auto hint = Client->BeginRangeSync(Destination, *freshRange);
+    State = EState::Waiting;
+    PendingSyncId = hint.SyncId;
     hint.ReadyToStart.Subscribe(
         [weakSelf = weak_from_this(),
          syncId = hint.SyncId,
@@ -217,6 +223,10 @@ void TDDiskDataCopier::CopyRange(
     ui64 syncId,
     TBlockRange16 range)
 {
+    // Ignore late readiness notifications and budget timers from a stopped run.
+    if (PendingSyncId != syncId) {
+        return;
+    }
     if (timeWaitBeforeExecution) {
         LOG_DEBUG(
             *ActorSystem,
@@ -247,6 +257,7 @@ void TDDiskDataCopier::CopyRange(
         syncId,
         range.Print().c_str());
 
+    PendingSyncId.reset();
     auto copyRangeState = std::make_shared<TCopyRangeRequestState>(
         syncId,
         range,
@@ -260,18 +271,19 @@ void TDDiskDataCopier::CopyRange(
         auto waitReadyFuture = readHint.WaitReady;
         Y_ABORT_UNLESS(!waitReadyFuture.HasValue());
         waitReadyFuture.Subscribe(
-            [weakSelf = weak_from_this()]   //
+            [weakSelf = weak_from_this(), run = Complete.GetFuture()]   //
             (const NThreading::TFuture<void>& f)
             {
                 Y_UNUSED(f);
 
-                if (auto self = weakSelf.lock()) {
+                if (auto self = weakSelf.lock(); self && !run.IsReady()) {
                     self->StartCopyRange();
                 }
             });
         return;
     }
 
+    State = EState::Running;
     const ui64 requestId = Random();
     std::shared_ptr<TReadBlocksLocalRequest> readRequest =
         std::make_shared<TReadBlocksLocalRequest>(TRequestHeaders{
@@ -312,31 +324,7 @@ void TDDiskDataCopier::OnRangeRead(
 {
     copyRangeState->Span.Event("OnRangeRead");
 
-    LOG_DEBUG(
-        *ActorSystem,
-        NKikimrServices::NBS_PARTITION,
-        "%s %lu %s Read: %s",
-        LogTitle.GetWithTime().c_str(),
-        copyRangeState->SyncId,
-        copyRangeState->Range.Print().c_str(),
-        FormatError(response.Error).Quote().c_str());
-
-    if (HasError(response.Error)) {
-        LOG_ERROR(
-            *ActorSystem,
-            NKikimrServices::NBS_PARTITION,
-            "%s %lu %s Read error: %s",
-            LogTitle.GetWithTime().c_str(),
-            copyRangeState->SyncId,
-            copyRangeState->Range.Print().c_str(),
-            FormatError(response.Error).Quote().c_str());
-
-        Client->EndRangeSync(copyRangeState->SyncId, false);
-        if (IsNeverRetriableError(response.Error)) {
-            CompleteWithError();
-        } else {
-            ScheduleStartCopyRange(BackoffDelayProvider.GetDelayAndIncrease());
-        }
+    if (!OnRangeIOCompleted(*copyRangeState, response.Error, "Read")) {
         return;
     }
 
@@ -364,31 +352,7 @@ void TDDiskDataCopier::OnRangeWritten(
 {
     copyRangeState->Span.Event("OnRangeWritten");
 
-    LOG_DEBUG(
-        *ActorSystem,
-        NKikimrServices::NBS_PARTITION,
-        "%s %lu %s Write: %s",
-        LogTitle.GetWithTime().c_str(),
-        copyRangeState->SyncId,
-        copyRangeState->Range.Print().c_str(),
-        FormatError(response.Error).Quote().c_str());
-
-    if (HasError(response.Error)) {
-        LOG_ERROR(
-            *ActorSystem,
-            NKikimrServices::NBS_PARTITION,
-            "%s %lu %s Write error: %s",
-            LogTitle.GetWithTime().c_str(),
-            copyRangeState->SyncId,
-            copyRangeState->Range.Print().c_str(),
-            FormatError(response.Error).Quote().c_str());
-
-        Client->EndRangeSync(copyRangeState->SyncId, false);
-        if (IsNeverRetriableError(response.Error)) {
-            CompleteWithError();
-        } else {
-            ScheduleStartCopyRange(BackoffDelayProvider.GetDelayAndIncrease());
-        }
+    if (!OnRangeIOCompleted(*copyRangeState, response.Error, "Write")) {
         return;
     }
 
@@ -405,24 +369,60 @@ void TDDiskDataCopier::OnRangeWritten(
     StartCopyRange();
 }
 
-void TDDiskDataCopier::CompleteWithError()
+bool TDDiskDataCopier::OnRangeIOCompleted(
+    const TCopyRangeRequestState& range,
+    const NProto::TError& error,
+    const char* operation)
 {
-    // A terminal failure ends the copy run (either Running or Stopping) just
-    // like a normal completion does. Update the state before fulfilling the
-    // promise since its subscribers may call Start() or Stop() reentrantly.
+    LOG_LOG(
+        *ActorSystem,
+        HasError(error) ? NActors::NLog::PRI_ERROR : NActors::NLog::PRI_DEBUG,
+        NKikimrServices::NBS_PARTITION,
+        "%s %lu %s %s: %s",
+        LogTitle.GetWithTime().c_str(),
+        range.SyncId,
+        range.Range.Print().c_str(),
+        operation,
+        FormatError(error).Quote().c_str());
+
+    if (State != EState::Discarding && !HasError(error)) {
+        return true;
+    }
+
+    Client->EndRangeSync(range.SyncId, false);
+    if (State == EState::Discarding) {
+        FinishRun(EResult::Interrupted);
+    } else if (IsNeverRetriableError(error)) {
+        FinishRun(EResult::Error);
+    } else {
+        ScheduleStartCopyRange(BackoffDelayProvider.GetDelayAndIncrease());
+    }
+    return false;
+}
+
+TFuture<TDDiskDataCopier::EResult> TDDiskDataCopier::FinishRun(EResult result)
+{
+    // A subscriber may start a new run inline. Complete and return this run.
     Y_ABORT_UNLESS(State != EState::Stopped);
     State = EState::Stopped;
     auto complete = Complete;
-    complete.SetValue(EResult::Error);
+    complete.SetValue(result);
+    return complete.GetFuture();
 }
 
 void TDDiskDataCopier::ScheduleStartCopyRange(TDuration delay)
 {
+    if (State == EState::Stopping) {
+        FinishRun(EResult::Interrupted);
+        return;
+    }
+
+    State = EState::Waiting;
     DirectBlockGroup->Schedule(
         delay,
-        [weakSelf = weak_from_this()]()
+        [weakSelf = weak_from_this(), run = Complete.GetFuture()]()
         {
-            if (auto self = weakSelf.lock()) {
+            if (auto self = weakSelf.lock(); self && !run.IsReady()) {
                 self->StartCopyRange();
             }
         });

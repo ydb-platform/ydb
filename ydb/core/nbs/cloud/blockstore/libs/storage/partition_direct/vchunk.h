@@ -205,14 +205,12 @@ private:
         THostMask freshDDisks,
         TPBufferKey restoreBarrier);
     void ApplyConfig(const TVChunkConfig& newConfig, const TString& message);
+    void UpdateCopier(THostIndex hostIndex);
 
     TVChunkConfig PrepareNewConfig(
         THostIndex hostIndex,
         EHostState state) const;
 
-    void OnCopierStopped(
-        THostIndex hostIndex,
-        TDDiskDataCopier::EResult result);
     void OnCopyComplete(THostIndex hostIndex, TDDiskDataCopier::EResult result);
     void DemoteIfNeeded();
     void DemoteUnavailableHostsIfNeeded();
@@ -251,7 +249,7 @@ private:
     TMap<THostIndex, TDDiskDataCopierPtr> Copiers;
 
     size_t InflightWritesCount = 0;
-    size_t InflightFlushesCount = 0;
+    TList<std::shared_ptr<TFlushRequestExecutor>> InflightFlushes;
     bool CleaningUpScheduled = false;
     bool Stopped = false;
     bool Persisting = false;

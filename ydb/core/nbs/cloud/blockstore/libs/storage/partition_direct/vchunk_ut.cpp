@@ -75,12 +75,284 @@ void MakeDirtyMapNeedFlush(TBlocksDirtyMap& dirtyMap)
         MakeAnsweredHosts(requested, requested));
 }
 
+// Starts a touched vchunk with a single-segment flush batch.
+std::shared_ptr<TVChunk> StartTouchedVChunk(TBaseFixture& fixture)
+{
+    auto vchunk = std::make_shared<TVChunk>(
+        fixture.Runtime->GetActorSystem(0),
+        fixture.TraceService.get(),
+        fixture.PartitionDirectService.get(),
+        fixture.DiskDescription,
+        fixture.VChunkConfig,
+        true,
+        fixture.DirtyMapStateProto,
+        fixture.DirectBlockGroup,
+        1,
+        DefaultBlockSize,
+        DefaultVChunkSize);
+    vchunk->Start();
+    DrainExecutor(fixture.DirectBlockGroup->GetExecutor());
+    return vchunk;
+}
+
+// Publishes a host-state change and waits for the vchunk to apply it.
+void SetPersistedHostState(
+    TBaseFixture& fixture,
+    TVChunk& vchunk,
+    THostIndex host,
+    EHostState state)
+{
+    const auto executor = vchunk.GetExecutor();
+    RunOnExecutor(
+        executor,
+        [&]
+        {
+            vchunk.SetHostState(host, state);
+            return true;
+        })
+        .GetValue(TDuration::Seconds(10));
+    UNIT_ASSERT_VALUES_EQUAL(1u, fixture.ReplyUpdateRequests());
+    DrainExecutor(executor);
+}
+
 }   // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
 
 Y_UNIT_TEST_SUITE(TVChunkTest)
 {
+    Y_UNIT_TEST_F(ShouldFinishOutstandingWriteAfterServiceRelease, TBaseFixture)
+    {
+        Init();
+        auto vchunk = StartTouchedVChunk(*this);
+        const auto timeout = TDuration::Seconds(10);
+        ExpectedRange = TBlockRange16::WithLength(10, 1);
+        RangeData = GenerateRandomString(BlockSize);
+        auto request =
+            std::make_shared<TWriteBlocksLocalRequest>(TRequestHeaders{
+                .VolumeConfig = PartitionDirectService->GetVolumeConfig(),
+                .RequestId = 1,
+                .Range = ConvertRangeSafe<TBlockRange64>(ExpectedRange)});
+        request->Sglist = MakeSgList();
+        auto write = vchunk->WriteBlocksLocal(
+            MakeIntrusive<TCallContext>(ui64{1}),
+            request,
+            NWilson::TTraceId());
+        UNIT_ASSERT(WaitWriteRequests(3, timeout));
+        UNIT_ASSERT_VALUES_EQUAL(
+            1u,
+            PartitionDirectService->InflightWriteCount);
+
+        vchunk->Stop().GetValue(timeout);
+        UNIT_ASSERT_VALUES_EQUAL(
+            0u,
+            PartitionDirectService->InflightWriteCount);
+        PartitionDirectService.reset();
+        TraceService.reset();
+
+        SetWriteResult(TDBGWriteBlocksResponse{}, true);
+        UNIT_ASSERT_VALUES_EQUAL(S_OK, write.GetValue(timeout).Error.GetCode());
+        DrainExecutor(DirectBlockGroup->GetExecutor());
+        UNIT_ASSERT(FlushPromises.empty());
+    }
+
+    Y_UNIT_TEST_F(ShouldCancelFlushCooldownsOnStop, TBaseFixture)
+    {
+        Init();
+        DirectBlockGroup->Oracle.FlushRequestCooldown = TDuration::Minutes(1);
+        auto vchunk = StartTouchedVChunk(*this);
+        const auto executor = DirectBlockGroup->GetExecutor();
+        const auto sync =
+            RunOnExecutor(
+                executor,
+                [&]
+                {
+                    MakeDirtyMapNeedFlush(AccessBlocksDirtyMap(*vchunk));
+                    InvokeFlush(*vchunk);
+                    return vchunk->BeginRangeSync(
+                        0,
+                        TBlockRange16::WithLength(10, 1));
+                })
+                .GetValue(TDuration::Seconds(10));
+        UNIT_ASSERT(!sync.ReadyToStart.IsReady());
+        UNIT_ASSERT(!ScheduledTasks.empty());
+        UNIT_ASSERT(FlushPromises.empty());
+
+        vchunk->Stop().GetValue(TDuration::Seconds(10));
+        UNIT_ASSERT(sync.ReadyToStart.HasValue());
+        RunOnExecutor(
+            executor,
+            [&]
+            {
+                vchunk->EndRangeSync(sync.SyncId, false);
+                return true;
+            })
+            .GetValue(TDuration::Seconds(10));
+        vchunk.reset();
+        DrainExecutor(executor);
+        std::weak_ptr<TDirectBlockGroupMock> group = DirectBlockGroup;
+        DirectBlockGroup.reset();
+        UNIT_ASSERT(group.expired());
+        RunOnExecutor(
+            executor,
+            [&]
+            {
+                for (auto& task: ScheduledTasks) {
+                    task.Callback();
+                }
+                return true;
+            })
+            .GetValue(TDuration::Seconds(10));
+        UNIT_ASSERT(FlushPromises.empty());
+    }
+
+    Y_UNIT_TEST_F(ShouldIgnorePersistedConfigWhileStoppingCopier, TBaseFixture)
+    {
+        Init();
+        auto vchunk = StartTouchedVChunk(*this);
+        const auto executor = DirectBlockGroup->GetExecutor();
+        const auto timeout = TDuration::Seconds(10);
+        auto read = NewPromise<TDBGReadBlocksResponse>();
+        size_t reads = 0;
+        DirectBlockGroup->ReadBlocksFromDDiskHandler = [&](const auto&...)
+        {
+            ++reads;
+            return read.GetFuture();
+        };
+        DirectBlockGroup->WriteBlocksToDDiskHandler = [](const auto&...)
+        {
+            return MakeFuture(TDBGWriteBlocksResponse{});
+        };
+
+        RunOnExecutor(
+            executor,
+            [&]
+            {
+                vchunk->BalanceDDisks(0, 3);
+                return true;
+            })
+            .GetValue(timeout);
+        UNIT_ASSERT_VALUES_EQUAL(1u, ReplyUpdateRequests());
+        DrainExecutor(executor);
+        UNIT_ASSERT_VALUES_EQUAL(1u, reads);
+
+        RunOnExecutor(
+            executor,
+            [&]
+            {
+                vchunk->SetHostState(4, EHostState::TemporaryOffline);
+                return true;
+            })
+            .GetValue(timeout);
+        auto stopped = vchunk->Stop();
+        DrainExecutor(executor);
+        UNIT_ASSERT(!stopped.IsReady());
+        UNIT_ASSERT_VALUES_EQUAL(1u, ReplyUpdateRequests());
+        DrainExecutor(executor);
+        UNIT_ASSERT_VALUES_EQUAL(1u, reads);
+
+        RunOnExecutor(
+            executor,
+            [&]
+            {
+                read.SetValue(TDBGReadBlocksResponse{});
+                return true;
+            })
+            .GetValue(timeout);
+        stopped.GetValue(timeout);
+        UNIT_ASSERT_VALUES_EQUAL(1u, reads);
+    }
+
+    Y_UNIT_TEST_F(ShouldWaitForDisabledCopierWriteOnStop, TBaseFixture)
+    {
+        Init();
+        auto vchunk = StartTouchedVChunk(*this);
+        const auto executor = vchunk->GetExecutor();
+        const auto timeout = TDuration::Seconds(10);
+        auto write = NewPromise<TDBGWriteBlocksResponse>();
+        size_t writes = 0;
+        DirectBlockGroup->ReadBlocksFromDDiskHandler = [](const auto&...)
+        {
+            return MakeFuture(TDBGReadBlocksResponse{});
+        };
+        DirectBlockGroup->WriteBlocksToDDiskHandler = [&](const auto&...)
+        {
+            ++writes;
+            return write.GetFuture();
+        };
+
+        // Host 3 replaces the offline host 0, then goes offline mid-write.
+        SetPersistedHostState(*this, *vchunk, 0, EHostState::Offline);
+        UNIT_ASSERT_VALUES_EQUAL(1u, writes);
+        SetPersistedHostState(*this, *vchunk, 3, EHostState::TemporaryOffline);
+        auto stopped = vchunk->Stop();
+        DrainExecutor(executor);
+        UNIT_ASSERT(!stopped.IsReady());
+
+        RunOnExecutor(
+            executor,
+            [&]
+            {
+                write.SetValue(TDBGWriteBlocksResponse{});
+                return true;
+            })
+            .GetValue(timeout);
+        stopped.GetValue(timeout);
+        UNIT_ASSERT_VALUES_EQUAL(1u, writes);
+    }
+
+    Y_UNIT_TEST_F(ShouldDrainObsoleteReadBeforeRestartingCopier, TBaseFixture)
+    {
+        Init();
+        auto vchunk = StartTouchedVChunk(*this);
+        const auto executor = vchunk->GetExecutor();
+        const auto timeout = TDuration::Seconds(10);
+        auto oldRead = NewPromise<TDBGReadBlocksResponse>();
+        auto newRead = NewPromise<TDBGReadBlocksResponse>();
+        size_t reads = 0;
+        size_t writes = 0;
+        DirectBlockGroup->ReadBlocksFromDDiskHandler = [&](const auto&...)
+        {
+            return (++reads == 1 ? oldRead : newRead).GetFuture();
+        };
+        DirectBlockGroup->WriteBlocksToDDiskHandler = [&](const auto&...)
+        {
+            ++writes;
+            return MakeFuture(TDBGWriteBlocksResponse{});
+        };
+
+        SetPersistedHostState(*this, *vchunk, 0, EHostState::Offline);
+        UNIT_ASSERT_VALUES_EQUAL(1u, reads);
+        SetPersistedHostState(*this, *vchunk, 3, EHostState::TemporaryOffline);
+        SetPersistedHostState(*this, *vchunk, 3, EHostState::Online);
+        UNIT_ASSERT_VALUES_EQUAL(1u, reads);
+
+        RunOnExecutor(
+            executor,
+            [&]
+            {
+                oldRead.SetValue(TDBGReadBlocksResponse{});
+                return true;
+            })
+            .GetValue(timeout);
+        UNIT_ASSERT_VALUES_EQUAL(0u, writes);
+        UNIT_ASSERT_VALUES_EQUAL(2u, reads);
+
+        auto stopped = vchunk->Stop();
+        DrainExecutor(executor);
+        UNIT_ASSERT(!stopped.IsReady());
+        RunOnExecutor(
+            executor,
+            [&]
+            {
+                newRead.SetValue(TDBGReadBlocksResponse{});
+                return true;
+            })
+            .GetValue(timeout);
+        stopped.GetValue(timeout);
+        UNIT_ASSERT_VALUES_EQUAL(1u, writes);
+    }
+
     Y_UNIT_TEST_F(ShouldScheduleCleanup, TBaseFixture)
     {
         Init();

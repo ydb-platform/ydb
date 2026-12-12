@@ -257,6 +257,81 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
             CopyProgressNotifications.front());
     }
 
+    Y_UNIT_TEST_F(ShouldStopWhileWaitingForRecoveredPBufferQuorum, TFixture)
+    {
+        Init();
+        DirtyMap->SetReadablePrefixDebugOnly(FreshDDisk, 0);
+        const auto key = MakeKey(42);
+        const auto range = TBlockRange16::WithLength(0, 1);
+        DirtyMap->RestorePBuffer(key, range, 0);
+
+        auto run = Copier->Start();
+        UNIT_ASSERT(!run.IsReady());
+        UNIT_ASSERT(ReadPromises.empty());
+        auto stopped = Copier->Stop();
+        UNIT_ASSERT(stopped.HasValue());
+        UNIT_ASSERT_VALUES_EQUAL(
+            TDDiskDataCopier::EResult::Interrupted,
+            run.GetValue());
+
+        DirtyMap->RestorePBuffer(key, range, 1);
+        DirtyMap->RestorePBuffer(key, range, 2);
+        UNIT_ASSERT(ReadPromises.empty());
+        UNIT_ASSERT(DirtyMap->DebugPrintInflightSync().empty());
+    }
+
+    Y_UNIT_TEST_F(ShouldIgnoreOldBudgetTimerAfterRestart, TFixture)
+    {
+        Init();
+        DirtyMap->SetReadablePrefixDebugOnly(FreshDDisk, 0);
+        DirectBlockGroup->TakeCopyRangeBudgetHandler = [](ui64)
+        {
+            return TDuration::Minutes(1);
+        };
+        auto first = Copier->Start();
+        UNIT_ASSERT_VALUES_EQUAL(1u, ScheduledTasks.size());
+        UNIT_ASSERT(!DirtyMap->DebugPrintInflightSync().empty());
+        auto stopped = Copier->Stop();
+        UNIT_ASSERT(stopped.HasValue());
+        UNIT_ASSERT_VALUES_EQUAL(
+            TDDiskDataCopier::EResult::Interrupted,
+            first.GetValue());
+        UNIT_ASSERT(DirtyMap->DebugPrintInflightSync().empty());
+
+        auto restarted = Copier->Start();
+        UNIT_ASSERT_VALUES_EQUAL(2u, ScheduledTasks.size());
+        ScheduledTasks.front().Callback();
+        UNIT_ASSERT(ReadPromises.empty());
+        UNIT_ASSERT(!restarted.IsReady());
+        UNIT_ASSERT(Copier->Stop().HasValue());
+        UNIT_ASSERT(DirtyMap->DebugPrintInflightSync().empty());
+    }
+
+    Y_UNIT_TEST_F(ShouldStopDuringCopyRetryBackoff, TFixture)
+    {
+        Init();
+        DirtyMap->SetReadablePrefixDebugOnly(FreshDDisk, 0);
+        size_t reads = 0;
+        DirectBlockGroup->ReadBlocksFromDDiskHandler = [&](const auto&...)
+        {
+            ++reads;
+            return MakeFuture<TDBGReadBlocksResponse>(
+                {.Error = MakeError(E_IO)});
+        };
+        auto run = Copier->Start();
+        const auto readsBeforeStop = reads;
+        UNIT_ASSERT(readsBeforeStop > 0);
+        UNIT_ASSERT_VALUES_EQUAL(1u, ScheduledTasks.size());
+        UNIT_ASSERT(!run.IsReady());
+
+        UNIT_ASSERT(Copier->Stop().HasValue());
+        UNIT_ASSERT_VALUES_EQUAL(
+            TDDiskDataCopier::EResult::Interrupted,
+            run.GetValue());
+        ScheduledTasks.front().Callback();
+        UNIT_ASSERT_VALUES_EQUAL(readsBeforeStop, reads);
+    }
+
     Y_UNIT_TEST_F(ShouldRetryOnReadError, TFixture)
     {
         Init();

@@ -48,6 +48,8 @@ TFlushRequestExecutor::TFlushRequestExecutor(
 
 TFlushRequestExecutor::~TFlushRequestExecutor()
 {
+    // Actor-system teardown can release the owning vchunk without Stop().
+    CancelCooldown();
     if (!Promise.IsReady()) {
         LOG_ERROR(
             *ActorSystem,
@@ -72,9 +74,12 @@ void TFlushRequestExecutor::Run()
             FormatDuration(Cooldown).c_str());
         DirectBlockGroup->Schedule(
             Cooldown,
-            [self = shared_from_this()]()
+            [weakSelf = weak_from_this()]()
             {
-                self->DoRun();   //
+                if (auto self = weakSelf.lock();
+                    self && !self->Promise.IsReady()) {
+                    self->DoRun();
+                }
             });
     }
 }
@@ -91,6 +96,13 @@ TString TFlushRequestExecutor::Print()
     return result;
 }
 
+void TFlushRequestExecutor::CancelCooldown()
+{
+    if (Cooldown && !Promise.IsReady()) {
+        Reply({}, MakePBufferKeys(Hint.Segments));
+    }
+}
+
 NThreading::TFuture<TFlushRequestExecutor::TResponse>
 TFlushRequestExecutor::GetFuture() const
 {
@@ -99,6 +111,7 @@ TFlushRequestExecutor::GetFuture() const
 
 void TFlushRequestExecutor::DoRun()
 {
+    Cooldown = {};
     ScheduleRequestTimeout();
 
     auto future = DirectBlockGroup->SyncWithPBuffer(

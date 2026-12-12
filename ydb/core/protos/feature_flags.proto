@@ -468,6 +468,11 @@ message TFeatureFlags {
     optional bool EnableBridgeProxyLocalPileFirstGet = 401 [default = true];
     optional bool EnableChecksumTable = 402 [default = false];
     optional bool EnableDiscoveryLongPolling = 408 [default = false];
+    // Enable before CDC enrollment, once all eligible destination SchemeShard and DataShard
+    // hosts have been upgraded and rollback to a version without CDC handoff is ruled out.
+    // A DataShard restarted on an older binary after PREPARED can detach the table
+    // while ignoring ActivateCdcStreams.
+    optional bool EnableCdcHandoff = 412 [default = false];
     // Allow PQ tablets to forward mirrored topic configs to PQRB for schema replication.
     optional bool EnableTopicSchemaReplication = 414 [default = false];
     optional bool EnableFulltextIndexTtl = 418 [default = false];

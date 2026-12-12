@@ -171,6 +171,9 @@ message ExportToS3Settings {
         YdbDumpFormat ydb_dump = 18;
         ParquetFormat parquet = 19;
     }
+
+    // Exclude schema secrets from the backup and skip their export checks.
+    bool no_secrets = 20;
 }
 
 message ExportToS3Result {
@@ -269,6 +272,9 @@ message ExportToFsSettings {
     // and reduces export time, but it can potentially increase the import time.
     // Index data can be uploaded and downloaded back during import.
     bool include_index_data = 9;
+
+    // Exclude secrets from export operation and skip their export checks.
+    bool no_secrets = 10;
 }
 
 message ExportToFsResult {

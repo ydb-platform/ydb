@@ -19,6 +19,7 @@
 
 #include <util/generic/hash.h>
 #include <util/generic/algorithm.h>
+#include <util/string/ascii.h>
 
 #include <span>
 
@@ -2531,6 +2532,26 @@ struct TFulltextQuery {
     }
 };
 
+void NarrowEscapedLikePattern(TFulltextQuery& query, TExprContext& ctx) {
+    const char escape = *query.Escape;
+    // PatternFromLike converts Utf8 literals to String.
+    const auto value = query.Query->IsCallable("ToString") ? query.Query->HeadPtr() : query.Query;
+    TString pattern;
+    if (escape == '\0' || escape == '\\' || escape == '%' || escape == '_' || !ExtractLiteral(value, pattern)
+        || !pattern.Contains(TString(1, escape) + '\\') || !AllOf(pattern, [](char c) { return c >= ' ' && c <= '~'; })) {
+        return;
+    }
+
+    // Keep only mandatory literal runs for the index. The row filter checks the original pattern.
+    // ILIKE also matches long s (ſ) for ASCII s, but the lowercase index keeps them distinct.
+    for (char& c : pattern) {
+        if (!IsAsciiAlnum(c) || c == escape || (query.PatternMode == "ILIKE" && AsciiToLower(c) == 's')) {
+            c = '%';
+        }
+    }
+    query.Query = Build<TCoString>(ctx, value->Pos()).Literal().Build(pattern).Done().Ptr();
+}
+
 TVector<TCoNameValueTuple> BuildFulltextNamedSettings(const TExprNode::TPtr& namedOptions, TExprContext& ctx, TPositionHandle pos) {
     TVector<TCoNameValueTuple> settings;
     if (!namedOptions) {
@@ -3259,9 +3280,21 @@ TMaybeNode<TExprBase> KqpRewriteFlatMapOverFullTextMatch(const NYql::NNodes::TEx
             }
         }
     }
+    TNodeSet conjuncts;
+    const auto body = flatMap.Lambda().Body();
+    if (columnType->GetSlot() == EDataSlot::Utf8 && textColumn.analyzers().use_filter_ngram() && IsPredicateFlatMap(body.Ref())) {
+        // Only a required WHERE predicate can narrow the source.
+        VisitExpr(body.Ref().HeadPtr(), [](const TExprNode::TPtr& expr) {
+            return expr->IsCallable({"And", "Just"})
+                || (expr->IsCallable("Coalesce") && expr->ChildrenSize() == 2 && IsFalseBool(expr->Tail()));
+        }, conjuncts);
+    }
     TVector<TExprBase> queryData;
-    for(const auto& query : result.Queries) {
+    for (auto& query : result.Queries) {
         if (!query.PatternMode.empty()) {
+            if (query.Escape && conjuncts.contains(query.Node.Get())) {
+                NarrowEscapedLikePattern(query, ctx);
+            }
             queryData.push_back(Build<TExprList>(ctx, node.Pos())
                 .Add(TExprBase(query.Query))
                 .Add(Build<TCoString>(ctx, node.Pos()).Literal().Build(query.Escape ? TString(1, *query.Escape) : TString()).Done())

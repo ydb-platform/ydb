@@ -11248,6 +11248,14 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             MakeBlobStorageDDiskId(NodeId, srcPDiskId, srcSlotId), fakeSourceEdge);
         const auto sourceId = MakeSyncSourceId(srcPDiskId, srcSlotId);
 
+        const auto assertOverlappingSyncBusy = [&] {
+            auto overlapping = std::make_unique<NDDisk::TEvSync>(creds);
+            overlapping->AddSegmentFromDDisk(sourceId, 42, {7, 0, BlockSize});
+            auto result = SendToDDiskAndWait<NDDisk::TEvSyncResult>(ctx, disk.ServiceId, overlapping.release());
+            AssertStatus(result, TReplyStatus::BUSY);
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.SegmentResultsSize(), 0);
+        };
+
         auto sync = std::make_unique<NDDisk::TEvSync>(creds);
         sync->AddSegmentFromDDisk(sourceId, 42,
             NDDisk::TBlockSelector(7, 0, BlockSize));
@@ -11266,6 +11274,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
 
         auto traffic = ctx.CollectAllocationTraffic(disk, true, 1);
         UNIT_ASSERT_VALUES_EQUAL(traffic.DataWrites.size(), 1u);
+        assertOverlappingSyncBusy();
         ctx.SendPDiskResponse(disk, *traffic.DataWrites[0],
             new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
 
@@ -11289,10 +11298,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         UNIT_ASSERT_VALUES_EQUAL_C(sentinel->Recipient, sentinelEdge,
             "TEvSyncResult must wait for the combined increment to commit");
 
-        auto overlapping = std::make_unique<NDDisk::TEvSync>(creds);
-        overlapping->AddSegmentFromDDisk(sourceId, 42, {7, 0, BlockSize});
-        AssertStatus(SendToDDiskAndWait<NDDisk::TEvSyncResult>(ctx, disk.ServiceId, overlapping.release()),
-            TReplyStatus::BUSY);
+        assertOverlappingSyncBusy();
 
         ctx.ReplyLog(disk, *traffic.Increment);
         auto syncResult = WaitFromDDisk<NDDisk::TEvSyncResult>(ctx);
@@ -12729,6 +12735,71 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             ctx, disk.ServiceId, makeSync(2 * BlockSize, BlockSize).release()), TReplyStatus::BUSY);
         failRead(*adjacentRead);
         failRead(*retryRead);
+    }
+
+    Y_UNIT_TEST(SyncSourceTimeoutReleasesOverlappingDestination) {
+        for (bool pb : {false, true}) {
+            TTestContext ctx;
+            const auto disk = ctx.CreateDDisk(30, 1);
+            const auto creds = Connect(ctx, disk.ServiceId, 210, 1);
+            const auto source = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
+            ctx.Runtime.RegisterService(MakeBlobStorageDDiskId(NodeId, 89, 1), source);
+            ctx.Runtime.RegisterService(MakeBlobStoragePersistentBufferId(NodeId, 89, 1), source);
+            const auto sourceId = MakeSyncSourceId(89, 1);
+
+            const auto makeSync = [&] {
+                auto sync = std::make_unique<NDDisk::TEvSync>(creds);
+                if (pb) {
+                    sync->AddSegmentFromPB(sourceId, 42, {0, 0, BlockSize}, 1, 1);
+                } else {
+                    sync->AddSegmentFromDDisk(sourceId, 42, {0, 0, BlockSize});
+                }
+                return sync;
+            };
+            const auto answerSource = [&](const IEventHandle& read, char value) {
+                const auto payload = MakeData(value, BlockSize);
+                const auto checksums = MakeBlockChecksums(payload);
+                IEventBase* result = pb
+                    ? static_cast<IEventBase*>(new NDDisk::TEvReadPersistentBufferResult(
+                        TReplyStatus::OK, std::nullopt, 0, 0, BlockSize, TRope(payload), checksums))
+                    : static_cast<IEventBase*>(new NDDisk::TEvReadResult(
+                        TReplyStatus::OK, std::nullopt, TRope(payload), checksums));
+                ctx.Runtime.Send(new IEventHandle(read.Sender, source, result, 0, read.Cookie), NodeId);
+            };
+
+            SendToDDisk(ctx, disk.ServiceId, makeSync().release(), 701);
+            auto lostRead = ctx.Runtime.WaitForEdgeActorEvent({source});
+            UNIT_ASSERT_VALUES_EQUAL(lostRead->GetTypeRewrite(),
+                pb ? NDDisk::TEvReadPersistentBuffer::EventType : NDDisk::TEvRead::EventType);
+            AdvanceDDiskTestTime(ctx, TDuration::Seconds(29));
+            auto busy = SendToDDiskAndWait<NDDisk::TEvSyncResult>(ctx, disk.ServiceId, makeSync().release(), 702);
+            AssertStatus(busy, TReplyStatus::BUSY);
+            UNIT_ASSERT_VALUES_EQUAL(busy->Cookie, 702);
+
+            auto timedOut = WaitFromDDisk<NDDisk::TEvSyncResult>(ctx);
+            AssertStatus(timedOut, TReplyStatus::ERROR);
+            UNIT_ASSERT_VALUES_EQUAL(timedOut->Cookie, 701);
+            UNIT_ASSERT_VALUES_EQUAL(timedOut->Get()->Record.SegmentResultsSize(), 1);
+            const auto& segment = timedOut->Get()->Record.GetSegmentResults(0);
+            UNIT_ASSERT(segment.GetStatus() == TReplyStatus::ERROR);
+            UNIT_ASSERT_VALUES_EQUAL(segment.GetErrorReason(), "source read timed out");
+
+            SendToDDisk(ctx, disk.ServiceId, makeSync().release(), 703);
+            auto retryRead = ctx.Runtime.WaitForEdgeActorEvent({source, ctx.Edge});
+            UNIT_ASSERT_VALUES_EQUAL(retryRead->Recipient, source);
+            UNIT_ASSERT(lostRead->Cookie != retryRead->Cookie);
+            answerSource(*lostRead, 'A');
+            answerSource(*retryRead, 'B');
+            auto allocation = ctx.CollectAllocationTraffic(disk, true, 1);
+            UNIT_ASSERT_VALUES_EQUAL(allocation.DataWrites[0]->Get()->Data.ConvertToString(), MakeData('B', BlockSize));
+            ctx.SendPDiskResponse(disk, *allocation.DataWrites[0],
+                new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+            ctx.ReplyLog(disk, *allocation.Increment);
+            auto retry = WaitFromDDisk<NDDisk::TEvSyncResult>(ctx);
+            AssertStatus(retry, TReplyStatus::OK);
+            UNIT_ASSERT_VALUES_EQUAL(retry->Cookie, 703);
+            AssertNoClientReplyBeforeSentinel(ctx, "a late source reply cannot complete either request twice");
+        }
     }
 
     Y_UNIT_TEST(DeleteTabletChunks_RejectedWhenSyncInFlight) {

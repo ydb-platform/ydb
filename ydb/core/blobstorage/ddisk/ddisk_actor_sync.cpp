@@ -86,11 +86,17 @@ namespace NKikimr::NDDisk {
         // The client may retry before this actor has retired the original request.
         // Reserve the entire destination set before sending any source reads.
         auto& active = ActiveSyncRanges[{creds.TabletId, *vchunk}];
-        if (!(active & sync->DestinationRanges).IsEmpty()) {
-            reject(TStatus::BUSY, "overlapping destination sync is in flight");
-            return;
+        for (const auto [begin, end] : sync->DestinationRanges) {
+            const auto next = active.UpperBound(begin);
+            if ((next != active.EndForBegin.end() && next->first < end)
+                    || (next != active.EndForBegin.begin() && std::prev(next)->second > begin)) {
+                reject(TStatus::BUSY, "overlapping destination sync is in flight");
+                return;
+            }
         }
-        active.Add(sync->DestinationRanges);
+        for (const auto [begin, end] : sync->DestinationRanges) {
+            active.Add(begin, end);
+        }
 
         Counters.Interface.Sync.Request(0);
         CountTabletIo(creds.TabletId, ETabletOperation::Sync, 1, sync->RequestedBytes);
@@ -124,7 +130,16 @@ namespace NKikimr::NDDisk {
         sync.Selector = write.Selector;
         sync.SourceResult.reset();
         sync.SourceCookie = NActors::AllocateWaitCookie();
-        SyncSourceCookies.emplace(sync.SourceCookie, TSyncSourceCookie{sync.Id, input.PersistentBufferSource});
+        // Delivery tracking does not cover a lost reply. Equal durations keep
+        // deadlines in insertion order, so all source reads share one timer.
+        constexpr auto timeout = TDuration::Seconds(30);
+        SyncSourceDeadlines.push_back({sync.SourceCookie, TActivationContext::Monotonic() + timeout});
+        SyncSourceCookies.emplace(sync.SourceCookie,
+            TSyncSourceCookie{sync.Id, input.PersistentBufferSource, std::prev(SyncSourceDeadlines.end())});
+        if (!SyncSourceTimeoutScheduled) {
+            SyncSourceTimeoutScheduled = true;
+            Schedule(timeout, new TEvPrivate::TEvSyncSourceTimeout);
+        }
         IEventBase* query = input.PersistentBufferSource
             ? static_cast<IEventBase*>(new TEvReadPersistentBuffer(input.Credentials, write.Selector,
                 input.Lsn, input.Generation, TReadInstruction(true)))
@@ -218,7 +233,7 @@ namespace NKikimr::NDDisk {
             return;
         }
         const auto route = it->second;
-        SyncSourceCookies.erase(it);
+        ForgetSyncSource(cookie);
         if (const auto parent = SyncsInFlight.find(route.SyncId); parent != SyncsInFlight.end()) {
             auto& sync = *parent->second;
             sync.SourceCookie = 0;
@@ -234,13 +249,35 @@ namespace NKikimr::NDDisk {
         }
     }
 
+    void TDDiskActor::Handle(TEvPrivate::TEvSyncSourceTimeout::TPtr) {
+        const auto now = TActivationContext::Monotonic();
+        while (!SyncSourceDeadlines.empty() && SyncSourceDeadlines.front().At <= now) {
+            const ui64 cookie = SyncSourceDeadlines.front().Cookie;
+            const auto it = SyncSourceCookies.find(cookie);
+            Y_ABORT_UNLESS(it != SyncSourceCookies.end());
+            CompleteSyncSource(cookie, it->second.PersistentBuffer, TStatus::ERROR, "source read timed out",
+                false, {}, {});
+        }
+        SyncSourceTimeoutScheduled = !SyncSourceDeadlines.empty();
+        if (SyncSourceTimeoutScheduled) {
+            Schedule(SyncSourceDeadlines.front().At - now, new TEvPrivate::TEvSyncSourceTimeout);
+        }
+    }
+
+    void TDDiskActor::ForgetSyncSource(ui64 cookie) {
+        if (const auto it = SyncSourceCookies.find(cookie); it != SyncSourceCookies.end()) {
+            SyncSourceDeadlines.erase(it->second.Deadline);
+            SyncSourceCookies.erase(it);
+        }
+    }
+
     void TDDiskActor::HandleSyncSourceUndelivered(ui64 cookie, bool persistentBuffer) {
         CompleteSyncSource(cookie, persistentBuffer, TStatus::ERROR, "source read event undelivered", false, {}, {});
     }
 
     void TDDiskActor::CancelPendingSyncSources() {
         for (const auto& [id, sync] : SyncsInFlight) {
-            SyncSourceCookies.erase(std::exchange(sync->SourceCookie, 0));
+            ForgetSyncSource(std::exchange(sync->SourceCookie, 0));
             QueueSync(id);
         }
     }

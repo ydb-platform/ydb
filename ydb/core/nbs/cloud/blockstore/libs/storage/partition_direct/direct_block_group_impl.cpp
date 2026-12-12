@@ -1121,14 +1121,16 @@ NThreading::TFuture<TDBGFlushResponse> TDirectBlockGroup::SyncWithPBuffer(
                     TDBGFlushResponse flushResponse;
 
                     if (auto self = weakSelf.lock()) {
+                        const auto& response = f.GetValue();
                         flushResponse = self->HandleSyncWithPBufferResponse(
                             ddiskHostIndex,
-                            f.GetValue(),
+                            response,
                             segmentCount);
                         self->OnMultiFlushResponse(
                             pbufferHostIndex,
                             ddiskHostIndex,
                             TMonotonic::Now() - startAt,
+                            response.GetStatus(),
                             flushResponse.Errors);
                     } else {
                         for (size_t i = 0; i < segmentCount; ++i) {
@@ -1152,6 +1154,15 @@ TDBGFlushResponse TDirectBlockGroup::HandleSyncWithPBufferResponse(
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
     TDBGFlushResponse result;
+
+    if (response.GetStatus() ==
+        NKikimrBlobStorage::NDDisk::TReplyStatus::BUSY)
+    {
+        result.Errors.assign(
+            segmentCount,
+            MakeError(E_REJECTED, response.GetErrorReason()));
+        return result;
+    }
 
     if (HasSuccess(response) &&
         response.GetSegmentResults().size() == static_cast<int>(segmentCount))
@@ -2201,6 +2212,7 @@ void TDirectBlockGroup::OnMultiFlushResponse(
     THostIndex pbufferHostIndex,
     THostIndex ddiskHostIndex,
     TDuration executionTime,
+    NKikimrBlobStorage::NDDisk::TReplyStatus_E responseStatus,
     const TVector<NProto::TError>& errors)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
@@ -2213,12 +2225,15 @@ void TDirectBlockGroup::OnMultiFlushResponse(
         {   //
             return HasError(error);
         });
-    const bool cancelled = AllOf(
-        errors,
-        [](const NProto::TError& error)
-        {   //
-            return IsCanNotAcquireDataError(error);
-        });
+    // A whole-request BUSY rejects the flush at admission without doing I/O.
+    const bool cancelled =
+        responseStatus == NKikimrBlobStorage::NDDisk::TReplyStatus::BUSY ||
+        AllOf(
+            errors,
+            [](const NProto::TError& error)
+            {   //
+                return IsCanNotAcquireDataError(error);
+            });
 
     if (cancelled) {
         if (pbufferHostIndex == ddiskHostIndex) {

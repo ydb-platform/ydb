@@ -17,6 +17,7 @@
 #include <ydb/core/blobstorage/vdisk/common/vdisk_config.h>
 #include <ydb/core/util/hp_timer_helpers.h>
 #include <ydb/core/util/interval_set.h>
+#include <util/generic/list.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk.h>
 
 #include <ydb/library/actors/core/mon.h>
@@ -292,7 +293,10 @@ namespace NKikimr::NDDisk {
                 EvProcessPersistentBufferRemoval,
                 EvExpirePersistentBufferRegistrationToken,
                 EvPublishHealth,
+                EvSyncSourceTimeout,
             };
+
+            struct TEvSyncSourceTimeout : TEventLocal<TEvSyncSourceTimeout, EvSyncSourceTimeout> {};
 
             struct TEvPublishHealth : TEventLocal<TEvPublishHealth, EvPublishHealth> {};
 
@@ -1335,10 +1339,17 @@ namespace NKikimr::NDDisk {
         };
         ui64 NextSyncId = 1;
         THashMap<ui64, std::shared_ptr<TSyncInFlight>> SyncsInFlight;
-        absl::flat_hash_map<std::pair<ui64, ui64>, TIntervalSet<ui64>> ActiveSyncRanges;
+        absl::flat_hash_map<std::pair<ui64, ui64>, TIntervalMap<ui64>> ActiveSyncRanges;
+        struct TSyncSourceDeadline {
+            ui64 Cookie;
+            TMonotonic At;
+        };
+        TList<TSyncSourceDeadline> SyncSourceDeadlines;
+        bool SyncSourceTimeoutScheduled = false;
         struct TSyncSourceCookie {
             ui64 SyncId;
             bool PersistentBuffer;
+            TList<TSyncSourceDeadline>::iterator Deadline;
         };
         THashMap<ui64, TSyncSourceCookie> SyncSourceCookies;
         void Handle(TEvSync::TPtr ev);
@@ -1352,10 +1363,12 @@ namespace NKikimr::NDDisk {
         void Handle(TEvReadPersistentBufferResult::TPtr ev);
         template<class TResult>
         void HandleSyncSourceResult(typename TResult::TPtr ev, bool persistentBuffer);
+        void Handle(TEvPrivate::TEvSyncSourceTimeout::TPtr ev);
         void HandleSyncSourceUndelivered(ui64 cookie, bool persistentBuffer);
         void CompleteSyncSource(ui64 cookie, bool persistentBuffer,
             NKikimrBlobStorage::NDDisk::TReplyStatus::E status, TString reason,
             bool hasPayload, TRope data, std::vector<ui64> checksums);
+        void ForgetSyncSource(ui64 cookie);
         void CancelPendingSyncSources();
         void QueueSync(ui64 id);
         // Sync roots wake when the mapping commit progresses.

@@ -5146,6 +5146,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         AttachWorkers(env, controllerId, {first, second});
         for (const auto& target : {first, second}) {
             env.SendAsync(controllerId, new TEvPrivate::TEvCompleteWorkerSet(target.ReplicationId(), target.TargetId()));
+            SendHeartbeat(env, controllerId, target, TRowVersion(50, 0));
         }
         DescribeReplication(env, info);
 
@@ -5273,6 +5274,10 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         AttachWorkers(env, controllerId, {barrierWorker, siblingWorker});
         env.SendAsync(controllerId, new TEvPrivate::TEvCompleteWorkerSet(
             barrierWorker.ReplicationId(), barrierWorker.TargetId()));
+        env.SendAsync(controllerId, new TEvPrivate::TEvCompleteWorkerSet(
+            siblingWorker.ReplicationId(), siblingWorker.TargetId()));
+        SendHeartbeat(env, controllerId, barrierWorker, TRowVersion(50, 0));
+        SendHeartbeat(env, controllerId, siblingWorker, TRowVersion(50, 0));
         DescribeReplication(env, info);
 
         // Allocate the later source interval first, making its write ID
@@ -6196,6 +6201,108 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
     }
 }
 
+Y_UNIT_TEST_SUITE(InitialScanVisibility) {
+    using namespace NTestHelpers;
+
+    std::pair<TWorkerId, TWorkerId> AttachTwoCompleteWorkers(TTestEnv& env, const TReplicationTestInfo& info) {
+        auto& runtime = env.GetRuntime();
+        const auto first = TWorkerId::Parse(
+            runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender())->Get()->Record.GetWorker());
+        const auto second = TWorkerId::Parse(
+            runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender())->Get()->Record.GetWorker());
+        UNIT_ASSERT_VALUES_UNEQUAL(first.TargetId(), second.TargetId());
+        AttachWorkers(env, info.ControllerId, {first, second});
+        for (const auto& worker : {first, second}) {
+            env.SendAsync(info.ControllerId, new TEvPrivate::TEvCompleteWorkerSet(worker.ReplicationId(), worker.TargetId()));
+        }
+        DescribeReplication(env, info);
+        return {first, second};
+    }
+
+    ui64 AssignWriteTx(TTestEnv& env, ui64 controllerId, ui64 step) {
+        const auto assigned = env.Send<TEvService::TEvTxIdResult>(controllerId,
+            new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(step, 0)}));
+        return assigned->Get()->Record.GetVersionTxIds(0).GetTxId();
+    }
+
+    void CheckFirstCommitIncludesEveryInitialScan(TTestEnv& env, const TReplicationTestInfo& info) {
+        // given
+        auto& runtime = env.GetRuntime();
+        const auto [first, second] = AttachTwoCompleteWorkers(env, info);
+        const auto txProxy = runtime.GetLocalServiceId(MakeTxProxyID());
+        runtime.RegisterService(MakeTxProxyID(), runtime.Register(new TCommitWritesRecorder(txProxy, env.GetSender())));
+        runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender());
+        const auto earlierScanTxId = AssignWriteTx(env, info.ControllerId, 5000);
+        const auto laterScanTxId = AssignWriteTx(env, info.ControllerId, 15000);
+        SendHeartbeat(env, info.ControllerId, first, TRowVersion(20000, 0));
+
+        // when
+        SendHeartbeat(env, info.ControllerId, second, TRowVersion(20000, 0));
+
+        // then
+        const auto commit = runtime.GrabEdgeEvent<TEvTxUserProxy::TEvProposeTransaction>(env.GetSender());
+        const auto& writes = commit->Get()->Record.GetTransaction().GetCommitWrites();
+        UNIT_ASSERT_VALUES_EQUAL(writes.GetWriteTxId(), earlierScanTxId);
+        UNIT_ASSERT_VALUES_EQUAL(writes.GetWriteTxId(), laterScanTxId);
+        UNIT_ASSERT_VALUES_EQUAL(writes.TablesSize(), 2);
+        runtime.RegisterService(MakeTxProxyID(), txProxy);
+    }
+
+    Y_UNIT_TEST(ShouldCommitIndexWithBaseTableWhenInitialScansEndInDifferentIntervals) {
+        TEnv env(MakeIndexReplicationFlags());
+        CheckFirstCommitIncludesEveryInitialScan(env, StartReplication(env, 1, "root@builtin", true, true));
+    }
+
+    Y_UNIT_TEST(ShouldCommitTablesTogetherWhenInitialScansEndInDifferentIntervals) {
+        TEnv env;
+        CheckFirstCommitIncludesEveryInitialScan(env, StartReplication(env, 2, "root@builtin", true));
+    }
+
+    Y_UNIT_TEST(ShouldOpenSeparateWriteTxWhenEveryTargetHasHeartbeat) {
+        // given
+        TEnv env(MakeIndexReplicationFlags());
+        const auto info = StartReplication(env, 1, "root@builtin", true, true);
+        const auto [first, second] = AttachTwoCompleteWorkers(env, info);
+        const auto scanTxId = AssignWriteTx(env, info.ControllerId, 5000);
+        SendHeartbeat(env, info.ControllerId, first, TRowVersion(9000, 0));
+        SendHeartbeat(env, info.ControllerId, second, TRowVersion(9000, 0));
+        DescribeReplication(env, info);
+
+        // when
+        const auto nextTxId = AssignWriteTx(env, info.ControllerId, 15000);
+
+        // then
+        UNIT_ASSERT_VALUES_UNEQUAL(nextTxId, scanTxId);
+    }
+
+    Y_UNIT_TEST_TWIN(ShouldOpenSeparateWriteTxWhenFirstCommitIsProposed, Restart) {
+        // given
+        TEnv env(MakeIndexReplicationFlags());
+        const auto info = StartReplication(env, 1, "root@builtin", true, true);
+        auto& runtime = env.GetRuntime();
+        const auto [first, second] = AttachTwoCompleteWorkers(env, info);
+        const auto txProxy = runtime.GetLocalServiceId(MakeTxProxyID());
+        runtime.RegisterService(MakeTxProxyID(), runtime.Register(new TCommitWritesRecorder(txProxy, env.GetSender())));
+        runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender());
+        const auto proposedTxId = AssignWriteTx(env, info.ControllerId, 15000);
+        SendHeartbeat(env, info.ControllerId, first, TRowVersion(20000, 0));
+        SendHeartbeat(env, info.ControllerId, second, TRowVersion(20000, 0));
+        runtime.GrabEdgeEvent<TEvTxUserProxy::TEvProposeTransaction>(env.GetSender());
+        const auto children = EndWithChildren(env, info.ControllerId, first);
+        if (Restart) {
+            RestartController(env, info.ControllerId);
+        }
+        AttachWorkers(env, info.ControllerId, {first, second, children[0], children[1]});
+        DescribeReplication(env, info);
+
+        // when
+        const auto nextTxId = AssignWriteTx(env, info.ControllerId, 25000);
+
+        // then
+        UNIT_ASSERT_VALUES_UNEQUAL(nextTxId, proposedTxId);
+        runtime.RegisterService(MakeTxProxyID(), txProxy);
+    }
+}
 
 Y_UNIT_TEST_SUITE(IndexBuild) {
     using namespace NTestHelpers;

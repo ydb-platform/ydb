@@ -47,6 +47,7 @@ SRCS(
     write_session_connect_ut.cpp
     write_session_flush_ut.cpp
     write_session_size_ut.cpp
+    writer_metrics_ut.cpp
 )
 
 RESOURCE(

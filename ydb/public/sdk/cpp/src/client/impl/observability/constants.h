@@ -140,6 +140,12 @@ inline constexpr std::string_view kTopicReaderCommitAcknowledged = "ydb.topic.re
 inline constexpr std::string_view kTopicReaderReceivedBytes = "ydb.topic.reader.received.bytes";
 inline constexpr std::string_view kTopicReaderSessionErrors = "ydb.topic.reader.session.errors";
 
+// Topic writer instruments.
+inline constexpr std::string_view kTopicWriterSendingMessages = "ydb.topic.writer.sending.messages";
+inline constexpr std::string_view kTopicWriterSendingBytes    = "ydb.topic.writer.sending.bytes";
+inline constexpr std::string_view kTopicWriterWrittenMessages = "ydb.topic.writer.written.messages";
+inline constexpr std::string_view kTopicWriterSessionErrors   = "ydb.topic.writer.session.errors";
+
 } // namespace MetricName
 
 // ---------------------------------------------------------------------------
@@ -160,6 +166,11 @@ inline constexpr std::string_view kTopicReaderReceivedBytes =
     "The number of bytes reported by received Topic read responses.";
 inline constexpr std::string_view kTopicReaderSessionErrors =
     "The number of Topic reader stream errors that lead to recovery or termination.";
+
+inline constexpr std::string_view kTopicWriterSendingMessages = "Messages accepted by the Topic writer";
+inline constexpr std::string_view kTopicWriterSendingBytes = "Uncompressed body bytes accepted by the Topic writer";
+inline constexpr std::string_view kTopicWriterWrittenMessages = "Messages acknowledged by the Topic writer";
+inline constexpr std::string_view kTopicWriterSessionErrors = "Topic writer session errors by recovery decision";
 
 } // namespace MetricDescription
 
@@ -198,6 +209,7 @@ inline constexpr std::string_view kDatabase   = "database";
 inline constexpr std::string_view kTopic      = "topic";
 inline constexpr std::string_view kConsumer   = "consumer";
 inline constexpr std::string_view kReaderName = "reader.name";
+inline constexpr std::string_view kWriterName = "writer.name";
 
 inline constexpr std::string_view kRetryDecision = "retry_decision";
 inline constexpr std::string_view kStatusCode = "status_code";

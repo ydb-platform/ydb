@@ -17,6 +17,7 @@ SRCS(
     read_session.cpp
     topic_impl.h
     topic_impl.cpp
+    topic_metrics_source.cpp
     topic_path.h
     producer.h
     producer.cpp
@@ -26,6 +27,7 @@ SRCS(
     write_session_impl.cpp
     write_session.h
     write_session.cpp
+    writer_metrics.cpp
     deferred_publication_ack_tracker.h
     deferred_publication_ack_tracker.cpp
     deferred_publications.cpp

@@ -346,6 +346,8 @@ public:
 class IAuditCtx : public virtual IRequestCtxBaseMtSafe {
 public:
     virtual void CountResourcePath(TStringBuf) const {}
+    // Non-gRPC contexts can consume the parts independently of a completion hook.
+    virtual bool NeedsCompletedAuditParts() const { return true; }
     virtual void AddAuditLogPart(const TStringBuf& name, const TString& value) = 0;
     virtual const TAuditLogParts& GetAuditLogParts() const = 0;
 };
@@ -1140,6 +1142,10 @@ public:
         AuditLogHook = std::move(hook);
     }
 
+    bool NeedsCompletedAuditParts() const override {
+        return static_cast<bool>(AuditLogHook);
+    }
+
     // IRequestProxyCtx
     //
     void StartTracing(NWilson::TSpan&& span) override {
@@ -1593,6 +1599,10 @@ public:
 
     void SetAuditLogHook(TAuditLogHook&& hook) override {
         AuditLogHook = std::move(hook);
+    }
+
+    bool NeedsCompletedAuditParts() const override {
+        return static_cast<bool>(AuditLogHook);
     }
 
     // IRequestCtx

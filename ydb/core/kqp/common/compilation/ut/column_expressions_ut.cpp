@@ -4,6 +4,7 @@
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
+#include <ydb/library/actors/interconnect/interconnect.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -21,6 +22,7 @@ public:
     explicit TValidationTest(ui32 nodes = 1)
         : Runtime(nodes)
     {
+        RegisterNameservice();
         NActors::TTestActorRuntime::TEgg egg;
         egg.App0 = new TAppData(0, 0, 0, 0, {}, nullptr, nullptr, nullptr, nullptr);
         Runtime.Initialize(std::move(egg));
@@ -34,6 +36,17 @@ public:
 
         Validator = Runtime.Register(CreateColumnExpressionValidator(Edge, "/Root", {}));
         Runtime.EnableScheduleForActor(Validator);
+    }
+
+    void RegisterNameservice() {
+        auto table = MakeIntrusive<NActors::TTableNameserverSetup>();
+        for (ui32 node = 0; node < Runtime.GetNodeCount(); ++node) {
+            table->StaticNodeTable[Runtime.GetNodeId(node)] = std::pair<TString, ui32>("::1", 12001 + node);
+        }
+        for (ui32 node = 0; node < Runtime.GetNodeCount(); ++node) {
+            Runtime.AddLocalService(NActors::GetNameserviceActorId(),
+                NActors::TActorSetupCmd(NActors::CreateNameserverTable(table), NActors::TMailboxType::Simple, 0), node);
+        }
     }
 
     TActorId RegisterCompiler(ui32 node) {
@@ -99,6 +112,33 @@ Y_UNIT_TEST_SUITE(ColumnExpressionValidation) {
         test.CheckSuccess();
     }
 
+    Y_UNIT_TEST(LeavesTimeForAllCandidates) {
+        constexpr ui32 remoteNodes = 7;
+        TValidationTest test(remoteNodes + 1);
+        TVector<TActorId> compilers;
+        for (ui32 node = 1; node <= remoteNodes; ++node) {
+            compilers.push_back(test.RegisterCompiler(node));
+        }
+        const auto lookup = test.StartDiscovery();
+
+        NActors::TBlockEvents<TRequest> requests(test.Runtime, [&](const auto& ev) { return ev->Sender == test.Validator; });
+        NActors::TBlockEvents<TResponse> results(test.Runtime, [&](const auto& ev) { return ev->GetRecipientRewrite() == test.Edge; });
+        test.ReplyToDiscovery(lookup, compilers);
+
+        test.Runtime.WaitFor("all candidates tried or validation timed out", [&] {
+            return requests.size() == remoteNodes || !results.empty();
+        });
+        UNIT_ASSERT_VALUES_EQUAL(requests.size(), remoteNodes);
+        THashSet<ui32> visitedNodes;
+        for (const auto& request : requests) {
+            visitedNodes.insert(request->GetRecipientRewrite().NodeId());
+        }
+        UNIT_ASSERT_VALUES_EQUAL(visitedNodes.size(), remoteNodes);
+
+        results.Stop();
+        test.ReplyToValidation(*requests.back(), Ydb::StatusIds::SUCCESS);
+        test.CheckSuccess();
+    }
 }
 
 } // namespace

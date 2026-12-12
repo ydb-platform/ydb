@@ -8,6 +8,8 @@
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 
+#include <util/generic/utility.h>
+
 namespace NKikimr::NKqp {
 
 namespace {
@@ -16,6 +18,7 @@ using namespace NPrivateEvents;
 
 constexpr auto ValidationTimeout = TDuration::Minutes(1);
 constexpr auto DiscoveryTimeout = TDuration::Seconds(10);
+constexpr auto MaxCandidateWait = TDuration::Seconds(10);
 
 class TColumnExpressionValidator : public TActorBootstrapped<TColumnExpressionValidator> {
 public:
@@ -73,6 +76,8 @@ private:
     }
 
     void SendValidationRequest() {
+        const auto remaining = Deadline - TActivationContext::Now();
+        const auto wait = Min(MaxCandidateWait, remaining / Candidates.size());
         const auto nodeId = Candidates.back();
         Candidates.pop_back();
         OutstandingAttempts.insert(Attempt);
@@ -80,7 +85,7 @@ private:
         auto request = MakeHolder<TEvValidateColumnExpressionsRequest>(Schema, Deadline);
         NActors::ActorIdToProto(ReplyTo, request->Record.MutableOwner());
         Send(MakeKqpColumnExpressionValidationID(nodeId), request.Release(), IEventHandle::FlagTrackDelivery, Attempt);
-        Schedule(TDuration::Seconds(10), new TEvents::TEvWakeup(Attempt));
+        Schedule(wait, new TEvents::TEvWakeup(Attempt));
     }
 
     void ResolveComputeDomain(TPathId domain = {}) {

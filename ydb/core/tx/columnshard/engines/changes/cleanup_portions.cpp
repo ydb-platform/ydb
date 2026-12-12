@@ -19,12 +19,25 @@ void TCleanupPortionsColumnEngineChanges::DoDebugString(TStringOutput& out) cons
     }
 }
 
+void TCleanupPortionsColumnEngineChanges::ErasePortionsFromIndex(TWriteIndexContext& context) const {
+    // erasing from the index expects the stats changed on execute to be persisted already
+    context.EngineLogs.GetDataStats()->PersistEssentials(context.DBWrapper);
+    for (auto& portionInfo : PortionsToDrop) {
+        if (!context.EngineLogs.ErasePortion(*portionInfo)) {
+            YDB_LOG_WARN("",
+                {"event", "Cannot erase portion"},
+                {"portion", portionInfo->DebugString()});
+        }
+    }
+}
+
 void TCleanupPortionsColumnEngineChanges::DoWriteIndexOnExecute(NColumnShard::TColumnShard* self, TWriteIndexContext& context) {
     YDB_LOG_VERIFY(FetchedDataAccessors);
     PortionsToRemove.ApplyOnExecute(self, context, *FetchedDataAccessors);
 
     THashSet<TInternalPathId> pathIds;
     if (!self) {
+        ErasePortionsFromIndex(context);
         return;
     }
     THashSet<ui64> usedPortionIds = PortionsToRemove.GetPortionIds();
@@ -38,6 +51,8 @@ void TCleanupPortionsColumnEngineChanges::DoWriteIndexOnExecute(NColumnShard::TC
         accessor.FillBlobIdsByStorage(blobIdsByStorage, context.EngineLogs.GetVersionedIndex());
         pathIds.emplace(p->GetPathId());
     }
+    // transactions executed before this one completes already see the erased rows, so the index must not expose these portions either
+    ErasePortionsFromIndex(context);
     for (auto&& i : blobIdsByStorage) {
         auto action = BlobsAction.GetRemoving(i.first);
         for (auto&& b : i.second) {
@@ -57,13 +72,6 @@ void TCleanupPortionsColumnEngineChanges::DoWriteIndexOnExecute(NColumnShard::TC
 
 void TCleanupPortionsColumnEngineChanges::DoWriteIndexOnComplete(NColumnShard::TColumnShard* self, TWriteIndexCompleteContext& context) {
     PortionsToRemove.ApplyOnComplete(self, context, *FetchedDataAccessors);
-    for (auto& portionInfo : PortionsToDrop) {
-        if (!context.EngineLogs.ErasePortion(*portionInfo)) {
-            YDB_LOG_WARN("",
-                {"event", "Cannot erase portion"},
-                {"portion", portionInfo->DebugString()});
-        }
-    }
     if (self) {
         self->Counters.GetTabletCounters()->IncCounter(NColumnShard::COUNTER_PORTIONS_ERASED, PortionsToDrop.size());
         for (auto&& p : PortionsToDrop) {

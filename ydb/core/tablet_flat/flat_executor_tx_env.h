@@ -20,7 +20,9 @@ namespace NTabletFlatExecutor {
         TPageCollectionReadEnv(TPrivatePageCache& cache, TSeat& seat)
             : Cache(cache)
             , Seat(seat)
-        { }
+        {
+            Seat.ResetPinnedCollectionHint();
+        }
 
         using TPageCollection = TPrivatePageCache::TPageCollection;
 
@@ -61,6 +63,21 @@ namespace NTabletFlatExecutor {
             return TryGetPage(location, partStore->PageCollections.at(groupId.Index).Get());
         }
 
+        const TSharedData* TryGetPageById(
+            const TPart* part, TPageId pageId, TGroupId groupId) override
+        {
+            auto* partStore = CheckedCast<const NTable::TPartStore*>(part);
+            return TryGetPageById(
+                pageId, partStore->PageCollections.at(groupId.Index).Get(), false);
+        }
+
+        const TSharedData* TryGetIndexPageById(
+            const TPart* part, TPageId pageId, TGroupId) override
+        {
+            auto* partStore = CheckedCast<const NTable::TPartStore*>(part);
+            return TryGetPageById(pageId, partStore->PageCollections.at(0).Get(), true);
+        }
+
         void EnableReadMissingReferences() {
             ReadMissingReferences = true;
         }
@@ -78,6 +95,18 @@ namespace NTabletFlatExecutor {
     private:
         using THashSetOfLocation = THashSet<TPageLocation, NTable::NPage::TPageLocationByOffsetHash>;
 
+        static bool IsExpectedPageKind(NTable::NPage::EPage type, bool index) noexcept {
+            const bool isIndex = NTable::NPage::IsIndexPage(type);
+            return index ? isIndex || type == NTable::NPage::EPage::Undef : !isIndex;
+        }
+
+        static void CheckPageKind(const TPageLocation& location, bool index) {
+            Y_ENSURE(
+                IsExpectedPageKind(location.Type, index),
+                (index ? "Page " : "Index page ") << location
+                    << (index ? " is requested as an index page" : " is requested as a data page"));
+        }
+
         void ToLoadPage(const TPageLocation& location, TPageCollection *pageCollection) {
             auto res = ToLoad[pageCollection->Id].insert(location);
             if (res.second) {
@@ -91,27 +120,58 @@ namespace NTabletFlatExecutor {
 
         const TSharedData* TryGetPage(const TPageLocation& location, TPageCollection *pageCollection)
         {
-            auto& pinnedCollection = Seat.Pinned[pageCollection->Id];
-            auto* pinnedPage = pinnedCollection.FindPtr(location.Offset);
-            if (pinnedPage) {
+            return TryGetPage(
+                location.Offset, pageCollection, [&]() -> const TPageLocation& {
+                    return location;
+                });
+        }
+
+        const TSharedData* TryGetPageById(
+            TPageId pageId, TPageCollection* pageCollection, bool index)
+        {
+            const auto [offset, type] =
+                pageCollection->PageCollection->GetPageOffsetAndType(pageId);
+            const auto* page = TryGetPage(offset, pageCollection, [&] {
+                auto location =
+                    pageCollection->PageCollection->CompleteLocation(pageId, offset, type);
+                CheckPageKind(location, index);
+                return location;
+            });
+            Y_DEBUG_ABORT_UNLESS(
+                !page || IsExpectedPageKind(type, index),
+                "Page %u has type %u and was requested as %s page", pageId,
+                static_cast<unsigned>(type), index ? "an index" : "a data");
+            return page;
+        }
+
+        template <class TResolveLocation>
+        const TSharedData* TryGetPage(
+            NTable::TPageOffset offset,
+            TPageCollection* pageCollection,
+            TResolveLocation&& resolveLocation)
+        {
+            auto& pinnedCollection = Seat.GetPinnedCollection(pageCollection->Id);
+            TSeat::TPinnedPageMap::insert_ctx ctx;
+            auto pinnedPage = pinnedCollection.find(offset, ctx);
+            if (pinnedPage != pinnedCollection.end()) {
                 // pinned pages do not need to be counted again
-                return &pinnedPage->PinnedBody;
+                return &pinnedPage->second.PinnedBody;
             }
 
-            auto sharedBody = Cache.TryGetPage(location.Offset, pageCollection);
+            auto sharedBody = Cache.TryGetPage(offset, pageCollection);
 
             if (!sharedBody) {
-                ToLoadPage(location, pageCollection);
+                ToLoadPage(resolveLocation(), pageCollection);
                 return nullptr;
             }
 
             sharedBody.IncrementFrequency();
-            auto emplaced = pinnedCollection.emplace(location.Offset, TPrivatePageCache::TPinnedPage(std::move(sharedBody)));
-            Y_ENSURE(emplaced.second);
-            auto& pinnedBody = emplaced.first->second.PinnedBody;
+            pinnedPage = pinnedCollection.emplace_direct(
+                ctx, offset, TPrivatePageCache::TPinnedPage(std::move(sharedBody)));
+            auto& pinnedBody = pinnedPage->second.PinnedBody;
 
             Stats.NewlyPinnedPages++;
-            if (!pageCollection->IsStickyPage(location.Offset)) {
+            if (!pageCollection->IsStickyPage(offset)) {
                 Stats.NewlyPinnedBytes += pinnedBody.size();
             }
 

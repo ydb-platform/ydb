@@ -15,12 +15,6 @@ namespace NKikimr {
 namespace NTable {
 namespace NTest {
 
-    namespace {
-        bool IsIndexPage(EPage type) noexcept {
-            return type == EPage::FlatIndex || type == EPage::BTreeIndex || type == EPage::BTreeIndexV2;
-        }
-    }
-
     enum class ELargeObjNeed {
         Has = 0,
         Yes = 1,
@@ -218,7 +212,7 @@ namespace NTest {
         private:
             ui64 AddToQueue(TPageOffset offset, EPage type, ui64 size, ui32 crc32) override
             {
-                if (IsIndexPage(type)) {
+                if (NPage::IsIndexPage(type)) {
                     IndexFetch.emplace_back(offset, size, type,  crc32);
                 } else {
                     GroupFetch.emplace_back(offset, size, type,  crc32);
@@ -295,7 +289,7 @@ namespace NTest {
             auto type = location.Type;
             ui32 queueIndex = (groupId.Historic ? partStore->Store->GetRoomCount() : 0) + groupId.Index;
 
-            if (groupId.IsMain() && IsIndexPage(type)) {
+            if (groupId.IsMain() && NPage::IsIndexPage(type)) {
                 // redirect index page to its actual group queue:
                 groupId = PartIndexPageLocator[part].GetGroup(location.Offset);
                 queueIndex = (groupId.Historic ? partStore->Store->GetRoomCount() : 0) + groupId.Index;

@@ -106,16 +106,39 @@ private:
     const ui32 ItemIdx;
 };
 
+template <typename TSettings>
 IActor* CreateExportCompletionUploader(
     TActorId schemeShard,
     ui64 exportId,
     ui32 itemIdx,
-    const Ydb::Export::ExportToS3Settings& settings,
-    const TString& destinationPrefix)
+    const TSettings& settings,
+    const TString& destinationPrefix,
+    const TString& checksumJson,
+    bool enableChecksums,
+    const TMaybe<NBackup::TEncryptionIV>& iv)
 {
-    Y_UNUSED(settings, destinationPrefix);
+    Y_UNUSED(settings, destinationPrefix, checksumJson, enableChecksums, iv);
     return new TExportCompletionUploaderFallback(schemeShard, exportId, itemIdx);
 }
+
+template IActor* CreateExportCompletionUploader(
+    TActorId,
+    ui64,
+    ui32,
+    const Ydb::Export::ExportToS3Settings&,
+    const TString&,
+    const TString&,
+    bool,
+    const TMaybe<NBackup::TEncryptionIV>&);
+template IActor* CreateExportCompletionUploader(
+    TActorId,
+    ui64,
+    ui32,
+    const Ydb::Export::ExportToFsSettings&,
+    const TString&,
+    const TString&,
+    bool,
+    const TMaybe<NBackup::TEncryptionIV>&);
 
 template <typename TSettings>
 NActors::IActor* CreateExportMetadataUploader(NActors::TActorId schemeShard, ui64 exportId,

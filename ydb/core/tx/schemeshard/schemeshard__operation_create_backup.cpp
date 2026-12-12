@@ -1,7 +1,9 @@
 #include "schemeshard__operation_backup_restore_common.h"
 #include "schemeshard_billing_helpers.h"
+#include "schemeshard_export_flow_proposals.h"
 
 #include <ydb/core/backup/common/omit_backup.h>
+#include <ydb/library/table_digest/aggregate.h>
 
 #include <util/generic/algorithm.h>
 
@@ -108,6 +110,60 @@ void FillAsyncReplicationFeeds(NKikimrSchemeOp::TBackupTask& backup, const TPath
     FillIndexAsyncReplicationFeeds(backup, snapshot, context);
 }
 
+TMaybe<std::pair<TExportInfo::TPtr, ui32>> FindChecksumExportItem(TSchemeShard* ss, TTxId backupTxId) {
+    const auto route = ss->TxIdToExport.find(backupTxId);
+    if (route == ss->TxIdToExport.end()) {
+        return Nothing();
+    }
+    const auto [exportId, itemIdx] = route->second;
+    auto info = ss->Exports.Value(exportId, nullptr);
+    if (!info
+        || !info->ShouldComputeTableChecksum(itemIdx)
+        || info->Items.at(itemIdx).WaitTxId != backupTxId)
+    {
+        return Nothing();
+    }
+    return std::pair(std::move(info), itemIdx);
+}
+
+bool PrepareExportChecksum(
+    NKikimrSchemeOp::TBackupTask& backup,
+    TOperationContext& context,
+    const std::pair<TExportInfo::TPtr, ui32>& exportItem)
+{
+    const auto& [info, itemIdx] = exportItem;
+    auto& item = info->Items.at(itemIdx);
+    if (!info->IsWorking() || item.Issue) {
+        return false;
+    }
+
+    if (const auto error = RestoreExportBackupEncoding(*info, itemIdx, backup); error) {
+        item.Issue = TStringBuilder() << "Cannot prepare table checksum backup: " << error;
+        NIceDb::TNiceDb db(context.GetDB());
+        context.SS->PersistExportItemState(db, *info, itemIdx);
+        return false;
+    }
+
+    backup.SetComputeTableChecksum(true);
+    return true;
+}
+
+TMaybe<std::pair<TExportInfo::TPtr, ui32>> FindActiveChecksumExportItem(
+    TSchemeShard* ss,
+    TTxId backupTxId,
+    const TTxState& txState)
+{
+    auto exportItem = FindChecksumExportItem(ss, backupTxId);
+    if (txState.Cancel
+        || !exportItem
+        || !exportItem->first->IsWorking()
+        || exportItem->first->Items.at(exportItem->second).Issue)
+    {
+        return Nothing();
+    }
+    return exportItem;
+}
+
 } // namespace
 
 struct TBackup {
@@ -180,7 +236,17 @@ struct TBackup {
         backup.SetSnapshotStep(snapshotTime.Step);
         backup.SetSnapshotTxId(snapshotTime.TxId);
         FillAsyncReplicationFeeds(backup, targetPath, *table, context);
+        backup.ClearComputeTableChecksum();
+        const auto exportItem = FindChecksumExportItem(context.SS, opId.GetTxId());
+        if (exportItem && !txState.Cancel && !PrepareExportChecksum(backup, context, *exportItem)) {
+            txState.Cancel = true;
+            NIceDb::TNiceDb db(context.GetDB());
+            context.SS->PersistCancelTx(db, opId, txState);
+        }
 
+        // Cancelled row backups still need shard proposals to finish without uploads
+        const auto* task =
+            txState.Cancel ? &NKikimrSchemeOp::TBackupTask::default_instance() : &backup;
         const auto seqNo = context.SS->StartRound(txState);
         for (ui32 i = 0; i < txState.Shards.size(); ++i) {
             auto idx = txState.Shards[i].Idx;
@@ -192,7 +258,7 @@ struct TBackup {
                 {"schemeshard", context.SS->SelfTabletId()},
             );
 
-            const auto txBody = context.SS->FillBackupTxBody(pathId, backup, i, seqNo);
+            const auto txBody = context.SS->FillBackupTxBody(pathId, *task, i, seqNo);
             auto event = context.SS->MakeDataShardProposal(pathId, opId, txBody, context.Ctx);
             context.OnComplete.BindMsgToPipe(opId, datashardId, idx, event.Release());
 
@@ -258,13 +324,28 @@ struct TBackup {
         backupInfo.StartDateTime = txState.StartTime.Seconds();
         backupInfo.CompletionDateTime = ts;
         backupInfo.TotalShardCount = table->GetPartitions().size();
-        backupInfo.SuccessShardCount = CountIf(txState.ShardStatuses, [](const auto& kv) {
-            return kv.second.Success;
-        });
-        backupInfo.ShardStatuses = std::move(txState.ShardStatuses);
         backupInfo.DataTotalSize = txState.DataTotalSize;
 
         NIceDb::TNiceDb db(context.GetDB());
+        const auto exportItem = FindActiveChecksumExportItem(context.SS, opId.GetTxId(), txState);
+        TMaybe<TStringBuf> algorithm;
+        if (exportItem) {
+            algorithm = NYql::NDigest::GetAlgorithmName(NYql::NDigest::EAlgorithm::CityHash64);
+        }
+        backupInfo.SuccessShardCount =
+            FinalizeShardStatuses(opId, txState, algorithm, context.SS, db);
+        backupInfo.ShardStatuses = std::move(txState.ShardStatuses);
+        if (exportItem && backupInfo.SuccessShardCount == backupInfo.TotalShardCount) {
+            try {
+                backupInfo.TableDigest =
+                    backupInfo.GetMergedTableDigest(*algorithm, false).Serialize();
+            } catch (const std::exception& e) {
+                const auto& [info, itemIdx] = *exportItem;
+                info->Items.at(itemIdx).Issue =
+                    TStringBuilder() << "cannot merge table checksum: " << e.what();
+                context.SS->PersistExportItemState(db, *info, itemIdx);
+            }
+        }
         context.SS->PersistCompletedBackup(db, opId.GetTxId(), txState, backupInfo);
     }
 
@@ -295,6 +376,14 @@ struct TBackup {
 
         NIceDb::TNiceDb db(context.GetDB());
         context.SS->PersistBackupSettings(db, pathId, table->BackupSettings);
+
+        if (tx.GetBackup().GetComputeTableChecksum()) {
+            const auto backupTxId = context.SS->PathsById.at(pathId)->LastTxId;
+            const auto [exportId, itemIdx] = context.SS->TxIdToExport.at(backupTxId);
+            const auto info = context.SS->Exports.at(exportId);
+            info->Items.at(itemIdx).WaitTxId = backupTxId;
+            context.SS->PersistExportItemState(db, *info, itemIdx);
+        }
     }
 
     static void PersistDone(const TPathId& pathId, TOperationContext& context) {

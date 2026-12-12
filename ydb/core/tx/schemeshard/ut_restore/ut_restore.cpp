@@ -7,6 +7,7 @@
 #include <ydb/core/backup/common/checksum.h>
 #include <ydb/core/backup/common/encryption.h>
 #include <ydb/core/backup/common/metadata.h>
+#include <ydb/core/base/hive.h>
 #include <ydb/core/base/localdb.h>
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/kesus/tablet/events.h>
@@ -3043,6 +3044,85 @@ value {
         EnableDataShardDirectPartImport);
     }
 
+    Y_UNIT_TEST(ShouldReportMissingTableDigestOnItsShard) {
+        TPortManager portManager;
+        const ui16 port = portManager.GetPort();
+        TS3Mock s3Mock({}, TS3Mock::TSettings(port));
+        UNIT_ASSERT(s3Mock.Start());
+
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableBackupTableChecksum(true);
+        runtime.GetAppData().FeatureFlags.SetEnableDataShardDirectPartImport(true);
+
+        TestCreateTable(runtime, 100, "/MyRoot", R"(
+            Name: "Original"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "value" Type: "Utf8" }
+            KeyColumnNames: ["key"]
+            PartitionConfig { PartitioningPolicy { MinPartitionsCount: 2 MaxPartitionsCount: 2 } }
+            SplitBoundary { KeyPrefix { Tuple { Optional { Uint32: 2 } } } }
+        )");
+        env.TestWaitNotification(runtime, 100);
+        UpdateRow(runtime, "Original", 1, "valueA", TTestTxConfig::FakeHiveTablets);
+        UpdateRow(runtime, "Original", 2, "valueB", TTestTxConfig::FakeHiveTablets + 1);
+
+        TestExport(runtime, 101, "/MyRoot", Sprintf(R"(
+            ExportToS3Settings {
+                endpoint: "localhost:%d" scheme: HTTP
+                items { source_path: "/MyRoot/Original" destination_prefix: "" }
+            }
+        )", port));
+        env.TestWaitNotification(runtime, 101);
+        TestGetExport(runtime, 101, "/MyRoot");
+        UNIT_ASSERT(s3Mock.GetData().contains("/table_checksum.json"));
+
+        THashMap<ui64, NSchemeShard::TShardIdx> shards;
+        THashSet<ui64> replied;
+        ui64 missingDigestTablet = 0;
+        auto observer = runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvHive::EvCreateTabletReply) {
+                const auto& record = ev->Get<TEvHive::TEvCreateTabletReply>()->Record;
+                shards.emplace(
+                    record.GetTabletID(),
+                    NSchemeShard::TShardIdx(
+                        record.GetOwner(), TLocalShardIdx(record.GetOwnerIdx())));
+            } else if (ev->GetTypeRewrite() == TEvDataShard::EvSchemaChanged) {
+                auto& record = ev->Get<TEvDataShard::TEvSchemaChanged>()->Record;
+                if (record.GetOpResult().GetSuccess()) {
+                    if (replied.insert(record.GetOrigin()).second) {
+                        UNIT_ASSERT(!record.GetOpResult().GetDataDigest().empty());
+                    }
+                    if (!missingDigestTablet) {
+                        missingDigestTablet = record.GetOrigin();
+                    }
+                    if (record.GetOrigin() == missingDigestTablet) {
+                        record.MutableOpResult()->ClearDataDigest();
+                    }
+                }
+            }
+            return TTestActorRuntime::EEventAction::PROCESS;
+        });
+
+        TestImport(runtime, 102, "/MyRoot", Sprintf(R"(
+            ImportFromS3Settings {
+                endpoint: "localhost:%d" scheme: HTTP
+                items { source_prefix: "" destination_path: "/MyRoot/Restored" }
+            }
+        )", port));
+        env.TestWaitNotification(runtime, 102);
+        runtime.SetObserverFunc(observer);
+        UNIT_ASSERT_VALUES_EQUAL(replied.size(), 2);
+        UNIT_ASSERT(shards.contains(missingDigestTablet));
+        const auto result = TestGetImport(runtime, 102, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        const auto issues = NYql::IssuesFromMessageAsString(result.GetResponse().GetEntry().GetIssues());
+        const TString expectedIssue = TStringBuilder()
+            << "shard: " << shards.at(missingDigestTablet)
+            << ", error: shard did not provide a table digest";
+        UNIT_ASSERT_STRING_CONTAINS(issues, expectedIssue);
+        UNIT_ASSERT(!issues.Contains(", shard:"));
+    }
+
     Y_UNIT_TEST_WITH_COMPRESSION_FLAG(ShouldCountWrittenBytesAndRows, EnableDataShardDirectPartImport) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
@@ -4377,6 +4457,126 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             }
             primary_key: "key"
         )";
+    }
+
+    Y_UNIT_TEST_FLAG(ShouldIgnoreEmbeddedChecksum, SkipChecksumValidation) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableBackupTableChecksum(SkipChecksumValidation);
+
+        const NBackup::TTableChecksum expected = {
+            .Count = 2,
+            .Hash = "0000000000000000",
+            .Algorithm = "CityHash64",
+        };
+        const auto metadata = NBackup::TMetadata::WithTableChecksum(R"({"version":1})", expected);
+        auto bucket =
+            ConvertTestData(GenerateTestData(Utf8KeyValueScheme(), { { "a", 1 } }, "", metadata));
+
+        bool restoreProposed = false;
+        auto observer =
+            runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](const auto& ev) {
+                for (const auto& tx : ev->Get()->Record.GetTransaction()) {
+                    if (tx.GetOperationType() == ESchemeOpRestore) {
+                        restoreProposed = true;
+                        UNIT_ASSERT(!tx.GetRestore().HasTableChecksumAlgorithm());
+                        UNIT_ASSERT_VALUES_EQUAL(
+                            tx.GetRestore().GetValidateChecksums(), !SkipChecksumValidation);
+                    }
+                }
+            });
+        const TString request = TStringBuilder()
+            << R"(
+            ImportFromS3Settings {
+                endpoint: "localhost:%d"
+                scheme: HTTP
+                items { source_prefix: "" destination_path: "/MyRoot/Table" }
+                skip_checksum_validation: )"
+            << (SkipChecksumValidation ? "true" : "false")
+            << R"(
+            }
+        )";
+        Run(runtime, env, std::move(bucket), request);
+        UNIT_ASSERT(restoreProposed);
+    }
+
+    Y_UNIT_TEST(ShouldRecoverTableChecksumFromShardStatuses) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableBackupTableChecksum(true);
+        runtime.GetAppData().FeatureFlags.SetEnableDataShardDirectPartImport(true);
+
+        NBackup::TMetadata metadata;
+        metadata.SetVersion(1);
+        metadata.SetTableChecksumEnabled(true);
+        auto bucket = ConvertTestData(
+            GenerateTestData(Utf8KeyValueScheme(), { { "a", 1 } }, "", metadata.Serialize()));
+        const TString checksumKey = TString("/") + NBackup::TableChecksumFileName;
+        const NBackup::TTableChecksum expected = {
+            .Count = 2,
+            .Hash = "0000000000000000",
+            .Algorithm = "CityHash64",
+        };
+        const TString checksumJson = NBackup::SerializeTableChecksumFile(expected);
+        bucket.emplace(checksumKey, checksumJson);
+        bucket.emplace(
+            NBackup::ChecksumKey(checksumKey),
+            NBackup::ComputeChecksum(checksumJson) + " " + NBackup::TableChecksumFileName);
+
+        TPortManager portManager;
+        const ui16 port = portManager.GetPort();
+        TS3Mock s3Mock(std::move(bucket), TS3Mock::TSettings(port));
+        UNIT_ASSERT(s3Mock.Start());
+
+        ui64 restoreTxId = 0;
+        TActorId schemeShard;
+        ui32 restoreProposals = 0;
+        auto observer =
+            runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](auto& ev) {
+                const auto& record = ev->Get()->Record;
+                if (record.TransactionSize()
+                    && record.GetTransaction(0).GetOperationType() == ESchemeOpRestore)
+                {
+                    ++restoreProposals;
+                    UNIT_ASSERT_VALUES_EQUAL(restoreProposals, 1);
+                    restoreTxId = record.GetTxId();
+                    schemeShard = ev->Sender;
+                }
+            });
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> replies(
+            runtime, [&](const auto& ev) {
+                const auto& record = ev->Get()->Record;
+                return restoreTxId
+                    && record.GetTxId() == restoreTxId
+                    && record.GetStatus() == NKikimrScheme::StatusAccepted
+                    && ev->Recipient == schemeShard;
+            });
+
+        constexpr ui64 importId = 100;
+        TestImport(runtime, importId, "/MyRoot", Sprintf(ImportTableRequest().c_str(), port));
+        runtime.WaitFor("restore acceptance blocked before reboot", [&] {
+            return !replies.empty();
+        });
+        env.TestWaitNotification(runtime, restoreTxId);
+        replies.Stop();
+        replies.clear();
+
+        bool reattached = false;
+        auto subscriptionObserver =
+            runtime.AddObserver<TEvSchemeShard::TEvNotifyTxCompletion>([&](const auto& ev) {
+                if (ev->Get()->Record.GetTxId() == restoreTxId && ev->Sender == ev->Recipient) {
+                    reattached = true;
+                }
+            });
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        env.TestWaitNotification(runtime, importId);
+
+        const auto issues = ImportIssues(runtime, importId, Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT_STRING_CONTAINS(issues, "/MyRoot/Table: table checksum mismatch");
+        UNIT_ASSERT_STRING_CONTAINS(issues, "actual algorithm=CityHash64, count=1");
+        UNIT_ASSERT(!issues.Contains("shard:"));
+        UNIT_ASSERT(reattached);
+        UNIT_ASSERT_VALUES_EQUAL(restoreProposals, 1);
     }
 
     void CreateReplicaPlaceholder(TTestBasicRuntime& runtime, TTestEnv& env, ui64 txId,

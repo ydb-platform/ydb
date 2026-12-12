@@ -289,6 +289,7 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
         }
 
         THashSet<TString> currentColumns;
+        TVector<const NKikimrSchemeOp::TColumnDescription*> dropColumns;
         Alter.Clear();
         Alter.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterTable);
         Alter.SetInternal(true);
@@ -304,6 +305,10 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
         }
 
         for (const auto& column : current.GetColumns()) {
+            // CDC schema records are produced by datashards and describe physical columns.
+            if (column.HasDefaultFromExpression() && !column.GetDefaultFromExpression().GetStored()) {
+                continue;
+            }
             if (!currentColumns.insert(column.GetName()).second) {
                 error = "destination table has duplicate column names";
                 return false;
@@ -314,7 +319,7 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
                     error = TStringBuilder() << "attempt to drop primary-key column: " << column.GetName();
                     return false;
                 }
-                Alter.MutableAlterTable()->AddDropColumns()->SetName(column.GetName());
+                dropColumns.push_back(&column);
                 if (error.empty()) {
                     error = TStringBuilder() << "unexpected destination column '" << column.GetName() << "'";
                 }
@@ -329,6 +334,15 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
             if (hasFamilies && !CheckColumnFamily(column, *desired->second, familyNames, error)) {
                 return false;
             }
+        }
+
+        // SchemeShard checks drops in order, so drop generated columns before their dependencies.
+        std::stable_partition(dropColumns.begin(), dropColumns.end(), [](const auto* column) {
+            return column->HasDefaultFromExpression() && !column->GetDefaultFromExpression().GetWritable();
+        });
+
+        for (const auto* column : dropColumns) {
+            Alter.MutableAlterTable()->AddDropColumns()->SetName(column->GetName());
         }
 
         for (const auto& desired : DesiredSchema.GetColumns()) {

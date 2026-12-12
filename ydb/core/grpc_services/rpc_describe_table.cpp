@@ -5,6 +5,7 @@
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/grpc_services/base/base.h>
 #include <ydb/core/grpc_services/rpc_common/rpc_common.h>
+#include <ydb/core/tx/replication/common/describe_table.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/kqp/executer_actor/shards_resolver/kqp_shards_resolver.h>
 #include <ydb/core/kqp/executer_actor/shards_resolver/kqp_shards_resolver_events.h>
@@ -177,24 +178,29 @@ private:
 
                 const auto& tableDescription = pathDescription.GetTable();
                 const TString requestType = Request_->GetRequestType().GetOrElse("");
-                if (requestType == "dump" && HasDataTieringSettings(tableDescription)) {
+                const bool isDump = requestType == "dump";
+                const bool legacyReplication = requestType == NReplication::DescribeTableRequestType
+                    && !Request_->HasClientCapability(NReplication::ColumnExpressionsCapability);
+
+                if (isDump && HasDataTieringSettings(tableDescription)) {
                     Request_->RaiseIssue(NYql::TIssue(TStringBuilder()
                         << "Cannot dump table " << TablePath.Quote()
                         << ": exporting tables with data tiering settings is not supported"));
                     return Reply(Ydb::StatusIds::UNSUPPORTED, ctx);
                 }
-                // Neither the dump schema nor replication's public schema can represent expressions.
-                if (requestType == "dump" || requestType == "replication") {
+                if (isDump || legacyReplication) {
                     for (const auto& column : tableDescription.GetColumns()) {
-                        if (column.HasDefaultFromExpression()) {
-                            const bool replication = requestType == "replication";
-                            Request_->RaiseIssue(NYql::TIssue(TStringBuilder()
-                                << "Cannot " << (replication ? "replicate" : "dump") << " table " << TablePath.Quote()
-                                << ": " << (replication ? "replicating" : "exporting") << " tables with "
-                                << (column.GetDefaultFromExpression().GetWritable()
-                                    ? "DEFAULT expressions" : "generated columns") << " is not supported"));
-                            return Reply(replication ? Ydb::StatusIds::BAD_REQUEST : Ydb::StatusIds::UNSUPPORTED, ctx);
+                        if (!column.HasDefaultFromExpression()) {
+                            continue;
                         }
+
+                        const auto expressionKind = column.GetDefaultFromExpression().GetWritable()
+                            ? "DEFAULT expressions" : "generated columns";
+                        Request_->RaiseIssue(NYql::TIssue(TStringBuilder()
+                            << (isDump ? "Cannot dump table " : "Cannot replicate table ") << TablePath.Quote()
+                            << (isDump ? ": exporting tables with " : ": replicating tables with ")
+                            << expressionKind << " is not supported"));
+                        return Reply(isDump ? Ydb::StatusIds::UNSUPPORTED : Ydb::StatusIds::BAD_REQUEST, ctx);
                     }
                 }
 

@@ -4208,7 +4208,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         fixture.Check("INSERT INTO TestTable (k) VALUES (1) RETURNING v;", "[[[7u]]]");
     }
 
-    Y_UNIT_TEST_TWIN(ReplicationChangefeedRejectsExpressionDefault, ExistingChangefeed) {
+    Y_UNIT_TEST_TWIN(AlterExpressionDefaultOnLegacyReplicationSourceRejected, SetLiteral) {
         TTestFixture fixture;
         fixture.Exec(ValueTableDDL());
         auto sessionResult = fixture.Runner().GetTableClient().CreateSession().ExtractValueSync();
@@ -4217,23 +4217,19 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
 
         NYdb::NTable::TChangefeedDescription changefeed("feed", NYdb::NTable::EChangefeedMode::Updates,
             NYdb::NTable::EChangefeedFormat::Json);
-        const auto addChangefeed = [&] {
-            return session.AlterTable("/Root/TestTable",
-                NYdb::NTable::TAlterTableSettings().AppendAddChangefeeds(changefeed)).ExtractValueSync();
-        };
-        if (ExistingChangefeed) {
-            const auto created = addChangefeed();
-            UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
-        }
-
         changefeed.AddAttribute("__async_replication", R"({"id":"1","path":"/Root/Replication"})");
-        const auto rejected = addChangefeed();
-        UNIT_ASSERT_VALUES_EQUAL_C(rejected.GetStatus(), EStatus::PRECONDITION_FAILED, rejected.GetIssues().ToString());
-        UNIT_ASSERT_STRING_CONTAINS(rejected.GetIssues().ToString(), "replication changefeed on a table with DEFAULT expressions");
+        const auto created = session.AlterTable("/Root/TestTable",
+            NYdb::NTable::TAlterTableSettings().AppendAddChangefeeds(changefeed)).ExtractValueSync();
+        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
 
         const auto described = session.DescribeTable("/Root/TestTable").ExtractValueSync();
         UNIT_ASSERT_C(described.IsSuccess(), described.GetIssues().ToString());
-        UNIT_ASSERT_VALUES_EQUAL(described.GetTableDescription().GetChangefeedDescriptions().size(), ExistingChangefeed ? 1u : 0u);
+        UNIT_ASSERT_VALUES_EQUAL(described.GetTableDescription().GetChangefeedDescriptions().size(), 1u);
+
+        fixture.Rejects(SetLiteral ? "ALTER TABLE TestTable ALTER COLUMN v SET DEFAULT 7ul;"
+                                  : "ALTER TABLE TestTable ALTER COLUMN v DROP DEFAULT;",
+            "on replicated table");
+        fixture.Check("INSERT INTO TestTable (k) VALUES (1) RETURNING v;", "[[[42u]]]");
     }
 
     // Literal defaults retain their metadata kind when replacing an expression.
@@ -4568,7 +4564,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         fixture.Check("SELECT k, v FROM TestTable;", "[[1;[42u]]]");
     }
 
-    Y_UNIT_TEST_TWIN(DescribeTableHidesExpression, WithSequenceValue) {
+    Y_UNIT_TEST_TWIN(DescribeTableWithExpressionDefault, WithSequenceValue) {
         TTestFixture fixture;
         if constexpr (WithSequenceValue) {
             fixture.Exec(R"(
@@ -4588,7 +4584,6 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             NYdb::NTable::TDescribeTableSettings().WithSetVal(WithSequenceValue)).GetValueSync();
         UNIT_ASSERT_C(describe.IsSuccess(), describe.GetIssues().ToString());
 
-        // Column expressions are not part of the public API: the column describes without a default
         const auto& proto = NYdb::TProtoAccessor::GetProto(describe.GetTableDescription());
         bool found = false;
         for (const auto& column : proto.columns()) {
@@ -4596,8 +4591,8 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
                 continue;
             }
             found = true;
-            UNIT_ASSERT_VALUES_EQUAL_C(static_cast<int>(column.default_value_case()),
-                static_cast<int>(Ydb::Table::ColumnMeta::DEFAULT_VALUE_NOT_SET), column.ShortDebugString());
+            UNIT_ASSERT_C(column.has_default_from_expression(), column.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(column.default_from_expression().expression(), DefaultExpr);
         }
         UNIT_ASSERT_C(found, "column v not found in DescribeTable");
 

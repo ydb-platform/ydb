@@ -229,6 +229,7 @@ PEERDIR(
     ydb/core/tx
     ydb/core/tx/data_events
     ydb/core/tx/datashard
+    ydb/core/tx/replication/common
     ydb/core/tx/schemeshard/olap/bg_tasks/events
     ydb/core/tx/sharding
     ydb/core/util

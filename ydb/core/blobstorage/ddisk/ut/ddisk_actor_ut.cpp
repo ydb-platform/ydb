@@ -11289,6 +11289,11 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         UNIT_ASSERT_VALUES_EQUAL_C(sentinel->Recipient, sentinelEdge,
             "TEvSyncResult must wait for the combined increment to commit");
 
+        auto overlapping = std::make_unique<NDDisk::TEvSync>(creds);
+        overlapping->AddSegmentFromDDisk(sourceId, 42, {7, 0, BlockSize});
+        AssertStatus(SendToDDiskAndWait<NDDisk::TEvSyncResult>(ctx, disk.ServiceId, overlapping.release()),
+            TReplyStatus::BUSY);
+
         ctx.ReplyLog(disk, *traffic.Increment);
         auto syncResult = WaitFromDDisk<NDDisk::TEvSyncResult>(ctx);
         AssertStatus(syncResult, TReplyStatus::ERROR);

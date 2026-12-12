@@ -397,6 +397,70 @@ Y_UNIT_TEST_SUITE(TDDiskActorPDiskTest) {
         }
     }
 
+    Y_UNIT_TEST(OverlappingPersistentBufferSyncPreservesNewPayloadAfterRestart) {
+        using namespace NDDisk;
+        constexpr ui64 tabletId = 1202;
+        constexpr ui32 generation = 2;
+        const TBlockSelector selector(7, 0, MinBlockSize);
+        const TString newerPayload = MakeData('B', selector.Size);
+
+        for (bool checksums : {false, true}) {
+            TPersistentBufferFormat format;
+            format.EnableWritesBatching = false;
+            TTestContext ctx({.ForcePDiskFallback = true, .EnableChecksums = checksums},
+                NLog::PRI_ERROR, 1, std::nullopt, true, false, nullptr, format);
+            const ui32 source = ctx.AddDDiskOnPDisk(0);
+            auto destinationCreds = Connect(ctx, tabletId, generation);
+            ConnectTo(ctx, source, tabletId, generation);
+
+            const TEvSync::TDDiskId sourceId{ctx.NodeId, ctx.Disks[source].PDiskId, ctx.Disks[source].SlotId};
+            ctx.DDiskServiceId = MakeBlobStoragePersistentBufferId(
+                ctx.NodeId, ctx.Disks[source].PDiskId, ctx.Disks[source].SlotId);
+            auto sourceCreds = TQueryCredentials::ToPersistentBuffer(tabletId, generation, std::nullopt, 0);
+            auto connection = ctx.SendAndGrab<TEvConnectResult>(new TEvConnect(sourceCreds));
+            AssertStatus<TEvConnectResult>(connection, TReplyStatus::OK);
+            sourceCreds.DDiskInstanceGuid = connection->Get()->Record.GetDDiskInstanceGuid();
+            sourceCreds.ConnectionToken.emplace(connection->Get()->Record.GetConnectionToken());
+            auto registration = ctx.SendAndGrab<TEvGetPersistentBufferRegistrationTokenResult>(
+                new TEvGetPersistentBufferRegistrationToken(sourceCreds));
+            AssertStatus<TEvGetPersistentBufferRegistrationTokenResult>(registration, TReplyStatus::OK);
+            AssertStatus<TEvRegisterPersistentBufferResult>(ctx.SendAndGrab<TEvRegisterPersistentBufferResult>(
+                new TEvRegisterPersistentBuffer(sourceCreds, registration->Get()->Record.GetToken())),
+                TReplyStatus::OK);
+
+            const auto put = [&](ui64 lsn, const TString& payload) {
+                auto request = std::make_unique<TEvWritePersistentBuffer>(sourceCreds, selector, lsn,
+                    TWriteInstruction(0));
+                request->AddPayloadThenChecksum(MakeAlignedRope(payload));
+                AssertStatus<TEvWritePersistentBufferResult>(
+                    ctx.SendAndGrab<TEvWritePersistentBufferResult>(request.release()), TReplyStatus::OK);
+            };
+            put(1, MakeData('A', selector.Size));
+            put(2, newerPayload);
+            ctx.DDiskServiceId = ctx.Disks[0].DDiskServiceId;
+
+            const auto sync = [&](ui64 lsn) {
+                auto request = std::make_unique<TEvSync>(destinationCreds);
+                request->AddSegmentFromPB(sourceId, *sourceCreds.DDiskInstanceGuid, selector, lsn, generation);
+                return request;
+            };
+            ctx.SendAndGrab<TEvGateState>(new TEvControlGate(TEvReadPersistentBufferResult::EventType));
+            ctx.Send(sync(1).release());
+            WaitNativeGate(ctx);
+            AssertStatus<TEvSyncResult>(ctx.SendAndGrab<TEvSyncResult>(sync(2).release()), TReplyStatus::BUSY);
+            ctx.SendAndGrab<TEvGateState>(new TEvControlGate(0, true));
+            AssertStatus<TEvSyncResult>(ctx.Grab<TEvSyncResult>(), TReplyStatus::OK);
+            AssertStatus<TEvSyncResult>(ctx.SendAndGrab<TEvSyncResult>(sync(2).release()), TReplyStatus::OK);
+
+            ctx.RestartDDisk(0);
+            destinationCreds = Connect(ctx, tabletId, generation);
+            AssertReadResult(ctx.SendAndGrab<TEvReadResult>(new TEvRead(destinationCreds, selector, {true})),
+                newerPayload, checksums);
+            ctx.StopDDisk(0);
+            ctx.StopDDisk(source);
+        }
+    }
+
     Y_UNIT_TEST(DisjointNativeSyncSourcesRetainCompletePayloads_Uring) {
         if (!NPDisk::RequireUring()) {
             return;

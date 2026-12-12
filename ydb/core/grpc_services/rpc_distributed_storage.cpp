@@ -5,6 +5,7 @@
 #include <ydb/core/base/blobstorage_tablet_types.h>
 #include <ydb/core/base/tabletid.h>
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
+#include <ydb/core/blobstorage/base/pdisk_filter.h>
 #include <ydb/core/blobstorage/nodewarden/node_warden_events.h>
 #include <ydb/core/protos/blobstorage_config.pb.h>
 #include <ydb/core/protos/blobstorage_disk_color.pb.h>
@@ -14,6 +15,7 @@
 #include <util/string/builder.h>
 
 #include <optional>
+#include <set>
 
 namespace NKikimr::NGRpcService {
 
@@ -417,6 +419,42 @@ void ConvertGroup(const NKikimrBlobStorage::TBaseConfig::TGroup& from, Ydb::Dist
     }
 }
 
+// Returns false for a branch the public API cannot show faithfully: a condition this binary does not know, or one
+// the controller keeps inactive anyway (a repeated or missing Type, legacy numeric Location fields). The switch has
+// no default on purpose: a new internal condition must be given a representation here or be marked unsupported.
+bool ConvertPDiskFilter(const NKikimrBlobStorage::TPDiskFilter& from, Ydb::DistributedStorage::PDiskFilter& to) {
+    using TProperty = NKikimrBlobStorage::TPDiskFilter::TRequiredProperty;
+    std::set<TProperty::PropertyCase> properties;
+    for (const auto& property : from.GetProperty()) {
+        if (HasUnknownPDiskFilterFields(property) || !properties.insert(property.GetPropertyCase()).second) {
+            return false;
+        }
+        switch (property.GetPropertyCase()) {
+            case TProperty::kType:
+                to.set_device_type(ConvertDeviceType(property.GetType()));
+                break;
+            case TProperty::kSharedWithOs:
+                to.set_shared_with_os(property.GetSharedWithOs());
+                break;
+            case TProperty::kReadCentric:
+                to.set_read_centric(property.GetReadCentric());
+                break;
+            case TProperty::kKind:
+                to.set_kind(property.GetKind());
+                break;
+            case TProperty::kLocation:
+                if (!IsValidPDiskFilterLocation(property.GetLocation())) {
+                    return false;
+                }
+                CopyNodeLocation(to.mutable_location(), property.GetLocation());
+                break;
+            case TProperty::PROPERTY_NOT_SET:
+                return false;
+        }
+    }
+    return properties.contains(TProperty::kType);
+}
+
 void ConvertStoragePool(const NKikimrBlobStorage::TDefineStoragePool& from, Ydb::DistributedStorage::StoragePool& to) {
     to.set_box_id(from.GetBoxId());
     to.set_storage_pool_id(from.GetStoragePoolId());
@@ -441,27 +479,13 @@ void ConvertStoragePool(const NKikimrBlobStorage::TDefineStoragePool& from, Ydb:
     }
 
     for (const auto& filter : from.GetPDiskFilter()) {
-        auto* f = to.add_pdisk_filters();
-        for (const auto& property : filter.GetProperty()) {
-            switch (property.GetPropertyCase()) {
-                case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kType:
-                    f->set_device_type(ConvertDeviceType(property.GetType()));
-                    break;
-                case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kSharedWithOs:
-                    f->set_shared_with_os(property.GetSharedWithOs());
-                    break;
-                case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kReadCentric:
-                    f->set_read_centric(property.GetReadCentric());
-                    break;
-                case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kKind:
-                    f->set_kind(property.GetKind());
-                    break;
-                case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kLocation:
-                    CopyNodeLocation(f->mutable_location(), property.GetLocation());
-                    break;
-                default:
-                    break;
-            }
+        Ydb::DistributedStorage::PDiskFilter converted;
+        if (ConvertPDiskFilter(filter, converted)) {
+            *to.add_pdisk_filters() = std::move(converted);
+        } else {
+            // The controller treats such a branch as matching no disk, so leaving it out keeps the listed filters
+            // accurate; the flag tells the caller that the definition holds more than shown.
+            to.set_has_unsupported_pdisk_filters(true);
         }
     }
 

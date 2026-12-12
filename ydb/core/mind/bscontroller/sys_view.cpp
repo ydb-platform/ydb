@@ -568,7 +568,8 @@ void CopyInfo(NKikimrSysView::TStoragePoolInfo* info, const TBlobStorageControll
     info->SetPDiskFilter(TBlobStorageController::TStoragePoolInfo::TPDiskFilter::ToString(filters));
 
     TStringStream pdiskFilterData;
-    Save(&pdiskFilterData, filters);
+    // The legacy statistics encoding has no opaque constraints. An unsupported OR branch matches no disks.
+    Save(&pdiskFilterData, TBlobStorageController::TStoragePoolInfo::GetMatchingFilters(filters));
     info->SetPDiskFilterData(pdiskFilterData.Str());
     info->SetDefaultGroupSizeInUnits(poolInfo.DefaultGroupSizeInUnits);
 }

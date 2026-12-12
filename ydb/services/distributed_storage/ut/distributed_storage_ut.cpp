@@ -1,6 +1,9 @@
 #include <ydb/services/distributed_storage/grpc_service.h>
 
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
+#include <ydb/core/base/tablet.h>
+#include <ydb/core/protos/tx_proxy.pb.h>
+#include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/formats/factory.h>
 #include <ydb/core/protos/stream.pb.h>
 #include <ydb/core/testlib/test_client.h>
@@ -15,6 +18,7 @@
 #include <util/datetime/base.h>
 #include <util/string/builder.h>
 #include <util/generic/vector.h>
+#include <util/system/thread.h>
 
 #include <utility>
 
@@ -271,6 +275,60 @@ Y_UNIT_TEST_SUITE(DistributedStorageGRpcService) {
             hasStaticVDisk |= vdisk.is_static();
         }
         UNIT_ASSERT(hasStaticVDisk);
+    }
+
+    Y_UNIT_TEST(StorageStateMarksUnsupportedPoolFilters) {
+        TDistributedStorageTestServer server;
+        const auto initial = StreamStorageState(server.GetChannel(), {.StoragePools = true});
+        UNIT_ASSERT(!initial.StoragePools.empty());
+        const auto& pool = initial.StoragePools.front();
+        UNIT_ASSERT(!pool.has_unsupported_pdisk_filters());
+        UNIT_ASSERT(pool.pdisk_filters_size());
+        auto& runtime = *server.GetRuntime();
+        const auto edge = runtime.AllocateEdgeActor();
+        auto query = MakeHolder<TEvTablet::TEvLocalMKQL>();
+        // Two branches a newer version may have written: a property this binary does not know (field 100) and a
+        // device type outside the known enum (Type = 100, which proto3 keeps in the field itself).
+        const TString key = TStringBuilder() << "'('BoxId (Uint64 '" << pool.box_id() << ")) '('StoragePoolId (Uint64 '"
+            << pool.storage_pool_id() << "))";
+        query->Record.MutableProgram()->MutableProgram()->SetText(TStringBuilder()
+            << "((return (AsList"
+            << " (UpdateRow 'BoxStoragePoolPDiskFilterV2 '(" << key << " '('Filter (String '\"\\x0a\\x03\\xa0\\x06\\x07\"))) '())"
+            << " (UpdateRow 'BoxStoragePoolPDiskFilterV2 '(" << key << " '('Filter (String '\"\\x0a\\x02\\x08\\x64\"))) '()))))");
+        runtime.SendToPipe(MakeBSControllerID(), edge, query.Release());
+        const auto written = runtime.GrabEdgeEventRethrow<TEvTablet::TEvLocalMKQLResponse>(edge);
+        UNIT_ASSERT_VALUES_EQUAL_C(written->Get()->Record.GetStatus(), NKikimrProto::OK,
+            written->Get()->Record.ShortDebugString());
+        ForwardToTablet(runtime, MakeBSControllerID(), edge, new TEvents::TEvPoisonPill(), 0, true);
+        // A branch this API cannot represent is reported as a flag on the pool, not as an error for the whole
+        // snapshot: a client listing groups after a rollback must keep working.
+        auto find = [&](const TStorageStateResult& state) -> const Ydb::DistributedStorage::StoragePool* {
+            for (const auto& candidate : state.StoragePools) {
+                if (candidate.box_id() == pool.box_id() && candidate.storage_pool_id() == pool.storage_pool_id()) {
+                    return &candidate;
+                }
+            }
+            return nullptr;
+        };
+        TStorageStateResult result;
+        const Ydb::DistributedStorage::StoragePool* marked = nullptr;
+        for (ui32 attempt = 0; attempt != 100; ++attempt) {
+            result = StreamStorageState(server.GetChannel(), TStorageStateOptions::All());
+            if (result.Status == Ydb::StatusIds::SUCCESS && (marked = find(result)) && marked->has_unsupported_pdisk_filters()) {
+                break;
+            }
+            Sleep(TDuration::MilliSeconds(50));
+        }
+        UNIT_ASSERT_VALUES_EQUAL(result.Status, Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT(marked && marked->has_unsupported_pdisk_filters());
+        UNIT_ASSERT_VALUES_EQUAL(marked->pdisk_filters_size(), pool.pdisk_filters_size()); // The opaque branch is omitted.
+        UNIT_ASSERT(!result.Groups.empty());
+        UNIT_ASSERT(!result.PDisks.empty());
+        for (const auto& other : result.StoragePools) {
+            if (&other != marked) {
+                UNIT_ASSERT(!other.has_unsupported_pdisk_filters());
+            }
+        }
     }
 
     Y_UNIT_TEST(StorageStateContainsOnlyRequestedSections) {

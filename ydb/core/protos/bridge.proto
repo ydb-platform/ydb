@@ -116,6 +116,21 @@ message TClusterStateDetails {
     // was started with), so that a notification of BSC delivered late can't finish the conversion following a rollback;
     // 0 for conversions started by older versions
     uint64 BscConversionId = 8;
+
+    // Tablets confirm their leases within the local pile (present while enabled), as long as their node holds the lease of
+    // the pile's grant, which distconf extends with beats confirmed by the config quorum; the config retiring the grant is
+    // applied only after its leases have run out. Groups changing so that some part of a granted pile can miss tablet
+    // blocks are retired by BSC blocking BridgeGroupFenceTabletId in them up to their generation first.
+    message TLocalGetBlock {
+        message TPile {
+            uint32 Epoch = 1; // generation of the storage config having granted it; 0 when the pile has no grant
+            // the cluster state generation since which the pile has been in data quorum; the group state made for older
+            // one may come from before BSC reset the parts of the pile, so it may trust the part that has missed blocks
+            uint64 MinGroupClusterStateGeneration = 2;
+        }
+        repeated TPile Piles = 1; // indexed by pile slot
+    }
+    TLocalGetBlock LocalGetBlock = 9;
 }
 
 // left in the storage config by the rollback of the bridged cluster to ordinary one

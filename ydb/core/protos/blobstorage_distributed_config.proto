@@ -175,6 +175,15 @@ message TEvNodeConfigGather {
             reserved 4;
             repeated TDrive SuccessfulDrives = 5;
             bool Commit = 6;
+
+            // leases of the grant from the beats the node has acknowledged may last this long after the reply (see
+            // TEvNodeConfigBeat); zero epoch stands for any grant (the node has restarted lately)
+            message TPileLeaseHorizon {
+                uint32 BridgePileId = 1;
+                uint32 Epoch = 2;
+                uint64 RemainingUs = 3;
+            }
+            repeated TPileLeaseHorizon PileLeaseHorizons = 7;
         }
         repeated TStatus Status = 1;
     }
@@ -544,6 +553,37 @@ message TEvNodeConfigInvokeOnRootResult {
         TBridgeRollbackStatus BridgeRollbackStatus = 16;
         TDataCenterStates AppliedDataCenterStates = 17; // DC policy acknowledged by BSC
     }
+}
+
+// Beat extending pile leases (see NBridge::PileLeaseDuration). The root sends it down the binding tree every period,
+// every node acknowledges it to its parent, and the beat acknowledged by the config quorum is confirmed with the next one;
+// static nodes relay it to their dynamic subscribers. Leases of the confirmed beat last until its stamp by the root plus
+// the lease duration; nodes know the stamp only by its lower bound in their own clock, the anchor.
+message TEvNodeConfigBeat {
+    message TGrant {
+        uint32 BridgePileId = 1;
+        uint32 Epoch = 2;
+    }
+    message TConfirmation {
+        uint64 Seq = 1; // the beat confirmed
+        repeated TGrant Grants = 2; // extended by it
+        // the recipient's acknowledgement the sender has got last, and the sender's time it has got it at minus the
+        // sender's anchor of the beat; the recipient's anchor is the time it has sent the acknowledgement minus this
+        uint64 AckCookie = 3;
+        sint64 AckDelayUs = 4;
+    }
+    uint64 Seq = 1; // the beat to acknowledge (nonzero within the tree)
+    uint64 RootConfigGeneration = 2; // of the storage config of the root
+    repeated TGrant Grants = 3; // the beat extends
+    TConfirmation Confirmation = 4;
+    fixed64 RootGuid = 5; // random per root process, so that acks relayed late don't count for beats of other roots
+}
+
+message TEvNodeConfigBeatAck {
+    uint64 Cookie = 1; // unique within the sender
+    uint64 Seq = 2; // the beat acknowledged by the nodes listed
+    repeated uint32 NodeIds = 3;
+    fixed64 RootGuid = 4; // of the beat
 }
 
 message TEvNodeWardenDynamicConfigSubscribe {

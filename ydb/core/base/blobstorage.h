@@ -682,6 +682,8 @@ struct TEvBlobStorage {
         EvNodeWardenStandbySealed,
         EvNodeWardenBlobDepotS3RouterReady,
         EvBridgeProxyReadLayouts,
+        EvNodeConfigBeat,
+        EvNodeConfigBeatAck,
 
         // Other
         EvRunActor = EvPut + 15 * 512,
@@ -1515,16 +1517,21 @@ struct TEvBlobStorage {
     {
         const ui64 TabletId;
         const TInstant Deadline;
+        // nonzero when the tablet confirms its leadership for a lease this long, counted from the moment the request was
+        // made; a bridged group may then confirm it within the local pile (see NBridge::MaxLocalLease)
+        TDuration LeaderLeaseDuration;
 
         TEvGetBlock(TCloneEventPolicy, const TEvGetBlock& origin)
             : TEvRequestCommon(CloneEventPolicy, origin)
             , TabletId(origin.TabletId)
             , Deadline(origin.Deadline)
+            , LeaderLeaseDuration(origin.LeaderLeaseDuration)
         {}
 
-        TEvGetBlock(ui64 tabletId, TInstant deadline)
+        TEvGetBlock(ui64 tabletId, TInstant deadline, TDuration leaderLeaseDuration = {})
             : TabletId(tabletId)
             , Deadline(deadline)
+            , LeaderLeaseDuration(leaderLeaseDuration)
         {}
 
         TString Print(bool /*isFull*/) const {

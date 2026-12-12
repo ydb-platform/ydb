@@ -12,28 +12,6 @@ namespace NKikimr::NStorage {
 
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-    static THashMap<TBridgePileId, THashMap<TString, std::tuple<ui32, ui32>>> PrepareStatusMap(
-            const NKikimrBlobStorage::TStorageConfig& config, TBridgePileId singleBridgePileId) {
-        THashMap<TBridgePileId, THashMap<TString, std::tuple<ui32, ui32>>> res;
-
-        if (singleBridgePileId) {
-            res.try_emplace(singleBridgePileId);
-        } else if (config.HasClusterState()) {
-            const auto& cs = config.GetClusterState();
-            for (size_t i = 0; i < cs.PerPileStateSize(); ++i) {
-                if (NBridge::PileStateTraits(cs.GetPerPileState(i)).RequiresConfigQuorum) {
-                    // this pile is part of config quorum, we need it to be connected
-                    res.try_emplace(TBridgePileId::FromPileIndex(i));
-                }
-            }
-        } else {
-            // default pile for non-bridged installations
-            res.try_emplace(TBridgePileId());
-        }
-
-        return res;
-    }
-
     static std::optional<bool> HasBootstrapNodeQuorum(const NKikimrBlobStorage::TStorageConfig& config,
                                                       const THashSet<TNodeIdentifier>& successfulNodes,
                                                       TStringStream *out) {
@@ -87,73 +65,125 @@ namespace NKikimr::NStorage {
 
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-    bool HasDiskQuorum(const NKikimrBlobStorage::TStorageConfig& config, std::span<TSuccessfulDisk> successful,
-            TBridgePileId singleBridgePileId, const TNodeWardenConfig& nwConfig, IOutputStream *out, const char *name) {
-        // prepare list of piles we want to examine
-        auto status = PrepareStatusMap(config, singleBridgePileId);
+    TDiskQuorumLayout::TDiskQuorumLayout(const NKikimrBlobStorage::TStorageConfig& config,
+            TBridgePileId singleBridgePileId, const TNodeWardenConfig& nwConfig) {
+        THashMap<TBridgePileId, size_t> pileIndexes;
+        auto addPile = [&](TBridgePileId bridgePileId) {
+            pileIndexes.emplace(bridgePileId, Piles.size());
+            Piles.push_back(bridgePileId);
+        };
+        if (singleBridgePileId) {
+            addPile(singleBridgePileId);
+        } else if (config.HasClusterState()) {
+            const auto& cs = config.GetClusterState();
+            for (size_t i = 0; i < cs.PerPileStateSize(); ++i) {
+                if (NBridge::PileStateTraits(cs.GetPerPileState(i)).RequiresConfigQuorum) {
+                    // this pile is part of config quorum, we need it to be connected
+                    addPile(TBridgePileId::FromPileIndex(i));
+                }
+            }
+        } else {
+            // default pile for non-bridged installations
+            addPile(TBridgePileId());
+        }
+
         // nodes of the config that is not a bridged one (or of the node that is not bridge-capable) are all in default
         // pile
         const auto registry = config.HasClusterState()
             ? GetPileRegistry(config, nwConfig.BridgeConfig.get())
             : std::nullopt;
 
-        // generate set of all required drives
-        THashMap<ui32, std::tuple<const NKikimrBlobStorage::TNodeIdentifier&, TBridgePileId, TNodeLocation>> nodeMap;
-        THashSet<std::tuple<ui32, TString>> allDrives; // only drives from mandatory piles
-        bool error = false;
+        THashMap<std::tuple<size_t, TString>, size_t> cellIndexes; // (pile index, datacenter) -> cell index
         EnumerateConfigDrives(config, 0, [&](const NKikimrBlobStorage::TNodeIdentifier& node, const auto& drive) {
             TNodeLocation location(node.GetLocation());
             const auto bridgePileId = ResolveNodePileId(registry, location);
             if (!bridgePileId) {
                 Y_DEBUG_ABORT_S("can't resolve bridge pile Location# " << location.ToString()); // config is inconsistent
-                error = true;
-            } else if (const auto it = status.find(*bridgePileId); it != status.end()) {
-                auto& [ok, err] = it->second[location.GetDataCenterId()];
-                ++err;
-                nodeMap.try_emplace(node.GetNodeId(), node, *bridgePileId, std::move(location));
-                allDrives.emplace(node.GetNodeId(), drive.GetPath());
+                Error = true;
+            } else if (const auto it = pileIndexes.find(*bridgePileId); it != pileIndexes.end()) {
+                const auto [jt, inserted] = cellIndexes.try_emplace(std::make_tuple(it->second,
+                    location.GetDataCenterId()), Cells.size());
+                if (inserted) {
+                    Cells.push_back({.PileIndex = it->second});
+                }
+                ++Cells[jt->second].Drives;
+                // the drive listed twice counts once when confirmed
+                Nodes.try_emplace(node.GetNodeId(), TNode{TNodeIdentifier(node), jt->second, {}})
+                    .first->second.Paths.insert(drive.GetPath());
             }
         });
-        if (error) {
+    }
+
+    TDiskQuorumLayout::TCounts TDiskQuorumLayout::MakeCounts() const {
+        return TCounts(Cells.size());
+    }
+
+    void TDiskQuorumLayout::AddNode(ui32 nodeId, TCounts& counts) const {
+        if (const auto it = Nodes.find(nodeId); it != Nodes.end()) {
+            counts[it->second.CellIndex] += it->second.Paths.size();
+        }
+    }
+
+    void TDiskQuorumLayout::AddDrive(const TNodeIdentifier& node, const TString& path,
+            THashSet<std::tuple<ui32, TString>>& counted, TCounts& counts) const {
+        if (const auto it = Nodes.find(node.NodeId()); it != Nodes.end() && node == it->second.Identifier &&
+                it->second.Paths.contains(path) && counted.emplace(node.NodeId(), path).second) {
+            ++counts[it->second.CellIndex];
+        }
+    }
+
+    bool TDiskQuorumLayout::HasQuorum(const TCounts& counts, std::optional<TBridgePileId> pile, IOutputStream *out,
+            const char *name) const {
+        if (Error || (pile && std::ranges::find(Piles, *pile) == Piles.end())) {
             return false;
         }
-
-        // process responses
-        for (const auto& [node, path, guid] : successful) {
-            if (const auto it = nodeMap.find(node.NodeId()); it != nodeMap.end()) {
-                const auto& [identifier, bridgePileId, location] = it->second;
-                if (node == TNodeIdentifier(identifier) && allDrives.erase(std::make_tuple(it->first, path))) {
-                    auto& [ok, err] = status[bridgePileId][location.GetDataCenterId()];
-                    Y_ABORT_UNLESS(err);
-                    ++ok;
-                    --err;
-                }
+        for (size_t pileIndex = 0; pileIndex < Piles.size(); ++pileIndex) {
+            if (pile && Piles[pileIndex] != *pile) {
+                continue;
             }
-        }
-
-        // calculate number of good and bad datacenters
-        for (const auto& [bridgePileId, pileStatus] : status) {
+            // strict datacenter majority
             ui32 ok = 0;
             ui32 err = 0;
-            for (const auto& [_, value] : pileStatus) {
-                const auto [dcOk, dcErr] = value;
-                ++(dcOk > dcErr ? ok : err);
+            for (size_t i = 0; i < Cells.size(); ++i) {
+                if (Cells[i].PileIndex == pileIndex) {
+                    ++(counts[i] * 2 > Cells[i].Drives ? ok : err);
+                }
             }
-
-            // strict datacenter majority
             if (ok <= err) {
                 if (out) {
-                    *out << ' ' << name << ":no-quorum:" << bridgePileId;
-                    for (const auto& [_, value] : pileStatus) {
-                        const auto [dcOk, dcErr] = value;
-                        *out << ':' << dcOk << '/' << dcOk + dcErr;
+                    *out << ' ' << name << ":no-quorum:" << Piles[pileIndex];
+                    for (size_t i = 0; i < Cells.size(); ++i) {
+                        if (Cells[i].PileIndex == pileIndex) {
+                            *out << ':' << counts[i] << '/' << Cells[i].Drives;
+                        }
                     }
                 }
                 return false;
             }
         }
-
         return true;
+    }
+
+    bool HasDiskQuorum(const NKikimrBlobStorage::TStorageConfig& config, std::span<TSuccessfulDisk> successful,
+            TBridgePileId singleBridgePileId, const TNodeWardenConfig& nwConfig, IOutputStream *out, const char *name) {
+        const TDiskQuorumLayout layout(config, singleBridgePileId, nwConfig);
+        auto counts = layout.MakeCounts();
+        THashSet<std::tuple<ui32, TString>> counted;
+        for (const auto& [node, path, guid] : successful) {
+            layout.AddDrive(node, path, counted, counts);
+        }
+        return layout.HasQuorum(counts, std::nullopt, out, name);
+    }
+
+    bool HasDiskQuorumInAnyPile(const NKikimrBlobStorage::TStorageConfig& config, std::span<TSuccessfulDisk> successful,
+            const TNodeWardenConfig& nwConfig) {
+        const TDiskQuorumLayout layout(config, TBridgePileId(), nwConfig);
+        auto counts = layout.MakeCounts();
+        THashSet<std::tuple<ui32, TString>> counted;
+        for (const auto& [node, path, guid] : successful) {
+            layout.AddDrive(node, path, counted, counts);
+        }
+        return std::ranges::any_of(layout.GetPiles(), [&](TBridgePileId pile) { return layout.HasQuorum(counts, pile); });
     }
 
     std::optional<bool> HasStorageQuorum(const NKikimrBlobStorage::TStorageConfig& config, std::span<TSuccessfulDisk> successful,

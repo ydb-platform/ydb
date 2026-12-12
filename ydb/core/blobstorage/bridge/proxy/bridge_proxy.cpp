@@ -2,6 +2,7 @@
 #include "bridge_proxy_counters.h"
 
 #include <ydb/core/base/counters.h>
+#include <ydb/core/base/tabletid.h>
 #include <ydb/core/blobstorage/bridge/keep_check.h>
 #include <ydb/core/blobstorage/dsproxy/dsproxy.h>
 #include <ydb/core/blobstorage/nodewarden/node_warden_events.h>
@@ -58,6 +59,77 @@ namespace NKikimr {
                 }
                 PassAway();
             }
+        };
+
+        struct TEvLocalLeaseConfirmed : TEventLocal<TEvLocalLeaseConfirmed, EventSpaceBegin(TEvents::ES_PRIVATE) + 1> {
+            std::optional<ui32> BlockedGeneration; // none when the request is to be handled the usual way
+
+            explicit TEvLocalLeaseConfirmed(std::optional<ui32> blockedGeneration)
+                : BlockedGeneration(blockedGeneration)
+            {}
+        };
+
+        // Confirms the lease of the tablet leader with its block in the part of the group in the local pile, as long as the
+        // group has not been fenced (see NBridge::MaxLocalLease); every read starts after the lease does. The bridge proxy
+        // holding the request gets the outcome; any doubt makes it handle the request the usual way.
+        class TLocalLeaseConfirmationActor : public TActorBootstrapped<TLocalLeaseConfirmationActor> {
+        public:
+            struct TParams {
+                TActorId BridgeProxyId;
+                ui64 TabletId;
+                TInstant Deadline;
+                ui32 GroupGeneration; // of the bridged group, retired by its fence
+                TGroupId PartGroupId;
+                ui32 PartGeneration;
+            };
+
+        private:
+            enum EQuery : ui64 { Tablet, GroupFence, NumQueries };
+
+            const TParams Params;
+            std::array<ui32, NumQueries> Blocked = {};
+            ui32 Pending = NumQueries;
+
+        public:
+            TLocalLeaseConfirmationActor(const TParams& params)
+                : Params(params)
+            {}
+
+            void Bootstrap() {
+                auto query = [&](EQuery query, ui64 tabletId) {
+                    auto ev = std::make_unique<TEvBlobStorage::TEvGetBlock>(tabletId, Params.Deadline);
+                    ev->ForceGroupGeneration = Params.PartGeneration; // the part as this group state knows it, or RACE
+                    ev->IsProxySubrequest = true;
+                    SendToBSProxy(SelfId(), Params.PartGroupId, ev.release(), query);
+                };
+                query(Tablet, Params.TabletId);
+                query(GroupFence, BridgeGroupFenceTabletId);
+                Become(&TThis::StateFunc);
+            }
+
+            void Handle(TEvBlobStorage::TEvGetBlockResult::TPtr ev) {
+                const auto& msg = *ev->Get();
+                if (msg.Status != NKikimrProto::OK) {
+                    return Finish(std::nullopt);
+                }
+                Blocked[ev->Cookie] = msg.BlockedGeneration;
+                if (--Pending) {
+                    return;
+                } else if (Params.GroupGeneration <= Blocked[GroupFence]) {
+                    return Finish(std::nullopt);
+                }
+                Finish(Blocked[Tablet]);
+            }
+
+            void Finish(std::optional<ui32> blockedGeneration) {
+                Send(Params.BridgeProxyId, new TEvLocalLeaseConfirmed(blockedGeneration));
+                PassAway();
+            }
+
+            STRICT_STFUNC(StateFunc,
+                hFunc(TEvBlobStorage::TEvGetBlockResult, Handle)
+                cFunc(TEvents::TSystem::Poison, PassAway) // the bridge proxy has answered the request
+            )
         };
     }
 
@@ -1275,6 +1347,14 @@ namespace NKikimr {
         TBridgeInfo::TPtr BridgeInfo;
         bool NotCapableReported = false;
 
+        std::optional<NBridge::TLocalLeaseGrant> LocalLeaseGrant; // of the local pile
+        struct TLocalConfirmation {
+            std::unique_ptr<IEventHandle> Request;
+            std::optional<TDuration> RoutingBudget;
+        };
+        THashMap<TActorId, TLocalConfirmation> LocalConfirmations; // by the actor confirming
+        bool SkipLocalConfirmation = false; // set while the request that has failed it is handled anew
+
         std::deque<std::unique_ptr<IEventHandle>> PendingQ;
         // the proxy has been waiting for the first storage config for too long, as the DS proxy waiting for its
         // configuration does, and it answers requests with error until it gets the config
@@ -1462,6 +1542,12 @@ namespace NKikimr {
         void Handle(TEvNodeWardenStorageConfig::TPtr ev) {
             StorageConfig = std::move(ev->Get()->Config);
             const TBridgeInfo::TPtr prevBridgeInfo = std::exchange(BridgeInfo, std::move(ev->Get()->BridgeInfo));
+            LocalLeaseGrant.reset();
+            const auto *pile = BridgeInfo ? BridgeInfo->SelfNodePile : nullptr;
+            if (const auto *grant = StorageConfig && pile && pile->Type == NKikimrBridge::REGULAR
+                    ? NBridge::GetLocalLeaseGrant(*StorageConfig, pile->BridgePileId) : nullptr) {
+                LocalLeaseGrant = *grant;
+            }
             RetryPending(PendingForClusterState);
             // Only departures from data quorum can invalidate a required subrequest.
             const bool pileLeftDataQuorum = prevBridgeInfo && std::ranges::any_of(prevBridgeInfo->Piles, [&](const auto& pile) {
@@ -1609,6 +1695,10 @@ namespace NKikimr {
                 }
             }
             RequestsInFlight.clear();
+            for (auto& [actorId, item] : std::exchange(LocalConfirmations, {})) {
+                ReplyWithError(*item.Request, errorReason);
+                Send(actorId, new TEvents::TEvPoison);
+            }
             for (auto *queue : {&PendingForNextGeneration, &PendingForClusterState}) {
                 for (auto& [deadline, ev] : std::exchange(*queue, {})) {
                     ReplyWithError(*ev, errorReason);
@@ -1675,6 +1765,56 @@ namespace NKikimr {
                 ev.Cookie, nullptr, std::move(ev.TraceId)));
         }
 
+        // the lease of the tablet leader is confirmed within the local pile when its node holds the lease of the pile and
+        // its part of the group gets every block
+        bool ConfirmLeaseLocally(TEvBlobStorage::TEvGetBlock::TPtr& ev, const NKikimrBridge::TGroupState& state,
+                TBridgePileId authorityPileId, std::optional<TDuration> routingBudget) {
+            const auto& msg = *ev->Get();
+            const auto *pile = BridgeInfo->SelfNodePile;
+            if (SkipLocalConfirmation || !msg.LeaderLeaseDuration || NBridge::MaxLocalLease < msg.LeaderLeaseDuration ||
+                    !LocalLeaseGrant || !pile || !BridgeInfo->PileLease ||
+                    !BridgeInfo->PileLease->Holds(LocalLeaseGrant->GetEpoch(), TActivationContext::Monotonic()) ||
+                    authorityPileId || Info->DecommitStatus != NKikimrBlobStorage::TGroupDecommitStatus::NONE ||
+                    !PartHoldsEverything(state, *pile, authorityPileId) ||
+                    // the group state made before BSC reset the parts of the pile may trust the one missing blocks
+                    (IsDynamicGroup(GroupId) && state.GetClusterStateGeneration() <
+                        LocalLeaseGrant->GetMinGroupClusterStateGeneration())) {
+                return false;
+            }
+            const auto *part = NBridge::GetGroupPile(state, pile->BridgePileId);
+            const TActorId actorId = Register(new TLocalLeaseConfirmationActor({
+                .BridgeProxyId = SelfId(),
+                .TabletId = msg.TabletId,
+                .Deadline = msg.Deadline,
+                .GroupGeneration = Info->GroupGeneration,
+                .PartGroupId = TGroupId::FromProto(part, &NKikimrBridge::TGroupState::TPile::GetGroupId),
+                .PartGeneration = part->GetGroupGeneration(),
+            }));
+            LocalConfirmations.emplace(actorId, TLocalConfirmation{
+                .Request = std::unique_ptr<IEventHandle>(ev.Release()),
+                .RoutingBudget = routingBudget,
+            });
+            return true;
+        }
+
+        void Handle(TEvLocalLeaseConfirmed::TPtr ev) {
+            const auto it = LocalConfirmations.find(ev->Sender);
+            if (it == LocalConfirmations.end()) {
+                return; // the request has been answered already
+            }
+            auto [request, routingBudget] = std::move(it->second);
+            LocalConfirmations.erase(it);
+            if (const auto& blocked = ev->Get()->BlockedGeneration) {
+                const auto& msg = *request->Get<TEvBlobStorage::TEvGetBlock>();
+                SendReply(*request->GetBase(), request->Sender, request->Cookie,
+                    std::make_unique<TEvBlobStorage::TEvGetBlockResult>(NKikimrProto::OK, msg.TabletId, *blocked));
+            } else {
+                SkipLocalConfirmation = true;
+                Redispatch(std::move(request), routingBudget);
+                SkipLocalConfirmation = false;
+            }
+        }
+
         template<typename TEvent>
         void HandleProxyRequest(TAutoPtr<TEventHandle<TEvent>>& ev, std::optional<TDuration> routingBudget = {}) {
             if (Passthrough) {
@@ -1735,6 +1875,11 @@ namespace NKikimr {
 
             // decide which piles get the request with the group state and the cluster state we have now
             const TBridgePileId authorityPileId = NBridge::GetAuthorityPileId(state);
+            if constexpr (std::is_same_v<TEvent, TEvBlobStorage::TEvGetBlock>) {
+                if (ConfirmLeaseLocally(ev, state, authorityPileId, routingBudget)) {
+                    return;
+                }
+            }
             std::vector<std::tuple<TBridgePileId, std::unique_ptr<IEventBase>>> subrequests;
             std::vector<TBridgePileId> deferredGetPiles;
             std::vector<std::tuple<TBridgePileId, std::unique_ptr<IEventBase>>> backgroundWrites;
@@ -2558,6 +2703,7 @@ namespace NKikimr {
             hFunc(TEvBridgeProxyReadLayouts, Handle)
             hFunc(NStorage::TEvNodeWardenStandbySeal, Handle)
             hFunc(TEvCheckPendingRequests, Handle)
+            hFunc(TEvLocalLeaseConfirmed, Handle)
             cFunc(TEvents::TSystem::Poison, PassAway)
             IgnoreFunc(TEvents::TEvWakeup) // the last tick from waiting for initial configuration
         )

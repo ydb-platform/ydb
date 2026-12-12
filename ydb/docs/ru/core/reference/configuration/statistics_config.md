@@ -52,6 +52,17 @@
 
 ## Пример конфигурации
 
+{% if feature_flags.enable_background_analyze_change_ratio == false %}
+Чтобы проверить эту возможность, включите оба флага в конфигурации тестового кластера.
+
+```yaml
+feature_flags:
+  enable_column_statistics: true
+  enable_background_analyze_change_ratio: true
+```
+
+{% endif %}
+
 Включить фоновый сбор статистики с порогом изменений 20%:
 
 ```yaml

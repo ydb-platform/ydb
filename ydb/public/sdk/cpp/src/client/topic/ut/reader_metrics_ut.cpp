@@ -15,10 +15,12 @@
 
 #include <util/generic/serialized_enum.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -431,6 +433,119 @@ void CheckRegistryThreads(const std::string& testCaseName, bool inlineExecutor) 
     UNIT_ASSERT(!threads.contains(std::this_thread::get_id()));
     UNIT_ASSERT_VALUES_EQUAL(log.GetCompletionThreadCalls(), 0u);
 }
+
+constexpr std::string_view DurationMetric = "test.duration";
+constexpr std::string_view DurationDescription = "Test durations";
+// The histogram's own labels, unlike the owner's base labels UnitTopicLabels.
+const NMetrics::TLabels DurationLabels{{"topic", UnitTopic}, {"outcome", "ok"}};
+
+// Registers the histograms of the duration tests. The first `Throws` registrations throw; after them, with
+// `Refuse`, registration returns null. A returned handle forwards to the fake histogram and reports what it
+// recorded, on which thread, and its destruction; its first `RecordManyThrows` calls throw after recording.
+// The test sets `Throws`, `Refuse` and `RecordManyThrows` before the exporter starts and reads the rest in
+// Wait() or after the exporter stopped.
+class TDurationRegistry final : public TFakeMetricRegistry {
+public:
+    struct TRegistration {
+        std::vector<double> Buckets;
+        NMetrics::TLabels Labels;
+        std::string Description;
+        std::string Unit;
+        std::thread::id Thread;
+    };
+
+    std::shared_ptr<NMetrics::IHistogram> Histogram(const std::string& name, const std::vector<double>& buckets,
+        const NMetrics::TLabels& labels, const std::string& description, const std::string& unit) override
+    {
+        std::lock_guard guard(Lock);
+        Registrations.push_back({.Buckets = buckets, .Labels = labels, .Description = description, .Unit = unit,
+            .Thread = std::this_thread::get_id()});
+        Changed.notify_all();
+        if (Registrations.size() <= Throws) {
+            throw std::runtime_error("registration failed");
+        }
+        if (Refuse) {
+            return nullptr;
+        }
+        return std::make_shared<THandle>(TFakeMetricRegistry::Histogram(name, buckets, labels, description, unit), *this);
+    }
+
+    // False when `predicate` does not hold within 30 s; it runs under the registry's lock.
+    bool Wait(const std::function<bool()>& predicate) {
+        std::unique_lock lock(Lock);
+        return Changed.wait_for(lock, std::chrono::seconds(30), predicate);
+    }
+
+    size_t Throws = 0;
+    bool Refuse = false;
+    size_t RecordManyThrows = 0;
+    std::vector<TRegistration> Registrations;
+    size_t Recorded = 0;
+    size_t LargestRecord = 0; // the most values one RecordMany() call got
+    std::vector<std::thread::id> RecordThreads;
+    std::thread::id ReleaseThread;
+
+private:
+    class THandle final : public NMetrics::IHistogram {
+    public:
+        THandle(std::shared_ptr<NMetrics::IHistogram> histogram, TDurationRegistry& registry)
+            : Histogram(std::move(histogram))
+            , Registry(registry)
+        {}
+
+        ~THandle() override {
+            std::lock_guard guard(Registry.Lock);
+            Registry.ReleaseThread = std::this_thread::get_id();
+        }
+
+        void Record(double value) override {
+            RecordMany({value});
+        }
+
+        void RecordMany(const std::vector<double>& values) override {
+            Histogram->RecordMany(values);
+            std::lock_guard guard(Registry.Lock);
+            Registry.Recorded += values.size();
+            Registry.LargestRecord = std::max(Registry.LargestRecord, values.size());
+            Registry.RecordThreads.push_back(std::this_thread::get_id());
+            Registry.Changed.notify_all();
+            if (Registry.RecordThreads.size() <= Registry.RecordManyThrows) {
+                throw std::runtime_error("RecordMany failed");
+            }
+        }
+
+    private:
+        const std::shared_ptr<NMetrics::IHistogram> Histogram;
+        TDurationRegistry& Registry;
+    };
+
+    std::mutex Lock;
+    std::condition_variable Changed;
+};
+
+// A duration histogram under DurationLabels, on a reader state of its own exporter. The exporter stops
+// before the histogram goes away.
+struct TDurationState {
+    explicit TDurationState(std::shared_ptr<TDurationRegistry> registry)
+        : Registry(std::move(registry))
+        , State(Registry)
+    {}
+
+    ~TDurationState() {
+        State.Exporter->Stop();
+    }
+
+    std::vector<double> Exported() const {
+        const auto histogram = Registry->GetHistogram(std::string(DurationMetric), DurationLabels);
+        UNIT_ASSERT(histogram);
+        return histogram->GetValues();
+    }
+
+    const std::shared_ptr<TDurationRegistry> Registry;
+    TReaderState State;
+    const std::shared_ptr<TReaderMetrics> Metrics = TReaderMetrics::Create(State.Exporter, State.Registry, UnitTopicLabels);
+    TTopicMetricsSource::TDurationHistogram Histogram{*Metrics, DurationLabels, DurationMetric, DurationDescription};
+};
 
 } // namespace
 
@@ -1464,6 +1579,150 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
 
     Y_UNIT_TEST(RegistryIsNeverCalledOnDriverThreadsWithInlineExecutor) {
         CheckRegistryThreads(TEST_CASE_NAME, true);
+    }
+}
+
+Y_UNIT_TEST_SUITE(TopicDurationHistogram) {
+    Y_UNIT_TEST(PublishesSecondsOnTheExportThread) {
+        auto registry = std::make_shared<TDurationRegistry>();
+        TDurationState state(registry);
+        state.State.Exporter->Start();
+
+        state.Histogram.Record(0.25);
+        UNIT_ASSERT(registry->Wait([&] { return registry->Recorded == 1; }));
+        std::thread recorder([&] { state.Histogram.Record(4.0); });
+        const auto recorderThread = recorder.get_id();
+        recorder.join();
+        UNIT_ASSERT(registry->Wait([&] { return registry->Recorded == 2; }));
+        state.State.Exporter->Stop();
+
+        UNIT_ASSERT_VALUES_EQUAL(registry->Registrations.size(), 1u);
+        const auto& registration = registry->Registrations.front();
+        UNIT_ASSERT(registration.Buckets == (std::vector<double>{0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 10}));
+        UNIT_ASSERT(registration.Labels == DurationLabels);
+        UNIT_ASSERT_VALUES_EQUAL(registration.Description, std::string(DurationDescription));
+        UNIT_ASSERT_VALUES_EQUAL(registration.Unit, "s");
+        UNIT_ASSERT(state.Exported() == (std::vector<double>{0.25, 4.0}));
+        auto threads = registry->RecordThreads;
+        threads.push_back(registration.Thread);
+        for (const auto thread : threads) {
+            UNIT_ASSERT(thread != std::this_thread::get_id());
+            UNIT_ASSERT(thread != recorderThread);
+        }
+    }
+
+    Y_UNIT_TEST(NullRegistrationIsAPermanentRefusal) {
+        auto registry = std::make_shared<TDurationRegistry>();
+        registry->Refuse = true;
+        TDurationState state(registry);
+        state.State.Exporter->Start();
+
+        state.Histogram.Record(1.0);
+        UNIT_ASSERT(registry->Wait([&] { return registry->Registrations.size() == 1; }));
+        state.Histogram.Record(2.0);
+        state.State.Exporter->Stop(); // the last pass visits the node again
+
+        UNIT_ASSERT_VALUES_EQUAL(registry->Registrations.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(registry->Recorded, 0u);
+    }
+
+    Y_UNIT_TEST(ThrownRegistrationIsRetriedNextCycleWithItsSamples) {
+        auto registry = std::make_shared<TDurationRegistry>();
+        registry->Throws = 1;
+        TDurationState state(registry);
+        state.State.Exporter->Start();
+
+        state.Histogram.Record(1.5);
+        UNIT_ASSERT(registry->Wait([&] { return registry->Recorded == 1; }));
+        state.State.Exporter->Stop();
+
+        UNIT_ASSERT_VALUES_EQUAL(registry->Registrations.size(), 2u);
+        UNIT_ASSERT(state.Exported() == std::vector<double>{1.5});
+    }
+
+    Y_UNIT_TEST(PendingSamplesAreOfferedWithinTheTurnBudget) {
+        auto registry = std::make_shared<TDurationRegistry>();
+        TDurationState state(registry);
+        for (int i = 0; i < 16'385; ++i) {
+            state.Histogram.Record(0.5);
+        }
+        state.State.Exporter->Start();
+
+        UNIT_ASSERT(registry->Wait([&] { return registry->Recorded == 16'384; }));
+        state.State.Exporter->Stop();
+
+        UNIT_ASSERT_VALUES_EQUAL(registry->Recorded, 16'384u);
+        UNIT_ASSERT_VALUES_EQUAL(registry->LargestRecord, TMetricExporter::WorkPerTurn);
+        // The registration takes one unit of the first turn: 1023 values, 15 full turns, and the last one.
+        UNIT_ASSERT_VALUES_EQUAL(registry->RecordThreads.size(), 17u);
+    }
+
+    Y_UNIT_TEST(BatchIsRecordedUpToTheCap) {
+        auto registry = std::make_shared<TDurationRegistry>();
+        TDurationState state(registry);
+        state.Histogram.Record(std::vector<double>(16'383, 0.5));
+        state.Histogram.Record(std::vector<double>{1.0, 2.0});
+        state.State.Exporter->Start();
+
+        UNIT_ASSERT(registry->Wait([&] { return registry->Recorded == 16'384; }));
+        state.State.Exporter->Stop();
+
+        const auto exported = state.Exported();
+        UNIT_ASSERT_VALUES_EQUAL(exported.size(), 16'384u);
+        UNIT_ASSERT_VALUES_EQUAL(exported.back(), 1.0);
+    }
+
+    Y_UNIT_TEST(FinalPassRegistrationThrowDropsTheBatch) {
+        auto registry = std::make_shared<TDurationRegistry>();
+        registry->Throws = std::numeric_limits<size_t>::max();
+        TDurationState state(registry);
+        state.Histogram.Record(1.0);
+        state.State.Exporter->Start();
+        state.State.Exporter->Stop(); // the last pass registers once more, and that throws too
+
+        UNIT_ASSERT(!registry->Registrations.empty());
+        UNIT_ASSERT_VALUES_EQUAL(registry->Recorded, 0u);
+    }
+
+    Y_UNIT_TEST(ThrownRecordManyIsNotOfferedAgain) {
+        auto registry = std::make_shared<TDurationRegistry>();
+        registry->RecordManyThrows = 1;
+        TDurationState state(registry);
+        state.State.Exporter->Start();
+
+        state.Histogram.Record(1.0);
+        UNIT_ASSERT(registry->Wait([&] { return registry->Recorded == 1; }));
+        state.Histogram.Record(2.0);
+        UNIT_ASSERT(registry->Wait([&] { return registry->Recorded == 2; }));
+        state.State.Exporter->Stop();
+
+        UNIT_ASSERT(state.Exported() == (std::vector<double>{1.0, 2.0}));
+    }
+
+    Y_UNIT_TEST(FinalPassTakesSamplesRecordedBehindAWaitingBatch) {
+        auto registry = std::make_shared<TDurationRegistry>();
+        registry->Throws = 1;
+        TDurationState state(registry);
+        state.Histogram.Record(1.0);
+        state.State.Exporter->Start();
+        UNIT_ASSERT(registry->Wait([&] { return registry->Registrations.size() == 1; })); // the batch waits for a retry
+        state.Histogram.Record(2.0);
+        state.State.Exporter->Stop();
+
+        UNIT_ASSERT(state.Exported() == (std::vector<double>{1.0, 2.0}));
+    }
+
+    Y_UNIT_TEST(StopReleasesTheHandleOnTheExportThread) {
+        auto registry = std::make_shared<TDurationRegistry>();
+        TDurationState state(registry);
+        state.State.Exporter->Start();
+
+        state.Histogram.Record(1.0);
+        UNIT_ASSERT(registry->Wait([&] { return registry->Recorded == 1; }));
+        state.State.Exporter->Stop();
+
+        UNIT_ASSERT(registry->ReleaseThread != std::thread::id{});
+        UNIT_ASSERT(registry->ReleaseThread != std::this_thread::get_id());
     }
 }
 

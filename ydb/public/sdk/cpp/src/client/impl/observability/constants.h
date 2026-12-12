@@ -140,6 +140,14 @@ inline constexpr std::string_view kTopicReaderCommitAcknowledged = "ydb.topic.re
 inline constexpr std::string_view kTopicReaderReceivedBytes = "ydb.topic.reader.received.bytes";
 inline constexpr std::string_view kTopicReaderSessionErrors = "ydb.topic.reader.session.errors";
 
+// Topic writer instruments.
+inline constexpr std::string_view kTopicWriterSendingMessages = "ydb.topic.writer.sending.messages";
+inline constexpr std::string_view kTopicWriterSendingBytes    = "ydb.topic.writer.sending.bytes";
+inline constexpr std::string_view kTopicWriterWrittenMessages = "ydb.topic.writer.written.messages";
+inline constexpr std::string_view kTopicWriterSessionErrors   = "ydb.topic.writer.session.errors";
+inline constexpr std::string_view kTopicWriterCompressionDuration = "ydb.topic.writer.compression.duration";
+inline constexpr std::string_view kTopicWriterMessageProcessingDuration = "ydb.topic.writer.message.processing.duration";
+
 } // namespace MetricName
 
 // ---------------------------------------------------------------------------
@@ -160,6 +168,15 @@ inline constexpr std::string_view kTopicReaderReceivedBytes =
     "The number of bytes reported by received Topic read responses.";
 inline constexpr std::string_view kTopicReaderSessionErrors =
     "The number of Topic reader stream errors that lead to recovery or termination.";
+
+inline constexpr std::string_view kTopicWriterSendingMessages = "Messages accepted by the Topic writer";
+inline constexpr std::string_view kTopicWriterSendingBytes = "Uncompressed body bytes accepted by the Topic writer";
+inline constexpr std::string_view kTopicWriterWrittenMessages = "Messages acknowledged by the Topic writer";
+inline constexpr std::string_view kTopicWriterSessionErrors = "Topic writer session errors by recovery decision";
+inline constexpr std::string_view kTopicWriterMessageProcessingDuration =
+    "Seconds from Topic writer admission until the message's compressed block is ready to send or its codec call fails, for each message written with Write when the writer's codec is not RAW.";
+inline constexpr std::string_view kTopicWriterCompressionDuration =
+    "Seconds inside one Topic writer codec call, excluding compression executor queue wait.";
 
 } // namespace MetricDescription
 
@@ -198,6 +215,10 @@ inline constexpr std::string_view kDatabase   = "database";
 inline constexpr std::string_view kTopic      = "topic";
 inline constexpr std::string_view kConsumer   = "consumer";
 inline constexpr std::string_view kReaderName = "reader.name";
+inline constexpr std::string_view kWriterName = "writer.name";
+
+inline constexpr std::string_view kCodec = "codec";
+inline constexpr std::string_view kOutcome = "outcome";
 
 inline constexpr std::string_view kRetryDecision = "retry_decision";
 inline constexpr std::string_view kStatusCode = "status_code";

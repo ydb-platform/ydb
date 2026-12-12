@@ -60,6 +60,7 @@
 #include <library/cpp/cache/cache.h>
 #include <library/cpp/random_provider/random_provider.h>
 #include <library/cpp/time_provider/time_provider.h>
+#include <ydb/core/protos/config.pb.h>
 
 namespace NKikimr::NKqp {
 

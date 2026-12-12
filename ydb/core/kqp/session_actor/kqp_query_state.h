@@ -31,6 +31,10 @@
 #include <map>
 #include <memory>
 
+namespace NKikimrConfig {
+    class TQueryServiceConfig;
+} // namespace NKikimrConfig
+
 namespace NKikimr {
 
 namespace NKqp {

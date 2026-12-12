@@ -6,8 +6,8 @@
 
 #include <ydb/core/base/events.h>
 #include <ydb/core/protos/blockstore_config.pb.h>
+#include <ydb/core/protos/describe_scheme_result.pb.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
-#include <ydb/core/protos/flat_tx_scheme.pb.h>
 
 #include <ydb/library/actors/core/actorid.h>
 

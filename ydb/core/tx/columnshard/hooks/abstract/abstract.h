@@ -18,6 +18,7 @@
 #include <util/generic/singleton.h>
 
 #include <memory>
+#include <ydb/core/protos/config.pb.h>
 
 namespace NKikimr::NColumnShard {
 class TTiersManager;

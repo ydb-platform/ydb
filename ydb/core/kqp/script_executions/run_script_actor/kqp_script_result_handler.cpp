@@ -30,6 +30,7 @@
 #include <queue>
 #include <utility>
 #include <vector>
+#include <ydb/core/protos/config.pb.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_EXECUTER
 

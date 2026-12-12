@@ -10,6 +10,7 @@
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/public/api/protos/ydb_status_codes.pb.h>
 #include <ydb/public/api/protos/draft/persqueue_error_codes.pb.h> // double check
+#include <ydb/public/api/protos/ydb_issue_message.pb.h>
 
 // Forward declarations for SetBatchSourceId
 namespace Ydb::PersQueue::V1 {

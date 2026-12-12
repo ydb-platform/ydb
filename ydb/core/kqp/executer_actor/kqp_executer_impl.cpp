@@ -4,6 +4,7 @@
 #include <ydb/library/yql/dq/runtime/dq_transport.h>
 #include <ydb/library/actors/core/log.h>
 #include <yql/essentials/minikql/runtime_settings/runtime_settings.h>
+#include <ydb/core/protos/config.pb.h>
 
 namespace NKikimr {
 namespace NKqp {

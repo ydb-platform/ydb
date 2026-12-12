@@ -13,6 +13,10 @@
 #include <util/generic/vector.h>
 
 namespace NKikimrConfig {
+    class TAppConfig;
+} // namespace NKikimrConfig
+
+namespace NKikimrConfig {
 class TAppConfig;
 }
 

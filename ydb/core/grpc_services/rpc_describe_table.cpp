@@ -27,6 +27,7 @@ using TEvDescribeTableRequest = TGrpcRequestOperationCall<Ydb::Table::DescribeTa
 class TDescribeTableRPC : public TRpcSchemeRequestActor<TDescribeTableRPC, TEvDescribeTableRequest> {
     using TBase = TRpcSchemeRequestActor<TDescribeTableRPC, TEvDescribeTableRequest>;
 
+    TString LogicalPath;
     const TString TablePath;
     TString OverrideName;
     NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult::TPtr PendingDescribeResult;
@@ -51,7 +52,7 @@ class TDescribeTableRPC : public TRpcSchemeRequestActor<TDescribeTableRPC, TEvDe
 public:
     TDescribeTableRPC(IRequestOpCtx* msg)
         : TBase(msg)
-        , TablePath(Request_->NormalizePath(GetProtoRequest()->path()))
+        , TablePath(Request_->NormalizePath(GetProtoRequest()->path(), {}, &LogicalPath))
     {}
 
     void Bootstrap(const TActorContext &ctx) {
@@ -147,7 +148,7 @@ private:
                     selfEntry->set_name(OverrideName);
                 }
                 if (TablePath != GetProtoRequest()->path()) {
-                    const auto parts = NKikimr::SplitPath(TString{GetProtoRequest()->path()});
+                    const auto parts = NKikimr::SplitPath(LogicalPath);
                     selfEntry->set_name(parts.empty() ? TString("/") : parts.back());
                 }
 

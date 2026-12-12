@@ -35,7 +35,7 @@ public:
 
     void Bootstrap(const TActorContext &ctx) {
         TBase::Bootstrap(ctx);
-        Path = this->Request_->NormalizePath(this->GetProtoRequest()->path());
+        Path = this->Request_->NormalizePath(this->GetProtoRequest()->path(), {}, &LogicalPath);
         ResolvePath(ctx);
     }
 
@@ -132,7 +132,7 @@ private:
                 }
                 const auto& requestedPath = this->GetProtoRequest()->path();
                 if (Path != requestedPath) {
-                    const auto parts = NKikimr::SplitPath(TString{requestedPath});
+                    const auto parts = NKikimr::SplitPath(LogicalPath);
                     result.mutable_self()->set_name(parts.empty() ? TString("/") : parts.back());
                 }
                 if constexpr (ListChildren) {
@@ -188,6 +188,7 @@ private:
     }
 
 private:
+    TString LogicalPath;
     TString Path;
     TMaybe<TString> OverrideName;
 };

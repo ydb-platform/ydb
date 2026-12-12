@@ -249,7 +249,7 @@ public:
             }
 
             auto it = Self->PathsById.find(operationInfo.TablePathId);
-            if (it == Self->PathsById.end() || it->second->PathState != NKikimrSchemeOp::EPathStateCopying) {
+            if (it == Self->PathsById.end() || Self->TxIdToSetColumnConstraintOperations.contains(it->second->LastTxId)) {
                 return false;
             }
 
@@ -258,6 +258,7 @@ public:
                 {"txId", copyTxId},
                 {"buildId", BuildId},
             );
+            Self->TxIdToSetColumnConstraintOperations.erase(txId);
             operationInfo.DependencyTxIds.insert(copyTxId);
             Self->TxIdToDependentSetColumnConstraint[copyTxId].insert(BuildId);
             Send(Self->SelfId(), MakeHolder<TEvSchemeShard::TEvNotifyTxCompletion>(ui64(copyTxId)));
@@ -278,9 +279,14 @@ public:
                     operationInfo.LockNullWritesTxId = InvalidTxId;
                     Self->PersistSetColumnConstraintResetSubState(db, operationInfo);
                     waitingForDependency = true;
-                } else {
+                } else if (record.GetStatus() == NKikimrScheme::StatusAccepted) {
                     operationInfo.LockNullWritesTxStatus = record.GetStatus();
                     Self->PersistSetColumnConstraintLockNullWritesTxStatus(db, operationInfo);
+                } else {
+                    Self->TxIdToSetColumnConstraintOperations.erase(txId);
+                    operationInfo.MarkAsCancelled(TString(record.GetReason()));
+                    Self->PersistSetColumnConstraintCancellation(db, operationInfo);
+                    ChangeState(BuildId, TSetColumnConstraintOperationInfo::EOperationState::Unlocking);
                 }
 
                 break;

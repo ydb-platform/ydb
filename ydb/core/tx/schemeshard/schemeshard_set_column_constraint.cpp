@@ -66,7 +66,12 @@ void FillSetColumnConstraint(
     TSchemeShard* self)
 {
     proto.SetId(ui64(operationInfo.Id));
-    if (operationInfo.GetIssue()) {
+    if (operationInfo.IsCancelled) {
+        auto* issue = proto.AddIssues();
+        issue->set_message(operationInfo.CancellationReason);
+        issue->set_issue_code(0);
+        issue->set_severity(NYql::TSeverityIds::S_ERROR);
+    } else if (operationInfo.GetIssue()) {
         auto* issue = proto.AddIssues();
         issue->set_message(operationInfo.GetIssue());
         issue->set_severity(NYql::TSeverityIds::S_ERROR);
@@ -89,7 +94,7 @@ void FillSetColumnConstraint(
         // Validation found NULL values (or hit an internal error) in the column(s)
         // being altered. This is distinct from an explicit user cancellation.
         proto.SetState(ProtoState::STATE_REJECTED);
-    } else if (operationInfo.IsCancelled) {
+    } else if (operationInfo.IsCancelled && operationInfo.IsFinished()) {
         // Operation was cancelled by an explicit user request.
         proto.SetState(ProtoState::STATE_CANCELLED);
     } else {

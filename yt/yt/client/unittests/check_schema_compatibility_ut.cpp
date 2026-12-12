@@ -292,15 +292,21 @@ TEST_F(TTableSchemaCompatibilityTest, CheckTableSchemaCompatibility)
 
 TEST_F(TTableSchemaCompatibilityTest, AppendOptionalKeyColumnRequiresOptIn)
 {
-    TTableSchema inputSchema({
-        TColumnSchema("key", Int64(), ESortOrder::Ascending),
-        TColumnSchema("value", String()),
-    }, /*strict*/ true, /*uniqueKeys*/ true);
-    TTableSchema outputSchema({
-        TColumnSchema("key", Int64(), ESortOrder::Ascending),
-        TColumnSchema("extra_key", Optional(Int64()), ESortOrder::Ascending),
-        TColumnSchema("value", String()),
-    }, /*strict*/ true, /*uniqueKeys*/ true);
+    TTableSchema inputSchema(
+        {
+            TColumnSchema("key", Int64(), ESortOrder::Ascending),
+            TColumnSchema("value", String()),
+        },
+        /*strict*/ true,
+        /*uniqueKeys*/ true);
+    TTableSchema outputSchema(
+        {
+            TColumnSchema("key", Int64(), ESortOrder::Ascending),
+            TColumnSchema("extra_key", Optional(Int64()), ESortOrder::Ascending),
+            TColumnSchema("value", String()),
+        },
+        /*strict*/ true,
+        /*uniqueKeys*/ true);
 
     EXPECT_EQ(
         ESchemaCompatibility::Incompatible,

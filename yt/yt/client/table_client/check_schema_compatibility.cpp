@@ -185,6 +185,7 @@ std::pair<ESchemaCompatibility, TError> CheckTableSchemaCompatibilityImpl(
 
     int inputKeyColumnCount = inputSchema.GetKeyColumnCount();
     int outputKeyColumnCount = outputSchema.GetKeyColumnCount();
+
     if (outputKeyColumnCount > inputKeyColumnCount &&
         (!options.AllowKeyColumnAppend || !inputSchema.IsSorted()))
     {

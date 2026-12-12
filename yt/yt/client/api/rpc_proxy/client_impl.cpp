@@ -203,7 +203,8 @@ ITransactionPtr TClient::AttachTransaction(
     auto client = GetRpcProxyClient();
 
     if (options.ValidateStickyAddress && options.StickyAddress && !Connection_->IsKnownProxyAddress(*options.StickyAddress)) {
-        THROW_ERROR_EXCEPTION("Sticky transaction address does not belong to this RPC proxy connection")
+        THROW_ERROR_EXCEPTION("Sticky transaction address %Qv does not belong to this RPC proxy connection",
+            *options.StickyAddress)
             .With(TErrorAttribute("sticky_address", *options.StickyAddress));
     }
 

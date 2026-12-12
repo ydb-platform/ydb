@@ -2,6 +2,7 @@
 
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/core/tablet_schema.h>
 
+#include <ydb/core/protos/blockstore_config.pb.h>
 #include <ydb/core/tablet_flat/flat_cxx_database.h>
 
 namespace NYdb::NBS::NStorage {
@@ -11,7 +12,7 @@ namespace NYdb::NBS::NStorage {
 // Local database schema of the NBS 2.0 volume tablet.
 struct TVolumeSchema: public NKikimr::NIceDb::Schema
 {
-    // One row (Id = 1) with the partition tablet id last stored by the volume.
+    // One row (Id = 1) with volume metadata and the partition tablet id.
     struct TabletInfo: public NBlockStore::NStorage::TTableSchema<1>
     {
         struct Id: public Column<1, NKikimr::NScheme::NTypeIds::Uint32>
@@ -26,8 +27,15 @@ struct TVolumeSchema: public NKikimr::NIceDb::Schema
         {
         };
 
+        // Metadata returned to NBS1 clients, also needed after a restart.
+        struct VolumeConfig
+            : public Column<3, NKikimr::NScheme::NTypeIds::String>
+        {
+            using Type = NKikimrBlockStore::TVolumeConfig;
+        };
+
         using TKey = TableKey<Id>;
-        using TColumns = TableColumns<Id, PartitionTabletId>;
+        using TColumns = TableColumns<Id, PartitionTabletId, VolumeConfig>;
     };
 
     using TTables = SchemaTables<TabletInfo>;

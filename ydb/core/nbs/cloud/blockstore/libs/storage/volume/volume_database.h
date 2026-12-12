@@ -4,6 +4,10 @@
 
 #include <util/system/types.h>
 
+namespace NKikimrBlockStore {
+class TVolumeConfig;
+}
+
 namespace NYdb::NBS::NStorage {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -25,6 +29,13 @@ public:
 
     // Persists the partition tablet id, replacing any previously stored one.
     void StorePartitionTabletId(ui64 partitionTabletId);
+
+    // Reads stored metadata; an old or missing row yields an empty config.
+    bool ReadVolumeConfig(NKikimrBlockStore::TVolumeConfig* volumeConfig);
+
+    // Persists the metadata returned by AddClient and WaitReady.
+    void StoreVolumeConfig(
+        const NKikimrBlockStore::TVolumeConfig& volumeConfig);
 };
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -48,7 +48,7 @@ NProto::TError ValidateMountParameters(
 
     const auto& encryption = request.GetEncryptionSpec();
     if (request.GetMountFlags() || request.GetThrottlingDisabled() ||
-        !request.GetToken().empty() || request.GetForceDisableEncryption() ||
+        !request.GetToken().empty() ||
         encryption.GetMode() != NCompatProto::NO_ENCRYPTION ||
         encryption.HasKeyPath() || encryption.HasKeyHash())
     {
@@ -56,6 +56,8 @@ NProto::TError ValidateMountParameters(
             E_NOT_IMPLEMENTED,
             "Unsupported NBS2 mount parameters");
     }
+    // request.GetForceDisableEncryption() is skipped for now
+
     // MVP simplification: for a given disk, only ClientId identifies the
     // session owner. InstanceId, IPC/version information and ForceRemoteBinding
     // are ignored; revisit their role with the full session/access contract.

@@ -253,14 +253,15 @@ Y_UNIT_TEST_SUITE(TVDiskMonitoring) {
         TCostTrackerGroup cost(counters, "subsystem", "advancedCost");
         const TString exported = Export(counters);
         for (const auto* name : {"HugeCanBeFreedChunks", "ReplUnreplicatedVDisks", "ReplMadeNoProgress",
-                "ReplTotalBlobsWithProblems", "SyncerUnsyncedDisks", "FreshSatisfactionRankPercent",
-                "LevelSatisfactionRankPercent", "ThrottlingIsActive", "ThrottlingCurrentSpeedLimit",
-                "DiskTimeAvailableCtr", "DiskTimeFairShareNs", "UserDiskCost", "CompactionDiskCost",
-                "ScrubDiskCost", "DefragDiskCost", "InternalDiskCost", "BurstDetector_greenMs",
-                "BurstDetector_redMs"}) {
+                "ReplTotalBlobsWithProblems", "ReplIsWaitingForToken", "ReplTokenPriority",
+                "ReplTokenPreemptions", "ReplTokenGrants",
+                "SyncerUnsyncedDisks", "FreshSatisfactionRankPercent", "LevelSatisfactionRankPercent",
+                "ThrottlingIsActive", "ThrottlingCurrentSpeedLimit", "DiskTimeAvailableCtr",
+                "DiskTimeFairShareNs", "UserDiskCost", "CompactionDiskCost", "ScrubDiskCost",
+                "DefragDiskCost", "InternalDiskCost", "BurstDetector_greenMs", "BurstDetector_redMs"}) {
             UNIT_ASSERT_C(exported.Contains(TString(name) + "{"), name);
         }
-        UNIT_ASSERT_VALUES_EQUAL(CountSeries(counters), 38);
+        UNIT_ASSERT_VALUES_EQUAL(CountSeries(counters), 42);
     }
 
     Y_UNIT_TEST(CapacityAlertRegistersEnteredColorsOnly) {

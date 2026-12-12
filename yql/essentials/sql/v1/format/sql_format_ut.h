@@ -527,6 +527,19 @@ Y_UNIT_TEST(KillSession) {
     setup.Run(cases);
 }
 
+Y_UNIT_TEST(ModuleOperations) {
+    TCases cases = {
+        {"create module `/Root/app/udfs/geo` with(type='wasm') from `module_storage`.`geo/v3/geo.tar`",
+         "CREATE MODULE `/Root/app/udfs/geo` WITH (TYPE = 'wasm') FROM `module_storage`.`geo/v3/geo.tar`;\n"},
+        {"create module geo with(type='wasm') from `/Root/app/geo_package`",
+         "CREATE MODULE geo WITH (TYPE = 'wasm') FROM `/Root/app/geo_package`;\n"},
+        {"drop module `/Root/app/udfs/geo`", "DROP MODULE `/Root/app/udfs/geo`;\n"},
+    };
+
+    TSetup setup;
+    setup.Run(cases);
+}
+
 Y_UNIT_TEST(ObjectOperations) {
     TCases cases = {
         {"alter oBject usEr (TYpe abcde) Set (a = b)",

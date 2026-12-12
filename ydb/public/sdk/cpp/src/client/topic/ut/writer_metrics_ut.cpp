@@ -1,0 +1,1252 @@
+#include "ut_utils/producer_retry_policy_test_helper.h"
+#include "ut_utils/topic_sdk_test_setup.h"
+
+#include <ydb/public/api/grpc/ydb_topic_v1.grpc.pb.h>
+#include <ydb/public/api/protos/persqueue_error_codes_v1.pb.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/executor.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/exceptions/exceptions.h>
+#include <ydb/public/sdk/cpp/src/client/topic/impl/deferred_publication_ack_tracker.h>
+#include <ydb/public/sdk/cpp/src/client/topic/impl/writer_metrics.h>
+#include <ydb/public/sdk/cpp/tests/common/fake_metric_registry.h>
+
+#include <grpcpp/server.h>
+#include <grpcpp/server_builder.h>
+
+#include <library/cpp/testing/unittest/registar.h>
+
+#include <atomic>
+#include <chrono>
+#include <functional>
+#include <initializer_list>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <variant>
+#include <vector>
+
+namespace NYdb::inline Dev::NTopic::NTests {
+
+namespace {
+
+using NYdb::NTests::TFakeMetricRegistry;
+using NYdb::NTests::TFakeMetricUpdates;
+using NYdb::NTests::TFakeObservableGaugeRegistry;
+using NYdb::NTests::TMetricKey;
+
+constexpr auto Timeout = TDuration::Seconds(30);
+
+const std::string Topic = "writer-metrics-topic";
+const std::string SendingMessages = "ydb.topic.writer.sending.messages";
+const std::string SendingBytes = "ydb.topic.writer.sending.bytes";
+const std::string WrittenMessages = "ydb.topic.writer.written.messages";
+const std::string SessionErrors = "ydb.topic.writer.session.errors";
+const std::string BufferUsed = "ydb.topic.writer.buffer.used.bytes";
+const std::string BufferLimit = "ydb.topic.writer.buffer.limit.bytes";
+const std::string BufferWait = "ydb.topic.writer.buffer.wait.duration";
+
+NMetrics::TLabels WriterLabels(const std::string& topic, const std::string& name) {
+    return {{"topic", topic}, {"writer.name", name}};
+}
+
+NMetrics::TLabels ErrorLabels(const std::string& topic, const std::string& name, const std::string& decision,
+    const std::string& status, const std::string& errorType)
+{
+    auto labels = WriterLabels(topic, name);
+    labels.emplace("retry_decision", decision);
+    labels.emplace("status_code", status);
+    labels.emplace("error.type", errorType);
+    return labels;
+}
+
+struct TRegistration {
+    std::string Name;
+    NMetrics::TLabels Labels;
+    std::string Unit;
+    std::thread::id Thread;
+};
+
+class TWriterRegistry final : public TFakeMetricRegistry {
+public:
+    std::shared_ptr<NMetrics::ICounter> Counter(const std::string& name, const NMetrics::TLabels& labels,
+        const std::string& description, const std::string& unit) override
+    {
+        auto counter = TFakeMetricRegistry::Counter(name, labels, description, unit);
+        if (!name.starts_with("ydb.topic.writer.")) {
+            return counter;
+        }
+        {
+            std::lock_guard guard(Lock);
+            Registrations.push_back({name, labels, unit, std::this_thread::get_id()});
+        }
+        if (OnCounter) {
+            return OnCounter(name, std::move(counter));
+        }
+        return counter;
+    }
+
+    std::vector<TRegistration> GetRegistrations() {
+        std::lock_guard guard(Lock);
+        return Registrations;
+    }
+
+    size_t CountRegistrations(const std::string& name) {
+        size_t count = 0;
+        for (const auto& registration : GetRegistrations()) {
+            count += registration.Name == name;
+        }
+        return count;
+    }
+
+    std::function<std::shared_ptr<NMetrics::ICounter>(const std::string&, std::shared_ptr<NMetrics::ICounter>)> OnCounter;
+
+private:
+    std::mutex Lock;
+    std::vector<TRegistration> Registrations;
+};
+
+// The published total; -1 when the instrument was never registered.
+std::int64_t Value(const TFakeMetricRegistry& registry, const std::string& name, const NMetrics::TLabels& labels) {
+    const auto counter = registry.GetCounter(name, labels);
+    return counter ? counter->Get() : -1;
+}
+
+TContinuationToken WaitForToken(IWriteSession& session) {
+    const auto deadline = TInstant::Now() + Timeout;
+    while (session.WaitEvent().Wait(deadline)) {
+        while (auto event = session.GetEvent()) {
+            if (auto* ready = std::get_if<TWriteSessionEvent::TReadyToAcceptEvent>(&*event)) {
+                return std::move(ready->ContinuationToken);
+            }
+            if (auto* closed = std::get_if<TSessionClosedEvent>(&*event)) {
+                UNIT_FAIL("Unexpected session close: " << closed->DebugString());
+            }
+        }
+    }
+    ythrow yexception() << "Timed out waiting for a continuation token";
+}
+
+TSessionClosedEvent WaitForClose(IWriteSession& session) {
+    const auto deadline = TInstant::Now() + Timeout;
+    while (session.WaitEvent().Wait(deadline)) {
+        while (auto event = session.GetEvent()) {
+            if (auto* closed = std::get_if<TSessionClosedEvent>(&*event)) {
+                return std::move(*closed);
+            }
+        }
+    }
+    ythrow yexception() << "Timed out waiting for the session close";
+}
+
+void Flush(IWriteSession& session) {
+    auto flushed = session.Flush();
+    UNIT_ASSERT(flushed.Wait(Timeout) && flushed.GetValue());
+}
+
+class TWriterMetricService final : public Ydb::Topic::V1::TopicService::Service {
+    using TClientMessage = Ydb::Topic::StreamWriteMessage::FromClient;
+    using TServerMessage = Ydb::Topic::StreamWriteMessage::FromServer;
+
+public:
+    grpc::Status DescribeTopic(grpc::ServerContext*, const Ydb::Topic::DescribeTopicRequest*,
+                               Ydb::Topic::DescribeTopicResponse* response) override {
+        auto* operation = response->mutable_operation();
+        operation->set_ready(true);
+        const bool splitStarted = SplitStarted.load();
+        if (splitStarted && ++RecoveryDescribeAttempts <= 2) {
+            operation->set_status(Ydb::StatusIds::UNAVAILABLE);
+            return grpc::Status::OK;
+        }
+        Ydb::Topic::DescribeTopicResult result;
+        auto* root = result.add_partitions();
+        root->set_partition_id(0);
+        root->set_active(!splitStarted);
+        if (splitStarted) {
+            root->add_child_partition_ids(1);
+            auto* child = result.add_partitions();
+            child->set_partition_id(1);
+            child->set_active(true);
+            child->add_parent_partition_ids(0);
+        }
+        operation->set_status(Ydb::StatusIds::SUCCESS);
+        operation->mutable_result()->PackFrom(result);
+        return grpc::Status::OK;
+    }
+
+    grpc::Status StreamWrite(grpc::ServerContext*, grpc::ServerReaderWriter<TServerMessage, TClientMessage>* stream) override {
+        TClientMessage request;
+        if (!stream->Read(&request) || !request.has_init_request()) {
+            return {grpc::StatusCode::INVALID_ARGUMENT, "Expected InitRequest"};
+        }
+        const std::string producerId(request.init_request().producer_id());
+        TServerMessage response;
+        response.set_status(Ydb::StatusIds::SUCCESS);
+        auto* init = response.mutable_init_response();
+        init->set_session_id("writer-metrics");
+        init->set_is_batching_supported(true);
+        if (producerId == "split_0" && SplitStarted.load()) {
+            init->set_last_seq_no(2);
+            ++RecoveredStreams;
+        }
+        if (!stream->Write(response)) {
+            return grpc::Status::OK;
+        }
+        while (stream->Read(&request) && request.has_write_request()) {
+            response.Clear();
+            response.set_status(Ydb::StatusIds::SUCCESS);
+            for (const auto& message : request.write_request().messages()) {
+                const uint64_t seqNo = message.seq_no();
+                if (producerId == "split_0") {
+                    if (++SplitWrites > 3) {
+                        return {grpc::StatusCode::INVALID_ARGUMENT, "Split ancestor received an unexpected write"};
+                    }
+                    if (seqNo == 2) {
+                        continue; // persisted; its ACK comes from the recovered last_seq_no
+                    }
+                    if (seqNo == 3) {
+                        if (response.has_write_response() && !stream->Write(response)) {
+                            return grpc::Status::OK;
+                        }
+                        response.Clear();
+                        response.set_status(Ydb::StatusIds::OVERLOADED);
+                        response.add_issues()->set_issue_code(Ydb::PersQueue::ErrorCode::WRITE_ERROR_PARTITION_INACTIVE);
+                        SplitStarted.store(true);
+                        stream->Write(response);
+                        return grpc::Status::OK;
+                    }
+                } else if (producerId == "split_1") {
+                    if (seqNo != 3 || ++ChildWrites != 1) {
+                        return {grpc::StatusCode::INVALID_ARGUMENT, "Split child should receive only the unconfirmed suffix"};
+                    }
+                } else if (producerId == "retry-write" && ++RetryWrites == 1) {
+                    return {grpc::StatusCode::UNAVAILABLE, "Disconnect without ACK"};
+                } else if (producerId == "withhold-ack") {
+                    WithheldWrite.TrySetValue();
+                    continue;
+                }
+                auto* ack = response.mutable_write_response()->add_acks();
+                ack->set_seq_no(seqNo);
+                if (producerId == "kafka-packed") {
+                    // One wire record carries both writes (seqNo 7 and 8); its ACK names the first.
+                    ++WireAcks;
+                    ack->set_seq_no(7);
+                    ack->mutable_written()->set_offset(0);
+                } else if (request.write_request().has_tx()) {
+                    ack->mutable_written_in_tx();
+                } else if (producerId == "skip-second" && seqNo == 2) {
+                    ack->mutable_skipped()->set_reason(
+                        Ydb::Topic::StreamWriteMessage::WriteResponse::WriteAck::Skipped::REASON_ALREADY_WRITTEN);
+                } else {
+                    ack->mutable_written()->set_offset(seqNo);
+                }
+            }
+            if (producerId.starts_with("terminal") && ReleaseAcks.GetFuture().Wait(Timeout)) {
+                response.Clear();
+                response.set_status(Ydb::StatusIds::BAD_REQUEST); // the default retry policy does not retry it
+                stream->Write(response);
+                return grpc::Status::OK;
+            }
+            if (producerId.starts_with("admission") && !ReleaseAcks.GetFuture().Wait(Timeout)) {
+                return {grpc::StatusCode::DEADLINE_EXCEEDED, "The test did not release the ACKs"};
+            }
+            if (response.has_write_response() && !stream->Write(response)) {
+                break;
+            }
+        }
+        return grpc::Status::OK;
+    }
+
+    std::atomic<int> RetryWrites = 0;
+    std::atomic<int> WireAcks = 0;
+    std::atomic<int> SplitWrites = 0;
+    std::atomic<int> ChildWrites = 0;
+    std::atomic<int> RecoveredStreams = 0;
+    std::atomic<int> RecoveryDescribeAttempts = 0;
+    NThreading::TPromise<void> WithheldWrite = NThreading::NewPromise();
+    NThreading::TPromise<void> ReleaseAcks = NThreading::NewPromise();
+
+private:
+    std::atomic<bool> SplitStarted = false;
+};
+
+struct TWriterMetricServer {
+    TWriterMetricServer() {
+        grpc::ServerBuilder builder;
+        builder.AddListeningPort("localhost:0", grpc::InsecureServerCredentials(), &Port);
+        Server = builder.RegisterService(&Service).BuildAndStart();
+        UNIT_ASSERT(Server);
+    }
+
+    ~TWriterMetricServer() {
+        Service.ReleaseAcks.TrySetValue();
+        Server->Shutdown(std::chrono::system_clock::now());
+    }
+
+    TDriverConfig MakeConfig() const {
+        return TDriverConfig().SetEndpoint("localhost:" + std::to_string(Port)).SetDatabase("/Root")
+            .SetDiscoveryMode(EDiscoveryMode::Off);
+    }
+
+    TWriterMetricService Service;
+    int Port = 0;
+    std::unique_ptr<grpc::Server> Server;
+};
+
+TWriteSessionSettings WriteSettings(const std::string& producerId, const std::string& name) {
+    return TWriteSessionSettings().Path(Topic).ProducerId(producerId).WriterName(name)
+        .Codec(ECodec::RAW).DirectWriteToPartition(false).BatchFlushInterval(TDuration::Zero());
+}
+
+// Makes the session report, from its session-closed handler, whether writer `name` is free at that moment. A sync
+// executor runs the handler inside the close, where an application would create the next writer.
+NThreading::TFuture<bool> ProbeNameAtClose(TWriteSessionSettings& settings, std::shared_ptr<TWriterRegistry> registry,
+    std::string name)
+{
+    auto isFree = NThreading::NewPromise<bool>();
+    settings.EventHandlers_.HandlersExecutor(CreateSyncExecutor()).SessionClosedHandler(
+        [registry = std::move(registry), name = std::move(name), isFree](const TSessionClosedEvent&) mutable {
+            TWriterNameLease probe;
+            isFree.TrySetValue(probe.TryAcquire(registry.get(), name));
+        });
+    return isFree.GetFuture();
+}
+
+class TUncommittedTransaction final : public TTransactionBase {
+public:
+    TUncommittedTransaction() {
+        SessionId_ = &SessionId;
+        TxId_ = &Id;
+    }
+
+    void AddPrecommitCallback(TPrecommitTransactionCallback) override {}
+    void AddOnFailureCallback(TOnFailureTransactionCallback) override {}
+
+private:
+    const std::string SessionId = "session";
+    const std::string Id = "tx";
+};
+
+// Implements only Inc(), so the default Add() is one Inc() per unit.
+class TIncOnlyCounter final : public NMetrics::ICounter {
+public:
+    explicit TIncOnlyCounter(std::shared_ptr<NMetrics::ICounter> counter)
+        : Counter(std::move(counter))
+    {}
+
+    void Inc() override {
+        ++IncCalls;
+        Counter->Inc();
+    }
+
+    std::atomic<std::uint64_t> IncCalls = 0;
+
+private:
+    const std::shared_ptr<NMetrics::ICounter> Counter;
+};
+
+// Forwards to the registry's counter and reports when its holder lets it go.
+class TReleaseProbeCounter final : public NMetrics::IDeltaCounter {
+public:
+    TReleaseProbeCounter(std::shared_ptr<NMetrics::ICounter> counter, std::function<void()> onRelease)
+        : Counter(std::move(counter))
+        , OnRelease(std::move(onRelease))
+    {}
+
+    ~TReleaseProbeCounter() override {
+        OnRelease();
+    }
+
+    void Inc() override {
+        Counter->Inc();
+    }
+
+    void Add(std::uint64_t delta) override {
+        Counter->Add(delta);
+    }
+
+private:
+    const std::shared_ptr<NMetrics::ICounter> Counter;
+    const std::function<void()> OnRelease;
+};
+
+// Applies the deltas a writer adds to its series and wakes the registry's waiters.
+class TSummingGauge final : public NMetrics::IGauge {
+public:
+    explicit TSummingGauge(std::shared_ptr<TFakeMetricUpdates> updates)
+        : Updates(std::move(updates))
+    {}
+
+    void Add(double delta) override {
+        {
+            std::lock_guard guard(Lock);
+            Value += delta;
+        }
+        Updates->Notify();
+    }
+
+    void Set(double value) override {
+        {
+            std::lock_guard guard(Lock);
+            Value = value;
+            ++SetCalls;
+        }
+        Updates->Notify();
+    }
+
+    double Get() {
+        std::lock_guard guard(Lock);
+        return Value;
+    }
+
+    size_t GetSetCalls() {
+        std::lock_guard guard(Lock);
+        return SetCalls;
+    }
+
+private:
+    const std::shared_ptr<TFakeMetricUpdates> Updates;
+    std::mutex Lock;
+    double Value = 0;
+    size_t SetCalls = 0;
+};
+
+class TBufferRegistry final : public TFakeObservableGaugeRegistry {
+public:
+    std::shared_ptr<NMetrics::IGauge> Gauge(const std::string& name, const NMetrics::TLabels& labels,
+        const std::string&, const std::string& unit) override
+    {
+        std::lock_guard guard(Lock);
+        Units[name] = unit;
+        auto& gauge = Gauges[TMetricKey{name, labels}];
+        if (!gauge) {
+            gauge = std::make_shared<TSummingGauge>(Updates_);
+        }
+        return gauge;
+    }
+
+    std::shared_ptr<NMetrics::IHistogram> Histogram(const std::string& name, const std::vector<double>& buckets,
+        const NMetrics::TLabels& labels, const std::string& description, const std::string& unit) override
+    {
+        {
+            std::lock_guard guard(Lock);
+            Units[name] = unit;
+            Buckets[name] = buckets;
+        }
+        return TFakeMetricRegistry::Histogram(name, buckets, labels, description, unit);
+    }
+
+    std::shared_ptr<NMetrics::IObservableGauge> ObservableGauge(const std::string& name,
+        TObservableGaugeCallback callback, const NMetrics::TLabels& labels, const std::string& description,
+        const std::string& unit) override
+    {
+        {
+            std::lock_guard guard(Lock);
+            Units[name] = unit;
+        }
+        return TFakeObservableGaugeRegistry::ObservableGauge(name, std::move(callback), labels, description, unit);
+    }
+
+    // Empty while the used gauge is not registered.
+    std::optional<double> Used(const NMetrics::TLabels& labels) {
+        const auto gauge = Find(labels);
+        return gauge ? std::optional<double>(gauge->Get()) : std::nullopt;
+    }
+
+    size_t UsedSetCalls(const NMetrics::TLabels& labels) {
+        const auto gauge = Find(labels);
+        return gauge ? gauge->GetSetCalls() : 0;
+    }
+
+    std::string Unit(const std::string& name) {
+        std::lock_guard guard(Lock);
+        return Units[name];
+    }
+
+    std::vector<double> GetBuckets(const std::string& name) {
+        std::lock_guard guard(Lock);
+        return Buckets[name];
+    }
+
+    // False when the series does not hold exactly `used` and `limit` within 30 s; an empty `limit` is no point.
+    bool WaitBuffer(const NMetrics::TLabels& labels, double used, std::optional<double> limit) {
+        return WaitUntil([&] { return Used(labels) == used && Observe(BufferLimit, labels) == limit; });
+    }
+
+private:
+    std::shared_ptr<TSummingGauge> Find(const NMetrics::TLabels& labels) {
+        std::lock_guard guard(Lock);
+        const auto it = Gauges.find(TMetricKey{BufferUsed, labels});
+        return it != Gauges.end() ? it->second : nullptr;
+    }
+
+    std::mutex Lock;
+    std::map<TMetricKey, std::shared_ptr<TSummingGauge>> Gauges;
+    std::map<std::string, std::string> Units;
+    std::map<std::string, std::vector<double>> Buckets;
+};
+
+TProducerSettings BufferProducerSettings(const std::string& prefix, const std::string& name, std::uint64_t memory) {
+    TProducerSettings settings;
+    settings.Path(Topic).WriterName(name).Codec(ECodec::RAW).DirectWriteToPartition(false)
+        .BatchFlushInterval(TDuration::Zero()).MaxMemoryUsage(memory);
+    settings.ProducerIdPrefix(prefix);
+    return settings;
+}
+
+// Waits for the first ACK event and returns the continuation token issued before it, still unused.
+TContinuationToken WaitForAckHoldingToken(IWriteSession& session) {
+    std::optional<TContinuationToken> token;
+    bool acked = false;
+    const auto deadline = TInstant::Now() + Timeout;
+    while (!(acked && token) && session.WaitEvent().Wait(deadline)) {
+        while (auto event = session.GetEvent()) {
+            if (auto* ready = std::get_if<TWriteSessionEvent::TReadyToAcceptEvent>(&*event)) {
+                token = std::move(ready->ContinuationToken);
+            } else if (std::holds_alternative<TWriteSessionEvent::TAcksEvent>(*event)) {
+                acked = true;
+            }
+        }
+    }
+    UNIT_ASSERT(acked && token);
+    return std::move(*token);
+}
+
+} // namespace
+
+Y_UNIT_TEST_SUITE(WriterMetrics) {
+    Y_UNIT_TEST(AcceptedBytesAreOriginalBodyOnly) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TWriterRegistry>();
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        auto writer = client.CreateWriteSession(WriteSettings("direct", "writer"));
+
+        auto raw = TWriteMessage("abc").MessageMeta({{"trace", "metadata"}}).SeqNo(1);
+        writer->Write(WaitForToken(*writer), std::move(raw));
+        auto encoded = TWriteMessage::CompressedMessage("encoded", ECodec::GZIP, 77).SeqNo(2);
+        writer->WriteEncoded(WaitForToken(*writer), std::move(encoded));
+        auto empty = TWriteMessage("").SeqNo(3);
+        writer->Write(WaitForToken(*writer), std::move(empty));
+        Flush(*writer);
+        UNIT_ASSERT(writer->Close(Timeout));
+        driver.Stop(true);
+
+        const auto labels = WriterLabels(Topic, "writer");
+        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, SendingMessages, labels), 3);
+        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, SendingBytes, labels), 80);
+        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, WrittenMessages, labels), 3);
+        const std::map<std::string, std::string> units{
+            {SendingMessages, "{message}"}, {SendingBytes, "By"}, {WrittenMessages, "{message}"}};
+        const auto registrations = registry->GetRegistrations();
+        UNIT_ASSERT_VALUES_EQUAL(registrations.size(), 3u);
+        for (const auto& registration : registrations) {
+            UNIT_ASSERT(registration.Labels == labels);
+            UNIT_ASSERT_VALUES_EQUAL(registration.Unit, units.at(registration.Name));
+        }
+    }
+
+    Y_UNIT_TEST(EmptyBodyDoesNotMaterializeBytes) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TWriterRegistry>();
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        auto writer = client.CreateWriteSession(WriteSettings("direct", "empty"));
+
+        writer->Write(WaitForToken(*writer), TWriteMessage(""));
+        Flush(*writer);
+        UNIT_ASSERT(writer->Close(Timeout));
+        driver.Stop(true);
+
+        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, SendingMessages, WriterLabels(Topic, "empty")), 1);
+        UNIT_ASSERT_VALUES_EQUAL(registry->CountRegistrations(SendingBytes), 0u);
+    }
+
+    Y_UNIT_TEST(BlockingWriterUsesOneSource) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TWriterRegistry>();
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        auto writer = client.CreateSimpleBlockingWriteSession(WriteSettings("blocking", "blocking"));
+
+        UNIT_ASSERT(writer->Write("body", std::nullopt, std::nullopt, Timeout));
+        UNIT_ASSERT(writer->Close(Timeout));
+        driver.Stop(true);
+
+        const auto labels = WriterLabels(Topic, "blocking");
+        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, SendingMessages, labels), 1);
+        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, SendingBytes, labels), 4);
+        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, WrittenMessages, labels), 1);
+    }
+
+    Y_UNIT_TEST(SkippedAckCountsAsWritten) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TWriterRegistry>();
+        auto received = NThreading::NewPromise<std::vector<TWriteSessionEvent::TWriteAck>>();
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        auto settings = WriteSettings("skip-second", "skip");
+        auto acks = std::make_shared<std::vector<TWriteSessionEvent::TWriteAck>>();
+        settings.EventHandlers_.HandlersExecutor(CreateSyncExecutor()).AcksHandler([received, acks](auto& event) mutable {
+            acks->insert(acks->end(), event.Acks.begin(), event.Acks.end());
+            if (acks->size() >= 2) {
+                received.TrySetValue(*acks);
+            }
+        });
+        auto writer = client.CreateWriteSession(settings);
+
+        auto first = TWriteMessage("first").SeqNo(1);
+        writer->Write(WaitForToken(*writer), std::move(first));
+        auto second = TWriteMessage("second").SeqNo(2);
+        writer->Write(WaitForToken(*writer), std::move(second));
+        const auto delivered = received.GetFuture();
+        UNIT_ASSERT(delivered.Wait(Timeout));
+        UNIT_ASSERT_VALUES_EQUAL(delivered.GetValue().size(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(delivered.GetValue()[0].State, TWriteSessionEvent::TWriteAck::EES_WRITTEN);
+        UNIT_ASSERT_VALUES_EQUAL(delivered.GetValue()[1].State, TWriteSessionEvent::TWriteAck::EES_ALREADY_WRITTEN);
+        UNIT_ASSERT(writer->Close(Timeout));
+        driver.Stop(true);
+
+        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, WrittenMessages, WriterLabels(Topic, "skip")), 2);
+    }
+
+    Y_UNIT_TEST(PackedAckCountsLogicalRecords) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TWriterRegistry>();
+        auto received = NThreading::NewPromise<std::vector<std::uint64_t>>();
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        auto settings = WriteSettings("kafka-packed", "packed").Codec(ECodec::KAFKA_BATCH)
+            .BatchFlushInterval(TDuration::Hours(1)).BatchFlushMessageCount(2);
+        auto seqNos = std::make_shared<std::vector<std::uint64_t>>();
+        settings.EventHandlers_.HandlersExecutor(CreateSyncExecutor()).AcksHandler([received, seqNos](auto& event) mutable {
+            for (const auto& ack : event.Acks) {
+                seqNos->push_back(ack.SeqNo);
+            }
+            if (seqNos->size() >= 2) {
+                received.TrySetValue(*seqNos);
+            }
+        });
+        auto writer = client.CreateWriteSession(settings);
+
+        auto first = TWriteMessage("pack").SeqNo(7);
+        writer->Write(WaitForToken(*writer), std::move(first));
+        auto second = TWriteMessage("me").SeqNo(8);
+        writer->Write(WaitForToken(*writer), std::move(second));
+        const auto delivered = received.GetFuture();
+        UNIT_ASSERT(delivered.Wait(Timeout));
+        UNIT_ASSERT_VALUES_EQUAL(delivered.GetValue(), (std::vector<std::uint64_t>{7, 8}));
+        UNIT_ASSERT_VALUES_EQUAL(server.Service.WireAcks.load(), 1);
+        UNIT_ASSERT(writer->Close(Timeout));
+        driver.Stop(true);
+
+        const auto labels = WriterLabels(Topic, "packed");
+        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, SendingMessages, labels), 2);
+        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, SendingBytes, labels), 6);
+        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, WrittenMessages, labels), 2);
+    }
+
+    Y_UNIT_TEST(TxAckCountsBeforeCommit) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TWriterRegistry>();
+        TUncommittedTransaction tx;
+        auto received = NThreading::NewPromise<TWriteSessionEvent::TWriteAck::EEventState>();
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        auto settings = WriteSettings("transactional", "tx");
+        settings.EventHandlers_.AcksHandler([received](auto& event) mutable {
+            if (!event.Acks.empty()) {
+                received.TrySetValue(event.Acks.front().State);
+            }
+        });
+        auto writer = client.CreateWriteSession(settings);
+
+        writer->Write(WaitForToken(*writer), TWriteMessage("transactional"), &tx);
+        const auto state = received.GetFuture();
+        UNIT_ASSERT(state.Wait(Timeout));
+        UNIT_ASSERT_VALUES_EQUAL(state.GetValue(), TWriteSessionEvent::TWriteAck::EES_WRITTEN_IN_TX);
+        const auto labels = WriterLabels(Topic, "tx");
+        UNIT_ASSERT(registry->WaitCounter(WrittenMessages, labels, 1));
+        UNIT_ASSERT(writer->Close(Timeout));
+        driver.Stop(true);
+
+        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, WrittenMessages, labels), 1);
+    }
+
+    Y_UNIT_TEST(ResendDoesNotReadmit) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TWriterRegistry>();
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        auto writer = client.CreateWriteSession(WriteSettings("retry-write", "resend")
+            .RetryPolicy(IRetryPolicy::GetFixedIntervalPolicy(TDuration::MilliSeconds(1))));
+
+        writer->Write(WaitForToken(*writer), TWriteMessage("retry body"));
+        Flush(*writer);
+        UNIT_ASSERT_VALUES_EQUAL(server.Service.RetryWrites.load(), 2);
+        UNIT_ASSERT(writer->Close(Timeout));
+        driver.Stop(true);
+
+        const auto labels = WriterLabels(Topic, "resend");
+        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, SendingMessages, labels), 1);
+        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, SendingBytes, labels), 10);
+        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, WrittenMessages, labels), 1);
+    }
+
+    Y_UNIT_TEST(CloseWithoutAckIsNotWritten) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TWriterRegistry>();
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        auto writer = client.CreateWriteSession(WriteSettings("withhold-ack", "unacknowledged"));
+
+        writer->Write(WaitForToken(*writer), TWriteMessage("unacknowledged"));
+        UNIT_ASSERT(server.Service.WithheldWrite.GetFuture().Wait(Timeout));
+        UNIT_ASSERT(!writer->Close(TDuration::Zero()));
+        driver.Stop(true);
+
+        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, SendingMessages, WriterLabels(Topic, "unacknowledged")), 1);
+        UNIT_ASSERT_VALUES_EQUAL(registry->CountRegistrations(WrittenMessages), 0u);
+    }
+
+    Y_UNIT_TEST(RetryMeansPolicyChoseDelay) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TWriterRegistry>();
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        // The three messages leave in one write request, so all of them are in flight when the stream breaks.
+        auto writer = client.CreateWriteSession(WriteSettings("retry-write", "retry")
+            .BatchFlushInterval(TDuration::Hours(1)).BatchFlushMessageCount(3)
+            .RetryPolicy(IRetryPolicy::GetFixedIntervalPolicy(TDuration::Hours(1), TDuration::Hours(1))));
+
+        for (std::string_view body : {"one", "two", "three"}) {
+            writer->Write(WaitForToken(*writer), TWriteMessage(body));
+        }
+        const auto labels = ErrorLabels(Topic, "retry", "retry", "TRANSPORT_UNAVAILABLE", "transport_error");
+        UNIT_ASSERT(registry->WaitCounter(SessionErrors, labels, 1));
+        UNIT_ASSERT(!writer->Close(TDuration::Zero()));
+        driver.Stop(true);
+
+        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, SessionErrors, labels), 1);
+        UNIT_ASSERT_VALUES_EQUAL(registry->CountRegistrations(SessionErrors), 1u);
+    }
+
+    Y_UNIT_TEST(OneStopForTerminalPolicyDecision) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TWriterRegistry>();
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        auto writer = client.CreateWriteSession(WriteSettings("direct", "stop")
+            .RetryPolicy(IRetryPolicy::GetNoRetryPolicy()));
+
+        WaitForToken(*writer);
+        TProducerRetryPolicyTestHelper::ReportOverload(*writer);
+        UNIT_ASSERT_VALUES_EQUAL(WaitForClose(*writer).GetStatus(), EStatus::OVERLOADED);
+        driver.Stop(true);
+
+        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, SessionErrors, ErrorLabels(Topic, "stop", "stop", "OVERLOADED", "ydb_error")), 1);
+        UNIT_ASSERT_VALUES_EQUAL(registry->CountRegistrations(SessionErrors), 1u);
+    }
+
+    Y_UNIT_TEST(InvalidSettingsExportNothing) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TWriterRegistry>();
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        auto writer = client.CreateWriteSession(WriteSettings("direct", "invalid").BatchInnerCodec(ECodec::GZIP));
+
+        UNIT_ASSERT_VALUES_EQUAL(WaitForClose(*writer).GetStatus(), EStatus::BAD_REQUEST);
+        driver.Stop(true);
+
+        UNIT_ASSERT(registry->GetRegistrations().empty());
+    }
+
+    Y_UNIT_TEST(RefusedWriteIsNotAccepted) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TWriterRegistry>();
+        TDeferredPublication publication(42u);
+        const auto& ackState = TDeferredPublication::TAccess::AckState(publication);
+        UNIT_ASSERT(ackState->TryOnWrite());
+        ackState->OnAck();
+        UNIT_ASSERT(ackState->WaitAllAcks().GetValue().IsSuccess());
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        auto writer = client.CreateWriteSession(WriteSettings("direct", "refused"));
+
+        auto message = TWriteMessage("refused").DeferredPublication(publication);
+        writer->Write(WaitForToken(*writer), std::move(message));
+        UNIT_ASSERT_VALUES_EQUAL(WaitForClose(*writer).GetStatus(), EStatus::BAD_REQUEST);
+        driver.Stop(true);
+
+        UNIT_ASSERT_VALUES_EQUAL(registry->CountRegistrations(SendingMessages), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, SessionErrors, ErrorLabels(Topic, "refused", "stop", "BAD_REQUEST", "ydb_error")), 1);
+    }
+
+    Y_UNIT_TEST(GracefulCloseIsNotAnError) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TWriterRegistry>();
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        auto writer = client.CreateWriteSession(WriteSettings("direct", "graceful"));
+
+        WaitForToken(*writer);
+        UNIT_ASSERT(writer->Close(Timeout));
+        writer.reset();
+        driver.Stop(true);
+
+        UNIT_ASSERT_VALUES_EQUAL(registry->CountRegistrations(SessionErrors), 0u);
+    }
+
+    Y_UNIT_TEST(ProducerCountsAtAdmission) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TWriterRegistry>();
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        TProducerSettings settings;
+        settings.Path(Topic).WriterName("admission").Codec(ECodec::RAW).DirectWriteToPartition(false)
+            .BatchFlushInterval(TDuration::Zero());
+        settings.ProducerIdPrefix("admission");
+        auto writer = client.CreateProducer(settings);
+
+        UNIT_ASSERT(writer->Write(TWriteMessage::CompressedMessage("zz", ECodec::GZIP, 11)).IsQueued());
+        UNIT_ASSERT(writer->Write(TWriteMessage("key", "keyed")).IsQueued());
+        TWriteMessage explicitEncoded(0u, "ex");
+        explicitEncoded.Codec = ECodec::GZIP;
+        explicitEncoded.OriginalSize = 20;
+        UNIT_ASSERT(writer->Write(std::move(explicitEncoded)).IsQueued());
+        UNIT_ASSERT(writer->Write(TWriteMessage(12345u, "rejected")).IsError());
+
+        const auto labels = WriterLabels(Topic, "admission");
+        UNIT_ASSERT(registry->WaitUntil([&] {
+            return Value(*registry, SendingMessages, labels) >= 3 && Value(*registry, SendingBytes, labels) >= 36;
+        }));
+        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, SendingMessages, labels), 3);
+        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, SendingBytes, labels), 36);
+        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, WrittenMessages, labels), -1);
+
+        server.Service.ReleaseAcks.SetValue();
+        const auto flushed = writer->Flush();
+        UNIT_ASSERT(flushed.Wait(Timeout) && flushed.GetValue().IsSuccess());
+        UNIT_ASSERT(writer->Close(Timeout).IsSuccess());
+        driver.Stop(true);
+
+        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, SendingMessages, labels), 3);
+        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, SendingBytes, labels), 36);
+        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, WrittenMessages, labels), 3);
+    }
+
+    Y_UNIT_TEST(ProducerSplitCompletesConfirmedPrefixAndResentSuffixOnce) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TWriterRegistry>();
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        TProducerSettings settings;
+        settings.Path(Topic).WriterName("split").Codec(ECodec::RAW).DirectWriteToPartition(false)
+            .BatchFlushInterval(TDuration::Zero()).RetryPolicy(IRetryPolicy::GetFixedIntervalPolicy(TDuration::MilliSeconds(1)));
+        settings.ProducerIdPrefix("split").AsyncExecutionMode(true);
+        auto writer = client.CreateProducer(settings);
+
+        for (const std::uint64_t seqNo : {1, 2, 3}) {
+            auto message = TWriteMessage("key", "data").SeqNo(seqNo);
+            UNIT_ASSERT(writer->Write(std::move(message)).IsQueued());
+        }
+        const auto flushed = writer->Flush();
+        UNIT_ASSERT(flushed.Wait(Timeout) && flushed.GetValue().IsSuccess());
+        UNIT_ASSERT(writer->Close(Timeout).IsSuccess());
+        driver.Stop(true);
+
+        UNIT_ASSERT_VALUES_EQUAL(server.Service.RecoveredStreams.load(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(server.Service.ChildWrites.load(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(server.Service.RecoveryDescribeAttempts.load(), 3);
+        const auto labels = WriterLabels(Topic, "split");
+        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, SendingMessages, labels), 3);
+        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, SendingBytes, labels), 12);
+        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, WrittenMessages, labels), 3);
+        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, SessionErrors, ErrorLabels(Topic, "split", "retry", "OVERLOADED", "ydb_error")), 1);
+        UNIT_ASSERT_VALUES_EQUAL(registry->CountRegistrations(SessionErrors), 1u);
+    }
+
+    Y_UNIT_TEST(ProducerTerminalChildCloseCountsOnce) {
+        TTopicSdkTestSetup setup(TEST_CASE_NAME);
+        auto registry = std::make_shared<TWriterRegistry>();
+        TDeferredPublication publication(42u);
+        const auto& ackState = TDeferredPublication::TAccess::AckState(publication);
+        UNIT_ASSERT(ackState->TryOnWrite());
+        ackState->OnAck();
+        UNIT_ASSERT(ackState->WaitAllAcks().GetValue().IsSuccess());
+        TDriver driver(setup.MakeDriverConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        TProducerSettings settings;
+        settings.Path(setup.GetTopicPath()).WriterName("deferred").Codec(ECodec::RAW);
+        settings.ProducerIdPrefix("deferred");
+        auto writer = client.CreateProducer(settings);
+
+        auto message = TWriteMessage("queued").DeferredPublication(publication);
+        UNIT_ASSERT(writer->Write(std::move(message)).IsQueued());
+        const auto flushed = writer->Flush();
+        UNIT_ASSERT(flushed.Wait(Timeout));
+        const auto& result = flushed.GetValue();
+        UNIT_ASSERT(result.IsClosed() && result.ClosedDescription);
+        UNIT_ASSERT_VALUES_EQUAL(result.ClosedDescription->GetStatus(), EStatus::BAD_REQUEST);
+        UNIT_ASSERT(writer->Close(Timeout).IsAlreadyClosed());
+        writer.reset();
+        driver.Stop(true);
+
+        const auto labels = WriterLabels(setup.GetTopicPath(), "deferred");
+        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, SendingMessages, labels), 1);
+        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, SendingBytes, labels), 6);
+        UNIT_ASSERT_VALUES_EQUAL(registry->CountRegistrations(WrittenMessages), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, SessionErrors,
+            ErrorLabels(setup.GetTopicPath(), "deferred", "stop", "BAD_REQUEST", "ydb_error")), 1);
+        UNIT_ASSERT_VALUES_EQUAL(registry->CountRegistrations(SessionErrors), 1u);
+    }
+
+    Y_UNIT_TEST(UnnamedWriterCreatesNoSeries) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TWriterRegistry>();
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        auto unnamed = client.CreateSimpleBlockingWriteSession(WriteSettings("unnamed", ""));
+        UNIT_ASSERT(unnamed->Write("unnamed", std::nullopt, std::nullopt, Timeout));
+        UNIT_ASSERT(unnamed->Close(Timeout));
+        driver.Stop(true);
+        UNIT_ASSERT(registry->GetRegistrations().empty());
+
+        TDriver noRegistry(server.MakeConfig());
+        TTopicClient noRegistryClient(noRegistry);
+        auto named = noRegistryClient.CreateSimpleBlockingWriteSession(WriteSettings("named", "named"));
+        UNIT_ASSERT(named->Write("named", std::nullopt, std::nullopt, Timeout));
+        UNIT_ASSERT(named->Close(Timeout));
+    }
+
+    Y_UNIT_TEST(TakenNameRefusesSecondSession) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TWriterRegistry>();
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        auto first = client.CreateWriteSession(WriteSettings("taken-first", "taken"));
+        auto second = client.CreateWriteSession(WriteSettings("taken-second", "taken"));
+
+        UNIT_ASSERT_VALUES_EQUAL(WaitForClose(*second).GetStatus(), EStatus::BAD_REQUEST);
+        WaitForToken(*first);
+        UNIT_ASSERT(first->Close(Timeout));
+        driver.Stop(true);
+
+        UNIT_ASSERT(registry->GetRegistrations().empty());
+    }
+
+    Y_UNIT_TEST(ClosedWriterFreesItsName) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TWriterRegistry>();
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        auto settings = WriteSettings("reuse-first", "reused");
+        const auto freeAtClose = ProbeNameAtClose(settings, registry, "reused");
+        auto first = client.CreateWriteSession(settings);
+        first->Write(WaitForToken(*first), TWriteMessage("one"));
+        Flush(*first);
+        UNIT_ASSERT(first->Close(Timeout));
+        UNIT_ASSERT(freeAtClose.Wait(Timeout));
+        UNIT_ASSERT(freeAtClose.GetValue());
+
+        // `first` is closed and still alive.
+        auto second = client.CreateWriteSession(WriteSettings("reuse-second", "reused"));
+        second->Write(WaitForToken(*second), TWriteMessage("two"));
+        Flush(*second);
+        UNIT_ASSERT(second->Close(Timeout));
+        driver.Stop(true);
+
+        const auto labels = WriterLabels(Topic, "reused");
+        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, SendingMessages, labels), 2);
+        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, SendingBytes, labels), 6);
+        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, WrittenMessages, labels), 2);
+    }
+
+    Y_UNIT_TEST(FatalStreamErrorFreesTheName) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TWriterRegistry>();
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        auto settings = WriteSettings("retry-write", "fatal").RetryPolicy(IRetryPolicy::GetNoRetryPolicy());
+        const auto freeAtClose = ProbeNameAtClose(settings, registry, "fatal");
+        auto writer = client.CreateWriteSession(settings);
+
+        writer->Write(WaitForToken(*writer), TWriteMessage("body")); // the server drops the stream without an ACK
+        UNIT_ASSERT(freeAtClose.Wait(Timeout));
+        UNIT_ASSERT(freeAtClose.GetValue());
+    }
+
+    Y_UNIT_TEST(ProducerNameIsTakenUntilClose) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TWriterRegistry>();
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        TProducerSettings settings;
+        settings.Path(Topic).WriterName("taken-producer").Codec(ECodec::RAW).DirectWriteToPartition(false);
+        settings.ProducerIdPrefix("taken-producer");
+        auto first = client.CreateProducer(settings);
+
+        UNIT_ASSERT_EXCEPTION(client.CreateProducer(settings), TContractViolation);
+        UNIT_ASSERT(first->Close(Timeout).IsSuccess());
+        // `first` is closed and still alive.
+        auto second = client.CreateProducer(settings);
+        UNIT_ASSERT(second->Close(Timeout).IsSuccess());
+    }
+
+    Y_UNIT_TEST(BytesRequireADeltaCounter) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TWriterRegistry>();
+        auto bytesCounter = std::make_shared<std::shared_ptr<TIncOnlyCounter>>();
+        registry->OnCounter = [bytesCounter](const std::string& name, std::shared_ptr<NMetrics::ICounter> counter)
+            -> std::shared_ptr<NMetrics::ICounter>
+        {
+            if (name != SendingBytes) {
+                return counter;
+            }
+            *bytesCounter = std::make_shared<TIncOnlyCounter>(std::move(counter));
+            return *bytesCounter;
+        };
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        auto writer = client.CreateWriteSession(WriteSettings("direct", "inc-only"));
+
+        writer->Write(WaitForToken(*writer), TWriteMessage("payload"));
+        Flush(*writer);
+        UNIT_ASSERT(writer->Close(Timeout));
+        driver.Stop(true);
+
+        const auto labels = WriterLabels(Topic, "inc-only");
+        UNIT_ASSERT(*bytesCounter);
+        UNIT_ASSERT_VALUES_EQUAL((*bytesCounter)->IncCalls.load(), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, SendingBytes, labels), 0);
+        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, SendingMessages, labels), 1);
+    }
+
+    Y_UNIT_TEST(DriverStopDrainsWriterAndReleasesHandles) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TWriterRegistry>();
+        struct TProbes {
+            std::mutex Lock;
+            size_t Created = 0;
+            size_t Released = 0;
+            std::vector<std::thread::id> ReleaseThreads;
+        };
+        auto probes = std::make_shared<TProbes>();
+        registry->OnCounter = [probes](const std::string&, std::shared_ptr<NMetrics::ICounter> counter)
+            -> std::shared_ptr<NMetrics::ICounter>
+        {
+            {
+                std::lock_guard guard(probes->Lock);
+                ++probes->Created;
+            }
+            return std::make_shared<TReleaseProbeCounter>(std::move(counter), [probes] {
+                std::lock_guard guard(probes->Lock);
+                ++probes->Released;
+                probes->ReleaseThreads.push_back(std::this_thread::get_id());
+            });
+        };
+        auto ackThread = NThreading::NewPromise<std::thread::id>();
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        auto settings = WriteSettings("direct", "drain");
+        // A sync executor runs the handler on the thread that pushes the ACK, which is where the ACK hook runs.
+        settings.EventHandlers_.HandlersExecutor(CreateSyncExecutor()).AcksHandler([ackThread](auto&) mutable {
+            ackThread.TrySetValue(std::this_thread::get_id());
+        });
+        auto writer = client.CreateWriteSession(settings);
+
+        writer->Write(WaitForToken(*writer), TWriteMessage("body"));
+        const auto acked = ackThread.GetFuture();
+        UNIT_ASSERT(acked.Wait(Timeout));
+        driver.Stop(true);
+
+        const auto labels = WriterLabels(Topic, "drain");
+        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, SendingMessages, labels), 1);
+        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, SendingBytes, labels), 4);
+        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, WrittenMessages, labels), 1);
+        const auto registrations = registry->GetRegistrations();
+        size_t released = 0;
+        {
+            std::lock_guard guard(probes->Lock);
+            UNIT_ASSERT_VALUES_EQUAL(probes->Created, registrations.size());
+            UNIT_ASSERT_VALUES_EQUAL(probes->Released, probes->Created);
+            for (const auto& thread : probes->ReleaseThreads) {
+                UNIT_ASSERT(thread != std::this_thread::get_id());
+            }
+            released = probes->Released;
+        }
+        for (const auto& registration : registrations) {
+            UNIT_ASSERT(registration.Thread != std::this_thread::get_id());
+            UNIT_ASSERT(registration.Thread != acked.GetValue());
+        }
+
+        writer.reset();
+        UNIT_ASSERT_VALUES_EQUAL(registry->GetRegistrations().size(), registrations.size());
+        std::lock_guard guard(probes->Lock);
+        UNIT_ASSERT_VALUES_EQUAL(probes->Released, released);
+    }
+
+    Y_UNIT_TEST(BufferLimitPublishedForIdleWriter) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TBufferRegistry>();
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        auto writer = client.CreateWriteSession(WriteSettings("direct", "idle").MaxMemoryUsage(1000));
+
+        UNIT_ASSERT(registry->WaitBuffer(WriterLabels(Topic, "idle"), 0, 1000));
+        UNIT_ASSERT_VALUES_EQUAL(registry->Unit(BufferLimit), "By");
+        UNIT_ASSERT(writer->Close(Timeout));
+    }
+
+    Y_UNIT_TEST(BufferUsedFollowsBudgetUntilAck) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TBufferRegistry>();
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        auto writer = client.CreateWriteSession(WriteSettings("admission-used", "used"));
+
+        writer->Write(WaitForToken(*writer), TWriteMessage("body"));
+        const auto labels = WriterLabels(Topic, "used");
+        UNIT_ASSERT(registry->WaitUntil([&] { return registry->Used(labels) >= 4; })); // request bytes may add
+        UNIT_ASSERT_VALUES_EQUAL(registry->Unit(BufferUsed), "By");
+        server.Service.ReleaseAcks.SetValue();
+        UNIT_ASSERT(registry->WaitUntil([&] { return registry->Used(labels) == 0; }));
+        UNIT_ASSERT(writer->Close(Timeout));
+    }
+
+    Y_UNIT_TEST(ProducerBufferIsItsOwnBudget) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TBufferRegistry>();
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        auto producer = client.CreateProducer(BufferProducerSettings("admission", "producer", 1000));
+
+        UNIT_ASSERT(producer->Write(TWriteMessage("key", "first")).IsQueued());
+        UNIT_ASSERT(producer->Write(TWriteMessage("key", "second")).IsQueued());
+        const auto labels = WriterLabels(Topic, "producer");
+        UNIT_ASSERT(registry->WaitBuffer(labels, 11, 500));
+        server.Service.ReleaseAcks.SetValue();
+        const auto flushed = producer->Flush();
+        UNIT_ASSERT(flushed.Wait(Timeout) && flushed.GetValue().IsSuccess());
+        UNIT_ASSERT(registry->WaitBuffer(labels, 0, 500));
+        UNIT_ASSERT(producer->Close(Timeout).IsSuccess());
+    }
+
+    Y_UNIT_TEST(ClosedWriterRemovesContribution) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TBufferRegistry>();
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        auto writer = client.CreateWriteSession(WriteSettings("withhold-ack", "closed").MaxMemoryUsage(1000));
+
+        writer->Write(WaitForToken(*writer), TWriteMessage("body"));
+        const auto labels = WriterLabels(Topic, "closed");
+        UNIT_ASSERT(registry->WaitUntil([&] {
+            return registry->Used(labels) >= 4 && registry->Observe(BufferLimit, labels) == 1000;
+        }));
+        UNIT_ASSERT(!writer->Close(TDuration::Zero()));
+        UNIT_ASSERT(registry->WaitBuffer(labels, 0, std::nullopt)); // the session object is still alive
+        UNIT_ASSERT(!registry->HasGauge(BufferLimit, labels));
+        UNIT_ASSERT_VALUES_EQUAL(registry->UsedSetCalls(labels), 0u); // published as deltas, never Set
+    }
+
+    Y_UNIT_TEST(DirectWaitRecordedOnAdmission) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TBufferRegistry>();
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        auto writer = client.CreateWriteSession(WriteSettings("admission-wait", "wait").MaxMemoryUsage(1));
+        const auto labels = WriterLabels(Topic, "wait");
+
+        writer->Write(WaitForToken(*writer), TWriteMessage("over budget")); // the next token waits for its ACK
+        // The budget is checked before a message is added, so used exceeds the limit until the ACK.
+        UNIT_ASSERT(registry->WaitUntil([&] {
+            return registry->Used(labels) >= 11 && registry->Observe(BufferLimit, labels) == 1;
+        }));
+        server.Service.ReleaseAcks.SetValue();
+        writer->Write(WaitForToken(*writer), TWriteMessage("admitted"));
+        Flush(*writer);
+        UNIT_ASSERT(writer->Close(Timeout));
+        driver.Stop(true);
+
+        const auto histogram = registry->GetHistogram(BufferWait, labels);
+        UNIT_ASSERT(histogram);
+        const auto waits = histogram->GetValues();
+        UNIT_ASSERT_VALUES_EQUAL(waits.size(), 1u);
+        UNIT_ASSERT(waits.front() > 0);
+        UNIT_ASSERT_VALUES_EQUAL(registry->Unit(BufferWait), "s");
+        UNIT_ASSERT(registry->GetBuckets(BufferWait) == (std::vector<double>{0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 10}));
+    }
+
+    Y_UNIT_TEST(WaitWithoutAdmissionIsNotRecorded) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TBufferRegistry>();
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        auto writer = client.CreateWriteSession(WriteSettings("direct", "unused").MaxMemoryUsage(1));
+
+        writer->Write(WaitForToken(*writer), TWriteMessage("over budget"));
+        WaitForToken(*writer);
+        UNIT_ASSERT(writer->Close(Timeout));
+        driver.Stop(true);
+
+        UNIT_ASSERT(!registry->GetHistogram(BufferWait, WriterLabels(Topic, "unused")));
+    }
+
+    Y_UNIT_TEST(HeldTokenIsNotAWait) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TBufferRegistry>();
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        auto writer = client.CreateWriteSession(WriteSettings("direct", "held"));
+
+        writer->Write(WaitForToken(*writer), TWriteMessage("first"));
+        writer->Write(WaitForAckHoldingToken(*writer), TWriteMessage("second"));
+        writer->Write(WaitForToken(*writer), TWriteMessage("third"));
+        Flush(*writer);
+        UNIT_ASSERT(writer->Close(Timeout));
+        driver.Stop(true);
+
+        UNIT_ASSERT(!registry->GetHistogram(BufferWait, WriterLabels(Topic, "held")));
+    }
+
+    Y_UNIT_TEST(ProducerTimedOutWriteRecordsNoWait) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TBufferRegistry>();
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        auto settings = BufferProducerSettings("admission-timeout", "timeout", 2);
+        settings.MaxBlockTimeout(TDuration::MilliSeconds(10));
+        auto producer = client.CreateProducer(settings);
+
+        UNIT_ASSERT(producer->Write(TWriteMessage("key", "over")).IsQueued());
+        UNIT_ASSERT(producer->Write(TWriteMessage("key", "full")).IsTimeout()); // the ACK of the first is withheld
+        server.Service.ReleaseAcks.SetValue();
+        const auto flushed = producer->Flush();
+        UNIT_ASSERT(flushed.Wait(Timeout) && flushed.GetValue().IsSuccess());
+        UNIT_ASSERT(producer->Close(Timeout).IsSuccess());
+        driver.Stop(true);
+
+        UNIT_ASSERT(!registry->GetHistogram(BufferWait, WriterLabels(Topic, "timeout")));
+    }
+
+    Y_UNIT_TEST(ProducerTerminalErrorRemovesContribution) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TBufferRegistry>();
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        // The default retry policy: the child's first DescribePartition is unimplemented by this server, and only a
+        // retry falls back to an indirect write.
+        auto producer = client.CreateProducer(BufferProducerSettings("terminal", "terminal", 1000));
+
+        UNIT_ASSERT(producer->Write(TWriteMessage("key", "abc")).IsQueued());
+        const auto labels = WriterLabels(Topic, "terminal");
+        UNIT_ASSERT(registry->WaitBuffer(labels, 3, 500));
+        server.Service.ReleaseAcks.SetValue(); // the child stream ends with BAD_REQUEST: the producer closes itself
+        UNIT_ASSERT(registry->WaitBuffer(labels, 0, std::nullopt)); // the producer object is still alive
+    }
+}
+
+} // namespace NYdb::NTopic::NTests

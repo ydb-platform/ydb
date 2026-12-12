@@ -21,11 +21,13 @@
 
 #include <util/stream/zlib.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <functional>
 #include <future>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -1013,6 +1015,8 @@ namespace NYdb::inline Dev::NTopic::NTests {
 
 const std::string ReceivedMessagesMetric = "ydb.topic.reader.received.messages";
 const std::string DeliveredMessagesMetric = "ydb.topic.reader.delivered.messages";
+const std::string PartitionSessionCountMetric = "ydb.topic.reader.partition_session.count";
+const std::string CommitOffsetLagMaxMetric = "ydb.topic.reader.commit_offset.lag.max";
 const NMetrics::TLabels MockedTopicLabels{{"topic", "TestTopic"}};
 
 // A Topic read session on a mocked stream, connected and initialized on the test's thread. It sets by
@@ -1110,8 +1114,10 @@ public:
         Processor->Respond(std::move(response));
     }
 
-    // Starts the partition session and confirms its start event.
-    void StartPartition(i64 id, const std::string& path, i64 committedOffset) {
+    // Starts the partition session and confirms its start event, with `confirmCommitOffset` when given.
+    void StartPartition(i64 id, const std::string& path, i64 committedOffset,
+        std::optional<uint64_t> confirmCommitOffset = std::nullopt)
+    {
         Ydb::Topic::StreamReadMessage::FromServer response;
         auto* start = response.mutable_start_partition_session_request();
         start->mutable_partition_session()->set_partition_session_id(id);
@@ -1120,7 +1126,7 @@ public:
         Respond(std::move(response));
         auto event = Events->GetEvent(false);
         UNIT_ASSERT(event);
-        std::get<TReadSessionEvent::TStartPartitionSessionEvent>(*event).Confirm();
+        std::get<TReadSessionEvent::TStartPartitionSessionEvent>(*event).Confirm(std::nullopt, confirmCommitOffset);
     }
 
     void RunHandlers() {
@@ -1146,7 +1152,7 @@ public:
 
     TReadSessionSettings Settings;
     const std::shared_ptr<TManagedExecutor> Executor = CreateSyncManagedExecutor();
-    const std::shared_ptr<NYdb::NTests::TFakeMetricRegistry> Registry = std::make_shared<NYdb::NTests::TFakeMetricRegistry>();
+    const std::shared_ptr<NYdb::NTests::TFakeObservableGaugeRegistry> Registry = std::make_shared<NYdb::NTests::TFakeObservableGaugeRegistry>();
     const NThreading::TPromise<std::thread::id> RegistryReleased = NThreading::NewPromise<std::thread::id>();
     const std::shared_ptr<NObservability::TMetricExporter> Exporter = std::make_shared<NObservability::TMetricExporter>(
         NObservability::TMetricExporter::TScope{}, std::chrono::milliseconds(1));
@@ -1397,6 +1403,55 @@ Y_UNIT_TEST_SUITE(ReadSessionImplTest) {
         pq.Abort();
         UNIT_ASSERT(!topic.Reconnect(TPlainStatus{}));
         UNIT_ASSERT(!pq.Reconnect(TPlainStatus{}));
+    }
+
+    Y_UNIT_TEST(ConfirmPublishesRequestedCommitOffsetLag) {
+        using namespace NTopic::NTests;
+        TMockedTopicReader reader;
+        reader.StartPartition(1, "TestTopic", 10, 15);
+        const auto& requests = reader.Processor->Requests;
+        const auto confirmed = std::find_if(requests.begin(), requests.end(),
+            [](const auto& request) { return request.has_start_partition_session_response(); });
+        UNIT_ASSERT(confirmed != requests.end());
+        UNIT_ASSERT_VALUES_EQUAL(confirmed->start_partition_session_response().commit_offset(), 15);
+        UNIT_ASSERT(reader.Registry->WaitUntil([&] { return reader.Registry->HasGauge(CommitOffsetLagMaxMetric, MockedTopicLabels); }));
+        UNIT_ASSERT(reader.Registry->Observe(CommitOffsetLagMaxMetric, MockedTopicLabels) == 5.0);
+
+        Ydb::Topic::StreamReadMessage::FromServer response;
+        auto* committed = response.mutable_commit_offset_response()->add_partitions_committed_offsets();
+        committed->set_partition_session_id(1);
+        committed->set_committed_offset(15);
+        reader.Respond(std::move(response));
+        UNIT_ASSERT(reader.Registry->Observe(CommitOffsetLagMaxMetric, MockedTopicLabels) == 0.0);
+    }
+
+    Y_UNIT_TEST(ReplacedPartitionSessionIsCountedOnce) {
+        using namespace NTopic::NTests;
+        TMockedTopicReader reader;
+        reader.StartPartition(1, "TestTopic", 10, 15);
+        UNIT_ASSERT(reader.Registry->WaitUntil([&] {
+            return reader.Registry->HasGauge(PartitionSessionCountMetric, MockedTopicLabels)
+                && reader.Registry->HasGauge(CommitOffsetLagMaxMetric, MockedTopicLabels);
+        }));
+        UNIT_ASSERT(reader.Registry->Observe(CommitOffsetLagMaxMetric, MockedTopicLabels) == 5.0);
+
+        // The server starts partition session 1 again without stopping it.
+        Ydb::Topic::StreamReadMessage::FromServer response;
+        auto* start = response.mutable_start_partition_session_request();
+        start->mutable_partition_session()->set_partition_session_id(1);
+        start->mutable_partition_session()->set_path("TestTopic");
+        start->set_committed_offset(20);
+        reader.Respond(std::move(response));
+        UNIT_ASSERT(reader.Registry->Observe(PartitionSessionCountMetric, MockedTopicLabels) == 1.0);
+        UNIT_ASSERT(reader.Registry->Observe(CommitOffsetLagMaxMetric, MockedTopicLabels) == 0.0);
+
+        response.Clear();
+        auto* stop = response.mutable_stop_partition_session_request();
+        stop->set_partition_session_id(1);
+        stop->set_graceful(false);
+        reader.Respond(std::move(response));
+        UNIT_ASSERT(!reader.Registry->Observe(PartitionSessionCountMetric, MockedTopicLabels));
+        UNIT_ASSERT(!reader.Registry->Observe(CommitOffsetLagMaxMetric, MockedTopicLabels));
     }
 
     Y_UNIT_TEST(ReceivedMessagesComeFromThePartitionData) {

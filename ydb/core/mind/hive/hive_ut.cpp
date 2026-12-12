@@ -12463,6 +12463,116 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         }
     }
 
+    Y_UNIT_TEST(TestMonOperatorCommands) {
+        class TCommandTestHive : public NHive::TTestHive {
+        public:
+            using TTestHive::TTestHive;
+
+            void SetBalancerRunning(bool running) {
+                BalancerStats[static_cast<size_t>(NHive::EBalancerType::Manual)].IsRunningNow = running;
+            }
+
+            size_t GetSubactorCount() const {
+                return SubActors.size();
+            }
+
+            void AddPastGroup(ui64 tabletId, ui32 group) {
+                auto& history = Tablets.at(tabletId).TabletStorageInfo->Channels.front().History;
+                UNIT_ASSERT(!history.empty());
+                history.front().FromGeneration = std::max<ui32>(history.front().FromGeneration, 1);
+                history.insert(history.begin(), TTabletChannelInfo::THistoryEntry(0, group));
+            }
+
+            void RemovePastGroup(ui64 tabletId) {
+                auto& history = Tablets.at(tabletId).TabletStorageInfo->Channels.front().History;
+                history.erase(history.begin());
+            }
+        };
+
+        TTestBasicRuntime runtime(1, false);
+        Setup(runtime, true, 1);
+        const ui64 hiveTablet = MakeDefaultHiveID();
+        const ui64 owner = MakeTabletID(false, 1);
+        const TActorId sender = runtime.AllocateEdgeActor();
+        TCommandTestHive* hive = nullptr;
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive),
+            [&](const TActorId& tablet, TTabletStorageInfo* info) -> IActor* {
+                hive = new TCommandTestHive(info, tablet);
+                return hive;
+            });
+        MakeSureTabletIsUp(runtime, hiveTablet, 0);
+
+        auto request = [&](const TString& query, TStringBuf status = "200 Ok", HTTP_METHOD method = HTTP_METHOD_POST) {
+            runtime.SendToPipe(hiveTablet, sender, new NMon::TEvRemoteHttpInfo("/app?" + query, method),
+                0, GetPipeConfigWithRetries());
+            const auto response = runtime.GrabEdgeEventRethrow<NMon::TEvRemoteBinaryInfoRes>(sender);
+            const auto& http = response->Get()->Blob;
+            UNIT_ASSERT_STRING_CONTAINS(http, TStringBuilder() << "HTTP/1.1 " << status << "\r\n");
+            NJson::TJsonValue result;
+            UNIT_ASSERT_C(NJson::ReadJsonTree(http.substr(http.find("\r\n\r\n") + 4), &result), http);
+            return result;
+        };
+
+        // The running gate must be observable, and invalid input must never start another actor.
+        hive->SetBalancerRunning(true);
+        const auto subactors = hive->GetSubactorCount();
+        for (const TString& page : {TString("Rebalance"), TString("StorageRebalance")}) {
+            const TString prefix = "page=" + page;
+            UNIT_ASSERT_VALUES_EQUAL(request(prefix, "409 Conflict")["status"].GetString(), "NOT_STARTED");
+            UNIT_ASSERT(request(prefix, "400 Bad Request", HTTP_METHOD_GET).Has("error"));
+            for (const TString& value : {"", "0", "-1", "1.5", "1e0", "18446744073709551616", "bad"}) {
+                UNIT_ASSERT(request(prefix + "&inflight=" + value, "400 Bad Request").Has("error"));
+            }
+            // No narrowing to int32 or double: this remains a legitimate uint64 setting.
+            UNIT_ASSERT_VALUES_EQUAL(request(prefix + "&inflight=18446744073709551615", "409 Conflict")["status"].GetString(), "NOT_STARTED");
+            UNIT_ASSERT_VALUES_EQUAL(request(prefix + "&inflight=0001", "409 Conflict")["status"].GetString(), "NOT_STARTED");
+        }
+        for (const TString& value : {"", "-1", "1.5", "2147483648", "bad"}) {
+            UNIT_ASSERT(request("page=Rebalance&movements=" + value, "400 Bad Request").Has("error"));
+        }
+        for (const TString& value : {"", "-1", "1.5", "18446744073709551616", "bad"}) {
+            UNIT_ASSERT(request("page=StorageRebalance&reassigns=" + value, "400 Bad Request").Has("error"));
+        }
+        UNIT_ASSERT_VALUES_EQUAL(hive->GetSubactorCount(), subactors);
+        hive->SetBalancerRunning(false);
+        UNIT_ASSERT_VALUES_EQUAL(request("page=Rebalance&movements=0&inflight=1")["status"].GetString(), "STARTED");
+        runtime.WaitFor("balancer finishes", [&] { return hive->GetSubactorCount() == subactors; });
+        UNIT_ASSERT_VALUES_EQUAL(request("page=StorageRebalance&reassigns=0&inflight=1")["status"].GetString(), "STARTED");
+        runtime.WaitFor("balancer finishes", [&] { return hive->GetSubactorCount() == subactors; });
+
+        for (const TString& value : {"", "0", "11", "-1", "1.5", "4294967296", "bad"}) {
+            UNIT_ASSERT(request("page=MoveData&group=12345&inflight=" + value, "400 Bad Request").Has("error"));
+        }
+        UNIT_ASSERT(request("page=MoveData&group=12345", "400 Bad Request", HTTP_METHOD_GET).Has("error"));
+        for (const TString& value : {"", "-1", "1.5", "9223372036854775808", "bad"}) {
+            UNIT_ASSERT(request("page=MoveData&group=12345&numTablets=" + value, "400 Bad Request").Has("error"));
+        }
+        const auto empty = request("page=MoveData&group=12345&inflight=10");
+        UNIT_ASSERT_VALUES_EQUAL(empty["status"].GetString(), "NO_TABLETS");
+        UNIT_ASSERT_VALUES_EQUAL(empty["tablets"].GetUInteger(), 0);
+
+        auto create = MakeHolder<TEvHive::TEvCreateTablet>(owner, 1, TTabletTypes::Dummy, BINDED_CHANNELS);
+        const ui64 tablet = SendCreateTestTablet(runtime, hiveTablet, owner, std::move(create), 0, true);
+        MakeSureTabletIsUp(runtime, tablet, 0);
+        hive->AddPastGroup(tablet, 12345);
+        auto preview = request("page=MoveData&group=12345&dryRun=1", "200 Ok", HTTP_METHOD_GET);
+        UNIT_ASSERT_VALUES_EQUAL(preview["status"].GetString(), "READY");
+        UNIT_ASSERT_VALUES_EQUAL(preview["tablets"].GetUInteger(), 1);
+
+        // The target may disappear between preview and POST; do not claim a launch in that case.
+        hive->RemovePastGroup(tablet);
+        const auto disappeared = request("page=MoveData&group=12345");
+        UNIT_ASSERT_VALUES_EQUAL(disappeared["status"].GetString(), "NO_TABLETS");
+        UNIT_ASSERT_VALUES_EQUAL(disappeared["tablets"].GetUInteger(), 0);
+        hive->AddPastGroup(tablet, 12345);
+        TBlockEvents<TEvTablet::TEvMoveData> moves(runtime);
+        const auto started = request("page=MoveData&group=12345&inflight=1");
+        UNIT_ASSERT_VALUES_EQUAL(started["status"].GetString(), "STARTED");
+        UNIT_ASSERT_VALUES_EQUAL(started["tablets"].GetUInteger(), 1);
+        runtime.WaitFor("MoveData reaches the selected tablet", [&] { return !moves.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(moves.size(), 1);
+    }
+
     Y_UNIT_TEST(TestMonSettingsUint64Validation) {
         TTestBasicRuntime runtime(1, false);
         Setup(runtime, true, 1);

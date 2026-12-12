@@ -49,6 +49,16 @@ TCgiParameters GetParams(const NMon::TEvRemoteHttpInfo* ev) {
     return cgi;
 }
 
+template <typename T>
+static bool ParseMonUnsigned(const TCgiParameters& params, const TString& name, T& value) {
+    if (!params.contains(name)) {
+        return true;
+    }
+    const auto& text = params.Get(name);
+    return !text.empty() && AllOf(text, [](char c) { return c >= '0' && c <= '9'; })
+        && TryFromString(text, value);
+}
+
 // These handlers answer through NMon::TEvRemoteJsonInfoRes instead of this helper:
 //   * TTxMonEvent_TabletAvailability
 //   * TTxMonEvent_ResetTablet
@@ -2168,12 +2178,12 @@ public:
                )___";
 
         out << R"___(
-               <div class='modal fade' id='move-data' role='dialog'>
+               <div class='modal fade' id='move-data' role='dialog' tabindex='-1' aria-labelledby='move_data_title'>
                    <div class='modal-dialog' style='width:60%'>
                        <div class='modal-content'>
                            <div class='modal-header'>
-                               <button type='button' class='close' data-dismiss='modal'>&times;</button>
-                               <h4 class='modal-title'>Move Tablets Data</h4>
+                               <button type='button' class='close' data-dismiss='modal' aria-label='Close'>&times;</button>
+                               <h4 id='move_data_title' class='modal-title'>Move Tablets Data</h4>
                            </div>
                            <div class='modal-body'>
                                <div class='row'>
@@ -2199,7 +2209,7 @@ public:
                                    <div class='col-md-3'>
                                        <label for='move_data_inflight'>Inflight</label>
                                        <div class='input-group'>
-                                           <input id='move_data_inflight' type='number' value='1' min='1' max='10' class='form-control'>
+                                           <input id='move_data_inflight' type='number' value='1' min='1' max='10' step='1' required class='form-control'>
                                            <span class='input-group-addon'>1-10</span>
                                        </div>
                                    </div>
@@ -2212,7 +2222,7 @@ public:
                                    <div class='col-md-3'>
                                        <div id='move_data_confirm_group' style='visibility:hidden'>
                                            <label for='move_data_confirm'>Confirm number of tablets</label>
-                                           <input id='move_data_confirm' type='number' class='form-control'>
+                                           <input id='move_data_confirm' type='number' min='1' step='1' class='form-control'>
                                        </div>
                                    </div>
                                    <div class='col-md-6'>
@@ -2221,9 +2231,9 @@ public:
                                </div>
                            </div>
                            <div class='modal-footer'>
-                               <span id='move_data_status' style='float:left'></span>
+                               <span id='move_data_status' role='status' style='float:left'></span>
                                <button id='move_data_button_query' type='submit' class='btn btn-default' onclick='queryMoveData();'>Query</button>
-                               <button id='move_data_button_start' type='submit' class='btn btn-default disabled' onclick='startMoveData();'>Move Data</button>
+                               <button id='move_data_button_start' type='button' disabled class='btn btn-default disabled' onclick='startMoveData();'>Move Data</button>
                                <button type='button' class='btn btn-default' data-dismiss='modal'>Cancel</button>
                            </div>
                        </div>
@@ -2232,12 +2242,12 @@ public:
                )___";
 
         out << R"___(
-               <div class='modal fade' id='rebalance' role='dialog'>
+               <div class='modal fade' id='rebalance' role='dialog' tabindex='-1' aria-labelledby='balancer_title'>
                    <div class='modal-dialog' style='width:60%'>
                        <div class='modal-content'>
                            <div class='modal-header'>
-                               <button type='button' class='close' data-dismiss='modal'>&times;</button>
-                               <h4 class='modal-title'>Balancer</h4>
+                               <button type='button' class='close' data-dismiss='modal' aria-label='Close'>&times;</button>
+                               <h4 id='balancer_title' class='modal-title'>Balancer</h4>
                            </div>
                            <div class='modal-body'>
                                <div class='row'>
@@ -2252,14 +2262,14 @@ public:
                                    <div class='col-md-3'>
                                        <label for='balancer_max_movements'>Max movements</label>
                                        <div in='balancer_max_movements' class='input-group'>
-                                           <input id='balancer_max_movements' type='number' value='1000' class='form-control'>
+                                           <input id='balancer_max_movements' type='number' value='1000' min='0' max='2147483647' step='1' required class='form-control'>
                                        </div>
                                        <br>
                                    </div>
                                    <div class='col-md-3'>
                                        <label for='balancer_in_flight'>In-flight</label>
                                        <div in='balancer_in_flight' class='input-group'>
-                                           <input id='balancer_in_flight' type='number' value='1' class='form-control'>
+                                           <input id='balancer_in_flight' type='number' value='1' min='1' max='18446744073709551615' step='1' required class='form-control'>
                                        </div>
                                        <br>
                                    </div>
@@ -2272,7 +2282,8 @@ public:
                                </div>
                                <div class='row'>
                                    <div class='col-md-2'>
-                                       <button type='submit' class='btn btn-primary' onclick='rebalanceTablets()' data-dismiss='modal' id='run-balancer'>Run</button>
+                                       <button type='button' class='btn btn-primary' onclick='rebalanceTablets()' id='run-balancer'>Run</button>
+                                       <div id='balancer_status' role='status'></div>
                                    </div>
                                </div>
                                <div class='row'>
@@ -2525,35 +2536,62 @@ function getMoveDataUrl() {
     return url;
 }
 
-function getMoveDataError(jqXHR, status) {
+function getCommandError(jqXHR, status) {
     if (jqXHR.responseJSON && jqXHR.responseJSON.error) {
         return jqXHR.responseJSON.error;
     }
-    return status;
+    return 'Request failed (' + status + '). Check the current state before retrying.';
 }
 
 var moveDataRequestId = 0;
 var moveDataPreviewUrl = null;
+var moveDataTabletsFound = 0;
+var moveDataStarting = false;
+
+function updateMoveDataControls() {
+    if (moveDataStarting && $('#move_data_button_query, #move_data_button_start').is(':focus')) {
+        $('#move-data').focus();
+    }
+    $('#move_data_button_query').prop('disabled', moveDataStarting);
+    $('#move_data_button_start').prop('disabled', moveDataStarting || moveDataPreviewUrl === null)
+        .toggleClass('disabled', moveDataStarting || moveDataPreviewUrl === null);
+}
 
 function resetMoveDataPreview() {
     ++moveDataRequestId;
     moveDataPreviewUrl = null;
-    $('#move_data_button_start').addClass('disabled');
+    moveDataTabletsFound = 0;
+    updateMoveDataControls();
     $('#move_data_tablets_found').text('-');
     $('#move_data_confirm_group').css({visibility: 'hidden'});
     $('#move_data_confirm').val('');
-    $('#move_data_status').text('');
+    document.getElementById('move_data_confirm').setCustomValidity('');
 }
 
 function isCurrentMoveDataRequest(requestId, url) {
     return requestId === moveDataRequestId && url === getMoveDataUrl();
 }
 
+$('#move-data').on('shown.bs.modal', function() {
+    $('#move_data_groups').focus();
+});
+$('#rebalance').on('shown.bs.modal', function() {
+    $('#balancer_max_movements').focus();
+    $.ajax({
+        url: '?TabletID=' + hiveId + '&page=LandingData&moves=1',
+        dataType: 'json',
+        success: updateMoveHistory
+    });
+});
 $('#move_data_subactors').attr('href', '?TabletID=' + hiveId + '&page=Subactors');
 $('#move_data_groups, #move_data_storage_pool').on('input', resetMoveDataPreview);
 
 function queryMoveData() {
+    if (moveDataStarting) {
+        return;
+    }
     resetMoveDataPreview();
+    $('#move_data_status').text('Querying tablets...');
     var requestId = moveDataRequestId;
     var url = getMoveDataUrl();
     $.ajax({
@@ -2563,57 +2601,79 @@ function queryMoveData() {
             if (!isCurrentMoveDataRequest(requestId, url)) {
                 return;
             }
+            if (!result || result.status !== 'READY' || !Number.isSafeInteger(result.tablets) || result.tablets < 0) {
+                $('#move_data_status').text('Unexpected Move Data preview response.');
+                return;
+            }
+            moveDataTabletsFound = result.tablets;
             $('#move_data_tablets_found').text(result.tablets);
             if (result.tablets > 0) {
                 moveDataPreviewUrl = url;
-                $('#move_data_button_start').removeClass('disabled');
             }
+            updateMoveDataControls();
+            $('#move_data_status').text(result.tablets ? 'Ready to move data.' : 'No tablets to move.');
             $('#move_data_confirm_group').css({visibility: result.tablets > maxReassigns ? 'visible' : 'hidden'});
         },
         error: function(jqXHR, status) {
-            if (!isCurrentMoveDataRequest(requestId, url)) {
-                return;
+            if (isCurrentMoveDataRequest(requestId, url)) {
+                $('#move_data_status').text(getCommandError(jqXHR, status));
             }
-            $('#move_data_status').text(getMoveDataError(jqXHR, status));
         }
     });
 }
 
 function startMoveData() {
-    if ($('#move_data_button_start').hasClass('disabled')) {
+    if (moveDataStarting || moveDataPreviewUrl === null) {
         return;
     }
     var previewUrl = moveDataPreviewUrl;
-    if (previewUrl === null || previewUrl !== getMoveDataUrl()) {
+    if (previewUrl !== getMoveDataUrl()) {
         resetMoveDataPreview();
         return;
     }
-    var requestId = ++moveDataRequestId;
-    moveDataPreviewUrl = null;
-    var url = previewUrl + '&inflight=' + $('#move_data_inflight').val();
+    var inflight = document.getElementById('move_data_inflight');
+    if (!inflight.reportValidity()) {
+        return;
+    }
+    if (moveDataTabletsFound > maxReassigns) {
+        var confirmation = document.getElementById('move_data_confirm');
+        confirmation.setCustomValidity('');
+        if (!confirmation.value || !confirmation.checkValidity()
+            || Math.abs(confirmation.valueAsNumber - moveDataTabletsFound) > 10) {
+            confirmation.setCustomValidity('Confirm the number of tablets found.');
+            confirmation.reportValidity();
+            return;
+        }
+    }
+    var url = previewUrl + '&inflight=' + encodeURIComponent(inflight.valueAsNumber);
     var num_tablets = $('#move_data_confirm').val();
     if (num_tablets) {
-        url = url + '&numTablets=' + num_tablets;
+        url = url + '&numTablets=' + encodeURIComponent(Number(num_tablets));
     }
-    $('#move_data_button_start').addClass('disabled');
+    // Launch state must survive edits, closing the dialog, and delayed preview responses.
+    moveDataStarting = true;
+    resetMoveDataPreview();
+    $('#move_data_status').text('Starting move data...');
     $.ajax({
         type: 'POST',
         url: url,
         dataType: 'json',
         success: function(result) {
-            if (!isCurrentMoveDataRequest(requestId, previewUrl)) {
-                return;
+            if (result && result.status === 'STARTED' && Number.isSafeInteger(result.tablets) && result.tablets > 0) {
+                $('#move_data_status').text('Started move data for ' + result.tablets + ' tablets');
+            } else if (result && result.status === 'NO_TABLETS' && result.tablets === 0) {
+                $('#move_data_status').text('No tablets to move. No operation was started.');
+            } else {
+                $('#move_data_status').text('Unexpected Move Data response. Check the current state before retrying.');
             }
-            $('#move_data_status').text('Started move data for ' + result.tablets + ' tablets');
         },
         error: function(jqXHR, status) {
-            if (!isCurrentMoveDataRequest(requestId, previewUrl)) {
-                return;
-            }
-            $('#move_data_status').text(getMoveDataError(jqXHR, status));
-            moveDataPreviewUrl = previewUrl;
-            $('#move_data_button_start').removeClass('disabled');
+            $('#move_data_status').text(getCommandError(jqXHR, status));
         },
+        complete: function() {
+            moveDataStarting = false;
+            updateMoveDataControls();
+        }
     });
 }
 
@@ -2662,10 +2722,51 @@ function drainNode(element, nodeId) {
     $.ajax({type: 'POST', url: ('?TabletID=' + hiveId + '&node=' + nodeId + '&page=DrainNode'), success: function(){ $(element).addClass('blinking'); Nodes[nodeId].Drain = true; }});
 }
 
+var balancerStarting = false;
+
+$('#balancer_in_flight').on('input', function() { this.setCustomValidity(''); });
+
+function validateBalancerInflight(input) {
+    var digits = input.value.replace(/^0+/, '');
+    var maximum = '18446744073709551615';
+    var valid = /^[0-9]+$/.test(input.value) && digits.length > 0
+        && (digits.length < maximum.length || (digits.length === maximum.length && digits <= maximum));
+    input.setCustomValidity(valid ? '' : 'Enter a positive whole number using decimal digits.');
+    return input.reportValidity();
+}
+
 function rebalanceTablets() {
-    var max_movements = $('#balancer_max_movements').val();
-    var in_flight = $('#balancer_in_flight').val();
-    $.ajax({type: 'POST', url: ('?TabletID=' + hiveId + '&page=Rebalance&movements=' + max_movements + '&inflight=' + in_flight)});
+    if (balancerStarting) {
+        return;
+    }
+    var movements = document.getElementById('balancer_max_movements');
+    var inflight = document.getElementById('balancer_in_flight');
+    if (!movements.reportValidity() || !validateBalancerInflight(inflight)) {
+        return;
+    }
+    balancerStarting = true;
+    if ($('#run-balancer').is(':focus')) {
+        $('#rebalance').focus();
+    }
+    $('#run-balancer').prop('disabled', true);
+    $('#balancer_status').text('Starting balancer...');
+    $.ajax({
+        type: 'POST',
+        url: '?TabletID=' + hiveId + '&page=Rebalance&movements=' + encodeURIComponent(movements.valueAsNumber)
+            + '&inflight=' + encodeURIComponent(inflight.value),
+        dataType: 'json',
+        success: function(result) {
+            $('#balancer_status').text(result && result.status === 'STARTED'
+                ? 'Balancer started.' : 'Unexpected balancer response. Check current balancers before retrying.');
+        },
+        error: function(jqXHR, status) {
+            $('#balancer_status').text(getCommandError(jqXHR, status));
+        },
+        complete: function() {
+            balancerStarting = false;
+            $('#run-balancer').prop('disabled', false);
+        }
+    });
 }
 
 function rebalanceTabletsFromScratch(element) {
@@ -2757,8 +2858,18 @@ function getBalancerString(balancer) {
     return 'runs=' + balancer.TotalRuns + ' moves=' + balancer.TotalMovements;
 }
 
+function updateMoveHistory(result) {
+    if ('Moves' in result) {
+        $('#move_history > tbody').empty();
+        (result.Moves || []).forEach(function(move) {
+            $(move).appendTo('#move_history > tbody');
+        });
+    }
+}
+
 function fillDataShort(result) {
     try {
+        updateMoveHistory(result);
         if ("TotalTablets" in result) {
             var percent = Math.floor(result.RunningTablets * 100 / result.TotalTablets) + '%';
             var values = result.RunningTablets + ' of ' + result.TotalTablets;
@@ -2830,14 +2941,10 @@ function onFreshDataShort(result) {
 }
 
 function onFreshDataLong(result) {
-    var nlen;
+    var i, nlen;
     try {
         fillDataShort(result);
         if ("Nodes" in result) {
-            $('#move_history > tbody > tr').remove();
-            for (var i in result.Moves) {
-                $(result.Moves[i]).appendTo('#move_history > tbody');
-            }
             var old_nodes = {};
             if (Empty) {
                 // initialization
@@ -2971,7 +3078,7 @@ function updateDataShort() {
         updateDataLong();
         return;
     }
-    $.ajax({url: ('?TabletID=' + hiveId + '&page=LandingData'),
+    $.ajax({url: ('?TabletID=' + hiveId + '&page=LandingData' + ($('#rebalance').hasClass('in') ? '&moves=1' : '')),
         success: function(result){ onFreshDataShort(result); },
         error: function(){ toggleAlert(); setTimeout(updateDataShort, 1000); }
     });
@@ -3546,7 +3653,8 @@ public:
     const TActorId Source;
     int MaxMovements = 1000;
     ui64 MaxInFlight = 1;
-    TString Response = "{}";
+    TString Response;
+    bool ValidParameters = true;
     TString Status = THttpStatus::OK;
     THolder<NMon::TEvRemoteHttpInfo> Event;
 
@@ -3556,8 +3664,8 @@ public:
         , Event(ev->Release())
     {
         auto cgi = GetParams(Event.Get());
-        MaxMovements = FromStringWithDefault(cgi.Get("movements"), MaxMovements);
-        MaxInFlight = FromStringWithDefault(cgi.Get("inflight"), MaxInFlight);
+        ValidParameters = ParseMonUnsigned(cgi, "movements", MaxMovements)
+            && ParseMonUnsigned(cgi, "inflight", MaxInFlight) && MaxInFlight > 0;
     }
 
     TTxType GetTxType() const override { return NHive::TXTYPE_MON_REBALANCE; }
@@ -3568,11 +3676,19 @@ public:
             Status = THttpStatus::BAD_REQUEST;
             return true;
         }
+        if (!ValidParameters) {
+            Response = R"({"error":"movements must be a non-negative int32 and inflight a positive uint64"})";
+            Status = THttpStatus::BAD_REQUEST;
+            return true;
+        }
         bool started = Self->StartHiveBalancer({
             .Type = EBalancerType::Manual,
             .MaxMovements = MaxMovements,
             .MaxInFlight = MaxInFlight,
         });
+        Response = started ? R"({"status":"STARTED"})"
+            : R"({"status":"NOT_STARTED","error":"Another balancer is already running"})";
+        Status = started ? THttpStatus::OK : THttpStatus::CONFLICT;
         YDB_LOG_INFO("Hive UI: manual rebalance requested",
             {"logPrefix", GetLogPrefix()},
             {"user", GetMonUserForLog(Event.Get())},
@@ -3591,7 +3707,8 @@ class TTxMonEvent_StorageRebalance : public TTransactionBase<THive> {
 public:
     const TActorId Source;
     TStorageBalancerSettings Settings;
-    TString Response = "{}";
+    TString Response;
+    bool ValidParameters = true;
     TString Status = THttpStatus::OK;
     THolder<NMon::TEvRemoteHttpInfo> Event;
 
@@ -3601,8 +3718,9 @@ public:
         , Event(ev->Release())
     {
         auto cgi = GetParams(Event.Get());
-        Settings.NumReassigns = FromStringWithDefault(cgi.Get("reassigns"), 1000);
-        Settings.MaxInFlight = FromStringWithDefault(cgi.Get("inflight"), 1);
+        Settings.NumReassigns = 1000;
+        ValidParameters = ParseMonUnsigned(cgi, "reassigns", Settings.NumReassigns)
+            && ParseMonUnsigned(cgi, "inflight", Settings.MaxInFlight) && Settings.MaxInFlight > 0;
         Settings.StoragePool = cgi.Get("pool");
     }
 
@@ -3614,7 +3732,15 @@ public:
             Status = THttpStatus::BAD_REQUEST;
             return true;
         }
+        if (!ValidParameters) {
+            Response = R"({"error":"reassigns must be a non-negative uint64 and inflight a positive uint64"})";
+            Status = THttpStatus::BAD_REQUEST;
+            return true;
+        }
         bool started = Self->StartHiveStorageBalancer(Settings);
+        Response = started ? R"({"status":"STARTED"})"
+            : R"({"status":"NOT_STARTED","error":"Another balancer is already running"})";
+        Status = started ? THttpStatus::OK : THttpStatus::CONFLICT;
         YDB_LOG_INFO("Hive UI: storage rebalance requested",
             {"logPrefix", GetLogPrefix()},
             {"user", GetMonUserForLog(Event.Get())},
@@ -3790,8 +3916,12 @@ public:
         StoragePool = params.Get("storagePool");
         DryRun = FromStringWithDefault(params.Get("dryRun"), DryRun);
         Wait = FromStringWithDefault(params.Get("wait"), Wait);
-        MaxInFlight = std::clamp<ui32>(FromStringWithDefault(params.Get("inflight"), MaxInFlight), 1, 10);
-        NumTablets = FromStringWithDefault(params.Get("numTablets"), NumTablets);
+        if (!ParseMonUnsigned(params, "inflight", MaxInFlight) || MaxInFlight < 1 || MaxInFlight > 10) {
+            Error = "inflight must be an integer between 1 and 10";
+        }
+        if (!ParseMonUnsigned(params, "numTablets", NumTablets)) {
+            Error = "numTablets must be a non-negative int64";
+        }
     }
 
     TTxType GetTxType() const override { return NHive::TXTYPE_MON_MOVE_DATA; }
@@ -3881,6 +4011,7 @@ public:
         } else if (!Wait) {
             NJson::TJsonValue response;
             response["tablets"] = TabletsFound;
+            response["status"] = DryRun ? "READY" : TabletsFound ? "STARTED" : "NO_TABLETS";
             ctx.Send(Source, MakeRawHttpEvent(THttpStatus::OK, NJson::WriteJson(response, false)));
         }
     }

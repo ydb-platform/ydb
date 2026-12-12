@@ -3,6 +3,8 @@
 #include "schemeshard_export_flow_proposals.h"
 #include "schemeshard_impl.h"
 
+#include <ydb/services/workload_manager/common/service_id.h>
+#include <ydb/services/workload_manager/events.h>
 #include <ydb/public/api/protos/ydb_export.pb.h>
 #include <ydb/public/api/protos/ydb_import.pb.h>
 
@@ -281,8 +283,39 @@ void TSchemeShard::Handle(TEvPrivate::TEvExportUploadMetadataResult::TPtr& ev, c
 
 void TSchemeShard::ResumeExports(const TVector<ui64>& exportIds, const TActorContext& ctx) {
     for (const ui64 id : exportIds) {
+        const auto& info = *Exports.at(id);
+        if (info.ExportMetadata.HasWorkloadVersion() && (info.IsPreparing() || info.IsWorking())) {
+            using EState = TExportInfo::EState;
+            const bool pendingClassifiers = info.ExportMetadata.ClassifiersSize()
+                && (info.State == EState::CreateExportDir || info.State == EState::UploadExportMetadata);
+            if (pendingClassifiers || AnyOf(info.Items, [](const auto& item) {
+                return item.SourcePathType == NKikimrSchemeOp::EPathTypeResourcePool
+                    && item.State != EState::Done && item.State != EState::Cancelled;
+            })) {
+                Send(NWorkloadManager::MakeServiceId(SelfId().NodeId()),
+                    new NWorkloadManager::TEvGetVersion(TPath::Init(info.DomainPathId, this).PathString()),
+                    IEventHandle::FlagTrackDelivery, id);
+                continue;
+            }
+        }
         Execute(CreateTxProgressExport(id), ctx);
     }
+}
+
+void TSchemeShard::Handle(NWorkloadManager::TEvGetVersionResponse::TPtr& ev, const TActorContext& ctx) {
+    const auto info = Exports.Value(ev->Cookie, nullptr);
+    if (!info) {
+        return;
+    }
+    const auto& result = *ev->Get();
+    TString error;
+    if (result.Status != Ydb::StatusIds::SUCCESS) {
+        error = TStringBuilder() << "Cannot check workload version: " << Ydb::StatusIds::StatusCode_Name(result.Status)
+            << " " << result.Issues.ToOneLineString();
+    } else if (result.Version != info->ExportMetadata.GetWorkloadVersion()) {
+        error = "Workload version changed during encrypted export";
+    }
+    Execute(CreateTxProgressExport(ev->Cookie, std::move(error)), ctx);
 }
 
 void TSchemeShard::Handle(TEvPrivate::TEvExportCompletionUploadResult::TPtr& ev, const TActorContext& ctx) {

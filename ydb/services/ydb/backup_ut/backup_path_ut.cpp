@@ -2,6 +2,7 @@
 #include "fs_backup_test_base.h"
 
 #include <util/random/random.h>
+#include <util/system/event.h>
 #include <util/folder/path.h>
 #include <util/folder/tempdir.h>
 
@@ -9,6 +10,7 @@
 #include <ydb/library/testlib/parquet_helpers/parquet_helpers.h>
 #include <ydb/library/backup/proto/proto.h>
 #include <ydb/core/backup/common/metadata.h>
+#include <ydb/core/backup/common/checksum.h>
 #include <ydb/public/api/protos/ydb_coordination.pb.h>
 #include <ydb/public/api/protos/ydb_rate_limiter.pb.h>
 
@@ -2445,6 +2447,359 @@ Y_UNIT_TEST_SUITE_F(PathAliasingExplicitExport, TPathAliasExplicitExportFixture)
         UNIT_ASSERT_C(future.Wait(TDuration::Seconds(60)), "Export request did not complete");
         WaitOpSuccess(future.ExtractValueSync());
         UNIT_ASSERT((TFsPath(GetTempDir().Path()) / "archive" / "scheme.pb").Exists());
+    }
+}
+
+template <class TStorageFixture>
+class TWorkloadBackupFixture : public TStorageFixture {
+    void SetUp(NUnitTest::TTestContext&) override {
+        auto* flags = this->AppConfig().MutableFeatureFlags();
+        flags->SetEnableResourcePools(true);
+        flags->SetEnableFsBackups(true);
+        flags->SetEnableExportFiltering(true);
+        const auto created = this->YdbQueryClient().ExecuteQuery(
+            "CREATE RESOURCE POOL analytics WITH (concurrent_query_limit=4);"
+            "CREATE RESOURCE POOL CLASSIFIER interactive WITH (resource_pool='analytics', rank=7);",
+            NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+    }
+};
+
+using TWorkloadBackupS3Fixture = TWorkloadBackupFixture<TS3BackupTestFixture>;
+using TWorkloadBackupFsFixture = TWorkloadBackupFixture<TFsBackupTestFixture>;
+
+Y_UNIT_TEST_SUITE_F(WorkloadManagerBackupS3, TWorkloadBackupS3Fixture) {
+    Y_UNIT_TEST_TWIN(EncryptedClassifierResume, AlterClassifier) {
+        using NKikimr::NWrappers::NTestHelpers::TS3Mock;
+        const auto port = Server().GetPortManager().GetPort();
+        TS3Mock::TSettings mockSettings(port);
+        TManualEvent classifierUploaded;
+        std::atomic<ui32> sqlWrites = 0;
+        mockSettings.ErrorResponse = [&](TStringBuf method, TStringBuf path) -> TString {
+            if (method == "PUT" && path.EndsWith("/create_resource_pool_classifier.sql.enc")) {
+                ++sqlWrites;
+            }
+            // Keep the first uploader in UploadExportMetadata after its SQL PUT has succeeded.
+            if (method == "PUT" && sqlWrites == 1 && path.EndsWith("/metadata.json.enc")) {
+                classifierUploaded.Signal();
+                return "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n";
+            }
+            return {};
+        };
+        TS3Mock mock(mockSettings);
+        UNIT_ASSERT_C(mock.Start(), mock.GetError());
+        auto settings = MakeExportSettings("/Root", "backup");
+        settings.Endpoint(Sprintf("localhost:%u", port)).NumberOfRetries(10)
+            .AppendExcludeRegexp("^\\.\\.\\./workload_manager/pools/")
+            .SymmetricEncryption(NExport::TEncryptionAlgorithm::AES_128_GCM, "Cool random key!");
+        const auto operation = YdbExportClient().ExportToS3(settings).GetValueSync();
+        UNIT_ASSERT_C(!operation.Ready() || operation.Status().IsSuccess(), operation.Status().GetIssues().ToString());
+        UNIT_ASSERT_C(classifierUploaded.WaitT(TDuration::Seconds(60)), "Classifier SQL was not uploaded");
+        if (AlterClassifier) {
+            const auto altered = YdbQueryClient().ExecuteQuery(
+                "ALTER RESOURCE POOL CLASSIFIER interactive SET (rank=11);", NQuery::TTxControl::NoTx()).GetValueSync();
+            UNIT_ASSERT_C(altered.IsSuccess(), altered.GetIssues().ToString());
+        }
+
+        auto& runtime = *Server().GetRuntime();
+        runtime.SendToPipe(runtime.GetAppData().DomainsInfo->GetDomain()->SchemeRoot,
+            runtime.AllocateEdgeActor(), new NActors::TEvents::TEvPoisonPill());
+        const auto result = WaitOpStatus(operation, AlterClassifier ? EStatus::CANCELLED : EStatus::SUCCESS);
+        if (AlterClassifier) {
+            UNIT_ASSERT_STRING_CONTAINS(result->Status().GetIssues().ToString(), "Workload version changed");
+        }
+        UNIT_ASSERT_VALUES_EQUAL(sqlWrites.load(), AlterClassifier ? 1U : 2U);
+    }
+
+    Y_UNIT_TEST(SelectiveClassifierAndFullRestore) {
+        auto execute = [&](const TString& sql) {
+            const auto result = YdbQueryClient().ExecuteQuery(sql, NQuery::TTxControl::NoTx()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            return result;
+        };
+        WaitOpSuccess(YdbExportClient().ExportToS3(MakeExportSettings("/Root", "backup")).GetValueSync());
+        execute("DROP RESOURCE POOL CLASSIFIER interactive; DROP RESOURCE POOL analytics;");
+
+        auto selective = MakeImportSettings("backup", "");
+        selective.AppendItem({.SrcPath = ".../workload_manager/classifiers/interactive"});
+        const auto partial = WaitOpSuccess(YdbImportClient().ImportFromS3(selective).GetValueSync());
+        UNIT_ASSERT_STRING_CONTAINS(partial->Status().GetIssues().ToString(), "interactive");
+        const auto full = WaitOpSuccess(YdbImportClient().ImportFromS3(MakeImportSettings("backup", "")).GetValueSync());
+        UNIT_ASSERT_C(full->Status().GetIssues().Empty(), full->Status().GetIssues().ToString());
+        auto existing = MakeImportSettings("backup", "");
+        existing.AppendItem({.Dst = "/Root/.metadata/workload_manager/pools/analytics", .SrcPath = ".../workload_manager/pools/analytics"});
+        const auto duplicate = WaitOpSuccess(YdbImportClient().ImportFromS3(existing).GetValueSync());
+        UNIT_ASSERT_STRING_CONTAINS(duplicate->Status().GetIssues().ToString(), "analytics");
+        const auto result = execute("SELECT Name FROM `/Root/.sys/resource_pool_classifiers` WHERE Name = 'interactive';");
+        UNIT_ASSERT_VALUES_EQUAL(result.GetResultSet(0).RowsCount(), 1);
+    }
+}
+
+Y_UNIT_TEST_SUITE_F(WorkloadManagerBackupFs, TWorkloadBackupFsFixture) {
+    Y_UNIT_TEST(DisableWorkloadExport) {
+        Server().GetRuntime()->GetAppData().FeatureFlags.SetEnableWorkloadManagerBackupRestore(false);
+        const auto created = YdbQueryClient().ExecuteQuery("CREATE TABLE inventory (id Uint64, PRIMARY KEY (id));",
+            NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+        WaitOpSuccess(YdbExportClient().ExportToFs(MakeExportSettings("/Root")).GetValueSync());
+        const TFsPath root(GetTempDir().Path());
+        UNIT_ASSERT((root / "inventory/scheme.pb").Exists());
+        UNIT_ASSERT(!(root / ".../workload_manager").Exists());
+        UNIT_ASSERT(!TFileInput(root / "SchemaMapping/mapping.json").ReadAll().Contains(".../workload_manager"));
+    }
+
+    Y_UNIT_TEST_TWIN(DisableWorkloadRestore, WithTable) {
+        auto execute = [&](const TString& query) {
+            const auto result = YdbQueryClient().ExecuteQuery(query, NQuery::TTxControl::NoTx()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+        if (WithTable) {
+            execute("CREATE TABLE inventory (id Uint64, PRIMARY KEY (id));");
+        }
+        WaitOpSuccess(YdbExportClient().ExportToFs(MakeExportSettings("/Root")).GetValueSync());
+        execute("DROP RESOURCE POOL CLASSIFIER interactive; DROP RESOURCE POOL analytics;");
+        if (WithTable) {
+            execute("DROP TABLE inventory;");
+        }
+        Server().GetRuntime()->GetAppData().FeatureFlags.SetEnableWorkloadManagerBackupRestore(false);
+        auto selective = MakeImportSettings("");
+        selective.AppendItem({.SrcPathDb = ".../workload_manager/classifiers/interactive"});
+        const auto rejected = WaitOpStatus(YdbImportClient().ImportFromFs(selective).GetValueSync(), NYdb::EStatus::CANCELLED);
+        UNIT_ASSERT_STRING_CONTAINS(rejected->Status().GetIssues().ToString(), "EnableWorkloadManagerBackupRestore is disabled");
+        const auto full = WaitOpSuccess(YdbImportClient().ImportFromFs(MakeImportSettings("")).GetValueSync());
+        UNIT_ASSERT_STRING_CONTAINS(full->Status().GetIssues().ToString(), "Skipped resource pools and classifiers");
+        if (WithTable) {
+            ValidateHasYdbTables({"/Root/inventory"});
+        }
+        execute("CREATE RESOURCE POOL analytics WITH (concurrent_query_limit=4);"
+            "CREATE RESOURCE POOL CLASSIFIER interactive WITH (resource_pool='analytics', rank=7);");
+    }
+
+    Y_UNIT_TEST_TWIN(IncludeWorkloadAtDatabaseRoot, ExplicitRoot) {
+        auto settings = MakeExportSettings("/Root");
+        if (ExplicitRoot) {
+            settings.AppendItem({"/Root", ""});
+        }
+        WaitOpSuccess(YdbExportClient().ExportToFs(settings).GetValueSync());
+
+        const TFsPath root(GetTempDir().Path());
+        const auto pool = root / ".../workload_manager/pools/001";
+        const auto classifier = root / ".../workload_manager/classifiers/001";
+        UNIT_ASSERT_STRING_CONTAINS(TFileInput(pool / "create_resource_pool.sql").ReadAll(), "CREATE RESOURCE POOL `analytics`");
+        UNIT_ASSERT_STRING_CONTAINS(TFileInput(classifier / "create_resource_pool_classifier.sql").ReadAll(),
+            "CREATE RESOURCE POOL CLASSIFIER `interactive`");
+        UNIT_ASSERT(!(classifier / "permissions.pb").Exists());
+    }
+
+    Y_UNIT_TEST(RestorePoolIntoFreshDatabase) {
+        const TString pools = "/Root/.metadata/workload_manager/pools";
+        const auto owner = YdbSchemeClient().ModifyPermissions(pools + "/analytics",
+            NYdb::NScheme::TModifyPermissionsSettings().AddChangeOwner("archive-owner@builtin")).GetValueSync();
+        UNIT_ASSERT_C(owner.IsSuccess(), owner.GetIssues().ToString());
+        WaitOpSuccess(YdbExportClient().ExportToFs(MakeExportSettings("/Root")).GetValueSync());
+
+        TFsBackupTestFixture target;
+        auto& flags = *target.AppConfig().MutableFeatureFlags();
+        flags.SetEnableResourcePools(true);
+        flags.SetEnableFsBackups(true);
+        flags.SetEnableExportFiltering(true);
+        const auto before = target.YdbSchemeClient().DescribePath(pools).GetValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(before.GetStatus(), EStatus::SCHEME_ERROR, before.GetIssues().ToString());
+
+        auto settings = MakeImportSettings("");
+        settings.AppendItem({.SrcPathDb = ".../workload_manager/pools/analytics"});
+        const auto op = target.WaitOpSuccess(target.YdbImportClient().ImportFromFs(settings).GetValueSync());
+        UNIT_ASSERT_C(op->Status().GetIssues().Empty(), op->Status().GetIssues().ToString());
+        const auto restored = target.YdbSchemeClient().DescribePath(pools + "/analytics").GetValueSync();
+        UNIT_ASSERT_C(restored.IsSuccess(), restored.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(restored.GetEntry().Owner, "archive-owner@builtin");
+        const auto directory = target.YdbSchemeClient().DescribePath(pools).GetValueSync();
+        UNIT_ASSERT_C(directory.IsSuccess(), directory.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(directory.GetEntry().Owner, BUILTIN_ACL_METADATA);
+    }
+
+    Y_UNIT_TEST_TWIN(RestorePoolAndClassifier, ExistingPool) {
+        const TString poolPath = "/Root/.metadata/workload_manager/pools/analytics";
+        const auto granted = YdbSchemeClient().ModifyPermissions(poolPath,
+            NYdb::NScheme::TModifyPermissionsSettings().AddGrantPermissions({"readers@builtin", {"ydb.generic.read"}})
+                .AddChangeOwner("archive-owner@builtin")).GetValueSync();
+        UNIT_ASSERT_C(granted.IsSuccess(), granted.GetIssues().ToString());
+
+        auto execute = [&](const TString& sql) {
+            const auto result = YdbQueryClient().ExecuteQuery(sql, NQuery::TTxControl::NoTx()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            return result;
+        };
+        execute("CREATE RESOURCE POOL CLASSIFIER reporting WITH (resource_pool='analytics', rank=11);");
+        auto exportSettings = MakeExportSettings("/Root");
+        auto importSettings = MakeImportSettings("");
+        if (!ExistingPool) {
+            const TString key = "Cool random key!";
+            exportSettings.SymmetricEncryption(NExport::TEncryptionAlgorithm::AES_128_GCM, key.c_str());
+            importSettings.SymmetricKey(key.c_str());
+        }
+        WaitOpSuccess(YdbExportClient().ExportToFs(exportSettings).GetValueSync());
+        execute("DROP RESOURCE POOL CLASSIFIER interactive;");
+        execute("DROP RESOURCE POOL CLASSIFIER reporting;");
+        if (ExistingPool) {
+            execute("ALTER RESOURCE POOL analytics SET (concurrent_query_limit=8);");
+            const auto revoked = YdbSchemeClient().ModifyPermissions(poolPath,
+                NYdb::NScheme::TModifyPermissionsSettings().AddRevokePermissions({"readers@builtin", {"ydb.generic.read"}})
+                    .AddChangeOwner("current-owner@builtin")).GetValueSync();
+            UNIT_ASSERT_C(revoked.IsSuccess(), revoked.GetIssues().ToString());
+        } else {
+            execute("DROP RESOURCE POOL analytics;");
+        }
+
+        const auto op = WaitOpSuccess(YdbImportClient().ImportFromFs(importSettings).GetValueSync());
+        const auto issues = op->Status().GetIssues().ToString();
+        if (ExistingPool) {
+            UNIT_ASSERT_STRING_CONTAINS(issues, "analytics");
+        } else {
+            UNIT_ASSERT_C(op->Status().GetIssues().Empty(), issues);
+        }
+
+        const auto describe = YdbSchemeClient().DescribePath(poolPath).GetValueSync();
+        UNIT_ASSERT_C(describe.IsSuccess(), describe.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(describe.GetEntry().Owner, ExistingPool ? "current-owner@builtin" : "archive-owner@builtin");
+        UNIT_ASSERT_VALUES_EQUAL(AnyOf(describe.GetEntry().Permissions, [](const auto& permission) {
+            return permission.Subject == "readers@builtin";
+        }), !ExistingPool);
+        const auto query = execute(
+            "SELECT ConcurrentQueryLimit FROM `/Root/.sys/resource_pools` WHERE Name = 'analytics';"
+            "SELECT Name, Rank FROM `/Root/.sys/resource_pool_classifiers` WHERE Name IN ('interactive', 'reporting') ORDER BY Name;");
+        UNIT_ASSERT_VALUES_EQUAL(query.GetResultSet(0).RowsCount(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(query.GetResultSet(1).RowsCount(), 2);
+        TResultSetParser pool(query.GetResultSet(0));
+        TResultSetParser classifier(query.GetResultSet(1));
+        UNIT_ASSERT(pool.TryNextRow() && classifier.TryNextRow());
+        UNIT_ASSERT_VALUES_EQUAL(pool.ColumnParser(0).GetOptionalInt32().value(), ExistingPool ? 8 : 4);
+        UNIT_ASSERT_VALUES_EQUAL(classifier.ColumnParser(0).GetOptionalUtf8().value(), "interactive");
+        UNIT_ASSERT_VALUES_EQUAL(classifier.ColumnParser(1).GetOptionalInt64().value(), 7);
+        UNIT_ASSERT(classifier.TryNextRow());
+        UNIT_ASSERT_VALUES_EQUAL(classifier.ColumnParser(0).GetOptionalUtf8().value(), "reporting");
+        UNIT_ASSERT_VALUES_EQUAL(classifier.ColumnParser(1).GetOptionalInt64().value(), 11);
+    }
+
+    Y_UNIT_TEST(WorkloadConflictsAllowTableRestore) {
+        const auto created = YdbQueryClient().ExecuteQuery("CREATE TABLE inventory (id Uint64, PRIMARY KEY (id));",
+            NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+        WaitOpSuccess(YdbExportClient().ExportToFs(MakeExportSettings("/Root")).GetValueSync());
+        const auto dropped = YdbQueryClient().ExecuteQuery("DROP TABLE inventory;", NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(dropped.IsSuccess(), dropped.GetIssues().ToString());
+
+        const auto op = WaitOpSuccess(YdbImportClient().ImportFromFs(MakeImportSettings("")).GetValueSync());
+        const auto issues = op->Status().GetIssues().ToString();
+        UNIT_ASSERT_STRING_CONTAINS(issues, ".../workload_manager/pools/analytics");
+        UNIT_ASSERT_STRING_CONTAINS(issues, ".../workload_manager/classifiers/interactive");
+        ValidateHasYdbTables({"/Root/inventory"});
+    }
+
+    Y_UNIT_TEST(MultiplePoolsHaveIndependentFiles) {
+        const auto created = YdbQueryClient().ExecuteQuery(
+            "CREATE RESOURCE POOL batch WITH (concurrent_query_limit=2);", NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+        WaitOpSuccess(YdbExportClient().ExportToFs(MakeExportSettings("/Root")).GetValueSync());
+        const auto pools = TFsPath(GetTempDir().Path()) / ".../workload_manager/pools";
+        const auto first = TFileInput(pools / "001/create_resource_pool.sql").ReadAll();
+        const auto second = TFileInput(pools / "002/create_resource_pool.sql").ReadAll();
+        UNIT_ASSERT_STRING_CONTAINS(first, "CREATE RESOURCE POOL `analytics`");
+        UNIT_ASSERT_STRING_CONTAINS(second, "CREATE RESOURCE POOL `batch`");
+        UNIT_ASSERT(!first.Contains("`batch`") && !second.Contains("`analytics`"));
+    }
+
+    Y_UNIT_TEST(MissingMappedClassifierFileFailsImport) {
+        WaitOpSuccess(YdbExportClient().ExportToFs(MakeExportSettings("/Root")).GetValueSync());
+        const auto file = TFsPath(GetTempDir().Path()) / ".../workload_manager/classifiers/001/create_resource_pool_classifier.sql";
+        file.DeleteIfExists();
+        auto settings = MakeImportSettings("");
+        settings.AppendItem({.SrcPathDb = ".../workload_manager/classifiers/interactive"});
+        const auto op = WaitOpStatus(YdbImportClient().ImportFromFs(settings).GetValueSync(), NYdb::EStatus::CANCELLED);
+        UNIT_ASSERT_STRING_CONTAINS(op->Status().GetIssues().ToString(), "create_resource_pool_classifier.sql");
+    }
+
+    Y_UNIT_TEST(EncryptedWorkloadDefinitionsAndPoolPermissions) {
+        const auto granted = YdbSchemeClient().ModifyPermissions("/Root/.metadata/workload_manager/pools/analytics",
+            NYdb::NScheme::TModifyPermissionsSettings().AddGrantPermissions({"readers@builtin", {"ydb.generic.read"}})).GetValueSync();
+        UNIT_ASSERT_C(granted.IsSuccess(), granted.GetIssues().ToString());
+
+        const TString key = "Cool random key!";
+        auto settings = MakeExportSettings("/Root");
+        settings.SymmetricEncryption(NExport::TEncryptionAlgorithm::AES_128_GCM, key.c_str());
+        WaitOpSuccess(YdbExportClient().ExportToFs(settings).GetValueSync());
+
+        const TFsPath root(GetTempDir().Path());
+        auto readEncrypted = [&](const TString& path, TMaybe<NKikimr::NBackup::TEncryptionIV> expectedIV = Nothing()) {
+            const TString bytes = TFileInput(root / (path + ".enc")).ReadAll();
+            const auto [plain, iv] = NKikimr::NBackup::TEncryptedFileDeserializer::DecryptFullFile(
+                NKikimr::NBackup::TEncryptionKey(key), TBuffer(bytes.data(), bytes.size()));
+            if (expectedIV) {
+                UNIT_ASSERT_VALUES_EQUAL(iv.GetBinaryString(), expectedIV->GetBinaryString());
+            }
+            const TString content(plain.Data(), plain.Size());
+            UNIT_ASSERT_VALUES_EQUAL(TFileInput(root / (path + ".sha256")).ReadAll(), NKikimr::NBackup::ComputeChecksum(content));
+            return content;
+        };
+
+        NKikimr::NBackup::TSchemaMapping mapping;
+        TString error;
+        UNIT_ASSERT_C(mapping.Deserialize(readEncrypted("SchemaMapping/mapping.json"), error), error);
+        bool hasPool = false;
+        bool hasClassifier = false;
+        for (const auto& entry : mapping.Items) {
+            const bool pool = entry.ObjectPath == ".../workload_manager/pools/analytics";
+            if (!pool && entry.ObjectPath != ".../workload_manager/classifiers/interactive") {
+                continue;
+            }
+            UNIT_ASSERT(entry.IV);
+            const auto read = [&](TStringBuf name, NKikimr::NBackup::EBackupFileType type) {
+                return readEncrypted(TStringBuilder() << entry.ExportPrefix << '/' << name,
+                    NKikimr::NBackup::TEncryptionIV::Combine(*entry.IV, type, 0, 0));
+            };
+            const auto metadata = NKikimr::NBackup::TMetadata::Deserialize(read("metadata.json", NKikimr::NBackup::EBackupFileType::Metadata));
+            UNIT_ASSERT_VALUES_EQUAL(metadata.GetEnablePermissions(), pool);
+            if (pool) {
+                hasPool = true;
+                UNIT_ASSERT_STRING_CONTAINS(read("permissions.pb", NKikimr::NBackup::EBackupFileType::Permissions), "readers@builtin");
+                UNIT_ASSERT_STRING_CONTAINS(read("create_resource_pool.sql", NKikimr::NBackup::EBackupFileType::WorkloadCreate), "`analytics`");
+            } else {
+                hasClassifier = true;
+                UNIT_ASSERT(!(root / entry.ExportPrefix / "permissions.pb.enc").Exists());
+                UNIT_ASSERT_STRING_CONTAINS(read("create_resource_pool_classifier.sql", NKikimr::NBackup::EBackupFileType::WorkloadCreate), "`interactive`");
+            }
+        }
+        UNIT_ASSERT(hasPool && hasClassifier);
+    }
+
+    Y_UNIT_TEST(ExcludeWorkloadByLogicalPath) {
+        auto settings = MakeExportSettings("/Root");
+        settings.AppendExcludeRegexp("^\\.\\.\\./workload_manager/pools/analytics$");
+        WaitOpSuccess(YdbExportClient().ExportToFs(settings).GetValueSync());
+        const auto root = TFsPath(GetTempDir().Path()) / ".../workload_manager";
+        UNIT_ASSERT(!(root / "pools").Exists());
+        UNIT_ASSERT((root / "classifiers/001/create_resource_pool_classifier.sql").Exists());
+    }
+
+    Y_UNIT_TEST(EmptyExportAfterFiltering) {
+        auto settings = MakeExportSettings("/Root");
+        settings.AppendExcludeRegexp(".*");
+        const auto result = YdbExportClient().ExportToFs(settings).GetValueSync();
+        UNIT_ASSERT_VALUES_EQUAL(result.Status().GetStatus(), NYdb::EStatus::BAD_REQUEST);
+        UNIT_ASSERT_STRING_CONTAINS(result.Status().GetIssues().ToString(), "Nothing to export");
+    }
+
+    Y_UNIT_TEST(SkipWorkloadForSingleTable) {
+        const auto created = YdbQueryClient().ExecuteQuery("CREATE TABLE t (id Uint64, PRIMARY KEY (id));",
+            NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+        auto settings = MakeExportSettings("/Root");
+        settings.AppendItem({"/Root/t", ""});
+        WaitOpSuccess(YdbExportClient().ExportToFs(settings).GetValueSync());
+
+        const TFsPath root(GetTempDir().Path());
+        UNIT_ASSERT((root / "t/scheme.pb").Exists());
+        UNIT_ASSERT(!(root / ".../workload_manager").Exists());
     }
 }
 

@@ -75,6 +75,9 @@ enum class EBackupFileType : unsigned char {
 
     // System view
     SysViewDescription = 10,
+
+    // Workload manager definition (each object has its own item IV)
+    WorkloadCreate = 10,
 };
 
 struct TEncryptionIV {

@@ -1,4 +1,6 @@
 #include "schemeshard_impl.h"
+
+#include <ydb/services/workload_manager/events.h>
 #include "index/index_build_info.h"
 #include "schemeshard_generated_column_utils.h"
 #include "schemeshard__local_index_migration.h"
@@ -6281,6 +6283,7 @@ void TSchemeShard::StateWork(STFUNC_SIG) {
         HFuncTraced(NBackground::TEvListRequest, Handle);
         HFuncTraced(TEvPrivate::TEvExportSchemeUploadResult, Handle);
         HFuncTraced(TEvPrivate::TEvExportUploadMetadataResult, Handle);
+        HFuncTraced(NWorkloadManager::TEvGetVersionResponse, Handle);
         HFuncTraced(TEvPrivate::TEvExportCompletionUploadResult, Handle);
 
         // namespace NImport {
@@ -9113,6 +9116,10 @@ void TSchemeShard::Handle(TEvPrivate::TEvConsoleConfigsTimeout::TPtr&, const TAc
 }
 
 void TSchemeShard::Handle(TEvents::TEvUndelivered::TPtr& ev, const TActorContext& ctx) {
+    if (ev->Get()->SourceType == NWorkloadManager::TEvGetVersion::EventType) {
+        Execute(CreateTxProgressExport(ev->Cookie, TString("Workload service is unavailable")), ctx);
+        return;
+    }
     if (CheckOwnerUndelivered(ev)) {
         return;
     }

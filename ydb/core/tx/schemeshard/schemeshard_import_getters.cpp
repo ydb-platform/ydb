@@ -5,6 +5,7 @@
 #include "schemeshard_xxport__helpers.h"
 
 #include <ydb/core/backup/common/checksum.h>
+#include <ydb/core/backup/common/workload_manager.h>
 #include <ydb/core/backup/common/encryption.h>
 #include <ydb/core/backup/common/fields_wrappers.h>
 #include <ydb/core/backup/common/metadata.h>
@@ -499,6 +500,9 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         );
 
         if (NoObjectFound(result.GetError().GetErrorType())) {
+            if (ImportInfo->Items.at(ItemIdx).WorkloadKind != NBackup::EWorkloadObject::None) {
+                return Reply(Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << "Missing workload definition: " << SchemeKey);
+            }
             HeadNextScheme();
             return;
         }
@@ -664,7 +668,10 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             {"body", SubstGlobalCopy(content, "\n", "\\n")},
         );
 
-        if (IsCreatedByQuery(SchemeKey)) {
+        if (item.WorkloadKind != NBackup::EWorkloadObject::None || IsCreatedByQuery(SchemeKey)) {
+            if (item.WorkloadKind != NBackup::EWorkloadObject::None && content.empty()) {
+                return Reply(Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << "Empty creation query: " << SchemeKey);
+            }
             item.CreationQuery = content;
         } else if (IsKesus(SchemeKey)) {
             Ydb::Coordination::CreateNodeRequest request;
@@ -1246,6 +1253,9 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
     }
 
     void StartDownloadingAdditionalObjects() {
+        if (ImportInfo->Items.at(ItemIdx).WorkloadKind != NBackup::EWorkloadObject::None) {
+            return Reply();
+        }
         if (auto& item = ImportInfo->Items.at(ItemIdx); item.Kesus) {
             if (!ValidateKesusMetadata()) {
                 return;
@@ -1283,6 +1293,14 @@ public:
         , NeedDownloadPermissions(!ImportInfo->GetNoAcl())
         , NeedValidateChecksums(!ImportInfo->GetSkipChecksumValidation())
     {
+        const auto kind = ImportInfo->Items.at(ItemIdx).WorkloadKind;
+        if (kind != NBackup::EWorkloadObject::None) {
+            const bool classifier = kind == NBackup::EWorkloadObject::Classifier;
+            const auto& file = classifier ? NYdb::NDump::NFiles::CreateResourcePoolClassifier() : NYdb::NDump::NFiles::CreateResourcePool();
+            SchemeKey = SchemeKeyFromSettings(*ImportInfo, ItemIdx, file.FileName);
+            SchemeFileType = NBackup::EBackupFileType::WorkloadCreate;
+            NeedDownloadPermissions &= !classifier;
+        }
     }
 
     void Bootstrap() {

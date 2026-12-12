@@ -1,5 +1,7 @@
 #pragma once
 
+#include "replication.h"
+
 #include <ydb/core/base/defs.h>
 
 #include <util/datetime/base.h>
@@ -29,6 +31,7 @@ struct TSchemaRoundRequest {
     struct TKnown {
         TString SrcPath;
         TString Identity;
+        TReplication::ETargetKind Kind = TReplication::ETargetKind::Table;
     };
 
     TVector<std::pair<TString, TString>> Roots; // src, dst
@@ -40,6 +43,10 @@ struct TSchemaRoundRequest {
     std::optional<ui64> KnownVersion;
     bool WalkDue = true;
     ui32 MaxInflight = 32;
+    // Topics are listed only when set (TReplicationConfig.SchemaSync.FollowTopics).
+    bool FollowTopics = false;
+    bool RowConsistency = true;
+    TString TopicMirrorError; // why topics cannot be mirrored over the source connection; empty if they can
 };
 
 IActor* CreateSchemaPoller(const TActorId& parent, ui64 rid, ui64 roundId, const TActorId& proxy,

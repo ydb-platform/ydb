@@ -3264,14 +3264,24 @@ private:
             const auto& kmeansDesc = std::get<NKikimrKqp::TVectorIndexKmeansTreeDescription>(indexDesc->SpecializedIndexDescription);
             *proto.MutableIndexSettings() = kmeansDesc.GetSettings().Getsettings();
             proto.SetOverlapClusters(kmeansDesc.GetSettings().overlap_clusters());
-            proto.SetFullRangeHnsw(indexDesc->Type == TIndexDescription::EType::GlobalSyncHnsw
-                && indexDesc->KeyColumns.size() == 1);
+            const bool unprefixedHnsw = indexDesc->Type == TIndexDescription::EType::GlobalSyncHnsw
+                && indexDesc->KeyColumns.size() == 1;
+            const bool shardRouting = unprefixedHnsw && Config->HNSWUseClusterRouting.Get().GetOrElse(false);
+            proto.SetFullRangeHnsw(unprefixedHnsw && !shardRouting);
+            proto.SetHnswShardRouting(shardRouting);
+            proto.SetHnswPreciseShardRouting(shardRouting && Config->HNSWPreciseShardRouting.Get().GetOrElse(false));
             proto.SetLevels(std::max<ui32>(1, kmeansDesc.GetSettings().levels()));
 
             const bool withOverlap = kmeansDesc.GetSettings().overlap_clusters() > 1;
             proto.SetLevelTop(Config->KMeansTreeSearchTopSize.Get().GetOrElse(withOverlap ? 4 : 10));
             if (indexDesc->Type == TIndexDescription::EType::GlobalSyncHnsw) {
                 proto.SetHnswEfSearch(Config->HNSWEfSearch.Get().GetOrElse(NKikimr::NKMeans::DefaultHnswEfSearch));
+            }
+
+            if (proto.GetHnswPreciseShardRouting() && proto.GetLevels() == 1
+                    && proto.GetIndexSettings().metric() == Ydb::Table::VectorIndexSettings::DISTANCE_EUCLIDEAN) {
+                proto.SetHnswAdaptiveProbeRatio(Config->HNSWAdaptiveProbeRatio.Get().GetOrElse(0.0));
+                proto.SetHnswAdaptiveOneProbeEfSearch(Config->HNSWAdaptiveOneProbeEfSearch.Get().GetOrElse(0));
             }
 
             // Main table
@@ -3325,12 +3335,20 @@ private:
             // the actor emits rows matching OutputType. The embedding column must be present
             // (the logical optimizer includes it) so the actor can rank rows by distance.
             const auto& embeddingColumn = indexDesc->KeyColumns.back();
+            if (vectorSearch.ScoreColumn().IsValid()) {
+                proto.SetScoreColumnName(TString(vectorSearch.ScoreColumn().Cast().Value()));
+                proto.SetEmbeddingColumnName(embeddingColumn);
+            }
             ui32 vectorColumnIndex = 0;
             bool hasEmbedding = false;
             ui32 columnIndex = 0;
             for (const auto& item : outputItemType->Cast<TStructExprType>()->GetItems()) {
                 const auto name = TString(item->GetName());
                 proto.AddColumns(name);
+                if (proto.HasScoreColumnName() && name == proto.GetScoreColumnName()) {
+                    ++columnIndex;
+                    continue;
+                }
                 tablesMap[vectorSearch.Table().Path()].emplace(name);
                 // Covered index: the actor reads output columns straight from the
                 // posting table, so register them there too (not just main table).
@@ -3343,8 +3361,13 @@ private:
                 }
                 ++columnIndex;
             }
-            YQL_ENSURE(hasEmbedding, "Vector search output columns must contain the embedding column: " << embeddingColumn);
+            YQL_ENSURE(hasEmbedding || proto.HasScoreColumnName(), "Vector search output columns must contain the embedding column: " << embeddingColumn);
             proto.SetVectorColumnIndex(vectorColumnIndex);
+
+            if (proto.HasScoreColumnName()) {
+                tablesMap[postingTablePath].emplace(embeddingColumn);
+                tablesMap[vectorSearch.Table().Path()].emplace(embeddingColumn);
+            }
 
             // Search parameters. TopK (LIMIT) may be a literal or a query parameter;
             // a parameter is resolved to an actual value at execution time.

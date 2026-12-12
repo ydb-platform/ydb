@@ -976,6 +976,10 @@ message TReadVectorTopK {
     // Logical HNSW index identity on the local table. Omitted by legacy callers.
     optional NKikimrProto.TPathID HnswIndexId = 6;
     optional uint32 HnswEfSearch = 7 [default = 15];
+    // Internal CellVec reads can request a separate canonical ranking score.
+    optional bool ReturnScores = 8 [default = false];
+    // The corresponding result cell may be NULL when HasVectorScores is set.
+    optional bool OmitVectorPayload = 9 [default = false];
 }
 
 message TKqpStreamLookupSettings {

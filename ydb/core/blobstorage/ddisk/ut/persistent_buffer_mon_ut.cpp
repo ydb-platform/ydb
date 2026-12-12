@@ -177,6 +177,31 @@ Y_UNIT_TEST_SUITE(TPersistentBufferMonTest) {
         UNIT_ASSERT_STRING_CONTAINS(test.Response(), "400 Bad Request");
     }
 
+    Y_UNIT_TEST(FailedRestoreHidesPartialDiagnostics) {
+        for (const bool tablets : {false, true}) {
+            TMonTest test;
+            test.Request(test.PBParam() + (tablets ? "&action=tablets" : ""));
+            test.ListBuffers();
+            auto request = test.Runtime.GrabEdgeEventRethrow<NDDisk::TEvGetPersistentBufferInfo>(test.PBEdge);
+            UNIT_ASSERT_VALUES_EQUAL(request->Get()->DescribeTablets, tablets);
+            auto reply = std::make_unique<NDDisk::TEvPersistentBufferInfo>();
+            reply->BrokenReason = "Restore failed <diagnostic>";
+            test.Runtime.Send(new NActors::IEventHandle(test.Mon, test.PBEdge, reply.release(), 0, request->Cookie));
+            const auto response = test.Response();
+            if (tablets) {
+                UNIT_ASSERT_STRING_CONTAINS(response, "503 Service Unavailable");
+                NJson::TJsonValue json;
+                UNIT_ASSERT(NJson::ReadJsonTree(TStringBuf(response).SubStr(response.find("\r\n\r\n") + 4), &json));
+                UNIT_ASSERT_VALUES_EQUAL(json["error"].GetString(), "Restore failed <diagnostic>");
+                UNIT_ASSERT(!json.Has("tablets"));
+            } else {
+                UNIT_ASSERT_STRING_CONTAINS(response, "Broken: Restore failed &lt;diagnostic&gt;");
+                UNIT_ASSERT(!response.Contains("Free sectors:"));
+                UNIT_ASSERT(!response.Contains("aria-expanded=\"false\">Show tablets"));
+            }
+        }
+    }
+
     Y_UNIT_TEST(TabletsApiRequestsOneBufferAndOnePage) {
         TMonTest test;
         test.Request("action=tablets&" + test.PBParam() + "&page=2");

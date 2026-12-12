@@ -206,8 +206,9 @@ namespace NKikimr {
                     NJson::TJsonValue result(NJson::JSON_MAP);
                     if (inflight.Responses.empty()) {
                         result["error"] = timeout ? "Persistent buffer did not respond" : "Persistent buffer not found";
+                    } else if (const auto* info = inflight.Responses.front().second->Get(); info->BrokenReason) {
+                        result["error"] = info->BrokenReason;
                     } else {
-                        const auto* info = inflight.Responses.front().second->Get();
                         result["page"] = info->TabletsOffset / inflight.TabletsPageSize;
                         result["pages"] = info->TabletsTotal ? (info->TabletsTotal - 1) / inflight.TabletsPageSize + 1 : 1;
                         result["total"] = ToString(info->TabletsTotal);
@@ -232,7 +233,8 @@ namespace NKikimr {
                     }
                     TStringStream response;
                     response << "HTTP/1.1 " << (timeout ? "504 Gateway Timeout" :
-                        inflight.Responses.empty() ? "404 Not Found" : "200 OK")
+                        inflight.Responses.empty() ? "404 Not Found" :
+                        result.Has("error") ? "503 Service Unavailable" : "200 OK")
                         << "\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n\r\n"
                         << NJson::WriteJson(result, false);
                     Send(inflight.Sender, new NMon::TEvHttpInfoRes(response.Str(), inflight.SubRequestId,
@@ -395,7 +397,14 @@ function loadTablets(panel) {
     if (selected.tabletId) url.searchParams.set('tabletId', selected.tabletId);
     fetch(url, {cache: 'no-store', signal: controller.signal})
         .then(function(r) { return r.json().then(function(data) {
-            if (!r.ok) throw new Error(data.error || 'Failed to load tablets');
+            if (!r.ok) {
+                if (r.status === 503 && panel.request === controller && panel.isConnected) {
+                    body.replaceChildren();
+                    panel.table = null;
+                    try { sessionStorage.removeItem(tabletsCacheKey(pb)); } catch (error) {}
+                }
+                throw new Error(data.error || 'Failed to load tablets');
+            }
             return data;
         }); })
         .then(function(data) {
@@ -468,6 +477,14 @@ function refresh() {
             fresh.querySelectorAll('.pb-mon-buffer').forEach(function(buffer) {
                 var current = existing.get(buffer.dataset.pb);
                 if (current) {
+                    var panel = current.querySelector('.pb-mon-tablets');
+                    var freshPanel = buffer.querySelector('.pb-mon-tablets');
+                    if (Boolean(panel) !== Boolean(freshPanel)) {
+                        if (panel && panel.request) panel.request.abort();
+                        try { sessionStorage.removeItem(tabletsCacheKey(buffer.dataset.pb)); } catch (error) {}
+                        current.replaceWith(buffer);
+                        return;
+                    }
                     var currentSummary = current.querySelector('.pb-mon-summary');
                     var freshSummary = buffer.querySelector('.pb-mon-summary');
                     if (currentSummary && freshSummary) currentSummary.innerHTML = freshSummary.innerHTML;
@@ -480,7 +497,7 @@ function refresh() {
             existing.forEach(function(buffer, pb) {
                 if (!selectedPBs.has(pb)) {
                     var panel = buffer.querySelector('.pb-mon-tablets');
-                    if (panel.request) panel.request.abort();
+                    if (panel && panel.request) panel.request.abort();
                     buffer.remove();
                 }
             });
@@ -579,11 +596,15 @@ reschedule();
                         });
                     for (auto& [serviceId, v] : inflight.Responses) {
                         auto b = v->Get();
-                        ui32 sectorsInChunk = b->ChunkSize / b->SectorSize;
-                        TDuration uptime = TInstant::Now() - b->StartedAt;
                         str << "<div class=\"pb-mon-buffer\" data-pb=\"" << htmlEscape(ToString(serviceId)) << "\">"
                             << "<div class=\"pb-mon-summary\">";
                         str << "<h2>" << "PB " << formatPBId(serviceId) << "</h2>";
+                        if (b->BrokenReason) {
+                            str << "Broken: " << htmlEscape(b->BrokenReason) << "</div></div>";
+                            continue;
+                        }
+                        ui32 sectorsInChunk = b->ChunkSize / b->SectorSize;
+                        TDuration uptime = TInstant::Now() - b->StartedAt;
                         str << "Uptime: " << beautyDuration(uptime);
                         str << "<br> Allocated chunks: " << b->AllocatedChunks << " of " << b->MaxChunks << " by " << beautySize(b->ChunkSize);
                         str << "<br> Free sectors: " << b->FreeSectors;

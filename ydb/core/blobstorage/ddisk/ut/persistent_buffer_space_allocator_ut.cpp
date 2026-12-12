@@ -14,6 +14,24 @@ TPersistentBufferSpaceAllocator MakeAllocator(ui32 sectorsInChunk = 16) {
 
 Y_UNIT_TEST_SUITE(TPersistentBufferSpaceAllocatorLockDeallocateTest) {
 
+    Y_UNIT_TEST(RejectsOverlappingSectorClaims) {
+        auto alloc = MakeAllocator();
+        alloc.AddNewChunk(1);
+        const TPersistentBufferSectorInfo first[] = {
+            {.ChunkIdx = 1, .SectorIdx = 3},
+            {.ChunkIdx = 1, .SectorIdx = 4},
+        };
+        const TPersistentBufferSectorInfo second[] = {
+            {.ChunkIdx = 1, .SectorIdx = 2},
+            {.ChunkIdx = 1, .SectorIdx = 3},
+        };
+        UNIT_ASSERT(alloc.TryMarkOccupied(first));
+        UNIT_ASSERT(!alloc.TryMarkOccupied(second));
+        UNIT_ASSERT_VALUES_EQUAL(alloc.GetFreeSpace(), 14u);
+        UNIT_ASSERT(alloc.TryMarkOccupied(std::span(second).first(1)));
+        UNIT_ASSERT_VALUES_EQUAL(alloc.GetFreeSpace(), 13u);
+    }
+
     Y_UNIT_TEST(LockNextChunkPicksOwnedChunk) {
         auto alloc = MakeAllocator();
         alloc.AddNewChunk(0);

@@ -3,6 +3,7 @@ YQL_LIBRARY()
 SRCS(
     cpu_load_actors.cpp
     pool_handlers_actors.cpp
+    resource_pool_guard.cpp
     resource_pool_tracker.cpp
     scheme_actors.cpp
     workload_manager_state_actor.cpp
@@ -17,6 +18,8 @@ PEERDIR(
     ydb/core/protos
     ydb/core/protos/schemeshard
     ydb/core/resource_pools
+    ydb/core/tx/scheme_board
+    ydb/core/tx/scheme_cache
     ydb/core/tx/schemeshard
     ydb/core/tx/tx_proxy
     ydb/library/aclib

@@ -24,6 +24,7 @@
 #include "viewer_cluster.h"
 #include "viewer_bridge_storage.h"
 #include "viewer_groups.h"
+#include "viewer_healthcheck.h"
 
 #include <library/cpp/testing/unittest/registar.h>
 #include <library/cpp/testing/unittest/tests_data.h>
@@ -337,6 +338,69 @@ Y_UNIT_TEST_SUITE(Viewer) {
 
         auto handler = std::make_unique<TStorageGroups>(nullptr, ev);
         UNIT_ASSERT(handler);
+        ev = IEventHandle::Downcast<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(
+            new IEventHandle(TActorId(), TActorId(), new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request)));
+        ev->Get()->Database = "/Root/resolved_database";
+        auto healthcheck = std::make_unique<TJsonHealthCheck>(nullptr, ev);
+        UNIT_ASSERT_VALUES_EQUAL(healthcheck->MakeSelfCheckRequest()->Database, "/Root/resolved_database");
+    }
+
+    Y_UNIT_TEST_TWIN(QueryDatabaseResolvedBeforeLookup, enableRelativePaths) {
+        TPortManager tp;
+        auto settings = TServerSettings(tp.GetPort())
+                .SetNodeCount(1)
+                .SetUseRealThreads(false)
+                .SetDomainName("Root")
+                .SetUseSectorMap(true)
+                .InitKikimrRunConfig();
+        settings.FeatureFlags.SetEnableRelativePaths(enableRelativePaths);
+        auto* rule = settings.AppConfig->MutableResourcePathPrefixMapping()->AddRules();
+        rule->SetSrc("/Root/folder");
+        rule->SetDst("/Root/resolved_folder");
+        TServer server(settings);
+        auto& runtime = *server.GetRuntime();
+
+        const std::pair<TString, TString> databases[] = {
+            {"viewer_relative_database", "Root/viewer_relative_database"},
+            {"folder/viewer_relative_database", "Root/resolved_folder/viewer_relative_database"},
+            {"Root/viewer_relative_database", "Root/Root/viewer_relative_database"},
+            {"/Root/viewer_relative_database", "Root/viewer_relative_database"},
+        };
+        for (const auto& [database, resolved] : databases) {
+            for (bool jsonBody : {false, true}) {
+                TVector<TString> navigatedPaths;
+                auto observer = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySet>([&](auto& ev) {
+                    for (const auto& entry : ev->Get()->Request->ResultSet) {
+                        if (!entry.Path.empty() && entry.Path.back() == "viewer_relative_database") {
+                            navigatedPaths.push_back(JoinPath(entry.Path));
+                        }
+                    }
+                });
+                NJson::TJsonValue body;
+                body["query"] = "SELECT 1;";
+                TString url = "/viewer/query?direct=1";
+                if (jsonBody) {
+                    body["database"] = database;
+                } else {
+                    url += "&database=" + database;
+                }
+                const TString serializedBody = NJson::WriteJson(body, false);
+                auto endpoint = std::make_shared<NHttp::THttpEndpointInfo>();
+                NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest(
+                    TStringBuilder() << "POST " << url << " HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: "
+                        << serializedBody.size() << "\r\n\r\n" << serializedBody,
+                    endpoint, {});
+                auto sender = runtime.AllocateEdgeActor();
+                auto requestEvent = new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request);
+                requestEvent->PathNormalizer = std::make_shared<const std::function<TString(TStringBuf)>>(
+                    [normalizer = runtime.GetAppData().GetPathNormalizer()](TStringBuf path) { return normalizer->NormalizePath(path); });
+                runtime.Send(new IEventHandle(MakeViewerID(0), sender, requestEvent));
+                TAutoPtr<IEventHandle> handle;
+                UNIT_ASSERT(runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle, TDuration::Seconds(30)));
+                UNIT_ASSERT_VALUES_EQUAL(navigatedPaths.size(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(navigatedPaths.front(), enableRelativePaths ? resolved : JoinPath(SplitPath(database)));
+            }
+        }
     }
 
     Y_UNIT_TEST(TraceVerbosityLimitControl) {
@@ -860,14 +924,14 @@ Y_UNIT_TEST_SUITE(Viewer) {
         TDatabaseAliasTicketParser() : TActor(&TDatabaseAliasTicketParser::StateFunc) {}
 
         void Handle(TEvTicketParser::TEvAuthorizeTicket::TPtr& ev) {
-            const TCgiParameters paths("database=alias&path=/alias/a,/alias/b&topic=relative");
+            const TCgiParameters paths("database=/alias&path=/alias/a,/alias/b&topic=relative");
             const auto normalizer = std::make_shared<const std::function<TString(TStringBuf)>>(
                 [normalizer = AppData()->GetPathNormalizer()](TStringBuf path) { return normalizer->NormalizePath(path); });
             UNIT_ASSERT_VALUES_EQUAL(NormalizePathParameters(paths, normalizer).Get("path"), "/Root/a,/alias/b");
             UNIT_ASSERT_VALUES_EQUAL(NormalizePathParameters(paths, normalizer, true).Get("path"), "/Root/a,/Root/b");
             UNIT_ASSERT_VALUES_EQUAL(NormalizePathParameters(paths, normalizer).Get("topic"), "relative");
             NJson::TJsonValue jsonPaths;
-            UNIT_ASSERT(NJson::ReadJsonTree(R"({"database":"alias","path":["/alias/a","/alias/b"],"message":"/alias"})", &jsonPaths));
+            UNIT_ASSERT(NJson::ReadJsonTree(R"({"database":"/alias","path":["/alias/a","/alias/b"],"message":"/alias"})", &jsonPaths));
             NormalizePathParameters(jsonPaths, normalizer);
             UNIT_ASSERT_VALUES_EQUAL(jsonPaths["database"].GetString(), "/Root");
             UNIT_ASSERT_VALUES_EQUAL(jsonPaths["path"][0].GetString(), "/Root/a");
@@ -960,7 +1024,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         }
 
         TStringStream relativeResponse;
-        UNIT_ASSERT_VALUES_EQUAL(httpClient.DoGet("/viewer/describe?database=alias&path=/alias&direct=true", &relativeResponse, headers), HTTP_OK);
+        UNIT_ASSERT_VALUES_EQUAL(httpClient.DoGet("/viewer/describe?database=/alias&path=/alias&direct=true", &relativeResponse, headers), HTTP_OK);
         UNIT_ASSERT_VALUES_EQUAL(NJson::ReadJsonTree(&relativeResponse, &describeJsonConfig, true)["Path"].GetString(), "/alias");
 
         headers["Content-Type"] = "application/json";
@@ -970,7 +1034,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
 
         headers["Content-Type"] = "application/x-www-form-urlencoded";
         TStringStream formResponse;
-        UNIT_ASSERT_VALUES_EQUAL(httpClient.DoPost("/viewer/describe?direct=true", "database=alias&path=/alias", &formResponse, headers), HTTP_OK);
+        UNIT_ASSERT_VALUES_EQUAL(httpClient.DoPost("/viewer/describe?direct=true", "database=/alias&path=/alias", &formResponse, headers), HTTP_OK);
         UNIT_ASSERT_VALUES_EQUAL(NJson::ReadJsonTree(&formResponse, &describeJsonConfig, true)["Path"].GetString(), "/alias");
 
         TStringStream directoryResponse;

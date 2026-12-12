@@ -12775,7 +12775,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
                     if (ctx.ConsumeUnsolicitedPDiskEvent(read)) {
                         continue;
                     }
-                    UNIT_ASSERT_VALUES_EQUAL(read->Recipient, source);
+                    UNIT_ASSERT_VALUES_EQUAL(read->GetRecipientRewrite(), source);
                     UNIT_ASSERT_VALUES_EQUAL(read->GetTypeRewrite(),
                         pb ? NDDisk::TEvReadPersistentBuffer::EventType : NDDisk::TEvRead::EventType);
                     return read;

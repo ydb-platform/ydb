@@ -73,9 +73,12 @@
 | AllocatedSize   | Uint64  |          | Число байт, которые VSlot занимает на PDisk                                             |
 | AvailableSize   | Uint64  |          | Число байт, доступных для выделения данному VSlot                                       |
 | Status          | String  |          | Состояние запущенного VDisk в данном VSlot (`INIT_PENDING`, `REPLICATING`, `READY`, `ERROR`)    |
+| Replicated      | Bool    |          | Признак завершения репликации VDisk. До получения метрики возвращает `NULL`. |
 | Kind            | String  |          | Предустановленная настройка режима работы VDisk (`Default`, `Log`, ...)                     |
 
 Стоит заметить, что кортеж `(NodeId, PDiskId)` формирует внешний ключ к представлению `ds_pdisks`, а `(GroupId)` — к представлению `ds_groups`.
+
+Если на контроллере включён флаг `feature_flags.report_phantoms_only_vdisks_as_ready` (по умолчанию выключен), VDisk, который только проверяет фантомные блобы, может отображаться как `READY` при `Replicated` = `false`.
 
 ### ds_groups
 

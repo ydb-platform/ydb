@@ -49,7 +49,7 @@ Each pile can be in one of the following states:
 
 - `PRIMARY`. The main pile where tablets run. Only one pile can be in the `PRIMARY` state.
 
-- `SYNCHRONIZED`. A pile whose storage was synchronized with `PRIMARY` when the pile entered this state. Switching a database from ordinary to bridged storage may later start synchronization of new group parts without changing the pile state; verify this synchronization separately as described in [Verifying a database mode change](../devops/deployment-options/manual/bridge-management.md#verify-database-mode).
+- `SYNCHRONIZED`. A pile that completed bridge synchronization when it entered this state. VDisks in ordinary storage groups recover through their own replication and may still be catching up. Switching a database from ordinary to bridged storage may later start synchronization of new group parts without changing the pile state; verify this synchronization separately as described in [Verifying a database mode change](../devops/deployment-options/manual/bridge-management.md#verify-database-mode).
 
 - `DISCONNECTED`. Disconnected from `PRIMARY`; does not participate in operations.
 
@@ -115,6 +115,8 @@ The administrator can issue a transition from `PRIMARY/SYNCHRONIZED` to `PRIMARY
 ### Planned pile disable {#takedown}
 
 To disable a pile in a planned way, it must be moved to the `SUSPENDED` state.
+
+If the cluster has ordinary `mirror-3-dc` groups spanning multiple piles, [check ordinary VDisk replication](../reference/ydb-cli/commands/bridge/takedown.md#ordinary-storage) before taking another pile out after a rejoin.
 
 The administrator can issue a transition from `PRIMARY/SYNCHRONIZED` to `PRIMARY/SUSPENDED` or from `SYNCHRONIZED/PRIMARY` to `SUSPENDED/PRIMARY`. A planned disable of the nodes of the pile moved to `SUSPENDED` is performed, and they are moved to `DISCONNECTED`. The system aims to minimize the impact of this process on cluster operation. After the pile has been moved to `DISCONNECTED`, its nodes can be shut down for maintenance.
 

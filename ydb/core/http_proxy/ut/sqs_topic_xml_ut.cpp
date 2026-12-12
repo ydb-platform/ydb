@@ -370,6 +370,34 @@ Y_UNIT_TEST_SUITE(TestSqsTopicHttpProxyXml) {
             UNIT_ASSERT_VALUES_EQUAL(GetByPath<TString>(json1, "__type"), "AWS.SimpleQueueService.NonExistentQueue");
         }
 
+        // AWS Java SDK v1 posts operations that carry QueueUrl to the path of that absolute URL.
+        Y_UNIT_TEST_F(TestAwsSdkSendMessageUsesQueueUrlPath, TFixture) {
+            const TString queueName = "SdkQueueUrlXml";
+            auto created = CreateQueueXml({{"QueueName", queueName}});
+            const TString queueUrl = GetByPath<TString>(created, "QueueUrl");
+            const TString queuePath = GetPathFromFullQueueUrl(queueUrl);
+            UNIT_ASSERT(queuePath.StartsWith("/v1/"));
+            UNIT_ASSERT(queuePath.Contains("//"));
+
+            auto ok = SendMessageXml({
+                {"QueueUrl", queueUrl},
+                {"MessageBody", "via-database-endpoint"},
+            });
+            UNIT_ASSERT(!GetByPath<TString>(ok, "MessageId").empty());
+
+            const TString body = EncodeSqsXmlRequest("SendMessage", {
+                {"QueueUrl", queueUrl},
+                {"MessageBody", "via-queue-url-path"},
+            });
+            auto res = SendHttpRequestXmlRaw(
+                queuePath,
+                {body.data(), body.size()},
+                FormAuthorizationStr("ru-central1"));
+            UNIT_ASSERT_VALUES_EQUAL_C(res.HttpCode, 200, res.Body);
+            NJson::TJsonMap json = ParseSqsXmlResponse(res.Body);
+            UNIT_ASSERT(!GetByPath<TString>(json, "MessageId").empty());
+        }
+
         Y_UNIT_TEST_F(TestSendMessageTooBig, TFixture) {
             auto driver = MakeDriver(*this);
             const TSqsTopicPaths path;

@@ -29,6 +29,7 @@ TString MakeSqsRequestEndpoint(const THttpRequestContext& httpContext);
 // HTTP request path used as the SQS/Kinesis database endpoint.
 // Query string is ignored; a trailing slash is treated as equivalent to no slash.
 // "/" and empty path mean "no database".
+// A v1 QueueUrl path yields the database encoded in it.
 TString ParseDatabasePathFromRequestUrl(TStringBuf url);
 
 } // namespace NKikimr::NHttpProxy

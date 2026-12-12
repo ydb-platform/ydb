@@ -2,6 +2,7 @@
 
 #include <util/system/thread.h>
 
+#include <string>
 #include <utility>
 
 namespace NYdb::inline Dev::NObservability {
@@ -90,6 +91,29 @@ void TMetricExporter::Stop() noexcept {
     std::lock_guard guard(JoinMutex);
     if (Thread.joinable()) {
         Thread.join();
+    }
+}
+
+bool TMetricExporter::ClaimSeries(std::string_view name, const NMetrics::TLabels& labels, std::uint64_t generation) {
+    std::lock_guard guard(SeriesLock);
+    auto series = SeriesWriters.find(name);
+    if (series == SeriesWriters.end()) {
+        series = SeriesWriters.try_emplace(std::string(name)).first;
+    }
+    auto& writer = series->second.try_emplace(labels, generation).first->second;
+    if (writer > generation) {
+        return false;
+    }
+    writer = generation;
+    return true;
+}
+
+void TMetricExporter::ReleaseSeries(std::string_view name, const NMetrics::TLabels& labels, std::uint64_t generation) noexcept {
+    std::lock_guard guard(SeriesLock);
+    if (const auto series = SeriesWriters.find(name); series != SeriesWriters.end()) {
+        if (const auto writer = series->second.find(labels); writer != series->second.end() && writer->second == generation) {
+            series->second.erase(writer);
+        }
     }
 }
 

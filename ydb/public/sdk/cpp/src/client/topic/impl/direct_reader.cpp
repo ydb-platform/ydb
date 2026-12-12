@@ -101,7 +101,7 @@ TDirectReadSessionControlCallbacks::TDirectReadSessionControlCallbacks(TSingleCl
     {}
 
 void TDirectReadSessionControlCallbacks::OnDirectReadDone(
-    std::shared_ptr<TLockFreeQueue<Ydb::Topic::StreamDirectReadMessage::DirectReadResponse>> responses
+    std::shared_ptr<TLockFreeQueue<TDirectReadResponse>> responses
     // Ydb::Topic::StreamDirectReadMessage::DirectReadResponse&& response,
     // TDeferredActions<false>& deferred
 ) {
@@ -340,7 +340,7 @@ TDirectReadSession::TDirectReadSession(
     , ServerSessionId(std::move(serverSessionId))
     , ProcessorFactory(processorFactory)
     , NodeId(nodeId)
-    , IncomingMessagesForControlSession(std::make_shared<TLockFreeQueue<Ydb::Topic::StreamDirectReadMessage::DirectReadResponse>>())
+    , IncomingMessagesForControlSession(std::make_shared<TLockFreeQueue<TDirectReadResponse>>())
     , ControlCallbacks(controlCallbacks)
     , State(EState::CREATED)
     , Log(log)
@@ -784,7 +784,9 @@ void TDirectReadSession::OnReadDoneImpl(Ydb::Topic::StreamDirectReadMessage::Dir
 
     ++partitionSession.NextDirectReadId;
 
-    IncomingMessagesForControlSession->Enqueue(std::move(response));
+    IncomingMessagesForControlSession->Enqueue(TDirectReadResponse{
+        std::move(response),
+        ReaderMetrics ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}});
 
     // ControlCallbacks->OnDirectReadDone(std::move(response), deferred);
 

@@ -1,6 +1,7 @@
 LIBRARY()
 
 SRCS(
+    reader_metrics_fixtures.h
     topic_sdk_test_setup.cpp
     topic_sdk_test_setup.h
     txusage_fixture.cpp

@@ -140,6 +140,10 @@ public:
     void Add(TDataDecompressionInfoPtr<UseMigrationProtocol> info, i64 decompressedSize, size_t messagesCount = 1);
     void OnUserRetrievedEvent() const;
 
+    const auto& GetCounters() const {
+        return Counters;
+    }
+
 private:
     struct TCounter {
         i64 DecompressedSize = 0;
@@ -1456,7 +1460,7 @@ private:
 
     // TODO(qyryq) Is it possible to revert back to the approach without TLockFreeQueue?
     // void OnDirectReadDone(Ydb::Topic::StreamDirectReadMessage::DirectReadResponse&&, TDeferredActions<false>&);
-    void OnDirectReadDone(std::shared_ptr<TLockFreeQueue<Ydb::Topic::StreamDirectReadMessage::DirectReadResponse>>); //, TDeferredActions<false>&);
+    void OnDirectReadDone(std::shared_ptr<TLockFreeQueue<TDirectReadResponse>>); //, TDeferredActions<false>&);
 
     void StopPartitionSession(TPartitionSessionId);
     void StopPartitionSessionImpl(TIntrusivePtr<TPartitionStreamImpl<false>>, bool graceful, TDeferredActions<false>&);

@@ -10,6 +10,8 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/executor.h>
 #include <ydb/public/sdk/cpp/src/client/topic/impl/reader_metrics.h>
+#include <ydb/public/sdk/cpp/src/library/kafka/kafka_messages_int.h>
+#include <ydb/public/sdk/cpp/src/library/kafka/kafka_records.h>
 
 #include <ydb/public/sdk/cpp/tests/common/fake_metric_registry.h>
 #include <ydb/public/sdk/cpp/tests/integration/topic/utils/managed_executor.h>
@@ -21,13 +23,16 @@
 
 #include <util/stream/zlib.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <functional>
 #include <future>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -1013,6 +1018,11 @@ namespace NYdb::inline Dev::NTopic::NTests {
 
 const std::string ReceivedMessagesMetric = "ydb.topic.reader.received.messages";
 const std::string DeliveredMessagesMetric = "ydb.topic.reader.delivered.messages";
+const std::string PartitionSessionCountMetric = "ydb.topic.reader.partition_session.count";
+const std::string CommitOffsetLagMaxMetric = "ydb.topic.reader.commit_offset.lag.max";
+const std::string LocalBufferMessagesMetric = "ydb.topic.reader.local_buffer.messages";
+const std::string LocalBufferMessageAgeMaxMetric = "ydb.topic.reader.local_buffer.message_age.max";
+const std::string CreditBalanceBytesMetric = "ydb.topic.reader.credit_balance_bytes";
 const NMetrics::TLabels MockedTopicLabels{{"topic", "TestTopic"}};
 
 // A Topic read session on a mocked stream, connected and initialized on the test's thread. It sets by
@@ -1040,10 +1050,12 @@ class TMockedTopicReader {
     using TProcessor = ::TManualReadProcessor<Ydb::Topic::StreamReadMessage::FromClient, Ydb::Topic::StreamReadMessage::FromServer>;
 
 public:
-    // `metrics`: false builds the session without reader metrics. `connect`: false fails the first connect.
+    // `adjust` changes the settings before the session is built from them. `metrics`: false builds the session
+    // without reader metrics. `connect`: false fails the first connect.
     // `cancelled`: every client context reports that it is cancelled, as when the driver stops.
     explicit TMockedTopicReader(std::function<void(TReadSessionEvent::TDataReceivedEvent&)> dataHandler = {},
-        bool metrics = true, bool connect = true, bool cancelled = false)
+        std::function<void(TReadSessionSettings&)> adjust = {}, bool metrics = true, bool connect = true,
+        bool cancelled = false)
     {
         Settings
             .RetryPolicy(IRetryPolicy::GetNoRetryPolicy())
@@ -1054,6 +1066,9 @@ public:
         Settings.EventHandlers_.HandlersExecutor(Executor);
         if (dataHandler) {
             Settings.EventHandlers_.DataReceivedHandler(std::move(dataHandler));
+        }
+        if (adjust) {
+            adjust(Settings);
         }
         Events = std::make_shared<TReadSessionEventsQueue<false>>(Settings);
         Exporter->Start();
@@ -1110,8 +1125,10 @@ public:
         Processor->Respond(std::move(response));
     }
 
-    // Starts the partition session and confirms its start event.
-    void StartPartition(i64 id, const std::string& path, i64 committedOffset) {
+    // Starts the partition session and confirms its start event, with `confirmCommitOffset` when given.
+    TPartitionSession::TPtr StartPartition(i64 id, const std::string& path, i64 committedOffset,
+        std::optional<uint64_t> confirmCommitOffset = std::nullopt)
+    {
         Ydb::Topic::StreamReadMessage::FromServer response;
         auto* start = response.mutable_start_partition_session_request();
         start->mutable_partition_session()->set_partition_session_id(id);
@@ -1120,7 +1137,9 @@ public:
         Respond(std::move(response));
         auto event = Events->GetEvent(false);
         UNIT_ASSERT(event);
-        std::get<TReadSessionEvent::TStartPartitionSessionEvent>(*event).Confirm();
+        auto& started = std::get<TReadSessionEvent::TStartPartitionSessionEvent>(*event);
+        started.Confirm(std::nullopt, confirmCommitOffset);
+        return started.GetPartitionSession();
     }
 
     void RunHandlers() {
@@ -1146,7 +1165,7 @@ public:
 
     TReadSessionSettings Settings;
     const std::shared_ptr<TManagedExecutor> Executor = CreateSyncManagedExecutor();
-    const std::shared_ptr<NYdb::NTests::TFakeMetricRegistry> Registry = std::make_shared<NYdb::NTests::TFakeMetricRegistry>();
+    const std::shared_ptr<NYdb::NTests::TFakeObservableGaugeRegistry> Registry = std::make_shared<NYdb::NTests::TFakeObservableGaugeRegistry>();
     const NThreading::TPromise<std::thread::id> RegistryReleased = NThreading::NewPromise<std::thread::id>();
     const std::shared_ptr<NObservability::TMetricExporter> Exporter = std::make_shared<NObservability::TMetricExporter>(
         NObservability::TMetricExporter::TScope{}, std::chrono::milliseconds(1));
@@ -1156,6 +1175,142 @@ public:
     std::shared_ptr<TReaderMetrics> Metrics;
     std::shared_ptr<TCallbackContext<TSingleClusterReadSessionImpl<false>>> Context;
 };
+
+// True once the registry got `value` for the local buffer of the reader and the age gauge is registered.
+bool WaitBuffered(TMockedTopicReader& reader, double value) {
+    return reader.Registry->WaitUntil([&] {
+        const auto gauge = reader.Registry->GetGauge(LocalBufferMessagesMetric, {});
+        return gauge && gauge->Get() == value && reader.Registry->HasGauge(LocalBufferMessageAgeMaxMetric, {});
+    });
+}
+
+// The handler finds the messages of its event released when it starts: a DataReceivedHandler, or a CommonHandler that
+// also gets the start of the partition session.
+void CheckHandlerReleasesTheBufferWhenItStarts(bool common) {
+    bool releasedAtStart = false;
+    TMockedTopicReader* self = nullptr;
+    const std::function<void(TReadSessionEvent::TDataReceivedEvent&)> onData = [&](TReadSessionEvent::TDataReceivedEvent&) {
+        releasedAtStart = WaitBuffered(*self, 0);
+    };
+    TMockedTopicReader reader(common ? nullptr : onData, [&](TReadSessionSettings& settings) {
+        if (common) {
+            settings.EventHandlers_.CommonHandler([&](TReadSessionEvent::TEvent& event) {
+                if (auto* data = std::get_if<TReadSessionEvent::TDataReceivedEvent>(&event)) {
+                    onData(*data);
+                } else {
+                    std::get<TReadSessionEvent::TStartPartitionSessionEvent>(event).Confirm();
+                }
+            });
+        }
+    });
+    self = &reader;
+    if (common) {
+        Ydb::Topic::StreamReadMessage::FromServer start;
+        start.mutable_start_partition_session_request()->mutable_partition_session()->set_partition_session_id(1);
+        start.mutable_start_partition_session_request()->mutable_partition_session()->set_path("TestTopic");
+        reader.Respond(std::move(start));
+    } else {
+        reader.StartPartition(1, "TestTopic", 0);
+    }
+    reader.Respond(TMockedTopicReader::MakeReadResponse({1000}));
+    UNIT_ASSERT(WaitBuffered(reader, 1000));
+    // The handler action waits in the executor: its messages and their age are still buffered.
+    UNIT_ASSERT(reader.Registry->Observe(LocalBufferMessageAgeMaxMetric, {}) > 0.0);
+    reader.RunHandlers();
+    UNIT_ASSERT(releasedAtStart);
+}
+
+// A read response for partition session 1 with one batch per codec, each holding one message at the given offset.
+Ydb::Topic::StreamReadMessage::FromServer MakeBlobsResponse(
+    const std::vector<std::tuple<Ydb::Topic::Codec, i64, std::string>>& blobs)
+{
+    Ydb::Topic::StreamReadMessage::FromServer response;
+    auto* data = response.mutable_read_response()->add_partition_data();
+    data->set_partition_session_id(1);
+    for (const auto& [codec, offset, bytes] : blobs) {
+        auto* batch = data->add_batches();
+        batch->set_codec(codec);
+        auto* message = batch->add_message_data();
+        message->set_offset(offset);
+        message->set_data(bytes);
+    }
+    return response;
+}
+
+// A Kafka record batch of `records` one-byte records.
+std::string KafkaBatch(int records) {
+    NKafka::TKafkaRecordBatch batch;
+    batch.LastOffsetDelta = records - 1;
+    for (int i = 0; i < records; ++i) {
+        NKafka::TKafkaRecord record;
+        record.OffsetDelta = i;
+        record.SetValue("x");
+        record.Length = record.Size(2) - NKafka::NPrivate::SizeOfVarint<NKafka::TKafkaRecord::LengthMeta::Type>(0);
+        batch.Records.push_back(std::move(record));
+    }
+    const TString bytes = NKafka::WriteKafkaRecordBatch(batch);
+    return std::string(bytes.data(), bytes.size());
+}
+
+// A Kafka `batch` that the reader counts as `records` messages and fails to decompress, followed by a RAW message:
+// only the message that carries the error and the RAW message stay buffered, and the error event takes one of them.
+void CheckCorruptKafkaBatchLeavesOnlyTheFollowingRawMessageBuffered(const std::string& batch, int records) {
+    const auto decompression = CreateSyncManagedExecutor();
+    TMockedTopicReader reader({}, [&](TReadSessionSettings& settings) { settings.DecompressionExecutor(decompression); });
+    reader.StartPartition(1, "TestTopic", 0);
+    reader.Respond(MakeBlobsResponse({{Ydb::Topic::CODEC_KAFKA_BATCH, 0, batch}, {Ydb::Topic::CODEC_RAW, records, "message"}}));
+    UNIT_ASSERT(WaitBuffered(reader, records + 1));
+    decompression->RunAllTasks();
+    UNIT_ASSERT(WaitBuffered(reader, 2));
+
+    const auto error = reader.Events->GetEvent(false, 1);
+    UNIT_ASSERT(error);
+    const auto& messages = std::get<TReadSessionEvent::TDataReceivedEvent>(*error).GetMessages();
+    UNIT_ASSERT_VALUES_EQUAL(messages.size(), 1u);
+    UNIT_ASSERT(messages.front().HasException());
+    UNIT_ASSERT(WaitBuffered(reader, 1));
+    UNIT_ASSERT(reader.Registry->Observe(LocalBufferMessageAgeMaxMetric, {}) > 0.0);
+    UNIT_ASSERT(reader.Events->GetEvent(false));
+    UNIT_ASSERT(WaitBuffered(reader, 0));
+}
+
+// One response holds a compressed Kafka batch of 10 records and a RAW message, and each goes to a handler of its own.
+// Whichever handler runs first releases the weight of its own blob.
+void CheckCompressedBlobsLeaveTheBufferByTheirOwnWeight(bool rawFirst) {
+    TMockedTopicReader reader([](TReadSessionEvent::TDataReceivedEvent&) {}, [](TReadSessionSettings& settings) {
+        settings.Decompress(false);
+        settings.EventHandlers_.MaxMessagesBytes(1);
+    });
+    reader.StartPartition(1, "TestTopic", 0);
+    reader.Respond(MakeBlobsResponse({{Ydb::Topic::CODEC_KAFKA_BATCH, 0, KafkaBatch(10)}, {Ydb::Topic::CODEC_RAW, 10, "message"}}));
+    UNIT_ASSERT(WaitBuffered(reader, 11));
+    UNIT_ASSERT_VALUES_EQUAL(reader.Executor->GetFuncsCount(), 2u);
+    const std::size_t first = rawFirst ? 1 : 0;
+    reader.Executor->StartFuncs({first});
+    UNIT_ASSERT(WaitBuffered(reader, rawFirst ? 10 : 1));
+    reader.Executor->StartFuncs({1 - first});
+    UNIT_ASSERT(WaitBuffered(reader, 0));
+}
+
+// One response holds two messages of partition 1 and two of partition 2. Without metrics for partition 1, as when
+// building its topic ran out of memory, only partition 2 is counted.
+void CheckGetEventsReleasesEveryResponseOfTheCall(bool firstHasMetrics) {
+    TMockedTopicReader reader;
+    const auto first = reader.StartPartition(1, "TestTopic", 0);
+    if (!firstHasMetrics) {
+        static_cast<TPartitionStreamImpl<false>&>(*first).SetMetricsTopic(nullptr);
+    }
+    reader.StartPartition(2, "TestTopic", 0);
+    auto response = TMockedTopicReader::MakeReadResponse({2});
+    auto data = response.read_response().partition_data(0);
+    data.set_partition_session_id(2);
+    *response.mutable_read_response()->add_partition_data() = std::move(data);
+    reader.Respond(std::move(response));
+    UNIT_ASSERT(WaitBuffered(reader, firstHasMetrics ? 4 : 2));
+    // A byte budget of 21 takes both 7-byte messages of partition 1 and one of partition 2, whose response stays alive.
+    UNIT_ASSERT_VALUES_EQUAL(reader.Events->GetEvents(false, std::nullopt, 21).size(), 2u);
+    UNIT_ASSERT(WaitBuffered(reader, 1));
+}
 
 class TDirectReadSessionImplTestSetup {
     using TDirectProcessor = ::TManualReadProcessor<TDirectReadClientMessage, TDirectReadServerMessage>;
@@ -1196,10 +1351,10 @@ class TDirectReadSessionImplTestSetup {
             response.set_partition_session_id(1);
             response.mutable_partition_data()->set_partition_session_id(1);
             response.set_direct_read_id(1);
-            Responses->Enqueue(response);
+            Responses->Enqueue(TDirectReadResponse{response, {}});
             Callbacks->OnDirectReadDone(Responses);
             response.set_direct_read_id(2);
-            Responses->Enqueue(std::move(response));
+            Responses->Enqueue(TDirectReadResponse{std::move(response), {}});
         }
 
         // The reader is closed with `status`, and direct read 2 is not delivered.
@@ -1217,12 +1372,84 @@ class TDirectReadSessionImplTestSetup {
         TDirectReadSessionManager& Manager;
         const std::shared_ptr<TDirectReadSessionControlCallbacks> Callbacks;
         const TIntrusivePtr<TPartitionStreamImpl<false>> Stream;
-        const std::shared_ptr<TLockFreeQueue<Ydb::Topic::StreamDirectReadMessage::DirectReadResponse>> Responses =
-            std::make_shared<TLockFreeQueue<Ydb::Topic::StreamDirectReadMessage::DirectReadResponse>>();
+        const std::shared_ptr<TLockFreeQueue<TDirectReadResponse>> Responses =
+            std::make_shared<TLockFreeQueue<TDirectReadResponse>>();
     };
 
 public:
     enum class EFailure { Connect, Read, Start, Reconnect, UnknownStartStatus };
+
+    static void CheckDirectReadCredit() {
+        TMockedTopicReader reader;
+        reader.StartPartition(1, "TestTopic", 0);
+        const auto credit = [&]() -> std::optional<double> {
+            const auto gauge = reader.Registry->GetGauge(CreditBalanceBytesMetric, {});
+            return gauge ? std::optional(gauge->Get()) : std::nullopt;
+        };
+        // The read request sent after the init response granted the whole budget.
+        UNIT_ASSERT(reader.Registry->WaitUntil([&] { return credit() > 0; }));
+        const auto granted = *credit();
+        // An accepted empty response would grant its bytes again in a new read request.
+        reader.Context->TryGet()->StopReadingData();
+
+        auto callbacks = std::make_shared<TDirectReadSessionControlCallbacks>(reader.Context);
+        TDirectReadSession session(0, "", reader.Settings, callbacks, nullptr, nullptr, TLog{}, nullptr);
+        session.PartitionSessions.try_emplace(1, TDirectReadPartitionSession{
+            .PartitionSessionId = 1, .PartitionId = 0, .Location = {0, 1}});
+        const auto receiveEmpty = [&](i64 id, i64 bytes) {
+            Ydb::Topic::StreamDirectReadMessage::DirectReadResponse response;
+            response.set_partition_session_id(1);
+            response.mutable_partition_data()->set_partition_session_id(1);
+            response.set_direct_read_id(id);
+            response.set_bytes_size(bytes);
+            TDeferredActions<false> deferred;
+            {
+                std::lock_guard guard(session.Lock);
+                session.OnReadDoneImpl(std::move(response), deferred);
+            }
+            callbacks->OnDirectReadDone(session.IncomingMessagesForControlSession);
+        };
+        receiveEmpty(1, 20);
+        UNIT_ASSERT(reader.Registry->WaitUntil([&] { return credit() == granted - 20; }));
+        receiveEmpty(1, 20);
+        receiveEmpty(2, 30);
+        UNIT_ASSERT(reader.Registry->WaitUntil([&] { return credit() == granted - 50; }));
+    }
+
+    static void CheckBufferAcrossGracefulStopAndReconnect() {
+        TMockedTopicReader reader;
+        reader.StartPartition(1, "TestTopic", 0);
+        reader.Respond(TMockedTopicReader::MakeReadResponse({3}));
+        // The age reads the oldest receipt at once, so a release by the steps below would show here without a pass.
+        const auto stillBuffered = [&] {
+            return reader.Registry->Observe(LocalBufferMessageAgeMaxMetric, {}) > 0.0;
+        };
+        UNIT_ASSERT(WaitBuffered(reader, 3));
+
+        const auto parent = reader.Context->TryGet();
+        const auto stream = parent->PartitionStreams[1];
+        {
+            TDeferredActions<false> deferred;
+            with_lock (parent->Lock) {
+                parent->StopPartitionSessionImpl(stream, true, deferred);
+            }
+        }
+        UNIT_ASSERT(stillBuffered());
+
+        {
+            TDeferredActions<false> deferred;
+            with_lock (parent->Lock) {
+                parent->DestroyAllPartitionStreamsImpl(deferred);
+            }
+        }
+        UNIT_ASSERT(stillBuffered());
+
+        // A byte budget of 1 takes one of the three messages, so the response stays alive with the other two.
+        const auto event = reader.Events->GetEvent(false, 1);
+        UNIT_ASSERT(event);
+        UNIT_ASSERT_EVENT_TYPE(*event, TReadSessionEvent::TDataReceivedEvent);
+        UNIT_ASSERT(WaitBuffered(reader, 2));
+    }
 
     static void CheckReceivedBytes(bool direct) {
         TMockedTopicReader reader;
@@ -1259,7 +1486,7 @@ public:
 
     // Without reader metrics: the Direct Read error hook runs on a null metric state.
     static void CheckTerminalCallback(EFailure failure) {
-        TMockedTopicReader reader({}, false);
+        TMockedTopicReader reader({}, {}, false);
         TDirectReadFixture direct(reader);
         auto& factory = direct.Factory;
         auto& manager = direct.Manager;
@@ -1366,7 +1593,7 @@ public:
     // `cancelled`: the connect fails because the driver stops, which is not a session error.
     // `direct`: the reader connects, and the connect of its Direct Read stream fails instead.
     static void CheckFailedFirstConnect(bool cancelled, bool direct = false) {
-        TMockedTopicReader reader({}, true, direct, cancelled);
+        TMockedTopicReader reader({}, {}, true, direct, cancelled);
         if (direct) {
             TDirectReadFixture(reader).Factory->FailCreation(EStatus::UNAVAILABLE, {}, true);
         }
@@ -1376,10 +1603,37 @@ public:
             ErrorLabels("stop", "UNAVAILABLE", "ydb_error"));
         UNIT_ASSERT_VALUES_EQUAL(stop ? stop->Get() : 0, cancelled ? 0 : 1);
     }
+
+    // What a subsession enqueues for the control session when it receives one response.
+    static TDirectReadResponse ReceiveResponse(std::shared_ptr<TReaderMetrics> metrics) {
+        TDirectReadSession session(0, "", TReadSessionSettings(), std::make_shared<IDirectReadSessionControlCallbacks>(),
+            nullptr, nullptr, TLog{}, std::move(metrics));
+        session.PartitionSessions.emplace(1, TDirectReadPartitionSession{
+            .PartitionSessionId = 1, .PartitionId = 0, .Location = {0, 1}});
+        Ydb::Topic::StreamDirectReadMessage::DirectReadResponse response;
+        response.set_partition_session_id(1);
+        response.mutable_partition_data()->set_partition_session_id(1);
+        response.set_direct_read_id(1);
+        TDeferredActions<false> deferred;
+        with_lock (session.Lock) {
+            session.OnReadDoneImpl(std::move(response), deferred);
+        }
+        TDirectReadResponse item;
+        UNIT_ASSERT(session.IncomingMessagesForControlSession->Dequeue(&item));
+        return item;
+    }
 };
 } // namespace NYdb::NTopic::NTests
 
 Y_UNIT_TEST_SUITE(ReadSessionImplTest) {
+    Y_UNIT_TEST(DirectReadCreditDebitsAcceptedEmptyResponsesButNotReplay) {
+        NTopic::NTests::TDirectReadSessionImplTestSetup::CheckDirectReadCredit();
+    }
+
+    Y_UNIT_TEST(BufferKeepsQueuedDataAcrossGracefulStopAndReconnect) {
+        NTopic::NTests::TDirectReadSessionImplTestSetup::CheckBufferAcrossGracefulStopAndReconnect();
+    }
+
     Y_UNIT_TEST(TopicClosedReadSessionDoesNotBlockDriverStop) {
         CheckClosedReadSessions<NTopic::TTopicClient>(NTopic::TReadSessionSettings()
             .ConsumerName("c").AppendTopics(NTopic::TTopicReadSettings("/Root/topic")));
@@ -1397,6 +1651,55 @@ Y_UNIT_TEST_SUITE(ReadSessionImplTest) {
         pq.Abort();
         UNIT_ASSERT(!topic.Reconnect(TPlainStatus{}));
         UNIT_ASSERT(!pq.Reconnect(TPlainStatus{}));
+    }
+
+    Y_UNIT_TEST(ConfirmPublishesRequestedCommitOffsetLag) {
+        using namespace NTopic::NTests;
+        TMockedTopicReader reader;
+        reader.StartPartition(1, "TestTopic", 10, 15);
+        const auto& requests = reader.Processor->Requests;
+        const auto confirmed = std::find_if(requests.begin(), requests.end(),
+            [](const auto& request) { return request.has_start_partition_session_response(); });
+        UNIT_ASSERT(confirmed != requests.end());
+        UNIT_ASSERT_VALUES_EQUAL(confirmed->start_partition_session_response().commit_offset(), 15);
+        UNIT_ASSERT(reader.Registry->WaitUntil([&] { return reader.Registry->HasGauge(CommitOffsetLagMaxMetric, MockedTopicLabels); }));
+        UNIT_ASSERT(reader.Registry->Observe(CommitOffsetLagMaxMetric, MockedTopicLabels) == 5.0);
+
+        Ydb::Topic::StreamReadMessage::FromServer response;
+        auto* committed = response.mutable_commit_offset_response()->add_partitions_committed_offsets();
+        committed->set_partition_session_id(1);
+        committed->set_committed_offset(15);
+        reader.Respond(std::move(response));
+        UNIT_ASSERT(reader.Registry->Observe(CommitOffsetLagMaxMetric, MockedTopicLabels) == 0.0);
+    }
+
+    Y_UNIT_TEST(ReplacedPartitionSessionIsCountedOnce) {
+        using namespace NTopic::NTests;
+        TMockedTopicReader reader;
+        reader.StartPartition(1, "TestTopic", 10, 15);
+        UNIT_ASSERT(reader.Registry->WaitUntil([&] {
+            return reader.Registry->HasGauge(PartitionSessionCountMetric, MockedTopicLabels)
+                && reader.Registry->HasGauge(CommitOffsetLagMaxMetric, MockedTopicLabels);
+        }));
+        UNIT_ASSERT(reader.Registry->Observe(CommitOffsetLagMaxMetric, MockedTopicLabels) == 5.0);
+
+        // The server starts partition session 1 again without stopping it.
+        Ydb::Topic::StreamReadMessage::FromServer response;
+        auto* start = response.mutable_start_partition_session_request();
+        start->mutable_partition_session()->set_partition_session_id(1);
+        start->mutable_partition_session()->set_path("TestTopic");
+        start->set_committed_offset(20);
+        reader.Respond(std::move(response));
+        UNIT_ASSERT(reader.Registry->Observe(PartitionSessionCountMetric, MockedTopicLabels) == 1.0);
+        UNIT_ASSERT(reader.Registry->Observe(CommitOffsetLagMaxMetric, MockedTopicLabels) == 0.0);
+
+        response.Clear();
+        auto* stop = response.mutable_stop_partition_session_request();
+        stop->set_partition_session_id(1);
+        stop->set_graceful(false);
+        reader.Respond(std::move(response));
+        UNIT_ASSERT(!reader.Registry->Observe(PartitionSessionCountMetric, MockedTopicLabels));
+        UNIT_ASSERT(!reader.Registry->Observe(CommitOffsetLagMaxMetric, MockedTopicLabels));
     }
 
     Y_UNIT_TEST(ReceivedMessagesComeFromThePartitionData) {
@@ -1426,6 +1729,122 @@ Y_UNIT_TEST_SUITE(ReadSessionImplTest) {
         const auto received = reader.Registry->GetCounter(ReceivedMessagesMetric, MockedTopicLabels);
         UNIT_ASSERT(received);
         UNIT_ASSERT_VALUES_EQUAL(received->Get(), 3);
+    }
+
+    Y_UNIT_TEST(HandlerReleasesTheBufferWhenItStarts) {
+        NTopic::NTests::CheckHandlerReleasesTheBufferWhenItStarts(false);
+    }
+
+    Y_UNIT_TEST(CommonHandlerReleasesTheBufferWhenItStarts) {
+        NTopic::NTests::CheckHandlerReleasesTheBufferWhenItStarts(true);
+    }
+
+    Y_UNIT_TEST(GetEventsReleasesEveryResponseOfTheCall) {
+        NTopic::NTests::CheckGetEventsReleasesEveryResponseOfTheCall(true);
+    }
+
+    Y_UNIT_TEST(GetEventsReleasesTheBufferWhenTheFirstStreamHasNoMetrics) {
+        NTopic::NTests::CheckGetEventsReleasesEveryResponseOfTheCall(false);
+    }
+
+    Y_UNIT_TEST(CompressedKafkaBatchLeavesTheBufferByItsRecordCount) {
+        using namespace NTopic::NTests;
+        TMockedTopicReader reader({}, [](NTopic::TReadSessionSettings& settings) { settings.Decompress(false); });
+        reader.StartPartition(1, "TestTopic", 0);
+        reader.Respond(MakeBlobsResponse({{Ydb::Topic::CODEC_KAFKA_BATCH, 0, KafkaBatch(10)}, {Ydb::Topic::CODEC_RAW, 10, "message"}}));
+        UNIT_ASSERT(WaitBuffered(reader, 11));
+
+        // A byte budget of 1 takes the Kafka blob alone.
+        const auto event = reader.Events->GetEvent(false, 1);
+        UNIT_ASSERT(event);
+        UNIT_ASSERT_VALUES_EQUAL(std::get<NTopic::TReadSessionEvent::TDataReceivedEvent>(*event).GetCompressedMessages().size(), 1u);
+        UNIT_ASSERT(WaitBuffered(reader, 1));
+    }
+
+    Y_UNIT_TEST(CorruptKafkaBatchLeavesOnlyTheFollowingRawMessageBuffered) {
+        using namespace NTopic::NTests;
+        // Cut after RecordsCount, the batch keeps a BatchLength past its end: the reader counts it as one message,
+        // although bytes 57-60 still read 10.
+        auto corrupt = KafkaBatch(10).substr(0, 65);
+        CheckCorruptKafkaBatchLeavesOnlyTheFollowingRawMessageBuffered(corrupt, 1);
+        // With a BatchLength that ends with the blob, the header announces 10 records whose bodies are cut off.
+        corrupt[8] = corrupt[9] = corrupt[10] = 0;
+        corrupt[11] = 65 - 12; // BatchLength
+        CheckCorruptKafkaBatchLeavesOnlyTheFollowingRawMessageBuffered(corrupt, 10);
+    }
+
+    Y_UNIT_TEST(LegacyKafkaBatchLeavesOnlyTheFollowingRawMessageBuffered) {
+        // Two uncompressed magic 1 records (src/library/kafka/ut/kafka_records_ut.cpp): the reader counts them by walking
+        // them, and the Kafka codec decompresses magic 2 only.
+        const unsigned char legacy[] = {
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2A, 0x00, 0x00, 0x00, 0x22, 0x54, 0x45, 0x73, 0x90,
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0xEF, 0x00, 0x00, 0x00, 0x05, 0x6B, 0x65,
+            0x79, 0x2D, 0x30, 0x00, 0x00, 0x00, 0x07, 0x76, 0x61, 0x6C, 0x75, 0x65, 0x2D, 0x30, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x2B, 0x00, 0x00, 0x00, 0x22, 0x5B, 0xD2, 0x93, 0xD6, 0x01, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0xF2, 0x00, 0x00, 0x00, 0x05, 0x6B, 0x65, 0x79, 0x2D,
+            0x31, 0x00, 0x00, 0x00, 0x07, 0x76, 0x61, 0x6C, 0x75, 0x65, 0x2D, 0x31,
+        };
+        NTopic::NTests::CheckCorruptKafkaBatchLeavesOnlyTheFollowingRawMessageBuffered(
+            std::string(std::begin(legacy), std::end(legacy)), 2);
+    }
+
+    Y_UNIT_TEST(ZeroRecordKafkaBatchKeepsTheFollowingRawMessageBuffered) {
+        // The header announces no records, and the Kafka codec decompresses magic 2 only: the message that carries
+        // the error was never counted.
+        auto batch = NTopic::NTests::KafkaBatch(0);
+        batch[16] = 3; // Magic
+        NTopic::NTests::CheckCorruptKafkaBatchLeavesOnlyTheFollowingRawMessageBuffered(batch, 0);
+    }
+
+    Y_UNIT_TEST(CompressedKafkaBatchOfNoRecordsKeepsTheFollowingRawMessageBuffered) {
+        using namespace NTopic::NTests;
+        TMockedTopicReader reader({}, [](NTopic::TReadSessionSettings& settings) { settings.Decompress(false); });
+        reader.StartPartition(1, "TestTopic", 0);
+        reader.Respond(MakeBlobsResponse({{Ydb::Topic::CODEC_KAFKA_BATCH, 0, KafkaBatch(0)}, {Ydb::Topic::CODEC_RAW, 0, "message"}}));
+        UNIT_ASSERT(WaitBuffered(reader, 1));
+        // A byte budget of 1 takes the Kafka blob alone. The age reads the oldest receipt at once, so a release of the
+        // RAW message would show here without a pass.
+        UNIT_ASSERT(reader.Events->GetEvent(false, 1));
+        UNIT_ASSERT(reader.Registry->Observe(LocalBufferMessageAgeMaxMetric, {}) > 0.0);
+        UNIT_ASSERT(reader.Events->GetEvent(false));
+        UNIT_ASSERT(WaitBuffered(reader, 0));
+    }
+
+    Y_UNIT_TEST(CompressedBlobsLeaveTheBufferByTheirOwnWeightInEitherOrder) {
+        NTopic::NTests::CheckCompressedBlobsLeaveTheBufferByTheirOwnWeight(false);
+        NTopic::NTests::CheckCompressedBlobsLeaveTheBufferByTheirOwnWeight(true);
+    }
+
+    Y_UNIT_TEST(KafkaRecordsSkippedAsCommittedLeaveTheBufferWithTheEvent) {
+        using namespace NTopic::NTests;
+        TMockedTopicReader reader;
+        reader.StartPartition(1, "TestTopic", 5);
+        reader.Respond(MakeBlobsResponse({{Ydb::Topic::CODEC_KAFKA_BATCH, 0, KafkaBatch(10)}, {Ydb::Topic::CODEC_RAW, 10, "message"}}));
+        UNIT_ASSERT(WaitBuffered(reader, 11));
+        // A byte budget of 1 takes the Kafka blob alone, so the response stays alive with the RAW message.
+        const auto event = reader.Events->GetEvent(false, 1);
+        UNIT_ASSERT(event);
+        UNIT_ASSERT_VALUES_EQUAL(std::get<NTopic::TReadSessionEvent::TDataReceivedEvent>(*event).GetMessages().size(), 5u);
+        UNIT_ASSERT(WaitBuffered(reader, 1));
+    }
+
+    Y_UNIT_TEST(DirectReadReceiptTimeIsTheEnqueueTime) {
+        using namespace NTopic::NTests;
+        TMockedTopicReader reader;
+        reader.StartPartition(1, "TestTopic", 0);
+        Ydb::Topic::StreamDirectReadMessage::DirectReadResponse response;
+        response.set_partition_session_id(1);
+        response.set_direct_read_id(1);
+        auto* data = response.mutable_partition_data();
+        data->set_partition_session_id(1);
+        auto* batch = data->add_batches();
+        batch->set_codec(Ydb::Topic::CODEC_RAW);
+        batch->add_message_data()->set_data("message");
+        auto responses = std::make_shared<TLockFreeQueue<NTopic::TDirectReadResponse>>();
+        responses->Enqueue(NTopic::TDirectReadResponse{std::move(response), std::chrono::steady_clock::now() - std::chrono::hours(1)});
+        NTopic::TDirectReadSessionControlCallbacks(reader.Context).OnDirectReadDone(responses);
+        UNIT_ASSERT(WaitBuffered(reader, 1));
+        UNIT_ASSERT(reader.Registry->Observe(LocalBufferMessageAgeMaxMetric, {}) >= 3600.0);
     }
 
     Y_UNIT_TEST(AbortSessionReleasesContexts) {
@@ -1482,6 +1901,20 @@ Y_UNIT_TEST_SUITE(ReadSessionImplTest) {
         using TSetup = NTopic::NTests::TDirectReadSessionImplTestSetup;
         TSetup::CheckReceivedBytes(false);
         TSetup::CheckReceivedBytes(true);
+    }
+
+    Y_UNIT_TEST(SubsessionStampsOnlyWithMetrics) {
+        using TSetup = NTopic::NTests::TDirectReadSessionImplTestSetup;
+        auto exporter = std::make_shared<NObservability::TMetricExporter>();
+        exporter->Start();
+        const auto before = std::chrono::steady_clock::now();
+        const auto stamped = TSetup::ReceiveResponse(
+            NTopic::TReaderMetrics::Create(exporter, std::make_shared<NYdb::NTests::TFakeMetricRegistry>(), {}));
+        const auto unstamped = TSetup::ReceiveResponse(nullptr);
+        exporter->Stop();
+
+        UNIT_ASSERT(stamped.ReceivedAt >= before);
+        UNIT_ASSERT(unstamped.ReceivedAt == std::chrono::steady_clock::time_point{});
     }
 
     void SuccessfulInitImpl(bool thenTimeout) {

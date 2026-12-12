@@ -9,6 +9,9 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace NYdb::NTests {
@@ -117,11 +120,34 @@ private:
 
 class TFakeGauge : public NMetrics::IGauge {
 public:
-    void Add(double delta) override { Value_ += delta; }
-    void Set(double value) override { Value_ = value; }
-    double Get() const { return Value_; }
+    explicit TFakeGauge(std::shared_ptr<TFakeMetricUpdates> updates)
+        : Updates_(std::move(updates))
+    {}
+
+    void Add(double delta) override {
+        {
+            std::lock_guard lock(Mutex_);
+            Value_ += delta;
+        }
+        Updates_->Notify();
+    }
+
+    void Set(double value) override {
+        {
+            std::lock_guard lock(Mutex_);
+            Value_ = value;
+        }
+        Updates_->Notify();
+    }
+
+    double Get() const {
+        std::lock_guard lock(Mutex_);
+        return Value_;
+    }
 
 private:
+    const std::shared_ptr<TFakeMetricUpdates> Updates_;
+    mutable std::mutex Mutex_;
     double Value_ = 0.0;
 };
 
@@ -165,7 +191,7 @@ public:
         if (it != Gauges_.end()) {
             return it->second;
         }
-        auto gauge = std::make_shared<TFakeGauge>();
+        auto gauge = std::make_shared<TFakeGauge>(Updates_);
         Gauges_[key] = gauge;
         return gauge;
     }
@@ -223,12 +249,94 @@ public:
         return it != Gauges_.end() ? it->second : nullptr;
     }
 
+protected:
+    const std::shared_ptr<TFakeMetricUpdates> Updates_ = std::make_shared<TFakeMetricUpdates>();
+
 private:
     mutable std::mutex Mutex_;
-    const std::shared_ptr<TFakeMetricUpdates> Updates_ = std::make_shared<TFakeMetricUpdates>();
     std::map<TMetricKey, std::shared_ptr<TFakeCounter>> Counters_;
     std::map<TMetricKey, std::shared_ptr<TFakeGauge>> Gauges_;
     std::map<TMetricKey, std::shared_ptr<TFakeHistogram>> Histograms_;
+};
+
+class TFakeObservableGaugeRegistry : public TFakeMetricRegistry, public NMetrics::IObservableGaugeRegistry {
+    using TKey = std::pair<std::string, NMetrics::TLabels>;
+    using TGauges = std::multimap<TKey, TObservableGaugeCallback>;
+
+    struct TState {
+        std::mutex Lock;
+        TGauges Gauges;
+        std::function<void()> OnRemoved;
+    };
+
+    struct TRegistration : NMetrics::IObservableGauge {
+        TRegistration(std::shared_ptr<TState> state, std::shared_ptr<TFakeMetricUpdates> updates)
+            : State(std::move(state))
+            , Updates(std::move(updates))
+        {}
+
+        ~TRegistration() override {
+            if (Entry) {
+                std::lock_guard guard(State->Lock);
+                State->Gauges.erase(*Entry);
+            }
+            Updates->Notify();
+            if (State->OnRemoved) {
+                State->OnRemoved();
+            }
+        }
+
+        std::shared_ptr<TState> State;
+        std::shared_ptr<TFakeMetricUpdates> Updates;
+        std::optional<TGauges::iterator> Entry;
+    };
+
+public:
+    std::shared_ptr<NMetrics::IObservableGauge> ObservableGauge(
+        const std::string& name, TObservableGaugeCallback callback, const NMetrics::TLabels& labels,
+        const std::string&, const std::string&) override
+    {
+        if (OnGauge) {
+            OnGauge(name);
+        }
+        if (RefuseGauges) {
+            return nullptr;
+        }
+        auto registration = std::make_shared<TRegistration>(State, Updates_);
+        {
+            std::lock_guard guard(State->Lock);
+            registration->Entry = State->Gauges.emplace(TKey{name, labels}, std::move(callback));
+        }
+        Updates_->Notify();
+        return registration;
+    }
+
+    bool HasGauge(const std::string& name, const NMetrics::TLabels& labels) {
+        std::lock_guard guard(State->Lock);
+        return State->Gauges.contains(TKey{name, labels});
+    }
+
+    std::optional<double> Observe(const std::string& name, const NMetrics::TLabels& labels) {
+        std::lock_guard guard(State->Lock);
+        auto [begin, end] = State->Gauges.equal_range(TKey{name, labels});
+        for (; begin != end; ++begin) {
+            if (auto value = begin->second()) {
+                return value;
+            }
+        }
+        return std::nullopt;
+    }
+
+    // Set before the registry is shared with a driver.
+    void OnGaugeRemoved(std::function<void()> callback) {
+        State->OnRemoved = std::move(callback);
+    }
+
+    std::function<void(const std::string&)> OnGauge; // runs first: a throw registers nothing
+    bool RefuseGauges = false; // ObservableGauge() returns null, as from a registry that cannot observe gauges
+
+private:
+    const std::shared_ptr<TState> State = std::make_shared<TState>();
 };
 
 } // namespace NYdb::NTests

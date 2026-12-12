@@ -26,6 +26,7 @@ PEERDIR(
     ydb/public/sdk/cpp/src/client/topic
     ydb/public/sdk/cpp/src/client/topic/codecs
     ydb/public/sdk/cpp/src/client/topic/impl
+    ydb/public/sdk/cpp/src/library/kafka
     ydb/public/sdk/cpp/tests/integration/topic/utils
 )
 

@@ -1,13 +1,18 @@
 #pragma once
 
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/metrics/metrics.h>
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <string>
+#include <string_view>
 #include <thread>
 
 namespace NYdb::inline Dev::NObservability {
@@ -51,6 +56,10 @@ public:
 
         bool IsRetired() const noexcept {
             return Retired.load();
+        }
+
+        TMetricExporter& GetExporter() const noexcept {
+            return *Exporter;
         }
 
     private:
@@ -101,6 +110,17 @@ public:
     // and nothing is exported.
     void Stop() noexcept;
 
+    // Any thread. Orders the sources that write one series by the time they are created.
+    std::uint64_t NewGeneration() noexcept {
+        return ++LastGeneration;
+    }
+    // Before a write of `generation` to a series. False when a newer generation has written the series and has not
+    // released it; otherwise the series is the writer's from now on. So an older source does not write over the values
+    // of a successor while that successor lives: after its ReleaseSeries an older source may claim the series again.
+    bool ClaimSeries(std::string_view name, const NMetrics::TLabels& labels, std::uint64_t generation);
+    // Forgets the series unless a newer generation has written it.
+    void ReleaseSeries(std::string_view name, const NMetrics::TLabels& labels, std::uint64_t generation) noexcept;
+
 private:
     struct TQueue {
         TSource* Head = nullptr;
@@ -137,6 +157,11 @@ private:
 
     std::mutex JoinMutex; // serializes Stop() callers around the join
     std::thread Thread;
+
+    std::atomic<std::uint64_t> LastGeneration = 0;
+    std::mutex SeriesLock; // leaf
+    // Under SeriesLock: the newest generation that wrote each series and has not released it, by name and labels.
+    std::map<std::string, std::map<NMetrics::TLabels, std::uint64_t>, std::less<>> SeriesWriters;
 };
 
 } // namespace NYdb::NObservability

@@ -1,6 +1,7 @@
 * Fixed PersQueue dropping the `_write_mode` attribute when copying topic settings into `CreateTopic` and `AlterTopic` requests.
 
 * Added draft `TBridgeClient::SetBackupCredentials()` to install or rotate the S3 keys for a backup pile.
+* `SkipChecksumValidation()` now also skips table checksum validation for S3 and filesystem imports.
 
 ## v3.30.0
 

@@ -101,6 +101,7 @@ SRCS(
 )
 
 PEERDIR(
+    contrib/libs/re2
     contrib/libs/snowball
     library/cpp/deprecated/atomic
     library/cpp/deprecated/enum_codegen

@@ -3233,16 +3233,16 @@ CREATE TABLE TestTable (
         fixture.Rejects("UPSERT INTO TestTable (k, v) VALUES (1, 99);", "cannot be set explicitly");
     }
 
-    Y_UNIT_TEST(TtlRejected) {
+    Y_UNIT_TEST(TtlOnStoredColumnChecksType) {
         CheckGeneratedColumnRejected(R"(
             CREATE TABLE TestTable (
                 k Int32,
-                base Timestamp,
-                ts Timestamp GENERATED ALWAYS AS (base) STORED,
+                base String,
+                ts String GENERATED ALWAYS AS (base) STORED,
                 PRIMARY KEY (k)
             ) WITH (TTL = Interval("PT1H") ON ts);
         )",
-            "can not be a GENERATED column");
+            "Unsupported column type");
     }
 
     Y_UNIT_TEST(BulkUpsertRejected) {
@@ -5454,26 +5454,24 @@ CREATE TABLE TestTable (
         fixture.Check("SELECT k FROM TestTable ORDER BY k;", "[[1];[2]]");
     }
 
-    Y_UNIT_TEST(TtlOnDependencyRejected) {
+    Y_UNIT_TEST(AlterTtlOnGeneratedColumnsAndTheirDependency) {
         TTestFixture fixture(R"(
             CREATE TABLE TestTable (
                 k Int32 NOT NULL,
-                created Timestamp NOT NULL,
-                expires Timestamp NOT NULL GENERATED ALWAYS AS (created) STORED,
+                created Timestamp,
+                expires Timestamp GENERATED ALWAYS AS (created) STORED,
+                projected Timestamp GENERATED ALWAYS AS (created) VIRTUAL,
                 PRIMARY KEY (k)
             );
         )");
 
-        fixture.Rejects(R"(
-            ALTER TABLE TestTable
-            SET (TTL = Interval("PT1H") ON created);
-        )", "used by generated column 'expires'");
-
-        fixture.Exec(R"(
-            UPSERT INTO TestTable (k, created)
-            VALUES (1, Timestamp("2021-01-01T00:00:00Z"));
-        )");
-        fixture.Check("SELECT k, created = expires FROM TestTable;", "[[1;%true]]");
+        fixture.Exec(R"(ALTER TABLE TestTable SET (TTL = Interval("PT1H") ON expires);)");
+        fixture.Rejects("ALTER TABLE TestTable DROP COLUMN expires;", "Can't drop TTL column");
+        fixture.Exec(R"(ALTER TABLE TestTable SET (TTL = Interval("PT1H") ON created);)");
+        fixture.Rejects(R"(ALTER TABLE TestTable SET (TTL = Interval("PT1H") ON projected);)",
+            "Cannot enable TTL on virtual generated column");
+        fixture.Exec("ALTER TABLE TestTable RESET (TTL);");
+        fixture.Exec("ALTER TABLE TestTable DROP COLUMN expires;");
     }
 
     Y_UNIT_TEST(TtlOnIndependentColumnWorks) {
@@ -5649,41 +5647,52 @@ CREATE TABLE TestTable (
         )", "Generated columns are not supported in column tables");
     }
 
-    Y_UNIT_TEST(StoredTypesPgDecimalStringUtf8) {
+    Y_UNIT_TEST_TWIN(CreateGeneratedRejectsPostgreSQLType, Stored) {
+        TTestFixture fixture("CREATE TABLE TestTable (k Int32 NOT NULL, payload PgText, PRIMARY KEY (k));",
+            "", GeneratedColumnsPgAppConfig());
+
+        fixture.Rejects(WithGeneratedColumnMode(R"(
+            CREATE TABLE GeneratedPg (
+                k Int32 NOT NULL,
+                payload PgText,
+                g PgText GENERATED ALWAYS AS (payload) {mode},
+                PRIMARY KEY (k)
+            );
+        )", Stored), "PostgreSQL types are not supported for columns with DEFAULT or GENERATED expressions");
+    }
+
+    Y_UNIT_TEST(StoredTypesDecimalStringUtf8) {
         TTestFixture fixture(R"(
             CREATE TABLE TestTable (
                 k Int32 NOT NULL,
-                pg_value PgText NOT NULL,
                 decimal_value Decimal(22, 9) NOT NULL,
                 string_value String NOT NULL,
                 utf8_value Utf8 NOT NULL,
-                g_pg PgText NOT NULL GENERATED ALWAYS AS (pg_value) STORED,
                 g_decimal Decimal(22, 9) NOT NULL GENERATED ALWAYS AS (decimal_value) STORED,
                 g_string String NOT NULL GENERATED ALWAYS AS (string_value) STORED,
                 g_utf8 Utf8 NOT NULL GENERATED ALWAYS AS (utf8_value) STORED,
                 PRIMARY KEY (k)
             );
-        )", "", GeneratedColumnsPgAppConfig());
+        )");
 
         fixture.Exec(R"(
-            INSERT INTO TestTable (k, pg_value, decimal_value, string_value, utf8_value)
-            VALUES (1, 'pg-one'pt, Decimal("12.34", 22, 9), "bytes-one", Utf8("Utf8-One"));
+            INSERT INTO TestTable (k, decimal_value, string_value, utf8_value)
+            VALUES (1, Decimal("12.34", 22, 9), "bytes-one", Utf8("Utf8-One"));
         )");
         fixture.Check(R"(
-            SELECT g_pg, g_decimal, g_string, g_utf8 FROM TestTable;
-        )", R"([["pg-one";"12.34";"bytes-one";"Utf8-One"]])");
+            SELECT g_decimal, g_string, g_utf8 FROM TestTable;
+        )", R"([["12.34";"bytes-one";"Utf8-One"]])");
 
         fixture.Exec(R"(
             UPDATE TestTable SET
-                pg_value = 'pg-two'pt,
                 decimal_value = Decimal("98.765", 22, 9),
                 string_value = "bytes-two",
                 utf8_value = Utf8("Utf8-Two")
             WHERE k = 1;
         )");
         fixture.Check(R"(
-            SELECT g_pg, g_decimal, g_string, g_utf8 FROM TestTable;
-        )", R"([["pg-two";"98.765";"bytes-two";"Utf8-Two"]])");
+            SELECT g_decimal, g_string, g_utf8 FROM TestTable;
+        )", R"([["98.765";"bytes-two";"Utf8-Two"]])");
     }
 
     Y_UNIT_TEST(StoredTypesTemporal) {
@@ -6805,13 +6814,12 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
             fixture.Check("SELECT v FROM VNull WHERE k = 2;", "[[[5]]]");
         }
 
-        Y_UNIT_TEST(ReadVirtualColumnsWithParameterizedAndPgTypes) {
+        Y_UNIT_TEST(ReadVirtualColumnsWithParameterizedAndTemporalTypes) {
             TTestFixture fixture(R"(
                 CREATE TABLE VTypes (
                     k Int32 NOT NULL,
                     nullable_int Int32,
                     nonnull_int Int32 NOT NULL,
-                    pg_payload PgText NOT NULL,
                     decimal_value Decimal(22, 9) NOT NULL,
                     string_value String NOT NULL,
                     date_value Date NOT NULL,
@@ -6819,7 +6827,6 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
                     timestamp_value Timestamp NOT NULL,
                     v_nullable Int32 GENERATED ALWAYS AS (nullable_int + 1) VIRTUAL,
                     v_nonnull Int32 NOT NULL GENERATED ALWAYS AS (nonnull_int + 1) VIRTUAL,
-                    v_pg PgText NOT NULL GENERATED ALWAYS AS (pg_payload) VIRTUAL,
                     v_decimal Decimal(22, 9) NOT NULL GENERATED ALWAYS AS (decimal_value) VIRTUAL,
                     v_string String NOT NULL GENERATED ALWAYS AS (string_value) VIRTUAL,
                     v_date Date NOT NULL GENERATED ALWAYS AS (date_value) VIRTUAL,
@@ -6829,21 +6836,21 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
                 );
             )", R"(
                 UPSERT INTO VTypes (
-                    k, nullable_int, nonnull_int, pg_payload, decimal_value, string_value,
+                    k, nullable_int, nonnull_int, decimal_value, string_value,
                     date_value, datetime_value, timestamp_value
                 ) VALUES (
-                    1, NULL, 7, 'pg-value'pt, Decimal("12.34", 22, 9), "bytes",
+                    1, NULL, 7, Decimal("12.34", 22, 9), "bytes",
                     Date("2021-01-01"), Datetime("2021-01-01T01:02:03Z"),
                     Timestamp("2021-01-01T01:02:03.123456Z")
                 );
-            )", GeneratedColumnsPgAppConfig());
+            )");
 
             fixture.Check(R"(
                 SELECT
-                    v_nullable, v_nonnull, v_pg, v_decimal, v_string,
+                    v_nullable, v_nonnull, v_decimal, v_string,
                     v_date, v_datetime, v_timestamp
                 FROM VTypes;
-            )", R"([[#;8;"pg-value";"12.34";"bytes";18628u;1609462923u;1609462923123456u]])");
+            )", R"([[#;8;"12.34";"bytes";18628u;1609462923u;1609462923123456u]])");
         }
 
         Y_UNIT_TEST(ReturningNoMatchDoesNotSynthesizeVirtualRows) {
@@ -7490,20 +7497,20 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
             exec("ALTER TABLE `/Root/TestTable` DROP COLUMN virtual_value;");
         }
 
-        Y_UNIT_TEST(NotNullPgVirtualDoesNotBecomeWriteConstraint) {
+        Y_UNIT_TEST(NotNullVirtualDoesNotBecomeWriteConstraint) {
             TTestFixture fixture(R"(
                 CREATE TABLE TestTable (
                     k Int32 NOT NULL,
-                    payload PgText NOT NULL,
-                    virtual_value PgText NOT NULL GENERATED ALWAYS AS (payload) VIRTUAL,
+                    payload Utf8 NOT NULL,
+                    virtual_value Utf8 NOT NULL GENERATED ALWAYS AS (payload) VIRTUAL,
                     PRIMARY KEY (k)
                 );
-            )", "", GeneratedColumnsPgAppConfig());
+            )");
 
-            fixture.Exec("INSERT INTO TestTable (k, payload) VALUES (1, 'one'pt);");
-            fixture.Exec("UPSERT INTO TestTable (k, payload) VALUES (1, 'updated'pt);");
-            fixture.Exec("REPLACE INTO TestTable (k, payload) VALUES (2, 'two'pt);");
-            fixture.Exec("UPDATE TestTable SET payload = 'again'pt WHERE k = 1;");
+            fixture.Exec("INSERT INTO TestTable (k, payload) VALUES (1, 'one'u);");
+            fixture.Exec("UPSERT INTO TestTable (k, payload) VALUES (1, 'updated'u);");
+            fixture.Exec("REPLACE INTO TestTable (k, payload) VALUES (2, 'two'u);");
+            fixture.Exec("UPDATE TestTable SET payload = 'again'u WHERE k = 1;");
             fixture.Check("SELECT k FROM TestTable ORDER BY k;", "[[1];[2]]");
         }
 
@@ -7567,7 +7574,7 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
                     expires Timestamp GENERATED ALWAYS AS (ts) VIRTUAL,
                     PRIMARY KEY (k)
                 ) WITH (TTL = Interval("PT1H") ON expires);
-            )", "TTL column expires can not be a GENERATED column");
+            )", "TTL column expires can not be a VIRTUAL GENERATED column");
             rejects(R"(
                 CREATE TABLE VirtualOlap (
                     k Int32 NOT NULL,

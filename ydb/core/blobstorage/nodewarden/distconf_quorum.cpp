@@ -287,7 +287,7 @@ namespace NKikimr::NStorage {
                 });
             }
             const bool hasOwnVDisks = !info->IsBridged() || info->IsInlinePile(); // bridge proxy group doesn't have them
-            if (hasOwnVDisks && !info->GetQuorumChecker().CheckQuorumForGroup(group.Confirmed)) {
+            if (hasOwnVDisks && !TBlobStorageGroupInfo::CheckGeometryQuorumForGroup(group.Confirmed)) {
                 badGroups.insert(groupId);
             }
         }

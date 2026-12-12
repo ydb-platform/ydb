@@ -738,11 +738,6 @@ Y_UNIT_TEST_SUITE(TBsVDiskRepl1) {
         TFastVDiskSetup vdiskSetup;
         Conf.Prepare(&vdiskSetup);
 
-        if (Conf.AppData->FeatureFlags.GetEnableTinyDisks()) {
-            // TODO: rewrite test for new huge blob sizes
-            return;
-        }
-
         TTestReplDataWriteAndSync testLoad(&dataSet);
         bool success1 = Conf.Run<TTestReplDataWriteAndSync>(&testLoad, TIMEOUT);
         UNIT_ASSERT(success1);

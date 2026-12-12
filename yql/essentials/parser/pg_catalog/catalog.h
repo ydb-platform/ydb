@@ -2,6 +2,7 @@
 #include <yql/essentials/public/issue/yql_issue.h>
 #include <util/generic/maybe.h>
 #include <util/generic/string.h>
+#include <util/generic/strbuf.h>
 #include <util/generic/vector.h>
 #include <util/generic/set.h>
 #include <util/stream/output.h>
@@ -314,6 +315,9 @@ bool HasType(const TString& name);
 bool HasType(ui32 typeId);
 const TTypeDesc& LookupType(const TString& name);
 const TTypeDesc& LookupType(ui32 typeId);
+
+// Array types use their element type's category.
+std::function<char(TStringBuf)> MakePgCategoryProvider();
 TMaybe<TIssue> LookupCommonType(const TVector<ui32>& typeIds, const std::function<TPosition(size_t i)>& GetPosition, const TTypeDesc*& typeDesc);
 TMaybe<TIssue> LookupCommonType(const TVector<ui32>& typeIds, const std::function<TPosition(size_t i)>& GetPosition, const TTypeDesc*& typeDesc, bool& castsNeeded);
 void EnumTypes(std::function<void(ui32, const TTypeDesc&)> f);

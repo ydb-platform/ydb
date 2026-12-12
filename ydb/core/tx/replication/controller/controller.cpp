@@ -64,12 +64,17 @@ STFUNC(TController::StateWork) {
     YDB_LOG_CREATE_CONTEXT(LogPrefix,
         {"actorState", "StateWork"});
     switch (ev->GetTypeRewrite()) {
+        HFunc(NChecksum::TEvSnapshot, Handle);
+        HFunc(NChecksum::TEvResult, Handle);
+        HFunc(TEvents::TEvWakeup, Handle);
         HFunc(TEvController::TEvCreateReplication, Handle);
         HFunc(TEvController::TEvAlterReplication, Handle);
         HFunc(TEvController::TEvDropReplication, Handle);
         HFunc(TEvController::TEvDescribeReplication, Handle);
         HFunc(TEvPrivate::TEvDropReplication, Handle);
         HFunc(TEvPrivate::TEvDiscoveryTargetsResult, Handle);
+        HFunc(TEvPrivate::TEvSchemaRoundResult, Handle);
+        HFunc(TEvPrivate::TEvRunSchemaSyncRound, Handle);
         HFunc(TEvPrivate::TEvAssignStreamName, Handle);
         HFunc(TEvPrivate::TEvCreateStreamResult, Handle);
         HFunc(TEvPrivate::TEvDropStreamResult, Handle);
@@ -106,6 +111,7 @@ STFUNC(TController::StateWork) {
         HFunc(TEvService::TEvSourceOffsetReport, Handle);
         HFunc(TEvTxAllocatorClient::TEvAllocateResult, Handle);
         HFunc(TEvTxUserProxy::TEvProposeTransactionStatus, Handle);
+        HFunc(TEvPrivate::TEvRetryCommit, Handle);
         HFunc(TEvInterconnect::TEvNodeDisconnected, Handle);
     default:
         HandleDefaultEvents(ev, SelfId());
@@ -122,6 +128,12 @@ void TController::Cleanup(const TActorContext& ctx) {
         Send(actorId, new TEvents::TEvPoison());
     }
     SchemaChangeDstAlterers.clear();
+
+    for (const auto& [actor, _] : ChecksumQueries) {
+        Send(actor, new TEvents::TEvPoison());
+    }
+    ChecksumQueries.clear();
+
     for (const auto& [_, actorId] : IndexReadyActors) {
         Send(actorId, new TEvents::TEvPoison());
     }
@@ -165,6 +177,9 @@ void TController::SwitchToWork(const TActorContext& ctx) {
             NodesManager.DiscoverNodes(tenant, DiscoveryCache, ctx);
         }
 
+        if (replication->GetConfig().HasSchemaSync() && !IsSchemaSync(replication->GetConfig())) {
+            replication->ReportSchemaSyncFallback(ctx);
+        }
         replication->Progress(ctx);
     }
 
@@ -174,21 +189,10 @@ void TController::SwitchToWork(const TActorContext& ctx) {
     // running on nodes are re-adopted from TEvStatus first instead of being doubled.
     Schedule(BootPersistedWorkersDelay, new TEvPrivate::TEvBootPersistedWorkers());
 
-    for (const auto& [key, barrier] : SchemaBarriers) {
-        if (barrier.Phase == ESchemaBarrierPhase::FlushingTarget) {
-            StartSchemaChangeTargetFlush(key, ctx);
-        } else if (barrier.Phase == ESchemaBarrierPhase::Altering) {
-            StartSchemaChangeDstAlter(key, ctx);
-        }
-    }
+    ProgressChecksumsAndAlters(ctx);
     RunTxIndexBuild(ctx);
     if (!GlobalWriteTxs.GetAssignedTxIds().empty()) {
         RunTxHeartbeat(ctx);
-    }
-    for (const auto replicationId : DeferredAlters) {
-        if (!HasPendingAlter(replicationId)) {
-            ctx.Send(SelfId(), new TEvPrivate::TEvResumeDeferredAlter(replicationId));
-        }
     }
 }
 
@@ -213,9 +217,9 @@ void TController::Reset() {
     WorkersByHeartbeat.clear();
     CompleteWorkerSets.clear();
     SchemaBarriers.clear();
+    ChecksumStates.clear();
     DeferredAlters.clear();
-    SchemaTargetFlushes.clear();
-    ActiveSchemaTargetFlush.reset();
+    WriteTxIdToCommitBackoff.clear();
     IndexBuilds.clear();
     IndexBuildProgress.clear();
     IndexCommits.clear();
@@ -233,18 +237,34 @@ bool TController::HasActiveSchemaBarrier(ui64 replicationId) const {
 }
 
 bool TController::HasPendingAlter(ui64 replicationId) const {
-    if (HasActiveSchemaBarrier(replicationId)) {
+    if (HasActiveSchemaBarrier(replicationId) || AnyOf(ChecksumStates, [this, replicationId](const auto& item) {
+        return item.first.first == replicationId && HasChecksumReads(item.first);
+    })) {
         return true;
     }
 
     const auto replication = Find(replicationId);
-    return replication
-        && replication->GetDesiredState() == TReplication::EState::Done
-        && AnyOf(IndexBuilds, [replicationId](const auto& item) {
+    if (!replication || replication->GetDesiredState() != TReplication::EState::Done) {
+        return false;
+    }
+    if (AnyOf(IndexBuilds, [replicationId](const auto& item) {
             return item.first.first == replicationId
                 && item.second.GetPhase() != NKikimrReplication::TIndexBuildState::READY
                 && item.second.GetPhase() != NKikimrReplication::TIndexBuildState::CANCELLED;
-        });
+        }))
+    {
+        return true;
+    }
+    // DONE stops Progress, so a schema-sync removal must finish first.
+    return AnyOf(replication->GetTargets(), [&](const auto* target) {
+        return IsSchemaSyncRemoval(*replication, *target) && !IsFailedSchemaSyncRemoval(*replication, *target);
+    });
+}
+
+void TController::MaybeResumeDeferredAlter(ui64 replicationId, const TActorContext& ctx) {
+    if (DeferredAlters.contains(replicationId) && !HasPendingAlter(replicationId)) {
+        ctx.Send(ctx.SelfID, new TEvPrivate::TEvResumeDeferredAlter(replicationId));
+    }
 }
 
 void TController::Handle(TEvController::TEvCreateReplication::TPtr& ev, const TActorContext& ctx) {
@@ -287,6 +307,24 @@ void TController::Handle(TEvPrivate::TEvDiscoveryTargetsResult::TPtr& ev, const 
     YDB_LOG_TRACE_CTX(ctx, "Handle",
         {"ev", ev->Get()->ToString()});
     RunTxDiscoveryTargetsResult(ev, ctx);
+}
+
+void TController::Handle(TEvPrivate::TEvSchemaRoundResult::TPtr& ev, const TActorContext& ctx) {
+    YDB_LOG_TRACE_CTX(ctx, "Handle",
+        {"ev", ev->Get()->ToString()});
+    RunTxSchemaSyncRoundResult(ev, ctx);
+}
+
+void TController::Handle(TEvPrivate::TEvRunSchemaSyncRound::TPtr& ev, const TActorContext& ctx) {
+    if (auto replication = Find(ev->Get()->ReplicationId)) {
+        if (ev->Get()->Request) {
+            replication->OnHeldRecheck();
+            replication->RequestSchemaRound();
+        } else {
+            replication->OnSchemaRoundTimer();
+        }
+        replication->Progress(ctx);
+    }
 }
 
 void TController::Handle(TEvPrivate::TEvAssignStreamName::TPtr& ev, const TActorContext& ctx) {
@@ -799,7 +837,7 @@ bool TController::IsValidWorker(const TWorkerId& id) const {
     }
 
     auto* target = replication->FindTarget(id.TargetId());
-    if (!target) {
+    if (!target || replication->IsTargetHeld(id.TargetId())) {
         return false;
     }
 

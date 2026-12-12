@@ -432,7 +432,11 @@ def dump_test(unit, kw):
     valid_kw.setdefault(df.BuildFolderPath.KEY, _common.get_norm_unit_path(unit))
     string_handler = StringIO()
     for k, v in valid_kw.items():
-        print(k + ': ' + (v if isinstance(v, str) else str(v, encoding='utf-8')), file=string_handler)
+        value = v if isinstance(v, str) else str(v, encoding='utf-8')
+        if '\n' in value:
+            ymake.report_configure_error(f'Test metadata field [[alt1]]{k}[[rst]] must be a single line')
+            return None
+        print(k + ': ' + value, file=string_handler)
     print(BLOCK_SEPARATOR, file=string_handler)
     data = string_handler.getvalue()
     string_handler.close()

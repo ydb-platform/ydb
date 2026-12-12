@@ -478,8 +478,7 @@ void TVChunk::OnWriteBlocksResponse(
         BlocksDirtyMap->WriteFinished(
             response.PBufferKey,
             bundle->GetVChunkRange(),
-            response.RequestedWrites,
-            response.CompletedWrites);
+            response.Hosts);
     }
 
     bool ok = !HasError(response.Error);
@@ -497,7 +496,7 @@ void TVChunk::OnWriteBlocksResponse(
 
 void TVChunk::OnBelatedWriteBlocksResponse(
     std::shared_ptr<TWriteRequestBundle> bundle,
-    THostMask completedWrites)
+    TWriteHostsState hosts)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
@@ -512,10 +511,9 @@ void TVChunk::OnBelatedWriteBlocksResponse(
         return;
     }
 
-    BlocksDirtyMap->UpdateBelatedEraseQueue(
-        completedWrites,
-        bundle->GetPBufferKey());
+    BlocksDirtyMap->OnBelatedWrite(bundle->GetPBufferKey(), hosts);
 
+    DoErase(false, TBlocksDirtyMap::EEraseType::Standard);
     DoErase(false, TBlocksDirtyMap::EEraseType::Belated);
     MaybeStartPersist();
     ScheduleCleaningUp();

@@ -55,9 +55,10 @@ private:
     // Sends one direct write in place of a failed one, or replies when the
     // quorum is unreachable. Does nothing after the reply.
     void MaybeSendReplacementDirectWrite(const NProto::TError& error);
-    void MaybeReplyOrNotifyBelated(THostMask completedOnCurrentResponse);
+    void MaybeReplyOrNotifyBelated(THostMask answeredNow);
     void Reply(NProto::TError error);
-    void NotifyBelated(THostMask completedOnCurrentResponse);
+    // Reports hosts whose last write request answered in this response.
+    void NotifyBelated(THostMask answeredNow);
 
     void ScheduleHedging(TDuration hedgingDelay);
     void ScheduleRequestTimeout();
@@ -68,6 +69,10 @@ private:
     [[nodiscard]] bool IsQuorumReachable() const;
     [[nodiscard]] size_t GetQuorumDeficit() const;
     [[nodiscard]] THostMask GetRunningDirectWrites() const;
+    // Returns hosts with no direct or indirect write request in flight.
+    [[nodiscard]] THostMask GetFullyAnsweredHosts() const;
+    // Describes the given hosts as of now.
+    [[nodiscard]] TWriteHostsState DescribeHosts(THostMask hosts) const;
 
     TString ExtendedDebugState() const;
     TString PrintHostAndNode(THostIndex host) const;
@@ -85,8 +90,12 @@ private:
     THostMask IndirectCoordinator;
     THostMask RequestedIndirectWrites;
     THostMask RequestedDirectWrites;
+    THostMask AnsweredIndirectWrites;
+    THostMask AnsweredDirectWrites;
     THostMask CompletedWrites;
     THostMask FailedWrites;
+    // Hosts with at least one error answer.
+    THostMask UncertainWrites;
     bool IsReplied = false;
 };
 

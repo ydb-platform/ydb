@@ -234,6 +234,8 @@ message TStateStorageConfig {
         optional uint32 RingGroupActorIdOffset = 8 [default = 0]; // used for ActorId difference for multiple replicas on one node
         optional uint32 BridgePileId = 9; // bridge pile id for this ring group when bridge mode is enabled
         optional EPileState PileState = 10; // state for this ring group's pile
+        // When true, select by ring index. When false, use each ring's UseRingSpecificNodeSelection setting.
+        optional bool UseRingIndexForNodeSelection = 11 [default = false];
     }
 
     optional uint32 SSId = 1 [default = 1];
@@ -394,6 +396,9 @@ message TBlobStorageConfig {
 
     // Persistent per-pile allocation rules. At most one rule may match a (pile, pool kind) or static group.
     repeated NKikimrBlobStorage.TStoragePoolPileOverride StoragePoolPileOverrides = 16;
+
+    // The first N VDisks by group order use the Fresh LogoBlob B+ tree on startup. A pool may override N.
+    optional uint32 VDiskFreshLogoBlobBTreeNumLeadingDisks = 17 [default = 0];
 }
 
 message TSelfManagementConfig {
@@ -662,6 +667,31 @@ message TInterconnectConfig {
         // Minimum and maximum serialization window size.
         optional uint32 MinSerializeWindowSizeKB = 17 [default = 4];
         optional uint32 MaxSerializeWindowSizeKB = 18 [default = 256];
+
+        enum ECompressionCodec {
+            NONE = 0;
+            ZSTD = 1;
+        }
+
+        // The compression settings below take effect at node startup. A v2 session uses ZSTD when both
+        // peers opt in and satisfy their CompressionCrossDataCenterOnly policies.
+        optional ECompressionCodec CompressionCodec = 19 [default = NONE];
+
+        // ZSTD level used by this node when sending. Zero selects ZSTD's default level (3), and negative
+        // values select fast levels. The peer may use a different level.
+        optional sint32 CompressionLevel = 20 [default = 1];
+
+        // Also offer compression of the external data channel. It is used only when both peers offer it.
+        optional bool CompressExternalDataChannel = 21 [default = false];
+
+        // Offer and accept compression only when the data_center labels of both nodes are known and differ.
+        // Equal labels count as the same data center even across bridge piles.
+        optional bool CompressionCrossDataCenterOnly = 22 [default = false];
+
+        // Minimum wire savings, in 1/1000 of the uncompressed size and including framing, for a compressed block
+        // to be sent instead of the raw bytes (values above 1000 are clamped). 0 accepts any strictly positive
+        // saving.
+        optional uint32 CompressionMinSavingsPerMille = 23 [default = 125];
     }
 
     optional TV2Config V2Config = 70;

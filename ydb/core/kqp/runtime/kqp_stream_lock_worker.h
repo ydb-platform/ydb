@@ -70,7 +70,7 @@ public:
 
     void AddInputRow(TConstArrayRef<TCell> inputRow);
 
-    void BuildLockRequests(const TPartitionInfo& partitioning, ui64& requestId);
+    std::vector<ui64> BuildLockRequests(const TPartitionInfo& partitioning, ui64& requestId);
 
     void RebuildLockRequest(ui64 prevRequestId, ui64& newRequestId);
 

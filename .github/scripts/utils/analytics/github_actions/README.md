@@ -182,7 +182,7 @@ trap 'rc=$?; trap - EXIT; analytics send --rc "$rc"; exit $rc' EXIT
 | `s3_sync_try` | залить `PUBLIC_DIR` на публичный S3, чтобы ссылки из комментария открывались |
 | `upload_tests_results` | залить результаты тестов в таблицу `test_results` (это не `ci_metrics`) |
 | `runner_info` | одна строка на весь job, **до** цикла `ya make`: сколько ядер, RAM и диска у машины. Не длительность (`kind = info`), потому что железо за job не меняется. На дашборде: отфильтровать «медленно на 8 ядрах» от «медленно на 64». Не путать с `--runner`/`--usage` на фазе сборки — те пишутся в labels той фазы (спека на старте, занятость в конце) |
-| `github_proxy` | проба checkout, пишется в Init, до `ya make`: `labels.use_proxy`, скорости за 15 с приёма pack в `labels.direct_mbps` и `labels.proxy_mbps`. `value` — скорость выбранного пути, МБ/с |
+| `github_proxy` | результат probe перед checkout, пишется в Init до `ya make`. `labels.use_proxy` — прошёл ли checkout через proxy, в том числе при повторе. `labels.direct_mbps` и `labels.proxy_mbps` — замеры probe в МБ/с; `GH_PROXY_PROXY_STATUS` отличает `skipped` от нулевого transfer. `value` — замер для маршрута успешного checkout, `0` при отсутствии замера |
 
 `ya_build` / `ya_tests` / `ya_cache_*` считает
 [`ya_evlog_phases.py`](ya_evlog_phases.py) по `ya_evlog.jsonl` — те же узлы,
@@ -200,21 +200,12 @@ python3 .github/scripts/utils/analytics/github_actions/export_github_job_metrics
 python3 .github/scripts/utils/analytics/github_actions/export_runner_capacity.py
 ```
 
-`export_github_job_metrics.py`:
-
-- По умолчанию все активные workflow; `--workflow` / `CI_METRICS_WORKFLOW`
-  сужает список.
-- Первый запуск смотрит `--hours` часов назад. Дальше продолжает с того
-  места, где остановился в прошлый раз (поле `export_watermark` в
-  `analytics/ci_metrics_state`), с запасом 30 минут.
-- Ещё не закончившиеся run запоминаются в `open_runs` и читаются снова в
-  следующий раз, той же попыткой.
-- Уже записанный `github_job_id` пропускается (re-run failed jobs не теряется).
-- Метка «досюда выгрузили» сдвигается только если всё окно прочитано без
-  ошибок. Rate limit или сбой списка — ненулевой код, следующее окно то же.
-
-В `analytics/ci_metrics_state` три поля: `export_watermark` (до какого
-момента выгрузили), `open_runs` (ещё идут), `failed_runs` (надо повторить).
+`export_github_job_metrics.py`: whitelist по умолчанию; `--workflow all` —
+ручной backfill (`--hours`, cursors не двигает). Прогресс — `export_cursors`
+(overlap 30m); `export_watermark` только cold-read пока курсора нет.
+Schedule — каждые 30 минут. Completed runs — REST по файлу (чанки 6ч, bisect
+при cap 1000); jobs — REST `/runs/{id}/attempts/{n}/jobs`.
+In-flight — `open_runs`. Перед/после — rate limit (REST+GraphQL budgets).
 
 `export_runner_capacity.py` пишет снимок в `analytics/ci_capacity` (отдельная
 таблица, TTL 1 год, как у `ci_metrics`). В снимке квота Compute, сколько

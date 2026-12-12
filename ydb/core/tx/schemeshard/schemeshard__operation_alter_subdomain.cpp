@@ -299,6 +299,10 @@ public:
             alterData->SetDatabaseQuotas(settings.GetDatabaseQuotas());
         }
         if (settings.HasSchemeLimits()) {
+            if (!CheckMaxTiers(settings.GetSchemeLimits(), subDomainInfo->GetSchemeLimits(), errStr)) {
+                result->SetError(NKikimrScheme::StatusInvalidParameter, errStr);
+                return result;
+            }
             alterData->MergeSchemeLimits(settings.GetSchemeLimits());
         }
 

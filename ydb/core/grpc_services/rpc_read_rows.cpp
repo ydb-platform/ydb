@@ -11,6 +11,7 @@
 #include <ydb/core/ydb_convert/ydb_convert.h>
 
 #include <yql/essentials/parser/pg_wrapper/interface/type_desc.h>
+#include <yql/essentials/public/issue/protos/issue_id.pb.h>
 #include <yql/essentials/public/udf/udf_types.h>
 #include <yql/essentials/minikql/dom/yson.h>
 #include <yql/essentials/minikql/dom/json.h>
@@ -42,7 +43,8 @@ struct RequestedKeyColumn {
 
 struct TShardReadState {
     std::vector<TOwnedCellVec> Keys;
-    ui32 FirstUnprocessedQuery = 0;
+    size_t AttemptStart = 0;
+    size_t FirstUnprocessedQuery = 0;
     Ydb::StatusIds::StatusCode Status = Ydb::StatusIds::STATUS_CODE_UNSPECIFIED;
 };
 
@@ -499,13 +501,14 @@ public:
         auto keyRange = resolvePartitionsResult->ResultSet[0].KeyDescription.Get();
 
         CreateShardToKeysMapping(keyRange);
-        for (const auto& [shardId, state] : ShardIdToReadState) {
+        for (auto& [shardId, state] : ShardIdToReadState) {
             SendRead(shardId, state);
         }
     }
 
-    void SendRead(ui64 shardId, const TShardReadState& readState) {
-        auto& keys = readState.Keys;
+    void SendRead(ui64 shardId, TShardReadState& readState) {
+        readState.AttemptStart = readState.FirstUnprocessedQuery;
+        const auto& keys = readState.Keys;
         auto request = std::make_unique<TEvDataShard::TEvRead>();
         auto& record = request->Record;
 
@@ -520,7 +523,7 @@ public:
 
         record.SetResultFormat(::NKikimrDataEvents::FORMAT_CELLVEC);
 
-        for (size_t i = readState.FirstUnprocessedQuery; i < keys.size(); ++i) {
+        for (size_t i = readState.AttemptStart; i < keys.size(); ++i) {
             request->Keys.emplace_back(TSerializedCellVec::Serialize(keys[i]));
         }
 
@@ -539,7 +542,7 @@ public:
         if (msg->Record.HasStatus()) {
             // ReadRows can reply with the following statuses:
             // * SUCCESS
-            // * INTERNAL_ERROR -- only if MaxRetries is reached
+            // * INTERNAL_ERROR -- a schema change prevents retries, or MaxRetries is reached
             // * OVERLOADED -- client will retry it with backoff
             // * ABORTED -- code is used for all other DataShard errors
 
@@ -560,8 +563,14 @@ public:
             case Ydb::StatusIds::SUCCESS:
                 break;
             case Ydb::StatusIds::INTERNAL_ERROR: {
+                if (AnyOf(issues, [](const auto& issue) {
+                        return issue.issue_code() == NYql::TIssuesIds::KIKIMR_SCHEMA_CHANGED;
+                    })) {
+                    it->second.Status = statusCode;
+                    return ReplyWithError(statusCode, "DataShard rejected ReadRows due to a schema change", &issues);
+                }
                 ++Retries;
-                if (Retries < MaxTotalRetries) {
+                if (Retries >= MaxTotalRetries) {
                     TStringStream ss;
                     ss << "Reached MaxRetries count for DataShard# " << shardId << ", status# " << statusCode;
                     it->second.Status = statusCode;
@@ -592,9 +601,13 @@ public:
                 NKikimrTxDataShard::TReadContinuationToken token;
                 Y_ABORT_UNLESS(token.ParseFromString(*continuationToken), "Failed to parse continuation token");
 
-                // Save continuation token in case we will have to retry on error, but for now
-                // we just wait for the next batch of results.
-                it->second.FirstUnprocessedQuery = token.GetFirstUnprocessedQuery();
+                // The token is relative to the key list sent in this attempt.
+                auto& state = it->second;
+                const auto offset = token.GetFirstUnprocessedQuery();
+                if (offset >= state.Keys.size() - state.AttemptStart) {
+                    return ReplyWithError(Ydb::StatusIds::INTERNAL_ERROR, "DataShard returned an invalid ReadRows continuation offset");
+                }
+                state.FirstUnprocessedQuery = state.AttemptStart + offset;
                 ReadsInFlight++;
             } else {
                 // Read for this shard has finished

@@ -5,7 +5,7 @@
 #include <fmt/format.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
 #include <yql/essentials/providers/common/schema/parser/yql_type_parser.h>
-#include <yql/essentials/public/purecalc/common/interface.h>
+#include <yql/essentials/public/purecalc/purecalc.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT ::NKikimrServices::FQ_ROW_DISPATCHER
 
@@ -99,6 +99,7 @@ public:
     TInputConsumer(const TInputSpec& spec, NYql::NPureCalc::TWorkerHolder<NYql::NPureCalc::IPushStreamWorker> worker)
         : Worker(std::move(worker))
     {
+        Worker->SetExceptionRefiner(GetMemoryExceptionRefiner());
         LimitAllocator(Worker->GetScopedAlloc(), spec.MemoryQuotaManager, "FilterAlloc", spec.MemoryQuotaCounters);
         const NKikimr::NMiniKQL::TStructType* structType = Worker->GetInputType();
         const ui64 count = structType->GetMembersCount();
@@ -236,7 +237,7 @@ public:
 
 private:
     THolder<NYql::NPureCalc::IConsumer<const NYql::NUdf::TUnboxedValue*>> Underlying;
-    NYql::NPureCalc::IWorker* Worker;
+    NYql::NPureCalc::TWorker* Worker;
 };
 
 }   // anonymous namespace

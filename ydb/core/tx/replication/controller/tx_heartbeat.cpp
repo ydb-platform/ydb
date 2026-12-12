@@ -65,23 +65,18 @@ bool TController::HasFreshHeartbeatQuorum(const TSchemaBarrier& barrier) const {
     });
 }
 
-bool TController::HasPendingTargetFlushTxId(const TSchemaBarrier& barrier) const {
+bool TController::HasUncommittedWriteTxBeforeSchemaChange(const TSchemaBarrier& barrier) const {
     return AnyOf(GlobalWriteTxs.GetAssignedTxIds(), [&barrier](const auto& assigned) {
-        return ::Find(barrier.TargetFlushTxIds, assigned.second) != barrier.TargetFlushTxIds.end();
+        return ::Find(barrier.WriteTxIdsBeforeSchemaChange, assigned.second) != barrier.WriteTxIdsBeforeSchemaChange.end();
     });
 }
 
 bool TController::BlocksGlobalCommit(const TSchemaBarrier& barrier) const {
     switch (barrier.Phase) {
-    case ESchemaBarrierPhase::FlushingTarget:
-        return true;
-    case ESchemaBarrierPhase::Altering:
-        // An index-only DROP does not need old writes flushed or an active
-        // global commit completed. Column changes still take the flush path.
-        return !barrier.Schema.HasIndexes() || !barrier.TargetFlushTxIds.empty();
     case ESchemaBarrierPhase::Verifying:
         return !HasFreshHeartbeatQuorum(barrier);
     case ESchemaBarrierPhase::Collecting:
+    case ESchemaBarrierPhase::Altering:
     case ESchemaBarrierPhase::Applied:
     case ESchemaBarrierPhase::Error:
         return false;
@@ -93,7 +88,7 @@ void TController::AdvanceVerifyingSchemaBarriers(NIceDb::TNiceDb& db) {
     for (auto& [key, barrier] : SchemaBarriers) {
         if (barrier.Phase != ESchemaBarrierPhase::Verifying
             || !HasFreshHeartbeatQuorum(barrier)
-            || HasPendingTargetFlushTxId(barrier))
+            || HasUncommittedWriteTxBeforeSchemaChange(barrier))
         {
             continue;
         }
@@ -303,9 +298,8 @@ public:
             return true;
         }
 
-        const auto committingWriteTx = Self->GlobalWriteTxs.GetWriteTxToCommit();
+        const auto committingWriteTx = Self->GlobalWriteTxs.FindWriteTx(Self->CommittingTxId);
         Y_ABORT_UNLESS(committingWriteTx);
-        Y_ABORT_UNLESS(committingWriteTx->WriteTxId == Self->CommittingTxId);
         const auto writeTxEnd = committingWriteTx->Version;
 
         const auto& record = Status->Get()->Record;
@@ -319,6 +313,7 @@ public:
             if (!Self->ReplicationsWithSourceOffsetMismatch.contains(replication->GetId())) {
                 CommitProposal = MakeCommitProposal(Self->CommittingTxId, Self->GetCommitTablePaths(writeTxEnd));
             } else {
+                Self->WriteTxIdToCommitBackoff.erase(Self->CommittingTxId);
                 Self->CommittingTxId = 0;
             }
             return true;
@@ -386,6 +381,7 @@ public:
         Self->TabletCounters->Simple()[COUNTER_ASSIGNED_TX_IDS] = Self->GlobalWriteTxs.GetAssignedTxIds().size();
 
         if (CommitProposal && !Self->ReplicationsWithSourceOffsetMismatch.empty()) {
+            Self->WriteTxIdToCommitBackoff.erase(Self->CommittingTxId);
             Self->CommittingTxId = 0;
             CommitProposal.Reset();
         }
@@ -398,14 +394,6 @@ public:
         Self->RunTxIndexBuild(ctx);
         if (!Self->PendingTxId.empty()) {
             Self->RunTxAssignTxId(ctx);
-        }
-
-        if (!Self->CommittingTxId) {
-            for (const auto& [key, barrier] : Self->SchemaBarriers) {
-                if (barrier.Phase == ESchemaBarrierPhase::FlushingTarget) {
-                    Self->StartSchemaChangeTargetFlush(key, ctx);
-                }
-            }
         }
 
         for (const auto replicationId : Self->DeferredAlters) {
@@ -421,8 +409,58 @@ void TController::Handle(TEvTxUserProxy::TEvProposeTransactionStatus::TPtr& ev, 
     YDB_LOG_TRACE_CTX(ctx, "Handle",
         {"ev", ev->Get()->ToString()});
 
+    const auto status = static_cast<TEvTxUserProxy::TEvProposeTransactionStatus::EStatus>(ev->Get()->Record.GetStatus());
+    if (status == TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete) {
+        WriteTxIdToCommitBackoff.erase(ev->Cookie);
+        ProcessCommitStatus(ev, ctx);
+        return;
+    }
+
+    const auto kind = FindCommitKind(ev->Cookie);
+    if (!kind) {
+        WriteTxIdToCommitBackoff.erase(ev->Cookie);
+        ProcessCommitStatus(ev, ctx);
+        return;
+    }
+
+    auto& backoff = WriteTxIdToCommitBackoff.try_emplace(ev->Cookie, CommitRetryInitialDelay, CommitRetryMaxDelay)
+        .first->second;
+    const auto delay = Min(backoff.Next(), CommitRetryMaxDelay);
+    YDB_LOG_WARN_CTX(ctx, "Delay commit retry",
+        {"writeTxId", ev->Cookie},
+        {"status", static_cast<ui32>(status)},
+        {"iteration", backoff.GetIteration()},
+        {"delayMs", delay.MilliSeconds()});
+    ctx.Schedule(delay, new TEvPrivate::TEvRetryCommit(*kind, std::move(ev)));
+}
+
+void TController::Handle(TEvPrivate::TEvRetryCommit::TPtr& ev, const TActorContext& ctx) {
+    auto& status = ev->Get()->Status;
+    if (FindCommitKind(status->Cookie) != ev->Get()->Kind) {
+        WriteTxIdToCommitBackoff.erase(status->Cookie);
+        return;
+    }
+
+    ProcessCommitStatus(status, ctx);
+}
+
+std::optional<TEvPrivate::TEvRetryCommit::EKind> TController::FindCommitKind(ui64 writeTxId) const {
+    if (IndexCommits.contains(writeTxId)) {
+        return TEvPrivate::TEvRetryCommit::EKind::Index;
+    }
+    if (writeTxId == CommittingTxId) {
+        return TEvPrivate::TEvRetryCommit::EKind::Global;
+    }
+    return std::nullopt;
+}
+
+void TController::ProcessCommitStatus(TEvTxUserProxy::TEvProposeTransactionStatus::TPtr& ev, const TActorContext& ctx) {
     if (auto commit = IndexCommits.find(ev->Cookie); commit != IndexCommits.end()) {
         const auto status = static_cast<TEvTxUserProxy::TEvProposeTransactionStatus::EStatus>(ev->Get()->Record.GetStatus());
+        const auto build = IndexBuilds.find(commit->second);
+        if (build == IndexBuilds.end() || IsCancelledIndexBuild(build->second)) {
+            WriteTxIdToCommitBackoff.erase(ev->Cookie);
+        }
         IndexCommits.erase(commit);
         if (status == TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete) {
             // Completion is persisted by the next index-build transaction.
@@ -430,34 +468,6 @@ void TController::Handle(TEvTxUserProxy::TEvProposeTransactionStatus::TPtr& ev, 
         }
 
         RunTxIndexBuild(ctx);
-        return;
-    }
-
-    if (auto flush = SchemaTargetFlushes.find(ev->Cookie); flush != SchemaTargetFlushes.end()) {
-        const auto key = flush->second;
-        const auto status = static_cast<TEvTxUserProxy::TEvProposeTransactionStatus::EStatus>(
-            ev->Get()->Record.GetStatus());
-        if (status == TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete) {
-            SchemaTargetFlushes.erase(flush);
-            const auto barrier = SchemaBarriers.find(key);
-            if (barrier != SchemaBarriers.end()) {
-                ++barrier->second.NextTargetFlushTxId;
-                StartSchemaChangeTargetFlush(key, ctx);
-            }
-        } else {
-            const auto barrier = SchemaBarriers.find(key);
-            auto replication = Find(key.first);
-            auto* target = FindTarget(TWorkerId(key.first, key.second, 0));
-            if (barrier != SchemaBarriers.end()
-                && replication
-                && replication->GetState() != TReplication::EState::Removing
-                && !ReplicationsWithSourceOffsetMismatch.contains(key.first)
-                && target)
-            {
-                ctx.Send(MakeTxProxyID(),
-                    MakeCommitProposal(ev->Cookie, {target->GetDstPath()}).Release(), 0, ev->Cookie);
-            }
-        }
         return;
     }
 

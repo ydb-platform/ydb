@@ -556,60 +556,44 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         CheckGeneratedColumn(describe, "sum", "a + b", /* expectedStored */ true, { "a", "b" });
     }
 
-    Y_UNIT_TEST(TtlOnGeneratedColumnRejected) {
+    constexpr const char* TableWithTtlCandidates = R"(
+        Name: "Table"
+        Columns { Name: "key" Type: "Uint32" }
+        Columns { Name: "created" Type: "Timestamp" }
+        Columns {
+            Name: "expires" Type: "Timestamp"
+            DefaultFromExpression { ExprText: "created" Stored: true DependencyColumnNames: ["created"] }
+        }
+        Columns {
+            Name: "projected" Type: "Timestamp"
+            DefaultFromExpression { ExprText: "created" Stored: false DependencyColumnNames: ["created"] }
+        }
+        KeyColumnNames: ["key"]
+    )";
+
+    Y_UNIT_TEST_FLAG(CreateTtlOnStoredColumnOrDependency, OnGenerated) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         EnableGeneratedColumns(runtime);
+        const char* column = OnGenerated ? "expires" : "created";
 
-        ui64 txId = 100;
-
-        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
-              Name: "Table"
-              Columns { Name: "key"     Type: "Uint32"    }
-              Columns { Name: "created" Type: "Timestamp" }
-              Columns {
-                  Name: "expires"
-                  Type: "Timestamp"
-                  DefaultFromExpression {
-                      ExprText: "created"
-                      Stored: true
-                      DependencyColumnNames: ["created"]
-                  }
-              }
-              KeyColumnNames: ["key"]
-              TTLSettings {
-                  Enabled { ColumnName: "expires" ExpireAfterSeconds: 3600 }
-              }
-        )",
-            { { NKikimrScheme::StatusSchemeError, "Cannot enable TTL on generated column: 'expires'" } });
+        TestCreateTable(runtime, 100, "/MyRoot", TStringBuilder() << TableWithTtlCandidates
+            << "TTLSettings { Enabled { ColumnName: \"" << column << "\" ExpireAfterSeconds: 3600 } }");
+        env.TestWaitNotification(runtime, 100);
+        auto describe = DescribePath(runtime, "/MyRoot/Table");
+        const auto& ttl = describe.GetPathDescription().GetTable().GetTTLSettings().GetEnabled();
+        UNIT_ASSERT_VALUES_EQUAL(ttl.GetColumnName(), column);
+        UNIT_ASSERT_VALUES_EQUAL(ttl.GetExpireAfterSeconds(), 3600u);
     }
 
-    Y_UNIT_TEST(TtlOnDependencyColumnRejected) {
+    Y_UNIT_TEST(CreateTtlOnVirtualColumnRejected) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         EnableGeneratedColumns(runtime);
 
-        ui64 txId = 100;
-
-        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
-              Name: "Table"
-              Columns { Name: "key"     Type: "Uint32"    }
-              Columns { Name: "created" Type: "Timestamp" }
-              Columns {
-                  Name: "expires"
-                  Type: "Timestamp"
-                  DefaultFromExpression {
-                      ExprText: "created"
-                      Stored: true
-                      DependencyColumnNames: ["created"]
-                  }
-              }
-              KeyColumnNames: ["key"]
-              TTLSettings {
-                  Enabled { ColumnName: "created" ExpireAfterSeconds: 3600 }
-              }
-        )",
-            { { NKikimrScheme::StatusSchemeError, "it is used by generated column 'expires'" } });
+        TestCreateTable(runtime, 100, "/MyRoot", TStringBuilder() << TableWithTtlCandidates << R"(
+            TTLSettings { Enabled { ColumnName: "projected" ExpireAfterSeconds: 3600 } }
+        )", {{NKikimrScheme::StatusSchemeError, "Cannot enable TTL on virtual generated column: 'projected'"}});
     }
 
     Y_UNIT_TEST(AlterFamilyOnGeneratedColumn) {
@@ -846,52 +830,36 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         }
     }
 
-    Y_UNIT_TEST(AddTtlOnDependencyAllowedAfterDropGenerated) {
+    Y_UNIT_TEST(AlterTtlOnStoredColumnOrDependency) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         EnableGeneratedColumns(runtime);
-
         ui64 txId = 100;
 
-        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
-              Name: "Table"
-              Columns { Name: "key"     Type: "Uint32"    }
-              Columns { Name: "created" Type: "Timestamp" }
-              Columns {
-                  Name: "expires"
-                  Type: "Timestamp"
-                  DefaultFromExpression {
-                      ExprText: "created"
-                      Stored: true
-                      DependencyColumnNames: ["created"]
-                  }
-              }
-              KeyColumnNames: ["key"]
-        )");
+        TestCreateTable(runtime, ++txId, "/MyRoot", TableWithTtlCandidates);
         env.TestWaitNotification(runtime, txId);
 
-        // Rejected while the generated column depends on "created"
-        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
-              Name: "Table"
-              TTLSettings { Enabled { ColumnName: "created" ExpireAfterSeconds: 3600 } }
-        )",
-            { { NKikimrScheme::StatusInvalidParameter, "it is used by generated column 'expires'" } });
+        for (const char* column : {"created", "expires"}) {
+            TestAlterTable(runtime, ++txId, "/MyRoot", Sprintf(R"(
+                Name: "Table"
+                TTLSettings { Enabled { ColumnName: "%s" ExpireAfterSeconds: 3600 } }
+            )", column));
+            env.TestWaitNotification(runtime, txId);
+            auto describe = DescribePath(runtime, "/MyRoot/Table");
+            UNIT_ASSERT_VALUES_EQUAL(describe.GetPathDescription().GetTable().GetTTLSettings().GetEnabled().GetColumnName(), column);
+        }
 
         TestAlterTable(runtime, ++txId, "/MyRoot", R"(
-              Name: "Table"
-              DropColumns { Name: "expires" }
-        )");
-        env.TestWaitNotification(runtime, txId);
-
-        // Allowed after the generated column is gone
+            Name: "Table"
+            TTLSettings { Enabled { ColumnName: "projected" ExpireAfterSeconds: 3600 } }
+        )", {{NKikimrScheme::StatusInvalidParameter, "Cannot enable TTL on virtual generated column: 'projected'"}});
         TestAlterTable(runtime, ++txId, "/MyRoot", R"(
-              Name: "Table"
-              TTLSettings { Enabled { ColumnName: "created" ExpireAfterSeconds: 3600 } }
-        )");
-        env.TestWaitNotification(runtime, txId);
+            Name: "Table"
+            TTLSettings { Enabled { ColumnName: "expires" ColumnUnit: UNIT_SECONDS ExpireAfterSeconds: 3600 } }
+        )", {{NKikimrScheme::StatusInvalidParameter, "'DateTypeColumnModeSettings' should be specified"}});
 
         auto describe = DescribePath(runtime, "/MyRoot/Table");
-        UNIT_ASSERT_VALUES_EQUAL(describe.GetPathDescription().GetTable().GetTTLSettings().GetEnabled().GetColumnName(), "created");
+        UNIT_ASSERT_VALUES_EQUAL(describe.GetPathDescription().GetTable().GetTTLSettings().GetEnabled().GetColumnName(), "expires");
     }
 
     Y_UNIT_TEST(StoredGeneratedColumnFeatureFlagDisabled) {

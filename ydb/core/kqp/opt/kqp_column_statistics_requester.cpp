@@ -311,6 +311,8 @@ bool TKqpColumnStatisticsRequester::AfterLambdas(const TExprNode::TPtr& input) {
                 case TColumnStatisticsUsedMember::EInequality:
                     HistColumnsByTableName[table].insert(std::move(column));
                     break;
+                case TColumnStatisticsUsedMember::EParameterEquality:
+                    break;
                 }
             }
         }

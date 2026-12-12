@@ -3,7 +3,6 @@ import ydb.core.protos.blob_depot_config_pb2 as blob_depot_config
 import sys
 import time
 from argparse import FileType
-import google.protobuf.json_format as pb_json
 
 description = 'Create virtual group backed by BlobDepot'
 
@@ -51,7 +50,7 @@ def do(args):
                 sys.exit(1)
 
         if s3_settings is not None:
-            pb_json.Parse(s3_settings, cmd.S3BackendSettings)
+            common.parse_s3_settings(s3_settings, cmd.S3BackendSettings)
 
         cmd.ChannelProfiles.add(StoragePoolName=args.log_channel_sp, ChannelKind=blob_depot_config.TChannelKind.System, Count=1)
         chan1 = args.snapshot_channel_sp if args.snapshot_channel_sp is not None else args.log_channel_sp

@@ -11,6 +11,10 @@ ui64 GetEffectiveReplicationOffset(ui64 offset, ui64 startOffset, const TUserInf
 } // namespace
 
 void TPartition::Handle(TEvPQ::TEvReplicationData::TPtr& ev, const TActorContext& ctx) {
+    if (ev->Sender != GetActiveMirrorer()) {
+        return;
+    }
+
     if (const auto& tabletConfig = ev->Get()->TabletConfig; tabletConfig.Defined()) {
         auto request = MakeHolder<TEvPQ::TEvApplyReplicationConfig>();
         *request->Record.MutableTabletConfig() = *tabletConfig;
@@ -51,6 +55,11 @@ void TPartition::UpdatePendingUsersFromReplicationData() {
     }
 
     ReplicationDataNeedsApply = false;
+    if (!GetActiveMirrorer()) {
+        PendingReplicationData.reset();
+        return;
+    }
+
     const auto& config = ChangeConfig ? ChangeConfig->Config : Config;
     const auto mirroredOffset = (*PendingReplicationData)->Get()->MirroredOffset;
     if (mirroredOffset.Defined()) {

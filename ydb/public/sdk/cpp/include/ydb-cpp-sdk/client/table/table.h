@@ -220,6 +220,7 @@ private:
 struct TExplicitPartitions {
     using TSelf = TExplicitPartitions;
 
+    //! Appends a primary-key boundary between initial partitions.
     FLUENT_SETTING_VECTOR(TValue, SplitPoints);
 
     static TExplicitPartitions FromProto(const Ydb::Table::ExplicitPartitions& proto);
@@ -1185,18 +1186,18 @@ public:
     TTableDescription(Ydb::Table::DescribeTableResult&& desc, const TDescribeTableSettings& describeSettings);
 
     const std::vector<std::string>& GetPrimaryKeyColumns() const;
-    // DEPRECATED: use GetTableColumns()
+    //! @deprecated Use GetTableColumns() to retrieve column definitions.
     std::vector<TColumn> GetColumns() const;
     std::vector<TTableColumn> GetTableColumns() const;
     std::vector<TIndexDescription> GetIndexDescriptions() const;
     std::vector<TMultiColumnStatisticsDescription> GetMultiColumnStatisticsDescriptions() const;
     std::vector<TChangefeedDescription> GetChangefeedDescriptions() const;
     std::optional<TTtlSettings> GetTtlSettings() const;
-    // Deprecated. Use GetTtlSettings() instead
+    //! @deprecated Use GetTtlSettings() to retrieve TTL and tiering settings.
     std::optional<std::string> GetTiering() const;
     EStoreType GetStoreType() const;
 
-    // Deprecated. Use GetEntry() of TDescribeTableResult instead
+    //! @deprecated Use TDescribeTableResult::GetEntry() to retrieve the table owner.
     const std::string& GetOwner() const;
     const std::vector<NScheme::TPermissions>& GetPermissions() const;
     const std::vector<NScheme::TPermissions>& GetEffectivePermissions() const;
@@ -1680,96 +1681,98 @@ using TAsyncScanQueryPartIterator = NThreading::TFuture<TScanQueryPartIterator>;
 
 ////////////////////////////////////////////////////////////////////////////////
 
+//! Request settings for creating or acquiring a Table Service session.
 struct TCreateSessionSettings : public TOperationRequestSettings<TCreateSessionSettings> {};
 
 using TBackoffSettings = NYdb::NRetry::TBackoffSettings;
 using TRetryOperationSettings = NYdb::NRetry::TRetryOperationSettings;
 
+//! Controls session acquisition and idle session maintenance.
 struct TSessionPoolSettings {
     using TSelf = TSessionPoolSettings;
 
-    // Max number of sessions client can get from session pool
+    //! Sets the maximum number of sessions callers can hold from the pool.
     FLUENT_SETTING_DEFAULT(uint32_t, MaxActiveSessions, 50);
 
-    // Max number of attempt to create session inside session pool
-    // to handle OVERLOADED error
+    //! Sets the retry limit for creating a pooled session after a retryable failure.
     FLUENT_SETTING_DEFAULT(uint32_t, RetryLimit, 5);
 
-    // Max time session to be in idle state in session pool before
-    // keep alive start to touch it
+    //! Sets how long a pooled session may stay idle before it needs a keep-alive request.
     FLUENT_SETTING_DEFAULT(TDuration, KeepAliveIdleThreshold, TDuration::Minutes(5));
 
-    // Max time session to be in idle state before closing
+    //! Sets how long a pooled session may stay idle before it is eligible for eviction.
     FLUENT_SETTING_DEFAULT(TDuration, CloseIdleThreshold, TDuration::Minutes(1));
 
-    // Min number of session in session pool.
-    // Sessions will not be closed by CloseIdleThreshold if the number of sessions less then this limit.
+    //! Sets the minimum pool size protected from idle eviction by CloseIdleThreshold.
     FLUENT_SETTING_DEFAULT(uint32_t, MinPoolSize, 10);
 };
 
+//! Settings for a Table Service client and its session pool.
 struct TClientSettings : public TCommonClientSettingsBase<TClientSettings> {
     using TSelf = TClientSettings;
     using TSessionPoolSettings = TSessionPoolSettings;
 
-    // Enable client query cache. Client query cache is used to map query text to
-    // prepared query id for ExecuteDataQuery calls on client side.
-    // Starting from YDB 20-4, server query cache is enabled by default, which
-    // make use of client cache unnecessary. Use of server cache is preferred
-    // as it doesn't require client-server synchronization and can recompile
-    // query on demand without client interaction.
-    // The recommended value is False.
+    //! Enables the per-session cache that maps query text to prepared query IDs.
+    //! The default uses the server-side query cache.
     FLUENT_SETTING_DEFAULT(bool, UseQueryCache, false);
+
+    //! Sets the maximum number of entries in each session's client-side query cache.
     FLUENT_SETTING_DEFAULT(uint32_t, QueryCacheSize, 1000);
+
+    //! Retains the original text in prepared query handles.
     FLUENT_SETTING_DEFAULT(bool, KeepDataQueryText, true);
 
-    // Min allowed session variation coefficient (%) to start session balancing.
-    // Variation coefficient is a ratio of the standard deviation sigma to the mean
-    // Example:
-    //   - 3 hosts with [90, 100, 110] sessions per host. Cv will be 10%
-    //   - add new host ([90, 100, 110, 0] sessions per host). Cv will be 77%
-    // Balancing is will be performed if calculated cv greater than MinSessionCV
-    // Zero - disable this feature
+    //! Sets the session-count coefficient of variation across hosts, as a percentage,
+    //! above which the client starts balancing sessions. Zero disables this check.
     FLUENT_SETTING_DEFAULT(uint32_t, MinSessionCV, 20);
 
-    // Allow migrate requests between session during session balancing
+    //! Allows requests to migrate between sessions during session balancing.
     FLUENT_SETTING_DEFAULT(bool, AllowRequestMigration, true);
 
-    // Settings of session pool
+    //! Configures the Table Service session pool.
     FLUENT_SETTING(TSessionPoolSettings, SessionPoolSettings);
 
-    // Optional pool name surfaced through the OTel tag
-    // ydb.table.session.pool.name. When empty the default
-    // "<database>@<endpoint>" is used.
+    //! Sets the value of the ydb.table.session.pool.name OpenTelemetry tag.
+    //! An empty value uses "<database>@<endpoint>".
     FLUENT_SETTING(std::string, PoolName);
 
+    //! Sets the default retry policy for BulkUpsert and ReadRows.
     FLUENT_SETTING_DEFAULT(TRetryOperationSettings, RetrySettings, TRetryOperationSettings());
 };
 
+//! Settings for writing a batch of rows with TTableClient::BulkUpsert().
 struct TBulkUpsertSettings : public TOperationRequestSettings<TBulkUpsertSettings> {
-    // Format setting proto serialized into string. If not set format defaults are used.
-    // I.e. it's Ydb.Table.CsvSettings for CSV.
+    //! Sets serialized Ydb::Formats::CsvSettings for CSV input. An empty value uses the format defaults.
     FLUENT_SETTING_DEFAULT(std::string, FormatSettings, "");
+
+    //! Overrides the client's default retry policy for this request.
     FLUENT_SETTING_OPTIONAL(TRetryOperationSettings, RetrySettings);
     google::protobuf::Arena* Arena_ = nullptr;
+
+    //! Supplies the protobuf arena for the typed-row request. The caller must keep it alive
+    //! until the request future completes.
     TBulkUpsertSettings& Arena(google::protobuf::Arena* arena) { Arena_ = arena; return *this; }
 
     // Internal: BulkUpsert retry backup hook.
     std::shared_ptr<NRetry::TBulkUpsertRetryState> RetryRowsState_;
 };
 
+//! Settings for reading rows by primary key with TTableClient::ReadRows().
 struct TReadRowsSettings : public TOperationRequestSettings<TReadRowsSettings> {
+    //! Overrides the client's default retry policy for this request.
     FLUENT_SETTING_OPTIONAL(TRetryOperationSettings, RetrySettings);
 };
 
+//! Settings for streaming a legacy scan query.
 struct TStreamExecScanQuerySettings : public TRequestSettings<TStreamExecScanQuerySettings> {
-    // Return query plan without actual query execution
+    //! Requests the query plan without executing the query.
     FLUENT_SETTING_DEFAULT(bool, Explain, false);
 
-    // Collect runtime statistics with a given detalization mode
+    //! Selects the level of runtime query statistics to collect.
     FLUENT_SETTING_DEFAULT(ECollectQueryStatsMode, CollectQueryStats, ECollectQueryStatsMode::None);
 
-    // Deprecated. Use CollectQueryStats >= ECollectQueryStatsMode::Full to get QueryMeta in QueryStats
-    // Collect full query compilation diagnostics
+    //! Requests full query compilation diagnostics.
+    //! @deprecated Set CollectQueryStats to Full or higher and read TQueryStats::GetMeta().
     FLUENT_SETTING_DEFAULT(bool, CollectFullDiagnostics, false);
 };
 
@@ -1778,6 +1781,8 @@ enum class EDataFormat {
     CSV = 2,
 };
 
+//! Manages Table Service sessions and performs table operations such as bulk upserts and key reads.
+//! Use NYdb::NQuery::TQueryClient for new query execution code.
 class TTableClient {
     template <typename, typename, bool>
     friend class NRetry::Async::TRetryContext;
@@ -1798,84 +1803,115 @@ public:
     using TAsyncCreateSessionResult = TAsyncCreateSessionResult;
 
 public:
+    //! Constructs a Table Service client using the supplied driver and settings.
     TTableClient(const TDriver& driver, const TClientSettings& settings = TClientSettings());
 
-    //! Creates new session
+    //! Creates a standalone server session outside the client's session pool.
     TAsyncCreateSessionResult CreateSession(const TCreateSessionSettings& settings = TCreateSessionSettings());
 
-    //! Returns session from session pool,
-    //! if all sessions are occupied will be generated session with CLIENT_RESOURCE_EXHAUSTED status.
+    //! Acquires a pooled session or creates one if no idle session is available.
+    //! The result may carry CLIENT_RESOURCE_EXHAUSTED when the pool's active-session limit is reached.
     TAsyncCreateSessionResult GetSession(const TCreateSessionSettings& settings = TCreateSessionSettings());
 
-    //! Returns number of active sessions given via session pool
+    //! Returns the number of active sessions held by callers of GetSession().
     int64_t GetActiveSessionCount() const;
 
-    //! Returns the maximum number of sessions in session pool
+    //! Returns the maximum number of active sessions callers may hold from the pool.
     int64_t GetActiveSessionsLimit() const;
 
-    //! Returns the size of session pool
+    //! Returns the number of idle sessions currently available in the pool.
     int64_t GetCurrentPoolSize() const;
 
-    // Internal: used by retry wrappers to suppress nested retries.
+    //! Returns whether the current thread is running a retry callback.
     bool GetInRetryOperationContext() const;
+
+    //! Sets the thread-local flag used by SDK retry wrappers to suppress nested retries.
     void SetInRetryOperationContext(bool value);
 
-    //! Returns new table builder
+    //! Returns a builder for a table definition.
     TTableBuilder GetTableBuilder();
-    //! Returns new params builder
+
+    //! Returns a builder for query parameters.
     TParamsBuilder GetParamsBuilder() const;
-    //! Returns new type builder
+
+    //! Returns a builder for YDB types.
     TTypeBuilder GetTypeBuilder();
 
+    //! Runs an asynchronous callback with a pooled session and retries retryable failures.
+    //! The callback may run multiple times and must honor the configured idempotency.
     TAsyncStatus RetryOperation(TOperationFunc&& operation,
         const TRetryOperationSettings& settings = TRetryOperationSettings());
 
+    //! Retries an asynchronous callback with a pooled session and returns only its final status.
     template<typename TResult>
     TAsyncStatus RetryOperation(std::function<NThreading::TFuture<TResult>(TSession session)>&& operation,
         const TRetryOperationSettings& settings = TRetryOperationSettings());
 
+    //! Retries a copy of an asynchronous callback with a pooled session and returns only its final status.
     template<typename TResult>
     TAsyncStatus RetryOperation(const std::function<NThreading::TFuture<TResult>(TSession session)>& operation,
         const TRetryOperationSettings& settings = TRetryOperationSettings());
 
+    //! Runs a blocking retry loop for a synchronous callback with a pooled session.
     TStatus RetryOperationSync(const TOperationSyncFunc& operation,
         const TRetryOperationSettings& settings = TRetryOperationSettings());
 
+    //! Runs an asynchronous callback with this client and retries retryable failures without acquiring a session.
+    //! The callback may run multiple times and must honor the configured idempotency.
     TAsyncStatus RetryOperation(TOperationWithoutSessionFunc&& operation,
         const TRetryOperationSettings& settings = TRetryOperationSettings());
 
+    //! Retries an asynchronous callback with this client and returns only its final status.
     template<typename TResult>
     TAsyncStatus RetryOperation(std::function<NThreading::TFuture<TResult>(TTableClient& tableClient)>&& operation,
         const TRetryOperationSettings& settings = TRetryOperationSettings());
 
+    //! Retries a copy of an asynchronous callback with this client and returns only its final status.
     template<typename TResult>
     TAsyncStatus RetryOperation(const std::function<NThreading::TFuture<TResult>(TTableClient& tableClient)>& operation,
         const TRetryOperationSettings& settings = TRetryOperationSettings());
 
+    //! Runs a blocking retry loop for a synchronous callback with this client, without acquiring a session.
     TStatus RetryOperationSync(const TOperationWithoutSessionSyncFunc& operation,
         const TRetryOperationSettings& settings = TRetryOperationSettings());
 
-    //! Stop all client internal routines, drain session pools
-    //! Sessions returned to the session pool after this call will be closed
-    //! Using the client after call this method causes UB
+    //! Stops background work and returns a future that completes when the pool has drained.
+    //! The client closes any sessions returned after this call. Call Stop() after the final use of the client.
     NThreading::TFuture<void> Stop();
 
-    //! Non-transactional fast bulk write.
-    //! Interanlly it uses an implicit session and thus doesn't need a session to be passed.
-    //! "rows" parameter must be a list of structs where each stuct represents one row.
-    //! It must contain all key columns but not necessarily all non-key columns.
-    //! Similar to UPSERT statement only values of specified columns will be updated.
+    //! Upserts a batch without an explicit session or transaction. A failed request may have written some rows.
+    //! @param table Path to the table.
+    //! @param rows List of structs with every primary-key column and the non-key columns to update.
+    //! @param settings Request and retry settings.
     TAsyncBulkUpsertResult BulkUpsert(const std::string& table, TValue&& rows,
         const TBulkUpsertSettings& settings = TBulkUpsertSettings());
+
+    //! Upserts a serialized batch without a transaction. A failed request may have written some rows.
+    //! @param table Path to the table.
+    //! @param format Encoding of the batch.
+    //! @param data Serialized Arrow record batch or CSV data.
+    //! @param schema Serialized Arrow schema for ApacheArrow input. CSV ignores this parameter.
+    //! @param settings Request, format, and retry settings.
     TAsyncBulkUpsertResult BulkUpsert(const std::string& table, EDataFormat format,
         const std::string& data, const std::string& schema = {}, const TBulkUpsertSettings& settings = TBulkUpsertSettings());
 
+    //! Reads rows by primary key without a transaction.
+    //! @param table Path to the table.
+    //! @param keys List of structs with all primary-key columns for each requested row.
+    //! @param columns Columns to return. An empty list selects all columns.
+    //! @param settings Request and retry settings.
     TAsyncReadRowsResult ReadRows(const std::string& table, TValue&& keys, const std::vector<std::string>& columns = {},
         const TReadRowsSettings& settings = TReadRowsSettings());
 
+    //! Streams results from a read-only scan query without parameters.
+    //! @deprecated Prefer NYdb::NQuery::TQueryClient::StreamExecuteQuery() for new code.
+    //! Scan queries remain useful for long-running reads of row tables.
     TAsyncScanQueryPartIterator StreamExecuteScanQuery(const std::string& query,
         const TStreamExecScanQuerySettings& settings = TStreamExecScanQuerySettings());
 
+    //! Streams results from a parameterized read-only scan query.
+    //! @deprecated Prefer NYdb::NQuery::TQueryClient::StreamExecuteQuery() for new code.
+    //! Scan queries remain useful for long-running reads of row tables.
     TAsyncScanQueryPartIterator StreamExecuteScanQuery(const std::string& query, const TParams& params,
         const TStreamExecScanQuerySettings& settings = TStreamExecScanQuerySettings());
 
@@ -1891,6 +1927,7 @@ struct TTxOnlineSettings {
 
     TTxOnlineSettings() {}
 
+    //! Allows reads within an online read-only transaction to use different snapshots.
     FLUENT_SETTING_DEFAULT(bool, AllowInconsistentReads, false);
 };
 
@@ -1964,6 +2001,7 @@ private:
         TS_STRICT_SERIALIZABLE_RW,
     };
 
+    //! Configures online read-only transaction behavior.
     FLUENT_SETTING(TTxOnlineSettings, OnlineSettings);
 
 private:
@@ -1984,77 +2022,105 @@ enum class EAutoPartitioningPolicy {
 struct TColumnFamilyPolicy {
     using TSelf = TColumnFamilyPolicy;
 
+    //! Sets the name of the column family to configure.
     FLUENT_SETTING_OPTIONAL(std::string, Name);
 
+    //! Sets the storage pool kind for column data.
     FLUENT_SETTING_OPTIONAL(std::string, Data);
 
+    //! Sets the storage pool kind for external data.
     FLUENT_SETTING_OPTIONAL(std::string, External);
 
+    //! Requests that the column family's data be kept in memory.
     FLUENT_SETTING_OPTIONAL(bool, KeepInMemory);
 
+    //! Enables compression for the column family.
     FLUENT_SETTING_OPTIONAL(bool, Compressed);
 };
 
 struct TStoragePolicy {
     using TSelf = TStoragePolicy;
 
+    //! Selects a named storage policy preset.
     FLUENT_SETTING_OPTIONAL(std::string, PresetName);
 
+    //! Sets the storage pool kind for the system log.
     FLUENT_SETTING_OPTIONAL(std::string, SysLog);
 
+    //! Sets the storage pool kind for the log.
     FLUENT_SETTING_OPTIONAL(std::string, Log);
 
+    //! Sets the storage pool kind for table data.
     FLUENT_SETTING_OPTIONAL(std::string, Data);
 
+    //! Sets the storage pool kind for external data.
     FLUENT_SETTING_OPTIONAL(std::string, External);
 
+    //! Appends a storage policy for a column family.
     FLUENT_SETTING_VECTOR(TColumnFamilyPolicy, ColumnFamilies);
 };
 
 struct TPartitioningPolicy {
     using TSelf = TPartitioningPolicy;
 
+    //! Selects a named partitioning policy preset.
     FLUENT_SETTING_OPTIONAL(std::string, PresetName);
 
+    //! Selects whether partitions can split automatically or both split and merge.
     FLUENT_SETTING_OPTIONAL(EAutoPartitioningPolicy, AutoPartitioning);
 
+    //! Initializes the table with the given number of evenly spaced partitions.
+    //! Requires the leading primary-key column to be Uint32 or Uint64.
     FLUENT_SETTING_OPTIONAL(uint64_t, UniformPartitions);
 
+    //! Initializes partitions using explicit primary-key boundaries. Use instead of UniformPartitions.
     FLUENT_SETTING_OPTIONAL(TExplicitPartitions, ExplicitPartitions);
 };
 
 struct TReplicationPolicy {
     using TSelf = TReplicationPolicy;
 
+    //! Selects a named replication policy preset.
     FLUENT_SETTING_OPTIONAL(std::string, PresetName);
 
+    //! Sets the number of read-only replicas. Zero uses the preset's count.
     FLUENT_SETTING_OPTIONAL(uint32_t, ReplicasCount);
 
+    //! Creates the requested number of replicas in each availability zone.
     FLUENT_SETTING_OPTIONAL(bool, CreatePerAvailabilityZone);
 
+    //! Allows a read-only replica to be promoted to leader.
     FLUENT_SETTING_OPTIONAL(bool, AllowPromotion);
 };
 
 ////////////////////////////////////////////////////////////////////////////////
 
+//! Selects a table profile and overrides individual policies when creating a table.
 struct TCreateTableSettings : public TOperationRequestSettings<TCreateTableSettings> {
     using TSelf = TCreateTableSettings;
 
+    //! Selects a named table profile.
     FLUENT_SETTING_OPTIONAL(std::string, PresetName);
 
+    //! Selects a named execution policy.
     FLUENT_SETTING_OPTIONAL(std::string, ExecutionPolicy);
 
+    //! Selects a named compaction policy.
     FLUENT_SETTING_OPTIONAL(std::string, CompactionPolicy);
 
+    //! Overrides the profile's partitioning policy.
     FLUENT_SETTING_OPTIONAL(TPartitioningPolicy, PartitioningPolicy);
 
+    //! Overrides the profile's storage policy.
     FLUENT_SETTING_OPTIONAL(TStoragePolicy, StoragePolicy);
 
+    //! Overrides the profile's replication policy.
     FLUENT_SETTING_OPTIONAL(TReplicationPolicy, ReplicationPolicy);
 };
 
 ////////////////////////////////////////////////////////////////////////////////
 
+//! Request settings for dropping a table.
 struct TDropTableSettings : public TOperationRequestSettings<TDropTableSettings> {
     using TOperationRequestSettings<TDropTableSettings>::TOperationRequestSettings;
 };
@@ -2284,67 +2350,93 @@ private:
     TPartitioningSettingsBuilder Builder_;
 };
 
+//! Schema and settings changes for TSession::AlterTable() and TSession::AlterTableLong().
 struct TAlterTableSettings : public TOperationRequestSettings<TAlterTableSettings> {
     using TSelf = TAlterTableSettings;
     using TAlterAttributes = std::unordered_map<std::string, std::string>;
 
     TAlterTableSettings();
 
+    //! Appends a column definition to add to the table.
     FLUENT_SETTING_VECTOR(TTableColumn, AddColumns);
 
+    //! Appends the name of a column to drop from the table.
     FLUENT_SETTING_VECTOR(std::string, DropColumns);
 
+    //! Appends a change to an existing column.
     FLUENT_SETTING_VECTOR(TAlterTableColumn, AlterColumns);
 
+    //! Appends an index definition to build.
     FLUENT_SETTING_VECTOR(TIndexDescription, AddIndexes);
+    //! Appends the name of an index to drop.
     FLUENT_SETTING_VECTOR(std::string, DropIndexes);
+    //! Appends an index rename, with optional replacement of the destination index.
     FLUENT_SETTING_VECTOR(TRenameIndex, RenameIndexes);
 
+    //! Appends a changefeed definition to create.
     FLUENT_SETTING_VECTOR(TChangefeedDescription, AddChangefeeds);
+    //! Appends the name of a changefeed to drop.
     FLUENT_SETTING_VECTOR(std::string, DropChangefeeds);
 
+    //! Moves a column to the named column family.
     TSelf& AlterColumnFamily(std::string name, std::string family) {
         AlterColumns_.emplace_back(std::move(name), std::move(family));
         return *this;
     }
 
+    //! Changes the table's storage settings.
     FLUENT_SETTING_OPTIONAL(TStorageSettings, AlterStorageSettings);
 
+    //! Appends a column family definition to add.
     FLUENT_SETTING_VECTOR(TColumnFamilyDescription, AddColumnFamilies);
+    //! Appends changes to an existing column family.
     FLUENT_SETTING_VECTOR(TColumnFamilyDescription, AlterColumnFamilies);
 
-    // workaround for MSVC
+    // Kept as separate methods for MSVC.
+    //! Sets or drops TTL according to the supplied change. An empty value leaves TTL unchanged.
     TSelf& AlterTtlSettings(const std::optional<TAlterTtlSettings>& value);
+    //! Returns the requested TTL change, if any.
     const std::optional<TAlterTtlSettings>& GetAlterTtlSettings() const;
 
+    //! Sets attributes to update. An empty value for an attribute removes it.
     FLUENT_SETTING(TAlterAttributes, AlterAttributes);
 
+    //! Selects a named compaction policy for the table.
     FLUENT_SETTING(std::string, SetCompactionPolicy);
 
+    //! Changes the table's partitioning settings.
     FLUENT_SETTING_OPTIONAL(TPartitioningSettings, AlterPartitioningSettings);
 
+    //! Enables or disables the primary-key Bloom filter.
     FLUENT_SETTING_OPTIONAL(bool, SetKeyBloomFilter);
 
+    //! Requests compaction for the table.
     FLUENT_SETTING_OPTIONAL(TCompact, Compact);
 
+    //! Sets the placement mode and count of read replicas.
     FLUENT_SETTING_OPTIONAL(TReadReplicasSettings, SetReadReplicasSettings);
+    //! Sets the placement mode and count of read replicas.
     TSelf& SetReadReplicasSettings(TReadReplicasSettings::EMode mode, uint64_t readReplicasCount) {
         SetReadReplicasSettings_ = TReadReplicasSettings(mode, readReplicasCount);
         return *this;
     }
 
+    //! Starts configuring changes to storage settings.
     TAlterStorageSettingsBuilder BeginAlterStorageSettings() {
         return TAlterStorageSettingsBuilder(*this);
     }
 
+    //! Starts configuring a new column family.
     TAlterColumnFamilyBuilder BeginAddColumnFamily(const std::string& name) {
         return TAlterColumnFamilyBuilder(*this, name);
     }
 
+    //! Starts configuring changes to an existing column family.
     TAlterColumnFamilyBuilder BeginAlterColumnFamily(const std::string& name) {
         return TAlterColumnFamilyBuilder(*this, name);
     }
 
+    //! Starts configuring a TTL change.
     TAlterTtlSettingsBuilder BeginAlterTtlSettings() {
         return TAlterTtlSettingsBuilder(*this);
     }
@@ -2409,77 +2501,116 @@ inline TAlterTableSettings& TAlterPartitioningSettingsBuilder::EndAlterPartition
 
 ////////////////////////////////////////////////////////////////////////////////
 
+//! Request settings for copying one table.
 struct TCopyTableSettings : public TOperationRequestSettings<TCopyTableSettings> {};
 
+//! Request settings for a consistent copy of several tables.
 struct TCopyTablesSettings : public TOperationRequestSettings<TCopyTablesSettings> {};
 
+//! Request settings for renaming tables together.
 struct TRenameTablesSettings : public TOperationRequestSettings<TRenameTablesSettings> {};
 
+//! Selects additional metadata to fetch alongside the table schema.
 struct TDescribeTableSettings : public TOperationRequestSettings<TDescribeTableSettings> {
+    //! Includes the primary-key boundaries between partitions.
     FLUENT_SETTING_DEFAULT(bool, WithKeyShardBoundary, false);
+
+    //! Includes table-level statistics, such as estimated row count and storage size.
     FLUENT_SETTING_DEFAULT(bool, WithTableStatistics, false);
+
+    //! Includes per-partition statistics. Requires WithTableStatistics.
     FLUENT_SETTING_DEFAULT(bool, WithPartitionStatistics, false);
+
+    //! Includes current sequence state in column definitions.
     FLUENT_SETTING_DEFAULT(bool, WithSetVal, false);
+
+    //! Includes partition leader node IDs. Requires WithPartitionStatistics.
     FLUENT_SETTING_DEFAULT(bool, WithShardNodesInfo, false);
 };
 
+//! Request settings for describing an external data source.
 struct TDescribeExternalDataSourceSettings : public TOperationRequestSettings<TDescribeExternalDataSourceSettings> {};
 
+//! Request settings for describing an external table.
 struct TDescribeExternalTableSettings : public TOperationRequestSettings<TDescribeExternalTableSettings> {};
 
+//! Request settings for describing a system view.
 struct TDescribeSystemViewSettings : public TOperationRequestSettings<TDescribeSystemViewSettings> {};
 
+//! Settings for explaining a query through Table Service.
 struct TExplainDataQuerySettings : public TOperationRequestSettings<TExplainDataQuerySettings> {
+    //! Includes full compilation diagnostics in the explain result.
     FLUENT_SETTING_DEFAULT(bool, WithCollectFullDiagnostics, false);
 };
 
+//! Request settings for preparing a query in a Table Service session.
 struct TPrepareDataQuerySettings : public TOperationRequestSettings<TPrepareDataQuerySettings> {};
 
+//! Settings for executing a data query through Table Service.
 struct TExecDataQuerySettings : public TOperationRequestSettings<TExecDataQuerySettings> {
+    //! Controls whether the server retains the query in its cache.
     FLUENT_SETTING_OPTIONAL(bool, KeepInQueryCache);
 
+    //! Selects which execution statistics to collect.
     FLUENT_SETTING_OPTIONAL(ECollectQueryStatsMode, CollectQueryStats);
 };
 
+//! Request settings for executing a schema query through Table Service.
 struct TExecSchemeQuerySettings : public TOperationRequestSettings<TExecSchemeQuerySettings> {};
 
+//! Request settings for starting an interactive transaction.
 struct TBeginTxSettings : public TOperationRequestSettings<TBeginTxSettings> {};
 
+//! Request settings for committing an interactive transaction.
 struct TCommitTxSettings : public TOperationRequestSettings<TCommitTxSettings> {
+    //! Selects which statistics to collect when committing the transaction.
     FLUENT_SETTING_OPTIONAL(ECollectQueryStatsMode, CollectQueryStats);
 };
 
+//! Request settings for rolling back an interactive transaction.
 struct TRollbackTxSettings : public TOperationRequestSettings<TRollbackTxSettings> {};
 
+//! Request settings for explicitly closing a session.
 struct TCloseSessionSettings : public TOperationRequestSettings<TCloseSessionSettings> {};
 
+//! Request settings for keeping a session alive.
 struct TKeepAliveSettings : public TOperationRequestSettings<TKeepAliveSettings> {};
 
+//! Settings for streaming a primary-key range with TSession::ReadTable().
 struct TReadTableSettings : public TRequestSettings<TReadTableSettings> {
 
     using TSelf = TReadTableSettings;
 
+    //! Sets the lower primary-key bound, including whether the bound itself is included.
     FLUENT_SETTING_OPTIONAL(TKeyBound, From);
 
+    //! Sets the upper primary-key bound, including whether the bound itself is included.
     FLUENT_SETTING_OPTIONAL(TKeyBound, To);
 
+    //! Appends a column to return. An empty list selects all columns.
     FLUENT_SETTING_VECTOR(std::string, Columns);
 
+    //! Requests rows in primary-key order.
     FLUENT_SETTING_FLAG(Ordered);
 
+    //! Limits the total number of rows returned by the stream.
     FLUENT_SETTING_OPTIONAL(uint64_t, RowLimit);
 
+    //! Controls whether to read from a server-side snapshot.
     FLUENT_SETTING_OPTIONAL(bool, UseSnapshot);
 
+    //! Gives the server a best-effort batch size limit in bytes.
     FLUENT_SETTING_OPTIONAL(uint64_t, BatchLimitBytes);
 
+    //! Gives the server a best-effort limit on rows per batch.
     FLUENT_SETTING_OPTIONAL(uint64_t, BatchLimitRows);
 
+    //! Wraps values from non-nullable columns in optional types in the result.
     FLUENT_SETTING_OPTIONAL(bool, ReturnNotNullAsOptional);
 };
 
-//! Represents all session operations
-//! Session is transparent logic representation of connection
+//! Represents a server-side Table Service session. Use one request at a time per session.
+//! Releasing the last handle to a healthy pooled session makes it available for reuse.
 class TSession {
     friend class TTableClient;
     friend class TDataQuery;
@@ -2488,78 +2619,107 @@ class TSession {
     friend class NRetry::TRetryDeadlineHelper<TTableClient>;
 
 public:
-    //! The following methods perform corresponding calls.
-    //! Results are NThreading::TFuture<T> where T is corresponding result.
+    //! Creates a table at path using the supplied schema and settings.
     TAsyncStatus CreateTable(const std::string& path, TTableDescription&& tableDesc,
         const TCreateTableSettings& settings = TCreateTableSettings());
 
+    //! Drops the table at path.
     TAsyncStatus DropTable(const std::string& path, const TDropTableSettings& settings = TDropTableSettings());
 
+    //! Applies schema or configuration changes and returns their status.
     TAsyncStatus AlterTable(const std::string& path, const TAlterTableSettings& settings = TAlterTableSettings());
 
-    // Same as AlterTable but may return operation in case of long running
+    //! Applies schema or configuration changes and returns the operation for tracking long-running work.
     TAsyncOperation AlterTableLong(const std::string& path, const TAlterTableSettings& settings = TAlterTableSettings());
 
+    //! Creates a copy of the table at src under the destination path dst.
     TAsyncStatus CopyTable(const std::string& src, const std::string& dst,
         const TCopyTableSettings& settings = TCopyTableSettings());
 
+    //! Creates consistent copies of the tables identified by the source and destination pairs.
     TAsyncStatus CopyTables(const std::vector<TCopyItem>& copyItems,
         const TCopyTablesSettings& settings = TCopyTablesSettings());
 
+    //! Moves or renames the supplied tables in a single operation.
     TAsyncStatus RenameTables(const std::vector<TRenameItem>& renameItems,
         const TRenameTablesSettings& settings = TRenameTablesSettings());
 
+    //! Returns the table schema and any additional metadata selected in settings.
     TAsyncDescribeTableResult DescribeTable(const std::string& path,
         const TDescribeTableSettings& settings = TDescribeTableSettings());
 
+    //! Returns the configuration of an external data source.
     TAsyncDescribeExternalDataSourceResult DescribeExternalDataSource(const std::string& path,
         const TDescribeExternalDataSourceSettings& settings = {});
 
+    //! Returns the schema and data source configuration of an external table.
     TAsyncDescribeExternalTableResult DescribeExternalTable(const std::string& path,
         const TDescribeExternalTableSettings& settings = {});
 
+    //! Returns the schema and metadata of a system view.
     TAsyncDescribeSystemViewResult DescribeSystemView(const std::string& path,
         const TDescribeSystemViewSettings& settings = {});
 
+    //! Begins an interactive transaction bound to this session.
     TAsyncBeginTransactionResult BeginTransaction(const TTxSettings& txSettings = TTxSettings(),
         const TBeginTxSettings& settings = TBeginTxSettings());
 
+    //! Compiles a data query and returns its execution plan and syntax tree.
+    //! @deprecated Use NYdb::NQuery::TQueryClient::ExecuteQuery() with NYdb::NQuery::EExecMode::Explain.
     TAsyncExplainDataQueryResult ExplainDataQuery(const std::string& query,
         const TExplainDataQuerySettings& settings = TExplainDataQuerySettings());
 
+    //! Prepares a data query and returns a handle for subsequent execution.
+    //! @deprecated Pass parameterized YQL to NYdb::NQuery::TQueryClient::ExecuteQuery() for new code.
     TAsyncPrepareQueryResult PrepareDataQuery(const std::string& query,
         const TPrepareDataQuerySettings& settings = TPrepareDataQuerySettings());
 
+    //! Executes a data query with the supplied transaction control and buffers the result sets.
+    //! @deprecated Use NYdb::NQuery::TQueryClient::ExecuteQuery() or NYdb::NQuery::TSession::ExecuteQuery().
     TAsyncDataQueryResult ExecuteDataQuery(const std::string& query, const TTxControl& txControl,
         const TExecDataQuerySettings& settings = TExecDataQuerySettings());
 
+    //! Executes a parameterized data query with the supplied transaction control.
+    //! @deprecated Use NYdb::NQuery::TQueryClient::ExecuteQuery() or NYdb::NQuery::TSession::ExecuteQuery().
     TAsyncDataQueryResult ExecuteDataQuery(const std::string& query, const TTxControl& txControl,
         const TParams& params, const TExecDataQuerySettings& settings = TExecDataQuerySettings());
 
+    //! Executes a data query, moving the supplied parameters into the request.
+    //! @deprecated Use NYdb::NQuery::TQueryClient::ExecuteQuery() or NYdb::NQuery::TSession::ExecuteQuery().
     TAsyncDataQueryResult ExecuteDataQuery(const std::string& query, const TTxControl& txControl,
         TParams&& params, const TExecDataQuerySettings& settings = TExecDataQuerySettings());
 
+    //! Executes YQL schema statements such as CREATE TABLE or ALTER TABLE.
+    //! @deprecated Use NYdb::NQuery::TQueryClient::ExecuteQuery() for schema statements.
     TAsyncStatus ExecuteSchemeQuery(const std::string& query,
         const TExecSchemeQuerySettings& settings = TExecSchemeQuerySettings());
 
+    //! Opens a stream of rows from a table, optionally restricted to a primary-key range.
     TAsyncTablePartIterator ReadTable(const std::string& path,
         const TReadTableSettings& settings = TReadTableSettings());
 
+    //! Explicitly closes the server-side session and releases its resources.
     TAsyncStatus Close(const TCloseSessionSettings& settings = TCloseSessionSettings());
 
+    //! Keeps the server-side session alive and returns its current state.
     TAsyncKeepAliveResult KeepAlive(const TKeepAliveSettings& settings = TKeepAliveSettings());
 
+    //! Clears the client-side cache of prepared queries for this session.
     void InvalidateQueryCache();
 
-    //! Returns new table builder
+    //! Returns a builder for a table definition.
     TTableBuilder GetTableBuilder();
-    //! Returns new params builder
+
+    //! Returns a builder for query parameters.
     TParamsBuilder GetParamsBuilder();
-    //! Returns new type builder
+
+    //! Returns a builder for YDB types.
     TTypeBuilder GetTypeBuilder();
-    //! Returns session id
+
+    //! Returns the server-side session identifier.
     const std::string& GetId() const;
 
+    //! Returns the deadline propagated to this session by a retry operation, when present.
     const std::optional<TDeadline>& GetPropagatedDeadline() const;
 
     class TImpl;
@@ -2625,18 +2785,27 @@ TAsyncStatus TTableClient::RetryOperation(
 
 ////////////////////////////////////////////////////////////////////////////////
 
-//! Represents data transaction
+//! Represents an interactive transaction bound to a Table Service session.
 class TTransaction : public TTransactionBase {
     friend class TTableClient;
 
 public:
+    //! Returns whether this handle has a non-empty server-side transaction ID.
     bool IsActive() const;
 
+    //! Runs precommit callbacks and asynchronously commits the transaction.
     TAsyncCommitTransactionResult Commit(const TCommitTxSettings& settings = TCommitTxSettings());
+
+    //! Asynchronously rolls back the transaction and runs failure callbacks.
     TAsyncStatus Rollback(const TRollbackTxSettings& settings = TRollbackTxSettings());
 
+    //! Returns the session that owns this transaction.
     TSession GetSession() const;
+
+    //! Registers a callback to run before commit.
     void AddPrecommitCallback(TPrecommitTransactionCallback cb) override;
+
+    //! Registers a callback to run after commit failure or rollback.
     void AddOnFailureCallback(TOnFailureTransactionCallback cb) override;
 
 private:
@@ -2652,20 +2821,24 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
+//! Selects how a data query participates in a transaction.
 class TTxControl {
     friend class TTableClient;
 
 public:
     using TSelf = TTxControl;
 
+    //! Executes the query in an existing transaction.
     static TTxControl Tx(const TTransaction& tx) {
         return TTxControl(tx);
     }
 
+    //! Starts a transaction with the supplied settings when the query runs.
     static TTxControl BeginTx(const TTxSettings& settings = TTxSettings()) {
         return TTxControl(settings);
     }
 
+    //! Requests a commit after executing the query in the selected or newly started transaction.
     FLUENT_SETTING_FLAG(CommitTx);
 
 private:
@@ -2677,23 +2850,36 @@ private:
     TTxSettings BeginTx_;
 };
 
-//! Represents query identificator (e.g. used for prepared query)
+//! Holds a prepared data query and the Table Service session used to execute it.
 class TDataQuery {
     friend class TTableClient;
     friend class TSession;
 
 public:
+    //! Returns the server-side prepared query ID.
     const std::string& GetId() const;
+
+    //! Returns the original query text when the client retained it.
     const std::optional<std::string>& GetText() const;
+
+    //! Creates a parameter builder initialized with the declared parameter types.
     TParamsBuilder GetParamsBuilder() const;
+
+    //! Returns the declared parameter names and their types.
     std::map<std::string, TType> GetParameterTypes() const;
 
+    //! Executes the prepared query without parameters.
+    //! @deprecated Pass the query text to NYdb::NQuery::TSession::ExecuteQuery() for new code.
     TAsyncDataQueryResult Execute(const TTxControl& txControl,
         const TExecDataQuerySettings& settings = TExecDataQuerySettings());
 
+    //! Executes the prepared query with the supplied parameters.
+    //! @deprecated Pass the query text and parameters to NYdb::NQuery::TSession::ExecuteQuery().
     TAsyncDataQueryResult Execute(const TTxControl& txControl, const TParams& params,
         const TExecDataQuerySettings& settings = TExecDataQuerySettings());
 
+    //! Executes the prepared query, moving the supplied parameters into the request.
+    //! @deprecated Pass the query text and parameters to NYdb::NQuery::TSession::ExecuteQuery().
     TAsyncDataQueryResult Execute(const TTxControl& txControl, TParams&& params,
         const TExecDataQuerySettings& settings = TExecDataQuerySettings());
 
@@ -2708,14 +2894,14 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
-//! Represents result of PrepareDataQuery call.
-//! If result is successful TDataQuery should be used for next
-//! ExecuteDataQuery calls
+//! Contains the status of preparing a data query and its prepared handle.
 class TPrepareQueryResult : public TStatus {
 public:
     TPrepareQueryResult(TStatus&& status, const TDataQuery& query, bool fromCache);
 
+    //! Returns the prepared query on success. Throws on an unsuccessful status.
     TDataQuery GetQuery() const;
+    //! Reports whether the query came from the cache. Requires a successful status.
     bool IsQueryFromCache() const;
 
 private:
@@ -2728,8 +2914,11 @@ class TExplainQueryResult : public TStatus {
 public:
     TExplainQueryResult(TStatus&& status, std::string&& plan, std::string&& ast, std::string&& diagnostics);
 
+    //! Returns the execution plan. Requires a successful status.
     const std::string& GetPlan() const;
+    //! Returns the query's abstract syntax tree. Requires a successful status.
     const std::string& GetAst() const;
+    //! Returns the compilation diagnostics, when requested. Requires a successful status.
     const std::string& GetDiagnostics() const;
 
 private:
@@ -2744,6 +2933,7 @@ public:
     TDescribeTableResult(TStatus&& status, Ydb::Table::DescribeTableResult&& desc,
         const TDescribeTableSettings& describeSettings);
 
+    //! Returns the table description on success. Throws on an unsuccessful status.
     TTableDescription GetTableDescription() const;
 
 private:
@@ -2755,19 +2945,28 @@ public:
     TDataQueryResult(TStatus&& status, std::vector<TResultSet>&& resultSets, const std::optional<TTransaction>& transaction,
         const std::optional<TDataQuery>& dataQuery, bool fromCache, const std::optional<TQueryStats>& queryStats);
 
+    //! Returns all result sets in statement order.
     const std::vector<TResultSet>& GetResultSets() const;
+    //! Moves all result sets out of this result.
     std::vector<TResultSet> ExtractResultSets() &&;
+    //! Returns a copy of the result set at the zero-based index. Throws if the index is out of range.
     TResultSet GetResultSet(size_t resultIndex) const;
 
+    //! Returns a parser for the result set at the zero-based index.
     TResultSetParser GetResultSetParser(size_t resultIndex) const;
 
+    //! Returns the transaction handle when the server returns transaction metadata.
     std::optional<TTransaction> GetTransaction() const;
 
+    //! Returns the prepared query handle when available.
     std::optional<TDataQuery> GetQuery() const;
+    //! Reports whether the query came from a cache.
     bool IsQueryFromCache() const;
 
+    //! Returns execution statistics when collected.
     const std::optional<TQueryStats>& GetStats() const;
 
+    //! Returns the execution plan from the statistics, or an empty string if no plan was collected.
     const std::string GetQueryPlan() const;
 
 private:
@@ -2822,6 +3021,7 @@ using TAsyncSimpleStreamPart = NThreading::TFuture<TSimpleStreamPart<TPart>>;
 class TTablePartIterator : public TStatus {
     friend class TSession;
 public:
+    //! Reads the next batch from a successfully opened table stream. Use EOS() on the part to detect the end.
     TAsyncSimpleStreamPart<TResultSet> ReadNext();
     class TReaderImpl;
 private:
@@ -2844,9 +3044,11 @@ public:
     const TQueryStats& GetQueryStats() const { return *QueryStats_; }
     TQueryStats ExtractQueryStats() { return std::move(*QueryStats_); }
 
-    // Deprecated. Use GetMeta() of TQueryStats
+    //! @deprecated Check HasQueryStats() and inspect TQueryStats::GetMeta().
     bool HasDiagnostics() const { return Diagnostics_.has_value(); }
+    //! @deprecated Use GetQueryStats().GetMeta().
     const std::string& GetDiagnostics() const { return *Diagnostics_; }
+    //! @deprecated Use GetQueryStats().GetMeta().
     std::string&& ExtractDiagnostics() { return std::move(*Diagnostics_); }
 
     bool HasVirtualTimestamp() const { return Vt_.has_value(); }
@@ -2884,6 +3086,7 @@ using TAsyncScanQueryPart = NThreading::TFuture<TScanQueryPart>;
 class TScanQueryPartIterator : public TStatus {
     friend class TTableClient;
 public:
+    //! Reads the next part from a successfully opened scan stream. Use EOS() on the part to detect the end.
     TAsyncScanQueryPart ReadNext();
     class TReaderImpl;
 private:
@@ -2898,6 +3101,7 @@ class TBeginTransactionResult : public TStatus {
 public:
     TBeginTransactionResult(TStatus&& status, TTransaction transaction);
 
+    //! Returns the started transaction. Throws on an unsuccessful status.
     const TTransaction& GetTransaction() const;
 
 private:
@@ -2908,6 +3112,7 @@ class TCommitTransactionResult : public TStatus {
 public:
     TCommitTransactionResult(TStatus&& status, const std::optional<TQueryStats>& queryStats);
 
+    //! Returns transaction statistics when collected.
     const std::optional<TQueryStats>& GetStats() const;
 
 private:
@@ -2918,6 +3123,7 @@ class TCreateSessionResult: public TStatus {
     friend class TSession::TImpl;
 public:
     TCreateSessionResult(TStatus&& status, TSession&& session);
+    //! Returns the acquired session. Throws on an unsuccessful status.
     TSession GetSession() const;
 
 private:
@@ -2933,6 +3139,7 @@ enum class ESessionStatus {
 class TKeepAliveResult : public TStatus {
 public:
     TKeepAliveResult(TStatus&& status, ESessionStatus sessionStatus);
+    //! Returns the reported server-side session state.
     ESessionStatus GetSessionStatus() const;
 private:
     ESessionStatus SessionStatus;
@@ -2950,6 +3157,7 @@ class TReadRowsResult : public TStatus {
     explicit TReadRowsResult(TStatus&& status);
     explicit TReadRowsResult(TStatus&& status, TResultSet&& resultSet);
 
+    //! Moves the rows from this result into a result set.
     TResultSet GetResultSet() {
         return std::move(ResultSet);
     }

@@ -19,7 +19,11 @@ class TestYdbWorkload(StressFixture):
             extra_feature_flags={
                 "enable_external_data_sources": True,
                 "enable_streaming_queries": True,
+                "enable_streaming_queries_counters": True,
                 "enable_topics_sql_io_operations": True,
+                "enable_dq_source_stream_lookup_join_fullscan": True,
+                "enable_dq_source_stream_lookup_join_shuffle_mode": True,
+                "enable_dq_source_stream_lookup_join_local_lookups": True,
             },
             additional_log_configs={
                 'KQP_COMPUTE': LogLevels.DEBUG,
@@ -30,6 +34,7 @@ class TestYdbWorkload(StressFixture):
                 'KQP_EXECUTER': LogLevels.DEBUG,
             },
             table_service_config={
+                "enable_dq_source_stream_lookup_join": True,
                 "enable_watermarks": True,
                 "enable_watermarks_advanced": True,
             },
@@ -39,6 +44,7 @@ class TestYdbWorkload(StressFixture):
         logger.info("TestYdbWorkload::start test")
         cmd = [
             yatest.common.binary_path(os.getenv("YDB_TEST_PATH")),
+            "--streamlookup",
             "--endpoint",
             f"localhost:{self.cluster.nodes[1].port}",
             "--database",
@@ -47,7 +53,10 @@ class TestYdbWorkload(StressFixture):
             self.base_duration,
             "--partitions-count",
             "10",
-            "--prefix",
+            "--path",
             "streaming_stress",
         ]
+        nodes = self.cluster.slots or self.cluster.nodes
+        for node in nodes.values():
+            cmd.extend(["--mon-endpoint", f"http://localhost:{node.mon_port}"])
         yatest.common.execute(cmd, wait=True)

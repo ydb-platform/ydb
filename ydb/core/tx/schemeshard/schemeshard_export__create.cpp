@@ -18,6 +18,7 @@
 #include <ydb/core/backup/common/encryption.h>
 #include <ydb/core/backup/common/feature_flags.h>
 #include <ydb/core/backup/common/fields_wrappers.h>
+#include <ydb/core/base/path.h>
 
 #include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
@@ -277,6 +278,8 @@ struct TSchemeShard::TExport::TTxCreate: public TSchemeShard::TXxport::TTxBase {
                 exportInfo->IncludeIndexData = settings.include_index_data();
             }
             if (enableFeatureFlags) {
+                exportInfo->EnableBackupTableChecksum =
+                    AppData()->FeatureFlags.GetEnableBackupTableChecksum();
                 exportInfo->EnableChecksums = AppData()->FeatureFlags.GetEnableChecksumsExport();
                 exportInfo->EnablePermissions = AppData()->FeatureFlags.GetEnablePermissionsExport();
             }
@@ -871,13 +874,7 @@ private:
             return;
         }
 
-        Ydb::Export::ExportToS3Settings settings;
-        Y_ABORT_UNLESS(settings.ParseFromString(exportInfo.Settings));
-        const TString prefix = operationMarker
-            ? GetExportCompletionPrefix(settings)
-            : ExportItemDestinationPrefix(Self, exportInfo, itemIdx);
-
-        uploader = ctx.Register(CreateExportCompletionUploader(Self->SelfId(), exportInfo.Id, itemIdx, settings, prefix));
+        uploader = ctx.Register(CreateCompletionUploader(exportInfo, itemIdx));
         Self->RunningExportSchemeUploaders.emplace(uploader);
         // Bootstrap waits for this event: no S3 request is issued before commit.
         Send(uploader, new TEvents::TEvWakeup());
@@ -901,6 +898,59 @@ private:
         } else {
             CompleteTransfer(exportInfo, db);
         }
+    }
+
+    struct TCompletionChecksum {
+        TString Json;
+        TMaybe<NBackup::TEncryptionIV> IV;
+    };
+
+    TCompletionChecksum BuildCompletionChecksum(const TExportInfo& exportInfo, ui32 itemIdx) {
+        const auto* table = itemIdx == Max<ui32>()
+            ? nullptr
+            : FindExportBackupPublication(Self, exportInfo, itemIdx);
+        if (!table) {
+            return {};
+        }
+
+        const auto& item = exportInfo.Items.at(itemIdx);
+        const auto digest =
+            NYql::NDigest::TState::Deserialize(table->BackupHistory.at(item.WaitTxId).TableDigest);
+        TCompletionChecksum checksum;
+        checksum.Json = NBackup::SerializeTableChecksumFile(ToTableChecksum(digest));
+        if (checksum.Json && itemIdx < ui32(exportInfo.ExportMetadata.SchemaMappingSize())) {
+            const auto& mapping = exportInfo.ExportMetadata.GetSchemaMapping(itemIdx);
+            if (mapping.HasIV()) {
+                checksum.IV = NBackup::TEncryptionIV::FromBinaryString(mapping.GetIV());
+            }
+        }
+        return checksum;
+    }
+
+    NActors::IActor* CreateCompletionUploader(const TExportInfo& exportInfo, ui32 itemIdx) {
+        const auto [checksumJson, iv] = BuildCompletionChecksum(exportInfo, itemIdx);
+        if (exportInfo.Kind == TExportInfo::EKind::FS) {
+            Ydb::Export::ExportToFsSettings settings;
+            Y_ABORT_UNLESS(
+                settings.ParseFromString(exportInfo.Settings)
+                && itemIdx < ui32(settings.items_size()));
+            const TString prefix = CanonizePath(
+                TStringBuilder()
+                    << settings.base_path() << '/'
+                    << NBackup::NFieldsWrappers::GetItemDestination(settings.items(itemIdx)));
+            return CreateExportCompletionUploader(
+                Self->SelfId(), exportInfo.Id, itemIdx, settings, prefix, checksumJson,
+                exportInfo.EnableChecksums, iv);
+        }
+
+        Ydb::Export::ExportToS3Settings settings;
+        Y_ABORT_UNLESS(settings.ParseFromString(exportInfo.Settings));
+        const TString prefix = itemIdx == Max<ui32>()
+            ? GetExportCompletionPrefix(settings)
+            : ExportItemDestinationPrefix(Self, exportInfo, itemIdx);
+        return CreateExportCompletionUploader(
+            Self->SelfId(), exportInfo.Id, itemIdx, settings, prefix, checksumJson,
+            exportInfo.EnableChecksums, iv);
     }
 
     void OnCompletionUploadResult(TTransactionContext& txc, const TActorContext& ctx) {
@@ -1062,17 +1112,7 @@ private:
         }
 
         for (ui32 i : xrange(exportInfo.Items.size())) {
-            auto& other = exportInfo.Items[i];
-            if (auto uploader = std::exchange(other.SchemeUploader, {})) {
-                Send(uploader, new TEvents::TEvPoisonPill());
-                Self->RunningExportSchemeUploaders.erase(uploader);
-                // A stopped uploader cannot acknowledge cancellation. A retained
-                // tx id belongs to a completed backup awaiting its marker upload.
-                Self->TxIdToExport.erase(other.WaitTxId);
-                other.WaitTxId = InvalidTxId;
-                other.State = EState::Cancelled;
-                Self->PersistExportItemState(db, exportInfo, i);
-            }
+            CancelExportItemPublication(db, exportInfo, i);
             if (i == itemIdx) {
                 continue;
             }
@@ -1409,6 +1449,11 @@ private:
             case EState::Transferring:
                 if (isMultipleMods) {
                     txId = GetActiveBackupTxId(*exportInfo, itemIdx);
+                    if (exportInfo->ShouldComputeTableChecksum(itemIdx)
+                        && txId != exportInfo->Items.at(itemIdx).WaitTxId)
+                    {
+                        txId = InvalidTxId;
+                    }
                 }
                 break;
 
@@ -1811,10 +1856,14 @@ private:
                 return;
             }
 
-            const bool needsCompletionMarker = exportInfo->Kind == TExportInfo::EKind::S3;
+            const auto* table = FindExportBackupPublication(Self, *exportInfo, itemIdx);
+            const bool needsCompletionUpload = exportInfo->Kind == TExportInfo::EKind::S3 || table;
             if (IsPathTypeTransferrable(item)) {
-                if (const auto issue = GetIssues(*exportInfo, txId, itemIdx)) {
-                    item.State = needsCompletionMarker ? EState::Cancelled : EState::Done;
+                const auto issue = table && item.Issue
+                    ? TMaybe<TString>(item.Issue)
+                    : GetIssues(*exportInfo, txId, itemIdx);
+                if (issue) {
+                    item.State = needsCompletionUpload ? EState::Cancelled : EState::Done;
                     item.WaitTxId = InvalidTxId;
                     item.Issue = *issue;
                     Self->PersistExportItemState(db, *exportInfo, itemIdx);
@@ -1823,7 +1872,16 @@ private:
                 }
             }
 
-            if (needsCompletionMarker) {
+            if (table && !table->BackupHistory.at(txId).TableDigest) {
+                item.Issue = "table checksum result unavailable";
+                item.State = EState::Cancelled;
+                item.WaitTxId = InvalidTxId;
+                Self->PersistExportItemState(db, *exportInfo, itemIdx);
+                CancelAndPersistExport(exportInfo, itemIdx, "table checksum export failed", db);
+                return;
+            }
+
+            if (needsCompletionUpload) {
                 // Keep the durable backup tx id until the marker is acknowledged.
                 // Recovery can recheck BackupHistory and safely repeat the PUT.
                 UploadCompletion(*exportInfo, itemIdx, ctx);

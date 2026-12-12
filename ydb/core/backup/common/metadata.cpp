@@ -57,21 +57,14 @@ std::vector<TAsyncReplicationFeedMetadata> DeserializeAsyncReplicationFeeds(cons
         return result;
     }
 
-    TTableChecksum ParseTableChecksum(const NJson::TJsonValue& value) {
+    ui64 ReadTableChecksumVersion(const NJson::TJsonValue& value) {
         Y_ENSURE(value.IsMap(), "table_checksum must be an object");
         const auto& version = value["version"];
         Y_ENSURE(version.IsUInteger(), "table_checksum.version must be an unsigned integer");
-        // Preserve the error without interpreting a payload from another version
-        if (version.GetUIntegerSafe() != TTableChecksum::Version) {
-            return TTableChecksum{
-                .Error = TTableChecksum::TError{
-                    .Code = "UNSUPPORTED_CHECKSUM_VERSION",
-                    .Message = TStringBuilder()
-                        << "unsupported table checksum version "
-                        << version.GetUIntegerSafe(),
-                },
-            };
-        }
+        return version.GetUIntegerSafe();
+    }
+
+    TTableChecksum ParseTableChecksumPayload(const NJson::TJsonValue& value) {
         if (value.Has("error")) {
             Y_ENSURE(
                 !value.Has("count") && !value.Has("hash"),
@@ -127,7 +120,11 @@ TString SerializeTableChecksumFile(const TTableChecksum& checksum) {
 TTableChecksum ParseTableChecksumFile(const TString& content) {
     NJson::TJsonValue json;
     Y_ENSURE(NJson::ReadJsonTree(content, &json), "invalid table checksum JSON");
-    return ParseTableChecksum(json);
+    const ui64 version = ReadTableChecksumVersion(json);
+    Y_ENSURE(version == TTableChecksum::Version, "unsupported table checksum version " << version);
+    auto checksum = ParseTableChecksumPayload(json);
+    Y_ENSURE(!checksum.Error, "exported checksum unavailable: " << checksum.ToString());
+    return checksum;
 }
 
 TString TTableChecksum::ToString() const {
@@ -154,6 +151,10 @@ bool TMetadata::IsTableChecksumEnabled() const {
 
 const std::optional<TTableChecksum>& TMetadata::GetTableChecksum() const {
     return TableChecksum;
+}
+
+const TString& TMetadata::GetTableChecksumParseError() const {
+    return TableChecksumParseError;
 }
 
 TString TMetadata::WithTableChecksum(const TString& metadata, const TTableChecksum& checksum) {
@@ -336,7 +337,7 @@ TString TMetadata::Serialize() const {
     return NJson::WriteJson(&m, false);
 }
 
-TMetadata TMetadata::Deserialize(const TString& metadata, bool readTableChecksum) {
+TMetadata TMetadata::Deserialize(const TString& metadata) {
     NJson::TJsonValue json;
     NJson::ReadJsonTree(metadata, &json);
     const auto& value = json["version"];
@@ -345,13 +346,33 @@ TMetadata TMetadata::Deserialize(const TString& metadata, bool readTableChecksum
     if (json.Has("source_database")) {
         result.SourceDatabase = json["source_database"].GetStringSafe();
     }
-    if (readTableChecksum && json.Has("table_checksum")) {
-        result.TableChecksum = ParseTableChecksum(json["table_checksum"]);
+    if (json.Has("table_checksum")) {
+        try {
+            const auto& checksum = json["table_checksum"];
+            const ui64 version = ReadTableChecksumVersion(checksum);
+            if (version == TTableChecksum::Version) {
+                result.TableChecksum = ParseTableChecksumPayload(checksum);
+            } else {
+                // Embedded metadata preserves an error for versions it cannot interpret
+                result.TableChecksum = TTableChecksum{
+                    .Error = TTableChecksum::TError{
+                        .Code = "UNSUPPORTED_CHECKSUM_VERSION",
+                        .Message = TStringBuilder()
+                            << "unsupported table checksum version " << version,
+                    },
+                };
+            }
+        } catch (const yexception& e) {
+            result.TableChecksumParseError = e.what();
+        }
     }
     if (json.Has("table_checksum_enabled")) {
         const auto& enabled = json["table_checksum_enabled"];
-        Y_ENSURE(!readTableChecksum || enabled.IsBoolean(), "table_checksum_enabled must be a boolean");
-        result.TableChecksumEnabled = enabled.IsBoolean() && enabled.GetBooleanSafe();
+        if (enabled.IsBoolean()) {
+            result.TableChecksumEnabled = enabled.GetBooleanSafe();
+        } else if (result.TableChecksumParseError.empty()) {
+            result.TableChecksumParseError = "table_checksum_enabled must be a boolean";
+        }
     }
     if (value.IsUInteger()) {
         result.Version = value.GetUIntegerSafe();

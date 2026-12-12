@@ -19,6 +19,28 @@ namespace NSchemeShard {
 
 using namespace NTabletFlatExecutor;
 
+void TSchemeShard::TXxport::TTxBase::CancelExportItemPublication(
+    NIceDb::TNiceDb& db,
+    TExportInfo& exportInfo,
+    ui32 itemIdx)
+{
+    auto& item = exportInfo.Items[itemIdx];
+    const auto* table = FindExportBackupPublication(Self, exportInfo, itemIdx);
+    auto uploader = std::exchange(item.SchemeUploader, {});
+    if (uploader) {
+        Send(uploader, new TEvents::TEvPoisonPill());
+        Self->RunningExportSchemeUploaders.erase(uploader);
+    }
+    if (uploader || (table && table->BackupHistory.contains(item.WaitTxId))) {
+        // A stopped uploader cannot acknowledge cancellation. A retained
+        // tx id belongs to a completed backup awaiting its marker upload.
+        Self->TxIdToExport.erase(item.WaitTxId);
+        item.WaitTxId = InvalidTxId;
+        item.State = TExportInfo::EState::Cancelled;
+        Self->PersistExportItemState(db, exportInfo, itemIdx);
+    }
+}
+
 struct TSchemeShard::TExport::TTxCancel: public TSchemeShard::TXxport::TTxBase {
     TEvExport::TEvCancelExportRequest::TPtr Request;
 
@@ -83,17 +105,7 @@ struct TSchemeShard::TExport::TTxCancel: public TSchemeShard::TXxport::TTxBase {
             Self->RunningExportSchemeUploaders.erase(uploader);
         }
         for (ui32 itemIdx : xrange(exportInfo->Items.size())) {
-            auto& item = exportInfo->Items[itemIdx];
-            if (auto uploader = std::exchange(item.SchemeUploader, {})) {
-                Send(uploader, new TEvents::TEvPoisonPill());
-                Self->RunningExportSchemeUploaders.erase(uploader);
-                // A retained tx id belongs to an already completed backup whose
-                // marker was being published; there is no backup left to cancel.
-                Self->TxIdToExport.erase(item.WaitTxId);
-                item.WaitTxId = InvalidTxId;
-                item.State = TExportInfo::EState::Cancelled;
-                Self->PersistExportItemState(db, *exportInfo, itemIdx);
-            }
+            CancelExportItemPublication(db, *exportInfo, itemIdx);
         }
 
         if (exportInfo->State < TExportInfo::EState::Transferring) {

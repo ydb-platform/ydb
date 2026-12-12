@@ -150,6 +150,110 @@ class TestSimulator(unittest.TestCase):
             ]
         )
 
+    def test_memory_demand_precedes_headroom(self):
+        self.check_transcript([
+            ("limits 1 600", "ok"), ("pool batch 600", "ok"),
+            ("query 1 batch 100", "ok"), ("query 2 batch 100", "ok"),
+            ("demand 1 500", "ok"), ("demand 2 100", "ok"), ("update", "ok"),
+            ("avail 1", "500"), ("avail 2", "100"),
+            ("demand 1 150", "ok"), ("demand 1 -1", "error .*nonnegative.*"),
+            ("update", "ok"), ("avail 1", "325"), ("avail 2", "275"),
+            ("query_end 2", "ok"), ("update", "ok"), ("avail 1", "600"),
+        ])
+
+    def test_memory_usage_floors_demand(self):
+        self.check_transcript([
+            ("limits 1 600", "ok"), ("pool batch 600", "ok"),
+            ("query 1 batch 100", "ok"), ("update", "ok"),
+            ("demand 1 10", "ok"), ("mem 1 400 0", "ok"),
+            ("query 2 batch 100", "ok"), ("demand 2 600", "ok"), ("update", "ok"),
+            # query 1 holds 400 -> effective demand is 400, so both queries split 600 as 300 / 300
+            ("avail 1", "-100"), ("avail 2", "200"),
+            ("free 1 350", "ok"), ("update", "ok"),
+            # query 1 shrunk to 50 -> gets 50, query 2 gets 550
+            ("avail 1", "0"), ("avail 2", "550"),
+        ])
+
+    def test_idle_pools_do_not_starve_active_headroom(self):
+        self.check_transcript([
+            ("limits 4 1000", "ok"),
+            ("pool p0 1000", "ok"), ("pool p1 1000", "ok"), ("pool p2 1000", "ok"),
+            ("pool p3 1000", "ok"), ("pool p4 1000", "ok"),
+            ("query 1 p0 80", "ok"), ("demand 1 10", "ok"), ("update", "ok"),
+            # Active p0 gets all 1000 instead of splitting headroom with 4 idle pools
+            ("avail 1", "800"),
+            ("mem 1 500 1", "ok"),
+            ("avail 1", "300"),
+            # Second active pool (small demand=10) splits remaining 490 headroom with p0 -> 745 / 255; idle p2..p4 get 0
+            ("query 2 p1 80", "ok"), ("demand 2 10", "ok"), ("update", "ok"),
+            ("avail 1", "96"), ("avail 2", "204"),
+            ("state", r"ok p0:\d+:745:500 p1:\d+:255:0 p2:\d+:0:0 p3:\d+:0:0 p4:\d+:0:0"),
+            # When p1 demands 600, active pools split 500 / 500 while idle p2..p4 stay at 0
+            # (query 2 availability is capped by root elastic budget: 800 - 500 = 300)
+            ("demand 2 600", "ok"), ("update", "ok"),
+            ("avail 1", "-100"), ("avail 2", "300"),
+            ("state", r"ok p0:\d+:500:500 p1:\d+:500:0 p2:\d+:0:0 p3:\d+:0:0 p4:\d+:0:0"),
+            ("query_end 1", "ok"), ("query_end 2", "ok"), ("update", "ok"),
+            # All pools idle -> leftover budget splits evenly across all 5 pools
+            ("state", r"ok p0:\d+:200:0 p1:\d+:200:0 p2:\d+:200:0 p3:\d+:200:0 p4:\d+:200:0"),
+        ])
+
+    def test_cold_start_with_zero_pool_fair_share(self):
+        self.check_transcript([
+            ("limits 4 1000", "ok"),
+            ("pool p0 1000", "ok"), ("pool p1 1000", "ok"), ("pool p_zero 0", "ok"),
+            ("query 1 p0 80", "ok"), ("demand 1 10", "ok"), ("update", "ok"),
+            # S3.1: idle p1 has MemoryFairShare=0 after B2, but gets MemoryStartShare=500 -> cold start works before update
+            ("query 2 p1 80", "ok"),
+            ("avail 2", "400"),
+            ("mem 2 50 0", "ok"),
+            ("query_end 2", "ok"),
+            # S3.2: saturated p0 (demand=1000, usage=200) -> cold start in p1 works before update
+            ("demand 1 1000", "ok"), ("mem 1 200 0", "ok"), ("update", "ok"),
+            ("query 3 p1 80", "ok"),
+            ("avail 3", "400"),
+            ("mem 3 50 0", "ok"),
+            ("query_end 3", "ok"),
+            # S3.3: saturated p0 + update ticks BEFORE q4 allocates -> initial demand 300 keeps q4 alive
+            ("update", "ok"),
+            ("query 4 p1 80 300", "ok"),
+            ("update", "ok"),
+            ("avail 4", "240"),
+            ("mem 4 50 0", "ok"),
+            ("query_end 4", "ok"),
+            # S3.4: hard MemoryLimit=0 pool stays strictly refused
+            ("query 5 p_zero 80", "ok"),
+            ("avail 5", "0"),
+            ("mem 5 1 0", "no"),
+        ])
+
+    def test_default_pool_queries_do_not_split_memory_share(self):
+        self.check_transcript([
+            ("limits 4 1000", "ok"),
+            # Configured MemoryLimit=100 on default is ignored; queries share the full node limit
+            ("pool default 100", "ok"),
+            ("pool p1 1000", "ok"),
+            ("query 1 default 80", "ok"),
+            ("query 2 default 80", "ok"),
+            ("query 3 p1 80", "ok"),
+            ("demand 1 1000", "ok"),
+            ("mem 1 200 0", "ok"),
+            ("demand 3 100", "ok"),
+            ("update", "ok"),
+            # q1's huge demand does not starve q2; both see remaining node budget (800 - 200 = 600 optional)
+            ("avail 1", "600"),
+            ("avail 2", "600"),
+            ("avail 3", "600"),
+            ("state", r"ok default:\d+:1000:200 p1:\d+:800:0"),
+            ("mem 2 600 1", "ok"),
+            ("mem 2 1 1", "no"),
+            ("mem 2 200 0", "ok"),
+            ("mem 2 1 0", "no"),
+            ("free 2 800", "ok"),
+            ("update", "ok"),
+            ("state", r"ok default:\d+:1000:200 p1:\d+:800:0"),
+        ])
+
     def test_query_end_releases_memory(self):
         self.check_transcript(
             [
@@ -165,6 +269,33 @@ class TestSimulator(unittest.TestCase):
                 ("query 2 batch 100", "ok"),
                 ("avail 2", "500"),
                 ("mem 2 500 0", "ok"),
+            ]
+        )
+
+    def test_query_end_stops_and_cleans_up_active_tasks(self):
+        self.check_transcript(
+            [
+                ("limits 1 1000", "ok"),
+                ("pool batch 1000", "ok"),
+                ("query 1 batch 100", "ok"),
+                ("query 2 batch 100", "ok"),
+                ("task 10 1", "ok"),
+                ("task 11 1", "ok"),
+                ("task 20 2", "ok"),
+                ("update", "ok"),
+                ("start 10", "ok"),
+                ("start 11", r"delay [1-9]\d*"),
+                ("start 20", r"delay [1-9]\d*"),
+                # Ending query 1 cancels its throttled task 11 first, then stops executing task 10,
+                # waking query 2's waiting task 20 (and not task 11).
+                ("query_end 1", r"ok \| 20"),
+                ("stop 10", "error .*Unknown task 10.*"),
+                ("stop 11", "error .*Unknown task 11.*"),
+                ("resumed 20 1", "ok"),
+                ("start 20", "ok"),
+                ("task 10 2", "ok"),
+                ("stop 20", "ok"),
+                ("query_end 2", "ok"),
             ]
         )
 

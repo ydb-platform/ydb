@@ -5,6 +5,7 @@
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/kqp/runtime/scheduler/tree/dynamic.h>
+#include <ydb/core/resource_pools/resource_pool_settings.h>
 
 #include <algorithm>
 #include <limits>
@@ -26,7 +27,7 @@ TRoot* FindRoot(TTreeElement* element) {
     return root;
 }
 
-// The part of the limit given for the elastic growth, see TSchedulableMemory::ElasticMemoryPercent.
+// The part of the limit given for the elastic growth (E), see TSchedulableMemory::ElasticMemoryPercent.
 // The infinite limit stays infinite.
 ui64 GetElasticPart(ui64 limit, double elasticMemoryPercent) {
     if (limit == NHdrf::Infinity()) {
@@ -39,13 +40,17 @@ ui64 GetElasticPart(ui64 limit, double elasticMemoryPercent) {
 }
 
 bool TryIncrease(std::atomic<ui64>& usage, ui64 bytes, ui64 limit) {
+    if (limit == NHdrf::Infinity()) {
+        usage += bytes;
+        return true;
+    }
     if (bytes > limit) {
         return false;
     }
 
     // The usage may already exceed the limit, since memory can't be taken back.
     const ui64 maxUsage = limit - bytes;
-    ui64 current = usage.load();
+    ui64 current = usage;
     bool increased = false;
 
     while (!increased && current <= maxUsage) {
@@ -71,18 +76,19 @@ i64 CalculateAvailability(ui64 usage, ui64 limit) {
 
 TSchedulableMemory::TSchedulableMemory(const TQueryPtr& query, double elasticMemoryPercent)
     : Leaf(query)
-    , Pool(query->GetParent())
-    , Root(FindRoot(Pool))
     , ElasticMemoryPercent(std::clamp(elasticMemoryPercent, 0.0, 100.0))
 {
+    Y_ENSURE(query);
+    FindRoot(query->GetParent());
 }
 
 TSchedulableMemory::TSchedulableMemory(const TPoolPtr& pool, double elasticMemoryPercent)
     : Leaf(pool)
-    , Pool(pool.get())
-    , Root(FindRoot(Pool))
     , ElasticMemoryPercent(std::clamp(elasticMemoryPercent, 0.0, 100.0))
 {
+    Y_ENSURE(dynamic_cast<const TDefaultPool*>(pool.get()),
+        "Pool-level TSchedulableMemory without a query is only allowed for the default pool");
+    FindRoot(pool.get());
 }
 
 TTreeElement* TSchedulableMemory::GetLeaf() const {
@@ -94,19 +100,6 @@ TQuery* TSchedulableMemory::GetQuery() const {
     return query ? query->get() : nullptr;
 }
 
-ui64 TSchedulableMemory::GetPoolLimit() const {
-    const auto* query = GetQuery();
-    if (!query) {
-        return NHdrf::Infinity();
-    }
-
-    // Like the CPU: the fair-share of the pool comes with the latest snapshot of the query, the new query gets it from
-    // the snapshot of the pool, see TQuery::InitSnapshot. Before the pool gets into any snapshot it's not limited,
-    // the default pool is never limited - see NSnapshot::TDefaultPool.
-    const auto snapshot = query->GetSnapshot();
-    return snapshot ? snapshot->MemoryFairShare : NHdrf::Infinity();
-}
-
 bool TSchedulableMemory::TryIncreaseUsage(ui64 bytes, bool optional) {
     if (!bytes) {
         return true;
@@ -115,22 +108,20 @@ bool TSchedulableMemory::TryIncreaseUsage(ui64 bytes, bool optional) {
     // The optional memory is given only within the elastic part of the limits
     const double elasticPercent = optional ? ElasticMemoryPercent : 100;
 
-    if (const ui64 poolLimit = GetPoolLimit(); poolLimit == NHdrf::Infinity()) {
-        Pool->MemoryUsage += bytes;
-    } else if (!TryIncrease(Pool->MemoryUsage, bytes, GetElasticPart(poolLimit, elasticPercent))) {
-        return false;
+    TTreeElement* leaf = GetLeaf();
+    TTreeElement* failed = nullptr;
+    for (TTreeElement* node = leaf; node; node = node->GetParent()) {
+        if (!TryIncrease(node->MemoryUsage, bytes, GetElasticPart(node->MemoryFairShare, elasticPercent))) {
+            failed = node;
+            break;
+        }
     }
 
-    if (!TryIncrease(Root->MemoryUsage, bytes, GetElasticPart(Root->GetStaticTree()->TotalMemoryLimit, elasticPercent))) {
-        Pool->MemoryUsage -= bytes;
+    if (failed) {
+        for (TTreeElement* node = leaf; node != failed; node = node->GetParent()) {
+            node->MemoryUsage -= bytes;
+        }
         return false;
-    }
-
-    if (auto* query = GetQuery()) {
-        query->MemoryUsage += bytes;
-    }
-    for (TPool* parent = Pool->GetParent(); parent != Root; parent = parent->GetParent()) {
-        parent->MemoryUsage += bytes;
     }
 
     return true;
@@ -142,20 +133,22 @@ void TSchedulableMemory::IncreaseUsage(ui64 bytes) {
     }
 }
 
-void TSchedulableMemory::IncreaseDemand(ui64 bytes) {
-    if (auto* query = GetQuery()) {
-        query->MemoryDemand += bytes;
-    }
-    Root->MemoryDemand += bytes;
+TSchedulableMemory::~TSchedulableMemory() {
+    SetDemand(0);
 }
 
-void TSchedulableMemory::DecreaseDemand(ui64 bytes) {
-    if (auto* query = GetQuery()) {
-        [[maybe_unused]] const auto prevQueryDemand = query->MemoryDemand.fetch_sub(bytes);
-        Y_DEBUG_ABORT_UNLESS(prevQueryDemand >= bytes);
+void TSchedulableMemory::SetDemand(ui64 bytes) {
+    TGuard lock(DemandLock);
+    if (bytes > Demand) {
+        GetLeaf()->MemoryDemand += bytes - Demand;
+    } else if (bytes < Demand) {
+        GetLeaf()->MemoryDemand -= Demand - bytes;
     }
-    [[maybe_unused]] const auto prevRootDemand = Root->MemoryDemand.fetch_sub(bytes);
-    Y_DEBUG_ABORT_UNLESS(prevRootDemand >= bytes);
+    Demand = bytes;
+    // Hand over demand tracking from registration-time InitialMemoryDemand without a transient zero.
+    if (auto* query = GetQuery()) {
+        query->InitialMemoryDemand = 0;
+    }
 }
 
 void TSchedulableMemory::DecreaseUsage(ui64 bytes) {
@@ -166,14 +159,11 @@ void TSchedulableMemory::DecreaseUsage(ui64 bytes) {
 }
 
 i64 TSchedulableMemory::GetAvailability() const {
-    i64 availability = CalculateAvailability(
-        Root->MemoryUsage, GetElasticPart(Root->GetStaticTree()->TotalMemoryLimit, ElasticMemoryPercent));
-
-    if (const ui64 poolLimit = GetPoolLimit(); poolLimit != NHdrf::Infinity()) {
+    i64 availability = std::numeric_limits<i64>::max();
+    for (const TTreeElement* node = GetLeaf(); node; node = node->GetParent()) {
         availability = Min(availability, CalculateAvailability(
-            Pool->MemoryUsage, GetElasticPart(poolLimit, ElasticMemoryPercent)));
+            node->MemoryUsage, GetElasticPart(node->MemoryFairShare, ElasticMemoryPercent)));
     }
-
     return availability;
 }
 
@@ -183,14 +173,15 @@ bool IsMemoryScheduled() {
 }
 
 TSchedulableMemoryPtr CreateSchedulableMemory(const TQueryPtr& query, const NHdrf::TDatabaseId& databaseId,
-    const NHdrf::TPoolId& poolId, double elasticMemoryPercent)
+    double elasticMemoryPercent)
 {
     if (query) {
         return std::make_shared<TSchedulableMemory>(query, elasticMemoryPercent);
     }
     if (const auto& scheduler = AppData()->KqpComputeScheduler) {
         return std::make_shared<TSchedulableMemory>(scheduler->GetOrCreateMemoryPool(
-            databaseId.empty() ? CanonizePath(AppData()->TenantName) : databaseId, poolId), elasticMemoryPercent);
+            databaseId.empty() ? CanonizePath(AppData()->TenantName) : databaseId,
+            NResourcePool::DEFAULT_POOL_ID), elasticMemoryPercent);
     }
     return nullptr;
 }

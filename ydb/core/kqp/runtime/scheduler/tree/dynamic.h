@@ -49,6 +49,7 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NDynamic {
 
         std::atomic<ui64> MemoryUsage = 0;
         std::atomic<ui64> MemoryDemand = 0;
+        std::atomic<ui64> MemoryFairShare = Infinity();
 
         // TODO: implement Read resource - for now it's only per datashard.
 
@@ -62,7 +63,7 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NDynamic {
     class TQuery : public TTreeElement, public NHdrf::TQuery<ETreeType::DYNAMIC>, public TSnapshotSwitch<NSnapshot::TQueryPtr>, public std::enable_shared_from_this<TQuery> {
     public:
         // TODO: pass delay params directly to actors from table_service_config
-        TQuery(const TQueryId& id, const TDelayParams* delayParams, bool initializeCpuDemand);
+        TQuery(const TQueryId& id, const TDelayParams* delayParams, bool initializeCpuDemand, bool readOnly = false);
 
         NSnapshot::TQuery* TakeSnapshot() override;
 
@@ -70,16 +71,19 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NDynamic {
 
         // Gives the new query the fair-share of its pool right away - not to wait for its first snapshot.
         // The initial snapshot is not attached to the snapshot tree, so it has no parent.
-        void InitSnapshot(const NSnapshot::TPool& pool);
+        void CreateSnapshot(const NSnapshot::TPool& pool);
 
         TFullPoolId GetFullPoolId() const;
 
         TSchedulableTaskList::iterator AddTask(const TSchedulableTaskPtr& task);
         ui32 ResumeTasks(ui32 count);
+        void ResumeAfterCpuRelease();
 
     public:
         std::atomic<ui64> CurrentTasksTime = 0; // sum of average execution time for all active tasks
         std::atomic<ui64> WaitingTasksTime = 0; // sum of average execution time for all throttled tasks
+        // Startup memory demand supplied at registration until TSchedulableMemory::SetDemand() takes over.
+        std::atomic<ui64> InitialMemoryDemand = 0;
 
         const TDelayParams* const DelayParams; // owned by scheduler
 
@@ -88,6 +92,7 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NDynamic {
         ui64 TakeCpuMaxDemand();
 
         bool InitializeCpuDemand; // consumed by the first full or detached snapshot
+        const bool ReadOnly;
 
         // used to calculate adjusted satisfaction and actual demand between snapshots
         ui64 PrevCpuBurstUsage = 0;
@@ -108,6 +113,8 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NDynamic {
         NStatic::TPoolPtr GetStaticPool() const;
         TStaticAttributes GetConfiguredAttributes() const;
 
+        std::atomic<size_t> NextWakeChild = 0; // starting offset, shared across snapshots
+
         void CollectDelay(ui64 microseconds) const {
             if (Counters) {
                 Counters->Delay->Collect(microseconds);
@@ -116,6 +123,7 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NDynamic {
 
     protected:
         virtual NSnapshot::TPool* CreateSnapshot(const NStatic::TPoolPtr& pool);
+
     };
 
     // The memory of the default pool is accounted, but not limited by the pool itself
@@ -149,6 +157,7 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NDynamic {
         }
 
         void SetStaticTree(NStatic::TRootPtr tree) {
+            MemoryFairShare = Min<ui64>(tree->TotalMemoryLimit, tree->GetMemoryLimit());
             std::atomic_store(&StaticTree, std::move(tree));
         }
 

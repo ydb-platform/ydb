@@ -1258,6 +1258,61 @@ column_families {
 
     using TFillIndexDescFn = void(*)(Ydb::Table::DescribeTableResult&, const NKikimrSchemeOp::TTableDescription&);
 
+    Y_UNIT_TEST(IndexDescriptionPreservesLogicalSchemaWithMissingImplTables) {
+        using namespace NKikimrSchemeOp;
+        const std::pair<EIndexType, int> cases[] = {
+            {EIndexTypeGlobal, 1},
+            {EIndexTypeGlobalAsync, 1},
+            {EIndexTypeGlobalUnique, 1},
+            {EIndexTypeGlobalVectorKmeansTree, 2},
+            {EIndexTypeGlobalVectorKmeansTree, 3},
+            {EIndexTypeGlobalHnsw, 2},
+            {EIndexTypeGlobalHnsw, 3},
+            {EIndexTypeGlobalFulltextPlain, 1},
+            {EIndexTypeGlobalFulltextCompact, 1},
+            {EIndexTypeGlobalFulltextRelevance, 4},
+            {EIndexTypeGlobalFulltextCompactRelevance, 3},
+            {EIndexTypeGlobalJson, 1},
+            {EIndexTypeGlobalJsonCompact, 1},
+        };
+        for (const auto& [type, implTables] : cases) {
+            TTableDescription table;
+            auto& index = *table.AddTableIndexes();
+            index.SetName("index_under_rebuild");
+            index.SetType(type);
+            if ((type == EIndexTypeGlobalVectorKmeansTree || type == EIndexTypeGlobalHnsw) && implTables == 3) {
+                index.AddKeyColumnNames("prefix");
+            }
+            index.AddKeyColumnNames("value");
+
+            for (int count = 0; ; ++count) {
+                Ydb::Table::CreateTableRequest create;
+                Ydb::Table::DescribeTableResult describe;
+                FillIndexDescription(create, table);
+                FillIndexDescription(describe, table);
+
+                const auto checkIndex = [&](const auto& result) {
+                    UNIT_ASSERT_VALUES_EQUAL(result.indexes_size(), 1);
+                    const auto& converted = result.indexes(0);
+                    UNIT_ASSERT_VALUES_EQUAL(converted.name(), "index_under_rebuild");
+                    UNIT_ASSERT_VALUES_EQUAL(converted.index_columns_size(), index.KeyColumnNamesSize());
+                    UNIT_ASSERT_VALUES_EQUAL(converted.index_columns(converted.index_columns_size() - 1), "value");
+                    UNIT_ASSERT(converted.type_case() != converted.TYPE_NOT_SET);
+                    // Every supplied impl table has this setting. Partial layouts must expose none of them.
+                    UNIT_ASSERT_VALUES_EQUAL_C(converted.DebugString().Contains("min_partitions_count: 7"),
+                        count == implTables, converted.DebugString());
+                };
+                checkIndex(create);
+                checkIndex(describe);
+                if (count == implTables) {
+                    break;
+                }
+                index.AddIndexImplTableDescriptions()->MutablePartitionConfig()
+                    ->MutablePartitioningPolicy()->SetMinPartitionsCount(7);
+            }
+        }
+    }
+
     void CheckVectorIndexDescriptionRoundTrip(bool hnsw) {
         for (const bool prefixed : {false, true}) {
             Ydb::Table::CreateTableRequest request;

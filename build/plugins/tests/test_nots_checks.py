@@ -204,7 +204,7 @@ def test_ts_check_preserves_data_and_runs_user_recipes_after_setup(
         on_setup_install_node_modules_recipe=lambda _: append_recipe("install-node-modules"),
         on_setup_extract_output_tars_recipe=lambda paths: append_recipe("extract-outputs " + " ".join(paths)),
     )
-    pm = PackageManager("$B", "$B/app", str(project), module_path="app", sources_root=str(tmp_path))
+    pm = PackageManager(str(project), module_path="app", sources_root=str(tmp_path))
     monkeypatch.setattr(nots, "_create_pm", lambda _: pm)
     monkeypatch.setattr(nots, "_use_hermetic_node_modules", lambda _: hermetic)
     monkeypatch.setattr(nots, "_create_erm_json", lambda _: "{}")
@@ -406,11 +406,10 @@ def test_runtime_allows_output_symlink(monkeypatch, tmp_path):
 @pytest.mark.parametrize("local_yaml", [False, True])
 @pytest.mark.parametrize("common_yaml", [False, True])
 def test_settings_files_invalidate_graph_configuration(monkeypatch, tmp_path, library_for, local_yaml, common_yaml):
-    from build.plugins.lib.nots.package_manager import PackageManager, common_config, utils
+    from build.plugins.lib.nots.package_manager import PackageManager, common_config
 
     # ymake loads plugin libraries under lib.*, unlike the standalone Python test binary.
     monkeypatch.setitem(sys.modules, "lib.nots.package_manager.common_config", common_config)
-    monkeypatch.setitem(sys.modules, "lib.nots.package_manager.utils", utils)
     source = "apps/app"
     project = tmp_path / source
     project.mkdir(parents=True)
@@ -425,7 +424,7 @@ def test_settings_files_invalidate_graph_configuration(monkeypatch, tmp_path, li
     elif common_yaml:
         manifest["nots"] = nots_settings
     (project / "package.json").write_text(json.dumps(manifest))
-    pm = PackageManager("$B", "$B/" + source, str(project), module_path=source, sources_root=str(tmp_path))
+    pm = PackageManager(str(project), module_path=source, sources_root=str(tmp_path))
     values = {"MODDIR": source + "/storybook" if library_for else source}
     errors = []
     unit = SimpleNamespace(

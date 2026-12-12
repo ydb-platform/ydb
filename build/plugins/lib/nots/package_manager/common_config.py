@@ -136,20 +136,6 @@ def load_effective_pnpm_config(pj, sources_root, target_dir=None):
     return filename, catalogs, join_pnpm_settings(settings, local)
 
 
-def workspace_settings_paths(settings):
-    overrides = list(settings.get("overrides", {}).values())
-    specs = list(overrides)
-    for extension in settings.get("packageExtensions", {}).values():
-        for section in ("dependencies", "optionalDependencies", "peerDependencies"):
-            specs.extend(extension.get(section, {}).values())
-    paths = [spec[len("workspace:") :] for spec in specs if re.match(r"^workspace:\.\.?/", spec)]
-    for spec in overrides:
-        if not spec.startswith("file:"):
-            continue
-        paths.append(spec[len("file:") :])
-    return paths
-
-
 def common_config_inputs(pj, sources_root, effective_config=None):
     """The target's explicit configs, effective patches and pnpmfiles are build inputs."""
     inputs = set()

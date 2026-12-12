@@ -185,8 +185,6 @@ def _create_pm(unit: ymake.Unit) -> 'PackageManager':
 
     return PackageManager(
         sources_path=unit.resolve(sources_path),
-        build_root="$B",
-        build_path=unit.path().replace("$S", "$B", 1),
         module_path=module_path,
     )
 
@@ -470,13 +468,13 @@ def _select_matching_version(erm_json: 'ErmJsonLite', resource_name: str, range_
 
 def _is_ts_proto_auto(unit: ymake.Unit) -> bool:
     """TS_PROTO without package.json"""
-    from lib.nots.package_manager.utils import build_pj_path
+    from lib.nots.package_manager.constants import PACKAGE_JSON_FILENAME
 
     is_ts_proto = unit.get("TS_PROTO") == "yes" or unit.get("TS_PROTO_PREPARE_DEPS") == "yes"
     if not is_ts_proto:
         return False
 
-    pj_path = unit.resolve(build_pj_path(unit.path()))
+    pj_path = unit.resolve(os.path.join(unit.path(), PACKAGE_JSON_FILENAME))
     has_pj = _is_real_file(pj_path)
     return not has_pj
 
@@ -523,7 +521,6 @@ def _TS_PROTO_AUTO_CONFIGURE(unit: ymake.Unit) -> None:
 
     if _use_hermetic_node_modules(unit):
         from lib.nots.package_manager import constants
-        from lib.nots.package_manager.utils import b_rooted
 
         _configure_hermetic_node_modules(unit)
         __set_append(
@@ -531,7 +528,7 @@ def _TS_PROTO_AUTO_CONFIGURE(unit: ymake.Unit) -> None:
             "_NODE_MODULES_INOUTS",
             _build_directives(
                 ["hide", "input"],
-                [b_rooted(os.path.join(unit.get("MODDIR"), constants.NODE_MODULES_LAYER_FILENAME))],
+                [os.path.join("$B", unit.get("MODDIR"), constants.NODE_MODULES_LAYER_FILENAME)],
             ),
         )
 
@@ -620,7 +617,6 @@ def _prepare_deps_configure(unit: ymake.Unit) -> None:
     pm = _create_pm(unit)
     pj = pm.load_package_json_from_dir(pm.sources_path)
     from lib.nots.package_manager.common_config import common_config_inputs
-    from lib.nots.package_manager.utils import b_rooted, s_rooted
 
     local_cli = unit.get_subst("TS_LOCAL_CLI") == "yes"
     use_hermetic_node_modules = _use_hermetic_node_modules(unit)
@@ -635,25 +631,25 @@ def _prepare_deps_configure(unit: ymake.Unit) -> None:
         platform=platform,
         supported_architectures=settings.get("supportedArchitectures"),
     )
-    ins.extend(s_rooted(p) for p in common_config_inputs(pj, pm.sources_root, effective_config))
+    ins.extend(os.path.join("$S", p) for p in common_config_inputs(pj, pm.sources_root, effective_config))
     if use_hermetic_node_modules:
         from lib.nots.package_manager import constants
 
         _configure_hermetic_node_modules(unit)
         if pj.get_use_prebuilder():
             _setup_prebuilder_resource(unit)
-        unit.onpeerdir(pm.get_workspace_package_paths(pj, settings))
+        unit.onpeerdir(pm.get_local_peers(pj, settings))
         __set_append(unit, "_PREPARE_DEPS_INOUTS", "${hide:PEERS} ${hide:PEERS_LATE_OUTS}")
         ins.extend(
-            s_rooted(os.path.normpath(os.path.join(pm.module_path, patch_path)))
+            os.path.join("$S", os.path.normpath(os.path.join(pm.module_path, patch_path)))
             for patch_path in pj.get_pnpm_patched_dependencies().values()
         )
-        outs.append(b_rooted(os.path.join(pm.module_path, constants.NODE_MODULES_LAYER_FILENAME)))
+        outs.append(os.path.join("$B", pm.module_path, constants.NODE_MODULES_LAYER_FILENAME))
 
         if has_deps and unit.get("_WITH_NODE_MODULES_PROD") == "yes":
             unit.set(["_NODE_MODULES_BUNDLE_ARG", "--nm-bundle-prod yes"])
             unit.set(["_PREPARE_DEPS_BUNDLE_ARGS", "$_TS_OUTPUT_PREFIX_ARG"])
-            outs.append(b_rooted(os.path.join(pm.module_path, constants.PREPARED_NODE_MODULES_BUNDLE_FILENAME)))
+            outs.append(os.path.join("$B", pm.module_path, constants.PREPARED_NODE_MODULES_BUNDLE_FILENAME))
 
     if has_deps:
         unit.set(["_PREPARE_DEPS_RESOURCES", " ".join([f'${{resource:"{uri}"}}' for uri in sorted(resources)])])
@@ -669,17 +665,16 @@ def _prepare_deps_configure(unit: ymake.Unit) -> None:
 @_with_report_configure_error
 def _TS_PROTO_AUTO_PREPARE_DEPS_CONFIGURE(unit: ymake.Unit) -> None:
     from lib.nots.package_manager import constants
-    from lib.nots.package_manager.utils import b_rooted, s_rooted
 
     deps_path = unit.get("_TS_PROTO_AUTO_DEPS")
     unit.onpeerdir([deps_path])
     moddir = unit.get("MODDIR")
     manifests = (constants.PACKAGE_JSON_FILENAME, constants.PNPM_LOCKFILE_FILENAME)
-    inputs = [s_rooted(os.path.join(deps_path, name)) for name in manifests]
-    outs = [b_rooted(os.path.join(moddir, name)) for name in manifests]
+    inputs = [os.path.join("$S", deps_path, name) for name in manifests]
+    outs = [os.path.join("$B", moddir, name) for name in manifests]
     if _use_hermetic_node_modules(unit):
         _configure_hermetic_node_modules(unit)
-        outs.append(b_rooted(os.path.join(moddir, constants.NODE_MODULES_LAYER_FILENAME)))
+        outs.append(os.path.join("$B", moddir, constants.NODE_MODULES_LAYER_FILENAME))
     __set_append(unit, "_PREPARE_DEPS_INOUTS", _build_directives(["hide", "input"], inputs))
     __set_append(unit, "_PREPARE_DEPS_INOUTS", _build_directives(["hide", "output"], sorted(outs)))
 
@@ -744,7 +739,7 @@ def _TS_LIBRARY_FOR_INSTALL(unit: ymake.Unit) -> None:
         _configure_hermetic_node_modules(unit)
     else:
         # A workspace package exports output.tar as its primary target-platform result.
-        peers = _create_pm(unit).get_workspace_package_paths()
+        peers = _create_pm(unit).get_local_peers()
         __set_append(unit, "_NODE_MODULES_INOUTS", _build_directives(["hide", "result"], peers))
 
 
@@ -921,7 +916,7 @@ def _TS_CHECK_CONFIGURE(unit: ymake.Unit, validation_mode: str) -> None:
         # The recipe installs from the isolated test source sandbox, not build inputs.
         unit.ondata(["arcadia/" + filename for filename in common_config_inputs(pj, pm.sources_root)])
         unit.on_setup_install_node_modules_recipe(pm.module_path)
-        peers = pm.get_workspace_package_paths(pj)
+        peers = pm.get_local_peers(pj)
         unit.ondepends(peers)
     unit.on_setup_extract_output_tars_recipe([pm.module_path, *peers])
     __set_append(unit, "TEST_RECIPES_VALUE", user_recipes)
@@ -977,31 +972,22 @@ def _NODE_MODULES_CONFIGURE(unit: ymake.Unit) -> None:
 
     if not has_deps and settings.get("pnpmfile"):
         from lib.nots.package_manager.common_config import common_config_inputs
-        from lib.nots.package_manager.utils import s_rooted
 
         __set_append(
             unit,
             "_NODE_MODULES_INOUTS",
             _build_directives(
-                ["hide", "input"], [s_rooted(p) for p in common_config_inputs(pj, pm.sources_root, effective_config)]
+                ["hide", "input"],
+                [os.path.join("$S", p) for p in common_config_inputs(pj, pm.sources_root, effective_config)],
             ),
         )
 
     if has_deps:
         nm_bundle_needed = _node_modules_bundle_needed(unit, pm.module_path)
-        from lib.nots.package_manager import constants
-        from lib.nots.package_manager.utils import b_rooted, s_rooted
 
         copy_prepared_bundle = nm_bundle_needed and prod_bundle and use_hermetic_node_modules
         if copy_prepared_bundle:
-            prepared_bundle = b_rooted(os.path.join(pm.module_path, constants.PREPARED_NODE_MODULES_BUNDLE_FILENAME))
-            bundle = b_rooted(os.path.join(pm.module_path, constants.NODE_MODULES_WORKSPACE_BUNDLE_FILENAME))
-            unit.set(
-                [
-                    "_NODE_MODULES_BUNDLE_COPY_CMD",
-                    f'$COPY_CMD ${{input:"{prepared_bundle}"}} ${{output:"{bundle}"}}',
-                ]
-            )
+            unit.set(["_NODE_MODULES_BUNDLE_COPY_CMD", "$_TS_COPY_PREPARED_NODE_MODULES_BUNDLE_CMD"])
         elif nm_bundle_needed:
             bundle_args = "--nm-bundle yes"
             if prod_bundle:
@@ -1009,28 +995,25 @@ def _NODE_MODULES_CONFIGURE(unit: ymake.Unit) -> None:
             unit.set(["_NODE_MODULES_BUNDLE_ARG", bundle_args])
 
         if not use_hermetic_node_modules and (unit.get("_TS_PACKAGE") != "yes" or nm_bundle_needed):
-            unit.onpeerdir(pm.get_workspace_package_paths(pj, settings))
+            unit.onpeerdir(pm.get_local_peers(pj, settings))
             __set_append(unit, "_NODE_MODULES_INOUTS", "${hide:PEERS_LATE_OUTS}")
 
         ins = []
         if not use_hermetic_node_modules or settings.get("pnpmfile"):
             from lib.nots.package_manager.common_config import common_config_inputs
 
-            ins.extend(s_rooted(p) for p in common_config_inputs(pj, pm.sources_root, effective_config))
+            ins.extend(os.path.join("$S", p) for p in common_config_inputs(pj, pm.sources_root, effective_config))
             # Legacy builders materialize node_modules in the build action and
             # copy pnpm patches from the source tree there. Declare those files
             # explicitly so they are available in a distbuild sandbox.
             ins.extend(
-                s_rooted(os.path.normpath(os.path.join(pm.module_path, patch_path)))
+                os.path.join("$S", os.path.normpath(os.path.join(pm.module_path, patch_path)))
                 for patch_path in pj.get_pnpm_patched_dependencies().values()
             )
 
         __set_append(unit, "_NODE_MODULES_INOUTS", _build_directives(["hide", "input"], sorted(ins)))
         if nm_bundle_needed and not copy_prepared_bundle and not unit.get("TS_FOR"):
-            from lib.nots.package_manager.utils import build_nm_bundle_path
-
-            bundle = b_rooted(build_nm_bundle_path(pm.module_path))
-            __set_append(unit, "_NODE_MODULES_INOUTS", _build_directives(["hide", "output"], [bundle]))
+            __set_append(unit, "_NODE_MODULES_INOUTS", "$_TS_NODE_MODULES_BUNDLE_OUTPUT")
 
         lf = pm.load_lockfile_from_dir(pm.sources_path)
 

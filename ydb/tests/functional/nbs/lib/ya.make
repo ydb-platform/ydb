@@ -13,6 +13,7 @@ PY_SRCS(
     vhost_user_blk_client.py
     fixtures/__init__.py
     fixtures/base.py
+    fixtures/chaos.py
     fixtures/cluster.py
     fixtures/faults.py
     fixtures/geometry.py

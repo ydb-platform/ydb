@@ -14,6 +14,10 @@ namespace {
 
 bool ShouldReattach(TInstant now, TReattachInfo& reattachInfo) {
     if (!reattachInfo.Reattaching) {
+        if (!reattachInfo.WindowsLeft) {
+            return false;
+        }
+        --reattachInfo.WindowsLeft;
         reattachInfo.Deadline = now + MaxReattachDuration;
         reattachInfo.Delay = TDuration::Zero();
         reattachInfo.Reattaching = true;

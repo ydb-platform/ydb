@@ -580,12 +580,15 @@ public:
         shardInfo.Restarting = true;
     }
 
-    bool ShouldReattach(ui64 shardId, TInstant now) override {
+    bool ShouldReattach(ui64 shardId, TInstant now, bool notDelivered) override {
         auto& shardInfo = ShardsInfo.at(shardId);
-        if (!std::exchange(shardInfo.Restarting, false) && !shardInfo.Reattaching) {
+        const bool restarted = std::exchange(shardInfo.Restarting, false);
+        // notDelivered == false means the pipe broke after forwarding, so the shard may
+        // well have applied the write and has to be asked what happened to it.
+        if (notDelivered && !restarted && !shardInfo.Reattaching) {
             return false;
         }
-        return ::NKikimr::NKqp::ShouldReattach(now, shardInfo.ReattachState.ReattachInfo);;
+        return ::NKikimr::NKqp::ShouldReattach(now, shardInfo.ReattachState.ReattachInfo);
     }
 
     TReattachState& GetReattachState(ui64 shardId) override {

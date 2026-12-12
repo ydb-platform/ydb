@@ -135,13 +135,13 @@ struct TReadSessionSettings: public TRequestSettings<TReadSessionSettings> {
         FLUENT_SETTING(std::function<void(TReadSessionEvent::TEvent&)>, CommonHandler);
 
         //! Executor for handlers.
-        //! If not set, default single threaded executor will be used.
+        //! Uses the topic client's default handler executor when unset.
         FLUENT_SETTING(IExecutor::TPtr, HandlersExecutor);
     };
 
 
     std::string ConsumerName_ = "";
-    //! Consumer.
+    //! Sets the consumer whose offsets this session reads and commits.
     TSelf& ConsumerName(const std::string& name) {
         ConsumerName_ = name;
         WithoutConsumer_ = false;
@@ -149,14 +149,14 @@ struct TReadSessionSettings: public TRequestSettings<TReadSessionSettings> {
     }
 
     bool WithoutConsumer_ = false;
-    //! Read without consumer.
+    //! Reads without a consumer or committed consumer offsets.
     TSelf& WithoutConsumer() {
         WithoutConsumer_ = true;
         ConsumerName_ = "";
         return static_cast<TSelf&>(*this);
     }
 
-    //! Topics.
+    //! Appends a topic and its optional partition and timestamp filters.
     FLUENT_SETTING_VECTOR(TTopicReadSettings, Topics);
 
     //! Maximum memory usage for read session.
@@ -179,8 +179,7 @@ struct TReadSessionSettings: public TRequestSettings<TReadSessionSettings> {
     //! Decompress messages
     FLUENT_SETTING_DEFAULT(bool, Decompress, true);
 
-    //! Executor for decompression tasks.
-    //! If not set, default executor will be used.
+    //! Sets the decompression executor. Uses the topic client's compression executor when unset.
     FLUENT_SETTING(IExecutor::TPtr, DecompressionExecutor);
 
     //! Counters.
@@ -188,18 +187,19 @@ struct TReadSessionSettings: public TRequestSettings<TReadSessionSettings> {
     //! they will be created inside session (without link with parent counters).
     FLUENT_SETTING(TReaderCounters::TPtr, Counters);
 
+    //! Reserved setting. The SDK currently uses a fixed 30-second connection timeout.
     FLUENT_SETTING_DEFAULT(TDuration, ConnectTimeout, TDuration::Seconds(30));
 
-    //! AutoPartitioningSupport.
+    //! Tells the server that the reader supports topics that split or merge partitions automatically.
     FLUENT_SETTING_DEFAULT(bool, AutoPartitioningSupport, false);
 
     //! Direct read from partition nodes. Experimental setting — not recommended for use.
     FLUENT_SETTING_DEFAULT(bool, DirectRead, false);
 
-    //! Log.
+    //! Supplies a session-specific logger.
     FLUENT_SETTING_OPTIONAL(TLog, Log);
 
-    //! InFlightMemoryController.
+    //! Requests a limit on bytes in flight per partition.
     FLUENT_SETTING_OPTIONAL(std::uint64_t, PartitionMaxInFlightBytes);
 
     //! Reader name for the `reader.name` metric label.
@@ -209,12 +209,17 @@ struct TReadSessionSettings: public TRequestSettings<TReadSessionSettings> {
     FLUENT_SETTING(std::string, ReaderName);
 };
 
+//! Controls event retrieval and optional transactional offset commits.
 struct TReadSessionGetEventSettings : public TCommonClientSettingsBase<TReadSessionGetEventSettings> {
     using TSelf = TReadSessionGetEventSettings;
 
+    //! Waits for an event when none is currently available.
     FLUENT_SETTING_DEFAULT(bool, Block, false);
+    //! Limits the number of events returned by IReadSession::GetEvents().
     FLUENT_SETTING_OPTIONAL(size_t, MaxEventsCount);
+    //! Sets the byte limit for message data returned in one call.
     FLUENT_SETTING_DEFAULT(size_t, MaxByteSize, std::numeric_limits<size_t>::max());
+    //! Collects offsets for the returned messages and commits them with the supplied transaction.
     FLUENT_SETTING_OPTIONAL(std::reference_wrapper<TTransactionBase>, Tx);
 };
 
@@ -237,12 +242,14 @@ public:
     virtual std::vector<TReadSessionEvent::TEvent> GetEvents(bool block = false, std::optional<size_t> maxEventsCount = std::nullopt,
                                                          size_t maxByteSize = std::numeric_limits<size_t>::max()) = 0;
 
+    //! Retrieves a batch using the supplied limits and optionally associates message offsets with a transaction.
     virtual std::vector<TReadSessionEvent::TEvent> GetEvents(const TReadSessionGetEventSettings& settings) = 0;
 
     //! Get single event.
     virtual std::optional<TReadSessionEvent::TEvent> GetEvent(bool block = false,
                                                        size_t maxByteSize = std::numeric_limits<size_t>::max()) = 0;
 
+    //! Retrieves one event and optionally associates its message offsets with a transaction.
     virtual std::optional<TReadSessionEvent::TEvent> GetEvent(const TReadSessionGetEventSettings& settings) = 0;
 
     //! Close read session.

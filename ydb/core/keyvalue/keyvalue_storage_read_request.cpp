@@ -366,6 +366,20 @@ public:
         }
     }
 
+    void Handle(TEvents::TEvWakeup::TPtr &/*ev*/) {
+        if (IntermediateResult->IsReplied) {
+            return;
+        }
+        ErrorDescription = "deadline reached while waiting for blob storage response";
+        YDB_LOG_ERROR("Deadline reached while waiting for blob storage response",
+            {"marker", "KV325"},
+            {"errorDescription", ErrorDescription},
+            {"keyValue", TabletInfo->TabletID},
+            {"deadline", IntermediateResult->Deadline.MilliSeconds()},
+            {"now", TActivationContext::Now().MilliSeconds()});
+        ReplyErrorAndPassAway(NKikimrKeyValue::Statuses::RSTATUS_TIMEOUT);
+    }
+
     void SendNotify(NKikimrKeyValue::Statuses::ReplyStatus status) {
         IntermediateResult->UpdateStat();
         Send(IntermediateResult->KeyValueActorId, new TEvKeyValue::TEvNotify(
@@ -554,6 +568,7 @@ public:
     STATEFN(StateWait) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvBlobStorage::TEvGetResult, Handle);
+            hFunc(TEvents::TEvWakeup, Handle);
         default:
             Y_ABORT();
         }

@@ -768,6 +768,56 @@ public:
         ConductNaivePatch(Runtime, Args, ENaivePatchCase::Ok);
         UNIT_ASSERT(!Runtime.FindActor(PatchActorId));
     }
+
+    enum class EBadFoundParts {
+        CookieOutOfRange,
+        RepeatedCookie,
+        MissingStatus,
+    };
+
+    void StartWithBadFoundParts(EBadFoundParts badCase) {
+        auto patch = CreatePatch(Runtime, Env, Args);
+        auto patchActor = Env.CreatePatchRequestActor(patch, true, true);
+        PatchActorId = Runtime.Register(patchActor.release(), 0, 0, TMailboxType::Simple, 0, Env.FakeProxyActorId);
+
+        auto start = Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvVPatchStart>({Env.VDisks[0]});
+        auto& record = start->Get()->Record;
+        const TVDiskID vdisk = VDiskIDFromVDiskID(record.GetVDiskID());
+
+        auto makeFoundParts = [&]() {
+            auto foundParts = std::make_unique<TEvBlobStorage::TEvVPatchFoundParts>(NKikimrProto::OK,
+                Args.OriginalId, Args.PatchedId, vdisk, record.GetCookie(), Runtime.GetCurrentTime(), "", &record,
+                nullptr, nullptr, nullptr, 0);
+            foundParts->AddPart(1);
+            return foundParts;
+        };
+
+        auto foundParts = makeFoundParts();
+        switch (badCase) {
+            case EBadFoundParts::CookieOutOfRange:
+                foundParts->Record.SetCookie(Max<ui64>());
+                break;
+            case EBadFoundParts::MissingStatus:
+                foundParts->Record.ClearStatus();
+                break;
+            case EBadFoundParts::RepeatedCookie:
+                break;
+        }
+        SendByHandle(Runtime, start, std::move(foundParts));
+
+        if (badCase == EBadFoundParts::RepeatedCookie) {
+            SendByHandle(Runtime, start, makeFoundParts());
+        }
+    }
+
+    void SendResultWithBadCookie(const TEvBlobStorage::TEvVPatchDiff::TPtr& diff) {
+        auto& record = diff->Get()->Record;
+        const TVDiskID vdisk = VDiskIDFromVDiskID(record.GetVDiskID());
+        auto result = std::make_unique<TEvBlobStorage::TEvVPatchResult>(NKikimrProto::OK, Args.OriginalId, Args.PatchedId,
+            vdisk, Max<ui64>(), Runtime.GetCurrentTime(), &record, nullptr, nullptr, nullptr, 0);
+        result->SetStatusFlagsAndFreeSpace(Args.StatusFlags, Args.ApproximateFreeSpaceShare);
+        SendByHandle(Runtime, diff, std::move(result));
+    }
 };
 
 Y_UNIT_TEST_SUITE(TVPatchMirror3dcActorTest) {
@@ -825,6 +875,24 @@ Y_UNIT_TEST_SUITE(TVPatchMirror3dcActorTest) {
         UNIT_ASSERT_VALUES_EQUAL(events.SelectedMask, 0b000011100); // 1+1+1
         UNIT_ASSERT_VALUES_EQUAL(events.ForceEndMask, 0b000000011);
         test.FailAndFallback(events);
+    }
+
+    Y_UNIT_TEST(FallsBackOnMalformedVPatchFoundParts) {
+        using EBadFoundParts = TMirror3dcVPatchActorTest::EBadFoundParts;
+        for (const auto badCase : {EBadFoundParts::CookieOutOfRange, EBadFoundParts::RepeatedCookie,
+                EBadFoundParts::MissingStatus}) {
+            TMirror3dcVPatchActorTest test;
+            test.StartWithBadFoundParts(badCase);
+            test.CompleteFallback();
+        }
+    }
+
+    Y_UNIT_TEST(FallsBackOnMalformedVPatchResult) {
+        TMirror3dcVPatchActorTest test;
+        const auto events = test.Start(0b000000111);
+        UNIT_ASSERT(!events.Selected.empty());
+        test.SendResultWithBadCookie(events.Selected.front());
+        test.CompleteFallback();
     }
 }
 

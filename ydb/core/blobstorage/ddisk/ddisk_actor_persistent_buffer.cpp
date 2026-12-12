@@ -10,6 +10,7 @@
 #define XXH_INLINE_ALL
 #include <contrib/libs/xxhash/xxhash.h>
 
+#include <limits>
 #include <algorithm>
 
 namespace NKikimr::NDDisk {
@@ -1559,6 +1560,15 @@ namespace NKikimr::NDDisk {
         ProcessPersistentBufferWrite(ev);
     }
 
+    static constexpr bool IsReadRangeWithinRecord(ui32 offset, ui32 size, ui32 readOffset, ui32 readSize) {
+        return readOffset >= offset
+            && static_cast<ui64>(readOffset) + readSize <= static_cast<ui64>(offset) + size;
+    }
+
+    // A read ending at the ui32 limit fits even when the record ends beyond it.
+    static_assert(IsReadRangeWithinRecord(std::numeric_limits<ui32>::max() - 1, 2,
+        std::numeric_limits<ui32>::max() - 1, 1));
+
     void TDDiskActor::Handle(TEvReadPersistentBuffer::TPtr ev) {
         const auto& record = ev->Get()->Record;
         TQueryCredentials creds(record.GetCredentials());
@@ -1638,8 +1648,7 @@ namespace NKikimr::NDDisk {
             selector.Size = pr.Size;
         }
 
-        if (pr.OffsetInBytes > selector.OffsetInBytes ||
-            pr.OffsetInBytes + pr.Size < selector.Size + selector.OffsetInBytes) {
+        if (!IsReadRangeWithinRecord(pr.OffsetInBytes, pr.Size, selector.OffsetInBytes, selector.Size)) {
             Counters.Interface.ReadPersistentBuffer.Request(0);
             Counters.Interface.ReadPersistentBuffer.Reply(false);
             span.End();
@@ -1704,9 +1713,8 @@ namespace NKikimr::NDDisk {
     }
 
     TRope TrimData(TRope data, ui32 offset, ui32 size, ui32 selectorOffset, ui32 selectorSize) {
-        Y_ABORT_UNLESS(selectorOffset >= offset && offset + size >= selectorOffset + selectorSize);
+        Y_ABORT_UNLESS(IsReadRangeWithinRecord(offset, size, selectorOffset, selectorSize));
         Y_ABORT_UNLESS(data.size() == size);
-        Y_ABORT_UNLESS(data.size() >= selectorOffset - offset + selectorSize);
         auto start = data.Begin() + (selectorOffset - offset);
         return data.Extract(start, start + selectorSize);
     }

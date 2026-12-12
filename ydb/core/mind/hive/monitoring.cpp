@@ -2714,14 +2714,71 @@ function showConfirmationModal(message, onConfirm, onDismiss) {
 }
 
 
+function refreshTypeRequests(row) {
+    for (var type in row.typeRequests) {
+        var request = row.typeRequests[type];
+        var element = row.cells[8].querySelector('[data-tablet-type="' + type + '"]');
+        if (!element || element.getAttribute('data-type-state') !== request.state) {
+            delete row.typeRequests[type];
+            continue;
+        }
+        if (element !== request.element) {
+            request.element = element;
+            request.color = element.style.color;
+        }
+        element.style.color = 'gray';
+    }
+}
+
+function changeTypeAvailability(element, node, type, enable) {
+    var row = element.closest('tr');
+    if (!row.typeRequests) {
+        row.typeRequests = {};
+    }
+    if (row.typeRequests[type]) {
+        return;
+    }
+    if (element.typeRequestError) {
+        element.typeRequestError.remove();
+        delete element.typeRequestError;
+    }
+    var request = {
+        element: element,
+        color: element.style.color,
+        state: element.getAttribute('data-type-state')
+    };
+    row.typeRequests[type] = request;
+    element.style.color = 'gray';
+
+    function finish(ok) {
+        if (!Nodes[node] || Nodes[node].NodeElement !== row || row.typeRequests[type] !== request) {
+            return;
+        }
+        request.element.style.color = request.color;
+        delete row.typeRequests[type];
+        if (!ok) {
+            request.element.typeRequestError = $('<span class="type-request-error text-danger" role="alert"></span>')
+                .text(' Failed to ' + (enable ? 'allow' : 'prohibit') + '. Click this tablet type to retry.')
+                .insertAfter(request.element);
+        }
+    }
+
+    $.ajax({
+        type: 'POST',
+        dataType: 'json',
+        url: '?TabletID=' + hiveId + '&node=' + node + '&page=TabletAvailability&'
+            + (enable ? 'resettype=' : 'maxcount=0&changetype=') + type,
+        success: function(result) { finish(result && result.status === 'ok'); },
+        error: function() { finish(false); }
+    });
+}
+
 function enableType(element, node, type) {
-    $(element).css('color', 'gray');
-    $.ajax({type: 'POST', url:'?TabletID=' + hiveId + '&node=' + node + '&page=TabletAvailability&resettype=' + type});
+    changeTypeAvailability(element, node, type, true);
 }
 
 function disableType(element, node, type) {
-    $(element).css('color', 'gray');
-    $.ajax({type: 'POST', url:'?TabletID=' + hiveId + '&node=' + node + '&page=TabletAvailability&maxcount=0&changetype=' + type});
+    changeTypeAvailability(element, node, type, false);
 }
 
 function changeDefaultTabletLimit(button, val, tabletTypeName) {
@@ -2923,6 +2980,7 @@ function onFreshDataLong(result) {
                 }
                 if (!old_node || old_node.Types != node.Types) {
                     nodeElement.cells[8].innerHTML = node.Types;
+                    refreshTypeRequests(nodeElement);
                 }
                 if (!old_node || old_node.Usage != node.Usage) {
                     nodeElement.cells[9].innerHTML = node.Usage;
@@ -3057,6 +3115,8 @@ public:
                 }
                 str << "' ";
             }
+            str << " data-tablet-type='" << (ui32)TabletType
+                << "' data-type-state='" << MaxCount << ":" << Explicit << "'";
             str << " onclick='"  << (MaxCount == 0 ? "enableType" : "disableType")
                 << "(this," << NodeId << "," << (ui32)TabletType << ")";
             str << "'>";

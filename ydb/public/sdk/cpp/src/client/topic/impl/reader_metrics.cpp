@@ -45,6 +45,123 @@ TReaderMetrics::TTopic::TTopic(TReaderMetrics& owner, NMetrics::TLabels labels)
     Enlist();
 }
 
+std::uint64_t TReaderMetrics::TTopic::TPartitionOffsets::Lag() const noexcept {
+    return Acknowledged && RequestedEnd > *Acknowledged ? RequestedEnd - *Acknowledged : 0;
+}
+
+void TReaderMetrics::TTopic::StartPartitionAssignment(std::uint64_t incarnationId, std::int64_t committedOffset,
+    std::optional<std::uint64_t> replacedId) noexcept
+{
+    if (!Owner.GaugeRegistry || Owner.GaugesRefused.load(std::memory_order_relaxed)) {
+        return;
+    }
+    TPartitionOffsets offsets;
+    if (committedOffset >= 0) {
+        offsets.RequestedEnd = static_cast<std::uint64_t>(committedOffset);
+        offsets.Acknowledged = offsets.RequestedEnd;
+    }
+    bool activityChanged = false;
+    {
+        std::lock_guard guard(AssignmentLock);
+        if (replacedId) {
+            RemovePartitionAssignmentLocked(*replacedId);
+        }
+        try {
+            if (PartitionOffsets.try_emplace(incarnationId, offsets).second) {
+                PartitionLags.insert(0); // a new assignment has no lag
+            }
+        } catch (...) {
+            PartitionOffsets.erase(incarnationId); // out of memory: this partition session is not counted
+        }
+        activityChanged = PublishLocked();
+    }
+    if (activityChanged) {
+        MarkDirty();
+    }
+}
+
+void TReaderMetrics::TTopic::ClearPartitionAssignments() noexcept {
+    bool activityChanged = false;
+    {
+        std::lock_guard guard(AssignmentLock);
+        PartitionOffsets.clear();
+        PartitionLags.clear();
+        activityChanged = PublishLocked();
+    }
+    if (activityChanged) {
+        MarkDirty();
+    }
+}
+
+bool TReaderMetrics::TTopic::PublishLocked() noexcept {
+    const bool wasActive = Snapshot->Count.load(std::memory_order_relaxed) != 0;
+    Snapshot->Lag.store(PartitionLags.empty() ? 0 : *PartitionLags.rbegin(), std::memory_order_relaxed);
+    // seq_cst, as Dirty: the hook stores Count and then reads Dirty, the pass clears Dirty and then reads Count.
+    Snapshot->Count.store(PartitionOffsets.size());
+    return wasActive == PartitionOffsets.empty();
+}
+
+void TReaderMetrics::TTopic::UpdateCommitOffsetLagMaxRequestedEnd(
+    std::uint64_t incarnationId, std::uint64_t requestedEnd) noexcept
+{
+    UpdatePartitionOffsets(incarnationId, requestedEnd, std::nullopt);
+}
+
+void TReaderMetrics::TTopic::UpdateCommitOffsetLagMaxAcknowledged(
+    std::uint64_t incarnationId, std::int64_t committedOffset) noexcept
+{
+    if (committedOffset >= 0) {
+        UpdatePartitionOffsets(incarnationId, std::nullopt, static_cast<std::uint64_t>(committedOffset));
+    }
+}
+
+void TReaderMetrics::TTopic::UpdatePartitionOffsets(std::uint64_t incarnationId,
+    std::optional<std::uint64_t> requested, std::optional<std::uint64_t> acknowledged) noexcept
+{
+    if (!Owner.GaugeRegistry || Owner.GaugesRefused.load(std::memory_order_relaxed)) {
+        return;
+    }
+    std::lock_guard guard(AssignmentLock);
+    if (auto it = PartitionOffsets.find(incarnationId); it != PartitionOffsets.end()) {
+        auto& offsets = it->second;
+        const auto previousLag = offsets.Lag();
+        if (requested) {
+            offsets.RequestedEnd = std::max(offsets.RequestedEnd, *requested);
+        }
+        if (acknowledged) {
+            offsets.Acknowledged = std::max(offsets.Acknowledged.value_or(0), *acknowledged);
+        }
+        if (const auto lag = offsets.Lag(); lag != previousLag) {
+            auto node = PartitionLags.extract(PartitionLags.find(previousLag));
+            node.value() = lag;
+            PartitionLags.insert(std::move(node));
+            PublishLocked(); // the lag alone never changes whether the topic is active
+        }
+    }
+}
+
+void TReaderMetrics::TTopic::RemovePartitionAssignment(std::uint64_t incarnationId) noexcept {
+    if (!Owner.GaugeRegistry || Owner.GaugesRefused.load(std::memory_order_relaxed)) {
+        return;
+    }
+    bool activityChanged = false;
+    {
+        std::lock_guard guard(AssignmentLock);
+        RemovePartitionAssignmentLocked(incarnationId);
+        activityChanged = PublishLocked();
+    }
+    if (activityChanged) {
+        MarkDirty();
+    }
+}
+
+void TReaderMetrics::TTopic::RemovePartitionAssignmentLocked(std::uint64_t incarnationId) noexcept {
+    if (auto it = PartitionOffsets.find(incarnationId); it != PartitionOffsets.end()) {
+        PartitionLags.erase(PartitionLags.find(it->second.Lag()));
+        PartitionOffsets.erase(it);
+    }
+}
+
 std::shared_ptr<TReaderMetrics> TReaderMetrics::Create(
     const std::shared_ptr<TGRpcConnectionsImpl>& connections,
     const std::string& endpoint,
@@ -93,6 +210,7 @@ TReaderMetrics::TReaderMetrics(std::shared_ptr<NObs::TMetricExporter> exporter,
     std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels)
     : TSource(std::move(exporter))
     , Registry(std::move(registry))
+    , GaugeRegistry(dynamic_cast<NMetrics::IObservableGaugeRegistry*>(Registry.get()))
     , Labels(std::move(labels))
 {
 }
@@ -115,6 +233,26 @@ std::shared_ptr<TReaderMetrics::TTopic> TReaderMetrics::GetTopic(const std::stri
         return std::shared_ptr<TTopic>(shared_from_this(), topic.get());
     } catch (...) {
         return nullptr; // out of memory: this partition session is not counted
+    }
+}
+
+std::shared_ptr<TReaderMetrics::TTopic> TReaderMetrics::StartPartitionAssignment(const std::string& path,
+    std::uint64_t incarnationId, std::int64_t committedOffset, std::optional<std::uint64_t> replacedId) noexcept
+{
+    auto topic = GetTopic(path);
+    if (topic) {
+        topic->StartPartitionAssignment(incarnationId, committedOffset, replacedId);
+    }
+    return topic;
+}
+
+void TReaderMetrics::ResetPartitionAssignments() noexcept {
+    if (!GaugeRegistry || GaugesRefused.load(std::memory_order_relaxed)) {
+        return;
+    }
+    std::lock_guard guard(TopicsLock);
+    for (const auto& [_, topic] : Topics) {
+        topic->ClearPartitionAssignments();
     }
 }
 
@@ -230,6 +368,14 @@ bool TReaderMetrics::TTopic::Export(size_t& budget, bool final) {
         done = ExportCounter(this->*counter.Counter, Labels, counter.Name, counter.Description,
             NObs::MetricUnit::kMessage, budget, final) && done;
     }
+    if (Owner.GaugeRegistry) {
+        // A final visit drops both handles, whether the topic is active or not.
+        const bool active = !final && Snapshot->Count.load() != 0;
+        done = ExportGauge(CountGauge, active, false, NObs::MetricName::kTopicReaderPartitionSessionCount,
+            NObs::MetricDescription::kTopicReaderPartitionSessionCount, NObs::MetricUnit::kSession, budget) && done;
+        done = ExportGauge(LagGauge, active, true, NObs::MetricName::kTopicReaderCommitOffsetLagMax,
+            NObs::MetricDescription::kTopicReaderCommitOffsetLagMax, NObs::MetricUnit::kOffset, budget) && done;
+    }
     return done;
 }
 
@@ -237,6 +383,39 @@ void TReaderMetrics::TTopic::Release() noexcept {
     for (const auto& counter : TopicCounters) {
         ReleaseCounter(this->*counter.Counter);
     }
+    CountGauge.reset();
+    LagGauge.reset();
+}
+
+bool TReaderMetrics::TTopic::ExportGauge(std::shared_ptr<NMetrics::IObservableGauge>& gauge, bool active, bool lag,
+    std::string_view name, std::string_view description, std::string_view unit, size_t& budget)
+{
+    if (active == static_cast<bool>(gauge) || (active && Owner.GaugesRefused.load(std::memory_order_relaxed))) {
+        return true;
+    }
+    if (!budget) {
+        return false;
+    }
+    --budget;
+    if (!active) {
+        gauge.reset();
+        return true;
+    }
+    try {
+        gauge = Owner.GaugeRegistry->ObservableGauge(std::string(name),
+            [snapshot = Snapshot, lag]() -> std::optional<double> {
+                const auto count = snapshot->Count.load(std::memory_order_acquire);
+                if (!count) {
+                    return std::nullopt;
+                }
+                return static_cast<double>(lag ? snapshot->Lag.load(std::memory_order_relaxed) : count);
+            }, Labels, std::string(description), std::string(unit));
+    } catch (...) {
+        MarkDirty(); // transient: the node is visited next cycle
+        return false;
+    }
+    Owner.GaugesRefused.store(!gauge, std::memory_order_relaxed); // null: the registry cannot observe gauges
+    return true;
 }
 
 bool TReaderMetrics::TReceivedBytes::Export(size_t& budget, bool final) {

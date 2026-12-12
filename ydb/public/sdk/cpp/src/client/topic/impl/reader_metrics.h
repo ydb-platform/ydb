@@ -10,6 +10,8 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -127,14 +129,53 @@ public:
         TCounter CommitQueued{*this};
         TCounter CommitAcknowledged{*this};
 
+        // Reader threads, under the session lock. No-ops when the registry has no observable gauges.
+        // `replacedId` names the stream this one replaces when the server starts a partition session it
+        // has not stopped; that removal and this start are one step for the gauges.
+        void StartPartitionAssignment(std::uint64_t incarnationId, std::int64_t committedOffset,
+            std::optional<std::uint64_t> replacedId = std::nullopt) noexcept;
+        void RemovePartitionAssignment(std::uint64_t incarnationId) noexcept;
+        void UpdateCommitOffsetLagMaxRequestedEnd(std::uint64_t incarnationId, std::uint64_t requestedEnd) noexcept;
+        void UpdateCommitOffsetLagMaxAcknowledged(std::uint64_t incarnationId, std::int64_t committedOffset) noexcept;
+
     private:
         friend TReaderMetrics;
+
+        struct TPartitionOffsets {
+            std::uint64_t RequestedEnd = 0;
+            std::optional<std::uint64_t> Acknowledged;
+
+            std::uint64_t Lag() const noexcept;
+        };
+
+        // The only state the gauge callbacks capture. Written under AssignmentLock, read during collection.
+        struct TAssignmentSnapshot {
+            std::atomic<std::uint64_t> Count = 0;
+            std::atomic<std::uint64_t> Lag = 0;
+        };
 
         TTopic(TReaderMetrics& owner, NMetrics::TLabels labels);
         bool Export(size_t& budget, bool final) override;
         void Release() noexcept override;
+        // Export thread. Registers the gauge of an active topic, releases the gauge of an inactive one.
+        bool ExportGauge(std::shared_ptr<NMetrics::IObservableGauge>& gauge, bool active, bool lag,
+            std::string_view name, std::string_view description, std::string_view unit, size_t& budget);
+        void ClearPartitionAssignments() noexcept;
+        // True when the topic became active or inactive: the next pass registers or releases the gauges.
+        bool PublishLocked() noexcept;
+        void RemovePartitionAssignmentLocked(std::uint64_t incarnationId) noexcept;
+        void UpdatePartitionOffsets(std::uint64_t incarnationId, std::optional<std::uint64_t> requested,
+            std::optional<std::uint64_t> acknowledged) noexcept;
 
         const NMetrics::TLabels Labels;
+
+        std::mutex AssignmentLock; // hooks only: never taken by a pass or a collection
+        std::unordered_map<std::uint64_t, TPartitionOffsets> PartitionOffsets;
+        std::multiset<std::uint64_t> PartitionLags;
+        const std::shared_ptr<TAssignmentSnapshot> Snapshot = std::make_shared<TAssignmentSnapshot>();
+
+        std::shared_ptr<NMetrics::IObservableGauge> CountGauge; // export thread only
+        std::shared_ptr<NMetrics::IObservableGauge> LagGauge; // export thread only
     };
 
     // Returns nullptr unless the driver has a metric registry and the reader has a name, when the
@@ -154,6 +195,13 @@ public:
     // Reader threads, under the session lock. The result keeps the whole state alive.
     // Returns nullptr when out of memory.
     std::shared_ptr<TTopic> GetTopic(const std::string& path) noexcept;
+
+    // Reader threads, under the session lock: a partition stream of `path` starts. Returns its topic, as GetTopic.
+    std::shared_ptr<TTopic> StartPartitionAssignment(const std::string& path, std::uint64_t incarnationId,
+        std::int64_t committedOffset, std::optional<std::uint64_t> replacedId) noexcept;
+
+    // Reader threads, under the session lock.
+    void ResetPartitionAssignments() noexcept;
 
     // Reader threads, any lock.
     void AddReceivedBytes(std::int64_t bytes) noexcept;
@@ -212,13 +260,16 @@ private:
     NMetrics::TLabels SessionErrorLabels(ESessionErrorRetryDecision decision, EStatus status) const;
 
     std::shared_ptr<NMetrics::IMetricRegistry> Registry; // export thread only; Detach() resets it
+    NMetrics::IObservableGaugeRegistry* const GaugeRegistry; // owned by Registry; null without observable gauges
+    // Set by the export thread when ObservableGauge() returned null: it is never asked again, and hooks stop tracking.
+    std::atomic<bool> GaugesRefused = false;
     const NMetrics::TLabels Labels;
 
     std::atomic<TNode*> Nodes = nullptr; // every listed node; nodes are only added
     std::atomic<TNode*> Dirty = nullptr; // lock-free stack of the nodes marked since a pass took it
     TNode* Taken = nullptr; // export thread: the nodes the current cycle still has to visit
 
-    std::mutex TopicsLock; // GetTopic only
+    std::mutex TopicsLock; // GetTopic and ResetPartitionAssignments only
     std::unordered_map<std::string, std::unique_ptr<TTopic>> Topics;
 
     TReceivedBytes ReceivedBytes{*this}; // enlists itself: declared after Nodes

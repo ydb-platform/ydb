@@ -96,6 +96,19 @@ class TestMonitoringAudit(unittest.TestCase):
         self._start_cluster()
         self._assert_request('/trace', 401, '{none}', '{none}')
 
+    def test_password_is_masked_in_login_body(self):
+        self._start_cluster()
+        path = '/login'
+        payload = {'user': 'root', 'password': 'invalid-password', 'database': '/Root'}
+        masked_payload = {**payload, 'password': '<obfuscated>'}
+        with self.subTest(path=path):
+            response = requests.post(self.base_url + path, json=payload, timeout=30)
+            self.assertEqual(response.status_code, 403, response.text)
+            records = [dict(pairs) for pairs in self._wait_for_records(path)]
+            self.assertEqual([r['status'] for r in records], ['IN-PROCESS', 'ERROR'])
+            for record in records:
+                self.assertEqual(json.loads(record['body']), masked_payload)
+
     def test_invalid_credentials(self):
         self._start_cluster()
         self._assert_request(

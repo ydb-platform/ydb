@@ -7,8 +7,12 @@
 #include <ydb/core/util/address_classifier.h>
 #include <ydb/library/aclib/aclib.h>
 
+#include <library/cpp/json/json_reader.h>
+#include <library/cpp/json/writer/json.h>
+
 #include <util/generic/hash_set.h>
 #include <util/generic/string.h>
+#include <util/stream/str.h>
 
 namespace NMonitoring::NAudit {
 
@@ -56,6 +60,35 @@ namespace {
         }
         return policy;
     }
+}
+
+TString ExtractAuditBody(const NHttp::THttpRequest& request) {
+    TStringStream maskedBody;
+    TStringBuf body = request.Body;
+    // POST /login authenticates with the top-level JSON password.
+    if (!body.empty() && request.Method == "POST" && request.GetURI() == "/login" &&
+        NHttp::THeaders(request.Headers).Get("Content-Type").Before(';') == "application/json") {
+        NJson::TJsonReaderConfig config;
+        config.MaxDepth = 3;
+        NJson::TJsonValue json;
+        NJson::TJsonValue* password;
+        // NJson treats a literal NUL as end-of-input.
+        if (!body.Contains('\0') && NJson::ReadJsonTree(body, &config, &json) && json.GetValuePointer("password", &password)) {
+            *password = "<obfuscated>";
+            NJsonWriter::TBuf writer(NJsonWriter::HEM_UNSAFE, &maskedBody);
+            try {
+                writer.WriteJsonValue(&json, false, PREC_AUTO_KEEP_FLOAT);
+            } catch (const NJsonWriter::TError&) {
+                // An empty result omits the body from both audit phases.
+                return {};
+            }
+            body = maskedBody.Str();
+        }
+    }
+    if (body.size() > MAX_AUDIT_BODY_SIZE) {
+        return TStringBuilder() << body.Head(MAX_AUDIT_BODY_SIZE) << TRUNCATED_SUFFIX;
+    }
+    return TString(body);
 }
 
 TString ExtractRemoteAddress(const NHttp::THttpIncomingRequest* request) {
@@ -116,17 +149,7 @@ void TAuditCtx::InitAudit(const NHttp::TEvHttpProxy::TEvHttpIncomingRequest::TPt
     Method = TString(request->Method);
     Url = TString(request->URL.Before('?'));
     Params = ToString(request->URL.After('?'));
-    if (!request->Body.Empty()) {
-        TStringBuilder auditBody;
-        TStringBuf body = request->Body;
-        if (body.size() > MAX_AUDIT_BODY_SIZE) {
-            auditBody << body.SubString(0, MAX_AUDIT_BODY_SIZE) << TRUNCATED_SUFFIX;
-        } else {
-            auditBody << body;
-        }
-
-        Body = auditBody;
-    }
+    Body = ExtractAuditBody(*request);
 }
 
 void TAuditCtx::AddAuditLogParts(const TAuditParts& parts) {

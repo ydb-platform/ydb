@@ -1440,6 +1440,82 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
         }
     }
 
+    Y_UNIT_TEST_F(ShouldCancelOracleAccountingForBusyFlush, TDBGFixture)
+    {
+        const auto ddiskHost = THostIndex(2);
+
+        auto transport = std::make_shared<TStorageTransportMock>();
+        transport->SyncWithPBufferStatus =
+            NKikimrBlobStorage::NDDisk::TReplyStatus::BUSY;
+
+        auto executor = MakeExecutor();
+        auto dbg = MakeDirectBlockGroup(executor, std::move(transport));
+
+        TPartitionDirectServiceMock service(true);
+        auto initialReady = dbg->Run(TraceService.get(), &service);
+        initialReady.Wait(WaitTimeout);
+        UNIT_ASSERT(initialReady.HasValue());
+
+        const TVector<TPBufferSegment> segments{
+            TPBufferSegment(
+                TPBufferKey{.Generation = 1, .Lsn = 100},
+                TBlockRange16::WithLength(0, 3)),
+            TPBufferSegment(
+                TPBufferKey{.Generation = 1, .Lsn = 101},
+                TBlockRange16::WithLength(3, 3))};
+
+        for (const auto pbufferHost: {ddiskHost, THostIndex(1)}) {
+            auto pendingFlush = RunOnExecutor(
+                executor,
+                [&]
+                {
+                    return dbg->SyncWithPBuffer(
+                        10,   // VChunkIndex
+                        pbufferHost,
+                        ddiskHost,
+                        segments,
+                        CreateTraceId());
+                });
+            const auto flushResponse = GetResponse(pendingFlush);
+
+            UNIT_ASSERT_VALUES_EQUAL(
+                segments.size(),
+                flushResponse.Errors.size());
+            for (const auto& error: flushResponse.Errors) {
+                UNIT_ASSERT_VALUES_EQUAL_C(
+                    E_REJECTED,
+                    error.GetCode(),
+                    FormatError(error));
+            }
+        }
+
+        RunOnExecutor(
+            executor,
+            [&]
+            {
+                for (const auto host: {ddiskHost, THostIndex(1)}) {
+                    const auto& hostStat =
+                        dbg->GetOracle()->GetHostStatistics(host);
+                    const auto errorsInfo =
+                        hostStat.GetErrorsInfo(TInstant::Now());
+                    UNIT_ASSERT_VALUES_EQUAL(
+                        0,
+                        hostStat.InflightCount(EOperation::Flush));
+                    UNIT_ASSERT_VALUES_EQUAL(
+                        0,
+                        hostStat.InflightCount(EOperation::FlushCrossNode));
+                    UNIT_ASSERT_VALUES_EQUAL(
+                        0,
+                        errorsInfo.ConsecutiveErrorCount);
+                    UNIT_ASSERT_VALUES_EQUAL(
+                        0,
+                        errorsInfo.ConsecutiveSuccessCount);
+                }
+                return true;
+            })
+            .GetValue(WaitTimeout);
+    }
+
     Y_UNIT_TEST_F(
         ShouldUpdateBothHostsStatForCrossNodeFlushWhenSuccess,
         TDBGFixture)

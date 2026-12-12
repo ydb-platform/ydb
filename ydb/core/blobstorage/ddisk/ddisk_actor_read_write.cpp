@@ -337,7 +337,15 @@ namespace NKikimr::NDDisk {
                 --chunk->ChunkRefPins;
             }
             if (sync) {
-                SyncSourceCookies.erase(sync->SourceCookie);
+                const auto active = ActiveSyncRanges.find({tabletId, vChunkIndex});
+                Y_ABORT_UNLESS(active != ActiveSyncRanges.end());
+                for (const auto [begin, end] : sync->DestinationRanges) {
+                    active->second.Subtract(begin, end);
+                }
+                if (active->second.IsEmpty()) {
+                    ActiveSyncRanges.erase(active);
+                }
+                ForgetSyncSource(sync->SourceCookie);
                 SyncsInFlight.erase(sync->Id);
                 *Counters.Interface.Sync.BytesInFlight -= sync->RequestedBytes;
             }
@@ -393,7 +401,7 @@ namespace NKikimr::NDDisk {
                         co_await NonCancellable(waiter);
                     }
 
-                    SyncSourceCookies.erase(std::exchange(sync->SourceCookie, 0));
+                    ForgetSyncSource(std::exchange(sync->SourceCookie, 0));
                     if (!sync->SourceResult) {
                         valid(status, error);
                         break;

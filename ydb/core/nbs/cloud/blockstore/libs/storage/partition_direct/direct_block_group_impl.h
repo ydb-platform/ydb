@@ -275,6 +275,7 @@ private:
         THostIndex pbufferHostIndex,
         THostIndex ddiskHostIndex,
         TDuration executionTime,
+        NKikimrBlobStorage::NDDisk::TReplyStatus_E responseStatus,
         const TVector<NProto::TError>& errors);
 
     void Thinking();

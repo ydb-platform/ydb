@@ -45,11 +45,11 @@ or I/O. The existing 1 MiB data-copier request fits this limit. Configurable
 clients must split larger writes. Frames use the actor runtime's shared TLS
 allocator, without a DDisk-owned frame cache.
 
-Callers guarantee at most one active Sync for any given block set, disjoint active
-data ranges, and exclusion of ordinary writes from reads and Sync. Syncs over
-disjoint block sets may run concurrently. DDisk does not implement an admission
-protocol for these guarantees. Disjoint writers can share an integrity
-pair; metadata ownership serializes their modifications. A read's captured
+Callers keep ordinary writes disjoint from active reads, other writes, and
+Syncs. DDisk rejects a Sync or retry whose destination overlaps an active
+Sync on the same tablet and virtual chunk. Syncs over disjoint destination
+ranges may run concurrently. Disjoint writers can share an integrity pair.
+Metadata ownership serializes their modifications. A read's captured
 checksums and hole information remain valid across neighboring metadata changes.
 
 Read, Write, and Sync move their reply route, credentials, payload, and checksums
@@ -154,20 +154,24 @@ transformation end the request before any data is admitted; the PDisk fallback
 uses the same flow through actor-side raw I/O. Critical overload retries and
 accepted-I/O drain apply to the load and to both writes.
 
-Sync validates the complete request before I/O and launches `ExecuteDataWrite`,
-whose loop runs over segments in input order and pieces in increasing offset
-order. Each piece is at most 512 KiB. The loop awaits and validates one source
-payload, allocates only for a valid source reply, performs the destination write,
-whose pair ownership is the admission point, and starts the next source only after the current
-destination operations retire. No slot scheduler, admission queue, prefetch,
+Sync validates the complete request before I/O. An overlap rejection returns
+`BUSY` for the whole request with zero segment results. An accepted Sync
+reserves all its destination ranges through completion, including the mapping
+commit, and launches `ExecuteDataWrite`. The loop runs over segments in input
+order and pieces in increasing offset order. Each piece is at most 512 KiB.
+The loop waits up to 30 seconds for a source reply, validates the payload,
+and allocates resources only for a valid reply. It performs the destination
+write and starts the next source read after the current destination operations
+retire. No slot scheduler, admission queue, prefetch,
 per-slot subscription, or checksum-flush coroutine is needed. Bounded
 cooperative yielding prevents inline progress from monopolizing the actor.
-Fresh source cookies identify the owning Sync and expected event kind; stale
-replies are ignored, and wrong-kind replies preserve the valid route.
+Fresh source cookies identify the owning Sync and expected event kind. A source
+read timeout fails the piece and removes its reply route. Late replies for that
+route are ignored. A reply of the wrong kind leaves an active route in place.
 
-Results remain one per original segment in input order. A piece failure skips
-the rest of that segment and preserves completed writes; later segments proceed
-while the actor remains healthy. Data, metadata, and session failures retain
+An accepted request returns one result per original segment in input order. A
+piece failure skips the rest of that segment and preserves completed writes.
+Later segments proceed while the actor remains healthy. Data, metadata, and session failures retain
 their error precedence. Broken and Stopping abandon pending remote replies,
 prevent new destination work, and drain accepted local branches. The final reply
 also preserves the mapping-commit gate, including errors behind an unrelated

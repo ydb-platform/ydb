@@ -1,5 +1,7 @@
 #include "controller_impl.h"
 
+#include <ydb/public/sdk/cpp/src/library/persqueue/topic_parser_public/topic_parser.h>
+
 #include <util/generic/guid.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
@@ -51,7 +53,11 @@ public:
             return true;
         }
 
-        target->SetStreamName(CreateGuidAsString());
+        // For a topic target the source stream is the replication consumer.
+        // Keep both persisted names identical for describe and source cleanup.
+        const auto& config = Replication->GetConfig();
+        target->SetStreamName(target->GetKind() == TReplication::ETargetKind::Topic && config.HasConsumerName()
+            ? TString(NPersQueue::ConvertNewConsumerName(config.GetConsumerName())) : CreateGuidAsString());
 
         target->SetStreamConsumerName(target->BuildStreamConsumerName());
 

@@ -193,8 +193,13 @@ message TReplicationConfig {
         // Topics under the roots follow too. Set with Enabled when EnableTopicReplication is on.
         optional bool FollowTopics = 2;
     }
-    // 14 and 15 are claimed by the seeded-bootstrap and link plans.
+    // 15 is claimed by the link plan.
     optional TSchemaSync SchemaSync = 16;
+
+    // Replication creates and owns this source consumer (in the source topic
+    // or a table's CDC stream). If omitted, use the target's default name.
+    // Immutable after CREATE.
+    optional string ConsumerName = 14;
 
     reserved 6; // InitialSync
 }

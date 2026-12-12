@@ -26,6 +26,7 @@ PEERDIR(
     ydb/library/yql/public/ydb_issue
     ydb/public/api/protos
     ydb/public/sdk/cpp/src/client/proto
+    ydb/public/sdk/cpp/src/library/persqueue/topic_parser_public
     ydb/services/metadata
     yql/essentials/public/issue
     library/cpp/json

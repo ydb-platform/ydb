@@ -408,6 +408,30 @@ class TController::TTxSchemaChangeReport: public TTxBase {
         return &it->second;
     }
 
+    void AddWorkerToReadyBarrier(
+            const TWorkerId& id,
+            TSchemaBarrier& barrier,
+            const NKikimrReplication::TEvSchemaChangeReport& record,
+            NIceDb::TNiceDb& db,
+            const TActorContext& ctx)
+    {
+        if (!barrier.IsDestinationSchemaReady() || barrier.ExpectedWorkers.contains(id) || !Self->IsReadingWorker(id)) {
+            return;
+        }
+
+        YDB_LOG_NOTICE_CTX(ctx, "Add worker to ready schema barrier",
+            {"worker", id});
+        barrier.ExpectedWorkers.insert(id);
+        barrier.ReportedWorkers.insert(id);
+        barrier.WorkerOffsets[id] = record.GetOffset();
+        SaveSchemaBarrierWorker(db, id);
+        db.Table<Schema::SchemaBarrierWorkers>()
+            .Key(id.ReplicationId(), id.TargetId(), id.WorkerId())
+            .Update(
+                NIceDb::TUpdate<Schema::SchemaBarrierWorkers::Reported>(true),
+                NIceDb::TUpdate<Schema::SchemaBarrierWorkers::Offset>(record.GetOffset()));
+    }
+
     void FailBarrier(
             TSchemaBarrier& barrier,
             const std::pair<ui64, ui64>& key,
@@ -734,6 +758,10 @@ class TController::TTxSchemaChangeReport: public TTxBase {
     {
         const auto& schema = record.GetSchema();
         const auto relation = CompareSchemaChanges(schema, barrier.Schema);
+        if (relation == ESchemaChangeRelation::Same && GetSchemaReportStage(record) != ESchemaReportStage::Completed) {
+            AddWorkerToReadyBarrier(id, barrier, record, db, ctx);
+        }
+
         if (relation == ESchemaChangeRelation::Same && barrier.ExpectedWorkers.contains(id)) {
             if (schema.HasIndexes()) {
                 barrier.IndexMetadataWorkers.insert(id);

@@ -458,6 +458,7 @@ message TEvNodeConfigInvokeOnRoot {
         TQueryBridgeRollbackStatus QueryBridgeRollbackStatus = 32;
         TRollbackBridge RollbackBridge = 33;
         TDataCenterStates ApplyDataCenterStates = 34;
+        TReplaceStorageConfig ValidateStorageConfig = 35;
     }
 }
 

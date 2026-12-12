@@ -245,7 +245,8 @@ protected:
         auto *self = Self();
         auto& record = ev->Get()->Record;
         switch (State) {
-            case EState::GET_INTERFACE_VERSION:
+            case EState::GET_INTERFACE_VERSION: {
+                ui32 interfaceVersion = 0;
                 if (!record.HasResponse()) {
                     // strange, but ok
                 } else if (const auto& response = record.GetResponse(); !response.GetSuccess()) {
@@ -253,9 +254,13 @@ protected:
                 } else if (response.StatusSize() != 1) {
                     // unexpected number of response statuses (?)
                 } else {
-                    InterfaceVersion = response.GetStatus(0).GetInterfaceVersion();
+                    interfaceVersion = response.GetStatus(0).GetInterfaceVersion();
                 }
-                if (InterfaceVersion >= BSC_INTERFACE_REPLACE_CONFIG) {
+                if (IsMainConfigDryRun() && interfaceVersion < BSC_INTERFACE_REPLACE_CONFIG_DRY_RUN) {
+                    return self->Reply(Ydb::StatusIds::PRECONDITION_FAILED, "BlobStorageController is too old for main config dry runs",
+                        NKikimrIssues::TIssuesIds::DEFAULT_ERROR, self->ActorContext());
+                }
+                if (interfaceVersion >= BSC_INTERFACE_REPLACE_CONFIG) {
                     // ask to replace/fetch config if needed
                     auto ev = self->ProcessControllerQuery();
                     NTabletPipe::SendData(self->SelfId(), BSCPipeClient, ev.release(), 0, TBase::Span_.GetTraceId());
@@ -270,6 +275,7 @@ protected:
                     State = EState::GENERIC_OPERATION;
                 }
                 return;
+            }
 
             case EState::GENERIC_OPERATION: {
                 auto status = PullStatus(record);
@@ -348,9 +354,10 @@ protected:
                 TResultRecord result;
                 self->ReplyWithResult(Ydb::StatusIds::SUCCESS, result, self->ActorContext());
             } else {
-                const auto status = record.GetDisabledConfigV2()
-                    ? Ydb::StatusIds::UNSUPPORTED
-                    : Ydb::StatusIds::INTERNAL_ERROR;
+                auto status = Ydb::StatusIds::INTERNAL_ERROR;
+                if (record.GetDisabledConfigV2()) {
+                    status = IsMainConfigDryRun() ? Ydb::StatusIds::PRECONDITION_FAILED : Ydb::StatusIds::UNSUPPORTED;
+                }
                 self->Reply(status, TStringBuilder() << "failed to replace configuration: "
                     << NKikimrBlobStorage::TEvControllerReplaceConfigResponse::EStatus_Name(record.GetStatus())
                     << ": " << record.GetErrorReason(), NKikimrIssues::TIssuesIds::DEFAULT_ERROR, self->ActorContext());
@@ -465,6 +472,7 @@ protected:
 
     virtual bool ValidateRequest(Ydb::StatusIds::StatusCode& status, NYql::TIssues& issues) = 0;
     virtual std::unique_ptr<IEventBase> ProcessControllerQuery() = 0;
+    virtual bool IsMainConfigDryRun() const { return false; }
 
     const TDerived *Self() const { return static_cast<const TDerived*>(this); }
     TDerived *Self() { return static_cast<TDerived*>(this); }
@@ -478,7 +486,6 @@ private:
 
     EState State = EState::UNKNOWN;
     TActorId BSCPipeClient;
-    ui32 InterfaceVersion = 0;
 
 protected:
     bool RequireSelfManagement = false;

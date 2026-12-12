@@ -22,7 +22,7 @@ namespace NKikimr::NBsController {
         void Start();
         void OnConfigCommit();
         void Stop();
-        void ProcessDryRunResponse(bool success, TString errorReason = {});
+        void ProcessDryRunResponse(ui64 requestCookie, bool success, TString errorReason = {});
 
         void Handle(TEvBlobStorage::TEvControllerProposeConfigResponse::TPtr& ev);
         void Handle(TEvBlobStorage::TEvControllerConsoleCommitResponse::TPtr& ev);

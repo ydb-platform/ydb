@@ -422,23 +422,29 @@ config:
     drive: [{path: "SectorMap:1:64", type: ROT}]
   hosts: [{host: "::1", port: 12001, host_config_id: 1}]
 )";
-        std::optional<TString> forwardedYaml;
-        auto observer = runtime.AddObserver<NStorage::TEvNodeConfigInvokeOnRoot>([&](auto& ev) {
-            const auto& record = ev->Get()->Record;
-            if (record.HasReplaceStorageConfig()) {
-                forwardedYaml = record.GetReplaceStorageConfig().GetYAML();
-                auto reply = std::make_unique<NStorage::TEvNodeConfigInvokeOnRootResult>();
-                reply->Record.SetStatus(NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK);
-                runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, reply.release(), 0, ev->Cookie));
-                ev.Reset();
-            }
-        });
-        Dispatched(runtime, [&] {
-            ReplaceConfig(server.GetChannel(), yaml, std::nullopt, std::nullopt, false, false,
-                [](const auto& resp) { UNIT_ASSERT_CHECK_STATUS(resp.operation(), Ydb::StatusIds::SUCCESS); });
-        });
-        UNIT_ASSERT(forwardedYaml);
-        UNIT_ASSERT_VALUES_EQUAL(*forwardedYaml, yaml);
+        for (bool dryRun : {false, true}) {
+            std::optional<TString> forwardedYaml;
+            bool forwardedValidation = false;
+            auto observer = runtime.AddObserver<NStorage::TEvNodeConfigInvokeOnRoot>([&](auto& ev) {
+                const auto& record = ev->Get()->Record;
+                if (record.HasReplaceStorageConfig() || record.HasValidateStorageConfig()) {
+                    forwardedValidation = record.HasValidateStorageConfig();
+                    const auto& command = forwardedValidation ? record.GetValidateStorageConfig() : record.GetReplaceStorageConfig();
+                    forwardedYaml = command.GetYAML();
+                    auto reply = std::make_unique<NStorage::TEvNodeConfigInvokeOnRootResult>();
+                    reply->Record.SetStatus(NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK);
+                    runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, reply.release(), 0, ev->Cookie));
+                    ev.Reset();
+                }
+            });
+            Dispatched(runtime, [&] {
+                ReplaceConfig(server.GetChannel(), yaml, std::nullopt, std::nullopt, false, dryRun,
+                    [](const auto& resp) { UNIT_ASSERT_CHECK_STATUS(resp.operation(), Ydb::StatusIds::SUCCESS); });
+            });
+            UNIT_ASSERT_VALUES_EQUAL(forwardedValidation, dryRun);
+            UNIT_ASSERT(forwardedYaml);
+            UNIT_ASSERT_VALUES_EQUAL(*forwardedYaml, yaml);
+        }
     }
 
     Y_UNIT_TEST(ReplaceConfigRejectsInvalidConfigSection) {
@@ -459,6 +465,9 @@ config:
 metadata: {kind: MainConfig}
 config: {log_config: {default_level: 5}}
 )";
+        ReplaceConfig(server.GetChannel(), yaml, std::nullopt, std::nullopt, false, /*dryRun=*/true,
+            [](const auto& resp) { UNIT_ASSERT_CHECK_STATUS(resp.operation(), Ydb::StatusIds::PRECONDITION_FAILED); },
+            /*bypassChecks=*/true);
         ReplaceConfig(server.GetChannel(), yaml, std::nullopt, std::nullopt, false, false,
             [](const auto& resp) { UNIT_ASSERT_CHECK_STATUS(resp.operation(), Ydb::StatusIds::UNSUPPORTED); },
             /*bypassChecks=*/true);
@@ -1186,6 +1195,65 @@ config:
         }
     };
 
+    Y_UNIT_TEST(DryRunRequiresControllerSupport) {
+        TRaceServer server;
+        auto& runtime = *server.GetRuntime();
+        const TString yaml = TStringBuilder()
+            << "metadata: {kind: MainConfig, cluster: '', version: 1}\nconfig:\n"
+            << HostsYaml(runtime);
+
+        bool sentReplacement = false;
+        bool sentGenericMutation = false;
+        auto replace = runtime.AddObserver<TEvBlobStorage::TEvControllerReplaceConfigRequest>([&](auto&) {
+            sentReplacement = true;
+        });
+        auto generic = runtime.AddObserver<TEvBlobStorage::TEvControllerConfigRequest>([&](auto& ev) {
+            for (const auto& command : ev->Get()->Record.GetRequest().GetCommand()) {
+                sentGenericMutation |= command.HasDefineHostConfig() || command.HasDefineBox();
+            }
+        });
+        for (ui32 version : {0u, 6u}) {
+            auto handshake = runtime.AddObserver<TEvBlobStorage::TEvControllerConfigResponse>([&](auto& ev) {
+                for (auto& status : *ev->Get()->Record.MutableResponse()->MutableStatus()) {
+                    if (status.GetInterfaceVersion()) {
+                        status.SetInterfaceVersion(version);
+                    }
+                }
+            });
+            const auto response = Replace(runtime, server, yaml, /*dryRun=*/ true);
+            UNIT_ASSERT_CHECK_STATUS(response.operation(), Ydb::StatusIds::PRECONDITION_FAILED);
+        }
+        UNIT_ASSERT(!sentReplacement);
+        UNIT_ASSERT(!sentGenericMutation);
+    }
+
+    Y_UNIT_TEST(DryRunDoesNotEnableConfigV2) {
+        TRaceServer server;
+        auto& runtime = *server.GetRuntime();
+        const TString yaml = TStringBuilder()
+            << "metadata: {kind: MainConfig, cluster: '', version: 1}\nconfig:\n"
+            << "  feature_flags: {switch_to_config_v2: true}\n"
+            << HostsYaml(runtime);
+        const auto initial = Fetch(runtime, server);
+        UNIT_ASSERT_CHECK_STATUS(initial.operation(), Ydb::StatusIds::UNSUPPORTED);
+
+        const auto staleYaml = NYamlConfig::ReplaceMetadata(yaml, NYamlConfig::TMainMetadata{.Version = 0, .Cluster = ""});
+        const auto stale = Replace(runtime, server, staleYaml, /*dryRun=*/ true);
+        UNIT_ASSERT_C(stale.operation().status() != Ydb::StatusIds::SUCCESS, stale.operation().DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(stale.operation().DebugString(), "version mismatch");
+
+        const auto checked = Replace(runtime, server, yaml, /*dryRun=*/ true);
+        UNIT_ASSERT_CHECK_STATUS(checked.operation(), Ydb::StatusIds::SUCCESS);
+        const auto after = Fetch(runtime, server);
+        UNIT_ASSERT_CHECK_STATUS(after.operation(), Ydb::StatusIds::UNSUPPORTED);
+
+        const auto applied = Replace(runtime, server, yaml);
+        UNIT_ASSERT_CHECK_STATUS(applied.operation(), Ydb::StatusIds::SUCCESS);
+        const auto stored = FetchMainConfig(runtime, server);
+        UNIT_ASSERT(stored);
+        UNIT_ASSERT_VALUES_EQUAL(*stored, yaml);
+    }
+
     // The reply of Console validating the main YAML for BSC is held until the replacement times out. It says then that
     // the YAML is not valid; BSC has no request for it any more and must drop the reply, then serve the next request.
     Y_UNIT_TEST(LateConsoleValidationReplyIsDropped) {
@@ -1373,6 +1441,80 @@ config:
         const auto mainConfig = FetchMainConfig(runtime, server);
         UNIT_ASSERT(mainConfig);
         UNIT_ASSERT_C(mainConfig->Contains("replacement-a"), *mainConfig);
+    }
+
+    Y_UNIT_TEST(LateControllerRollbackReplyIsDropped) {
+        TRaceServer server;
+        auto& runtime = *server.GetRuntime();
+        const auto makeYaml = [&](ui32 version, ui32 extraDrives) -> TString {
+            auto hosts = HostsYaml(runtime);
+            hosts.insert(hosts.find("  hosts:"), ExtraDrives(extraDrives));
+            return TStringBuilder() << "metadata: {kind: MainConfig, cluster: '', version: " << version << "}\nconfig:\n"
+                << "  feature_flags: {switch_to_config_v2: true}\n"
+                << hosts;
+        };
+        const auto initial = Replace(runtime, server, makeYaml(1, 0));
+        UNIT_ASSERT_CHECK_STATUS(initial.operation(), Ydb::StatusIds::SUCCESS);
+        const auto original = FetchMainConfig(runtime, server);
+        UNIT_ASSERT(original);
+
+        TActorId consolePipe;
+        std::optional<ui64> rollbackCookie;
+        TAutoPtr<IEventHandle> heldRollback;
+        bool consoleRecovered = false;
+        auto observer = runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->Type == TEvBlobStorage::EvControllerValidateConfigRequest && ev->GetTypeRewrite() == TEvTabletPipe::EvSend) {
+                consolePipe = ev->GetRecipientRewrite();
+            } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvControllerProposeConfigResponse) {
+                consoleRecovered = true;
+            } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvControllerConfigRequest &&
+                    ev->Get<TEvBlobStorage::TEvControllerConfigRequest>()->Record.GetRequest().GetRollback()) {
+                rollbackCookie = ev->Cookie;
+            } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvControllerConfigResponse &&
+                    rollbackCookie && ev->Cookie == *rollbackCookie && ev->Sender == ev->GetRecipientRewrite()) {
+                heldRollback = ev;
+                return TTestActorRuntime::EEventAction::DROP;
+            }
+            return TTestActorRuntime::EEventAction::PROCESS;
+        });
+        const auto replacement = makeYaml(2, 1);
+        Ydb::Config::ReplaceConfigResponse dryRunResponse;
+        TAsyncCall dryRun([&] {
+            auto stub = Ydb::Config::V1::ConfigService::NewStub(server.GetChannel());
+            Ydb::Config::ReplaceConfigRequest request;
+            request.set_replace(replacement);
+            request.set_dry_run(true);
+            grpc::ClientContext ctx;
+            AdjustCtxForDB(ctx);
+            ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(60));
+            stub->ReplaceConfig(&ctx, request, &dryRunResponse);
+        });
+        WaitFor(runtime, [&] { return bool(heldRollback); });
+        UNIT_ASSERT(consolePipe);
+        TAutoPtr<IEventHandle> staleRollback(heldRollback.Release());
+        consoleRecovered = false;
+        runtime.Send(new IEventHandle(consolePipe, runtime.AllocateEdgeActor(), new TEvents::TEvPoisonPill));
+        dryRun.Wait(runtime);
+        UNIT_ASSERT_CHECK_STATUS(dryRunResponse.operation(), Ydb::StatusIds::INTERNAL_ERROR);
+        UNIT_ASSERT_STRING_CONTAINS(dryRunResponse.operation().DebugString(), "connection to Console tablet terminated");
+        WaitFor(runtime, [&] { return consoleRecovered; });
+
+        Ydb::Config::ReplaceConfigResponse replaceResponse;
+        auto replace = ReplaceAsync(server, replacement, replaceResponse);
+        WaitFor(runtime, [&] { return bool(heldRollback); });
+        runtime.SetObserverFunc(observer);
+        auto *stale = staleRollback->Get<TEvBlobStorage::TEvControllerConfigResponse>()->Record.MutableResponse();
+        stale->SetRollbackSuccess(false);
+        stale->SetErrorDescription("stale rollback rejection");
+        runtime.Send(staleRollback.Release());
+        const auto beforeRelease = FetchMainConfig(runtime, server);
+        runtime.Send(heldRollback.Release());
+        replace->Wait(runtime);
+
+        UNIT_ASSERT_VALUES_EQUAL(*original, beforeRelease.value_or(""));
+        UNIT_ASSERT_CHECK_STATUS(replaceResponse.operation(), Ydb::StatusIds::SUCCESS);
+        const auto after = FetchMainConfig(runtime, server);
+        UNIT_ASSERT_VALUES_EQUAL(replacement, after.value_or(""));
     }
 
 }

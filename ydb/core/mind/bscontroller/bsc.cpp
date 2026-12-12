@@ -893,7 +893,7 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerConfigResponse:
                         {"marker", "BSC38"});
                     return;
                 }
-                ConsoleInteraction->ProcessDryRunResponse(rollbackSuccess, std::move(errorReason));
+                ConsoleInteraction->ProcessDryRunResponse(req.Cookie, rollbackSuccess, std::move(errorReason));
                 break;
         }
 

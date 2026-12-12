@@ -3652,6 +3652,10 @@ message TBridgeConfig {
     repeated TPile Piles = 1;
     // Opt in to ordinary mirror-3-dc pools alongside bridged pools. Activation is irreversible.
     optional bool EnableNonUniformStorage = 2 [default = false];
+    // Let tablets in synchronized piles confirm their short leases within the local pile. Activation requires every node
+    // to support it from then on, even when disabled later. Taking a pile out of SYNCHRONIZED, and disabling, wait up to
+    // about 2 s for the pile lease to run out.
+    optional bool EnableLocalLeaseConfirmation = 3 [default = false];
 }
 
 message TLabel {

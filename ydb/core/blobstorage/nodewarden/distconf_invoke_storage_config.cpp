@@ -899,15 +899,19 @@ namespace NKikimr::NStorage {
         NTabletPipe::SendData(SelfId(), ControllerPipeId, request.release());
     }
 
-    void TInvokeRequestHandlerActor::YieldIfValidatingReplace() const {
-        if (WaitingForConfigValidation && ControllerOp == EControllerOp::OTHER && Self->ShouldYieldToFailover(SelfId())) {
+    void TInvokeRequestHandlerActor::HandleFailoverQueued() const {
+        if (OnLeasesRetired && Self->IsFailoverQueuedBehind(SelfId())) {
+            // the operation of any kind waiting out pile leases has proposed nothing, and the failover has to wait too
+            throw TExRace() << "Waiting out pile leases interrupted by bridge failover";
+        } else if (Self->ShouldYieldToFailover(SelfId()) && WaitingForConfigValidation &&
+                ControllerOp == EControllerOp::OTHER) {
             throw TExRace() << "Config validation interrupted by bridge failover";
         }
     }
 
     void TInvokeRequestHandlerActor::ConnectToController() {
         WaitingForConfigValidation = true;
-        YieldIfValidatingReplace();
+        HandleFailoverQueued();
         TActivationContext::Schedule(TDuration::Minutes(10), new IEventHandle(TEvents::TSystem::Wakeup, 0,
             SelfId(), {}, nullptr, ConfigValidationTimeoutCookie));
         ControllerPipeId = Register(NTabletPipe::CreateClient(SelfId(), MakeBSControllerID(),

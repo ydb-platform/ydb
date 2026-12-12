@@ -507,6 +507,15 @@ namespace NKikimr::NStorage {
             {"marker", "NWDC32"},
             {"cookie", ev->Cookie},
             {"numItemsRead", msg.MetadataPerPath.size()});
+
+        // the node refuses the beats of the roots of the configs older than the ones found before it reports them, and
+        // even when the records of the drives get dropped at start (see distconf_lease.cpp)
+        for (const auto& item : msg.MetadataPerPath) {
+            const auto& m = std::get<1>(item);
+            LoadedConfigGeneration = Max(LoadedConfigGeneration, m.GetCommittedStorageConfig().GetGeneration(),
+                m.GetProposedStorageConfig().GetGeneration());
+        }
+
         if (ev->Cookie) {
             if (const auto it = ScatterTasks.find(ev->Cookie); it != ScatterTasks.end()
                     && !it->second.LocalContributionExpired) {

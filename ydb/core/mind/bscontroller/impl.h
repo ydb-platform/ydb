@@ -2546,6 +2546,26 @@ private:
     // stop relying on them when all their parts are synced, the ones of ordinary pools lose their other parts
     TRetriableStep BridgeGroupModesStep{TEvPrivate::EvRetryBridgeGroupModes};
     bool BridgeGroupModesCheckScheduled = false;
+    // local lease confirmations of the bridged group are retired by blocking BridgeGroupFenceTabletId in it up to its
+    // generation before its parts stop getting tablet blocks (see NBridge::MaxLocalLease)
+    struct TLocalLeaseFence {
+        ui32 Generation = 0;
+        ui32 Pending = 0; // replies awaited
+        bool Queued = false; // in LocalLeaseFenceQueue
+        bool Failed = false;
+        bool Done = false;
+        TMonotonic RetryAt; // of the failed one
+    };
+    THashMap<TGroupId, TLocalLeaseFence> LocalLeaseFences;
+    std::deque<TGroupId> LocalLeaseFenceQueue;
+    size_t LocalLeaseFencesInFlight = 0; // groups with Pending
+    bool LocalLeaseFencesDone = false; // some group has got its fence since the last check
+    static constexpr size_t MaxLocalLeaseFencesInFlight = 64;
+    bool AreLocalLeasesFenced(TConfigState& state, const TGroupInfo& group);
+    void SendQueuedLocalLeaseFences();
+    void ForgetLocalLeaseFences();
+    size_t SendLocalLeaseFence(TActorId sender, const TGroupInfo& group, ui64 cookie) const;
+    void Handle(TEvBlobStorage::TEvBlockResult::TPtr ev);
     void CheckBridgeGroupModes();
     void OnBridgeGroupModesStepDone(bool failed, bool recheckLater);
     void HandleRetryBridgeGroupModes();

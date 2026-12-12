@@ -1102,6 +1102,203 @@ Y_UNIT_TEST_SUITE(TDistconfNodeRoleTest) {
         }
     }
 
+    // grants of local lease confirmation are issued when it gets enabled and kept while nothing changes; the pile getting
+    // synchronized again gets the new one trusting the group states made since BSC reset its parts; disabling takes
+    // them away, but not the feature level
+    Y_UNIT_TEST(LocalLeaseGrants) {
+        using TState = NKikimrBridge::TClusterState;
+        auto config = MakeTwoPileBridgedConfig("pile0", "pile1");
+        NKikimrConfig::TBridgeConfig bridge;
+        bridge.AddPiles()->SetName("pile0");
+        bridge.AddPiles()->SetName("pile1");
+        const auto a = TBridgePileId::FromPileIndex(0);
+        const auto b = TBridgePileId::FromPileIndex(1);
+        auto commit = [&](const std::function<void(NKikimrBlobStorage::TStorageConfig&)>& change = {}) {
+            auto next = config;
+            if (change) {
+                change(next);
+            }
+            bool listChanged = false;
+            auto error = NStorage::UpdatePileRegistry(bridge, &next, &bridge, &bridge, &listChanged);
+            UNIT_ASSERT_C(!error, *error);
+            next.SetGeneration(config.GetGeneration() + 1);
+            error = NStorage::TDistributedConfigKeeper::TransformConfigBeforeCommit(&next, config);
+            UNIT_ASSERT_C(!error, *error);
+            config.Swap(&next);
+        };
+        auto epoch = [&](TBridgePileId pile) {
+            const auto *grant = NBridge::GetLocalLeaseGrant(config, pile);
+            return grant ? grant->GetEpoch() : 0;
+        };
+        auto since = [&](TBridgePileId pile) {
+            const auto *grant = NBridge::GetLocalLeaseGrant(config, pile);
+            UNIT_ASSERT(grant);
+            return grant->GetMinGroupClusterStateGeneration();
+        };
+
+        commit();
+        UNIT_ASSERT(!config.GetClusterStateDetails().HasLocalGetBlock());
+        bridge.SetEnableLocalLeaseConfirmation(true);
+        commit();
+        const ui32 first = config.GetGeneration();
+        UNIT_ASSERT_VALUES_EQUAL(epoch(a), first);
+        UNIT_ASSERT_VALUES_EQUAL(epoch(b), first);
+        // when the piles have become synchronized is not known, BSC renews the group states made before
+        UNIT_ASSERT_VALUES_EQUAL(since(b), config.GetClusterState().GetGeneration());
+        UNIT_ASSERT_VALUES_EQUAL(NStorage::GetRequiredBridgeFeatureLevel(config), ui32(NStorage::BridgeFeatureLevelLocalLeases));
+        commit();
+        UNIT_ASSERT_VALUES_EQUAL(epoch(a), first);
+        UNIT_ASSERT_VALUES_EQUAL(epoch(b), first);
+
+        // the pile is out of data quorum, then it gets synced from the cluster state generation BSC resets its parts in
+        commit([](auto& next) { next.MutableClusterState()->SetPerPileState(1, TState::SUSPENDED); });
+        UNIT_ASSERT_VALUES_EQUAL(epoch(a), first);
+        UNIT_ASSERT_VALUES_EQUAL(epoch(b), 0);
+        ui64 unsyncedGeneration = 0;
+        commit([&](auto& next) {
+            next.MutableClusterState()->SetPerPileState(1, TState::NOT_SYNCHRONIZED_2);
+            unsyncedGeneration = next.GetClusterState().GetGeneration() + 1;
+            auto *pss = next.MutableClusterStateDetails()->AddPileSyncState();
+            b.CopyToProto(pss, &NKikimrBridge::TClusterStateDetails::TPileSyncState::SetBridgePileId);
+            pss->SetBecameUnsyncedGeneration(unsyncedGeneration);
+            pss->SetUnsyncedBSC(true);
+        });
+        UNIT_ASSERT_VALUES_EQUAL(config.GetClusterState().GetGeneration(), unsyncedGeneration);
+        UNIT_ASSERT_VALUES_EQUAL(epoch(b), 0);
+        commit([](auto& next) { next.MutableClusterStateDetails()->MutablePileSyncState(0)->SetUnsyncedBSC(false); });
+        UNIT_ASSERT_EQUAL(config.GetClusterState().GetPerPileState(1), TState::SYNCHRONIZED);
+        UNIT_ASSERT_VALUES_EQUAL(epoch(a), first);
+        UNIT_ASSERT_VALUES_EQUAL(epoch(b), config.GetGeneration());
+        UNIT_ASSERT_VALUES_EQUAL(since(b), unsyncedGeneration);
+        UNIT_ASSERT(unsyncedGeneration < config.GetClusterState().GetGeneration());
+
+        // the grant is kept as long as its pile stays synchronized, whatever else changes
+        const ui32 rejoined = epoch(b);
+        commit([](auto& next) {
+            next.MutableBlobStorageConfig()->MutableServiceSet()->MutableGroups(0)->MutableBridgeGroupState()
+                ->MutablePile(1)->SetGroupId(3);
+        });
+        UNIT_ASSERT_VALUES_EQUAL(epoch(a), first);
+        UNIT_ASSERT_VALUES_EQUAL(epoch(b), rejoined);
+        UNIT_ASSERT_VALUES_EQUAL(since(b), unsyncedGeneration);
+        commit([](auto& next) {
+            next.MutableBlobStorageConfig()->MutableServiceSet()->MutableGroups(0)->MutableBridgeGroupState()
+                ->MutablePile(1)->SetGroupId(2);
+        });
+        UNIT_ASSERT_VALUES_EQUAL(epoch(b), rejoined);
+
+        bridge.SetEnableLocalLeaseConfirmation(false);
+        commit();
+        UNIT_ASSERT(!config.GetClusterStateDetails().HasLocalGetBlock());
+        UNIT_ASSERT_VALUES_EQUAL(NStorage::GetRequiredBridgeFeatureLevel(config), ui32(NStorage::BridgeFeatureLevelLocalLeases));
+        auto lowered = config;
+        lowered.MutableClusterStateDetails()->MutablePileRegistry()->SetRequiredFeatureLevel(NStorage::BridgeFeatureLevelHotStandby);
+        lowered.SetGeneration(config.GetGeneration() + 1);
+        NStorage::TDistributedConfigKeeper::UpdateFingerprint(&lowered);
+        auto error = NStorage::ValidateConfigUpdate(config, lowered);
+        UNIT_ASSERT(error);
+        UNIT_ASSERT_STRING_CONTAINS(*error, "can't be lowered");
+        lowered.MutableClusterStateDetails()->MutableLocalGetBlock();
+        NStorage::TDistributedConfigKeeper::UpdateFingerprint(&lowered);
+        error = NStorage::ValidateConfig(lowered);
+        UNIT_ASSERT(error);
+        UNIT_ASSERT_STRING_CONTAINS(*error, "local lease confirmation requires");
+    }
+
+    // the beats count acks of nodes, with every drive of the node, the same way proposals count drives
+    Y_UNIT_TEST(DiskQuorumLayoutCountsNodes) {
+        const auto config = MakeTwoPileBridgedConfig("pile0", "pile1");
+        NKikimrConfig::TBridgeConfig bridge;
+        bridge.AddPiles()->SetName("pile0");
+        bridge.AddPiles()->SetName("pile1");
+        const auto nwConfig = MakeNodeWardenConfig(config, &bridge);
+        const auto a = TBridgePileId::FromPileIndex(0);
+        const auto b = TBridgePileId::FromPileIndex(1);
+        const NStorage::TDiskQuorumLayout layout(config, TBridgePileId(), *nwConfig);
+        UNIT_ASSERT_EQUAL(layout.GetPiles(), (std::vector<TBridgePileId>{a, b}));
+        // pile0 has three drives on node 1 and one on node 4, pile1 has one on node 3 and none on node 2
+        for (ui32 mask = 0; mask < 16; ++mask) {
+            auto has = [&](ui32 nodeId) { return mask >> (nodeId - 1) & 1; };
+            auto counts = layout.MakeCounts();
+            std::vector<NStorage::TSuccessfulDisk> disks;
+            for (ui32 nodeId = 1; nodeId <= 4; ++nodeId) {
+                if (has(nodeId)) {
+                    layout.AddNode(nodeId, counts);
+                }
+            }
+            NStorage::EnumerateConfigDrives(config, 0, [&](const auto& node, const auto& drive) {
+                if (has(node.GetNodeId())) {
+                    disks.emplace_back(NStorage::TNodeIdentifier(node), drive.GetPath(), std::nullopt);
+                }
+            });
+            const TString subset = TStringBuilder() << "mask# " << mask;
+            UNIT_ASSERT_VALUES_EQUAL_C(layout.HasQuorum(counts), has(1) && has(3), subset);
+            UNIT_ASSERT_VALUES_EQUAL_C(NStorage::HasDiskQuorum(config, disks, TBridgePileId(), *nwConfig, nullptr, ""),
+                has(1) && has(3), subset);
+            UNIT_ASSERT_VALUES_EQUAL_C(layout.HasQuorum(counts, a), bool(has(1)), subset);
+            UNIT_ASSERT_VALUES_EQUAL_C(layout.HasQuorum(counts, b), bool(has(3)), subset);
+            UNIT_ASSERT_VALUES_EQUAL_C(NStorage::HasDiskQuorumInAnyPile(config, disks, *nwConfig), has(1) || has(3), subset);
+        }
+        // the node having the proposal persisted on one of its drives only doesn't make the quorum its ack makes
+        std::vector<NStorage::TSuccessfulDisk> disks;
+        NStorage::EnumerateConfigDrives(config, 1, [&](const auto& node, const auto& drive) {
+            if (disks.empty()) {
+                disks.emplace_back(NStorage::TNodeIdentifier(node), drive.GetPath(), std::nullopt);
+            }
+        });
+        UNIT_ASSERT(!NStorage::HasDiskQuorumInAnyPile(config, disks, *nwConfig));
+    }
+
+    // the new layout of drives lets the proposal get the quorum from the nodes having acknowledged no beat confirmed by the
+    // quorum of the current one, so it needs the quorum of the current layout too while there are grants
+    Y_UNIT_TEST(PileLeasesNeedQuorumOfCurrentLayout) {
+        // nodes 1-8 in datacenters of their own; the drives of the current config are on nodes 1-5, of the new one on 4-8
+        auto withDrivesOn = [](ui32 first, ui32 last) {
+            auto config = MakeStorageConfig(8);
+            auto *box = config.MutableBlobStorageConfig()->MutableDefineBox();
+            for (int i = box->HostSize() - 1; i >= 0; --i) {
+                if (const ui32 nodeId = box->GetHost(i).GetEnforcedNodeId(); nodeId < first || last < nodeId) {
+                    box->MutableHost()->DeleteSubrange(i, 1);
+                }
+            }
+            return config;
+        };
+        const auto current = withDrivesOn(1, 5);
+        const auto next = withDrivesOn(4, 8);
+        const auto nwConfig = MakeNodeWardenConfig(current);
+        auto drivesOf = [&](const auto& config, const std::vector<ui32>& nodeIds) {
+            std::vector<NStorage::TSuccessfulDisk> disks;
+            NStorage::EnumerateConfigDrives(config, 0, [&](const auto& node, const auto& drive) {
+                if (std::ranges::find(nodeIds, node.GetNodeId()) != nodeIds.end()) {
+                    disks.emplace_back(NStorage::TNodeIdentifier(node), drive.GetPath(), std::nullopt);
+                }
+            });
+            return disks;
+        };
+        auto beatQuorum = [&](const std::vector<ui32>& nodeIds) {
+            const NStorage::TDiskQuorumLayout layout(current, TBridgePileId(), *nwConfig);
+            auto counts = layout.MakeCounts();
+            for (const ui32 nodeId : nodeIds) {
+                layout.AddNode(nodeId, counts);
+            }
+            return layout.HasQuorum(counts);
+        };
+        auto pileLeaseQuorum = [&](const std::vector<ui32>& nodeIds) {
+            // the nodes persist the proposal to their drives of the current config too
+            auto disks = drivesOf(current, nodeIds);
+            std::ranges::move(drivesOf(next, nodeIds), std::back_inserter(disks));
+            return NStorage::HasDiskQuorumInAnyPile(current, disks, *nwConfig);
+        };
+
+        UNIT_ASSERT(beatQuorum({1, 2, 3}));
+        auto disks = drivesOf(next, {6, 7, 8});
+        UNIT_ASSERT(NStorage::HasConfigQuorum(next, disks, TBridgePileId(), *nwConfig, &current));
+        UNIT_ASSERT(!pileLeaseQuorum({6, 7, 8}));
+        UNIT_ASSERT(!pileLeaseQuorum({4, 5, 6, 7, 8}));
+        UNIT_ASSERT(pileLeaseQuorum({3, 4, 5, 6}));
+        UNIT_ASSERT(!beatQuorum({4, 5, 6, 7, 8}));
+    }
+
     Y_UNIT_TEST(NonUniformStorageActivationValidation) {
         auto config = MakeTwoPileBridgedConfig("pile0", "pile1");
         NKikimrConfig::TBridgeConfig bridge;
@@ -2315,7 +2512,7 @@ Y_UNIT_TEST_SUITE(TDistconfNodeRoleTest) {
         UNIT_ASSERT_EQUAL(TBridgePileId::FromProto(&registry, &NKikimrBridge::TPileRegistry::GetImplicitPileId),
             TBridgePileId::FromPileIndex(0));
         // nodes of older versions, which don't handle inline piles, neither get the config nor connect
-        UNIT_ASSERT_VALUES_EQUAL(NStorage::GetRequiredBridgeFeatureLevel(config), NStorage::BridgeFeatureLevel);
+        UNIT_ASSERT_VALUES_EQUAL(NStorage::GetRequiredBridgeFeatureLevel(config), ui32(NStorage::BridgeFeatureLevelHotStandby));
 
         // static group becomes an inline pile with bumped generation
         const auto& ss = config.GetBlobStorageConfig().GetServiceSet();

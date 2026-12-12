@@ -58,6 +58,14 @@ namespace NKikimr::NStorage {
         : TEventPB<TEvNodeConfigGather, NKikimrBlobStorage::TEvNodeConfigGather, TEvBlobStorage::EvNodeConfigGather>
     {};
 
+    struct TEvNodeConfigBeat
+        : TEventPB<TEvNodeConfigBeat, NKikimrBlobStorage::TEvNodeConfigBeat, TEvBlobStorage::EvNodeConfigBeat>
+    {};
+
+    struct TEvNodeConfigBeatAck
+        : TEventPB<TEvNodeConfigBeatAck, NKikimrBlobStorage::TEvNodeConfigBeatAck, TEvBlobStorage::EvNodeConfigBeatAck>
+    {};
+
     struct TEvNodeConfigInvokeOnRoot
         : TEventPB<TEvNodeConfigInvokeOnRoot, NKikimrBlobStorage::TEvNodeConfigInvokeOnRoot, TEvBlobStorage::EvNodeConfigInvokeOnRoot>
     {

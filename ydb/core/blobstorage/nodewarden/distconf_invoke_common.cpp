@@ -399,6 +399,11 @@ namespace NKikimr::NStorage {
             }
             auto result = Self->ProcessCollectConfigs(res->MutableCollectConfigs(), std::nullopt, true,
                                                      allowConflictingGenerationAdvance);
+            if (result.RetryAt) {
+                return WaitOutPileLeases(*result.RetryAt, [this, callback, allowConflictingGenerationAdvance] {
+                    CollectConfig(callback, allowConflictingGenerationAdvance);
+                });
+            }
             if (result.ErrorReason || result.IsDistconfDisabledQuorum || !result.RecoveredConfig) {
                 throw TExNoQuorum() << result.ErrorReason.value_or("No recoverable configuration");
             }
@@ -491,6 +496,11 @@ namespace NKikimr::NStorage {
             }
             auto result = Self->ProcessCollectConfigs(res->MutableCollectConfigs(), std::nullopt, true, false,
                                                      &quorumConfig, BridgeFailover);
+            if (result.RetryAt) {
+                return WaitOutPileLeases(*result.RetryAt, [this, quorumConfig, callback] {
+                    CollectBridgeConfig(quorumConfig, callback);
+                });
+            }
             if (result.ErrorReason || !result.RecoveredConfig) {
                 throw TExNoQuorum() << result.ErrorReason.value_or("No recoverable bridge configuration");
             }
@@ -542,6 +552,22 @@ namespace NKikimr::NStorage {
         if (!Self->HasConnectedNodeQuorum(*config)) {
             // we won't be able to have quorum for this configuration if we start proposing now
             throw TExNoQuorum() << "No quorum to start propose/commit configuration";
+        }
+
+        if (!RecoveryProposition && !std::exchange(LeasesRetired, false) && RetirePileLeases(*config)) {
+            auto savedBase = propositionBase ? std::make_optional(*propositionBase) : std::nullopt;
+            OnLeasesRetired = [this, config = *config, mindPrev, savedBase = std::move(savedBase), fromBootstrap,
+                    base = TStorageConfigMeta(*Self->StorageConfig)]() mutable {
+                if (base != TStorageConfigMeta(*Self->StorageConfig)) {
+                    throw TExRace() << "Configuration changed while waiting out pile leases";
+                } else if (Self->IsFailoverQueuedBehind(SelfId())) {
+                    // the end of the wait may come before the notification of the failover queued meanwhile
+                    throw TExRace() << "Waiting out pile leases interrupted by bridge failover";
+                }
+                LeasesRetired = true;
+                StartPropositionImpl(&config, mindPrev, savedBase ? &*savedBase : nullptr, fromBootstrap);
+            };
+            return;
         }
 
         if (const auto *op = std::get_if<TInvokeExternalOperation>(&Query); op && !RecoveryProposition) {
@@ -605,6 +631,61 @@ namespace NKikimr::NStorage {
                 {"proposedConfig", *config});
             throw TExError() << "Config update validation failed: " << *error;
         }
+    }
+
+    bool TInvokeRequestHandlerActor::RetirePileLeases(const NKikimrBlobStorage::TStorageConfig& proposed) {
+        const auto& current = *Self->StorageConfig;
+        const auto& granted = current.GetClusterStateDetails().GetLocalGetBlock().GetPiles();
+        const auto grants = NBridge::MakeLocalLeaseGrants(current, proposed);
+        std::vector<ui64> retiring;
+        for (int i = 0; i < granted.size(); ++i) {
+            const ui32 epoch = granted[i].GetEpoch();
+            if (epoch && (grants.size() <= static_cast<size_t>(i) || grants[i].GetEpoch() != epoch)) {
+                retiring.push_back(Self->GetGrantKey(TBridgePileId::FromPileIndex(i), epoch));
+            }
+        }
+        if (retiring.empty()) {
+            return false;
+        }
+        // the root stops extending them, and the leases from the beats extending them run out; the proposition gets the
+        // quorum ready to be applied then, and nodes accepting it don't stop acknowledging the beats meanwhile
+        for (const ui64 key : retiring) {
+            if (Self->RetiringGrants.insert(key).second) {
+                RetiringGrants.push_back(key);
+            }
+        }
+        const TMonotonic until = Self->GetPileLeaseRetirement(retiring);
+        if (until <= TActivationContext::Monotonic()) {
+            return false;
+        }
+        YDB_LOG_INFO("Operation waits for pile leases of the grants it retires to run out",
+            {"marker", "NWDC94"},
+            {"selfId", SelfId()},
+            {"wait", until - TActivationContext::Monotonic()});
+        if (Self->IsFailoverQueuedBehind(SelfId())) {
+            throw TExRace() << "Waiting out pile leases interrupted by bridge failover";
+        }
+        TActivationContext::Schedule(until, new IEventHandle(TEvPrivate::EvLeasesRetired, 0, SelfId(), {}, nullptr, 0));
+        return true;
+    }
+
+    void TInvokeRequestHandlerActor::WaitOutPileLeases(TMonotonic until, std::function<void()> callback) {
+        // nothing has been proposed yet, so the failover queued meanwhile interrupts the wait (see HandleFailoverQueued)
+        if (Self->IsFailoverQueuedBehind(SelfId())) {
+            throw TExRace() << "Waiting out pile leases interrupted by bridge failover";
+        }
+        OnLeasesRetired = [this, callback = std::move(callback)] {
+            if (Self->IsFailoverQueuedBehind(SelfId())) {
+                // the end of the wait may come before the notification of the failover queued meanwhile
+                throw TExRace() << "Waiting out pile leases interrupted by bridge failover";
+            }
+            callback();
+        };
+        TActivationContext::Schedule(until, new IEventHandle(TEvPrivate::EvLeasesRetired, 0, SelfId(), {}, nullptr, 0));
+    }
+
+    void TInvokeRequestHandlerActor::HandleLeasesRetired() {
+        std::exchange(OnLeasesRetired, {})();
     }
 
     void TInvokeRequestHandlerActor::Handle(TEvPrivate::TEvConfigProposed::TPtr ev) {
@@ -814,6 +895,12 @@ namespace NKikimr::NStorage {
 
         UnsubscribeInterconnect();
 
+        if (!LifetimeToken.expired()) {
+            for (const ui64 key : RetiringGrants) {
+                Self->RetiringGrants.erase(key);
+            }
+        }
+
         TActor::PassAway();
     }
 
@@ -828,7 +915,8 @@ namespace NKikimr::NStorage {
         try {
             STRICT_STFUNC_BODY(
                 cFunc(TEvPrivate::EvExecuteQuery, HandleExecuteQuery);
-                cFunc(TEvPrivate::EvFailoverQueued, YieldIfValidatingReplace);
+                cFunc(TEvPrivate::EvFailoverQueued, HandleFailoverQueued);
+                cFunc(TEvPrivate::EvLeasesRetired, HandleLeasesRetired);
                 hFunc(TEvPrivate::TEvAbortQuery, Handle);
                 hFunc(TEvNodeConfigInvokeOnRootResult, Handle);
                 hFunc(TEvNodeConfigGather, Handle);
@@ -1143,9 +1231,9 @@ namespace NKikimr::NStorage {
         queue.insert(pos, TInvokeOperation{actorId, kind});
         if (start) {
             TActivationContext::Send(new IEventHandle(TEvPrivate::EvExecuteQuery, 0, actorId, {}, nullptr, 0));
-        } else if (!deferExecution && kind == EKind::Failover &&
-                ShouldYieldToFailover(queue.front().ActorId) && queue[1].ActorId == actorId) {
-            if (CurrentProposition) {
+        } else if (!deferExecution && kind == EKind::Failover && IsFailoverQueuedBehind(queue.front().ActorId) &&
+                queue[1].ActorId == actorId) {
+            if (CurrentProposition && ShouldYieldToFailover(queue.front().ActorId)) {
                 const auto& command = std::get<TInvokeExternalOperation>(handler->Query).Command.GetSwitchBridgeClusterState();
                 ExpireScatterTask(CurrentProposition->ScatterCookie, false, &command.GetNewClusterState());
             } else {

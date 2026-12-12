@@ -42,6 +42,9 @@ namespace NKikimr::NStorage {
         bool AdvancesConflictingGeneration = false;
         bool RecoveryProposition = false;
         bool BridgeFailover = false;
+        std::vector<ui64> RetiringGrants; // the root doesn't extend their pile leases while this operation runs
+        bool LeasesRetired = false; // the proposition restarted after the pile leases of the grants it retires have run out
+        std::function<void()> OnLeasesRetired; // restarts the proposition then
 
     public: // Error handling
         struct TExError : yexception {
@@ -214,7 +217,7 @@ namespace NKikimr::NStorage {
         void FinishConfigChange();
         void CollectCommittedConfig();
         void TryEnableDistconf();
-        void YieldIfValidatingReplace() const;
+        void HandleFailoverQueued() const;
         void ConnectToController();
         void Handle(TEvTabletPipe::TEvClientConnected::TPtr ev);
         void Handle(TEvTabletPipe::TEvClientDestroyed::TPtr ev);
@@ -282,6 +285,9 @@ namespace NKikimr::NStorage {
         void StartPropositionImpl(NKikimrBlobStorage::TStorageConfig *config, bool mindPrev,
                                   const NKikimrBlobStorage::TStorageConfig *propositionBase, bool fromBootstrap);
         void Handle(TEvPrivate::TEvConfigProposed::TPtr ev);
+        bool RetirePileLeases(const NKikimrBlobStorage::TStorageConfig& proposed);
+        void WaitOutPileLeases(TMonotonic until, std::function<void()> callback);
+        void HandleLeasesRetired();
 
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
         // Query termination and result delivery

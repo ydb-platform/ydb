@@ -4,6 +4,8 @@
 #include "node_warden.h"
 #include "node_warden_events.h"
 
+#include <util/random/random.h>
+
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/blobstorage/base/blobstorage_console_events.h>
 #include <ydb/core/blobstorage/syncer/group_state.h>
@@ -16,6 +18,7 @@
 #include <util/generic/hash_multi_map.h>
 #include <ydb/core/mind/bscontroller/group_mapper.h>
 
+#include <map>
 #include <set>
 
 namespace NKikimr::NStorage {
@@ -102,6 +105,8 @@ namespace NKikimrConfig {
 
 namespace NKikimr::NStorage {
 
+    class TDiskQuorumLayout;
+
     class TDistributedConfigKeeper : public TActorBootstrapped<TDistributedConfigKeeper> {
         using TEvGather = NKikimrBlobStorage::TEvNodeConfigGather;
         using TEvScatter = NKikimrBlobStorage::TEvNodeConfigScatter;
@@ -127,6 +132,9 @@ namespace NKikimr::NStorage {
                EvUpdateBridgeFeatureRequirement,
                EvHalt,
                EvFailoverQueued,
+               EvLeasesRetired,
+               EvBeat,
+               EvPileLeaseGate,
             };
 
             struct TEvUpdateBridgeFeatureRequirement
@@ -241,6 +249,7 @@ namespace NKikimr::NStorage {
             ui32 LastReportedRootNodeId;
             std::optional<ui32> ReportedSubtreeHeight;
             bool SupportsMetadataOnlyCollect = false;
+            std::optional<std::tuple<ui64, TMonotonic>> LastBeatAck; // its cookie and the time it has come at
 
             TBoundNode(ui64 cookie, TActorId sessionId, ui32 lastReportedRootNodeId)
                 : Cookie(cookie)
@@ -476,8 +485,12 @@ namespace NKikimr::NStorage {
             bool Committing = false;
             std::vector<TNodeIdentifier> AddedNodes;
             std::vector<TNodeIdentifier> AddedOrChangedNodeIdentifiers; // identifiers of added nodes or changed endpoints
+            // the gather having the quorum, held until the pile leases of the grants the config retires have run out
+            std::optional<TEvGather::TProposeStorageConfig> GatedGather;
+            ui64 GateCookie = 0; // nonzero once the proposition has been held at the gate
         };
         std::optional<TProposition> CurrentProposition;
+        ui64 NextGateCookie = 1;
 
         std::shared_ptr<TScepter> Scepter;
         ui64 ScepterCounter = 1; // increased every time Scepter gets changed
@@ -660,6 +673,7 @@ namespace NKikimr::NStorage {
             std::optional<NKikimrBlobStorage::TStorageConfig> PropositionBase;
             std::optional<NKikimrBlobStorage::TStorageConfig> ConfigToPropose;
             bool AutomaticBootstrap = false;
+            std::optional<TMonotonic> RetryAt; // the collection is to be repeated then to get past the error
         };
         TProcessCollectConfigsResult ProcessCollectConfigs(TEvGather::TCollectConfigs *res,
             std::optional<TString> selfAssemblyUUID, bool dryRun = false, bool allowConflictingGenerationAdvance = false,
@@ -786,7 +800,7 @@ namespace NKikimr::NStorage {
 
         TBridgeInfo::TPtr GenerateBridgeInfo(const NKikimrBlobStorage::TStorageConfig& config);
         static TBridgeInfo::TPtr GenerateBridgeInfo(const NKikimrBlobStorage::TStorageConfig& config,
-            const TNodeWardenConfig& cfg, ui32 selfNodeId);
+            const TNodeWardenConfig& cfg, ui32 selfNodeId, std::shared_ptr<NBridge::TPileLease> pileLease = {});
 
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
         // Scatter/gather logic
@@ -862,9 +876,14 @@ namespace NKikimr::NStorage {
         std::deque<TEvNodeConfigInvokeOnRoot::TPtr> InvokeOnRootPending;
         bool DeadActorWaitingForProposition = false;
 
-        bool ShouldYieldToFailover(TActorId actor) const {
+        bool IsFailoverQueuedBehind(TActorId actor) const {
             return InvokeQ.size() > 1 && InvokeQ.front().ActorId == actor &&
-                InvokeQ.front().Kind == TInvokeOperation::EKind::ConfigUpdate && InvokeQ[1].Kind == TInvokeOperation::EKind::Failover;
+                InvokeQ.front().Kind != TInvokeOperation::EKind::Failover &&
+                InvokeQ[1].Kind == TInvokeOperation::EKind::Failover;
+        }
+
+        bool ShouldYieldToFailover(TActorId actor) const {
+            return IsFailoverQueuedBehind(actor) && InvokeQ.front().Kind == TInvokeOperation::EKind::ConfigUpdate;
         }
 
         class TInvokeRequestHandlerActor;
@@ -923,6 +942,92 @@ namespace NKikimr::NStorage {
         void Handle(TEvNodeWardenDynamicConfigSubscribe::TPtr ev);
         // the node doesn't get the config requiring higher bridge feature level than the one it supports
         void PushConfigToDynamicNode(TActorId actorId, TActorId sessionId, bool addCache, ui32 bridgeFeatureLevel);
+
+        ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+        // Pile leases (see NBridge::PileLeaseDuration)
+
+        static ui64 GetGrantKey(TBridgePileId pileId, ui32 epoch) {
+            return ui64(pileId.GetLocalDb()) << 32 | epoch;
+        }
+        static ui64 GetGrantKey(const NKikimrBlobStorage::TEvNodeConfigBeat::TGrant& grant);
+        static THashSet<ui64> GetGrantKeys(const NKikimrBlobStorage::TStorageConfig& config);
+
+        const std::shared_ptr<NBridge::TPileLease> PileLease = std::make_shared<NBridge::TPileLease>();
+        TMonotonic StartTimestamp; // the beats acknowledged before are not known until a lease runs out since then
+        ui64 LoadedConfigGeneration = 0; // the newest one found on the drives of this node by any read
+        TMonotonic ConfigAppliedTimestamp; // when the generation of the current storage config has been applied
+        THashMap<ui64, TMonotonic> AckedGrantHorizons; // grant key -> the end of the leases from the beats acknowledged
+        std::deque<std::tuple<ui64, TMonotonic>> SentBeatAcks; // cookies and times of the acks to the parent or static node
+        ui64 NextBeatAckCookie = 1;
+        struct TBeatAnchor {
+            ui64 Seq;
+            TMonotonic Anchor; // lower bound of the moment the root has made the beat
+            google::protobuf::RepeatedPtrField<NKikimrBlobStorage::TEvNodeConfigBeat::TGrant> Grants;
+        };
+        std::optional<TBeatAnchor> BeatAnchor; // of the latest beat confirmed this node knows
+        THashMap<TActorId, std::tuple<ui64, TMonotonic>> DynamicBeatAcks; // the latest ack by session of the subscriber
+
+        // the root
+        struct TBeat {
+            TMonotonic Timestamp;
+            google::protobuf::RepeatedPtrField<NKikimrBlobStorage::TEvNodeConfigBeat::TGrant> Grants;
+            std::shared_ptr<const TDiskQuorumLayout> QuorumLayout; // of the config the beat has been made with
+            std::vector<ui32> AckedDrives; // by cell of the layout
+            THashSet<ui32> AckedNodeIds;
+        };
+        std::map<ui64, TBeat> Beats; // unconfirmed, by sequence number
+        std::shared_ptr<const TDiskQuorumLayout> BeatQuorumLayout;
+        TStorageConfigPtr BeatQuorumLayoutConfig; // the storage config the layout has been made of
+        ui64 NextBeatSeq = 1;
+        const ui64 BeatRootGuid = RandomNumber<ui64>();
+        bool BeatScheduled = false;
+        THashMap<ui64, TMonotonic> LastBeatExtending; // grant key -> the moment of the last beat extending it
+        THashSet<ui64> RetiringGrants; // not extended while the operation in progress retires them
+        struct TRecoveredRetirement {
+            TStorageConfigMeta Proposal;
+            THashSet<ui64> Grants; // the ones it retires, not extended meanwhile
+            TMonotonic Until; // when it may be applied
+        };
+        std::optional<TRecoveredRetirement> RecoveredRetirement; // of the proposal found persisted, which retires grants
+
+        bool PileLeasesActive() const;
+        void ScheduleBeat();
+        void HandleBeat();
+        void Handle(TEvNodeConfigBeat::TPtr ev);
+        void Handle(TEvNodeConfigBeatAck::TPtr ev);
+        ui64 GetNewestKnownConfigGeneration() const;
+        void AcknowledgeBeat(const google::protobuf::RepeatedPtrField<NKikimrBlobStorage::TEvNodeConfigBeat::TGrant>& grants);
+        void SendBeatAck(ui64 rootGuid, ui64 seq, std::vector<ui32> nodeIds);
+        void AcceptBeatConfirmation(const NKikimrBlobStorage::TEvNodeConfigBeat::TConfirmation& confirmation);
+        void SetBeatAnchor(ui64 seq, TMonotonic anchor,
+            const google::protobuf::RepeatedPtrField<NKikimrBlobStorage::TEvNodeConfigBeat::TGrant>& grants);
+        void ExtendOwnPileLease();
+        void ForwardBeat(const NKikimrBlobStorage::TEvNodeConfigBeat& record);
+        void CountBeatAck(TBeat& beat, ui32 nodeId);
+        void CheckBeatQuorum(std::map<ui64, TBeat>::iterator it);
+        void OnPileLeaseConfigApplied(ui64 prevGeneration);
+        void FillPileLeaseHorizons(TEvGather::TProposeStorageConfig::TStatus *status);
+        // when the leases the roots of older configs could have let the grant have run out
+        TMonotonic GetOlderRootsLeaseHorizon(ui64 grantKey) const;
+        // when the leases of the grants the operation retires (see RetiringGrants) run out with the beats of this root
+        TMonotonic GetPileLeaseRetirement(const std::vector<ui64>& grantKeys) const;
+        // whether the nodes having the drives can tell the leases of the grants of the current config and of the base
+        bool HasPileLeaseQuorum(const NKikimrBlobStorage::TStorageConfig *base,
+            std::span<std::tuple<TNodeIdentifier, TString, std::optional<ui64>>> drives, IOutputStream *out) const;
+        // the grants of the current config and of the base the config doesn't keep
+        std::vector<ui64> GetRetiredGrantKeys(const NKikimrBlobStorage::TStorageConfig& config,
+            const NKikimrBlobStorage::TStorageConfig *base) const;
+        // whether the config retires grants of the current config or of its parent, which may be unknown
+        bool RetiresGrants(const NKikimrBlobStorage::TStorageConfig& config,
+            const NKikimrBlobStorage::TStorageConfig *parent) const;
+        // when the proposal found persisted, which retires grants, may be applied; none when the nodes having it can't
+        // tell the leases of these grants, and it is to be proposed again
+        std::optional<TMonotonic> GetRecoveredRetirement(const NKikimrBlobStorage::TStorageConfig& config,
+            const NKikimrBlobStorage::TStorageConfig& parent,
+            std::span<std::tuple<TNodeIdentifier, TString, std::optional<ui64>>> drives);
+        // when the config having got the quorum may go on, as far as the leases of the grants it retires are concerned
+        TMonotonic GetPileLeaseGate(const TProposition& proposition, const TEvGather::TProposeStorageConfig& res) const;
+        void HandlePileLeaseGate(STATEFN_SIG);
 
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
         // Event delivery
@@ -1086,10 +1191,17 @@ namespace NKikimr::NStorage {
         // away
         BridgeFeatureLevelRollback = 5,
         BridgeFeatureLevelHotStandby = 6,
+        // tablets confirm their leases within the local pile; once enabled, nodes not keeping pile leases can't come back
+        BridgeFeatureLevelLocalLeases = 7,
     };
 
     // bridge feature level of this version; every node has to support it to change the list of piles, add and remove them
-    constexpr ui32 BridgeFeatureLevel = BridgeFeatureLevelHotStandby;
+    constexpr ui32 BridgeFeatureLevel = BridgeFeatureLevelLocalLeases;
+
+    // the level the cluster converted to bridged one with this bridge config requires
+    inline ui32 GetConversionBridgeFeatureLevel(const NKikimrConfig::TBridgeConfig& bridgeConfig) {
+        return bridgeConfig.GetEnableLocalLeaseConfirmation() ? BridgeFeatureLevelLocalLeases : BridgeFeatureLevelHotStandby;
+    }
 
     inline ui32 GetRequiredBridgeFeatureLevel(const NKikimrBlobStorage::TStorageConfig& config) {
         const auto& registry = config.GetClusterStateDetails().GetPileRegistry();

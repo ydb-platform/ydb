@@ -2098,7 +2098,8 @@ TExecutor::TLeaseCommit* TExecutor::AddLeaseConfirm() {
     TLeaseCommit* lease = &LeaseCommits.emplace_back(0, ts, ts + LeaseDuration, ++LeaseCommitsCounter);
     lease->ByEndIterator = LeaseCommitsByEnd.emplace(lease->LeaseEnd, lease);
 
-    Send(Owner->Tablet(), new TEvTablet::TEvConfirmLeader(Owner->TabletID(), Generation()), 0, lease->Cookie);
+    Send(Owner->Tablet(), new TEvTablet::TEvConfirmLeader(Owner->TabletID(), Generation(), LeaseDuration), 0,
+        lease->Cookie);
 
     return lease;
 }

@@ -12251,6 +12251,9 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             for (const auto& [key, value] : TVector<std::pair<TString, TString>>{
                     {"page", "ReassignTablet"}, {"tablet", "all"}, {"storagePool", "def1"},
                     {"wait", "0"}, {"numTablets", confirmedCount}}) {
+                if (key == "numTablets" && value.empty()) {
+                    continue;
+                }
                 auto* param = request.AddQueryParams();
                 param->SetKey(key);
                 param->SetValue(value);
@@ -12277,7 +12280,202 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         UNIT_ASSERT_VALUES_EQUAL(runtime.GrabEdgeEventRethrow<NHive::TEvReassignTablets::TEvCancelResponse>(handle)->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
 
         sendHttp(ToString(tabletCount));
-        UNIT_ASSERT_VALUES_EQUAL(runtime.GrabEdgeEventRethrow<NMon::TEvRemoteJsonInfoRes>(handle)->Json, "{}");
+        NJson::TJsonValue started;
+        UNIT_ASSERT(ReadJsonTree(runtime.GrabEdgeEventRethrow<NMon::TEvRemoteJsonInfoRes>(handle)->Json, &started, false));
+        UNIT_ASSERT_VALUES_EQUAL(started["tablets"].GetIntegerSafe(), tabletCount);
+    }
+
+    Y_UNIT_TEST(TestMonReassignSelectionAndValidation) {
+        TTestBasicRuntime runtime(1, false);
+        Setup(runtime, true, 3);
+        const ui64 hiveTablet = MakeDefaultHiveID();
+        const ui64 owner = MakeTabletID(false, 1);
+        NHive::TTestHive* hive = nullptr;
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive),
+            [&](const TActorId& tablet, TTabletStorageInfo* info) -> IActor* {
+                hive = new NHive::TTestHive(info, tablet);
+                return hive;
+            });
+        MakeSureTabletIsUp(runtime, hiveTablet, 0);
+        const auto sender = runtime.AllocateEdgeActor();
+        TVector<ui64> tablets;
+        for (ui32 i = 0; i < 2; ++i) {
+            auto create = MakeHolder<TEvHive::TEvCreateTablet>(owner, i, TTabletTypes::Dummy,
+                TVector{GetChannelBind("def2"), GetChannelBind("def2"), GetChannelBind("def1")});
+            tablets.push_back(SendCreateTestTablet(runtime, hiveTablet, owner, std::move(create), 0, true));
+            MakeSureTabletIsUp(runtime, tablets.back(), 0);
+        }
+        // Unrelated channels must not change the ranking of channels in def1.
+        for (ui32 i = 0; i < tablets.size(); ++i) {
+            auto* tablet = hive->FindTablet(tablets[i]);
+            tablet->TabletStorageInfo->Channels[2].History.back().Timestamp = TInstant::Seconds(10 + i);
+            tablet->TabletStorageInfo->Channels[0].History.back().Timestamp = TInstant::Seconds(100 - i);
+        }
+        auto send = [&](const TString& page, const TString& filters) {
+            runtime.SendToPipe(hiveTablet, sender, new NMon::TEvRemoteHttpInfo(
+                TStringBuilder() << "/app?page=" << page << filters,
+                page == "ReassignTablet" ? HTTP_METHOD_POST : HTTP_METHOD_GET), 0, GetPipeConfigWithRetries());
+        };
+        TAutoPtr<IEventHandle> handle;
+        auto json = [&] {
+            NJson::TJsonValue value;
+            UNIT_ASSERT(ReadJsonTree(runtime.GrabEdgeEventRethrow<NMon::TEvRemoteJsonInfoRes>(handle)->Json, &value, false));
+            return value;
+        };
+        auto compare = [&](const TString& filters, const TString& actorChannels, ui64 expected) {
+            send("FindTablet", filters);
+            const auto preview = json().GetArraySafe();
+            UNIT_ASSERT_VALUES_EQUAL(preview.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(preview[0]["tabletId"].GetStringSafe(), ToString(expected));
+            UNIT_ASSERT_VALUES_EQUAL(preview[0]["channels"].GetArraySafe().size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(preview[0]["channels"][0].GetIntegerSafe(), 2);
+            TBlockEvents<TEvHive::TEvReassignTablet> blocked(runtime);
+            send("ReassignTablet", TStringBuilder() << filters << "&tablet=all&wait=0" << actorChannels);
+            UNIT_ASSERT_VALUES_EQUAL(json()["tablets"].GetIntegerSafe(), 1);
+            runtime.WaitFor("selected reassign tablet", [&] { return !blocked.empty(); });
+            UNIT_ASSERT_VALUES_EQUAL(blocked.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(blocked.front()->Get()->Record.GetTabletID(), expected);
+            UNIT_ASSERT_VALUES_EQUAL(blocked.front()->Get()->Record.GetChannels(0), 2);
+            blocked.Unblock();
+            runtime.SimulateSleep(TDuration::Seconds(1));
+        };
+        compare("&storagePool=def1&percent=50", "", tablets[0]);
+        for (auto id : tablets) {
+            hive->FindTablet(id)->TabletStorageInfo->Channels[2].History.back().Timestamp = TInstant::Seconds(10);
+        }
+        compare("&storagePool=def1&percent=50", "", Min(tablets[0], tablets[1]));
+        hive->FindTablet(tablets[0])->ChannelProfileNewGroup.set(2);
+        compare("&storagePool=def1&percent=50", "", tablets[1]);
+        hive->FindTablet(tablets[0])->ChannelProfileNewGroup.reset(2);
+        // Restore deterministic timestamps after the completed operation.
+        for (ui32 i = 0; i < tablets.size(); ++i) {
+            hive->FindTablet(tablets[i])->TabletStorageInfo->Channels[2].History.back().Timestamp = TInstant::Seconds(10 + i);
+        }
+        const ui32 group = hive->FindTablet(tablets[0])->TabletStorageInfo->Channels[2].History.back().GroupID;
+        // Make both current entries match the group so the percentage selects by age.
+        hive->FindTablet(tablets[1])->TabletStorageInfo->Channels[2].History.back().GroupID = group;
+        compare(TStringBuilder() << "&group=" << group << "&channelFrom=2&channelTo=2&percent=50", "&channel=2", tablets[0]);
+        send("FindTablet", "&channelFrom=255&channelTo=255");
+        UNIT_ASSERT(json().GetArraySafe().empty());
+        send("ReassignTablet", "&tablet=all&channel=255&wait=0");
+        UNIT_ASSERT_VALUES_EQUAL(json()["tablets"].GetIntegerSafe(), 0);
+        auto* first = hive->FindTablet(tablets[0]);
+        const auto oldState = first->State;
+        first->State = NHive::ETabletState::Deleting;
+        send("FindTablet", TStringBuilder() << "&tablet=" << tablets[0] << "&percent=100");
+        UNIT_ASSERT(json().GetArraySafe().empty());
+        send("ReassignTablet", TStringBuilder() << "&tablet=" << tablets[0] << "&percent=100&wait=0");
+        UNIT_ASSERT_VALUES_EQUAL(json()["tablets"].GetIntegerSafe(), 0);
+        first->State = oldState;
+        auto history = first->TabletStorageInfo->Channels[2].History;
+        first->TabletStorageInfo->Channels[2].History.clear();
+        send("FindTablet", TStringBuilder() << "&tablet=" << tablets[0] << "&group=" << group << "&channelFrom=2&channelTo=2");
+        UNIT_ASSERT(json().GetArraySafe().empty());
+        send("ReassignTablet", TStringBuilder() << "&tablet=" << tablets[0] << "&group=" << group << "&channel=2&wait=0");
+        UNIT_ASSERT_VALUES_EQUAL(json()["tablets"].GetIntegerSafe(), 0);
+        first->TabletStorageInfo->Channels[2].History = history;
+        const ui32 logGroup = first->TabletStorageInfo->Channels[0].History.back().GroupID;
+        const ui32 otherLogGroup = first->TabletStorageInfo->Channels[1].History.back().GroupID;
+        const ui32 dataGroup = history.back().GroupID;
+        auto checkForcedMapping = [&](const TString& filters, const TVector<ui32>& channels, const TVector<ui32>& groups) {
+            TBlockEvents<TEvHive::TEvReassignTablet> blocked(runtime);
+            send("ReassignTablet", TStringBuilder() << "&tablet=" << tablets[0] << filters << "&wait=0");
+            UNIT_ASSERT_VALUES_EQUAL(json()["tablets"].GetIntegerSafe(), 1);
+            runtime.WaitFor("forced channels mapped", [&] { return !blocked.empty(); });
+            const auto& record = blocked.front()->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL(record.ChannelsSize(), channels.size());
+            UNIT_ASSERT_VALUES_EQUAL(record.ForcedGroupIDsSize(), groups.size());
+            for (ui32 i = 0; i < channels.size(); ++i) {
+                UNIT_ASSERT_VALUES_EQUAL(record.GetChannels(i), channels[i]);
+                UNIT_ASSERT_VALUES_EQUAL(record.GetForcedGroupIDs(i), groups[i]);
+            }
+            blocked.Unblock();
+            runtime.SimulateSleep(TDuration::Seconds(1));
+        };
+        // Unfiltered ordinary-tablet requests keep groups in ascending channel order.
+        checkForcedMapping(TStringBuilder() << "&channel=1,0&forcedGroup=" << logGroup << ',' << otherLogGroup,
+            {1, 0}, {logGroup, otherLogGroup});
+        // Filtering keeps the group paired with its position in the requested channel list.
+        checkForcedMapping(TStringBuilder() << "&storagePool=def1&channel=2,0&forcedGroup=" << dataGroup << ',' << logGroup,
+            {2}, {dataGroup});
+        send("ReassignTablet", TStringBuilder() << "&tablet=" << tablets[0] << "&channel=2,255&forcedGroup=" << dataGroup << ',' << logGroup << "&wait=0");
+        UNIT_ASSERT_STRING_CONTAINS(runtime.GrabEdgeEventRethrow<NMon::TEvRemoteBinaryInfoRes>(handle)->Blob, "forced reassign channel does not exist");
+        send("LandingData", "");
+        UNIT_ASSERT_VALUES_EQUAL(json()["ReassignTabletTypes"][0]["name"].GetStringSafe(), "Dummy");
+        for (const TString& page : {"FindTablet", "ReassignTablet"}) {
+            for (const TString& filter : {"&percent=0.5", "&percent=101", "&percent=-1", "&percent=", "&group=1.5",
+                    "&group=bad", "&group=0", "&type=bad", "&tablet=bad", "&tablet=0"}) {
+                send(page, TStringBuilder() << (filter.StartsWith("&tablet=") ? "" : "&tablet=all") << filter);
+                const auto* response = runtime.GrabEdgeEventRethrow<NMon::TEvRemoteBinaryInfoRes>(handle);
+                UNIT_ASSERT_STRING_CONTAINS(response->Blob, "400 Bad Request");
+            }
+        }
+        for (const TString& filter : {"&channel=", "&channel=bad", "&channel=256", "&channel=1,1", "&channel=1,", "&channel=1,,2", "&inflight=0", "&inflight=11"}) {
+            send("ReassignTablet", TStringBuilder() << "&tablet=all" << filter);
+            UNIT_ASSERT_STRING_CONTAINS(runtime.GrabEdgeEventRethrow<NMon::TEvRemoteBinaryInfoRes>(handle)->Blob, "400 Bad Request");
+        }
+    }
+
+    Y_UNIT_TEST(TestMonFindTabletChannelRange) {
+        TTestBasicRuntime runtime(1, false);
+        Setup(runtime, true, 3);
+        const ui64 hiveTablet = MakeDefaultHiveID();
+        const ui64 owner = MakeTabletID(false, 1);
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive), &CreateDefaultHive);
+        MakeSureTabletIsUp(runtime, hiveTablet, 0);
+        const auto sender = runtime.AllocateEdgeActor();
+        auto create = MakeHolder<TEvHive::TEvCreateTablet>(owner, 1, TTabletTypes::Dummy,
+            TVector<TChannelBind>(3, GetChannelBind("def1")));
+        const auto tabletId = SendCreateTestTablet(runtime, hiveTablet, owner, std::move(create), 0, true);
+        MakeSureTabletIsUp(runtime, tabletId, 0);
+        auto send = [&](const TString& filters) {
+            runtime.SendToPipe(hiveTablet, sender, new NMon::TEvRemoteHttpInfo(
+                TStringBuilder() << "/app?page=FindTablet&tablet=" << tabletId << filters, HTTP_METHOD_GET), 0, GetPipeConfigWithRetries());
+        };
+        TAutoPtr<IEventHandle> handle;
+        for (const TString& filters : {
+                "&channelFrom=5&channelTo=2",
+                "&channelFrom=&channelTo=2",
+                "&channelFrom=0&channelTo=",
+                "&channelFrom=-1&channelTo=2",
+                "&channelFrom=0&channelTo=256",
+                "&channelFrom=1.5&channelTo=2",
+                "&channelFrom=0&channelTo=bad",
+        }) {
+            send(filters);
+            const auto* response = runtime.GrabEdgeEventRethrow<NMon::TEvRemoteBinaryInfoRes>(handle);
+            UNIT_ASSERT_STRING_CONTAINS(response->Blob, "400 Bad Request");
+            UNIT_ASSERT_STRING_CONTAINS(response->Blob, "invalid channel range");
+        }
+
+        auto find = [&](const TString& filters) {
+            send(filters);
+            const auto* response = runtime.GrabEdgeEventRethrow<NMon::TEvRemoteJsonInfoRes>(handle);
+            NJson::TJsonValue result;
+            UNIT_ASSERT(ReadJsonTree(response->Json, &result, false));
+            return result;
+        };
+        const auto single = find("&channelFrom=1&channelTo=1").GetArraySafe();
+        UNIT_ASSERT_VALUES_EQUAL(single.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(single[0]["channels"].GetArraySafe().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(single[0]["channels"][0].GetIntegerSafe(), 1);
+        UNIT_ASSERT(find("&channelFrom=255&channelTo=255").GetArraySafe().empty());
+
+        // Omitted bounds keep the API defaults, including one-sided ranges.
+        for (const TString& filters : {
+                "",
+                "&channelFrom=0&channelTo=255",
+                "&channelFrom=0",
+                "&channelTo=2",
+        }) {
+            const auto found = find(filters).GetArraySafe();
+            UNIT_ASSERT_VALUES_EQUAL(found.size(), 1);
+            const auto& channels = found[0]["channels"].GetArraySafe();
+            UNIT_ASSERT_VALUES_EQUAL(channels.size(), 3);
+            for (ui32 channel = 0; channel < channels.size(); ++channel) {
+                UNIT_ASSERT_VALUES_EQUAL(channels[channel].GetIntegerSafe(), channel);
+            }
+        }
     }
 
     Y_UNIT_TEST(TestMonReassignFilters) {

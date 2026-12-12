@@ -51,6 +51,8 @@ protected:
         return true;
     }
 
+    std::vector<TReassignOperation> SelectOperations() const;
+
 private:
     TInstant GetMaxTimestamp(const TReassignOperation& operation) const;
 

@@ -42,6 +42,7 @@ namespace NActors {
     struct TTimeAnchor {
         NHPTimer::STime BaseCycles = 0;
         TInstant BaseWallClock;
+        double CyclesPerSecond = 0;
     };
 
     struct TLineLabelView {
@@ -85,7 +86,20 @@ namespace NActors {
         TReadRange ReadRange = nullptr;
         std::span<const TLineFieldMeta> Fields;
         TReadNumericRange ReadNumericRange = nullptr;
+        // Describes the native payload ABI for rebinding retained chunks.
+        TStringBuf StorageFormat;
+        ui64 TimestampStep = 1;
+        TStringBuf RuntimeFormat;
     };
+
+    template<class... T>
+    constexpr TStringBuf MetricStorageFormat() {
+#ifdef _MSC_VER
+        return __FUNCSIG__;
+#else
+        return __PRETTY_FUNCTION__;
+#endif
+    }
 
     struct TLineMeta {
         const TLineFrontendOps* Frontend = nullptr;
@@ -161,6 +175,9 @@ namespace NActors {
         TString Name;
         TVector<TLabel> Labels;
         TLineMeta Meta;
+        TTimeAnchor TimeAnchor;
+        ui64 TimestampStep = 1;
+        TString PoolName;
         bool Closed = false;
         TInstant ClosedAt = TInstant::Max();
 

@@ -1,14 +1,15 @@
 const palette=['#2678bc','#e77b28','#42a16c','#9062c4','#d45575','#399b9b','#a28735','#647aa6'];
 const numeric=v=>v===null||v===undefined?null:Number.isFinite(Number(v))?Number(v):null;
 const labelText=ls=>(ls||[]).map(l=>l.name+'='+l.value).join(', ');
-const key=line=>line.name+'|'+JSON.stringify([...line.labels].sort((a,b)=>a.name.localeCompare(b.name)));
 const color=(k,line)=>{const pool=(line.labels||[]).find(l=>l.name==='pool_id');if(pool&&/^\d+$/.test(pool.value))return palette[Number(pool.value)%palette.length];let h=0;for(const c of k)h=(h*31+c.charCodeAt(0))>>>0;return palette[h%palette.length];};
 export function parseQuery(source) {
   if(source.length>2048)throw Error('Query is limited to 2048 characters.');
-  let rest=source.trim();const metric=/^[A-Za-z_][A-Za-z0-9_.]*/.exec(rest);
-  if(!metric||metric[0].length>256)throw Error('Expected a metric field name.');
+  let rest=source.trim();const metric=/^(?:"(?:\\.|[^"\\])*"|[A-Za-z_][A-Za-z0-9_./-]*)/.exec(rest);
+  if(!metric)throw Error('Expected a metric field name.');
+  const name=metric[0].startsWith('"')?JSON.parse(metric[0]):metric[0];
+  if(!name||name.length>256)throw Error('Expected a metric field name.');
   rest=rest.slice(metric[0].length).trim();const filters=[];
-  if(!rest)return {metric:metric[0],filters};
+  if(!rest)return {metric:name,filters};
   if(!rest.startsWith('{')||!rest.endsWith('}'))throw Error('Expected label filters inside { ... }.');
   rest=rest.slice(1,-1).trim();
   while(rest){
@@ -20,9 +21,9 @@ export function parseQuery(source) {
    filters.push({label,op:token[2],value});rest=rest.slice(token[0].length).trim();
    if(rest){if(rest[0]!==',')throw Error('Expected a comma between filters.');rest=rest.slice(1).trim();if(!rest)throw Error('Expected a filter after the comma.');}
   }
-  return {metric:metric[0],filters};
+  return {metric:name,filters};
  }
-export function formatQuery(query){return query.metric+'{'+query.filters.map(f=>JSON.stringify(f.label)+f.op+JSON.stringify(f.value)).join(', ')+'}';}
+export function formatQuery(query){const name=/^[A-Za-z_][A-Za-z0-9_./-]*$/.test(query.metric)?query.metric:JSON.stringify(query.metric);return name+'{'+query.filters.map(f=>JSON.stringify(f.label)+f.op+JSON.stringify(f.value)).join(', ')+'}';}
  function globMatch(value,pattern){
   return pattern.split('|').some(part=>{let i=0,j=0,star=-1,retry=0;
    while(i<value.length){if(j<part.length&&(part[j]==='?'||part[j]===value[i])){i++;j++;}else if(part[j]==='*'){star=j++;retry=i;}else if(star>=0){j=star+1;i=++retry;}else return false;}
@@ -35,6 +36,22 @@ export function queryMatches(labels,filters){
    const match=exists&&(f.op==='=='||f.op==='!=='?value===f.value:globMatch(value,f.value));return negative?!match:match;});
  }
 
+// Saved queries from before service-qualified names may span several services.
+export function metricMatcher(metric,lines){
+ const exact=field=>field.name===metric;
+ if(!metric.startsWith('monium.')||lines.some(line=>line.fields.some(exact)))return exact;
+ return field=>{
+  if(!field.name.startsWith('monium.'))return false;
+  const labels=field.labels;
+  const histogram=labels.at(-1)?.name==='upper_bound'&&labels.at(-2)?.name==='histogram_type';
+  const sensor=labels.at(histogram?-3:-1)?.value;
+  const service=labels.find(label=>label.name==='counters')?.value;
+  if(!sensor||!service||field.name!=='monium.'+service)return false;
+  const prefix=histogram?(labels.at(-2).value==='rate'?'histogram_rate.':'histogram.'):'';
+  return metric==='monium.'+prefix+sensor;
+ };
+}
+
 export function createInMemoryMetricsClient({endpoint}){
  async function request({line,seconds=300,signal}={}){
   const url=new URL(endpoint,location.href);url.searchParams.set('format','json');url.searchParams.set('seconds',seconds);if(line)url.searchParams.set('line',line);else url.searchParams.delete('line');
@@ -42,15 +59,86 @@ export function createInMemoryMetricsClient({endpoint}){
  }
  async function queryMany(queries,{seconds=300,signal,catalog}={}){
   if(queries.length>8)throw Error('At most 8 queries are allowed.');
-  catalog=catalog||await request({seconds,signal});const common=catalog.common_labels||[],result=[],details=new Map();let limited=false;
+  for(let attempt=0;attempt<2;attempt++){
+   if(!catalog||attempt)catalog=await request({seconds,signal});
+   const result=await readHistories(queries,catalog,seconds,signal);
+   if(result)return result;
+  }
+  throw Error('Metrics instance changed while loading history. Refresh to retry.');
+ }
+ async function readHistories(queries,catalog,seconds,signal){
+  const common=catalog.common_labels||[],result=[],details=new Map();let limited=false;
+  // Prefer live series when the display limit applies. Closed storage pages can
+  // still contribute earlier samples of the same logical counter series.
+  const begin=catalog.begin_ms??(catalog.timestamp_ms-seconds*1000);
+  const lines=(catalog.history_lines??catalog.lines).filter(line=>!(line.closed&&line.closed_at_ms<begin)).sort((a,b)=>
+   Number(!!a.closed)-Number(!!b.closed)||(b.closed_at_ms||0)-(a.closed_at_ms||0));
   for(const [queryIndex,query] of queries.entries()){
-   const matching=catalog.lines.flatMap(line=>line.fields.map((field,index)=>({line,field,index})).filter(({field})=>field.name===query.metric&&queryMatches([...common,...line.labels,...field.labels],query.filters)));
-   if(matching.length>16)limited=true;
-   for(const {line,field,index} of matching.slice(0,16)){
-    if(result.length>=64){limited=true;break;}
-    if(!details.has(line.id))details.set(line.id,await request({line:line.id,seconds,signal}));
-    const detail=details.get(line.id),row=detail.lines[0],k=query.id+'|'+query.metric+'|'+key(line)+'|'+index,labelValues=[...common,...line.labels,...field.labels],labels=labelText(labelValues);
-    result.push({key:k,queryId:query.id,color:queries.length===1?color(k,{...line,labels:labelValues}):palette[result.length%palette.length],name:line.name,metric:query.metric,queryLabel:String.fromCharCode(65+queryIndex),labelValues,labels,display:String.fromCharCode(65+queryIndex)+' \u00b7 '+query.metric+(labels?' \u00b7 '+labels:''),step:line.frontend==='on_change',readable:line.readable,closed:line.closed,truncated:row&&row.truncated,end:detail.timestamp_ms,points:(row?row.points:[]).map(p=>({time:p.timestamp_ms,raw:p.values[index],value:numeric(p.values[index])}))});
+   const matchesMetric=metricMatcher(query.metric,lines);
+   const selected=new Map(),limit=Math.min(16,64-result.length);
+   for(const line of lines){
+    const sampled=line.name.startsWith('monium.page.')&&line.frontend==='group';
+    const mergeHistory=sampled||line.name.startsWith('inmemory_metrics.');
+    for(const [index,field] of line.fields.entries()){
+     if(!matchesMetric(field))continue;
+     const labels=[...common,...line.labels,...field.labels];
+     if(!queryMatches(labels,query.filters))continue;
+     const id=mergeHistory?JSON.stringify([field.name,labels.map(l=>[l.name,l.value]).sort(([a],[b])=>a.localeCompare(b))]):JSON.stringify([line.id,index]);
+     if(!selected.has(id)){
+      if(selected.size>=limit){limited=true;continue;}
+      selected.set(id,{line,field,labels,sampled,mergeHistory,parts:[]});
+     }
+     selected.get(id).parts.push({lineId:line.id,index});
+    }
+   }
+   for(const [id,{line,field,labels:labelValues,sampled,mergeHistory,parts}] of selected){
+    // Visit the preferred (live or most recently closed) page last so it
+    // wins if multiple generations contain the same sampling timestamp.
+    const samples=new Map(),points=[],intervals=[];let end=catalog.timestamp_ms??0,truncated=false;
+    for(const {lineId,index} of parts.reverse()){
+     if(!details.has(lineId))details.set(lineId,await request({line:lineId,seconds,signal}));
+     const detail=details.get(lineId);
+     if(detail.instance_id!==catalog.instance_id)return null;
+     const row=detail.lines[0];
+     end=Math.max(end,detail.timestamp_ms);
+     if(!row)continue;
+     truncated||=!!row.truncated;
+     if(mergeHistory&&line.frontend==='on_change'&&row.points.length){
+      const start=row.points.reduce((first,p)=>Math.min(first,p.timestamp_ms),Infinity);
+      intervals.push({start,end:row.closed?row.closed_at_ms:Infinity});
+     }
+     for(const p of row.points){
+      const point={time:p.timestamp_ms,raw:p.values[index],value:numeric(p.values[index])};
+      if(mergeHistory)samples.set(point.time,point);
+      else points.push(point);
+     }
+    }
+    if(mergeHistory){
+     // An on-change value covers the lifetime of its writer, including quiet periods.
+     // Merge overlapping lifetimes before marking time with no writer.
+     intervals.sort((a,b)=>a.start-b.start);
+     let coveredUntil;
+     for(const interval of intervals){
+      if(coveredUntil!==undefined&&interval.start>coveredUntil+1){
+       samples.set(coveredUntil+1,{time:coveredUntil+1,value:null,raw:null});
+      }
+      coveredUntil=Math.max(coveredUntil??interval.end,interval.end);
+     }
+     if(!line.closed&&Number.isFinite(coveredUntil)&&coveredUntil<end){
+      samples.set(coveredUntil+1,{time:coveredUntil+1,value:null,raw:null});
+     }
+     for(const point of [...samples.values()].sort((a,b)=>a.time-b.time)){
+      // The sampler ticks every 15 seconds. Leave a gap for a missed tick.
+      const last=points.at(-1);
+      if(sampled&&last&&point.time-last.time>22500)points.push({time:last.time+15000,value:null,raw:null});
+      points.push(point);
+     }
+    }
+    const k=mergeHistory?JSON.stringify([query.id,id]):query.id+'|'+query.metric+'|'+line.name+'|'+JSON.stringify([...line.labels].sort((a,b)=>a.name.localeCompare(b.name)))+'|'+parts[0].index;
+    const labels=labelText(labelValues),queryLabel=String.fromCharCode(65+queryIndex);
+    result.push({key:k,queryId:query.id,color:queries.length===1?color(k,{...line,labels:labelValues}):palette[result.length%palette.length],
+     name:line.name,metric:field.name,queryLabel,labelValues,labels,display:queryLabel+' · '+field.name+(labels?' · '+labels:''),
+     step:line.frontend==='on_change',readable:line.readable,closed:line.closed,truncated,end,points});
    }
   }
   return {catalog,series:result,limited};

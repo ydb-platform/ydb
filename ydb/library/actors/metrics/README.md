@@ -28,6 +28,86 @@ owner registers lines, edits labels, builds snapshots, collects statistics,
 maintains line history and chooses chunks for reuse. There are no backend or
 per-line mutexes, and no synchronous allocation path in `Append`.
 
+## Named memory pools and process restarts
+
+The default pool serves lines without a matching rule. Configure additional
+pools in the actor system config, for example:
+
+```yaml
+actor_system_config:
+  default_metric_pool_bytes: 8388608
+  in_memory_metric_pool:
+    - name: disk
+      prefix: ["ddisk."]
+      memory_bytes: 4194304
+      chunk_size_bytes: 4096
+      shared_memory_path: /dev/shm/ydb-metrics/ddisk
+```
+
+The existing allowlist applies before routing. The longest matching prefix wins.
+Pool names and exact prefixes must be unique. Each pool has its own payload
+budget, chunk size, line limit, refill queue and eviction heap. Named budgets
+add to the default budget. A full pool can drop writes or evict its history
+independently. Catalog IDs and snapshots span the registry.
+
+The server samples the visible dynamic counter tree every 15 seconds. The
+`dynamic_counters` pool defaults to 32 MiB. Each field is named `monium.<service>`, using the
+`counters` group created by `GetServiceCounters`. For example, query
+`monium.utils{"sensor"=="tx_proxy/Allocations"}` to select one sensor.
+The sampler keeps the original labels. If the tree has no `sensor` label,
+it also exposes the leaf value as `sensor`. Entries outside a named service
+are skipped. Histogram buckets carry `upper_bound` and `histogram_type`
+(`rate` or `gauge`) in addition to the sensor labels.
+For derivative counters and derivative histogram buckets, each stored point is
+the unsigned increase since the previous observation of the same labeled series.
+A steady total produces zero. The first observation, a decrease, or a return
+after an absent tick establishes a new baseline and emits no delta. Baselines
+are local to the sampler process. Gauges and gauge histograms store their
+current values. A delta is a count per sampling interval, without time normalization.
+The sampler packs up to 128 logical fields into a group line. Reopening a page
+starts a new generation and preserves earlier samples until normal eviction. Configure the
+named pool in the actor system config to override its budget or set a tmpfs path.
+
+The YDB server routes `actor_system.*` (including `actor_system.harmonizer.*`)
+and `inmemory_metrics.*` into a 1 MiB pool named `system` by default.
+Set its `shared_memory_path` or supply `YDB_SYSTEM_METRICS_SHMEM_PATH` to the
+node process. An explicit pool setting takes precedence, including an empty path
+for heap storage. Both path sources use the node ID suffix.
+Each pool, including `default`, publishes `inmemory_metrics.pool.*` with a
+`pool` label. The counters use the registry's units and line counts exclude
+self-monitoring. The pool page reads history from these series.
+
+Omit the path to use heap storage. For shared memory, provision a private tmpfs
+directory accessible to the node. The server appends the node ID to the path.
+An exclusive file lock covers the lifetime of the mapping, including pinned
+snapshots. Reopening requires the same chunk geometry and segment format.
+To resize or discard a pool, stop its owner and provision a fresh path.
+The payload budget excludes mapped slot headers and page alignment.
+Retention covers process restarts while the tmpfs and file survive.
+
+Each slot publishes a committed length and timestamp index after writing the
+payload. Recovery scans published slots and treats even a partially filled
+chunk as sealed. It discards the writer cache, pins and queues. Dynamic groups (including the Monium sampler) publish their field names, labels,
+types and update mode once per distinct storage key before accepting writes.
+The node keeps these versioned descriptors in a sibling `<pool-file>.schemas-v1`
+directory on the same tmpfs. The directory uses space in addition to the payload
+budget. Recovery attaches a decoder to retained generations with matching
+common labels even when the new sampler produces different pages. Evicting the
+last generation releases its descriptor. An interrupted registration leaves no
+visible data and its orphan descriptor is collected on reopen.
+
+For older segments without descriptors and for other frontends, a producer
+registering the same canonical key, common labels and compatible frontend
+schema makes its retained generations readable in the catalog under separate
+closed line IDs. Selection by key returns the current generation. Historical
+timestamps use the writer's saved clock conversion and codec step. Shared
+on-change lines checkpoint their validity once per registry tick and at close.
+Recovery uses that boundary to display an unchanged value through its last
+confirmed observation. Existing segments retain their original format. A changed
+schema or compiler type signature leaves the old slots available for eviction.
+Custom frontends using shared storage must specify a stable, pointer-free chunk
+format identity and support independent reads of committed chunk prefixes.
+
 The registry is a producer-facing adapter. Registration, label updates and
 snapshot requests enter a lock-free command queue, limited by
 `MaxPendingRequests` (default 1024). Rejection is immediate if the queue is full

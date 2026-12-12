@@ -76,6 +76,6 @@ Snapshot readers ignore the mutable header cache, reconstruct the complete
 state and preserve on-change range boundaries. Runtime schemas export through
 `ReadNumericRange`; static typed groups keep their existing typed read API.
 
-Harmonizer production lines: `harmonizer.pools.cpu`,
-`harmonizer.pools.state`, `harmonizer.global`.
+Harmonizer production lines: `actor_system.harmonizer.pools.cpu`,
+`actor_system.harmonizer.pools.state`, `actor_system.harmonizer.global`.
 Pool labels belong to participants; pools share physical storage. Harmonizer state uses partial on-change records.

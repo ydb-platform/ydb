@@ -18,6 +18,14 @@ namespace NActors {
     template<class TValue, class TStoragePolicy>
     struct TOnChangeLineFrontend;
 
+    struct TMetricPoolUsage {
+        TString Name;
+        ui32 ChunkSize;
+        ui32 TotalChunks;
+        ui32 FreeChunks;
+        ui32 MaxLines;
+    };
+
     class TInMemoryMetricsBackend {
     public:
         explicit TInMemoryMetricsBackend(TInMemoryMetricsConfig config, std::function<void()> notify = {});
@@ -44,6 +52,7 @@ namespace NActors {
         void SetCommonLabels(std::span<const TLabel> labels);
         TVector<TLabel> GetCommonLabels() const;
         TInMemoryMetricsStats GetStats() const;
+        TVector<TMetricPoolUsage> GetPoolUsage() const;
         void UpdateSelfMetrics();
         // Common labels and line views are borrowing objects and are valid only during cb().
         void ReadSnapshot(const TReadSnapshotCallback& cb) const;
@@ -69,16 +78,18 @@ namespace NActors {
         void CloseLineNow(TLineWriterState* state) noexcept;
         void RequestLineMaintenance(TLineWriterState* state) noexcept;
         void DrainLineRequests();
-        TChunk* TryAcquireFreeChunk();
-        TChunk* TryStealOldestChunk();
-        bool RetireOldestChunk();
-        void DrainSealedChunks();
-        void ReplenishFreeReserve();
+        void Refill(TMetricPool& pool);
+        void RecoverPool(TMetricPool& pool);
+        void BindRecoveredLines(const TLineReader& line);
+        TChunk* TryStealOldestChunk(TMetricPool& pool);
+        bool RetireOldestChunk(TMetricPool& pool);
+        void DrainSealedChunks(TMetricPool& pool);
+        void ReplenishFreeReserve(TMetricPool& pool);
         void PublishSealedChunk(TChunk* chunk);
         void RetireChunk(TChunk* chunk);
         void ReturnChunkToFree(TChunk* chunk);
         void DrainClosedLines(size_t budget);
-        bool TryDropClosedLine();
+        bool TryDropClosedLine(TMetricPool& pool);
         void DropClosedLine(TLineReader* line);
         void MaybeDropClosedLine(TLineReader* line);
         bool IsMetricAllowed(TStringBuf name) const noexcept;

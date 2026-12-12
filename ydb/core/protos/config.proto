@@ -150,6 +150,19 @@ message TActorSystemConfig {
     // Maximum idle coroutine allocation bytes per actor-system worker. Zero disables caching.
     optional uint64 AsyncFrameCacheSizeBytes = 26 [default = 4194304];
 
+    message TInMemoryMetricPool {
+        optional string Name = 1;
+        repeated string Prefix = 2;
+        optional uint64 MemoryBytes = 3;
+        optional uint32 ChunkSizeBytes = 4 [default = 4096];
+        optional uint32 MaxLines = 5;
+        // A private tmpfs file prefix. The node appends its ID to the path.
+        // Leave empty for a volatile heap-backed pool.
+        optional string SharedMemoryPath = 6;
+    }
+    repeated TInMemoryMetricPool InMemoryMetricPool = 27;
+    optional uint64 DefaultMetricPoolBytes = 28 [default = 8388608];
+
     optional bool MonitorStuckActors = 15;
     optional EActorSystemProfile ActorSystemProfile = 16;
 

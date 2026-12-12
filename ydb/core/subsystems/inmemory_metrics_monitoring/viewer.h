@@ -2,6 +2,10 @@
 
 #include <ydb/library/actors/metrics/line_read.h>
 
+namespace NActors {
+    struct TMetricPoolUsage;
+}
+
 namespace NKikimr::NInMemoryMetricsMonitoring {
 
 inline constexpr size_t MaxHistoryPoints = 64 * 1024;
@@ -12,6 +16,7 @@ TString RenderOverviewPage();
 TString SerializeSnapshot(const NActors::TInMemorySnapshot& snapshot,
                           const NActors::TInMemoryMetricsStats& stats,
                           const NActors::TInMemoryMetricsConfig& config,
-                          TInstant now, TDuration period, bool includeHistory);
+                          TStringBuf instanceId, TInstant now, TDuration period, bool includeHistory,
+                          std::span<const NActors::TMetricPoolUsage> pools = {}, TStringBuf selectedPool = {});
 
 } // namespace NKikimr::NInMemoryMetricsMonitoring

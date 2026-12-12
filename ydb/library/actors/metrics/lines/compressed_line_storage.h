@@ -14,6 +14,14 @@ namespace NActors {
         static constexpr bool Enabled = false;
     };
 
+    template<class TStoragePolicy>
+    ui64 MetricTimestampStep() noexcept {
+        if constexpr (TStoragePolicy::Enabled) {
+            return TStoragePolicy::TimestampStep();
+        }
+        return 1;
+    }
+
     enum class ELineValueEncoding {
         Absolute,
         UnsignedDelta,
@@ -280,7 +288,7 @@ namespace NActors {
                 if (tag == 0) {
                     timestamp = delta;
                 } else {
-                    const ui64 step = TimestampStep();
+                    ui64 step = snapshot.TimestampStep;
                     if (delta > (((ui64(1) << 62) - 1) - timestamp) / step) {
                         return;
                     }

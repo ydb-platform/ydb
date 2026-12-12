@@ -18,9 +18,13 @@ namespace NActors {
         TInMemorySnapshot Snapshot;
         TInMemoryMetricsStats Stats;
 
-        TEvInMemoryMetricsSnapshot(TInMemorySnapshot snapshot, const TInMemoryMetricsStats& stats)
+        TVector<TMetricPoolUsage> Pools;
+
+        TEvInMemoryMetricsSnapshot(TInMemorySnapshot snapshot, const TInMemoryMetricsStats& stats,
+                TVector<TMetricPoolUsage> pools = {})
             : Snapshot(std::move(snapshot))
             , Stats(stats)
+            , Pools(std::move(pools))
         {}
     };
 

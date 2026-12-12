@@ -25,6 +25,7 @@ struct IDelayedScheduler
 {
     virtual ~IDelayedScheduler() = default;
 
+    // A null executor runs the callback on the scheduler's default queue.
     virtual void
     Schedule(TExecutorPtr executor, TDuration delay, TCallback callback) = 0;
 };

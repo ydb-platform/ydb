@@ -30,8 +30,13 @@ private:
             TCallback callback) override
         {
             Y_UNUSED(delay);
-            if (!DropCallbacks) {
+            if (DropCallbacks) {
+                return;
+            }
+            if (executor) {
                 executor->ExecuteSimple(std::move(callback));
+            } else {
+                callback();
             }
         }
 

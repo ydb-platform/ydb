@@ -140,19 +140,32 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
         DirectBlockGroup->Oracle.FlushRequestCooldown = TDuration::Minutes(1);
         auto vchunk = StartTouchedVChunk(*this);
         const auto executor = DirectBlockGroup->GetExecutor();
-        RunOnExecutor(
-            executor,
-            [&]
-            {
-                MakeDirtyMapNeedFlush(AccessBlocksDirtyMap(*vchunk));
-                InvokeFlush(*vchunk);
-                return true;
-            })
-            .GetValue(TDuration::Seconds(10));
+        const auto sync =
+            RunOnExecutor(
+                executor,
+                [&]
+                {
+                    MakeDirtyMapNeedFlush(AccessBlocksDirtyMap(*vchunk));
+                    InvokeFlush(*vchunk);
+                    return vchunk->BeginRangeSync(
+                        0,
+                        TBlockRange16::WithLength(10, 1));
+                })
+                .GetValue(TDuration::Seconds(10));
+        UNIT_ASSERT(!sync.ReadyToStart.IsReady());
         UNIT_ASSERT(!ScheduledTasks.empty());
         UNIT_ASSERT(FlushPromises.empty());
 
         vchunk->Stop().GetValue(TDuration::Seconds(10));
+        UNIT_ASSERT(sync.ReadyToStart.HasValue());
+        RunOnExecutor(
+            executor,
+            [&]
+            {
+                vchunk->EndRangeSync(sync.SyncId, false);
+                return true;
+            })
+            .GetValue(TDuration::Seconds(10));
         vchunk.reset();
         DrainExecutor(executor);
         std::weak_ptr<TDirectBlockGroupMock> group = DirectBlockGroup;

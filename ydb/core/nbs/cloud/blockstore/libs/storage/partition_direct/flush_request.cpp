@@ -48,6 +48,8 @@ TFlushRequestExecutor::TFlushRequestExecutor(
 
 TFlushRequestExecutor::~TFlushRequestExecutor()
 {
+    // Actor-system teardown can release the owning vchunk without Stop().
+    CancelCooldown();
     if (!Promise.IsReady()) {
         LOG_ERROR(
             *ActorSystem,
@@ -96,7 +98,7 @@ TString TFlushRequestExecutor::Print()
 
 void TFlushRequestExecutor::CancelCooldown()
 {
-    if (Cooldown) {
+    if (Cooldown && !Promise.IsReady()) {
         Reply({}, MakePBufferKeys(Hint.Segments));
     }
 }

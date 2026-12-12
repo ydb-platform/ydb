@@ -3,6 +3,9 @@ LIBRARY()
 INCLUDE(${ARCADIA_ROOT}/yt/ya_cpp.make.inc)
 
 SRCS(
+    arrow_columnar_batch.cpp
+    arrow_columnar_converter.cpp
+    arrow_conversion.cpp
     arrow_helpers.cpp
     arrow_parser.cpp
     arrow_writer.cpp

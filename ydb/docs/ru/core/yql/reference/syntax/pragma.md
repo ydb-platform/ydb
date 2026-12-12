@@ -472,7 +472,7 @@ SELECT $foo;
 | ------- | ---------------------- |
 | on | Cтоимостный оптимизатор выключен для текущего запроса |
 | off | Cтоимостный оптимизатор выключен для текущего запроса |
-| auto | Cтоимостный оптимизатор работает в соотвествии с текущем уровнем [CostBasedOptimizationLevel](#costbasedoptimizationlevel) |
+| auto | Стоимостный оптимизатор работает в соответствии с текущим уровнем [CostBasedOptimizationLevel](#costbasedoptimizationlevel) |
 
 ### `ydb.CostBasedOptimizationLevel` {#costbasedoptimizationlevel}
 

@@ -29,6 +29,10 @@
 #include <utility>
 #include <vector>
 
+namespace NActors {
+struct TActivationContext;
+}
+
 namespace NActors::NLog {
 struct TSettings;
 }
@@ -100,6 +104,7 @@ protected:
 
     const TOtelSettings Settings;
     const NLog::TSettings* const LogSettings;
+    TActivationContext* const CreatedInTlsActivationContext;
 
 private:
     static ui64 GetLogRecordsCount(const otel_collector_logs_v1::ExportLogsServiceRequest& request);
@@ -165,7 +170,8 @@ private:
 
     bool IsAlive() const;
     void SendLogRequest(TRequestSPtr request);
-    void ScheduleRetryRequest(TRequestSPtr request);
+    void ScheduleRetryRequest(TRequestSPtr request, std::optional<TDuration> retryBackoffOverride = std::nullopt);
+    static std::optional<TDuration> TryExtractRetryDelay(const grpc::Status& status);
     void RetryRequest(TRequestSPtr request, bool alarmExpired);
     void RemoveActiveRequest(ui64 requestId);
     bool CheckRetryCount(TRequestSPtr request);
@@ -178,6 +184,7 @@ private:
     TLockedSharedPtr<grpc::Channel> Channel;
     TLockedSharedPtr<otel_collector_logs_v1::LogsService::Stub> Stub;
     TLockedSharedPtr<grpc::Alarm> FlushAlarm;
+    TAdaptiveLock StatisticsAlarmLock;
     TLockedSharedPtr<grpc::Alarm> StatisticsAlarm;
     std::atomic<bool> FlushScheduled;
     std::atomic<bool> Stopped{false};

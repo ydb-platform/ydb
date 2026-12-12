@@ -319,7 +319,7 @@ void TLogSettingsConfigurator::ApplyLogSinkSettings(const NKikimrConfig::TLogCon
             newSinks[key] = it->second;
             oldSinks.erase(it);
         } else {
-            auto sinkPtr = CreateLogSink(sink);
+            auto sinkPtr = CreateLogSink(effectiveSettings);
             if (sinkPtr != nullptr) {
                 YDB_LOG_INFO("LogSinksConfig: Create sink");
 

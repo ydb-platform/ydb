@@ -205,14 +205,12 @@ private:
         THostMask freshDDisks,
         TPBufferKey restoreBarrier);
     void ApplyConfig(const TVChunkConfig& newConfig, const TString& message);
+    void UpdateCopier(THostIndex hostIndex);
 
     TVChunkConfig PrepareNewConfig(
         THostIndex hostIndex,
         EHostState state) const;
 
-    void OnCopierStopped(
-        THostIndex hostIndex,
-        TDDiskDataCopier::EResult result);
     void OnCopyComplete(THostIndex hostIndex, TDDiskDataCopier::EResult result);
     void DemoteIfNeeded();
     void DemoteUnavailableHostsIfNeeded();

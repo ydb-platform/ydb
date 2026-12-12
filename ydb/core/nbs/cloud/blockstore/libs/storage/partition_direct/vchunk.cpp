@@ -1413,65 +1413,51 @@ void TVChunk::ApplyConfig(
     for (THostIndex hostIndex = 0; hostIndex < VChunkConfig.GetHostCount();
          ++hostIndex)
     {
-        const bool needCopier =
-            BlocksDirtyMap->GetFreshRange(hostIndex) != std::nullopt &&
-            VChunkConfig.GetDisabledHosts().Get(hostIndex) == false;
-        const auto* copier = Copiers.FindPtr(hostIndex);
-
-        if (needCopier && !copier) {
-            // Add new copier
-
-            LOG_INFO(
-                *ActorSystem,
-                NKikimrServices::NBS_PARTITION,
-                "%s Copier %s started",
-                LogTitle.GetWithTime().c_str(),
-                PrintHostAndNode(hostIndex).c_str());
-
-            auto newCopier = Copiers[hostIndex] =
-                std::make_shared<TDDiskDataCopier>(
-                    ActorSystem,
-                    TraceService,
-                    PartitionDirectService,
-                    DiskDescription,
-                    VChunkConfig,
-                    DirectBlockGroup,
-                    this,
-                    hostIndex);
-
-            newCopier->Start().Subscribe(
-                [weakSelf = weak_from_this(), hostIndex]   //
-                (const TFuture<TDDiskDataCopier::EResult>& f)
-                {
-                    if (auto self = weakSelf.lock()) {
-                        self->OnCopyComplete(hostIndex, f.GetValue());
-                    }
-                });
-        }
-        if (!needCopier && copier) {
-            // Remove unnecessary copier
-
-            LOG_INFO(
-                *ActorSystem,
-                NKikimrServices::NBS_PARTITION,
-                "%s Copier %s stopping",
-                LogTitle.GetWithTime().c_str(),
-                PrintHostAndNode(hostIndex).c_str());
-
-            (*copier)->Stop().Subscribe(
-                [weakSelf = weak_from_this(), hostIndex]   //
-                (const TFuture<TDDiskDataCopier::EResult>& f)
-                {
-                    if (auto self = weakSelf.lock()) {
-                        self->OnCopierStopped(hostIndex, f.GetValue());
-                    }
-                });
-            Copiers.erase(hostIndex);
-
-            // Just in case, clear the locks of the deleted copier.
-            BlocksDirtyMap->ClearRangeSyncs(hostIndex);
-        }
+        UpdateCopier(hostIndex);
     }
+}
+
+void TVChunk::UpdateCopier(THostIndex hostIndex)
+{
+    const bool needCopier =
+        !VChunkConfig.GetDisabledHosts().Get(hostIndex) &&
+        BlocksDirtyMap->GetFreshRange(hostIndex).has_value();
+    if (const auto* existing = Copiers.FindPtr(hostIndex)) {
+        if (!needCopier) {
+            // Keep the copier registered until the transport replies. Stop()
+            // may also complete inline and erase it from Copiers.
+            auto copier = *existing;
+            copier->Stop(TDDiskDataCopier::EStopMode::DiscardRange);
+        }
+        return;
+    }
+    if (!needCopier) {
+        return;
+    }
+
+    LOG_INFO(
+        *ActorSystem,
+        NKikimrServices::NBS_PARTITION,
+        "%s Copier %s started",
+        LogTitle.GetWithTime().c_str(),
+        PrintHostAndNode(hostIndex).c_str());
+
+    auto copier = Copiers[hostIndex] = std::make_shared<TDDiskDataCopier>(
+        ActorSystem,
+        TraceService,
+        PartitionDirectService,
+        DiskDescription,
+        VChunkConfig,
+        DirectBlockGroup,
+        this,
+        hostIndex);
+    copier->Start().Subscribe(
+        [weakSelf = weak_from_this(), hostIndex](const auto& future)
+        {
+            if (auto self = weakSelf.lock()) {
+                self->OnCopyComplete(hostIndex, future.GetValue());
+            }
+        });
 }
 
 TVChunkConfig TVChunk::PrepareNewConfig(
@@ -1516,21 +1502,6 @@ TVChunkConfig TVChunk::PrepareNewConfig(
     return newConfig;
 }
 
-void TVChunk::OnCopierStopped(
-    THostIndex hostIndex,
-    TDDiskDataCopier::EResult result)
-{
-    Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
-
-    LOG_INFO(
-        *ActorSystem,
-        NKikimrServices::NBS_PARTITION,
-        "%s Copier %s stopped %s",
-        LogTitle.GetWithTime().c_str(),
-        PrintHostAndNode(hostIndex).c_str(),
-        ToString(result).c_str());
-}
-
 void TVChunk::OnCopyComplete(
     THostIndex hostIndex,
     TDDiskDataCopier::EResult result)
@@ -1547,14 +1518,13 @@ void TVChunk::OnCopyComplete(
         PrintHostAndNode(hostIndex).c_str(),
         ToString(result).c_str());
 
-    if (result != TDDiskDataCopier::EResult::Ok) {
-        // TODO (drbasic). Decide what to do in case of a copying error.
-        Copiers.erase(hostIndex);
-        return;
-    }
-
     Copiers.erase(hostIndex);
-    MaybeStartPersist();
+    if (result == TDDiskDataCopier::EResult::Ok) {
+        MaybeStartPersist();
+    } else if (!Stopped && result == TDDiskDataCopier::EResult::Interrupted) {
+        // The host may have been enabled again while the old I/O was draining.
+        UpdateCopier(hostIndex);
+    }
 }
 
 void TVChunk::DemoteIfNeeded()

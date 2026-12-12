@@ -1,244 +1,242 @@
 #include "query_utils.h"
 
-#include <yql/essentials/parser/proto_ast/gen/v1_antlr4/SQLv1Antlr4Lexer.h>
+#include <ydb/library/sql_identifier/ansi_quoted.h>
+#include <ydb/library/sql_identifier/sql_identifier.h>
+#include <ydb/public/lib/ydb_cli/common/ydb_path.h>
+
+#include <yql/essentials/ast/yql_ast_escaping.h>
+#include <yql/essentials/core/sql_types/normalize_name.h>
 #include <yql/essentials/parser/proto_ast/gen/v1_proto_split_antlr4/SQLv1Antlr4Parser.pb.main.h>
+#include <yql/essentials/public/issue/yql_issue.h>
 #include <yql/essentials/sql/settings/translation_settings.h>
 #include <yql/essentials/sql/v1/format/sql_format.h>
-#include <yql/essentials/sql/v1/proto_parser/proto_parser.h>
 #include <yql/essentials/sql/v1/lexer/antlr4/lexer.h>
 #include <yql/essentials/sql/v1/lexer/antlr4_ansi/lexer.h>
 #include <yql/essentials/sql/v1/proto_parser/antlr4/proto_parser.h>
 #include <yql/essentials/sql/v1/proto_parser/antlr4_ansi/proto_parser.h>
-#include <yql/essentials/public/issue/yql_issue.h>
+#include <yql/essentials/sql/v1/proto_parser/parse_tree.h>
+#include <yql/essentials/sql/v1/proto_parser/proto_parser.h>
+#include <yql/essentials/sql/v1/proto_parser/token.h>
 
 #include <library/cpp/protobuf/util/simple_reflection.h>
 
-#include <util/folder/pathsplit.h>
-#include <util/stream/str.h>
-#include <util/string/builder.h>
-#include <util/string/strip.h>
-
 #include <re2/re2.h>
 
+#include <util/folder/pathsplit.h>
+#include <util/stream/str.h>
+#include <util/string/ascii.h>
+#include <util/string/builder.h>
+#include <util/string/escape.h>
+#include <util/string/strip.h>
+#include <util/string/subst.h>
+
 #include <format>
+#include <optional>
 
 namespace NYdb::NDump {
 
 using namespace NSQLv1Generated;
-
-
-TPathSplitUnix RewriteAbsolutePath(const TPathSplitUnix& pathSplit, TStringBuf backupRoot, TStringBuf restoreRoot) {
-    TPathSplitUnix backupRootSplit(backupRoot);
-
-    size_t matchedParts = 0;
-    while (matchedParts < pathSplit.size() && matchedParts < backupRootSplit.size()
-        && pathSplit[matchedParts] == backupRootSplit[matchedParts]
-    ) {
-        ++matchedParts;
-    }
-
-    TPathSplitUnix restoreRootSplit(restoreRoot);
-    for (size_t unmatchedParts = matchedParts + 1; unmatchedParts <= backupRootSplit.size(); ++unmatchedParts) {
-        restoreRootSplit.AppendComponent("..");
-    }
-
-    return restoreRootSplit.AppendMany(pathSplit.begin() + matchedParts, pathSplit.end());
-}
-
-TString RewriteAbsolutePath(TStringBuf path, TStringBuf backupRoot, TStringBuf restoreRoot) {
-    if (backupRoot == restoreRoot) {
-        return TString(path);
-    }
-
-    TPathSplitUnix pathSplit(path);
-    return RewriteAbsolutePath(pathSplit, backupRoot, restoreRoot).Reconstruct();
-}
+using namespace NSQLTranslationV1;
 
 namespace {
 
-struct TPathRewriter {
-    const TString Database;
-    const TStringBuf BackupRoot;
-    const TStringBuf RestoreRoot;
-    const TStringBuf BackupPathPrefix;
-    const TStringBuf RestorePathPrefix;
-
-    static TString BuildDatabaseToken(TStringBuf database) {
-        if (database) {
-            return TStringBuilder() << "`" << database << "/";
-        } else {
-            return "";
-        }
-    }
-
-    static bool IsAbsolutePath(TStringBuf path) {
-        return path.StartsWith("`/") && path.EndsWith('`');
-    }
-
-    bool IsInDatabase(TStringBuf path) const {
-        return path.StartsWith(Database);
-    }
-
-    TString RewriteAbsolutePath(TStringBuf path) const {
-        if (BackupRoot == RestoreRoot) {
-            return TString(path);
-        }
-
-        return TStringBuilder() << '`' << NDump::RewriteAbsolutePath(path.Skip(1).Chop(1), BackupRoot, RestoreRoot) << '`';
-    }
-
-    TPathSplitUnix BuildAbsolutePath(TStringBuf path) const {
-        Y_DEBUG_ABORT_UNLESS(!IsAbsolutePath(path));
-        if (path.StartsWith('`')) {
-            Y_DEBUG_ABORT_UNLESS(path.EndsWith('`'));
-            path.Skip(1).Chop(1);
-        }
-        TPathSplitUnix prefixSplit(BackupPathPrefix);
-        TPathSplitUnix pathSplit(path);
-        prefixSplit.AppendMany(pathSplit.begin(), pathSplit.end());
-        return prefixSplit;
-    }
-
-    TString BuildRelativePath(const TPathSplitUnix& absoluteSplit) const {
-        Y_DEBUG_ABORT_UNLESS(absoluteSplit.IsAbsolute);
-        TPathSplitUnix relativeSplit;
-        TPathSplitUnix prefixSplit(RestorePathPrefix);
-        size_t matchedParts = 0;
-        while (matchedParts < size(absoluteSplit) && matchedParts < size(prefixSplit) && absoluteSplit[matchedParts] == prefixSplit[matchedParts]) {
-            // skip equal path components
-            ++matchedParts;
-        }
-        for (size_t unmatchedParts = matchedParts; unmatchedParts < size(prefixSplit); ++unmatchedParts) {
-            relativeSplit.AppendComponent("..");
-        }
-        relativeSplit.AppendMany(absoluteSplit.begin() + matchedParts, absoluteSplit.end());
-        return relativeSplit.Reconstruct();
-    }
-
+class TAbsolutePathRewriter {
 public:
-    explicit TPathRewriter(TStringBuf database, TStringBuf backupRoot, TStringBuf restoreRoot, TStringBuf backupPathPrefix, TStringBuf restorePathPrefix)
-        : Database(BuildDatabaseToken(database))
+    TAbsolutePathRewriter(const TString& backupDatabase, const TString& restoreDatabase, TStringBuf backupRoot, TStringBuf restoreRoot, NYql::TIssues& issues)
+        : BackupDatabase(NConsoleClient::CanonizeYdbPath(backupDatabase))
+        , RestoreDatabase(NConsoleClient::CanonizeYdbPath(restoreDatabase))
         , BackupRoot(backupRoot)
         , RestoreRoot(restoreRoot)
-        , BackupPathPrefix(backupPathPrefix)
-        , RestorePathPrefix(restorePathPrefix)
+        , Issues(issues)
     {
-    }
+        SetupRootPath(BackupRoot, BackupDatabase, "backup", BackupRootSplit);
+        SetupRootPath(RestoreRoot, RestoreDatabase, "restore", RestoreRootSplit);
 
-    TString operator()(const TString& path) const {
-        if (IsAbsolutePath(path)) {
-            if (!Database || IsInDatabase(path)) {
-                return RewriteAbsolutePath(path);
-            }
-        } else if (!BackupPathPrefix.empty() && !RestorePathPrefix.empty()) {
-            return TStringBuilder() << '`' << BuildRelativePath(NDump::RewriteAbsolutePath(BuildAbsolutePath(path), BackupRoot, RestoreRoot)) << '`';
-        }
-
-        return path;
-    }
-};
-
-struct TTokenCollector {
-    explicit TTokenCollector(std::function<TString(const TString&)>&& pathRewriter = {})
-        : PathRewriter(std::move(pathRewriter))
-    {
-    }
-
-    void operator()(const NProtoBuf::Message& message) {
-        if (const auto* token = dynamic_cast<const TToken*>(&message)) {
-            const auto& value = token->GetValue();
-            if (token->GetValue() != "<EOF>") {
-                if (!Tokens.empty()) {
-                    Tokens << ' ';
-                }
-                Tokens << (IsRefDescendent && PathRewriter ? PathRewriter(value) : value);
-            }
+        if (!InvalidPathsReason) {
+            SameBackupRoots = JoinPathWithDatabase(BackupDatabase, BackupRootSplit) == JoinPathWithDatabase(RestoreDatabase, RestoreRootSplit);
         }
     }
 
-    TStringBuilder Tokens;
-    bool IsRefDescendent = false;
-    std::function<TString(const TString&)> PathRewriter;
-};
-
-void VisitAllFields(const NProtoBuf::Message& msg, const std::function<bool(const NProtoBuf::Message&)>& callback) {
-    const auto* md = msg.GetDescriptor();
-    for (int i = 0; i < md->field_count(); ++i) {
-        const auto* fd = md->field(i);
-        NProtoBuf::TConstField field(msg, fd);
-        if (field.IsMessage()) {
-            for (size_t j = 0; j < field.Size(); ++j) {
-                const auto& message = *field.Get<NProtoBuf::Message>(j);
-                if (callback(message)) {
-                    VisitAllFields(message, callback);
-                }
-            }
-        }
+    TString RelocateAbsolute(const TString& path) {
+        return RelocateAbsolutePath(path).value_or(path);
     }
-}
 
-template <typename TRef>
-void VisitAllFields(const NProtoBuf::Message& msg, TTokenCollector& callback) {
-    const auto* md = msg.GetDescriptor();
-    for (int i = 0; i < md->field_count(); ++i) {
-        const auto* fd = md->field(i);
-        NProtoBuf::TConstField field(msg, fd);
-        if (field.IsMessage()) {
-            for (size_t j = 0; j < field.Size(); ++j) {
-                const auto& message = *field.Get<NProtoBuf::Message>(j);
-                const auto* ref = dynamic_cast<const TRef*>(&message);
-                if (ref) {
-                    callback.IsRefDescendent = true;
-                }
-
-                callback(message);
-                VisitAllFields<TRef>(message, callback);
-
-                if (ref) {
-                    callback.IsRefDescendent = false;
-                }
-            }
+protected:
+    static std::pair<TPathSplitUnix, size_t> AbsolutePathToRelative(const TPathSplitUnix& absolutePath, const TPathSplitUnix& relativeToPath) {
+        size_t matchedParts = 0;
+        while (matchedParts < absolutePath.size() && matchedParts < relativeToPath.size() && absolutePath[matchedParts] == relativeToPath[matchedParts]) {
+            ++matchedParts;
         }
+
+        TPathSplitUnix relativePathSplit;
+        for (size_t unmatchedParts = matchedParts + 1; unmatchedParts <= relativeToPath.size(); ++unmatchedParts) {
+            relativePathSplit.AppendComponent("..");
+        }
+
+        relativePathSplit.AppendMany(absolutePath.begin() + matchedParts, absolutePath.end());
+        return {relativePathSplit, relativeToPath.size() - matchedParts};
     }
-}
 
-struct TTableRefValidator {
-    // returns true if the message is not a table ref and we need to dive deeper to find it
-    bool operator()(const NProtoBuf::Message& message) {
-        const auto* ref = dynamic_cast<const TRule_table_ref*>(&message);
-        if (!ref) {
-            return true;
+    std::optional<TString> RelocateAbsolutePath(const TString& path, bool pathCanonized = false) {
+        if (InvalidPathsReason) {
+            Warn(TStringBuilder() << "Skipping path " << path.Quote() << InvalidPathsReason);
+            return std::nullopt;
         }
 
-        // implementation note: a better idea might be to create a custom grammar for validation
-        if (ref->HasBlock3() && ref->GetBlock3().HasAlt1() && ref->GetBlock3().GetAlt1().HasRule_table_key1()) {
-            // Table keys are considered save for view backups.
+        if (SameBackupRoots) {
+            return path;
+        }
+
+        const auto& canonizedPath = pathCanonized ? path : NConsoleClient::CanonizeYdbPath(path);
+        TStringBuf pathBuf(canonizedPath);
+        if (!pathBuf.SkipPrefix(BackupDatabase) || (pathBuf && !pathBuf.StartsWith('/'))) {
+            Warn(TStringBuilder() << "Skipping path " << path.Quote() << " outside backup database " << BackupDatabase.Quote());
+            return std::nullopt;
+        }
+
+        const TPathSplitUnix pathSplit(pathBuf);
+        if (!IsPathCanonized(pathBuf, pathSplit)) {
+            Warn(TStringBuilder() << "Skipping path " << path.Quote() << " that contains dot segments");
+            return std::nullopt;
+        }
+
+        auto [relativePath, unmatchedParts] = AbsolutePathToRelative(pathSplit, BackupRootSplit);
+        if (unmatchedParts > RestoreRootSplit.size()) {
+            unmatchedParts -= RestoreRootSplit.size();
+            Warn(TStringBuilder() << "Path " << path.Quote() << " resolves outside restore database" << RestoreDatabase.Quote() << (RestoreRootSplit.empty() ? " " : " from restore folder " + RestoreRootSplit.Reconstruct()) << ", skipped " << unmatchedParts << " path segments");
+        } else {
+            unmatchedParts = 0;
+        }
+
+        return JoinPathWithDatabase(RestoreDatabase, TPathSplitUnix(RestoreRootSplit).AppendMany(relativePath.begin() + unmatchedParts, relativePath.end()));
+    }
+
+    void Warn(const TString& message) {
+        Issues.AddIssue(message);
+        Issues.back().Severity = NYql::TSeverityIds::S_WARNING;
+    }
+
+    const TString BackupDatabase;
+    const TString RestoreDatabase;
+    TPathSplitUnix BackupRootSplit;
+    TPathSplitUnix RestoreRootSplit;
+    bool SameBackupRoots = false;
+
+private:
+    static TString JoinPathWithDatabase(const TString& database, const TPathSplitUnix& path) {
+        return NConsoleClient::CanonizeYdbPath(NConsoleClient::JoinYdbPath({database, path.Reconstruct()}));
+    }
+
+    static bool IsPathCanonized(TStringBuf path, const TPathSplitUnix& pathSplit) {
+        if (path != pathSplit.Reconstruct()) {
             return false;
         }
-
-        // The only kind of table references in views that we really cannot restore are evaluated absolute paths:
-        // $path = "/old_db" || "/t"; select * from $path;
-        // If the view is being restored to a different database (like "/new_db"),
-        // then the saved create view statement will need manual patching to succeed.
-        TTokenCollector tokenCollector;
-        VisitAllFields<TRule_table_ref>(*ref, tokenCollector);
-        const TString refString = tokenCollector.Tokens;
-
-        Issues.AddIssue(TStringBuilder() << "Please check that the reference: " << refString.Quote()
-            << " contains no evaluated expressions."
-        );
-        Issues.back().Severity = NYql::TSeverityIds::S_WARNING;
-
-        return false;
+        return pathSplit.empty() || pathSplit.front() != "..";
     }
 
+    void SetupRootPath(TString& path, const TString& database, const TString& name, TPathSplitUnix& destination) {
+        path = NConsoleClient::CanonizeYdbPath(path);
+
+        TStringBuf pathBuf(path);
+        if (!pathBuf.SkipPrefix(database) || (pathBuf && !pathBuf.StartsWith('/'))) {
+            InvalidPathsReason = TStringBuilder() << name << " root " << path.Quote() << " is outside " << name << " database " << database.Quote();
+            return;
+        }
+
+        if (path = pathBuf) {
+            destination = TPathSplitUnix(path);
+            if (!IsPathCanonized(path, destination)) {
+                InvalidPathsReason = TStringBuilder() << name << " root " << path.Quote() << " path contains dot only segments";
+                return;
+            }
+        }
+    }
+
+    TString BackupRoot;
+    TString RestoreRoot;
+    TString InvalidPathsReason;
     NYql::TIssues& Issues;
 };
+
+}   // namespace
+
+class TReferenceRewriterBase::TPathRewriter final : public TAbsolutePathRewriter {
+public:
+    using TAbsolutePathRewriter::TAbsolutePathRewriter;
+
+    void SetPathPrefix(const TString& backupPathPrefix, const TString& restorePathPrefix) {
+        BackupPathPrefix = backupPathPrefix ? backupPathPrefix : BackupDatabase;
+        RestorePathPrefix = restorePathPrefix ? restorePathPrefix : RestoreDatabase;
+        BackupPathPrefixSplit = CanonizePrefix(BackupPathPrefix);
+        RestorePathPrefixSplit = CanonizePrefix(RestorePathPrefix);
+    }
+
+    TString Relocate(const TString& path) {
+        if (path.StartsWith('/')) {
+            return RelocateAbsolute(path);
+        }
+
+        return RelocateRelativePath(path);
+    }
+
+private:
+    static TPathSplitUnix CanonizePrefix(TStringBuf prefix) {
+        TPathSplitUnix split(prefix);
+        split.IsAbsolute = !prefix.empty();
+        return split;
+    }
+
+    TString RelocateRelativePath(const TString& path) {
+        if (SameBackupRoots && BackupPathPrefixSplit.IsAbsolute == RestorePathPrefixSplit.IsAbsolute && BackupPathPrefixSplit == RestorePathPrefixSplit) {
+            return path;
+        }
+
+        const TPathSplitUnix pathSplit(path);
+        const auto absolutePath = TPathSplitUnix(BackupPathPrefixSplit).AppendMany(pathSplit.begin(), pathSplit.end()).Reconstruct();
+        const auto& relocatedPath = RelocateAbsolutePath(absolutePath, /* pathCanonized */ true);
+        if (!relocatedPath) {
+            return path;
+        }
+
+        return AbsolutePathToRelative(TPathSplitUnix(*relocatedPath), RestorePathPrefixSplit).first.Reconstruct();
+    }
+
+    TPathSplitUnix BackupPathPrefixSplit;
+    TPathSplitUnix RestorePathPrefixSplit;
+    TString BackupPathPrefix;
+    TString RestorePathPrefix;
+};
+
+namespace {
+
+std::optional<TString> DecodeIdentifier(TStringBuf token) {
+    if (token.StartsWith('`')) {
+        return NKikimr::UnquoteYqlIdentifier(token);
+    }
+
+    if (token.size() >= 2 && token.StartsWith('"') && token.EndsWith('"')) {
+        return NKikimr::UnescapeAnsiQuoted(token);
+    }
+
+    return TString(token);
+}
+
+TString AbsolutePath(TStringBuf path, TStringBuf prefix) {
+    if (path.StartsWith('/')) {
+        return TString(path);
+    }
+
+    TPathSplitUnix split(prefix);
+    const TPathSplitUnix relative(path);
+    split.AppendMany(relative.begin(), relative.end());
+    return split.Reconstruct();
+}
 
 TString GetToken(TStringInput query, TStringBuf pattern) {
     TString line;
     while (query.ReadLine(line)) {
         StripInPlace(line);
+
         if (line.StartsWith(pattern)) {
             return TString(TStringBuf(line).Skip(pattern.size()).Chop(1 /* last " */));
         }
@@ -247,7 +245,487 @@ TString GetToken(TStringInput query, TStringBuf pattern) {
     return "";
 }
 
-} // anonymous
+void VisitQueryFields(const NProtoBuf::Message& msg, const std::function<bool(const NProtoBuf::Message&)>& callback) {
+    const auto* md = msg.GetDescriptor();
+    for (int i = 0; i < md->field_count(); ++i) {
+        const auto* fd = md->field(i);
+        NProtoBuf::TConstField field(msg, fd);
+        if (field.IsMessage()) {
+            for (size_t j = 0; j < field.Size(); ++j) {
+                const auto& message = *field.Get<NProtoBuf::Message>(j);
+                if (callback(message)) {
+                    VisitQueryFields(message, callback);
+                }
+            }
+        }
+    }
+}
+
+}   // namespace
+
+TReferenceRewriterBase::TReferenceRewriterBase(TQueryTokens& query, const TString& backupDatabase, TStringBuf backupRoot, const TString& restoreDatabase,
+    TStringBuf restoreRoot, TString objectDescription, NYql::TIssues& issues)
+    : Paths(std::make_unique<TPathRewriter>(backupDatabase, restoreDatabase, backupRoot, restoreRoot, issues))
+    , Tokens(query.Tokens)
+    , AnsiLexer(query.AnsiLexer)
+    , BackupDatabase(backupDatabase)
+    , RestoreRoot(restoreRoot)
+    , RestoreDatabase(restoreDatabase)
+    , ObjectDescription(std::move(objectDescription))
+    , Issues(issues)
+{
+}
+
+TReferenceRewriterBase::~TReferenceRewriterBase() = default;
+
+bool TReferenceRewriterBase::Visit(const NProtoBuf::Message& root) {
+    VisitQueryFields(root, [&](const NProtoBuf::Message& message) {
+        const auto* stmt = dynamic_cast<const TRule_sql_stmt_core*>(&message);
+        if (!stmt) {
+            return true;
+        }
+
+        if (stmt->HasAlt_sql_stmt_core1()) {
+            RewritePragma(stmt->GetAlt_sql_stmt_core1().GetRule_pragma_stmt1());
+        }
+
+        return false;
+    });
+
+    VisitReferences(root);
+    RewriteTables();
+    return !Failed;
+}
+
+void TReferenceRewriterBase::BindCte(TString name) {
+    // Queued table references keep their lexical scope until their paths are rewritten.
+    VisibleCte = &CteBindings.emplace_back(TCteBinding{std::move(name), VisibleCte});
+}
+
+bool TReferenceRewriterBase::IsVisibleCte(const TCteBinding* binding, const TString& name) {
+    for (; binding; binding = binding->Outer) {
+        if (binding->Name == name) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+TString TReferenceRewriterBase::BindingName(const TRule_bind_parameter& binding) {
+    return IdentifierValue(Tokens.at(binding.GetEndTokenIndex()).Content);
+}
+
+bool TReferenceRewriterBase::IsSourceExpression(const TRule_expr& expr) {
+    auto range = GetTokenIndexRange(expr);
+    bool isSource = false;
+    VisitQueryFields(expr, [&](const NProtoBuf::Message& message) {
+        if (const auto* binding = dynamic_cast<const TRule_bind_parameter*>(&message)) {
+            if (GetTokenIndexRange(*binding) == range) {
+                isSource = NamedSources.contains(BindingName(*binding));
+            }
+
+            return false;
+        }
+
+        if (const auto* parens = dynamic_cast<const TRule_smart_parenthesis*>(&message)) {
+            if (GetTokenIndexRange(*parens) != range || !parens->GetBlock2().HasAlt1()) {
+                return false;
+            }
+
+            const auto* tuple = GetTupleOrExpr(*parens);
+            if (!tuple || !IsOnlySubExpr(parens->GetBlock2().GetAlt1().GetRule_select_subexpr1())) {
+                isSource = true;
+                return false;
+            }
+
+            if (tuple->HasBlock2() || !tuple->GetBlock3().empty() || tuple->HasBlock4()) {
+                return false;
+            }
+
+            // Parentheses around a single expression preserve its binding.
+            range = GetTokenIndexRange(tuple->GetRule_expr1());
+        }
+
+        return !isSource;
+    });
+    return isSource;
+}
+
+void TReferenceRewriterBase::VisitAssignment(const TRule_named_nodes_stmt& stmt) {
+    const auto& rhs = stmt.GetBlock3();
+    const bool isSource = rhs.HasAlt2() || IsSourceExpression(rhs.GetAlt1().GetRule_expr1());
+    VisitReferences(rhs);
+
+    // The right-hand side can read the previous binding of the same name.
+    VisitQueryFields(stmt.GetRule_bind_parameter_list1(), [&](const NProtoBuf::Message& message) {
+        if (const auto* binding = dynamic_cast<const TRule_bind_parameter*>(&message)) {
+            auto name = BindingName(*binding);
+            if (isSource && name != "_") {
+                NamedSources.insert(std::move(name));
+            } else {
+                NamedSources.erase(name);
+            }
+
+            return false;
+        }
+
+        return true;
+    });
+}
+
+void TReferenceRewriterBase::VisitScopedReferences(const NProtoBuf::Message& root, const NProtoBuf::Message* parameters) {
+    auto outerSources = NamedSources;
+    const bool outerCluster = ExternalCluster;
+
+    if (const auto* binding = dynamic_cast<const TRule_bind_parameter*>(parameters)) {
+        NamedSources.erase(BindingName(*binding));
+    } else if (parameters) {
+        VisitQueryFields(*parameters, [&](const NProtoBuf::Message& message) {
+            if (const auto* binding = dynamic_cast<const TRule_bind_parameter*>(&message)) {
+                NamedSources.erase(BindingName(*binding));
+                return false;
+            }
+
+            return true;
+        });
+    }
+
+    VisitReferences(root);
+    NamedSources.swap(outerSources);
+    ExternalCluster = outerCluster;
+}
+
+void TReferenceRewriterBase::VisitReferences(const NProtoBuf::Message& root) {
+    VisitQueryFields(root, [&](const NProtoBuf::Message& message) {
+        if (const auto* stmt = dynamic_cast<const TRule_named_nodes_stmt*>(&message)) {
+            VisitAssignment(*stmt);
+        } else if (const auto* def = dynamic_cast<const TRule_define_action_or_subquery_stmt*>(&message)) {
+            VisitScopedReferences(def->GetRule_define_action_or_subquery_body8(), def->HasBlock5() ? &def->GetBlock5() : nullptr);
+            NamedSources.erase(BindingName(def->GetRule_bind_parameter3()));
+        } else if (const auto* body = dynamic_cast<const TRule_define_action_or_subquery_body*>(&message)) {
+            VisitScopedReferences(*body);
+        } else if (const auto* lambda = dynamic_cast<const TRule_lambda*>(&message); lambda && lambda->HasBlock2()) {
+            VisitScopedReferences(lambda->GetBlock2(), &lambda->GetRule_smart_parenthesis1());
+        } else if (const auto* loop = dynamic_cast<const TRule_for_stmt*>(&message)) {
+            VisitReferences(loop->GetRule_expr6());
+            VisitScopedReferences(loop->GetRule_do_stmt7(), &loop->GetRule_bind_parameter4());
+
+            if (loop->HasBlock8()) {
+                VisitReferences(loop->GetBlock8());
+            }
+        } else if (const auto* decl = dynamic_cast<const TRule_declare_stmt*>(&message)) {
+            NamedSources.erase(BindingName(decl->GetRule_bind_parameter2()));
+        } else if (const auto* imported = dynamic_cast<const TRule_named_bind_parameter*>(&message)) {
+            NamedSources.erase(BindingName(imported->HasBlock2() ? imported->GetBlock2().GetRule_bind_parameter2() : imported->GetRule_bind_parameter1()));
+        } else if (const auto* materialize = dynamic_cast<const TRule_materialize_stmt*>(&message)) {
+            VisitReferences(*materialize);
+            NamedSources.insert(BindingName(materialize->GetRule_bind_parameter4()));
+        } else if (const auto* use = dynamic_cast<const TRule_use_stmt*>(&message)) {
+            ExternalCluster = RewriteCluster(use->GetRule_cluster_expr2());
+        } else if (dynamic_cast<const TRule_select_stmt*>(&message) || dynamic_cast<const TRule_select_subexpr*>(&message) ||
+                   dynamic_cast<const TRule_select_unparenthesized_stmt*>(&message)) {
+            const auto* outerCte = VisibleCte;
+            VisitReferences(message);
+            VisibleCte = outerCte;
+        } else if (const auto* binding = dynamic_cast<const TRule_cte_binding*>(&message)) {
+            const auto& key = binding->GetRule_cte_key2().GetRule_id_table_or_type1();
+            auto name = IdentifierValue(Tokens.at(key.GetStartTokenIndex()).Content);
+
+            // A recursive binding can reference itself. Other bindings become visible after their SELECT.
+            if (binding->HasBlock1()) {
+                BindCte(std::move(name));
+            }
+
+            VisitReferences(binding->GetRule_cte_value5());
+
+            if (!binding->HasBlock1()) {
+                BindCte(std::move(name));
+            }
+        } else if (const auto* read = dynamic_cast<const TRule_table_ref*>(&message)) {
+            if (VisibleCte) {
+                const auto* name = GetCTERef(*read);
+                if (name && IsVisibleCte(VisibleCte, IdentifierValue(Tokens.at(name->GetStartTokenIndex()).Content))) {
+                    return false;
+                }
+            }
+
+            const auto* cluster = read->HasBlock1() ? &read->GetBlock1().GetRule_cluster_expr1() : nullptr;
+            const auto& key = read->GetBlock3();
+            if (!cluster && key.HasAlt2()) {
+                const auto& call = key.GetAlt2();
+                auto name = DecodeIdentifier(Tokens.at(call.GetRule_an_id_expr1().GetStartTokenIndex()).Content);
+                if (call.HasBlock3() && call.GetBlock3().GetBlock2().empty() && name && !NYql::NormalizeName({}, *name) && *name == "astable") {
+                    return true;   // AS_TABLE takes a row expression, which can contain nested reads.
+                }
+            }
+
+            if (key.HasAlt3() && !read->HasBlock2() && !key.GetAlt3().HasBlock2() && !key.GetAlt3().HasBlock3()
+                && NamedSources.contains(BindingName(key.GetAlt3().GetRule_bind_parameter1()))) {
+                return false;
+            }
+
+            const auto* table = key.HasAlt1() ? &key.GetAlt1().GetRule_table_key1().GetRule_id_table_or_type1() : nullptr;
+            VisitTable(cluster, read->HasBlock2(), table ? std::optional(table->GetStartTokenIndex()) : std::nullopt, GetTokenIndexRange(*read));
+            return !table;   // Table function arguments can contain subqueries.
+        } else {
+            return VisitSpecific(message);
+        }
+
+        return false;
+    });
+}
+
+void TReferenceRewriterBase::UseImplicitPrefix() {
+    if (!RestoreRoot || RestoreRoot == RestoreDatabase) {
+        return;
+    }
+
+    NeedsImplicitPrefix = true;
+}
+
+TString TReferenceRewriterBase::ImplicitPrefixPragma() const {
+    if (NeedsImplicitPrefix && !GlobalPrefixReset) {
+        return TStringBuilder() << "PRAGMA TablePathPrefix = " << QuotePrefix(RestoreRoot) << ';';
+    }
+
+    return {};
+}
+
+bool TReferenceRewriterBase::UsesExternalCluster() const {
+    return ExternalCluster;
+}
+
+TString TReferenceRewriterBase::QuotePrefix(TStringBuf path) const {
+    if (AnsiLexer) {
+        return NKikimr::QuoteAnsiStringLiteral(path);
+    }
+
+    return TStringBuilder() << '"' << EscapeC(path) << '"';
+}
+
+TString TReferenceRewriterBase::PragmaStringValue(TStringBuf token) {
+    if (token.StartsWith("@@") && token.EndsWith("@@") && token.size() >= 4) {
+        TString value(token.SubStr(/* beg */ 2, token.size() - 4));
+        SubstGlobal(value, "@@@@", "@@");
+        return value;
+    }
+
+    if (!token.StartsWith('\'') && !token.StartsWith('"')) {
+        return TString(token);
+    }
+
+    if (AnsiLexer) {
+        return NKikimr::UnescapeAnsiQuoted(token);
+    }
+
+    TString value;
+    TStringOutput out(value);
+    size_t consumed = 0;
+    const auto quoted = token.SubStr(1);
+    if (NYql::UnescapeArbitraryAtom(quoted, token.front(), &out, &consumed) != NYql::EUnescapeResult::OK || consumed != quoted.size()) {
+        Issues.AddIssue(TStringBuilder() << "Invalid path prefix literal in " << ObjectDescription << ": " << token);
+        Failed = true;
+        return {};
+    }
+
+    return value;
+}
+
+TString TReferenceRewriterBase::IdentifierValue(TStringBuf token) {
+    if (auto name = DecodeIdentifier(token)) {
+        return std::move(*name);
+    }
+
+    Issues.AddIssue(TStringBuilder() << "Invalid quoted identifier in " << ObjectDescription << ": " << token);
+    Failed = true;
+    return {};
+}
+
+const TReferenceRewriterBase::TPathPrefix& TReferenceRewriterBase::LocalPrefix() const {
+    if (ClusterPrefix.Backup) {
+        return ClusterPrefix;
+    }
+
+    return ProviderPrefix.Backup ? ProviderPrefix : GlobalPrefix;
+}
+
+void TReferenceRewriterBase::Warn(const TTokenIndexRange& range) {
+    Issues.AddIssue(TStringBuilder() << "Check computed reference " << QueryText(Tokens, range).Quote() << " in " << ObjectDescription
+                                     << " before restoring to a different directory");
+    Issues.back().Severity = NYql::TSeverityIds::S_WARNING;
+}
+
+bool TReferenceRewriterBase::VisitSpecific(const google::protobuf::Message& message) {
+    Y_UNUSED(message);
+    return true;
+}
+
+void TReferenceRewriterBase::VisitTable(const TRule_cluster_expr* cluster, bool temporary, std::optional<ui32> pathToken, const TTokenIndexRange& range) {
+    const bool external = cluster ? RewriteCluster(*cluster) : ExternalCluster;
+
+    if (temporary) {
+        return;
+    }
+
+    if (!pathToken) {
+        Warn(range);
+
+        if (!external && !LocalPrefix().Backup) {
+            UseImplicitPrefix();
+        }
+
+        return;
+    }
+
+    if (external || !RestoreRoot) {
+        return;
+    }
+
+    auto path = IdentifierValue(Tokens.at(*pathToken).Content);
+    if (!path.StartsWith('/') && !LocalPrefix().Backup && (!BackupDatabase || !RestoreDatabase)) {
+        UseImplicitPrefix();
+
+        if (!BackupDatabase) {
+            return;   // Old view dumps may not record the source database.
+        }
+    }
+
+    Tables.push_back({*pathToken, std::move(path), cluster ? nullptr : VisibleCte});
+}
+
+void TReferenceRewriterBase::RewriteTables() {
+    if (NeedsImplicitPrefix && GlobalPrefixReset) {
+        Tokens.at(*GlobalPrefixReset).Content = QuotePrefix(RestoreRoot);
+    }
+
+    if (Tables.empty()) {
+        return;
+    }
+
+    // A computed reference can require a query-wide prefix even after an earlier literal.
+    const auto& prefix = LocalPrefix();
+    if (prefix.Backup) {
+        Paths->SetPathPrefix(prefix.Backup, prefix.Restore);
+    } else {
+        // Clearing the global prefix makes YDB look up names from the schema root.
+        const TString base = GlobalPrefixReset ? "/" : "";
+        Paths->SetPathPrefix(base, NeedsImplicitPrefix ? TString(RestoreRoot) : base);
+    }
+
+    for (const auto& table : Tables) {
+        auto& token = Tokens.at(table.TokenIndex).Content;
+        const auto relocated = Paths->Relocate(table.Path);
+        if (relocated != table.Path) {
+            token = NKikimr::QuoteYqlIdentifier(relocated);
+        }
+
+        if (IsVisibleCte(table.VisibleCte, relocated)) {
+            // Relocation can give a physical table the same name as a visible CTE.
+            token.prepend("db.");
+        }
+    }
+}
+
+bool TReferenceRewriterBase::RewriteCluster(const TRule_cluster_expr& cluster) {
+    const auto& key = cluster.GetBlock2();
+    if (!key.HasAlt1()) {
+        Warn(GetTokenIndexRange(cluster));
+        return true;
+    }
+
+    const auto& nameNode = key.GetAlt1().GetRule_pure_column_or_named1();
+    if (!nameNode.HasAlt_pure_column_or_named2()) {
+        Warn(GetTokenIndexRange(cluster));
+        return true;
+    }
+
+    if (cluster.HasBlock1() && !AsciiEqualsIgnoreCase(Tokens.at(cluster.GetStartTokenIndex()).Content, "kikimr")) {
+        return true;
+    }
+
+    auto& token = Tokens.at(nameNode.GetStartTokenIndex()).Content;
+    const auto name = IdentifierValue(token);
+    if (name == "db") {
+        return false;
+    }
+
+    if (name == "*") {
+        Warn(GetTokenIndexRange(cluster));
+    } else if (RestoreRoot) {
+        const auto relocated = Paths->RelocateAbsolute(AbsolutePath(name, BackupDatabase));
+        if (relocated != name) {
+            token = NKikimr::QuoteYqlIdentifier(relocated);
+        }
+    }
+
+    return true;
+}
+
+void TReferenceRewriterBase::RewritePragma(const TRule_pragma_stmt& stmt) {
+    if (stmt.GetRule_opt_id_prefix_or_type2().HasBlock1()) {
+        return;
+    }
+
+    auto& pragma = Tokens.at(stmt.GetRule_an_id3().GetStartTokenIndex()).Content;
+    const bool relative = AsciiEqualsIgnoreCase(pragma, "RelativePathPrefix");
+    if (!relative && !AsciiEqualsIgnoreCase(pragma, "TablePathPrefix")) {
+        return;
+    }
+
+    if (!stmt.HasBlock4()) {
+        Warn(GetTokenIndexRange(stmt));
+        return;
+    }
+
+    const auto& args = stmt.GetBlock4();
+    const auto* value = args.HasAlt1() ? &args.GetAlt1().GetRule_pragma_value2() : &args.GetAlt2().GetRule_pragma_value2();
+    auto* prefix = &GlobalPrefix;
+
+    if (args.HasAlt2() && !args.GetAlt2().GetBlock3().empty()) {
+        const auto scope = PragmaStringValue(Tokens.at(value->GetStartTokenIndex()).Content);
+        if (scope == "db") {
+            prefix = &ClusterPrefix;
+        } else if (scope == "kikimr") {
+            prefix = &ProviderPrefix;
+        } else {
+            return;
+        }
+
+        value = &args.GetAlt2().GetBlock3(0).GetRule_pragma_value2();
+    }
+
+    if (!value->HasAlt_pragma_value3()) {
+        Warn(GetTokenIndexRange(stmt));
+        return;
+    }
+
+    auto& token = Tokens.at(value->GetStartTokenIndex()).Content;
+    const auto path = PragmaStringValue(token);
+    const TStringBuf base = relative ? TStringBuf(BackupDatabase) : TStringBuf("/");
+    prefix->Backup = relative || path ? AbsolutePath(path, base) : TString();
+
+    if (relative && RestoreRoot) {
+        // The relocated prefix can be outside the target database. TablePathPrefix accepts an absolute path.
+        pragma = "TablePathPrefix";
+    }
+
+    if (prefix == &GlobalPrefix) {
+        GlobalPrefixReset = prefix->Backup ? std::nullopt : std::optional(value->GetStartTokenIndex());
+    }
+
+    if (RestoreRoot && prefix->Backup) {
+        prefix->Restore = Paths->RelocateAbsolute(prefix->Backup);
+        token = QuotePrefix(prefix->Restore);
+    } else {
+        prefix->Restore.clear();
+    }
+}
+
+TString RewriteAbsolutePath(const TString& path, TStringBuf backupRoot, TStringBuf restoreRoot) {
+    NYql::TIssues issues;
+    return TAbsolutePathRewriter("", "", backupRoot, restoreRoot, issues).RelocateAbsolute(path);
+}
 
 TString GetBackupRoot(const TString& query) {
     return GetToken(query, R"(-- backup root: ")");
@@ -293,7 +771,7 @@ TVector<TSecretSetting> GetSecretSettings(const TString& query) {
     return result;
 }
 
-bool SqlToProtoAst(const TString& queryStr, TRule_sql_query& queryProto, NYql::TIssues& issues) {
+bool SqlToProtoAst(const TString& queryStr, TRule_sql_query& queryProto, NYql::TIssues& issues, NSQLTranslation::TTranslationSettings* parsedSettings) {
     NSQLTranslation::TTranslationSettings settings;
     if (!NSQLTranslation::ParseTranslationSettings(queryStr, settings, issues)) {
         return false;
@@ -316,7 +794,31 @@ bool SqlToProtoAst(const TString& queryStr, TRule_sql_query& queryProto, NYql::T
     }
 
     queryProto = static_cast<const TSQLv1ParserAST&>(*parserProto).GetRule_sql_query();
+
+    if (parsedSettings) {
+        *parsedSettings = std::move(settings);
+    }
+
     return true;
+}
+
+bool TQueryTokens::Parse(const TString& sql, TRule_sql_query& ast, NYql::TIssues& issues) {
+    NSQLTranslation::TTranslationSettings settings;
+    if (!SqlToProtoAst(sql, ast, issues, &settings)) {
+        return false;
+    }
+
+    TLexers lexers;
+    lexers.Antlr4 = MakeAntlr4LexerFactory();
+    lexers.Antlr4Ansi = MakeAntlr4AnsiLexerFactory();
+    AnsiLexer = settings.AnsiLexer;
+    auto lexer = MakeLexer(lexers, AnsiLexer);
+    Tokens.clear();
+    return NSQLTranslation::Tokenize(*lexer, sql, "", Tokens, issues, NSQLTranslation::SQL_MAX_PARSER_ERRORS);
+}
+
+TStringBuf TQueryTokens::LexerDirective() const {
+    return AnsiLexer ? "--!ansi_lexer\n" : "";
 }
 
 bool Format(const TString& query, TString& formattedQuery, NYql::TIssues& issues) {
@@ -335,41 +837,43 @@ bool Format(const TString& query, TString& formattedQuery, NYql::TIssues& issues
     return formatter->Format(query, formattedQuery, issues);
 }
 
-bool ValidateTableRefs(const TRule_sql_query& query, NYql::TIssues& issues) {
-    TTableRefValidator tableRefValidator(issues);
-    VisitAllFields(query, tableRefValidator);
-    return tableRefValidator.Issues.Empty();
-}
-
-template <typename TRef>
-TString RewriteRefs(const TRule_sql_query& query, TStringBuf db, TStringBuf backupRoot, TStringBuf restoreRoot, TStringBuf backupPathPrefix, TStringBuf restorePathPrefix) {
-    TTokenCollector tokenCollector(TPathRewriter(db, backupRoot, restoreRoot, backupPathPrefix, restorePathPrefix));
-    VisitAllFields<TRef>(query, tokenCollector);
-    return tokenCollector.Tokens;
-}
-
-template <typename TRef>
-bool RewriteRefs(TString& queryStr, TStringBuf db, TStringBuf backupRoot, TStringBuf restoreRoot, TStringBuf backupPathPrefix, TStringBuf restorePathPrefix, NYql::TIssues& issues) {
-    TRule_sql_query queryProto;
-    if (!SqlToProtoAst(queryStr, queryProto, issues)) {
+bool RewriteObjectRefs(TString& query, const TString& restoreDatabase, TStringBuf restoreRoot, NYql::TIssues& issues) {
+    TRule_sql_query ast;
+    TQueryTokens parsed;
+    if (!parsed.Parse(query, ast, issues)) {
         return false;
     }
 
-    const auto rewrittenQuery = RewriteRefs<TRef>(queryProto, db, backupRoot, restoreRoot, backupPathPrefix, restorePathPrefix);
-    // formatting here is necessary for the view to have pretty text inside it after the creation
-    if (!Format(rewrittenQuery, queryStr, issues)) {
+    TAbsolutePathRewriter paths(GetDatabase(query), restoreDatabase, GetBackupRoot(query), restoreRoot, issues);
+    bool valid = true;
+    VisitQueryFields(ast, [&](const NProtoBuf::Message& message) {
+        const auto* ref = dynamic_cast<const TRule_object_ref*>(&message);
+        if (!ref) {
+            return true;
+        }
+
+        const auto& name = ref->GetRule_id_or_at2().GetRule_an_id_or_type2();
+        auto& token = parsed.Tokens.at(name.GetStartTokenIndex()).Content;
+        const auto path = DecodeIdentifier(token);
+        if (!path) {
+            issues.AddIssue(TStringBuilder() << "Invalid quoted identifier: " << token);
+            valid = false;
+        } else if (path->StartsWith('/')) {
+            const auto relocated = paths.RelocateAbsolute(*path);
+            if (relocated != *path) {
+                token = NKikimr::QuoteYqlIdentifier(relocated);
+            }
+        }
+
+        return false;
+    });
+
+    if (!valid) {
         return false;
     }
 
+    query = QueryText(parsed.Tokens, GetTokenIndexRange(ast), { .IsSurroundingTriviaIncluded = true });
     return true;
-}
-
-bool RewriteTableRefs(TString& query, TStringBuf backupRoot, TStringBuf restoreRoot, TStringBuf backupPathPrefix, TStringBuf restorePathPrefix, NYql::TIssues& issues) {
-    return RewriteRefs<TRule_an_id_table>(query, "", backupRoot, restoreRoot, backupPathPrefix, restorePathPrefix, issues);
-}
-
-bool RewriteObjectRefs(TString& query, TStringBuf restoreRoot, NYql::TIssues& issues) {
-    return RewriteRefs<TRule_object_ref>(query, GetDatabase(query), GetBackupRoot(query), restoreRoot, "", "", issues);
 }
 
 bool RewriteCreateQuery(TString& query, std::string_view pattern, const std::string& dbPath, NYql::TIssues& issues) {

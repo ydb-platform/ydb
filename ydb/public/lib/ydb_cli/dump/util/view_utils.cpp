@@ -1,17 +1,17 @@
 #include "query_utils.h"
 #include "view_utils.h"
 
-#include <yql/essentials/parser/proto_ast/gen/v1_antlr4/SQLv1Antlr4Lexer.h>
+#include <ydb/library/sql_identifier/sql_identifier.h>
+
 #include <yql/essentials/parser/proto_ast/gen/v1_proto_split_antlr4/SQLv1Antlr4Parser.pb.main.h>
 #include <yql/essentials/public/issue/yql_issue.h>
 #include <yql/essentials/sql/settings/translation_settings.h>
 #include <yql/essentials/sql/v1/lexer/antlr4/lexer.h>
 #include <yql/essentials/sql/v1/lexer/antlr4_ansi/lexer.h>
 #include <yql/essentials/sql/v1/lexer/lexer.h>
+#include <yql/essentials/sql/v1/proto_parser/token.h>
 
 #include <util/string/builder.h>
-
-#include <re2/re2.h>
 
 namespace NYdb::NDump {
 
@@ -21,18 +21,40 @@ using namespace NSQLv1Generated;
 
 namespace {
 
-bool ValidateViewQuery(const TString& query, NYql::TIssues& issues) {
-    TRule_sql_query queryProto;
-    if (!SqlToProtoAst(query, queryProto, issues)) {
-        return false;
+const TRule_sql_stmt_core* FinalViewStatement(const TRule_sql_query& ast, TRule_sql_stmt_core::AltCase expected, NYql::TIssues& issues) {
+    const auto& list = ast.GetAlt_sql_query1().GetRule_sql_stmt_list1().GetBlock2();
+    const auto* stmt = &list.GetRule_sql_stmt1();
+
+    for (const auto& next : list.GetBlock2()) {
+        // These are the statements that NeedUseForAllStatements saves in a view's context.
+        switch (stmt->GetRule_sql_stmt_core2().GetAltCase()) {
+            case TRule_sql_stmt_core::kAltSqlStmtCore1:   // PRAGMA
+            case TRule_sql_stmt_core::kAltSqlStmtCore3:   // named expression
+            case TRule_sql_stmt_core::kAltSqlStmtCore6:   // USE
+            case TRule_sql_stmt_core::kAltSqlStmtCore12:   // DECLARE
+            case TRule_sql_stmt_core::kAltSqlStmtCore13:   // IMPORT
+            case TRule_sql_stmt_core::kAltSqlStmtCore14:   // EXPORT
+            case TRule_sql_stmt_core::kAltSqlStmtCore18:   // DEFINE ACTION or SUBQUERY
+                break;
+            default:
+                issues.AddIssue("Unexpected statement in the view context");
+                return nullptr;
+        }
+        stmt = &next.GetRule_sql_stmt2();
     }
 
-    return ValidateTableRefs(queryProto, issues);
+    const auto& core = stmt->GetRule_sql_stmt_core2();
+    if (stmt->HasBlock1() || core.GetAltCase() != expected) {
+        issues.AddIssue(expected == TRule_sql_stmt_core::kAltSqlStmtCore2 ? "Expected SELECT after the view context statements"
+                                                                          : "Expected CREATE VIEW after the view context statements");
+        return nullptr;
+    }
+
+    return &core;
 }
 
-void ValidateViewQuery(const TString& query, const TString& dbPath, NYql::TIssues& issues) {
-    NYql::TIssues subIssues;
-    if (!ValidateViewQuery(query, subIssues)) {
+void ReportViewIssues(const TString& query, const TString& dbPath, const NYql::TIssues& subIssues, NYql::TIssues& issues) {
+    if (!subIssues.Empty()) {
         NYql::TIssue restorabilityIssue(TStringBuilder()
             << "Restorability of the view " << dbPath.Quote() << " cannot be guaranteed. "
             << "For more information, please refer to the 'ydb tools dump' documentation. "
@@ -40,63 +62,13 @@ void ValidateViewQuery(const TString& query, const TString& dbPath, NYql::TIssue
         );
 
         restorabilityIssue.Severity = NYql::TSeverityIds::S_WARNING;
+
         for (const auto& subIssue : subIssues) {
             restorabilityIssue.AddSubIssue(MakeIntrusive<NYql::TIssue>(subIssue));
         }
 
         issues.AddIssue(std::move(restorabilityIssue));
     }
-}
-
-bool RewriteTablePathPrefix(
-        TString& query,
-        TStringBuf backupRoot,
-        TStringBuf restoreRoot,
-        bool restoreRootIsDatabase,
-        TString& backupPathPrefix,
-        TString& restorePathPrefix,
-        NYql::TIssues& issues)
-{
-    restorePathPrefix = restoreRoot;
-
-    re2::RE2::Options options;
-    options.set_case_sensitive(false);
-    re2::RE2 pattern(R"(PRAGMA TablePathPrefix = '(\S+)';)", options);
-
-    if (!re2::RE2::PartialMatch(query, pattern, &backupPathPrefix)) {
-        if (!restoreRootIsDatabase) {
-            // Initially, the view relied on the implicit table path prefix;
-            // however, this approach is now incorrect because the requested restore root differs from the database root.
-            // We need to explicitly set the TablePathPrefix pragma to ensure that the reference targets
-            // keep the same relative positions to the view's location as before.
-
-            size_t contextRecreationEnd = query.find("CREATE VIEW");
-            if (contextRecreationEnd == TString::npos) {
-                issues.AddIssue(TStringBuilder() << "no create view statement in the query: " << query);
-                return false;
-            }
-
-            query.insert(contextRecreationEnd, TString(
-                std::format("PRAGMA TablePathPrefix = '{}';\n", restoreRoot.data())
-            ));
-        }
-        return true;
-    }
-
-    restorePathPrefix = RewriteAbsolutePath(backupPathPrefix, backupRoot, restoreRoot);
-    if (backupRoot == restoreRoot) {
-        return true;
-    }
-
-    const auto rewrite = std::format(R"(PRAGMA TablePathPrefix = '{}';)", restorePathPrefix.c_str());
-    if (!re2::RE2::Replace(&query, pattern, rewrite)) {
-        issues.AddIssue(TStringBuilder() << "Query: " << query.Quote()
-            << " does not contain the pattern: \"" << pattern.pattern() << "\""
-        );
-        return false;
-    }
-
-    return true;
 }
 
 bool BuildTranslationSettings(const TString& query, google::protobuf::Arena& arena, TTranslationSettings& settings, NYql::TIssues& issues) {
@@ -165,29 +137,44 @@ TString BuildCreateViewQuery(
         const TString& backupRoot,
         NYql::TIssues& issues)
 {
-    TViewQuerySplit split;
-    if (!SplitViewQuery(viewQuery, split, issues)) {
-        return "";
+    TRule_sql_query ast;
+    TQueryTokens parsed;
+    if (!parsed.Parse(viewQuery, ast, issues)) {
+        return {};
     }
 
-    const TString creationQuery = std::format(
-        "-- database: \"{}\"\n"
-        "-- backup root: \"{}\"\n"
-        "{}\n"
-        "CREATE VIEW IF NOT EXISTS `{}` WITH (security_invoker = TRUE) AS\n"
-        "    {};\n",
-        database.data(),
-        backupRoot.data(),
-        split.ContextRecreation.data(),
-        name.data(),
-        split.Select.data()
-    );
+    const auto* statement = FinalViewStatement(ast, TRule_sql_stmt_core::kAltSqlStmtCore2, issues);
+    if (!statement) {
+        return {};
+    }
 
-    ValidateViewQuery(creationQuery, dbPath, issues);
+    NYql::TIssues subIssues;
+    TReferenceRewriterBase rewriter(
+        parsed, database, backupRoot, /* restoreDatabase */ {}, /* restoreRoot */ {}, TStringBuilder() << "view " << dbPath.Quote(), subIssues);
+    if (!rewriter.Visit(ast)) {
+        issues.AddIssues(subIssues);
+        return {};
+    }
 
+    ReportViewIssues(viewQuery, dbPath, subIssues, issues);
+
+    auto& select = parsed.Tokens.at(statement->GetStartTokenIndex()).Content;
+    select = TStringBuilder() << "CREATE VIEW IF NOT EXISTS " << (rewriter.UsesExternalCluster() ? "db." : "")
+                              << NKikimr::QuoteYqlIdentifier(name) << " WITH (security_invoker = TRUE) AS " << select;
+
+    for (ui32 i = 0; i < ast.GetStartTokenIndex(); ++i) {
+        auto& token = parsed.Tokens.at(i);
+        if (token.Name == "COMMENT" && token.Content.StartsWith("--!")) {
+            token.Content.clear();
+        }
+    }
+
+    TStringBuilder sql;
+    sql << parsed.LexerDirective() << "-- database: \"" << database << "\"\n-- backup root: \"" << backupRoot << "\"\n"
+        << QueryText(parsed.Tokens, GetTokenIndexRange(ast), { .IsSurroundingTriviaIncluded = true });
     TString formattedQuery;
-    if (!Format(creationQuery, formattedQuery, issues)) {
-        return "";
+    if (!Format(sql, formattedQuery, issues)) {
+        return {};
     }
 
     return formattedQuery;
@@ -200,19 +187,61 @@ bool RewriteCreateViewQuery(
         const TString& dbPath,
         NYql::TIssues& issues)
 {
+    return RewriteCreateViewQueryWithDatabase(query, restoreRootIsDatabase ? restoreRoot : TString{}, restoreRoot, dbPath, issues);
+}
+
+bool RewriteCreateViewQueryWithDatabase(
+        TString& query,
+        const TString& restoreDatabase,
+        const TString& restoreRoot,
+        const TString& dbPath,
+        NYql::TIssues& issues)
+{
+    TRule_sql_query ast;
+    TQueryTokens parsed;
+    if (!parsed.Parse(query, ast, issues)) {
+        return false;
+    }
+
+    const auto* statement = FinalViewStatement(ast, TRule_sql_stmt_core::kAltSqlStmtCore42, issues);
+    if (!statement) {
+        return false;
+    }
+
+    const auto& create = statement->GetAlt_sql_stmt_core42().GetRule_create_view_stmt1();
+    const auto& target = create.GetRule_simple_table_ref_core4();
+    const auto& ref = target.GetAlt_simple_table_ref_core1().GetRule_object_ref1();
+    if (!target.HasAlt_simple_table_ref_core1() || ref.GetRule_id_or_at2().HasBlock1()) {
+        issues.AddIssue("Expected a literal view name in CREATE VIEW");
+        return false;
+    }
+
+    const auto database = GetDatabase(query);
     const auto backupRoot = GetBackupRoot(query);
-
-    TString backupPathPrefix = GetDatabase(query);
-    TString restorePathPrefix;
-    if (!RewriteTablePathPrefix(query, backupRoot, restoreRoot, restoreRootIsDatabase, backupPathPrefix, restorePathPrefix, issues)) {
+    TReferenceRewriterBase rewriter(
+        parsed, database, backupRoot, restoreDatabase, restoreRoot, TStringBuilder() << "view " << dbPath.Quote(), issues);
+    if (!rewriter.Visit(ast)) {
         return false;
     }
 
-    if (!RewriteTableRefs(query, backupRoot, restoreRoot, backupPathPrefix, restorePathPrefix, issues)) {
-        return false;
+    // The destination is a YDB object even when the last USE selected an external source.
+    const auto range = GetTokenIndexRange(target);
+    for (ui32 i = range.Start; i < range.End; ++i) {
+        parsed.Tokens.at(i).Content.clear();
     }
 
-    return RewriteCreateQuery(query, "CREATE VIEW IF NOT EXISTS `{}`", dbPath, issues);
+    parsed.Tokens.at(range.End).Content = TStringBuilder()
+                                          << (rewriter.UsesExternalCluster() ? "db." : "") << NKikimr::QuoteYqlIdentifier(dbPath);
+
+    TStringBuilder sql;
+    sql << parsed.LexerDirective();
+
+    if (auto pragma = rewriter.ImplicitPrefixPragma()) {
+        sql << pragma << '\n';
+    }
+
+    sql << QueryText(parsed.Tokens, GetTokenIndexRange(ast));
+    return Format(sql, query, issues);
 }
 
 } // NYdb::NDump

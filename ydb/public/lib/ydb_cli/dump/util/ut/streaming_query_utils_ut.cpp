@@ -1,0 +1,480 @@
+#include <ydb/public/lib/ydb_cli/dump/util/query_utils.h>
+#include <ydb/public/lib/ydb_cli/dump/util/streaming_query_utils.h>
+#include <ydb/public/lib/ydb_cli/dump/util/view_utils.h>
+
+#include <library/cpp/testing/unittest/registar.h>
+#include <util/string/builder.h>
+#include <util/string/split.h>
+#include <yql/essentials/parser/proto_ast/gen/v1_proto_split_antlr4/SQLv1Antlr4Parser.pb.main.h>
+#include <yql/essentials/public/issue/yql_issue.h>
+#include <yql/essentials/sql/settings/translation_settings.h>
+
+namespace NYdb::NDump {
+
+Y_UNIT_TEST_SUITE(StreamingQueryDump) {
+    TString Archive(const TString& body, NYql::TIssues& issues) {
+        const TString ddl =
+            TStringBuilder() << "CREATE STREAMING QUERY `src/q` WITH ("
+                             << "RUN = TRUE, RESOURCE_POOL = 'pool', READ_FROM = EARLIEST, WATERMARK_LATE_EVENTS_POLICY = 'drop', "
+                             << "CHECKPOINT_INTERVAL = 'PT3S', OUTPUT_FROM = Timestamp('2025-01-01T00:00:00Z')) AS DO BEGIN\n"
+                             << body << "\nEND DO;";
+        return BuildCreateStreamingQuery("q", "/db/src/q", ddl, "/db", "/db/src", issues);
+    }
+
+    Y_UNIT_TEST(RelocateDefinition) {
+        NYql::TIssues issues;
+        auto sql = Archive(R"(
+            -- keep the pragma and this comment
+            PRAGMA TablePathPrefix = "/db/src";
+            INSERT INTO `/db/shared/out` SELECT * FROM `in`;
+            INSERT INTO `out` SELECT * FROM `/db/src/in`;
+        )", issues);
+        UNIT_ASSERT_C(!sql.empty() && issues.Empty(), issues.ToString());
+        UNIT_ASSERT(!sql.Contains("RUN"));
+        UNIT_ASSERT_STRING_CONTAINS(sql, "-- backup root: \"/db/src\"");
+        UNIT_ASSERT_C(RewriteCreateStreamingQuery(sql, "/db", "/db/copy/v1", "/db/copy/v1/renamed", issues), issues.ToString());
+        UNIT_ASSERT_STRING_CONTAINS(sql, "CREATE STREAMING QUERY IF NOT EXISTS `/db/copy/v1/renamed` WITH (\n"
+                                         "    RUN = FALSE,\n"
+                                         "    RESOURCE_POOL = 'pool',\n"
+                                         "    WATERMARK_LATE_EVENTS_POLICY = 'drop',\n"
+                                         "    CHECKPOINT_INTERVAL = 'PT3S'\n"
+                                         ") AS DO BEGIN");
+        UNIT_ASSERT_STRING_CONTAINS(sql, "-- keep the pragma and this comment");
+        UNIT_ASSERT_STRING_CONTAINS(sql, "INSERT INTO `/db/copy/shared/out` SELECT * FROM `in`");
+        UNIT_ASSERT_STRING_CONTAINS(sql, "INSERT INTO `out` SELECT * FROM `/db/copy/v1/in`");
+    }
+
+    Y_UNIT_TEST(RuntimeSettingsOnly) {
+        NYql::TIssues issues;
+        const TString body = " AS DO BEGIN\n-- RUN = TRUE\nSELECT 'READ_FROM', 'OUTPUT_FROM';\nEND DO;";
+        const TString ddl = "CREATE STREAMING QUERY `src/q` WITH (RUN = TRUE, READ_FROM = LATEST)" + body;
+        auto sql = BuildCreateStreamingQuery("q", "/db/src/q", ddl, "/db", "/db/src", issues);
+        UNIT_ASSERT_C(!sql.empty() && issues.Empty(), issues.ToString());
+        UNIT_ASSERT_STRING_CONTAINS(sql, "CREATE STREAMING QUERY IF NOT EXISTS `q`" + body);
+        UNIT_ASSERT_C(RewriteCreateStreamingQuery(sql, "/db", "/db", "/db/q", issues), issues.ToString());
+        UNIT_ASSERT_VALUES_EQUAL(sql, "CREATE STREAMING QUERY IF NOT EXISTS `/db/q` WITH (\n    RUN = FALSE\n)" + body);
+
+        TString legacy = "-- database: \"/db\"\n-- backup root: \"/db/src\"\nCREATE STREAMING QUERY `q`" + body;
+        UNIT_ASSERT_C(RewriteCreateStreamingQuery(legacy, "/db", "/db", "/db/q", issues), issues.ToString());
+        UNIT_ASSERT_VALUES_EQUAL(legacy, sql);
+    }
+
+    Y_UNIT_TEST(ExternalAndDatabaseRelativePaths) {
+        NYql::TIssues issues;
+        auto sql = Archive(R"(
+            INSERT INTO `src/ds`.`/remote/out` SELECT * FROM `src/in`;
+            INSERT INTO `/db/src/out` SELECT * FROM `/db/src/ds`.`remote/folder/in`;
+        )", issues);
+        UNIT_ASSERT_C(!sql.empty() && issues.Empty(), issues.ToString());
+        UNIT_ASSERT_C(RewriteCreateStreamingQuery(sql, "/db", "/db/copy/v1", "/db/copy/v1/q", issues), issues.ToString());
+        UNIT_ASSERT(!sql.Contains("TablePathPrefix"));
+        UNIT_ASSERT_STRING_CONTAINS(sql, "`/db/copy/v1/ds`.`/remote/out` SELECT * FROM `copy/v1/in`");
+        UNIT_ASSERT_STRING_CONTAINS(sql, "`/db/copy/v1/out` SELECT * FROM `/db/copy/v1/ds`.`remote/folder/in`");
+    }
+
+    Y_UNIT_TEST(RelocateEscapedIdentifiers) {
+        NYql::TIssues issues;
+        auto sql = Archive(R"(UPSERT INTO `/db/src/out\x60box`
+SELECT * FROM `/db/src/ext``feed`.`remote``topic`;
+INSERT INTO `src/ends\x5C` SELECT * FROM `/db/src/\u00E9`;)", issues);
+        UNIT_ASSERT_C(!sql.empty(), issues.ToString());
+        UNIT_ASSERT_C(RewriteCreateStreamingQuery(sql, "/db", "/db/copy", "/db/copy/q`1", issues), issues.ToString());
+        UNIT_ASSERT_STRING_CONTAINS(sql, "CREATE STREAMING QUERY IF NOT EXISTS `/db/copy/q``1`");
+        UNIT_ASSERT_STRING_CONTAINS(sql, "UPSERT INTO `/db/copy/out``box`");
+        UNIT_ASSERT_STRING_CONTAINS(sql, "FROM `/db/copy/ext``feed`.`remote``topic`");
+        UNIT_ASSERT_STRING_CONTAINS(sql, R"(INSERT INTO `copy/ends\x5C` SELECT * FROM `/db/copy/\u00E9`)");
+    }
+
+    Y_UNIT_TEST(ViewTableReferencesUseTheSameIdentifierEncoding) {
+        NYql::TIssues issues;
+        TString sql = BuildCreateViewQuery("v`1", "/db/src/v`1", R"(SELECT * FROM `\x2fdb/src/t\x60x`;)", "/db", "/db/src", issues);
+        UNIT_ASSERT_C(!sql.empty() && issues.Empty(), issues.ToString());
+        UNIT_ASSERT_STRING_CONTAINS(sql, "`v``1`");
+        UNIT_ASSERT_C(RewriteCreateViewQuery(sql, "/db/co`py", /* restoreRootIsDatabase */ false, "/db/co`py/new view", issues), issues.ToString());
+        UNIT_ASSERT_STRING_CONTAINS(sql, "`/db/co``py/new view`");
+        UNIT_ASSERT_STRING_CONTAINS(sql, "`/db/co``py/t``x`");
+    }
+
+    Y_UNIT_TEST(ViewAndStreamingQueryUseTheFinalPrefixAndLexicalCluster) {
+        const TString context = R"(
+            $first = SELECT * FROM db.`db/src/before`;
+            PRAGMA TablePathPrefix = '/db/src/p1';
+            $second = SELECT * FROM `db/src/first_input`;
+            PRAGMA TablePathPrefix('db', '/db/src/p2');
+            $third = SELECT * FROM `db/src/second_input`;
+            USE `src/ds`;
+            $remote = SELECT * FROM `/remote/keep`;
+            USE db;
+            PRAGMA TablePathPrefix('db', '');
+            PRAGMA TablePathPrefix = '';
+        )";
+        const TString select =
+            "SELECT * FROM $remote UNION ALL "
+            "SELECT * FROM `db/src/after_reset` JOIN `src/ds`.`remote/topic` ON true";
+
+        for (const bool streaming : { false, true }) {
+            NYql::TIssues issues;
+            auto sql = streaming ? Archive(context + "INSERT INTO `db/src/out` " + select + ";", issues)
+                                 : BuildCreateViewQuery("v", "/db/src/v", context + select, "/db", "/db/src", issues);
+            UNIT_ASSERT_C(!sql.empty(), issues.ToString());
+            const auto restore = streaming ? RewriteCreateStreamingQuery : RewriteCreateViewQueryWithDatabase;
+            UNIT_ASSERT_C(restore(sql, "/db", "/db/copy/v2", "/db/copy/v2/new", issues), issues.ToString());
+            UNIT_ASSERT_VALUES_EQUAL_C(StringSplitter(sql).SplitByString("$remote").Count() - 1, 2, sql);
+            UNIT_ASSERT_C(sql.find("$remote") < sql.find("USE db"), sql);
+            UNIT_ASSERT_C(sql.find("USE db") < sql.rfind("$remote"), sql);
+            UNIT_ASSERT_C(sql.find("$first") < sql.find("TablePathPrefix"), sql);
+            UNIT_ASSERT_C(issues.Empty(), issues.ToString());
+            UNIT_ASSERT_STRING_CONTAINS(sql, "`db/copy/v2/before`");
+            UNIT_ASSERT_STRING_CONTAINS(sql, "/db/copy/v2/p1");
+            UNIT_ASSERT_STRING_CONTAINS(sql, "`db/copy/v2/first_input`");
+            UNIT_ASSERT_STRING_CONTAINS(sql, "/db/copy/v2/p2");
+            UNIT_ASSERT_STRING_CONTAINS(sql, "`db/copy/v2/second_input`");
+            UNIT_ASSERT_STRING_CONTAINS(sql, "`/db/copy/v2/ds`");
+            UNIT_ASSERT_STRING_CONTAINS(sql, "`/remote/keep`");
+            UNIT_ASSERT_STRING_CONTAINS(sql, "`db/copy/v2/after_reset`");
+            UNIT_ASSERT_STRING_CONTAINS(sql, "`/db/copy/v2/ds`.`remote/topic`");
+
+            if (streaming) {
+                UNIT_ASSERT_STRING_CONTAINS(sql, "INSERT INTO `db/copy/v2/out`");
+            }
+        }
+    }
+
+    Y_UNIT_TEST(LaterPrefixAppliesToEarlierReadsAndWrites) {
+        const TString context = "$first = (SELECT * FROM `src/input`); ";
+        const TString pragma = "PRAGMA TablePathPrefix = '/db/src/prefix'; ";
+
+        for (const bool streaming : { false, true }) {
+            NYql::TIssues issues;
+            auto sql = streaming ? Archive(context + "INSERT INTO `src/out` SELECT * FROM $first; " + pragma, issues)
+                                 : BuildCreateViewQuery("v", "/db/src/v", context + pragma + "SELECT * FROM $first", "/db", "/db/src", issues);
+            UNIT_ASSERT_C(!sql.empty(), issues.ToString());
+            const auto restore = streaming ? RewriteCreateStreamingQuery : RewriteCreateViewQueryWithDatabase;
+            UNIT_ASSERT_C(restore(sql, "/db", "/db/copy/v2", "/db/copy/v2/q", issues), issues.ToString());
+            UNIT_ASSERT_C(issues.Empty(), issues.ToString());
+            UNIT_ASSERT_STRING_CONTAINS(sql, "/db/copy/v2/prefix");
+            UNIT_ASSERT_STRING_CONTAINS(sql, "`src/input`");
+            UNIT_ASSERT_VALUES_EQUAL_C(StringSplitter(sql).SplitByString("TablePathPrefix").Count() - 1, 1, sql);
+
+            if (streaming) {
+                UNIT_ASSERT_STRING_CONTAINS(sql, "INSERT INTO `src/out`");
+            }
+        }
+    }
+
+    Y_UNIT_TEST(NamedSelectAndAliasesKeepDatabaseRelativePaths) {
+        const TString context = R"(
+            $rows = SELECT * FROM `src/topic`;
+            $rows = (SELECT * FROM $rows);
+            $alias = (($rows));
+            $rows = 'dynamic';
+        )";
+
+        for (const bool streaming : { false, true }) {
+            NYql::TIssues issues;
+            auto sql = streaming ? Archive(context + "INSERT INTO `src/out` SELECT * FROM $alias;", issues)
+                                 : BuildCreateViewQuery("q", "/db/src/q", context + "SELECT * FROM $alias", "/db", "/db/src", issues);
+            UNIT_ASSERT_C(!sql.empty() && issues.Empty(), issues.ToString());
+            const auto restore = streaming ? RewriteCreateStreamingQuery : RewriteCreateViewQueryWithDatabase;
+            UNIT_ASSERT_C(restore(sql, "/other", "/other/new", "/other/new/q", issues), issues.ToString());
+            UNIT_ASSERT_C(issues.Empty(), issues.ToString());
+            UNIT_ASSERT_C(!sql.Contains("TablePathPrefix"), sql);
+            UNIT_ASSERT_STRING_CONTAINS(sql, "`new/topic`");
+            UNIT_ASSERT_VALUES_EQUAL_C(StringSplitter(sql).SplitByString("$alias").Count() - 1, 2, sql);
+
+            if (streaming) {
+                UNIT_ASSERT_STRING_CONTAINS(sql, "INSERT INTO `new/out`");
+            }
+        }
+    }
+
+    Y_UNIT_TEST(AsTableDoesNotRequireRestorePrefix) {
+        const TString context = "$allowed = [<|Data: 'ok'|>]; ";
+        const TString select = "SELECT Data FROM `src/input` WHERE Data IN (SELECT Data FROM AS_TABLE($allowed))";
+
+        for (const bool streaming : { false, true }) {
+            NYql::TIssues issues;
+            auto sql = streaming ? Archive(context + "INSERT INTO `src/out` " + select + ";", issues)
+                                 : BuildCreateViewQuery("q", "/db/src/q", context + select, "/db", "/db/src", issues);
+            UNIT_ASSERT_C(!sql.empty() && issues.Empty(), issues.ToString());
+            const auto restore = streaming ? RewriteCreateStreamingQuery : RewriteCreateViewQueryWithDatabase;
+            UNIT_ASSERT_C(restore(sql, "/db", "/db/copy", "/db/copy/q", issues), issues.ToString());
+            UNIT_ASSERT_C(issues.Empty(), issues.ToString());
+            UNIT_ASSERT_C(!sql.Contains("TablePathPrefix"), sql);
+            UNIT_ASSERT_STRING_CONTAINS(sql, "`copy/input`");
+
+            if (streaming) {
+                UNIT_ASSERT_STRING_CONTAINS(sql, "INSERT INTO `copy/out`");
+            }
+        }
+    }
+
+    Y_UNIT_TEST(AsTableVisitsNestedRead) {
+        NYql::TIssues issues;
+        auto sql = Archive(R"(
+            $path = 'input';
+            INSERT INTO `src/out` SELECT Data FROM `src/input`
+            WHERE EXISTS (SELECT * FROM `AsTaBle`(AsList(AsStruct(
+                EXISTS (SELECT * FROM $path) AS present
+            ))));
+        )", issues);
+        UNIT_ASSERT_C(!sql.empty(), issues.ToString());
+        UNIT_ASSERT_VALUES_EQUAL(issues.Size(), 1);
+        const auto& warnings = issues.back().GetSubIssues();
+        UNIT_ASSERT_VALUES_EQUAL(warnings.size(), 1);
+        UNIT_ASSERT_STRING_CONTAINS(warnings.front()->GetMessage(), R"(Check computed reference "$path")");
+
+        NYql::TIssues restoreIssues;
+        UNIT_ASSERT_C(RewriteCreateStreamingQuery(sql, "/db", "/db/copy", "/db/copy/q", restoreIssues), restoreIssues.ToString());
+        UNIT_ASSERT_VALUES_EQUAL(restoreIssues.Size(), 1);
+        UNIT_ASSERT_STRING_CONTAINS(restoreIssues.back().GetMessage(), R"(Check computed reference "$path")");
+        UNIT_ASSERT_STRING_CONTAINS(sql, R"(PRAGMA TablePathPrefix = "/db/copy";)");
+    }
+
+    Y_UNIT_TEST(ComputedBindingUsesRestorePrefix) {
+        for (const TString& value : {"'topic'", "(SELECT 'topic') || '/part'"}) {
+            NYql::TIssues issues;
+            const TString body = TStringBuilder() << "$rows = SELECT 1; $rows = " << value << "; $alias = $rows; SELECT * FROM $alias;";
+            auto sql = Archive(body, issues);
+            UNIT_ASSERT_C(!sql.empty(), issues.ToString());
+            UNIT_ASSERT_STRING_CONTAINS(issues.ToString(), R"(Check computed reference "$alias")");
+            NYql::TIssues restoreIssues;
+            UNIT_ASSERT_C(RewriteCreateStreamingQuery(sql, "/db", "/db/new", "/db/new/q", restoreIssues), restoreIssues.ToString());
+            UNIT_ASSERT_STRING_CONTAINS(restoreIssues.ToString(), R"(Check computed reference "$alias")");
+            UNIT_ASSERT_STRING_CONTAINS(sql, R"(PRAGMA TablePathPrefix = "/db/new";)");
+        }
+    }
+
+    Y_UNIT_TEST(ActionParameterShadowsNamedSelectOnlyInsideAction) {
+        NYql::TIssues issues;
+        auto sql = Archive(R"(
+            $rows = SELECT * FROM `src/in`;
+            DEFINE ACTION $copy($rows) AS
+                INSERT INTO `src/out` SELECT * FROM $rows;
+            END DEFINE;
+            DO $copy('in');
+            INSERT INTO `src/out` SELECT * FROM $rows;
+        )", issues);
+        UNIT_ASSERT_C(!sql.empty(), issues.ToString());
+        UNIT_ASSERT_VALUES_EQUAL(issues.Size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(issues.back().GetSubIssues().size(), 1);
+        UNIT_ASSERT_STRING_CONTAINS(issues.back().GetSubIssues().front()->GetMessage(), R"(Check computed reference "$rows")");
+    }
+
+    Y_UNIT_TEST(CteAliasesAreVisibleOnlyInsideTheirSelect) {
+        const TString context = R"(
+            $rows = WITH `src/alias` AS (SELECT * FROM `src/alias`)
+                    SELECT * FROM `src/alias` JOIN db.`src/alias` ON true;
+            $same = WITH `dst/physical` AS (SELECT 1) SELECT * FROM `src/physical`;
+        )";
+        const TString select = "SELECT * FROM `src/alias`";
+
+        for (const bool streaming : { false, true }) {
+            NYql::TIssues issues;
+            auto sql = streaming ? Archive(context + select + ";", issues)
+                                 : BuildCreateViewQuery("q", "/db/src/q", context + select, "/db", "/db/src", issues);
+            UNIT_ASSERT_C(!sql.empty() && issues.Empty(), issues.ToString());
+            const auto restore = streaming ? RewriteCreateStreamingQuery : RewriteCreateViewQueryWithDatabase;
+            UNIT_ASSERT_C(restore(sql, "/db", "/db/dst", "/db/dst/q", issues), issues.ToString());
+            UNIT_ASSERT_STRING_CONTAINS(sql, "db.`dst/alias`");
+            UNIT_ASSERT_STRING_CONTAINS(sql, "db.`dst/physical`");
+            UNIT_ASSERT_VALUES_EQUAL_C(StringSplitter(sql).SplitByString("`src/alias`").Count() - 1, 2, sql);
+            UNIT_ASSERT_VALUES_EQUAL_C(StringSplitter(sql).SplitByString("`dst/alias`").Count() - 1, 3, sql);
+        }
+    }
+
+    Y_UNIT_TEST(ViewWithRelativePathPrefix) {
+        NYql::TIssues issues;
+        auto sql =
+            BuildCreateViewQuery("v", "/db/src/v", "PRAGMA RelativePathPrefix = 'src/folder'; SELECT * FROM `input`;", "/db", "/db/src", issues);
+        UNIT_ASSERT_C(!sql.empty() && issues.Empty(), issues.ToString());
+        UNIT_ASSERT_C(RewriteCreateViewQueryWithDatabase(sql, "/other", "/other/new", "/other/new/v", issues), issues.ToString());
+        UNIT_ASSERT(!sql.Contains("RelativePathPrefix"));
+        UNIT_ASSERT_VALUES_EQUAL_C(StringSplitter(sql).SplitByString("TablePathPrefix").Count() - 1, 1, sql);
+        UNIT_ASSERT_STRING_CONTAINS(sql, "/other/new/folder");
+        UNIT_ASSERT_STRING_CONTAINS(sql, "`input`");
+    }
+
+    Y_UNIT_TEST(SlashlessTablePathPrefixUsesSchemaRoot) {
+        const TString body = "PRAGMA TablePathPrefix = 'db/src/folder'; SELECT * FROM `input`;";
+        for (const bool streaming : { false, true }) {
+            NYql::TIssues issues;
+            auto sql = streaming ? Archive(body, issues) : BuildCreateViewQuery("q", "/db/src/q", body, "/db", "/db/src", issues);
+            const auto restore = streaming ? RewriteCreateStreamingQuery : RewriteCreateViewQueryWithDatabase;
+            UNIT_ASSERT_C(restore(sql, "/other", "/other/new", "/other/new/q", issues), issues.ToString());
+            UNIT_ASSERT_C(issues.Empty(), issues.ToString());
+            UNIT_ASSERT_STRING_CONTAINS(sql, "/other/new/folder");
+            UNIT_ASSERT_STRING_CONTAINS(sql, "`input`");
+        }
+    }
+
+    Y_UNIT_TEST(EmptyGlobalPrefixKeepsSchemaRelativeLookup) {
+        NYql::TIssues issues;
+        auto sql = Archive("PRAGMA TablePathPrefix = ''; SELECT * FROM `db/src/input`;", issues);
+        UNIT_ASSERT_C(RewriteCreateStreamingQuery(sql, "/other", "/other/new", "/other/new/q", issues), issues.ToString());
+        UNIT_ASSERT_STRING_CONTAINS(sql, "PRAGMA TablePathPrefix = ''; SELECT * FROM `other/new/input`;");
+    }
+
+    Y_UNIT_TEST(ComputedReferenceAndLiteralsShareRestorePrefix) {
+        NYql::TIssues issues;
+        auto sql = Archive("$p = 'dynamic'; INSERT INTO `src/out` SELECT * FROM $p; SELECT * FROM `src/in`;", issues);
+        UNIT_ASSERT_C(RewriteCreateStreamingQuery(sql, "/other", "/other/new", "/other/new/q", issues), issues.ToString());
+        UNIT_ASSERT_STRING_CONTAINS(sql, "PRAGMA TablePathPrefix = \"/other/new\";");
+        UNIT_ASSERT_STRING_CONTAINS(sql, "INSERT INTO `out` SELECT * FROM $p; SELECT * FROM `in`;");
+    }
+
+    Y_UNIT_TEST(LegacyViewWithoutDatabaseKeepsRelativeToken) {
+        TString sql = "-- backup root: \"/old/src\"\nCREATE VIEW IF NOT EXISTS v WITH security_invoker = TRUE AS SELECT * FROM `input`;";
+        NYql::TIssues issues;
+        UNIT_ASSERT_C(RewriteCreateViewQueryWithDatabase(sql, "/other", "/other/new", "/other/new/v", issues), issues.ToString());
+        UNIT_ASSERT_STRING_CONTAINS(sql, "TablePathPrefix");
+        UNIT_ASSERT_STRING_CONTAINS(sql, "/other/new");
+        UNIT_ASSERT_STRING_CONTAINS(sql, "`input`");
+    }
+
+    Y_UNIT_TEST(ExternalUseKeepsRemoteKeysAndViewDestination) {
+        NYql::TIssues issues;
+        auto sql = BuildCreateViewQuery("v", "/db/src/v", "USE `src/ds`; SELECT * FROM `/remote/keep`;", "/db", "/db/src", issues);
+        UNIT_ASSERT_C(!sql.empty() && issues.Empty(), issues.ToString());
+        UNIT_ASSERT_C(RewriteCreateViewQuery(sql, "/new", /* restoreRootIsDatabase */ true, "/new/v", issues), issues.ToString());
+        UNIT_ASSERT_STRING_CONTAINS(sql, "db.`/new/v`");
+        UNIT_ASSERT_STRING_CONTAINS(sql, "`/new/ds`");
+        UNIT_ASSERT_STRING_CONTAINS(sql, "`/remote/keep`");
+        UNIT_ASSERT(!sql.Contains("TablePathPrefix"));
+    }
+
+    Y_UNIT_TEST(AnsiLexerSurvivesBackupAndRestore) {
+        const TString body = "PRAGMA TablePathPrefix = '/db/src/o''ne'; SELECT * FROM \"input\"\"1\";";
+
+        for (const bool streaming : { false, true }) {
+            NYql::TIssues issues;
+            auto sql = streaming ? BuildCreateStreamingQuery(
+                                       "q", "/db/src/q", "--!ansi_lexer\nCREATE STREAMING QUERY q AS DO BEGIN " + body + " END DO;", "/db", "/db/src", issues)
+                                 : BuildCreateViewQuery("q", "/db/src/q", "--!ansi_lexer\n" + body, "/db", "/db/src", issues);
+            UNIT_ASSERT_C(!sql.empty() && issues.Empty(), issues.ToString());
+            UNIT_ASSERT_C(sql.StartsWith("--!ansi_lexer"), sql);
+            const auto restore = streaming ? RewriteCreateStreamingQuery : RewriteCreateViewQueryWithDatabase;
+            UNIT_ASSERT_C(restore(sql, "/db", "/db/dst", "/db/dst/q", issues), issues.ToString());
+            UNIT_ASSERT_C(sql.StartsWith("--!ansi_lexer"), sql);
+            UNIT_ASSERT_STRING_CONTAINS(sql, "'/db/dst/o''ne'");
+            UNIT_ASSERT_STRING_CONTAINS(sql, R"("input""1")");
+        }
+    }
+
+    Y_UNIT_TEST(RelocateAcrossDatabasesKeepsUnchangedIdentifierSpelling) {
+        NYql::TIssues issues;
+        auto sql = Archive(R"(SELECT * FROM `/db/src/in`;
+SELECT * FROM `/db2/src/\x69n`;
+PRAGMA TablePathPrefix = '/db/src';
+SELECT * FROM plain_name;)", issues);
+        UNIT_ASSERT_C(!sql.empty(), issues.ToString());
+        UNIT_ASSERT_C(RewriteCreateStreamingQuery(sql, "/tenant/new", "/tenant/new/copy", "/tenant/new/copy/q", issues), issues.ToString());
+        UNIT_ASSERT_STRING_CONTAINS(sql, "SELECT * FROM `/tenant/new/copy/in`");
+        UNIT_ASSERT_STRING_CONTAINS(sql, R"(SELECT * FROM `/db2/src/\x69n`)");
+        UNIT_ASSERT_STRING_CONTAINS(sql, "SELECT * FROM plain_name");
+    }
+
+    Y_UNIT_TEST(RejectWriteInViewContext) {
+        NYql::TIssues issues;
+        TString sql = "INSERT INTO t SELECT 1; CREATE VIEW IF NOT EXISTS v WITH security_invoker = TRUE AS SELECT 1;";
+        const auto original = sql;
+        UNIT_ASSERT(!RewriteCreateViewQuery(sql, "/new", /* restoreRootIsDatabase */ true, "/new/v", issues));
+        UNIT_ASSERT_VALUES_EQUAL(sql, original);
+        UNIT_ASSERT_STRING_CONTAINS(issues.ToString(), "Unexpected statement in the view context");
+    }
+
+    Y_UNIT_TEST(RejectMalformedIdentifierOnRestore) {
+        NYql::TIssues issues;
+        auto sql = Archive("INSERT INTO `src/out` SELECT * FROM `src/in`;", issues);
+        UNIT_ASSERT_C(!sql.empty(), issues.ToString());
+        sql.replace(sql.find("src/in"), TStringBuf("src/in").size(), R"(src/\xzz)");
+        const auto original = sql;
+        UNIT_ASSERT(!RewriteCreateStreamingQuery(sql, "/new", "/new", "/new/q", issues));
+        UNIT_ASSERT_STRING_CONTAINS(issues.ToString(), "Invalid quoted identifier");
+        UNIT_ASSERT_VALUES_EQUAL(sql, original);
+    }
+
+    Y_UNIT_TEST(ComputedReference) {
+        NYql::TIssues issues;
+        const TString body = R"($p = "/db/src/in"; $out = "out"; INSERT INTO $out SELECT * FROM $p;)";
+        auto sql = Archive(body, issues);
+        UNIT_ASSERT_C(!sql.empty(), issues.ToString());
+        UNIT_ASSERT_VALUES_EQUAL(issues.Size(), 1);
+        const auto& warning = issues.back();
+        UNIT_ASSERT(warning.Severity == NYql::TSeverityIds::S_WARNING);
+        UNIT_ASSERT_STRING_CONTAINS(warning.GetMessage(), R"(Restorability of the streaming query "/db/src/q" cannot be guaranteed.)");
+        UNIT_ASSERT_STRING_CONTAINS(warning.GetMessage(), body);
+        UNIT_ASSERT_VALUES_EQUAL(warning.GetSubIssues().size(), 2);
+        UNIT_ASSERT_STRING_CONTAINS(issues.ToString(), R"(Check computed reference "$out")");
+        UNIT_ASSERT_STRING_CONTAINS(issues.ToString(), R"(Check computed reference "$p")");
+        UNIT_ASSERT_C(RewriteCreateStreamingQuery(sql, "/other", "/other", "/other/q", issues), issues.ToString());
+        UNIT_ASSERT_STRING_CONTAINS(sql, "SELECT * FROM $p");
+    }
+
+    Y_UNIT_TEST(BoundCluster) {
+        const TString context = R"(
+            $cluster = "/db/src/ds";
+            USE $cluster;
+            $events = (SELECT * FROM `/db/src/remote_topic`);
+            USE db;
+            PRAGMA TablePathPrefix = "/db/src";
+        )";
+        const TString select = "SELECT * FROM $events UNION ALL SELECT * FROM `/db/src/local_topic`";
+
+        for (const bool streaming : { false, true }) {
+            NYql::TIssues backupIssues;
+            auto sql = streaming ? Archive(context + "INSERT INTO `out` " + select + ";", backupIssues)
+                                 : BuildCreateViewQuery("q", "/db/src/q", context + select, "/db", "/db/src", backupIssues);
+            UNIT_ASSERT_C(!sql.empty(), backupIssues.ToString());
+            UNIT_ASSERT_STRING_CONTAINS(backupIssues.ToString(), R"(Check computed reference "$cluster")");
+
+            NYql::TIssues restoreIssues;
+            const auto restore = streaming ? RewriteCreateStreamingQuery : RewriteCreateViewQueryWithDatabase;
+            UNIT_ASSERT_C(restore(sql, "/db", "/db/copy", "/db/copy/q", restoreIssues), restoreIssues.ToString());
+            UNIT_ASSERT_STRING_CONTAINS(restoreIssues.ToString(), R"(Check computed reference "$cluster")");
+            UNIT_ASSERT_STRING_CONTAINS(sql, "/db/src/ds");
+            UNIT_ASSERT_STRING_CONTAINS(sql, "USE $cluster");
+            UNIT_ASSERT_STRING_CONTAINS(sql, "`/db/src/remote_topic`");
+            UNIT_ASSERT_STRING_CONTAINS(sql, "`/db/copy/local_topic`");
+        }
+    }
+
+    Y_UNIT_TEST(RejectRuntimeSettingAndExtraStatement) {
+        NYql::TIssues issues;
+        const auto sql = Archive("SELECT 1;", issues);
+        UNIT_ASSERT_C(!sql.empty(), issues.ToString());
+        auto extra = sql + "DROP TABLE t;";
+        UNIT_ASSERT(!RewriteCreateStreamingQuery(extra, "/db", "/db", "/db/q", issues));
+        auto run = sql;
+        run.replace(run.find("RESOURCE_POOL"), strlen("RESOURCE_POOL"), "RUN");
+        UNIT_ASSERT(!RewriteCreateStreamingQuery(run, "/db", "/db", "/db/q", issues));
+    }
+
+    Y_UNIT_TEST(RejectOtherStatement) {
+        NYql::TIssues backupIssues;
+        UNIT_ASSERT(BuildCreateStreamingQuery("q", "/db/src/q", "SELECT 1;", "/db", "/db/src", backupIssues).empty());
+        UNIT_ASSERT_VALUES_EQUAL(backupIssues.Size(), 1);
+        UNIT_ASSERT(backupIssues.back().Severity == NYql::TSeverityIds::S_ERROR);
+        UNIT_ASSERT_STRING_CONTAINS(backupIssues.ToString(), "Expected a single CREATE STREAMING QUERY");
+
+        NYql::TIssues restoreIssues;
+        const TString original = "-- database: \"/db\"\n-- backup root: \"/db/src\"\nSELECT 1;";
+        TString query = original;
+        UNIT_ASSERT(!RewriteCreateStreamingQuery(query, "/new", "/new", "/new/q", restoreIssues));
+        UNIT_ASSERT_STRING_CONTAINS(restoreIssues.ToString(), "Expected a single CREATE STREAMING QUERY");
+        UNIT_ASSERT_VALUES_EQUAL(query, original);
+    }
+
+    Y_UNIT_TEST(ReturnParsedTranslationSettings) {
+        const TString sql = "CREATE STREAMING QUERY q AS DO BEGIN SELECT 1; END DO;";
+        NSQLv1Generated::TRule_sql_query ast;
+        NYql::TIssues issues;
+        NSQLTranslation::TTranslationSettings settings;
+        UNIT_ASSERT_C(SqlToProtoAst("--!ansi_lexer\n" + sql, ast, issues, &settings), issues.ToString());
+        UNIT_ASSERT(settings.AnsiLexer);
+        UNIT_ASSERT_C(SqlToProtoAst(sql, ast, issues, &settings), issues.ToString());
+        UNIT_ASSERT(!settings.AnsiLexer);
+    }
+}
+
+}   // namespace NYdb::NDump

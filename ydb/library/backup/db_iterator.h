@@ -48,6 +48,7 @@ private:
             NScheme::ESchemeEntryType::Topic,
             NScheme::ESchemeEntryType::CoordinationNode,
             NScheme::ESchemeEntryType::Replication,
+            NScheme::ESchemeEntryType::StreamingQuery,
             NScheme::ESchemeEntryType::SysView,
             NScheme::ESchemeEntryType::Transfer,
         };
@@ -182,6 +183,10 @@ public:
 
     bool IsExternalTable() const {
         return GetCurrentNode()->Type == NScheme::ESchemeEntryType::ExternalTable;
+    }
+
+    bool IsStreamingQuery() const {
+        return GetCurrentNode()->Type == NScheme::ESchemeEntryType::StreamingQuery;
     }
 
     bool IsSystemView() const {

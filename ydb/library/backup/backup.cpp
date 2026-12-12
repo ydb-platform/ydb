@@ -2,16 +2,7 @@
 #include "db_iterator.h"
 #include "util.h"
 
-#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/cms/cms.h>
-#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/ydb_replication.h>
-#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/ydb_view.h>
-#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/driver/driver.h>
-#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
-#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/query/client.h>
-#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/result/result.h>
-#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
-#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
-#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/value/value.h>
+#include <ydb/library/sql_identifier/sql_identifier.h>
 #include <ydb/public/api/protos/draft/ydb_replication.pb.h>
 #include <ydb/public/api/protos/draft/ydb_view.pb.h>
 #include <ydb/public/api/protos/ydb_cms.pb.h>
@@ -21,29 +12,31 @@
 #include <ydb/public/lib/ydb_cli/common/recursive_remove.h>
 #include <ydb/public/lib/ydb_cli/common/retry_func.h>
 #include <ydb/public/lib/ydb_cli/dump/files/files.h>
-#include <ydb/public/lib/ydb_cli/dump/util/util.h>
 #include <ydb/public/lib/ydb_cli/dump/util/external_data_source_utils.h>
 #include <ydb/public/lib/ydb_cli/dump/util/external_table_utils.h>
-#include <ydb/public/lib/ydb_cli/dump/util/query_utils.h>
 #include <ydb/public/lib/ydb_cli/dump/util/replication_utils.h>
+#include <ydb/public/lib/ydb_cli/dump/util/streaming_query_utils.h>
+#include <ydb/public/lib/ydb_cli/dump/util/util.h>
 #include <ydb/public/lib/ydb_cli/dump/util/view_utils.h>
 #include <ydb/public/lib/yson_value/ydb_yson_value.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/cms/cms.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/ydb_replication.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/ydb_view.h>
-#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/driver/driver.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/query/client.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/rate_limiter/rate_limiter.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/result/result.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/value/value.h>
+
 #include <yql/essentials/sql/v1/format/sql_format.h>
 
 #include <library/cpp/containers/stack_vector/stack_vec.h>
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/regex/pcre/regexp.h>
 #include <library/cpp/string_utils/quote/quote.h>
-
-#include <algorithm>
 
 #include <util/datetime/base.h>
 #include <util/folder/dirut.h>
@@ -62,6 +55,7 @@
 #include <util/system/file.h>
 #include <util/system/fs.h>
 
+#include <algorithm>
 
 namespace NYdb::NBackup {
 
@@ -996,6 +990,28 @@ void BackupView(TDriver driver, const TString& db, const TString& dbBackupRoot, 
     BackupPermissions(driver, dbPath, fsBackupFolder);
 }
 
+void BackupStreamingQuery(
+    TDriver driver, const TString& database, const TString& backupRoot, const TString& path, const TFsPath& folder, NYql::TIssues& issues)
+{
+    NQuery::TQueryClient client(driver);
+    const TString show = TStringBuilder() << "SHOW CREATE STREAMING QUERY " << NKikimr::QuoteYqlIdentifier(path);
+    const auto result = NConsoleClient::RetryFunction([&] {
+        return client.ExecuteQuery(show, NQuery::TTxControl::NoTx()).ExtractValueSync();
+    });
+    VerifyStatus(result, show);
+    Y_ENSURE(result.GetResultSets().size() == 1, "Expected one result set for " << show);
+    auto parser = result.GetResultSetParser(/* resultIndex */ 0);
+    Y_ENSURE(parser.RowsCount() == 1 && parser.TryNextRow(), "Expected one row for " << show);
+    const auto ddl = parser.ColumnParser("CreateQuery").GetOptionalUtf8();
+    Y_ENSURE(ddl && !ddl->empty(), "Empty CreateQuery for " << path.Quote());
+
+    const TString queryName(TPathSplitUnix(path).back());
+    const auto query = NDump::BuildCreateStreamingQuery(queryName, path, TString(*ddl), database, backupRoot, issues);
+    Y_ENSURE(query, issues.ToString());
+    WriteCreationQueryToFile(query, folder, NDump::NFiles::CreateStreamingQuery());
+    BackupPermissions(driver, path, folder);
+}
+
 void BackupTopic(TDriver driver, const TString& dbPath, const TFsPath& fsBackupFolder) {
     Y_ENSURE(!dbPath.empty());
     LOG_I("Backup topic " << dbPath.Quote() << " to " << fsBackupFolder.GetPath().Quote());
@@ -1316,7 +1332,9 @@ void BackupFolderImpl(TDriver driver, const TString& database, const TString& db
             }
 
             try {
-                if (dbIt.IsView()) {
+                if (dbIt.IsStreamingQuery()) {
+                    BackupStreamingQuery(driver, database, dbIt.GetTraverseRoot(), dbIt.GetFullPath(), childFolderPath, issues);
+                } else if (dbIt.IsView()) {
                     BackupView(driver, database, dbIt.GetTraverseRoot(), dbIt.GetRelPath(), childFolderPath, issues);
                 } else if (dbIt.IsTopic()) {
                     BackupTopic(driver, dbIt.GetFullPath(), childFolderPath);

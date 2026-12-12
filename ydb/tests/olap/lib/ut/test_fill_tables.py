@@ -2,6 +2,7 @@ import shlex
 import shutil
 import subprocess
 from pathlib import Path
+from threading import Lock
 
 import pytest
 
@@ -429,7 +430,7 @@ def test_compaction_uses_import_table_selection(monkeypatch, workload, selection
     monkeypatch.setattr(fill_tables, 'wait_column_compaction', lambda tables, *a, **k: observed.update(column=tables))
 
     filler = TableFiller('ydb')
-    filler._wait_compaction(fill_tables.Dataset(workload, 'data', tables=selection), 60, 'legacy',
+    filler._wait_compaction(fill_tables.Dataset(workload, 'data', tables=selection), 60, 'legacy', analyze_lock=Lock(),
                             imported_tables={'nation'} if workload == 'query' else None)
 
     assert observed.get('row', []) == [f'/Root/db/data/{name}' for name in row_names]
@@ -571,7 +572,7 @@ def test_sdk_compaction_uses_cli_environment_token(monkeypatch, iam_token, expec
     monkeypatch.setattr(fill_tables, 'execute_command', lambda *a, **k: ExecutionResult('{"type":"table"}', '', False, 0))
     filler = TableFiller('ydb')
 
-    filler._wait_compaction(fill_tables.Dataset('clickbench', 'hits'), 60, 'sdk')
+    filler._wait_compaction(fill_tables.Dataset('clickbench', 'hits'), 60, 'sdk', analyze_lock=Lock())
 
     connect.assert_called_once_with(YdbCluster.ydb_endpoint, filler.database, oauth=expected_token, iam_file=None)
     assert compact.call_args.args[0] is driver

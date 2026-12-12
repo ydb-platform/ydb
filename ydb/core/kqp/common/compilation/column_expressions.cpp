@@ -9,9 +9,12 @@
 #include <ydb/library/actors/core/hfunc.h>
 
 namespace NKikimr::NKqp {
+
 namespace {
 
 using namespace NPrivateEvents;
+
+constexpr auto ValidationTimeout = TDuration::Minutes(1);
 
 class TColumnExpressionValidator : public TActorBootstrapped<TColumnExpressionValidator> {
 public:
@@ -24,10 +27,11 @@ public:
     void Bootstrap() {
         const auto& tenant = AppData()->TenantName;
         PreferLocal = tenant == Database || (tenant.empty() && SplitPath(Database).size() == 1);
-        Deadline = TActivationContext::Now() + TDuration::Minutes(1);
-        Schedule(TDuration::Minutes(1), new TEvents::TEvWakeup());
-        ResetCandidates();
-        TryNext();
+        Deadline = TActivationContext::Now() + ValidationTimeout;
+        Schedule(ValidationTimeout, new TEvents::TEvWakeup());
+
+        StartDiscoveryRound();
+        TryNextCandidate();
         Become(&TThis::StateWork);
     }
 
@@ -43,36 +47,44 @@ private:
         }
     }
 
-    void ResetCandidates() {
+    void StartDiscoveryRound() {
         DiscoveryTried = false;
         if (PreferLocal) {
             Candidates.push_back(SelfId().NodeId());
         }
     }
 
-    void TryNext() {
+    void TryNextCandidate() {
         ++Attempt;
         if (!Candidates.empty()) {
-            const auto nodeId = Candidates.back();
-            Candidates.pop_back();
-            Outstanding.insert(Attempt);
-            auto request = MakeHolder<TEvValidateColumnExpressionsRequest>(Schema, Deadline);
-            NActors::ActorIdToProto(ReplyTo, request->Record.MutableOwner());
-            Send(MakeKqpColumnExpressionValidationID(nodeId), request.Release(), IEventHandle::FlagTrackDelivery, Attempt);
-            Schedule(TDuration::Seconds(10), new TEvents::TEvWakeup(Attempt));
-        } else if (!DiscoveryTried) {
-            DiscoveryTried = true;
-            ResolveComputeDomain();
-        } else {
-            ResetCandidates();
-            Schedule(TDuration::Seconds(3), new TEvents::TEvWakeup(Attempt));
+            return SendValidationRequest();
         }
+
+        if (!DiscoveryTried) {
+            DiscoveryTried = true;
+            return ResolveComputeDomain();
+        }
+
+        StartDiscoveryRound();
+        Schedule(TDuration::Seconds(3), new TEvents::TEvWakeup(Attempt));
+    }
+
+    void SendValidationRequest() {
+        const auto nodeId = Candidates.back();
+        Candidates.pop_back();
+        OutstandingAttempts.insert(Attempt);
+
+        auto request = MakeHolder<TEvValidateColumnExpressionsRequest>(Schema, Deadline);
+        NActors::ActorIdToProto(ReplyTo, request->Record.MutableOwner());
+        Send(MakeKqpColumnExpressionValidationID(nodeId), request.Release(), IEventHandle::FlagTrackDelivery, Attempt);
+        Schedule(TDuration::Seconds(10), new TEvents::TEvWakeup(Attempt));
     }
 
     void ResolveComputeDomain(TPathId domain = {}) {
         auto request = MakeHolder<NSchemeCache::TSchemeCacheNavigate>();
-        // A shared serverless database and its compute resources belong to separate subdomains.
+        // Shared compute resources can belong to a separate subdomain.
         request->DatabaseName = TString(ExtractDomain(Database));
+
         auto& entry = request->ResultSet.emplace_back();
         entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpPath;
         entry.RedirectRequired = false;
@@ -83,6 +95,7 @@ private:
             entry.RequestType = NSchemeCache::TSchemeCacheNavigate::TEntry::ERequestType::ByPath;
             entry.Path = SplitPath(Database);
         }
+
         Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()),
             IEventHandle::FlagTrackDelivery, Attempt);
     }
@@ -91,15 +104,15 @@ private:
         const auto& result = *ev->Get()->Request;
         const auto& entry = result.ResultSet.front();
         if (result.ErrorCount || !entry.DomainInfo) {
-            return TryNext();
+            return TryNextCandidate();
         }
+
         const auto& domain = *entry.DomainInfo;
-        if (domain.IsServerless()
-                && domain.ServerlessComputeResourcesMode.GetOrElse(NKikimrSubDomains::EServerlessComputeResourcesModeShared)
-                    != NKikimrSubDomains::EServerlessComputeResourcesModeExclusive)
-        {
+        const auto computeMode = domain.ServerlessComputeResourcesMode.GetOrElse(NKikimrSubDomains::EServerlessComputeResourcesModeShared);
+        if (domain.IsServerless() && computeMode != NKikimrSubDomains::EServerlessComputeResourcesModeExclusive) {
             return ResolveComputeDomain(domain.ResourcesDomainKey);
         }
+
         LookupActor = Register(CreateBoardLookupActor(
             MakeKqpResourceExchangeBoardPath(CanonizePath(entry.Path)), SelfId(), EBoardLookupMode::Second));
     }
@@ -112,8 +125,9 @@ private:
                 nodes.insert(owner.NodeId());
             }
         }
+
         Candidates.assign(nodes.begin(), nodes.end());
-        TryNext();
+        TryNextCandidate();
     }
 
     void Handle(TEvents::TEvWakeup::TPtr& ev) {
@@ -124,31 +138,34 @@ private:
             Send(ReplyTo, response.Release());
             PassAway();
         } else if (ev->Get()->Tag == Attempt) {
-            TryNext();
+            TryNextCandidate();
         }
     }
 
     void Handle(TEvents::TEvUndelivered::TPtr& ev) {
         if (ev->Get()->SourceType == TEvValidateColumnExpressionsRequest::EventType) {
-            Outstanding.erase(ev->Cookie);
+            OutstandingAttempts.erase(ev->Cookie);
         }
+
         if (ev->Cookie == Attempt) {
-            TryNext();
+            TryNextCandidate();
         }
     }
 
     void Handle(TEvValidateColumnExpressionsResponse::TPtr& ev) {
-        if (!Outstanding.erase(ev->Cookie)) {
+        if (!OutstandingAttempts.erase(ev->Cookie)) {
             return;
         }
+
         const auto status = ev->Get()->Record.GetStatus();
         if (status == Ydb::StatusIds::UNAVAILABLE || status == Ydb::StatusIds::OVERLOADED) {
             if (ev->Cookie == Attempt) {
-                TryNext();
+                TryNextCandidate();
             }
             return;
         }
-        // A previous attempt can complete while the same schema is being retried.
+
+        // Accept replies from earlier attempts for the same schema.
         Send(ReplyTo, ev->Release().Release());
         PassAway();
     }
@@ -167,7 +184,7 @@ private:
     bool PreferLocal = false;
     bool DiscoveryTried = false;
     TVector<ui32> Candidates;
-    THashSet<ui64> Outstanding;
+    THashSet<ui64> OutstandingAttempts;
     ui64 Attempt = 0;
     TActorId LookupActor;
 };

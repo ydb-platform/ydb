@@ -178,7 +178,7 @@ TNodePtr BuildYqlScalarSubquery(TNodePtr node);
 
 TNodePtr BuildYqlExistsSubquery(TNodePtr node);
 
-TNodePtr BuildYqlInSubquery(TNodePtr node, TNodePtr expression, bool compact = false);
+TNodePtr BuildYqlInSubquery(TNodePtr node, TNodePtr expression);
 
 TNodePtr BuildYqlStar(TPosition position, TMaybe<TString> source = Nothing());
 

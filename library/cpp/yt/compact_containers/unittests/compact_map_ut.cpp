@@ -59,9 +59,12 @@ TEST(TCompactMapTest, EqualityAcrossStorageModes)
 
             EXPECT_EQ(left, right);
 
-            right.at(2) = 21;
+            auto it = right.find(2);
+            ASSERT_NE(it, right.end());
+            auto& value = it->second;
+            value = 21;
             EXPECT_NE(left, right);
-            right.at(2) = 20;
+            value = 20;
             EXPECT_EQ(left, right);
 
             right.erase(2);

@@ -3,6 +3,51 @@ import json
 
 from build.plugins.lib.nots.package_manager.lockfile import Lockfile, PnpmLockfileHelper
 from build.plugins.lib.nots.package_manager import lockfile as lockfile_module
+from build.plugins.lib.nots.package_manager.package_manager import PackageManager
+
+
+@pytest.mark.parametrize(
+    "lockfile_section",
+    [
+        {"importers": {".": {"dependencies": {"pkg": {"specifier": "link:../pkg"}}}}},
+        {"importers": {".": {"dependencies": {"pkg": {"specifier": "workspace:../pkg", "version": "link:../pkg"}}}}},
+        {"snapshots": {"pkg@1.2.3": {"optionalDependencies": {"peer": "link:../peer"}}}},
+        {"snapshots": {"pkg@1.2.3(peer@link:../peer)": {}}},
+        {"packages": {"@scope/pkg@link:../pkg": {}}},
+    ],
+)
+def test_lockfile_rejects_link_dependencies(tmp_path, lockfile_section):
+    path = tmp_path / "pnpm-lock.yaml"
+    path.write_text(json.dumps({"lockfileVersion": "9.0", **lockfile_section}))
+
+    with pytest.raises(ValueError, match="unsupported protocol in '.*link:") as error:
+        Lockfile.load(str(path))
+    assert "`ya tool nots install --lockfile-only`" in str(error.value)
+
+
+def test_lockfile_accepts_workspace_dependency_resolved_to_file(tmp_path):
+    path = tmp_path / "pnpm-lock.yaml"
+    importer = {"dependencies": {"pkg": {"specifier": "workspace:../pkg", "version": "file:../pkg"}}}
+    path.write_text(json.dumps({"lockfileVersion": "9.0", "importers": {".": importer}}))
+
+    assert Lockfile.load(str(path)).get_importers() == {".": importer}
+
+
+@pytest.mark.parametrize(("has_deps", "local_cli"), [(False, False), (True, True)])
+def test_prepare_deps_validates_existing_lockfile_without_fetching_tarballs(tmp_path, has_deps, local_cli):
+    sources = tmp_path / "project"
+    sources.mkdir()
+    (sources / "pnpm-lock.yaml").write_text(
+        'lockfileVersion: "9.0"\noverrides:\n  dep: link:../dep\n'
+    )
+    pm = PackageManager(str(tmp_path / "build"), str(tmp_path / "build/project"), str(sources))
+
+    with pytest.raises(ValueError, match="pnpm-lock.yaml: overrides.dep .*link:") as error:
+        pm.calc_prepare_deps_inouts_and_resources("__tarballs__", has_deps, local_cli)
+    if not has_deps:
+        assert (
+            "If the project has no dependencies or overrides, remove the stale pnpm-lock.yaml." in str(error.value)
+        )
 
 
 @pytest.mark.parametrize("version", ["9.0", 9.0])

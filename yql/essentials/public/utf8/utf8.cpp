@@ -71,8 +71,13 @@ std::optional<std::string> RoundBadUtf8(size_t range, std::string_view inputStri
     if (roundDown) {
         std::optional<size_t> lastNonMin;
         for (size_t i = 0; i < suffix.size(); ++i) {
-            if (Utf8Ranges[range].Bytes[i].First < ui8(suffix[i])) {
+            const auto& byteRange = Utf8Ranges[range].Bytes[i];
+            const ui8 curr = ui8(suffix[i]);
+            if (byteRange.First < curr) {
                 lastNonMin = i;
+            }
+            if (curr < byteRange.First || curr > byteRange.Last) {
+                break;
             }
         }
 
@@ -105,6 +110,9 @@ std::optional<std::string> RoundBadUtf8(size_t range, std::string_view inputStri
             if (curr < last) {
                 lastNonMax = i;
             }
+            if (!valid) {
+                break;
+            }
         }
 
         if (valid) {
@@ -113,7 +121,13 @@ std::optional<std::string> RoundBadUtf8(size_t range, std::string_view inputStri
                 newSuffix.push_back(Utf8Ranges[range].Bytes[i].First);
             }
         } else if (!lastNonMax) {
-            return NextValidUtf8(prefix);
+            if (range + 1 == Utf8Ranges.size()) {
+                return NextValidUtf8(prefix);
+            }
+            const auto& nextRange = Utf8Ranges[range + 1];
+            for (size_t i = 0; i < nextRange.BytesCount; ++i) {
+                newSuffix.push_back(nextRange.Bytes[i].First);
+            }
         } else {
             for (size_t i = 0; i < Utf8Ranges[range].BytesCount; ++i) {
                 if (i < *lastNonMax) {

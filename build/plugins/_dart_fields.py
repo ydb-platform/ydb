@@ -1552,3 +1552,15 @@ class YtSpec:
     def from_unit_list_var(cls, unit, flat_args, spec_args):
         yt_spec_values = get_unit_list_variable(unit, 'TEST_YT_SPEC_VALUE')
         return serialize_list(yt_spec_values)
+
+
+class TestRequiredGlobalResources:
+    KEY = 'TEST-REQUIRED-GLOBAL-RESOURCES'
+
+    @classmethod
+    def value(cls, unit, flat_args, spec_args):
+        return serialize_list(get_unit_list_variable(unit, 'TEST_REQUIRED_GLOBAL_RESOURCES'))
+
+    @classmethod
+    def from_linter(cls, unit, flat_args, spec_args):
+        return LintGlobalResources.value(unit, flat_args, spec_args)

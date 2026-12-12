@@ -143,10 +143,14 @@ message TPropagationTree {
 
 message TEvCollectSnapshots {
     optional TPropagationTree Tree = 1;
+    // Absent on legacy parents, which expect a response even for an incomplete collection.
+    optional bool SupportsCompleteResult = 2;
 }
 
 message TEvCollectSnapshotsResult {
     optional TRemoteSnapshots Snapshots = 1;
+    // Absent on legacy nodes, so new leaders conservatively treat their collections as incomplete.
+    optional bool Complete = 2;
 }
 
 message TEvPropagateSnapshots {

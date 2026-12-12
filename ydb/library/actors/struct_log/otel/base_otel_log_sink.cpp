@@ -4,6 +4,10 @@
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/actors/core/log_settings.h>
 
+#include <google/rpc/error_details.pb.h>
+#include <google/rpc/status.pb.h>
+
+#include <grpcpp/support/error_details.h>
 
 #include <algorithm>
 #include <chrono>
@@ -61,7 +65,7 @@ void TBaseOtelLogSink::FillLogRequest(
     FillResourceAttributes(*resource_logs->mutable_resource()->mutable_attributes());
 
     otel_logs_v1::ScopeLogs* scope_logs = resource_logs->add_scope_logs();
-    scope_logs->mutable_scope()->set_name(Settings.ScopeName);
+    scope_logs->mutable_scope()->set_name(EncodeOtelProtoStringField(Settings.ScopeName));
     FillScopeAttributes(*scope_logs->mutable_scope()->mutable_attributes());
 
     for(size_t i = startIndex; i < finishIndex; i++) {
@@ -88,7 +92,11 @@ TBaseOtelLogSink::TOtelSettings::TOtelSettings() {
 
 TBaseOtelLogSink::TBaseOtelLogSink(TOtelSettings settings)
     : Settings(std::move(settings))
-    , LogSettings(TlsActivationContext ? TlsActivationContext->LoggerSettings() : nullptr) {
+    , LogSettings(TlsActivationContext ? TlsActivationContext->LoggerSettings() : nullptr)
+    , CreatedInTlsActivationContext(
+          NActors::TlsActivationContext
+              ? static_cast<TActivationContext*>(NActors::TlsActivationContext)
+              : nullptr) {
     Channel.SetAtomic(grpc::CreateCustomChannel(
         Settings.CollectorUri.c_str(),
         grpc::InsecureChannelCredentials(),
@@ -117,6 +125,7 @@ void TBaseOtelLogSink::SendLogRequest(TRequestSPtr request) {
             &request->Request,
             &request->Response,
             [self, request](const grpc::Status& status) {
+                const TInCallbackGuard inCallback(*self);
                 self->ProcessLogResponse(request, status);
             });
     }
@@ -135,7 +144,25 @@ void TBaseOtelLogSink::RetryRequest(TRequestSPtr request, bool alarmExpired) {
     SendLogRequest(request);
 }
 
-void TBaseOtelLogSink::ScheduleRetryRequest(TRequestSPtr request) {
+std::optional<TDuration> TBaseOtelLogSink::TryExtractRetryDelay(const grpc::Status& status) {
+    google::rpc::Status rpcStatus;
+    if (!grpc::ExtractErrorDetails(status, &rpcStatus).ok()) {
+        return std::nullopt;
+    }
+
+    for (const auto& detail : rpcStatus.details()) {
+        google::rpc::RetryInfo retryInfo;
+        if (detail.UnpackTo(&retryInfo) && retryInfo.has_retry_delay()) {
+            const auto& retryDelay = retryInfo.retry_delay();
+            const i64 millis = retryDelay.seconds() * 1000 + retryDelay.nanos() / 1'000'000;
+            return TDuration::MilliSeconds(std::max<i64>(0, millis));
+        }
+    }
+
+    return std::nullopt;
+}
+
+void TBaseOtelLogSink::ScheduleRetryRequest(TRequestSPtr request, std::optional<TDuration> retryBackoffOverride) {
     auto retryAlarm = request->RetryAlarm.GetAtomic();
     if (retryAlarm != nullptr) {
         {
@@ -145,7 +172,9 @@ void TBaseOtelLogSink::ScheduleRetryRequest(TRequestSPtr request) {
         request->RetryAlarm.ResetAtomic();
     }
 
-    if (!request->LastRetryBackoff) {
+    if (retryBackoffOverride) {
+        request->LastRetryBackoff = *retryBackoffOverride;
+    } else if (!request->LastRetryBackoff) {
         request->LastRetryBackoff = Settings.FirstRetryBackoff;
     } else {
         request->LastRetryBackoff = TDuration::MilliSeconds(
@@ -160,13 +189,14 @@ void TBaseOtelLogSink::ScheduleRetryRequest(TRequestSPtr request) {
     {
         TGuard<TAdaptiveLock> lock(request->RetryAlarmLock);
         retryAlarm->Set(deadline, [self, request](bool expired) {
+            const TInCallbackGuard inCallback(*self);
             self->RetryRequest(request, expired);
         });
     }
 }
 
-void TBaseOtelLogSink::ScheduleFlush() {
-    if (!Settings.AutoFlushInterval.has_value()) {
+void TBaseOtelLogSink::ScheduleFlush(bool immediate) {
+    if (!immediate && !Settings.AutoFlushInterval.has_value()) {
         return;
     }
 
@@ -181,8 +211,10 @@ void TBaseOtelLogSink::ScheduleFlush() {
     // Create alarm
     auto flushAlarm = std::make_shared<grpc::Alarm>();
     FlushAlarm.SetAtomic(flushAlarm);
-    const auto t = std::chrono::system_clock::now() + std::chrono::milliseconds(Settings.AutoFlushInterval.value().MilliSeconds());
+    const auto t = std::chrono::system_clock::now() + 
+        (immediate ? std::chrono::milliseconds(0) : std::chrono::milliseconds(Settings.AutoFlushInterval.value().MilliSeconds()));
     flushAlarm->Set(t, [self](bool expired) {
+        const TInCallbackGuard inCallback(*self);
         self->FlushAlarm.ResetAtomic();
         self->FlushScheduled.store(false);
 
@@ -191,6 +223,42 @@ void TBaseOtelLogSink::ScheduleFlush() {
         }
         self->Flush();
     });
+}
+
+void TBaseOtelLogSink::DumpStatistics() {
+    const auto skipedRecords = SkipedRecords.exchange(0);
+    if (skipedRecords != 0 && CreatedInTlsActivationContext != nullptr) {
+        YDB_LOG_NOTICE_CTX_COMP(*CreatedInTlsActivationContext, 0, "Otel log sink has droped records",
+            {"count", skipedRecords});
+    }
+}
+
+void TBaseOtelLogSink::ScheduleDumpStatistics() {
+    if (!IsAlive()) {
+        return;
+    }
+
+    const auto self = shared_from_this();
+    auto statisticsAlarm = std::make_shared<grpc::Alarm>();
+    const auto deadline = std::chrono::system_clock::now()
+        + std::chrono::milliseconds(Settings.DumpStatisticsInterval.MilliSeconds());
+    {
+        TGuard<TAdaptiveLock> lock(StatisticsAlarmLock);
+        StatisticsAlarm.SetAtomic(statisticsAlarm);
+        statisticsAlarm->Set(deadline, [self](bool expired) {
+            const TInCallbackGuard inCallback(*self);
+            {
+                TGuard<TAdaptiveLock> callbackLock(self->StatisticsAlarmLock);
+                self->StatisticsAlarm.ResetAtomic();
+            }
+            if (!expired || !self->IsAlive()) {
+                return;
+            }
+
+            self->DumpStatistics();
+            self->ScheduleDumpStatistics();
+        });
+    }
 }
 
 void TBaseOtelLogSink::RemoveActiveRequest(ui64 requestId) {
@@ -218,12 +286,10 @@ bool TBaseOtelLogSink::CheckRetryCount(TRequestSPtr request) {
 }
 
 void TBaseOtelLogSink::ProcessLogResponse(TRequestSPtr request, const grpc::Status& status) {
-    ScheduleReportDropedRecords();
     if (status.ok()) {
         if (request->Response.has_partial_success() &&
             request->Response.partial_success().rejected_log_records() != 0) {
             SkipedRecords += static_cast<ui64>(request->Response.partial_success().rejected_log_records());
-            ScheduleReportDropedRecords();
         }
         RemoveActiveRequest(request->Id);
     } else {
@@ -238,9 +304,20 @@ void TBaseOtelLogSink::ProcessLogResponse(TRequestSPtr request, const grpc::Stat
                     ScheduleRetryRequest(request);
                 }
                 break;
+            case grpc::StatusCode::RESOURCE_EXHAUSTED: {
+                const auto retryDelay = TryExtractRetryDelay(status);
+                if (!retryDelay) {
+                    SkipedRecords += GetLogRecordsCount(request->Request);
+                    RemoveActiveRequest(request->Id);
+                    break;
+                }
+                if (CheckRetryCount(request)) {
+                    ScheduleRetryRequest(request, retryDelay);
+                }
+                break;
+            }
             default:
                 SkipedRecords += GetLogRecordsCount(request->Request);
-                ScheduleReportDropedRecords();
                 RemoveActiveRequest(request->Id);
                 break;
          }
@@ -265,19 +342,14 @@ void TBaseOtelLogSink::Write(const TLogMessage& message) {
     }
 
     if (shouldFlush) {
-        Flush();
+        ScheduleFlush(true);
     } else if (Settings.AutoFlushInterval.has_value()) {
-        ScheduleFlush();
+        ScheduleFlush(false);
     }
 
-    bool expected {true};
-    if (ReportDropedRecords.compare_exchange_strong(expected, false)) {
-        auto skipedRecords = SkipedRecords.exchange(0);
-        if (skipedRecords != 0) {
-            YDB_LOG_NOTICE_COMP(0, "Otel log sink has droped records",
-                {"count", skipedRecords});
-        }
-        return;
+    auto statisticsDumpStarted = false;
+    if (StatisticsDumpStarted.compare_exchange_strong(statisticsDumpStarted, true)) {
+        ScheduleDumpStatistics();
     }
 }
 
@@ -340,8 +412,6 @@ void TBaseOtelLogSink::Flush() {
     if (Settings.AutoFlushInterval.has_value()) {
         ScheduleFlush();
     }
-
-    ScheduleReportDropedRecords();
 }
 
 void TBaseOtelLogSink::Stop() {
@@ -374,22 +444,34 @@ void TBaseOtelLogSink::Stop() {
     FlushAlarm.ResetAtomic();
     FlushScheduled.store(false);
 
+    {
+        TGuard<TAdaptiveLock> lock(StatisticsAlarmLock);
+        auto statisticsAlarm = StatisticsAlarm.GetAtomic();
+        if (statisticsAlarm != nullptr) {
+            statisticsAlarm->Cancel();
+        }
+        StatisticsAlarm.ResetAtomic();
+    }
+    
+    {
+        std::unique_lock lock(InCallbacksMutex);
+        InCallbacksDrained.wait(lock, [this] {
+            return InCallbacks.load(std::memory_order_acquire) == 0;
+        });
+    }
+
+    {
+        TGuard<TAdaptiveLock> lock(MessagesLock);
+        SkipedRecords += Messages.size();
+        Messages.clear();
+    }
+
+    if (SkipedRecords.load(std::memory_order_acquire) > 0) {
+        DumpStatistics();
+    }
+
     Stub.ResetAtomic();
     Channel.ResetAtomic();
-}
-
-void TBaseOtelLogSink::ScheduleReportDropedRecords() {
-    TGuard<TAdaptiveLock> lock(MessagesLock);
-
-    if (SkipedRecords.load() == 0) {
-        return ;
-    }
-
-    const auto now = TInstant::Now();
-    if (!LastDropedReportTime || (now - LastDropedReportTime) > Settings.ReportDropedTimeout) {
-        ReportDropedRecords.store(true);
-        LastDropedReportTime = now;
-    }
 }
 
 }  // namespace NActors::NStructuredLog

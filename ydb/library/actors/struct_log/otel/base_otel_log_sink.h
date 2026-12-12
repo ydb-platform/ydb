@@ -20,6 +20,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -27,6 +28,10 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+
+namespace NActors {
+struct TActivationContext;
+}
 
 namespace NActors::NLog {
 struct TSettings;
@@ -54,8 +59,8 @@ public:
         TDuration FirstRetryBackoff = TDuration::MilliSeconds(100);
         TDuration LastRetryBackoff = TDuration::MilliSeconds(5000);
         ui16 MaxRetryCount = 5;
+        TDuration DumpStatisticsInterval = TDuration::Seconds(1);
 
-        TDuration ReportDropedTimeout = TDuration::Seconds(1);
         grpc::ChannelArguments ChannelArgs;
 
         TOtelSettings();
@@ -81,7 +86,7 @@ protected:
         const TString& key,
         TValue&& val) {
         auto* kv = attrs.Add();
-        kv->set_key(key);
+        kv->set_key(EncodeOtelProtoStringField(key));
         *kv->mutable_value() = CreateAnyValue(std::forward<TValue>(val));
     }
     static otel_logs_v1::SeverityNumber GetOtelSeverity(NActors::NLog::EPrio priority);
@@ -99,6 +104,7 @@ protected:
 
     const TOtelSettings Settings;
     const NLog::TSettings* const LogSettings;
+    TActivationContext* const CreatedInTlsActivationContext;
 
 private:
     static ui64 GetLogRecordsCount(const otel_collector_logs_v1::ExportLogsServiceRequest& request);
@@ -164,26 +170,53 @@ private:
 
     bool IsAlive() const;
     void SendLogRequest(TRequestSPtr request);
-    void ScheduleRetryRequest(TRequestSPtr request);
+    void ScheduleRetryRequest(TRequestSPtr request, std::optional<TDuration> retryBackoffOverride = std::nullopt);
+    static std::optional<TDuration> TryExtractRetryDelay(const grpc::Status& status);
     void RetryRequest(TRequestSPtr request, bool alarmExpired);
     void RemoveActiveRequest(ui64 requestId);
     bool CheckRetryCount(TRequestSPtr request);
-    void ScheduleFlush();
+    void ScheduleFlush(bool immediate = false);
     void ProcessLogResponse(TRequestSPtr request, const grpc::Status& status);
+
+    void DumpStatistics();
+    void ScheduleDumpStatistics();
 
     TLockedSharedPtr<grpc::Channel> Channel;
     TLockedSharedPtr<otel_collector_logs_v1::LogsService::Stub> Stub;
     TLockedSharedPtr<grpc::Alarm> FlushAlarm;
+    TAdaptiveLock StatisticsAlarmLock;
+    TLockedSharedPtr<grpc::Alarm> StatisticsAlarm;
     std::atomic<bool> FlushScheduled;
     std::atomic<bool> Stopped{false};
 
-    std::atomic<ui64> SkipedRecords{false};
+    std::atomic<ui64> SkipedRecords{0};
+    std::atomic<bool> StatisticsDumpStarted{false};
 
-    std::atomic<bool> ReportDropedRecords{false};
+    std::atomic<ui32> InCallbacks{0};
+    std::mutex InCallbacksMutex;
+    std::condition_variable InCallbacksDrained;
 
-    TAdaptiveLock ScheduleReportLock;
-    TInstant LastDropedReportTime;
-    void ScheduleReportDropedRecords();
+    class TInCallbackGuard {
+    public:
+        explicit TInCallbackGuard(TBaseOtelLogSink& sink)
+            : Sink(sink)
+        {
+            Sink.InCallbacks.fetch_add(1, std::memory_order_acq_rel);
+        }
+
+        ~TInCallbackGuard() {
+            if (Sink.InCallbacks.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                std::lock_guard lock(Sink.InCallbacksMutex);
+                Sink.InCallbacksDrained.notify_all();
+            }
+        }
+
+        TInCallbackGuard(const TInCallbackGuard&) = delete;
+        TInCallbackGuard& operator=(const TInCallbackGuard&) = delete;
+
+    private:
+        TBaseOtelLogSink& Sink;
+    };
 };
 
 }  // namespace NActors::NStructuredLog

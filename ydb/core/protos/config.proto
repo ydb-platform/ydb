@@ -504,10 +504,10 @@ message TLogConfig {
         optional string Destination = 2;
 
         // Common reusable batching parameters
-        optional uint32 MaxQueueSize = 3 [default = 1000000];
-        optional uint32 FlushBatchSize = 4 [default = 1000];
+        optional uint32 MaxQueueSize = 3 [default = 10000];
+        optional uint32 FlushBatchSize = 4 [default = 100];
         optional uint32 FlushBatchTimeout = 5 [default = 1000];
-        optional uint32 MaxBatchSize = 6 [default = 1000];
+        optional uint32 MaxBatchSize = 6 [default = 100];
         optional uint32 MaxWriteAttempts = 7 [default = 10];
         optional uint32 MaxActiveWrites = 8 [default = 10];
 

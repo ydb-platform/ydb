@@ -82,7 +82,7 @@ The per-record progression is:
 PendingWrite -- write quorum --> Written --> Flushing --> Flushed
 IncompleteWrite -- restored quorum --^                     |
                                                           v
-                                                       Erasing --> Erased
+                                                        Erased
 ```
 
 [TVChunk::DoFlush](../vchunk.cpp) obtains dirty-map hints and creates one
@@ -114,11 +114,14 @@ persistence. The cleanup timer retries small tails when no writes or flushes
 are in flight. Its forced pass still honors read locks, host availability and
 the persist-before-erase condition.
 
-Explicit erase batches target the PB positions where writes were requested,
-including handoffs. They are separate requests to each PB. Failed erases are
-eligible for retry. A disabled host does not answer erases, so a flushed
-record whose only unerased copies are on disabled hosts cannot be finished by
-an explicit erase. The restore barrier of the vChunk finishes such records:
+Explicit erase batches target the PB positions, handoffs included, where every
+write has answered and none of them failed. They are
+separate requests to each PB. Failed erases are eligible for retry. An erase of
+a missing key answers `OK`, so it cannot prove that a write which failed or
+never answered will not land later. A disabled host does not answer erases.
+The restore barrier of the vChunk finishes a flushed record whose only
+unerased copies are on disabled hosts or on hosts where a write failed or
+never confirmed:
 
 1. The dirty map takes the largest key among such records that no read holds
    as the barrier target. The target stays below every record that is not
@@ -128,7 +131,7 @@ an explicit erase. The restore barrier of the vChunk finishes such records:
 3. Once that state is committed, the records at or below the barrier count as
    erased and leave the dirty map.
 4. On restart, recovery skips PB copies at or below the persisted barrier. The
-   copies left on disabled hosts are removed by PB barrier cleanup, which is a
+   copies left on these hosts are removed by PB barrier cleanup, which is a
    separate mechanism; see
    [Barrier cleanup and deletion](#barrier-cleanup-and-deletion).
 

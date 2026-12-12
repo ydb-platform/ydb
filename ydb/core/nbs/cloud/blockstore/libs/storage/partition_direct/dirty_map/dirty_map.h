@@ -81,7 +81,8 @@ public:
         const TVector<TPBufferKey>& eraseOk,
         const TVector<TPBufferKey>& eraseFailed);
 
-    // Completes outstanding writes or queues cleanup for an untracked record.
+    // Confirms and completes writes of a tracked record or queues cleanup
+    // for an untracked one.
     void OnBelatedWrite(TPBufferKey pBufferKey, TWriteHostsState hosts);
 
     // Sets the readable prefix of one DDisk for tests.

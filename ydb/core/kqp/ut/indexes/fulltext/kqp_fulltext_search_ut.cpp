@@ -3607,6 +3607,193 @@ Y_UNIT_TEST(CompactExactRegexPosting) {
     check("Text REGEXP 'foo'", "[[5u]]", 5);
 }
 
+Y_UNIT_TEST(CompactRegexPostingWindowWithOnlineUpdates) {
+    const auto oldSegment = NDataShard::gFulltextMaxSegment;
+    const auto oldRead = GetDefaultReadSettings();
+    const auto oldAck = GetDefaultReadAckSettings();
+    Y_DEFER {
+        NDataShard::gFulltextMaxSegment = oldSegment;
+        SetDefaultReadSettings(oldRead->Record);
+        SetDefaultReadAckSettings(oldAck->Record);
+    };
+    NDataShard::gFulltextMaxSegment = 1;
+
+    auto settings = TKikimrSettings().SetFeatureFlags(CompactRegexFlags()).SetUseRealThreads(false);
+    settings.AppConfig.MutableTableServiceConfig()->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
+    settings.AppConfig.MutableTableServiceConfig()->SetEnableIndexStreamWrite(true);
+    TKikimrRunner kikimr(settings);
+    auto db = kikimr.GetQueryClient();
+    auto& runtime = *kikimr.GetTestServer().GetRuntime();
+    kikimr.RunCall([&] {
+        CreateTexts(db, true);
+        ExecOk(db, R"sql(
+            UPSERT INTO `/Root/Texts` (Key, Text) VALUES (1, "foo"), (2, "foo"), (3, "foo"), (4, "food");
+        )sql");
+        AddIndexNGram(db);
+        ExecOk(db, R"sql(
+            UPSERT INTO `/Root/Texts` (Key, Text) VALUES (2, "bar"), (5, "foo");
+        )sql");
+    });
+    const auto shards = GetTableShards(&kikimr.GetTestServer(), runtime.AllocateEdgeActor(),
+        TStringBuilder() << "/Root/Texts/fulltext_idx/" << NTableIndex::ImplTable);
+    UNIT_ASSERT_VALUES_EQUAL(shards.size(), 1);
+    for (ui32 bytes : {32_KB, 1_MB}) {
+        // Each static segment and online delta gets a separate response.
+        SetDefaultIteratorQuotaSettings(1, bytes);
+        TVector<ui32> initialBytes;
+        TVector<ui32> ackBytes;
+        auto observer = runtime.AddObserver<TEvPipeCache::TEvForward>([&](auto& ev) {
+            const auto* forward = ev->Get();
+            if (forward->TabletId != shards.front()) {
+                return;
+            }
+            const auto* message = forward->Ev.Get();
+            if (message->Type() == TEvDataShard::TEvRead::EventType) {
+                initialBytes.push_back(static_cast<const TEvDataShard::TEvRead*>(message)->Record.GetMaxBytes());
+            } else if (message->Type() == TEvDataShard::TEvReadAck::EventType) {
+                ackBytes.push_back(static_cast<const TEvDataShard::TEvReadAck*>(message)->Record.GetMaxBytes());
+            }
+        });
+        const auto result = kikimr.RunCall([&] {
+            return db.ExecuteQuery(R"sql(
+                SELECT Key FROM `/Root/Texts` VIEW fulltext_idx WHERE Text REGEXP '^foo$' ORDER BY Key LIMIT 4;
+            )sql", NQuery::TTxControl::NoTx(), NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Basic))
+                .ExtractValueSync();
+        });
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        CompareYson("[[[1u]];[[3u]];[[5u]]]", FormatResultSetYson(result.GetResultSet(0)));
+        // The postings include "food" and exclude key 2 after the online removal.
+        AssertTableStats(result, "/Root/Texts", {.ExpectedReads = 4});
+        UNIT_ASSERT_VALUES_EQUAL(initialBytes.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(initialBytes.front(), std::min<ui32>(bytes, 64_KB));
+        UNIT_ASSERT(!ackBytes.empty());
+        for (const auto ack : ackBytes) {
+            UNIT_ASSERT_VALUES_EQUAL(ack, bytes);
+        }
+    }
+}
+
+Y_UNIT_TEST(CompactRegexRarePostingCandidates) {
+    const auto oldMaxSegment = NDataShard::gFulltextMaxSegment;
+    Y_DEFER { NDataShard::gFulltextMaxSegment = oldMaxSegment; };
+    NDataShard::gFulltextMaxSegment = 256;
+    auto kikimr = Kikimr(CompactRegexFlags());
+    auto db = kikimr.GetQueryClient();
+    CreateTexts(db, true);
+    ExecOk(db, R"sql(
+        $rows = ListMap(ListFromRange(1ul, 8193ul), ($k) -> (AsStruct($k AS Key,
+            IF($k <= 1400ul, "mnU nUV "u, "abc bcd cde def efg fgh ghi hij ijk jkl klm lmn "u)
+            || CASE
+                WHEN $k = 5ul THEN "mnQ nQX"u
+                WHEN $k IN (7ul, 8192ul) THEN "abcdefghijklmnQX"u
+                WHEN $k = 8191ul THEN "abcdefghijklmnUV"u
+                ELSE ""u
+            END AS Text)));
+        UPSERT INTO Texts SELECT * FROM AS_TABLE($rows);
+    )sql");
+    AddIndexNGram(db, 3, 3, false, false, false, "whitespace", {.Lowercase = false});
+    ExecOk(db, R"sql(
+        DELETE FROM Texts WHERE Key = 7ul;
+        UPSERT INTO Texts (Key, Text) VALUES (8200ul, "abcdefghijklmnQX");
+    )sql");
+
+    const auto check = [&](const char* pattern, const TString& expected, ui64 reads) {
+        const auto params = TParamsBuilder().AddParam("$p").Utf8(pattern).Build().Build();
+        const auto result = db.ExecuteQuery(R"sql(
+            DECLARE $p AS Utf8;
+            SELECT Key FROM Texts VIEW fulltext_idx WHERE Text REGEXP $p ORDER BY Key;
+        )sql", NQuery::TTxControl::NoTx(), params, NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Basic))
+            .ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        CompareYson(expected, FormatResultSetYson(result.GetResultSet(0)), pattern);
+        AssertTableStats(result, "/Root/Texts", {.ExpectedReads = reads});
+    };
+    // Key 5 passes both rare postings but fails the regex. Key 7 was deleted and 8200 was inserted online.
+    check("abcdefghijklmnQX", "[[[8192u]];[[8200u]]]", 3);
+    // After 1024 false positives the full intersection must still find the later match.
+    check("abcdefghijklmnUV", "[[[8191u]]]", 1025);
+    check("abcdefghijklmnZZ", "[]", 0);
+}
+
+Y_UNIT_TEST(CompactPostingIntersectionAndAlternation) {
+    const auto oldMaxSegment = NDataShard::gFulltextMaxSegment;
+    const auto oldRead = GetDefaultReadSettings();
+    const auto oldAck = GetDefaultReadAckSettings();
+    Y_DEFER {
+        NDataShard::gFulltextMaxSegment = oldMaxSegment;
+        SetDefaultReadSettings(oldRead->Record);
+        SetDefaultReadAckSettings(oldAck->Record);
+    };
+    NDataShard::gFulltextMaxSegment = 2;
+    auto kikimr = Kikimr(CompactRegexFlags());
+    auto db = kikimr.GetQueryClient();
+    CreateTexts(db, true);
+    ExecOk(db, R"sql(
+        UPSERT INTO `/Root/Texts` (Key, Text) VALUES
+            (1, "cobalt"), (2, "amber"), (3, "cobalt amber"), (4, "cob oba bal alt");
+        $tail = ListMap(ListFromRange(5ul, 133ul), ($key) -> (
+            AsStruct($key AS Key, IF($key IN (121ul, 122ul), "cob zen"u, "cob"u) AS Text)));
+        UPSERT INTO `/Root/Texts` SELECT * FROM AS_TABLE($tail);
+    )sql");
+    AddIndexNGram(db);
+    SetDefaultIteratorQuotaSettings(1, 1024);
+
+    const auto query = [&](const std::string& pattern, TStringBuf op = "REGEXP") {
+        const auto params = TParamsBuilder().AddParam("$p").String(pattern).Build().Build();
+        const TString sql = TStringBuilder() << "DECLARE $p AS String; SELECT Key FROM Texts VIEW fulltext_idx WHERE Text "
+            << op << " $p ORDER BY Key;";
+        auto result = db.ExecuteQuery(sql, NQuery::TTxControl::NoTx(), params, NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Basic))
+            .ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        return result;
+    };
+    const auto postingRows = [&](const auto& result) {
+        const TString postingTable = TStringBuilder() << "/Root/Texts/fulltext_idx/" << NTableIndex::ImplTable;
+        ui64 rows = 0;
+        for (const auto& phase : TProtoAccessor::GetProto(*result.GetStats()).query_phases()) {
+            for (const auto& access : phase.table_access()) {
+                if (access.name() == postingTable) {
+                    rows += access.reads().rows();
+                }
+            }
+        }
+        return rows;
+    };
+    const auto common = query("cob");
+    UNIT_ASSERT_VALUES_EQUAL(common.GetResultSet(0).RowsCount(), 131);
+    UNIT_ASSERT_GT(postingRows(common), 5);
+
+    // A missing or short required gram ends a LIKE intersection before its long "cob" posting.
+    const auto missingAnd = query("%cob%qzx%", "LIKE");
+    UNIT_ASSERT_VALUES_EQUAL(missingAnd.GetResultSet(0).RowsCount(), 0);
+    UNIT_ASSERT_LE(postingRows(missingAnd), 1);
+    const auto shortAnd = query("%cob%alt%", "LIKE");
+    CompareYson("[[[1u]];[[3u]];[[4u]]]", FormatResultSetYson(shortAnd.GetResultSet(0)));
+    // Each gram needs two segments through key 4, plus a possible final read.
+    UNIT_ASSERT_LE(postingRows(shortAnd), 5);
+
+    const auto alternatives = query("cobalt|amber");
+    CompareYson("[[[1u]];[[2u]];[[3u]]]", FormatResultSetYson(alternatives.GetResultSet(0)));
+    // Both branches match key 3, while key 4 reaches the source-text check and fails it.
+    AssertTableStats(alternatives, "/Root/Texts", {.ExpectedReads = 4});
+    UNIT_ASSERT_GT(postingRows(alternatives), 0);
+    UNIT_ASSERT_LT(postingRows(alternatives), postingRows(common));
+    const auto shared = query("cobalt|cobweb");
+    CompareYson("[[[1u]];[[3u]]]", FormatResultSetYson(shared.GetResultSet(0)));
+
+    // The cobalt branch runs out near the start. Only zen is needed for the late matches.
+    const auto lateAlternative = query("cobalt|zen");
+    CompareYson("[[[1u]];[[3u]];[[121u]];[[122u]]]", FormatResultSetYson(lateAlternative.GetResultSet(0)));
+    UNIT_ASSERT_LT(postingRows(lateAlternative), postingRows(common) / 2);
+
+    const auto absent = query("cob.*(?:qzx|xyz)");
+    UNIT_ASSERT_VALUES_EQUAL(absent.GetResultSet(0).RowsCount(), 0);
+    AssertTableStats(absent, "/Root/Texts", {.ExpectedReads = 0});
+    UNIT_ASSERT_LT(postingRows(absent), postingRows(common));
+    const auto late = query("cob.*(?:qzx|zen)");
+    CompareYson("[[[121u]];[[122u]]]", FormatResultSetYson(late.GetResultSet(0)));
+}
+
 Y_UNIT_TEST_TWIN(RegexOnLegacyFulltextIndex, Relevance) {
     auto flags = CompactRegexFlags();
     flags.SetEnableCompactFulltextIndex(false);

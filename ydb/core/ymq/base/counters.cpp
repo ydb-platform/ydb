@@ -25,6 +25,7 @@ static const TString QUEUE_LABEL = "queue";
 extern const TString TOTAL_COUNTER_LABEL = "total";
 static const TString QUERY_TYPE = "query_type";
 static const TString STATUS_CODE = "status_code";
+static constexpr bool ResetDerivativeOnly = true; // gauges hold the contributions of their writers (queue leader, topic read balancer)
 
 static const NMonitoring::TBucketBounds FastActionsDurationBucketsMs = {
     5,
@@ -261,27 +262,6 @@ static const auto QueueDetailedCountersDescriptor =
 static_assert(AbsDiffLessThanCounter(QueueDetailedCountersDescriptor.SizeOfCounters() +
                                      SizeOfMember<decltype(&TQueueCounters::TDetailedCounters::TransactionCounters)>,
                                      sizeof(TQueueCounters::TDetailedCounters)));
-
-static const auto QueueCountersDescriptor =
-    TMemberCountersDescriptor(&TQueueCounters::RequestTimeouts,
-                              &TQueueCounters::RequestsThrottled,
-                              &TQueueCounters::QueueMasterStartProblems,
-                              &TQueueCounters::QueueLeaderStartProblems,
-                              &TQueueCounters::MessagesPurged,
-                              &TQueueCounters::MessageReceiveAttempts,
-                              &TQueueCounters::ClientMessageProcessing_Duration,
-                              &TQueueCounters::MessageReside_Duration,
-                              &TQueueCounters::DeleteMessage_Count,
-                              &TQueueCounters::ReceiveMessage_EmptyCount,
-                              &TQueueCounters::ReceiveMessage_Count,
-                              &TQueueCounters::ReceiveMessage_BytesRead,
-                              &TQueueCounters::MessagesMovedToDLQ,
-                              &TQueueCounters::SendMessage_DeduplicationCount,
-                              &TQueueCounters::SendMessage_Count,
-                              &TQueueCounters::SendMessage_BytesWritten,
-                              //&TQueueCounters::OldestMessageAgeSeconds, // not aggregated
-                              &TQueueCounters::MessagesCount,
-                              &TQueueCounters::InflyMessagesCount);
 
 static const auto HttpActionCountersDescriptor =
     TMemberCountersDescriptor(&THttpActionCounters::Requests);
@@ -549,11 +529,11 @@ void TFolderCounters::InsertCounters() {
 
     if (UserCounters.Defined()) {
         if (!UserCounters.SqsCounters->FindSubgroup(FOLDER_LABEL, FolderId)) {
-            FolderCounters.SqsCounters->ResetCounters();
+            FolderCounters.SqsCounters->ResetCounters(ResetDerivativeOnly);
             UserCounters.SqsCounters->RegisterSubgroup(FOLDER_LABEL, FolderId, FolderCounters.SqsCounters);
         }
         if (UserCounters.YmqCounters && !UserCounters.YmqCounters->FindSubgroup(FOLDER_LABEL, FolderId)) {
-            FolderCounters.YmqCounters->ResetCounters();
+            FolderCounters.YmqCounters->ResetCounters(ResetDerivativeOnly);
             UserCounters.YmqCounters->RegisterSubgroup(FOLDER_LABEL, FolderId, FolderCounters.YmqCounters);
         }
     }
@@ -584,6 +564,11 @@ TQueueCounters::TQueueCounters(const NKikimrConfig::TSqsConfig& cfg,
 }
 
 void TQueueCounters::InitCounters(bool forLeaderNode) {
+    if (AggregatedCounters) {
+        DetailedCounters.Init(QueueCounters.SqsCounters, AllocPoolCounters, forLeaderNode);
+        return;
+    }
+
     if (!RequestTimeouts) {
         INIT_COUNTERS_COUPLE(
                 QueueCounters,
@@ -738,14 +723,14 @@ void TQueueCounters::TDetailedCounters::SetAggregatedParent(TQueueCounters::TDet
 void TQueueCounters::InsertCounters() {
     auto insert = [&](auto& parent) {
         if (!parent.SqsCounters->FindSubgroup(QUEUE_LABEL, QueueName)) {
-            QueueCounters.SqsCounters->ResetCounters();
+            QueueCounters.SqsCounters->ResetCounters(ResetDerivativeOnly);
             parent.SqsCounters->RegisterSubgroup(QUEUE_LABEL, QueueName, QueueCounters.SqsCounters);
         } else {
             parent.SqsCounters->GetSubgroup(QUEUE_LABEL, QueueName)->GetNamedCounter("sensor", "RequestTimeouts", true);
         }
         if (parent.YmqCounters) {
             if (!parent.YmqCounters->FindSubgroup(QUEUE_LABEL, QueueName)) {
-                QueueCounters.YmqCounters->ResetCounters();
+                QueueCounters.YmqCounters->ResetCounters(ResetDerivativeOnly);
                 parent.YmqCounters->RegisterSubgroup(QUEUE_LABEL, QueueName, QueueCounters.YmqCounters);
             } else if (!AggregatedCounters) {
                 parent.YmqCounters->GetSubgroup(QUEUE_LABEL, QueueName)->GetExpiringNamedCounter(
@@ -761,13 +746,10 @@ void TQueueCounters::InsertCounters() {
     }
 }
 
+// Per-queue counters are aggregated by the metrics collection side, so only detailed counters are linked to the queue=total parent.
 void TQueueCounters::SetAggregatedParent(const TIntrusivePtr<TQueueCounters>& parent) {
     AggregatedParent = parent;
-    QueueCountersDescriptor.SetAggregatedParent(this, parent.Get());
     DetailedCounters.SetAggregatedParent(parent ? &parent->DetailedCounters : nullptr);
-    for (size_t i = 0; i < EAction::ActionsArraySize; ++i) {
-        SqsActionCounters[i].SetAggregatedParent(parent ? &parent->SqsActionCounters[i] : nullptr);
-    }
 }
 
 void TQueueCounters::RemoveCounters() {
@@ -870,11 +852,11 @@ void TUserCounters::DisableCounters(bool disable) {
             SqsCoreCounters.YmqCounters->RemoveSubgroup(CLOUD_LABEL, UserName);
     } else {
         if (!SqsCoreCounters.SqsCounters->FindSubgroup(USER_LABEL, UserName)) {
-            UserCounters.SqsCounters->ResetCounters();
+            UserCounters.SqsCounters->ResetCounters(ResetDerivativeOnly);
             SqsCoreCounters.SqsCounters->RegisterSubgroup(USER_LABEL, UserName, UserCounters.SqsCounters);
         }
         if (SqsCoreCounters.YmqCounters && !SqsCoreCounters.YmqCounters->FindSubgroup(CLOUD_LABEL, UserName)) {
-            UserCounters.YmqCounters->ResetCounters();
+            UserCounters.YmqCounters->ResetCounters(ResetDerivativeOnly);
             SqsCoreCounters.YmqCounters->RegisterSubgroup(CLOUD_LABEL, UserName, UserCounters.YmqCounters);
         }
     }

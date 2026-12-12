@@ -529,6 +529,8 @@ message TKqpFullTextSource {
     optional TIndexTable UniqueIndexImplTable = 16;
 
     optional bool MainTableCovered = 17;
+    // Return candidates in ascending primary-key order.
+    bool Sorted = 18;
 }
 
 message TKqpReadSampling {

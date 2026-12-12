@@ -17,6 +17,7 @@
 #include <ydb/core/persqueue/public/utils.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/protos/table_stats.pb.h>
+#include <ydb/core/scheme/table_digest/table_digest.h>
 #include <ydb/core/tablet/resource_broker.h>
 #include <ydb/core/tablet_flat/flat_boot_cookie.h>
 #include <ydb/core/testlib/actor_helpers.h>
@@ -63,6 +64,7 @@
 #include <util/generic/vector.h>
 #include <util/string/builder.h>
 #include <util/string/escape.h>
+#include <util/string/hex.h>
 #include <util/string/join.h>
 #include <util/string/printf.h>
 
@@ -6653,10 +6655,11 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         Run(runtime, env, ConvertTestData(data), request, Ydb::StatusIds::SUCCESS, "/MyRoot", false, userSID);
     }
 
-    Y_UNIT_TEST_FLAG(CheckItemProgress, EnableDataShardDirectPartImport) {
+    Y_UNIT_TEST_QUAD(CheckItemProgress, EnableDataShardDirectPartImport, DisableChecksumOnReboot) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         runtime.GetAppData().FeatureFlags.SetEnableDataShardDirectPartImport(EnableDataShardDirectPartImport);
+        runtime.GetAppData().FeatureFlags.SetEnableBackupTableChecksum(true);
         runtime.UpdateCurrentTime(TInstant::Now());
         ui64 txId = 100;
 
@@ -6664,7 +6667,27 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             return ev->Get()->Request.GetKey() == "/data_01.csv";
         });
 
-        const auto data = GenerateTestData(R"(
+        const auto utf8 = NScheme::TTypeInfo(NScheme::NTypeIds::Utf8);
+        NTableDigest::TAccumulator expected(
+            { { "key", utf8 }, { "value", utf8 } }, NYql::NDigest::EAlgorithm::Sha256);
+        for (const TStringBuf key : { "a1", "b1" }) {
+            const TStringBuf value = "value1";
+            const TVector<TCell> cells{
+                TCell(key.data(), key.size()),
+                TCell(value.data(), value.size()),
+            };
+            expected.AddRow(cells);
+        }
+        const auto metadata = NBackup::TMetadata::WithTableChecksum(
+            R"({"version": 1})",
+            {
+                .Count = DisableChecksumOnReboot ? 1 : expected.GetState().GetCount(),
+                .Hash = HexEncode(expected.GetState().GetHashBytes()),
+                .Algorithm = "Sha256",
+            });
+
+        const auto data = GenerateTestData(
+            R"(
                 columns {
                     name: "key"
                     type { optional_type { item { type_id: UTF8 } } }
@@ -6681,14 +6704,29 @@ Y_UNIT_TEST_SUITE(TImportTests) {
                 }
                 primary_key: "key"
             )",
-            {{"a", 1}, {"b", 1}}
-        );
+            { { "a", 1 }, { "b", 1 } }, "", metadata);
 
         TPortManager portManager;
         const ui16 port = portManager.GetPort();
 
         TS3Mock s3Mock(ConvertTestData(data), TS3Mock::TSettings(port));
         UNIT_ASSERT(s3Mock.Start());
+
+        THolder<IEventHandle> duplicate;
+        ui32 reports = 0;
+        auto observer = runtime.AddObserver<TEvDataShard::TEvSchemaChanged>([&](auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (!record.GetOpResult().HasDataDigest()) {
+                return;
+            }
+            if (++reports == 1) {
+                auto notification = MakeHolder<TEvDataShard::TEvSchemaChanged>();
+                notification->Record = record;
+                notification->Record.SetGeneration(record.GetGeneration() + 1);
+                duplicate = MakeHolder<IEventHandle>(
+                    ev->GetRecipientRewrite(), ev->Sender, notification.Release());
+            }
+        });
 
         TestImport(runtime, ++txId, "/MyRoot", Sprintf(R"(
             ImportFromS3Settings {
@@ -6702,6 +6740,9 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         )", port));
 
         runtime.WaitFor("get object request into 01 partition", [&]{ return blockPartition01.size() >= 1; });
+        runtime.WaitFor("partition 00 restore completion", [&] {
+            return bool(duplicate);
+        });
 
         bool found = false;
         for (int attempt = 0; attempt < 100 && !found; ++attempt) {
@@ -6718,14 +6759,33 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         }
         UNIT_ASSERT_C(found, "partition 00 import didn't complete in time");
 
+        UNIT_ASSERT(duplicate);
+        const auto reportsBeforeReplay = reports;
+        runtime.Send(duplicate.Release(), 0, true);
+        runtime.WaitFor("duplicate partition 00 completion", [&] {
+            return reports > reportsBeforeReplay;
+        });
+
+        if constexpr (DisableChecksumOnReboot) {
+            runtime.GetAppData().FeatureFlags.SetEnableBackupTableChecksum(false);
+            RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        }
+
         blockPartition01.Stop();
         blockPartition01.Unblock();
 
         env.TestWaitNotification(runtime, txId);
 
-        const auto desc = TestGetImport(runtime, txId, "/MyRoot");
+        const auto desc = TestGetImport(
+            runtime, txId, "/MyRoot",
+            DisableChecksumOnReboot ? Ydb::StatusIds::CANCELLED : Ydb::StatusIds::SUCCESS);
         const auto& entry = desc.GetResponse().GetEntry();
+        if constexpr (DisableChecksumOnReboot) {
+            UNIT_ASSERT_STRING_CONTAINS(entry.DebugString(), "table checksum mismatch");
+            return;
+        }
         UNIT_ASSERT_VALUES_EQUAL(entry.GetProgress(), Ydb::Import::ImportProgress::PROGRESS_DONE);
+        UNIT_ASSERT_VALUES_EQUAL(entry.GetStatus(), Ydb::StatusIds::SUCCESS);
         UNIT_ASSERT_VALUES_EQUAL(entry.ItemsProgressSize(), 1);
 
         const auto& item = entry.GetItemsProgress(0);
@@ -6733,6 +6793,199 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         UNIT_ASSERT_VALUES_EQUAL(item.parts_completed(), 2);
         UNIT_ASSERT_VALUES_UNEQUAL(item.start_time().seconds(), 0);
         UNIT_ASSERT_VALUES_UNEQUAL(item.end_time().seconds(), 0);
+    }
+
+    Y_UNIT_TEST(ShouldRejectOversizedTableChecksumBeforeDownload) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableBackupTableChecksum(true);
+
+        NBackup::TMetadata metadata;
+        metadata.SetVersion(1);
+        metadata.SetTableChecksumEnabled(true);
+        auto bucket = ConvertTestData(
+            GenerateTestData(Utf8KeyValueScheme(), { { "a", 1 } }, "", metadata.Serialize()));
+        const TString checksumKey = TString("/") + NBackup::TableChecksumFileName;
+        bucket.emplace(checksumKey, TString(1_KB + 1, 'x'));
+
+        bool checksumRequested = false;
+        auto observer = runtime.AddObserver<NWrappers::NExternalStorage::TEvGetObjectRequest>(
+            [&](const auto& ev) {
+                if (ev->Get()->Request.GetKey() == checksumKey) {
+                    checksumRequested = true;
+                }
+            });
+
+        const ui64 id =
+            Run(runtime, env, std::move(bucket), ImportTableRequest(), Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT_STRING_CONTAINS(
+            ImportIssues(runtime, id, Ydb::StatusIds::CANCELLED),
+            checksumKey + ": table checksum file is too large");
+        UNIT_ASSERT(!checksumRequested);
+    }
+
+    Y_UNIT_TEST_FLAG(ShouldKeepTableChecksumSettingAcrossReboot, EnabledAtStart) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableBackupTableChecksum(EnabledAtStart);
+
+        NBackup::TMetadata metadata;
+        metadata.SetVersion(1);
+        metadata.SetTableChecksumEnabled(true);
+        auto bucket = ConvertTestData(
+            GenerateTestData(Utf8KeyValueScheme(), { { "a", 1 } }, "", metadata.Serialize()));
+        TPortManager portManager;
+        const ui16 port = portManager.GetPort();
+        TS3Mock s3Mock(std::move(bucket), TS3Mock::TSettings(port));
+        UNIT_ASSERT(s3Mock.Start());
+
+        TBlockEvents<NWrappers::NExternalStorage::TEvGetObjectRequest> schemeRequests(
+            runtime, [](const auto& ev) {
+                return ev->Get()->Request.GetKey() == "/scheme.pb";
+            });
+        constexpr ui64 importId = 100;
+        TestImport(runtime, importId, "/MyRoot", Sprintf(ImportTableRequest().c_str(), port));
+        runtime.WaitFor("schema download blocked before checksum discovery", [&] {
+            return !schemeRequests.empty();
+        });
+
+        runtime.GetAppData().FeatureFlags.SetEnableBackupTableChecksum(!EnabledAtStart);
+        schemeRequests.Stop();
+        schemeRequests.clear();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        env.TestWaitNotification(runtime, importId);
+
+        if constexpr (EnabledAtStart) {
+            UNIT_ASSERT_STRING_CONTAINS(
+                ImportIssues(runtime, importId, Ydb::StatusIds::CANCELLED),
+                "missing table checksum file");
+        } else {
+            TestGetImport(runtime, importId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        }
+    }
+
+    Y_UNIT_TEST(ShouldRecoverPersistedTableChecksumMismatch) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableBackupTableChecksum(true);
+        runtime.UpdateCurrentTime(TInstant::Now());
+
+        const auto utf8 = NScheme::TTypeInfo(NScheme::NTypeIds::Utf8);
+        NTableDigest::TAccumulator digest(
+            { { "key", utf8 }, { "value", utf8 } }, NYql::NDigest::EAlgorithm::Sha256);
+        const TStringBuf key = "a1";
+        const TStringBuf value = "value1";
+        const TVector<TCell> cells{
+            TCell(key.data(), key.size()),
+            TCell(value.data(), value.size()),
+        };
+        digest.AddRow(cells);
+        const NBackup::TTableChecksum expected{
+            .Count = 2,
+            .Hash = HexEncode(digest.GetState().GetHashBytes()),
+            .Algorithm = "Sha256",
+        };
+
+        NBackup::TMetadata metadata;
+        metadata.SetVersion(1);
+        metadata.SetTableChecksumEnabled(true);
+        auto bucket = ConvertTestData(
+            GenerateTestData(Utf8KeyValueScheme(), { { "a", 1 } }, "", metadata.Serialize()));
+        const TString checksumKey = TString("/") + NBackup::TableChecksumFileName;
+        const TString checksumJson = NBackup::SerializeTableChecksumFile(expected);
+        bucket.emplace(checksumKey, checksumJson);
+        bucket.emplace(
+            NBackup::ChecksumKey(checksumKey),
+            NBackup::ComputeChecksum(checksumJson) + " " + NBackup::TableChecksumFileName);
+
+        TPortManager portManager;
+        const ui16 port = portManager.GetPort();
+        TS3Mock s3Mock(std::move(bucket), TS3Mock::TSettings(port));
+        UNIT_ASSERT(s3Mock.Start());
+
+        ui64 restoreTxId = 0;
+        TActorId schemeShard;
+        ui32 restoreProposals = 0;
+        auto observer =
+            runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](auto& ev) {
+                const auto& record = ev->Get()->Record;
+                if (!record.TransactionSize()) {
+                    return;
+                }
+                const auto& tx = record.GetTransaction(0);
+                if (tx.GetInternal() && tx.GetOperationType() == ESchemeOpRestore) {
+                    if (!restoreTxId) {
+                        restoreTxId = record.GetTxId();
+                        schemeShard = ev->Sender;
+                    }
+                    ++restoreProposals;
+                }
+            });
+        TBlockEvents<TEvSchemeShard::TEvNotifyTxCompletionResult> notifications(
+            runtime, [&](const auto& ev) {
+                return restoreTxId
+                    && ev->Get()->Record.GetTxId() == restoreTxId
+                    && ev->Recipient == schemeShard;
+            });
+
+        const ui64 importId = 100;
+        TestImport(runtime, importId, "/MyRoot", Sprintf(ImportTableRequest().c_str(), port));
+        runtime.WaitFor("restore completion blocked before reboot", [&] {
+            return !notifications.empty();
+        });
+        env.TestWaitNotification(runtime, restoreTxId);
+
+        auto actual = expected;
+        actual.Count = digest.GetState().GetCount();
+        const TString mismatch = TStringBuilder()
+            << "table checksum mismatch (version " << NBackup::TTableChecksum::Version
+            << "): expected " << expected.ToString()
+            << "; actual " << actual.ToString();
+
+        const ui64 pathId = DescribePath(runtime, "/MyRoot/Table").GetPathId();
+        const auto persisted = LocalMiniKQL(
+            runtime, TTestTxConfig::SchemeShard,
+            Sprintf(
+                R"(
+            (
+                (let completedRange '(
+                    '('PathId (Uint64 '%lu) (Uint64 '%lu))
+                    '('TxId (Uint64 '%lu) (Uint64 '%lu))
+                    '('DateTimeOfCompletion (Null) (Void))
+                ))
+                (let shardRange '(
+                    '('TxId (Uint64 '%lu) (Uint64 '%lu))
+                    '('OwnerShardId (Null) (Void))
+                    '('LocalShardId (Null) (Void))
+                ))
+                (return (AsList
+                    (SetResult 'Completed (SelectRange 'CompletedBackups completedRange '('SuccessShardCount 'TotalShardCount) '()))
+                    (SetResult 'Shards (SelectRange 'TxShardStatus shardRange '('DataDigest 'Error 'Success) '()))
+                ))
+            )
+        )",
+                pathId, pathId, restoreTxId, restoreTxId, restoreTxId, restoreTxId));
+        const auto& completed = persisted.GetValue().GetStruct(0).GetOptional().GetStruct(0);
+        UNIT_ASSERT_VALUES_EQUAL(completed.ListSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(completed.GetList(0).GetStruct(0).GetOptional().GetUint32(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(completed.GetList(0).GetStruct(1).GetOptional().GetUint32(), 1);
+        const auto& shards = persisted.GetValue().GetStruct(1).GetOptional().GetStruct(0);
+        UNIT_ASSERT_VALUES_EQUAL(shards.ListSize(), 1);
+        const auto& shard = shards.GetList(0);
+        UNIT_ASSERT_VALUES_EQUAL(
+            shard.GetStruct(0).GetOptional().GetBytes(), digest.GetState().Serialize());
+        UNIT_ASSERT_VALUES_EQUAL(shard.GetStruct(1).GetOptional().GetText(), "");
+        UNIT_ASSERT(shard.GetStruct(2).GetOptional().GetBool());
+
+        notifications.Stop();
+        notifications.clear();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        env.TestWaitNotification(runtime, importId);
+
+        const auto issues = ImportIssues(runtime, importId, Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT_STRING_CONTAINS(issues, "/MyRoot/Table: " + mismatch);
+        UNIT_ASSERT(!issues.Contains("shard:"));
+        UNIT_ASSERT_VALUES_EQUAL(restoreProposals, 1);
     }
 
     Y_UNIT_TEST_FLAG(CheckItemProgressWithIndexes, EnableDataShardDirectPartImport) {

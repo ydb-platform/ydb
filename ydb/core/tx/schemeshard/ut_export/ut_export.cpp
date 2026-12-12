@@ -34,7 +34,9 @@
 #include <ydb/core/wrappers/s3_wrapper.h>
 #include <ydb/core/wrappers/ut_helpers/s3_mock.h>
 #include <ydb/library/aws_init/aws.h>
+#include <ydb/library/table_digest/aggregate.h>
 #include <ydb/public/lib/value/value.h>
+#include <util/string/hex.h>
 
 #include <yql/essentials/ast/yql_ast_escaping.h>
 #include <yql/essentials/public/issue/protos/issue_severity.pb.h>
@@ -2662,6 +2664,213 @@ Y_UNIT_TEST_SUITE_F(TExportToS3Tests, TExportFixture) {
         UNIT_ASSERT(!HasS3File("/backup/table/export_complete.json"));
     }
 
+    Y_UNIT_TEST(BackupProtocolAdmission) {
+        Env();
+        TestCreateTable(Runtime(), 100, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            KeyColumnNames: ["key"]
+        )");
+        Env().TestWaitNotification(Runtime(), 100);
+
+        auto proposal = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>();
+        proposal->Record.SetTxId(101);
+        auto& transaction = *proposal->Record.AddTransaction();
+        transaction.SetWorkingDir("/MyRoot");
+        transaction.SetOperationType(NKikimrSchemeOp::ESchemeOpBackup);
+        auto& task = *transaction.MutableBackup();
+        task.SetTableName("Table");
+        task.SetComputeTableChecksum(true);
+        task.MutableS3Settings()->SetEndpoint(Sprintf("localhost:%d", S3Port()));
+
+        AsyncSend(Runtime(), TTestTxConfig::SchemeShard, proposal.Release());
+        TestModificationResults(
+            Runtime(),
+            101,
+            {
+                {
+                    NKikimrScheme::StatusInvalidParameter,
+                    "Table checksum requires an internal row-table export",
+                },
+            });
+    }
+
+    Y_UNIT_TEST(CancelBeforeChecksumBackupProposal) {
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnableBackupTableChecksum(true);
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> proposals(Runtime(), [](auto& ev) {
+            return ev->Get()->Record.GetTransaction(0).GetBackup().GetComputeTableChecksum();
+        });
+        const ui64 exportId = StartCompletionMarkerExport();
+        Runtime().WaitFor("checksum backup proposal", [&] {
+            return !proposals.empty();
+        });
+        const auto backupTxId = proposals.front()->Get()->Record.GetTxId();
+
+        TestCancelExport(Runtime(), 102, "/MyRoot", exportId);
+        Env().TestWaitNotification(Runtime(), exportId);
+        TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::CANCELLED);
+
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> results(
+            Runtime(),
+            [backupTxId](auto& ev) {
+                return ev->Get()->Record.GetTxId() == backupTxId;
+            });
+        proposals.Stop().Unblock();
+        Runtime().WaitFor("checksum backup proposal rejection", [&] {
+            return !results.empty();
+        });
+        UNIT_ASSERT_VALUES_EQUAL(
+            results.front()->Get()->Record.GetStatus(), NKikimrScheme::StatusPreconditionFailed);
+
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> drops(Runtime(), [](auto& ev) {
+            return ev->Get()->Record.GetTransaction(0).GetOperationType()
+                == NKikimrSchemeOp::ESchemeOpDropTable;
+        });
+        TestForgetExport(Runtime(), 103, "/MyRoot", exportId);
+        Runtime().WaitFor("export cleanup blocked", [&] {
+            return !drops.empty();
+        });
+        results.Stop().Unblock();
+        UNIT_ASSERT_VALUES_EQUAL(ListExports().EntriesSize(), 0);
+        drops.Stop().Unblock();
+        Env().TestWaitNotification(Runtime(), exportId);
+        TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::NOT_FOUND);
+
+        CheckNoSuchS3Files({
+            "/backup/table/data_00.csv",
+            "/backup/table/scheme.pb",
+            "/backup/table/metadata.json",
+            "/backup/table/data_complete.json",
+            "/backup/export_complete.json",
+        });
+    }
+
+    Y_UNIT_TEST(CancelAndForgetBeforeChecksumBackupReplay) {
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnableBackupTableChecksum(true);
+
+        const auto parseSchemeTx = [](const auto& ev) {
+            NKikimrTxDataShard::TFlatSchemeTransaction tx;
+            UNIT_ASSERT(tx.ParseFromString(ev->Get()->Record.GetTxBody()));
+            return tx;
+        };
+        ui64 backupTxId = 0;
+        ui64 backupGeneration = 0;
+        THashSet<ui32> configuredShards;
+        THashSet<ui32> replayedShards;
+        TBlockEvents<TEvDataShard::TEvProposeTransaction> proposals(Runtime(), [&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.GetTxKind() != NKikimrTxDataShard::ETransactionKind::TX_KIND_SCHEME) {
+                return false;
+            }
+            const auto tx = parseSchemeTx(ev);
+            if (!tx.HasBackup()) {
+                return false;
+            }
+            if (!backupTxId && tx.GetBackup().GetComputeTableChecksum()) {
+                backupTxId = record.GetTxId();
+                backupGeneration = tx.GetSeqNo().GetGeneration();
+            }
+            if (!backupTxId || record.GetTxId() != backupTxId) {
+                return false;
+            }
+            const bool replay = tx.GetSeqNo().GetGeneration() > backupGeneration;
+            auto& shards = replay ? replayedShards : configuredShards;
+            shards.insert(tx.GetBackup().GetShardNum());
+            return true;
+        });
+
+        const ui64 exportId = StartCompletionMarkerExport();
+        Runtime().WaitFor("checksum backup proposals for both shards", [&] {
+            return configuredShards.size() == 2;
+        });
+        for (const auto& proposal : proposals) {
+            const auto tx = parseSchemeTx(proposal);
+            UNIT_ASSERT(tx.GetBackup().GetComputeTableChecksum());
+            UNIT_ASSERT(tx.GetBackup().HasS3Settings());
+        }
+
+        TestCancelExport(Runtime(), 102, "/MyRoot", exportId);
+        Env().TestWaitNotification(Runtime(), exportId);
+        TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::CANCELLED);
+
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> drops(
+            Runtime(), [](const auto& ev) {
+                const auto& tx = ev->Get()->Record.GetTransaction(0);
+                return tx.GetInternal()
+                    && tx.GetOperationType() == NKikimrSchemeOp::ESchemeOpDropTable;
+            });
+        TestForgetExport(Runtime(), 103, "/MyRoot", exportId);
+        // The drop proposal follows the commit that clears the export item's WaitTxId
+        Runtime().WaitFor("export cleanup blocked", [&] {
+            return !drops.empty();
+        });
+        proposals.clear();
+        drops.clear();
+
+        RebootTablet(Runtime(), TTestTxConfig::SchemeShard, Runtime().AllocateEdgeActor());
+        Runtime().WaitFor("checksum backup replay for both shards", [&] {
+            return replayedShards.size() == 2;
+        });
+        EraseIf(proposals, [&](const auto& ev) {
+            return parseSchemeTx(ev).GetSeqNo().GetGeneration() <= backupGeneration;
+        });
+        for (const auto& proposal : proposals) {
+            UNIT_ASSERT_VALUES_EQUAL(proposal->Get()->Record.GetTxId(), backupTxId);
+            const auto tx = parseSchemeTx(proposal);
+            UNIT_ASSERT(!tx.GetBackup().HasS3Settings());
+            UNIT_ASSERT(!tx.GetBackup().HasFSSettings());
+            UNIT_ASSERT(!tx.GetBackup().HasYTSettings());
+        }
+        proposals.Stop().Unblock();
+        Env().TestWaitNotification(Runtime(), backupTxId);
+
+        Runtime().WaitFor("export cleanup replay", [&] {
+            return !drops.empty();
+        });
+        drops.Stop().Unblock();
+        Env().TestWaitNotification(Runtime(), exportId);
+        TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::NOT_FOUND);
+        CheckNoS3Prefix({ "/backup/" });
+    }
+
+    Y_UNIT_TEST(ChecksumExportRejectsUnrelatedBackup) {
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnableBackupTableChecksum(true);
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> proposals(Runtime(), [](auto& ev) {
+            return ev->Get()->Record.GetTransaction(0).GetBackup().GetComputeTableChecksum();
+        });
+        const ui64 exportId = StartCompletionMarkerExport();
+        Runtime().WaitFor("checksum backup proposal", [&] {
+            return !proposals.empty();
+        });
+
+        constexpr ui64 competingTxId = 102;
+        TBlockEvents<TEvDataShard::TEvProposeTransaction> competingShards(Runtime(), [](auto& ev) {
+            return ev->Get()->Record.GetTxId() == competingTxId;
+        });
+        auto competing = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>();
+        competing->Record.SetTxId(competingTxId);
+        auto& transaction = *competing->Record.AddTransaction();
+        transaction.CopyFrom(proposals.front()->Get()->Record.GetTransaction(0));
+        transaction.MutableBackup()->ClearComputeTableChecksum();
+        transaction.MutableBackup()->MutableS3Settings()->SetObjectKeyPattern("other-destination");
+        AsyncSend(Runtime(), TTestTxConfig::SchemeShard, competing.Release());
+        TestModificationResult(Runtime(), competingTxId);
+        Runtime().WaitFor("competing shard proposal", [&] {
+            return !competingShards.empty();
+        });
+
+        proposals.Stop().Unblock();
+        Env().TestWaitNotification(Runtime(), exportId);
+        TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        CheckNoSuchS3Files({ "/backup/table/data_complete.json", "/backup/export_complete.json" });
+
+        competingShards.Stop().Unblock();
+        Env().TestWaitNotification(Runtime(), competingTxId);
+    }
+
     Y_UNIT_TEST(CompletionMarkerLateCancellation) {
         using namespace NKikimr::NWrappers::NExternalStorage;
         Env();
@@ -3397,10 +3606,11 @@ partitioning_settings {
         UNIT_ASSERT_STRINGS_EQUAL(expected.DebugString(), afterForget.DebugString());
     }
 
-    Y_UNIT_TEST(CheckItemProgress) {
+    Y_UNIT_TEST_TWIN(CheckItemProgress, Reboot) {
         Env(); // Init test env
         ui64 txId = 100;
         Runtime().GetAppData().FeatureFlags.SetEnableExportAutoDropping(true);
+        Runtime().GetAppData().FeatureFlags.SetEnableBackupTableChecksum(true);
         TBlockEvents<NKikimr::NWrappers::NExternalStorage::TEvPutObjectRequest> blockPartition01(Runtime(), [](auto&& ev) {
             return ev->Get()->Request.GetKey() == "/data_01.csv";
         });
@@ -3419,11 +3629,32 @@ partitioning_settings {
         WriteRow(Runtime(), ++txId, "/MyRoot/Table", 1, 100, "v100");
         Env().TestWaitNotification(Runtime(), txId);
 
-        bool partition00Completed = false;
-        auto observer = Runtime().AddObserver<TEvDataShard::TEvSchemaChanged>([&](auto& ev) {
-            // Only the backup reports an OpResult; partition 01 is still blocked.
-            if (ev->Get()->Record.HasOpResult()) {
-                partition00Completed = true;
+        ui64 partition00 = 0;
+        ui32 partition00Reports = 0;
+        THolder<IEventHandle> duplicate;
+        THashSet<ui64> reported;
+        NYql::NDigest::TState expected(NYql::NDigest::EAlgorithm::CityHash64);
+        TTestBasicRuntime& runtime = Runtime();
+        auto observer = runtime.AddObserver<TEvDataShard::TEvSchemaChanged>([&](auto& ev) {
+            const auto& record = ev->Get()->Record;
+            const auto& digest = record.GetOpResult().GetDataDigest();
+            if (digest.empty()) {
+                return;
+            }
+            UNIT_ASSERT(record.GetOpResult().GetSuccess());
+            if (reported.insert(record.GetOrigin()).second) {
+                expected.Merge(NYql::NDigest::TState::Deserialize(digest));
+            }
+            if (!partition00) {
+                partition00 = record.GetOrigin();
+                auto notification = MakeHolder<TEvDataShard::TEvSchemaChanged>();
+                notification->Record = record;
+                notification->Record.SetGeneration(record.GetGeneration() + 1);
+                duplicate = MakeHolder<IEventHandle>(
+                    ev->GetRecipientRewrite(), ev->Sender, notification.Release());
+            }
+            if (record.GetOrigin() == partition00) {
+                ++partition00Reports;
             }
         });
 
@@ -3441,7 +3672,9 @@ partitioning_settings {
         Runtime().WaitFor("put object request from 01 partition", [&]{ return blockPartition01.size() >= 1; });
 
         // S3 uses real I/O, so wait for its completion before polling in simulated time.
-        Runtime().WaitFor("backup completion from partition 00", [&] { return partition00Completed; });
+        Runtime().WaitFor("backup completion from partition 00", [&] {
+            return partition00 != 0;
+        });
 
         bool found = false;
         for (int attempt = 0; attempt < 100 && !found; ++attempt) {
@@ -3457,10 +3690,48 @@ partitioning_settings {
         }
         UNIT_ASSERT_C(found, "partition 00 export didn't complete in time");
 
-        CheckNoSuchS3Files({"/data_complete.json", "/export_complete.json"});
+        CheckNoSuchS3Files({ "/data_complete.json", "/export_complete.json" });
+        const auto metadata = NBackup::TMetadata::Deserialize(GetS3FileContent("/metadata.json"));
+        UNIT_ASSERT(!metadata.GetTableChecksum());
+        UNIT_ASSERT(metadata.IsTableChecksumEnabled());
+        const TString checksumKey = TStringBuilder() << '/' << NBackup::TableChecksumFileName;
 
+        UNIT_ASSERT(duplicate);
+        Runtime().Send(duplicate.Release(), 0, true);
+        Runtime().WaitFor("duplicate partition 00 completion", [&] {
+            return partition00Reports >= 2;
+        });
+        if constexpr (Reboot) {
+            const auto reportsBeforeReboot = partition00Reports;
+            Runtime().GetAppData().FeatureFlags.SetEnableBackupTableChecksum(false);
+            RebootTablet(Runtime(), TTestTxConfig::SchemeShard, Runtime().AllocateEdgeActor());
+            Runtime().WaitFor("partition 00 completion replay", [&] {
+                return partition00Reports > reportsBeforeReboot;
+            });
+        }
+
+        TBlockEvents<NKikimr::NWrappers::NExternalStorage::TEvPutObjectRequest> blockMetadata(
+            Runtime(),
+            [&](auto&& ev) {
+                return ev->Get()->Request.GetKey() == checksumKey;
+            });
         blockPartition01.Stop();
         blockPartition01.Unblock();
+        Runtime().WaitFor("metadata publication", [&] {
+            return !blockMetadata.empty();
+        });
+        CheckNoSuchS3Files({
+            checksumKey,
+            TString("/data_complete.json"),
+            TString("/export_complete.json"),
+        });
+        if constexpr (Reboot) {
+            RebootTablet(Runtime(), TTestTxConfig::SchemeShard, Runtime().AllocateEdgeActor());
+            Runtime().WaitFor("metadata publication replay", [&] {
+                return blockMetadata.size() >= 2;
+            });
+        }
+        blockMetadata.Stop().Unblock();
 
         Env().TestWaitNotification(Runtime(), txId);
 
@@ -3468,6 +3739,10 @@ partitioning_settings {
         const auto entry = desc.GetResponse().GetEntry();
 
         UNIT_ASSERT_VALUES_EQUAL(entry.ItemsProgressSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(entry.GetStatus(), Ydb::StatusIds::SUCCESS);
+        const auto checksum = NBackup::ParseTableChecksumFile(GetS3FileContent(checksumKey));
+        UNIT_ASSERT_VALUES_EQUAL(checksum.Count, 2);
+        UNIT_ASSERT_VALUES_EQUAL(checksum.Hash, HexEncode(expected.GetHashBytes()));
     }
 
     Y_UNIT_TEST(ShouldRestartOnScanErrors) {
@@ -5909,7 +6184,7 @@ state: STATE_ENABLED
         UNIT_ASSERT_VALUES_EQUAL(feeds->at(0).Name, "index_feed");
     }
 
-    Y_UNIT_TEST(AsyncReplicationFeedsRecordedInMetadata) {
+    Y_UNIT_TEST_TWIN(AsyncReplicationFeedsRecordedInMetadata, TableChecksum) {
         auto request = Sprintf(R"(
             ExportToS3Settings {
               endpoint: "localhost:%d"
@@ -5923,6 +6198,7 @@ state: STATE_ENABLED
 
         Env();
         Runtime().GetAppData().FeatureFlags.SetEnableChangefeedsExport(true);
+        Runtime().GetAppData().FeatureFlags.SetEnableBackupTableChecksum(TableChecksum);
 
         const TVector<TString> changefeeds = {
             R"(
@@ -6229,7 +6505,9 @@ state: STATE_ENABLED
         )", Ydb::StatusIds::CANCELLED);
     }
 
-    Y_UNIT_TEST(EncryptedExport) {
+    Y_UNIT_TEST_TWIN(EncryptedExport, TableChecksum) {
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnableBackupTableChecksum(TableChecksum);
         RunS3({
             R"(
                 Name: "Table1"

@@ -374,63 +374,14 @@ IGraphTransformer::TStatus CompileGeneratedLambdas(TKikimrTableDescription& tabl
     return IGraphTransformer::TStatus::Ok;
 }
 
-IGraphTransformer::TStatus ValidateDefaultColumnType(const TKikimrColumnMetadata& column,
-    const TTypeAnnotationNode& columnType, const TExprNode& lambda, TExprContext& ctx,
-    const TTypeAnnotationContext& typeCtx)
-{
-    const TTypeAnnotationNode* exprType = lambda.GetTypeAnn();
-    YQL_ENSURE(exprType);
-
-    const auto& columnUnwrapped = RemoveOptionality(columnType);
-    const auto& exprUnwrapped = RemoveOptionality(*exprType);
-
-    const auto typeMismatch = [&]() {
-        return TStringBuilder() << ColumnExpressionSubject(column)
-            << " type mismatch, expected: " << columnUnwrapped << ", actual: " << exprUnwrapped;
-    };
-
-    if (columnUnwrapped.GetKind() != exprUnwrapped.GetKind()) {
-        ctx.AddError(TIssue(ctx.GetPosition(lambda.Pos()), typeMismatch()));
-        return IGraphTransformer::TStatus::Error;
-    }
-
-    if (!IsSameAnnotation(columnUnwrapped, exprUnwrapped)) {
-        TExprNode::TPtr scratch = lambda.TailPtr();
-        auto status = TryConvertTo(scratch, columnType, ctx, typeCtx);
-        if (status == IGraphTransformer::TStatus::Error) {
-            ctx.AddError(TIssue(ctx.GetPosition(lambda.Pos()), typeMismatch()));
-            return IGraphTransformer::TStatus::Error;
-        }
-    }
-
-    if (columnType.GetKind() != ETypeAnnotationKind::Pg && !columnType.IsOptionalOrNull() && exprType->IsOptionalOrNull()) {
-        ctx.AddError(TIssue(ctx.GetPosition(lambda.Pos()),
-            TStringBuilder() << "Column " << column.Name
-                             << " is declared NOT NULL, but its DEFAULT expression can evaluate to NULL (type " << *exprType
-                             << "). Make the expression non-nullable, for example with COALESCE,"
-                             << " or declare the column nullable"));
-        return IGraphTransformer::TStatus::Error;
-    }
-
-    return IGraphTransformer::TStatus::Ok;
-}
-
-
 IGraphTransformer::TStatus PrepareDefaultColumnLambda(const TKikimrColumnMetadata& column,
     const TTypeAnnotationNode& columnType, TKikimrSessionContext& sessionCtx,
     TTypeAnnotationContext& typeCtx, TExprContext& ctx, TExprNode::TPtr& lambda)
 {
     const auto* emptyRowType = ctx.MakeType<TStructExprType>(TVector<const TItemExprType*>{});
     const bool disablePgCompatibility = sessionCtx.Config().FeatureFlags.GetDisablePgCompatibility();
-    if (!lambda || !UpdateLambdaAllArgumentsTypes(lambda, {emptyRowType}, ctx)
-        || !NKikimr::NKqp::InstantAnnotateKqpTypes(lambda, ctx, typeCtx, disablePgCompatibility))
-    {
+    if (!ValidateDefaultColumnLambda(column.Name, columnType, lambda, ctx, typeCtx, disablePgCompatibility)) {
         return IGraphTransformer::TStatus::Error;
-    }
-    if (auto status = ValidateDefaultColumnType(column, columnType, *lambda, ctx, typeCtx);
-        status != IGraphTransformer::TStatus::Ok)
-    {
-        return status;
     }
     return CoerceColumnLambdaToColumnType(lambda, emptyRowType, columnType, column, ctx, typeCtx, disablePgCompatibility);
 }

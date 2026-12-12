@@ -12,13 +12,23 @@
 #include <ydb/core/cms/console/events/console.h>
 #include <ydb/core/cms/console/events/configs_dispatcher.h>
 #include <ydb/core/kqp/counters/kqp_counters.h>
+#include <ydb/core/kqp/common/compilation/column_expressions.h>
 #include <ydb/core/kqp/common/kqp_lwtrace_probes.h>
+#include <ydb/core/kqp/common/simple/services.h>
+#include <ydb/core/kqp/host/kqp_translate.h>
+#include <ydb/core/kqp/provider/generated_columns/default_column.h>
+#include <ydb/core/kqp/provider/generated_columns/generated_column.h>
+#include <ydb/core/kqp/provider/yql_kikimr_settings.h>
+#include <ydb/core/scheme/scheme_type_info.h>
 #include <ydb/core/ydb_convert/ydb_convert.h>
 #include <ydb/library/aclib/aclib.h>
 #include <ydb/library/ydb_issue/issue_helpers.h>
 #include <ydb/library/yql/public/ydb_issue/ydb_issue_message.h>
 #include <ydb/public/api/protos/ydb_cms.pb.h>
 #include <ydb/public/api/protos/ydb_operation.pb.h>
+#include <yql/essentials/core/yql_type_annotation.h>
+#include <yql/essentials/core/yql_user_data_storage.h>
+#include <yql/essentials/providers/common/udf_resolve/yql_simple_udf_resolver.h>
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/wilson/wilson_span.h>
@@ -36,6 +46,175 @@ namespace NKqp {
 
 using namespace NKikimrConfig;
 using namespace NYql;
+
+namespace {
+
+const TTypeAnnotationNode* MakeColumnType(const NKikimrSchemeOp::TColumnDescription& column,
+    const NScheme::TTypeInfo& typeInfo, TExprContext& ctx)
+{
+    const TTypeAnnotationNode* type = nullptr;
+    switch (typeInfo.GetTypeId()) {
+        case NScheme::NTypeIds::Pg:
+            return ctx.MakeType<TPgExprType>(NPg::PgTypeIdFromTypeDesc(typeInfo.GetPgTypeDesc()));
+        case NScheme::NTypeIds::Decimal: {
+            const auto& decimal = typeInfo.GetDecimalType();
+            type = ctx.MakeType<TDataExprParamsType>(EDataSlot::Decimal,
+                ToString(decimal.GetPrecision()), ToString(decimal.GetScale()));
+            break;
+        }
+        default:
+            type = ctx.MakeType<TDataExprType>(NUdf::GetDataSlot(typeInfo.GetTypeId()));
+            break;
+    }
+    return column.GetNotNull() ? type : ctx.MakeType<TOptionalExprType>(type);
+}
+
+TString ValidateColumnExpressions(NKikimrSchemeOp::TTableDescription& schema, const TKikimrConfiguration& config,
+    const IModuleResolver::TPtr& modules, const TString& cluster, TInstant deadline)
+{
+    const auto* appData = AppData();
+    const auto* registry = appData->FunctionRegistry;
+    TExprContext ctx;
+    auto types = MakeIntrusive<TTypeAnnotationContext>();
+    types->LangVer = config.GetDefaultLangVer();
+    types->BackportMode = config.GetYqlBackportMode();
+    types->Modules = modules;
+    if (registry) {
+        types->UdfResolver = NCommon::CreateSimpleUdfResolver(registry);
+    }
+    types->UserDataStorage = MakeIntrusive<TUserDataStorage>(nullptr, TUserDataTable{}, nullptr, nullptr);
+    types->JsonQueryReturnsJsonDocument = true;
+
+    TKqpTranslationSettingsBuilder builder(EKikimrQueryType::Query, cluster, {}, config.GetYqlBindingsMode(), nullptr);
+    builder.SetFromConfig(config);
+    const TColumnExpressionSql sql{builder.Build(ctx), builder.GetIsAmbiguityError(), modules};
+
+    TVector<const TItemExprType*> rowItems;
+    THashSet<TString> columnNames;
+    THashSet<TString> generated;
+    for (const auto& column : schema.GetColumns()) {
+        const auto& name = column.GetName();
+        if (!columnNames.insert(name).second) {
+            return "Duplicate column: " + name;
+        }
+        const auto& typeName = column.GetType();
+        NScheme::TTypeInfo typeInfo;
+        TString error;
+        if (!NScheme::GetTypeInfo(appData->TypeRegistry->GetType(typeName), column.GetTypeInfo(), typeName, name, typeInfo, error)) {
+            return error;
+        }
+        rowItems.push_back(ctx.MakeType<TItemExprType>(name, MakeColumnType(column, typeInfo, ctx)));
+        if (column.HasDefaultFromExpression() && !column.GetDefaultFromExpression().GetWritable()) {
+            generated.insert(name);
+        }
+    }
+
+    const auto* row = ctx.MakeType<TStructExprType>(rowItems);
+    const TGeneratedColumnValidation validation{*row, generated, *types, registry,
+        appData->FeatureFlags.GetDisablePgCompatibility()};
+    for (ui32 i = 0; i < schema.ColumnsSize(); ++i) {
+        if (TActivationContext::Now() >= deadline) {
+            return "KQP column expression validation timed out";
+        }
+        auto& column = *schema.MutableColumns(i);
+        if (!column.HasDefaultFromExpression()) {
+            continue;
+        }
+        const auto& name = column.GetName();
+        auto& expression = *column.MutableDefaultFromExpression();
+        const auto& text = expression.GetExprText();
+        const auto version = expression.GetExprTextVersion();
+        const auto& type = *rowItems[i]->GetItemType();
+        if (expression.GetWritable()) {
+            // These expressions have already been stored, so use the same compiler as writes.
+            auto compiled = CompileStoredDefaultExprs({&text, 1}, version, {&name, 1}, ctx, sql);
+            if (compiled && ValidateDefaultColumnLambda(name, type, compiled->front(), ctx, *types, validation.DisablePgCompatibility)) {
+                continue;
+            }
+        } else if (auto compiled = ValidateGeneratedColumn({name, text, &type, version}, sql, validation, ctx)) {
+            expression.MutableDependencyColumnNames()->Assign(compiled->Dependencies.begin(), compiled->Dependencies.end());
+            continue;
+        }
+        const auto error = ctx.IssueManager.GetIssues().ToOneLineString();
+        return error.empty() ? TString("Invalid expression for column: ") + name : error;
+    }
+    return {};
+}
+
+struct TEvColumnExpressionValidationDone
+    : TEventLocal<TEvColumnExpressionValidationDone, EventSpaceBegin(TEvents::ES_PRIVATE)>
+{
+    TEvColumnExpressionValidationDone(TActorId owner, TActorId replyTo, ui64 cookie,
+        THolder<NPrivateEvents::TEvValidateColumnExpressionsResponse> response)
+        : Owner(owner)
+        , ReplyTo(replyTo)
+        , Cookie(cookie)
+        , Response(std::move(response))
+    {}
+
+    const TActorId Owner;
+    const TActorId ReplyTo;
+    const ui64 Cookie;
+    THolder<NPrivateEvents::TEvValidateColumnExpressionsResponse> Response;
+};
+
+class TColumnExpressionValidationWorker : public TActorBootstrapped<TColumnExpressionValidationWorker> {
+public:
+    static constexpr NKikimrServices::TActivity::EType ActorActivityType() {
+        return NKikimrServices::TActivity::KQP_COMPILE_ACTOR;
+    }
+
+    TColumnExpressionValidationWorker(NPrivateEvents::TEvValidateColumnExpressionsRequest::TPtr request,
+        const TTableServiceConfig& tableServiceConfig, TKqpSettings::TConstPtr settings,
+        TIntrusivePtr<TModuleResolverState> modules, TActorId owner)
+        : Request(std::move(request))
+        , TableServiceConfig(tableServiceConfig)
+        , Settings(std::move(settings))
+        , Modules(std::move(modules))
+        , Owner(owner)
+    {}
+
+    void Bootstrap(const TActorId& parent) {
+        auto response = MakeHolder<NPrivateEvents::TEvValidateColumnExpressionsResponse>();
+        auto& record = response->Record;
+        const auto deadline = TInstant::MicroSeconds(Request->Get()->Record.GetDeadlineMicros());
+        TString error;
+        if (TActivationContext::Now() < deadline) {
+            try {
+                const TString cluster(DefaultKikimrPublicClusterName);
+                auto config = MakeIntrusive<TKikimrConfiguration>();
+                config->Init(Settings->DefaultSettings.GetDefaultSettings(), cluster, Settings->Settings, false);
+                config->ApplyServiceConfig(TableServiceConfig);
+                config->FreezeDefaults();
+                error = ValidateColumnExpressions(*Request->Get()->Record.MutableSchema(),
+                    *config, Modules->ModuleResolver, cluster, deadline);
+            } catch (const std::exception& e) {
+                error = TStringBuilder() << "Cannot validate column expressions: " << e.what();
+            }
+        }
+        if (TActivationContext::Now() >= deadline) {
+            record.SetStatus(Ydb::StatusIds::UNAVAILABLE);
+            record.SetError("KQP column expression validation timed out");
+        } else if (error) {
+            record.SetStatus(Ydb::StatusIds::BAD_REQUEST);
+            record.SetError(std::move(error));
+        } else {
+            record.SetStatus(Ydb::StatusIds::SUCCESS);
+            record.MutableSchema()->Swap(Request->Get()->Record.MutableSchema());
+        }
+        Send(parent, new TEvColumnExpressionValidationDone(Owner, Request->Sender, Request->Cookie, std::move(response)));
+        PassAway();
+    }
+
+private:
+    NPrivateEvents::TEvValidateColumnExpressionsRequest::TPtr Request;
+    const TTableServiceConfig TableServiceConfig;
+    const TKqpSettings::TConstPtr Settings;
+    const TIntrusivePtr<TModuleResolverState> Modules;
+    const TActorId Owner;
+};
+
+} // namespace
 
 struct TKqpCompileSettings {
     TKqpCompileSettings(bool keepInCache, bool isQueryActionPrepare,
@@ -314,6 +493,8 @@ private:
             HFunc(TEvKqp::TEvCompileInvalidateRequest, Handle);
             HFunc(TEvKqp::TEvRecompileRequest, Handle);
             HFunc(TEvKqp::TEvSplitResponse, Handle);
+            hFunc(NPrivateEvents::TEvValidateColumnExpressionsRequest, Handle);
+            HFunc(TEvColumnExpressionValidationDone, Handle);
 
             hFunc(NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionResponse, HandleConfig);
             hFunc(NConsole::TEvConsole::TEvConfigNotificationRequest, HandleConfig);
@@ -333,6 +514,31 @@ private:
     }
 
 private:
+    void Handle(NPrivateEvents::TEvValidateColumnExpressionsRequest::TPtr& ev) {
+        // A saturated service can reject a remote request without parsing its schema.
+        if (CanStartCompilation()) {
+            const auto requestOwner = NActors::ActorIdFromProto(ev->Get()->Record.GetOwner());
+            const auto owner = requestOwner ? requestOwner : ev->Sender;
+            if (ActiveColumnExpressionValidations.insert(owner).second) {
+                Register(new TColumnExpressionValidationWorker(std::move(ev), TableServiceConfig, KqpSettings,
+                    ModuleResolverState, owner));
+                return;
+            }
+        }
+        auto response = MakeHolder<NPrivateEvents::TEvValidateColumnExpressionsResponse>();
+        response->Record.SetStatus(Ydb::StatusIds::OVERLOADED);
+        response->Record.SetError("KQP column expression validation is busy");
+        Send(ev->Sender, response.Release(), 0, ev->Cookie);
+    }
+
+    void Handle(TEvColumnExpressionValidationDone::TPtr& ev, const TActorContext& ctx) {
+        auto& done = *ev->Get();
+        const auto erased = ActiveColumnExpressionValidations.erase(done.Owner);
+        Y_ABORT_UNLESS(erased == 1);
+        Send(done.ReplyTo, done.Response.Release(), 0, done.Cookie);
+        ProcessQueue(ctx);
+    }
+
     void CheckDatabaseType() {
         DatabaseTypeCheckScheduled = false;
         if (DatabaseType != EDatabaseType::Unknown) {
@@ -942,6 +1148,7 @@ private:
         EndQueryTraceSpan(compileRequest.WaitSpan, ev->Get()->Status);
         EndQueryTraceSpan(compileRequest.CompileServiceSpan, ev->Get()->Status);
         ctx.Send(compileRequest.Sender, ev->Release(), 0, compileRequest.Cookie);
+        ProcessQueue(ctx);
     }
 
 private:
@@ -974,10 +1181,14 @@ private:
         return QueryCache->Insert(newCompileResult);
     }
 
+    bool CanStartCompilation() const {
+        return RequestsQueue.ActiveRequestsCount() + ActiveColumnExpressionValidations.size()
+            < TableServiceConfig.GetCompileMaxActiveRequests();
+    }
+
     void ProcessQueue(const TActorContext& ctx) {
-        auto maxActiveRequests = TableServiceConfig.GetCompileMaxActiveRequests();
         TInstant processStartedAt = TInstant::Now();
-        while (RequestsQueue.ActiveRequestsCount() < maxActiveRequests) {
+        while (CanStartCompilation()) {
             auto request = RequestsQueue.Dequeue(processStartedAt);
             if (!request) {
                 break;
@@ -1101,6 +1312,7 @@ private:
     TDuration DatabaseTypeRetryDelay = TDuration::Seconds(1);
 
     TTableServiceConfig TableServiceConfig;
+    THashSet<TActorId> ActiveColumnExpressionValidations;
     std::shared_ptr<const NPathAliasing::TPathNormalizer> PathNormalizer;
 
     ui64 ConfigGeneration = 0;

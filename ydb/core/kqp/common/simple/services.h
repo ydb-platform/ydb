@@ -1,4 +1,5 @@
 #pragma once
+#include <util/generic/string.h>
 #include <util/generic/strbuf.h>
 #include <ydb/library/actors/core/actorid.h>
 
@@ -14,6 +15,15 @@ inline NActors::TActorId MakeKqpProxyID(ui32 nodeId) {
 inline NActors::TActorId MakeKqpCompileServiceID(ui32 nodeId) {
     const char name[12] = "kqp_compile";
     return NActors::TActorId(nodeId, TStringBuf(name, 12));
+}
+
+inline NActors::TActorId MakeKqpColumnExpressionValidationID(ui32 nodeId) {
+    const char name[12] = "kqp_valexpr";
+    return NActors::TActorId(nodeId, TStringBuf(name, 12));
+}
+
+inline TString MakeKqpResourceExchangeBoardPath(TStringBuf database) {
+    return TString("kqpexch+") + database;
 }
 
 inline NActors::TActorId MakeKqpResourceManagerServiceID(ui32 nodeId) {

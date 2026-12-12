@@ -3,6 +3,7 @@
 #include "row_expression_dependencies.h"
 #include "column_expression_impl.h"
 
+#include <ydb/core/kqp/common/pg_policy/pg_policy.h>
 #include <ydb/core/kqp/sql/translator.h>
 
 #include <yql/essentials/core/expr_nodes/yql_expr_nodes.h>
@@ -626,6 +627,45 @@ TExprNode::TPtr CompileDefaultExpr(const TString& sqlText, ui32 exprTextVersion,
     }
 
     return lambda;
+}
+
+bool ValidateDefaultColumnLambda(const TString& columnName, const TTypeAnnotationNode& columnType,
+    TExprNode::TPtr& lambda, TExprContext& ctx, TTypeAnnotationContext& types, bool disablePgCompatibility)
+{
+    const auto* emptyRowType = ctx.MakeType<TStructExprType>(TVector<const TItemExprType*>{});
+    if (!lambda || !CheckTypeAnnotationEffects(lambda->TailPtr(), ctx)
+        || !UpdateLambdaAllArgumentsTypes(lambda, {emptyRowType}, ctx)
+        || !NKikimr::NKqp::InstantAnnotateKqpTypes(lambda, ctx, types, disablePgCompatibility))
+    {
+        return false;
+    }
+
+    const auto* expressionType = lambda->GetTypeAnn().Get();
+    const auto diagnostics = DefaultDiagnostics(columnName);
+    if (!expressionType) {
+        ctx.AddError(TIssue(ctx.GetPosition(lambda->Pos()), TStringBuilder() << diagnostics.Subject << " has no inferred type"));
+        return false;
+    }
+
+    const auto& columnUnwrapped = RemoveOptionality(columnType);
+    const auto& expressionUnwrapped = RemoveOptionality(*expressionType);
+    auto body = lambda->TailPtr();
+    if (columnUnwrapped.GetKind() != expressionUnwrapped.GetKind()
+        || (!IsSameAnnotation(columnUnwrapped, expressionUnwrapped)
+            && TryConvertTo(body, columnType, ctx, types) == IGraphTransformer::TStatus::Error))
+    {
+        ctx.AddError(TIssue(ctx.GetPosition(lambda->Pos()), TStringBuilder()
+            << diagnostics.Subject << " type mismatch, expected: " << columnUnwrapped << ", actual: " << expressionUnwrapped));
+        return false;
+    }
+
+    if (columnType.GetKind() != ETypeAnnotationKind::Pg && !columnType.IsOptionalOrNull() && expressionType->IsOptionalOrNull()) {
+        ctx.AddError(TIssue(ctx.GetPosition(lambda->Pos()), TStringBuilder()
+            << "Column " << columnName << " is declared NOT NULL, but its DEFAULT expression can evaluate to NULL (type "
+            << *expressionType << "). Make the expression non-nullable, for example with COALESCE, or declare the column nullable"));
+        return false;
+    }
+    return true;
 }
 
 TMaybe<TVector<TExprNode::TPtr>> CompileStoredDefaultExprs(TConstArrayRef<TString> expressions, ui32 exprTextVersion, TConstArrayRef<TString> columnNames,

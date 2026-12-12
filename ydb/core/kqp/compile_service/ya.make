@@ -19,13 +19,16 @@ PEERDIR(
     ydb/core/kqp/counters
     ydb/core/kqp/federated_query
     ydb/core/kqp/host
+    ydb/core/kqp/provider/generated_columns
     ydb/core/kqp/tracing
     ydb/core/path_aliasing
+    ydb/core/scheme
     ydb/core/ydb_convert
     ydb/library/actors/interconnect
     ydb/library/query_actor
     ydb/library/security
     ydb/library/ydb_issue
+    yql/essentials/providers/common/udf_resolve
 )
 
 YQL_LAST_ABI_VERSION()

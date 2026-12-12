@@ -6,6 +6,8 @@
 
 namespace NYql {
 
+struct TTypeAnnotationContext;
+
 // Wraps a raw DEFAULT expression body in a FROM-less SELECT envelope.
 TString AssembleDefaultQuery(const TString& exprBody);
 
@@ -22,6 +24,9 @@ bool CheckDefaultExpressionPragmas(TStringBuf prefix, const NSQLTranslation::TTr
 // The lambda argument is an unused empty struct: a DEFAULT expression cannot reference columns.
 TExprNode::TPtr CompileDefaultExpr(const TString& sqlText, ui32 exprTextVersion, const TString& columnName, TExprContext& ctx,
     const TColumnExpressionSql& sql);
+
+bool ValidateDefaultColumnLambda(const TString& columnName, const TTypeAnnotationNode& columnType,
+    TExprNode::TPtr& lambda, TExprContext& ctx, TTypeAnnotationContext& types, bool disablePgCompatibility);
 
 // Compiles previously accepted DEFAULT expressions in columnNames order, without checking DDL rules.
 TMaybe<TVector<TExprNode::TPtr>> CompileStoredDefaultExprs(TConstArrayRef<TString> expressions, ui32 exprTextVersion, TConstArrayRef<TString> columnNames, TExprContext& ctx,

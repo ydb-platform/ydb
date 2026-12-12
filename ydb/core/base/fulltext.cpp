@@ -2,6 +2,7 @@
 #include "fulltext_query.h"
 #include "superlemmer.h"
 
+#include <contrib/libs/re2/re2/unicode_casefold.h>
 #include <contrib/libs/snowball/include/libstemmer.h>
 
 #include <util/charset/unidata.h>
@@ -200,6 +201,57 @@ namespace {
         return IsAlphabetic(c)
             && !IsKatakanaOrSymbol(c) && !IsHiragana(c) && !IsIdeographic(c)
             && !IsHangulScript(c) && !IsSouthEastAsian(c);
+    }
+
+    bool HasStableLikeFold(re2::Rune symbol) {
+        re2::Rune current = symbol;
+        do {
+            const auto* fold = re2::LookupCaseFold(re2::unicode_casefold, re2::num_unicode_casefold, current);
+            if (!fold || current < fold->lo) {
+                return true;
+            }
+            const auto next = re2::ApplyFold(fold, current);
+            if (next == current) {
+                return true;
+            }
+            // All variants must tokenize alike before lowercasing. Plain letters
+            // have the same behavior in each supported tokenizer.
+            if (!IsALetter(current) || IsExtendOrFormat(current) || IsHebrew(current) ||
+                ToLower(current) != ToLower(next))
+            {
+                return false;
+            }
+            current = next;
+        } while (current != symbol);
+        return true;
+    }
+
+    std::optional<TString> MakeFoldSafeLikePattern(TStringBuf pattern, char escape) {
+        if (static_cast<unsigned char>(escape) > 0x7f) {
+            return std::nullopt;
+        }
+        TString result;
+        result.reserve(pattern.size());
+        const auto* data = reinterpret_cast<const unsigned char*>(pattern.data());
+        for (size_t i = 0; i < pattern.size();) {
+            const size_t start = i;
+            if (pattern[i] == escape && ++i == pattern.size()) {
+                break;
+            }
+            wchar32 symbol;
+            size_t bytes = 0;
+            if (SafeReadUTF8Char(symbol, bytes, data + i, data + pattern.size()) != RECODE_OK) {
+                return std::nullopt;
+            }
+            i += bytes;
+            if (HasStableLikeFold(symbol)) {
+                result.append(pattern.data() + start, i - start);
+            } else {
+                // A wildcard leaves only terms guaranteed for every matching spelling.
+                result.push_back('%');
+            }
+        }
+        return result;
     }
 
     // Simplified Lucene StandardTokenizer (UAX#29 word break rules).
@@ -442,6 +494,11 @@ namespace {
     }
 
     bool HasUncertainHebrewPrefix(TStringBuf text) {
+        // A preceding mid-letter connector can put a Hebrew letter in the LETTER
+        // state instead of HEBREW, changing how quotes or punctuation after a ZWJ tokenize.
+        if (text.find_first_of("\"'") == TStringBuf::npos && text.find("\u200D") == TStringBuf::npos) {
+            return false;
+        }
         const auto* ptr = reinterpret_cast<const unsigned char*>(text.data());
         const auto* end = ptr + text.size();
         while (ptr < end) {
@@ -729,15 +786,34 @@ TVector<TString> BuildStringMatchTerms(TStringBuf text, TStringBuf mode, std::op
     const bool startsWithAny = mode == "ENDS_WITH" || mode == "CONTAINS";
     const bool endsWithAny = mode == "STARTS_WITH" || mode == "CONTAINS";
     Y_ENSURE(like || mode == "EXACT" || startsWithAny || endsWithAny, "Unknown string match mode: " << mode);
-    // Preserve legacy Re2::PatternFromLike's ignored escapes and avoid unsafe
-    // terms from its escaped-backslash and NUL quoting bugs.
+    std::optional<TString> foldSafePattern;
+    // Preserve legacy Re2::PatternFromLike's ignored escapes and NUL quoting.
     if (like && escape) {
         if (*escape == '\0' || *escape == '%' || *escape == '_' || *escape == '\\') {
             escape.reset();
-        } else if (text.find(TString(1, *escape) + '\\') != TStringBuf::npos ||
-            ((*escape == 'x' || *escape == '0') && text.find('\0') != TStringBuf::npos))
-        {
+        } else if ((*escape == 'x' || *escape == '0') && text.find('\0') != TStringBuf::npos) {
             return {};
+        } else {
+            bool pairedEscapeBeforeBackslash = false;
+            for (size_t slash = text.find('\\'); slash != TStringBuf::npos; slash = text.find('\\', slash + 1)) {
+                size_t start = slash;
+                while (start && text[start - 1] == *escape) {
+                    --start;
+                }
+                if ((slash - start) % 2) {
+                    // Legacy Re2::PatternFromLike keeps an active escape across a backslash.
+                    return {};
+                }
+                pairedEscapeBeforeBackslash |= start != slash;
+            }
+            if (pairedEscapeBeforeBackslash && mode == "ILIKE") {
+                // These patterns previously used the scan's Unicode case folding.
+                foldSafePattern = MakeFoldSafeLikePattern(text, *escape);
+                if (!foldSafePattern) {
+                    return {};
+                }
+                text = *foldSafePattern;
+            }
         }
     }
     const bool ngram = settings.use_filter_ngram() || settings.use_filter_edge_ngram();
@@ -766,10 +842,8 @@ TVector<TString> BuildStringMatchTerms(TStringBuf text, TStringBuf mode, std::op
     };
 
     auto appendLiteral = [&](bool precedesWildcard) {
-        // Hebrew quote lookahead depends on the unknown preceding token state.
-        const bool quotedPrefix = analyzers.tokenizer() == Ydb::Table::FulltextIndexSettings::STANDARD
-            && literal.find_first_of("\"'") != TString::npos && HasUncertainHebrewPrefix(literal);
-        const bool trimStart = followsWildcard && (edge || wholeTokens || quotedPrefix);
+        const bool trimStart = followsWildcard && (edge || wholeTokens ||
+            (analyzers.tokenizer() == Ydb::Table::FulltextIndexSettings::STANDARD && HasUncertainHebrewPrefix(literal)));
         const bool trimEnd = precedesWildcard && wholeTokens;
         if (trimStart || trimEnd) {
             // Prefix grams and whole-token indexes require known token boundaries.

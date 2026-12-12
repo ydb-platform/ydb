@@ -876,6 +876,10 @@ void TStorage::UpdateMessageGroupOnMessageStatusChange(ui64 offset, const TMessa
 
     TSingleMessageGroupIdInfo* ptr = MapFindPtr(MessageGroups.Groups, message.MessageGroupIdHash);
     AFL_ENSURE(ptr != nullptr)("offset", offset)("messageGroupIdHash", message.MessageGroupIdHash);
+    if (offset != ptr->FirstOffset && message.GetStatus() == EMessageStatus::Delayed) {
+        // the delay of a message in the middle of the group has expired; the group state is defined by previous messages
+        return;
+    }
     ptr->Locked.FillFromStatus(newStatus);
     MessageGroups.UpdateLockedMaps(ptr->Locked, message.MessageGroupIdHash);
 }

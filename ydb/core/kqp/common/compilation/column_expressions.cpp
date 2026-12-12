@@ -15,6 +15,7 @@ namespace {
 using namespace NPrivateEvents;
 
 constexpr auto ValidationTimeout = TDuration::Minutes(1);
+constexpr auto DiscoveryTimeout = TDuration::Seconds(10);
 
 class TColumnExpressionValidator : public TActorBootstrapped<TColumnExpressionValidator> {
 public:
@@ -55,6 +56,7 @@ private:
     }
 
     void TryNextCandidate() {
+        CancelLookup();
         ++Attempt;
         if (!Candidates.empty()) {
             return SendValidationRequest();
@@ -62,6 +64,7 @@ private:
 
         if (!DiscoveryTried) {
             DiscoveryTried = true;
+            Schedule(DiscoveryTimeout, new TEvents::TEvWakeup(Attempt));
             return ResolveComputeDomain();
         }
 
@@ -101,6 +104,10 @@ private:
     }
 
     void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
+        if (ev->Cookie != Attempt) {
+            return;
+        }
+
         const auto& result = *ev->Get()->Request;
         const auto& entry = result.ResultSet.front();
         if (result.ErrorCount || !entry.DomainInfo) {
@@ -118,6 +125,10 @@ private:
     }
 
     void Handle(TEvStateStorage::TEvBoardInfo::TPtr& ev) {
+        if (!LookupActor || ev->Sender != LookupActor) {
+            return;
+        }
+
         LookupActor = {};
         THashSet<ui32> nodes;
         for (const auto& [owner, entry] : ev->Get()->InfoEntries) {
@@ -170,10 +181,15 @@ private:
         PassAway();
     }
 
-    void PassAway() override {
+    void CancelLookup() {
         if (LookupActor) {
             Send(LookupActor, new TEvents::TEvPoisonPill());
+            LookupActor = {};
         }
+    }
+
+    void PassAway() override {
+        CancelLookup();
         TActorBootstrapped<TColumnExpressionValidator>::PassAway();
     }
 

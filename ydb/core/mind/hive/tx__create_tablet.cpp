@@ -136,9 +136,22 @@ public:
                 tablet.State = ETabletState::GroupAssignment;
             }
             tablet.ChannelProfileReassignReason = NKikimrHive::TEvReassignTablet::HIVE_REASSIGN_REASON_NO;
+            // Units that keep their group store a pointer into BoundChannels. Release them
+            // before the vector is replaced, then acquire them again against the new bindings.
+            std::bitset<MAX_TABLET_CHANNELS> keptChannels;
+            for (ui32 channelId = 0; channelId < tablet.BoundChannels.size(); ++channelId) {
+                if (!newChannels.test(channelId) && tablet.ReleaseAllocationUnit(channelId)) {
+                    keptChannels.set(channelId);
+                }
+            }
             tablet.BoundChannels = BoundChannels;
             for (auto& bind : tablet.BoundChannels) {
                 Self->InitDefaultChannelBind(bind);
+            }
+            for (ui32 channelId = 0; channelId < tablet.BoundChannels.size(); ++channelId) {
+                if (keptChannels.test(channelId)) {
+                    tablet.AcquireAllocationUnit(channelId);
+                }
             }
             db.Table<Schema::Tablet>().Key(TabletId)
                 .Update<Schema::Tablet::State, Schema::Tablet::ReassignReason, Schema::Tablet::ActorsToNotify>(

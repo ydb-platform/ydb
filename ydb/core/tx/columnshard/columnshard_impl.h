@@ -26,6 +26,7 @@
 #include "loading/deferred_portion_loader.h"
 #include "local_db_backup/events.h"
 #include "maintenance/cut_history/find_empty_history_intervals.h"
+#include "maintenance/move_data/events.h"
 #include "mediator_time/mediator_time.h"
 #include "normalizer/abstract/abstract.h"
 #include "operations/events.h"
@@ -135,6 +136,7 @@ class TGeneralCompactColumnEngineChanges;
 
 namespace NKikimr::NColumnShard {
 
+class TMoveDataCoordinator;
 class TArrowData;
 class TEvWriteCommitPrimaryTransactionOperator;
 class TEvWriteCommitSecondaryTransactionOperator;
@@ -203,6 +205,7 @@ class TColumnShard: public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TCo
     friend class TEvWriteCommitSecondaryTransactionOperator;
     friend class TEvWriteCommitPrimaryTransactionOperator;
     friend class TTxInit;
+    friend class TMoveDataCoordinator;
     friend class TTxLoadPortionsBatch;
     friend class TTxRecalculateEssentialStats;
     friend class TTxCleanupSchemasWithnoData;
@@ -368,6 +371,8 @@ class TColumnShard: public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TCo
     void Handle(TEvDataShard::TEvCancelBackup::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvCancelRestore::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvCompactTable::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvTablet::TEvMoveData::TPtr& ev, const TActorContext& ctx);
+    virtual void MoveDataCompleted(const TActorContext& ctx) override;
 
     void Handle(TEvColumnShard::TEvOverloadUnsubscribe::TPtr& ev, const TActorContext& ctx);
     void Handle(NLongTxService::TEvLongTxService::TEvLockStatus::TPtr& ev, const TActorContext& ctx);
@@ -579,6 +584,12 @@ private:
     TActorId StatsReportPipe;
     std::unique_ptr<TEvDataShard::TEvPeriodicTableStats> LastStats;
 
+    // Owned by the actor runtime; cleared before shutdown. The shared mailbox permits synchronous admission.
+    std::unique_ptr<TMoveDataCoordinator> MoveDataCoordinator;
+
+    // Outstanding metadata subscribers for this tablet; gates SetupMetadata.
+    std::shared_ptr<TAtomicCounter> MetadataSubscribersInFlight = std::make_shared<TAtomicCounter>();
+
     // The held forced compaction request (ALTER TABLE ... COMPACT), at most one: the shard hosts a single standalone
     // table and a repeated request supersedes the held one. In memory only, the schemeshard re-sends the request after
     // a restart. Answered OK once nothing is left to compact and, for CASCADE, to rewrite.
@@ -640,10 +651,14 @@ private:
     void StartOneCompactionTask(const std::shared_ptr<NOlap::NCompaction::TGeneralCompactColumnEngineChanges>& indexChanges,
         const std::shared_ptr<NPrioritiesQueue::TAllocationGuard>& guard);
 
+    void Handle(TEvMoveData::TEvBatch::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvMoveData::TEvCheckVacuumCompletion::TPtr&, const TActorContext& ctx);
+    void Handle(TEvMoveData::TEvRecheckSharedBlobs::TPtr&, const TActorContext& ctx);
     void Handle(TEvFindEmptyHistoryIntervals::TEvScanFinished::TPtr& ev, const TActorContext& ctx);
     void SubmitMetadataRequest(const NOlap::TCSMetadataRequest& request);
     void SetupMetadata();
     bool SetupTtl();
+    void StartTtlChanges(std::vector<std::shared_ptr<NOlap::TTTLColumnEngineChanges>>&& indexChanges);
     void SetupCleanupPortions(const NOlap::ISnapshotHolders& snapshotHolders);
     void SetupCleanupTables(const NOlap::ISnapshotHolders& snapshotHolders);
     void SetupCleanupSchemas();

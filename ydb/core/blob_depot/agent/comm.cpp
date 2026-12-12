@@ -57,7 +57,8 @@ namespace NKikimr::NBlobDepot {
         YDB_LOG_DEBUG("TEvRegisterAgentResult",
             {"marker", "BDA06"},
             {"agentId", LogId},
-            {"msg", msg});
+            {"generation", msg.GetGeneration()},
+            {"hasS3Backend", msg.HasS3BackendSettings()});
         if (!msg.HasS3BackendSettings()) {
             ReleaseS3Wrapper();
         }

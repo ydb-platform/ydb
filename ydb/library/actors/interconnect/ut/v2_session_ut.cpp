@@ -1,3 +1,5 @@
+#include "v2_session_test_helpers.h"
+
 #include <ydb/library/actors/interconnect/ut/lib/ic_test_cluster.h>
 #include <ydb/library/actors/interconnect/ut/lib/test_events.h>
 #include <ydb/library/actors/interconnect/interconnect_direct_session.h>
@@ -24,106 +26,12 @@
 
 #include <atomic>
 #include <thread>
-#include <exception>
 
 using namespace NActors;
+using namespace NActors::NV2SessionTest;
 LWTRACE_USING(INTERCONNECT_V2_PROVIDER);
 
 namespace {
-
-
-    // Keep control-plane/application history separate from the much busier I/O tail.
-    class TLoadTrace {
-    public:
-        TLoadTrace()
-            : Manager(*Singleton<NLWTrace::TProbeRegistry>(), false)
-        {
-            NLWTrace::TQuery progress;
-            progress.SetPerThreadLogSize(8192);
-            AddGroup(&progress, "ICV2Load");
-            AddGroup(&progress, "ICV2State");
-            Manager.New("progress", progress);
-            NLWTrace::TQuery io;
-            io.SetPerThreadLogSize(2048);
-            AddGroup(&io, "ICV2IO");
-            Manager.New("io", io);
-        }
-
-        void Stop() {
-            Manager.Stop("progress");
-            Manager.Stop("io");
-        }
-
-        void Dump(IOutputStream* out) {
-            Stop();
-            TReader reader;
-            Manager.ReadLog("progress", reader);
-            Manager.ReadLog("io", reader);
-            Sort(reader.Rows.begin(), reader.Rows.end(), [](const auto& a, const auto& b) {
-                return a.first < b.first;
-            });
-            *out << "LWTrace bounded per-thread tails; earlier events may have been overwritten.\n";
-            for (const auto& row : reader.Rows) {
-                *out << row.second << '\n';
-            }
-        }
-
-    private:
-        static void AddGroup(NLWTrace::TQuery* query, const TString& group) {
-            auto* block = query->AddBlocks();
-            block->MutableProbeDesc()->SetGroup(group);
-            block->AddAction()->MutableLogAction()->SetLogTimestamp(true);
-        }
-
-        struct TReader {
-            TVector<std::pair<ui64, TString>> Rows;
-
-            void Push(TThread::TId tid, const NLWTrace::TLogItem& item) {
-                TStringStream line;
-                line << item.Timestamp << " cycles=" << item.TimestampCycles
-                    << " tid=" << tid << ' ' << item.Probe->Event.Name;
-                TString values[LWTRACE_MAX_PARAMS];
-                item.Probe->Event.Signature.SerializeParams(item.Params, values);
-                for (size_t i = 0; i < item.SavedParamsCount; ++i) {
-                    line << ' ' << item.Probe->Event.Signature.ParamNames[i] << '=' << values[i];
-                }
-                Rows.emplace_back(item.TimestampCycles, line.Str());
-            }
-        };
-
-        NLWTrace::TManager Manager;
-    };
-
-    // Declare after the cluster: capture assertion exceptions before cluster teardown.
-    class TTraceOnFailure {
-    public:
-        TTraceOnFailure(TLoadTrace* trace, const TString& testName)
-            : Trace(trace)
-            , TestName(testName)
-            , Exceptions(std::uncaught_exceptions())
-        {}
-
-        ~TTraceOnFailure() {
-            try {
-                Trace->Stop();
-                if (std::uncaught_exceptions() > Exceptions) {
-                    const auto path = GetOutputPath() / ("InterconnectSessionV2." + TestName + ".lwtrace.log");
-                    path.Parent().MkDirs();
-                    TFileOutput output(path.GetPath());
-                    Trace->Dump(&output);
-                    output.Finish();
-                    Cerr << TestName << " failed; LWTrace: " << path.GetPath() << Endl;
-                }
-            } catch (const std::exception& error) {
-                Cerr << "Failed to save " << TestName << " LWTrace: " << error.what() << Endl;
-            }
-        }
-
-    private:
-        TLoadTrace* const Trace;
-        const TString TestName;
-        const int Exceptions;
-    };
 
     // Echo actor on the peer node: replies to every TEvTest with a TEvTestResponse addressed back to
     // the sender, echoing the sequence number.
@@ -474,46 +382,6 @@ namespace {
         bool Resolved = false;
     };
 
-    // Subscribes to a peer's connection state and counts connect/disconnect notifications, re-subscribing
-    // after every disconnect so a whole connect/disconnect/reconnect churn is observable.
-    class TConnectionMonitorActor: public TActorBootstrapped<TConnectionMonitorActor> {
-    public:
-        explicit TConnectionMonitorActor(ui32 peerNodeId)
-            : PeerNodeId(peerNodeId)
-        {}
-
-        void Bootstrap() {
-            Become(&TThis::StateFunc);
-            Subscribe();
-        }
-
-        size_t Connects() const { return ConnectCount.load(std::memory_order_acquire); }
-        size_t Disconnects() const { return DisconnectCount.load(std::memory_order_acquire); }
-
-    private:
-        STRICT_STFUNC(StateFunc,
-            hFunc(TEvInterconnect::TEvNodeConnected, Handle)
-            cFunc(TEvInterconnect::TEvNodeDisconnected::EventType, HandleDisconnected)
-        )
-
-        void Subscribe() {
-            Send(TActivationContext::ActorSystem()->InterconnectProxy(PeerNodeId), new TEvInterconnect::TEvConnectNode);
-        }
-
-        void Handle(TEvInterconnect::TEvNodeConnected::TPtr&) {
-            ConnectCount.fetch_add(1, std::memory_order_release);
-        }
-
-        void HandleDisconnected() {
-            DisconnectCount.fetch_add(1, std::memory_order_release);
-            Subscribe(); // re-arm so the next connection is observed too
-        }
-
-        const ui32 PeerNodeId;
-        std::atomic<size_t> ConnectCount{0};
-        std::atomic<size_t> DisconnectCount{0};
-    };
-
     std::unique_ptr<TTestICCluster> MakeV2Cluster(ui32 tcpSocketBufferSize = 0,
             TTestICCluster::TTrafficInterrupterSettings *tiSettings = nullptr,
             TDuration deadPeerTimeout = TDuration::Seconds(2)) {
@@ -537,18 +405,6 @@ namespace {
         cluster.RegisterActor(new TDirectSessionGrabber(peerNode, promise), fromNode);
         UNIT_ASSERT_C(future.Wait(TDuration::Seconds(10)), "timed out waiting for TEvNodeConnected");
         return future.GetValueSync();
-    }
-
-    template <typename TCallback>
-    void WaitFor(TDuration timeout, TCallback&& cb, TStringBuf what) {
-        const TInstant deadline = TInstant::Now() + timeout;
-        while (TInstant::Now() < deadline) {
-            if (cb()) {
-                return;
-            }
-            Sleep(TDuration::MilliSeconds(10));
-        }
-        UNIT_FAIL(TStringBuilder() << "condition not met: " << what);
     }
 
     // Both session flavours render a "Session" panel heading; only v2 qualifies it with "(v2)". Waits

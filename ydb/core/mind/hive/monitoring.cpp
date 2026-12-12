@@ -995,6 +995,8 @@ public:
         UpdateConfig(db, "MaxWarmUpPeriod", configUpdates);
         UpdateConfig(db, "WarmUpEnabled", configUpdates);
         UpdateConfig(db, "ObjectImbalanceToBalance", configUpdates);
+        UpdateConfig(db, "DataCenterImbalanceToBalance", configUpdates);
+        UpdateConfig(db, "MaxMovementsOnDataCenterBalancer", configUpdates);
         UpdateConfig(db, "ChannelBalanceStrategy", configUpdates);
         UpdateConfig(db, "MaxChannelHistorySize", configUpdates);
         UpdateConfig(db, "StorageInfoRefreshFrequency", configUpdates);
@@ -1014,6 +1016,7 @@ public:
         UpdateConfig(db, "NodeEventHistorySize", configUpdates);
         UpdateConfig(db, "CountersExportMode", configUpdates);
         UpdateConfig(db, "BridgeTabletPlacement", configUpdates);
+        UpdateConfig(db, "ExcludeSharedCacheFromNodeMemoryUsage", configUpdates);
 
         if (params.contains("BalancerIgnoreTabletTypes")) {
             auto value = params.Get("BalancerIgnoreTabletTypes");
@@ -1452,6 +1455,8 @@ public:
         ShowConfig(out, "MaxWarmUpPeriod");
         ShowConfig(out, "WarmUpEnabled");
         ShowConfig(out, "ObjectImbalanceToBalance");
+        ShowConfig(out, "DataCenterImbalanceToBalance");
+        ShowConfig(out, "MaxMovementsOnDataCenterBalancer");
         ShowConfig(out, "ChannelBalanceStrategy");
         ShowConfig(out, "MaxChannelHistorySize");
         ShowConfig(out, "StorageInfoRefreshFrequency");
@@ -1472,6 +1477,7 @@ public:
         ShowConfig(out, "NodeEventHistorySize");
         ShowConfig(out, "CountersExportMode");
         ShowConfig(out, "BridgeTabletPlacement");
+        ShowConfig(out, "ExcludeSharedCacheFromNodeMemoryUsage");
 
         out << "<div class='row' style='margin-top:40px'>";
         bool allowedMetricsLocalOverridden = !Self->TabletTypeAllowedMetrics.empty();
@@ -1853,45 +1859,19 @@ public:
             EBalancerType::Manual,
             EBalancerType::Storage,
             EBalancerType::ScatterNamed,
+            EBalancerType::ScatterDataCenter,
         }) {
             int balancer = static_cast<int>(type);
             out << "<tr id='balancer" << balancer << "'><td>" << EBalancerTypeName(type) << "</td><td></td><td></td><td></td><td></td><td></td></tr>";
         }
         out << "</table></div></div>";
 
-        if (!Self->NamedResourceRegistry.GetKnownNames().empty()) {
-            out << "<div style='margin-bottom:10px'><table class='simple-table1'>";
-            out << "<tr><th>Named resource</th><th>Balance mode</th><th>Total</th><th>Transferable</th>"
-                   "<th>Max node usage</th><th>Nodes over capacity</th><th>Nodes with spare capacity</th></tr>";
-            for (const TString& name : Self->NamedResourceRegistry.GetKnownNames()) {
-                const auto& settings = Self->GetNamedResourceSettings(name);
-                ui64 total = 0;
-                ui64 transferable = 0;
-                double maxUsage = 0;
-                ui64 overCapacity = 0;
-                ui64 spareCapacity = 0;
-                for (const auto& [nodeId, node] : Self->Nodes) {
-                    if (!node.IsAlive()) {
-                        continue;
-                    }
-                    total += node.NamedResourceValues.GetValue(name);
-                    transferable += node.NamedResourceValues.GetTransferableValue(name);
-                    if (auto usage = node.GetNamedResourceUsage(name)) {
-                        maxUsage = std::max(maxUsage, *usage);
-                        overCapacity += *usage > 1;
-                        spareCapacity += *usage < 1;
-                    }
-                }
-                out << "<tr><td>" << EncodeHtmlPcdata(name) << "</td>"
-                    << "<td>" << NKikimrConfig::THiveConfig::TNamedResourceSettings::EBalanceMode_Name(settings.BalanceMode) << "</td>"
-                    << "<td>" << total << "</td>"
-                    << "<td>" << transferable << "</td>"
-                    << "<td>" << Sprintf("%.3f", maxUsage) << "</td>"
-                    << "<td>" << overCapacity << "</td>"
-                    << "<td>" << spareCapacity << "</td></tr>";
-            }
-            out << "</table></div>";
-        }
+        out << "<details id='named_resources' style='margin-bottom:10px'"
+            << (Self->NamedResourceRegistry.GetKnownNames().empty() ? " hidden" : "") << ">"
+            << "<summary>Named resources</summary><table class='simple-table1'>"
+               "<thead><tr><th>Named resource</th><th>Balance mode</th><th>Total</th><th>Transferable</th>"
+               "<th>Max node usage</th><th>Nodes over capacity</th><th>Nodes with spare capacity</th></tr></thead>"
+               "<tbody id='named_resource_rows'></tbody></table></details>";
 
         out << "<table id='node_table' class='table simple-table2 table-hover table-condensed'>";
         out << "<thead><tr>"
@@ -2317,9 +2297,9 @@ function initReassignGroups() {
 
 initReassignGroups();
 
-var tablets_found;
+var tablets_found = [];
 var Nodes = {};
-var should_refresh_types = false;
+var lastTypesHtml;
 
 function queryTablets() {
     var storage_pool = $('#tablet_storage_pool').val();
@@ -2535,16 +2515,24 @@ function startMoveData() {
     });
 }
 
-function setDown(element, nodeId, down) {
-    if (down && $(element).hasClass('glyphicon-ok')) {
-        $(element).removeClass('glyphicon-ok');
-        element.inProgress = true;
-        $.ajax({type: 'POST', url: ('?TabletID=' + hiveId + '&node=' + nodeId + '&page=SetDown&down=1'), success: function(){ $(element).addClass('glyphicon-remove'); element.inProgress = false; }});
-    } else if (!down && $(element).hasClass('glyphicon-remove')) {
-        $(element).removeClass('glyphicon-remove');
-        element.inProgress = true;
-        $.ajax({type: 'POST', url: ('?TabletID=' + hiveId + '&node=' + nodeId + '&page=SetDown&down=0'), success: function(){ $(element).addClass('glyphicon-ok'); element.inProgress = false; }});
+function changeNodeState(element, url, oldClass, newClass) {
+    if (element.inProgress || !$(element).hasClass(oldClass)) {
+        return;
     }
+    element.inProgress = true;
+    $(element).removeClass(oldClass);
+    $.ajax({
+        type: 'POST',
+        url: url,
+        success: function() { $(element).addClass(newClass); },
+        error: function() { $(element).addClass(oldClass); },
+        complete: function() { element.inProgress = false; }
+    });
+}
+
+function setDown(element, nodeId, down) {
+    changeNodeState(element, '?TabletID=' + hiveId + '&node=' + nodeId + '&page=SetDown&down=' + (down ? 1 : 0),
+        down ? 'glyphicon-ok' : 'glyphicon-remove', down ? 'glyphicon-remove' : 'glyphicon-ok');
 }
 
 function toggleDown(element, nodeId) {
@@ -2552,15 +2540,9 @@ function toggleDown(element, nodeId) {
 }
 
 function toggleFreeze(element, nodeId) {
-    if ($(element).hasClass('glyphicon-play')) {
-        $(element).removeClass('glyphicon-play');
-        element.inProgress = true;
-        $.ajax({type: 'POST', url: ('?TabletID=' + hiveId + '&node=' + nodeId + '&page=SetFreeze&freeze=1'), success: function(){ $(element).addClass('glyphicon-pause'); element.inProgress = false; }});
-    } else if ($(element).hasClass('glyphicon-pause')) {
-        $(element).removeClass('glyphicon-pause');
-        element.inProgress = true;
-        $.ajax({type: 'POST', url: ('?TabletID=' + hiveId + '&node=' + nodeId + '&page=SetFreeze&freeze=0'), success: function(){ $(element).addClass('glyphicon-play'); element.inProgress = false; }});
-    }
+    var freeze = $(element).hasClass('glyphicon-play');
+    changeNodeState(element, '?TabletID=' + hiveId + '&node=' + nodeId + '&page=SetFreeze&freeze=' + (freeze ? 1 : 0),
+        freeze ? 'glyphicon-play' : 'glyphicon-pause', freeze ? 'glyphicon-pause' : 'glyphicon-play');
 }
 
 function kickNode(element, nodeId) {
@@ -2615,13 +2597,12 @@ function showConfirmationModal(message, onConfirm, onDismiss) {
         + '</div>'
         + '</div>');
 
-    $('.modal').remove();
     $('body').append(modal);
     modal.modal('show');
 
     modal.find('.confirm-btn').click(function () {
         if (onConfirm) onConfirm();
-        modal.modal('hide').remove();
+        modal.modal('hide');
     });
 
     modal.on('hidden.bs.modal', function () {
@@ -2657,9 +2638,6 @@ function applySetting(button, name, val, text) {
     showConfirmationModal(
         'Are you sure you want to proceed? ' + text,
         function () {
-            if (name == "DefaultTabletLimit") {
-                should_refresh_types = true;
-            }
             $.ajax({
                 type: 'POST',
                 url: document.URL + '&page=Settings&' + name + '=' + val,
@@ -2691,9 +2669,9 @@ function fillDataShort(result) {
             $('#maxUsage').html(result.MaxUsage);
             $('#objectImbalance').html(result.ObjectImbalance);
             $('#storageScatter').html(result.StorageScatter);
-            if (should_refresh_types) {
+            if (lastTypesHtml !== result.Types) {
                 $('#types').html(result.Types);
-                should_refresh_types = false;
+                lastTypesHtml = result.Types;
             }
 
             $('#resourceTotalCounter').html(result.ResourceTotal.Counter);
@@ -2710,6 +2688,9 @@ function fillDataShort(result) {
             $('#resourceScatterCPU').html(result.ScatterHtml.CPU);
             $('#resourceScatterMemory').html(result.ScatterHtml.Memory);
             $('#resourceScatterNetwork').html(result.ScatterHtml.Network);
+
+            $('#named_resource_rows').html(result.NamedResourceRows);
+            $('#named_resources').prop('hidden', !result.NamedResourceRows);
 
             $('#current_balancers > tbody > tr').remove();
             for (var b = 0; b < result.Balancers.length; b++) {
@@ -2798,28 +2779,14 @@ function onFreshDataLong(result) {
                     }
                 }
                 var element = $(nodeElement.cells[14].children[0]);
-                if (!element.hasOwnProperty("inProgress") || !element.inProgress) {
-                    if (!old_node || old_node.Down != node.Down) {
-                        if (node.Down) {
-                            element.removeClass('glyphicon-ok');
-                            element.addClass('glyphicon-remove');
-                        } else {
-                            element.removeClass('glyphicon-remove');
-                            element.addClass('glyphicon-ok');
-                        }
-                    }
+                if (!element[0].inProgress) {
+                    element.toggleClass('glyphicon-ok', !node.Down);
+                    element.toggleClass('glyphicon-remove', !!node.Down);
                 }
                 element = $(nodeElement.cells[15].children[0]);
-                if (!element.hasOwnProperty("inProgress") || !element.inProgress) {
-                    if (!old_node || old_node.Freeze != node.Freeze) {
-                        if (node.Freeze) {
-                            element.removeClass('glyphicon-play');
-                            element.addClass('glyphicon-pause');
-                        } else {
-                            element.removeClass('glyphicon-pause');
-                            element.addClass('glyphicon-play');
-                        }
-                    }
+                if (!element[0].inProgress) {
+                    element.toggleClass('glyphicon-play', !node.Freeze);
+                    element.toggleClass('glyphicon-pause', !!node.Freeze);
                 }
                 element = $(nodeElement.cells[17].children[0]);
                 if (!element.hasOwnProperty("inProgress") || !element.inProgress) {
@@ -3002,6 +2969,38 @@ public:
         }
     };
 
+    TString GetNamedResourceRowsHtml() const {
+        TStringBuilder rows;
+        for (const TString& name : Self->NamedResourceRegistry.GetKnownNames()) {
+            const auto& settings = Self->GetNamedResourceSettings(name);
+            ui64 total = 0;
+            ui64 transferable = 0;
+            double maxUsage = 0;
+            ui64 overCapacity = 0;
+            ui64 spareCapacity = 0;
+            for (const auto& [nodeId, node] : Self->Nodes) {
+                if (!node.IsAlive()) {
+                    continue;
+                }
+                total += node.NamedResourceValues.GetValue(name);
+                transferable += node.NamedResourceValues.GetTransferableValue(name);
+                if (auto usage = node.GetNamedResourceUsage(name)) {
+                    maxUsage = std::max(maxUsage, *usage);
+                    overCapacity += *usage > 1;
+                    spareCapacity += *usage < 1;
+                }
+            }
+            rows << "<tr><td>" << EncodeHtmlPcdata(name) << "</td>"
+                 << "<td>" << NKikimrConfig::THiveConfig::TNamedResourceSettings::EBalanceMode_Name(settings.BalanceMode) << "</td>"
+                 << "<td>" << total << "</td>"
+                 << "<td>" << transferable << "</td>"
+                 << "<td>" << Sprintf("%.3f", maxUsage) << "</td>"
+                 << "<td>" << overCapacity << "</td>"
+                 << "<td>" << spareCapacity << "</td></tr>";
+        }
+        return rows;
+    }
+
     void RenderJSONPage(IOutputStream &out) {
         ui64 nodes = 0;
         ui64 tablets = 0;
@@ -3064,6 +3063,7 @@ public:
         jsonData["AliveNodes"] = aliveNodes;
         jsonData["ResourceTotal"] = GetResourceValuesJson(Self->TotalRawResourceValues);
         jsonData["ResourceVariance"] = GetResourceValuesJson(Self->GetStDevResourceValues());
+        jsonData["NamedResourceRows"] = GetNamedResourceRowsHtml();
         jsonData["BootQueueSize"] = Self->BootQueue.BootQueue.size();
         jsonData["WaitQueueSize"] = Self->BootQueue.WaitQueue.size();
         jsonData["HiveUptime"] = GetDurationString(TActivationContext::Now() - Self->StartTime());
@@ -5432,7 +5432,7 @@ public:
         out << "<h3>Storage pools being shrunk</h3>";
         bool anyPool = false;
         for (const auto& [name, pool] : Self->StoragePools) {
-            if (pool.RemainingHistory.empty() && pool.InactiveGroups.empty() && !pool.NeedShrinkFromTenant) {
+            if (pool.RemainingHistory.empty() && pool.GroupsToRemove.empty() && !pool.NeedShrinkFromTenant) {
                 continue;
             }
             anyPool = true;
@@ -5441,11 +5441,11 @@ public:
                 byTablet[entry.Tablet].push_back(&entry);
             }
             out << "<h4>" << name << "</h4>";
-            out << "<p>inactive groups: " << pool.InactiveGroups.size();
-            for (size_t i = 0; i < pool.InactiveGroups.size(); ++i) {
-                out << (i ? ", " : " (") << pool.InactiveGroups[i];
+            out << "<p>inactive groups: " << pool.GroupsToRemove.size();
+            for (size_t i = 0; i < pool.GroupsToRemove.size(); ++i) {
+                out << (i ? ", " : " (") << pool.GroupsToRemove[i];
             }
-            out << (pool.InactiveGroups.empty() ? "" : ")")
+            out << (pool.GroupsToRemove.empty() ? "" : ")")
                 << " &middot; remaining entries: " << pool.RemainingHistory.size()
                 << " &middot; tablets: " << byTablet.size() << " &middot; waiting for tenant: " << (pool.NeedShrinkFromTenant ? "yes" : "no")
                 << "</p>";

@@ -12,7 +12,8 @@ namespace NPDisk {
 std::optional<NKikimrBlobStorage::TPDiskMetadataRecord> ReadPDiskMetadata(const TString& path, const TMainKey& mainKey);
 
 // writes metadata record to PDisk (throws on error)
-void WritePDiskMetadata(const TString& path, const NKikimrBlobStorage::TPDiskMetadataRecord& record, const TMainKey& mainKey);
+void WritePDiskMetadata(const TString& path, const NKikimrBlobStorage::TPDiskMetadataRecord& record, const TMainKey& mainKey,
+    bool committedConfigModified = false);
 
 } // NPDisk
 } // NKikimr

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "data_stats_by_storage.h"
+#include "essential_stats.h"
 
 #include <ydb/core/base/blobstorage_grouptype.h>
 #include <ydb/core/tx/columnshard/common/path_id.h>
@@ -19,18 +20,23 @@ class TTableStats;
 
 namespace NKikimr::NOlap {
 class IStoragesManager;
-}
+class IDbWrapper;
+}   // namespace NKikimr::NOlap
 
 namespace NKikimr::NColumnShard {
 
 class TTabletCountersHandle;
 
-// Every number the shard reports about its portions; the granule hooks are the only way in
+// The shard's numbers about its portions: Execute changes the data stats and persists their essentials, Complete the rest
 class TShardDataStats {
 private:
     const std::shared_ptr<NOlap::IStoragesManager> StoragesManager;
     const ui64 TabletId;
     const TEngineLogsCounters Counters;
+
+    // the rows of the EssentialStats table: path id -> blob storage id -> stats
+    THashMap<TInternalPathId, THashMap<TString, TEssentialStats>> Essentials;
+    THashSet<std::pair<TInternalPathId, TString>> StorageStatsToPersist;
 
     THashMap<TInternalPathId, TDataStatsByStorage> Granules;
     TDataStatsByStorage Total;
@@ -48,13 +54,34 @@ private:
     const std::optional<TBlobStorageGroupType>& GetBlobStorageLayout();
     ui64 NormalizeSmallBlobsCount(const ui64 rawCount);
     ui64 GetSmallBlobThreshold(const TString& storageId);
+    void AddToGroup(const NOlap::TPortionInfo& portion, const EPortionGroup group);
+    void RemoveFromGroup(const NOlap::TPortionInfo& portion, const EPortionGroup group);
+    const TEssentialStats& GetEssentials(const TInternalPathId pathId, const TString& storageId) const;
+    void ChangeEssentials(const NOlap::TPortionInfo& portion, const bool add);
+    void DoAddPortionOnComplete(const std::shared_ptr<NOlap::TPortionInfo>& portion);
+    void DoRemovePortionOnComplete(const std::shared_ptr<NOlap::TPortionInfo>& portion, const EPortionGroup group);
 
 public:
     TShardDataStats(const std::shared_ptr<NOlap::IStoragesManager>& storagesManager, const ui64 tabletId);
     ~TShardDataStats();
 
-    void AddPortion(const std::shared_ptr<NOlap::TPortionInfo>& portion);
-    void RemovePortion(const std::shared_ptr<NOlap::TPortionInfo>& portion);
+    // Execute: a portion row is written or erased; PersistEssentials writes the changed rows before the Execute ends
+    void AddPortionOnExecute(const NOlap::TPortionInfo& portion);
+    void RemovePortionOnExecute(const NOlap::TPortionInfo& portion);
+    void CommitInsertedPortionOnExecute(const NOlap::TPortionInfo& portion);
+    void PersistEssentials(NOlap::IDbWrapper& db);
+
+    // a portion read from the database: its row is in the essentials already
+    void AddPortionOnLoad(const std::shared_ptr<NOlap::TPortionInfo>& portion);
+
+    // Complete: the portion enters or leaves the memory
+    void AddPortionOnComplete(const std::shared_ptr<NOlap::TPortionInfo>& portion);
+    void RemoveCommittedPortionOnComplete(const std::shared_ptr<NOlap::TPortionInfo>& portion);
+    void RemoveUncommittedPortionOnComplete(const std::shared_ptr<NOlap::TPortionInfo>& portion);
+
+    bool LoadEssentials(NOlap::IDbWrapper& db);
+    // Execute, every portion loaded: the essentials become the group stats
+    void RecalculateEssentials(NOlap::IDbWrapper& db);
 
     const TDataStatsByStorage& GetGranuleStats(const TInternalPathId pathId) const;
 
@@ -68,10 +95,10 @@ public:
         return AllShardsPortionsMetadataRamBytes.Val();
     }
 
-    void FillTableStats(const TInternalPathId pathId, NKikimrTableStats::TTableStats& tableStats) const;
+    void FillTableEssentials(const TInternalPathId pathId, NKikimrTableStats::TTableStats& tableStats) const;
     // also counts the small blobs waiting for deletion
-    void FillTotalTableStats(NKikimrTableStats::TTableStats& tableStats);
-    void UpdateTabletCounters(const TTabletCountersHandle& counters) const;
+    void FillTotalEssentials(NKikimrTableStats::TTableStats& tableStats);
+    void PublishShardCounters(const TTabletCountersHandle& counters) const;
     ui64 GetBlobStorageBytes() const;
 };
 

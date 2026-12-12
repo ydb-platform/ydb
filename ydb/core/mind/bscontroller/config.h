@@ -78,6 +78,8 @@ namespace NKikimr {
             TCowHolder<std::set<std::pair<TBoxStoragePoolId, TGroupId>>> StoragePoolGroups;
             TCowHolder<TMap<TGroupId, TBlobDepotDeleteQueueInfo>> BlobDepotDeleteQueue;
 
+            TCowHolder<TBackupPileSettingsMap> BackupPileS3Settings;
+
             // system-level configuration
             TOverlayMap<TPDiskId, TPDiskInfo> PDisks;
             TOverlayMap<TSerial, TDriveSerialInfo> DrivesSerials;
@@ -160,7 +162,7 @@ namespace NKikimr {
             THashSet<TGroupId> GroupFailureModelChanged;
             // Pools whose leading-disk override changed. Their VDisk service-set records are resent
             // without touching group generation.
-            THashSet<TBoxStoragePoolId> HeapAllocatorNumLeadingDisksChanged;
+            THashSet<TBoxStoragePoolId> VDiskOverridesChanged;
 
             std::expected<void, TString> ValidateMirror3dcGroupStates(const TValidateConfigUpdatesParameters& parameters);
 
@@ -197,6 +199,7 @@ namespace NKikimr {
                 , StoragePools(&controller.StoragePools)
                 , StoragePoolGroups(&controller.StoragePoolGroups)
                 , BlobDepotDeleteQueue(&controller.BlobDepotDeleteQueue)
+                , BackupPileS3Settings(&controller.BackupPileS3Settings)
                 , PDisks(controller.PDisks)
                 , DrivesSerials(controller.DrivesSerials)
                 , Nodes(&controller.Nodes)
@@ -250,6 +253,7 @@ namespace NKikimr {
                 StoragePools.Commit();
                 StoragePoolGroups.Commit();
                 BlobDepotDeleteQueue.Commit();
+                BackupPileS3Settings.Commit();
                 PDisks.Commit();
                 DrivesSerials.Commit();
                 Nodes.Commit();
@@ -270,7 +274,7 @@ namespace NKikimr {
 
             bool Changed() const {
                 return DataCenterStates.Changed() || HostConfigs.Changed() || Boxes.Changed() || StoragePools.Changed() ||
-                    StoragePoolGroups.Changed() || BlobDepotDeleteQueue.Changed() || PDisks.Changed() ||
+                    StoragePoolGroups.Changed() || BackupPileS3Settings.Changed() || BlobDepotDeleteQueue.Changed() || PDisks.Changed() ||
                     DrivesSerials.Changed() || Nodes.Changed() || VSlots.Changed() || Groups.Changed() ||
                     IndexGroupSpeciesToGroup.Changed() || NextGroupId.Changed() || NextStoragePoolId.Changed() ||
                     SerialManagementStage.Changed() || NextVirtualGroupId.Changed();
@@ -314,9 +318,10 @@ namespace NKikimr {
 
             void CheckConsistency() const;
 
-            // refuse the change of VDisks of the part of the bridged group that leaves the part unable to restore its
-            // data from its pile, when the pile takes part in data quorum; dataless are VDisks having no full data after
-            // the change
+            void CheckStoragePoolName(const TString& name, bool forBackupPile) const;
+
+            // Protect bridged parts in data quorum and the physical groups backing BlobDepot channels in any pile state.
+            // Dataless includes every VDisk that may lack data after the change.
             void CheckBridgedPartDataRestorable(const TGroupInfo& group,
                 const TBlobStorageGroupInfo::TGroupVDisks& dataless) const;
 
@@ -344,6 +349,15 @@ namespace NKikimr {
                 PDisks.ForEachInRange(TPDiskId::MinForNode(nodeId), TPDiskId::MaxForNode(nodeId), callback);
                 return res;
             }
+
+            void UpdateBlobDepotS3(const NKikimrBlobStorage::TUpdateBlobDepotS3& cmd);
+            NKikimrBlobDepot::TS3BackendSettings GetBackupPileS3Backend(const TBridgeInfo::TPile& pile) const;
+            void ReconfigureVirtualGroup(const TString& name, bool confirmRouteChange,
+                const NKikimrBlobDepot::TS3BackendSettings* replacement, const NKikimrBlobStorage::TBlobDepotS3Update* update);
+            void ValidateBackupPileInfrastructure(const TBridgeInfo::TPile& pile) const;
+
+            TGroupId CreateVirtualGroup(const NKikimrBlobStorage::TAllocateVirtualGroup& cmd,
+                TBoxStoragePoolId poolId, TBridgePileId pileId, std::optional<TGroupId> proxyId, ui32 groupSize);
 
             // delete the group along with its VDisks
             void DeleteExistingGroupWithVSlots(const TGroupInfo& group) {
@@ -508,6 +522,7 @@ namespace NKikimr {
             void ExecuteStep(const NKikimrBlobStorage::TMovePDisk& cmd, TStatus& status);
             void ExecuteStep(const NKikimrBlobStorage::TPopulatePDisk& cmd, TStatus& status);
             void ExecuteStep(const NKikimrBlobStorage::TUpdateBridgeGroupInfo& cmd, TStatus& status);
+            void ExecuteStep(const NKikimrBlobStorage::TUpdateBlobDepotS3& cmd, TStatus&) { UpdateBlobDepotS3(cmd); }
             void ExecuteStep(const NKikimrBlobStorage::TReconfigureVirtualGroup& cmd, TStatus& status);
             void ExecuteStep(const NKikimrBlobStorage::TRecommissionGroups& cmd, TStatus& status);
             void ExecuteStep(const NKikimrBlobStorage::TDefineDDiskPool& cmd, TStatus& status);

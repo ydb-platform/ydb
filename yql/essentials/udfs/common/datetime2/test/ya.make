@@ -13,4 +13,8 @@ ELSE()
     SIZE(MEDIUM)
 ENDIF()
 
+DATA(
+    arcadia/yql/essentials/data/language/langver.json
+)
+
 END()

@@ -201,6 +201,12 @@ struct TReadSessionSettings: public TRequestSettings<TReadSessionSettings> {
 
     //! InFlightMemoryController.
     FLUENT_SETTING_OPTIONAL(std::uint64_t, PartitionMaxInFlightBytes);
+
+    //! Reader name for the `reader.name` metric label.
+    //! Reader metrics are published only when the name is set and the driver has a metric registry.
+    //! Non-empty names must be unique per metric registry until the owning read session is destroyed.
+    //! A duplicate name causes the new session to close with BAD_REQUEST.
+    FLUENT_SETTING(std::string, ReaderName);
 };
 
 struct TReadSessionGetEventSettings : public TCommonClientSettingsBase<TReadSessionGetEventSettings> {

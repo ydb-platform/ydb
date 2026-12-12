@@ -27,6 +27,7 @@ DEPENDS(
 )
 
 PEERDIR(
+    ydb/tests/datashard/lib
     ydb/tests/library
     ydb/tests/library/compatibility
 )

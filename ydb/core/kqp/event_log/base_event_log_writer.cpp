@@ -3,15 +3,42 @@
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/actors/struct_log/text_writer.h>
 
+#include <util/charset/utf8.h>
+
 #include <contrib/libs/apache/arrow/cpp/src/arrow/record_batch.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/type.h>
 
-#define YDB_LOG_THIS_FILE_COMPONENT KQP_SLOW_LOG
+#define YDB_LOG_THIS_FILE_COMPONENT KQP_COLUMNSHARD_LOG
 
 namespace NKikimr::NKqp::NEventLog {
 
+TString TBaseEventLogWriter::ConvertToUTF8(const TString& value) {
+    if (IsUtf(value)) {
+        return value;
+    }
+
+    TStringStream result;
+    const auto* begin = reinterpret_cast<const unsigned char*>(value.data());
+    const auto* end = begin + value.size();
+    const unsigned char* p = begin;
+    while (p < end) {
+        size_t runeLen = 0;
+        const RECODE_RESULT decodeResult = GetUTF8CharLen(runeLen, p, end);
+        if (decodeResult == RECODE_OK && runeLen > 0) {
+            result.Write(reinterpret_cast<const char*>(p), runeLen);
+            p += runeLen;
+            continue;
+        }
+
+        const unsigned char byte = *p;
+        result << "\\x" << HexDigit(byte >> 4) << HexDigit(byte & 0x0f);
+        ++p;
+    }
+    return result.Str();
+}
+
 TBaseEventLogWriter::TBaseEventLogWriter(
-    TVector<std::shared_ptr<TEventLogColumn>> columns,
+    TVector<std::shared_ptr<TEventLogColumn>>&& columns,
     ui32 maxBatchSize,
     const TDuration& flushInterval,
     TFilterFunction filter)
@@ -41,10 +68,6 @@ void TBaseEventLogWriter::Write(const NActors::NStructuredLog::TLogMessage& mess
         return;
     }
 
-    if (CurrentBatchSize.load() >= MaxBatchSize) {
-        return;
-    }
-
     if (CheckFlushActorCreate) {
         if (FlushInterval) {
             NActors::TActivationContext::Register(
@@ -53,7 +76,13 @@ void TBaseEventLogWriter::Write(const NActors::NStructuredLog::TLogMessage& mess
         CheckFlushActorCreate = false;
     }
 
-    TGuard<TMutex> guard(BatchMutex);
+    std::lock_guard<std::recursive_mutex> guard(BatchMutex);
+
+    if (CurrentBatchSize >= MaxBatchSize) {
+        DropRecordCount++;
+        return;
+    }
+
     TStringBuilder columnWriteErrors;
     for (std::size_t i = 0; i < Columns.size(); ++i) {
         if (ErrorColumnIndex.has_value() && ErrorColumnIndex.value() == i) {
@@ -61,6 +90,7 @@ void TBaseEventLogWriter::Write(const NActors::NStructuredLog::TLogMessage& mess
         }
 
         const auto& column = Columns[i];
+        auto beforeCount = column->GetBuilderValueCount();
         auto result = column->Write(message);
         TStringBuilder errorText;
 
@@ -72,11 +102,15 @@ void TBaseEventLogWriter::Write(const NActors::NStructuredLog::TLogMessage& mess
                 break;
             case TEventLogColumn::TWriteResultKind::DummyValueInsteadOfCastError:
                 errorText << "Dummy \"" << column->Name << "\" instead of not casted value "
-                          << TTextWriter::EscapeFieldValue(result.Value);
+                          << ConvertToUTF8(TTextWriter::EscapeFieldValue(result.Value));
                 break;
             case TEventLogColumn::TWriteResultKind::NullInsteadOfCastError:
                 errorText << "Null \"" << column->Name << "\" instead of not casted value "
-                          << TTextWriter::EscapeFieldValue(result.Value);
+                          << ConvertToUTF8(TTextWriter::EscapeFieldValue(result.Value));
+                break;
+            case TEventLogColumn::TWriteResultKind::IncompleteWrite:
+                errorText << "Incomplete write \"" << column->Name << "\" "
+                          << ConvertToUTF8(TTextWriter::EscapeFieldValue(result.Value));
                 break;
             case TEventLogColumn::TWriteResultKind::ArrowError:
                 if (!column->WriteDummyValue()) {
@@ -88,8 +122,30 @@ void TBaseEventLogWriter::Write(const NActors::NStructuredLog::TLogMessage& mess
                     errorText << "Null \"" << column->Name << "\" due to internal write error";
                 }
                 break;
+            case TEventLogColumn::TWriteResultKind::NotUtf8String:
+                if (!column->WriteDummyValue()) {
+                    YDB_LOG_ERROR("Not UTF-8 string write error occurs. Error writing dummy value too");
+                }
+                if (column->Settings.IsNotNull) {
+                    errorText << "Dummy \"" << column->Name << "\" due to not valid UTF-8 string";
+                } else {
+                    errorText << "Null \"" << column->Name << "\" due to not valid UTF-8 string";
+                }
+                break;
             case TEventLogColumn::TWriteResultKind::UnknownError:
                 break;
+        }
+
+        auto afterCount = column->GetBuilderValueCount();
+        if (beforeCount + 1 != afterCount) {
+            errorText << "Dummy \"" << column->Name << "\" due to unknown problem";
+
+            auto add = column->WriteDummyValue();
+            afterCount = column->GetBuilderValueCount();
+            if (!add || beforeCount + 1 != afterCount) {
+                YDB_LOG_ERROR("Unknown error on column write. Cancel whole batch");
+                ResetColumns();
+            }
         }
 
         if (!errorText.empty()) {
@@ -101,7 +157,13 @@ void TBaseEventLogWriter::Write(const NActors::NStructuredLog::TLogMessage& mess
     }
 
     if (ErrorColumn != nullptr) {
+        auto beforeCount = ErrorColumn->GetBuilderValueCount();
         ErrorColumn->Write(columnWriteErrors);
+        auto afterCount = ErrorColumn->GetBuilderValueCount();
+        if (beforeCount + 1 != afterCount) {
+            YDB_LOG_ERROR("Unknown error on error column write. Cancel whole batch");
+            ResetColumns();
+        }
     }
     CurrentBatchSize++;
 }
@@ -129,31 +191,46 @@ void TBaseEventLogWriter::Flush() {
         return;
     }
 
-    if (CurrentBatchSize.load() == 0) {
-        return;
+    auto value = DropRecordCount.load();
+    while (value != 0) {
+        if (DropRecordCount.compare_exchange_strong(value, 0)) {
+            YDB_LOG_ERROR("Event writer drop records",
+                {"count", value});
+            break;
+        }
     }
 
     auto batch = CreateCurrentBatch();
-    WriteBatch(batch);
+    if (batch != nullptr) {
+        WriteBatch(batch);
+    }
 }
 
-std::shared_ptr<arrow::Schema> TBaseEventLogWriter::GetArrowSchema() const {
-    std::vector<std::shared_ptr<arrow::Field>> fields;
-    fields.reserve(Columns.size());
-    for (const auto& column : Columns) {
-        fields.emplace_back(column->MakeArrowField());
+void TBaseEventLogWriter::ResetColumns() {
+    std::lock_guard<std::recursive_mutex> guard(BatchMutex);
+    for (auto& column : Columns) {
+        column->Reset();
     }
-    return std::make_shared<arrow::Schema>(std::move(fields));
+    CurrentBatchSize = 0;
 }
 
 std::shared_ptr<arrow::RecordBatch> TBaseEventLogWriter::CreateCurrentBatch() {
-    TGuard<TMutex> guard(BatchMutex);
+    std::lock_guard<std::recursive_mutex> guard(BatchMutex);
+    if (CurrentBatchSize == 0) {
+        return nullptr;
+    }
+    std::vector<std::shared_ptr<arrow::Field>> fields;
     std::vector<std::shared_ptr<arrow::Array>> arrays;
     for (auto& column : Columns) {
-        arrays.push_back(column->MakeArray());
+        auto array = column->MakeArray();
+        if (array != nullptr) {
+            fields.emplace_back(column->MakeArrowField());
+            arrays.push_back(array);
+        }
     }
-    auto batch = arrow::RecordBatch::Make(GetArrowSchema(), CurrentBatchSize.load(), arrays);
-    CurrentBatchSize.store(0);
+    auto schema = std::make_shared<arrow::Schema>(std::move(fields));
+    auto batch = arrow::RecordBatch::Make(schema, CurrentBatchSize, arrays);
+    CurrentBatchSize = 0;
     return batch;
 }
 

@@ -7,7 +7,7 @@ SRCS(
 PEERDIR(
     library/cpp/yson/node
     yql/essentials/public/udf
-    yql/essentials/providers/common/codec
+    yql/essentials/providers/common/codec/type_flags
     yql/essentials/providers/common/schema/parser
 )
 
@@ -17,3 +17,7 @@ PEERDIR_FROM_POLICY(
 )
 
 END()
+
+RECURSE_FOR_TESTS(
+    ut
+)

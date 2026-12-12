@@ -917,7 +917,7 @@ namespace {
     void CheckRuntimeMessage(TFixture& env, EPriority priority, EComponent component,
                              bool expected, ui64 key = 0) {
         const auto before = env.ReceivedMessages.size();
-        LOG_LOG_SOURCELESS_SAMPLED_BY(env, priority, component, key, "runtime settings message");
+        YDB_LOG_CTX_COMP_SAMPLED_BY(env, priority, component, key, "runtime settings message");
         UNIT_ASSERT_VALUES_EQUAL(env.ReceivedMessages.size(), before + expected);
         if (expected) {
             UNIT_ASSERT_VALUES_EQUAL(env.ReceivedMessages.back().Text, "FAKE: runtime settings message ");

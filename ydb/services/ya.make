@@ -5,6 +5,7 @@ RECURSE(
     bridge
     cms
     config
+    database_management
     datastreams
     deprecated/persqueue_v0
     discovery

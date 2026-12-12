@@ -221,6 +221,71 @@ Y_UNIT_TEST_SUITE(THiveImplTest) {
         UNIT_ASSERT_VALUES_EQUAL(TABLET_TYPE_SHORT_NAMES.size(), TABLET_TYPE_BY_SHORT_NAME.size());
     }
 
+    Y_UNIT_TEST(DataCenterBalanceStats) {
+        auto makeStats = [](std::vector<std::tuple<TDataCenterId, i64, i64>> dataCenters) {
+            TDataCenterBalanceStats stats;
+            for (const auto& [dataCenterId, tablets, nodes] : dataCenters) {
+                auto& stat = stats.DataCenters[dataCenterId];
+                stat.Tablets = tablets;
+                stat.Nodes = nodes;
+            }
+            return stats;
+        };
+
+        {
+            // a single data center is never imbalanced
+            auto stats = makeStats({{"1", 10, 2}});
+            UNIT_ASSERT_DOUBLES_EQUAL(stats.GetImbalance(), 0, 1e-9);
+            UNIT_ASSERT_VALUES_EQUAL(stats.GetMovementsToBalance(0), 0);
+        }
+        {
+            auto stats = makeStats({{"1", 6, 2}, {"2", 6, 2}, {"3", 6, 2}});
+            UNIT_ASSERT_DOUBLES_EQUAL(stats.GetImbalance(), 0, 1e-9);
+            UNIT_ASSERT_VALUES_EQUAL(stats.GetMovementsToBalance(0), 0);
+        }
+        {
+            // counts are compared per node
+            auto stats = makeStats({{"1", 9, 3}, {"2", 3, 1}});
+            UNIT_ASSERT_DOUBLES_EQUAL(stats.GetImbalance(), 0, 1e-9);
+        }
+        {
+            // the third data center is empty
+            auto stats = makeStats({{"1", 12, 2}, {"2", 12, 2}, {"3", 0, 2}});
+            UNIT_ASSERT_DOUBLES_EQUAL(stats.GetImbalance(), 1, 1e-9);
+            auto [heaviest, lightest] = stats.GetHeaviestAndLightest();
+            UNIT_ASSERT_VALUES_EQUAL(heaviest, "1");
+            UNIT_ASSERT_VALUES_EQUAL(lightest, "3");
+            // after 6 moves per node counts are 3, 6, 3 - the first and the third data centers are even
+            UNIT_ASSERT_DOUBLES_EQUAL(stats.GetImbalance("1", "3", 6), 0.5, 1e-9);
+            UNIT_ASSERT_VALUES_EQUAL(stats.GetMovementsToBalance(0), 6);
+            UNIT_ASSERT_VALUES_EQUAL(stats.GetMovementsToBalance(4), 4);
+        }
+        {
+            // Moving to one empty data center still leaves the other empty.
+            auto stats = makeStats({{"1", 12, 2}, {"2", 0, 2}, {"3", 0, 2}});
+            UNIT_ASSERT_DOUBLES_EQUAL(stats.GetImbalance("1", "2", 6), 1, 1e-9);
+            UNIT_ASSERT_VALUES_EQUAL(stats.GetMovementsToBalance(0), 6);
+        }
+        {
+            // data centers of different sizes: 9 tablets on 3 nodes and 1 tablet on 1 node,
+            // one move gives 8/3 and 2 per node, the second one would give 7/3 and 3
+            auto stats = makeStats({{"1", 9, 3}, {"2", 1, 1}});
+            UNIT_ASSERT_VALUES_EQUAL(stats.GetMovementsToBalance(0), 2);
+            UNIT_ASSERT_VALUES_EQUAL(stats.GetMovementsToBalance(1), 1);
+        }
+        {
+            // The equalizing count is below one, but one move improves the imbalance.
+            auto stats = makeStats({{"1", 3, 2}, {"2", 3, 3}});
+            UNIT_ASSERT_VALUES_EQUAL(stats.GetMovementsToBalance(0), 1);
+        }
+        {
+            // Moving one tablet swaps the loads without improving the imbalance.
+            auto stats = makeStats({{"1", 2, 1}, {"2", 1, 1}});
+            UNIT_ASSERT_DOUBLES_EQUAL(stats.GetImbalance(), 0.5, 1e-9);
+            UNIT_ASSERT_VALUES_EQUAL(stats.GetMovementsToBalance(0), 0);
+        }
+    }
+
     Y_UNIT_TEST(TestStDev) {
         using TSingleResource = std::tuple<double>;
 
@@ -409,6 +474,89 @@ Y_UNIT_TEST_SUITE(THiveImplTest) {
             return sample;
         }
     };
+
+    Y_UNIT_TEST(WindowChangesMatchPersistedProtobuf) {
+        TMetricsMaximum window;
+        window.SetWindowSize(TDuration::MilliSeconds(24), 3);
+        auto check = [&](ui64 ms, std::optional<ui64> sample) {
+            const auto before = window.SerializeAsString();
+            const auto now = TInstant::MilliSeconds(ms);
+            const bool changed = sample ? window.SetValue(*sample, now) : window.AdvanceTime(now);
+            UNIT_ASSERT_VALUES_EQUAL(before != window.SerializeAsString(), changed);
+        };
+        check(100, 10); // First report is excluded from AllTimeMaximum.
+        check(101, 0);  // Presence of a zero AllTimeMaximum is persisted.
+        check(102, 10);
+        check(103, std::nullopt);
+        check(108, 4);  // New bucket, same window maximum.
+        check(109, 6);  // Only the last bucket value changes.
+        check(116, std::nullopt);
+        check(124, 2);  // Rotate without dropping every bucket.
+        check(160, 0);  // Expire the entire window.
+        check(161, std::nullopt);
+    }
+
+    Y_UNIT_TEST(AggregateCheckpointRejectsStaleCommits) {
+        TProtoMetricsCheckpointTest test;
+        auto& tablet = test.Tablet();
+        auto sample = test.Sample();
+        tablet.UpdateResourceUsage(sample);
+        const auto first = tablet.GetAggregatesRevision();
+        UNIT_ASSERT(first);
+        sample.SetCPU(110);
+        tablet.UpdateResourceUsage(sample);
+        const auto latest = tablet.GetAggregatesRevision();
+        UNIT_ASSERT(latest > first);
+        tablet.ConfirmAggregatesPersistence(first);
+        UNIT_ASSERT_VALUES_EQUAL(latest, tablet.GetAggregatesRevision());
+        tablet.ConfirmAggregatesPersistence(latest);
+        UNIT_ASSERT_VALUES_EQUAL(0, tablet.GetAggregatesRevision());
+        test.Hive.Remove(1);
+        auto& recreated = test.Tablet();
+        const auto initial = recreated.GetAggregatesRevision();
+        UNIT_ASSERT(initial > latest);
+        recreated.ConfirmAggregatesPersistence(latest);
+        UNIT_ASSERT_VALUES_EQUAL(initial, recreated.GetAggregatesRevision());
+    }
+
+    Y_UNIT_TEST(NodeMaximumHandlesPartialReportsAndDuplicateNames) {
+        TProtoMetricsCheckpointTest test;
+        test.Hive.UpdateConfig([](NKikimrConfig::THiveConfig& config) {
+            // The actor stub has no scheduler for background balancing.
+            config.SetResourceChangeReactionPeriod(TDuration::Max().Seconds());
+        });
+        test.Hive.MakeNodes(1);
+        auto& node = test.Hive.Node(1);
+        NKikimrTabletBase::TMetrics limits;
+        limits.SetCPU(42);
+        auto add = [&](const char* name, ui64 value) {
+            auto* r = limits.AddNamedResources();
+            r->SetName(name);
+            r->SetValue(value);
+        };
+        add("a", 3);
+        add("b", 7);
+        node.UpdateResourceMaximum(limits);
+        node.UpdateResourceMaximum(limits);
+        UNIT_ASSERT_VALUES_EQUAL(7, node.NamedResourceMaximum.at("b"));
+        limits.MutableNamedResources(1)->SetValue(8);
+        node.UpdateResourceMaximum(limits);
+        UNIT_ASSERT_VALUES_EQUAL(8, node.NamedResourceMaximum.at("b"));
+        limits.Clear();
+        add("a", 3);
+        add("a", 3); // Same count and a matching value still remove b.
+        node.UpdateResourceMaximum(limits);
+        UNIT_ASSERT_VALUES_EQUAL(1, node.NamedResourceMaximum.size());
+        UNIT_ASSERT_VALUES_EQUAL(42, std::get<NMetrics::EResource::CPU>(node.ResourceMaximumValues));
+        add("a", 0);
+        node.UpdateResourceMaximum(limits);
+        UNIT_ASSERT_VALUES_EQUAL(0, node.NamedResourceMaximum.at("a"));
+        limits.Clear();
+        limits.SetCPU(0);
+        node.UpdateResourceMaximum(limits);
+        UNIT_ASSERT(node.NamedResourceMaximum.empty());
+        UNIT_ASSERT_VALUES_EQUAL(0, std::get<NMetrics::EResource::CPU>(node.ResourceMaximumValues));
+    }
 
     Y_UNIT_TEST(ProtoMetricsRevisionPreservesPendingUpdates) {
         TProtoMetricsCheckpointTest test;

@@ -6,7 +6,7 @@ LICENSE(MIT)
 
 LICENSE_TEXTS(.yandex_meta/licenses.list.txt)
 
-VERSION(1.2.0)
+VERSION(1.2.1)
 
 ADDINCL(
     GLOBAL contrib/libs/brotli/c/include

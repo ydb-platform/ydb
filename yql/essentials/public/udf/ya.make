@@ -15,6 +15,8 @@ SRCS(
     udf_ptr.h
     udf_registrator.cpp
     udf_registrator.h
+    udf_secure_params_provider.cpp
+    udf_secure_params_provider.h
     udf_static_library.h
     udf_static_registry.cpp
     udf_static_registry.h

@@ -96,7 +96,7 @@ private:
     const NKikimr::NMiniKQL::IFunctionRegistry* FunctionRegistry_;
     const ui64 NextUniqueId_;
     TVector<TDataProviderInitializer> DataProvidersInit_;
-    TMaybe<TLangVersion> LangVer_;
+    TLangVersion LangVer_ = UnknownLangVersion;
     TLangVersion MaxLangVer_ = UnknownLangVersion;
     bool VolatileResults_ = false;
     TUserDataTable UserDataTable_;
@@ -272,6 +272,13 @@ public:
     TMaybe<TString> GetTasksInfo();
 
     TMaybe<TString> GetStatistics(bool totalOnly = false, THashMap<TString, TStringBuf> extraYsons = {});
+
+    void SetFlexibleStatsOutput(IOutputStream* output, NYson::EYsonFormat format = NYson::EYsonFormat::Binary) {
+        FlexibleStatsOutput_ = output;
+        FlexibleStatsOutputFormat_ = format;
+    }
+
+    void SaveFlexibleStats() const;
 
     TMaybe<TString> GetDiscoveredData();
 
@@ -506,6 +513,8 @@ private:
 
     IOutputStream* ExprStream_ = nullptr;
     IOutputStream* PlanStream_ = nullptr;
+    IOutputStream* FlexibleStatsOutput_ = nullptr;
+    NYson::EYsonFormat FlexibleStatsOutputFormat_ = NYson::EYsonFormat::Binary;
     TOperationProgressWriter ProgressWriter_ = [](const TOperationProgress&) {};
     TString ExtractedQueryParametersMetadataYson_;
     const bool EnableRangeComputeFor_;

@@ -116,6 +116,24 @@ message TRdmaErrSync {
     required string Text = 2;
 }
 
+// ICv2 stream compression codecs.
+enum ECompressionCodec {
+    COMPRESSION_CODEC_NONE = 0;
+    COMPRESSION_CODEC_ZSTD = 1;
+}
+
+// Sent by the outgoing side when it is willing to compress the session; absent means a plain session.
+message TCompressionOffer {
+    repeated ECompressionCodec Codecs = 1;
+    optional bool ExternalDataChannel = 2; // also compress the external data channel when it is used
+}
+
+// Sent by the incoming side only when compression was selected; absent means a plain session.
+message TCompressionSelection {
+    optional ECompressionCodec Codec = 1;
+    optional bool ExternalDataChannel = 2; // set only when offered and the external data channel is used
+}
+
 message THandshakeRequest {
     required uint64 Protocol = 1;
 
@@ -150,6 +168,7 @@ message THandshakeRequest {
     optional bool RequestXdcShuffle = 25;
     optional bool RequestAllowDisablingPayloadChecksums = 28; // Can be requested per event. Affects XDC and RDMA payloads.
     optional bool RequestSessionV2 = 29; // request TInterconnectSessionTCPv2 (no continuation, no encryption)
+    optional TCompressionOffer CompressionOffer = 30; // only together with RequestSessionV2
 
     optional bytes CompatibilityInfo = 22;
 
@@ -189,6 +208,7 @@ message THandshakeSuccess {
     optional bool UseXdcShuffle = 17;
     optional bool AllowDisablingPayloadChecksums = 21;
     optional bool UseSessionV2 = 22; // negotiated TInterconnectSessionTCPv2 usage
+    optional TCompressionSelection CompressionSelection = 24; // only together with UseSessionV2
 
     optional bytes CompatibilityInfo = 15;
 

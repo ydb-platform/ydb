@@ -3,7 +3,9 @@
 import json
 import logging
 import os
+import shlex
 import shutil
+import tarfile
 import tempfile
 import uuid
 
@@ -14,7 +16,7 @@ import yatest
 logger = logging.getLogger(__name__)
 
 
-def test_shell_completion_for_topic_commands(tmp_path):
+def test_shell_completion_for_topic_and_bridge_commands(tmp_path):
     bash_completion = tmp_path / "ydb.bash"
     bash = yatest.common.execute([ydb_bin(), "config", "completion", "bash"])
     bash_completion.write_bytes(bash.std_out)
@@ -41,12 +43,19 @@ def test_shell_completion_for_topic_commands(tmp_path):
         (["topic", "co"], {"consumer"}),
         (["topic", "read", "--format", "json-"], {"json-array", "json-stream-concat"}),
         (["topic", "create", "--retention-period", "24h", "--retention-"], {"--retention-storage-mb"}),
+        (["admin", "cluster", "bridge", "list", "--columns", "Group"], set()),
+        (["admin", "cluster", "bridge", "list", "groups", "--columns", "Gr"], {"GroupId"}),
+        (["admin", "cluster", "bridge", "list", "piles", "--columns", "Pile,Current"], {"Pile,CurrentOperation"}),
+        (["admin", "cluster", "bridge", "list", "databases", "--pile", "groups", "--columns", "Database,Gr"],
+         {"Database,GroupsSync", "Database,GroupsSyncing", "Database,GroupsPending", "Database,GroupsStatusUnavailable"}),
     ]:
         result = yatest.common.execute(
-            ["bash", "--noprofile", "--norc", "-c", complete_command, "completion", str(bash_completion), "ydb", *words],
+            ["bash", "--noprofile", "--norc", "-c", complete_command, "completion", str(bash_completion), ydb_bin(), *words],
             env=dict(os.environ, BASH_ENV=""),
         )
-        assert set(result.std_out.decode("utf-8").split()) == expected, words
+        # COMPREPLY contains shell-quoted words ready to insert into the command line.
+        candidates = shlex.split(result.std_out.decode("utf-8"))
+        assert set(candidates) == expected, words
 
     zsh = yatest.common.execute([ydb_bin(), "config", "completion", "zsh"])
     script = zsh.std_out.decode("utf-8")
@@ -61,6 +70,31 @@ def test_shell_completion_for_topic_commands(tmp_path):
 
 
 class TestConnectionDiagnostics(BaseCliTestWithDatabase):
+    def test_collect_cluster_health_report(self, tmp_path):
+        execute = self.execute_ydb_cli_command
+        endpoints = execute(["discovery", "list"]).stdout.splitlines()
+        assert any(line.split()[0].endswith(f":{self.grpc_port()}") for line in endpoints), endpoints
+
+        identity = execute(["discovery", "whoami", "--all"], env=dict(os.environ, YDB_TOKEN="root@builtin")).stdout
+        assert "User SID: root@builtin" in identity
+        assert "Administration" in identity.split("Access levels:")[1].splitlines()
+
+        health = json.loads(execute(["monitoring", "healthcheck", "--verbose", "--no-cache", "--format", "json"]).stdout)
+        assert health["self_check_result"] in ("GOOD", "DEGRADED", "MAINTENANCE_REQUIRED", "EMERGENCY")
+        assert self.root_dir in [db["name"] for db in health["database_status"]]
+
+        node_schema = execute(["scheme", "describe", ".sys/nodes", "--format", "proto-json-base64"]).stdout
+        columns = {col["name"] for col in json.loads(node_schema)["columns"]}
+        assert {"NodeId", "Host", "Port", "UpTime"} <= columns
+
+        archive = tmp_path / "diagnostics.tar"
+        execute(["admin", "cluster", "diagnostics", "collect", "--duration", "5", "--output", str(archive)])
+        with tarfile.open(archive) as diagnostics:
+            settings = json.load(diagnostics.extractfile("cluster_state_fetch_parameters.json"))
+            assert settings["DurationSeconds"] == 5 and settings["PeriodSeconds"] == 0
+            # The operator can hand off a compressed cluster snapshot without unpacking the whole archive.
+            assert diagnostics.extractfile("cluster_state.json.zst").read(4) == bytes.fromhex("28 b5 2f fd")
+
     def test_check_query_path_and_record_latency(self):
         result = self.execute_ydb_cli_command([
             "debug", "ping", "--kind", "Select1", "--count", "2", "--interval", "0",

@@ -3,6 +3,7 @@
 #include <ydb/core/blobstorage/vdisk/common/vdisk_sector_sealing.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_tools.h>
 #include <ydb/library/pdisk_io/aio.h>
+#include <ydb/library/testlib/helpers.h>
 
 namespace {
 
@@ -630,6 +631,45 @@ Y_UNIT_TEST_SUITE(PDiskSubsystem) {
 
     Y_UNIT_TEST(WriteMetadataTimeoutWaitsForCompletion) {
         TestMetadataTimeout<true>();
+    }
+
+    Y_UNIT_TEST_TWIN(PrepareOnEmptyTemporaryPDisk, uncertain) {
+        TEnvironmentSetup env({.NodeCount = 1});
+        auto& runtime = env.Runtime;
+        const auto edge = runtime->AllocateEdgeActor(1);
+        const auto warden = MakeBlobStorageNodeWardenID(1);
+        const TString path = "/mock/empty-voter";
+        const auto readEmpty = [&] {
+            runtime->Send(new IEventHandle(warden, edge, new NStorage::TEvNodeWardenReadMetadata(path)), 1);
+            const auto read = env.WaitForEdgeActorEvent<NStorage::TEvNodeWardenReadMetadataResult>(edge, false,
+                runtime->GetClock() + TDuration::Seconds(1));
+            UNIT_ASSERT(read);
+            UNIT_ASSERT(read->Get()->Outcome == NPDisk::EPDiskMetadataOutcome::NO_METADATA);
+        };
+        readEmpty();
+        const size_t disksCreated = env.PDiskActors.size();
+        if constexpr (uncertain) {
+            const auto pdisk = env.PDiskActors.back();
+            runtime->FilterFunction = [pdisk](ui32, std::unique_ptr<IEventHandle>& ev) {
+                if (ev->Sender == pdisk && ev->GetTypeRewrite() == NPDisk::TEvReadMetadataResult::EventType) {
+                    ev->Get<NPDisk::TEvReadMetadataResult>()->Uncertain = true;
+                }
+                return true;
+            };
+        }
+        NKikimrBlobStorage::TConfigBallot ballot;
+        ballot.SetRound(1);
+        ActorIdToProto(edge, ballot.MutableRootId());
+        runtime->Send(new IEventHandle(warden, edge, new NStorage::TEvNodeWardenWriteMetadata(path, ballot, std::nullopt)), 1);
+        const auto vote = env.WaitForEdgeActorEvent<NStorage::TEvNodeWardenWriteMetadataResult>(edge, false,
+            runtime->GetClock() + TDuration::Seconds(1));
+        UNIT_ASSERT(vote);
+        UNIT_ASSERT(vote->Get()->Outcome == NPDisk::EPDiskMetadataOutcome::ERROR);
+        UNIT_ASSERT_VALUES_EQUAL(vote->Get()->Rejected, !uncertain);
+        UNIT_ASSERT(!vote->Get()->Record);
+        runtime->FilterFunction = nullptr;
+        readEmpty();
+        UNIT_ASSERT_VALUES_EQUAL(env.PDiskActors.size(), disksCreated + uncertain);
     }
 
     Y_UNIT_TEST(MetadataFailureReleasesTemporaryPDisk) {

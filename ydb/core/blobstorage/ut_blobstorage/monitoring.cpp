@@ -6,6 +6,7 @@
 #include <ydb/core/blobstorage/vdisk/common/vdisk_config.h>
 
 #include <util/string/printf.h>
+#include <util/system/type_name.h>
 
 constexpr bool VERBOSE = false;
 
@@ -64,6 +65,78 @@ auto GetHostedVDiskCounters(TEnvironmentSetup& env, const TBlobStorageGroupInfo:
     }
     UNIT_ASSERT_VALUES_EQUAL(result.size(), topology.TotalVDisks);
     return result;
+}
+
+Y_UNIT_TEST_SUITE(VDiskDbStat) {
+    Y_UNIT_TEST(QueuedTabletAndHugeReportsReleaseFreshBarriers) {
+        TTestCtxBase ctx({
+            .NodeCount = 1,
+            .Erasure = TBlobStorageGroupType::ErasureNone,
+            .VDiskConfigPreprocessor = [](TVDiskConfig& config) { config.BarrierValidation = true; },
+        });
+        ctx.CreateOneGroup();
+        auto& env = *ctx.Env;
+        const auto info = env.GetGroupInfo(ctx.GroupId);
+        const auto disk = info->GetVDiskId(0);
+        const auto service = info->GetActorId(0);
+        const auto counters = GetHostedVDiskCounters(env, info->GetTopology(), ctx.GroupId).front();
+        const auto memHull = counters->FindSubgroup("subsystem", "memhull");
+        UNIT_ASSERT(memHull);
+        const auto freshIndex = memHull->FindCounter("MemTotal:FreshIndex");
+        UNIT_ASSERT(freshIndex);
+        const auto emptyBytes = freshIndex->Val();
+
+        constexpr ui64 tablet = 42;
+        auto advanceBarrier = [&](ui32 step) {
+            env.WithQueueId(disk, NKikimrBlobStorage::PutTabletLog, [&](TActorId queue) {
+                auto result = env.SyncQuery<TEvBlobStorage::TEvVCollectGarbageResult, TEvBlobStorage::TEvVCollectGarbage>(
+                    queue, tablet, 1, step, 0, true, 1, step, true, nullptr, nullptr, disk, TInstant::Max());
+                UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStatus(), NKikimrProto::OK);
+            });
+        };
+        advanceBarrier(17);
+        UNIT_ASSERT_GT(freshIndex->Val(), emptyBytes);
+
+        std::vector<std::unique_ptr<IEventHandle>> bootstraps;
+        env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() != TEvents::TSystem::Bootstrap) {
+                return true;
+            }
+            if (const auto* actor = env.Runtime->GetActor(ev->GetRecipientRewrite())) {
+                const auto type = TypeName(*actor);
+                if (type.EndsWith("::TTabletStatActor") || type.EndsWith("::THugeStatActor")) {
+                    bootstraps.push_back(std::move(ev));
+                    return false;
+                }
+            }
+            return true;
+        };
+        const auto tabletEdge = env.Runtime->AllocateEdgeActor(service.NodeId());
+        const auto hugeEdge = env.Runtime->AllocateEdgeActor(service.NodeId());
+        env.Runtime->Send(new IEventHandle(service, tabletEdge,
+            new TEvBlobStorage::TEvVDbStat(disk, tablet, true)), service.NodeId());
+        env.Runtime->Send(new IEventHandle(service, hugeEdge, new TEvBlobStorage::TEvVDbStat(disk,
+            NKikimrBlobStorage::StatHugeAction, NKikimrBlobStorage::StatHugeType, true)), service.NodeId());
+        const auto deadline = env.Now() + TDuration::Minutes(1);
+        env.Runtime->Sim([&] { return bootstraps.size() < 2 && env.Now() < deadline; });
+        env.Runtime->FilterFunction = {};
+        UNIT_ASSERT_VALUES_EQUAL(bootstraps.size(), 2);
+
+        env.SyncQuery<TEvCompactVDiskResult, TEvCompactVDisk>(service,
+            Mask(EHullDbType::Barriers), TEvCompactVDisk::EMode::FRESH_ONLY);
+        env.Sim();
+        UNIT_ASSERT_VALUES_EQUAL(freshIndex->Val(), emptyBytes);
+        advanceBarrier(18);
+
+        for (auto& ev : bootstraps) {
+            env.Runtime->Send(std::move(ev), service.NodeId());
+        }
+        const auto tabletReport = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVDbStatResult>(tabletEdge);
+        const auto hugeReport = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVDbStatResult>(hugeEdge);
+        UNIT_ASSERT_VALUES_EQUAL(tabletReport->Get()->Record.GetStatus(), NKikimrProto::OK);
+        UNIT_ASSERT_STRING_CONTAINS(tabletReport->Get()->Record.GetData(), "Collect:[1:17]");
+        UNIT_ASSERT_VALUES_EQUAL(hugeReport->Get()->Record.GetStatus(), NKikimrProto::OK);
+    }
 }
 
 template <typename TInflightActor>

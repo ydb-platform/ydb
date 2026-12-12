@@ -2,17 +2,11 @@
 
 #include "defs.h"
 #include "hullds_gcessence_defs.h"
-#include "barriers_public.h"
+#include "barriers_tree.h"
 #include <ydb/core/blobstorage/vdisk/hulldb/base/hullbase_logoblob.h>
 #include <ydb/core/blobstorage/vdisk/hulldb/base/hullbase_block.h>
-#include <ydb/core/blobstorage/vdisk/hulldb/generic/hullds_idxsnap.h>
 
 namespace NKikimr {
-
-    namespace NBarriers {
-        class TBarriersDsSnapshot;
-    } // NBarriers
-
 namespace NGcOpt {
 
     struct TKeepFlagStat {
@@ -38,15 +32,9 @@ namespace NGcOpt {
     public: // public for unit tests, actually private
         TBarriersEssence(NBarriers::TMemViewSnap memViewSnap, TBlobStorageGroupType gtype);
 
-        // Builds TBarriersEssence from TBarriersDsSnapshot,
-        // can work asynchronously
+        // Builds the essence from a captured barriers view and can run asynchronously.
         static TIntrusivePtr<TBarriersEssence> Create(const THullCtxPtr &hullCtx,
-                const NBarriers::TBarriersDsSnapshot &snapshot);
-        static TIntrusivePtr<TBarriersEssence> Create(const THullCtxPtr &hullCtx,
-                const NBarriers::TBarriersDsSnapshot &snapshot,
-                ui64 firstTabletId, // 0 -- first tabletId
-                ui64 lastTabletId,  // Max<ui64>() -- last tabletId
-                int debugLevel);    // 0 -- by default
+                NBarriers::TMemViewSnap snapshot);
 
         NGc::TKeepStatus Keep(const TKeyLogoBlob &key,
                               const TMemRecLogoBlob &memRec,
@@ -75,12 +63,6 @@ namespace NGcOpt {
                               bool /*allowGarbageCollection*/) const {
             return KeepBarrier(key);
         }
-
-        void FindBarrier(
-                ui64 tabletId,
-                ui8 channel,
-                TMaybe<NBarriers::TCurrentBarrier> &soft,
-                TMaybe<NBarriers::TCurrentBarrier> &hard) const;
 
         void Output(IOutputStream &str) const;
         TString ToString() const;

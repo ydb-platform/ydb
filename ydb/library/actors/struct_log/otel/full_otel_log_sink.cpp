@@ -33,7 +33,13 @@ void TFullOtelLogSink::FillLogRecordAttributes(
         TStringStream attrName;
         attrName << "meta.message";
         for (const auto& part : key) {
-            attrName << '.' << part.ToString();
+            attrName << '.';
+            for (const char c : TStringBuf(part.GetData(), part.GetLength())) {
+                if (c == '.' || c == '\\') {
+                    attrName << '\\';
+                }
+                attrName << c;
+            }
         }
 
         AddAttr(attrs, attrName.Str(), value);

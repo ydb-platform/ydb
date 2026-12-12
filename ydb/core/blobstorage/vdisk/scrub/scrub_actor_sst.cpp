@@ -21,9 +21,9 @@ namespace NKikimr {
         std::vector<TScrubCoroImpl::TBlobOnDisk> res;
         TSstBlobMerger merger(*Snap, GetBarriersEssence());
         TLevelSegment::TMemIterator iter(sst.Get());
-        for (iter.SeekToFirst(); iter.Valid(); iter.Next()) {
-            iter.PutToMerger(&merger);
-            const TLogoBlobID& id = iter.GetCurKey().LogoBlobID();
+        for (iter.SeekToFirst(); iter.Valid();) {
+            const auto id = iter.GetCurKey().LogoBlobID();
+            iter.PutToMergerAndAdvance(&merger);
             if (merger.Keep(id)) {
                 res.insert(res.end(), merger.BlobsOnDisk.begin(), merger.BlobsOnDisk.end());
             } else {
@@ -227,10 +227,7 @@ namespace NKikimr {
         TLevelIndexSnapshot::TForwardIterator iter(Snap->HullCtx, &Snap->LogoBlobsSnap);
         TBlobLocationExtractorMerger merger(Info->Type);
         for (const TBlobToCheck& blob : blobsToCheck) {
-            iter.Seek(blob.Id);
-            if (iter.Valid() && iter.GetCurKey() == blob.Id) {
-                iter.PutToMerger(&merger);
-
+            if (iter.PutExactToMerger(blob.Id, &merger)) {
                 NMatrix::TVectorType needed = blob.Needed;
                 Y_VERIFY_S(!needed.Empty(), LogPrefix);
 

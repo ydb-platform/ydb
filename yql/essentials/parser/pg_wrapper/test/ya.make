@@ -3,6 +3,7 @@ IF (NOT OPENSOURCE)
 PY3TEST()
 
 TEST_SRCS(
+    test_compare_catalog_oids.py
     test_doc.py
 )
 
@@ -22,6 +23,9 @@ REQUIREMENTS(
 )
 
 DATA(
+    arcadia/yql/essentials/parser/pg_catalog/ya.make
+    arcadia/yql/essentials/parser/pg_wrapper/compare_catalog_oids.py
+    arcadia/yql/essentials/parser/pg_wrapper/postgresql/src/include/catalog
     arcadia/yql/essentials/docs/ru/_includes/pg_functions.md
     arcadia/yql/essentials/cfg/udf_test
 )

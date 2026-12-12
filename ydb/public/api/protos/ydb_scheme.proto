@@ -93,6 +93,9 @@ message Entry {
 
     // When true, permissions are not inherited from parent objects
     bool interrupt_permission_inheritance = 10;
+
+    // Schema version of the database; filled only for a database for now
+    optional uint64 version = 11;
 }
 
 message ListDirectoryResult {

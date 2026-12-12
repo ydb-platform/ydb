@@ -12,7 +12,7 @@ PEERDIR(
     yql/essentials/core
     yql/essentials/core/facade
     yql/essentials/core/qplayer/storage/memory
-    yql/essentials/minikql/invoke_builtins/llvm16
+    yql/essentials/minikql/invoke_builtins/no_llvm
     yql/essentials/parser/pg_wrapper
     yql/essentials/providers/common/provider
     yql/essentials/providers/config

@@ -56,6 +56,24 @@ IMPORT a SYMBOLS $x;
 SELECT $x;
 ```
 
+## DynamicLibrary {#dynamiclibrary}
+
+`PRAGMA DynamicLibrary("moduleName", content, "yql");` registers a library from a string literal or a named string expression. The optional third argument selects `yql` (SQL, the default) or `yqls` (s-expressions). SQL content may start with `--!ansi_lexer`.
+
+The module name must be nonempty and must not contain `/`. Its full name is `/dynlib/moduleName`, without extension removal. If the name is registered more than once, the first declaration wins.
+
+Imports inside exported expressions are resolved when those expressions are used, including imports generated with `EvaluateCode` and `FuncCode`. The referenced library must be registered by that point; otherwise, the import fails. Register dependencies before evaluating expressions that use them.
+
+A library's computed content may use exports of libraries declared earlier in the query, including through other libraries. Evaluation waits for those preceding declarations to be applied.
+
+{% note warning %}
+
+Construct query text carefully, especially when it contains user-controlled content. Incorrect escaping or concatenation of untrusted input into SQL text can cause SQL injection. Prefer [QuoteCode](../../builtins/codegen.md#quotecode) and [EvaluateCode](../../builtins/codegen.md#evaluatecode) to manipulate query fragments, and keep user-provided values separate from executable code.
+
+{% endnote %}
+
+Use the [DynamicImport](../../builtins/basic.md#dynamicimport) function to access exported symbols.
+
 ## Package
 
 | Value type | Default | Static /<br/>dynamic | Allowed in project settings |

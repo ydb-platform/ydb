@@ -3699,6 +3699,7 @@ message TReqGetQueryResult
     required string query_tracker_stage = 1;
     required NYT.NProto.TGuid query_id = 2;
     required int64 result_index = 3;
+    optional bool use_raw_result = 4 [default = false];
 }
 
 message TRspGetQueryResult
@@ -3727,6 +3728,7 @@ message TReqReadQueryResult
     optional TColumns columns = 4;
     optional int64 lower_row_index = 5;
     optional int64 upper_row_index = 6;
+    optional bool use_raw_result = 7 [default = false];
 }
 
 message TRspReadQueryResult

@@ -171,6 +171,24 @@ namespace NActors {
             // when that is set. Main is further capped when XDC is enabled (see TSerializeWindow).
             ui32 MinSerializeWindowSize = 4_KB;
             ui32 MaxSerializeWindowSize = 256_KB;
+
+            // Stream compression (startup settings). NONE keeps sessions plain; ZSTD opts this node in, and a
+            // session is compressed only when both peers opted in (see TSessionParams::UseCompressionZstd).
+            enum class ECompressionCodec {
+                NONE,
+                ZSTD,
+            };
+            ECompressionCodec CompressionCodec = ECompressionCodec::NONE;
+            // Signed ZSTD level used by the local sender.
+            i32 CompressionLevel = 1;
+            // Also offer compression of the external data channel.
+            bool CompressExternalDataChannel = false;
+            // Offer/accept compression only when both data_center labels are known and differ (see
+            // TInterconnectProxyCommon::LocalDataCenter).
+            bool CompressionCrossDataCenterOnly = false;
+            // Minimum wire savings, including framing, for a compressed block to be sent instead of raw bytes.
+            // 0 accepts any strictly positive saving.
+            ui32 CompressionMinSavingsPerMille = 125;
         } V2;
     };
 
@@ -268,6 +286,10 @@ namespace NActors {
         std::function<bool(const TInterconnectProxyCommon::TVersionInfo&, TString&)> ValidateCompatibilityOldFormat;
 
         std::shared_ptr<NInterconnect::NRdma::IMemPool> RdmaMemPool;
+
+        // data_center label of this node's location (static node table entry or dynamic node registration),
+        // unset when unknown. Used by TInterconnectSettings::TV2::CompressionCrossDataCenterOnly.
+        std::optional<TString> LocalDataCenter;
 
         // Shared v2 io_uring data-plane engine for the node (created once at startup when Settings.V2.Threads
         // is non-zero and io_uring is available, and bound to the actor system once it exists). Sessions

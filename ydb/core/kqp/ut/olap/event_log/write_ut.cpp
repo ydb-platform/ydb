@@ -4,27 +4,15 @@
 #include <ydb/core/kqp/event_log/log_column.h>
 #include <ydb/core/kqp/event_log/tli_event_log_writer.h>
 
-#include <ydb/core/kqp/ut/olap/combinatory/variator.h>
-#include <ydb/core/kqp/ut/olap/helpers/get_value.h>
 #include <ydb/core/kqp/ut/olap/helpers/local.h>
-#include <ydb/core/kqp/ut/olap/helpers/query_executor.h>
-#include <ydb/core/kqp/ut/olap/helpers/typed_local.h>
-#include <ydb/core/kqp/ut/olap/helpers/writer.h>
 
 #include <ydb/core/audit/audit_config/audit_config.h>
 #include <ydb/core/audit/audit_log.h>
 #include <ydb/core/audit/heartbeat_actor/heartbeat_actor.h>
+#include <ydb/core/security/login_page.h>
 
-#include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/log.h>
-#include <ydb/core/protos/schemeshard/operations.pb.h>
-#include <ydb/core/tx/columnshard/hooks/testing/controller.h>
-#include <ydb/core/tx/columnshard/test_helper/controllers.h>
-#include <ydb/core/protos/long_tx_service_config.pb.h>
-#include <ydb/core/wrappers/fake_storage.h>
-
-#include <ydb/core/security/login_page.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 #include <ydb/public/lib/yson_value/ydb_yson_value.h>
@@ -60,37 +48,31 @@ namespace {
     }
 
     using TQueryResult = std::vector<std::vector<std::string>>;
-    std::optional<TQueryResult> FetchStreamData(NYdb::NTable::TScanQueryPartIterator& it, bool unitAssert) {
-        if (unitAssert) {
-            UNIT_ASSERT_C(it.IsSuccess(), it.GetIssues().ToString());
-        }
+    std::optional<TQueryResult> FetchStreamData(NYdb::NTable::TScanQueryPartIterator& it) {
         if (!it.IsSuccess()) {
             return {};
         }
 
-        auto streamPart = it.ReadNext().GetValueSync();
-        if (!streamPart.IsSuccess()) {
-            if (unitAssert) {
-                UNIT_ASSERT_C(streamPart.EOS(), streamPart.GetIssues().ToString());
-            }
-            if (!streamPart.EOS()) {
-                return {};
-            }
-        }
-
         TQueryResult rows;
-        if (streamPart.HasResultSet()) {
-            auto resultSet = streamPart.ExtractResultSet();
-            auto columns = resultSet.GetColumnsMeta();
-            NYdb::TResultSetParser parser(resultSet);
-            while (parser.TryNextRow()) {
-                std::vector<std::string> row;
-                row.reserve(columns.size());
-                for (ui32 i = 0; i < columns.size(); ++i) {
-                    const TString value = FormatLogColumnValueYson(parser.GetValue(i));
-                    row.emplace_back(value.data(), value.size());
+        for (;;) {
+            auto streamPart = it.ReadNext().GetValueSync();
+            if (!streamPart.IsSuccess()) {
+                break;
+            }
+
+            if (streamPart.HasResultSet()) {
+                auto resultSet = streamPart.ExtractResultSet();
+                auto columns = resultSet.GetColumnsMeta();
+                NYdb::TResultSetParser parser(resultSet);
+                while (parser.TryNextRow()) {
+                    std::vector<std::string> row;
+                    row.reserve(columns.size());
+                    for (ui32 i = 0; i < columns.size(); ++i) {
+                        const TString value = FormatLogColumnValueYson(parser.GetValue(i));
+                        row.emplace_back(value.data(), value.size());
+                    }
+                    rows.push_back(std::move(row));
                 }
-                rows.push_back(std::move(row));
             }
         }
         return rows;
@@ -104,7 +86,7 @@ namespace {
                 Sleep(TDuration::MilliSeconds(100));
                 continue;
             }
-            auto result = FetchStreamData(it, i == 1);
+            auto result = FetchStreamData(it);
             if (!result.has_value()) {
                 Sleep(TDuration::MilliSeconds(100));
                 continue;
@@ -113,7 +95,6 @@ namespace {
         }
         return {};
     }
-
 
     void Dump(const TQueryResult& result) {
         for (const auto& row : result) {
@@ -143,19 +124,19 @@ class TBaseTestExampleLogWriter : public TBaseColumnShardLogWriter {
 public:
     TKikimrRunner& Runner;
     NLog::EComponent Component;
-    unsigned WrittenCount{0};
 
-    TBaseTestExampleLogWriter(TKikimrRunner& runner, NLog::EComponent component, TVector<std::shared_ptr<TEventLogColumn>> columns,
+    std::atomic<unsigned> WrittenCount{0};
+
+    TBaseTestExampleLogWriter(TKikimrRunner& runner, NLog::EComponent component, TVector<std::shared_ptr<TEventLogColumn>>&& columns,
             std::optional<ui32> flushBatchSize = {}, TDuration flushTimeout = {})
         : TBaseColumnShardLogWriter(
             TBaseColumnShardLogWriter::TDatabaseSettings {
                 .DatabasePath = "/Root",
-                .StoreName = "olapStore",
                 .TableName = "olapTable",
                 .FlushTimeout = flushTimeout,
                 .FlushBatchSize = flushBatchSize
             },
-            columns,
+            std::move(columns),
             [component](const NActors::NStructuredLog::TLogMessage& message) {
                 return component == message.Component;
             }),
@@ -191,7 +172,7 @@ public:
         TStringBuilder query;
         query << "--!syntax_v1\n";
         query << "\n";
-        query << "SELECT " << selectList << " FROM `" << Settings.DatabasePath << "/" << Settings.StoreName << "/" << Settings.TableName << "`";
+        query << "SELECT " << selectList << " FROM `" << Settings.DatabasePath << "/" << Settings.TableName << "`";
         if (!orderBy.empty()) {
             query << " ORDER BY " << orderBy;
         }
@@ -201,7 +182,7 @@ public:
 
     void CheckWrittenLogContent(const TQueryResult& requiredResult, unsigned existedRecordCount = 0) {
         WaitCondition([&](){
-            return WrittenCount + existedRecordCount >= requiredResult.size();
+            return WrittenCount.load() + existedRecordCount >= requiredResult.size();
         });
 
         // Build query
@@ -219,9 +200,11 @@ public:
             Cerr << " " << Endl;
             Cerr << "QUERY:" << Endl << query << Endl;
 
-            Cerr << " " << Endl;
-            Cerr << "RESULT:" << Endl;
-            Dump(result.value());
+            if (result.has_value()) {
+                Cerr << " " << Endl;
+                Cerr << "RESULT:" << Endl;
+                Dump(result.value());
+            }
 
             Cerr << " " << Endl;
             Cerr << "REQUIRED:" << Endl;
@@ -252,7 +235,7 @@ struct TEnvironment {
 
     TKikimrRunner Kikimr;
     std::shared_ptr<TBaseTestExampleLogWriter> Writer;
-    std::vector<NStructuredLog::ILogSinkSPtr> AddSinks;
+    std::vector<std::shared_ptr<NStructuredLog::ILogSink>> AddSinks;
     bool AuditHeartbeatRegistered = false;
 
     TEnvironment() : Kikimr(TKikimrSettings().SetWithSampleTables(false)) {}
@@ -261,11 +244,13 @@ struct TEnvironment {
         std::optional<ui32> flushBatchSize = 0,
         TDuration flushTimeout = {})
         : Kikimr(TKikimrSettings().SetWithSampleTables(false)) {
-        Writer = std::make_shared<TBaseTestExampleLogWriter>(Kikimr, TEnvironment::Component, columns, flushBatchSize, flushTimeout);
+        Writer = std::make_shared<TBaseTestExampleLogWriter>(
+            Kikimr, TEnvironment::Component, TVector<std::shared_ptr<TEventLogColumn>>(columns), flushBatchSize, flushTimeout);
     }
 
     void RecreateWriter(const TVector<std::shared_ptr<TEventLogColumn>>& columns) {
-        Writer = std::make_shared<TBaseTestExampleLogWriter>(Kikimr, TEnvironment::Component, columns, 0);
+        Writer = std::make_shared<TBaseTestExampleLogWriter>(
+            Kikimr, TEnvironment::Component, TVector<std::shared_ptr<TEventLogColumn>>(columns), 0);
     }
 
     void UpdateSinks() {
@@ -355,10 +340,10 @@ Y_UNIT_TEST_SUITE(KqpOlapWriteLog) {
 
         // Fetch and check data
         env.Writer->CheckWrittenLogContent({
-            {"1u", "6u", R"("Test info message")",   R"("write_ut.cpp:348")", R"(["3"])",  "[3u]"},
-            {"2u", "5u", R"("Test notice message")", R"("write_ut.cpp:350")", R"(["7"])",   "[7u]"},
-            {"3u", "4u", R"("Test warn message")",   R"("write_ut.cpp:352")", R"(["ace"])", "#"},
-            {"4u", "3u", R"("Test error message")",  R"("write_ut.cpp:353")", R"(#)",       "#"}});
+            {"1u", "6u", R"("Test info message")",   R"("write_ut.cpp:333")", R"(["3"])",  "[3u]"},
+            {"2u", "5u", R"("Test notice message")", R"("write_ut.cpp:335")", R"(["7"])",   "[7u]"},
+            {"3u", "4u", R"("Test warn message")",   R"("write_ut.cpp:337")", R"(["ace"])", "#"},
+            {"4u", "3u", R"("Test error message")",  R"("write_ut.cpp:338")", R"(#)",       "#"}});
     }
 
     Y_UNIT_TEST(WriteVaryValues) {
@@ -608,7 +593,7 @@ Y_UNIT_TEST_SUITE(KqpOlapWriteLog) {
         // Check flushed
         UNIT_ASSERT(
             WaitCondition([&](){
-                return env.Writer->GetCurrentBatchSize() == 1;
+                return env.Writer->GetCurrentBatchSize() == 0;
             }));
         env.Writer->CheckWrittenLogContent({
             {"1u", "1u"},
@@ -655,7 +640,6 @@ Y_UNIT_TEST_SUITE(KqpOlapWriteLogUsage) {
         env.AddSinks.push_back(std::make_shared<NToColumnShard::TKqpEventLogWriter>(
             NToColumnShard::TKqpEventLogWriter::TDatabaseSettings{
                 .DatabasePath = "/Root",
-                .StoreName = "kqp_requests",
                 .TableName = "kqp_requests",
                 .FlushBatchSize = 0}));
 
@@ -693,13 +677,11 @@ Y_UNIT_TEST_SUITE(KqpOlapWriteLogUsage) {
         env.AddSinks.push_back(std::make_shared<NToColumnShard::TDataShardTliEventLogWriter>(
             NToColumnShard::TDataShardTliEventLogWriter::TDatabaseSettings{
                 .DatabasePath = "/Root",
-                .StoreName = "tli_datashard",
                 .TableName = "tli_datashard",
                 .FlushBatchSize = 0}));
         env.AddSinks.push_back(std::make_shared<NToColumnShard::TSessionTliEventLogWriter>(
             NToColumnShard::TSessionTliEventLogWriter::TDatabaseSettings{
                 .DatabasePath = "/Root",
-                .StoreName = "tli_session",
                 .TableName = "tli_session",
                 .FlushBatchSize = 0}));
         env.UpdateSinks();
@@ -728,8 +710,8 @@ Y_UNIT_TEST_SUITE(KqpOlapWriteLogUsage) {
         UNIT_ASSERT_VALUES_EQUAL(status, EStatus::ABORTED);
 
         // check written
-        env.CheckSomethingWritten("/Root/tli_datashard/tli_datashard");
-        env.CheckSomethingWritten("/Root/tli_session/tli_session");
+        env.CheckSomethingWritten("/Root/tli_datashard");
+        env.CheckSomethingWritten("/Root/tli_session");
     }
 
     void EatWholeString(NHttp::THttpIncomingRequestPtr request, const TString& data) {
@@ -784,25 +766,21 @@ Y_UNIT_TEST_SUITE(KqpOlapWriteLogUsage) {
         env.AddSinks.push_back(std::make_shared<NAudit::NToColumnShard::TSchemeShardEventLogWriter>(
             TBaseColumnShardLogWriter::TDatabaseSettings{
                 .DatabasePath = "/Root",
-                .StoreName = "audit_schemeshard",
                 .TableName = "audit_schemeshard",
                 .FlushBatchSize = 0}));
         env.AddSinks.push_back(std::make_shared<NAudit::NToColumnShard::TGrpcLoginEventLogWriter>(
             TBaseColumnShardLogWriter::TDatabaseSettings{
                 .DatabasePath = "/Root",
-                .StoreName = "audit_grpc_login",
                 .TableName = "audit_grpc_login",
                 .FlushBatchSize = 0}));
         env.AddSinks.push_back(std::make_shared<NAudit::NToColumnShard::TWebLoginEventLogWriter>(
             TBaseColumnShardLogWriter::TDatabaseSettings{
                 .DatabasePath = "/Root",
-                .StoreName = "audit_web_login",
                 .TableName = "audit_web_login",
                 .FlushBatchSize = 0}));
         env.AddSinks.push_back(std::make_shared<NAudit::NToColumnShard::TAuditServiceEventLogWriter>(
             TBaseColumnShardLogWriter::TDatabaseSettings{
                 .DatabasePath = "/Root",
-                .StoreName = "audit_service",
                 .TableName = "audit_service",
                 .FlushBatchSize = 0}));
         env.UpdateSinks();
@@ -851,10 +829,10 @@ Y_UNIT_TEST_SUITE(KqpOlapWriteLogUsage) {
         Sleep(TDuration::Seconds(3)); // Wait guaranted audit heartbeats
 
         // check
-        env.CheckSomethingWritten("/Root/audit_grpc_login/audit_grpc_login");
-        env.CheckSomethingWritten("/Root/audit_web_login/audit_web_login");
-        env.CheckSomethingWritten("/Root/audit_schemeshard/audit_schemeshard");
-        env.CheckSomethingWritten("/Root/audit_service/audit_service");
+        env.CheckSomethingWritten("/Root/audit_grpc_login");
+        env.CheckSomethingWritten("/Root/audit_web_login");
+        env.CheckSomethingWritten("/Root/audit_schemeshard");
+        env.CheckSomethingWritten("/Root/audit_service");
     }
 }
 

@@ -33,6 +33,7 @@ class UploadCoverageTest(unittest.TestCase):
         }
         for name, content in {
             **self.sources,
+            "ydb/apps/ydb/experimental/ydb/main.cpp": b"int main() {}\n",
             "ydb/public/sdk/cpp/client.cpp": b"int sdk();\n",
             "ydb/library/backup/backup.cpp": b"int backup();\n",
             "unrelated/huge.cpp": b"int unrelated();\n" * 100,
@@ -152,6 +153,7 @@ class UploadCoverageTest(unittest.TestCase):
             "ydb/apps/ydb/a\\b.cpp", "ydb/apps/ydb/control\x01.cpp",
             str(self.directory / "outside.cpp"), "ydb/apps/ydb/missing.cpp",
             "ydb/apps/ydb/untracked.cpp", "ydb/apps/ydb",
+            "ydb/apps/ydb/experimental/ydb/main.cpp",
             "ydb/public/sdk/cpp/client.cpp", "ydb/library/backup/backup.cpp",
             "unrelated/huge.cpp", ".agents/private.txt",
         ]

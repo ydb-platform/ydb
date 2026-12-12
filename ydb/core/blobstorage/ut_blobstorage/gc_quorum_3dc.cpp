@@ -28,7 +28,6 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
         const ui32 groupId = env.GetGroups().front();
         auto info = env.GetGroupInfo(groupId);
         auto& topology = info->GetTopology();
-        auto& checker = topology.GetQuorumChecker();
 
         std::unordered_map<ui32, TActorId> edgeActors;
         auto getEdgeActor = [&](ui32 nodeId) {
@@ -162,8 +161,8 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
                 if (currentMap.count(id)) {
                     UNIT_ASSERT_EQUAL(currentMap[id], partMap[id]); // blob is still inplace
                 } else {
-                    UNIT_ASSERT(!checker.CheckQuorumForGroup(prev));
-                    UNIT_ASSERT(checker.CheckQuorumForGroup(collected));
+                    UNIT_ASSERT(!TBlobStorageGroupInfo::CheckGeometryQuorumForGroup(prev));
+                    UNIT_ASSERT(TBlobStorageGroupInfo::CheckGeometryQuorumForGroup(collected));
                     Cerr << "empty@ " << i <<  " " << j << Endl;
                 }
             }

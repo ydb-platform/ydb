@@ -82,9 +82,12 @@ public:
     }
 
 protected:
+    void OnEmptyScan() override {
+        ProceedToScan();
+    }
+
     void ProceedToScan() override {
         TBase::Become(&TAuthScanBase::StateScan);
-
         //NOTE: here is the earliest point when Base::DatabaseOwner is already set
         bool isClusterAdmin = IsAdministrator(AppData(), UserToken.Get());
         bool isDatabaseAdmin = (AppData()->FeatureFlags.GetEnableDatabaseAdmin() && IsDatabaseAdministrator(UserToken.Get(), TBase::DatabaseOwner));
@@ -99,6 +102,10 @@ protected:
 
         if (RequireUserAdministratorAccess && !isAdmin) {
             TBase::ReplyErrorAndDie(Ydb::StatusIds::UNAUTHORIZED, TStringBuilder() << "Administrator access is required");
+            return;
+        }
+
+        if (TBase::FinishIfEmpty()) {
             return;
         }
 

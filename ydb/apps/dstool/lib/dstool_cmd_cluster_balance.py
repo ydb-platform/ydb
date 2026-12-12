@@ -37,7 +37,10 @@ class Constants:
 
 
 def add_options(p):
-    p.add_argument('--max-replicating-pdisks', type=int, help='Limit number of maximum replicating PDisks in the cluster')
+    p.add_argument(
+        '--max-replicating-pdisks', type=int,
+        help='Wait when the number of replicating PDisks exceeds this limit. Counts only the selected --pdisk-type when set.',
+    )
     p.add_argument('--only-from-overpopulated-pdisks', action='store_true', help='Move vdisks out only from pdisks with over expected slot count')
     p.add_argument(
         '--sort-by',
@@ -237,6 +240,8 @@ class BalancingStrategy(IBalancingStrategy):
 
         if self.args.max_replicating_pdisks is not None:
             replicating_pdisks = self.cluster_info.list_replicating_pdisks()
+            if self.args.pdisk_type is not None:
+                replicating_pdisks = replicating_pdisks & self.selected_pdisks
             if len(replicating_pdisks) > self.args.max_replicating_pdisks:
                 over_replication_count = len(replicating_pdisks) - self.args.max_replicating_pdisks
                 common.print_if_not_quiet(self.args, f'Waiting for {over_replication_count} pdisks to finish replication...', sys.stdout)
@@ -406,11 +411,18 @@ class VSlotBalancingStrategy(BalancingStrategy):
 class SpaceRatioBalancingStrategy(BalancingStrategy):
     def __init__(self, args, cluster_info, groups_info):
         super().__init__(args, cluster_info, groups_info)
+        self.donor_allocated_size_by_pdisk = defaultdict(int)
+        for vslot in cluster_info.base_config.VSlot:
+            for donor in vslot.Donors:
+                pdisk_id = common.get_pdisk_id(donor.VSlotId)
+                self.donor_allocated_size_by_pdisk[pdisk_id] += donor.VDiskMetrics.AllocatedSize
 
     def order_candidate_vslots(self, candidate_vslots):
         pdisks = {
             pdisk_id: {
-                "FreeSpaceRatio": float(pdisk.PDiskMetrics.AvailableSize) / float(pdisk.PDiskMetrics.TotalSize),
+                "FreeSpaceRatio": (
+                    pdisk.PDiskMetrics.AvailableSize + self.donor_allocated_size_by_pdisk.get(pdisk_id, 0)
+                ) / pdisk.PDiskMetrics.TotalSize,
                 "CandidateVSlots": [],
             }
             for pdisk_id, pdisk in self.cluster_info.pdisk_map.items()

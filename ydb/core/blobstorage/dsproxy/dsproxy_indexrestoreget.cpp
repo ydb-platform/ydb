@@ -46,18 +46,17 @@ class TBlobStorageGroupIndexRestoreGetRequest : public TBlobStorageGroupRequestA
         }
 
         void Finish(TEvBlobStorage::TEvGetResult::TResponse& r, const TBlobStorageGroupInfo& info) const {
-            const auto mirror = TMirror3dcWriteQuorumChecker::TryCreate(info, r.Id.Hash());
+            const auto& topology = info.GetTopology();
             using TDisks = TBlobStorageGroupInfo::TSubgroupVDisks;
             const auto canCompleteGCWithout = [&](const TDisks& missing) {
-                return mirror ? mirror->CheckFailModelForSubgroup(missing)
-                    : info.GetQuorumChecker().CheckFailModelForSubgroup(missing);
+                return info.CheckFailureModelForSubgroup(r.Id.Hash(), missing);
             };
-            if (canCompleteGCWithout(~TDisks::CreateFromMask(&info.GetTopology(), DoNotKeep))) {
+            if (canCompleteGCWithout(~TDisks::CreateFromMask(&topology, DoNotKeep))) {
                 r.Status = NKikimrProto::OK;
                 r.DoNotKeep = true;
             } else if (Expected && ReleasedOrEmpty == Expected) {
                 r.Status = NKikimrProto::NODATA;
-            } else if (Keep && !canCompleteGCWithout(TDisks::CreateFromMask(&info.GetTopology(), Keep))) {
+            } else if (Keep && !canCompleteGCWithout(TDisks::CreateFromMask(&topology, Keep))) {
                 // Every GC quorum intersects these Keep replies.
                 r.Status = NKikimrProto::OK;
                 r.Keep = true;
@@ -369,9 +368,9 @@ public:
             << " ForceBlockTabletId# " << (ForceBlockTabletData ? ToString(ForceBlockTabletData->Id) : "")
             << " ForceBlockTabletGeneration# " << (ForceBlockTabletData ? ToString(ForceBlockTabletData->Generation) : ""));
 
-        using EQuorum = TGroupQuorumTracker::EQuorum;
+        using EQuorum = TBlobStorageGroupInfo::EQuorum;
         const EQuorum quorum = ForceBlockTabletData && ForceBlockTabletData->Generation
-            ? EQuorum::Startup : EQuorum::Read;
+            ? EQuorum::ReadWrite : EQuorum::Read;
         for (const auto& vdisk : Info->GetVDisks()) {
             auto vd = Info->GetVDiskId(vdisk.OrderNumber);
             if (!Info->IsFailRealmReadable(vd.FailRealm) && (FlagVotes.empty() || !Info->IsWriteTargetRealm(vd.FailRealm))) {

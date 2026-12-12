@@ -5,6 +5,8 @@
 
 namespace NKikimr::NFormats {
 
+bool ReadJsonWithFullPrecision(TStringBuf body, NJson::TJsonCallbacks& parser);
+
 NJson::TJsonWriterConfig DefaultJsonWriterConfig();
 NJson::TJsonReaderConfig DefaultJsonReaderConfig();
 

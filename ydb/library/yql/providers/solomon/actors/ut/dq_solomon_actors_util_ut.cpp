@@ -16,7 +16,7 @@ const TInstant EXPECTED_INSTANT = TInstant::Days(DATE_DAYS);
 
 TString EncodeOnePoint(NUdf::TDataTypeId timestampType, NUdf::TUnboxedValuePod timestamp, bool cloudFormat) {
     TScopedAlloc alloc(__LOCATION__);
-    TMemoryUsageInfo memInfo("TMetricsEncoderTimestampTest");
+    TMemoryUsageHolder memInfo("TMetricsEncoderTimestampTest");
     THolderFactory holderFactory(alloc.Ref(), memInfo);
 
     NSo::NProto::TDqSolomonShardScheme scheme;

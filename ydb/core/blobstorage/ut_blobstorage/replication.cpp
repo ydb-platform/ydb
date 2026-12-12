@@ -242,7 +242,7 @@ TString DoTestCase(TBlobStorageGroupType::EErasureSpecies erasure, const std::ve
 
     const NKikimrProto::EReplyStatus status = checkBlob();
     log << "checkBlob status# " << NKikimrProto::EReplyStatus_Name(status) << Endl;
-    if (groupInfo->GetQuorumChecker().CheckFailModelForGroup(err)) {
+    if (TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(err)) {
         Y_ABORT_UNLESS(status == NKikimrProto::OK);
     } else {
         Y_ABORT_UNLESS(status == NKikimrProto::ERROR || status == NKikimrProto::OK);

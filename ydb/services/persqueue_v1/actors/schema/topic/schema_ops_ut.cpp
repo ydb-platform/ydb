@@ -919,20 +919,26 @@ Y_UNIT_TEST(ReplicationConsumerAttributeLifecycle) {
     check("user");
     request.clear_alter_consumers();
 
-    // The attribute can name a consumer added in the same request.
+    // The attribute can name a consumer added in the same request when the previous one is dropped.
+    request.add_drop_consumers("user");
     request.add_add_consumers()->set_name("next");
     (*request.mutable_alter_attributes())[attribute] = "next";
     alter(request);
     check("next");
+    request.clear_drop_consumers();
     request.clear_add_consumers();
 
     (*request.mutable_alter_attributes())[attribute] = "";
     alter(request);
     check("");
 
+    request.add_drop_consumers("next");
+    request.add_add_consumers()->set_name("user");
     (*request.mutable_alter_attributes())[attribute] = "user";
     alter(request);
     check("user");
+    request.clear_drop_consumers();
+    request.clear_add_consumers();
 
     // Dropping and recreating the name must not restore the old designation.
     request.clear_alter_attributes();
@@ -943,13 +949,42 @@ Y_UNIT_TEST(ReplicationConsumerAttributeLifecycle) {
     request.clear_drop_consumers();
     request.clear_add_consumers();
 
+    request.add_drop_consumers("user");
+    request.add_add_consumers()->set_name("next");
     (*request.mutable_alter_attributes())[attribute] = "next";
     alter(request);
     check("next");
+    request.clear_drop_consumers();
+    request.clear_add_consumers();
     request.clear_alter_attributes();
     request.add_drop_consumers("next");
     alter(request);
     check("");
+}
+
+Y_UNIT_TEST(SecondReplicationConsumerIsRejected) {
+    auto setup = CreateSetup();
+    auto& runtime = setup->GetRuntime();
+    const TString path = "/Root/second_replication_consumer";
+    const TString attribute = "_ydb_replication_consumer";
+
+    auto createRequest = MakeCreateTopicRequest(path);
+    (*createRequest.mutable_attributes())[attribute] = "user";
+    AssertStatus(DoActorRequest<Ydb::Topic::CreateTopicRequest, Ydb::Topic::CreateTopicResponse>(
+        runtime, createRequest, CreateCreateTopicActor, path), Ydb::StatusIds::SUCCESS);
+
+    Ydb::Topic::AlterTopicRequest request;
+    request.set_path(path);
+    request.add_add_consumers()->set_name("next");
+    (*request.mutable_alter_attributes())[attribute] = "next";
+    AssertStatus(DoActorRequest<Ydb::Topic::AlterTopicRequest, Ydb::Topic::AlterTopicResponse>(
+        runtime, request, CreateAlterTopicActor, path), Ydb::StatusIds::PRECONDITION_FAILED,
+        "Topic already has a replication consumer");
+
+    const auto config = DescribeTabletConfig(runtime, path, "/Root", true);
+    const auto* user = NPQ::GetConsumer(config, "user");
+    UNIT_ASSERT(user && user->GetType() == NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION);
+    UNIT_ASSERT(!NPQ::GetConsumer(config, "next"));
 }
 
 Y_UNIT_TEST(ReplicationConsumerAttributeValidation) {

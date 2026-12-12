@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -eu
 
-VERSION="16.14"
+VERSION="16.16"
 
 errexit() {
     echo $1

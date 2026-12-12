@@ -121,7 +121,8 @@ namespace NKikimr {
                     // keeper to dispose of the whole disk sync log. CommitRecord.CommitChunks
                     // holds all chunks we have managed to write during this commit.
                     YDB_LOG_NOTICE_CTX_COMP(ctx, NKikimrServices::BS_VDISK_OTHER, VDISKP(SlCtx->VCtx->VDiskLogPrefix, "COMMITTER: OUT_OF_SPACE on chunk write, disposing disk sync log; %s", ev->Get()->ToString().data()));
-                    ctx.Send(NotifyID, new TEvSyncLogDiskOutOfSpace(std::move(CommitRecord.CommitChunks)));
+                    ctx.Send(NotifyID, new TEvSyncLogDiskOutOfSpace(std::move(CommitRecord.CommitChunks),
+                        std::move(CommitRecord.DeleteChunks)));
                     Die(ctx);
                     return;
                 }

@@ -222,6 +222,19 @@ bool ChangefeedSettingsEntry(const TRule_changefeed_settings_entry& node, TSqlEx
             return false;
         }
         settings.Format = exprNode;
+    } else if (to_lower(id.Name) == "compression") {
+        if (!exprNode->IsLiteral() || exprNode->GetLiteralType() != "String") {
+            ctx.Context().Error() << "Literal of String type is expected for " << id.Name;
+            return false;
+        }
+
+        settings.Compression = exprNode;
+    } else if (to_lower(id.Name) == "compression_level") {
+        if (!exprNode->IsIntegerLiteral()) {
+            ctx.Context().Error() << "Literal of integer type is expected for " << id.Name;
+            return false;
+        }
+        settings.CompressionLevel = exprNode;
     } else if (to_lower(id.Name) == "initial_scan") {
         if (!exprNode->IsLiteral() || exprNode->GetLiteralType() != "Bool") {
             ctx.Context().Error() << "Literal of Bool type is expected for " << id.Name;
@@ -2272,7 +2285,7 @@ TNodeResult TSqlExpression::YqlXorSubExpr(
 
     if (alt.HasBlock3()) {
         Token(alt.GetBlock3().GetToken1());
-        return UnsupportedYqlSelect(Ctx_, "COMPACT");
+        Ctx_.IncrementMonCounter("sql_features", "IsCompactHint");
     }
 
     TNodeResult rhs = [&]() {
@@ -2289,9 +2302,12 @@ TNodeResult TSqlExpression::YqlXorSubExpr(
 
     TNodePtr expr;
     if (auto source = GetYqlSource(*rhs)) {
-        expr = BuildYqlInSubquery(std::move(source), std::move(lhs));
+        expr = BuildYqlInSubquery(std::move(source), std::move(lhs), alt.HasBlock3());
     } else {
         TNodePtr hints = BuildTuple(Ctx_.Pos(), {});
+        if (alt.HasBlock3()) {
+            hints = BuildTuple(Ctx_.Pos(), {BuildTuple(Ctx_.Pos(), {BuildQuotedAtom(Ctx_.Pos(), "isCompact")})});
+        }
         TVector<TNodePtr> args = {
             std::move(lhs),
             std::move(*rhs),

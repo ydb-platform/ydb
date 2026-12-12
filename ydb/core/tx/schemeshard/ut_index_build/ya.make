@@ -29,6 +29,7 @@ SRCS(
     ut_index_build_info.cpp
     ut_index_shadow_data_repair.cpp
     ut_json_index_build.cpp
+    ut_tiering_index.cpp
     ut_vector_index_build.cpp
 )
 

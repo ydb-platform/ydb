@@ -1,6 +1,7 @@
 #pragma once
 
 #include <util/generic/ptr.h>
+#include <util/generic/yexception.h>
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/tx/data_events/events.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
@@ -15,6 +16,8 @@ namespace NKqp {
 // O(1) ShardId-to-partition index over a resolved partitioning (kqp_shard_meta.h).
 // Only referenced (by reference) here to keep this header's dependency graph light.
 class TShardPartitionIndex;
+
+class TDataShardRowTooLarge : public yexception {};
 
 using TRowsRef = TConstArrayRef<TConstArrayRef<TCell>>;
 
@@ -107,11 +110,19 @@ IDataBatchProjectionPtr CreateFulltextTokenizeProjection(
     TConstArrayRef<ui32> indexes,
     std::shared_ptr<NKikimr::NMiniKQL::TScopedAlloc> alloc);
 
-std::vector<ui32> GetIndexes(
-    const TConstArrayRef<NKikimrKqp::TKqpColumnMetadataProto> inputColumns,
-    const TConstArrayRef<NKikimrKqp::TKqpColumnMetadataProto> additionalInputColumns,
-    const TConstArrayRef<NKikimrKqp::TKqpColumnMetadataProto> outputColumns,
-    const bool preferAdditionalInputColumns);
+// Borrows column names from the sink settings for the duration of task construction.
+class TWriteColumnMapping {
+public:
+    using TColumns = TConstArrayRef<NKikimrKqp::TKqpColumnMetadataProto>;
+
+    TWriteColumnMapping(TColumns input, TColumns lookup);
+    ui32 CountLocalDefaults(const THashSet<TStringBuf>& defaultColumns, TColumns output) const;
+    std::vector<ui32> GetIndexes(TColumns output, bool preferLookup) const;
+
+private:
+    THashMap<TStringBuf, ui32> Input;
+    THashMap<TStringBuf, ui32> Lookup;
+};
 
 bool IsEqual(
     TConstArrayRef<TCell> cells,
@@ -119,19 +130,33 @@ bool IsEqual(
     const std::vector<ui32>& oldIndexes,
     TConstArrayRef<NScheme::TTypeInfo> types);
 
-std::vector<TConstArrayRef<TCell>> GetRows(
-    const NKikimr::NKqp::IDataBatchPtr& batch,
-    const size_t offset = 0);
+// The view and its cells are borrowed from the row batch.
+TRowsRef GetRows(const IDataBatchPtr& batch);
+
+// Retry a rejected row in the same batch. After a successful drain the cursor is ready for the next batch.
+class TReturningRowsCursor {
+public:
+    template<class TConsumer>
+    bool Consume(const IDataBatchPtr& batch, TConsumer&& consumer) {
+        const auto rows = GetRows(batch);
+        while (Row < rows.size()) {
+            if (!consumer(rows[Row])) {
+                return false;
+            }
+            ++Row;
+        }
+        Row = 0;
+        return true;
+    }
+
+private:
+    size_t Row = 0;
+};
 
 std::vector<TConstArrayRef<TCell>> CutColumns(
     const std::vector<TConstArrayRef<TCell>>& rows, const ui32 columnsCount);
 
 std::vector<ui32> BuildDefaultMap(
-    const THashSet<TStringBuf>& defaultColumns,
-    const TConstArrayRef<NKikimrKqp::TKqpColumnMetadataProto> inputColumns,
-    const TConstArrayRef<NKikimrKqp::TKqpColumnMetadataProto> lookupColumns);
-
-ui32 CountLocalDefaults(
     const THashSet<TStringBuf>& defaultColumns,
     const TConstArrayRef<NKikimrKqp::TKqpColumnMetadataProto> inputColumns,
     const TConstArrayRef<NKikimrKqp::TKqpColumnMetadataProto> lookupColumns);
@@ -188,17 +213,13 @@ public:
     // re-routed to the shards now covering their key ranges.
     virtual TVector<ui64> GetDeletedShards() const = 0;
 
-    // Re-route the pending batches of shards removed by a split/merge to the shards
-    // now covering their key ranges, preserving the original WriteSeqNum and setting
-    // OriginalShard on the batches. coveringTargets maps every deleted shard to the
-    // shards now covering its key range (computed by the write actor from the removed
-    // shard's metadata): under the WriteSeqNum protocol a covering target that
-    // receives no rows still gets an empty batch carrying the chain position, so the
-    // datashard validates/advances the transferred ancestor chain on it and its
-    // commit-time prepare carries fresh echo locks. Only row-table (DataShard)
-    // controllers with EnableWriteSeqNum or Inconsistent; the caller must gate this.
-    virtual void ReRouteShards(TVector<ui64>&& deletedShards,
-        const TVector<std::pair<ui64, TVector<ui64>>>& coveringTargets) = 0;
+    // Re-route complete queues of removed shards, preserving each source's FIFO.
+    // With EnableWriteSeqNum, also preserve WSN and fragment ranges, append the
+    // previous destination to Ancestors, and place ancestors before current writes.
+    // Empty fragments go to every partition intersecting the fragment range.
+    // Without EnableWriteSeqNum, only non-empty row fragments are re-routed.
+    // Only row-table controllers with EnableWriteSeqNum or Inconsistent.
+    virtual void ReRouteShards(TVector<ui64>&& deletedShards) = 0;
 
     // Register empty shard records for the given shards so they receive covering
     // messages (prepare) at commit time. Used for split/merge covering shards that
@@ -209,10 +230,7 @@ public:
 
     using TWriteToken = ui64;
 
-    // Data ordering invariant:
-    // For two writes A and B:
-    // A happend before B <=> Close(A) happend before Open(B) otherwise Priority(A) < Priority(B).
-
+    // Tokens can open before routing is resolved. The caller schedules Write calls in effect order.
     virtual void Open(
         const TWriteToken token,
         const TTableId TableId,
@@ -220,7 +238,6 @@ public:
         TVector<NKikimrKqp::TKqpColumnMetadataProto>&& keyColumns,
         TVector<NKikimrKqp::TKqpColumnMetadataProto>&& inputColumns,
         const ui32 defaultColumnsCount,
-        const i64 priority,
         // MvccSnapshot of the operation that opened this write token. Each write
         // token belongs to exactly one operation, so the snapshot travels with it.
         const std::optional<NKikimrDataEvents::TMvccSnapshot>& mvccSnapshot) = 0;
@@ -252,7 +269,12 @@ public:
         // QuerySpanId of the batch that triggered this shard update (for TLI attribution).
         ui64 QuerySpanId = 0;
     };
-    virtual void ForEachPendingShard(std::function<void(const TPendingShardInfo&)>&& callback) const = 0;
+    // Explicit and memory-pressure flushes select the current batches for size-limited delivery.
+    // Commit leaves new batches unrestricted and lets any previously selected flush finish.
+    virtual TVector<ui64> StartFlush(bool limitPayload) = 0;
+    // With a payload limit, return ready shards with previously selected batches
+    // or their rerouted fragments. With a zero limit, return all ready shards.
+    virtual TVector<ui64> GetPendingFlushShards() const = 0;
     virtual std::vector<TPendingShardInfo> ExtractShardUpdates() = 0;
 
     virtual ui64 GetShardsCount() const = 0;
@@ -266,7 +288,9 @@ public:
         bool IsFinal = false;
         ui64 SendAttempts = 0;
         ui64 NextOverloadSeqNo = 0;
+        bool WaitingForResolve = false;
     };
+    // Queued batches have no message metadata until selected for a write.
     virtual std::optional<TMessageMetadata> GetMessageMetadata(ui64 shardId) = 0;
 
     virtual TMessageMetadata PrepareMessageMetadata(ui64 shardId) = 0;
@@ -282,18 +306,24 @@ public:
 
     struct TMessageAcknowledgedResult {
         ui64 DataSize = 0;
-        bool IsShardEmpty = 0;
+        bool IsShardEmpty = false;
+        bool AllShardQueuesEmpty = false;
+        // True if this shard needs another ordinary WRITE for the current size-limited flush.
+        // Always false when the payload limit is zero.
+        bool HasNextData = false;
     };
 
     virtual TMessageAcknowledgedResult OnMessageAcknowledged(ui64 shardId, ui64 cookie) = 0;
     virtual void OnMessageSent(ui64 shardId, ui64 cookie) = 0;
 
     virtual void ResetRetries(ui64 shardId, ui64 cookie) = 0;
+    virtual void DeferRetryUntilResolve(ui64 shardId) = 0;
 
     virtual i64 GetMemory() const = 0;
 
     virtual bool IsAllWritesClosed() const = 0;
     virtual bool IsAllWritesFinished() const = 0;
+    virtual bool HasInFlightBatches() const = 0;
 
     virtual bool IsReady() const = 0;
     virtual bool IsEmpty() const = 0;
@@ -305,6 +335,7 @@ using IShardedWriteControllerPtr = TIntrusivePtr<IShardedWriteController>;
 struct TShardedWriteControllerSettings {
     i64 MemoryLimitTotal = 0;
     i64 ColumnShardMaxOperationBytes = 0;
+    ui64 DataShardMaxWritePayloadBytes = 0;
     bool Inconsistent = false;
     bool EnableWriteSeqNum = false;
     ui64 WriterIndex = 0;

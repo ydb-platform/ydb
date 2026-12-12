@@ -2,7 +2,8 @@
 
 #include "base_event_log_writer.h"
 
-#include <ydb/core/protos/flat_scheme_op.pb.h>
+#include <ydb/core/grpc_services/local_rpc/local_rpc.h>
+#include <ydb/public/api/protos/ydb_query.pb.h>
 
 #include <contrib/libs/apache/arrow/cpp/src/arrow/type_fwd.h>
 
@@ -10,11 +11,13 @@
 
 namespace NKikimr::NKqp {
 
-class TKikimrRunner;
-
 namespace NEventLog {
 
+class TRetryWriteBatchActor;
+
 class TBaseColumnShardLogWriter : public TBaseEventLogWriter {
+    friend class TRetryWriteBatchActor;
+
 public:
     static TStringBuf GetSinkDestinationName() {
         return "local-db";
@@ -22,10 +25,8 @@ public:
 
     struct TDatabaseSettings {
         TString DatabasePath;
-        TString StoreName;
         TString TableName;
-        ui32 StoreShardsCount = 5;
-        ui32 TableShardsCount = 5;
+        ui32 TableShardsCount = 64;
         TDuration FlushTimeout;
         std::optional<ui32> FlushBatchSize;
 
@@ -33,14 +34,12 @@ public:
         ui8 MaxWriteAttempts = 10;
         ui8 MaxActiveWrites = 10;
         TDuration TryCreateTimeout;
-
-        NKikimrSchemeOp::TColumnTableSharding::THashSharding::EHashFunction ShardingMethod =
-            NKikimrSchemeOp::TColumnTableSharding::THashSharding::HASH_FUNCTION_CONSISTENCY_64;
+        TDuration WriteRetryTimeout = TDuration::Seconds(1);
     };
 
     TBaseColumnShardLogWriter(
         TDatabaseSettings settings,
-        TVector<std::shared_ptr<TEventLogColumn>> columns,
+        TVector<std::shared_ptr<TEventLogColumn>>&& columns,
         TFilterFunction filter);
 
     const TDatabaseSettings& GetDatabaseSettings() const {
@@ -50,18 +49,17 @@ public:
     void Write(const NActors::NStructuredLog::TLogMessage&) override;
 
 protected:
-    TString GetCreateStoreQuery();
     TString GetCreateTableQuery();
-
-    TString GetStorePath() const;
     TString GetTablePath() const;
 
-    void CreateSession();
-    void ExecuteSchemeQuery(const TString& sessionId, const TString& query, std::function<void()> handle);
-    void CreateStorage(const TString& sessionId);
-    void CreateTable(const TString& sessionId);
+    void ExecuteQuery(const TString& query, std::function<void()> onSuccess);
+    void ReadExecuteQueryStream(
+        NRpcService::TStreamReadProcessorPtr<Ydb::Query::ExecuteQueryResponsePart> stream,
+        const TString& query,
+        std::function<void()> onSuccess);
+    void CreateTable();
     void CreateOrUpdateStorage() override;
-    void SetTryCreateAgainState();
+    void SetTryCreateAgainState(bool nextAttempt=true);
     void SetCreateErrorState();
 
     void WriteBatch(std::shared_ptr<arrow::RecordBatch> batch) override;
@@ -74,15 +72,49 @@ protected:
     std::atomic<unsigned> ActiveWriteCount{0};
     void ProcessWriteBatch(const TWriteBatch& batch);
 
+    static TDatabaseSettings ValidateSettings(TDatabaseSettings settings);
+
     const TDatabaseSettings Settings;
+private:
+    struct TValidatedSettingsTag {};
+
+    TBaseColumnShardLogWriter(
+        TDatabaseSettings settings,
+        TVector<std::shared_ptr<TEventLogColumn>>&& columns,
+        TFilterFunction filter,
+        TValidatedSettingsTag);
 };
 
 template <typename TLogClass>
 class TColumnShardLogWriter : public TBaseColumnShardLogWriter {
 public:
     TColumnShardLogWriter(TDatabaseSettings settings) :
-        TBaseColumnShardLogWriter(settings, TLogClass::GetColumns(), TLogClass::CreateFilter())
+        TBaseColumnShardLogWriter(settings, std::move(TLogClass::GetColumns()), std::move(TLogClass::CreateFilter()))
     {}
+};
+
+class TRetryWriteBatchActor : public NActors::TActorBootstrapped<TRetryWriteBatchActor> {
+public:
+    TRetryWriteBatchActor(
+        std::shared_ptr<TBaseColumnShardLogWriter> writer,
+        TDuration retryTimeout,
+        TBaseColumnShardLogWriter::TWriteBatch writeBatch);
+
+    void Bootstrap();
+
+    STFUNC(StateWork) {
+        switch (ev->GetTypeRewrite()) {
+            HFunc(NActors::TEvents::TEvWakeup, HandleWakeup);
+        }
+    }
+
+private:
+    void HandleWakeup(NActors::TEvents::TEvWakeup::TPtr&, const NActors::TActorContext&);
+    void RetryWrite();
+
+    const std::shared_ptr<TBaseColumnShardLogWriter> Writer;
+    const TDuration RetryTimeout;
+    const TBaseColumnShardLogWriter::TWriteBatch WriteBatch;
 };
 
 } // namespace NEventLog

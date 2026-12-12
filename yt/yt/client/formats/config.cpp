@@ -344,6 +344,8 @@ void TSkiffFormatConfig::Register(TRegistrar registrar)
 {
     registrar.Parameter("skiff_schema_registry", &TThis::SkiffSchemaRegistry)
         .Default();
+    registrar.Parameter("avro_schema_registry", &TThis::AvroSchemaRegistry)
+        .Default();
     registrar.Parameter("table_skiff_schemas", &TThis::TableSkiffSchemas);
 
     registrar.Parameter("override_intermediate_table_schema", &TThis::OverrideIntermediateTableSchema)

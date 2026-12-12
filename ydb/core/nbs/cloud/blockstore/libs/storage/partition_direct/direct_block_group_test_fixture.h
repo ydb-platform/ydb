@@ -110,6 +110,11 @@ struct TDBGFixture: public NTransport::NTestLib::TStorageTransportTestFixture
     static void CompleteConnectionsAndListPBuffers(
         const std::shared_ptr<TDirectBlockGroup>& dbg);
 
+    // Handles a BLOCKED reply of the host as the DBG does.
+    static void HandleBlockedGeneration(
+        const std::shared_ptr<TDirectBlockGroup>& dbg,
+        THostIndex hostIndex);
+
     // Waits until the vchunk has restored its dirty map.
     void WaitDirtyMapReady(
         const TExecutorPtr& executor,

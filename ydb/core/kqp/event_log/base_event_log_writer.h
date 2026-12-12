@@ -4,15 +4,16 @@
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
+#include <ydb/library/actors/core/log.h>
 #include <ydb/library/actors/struct_log/log_sink.h>
 
 #include <contrib/libs/apache/arrow/cpp/src/arrow/type_fwd.h>
 
 #include <util/datetime/base.h>
-#include <util/system/mutex.h>
 
 #include <functional>
 #include <memory>
+#include <mutex>
 
 namespace NKikimr::NKqp::NEventLog {
 
@@ -21,7 +22,7 @@ class TBaseEventLogWriter : public NActors::NStructuredLog::ILogSink,
 public:
     using TFilterFunction = std::function<bool(const NActors::NStructuredLog::TLogMessage&)>;
 
-    TBaseEventLogWriter(TVector<std::shared_ptr<TEventLogColumn>> columns,
+    TBaseEventLogWriter(TVector<std::shared_ptr<TEventLogColumn>>&& columns,
         ui32 maxBatchSize,
         const TDuration& flushInterval,
         TFilterFunction filter);
@@ -34,12 +35,20 @@ public:
 
     void Stop() override {
         State.store(TState(TStateKind::Stop));
+
+        std::lock_guard<std::recursive_mutex> guard(BatchMutex);
+        if (CurrentBatchSize != 0 || DropRecordCount.load() !=0 ) {
+            DropRecordCount += CurrentBatchSize;
+            YDB_LOG_ERROR_COMP(KQP_COLUMNSHARD_LOG, "Event writer stoped and drop pending records",
+                {"count", DropRecordCount.load()});
+        }
     }
 
     virtual void Flush();
 
     unsigned GetCurrentBatchSize() const {
-        return CurrentBatchSize.load();
+        std::lock_guard<std::recursive_mutex> guard(BatchMutex);
+        return CurrentBatchSize;
     }
 
     enum class TStateKind : std::uint8_t {
@@ -59,12 +68,20 @@ public:
         return GetStateKind() != TStateKind::Stop;
     };
 
+private:
+    static inline char HexDigit(unsigned char value) {
+        return static_cast<char>(value < 10 ? '0' + value : 'a' + value - 10);
+    }
+
+    static TString ConvertToUTF8(const TString& value);
+
 protected:
     virtual void CreateOrUpdateStorage() = 0;
     virtual void WriteBatch(std::shared_ptr<arrow::RecordBatch> batch) = 0;
 
-    std::shared_ptr<arrow::Schema> GetArrowSchema() const;
     std::shared_ptr<arrow::RecordBatch> CreateCurrentBatch();
+
+    void ResetColumns();
 
     const TVector<std::shared_ptr<TEventLogColumn>> Columns;
     const ui32 MaxBatchSize;
@@ -75,16 +92,17 @@ protected:
 
     struct TState {
         TStateKind Kind {TStateKind::Started};
-        std::uint8_t CreateAttempCount{5};
+        std::uint8_t CreateAttemptCount{5};
 
         TState() = default;
         TState(TStateKind kind): Kind(kind) {};
     };
     std::atomic<TState> State {TState(TStateKind::Started)};
-    std::atomic<unsigned> CurrentBatchSize {0};
+    unsigned CurrentBatchSize {0};
     bool CheckFlushActorCreate {true};
-    TMutex BatchMutex;  // Lock access to current batch
+    mutable std::recursive_mutex BatchMutex;
 
+    std::atomic<ui64> DropRecordCount{0};
 };
 
 class TBaseEventLogAutoFlushActor : public NActors::TActorBootstrapped<TBaseEventLogAutoFlushActor> {

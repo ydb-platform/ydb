@@ -3,7 +3,6 @@
 #include "transactions/tx_finish_async.h"
 
 #include <ydb/core/tx/columnshard/columnshard_impl.h>
-#include <ydb/core/tx/columnshard/subscriber/events/tx_completed/event.h>
 
 #include <ydb/library/actors/struct_log/log_stack.h>
 
@@ -13,6 +12,7 @@ namespace NKikimr::NColumnShard {
 
 TTxController::TTxController(TColumnShard& owner)
     : Owner(owner)
+    , SnapshotOrdering(owner.GetSnapshotOrdering())
     , Counters(owner.Counters.GetCSCounters().TxProgress)
 {
 }
@@ -21,14 +21,10 @@ bool TTxController::HaveOutdatedTxs() const {
     if (DeadlineQueue.empty()) {
         return false;
     }
-    ui64 step = Owner.GetOutdatedStep();
+    ui64 step = SnapshotOrdering.GetMaxObservedStep();
     auto it = DeadlineQueue.begin();
     // Return true if the first transaction has no chance to be planned
     return it->Step <= step;
-}
-
-ui64 TTxController::GetAllowedStep() const {
-    return Max(Owner.GetOutdatedStep() + 1, TAppData::TimeProvider->Now().MilliSeconds());
 }
 
 ui64 TTxController::GetMemoryUsage() const {
@@ -36,13 +32,12 @@ ui64 TTxController::GetMemoryUsage() const {
            DeadlineQueue.size() * sizeof(TPlanQueueItem) + (PlanQueue.size() + RunningQueue.size()) * sizeof(TPlanQueueItem);
 }
 
-TTxController::TPlanQueueItem TTxController::GetFrontTx() const {
+std::optional<NOlap::TSnapshot> TTxController::GetFirstPlannedTx() const {
     if (!RunningQueue.empty()) {
-        return TPlanQueueItem(RunningQueue.begin()->Step, RunningQueue.begin()->TxId);
-    } else if (!PlanQueue.empty()) {
-        return TPlanQueueItem(PlanQueue.begin()->Step, PlanQueue.begin()->TxId);
+        const auto& first = *RunningQueue.begin();
+        return NOlap::TSnapshot(first.Step, first.TxId);
     }
-    return TPlanQueueItem(Owner.LastPlannedStep, 0);
+    return GetNextTxToExecute();
 }
 
 bool TTxController::Load(NTabletFlatExecutor::TTransactionContext& txc) {
@@ -71,13 +66,11 @@ bool TTxController::Load(NTabletFlatExecutor::TTransactionContext& txc) {
             txInfo.MinStep = txInfo.MaxStep - MaxCommitTxDelay.MilliSeconds();
             ++countWithDeadline;
         } else if (txOperator->TxWithDeadline()) {
-            txInfo.MinStep = GetAllowedStep();
+            txInfo.MinStep = SnapshotOrdering.GetMinStepForTxProposal();
             txInfo.MaxStep = txInfo.MinStep + MaxCommitTxDelay.MilliSeconds();
             ++countOverrideDeadline;
         } else {
-            // For transactions without deadline (e.g., schema transactions),
-            // use GetAllowedStep() to ensure MinStep is not zero after restart
-            txInfo.MinStep = GetAllowedStep();
+            txInfo.MinStep = SnapshotOrdering.GetMinStepForTxProposal();
             ++countNoDeadline;
         }
         txInfo.PlanStep = rowset.GetValueOrDefault<Schema::TxInfo::PlanStep>(0);
@@ -146,7 +139,7 @@ TTxController::TTxInfo TTxController::RegisterTxWithDeadline(const std::shared_p
     NIceDb::TNiceDb db(txc.DB);
 
     auto& txInfo = txOperator->MutableTxInfo();
-    txInfo.MinStep = GetAllowedStep();
+    txInfo.MinStep = SnapshotOrdering.GetMinStepForTxProposal();
     txInfo.MaxStep = txInfo.MinStep + MaxCommitTxDelay.MilliSeconds();
 
     YDB_LOG_VERIFY(Operators.emplace(txOperator->GetTxId(), txOperator).second);
@@ -210,13 +203,6 @@ bool TTxController::CompleteOnCancel(const ui64 txId, const TActorContext& ctx) 
     return true;
 }
 
-std::optional<TTxController::TTxInfo> TTxController::GetFirstPlannedTx() const {
-    if (!PlanQueue.empty()) {
-        return GetTxInfoVerified(PlanQueue.begin()->TxId, ETxOperatorStatus::InProgress);
-    }
-    return std::nullopt;
-}
-
 std::optional<TTxController::TTxInfo> TTxController::PopFirstPlannedTx() {
     if (!PlanQueue.empty()) {
         auto node = PlanQueue.extract(PlanQueue.begin());
@@ -261,7 +247,6 @@ TTxController::ITransactionOperator::TPtr TTxController::MoveOperatorToCompletin
 void TTxController::OnTxCompleted(const ui64 txId) {
     YDB_LOG_VERIFY(CompletingOperators.erase(txId),
         {"txId", txId});
-    Owner.Subscribers->OnEvent(std::make_shared<NColumnShard::NSubscriber::TEventTxCompleted>(txId));
 }
 
 void TTxController::WriteTxOperatorInfo(NTabletFlatExecutor::TTransactionContext& txc, const ui64 txId, const TString& data) {
@@ -279,11 +264,12 @@ THashSet<ui64> TTxController::GetTxs() const {
     return result;
 }
 
-std::optional<TTxController::TPlanQueueItem> TTxController::GetPlannedTx() const {
+std::optional<NOlap::TSnapshot> TTxController::GetNextTxToExecute() const {
     if (PlanQueue.empty()) {
         return std::nullopt;
     }
-    return *PlanQueue.begin();
+    const auto& next = *PlanQueue.begin();
+    return NOlap::TSnapshot(next.Step, next.TxId);
 }
 
 TTxController::ITransactionOperator::TPtr TTxController::GetTxOperator(const ui64 txId, ETxOperatorStatus status, const bool optional) const {
@@ -348,7 +334,7 @@ NEvents::TDataEvents::TCoordinatorInfo TTxController::BuildCoordinatorInfo(const
 size_t TTxController::CleanExpiredTxs() {
     size_t removedCount = 0;
     if (HaveOutdatedTxs()) {
-        ui64 outdatedStep = Owner.GetOutdatedStep();
+        ui64 outdatedStep = SnapshotOrdering.GetMaxObservedStep();
         while (DeadlineQueue.size()) {
             auto it = DeadlineQueue.begin();
             if (outdatedStep < it->Step) {

@@ -789,6 +789,135 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         env.TestWaitNotification(runtime, txId);
     }
 
+    void CreateLegacyReplicationSource(TTestBasicRuntime& runtime, TTestEnv& env, ui64& txId) {
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint64" }
+            Columns { Name: "value" Type: "Uint64" }
+            Columns {
+              Name: "counter"
+              Type: "Uint64"
+              DefaultFromLiteral { type { type_id: UINT64 } value { uint64_value: 7 } }
+            }
+            KeyColumnNames: ["key"]
+            PartitionConfig {
+              ColumnFamilies { Id: 0 StorageConfig { SysLog {} Log {} } }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot", R"(
+            TableName: "Table"
+            StreamDescription {
+              Name: "Stream"
+              Mode: ECdcStreamModeUpdate
+              Format: ECdcStreamFormatJson
+              UserAttributes { Key: "__async_replication" Value: "{\"id\":\"1\",\"path\":\"/Root/replica\"}" }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+    }
+
+    std::optional<NKikimrSchemeOp::TColumnDescription> DescribeSourceColumn(TTestBasicRuntime& runtime, const TString& name) {
+        const auto describe = DescribePath(runtime, "/MyRoot/Table");
+        for (const auto& column : describe.GetPathDescription().GetTable().GetColumns()) {
+            if (column.GetName() == name) {
+                return column;
+            }
+        }
+        return std::nullopt;
+    }
+
+    Y_UNIT_TEST(ShouldRejectLiteralDefaultWhenTableHasLegacyReplicationStream) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+        CreateLegacyReplicationSource(runtime, env, txId);
+
+        // when
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns {
+              Name: "value"
+              DefaultFromLiteral { type { type_id: UINT64 } value { uint64_value: 1 } }
+            }
+        )", {{NKikimrScheme::StatusPreconditionFailed, "Cannot alter column defaults on replicated table"}});
+
+        // then
+        const auto value = DescribeSourceColumn(runtime, "value");
+        UNIT_ASSERT(value);
+        UNIT_ASSERT_C(value->GetDefaultValueCase() == NKikimrSchemeOp::TColumnDescription::DEFAULTVALUE_NOT_SET,
+            value->ShortDebugString());
+    }
+
+    Y_UNIT_TEST(ShouldRejectDropDefaultWhenTableHasLegacyReplicationStream) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+        CreateLegacyReplicationSource(runtime, env, txId);
+
+        // when
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "counter" EmptyDefault: NULL_VALUE }
+        )", {{NKikimrScheme::StatusPreconditionFailed, "Cannot alter column defaults on replicated table"}});
+
+        // then
+        const auto counter = DescribeSourceColumn(runtime, "counter");
+        UNIT_ASSERT(counter);
+        UNIT_ASSERT_C(counter->HasDefaultFromLiteral(), counter->ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(counter->GetDefaultFromLiteral().value().uint64_value(), 7u);
+    }
+
+    Y_UNIT_TEST(ShouldRejectSequenceDefaultWhenTableHasLegacyReplicationStream) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+        CreateLegacyReplicationSource(runtime, env, txId);
+        TestCreateSequence(runtime, ++txId, "/MyRoot", R"(
+            Name: "Sequence"
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        // when
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "value" DefaultFromSequence: "/MyRoot/Sequence" }
+        )", {{NKikimrScheme::StatusPreconditionFailed, "Cannot alter column defaults on replicated table"}});
+
+        // then
+        const auto value = DescribeSourceColumn(runtime, "value");
+        UNIT_ASSERT(value);
+        UNIT_ASSERT_C(value->GetDefaultValueCase() == NKikimrSchemeOp::TColumnDescription::DEFAULTVALUE_NOT_SET,
+            value->ShortDebugString());
+    }
+
+    Y_UNIT_TEST(ShouldAllowFamilyChangeWhenTableHasLegacyReplicationStream) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+        CreateLegacyReplicationSource(runtime, env, txId);
+
+        // when
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "value" Family: 1 }
+            PartitionConfig {
+              ColumnFamilies { Id: 1 ColumnCodec: ColumnCodecLZ4 }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        // then
+        const auto value = DescribeSourceColumn(runtime, "value");
+        UNIT_ASSERT(value);
+        UNIT_ASSERT_VALUES_EQUAL(value->GetFamily(), 1u);
+    }
+
     NKikimrSchemeOp::TCreateCdcStream ReplicationStream(bool supportsTopicAutopartitioning) {
         NJson::TJsonValue attrs;
         attrs["id"] = "1";

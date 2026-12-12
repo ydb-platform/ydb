@@ -441,9 +441,9 @@ namespace {
         return conf;
     }
 
-    void AddMemRow(TMemTable& table, const NTest::TRow& row, TRowVersion version) {
+    void AddMemRow(TMemTable& table, const NTest::TRow& row, TRowVersion version, ui32 savepointSeqNum = 0) {
         const auto split = NTest::TRowTool(*table.Scheme).Split(row, false, true);
-        table.Update(ERowOp::Upsert, split.Key, split.Ops, {}, version, nullptr);
+        table.Update(ERowOp::Upsert, split.Key, split.Ops, {}, version, nullptr, savepointSeqNum);
     }
 
     TString ScanValue(TStringBuf prefix, ui32 key) {
@@ -1456,7 +1456,7 @@ Y_UNIT_TEST_SUITE(TCompactionScanOutputsTest) {
             AddMemRow(*input, *NTest::TSchemedCookRow(*TierScanLayout()).Col(
                 key, ui32(100), ScanValue("head", key)), {20, 1});
             AddMemRow(*input, *NTest::TSchemedCookRow(*TierScanLayout()).Col(
-                key, ui32(950), ScanValue("delta", key)), {Max<ui64>(), 200 + key});
+                key, ui32(950), ScanValue("delta", key)), {Max<ui64>(), 200 + key}, 1 + key);
             const auto lockRow = *NTest::TSchemedCookRow(*TierScanLayout()).Col(key);
             input->LockRow(ELockMode::Exclusive,
                 NTest::TRowTool(*TierScanLayout()).LookupKey(lockRow), 100 + key);
@@ -1482,6 +1482,7 @@ Y_UNIT_TEST_SUITE(TCompactionScanOutputsTest) {
                 UNIT_ASSERT(keys.insert(key).second);
                 UNIT_ASSERT(iter->IsUncommitted());
                 UNIT_ASSERT_VALUES_EQUAL(iter->GetUncommittedTxId(), 200 + key);
+                UNIT_ASSERT_VALUES_EQUAL(iter->GetUncommittedSavepointSeqNum(), 1 + key);
                 UNIT_ASSERT_VALUES_EQUAL(iter->Row().Get(1).AsValue<ui32>(), 950);
                 UNIT_ASSERT_VALUES_EQUAL(iter->Row().Get(2).AsBuf(), ScanValue("delta", key));
                 const auto [mode, txId] = iter->GetLockInfo();

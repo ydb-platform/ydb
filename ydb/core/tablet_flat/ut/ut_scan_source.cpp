@@ -68,6 +68,7 @@ namespace {
         TVersionScanSource Source;
         TRowVersion Version = TRowVersion::Min();
         ui64 TxId = 0;
+        ui32 SavepointSeqNum = 0;
         std::optional<ui32> Value = {};
         std::optional<ui32> Base = {};
     };
@@ -116,9 +117,10 @@ namespace {
             return EScan::Feed;
         }
 
-        EScan Feed(const TRowState& row, ui64 txId) override {
+        EScan Feed(const TRowState& row, ui64 txId, ui32 savepointSeqNum) override {
             auto& event = Record(EEvent::Delta);
             event.TxId = txId;
+            event.SavepointSeqNum = savepointSeqNum;
             ReadValues(event, row);
             return EScan::Feed;
         }

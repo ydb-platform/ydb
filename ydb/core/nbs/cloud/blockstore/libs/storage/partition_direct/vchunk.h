@@ -121,6 +121,9 @@ public:
     void OnBelatedWriteBlocksResponse(
         std::shared_ptr<TWriteRequestBundle> bundle,
         TWriteHostsState hosts) override;
+    void OnWritesAbandoned(
+        std::shared_ptr<TWriteRequestBundle> bundle,
+        THostMask hosts) override;
 
     // IRangeSyncClient implementation
     [[nodiscard]] std::optional<TBlockRange16> GetFreshRange(
@@ -172,10 +175,8 @@ private:
     void DoFlush(bool force);
     void OnFlushResponse(const TFlushRequestExecutor::TResponse& response);
 
-    void DoErase(bool force, TBlocksDirtyMap::EEraseType eraseType);
+    void DoErase(bool force);
     void OnEraseResponse(const TEraseRequestExecutor::TResponse& response);
-    void OnEraseBelatedResponse(
-        const TEraseRequestExecutor::TResponse& response);
 
     void MaybeStartPersist();
     void DoPersistDirtyMap();

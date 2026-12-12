@@ -2294,7 +2294,8 @@ public:
                                            <input id='tenant_name' type='text' class='form-control'>
                                        </div>
                                        <br>
-                                       <button id='button_rebalance' type='submit' class='btn btn-danger' onclick='rebalanceTabletsFromScratch();' data-dismiss='modal'>Run</button>
+                                       <div id='rebalance_error' class='text-danger' role='alert'></div>
+                                       <button id='button_rebalance' type='button' class='btn btn-danger' onclick='rebalanceTabletsFromScratch();'>Run</button>
                                        </details>
                                    </div>
                               </div>
@@ -2668,9 +2669,32 @@ function rebalanceTablets() {
     $.ajax({type: 'POST', url: ('?TabletID=' + hiveId + '&page=Rebalance&movements=' + max_movements + '&inflight=' + in_flight)});
 }
 
-function rebalanceTabletsFromScratch(element) {
+function rebalanceTabletsFromScratch() {
+    var button = $('#button_rebalance');
+    if (button.prop('disabled')) {
+        return;
+    }
     var tenant_name = $('#tenant_name').val();
-    $.ajax({type: 'POST', url: ('?TabletID=' + hiveId + '&page=RebalanceFromScratch&tenantName=' + tenant_name)});
+    button.prop('disabled', true);
+    $('#rebalance_error').text('');
+    $.ajax({
+        type: 'POST',
+        url: '?TabletID=' + hiveId + '&page=RebalanceFromScratch&tenantName=' + encodeURIComponent(tenant_name),
+        dataType: 'json',
+        success: function(result) {
+            if (result && result.status === 'ACCEPTED') {
+                $('#rebalance').modal('hide');
+            } else {
+                $('#rebalance_error').text((result && result.error) || 'Rebalance request was not accepted. Please try again.');
+            }
+        },
+        error: function(jqXHR) {
+            $('#rebalance_error').text((jqXHR.responseJSON && jqXHR.responseJSON.error) || 'Rebalance request failed. Please try again.');
+        },
+        complete: function() {
+            button.prop('disabled', false);
+        }
+    });
 }
 
 function toggleAlert() {
@@ -3634,6 +3658,8 @@ class TTxMonEvent_RebalanceFromScratch : public TTransactionBase<THive> {
 public:
     const TActorId Source;
     TString TenantName;
+    TString Response = R"({"status":"ACCEPTED"})";
+    TString Status = THttpStatus::OK;
     THolder<NMon::TEvRemoteHttpInfo> Event;
 
     TTxMonEvent_RebalanceFromScratch(const TActorId& source, NMon::TEvRemoteHttpInfo::TPtr& ev, TSelf* hive)
@@ -3657,10 +3683,14 @@ public:
     }
 
     bool Execute(TTransactionContext&, const TActorContext&) override {
-        if (!ValidateTenantName()) {
+        if (Event->GetMethod() != HTTP_METHOD_POST) {
+            Response = R"({"error":"Must use POST request"})";
+            Status = THttpStatus::BAD_REQUEST;
             return true;
         }
-        if (Event->GetMethod() != HTTP_METHOD_POST) {
+        if (!ValidateTenantName()) {
+            Response = R"({"error":"Tenant name does not match this Hive's domain"})";
+            Status = THttpStatus::BAD_REQUEST;
             return true;
         }
         YDB_LOG_INFO("Hive UI: rebalance from scratch requested, restarting all tablets",
@@ -3675,7 +3705,7 @@ public:
     }
 
     void Complete(const TActorContext& ctx) override {
-        ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes("{}"));
+        ctx.Send(Source, MakeRawHttpEvent(Status, Response));
     }
 };
 

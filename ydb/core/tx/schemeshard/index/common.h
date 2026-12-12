@@ -10,6 +10,12 @@
 namespace NKikimr {
 namespace NSchemeShard {
 
+// A row-id fulltext or JSON index must retain a Ready unique index that maps document ids to primary keys.
+bool IsRequiredFulltextRowIdIndex(TSchemeShard* ss, const TPath& indexPath);
+
+// Find a replacement table whose build-time tombstone policy differs from the original.
+std::optional<TPath> FindRebuildPolicyRestoreTable(TSchemeShard* ss, const TIndexBuildInfo& build);
+
 TPath GetBuildPath(TSchemeShard* ss, const TIndexBuildInfo& buildInfo, const TString& tableName);
 
 TPath GetShardsPath(TSchemeShard* ss, const TIndexBuildInfo& buildInfo);

@@ -531,7 +531,9 @@ TVector<ISubOperation::TPtr> CreateConsistentMoveIndex(TOperationId nextId, cons
         }
     }
 
-    result.push_back(CreateMoveTableIndex(NextPartId(nextId, result), MoveTableIndexTask(srcIndexPath, dstIndexPath)));
+    auto moveIndex = MoveTableIndexTask(srcIndexPath, dstIndexPath);
+    moveIndex.SetInternal(tx.GetInternal());
+    result.push_back(CreateMoveTableIndex(NextPartId(nextId, result), moveIndex));
 
     for(const auto& implTable : srcIndexPath.Base()->GetChildren()) {
         TString srcImplTableName = implTable.first;

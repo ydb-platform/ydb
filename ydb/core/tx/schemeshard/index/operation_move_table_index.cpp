@@ -1,7 +1,9 @@
+#include <ydb/core/tx/schemeshard/index/index_build_info.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation_common.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation_part.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
 
+#include <ydb/core/base/table_index.h>
 #include <ydb/core/mind/hive/hive.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
@@ -288,6 +290,23 @@ class TMoveTableIndex: public TSubOperation {
         }
     }
 
+    const TIndexBuildInfo* GetReplacingBuild(const TPath& src, const TPath& dst, TProposeContext& context) const {
+        if (!Transaction.GetInternal() || !dst.IsResolved()) {
+            return nullptr;
+        }
+        const auto* buildId = context.SS->TxIdToIndexBuilds.FindPtr(OperationId.GetTxId());
+        if (!buildId) {
+            return nullptr;
+        }
+        const auto& build = *context.SS->IndexBuilds.at(*buildId);
+        if (build.ApplyTxId == OperationId.GetTxId() && build.SubState == TIndexBuildInfo::ESubState::RebuildReplacing
+            && build.OwnsRebuildShadow(src.Parent()->PathId, src.LeafName(), src->CreateTxId)
+            && build.TablePathId == dst.Parent()->PathId && build.IndexName == dst.LeafName()) {
+            return &build;
+        }
+        return nullptr;
+    }
+
 public:
     using TSubOperation::TSubOperation;
 
@@ -383,6 +402,7 @@ public:
             Y_ABORT("NONO");
         }
 
+        const auto* replacingBuild = GetReplacingBuild(srcPath, dstPath, context);
         {
             TPath::TChecker checks = dstPath.Check();
             checks.IsAtLocalSchemeShard();
@@ -412,9 +432,12 @@ public:
             }
 
             if (checks) {
-                checks
-                    .DepthLimit()
-                    .IsValidLeafName(context.UserToken.Get());
+                checks.DepthLimit();
+                // Only the registered rebuild may restore this existing system index's name.
+                if (!(replacingBuild && dstPath.LeafName() == NTableIndex::NFulltext::RowIdUniqueIndexName
+                    && replacingBuild->RebuildSourceLocalId == dstPath->PathId.LocalPathId)) {
+                    checks.IsValidLeafName(context.UserToken.Get());
+                }
             }
 
             if (!checks) {
@@ -449,7 +472,7 @@ public:
         context.DbChanges.PersistTxState(OperationId);
 
         // create new path and inherit properties from src
-        dstPath.MaterializeLeaf(srcPath.Base()->Owner, allocatedPathId, /*allowInactivePath*/ true);
+        dstPath.MaterializeLeaf(GetMovePathOwner(context.SS, OperationId.GetTxId(), srcPath, dstPathStr), allocatedPathId, /*allowInactivePath*/ true);
         result->SetPathId(dstPath.Base()->PathId.LocalPathId);
         dstPath.Base()->CreateTxId = OperationId.GetTxId();
         dstPath.Base()->LastTxId = OperationId.GetTxId();
@@ -471,7 +494,9 @@ public:
         auto newIndexData = TTableIndexInfo::NotExistedYet(srcIndexInfo->Type);
         context.SS->Indexes.Set(dstPath.Base()->PathId, newIndexData);
         newIndexData->AlterData = srcIndexInfo->GetNextVersion();
-
+        if (replacingBuild) {
+            newIndexData->AlterData->IsRebuildShadow = false;
+        }
 
         IncParentDirAlterVersionWithRepublishSafeWithUndo(OperationId, dstPath, context.SS, context.OnComplete);
         IncParentDirAlterVersionWithRepublishSafeWithUndo(OperationId, srcPath, context.SS, context.OnComplete);

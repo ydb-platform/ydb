@@ -880,6 +880,12 @@ public:
             return result;
         }
 
+        const auto& parent = context.SS->PathsById.at(path->ParentPathId);
+        if (parent->IsTableIndex() && context.SS->IsPartitioningFrozenForRebuild(*parent, path->Name)) {
+            setResultError(NKikimrScheme::StatusMultipleModifications, "Cannot split/merge an implementation table during REBUILD INDEX");
+            return result;
+        }
+
         Y_ABORT_UNLESS(context.SS->Tables.contains(path.Base()->PathId));
         TTableInfo::TCPtr tableInfo = context.SS->Tables.at(path.Base()->PathId);
         Y_ABORT_UNLESS(tableInfo);

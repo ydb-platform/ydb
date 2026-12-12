@@ -311,6 +311,7 @@ message TMigrateTableIndex {
     optional uint32 Type = 3;
     optional uint32 State = 4;
     repeated string Keys = 5;
+    optional bool IsRebuildShadow = 6;
 }
 
 message TMigrateKesus {

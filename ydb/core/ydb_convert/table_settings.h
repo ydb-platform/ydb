@@ -40,6 +40,6 @@ bool FillTtlSettings(NKikimrSchemeOp::TColumnDataLifeCycle::TTtl& out, const Ydb
 bool FillIndexTablePartitioning(
     std::vector<NKikimrSchemeOp::TTableDescription>& indexImplTableDescriptions,
     const Ydb::Table::TableIndex& index,
-    Ydb::StatusIds::StatusCode& code, TString& error);
+    Ydb::StatusIds::StatusCode& code, TString& error, bool isRebuild = false);
 
 } // namespace NKikimr

@@ -793,7 +793,7 @@ public:
         context.DbChanges.PersistTxState(OperationId);
 
         // create new path and inherit properties from src
-        dstPath.MaterializeLeaf(srcPath.Base()->Owner, allocatedPathId, /*allowInactivePath*/ true);
+        dstPath.MaterializeLeaf(GetMovePathOwner(context.SS, OperationId.GetTxId(), srcPath, dstPathStr), allocatedPathId, /*allowInactivePath*/ true);
         result->SetPathId(dstPath.Base()->PathId.LocalPathId);
         dstPath.Base()->CreateTxId = OperationId.GetTxId();
         dstPath.Base()->LastTxId = OperationId.GetTxId();

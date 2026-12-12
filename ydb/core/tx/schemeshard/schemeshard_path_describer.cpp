@@ -1955,6 +1955,9 @@ void TSchemeShard::DescribeTableIndex(const TPathId& pathId, const TString& name
     entry.SetType(indexInfo->Type);
     entry.SetState(indexInfo->State);
     entry.SetSchemaVersion(indexInfo->AlterVersion);
+    if (indexInfo->IsRebuildShadow) {
+        entry.SetIsRebuildShadow(true);
+    }
 
     for (const auto& keyName: indexInfo->IndexKeys) {
         *entry.MutableKeyColumnNames()->Add() = keyName;
@@ -1967,7 +1970,6 @@ void TSchemeShard::DescribeTableIndex(const TPathId& pathId, const TString& name
     const auto* indexPathPtr = PathsById.FindPtr(pathId);
     Y_ABORT_UNLESS(indexPathPtr);
     const auto& indexPath = *indexPathPtr->Get();
-
     ui64 dataSize = 0;
     for (const auto& indexImplTablePathId : indexPath.GetChildren()) {
         const auto* tableInfoPtr = Tables.FindPtr(indexImplTablePathId.second);

@@ -147,6 +147,19 @@ Y_UNIT_TEST_SUITE(CreateTableFormatter) {
         }
     }
 
+    Y_UNIT_TEST_TWIN(HideRebuildShadowAndItsSettings, Separate) {
+        auto table = MakeTableDescription();
+        auto& live = AddIndex(table, EIndexTypeGlobal, "visible");
+        live.MutableIndexImplTableDescriptions(0)->MutablePartitionConfig()->MutablePartitioningPolicy()->SetMaxPartitionsCount(12);
+        TCreateTableFormatter formatter(Separate);
+        const auto expected = ExtractQuery(formatter.Format("table", "/Root/table", table, false, {}, {}));
+        UNIT_ASSERT_STRING_CONTAINS(expected, "ALTER INDEX `visible`");
+        auto& shadow = AddIndex(table, EIndexTypeGlobalUnique, "__ydb_rebuild_42");
+        shadow.SetIsRebuildShadow(true);
+        shadow.MutableIndexImplTableDescriptions(0)->MutablePartitionConfig()->MutablePartitioningPolicy()->SetMaxPartitionsCount(30);
+        UNIT_ASSERT_VALUES_EQUAL(ExtractQuery(formatter.Format("table", "/Root/table", table, false, {}, {})), expected);
+    }
+
     Y_UNIT_TEST(GlobalIndexTypes) {
         const std::pair<EIndexType, TString> cases[] = {
             {EIndexTypeGlobal, "GLOBAL SYNC"},

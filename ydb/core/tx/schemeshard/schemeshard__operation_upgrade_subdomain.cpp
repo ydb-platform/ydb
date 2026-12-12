@@ -252,6 +252,9 @@ public:
         descr.SetAlterVersion(indexInfo->AlterVersion);
         descr.SetType(indexInfo->Type);
         descr.SetState(indexInfo->State);
+        if (indexInfo->IsRebuildShadow) {
+            descr.SetIsRebuildShadow(true);
+        }
 
         for (auto& keyName: indexInfo->IndexKeys) {
             descr.AddKeys(keyName);

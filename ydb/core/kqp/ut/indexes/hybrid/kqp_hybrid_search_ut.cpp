@@ -2,6 +2,7 @@
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/cms/console/events/console.h>
 #include <ydb/core/kqp/common/simple/services.h>
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
 #include <ydb/core/tx/tx.h>
@@ -1797,6 +1798,64 @@ Y_UNIT_TEST_SUITE(KqpHybridSearch) {
             LIMIT 4;
         )sql");
         UNIT_ASSERT_VALUES_EQUAL((std::vector<ui64>{1u, 3u, 2u, 4u}), keys);
+    }
+
+    Y_UNIT_TEST(AutomaticSelectionDuringIndexRebuild) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false)
+            .SetEnableRebuildGlobalSyncIndexes(true).SetEnableSystemNamesProtection(false);
+        settings.FeatureFlags.SetEnableFulltextIndex(true);
+        settings.FeatureFlags.SetEnableCompactFulltextIndex(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableHybridSearch(true);
+        TKikimrRunner kikimr(settings);
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto db = kikimr.RunCall([&] { return kikimr.GetQueryClient(); });
+        // A user index can have the same naming pattern as a rebuild shadow.
+        const TString liveIndex = "__ydb_rebuild_42";
+        kikimr.RunCall([&] {
+            CreateDocs(db);
+            UpsertDocs(db);
+            AddFulltextIndex(db, "/Root/Docs", liveIndex);
+            AddVectorIndex(db);
+        });
+
+        TBlockEvents<NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction> move(runtime, [](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            return record.TransactionSize() && record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpMoveIndex
+                && record.GetTransaction(0).GetInternal();
+        });
+        Y_DEFER { move.Stop().Unblock(); };
+        auto rebuild = kikimr.RunInThreadPool([&] {
+            return db.ExecuteQuery("ALTER TABLE `/Root/Docs` REBUILD INDEX " + liveIndex, TTxControl::NoTx(),
+                NoRetryExecuteQuerySettings()).ExtractValueSync();
+        });
+        runtime.WaitFor("replacement index move", [&] { return !move.empty() || rebuild.HasValue(); });
+        UNIT_ASSERT_C(!rebuild.HasValue(), rebuild.GetValueSync().GetIssues().ToString());
+
+        const auto shadowIndex = move.front()->Get()->Record.GetTransaction(0).GetMoveIndex().GetSrcPath();
+        const auto query = TargetDecl + R"sql(
+            SELECT Key FROM `/Root/Docs`
+            ORDER BY HybridRank(FullTextScore(Text, "cats"), Knn::CosineDistance(Embedding, $target))
+            LIMIT 3;
+        )sql";
+        kikimr.RunCall([&] {
+            auto explain = db.ExecuteQuery(query, TTxControl::NoTx(), TExecuteQuerySettings().ExecMode(EExecMode::Explain))
+                .ExtractValueSync();
+            UNIT_ASSERT_C(explain.IsSuccess(), explain.GetIssues().ToString());
+            UNIT_ASSERT(explain.GetStats() && explain.GetStats()->GetPlan());
+            NJson::TJsonValue plan;
+            NJson::ReadJsonTree(*explain.GetStats()->GetPlan(), &plan, true);
+            const auto read = FindPlanNodeByKv(plan, "Name", "ReadFullTextIndex");
+            UNIT_ASSERT_VALUES_EQUAL(read["Index"].GetStringSafe(), liveIndex);
+            UNIT_ASSERT(!RunKeys(db, query).empty());
+
+            const auto issues = RunFailIssues(db, "SELECT Key FROM `/Root/Docs` VIEW " + shadowIndex
+                + R"( WHERE FulltextScore(Text, "cats") > 0;)");
+            UNIT_ASSERT_STRING_CONTAINS(issues, "Required global index not found");
+        });
+        move.Stop().Unblock();
+        const auto result = runtime.WaitFuture(rebuild);
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
     }
 
     Y_UNIT_TEST_TWIN(NamedIndexesDisambiguate, Compact) {

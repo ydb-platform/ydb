@@ -9,6 +9,7 @@ import "ydb/library/actors/protos/actors.proto";
 import "ydb/core/protos/flat_scheme_op.proto";
 import "ydb/core/scheme/protos/pathid.proto";
 
+import "ydb/core/protos/index_builder.proto";
 import "ydb/core/protos/kqp_tablemetadata.proto";
 import "ydb/core/protos/kqp_physical.proto";
 import "ydb/core/protos/kqp_physical_types.proto";
@@ -233,6 +234,7 @@ message TIndexDescriptionProto {
         NKikimrSchemeOp.TBloomFilter BloomFilterDescription = 11;
         NKikimrSchemeOp.TBloomNGrammFilter BloomNGrammFilterDescription = 12;
     }
+    optional bool IsRebuildShadow = 13;
 };
 
 message TKqpTableMetadataProto {
@@ -288,6 +290,7 @@ message TKqpAlterTableRequest {
     repeated Ydb.Table.SetNotNullItem set_not_null = 23;
     repeated Ydb.Table.TableMultiColumnStatistics add_statistics = 24;
     repeated string drop_statistics = 25;
+    optional NKikimrIndexBuilder.TFulltextAnalyzerOverrides fulltext_analyzer_overrides = 26;
 }
 
 message TRlPath {

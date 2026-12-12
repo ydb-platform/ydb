@@ -7,6 +7,68 @@
 namespace NKikimr {
 namespace NSchemeShard {
 
+bool IsRequiredFulltextRowIdIndex(TSchemeShard* ss, const TPath& indexPath) {
+    auto isRowIdUnique = [](const TTableIndexInfo& index) {
+        return index.Type == NKikimrSchemeOp::EIndexTypeGlobalUnique && index.IndexKeys.size() == 1
+            && index.IndexKeys.front() == NTableIndex::NFulltext::RowIdColumn;
+    };
+    const auto* source = ss->Indexes.FindPtr(indexPath->PathId);
+    if (!source || (*source)->IsRebuildShadow || !isRowIdUnique(**source)) {
+        return false;
+    }
+
+    bool hasDependentIndex = false;
+    const auto table = indexPath.Parent();
+    for (const auto& [_, childId] : table->GetChildren()) {
+        if (childId == indexPath->PathId) {
+            continue;
+        }
+        const auto& path = ss->PathsById.at(childId);
+        if (!path->IsTableIndex() || path->Dropped() || path->PlannedToDrop()) {
+            continue;
+        }
+        const auto* sibling = ss->Indexes.FindPtr(childId);
+        if (!sibling || (*sibling)->IsRebuildShadow) {
+            continue;
+        }
+        const auto& index = **sibling;
+        if (index.State == NKikimrSchemeOp::EIndexStateReady && isRowIdUnique(index)) {
+            return false;
+        }
+        if (const auto* fulltext = std::get_if<NKikimrSchemeOp::TFulltextIndexDescription>(
+                &index.SpecializedIndexDescription); fulltext && fulltext->GetUseRowIdAsDocId()) {
+            hasDependentIndex = true;
+        }
+    }
+    return hasDependentIndex;
+}
+
+std::optional<TPath> FindRebuildPolicyRestoreTable(TSchemeShard* ss, const TIndexBuildInfo& build) {
+    if (build.RebuildIndexName.empty() || build.IsBuildVectorIndex()) {
+        return {};
+    }
+    const auto table = TPath::Init(build.TablePathId, ss);
+    const auto shadow = table.Child(build.RebuildIndexName);
+    if (!shadow.IsResolved() || shadow.IsDeleted() || shadow.IsUnderOperation()) {
+        return {};
+    }
+    const auto source = table.Child(build.IndexName);
+    std::optional<TPath> next;
+    for (const auto& [name, id] : source->GetChildren()) {
+        const auto* original = ss->Tables.FindPtr(id);
+        const auto target = shadow.Child(name);
+        if (!original || !target.IsResolved() || target.IsDeleted() || !target->IsTable()) {
+            continue;
+        }
+        const bool keep = (*original)->PartitionConfig().GetCompactionPolicy().GetKeepEraseMarkers();
+        if (keep != ss->Tables.at(target->PathId)->PartitionConfig().GetCompactionPolicy().GetKeepEraseMarkers()
+            && (!next || target->PathId < (*next)->PathId)) {
+            next = target;
+        }
+    }
+    return next;
+}
+
 TPath GetBuildPath(TSchemeShard* ss, const TIndexBuildInfo& buildInfo, const TString& tableName) {
     return TPath::Init(buildInfo.TablePathId, ss)
         .Dive(buildInfo.GetBuildIndexName())

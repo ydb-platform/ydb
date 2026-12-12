@@ -61,6 +61,7 @@ class TUploadSampleK: public TActorBootstrapped<TUploadSampleK> {
 protected:
     const TString DatabaseName;
     const TString TargetTable;
+    const NTxProxy::EUploadRowsMode UploadMode;
 
     const NKikimrIndexBuilder::TIndexBuildScanSettings ScanSettings;
 
@@ -86,9 +87,11 @@ public:
                    const TActorId& responseActorId,
                    TIndexBuildId buildId,
                    std::shared_ptr<NTxProxy::TUploadTypes> types,
-                   TVector<std::pair<TSerializedCellVec, TSerializedCellVec>>&& rows)
+                   TVector<std::pair<TSerializedCellVec, TSerializedCellVec>>&& rows,
+                   NTxProxy::EUploadRowsMode mode = NTxProxy::EUploadRowsMode::WriteToTableShadow)
         : DatabaseName(databaseName)
         , TargetTable(targetTable)
+        , UploadMode(mode)
         , ScanSettings(scanSettings)
         , ResponseActorId(responseActorId)
         , BuildId(buildId)
@@ -209,7 +212,7 @@ private:
             TargetTable,
             Types,
             UploadRows,
-            NTxProxy::EUploadRowsMode::WriteToTableShadow, // TODO(mbkkt) is it fastest?
+            UploadMode,
             true /*writeToPrivateTable*/,
             true /*writeToIndexImplTable*/);
 
@@ -464,6 +467,12 @@ static void InheritDetailedMetricsSettings(
     if (AppData()->FeatureFlags.GetEnableDataShardDetailedMetrics() && tableInfo->HasDetailedMetricsSettings()) {
         *implTableDesc.MutableDetailedMetricsSettings()->MutableConfigured() = tableInfo->GetDetailedMetricsSettings();
     }
+}
+
+static bool RestartFulltextScan(const TIndexBuildInfo& buildInfo) {
+    // Replaying shadow rows is idempotent. The final counters cover the whole shard.
+    return !buildInfo.RebuildIndexName.empty()
+        && buildInfo.IndexType == NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance;
 }
 
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateRebuildImplPropose(
@@ -888,6 +897,10 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> AlterIndexPartitioningPropos
 {
     Y_ENSURE(buildInfo.IsBuildFulltextCompact(), "Unknown operation kind while building AlterIndexPartitioningPropose");
 
+    if (buildInfo.HasRebuildPartitionLayout(NTableIndex::ImplTable)) {
+        return nullptr;
+    }
+
     auto implPath = GetBuildPath(ss, buildInfo, NTableIndex::ImplTable);
     TTableInfo::TPtr implTable = ss->Tables.at(implPath->PathId);
     auto buildPath = GetBuildPath(ss, buildInfo, TString::Join(NTableIndex::ImplTable, NTableIndex::NKMeans::BuildSuffix0));
@@ -1041,9 +1054,32 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> PrepareVectorIndexPropose(
     return propose;
 }
 
-static bool RebuiltIndexHasCdcStream(TSchemeShard* ss, const TIndexBuildInfo& buildInfo) {
+static TString CheckRebuildSource(TSchemeShard* ss, const TIndexBuildInfo& buildInfo) {
     const auto indexPath = TPath::Init(buildInfo.TablePathId, ss).Dive(buildInfo.IndexName);
-    return indexPath.IsResolved() && !indexPath.IsDeleted() && NCdcStreamAtTable::HasCdcStreamOnImplTables(indexPath);
+    if (indexPath.IsResolved() && !indexPath.IsDeleted() && indexPath.IsTableIndex()) {
+        if (const auto issue = NCdcStreamAtTable::CheckIndexRebuildReplication(indexPath)) {
+            return issue;
+        }
+    }
+    // Builds persisted by an older SchemeShard have no captured source version.
+    if (buildInfo.RebuildSourceLocalId != InvalidLocalPathId) {
+        if (!indexPath.IsResolved() || indexPath.IsDeleted() || indexPath->PathId.LocalPathId != buildInfo.RebuildSourceLocalId) {
+            return "REBUILD INDEX: the source index changed before the build acquired its lock";
+        }
+        // An impl-table ALTER admitted before the lock may still have an unpublished index version.
+        if (indexPath.IsUnderOperation()) {
+            return "REBUILD INDEX: the source index is being modified";
+        }
+        const auto& source = ss->Indexes.at(indexPath->PathId);
+        if (source->AlterVersion != buildInfo.RebuildSourceVersion) {
+            return "REBUILD INDEX: the source index changed before the build acquired its lock";
+        }
+        if (source->IndexKeys != buildInfo.IndexColumns && IsRequiredFulltextRowIdIndex(ss, indexPath)) {
+            return TStringBuilder() << "REBUILD INDEX cannot change the key of '" << indexPath.LeafName()
+                << "': a fulltext or JSON index requires its unique index over " << NTableIndex::NFulltext::RowIdColumn;
+        }
+    }
+    return {};
 }
 
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> ApplyPropose(
@@ -1103,7 +1139,8 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CancelPropose(
     auto propose = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(ui64(buildInfo.ApplyTxId), ss->TabletID());
     propose->Record.SetFailOnExist(true);
 
-    if (buildInfo.SubState == TIndexBuildInfo::ESubState::RebuildReplacing) {
+    if (buildInfo.SubState == TIndexBuildInfo::ESubState::RebuildRestoringPolicy
+        || buildInfo.SubState == TIndexBuildInfo::ESubState::RebuildReplacing) {
         // The build snapshot has already been finalized. Only the replacement index remains.
         auto table = TPath::Init(buildInfo.TablePathId, ss);
         auto& modifyScheme = *propose->Record.AddTransaction();
@@ -1206,6 +1243,7 @@ using namespace NTabletFlatExecutor;
 struct TSchemeShard::TIndexBuilder::TTxProgress: public TSchemeShard::TIndexBuilder::TTxBase {
 private:
     TMap<TTabletId, THolder<IEventBase>> ToTabletSend;
+    THolder<TUploadSampleK> PendingFulltextStatsUpload;
     TActorId HnswProbeReplyTo;
     bool CloseHnswPipes = false;
     bool ScheduleHnswProgress = false;
@@ -1828,6 +1866,15 @@ private:
         );
     }
 
+    TString GetUploadDatabase(const TIndexBuildInfo& buildInfo) const {
+        if (!buildInfo.RebuildIndexName.empty() && !buildInfo.IsBuildVectorIndex()) {
+            // A tenant may still share its parent SchemeShard. Resolve replacement tables
+            // against the database that owns the index build.
+            return TPath::Init(buildInfo.DomainPathId, Self).PathString();
+        }
+        return CanonizePath(Self->RootPathElements);
+    }
+
     void SendBuildSecondaryIndexRequest(TShardIdx shardIdx, TIndexBuildInfo& buildInfo) {
         auto ev = MakeHolder<TEvDataShard::TEvBuildIndexCreateRequest>();
         ev->Record.SetId(ui64(BuildId));
@@ -1856,7 +1903,7 @@ private:
             };
         }
 
-        ev->Record.SetDatabaseName(CanonizePath(Self->RootPathElements));
+        ev->Record.SetDatabaseName(GetUploadDatabase(buildInfo));
         ev->Record.SetTargetName(buildInfo.TargetName);
 
         auto shardId = FillScanRequestCommon(ev->Record, shardIdx, buildInfo);
@@ -2040,7 +2087,7 @@ private:
             ev->Record.AddDataColumns(column);
         }
 
-        ev->Record.SetDatabaseName(CanonizePath(Self->RootPathElements));
+        ev->Record.SetDatabaseName(GetUploadDatabase(buildInfo));
         ev->Record.SetTargetName(implTable.PathString());
 
         auto shardId = FillScanRequestCommon(ev->Record, shardIdx, buildInfo);
@@ -2059,7 +2106,7 @@ private:
         // The scanned table is the main table, except the compact rowid-mode posting fill, which scans
         // the row-id source table built by the prepass (see GetShardsPath).
         GetShardsPath(Self, buildInfo)->PathId.ToProto(ev->Record.MutablePathId());
-        ev->Record.SetDatabaseName(CanonizePath(Self->RootPathElements));
+        ev->Record.SetDatabaseName(GetUploadDatabase(buildInfo));
 
         if (buildInfo.IndexType == NKikimrSchemeOp::EIndexType::EIndexTypeGlobalJson ||
             buildInfo.IndexType == NKikimrSchemeOp::EIndexType::EIndexTypeGlobalJsonCompact) {
@@ -2108,7 +2155,7 @@ private:
         auto shardId = FillScanRequestCommon(ev->Record, shardIdx, buildInfo);
 
         const auto& shardStatus = buildInfo.Shards.at(shardIdx);
-        if (shardStatus.LastKeyAck) {
+        if (shardStatus.LastKeyAck && !RestartFulltextScan(buildInfo)) {
             TSerializedTableRange range = TSerializedTableRange(shardStatus.LastKeyAck, "", false, false);
             range.Serialize(*ev->Record.MutableKeyRange());
         } else {
@@ -2144,11 +2191,16 @@ private:
     void SendBuildFulltextDictRequest(TShardIdx shardIdx, TIndexBuildInfo& buildInfo) {
         auto ev = MakeHolder<TEvDataShard::TEvBuildFulltextDictRequest>();
         ev->Record.SetId(ui64(BuildId));
-        ev->Record.SetDatabaseName(CanonizePath(Self->RootPathElements));
+        ev->Record.SetDatabaseName(GetUploadDatabase(buildInfo));
 
         auto path = GetBuildPath(Self, buildInfo, NTableIndex::ImplTable);
 
-        ev->Record.SetIndexType(ConvertFulltextType(buildInfo.IndexType));
+        if (buildInfo.UseCounterSeedReceipts && (buildInfo.IndexType == NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance
+                || buildInfo.IsBuildFulltextPrefixedRelevance())) {
+            ev->Record.SetCounterSeedIndexType(ConvertFulltextType(buildInfo.IndexType));
+        } else {
+            ev->Record.SetIndexType(ConvertFulltextType(buildInfo.IndexType));
+        }
 
         if (buildInfo.IsBuildFulltextCompact()) {
             ev->Record.SetPostingTableName(path.PathString());
@@ -2207,6 +2259,11 @@ private:
         ToTabletSend.emplace(shardId, std::move(ev));
     }
 
+    static NTxProxy::EUploadRowsMode FulltextCounterUploadMode(const TIndexBuildInfo& buildInfo) {
+        return buildInfo.UseCounterSeedReceipts
+            ? NTxProxy::EUploadRowsMode::SeedIndexBuildCounters : NTxProxy::EUploadRowsMode::WriteToTableShadow;
+    }
+
     void SendUploadFulltextStatsRequest(TIndexBuildInfo& buildInfo) {
         ui64 totalDocLength = 0;
         ui64 docCount = 0;
@@ -2228,10 +2285,15 @@ private:
         (*types)[2] = {NTableIndex::NFulltext::SumDocLengthColumn, type};
 
         auto path = GetBuildPath(Self, buildInfo, NTableIndex::NFulltext::StatsTable);
-        auto actor = new TUploadSampleK(CanonizePath(Self->RootPathElements), path.PathString(),
-            buildInfo.ScanSettings, Self->SelfId(), BuildId, types, std::move(uploadRows));
+        auto actor = MakeHolder<TUploadSampleK>(GetUploadDatabase(buildInfo), path.PathString(),
+            buildInfo.ScanSettings, Self->SelfId(), BuildId, types, std::move(uploadRows), FulltextCounterUploadMode(buildInfo));
 
-        TActivationContext::AsActorContext().MakeFor(Self->SelfId()).Register(actor);
+        if (buildInfo.UseCounterSeedReceipts) {
+            // Wait for the persisted protocol before sending the first seed.
+            PendingFulltextStatsUpload = std::move(actor);
+        } else {
+            TActivationContext::AsActorContext().MakeFor(Self->SelfId()).Register(actor.Release());
+        }
 
         YDB_LOG_NOTICE(LogPrefix << "TTxBuildProgress: TUploadFulltextStats",
             {"buildInfo", buildInfo},
@@ -2279,8 +2341,8 @@ private:
         (*types)[1] = {NTableIndex::NFulltext::FreqColumn, type};
 
         auto path = GetBuildPath(Self, buildInfo, NTableIndex::NFulltext::DictTable);
-        auto actor = new TUploadSampleK(CanonizePath(Self->RootPathElements), path.PathString(),
-            buildInfo.ScanSettings, Self->SelfId(), BuildId, types, std::move(uploadRows));
+        auto actor = new TUploadSampleK(GetUploadDatabase(buildInfo), path.PathString(),
+            buildInfo.ScanSettings, Self->SelfId(), BuildId, types, std::move(uploadRows), FulltextCounterUploadMode(buildInfo));
 
         TActivationContext::AsActorContext().MakeFor(Self->SelfId()).Register(actor);
 
@@ -2335,8 +2397,8 @@ private:
         types->emplace_back(NTableIndex::NFulltext::SumDocLengthColumn, type);
 
         auto path = GetBuildPath(Self, buildInfo, NTableIndex::NFulltext::StatsTable);
-        auto actor = new TUploadSampleK(CanonizePath(Self->RootPathElements), path.PathString(),
-            buildInfo.ScanSettings, Self->SelfId(), BuildId, types, std::move(uploadRows));
+        auto actor = new TUploadSampleK(GetUploadDatabase(buildInfo), path.PathString(),
+            buildInfo.ScanSettings, Self->SelfId(), BuildId, types, std::move(uploadRows), FulltextCounterUploadMode(buildInfo));
 
         TActivationContext::AsActorContext().MakeFor(Self->SelfId()).Register(actor);
 
@@ -3338,6 +3400,8 @@ private:
                 buildInfo.DoneShards.size() == buildInfo.Shards.size();
             if (done) {
                 YDB_LOG_DEBUG(LogPrefix << "FillFulltextIndex Posting Done");
+                // Pin the protocol before the first counter upload.
+                buildInfo.UseCounterSeedReceipts = !buildInfo.RebuildIndexName.empty() && buildInfo.IsBuildFulltextRelevance();
                 if (buildInfo.IsBuildFulltextRelevance() && !buildInfo.IsBuildFulltextPrefixedRelevance()) {
                     NIceDb::TNiceDb db{txc.DB};
                     buildInfo.Sample.State = TIndexBuildInfo::TSample::EState::Collect;
@@ -3593,13 +3657,14 @@ public:
             } else if (!buildInfo.LockTxDone) {
                 Send(Self->SelfId(), MakeHolder<TEvSchemeShard::TEvNotifyTxCompletion>(ui64(buildInfo.LockTxId)));
             } else {
-                if (buildInfo.IsRebuild && RebuiltIndexHasCdcStream(Self, buildInfo)) {
-                    // A stream created before the lock would be dropped by the replacing move.
-                    NIceDb::TNiceDb db(txc.DB);
-                    Self->PersistBuildIndexAddIssue(db, buildInfo, "Cannot rebuild index with cdc streams");
-                    ChangeState(BuildId, TIndexBuildInfo::EState::Rejection_Unlocking);
-                    Progress(BuildId);
-                    break;
+                if (buildInfo.IsRebuild) {
+                    if (const auto issue = CheckRebuildSource(Self, buildInfo)) {
+                        NIceDb::TNiceDb db(txc.DB);
+                        Self->PersistBuildIndexAddIssue(db, buildInfo, issue);
+                        ChangeState(BuildId, TIndexBuildInfo::EState::Rejection_Unlocking);
+                        Progress(BuildId);
+                        break;
+                    }
                 }
                 if (buildInfo.IsBuildColumns()) {
                     if (buildInfo.HasFromSequenceBuildColumn()) {
@@ -4012,6 +4077,14 @@ public:
             }
             break;
         case TIndexBuildInfo::EState::Applying:
+            if (buildInfo.SubState == TIndexBuildInfo::ESubState::RebuildReplacing
+                && buildInfo.ApplyTxStatus == NKikimrScheme::StatusSuccess
+                && FindRebuildPolicyRestoreTable(Self, buildInfo)) {
+                // Older builds may have completed finalization before this SchemeShard restarted.
+                buildInfo.SubState = TIndexBuildInfo::ESubState::RebuildRestoringPolicy;
+                NIceDb::TNiceDb db(txc.DB);
+                Self->PersistBuildIndexState(db, buildInfo);
+            }
             if (buildInfo.ApplyTxId == InvalidTxId) {
                 AllocateTxId(BuildId);
             } else if (buildInfo.ApplyTxStatus == NKikimrScheme::StatusSuccess) {
@@ -4264,6 +4337,9 @@ public:
     }
 
     void DoComplete(const TActorContext& ctx) override {
+        if (PendingFulltextStatsUpload) {
+            ctx.Register(PendingFulltextStatsUpload.Release());
+        }
         if (CloseHnswPipes) {
             Self->IndexBuildPipes.CloseAll(BuildId, ctx);
         }
@@ -4949,6 +5025,12 @@ struct TSchemeShard::TIndexBuilder::TTxReplyFulltextIndex: public TTxShardReply<
     {
     }
 
+    void UpdateLastKeyAck(TIndexBuildShardStatus& shardStatus, TIndexBuildInfo& buildInfo, const TString& lastKeyAck) override {
+        if (!RestartFulltextScan(buildInfo)) {
+            TTxShardReply::UpdateLastKeyAck(shardStatus, buildInfo, lastKeyAck);
+        }
+    }
+
     void HandleProgress(NIceDb::TNiceDb&, TIndexBuildShardStatus& shardStatus, TIndexBuildInfo& buildInfo) override {
         UpdateLastKeyAck(shardStatus, buildInfo, Response->Get()->Record.GetLastKeyAck());
     }
@@ -5022,6 +5104,19 @@ struct TSchemeShard::TIndexBuilder::TTxReplyProgress: public TTxShardReply<TEvDa
     }
 };
 
+// Keep the table lock until the replacement owned by this build is gone. In particular,
+// a Ready temporary UNIQUE index still participates in writes until the drop completes.
+static bool IsRebuildCleanup(const TIndexBuildInfo& build, TTxId txId) {
+    return txId == build.ApplyTxId && !build.RebuildIndexName.empty() && !build.IsBuildVectorIndex()
+        && (build.State == TIndexBuildInfo::EState::Cancellation_Applying || build.State == TIndexBuildInfo::EState::Rejection_Applying);
+}
+
+static bool HasOwnedRebuildShadow(TSchemeShard* ss, const TIndexBuildInfo& build) {
+    const auto shadow = TPath::Init(build.TablePathId, ss).Child(build.RebuildIndexName);
+    return shadow.IsResolved() && !shadow.IsDeleted()
+        && build.OwnsRebuildShadow(shadow->ParentPathId, shadow.LeafName(), shadow->CreateTxId);
+}
+
 struct TSchemeShard::TIndexBuilder::TTxReplyCompleted: public TSchemeShard::TIndexBuilder::TTxReply {
 private:
     TTxId CompletedTxId;
@@ -5074,6 +5169,27 @@ public:
         );
 
         NIceDb::TNiceDb db(txc.DB);
+
+        if (txId == buildInfo.ApplyTxId && buildInfo.ApplyTxDone && !buildInfo.RebuildIndexName.empty() && !buildInfo.IsBuildVectorIndex()) {
+            return true;
+        }
+        if (IsRebuildCleanup(buildInfo, txId)) {
+            // A second delivery of the proposal may have been accepted since the first rejection.
+            const auto* op = Self->Operations.FindPtr(txId);
+            if ((op && !(*op)->IsReadyToNotify()) || Self->Publications.contains(txId)) {
+                Send(Self->SelfId(), MakeHolder<TEvSchemeShard::TEvNotifyTxCompletion>(ui64(txId)));
+                return true;
+            }
+            if (HasOwnedRebuildShadow(Self, buildInfo)) {
+                Self->TxIdToIndexBuilds.erase(txId);
+                buildInfo.ApplyTxId = InvalidTxId;
+                buildInfo.ApplyTxStatus = NKikimrScheme::StatusSuccess;
+                buildInfo.ApplyTxDone = false;
+                Self->PersistBuildIndexApplyTx(db, buildInfo);
+                Progress(BuildId);
+                return true;
+            }
+        }
 
         switch (const auto state = buildInfo.State; state) {
         case TIndexBuildInfo::EState::Locking:
@@ -5166,11 +5282,20 @@ public:
 struct TSchemeShard::TIndexBuilder::TTxReplyModify: public TSchemeShard::TIndexBuilder::TTxReply {
 private:
     TEvSchemeShard::TEvModifySchemeTransactionResult::TPtr ModifyResult;
+    TTxId RetryCleanupTx;
+
 public:
     explicit TTxReplyModify(TSelf* self, TEvSchemeShard::TEvModifySchemeTransactionResult::TPtr& modifyResult)
         : TTxReply(self, InvalidIndexBuildId)
         , ModifyResult(modifyResult)
     {}
+
+    void DoComplete(const TActorContext& ctx) override {
+        if (RetryCleanupTx) {
+            ctx.Schedule(TDuration::Seconds(1), std::make_unique<IEventHandle>(Self->SelfId(), Self->SelfId(),
+                new TEvSchemeShard::TEvNotifyTxCompletion(ui64(RetryCleanupTx))));
+        }
+    }
 
     void ReplyOnCreation(const TIndexBuildInfo& buildInfo,
                          const Ydb::StatusIds::StatusCode status = Ydb::StatusIds::SUCCESS) {
@@ -5247,6 +5372,16 @@ public:
             ReplyOnCreation(buildInfo, statusCode);
             return true;
         };
+
+        if (txId == buildInfo.ApplyTxId && buildInfo.ApplyTxDone && !buildInfo.RebuildIndexName.empty() && !buildInfo.IsBuildVectorIndex()) {
+            return true;
+        }
+        if (record.GetStatus() != NKikimrScheme::StatusAccepted && IsRebuildCleanup(buildInfo, txId)) {
+            buildInfo.ApplyTxStatus = record.GetStatus();
+            Self->PersistBuildIndexApplyTx(db, buildInfo);
+            RetryCleanupTx = txId;
+            return true;
+        }
 
         auto shouldRetry = [&]() {
             if (record.GetStatus() == NKikimrScheme::StatusMultipleModifications) {
@@ -5394,6 +5529,12 @@ public:
         {
             Y_ENSURE(txId == buildInfo.ApplyTxId);
 
+            if (buildInfo.SubState == TIndexBuildInfo::ESubState::RebuildRestoringPolicy
+                && record.GetStatus() == NKikimrScheme::StatusAlreadyExists) {
+                buildInfo.ApplyTxStatus = NKikimrScheme::StatusAccepted;
+                Self->PersistBuildIndexApplyTx(db, buildInfo);
+                break;
+            }
             if (shouldRetry()) {
                 buildInfo.ApplyTxId = InvalidTxId;
                 buildInfo.ApplyTxStatus = NKikimrScheme::StatusSuccess;

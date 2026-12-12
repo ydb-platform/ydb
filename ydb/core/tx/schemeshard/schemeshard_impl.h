@@ -454,6 +454,7 @@ public:
     bool EnableBorrowedSplitCompaction = false;
     bool EnableMoveIndex = true;
     bool EnableRebuildIndex = false;
+    bool EnableRebuildGlobalSyncIndexes = false;
     bool EnableAlterDatabaseCreateHiveFirst = false;
     bool EnableStatistics = false;
     bool EnableWasmCompileController = false;
@@ -1975,6 +1976,9 @@ public:
     THashMap<TIndexBuildId, std::shared_ptr<TIndexBuildInfo>> IndexBuilds;
     THashMap<TString, std::shared_ptr<TIndexBuildInfo>> IndexBuildsByUid;
     TSet<std::pair<TInstant, TIndexBuildId>> IndexBuildsByTime;
+    // REBUILD snapshots live implementation partitioning at admission, before taking its table lock.
+    TSet<std::pair<TPathId, TIndexBuildId>> ActiveGlobalRebuildsByTable;
+    bool IsPartitioningFrozenForRebuild(const TPathElement& index, std::string_view tableName) const;
     THashMap<TTxId, TIndexBuildId> TxIdToIndexBuilds;
     THashMap<TActorId, TIndexBuildId> HnswProbeAliases;
     void ClearHnswProbeAlias(TIndexBuildInfo& buildInfo);

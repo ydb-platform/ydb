@@ -3713,6 +3713,7 @@ struct TTableIndexInfo : public TSimpleRefCount<TTableIndexInfo> {
     ui64 AlterVersion = 1;
     EType Type;
     EState State;
+    bool IsRebuildShadow = false;
 
     TVector<TString> IndexKeys;
     TVector<TString> IndexDataColumns;

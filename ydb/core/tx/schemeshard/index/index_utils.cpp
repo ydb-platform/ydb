@@ -1418,7 +1418,7 @@ TFulltextRowIdClassification ClassifyFulltextRowId(
             continue;
         }
         const auto& info = it->second;
-        if (info->Type != NKikimrSchemeOp::EIndexTypeGlobalUnique) {
+        if (info->IsRebuildShadow || info->Type != NKikimrSchemeOp::EIndexTypeGlobalUnique) {
             continue;
         }
         if (info->IndexKeys.size() != 1) {

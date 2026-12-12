@@ -2787,6 +2787,11 @@
                 "ColumnId": 6,
                 "ColumnName": "Description",
                 "ColumnType": "String"
+            },
+            {
+                "ColumnId": 7,
+                "ColumnName": "IsRebuildShadow",
+                "ColumnType": "Bool"
             }
         ],
         "ColumnsDropped": [],
@@ -2797,7 +2802,8 @@
                     3,
                     4,
                     5,
-                    6
+                    6,
+                    7
                 ],
                 "RoomID": 0,
                 "Codec": 0,
@@ -2849,6 +2855,11 @@
                 "ColumnId": 6,
                 "ColumnName": "Description",
                 "ColumnType": "String"
+            },
+            {
+                "ColumnId": 7,
+                "ColumnName": "IsRebuildShadow",
+                "ColumnType": "Bool"
             }
         ],
         "ColumnsDropped": [],
@@ -2859,7 +2870,8 @@
                     3,
                     4,
                     5,
-                    6
+                    6,
+                    7
                 ],
                 "RoomID": 0,
                 "Codec": 0,
@@ -5077,6 +5089,11 @@
                 "ColumnId": 5,
                 "ColumnName": "State",
                 "ColumnType": "Uint32"
+            },
+            {
+                "ColumnId": 7,
+                "ColumnName": "IsRebuildShadow",
+                "ColumnType": "Bool"
             }
         ],
         "ColumnsDropped": [],
@@ -5087,7 +5104,8 @@
                     2,
                     3,
                     4,
-                    5
+                    5,
+                    7
                 ],
                 "RoomID": 0,
                 "Codec": 0,
@@ -5487,6 +5505,16 @@
                 "ColumnId": 63,
                 "ColumnName": "HnswProbeRound",
                 "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 64,
+                "ColumnName": "RebuildSourceLocalId",
+                "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 65,
+                "ColumnName": "RebuildSourceVersion",
+                "ColumnType": "Uint64"
             }
         ],
         "ColumnsDropped": [],
@@ -5555,7 +5583,9 @@
                     60,
                     61,
                     62,
-                    63
+                    63,
+                    64,
+                    65
                 ],
                 "RoomID": 0,
                 "Codec": 0,

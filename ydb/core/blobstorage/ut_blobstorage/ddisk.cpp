@@ -1285,9 +1285,16 @@ Y_UNIT_TEST_SUITE(DDisk) {
         auto info = f.GetPBInfo(false, true);
         UNIT_ASSERT(!info->Get()->EraseBarriers.contains({f.PBCreds[0].TabletId, 0}));
 
-        // A delayed registration from before retirement must not recreate it.
+        // A delayed registration from before retirement must not recreate it. The retirement released the
+        // connection, so the registration comes over a new one of the same generation.
+        auto reconnectedCreds = f.PBCreds[0];
         f.Env.Runtime->Send(new IEventHandle(f.PBServiceId, f.Edge,
-            new NDDisk::TEvRegisterPersistentBuffer(f.PBCreds[0], token)), f.Edge.NodeId());
+            new NDDisk::TEvConnect(reconnectedCreds)), f.Edge.NodeId());
+        auto reconnected = f.Env.WaitForEdgeActorEvent<NDDisk::TEvConnectResult>(f.Edge, false);
+        UNIT_ASSERT(reconnected->Get()->Record.GetStatus() == NKikimrBlobStorage::NDDisk::TReplyStatus::OK);
+        reconnectedCreds.ConnectionToken.emplace(reconnected->Get()->Record.GetConnectionToken());
+        f.Env.Runtime->Send(new IEventHandle(f.PBServiceId, f.Edge,
+            new NDDisk::TEvRegisterPersistentBuffer(reconnectedCreds, token)), f.Edge.NodeId());
         auto stale = f.Env.WaitForEdgeActorEvent<NDDisk::TEvRegisterPersistentBufferResult>(f.Edge, false);
         UNIT_ASSERT(stale->Get()->Record.GetStatus() == NKikimrBlobStorage::NDDisk::TReplyStatus::OUTDATED);
 

@@ -711,6 +711,25 @@ Y_UNIT_TEST_SUITE(TOracle)
             oracle.GetFlushRequestCooldown(THostMask::MakeOne(0)));
     }
 
+    Y_UNIT_TEST(PBufferReconnectDelayIsIndependentOfDDisk)
+    {
+        NProto::TStorageServiceConfig rawConfig;
+        auto storageConfig = std::make_shared<TStorageConfig>(rawConfig);
+        TOracle oracle(storageConfig, nullptr, DefaultHostHealths);
+
+        const auto initial = oracle.GetPBufferReconnectDelay(1);
+        UNIT_ASSERT_GT(oracle.GetPBufferReconnectDelay(1), initial);
+
+        // PBuffer reconnects do not delay the DDisk of the host, and a DDisk
+        // connect does not reset the PBuffer backoff.
+        UNIT_ASSERT_VALUES_EQUAL(initial, oracle.GetHostReconnectDelay(1));
+        oracle.OnDDiskConnected(1, TInstant::Now());
+        UNIT_ASSERT_GT(oracle.GetPBufferReconnectDelay(1), initial);
+
+        oracle.OnPBufferConnected(1);
+        UNIT_ASSERT_VALUES_EQUAL(initial, oracle.GetPBufferReconnectDelay(1));
+    }
+
     Y_UNIT_TEST(ThinkDoesNotQueryAddHostWhenAllHostsOnline)
     {
         NProto::TStorageServiceConfig rawConfig;

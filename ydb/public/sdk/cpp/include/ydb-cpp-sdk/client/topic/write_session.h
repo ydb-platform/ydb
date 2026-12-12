@@ -101,6 +101,7 @@ struct TWriteSessionSettings : public TRequestSettings<TWriteSessionSettings> {
 
     //! codec and level to use for data compression prior to write.
     FLUENT_SETTING_DEFAULT(ECodec, Codec, ECodec::GZIP);
+    //! Sets the compression level passed to the selected codec.
     FLUENT_SETTING_DEFAULT(int32_t, CompressionLevel, 4);
 
     //! Inner compression for Kafka record batch payload when Codec is KAFKA_BATCH.
@@ -127,20 +128,19 @@ struct TWriteSessionSettings : public TRequestSettings<TWriteSessionSettings> {
 
     TWriteSessionMeta Meta_;
 
-    //! Writer will accumulate messages until reaching up to BatchFlushSize bytes
-    //! but for no longer than BatchFlushInterval.
-    //! Upon reaching FlushInterval or FlushSize limit, all messages will be written with one batch.
-    //! Greatly increases performance for small messages.
-    //! Zero BatchFlushInterval or BatchFlushSizeBytes disables the corresponding limit (immediate flush).
+    //! Sets how long the writer can accumulate messages before flushing a batch. Zero flushes immediately.
     FLUENT_SETTING_DEFAULT(TDuration, BatchFlushInterval, TDuration::Seconds(1));
+    //! Flushes an accumulated batch when it reaches this size in bytes. Zero flushes immediately.
     FLUENT_SETTING_OPTIONAL(uint64_t, BatchFlushSizeBytes);
 
     //! Max number of logical messages packed into a single write block.
     //! Values greater than 1 are sent as a single batch block.
     FLUENT_SETTING_DEFAULT(uint32_t, BatchFlushMessageCount, 1);
 
+    //! Sets the timeout for establishing the write stream. Defaults to 30 seconds.
     FLUENT_SETTING_DEFAULT(TDuration, ConnectTimeout, TDuration::Seconds(30));
 
+    //! Supplies counters to record write-session activity.
     FLUENT_SETTING_OPTIONAL(TWriterCounters::TPtr, Counters);
 
     //! Executor for compression tasks and sending messages.
@@ -179,9 +179,10 @@ struct TWriteSessionSettings : public TRequestSettings<TWriteSessionSettings> {
         }
 
         //! Executor for handlers.
-        //! If not set, default single threaded executor will be used.
+        //! Uses the topic client's default handler executor when unset for an asynchronous write session.
         FLUENT_SETTING(IExecutor::TPtr, HandlersExecutor);
 
+        //! @deprecated Use ReadyToAcceptHandler().
         [[deprecated("Typo in name. Use ReadyToAcceptHandler instead.")]]
         TSelf& ReadyToAcceptHander(const TReadyToAcceptHandler& value) {
             return ReadyToAcceptHandler(value);
@@ -194,6 +195,7 @@ struct TWriteSessionSettings : public TRequestSettings<TWriteSessionSettings> {
     //! Enables validation of SeqNo. If enabled, then writer will check writing with seqNo and without it and throws exception.
     FLUENT_SETTING_DEFAULT(bool, ValidateSeqNo, true);
 
+    //! Controls producer ID tracking for transactional writes.
     TWriteSessionSettings& SetTrackProducerIdInTx(bool value);
 };
 
@@ -222,7 +224,9 @@ struct TDeferredPublication {
 
     static constexpr size_t MaxExtPublicationIdLength = MaxDeferredPublishExtIdLength;
 
+    //! Server-assigned publication identifier used by write and publication requests.
     uint64_t IntPublicationId = 0;
+    //! Optional application-supplied label for this publication.
     std::optional<std::string> ExtPublicationId;
 
     TDeferredPublication();
@@ -263,15 +267,18 @@ private:
 
 public:
     TWriteMessage() = delete;
+    //! Constructs a message from a payload view. Keep the payload alive until the write call returns.
     TWriteMessage(std::string_view data)
         : Data(data)
     {}
 
+    //! Constructs a message with a producer routing key and a borrowed payload.
     TWriteMessage(const std::string& key, std::string_view data)
         : Data(data)
         , Key(key)
     {}
 
+    //! Constructs a message for an explicit producer partition with a borrowed payload.
     TWriteMessage(uint32_t partition, std::string_view data)
         : Data(data)
         , Partition(partition)
@@ -346,6 +353,7 @@ public:
     }
 
     template<Serializable T>
+    //! Serializes a value using Serialize() and owns the resulting payload.
     TWriteMessage(const T& data)
         : DataHolder(Serialize(data))
         , Data(*DataHolder)
@@ -360,6 +368,7 @@ public:
         return result;
     }
 
+    //! Returns whether the message already carries encoded data and a codec ID.
     bool Compressed() const {
         return Codec.has_value();
     }
@@ -382,21 +391,24 @@ public:
     //! Message metadata. Limited to 4096 characters overall (all keys and values combined).
     FLUENT_SETTING(TMessageMeta, MessageMeta);
 
-    //! Transaction id
+    //! Associates the write with a transaction. The message becomes visible when the transaction commits.
     FLUENT_SETTING_OPTIONAL(std::reference_wrapper<TTransactionBase>, Tx);
 
     //! Deferred publication identity. Incompatible with Tx.
     FLUENT_SETTING_OPTIONAL(TDeferredPublication, DeferredPublication);
 
+    //! Returns the transaction supplied through Tx(), if any.
     TTransactionBase* GetTxPtr() const
     {
         return Tx_ ? &Tx_->get() : nullptr;
     }
 
+    //! Returns the message key used for producer routing, if supplied.
     const std::optional<std::string>& GetKey() const {
         return Key;
     }
 
+    //! Returns the explicit producer partition, if supplied.
     const std::optional<uint32_t>& GetPartition() const {
         return Partition;
     }
@@ -417,7 +429,8 @@ public:
                        const TDuration& blockTimeout = TDuration::Max()) = 0;
 
 
-    //! Write single message. Deprecated method with only basic message options.
+    //! Enqueues a message with the basic payload, sequence number, and creation timestamp options.
+    //! @deprecated Use Write() with a TWriteMessage.
     virtual bool Write(std::string_view data, std::optional<uint64_t> seqNo = std::nullopt, std::optional<TInstant> createTimestamp = std::nullopt,
                        const TDuration& blockTimeout = TDuration::Max()) = 0;
 
@@ -433,6 +446,7 @@ public:
     //! Returns true if write session is alive and active. False if session was closed.
     virtual bool IsAlive() const = 0;
 
+    //! Returns the counters collected for this write session.
     virtual TWriterCounters::TPtr GetCounters() = 0;
 
     //! Close immediately and destroy, don't wait for anything.

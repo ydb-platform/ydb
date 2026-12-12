@@ -8,6 +8,7 @@ using TCounterPtr = ::NMonitoring::TDynamicCounters::TCounterPtr;
 
 #define TOPIC_COUNTERS_HISTOGRAM_SETUP ::NMonitoring::ExplicitHistogram({0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100})
 
+//! Counters for write throughput, buffered messages, errors, and memory usage.
 struct TWriterCounters : public TThrRefBase {
     using TSelf = TWriterCounters;
     using TPtr = TIntrusivePtr<TSelf>;
@@ -54,6 +55,7 @@ struct TWriterCounters : public TThrRefBase {
     ::NMonitoring::THistogramPtr CompressedBytesInflightUsageByTime;
 };
 
+//! Counters for read throughput, buffered messages, errors, and memory usage.
 struct TReaderCounters: public TThrRefBase {
     using TSelf = TReaderCounters;
     using TPtr = TIntrusivePtr<TSelf>;
@@ -84,6 +86,7 @@ struct TReaderCounters: public TThrRefBase {
     TCounterPtr MessagesRead;
     TCounterPtr BytesReadCompressed;
 
+    //! Current server read budget tracked by the client.
     TCounterPtr ReadSizeBudget;
 
     TCounterPtr BytesInflightUncompressed;
@@ -105,6 +108,7 @@ struct TReaderCounters: public TThrRefBase {
     ::NMonitoring::THistogramPtr CompressedBytesInflightUsageByTime;
 };
 
+//! Initializes any missing reader counters and histograms.
 inline void MakeCountersNotNull(TReaderCounters& counters) {
     if (!counters.Errors) {
         counters.Errors = MakeIntrusive<::NMonitoring::TCounterForPtr>(true);
@@ -160,6 +164,7 @@ inline void MakeCountersNotNull(TReaderCounters& counters) {
     }
 }
 
+//! Returns whether any reader counter or histogram is missing.
 inline bool HasNullCounters(TReaderCounters& counters) {
     return !counters.Errors
         || !counters.CurrentSessionLifetimeMs

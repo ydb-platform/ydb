@@ -20,6 +20,7 @@ namespace NYdb::inline Dev {
 
 namespace NYdb::inline Dev::NTopic {
 
+//! Selects the metering model for topics in serverless databases.
 enum class EMeteringMode : uint32_t {
     Unspecified = 0,
     ReservedCapacity = 1,
@@ -28,6 +29,7 @@ enum class EMeteringMode : uint32_t {
     Unknown = std::numeric_limits<int>::max(),
 };
 
+//! Controls whether topic partitions can split, merge, or pause automatic scaling.
 enum class EAutoPartitioningStrategy: uint32_t {
     Unspecified = 0,
     Disabled = 1,
@@ -36,12 +38,14 @@ enum class EAutoPartitioningStrategy: uint32_t {
     Paused = 4,
 };
 
+//! Selects streaming consumption or shared queue-style consumption.
 enum class EConsumerType {
     Unspecified = 0,
     Streaming = 1,
     Shared = 2,
 };
 
+//! Action to apply when a message reaches the shared consumer dead-letter threshold.
 enum class EDeadLetterAction {
     Unspecified = 0,
     Delete = 1,
@@ -52,25 +56,32 @@ enum class EDeadLetterAction {
 // 1 - database level metrics
 // 2 - object level metrics
 // 3 - detailed metrics
+//! Topic metrics granularity. 0 disables metrics, 1 selects database, 2 selects object, and 3 selects detailed metrics.
 using EMetricsLevel = uint32_t;
 
+//! Condition that triggers a shared consumer dead-letter action.
 class TDeadLetterPolicyCondition {
 public:
     TDeadLetterPolicyCondition(const Ydb::Topic::DeadLetterPolicyCondition&);
 
+    //! Returns the number of processing attempts allowed before the action applies.
     ui32 GetMaxProcessingAttempts() const;
 
 private:
     ui32 MaxProcessingAttempts_ = 0;
 };
 
+//! Dead-letter configuration reported for a shared consumer.
 class TDeadLetterPolicy {
 public:
     TDeadLetterPolicy(const Ydb::Topic::DeadLetterPolicy&);
 
+    //! Returns whether the policy is enabled.
     bool GetEnabled() const;
     const TDeadLetterPolicyCondition& GetCondition() const;
+    //! Returns the configured delete or move action.
     EDeadLetterAction GetAction() const;
+    //! Returns the destination queue for the move action.
     const std::string& GetDeadLetterQueue() const;
 
 private:
@@ -81,21 +92,30 @@ private:
 
 };
 
+//! Configuration of one consumer as reported by a describe request.
 class TConsumer {
 public:
     TConsumer(const Ydb::Topic::Consumer&);
 
     const std::string& GetConsumerName() const;
     EConsumerType GetConsumerType() const;
+    //! Returns whether this consumer protects unread messages from normal retention expiry.
     bool GetImportant() const;
+    //! Returns the minimum retention period for uncommitted messages, if configured.
     TDuration GetAvailabilityPeriod() const;
+    //! Returns the earliest eligible server write timestamp for this consumer.
     const TInstant& GetReadFrom() const;
     const std::vector<ECodec>& GetSupportedCodecs() const;
     const std::map<std::string, std::string>& GetAttributes() const;
+    //! Returns the shared consumer setting for preserving order within a message group.
     bool GetKeepMessagesOrder() const;
+    //! Returns the shared consumer visibility timeout while a message is being processed.
     TDuration GetDefaultProcessingTimeout() const;
+    //! Returns the shared consumer default wait for an empty queue.
     TDuration GetReceiveMessageWaitTime() const;
+    //! Returns the shared consumer default delay before a new message becomes visible.
     TDuration GetReceiveMessageDelay() const;
+    //! Returns the shared consumer dead-letter configuration.
     const TDeadLetterPolicy& GetDeadLetterPolicy() const;
 
 private:
@@ -113,12 +133,16 @@ private:
     TDuration ReceiveMessageDelay_;
 };
 
+//! Aggregate statistics returned when topic statistics are requested.
 class TTopicStats {
 public:
     TTopicStats(const Ydb::Topic::DescribeTopicResult::TopicStats& topicStats);
 
+    //! Returns the approximate storage size of the topic in bytes.
     uint64_t GetStoreSizeBytes() const;
+    //! Returns the maximum reported delay between message creation and writing.
     TDuration GetMaxWriteTimeLag() const;
+    //! Returns the earliest last-write timestamp across the topic partitions.
     TInstant GetMinLastWriteTime() const;
     uint64_t GetBytesWrittenPerMinute() const;
     uint64_t GetBytesWrittenPerHour() const;
@@ -134,14 +158,19 @@ private:
 };
 
 
+//! Statistics for the retained data and write activity of one partition.
 class TPartitionStats {
 public:
     TPartitionStats(const Ydb::Topic::PartitionStats& partitionStats);
 
+    //! Returns the start of the partition offset range.
     uint64_t GetStartOffset() const;
+    //! Returns the exclusive end of the partition offset range.
     uint64_t GetEndOffset() const;
+    //! Returns the approximate partition storage size in bytes.
     uint64_t GetStoreSizeBytes() const;
     TDuration GetMaxWriteTimeLag() const;
+    //! Returns the timestamp of the most recent partition write.
     TInstant GetLastWriteTime() const;
     uint64_t GetBytesWrittenPerMinute() const;
     uint64_t GetBytesWrittenPerHour() const;
@@ -158,16 +187,23 @@ private:
     uint64_t BytesWrittenPerDay_;
 };
 
+//! Reported read and commit positions of a consumer on one partition.
 class TPartitionConsumerStats {
 public:
     TPartitionConsumerStats(const Ydb::Topic::DescribeConsumerResult::PartitionConsumerStats& partitionStats);
+    //! Returns the next offset after the committed range.
     uint64_t GetCommittedOffset() const;
+    //! Returns the last reported offset read by this consumer.
     uint64_t GetLastReadOffset() const;
     std::string GetReaderName() const;
+    //! Returns the read session currently associated with this partition.
     std::string GetReadSessionId() const;
     const TInstant& GetLastReadTime() const;
+    //! Returns the reported maximum delay from server write to consumption.
     const TDuration& GetMaxReadTimeLag() const;
+    //! Returns the reported maximum delay from message creation to server write.
     const TDuration& GetMaxWriteTimeLag() const;
+    //! Returns the reported age of the last committed message.
     const TDuration& GetMaxCommittedTimeLag() const;
 
 private:
@@ -182,11 +218,14 @@ private:
 };
 
 // Topic partition location
+//! Location of a topic partition and the generation of that assignment.
 class TPartitionLocation {
 public:
     TPartitionLocation(const Ydb::Topic::PartitionLocation& partitionLocation);
     TPartitionLocation(std::int32_t nodeId, std::int64_t generation);
+    //! Returns the ID of the node hosting the partition.
     int32_t GetNodeId() const;
+    //! Returns the reported partition generation.
     int64_t GetGeneration() const;
 
 private:
@@ -197,21 +236,30 @@ private:
     int64_t Generation_ = 2;
 };
 
+//! Metadata for a topic partition, including split and merge lineage.
 class TPartitionInfo {
 public:
     TPartitionInfo(const Ydb::Topic::DescribeTopicResult::PartitionInfo& partitionInfo);
     TPartitionInfo(const Ydb::Topic::DescribeConsumerResult::PartitionInfo& partitionInfo);
 
     uint64_t GetPartitionId() const;
+    //! Returns whether the partition is open for writes.
     bool GetActive() const;
+    //! Returns the partitions created by splitting or merging this partition.
     const std::vector<uint64_t> GetChildPartitionIds() const;
+    //! Returns the partitions from which this partition was created.
     const std::vector<uint64_t> GetParentPartitionIds() const;
 
+    //! Returns partition statistics when included in the response.
     const std::optional<TPartitionStats>& GetPartitionStats() const;
+    //! Returns consumer statistics for this partition when included in the response.
     const std::optional<TPartitionConsumerStats>& GetPartitionConsumerStats() const;
+    //! Returns the partition location when the describe request requested it.
     const std::optional<TPartitionLocation>& GetPartitionLocation() const;
 
+    //! Returns the lower routing-key bound, if any.
     const std::optional<std::string>& GetFromBound() const;
+    //! Returns the upper routing-key bound, if any.
     const std::optional<std::string>& GetToBound() const;
 
 private:
@@ -231,6 +279,7 @@ private:
 struct TAlterPartitioningSettings;
 struct TAlterTopicSettings;
 
+//! Automatic split and merge policy based on partition write load.
 struct TAutoPartitioningSettings {
 friend struct TAutoPartitioningSettingsBuilder;
 public:
@@ -250,8 +299,11 @@ public:
     void SerializeTo(Ydb::Topic::AutoPartitioningSettings& proto) const;
 
     EAutoPartitioningStrategy GetStrategy() const;
+    //! Returns the observation window used to evaluate sustained write load.
     TDuration GetStabilizationWindow() const;
+    //! Returns the write utilization threshold for considering a merge.
     ui32 GetDownUtilizationPercent() const;
+    //! Returns the write utilization threshold for considering a split.
     ui32 GetUpUtilizationPercent() const;
 private:
     EAutoPartitioningStrategy Strategy_;
@@ -260,22 +312,29 @@ private:
     ui32 UpUtilizationPercent_;
 };
 
+//! Updates the automatic split and merge policy in an alter-topic request.
 struct TAlterAutoPartitioningSettings {
     using TSelf = TAlterAutoPartitioningSettings;
 public:
     TAlterAutoPartitioningSettings(TAlterPartitioningSettings& parent): Parent_(parent) {}
 
+    //! Selects which automatic split and merge actions are allowed.
     FLUENT_SETTING_OPTIONAL(EAutoPartitioningStrategy, Strategy);
+    //! Sets how long write load must stay beyond a threshold before a partition becomes eligible for scaling.
     FLUENT_SETTING_OPTIONAL(TDuration, StabilizationWindow);
+    //! Sets the write utilization threshold below which a partition becomes a merge candidate.
     FLUENT_SETTING_OPTIONAL(ui64, DownUtilizationPercent);
+    //! Sets the write utilization threshold above which a partition can split.
     FLUENT_SETTING_OPTIONAL(ui64, UpUtilizationPercent);
 
+    //! Returns the parent partitioning settings.
     TAlterPartitioningSettings& EndAlterAutoPartitioningSettings() { return Parent_; };
 
 private:
     TAlterPartitioningSettings& Parent_;
 };
 
+//! Partition count bounds and automatic scaling policy of a topic.
 class TPartitioningSettings {
     using TSelf = TPartitioningSettings;
     friend struct TPartitioningSettingsBuilder;
@@ -292,8 +351,12 @@ public:
 
     void SerializeTo(Ydb::Topic::PartitioningSettings& proto) const;
 
+    //! Returns the minimum number of active partitions for automatic scaling.
     uint64_t GetMinActivePartitions() const;
+    //! Returns the maximum number of active partitions for automatic scaling.
     uint64_t GetMaxActivePartitions() const;
+   //! Returns the maximum number of active partitions for automatic scaling.
+    //! @deprecated Use GetMaxActivePartitions() for the automatic split limit.
     uint64_t GetPartitionCountLimit() const;
     TAutoPartitioningSettings GetAutoPartitioningSettings() const;
 private:
@@ -305,16 +368,21 @@ private:
 
 struct TAlterTopicSettings;
 
+//! Updates active partition counts and automatic scaling in an alter-topic request.
 struct TAlterPartitioningSettings {
     using TSelf = TAlterPartitioningSettings;
 public:
     TAlterPartitioningSettings(TAlterTopicSettings& parent): Parent_(parent) {}
 
+    //! Sets the minimum number of active partitions. Automatic merges stop at this count.
     FLUENT_SETTING_OPTIONAL(uint64_t, MinActivePartitions);
+    //! Sets the maximum number of active partitions. Zero uses the effective minimum.
     FLUENT_SETTING_OPTIONAL(uint64_t, MaxActivePartitions);
 
+    //! Returns the parent topic settings.
     TAlterTopicSettings& EndAlterTopicPartitioningSettings() { return Parent_; };
 
+    //! Starts editing the automatic split and merge policy.
     TAlterAutoPartitioningSettings& BeginAlterAutoPartitioningSettings() {
         AutoPartitioningSettings_.emplace(*this);
         return *AutoPartitioningSettings_;
@@ -326,6 +394,7 @@ private:
     TAlterTopicSettings& Parent_;
 };
 
+//! Topic configuration and partition metadata returned by DescribeTopic().
 class TTopicDescription {
     friend class NYdb::TProtoAccessor;
 
@@ -334,24 +403,31 @@ public:
 
     const std::string& GetOwner() const;
 
+    //! Returns the virtual timestamp at which the topic was created.
     const NScheme::TVirtualTimestamp& GetCreationTimestamp() const;
 
     const std::vector<NScheme::TPermissions>& GetPermissions() const;
 
+    //! Returns the permissions effective on this topic, including inherited permissions.
     const std::vector<NScheme::TPermissions>& GetEffectivePermissions() const;
 
+    //! Returns whether the topic blocks permission inheritance.
     bool GetInterruptInheritance() const;
 
     const TPartitioningSettings& GetPartitioningSettings() const;
 
+    //! Returns the reported total partition count.
     uint32_t GetTotalPartitionsCount() const;
 
+    //! Returns partition metadata and any requested per-partition statistics or locations.
     const std::vector<TPartitionInfo>& GetPartitions() const;
 
     const std::vector<ECodec>& GetSupportedCodecs() const;
 
+    //! Returns the configured time-based retention period.
     const TDuration& GetRetentionPeriod() const;
 
+    //! Returns the storage retention limit in MB, when reported.
     std::optional<uint64_t> GetRetentionStorageMb() const;
 
     uint64_t GetPartitionWriteSpeedBytesPerSecond() const;
@@ -370,10 +446,13 @@ public:
 
     EMeteringMode GetMeteringMode() const;
 
+    //! Returns the statistics payload. Request IncludeStats for populated statistics.
     const TTopicStats& GetTopicStats() const;
 
+    //! Returns the topic metrics level override, if present.
     std::optional<EMetricsLevel> GetMetricsLevel() const;
 
+    //! Copies the topic configuration into a create-topic request.
     void SerializeTo(Ydb::Topic::CreateTopicRequest& request) const;
 private:
 
@@ -404,12 +483,14 @@ private:
     bool ContentBasedDeduplication_;
 };
 
+//! Consumer settings and per-partition information returned by DescribeConsumer().
 class TConsumerDescription {
     friend class NYdb::TProtoAccessor;
 
 public:
     TConsumerDescription(Ydb::Topic::DescribeConsumerResult&& desc);
 
+    //! Returns partition metadata and requested consumer statistics for each partition.
     const std::vector<TPartitionInfo>& GetPartitions() const;
 
     const TConsumer& GetConsumer() const;
@@ -424,6 +505,7 @@ private:
     TConsumer Consumer_;
 };
 
+//! One partition and its requested statistics or location.
 class TPartitionDescription {
     friend class NYdb::TProtoAccessor;
 
@@ -438,36 +520,39 @@ private:
     TPartitionInfo Partition_;
 };
 
-// Result for describe topic request.
+//! Result of describing a topic.
 struct TDescribeTopicResult : public TStatus {
     friend class NYdb::TProtoAccessor;
 
     TDescribeTopicResult(TStatus&& status, Ydb::Topic::DescribeTopicResult&& result);
 
+    //! Returns the topic description. Check the operation status before using it.
     const TTopicDescription& GetTopicDescription() const;
 
 private:
     TTopicDescription TopicDescription_;
 };
 
-// Result for describe consumer request.
+//! Result of describing a consumer.
 struct TDescribeConsumerResult : public TStatus {
     friend class NYdb::TProtoAccessor;
 
     TDescribeConsumerResult(TStatus&& status, Ydb::Topic::DescribeConsumerResult&& result);
 
+    //! Returns the consumer description. Check the operation status before using it.
     const TConsumerDescription& GetConsumerDescription() const;
 
 private:
     TConsumerDescription ConsumerDescription_;
 };
 
-// Result for describe partition request.
+//! Result of describing a partition.
 struct TDescribePartitionResult: public TStatus {
     friend class NYdb::TProtoAccessor;
 
     TDescribePartitionResult(TStatus&& status, Ydb::Topic::DescribePartitionResult&& result);
 
+    //! Returns the partition description. Check the operation status before using it.
     const TPartitionDescription& GetPartitionDescription() const;
 
 private:
@@ -498,6 +583,7 @@ public:
         return Alter(key, "");
     }
 
+    //! Returns the parent settings after recording the requested attribute changes.
     TSettings& EndAlterAttributes() { return Parent_; }
 
 private:
@@ -519,6 +605,7 @@ struct TDeadLetterPolicyConditionSettings {
     TDeadLetterPolicyConditionSettings(TSelf&&) = default;
     TSelf& operator=(const TSelf&) = default;
 
+    //! Sets how many processing attempts are allowed before the dead-letter action applies.
     FLUENT_SETTING_OPTIONAL(ui32, MaxProcessingAttempts);
 };
 
@@ -531,6 +618,7 @@ struct TDeadLetterPolicyConditionBuilder {
         return *this;
     }
 
+    //! Returns the dead-letter policy builder.
     TParent& EndCondition() { return Parent_; }
 
 private:
@@ -543,9 +631,13 @@ struct TDeadLetterPolicySettings {
     TDeadLetterPolicySettings() = default;
     TDeadLetterPolicySettings(const Ydb::Topic::DeadLetterPolicy&);
 
+    //! Enables or disables the dead-letter policy.
     FLUENT_SETTING_OPTIONAL(bool, Enabled);
+    //! Sets the condition that triggers the dead-letter action.
     FLUENT_SETTING(TDeadLetterPolicyConditionSettings, Condition);
+    //! Selects whether to delete or move messages that meet the condition.
     FLUENT_SETTING_DEFAULT(EDeadLetterAction, Action, EDeadLetterAction::Unspecified);
+    //! Sets the destination queue for the move action.
     FLUENT_SETTING_OPTIONAL(std::string, DeadLetterQueue);
 };
 
@@ -569,21 +661,25 @@ struct TDeadLetterPolicyBuilder {
         return *this;
     }
 
+    //! Starts configuring the processing-attempt threshold.
     TDeadLetterPolicyConditionBuilder<TSelf> BeginCondition() {
         return TDeadLetterPolicyConditionBuilder<TSelf>(*this);
     }
 
+    //! Selects deletion when a message reaches the dead-letter threshold.
     TSelf& DeleteAction() {
         Parent_.DeadLetterPolicy_.Action_ = EDeadLetterAction::Delete;
         return *this;
     }
 
+    //! Selects moving messages that reach the threshold to the supplied queue.
     TSelf& MoveAction(const std::string& deadLetterQueue) {
         Parent_.DeadLetterPolicy_.Action_ = EDeadLetterAction::Move;
         Parent_.DeadLetterPolicy_.DeadLetterQueue_ = deadLetterQueue;
         return *this;
     }
 
+    //! Returns the parent consumer settings.
     TParent& EndDeadLetterPolicy() { return Parent_; }
 
 private:
@@ -593,10 +689,15 @@ private:
 struct TAlterDeadLetterPolicySettings {
     using TSelf = TAlterDeadLetterPolicySettings;
 
+    //! Enables or disables the existing dead-letter policy.
     FLUENT_SETTING_OPTIONAL(bool, Enabled);
+    //! Selects replacement of the move action when changing its destination queue.
     FLUENT_SETTING_DEFAULT(bool, DeadLetterPolicyChanged, false);
+    //! Selects an updated dead-letter action.
     FLUENT_SETTING_OPTIONAL(EDeadLetterAction, Action);
+    //! Changes the condition that triggers the action.
     FLUENT_SETTING(TDeadLetterPolicyConditionSettings, Condition);
+    //! Sets the queue used by the move action.
     FLUENT_SETTING_OPTIONAL(std::string, DeadLetterQueue);
 };
 
@@ -620,6 +721,7 @@ struct TAlterDeadLetterPolicyBuilder {
         return *this;
     }
 
+    //! Starts configuring the processing-attempt threshold.
     TDeadLetterPolicyConditionBuilder<TSelf> BeginCondition() {
         return TDeadLetterPolicyConditionBuilder<TSelf>(*this);
     }
@@ -644,12 +746,14 @@ struct TAlterDeadLetterPolicyBuilder {
         return *this;
     }
 
+    //! Returns the parent consumer settings with the requested policy changes.
     TParent& EndAlterDeadLetterPolicy() { return Parent_; }
 
 private:
     TParent& Parent_;
 };
 
+//! Configures a consumer to add when creating or altering a topic.
 template<class TSettings>
 struct TConsumerSettings {
     using TSelf = TConsumerSettings;
@@ -661,72 +765,95 @@ struct TConsumerSettings {
 
     void SerializeTo(Ydb::Topic::Consumer& proto) const;
 
+    //! Sets the non-empty name of the consumer.
     FLUENT_SETTING(std::string, ConsumerName);
+    //! Selects streaming or shared consumption. Defaults to streaming.
     FLUENT_SETTING_DEFAULT(EConsumerType, ConsumerType, EConsumerType::Streaming);
+    //! Marks the consumer as important so uncommitted messages are protected from normal retention expiry.
     FLUENT_SETTING_DEFAULT(bool, Important, false);
+    //! Protects uncommitted messages from retention expiry for at least this duration.
     FLUENT_SETTING_DEFAULT(TDuration, AvailabilityPeriod, TDuration::Zero());
+    //! Skips messages whose server write timestamp is earlier than the supplied time.
     FLUENT_SETTING_DEFAULT(TInstant, ReadFrom, TInstant::Zero());
 
+    //! Appends a codec this consumer can handle. An empty list disables the compatibility check.
     FLUENT_SETTING_VECTOR(ECodec, SupportedCodecs);
 
+    //! Preserves order within each message group for a shared consumer.
     FLUENT_SETTING_OPTIONAL(bool, KeepMessagesOrder);
+    //! Sets how long a shared consumer has to process a message before it becomes available for redelivery.
     FLUENT_SETTING_OPTIONAL(TDuration, DefaultProcessingTimeout);
+    //! Sets the default wait time for receiving a message from an empty queue with a shared consumer.
     FLUENT_SETTING_OPTIONAL(TDuration, ReceiveMessageWaitTime);
+    //! Sets how long a new message remains invisible to a shared consumer after being written.
     FLUENT_SETTING_OPTIONAL(TDuration, ReceiveMessageDelay);
+    //! Configures the dead-letter policy for a shared consumer.
     FLUENT_SETTING(TDeadLetterPolicySettings, DeadLetterPolicy)
 
+    //! Sets the consumer's attributes.
     FLUENT_SETTING(TAttributes, Attributes);
 
+    //! Sets one consumer attribute.
     TConsumerSettings& AddAttribute(const std::string& key, const std::string& value) {
         Attributes_[key] = value;
         return *this;
     }
 
+    //! Replaces the consumer attribute map.
     TConsumerSettings& SetAttributes(std::map<std::string, std::string>&& attributes) {
         Attributes_ = std::move(attributes);
         return *this;
     }
 
+    //! Replaces the consumer attribute map.
     TConsumerSettings& SetAttributes(const std::map<std::string, std::string>& attributes) {
         Attributes_ = attributes;
         return *this;
     }
 
+    //! Replaces the consumer codec list. An empty list disables the compatibility check.
     TConsumerSettings& SetSupportedCodecs(std::vector<ECodec>&& codecs) {
         SupportedCodecs_ = std::move(codecs);
         return *this;
     }
 
+    //! Replaces the consumer codec list. An empty list disables the compatibility check.
     TConsumerSettings& SetSupportedCodecs(const std::vector<ECodec>& codecs) {
         SupportedCodecs_ = codecs;
         return *this;
     }
 
+    //! Sets whether the consumer is important for retention.
     TConsumerSettings& SetImportant(bool isImportant) {
         Important_ = isImportant;
         return *this;
     }
 
+    //! Sets the minimum retention period for uncommitted consumer messages.
     TConsumerSettings& SetAvailiabilityPeriod(TDuration availabilityPeriod) {
         AvailabilityPeriod_ = availabilityPeriod;
         return *this;
     }
 
+    //! Selects a streaming consumer.
     TConsumerSettings& StreamingConsumerType() {
         ConsumerType_ = EConsumerType::Streaming;
         return *this;
     }
 
+    //! Starts configuring the shared consumer dead-letter policy.
     TDeadLetterPolicyBuilder<TSelf> BeginDeadLetterPolicy() {
         return TDeadLetterPolicyBuilder<TSelf>(*this);
     }
 
+    //! Returns the enclosing topic settings.
     TSettings& EndAddConsumer() { return Parent_; };
 
 private:
     TSettings& Parent_;
 };
 
+//! Configures changes to an existing consumer.
 struct TAlterConsumerSettings {
     using TSelf = TAlterConsumerSettings;
 
@@ -737,43 +864,59 @@ struct TAlterConsumerSettings {
 
     void SerializeTo(Ydb::Topic::AlterConsumer& proto) const;
 
+    //! Identifies the consumer to modify.
     FLUENT_SETTING(std::string, ConsumerName);
+    //! Sets or clears the consumer's important flag.
     FLUENT_SETTING_OPTIONAL(bool, SetImportant);
+    //! Sets the minimum retention period for uncommitted messages. Zero resets the override.
     FLUENT_SETTING_OPTIONAL(TDuration, SetAvailabilityPeriod);
+    //! Sets the minimum server write timestamp for messages this consumer can read.
     FLUENT_SETTING_OPTIONAL(TInstant, SetReadFrom);
 
+    //! Appends a codec to the replacement list of supported codecs.
     FLUENT_SETTING_OPTIONAL_VECTOR(ECodec, SetSupportedCodecs);
 
+    //! Sets consumer attribute changes. An empty value removes the corresponding attribute.
     FLUENT_SETTING(TAlterAttributes, AlterAttributes);
 
+    //! Changes the processing timeout for a shared consumer before messages can be redelivered.
     FLUENT_SETTING_OPTIONAL(TDuration, DefaultProcessingTimeout);
+    //! Changes the default wait time for an empty queue with a shared consumer.
     FLUENT_SETTING_OPTIONAL(TDuration, ReceiveMessageWaitTime);
+    //! Changes how long new messages stay invisible to a shared consumer. Zero enables immediate delivery.
     FLUENT_SETTING_OPTIONAL(TDuration, ReceiveMessageDelay);
+    //! Changes the dead-letter policy for a shared consumer.
     FLUENT_SETTING(TAlterDeadLetterPolicySettings, DeadLetterPolicy);
 
+    //! Starts configuring consumer attribute changes.
     TAlterConsumerAttributesBuilder BeginAlterAttributes() {
         return TAlterConsumerAttributesBuilder(*this);
     }
 
+    //! Sets the replacement list of supported consumer codecs.
     TAlterConsumerSettings& SetSupportedCodecs(std::vector<ECodec>&& codecs) {
         SetSupportedCodecs_ = std::move(codecs);
         return *this;
     }
 
+    //! Sets the replacement list of supported consumer codecs.
     TAlterConsumerSettings& SetSupportedCodecs(const std::vector<ECodec>& codecs) {
         SetSupportedCodecs_ = codecs;
         return *this;
     }
 
+    //! Changes the minimum retention period for uncommitted messages. Zero resets the override.
     TAlterConsumerSettings& SetAvailabilityPeriod(TDuration availabilityPeriod) {
         SetAvailabilityPeriod_ = availabilityPeriod;
         return *this;
     }
 
+    //! Starts configuring changes to the shared consumer dead-letter policy.
     TAlterDeadLetterPolicyBuilder<TSelf> BeginAlterDeadLetterPolicy() {
         return TAlterDeadLetterPolicyBuilder<TSelf>(*this);
     }
 
+    //! Returns the enclosing settings for altering the topic.
     TAlterTopicSettings& EndAlterConsumer() { return Parent_; };
 
 private:
@@ -781,6 +924,7 @@ private:
 };
 
 struct TPartitioningSettingsBuilder;
+//! Configures a new topic, including its initial consumers.
 struct TCreateTopicSettings : public TOperationRequestSettings<TCreateTopicSettings> {
 
     using TSelf = TCreateTopicSettings;
@@ -791,113 +935,145 @@ struct TCreateTopicSettings : public TOperationRequestSettings<TCreateTopicSetti
 
     void SerializeTo(Ydb::Topic::CreateTopicRequest& proto) const;
 
+    //! Sets the active partition bounds and automatic partitioning strategy.
     FLUENT_SETTING(TPartitioningSettings, PartitioningSettings);
 
+    //! Sets how long messages are retained. The SDK default is 24 hours.
     FLUENT_SETTING_DEFAULT(TDuration, RetentionPeriod, TDuration::Hours(24));
 
+    //! Appends a codec writers may use. An empty list disables codec validation.
     FLUENT_SETTING_VECTOR(ECodec, SupportedCodecs);
 
+    //! Sets a storage retention limit per partition in MB. Zero leaves storage unlimited.
     FLUENT_SETTING_DEFAULT(uint64_t, RetentionStorageMb, 0);
+    //! Enables content-based deduplication for the topic.
     FLUENT_SETTING_DEFAULT(bool, ContentBasedDeduplication, false);
+    //! Selects how usage is metered for a topic in a serverless database.
     FLUENT_SETTING_DEFAULT(EMeteringMode, MeteringMode, EMeteringMode::Unspecified);
 
+    //! Sets the write rate per partition in bytes per second.
     FLUENT_SETTING_DEFAULT(uint64_t, PartitionWriteSpeedBytesPerSecond, 0);
+    //! Sets the allowed write burst per partition in bytes.
     FLUENT_SETTING_DEFAULT(uint64_t, PartitionWriteBurstBytes, 0);
+    //! Sets the write rate per partition in messages per second.
     FLUENT_SETTING_DEFAULT(uint64_t, PartitionWriteSpeedMessagesPerSecond, 0);
+    //! Sets the allowed write burst per partition in messages.
     FLUENT_SETTING_DEFAULT(uint64_t, PartitionWriteBurstMessages, 0);
 
+    //! Appends a consumer to create with the topic.
     FLUENT_SETTING_VECTOR(TConsumerSettings<TCreateTopicSettings>, Consumers);
 
+    //! Sets the topic's attributes.
     FLUENT_SETTING(TAttributes, Attributes);
 
+    //! Overrides the database's topic metrics level for this topic.
     FLUENT_SETTING_OPTIONAL(EMetricsLevel, MetricsLevel);
 
+    //! Sets the codecs topic writers can use. An empty list disables codec validation.
     TCreateTopicSettings& SetSupportedCodecs(std::vector<ECodec>&& codecs) {
         SupportedCodecs_ = std::move(codecs);
         return *this;
     }
 
+    //! Sets the codecs topic writers can use. An empty list disables codec validation.
     TCreateTopicSettings& SetSupportedCodecs(const std::vector<ECodec>& codecs) {
         SupportedCodecs_ = codecs;
         return *this;
     }
 
+    //! Adds settings for a new shared consumer and returns them for configuration.
     TConsumerSettings<TCreateTopicSettings>& BeginAddSharedConsumer() {
         return BeginAddConsumer(EConsumerType::Shared);
     }
 
+    //! Adds settings for a new streaming consumer and returns them for configuration.
     TConsumerSettings<TCreateTopicSettings>& BeginAddStreamingConsumer() {
         return BeginAddConsumer(EConsumerType::Streaming);
     }
 
+    //! Adds settings for a new consumer of the selected type and returns them for configuration.
     TConsumerSettings<TCreateTopicSettings>& BeginAddConsumer(EConsumerType consumerType = EConsumerType::Streaming) {
         Consumers_.push_back({*this});
         Consumers_.back().ConsumerType(consumerType);
         return Consumers_.back();
     }
 
+    //! Adds settings for a new shared consumer and returns them for configuration.
     TConsumerSettings<TCreateTopicSettings>& BeginAddSharedConsumer(const std::string& name) {
         return BeginAddConsumer(name, EConsumerType::Shared);
     }
 
+    //! Adds settings for a new streaming consumer and returns them for configuration.
     TConsumerSettings<TCreateTopicSettings>& BeginAddStreamingConsumer(const std::string& name) {
         return BeginAddConsumer(name, EConsumerType::Streaming);
     }
 
+    //! Adds settings for a new consumer of the selected type and returns them for configuration.
     TConsumerSettings<TCreateTopicSettings>& BeginAddConsumer(const std::string& name, EConsumerType consumerType = EConsumerType::Streaming) {
         Consumers_.push_back({*this, name});
         Consumers_.back().ConsumerType(consumerType);
         return Consumers_.back();
     }
 
+    //! Sets one topic attribute.
     TCreateTopicSettings& AddAttribute(const std::string& key, const std::string& value) {
         Attributes_[key] = value;
         return *this;
     }
 
+    //! Replaces the topic attribute map.
     TCreateTopicSettings& SetAttributes(std::map<std::string, std::string>&& attributes) {
         Attributes_ = std::move(attributes);
         return *this;
     }
 
+    //! Replaces the topic attribute map.
     TCreateTopicSettings& SetAttributes(const std::map<std::string, std::string>& attributes) {
         Attributes_ = attributes;
         return *this;
     }
 
+    //! Sets active partition bounds and the automatic partitioning policy.
     TCreateTopicSettings& PartitioningSettings(ui64 minActivePartitions, ui64 maxActivePartitions, TAutoPartitioningSettings autoPartitioningSettings = {}) {
         PartitioningSettings_ = TPartitioningSettings(minActivePartitions, maxActivePartitions, autoPartitioningSettings);
         return *this;
     }
 
+    //! Starts configuring partition bounds and automatic scaling for the new topic.
     TPartitioningSettingsBuilder BeginConfigurePartitioningSettings();
 };
 
+//! Configures split and merge policy while creating a topic.
 struct TAutoPartitioningSettingsBuilder {
     using TSelf = TAutoPartitioningSettingsBuilder;
 public:
     TAutoPartitioningSettingsBuilder(TPartitioningSettingsBuilder& parent, TAutoPartitioningSettings& settings): Parent_(parent), Settings_(settings) {}
 
+    //! Selects which automatic split and merge actions are allowed.
     TSelf Strategy(EAutoPartitioningStrategy value) {
         Settings_.Strategy_ = value;
         return *this;
     }
 
+    //! Sets how long write load must stay beyond a threshold before a partition becomes eligible for scaling.
     TSelf StabilizationWindow(TDuration value) {
         Settings_.StabilizationWindow_ = value;
         return *this;
     }
 
+    //! Sets the write utilization threshold below which a partition becomes a merge candidate.
     TSelf DownUtilizationPercent(ui32 value) {
         Settings_.DownUtilizationPercent_ = value;
         return *this;
     }
 
+    //! Sets the write utilization threshold above which a partition can split.
     TSelf UpUtilizationPercent(ui32 value) {
         Settings_.UpUtilizationPercent_ = value;
         return *this;
     }
 
+    //! Returns the enclosing partitioning settings builder.
     TPartitioningSettingsBuilder& EndConfigureAutoPartitioningSettings() {
         return Parent_;
     }
@@ -907,25 +1083,30 @@ private:
     TAutoPartitioningSettings& Settings_;
 };
 
+//! Configures active partition bounds and scaling while creating a topic.
 struct TPartitioningSettingsBuilder {
     using TSelf = TPartitioningSettingsBuilder;
 public:
     TPartitioningSettingsBuilder(TCreateTopicSettings& parent): Parent_(parent) {}
 
+    //! Sets the minimum number of active partitions. Automatic merges stop at this count.
     TSelf MinActivePartitions(uint64_t value) {
         Parent_.PartitioningSettings_.MinActivePartitions_ = value;
         return *this;
     }
 
+    //! Sets the maximum number of active partitions. Zero uses the effective minimum.
     TSelf MaxActivePartitions(uint64_t value) {
         Parent_.PartitioningSettings_.MaxActivePartitions_ = value;
         return *this;
     }
 
+    //! Starts configuring automatic partitioning for the new topic.
     TAutoPartitioningSettingsBuilder BeginConfigureAutoPartitioningSettings() {
         return {*this, Parent_.PartitioningSettings_.AutoPartitioningSettings_};
     }
 
+    //! Returns the enclosing topic settings.
     TCreateTopicSettings& EndConfigurePartitioningSettings() {
         return Parent_;
     }
@@ -934,88 +1115,115 @@ private:
     TCreateTopicSettings& Parent_;
 };
 
+//! Configures changes to an existing topic or its consumers.
 struct TAlterTopicSettings : public TOperationRequestSettings<TAlterTopicSettings> {
 
     using TSelf = TAlterTopicSettings;
     using TAlterAttributes = std::map<std::string, std::string>;
 
+    //! Changes how long messages are retained.
     FLUENT_SETTING_OPTIONAL(TDuration, SetRetentionPeriod);
+    //! Enables or disables content-based deduplication.
     FLUENT_SETTING_OPTIONAL(bool, SetContentBasedDeduplication);
 
+    //! Appends a codec to the replacement list of codecs writers may use.
     FLUENT_SETTING_OPTIONAL_VECTOR(ECodec, SetSupportedCodecs);
 
+    //! Changes the storage retention limit per partition in MB. Zero leaves storage unlimited.
     FLUENT_SETTING_OPTIONAL(uint64_t, SetRetentionStorageMb);
 
+    //! Changes the write rate per partition in bytes per second.
     FLUENT_SETTING_OPTIONAL(uint64_t, SetPartitionWriteSpeedBytesPerSecond);
+    //! Changes the allowed write burst per partition in bytes.
     FLUENT_SETTING_OPTIONAL(uint64_t, SetPartitionWriteBurstBytes);
+    //! Changes the write rate per partition in messages per second.
     FLUENT_SETTING_OPTIONAL(uint64_t, SetPartitionWriteSpeedMessagesPerSecond);
+    //! Changes the allowed write burst per partition in messages.
     FLUENT_SETTING_OPTIONAL(uint64_t, SetPartitionWriteBurstMessages);
 
+    //! Changes how usage is metered for a topic in a serverless database.
     FLUENT_SETTING_OPTIONAL(EMeteringMode, SetMeteringMode);
 
+    //! Appends a consumer to create.
     FLUENT_SETTING_VECTOR(TConsumerSettings<TAlterTopicSettings>, AddConsumers);
+    //! Appends the name of a consumer to remove.
     FLUENT_SETTING_VECTOR(std::string, DropConsumers);
+    //! Appends changes to an existing consumer.
     FLUENT_SETTING_VECTOR(TAlterConsumerSettings, AlterConsumers);
 
+    //! Sets topic attribute changes. An empty value removes the corresponding attribute.
     FLUENT_SETTING(TAlterAttributes, AlterAttributes);
 
+    //! Starts configuring topic attribute changes.
     TAlterTopicAttributesBuilder BeginAlterAttributes() {
         return TAlterTopicAttributesBuilder(*this);
     }
 
+    //! Sets the replacement list of codecs topic writers can use.
     TAlterTopicSettings& SetSupportedCodecs(std::vector<ECodec>&& codecs) {
         SetSupportedCodecs_ = std::move(codecs);
         return *this;
     }
 
+    //! Sets the replacement list of codecs topic writers can use.
     TAlterTopicSettings& SetSupportedCodecs(const std::vector<ECodec>& codecs) {
         SetSupportedCodecs_ = codecs;
         return *this;
     }
 
+    //! Adds settings for a new shared consumer and returns them for configuration.
     TConsumerSettings<TAlterTopicSettings>& BeginAddSharedConsumer() {
         return BeginAddConsumer(EConsumerType::Shared);
     }
 
+    //! Adds settings for a new streaming consumer and returns them for configuration.
     TConsumerSettings<TAlterTopicSettings>& BeginAddStreamingConsumer() {
         return BeginAddConsumer(EConsumerType::Streaming);
     }
 
+    //! Adds settings for a new consumer of the selected type and returns them for configuration.
     TConsumerSettings<TAlterTopicSettings>& BeginAddConsumer(EConsumerType consumerType = EConsumerType::Streaming) {
         AddConsumers_.push_back({*this});
         AddConsumers_.back().ConsumerType(consumerType);
         return AddConsumers_.back();
     }
 
+    //! Adds settings for a new shared consumer and returns them for configuration.
     TConsumerSettings<TAlterTopicSettings>& BeginAddSharedConsumer(const std::string& name) {
         return BeginAddConsumer(name, EConsumerType::Shared);
     }
 
+    //! Adds settings for a new streaming consumer and returns them for configuration.
     TConsumerSettings<TAlterTopicSettings>& BeginAddStreamingConsumer(const std::string& name) {
         return BeginAddConsumer(name, EConsumerType::Streaming);
     }
 
+    //! Adds settings for a new consumer of the selected type and returns them for configuration.
     TConsumerSettings<TAlterTopicSettings>& BeginAddConsumer(const std::string& name, EConsumerType consumerType = EConsumerType::Streaming) {
         AddConsumers_.push_back({*this, name});
         AddConsumers_.back().ConsumerType(consumerType);
         return AddConsumers_.back();
     }
 
+    //! Adds changes to an existing consumer and returns the settings for those changes.
     TAlterConsumerSettings& BeginAlterConsumer() {
         AlterConsumers_.push_back({*this});
         return AlterConsumers_.back();
     }
 
+    //! Adds changes to an existing consumer and returns the settings for those changes.
     TAlterConsumerSettings& BeginAlterConsumer(const std::string& name) {
         AlterConsumers_.push_back({*this, name});
         return AlterConsumers_.back();
     }
 
+    //! Starts configuring changes to partition bounds and automatic scaling.
     TAlterPartitioningSettings& BeginAlterPartitioningSettings() {
         AlterPartitioningSettings_.emplace(*this);
         return *AlterPartitioningSettings_;
     }
 
+    //! Changes the minimum and maximum number of active partitions.
     TAlterTopicSettings& AlterPartitioningSettings(uint64_t minActivePartitions, uint64_t maxActivePartitions) {
         AlterPartitioningSettings_.emplace(*this);
         AlterPartitioningSettings_->MinActivePartitions(minActivePartitions);
@@ -1023,10 +1231,12 @@ struct TAlterTopicSettings : public TOperationRequestSettings<TAlterTopicSetting
         return *this;
     }
 
+    //! Sets the topic's metrics level override.
     TAlterTopicSettings& SetMetricsLevel(EMetricsLevel level) {
         MetricsLevel_ = level;
         return *this;
     }
+    //! Restores inheritance of the database's topic metrics level.
     TAlterTopicSettings& ResetMetricsLevel() {
         MetricsLevel_ = true;
         return *this;
@@ -1043,56 +1253,68 @@ inline TPartitioningSettingsBuilder TCreateTopicSettings::BeginConfigurePartitio
     return {*this};
 }
 
-// Settings for drop resource request.
+//! Request settings for dropping a topic.
 struct TDropTopicSettings : public TOperationRequestSettings<TDropTopicSettings> {
     using TOperationRequestSettings<TDropTopicSettings>::TOperationRequestSettings;
 };
 
-// Settings for describe topic request.
+//! Selects additional information to retrieve alongside the topic configuration.
 struct TDescribeTopicSettings : public TOperationRequestSettings<TDescribeTopicSettings> {
     using TSelf = TDescribeTopicSettings;
 
+    //! Includes topic and partition statistics.
     FLUENT_SETTING_DEFAULT(bool, IncludeStats, false);
 
+    //! Includes the location of each partition.
     FLUENT_SETTING_DEFAULT(bool, IncludeLocation, false);
 };
 
-// Settings for describe consumer request.
+//! Selects additional information to retrieve alongside the consumer configuration.
 struct TDescribeConsumerSettings : public TOperationRequestSettings<TDescribeConsumerSettings> {
     using TSelf = TDescribeConsumerSettings;
 
+    //! Includes consumer statistics and partition-level statistics.
     FLUENT_SETTING_DEFAULT(bool, IncludeStats, false);
 
+    //! Includes the location of each partition.
     FLUENT_SETTING_DEFAULT(bool, IncludeLocation, false);
 };
 
-// Settings for describe partition request.
+//! Selects additional information to retrieve for a single partition.
 struct TDescribePartitionSettings: public TOperationRequestSettings<TDescribePartitionSettings> {
     using TSelf = TDescribePartitionSettings;
 
+    //! Includes partition statistics such as the offset range and storage size.
     FLUENT_SETTING_DEFAULT(bool, IncludeStats, false);
 
+    //! Includes the partition's location.
     FLUENT_SETTING_DEFAULT(bool, IncludeLocation, false);
 };
 
-// Settings for commit offset request.
+//! Request settings for committing a consumer offset.
 struct TCommitOffsetSettings : public TOperationRequestSettings<TCommitOffsetSettings> {
+    //! Associates the commit with the ID returned by IReadSession::GetSessionId().
+    //! A commit with an empty session ID can close the consumer's active read session for the partition.
     FLUENT_SETTING_OPTIONAL(std::string, ReadSessionId);
 };
 
-// Settings for ResetOffset. Applies independently per partition (not atomic
-// across the topic) and drops any active read session for the consumer.
+//! Selects the target position for TTopicClient::ResetOffset().
+//! Call Earliest(), Latest(), or FromWrittenAt() before sending the request.
 struct TResetOffsetSettings : public TOperationRequestSettings<TResetOffsetSettings> {
+    //! Selects the earliest retained offset on each partition.
     TResetOffsetSettings& Earliest() {
         Position_ = EPosition::Earliest;
         return *this;
     }
 
+    //! Selects the end offset on each partition. Reading resumes with newly written messages.
     TResetOffsetSettings& Latest() {
         Position_ = EPosition::Latest;
         return *this;
     }
 
+    //! Selects the first offset written at or after writtenAt on each partition.
+    //! Uses the partition's end offset when no message matches.
     TResetOffsetSettings& FromWrittenAt(TInstant writtenAt) {
         Position_ = EPosition::FromWrittenAt;
         FromWrittenAt_ = writtenAt;

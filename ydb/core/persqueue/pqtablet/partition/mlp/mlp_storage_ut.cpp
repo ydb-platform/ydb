@@ -4235,6 +4235,94 @@ Y_UNIT_TEST(HasRetentionExpiredMessages) {
     UNIT_ASSERT(utils.Storage.begin() == utils.Storage.end());
 }
 
+// One WAL batch undelays offset 1 and then locks the group head at offset 0.
+// ApplyWAL replays changes in offset order, so the group state must not be taken
+// from the undelayed message while the head stays locked.
+Y_UNIT_TEST(StorageSerialization_WAL_UndelayInGroupAfterHeadLock) {
+    TUtils utils;
+    const ui32 messageGroupIdHash = 7;
+    const auto writeTimestamp = utils.TimeProvider->Now();
+
+    const auto snapshot = utils.CreateSnapshot();
+
+    UNIT_ASSERT(utils.Storage.AddMessage(0, true, messageGroupIdHash, writeTimestamp));
+    UNIT_ASSERT(utils.Storage.AddMessage(1, true, messageGroupIdHash, writeTimestamp, TDuration::Seconds(2)));
+    const auto addWAL = utils.CreateWAL();
+
+    utils.TimeProvider->Tick(TDuration::Seconds(3));
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.ProccessDeadlines(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Next(TDuration::Seconds(60)), 0);
+    const auto lockWAL = utils.CreateWAL();
+
+    utils.TimeProvider->Tick(TDuration::Seconds(10));
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.Compact(), 2);
+    const auto retentionWAL = utils.CreateWAL();
+
+    TUtils loaded(TStorage::TStorageSettings{.KeepMessageOrder = true});
+    loaded.LoadSnapshot(snapshot);
+    loaded.LoadWAL(addWAL);
+    loaded.LoadWAL(lockWAL);
+    loaded.LoadWAL(retentionWAL);
+    loaded.Storage.InitMetrics();
+    loaded.AssertEquals(utils);
+}
+
+// ApplyWAL restores an added delayed message as Unprocessed and then applies the
+// Unprocessed -> Delayed change, which must not reset the lock of the group head.
+Y_UNIT_TEST(StorageSerialization_WAL_DelayedMessageAddedToLockedGroup) {
+    TUtils utils;
+    const ui32 messageGroupIdHash = 7;
+    const auto writeTimestamp = utils.TimeProvider->Now();
+
+    const auto snapshot = utils.CreateSnapshot();
+
+    UNIT_ASSERT(utils.Storage.AddMessage(0, true, messageGroupIdHash, writeTimestamp));
+    UNIT_ASSERT_VALUES_EQUAL(utils.Next(TDuration::Seconds(60)), 0);
+    const auto lockWAL = utils.CreateWAL();
+
+    UNIT_ASSERT(utils.Storage.AddMessage(1, true, messageGroupIdHash, writeTimestamp, TDuration::Seconds(60)));
+    const auto addDelayedWAL = utils.CreateWAL();
+
+    utils.TimeProvider->Tick(TDuration::Seconds(13));
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.Compact(), 2);
+    const auto retentionWAL = utils.CreateWAL();
+
+    TUtils loaded(TStorage::TStorageSettings{.KeepMessageOrder = true});
+    loaded.LoadSnapshot(snapshot);
+    loaded.LoadWAL(lockWAL);
+    loaded.LoadWAL(addDelayedWAL);
+    loaded.LoadWAL(retentionWAL);
+    loaded.Storage.InitMetrics();
+    loaded.AssertEquals(utils);
+}
+
+// The head of the group is in the slow zone and the tail is in the fast zone. Compact() removes
+// the whole group by retention; ApplyWAL must remove the head before the tail as well.
+Y_UNIT_TEST(StorageSerialization_WAL_RetentionRemovesGroupFromSlowAndFastZones) {
+    TUtils utils;
+    const ui32 messageGroupIdHash = 7;
+    const auto writeTimestamp = utils.TimeProvider->Now();
+
+    const auto snapshot = utils.CreateSnapshot();
+
+    UNIT_ASSERT(utils.Storage.AddMessage(0, true, messageGroupIdHash, writeTimestamp));
+    // the gap in offsets moves the head of the group to the slow zone
+    UNIT_ASSERT(utils.Storage.AddMessage(2, true, messageGroupIdHash, writeTimestamp));
+    utils.AssertSlowZone({0});
+    const auto addWAL = utils.CreateWAL();
+
+    utils.TimeProvider->Tick(TDuration::Seconds(11));
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.Compact(), 2);
+    const auto retentionWAL = utils.CreateWAL();
+
+    TUtils loaded(TStorage::TStorageSettings{.KeepMessageOrder = true});
+    loaded.LoadSnapshot(snapshot);
+    loaded.LoadWAL(addWAL);
+    loaded.LoadWAL(retentionWAL);
+    loaded.Storage.InitMetrics();
+    loaded.AssertEquals(utils);
+}
+
 }
 
 } // namespace NKikimr::NPQ::NMLP

@@ -227,6 +227,13 @@ TStorage::TNextMessageResult TStorage::SearchForEligibleMessage(const std::optio
                 break;
             }
             offset = *nextOffset;
+            // The retention deadline may have moved since the last Compact(), so the first live
+            // message of the group can be not ready yet (e.g. Delayed).
+            const auto& [nextMessage, _] = GetMessageInt(offset);
+            AFL_ENSURE(nextMessage != nullptr)("offset", offset);
+            if (nextMessage->GetStatus() != EMessageStatus::Unprocessed) {
+                break;
+            }
         }
     }
     return TNextMessageResult{
@@ -876,8 +883,10 @@ void TStorage::UpdateMessageGroupOnMessageStatusChange(ui64 offset, const TMessa
 
     TSingleMessageGroupIdInfo* ptr = MapFindPtr(MessageGroups.Groups, message.MessageGroupIdHash);
     AFL_ENSURE(ptr != nullptr)("offset", offset)("messageGroupIdHash", message.MessageGroupIdHash);
-    if (offset != ptr->FirstOffset && message.GetStatus() == EMessageStatus::Delayed) {
-        // the delay of a message in the middle of the group has expired; the group state is defined by previous messages
+    if (offset != ptr->FirstOffset
+        && (message.GetStatus() == EMessageStatus::Delayed || newStatus == EMessageStatus::Delayed)) {
+        // the delay of a message in the middle of the group starts or ends (also on WAL replay);
+        // the group state is defined by previous messages
         return;
     }
     ptr->Locked.FillFromStatus(newStatus);

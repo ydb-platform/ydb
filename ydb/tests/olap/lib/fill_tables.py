@@ -15,6 +15,7 @@ import shlex
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
+from threading import Lock
 from time import monotonic, sleep
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -515,7 +516,7 @@ class TableFiller:
             for job in jobs:
                 job.result()
 
-    def _wait_compaction(self, dataset: Dataset, timeout: float, datashard_compaction: str, *, imported_tables=None):
+    def _wait_compaction(self, dataset: Dataset, timeout: float, datashard_compaction: str, *, analyze_lock, imported_tables=None):
         deadline = monotonic() + timeout
         cli = [self.cli, '-e', YdbCluster.ydb_endpoint, '-d', self.database, *self.auth]
         path = str(self._dataset_path(dataset.path))
@@ -567,14 +568,15 @@ class TableFiller:
                 LOGGER.info('Waiting for compaction of %s (%d column tables)', path, len(column_tables))
                 wait_column_compaction(column_tables, execute_query, timeout=compaction_time_left(deadline), interval=5)
 
-            LOGGER.info('Analyzing %d tables under %s', len(row_tables) + len(column_tables), path)
-            statements = []
-            for table in row_tables + column_tables:
-                quoted_table = table.replace('\\', '\\\\').replace('`', '\\`')
-                statements.append(f'ANALYZE `{quoted_table}`;')
-            settings = ydb.BaseRequestSettings().with_timeout(timeout)
-            with ydb.QuerySessionPool(driver) as pool:
-                pool.execute_with_retries('\n'.join(statements), settings=settings)
+            with analyze_lock:
+                LOGGER.info('Analyzing %d tables under %s', len(row_tables) + len(column_tables), path)
+                statements = []
+                for table in row_tables + column_tables:
+                    quoted_table = table.replace('\\', '\\\\').replace('`', '\\`')
+                    statements.append(f'ANALYZE `{quoted_table}`;')
+                settings = ydb.BaseRequestSettings().with_timeout(timeout)
+                with ydb.QuerySessionPool(driver) as pool:
+                    pool.execute_with_retries('\n'.join(statements), settings=settings)
 
     @staticmethod
     def _validate_dataset(dataset: Dataset, *, initialize):
@@ -710,10 +712,12 @@ class TableFiller:
             for job in jobs:
                 job.result()
             if compaction_timeout:
+                # Keep compaction parallel while limiting ANALYZE to one dataset at a time.
+                analyze_lock = Lock()
                 jobs = []
                 for index, dataset in enumerate(datasets):
                     jobs.append(executor.submit(self._wait_compaction, dataset, compaction_timeout, datashard_compaction,
-                                                imported_tables=imported_tables.get(index)))
+                                                analyze_lock=analyze_lock, imported_tables=imported_tables.get(index)))
                 for job in jobs:
                     job.result()
 

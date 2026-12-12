@@ -45,7 +45,56 @@ const TString LegacyTxPlan = R"({
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpQueryPlanSerialization) {
-    Y_UNIT_TEST(RboExplainAndAnalyzePreserveTableSummary) {
+    Y_UNIT_TEST_TWIN(RboExplainPreservesPlanStructureAndSource, CompilerOptimizations) {
+        const auto source = ParsePlan(R"({
+            "SimplifiedPlan": {
+                "PlanNodeId": 1,
+                "Operators": [{"Name": "Join", "OperatorId": 7}],
+                "OptimizerStats": {"CBOTreesOptimized": 0},
+                "Plans": [
+                    {"PlanNodeId": 2, "Operators": [{"Name": "Read", "OperatorId": 8}]},
+                    {"PlanNodeId": 3, "Operators": [{"Name": "Read", "OperatorId": 8}]}
+                ]
+            },
+            "Plans": [{
+                "StageGuid": "stage",
+                "Operators": [{"Name": "Join", "OperatorId": 7, "RuntimeStatsType": "Join", "UseStageStats": true}],
+                "Plans": [{"CTE Name": "shared"}]
+            }],
+            "Stats": {"TotalDurationUs": 123}
+        })");
+        const auto original = source;
+        const auto expected = ParsePlan(R"({
+            "meta": {"version": "0.2", "type": "query"},
+            "tables": [],
+            "SimplifiedPlan": {
+                "PlanNodeId": 1,
+                "Operators": [{"Name": "Join"}],
+                "OptimizerStats": {"CBOTreesOptimized": 0},
+                "Plans": [
+                    {"PlanNodeId": 2, "Operators": [{"Name": "Read"}]},
+                    {"PlanNodeId": 3, "Operators": [{"Name": "Read"}]}
+                ]
+            },
+            "Plan": {
+                "Node Type": "Query",
+                "PlanNodeType": "Query",
+                "Plans": [{
+                    "StageGuid": "stage",
+                    "Operators": [{"Name": "Join"}],
+                    "Plans": [{"CTE Name": "shared"}]
+                }],
+                "Stats": {"TotalDurationUs": 123}
+            }
+        })");
+
+        UNIT_ASSERT(ParsePlan(SerializeRBOExplainPlan(source, source["Stats"], CompilerOptimizations)) == expected);
+        UNIT_ASSERT(source == original);
+        auto consumed = source;
+        UNIT_ASSERT(ParsePlan(SerializeRBOExplainPlan(std::move(consumed), source["Stats"], CompilerOptimizations)) == expected);
+    }
+
+    Y_UNIT_TEST_TWIN(RboExplainAndAnalyzePreserveTableSummary, CompilerOptimizations) {
         auto txPlan = MakeRboPlan("stage");
         const auto tables = ParsePlan(R"json([
             {"name":"/Root/T", "reads":[{"type":"Scan", "scan_by":["key (1, +inf)"],
@@ -54,12 +103,12 @@ Y_UNIT_TEST_SUITE(KqpQueryPlanSerialization) {
             {"name":"/Root/T/index/indexImplTable", "writes":[{"type":"MultiUpsert"}]}
         ])json");
         txPlan["tables"] = tables;
-        UNIT_ASSERT_VALUES_EQUAL(ParsePlan(SerializeRBOExplainPlan(txPlan))["tables"], tables);
+        UNIT_ASSERT_VALUES_EQUAL(ParsePlan(SerializeRBOExplainPlan(txPlan, {}, CompilerOptimizations))["tables"], tables);
 
         NKqpProto::TKqpStatsQuery queryStats;
         const TString tx = NJson::WriteJson(txPlan, false);
         // Each transaction carries the same whole-query summary; do not duplicate it.
-        UNIT_ASSERT_VALUES_EQUAL(ParsePlan(SerializeRBOAnalyzePlan({tx, tx}, queryStats))["tables"], tables);
+        UNIT_ASSERT_VALUES_EQUAL(ParsePlan(SerializeRBOAnalyzePlan({tx, tx}, queryStats, {}, CompilerOptimizations))["tables"], tables);
     }
 
     Y_UNIT_TEST(RboPlansIncludeEmptyTableSummary) {

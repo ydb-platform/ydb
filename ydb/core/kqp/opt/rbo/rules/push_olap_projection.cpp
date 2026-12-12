@@ -276,7 +276,7 @@ TIntrusivePtr<IOperator> TPushOlapProjectionRule::SimpleMatchAndApply(const TInt
     .Done().Ptr();
     // clang-format on
 
-    YQL_CLOG(TRACE, ProviderKqp) << "Pushed OLAP projection: " << KqpExprToPrettyString(TExprBase(newLambda), ctx.ExprCtx);
+    YQL_CLOG(TRACE, ProviderKqp) << "Pushed OLAP projection: " << KqpExprToPrettyString(TExprBase(newLambda), ctx.ExprCtx, ctx.KqpCtx.Config->GetEnableCompilerOptimizations());
 
     auto readColumns = read->GetColumns();
     readColumns.UnionWith(computedColumns);

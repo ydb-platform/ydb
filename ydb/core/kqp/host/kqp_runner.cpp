@@ -220,7 +220,7 @@ public:
         YQL_ENSURE(TransformCtx->QueryCtx->Type == EKikimrQueryType::Dml);
         YQL_ENSURE(TMaybeNode<TKiDataQueryBlocks>(query));
 
-        YQL_CLOG(DEBUG, CoreDq) << "Before any rewrites: " << KqpExprToPrettyString(*query, ctx);
+        YQL_CLOG(DEBUG, CoreDq) << "Before any rewrites: " << KqpExprToPrettyString(*query, ctx, Config->GetEnableCompilerOptimizations());
 
         return PrepareQueryInternal(cluster, TKiDataQueryBlocks(query), ctx, settings);
     }
@@ -261,7 +261,7 @@ public:
         YQL_ENSURE(IsIn({EKikimrQueryType::Query, EKikimrQueryType::Script}, TransformCtx->QueryCtx->Type));
         YQL_ENSURE(TMaybeNode<TKiDataQueryBlocks>(query));
 
-        YQL_CLOG(DEBUG, CoreDq) << "Before any rewrites: " << KqpExprToPrettyString(*query, ctx);
+        YQL_CLOG(DEBUG, CoreDq) << "Before any rewrites: " << KqpExprToPrettyString(*query, ctx, Config->GetEnableCompilerOptimizations());
 
         const auto dataQueryBlocks = TKiDataQueryBlocks(query);
 
@@ -385,8 +385,8 @@ private:
         }
 
         TExprNode::TPtr query = kqlQueryBlocks->Ptr();
-        YQL_CLOG(DEBUG, ProviderKqp) << "Initial KQL query: " << KqpExprToPrettyString(*query, ctx);
-        YQL_CLOG(DEBUG, CoreDq) << "Initial KQL query: " << KqpExprToPrettyString(*query, ctx);
+        YQL_CLOG(DEBUG, ProviderKqp) << "Initial KQL query: " << KqpExprToPrettyString(*query, ctx, Config->GetEnableCompilerOptimizations());
+        YQL_CLOG(DEBUG, CoreDq) << "Initial KQL query: " << KqpExprToPrettyString(*query, ctx, Config->GetEnableCompilerOptimizations());
 
 
         TransformCtx->Reset();

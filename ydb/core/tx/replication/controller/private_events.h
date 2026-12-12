@@ -14,8 +14,14 @@
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
 
+#include <memory>
 #include <optional>
 #include <variant>
+#include <vector>
+
+namespace NKikimrReplicationController {
+    class TCdcTarget;
+}
 
 namespace NKikimr::NReplication::NController {
 
@@ -63,6 +69,7 @@ struct TEvPrivate {
         struct TAddEntry {
             TReplication::ETargetKind Kind;
             TReplication::ITarget::IConfig::TPtr Config;
+            std::vector<NYdb::NTable::TChangefeedDescription> CdcStreams;
 
             explicit TAddEntry(TReplication::ETargetKind kind, const TReplication::ITarget::IConfig::TPtr& config);
         };
@@ -167,7 +174,15 @@ struct TEvPrivate {
         const bool WaitingImport = false;
         TVector<TString> NotReplicatedIndexes; // source indexes left out of the destination
 
+        bool PreparingCdc = false;
+        const std::unique_ptr<NKikimrReplicationController::TCdcTarget> CdcPrepared;
+        const TPathId CdcStreamPathId;
+
+        ~TEvCreateDstResult() override;
+
         explicit TEvCreateDstResult(ui64 rid, ui64 tid, const TPathId& dstPathId, bool waitingImport);
+        explicit TEvCreateDstResult(ui64 rid, ui64 tid, std::unique_ptr<NKikimrReplicationController::TCdcTarget> prepared);
+        explicit TEvCreateDstResult(ui64 rid, ui64 tid, const TPathId& topicPathId, const TPathId& streamPathId);
         explicit TEvCreateDstResult(ui64 rid, ui64 tid, NKikimrScheme::EStatus status, const TString& error,
             const TPathId& dstPathId = {}); // on error: a destination of this replication found at the path
         TString ToString() const override;

@@ -128,19 +128,24 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
         auto& partition = *updated.MutablePartitionConfig();
         if (startMirror) {
             updated.SetReplicationSourceConsumer(consumer);
-            partition.MutableMirrorFrom()->CopyFrom(*TopicMirror.Config);
-            ui32 rootPartitions = 0;
-            for (const auto& p : desc.GetPersQueueGroup().GetPartitions()) {
-                if (p.ParentPartitionIdsSize() == 0) {
-                    ++rootPartitions;
+            auto& mirror = *partition.MutableMirrorFrom();
+            mirror.CopyFrom(*TopicMirror.Config);
+            if (Kind == TReplication::ETargetKind::CdcTopic) {
+                mirror.SetMirrorProducerId(false);
+            } else {
+                ui32 rootPartitions = 0;
+                for (const auto& p : desc.GetPersQueueGroup().GetPartitions()) {
+                    if (p.ParentPartitionIdsSize() == 0) {
+                        ++rootPartitions;
+                    }
                 }
+                auto* strategy = updated.MutablePartitionStrategy();
+                if (!strategy->HasPartitionStrategyType()) {
+                    strategy->SetPartitionStrategyType(NKikimrPQ::TPQTabletConfig::DISABLED);
+                }
+                strategy->SetMinPartitionCount(rootPartitions);
+                strategy->SetMaxPartitionCount(NPQ::MAX_TOPIC_PARTITIONS);
             }
-            auto* strategy = updated.MutablePartitionStrategy();
-            if (!strategy->HasPartitionStrategyType()) {
-                strategy->SetPartitionStrategyType(NKikimrPQ::TPQTabletConfig::DISABLED);
-            }
-            strategy->SetMinPartitionCount(rootPartitions);
-            strategy->SetMaxPartitionCount(NPQ::MAX_TOPIC_PARTITIONS);
         } else if (owned) {
             partition.ClearMirrorFrom();
             if ((DesiredState == TReplication::EState::Done || DesiredState == TReplication::EState::Removing)
@@ -199,6 +204,7 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
             tx.MutableAlterTable()->MutableReplicationConfig()->SetMode(
                 NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE);
             break;
+        case TReplication::ETargetKind::CdcTopic:
         case TReplication::ETargetKind::Topic:
             tx.CopyFrom(TopicTx);
             tx.SetInternal(true);
@@ -403,6 +409,7 @@ public:
                 case TReplication::ETargetKind::Table:
                 case TReplication::ETargetKind::IndexTable:
                     return AllocateTxId();
+                case TReplication::ETargetKind::CdcTopic:
                 case TReplication::ETargetKind::Topic:
                 case TReplication::ETargetKind::Transfer:
                     return Success();

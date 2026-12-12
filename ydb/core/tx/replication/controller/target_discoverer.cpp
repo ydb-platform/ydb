@@ -1,6 +1,7 @@
 #include "logging.h"
 #include "private_events.h"
 #include "target_discoverer.h"
+#include "target_cdc.h"
 #include "target_table.h"
 #include "target_topic.h"
 #include "target_transfer.h"
@@ -30,8 +31,13 @@ TVector<TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry> ExpandTableTargets(con
 {
     TVector<TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry> result;
 
-    const auto& target = result.emplace_back(TReplication::ETargetKind::Table,
+    auto& target = result.emplace_back(TReplication::ETargetKind::Table,
         std::make_shared<TTargetTable::TTableConfig>(srcPath, dstPath));
+    target.CdcStreams = desc.GetChangefeedDescriptions();
+    EraseIf(target.CdcStreams, [](const auto& stream) {
+        return !TTargetCdcTopic::IsUserStream(stream);
+    });
+
     YDB_LOG_INFO("Add target",
         {"srcPath", target.Config->GetSrcPath()},
         {"dstPath", target.Config->GetDstPath()},

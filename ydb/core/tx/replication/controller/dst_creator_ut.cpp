@@ -1,3 +1,5 @@
+#include "dst_cdc_creation.h"
+#include "dst_cdc_creator.h"
 #include "dst_creator.h"
 #include "dst_alterer.h"
 #include "private_events.h"
@@ -9,25 +11,30 @@
 #include <ydb/core/persqueue/public/cluster_tracker/cluster_tracker.h>
 #include <ydb/core/persqueue/public/constants.h>
 #include <ydb/core/persqueue/public/partition_key_range/partition_key_range.h>
+#include <ydb/core/protos/flat_scheme_op.pb.h>
+#include <ydb/core/protos/flat_tx_scheme.pb.h>
 #include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/core/protos/replication.pb.h>
+#include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/testlib/actors/test_runtime.h>
 #include <ydb/core/testlib/basics/appdata.h>
-#include <ydb/core/tx/scheme_cache/scheme_cache.h>
-#include <ydb/core/tx/schemeshard/schemeshard.h>
-#include <ydb/core/tx/tx_proxy/proxy.h>
-#include <ydb/core/protos/schemeshard/operations.pb.h>
+#include <ydb/core/tx/replication/controller/protos/cdc_target.pb.h>
 #include <ydb/core/tx/replication/service/service.h>
 #include <ydb/core/tx/replication/ut_helpers/mock_service.h>
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
 #include <ydb/core/tx/replication/ut_helpers/test_table.h>
 #include <ydb/core/tx/replication/ut_helpers/test_topic.h>
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
+#include <ydb/core/tx/scheme_cache/scheme_cache.h>
+#include <ydb/core/tx/schemeshard/schemeshard.h>
+#include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/library/testlib/helpers.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
+#include <ydb/public/api/protos/ydb_table.pb.h>
 #include <ydb/public/api/protos/ydb_topic.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/control_plane.h>
 
 #include <contrib/libs/zstd/include/zstd.h>
 
@@ -1317,6 +1324,72 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         }
     }
 
+    Y_UNIT_TEST(CdcTopicSetupCopiesStorageLimit) {
+        NKikimrSchemeOp::TCreateCdcStream definition;
+        NKikimrPQ::TPQTabletConfig source;
+        constexpr ui64 storageLimitBytes = 8 * 1024 * 1024;
+        source.MutablePartitionConfig()->SetStorageLimitBytes(storageLimitBytes);
+        TCdcCreation creation(definition, source);
+        NKikimrScheme::TEvDescribeSchemeResult record;
+        record.SetPath("/Root/Table/Feed/streamImpl");
+
+        NKikimrSchemeOp::TModifyScheme setup;
+        creation.FillTopicSetup(setup, record);
+        const auto& config = setup.GetAlterPersQueueGroup().GetPQTabletConfig();
+        UNIT_ASSERT_VALUES_EQUAL(config.GetPartitionConfig().GetStorageLimitBytes(), storageLimitBytes);
+    }
+
+    Y_UNIT_TEST(RecoverCdcAttachmentAfterConsumerAlter) {
+        NKikimrSchemeOp::TCreateCdcStream definition;
+        NKikimrPQ::TPQTabletConfig source;
+        TCdcCreation creation(definition, source);
+        creation.InitialCreateTxId = 42;
+        creation.Settings.TablePathId = TPathId(1, 1);
+        creation.Settings.StreamPathId = TPathId(1, 2);
+        creation.Settings.TopicPathId = TPathId(1, 3);
+        creation.Settings.Consumer = "source-consumer";
+        creation.Definition.SetTopicPartitions(1);
+        creation.Definition.SetRetentionPeriodSeconds(3600);
+        constexpr ui64 storageLimitBytes = 8 * 1024 * 1024;
+        creation.Topic.MutablePartitionConfig()->SetStorageLimitBytes(storageLimitBytes);
+
+        NKikimrScheme::TEvDescribeSchemeResult record;
+        record.SetPath("/Root/Table/Feed/streamImpl");
+        auto& desc = *record.MutablePathDescription();
+        auto& self = *desc.MutableSelf();
+        self.SetSchemeshardId(creation.Settings.StreamPathId.OwnerId);
+        self.SetParentPathId(creation.Settings.StreamPathId.LocalPathId);
+        self.SetPathId(3);
+        self.SetCreateTxId(creation.InitialCreateTxId);
+        self.SetOwner("owner");
+        self.MutableVersion()->SetPQVersion(3);
+
+        auto& topic = *desc.MutablePersQueueGroup();
+        topic.SetTotalGroupCount(1);
+        topic.AddPartitions()->SetStatus(NKikimrPQ::Active);
+        auto& config = *topic.MutablePQTabletConfig();
+        config.MutablePartitionConfig()->SetLifetimeSeconds(creation.Definition.GetRetentionPeriodSeconds());
+        config.MutablePartitionConfig()->SetStorageLimitBytes(storageLimitBytes);
+        config.SetReplicationSourceConsumer(creation.Settings.Consumer);
+        config.AddConsumers()->SetName("new-reader");
+
+        TString error;
+        UNIT_ASSERT_C(creation.CheckTopic(record, self.GetSchemeshardId(), self.GetOwner(), error), error);
+        UNIT_ASSERT(!creation.NeedsTopicSetup);
+
+        auto missingStorageLimit = record;
+        missingStorageLimit.MutablePathDescription()->MutablePersQueueGroup()->MutablePQTabletConfig()
+            ->MutablePartitionConfig()->ClearStorageLimitBytes();
+        UNIT_ASSERT(!creation.CheckTopic(missingStorageLimit, self.GetSchemeshardId(), self.GetOwner(), error));
+        UNIT_ASSERT_STRING_CONTAINS(error, "storage limit");
+
+        auto foreignConsumer = record;
+        foreignConsumer.MutablePathDescription()->MutablePersQueueGroup()->MutablePQTabletConfig()
+            ->SetReplicationSourceConsumer("another-replication");
+        UNIT_ASSERT(!creation.CheckTopic(foreignConsumer, self.GetSchemeshardId(), self.GetOwner(), error));
+        UNIT_ASSERT_STRING_CONTAINS(error, "registration changed");
+    }
+
     Y_UNIT_TEST(RecoverAttachment) {
         RecoverAttachment(EAttachmentSchemaChange::None);
     }
@@ -2266,65 +2339,89 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         });
     }
 
-    void CheckTopicPreparation(bool federated, bool localClusterKnown = true, bool leadingSlash = true) {
-        using namespace NPQ::NClusterTracker;
+    struct TTopicPreparation {
+        explicit TTopicPreparation(bool federated)
+            : Federated(federated)
+        {
+            Runtime.Initialize(TAppPrepare().Unwrap());
+            Runtime.GetAppData().PQConfig.SetTopicsAreFirstClassCitizen(!Federated);
+            Runtime.GetAppData().FeatureFlags.SetEnableRelativePaths(true);
 
-        TTestActorRuntime runtime;
-        runtime.Initialize(TAppPrepare().Unwrap());
-        runtime.GetAppData().PQConfig.SetTopicsAreFirstClassCitizen(!federated);
-        runtime.GetAppData().FeatureFlags.SetEnableRelativePaths(true);
-
-        const auto parent = runtime.AllocateEdgeActor();
-        const auto schemeCache = runtime.AllocateEdgeActor();
-        const auto proxy = runtime.AllocateEdgeActor();
-        const auto tracker = runtime.AllocateEdgeActor();
-        const auto allocator = runtime.AllocateEdgeActor();
-        const auto pipeCache = runtime.AllocateEdgeActor();
-        runtime.RegisterService(MakeSchemeCacheID(), schemeCache);
-        runtime.RegisterService(MakeClusterTrackerID(), tracker);
-        runtime.RegisterService(MakeTxProxyID(), allocator);
-
-        const TPathId domain(1, 1);
-        NKikimrReplication::TConnectionParams connection;
-        connection.SetEndpoint("source:2135");
-        connection.SetDatabase("/Root/src");
-        const auto creator = runtime.Register(CreateDstTopicCreator(parent, domain.OwnerId, proxy,
-            "/Root/dst", domain, 1, 1, "/Root/src/topic",
-            leadingSlash ? "/Root/dst/nested/topic" : "Root/dst/nested/topic",
-            TTopicMirrorSettings(connection, "/Root/src/topic", "mirror-consumer")));
-
-        auto navigate = runtime.GrabEdgeEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(schemeCache);
-        auto request = std::move(navigate->Get()->Request);
-        auto& entry = request->ResultSet.front();
-        entry.Status = NSchemeCache::TSchemeCacheNavigate::EStatus::Ok;
-        entry.DomainInfo = MakeIntrusive<NSchemeCache::TDomainInfo>(domain, domain);
-        runtime.Send(creator, schemeCache, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(std::move(request)));
-
-        auto describe = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTopicRequest>(proxy);
-        Ydb::Topic::DescribeTopicResult topic;
-        (*topic.mutable_attributes())["_federation_account"] = "account";
-        topic.mutable_partitioning_settings()->set_min_active_partitions(2);
-        for (ui32 id = 0; id < 2; ++id) {
-            auto* partition = topic.add_partitions();
-            partition->set_partition_id(id);
-            partition->set_active(true);
+            Parent = Runtime.AllocateEdgeActor();
+            SchemeCache = Runtime.AllocateEdgeActor();
+            Proxy = Runtime.AllocateEdgeActor();
+            Tracker = Runtime.AllocateEdgeActor();
+            Allocator = Runtime.AllocateEdgeActor();
+            PipeCache = Runtime.AllocateEdgeActor();
+            Runtime.RegisterService(MakeSchemeCacheID(), SchemeCache);
+            Runtime.RegisterService(NPQ::NClusterTracker::MakeClusterTrackerID(), Tracker);
+            Runtime.RegisterService(MakeTxProxyID(), Allocator);
         }
-        topic.mutable_retention_period()->set_seconds(3600);
-        topic.set_partition_write_speed_bytes_per_second(1048576);
-        topic.set_partition_total_read_speed_bytes_per_second(2097152);
-        topic.add_consumers()->set_name(federated ? "shared/application" : "application");
-        const TString publicMirrorConsumer = federated ? "shared/mirror-consumer" : "mirror-consumer";
-        auto* mirrorConsumer = topic.add_consumers();
-        mirrorConsumer->set_name(publicMirrorConsumer);
-        mirrorConsumer->set_important(true);
-        (*topic.mutable_attributes())["_ydb_replication_consumer"] = publicMirrorConsumer;
-        runtime.Send(new IEventHandle(creator, proxy,
-            new TEvYdbProxy::TEvDescribeTopicResponse(NYdb::NTopic::TDescribeTopicResult(
-                NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(topic))),
-            0, describe->Cookie));
 
-        if (federated) {
-            auto getClusters = runtime.GrabEdgeEvent<TEvClusterTracker::TEvGetClustersList>(tracker);
+        void StartTopic(bool leadingSlash) {
+            NKikimrReplication::TConnectionParams connection;
+            connection.SetEndpoint("source:2135");
+            connection.SetDatabase("/Root/src");
+            Creator = Runtime.Register(CreateDstTopicCreator(Parent, Domain.OwnerId, Proxy,
+                "/Root/dst", Domain, 1, 1, "/Root/src/topic",
+                leadingSlash ? "/Root/dst/nested/topic" : "Root/dst/nested/topic",
+                TTopicMirrorSettings(connection, "/Root/src/topic", "mirror-consumer")));
+
+            auto navigate = Runtime.GrabEdgeEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(SchemeCache);
+            auto request = std::move(navigate->Get()->Request);
+            auto& entry = request->ResultSet.front();
+            entry.Status = NSchemeCache::TSchemeCacheNavigate::EStatus::Ok;
+            entry.DomainInfo = MakeIntrusive<NSchemeCache::TDomainInfo>(Domain, Domain);
+            Runtime.Send(Creator, SchemeCache, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(std::move(request)));
+        }
+
+        void StartCdc(Ydb::Table::ChangefeedDescription::State currentState) {
+            Ydb::Table::DescribeTableResult table;
+            auto& stream = *table.add_changefeeds();
+            stream.set_name("feed");
+            stream.set_state(Ydb::Table::ChangefeedDescription::STATE_ENABLED);
+            stream.set_format(Ydb::Table::ChangefeedFormat::FORMAT_JSON);
+            stream.set_mode(Ydb::Table::ChangefeedMode::MODE_UPDATES);
+            Creator = Runtime.Register(CreateDstCdcCreator(Parent, Domain.OwnerId, Proxy, "/Root/dst",
+                Domain, 1, 1, "/Root/src/table/feed", Domain, stream, "mirror-consumer"));
+
+            stream.set_state(currentState);
+            auto describe = Runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTableRequest>(Proxy);
+            Runtime.Send(new IEventHandle(Creator, Proxy, new TEvYdbProxy::TEvDescribeTableResponse(
+                NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(table), NYdb::NTable::TDescribeTableSettings()),
+                0, describe->Cookie));
+        }
+
+        void ReplyTopic() {
+            auto describe = Runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTopicRequest>(Proxy);
+            Ydb::Topic::DescribeTopicResult topic;
+            (*topic.mutable_attributes())["_federation_account"] = "account";
+            topic.mutable_partitioning_settings()->mutable_auto_partitioning_settings()
+                ->set_strategy(Ydb::Topic::AUTO_PARTITIONING_STRATEGY_DISABLED);
+            topic.mutable_partitioning_settings()->set_min_active_partitions(2);
+            for (ui32 id = 0; id < 2; ++id) {
+                auto* partition = topic.add_partitions();
+                partition->set_partition_id(id);
+                partition->set_active(true);
+            }
+            topic.mutable_retention_period()->set_seconds(3600);
+            topic.set_partition_write_speed_bytes_per_second(1048576);
+            topic.set_partition_total_read_speed_bytes_per_second(2097152);
+            topic.add_consumers()->set_name(Federated ? "shared/application" : "application");
+            const TString publicMirrorConsumer = Federated ? "shared/mirror-consumer" : "mirror-consumer";
+            auto* mirrorConsumer = topic.add_consumers();
+            mirrorConsumer->set_name(publicMirrorConsumer);
+            mirrorConsumer->set_important(true);
+            (*topic.mutable_attributes())["_ydb_replication_consumer"] = publicMirrorConsumer;
+            Runtime.Send(new IEventHandle(Creator, Proxy,
+                new TEvYdbProxy::TEvDescribeTopicResponse(NYdb::NTopic::TDescribeTopicResult(
+                    NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(topic))),
+                0, describe->Cookie));
+        }
+
+        void ReplyClusters(bool localClusterKnown) {
+            using namespace NPQ::NClusterTracker;
+            auto getClusters = Runtime.GrabEdgeEvent<TEvClusterTracker::TEvGetClustersList>(Tracker);
             auto clusters = MakeIntrusive<TClustersList>();
             clusters->Clusters.push_back({.Name = "source-dc", .IsLocal = false});
             clusters->Clusters.push_back({.Name = "destination-dc", .IsLocal = true});
@@ -2333,22 +2430,48 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             }
             auto response = MakeHolder<TEvClusterTracker::TEvGetClustersListResponse>();
             response->ClustersList = std::move(clusters);
-            runtime.Send(getClusters->Sender, tracker, response.Release());
+            Runtime.Send(getClusters->Sender, Tracker, response.Release());
         }
 
+        void AllocateTx(ui64 txId) {
+            Runtime.GrabEdgeEvent<TEvTxUserProxy::TEvAllocateTxId>(Allocator);
+            NTxProxy::TTxProxyServices services;
+            services.LeaderPipeCache = PipeCache;
+            Runtime.Send(Creator, Allocator, new TEvTxUserProxy::TEvAllocateTxIdResult(txId, services, {}));
+        }
+
+        TEvPrivate::TEvCreateDstResult::TPtr Result() {
+            return Runtime.GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(Parent);
+        }
+
+        const bool Federated;
+        const TPathId Domain{1, 1};
+        TTestActorRuntime Runtime;
+        TActorId Parent;
+        TActorId SchemeCache;
+        TActorId Proxy;
+        TActorId Tracker;
+        TActorId Allocator;
+        TActorId PipeCache;
+        TActorId Creator;
+    };
+
+    void CheckTopicPreparation(bool federated, bool localClusterKnown = true, bool leadingSlash = true) {
+        TTopicPreparation env(federated);
+        env.StartTopic(leadingSlash);
+        env.ReplyTopic();
+        if (federated) {
+            env.ReplyClusters(localClusterKnown);
+        }
         if (!localClusterKnown) {
-            auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(parent);
+            auto result = env.Result();
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrScheme::StatusInvalidParameter);
             UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "Local DC option is mandatory");
             return;
         }
 
-        runtime.GrabEdgeEvent<TEvTxUserProxy::TEvAllocateTxId>(allocator);
-        NTxProxy::TTxProxyServices services;
-        services.LeaderPipeCache = pipeCache;
-        runtime.Send(creator, allocator, new TEvTxUserProxy::TEvAllocateTxIdResult(100, services, {}));
-
-        auto proposal = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipeCache);
+        env.AllocateTx(100);
+        auto proposal = env.Runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(env.PipeCache);
         UNIT_ASSERT_VALUES_EQUAL(proposal->Get()->Ev->Type(),
             NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction::EventType);
         const auto& tx = static_cast<NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction*>(
@@ -2368,7 +2491,39 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         UNIT_ASSERT_VALUES_EQUAL(config.GetConsumers(0).GetName(), "application");
         UNIT_ASSERT(!config.GetPartitionConfig().HasMirrorFrom());
 
-        runtime.Send(creator, parent, new TEvents::TEvPoison());
+        env.Runtime.Send(env.Creator, env.Parent, new TEvents::TEvPoison());
+    }
+
+    Y_UNIT_TEST(PrepareFederatedCdc) {
+        TTopicPreparation env(true);
+        env.StartCdc(Ydb::Table::ChangefeedDescription::STATE_ENABLED);
+        env.ReplyTopic();
+        env.ReplyClusters(true);
+        env.AllocateTx(100);
+
+        auto result = env.Result();
+        UNIT_ASSERT_C(result->Get()->CdcPrepared, result->Get()->Error);
+        const auto& intent = *result->Get()->CdcPrepared;
+        UNIT_ASSERT_VALUES_EQUAL(intent.GetInitialCreateTxId(), 100);
+        const auto& setup = intent.GetTopicSetup();
+        UNIT_ASSERT_VALUES_EQUAL(setup.GetReplicationSourceConsumer(), "mirror-consumer");
+        UNIT_ASSERT_VALUES_EQUAL(setup.ConsumersSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(setup.GetConsumers(0).GetName(), "application");
+    }
+
+    Y_UNIT_TEST(RejectChangedCdcDefinition) {
+        TTopicPreparation env(true);
+        auto topic = env.Runtime.AddObserver<TEvYdbProxy::TEvDescribeTopicRequest>([](auto&) {
+            UNIT_FAIL("A feed disabled after discovery must be rejected before topic lookup");
+        });
+        auto clusters = env.Runtime.AddObserver<NPQ::NClusterTracker::TEvClusterTracker::TEvGetClustersList>([](auto&) {
+            UNIT_FAIL("A feed disabled after discovery must be rejected before cluster lookup");
+        });
+
+        env.StartCdc(Ydb::Table::ChangefeedDescription::STATE_DISABLED);
+        auto result = env.Result();
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrScheme::StatusPreconditionFailed);
+        UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "Source CDC definition changed");
     }
 
     Y_UNIT_TEST_TWIN(PrepareFederatedTopic, leadingSlash) {

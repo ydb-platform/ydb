@@ -4,6 +4,7 @@
 #include "private_events.h"
 #include "util.h"
 #include "topic_mirror.h"
+#include "target_base.h"
 
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/table_index.h>
@@ -29,6 +30,7 @@
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
 
 #include <algorithm>
@@ -231,6 +233,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
                     RetryGeneration);
             }
             break;
+        case TReplication::ETargetKind::CdcTopic:
         case TReplication::ETargetKind::Topic:
             Send(YdbProxy, new TEvYdbProxy::TEvDescribeTopicRequest(SrcPath, {}), 0, RetryGeneration);
             break;
@@ -251,25 +254,6 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         }
     }
 
-    static NKikimrScheme::EStatus ConvertStatus(NYdb::EStatus status) {
-        switch (status) {
-        case NYdb::EStatus::SUCCESS:
-            return NKikimrScheme::StatusSuccess;
-        case NYdb::EStatus::BAD_REQUEST:
-            return NKikimrScheme::StatusInvalidParameter;
-        case NYdb::EStatus::UNAUTHORIZED:
-            return NKikimrScheme::StatusAccessDenied;
-        case NYdb::EStatus::SCHEME_ERROR:
-            return NKikimrScheme::StatusSchemeError;
-        case NYdb::EStatus::PRECONDITION_FAILED:
-            return NKikimrScheme::StatusPreconditionFailed;
-        case NYdb::EStatus::ALREADY_EXISTS:
-            return NKikimrScheme::StatusAlreadyExists;
-        default:
-            return NKikimrScheme::StatusNotAvailable;
-        }
-    }
-
     void Handle(TEvYdbProxy::TEvDescribeTableResponse::TPtr& ev) {
         if (ev->Cookie != RetryGeneration) {
             return;
@@ -286,7 +270,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
                 return Retry();
             }
 
-            return Error(ConvertStatus(result.GetStatus()), TStringBuilder() << "Cannot describe table"
+            return Error(ConvertDstCreateStatus(result.GetStatus()), TStringBuilder() << "Cannot describe table"
                 << ": status: " << result.GetStatus()
                 << ", issue: " << result.GetIssues().ToOneLineString());
         }
@@ -354,6 +338,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             NeedToCheck = true;
             TxBody.SetOperationType(NKikimrSchemeOp::ESchemeOpCreateIndexedTable);
             TxBody.SetInternal(true);
+            TxBody.MutableCreateIndexedTable()->SetPrepareCdc(PrepareCdcTable);
             desc = TxBody.MutableCreateIndexedTable()->MutableTableDescription();
             if (!FillIndexDescription(*TxBody.MutableCreateIndexedTable(), scheme, AppData()->FeatureFlags.GetEnableCompactFulltextIndex(), status, error)) {
                 return Error(NKikimrScheme::StatusSchemeError, error);
@@ -367,6 +352,10 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         desc->SetName(pathPair.second);
 
         FillReplicationConfig(*desc->MutableReplicationConfig());
+        if (PrepareCdcTable) {
+            desc->MutableReplicationConfig()->SetImportState(NKikimrSchemeOp::TTableReplicationConfig::IMPORTING);
+        }
+
         if (scheme.indexes_size()) {
             for (auto& index : *TxBody.MutableCreateIndexedTable()->MutableIndexDescription()) {
                 // Local indexes live inside the table and have no impl tables to replicate.
@@ -383,20 +372,26 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         AllocateTxId();
     }
 
+    bool CheckSourceResponse(ui64 cookie, const NYdb::TStatus& result) {
+        if (cookie != RetryGeneration) {
+            return false;
+        }
+        if (result.IsSuccess()) {
+            return true;
+        }
+        if (IsRetryableError(result)) {
+            Retry();
+        } else {
+            Error(ConvertDstCreateStatus(result.GetStatus()), result.GetIssues().ToOneLineString());
+        }
+        return false;
+    }
+
     void Handle(TEvYdbProxy::TEvDescribeTopicResponse::TPtr& ev) {
-        if (ev->Cookie != RetryGeneration) {
+        const auto& result = ev->Get()->Result;
+        if (!CheckSourceResponse(ev->Cookie, result)) {
             return;
         }
-
-        const auto& result = ev->Get()->Result;
-        if (!result.IsSuccess()) {
-            if (IsRetryableError(result)) {
-                return Retry();
-            }
-
-            return Error(ConvertStatus(result.GetStatus()), result.GetIssues().ToOneLineString());
-        }
-
         if (TopicMirror.Error) {
             return Error(NKikimrScheme::StatusInvalidParameter, TopicMirror.Error);
         }
@@ -423,12 +418,16 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         request.mutable_partitioning_settings()->set_max_active_partitions(NPQ::MAX_TOPIC_PARTITIONS);
 
         request.set_path(CanonizePath(DstPath));
+        PrepareTopic(std::move(request));
+        Become(&TThis::StatePrepareTopic);
+    }
+
+    void PrepareTopic(Ydb::Topic::CreateTopicRequest&& request) {
         TopicPreparer = Register(NPQ::NSchema::CreateCreateTopicActor(SelfId(), {
             .Database = Database,
             .Request = std::move(request),
             .PrepareOnly = true,
         }));
-        Become(&TThis::StatePrepareTopic);
     }
 
     STATEFN(StatePrepareTopic) {
@@ -441,18 +440,25 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         }
     }
 
-    void Handle(NPQ::NSchema::TEvSchemaResponse::TPtr& ev) {
+    bool AcceptPreparedTopic(const NPQ::NSchema::TEvSchemaResponse::TPtr& ev) {
         if (ev->Sender != TopicPreparer) {
-            return;
+            return false;
         }
         TopicPreparer = {};
 
-        auto& response = *ev->Get();
+        const auto& response = *ev->Get();
         if (response.Status != Ydb::StatusIds::SUCCESS) {
-            return Error(ConvertStatus(static_cast<NYdb::EStatus>(response.Status)), response.ErrorMessage);
+            Error(ConvertDstCreateStatus(static_cast<NYdb::EStatus>(response.Status)), response.ErrorMessage);
+            return false;
         }
+        return true;
+    }
 
-        TxBody = std::move(response.ModifyScheme);
+    void Handle(NPQ::NSchema::TEvSchemaResponse::TPtr& ev) {
+        if (!AcceptPreparedTopic(ev)) {
+            return;
+        }
+        TxBody = std::move(ev->Get()->ModifyScheme);
 
         std::pair<TString, TString> path;
         TString error;
@@ -646,6 +652,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         case TReplication::ETargetKind::Table:
         case TReplication::ETargetKind::IndexTable:
             return CheckTableScheme(desc.GetTable(), error);
+        case TReplication::ETargetKind::CdcTopic:
         case TReplication::ETargetKind::Topic: {
             if (Switchover) {
                 return CheckSwitchoverTopic(desc, error);
@@ -1057,6 +1064,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         switch (Kind) {
         case TReplication::ETargetKind::Table:
         case TReplication::ETargetKind::IndexTable:
+        case TReplication::ETargetKind::CdcTopic:
         case TReplication::ETargetKind::Topic:
             return;
         case TReplication::ETargetKind::Transfer:
@@ -1159,6 +1167,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             {"dstPathId", DstPathId});
 
         auto result = MakeHolder<TEvPrivate::TEvCreateDstResult>(ReplicationId, TargetId, DstPathId, CreatePlaceholder);
+        result->PreparingCdc = PrepareCdcTable;
         result->NotReplicatedIndexes = std::move(NotReplicatedIndexes);
         Sort(result->NotReplicatedIndexes);
         Send(Parent, result.Release());
@@ -1287,6 +1296,10 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
     }
 
     void PassAway() override {
+        if (PipeCache) {
+            Send(PipeCache, new TEvPipeCache::TEvUnlink(SchemeShardId));
+        }
+
         if (const auto& actorId = std::exchange(TopicPreparer, {})) {
             Send(actorId, new TEvents::TEvPoison());
         }
@@ -1350,6 +1363,10 @@ public:
     {
     }
 
+    void PrepareCdcChildren() {
+        PrepareCdcTable = true;
+    }
+
     void Bootstrap() {
         YDB_LOG_CREATE_CONTEXT(LogPrefix);
         if (!Database) {
@@ -1409,6 +1426,7 @@ public:
     void Start() {
         switch (Kind) {
         case TReplication::ETargetKind::Table:
+        case TReplication::ETargetKind::CdcTopic:
         case TReplication::ETargetKind::Topic:
             return Resolve(PathId);
         case TReplication::ETargetKind::IndexTable:
@@ -1453,6 +1471,7 @@ private:
     const bool InitialScan;
     const bool Switchover;
     const bool CreatePlaceholder;
+    bool PrepareCdcTable = false;
     const TReplication::EState DesiredState;
     const TTopicMirrorSettings TopicMirror;
     std::optional<NYdb::NTopic::TTopicDescription> SwitchoverSourceTopic;
@@ -1499,6 +1518,25 @@ static NKikimrSchemeOp::TTableReplicationConfig::EReplicationMode ConvertMode(ER
     }
 }
 
+NKikimrScheme::EStatus ConvertDstCreateStatus(NYdb::EStatus status) {
+    switch (status) {
+    case NYdb::EStatus::SUCCESS:
+        return NKikimrScheme::StatusSuccess;
+    case NYdb::EStatus::BAD_REQUEST:
+        return NKikimrScheme::StatusInvalidParameter;
+    case NYdb::EStatus::UNAUTHORIZED:
+        return NKikimrScheme::StatusAccessDenied;
+    case NYdb::EStatus::SCHEME_ERROR:
+        return NKikimrScheme::StatusSchemeError;
+    case NYdb::EStatus::PRECONDITION_FAILED:
+        return NKikimrScheme::StatusPreconditionFailed;
+    case NYdb::EStatus::ALREADY_EXISTS:
+        return NKikimrScheme::StatusAlreadyExists;
+    default:
+        return NKikimrScheme::StatusNotAvailable;
+    }
+}
+
 void FillReplicationConfig(
         NKikimrSchemeOp::TTableReplicationConfig& out,
         EReplicationMode mode,
@@ -1542,27 +1580,31 @@ static EConsistencyLevel ConvertConsistencyLevel(const NKikimrReplication::TCons
     }
 }
 
-IActor* CreateDstCreator(TReplication* replication, ui64 targetId, const TActorContext& ctx, bool probeOnly) {
-    const auto* target = replication->FindTarget(targetId);
-    Y_ABORT_UNLESS(target);
-
-    if (target->GetKind() == TReplication::ETargetKind::Topic) {
+IActor* TTargetBase::MakeDstCreator(const TActorContext& ctx, bool probeOnly) const {
+    auto* replication = GetReplication();
+    if (GetKind() == TReplication::ETargetKind::Topic) {
         TTopicMirrorSettings topicMirror(replication->GetConfig().GetSrcConnectionParams(),
-            target->GetSrcPath(), target->GetStreamConsumerName());
+            GetSrcPath(), GetStreamConsumerName());
         return CreateDstTopicCreator(ctx.SelfID, replication->GetSchemeShardId(), replication->GetYdbProxy(),
             replication->GetDatabase(), replication->GetPathId(),
-            replication->GetId(), target->GetId(), target->GetSrcPath(), target->GetDstPath(),
+            replication->GetId(), GetId(), GetSrcPath(), GetDstPath(),
             std::move(topicMirror), IsSwitchover(replication->GetConfig()));
     }
 
-    return CreateDstCreator(ctx.SelfID, replication->GetSchemeShardId(), replication->GetYdbProxy(),
-        replication->GetDatabase(), replication->GetPathId(),
-        replication->GetId(), target->GetId(), target->GetKind(), target->GetSrcPath(), target->GetDstPath(),
-        EReplicationMode::ReadOnly, ConvertConsistencyLevel(replication->GetConfig().GetConsistencySettings()),
+    auto* creator = new TDstCreator(ctx.SelfID, replication->GetSchemeShardId(), replication->GetYdbProxy(),
+        replication->GetPathId(), replication->GetId(), GetId(), GetKind(),
+        GetSrcPath(), GetDstPath(), EReplicationMode::ReadOnly,
+        ConvertConsistencyLevel(replication->GetConfig().GetConsistencySettings()), replication->GetDatabase(),
         replication->GetConfig().GetInitialScan(), replication->GetDesiredState(),
-        IsSwitchover(replication->GetConfig()),
-        target->GetStreamName(), target->GetStreamName() ? target->GetStreamPath() : TString(),
+        IsSwitchover(replication->GetConfig()), {},
+        GetStreamName(), GetStreamName() ? GetStreamPath() : TString(),
         IsSchemaSync(replication->GetConfig()), probeOnly);
+    if (GetKind() == ETargetKind::Table && replication->GetConfig().GetInitialScan()
+        && !replication->GetCdcChildren(GetId()).empty())
+    {
+        creator->PrepareCdcChildren();
+    }
+    return creator;
 }
 
 IActor* CreateDstCreator(const TActorId& parent, ui64 schemeShardId, const TActorId& proxy,

@@ -2,6 +2,12 @@
 
 #include "replication.h"
 
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/status_codes.h>
+
+namespace NKikimrScheme {
+    enum EStatus : int;
+}
+
 namespace NKikimrSchemeOp {
     class TTableReplicationConfig;
 }
@@ -19,6 +25,8 @@ enum class EConsistencyLevel {
     Global,
 };
 
+NKikimrScheme::EStatus ConvertDstCreateStatus(NYdb::EStatus status);
+
 void FillReplicationConfig(
     NKikimrSchemeOp::TTableReplicationConfig& out,
     EReplicationMode mode,
@@ -29,7 +37,6 @@ bool CheckReplicationConfig(
     EConsistencyLevel consistency,
     TString& error);
 
-IActor* CreateDstCreator(TReplication* replication, ui64 targetId, const TActorContext& ctx, bool probeOnly = false);
 IActor* CreateDstCreator(const TActorId& parent, ui64 schemeShardId, const TActorId& proxy,
     const TString& database, const TPathId& pathId,
     ui64 rid, ui64 tid, TReplication::ETargetKind kind, const TString& srcPath, const TString& dstPath,

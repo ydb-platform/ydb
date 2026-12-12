@@ -1,13 +1,15 @@
 #include "dst_alterer.h"
-#include "dst_creator.h"
 #include "dst_remover.h"
 #include "private_events.h"
 #include "schema_sync.h"
 #include "target_base.h"
+#include "target_cdc.h"
 #include "util.h"
 
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/library/actors/core/events.h>
+
+#include <util/generic/algorithm.h>
 
 namespace NKikimr::NReplication::NController {
 
@@ -44,7 +46,7 @@ bool CanAttachDestination(const TReplication* replication, ETargetKind kind) {
     }
 
     if (replication->GetDesiredState() == TReplication::EState::Paused) {
-        return kind != ETargetKind::Topic && replication->GetConfig().GetInitialScan();
+        return !IsTopicTarget(kind) && replication->GetConfig().GetInitialScan();
     }
 
     return true;
@@ -129,7 +131,7 @@ void TTargetBase::SetDstState(const EDstState value) {
     if (DstState != EDstState::Ready) {
         Reset(WorkerRegistar);
     }
-    if (DstState != EDstState::Alter) {
+    if (DstState != EDstState::Alter && DstState != EDstState::PreparingCdc) {
         Reset(DstAlterer);
     }
     if (DstState != EDstState::Removing) {
@@ -269,18 +271,39 @@ const std::optional<TDuration> TTargetBase::GetLag() const {
     return TLagProvider::GetLag();
 }
 
+bool TTargetBase::ShouldWaitForCdcBeforeAlter() const {
+    if (Kind != ETargetKind::Table) {
+        return false;
+    }
+
+    if (Replication->GetDesiredState() != TReplication::EState::Done
+        && Replication->GetState() != TReplication::EState::Removing)
+    {
+        return false;
+    }
+
+    return AnyOf(Replication->GetCdcChildren(Id), [](const auto* child) {
+        return !child->IsPrepared();
+    });
+}
+
 void TTargetBase::Progress(const TActorContext& ctx) {
     switch (DstState) {
     case EDstState::Creating:
-        if (Kind == ETargetKind::Topic && Replication->GetDesiredState() == TReplication::EState::Paused) {
+        if (IsTopicTarget(Kind) && Replication->GetDesiredState() == TReplication::EState::Paused) {
             break;
         }
         if (!DstCreator) {
-            DstCreator = ctx.Register(CreateDstCreator(Replication, Id, ctx, IsLeavingUnderDone(Replication, *this)));
+            DstCreator = ctx.Register(MakeDstCreator(ctx, IsLeavingUnderDone(Replication, *this)));
+        }
+        break;
+    case EDstState::PreparingCdc:
+        if (Replication->GetDesiredState() != TReplication::EState::Paused && !DstAlterer) {
+            DstAlterer = ctx.Register(CreateDstAlterer(Replication, Id, ctx));
         }
         break;
     case EDstState::Ready:
-        if (Kind == ETargetKind::Topic) {
+        if (IsTopicTarget(Kind)) {
             break;
         }
         if (WorkerRegistar && WorkerRegistarProxy != Replication->GetYdbProxy()) {
@@ -298,9 +321,12 @@ void TTargetBase::Progress(const TActorContext& ctx) {
             RemoveWorkers(ctx);
         } else if (!DstCreator) {
             const bool probeOnly = !DstPathId && IsLeavingUnderDone(Replication, *this);
+            if (!probeOnly && ShouldWaitForCdcBeforeAlter()) {
+                break;
+            }
             const bool canAttach = !DstPathId && CanAttachDestination(Replication, Kind);
             if (canAttach || probeOnly) {
-                DstCreator = ctx.Register(CreateDstCreator(Replication, Id, ctx, probeOnly));
+                DstCreator = ctx.Register(MakeDstCreator(ctx, probeOnly));
             } else if (!DstAlterer) {
                 DstAlterer = ctx.Register(CreateDstAlterer(Replication, Id, ctx));
             }

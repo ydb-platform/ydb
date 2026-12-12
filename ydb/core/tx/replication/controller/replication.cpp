@@ -8,6 +8,7 @@
 #include "target_discoverer.h"
 #include "target_table.h"
 #include "target_topic.h"
+#include "target_cdc.h"
 #include "target_transfer.h"
 #include "util.h"
 
@@ -15,10 +16,12 @@
 #include <ydb/core/base/path.h>
 #include <ydb/core/protos/metrics_config.pb.h>
 #include <ydb/core/protos/replication.pb.h>
+#include <ydb/core/tx/replication/controller/protos/cdc_target.pb.h>
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
 #include <ydb/library/actors/core/events.h>
 #include <ydb/library/yverify_stream/yverify_stream.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
 #include <util/generic/ptr.h>
@@ -136,6 +139,8 @@ class TReplication::TImpl: public TLagProvider {
             return new TTargetIndexTable(self, id, std::forward<Args>(args)...);
         case ETargetKind::Transfer:
             return new TTargetTransfer(self, id, std::forward<Args>(args)...);
+        case ETargetKind::CdcTopic:
+            return new TTargetCdcTopic(self, id, std::forward<Args>(args)...);
         case ETargetKind::Topic:
             return new TTargetTopic(self, id, std::forward<Args>(args)...);
         }
@@ -249,7 +254,13 @@ public:
         const auto previousLag = GetLag();
         const auto res = Targets.emplace(id, CreateTarget(self, id, kind, std::forward<Args>(args)...));
         Y_VERIFY_S(res.second, "Duplicate target: " << id);
-        TLagProvider::AddPendingLag(id);
+        if (auto* child = TTargetCdcTopic::Cast(res.first->second.Ptr.Get())) {
+            CdcChildren[child->GetCdc().GetParentTargetId()].push_back(child);
+        }
+
+        if (!IsTopicTarget(kind)) {
+            TLagProvider::AddPendingLag(id);
+        }
         NotifyLagChanged(previousLag);
         return id;
     }
@@ -267,15 +278,26 @@ public:
     }
 
     void RemoveTarget(ui64 id) {
-        const auto previousLag = GetLag();
         const auto it = Targets.find(id);
-        if (it != Targets.end()) {
-            TLagProvider::RemoveLag(it->second, id);
-            LateTargets.erase(id);
-            HeldTargets.erase(id);
-            Targets.erase(it);
-            NotifyLagChanged(previousLag);
+        if (it == Targets.end()) {
+            return;
         }
+
+        const auto previousLag = GetLag();
+        if (auto* cdc = TTargetCdcTopic::Cast(it->second.Ptr.Get())) {
+            const auto parent = CdcChildren.find(cdc->GetCdc().GetParentTargetId());
+            Y_ABORT_UNLESS(parent != CdcChildren.end());
+            Erase(parent->second, cdc);
+            if (parent->second.empty()) {
+                CdcChildren.erase(parent);
+            }
+        }
+
+        TLagProvider::RemoveLag(it->second, id);
+        LateTargets.erase(id);
+        HeldTargets.erase(id);
+        Targets.erase(it);
+        NotifyLagChanged(previousLag);
     }
 
     TVector<ITarget*> GetTargets() const {
@@ -524,6 +546,7 @@ private:
     EState DesiredState = EState::Ready;
     ui64 NextTargetId = 1;
     THashMap<ui64, TTarget> Targets;
+    THashMap<ui64, TVector<TTargetCdcTopic*>> CdcChildren;
     THashSet<ui64> PendingAlterTargets;
     THashSet<ui64> LateTargets;
     std::optional<bool> VersionCoversScope; // known after a walk
@@ -618,8 +641,19 @@ TVector<TReplication::ITarget*> TReplication::GetTargets() const {
     return Impl->GetTargets();
 }
 
+TConstArrayRef<TTargetCdcTopic*> TReplication::GetCdcChildren(ui64 parentId) const {
+    if (const auto* children = Impl->CdcChildren.FindPtr(parentId)) {
+        return *children;
+    }
+    return {};
+}
+
 TVector<TString> TReplication::GetTargetTablePaths() const {
     return Impl->GetTargetTablePaths();
+}
+
+bool IsTopicTarget(TReplication::ETargetKind kind) {
+    return kind == TReplication::ETargetKind::Topic || kind == TReplication::ETargetKind::CdcTopic;
 }
 
 void TReplication::Progress(const TActorContext& ctx) {

@@ -2658,8 +2658,31 @@ function nodeMonitoringLink(node) {
 }
 
 function drainNode(element, nodeId) {
-    $(element).removeClass('glyphicon-transfer');
-    $.ajax({type: 'POST', url: ('?TabletID=' + hiveId + '&node=' + nodeId + '&page=DrainNode'), success: function(){ $(element).addClass('blinking'); Nodes[nodeId].Drain = true; }});
+    if (element.inProgress) {
+        return;
+    }
+    element.inProgress = true;
+    $(element).attr('title', 'Drain request in progress').attr('aria-disabled', 'true').css({cursor: 'progress', opacity: 0.5});
+    $.ajax({
+        type: 'POST',
+        url: '?TabletID=' + hiveId + '&node=' + nodeId + '&page=DrainNode',
+        dataType: 'json',
+        success: function(result) {
+            var status = result && result.status;
+            if (status === 'OK' || status === 'SCHEDULED') {
+                $(element).attr('title', 'Drain this node');
+            } else {
+                $(element).attr('title', 'Drain failed (' + (status || 'unknown status') + '); click to retry');
+            }
+        },
+        error: function() {
+            $(element).attr('title', 'Drain request failed; click to retry');
+        },
+        complete: function() {
+            element.inProgress = false;
+            $(element).removeAttr('aria-disabled').css({cursor: 'pointer', opacity: ''});
+        }
+    });
 }
 
 function rebalanceTablets() {
@@ -2890,15 +2913,7 @@ function onFreshDataLong(result) {
                     element.toggleClass('glyphicon-pause', !!node.Freeze);
                 }
                 element = $(nodeElement.cells[17].children[0]);
-                if (!element.hasOwnProperty("inProgress") || !element.inProgress) {
-                    if (!old_node || old_node.Drain != node.Drain) {
-                        if (node.Drain) {
-                            element.addClass('blinking');
-                        } else {
-                            element.removeClass('blinking');
-                        }
-                    }
-                }
+                element.toggleClass('blinking', !!node.Drain);
                 if (!old_node || old_node.Name != node.Name) {
                     nodeElement.cells[1].innerHTML = nodeMonitoringLink(node);
                 }

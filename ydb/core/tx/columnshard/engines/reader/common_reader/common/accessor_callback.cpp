@@ -7,7 +7,8 @@
 namespace NKikimr::NOlap::NReader::NCommon {
 
 void TPortionAccessorFetchingSubscriber::TStartJob::Start(std::unique_ptr<TDataSourceLease> sourceLease) {
-    Request->RegisterSubscriber(std::make_shared<TPortionAccessorFetchingSubscriber>(Step, std::move(sourceLease)));
+    Step.StartStepWait();
+    Request->RegisterSubscriber(std::make_shared<TPortionAccessorFetchingSubscriber>(std::move(Step), std::move(sourceLease)));
     Manager->AskData(Request);
 }
 
@@ -34,8 +35,8 @@ void TPortionAccessorFetchingSubscriber::DoOnRequestsFinished(TDataAccessorsResu
 }
 
 TPortionAccessorFetchingSubscriber::TPortionAccessorFetchingSubscriber(
-    const TFetchingScriptCursor& step, std::unique_ptr<TDataSourceLease> sourceLease)
-    : Step(step)
+    TFetchingScriptCursor&& step, std::unique_ptr<TDataSourceLease> sourceLease)
+    : Step(std::move(step))
     , SourceLease(std::move(sourceLease))
     , Guard(SourceLease->GetSource().GetContext()->GetCommonContext()->GetCounters().GetFetcherAcessorsGuard())
     , ScanActorId(SourceLease->GetSource().GetContext()->GetCommonContext()->GetScanActorId())

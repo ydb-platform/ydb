@@ -1,0 +1,109 @@
+syntax = "proto3";
+option cc_enable_arenas = true;
+
+package NKikimr.NColumnShard;
+option java_package = "ru.yandex.kikimr.proto";
+
+message TMeasurement {
+    uint64 Sum = 1;
+    uint64 Count = 2;
+}
+
+message TFetchColumnsDetails {
+    map<uint32, uint64> ReadBytesPerColumn = 1;
+}
+
+message TAssembleDetails {
+    message TColumnAssemblerInfo {
+        uint32 ColumnId = 1;
+        optional string Codec = 2;
+        repeated string Encodings = 3;
+        TMeasurement InputBytes = 4;
+        TMeasurement OutputBytes = 5;
+    }
+
+    repeated TColumnAssemblerInfo Columns = 1;
+}
+
+message TReserveMemoryDetails {
+    enum EStage {
+        ACCESSORS = 0;
+        FILTER = 1;
+        FETCHING = 2;
+        MERGE = 3;
+    }
+
+    message TStageInfo {
+        EStage Stage = 1;
+        map<string, uint64> RequestedBytesByMemType = 2;
+    }
+
+    repeated TStageInfo RequestedBytes = 1;
+}
+
+message TPKFilterDetails {
+    TMeasurement InputRows = 1;
+    TMeasurement OutputRows = 2;
+    repeated uint32 ColumnIds = 3;
+}
+
+message TShardingFilterDetails {
+    TMeasurement InputRows = 1;
+    TMeasurement OutputRows = 2;
+    repeated uint32 ColumnIds = 3;
+}
+
+message TDeletionFilterDetails {
+    TMeasurement InputRows = 1;
+    TMeasurement OutputRows = 2;
+    uint64 Skipped = 3;
+}
+
+message TDuplicateFilterDetails {
+    TMeasurement InputRows = 1;
+    TMeasurement OutputRows = 2;
+}
+
+message TProgramDetails {
+    // TODO: Add SSA program stats.
+}
+
+message TStep {
+    string Name = 1;
+    uint64 Calls = 2;
+    uint64 ActiveTimeUs = 3;
+    uint64 WaitTimeUs = 4;
+    oneof Details {
+        TReserveMemoryDetails ReserveMemory = 18;
+        TFetchColumnsDetails FetchColumns = 19;
+        TAssembleDetails Assemble = 20;
+        TPKFilterDetails PKFilter = 21;
+        TShardingFilterDetails ShardingFilter = 22;
+        TDeletionFilterDetails DeletionFilter = 23;
+        TDuplicateFilterDetails DuplicateFilter = 24;
+        TProgramDetails Program = 25;
+    }
+}
+
+enum EMetastepKind {
+    UNSPECIFIED = 0;
+    PREPARE_SOURCE = 1;
+    SHARDING_FILTER = 2;
+    FETCH_FILTER_INPUTS = 3;
+    DELETION_FILTER = 4;
+    PK_FILTER = 5;
+    CONFLICT_CHECK = 6;
+    DUPLICATE_FILTER = 7;
+    PROGRAM = 8;
+    FETCH_PROJECTION_COLUMNS = 9;
+    BUILD_RESULT = 10;
+}
+
+message TMetastep {
+    EMetastepKind Kind = 1;
+    repeated TStep Steps = 2;
+}
+
+message TScanStats {
+    repeated TMetastep Metasteps = 1;
+}

@@ -122,6 +122,7 @@ private:
     ui32 GetShardsInProgressCount() const;
 
     std::vector<NActors::TActorId> ComputeActorIds;
+    std::vector<TEvScanExchange::TCsScanStats> CsScanStats;
 
     void StopOnError(const TString& errorMessage);
     bool SendGlobalFail(

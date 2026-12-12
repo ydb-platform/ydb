@@ -1,18 +1,19 @@
 #pragma once
 #include "script.h"
 
-namespace NKikimr::NOlap::NBlobOperations::NRead {
-class TCompositeReadBlobs;
-}
-
 namespace NKikimr::NOlap::NReader::NCommon {
 
 class TFetchingScriptCursor {
 private:
+    struct TPendingStepWait {
+        TMonotonic StartedAt;
+        ui32 StepIndex;
+    };
+
     ui32 CurrentStepIdx = 0;
     YDB_READONLY(TMonotonic, StepStartInstant, TMonotonic::Zero());
     std::shared_ptr<TFetchingScript> Script;
-    std::optional<TMonotonic> StepEndIfStepIsAsync = std::nullopt;
+    std::optional<TPendingStepWait> PendingStepWait;
 
 public:
     TFetchingScriptCursor(const std::shared_ptr<TFetchingScript>& script, const ui32 index)
@@ -22,11 +23,13 @@ public:
         YDB_LOG_VERIFY(!Script->IsFinished(CurrentStepIdx));
     }
 
-    const TString& GetName() const {
-        return Script->GetStep(CurrentStepIdx)->GetName();
+    const IFetchingStep& GetCurrentStep() const {
+        return *Script->GetStep(CurrentStepIdx);
     }
 
-    void RecordReadBytes(const IDataSource& source, const NBlobOperations::NRead::TCompositeReadBlobs& blobs) const;
+    const TString& GetName() const {
+        return GetCurrentStep().GetName();
+    }
 
     TString GetPrevName() const {
         if (CurrentStepIdx > 0) {
@@ -44,6 +47,10 @@ public:
 
     ui32 GetStepIndex() const {
         return CurrentStepIdx;
+    }
+
+    void StartStepWait() {
+        PendingStepWait = TPendingStepWait{ TMonotonic::Now(), CurrentStepIdx };
     }
 
     TString DebugString() const {

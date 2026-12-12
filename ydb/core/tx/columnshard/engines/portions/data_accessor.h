@@ -9,6 +9,10 @@
 
 #include <contrib/libs/apache/arrow/cpp/src/arrow/scalar.h>
 
+namespace NKikimr::NColumnShard {
+class TAssembleDetails;
+}
+
 namespace NKikimr::NOlap {
 
 namespace NBlobOperations::NRead {
@@ -105,8 +109,9 @@ public:
         YDB_LOG_VERIFY(Loader);
     }
 
-    std::shared_ptr<NArrow::NAccessor::IChunkedArray> AssembleForSeqAccess() const;
-    TConclusion<std::shared_ptr<NArrow::NAccessor::IChunkedArray>> AssembleAccessor() const;
+    std::shared_ptr<NArrow::NAccessor::IChunkedArray> AssembleForSeqAccess(NColumnShard::TAssembleDetails* assemblerStats = nullptr) const;
+    TConclusion<std::shared_ptr<NArrow::NAccessor::IChunkedArray>> AssembleAccessor(
+        NColumnShard::TAssembleDetails* assemblerStats = nullptr) const;
 };
 
 class TPreparedBatchData {
@@ -167,7 +172,8 @@ public:
     {
     }
 
-    TConclusion<std::shared_ptr<NArrow::TGeneralContainer>> AssembleToGeneralContainer(const std::set<ui32>& sequentialColumnIds) const;
+    TConclusion<std::shared_ptr<NArrow::TGeneralContainer>> AssembleToGeneralContainer(
+        const std::set<ui32>& sequentialColumnIds, NColumnShard::TAssembleDetails* assemblerStats = nullptr) const;
 };
 
 class TColumnAssemblingInfo {

@@ -1,6 +1,5 @@
 #include "script.h"
 
-#include <ydb/core/base/appdata.h>
 #include <ydb/core/tx/columnshard/engines/reader/common_reader/iterator/fetch_steps.h>
 
 namespace NKikimr::NOlap::NReader::NCommon {
@@ -16,43 +15,6 @@ TString TFetchingScript::DebugString() const {
     }
     sb << "{branch:" << BranchName << ";steps:[" << sbBranch << "]}";
     return sb;
-}
-
-TFetchingScript::TFetchingScript(const TString& branchName, std::vector<std::shared_ptr<IFetchingStep>>&& steps,
-    const NColumnShard::TConcreteScanCounters* counters, const TSpecialReadContext* context)
-    : BranchName(branchName)
-    , Steps(std::move(steps))
-{
-    if (counters) {
-        std::vector<NColumnShard::TStepDescription> descriptions;
-        descriptions.reserve(Steps.size());
-        for (const auto& step : Steps) {
-            descriptions.push_back({ step->GetName(), step->BuildStatisticsDetails(context) });
-        }
-        const auto handles = counters->RegisterSteps(descriptions);
-        for (size_t i = 0; i < Steps.size(); ++i) {
-            Y_ABORT_UNLESS(!Steps[i]->StepStatsHandle);
-            Steps[i]->StepStatsHandle = handles[i];
-        }
-    }
-}
-
-std::vector<NColumnShard::TStepColumn> ResolveStatisticsColumns(const std::set<ui32>& ids, const TSpecialReadContext* context) {
-    const auto resolver = context ? context->GetCommonContext()->GetResolver() : nullptr;
-    std::vector<NColumnShard::TStepColumn> columns;
-    columns.reserve(ids.size());
-    for (const auto id : ids) {
-        columns.push_back({ id, resolver ? resolver->GetColumnName(id, false) : TString() });
-    }
-    return columns;
-}
-
-NColumnShard::TStepDetails BuildShardingFilterStatistics(const TSpecialReadContext* context) {
-    NColumnShard::TShardingFilterStepDetails details;
-    if (context) {
-        details.Columns = ResolveStatisticsColumns(context->GetShardingColumns()->GetColumnIds(), context);
-    }
-    return details;
 }
 
 TString TFetchingScript::ProfileDebugString() const {
@@ -77,10 +39,10 @@ TString TFetchingScript::ProfileDebugString() const {
     return sb;
 }
 
-void TFetchingScriptBuilder::AddAllocation(
-    const std::set<ui32>& entityIds, const NArrow::NSSA::IMemoryCalculationPolicy::EStage stage, const EMemType mType) {
+void TFetchingScriptBuilder::AddAllocation(const std::set<ui32>& entityIds, const NArrow::NSSA::IMemoryCalculationPolicy::EStage stage,
+    const EMemType mType, NColumnShard::EMetastepKind kind) {
     if (Steps.size() == 0) {
-        AddStep(std::make_shared<TAllocateMemoryStep>(entityIds, mType, stage));
+        AddStep(std::make_shared<TAllocateMemoryStep>(entityIds, mType, stage, kind));
     } else {
         std::optional<ui32> addIndex;
         for (i32 i = Steps.size() - 1; i >= 0; --i) {
@@ -102,7 +64,7 @@ void TFetchingScriptBuilder::AddAllocation(
             }
         }
         YDB_LOG_VERIFY(addIndex);
-        InsertStep<TAllocateMemoryStep>(*addIndex, entityIds, mType, stage);
+        InsertStep<TAllocateMemoryStep>(*addIndex, kind, entityIds, mType, stage);
     }
 }
 
@@ -120,32 +82,28 @@ TString IFetchingStep::DebugString(const bool stats) const {
 TFetchingScriptBuilder::TFetchingScriptBuilder(const TSpecialReadContext& context)
     : TFetchingScriptBuilder(context.GetReadMetadata()->GetResultSchema(), context.GetMergeColumns())
 {
-    if (HasAppData() && AppData()->FeatureFlags.GetEnableColumnShardStats() &&
-        context.GetReadMetadata()->GetStatsMode() >= NYql::NDqProto::DQ_STATS_MODE_PROFILE) {
-        Counters = &context.GetCommonContext()->GetCounters();
-        StatisticsContext = &context;
-    }
 }
 
-void TFetchingScriptBuilder::AddFetchingStep(const TColumnsSetIds& columns, const NArrow::NSSA::IMemoryCalculationPolicy::EStage stage) {
+void TFetchingScriptBuilder::AddFetchingStep(
+    const TColumnsSetIds& columns, const NArrow::NSSA::IMemoryCalculationPolicy::EStage stage, NColumnShard::EMetastepKind kind) {
     auto actualColumns = columns - AddedFetchingColumns;
     AddedFetchingColumns += columns;
     if (actualColumns.IsEmpty()) {
         return;
     }
-    if (Steps.size() && std::dynamic_pointer_cast<TColumnBlobsFetchingStep>(Steps.back())) {
-        TColumnsSetIds fetchingColumns = actualColumns + std::dynamic_pointer_cast<TColumnBlobsFetchingStep>(Steps.back())->GetColumns();
+    if (auto previous = Steps.empty() ? nullptr : std::dynamic_pointer_cast<TColumnBlobsFetchingStep>(Steps.back())) {
+        TColumnsSetIds fetchingColumns = actualColumns + previous->GetColumns();
         Steps.pop_back();
-        AddAllocation(actualColumns.GetColumnIds(), stage, EMemType::Blob);
-        AddStep(std::make_shared<TColumnBlobsFetchingStep>(fetchingColumns));
+        AddAllocation(actualColumns.GetColumnIds(), stage, EMemType::Blob, previous->GetMetastepKind());
+        AddStep(std::make_shared<TColumnBlobsFetchingStep>(fetchingColumns, previous->GetMetastepKind()));
     } else {
-        AddAllocation(actualColumns.GetColumnIds(), stage, EMemType::Blob);
-        AddStep(std::make_shared<TColumnBlobsFetchingStep>(actualColumns));
+        AddAllocation(actualColumns.GetColumnIds(), stage, EMemType::Blob, kind);
+        AddStep(std::make_shared<TColumnBlobsFetchingStep>(actualColumns, kind));
     }
 }
 
-void TFetchingScriptBuilder::AddAssembleStep(
-    const TColumnsSetIds& columns, const TString& purposeId, const NArrow::NSSA::IMemoryCalculationPolicy::EStage stage, const bool sequential) {
+void TFetchingScriptBuilder::AddAssembleStep(const TColumnsSetIds& columns, const TString& purposeId,
+    const NArrow::NSSA::IMemoryCalculationPolicy::EStage stage, const bool sequential, NColumnShard::EMetastepKind kind) {
     auto actualColumns = columns - AddedAssembleColumns;
     AddedAssembleColumns += columns;
     if (actualColumns.IsEmpty()) {
@@ -155,18 +113,18 @@ void TFetchingScriptBuilder::AddAssembleStep(
     if (sequential) {
         const auto notSequentialColumnIds = GuaranteeNotOptional->Intersect(*actualSet);
         if (notSequentialColumnIds.size()) {
-            AddAllocation(notSequentialColumnIds, stage, EMemType::Raw);
+            AddAllocation(notSequentialColumnIds, stage, EMemType::Raw, kind);
             std::shared_ptr<TColumnsSet> cross = actualSet->BuildSamePtr(notSequentialColumnIds);
-            AddStep(std::make_shared<TAssemblerStep>(cross, purposeId));
+            AddStep(std::make_shared<TAssemblerStep>(cross, purposeId, kind));
             *actualSet = *actualSet - *cross;
         }
         if (!actualSet->IsEmpty()) {
-            AddAllocation(actualSet->GetColumnIds(), stage, EMemType::RawSequential);
-            AddStep(std::make_shared<TOptionalAssemblerStep>(actualSet, purposeId));
+            AddAllocation(actualSet->GetColumnIds(), stage, EMemType::RawSequential, kind);
+            AddStep(std::make_shared<TOptionalAssemblerStep>(actualSet, purposeId, kind));
         }
     } else {
-        AddAllocation(actualColumns.GetColumnIds(), stage, EMemType::Raw);
-        AddStep(std::make_shared<TAssemblerStep>(actualSet, purposeId));
+        AddAllocation(actualColumns.GetColumnIds(), stage, EMemType::Raw, kind);
+        AddStep(std::make_shared<TAssemblerStep>(actualSet, purposeId, kind));
     }
 }
 

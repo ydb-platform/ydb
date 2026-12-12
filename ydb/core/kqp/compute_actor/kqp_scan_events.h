@@ -1,6 +1,7 @@
 #pragma once
 #include "kqp_compute_events.h"
 #include <ydb/core/base/events.h>
+#include <ydb/core/protos/cs_scan_stats.pb.h>
 #include <ydb/core/scheme/scheme_tablecell.h>
 #include <ydb/library/accessor/accessor.h>
 #include <yql/essentials/public/issue/yql_issue.h>
@@ -16,6 +17,10 @@
 namespace NKikimr::NKqp::NScanPrivate {
 
 struct TEvScanExchange {
+    struct TCsScanStats {
+        ui64 TabletId;
+        NColumnShard::TScanStats Stats;
+    };
 
     enum EEvents {
         EvSendData = EventSpaceBegin(TKikimrEvents::ES_KQP_SCAN_EXCHANGE),
@@ -35,6 +40,7 @@ struct TEvScanExchange {
 
     class TEvFetcherFinished: public NActors::TEventLocal<TEvFetcherFinished, EvFetcherFinished> {
     public:
+        std::vector<TCsScanStats> CsScanStats;
     };
 
     class TEvSendData: public NActors::TEventLocal<TEvSendData, EvSendData> {

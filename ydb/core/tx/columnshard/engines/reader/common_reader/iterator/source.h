@@ -154,7 +154,8 @@ private:
         const std::vector<std::shared_ptr<NArrow::NSSA::IFetchLogic>>& fetchersExt) override final;
 
     virtual TExecutionResult DoStartFetchingColumns(const TFetchingScriptCursor& step, const TColumnsSetIds& columns) = 0;
-    virtual void DoAssembleColumns(const std::shared_ptr<TColumnsSet>& columns, const bool sequential) = 0;
+    virtual void DoAssembleColumns(
+        const std::shared_ptr<TColumnsSet>& columns, bool sequential, NColumnShard::TAssembleDetails* assemblerStats) = 0;
 
     std::optional<NEvLog::TLogsThread> Events;
     std::unique_ptr<TFetchedData> StageData;
@@ -385,7 +386,8 @@ public:
     static ui64 GetAbsentColumnsRawBytes(const TPortionDataAccessor& accessor, const ISnapshotSchema& sourceSchema,
         const ISnapshotSchema& resultSchema, const std::set<ui32>& columnIds);
 
-    void AssembleColumns(const std::shared_ptr<TColumnsSet>& columns, const bool sequential = false);
+    void AssembleColumns(
+        const std::shared_ptr<TColumnsSet>& columns, bool sequential = false, NColumnShard::TAssembleDetails* assemblerStats = nullptr);
 
     TExecutionResult StartFetchingColumns(const TFetchingScriptCursor& step, const TColumnsSetIds& columns) {
         return DoStartFetchingColumns(step, columns);

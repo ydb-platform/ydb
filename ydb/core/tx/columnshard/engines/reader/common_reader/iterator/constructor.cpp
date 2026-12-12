@@ -10,7 +10,8 @@
 namespace NKikimr::NOlap::NReader::NCommon {
 
 void TBlobsFetcherTask::TStartJob::Start(std::unique_ptr<TDataSourceLease> sourceLease) {
-    auto task = std::make_shared<TBlobsFetcherTask>(ReadActions, std::move(sourceLease), Step, TaskCustomer);
+    Step.StartStepWait();
+    auto task = std::make_shared<TBlobsFetcherTask>(ReadActions, std::move(sourceLease), std::move(Step), TaskCustomer);
     NActors::TActivationContext::AsActorContext().Register(new NBlobOperations::NRead::TActor(task));
 }
 
@@ -18,8 +19,20 @@ void TBlobsFetcherTask::DoOnDataReady(const std::shared_ptr<NResourceBroker::NSu
     auto& source = SourceLease->GetSource();
     FOR_DEBUG_LOG(NKikimrServices::COLUMNSHARD_SCAN_EVLOG, source.AddEvent("fbf"));
     auto blobsData = ExtractBlobsData();
-    Step.RecordReadBytes(source, blobsData);
-    source.MutableStageData().AddBlobs(source.DecodeBlobAddresses(std::move(blobsData)));
+    auto chunks = source.DecodeBlobAddresses(std::move(blobsData));
+    const auto& fetching = Step.GetCurrentStep();
+    const auto& counters = source.GetContext()->GetCommonContext()->GetCounters();
+    if (fetching.GetMetastepKind() != NColumnShard::UNSPECIFIED && counters.HasStepStats()) {
+        NColumnShard::TStep description;
+        description.SetName(fetching.GetName());
+        fetching.BuildStatisticsDetails(description, source.GetContext().get());
+        auto& bytes = *description.MutableFetchColumns()->MutableReadBytesPerColumn();
+        for (const auto& [address, data] : chunks) {
+            bytes[address.GetColumnId()] += data.size();
+        }
+        counters.AddStepDetails(fetching.GetMetastepKind(), description);
+    }
+    source.MutableStageData().AddBlobs(std::move(chunks));
     YDB_LOG_VERIFY(Step.Next());
     auto task = std::make_shared<TStepAction>(std::move(SourceLease), std::move(Step), Context->GetCommonContext()->GetScanActorId(), false);
     Context->GetCommonContext()->SendTaskToExecute(task);
@@ -42,10 +55,10 @@ bool TBlobsFetcherTask::DoOnError(const TString& storageId, const TBlobRange& ra
 }
 
 TBlobsFetcherTask::TBlobsFetcherTask(const std::vector<std::shared_ptr<IBlobsReadingAction>>& readActions,
-    std::unique_ptr<TDataSourceLease> sourceLease, const TFetchingScriptCursor& step, const TString& taskCustomer)
+    std::unique_ptr<TDataSourceLease> sourceLease, TFetchingScriptCursor&& step, const TString& taskCustomer)
     : TBase(readActions, taskCustomer, "")
     , SourceLease(std::move(sourceLease))
-    , Step(step)
+    , Step(std::move(step))
     , Context(SourceLease->GetSource().GetContext())
     , Guard(Context->GetCommonContext()->GetCounters().GetFetchBlobsGuard())
 {
@@ -53,7 +66,8 @@ TBlobsFetcherTask::TBlobsFetcherTask(const std::vector<std::shared_ptr<IBlobsRea
 }
 
 void TColumnsFetcherTask::TStartJob::Start(std::unique_ptr<TDataSourceLease> sourceLease) {
-    auto task = std::make_shared<TColumnsFetcherTask>(std::move(ReadActions), Fetchers, std::move(sourceLease), Cursor, TaskCustomer);
+    Cursor.StartStepWait();
+    auto task = std::make_shared<TColumnsFetcherTask>(std::move(ReadActions), Fetchers, std::move(sourceLease), std::move(Cursor), TaskCustomer);
     NActors::TActivationContext::AsActorContext().Register(new NBlobOperations::NRead::TActor(task));
 }
 
@@ -77,7 +91,6 @@ void TColumnsFetcherTask::DoOnDataReady(const std::shared_ptr<NResourceBroker::N
     FOR_DEBUG_LOG(NKikimrServices::COLUMNSHARD_SCAN_EVLOG, source.AddEvent("cf_reply"));
     const TMonotonic start = TMonotonic::Now();
     NBlobOperations::NRead::TCompositeReadBlobs blobsData = ExtractBlobsData();
-    Cursor.RecordReadBytes(source, blobsData);
     blobsData.Merge(std::move(ProvidedBlobs));
     TReadActionsCollection readActions;
     auto* signals = source.GetExecutionContext().GetCurrentStepSignalsOptional();

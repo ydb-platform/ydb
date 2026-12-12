@@ -12,12 +12,56 @@
 #include <contrib/libs/apache/arrow/cpp/src/arrow/type.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/io/memory.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/ipc/dictionary.h>
+#include <contrib/libs/apache/arrow/cpp/src/arrow/ipc/message.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/ipc/reader.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/ipc/writer.h>
+#include <contrib/libs/apache/arrow/cpp/src/arrow/util/key_value_metadata.h>
+#include <contrib/libs/apache/arrow/cpp/src/arrow/util/string.h>
+#include <contrib/libs/apache/arrow/cpp/src/generated/Message.fbs.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::ARROW_HELPER
 
 namespace NKikimr::NArrow::NSerialization {
+
+TString TNativeSerializer::TryGetReadCodec(TStringBuf data) {
+    auto buffer = std::make_shared<arrow::Buffer>(reinterpret_cast<const ui8*>(data.data()), data.size());
+    arrow::io::BufferReader reader(buffer);
+    auto message = arrow::ipc::ReadMessage(&reader);
+    if (!message.ok() || !*message || (*message)->type() != arrow::ipc::MessageType::RECORD_BATCH || !(*message)->Verify()) {
+        return {};
+    }
+
+    namespace NFlatbuf = org::apache::arrow::flatbuf;
+    const auto* batch = static_cast<const NFlatbuf::RecordBatch*>((*message)->header());
+    if (!batch) {
+        return {};
+    }
+    const auto* compression = batch->compression();
+    if (!compression) {
+        if ((*message)->metadata_version() == arrow::ipc::MetadataVersion::V4) {
+            const auto& metadata = (*message)->custom_metadata();
+            if (metadata) {
+                const int index = metadata->FindKey("ARROW:experimental_compression");
+                if (index >= 0) {
+                    const auto codec = arrow::util::Codec::GetCompressionType(arrow::internal::AsciiToLower(metadata->value(index)));
+                    return codec.ok() ? TString(arrow::internal::AsciiToUpper(arrow::util::Codec::GetCodecAsString(*codec))) : TString{};
+                }
+            }
+        }
+        return "UNCOMPRESSED";
+    }
+    if (compression->method() != NFlatbuf::BodyCompressionMethod::BUFFER) {
+        return {};
+    }
+    switch (compression->codec()) {
+        case NFlatbuf::CompressionType::LZ4_FRAME:
+            return "LZ4";
+        case NFlatbuf::CompressionType::ZSTD:
+            return "ZSTD";
+        default:
+            return {};
+    }
+}
 
 arrow::ipc::IpcOptions TNativeSerializer::BuildDefaultOptions() {
     arrow::ipc::IpcWriteOptions options;

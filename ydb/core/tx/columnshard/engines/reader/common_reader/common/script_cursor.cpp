@@ -1,6 +1,5 @@
 #include "script_cursor.h"
 
-#include <ydb/core/tx/columnshard/blobs_reader/task.h>
 #include <ydb/core/tx/columnshard/engines/reader/common_reader/iterator/source.h>
 
 #include <ydb/library/actors/struct_log/log_stack.h>
@@ -11,42 +10,22 @@
 
 namespace NKikimr::NOlap::NReader::NCommon {
 
-namespace {
-
-std::optional<ui64> GetStepRows(const IDataSource& source) {
-    if (source.HasStageResult()) {
-        const auto& result = source.GetStageResult();
-        if (result.IsEmpty()) {
-            return 0;
-        }
-        const auto& filter = result.GetNotAppliedFilter();
-        if (filter) {
-            if (auto count = filter->GetFilteredCount()) {
-                return *count;
-            }
-        }
-        if (const auto& batch = result.GetBatch()) {
-            return batch->num_rows();
-        }
-    } else if (source.HasStageData() && source.GetStageData().HasTable()) {
-        return source.GetStageData().GetTable().GetRecordsCountActualOptional();
-    }
-    return std::nullopt;
-}
-
-}   // namespace
-
-void TFetchingScriptCursor::RecordReadBytes(const IDataSource& source, const NBlobOperations::NRead::TCompositeReadBlobs& blobs) const {
-    if (const auto& step = Script->GetStep(CurrentStepIdx)->GetStepStatsHandle()) {
-        source.GetContext()->GetCommonContext()->GetCounters().AddStepReadBytes(*step, blobs.GetTotalBlobsSize());
-    }
-}
-
 TConclusion<TExecutionResult> TFetchingScriptCursor::Execute(IDataSource& source) {
     YDB_LOG_CREATE_CONTEXT(
         {"sourceIdx", source.GetSourceIdx()},
         {"tabletId", source.GetContext()->GetCommonContext()->GetReadMetadata()->GetTabletId()});
     NMiniKQL::TThrowingBindTerminator bind;
+    const auto& context = *source.GetContext();
+    const auto& counters = context.GetCommonContext()->GetCounters();
+    if (PendingStepWait) {
+        const auto waitDuration = TMonotonic::Now() - PendingStepWait->StartedAt;
+        const auto& pendingStep = Script->GetStep(PendingStepWait->StepIndex);
+        PendingStepWait.reset();
+        counters.CountersForStep(pendingStep->GetName()).WaitDurationMicroSeconds->Add(waitDuration.MicroSeconds());
+        if (pendingStep->GetMetastepKind() != NColumnShard::UNSPECIFIED && counters.HasStepStats()) {
+            counters.AddStepWait(pendingStep->GetMetastepKind(), pendingStep->GetName(), waitDuration);
+        }
+    }
     if (StepStartInstant == TMonotonic::Zero()) {
         StepStartInstant = TMonotonic::Now();
     }
@@ -65,19 +44,6 @@ TConclusion<TExecutionResult> TFetchingScriptCursor::Execute(IDataSource& source
                 {"scanStepIdx", CurrentStepIdx});
             break;
         }
-        const NColumnShard::TConcreteScanCounters& counters = source.GetContext()->GetCommonContext()->GetCounters();
-        if (StepEndIfStepIsAsync.has_value()) {
-            // previous step was asynchronous; measure how long we waited since it finished
-            auto waitDuration = TMonotonic::Now() - *StepEndIfStepIsAsync;
-            if (CurrentStepIdx == 0) {
-                return TConclusionStatus::Fail("Internal error: step 0 should not have a predecessor");
-            }
-            const auto& previousStep = Script->GetStep(CurrentStepIdx - 1);
-            counters.CountersForStep(previousStep->GetName()).WaitDurationMicroSeconds->Add(waitDuration.MicroSeconds());
-            if (const auto& stepStatsHandle = previousStep->GetStepStatsHandle()) {
-                counters.AddStepWait(*stepStatsHandle, waitDuration);
-            }
-        }
         auto step = Script->GetStep(CurrentStepIdx);
         std::optional<TMemoryProfileGuard> mGuard;
         if (IS_DEBUG_LOG_ENABLED(NKikimrServices::TX_COLUMNSHARD_SCAN_MEMORY)) {
@@ -87,20 +53,24 @@ TConclusion<TExecutionResult> TFetchingScriptCursor::Execute(IDataSource& source
             {"scanStep", step->DebugString()},
             {"scanStepIdx", CurrentStepIdx});
 
-        const auto& stepStatsHandle = step->GetStepStatsHandle();
-        const auto inputRows = stepStatsHandle ? GetStepRows(source) : std::nullopt;
+        const auto kind = step->GetMetastepKind();
+        const bool collectStats = kind != NColumnShard::UNSPECIFIED && counters.HasStepStats();
         const TMonotonic startInstant = TMonotonic::Now();
         auto resultStep = step->ExecuteInplace(source, *this);
         const auto executionTime = TMonotonic::Now() - startInstant;
 
         counters.CountersForStep(step->GetName()).ExecutionDurationMicroSeconds->Add(executionTime.MicroSeconds());
         counters.AddExecutionDuration(executionTime);
-        if (stepStatsHandle) {
-            const auto outputRows = resultStep.IsSuccess() && !resultStep->IsPending() ? GetStepRows(source) : std::nullopt;
-            counters.RecordStepExecution(*stepStatsHandle, executionTime, inputRows, outputRows);
+        Script->AddStepDuration(CurrentStepIdx, executionTime, TMonotonic::Now() - StepStartInstant);
+        if (collectStats) {
+            NColumnShard::TStep description;
+            description.SetName(step->GetName());
+            if (resultStep.IsSuccess() && !resultStep->IsPending()) {
+                step->BuildStatisticsDetails(description, &context);
+            }
+            counters.AddStepExecution(kind, description, executionTime);
         }
 
-        Script->AddStepDuration(CurrentStepIdx, executionTime, TMonotonic::Now() - StepStartInstant);
         if (resultStep.IsFail()) {
             YDB_LOG_DEBUG("",
                 {"scanStep", step->DebugString()},
@@ -109,13 +79,11 @@ TConclusion<TExecutionResult> TFetchingScriptCursor::Execute(IDataSource& source
             return resultStep;
         }
         if (resultStep->IsPending()) {
-            StepEndIfStepIsAsync.emplace(TMonotonic::Now());
             YDB_LOG_DEBUG("",
                 {"scanStep", step->DebugString()},
                 {"scanStepIdx", CurrentStepIdx});
             return resultStep;
         }
-        StepEndIfStepIsAsync = std::nullopt;
         StepStartInstant = TMonotonic::Now();
         ++CurrentStepIdx;
     }

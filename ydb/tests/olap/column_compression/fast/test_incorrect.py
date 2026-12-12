@@ -38,21 +38,24 @@ class TestIncorrectCompression(object):
         cls.cluster.stop()
 
     COMPRESSION_CASES = [
-        ("just_text", 'qwerty', "mismatched input"),
-        ("unknown_key", 'codec=lz4', "Only algorithm and level settings supported"),
-        ("unknown_algorithm", 'algorithm=rar', "Unknown compression algorithm"),
-        ("only_level", 'level=3', "specified without an algorithm"),
-        ("negative_level", 'algorithm=zstd, level=-1', "extraneous input"),
-        ("too_big_level", 'algorithm=zstd, level=99', "annot parse serializer"),
-        ("double_algorithm", 'algorithm=lz4,algorithm=zstd', "algorithm\\\' setting can be specified only once"),
-        ("double_level", 'algorithm=zstd,level=1,level=9', "level\\\' setting can be specified only once"),
+        ("just_text", 'qwerty', "mismatched input", ydb.issues.Error),
+        ("unknown_key", 'codec=lz4', "Only algorithm and level settings supported", ydb.issues.Error),
+        ("unknown_algorithm", 'algorithm=rar', "Unknown compression algorithm", ydb.issues.BadRequest),
+        ("only_level", 'level=3', "specified without an algorithm", ydb.issues.BadRequest),
+        ("negative_level", 'algorithm=zstd, level=-1', "extraneous input", ydb.issues.Error),
+        ("too_big_level", 'algorithm=zstd, level=99', "Compression level 99 is out of range", ydb.issues.BadRequest),
+        ("overflowing_level", 'algorithm=zstd, level=4294967299', "Compression level 4294967299 is out of range", ydb.issues.BadRequest),
+        ("off_with_level", 'algorithm=off, level=0', "Compression level is only supported for zstd", ydb.issues.BadRequest),
+        ("lz4_with_level", 'algorithm=lz4, level=0', "Compression level is only supported for zstd", ydb.issues.BadRequest),
+        ("double_algorithm", 'algorithm=lz4,algorithm=zstd', "algorithm\\\' setting can be specified only once", ydb.issues.Error),
+        ("double_level", 'algorithm=zstd,level=1,level=9', "level\\\' setting can be specified only once", ydb.issues.Error),
     ]
 
-    @pytest.mark.parametrize("suffix, compression_settings, error_text", COMPRESSION_CASES)
-    def test_create_with_wrong_compression(self, suffix, compression_settings, error_text):
+    @pytest.mark.parametrize("suffix, compression_settings, error_text, error_type", COMPRESSION_CASES)
+    def test_create_with_wrong_compression(self, suffix, compression_settings, error_text, error_type):
         compressed_table_path = f"{self.test_dir}/create_{suffix}"
 
-        with pytest.raises(ydb.issues.Error) as ex:
+        with pytest.raises(error_type) as ex:
             self.ydb_client.query(
                 f"""
                     CREATE TABLE `{compressed_table_path}` (
@@ -68,8 +71,8 @@ class TestIncorrectCompression(object):
 
         assert error_text in ex.value.message
 
-    @pytest.mark.parametrize("suffix, compression_settings, error_text", COMPRESSION_CASES)
-    def test_alter_to_wrong_compression(self, suffix, compression_settings, error_text):
+    @pytest.mark.parametrize("suffix, compression_settings, error_text, error_type", COMPRESSION_CASES)
+    def test_alter_to_wrong_compression(self, suffix, compression_settings, error_text, error_type):
         table_path = f"{self.test_dir}/alter_{suffix}"
 
         self.ydb_client.query(
@@ -85,7 +88,7 @@ class TestIncorrectCompression(object):
             """
         )
 
-        with pytest.raises(ydb.issues.Error) as ex:
+        with pytest.raises(error_type) as ex:
             self.ydb_client.query(
                 f"""
                     ALTER TABLE `{table_path}`
@@ -95,8 +98,8 @@ class TestIncorrectCompression(object):
 
         assert error_text in ex.value.message
 
-    @pytest.mark.parametrize("suffix, compression_settings, error_text", COMPRESSION_CASES)
-    def test_add_with_wrong_compression(self, suffix, compression_settings, error_text):
+    @pytest.mark.parametrize("suffix, compression_settings, error_text, error_type", COMPRESSION_CASES)
+    def test_add_with_wrong_compression(self, suffix, compression_settings, error_text, error_type):
         table_path = f"{self.test_dir}/add_{suffix}"
 
         self.ydb_client.query(
@@ -112,7 +115,7 @@ class TestIncorrectCompression(object):
             """
         )
 
-        with pytest.raises(ydb.issues.Error) as ex:
+        with pytest.raises(error_type) as ex:
             self.ydb_client.query(
                 f"""
                     ALTER TABLE `{table_path}`

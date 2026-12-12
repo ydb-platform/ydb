@@ -27,5 +27,6 @@ PEERDIR(
 END()
 
 RECURSE(
+    column_compression
     permissions
 )

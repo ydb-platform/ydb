@@ -1059,6 +1059,12 @@ message TSplitSrcLockInfo {
 }
 
 // Src datashard -> Dst datashard
+message TIndexBuildUploadFence {
+    optional uint64 SchemeShardId = 1;
+    optional uint64 Generation = 2;
+    optional NKikimrProto.TPathID TargetTableId = 3;
+}
+
 message TEvSplitTransferSnapshot {
     optional uint64 OperationCookie = 1;
     optional uint64 SrcTabletId = 2;
@@ -1088,6 +1094,7 @@ message TEvSplitTransferSnapshot {
     // mixed-version lock snapshots are not supported. Each record carries its
     // owner's LockNodeId, including broken locks that still need lifetime tracking.
     repeated TSplitSrcLockInfo Locks = 20;
+    optional TIndexBuildUploadFence IndexBuildUploadFence = 21;
 }
 
 message TEvSplitTransferSnapshotAck {
@@ -1230,6 +1237,11 @@ message TSerializedRowToLoad {
     optional bytes ValueColumns = 2;
 }
 
+message TFencedRowsToLoad {
+    optional TIndexBuildUploadFence Fence = 1;
+    repeated TSerializedRowToLoad Rows = 2;
+}
+
 message TEvUploadRowsRequest {
     optional uint64 TableId = 1;
     optional TSerializedRowColumnsScheme RowScheme = 2;
@@ -1241,8 +1253,11 @@ message TEvUploadRowsRequest {
     optional uint64 SchemaVersion = 9;
     optional string UserSID = 10;
     optional bool DisableChangeCollection = 11 [ default = false ];
+    optional TIndexBuildUploadFence IndexBuildUploadFence = 12;
     optional string DatabaseId = 13;
     optional string PoolId = 14;
+    // Older receivers see an empty upload. They must never see these rows in Rows.
+    optional TFencedRowsToLoad FencedRows = 15;
 }
 
 message TEvUploadRowsResponse {
@@ -1250,6 +1265,7 @@ message TEvUploadRowsResponse {
     optional uint32 Status = 2;
     optional string ErrorDescription = 3;
     optional uint64 OverloadSubscribed = 4;
+    optional bool FencedRowsApplied = 5;
 }
 
 message TEvReadColumnsRequest {
@@ -2352,6 +2368,23 @@ message TEvFilterKMeansRequest {
     // and thus not copied directly but returned to the schemeshard
     optional bool SkipFirstKey = 14;
     optional bool SkipLastKey = 15;
+
+    // Older SchemeShards receive the original complete border rows.
+    optional bool AcceptCompactBorders = 16;
+}
+
+message TKMeansFilterBorder {
+    message TCandidate {
+        optional fixed64 Parent = 1;
+        optional double Distance = 2;
+        optional bool Foreign = 3;
+        optional uint32 PayloadIndex = 4;
+    }
+
+    optional bytes SourceKey = 1;
+    // Serialized value cells without the per-candidate foreign flag.
+    repeated bytes Payloads = 2;
+    repeated TCandidate Candidates = 3;
 }
 
 message TEvFilterKMeansResponse {
@@ -2371,6 +2404,7 @@ message TEvFilterKMeansResponse {
     // First and last key rows if skipped in the scan
     repeated bytes FirstKeyRows = 9;
     repeated bytes LastKeyRows = 10;
+    repeated TKMeansFilterBorder CompactBorders = 11;
 }
 
 enum EFulltextIndexType {

@@ -39,7 +39,8 @@ TCommonUploadOps<TEvRequest, TEvResponse>::TCommonUploadOps(typename TEvRequest:
 template <typename TEvRequest, typename TEvResponse>
 bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTransactionContext& txc,
         const TRowVersion& mvccVersion, ui64 globalTxId,
-        absl::flat_hash_set<ui64>* volatileReadDependencies)
+        absl::flat_hash_set<ui64>* volatileReadDependencies,
+        std::optional<TIndexBuildUploadTarget> indexBuildUploadTarget)
 {
     const auto& record = Ev->Get()->Record;
     Result = MakeHolder<TEvResponse>(self->TabletID());
@@ -67,6 +68,36 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
     const TUserTable& tableInfo = *self->GetUserTables().at(tableId); /// ... find
     Y_ENSURE(tableInfo.LocalTid == localTableId);
     Y_ENSURE(tableInfo.ShadowTid == shadowTableId);
+
+    const auto* rows = &record.GetRows();
+    ui64 newUploadGeneration = 0;
+    if constexpr (std::is_same_v<TEvRequest, TEvDataShard::TEvUploadRowsRequest>) {
+        const auto* fence = record.HasIndexBuildUploadFence() ? &record.GetIndexBuildUploadFence() : nullptr;
+        if (record.HasFencedRows()) {
+            const auto& fenced = record.GetFencedRows();
+            if (fence || !rows->empty() || !fenced.GetFence().GetGeneration() ||
+                    !fenced.GetFence().HasTargetTableId() ||
+                    TPathId::FromProto(fenced.GetFence().GetTargetTableId()) != fullTableId.PathId) {
+                SetError(NKikimrTxDataShard::TError::BAD_ARGUMENT, "Invalid fenced index build upload");
+                return true;
+            }
+            fence = &fenced.GetFence();
+            rows = &fenced.GetRows();
+        }
+        if (fence) {
+            using TSchema = TDataShard::Schema;
+            NIceDb::TNiceDb db(txc.DB);
+            ui64 uploadGeneration = 0;
+            if (!self->SysGetUi64(db, TSchema::Sys_IndexBuildUploadGeneration, uploadGeneration)) {
+                return false;
+            }
+            if (fence->GetSchemeShardId() != self->GetCurrentSchemeShardId() || fence->GetGeneration() < uploadGeneration) {
+                SetError(NKikimrTxDataShard::TError::BAD_ARGUMENT, "Stale index build upload");
+                return true;
+            }
+            newUploadGeneration = fence->GetGeneration() > uploadGeneration ? fence->GetGeneration() : 0;
+        }
+    }
 
     // Check schemas
     if (record.GetRowScheme().KeyColumnIdsSize() != tableInfo.KeyColumnIds.size()) {
@@ -97,6 +128,19 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
     const bool upsertIfExists = record.GetUpsertIfExists();
     const bool writeToTableShadow = record.GetWriteToTableShadow();
     const ui32 writeTableId = writeToTableShadow && shadowTableId ? shadowTableId : localTableId;
+
+    if constexpr (std::is_same_v<TEvRequest, TEvDataShard::TEvUploadRowsRequest>) {
+        if (record.HasFencedRows()) {
+            // A legacy replacement may write without advancing the stored fence.
+            // Require a fresh owner lookup if the table changed while checking it
+            // or while this upload was waiting on other operations.
+            if (!indexBuildUploadTarget || indexBuildUploadTarget->TableId != writeTableId
+                    || indexBuildUploadTarget->Head != txc.DB.Head(writeTableId)) {
+                SetError(NKikimrTxDataShard::TError::WRONG_SHARD_STATE, "Index upload target changed during fence validation");
+                return true;
+            }
+        }
+    }
 
     const bool breakWriteConflicts = BreakLocks && (
         self->SysLocksTable().HasWriteLocks(fullTableId) ||
@@ -135,7 +179,7 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
     absl::flat_hash_set<ui64> volatileDependencies;
 
     ui64 bytes = 0;
-    for (const auto& r : record.GetRows()) {
+    for (const auto& r : *rows) {
         // TODO: use safe parsing!
         keyCells.Parse(r.GetKeyColumns());
         valueCells.Parse(r.GetValueColumns());
@@ -284,7 +328,21 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
         // Note: transaction is already committed, no additional waiting needed
     }
 
-    self->IncCounter(COUNTER_UPLOAD_ROWS, record.GetRows().size());
+    if (newUploadGeneration) {
+        // The replacement uploads the same border rows before moving on to catch-up.
+        // Publish its generation atomically with the writes on each destination.
+        using TSchema = TDataShard::Schema;
+        NIceDb::TNiceDb db(txc.DB);
+        db.Table<TSchema::Sys>().Key(TSchema::Sys_IndexBuildUploadGeneration).Update<TSchema::Sys::Uint64>(newUploadGeneration);
+    }
+
+    if constexpr (std::is_same_v<TEvRequest, TEvDataShard::TEvUploadRowsRequest>) {
+        if (record.HasFencedRows()) {
+            Result->Record.SetFencedRowsApplied(true);
+        }
+    }
+
+    self->IncCounter(COUNTER_UPLOAD_ROWS, rows->size());
     self->IncCounter(COUNTER_UPLOAD_ROWS_BYTES, bytes);
 
     tableInfo.Stats.UpdateTime = TAppData::TimeProvider->Now();

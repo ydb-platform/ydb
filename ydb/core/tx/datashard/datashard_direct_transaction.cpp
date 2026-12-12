@@ -5,10 +5,11 @@
 namespace NKikimr {
 namespace NDataShard {
 
-TDirectTransaction::TDirectTransaction(TInstant receivedAt, ui64 tieBreakerIndex, TEvDataShard::TEvUploadRowsRequest::TPtr& ev)
+TDirectTransaction::TDirectTransaction(TInstant receivedAt, ui64 tieBreakerIndex, TEvDataShard::TEvUploadRowsRequest::TPtr& ev,
+        std::optional<TIndexBuildUploadTarget> indexBuildUploadTarget)
     : TOperation(TBasicOpInfo(EOperationKind::DirectTx, Flags, 0, receivedAt, tieBreakerIndex),
-                 ev->Get()->Record.RowsSize() != 0)
-    , Impl(new TDirectTxUpload(ev))
+                 ev->Get()->Record.RowsSize() != 0 || ev->Get()->Record.HasFencedRows())
+    , Impl(new TDirectTxUpload(ev, indexBuildUploadTarget))
 {
 }
 

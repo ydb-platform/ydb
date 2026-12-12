@@ -5623,6 +5623,52 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                     }
                 }
             }
+
+            {
+                using TBorder = Schema::KMeansFilterBorders;
+                auto rowset = db.Table<TBorder>().Range().Select();
+                if (!rowset.IsReady()) {
+                    return false;
+                }
+
+                TString replyData;
+                while (!rowset.EndOfSet()) {
+                    const auto [id, level, ownerId, localId, part] = rowset.GetKey();
+                    if (!Self->IndexBuilds.contains(id)) {
+                        // An older SchemeShard can forget the build without knowing this table.
+                        db.Table<TBorder>().Key(id, level, ownerId, localId, part).Delete();
+                    } else {
+                        fillBuildInfoByIdSafe(id, "KMeansFilterBorders", [&](TIndexBuildInfo& buildInfo) {
+                            auto& kmeans = buildInfo.KMeans;
+                            const TShardIdx shardIdx(ownerId, localId);
+                            kmeans.StoredCompactFilterBorders[{level, shardIdx}] = part + 1;
+                            const auto shard = buildInfo.Shards.find(shardIdx);
+                            if (buildInfo.State != TIndexBuildInfo::EState::Filling ||
+                                kmeans.State != TIndexBuildInfo::TKMeans::Filter || kmeans.Level != level ||
+                                shard == buildInfo.Shards.end() || shard->second.Status != NKikimrIndexBuilder::ABORTED) {
+                                return;
+                            }
+                            if (!part) {
+                                replyData.clear();
+                            }
+                            replyData.append(rowset.GetValue<TBorder::Data>());
+                            if (rowset.GetValue<TBorder::LastPart>()) {
+                                NKikimrTxDataShard::TEvFilterKMeansResponse reply;
+                                Y_ENSURE(reply.ParseFromString(replyData));
+                                for (auto& border : *reply.MutableCompactBorders()) {
+                                    kmeans.AddCompactFilterBorder(border);
+                                }
+                                // The legacy status permits replay by a SchemeShard that cannot
+                                // read compact borders. The stored reply completes this shard.
+                                shard->second.Status = NKikimrIndexBuilder::DONE;
+                            }
+                        });
+                    }
+                    if (!rowset.Next()) {
+                        return false;
+                    }
+                }
+            }
         }
 
         // Read SetColumnConstraint operations

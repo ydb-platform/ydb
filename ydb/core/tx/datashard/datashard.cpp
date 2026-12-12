@@ -4474,6 +4474,9 @@ void TDataShard::PersistCurrentSchemeShardId(ui64 id,
                                                    NTabletFlatExecutor::TTransactionContext &txc)
 {
     NIceDb::TNiceDb db(txc.DB);
+    if (CurrentSchemeShardId != id) {
+        db.Table<Schema::Sys>().Key(Schema::Sys_IndexBuildUploadGeneration).Delete();
+    }
     CurrentSchemeShardId = id;
     PersistSys(db, TDataShard::Schema::Sys_CurrentSchemeShardId, id);
 }

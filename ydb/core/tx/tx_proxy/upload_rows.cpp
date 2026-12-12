@@ -21,7 +21,8 @@ public:
         bool writeToIndexImplTable,
         bool disableChangeCollection,
         ui64 cookie,
-        TBackoff backoff)
+        TBackoff backoff,
+        const NKikimrTxDataShard::TIndexBuildUploadFence* indexBuildUploadFence)
         : TUploadRowsBase(std::move(rows), userCtx)
         , Sender(sender)
         , Database(database)
@@ -32,6 +33,9 @@ public:
         AllowWriteToPrivateTable = writeToPrivateTable;
         AllowWriteToIndexImplTable = writeToIndexImplTable;
         DisableChangeCollection = disableChangeCollection;
+        if (indexBuildUploadFence) {
+            IndexBuildUploadFence.CopyFrom(*indexBuildUploadFence);
+        }
 
         switch (mode) {
             case EUploadRowsMode::Normal:
@@ -111,7 +115,8 @@ IActor* CreateUploadRowsInternal(const TActorId& sender,
     bool writeToIndexImplTable,
     bool disableChangeCollection,
     ui64 cookie,
-    TBackoff backoff)
+    TBackoff backoff,
+    const NKikimrTxDataShard::TIndexBuildUploadFence* indexBuildUploadFence)
 {
     return new TUploadRowsInternal(sender,
         database,
@@ -124,7 +129,8 @@ IActor* CreateUploadRowsInternal(const TActorId& sender,
         writeToIndexImplTable,
         disableChangeCollection,
         cookie,
-        backoff);
+        backoff,
+        indexBuildUploadFence);
 }
 
 } // namespace NTxProxy

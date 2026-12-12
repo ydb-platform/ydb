@@ -7,6 +7,10 @@ namespace Ydb {
     class Type;
 }
 
+namespace NKikimrTxDataShard {
+    class TIndexBuildUploadFence;
+}
+
 namespace NKikimr {
 
 class TSerializedCellVec;
@@ -32,6 +36,7 @@ IActor* CreateUploadRowsInternal(const TActorId& sender,
                                  bool writeToIndexImplTable = false,
                                  bool disableChangeCollection = false,
                                  ui64 cookie = 0,
-                                 TBackoff backoff = TBackoff(0));
+                                 TBackoff backoff = TBackoff(0),
+                                 const NKikimrTxDataShard::TIndexBuildUploadFence* indexBuildUploadFence = nullptr);
 } // namespace NTxProxy
 } // namespace NKikimr

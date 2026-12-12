@@ -2045,7 +2045,7 @@ Y_UNIT_TEST_SUITE(DataShardVolatile) {
             row->SetValueColumns(TSerializedCellVec::Serialize(TVector<TCell>{TCell::Make(value)}));
             runtime.Send(new IEventHandle(sender, sender, request.Release()));
             auto ev = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvUploadRowsRequest>(sender);
-            direct = std::make_unique<TDirectTxUpload>(ev);
+            direct = std::make_unique<TDirectTxUpload>(ev, std::nullopt);
         }
         runTx([&](auto& txc) {
             TDataShardLocksDb locksDb(*shard, txc);

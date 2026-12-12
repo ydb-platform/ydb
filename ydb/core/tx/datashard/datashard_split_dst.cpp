@@ -456,6 +456,18 @@ public:
             {"tabletId", Self->TabletID()},
             {"snapshot", record.DebugString()});
 
+        NIceDb::TNiceDb db(txc.DB);
+        const auto& uploadFence = record.GetIndexBuildUploadFence();
+        if (record.HasIndexBuildUploadFence() && uploadFence.GetSchemeShardId() == Self->GetCurrentSchemeShardId()) {
+            ui64 generation = 0;
+            if (!Self->SysGetUi64(db, Schema::Sys_IndexBuildUploadGeneration, generation)) {
+                return false;
+            }
+            if (uploadFence.GetGeneration() > generation) {
+                Self->PersistSys(db, Schema::Sys_IndexBuildUploadGeneration, uploadFence.GetGeneration());
+            }
+        }
+
         if (!Self->DstSplitSchemaInitialized) {
             LegacyInitSchema(txc);
         } else {
@@ -478,8 +490,6 @@ public:
                 restoreLegacyRemovedRowVersions = true;
             }
         }
-
-        NIceDb::TNiceDb db(txc.DB);
 
         // Choose the highest write version, so we won't overwrite any important data
         TRowVersion minWriteVersion(record.GetMinWriteVersionStep(), record.GetMinWriteVersionTxId());

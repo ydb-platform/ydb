@@ -1,7 +1,6 @@
 #include "consumer_attributes.h"
 
 #include <ydb/core/base/appdata.h>
-#include <ydb/core/base/path.h>
 #include <ydb/core/persqueue/public/utils.h>
 #include <ydb/core/ymq/base/limits.h>
 #include <ydb/services/sqs_topic/queue_url/arn.h>
@@ -80,12 +79,6 @@ namespace NKikimr::NSqsTopic::V1 {
                             return std::unexpected(TString::Join("DLQ database '", dlqUrl->Database, "' does not match queue database '", database, "'"));
                         }
                         result.CompareDlqByPath = HasAppData() && AppData()->FeatureFlags.GetEnableRelativePaths();
-                        const auto& path = dlqUrl->TopicPath;
-                        if (result.CompareDlqByPath && path.StartsWith('/') &&
-                            CanonizePath(path) != NPQ::NormalizeDlqTopicPath(path, database))
-                        {
-                            return std::unexpected("DLQ topic path is outside the queue database");
-                        }
                         result.DeadLetterQueue = std::move(dlqUrl->TopicPath);
                     }
                 } catch (...) {

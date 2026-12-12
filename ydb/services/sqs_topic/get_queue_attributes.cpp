@@ -88,24 +88,16 @@ namespace NKikimr::NSqsTopic::V1 {
     }
 
     static TString RedriveArnPath(const TString& stored, const TString& database) {
-        if (!AppData()->FeatureFlags.GetEnableRelativePaths()) {
+        TStringBuf relative(stored);
+        if (!AppData()->FeatureFlags.GetEnableRelativePaths() || !relative.SkipPrefix(database + "/")) {
             return stored;
         }
-        if (!AppData()->PQConfig.GetTopicsAreFirstClassCitizen()) {
-            TStringBuf name(stored);
-            return name.SkipPrefix(database + "/") ? TString(name) : stored;
-        }
-        if (!stored.StartsWith('/')) {
-            return stored;
-        }
-        const TString target = NPQ::NormalizeDlqTopicPath(stored, database);
-        TStringBuf relative(target);
-        if (relative.SkipPrefix(CanonizePath(database) + "/") &&
-            NPQ::NormalizeDlqTopicPath(TString(relative), database) == target)
+        if (AppData()->PQConfig.GetTopicsAreFirstClassCitizen() &&
+            (!stored.StartsWith('/') || NPQ::NormalizeDlqTopicPath(TString(relative), database) != NPQ::NormalizeDlqTopicPath(stored, database)))
         {
-            return TString(relative);
+            return stored;
         }
-        return target;
+        return TString(relative);
     }
 
     class TGetQueueAttributesActor
@@ -224,9 +216,7 @@ namespace NKikimr::NSqsTopic::V1 {
             if (HasAttribute("QueueArn") && AppData()->PQConfig.GetTopicsAreFirstClassCitizen()) {
                 // The queue URL was used for lookup, but a /v1 redrive ARN uses the legacy DLQ decoder.
                 const auto path = topicInfo.CdcStream ? TString(ExtractParent(topicInfo.RealPath)) : topicInfo.RealPath;
-                const auto& name = QueueUrl_->TopicPath;
-                const auto arnPath = name.StartsWith('/') ? CanonizePath(name) : NPQ::NormalizeDlqTopicPath(name, QueueUrl_->Database);
-                if (arnPath != path) {
+                if (NPQ::NormalizeDlqTopicPath(QueueUrl_->TopicPath, QueueUrl_->Database) != path) {
                     QueueUrl_->TopicPath = path;
                 }
             }

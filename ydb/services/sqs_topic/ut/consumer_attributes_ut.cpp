@@ -30,7 +30,9 @@ Y_UNIT_TEST_SUITE(SqsTopicConsumerAttributes) {
         const auto encoded = parse("sqs://account/queue");
         UNIT_ASSERT_C(encoded, encoded.error());
         UNIT_ASSERT_VALUES_EQUAL(*encoded->DeadLetterQueue, "sqs://account/queue");
-        UNIT_ASSERT_VALUES_EQUAL(parse("/Root2/dlq").has_value(), !enableRelativePaths);
+        const auto other = parse("/Other/dlq");
+        UNIT_ASSERT_C(other, other.error());
+        UNIT_ASSERT_VALUES_EQUAL(*other->DeadLetterQueue, "/Other/dlq");
 
         // CreateQueue describes the existing topic between parsing and comparing.
         actorSystem.AppData.FeatureFlags.SetEnableRelativePaths(!enableRelativePaths);
@@ -42,5 +44,7 @@ Y_UNIT_TEST_SUITE(SqsTopicConsumerAttributes) {
         UNIT_ASSERT_VALUES_EQUAL(V1::CompareWithExistingQueueAttributes(config, consumer, *attributes).has_value(), enableRelativePaths);
         consumer.SetDeadLetterQueue("/Other/dlq");
         UNIT_ASSERT(!V1::CompareWithExistingQueueAttributes(config, consumer, *attributes).has_value());
+        consumer.SetDeadLetterQueue("/Root/Other/dlq");
+        UNIT_ASSERT_VALUES_EQUAL(V1::CompareWithExistingQueueAttributes(config, consumer, *other).has_value(), enableRelativePaths);
     }
 }

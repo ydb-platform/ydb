@@ -3432,7 +3432,7 @@ Y_UNIT_TEST_SUITE(TestSqsTopicHttpProxy) {
                 });
                 NJson::TJsonValue policy;
                 UNIT_ASSERT(NJson::ReadJsonTree(json["Attributes"]["RedrivePolicy"].GetString(), &policy));
-                const TString wire = enableRelativePaths ? "DeadLetterQueue" : stored;
+                const TString wire = enableRelativePaths && stored == "/Root/DeadLetterQueue" ? "DeadLetterQueue" : stored;
                 UNIT_ASSERT_VALUES_EQUAL(policy["deadLetterTargetArn"].GetString(),
                     TStringBuilder() << "yrn:yc:ymq:ru-central1::/v1/5//Root/" << wire.size() << "/" << wire << "/8/consumer");
             }
@@ -3459,6 +3459,7 @@ Y_UNIT_TEST_SUITE(TestSqsTopicHttpProxy) {
         const TString legacyArn = "yrn:yc:ymq:ru-central1::/v1/5//Root/8/Root/dlq/8/consumer";
         const TString absoluteArn = "yrn:yc:ymq:ru-central1::/v1/5//Root/9//Root/dlq/8/consumer";
         const TString shortArn = "yrn:yc:ymq:ru-central1::/v1/5//Root/3/dlq/8/consumer";
+        const TString slashArn = "yrn:yc:ymq:ru-central1::/v1/5//Root/4//dlq/8/consumer";
         const auto attributes = [](const TString& arn) {
             return NJson::TJsonMap{{"RedrivePolicy", TStringBuilder()
                 << R"({"deadLetterTargetArn":")" << arn << R"(","maxReceiveCount":5})"}};
@@ -3508,7 +3509,13 @@ Y_UNIT_TEST_SUITE(TestSqsTopicHttpProxy) {
 
         const auto rollbackUrl = GetPathFromQueueUrlMap(create("rollback@consumer", shortArn));
         UNIT_ASSERT_VALUES_EQUAL(GetPathFromQueueUrlMap(create("rollback@consumer", absoluteArn)), rollbackUrl);
+        const auto aliasUrl = GetPathFromQueueUrlMap(create("alias@consumer", slashArn));
+        const auto aliasReadback = readTargetArn(aliasUrl);
+        UNIT_ASSERT_VALUES_EQUAL(aliasReadback, slashArn);
+        UNIT_ASSERT_VALUES_EQUAL(GetPathFromQueueUrlMap(create("alias@consumer", shortArn)), aliasUrl);
         flags.SetEnableRelativePaths(false);
+        UNIT_ASSERT_VALUES_EQUAL(GetPathFromQueueUrlMap(create("alias@consumer", aliasReadback)), aliasUrl);
+        UNIT_ASSERT_VALUES_EQUAL(GetPathFromQueueUrlMap(create("alias@consumer", queueArn("/dlq@consumer"))), aliasUrl);
         UNIT_ASSERT_VALUES_EQUAL(GetPathFromQueueUrlMap(create("legacy@consumer", beforeRollback)), legacyUrl);
         UNIT_ASSERT_VALUES_EQUAL(GetPathFromQueueUrlMap(create("nested@consumer", nestedReadback)), nestedUrl);
         UNIT_ASSERT_VALUES_EQUAL(GetPathFromQueueUrlMap(create("rollback@consumer", shortArn)), rollbackUrl);

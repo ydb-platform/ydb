@@ -426,19 +426,22 @@ void TWriteSessionActor<Protocol>::Handle(typename TEvWriteInit::TPtr& ev, const
     }
     if constexpr (Protocol == EProtocol::Topic) {
         if (TopicsController.GetConverterFactory()->GetNoDCMode()) {
-            TString defaultBase;
-            if (!topic_path.StartsWith('/') && Request->GetDatabaseName().GetOrElse("").empty()) {
+            if (AppData(ctx)->FeatureFlags.GetEnableRelativePaths() &&
+                !topic_path.StartsWith('/') && Request->GetDatabaseName().GetOrElse("").empty())
+            {
+                auto parts = SplitPath(topic_path);
+                std::erase(parts, TString("."));
+                const TString logicalPath = "/" + JoinPath(parts);
+                topic_path = Request->NormalizePath(logicalPath);
                 const auto& domains = AppData(ctx)->DomainsInfo;
-                if (domains && domains->Domain) {
-                    TStringBuf relative(topic_path);
-                    while (relative.SkipPrefix("./")) {
-                        while (relative.SkipPrefix("/")) {}
-                    }
-                    const auto& domain = domains->Domain->Name;
-                    defaultBase = ExtractDomain(relative) == domain ? TString("/") : "/" + domain;
+                // Preserve a top-level alias or an already domain-qualified path.
+                if (topic_path == logicalPath && domains && domains->Domain &&
+                    (parts.empty() || parts.front() != domains->Domain->Name)) {
+                    topic_path = Request->NormalizePath("/" + domains->Domain->Name + logicalPath);
                 }
+            } else {
+                topic_path = Request->NormalizePath(topic_path);
             }
-            topic_path = Request->NormalizePath(topic_path, defaultBase);
             InitRequest.set_path(topic_path);
         }
     }

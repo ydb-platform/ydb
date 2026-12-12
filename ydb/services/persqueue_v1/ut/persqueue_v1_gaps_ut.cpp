@@ -469,6 +469,13 @@ Y_UNIT_TEST(StreamWriteResolvesRelativeTopicAgainstStaticRootWithoutDatabase) {
     settings.PQConfig.SetTopicsAreFirstClassCitizen(true);
     settings.FeatureFlags.SetForbidRequestsToStaticNodesWithoutDatabase(false);
     settings.FeatureFlags.SetEnableRelativePaths(false);
+    auto* mapping = settings.AppConfig->MutableResourcePathPrefixMapping();
+    auto* topLevelAlias = mapping->AddRules();
+    topLevelAlias->SetSrc("/legacy");
+    topLevelAlias->SetDst("/Root/PQ");
+    auto* domainAlias = mapping->AddRules();
+    domainAlias->SetSrc("/Root/local");
+    domainAlias->SetDst("/Root/PQ");
     NPersQueue::TTestServer server(settings);
     server.AnnoyingClient->CreateTopicNoLegacy("/Root/PQ/events", 1);
     server.AnnoyingClient->TestMkDir("/Root", "Root");
@@ -476,6 +483,8 @@ Y_UNIT_TEST(StreamWriteResolvesRelativeTopicAgainstStaticRootWithoutDatabase) {
     server.AnnoyingClient->CreateTopicNoLegacy("/Root/Root/PQ/events", 1);
     server.AnnoyingClient->TestMkDir("/Root", "Root2");
     server.AnnoyingClient->CreateTopicNoLegacy("/Root/Root2/events", 1);
+    server.AnnoyingClient->TestMkDir("/Root", "legacy");
+    server.AnnoyingClient->CreateTopicNoLegacy("/Root/legacy/events", 1);
     auto stub = MakeTopicStub(server);
 
     ui32 producer = 0;
@@ -512,6 +521,10 @@ Y_UNIT_TEST(StreamWriteResolvesRelativeTopicAgainstStaticRootWithoutDatabase) {
     writeAtOffset("Root/PQ/events", TString(), 3);
     writeAtOffset("PQ/events", TString(), 4);
     writeAtOffset("./Root/PQ/events", Nothing(), 5);
+    writeAtOffset("legacy/events", Nothing(), 6);
+    writeAtOffset("local/events", Nothing(), 7);
+    writeAtOffset("/Root/legacy/events", Nothing(), 0);
+    writeAtOffset("legacy/events", TString(), 8);
 }
 
 Y_UNIT_TEST(StreamWriteRejectsEmptyAndMissingDatabase) {

@@ -1,3 +1,4 @@
+#include "cdc_stream_key_range.h"
 #include "change_exchange.h"
 #include "change_exchange_impl.h"
 #include "change_record.h"
@@ -7,6 +8,7 @@
 #include <ydb/core/change_exchange/change_sender.h>
 #include <ydb/core/change_exchange/change_sender_monitoring.h>
 #include <ydb/core/change_exchange/util.h>
+#include <ydb/core/persqueue/public/partition_key_range/partition_key_range.h>
 #include <ydb/core/persqueue/writer/source_id_encoding.h>
 #include <ydb/core/persqueue/writer/writer.h>
 #include <ydb/core/protos/config.pb.h>
@@ -26,6 +28,29 @@ namespace NKikimr::NDataShard {
 
 using namespace NPQ;
 using ESenderType = TEvChangeExchange::ESenderType;
+
+namespace {
+
+TVector<ui64> MakeIntersectingPartitionIds(const TVector<TKeyDesc::TPartitionInfo>& partitions,
+        const TSerializedTableRange& shardKeyRange, TConstArrayRef<NScheme::TTypeInfo> keyTypes)
+{
+    const auto shardRange = MakeKeyRange(shardKeyRange.From, shardKeyRange.To);
+    TVector<ui64> partitionIds;
+    TPartitionKeyRange partitionRange;
+    for (const auto& partition : partitions) {
+        partitionRange.ToBound.Clear();
+        if (partition.Range && !partition.Range->EndKeyPrefix.GetCells().empty()) {
+            partitionRange.ToBound = partition.Range->EndKeyPrefix;
+        }
+        if (NPQ::Intersects(partitionRange, shardRange, keyTypes)) {
+            partitionIds.push_back(partition.ShardId);
+        }
+        partitionRange.FromBound = partitionRange.ToBound;
+    }
+    return partitionIds;
+}
+
+} // anonymous
 
 class TCdcChangeSenderPartition: public TActorBootstrapped<TCdcChangeSenderPartition> {
 
@@ -296,6 +321,7 @@ public:
             .ShardId = DataShard.TabletId,
             .UserSIDs = stream.UserSIDs,
             .TraceIds = stream.TraceIds,
+            .WriteRowKeys = stream.PartitioningMode == NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange,
         }))
     {
     }
@@ -401,20 +427,23 @@ class TCdcChangeSenderMain
         }
     }
 
-    void Retry() {
-        Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup());
+    static constexpr TDuration ResolveRetryInterval = TDuration::Seconds(1);
+
+    template <typename T>
+    void Retry(T delay) {
+        Schedule(delay, new TEvents::TEvWakeup());
     }
 
     void LogCritAndRetry(const TString& error) {
         YDB_LOG_CRIT("Critical error during change exchange operation, retrying",
             {"errorMessage", error});
-        Retry();
+        Retry(ResolveRetryInterval);
     }
 
     void LogWarnAndRetry(const TString& error) {
         YDB_LOG_WARN("Recoverable error during change exchange operation, retrying",
             {"errorMessage", error});
-        Retry();
+        Retry(ResolveRetryInterval);
     }
 
     template <typename CheckFunc, typename FailFunc, typename T, typename... Args>
@@ -585,8 +614,15 @@ class TCdcChangeSenderMain
             return;
         }
 
+        if (Stream.PartitioningMode == NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange && !entry.PQGroupInfo->Schema) {
+            return LogCritAndRetry("Empty schema for key range partitioning");
+        }
+
         const auto topicVersion = entry.Self->Info.GetVersion().GetGeneralVersion();
         if (TopicVersion && TopicVersion == topicVersion) {
+            // PQ may have retired a partition before SchemeCache received the new layout.
+            // Recreate the writer now and space out lookups if it fails again.
+            EarliestLayoutRefresh = TActivationContext::Monotonic() + ResolveRetryInterval;
             CreateSenders();
             return Become(&TThis::StateMain);
         }
@@ -612,7 +648,10 @@ class TCdcChangeSenderMain
         Y_ENSURE(entry.PQGroupInfo->Partitioning);
         KeyDesc->Partitioning = std::make_shared<TPartitioning>(entry.PQGroupInfo->Partitioning);
 
-        if (topicAutoPartitioning) {
+        const bool shouldUseKeyRangePartitioning = ShouldUseKeyRangePartitioning(Stream.PartitioningMode, entry.PQGroupInfo->Schema);
+        if (shouldUseKeyRangePartitioning) {
+            SetPartitionResolver(CreateDefaultPartitionResolver(*KeyDesc.Get()));
+        } else if (topicAutoPartitioning) {
             Y_ENSURE(entry.PQGroupInfo->PartitionChooser);
             SetPartitionResolver(new TBoundaryPartitionResolver(entry.PQGroupInfo->PartitionChooser));
         } else if (NKikimrSchemeOp::ECdcStreamFormatProto == Stream.Format) {
@@ -621,7 +660,10 @@ class TCdcChangeSenderMain
             SetPartitionResolver(new TMd5PartitionResolver(KeyDesc->GetPartitions().size()));
         }
 
-        CreateSenders(NChangeExchange::MakePartitionIds(KeyDesc->GetPartitions()));
+        EarliestLayoutRefresh = TMonotonic::Zero();
+        CreateSenders(shouldUseKeyRangePartitioning
+            ? MakeIntersectingPartitionIds(KeyDesc->GetPartitions(), ShardKeyRange, entry.PQGroupInfo->Schema)
+            : NChangeExchange::MakePartitionIds(KeyDesc->GetPartitions()));
         Become(&TThis::StateMain);
     }
 
@@ -636,7 +678,12 @@ class TCdcChangeSenderMain
     }
 
     void Resolve() override {
-        ResolveCdcStream();
+        if (TActivationContext::Monotonic() >= EarliestLayoutRefresh) {
+            return ResolveCdcStream();
+        }
+
+        Become(&TThis::StateResolveCdcStream);
+        Retry(EarliestLayoutRefresh);
     }
 
     bool IsResolved() const override {
@@ -708,11 +755,15 @@ public:
         return NKikimrServices::TActivity::CHANGE_SENDER_CDC_ACTOR_MAIN;
     }
 
-    explicit TCdcChangeSenderMain(const TDataShardId& dataShard, const TPathId& streamPathId)
+    explicit TCdcChangeSenderMain(
+            const TDataShardId& dataShard,
+            const TPathId& streamPathId,
+            const TSerializedTableRange& shardKeyRange)
         : TActorBootstrapped()
         , TChangeSender(this, this, this, this, dataShard.ActorId)
         , StreamPathId(streamPathId)
         , DataShard(dataShard)
+        , ShardKeyRange(shardKeyRange)
         , TopicVersion(0)
     {
     }
@@ -754,17 +805,23 @@ public:
 private:
     const TPathId StreamPathId;
     const TDataShardId DataShard;
+    const TSerializedTableRange ShardKeyRange;
 
     TUserTable::TCdcStream Stream;
     TPathId TopicPathId;
     ui64 TopicVersion;
+    TMonotonic EarliestLayoutRefresh;
     THolder<NKikimr::TKeyDesc> KeyDesc;
     THashMap<ui32, ui64> PartitionToShard;
 
 }; // TCdcChangeSenderMain
 
-IActor* CreateCdcStreamChangeSender(const TDataShardId& dataShard, const TPathId& streamPathId) {
-    return new TCdcChangeSenderMain(dataShard, streamPathId);
+IActor* CreateCdcStreamChangeSender(
+    const TDataShardId& dataShard,
+    const TPathId& streamPathId,
+    const TSerializedTableRange& shardKeyRange)
+{
+    return new TCdcChangeSenderMain(dataShard, streamPathId, shardKeyRange);
 }
 
 }

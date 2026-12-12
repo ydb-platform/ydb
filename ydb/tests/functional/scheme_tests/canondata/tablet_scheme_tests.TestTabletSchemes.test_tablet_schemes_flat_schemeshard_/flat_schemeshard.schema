@@ -7395,6 +7395,11 @@
                 "ColumnId": 12,
                 "ColumnName": "TraceIds",
                 "ColumnType": "Bool"
+            },
+            {
+                "ColumnId": 15,
+                "ColumnName": "PartitioningMode",
+                "ColumnType": "Uint32"
             }
         ],
         "ColumnsDropped": [],
@@ -7412,7 +7417,8 @@
                     9,
                     10,
                     11,
-                    12
+                    12,
+                    15
                 ],
                 "RoomID": 0,
                 "Codec": 0,
@@ -7500,6 +7506,11 @@
                 "ColumnId": 12,
                 "ColumnName": "TraceIds",
                 "ColumnType": "Bool"
+            },
+            {
+                "ColumnId": 15,
+                "ColumnName": "PartitioningMode",
+                "ColumnType": "Uint32"
             }
         ],
         "ColumnsDropped": [],
@@ -7517,7 +7528,8 @@
                     9,
                     10,
                     11,
-                    12
+                    12,
+                    15
                 ],
                 "RoomID": 0,
                 "Codec": 0,

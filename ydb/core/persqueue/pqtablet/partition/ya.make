@@ -4,6 +4,8 @@ SRCS(
     autopartitioning_manager.cpp
     consumer_offset_tracker.cpp
     deduplication_write_queue.cpp
+    key_range_autopartitioning_manager.cpp
+    key_range_partition_key.cpp
     message_id_deduplicator.cpp
     offload_actor.cpp
     ownerinfo.cpp
@@ -50,6 +52,7 @@ PEERDIR(
     ydb/library/kll_median
     ydb/library/persqueue/counter_time_keeper
     ydb/library/persqueue/topic_parser
+    yql/essentials/parser/pg_wrapper/interface/type_desc
 )
 
 GENERATE_ENUM_SERIALIZATION(deduplication_write_queue.h)

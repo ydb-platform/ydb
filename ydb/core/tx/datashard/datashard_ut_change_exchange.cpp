@@ -1,4 +1,6 @@
 #include "defs.h"
+#include "change_exchange_impl.h"
+#include "change_record.h"
 #include "datashard_distributed_erase.h"
 #include "datashard_impl.h"
 #include "datashard_ut_common_kqp.h"
@@ -9,6 +11,10 @@
 #include <ydb/core/change_exchange/change_sender.h>
 #include <ydb/core/persqueue/events/global.h>
 #include <ydb/core/persqueue/events/internal.h>
+#include <ydb/core/persqueue/writer/source_id_encoding.h>
+#include <ydb/core/persqueue/writer/writer.h>
+#include <ydb/core/protos/grpc_pq_old.pb.h>
+#include <ydb/core/protos/msgbus_pq.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 #include <ydb/core/tx/schemeshard/schemeshard_private.h>
@@ -5399,6 +5405,177 @@ Y_UNIT_TEST_SUITE(Cdc) {
         });
     }
 
+    class TBroadcastSenderFixture: public TTestPqEnv {
+    public:
+        TBroadcastSenderFixture()
+            : TTestPqEnv(SimpleTable(), MakeStream(), false)
+            , Runtime(*GetServer()->GetRuntime())
+            , Edge(GetEdgeActor())
+            , StreamId(Ls(Runtime, Edge, "/Root/Table/Stream")->ResultSet.at(0).TableId.PathId)
+        {
+            const auto shard = GetTableShards(GetServer(), Edge, "/Root/Table").at(0);
+            // Use the edge actor as the change server so tests can observe body requests.
+            Sender = Runtime.Register(CreateCdcStreamChangeSender({ shard, 1, Edge }, StreamId, {}));
+
+            ReadyObserver = Runtime.AddObserver<NChangeExchange::TEvChangeExchangePrivate::TEvReady>([this](auto& ev) {
+                if (ev->Recipient != Sender) {
+                    return;
+                }
+                if (ev->Get()->PartitionId == 0) {
+                    Fast = ev->Sender;
+                    ++FastReady;
+                } else if (!Stalled) {
+                    Stalled = ev->Sender;
+                    ev.Reset();
+                }
+            });
+        }
+
+        void DisconnectStalledPartition() {
+            UNIT_ASSERT(Stalled);
+            using TWriter = NPQ::TEvPartitionWriter;
+            Runtime.Send(new IEventHandle(Stalled, Edge,
+                new TWriter::TEvDisconnected(TWriter::TEvWriteResponse::EErrorCode::PartitionDisconnected)), 0, true);
+        }
+
+        TTestActorRuntime& Runtime;
+        const TActorId Edge;
+        const TPathId StreamId;
+        TActorId Sender;
+        TActorId Fast;
+        TActorId Stalled;
+        size_t FastReady = 0;
+
+    private:
+        static TCdcStream MakeStream() {
+            auto stream = Updates(NKikimrSchemeOp::ECdcStreamFormatJson);
+            stream.TopicPartitions = 2;
+            return stream;
+        }
+
+        TTestActorRuntime::TEventObserverHolder ReadyObserver;
+    };
+
+    Y_UNIT_TEST(BroadcastBodiesCountOnceUntilLastPartitionIsReady) {
+        using TExchange = NChangeExchange::TEvChangeExchange;
+        TBroadcastSenderFixture fixture;
+        auto& runtime = fixture.Runtime;
+        const auto edge = fixture.Edge;
+        const auto streamId = fixture.StreamId;
+        const auto sender = fixture.Sender;
+
+        TBlockEvents<NPQ::TEvPartitionWriter::TEvWriteResponse> firstAck(runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == fixture.Fast;
+        });
+
+        // Pad the heartbeat so two broadcast bodies fit in the 192 KiB budget and a third must wait.
+        NKikimrChangeExchange::TCdcHeartbeat heartbeat;
+        heartbeat.mutable_unknown_fields()->AddLengthDelimited(1, TString(80_KB, 'x'));
+        const auto body = heartbeat.SerializeAsString();
+        auto enqueue = [&](ui64 order) {
+            runtime.Send(new IEventHandle(sender, edge, new TExchange::TEvEnqueueRecords({ { order, streamId, body.size() } })), 0, true);
+        };
+        auto supplyBody = [&](ui64 order) {
+            auto request = runtime.GrabEdgeEventRethrow<TExchange::TEvRequestRecords>(edge, TDuration::Seconds(5));
+            UNIT_ASSERT(request);
+            UNIT_ASSERT_VALUES_EQUAL(request->Get()->Records.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(request->Get()->Records.front().Order, order);
+            auto record = TChangeRecordBuilder(TChangeRecord::EKind::CdcHeartbeat).WithOrder(order).WithStep(order).WithBody(body).Build();
+            runtime.Send(new IEventHandle(sender, edge, new TExchange::TEvRecords({ record })), 0, true);
+        };
+
+        enqueue(1);
+        supplyBody(1);
+        runtime.WaitFor("first heartbeat acknowledgement held for the fast partition", [&] {
+            return fixture.Stalled && !firstAck.empty();
+        }, TDuration::Seconds(10));
+        UNIT_ASSERT(firstAck.front()->Get()->IsSuccess());
+
+        // Both bodies must fit before either partition acknowledges the first heartbeat.
+        // Charging each destination separately would prevent requesting the second body.
+        enqueue(2);
+        supplyBody(2);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.FastReady, 1);
+        firstAck.Stop().Unblock();
+        runtime.WaitFor("second heartbeat acknowledged by the fast partition", [&] {
+            return fixture.FastReady == 3;
+        }, TDuration::Seconds(10));
+
+        enqueue(3);
+        UNIT_ASSERT(!runtime.GrabEdgeEventRethrow<TExchange::TEvRequestRecords>(edge, TDuration::Seconds(1)));
+
+        fixture.DisconnectStalledPartition();
+        // The replacement replays both retained bodies and frees the budget for the third.
+        supplyBody(3);
+        TVector<ui64> removed;
+        while (removed.size() < 3) {
+            auto ack = runtime.GrabEdgeEventRethrow<TExchange::TEvRemoveRecords>(edge, TDuration::Seconds(5));
+            UNIT_ASSERT(ack);
+            const auto& orders = ack->Get()->Records;
+            removed.insert(removed.end(), orders.begin(), orders.end());
+        }
+        UNIT_ASSERT_VALUES_EQUAL(removed, (TVector<ui64>{ 1, 2, 3 }));
+    }
+
+    Y_UNIT_TEST(EmptyBroadcastsCountUntilLastPartitionIsReady) {
+        using TExchange = NChangeExchange::TEvChangeExchange;
+        TBroadcastSenderFixture fixture;
+        auto& runtime = fixture.Runtime;
+        const auto edge = fixture.Edge;
+        const auto streamId = fixture.StreamId;
+        const auto sender = fixture.Sender;
+
+        // Empty heartbeats still retain records and delivery state. Enqueue enough
+        // to exceed the budget even though their total body size is zero.
+        constexpr ui64 heartbeatCount = 4096;
+        TVector<TExchange::TEvEnqueueRecords::TRecordInfo> enqueued;
+        for (ui64 order = 1; order <= heartbeatCount; ++order) {
+            enqueued.emplace_back(order, streamId, 0);
+        }
+        runtime.Send(new IEventHandle(sender, edge, new TExchange::TEvEnqueueRecords(std::move(enqueued))), 0, true);
+
+        ui64 supplied = 0;
+        auto supplyBodies = [&] {
+            auto request = runtime.GrabEdgeEventRethrow<TExchange::TEvRequestRecords>(edge, TDuration::Seconds(5));
+            UNIT_ASSERT(request);
+            UNIT_ASSERT(!request->Get()->Records.empty());
+            TVector<NChangeExchange::IChangeRecord::TPtr> records;
+            for (const auto& info : request->Get()->Records) {
+                // Reconnected partitions must replay retained records without refetching.
+                UNIT_ASSERT_VALUES_EQUAL(info.Order, ++supplied);
+                UNIT_ASSERT_VALUES_EQUAL(info.BodySize, 0);
+                records.push_back(TChangeRecordBuilder(TChangeRecord::EKind::CdcHeartbeat)
+                    .WithOrder(info.Order).WithStep(info.Order).Build());
+            }
+            runtime.Send(new IEventHandle(sender, edge, new TExchange::TEvRecords(std::move(records))), 0, true);
+        };
+
+        supplyBodies();
+        UNIT_ASSERT_LT(supplied, heartbeatCount);
+        runtime.WaitFor("empty heartbeats acknowledged by the fast partition", [&] {
+            return fixture.Stalled && fixture.FastReady == 2;
+        }, TDuration::Seconds(10));
+        UNIT_ASSERT(!runtime.GrabEdgeEventRethrow<TExchange::TEvRequestRecords>(edge, TDuration::Seconds(1)));
+        UNIT_ASSERT(!runtime.GrabEdgeEventRethrow<TExchange::TEvRemoveRecords>(edge, TDuration::Seconds(1)));
+
+        fixture.DisconnectStalledPartition();
+        // Completion must release the minimum charge so every remaining batch can proceed.
+        while (supplied < heartbeatCount) {
+            supplyBodies();
+        }
+        UNIT_ASSERT_VALUES_EQUAL(supplied, heartbeatCount);
+
+        ui64 removed = 0;
+        while (removed < heartbeatCount) {
+            auto ack = runtime.GrabEdgeEventRethrow<TExchange::TEvRemoveRecords>(edge, TDuration::Seconds(5));
+            UNIT_ASSERT(ack);
+            for (const auto order : ack->Get()->Records) {
+                UNIT_ASSERT_VALUES_EQUAL(order, ++removed);
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(removed, heartbeatCount);
+    }
+
     Y_UNIT_TEST(AwsRegion) {
         TPortManager portManager;
         TServer::TPtr server = new TServer(TServerSettings(portManager.GetPort(2134), {}, DefaultPQConfig())
@@ -5548,6 +5725,413 @@ Y_UNIT_TEST_SUITE(Cdc) {
         for (ui32 i = 1; i < records.size(); ++i) {
             UNIT_ASSERT_VALUES_EQUAL(records[i][0].second, records[0][0].second);
         }
+    }
+
+    auto ForceKeyRangePartitioningMode(TTestActorRuntime& runtime) {
+        return runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySetResult>([](auto& ev) {
+            if (!ev->Get()->Request) {
+                return;
+            }
+            for (auto& entry : ev->Get()->Request->ResultSet) {
+                if (entry.Kind != NSchemeCache::TSchemeCacheNavigate::KindCdcStream || !entry.CdcStreamInfo) {
+                    continue;
+                }
+                auto info = MakeIntrusive<NSchemeCache::TSchemeCacheNavigate::TCdcStreamInfo>(*entry.CdcStreamInfo);
+                info->Description.SetPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange);
+                entry.CdcStreamInfo = info;
+            }
+        });
+    }
+
+    bool HasKey(const TVector<std::pair<TString, TString>>& records, const TString& key) {
+        return AnyOf(records, [&](const auto& record) {
+            return record.second.Contains("\"key\":[" + key + "]");
+        });
+    }
+
+    Y_UNIT_TEST(ShouldDeliverChangesAndHeartbeatsOnlyToOwnPartitionWhenKeyRangePartitioning) {
+        // given
+        TPortManager portManager;
+        TServer::TPtr server = new TServer(TServerSettings(portManager.GetPort(2134), {}, DefaultPQConfig())
+            .SetUseRealThreads(false)
+            .SetDomainName("Root")
+        );
+
+        auto& runtime = *server->GetRuntime();
+        const auto edgeActor = runtime.AllocateEdgeActor();
+
+        SetupLogging(runtime);
+        InitRoot(server, edgeActor);
+        CreateShardedTable(server, edgeActor, "/Root", "Table", TShardedTableOptions().Shards(2));
+
+        THashMap<ui32, THashSet<TString>> partitionToHeartbeatSources;
+        auto observeHeartbeats = runtime.AddObserver<TEvPersQueue::TEvRequest>([&](auto& ev) {
+            const auto& request = ev->Get()->Record.GetPartitionRequest();
+            for (const auto& write : request.GetCmdWrite()) {
+                if (write.HasHeartbeat()) {
+                    partitionToHeartbeatSources[request.GetPartition()].insert(write.GetSourceId());
+                }
+            }
+        });
+
+        auto forceKeyRangePartitioningMode = ForceKeyRangePartitioningMode(runtime);
+        WaitTxNotification(server, edgeActor, AsyncAlterAddStream(server, "/Root", "Table",
+            WithResolvedTimestamps(TDuration::Seconds(3), Updates(NKikimrSchemeOp::ECdcStreamFormatJson))));
+
+        // when
+        ExecSQL(server, edgeActor, R"(
+            UPSERT INTO `/Root/Table` (key, value) VALUES
+            (1, 10),
+            (3000000000, 20);
+        )");
+
+        // then
+        TVector<TVector<std::pair<TString, TString>>> records(2);
+        for (ui32 attempt = 0; attempt < 60 && !(HasKey(records[0], "1") && HasKey(records[1], "3000000000") && partitionToHeartbeatSources.size() == 2); ++attempt) {
+            SimulateSleep(server, TDuration::Seconds(1));
+            for (ui32 i = 0; i < records.size(); ++i) {
+                records[i] = GetRecords(runtime, edgeActor, "/Root/Table/Stream", i);
+            }
+        }
+
+        UNIT_ASSERT(HasKey(records[0], "1"));
+        UNIT_ASSERT(!HasKey(records[0], "3000000000"));
+        UNIT_ASSERT(HasKey(records[1], "3000000000"));
+        UNIT_ASSERT(!HasKey(records[1], "1"));
+        UNIT_ASSERT_VALUES_EQUAL(partitionToHeartbeatSources.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(partitionToHeartbeatSources[0].size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(partitionToHeartbeatSources[1].size(), 1);
+        UNIT_ASSERT_VALUES_UNEQUAL(*partitionToHeartbeatSources[0].begin(), *partitionToHeartbeatSources[1].begin());
+    }
+
+    Y_UNIT_TEST(ShouldDeliverChangesOnlyToOwnPartitionWhenKeyRangePartitioningUsesCompositeKey) {
+        // given
+        TPortManager portManager;
+        TServer::TPtr server = new TServer(TServerSettings(portManager.GetPort(2134), {}, DefaultPQConfig())
+            .SetUseRealThreads(false)
+            .SetDomainName("Root")
+        );
+
+        auto& runtime = *server->GetRuntime();
+        const auto edgeActor = runtime.AllocateEdgeActor();
+
+        SetupLogging(runtime);
+        InitRoot(server, edgeActor);
+        CreateShardedTable(server, edgeActor, "/Root", "Table", TShardedTableOptions()
+            .Shards(2)
+            .Columns({
+                {"id", "Uint32", true, false},
+                {"name", "Utf8", true, false},
+                {"value", "Uint32", false, false},
+            }));
+
+        auto forceKeyRangePartitioningMode = ForceKeyRangePartitioningMode(runtime);
+        WaitTxNotification(server, edgeActor, AsyncAlterAddStream(server, "/Root", "Table",
+            WithResolvedTimestamps(TDuration::Seconds(3), Updates(NKikimrSchemeOp::ECdcStreamFormatJson))));
+
+        // when
+        ExecSQL(server, edgeActor, R"(
+            UPSERT INTO `/Root/Table` (id, name, value) VALUES
+            (1u, "b"u, 10u),
+            (2147483646u, "zz"u, 15u),
+            (2147483647u, "zz"u, 20u),
+            (3000000000u, "a"u, 30u);
+        )");
+
+        // then
+        TVector<TVector<std::pair<TString, TString>>> records(2);
+        for (ui32 attempt = 0; attempt < 60 && !(HasKey(records[0], R"(2147483646,"zz")") && HasKey(records[1], R"(2147483647,"zz")") && HasKey(records[1], R"(3000000000,"a")")); ++attempt) {
+            SimulateSleep(server, TDuration::Seconds(1));
+            for (ui32 i = 0; i < records.size(); ++i) {
+                records[i] = GetRecords(runtime, edgeActor, "/Root/Table/Stream", i);
+            }
+        }
+
+        UNIT_ASSERT(HasKey(records[0], R"(1,"b")"));
+        UNIT_ASSERT(HasKey(records[0], R"(2147483646,"zz")"));
+        UNIT_ASSERT(!HasKey(records[0], R"(2147483647,"zz")"));
+        UNIT_ASSERT(!HasKey(records[0], R"(3000000000,"a")"));
+        UNIT_ASSERT(HasKey(records[1], R"(2147483647,"zz")"));
+        UNIT_ASSERT(HasKey(records[1], R"(3000000000,"a")"));
+        UNIT_ASSERT(!HasKey(records[1], R"(1,"b")"));
+        UNIT_ASSERT(!HasKey(records[1], R"(2147483646,"zz")"));
+    }
+
+    TString SerializeUint32Key(ui32 value) {
+        const TVector<TCell> cells = {TCell::Make<ui32>(value)};
+        return TSerializedCellVec::Serialize(cells);
+    }
+
+    Y_UNIT_TEST(ShouldPassRowKeyToTopicWhenKeyRangePartitioning) {
+        // given
+        TPortManager portManager;
+        TServer::TPtr server = new TServer(TServerSettings(portManager.GetPort(2134), {}, DefaultPQConfig())
+            .SetUseRealThreads(false)
+            .SetDomainName("Root")
+        );
+
+        auto& runtime = *server->GetRuntime();
+        const auto edgeActor = runtime.AllocateEdgeActor();
+
+        SetupLogging(runtime);
+        InitRoot(server, edgeActor);
+        CreateShardedTable(server, edgeActor, "/Root", "Table", TShardedTableOptions());
+
+        TVector<TString> rowKeys;
+        bool heartbeatSent = false;
+        bool heartbeatHasRowKey = false;
+        auto observeWrites = runtime.AddObserver<TEvPersQueue::TEvRequest>([&](auto& ev) {
+            for (const auto& write : ev->Get()->Record.GetPartitionRequest().GetCmdWrite()) {
+                if (write.HasHeartbeat()) {
+                    heartbeatSent = true;
+                    heartbeatHasRowKey |= write.HasChoosePartitionKey();
+                } else if (write.HasData()) {
+                    rowKeys.push_back(write.GetChoosePartitionKey());
+                }
+            }
+        });
+
+        auto forceKeyRangePartitioningMode = ForceKeyRangePartitioningMode(runtime);
+        WaitTxNotification(server, edgeActor, AsyncAlterAddStream(server, "/Root", "Table",
+            WithResolvedTimestamps(TDuration::Seconds(3), Updates(NKikimrSchemeOp::ECdcStreamFormatJson))));
+
+        // when
+        ExecSQL(server, edgeActor, R"(
+            UPSERT INTO `/Root/Table` (key, value) VALUES
+            (1, 10),
+            (2, 20);
+        )");
+
+        // then
+        for (ui32 attempt = 0; attempt < 60 && rowKeys.size() < 2; ++attempt) {
+            SimulateSleep(server, TDuration::Seconds(1));
+        }
+        for (ui32 attempt = 0; attempt < 10; ++attempt) {
+            SimulateSleep(server, TDuration::Seconds(1));
+        }
+
+        Sort(rowKeys);
+        UNIT_ASSERT_VALUES_EQUAL(rowKeys, TVector<TString>({SerializeUint32Key(1), SerializeUint32Key(2)}));
+        UNIT_ASSERT(heartbeatSent);
+        UNIT_ASSERT(!heartbeatHasRowKey);
+    }
+
+    NKikimrPQ::TMessageGroupInfo::EState GetSourceState(TTestActorRuntime& runtime, const TActorId& sender, ui32 partitionId, ui64 dataShardId) {
+        auto request = MakeHolder<TEvPersQueue::TEvRequest>();
+        auto& record = *request->Record.MutablePartitionRequest();
+        record.SetPartition(partitionId);
+        record.MutableCmdGetMaxSeqNo()->AddSourceId(NPQ::NSourceIdEncoding::EncodeSimple(ToString(dataShardId)));
+        ForwardToTablet(runtime, ResolvePqTablet(runtime, sender, "/Root/Table/Stream", partitionId), sender, request.Release());
+
+        auto response = runtime.GrabEdgeEventRethrow<TEvPersQueue::TEvResponse>(sender);
+        const auto& result = response->Get()->Record.GetPartitionResponse().GetCmdGetMaxSeqNoResult().GetSourceIdInfo();
+        UNIT_ASSERT_VALUES_EQUAL(result.size(), 1);
+        return result.Get(0).GetState();
+    }
+
+    TString GetSourceStateName(TTestActorRuntime& runtime, const TActorId& sender, ui32 partitionId, ui64 dataShardId) {
+        return NKikimrPQ::TMessageGroupInfo::EState_Name(GetSourceState(runtime, sender, partitionId, dataShardId));
+    }
+
+    Y_UNIT_TEST(ShouldRegisterSplitChildrenOnlyInPartitionsOfTheirRangeWhenKeyRangePartitioning) {
+        // given
+        TPortManager portManager;
+        TServer::TPtr server = new TServer(TServerSettings(portManager.GetPort(2134), {}, DefaultPQConfig())
+            .SetUseRealThreads(false)
+            .SetDomainName("Root")
+        );
+
+        auto& runtime = *server->GetRuntime();
+        const auto edgeActor = runtime.AllocateEdgeActor();
+
+        SetupLogging(runtime);
+        InitRoot(server, edgeActor);
+        CreateShardedTable(server, edgeActor, "/Root", "Table", TShardedTableOptions().Shards(2));
+
+        auto forceKeyRangePartitioningMode = ForceKeyRangePartitioningMode(runtime);
+        WaitTxNotification(server, edgeActor, AsyncAlterAddStream(server, "/Root", "Table",
+            Updates(NKikimrSchemeOp::ECdcStreamFormatJson)));
+
+        const auto shards = GetTableShards(server, edgeActor, "/Root/Table");
+        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 2);
+        SetSplitMergePartCountLimit(&runtime, -1);
+
+        // when
+        WaitTxNotification(server, edgeActor, AsyncSplitTable(server, edgeActor, "/Root/Table", shards.at(1), 3000000000u));
+
+        // then
+        TVector<ui64> children;
+        for (const auto shard : GetTableShards(server, edgeActor, "/Root/Table")) {
+            if (Find(shards, shard) == shards.end()) {
+                children.push_back(shard);
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(children.size(), 2);
+
+        for (const auto child : children) {
+            for (ui32 attempt = 0; attempt < 60 && GetSourceState(runtime, edgeActor, 1, child) != NKikimrPQ::TMessageGroupInfo::STATE_PENDING_REGISTRATION; ++attempt) {
+                SimulateSleep(server, TDuration::Seconds(1));
+            }
+            UNIT_ASSERT_VALUES_EQUAL_C(GetSourceStateName(runtime, edgeActor, 1, child), "STATE_PENDING_REGISTRATION", child);
+            UNIT_ASSERT_VALUES_EQUAL_C(GetSourceStateName(runtime, edgeActor, 0, child), "STATE_UNKNOWN", child);
+        }
+    }
+
+    Y_UNIT_TEST(ShouldRegisterMergeChildOnlyByParentOfEachPartitionWhenKeyRangePartitioning) {
+        // given
+        TPortManager portManager;
+        TServer::TPtr server = new TServer(TServerSettings(portManager.GetPort(2134), {}, DefaultPQConfig())
+            .SetUseRealThreads(false)
+            .SetDomainName("Root")
+        );
+
+        auto& runtime = *server->GetRuntime();
+        const auto edgeActor = runtime.AllocateEdgeActor();
+
+        SetupLogging(runtime);
+        InitRoot(server, edgeActor);
+        SetSplitMergePartCountLimit(&runtime, -1);
+        CreateShardedTable(server, edgeActor, "/Root", "Table", TShardedTableOptions());
+
+        const auto initialShards = GetTableShards(server, edgeActor, "/Root/Table");
+        UNIT_ASSERT_VALUES_EQUAL(initialShards.size(), 1);
+        WaitTxNotification(server, edgeActor, AsyncSplitTable(server, edgeActor, "/Root/Table", initialShards.at(0), 2147483648u));
+
+        auto forceKeyRangePartitioningMode = ForceKeyRangePartitioningMode(runtime);
+        WaitTxNotification(server, edgeActor, AsyncAlterAddStream(server, "/Root", "Table",
+            Updates(NKikimrSchemeOp::ECdcStreamFormatJson)));
+
+        const auto parents = GetTableShards(server, edgeActor, "/Root/Table");
+        UNIT_ASSERT_VALUES_EQUAL(parents.size(), 2);
+
+        THashMap<TString, THashSet<ui32>> parentToPartitions;
+        bool childRegisteredWithoutKeyRange = false;
+        auto observeSplitCommands = runtime.AddObserver<TEvPersQueue::TEvRequest>([&](auto& ev) {
+            const auto& request = ev->Get()->Record.GetPartitionRequest();
+            if (!request.HasCmdSplitMessageGroup()) {
+                return;
+            }
+            const auto& cmd = request.GetCmdSplitMessageGroup();
+            for (const auto& group : cmd.GetDeregisterGroups()) {
+                parentToPartitions[group.GetId()].insert(request.GetPartition());
+            }
+            for (const auto& group : cmd.GetRegisterGroups()) {
+                childRegisteredWithoutKeyRange |= !group.HasPartitionKeyRange();
+            }
+        });
+
+        // when
+        WaitTxNotification(server, edgeActor, AsyncMergeTable(server, edgeActor, "/Root/Table", parents));
+
+        // then
+        const auto children = GetTableShards(server, edgeActor, "/Root/Table");
+        UNIT_ASSERT_VALUES_EQUAL(children.size(), 1);
+        const auto child = children.at(0);
+
+        for (ui32 partitionId : {0u, 1u}) {
+            for (ui32 attempt = 0; attempt < 60 && GetSourceState(runtime, edgeActor, partitionId, child) != NKikimrPQ::TMessageGroupInfo::STATE_PENDING_REGISTRATION; ++attempt) {
+                SimulateSleep(server, TDuration::Seconds(1));
+            }
+            UNIT_ASSERT_VALUES_EQUAL_C(GetSourceStateName(runtime, edgeActor, partitionId, child), "STATE_PENDING_REGISTRATION", partitionId);
+        }
+
+        UNIT_ASSERT_EQUAL(parentToPartitions[NPQ::NSourceIdEncoding::EncodeSimple(ToString(parents.at(0)))], THashSet<ui32>({0}));
+        UNIT_ASSERT_EQUAL(parentToPartitions[NPQ::NSourceIdEncoding::EncodeSimple(ToString(parents.at(1)))], THashSet<ui32>({1}));
+        UNIT_ASSERT(!childRegisteredWithoutKeyRange);
+    }
+
+    Y_UNIT_TEST(RepeatedWriterFailureBacksOffOnUnchangedLayout) {
+        TTestPqEnv env(SimpleTable(), Updates(NKikimrSchemeOp::ECdcStreamFormatJson), false);
+        auto server = env.GetServer();
+        auto& runtime = *server->GetRuntime();
+        const auto edge = env.GetEdgeActor();
+        const auto shard = ResolveTablet(runtime, GetTableShards(server, edge, "/Root/Table").at(0));
+        TActorId sender;
+        TVector<TMonotonic> failures;
+        TVector<TMonotonic> refreshes;
+
+        auto deliveries = runtime.AddObserver<NChangeExchange::TEvChangeExchange::TEvRecords>([&](auto& ev) {
+            if (ev->Sender == shard) {
+                sender = ev->Recipient;
+            } else if (ev->Sender == sender && failures.size() < 2) {
+                // Disconnect two consecutive writers before they can send the same record.
+                failures.push_back(runtime.GetCurrentMonotonicTime());
+                using TWriter = NPQ::TEvPartitionWriter;
+                runtime.Send(new IEventHandle(ev->Recipient, edge,
+                    new TWriter::TEvDisconnected(TWriter::TEvWriteResponse::EErrorCode::PartitionDisconnected)), 0, true);
+                ev.Reset();
+            }
+        });
+        auto lookups = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySet>([&](auto& ev) {
+            if (ev->Sender == sender && ev->Get()->Request->ResultSet.at(0).Operation == NSchemeCache::TSchemeCacheNavigate::OpList) {
+                refreshes.push_back(runtime.GetCurrentMonotonicTime());
+            }
+        });
+        using TTopicReply = TEvTxProxySchemeCache::TEvNavigateKeySetResult;
+        TBlockEvents<TTopicReply> topicReply(runtime, [&](const auto& ev) {
+            return failures.size() == 1 && ev->GetRecipientRewrite() == sender
+                && ev->Get()->Request->ResultSet.at(0).Operation == NSchemeCache::TSchemeCacheNavigate::OpTopic;
+        });
+
+        ExecSQL(server, edge, "UPSERT INTO `/Root/Table` (key, value) VALUES (1, 10);");
+        runtime.WaitFor("topic reply after the first disconnect", [&] { return !topicReply.empty(); }, TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(refreshes.size(), 1);
+        UNIT_ASSERT_LT(refreshes.front() - failures.front(), TDuration::Seconds(1));
+
+        runtime.SimulateSleep(TDuration::MilliSeconds(200));
+        const auto replyAt = runtime.GetCurrentMonotonicTime();
+        topicReply.Stop().Unblock();
+
+        runtime.SimulateSleep(TDuration::MilliSeconds(999));
+        UNIT_ASSERT_VALUES_EQUAL(failures.size(), 2);
+        UNIT_ASSERT_GE(failures[1], replyAt);
+        UNIT_ASSERT_LT(failures[1] - replyAt, TDuration::Seconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(refreshes.size(), 1);
+        runtime.WaitFor("layout lookup when the cooldown expires", [&] { return refreshes.size() >= 2; }, TDuration::MilliSeconds(20));
+        const auto retryDelay = refreshes[1] - replyAt;
+        UNIT_ASSERT_GE(retryDelay, TDuration::Seconds(1));
+        UNIT_ASSERT_LE(retryDelay, TDuration::MilliSeconds(1020));
+
+        WaitForContent(server, edge, "/Root/Table/Stream", { R"({"update":{"value":10},"key":[1]})" });
+        UNIT_ASSERT_VALUES_EQUAL(refreshes.size(), 2);
+    }
+
+    Y_UNIT_TEST(ShouldDeliverChangesAfterPartitionWriterFailsWhenKeyRangePartitioning) {
+        // given
+        TPortManager portManager;
+        TServer::TPtr server = new TServer(TServerSettings(portManager.GetPort(2134), {}, DefaultPQConfig())
+            .SetUseRealThreads(false)
+            .SetDomainName("Root")
+        );
+
+        auto& runtime = *server->GetRuntime();
+        const auto edgeActor = runtime.AllocateEdgeActor();
+
+        SetupLogging(runtime);
+        InitRoot(server, edgeActor);
+        CreateShardedTable(server, edgeActor, "/Root", "Table", TShardedTableOptions());
+
+        auto forceKeyRangePartitioningMode = ForceKeyRangePartitioningMode(runtime);
+        WaitTxNotification(server, edgeActor, AsyncAlterAddStream(server, "/Root", "Table",
+            Updates(NKikimrSchemeOp::ECdcStreamFormatJson)));
+
+        ExecSQL(server, edgeActor, "UPSERT INTO `/Root/Table` (key, value) VALUES (1, 10);");
+        for (ui32 attempt = 0; attempt < 60 && !HasKey(GetRecords(runtime, edgeActor, "/Root/Table/Stream", 0), "1"); ++attempt) {
+            SimulateSleep(server, TDuration::Seconds(1));
+        }
+
+        // when
+        RebootTablet(runtime, ResolvePqTablet(runtime, edgeActor, "/Root/Table/Stream", 0), edgeActor);
+        ExecSQL(server, edgeActor, "UPSERT INTO `/Root/Table` (key, value) VALUES (2, 20);");
+
+        // then
+        bool delivered = false;
+        for (ui32 attempt = 0; attempt < 60 && !delivered; ++attempt) {
+            SimulateSleep(server, TDuration::Seconds(1));
+            delivered = HasKey(GetRecords(runtime, edgeActor, "/Root/Table/Stream", 0), "2");
+        }
+
+        UNIT_ASSERT(delivered);
     }
 
     Y_UNIT_TEST(InitialScanAndResolvedTimestamps) {

@@ -29,6 +29,7 @@ struct TChangeRecordSerializerOpts {
     bool Debug = false;
     bool UserSIDs = false;
     bool TraceIds = false;
+    bool WriteRowKeys = false;
 
     static TChangeRecordSerializerOpts DebugOpts();
 };

@@ -34,4 +34,6 @@ END()
 RECURSE_FOR_TESTS(
     rollback
     topic
+    ut_key_range
+    ut_key_range_schema
 )

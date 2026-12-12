@@ -8,6 +8,28 @@
 
 namespace NKikimr::NReplication::NController {
 
+namespace {
+
+bool AllTablesHaveCompleteWorkerSets(const TReplication& replication,
+        const THashSet<std::pair<ui64, ui64>>& completeWorkerSets)
+{
+    for (const auto* target : replication.GetTargets()) {
+        if (target->GetDstState() == TReplication::EDstState::Removing) {
+            continue;
+        }
+        if (target->IsIndexBuild()) {
+            continue;
+        }
+        if (!completeWorkerSets.contains(std::make_pair(replication.GetId(), target->GetId()))) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+} // anonymous namespace
+
 THolder<TEvTxUserProxy::TEvProposeTransaction> MakeCommitProposal(ui64 writeTxId, const TVector<TString>& tables) {
     auto ev = MakeHolder<TEvTxUserProxy::TEvProposeTransaction>();
     auto& tx = *ev->Record.MutableTransaction()->MutableCommitWrites();
@@ -43,23 +65,18 @@ bool TController::HasFreshHeartbeatQuorum(const TSchemaBarrier& barrier) const {
     });
 }
 
-bool TController::HasPendingTargetFlushTxId(const TSchemaBarrier& barrier) const {
-    return AnyOf(AssignedTxIds, [&barrier](const auto& assigned) {
-        return ::Find(barrier.TargetFlushTxIds, assigned.second) != barrier.TargetFlushTxIds.end();
+bool TController::HasUncommittedWriteTxBeforeSchemaChange(const TSchemaBarrier& barrier) const {
+    return AnyOf(GlobalWriteTxs.GetAssignedTxIds(), [&barrier](const auto& assigned) {
+        return ::Find(barrier.WriteTxIdsBeforeSchemaChange, assigned.second) != barrier.WriteTxIdsBeforeSchemaChange.end();
     });
 }
 
 bool TController::BlocksGlobalCommit(const TSchemaBarrier& barrier) const {
     switch (barrier.Phase) {
-    case ESchemaBarrierPhase::FlushingTarget:
-        return true;
-    case ESchemaBarrierPhase::Altering:
-        // An index-only DROP does not need old writes flushed or an active
-        // global commit completed. Column changes still take the flush path.
-        return !barrier.Schema.HasIndexes() || !barrier.TargetFlushTxIds.empty();
     case ESchemaBarrierPhase::Verifying:
         return !HasFreshHeartbeatQuorum(barrier);
     case ESchemaBarrierPhase::Collecting:
+    case ESchemaBarrierPhase::Altering:
     case ESchemaBarrierPhase::Applied:
     case ESchemaBarrierPhase::Error:
         return false;
@@ -71,7 +88,7 @@ void TController::AdvanceVerifyingSchemaBarriers(NIceDb::TNiceDb& db) {
     for (auto& [key, barrier] : SchemaBarriers) {
         if (barrier.Phase != ESchemaBarrierPhase::Verifying
             || !HasFreshHeartbeatQuorum(barrier)
-            || HasPendingTargetFlushTxId(barrier))
+            || HasUncommittedWriteTxBeforeSchemaChange(barrier))
         {
             continue;
         }
@@ -104,15 +121,18 @@ public:
         YDB_LOG_DEBUG_CTX(ctx, "Execute",
             {"pending", Self->PendingHeartbeats.size()});
 
+        Self->PendingRecheck = false;
         HadHeartbeats = !Self->PendingHeartbeats.empty();
         if (Self->Workers.empty()) {
             YDB_LOG_WARN_CTX(ctx, "There are no workers");
+            Self->PendingHeartbeats.clear();
             return true;
         }
 
         auto replication = Self->GetSingle();
         if (!replication) {
             YDB_LOG_ERROR_CTX(ctx, "Ambiguous replication instance");
+            Self->PendingHeartbeats.clear();
             return true;
         }
 
@@ -179,21 +199,26 @@ public:
             return true; // global consistency is temporarily degraded
         }
 
-        if (Self->AssignedTxIds.empty()) {
+        const auto nextWriteTx = Self->GlobalWriteTxs.GetWriteTxToCommit();
+        if (!nextWriteTx) {
             return true; // nothing to commit
         }
 
         Y_ABORT_UNLESS(!Self->WorkersByHeartbeat.empty());
-        if (Self->WorkersByHeartbeat.begin()->first < Self->AssignedTxIds.begin()->first) {
+        if (Self->WorkersByHeartbeat.begin()->first < nextWriteTx->Version) {
             return true; // version has not been changed
         }
 
-        if (!Self->CanCommitIndexBuilds(Self->AssignedTxIds.begin()->first)) {
+        if (!Self->CanCommitIndexBuilds(nextWriteTx->Version)) {
             return true;
         }
 
-        Self->CommittingTxId = Self->AssignedTxIds.begin()->second;
-        CommitProposal = MakeCommitProposal(Self->CommittingTxId, Self->GetCommitTablePaths(Self->AssignedTxIds.begin()->first));
+        if (!AllTablesHaveCompleteWorkerSets(*replication, Self->CompleteWorkerSets)) {
+            return true;
+        }
+
+        Self->CommittingTxId = nextWriteTx->WriteTxId;
+        CommitProposal = MakeCommitProposal(Self->CommittingTxId, Self->GetCommitTablePaths(nextWriteTx->Version));
 
         return true;
     }
@@ -226,7 +251,11 @@ public:
             }
         }
 
-        if (Self->PendingHeartbeats) {
+        if (HadHeartbeats) {
+            Self->RemoveParentsWithReadyChildren(ctx);
+        }
+
+        if (Self->PendingHeartbeats || Self->PendingRecheck) {
             Self->Execute(new TTxHeartbeat(Self), ctx);
         } else {
             Self->ProcessHeartbeatsInFlight = false;
@@ -236,6 +265,7 @@ public:
 }; // TTxHeartbeat
 
 void TController::RunTxHeartbeat(const TActorContext& ctx) {
+    PendingRecheck = true;
     if (!ProcessHeartbeatsInFlight) {
         ProcessHeartbeatsInFlight = true;
         Execute(new TTxHeartbeat(this), ctx);
@@ -268,9 +298,9 @@ public:
             return true;
         }
 
-        auto it = Self->AssignedTxIds.begin();
-        Y_ABORT_UNLESS(it != Self->AssignedTxIds.end());
-        Y_ABORT_UNLESS(it->second == Self->CommittingTxId);
+        const auto committingWriteTx = Self->GlobalWriteTxs.FindWriteTx(Self->CommittingTxId);
+        Y_ABORT_UNLESS(committingWriteTx);
+        const auto writeTxEnd = committingWriteTx->Version;
 
         const auto& record = Status->Get()->Record;
         const auto status = static_cast<TEvTxUserProxy::TEvProposeTransactionStatus::EStatus>(record.GetStatus());
@@ -281,8 +311,9 @@ public:
             Self->TabletCounters->Cumulative()[COUNTER_ERROR_COMMITTING_CHANGES] += 1;
 
             if (!Self->ReplicationsWithSourceOffsetMismatch.contains(replication->GetId())) {
-                CommitProposal = MakeCommitProposal(Self->CommittingTxId, Self->GetCommitTablePaths(Self->AssignedTxIds.begin()->first));
+                CommitProposal = MakeCommitProposal(Self->CommittingTxId, Self->GetCommitTablePaths(writeTxEnd));
             } else {
+                Self->WriteTxIdToCommitBackoff.erase(Self->CommittingTxId);
                 Self->CommittingTxId = 0;
             }
             return true;
@@ -292,19 +323,20 @@ public:
 
         for (auto& [key, build] : Self->IndexBuilds) {
             const bool joining = build.GetPhase() == NKikimrReplication::TIndexBuildState::JOINING;
-            if (joining && it->first >= TRowVersion::FromProto(build.GetJoinVersion())) {
+            if (joining && writeTxEnd >= TRowVersion::FromProto(build.GetJoinVersion())) {
                 build.SetPhase(NKikimrReplication::TIndexBuildState::MAKING_READY);
                 Self->SaveIndexBuild(db, key, build);
             }
         }
         auto& frontier = Self->CommittedVersions[replication->GetId()];
-        frontier = Max(frontier, it->first);
+        frontier = Max(frontier, writeTxEnd);
         db.Table<Schema::Replications>().Key(replication->GetId()).Update(
             NIceDb::TUpdate<Schema::Replications::CommittedStep>(frontier.Step),
             NIceDb::TUpdate<Schema::Replications::CommittedTxId>(frontier.TxId)
         );
-        db.Table<Schema::TxIds>().Key(it->first.Step, it->first.TxId).Delete();
-        it = Self->AssignedTxIds.erase(it);
+        Self->GlobalWriteTxs.ConfirmWriteTxCommit(Self->CommittingTxId);
+        Self->SaveGlobalWriteTxs(db);
+        const auto nextWriteTx = Self->GlobalWriteTxs.GetWriteTxToCommit();
         Self->CommittingTxId = 0;
         if (Self->ReplicationsWithSourceOffsetMismatch.contains(replication->GetId())) {
             return true;
@@ -312,7 +344,7 @@ public:
 
         Self->AdvanceVerifyingSchemaBarriers(db);
 
-        if (it == Self->AssignedTxIds.end() || Self->WorkersByHeartbeat.empty()
+        if (!nextWriteTx || Self->WorkersByHeartbeat.empty()
             || Self->CountHeartbeatParticipants() != Self->WorkersWithHeartbeat.size())
         {
             return true;
@@ -324,16 +356,20 @@ public:
             return true;
         }
 
-        if (Self->WorkersByHeartbeat.begin()->first < it->first) {
+        if (Self->WorkersByHeartbeat.begin()->first < nextWriteTx->Version) {
             return true;
         }
 
-        if (!Self->CanCommitIndexBuilds(Self->AssignedTxIds.begin()->first)) {
+        if (!Self->CanCommitIndexBuilds(nextWriteTx->Version)) {
             return true;
         }
 
-        Self->CommittingTxId = Self->AssignedTxIds.begin()->second;
-        CommitProposal = MakeCommitProposal(Self->CommittingTxId, Self->GetCommitTablePaths(Self->AssignedTxIds.begin()->first));
+        if (!AllTablesHaveCompleteWorkerSets(*replication, Self->CompleteWorkerSets)) {
+            return true;
+        }
+
+        Self->CommittingTxId = nextWriteTx->WriteTxId;
+        CommitProposal = MakeCommitProposal(Self->CommittingTxId, Self->GetCommitTablePaths(nextWriteTx->Version));
 
         return true;
     }
@@ -342,9 +378,10 @@ public:
         YDB_LOG_CREATE_CONTEXT(TxLogPrefix);
         YDB_LOG_DEBUG_CTX(ctx, "Complete");
 
-        Self->TabletCounters->Simple()[COUNTER_ASSIGNED_TX_IDS] = Self->AssignedTxIds.size();
+        Self->TabletCounters->Simple()[COUNTER_ASSIGNED_TX_IDS] = Self->GlobalWriteTxs.GetAssignedTxIds().size();
 
         if (CommitProposal && !Self->ReplicationsWithSourceOffsetMismatch.empty()) {
+            Self->WriteTxIdToCommitBackoff.erase(Self->CommittingTxId);
             Self->CommittingTxId = 0;
             CommitProposal.Reset();
         }
@@ -357,14 +394,6 @@ public:
         Self->RunTxIndexBuild(ctx);
         if (!Self->PendingTxId.empty()) {
             Self->RunTxAssignTxId(ctx);
-        }
-
-        if (!Self->CommittingTxId) {
-            for (const auto& [key, barrier] : Self->SchemaBarriers) {
-                if (barrier.Phase == ESchemaBarrierPhase::FlushingTarget) {
-                    Self->StartSchemaChangeTargetFlush(key, ctx);
-                }
-            }
         }
 
         for (const auto replicationId : Self->DeferredAlters) {
@@ -380,8 +409,58 @@ void TController::Handle(TEvTxUserProxy::TEvProposeTransactionStatus::TPtr& ev, 
     YDB_LOG_TRACE_CTX(ctx, "Handle",
         {"ev", ev->Get()->ToString()});
 
+    const auto status = static_cast<TEvTxUserProxy::TEvProposeTransactionStatus::EStatus>(ev->Get()->Record.GetStatus());
+    if (status == TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete) {
+        WriteTxIdToCommitBackoff.erase(ev->Cookie);
+        ProcessCommitStatus(ev, ctx);
+        return;
+    }
+
+    const auto kind = FindCommitKind(ev->Cookie);
+    if (!kind) {
+        WriteTxIdToCommitBackoff.erase(ev->Cookie);
+        ProcessCommitStatus(ev, ctx);
+        return;
+    }
+
+    auto& backoff = WriteTxIdToCommitBackoff.try_emplace(ev->Cookie, CommitRetryInitialDelay, CommitRetryMaxDelay)
+        .first->second;
+    const auto delay = Min(backoff.Next(), CommitRetryMaxDelay);
+    YDB_LOG_WARN_CTX(ctx, "Delay commit retry",
+        {"writeTxId", ev->Cookie},
+        {"status", static_cast<ui32>(status)},
+        {"iteration", backoff.GetIteration()},
+        {"delayMs", delay.MilliSeconds()});
+    ctx.Schedule(delay, new TEvPrivate::TEvRetryCommit(*kind, std::move(ev)));
+}
+
+void TController::Handle(TEvPrivate::TEvRetryCommit::TPtr& ev, const TActorContext& ctx) {
+    auto& status = ev->Get()->Status;
+    if (FindCommitKind(status->Cookie) != ev->Get()->Kind) {
+        WriteTxIdToCommitBackoff.erase(status->Cookie);
+        return;
+    }
+
+    ProcessCommitStatus(status, ctx);
+}
+
+std::optional<TEvPrivate::TEvRetryCommit::EKind> TController::FindCommitKind(ui64 writeTxId) const {
+    if (IndexCommits.contains(writeTxId)) {
+        return TEvPrivate::TEvRetryCommit::EKind::Index;
+    }
+    if (writeTxId == CommittingTxId) {
+        return TEvPrivate::TEvRetryCommit::EKind::Global;
+    }
+    return std::nullopt;
+}
+
+void TController::ProcessCommitStatus(TEvTxUserProxy::TEvProposeTransactionStatus::TPtr& ev, const TActorContext& ctx) {
     if (auto commit = IndexCommits.find(ev->Cookie); commit != IndexCommits.end()) {
         const auto status = static_cast<TEvTxUserProxy::TEvProposeTransactionStatus::EStatus>(ev->Get()->Record.GetStatus());
+        const auto build = IndexBuilds.find(commit->second);
+        if (build == IndexBuilds.end() || IsCancelledIndexBuild(build->second)) {
+            WriteTxIdToCommitBackoff.erase(ev->Cookie);
+        }
         IndexCommits.erase(commit);
         if (status == TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete) {
             // Completion is persisted by the next index-build transaction.
@@ -389,34 +468,6 @@ void TController::Handle(TEvTxUserProxy::TEvProposeTransactionStatus::TPtr& ev, 
         }
 
         RunTxIndexBuild(ctx);
-        return;
-    }
-
-    if (auto flush = SchemaTargetFlushes.find(ev->Cookie); flush != SchemaTargetFlushes.end()) {
-        const auto key = flush->second;
-        const auto status = static_cast<TEvTxUserProxy::TEvProposeTransactionStatus::EStatus>(
-            ev->Get()->Record.GetStatus());
-        if (status == TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete) {
-            SchemaTargetFlushes.erase(flush);
-            const auto barrier = SchemaBarriers.find(key);
-            if (barrier != SchemaBarriers.end()) {
-                ++barrier->second.NextTargetFlushTxId;
-                StartSchemaChangeTargetFlush(key, ctx);
-            }
-        } else {
-            const auto barrier = SchemaBarriers.find(key);
-            auto replication = Find(key.first);
-            auto* target = FindTarget(TWorkerId(key.first, key.second, 0));
-            if (barrier != SchemaBarriers.end()
-                && replication
-                && replication->GetState() != TReplication::EState::Removing
-                && !ReplicationsWithSourceOffsetMismatch.contains(key.first)
-                && target)
-            {
-                ctx.Send(MakeTxProxyID(),
-                    MakeCommitProposal(ev->Cookie, {target->GetDstPath()}).Release(), 0, ev->Cookie);
-            }
-        }
         return;
     }
 

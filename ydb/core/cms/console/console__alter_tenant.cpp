@@ -71,6 +71,13 @@ public:
             return true;
         }
 
+        if (Self->ReadOnlyOperations.IsPending(Tenant->DataReadOnlyEpoch)) {
+            return Error(Ydb::StatusIds::UNAVAILABLE, "Database data_read_only operation is in progress", ctx);
+        }
+        if (Self->ReadOnlyOperations.BlocksModifications(Tenant->DataReadOnlyEpoch)) {
+            return Error(Ydb::StatusIds::PRECONDITION_FAILED, "Disable data_read_only before altering the database", ctx);
+        }
+
         // Check generation.
         if (rec.generation() && rec.generation() != Tenant->Generation)
             return Error(Ydb::StatusIds::BAD_REQUEST,

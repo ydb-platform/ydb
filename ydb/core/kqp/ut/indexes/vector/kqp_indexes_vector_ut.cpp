@@ -1,5 +1,6 @@
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 
+#include <ydb/core/base/table_index.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/client/minikql_compile/mkql_compile_service.h>
 #include <ydb/core/kqp/common/kqp_yql.h>
@@ -14,6 +15,8 @@
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
+#include <ydb/core/tx/tx_proxy/proxy.h>
+#include <ydb/core/tx/tx_proxy/upload_rows.h>
 
 #include <ydb/public/sdk/cpp/adapters/issue/issue.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/operation/operation.h>
@@ -1823,6 +1826,89 @@ Y_UNIT_TEST_SUITE(KqpVectorIndexes) {
             UNIT_ASSERT(result.IsSuccess());
             UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(result.GetResultSet(0)), "[[10]]");
         }
+    }
+
+    void UpsertVectorIndexCentroid(TKikimrRunner& kikimr, ui64 parent, ui64 child, const TString& centroid) {
+        namespace KMeans = NTableIndex::NKMeans;
+        auto types = std::make_shared<NTxProxy::TUploadTypes>(3);
+        Ydb::Type idType;
+        idType.set_type_id(KMeans::ClusterIdType);
+        Ydb::Type centroidType;
+        centroidType.set_type_id(Ydb::Type::STRING);
+        (*types)[0] = {KMeans::ParentColumn, idType};
+        (*types)[1] = {KMeans::IdColumn, idType};
+        (*types)[2] = {KMeans::CentroidColumn, centroidType};
+
+        const TVector<TCell> key = {TCell::Make(parent), TCell::Make(child)};
+        const TVector<TCell> value = {TCell(centroid.data(), centroid.size())};
+        auto rows = std::make_shared<NTxProxy::TUploadRows>();
+        rows->emplace_back(TSerializedCellVec(key), TSerializedCellVec::Serialize(value));
+
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        auto actor = NTxProxy::CreateUploadRowsInternal(sender, "/Root",
+            "/Root/TestTable/index1/indexImplLevelTable", types, rows, NTxProxy::EUploadRowsMode::Normal,
+            /*writeToPrivateTable=*/true, /*writeToIndexImplTable=*/true);
+        runtime.Register(actor);
+        auto response = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvUploadRowsResponse>(sender);
+        UNIT_ASSERT_VALUES_EQUAL_C(response->Get()->Status, Ydb::StatusIds::SUCCESS, response->Get()->Issues.ToString());
+    }
+
+    Y_UNIT_TEST_TWIN(VectorIndexInsertWithChildlessBranch, Overlap) {
+        TKikimrRunner kikimr;
+        auto db = kikimr.GetTableClient();
+        auto session = DoOnlyCreateTableForVectorIndex(db, F_NON_PARTITIONED);
+        auto schemeResult = session.ExecuteSchemeQuery(Q_(Sprintf(R"(
+            ALTER TABLE `/Root/TestTable` ADD INDEX index1 GLOBAL USING vector_kmeans_tree ON (emb)
+            WITH (distance=euclidean, vector_type="uint8", vector_dimension=2, levels=2, clusters=3%s);
+        )", Overlap ? ", overlap_clusters=2" : ""))).ExtractValueSync();
+        UNIT_ASSERT_C(schemeResult.IsSuccess(), schemeResult.GetIssues().ToString());
+
+        // The empty build has a leaf under root 1. Leave root 2 childless.
+        UpsertVectorIndexCentroid(kikimr, 0, 1, "\x20\x20\x02");
+        if (Overlap) {
+            // Seed the posting that an older writer would make by skipping root 2.
+            auto result = ExecuteDataQuery(session, Q_(R"(
+                INSERT INTO `/Root/TestTable` (pk, emb, data) VALUES (9, "\x30\x20\x02", "9");
+            )"));
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT(!IsTableEmpty(session, "/Root/TestTable/index1/indexImplPostingTable"));
+        }
+        UpsertVectorIndexCentroid(kikimr, 0, 2, "\x30\x10\x02");
+        if (Overlap) {
+            UpsertVectorIndexCentroid(kikimr, 0, 3, "\x40\x20\x02");
+            UpsertVectorIndexCentroid(kikimr, 3, NTableIndex::NKMeans::SetPostingParentFlag(4), "\x40\x20\x02");
+
+            auto result = ExecuteDataQuery(session, Q_(R"(
+                DELETE FROM `/Root/TestTable` WHERE pk = 9;
+            )"));
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT(IsTableEmpty(session, "/Root/TestTable/index1/indexImplPostingTable"));
+        }
+
+        // With overlap, a three-way tie selects roots 1 and 2. Without overlap, root 2 is the closest.
+        const char* embedding = Overlap ? R"(\x30\x20\x02)" : R"(\x30\x10\x02)";
+        auto result = ExecuteDataQuery(session, Q_(Sprintf(R"(
+            INSERT INTO `/Root/TestTable` (pk, emb, data) VALUES (10, "\x30\x30\x02", "10"), (11, "%s", "11");
+        )", embedding)));
+        UNIT_ASSERT(!result.IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "No child clusters for vector index cluster 2");
+        session = db.CreateSession().GetValueSync().GetSession();
+        UNIT_ASSERT(IsTableEmpty(session, "/Root/TestTable"));
+        UNIT_ASSERT(IsTableEmpty(session, "/Root/TestTable/index1/indexImplPostingTable"));
+
+        result = ExecuteDataQuery(session, Q_(R"(
+            INSERT INTO `/Root/TestTable` (pk, emb, data) VALUES (10, "\x30\x30\x02", "10");
+        )"));
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT(!IsTableEmpty(session, "/Root/TestTable/index1/indexImplPostingTable"));
+
+        result = ExecuteDataQuery(session, Q_(R"(
+            SELECT pk FROM `/Root/TestTable` VIEW index1
+            ORDER BY Knn::EuclideanDistance(emb, "\x30\x30\x02") LIMIT 1;
+        )"));
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(result.GetResultSet(0)), "[[10]]");
     }
 
     Y_UNIT_TEST_TWIN(CoveredVectorIndexWithFollowers, StaleRO) {

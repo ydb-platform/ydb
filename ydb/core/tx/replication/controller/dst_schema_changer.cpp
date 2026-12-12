@@ -336,11 +336,11 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
             }
         }
 
-        // SchemeShard checks dependencies in drop order. The CDC snapshot has no DDL order,
-        // so drop STORED generated columns before any of their dependencies.
+        // SchemeShard checks drops in order, so drop generated columns before their dependencies.
         std::stable_partition(dropColumns.begin(), dropColumns.end(), [](const auto* column) {
             return column->HasDefaultFromExpression() && !column->GetDefaultFromExpression().GetWritable();
         });
+
         for (const auto* column : dropColumns) {
             Alter.MutableAlterTable()->AddDropColumns()->SetName(column->GetName());
         }

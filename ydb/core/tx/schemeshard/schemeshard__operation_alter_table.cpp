@@ -530,6 +530,64 @@ bool CheckDroppingColumns(const TSchemeShard* ss, const NKikimrSchemeOp::TTableD
     return true;
 }
 
+bool CheckLegacyReplicationColumnChanges(const TTableInfo& table, const TTableInfo::TAlterTableInfo& alterData,
+    const NKikimrSchemeOp::TTableDescription& alter, TString& error)
+{
+    for (const auto& [id, column] : alterData.Columns) {
+        if (column.CreateVersion == alterData.AlterVersion) {
+            error = "Cannot add columns to replicated table";
+            return false;
+        }
+        if (column.DeleteVersion == alterData.AlterVersion) {
+            error = "Cannot drop columns of replicated table";
+            return false;
+        }
+    }
+
+    for (const auto& column : alter.GetColumns()) {
+        if (column.HasDefaultFromExpression()) {
+            error = "Cannot set an expression default on replicated table";
+            return false;
+        }
+        if (column.GetDefaultValueCase() == NKikimrSchemeOp::TColumnDescription::DEFAULTVALUE_NOT_SET) {
+            continue;
+        }
+
+        const auto* original = table.Columns.FindPtr(table.GetColumnIdByNameSlow(column.GetName()));
+        if (original && original->DefaultKind == ETableColumnDefaultKind::FromExpression) {
+            error = "Cannot alter an expression default on replicated table";
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool CheckSchemaReplicationColumnChanges(const TTableInfo& table, const NKikimrSchemeOp::TTableDescription& alter, TString& error) {
+    for (const auto& drop : alter.GetDropColumns()) {
+        const auto* column = table.Columns.FindPtr(table.GetColumnIdByNameSlow(drop.GetName()));
+        if (column && IsVirtualGeneratedColumn(*column)) {
+            error = "Cannot drop a virtual generated column from a replicated table";
+            return false;
+        }
+    }
+
+    // CDC schema records carry column metadata without defaults or NOT NULL changes.
+    for (const auto& column : alter.GetColumns()) {
+        const bool altersExistingColumn = table.GetColumnIdByNameSlow(column.GetName()) != TTableInfo::InvalidColumnId;
+        if (column.HasDefaultFromLiteral() || column.HasDefaultFromSequence()
+            || column.HasDefaultFromExpression() || column.HasEmptyDefault()
+            || (column.HasSetNotNullInProgress() && column.GetSetNotNullInProgress())
+            || (column.HasNotNull() && (column.GetNotNull() || altersExistingColumn)))
+        {
+            error = "Cannot alter column defaults or NOT NULL on replicated table";
+            return false;
+        }
+    }
+
+    return true;
+}
+
 class TConfigureParts: public TSubOperationState {
 public:
     virtual const char* Name() const override final { return "TConfigureParts"; }
@@ -1005,59 +1063,11 @@ public:
             return result;
         }
 
-        if (hasLegacyReplicationStream) {
-            for (const auto& [id, column] : alterData->Columns) {
-                if (column.CreateVersion == alterData->AlterVersion) {
-                    result->SetError(NKikimrScheme::StatusPreconditionFailed, "Cannot add columns to replicated table");
-                    return result;
-                }
-                if (column.DeleteVersion == alterData->AlterVersion) {
-                    result->SetError(NKikimrScheme::StatusPreconditionFailed, "Cannot drop columns of replicated table");
-                    return result;
-                }
-            }
-            for (const auto& column : alter.GetColumns()) {
-                if (column.HasDefaultFromExpression()) {
-                    result->SetError(NKikimrScheme::StatusPreconditionFailed,
-                        "Cannot set an expression default on replicated table");
-                    return result;
-                }
-                if (column.GetDefaultValueCase() == NKikimrSchemeOp::TColumnDescription::DEFAULTVALUE_NOT_SET) {
-                    continue;
-                }
-                const auto* original = table->Columns.FindPtr(table->GetColumnIdByNameSlow(column.GetName()));
-                if (original && original->DefaultKind == ETableColumnDefaultKind::FromExpression) {
-                    result->SetError(NKikimrScheme::StatusPreconditionFailed,
-                        "Cannot alter an expression default on replicated table");
-                    return result;
-                }
-            }
-        }
-
-        // CDC schema records contain the resulting column name/type/key
-        // snapshot, but cannot reproduce defaults or NOT NULL transitions.
-        if (hasSchemaReplicationStream) {
-            for (const auto& drop : alter.GetDropColumns()) {
-                const auto* column = table->Columns.FindPtr(table->GetColumnIdByNameSlow(drop.GetName()));
-                if (column && IsVirtualGeneratedColumn(*column)) {
-                    result->SetError(NKikimrScheme::StatusPreconditionFailed,
-                        "Cannot drop a virtual generated column from a replicated table");
-                    return result;
-                }
-            }
-            for (const auto& column : alter.GetColumns()) {
-                const bool altersExistingColumn = table->GetColumnIdByNameSlow(column.GetName())
-                    != TTableInfo::InvalidColumnId;
-                if (column.HasDefaultFromLiteral() || column.HasDefaultFromSequence()
-                    || column.HasDefaultFromExpression() || column.HasEmptyDefault()
-                    || (column.HasSetNotNullInProgress() && column.GetSetNotNullInProgress())
-                    || (column.HasNotNull() && (column.GetNotNull() || altersExistingColumn)))
-                {
-                    result->SetError(NKikimrScheme::StatusPreconditionFailed,
-                        "Cannot alter column defaults or NOT NULL on replicated table");
-                    return result;
-                }
-            }
+        if ((hasLegacyReplicationStream && !CheckLegacyReplicationColumnChanges(*table, *alterData, alter, errStr))
+            || (hasSchemaReplicationStream && !CheckSchemaReplicationColumnChanges(*table, alter, errStr)))
+        {
+            result->SetError(NKikimrScheme::StatusPreconditionFailed, errStr);
+            return result;
         }
 
         TBindingsRoomsChanges bindingChanges;

@@ -125,20 +125,55 @@ bool AreExpressionDefaultsEqual(
     if (expected.HasDefaultFromExpression() != actual.HasDefaultFromExpression()) {
         return false;
     }
+
     if (!expected.HasDefaultFromExpression()) {
         return true;
     }
 
-    const auto& lhs = expected.GetDefaultFromExpression();
-    const auto& rhs = actual.GetDefaultFromExpression();
-    const auto& expectedDependencies = lhs.GetDependencyColumnNames();
-    const auto& actualDependencies = rhs.GetDependencyColumnNames();
-    return lhs.GetExprText() == rhs.GetExprText()
-        && lhs.GetExprTextVersion() == rhs.GetExprTextVersion()
-        && lhs.GetStored() == rhs.GetStored()
-        && lhs.GetWritable() == rhs.GetWritable()
+    const auto& expectedDefault = expected.GetDefaultFromExpression();
+    const auto& actualDefault = actual.GetDefaultFromExpression();
+    const auto& expectedDependencies = expectedDefault.GetDependencyColumnNames();
+    const auto& actualDependencies = actualDefault.GetDependencyColumnNames();
+
+    return expectedDefault.GetExprText() == actualDefault.GetExprText()
+        && expectedDefault.GetExprTextVersion() == actualDefault.GetExprTextVersion()
+        && expectedDefault.GetStored() == actualDefault.GetStored()
+        && expectedDefault.GetWritable() == actualDefault.GetWritable()
         && std::is_permutation(expectedDependencies.begin(), expectedDependencies.end(),
             actualDependencies.begin(), actualDependencies.end());
+}
+
+Ydb::Table::CreateTableRequest MakeCreateTableRequest(const NYdb::NTable::TTableDescription& description) {
+    Ydb::Table::CreateTableRequest scheme;
+    description.SerializeTo(scheme);
+
+    // Recover expression metadata omitted by SDK serialization.
+    const auto& source = NYdb::TProtoAccessor::GetProto(description);
+    THashMap<TStringBuf, const Ydb::Table::ColumnMeta*> defaults;
+    for (const auto& column : source.columns()) {
+        const bool hasExpression = column.has_default_from_expression() || column.has_generated_from_expression();
+        if (column.has_from_literal() || hasExpression) {
+            defaults.emplace(column.name(), &column);
+        }
+    }
+
+    for (auto& column : *scheme.mutable_columns()) {
+        const auto it = defaults.find(column.name());
+        if (it == defaults.end()) {
+            continue;
+        }
+
+        const auto& original = *it->second;
+        if (original.has_from_literal()) {
+            column.mutable_from_literal()->CopyFrom(original.from_literal());
+        } else if (original.has_default_from_expression()) {
+            column.mutable_default_from_expression()->CopyFrom(original.default_from_expression());
+        } else {
+            column.mutable_generated_from_expression()->CopyFrom(original.generated_from_expression());
+        }
+    }
+
+    return scheme;
 }
 
 bool IsImported(const NKikimrSchemeOp::TTableDescription& table) {
@@ -214,9 +249,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         YDB_LOG_TRACE("Get table profiles");
 
         using namespace NKikimrConsole;
-        auto ev = MakeHolder<TEvConfigsDispatcher::TEvGetConfigRequest>(TVector<ui32>{
-            (ui32)TConfigItem::TableProfilesConfigItem,
-        });
+        auto ev = MakeHolder<TEvConfigsDispatcher::TEvGetConfigRequest>((ui32)TConfigItem::TableProfilesConfigItem);
         Send(MakeConfigsDispatcherID(SelfId().NodeId()), std::move(ev), IEventHandle::FlagTrackDelivery);
 
         Become(&TThis::StateGetTableProfiles);
@@ -316,32 +349,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
                 << ", issue: " << result.GetIssues().ToOneLineString());
         }
 
-        Ydb::Table::CreateTableRequest scheme;
-        const auto description = result.GetTableDescription();
-        description.SerializeTo(scheme);
-
-        // Preserve the defaults carried by the source DescribeTable result.
-        const auto& source = NYdb::TProtoAccessor::GetProto(description);
-        THashMap<TStringBuf, const Ydb::Table::ColumnMeta*> defaults;
-        for (const auto& column : source.columns()) {
-            const bool hasExpression = column.has_default_from_expression() || column.has_generated_from_expression();
-            if (column.has_from_literal() || hasExpression) {
-                defaults.emplace(column.name(), &column);
-            }
-        }
-        for (auto& column : *scheme.mutable_columns()) {
-            if (const auto it = defaults.find(column.name()); it != defaults.end()) {
-                const auto& original = *it->second;
-                if (original.has_from_literal()) {
-                    column.mutable_from_literal()->CopyFrom(original.from_literal());
-                } else if (original.has_default_from_expression()) {
-                    column.mutable_default_from_expression()->CopyFrom(original.default_from_expression());
-                } else {
-                    column.mutable_generated_from_expression()->CopyFrom(original.generated_from_expression());
-                }
-            }
-        }
-
+        auto scheme = MakeCreateTableRequest(result.GetTableDescription());
         if (HasColumnExpressions(scheme.columns())) {
             return ValidateColumnExpressions(std::move(scheme));
         }

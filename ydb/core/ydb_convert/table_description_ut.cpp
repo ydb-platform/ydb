@@ -543,28 +543,31 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
         TString error;
         UNIT_ASSERT_C(FillColumnDescription(table, scheme.columns(), status, error, /*allowExpressions=*/true), error);
         UNIT_ASSERT_VALUES_EQUAL(table.ColumnsSize(), source.ColumnsSize());
-        for (ui32 i = 1; i < table.ColumnsSize(); ++i) {
-            const auto& expected = source.GetColumns(i).GetDefaultFromExpression();
-            const auto& actual = table.GetColumns(i).GetDefaultFromExpression();
+        const auto checkExpression = [](const auto& expected, const auto& actual) {
             UNIT_ASSERT_VALUES_EQUAL(actual.GetExprText(), expected.GetExprText());
             UNIT_ASSERT_VALUES_EQUAL(actual.GetStored(), expected.GetStored());
             UNIT_ASSERT_VALUES_EQUAL(actual.GetWritable(), expected.GetWritable());
             UNIT_ASSERT_VALUES_EQUAL(actual.GetExprTextVersion(), expected.GetExprTextVersion());
+        };
+
+        for (ui32 i = 1; i < table.ColumnsSize(); ++i) {
+            checkExpression(source.GetColumns(i).GetDefaultFromExpression(), table.GetColumns(i).GetDefaultFromExpression());
         }
 
         actorSystem.AppData.FeatureFlags.SetEnableNotNullColumns(false);
-        for (bool legacy : {true, false}) {
+        for (bool fullSchema : {true, false}) {
             NKikimrSchemeOp::TTableDescription expressions;
-            if (legacy) {
+            if (fullSchema) {
                 expressions.CopyFrom(table);
             }
             for (ui32 i : {1, 2, 3}) {
                 const auto& column = source.GetColumns(i);
-                auto& validated = legacy ? *expressions.MutableColumns(i) : *expressions.AddColumns();
+                auto& validated = fullSchema ? *expressions.MutableColumns(i) : *expressions.AddColumns();
                 validated.SetName(column.GetName());
                 validated.MutableDefaultFromExpression()->MutableDependencyColumnNames()->CopyFrom(
                     column.GetDefaultFromExpression().GetDependencyColumnNames());
             }
+
             NKikimrSchemeOp::TModifyScheme create;
             create.MutableCreateTable()->AddColumns()->SetName("stale");
             UNIT_ASSERT_C(FillTableDescription(create, scheme, TTableProfiles{}, status, error, false, &expressions), error);
@@ -575,10 +578,7 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
             for (ui32 i : {1, 2, 3}) {
                 const auto& expected = source.GetColumns(i).GetDefaultFromExpression();
                 const auto& actual = restored.GetColumns(i).GetDefaultFromExpression();
-                UNIT_ASSERT_VALUES_EQUAL(actual.GetExprText(), expected.GetExprText());
-                UNIT_ASSERT_VALUES_EQUAL(actual.GetWritable(), expected.GetWritable());
-                UNIT_ASSERT_VALUES_EQUAL(actual.GetStored(), expected.GetStored());
-                UNIT_ASSERT_VALUES_EQUAL(actual.GetExprTextVersion(), expected.GetExprTextVersion());
+                checkExpression(expected, actual);
                 UNIT_ASSERT_VALUES_EQUAL(actual.DependencyColumnNamesSize(), expected.DependencyColumnNamesSize());
                 if (i > 1) {
                     UNIT_ASSERT_VALUES_EQUAL(actual.GetDependencyColumnNames(0), "key");

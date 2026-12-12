@@ -309,6 +309,32 @@ class TestAsyncReplicationColumnExpressions(TestAsyncReplicationBase):
             with pytest.raises(ydb.issues.Error, match="(?i)used by generated column"):
                 cluster.query(f"ALTER TABLE `{table}` DROP COLUMN value")
 
+    def round_trip_s3_backup(self, cluster, source_path, restored_path):
+        bucket = f"expression-backup-{self.hash_short}"
+        s3 = boto3.client(
+            "s3", endpoint_url=os.environ["S3_ENDPOINT"],
+            aws_access_key_id="test", aws_secret_access_key="test", region_name="us-east-1",
+        )
+        s3.create_bucket(Bucket=bucket)
+
+        self.run_s3_operation(cluster, "export", bucket, source_path, "table")
+        data = s3.get_object(Bucket=bucket, Key="table/data_00.csv")["Body"].read().decode()
+        self.run_s3_operation(cluster, "import", bucket, "table", restored_path)
+        return data
+
+    def round_trip_nfs_backup(self, cluster, source_path, restored_path, tmp_path):
+        for operation, item in [
+            ("export", f"source={source_path},destination=table"),
+            ("import", f"source=table,destination={restored_path}"),
+        ]:
+            result = json.loads(self.run_cli(
+                cluster, operation, "nfs", "--fs-path", str(tmp_path),
+                "--item", item, "--format", "proto-json-base64",
+            ))
+            self.wait_for_operation(cluster, result["id"])
+
+        return (tmp_path / "table" / "data_00.csv").read_text()
+
     @pytest.mark.parametrize("expressions", ["d", "s", "v", "dvs"])
     @pytest.mark.parametrize("backend", ["s3", "nfs"])
     def test_backup_column_expressions(self, expressions, backend, tmp_path):
@@ -319,27 +345,12 @@ class TestAsyncReplicationColumnExpressions(TestAsyncReplicationBase):
         restored = f"{table}_restored"
         self.create_table_with_expressions(query, table, expressions)
 
+        source_path = f"{database}/{table}"
+        restored_path = f"{database}/{restored}"
         if backend == "s3":
-            bucket = f"expression-backup-{self.hash_short}"
-            s3 = boto3.client(
-                "s3", endpoint_url=os.environ["S3_ENDPOINT"],
-                aws_access_key_id="test", aws_secret_access_key="test", region_name="us-east-1",
-            )
-            s3.create_bucket(Bucket=bucket)
-            self.run_s3_operation(cluster, "export", bucket, f"{database}/{table}", "table")
-            data = s3.get_object(Bucket=bucket, Key="table/data_00.csv")["Body"].read().decode()
-            self.run_s3_operation(cluster, "import", bucket, "table", f"{database}/{restored}")
+            data = self.round_trip_s3_backup(cluster, source_path, restored_path)
         else:
-            for operation, item in [
-                ("export", f"source={database}/{table},destination=table"),
-                ("import", f"source=table,destination={database}/{restored}"),
-            ]:
-                result = json.loads(self.run_cli(
-                    cluster, operation, "nfs", "--fs-path", str(tmp_path),
-                    "--item", item, "--format", "proto-json-base64",
-                ))
-                self.wait_for_operation(cluster, result["id"])
-            data = (tmp_path / "table" / "data_00.csv").read_text()
+            data = self.round_trip_nfs_backup(cluster, source_path, restored_path, tmp_path)
 
         physical = [name for name in expressions if name != "v"]
         assert [tuple(map(int, row.split(","))) for row in data.splitlines()] == self.select_rows(query, table, physical)
@@ -357,6 +368,7 @@ class TestAsyncReplicationColumnExpressions(TestAsyncReplicationBase):
         table_path = f"{database}/{table}"
         source = Query.create(database, self.get_endpoint(self.clusters[0]))
         destination = Query.create(database, self.get_endpoint(self.clusters[1]))
+
         self.create_table_with_expressions(source, table, expressions)
         destination.query(f"""
             CREATE ASYNC REPLICATION `replication_{table}`
@@ -366,6 +378,7 @@ class TestAsyncReplicationColumnExpressions(TestAsyncReplicationBase):
                 INITIAL_SCAN = {str(initial_scan).upper()}
             )
         """)
+
         assert wait_for(lambda: DMLOperations(destination).table_exists(table), timeout_seconds=100)
         if not initial_scan:
             self.seed_destination_from_dump(table, table_path, source, destination)
@@ -376,8 +389,10 @@ class TestAsyncReplicationColumnExpressions(TestAsyncReplicationBase):
                             timeout_seconds=100)
 
         check_replica()
+
         if "v" in expressions:
             source.query(f"ALTER TABLE `{table}` ADD COLUMN extra Uint64")
+
         update = "value = 12, d = 99" if "d" in expressions else "value = 12"
         source.query(f"UPDATE `{table}` SET {update} WHERE key = 1")
         source.query(f"DELETE FROM `{table}` WHERE key = 2")

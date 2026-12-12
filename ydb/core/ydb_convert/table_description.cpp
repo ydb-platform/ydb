@@ -688,6 +688,47 @@ static void FillColumnDefaultLiteral(const Ydb::TypedValue& literal,
     }
 }
 
+static bool FillColumnDefault(const Ydb::Table::ColumnMeta& column, NKikimrSchemeOp::TColumnDescription& out,
+    Ydb::StatusIds::StatusCode& status, TString& error)
+{
+    switch (column.default_value_case()) {
+        case Ydb::Table::ColumnMeta::kFromLiteral:
+            FillColumnDefaultLiteral(column.from_literal(), out);
+            break;
+        case Ydb::Table::ColumnMeta::kFromSequence:
+            out.SetDefaultFromSequence(column.from_sequence().name());
+            break;
+        case Ydb::Table::ColumnMeta::kEmptyDefault:
+            out.SetEmptyDefault(google::protobuf::NullValue());
+            break;
+        case Ydb::Table::ColumnMeta::kDefaultFromExpression: {
+            auto& expression = *out.MutableDefaultFromExpression();
+            expression.SetExprText(column.default_from_expression().expression());
+            expression.SetWritable(true);
+            expression.SetStored(true);
+            break;
+        }
+        case Ydb::Table::ColumnMeta::kGeneratedFromExpression: {
+            const auto& generated = column.generated_from_expression();
+            using TGenerated = Ydb::Table::GeneratedExpression;
+            if (generated.mode() != TGenerated::MODE_STORED && generated.mode() != TGenerated::MODE_VIRTUAL) {
+                status = Ydb::StatusIds::BAD_REQUEST;
+                error = "Invalid generated column mode for column: " + column.name();
+                return false;
+            }
+            auto& expression = *out.MutableDefaultFromExpression();
+            expression.SetExprText(generated.expression());
+            expression.SetWritable(false);
+            expression.SetStored(generated.mode() == TGenerated::MODE_STORED);
+            break;
+        }
+        default:
+            break;
+    }
+
+    return true;
+}
+
 static bool CheckColumnExpressionSupport(const Ydb::Table::ColumnMeta& column,
     Ydb::StatusIds::StatusCode& status, TString& error)
 {
@@ -1624,13 +1665,13 @@ static bool FillColumnDescription(NKikimrSchemeOp::TTableDescription& out,
     const google::protobuf::RepeatedPtrField<Ydb::Table::ColumnMeta>& in,
     Ydb::StatusIds::StatusCode& status, TString& error, bool allowExpressions, bool checkNotNullFeature)
 {
-
     for (const auto& column : in) {
         if (!allowExpressions && !CheckColumnExpressionSupport(column, status, error)) {
             return false;
         }
         NKikimrSchemeOp::TColumnDescription* cd = out.AddColumns();
         cd->SetName(column.name());
+
         bool notOptional = !column.type().has_optional_type();
         if (!column.has_not_null()) {
             if (!column.type().has_pg_type()) {
@@ -1644,6 +1685,7 @@ static bool FillColumnDescription(NKikimrSchemeOp::TTableDescription& out,
             }
             cd->SetNotNull(column.not_null());
         }
+
         if (checkNotNullFeature && cd->GetNotNull() && !AppData()->FeatureFlags.GetEnableNotNullColumns()) {
             status = Ydb::StatusIds::UNSUPPORTED;
             error = "Not null columns feature is not supported yet";
@@ -1671,42 +1713,8 @@ static bool FillColumnDescription(NKikimrSchemeOp::TTableDescription& out,
             return false;
         }
 
-        switch (column.default_value_case()) {
-            case Ydb::Table::ColumnMeta::kFromLiteral: {
-                FillColumnDefaultLiteral(column.from_literal(), *cd);
-                break;
-            }
-            case Ydb::Table::ColumnMeta::kFromSequence: {
-                auto fromSequence = cd->MutableDefaultFromSequence();
-                *fromSequence = column.from_sequence().name();
-                break;
-            }
-            case Ydb::Table::ColumnMeta::kEmptyDefault: {
-                cd->SetEmptyDefault(google::protobuf::NullValue());
-                break;
-            }
-            case Ydb::Table::ColumnMeta::kDefaultFromExpression: {
-                auto& expression = *cd->MutableDefaultFromExpression();
-                expression.SetExprText(column.default_from_expression().expression());
-                expression.SetWritable(true);
-                expression.SetStored(true);
-                break;
-            }
-            case Ydb::Table::ColumnMeta::kGeneratedFromExpression: {
-                const auto& generated = column.generated_from_expression();
-                using TGenerated = Ydb::Table::GeneratedExpression;
-                if (generated.mode() != TGenerated::MODE_STORED && generated.mode() != TGenerated::MODE_VIRTUAL) {
-                    status = Ydb::StatusIds::BAD_REQUEST;
-                    error = "Invalid generated column mode for column: " + column.name();
-                    return false;
-                }
-                auto& expression = *cd->MutableDefaultFromExpression();
-                expression.SetExprText(generated.expression());
-                expression.SetWritable(false);
-                expression.SetStored(generated.mode() == TGenerated::MODE_STORED);
-                break;
-            }
-            default: break;
+        if (!FillColumnDefault(column, *cd, status, error)) {
+            return false;
         }
     }
 
@@ -3623,6 +3631,35 @@ void FillMetricsSettings(Ydb::Table::CreateTableRequest& out,
     FillMetricsSettingsImpl(out, in);
 }
 
+static bool CopyValidatedExpressionDependencies(NKikimrSchemeOp::TTableDescription& table,
+    const NKikimrSchemeOp::TTableDescription& validatedSchema, Ydb::StatusIds::StatusCode& status, TString& error)
+{
+    THashMap<TStringBuf, const NKikimrSchemeOp::TDefaultExpressionColumnDescription*> expressions;
+    for (const auto& column : validatedSchema.GetColumns()) {
+        if (column.HasDefaultFromExpression()) {
+            expressions.emplace(column.GetName(), &column.GetDefaultFromExpression());
+        }
+    }
+
+    for (auto& column : *table.MutableColumns()) {
+        if (!column.HasDefaultFromExpression()) {
+            continue;
+        }
+
+        const auto expression = expressions.find(column.GetName());
+        if (expression == expressions.end()) {
+            status = Ydb::StatusIds::BAD_REQUEST;
+            error = "Missing validated expression for column: " + column.GetName();
+            return false;
+        }
+
+        column.MutableDefaultFromExpression()->MutableDependencyColumnNames()->CopyFrom(
+            expression->second->GetDependencyColumnNames());
+    }
+
+    return true;
+}
+
 bool FillTableDescription(NKikimrSchemeOp::TModifyScheme& out,
         const Ydb::Table::CreateTableRequest& in, const TTableProfiles& profiles,
         Ydb::StatusIds::StatusCode& status, TString& error, bool indexedTable,
@@ -3635,35 +3672,19 @@ bool FillTableDescription(NKikimrSchemeOp::TModifyScheme& out,
         tableDesc = out.MutableCreateTable();
     }
 
-    if (validatedColumnSchema) {
+    const bool hasValidatedColumns = validatedColumnSchema != nullptr;
+    if (hasValidatedColumns) {
         tableDesc->MutableColumns()->Clear();
     }
-    // Feature checks ran when the source columns were first converted for validation.
+
+    // Validated columns have already passed the feature checks.
     if (!FillColumnDescription(*tableDesc, in.columns(), status, error,
-            /*allowExpressions=*/validatedColumnSchema != nullptr, /*checkNotNullFeature=*/validatedColumnSchema == nullptr)) {
+            /*allowExpressions=*/hasValidatedColumns, /*checkNotNullFeature=*/!hasValidatedColumns)) {
         return false;
     }
-    if (validatedColumnSchema) {
-        // Both the full and compact validation records supply the derived dependencies.
-        THashMap<TStringBuf, const NKikimrSchemeOp::TDefaultExpressionColumnDescription*> expressions;
-        for (const auto& column : validatedColumnSchema->GetColumns()) {
-            if (column.HasDefaultFromExpression()) {
-                expressions.emplace(column.GetName(), &column.GetDefaultFromExpression());
-            }
-        }
-        for (auto& column : *tableDesc->MutableColumns()) {
-            if (!column.HasDefaultFromExpression()) {
-                continue;
-            }
-            const auto expression = expressions.find(column.GetName());
-            if (expression == expressions.end()) {
-                status = Ydb::StatusIds::BAD_REQUEST;
-                error = "Missing validated expression for column: " + column.GetName();
-                return false;
-            }
-            column.MutableDefaultFromExpression()->MutableDependencyColumnNames()->CopyFrom(
-                expression->second->GetDependencyColumnNames());
-        }
+
+    if (validatedColumnSchema && !CopyValidatedExpressionDependencies(*tableDesc, *validatedColumnSchema, status, error)) {
+        return false;
     }
 
     tableDesc->MutableKeyColumnNames()->CopyFrom(in.primary_key());

@@ -4759,6 +4759,32 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             TTableReplicationConfig::IMPORTING);
     }
 
+    TTestDataWithScheme ColumnExpressionLookupBackup() {
+        return TTestDataWithScheme(R"pb(
+            columns {
+                name: "key"
+                type { optional_type { item { type_id: UINT64 } } }
+            }
+            columns {
+                name: "value"
+                type { optional_type { item { type_id: UINT64 } } }
+                default_from_expression { expression: "RandomNumber(1)" }
+            }
+            primary_key: "key"
+        )pb", {TTestData("1,42\n", "")});
+    }
+
+    void RollbackImplicitDirectory(TTestBasicRuntime& runtime, ui64 txId, const TString& database) {
+        // The failed proposal rolls back the implicit directory and replaces the database path.
+        TestCreateTable(runtime, txId, database, R"pb(
+            Name: "RolledBack/Table"
+            IsBackup: true
+            Columns { Name: "key" Type: "Uint64" }
+            KeyColumnNames: "key"
+        )pb", {{NKikimrScheme::StatusInvalidParameter, "explicit 'IsBackup' property"}});
+        TestLs(runtime, database + "/RolledBack", false, NLs::PathNotExist);
+    }
+
     Y_UNIT_TEST_FLAGS(ImportColumnExpressionValidationUsesDestinationDatabase, DropDatabase, Reboot) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
@@ -4773,25 +4799,13 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         )pb");
         env.TestWaitNotification(runtime, txId);
 
-        const TTestDataWithScheme backup(R"pb(
-            columns {
-                name: "key"
-                type { optional_type { item { type_id: UINT64 } } }
-            }
-            columns {
-                name: "value"
-                type { optional_type { item { type_id: UINT64 } } }
-                default_from_expression { expression: "RandomNumber(1)" }
-            }
-            primary_key: "key"
-        )pb", {TTestData("1,42\n", "")});
         TPortManager portManager;
         const ui16 port = portManager.GetPort();
-        TS3Mock s3Mock(ConvertTestData(backup), TS3Mock::TSettings(port));
+        TS3Mock s3Mock(ConvertTestData(ColumnExpressionLookupBackup()), TS3Mock::TSettings(port));
         UNIT_ASSERT(s3Mock.Start());
 
         using TNavigate = NSchemeCache::TSchemeCacheNavigate;
-        // This fixture has no local KQP service, so validation needs to resolve the database's compute nodes.
+        // This fixture discovers compute nodes through SchemeCache.
         TBlockEvents<TEvTxProxySchemeCache::TEvNavigateKeySet> lookups(runtime, [](const auto& ev) {
             const auto& entries = ev->Get()->Request->ResultSet;
             return entries.size() == 1 && entries.front().Operation == TNavigate::OpPath
@@ -4816,23 +4830,18 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         const auto validator = lookups.front()->Sender;
 
         if constexpr (DropDatabase) {
-            // Rolling back the implicit directory replaces the database path element.
-            TestCreateTable(runtime, ++txId, database, R"pb(
-                Name: "RolledBack/Table"
-                IsBackup: true
-                Columns { Name: "key" Type: "Uint64" }
-                KeyColumnNames: "key"
-            )pb", {{NKikimrScheme::StatusInvalidParameter, "explicit 'IsBackup' property"}});
-            TestLs(runtime, database + "/RolledBack", false, NLs::PathNotExist);
+            RollbackImplicitDirectory(runtime, ++txId, database);
 
             TestDropSubDomain(runtime, ++txId, "/MyRoot", "Tenant");
             env.TestWaitNotification(runtime, txId);
             TestLs(runtime, database, false, NLs::PathNotExist);
         }
+
         if constexpr (Reboot) {
             lookups.clear();
             RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
         }
+
         if constexpr (DropDatabase) {
             if constexpr (!Reboot) {
                 runtime.Send(new IEventHandle(validator, runtime.AllocateEdgeActor(), new TEvents::TEvWakeup()));
@@ -4841,6 +4850,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             TestGetImport(runtime, importId, "", Ydb::StatusIds::CANCELLED);
             return;
         }
+
         if constexpr (Reboot) {
             waitForDatabaseLookup();
         }

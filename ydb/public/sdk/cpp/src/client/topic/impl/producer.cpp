@@ -552,11 +552,17 @@ void TProducer::TEventsWorker::HandleSessionClosedEvent(TSessionClosedEvent&& ev
     }
 
     if (IsInactivePartitionError(event.GetStatus(), event.GetIssues())) {
+        if (Producer->WriterMetrics) {
+            Producer->WriterMetrics->RecordSessionError(ESessionErrorRetryDecision::Retry, event.GetStatus());
+        }
         Producer->HandleAutoPartitioning(partition);
         return;
     }
 
     if (!CloseEvent.has_value()) {
+        if (Producer->WriterMetrics) {
+            Producer->WriterMetrics->RecordSessionError(ESessionErrorRetryDecision::Stop, event.GetStatus());
+        }
         CloseEvent = std::move(event);
     }
     Producer->NonBlockingClose();
@@ -744,6 +750,9 @@ bool TProducer::TEventsWorker::TransferEventsToOutputQueue() {
             }
         }
         Producer->MessagesWritten++;
+        if (Producer->WriterMetrics) {
+            Producer->WriterMetrics->OnCompleted(messagesWorker->GetFrontInFlightMessage().FirstHandOffAt);
+        }
         messagesWorker->HandleAck();
     };
 
@@ -958,6 +967,7 @@ TProducer::WrappedWriteSessionPtr TProducer::TSessionsWorker::CreateWriteSession
     TWriteSessionSettings alteredSettings = Producer->Settings;
 
     alteredSettings
+        .WriterName({})
         .ProducerId(producerId)
         .MessageGroupId(producerId)
         .MaxMemoryUsage(std::numeric_limits<std::uint64_t>::max())
@@ -1259,6 +1269,9 @@ void TProducer::TMessagesWorker::DoWork() {
                 }
 
                 Producer->Metrics.AddWriteLag((TInstant::Now() - head->CreateTimestamp.value_or(TInstant::Now())).MilliSeconds());
+                if (Producer->WriterMetrics) {
+                    Producer->WriterMetrics->OnHandOff(head->FirstHandOffAt);
+                }
                 head->Sent = true;
                 messages.pop_front();
             }
@@ -1641,6 +1654,13 @@ TProducer::TProducer(
         ythrow TContractViolation("Producer is not supported for federation");
     }
 
+    if (auto registry = Connections->GetExternalMetricRegistry();
+        registry && !Settings.WriterName_.empty() && !WriterNameLease.TryAcquire(registry.get(), Settings.WriterName_))
+    {
+        ythrow TContractViolation("Writer name '" + Settings.WriterName_ + "' is already in use for this metric registry");
+    }
+    WriterMetrics = TWriterMetrics::Create(Connections, Settings, Settings.MaxMemoryUsage_ / 2);
+
     TDescribeTopicSettings describeTopicSettings;
     auto topicConfig = DescribeTopicWithRetries(client.get(), settings.Path_, describeTopicSettings, DbDriverState, LogPrefix());
     auto partitions = topicConfig.GetTopicDescription().GetPartitions();
@@ -1802,6 +1822,10 @@ TCloseResult TProducer::Close(TDuration closeTimeout) {
     ShutdownFuture.Wait(CloseDeadline);
     RunUserEventLoop();
     Done.store(true);
+    WriterNameLease.Release();
+    if (WriterMetrics) {
+        WriterMetrics->OnClosed();
+    }
     WakeMainWorkerThread();
 
     {
@@ -1825,6 +1849,10 @@ TCloseResult TProducer::Close(TDuration closeTimeout) {
 void TProducer::NonBlockingClose() {
     Closed.store(true);
     Done.store(true);
+    WriterNameLease.Release();
+    if (WriterMetrics) {
+        WriterMetrics->OnClosed();
+    }
     WakeMainWorkerThread();
 }
 
@@ -2067,6 +2095,9 @@ void TProducer::ReserveMemory(std::uint64_t size) {
 void TProducer::ReleaseReservedMemory(std::uint64_t size) {
     const auto previous = ReservedMemory.fetch_sub(size, std::memory_order_acq_rel);
     Y_ABORT_UNLESS(size <= previous, "ReservedMemory is less than the released message size");
+    if (WriterMetrics) {
+        WriterMetrics->AddBufferUsed(-static_cast<std::int64_t>(size));
+    }
 }
 
 std::optional<TWriteResult> TProducer::ReserveMemoryForWrite(std::uint64_t size, bool checkMemory) {
@@ -2078,6 +2109,9 @@ std::optional<TWriteResult> TProducer::ReserveMemoryForWrite(std::uint64_t size,
         }
     } else {
         ReserveMemory(size);
+    }
+    if (WriterMetrics) {
+        WriterMetrics->AddBufferUsed(static_cast<std::int64_t>(size));
     }
 
     return std::nullopt;
@@ -2133,6 +2167,9 @@ TWriteResult TProducer::WriteToExplicitPartition(
             return *error;
         }
 
+        if (WriterMetrics) {
+            WriterMetrics->OnAccepted(message);
+        }
         Metrics.IncIncomingMessages();
         MessagesWorker->AddMessage(std::string{}, std::string{}, std::move(message), partition);
         RunUserEventLoop();
@@ -2362,6 +2399,9 @@ TWriteResult TProducer::WriteInternal(TWriteMessage& message, bool checkMemory) 
             return *error;
         }
 
+        if (WriterMetrics) {
+            WriterMetrics->OnAccepted(message);
+        }
         try {
             ClientRequests.Enqueue(TClientRequest(TMessageInfo(std::move(message))));
         } catch (...) {
@@ -2385,6 +2425,9 @@ TWriteResult TProducer::Write(TWriteMessage&& message) {
     auto sleepTimeMs = DEFAULT_START_BLOCK_TIMEOUT;
     for (;;) {
         auto result = WriteInternal(message, true);
+        if (WriterMetrics) {
+            WriterMetrics->OnBufferWaited(result.IsQueued(), Settings.MaxBlockTimeout_ - remainingTimeout);
+        }
         if (!result.IsTimeout() || remainingTimeout == TDuration::Zero()) {
             return result;
         }

@@ -21,6 +21,7 @@ PEERDIR(
 
     yql/essentials/minikql
     yql/essentials/minikql/dom
+    yql/essentials/public/purecalc/interface
     yql/essentials/providers/common/schema
 )
 

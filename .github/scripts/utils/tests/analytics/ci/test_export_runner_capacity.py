@@ -31,6 +31,7 @@ from github_actions.export_runner_capacity import (
     is_ghrun,
     is_github_hosted_job,
     job_footprint,
+    collect_open_jobs,
     list_workflow_runs,
     load_label_footprints,
     pull_info,
@@ -474,6 +475,25 @@ class SnapshotRowsTest(unittest.TestCase):
 
         with self.assertRaises(IncompleteGitHubJobs):
             list_workflow_runs("ydb-platform", "ydb", "queued", per_page=1, max_pages=2, fetcher=fetcher)
+
+    def test_collect_open_jobs_keeps_newest_attempt(self):
+        older = {"id": 7, "run_attempt": 1, "event": "push", "name": "PR-check", "pull_requests": []}
+        newer = {"id": 7, "run_attempt": 2, "event": "push", "name": "PR-check", "pull_requests": []}
+        jobs = [{"id": 70, "status": "queued", "name": "build"}]
+        with mock.patch(
+            "github_actions.export_runner_capacity.list_workflow_runs",
+            side_effect=lambda _o, _r, status, **_k: [older] if status == "in_progress" else [newer],
+        ), mock.patch(
+            "github_actions.export_runner_capacity.list_run_jobs",
+            return_value=jobs,
+        ) as list_jobs, mock.patch(
+            "github_actions.export_runner_capacity.enrich_run_pull",
+            side_effect=lambda _o, _r, value: value,
+        ):
+            pairs = collect_open_jobs("ydb-platform", "ydb")
+        self.assertEqual(len(pairs), 1)
+        self.assertEqual(pairs[0][0]["run_attempt"], 2)
+        list_jobs.assert_called_once_with("ydb-platform", "ydb", 7)
 
     def test_github_failure_marks_runners_unknown_and_skips_queue(self):
         instances = [vm("ghrun-a", 64, 256, "2026-10-02T14:23:23Z", {"ghrun": "ghrun-a"})]

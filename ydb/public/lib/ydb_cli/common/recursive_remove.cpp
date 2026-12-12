@@ -1,6 +1,7 @@
 #include "interactive.h"
 #include "recursive_remove.h"
 
+#include <ydb/library/sql_identifier/sql_identifier.h>
 #include <ydb/public/lib/ydb_cli/common/recursive_list.h>
 #include <ydb/public/lib/ydb_cli/common/retry_func.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/coordination/coordination.h>
@@ -45,7 +46,7 @@ TStatus DropSchemeObject(const TString& objectType, NQuery::TQueryClient& client
             .RequestType(settings.RequestType_)
             .Header(settings.Header_)
             .ClientTimeout(settings.ClientTimeout_);
-        const auto query = TStringBuilder() << "DROP " << objectType << " `" << path << "`";
+        const auto query = TStringBuilder() << "DROP " << objectType << ' ' << NKikimr::QuoteYqlIdentifier(path);
         return session.ExecuteQuery(query, NQuery::TTxControl::NoTx(), executionSettings).ExtractValueSync();
     });
 }
@@ -56,7 +57,8 @@ TStatus RemoveThrowQuery(const TString& entry, TTableClient& client, const TStri
         auto execSettings = TExecSchemeQuerySettings().UseClientTimeoutForOperation(settings.UseClientTimeoutForOperation_)
             .ClientTimeout(settings.ClientTimeout_).OperationTimeout(settings.OperationTimeout_).CancelAfter(settings.CancelAfter_)
             .Header(settings.Header_).ReportCostInfo(settings.ReportCostInfo_).RequestType(settings.RequestType_).TraceId(settings.TraceId_);
-        return session.ExecuteSchemeQuery("DROP " + entry + " `" + path + "`", execSettings).ExtractValueSync();
+        const auto query = TStringBuilder() << "DROP " << entry << ' ' << NKikimr::QuoteYqlIdentifier(path);
+        return session.ExecuteSchemeQuery(query, execSettings).ExtractValueSync();
     });
 }
 

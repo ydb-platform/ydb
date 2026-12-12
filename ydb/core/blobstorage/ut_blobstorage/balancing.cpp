@@ -1,9 +1,14 @@
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
+#include <ydb/core/blobstorage/vdisk/huge/blobstorage_hullhuge.h>
 #include <ydb/core/blobstorage/vdisk/repl/blobstorage_replbroker.h>
 #include <ydb/core/util/random.h>
+#include <ydb/library/testlib/helpers.h>
 
 #include <library/cpp/iterator/enumerate.h>
 
+#include <array>
+#include <map>
+#include <set>
 
 
 using TPartsLocations = TVector<TVector<ui8>>;
@@ -468,6 +473,134 @@ struct TTwoPartsOnOneNodeTest {
 
 
 Y_UNIT_TEST_SUITE(VDiskBalancing) {
+
+    Y_UNIT_TEST_TWIN(CompactionKeepsHandoffDeletionWithItsKey, planned) {
+        std::set<TLogoBlobID> confirmed;
+        std::multiset<TDiskPart> releasedSlots;
+        bool releasedLogoBlobsLease = false;
+        TFeatureFlags flags;
+        flags.SetEnableVDiskPlannedCompaction(planned);
+        TEnvironmentSetup env({
+            .NodeCount = 8,
+            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+            .ConfigPreprocessor = [](ui32, TNodeWardenConfig& config) {
+                auto* balancing = config.BlobStorageConfig->MutableVDiskBalancingConfig();
+                balancing->SetEnableDelete(true);
+                balancing->SetSecondsToSleepIfNothingToDo(1);
+            },
+            .FeatureFlags = flags,
+        });
+        env.CreateBoxAndPool(1, 1);
+        const auto info = env.GetGroupInfo(env.GetGroups().front());
+        const auto handoff = info->GetVDiskId(0);
+        const auto actorId = info->GetActorId(handoff);
+
+        std::array<TLogoBlobID, 3> ids;
+        ui32 step = 0;
+        for (auto& id : ids) {
+            do {
+                UNIT_ASSERT_LT(step, 1000);
+                id = TLogoBlobID(1, 1, ++step, 0, 4_MB, 0);
+            } while (info->GetVDiskInSubgroup(info->Type.TotalPartCount(), id.Hash()) != handoff);
+        }
+        const auto& [a, b, c] = ids;
+        std::map<TLogoBlobID, TString> handoffData;
+        for (const auto& id : ids) {
+            TDataPartSet parts;
+            info->Type.SplitData(TErasureType::CrcModeNone, TString(id.BlobSize(), char(id.Step())), parts);
+            for (ui32 i = 0; i < info->Type.TotalPartCount(); ++i) {
+                const auto disk = i ? info->GetVDiskInSubgroup(i, id.Hash()) : handoff;
+                env.PutBlob(disk, TLogoBlobID(id, i + 1), parts.Parts[i].OwnedString.ConvertToString());
+            }
+            handoffData.emplace(id, parts.Parts.front().OwnedString.ConvertToString());
+        }
+        env.CompactVDisk(actorId, /*freshOnly=*/true);
+
+        using TLayout = TEvBlobStorage::TEvCaptureVDiskLayoutResult;
+        auto hugeRecords = [&] {
+            std::map<TLogoBlobID, TLayout::TLayoutRecord> records;
+            auto layout = env.SyncQuery<TLayout, TEvBlobStorage::TEvCaptureVDiskLayout>(actorId);
+            for (const auto& item : layout->Layout) {
+                if (item.RecordType == TLayout::ERecordType::HugeBlob && item.BlobId.TabletID() == a.TabletID()) {
+                    UNIT_ASSERT(records.emplace(item.BlobId, item).second);
+                }
+            }
+            return records;
+        };
+        UNIT_ASSERT_VALUES_EQUAL(hugeRecords().size(), ids.size());
+
+        env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->Recipient.NodeId() == actorId.NodeId()) {
+                switch (ev->GetTypeRewrite()) {
+                    case TEvBlobStorage::EvDelLogoBlobDataSyncLogResult:
+                        confirmed.insert(ev->Get<TEvDelLogoBlobDataSyncLogResult>()->Id);
+                        break;
+                    case TEvBlobStorage::EvHullFreeHugeSlots: {
+                        const auto& parts = ev->Get<TEvHullFreeHugeSlots>()->HugeBlobs;
+                        releasedSlots.insert(parts.begin(), parts.end());
+                        break;
+                    }
+                    case TEvBlobStorage::EvCompactionBidder: {
+                        const auto* msg = ev->Get<NPDisk::TEvCompactionBidder>();
+                        if (msg->Kind == NPDisk::TEvCompactionBidder::EKind::Release &&
+                                msg->BidderId == static_cast<ui32>(EHullDbType::LogoBlobs)) {
+                            releasedLogoBlobsLease = true;
+                        }
+                        break;
+                    }
+                }
+            }
+            return true;
+        };
+        // Only A and C have a copy on the main VDisk that the balancer can confirm.
+        for (const auto& id : {a, c}) {
+            env.PutBlob(info->GetVDiskInSubgroup(0, id.Hash()), TLogoBlobID(id, 1), handoffData.at(id));
+        }
+        const auto markerDeadline = env.Now() + TDuration::Minutes(5);
+        env.Runtime->Sim([&] { return env.Now() < markerDeadline && !(confirmed.contains(a) && confirmed.contains(c)); });
+        UNIT_ASSERT(confirmed.contains(a) && confirmed.contains(c));
+        UNIT_ASSERT(!confirmed.contains(b));
+        env.CompactVDisk(actorId, /*freshOnly=*/true);
+
+        const auto before = hugeRecords();
+        const ui64 inputSst = before.at(a).SstId;
+        UNIT_ASSERT(inputSst);
+        std::set<TDiskPart> slots;
+        for (const auto& id : ids) {
+            const auto& record = before.at(id);
+            UNIT_ASSERT_VALUES_EQUAL(record.SstId, inputSst);
+            UNIT_ASSERT(slots.insert(record.Location).second);
+            UNIT_ASSERT(!releasedSlots.contains(record.Location));
+        }
+
+        if (planned) {
+            const auto [nodeId, pdiskId, slotId] = DecomposeVDiskServiceId(actorId);
+            env.SetIcbControl(nodeId, "VDiskControls.HullCompEmergencyEnableAtColor", NKikimrBlobStorage::TPDiskSpaceColor::RED);
+            env.PDiskMockStates.at({nodeId, pdiskId})->SetStatusFlags(NKikimrBlobStorage::TPDiskSpaceColor::YELLOW);
+        }
+        env.WithQueueId(handoff, NKikimrBlobStorage::PutTabletLog, [&](TActorId queue) {
+            auto res = env.SyncQuery<TEvBlobStorage::TEvVCollectGarbageResult, TEvBlobStorage::TEvVCollectGarbage>(
+                queue, a.TabletID(), a.Generation(), 1, a.Channel(), true, a.Generation(), a.Step(), /*hard=*/true,
+                nullptr, nullptr, handoff, TInstant::Max());
+            UNIT_ASSERT_VALUES_EQUAL(res->Record.GetStatus(), NKikimrProto::OK);
+        });
+        env.SyncQuery<TEvCompactVDiskResult, TEvCompactVDisk>(actorId, Mask(EHullDbType::LogoBlobs),
+            TEvCompactVDisk::EMode::FULL, THashSet<ui64>{inputSst});
+
+        env.CheckBlob(actorId, handoff, TLogoBlobID(b, 1), handoffData.at(b));
+        const auto after = hugeRecords();
+        UNIT_ASSERT_VALUES_EQUAL(after.size(), 1);
+        UNIT_ASSERT_EQUAL(after.at(b).Location, before.at(b).Location);
+        UNIT_ASSERT_UNEQUAL(after.at(b).SstId, inputSst);
+        // The huge keeper receives the committed releases once earlier Hull snapshots are gone.
+        const auto releaseDeadline = env.Now() + TDuration::Minutes(5);
+        env.Runtime->Sim([&] { return env.Now() < releaseDeadline && !releasedSlots.contains(before.at(c).Location); });
+        UNIT_ASSERT_VALUES_EQUAL(releasedSlots.count(before.at(a).Location), 1);
+        UNIT_ASSERT_VALUES_EQUAL(releasedSlots.count(before.at(b).Location), 0);
+        UNIT_ASSERT_VALUES_EQUAL(releasedSlots.count(before.at(c).Location), 1);
+        UNIT_ASSERT_VALUES_EQUAL(releasedLogoBlobsLease, planned);
+        env.Runtime->FilterFunction = {};
+    }
 
     Y_UNIT_TEST(WaitsForDurabilityReplication) {
         TEnvironmentSetup env({

@@ -4553,6 +4553,46 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         CheckSourceDropIndex(NKikimrSchemeOp::EIndexTypeGlobal, true, false, true);
     }
 
+    Y_UNIT_TEST_TWIN(ShouldStopIndexedTableWorkersWhenOneOfItsTargetsFailsWithRowConsistency, IndexFails) {
+        // given
+        TFeatureFlags flags;
+        flags.SetEnableChangefeedsOnIndexTables(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(false);
+        TEnv env(flags);
+        const auto info = StartReplication(env, 1, "root@builtin", false, true);
+        std::optional<TWorkerId> base;
+        std::optional<TWorkerId> index;
+        for (ui32 i = 0; i < 2; ++i) {
+            const auto run = env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+            const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
+            if (TString(run->Get()->Record.GetCommand().GetRemoteTopicReader().GetTopicPath()).Contains("/by_value/")) {
+                index = worker;
+            } else {
+                base = worker;
+            }
+        }
+        UNIT_ASSERT(base && index);
+        const auto failed = IndexFails ? *index : *base;
+        const auto other = IndexFails ? *base : *index;
+        const auto failedSibling = RegisterSecondWorkerAndCompleteSet(env, info.ControllerId, failed);
+
+        // when
+        env.SendAsync(info.ControllerId, new TEvService::TEvWorkerStatus(failed,
+            NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED,
+            NKikimrReplication::TEvWorkerStatus::REASON_ERROR, "topic not found"));
+
+        // then
+        THashSet<TWorkerId> stopped;
+        for (ui32 i = 0; i < 2; ++i) {
+            const auto stop = env.GetRuntime().GrabEdgeEvent<TEvService::TEvStopWorker>(
+                env.GetSender(), TDuration::Seconds(30));
+            UNIT_ASSERT_C(stop, "Only " << stopped.size() << " workers of the table were stopped");
+            stopped.insert(TWorkerId::Parse(stop->Get()->Record.GetWorker()));
+        }
+        UNIT_ASSERT(stopped.contains(other));
+        UNIT_ASSERT(stopped.contains(failedSibling));
+    }
+
     Y_UNIT_TEST(IndexRetryPolicySurvivesControllerRestartAndFlagChange) {
         for (const bool schemaChanges : {false, true}) {
             TFeatureFlags flags;

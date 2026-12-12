@@ -15,6 +15,7 @@ class TController::TTxWorkerError: public TTxBase {
     bool HoldWorker = false;
     static constexpr TDuration HeldRecheckDelay = TDuration::Seconds(5);
     bool StopReplicationWorkers = false;
+    THashSet<ui64> IndexedTableTargets;
 
 public:
     explicit TTxWorkerError(TController* self, const TWorkerId& id, const TString& error, bool sourceOffsetMismatch, TMaybe<ui64> sourceCommittedOffset)
@@ -118,6 +119,21 @@ public:
             {"error", Error});
 
         StopReplicationWorkers = replication->GetConfig().HasTransferSpecific();
+        const auto* table = target->GetKind() == TReplication::ETargetKind::IndexTable
+            ? replication->FindBaseTableTarget(*target)
+            : target;
+        if (table && table->GetKind() == TReplication::ETargetKind::Table
+            && !replication->GetConfig().GetConsistencySettings().HasGlobal())
+        {
+            for (const auto* sibling : replication->GetTargets()) {
+                if (replication->FindBaseTableTarget(*sibling) == table) {
+                    IndexedTableTargets.insert(sibling->GetId());
+                }
+            }
+            if (IndexedTableTargets) {
+                IndexedTableTargets.insert(table->GetId());
+            }
+        }
         target->SetDstState(TReplication::EDstState::Error);
         target->SetIssue(Error);
 
@@ -188,6 +204,18 @@ public:
                 } else {
                     Self->StopQueue.emplace(id, worker.GetSession());
                 }
+            }
+            Self->ScheduleProcessQueues();
+        }
+
+        if (IndexedTableTargets) {
+            for (const auto& [id, worker] : Self->Workers) {
+                if (id == WorkerId || id.ReplicationId() != WorkerId.ReplicationId()
+                    || !IndexedTableTargets.contains(id.TargetId()) || !worker.HasSession())
+                {
+                    continue;
+                }
+                Self->StopQueue.emplace(id, worker.GetSession());
             }
             Self->ScheduleProcessQueues();
         }

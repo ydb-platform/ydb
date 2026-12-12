@@ -11,6 +11,8 @@
 
 #include <yt/yt/core/misc/protobuf_helpers.h>
 
+#include <yt/yt/core/yson/public.h>
+
 namespace NYT::NChunkClient {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -160,6 +162,10 @@ struct TChunkIdWithIndex
     void Save(TStreamSaveContext& context) const;
     void Load(TStreamLoadContext& context);
 };
+
+void Serialize(
+    const TChunkIdWithIndex& chunk,
+    NYson::IYsonConsumer* consumer);
 
 ////////////////////////////////////////////////////////////////////////////////
 

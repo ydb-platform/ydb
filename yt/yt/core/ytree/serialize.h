@@ -6,9 +6,10 @@
 
 #include <yt/yt/core/yson/producer.h>
 
+#include <yt/yt/core/misc/fenwick_tree.h>
 #include <yt/yt/core/misc/guid.h>
-#include <library/cpp/yt/mpl/concepts.h>
-#include <library/cpp/yt/mpl/type_traits.h>
+#include <yt/yt/core/misc/indexed_vector.h>
+#include <yt/yt/core/misc/maybe_inf.h>
 #include <yt/yt/core/misc/statistic_path.h>
 
 #include <yt/yt/core/yson/writer.h>
@@ -18,7 +19,13 @@
 
 #include <library/cpp/yt/containers/enum_indexed_array.h>
 
+#include <library/cpp/yt/mpl/concepts.h>
+#include <library/cpp/yt/mpl/type_traits.h>
+
+#include <list>
+#include <memory>
 #include <optional>
+#include <variant>
 
 namespace NYT::NYTree {
 
@@ -65,6 +72,27 @@ void Serialize(T* value, NYson::IYsonConsumer* consumer);
 
 template <class T>
 void Serialize(const TIntrusivePtr<T>& value, NYson::IYsonConsumer* consumer);
+
+template <class T, class D>
+    requires (!std::is_array_v<T>)
+void Serialize(const std::unique_ptr<T, D>& value, NYson::IYsonConsumer* consumer);
+
+template <class T>
+    requires (!std::is_array_v<T>)
+void Serialize(const std::shared_ptr<T>& value, NYson::IYsonConsumer* consumer);
+
+template <class... Ts>
+void Serialize(const std::variant<Ts...>& value, NYson::IYsonConsumer* consumer);
+
+template <class T>
+void Serialize(const TIndexedVector<T>& value, NYson::IYsonConsumer* consumer);
+
+//! Serializes inclusive prefix sums.
+template <class TItem>
+void Serialize(const TFenwickTree<TItem>& tree, NYson::IYsonConsumer* consumer);
+
+template <std::unsigned_integral T>
+void Serialize(TMaybeInf<T> value, NYson::IYsonConsumer* consumer);
 
 // integers
 void Serialize(signed char value, NYson::IYsonConsumer* consumer);
@@ -129,6 +157,9 @@ void Serialize(const std::optional<T>& value, NYson::IYsonConsumer* consumer);
 // std::vector
 template <class T, class A>
 void Serialize(const std::vector<T, A>& value, NYson::IYsonConsumer* consumer);
+
+template <class T, class A>
+void Serialize(const std::list<T, A>& value, NYson::IYsonConsumer* consumer);
 
 // std::deque
 template <class T, class A>

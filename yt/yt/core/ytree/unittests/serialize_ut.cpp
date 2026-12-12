@@ -3,6 +3,9 @@
 #include <yt/yt/core/test_framework/framework.h>
 #include <yt/yt/core/test_framework/yson_consumer_mock.h>
 
+#include <yt/yt/core/misc/fenwick_tree.h>
+#include <yt/yt/core/misc/indexed_vector.h>
+#include <yt/yt/core/misc/maybe_inf.h>
 #include <yt/yt/core/misc/serialize.h>
 
 #include <yt/yt/core/yson/pull_parser_deserialize.h>
@@ -19,6 +22,9 @@
 #include <library/cpp/yt/misc/arcadia_enum.h>
 
 #include <array>
+#include <limits>
+#include <memory>
+#include <variant>
 
 namespace NYT::NYTree {
 
@@ -199,6 +205,102 @@ TEST(TCustomTypeSerializationTest, TInstant)
 
         testException("-10s");
     }
+}
+
+namespace NAdlSerialization {
+
+struct TValue
+{
+    int Value = 0;
+};
+
+void Serialize(const TValue& value, IYsonConsumer* consumer)
+{
+    consumer->OnStringScalar(Format("custom-%v", value.Value));
+}
+
+} // namespace NAdlSerialization
+
+TEST(TSerializationTest, SmartPointers)
+{
+    using NAdlSerialization::TValue;
+
+    auto owned = std::make_unique<TValue>(TValue{.Value = 7});
+    EXPECT_EQ(ConvertTo<std::string>(ConvertToYsonString(owned)), "custom-7");
+    owned.reset();
+    EXPECT_EQ(ConvertToNode(ConvertToYsonString(owned))->GetType(), ENodeType::Entity);
+
+    auto shared = std::make_shared<TValue>(TValue{.Value = 8});
+    EXPECT_EQ(ConvertTo<std::string>(ConvertToYsonString(shared)), "custom-8");
+    shared.reset();
+    EXPECT_EQ(ConvertToNode(ConvertToYsonString(shared))->GetType(), ENodeType::Entity);
+}
+
+TEST(TSerializationTest, Variant)
+{
+    using NAdlSerialization::TValue;
+
+    std::variant<int, std::string, TValue> value = 42;
+    EXPECT_EQ(ConvertTo<int>(ConvertToYsonString(value)), 42);
+    value = std::string("text");
+    EXPECT_EQ(ConvertTo<std::string>(ConvertToYsonString(value)), "text");
+    value = TValue{.Value = 9};
+    EXPECT_EQ(ConvertTo<std::string>(ConvertToYsonString(value)), "custom-9");
+}
+
+TEST(TSerializationTest, NestedSmartPointersAndVariants)
+{
+    using NAdlSerialization::TValue;
+    using TItem = std::variant<std::unique_ptr<TValue>, std::shared_ptr<TValue>, std::optional<TValue>>;
+
+    std::vector<TItem> values;
+    values.push_back(std::make_unique<TValue>(TValue{.Value = 1}));
+    values.push_back(std::make_shared<TValue>(TValue{.Value = 2}));
+    values.push_back(std::optional<TValue>(TValue{.Value = 3}));
+    values.push_back(std::optional<TValue>());
+
+    auto expected = ConvertToNode(TYsonStringBuf(R"(["custom-1";"custom-2";"custom-3";#])"));
+    EXPECT_TRUE(AreNodesEqual(ConvertToNode(ConvertToYsonString(values)), expected));
+}
+
+TEST(TSerializationTest, IndexedVector)
+{
+    TIndexedVector<int> values;
+    EXPECT_TRUE(ConvertTo<std::vector<int>>(ConvertToYsonString(values)).empty());
+
+    const std::vector<int> expected{3, 1, 2};
+    for (const auto& item : expected) {
+        values.PushBack(item);
+    }
+    EXPECT_EQ(ConvertTo<std::vector<int>>(ConvertToYsonString(values)), expected);
+}
+
+TEST(TSerializationTest, FenwickTree)
+{
+    TFenwickTree<int> tree;
+    EXPECT_TRUE(ConvertTo<std::vector<int>>(ConvertToYsonString(tree)).empty());
+
+    tree.PushBack(3);
+    tree.PushBack(1);
+    tree.PushBack(2);
+    const std::vector<int> expected{3, 4, 6};
+    EXPECT_EQ(ConvertTo<std::vector<int>>(ConvertToYsonString(tree)), expected);
+
+    tree.Increment(/*index*/ 1, /*delta*/ 5);
+    const std::vector<int> updated{3, 9, 11};
+    EXPECT_EQ(ConvertTo<std::vector<int>>(ConvertToYsonString(tree)), updated);
+}
+
+TEST(TSerializationTest, MaybeInf)
+{
+    using TLimit = TMaybeInf<ui64>;
+
+    EXPECT_EQ(ConvertTo<std::string>(ConvertToYsonString(TLimit(0))), "0");
+    EXPECT_EQ(ConvertTo<std::string>(ConvertToYsonString(TLimit(7))), "7");
+    EXPECT_EQ(
+        ConvertTo<std::string>(ConvertToYsonString(TLimit(std::numeric_limits<ui64>::max() - 1))),
+        "18446744073709551614");
+    EXPECT_EQ(ConvertTo<std::string>(ConvertToYsonString(TLimit::Infinity())), "inf");
 }
 
 TEST(TCustomTypeSerializationTest, Optional)

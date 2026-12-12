@@ -1867,3 +1867,107 @@ FROM `{table_name}`"""
                 self.wait_completed_checkpoints(kikimr, query_path, timeout=timeout)
             finally:
                 kikimr.ydb_client.query(f"DROP STREAMING QUERY `{query_name}`;")
+
+    def test_streamlookup_join_with_token(
+        self: StreamingTestBase, kikimr: Kikimr, entity_name: Callable[[str], str], local_topics: bool = True
+    ) -> None:
+        base = f"test_slj_local_with_token{local_topics!s:.1}"
+        usernames = [*map(lambda x: (x * 128) + "@builtin", "ab")]
+        inp, out, endpoint = self.get_io_names(kikimr, base, local_topics, entity_name)
+        database = '/Root'
+
+        join_table = f"{base}_table"
+        kikimr.ydb_client.query(f"""
+            CREATE TABLE `{join_table}` (
+                Data String NOT NULL,
+                Value String NOT NULL,
+                PRIMARY KEY (Data)
+            );
+        """)
+
+        def modify_permissions(username: str, action: str, dir: str) -> None:
+            kikimr.ydb_client.query(f"""
+                {action} SELECT ROW ON {inp} {dir} `{username}`;
+                {action} UPDATE ROW ON {out} {dir} `{username}`;
+                {action} SELECT ROW ON {join_table} {dir} `{username}`;
+                {action} DESCRIBE SCHEMA ON {inp} {dir} `{username}`;
+                {action} DESCRIBE SCHEMA ON {out} {dir} `{username}`;
+                {action} DESCRIBE SCHEMA ON {join_table} {dir} `{username}`;
+                {action} CREATE TABLE ON `{database}` {dir} `{username}`;
+                {action} 'ydb.database.connect' ON `{database}` {dir} `{username}`;
+            """)
+
+        def grant_permissions(username: str) -> None:
+            modify_permissions(username, 'GRANT', 'TO')
+
+        def revoke_permissions(username: str) -> None:
+            modify_permissions(username, 'REVOKE', 'FROM')
+
+        grant_permissions(usernames[0])
+        kikimr.ydb_client.query(f"""
+            UPSERT INTO `{join_table}`
+                (Data, Value)
+            VALUES
+                ("test_data2", "-value-j");
+        """)
+
+        # this part validates access with long user name (that triggered protobuf parsing error)
+        query_name = f"{base}_q"
+        query_path = f"{database}/{query_name}"
+        client = YdbClient(
+            database=kikimr.endpoint.database,
+            endpoint=f"grpc://{kikimr.endpoint.endpoint}",
+            token=usernames[0]
+        )
+        client.query(f"""
+            CREATE STREAMING QUERY `{query_name}` AS
+            DO BEGIN
+                PRAGMA ydb.CostBasedOptimizationLevel="0"; -- TODO YQ-5898
+                INSERT INTO {out}
+                SELECT i.Data || (db.Value ?? "NULL") FROM {inp} AS i
+                  LEFT JOIN /*+streamlookup()*/ {join_table} AS db
+                         ON i.Data = db.Data
+            END DO;
+        """)
+
+        self.wait_completed_checkpoints(kikimr, query_path)
+
+        self.write_stream(["test_data2"], endpoint=endpoint)
+        assert self.read_stream(1, topic_path=self.output_topic, endpoint=endpoint) == ["test_data2-value-j"]
+
+        client.query(f"""
+            ALTER STREAMING QUERY `{query_name}` SET(RUN=FALSE)
+        """)
+        client.stop()
+
+        # this parts validate that query is executed under user that invoked ALTER
+        revoke_permissions(usernames[0])
+
+        grant_permissions(usernames[1])
+        kikimr.ydb_client.query(f"""
+            GRANT ALL ON `{database}/{query_name}` TO `{usernames[1]}`;
+        """)
+        kikimr.ydb_client.query(f"""
+            UPSERT INTO `{join_table}`
+                (Data, Value)
+            VALUES
+                ("test_data3", "-value-J");
+        """)
+        client = YdbClient(
+            database=kikimr.endpoint.database,
+            endpoint=f"grpc://{kikimr.endpoint.endpoint}",
+            token=usernames[1]
+        )
+        client.query(f"""
+            ALTER STREAMING QUERY `{query_name}` SET(RUN=TRUE)
+        """)
+        client.stop()
+
+        self.wait_completed_checkpoints(kikimr, query_path)
+
+        self.write_stream(["test_data3"], endpoint=endpoint)
+        assert self.read_stream(1, topic_path=self.output_topic, endpoint=endpoint) == ["test_data3-value-J"]
+
+        kikimr.ydb_client.query(f"""
+            DROP STREAMING QUERY `{query_name}`;
+        """)

@@ -4702,6 +4702,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             auto& pb = *dynamic_cast<NDDisk::TDDiskActor*>(actor);
             pb.PersistentBufferReady = false;
             pb.PersistentBufferRestoreChunksInflight = 2;
+            pb.PersistentBufferRestoreAlternatives[{101, 1, 1, 0}].emplace_back();
         });
         using TResult = NDDisk::TDDiskActor::TEvPrivate::TEvReadPersistentBufferPart;
         SendToDDisk(ctx, disk.PBServiceId, new TResult(1, 1, TReplyStatus::ERROR, "restore EIO", {}, true));
@@ -4714,6 +4715,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             auto& pb = *dynamic_cast<NDDisk::TDDiskActor*>(actor);
             UNIT_ASSERT_VALUES_EQUAL(pb.PersistentBufferRestoreChunksInflight, 0);
             UNIT_ASSERT(!pb.PersistentBufferReady);
+            UNIT_ASSERT(pb.PersistentBufferRestoreAlternatives.empty());
         });
     }
 

@@ -374,67 +374,6 @@ IGraphTransformer::TStatus CompileGeneratedLambdas(TKikimrTableDescription& tabl
     return IGraphTransformer::TStatus::Ok;
 }
 
-IGraphTransformer::TStatus ValidateDefaultColumnType(const TKikimrColumnMetadata& column,
-    const TTypeAnnotationNode& columnType, const TExprNode& lambda, TExprContext& ctx,
-    const TTypeAnnotationContext& typeCtx)
-{
-    const TTypeAnnotationNode* exprType = lambda.GetTypeAnn();
-    YQL_ENSURE(exprType);
-
-    const auto& columnUnwrapped = RemoveOptionality(columnType);
-    const auto& exprUnwrapped = RemoveOptionality(*exprType);
-
-    const auto typeMismatch = [&]() {
-        return TStringBuilder() << ColumnExpressionSubject(column)
-            << " type mismatch, expected: " << columnUnwrapped << ", actual: " << exprUnwrapped;
-    };
-
-    if (columnUnwrapped.GetKind() != exprUnwrapped.GetKind()) {
-        ctx.AddError(TIssue(ctx.GetPosition(lambda.Pos()), typeMismatch()));
-        return IGraphTransformer::TStatus::Error;
-    }
-
-    if (!IsSameAnnotation(columnUnwrapped, exprUnwrapped)) {
-        TExprNode::TPtr scratch = lambda.TailPtr();
-        auto status = TryConvertTo(scratch, columnType, ctx, typeCtx);
-        if (status == IGraphTransformer::TStatus::Error) {
-            ctx.AddError(TIssue(ctx.GetPosition(lambda.Pos()), typeMismatch()));
-            return IGraphTransformer::TStatus::Error;
-        }
-    }
-
-    if (columnType.GetKind() != ETypeAnnotationKind::Pg && !columnType.IsOptionalOrNull() && exprType->IsOptionalOrNull()) {
-        ctx.AddError(TIssue(ctx.GetPosition(lambda.Pos()),
-            TStringBuilder() << "Column " << column.Name
-                             << " is declared NOT NULL, but its DEFAULT expression can evaluate to NULL (type " << *exprType
-                             << "). Make the expression non-nullable, for example with COALESCE,"
-                             << " or declare the column nullable"));
-        return IGraphTransformer::TStatus::Error;
-    }
-
-    return IGraphTransformer::TStatus::Ok;
-}
-
-
-IGraphTransformer::TStatus PrepareDefaultColumnLambda(const TKikimrColumnMetadata& column,
-    const TTypeAnnotationNode& columnType, TKikimrSessionContext& sessionCtx,
-    TTypeAnnotationContext& typeCtx, TExprContext& ctx, TExprNode::TPtr& lambda)
-{
-    const auto* emptyRowType = ctx.MakeType<TStructExprType>(TVector<const TItemExprType*>{});
-    const bool disablePgCompatibility = sessionCtx.Config().FeatureFlags.GetDisablePgCompatibility();
-    if (!lambda || !UpdateLambdaAllArgumentsTypes(lambda, {emptyRowType}, ctx)
-        || !NKikimr::NKqp::InstantAnnotateKqpTypes(lambda, ctx, typeCtx, disablePgCompatibility))
-    {
-        return IGraphTransformer::TStatus::Error;
-    }
-    if (auto status = ValidateDefaultColumnType(column, columnType, *lambda, ctx, typeCtx);
-        status != IGraphTransformer::TStatus::Ok)
-    {
-        return status;
-    }
-    return CoerceColumnLambdaToColumnType(lambda, emptyRowType, columnType, column, ctx, typeCtx, disablePgCompatibility);
-}
-
 IGraphTransformer::TStatus PrepareAndStoreDefaultLambdas(TKikimrTableDescription& table, const TColumnExpressionBatch& batch,
     TVector<TExprNode::TPtr>& lambdas, TKikimrSessionContext& sessionCtx, TTypeAnnotationContext& typeCtx, TExprContext& ctx)
 {
@@ -458,14 +397,15 @@ IGraphTransformer::TStatus PrepareAndStoreDefaultLambdas(TKikimrTableDescription
     return IGraphTransformer::TStatus::Ok;
 }
 
-IGraphTransformer::TStatus CompileDefaultColumnLambda(const TKikimrColumnMetadata& column,
+IGraphTransformer::TStatus ValidateDefaultExpression(const TKikimrColumnMetadata& column,
     const TTypeAnnotationNode& columnType, const TString& cluster, TKikimrSessionContext& sessionCtx,
-    TTypeAnnotationContext& typeCtx, TExprContext& ctx, TExprNode::TPtr& lambda)
+    TTypeAnnotationContext& typeCtx, TExprContext& ctx)
 {
-    const TString query = AssembleDefaultQuery(column.DefaultExpression->ExprText);
+    const auto& expression = *column.DefaultExpression;
     const auto sql = MakeColumnExpressionSql(EKikimrQueryType::Query, cluster, sessionCtx.Config(), ctx, typeCtx.Modules);
-    lambda = CompileDefaultExpr(query, column.DefaultExpression->ExprTextVersion, column.Name, ctx, sql);
-    return PrepareDefaultColumnLambda(column, columnType, sessionCtx, typeCtx, ctx, lambda);
+    const bool disablePgCompatibility = sessionCtx.Config().FeatureFlags.GetDisablePgCompatibility();
+    return ValidateDefaultColumnDefinition(expression.ExprText, expression.ExprTextVersion, column.Name, columnType,
+        ctx, sql, typeCtx, disablePgCompatibility) ? IGraphTransformer::TStatus::Ok : IGraphTransformer::TStatus::Error;
 }
 
 // Validate a new expression definition. Dispatch on the column metadata used by both DDL paths.
@@ -489,8 +429,7 @@ IGraphTransformer::TStatus ValidateColumnExpression(TKikimrColumnMetadata& colum
     TIssueScopeGuard scope(ctx.IssueManager, [&] {
         return MakeIntrusive<TIssue>(ctx.GetPosition(pos), TStringBuilder() << "Compiling DEFAULT expression of column " << column.Name);
     });
-    TExprNode::TPtr lambda;
-    return CompileDefaultColumnLambda(column, columnType, cluster, sessionCtx, types, ctx, lambda);
+    return ValidateDefaultExpression(column, columnType, cluster, sessionCtx, types, ctx);
 }
 
 // Compile only DEFAULT expressions that an insert-like write omitted from its input
@@ -2757,9 +2696,8 @@ private:
                             && column.IsDefaultFromExpression() && !column.DefaultExpression->IsGenerated())
                         {
                             const auto& type = RemoveOptionality(*GetColumnTypeFromMetadata(column, ctx));
-                            TExprNode::TPtr lambda;
-                            if (auto status = CompileDefaultColumnLambda(column, type, table->Metadata->Cluster,
-                                    *SessionCtx, Types, ctx, lambda);
+                            if (auto status = ValidateDefaultExpression(column, type, table->Metadata->Cluster,
+                                    *SessionCtx, Types, ctx);
                                 status != TStatus::Ok)
                             {
                                 return status;

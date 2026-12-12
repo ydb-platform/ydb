@@ -3,12 +3,14 @@
 #include <ydb/core/cms/console/console.h>
 #include <ydb/core/grpc_services/local_rpc/local_rpc.h>
 #include <ydb/core/grpc_services/service_table.h>
+#include <ydb/core/kqp/common/compilation/column_expressions.h>
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tx/data_events/events.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/base/statestorage.h>
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/tablet_helpers.h>
@@ -564,6 +566,105 @@ private:
     TDriver WriterDriver;
 };
 
+void RetryBeforeDeliveringValidationResponse(
+    TTestActorRuntime& runtime, TActorId edge, const NKikimrSchemeOp::TTableDescription& schema)
+{
+    NActors::TBlockEvents<NPrivateEvents::TEvValidateColumnExpressionsRequest> requests(runtime);
+    NActors::TBlockEvents<NPrivateEvents::TEvValidateColumnExpressionsResponse> replies(runtime);
+    const auto validator = runtime.Register(CreateColumnExpressionValidator(edge, "/Root", schema));
+
+    runtime.WaitFor("KQP column expression validation request", [&] { return !requests.empty(); });
+    UNIT_ASSERT_VALUES_EQUAL(NActors::ActorIdFromProto(requests.front()->Get()->Record.GetOwner()), edge);
+    requests.Stop().Unblock();
+
+    runtime.WaitFor("KQP column expression validation result", [&] { return !replies.empty(); });
+    runtime.Send(validator, edge, new TEvents::TEvWakeup(replies.front()->Cookie));
+    replies.Stop().Unblock();
+}
+
+class TCompileAdmissionTest {
+    static TKikimrSettings MakeSettings(ui32 maxActive) {
+        auto config = DefaultExprAppConfig();
+        config.MutableTableServiceConfig()->SetCompileMaxActiveRequests(maxActive);
+        config.MutableTableServiceConfig()->SetEnableCreateTableAs(true);
+        config.MutableTableServiceConfig()->SetEnableDataShardCreateTableAs(true);
+        return TKikimrSettings(config).SetWithSampleTables(false).SetUseRealThreads(false);
+    }
+
+    TTestFixture Fixture;
+
+public:
+    explicit TCompileAdmissionTest(ui32 maxActive = 1)
+        : Fixture(MakeSettings(maxActive))
+    {}
+
+    TTestActorRuntime& Runtime = *Fixture.Runner().GetTestServer().GetRuntime();
+    const TActorId Edge = Runtime.AllocateEdgeActor();
+    const TActorId CompileService = MakeKqpCompileServiceID(Runtime.GetNodeId());
+    const TActorId CompileServiceActor = Runtime.GetLocalServiceId(CompileService);
+
+    auto BlockWorkerBootstraps() {
+        UNIT_ASSERT(CompileServiceActor);
+        return NActors::TBlockEvents<IEventHandle>(Runtime, [this](const auto& ev) {
+            return ev->Sender == CompileServiceActor && ev->GetTypeRewrite() == TEvents::TSystem::Bootstrap;
+        });
+    }
+
+    void SendQuery(bool split = false) {
+        const TIntrusiveConstPtr<NACLib::TUserToken> token = new NACLib::TUserToken("root@builtin", {});
+        const auto gucSettings = std::make_shared<TGUCSettings>();
+        const auto context = MakeIntrusive<TUserRequestContext>("column-validation-limit", "/Root", "column-validation-limit");
+        const auto type = split ? NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY : NKikimrKqp::QUERY_TYPE_SQL_DML;
+        const TString sql = split
+            ? "CREATE TABLE `/Root/SplitTable` (PRIMARY KEY (Key)) WITH (STORE = ROW) AS SELECT 1u AS Key;"
+            : "SELECT 42 AS compile_limit;";
+        TMaybe<TKqpQueryId> query = TKqpQueryId(TString(DefaultKikimrPublicClusterName), "/Root", "", "root@builtin",
+            sql, TKqpQuerySettings(type), nullptr, *gucSettings);
+        auto request = MakeHolder<TEvKqp::TEvCompileRequest>(token, "", Nothing(),
+            std::move(query), false, false, TInstant::Max(), nullptr, gucSettings, Nothing(),
+            std::make_shared<std::atomic<bool>>(true), context);
+        if (split) {
+            auto tempTables = std::make_shared<TKqpTempTablesState>();
+            tempTables->Database = "/Root";
+            tempTables->TempDirName = "column-validation-limit";
+            request->TempTablesState = std::move(tempTables);
+            request->Split = true;
+        }
+        Runtime.Send(new IEventHandle(CompileService, Edge, request.Release()));
+    }
+
+    void SendValidation(ui64 cookie = 0, TActorId sender = {}, TActorId owner = {}) {
+        NKikimrSchemeOp::TTableDescription schema;
+        auto& column = *schema.AddColumns();
+        column.SetName("value");
+        column.SetType("Uint64");
+        auto& expression = *column.MutableDefaultFromExpression();
+        expression.SetWritable(true);
+        expression.SetStored(true);
+        expression.SetExprText("RandomNumber(1)");
+        auto request = MakeHolder<NPrivateEvents::TEvValidateColumnExpressionsRequest>(schema);
+        if (owner) {
+            NActors::ActorIdToProto(owner, request->Record.MutableOwner());
+        }
+        Runtime.Send(new IEventHandle(MakeKqpColumnExpressionValidationID(Runtime.GetNodeId()), sender ? sender : Edge,
+            request.Release(), 0, cookie));
+    }
+
+    auto ReceiveValidation(TActorId recipient = {}) {
+        auto response = Runtime.GrabEdgeEvent<NPrivateEvents::TEvValidateColumnExpressionsResponse>(
+            recipient ? recipient : Edge, TDuration::Seconds(30));
+        UNIT_ASSERT(response);
+        return response;
+    }
+
+    void CheckQuerySucceeded() {
+        const auto response = Runtime.GrabEdgeEvent<TEvKqp::TEvCompileResponse>(Edge, TDuration::Seconds(30));
+        UNIT_ASSERT(response && response->Get()->CompileResult);
+        UNIT_ASSERT_VALUES_EQUAL_C(response->Get()->CompileResult->Status, Ydb::StatusIds::SUCCESS,
+            response->Get()->CompileResult->Issues.ToString());
+    }
+};
+
 TKikimrSettings DefaultExprBackupSettings() {
     auto config = DefaultExprAppConfig();
     config.MutableFeatureFlags()->SetEnableBackupService(true);
@@ -810,6 +911,185 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             "[[1;%true];[2;%true]]");
         fixture.Rejects(TStringBuilder() << "ALTER TABLE TestTable ALTER COLUMN v SET DEFAULT " << expression,
             "uses CurrentLanguageVersion");
+    }
+
+    Y_UNIT_TEST_TWIN(ValidateBackupColumnExpressions, Remote) {
+        auto config = DefaultExprAppConfig();
+        config.MutableTableServiceConfig()->SetDefaultLangVer(NYql::MakeLangVersion(2025, 4));
+        TKikimrSettings settings(config);
+        settings.SetWithSampleTables(false).SetNodeCount(Remote ? 2 : 1).SetUseRealThreads(Remote);
+        settings.FeatureFlags.SetDisablePgCompatibility(true);
+        TTestFixture fixture(settings);
+        auto& kikimr = fixture.Runner();
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        const auto edge = runtime.AllocateEdgeActor();
+        if constexpr (Remote) {
+            runtime.RegisterService(MakeKqpColumnExpressionValidationID(runtime.GetNodeId()), {});
+            runtime.Register(CreateBoardPublishActor(
+                MakeKqpResourceExchangeBoardPath("/Root"), "", runtime.AllocateEdgeActor(1), 0, true), 1);
+        }
+
+        NKikimrSchemeOp::TTableDescription schema;
+        auto& key = *schema.AddColumns();
+        key.SetName("key");
+        key.SetType("Uint64");
+        key.SetNotNull(true);
+
+        const auto addExpression = [&](const TString& name, const TString& type, const TString& text, bool writable, bool stored) {
+            auto& column = *schema.AddColumns();
+            column.SetName(name);
+            column.SetType(type);
+            auto& expression = *column.MutableDefaultFromExpression();
+            expression.SetExprText(text);
+            expression.SetWritable(writable);
+            expression.SetStored(stored);
+        };
+        addExpression("default_value", "Uint64", "NullIf(RandomNumber(1), 0ul)", true, true);
+        addExpression("stored_value", "Uint64", "key + 1ul", false, true);
+        addExpression("virtual_value", "Uint64", "key + 2ul", false, false);
+        addExpression("lambda_value", "Uint64", "(($x) -> { RETURN $x + 1ul; })(RandomNumber(1)) -- comment", true, true);
+
+        const auto validate = [&](bool delayResponse = false) {
+            if (delayResponse) {
+                RetryBeforeDeliveringValidationResponse(runtime, edge, schema);
+            } else {
+                runtime.Register(CreateColumnExpressionValidator(edge, "/Root", schema));
+            }
+
+            auto result = runtime.GrabEdgeEvent<NPrivateEvents::TEvValidateColumnExpressionsResponse>(edge, TDuration::Seconds(30));
+            UNIT_ASSERT(result);
+            return result;
+        };
+
+        const auto valid = validate(!Remote);
+        UNIT_ASSERT_VALUES_EQUAL_C(valid->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, valid->Get()->Record.GetError());
+        const auto& validated = valid->Get()->Record.GetSchema();
+        for (ui32 i : {2, 3}) {
+            const auto& expression = validated.GetColumns(i).GetDefaultFromExpression();
+            UNIT_ASSERT_VALUES_EQUAL(expression.DependencyColumnNamesSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(expression.GetDependencyColumnNames(0), "key");
+        }
+
+        auto& column = *schema.MutableColumns(1);
+        auto& definition = *column.MutableDefaultFromExpression();
+        const auto rejects = [&](const TString& text, TStringBuf issue) {
+            definition.SetExprText(text);
+            const auto response = validate();
+            const auto& result = response->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), Ydb::StatusIds::BAD_REQUEST, result.GetError());
+            UNIT_ASSERT(!result.HasSchema());
+            UNIT_ASSERT_STRING_CONTAINS(result.GetError(), issue);
+        };
+
+        rejects("RandomNumber(1);", "DEFAULT expression of column default_value must be a single scalar expression");
+        rejects("1ul FROM (SELECT 1 AS n) AS source", "DEFAULT expression of column default_value must be a single scalar expression");
+        rejects("(SELECT 1ul)", "uses a subquery");
+        rejects("ListLength(RandomNumber(2))", "Expected (optional) list or dict type");
+
+        column.SetType("String");
+        rejects("CurrentLanguageVersion() || CAST(RandomNumber(1) * 0ul AS String)", "uses CurrentLanguageVersion");
+        rejects("RandomNumber(1)", "type mismatch");
+
+        column.SetType("Uint64");
+        column.SetNotNull(true);
+        rejects("IF(RandomNumber(1) = 0ul, 1ul, NULL)", "expression can evaluate to NULL");
+
+        definition.SetExprTextVersion(2);
+        rejects("RandomNumber(1)", "unsupported expression text version 2");
+    }
+
+    Y_UNIT_TEST(ColumnExpressionValidationSharesCompileLimit) {
+        TCompileAdmissionTest test;
+        auto bootstraps = test.BlockWorkerBootstraps();
+        Y_DEFER { bootstraps.Stop().Unblock(); };
+
+        test.SendQuery();
+        test.Runtime.WaitFor("admitted query compilation", [&] { return !bootstraps.empty(); }, TDuration::Seconds(30));
+        bootstraps.Stop();
+
+        test.SendValidation();
+        const auto busy = test.ReceiveValidation();
+        bootstraps.Unblock();
+        test.CheckQuerySucceeded();
+        UNIT_ASSERT_VALUES_EQUAL_C(busy->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED,
+            "Validation was admitted while the only compile slot was occupied");
+
+        test.SendValidation();
+        const auto retried = test.ReceiveValidation();
+        UNIT_ASSERT_VALUES_EQUAL_C(retried->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, retried->Get()->Record.GetError());
+    }
+
+    Y_UNIT_TEST_TWIN(QueryWaitsForColumnExpressionValidation, SplitFirst) {
+        TCompileAdmissionTest test;
+        ui32 workers = 0;
+        TTestActorRuntime::TRegistrationObserver previousObserver;
+        previousObserver = test.Runtime.SetRegistrationObserverFunc([&](auto& runtime, const auto& parent, const auto& actor) {
+            previousObserver(runtime, parent, actor);
+            if (parent == test.CompileServiceActor) {
+                ++workers;
+            }
+        });
+        Y_DEFER { test.Runtime.SetRegistrationObserverFunc(previousObserver); };
+
+        auto bootstraps = test.BlockWorkerBootstraps();
+        Y_DEFER { bootstraps.Stop().Unblock(); };
+        test.SendValidation();
+        test.Runtime.WaitFor("admitted column validation", [&] { return !bootstraps.empty(); }, TDuration::Seconds(30));
+        bootstraps.Stop();
+
+        test.SendQuery(SplitFirst);
+        if constexpr (SplitFirst) {
+            test.SendQuery();
+        }
+        // The probe reaches the compile service after it handles the query requests.
+        const auto probe = test.Runtime.AllocateEdgeActor();
+        test.SendValidation(0, probe);
+        const auto busy = test.ReceiveValidation(probe);
+        UNIT_ASSERT_VALUES_EQUAL_C(busy->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED, busy->Get()->Record.GetError());
+        UNIT_ASSERT_VALUES_EQUAL_C(workers, 1u, "A query was admitted while the only compile slot was occupied");
+
+        bootstraps.Unblock();
+        const auto validated = test.ReceiveValidation();
+        UNIT_ASSERT_VALUES_EQUAL_C(validated->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, validated->Get()->Record.GetError());
+        if constexpr (SplitFirst) {
+            const auto response = test.Runtime.GrabEdgeEvent<TEvKqp::TEvSplitResponse>(test.Edge, TDuration::Seconds(30));
+            UNIT_ASSERT(response);
+            UNIT_ASSERT_VALUES_EQUAL_C(workers, 3u, "The query behind the split was left in the queue");
+        }
+        test.CheckQuerySucceeded();
+    }
+
+    Y_UNIT_TEST_TWIN(ColumnExpressionValidationRejectsConcurrentRetry, ReplacedValidator) {
+        TCompileAdmissionTest test(2);
+        const auto owner = ReplacedValidator ? test.Runtime.AllocateEdgeActor() : TActorId{};
+        const auto retryActor = ReplacedValidator ? test.Runtime.AllocateEdgeActor() : test.Edge;
+        auto bootstraps = test.BlockWorkerBootstraps();
+        Y_DEFER { bootstraps.Stop().Unblock(); };
+
+        test.SendValidation(1, test.Edge, owner);
+        test.Runtime.WaitFor("admitted column validation", [&] { return !bootstraps.empty(); }, TDuration::Seconds(30));
+        bootstraps.Stop();
+
+        test.SendValidation(2, retryActor, owner);
+        const auto retry = test.ReceiveValidation(retryActor);
+        UNIT_ASSERT_VALUES_EQUAL(retry->Cookie, 2u);
+        UNIT_ASSERT_VALUES_EQUAL_C(retry->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED,
+            "A retry started while the original validation was still active");
+
+        const auto unrelated = test.Runtime.AllocateEdgeActor();
+        test.SendValidation(3, unrelated);
+        const auto independent = test.ReceiveValidation(unrelated);
+        UNIT_ASSERT_VALUES_EQUAL_C(independent->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, independent->Get()->Record.GetError());
+
+        bootstraps.Unblock();
+        const auto first = test.ReceiveValidation();
+        UNIT_ASSERT_VALUES_EQUAL(first->Cookie, 1u);
+        UNIT_ASSERT_VALUES_EQUAL_C(first->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, first->Get()->Record.GetError());
+
+        test.SendValidation(4, retryActor, owner);
+        const auto next = test.ReceiveValidation(retryActor);
+        UNIT_ASSERT_VALUES_EQUAL(next->Cookie, 4u);
+        UNIT_ASSERT_VALUES_EQUAL_C(next->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, next->Get()->Record.GetError());
     }
 
     Y_UNIT_TEST(PreparedWritesUseExecutionTimeDefaults) {

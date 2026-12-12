@@ -3,6 +3,7 @@
 #include "row_expression_dependencies.h"
 #include "column_expression_impl.h"
 
+#include <ydb/core/kqp/common/pg_policy/pg_policy.h>
 #include <ydb/core/kqp/sql/translator.h>
 
 #include <yql/essentials/core/expr_nodes/yql_expr_nodes.h>
@@ -367,11 +368,11 @@ bool CheckTypeAnnotationEffects(const TExprNode::TPtr& body, TExprContext& ctx) 
 }
 
 TExprNode::TPtr CompileVersionedSql(const TString& sqlText, ui32 exprTextVersion, const TDiagnostics& diagnostics,
-    TExprContext& ctx, const TColumnExpressionSql& sql, const TString* generatedBody)
+    TExprContext& ctx, const TColumnExpressionSql& sql, const TString* generatedBody, const TString* defaultColumn = nullptr)
 {
     switch (exprTextVersion) {
         case 1:
-            return NColumnExpression::CompileSqlV1(sqlText, ctx, sql, generatedBody);
+            return NColumnExpression::CompileSqlV1(sqlText, ctx, sql, generatedBody, defaultColumn);
         default:
             ctx.AddError(TIssue(TStringBuilder() << diagnostics.Subject
                 << " has unsupported expression text version " << exprTextVersion));
@@ -382,10 +383,10 @@ TExprNode::TPtr CompileVersionedSql(const TString& sqlText, ui32 exprTextVersion
 // Compiles `SELECT <expr> [FROM <source>];` down to the projection lambda and rejects
 // everything that is not a scalar expression over the row
 TExprNode::TPtr CompileScalarExpr(const TString& sqlText, ui32 exprTextVersion, const TDiagnostics& diagnostics, const TString* generatedBody,
-    TExprContext& ctx, const TColumnExpressionSql& sql)
+    TExprContext& ctx, const TColumnExpressionSql& sql, const TString* defaultColumn = nullptr)
 {
     const bool generated = generatedBody != nullptr;
-    auto queryGraph = CompileVersionedSql(sqlText, exprTextVersion, diagnostics, ctx, sql, generatedBody);
+    auto queryGraph = CompileVersionedSql(sqlText, exprTextVersion, diagnostics, ctx, sql, generatedBody, defaultColumn);
     if (!queryGraph) {
         ctx.AddError(TIssue(diagnostics.CompileFailure));
         return nullptr;
@@ -609,13 +610,13 @@ bool CheckDefaultExpressionPragmas(const TStringBuf prefix, const NSQLTranslatio
     return false;
 }
 
-TExprNode::TPtr CompileDefaultExpr(const TString& sqlText, ui32 exprTextVersion, const TString& columnName, TExprContext& ctx,
+TExprNode::TPtr CompileDefaultExpr(const TString& expression, ui32 exprTextVersion, const TString& columnName, TExprContext& ctx,
     const TColumnExpressionSql& sql)
 {
     const TDiagnostics diagnostics = DefaultDiagnostics(columnName);
 
-    // The DEFAULT envelope has no FROM, so any read at all is a subquery
-    auto lambda = CompileScalarExpr(sqlText, exprTextVersion, diagnostics, nullptr, ctx, sql);
+    const TString query = TStringBuilder() << "SELECT " << expression;
+    auto lambda = CompileScalarExpr(query, exprTextVersion, diagnostics, nullptr, ctx, sql, &columnName);
     if (!lambda) {
         return nullptr;
     }
@@ -626,6 +627,51 @@ TExprNode::TPtr CompileDefaultExpr(const TString& sqlText, ui32 exprTextVersion,
     }
 
     return lambda;
+}
+
+bool ValidateDefaultColumnDefinition(const TString& expression, ui32 exprTextVersion, const TString& columnName,
+    const TTypeAnnotationNode& columnType, TExprContext& ctx, const TColumnExpressionSql& sql,
+    TTypeAnnotationContext& types, bool disablePgCompatibility)
+{
+    auto lambda = CompileDefaultExpr(expression, exprTextVersion, columnName, ctx, sql);
+    const auto* emptyRowType = ctx.MakeType<TStructExprType>(TVector<const TItemExprType*>{});
+    if (!lambda || !CheckTypeAnnotationEffects(lambda->TailPtr(), ctx)
+        || !UpdateLambdaAllArgumentsTypes(lambda, {emptyRowType}, ctx)
+        || !NKikimr::NKqp::InstantAnnotateKqpTypes(lambda, ctx, types, disablePgCompatibility))
+    {
+        return false;
+    }
+
+    const auto* expressionType = lambda->GetTypeAnn().Get();
+    const auto diagnostics = DefaultDiagnostics(columnName);
+    if (!expressionType) {
+        ctx.AddError(TIssue(ctx.GetPosition(lambda->Pos()), TStringBuilder() << diagnostics.Subject << " has no inferred type"));
+        return false;
+    }
+
+    const auto& columnUnwrapped = RemoveOptionality(columnType);
+    const auto& expressionUnwrapped = RemoveOptionality(*expressionType);
+    const bool nullableMismatch = columnType.GetKind() != ETypeAnnotationKind::Pg
+        && !columnType.IsOptionalOrNull() && expressionType->IsOptionalOrNull();
+
+    auto body = lambda->TailPtr();
+    const bool needsConversion = !IsSameAnnotation(columnType, *expressionType)
+        && !(nullableMismatch && IsSameAnnotation(columnUnwrapped, expressionUnwrapped));
+    if (columnUnwrapped.GetKind() != expressionUnwrapped.GetKind()
+        || (needsConversion && TryConvertTo(body, columnType, ctx, types) == IGraphTransformer::TStatus::Error))
+    {
+        ctx.AddError(TIssue(ctx.GetPosition(lambda->Pos()), TStringBuilder()
+            << diagnostics.Subject << " type mismatch, expected: " << columnUnwrapped << ", actual: " << expressionUnwrapped));
+        return false;
+    }
+
+    if (nullableMismatch) {
+        ctx.AddError(TIssue(ctx.GetPosition(lambda->Pos()), TStringBuilder()
+            << "Column " << columnName << " is declared NOT NULL, but its DEFAULT expression can evaluate to NULL (type "
+            << *expressionType << "). Make the expression non-nullable, for example with COALESCE, or declare the column nullable"));
+        return false;
+    }
+    return true;
 }
 
 TMaybe<TVector<TExprNode::TPtr>> CompileStoredDefaultExprs(TConstArrayRef<TString> expressions, ui32 exprTextVersion, TConstArrayRef<TString> columnNames,

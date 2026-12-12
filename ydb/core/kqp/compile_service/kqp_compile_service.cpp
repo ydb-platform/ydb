@@ -1,4 +1,5 @@
 #include "kqp_compile_service.h"
+#include "kqp_column_expression_validation.h"
 #include "helpers/kqp_compile_service_helpers.h"
 
 #include <ydb/core/kqp/tracing/kqp_trace_flow.h>
@@ -315,6 +316,9 @@ private:
             HFunc(TEvKqp::TEvRecompileRequest, Handle);
             HFunc(TEvKqp::TEvSplitResponse, Handle);
 
+            hFunc(NPrivateEvents::TEvValidateColumnExpressionsRequest, Handle);
+            HFunc(TEvColumnExpressionValidationDone, Handle);
+
             hFunc(NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionResponse, HandleConfig);
             hFunc(NConsole::TEvConsole::TEvConfigNotificationRequest, HandleConfig);
             hFunc(TEvents::TEvUndelivered, HandleUndelivery);
@@ -333,6 +337,32 @@ private:
     }
 
 private:
+    void Handle(NPrivateEvents::TEvValidateColumnExpressionsRequest::TPtr& ev) {
+        // Check capacity before parsing a remote request.
+        if (CanStartCompilation()) {
+            const auto requestOwner = NActors::ActorIdFromProto(ev->Get()->Record.GetOwner());
+            const auto owner = requestOwner ? requestOwner : ev->Sender;
+            if (ActiveColumnExpressionValidations.insert(owner).second) {
+                Register(CreateColumnExpressionValidationWorker(std::move(ev), TableServiceConfig, KqpSettings,
+                    ModuleResolverState, owner));
+                return;
+            }
+        }
+
+        auto response = MakeHolder<NPrivateEvents::TEvValidateColumnExpressionsResponse>();
+        response->Record.SetStatus(Ydb::StatusIds::OVERLOADED);
+        response->Record.SetError("KQP column expression validation is busy");
+        Send(ev->Sender, response.Release(), 0, ev->Cookie);
+    }
+
+    void Handle(TEvColumnExpressionValidationDone::TPtr& ev, const TActorContext& ctx) {
+        auto& done = *ev->Get();
+        const auto erased = ActiveColumnExpressionValidations.erase(done.Owner);
+        Y_ABORT_UNLESS(erased == 1);
+        Send(done.ReplyTo, done.Response.Release(), 0, done.Cookie);
+        ProcessQueue(ctx);
+    }
+
     void CheckDatabaseType() {
         DatabaseTypeCheckScheduled = false;
         if (DatabaseType != EDatabaseType::Unknown) {
@@ -942,6 +972,7 @@ private:
         EndQueryTraceSpan(compileRequest.WaitSpan, ev->Get()->Status);
         EndQueryTraceSpan(compileRequest.CompileServiceSpan, ev->Get()->Status);
         ctx.Send(compileRequest.Sender, ev->Release(), 0, compileRequest.Cookie);
+        ProcessQueue(ctx);
     }
 
 private:
@@ -974,10 +1005,14 @@ private:
         return QueryCache->Insert(newCompileResult);
     }
 
+    bool CanStartCompilation() const {
+        return RequestsQueue.ActiveRequestsCount() + ActiveColumnExpressionValidations.size()
+            < TableServiceConfig.GetCompileMaxActiveRequests();
+    }
+
     void ProcessQueue(const TActorContext& ctx) {
-        auto maxActiveRequests = TableServiceConfig.GetCompileMaxActiveRequests();
         TInstant processStartedAt = TInstant::Now();
-        while (RequestsQueue.ActiveRequestsCount() < maxActiveRequests) {
+        while (CanStartCompilation()) {
             auto request = RequestsQueue.Dequeue(processStartedAt);
             if (!request) {
                 break;
@@ -1101,6 +1136,7 @@ private:
     TDuration DatabaseTypeRetryDelay = TDuration::Seconds(1);
 
     TTableServiceConfig TableServiceConfig;
+    THashSet<TActorId> ActiveColumnExpressionValidations;
     std::shared_ptr<const NPathAliasing::TPathNormalizer> PathNormalizer;
 
     ui64 ConfigGeneration = 0;

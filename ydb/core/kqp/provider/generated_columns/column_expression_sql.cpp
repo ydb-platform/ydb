@@ -4,8 +4,13 @@
 #include <yql/essentials/core/sql_types/normalize_name.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
 #include <yql/essentials/sql/sql.h>
+#include <yql/essentials/sql/v1/proto_parser/parse_tree.h>
+#include <yql/essentials/sql/v1/proto_parser/range.h>
 #include <yql/essentials/sql/v1/translation/sql_query.h>
 
+#include <google/protobuf/arena.h>
+
+#include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
 #include <util/string/ascii.h>
 #include <util/string/builder.h>
@@ -402,11 +407,92 @@ bool CheckCompiledPgCalls(const TExprNode::TPtr& graph, TExprContext& ctx) {
     return true;
 }
 
+const NSQLTranslationV1::TRule_expr* FindDefaultProjection(const NSQLTranslationV1::TSQLv1ParserAST& ast) {
+    using namespace NSQLTranslationV1;
+
+    const auto statements = Statements(ast.GetRule_sql_query());
+    if (statements.size() != 1 || !statements.front()->HasAlt_sql_stmt_core2()) {
+        return nullptr;
+    }
+
+    const auto& select = statements.front()->GetAlt_sql_stmt_core2().GetRule_select_stmt1();
+    if (!IsOnlySelect(select)) {
+        return nullptr;
+    }
+
+    const auto& branch = select.GetRule_select_stmt_core2().GetRule_select_stmt_intersect1().GetRule_select_kind_parenthesis1();
+    const auto& kind = Unpack(branch).GetRule_select_kind1().GetBlock2();
+    if (!kind.HasAlt3()) {
+        return nullptr;
+    }
+
+    const auto& projection = kind.GetAlt3().GetRule_select_core1().GetRule_result_column5();
+    return projection.HasAlt_result_column2() ? &projection.GetAlt_result_column2().GetRule_expr1() : nullptr;
+}
+
+bool IsWholeDefaultExpression(const NSQLTranslationV1::TRule_expr& expression, const NSQLTranslation::TParsedTokenList& tokens) {
+    if (tokens.size() < 3 || tokens.front().Name != "SELECT" || tokens.back().Name != "EOF") {
+        return false;
+    }
+
+    const auto trivia = [](const auto& token) { return token.Name == "WS" || token.Name == "COMMENT"; };
+    // The compiler supplies SELECT. Every other significant token belongs to the body.
+    size_t first = 1;
+    size_t end = tokens.size() - 1;
+    while (first < end && trivia(tokens[first])) {
+        ++first;
+    }
+    while (first < end && trivia(tokens[end - 1])) {
+        --end;
+    }
+
+    const auto range = NSQLTranslationV1::GetTokenIndexRange(expression);
+    return first < end && range.Start == first && range.End == end - 1;
+}
+
+TAstParseResult TranslateDefaultExpression(const TString& query, const TString& columnName,
+    NSQLTranslation::ITranslator& translator, NSQLTranslation::TTranslationSettings settings)
+{
+    TAstParseResult result;
+    if (!NSQLTranslation::ParseTranslationSettings(query, settings, result.Issues)) {
+        return result;
+    }
+    if (settings.SyntaxVersion != 1 || settings.Syntax || settings.PgParser) {
+        result.Issues.AddIssue(TIssue("DEFAULT expressions require SQLv1 syntax"));
+        return result;
+    }
+
+    NSQLTranslation::TParsedTokenList tokens;
+    const auto lexer = translator.MakeLexer(settings);
+    if (!NSQLTranslation::Tokenize(*lexer, query, settings.File, tokens, result.Issues, settings.MaxErrors)) {
+        return result;
+    }
+
+    google::protobuf::Arena arena;
+    if (!settings.Arena) {
+        settings.Arena = &arena;
+    }
+    const auto* message = translator.TextToMessage(query, settings.File, result.Issues, settings.MaxErrors, settings);
+    if (!message || AnyOf(result.Issues, [](const auto& issue) { return issue.GetSeverity() == TSeverityIds::S_ERROR; })) {
+        return result;
+    }
+
+    const auto* expression = FindDefaultProjection(static_cast<const NSQLTranslationV1::TSQLv1ParserAST&>(*message));
+    if (!expression || !IsWholeDefaultExpression(*expression, tokens)) {
+        result.Issues.AddIssue(TIssue(TStringBuilder() << "DEFAULT expression of column " << columnName << " must be a single scalar expression"));
+        return result;
+    }
+
+    auto translated = translator.TextAndMessageToAst(query, *message, tokens, settings);
+    translated.Issues.AddIssues(result.Issues);
+    return translated;
+}
+
 } // namespace
 
 TExprNode::TPtr CompileSqlV1(const TString& sqlText, TExprContext& ctx,
     const TColumnExpressionSql& sql,
-    const TString* generatedBody)
+    const TString* generatedBody, const TString* defaultColumn)
 {
     auto translationSettings = sql.Settings;
     translationSettings.Mode = NSQLTranslation::ESqlMode::LIMITED_VIEW;
@@ -419,8 +505,9 @@ TExprNode::TPtr CompileSqlV1(const TString& sqlText, TExprContext& ctx,
         nullptr);
 
     NSQLTranslation::TTranslationSettings effectiveSettings = translationSettings;
-    auto queryAst = NSQLTranslation::SqlToYql(translators, sqlText, translationSettings, nullptr, nullptr,
-        generatedBody ? &effectiveSettings : nullptr);
+    auto queryAst = defaultColumn
+        ? TranslateDefaultExpression(sqlText, *defaultColumn, *translators.V1, translationSettings)
+        : NSQLTranslation::SqlToYql(translators, sqlText, translationSettings, nullptr, nullptr, generatedBody ? &effectiveSettings : nullptr);
     ctx.IssueManager.RaiseIssues(queryAst.Issues);
     if (generatedBody) {
         TIssues issues;

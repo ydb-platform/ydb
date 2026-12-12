@@ -112,9 +112,8 @@ class TDqPqWriteActor final: public NActors::TActorWithExceptionHandler<TActor<T
             , SubGroup(counters ? counters->GetSubgroup("sink", "PqSink") : MakeIntrusive<NMonitoring::TDynamicCounters>())
         {
             auto task = SubGroup;
-
-            if (enableStreamingQueriesCounters) {
-                task = task->GetSubgroup("tx_id", TxId);
+            if (enableStreamingQueriesCounters && counters) {
+                task = SubGroup = SubGroup->GetExpiringSubgroup("tx_id", TxId);
 
                 if (enableCountersPerTask) {
                     task = task->GetSubgroup("task_id", ToString(taskId));
@@ -144,10 +143,6 @@ class TDqPqWriteActor final: public NActors::TActorWithExceptionHandler<TActor<T
                 InFlyPendingCommitPublications = task->GetCounter("DeferredPublication/InFlyPendingCommit");
                 UnpublishedDataSize = task->GetCounter("DeferredPublication/UnpublishedDataSize");
             }
-        }
-
-        ~TMetrics() {
-            SubGroup->RemoveSubgroup("tx_id", TxId);
         }
 
         void ReportFirstContinuationToken() const {
@@ -188,7 +183,7 @@ class TDqPqWriteActor final: public NActors::TActorWithExceptionHandler<TActor<T
     private:
         const TInstant StartTime = TInstant::Now();
         const TString TxId;
-        const NMonitoring::TDynamicCounterPtr SubGroup;
+        NMonitoring::TDynamicCounterPtr SubGroup;
 
         NMonitoring::TDynamicCounters::TCounterPtr FirstContinuationTokenMs;
         TDuration TotalCancelLatency;
@@ -215,6 +210,12 @@ class TDqPqWriteActor final: public NActors::TActorWithExceptionHandler<TActor<T
             , EnableDeduplication(enableDeduplication)
             , EgressStats(egressStats)
         {
+        }
+
+        ~TDataBuffer() {
+            if (auto pendingInFly = Messages.size() + Inflight.size()) {
+                Metrics.InFlyData->Sub(pendingInFly);
+            }
         }
 
         bool Empty() const {
@@ -316,6 +317,22 @@ class TDqPqWriteActor final: public NActors::TActorWithExceptionHandler<TActor<T
             : Metrics(metrics)
             , EgressStats(egressStats)
         {
+        }
+
+        ~TCheckpointsState() {
+            if (PendingCheckpoint) {
+                if (!PendingCheckpoint->AllDataSent) {
+                    Metrics.InFlyCheckpoints->Dec();
+                } else {
+                    if (!PendingCheckpoint->AllAcksReceived) {
+                        Metrics.InFlyPendingAckCheckpoints->Dec();
+                    } else {
+                        if (PendingCheckpoint->DeferredPublicationIntId) {
+                            Metrics.InFlyPendingCommitCheckpoints->Dec();
+                        }
+                    }
+                }
+            }
         }
 
         bool Empty() const {
@@ -483,6 +500,12 @@ class TDqPqWriteActor final: public NActors::TActorWithExceptionHandler<TActor<T
                                  ? TStringBuilder() << sinkParams.GetDeferredPublicationExtIdPrefix() << ":" << taskId << ":" << outputIndex
                                  : TStringBuilder())
         {
+        }
+
+        ~TDeferredPublishState() {
+            if (InflightPublicationCommit) {
+                Metrics.UnpublishedDataSize->Sub(InflightPublicationCommit->UnpublishedDataSize);
+            }
         }
 
         operator bool() const {

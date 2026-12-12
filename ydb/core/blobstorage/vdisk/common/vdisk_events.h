@@ -3136,14 +3136,17 @@ namespace NKikimr {
     struct TEvVGenerationChange: public TEventLocal<TEvVGenerationChange, TEvBlobStorage::EvVGenerationChange> {
         TVDiskID NewVDiskId;
         TIntrusivePtr<TBlobStorageGroupInfo> NewInfo;
+        ui64 GenerationStartLsn; // filled by Skeleton for SyncLog
 
-        TEvVGenerationChange(const TVDiskID &newVDiskId, const TIntrusivePtr<TBlobStorageGroupInfo> &newInfo)
+        TEvVGenerationChange(const TVDiskID &newVDiskId, const TIntrusivePtr<TBlobStorageGroupInfo> &newInfo,
+                ui64 generationStartLsn = 0)
             : NewVDiskId(newVDiskId)
             , NewInfo(newInfo)
+            , GenerationStartLsn(generationStartLsn)
         {}
 
         TEvVGenerationChange *Clone() {
-            return new TEvVGenerationChange(NewVDiskId, NewInfo);
+            return new TEvVGenerationChange(NewVDiskId, NewInfo, GenerationStartLsn);
         }
 
         TString ToString() const override {

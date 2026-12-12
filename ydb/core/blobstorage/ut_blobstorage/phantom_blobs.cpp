@@ -990,11 +990,20 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
         const TActorId target = info->GetActorId(1);
         const TVDiskID targetVDisk = info->GetVDiskId(1);
         const TActorId edge = env.Runtime->AllocateEdgeActor(info->GetActorId(0).NodeId());
+        auto generationStartLsn = [&](const TBlobStorageGroupInfo& group, TSyncState cursor = {}) {
+            std::unique_ptr<TEvBlobStorage::TEvVSyncResult> reply =
+                env.SyncQuery<TEvBlobStorage::TEvVSyncResult, TEvBlobStorage::TEvVSync>(
+                    target, cursor, group.GetVDiskId(0), group.GetVDiskId(1));
+            UNIT_ASSERT(reply->Record.HasGenerationStartLsn());
+            return reply->Record.GetGenerationStartLsn();
+        };
+        ui64 initialBoundary = generationStartLsn(*info);
         // Leave a partially assembled response waiting for the phantom-flag snapshot.
         env.Runtime->Send(new IEventHandle(target, edge,
             new TEvBlobStorage::TEvVBlock(1, 1, targetVDisk, TInstant::Max())), edge.NodeId());
         auto blockResult = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVBlockResult>(edge, false);
         UNIT_ASSERT_VALUES_EQUAL(blockResult->Get()->Record.GetStatus(), NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(generationStartLsn(*info), initialBoundary);
         constexpr ui64 requestCookie = 42;
         auto sendFullSync = [&](const TSyncState& syncState) {
             env.Runtime->Send(new IEventHandle(target, edge, new TEvBlobStorage::TEvVSyncFull(syncState,
@@ -1050,6 +1059,12 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
         UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrProto::ERROR);
         UNIT_ASSERT(record.GetData().empty());
         UNIT_ASSERT_VALUES_EQUAL(response->Cookie, requestCookie);
+
+        ui64 boundary = generationStartLsn(*updated);
+        UNIT_ASSERT_GT(boundary, initialBoundary);
+        TSyncState cursor = SyncStateFromSyncState(initial->Get()->Record.GetSyncState());
+        cursor.SyncedLsn = boundary;
+        UNIT_ASSERT_VALUES_EQUAL(generationStartLsn(*updated, cursor), boundary);
     }
 
     Y_UNIT_TEST(PagedFullSyncRetainsIncrementalSuffix) {

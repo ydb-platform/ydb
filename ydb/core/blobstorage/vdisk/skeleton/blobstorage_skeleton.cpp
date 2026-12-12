@@ -23,6 +23,7 @@
 #include <ydb/core/blobstorage/base/blobstorage_checksum.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_iter.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_state.h>
+#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_sets.h>
 #include <ydb/core/blobstorage/vdisk/localrecovery/localrecovery_public.h>
 #include <ydb/core/blobstorage/vdisk/leader/vdisk_leader_participant.h>
 #include <ydb/core/blobstorage/vdisk/leader/vdisk_leader_state.h>
@@ -1761,10 +1762,9 @@ namespace NKikimr {
             YDB_LOG_DEBUG_CTX_COMP(ctx, BS_VDISK_OTHER, "TEvVStatus",
                 {"VDiskLogPrefix", VCtx->VDiskLogPrefix},
                 {"marker", "BSVS20"});
-            const bool durabilityReplDone = DurabilityReplDone && !RepeatRecoveryPending && !HasUnreadableBlobs;
             const TActorId aid = ctx.Register(CreateStatusRequestHandler(VCtx, Db->SkeletonID, Db->SyncerID, Db->SyncLogID,
                 IFaceMonGroup, SelfVDiskId, Db->GetVDiskIncarnationGuid(), GInfo, ev, ctx.SelfID, now,
-                ReplDone, durabilityReplDone, Config->BaseInfo.ReadOnly));
+                ReplDone, IsDurabilityReplicated(), Config->BaseInfo.ReadOnly));
             ActiveActors.Insert(aid, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
         }
 
@@ -2231,17 +2231,32 @@ namespace NKikimr {
             StartOsiris(ev->Sender, ctx);
         }
 
+        void Handle(TEvPeerSyncedForGeneration::TPtr& ev, const TActorContext& ctx) {
+            TVDiskID peer = ev->Get()->Peer;
+            if (RepeatRecoveryPeers && SelfVDiskId.SameGroupAndGeneration(peer)) {
+                *RepeatRecoveryPeers |= TBlobStorageGroupInfo::TGroupVDisks(&GInfo->GetTopology(), peer);
+                TryRepeatRecovery(ctx);
+            }
+        }
+
         void TryRepeatRecovery(const TActorContext& ctx) {
             if (CurrentStateFunc() != &TThis::StateNormal
-                    || !RepeatRecoveryPending || RepeatOsirisId || !Db->ReplID || !DurabilityReplDone
+                    || !RepeatRecoveryPeers || RepeatOsirisId || !Config->RunRepl || !DbBirthLsn
+                    || (Db->ReplID && !DurabilityReplDone)
                     || Config->BaseInfo.ReadOnly || GInfo->IsFailRealmExcluded(SelfVDiskId.FailRealm)) {
                 return;
             }
-            RepeatRecoveryPending = false;
-            DurabilityReplDone = false;
+            if (Db->LsnMngr->GetConfirmedLsnForSyncLog() < GenerationStartLsn) {
+                return;
+            }
+            *RepeatRecoveryPeers |= TBlobStorageGroupInfo::TGroupVDisks(&GInfo->GetTopology(), SelfVDiskId);
+            if (!GInfo->CheckQuorumForConfiguredGroup(*RepeatRecoveryPeers)) {
+                return;
+            }
+            RepeatRecoveryPeers.reset();
             ReplOnlyPhantomsRemain = false;
-            UpdateReplState();
             RepeatOsirisId = StartOsiris(SelfId(), ctx);
+            UpdateReplState();
         }
 
         void Handle(TEvOsirisDone::TPtr& ev, const TActorContext& ctx) {
@@ -2249,15 +2264,15 @@ namespace NKikimr {
                 return;
             }
             RepeatOsirisId = {};
-            if (RepeatRecoveryPending) {
-                // A newer policy arrived while the previous snapshot was being processed.
-                RepeatRecoveryPending = false;
-                RepeatOsirisId = StartOsiris(SelfId(), ctx);
+            if (RepeatRecoveryPeers) {
+                TryRepeatRecovery(ctx);
                 return;
             }
-            // The old scheduler has finished; recreate it to scan Hull from the beginning.
-            ctx.Send(Db->ReplID, new TEvents::TEvPoisonPill);
-            ActiveActors.Erase(Db->ReplID);
+            DurabilityReplDone = false;
+            if (Db->ReplID) {
+                ctx.Send(Db->ReplID, new TEvents::TEvPoisonPill);
+                ActiveActors.Erase(Db->ReplID);
+            }
             StartReplActor(ctx);
         }
 
@@ -2355,6 +2370,9 @@ namespace NKikimr {
             }
             if (FreshGate) {
                 FreshGate->Kick(ctx);
+            }
+            if (RepeatRecoveryPeers && !(*RepeatRecoveryPeers)[GInfo->GetOrderNumber(SelfVDiskId)]) {
+                TryRepeatRecovery(ctx);
             }
             if (VDiskCompactionState && !results.empty()) {
                 VDiskCompactionState->Logged(ctx, results.back().Lsn);
@@ -2739,6 +2757,7 @@ namespace NKikimr {
                     Config->EnablePersistentPhantomFlagStorage,
                     Config->PhantomFlagStorageLimit,
                     Config->VolatilePhantomFlagStorageBlobSizeLimit);
+            GenerationStartLsn = Db->LsnMngr->GetLastAllocatedLsnForSyncLog();
             Db->SyncLogID.Set(ctx.Register(CreateSyncLogActor(slCtx, GInfo, SelfVDiskId, std::move(repairedSyncLog))));
             ActiveActors.Insert(Db->SyncLogID, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE); // keep forever
 
@@ -2865,8 +2884,17 @@ namespace NKikimr {
                     {"marker", "BSVS31"});
                 DbBirthLsn = ev->Get()->DbBirthLsn;
                 Db->LsnMngr->AdvanceSyncLogRecoveryBase(*DbBirthLsn);
+                // An intact disk may have restarted before the previous Skeleton completed its Osiris pass.
+                bool waitForSync = ev->Get()->IntactRestart && Config->RunRepl && !Config->BaseInfo.ReadOnly
+                    && GInfo->Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc
+                    && GInfo->GetTopology().GetTotalFailRealmsNum() == 3 && !GInfo->IsFailRealmExcluded(SelfVDiskId.FailRealm);
+                if (waitForSync && !RepeatRecoveryPeers) {
+                    RepeatRecoveryPeers.emplace(&GInfo->GetTopology());
+                }
                 SkeletonIsUpAndRunning(ctx, Config->RunRepl);
-                if (Config->RunRepl) {
+                if (waitForSync) {
+                    TryRepeatRecovery(ctx);
+                } else if (Config->RunRepl) {
                     StartReplActor(ctx);
                 }
             } else {
@@ -3247,8 +3275,10 @@ namespace NKikimr {
             if (msg->NewInfo->GroupGeneration > GInfo->GroupGeneration) {
                 const std::optional<EMirror3dcLayout> previousDurability = GetDurabilityLayout(*GInfo);
                 const std::optional<EMirror3dcLayout> nextDurability = GetDurabilityLayout(*msg->NewInfo);
-                RepeatRecoveryPending |= previousDurability && nextDurability
-                    && previousDurability != nextDurability;
+                if (RepeatRecoveryPeers || (previousDurability && nextDurability && previousDurability != nextDurability)) {
+                    RepeatRecoveryPeers.emplace(&msg->NewInfo->GetTopology());
+                }
+                GenerationStartLsn = Db->LsnMngr ? Db->LsnMngr->GetLastAllocatedLsnForSyncLog() : 0;
             }
 
             // Save locally
@@ -3269,11 +3299,15 @@ namespace NKikimr {
             VPatchCtx = nullptr;
 
             // send command to Synclog
-            ctx.Send(Db->SyncLogID, ev->Get()->Clone());
+            if (Db->SyncLogID) {
+                ctx.Send(Db->SyncLogID, new TEvVGenerationChange(SelfVDiskId, GInfo, GenerationStartLsn));
+            }
             // send command to Syncer
             ctx.Send(Db->SyncerID, ev->Get()->Clone());
             // send command to Repl
-            ctx.Send(Db->ReplID, ev->Get()->Clone());
+            if (Db->ReplID) {
+                ctx.Send(Db->ReplID, ev->Get()->Clone());
+            }
             // send command to AnubisRunner
             ctx.Send(Db->AnubisRunnerID, ev->Get()->Clone());
             // send command to scrub actor
@@ -3289,6 +3323,9 @@ namespace NKikimr {
                 ctx.Send(Db->SyncFullHandlerID, ev->Get()->Clone());
             }
 
+            if (RepeatRecoveryPeers && CurrentStateFunc() == &TThis::StateNormal) {
+                UpdateReplState();
+            }
             TryRepeatRecovery(ctx);
 
             // FIXME: reconfigure handoff
@@ -3435,9 +3472,12 @@ namespace NKikimr {
             ctx.Send(ev->Forward(*SkeletonFrontIDPtr));
         }
 
+        bool IsDurabilityReplicated() const {
+            return DurabilityReplDone && !RepeatRecoveryPeers && !RepeatOsirisId && !HasUnreadableBlobs;
+        }
+
         void UpdateReplState() {
-            const bool ready = DurabilityReplDone && !HasUnreadableBlobs;
-            UpdateVDiskStatus(ready ? NKikimrBlobStorage::READY : NKikimrBlobStorage::REPLICATING);
+            UpdateVDiskStatus(IsDurabilityReplicated() ? NKikimrBlobStorage::READY : NKikimrBlobStorage::REPLICATING);
         }
 
         void Handle(TEvRestoreCorruptedBlob::TPtr ev, const TActorContext& ctx) {
@@ -3792,6 +3832,7 @@ namespace NKikimr {
             HFunc(NPDisk::TEvCutLog, Handle)
             IgnoreFunc(TEvRecoveryLogCutDone)
             HFunc(TEvVGenerationChange, Handle)
+            HFunc(TEvPeerSyncedForGeneration, Handle)
             HFunc(TEvBlobStorage::TEvVDiskLeaderElectionHello, HandleVDiskLeaderElection)
             HFunc(TEvBlobStorage::TEvVDiskLeaderElectionRequestVote, HandleVDiskLeaderElection)
             HFunc(TEvBlobStorage::TEvVDiskLeaderElectionHeartbeat, HandleVDiskLeaderElection)
@@ -3860,6 +3901,7 @@ namespace NKikimr {
             HFunc(TEvRecoveryLogCutDone, Handle)
             HFunc(NPDisk::TEvConfigureSchedulerResult, Handle)
             HFunc(TEvVGenerationChange, Handle)
+            HFunc(TEvPeerSyncedForGeneration, Handle)
             HFunc(TEvBlobStorage::TEvVDiskLeaderElectionHello, HandleVDiskLeaderElection)
             HFunc(TEvBlobStorage::TEvVDiskLeaderElectionRequestVote, HandleVDiskLeaderElection)
             HFunc(TEvBlobStorage::TEvVDiskLeaderElectionHeartbeat, HandleVDiskLeaderElection)
@@ -3951,6 +3993,7 @@ namespace NKikimr {
             HFunc(TEvRecoveryLogCutDone, Handle)
             HFunc(NPDisk::TEvConfigureSchedulerResult, Handle)
             HFunc(TEvVGenerationChange, Handle)
+            HFunc(TEvPeerSyncedForGeneration, Handle)
             HFunc(TEvBlobStorage::TEvVDiskLeaderElectionHello, HandleVDiskLeaderElection)
             HFunc(TEvBlobStorage::TEvVDiskLeaderElectionRequestVote, HandleVDiskLeaderElection)
             HFunc(TEvBlobStorage::TEvVDiskLeaderElectionHeartbeat, HandleVDiskLeaderElection)
@@ -3999,6 +4042,7 @@ namespace NKikimr {
             HFunc(TEvents::TEvPoisonPill, HandlePoison)
             HFunc(TEvents::TEvGone, Handle)
             HFunc(TEvVGenerationChange, Handle)
+            HFunc(TEvPeerSyncedForGeneration, Handle)
             HFunc(TEvBlobStorage::TEvVDiskLeaderElectionHello, HandleVDiskLeaderElection)
             HFunc(TEvBlobStorage::TEvVDiskLeaderElectionRequestVote, HandleVDiskLeaderElection)
             HFunc(TEvBlobStorage::TEvVDiskLeaderElectionHeartbeat, HandleVDiskLeaderElection)
@@ -4136,7 +4180,8 @@ namespace NKikimr {
         NMonGroup::TSyncLogIFaceGroup SyncLogIFaceGroup;
         std::shared_ptr<NMonGroup::TVDiskIFaceGroup> IFaceMonGroup;
         std::shared_ptr<NMonGroup::TFullSyncGroup> FullSyncGroup;
-        bool RepeatRecoveryPending = false;
+        std::optional<TBlobStorageGroupInfo::TGroupVDisks> RepeatRecoveryPeers;
+        ui64 GenerationStartLsn = 0;
         TActorId RepeatOsirisId;
         bool ReplDone = false;
         bool DurabilityReplDone = false;

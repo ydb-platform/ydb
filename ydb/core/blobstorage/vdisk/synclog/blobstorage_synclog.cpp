@@ -101,6 +101,7 @@ namespace NKikimr {
             TIntrusivePtr<TBlobStorageGroupInfo> GInfo;
             // actual self VDiskID, it is changed during BlobStorage Group reconfiguration
             TVDiskID SelfVDiskId;
+            ui64 GenerationStartLsn;
             std::unique_ptr<TSyncLogRepaired> Repaired;
             TSyncLogNeighborsPtr NeighborsPtr;
             const TVDiskIncarnationGuid VDiskIncarnationGuid;
@@ -172,6 +173,7 @@ namespace NKikimr {
                     auto result = std::make_unique<TEvBlobStorage::TEvVSyncResult>(status, SelfVDiskId, syncState,
                         true, SlCtx->VCtx->GetOutOfSpaceState().GetLocalStatusFlags(), now,
                         SlCtx->CountersMonGroup.UnequalGuidPtr(), nullptr, ev->GetChannel());
+                    result->Record.SetGenerationStartLsn(GenerationStartLsn);
                     SendVDiskResponse(ctx, ev->Sender, result.release(), ev->Cookie, SlCtx->VCtx, {});
                     return;
                 }
@@ -185,7 +187,7 @@ namespace NKikimr {
                 // process the request further asyncronously
                 NeighborsPtr->Lock(sourceVDisk, readFrom.SyncedLsn);
                 auto aid = ctx.Register(CreateSyncLogReaderActor(SlCtx, VDiskIncarnationGuid, ev, ctx.SelfID, KeeperId,
-                    SelfVDiskId, sourceVDisk, GetDbBirthLsn(), now));
+                    SelfVDiskId, sourceVDisk, GetDbBirthLsn(), GenerationStartLsn, now));
                 ActiveActors.Insert(aid, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
             }
 
@@ -277,6 +279,7 @@ namespace NKikimr {
             void Handle(TEvVGenerationChange::TPtr &ev, const TActorContext &ctx) {
                 Y_UNUSED(ctx);
                 auto *msg = ev->Get();
+                GenerationStartLsn = msg->GenerationStartLsn;
                 GInfo = msg->NewInfo;
                 Y_VERIFY_S(msg->NewVDiskId == msg->NewInfo->GetVDiskId(SlCtx->VCtx->ShortSelfVDisk),
                     SlCtx->VCtx->VDiskLogPrefix);
@@ -350,6 +353,7 @@ namespace NKikimr {
                 , SlCtx(slCtx)
                 , GInfo(ginfo)
                 , SelfVDiskId(selfVDiskId)
+                , GenerationStartLsn(slCtx->LsnMngr->GetLastAllocatedLsnForSyncLog())
                 , Repaired(std::move(repaired))
                 , NeighborsPtr()
                 , VDiskIncarnationGuid(Repaired->SyncLogPtr->Header.VDiskIncarnationGuid)

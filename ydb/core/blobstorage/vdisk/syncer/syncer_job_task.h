@@ -158,6 +158,7 @@ namespace NKikimr {
             bool CheckFragmentFormat(const TString& data);
             const TSyncState& GetCheckpoint() const { return TailCheckpoint ? *TailCheckpoint : OldSyncState; }
             bool HasCommittedBaseline() const { return TailCheckpoint.Defined(); }
+            void ReportGenerationSync(const NKikimrBlobStorage::TEvVSyncResult& reply, const TSyncState& applied);
             void ConfirmTailCheckpoint(const TSyncState& checkpoint);
             TSjOutcome FinishTail(ESyncStatus status, const TSyncState& completed);
 

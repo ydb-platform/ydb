@@ -903,6 +903,9 @@ message TEvVSyncResult {
     optional uint32 StatusFlags = 8;
     // Echoes the requested start of a speculative read; NewSyncState is its end.
     optional TSyncState ReadAfter = 9;
+    // Last SyncLog LSN allocated when the source installed this group generation.
+    // On VDisk startup the recovered SyncLog prefix is used as the boundary.
+    optional uint64 GenerationStartLsn = 10;
 }
 
 enum ESyncFullStage {

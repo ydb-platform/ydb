@@ -3485,6 +3485,9 @@ Y_UNIT_TEST_SUITE(TestSqsTopicHttpProxy) {
         const auto legacyUrl = GetPathFromQueueUrlMap(create("legacy@consumer", legacyArn));
         const auto beforeUpgrade = readTargetArn(legacyUrl);
         UNIT_ASSERT_VALUES_EQUAL(beforeUpgrade, legacyArn);
+        const auto refreshed = queueArn("Root/dlq@consumer");
+        UNIT_ASSERT_VALUES_EQUAL(refreshed, legacyArn);
+        UNIT_ASSERT_VALUES_EQUAL(GetPathFromQueueUrlMap(create("legacy@consumer", refreshed)), legacyUrl);
         UNIT_ASSERT_VALUES_EQUAL(GetPathFromQueueUrlMap(create("legacy@consumer", beforeUpgrade)), legacyUrl);
         UNIT_ASSERT_VALUES_EQUAL(GetByPath<TString>(create("legacy@consumer", absoluteArn, 400), "__type"), "ValidationError");
 

@@ -213,7 +213,8 @@ namespace NKikimr::NSqsTopic::V1 {
                 {"path", FullTopicPath_});
             PQGroup = topicInfo.Info->Description;
             SelfInfo = topicInfo.Self->Info;
-            if (HasAttribute("QueueArn") && AppData()->PQConfig.GetTopicsAreFirstClassCitizen()) {
+            if (HasAttribute("QueueArn") && AppData()->FeatureFlags.GetEnableRelativePaths() &&
+                AppData()->PQConfig.GetTopicsAreFirstClassCitizen()) {
                 // The queue URL was used for lookup, but a /v1 redrive ARN uses the legacy DLQ decoder.
                 const auto path = topicInfo.CdcStream ? TString(ExtractParent(topicInfo.RealPath)) : topicInfo.RealPath;
                 if (NPQ::NormalizeDlqTopicPath(QueueUrl_->TopicPath, QueueUrl_->Database) != path) {

@@ -566,6 +566,22 @@ private:
     TDriver WriterDriver;
 };
 
+void RetryBeforeDeliveringValidationResponse(
+    TTestActorRuntime& runtime, TActorId edge, const NKikimrSchemeOp::TTableDescription& schema)
+{
+    NActors::TBlockEvents<NPrivateEvents::TEvValidateColumnExpressionsRequest> requests(runtime);
+    NActors::TBlockEvents<NPrivateEvents::TEvValidateColumnExpressionsResponse> replies(runtime);
+    const auto validator = runtime.Register(CreateColumnExpressionValidator(edge, "/Root", schema));
+
+    runtime.WaitFor("KQP column expression validation request", [&] { return !requests.empty(); });
+    UNIT_ASSERT_VALUES_EQUAL(NActors::ActorIdFromProto(requests.front()->Get()->Record.GetOwner()), edge);
+    requests.Stop().Unblock();
+
+    runtime.WaitFor("KQP column expression validation result", [&] { return !replies.empty(); });
+    runtime.Send(validator, edge, new TEvents::TEvWakeup(replies.front()->Cookie));
+    replies.Stop().Unblock();
+}
+
 class TCompileAdmissionTest {
     static TKikimrSettings MakeSettings(ui32 maxActive) {
         auto config = DefaultExprAppConfig();
@@ -934,24 +950,17 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         addExpression("legacy_value", "String", "CurrentLanguageVersion() || CAST(RandomNumber(1) * 0ul AS String)", true, true);
 
         const auto validate = [&](bool delayResponse = false) {
-            const auto registerValidator = [&] { return runtime.Register(CreateColumnExpressionValidator(edge, "/Root", schema)); };
             if (delayResponse) {
-                NActors::TBlockEvents<NPrivateEvents::TEvValidateColumnExpressionsRequest> requests(runtime);
-                NActors::TBlockEvents<NPrivateEvents::TEvValidateColumnExpressionsResponse> replies(runtime);
-                const auto validator = registerValidator();
-                runtime.WaitFor("KQP column expression validation request", [&] { return !requests.empty(); });
-                UNIT_ASSERT_VALUES_EQUAL(NActors::ActorIdFromProto(requests.front()->Get()->Record.GetOwner()), edge);
-                requests.Stop().Unblock();
-                runtime.WaitFor("KQP column expression validation result", [&] { return !replies.empty(); });
-                runtime.Send(validator, edge, new TEvents::TEvWakeup(replies.front()->Cookie));
-                replies.Stop().Unblock();
+                RetryBeforeDeliveringValidationResponse(runtime, edge, schema);
             } else {
-                registerValidator();
+                runtime.Register(CreateColumnExpressionValidator(edge, "/Root", schema));
             }
+
             auto result = runtime.GrabEdgeEvent<NPrivateEvents::TEvValidateColumnExpressionsResponse>(edge, TDuration::Seconds(30));
             UNIT_ASSERT(result);
             return result;
         };
+
         const auto valid = validate(!Remote);
         UNIT_ASSERT_VALUES_EQUAL_C(valid->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, valid->Get()->Record.GetError());
         const auto& validated = valid->Get()->Record.GetSchema();

@@ -75,25 +75,39 @@ void TSnapshotOrdering::OnMediatorTimeReady() {
 
 TSnapshotOrdering::TNoTxWritePlan TSnapshotOrdering::GetPlanForNoTxWrite(const IPlannedTxs& plannedTxs) const {
     YDB_LOG_VERIFY(MediatorTime.Ready());
-    const ui64 observedStep = GetMaxObservedStep();
-    const auto lowerBound = std::max({ LastPlannedSnapshot, MaxAdmittedScanSnapshot, LastCommittedNoTxSnapshot, LastInternalCommitSnapshot });
-    const bool noPendingTx = !plannedTxs.GetFirstPendingSnapshot();
-    if (noPendingTx) {
-        if (lowerBound.GetPlanStep() < observedStep) {
-            return { NOlap::TSnapshot(observedStep, 1), /*MustQueue=*/false };
-        } else {
-            const auto next = NextValidSnapshot(lowerBound);
-            // providing read-after-write guarantee here
-            // if we commit notx right away, a scan may come from the same client
-            // and we let it read only up to observedStep, so it won't see its previous write.
-            const bool mustQueue = next.GetPlanStep() > observedStep;
-            return { next, mustQueue };
-        }
-    } else {
-        const auto lastPendingNoTx = plannedTxs.GetLastPendingNoTxSnapshot().value_or(NOlap::TSnapshot::Zero());
-        const auto next = NextValidSnapshot(std::max(lowerBound, lastPendingNoTx));
-        return { std::max(NOlap::TSnapshot(observedStep, 1), next), /*MustQueue=*/true };
+    if (!plannedTxs.GetFirstPendingSnapshot()) {
+        return PlanNoTxWriteWithEmptyQueue();
     }
+    return PlanNoTxWriteWithPendingTxs(plannedTxs);
+}
+
+TSnapshotOrdering::TNoTxWritePlan TSnapshotOrdering::PlanNoTxWriteWithEmptyQueue() const {
+    const ui64 observedStep = GetMaxObservedStep();
+    const auto lastUsedSnapshot =
+        std::max({ LastPlannedSnapshot, MaxAdmittedScanSnapshot, LastCommittedNoTxSnapshot, LastInternalCommitSnapshot });
+    if (lastUsedSnapshot.GetPlanStep() < observedStep) {
+        return { NOlap::TSnapshot(observedStep, 1), /*MustQueue=*/false };
+    }
+
+    const auto next = NextValidSnapshot(lastUsedSnapshot);
+    // A fresh scan after the write reply must be able to see the write.
+    const bool mustQueue = next.GetPlanStep() > observedStep;
+    return { next, mustQueue };
+}
+
+TSnapshotOrdering::TNoTxWritePlan TSnapshotOrdering::PlanNoTxWriteWithPendingTxs(const IPlannedTxs& plannedTxs) const {
+    const auto& plans = plannedTxs.GetQueuedPlannedTxs();
+    // The first queued plan may already have voted, and new writes must not prolong its wait.
+    const auto planToFollow = plans.empty() ? LastPlannedSnapshot : *plans.begin();
+    const auto lastPendingNoTx = plannedTxs.GetLastPendingNoTxSnapshot().value_or(NOlap::TSnapshot::Zero());
+    auto candidate = NextValidSnapshot(
+        std::max({ planToFollow, lastPendingNoTx, MaxAdmittedScanSnapshot, LastCommittedNoTxSnapshot, LastInternalCommitSnapshot }));
+
+    // Later plans may already own the candidate and consecutive snapshots. The write can use the first gap.
+    for (auto it = plans.lower_bound(candidate); it != plans.end() && *it == candidate; ++it) {
+        candidate = NextValidSnapshot(candidate);
+    }
+    return { candidate, /*MustQueue=*/true };
 }
 
 void TSnapshotOrdering::OnNoTxWriteCommitted(const NOlap::TSnapshot& snapshot) {

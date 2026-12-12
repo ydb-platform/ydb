@@ -65,6 +65,10 @@ public:
 
     void OnScanAdmitted(const NOlap::TSnapshot& snapshot);
     void OnMediatorTimeReady();
+
+private:
+    TNoTxWritePlan PlanNoTxWriteWithEmptyQueue() const;
+    TNoTxWritePlan PlanNoTxWriteWithPendingTxs(const IPlannedTxs& plannedTxs) const;
 };
 
 }   // namespace NKikimr::NColumnShard

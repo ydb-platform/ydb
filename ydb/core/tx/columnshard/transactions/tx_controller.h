@@ -197,6 +197,7 @@ public:
     virtual std::optional<NOlap::TSnapshot> GetFirstPendingSnapshot() const = 0;
     virtual std::optional<NOlap::TSnapshot> GetLastPendingNoTxSnapshot() const = 0;
     virtual std::optional<NOlap::TSnapshot> GetFirstPlannedSnapshot() const = 0;
+    virtual const std::set<NOlap::TSnapshot>& GetQueuedPlannedTxs() const = 0;
     virtual std::optional<TNextTx> GetNextTxToExecute() const = 0;
 };
 
@@ -572,6 +573,11 @@ public:
     std::optional<NOlap::TSnapshot> GetFirstPendingSnapshot() const override;
     std::optional<NOlap::TSnapshot> GetLastPendingNoTxSnapshot() const override;
     std::optional<NOlap::TSnapshot> GetFirstPlannedSnapshot() const override;
+
+    const std::set<NOlap::TSnapshot>& GetQueuedPlannedTxs() const override {
+        return PlanQueue;
+    }
+
     std::optional<TTxInfo> GetTxInfo(const ui64 txId, ETxOperatorStatus status) const;
     TTxInfo GetTxInfoVerified(const ui64 txId, ETxOperatorStatus status) const;
     NEvents::TDataEvents::TCoordinatorInfo BuildCoordinatorInfo(const TTxInfo& txInfo) const;

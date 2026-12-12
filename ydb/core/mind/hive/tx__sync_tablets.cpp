@@ -133,13 +133,16 @@ public:
                 tablet->SendStopTablet(Local, SideEffects);
             }
         };
+        const auto stopReportedTablet = [&](TFullTabletId tabletId, ui32 generation) {
+            SideEffects.Send(Local, new TEvLocal::TEvStopTablet(tabletId, generation));
+            tabletsToRestart.erase(tabletId);
+        };
         const auto rejectUnexpectedTablet = [&](const TTabletInfo& tablet, const NKikimrLocal::TEvSyncTablets_TTabletInfo& reported) {
             if (!Self->BridgeInfo || tablet.IsPresentOnLocal(Local) || tablet.GetNodeFilter().IsAllowedPile(node.BridgePileId)) {
                 return false;
             }
             const auto tabletId = tablet.GetFullTabletId();
-            SideEffects.Send(Local, new TEvLocal::TEvStopTablet(tabletId, reported.GetGeneration()));
-            tabletsToRestart.erase(tabletId);
+            stopReportedTablet(tabletId, reported.GetGeneration());
             if (tablet.IsStopped()) {
                 tabletsToBoot.insert(tabletId);
             }
@@ -149,6 +152,10 @@ public:
             auto tabletId = std::pair<TTabletId, TFollowerId>(ti.GetTabletId(), ti.GetFollowerId());
             TTabletInfo* tablet = Self->FindTablet(tabletId);
             if (tablet) {
+                if (!tablet->GetLeader().IsReadyToWork()) {
+                    stopReportedTablet(tabletId, ti.GetGeneration());
+                    continue;
+                }
                 if (rejectUnexpectedTablet(*tablet, ti)) {
                     continue;
                 }
@@ -174,6 +181,11 @@ public:
             auto tabletId = std::pair<TTabletId, TFollowerId>(ti.GetTabletId(), ti.GetFollowerId());
             TTabletInfo* tablet = Self->FindTablet(tabletId);
             if (tablet) {
+                const auto state = tablet->GetLeader().State;
+                if (state == ETabletState::Stopped || state == ETabletState::Stopping || state == ETabletState::StoppingInGroupAssignment) {
+                    stopReportedTablet(tabletId, ti.GetGeneration());
+                    continue;
+                }
                 if (rejectUnexpectedTablet(*tablet, ti)) {
                     continue;
                 }

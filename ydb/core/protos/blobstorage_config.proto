@@ -148,6 +148,19 @@ message TPDiskFilter {
     repeated TRequiredProperty Property = 1; // conjunction of required properties; the same properties must not repeat
 }
 
+// A disk must match at least one filter in this list. Each purpose has at most one list per pool.
+message TPDiskFilterList {
+    enum EPurpose {
+        TargetLocations = 0;
+    }
+    repeated TPDiskFilter Filters = 1;
+    EPurpose Purpose = 2;
+}
+
+message TPDiskFilterLists {
+    repeated TPDiskFilterList Lists = 1;
+}
+
 // Allocation overrides shared by BSC and distconf. Selectors are independent: an empty Kind list selects no
 // dynamic pools unless AllKinds is set; StaticGroupOverride selects static groups without reserving a pool kind.
 message TStoragePoolPileOverride {
@@ -198,6 +211,9 @@ message TDefineStoragePool {
     optional bool BridgeMode = 16;
     // Dedicated ordinary pool for the BlobDepot tablets owned by this backup pile.
     optional string BackupPileName = 17;
+    // A disk must match PDiskFilter and every additional list. An empty list matches no disks.
+    // DefineStoragePool may seed these at creation. Subsequent changes use UpdateStoragePoolPDiskFilters.
+    repeated TPDiskFilterList AdditionalPDiskFilters = 18;
 
     // item's generation to prevent concurrent modification
     uint64 ItemConfigGeneration = 100;
@@ -234,6 +250,16 @@ message TUpdateStoragePoolSettings {
     TStoragePoolSettings Settings = 3;
     // names of TStoragePoolSettings fields to reset, so the pool inherits the global value again
     repeated string Reset = 4;
+}
+
+// Atomically replace or remove the lists for the specified purposes. Omitted purposes keep their lists.
+// Each purpose may appear only once across both fields.
+message TUpdateStoragePoolPDiskFilters {
+    uint64 BoxId = 1;
+    uint64 StoragePoolId = 2;
+    uint64 ItemConfigGeneration = 3;
+    repeated TPDiskFilterList.EPurpose ResetPurposes = 4;
+    repeated TPDiskFilterList AdditionalPDiskFilters = 5;
 }
 
 message TReadStoragePool {
@@ -858,6 +884,7 @@ message TConfigRequest {
             TUpdateStoragePoolSettings UpdateStoragePoolSettings = 63;
             TChangeStoragePoolBridgeMode ChangeStoragePoolBridgeMode = 64;
             TUpdateBlobDepotS3 UpdateBlobDepotS3 = 69;
+            TUpdateStoragePoolPDiskFilters UpdateStoragePoolPDiskFilters = 70;
 
             // commands intended for internal use
             TReassignGroupDisk ReassignGroupDisk = 19;

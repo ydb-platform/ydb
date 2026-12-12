@@ -82,6 +82,7 @@ feature_flags:
 | `enable_checksum_table` | Checksum calculation with [`CHECKSUM TABLE`](../../yql/reference/syntax/checksum-table.md) and [`DigestAggregate`](../../yql/reference/udf/list/digest-aggregate.md). |
 | `enable_column_statistics` | Collecting [column statistics](../../yql/reference/syntax/analyze.md) with `ANALYZE` and using them in the [cost-based optimizer](../../concepts/query_execution/optimizer.md#statistics) to choose query plans |
 | `enable_analyze_sampling` | [Sampled statistics collection](../../yql/reference/syntax/analyze.md#sampling) with `ANALYZE ... SAMPLE` |
+| `enable_backup_table_checksum` | [Table checksums](../ydb-cli/export-import/file-structure.md#table-checksums) for server-side S3 and filesystem export and import of row tables. Disabled by default. |
 | `enable_view_export` | Support for views (`VIEW`) in backup and restore operations |
 | `enable_export_auto_dropping` | Automatic deletion of temporary directories and tables when exporting to S3 |
 | `enable_followers_stats` | System views with information about the [history of overloaded partitions](../../dev/system-views.md#top-overload-partitions) |

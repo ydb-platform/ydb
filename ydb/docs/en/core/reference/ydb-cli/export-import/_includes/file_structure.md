@@ -87,20 +87,49 @@ The format of data files is `.csv`, where each row corresponds to a record in th
 
 ## Checksums {#checksums}
 
-{% note info %}
+### File checksums {#file-checksums}
 
-File checksums are only generated when exporting to S3-compatible object storage.
+With `enable_checksums_export` enabled, server-side exports to S3 or the filesystem write file checksums to accompanying `.sha256` files. The flag is enabled by default.
 
-{% endnote %}
-
-{{ ydb-short-name }} generates a checksum for each export file and saves it to a corresponding file with the `.sha256` suffix.
-
-The file checksum can be validated using the `sha256sum` console utility:
+{{ ydb-short-name }} calculates file checksums before compression and encryption. To verify a file manually, decrypt it if needed, then decompress it if needed. The following example verifies a table's `scheme.pb` with `sha256sum`.
 
 ```sh
 $ sha256sum -c scheme.pb.sha256
 scheme.pb: OK
 ```
+
+### Table checksums {#table-checksums}
+
+When the [`enable_backup_table_checksum`](../../../configuration/feature_flags.md#functional-flags) feature flag is enabled, server-side export to S3 or the filesystem calculates one checksum per base row table as it scans the data. The checksum includes the row count and a combined hash of the same column values as [`CHECKSUM TABLE`](../../../../yql/reference/syntax/checksum-table.md), including `NULL` values. It is independent of row order and partitioning. A checksum calculation error fails the export.
+
+The hash excludes columns whose names start with `_yql_`, `__ydb_row_id`, `__ydb_cluster`, `__ydb_create_time`, `__ydb_message_group_id`, `__ydb_offset`, `__ydb_partition_id`, `__ydb_seq_no`, `__ydb_user_attributes`, or `__ydb_write_time`. The backup still includes these columns.
+
+The table's `metadata.json` contains `"table_checksum_enabled": true` when the export includes a checksum. The checksum itself is saved in `table_checksum.json` in the same directory. For encrypted exports, the files are named `metadata.json.enc` and `table_checksum.json.enc`. The checksum file contains the format version, hash algorithm, row count as a decimal string, and hash as a hexadecimal string.
+
+```json
+{"version":1,"algorithm":"CityHash64","count":"123","hash":"35AA8C37C0CAF564"}
+```
+
+When validation is enabled, import reads the checksum file if the metadata advertises it. Import calculates the checksum as it writes the rows and compares the result with the archived value when the table restore finishes. A mismatch or a missing, invalid, or unsupported advertised checksum fails the import. Restored tables and their data remain in the database, including the table with the checksum mismatch. To retry the import, use an unused destination path.
+
+The first checksum error stops new work and requests cancellation of the other active restores. The operation also reports mismatches already recorded for other tables when cancellation began. Use [`ydb operation get`](../../operation-get.md) to see the issues.
+
+Use `--skip-checksum-validation` in the CLI or `skip_checksum_validation` in the API to skip validation of table checksums and file checksums for individual objects. When the root `metadata.json` advertises checksums, an import that uses a shared object mapping still validates that file and the metadata and mapping files in `SchemaMapping`. The option is off by default.
+
+#### Configuration requirements {#table-checksum-requirements}
+
+The `enable_backup_table_checksum` flag is disabled by default. For S3, use the following configuration on the source cluster before starting export and on the destination cluster before starting import.
+
+```yaml
+feature_flags:
+  enable_backup_table_checksum: true
+```
+
+For filesystem/NFS export and import, also enable `enable_fs_backups`, which is disabled by default. See the [NFS backup requirements](../../../../recipes/backup/nfs-backup/nfs-backup.md#nfs-feature-flags).
+
+{{ ydb-short-name }} reads the flag when each operation starts. An import can succeed without comparing table checksums if the flag is disabled on the destination or the backup contains no table checksum. Check the [effective configuration](../../../configuration/feature_flags.md#check-availability) on the nodes serving the source and destination databases.
+
+A manual check can use [`CHECKSUM TABLE`](../../../../yql/reference/syntax/checksum-table.md) with the algorithm recorded in `table_checksum.json`. This SQL command requires the separate `enable_checksum_table` flag. For the result to reflect the restored data, the table must remain unchanged from the end of import until the query finishes.
 
 ## Examples {#example}
 

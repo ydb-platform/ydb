@@ -447,10 +447,14 @@ Y_UNIT_TEST_SUITE(TDDiskActorPDiskTest) {
             ctx.SendAndGrab<TEvGateState>(new TEvControlGate(TEvReadPersistentBufferResult::EventType));
             ctx.Send(sync(1).release());
             WaitNativeGate(ctx);
+            AssertStatus<TEvSyncResult>(ctx.SendAndGrab<TEvSyncResult>(sync(1).release()), TReplyStatus::BUSY);
             AssertStatus<TEvSyncResult>(ctx.SendAndGrab<TEvSyncResult>(sync(2).release()), TReplyStatus::BUSY);
             ctx.SendAndGrab<TEvGateState>(new TEvControlGate(0, true));
             AssertStatus<TEvSyncResult>(ctx.Grab<TEvSyncResult>(), TReplyStatus::OK);
+            AssertStatus<TEvSyncResult>(ctx.SendAndGrab<TEvSyncResult>(sync(1).release()), TReplyStatus::OK);
             AssertStatus<TEvSyncResult>(ctx.SendAndGrab<TEvSyncResult>(sync(2).release()), TReplyStatus::OK);
+            AssertReadResult(ctx.SendAndGrab<TEvReadResult>(new TEvRead(destinationCreds, selector, {true})),
+                newerPayload, checksums);
 
             ctx.RestartDDisk(0);
             destinationCreds = Connect(ctx, tabletId, generation);

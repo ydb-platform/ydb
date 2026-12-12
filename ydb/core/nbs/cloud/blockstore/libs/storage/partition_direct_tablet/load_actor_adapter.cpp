@@ -38,8 +38,10 @@ bool CrossesStripe(const TVolumeConfig& volumeConfig, TBlockRange64 range)
 ////////////////////////////////////////////////////////////////////////////////
 
 TLoadActorAdapter::TLoadActorAdapter(
-    std::shared_ptr<TFastPathService> fastPathService)
+    std::shared_ptr<TFastPathService> fastPathService,
+    EChecksumMode checksumMode)
     : FastPathService(std::move(fastPathService))
+    , ChecksumMode(checksumMode)
 {}
 
 void TLoadActorAdapter::Bootstrap(const TActorContext& ctx)
@@ -96,6 +98,9 @@ void TLoadActorAdapter::HandleWriteBlocksRequest(
 
     auto request = std::make_shared<TWriteBlocksLocalRequest>(
         TRequestHeaders{.VolumeConfig = volumeConfig, .Range = range});
+    if (ChecksumMode == EChecksumMode::Enabled) {
+        request->Checksums = CalculateBlockChecksums(sglist);
+    }
     request->Sglist = TGuardedSgList(std::move(sglist));
 
     auto future = FastPathService->WriteBlocksLocal(
@@ -210,10 +215,12 @@ STFUNC(TLoadActorAdapter::StateWork)
 
 TActorId CreateLoadActorAdapter(
     const TActorId& owner,
-    std::shared_ptr<TFastPathService> fastPathService)
+    std::shared_ptr<TFastPathService> fastPathService,
+    EChecksumMode checksumMode)
 {
-    auto actor =
-        std::make_unique<TLoadActorAdapter>(std::move(fastPathService));
+    auto actor = std::make_unique<TLoadActorAdapter>(
+        std::move(fastPathService),
+        checksumMode);
 
     return TActivationContext::Register(
         actor.release(),

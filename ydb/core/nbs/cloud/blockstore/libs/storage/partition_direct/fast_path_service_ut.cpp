@@ -117,6 +117,30 @@ public:
     }
 };
 
+// Supplies an idle group and lets a test delay its shutdown.
+class TStoppingDirectBlockGroupMock final: public TDirectBlockGroupMock
+{
+public:
+    TStoppingDirectBlockGroupMock()
+    {
+        RestoreDBGPBuffersHandler = [](ui32)
+        {
+            return NThreading::MakeFuture(TDBGRestoreResponse{});
+        };
+        ScheduleHandler = [](TDuration, TCallback) {
+        };
+    }
+
+    std::atomic<ui32> StopCalls{0};
+    NThreading::TFuture<void> StopResult = NThreading::MakeFuture();
+
+    NThreading::TFuture<void> Stop() override
+    {
+        ++StopCalls;
+        return StopResult;
+    }
+};
+
 // Runs one real DBG through the fast-path service with manual timer delivery.
 struct TShutdownFixture: public TDBGFixture
 {
@@ -137,14 +161,7 @@ struct TShutdownFixture: public TDBGFixture
         groups.reserve(DefaultVolumeDirectBlockGroupCount);
         groups.push_back(std::move(group));
         for (size_t i = 1; i < DefaultVolumeDirectBlockGroupCount; ++i) {
-            auto mock = std::make_shared<TDirectBlockGroupMock>();
-            mock->RestoreDBGPBuffersHandler = [](ui32)
-            {
-                return NThreading::MakeFuture(TDBGRestoreResponse{});
-            };
-            mock->ScheduleHandler = [](TDuration, TCallback) {
-            };
-            groups.push_back(std::move(mock));
+            groups.push_back(std::make_shared<TStoppingDirectBlockGroupMock>());
         }
 
         return std::make_shared<TFastPathServiceWithImmediatePersistence>(
@@ -177,20 +194,6 @@ struct TShutdownFixture: public TDBGFixture
             })
             .GetValue(DefaultWaitFutureTimeout);
         DrainExecutor(executor, DefaultWaitFutureTimeout);
-    }
-};
-
-// Records which groups the fast-path service stops.
-class TStoppingDirectBlockGroupMock final: public TDirectBlockGroupMock
-{
-public:
-    std::atomic<ui32> StopCalls{0};
-    NThreading::TFuture<void> StopResult = NThreading::MakeFuture();
-
-    NThreading::TFuture<void> Stop() override
-    {
-        ++StopCalls;
-        return StopResult;
     }
 };
 
@@ -289,16 +292,6 @@ struct TFixture: public NUnitTest::TBaseFixture
 
         for (ui32 i = 0; i < VChunkPerRegionCount; ++i) {
             auto group = std::make_shared<TStoppingDirectBlockGroupMock>();
-            group->RestoreDBGPBuffersHandler = [](ui32 vChunkIndex)
-            {
-                Y_UNUSED(vChunkIndex);
-                return NThreading::MakeFuture(TDBGRestoreResponse{});
-            };
-            group->ScheduleHandler = [](TDuration delay, TCallback callback)
-            {
-                Y_UNUSED(delay);
-                Y_UNUSED(callback);
-            };
             directBlockGroups.push_back(group);
             Groups.push_back(std::move(group));
             auto control = std::make_shared<TChaosInjectorControlMock>();
@@ -702,11 +695,11 @@ Y_UNIT_TEST_SUITE(TFastPathServiceTest)
         UNIT_ASSERT_VALUES_EQUAL(2u, service->GetInflightWriteCount());
         UNIT_ASSERT_VALUES_EQUAL(2u, service->GetMonInfo().InflightWriteCount);
 
-        service->OnWriteFinished();
+        service->OnWritesFinished(1);
         UNIT_ASSERT_VALUES_EQUAL(1u, service->GetInflightWriteCount());
         UNIT_ASSERT_VALUES_EQUAL(1u, service->GetMonInfo().InflightWriteCount);
 
-        service->OnWriteFinished();
+        service->OnWritesFinished(1);
         UNIT_ASSERT_VALUES_EQUAL(0u, service->GetInflightWriteCount());
         UNIT_ASSERT_VALUES_EQUAL(0u, service->GetMonInfo().InflightWriteCount);
     }

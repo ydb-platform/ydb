@@ -407,7 +407,8 @@ TString TVChunk::DebugPrintDirtyMap()
     sb << "\nVChunk" << VChunkConfig.DebugPrint() << "\n";
     sb << "DDiskStates: " << BlocksDirtyMap->DebugPrintDDiskState() << "\n";
     sb << "PBuffers:\n" << BlocksDirtyMap->DebugPrintPBuffers();
-    sb << "Inflight(" << Inflight.size() << "):\n" << PrintInflight();
+    sb << "Inflight(" << Inflight.size() + InflightFlushes.size() << "):\n"
+       << PrintInflight();
     sb << "PBuffersUsage:\n" << BlocksDirtyMap->DebugPrintPBuffersUsage();
     sb << "DDiskLocks: " << BlocksDirtyMap->DebugPrintLockedDDiskRanges()
        << "\n";
@@ -463,8 +464,10 @@ void TVChunk::OnWriteBlocksResponse(
         bundle->GetVChunkRange().Print().c_str(),
         FormatError(response.Error).Quote().c_str());
 
-    --InflightWritesCount;
-    PartitionDirectService->OnWriteFinished();
+    if (!Stopped) {
+        --InflightWritesCount;
+        PartitionDirectService->OnWritesFinished(1);
+    }
 
     {
         auto dirtyMapSpan = bundle->GetSpan().CreateChild(
@@ -484,6 +487,9 @@ void TVChunk::OnWriteBlocksResponse(
 
     bundle->SendFinalReply(TWriteBlocksLocalResponse{.Error = response.Error});
 
+    if (Stopped) {
+        return;
+    }
     UpdatePendingCounters();
     DoFlush(false);
     ScheduleCleaningUp();
@@ -501,6 +507,10 @@ void TVChunk::OnBelatedWriteBlocksResponse(
         "%s OnWriteBlocksNotify. Range %s",
         LogTitle.GetWithTime().c_str(),
         bundle->GetVChunkRange().Print().c_str());
+
+    if (Stopped) {
+        return;
+    }
 
     BlocksDirtyMap->UpdateBelatedEraseQueue(
         completedWrites,
@@ -630,9 +640,28 @@ void TVChunk::DoStop()
     }
 
     Stopped = true;
+    // A transport reply can outlive the service that owns the write counter.
+    if (InflightWritesCount) {
+        PartitionDirectService->OnWritesFinished(
+            std::exchange(InflightWritesCount, 0));
+    }
     StopRequested.SetValue();
 
-    if (Copiers.empty()) {
+    auto stoppingCopiers = std::exchange(Copiers, {});
+    TVector<TFuture<TDDiskDataCopier::EResult>> copierStops;
+    copierStops.reserve(stoppingCopiers.size());
+    for (const auto& [_, copier]: stoppingCopiers) {
+        copierStops.push_back(copier->Stop());
+    }
+
+    // A copier can be waiting for a flush to release its range. Finish
+    // cooldowns locally and let flushes already sent report their result.
+    for (const auto& flush: InflightFlushes) {
+        flush->CancelCooldown();
+    }
+    InflightFlushes.clear();
+
+    if (copierStops.empty()) {
         OnStopped();
         return;
     }
@@ -642,14 +671,7 @@ void TVChunk::DoStop()
         NKikimrServices::NBS_PARTITION,
         "%s DoStop copiers: %zu",
         LogTitle.GetWithTime().c_str(),
-        Copiers.size());
-
-    auto stoppingCopiers = std::exchange(Copiers, {});
-    TVector<TFuture<TDDiskDataCopier::EResult>> copierStops;
-    copierStops.reserve(stoppingCopiers.size());
-    for (const auto& [_, copier]: stoppingCopiers) {
-        copierStops.push_back(copier->Stop());
-    }
+        stoppingCopiers.size());
 
     // In-flight copy callbacks hold weak references to their copiers.
     WaitAll(copierStops)
@@ -861,20 +883,23 @@ void TVChunk::DoFlush(bool force)
             route,
             std::move(hint),
             TraceService->CreateRootSpan("Flush"));
-        Inflight.push_back(flushExecutor);
+        const auto it =
+            InflightFlushes.insert(InflightFlushes.end(), flushExecutor);
 
         auto future = flushExecutor->GetFuture();
         future.Subscribe(
-            [weakSelf = weak_from_this()]   //
+            [weakSelf = weak_from_this(), it]   //
             (const TFuture<TFlushRequestExecutor::TResponse>& f) mutable
             {
                 // Executor thread
                 if (auto self = weakSelf.lock()) {
+                    if (!self->Stopped) {
+                        self->InflightFlushes.erase(it);
+                    }
                     self->OnFlushResponse(f.GetValue());
                 }
             });
 
-        ++InflightFlushesCount;
         flushExecutor->Run();
     }
 }
@@ -889,12 +914,13 @@ void TVChunk::OnFlushResponse(const TFlushRequestExecutor::TResponse& response)
         "%s OnFlushResponse",
         LogTitle.GetWithTime().c_str());
 
-    --InflightFlushesCount;
-
     BlocksDirtyMap->FlushFinished(
         response.Route,
         response.FlushOk,
         response.FlushFailed);
+    if (Stopped) {
+        return;
+    }
 
     for (size_t i = 0; i < response.FlushOk.size(); ++i) {
         Stats.RequestFinished(EVChunkOperation::Flush, true);
@@ -980,6 +1006,10 @@ void TVChunk::OnEraseResponse(const TEraseRequestExecutor::TResponse& response)
         "%s OnEraseResponse",
         LogTitle.GetWithTime().c_str());
 
+    if (Stopped) {
+        return;
+    }
+
     BlocksDirtyMap->EraseFinished(
         response.Host,
         response.EraseOk,
@@ -1021,7 +1051,7 @@ void TVChunk::MaybeStartPersist()
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
-    if (Persisting) {
+    if (Stopped || Persisting) {
         return;
     }
 
@@ -1100,6 +1130,9 @@ void TVChunk::OnDirtyMapPersisted(
 
     Y_ABORT_UNLESS(Persisting);
     Persisting = false;
+    if (Stopped) {
+        return;
+    }
     BlocksDirtyMap->StatePersisted(stateGeneration, restoreBarrier);
     PersistedFreshDDisks = freshDDisks;
     // Covered records left the map and no longer block newer overlapping ones.
@@ -1167,7 +1200,7 @@ void TVChunk::ScheduleCleaningUp()
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
-    if (CleaningUpScheduled) {
+    if (Stopped || CleaningUpScheduled) {
         return;
     }
 
@@ -1203,7 +1236,7 @@ void TVChunk::CleaningUp()
             [](const IRequestExecutorWeakPtr& p) { return p.expired(); }),
         Inflight.end());
 
-    if (InflightFlushesCount || InflightWritesCount) {
+    if (Stopped || !InflightFlushes.empty() || InflightWritesCount) {
         return;
     }
 
@@ -1244,6 +1277,10 @@ void TVChunk::UpdatePendingCounters()
 void TVChunk::UpdateConfig(TPrepareConfigFunc prepareConfig, TString message)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
+
+    if (Stopped) {
+        return;
+    }
 
     PendingVChunkConfigs.push_back(TPendingVChunkConfig{
         .PrepareConfig = std::move(prepareConfig),
@@ -1337,6 +1374,9 @@ void TVChunk::OnConfigPersisted(
     Y_ABORT_UNLESS(Persisting);
 
     Persisting = false;
+    if (Stopped) {
+        return;
+    }
 
     BlocksDirtyMap->StatePersisted(stateGeneration, restoreBarrier);
     PersistedFreshDDisks = freshDDisks;
@@ -1624,6 +1664,9 @@ TString TVChunk::PrintHostAndNode(THostIndex host) const
 TString TVChunk::PrintInflight() const
 {
     TStringBuilder result;
+    for (const auto& flush: InflightFlushes) {
+        result << "  " << flush->Print() << "\n";
+    }
     for (const auto& weakExecutor: Inflight) {
         if (auto executor = weakExecutor.lock()) {
             result << "  " << executor->Print() << "\n";

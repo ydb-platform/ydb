@@ -251,7 +251,7 @@ private:
     TMap<THostIndex, TDDiskDataCopierPtr> Copiers;
 
     size_t InflightWritesCount = 0;
-    size_t InflightFlushesCount = 0;
+    TList<std::shared_ptr<TFlushRequestExecutor>> InflightFlushes;
     bool CleaningUpScheduled = false;
     bool Stopped = false;
     bool Persisting = false;

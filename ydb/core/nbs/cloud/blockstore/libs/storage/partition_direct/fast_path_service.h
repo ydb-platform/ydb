@@ -136,7 +136,7 @@ public:
 
     ui64 OnWriteStarted() override;
 
-    void OnWriteFinished() override;
+    void OnWritesFinished(size_t count) override;
 
     // IDiskStateProvider implementation
     size_t GetInflightWriteCount() const override;

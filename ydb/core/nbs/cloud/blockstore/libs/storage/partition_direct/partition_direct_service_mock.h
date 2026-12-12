@@ -162,10 +162,10 @@ public:
         return ++LsnGenerator;
     }
 
-    void OnWriteFinished() override
+    void OnWritesFinished(size_t count) override
     {
-        Y_ABORT_UNLESS(InflightWriteCount > 0);
-        --InflightWriteCount;
+        Y_ABORT_UNLESS(InflightWriteCount >= count);
+        InflightWriteCount -= count;
     }
 
     [[nodiscard]] size_t GetInflightWriteCount() const override

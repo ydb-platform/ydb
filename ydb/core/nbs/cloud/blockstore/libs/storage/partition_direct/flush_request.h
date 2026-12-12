@@ -40,6 +40,9 @@ public:
     void Run() override;
     TString Print() override;
 
+    // Fails a flush still waiting for its cooldown when the vchunk stops.
+    void CancelCooldown();
+
     NThreading::TFuture<TResponse> GetFuture() const;
 
 private:
@@ -58,7 +61,7 @@ private:
     const NWilson::TSpan Span;
     const THostRoute Route;
     const TFlushHint Hint;
-    const TDuration Cooldown;
+    TDuration Cooldown;
     const TDuration RequestTimeout;
 
     NThreading::TPromise<TResponse> Promise =

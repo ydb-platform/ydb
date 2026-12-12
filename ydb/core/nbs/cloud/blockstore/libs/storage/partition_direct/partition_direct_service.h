@@ -71,11 +71,11 @@ struct IPartitionDirectService: public IDiskStateProvider
     // Registers a starting vchunk write and mints its lsn. Called by a vchunk
     // on its executor thread when it starts processing a write, so generation
     // and dirty-map registration happen on the same thread. Every call must
-    // be paired with OnWriteFinished().
+    // be accounted for by OnWritesFinished().
     virtual ui64 OnWriteStarted() = 0;
 
-    // Releases the in-flight write registered by OnWriteStarted().
-    virtual void OnWriteFinished() = 0;
+    // Releases writes that completed or were abandoned by a stopping vchunk.
+    virtual void OnWritesFinished(size_t count) = 0;
 
     // Called when DDisk replied BLOCKED, meaning DDisk has already
     // seen a newer tablet generation. The current tablet instance must suicide.

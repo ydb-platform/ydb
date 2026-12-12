@@ -242,6 +242,10 @@ Y_UNIT_TEST_SUITE(TFlushRequestTest)
             DirectBlockGroup->Oracle.FlushRequestTimeout,
             ScheduledTasks[1].Delay);
 
+        // A flush already sent must report its actual transport result.
+        flushRequest->CancelCooldown();
+        UNIT_ASSERT(!future.IsReady());
+
         SetFlushResult(TDBGFlushResponse{.Errors{MakeError(S_OK)}}, false);
 
         UNIT_ASSERT_VALUES_EQUAL(true, future.HasValue());

@@ -533,10 +533,10 @@ ui64 TFastPathService::OnWriteStarted()
     return ++SequenceGenerator;
 }
 
-void TFastPathService::OnWriteFinished()
+void TFastPathService::OnWritesFinished(size_t count)
 {
-    const size_t previous = InflightWriteCount.fetch_sub(1);
-    Y_ABORT_UNLESS(previous > 0);
+    const size_t previous = InflightWriteCount.fetch_sub(count);
+    Y_ABORT_UNLESS(previous >= count);
 }
 
 size_t TFastPathService::GetInflightWriteCount() const

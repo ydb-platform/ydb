@@ -1076,6 +1076,28 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
         UNIT_ASSERT(initialReady.HasValue());
     }
 
+    Y_UNIT_TEST_F(ShouldFailInitialReadyWhenStoppedBeforeQuorum, TDBGFixture)
+    {
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TStorageTransportMock>();
+        TVector<TStorageTransportMock::TConnectPromise> connects;
+        for (const auto& disk: transport->GetDDiskIds()) {
+            connects.push_back(
+                transport->SetPendingConnect(EConnectionType::DDisk, disk));
+        }
+
+        auto group = MakeDirectBlockGroup(executor, transport);
+        auto ready = RunAndGetInitialReady(group);
+        DrainExecutor(executor);
+        UNIT_ASSERT(!ready.IsReady());
+
+        group->Stop().GetValue(WaitTimeout);
+        UNIT_ASSERT(ready.HasException());
+        ResolveConnects(connects, 0, connects.size());
+        DrainExecutor(executor);
+        UNIT_ASSERT(ready.HasException());
+    }
+
     Y_UNIT_TEST_F(ShouldReadWriteOnQuorum, TDBGFixture)
     {
         auto executor = MakeExecutor();

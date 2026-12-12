@@ -86,7 +86,6 @@ TPosition GetPos(const TToken& token) {
 }
 
 TString Id(const TRule_identifier& node, TTranslation& ctx) {
-    // identifier: ID_PLAIN | ID_QUOTED;
     return ctx.Identifier(node.GetToken1());
 }
 
@@ -307,7 +306,6 @@ bool IsQuotedId(const TRule_id_expr& node, TTranslation& ctx) {
         return false;
     }
     const auto& id = ctx.Token(node.GetAlt_id_expr1().GetRule_identifier1().GetToken1());
-    // identifier: ID_PLAIN | ID_QUOTED;
     return id.StartsWith('`');
 }
 
@@ -2050,27 +2048,48 @@ bool StoreInt(const TRule_family_setting_value& from, TNodePtr& to, TContext& ct
     return true;
 }
 
-bool TSqlTranslation::FillFamilySettingsEntry(const TRule_family_settings_entry& settingNode, TFamilyEntry& family) {
+bool StoreBool(const TRule_family_setting_value& from, TNodePtr& to, TContext& ctx) {
+    if (from.Alt_case() != TRule_family_setting_value::kAltFamilySettingValue3) {
+        return false;
+    }
+    const auto& node = from.GetAlt_family_setting_value3().GetRule_bool_value1();
+    const auto value = ParseBool(ctx, node);
+    if (!value) {
+        return false;
+    }
+    to = BuildLiteralBool(ctx.Position(node), *value);
+    return true;
+}
+
+bool TSqlTranslation::FillDataPlacementSettingsEntry(const TRule_family_settings_entry& settingNode,
+                                                     TDataPlacementSettingsEntry& storage, bool isTier) {
     TIdentifier id = IdEx(settingNode.GetRule_an_id1(), *this);
     const TRule_family_setting_value& value = settingNode.GetRule_family_setting_value3();
-    if (to_lower(id.Name) == "data") {
-        if (!StoreString(value, family.Data, Ctx_)) {
+    const auto name = to_lower(id.Name);
+    if (name == "data") {
+        if (!StoreString(value, storage.Data, Ctx_)) {
             Ctx_.Error(value) << to_upper(id.Name) << " value should be a string literal";
             return false;
         }
-    } else if (to_lower(id.Name) == "compression") {
-        if (!StoreString(value, family.Compression, Ctx_)) {
+    } else if (name == "compression") {
+        if (!StoreString(value, storage.Compression, Ctx_)) {
             Ctx_.Error(value) << to_upper(id.Name) << " value should be a string literal";
             return false;
         }
-    } else if (to_lower(id.Name) == "compression_level") {
-        if (!StoreInt(value, family.CompressionLevel, Ctx_)) {
+    } else if (name == "compression_level") {
+        if (!StoreInt(value, storage.CompressionLevel, Ctx_)) {
             Ctx_.Error(value) << to_upper(id.Name) << " value should be an integer";
             return false;
         }
-    } else if (to_lower(id.Name) == "cache_mode") {
-        if (!StoreString(value, family.CacheMode, Ctx_)) {
+    } else if (name == "cache_mode") {
+        if (!StoreString(value, storage.CacheMode, Ctx_)) {
             Ctx_.Error(value) << to_upper(id.Name) << " value should be a string literal";
+            return false;
+        }
+    } else if (isTier && (name == "key_index_in_descriptor" || name == "group_indexes_in_descriptor")) {
+        auto& target = name == "key_index_in_descriptor" ? storage.KeyIndexInDescriptor : storage.GroupIndexesInDescriptor;
+        if (!StoreBool(value, target, Ctx_)) {
+            Ctx_.Error(value) << to_upper(id.Name) << " value should be a boolean literal";
             return false;
         }
     } else {
@@ -2080,15 +2099,16 @@ bool TSqlTranslation::FillFamilySettingsEntry(const TRule_family_settings_entry&
     return true;
 }
 
-bool TSqlTranslation::FillFamilySettings(const TRule_family_settings& settingsNode, TFamilyEntry& family) {
+bool TSqlTranslation::FillDataPlacementSettings(const TRule_family_settings& settingsNode,
+                                                TDataPlacementSettingsEntry& storage, bool isTier) {
     // family_settings: LPAREN (family_settings_entry (COMMA family_settings_entry)*)? RPAREN;
     if (settingsNode.HasBlock2()) {
         auto& settings = settingsNode.GetBlock2();
-        if (!FillFamilySettingsEntry(settings.GetRule_family_settings_entry1(), family)) {
+        if (!FillDataPlacementSettingsEntry(settings.GetRule_family_settings_entry1(), storage, isTier)) {
             return false;
         }
         for (auto& block : settings.GetBlock2()) {
-            if (!FillFamilySettingsEntry(block.GetRule_family_settings_entry2(), family)) {
+            if (!FillDataPlacementSettingsEntry(block.GetRule_family_settings_entry2(), storage, isTier)) {
                 return false;
             }
         }
@@ -2217,7 +2237,7 @@ bool TSqlTranslation::CreateTableEntry(const TRule_create_table_entry& node, TCr
             // family_entry
             auto& family_entry = node.GetAlt_create_table_entry4().GetRule_family_entry1();
             TFamilyEntry family(IdEx(family_entry.GetRule_an_id2(), *this));
-            if (!FillFamilySettings(family_entry.GetRule_family_settings3(), family)) {
+            if (!FillDataPlacementSettings(family_entry.GetRule_family_settings3(), family)) {
                 return false;
             }
             params.ColumnFamilies.push_back(family);
@@ -2250,6 +2270,19 @@ bool TSqlTranslation::CreateTableEntry(const TRule_create_table_entry& node, TCr
             if (!CreateTableStatistics(table_statistics, params.Statistics)) {
                 return false;
             }
+            break;
+        }
+        case TRule_create_table_entry::kAltCreateTableEntry8: {
+            if (isCreateTableAs) {
+                Ctx_.Error(node.GetAlt_create_table_entry8().GetRule_tier_entry1()) << "Tiers are not supported for CREATE TABLE AS";
+                return false;
+            }
+            const auto& tierEntry = node.GetAlt_create_table_entry8().GetRule_tier_entry1();
+            TTierEntry tier(IdEx(tierEntry.GetRule_an_id2(), *this));
+            if (!FillDataPlacementSettings(tierEntry.GetRule_family_settings3(), tier, true)) {
+                return false;
+            }
+            params.Tiers.push_back(tier);
             break;
         }
         case NSQLv1Generated::TRule_create_table_entry::ALT_NOT_SET:

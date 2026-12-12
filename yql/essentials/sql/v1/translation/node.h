@@ -1287,8 +1287,8 @@ struct TTableSettings {
     }
 };
 
-struct TFamilyEntry {
-    explicit TFamilyEntry(TIdentifier name)
+struct TDataPlacementSettingsEntry {
+    explicit TDataPlacementSettingsEntry(TIdentifier name)
         : Name(std::move(name))
     {
     }
@@ -1298,6 +1298,16 @@ struct TFamilyEntry {
     TNodePtr Compression;
     TNodePtr CompressionLevel;
     TNodePtr CacheMode;
+    TNodePtr KeyIndexInDescriptor;
+    TNodePtr GroupIndexesInDescriptor;
+};
+
+struct TFamilyEntry: TDataPlacementSettingsEntry {
+    using TDataPlacementSettingsEntry::TDataPlacementSettingsEntry;
+};
+
+struct TTierEntry: TDataPlacementSettingsEntry {
+    using TDataPlacementSettingsEntry::TDataPlacementSettingsEntry;
 };
 
 struct TIndexDescription {
@@ -1392,6 +1402,7 @@ struct TCreateTableParameters {
     TVector<TIndexDescription> Indexes;
     TVector<TStatisticsDescription> Statistics;
     TVector<TFamilyEntry> ColumnFamilies;
+    TVector<TTierEntry> Tiers;
     TVector<TChangefeedDescription> Changefeeds;
     TTableSettings TableSettings;
     ETableType TableType = ETableType::Table;
@@ -1426,6 +1437,8 @@ struct TAlterTableParameters {
     TVector<TColumnSchema> AlterColumns;
     TVector<TFamilyEntry> AddColumnFamilies;
     TVector<TFamilyEntry> AlterColumnFamilies;
+    TVector<TTierEntry> AddTiers;
+    TVector<TTierEntry> AlterTiers;
     TTableSettings TableSettings;
     TVector<TIndexDescription> AddIndexes;
     TVector<TIndexDescription> AlterIndexes;
@@ -1447,6 +1460,8 @@ struct TAlterTableParameters {
                AlterColumns.empty() &&
                AddColumnFamilies.empty() &&
                AlterColumnFamilies.empty() &&
+               AddTiers.empty() &&
+               AlterTiers.empty() &&
                !TableSettings.IsSet() &&
                AddIndexes.empty() &&
                AlterIndexes.empty() &&

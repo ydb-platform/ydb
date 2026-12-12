@@ -682,6 +682,8 @@ namespace {
 Y_UNIT_TEST_SUITE(TCompactionOutputConfigTest) {
     Y_UNIT_TEST(RegularDefaultPreservesColumnFamilies) {
         TOutputConfigFixture env;
+        env.Table.Families[0].KeyIndexInDescriptor = true;
+        env.Table.Families[0].GroupIndexesInDescriptor = true;
         TCompactCfg conf(MakeHolder<TCompactionParams>());
         UNIT_ASSERT(conf.Params->Mode == TCompactionParams::EMode::Regular);
         env.Prepare(conf);
@@ -703,6 +705,8 @@ Y_UNIT_TEST_SUITE(TCompactionOutputConfigTest) {
         UNIT_ASSERT_VALUES_EQUAL(ui32(output.Writer.OuterChannel), 2);
         UNIT_ASSERT(output.Writer.BlobsChannels == TVector<ui8>{3});
         UNIT_ASSERT(!output.Layout.Layout.SeparateDescriptorCollection);
+        UNIT_ASSERT(output.Layout.Layout.KeyIndexInDescriptor);
+        UNIT_ASSERT(output.Layout.Layout.GroupIndexesInDescriptor);
     }
 
     Y_UNIT_TEST(RegularColdUsesASingleTierOutput) {

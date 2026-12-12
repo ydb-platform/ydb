@@ -3392,6 +3392,74 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
             "A worker removed during PAUSE was restored from its persisted row");
     }
 
+    bool ReadPersistedWorkerSetComplete(TTestEnv& env, ui64 controllerId, const TWorkerId& worker) {
+        const auto result = ReadControllerQuery(env.GetRuntime(), controllerId, Sprintf(R"((
+            (let key '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
+            (return (AsList (SetResult 'Target (SelectRow 'Targets key '('WorkerSetComplete)))))
+        ))", worker.ReplicationId(), worker.TargetId()));
+        const auto& row = result.GetValue().GetStruct(0).GetOptional();
+        UNIT_ASSERT_C(row.HasOptional(), result.DebugString());
+        const auto& column = row.GetOptional().GetStruct(0);
+        return column.HasOptional() && column.GetOptional().GetBool();
+    }
+
+    TWorkerId RejectWorkerRunDuringPause(TTestEnv& env, const TReplicationTestInfo& info) {
+        auto& runtime = env.GetRuntime();
+        const auto run = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+        const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
+        AttachWorkers(env, info.ControllerId, {worker});
+        RequestPause(env, info, 704);
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(30)));
+        SendWorkerStopped(env, info.ControllerId, worker);
+        WaitForPaused(env, info);
+
+        auto rejected = MakeHolder<TEvService::TEvRunWorker>();
+        worker.Serialize(*rejected->Record.MutableWorker());
+        env.SendAsync(info.ControllerId, rejected.Release());
+        DescribeReplication(env, info);
+        UNIT_ASSERT_C(!ReadWorkerHeartbeatStep(env, info.ControllerId, worker).has_value(),
+            "RunWorker was accepted while the replication is paused");
+        return worker;
+    }
+
+    Y_UNIT_TEST(ShouldNotCompleteWorkerSetWhenRunWorkerIsRejected) {
+        // given
+        TTestEnv env(true, NTestHelpers::ERuntimeMode::Simulated);
+        const auto info = StartReplication(env, 1, "root@builtin", true);
+        const auto worker = RejectWorkerRunDuringPause(env, info);
+        UNIT_ASSERT(!ReadPersistedWorkerSetComplete(env, info.ControllerId, worker));
+
+        // when
+        env.SendAsync(info.ControllerId, new TEvPrivate::TEvCompleteWorkerSet(worker.ReplicationId(), worker.TargetId()));
+
+        // then
+        DescribeReplication(env, info);
+        UNIT_ASSERT_C(!ReadPersistedWorkerSetComplete(env, info.ControllerId, worker),
+            "CompleteWorkerSet after a rejected RunWorker marked the worker set complete");
+    }
+
+    Y_UNIT_TEST(ShouldCompleteWorkerSetWhenReplicationResumesAfterRejectedRunWorker) {
+        // given
+        TTestEnv env(true, NTestHelpers::ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        const auto info = StartReplication(env, 1, "root@builtin", true);
+        const auto worker = RejectWorkerRunDuringPause(env, info);
+        env.SendAsync(info.ControllerId, new TEvPrivate::TEvCompleteWorkerSet(worker.ReplicationId(), worker.TargetId()));
+        DescribeReplication(env, info);
+        UNIT_ASSERT(!ReadPersistedWorkerSetComplete(env, info.ControllerId, worker));
+
+        // when
+        RequestStandBy(env, info, 705);
+
+        // then
+        const auto restarted = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT(restarted);
+        UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(restarted->Get()->Record.GetWorker()), worker);
+        UNIT_ASSERT_C(WaitFor([&] {
+            return ReadPersistedWorkerSetComplete(env, info.ControllerId, worker);
+        }), "Worker set was not completed after the worker was registered again");
+    }
+
     Y_UNIT_TEST(DoneAfterDestinationNameConflict) {
         for (const auto status : {NKikimrScheme::StatusPathDoesNotExist,
                 NKikimrScheme::StatusSuccess, NKikimrScheme::StatusSchemeError}) {

@@ -906,24 +906,6 @@ void TColumnEngineForLogs::DoRegisterTable(const TInternalPathId pathId, TLoaded
     }
 }
 
-bool TColumnEngineForLogs::TestingLoad(IDbWrapper& db) {
-    {
-        TMemoryProfileGuard g("TTxInit/LoadShardingInfo");
-        if (!MutableVersionedIndex().LoadShardingInfo(db)) {
-            return false;
-        }
-    }
-
-    if (!LoadCounters(db)) {
-        return false;
-    }
-    for (auto&& [_, i] : GranulesStorage->GetTables()) {
-        i->TestingLoad(db, *this);
-    }
-    FinishLoading();
-    return true;
-}
-
 bool TColumnEngineForLogs::LoadCounters(IDbWrapper& db) {
     auto callback = [&](ui32 id, ui64 value) {
         switch (id) {

@@ -535,6 +535,7 @@ Y_UNIT_TEST_SUITE(KqpOlapScanCleanup) {
         longTxConfig.SetSnapshotsExchangeIntervalSeconds(1);
         TKikimrRunner kikimr(settings);
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        runtime.GetAppData(0).LongTxServiceConfig = longTxConfig;
 
         // 1. Create the table
         kikimr.RunCall([&] {

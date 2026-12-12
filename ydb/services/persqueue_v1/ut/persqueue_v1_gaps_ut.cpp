@@ -527,6 +527,32 @@ Y_UNIT_TEST(StreamWriteResolvesRelativeTopicAgainstStaticRootWithoutDatabase) {
     writeAtOffset("legacy/events", TString(), 8);
 }
 
+Y_UNIT_TEST(StreamWriteLooksUpColdTopicsInConfiguredDomain) {
+    auto settings = PQSettings();
+    settings.SetDomainName("Tenant").SetNodeCount(1);
+    settings.PQConfig.SetTopicsAreFirstClassCitizen(true);
+    settings.FeatureFlags.SetForbidRequestsToStaticNodesWithoutDatabase(false);
+    settings.FeatureFlags.SetEnableRelativePaths(true);
+    NPersQueue::TTestServer server(settings, /*start=*/false);
+    server.StartServer(/*doClientInit=*/false, TString("/Tenant"));
+    server.AnnoyingClient->InitRootScheme();
+    server.AnnoyingClient->SetNoConfigMode();
+    server.AnnoyingClient->CreateTopicNoLegacy("/Tenant/events", 1);
+    server.AnnoyingClient->CreateTopicNoLegacy("/Tenant/Tenant", 1);
+    auto stub = MakeTopicStub(server);
+
+    // Neither topic has been opened through the Topic metacache yet.
+    auto session = TStreamWriteSession::Open(*stub, Nothing(), /*withAuthTicket=*/true);
+    auto resp = InitStreamWrite(*session->Stream, "events", "producer");
+    UNIT_ASSERT_VALUES_EQUAL_C(resp.status(), Ydb::StatusIds::SUCCESS, resp);
+    UNIT_ASSERT_C(resp.has_init_response(), resp);
+
+    session = TStreamWriteSession::Open(*stub, TString(), /*withAuthTicket=*/true);
+    resp = InitStreamWrite(*session->Stream, "Tenant", "producer");
+    UNIT_ASSERT_VALUES_EQUAL_C(resp.status(), Ydb::StatusIds::SUCCESS, resp);
+    UNIT_ASSERT_C(resp.has_init_response(), resp);
+}
+
 Y_UNIT_TEST(StreamWriteRejectsEmptyAndMissingDatabase) {
     auto server = MakeServerWithTopic(1, /*forbidEmptyDatabase=*/true);
     server.AnnoyingClient->GrantConnect("root@builtin");

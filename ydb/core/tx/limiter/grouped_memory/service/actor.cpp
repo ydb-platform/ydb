@@ -7,6 +7,8 @@
 
 #include <library/cpp/lwtrace/mon/mon_lwtrace.h>
 
+#include <limits>
+
 
 namespace NKikimr::NOlap::NGroupedMemoryManager {
 
@@ -19,9 +21,19 @@ void TMemoryLimiterActor::Bootstrap() {
     }
 
     NLwTraceMonPage::ProbeRegistry().AddProbesList(LWTRACE_GET_PROBES(YDB_GROUPED_MEMORY_PROVIDER));
+    // Config stores a regular bucket's share. Include the background bucket in the same budget.
+    const ui64 bucketCount = Config.GetCountBuckets() + (HasBackgroundBucket ? 1 : 0);
+    const auto startupShare = [&](std::optional<ui64> perRegularBucket) -> std::optional<ui64> {
+        if (!perRegularBucket) {
+            return std::nullopt;
+        }
+        return *perRegularBucket * Config.GetCountBuckets() / bucketCount;
+    };
+    const auto hard = startupShare(Config.GetHardMemoryLimit());
+    const auto soft = startupShare(Config.GetMemoryLimit());
     const auto addManager = [&]() {
         Counters.push_back(std::make_shared<TCounters>(Signals, Name + "_" + ToString(Managers.size())));
-        DefaultStages.push_back(std::make_shared<TStageFeatures>("GLOBAL", Config.GetMemoryLimit(), Config.GetHardMemoryLimit(), nullptr, Counters.back()->BuildStageCounters("general"), Config.MakeUnrestrictedSoftBytes(Config.GetHardMemoryLimit())));
+        DefaultStages.push_back(std::make_shared<TStageFeatures>("GLOBAL", soft, hard, nullptr, Counters.back()->BuildStageCounters("general"), Config.MakeUnrestrictedSoftBytes(hard)));
         Managers.push_back(std::make_shared<TManager>(SelfId(), Config, Name, Counters.back(), DefaultStages.back()));
     };
     for (ui64 i = 0; i < Config.GetCountBuckets(); i++) {
@@ -32,7 +44,13 @@ void TMemoryLimiterActor::Bootstrap() {
         addManager();
     }
 
-    Send(NMemory::MakeMemoryControllerId(), new NMemory::TEvConsumerRegister(ConsumerKind));
+    ui64 initialLimitBytes = std::numeric_limits<ui64>::max();
+    if (const auto hardLimit = Config.GetHardMemoryLimit()) {
+        // Config divides the total hard limit into buckets on deserialization.
+        const ui64 totalHardLimit = *hardLimit * Config.GetCountBuckets();
+        initialLimitBytes = totalHardLimit / HardLimitMultiplier + (totalHardLimit % HardLimitMultiplier != 0);
+    }
+    Send(NMemory::MakeMemoryControllerId(), new NMemory::TEvConsumerRegister(ConsumerKind, initialLimitBytes, initialLimitBytes));
     Become(&TThis::StateWait);
 }
 
@@ -129,8 +147,7 @@ void TMemoryLimiterActor::Handle(NMemory::TEvConsumerRegistered::TPtr& ev) {
 }
 
 void TMemoryLimiterActor::Handle(NMemory::TEvConsumerLimit::TPtr& ev) {
-    const ui64 countBuckets = Config.GetCountBuckets() ? Config.GetCountBuckets() : 1;
-    const ui64 hardLimitBytes = ev->Get()->LimitBytes * HardLimitMultiplier / countBuckets;
+    const ui64 hardLimitBytes = ev->Get()->LimitBytes * HardLimitMultiplier / Managers.size();
     const ui64 limitBytes = hardLimitBytes * NKikimr::NOlap::TGlobalLimits::GroupedMemoryLimiterSoftLimitCoefficient;
     const auto unrestrictedSoft = Config.MakeUnrestrictedSoftBytes(hardLimitBytes);
     for (auto& manager: Managers) {

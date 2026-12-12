@@ -25,6 +25,7 @@
 #include <ydb/core/client/scheme_cache_lib/yql_db_scheme_resolver.h>
 
 #include <memory>
+#include <ydb/core/protos/config.pb.h>
 
 using namespace NKikimrConfig;
 using namespace NThreading;

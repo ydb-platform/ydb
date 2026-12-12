@@ -14,6 +14,7 @@
 #include <ydb/core/kqp/script_executions/common/kqp_script_executions.h>
 #include <ydb/core/kqp/script_executions/proto/result_set_meta.pb.h>
 #include <ydb/core/kqp/script_executions/run_script_actor/kqp_run_script_actor.h>
+#include <ydb/core/protos/config.pb.h>
 #include <ydb/core/protos/kqp.pb.h>
 #include <ydb/core/util/proto_duration.h>
 

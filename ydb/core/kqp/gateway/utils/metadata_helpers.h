@@ -2,6 +2,10 @@
 
 #include <ydb/services/metadata/manager/abstract.h>
 
+namespace NKikimrConfig {
+    class TFeatureFlags;
+} // namespace NKikimrConfig
+
 namespace NKikimr::NKqp {
 
 class IFeatureFlagExtractor : public TThrRefBase {

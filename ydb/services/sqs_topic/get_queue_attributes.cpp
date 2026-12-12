@@ -7,6 +7,7 @@
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/http_proxy/events.h>
+#include <ydb/core/protos/config.pb.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
 #include <ydb/core/ymq/base/limits.h>
 #include <ydb/core/ymq/error/error.h>

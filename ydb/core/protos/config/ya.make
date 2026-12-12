@@ -1,11 +1,3 @@
-# Protos from ydb/core/protos needed by config.proto and tablet.proto (their full
-# import closure). Kept as a separate library so that build-time code generators
-# that read TAppConfig/TFeatureFlags/TImmediateControlsConfig descriptors
-# (ydb/core/base/generated/codegen, ydb/core/control/lib/generated/codegen) are
-# not relinked - and their generated headers, included almost everywhere via
-# appdata.h, are not regenerated - on changes to unrelated protos in ydb/core/protos.
-# A proto imported by config.proto or tablet.proto (even transitively) must be
-# listed here, not in ydb/core/protos/ya.make.
 PROTO_LIBRARY()
 PROTOC_FATAL_WARNINGS()
 
@@ -19,13 +11,12 @@ ENDIF()
 
 SRCDIR(ydb/core/protos)
 
-# Keep Python modules importable as ydb.core.protos.<name>_pb2, as before the split.
 PY_NAMESPACE(ydb.core.protos)
 
 SRCS(
     alloc.proto
+    audit_config.proto
     auth.proto
-    base.proto
     bind_channel_storage_pool.proto
     blob_depot_config.proto
     blobstorage.proto
@@ -56,7 +47,6 @@ SRCS(
     datashard_config.proto
     datashard_load.proto
     drivemodel.proto
-    feature_flags.proto
     filestore_config.proto
     flat_scheme_op.proto
     follower_group.proto
@@ -99,8 +89,6 @@ SRCS(
     table_metrics_settings.proto
     table_service_config.proto
     table_stats.proto
-    tablet.proto
-    tablet_counters.proto
     tablet_database.proto
     tenant_pool.proto
     tenant_slot_broker.proto
@@ -113,6 +101,9 @@ SRCS(
 )
 
 PEERDIR(
+    ydb/core/protos/feature_flags
+    ydb/core/protos/immediate_controls
+    ydb/core/protos/tablet
     ydb/core/config/protos
     ydb/core/nbs/cloud/blockstore/tools/testing/loadtest/lib/protos
     ydb/core/fq/libs/config/protos

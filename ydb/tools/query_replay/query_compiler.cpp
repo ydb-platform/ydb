@@ -27,6 +27,7 @@
 
 #include <map>
 #include <memory>
+#include <ydb/core/protos/config.pb.h>
 
 static const TString YqlName = "CompileActor";
 

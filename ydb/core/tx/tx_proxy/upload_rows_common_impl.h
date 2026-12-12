@@ -1,5 +1,7 @@
 #pragma once
 
+#include "upload_rows.h"
+
 #include <ydb/core/actorlib_impl/long_timer.h>
 
 #include <ydb/core/tx/long_tx_service/public/events.h>
@@ -193,6 +195,7 @@ protected:
     THashMap<TString, NScheme::TTypeInfo> ColumnsToConvertInplace;
 
     bool WriteToTableShadow = false;
+    std::optional<TColumnBuildTarget> ColumnBuild;
     bool AllowWriteToPrivateTable = false;
     bool AllowWriteToIndexImplTable = false;
     bool DisableChangeCollection = false;
@@ -606,6 +609,14 @@ private:
                 ValueColumnPositions.emplace_back(TFieldDescription{ci.Id, ci.Name, (ui32)pos, ci.PType, pgTypeMod, notNull, ci.SetNotNullInProgress});
                 ValueColumnNames.emplace_back(ci.Name);
                 ValueColumnTypes.emplace_back(ci.PType);
+            }
+        }
+
+        if (ColumnBuild) {
+            const bool matchesValueColumns = ValueColumnPositions.size() == 1
+                && ValueColumnPositions.front().ColId == ColumnBuild->ColumnId;
+            if (!ColumnBuild->BuildId || !ColumnBuild->ColumnId || isColumnTable || !matchesValueColumns) {
+                return TConclusionStatus::Fail("Generated-column build target changed");
             }
         }
 
@@ -1350,6 +1361,11 @@ private:
                 }
                 if (UpsertIfExists) {
                     ev->Record.SetUpsertIfExists(true);
+                }
+                if (ColumnBuild) {
+                    auto& target = *ev->Record.MutableFillIfUnset();
+                    target.SetBuildIndexId(ColumnBuild->BuildId);
+                    target.SetColumnId(ColumnBuild->ColumnId);
                 }
                 if (DisableChangeCollection) {
                     ev->Record.SetDisableChangeCollection(true);

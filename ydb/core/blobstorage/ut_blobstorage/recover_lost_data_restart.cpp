@@ -659,6 +659,155 @@ Y_UNIT_TEST_SUITE(RecoverLostDataRestart) {
 
     Y_UNIT_TEST(SchedulerResumesAdoptedTailAfterOsiris) { TestSchedulerAdoptsRecoveredCursor(ERecoveryPeer::ReturningRealm); }
     Y_UNIT_TEST(SchedulerResumesSerialPeerFromCommittedCursor) { TestSchedulerAdoptsRecoveredCursor(ERecoveryPeer::Serial); }
+
+    Y_UNIT_TEST(ReadOnlyRestartWithMissingPeerGuid) {
+        TEnvironmentSetup env(TEnvironmentSetup::TSettings{
+            .NodeCount = 8,
+            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+        });
+        const TVDiskIdShort diskSlot(0, 0, 0);
+        const TVDiskIdShort peerSlot(0, 1, 0);
+
+        // Block the peer's GUID survey so it cannot publish its own GUID until we restart it.
+        env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvBlobStorage::EvVSyncGuid) {
+                const auto& record = ev->Get<TEvBlobStorage::TEvVSyncGuid>()->Record;
+                return record.HasInfo() || TVDiskIdShort(VDiskIDFromVDiskID(record.GetSourceVDiskID())) != peerSlot;
+            }
+            return true;
+        };
+        env.CreateBoxAndPool(1, 1);
+        env.Sim(TDuration::Minutes(1));
+        const TIntrusivePtr<TBlobStorageGroupInfo> info = env.GetGroupInfo(env.GetGroups().front());
+        const TVDiskID disk = info->GetVDiskId(diskSlot);
+        const TVDiskID peer = info->GetVDiskId(peerSlot);
+        const ui32 peerNode = info->GetActorId(peerSlot).NodeId();
+        ui32 nodeId, pdiskId, vslotId;
+        std::tie(nodeId, pdiskId, vslotId) = DecomposeVDiskServiceId(info->GetActorId(diskSlot));
+        std::optional<NSyncer::TOutcome> recovered;
+
+        // Let the peer publish its Final GUID to the other VDisks, while keeping it unknown to the VDisk under test.
+        env.Runtime->FilterFunction = [&](ui32 recipientNode, std::unique_ptr<IEventHandle>& ev) {
+            const ui32 type = ev->GetTypeRewrite();
+            if (recipientNode == nodeId && ev->Sender.NodeId() == peerNode &&
+                    (type == TEvBlobStorage::EvVSyncGuid || type == TEvBlobStorage::EvVSyncGuidResult)) {
+                return false;
+            }
+            if (recipientNode == nodeId && type == TEvBlobStorage::EvVDiskGuidRecovered) {
+                recovered.emplace(ev->Get<TEvVDiskGuidRecovered>()->Outcome);
+            }
+            return true;
+        };
+        env.RestartNode(peerNode);
+        env.Sim(TDuration::Minutes(1));
+
+        const auto readPeerGuid = [&](const TVDiskIdShort& slot) -> NKikimrBlobStorage::TEvVSyncGuidResult {
+            std::unique_ptr<TEvBlobStorage::TEvVSyncGuidResult> reply = env.SyncQuery<TEvBlobStorage::TEvVSyncGuidResult, TEvBlobStorage::TEvVSyncGuid>(
+                info->GetActorId(slot), peer, info->GetVDiskId(slot));
+            UNIT_ASSERT_VALUES_EQUAL(reply->Record.GetStatus(), NKikimrProto::OK);
+            return std::move(reply->Record);
+        };
+        const NKikimrBlobStorage::TSyncGuidInfo original = readPeerGuid(peerSlot).GetReadInfo();
+        UNIT_ASSERT_VALUES_EQUAL(original.GetState(), NKikimrBlobStorage::TSyncGuidInfo::Final);
+        UNIT_ASSERT_VALUES_EQUAL(readPeerGuid(diskSlot).GetReadInfo().GetState(), NKikimrBlobStorage::TSyncGuidInfo::Empty);
+
+        // Restart in read-only mode and check that recovery succeeds without storing the peer GUID.
+        recovered.reset();
+        env.SetVDiskReadOnly(nodeId, pdiskId, vslotId, disk, true);
+        env.Sim(TDuration::Minutes(1));
+        UNIT_ASSERT(recovered);
+        UNIT_ASSERT_C(recovered->Decision == NSyncer::EDecision::Good, recovered->ToString());
+        UNIT_ASSERT_VALUES_EQUAL(readPeerGuid(diskSlot).GetReadInfo().GetState(), NKikimrBlobStorage::TSyncGuidInfo::Empty);
+
+        // Keep a publication received in read-only mode visible only through ReadInfo.
+        const TActorId edge = env.Runtime->AllocateEdgeActor(nodeId);
+        env.Runtime->Send(new IEventHandle(info->GetActorId(diskSlot), edge,
+            new TEvBlobStorage::TEvVSyncGuid(peer, disk, original.GetGuid(), NKikimrBlobStorage::TSyncGuidInfo::Final)), nodeId);
+        env.Sim(TDuration::Seconds(1));
+        const NKikimrBlobStorage::TEvVSyncGuidResult volatileReply = readPeerGuid(diskSlot);
+        UNIT_ASSERT_VALUES_EQUAL(volatileReply.GetReadInfo().GetState(), NKikimrBlobStorage::TSyncGuidInfo::Final);
+        UNIT_ASSERT_VALUES_EQUAL(volatileReply.GetReadInfo().GetGuid(), original.GetGuid());
+        UNIT_ASSERT_VALUES_EQUAL(volatileReply.GetFinalGuids().Get(info->GetOrderNumber(peerSlot)), 0);
+        env.Runtime->DestroyActor(edge);
+
+        // Restart in writable mode and check that the VDisk imports the peer GUID from the other VDisks.
+        env.SetVDiskReadOnly(nodeId, pdiskId, vslotId, disk, false);
+        env.Sim(TDuration::Minutes(1));
+        const NKikimrBlobStorage::TSyncGuidInfo restored = readPeerGuid(diskSlot).GetReadInfo();
+        UNIT_ASSERT_VALUES_EQUAL(restored.GetState(), NKikimrBlobStorage::TSyncGuidInfo::Final);
+        UNIT_ASSERT_VALUES_EQUAL(restored.GetGuid(), original.GetGuid());
+
+        // A publication from the peer can replace the imported Final GUID.
+        const ui64 replacementGuid = original.GetGuid() + 1;
+        const auto writeResult = env.SyncQuery<TEvBlobStorage::TEvVSyncGuidResult, TEvBlobStorage::TEvVSyncGuid>(
+            info->GetActorId(diskSlot), peer, disk, replacementGuid, NKikimrBlobStorage::TSyncGuidInfo::Final);
+        UNIT_ASSERT_VALUES_EQUAL(writeResult->Record.GetStatus(), NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(readPeerGuid(diskSlot).GetReadInfo().GetGuid(), replacementGuid);
+        env.Runtime->FilterFunction = {};
+    }
+
+    Y_UNIT_TEST(ForeignFinalGuidConflictsDoNotBlockRestart) {
+        // Start a healthy group with saved Final GUIDs for all VDisks.
+        TEnvironmentSetup env(TEnvironmentSetup::TSettings{
+            .NodeCount = 8,
+            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+        });
+        env.CreateBoxAndPool(1, 1);
+        env.Sim(TDuration::Minutes(1));
+        const TIntrusivePtr<TBlobStorageGroupInfo> info = env.GetGroupInfo(env.GetGroups().front());
+        constexpr ui32 diskOrder = 0;
+        constexpr ui32 conflictingOrder = 1;
+        const ui32 nodeId = info->GetActorId(diskOrder).NodeId();
+        const TVDiskIdShort conflictingDisk(info->GetVDiskId(conflictingOrder));
+        bool changedSurveyReply = false;
+        std::optional<NSyncer::TOutcome> recovered;
+
+        // Change one peer's Final GUID in the first survey reply so the replies disagree about that slot.
+        env.Runtime->FilterFunction = [&](ui32 recipientNode, std::unique_ptr<IEventHandle>& ev) {
+            if (recipientNode != nodeId || recovered) {
+                return true;
+            }
+            switch (ev->GetTypeRewrite()) {
+                case TEvBlobStorage::EvVSyncGuidResult: {
+                    if (changedSurveyReply) {
+                        break;
+                    }
+                    NKikimrBlobStorage::TEvVSyncGuidResult& record = ev->Get<TEvBlobStorage::TEvVSyncGuidResult>()->Record;
+                    if (record.GetStatus() != NKikimrProto::OK || !record.HasReadInfo()) {
+                        break;
+                    }
+                    google::protobuf::RepeatedField<ui64>& guids = *record.MutableFinalGuids();
+                    UNIT_ASSERT_VALUES_EQUAL(guids.size(), info->GetTotalVDisksNum());
+                    const ui64 guid = guids.Get(conflictingOrder);
+                    UNIT_ASSERT(guid);
+                    guids.Set(conflictingOrder, guid + 1);
+                    changedSurveyReply = true;
+                    break;
+                }
+                case TEvBlobStorage::EvVSyncGuid: {
+                    const NKikimrBlobStorage::TEvVSyncGuid& record = ev->Get<TEvBlobStorage::TEvVSyncGuid>()->Record;
+                    if (ev->Sender.NodeId() == nodeId && record.HasInfo()) {
+                        UNIT_ASSERT_C(TVDiskIdShort(VDiskIDFromVDiskID(record.GetSourceVDiskID())) != conflictingDisk,
+                            "Recovery must skip the disputed peer GUID");
+                    }
+                    break;
+                }
+                case TEvBlobStorage::EvVDiskGuidRecovered:
+                    recovered.emplace(ev->Get<TEvVDiskGuidRecovered>()->Outcome);
+                    break;
+            }
+            return true;
+        };
+
+        // Restart the VDisk and verify that it recovers without importing the disputed GUID.
+        env.RestartNode(nodeId);
+        env.Sim(TDuration::Minutes(1));
+        env.Runtime->FilterFunction = {};
+        UNIT_ASSERT_C(changedSurveyReply, "Expected a GUID survey reply to change");
+        UNIT_ASSERT(recovered);
+        UNIT_ASSERT_C(recovered->Decision == NSyncer::EDecision::Good, recovered->ToString());
+    }
+
     Y_UNIT_TEST(DuringFullSync) { TestRestart(ERestartPoint::FullSync); }
     Y_UNIT_TEST(DuringOsiris) { TestRestart(ERestartPoint::OsirisWriteReply); }
     Y_UNIT_TEST(AfterOsirisBeforeFinalCommit) { TestRestart(ERestartPoint::OsirisDone); }

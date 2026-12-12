@@ -4,6 +4,7 @@ SIZE(MEDIUM)
 
 PEERDIR(
     library/cpp/getopt
+    library/cpp/monlib/consumers
     library/cpp/svnversion
     ydb/core/blobstorage
     ydb/core/blobstorage/vdisk/common

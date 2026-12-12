@@ -35,16 +35,16 @@ namespace NKikimr {
                 TReplQuoter::TPtr replNodeRequestQuoter,
                 TReplQuoter::TPtr replNodeResponseQuoter,
                 TIntrusivePtr<::NMonitoring::TDynamicCounters> vdiskSpaceReportCounters,
-                TIntrusivePtr<::NMonitoring::TDynamicCounters> vdiskAsyncCounters)
+                TIntrusivePtr<::NMonitoring::TDynamicCounters> vdiskExtendedCounters)
         : TBSProxyContext(vdiskCounters->GetSubgroup("subsystem", "memhull"))
         , VDiskActorId(vdiskActorId)
         , Top(std::move(top))
         , VDiskCounters(vdiskCounters)
-        , VDiskAsyncCounters(vdiskAsyncCounters ? std::move(vdiskAsyncCounters) : vdiskCounters)
+        , VDiskExtendedCounters(std::move(vdiskExtendedCounters))
         , VDiskSpaceReportCounters(std::move(vdiskSpaceReportCounters))
         , VDiskMemCounters(vdiskCounters->GetSubgroup("subsystem", "memhull"))
-        , Histograms(VDiskCounters, VDiskAsyncCounters, type)
-        , IFaceMonGroup(std::make_shared<NMonGroup::TVDiskIFaceGroup>(VDiskCounters, "subsystem", "interface"))
+        , Histograms(GetCounterGroups(), type)
+        , IFaceMonGroup(std::make_shared<NMonGroup::TVDiskIFaceGroup>(GetCounterGroups(), "subsystem", "interface"))
         , GroupId(selfVDisk.GroupID)
         , ShortSelfVDisk(selfVDisk)
         , VDiskLogPrefix(GenerateVDiskLogPrefix(pDiskId, selfVDisk, donorMode))
@@ -65,7 +65,7 @@ namespace NKikimr {
         , ReplNodeResponseQuoter(std::move(replNodeResponseQuoter))
         , CostTracker()
         , OOSMonGroup(std::make_shared<NMonGroup::TOutOfSpaceGroup>(VDiskCounters, "subsystem", "oos"))
-        , ResponseStatusMonGroup(std::make_shared<NMonGroup::TResponseStatusGroup>(VDiskCounters))
+        , ResponseStatusMonGroup(std::make_shared<NMonGroup::TResponseStatusGroup>(GetCounterGroups()))
         , OutOfSpaceState(Top->GetTotalVDisksNum(), Top->GetOrderNumber(ShortSelfVDisk))
         , Logger(as ? ActorSystemLogger(as) : DevNullLogger())
     {

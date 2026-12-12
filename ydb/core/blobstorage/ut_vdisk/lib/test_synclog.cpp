@@ -196,7 +196,7 @@ class TSyncLogTestWriteActor : public TActorBootstrapped<TSyncLogTestWriteActor>
                     TestCtx->PDiskCtx->Dsk->Owner,
                     TestCtx->PDiskCtx->Dsk->OwnerRound,
                     TestCtx->LsnMngr->GetLsn(),
-                    Db->VCtx->VDiskCounters));
+                    Db->VCtx->GetCounterGroups()));
 
         // RecoveryLogCutter
         TLogCutterCtx logCutterCtx = {VCtx, TestCtx->PDiskCtx, TestCtx->LsnMngr, VDiskConfig,

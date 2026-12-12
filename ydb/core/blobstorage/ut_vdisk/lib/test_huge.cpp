@@ -227,7 +227,7 @@ class THugeModuleRecoveryActor : public TActorBootstrapped<THugeModuleRecoveryAc
                         HmCtx->PDiskCtx->Dsk->Owner,
                         HmCtx->PDiskCtx->Dsk->OwnerRound,
                         HmCtx->LsnMngr->GetLsn(),
-                        HmCtx->Counters));
+                        HmCtx->VCtx->GetCounterGroups()));
         TLogCutterCtx logCutterCtx = {HmCtx->VCtx, HmCtx->PDiskCtx, HmCtx->LsnMngr, HmCtx->Config,
             HmCtx->LoggerID, false, {}};
         HmCtx->LogCutterID = ctx.Register(CreateRecoveryLogCutter(std::move(logCutterCtx)));

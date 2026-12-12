@@ -1,6 +1,7 @@
 #pragma once
 
 #include "defs.h"
+#include "vdisk_counter_groups.h"
 
 #include <ydb/core/base/appdata_fwd.h>
 #include <ydb/core/protos/base.pb.h>
@@ -16,20 +17,27 @@ namespace NKikimr {
             TBase(const TIntrusivePtr<::NMonitoring::TDynamicCounters>& counters,
                   const TString& name,
                   const TString& value)
-                : DerivedCounters(counters)
-                , GroupCounters(DerivedCounters->GetSubgroup(name, value))
+                : GroupCounters(counters->GetSubgroup(name, value))
             {}
 
             TBase(const TIntrusivePtr<::NMonitoring::TDynamicCounters>& counters)
-                : DerivedCounters(counters)
-                , GroupCounters(DerivedCounters)
+                : GroupCounters(counters)
             {}
 
             TIntrusivePtr<::NMonitoring::TDynamicCounters> GetGroup() const { return GroupCounters; }
 
         protected:
-            TIntrusivePtr<::NMonitoring::TDynamicCounters> DerivedCounters;
-            TIntrusivePtr<::NMonitoring::TDynamicCounters> GroupCounters;
+            TBase(const TCounterGroups& counters, const TString& name, const TString& value)
+                : TBase(counters.GetSubgroup(name, value))
+            {}
+
+            TBase(const TCounterGroups& counters)
+                : GroupCounters(counters.Regular)
+                , ExtendedGroupCounters(counters.Extended)
+            {}
+
+            NMonitoring::TDynamicCounterPtr GroupCounters;
+            NMonitoring::TDynamicCounterPtr ExtendedGroupCounters;
         };
 
         bool IsExtendedVDiskCounters();
@@ -50,9 +58,11 @@ public:                                                                         
     name##_ = GroupCounters->GetCounter(#name, derivative,                                  \
         NMonitoring::TCountableBase::EVisibility::Private)
 
+#define COUNTER_INIT_EXTENDED(group, name, derivative)                                      \
+    name##_ = group->GetCounter(#name, derivative, GetVDiskCounterVisibility())
+
 #define COUNTER_INIT_IF_EXTENDED(name, derivative)                                          \
-    name##_ = GroupCounters->GetCounter(#name, derivative,                                  \
-        GetVDiskCounterVisibility())
+    COUNTER_INIT_EXTENDED(ExtendedGroupCounters, name, derivative)
 
 // COUNTER_DEF with COUNTER_INIT_IF_EXTENDED visibility that registers the counter on its first access, so a VDisk that
 // never writes it exports nothing. The accessor is not thread-safe: use it for counters of a single actor.
@@ -62,23 +72,24 @@ protected:                                                                      
 public:                                                                                     \
     NMonitoring::TDeprecatedCounter &name() {                                               \
         if (!name##_) {                                                                     \
-            name##_ = GroupCounters->GetCounter(#name, derivative, GetVDiskCounterVisibility()); \
+            name##_ = ExtendedGroupCounters->GetCounter(#name, derivative, GetVDiskCounterVisibility()); \
         }                                                                                   \
         return *name##_;                                                                    \
     }
 
-#define GROUP_CONSTRUCTOR(name)                                                             \
-    name(const TIntrusivePtr<::NMonitoring::TDynamicCounters>& counters,                    \
-         const TString& name,                                                               \
-         const TString& value)                                                              \
+#define GROUP_CONSTRUCTOR_IMPL(group, countersType)                                         \
+    group(const countersType& counters, const TString& name, const TString& value)          \
     : TBase(counters, name, value) {                                                        \
         InitCounters();                                                                     \
     }                                                                                       \
-    name(const TIntrusivePtr<::NMonitoring::TDynamicCounters>& counters)                    \
+    group(const countersType& counters)                                                     \
     : TBase(counters) {                                                                     \
         InitCounters();                                                                     \
     }                                                                                       \
     void InitCounters()
+
+#define GROUP_CONSTRUCTOR(group) GROUP_CONSTRUCTOR_IMPL(group, NMonitoring::TDynamicCounterPtr)
+#define GROUP_CONSTRUCTOR_WITH_EXTENDED(group) GROUP_CONSTRUCTOR_IMPL(group, TCounterGroups)
 
 
         ///////////////////////////////////////////////////////////////////////////////////
@@ -157,7 +168,7 @@ public:                                                                         
         ///////////////////////////////////////////////////////////////////////////////////
         class TSkeletonOverloadGroup : public TBase {
         public:
-            GROUP_CONSTRUCTOR(TSkeletonOverloadGroup)
+            GROUP_CONSTRUCTOR_WITH_EXTENDED(TSkeletonOverloadGroup)
             {
                 COUNTER_INIT_IF_EXTENDED(EmergencyMovedPatchQueueItems, false);
                 COUNTER_INIT_IF_EXTENDED(EmergencyPatchStartQueueItems, false);
@@ -214,7 +225,7 @@ public:                                                                         
         ///////////////////////////////////////////////////////////////////////////////////
         class TDskOutOfSpaceGroup : public TBase {
         public:
-            GROUP_CONSTRUCTOR(TDskOutOfSpaceGroup)
+            GROUP_CONSTRUCTOR_WITH_EXTENDED(TDskOutOfSpaceGroup)
             {
                 COUNTER_INIT(DskOutOfSpace, false);
                 COUNTER_INIT(DskTotalBytes, false);
@@ -271,7 +282,7 @@ public:                                                                         
         ///////////////////////////////////////////////////////////////////////////////////
         class TSyncerGroup : public TBase {
         public:
-            GROUP_CONSTRUCTOR(TSyncerGroup)
+            GROUP_CONSTRUCTOR_WITH_EXTENDED(TSyncerGroup)
             {
                 COUNTER_INIT_IF_EXTENDED(SyncerVSyncMessagesSent, true);
                 COUNTER_INIT_IF_EXTENDED(SyncerVSyncBytesSent, true);
@@ -300,7 +311,7 @@ public:                                                                         
         ///////////////////////////////////////////////////////////////////////////////////
         class TReplGroup : public TBase {
         public:
-            GROUP_CONSTRUCTOR(TReplGroup)
+            GROUP_CONSTRUCTOR_WITH_EXTENDED(TReplGroup)
             {
                 COUNTER_INIT_IF_EXTENDED(ReplRecoveryGroupTypeErrors, true);
                 COUNTER_INIT_IF_EXTENDED(ReplBlobsRecovered, true);
@@ -366,7 +377,7 @@ public:                                                                         
         ///////////////////////////////////////////////////////////////////////////////////
         class TLocalRecoveryGroup : public TBase {
         public:
-            GROUP_CONSTRUCTOR(TLocalRecoveryGroup)
+            GROUP_CONSTRUCTOR_WITH_EXTENDED(TLocalRecoveryGroup)
             {
                 COUNTER_INIT_PRIVATE(LogoBlobsDbEmpty, false);
                 COUNTER_INIT_PRIVATE(BlocksDbEmpty, false);
@@ -391,10 +402,11 @@ public:                                                                         
         ///////////////////////////////////////////////////////////////////////////////////
         class TInterfaceGroup : public TBase {
         public:
+            // Built with the extended root only: use COUNTER_INIT_EXTENDED(GroupCounters, ...), not COUNTER_INIT_IF_EXTENDED.
             GROUP_CONSTRUCTOR(TInterfaceGroup)
             {
-                COUNTER_INIT_IF_EXTENDED(PutTotalBytes, true);
-                COUNTER_INIT_IF_EXTENDED(GetTotalBytes, true);
+                COUNTER_INIT_EXTENDED(GroupCounters, PutTotalBytes, true);
+                COUNTER_INIT_EXTENDED(GroupCounters, GetTotalBytes, true);
             }
 
             COUNTER_DEF(PutTotalBytes);
@@ -406,16 +418,17 @@ public:                                                                         
         ///////////////////////////////////////////////////////////////////////////////////
         class TSyncLogIFaceGroup : public TBase {
         public:
+            // Built with the extended root only: use COUNTER_INIT_EXTENDED(GroupCounters, ...), not COUNTER_INIT_IF_EXTENDED.
             GROUP_CONSTRUCTOR(TSyncLogIFaceGroup)
             {
-                COUNTER_INIT_IF_EXTENDED(SyncPutMsgs, true);
-                COUNTER_INIT_IF_EXTENDED(SyncPutSstMsgs, true);
-                COUNTER_INIT_IF_EXTENDED(SyncReadMsgs, true);
-                COUNTER_INIT_IF_EXTENDED(SyncReadResMsgs, true);
-                COUNTER_INIT_IF_EXTENDED(LocalSyncMsgs, true);
-                COUNTER_INIT_IF_EXTENDED(LocalSyncResMsgs, true);
-                COUNTER_INIT_IF_EXTENDED(SyncLogGetSnapshot, true);
-                COUNTER_INIT_IF_EXTENDED(SyncLogLocalStatus, true);
+                COUNTER_INIT_EXTENDED(GroupCounters, SyncPutMsgs, true);
+                COUNTER_INIT_EXTENDED(GroupCounters, SyncPutSstMsgs, true);
+                COUNTER_INIT_EXTENDED(GroupCounters, SyncReadMsgs, true);
+                COUNTER_INIT_EXTENDED(GroupCounters, SyncReadResMsgs, true);
+                COUNTER_INIT_EXTENDED(GroupCounters, LocalSyncMsgs, true);
+                COUNTER_INIT_EXTENDED(GroupCounters, LocalSyncResMsgs, true);
+                COUNTER_INIT_EXTENDED(GroupCounters, SyncLogGetSnapshot, true);
+                COUNTER_INIT_EXTENDED(GroupCounters, SyncLogLocalStatus, true);
             }
 
             COUNTER_DEF(SyncPutMsgs);
@@ -433,16 +446,17 @@ public:                                                                         
         ///////////////////////////////////////////////////////////////////////////////////
         class TSyncLogCountersGroup : public TBase {
         public:
+            // Built with the extended root only: use COUNTER_INIT_EXTENDED(GroupCounters, ...), not COUNTER_INIT_IF_EXTENDED.
             GROUP_CONSTRUCTOR(TSyncLogCountersGroup)
             {
-                COUNTER_INIT_IF_EXTENDED(VDiskCheckFailed, true);
-                COUNTER_INIT_IF_EXTENDED(UnequalGuid, true);
-                COUNTER_INIT_IF_EXTENDED(DiskLocked, true);
-                COUNTER_INIT_IF_EXTENDED(ReplyError, true);
-                COUNTER_INIT_IF_EXTENDED(FullRecovery, true);
-                COUNTER_INIT_IF_EXTENDED(NormalSync, true);
-                COUNTER_INIT_IF_EXTENDED(ReadsFromDisk, true);
-                COUNTER_INIT_IF_EXTENDED(ReadsFromDiskBytes, true);
+                COUNTER_INIT_EXTENDED(GroupCounters, VDiskCheckFailed, true);
+                COUNTER_INIT_EXTENDED(GroupCounters, UnequalGuid, true);
+                COUNTER_INIT_EXTENDED(GroupCounters, DiskLocked, true);
+                COUNTER_INIT_EXTENDED(GroupCounters, ReplyError, true);
+                COUNTER_INIT_EXTENDED(GroupCounters, FullRecovery, true);
+                COUNTER_INIT_EXTENDED(GroupCounters, NormalSync, true);
+                COUNTER_INIT_EXTENDED(GroupCounters, ReadsFromDisk, true);
+                COUNTER_INIT_EXTENDED(GroupCounters, ReadsFromDiskBytes, true);
             }
 
             // status of read request:
@@ -464,10 +478,10 @@ public:                                                                         
             ::NMonitoring::TDynamicCounters::TCounterPtr CurrentState;
 
         public:
-            GROUP_CONSTRUCTOR(TVDiskStateGroup)
+            GROUP_CONSTRUCTOR_WITH_EXTENDED(TVDiskStateGroup)
             {
                 // depracated, only for compatibility
-                CurrentState = GroupCounters->GetCounter("VDiskState", false, GetVDiskCounterVisibility());
+                CurrentState = ExtendedGroupCounters->GetCounter("VDiskState", false, GetVDiskCounterVisibility());
                 *CurrentState = NKikimrWhiteboard::Initial;
                 COUNTER_INIT_IF_EXTENDED(VDiskLocalRecoveryState, false);
                 COUNTER_INIT(HeapAllocatorSizeClass, false);
@@ -538,10 +552,10 @@ public:                                                                         
 
         class TLsmLevelGroup : public TBase {
         public:
-            TLsmLevelGroup(const TIntrusivePtr<NMonitoring::TDynamicCounters>& counters,
+            TLsmLevelGroup(const TCounterGroups& counters,
                     const TString& name, const TString& value, bool extended = false,
                     const TString& counterPrefix = {})
-                : TBase(counters, name, value)
+                : TBase(extended ? counters.Extended : counters.Regular, name, value)
             {
                 const auto visibility = extended ? GetVDiskCounterVisibility()
                     : NMonitoring::TCountableBase::EVisibility::Public;
@@ -577,13 +591,13 @@ public:                                                                         
         public:
             static constexpr ui32 MaxCounterLevels = 24;
 
-            TIntrusivePtr<::NMonitoring::TDynamicCounters> Group;
+            TCounterGroups Group;
             // per-level information
             std::unique_ptr<TLsmLevelGroup> Levels[MaxCounterLevels];
             TLsmLevelGroup SortedLevels;
 
-            TLsmAllLevelsStat(const TIntrusivePtr<::NMonitoring::TDynamicCounters>& counters)
-                : Group(counters->GetSubgroup("subsystem", "levels"))
+            TLsmAllLevelsStat(const TCounterGroups& counters)
+                : Group(counters.GetSubgroup("subsystem", "levels"))
                 , SortedLevels(Group, "level", "sorted", false, "Sorted")
             {
                 for (ui32 level = 0; level < MaxCounterLevels; ++level) {
@@ -605,7 +619,7 @@ public:                                                                         
         ///////////////////////////////////////////////////////////////////////////////////
         class TVDiskIFaceGroup : public TBase {
         public:
-            GROUP_CONSTRUCTOR(TVDiskIFaceGroup)
+            GROUP_CONSTRUCTOR_WITH_EXTENDED(TVDiskIFaceGroup)
             {
                 COUNTER_INIT_IF_EXTENDED(MovedPatchMsgs, true);
                 COUNTER_INIT_IF_EXTENDED(PatchStartMsgs, true);
@@ -653,7 +667,7 @@ public:                                                                         
             void MinHugeBlobInBytes(ui32 size) {
                 *MinHugeBlobInBytesGauge = size;
                 auto getCounter = [&](ui32 size) {
-                    return GroupCounters->GetSubgroup("MinHugeBlobInBytes", ToString(size))->GetCounter(
+                    return ExtendedGroupCounters->GetSubgroup("MinHugeBlobInBytes", ToString(size))->GetCounter(
                         "count", true, GetVDiskCounterVisibility());
                 };
                 if (PrevMinHugeBlobInBytes) {
@@ -713,11 +727,12 @@ public:                                                                         
         ///////////////////////////////////////////////////////////////////////////////////
         class TDefragGroup : public TBase {
         public:
+            // Built with the extended root only: use COUNTER_INIT_EXTENDED(GroupCounters, ...), not COUNTER_INIT_IF_EXTENDED.
             GROUP_CONSTRUCTOR(TDefragGroup)
             {
-                COUNTER_INIT_IF_EXTENDED(DefragBytesRewritten, true);
-                COUNTER_INIT_IF_EXTENDED(DefragThreshold, false);
-                COUNTER_INIT_IF_EXTENDED(SpaceInHugeChunksCouldBeFreedViaCompaction, false);
+                COUNTER_INIT_EXTENDED(GroupCounters, DefragBytesRewritten, true);
+                COUNTER_INIT_EXTENDED(GroupCounters, DefragThreshold, false);
+                COUNTER_INIT_EXTENDED(GroupCounters, SpaceInHugeChunksCouldBeFreedViaCompaction, false);
             }
 
             COUNTER_DEF(DefragBytesRewritten);
@@ -810,7 +825,7 @@ public:                                                                         
         ///////////////////////////////////////////////////////////////////////////////////
         class THandleClassGroup : public TBase {
         public:
-            GROUP_CONSTRUCTOR(THandleClassGroup)
+            GROUP_CONSTRUCTOR_WITH_EXTENDED(THandleClassGroup)
             {
                 COUNTER_INIT(TotalResponses, true);
                 COUNTER_INIT_IF_EXTENDED(Undefined, true);
@@ -876,7 +891,7 @@ public:                                                                         
         ///////////////////////////////////////////////////////////////////////////////////
         class TResponseStatusGroup {
         public:
-            TIntrusivePtr<::NMonitoring::TDynamicCounters> Group;
+            TCounterGroups Group;
 
             THandleClassGroup Undefined;
             THandleClassGroup ResponsesWithStatusError;
@@ -887,8 +902,8 @@ public:                                                                         
             THandleClassGroup ResponsesWithStatusNotReady;
             THandleClassGroup ResponsesWithStatusVdiskErrorState;
 
-            TResponseStatusGroup(const TIntrusivePtr<::NMonitoring::TDynamicCounters>& counters)
-                : Group(counters->GetSubgroup("subsystem", "statuses"))
+            TResponseStatusGroup(const TCounterGroups& counters)
+                : Group(counters.GetSubgroup("subsystem", "statuses"))
                 , Undefined(Group, "status", "UNDEFINED")
                 , ResponsesWithStatusError(Group, "status", "ERROR")
                 , ResponsesWithStatusRace(Group, "status", "RACE")
@@ -1112,7 +1127,7 @@ public:                                                                         
         ///////////////////////////////////////////////////////////////////////////////////
         class TDeepScrubbingGroup : public TBase {
         public:
-            GROUP_CONSTRUCTOR(TDeepScrubbingGroup)
+            GROUP_CONSTRUCTOR_WITH_EXTENDED(TDeepScrubbingGroup)
             {
                 COUNTER_INIT(BlobsChecked, true);
                 COUNTER_INIT_IF_EXTENDED(CheckIntegritySuccesses, true);
@@ -1134,7 +1149,7 @@ public:                                                                         
 
         class TDeepScrubbingSubgroups {
         public:
-            TDeepScrubbingSubgroups(TIntrusivePtr<NMonitoring::TDynamicCounters> counters,
+            TDeepScrubbingSubgroups(TCounterGroups counters,
                     TErasureType::EErasureSpecies erasure)
                 : Counters(std::move(counters))
                 , Erasure(erasure)
@@ -1143,10 +1158,10 @@ public:                                                                         
             TDeepScrubbingGroup& GetCounters(bool isHuge) {
                 // Register on the first integrity check, so disabled deep scrubbing emits nothing.
                 if (!Subgroups[0]) {
-                    auto group = Counters->GetSubgroup("subsystem", "deepScrubbing");
+                    auto group = Counters.GetSubgroup("subsystem", "deepScrubbing");
                     for (bool huge : {false, true}) {
-                        auto subgroup = group->GetSubgroup("blobSize", huge ? "huge" : "small")
-                            ->GetSubgroup("erasure", TErasureType::ErasureSpeciesName(Erasure));
+                        auto subgroup = group.GetSubgroup("blobSize", huge ? "huge" : "small")
+                            .GetSubgroup("erasure", TErasureType::ErasureSpeciesName(Erasure));
                         Subgroups[huge] = std::make_unique<TDeepScrubbingGroup>(subgroup);
                     }
                 }
@@ -1154,7 +1169,7 @@ public:                                                                         
             }
 
         private:
-            const TIntrusivePtr<NMonitoring::TDynamicCounters> Counters;
+            const TCounterGroups Counters;
             const TErasureType::EErasureSpecies Erasure;
             std::array<std::unique_ptr<TDeepScrubbingGroup>, 2> Subgroups;
         };

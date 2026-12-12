@@ -1332,30 +1332,33 @@ config:
     }
 
     ui64 AggregateVDiskCountersBase(TString storagePool, ui32 nodesCount, ui32 groupSize, ui32 groupId,
-            const std::vector<ui32>& pdiskLayout, TString subsgroupName, TString subgroupValue,
-            TString counter, std::unordered_map<TString, TString> labels = {}, bool derivative = false) {
+            const std::vector<ui32>& pdiskLayout, const TString& subgroupName, const TString& subgroupValue,
+            const TString& counter, const std::unordered_map<TString, TString>& labels = {}, const TString& service = "vdisks") {
         ui64 ctr = 0;
-
         for (ui32 nodeId = 1; nodeId <= nodesCount; ++nodeId) {
             auto* appData = Runtime->GetNode(nodeId)->AppData.get();
+            auto serviceCounters = GetServiceCounters(appData->Counters, service);
             for (ui32 i = 0; i < groupSize; ++i) {
-                TStringStream ss;
-                ss << LeftPad(i, 2, '0');
-                TString orderNumber = ss.Str();
-                ss.Clear();
-                ss << LeftPad(pdiskLayout[i], 9, '0');
-                TString pdisk = ss.Str();
-                auto cntr = GetServiceCounters(appData->Counters, "vdisks")->
-                        GetSubgroup("storagePool", storagePool)->
-                        GetSubgroup("group", std::to_string(groupId))->
-                        GetSubgroup("orderNumber", orderNumber)->
-                        GetSubgroup("pdisk", pdisk)->
-                        GetSubgroup("media", "rot")->
-                        GetSubgroup(subsgroupName, subgroupValue);
-                for (const auto& [label, value] : labels) {
-                    cntr = cntr->GetSubgroup(label, value);
+                auto group = serviceCounters;
+                auto descend = [&](const TString& name, const TString& value) {
+                    if (group) {
+                        group = group->FindSubgroup(name, value);
+                    }
+                };
+                descend("storagePool", storagePool);
+                descend("group", Sprintf("%09" PRIu32, groupId));
+                descend("orderNumber", Sprintf("%02" PRIu32, i));
+                descend("pdisk", Sprintf("%09" PRIu32, pdiskLayout[i]));
+                descend("media", "rot");
+                descend(subgroupName, subgroupValue);
+                for (const auto& [name, value] : labels) {
+                    descend(name, value);
                 }
-                ctr += cntr->GetCounter(counter, derivative)->Val();
+                if (group) {
+                    if (auto sensor = group->FindCounter(counter)) {
+                        ctr += sensor->Val();
+                    }
+                }
             }
         }
         return ctr;
@@ -1387,9 +1390,10 @@ config:
     }
 
     ui64 AggregateVDiskCounters(TString storagePool, ui32 nodesCount, ui32 groupSize, ui32 groupId,
-        const std::vector<ui32>& pdiskLayout, TString subsystem, TString counter, std::unordered_map<TString, TString> labels = {}, bool derivative = false) {
+        const std::vector<ui32>& pdiskLayout, TString subsystem, TString counter,
+        std::unordered_map<TString, TString> labels = {}, const TString& service = "vdisks") {
         return AggregateVDiskCountersBase(storagePool, nodesCount, groupSize, groupId, pdiskLayout,
-            "subsystem", subsystem, counter, labels, derivative);
+            "subsystem", subsystem, counter, labels, service);
     }
 
     ui64 AggregateVDiskCountersWithHandleClass(TString storagePool, ui32 nodesCount, ui32 groupSize, ui32 groupId,

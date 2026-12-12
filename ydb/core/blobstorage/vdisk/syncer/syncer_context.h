@@ -55,7 +55,7 @@ namespace NKikimr {
             , LevelIndexBarrier(levelIndexBarrier)
             , Config(std::move(config))
             , StartupDataSyncBlockedUntilCutLsn(startupDataSyncBlockedUntilCutLsn)
-            , MonGroup(VCtx->VDiskCounters, "subsystem", "syncer")
+            , MonGroup(VCtx->GetCounterGroups(), "subsystem", "syncer")
         {
             Y_ABORT_UNLESS(VCtx && LsnMngr && PDiskCtx);
             Y_ABORT_UNLESS(SkeletonId && LoggerId && LogCutterId && SyncLogId);

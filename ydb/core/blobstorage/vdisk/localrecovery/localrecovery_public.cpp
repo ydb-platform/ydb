@@ -835,7 +835,7 @@ namespace NKikimr {
             , SkeletonFrontId(skeletonFrontId)
             , LocRecCtx(std::make_shared<TLocalRecoveryContext>(vctx))
             , Arena(std::move(arena))
-            , VDiskMonGroup(vctx->VDiskCounters, "subsystem", "state")
+            , VDiskMonGroup(vctx->GetCounterGroups(), "subsystem", "state")
         {}
     };
 

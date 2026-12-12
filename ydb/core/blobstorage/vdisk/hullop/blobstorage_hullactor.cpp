@@ -1355,7 +1355,7 @@ namespace NKikimr {
                                                     RTCtx->SkeletonId))
             , CompactionTask(new TCompactionTask)
             , ActiveActors(RTCtx->LevelIndex->ActorCtx->ActiveActors)
-            , LevelStat(HullDs->HullCtx->VCtx->VDiskCounters)
+            , LevelStat(HullDs->HullCtx->VCtx->GetCounterGroups())
             , FullCompactionState(Config)
             , HugeBlobCtx(std::move(hugeBlobCtx))
             , MinHugeBlobInBytes(minHugeBlobInBytes)

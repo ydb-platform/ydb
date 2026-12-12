@@ -2645,7 +2645,7 @@ namespace NKikimr {
             // run logger forwarder
             auto logWriter = CreateRecoveryLogWriter(PDiskCtx->PDiskId, Db->SkeletonID,
                     PDiskCtx->Dsk->Owner, PDiskCtx->Dsk->OwnerRound, Db->LsnMngr->GetStartLsn(),
-                    VCtx->VDiskCounters);
+                    VCtx->GetCounterGroups());
             Db->LoggerID.Set(ctx.Register(logWriter));
             ActiveActors.Insert(Db->LoggerID, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE); // keep forever
 
@@ -2779,7 +2779,7 @@ namespace NKikimr {
             auto vMultiPutHandler = [this] (const TActorContext &ctx, TEvBlobStorage::TEvVMultiPut::TPtr ev) {
                 this->PrivateHandle(ev, ctx);
             };
-            NMonGroup::TSkeletonOverloadGroup overloadMonGroup(VCtx->VDiskCounters, "subsystem", "emergency");
+            NMonGroup::TSkeletonOverloadGroup overloadMonGroup(VCtx->GetCounterGroups(), "subsystem", "emergency");
             OverloadHandler = std::make_unique<TOverloadHandler>(Config, VCtx, PDiskCtx, Hull,
                 std::move(overloadMonGroup), std::move(vMovedPatch), std::move(vPatchStart), std::move(vput),
                 std::move(vMultiPutHandler));
@@ -4062,11 +4062,11 @@ namespace NKikimr {
             , SelfVDiskId(GInfo->GetVDiskId(VCtx->ShortSelfVDisk))
             , LeaderState(SelfVDiskId)
             , Arena(std::make_shared<TRopeArena>(&TRopeArenaBackend::Allocate))
-            , VDiskMonGroup(VCtx->VDiskCounters, "subsystem", "state")
-            , ReplMonGroup(VCtx->VDiskCounters, "subsystem", "repl")
-            , SyncLogIFaceGroup(VCtx->VDiskCounters, "subsystem", "synclog")
+            , VDiskMonGroup(VCtx->GetCounterGroups(), "subsystem", "state")
+            , ReplMonGroup(VCtx->GetCounterGroups(), "subsystem", "repl")
+            , SyncLogIFaceGroup(VCtx->VDiskExtendedCounters, "subsystem", "synclog")
             , IFaceMonGroup(std::make_shared<NMonGroup::TVDiskIFaceGroup>(
-                VCtx->VDiskCounters, "subsystem", "interface"))
+                VCtx->GetCounterGroups(), "subsystem", "interface"))
             , FullSyncGroup(std::make_shared<NMonGroup::TFullSyncGroup>(
                 VCtx->VDiskCounters, "subsystem", "fullsync"))
             , EnableVPatch(cfg->EnableVPatch)

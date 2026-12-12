@@ -528,4 +528,118 @@ Y_UNIT_TEST_SUITE(TAsyncIndexTests) {
             NLs::IndexKeys({"indexed"}),
         });
     }
+
+    Y_UNIT_TEST(CopyTableWithReadyIndex) {
+        // Regression: the copy's CreateTable must carry the child index
+        // description, so the datashard creates the copy's shards with the
+        // index registered and collects subsequent writes into the copied
+        // index.
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::CHANGE_EXCHANGE, NActors::NLog::PRI_DEBUG);
+        ui64 txId = 100;
+
+        TestCreateIndexedTable(runtime, ++txId, "/MyRoot", R"(
+            TableDescription {
+              Name: "Table"
+              Columns { Name: "key" Type: "Uint32" }
+              Columns { Name: "indexed" Type: "Uint32" }
+              KeyColumnNames: ["key"]
+            }
+            IndexDescription {
+              Name: "UserDefinedIndex"
+              KeyColumnNames: ["indexed"]
+              Type: EIndexTypeGlobalAsync
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        Prepare(runtime, "/MyRoot/Table", {1, 10, 100});
+
+        // Capture the proposals sent to the datashards during the copy: the
+        // copy's CreateTable must carry the child index, and the impl-table
+        // copy's transaction must carry AsyncIndexInfo (the datashards apply
+        // the collected index calls only when they know their role).
+        THashMap<ui32, size_t> proposeIndexCounts; // dst table local id -> TableIndexesSize
+        THashSet<ui32> proposeAsyncIndex;          // dst tables whose tx carried AsyncIndexInfo
+        runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvDataShard::EvProposeTransaction) {
+                auto* propose = ev->Get<TEvDataShard::TEvProposeTransaction>();
+                if (propose->Record.GetTxKind() == NKikimrTxDataShard::TX_KIND_SCHEME) {
+                    NKikimrTxDataShard::TFlatSchemeTransaction tx;
+                    if (tx.ParseFromString(propose->Record.GetTxBody()) && tx.HasCreateTable()) {
+                        const ui32 localId = tx.GetCreateTable().GetPathId().GetLocalId();
+                        proposeIndexCounts[localId] = tx.GetCreateTable().TableIndexesSize();
+                        if (tx.HasAsyncIndexInfo()) {
+                            proposeAsyncIndex.insert(localId);
+                        }
+                    }
+                }
+            }
+            return TTestActorRuntime::DefaultObserverFunc(ev);
+        });
+
+        AsyncCopyTable(runtime, TTestTxConfig::SchemeShard, ++txId, "/MyRoot", "Copy", "/MyRoot/Table");
+        env.TestWaitNotification(runtime, txId);
+
+        // The wire carries the enrichments: the copy's CreateTable has the
+        // child index; the impl-table copy's tx has AsyncIndexInfo.
+        const ui64 copyMainId = DescribePath(runtime, "/MyRoot/Copy").GetPathId();
+        const ui64 copyImplId = DescribePrivatePath(runtime, "/MyRoot/Copy/UserDefinedIndex/indexImplTable", true, true).GetPathId();
+        UNIT_ASSERT_VALUES_EQUAL(proposeIndexCounts[copyMainId], 1);
+        UNIT_ASSERT_C(proposeAsyncIndex.contains(copyImplId), "the impl-table copy tx must carry AsyncIndexInfo");
+
+        // Datashard-side: the copy's shards must have the index in their
+        // local schema (the CreateTable wire carried it - the datashard must
+        // have applied it), with the same description content as the source.
+        const ui64 srcMainId = DescribePath(runtime, "/MyRoot/Table").GetPathId();
+        const auto srcShards = GetTableShards(runtime, TTestTxConfig::SchemeShard, "/MyRoot/Table");
+        UNIT_ASSERT(!srcShards.empty());
+        const auto srcLocal = GetDatashardSchema(runtime, srcShards[0], srcMainId);
+        for (const auto& shard : GetTableShards(runtime, TTestTxConfig::SchemeShard, "/MyRoot/Copy")) {
+            const auto local = GetDatashardSchema(runtime, shard, copyMainId);
+            UNIT_ASSERT_C(local.GetTableIndexes().size() == 1, "datashard " << shard << " local schema missing the copied index");
+            auto srcIdx = srcLocal.GetTableIndexes(0);
+            auto dstIdx = local.GetTableIndexes(0);
+            // The index path identity legitimately differs between the
+            // source and the copy; the rest must be byte-identical.
+            srcIdx.ClearLocalPathId();
+            dstIdx.ClearLocalPathId();
+            srcIdx.ClearPathOwnerId();
+            dstIdx.ClearPathOwnerId();
+            UNIT_ASSERT_C(dstIdx.SerializeAsString() == srcIdx.SerializeAsString(), "datashard "
+                << shard
+                << " copied index description differs from the source"
+                << ": src=" << srcLocal.GetTableIndexes(0).ShortDebugString()
+                << " copy=" << local.GetTableIndexes(0).ShortDebugString()
+            );
+        }
+
+        // Writes to the copy's main table must work (the copy is live).
+        Prepare(runtime, "/MyRoot/Copy", {2, 20, 200});
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, "/MyRoot/Copy"), 6);
+
+        // Snapshot parity: the copy's impl table receives the source impl
+        // table's rows (the backfill is asynchronous and appears kicked by
+        // the first write to the copy - poll for it). A copy-table regression
+        // that omits the enrichments leaves it empty even after polling
+        // (implRows=0).
+        int retries = 0;
+        while (++retries < 10) {
+            runtime.SimulateSleep(TDuration::Seconds(1));
+            if (CountRows(runtime, "/MyRoot/Copy/UserDefinedIndex/indexImplTable") == 3) {
+                break;
+            }
+        }
+        UNIT_ASSERT_C(retries < 10,
+            "the copied impl table never received the snapshot rows"
+            << ": implRows=" << CountRows(runtime, "/MyRoot/Copy/UserDefinedIndex/indexImplTable"));
+
+        // TODO: writes to the copy must reach the copied index. The collected
+        // writes are never applied to the copied impl tablet (implRows stays
+        // at 3) - a pre-existing upstream gap, reproduced on the commit before
+        // the copy-table optimization: the change-sender delivery leg needs a
+        // fix. When it lands, upload to the copy and poll here for the impl
+        // table to reach 6 rows.
+    }
 }

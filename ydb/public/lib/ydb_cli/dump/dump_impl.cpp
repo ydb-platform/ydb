@@ -2,6 +2,7 @@
 
 #include <ydb/library/backup/backup.h>
 #include <ydb/library/backup/util.h>
+#include <ydb/public/lib/ydb_cli/common/normalize_path.h>
 #include <ydb/public/lib/ydb_cli/dump/util/util.h>
 
 namespace NYdb::NDump {
@@ -19,13 +20,29 @@ TDumpResult TDumpClient::Dump(const TString& dbPath, const TString& fsPath, cons
 
     try {
         NBackup::SetLog(Log);
-        const TString database = settings.Database_.empty() && !dbPath.StartsWith('/')
-            ? TString(Driver.GetConfig().GetDatabase())
-            : settings.Database_;
+        TString source = dbPath;
+        TString database = settings.Database_;
+        auto exclusionPath = NBackup::EExclusionPath::Full;
+        if (database.empty() && dbPath.StartsWith('/')) {
+            // Before absolute sources were preserved, the iterator received this path.
+            const TString legacySource = RelPathFromAbsolute(database, dbPath);
+            if (NConsoleClient::NormalizePath(legacySource) == ".") {
+                // "." listed the driver database, not the virtual cluster root.
+                database = TString(Driver.GetConfig().GetDatabase());
+                source = "/";
+                exclusionPath = NBackup::EExclusionPath::DotRelative;
+            } else if (!legacySource.StartsWith('/')) {
+                exclusionPath = NBackup::EExclusionPath::Slashless;
+            }
+        } else if (dbPath == "/") {
+            source = RelPathFromAbsolute(database, dbPath);
+        } else if (database.empty()) {
+            database = TString(Driver.GetConfig().GetDatabase());
+        }
         NBackup::BackupFolder(
             Driver,
             database,
-            dbPath == "/" || (database.empty() && dbPath.StartsWith('/')) ? RelPathFromAbsolute(database, dbPath) : dbPath,
+            source,
             fsPath,
             settings.ExclusionPatterns_,
             settings.SchemaOnly_,
@@ -33,7 +50,8 @@ TDumpResult TDumpClient::Dump(const TString& dbPath, const TString& fsPath, cons
             settings.AvoidCopy_,
             settings.SavePartialResult_,
             settings.PreservePoolKinds_,
-            settings.Ordered_);
+            settings.Ordered_,
+            exclusionPath);
         return Result<TDumpResult>();
     } catch (NBackup::TYdbErrorException& e) {
         return TDumpResult(std::move(e.Status));

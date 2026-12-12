@@ -96,16 +96,35 @@ Y_UNIT_TEST_F(DumpRejectsEmptyAndParentPaths, TCliTestFixture) {
 }
 
 Y_UNIT_TEST_F(DumpPreservesEmptyDatabaseSourceAndExclusions, TCliTestFixture) {
-    const TString source = TString(TStringBuf(TEST_DATABASE).SubStr(1)) + "/orders";
-    Service<TSchemeImpl>().ExpectListDirectory(source, Ydb::Scheme::Entry::TABLE);
     NYdb::TDriver driver(NYdb::TDriverConfig().SetEndpoint(GetAddress()).SetDatabase(TEST_DATABASE));
     NYdb::NDump::TClient client(driver);
-    TTempDir dump;
-    const auto result = client.Dump("/" + source, dump.Name(),
-        NYdb::NDump::TDumpSettings().SchemaOnly(true).ExclusionPatterns({TRegExMatch(("^" + source + "$").c_str())}));
-    UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-    UNIT_ASSERT(!TFsPath(dump.Name()).Child("orders").Exists());
-    CheckExpectations();
+    const TString table = TEST_DATABASE + "/orders";
+    struct TCase {
+        TString Source;
+        TString ListPath;
+        TString Pattern;
+    };
+    for (const TCase& c : TVector<TCase>{
+        {table, table, "^" + TString(TStringBuf(table).SubStr(1)) + "$"},
+        {"/" + table, table, "^" + table + "$"},
+        {"/./orders", "/orders", "^orders$"},
+        {"/./", TEST_DATABASE, R"(^\./orders$)"},
+        {"//./", "/", "^/orders$"},
+    }) {
+        auto& scheme = Service<TSchemeImpl>();
+        scheme.ClearExpectations();
+        if (c.ListPath == TEST_DATABASE || c.ListPath == "/") {
+            scheme.ExpectChild(c.ListPath, "orders", Ydb::Scheme::Entry::TABLE);
+        } else {
+            scheme.ExpectListDirectory(c.ListPath, Ydb::Scheme::Entry::TABLE);
+        }
+        TTempDir dump;
+        const auto result = client.Dump(c.Source, dump.Name(),
+            NYdb::NDump::TDumpSettings().SchemaOnly(true).ExclusionPatterns({TRegExMatch(c.Pattern)}));
+        UNIT_ASSERT_C(result.IsSuccess(), c.Source << ": " << result.GetIssues().ToString());
+        UNIT_ASSERT(!TFsPath(dump.Name()).Child("orders").Exists());
+        CheckExpectations();
+    }
 }
 
 Y_UNIT_TEST_F(RestoreEmptyDirectoryToRoot, TDatabaseRestoreFixture) {

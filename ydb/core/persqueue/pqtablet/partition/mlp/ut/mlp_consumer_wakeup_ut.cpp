@@ -524,4 +524,110 @@ Y_UNIT_TEST(StaleProcessingInWriteThenKvPersistsCommit) {
 
 } // Y_UNIT_TEST_SUITE(TMLPConsumerWakeupTests)
 
+namespace {
+
+struct TFifoDelayTime : public ITimeProvider {
+    TInstant Value = TInstant::Seconds(1761034384);
+
+    TInstant Now() override {
+        return Value;
+    }
+
+    void Tick(TDuration duration) {
+        Value += duration;
+    }
+};
+
+struct TFifoDelayEnv {
+    TIntrusivePtr<TFifoDelayTime> Time = new TFifoDelayTime();
+    TStorage Storage;
+
+    TFifoDelayEnv()
+        : Storage(Time, TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 8, .KeepMessageOrder = true})
+    {
+        Storage.SetRetentionPeriod(TDuration::Seconds(10));
+    }
+
+    std::deque<TReadMessage> Read(size_t maxCount) {
+        TStorage::TPosition position;
+        absl::flat_hash_set<ui32> skipMessageGroups;
+        return Storage.Read(Time->Now(), Time->Now() + TDuration::Seconds(8), position, skipMessageGroups, maxCount, {});
+    }
+};
+
+}
+
+Y_UNIT_TEST_SUITE(TMLPFifoDelayedReadTests) {
+
+Y_UNIT_TEST(FifoReadDelayedMessage) {
+    TFifoDelayEnv env;
+
+    env.Storage.AddMessage(0, true, 7, env.Time->Now(), TDuration::Seconds(5));
+
+    UNIT_ASSERT(env.Read(10).empty());
+
+    env.Time->Tick(TDuration::Seconds(6));
+    env.Storage.ProccessDeadlines();
+
+    auto messages = env.Read(10);
+    UNIT_ASSERT_VALUES_EQUAL(messages.size(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(messages.front().Offset, 0);
+}
+
+Y_UNIT_TEST(FifoReadDelayedHeadWhenTailUndelayedFirst) {
+    TFifoDelayEnv env;
+
+    env.Storage.AddMessage(0, true, 7, env.Time->Now(), TDuration::Seconds(8));
+    env.Storage.AddMessage(1, true, 7, env.Time->Now(), TDuration::Seconds(1));
+
+    env.Time->Tick(TDuration::Seconds(2));
+    env.Storage.ProccessDeadlines();
+
+    UNIT_ASSERT(env.Read(10).empty());
+
+    env.Time->Tick(TDuration::Seconds(7));
+    env.Storage.ProccessDeadlines();
+
+    auto messages = env.Read(10);
+    UNIT_ASSERT_VALUES_EQUAL(messages.size(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(messages.front().Offset, 0);
+}
+
+Y_UNIT_TEST(FifoReadLockedHeadWhenTailUndelayed) {
+    TFifoDelayEnv env;
+
+    env.Storage.AddMessage(0, true, 7, env.Time->Now());
+    env.Storage.AddMessage(1, true, 7, env.Time->Now(), TDuration::Seconds(1));
+
+    auto messages = env.Read(10);
+    UNIT_ASSERT_VALUES_EQUAL(messages.size(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(messages.front().Offset, 0);
+
+    env.Time->Tick(TDuration::Seconds(2));
+    env.Storage.ProccessDeadlines();
+
+    UNIT_ASSERT(env.Read(10).empty());
+
+    UNIT_ASSERT(env.Storage.Commit(0) == EOperationResult::Success);
+
+    messages = env.Read(10);
+    UNIT_ASSERT_VALUES_EQUAL(messages.size(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(messages.front().Offset, 1);
+}
+
+Y_UNIT_TEST(FifoReadDelayedMessageAfterRetentionExpiredHead) {
+    TFifoDelayEnv env;
+
+    env.Storage.AddMessage(0, true, 7, env.Time->Now() - TDuration::Seconds(5));
+    env.Storage.AddMessage(1, true, 7, env.Time->Now(), TDuration::Seconds(60));
+
+    env.Time->Tick(TDuration::Seconds(6));
+    env.Storage.ProccessDeadlines();
+    env.Storage.Compact();
+
+    UNIT_ASSERT(env.Read(10).empty());
+}
+
+} // Y_UNIT_TEST_SUITE(TMLPFifoDelayedReadTests)
+
 } // namespace NKikimr::NPQ::NMLP

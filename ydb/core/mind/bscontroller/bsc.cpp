@@ -103,7 +103,7 @@ bool TBlobStorageController::TGroupInfo::CalculateGroupStatus() {
                 failedByPDisk |= {Topology.get(), slot->GetShortVDiskId()};
             }
         }
-        Status.MakeWorst(DeriveStatus(Topology.get(), failed), DeriveStatus(Topology.get(), failed | failedByPDisk));
+        Status.MakeWorst(DeriveStatus(failed), DeriveStatus(failed | failedByPDisk));
     }
 
     return Status != prev;
@@ -343,7 +343,7 @@ bool TBlobStorageController::TGroupInfo::FillInResources(NKikimrBlobStorage::TGr
         pb->SetOccupancy(Max<double>(pb->HasOccupancy() ? pb->GetOccupancy() : Min<double>(), *occupancy));
     }
 
-    return Topology->GetQuorumChecker().CheckQuorumForGroup(vdisksWithAllMetrics);
+    return TBlobStorageGroupInfo::CheckGeometryQuorumForGroup(vdisksWithAllMetrics);
 }
 
 bool TBlobStorageController::TGroupInfo::FillInVDiskResources(NKikimrBlobStorage::TGroupMetrics::TGroupParameters *pb) const {
@@ -368,17 +368,16 @@ bool TBlobStorageController::TGroupInfo::FillInVDiskResources(NKikimrBlobStorage
         }
     }
 
-    return Topology->GetQuorumChecker().CheckQuorumForGroup(vdisksWithAllMetrics);
+    return TBlobStorageGroupInfo::CheckGeometryQuorumForGroup(vdisksWithAllMetrics);
 }
 
-NKikimrBlobStorage::TGroupStatus::E TBlobStorageController::DeriveStatus(const TBlobStorageGroupInfo::TTopology *topology,
+NKikimrBlobStorage::TGroupStatus::E TBlobStorageController::DeriveStatus(
         const TBlobStorageGroupInfo::TGroupVDisks& failed) {
-    auto& checker = *topology->QuorumChecker;
     if (!failed.GetNumSetItems()) { // all disks of group are operational
         return NKikimrBlobStorage::TGroupStatus::FULL;
-    } else if (!checker.CheckFailModelForGroup(failed)) { // fail model exceeded
+    } else if (!TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(failed)) { // fail model exceeded
         return NKikimrBlobStorage::TGroupStatus::DISINTEGRATED;
-    } else if (checker.IsDegraded(failed)) { // group degraded
+    } else if (TBlobStorageGroupInfo::IsDegraded(failed)) { // group degraded
         return NKikimrBlobStorage::TGroupStatus::DEGRADED;
     } else if (failed.GetNumSetItems()) { // group partially available, but not degraded
         return NKikimrBlobStorage::TGroupStatus::PARTIAL;
@@ -1580,8 +1579,8 @@ void TBlobStorageController::TStaticGroupInfo::UpdateStatus(TMonotonic mono, TBl
     }
 
     Status = {
-        .OperatingStatus = DeriveStatus(topology, failed),
-        .ExpectedStatus = DeriveStatus(topology, failed | failedByPDisk),
+        .OperatingStatus = DeriveStatus(failed),
+        .ExpectedStatus = DeriveStatus(failed | failedByPDisk),
     };
 }
 

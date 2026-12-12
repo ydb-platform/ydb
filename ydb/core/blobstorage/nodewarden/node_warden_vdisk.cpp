@@ -222,9 +222,10 @@ namespace NKikimr::NStorage {
             donors.emplace_back(slotId);
         }
 
+        const bool actorReadOnly = readOnly || pdisk.Record.GetReadOnly();
         TVDiskConfig::TBaseInfo baseInfo(vdiskId, pdiskServiceId, pdiskGuid, vslotId.PDiskId, deviceType,
             vslotId.VDiskSlotId, kind, NextLocalPDiskInitOwnerRound(), groupInfo->GetStoragePoolName(), donorMode,
-            donorDiskIds, scrubCookie, whiteboardInstanceGuid, readOnly);
+            donorDiskIds, scrubCookie, whiteboardInstanceGuid, actorReadOnly);
 
         std::unique_ptr<IActor> actor;
         auto *as = TActivationContext::ActorSystem();

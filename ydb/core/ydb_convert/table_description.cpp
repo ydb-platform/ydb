@@ -694,10 +694,24 @@ static void FillColumnDefaultLiteral(const Ydb::TypedValue& literal,
     }
 }
 
+static bool CheckColumnExpressionSupport(const Ydb::Table::ColumnMeta& column,
+    Ydb::StatusIds::StatusCode& status, TString& error)
+{
+    if (column.has_default_from_expression() || column.has_generated_from_expression()) {
+        status = Ydb::StatusIds::UNSUPPORTED;
+        error = "Column expressions are not supported for column: " + column.name();
+        return false;
+    }
+    return true;
+}
+
 static bool FillAlterColumnDescription(const Ydb::Table::ColumnMeta& alter,
     NKikimrSchemeOp::TColumnDescription* column, const TString& workingDir,
     Ydb::StatusIds::StatusCode& code, TString& error)
 {
+    if (!CheckColumnExpressionSupport(alter, code, error)) {
+        return false;
+    }
     column->SetName(alter.name());
 
     if (alter.Hasnot_null()) {
@@ -1597,6 +1611,9 @@ bool FillColumnDescription(NKikimrSchemeOp::TTableDescription& out,
     const google::protobuf::RepeatedPtrField<Ydb::Table::ColumnMeta>& in, Ydb::StatusIds::StatusCode& status, TString& error) {
 
     for (const auto& column : in) {
+        if (!CheckColumnExpressionSupport(column, status, error)) {
+            return false;
+        }
         NKikimrSchemeOp::TColumnDescription* cd = out.AddColumns();
         cd->SetName(column.name());
         bool notOptional = !column.type().has_optional_type();
@@ -1745,6 +1762,9 @@ template <typename TColumnTable>
 bool FillColumnDescriptionImpl(TColumnTable& out, const google::protobuf::RepeatedPtrField<Ydb::Table::ColumnMeta>& in,
     Ydb::StatusIds::StatusCode& status, TString& error) {
     for (const auto& column : in) {
+        if (!CheckColumnExpressionSupport(column, status, error)) {
+            return false;
+        }
         if (column.type().has_pg_type()) {
             status = Ydb::StatusIds::BAD_REQUEST;
             error = "Unsupported column type for column: " + column.name();
@@ -1897,6 +1917,9 @@ template <typename TColumnDesc>
 static bool FillAlterColumnDescription(const Ydb::Table::ColumnMeta& alter,
     TColumnDesc* alterColumn, Ydb::StatusIds::StatusCode& status, TString& error)
 {
+    if (!CheckColumnExpressionSupport(alter, status, error)) {
+        return false;
+    }
     if (alter.default_value_case() != Ydb::Table::ColumnMeta::DEFAULT_VALUE_NOT_SET) {
         status = Ydb::StatusIds::BAD_REQUEST;
         error = "Default values are not supported in column tables";

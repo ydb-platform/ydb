@@ -179,7 +179,8 @@ struct TReadSessionSettings: public TRequestSettings<TReadSessionSettings> {
     //! Decompress messages
     FLUENT_SETTING_DEFAULT(bool, Decompress, true);
 
-    //! Sets the decompression executor. Uses the topic client's compression executor when unset.
+    //! Executor for decompression tasks.
+    //! If not set, default executor will be used.
     FLUENT_SETTING(IExecutor::TPtr, DecompressionExecutor);
 
     //! Counters.

@@ -8,12 +8,15 @@
 
 namespace NYdb::inline Dev::NTopic {
 
+//! Configures partition routing, write buffering, and the per-partition sessions of a producer.
+//! Set Path() and ProducerIdPrefix() before creating a producer. Leave MessageGroupId() unset.
 struct TProducerSettings : public TWriteSessionSettings {
     using TSelf = TProducerSettings;
 
+    //! Determines how message keys map to partitions when the message specifies no partition.
     enum class EPartitionChooserStrategy {
-        Bound,
-        KafkaHash,
+        Bound,     //!< Routes a hashed key using partition key bounds. Supports automatic partitioning.
+        KafkaHash, //!< Routes keys using Kafka-compatible hashing. Requires automatic partitioning to be disabled.
     };
 
     TProducerSettings() = default;
@@ -23,25 +26,28 @@ struct TProducerSettings : public TWriteSessionSettings {
     TProducerSettings& operator=(const TProducerSettings&) = default;
     TProducerSettings& operator=(TProducerSettings&&) = default;
 
-    //! Session lifetime.
+    //! Sets how long an idle per-partition write session may stay open.
     FLUENT_SETTING_DEFAULT(TDuration, SubSessionIdleTimeout, TDuration::Seconds(30));
 
-    //! Partition chooser strategy.
+    //! Selects the strategy for routing messages by key.
     FLUENT_SETTING_DEFAULT(EPartitionChooserStrategy, PartitionChooserStrategy, EPartitionChooserStrategy::Bound);
 
-    //! Hasher function.
+    //! Sets the hash function used by the Bound partition chooser.
     FLUENT_SETTING_DEFAULT(std::function<std::string(const std::string_view key)>, PartitioningKeyHasher, DefaultPartitioningKeyHasher);
 
     //! Default partitioning key hasher.
     //! Uses MurmurHash.
+    //! Returns the 64-bit hash as an eight-byte binary string ordered most significant byte first.
     static std::string DefaultPartitioningKeyHasher(const std::string_view key);
 
-    //! ProducerId prefix to use.
-    //! ProducerId is generated as ProducerIdPrefix + partition id.
+    //! Sets the required, non-empty producer identity prefix.
+    //! Each partition writer uses the prefix followed by an underscore and the partition ID.
+    //! The prefix also serves as the routing key for messages without a key or explicit partition.
     FLUENT_SETTING(std::string, ProducerIdPrefix);
 
     //! Maximum block timeout for write. If set, write will block for up to MaxBlockTimeout when the buffer is overloaded.
     //! If not set, Write will block until the message is written to the buffer.
+    //! Zero makes a single enqueue attempt.
     FLUENT_SETTING_DEFAULT(TDuration, MaxBlockTimeout, TDuration::Max());
 
     //! Run client wakeups on an internal SDK thread.
@@ -52,32 +58,20 @@ private:
     using TWriteSessionSettings::ProducerId;
 };
 
-//! Write status.
-//! If write was successfully added to buffer, returns Queued.
-//! If write was not successful because of closed session, returns Closed.
-//! If write was not successful because of timeout, returns Timeout. Usually it means that the producer's buffer is overloaded. You can try to increase MaxBlock setting or try to write later.
-//! If write was not successful because of error, returns Error.
+//! Outcome of attempting to queue a message for writing.
 enum class EWriteStatus {
-    Queued = 0,
-    Timeout = 1,
-    Error = 2,
+    Queued = 0, //!< The producer accepted the message into its buffer.
+    Timeout = 1, //!< Buffer capacity was unavailable within the configured wait time.
+    Error = 2, //!< The producer rejected the write, for example because it had closed.
 };
 
-//! Flush status.
-//! If flush was successful, returns Success. This status means that all messages in buffer were persistently written to the server.
-//! If flush was not successful because of closed session, returns Closed.
-//! If flush was not successful because of timeout, returns Timeout.
+//! Outcome of waiting for buffered writes to finish.
 enum class EFlushStatus {
-    Success = 0,
-    ProducerClosed = 1,
+    Success = 0, //!< The flush completed successfully.
+    ProducerClosed = 1, //!< The producer closed with an error before completing the flush.
 };
 
-//! Result of write operation.
-//! If write was successful, returns Queued. This status means that write was successfully added to buffer.
-//! If write was not successful due to overloaded buffer, returns Overloaded.
-//! If write was not successful because of closed session, returns Closed.
-//! If write was not successful because of timeout, returns Timeout. Usually it means that the producer's buffer is overloaded. You can try to increase MaxBlock setting or try to write later.
-//! If write was not successful because of error, returns Error.
+//! Result of submitting a message. Use Flush() or an acknowledgement handler to observe persistence.
 struct TWriteResult {
     //! Status of write operation.
     EWriteStatus Status;
@@ -88,23 +82,23 @@ struct TWriteResult {
     //! Value is std::nullopt if the session is not closed.
     std::optional<TCloseDescription> ClosedDescription;
 
+    //! Returns whether the producer accepted the message into its buffer.
     bool IsQueued() const {
         return Status == EWriteStatus::Queued;
     }
 
+    //! Returns whether waiting for buffer capacity timed out.
     bool IsTimeout() const {
         return Status == EWriteStatus::Timeout;
     }
 
+    //! Returns whether the producer rejected the write with an error.
     bool IsError() const {
         return Status == EWriteStatus::Error;
     }
 };
 
-//! Result of flush operation.
-//! If flush was successful, returns Success. This status means that all messages in buffer were persistently written to the server.
-//! If flush was not successful because of closed session, returns Closed.
-//! If flush was not successful because of timeout, returns Timeout.
+//! Result of a producer flush, including the last reported sequence number.
 struct TFlushResult {
     //! Status of flush operation.
     EFlushStatus Status;
@@ -114,10 +108,12 @@ struct TFlushResult {
     //! Value is std::nullopt if the session is not closed.
     std::optional<TCloseDescription> ClosedDescription;
 
+    //! Returns whether the flush completed successfully.
     bool IsSuccess() const {
         return Status == EFlushStatus::Success;
     }
 
+    //! Returns whether the producer closed with an error before completing the flush.
     bool IsClosed() const {
         return Status == EFlushStatus::ProducerClosed;
     }
@@ -131,34 +127,20 @@ struct TWriteStats {
     std::uint64_t MessagesWritten;
 };
 
-//! Producer is an abstraction that can write messages to the topic.
-//! It has three versions of Write method:
-//! - Write without key and partition (partition is chosen by key generated by KeyProducer function in ProducerSettings or by ProducerIdPrefix interpreted as key)
-//! - Write with key (partition is chosen based on the key)
-//! - Write with partition
+//! Writes to a topic through per-partition write sessions managed by the SDK.
+//! Use a TWriteMessage constructor that takes a partition ID to select the partition explicitly.
+//! Otherwise the producer routes by the message key or by TProducerSettings::ProducerIdPrefix() if no key was supplied.
 class IProducer {
 public:
-    //! Write single message to partition.
-    //! Returns write result.
-    //! If write was successful, returns Queued.
-    //! If write was not successful due to overloaded buffer, returns Overloaded.
-    //! If write was not successful because of closed session, returns ProducerClosed.
-    //! DO NOT IGNORE THE RETURN VALUE.
+    //! Queues a message for its selected partition. May wait for buffer capacity up to MaxBlockTimeout.
+    //! Check the returned status before treating the message as accepted.
     [[nodiscard]] virtual TWriteResult Write(TWriteMessage&& message) = 0;
 
-    //! Flush all messages to the server.
-    //! Returns future that is set when flush is complete.
-    //! If flush was successful, returns TFlushResult with Status Success and LastWrittenSeqNo set to the last written sequence number.
-    //! If flush was not successful because of closed session, returns TFlushResult with Status ProducerClosed and ClosedDescription set to the description why session was closed.
-    //! If flush was not successful because of timeout, returns TFlushResult with Status Timeout.
+    //! Returns a future for writes queued before this call to receive server acknowledgements.
     [[nodiscard]] virtual NThreading::TFuture<TFlushResult> Flush() = 0;
 
-    //! Close the producer.
-    //! Returns close result.
-    //! If close was successful, returns Success. This status means that all messages in buffer were persistently written to the server.
-    //! If close was not successful because of timeout, returns Timeout.
-    //! If close was not successful because of error, returns Error.
-    //! DO NOT IGNORE THE RETURN VALUE.
+    //! Closes the producer and waits up to closeTimeout for buffered writes and shutdown.
+    //! Check the result to determine whether the producer drained successfully.
     [[nodiscard]] virtual TCloseResult Close(TDuration closeTimeout = TDuration::Max()) = 0;
 
     //! Get statistics of write operations.
@@ -168,11 +150,11 @@ public:
     virtual ~IProducer() = default;
 };
 
-//! Typed producer — inherits from IProducer; adds only Write(T&&).
-//! Type T is implicitly converted to TWriteMessage (e.g. via TWriteMessage's template constructor).
+//! Producer wrapper that converts each value of type T into a TWriteMessage before writing.
 template<typename T>
 class TTypedProducer {
 public:
+    //! Shares ownership of the underlying producer.
     explicit TTypedProducer(std::shared_ptr<IProducer> impl)
         : Impl_(impl)
     {}
@@ -182,14 +164,17 @@ public:
         return Impl_->Write(TWriteMessage(std::forward<T>(message)));
     }
 
+    //! Waits asynchronously for previously queued writes through the underlying producer.
     [[nodiscard]] NThreading::TFuture<TFlushResult> Flush() {
         return Impl_->Flush();
     }
 
+    //! Closes the underlying producer within the supplied timeout.
     [[nodiscard]] TCloseResult Close(TDuration closeTimeout = TDuration::Max()) {
         return Impl_->Close(closeTimeout);
     }
 
+    //! Returns the underlying producer's write statistics.
     TWriteStats GetWriteStats() {
         return Impl_->GetWriteStats();
     }

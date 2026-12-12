@@ -11,10 +11,12 @@ namespace NYdb::inline Dev::NTopic {
 struct TTopicClientSettings : public TCommonClientSettingsBase<TTopicClientSettings> {
     using TSelf = TTopicClientSettings;
 
-    //! Sets the default executor for compression and decompression. The default pool has two threads.
+    //! Default executor for compression tasks.
+    //! Read sessions use it for decompression. The default pool has two threads.
     FLUENT_SETTING_DEFAULT(IExecutor::TPtr, DefaultCompressionExecutor, CreateThreadPoolExecutor(2));
 
-    //! Sets the default executor for session event handlers. The default pool has one thread.
+    //! Default executor for callbacks.
+    //! The default pool has one thread.
     FLUENT_SETTING_DEFAULT(IExecutor::TPtr, DefaultHandlersExecutor, CreateThreadPoolExecutor(1));
 };
 

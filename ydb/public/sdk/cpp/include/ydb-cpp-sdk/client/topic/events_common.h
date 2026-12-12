@@ -10,6 +10,7 @@ namespace NYdb::inline Dev::NTopic {
 template <typename TEvent>
 class TPrintable {
 public:
+    //! Formats an event for diagnostics. Set printData to include message payloads where supported.
     std::string DebugString(bool printData = false) const {
         TStringBuilder b;
         static_cast<const TEvent*>(this)->DebugString(b, printData);
@@ -28,6 +29,7 @@ struct TWriteSessionMeta: public TThrRefBase {
     std::unordered_map<std::string, std::string> Fields;
 };
 
+//! Application-supplied key-value metadata carried by one topic message.
 struct TMessageMeta: public TThrRefBase {
     using TPtr = TIntrusivePtr<TMessageMeta>;
 
@@ -43,6 +45,7 @@ struct TSessionClosedEvent: public TStatus, public TPrintable<TSessionClosedEven
 template<>
 void TPrintable<TSessionClosedEvent>::DebugString(TStringBuilder& res, bool) const;
 
+//! Callback for the terminal status of a topic session.
 using TSessionClosedHandler = std::function<void(const TSessionClosedEvent&)>;
 
 }

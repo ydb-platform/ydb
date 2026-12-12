@@ -99,7 +99,7 @@ struct TWriteSessionSettings : public TRequestSettings<TWriteSessionSettings> {
     //! 3. Connect directly to the partition host.
     FLUENT_SETTING_DEFAULT(bool, DirectWriteToPartition, true);
 
-    //! Selects the codec used to encode outgoing messages.
+    //! codec and level to use for data compression prior to write.
     FLUENT_SETTING_DEFAULT(ECodec, Codec, ECodec::GZIP);
     //! Sets the compression level passed to the selected codec.
     FLUENT_SETTING_DEFAULT(int32_t, CompressionLevel, 4);
@@ -143,8 +143,8 @@ struct TWriteSessionSettings : public TRequestSettings<TWriteSessionSettings> {
     //! Supplies counters to record write-session activity.
     FLUENT_SETTING_OPTIONAL(TWriterCounters::TPtr, Counters);
 
-    //! Sets the executor for compression tasks and sending messages.
-    //! Uses the topic client's default compression executor when unset.
+    //! Executor for compression tasks and sending messages.
+    //! If not set, default executor will be used.
     FLUENT_SETTING(IExecutor::TPtr, CompressionExecutor);
 
     struct TEventHandlers {
@@ -224,7 +224,9 @@ struct TDeferredPublication {
 
     static constexpr size_t MaxExtPublicationIdLength = MaxDeferredPublishExtIdLength;
 
+    //! Server-assigned publication identifier used by write and publication requests.
     uint64_t IntPublicationId = 0;
+    //! Optional application-supplied label for this publication.
     std::optional<std::string> ExtPublicationId;
 
     TDeferredPublication();
@@ -265,15 +267,18 @@ private:
 
 public:
     TWriteMessage() = delete;
+    //! Constructs a message from a payload view. Keep the payload alive until the write call returns.
     TWriteMessage(std::string_view data)
         : Data(data)
     {}
 
+    //! Constructs a message with a producer routing key and a borrowed payload.
     TWriteMessage(const std::string& key, std::string_view data)
         : Data(data)
         , Key(key)
     {}
 
+    //! Constructs a message for an explicit producer partition with a borrowed payload.
     TWriteMessage(uint32_t partition, std::string_view data)
         : Data(data)
         , Partition(partition)
@@ -348,6 +353,7 @@ public:
     }
 
     template<Serializable T>
+    //! Serializes a value using Serialize() and owns the resulting payload.
     TWriteMessage(const T& data)
         : DataHolder(Serialize(data))
         , Data(*DataHolder)
@@ -362,6 +368,7 @@ public:
         return result;
     }
 
+    //! Returns whether the message already carries encoded data and a codec ID.
     bool Compressed() const {
         return Codec.has_value();
     }
@@ -384,21 +391,24 @@ public:
     //! Message metadata. Limited to 4096 characters overall (all keys and values combined).
     FLUENT_SETTING(TMessageMeta, MessageMeta);
 
-    //! Transaction id
+    //! Associates the write with a transaction. The message becomes visible when the transaction commits.
     FLUENT_SETTING_OPTIONAL(std::reference_wrapper<TTransactionBase>, Tx);
 
     //! Deferred publication identity. Incompatible with Tx.
     FLUENT_SETTING_OPTIONAL(TDeferredPublication, DeferredPublication);
 
+    //! Returns the transaction supplied through Tx(), if any.
     TTransactionBase* GetTxPtr() const
     {
         return Tx_ ? &Tx_->get() : nullptr;
     }
 
+    //! Returns the message key used for producer routing, if supplied.
     const std::optional<std::string>& GetKey() const {
         return Key;
     }
 
+    //! Returns the explicit producer partition, if supplied.
     const std::optional<uint32_t>& GetPartition() const {
         return Partition;
     }

@@ -402,9 +402,10 @@ public:
             TDataShard* ds, const TActorId& replyTo,
             const TString& databaseName, const TTableId& tableId, ui64 txId,
             THolder<IEraseRowsCondition> condition, const TLimits& limits, TIndexes indexes,
-            TFulltextIndexes fulltextIndexes)
+            TVectorIndexes vectorIndexes, TFulltextIndexes fulltextIndexes)
         : TCondEraseScan(ds, replyTo, databaseName, tableId, txId, std::move(condition), limits)
         , Indexes(std::move(indexes))
+        , VectorIndexes(std::move(vectorIndexes))
         , FulltextIndexes(std::move(fulltextIndexes))
     {
     }
@@ -439,6 +440,17 @@ protected:
             }
         }
 
+        for (const auto& index : VectorIndexes) {
+            if (!index.EmbeddingColumnId) {
+                continue;
+            }
+
+            addColumn(index.EmbeddingColumnId);
+            for (const ui32 columnId : index.PrefixColumnIds) {
+                addColumn(columnId);
+            }
+        }
+
         for (const auto& index : FulltextIndexes) {
             addColumn(index.TextColumnId);
             for (const ui32 columnId : index.PrefixColumnIds) {
@@ -453,7 +465,7 @@ protected:
     TActorId CreateEraser() override {
         Y_ENSURE(!Eraser);
         Eraser = this->Register(CreateDistributedEraser(
-            this->SelfId(), DatabaseName, TableId, Indexes, FulltextIndexes));
+            this->SelfId(), DatabaseName, TableId, Indexes, VectorIndexes, FulltextIndexes));
         return Eraser;
     }
 
@@ -467,25 +479,42 @@ protected:
 
 private:
     const TIndexes Indexes;
+    const TVectorIndexes VectorIndexes;
     const TFulltextIndexes FulltextIndexes;
 
     TActorId Eraser;
 
 }; // TIndexedCondEraseScan
 
+static TLimits IndexedLimits(const TLimits& orig, const TVectorIndexes& vectorIndexes) {
+    ui32 maxOverlap = 1;
+    for (auto& index: vectorIndexes) {
+        if (index.OverlapClusters > maxOverlap) {
+            maxOverlap = index.OverlapClusters;
+        }
+    }
+    if (maxOverlap > 1) {
+        TLimits limits = orig;
+        limits.SetBatchMaxBytes(orig.GetBatchMaxBytes() / maxOverlap);
+        return limits;
+    }
+    return orig;
+}
+
 IScan* CreateCondEraseScan(
         TDataShard* ds, const TActorId& replyTo, const TString& databaseName, const TTableId& tableId, ui64 txId,
-        THolder<IEraseRowsCondition> condition, const TLimits& limits, TIndexes indexes,
+        THolder<IEraseRowsCondition> condition, const TLimits& limits, TIndexes indexes, TVectorIndexes vectorIndexes,
         TFulltextIndexes fulltextIndexes)
 {
     Y_ENSURE(ds);
     Y_ENSURE(condition.Get());
 
-    if (!indexes && fulltextIndexes.empty()) {
+    if (!indexes && vectorIndexes.empty() && fulltextIndexes.empty()) {
         return new TCondEraseScan(ds, replyTo, databaseName, tableId, txId, std::move(condition), limits);
     } else {
+        auto indexedLimits = IndexedLimits(limits, vectorIndexes);
         return new TIndexedCondEraseScan(ds, replyTo, databaseName, tableId, txId, std::move(condition),
-            limits, std::move(indexes), std::move(fulltextIndexes));
+            indexedLimits, std::move(indexes), std::move(vectorIndexes), std::move(fulltextIndexes));
     }
 }
 
@@ -502,6 +531,34 @@ static TIndexes GetIndexes(const NKikimrTxDataShard::TEvConditionalEraseRowsRequ
         }
 
         result.emplace(TTableId(index.GetOwnerId(), index.GetPathId(), index.GetSchemaVersion()), std::move(keyMap));
+    }
+
+    return result;
+}
+
+static TVectorIndexes GetVectorIndexes(const NKikimrTxDataShard::TEvConditionalEraseRowsRequest& record) {
+    TVectorIndexes result;
+    result.reserve(record.VectorIndexesSize());
+
+    for (const auto& index : record.GetVectorIndexes()) {
+        TVectorIndexDescription description;
+        description.TableId = TTableId(index.GetOwnerId(), index.GetPathId(), index.GetSchemaVersion());
+        description.ParentColumnId = index.GetParentColumnId();
+        description.EmbeddingColumnId = index.GetEmbeddingColumnId();
+        description.PrefixColumnIds.assign(index.GetPrefixColumnIds().begin(), index.GetPrefixColumnIds().end());
+        description.PrefixColumnNames.assign(index.GetPrefixColumnNames().begin(), index.GetPrefixColumnNames().end());
+        description.LevelTablePath = index.GetLevelTablePath();
+        description.PrefixTablePath = index.GetPrefixTablePath();
+        description.Settings = index.GetSettings();
+        description.OverlapClusters = index.GetOverlapClusters();
+        description.OverlapRatio = index.GetOverlapRatio();
+
+        description.KeyMap.reserve(index.KeyMapSize());
+        for (const auto& kv : index.GetKeyMap()) {
+            description.KeyMap.emplace_back(kv.GetIndexColumnId(), kv.GetMainColumnId());
+        }
+
+        result.push_back(std::move(description));
     }
 
     return result;
@@ -663,6 +720,8 @@ void TDataShard::Handle(TEvDataShard::TEvConditionalEraseRowsRequest::TPtr& ev, 
                     TString error;
                     if (!CheckUnit(column->second.Type, record.GetExpiration().GetColumnUnit(), error)) {
                         badRequest(error);
+                    } else if (record.VectorIndexesSize() && !AppData()->FeatureFlags.GetEnableVectorIndexTtl()) {
+                        badRequest("EnableVectorIndexTtl is disabled");
                     } else if (record.FulltextIndexesSize() && !AppData()->FeatureFlags.GetEnableFulltextIndexTtl()) {
                         badRequest("EnableFulltextIndexTtl is disabled");
                     } else {
@@ -670,7 +729,7 @@ void TDataShard::Handle(TEvDataShard::TEvConditionalEraseRowsRequest::TPtr& ev, 
                         const auto tableId = TTableId(PathOwnerId, localPathId, record.GetSchemaVersion());
                         scan.Reset(CreateCondEraseScan(this, ev->Sender, record.GetDatabaseName(), tableId, localTxId,
                             THolder(CreateEraseRowsCondition(record)), record.GetLimits(), GetIndexes(record),
-                            GetFulltextIndexes(record)));
+                            GetVectorIndexes(record), GetFulltextIndexes(record)));
                     }
                 } else {
                     badRequest(TStringBuilder() << "Unknown column id: " << columnId);

@@ -2471,6 +2471,7 @@ bool PrepareOneRead(const TString &key, TIndexRecord &indexRecord, ui64 offset, 
         } else {
             size = intermediate->TotalSizeLimit - intermediate->TotalSize - metaDataSize;
         }
+        size = std::min(size, fullValueSize - offset);
         isOverRun = true;
     }
 

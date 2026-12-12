@@ -79,20 +79,14 @@ namespace NKikimr::NSqsTopic::V1 {
                         if (dlqUrl->Database != database) {
                             return std::unexpected(TString::Join("DLQ database '", dlqUrl->Database, "' does not match queue database '", database, "'"));
                         }
-                        auto& path = dlqUrl->TopicPath;
-                        if (!path.empty() && !path.StartsWith("sqs://") &&
-                            HasAppData() && AppData()->FeatureFlags.GetEnableRelativePaths())
+                        result.CompareDlqByPath = HasAppData() && AppData()->FeatureFlags.GetEnableRelativePaths();
+                        const auto& path = dlqUrl->TopicPath;
+                        if (result.CompareDlqByPath && path.StartsWith('/') &&
+                            CanonizePath(path) != NPQ::NormalizeDlqTopicPath(path, database))
                         {
-                            // Keep the original spelling for flag-off retries if it already stores the intended target.
-                            auto resolvedPath = CanonizePath(PrependDomainIfNeeded(database, path));
-                            if (resolvedPath != NPQ::NormalizeDlqTopicPath(path, database)) {
-                                if (resolvedPath != NPQ::NormalizeDlqTopicPath(resolvedPath, database)) {
-                                    return std::unexpected("DLQ topic path is outside the queue database");
-                                }
-                                path = std::move(resolvedPath);
-                            }
+                            return std::unexpected("DLQ topic path is outside the queue database");
                         }
-                        result.DeadLetterQueue = std::move(path);
+                        result.DeadLetterQueue = std::move(dlqUrl->TopicPath);
                     }
                 } catch (...) {
                     return std::unexpected("Failed to parse RedrivePolicy");
@@ -199,11 +193,10 @@ namespace NKikimr::NSqsTopic::V1 {
         }
 
         if (newConfig.DeadLetterQueue.Defined()) {
-            // The parser has encoded the request target for the same decoder as the stored target.
             const auto& storedPath = existingConsumer.GetDeadLetterQueue();
             const auto& requestedPath = *newConfig.DeadLetterQueue;
             const auto& database = existingConfig.GetYdbDatabasePath();
-            const bool sameTarget = HasAppData() && AppData()->FeatureFlags.GetEnableRelativePaths()
+            const bool sameTarget = newConfig.CompareDlqByPath
                 ? NPQ::NormalizeDlqTopicPath(storedPath, database) == NPQ::NormalizeDlqTopicPath(requestedPath, database)
                 : storedPath == requestedPath;
             if (!sameTarget) {

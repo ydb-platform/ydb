@@ -16,6 +16,7 @@
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_data.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_config.h>
 #include <ydb/core/util/hp_timer_helpers.h>
+#include <ydb/core/util/interval_set.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk.h>
 
 #include <ydb/library/actors/core/mon.h>
@@ -1326,6 +1327,7 @@ namespace NKikimr::NDDisk {
             ui64 VChunkIndex = 0;
             ui64 RequestedBytes = 0;
             std::vector<TSyncReadRequest> Requests;
+            TIntervalSet<ui64> DestinationRanges;
             ui64 SourceCookie = 0;
             TBlockSelector Selector;
             std::optional<TSyncSourceResult> SourceResult;
@@ -1333,6 +1335,7 @@ namespace NKikimr::NDDisk {
         };
         ui64 NextSyncId = 1;
         THashMap<ui64, std::shared_ptr<TSyncInFlight>> SyncsInFlight;
+        absl::flat_hash_map<std::pair<ui64, ui64>, TIntervalSet<ui64>> ActiveSyncRanges;
         struct TSyncSourceCookie {
             ui64 SyncId;
             bool PersistentBuffer;

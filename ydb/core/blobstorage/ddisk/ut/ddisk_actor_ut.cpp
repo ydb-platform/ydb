@@ -12677,6 +12677,55 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         readRestored(disk2, creds2, 1, firstPayload);
     }
 
+    Y_UNIT_TEST(SyncRejectsOverlappingDestinationUntilRetirement) {
+        TTestContext ctx;
+        const TDiskHandle disk = ctx.CreateDDisk(30, 1);
+        const auto creds = Connect(ctx, disk.ServiceId, 210, 1);
+
+        const ui32 sourcePDiskId = 89;
+        const ui32 sourceSlotId = 1;
+        const TActorId sourceEdge = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
+        ctx.Runtime.RegisterService(
+            MakeBlobStorageDDiskId(NodeId, sourcePDiskId, sourceSlotId), sourceEdge);
+
+        auto makeSync = [&](ui32 offset, ui32 size) {
+            auto request = std::make_unique<NDDisk::TEvSync>(creds);
+            request->AddSegmentFromDDisk(MakeSyncSourceId(sourcePDiskId, sourceSlotId), 42, {0, offset, size});
+            return request;
+        };
+        auto waitForRead = [&](ui32 offset) {
+            auto read = ctx.Runtime.WaitForEdgeActorEvent({sourceEdge});
+            UNIT_ASSERT_VALUES_EQUAL(read->GetTypeRewrite(), static_cast<ui32>(NDDisk::TEv::EvRead));
+            UNIT_ASSERT_VALUES_EQUAL(read->Get<NDDisk::TEvRead>()->Record.GetSelector().GetOffsetInBytes(), offset);
+            return read;
+        };
+        auto failRead = [&](const IEventHandle& read) {
+            ctx.Runtime.Send(new IEventHandle(read.Sender, sourceEdge,
+                new TEvents::TEvUndelivered(NDDisk::TEv::EvRead, TEvents::TEvUndelivered::ReasonActorUnknown),
+                0, read.Cookie), NodeId);
+            AssertStatus(WaitFromDDisk<NDDisk::TEvSyncResult>(ctx), TReplyStatus::ERROR);
+        };
+
+        SendToDDisk(ctx, disk.ServiceId, makeSync(0, 2 * BlockSize).release());
+        auto firstRead = waitForRead(0);
+        auto overlapping = makeSync(3 * BlockSize, BlockSize);
+        overlapping->AddSegmentFromDDisk(MakeSyncSourceId(sourcePDiskId, sourceSlotId), 42,
+            {0, BlockSize, BlockSize});
+        AssertStatus(SendToDDiskAndWait<NDDisk::TEvSyncResult>(ctx, disk.ServiceId, overlapping.release()),
+            TReplyStatus::BUSY);
+
+        SendToDDisk(ctx, disk.ServiceId, makeSync(2 * BlockSize, BlockSize).release());
+        auto adjacentRead = waitForRead(2 * BlockSize);
+        failRead(*firstRead);
+
+        SendToDDisk(ctx, disk.ServiceId, makeSync(BlockSize, BlockSize).release());
+        auto retryRead = waitForRead(BlockSize);
+        AssertStatus(SendToDDiskAndWait<NDDisk::TEvSyncResult>(
+            ctx, disk.ServiceId, makeSync(2 * BlockSize, BlockSize).release()), TReplyStatus::BUSY);
+        failRead(*adjacentRead);
+        failRead(*retryRead);
+    }
+
     Y_UNIT_TEST(DeleteTabletChunks_RejectedWhenSyncInFlight) {
         TTestContext ctx;
         const TDiskHandle disk = ctx.CreateDDisk(30, 1);

@@ -77,9 +77,20 @@ namespace NKikimr::NDDisk {
         }
 
         for (const auto& input : sync->Requests) {
+            const ui64 begin = input.Selector.OffsetInBytes;
+            sync->DestinationRanges.Add(begin, begin + input.Selector.Size);
             // Logical source bytes admitted to this Sync, including overlapping ranges.
             sync->RequestedBytes += input.Selector.Size;
         }
+
+        // The client may retry before this actor has retired the original request.
+        // Reserve the entire destination set before sending any source reads.
+        auto& active = ActiveSyncRanges[{creds.TabletId, *vchunk}];
+        if (!(active & sync->DestinationRanges).IsEmpty()) {
+            reject(TStatus::BUSY, "overlapping destination sync is in flight");
+            return;
+        }
+        active.Add(sync->DestinationRanges);
 
         Counters.Interface.Sync.Request(0);
         CountTabletIo(creds.TabletId, ETabletOperation::Sync, 1, sync->RequestedBytes);

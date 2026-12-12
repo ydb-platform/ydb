@@ -337,6 +337,12 @@ namespace NKikimr::NDDisk {
                 --chunk->ChunkRefPins;
             }
             if (sync) {
+                const auto active = ActiveSyncRanges.find({tabletId, vChunkIndex});
+                Y_ABORT_UNLESS(active != ActiveSyncRanges.end());
+                active->second.Subtract(sync->DestinationRanges);
+                if (active->second.IsEmpty()) {
+                    ActiveSyncRanges.erase(active);
+                }
                 SyncSourceCookies.erase(sync->SourceCookie);
                 SyncsInFlight.erase(sync->Id);
                 *Counters.Interface.Sync.BytesInFlight -= sync->RequestedBytes;

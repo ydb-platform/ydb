@@ -2425,6 +2425,66 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         return nodeWardenId;
     }
 
+    CUSTOM_UNIT_TEST(StorageConfigDropsUnsubscribedAndDeadActors) {
+        TTestActorSystem runtime(1, NLog::PRI_ERROR, MakeIntrusive<TDomainsInfo>());
+        const auto warden = SetupNodeWardenForSlayTest(runtime);
+        runtime.GetNode(1)->AppData->BridgeModeEnabled = true;
+
+        const auto configSender = runtime.AllocateEdgeActor(1);
+        const auto cancelled = runtime.AllocateEdgeActor(1);
+        const auto dead = runtime.AllocateEdgeActor(1);
+        const auto live = runtime.AllocateEdgeActor(1);
+        ui32 cancelledDeliveries = 0;
+        ui32 deadUndeliveries = 0;
+        runtime.FilterEnqueue = [&](ui32, std::unique_ptr<IEventHandle>& ev, ISchedulerCookie*, TInstant) {
+            if (ev->GetTypeRewrite() == TEvNodeWardenStorageConfig::EventType && ev->Sender == warden) {
+                cancelledDeliveries += ev->Recipient == cancelled;
+            }
+            if (ev->GetTypeRewrite() == TEvents::TEvUndelivered::EventType && ev->Sender == dead &&
+                    ev->Recipient == warden && ev->Get<TEvents::TEvUndelivered>()->SourceType == TEvNodeWardenStorageConfig::EventType) {
+                ++deadUndeliveries;
+            }
+            return true;
+        };
+
+        for (const auto& subscriber : {cancelled, dead, live}) {
+            runtime.Send(new IEventHandle(warden, subscriber, new TEvNodeWardenQueryStorageConfig(true)), 1);
+        }
+        runtime.Send(new IEventHandle(TEvents::TSystem::Unsubscribe, 0, warden, cancelled, nullptr, 0), 1);
+        runtime.Sim([&] { return runtime.HasImmediateEvents(); });
+
+        auto updateConfig = [&](ui64 generation, std::set<TActorId> waiting) {
+            auto config = std::make_shared<NKikimrBlobStorage::TStorageConfig>();
+            config->SetGeneration(generation);
+            runtime.Send(new IEventHandle(warden, configSender,
+                new TEvNodeWardenStorageConfig(std::move(config), false, std::make_shared<TBridgeInfo>())), 1);
+
+            waiting.insert(configSender);
+            while (!waiting.empty()) {
+                const auto response = runtime.WaitForEdgeActorEvent(waiting);
+                UNIT_ASSERT_VALUES_EQUAL(waiting.erase(response->Recipient), 1);
+                if (response->Recipient == configSender) {
+                    UNIT_ASSERT_VALUES_EQUAL(response->GetTypeRewrite(), static_cast<ui32>(TEvBlobStorage::EvNodeWardenStorageConfigConfirm));
+                } else {
+                    UNIT_ASSERT_VALUES_EQUAL(response->GetTypeRewrite(), static_cast<ui32>(TEvNodeWardenStorageConfig::EventType));
+                    UNIT_ASSERT_VALUES_EQUAL(response->Get<TEvNodeWardenStorageConfig>()->Config->GetGeneration(), generation);
+                }
+            }
+            runtime.Sim([&] { return runtime.HasImmediateEvents(); });
+        };
+
+        updateConfig(1, {live, dead});
+        UNIT_ASSERT_VALUES_EQUAL(cancelledDeliveries, 0);
+        runtime.DestroyActor(dead);
+
+        updateConfig(2, {live});
+        UNIT_ASSERT_VALUES_EQUAL(deadUndeliveries, 1);
+
+        updateConfig(3, {live});
+        UNIT_ASSERT_VALUES_EQUAL(deadUndeliveries, 1);
+        UNIT_ASSERT_VALUES_EQUAL(cancelledDeliveries, 0);
+    }
+
     void AddMetadataTestPDisk(TTestActorSystem& runtime, TActorId wardenId, ui32 pdiskId, const TString& path) {
         runtime.WrapInActorContext(wardenId, [&](IActor* actor) {
             auto& warden = *dynamic_cast<NStorage::TNodeWarden*>(actor);

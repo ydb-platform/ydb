@@ -82,6 +82,12 @@ void TNodeWarden::Handle(TEvents::TEvUndelivered::TPtr ev) {
         return;
     }
 
+    if (ev->Get()->SourceType == TEvNodeWardenStorageConfig::EventType &&
+            ev->Get()->Reason == TEvents::TEvUndelivered::ReasonActorUnknown) {
+        StorageConfigSubscribers.erase(ev->Sender);
+        return;
+    }
+
     if (ev->Get()->SourceType == TEvBlobStorage::EvNodeWardenStandbySeal) {
         return OnStandbySealResolved(ev->Cookie, ev->Sender); // the proxy has gone, and it has reported what it had lost
     } else if (ev->Get()->SourceType != TEvBlobStorage::EvControllerDatabaseSpaceState) {

@@ -1433,6 +1433,8 @@ namespace NKikimr::NDDisk {
         struct TPersistentBufferEraseInflight {
             ui64 EraseCookie;
             std::vector<ui64> OperationsCookie;
+            TPersistentBufferSectorInfo Sector;
+            bool ReclaimSector = false;
         };
 
         ui64 PersistentBufferBatchWriteCookie = 0;
@@ -1531,7 +1533,7 @@ namespace NKikimr::NDDisk {
         void ClearPersistentBufferRecords(TPersistentBufferDiskOperationInFlight& inflight, ui64 partCookie);
         void HandleWritePart(TPersistentBufferDiskOperationInFlight& inflight,  ui64 opCookie, ui64 partCookie);
         void FinishPersistentBufferWrite(ui64 opCookie);
-        void HandleErasePart(TPersistentBufferDiskOperationInFlight& inflight, ui64 opCookie, ui64 partCookie, bool resultStatus);
+        void HandleErasePart(TPersistentBufferDiskOperationInFlight& inflight, ui64 opCookie, ui64 partCookie, bool clearRecords);
 
         void Handle(TEvWritePersistentBuffer::TPtr ev);
         void Handle(TEvReadPersistentBuffer::TPtr ev);

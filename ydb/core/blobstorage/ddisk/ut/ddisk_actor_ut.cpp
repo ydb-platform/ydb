@@ -15344,6 +15344,19 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             SendToDDisk(ctx, disk.PBServiceId, batchErase.release());
         }
         auto batchWriteRaw = ctx.WaitPDiskRequest<NPDisk::TEvChunkWriteRaw>(disk);
+        const auto actorId = ctx.Runtime.GetNode(NodeId)->ActorSystem->LookupLocalService(disk.PBServiceId);
+        auto checkDataSectorIsFree = [&](bool expected) {
+            ctx.Runtime.WrapInActorContext(actorId, [&](IActor* actor) {
+                auto& allocator = static_cast<NDDisk::TDDiskActor*>(actor)->PersistentBufferSpaceAllocator;
+                auto available = allocator.Occupy(allocator.GetFreeSpace());
+                const bool isFree = std::ranges::any_of(available, [&](const auto& sector) {
+                    return sector.ChunkIdx == batchWriteRaw->Get()->ChunkIdx
+                        && sector.SectorIdx * BlockSize == batchWriteRaw->Get()->Offset;
+                });
+                allocator.Free(available);
+                UNIT_ASSERT_VALUES_EQUAL(isFree, expected);
+            });
+        };
 
         // Step 4: complete the barrier PDisk write.
         // Before the fix this triggers Y_ABORT_UNLESS(it->second.EraseCookie == partCookie)
@@ -15353,12 +15366,14 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
         auto barrierEraseResult = WaitFromDDisk<NDDisk::TEvErasePersistentBufferResult>(ctx);
         AssertStatus(barrierEraseResult, TReplyStatus::OK);
+        checkDataSectorIsFree(false);
 
         // Complete the batch erase PDisk write and collect its result.
         ctx.SendPDiskResponse(disk, *batchWriteRaw,
             new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
         auto batchEraseResult = WaitFromDDisk<NDDisk::TEvErasePersistentBufferResult>(ctx);
         AssertStatus(batchEraseResult, TReplyStatus::OK);
+        checkDataSectorIsFree(true);
 
         // After both erases complete the record must be gone.
         auto listResult = SendToDDiskAndWait<NDDisk::TEvListPersistentBufferResult>(

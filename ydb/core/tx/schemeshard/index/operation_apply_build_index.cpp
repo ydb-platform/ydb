@@ -3,7 +3,6 @@
 #include <ydb/core/tx/schemeshard/schemeshard__operation_part.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
 #include <ydb/core/tx/schemeshard/schemeshard_path_element.h>
-#include <ydb/core/tx/schemeshard/index/index_build_info.h>
 
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
@@ -146,7 +145,15 @@ TVector<ISubOperation::TPtr> ApplyBuildIndex(TOperationId nextId, const TTxTrans
         }
         if (!indexName.empty()) {
             TPath index = table.Child(indexName);
-            index.Base()->PathId.ToProto(op->MutableOutcome()->MutableApply()->MutableIndexPathId());
+            auto* apply = op->MutableOutcome()->MutableApply();
+            index.Base()->PathId.ToProto(apply->MutableIndexPathId());
+            const auto* build = context.SS->IndexBuilds.FindPtr(TIndexBuildId(config.GetBuildIndexId()));
+            if (tx.GetInternal() && build && (*build)->IsGlobalSyncRebuild() &&
+                (*build)->TablePathId == table.Base()->PathId && (*build)->RebuildIndexName == indexName &&
+                (*build)->ApplyTxId == nextId.GetTxId())
+            {
+                apply->SetSuppressCdcSchemaChange(true);
+            }
         }
 
         result.push_back(CreateFinalizeBuildIndexMainTable(NextPartId(nextId, result), finalize));
@@ -160,13 +167,7 @@ TVector<ISubOperation::TPtr> ApplyBuildIndex(TOperationId nextId, const TTxTrans
         tableIndexAltering.SetInternal(tx.GetInternal());
         auto alterIndex = tableIndexAltering.MutableAlterTableIndex();
         alterIndex->SetName(index.LeafName());
-
-        const auto* buildInfo = context.SS->IndexBuilds.FindPtr(TIndexBuildId(config.GetBuildIndexId()));
-        const bool keepWriteOnly = tx.GetInternal() && buildInfo && (*buildInfo)->IsGlobalSyncRebuild() &&
-            (*buildInfo)->TablePathId == table.Base()->PathId && (*buildInfo)->RebuildIndexName == index.LeafName() &&
-            (*buildInfo)->ApplyTxId == nextId.GetTxId();
-        // Finalize the backfill while keeping the temporary index writable and unavailable to readers.
-        alterIndex->SetState(keepWriteOnly ? NKikimrSchemeOp::EIndexStateWriteOnly : NKikimrSchemeOp::EIndexStateReady);
+        alterIndex->SetState(NKikimrSchemeOp::EIndexStateReady);
 
         if (config.HasVectorIndexKmeansTreeDescription()) {
             if (context.SS->Indexes.at(index.Base()->PathId)->Type == NKikimrSchemeOp::EIndexTypeGlobalHnsw) {

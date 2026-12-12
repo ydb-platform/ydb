@@ -3436,7 +3436,7 @@ public:
                             for (auto column : columnList) {
                                 add_index->add_data_columns(TString(column.Value()));
                             }
-                        } else if (n == "indexSettings" || n == "tableSettings") {
+                        } else if (n == "indexSettings") {
                             hasUserSettings = true;
                             // Defer settings parsing until after we resolve the index type
                         }
@@ -3458,7 +3458,7 @@ public:
                     }
 
                     if (existingIndex->Type == NYql::TIndexDescription::EType::GlobalSync) {
-                        if (hasUserColumns || !add_index->data_columns().empty() || hasUserSettings) {
+                        if (hasUserSettings) {
                             ctx.AddError(TIssue(ctx.GetPosition(action.Pos()),
                                 "REBUILD INDEX does not support column or settings overrides for GLOBAL SYNC indexes"));
                             return SyncError();

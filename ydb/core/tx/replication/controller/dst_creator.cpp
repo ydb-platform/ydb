@@ -17,6 +17,7 @@
 #include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
+#include <ydb/core/tx/replication/common/describe_table.h>
 #include <ydb/core/tx/replication/common/family_settings.h>
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
 #include <ydb/core/tx/scheme_board/events.h>
@@ -29,6 +30,7 @@
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/resources/ydb_resources.h>
 
 #include <util/generic/hash.h>
 
@@ -284,6 +286,9 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             } else {
                 Send(YdbProxy, new TEvYdbProxy::TEvDescribeTableRequest(SrcPath, NYdb::NTable::TDescribeTableSettings()
                     .WithSetVal(true)
+                    // Older sources use the request type to reject unsupported expressions.
+                    .RequestType(DescribeTableRequestType)
+                    .Header({{NYdb::YDB_CLIENT_CAPABILITIES, ColumnExpressionsCapability}})
                     .WithKeyShardBoundary(true)),
                     0,
                     RetryGeneration);
@@ -1000,6 +1005,14 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
                     << ": name: " << column.GetName()
                     << ", expected: " << column.GetType()
                     << ", got: " << it->second->GetType();
+                return false;
+            }
+
+            if (column.GetNotNull() != it->second->GetNotNull()) {
+                error = TStringBuilder() << "Column nullability mismatch"
+                    << ": name: " << column.GetName()
+                    << ", expected NOT NULL: " << column.GetNotNull()
+                    << ", got: " << it->second->GetNotNull();
                 return false;
             }
 

@@ -29,6 +29,7 @@
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/public/api/protos/ydb_topic.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/resources/ydb_resources.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 
 #include <contrib/libs/zstd/include/zstd.h>
@@ -688,6 +689,53 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         Basic("/Root/Replicated");
     }
 
+    Y_UNIT_TEST_TWIN(DescribeTableForLegacyReplicationRejectsColumnExpression, Generated) {
+        TFeatureFlags flags;
+        flags.FeatureFlags.SetEnableDefaultFromExpression(true);
+        flags.FeatureFlags.SetEnableGeneratedStored(true);
+        TEnv env(flags);
+
+        auto table = MakeTableDescription(TTestTableDescription{
+            .Name = "Table",
+            .KeyColumns = {"key"},
+            .Columns = {{.Name = "key", .Type = "Uint64"}, {.Name = "value", .Type = "Uint64"}},
+            .ReplicationConfig = Nothing(),
+        });
+        auto& expression = *table->MutableColumns(1)->MutableDefaultFromExpression();
+        expression.SetExprText(Generated ? "key + 1ul" : "RandomNumber(1)");
+        expression.SetStored(true);
+        expression.SetWritable(!Generated);
+        if constexpr (Generated) {
+            expression.AddDependencyColumnNames("key");
+        }
+        env.CreateTable("/Root", *table);
+
+        env.RunCall([&] {
+            auto client = NYdb::NTable::TTableClient(env.GetDriver());
+            auto sessionResult = client.CreateSession().GetValueSync();
+            UNIT_ASSERT_C(sessionResult.IsSuccess(), sessionResult.GetIssues().ToString());
+            auto session = sessionResult.GetSession();
+
+            NYdb::NTable::TDescribeTableSettings settings;
+            settings.RequestType("replication");
+            const auto legacy = session.DescribeTable("/Root/Table", settings).GetValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(legacy.GetStatus(), NYdb::EStatus::BAD_REQUEST, legacy.GetIssues().ToString());
+
+            settings.Header({{NYdb::YDB_CLIENT_CAPABILITIES, "replication-column-expressions"}});
+            const auto current = session.DescribeTable("/Root/Table", settings).GetValueSync();
+            UNIT_ASSERT_C(current.IsSuccess(), current.GetIssues().ToString());
+
+            const auto& description = NYdb::TProtoAccessor::GetProto(current.GetTableDescription());
+            const auto* column = FindIfPtr(description.columns(), [](const auto& column) { return column.name() == "value"; });
+            UNIT_ASSERT_C(column, description.ShortDebugString());
+            if constexpr (Generated) {
+                UNIT_ASSERT(column->has_generated_from_expression());
+            } else {
+                UNIT_ASSERT(column->has_default_from_expression());
+            }
+        });
+    }
+
     Y_UNIT_TEST_TWIN(CreateTableWithExpressionDefault, RetryValidation) {
         TFeatureFlags flags;
         flags.FeatureFlags.SetEnableDefaultFromExpression(true);
@@ -706,6 +754,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         env.CreateTable("/Root", *source);
 
         auto& runtime = env.GetRuntime();
+        NActors::TBlockEvents<TEvYdbProxy::TEvDescribeTableRequest> describes(runtime, [](const auto&) { return RetryValidation; });
         NActors::TBlockEvents<NKqp::NPrivateEvents::TEvValidateColumnExpressionsRequest> requests(runtime,
             [](const auto&) { return RetryValidation; });
         runtime.Register(CreateDstCreator(
@@ -714,6 +763,14 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             1 /* rid */, 1 /* tid */, TReplication::ETargetKind::Table,
             "/Root/Table", "/Root/Replica", EReplicationMode::ReadOnly, EConsistencyLevel::Row));
         if constexpr (RetryValidation) {
+            runtime.WaitFor("replication describe request", [&] { return !describes.empty(); });
+            const auto& settings = std::get<NYdb::NTable::TDescribeTableSettings>(describes.front()->Get()->GetArgs());
+            UNIT_ASSERT_VALUES_EQUAL(settings.RequestType_, "replication");
+            UNIT_ASSERT(AnyOf(settings.Header_, [](const auto& header) {
+                return header.first == NYdb::YDB_CLIENT_CAPABILITIES && header.second == "replication-column-expressions";
+            }));
+            describes.Stop().Unblock();
+
             runtime.WaitFor("column expression validation started", [&] { return !requests.empty(); });
             const auto validator = requests.front()->Sender;
             requests.Stop();
@@ -843,6 +900,45 @@ Y_UNIT_TEST_SUITE(DstCreator) {
 
     Y_UNIT_TEST(ColumnLiteralDefaultUnexpected) {
         ExistingDstLiteralDefault(Nothing(), ui64(0));
+    }
+
+    Y_UNIT_TEST_TWIN(ColumnNullabilityMismatch, SourceNotNull) {
+        TFeatureFlags flags;
+        flags.FeatureFlags.SetEnableGeneratedVirtual(true);
+        TEnv env(flags);
+
+        auto source = MakeTableDescription(TTestTableDescription{
+            .Name = "Src",
+            .KeyColumns = {"key"},
+            .Columns = {
+                {.Name = "key", .Type = "Uint64"},
+                {.Name = "value", .Type = "Int32"},
+                {.Name = "generated", .Type = "Int32"},
+            },
+            .ReplicationConfig = Nothing(),
+        });
+        source->MutableColumns(1)->SetNotNull(SourceNotNull);
+        auto& expression = *source->MutableColumns(2)->MutableDefaultFromExpression();
+        expression.SetExprText("IF(FormatType(TypeOf(value)) == 'Int32', 1, 0)");
+        expression.SetWritable(false);
+        expression.SetStored(false);
+        expression.AddDependencyColumnNames("value");
+        env.CreateTable("/Root", *source);
+
+        auto destination = *source;
+        destination.SetName("Dst");
+        destination.MutableColumns(1)->SetNotNull(!SourceNotNull);
+        FillReplicationConfig(*destination.MutableReplicationConfig(), EReplicationMode::ReadOnly, EConsistencyLevel::Row);
+        env.CreateTable("/Root", destination);
+
+        env.GetRuntime().Register(CreateDstCreator(
+            env.GetSender(), env.GetSchemeshardId("/Root/Src"), env.GetYdbProxy(),
+            "/Root", env.GetPathId("/Root"), 1, 1, TReplication::ETargetKind::Table,
+            "/Root/Src", "/Root/Dst", EReplicationMode::ReadOnly, EConsistencyLevel::Row));
+
+        const auto result = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, NKikimrScheme::StatusSchemeError, result->Get()->Error);
+        UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "Column nullability mismatch: name: value");
     }
 
     Y_UNIT_TEST(CreateWaitingImportTable) {

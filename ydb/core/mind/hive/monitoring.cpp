@@ -4,6 +4,8 @@
 #include <library/cpp/digest/md5/md5.h>
 #include <library/cpp/html/pcdata/pcdata.h>
 #include <util/string/vector.h>
+
+#include <cmath>
 #include <ydb/core/tablet_flat/flat_executor_counters.h>
 #include <ydb/core/protos/counters_keyvalue.pb.h>
 #include "hive_impl.h"
@@ -845,19 +847,90 @@ public:
 
     TTxType GetTxType() const override { return NHive::TXTYPE_MON_SETTINGS; }
 
+    static TTabletTypes::EType ParseTabletType(const TString& value) {
+        auto type = GetTabletTypeByShortName(value);
+        if (type == TTabletTypes::TypeInvalid) {
+            type = TTabletTypes::StrToType(value);
+        }
+        ui32 number;
+        if (type == TTabletTypes::TypeInvalid && TryFromString(value, number) &&
+            TTabletTypes::EType_IsValid(number)) {
+            type = static_cast<TTabletTypes::EType>(number);
+        }
+        return IsValidTabletType(type) ? type : TTabletTypes::TypeInvalid;
+    }
+
+    bool InvalidConfig(const TString& param, const TString& message) {
+        ChangeRequest = true;
+        ValidationError = TStringBuilder() << param << ": " << message;
+        return false;
+    }
+
     bool ValidateConfig(const TCgiParameters& params) {
         const auto* descriptor = Self->DatabaseConfig.GetDescriptor();
         for (const auto& [param, value] : params) {
             const auto* field = descriptor->FindFieldByName(param);
-            if (!field || field->is_repeated() || field->cpp_type() != google::protobuf::FieldDescriptor::CPPTYPE_UINT64 || value.empty()) {
+            if (!field || field->is_repeated() || value.empty()) {
                 continue;
             }
-            ui64 parsed;
-            const bool decimal = AllOf(value, [](char c) { return c >= '0' && c <= '9'; });
-            if (!decimal || !TryFromString(value, parsed)) {
-                ChangeRequest = true;
-                ValidationError = TStringBuilder() << param << ": expected an unsigned 64-bit decimal integer";
-                return false;
+            switch (field->cpp_type()) {
+            case google::protobuf::FieldDescriptor::CPPTYPE_UINT64: {
+                ui64 parsed;
+                const bool decimal = AllOf(value, [](char c) { return c >= '0' && c <= '9'; });
+                if (!decimal || !TryFromString(value, parsed)) {
+                    return InvalidConfig(param, "expected an unsigned 64-bit decimal integer");
+                }
+                if ((param == "TabletEventHistorySize" || param == "NodeEventHistorySize") &&
+                    parsed > THive::MAX_EVENT_HISTORY_SIZE) {
+                    return InvalidConfig(param, TStringBuilder() << "maximum is " << THive::MAX_EVENT_HISTORY_SIZE);
+                }
+                break;
+            }
+            case google::protobuf::FieldDescriptor::CPPTYPE_DOUBLE: {
+                double parsed;
+                if (!TryFromString(value, parsed) || !std::isfinite(parsed)) {
+                    return InvalidConfig(param, "expected a finite number");
+                }
+                break;
+            }
+            case google::protobuf::FieldDescriptor::CPPTYPE_BOOL: {
+                bool parsed;
+                if (!TryFromString(value, parsed)) {
+                    return InvalidConfig(param, "expected a boolean");
+                }
+                break;
+            }
+            case google::protobuf::FieldDescriptor::CPPTYPE_ENUM: {
+                int parsed;
+                if (!TryFromString(value, parsed) || !field->enum_type()->FindValueByNumber(parsed)) {
+                    return InvalidConfig(param, "unknown enum value");
+                }
+                break;
+            }
+            default:
+                break;
+            }
+        }
+        if (params.contains("BalancerIgnoreTabletTypes") && !params.Get("BalancerIgnoreTabletTypes").empty()) {
+            for (const auto& name : SplitString(params.Get("BalancerIgnoreTabletTypes"), ";", 0, KEEP_EMPTY_TOKENS)) {
+                if (ParseTabletType(Strip(name)) == TTabletTypes::TypeInvalid) {
+                    return InvalidConfig("BalancerIgnoreTabletTypes", TStringBuilder() << "unknown tablet type " << name);
+                }
+            }
+        }
+        for (const TString& param : {TString("DefaultTabletLimit"), TString("allowedMetrics")}) {
+            if (!params.contains(param)) {
+                continue;
+            }
+            for (TStringBuf item : SplitString(params.Get(param), ";", 0, KEEP_EMPTY_TOKENS)) {
+                const auto type = ParseTabletType(TString(item.NextTok(':')));
+                ui64 count;
+                const bool validValue = param == "allowedMetrics"
+                    ? item.size() == 3 && AllOf(item, [](char c) { return c == '0' || c == '1' || c == '-'; })
+                    : !item.empty() && AllOf(item, [](char c) { return c >= '0' && c <= '9'; }) && TryFromString(item, count);
+                if (type == TTabletTypes::TypeInvalid || !validValue) {
+                    return InvalidConfig(param, "invalid tablet type or value");
+                }
             }
         }
         return true;
@@ -962,6 +1035,16 @@ public:
         if (!ValidateConfig(params)) {
             return true;
         }
+        for (const auto& [param, value] : params) {
+            if (Self->DatabaseConfig.GetDescriptor()->FindFieldByName(param) ||
+                param == "allowedMetrics" || param == "resetAllowedMetrics") {
+                ChangeRequest = true;
+            }
+        }
+        if (ChangeRequest && Event->GetMethod() != HTTP_METHOD_POST) {
+            Status = "error";
+            return true;
+        }
         NIceDb::TNiceDb db(txc.DB);
 
         NJson::TJsonValue jsonOperation;
@@ -1046,28 +1129,26 @@ public:
             TVector<TString> tabletTypeNames = SplitString(value, ";");
             std::vector<TTabletTypes::EType> newTypeList;
             for (const auto& name : tabletTypeNames) {
-                TTabletTypes::EType type = TTabletTypes::StrToType(Strip(name));
+                TTabletTypes::EType type = ParseTabletType(Strip(name));
                 if (IsValidTabletType(type)) {
                     newTypeList.emplace_back(type);
                 }
             }
             MakeTabletTypeSet(newTypeList);
-            if (newTypeList != Self->BalancerIgnoreTabletTypes) {
-                ChangeRequest = true;
-                if (Event->GetMethod() != HTTP_METHOD_POST) {
-                    Status = "error";
-                    return true;
-                }
-                // replace DatabaseConfig.BalancerIgnoreTabletTypes inplace
-                auto* field = Self->DatabaseConfig.MutableBalancerIgnoreTabletTypes();
-                field->Reserve(newTypeList.size());
-                field->Clear();
-                for (auto i : newTypeList) {
-                    field->Add(i);
-                }
-                configUpdates["BalancerIgnoreTabletTypes"] = value;
-                // Self->BalancerIgnoreTabletTypes will be replaced by Self->BuildCurrentConfig()
+            ChangeRequest = true;
+            if (Event->GetMethod() != HTTP_METHOD_POST) {
+                Status = "error";
+                return true;
             }
+            // replace DatabaseConfig.BalancerIgnoreTabletTypes inplace
+            auto* field = Self->DatabaseConfig.MutableBalancerIgnoreTabletTypes();
+            field->Reserve(newTypeList.size());
+            field->Clear();
+            for (auto i : newTypeList) {
+                field->Add(i);
+            }
+            configUpdates["BalancerIgnoreTabletTypes"] = value;
+            // Self->BalancerIgnoreTabletTypes will be replaced by Self->BuildCurrentConfig()
         }
 
         if (params.contains("DefaultTabletLimit")) {
@@ -1080,7 +1161,7 @@ public:
             auto tabletLimits = SplitString(params.Get("DefaultTabletLimit"), ";");
             for (TStringBuf limit : tabletLimits) {
                 TStringBuf tabletType = limit.NextTok(':');
-                TTabletTypes::EType type = GetTabletTypeByShortName(TString(tabletType));
+                TTabletTypes::EType type = ParseTabletType(TString(tabletType));
                 auto maxCount = TryFromString<ui64>(limit);
                 if (type == TTabletTypes::TypeInvalid || !maxCount) {
                     continue;
@@ -1152,7 +1233,7 @@ public:
             TVector<TString> allowedMetrics = SplitString(params.Get("allowedMetrics"), ";");
             for (TStringBuf tabletAllowedMetrics : allowedMetrics) {
                 TStringBuf tabletType = tabletAllowedMetrics.NextTok(':');
-                TTabletTypes::EType type = GetTabletTypeByShortName(TString(tabletType));
+                TTabletTypes::EType type = ParseTabletType(TString(tabletType));
                 if (type != TTabletTypes::TypeInvalid) {
                     static const TVector<i64> metricsPos = {
                         NKikimrTabletBase::TMetrics::kCPUFieldNumber,
@@ -1212,6 +1293,81 @@ public:
         return true;
     }
 
+    static TString TypeListText(const NKikimrConfig::THiveConfig& config) {
+        std::vector<TTabletTypes::EType> types;
+        for (auto type : config.GetBalancerIgnoreTabletTypes()) {
+            if (IsValidTabletType(static_cast<TTabletTypes::EType>(type))) {
+                types.push_back(static_cast<TTabletTypes::EType>(type));
+            }
+        }
+        MakeTabletTypeSet(types);
+        TVector<TString> names;
+        for (auto type : types) {
+            names.push_back(TTabletTypes::TypeToStr(type));
+        }
+        return JoinStrings(names, ";");
+    }
+
+    NJson::TJsonValue SettingsJson() const {
+        NJson::TJsonValue result;
+        result["status"] = Status.value_or("ok");
+        const auto* descriptor = Self->CurrentConfig.GetDescriptor();
+        const auto* reflection = Self->CurrentConfig.GetReflection();
+        auto& settings = result["settings"];
+        for (int i = 0; i < descriptor->field_count(); ++i) {
+            const auto* field = descriptor->field(i);
+            if (field->is_repeated()) {
+                continue;
+            }
+            TString value;
+            switch (field->cpp_type()) {
+            case google::protobuf::FieldDescriptor::CPPTYPE_UINT64:
+                value = ToString(reflection->GetUInt64(Self->CurrentConfig, field));
+                break;
+            case google::protobuf::FieldDescriptor::CPPTYPE_DOUBLE:
+                value = ToString(reflection->GetDouble(Self->CurrentConfig, field));
+                break;
+            case google::protobuf::FieldDescriptor::CPPTYPE_BOOL:
+                value = reflection->GetBool(Self->CurrentConfig, field) ? "1" : "0";
+                break;
+            case google::protobuf::FieldDescriptor::CPPTYPE_ENUM:
+                value = ToString(reflection->GetEnumValue(Self->CurrentConfig, field));
+                break;
+            default:
+                continue;
+            }
+            auto& setting = settings[field->name()];
+            setting["value"] = value;
+            setting["overridden"] = reflection->HasField(Self->DatabaseConfig, field);
+        }
+        auto& types = settings["BalancerIgnoreTabletTypes"];
+        types["value"] = TypeListText(Self->DatabaseConfig);
+        types["effective"] = TypeListText(Self->CurrentConfig);
+        types["overridden"] = Self->DatabaseConfig.BalancerIgnoreTabletTypesSize() != 0;
+        auto& metrics = result["allowedMetrics"];
+        const auto* typeDescriptor = TTabletTypes::EType_descriptor();
+        for (int i = 0; i < typeDescriptor->value_count(); ++i) {
+            auto type = static_cast<TTabletTypes::EType>(typeDescriptor->value(i)->number());
+            if (!IsValidTabletType(type)) {
+                continue;
+            }
+            const auto& ids = Self->GetTabletTypeAllowedMetricIds(type);
+            TString bits;
+            for (int id : {NKikimrTabletBase::TMetrics::kCPUFieldNumber, NKikimrTabletBase::TMetrics::kMemoryFieldNumber,
+                NKikimrTabletBase::TMetrics::kNetworkFieldNumber}) {
+                bits += Find(ids, id) != ids.end() ? '1' : '0';
+            }
+            metrics[GetTabletTypeShortName(type)] = bits;
+        }
+        result["allowedMetricsOverridden"] = !Self->TabletTypeAllowedMetrics.empty();
+        auto& limits = result["tabletLimits"];
+        limits.SetType(NJson::JSON_MAP);
+        for (const auto& [type, limit] : Self->TabletLimit) {
+            limits[ToString(static_cast<ui32>(type))] = ToString(limit.GetMaxCount());
+        }
+        return result;
+    }
+
     void Complete(const TActorContext& ctx) override {
         if (PreviousBridgeTabletPlacement) {
             Self->OnBridgeTabletPlacementChanged(*PreviousBridgeTabletPlacement);
@@ -1223,8 +1379,10 @@ public:
                 result["error"] = ValidationError;
                 ctx.Send(Source, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, NJson::WriteJson(result, false)));
             } else {
-                ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes(TStringBuilder() << "{\"status\":\"" << Status.value_or("ok") << "\"}"));
+                ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes(NJson::WriteJson(SettingsJson(), false)));
             }
+        } else if (GetParams(Event.Get()).Get("format") == "json") {
+            ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes(NJson::WriteJson(SettingsJson(), false)));
         } else {
             TStringStream str;
             RenderHTMLPage(str, ctx);
@@ -1299,7 +1457,7 @@ public:
             switch (field->cpp_type()) {
             case google::protobuf::FieldDescriptor::CPPTYPE_DOUBLE:
                 {
-                    out << "<div class='col-sm-2' style='padding-top:5px'><input id='" << param << "' class='form-control' type='number' step='0.01' style='max-width:170px' value='"
+                    out << "<div class='col-sm-2' style='padding-top:5px'><input id='" << param << "' class='form-control' type='number' step='any' style='max-width:170px' value='"
                         << reflection->GetDouble(Self->CurrentConfig, field) << "' oninput='edit(this);' onchange='edit(this);'></div>";
                     out << "<div class='col-sm-1'><button type='button' class='btn' style='margin-top:5px' onclick='applyVal(this, \"" << param << "\");' disabled='true'>Apply</button></div>";
                     out << "<div class='col-sm-1'><button type='button' class='btn' style='margin-top:5px' onclick='resetVal(this, \"" << param << "\");' " << (localOverrided ? "" : "disabled='true'") << ">Reset</button></div>";
@@ -1375,30 +1533,14 @@ public:
         // value of protobuf type "repeated field of ETabletTypes::EType"
         // is represented as a single string build from list delimited type names
 
-        auto makeListString = [] (const NKikimrConfig::THiveConfig& config) {
-            std::vector<TTabletTypes::EType> types;
-            for (auto i : config.GetBalancerIgnoreTabletTypes()) {
-                const auto type = TTabletTypes::EType(i);
-                if (IsValidTabletType(type)) {
-                    types.emplace_back(type);
-                }
-            }
-            MakeTabletTypeSet(types);
-            TVector<TString> names;
-            for (auto i : types) {
-                names.emplace_back(TTabletTypes::TypeToStr(i));
-            }
-            return JoinStrings(names, ";");
-        };
-
         const TString param("BalancerIgnoreTabletTypes");
 
         NKikimrConfig::THiveConfig builtinConfig;
-        auto builtinDefault = makeListString(builtinConfig);
-        auto clusterDefault = makeListString(Self->ClusterConfig);
-        auto currentValue = makeListString(Self->CurrentConfig);
+        auto builtinDefault = TypeListText(builtinConfig);
+        auto clusterDefault = TypeListText(Self->ClusterConfig);
+        auto currentValue = TypeListText(Self->DatabaseConfig);
 
-        bool localOverridden = (currentValue != clusterDefault);
+        bool localOverridden = !currentValue.empty();
         const auto* field = Self->DatabaseConfig.GetDescriptor()->FindFieldByName(param);
         const TString descriptionIcon = field ? BuildDescriptionIcon(field) : TString();
 
@@ -1407,14 +1549,15 @@ public:
             // mark if value is changed locally
             out << "<div class='col-sm-3' style='padding-top:12px;text-align:right'>"
                 << "<label for='" << param << "'"
-                << (localOverridden ? "" : "' style='font-weight:normal'")
+                << (localOverridden ? "" : " style='font-weight:normal'")
                 << ">" << param << ":</label>"
                  << descriptionIcon << ":</div>";
             // editable current value
             out << "<div class='col-sm-2' style='padding-top:5px'>"
                 << "<input id='" << param << "' style='max-width:170px;margin-top:7px' oninput='edit(this);' onchange='edit(this);'"
-                << " value='" << currentValue << "'>"
-                << "</div>";
+                << " value='" << currentValue << "' aria-describedby='effectiveBalancerIgnoreTabletTypes'>"
+                << "<small>Local additions; CMS types remain included.</small>"
+                << "<div id='effectiveBalancerIgnoreTabletTypes'>Effective: " << TypeListText(Self->CurrentConfig) << "</div></div>";
             // apply button
             out << "<div class='col-sm-1'><button type='button' class='btn' style='margin-top:5px' onclick='applyVal(this, \"" << param << "\");' disabled='true'>Apply</button></div>";
             // reset button
@@ -1509,7 +1652,7 @@ public:
         ShowConfig(out, "BridgeTabletPlacement");
         ShowConfig(out, "ExcludeSharedCacheFromNodeMemoryUsage");
 
-        out << "<div class='row' style='margin-top:40px'>";
+        out << "<div class='row' id='allowedMetrics' style='margin-top:40px'>";
         bool allowedMetricsLocalOverridden = !Self->TabletTypeAllowedMetrics.empty();
         out << "<div class='col-sm-2' style='padding-top:30px;text-align:right'><label for='allowedMetrics'";
         if (!allowedMetricsLocalOverridden) {
@@ -1538,22 +1681,19 @@ public:
             const TVector<i64>& allowedMetrics = Self->GetTabletTypeAllowedMetricIds(tabletType);
             out << "<tr>"
                    "<td title='" << TTabletTypes::EType_Name(tabletType) << "'>" << GetTabletTypeShortName(tabletType) << "</td>";
-            out << "<td><input id='cpu' class='form-control' type='checkbox' checked='' disabled='' style='width:20px;height:20px;margin:2px auto'</input></td>";
-            out << "<td><input id='cpu' class='form-control' type='checkbox'";
-            if (Find(allowedMetrics, NKikimrTabletBase::TMetrics::kCPUFieldNumber) != allowedMetrics.end()) {
-                out << " checked=''";
+            const TString typeName = TTabletTypes::TypeToStr(tabletType);
+            out << "<td><input class='form-control' type='checkbox' checked disabled aria-label='"
+                << typeName << " Counter' style='width:20px;height:20px;margin:2px auto'></td>";
+            for (const auto& [name, id] : std::initializer_list<std::pair<TStringBuf, int>>{
+                {"CPU", NKikimrTabletBase::TMetrics::kCPUFieldNumber},
+                {"Memory", NKikimrTabletBase::TMetrics::kMemoryFieldNumber},
+                {"Network", NKikimrTabletBase::TMetrics::kNetworkFieldNumber}}) {
+                out << "<td><input class='form-control' type='checkbox' aria-label='" << typeName << " " << name << "'";
+                if (Find(allowedMetrics, id) != allowedMetrics.end()) {
+                    out << " checked";
+                }
+                out << " style='width:20px;height:20px;margin:2px auto' onchange='edit(this);'></td>";
             }
-            out << " style='width:20px;height:20px;margin:2px auto' onchange='edit(this);'</input></td>";
-            out << "<td><input id='mem' class='form-control' type='checkbox'";
-            if (Find(allowedMetrics, NKikimrTabletBase::TMetrics::kMemoryFieldNumber) != allowedMetrics.end()) {
-                out << " checked=''";
-            }
-            out << " style='width:20px;height:20px;margin:2px auto' onchange='edit(this);'</input></td>";
-            out << "<td><input id='net' class='form-control' type='checkbox'";
-            if (Find(allowedMetrics, NKikimrTabletBase::TMetrics::kNetworkFieldNumber) != allowedMetrics.end()) {
-                out << " checked=''";
-            }
-            out << " style='width:20px;height:20px;margin:2px auto' onchange='edit(this);'</input></td>";
             out << "</tr>";
         }
         out << "</table></div>";
@@ -1563,126 +1703,196 @@ public:
 
         out << "</div>";
 
+        out << "<script>var initialSettings = " << NJson::WriteJson(SettingsJson(), false) << ";</script>";
         out << R"___(
                <script>
-               function applyUint64Val(button, name) {
-                   var value = $('#' + name).val();
-                   var digits = value.replace(/^0+/, '') || '0';
-                   var max = '18446744073709551615';
-                   var valid = value === '' || (/^[0-9]+$/.test(value) &&
-                       (digits.length < max.length || (digits.length === max.length && digits <= max)));
-                   if (!valid) {
-                       $(button).addClass('btn-danger').attr('title', 'Enter an unsigned 64-bit decimal integer.');
-                       return;
+               function configValue(input) {
+                   return input.is(':checkbox') ? (input.prop('checked') ? '1' : '0') : input.val();
+               }
+
+               function setConfigValue(input, value) {
+                   if (input.is(':checkbox')) {
+                       input.prop('checked', value === '1');
+                   } else {
+                       input.val(value);
                    }
-                   $(button).removeAttr('title');
-                   applyVal(button, name);
+               }
+
+               function configButtons(row) {
+                   return row.children('div').children('button');
+               }
+
+               function configStatus(row, message, error) {
+                   var status = row.children('.settings-status');
+                   if (!status.length) {
+                       status = $('<div class="settings-status col-sm-12" role="status" aria-live="polite"></div>').appendTo(row);
+                   }
+                   status.toggleClass('text-danger', !!error).text(message);
+               }
+
+               function configDirty(row) {
+                   return row.find('input:not(:disabled), select').toArray().some(function(element) {
+                       return configValue($(element)) !== $(element).data('savedValue');
+                   });
+               }
+
+               function refreshConfigButtons(row) {
+                   var buttons = configButtons(row);
+                   buttons.first().prop('disabled', !!row.data('configRequest') || !configDirty(row));
+                   buttons.eq(1).prop('disabled', !!row.data('configRequest') || !row.data('overridden'));
+               }
+
+               function edit(element) {
+                   var row = $(element).closest('.row');
+                   row.data('editRevision', {});
+                   refreshConfigButtons(row);
+               }
+
+               function readSetting(row, name, result, preserve) {
+                   var setting = result.settings[name];
+                   var input = $('#' + name);
+                   input.data('savedValue', setting.value);
+                   if (!preserve) {
+                       setConfigValue(input, setting.value);
+                   }
+                   row.data('overridden', setting.overridden);
+                   row.find('label').css('font-weight', setting.overridden ? '' : 'normal');
+                   if (setting.effective !== undefined) {
+                       $('#effective' + name).text('Effective: ' + (setting.effective || '(none)'));
+                   }
+               }
+
+               function metricInputs(row) {
+                   return $(row).find('td input:not(:disabled)');
+               }
+
+               function readMetrics(row, result, preserve) {
+                   row.find('table tr').slice(1).each(function() {
+                       var type = this.cells[0].textContent;
+                       metricInputs(this).each(function(index) {
+                           var input = $(this);
+                           var value = result.allowedMetrics[type][index];
+                           if (!preserve || !preserve(this)) {
+                               setConfigValue(input, value);
+                           }
+                           input.data('savedValue', value);
+                       });
+                   });
+                   row.data('overridden', result.allowedMetricsOverridden);
+                   row.find('label').css('font-weight', result.allowedMetricsOverridden ? '' : 'normal');
                }
 
                $(function() {
                    $("[data-toggle='tooltip']").tooltip({container: 'body'});
-               });
-
-               function edit(button) {
-                   var row = $(button).closest('.row');
-                   row.data('editRevision', {});
-                   row.children('div').children('button').first().prop('disabled', false);
-               }
-
-               function updateConfig(button, url, reset) {
-                   var row = $(button).closest('.row');
-                   var apply = row.children('div').children('button').first();
-                   var resetButton = apply.parent().next().children('button');
-                   var revision = row.data('editRevision');
-                   var request = {};
-                   row.data('configRequest', request);
-                   $.ajax({
-                       type: 'POST',
-                       url: url,
-                       success: function() {
-                           if (row.data('configRequest') !== request) {
-                               return;
-                           }
-                           row.removeData('configRequest');
-                           if (row.data('editRevision') === revision) {
-                               if (reset) {
-                                   reset();
-                               }
-                               apply.prop('disabled', true).removeClass('btn-danger').removeAttr('title');
-                           }
-                           resetButton.prop('disabled', !!reset).removeClass('btn-danger');
-                           row.find('label').css('font-weight', reset ? 'normal' : '');
-                       },
-                       error: function() {
-                           if (row.data('configRequest') === request) {
-                               row.removeData('configRequest');
-                               if (reset || row.data('editRevision') === revision) {
-                                   $(button).addClass('btn-danger');
-                               }
-                           }
+                   $.each(initialSettings.settings, function(name) {
+                       var input = $('#' + name);
+                       if (input.length) {
+                           readSetting(input.closest('.row'), name, initialSettings, false);
                        }
                    });
+                   readMetrics($('#allowedMetrics'), initialSettings);
+               });
+
+               function updateConfig(button, data, name, resetMetrics) {
+                   var row = $(button).closest('.row');
+                   if (row.data('configRequest')) {
+                       return;
+                   }
+                   var revision = row.data('editRevision');
+                   var submitted = new Map();
+                   metricInputs(row).each(function() {
+                       submitted.set(this, {value: configValue($(this)), dirty: configValue($(this)) !== $(this).data('savedValue')});
+                   });
+                   row.data('configRequest', true);
+                   refreshConfigButtons(row);
+                   configStatus(row, 'Saving...');
+                   $.ajax({
+                       type: 'POST',
+                       url: document.URL + '&' + $.param(data),
+                       dataType: 'json',
+                       success: function(result) {
+                           var valid = result && result.status === 'ok' && (name
+                               ? result.settings && result.settings[name] && typeof result.settings[name].value === 'string'
+                                   && typeof result.settings[name].overridden === 'boolean'
+                               : result.allowedMetrics && typeof result.allowedMetricsOverridden === 'boolean'
+                                   && row.find('table tr').slice(1).toArray().every(function(tr) {
+                                       var bits = result.allowedMetrics[tr.cells[0].textContent];
+                                       return typeof bits === 'string' && /^[01]{3}$/.test(bits);
+                                   }));
+                           if (!valid) {
+                               configStatus(row, result && result.error || 'Unexpected Settings response. Saved state was not confirmed.', true);
+                               return;
+                           }
+                           if (name) {
+                               readSetting(row, name, result, row.data('editRevision') !== revision);
+                           } else {
+                               readMetrics(row, result, function(element) {
+                                   var sent = submitted.get(element);
+                                   return configValue($(element)) !== sent.value || (resetMetrics && sent.dirty);
+                               });
+                           }
+                           configStatus(row, configDirty(row) ? 'Saved. New edits are pending.' : 'Saved.');
+                       },
+                       error: function(xhr) {
+                           configStatus(row, xhr.responseJSON && xhr.responseJSON.error || 'Request failed. Saved state was not confirmed.', true);
+                       },
+                       complete: function() {
+                           row.removeData('configRequest');
+                           refreshConfigButtons(row);
+                       }
+                   });
+               }
+
+               function applyUint64Val(button, name) {
+                   var value = $('#' + name).val();
+                   var digits = value.replace(/^0+/, '') || '0';
+                   var max = /^(Tablet|Node)EventHistorySize$/.test(name) ? '5000' : '18446744073709551615';
+                   var valid = value === '' || (/^[0-9]+$/.test(value) &&
+                       (digits.length < max.length || (digits.length === max.length && digits <= max)));
+                   if (!valid) {
+                       configStatus($(button).closest('.row'), 'Enter an unsigned decimal integer up to ' + max + '.', true);
+                       return;
+                   }
+                   applyVal(button, name);
                }
 
                function applyVal(button, name, val) {
                    var input = $('#' + name);
-                   updateConfig(button, document.URL + '&' + name + '=' + (val === undefined ? input.val() : val));
+                   if (input[0].validity && !input[0].validity.valid) {
+                       input[0].reportValidity();
+                       configStatus(input.closest('.row'), 'Enter a complete, valid value.', true);
+                       return;
+                   }
+                   var data = {};
+                   data[name] = val === undefined ? input.val() : val;
+                   updateConfig(button, data, name);
                }
 
-               function resetVal(button, name, val) {
-                   var input = $('#' + name);
-                   updateConfig(button, document.URL + '&' + name + '=', function() {
-                       if (val === undefined) {
-                           val = $('#CMS' + name).text();
-                           if (val === '-') {
-                               val = $('#Default' + name).text();
-                           }
-                       }
-                       if (typeof val === 'boolean') {
-                           input.prop('checked', val);
-                       } else {
-                           input.val(val);
+               function resetVal(button, name) {
+                   var data = {};
+                   data[name] = '';
+                   updateConfig(button, data, name);
+               }
+
+               function applyTab(button) {
+                   var values = [];
+                   $(button).closest('.row').find('table tr').slice(1).each(function() {
+                       var bits = '';
+                       metricInputs(this).each(function() {
+                           var input = $(this);
+                           bits += configValue(input) === input.data('savedValue') ? '-' : configValue(input);
+                       });
+                       if (bits !== '---') {
+                           values.push(this.cells[0].textContent + ':' + bits);
                        }
                    });
-               }
-
-               function applyTab(button, val) {
-                   var table = $(button).parent().prev().children('table').first().get(0);
-                   var val = '';
-                   for (var rowNum = 1; rowNum < table.rows.length; ++rowNum) {
-                       var row = table.rows[rowNum];
-                       var type = row.cells[0].innerText;
-                       var cnt = row.cells[1].firstChild.checked ? 1 : 0;
-                       var cpu = row.cells[2].firstChild.checked ? 1 : 0;
-                       var mem = row.cells[3].firstChild.checked ? 1 : 0;
-                       var net = row.cells[4].firstChild.checked ? 1 : 0;
-                       if (val.length != 0)
-                           val += ';';
-                       val += type + ':' + cpu + mem + net;
+                   if (values.length) {
+                       updateConfig(button, {allowedMetrics: values.join(';')});
                    }
-                   updateConfig(button, document.URL + '&allowedMetrics=' + val);
                }
 
                function resetTab(button) {
-                   var row = $(button).closest('.row');
-                   var request = {};
-                   row.data('configRequest', request);
-                   $.ajax({
-                       type: 'POST',
-                       url: document.URL + '&resetAllowedMetrics=1',
-                       success: function() {
-                           if (row.data('configRequest') === request) {
-                               row.removeData('configRequest');
-                               document.location.reload();
-                           }
-                       },
-                       error: function() {
-                           if (row.data('configRequest') === request) {
-                               row.removeData('configRequest');
-                               $(button).addClass('btn-danger');
-                           }
-                       }
-                   });
+                   updateConfig(button, {resetAllowedMetrics: '1'}, undefined, true);
                }
 
                </script>
@@ -1939,6 +2149,7 @@ public:
                "<th>Max node usage</th><th>Nodes over capacity</th><th>Nodes with spare capacity</th></tr></thead>"
                "<tbody id='named_resource_rows'></tbody></table></details>";
 
+        out << "<div id='global-setting-status' role='status' aria-live='polite'></div>";
         out << "<table id='node_table' class='table simple-table2 table-hover table-condensed'>";
         out << "<thead><tr>"
                "<th rowspan='2' style='min-width:70px'>Node</th>"
@@ -2703,8 +2914,9 @@ function showConfirmationModal(message, onConfirm, onDismiss) {
     modal.modal('show');
 
     modal.find('.confirm-btn').click(function () {
-        if (onConfirm) onConfirm();
-        modal.modal('hide');
+        if (!onConfirm || onConfirm(modal) !== false) {
+            modal.modal('hide');
+        }
     });
 
     modal.on('hidden.bs.modal', function () {
@@ -2729,21 +2941,66 @@ function changeDefaultTabletLimit(button, val, tabletTypeName) {
     if (val.split(':')[1] == '0') {
         text = 'Prohibit starting tablets of type <b>' + tabletTypeName + '</b> on every node';
     } else {
-        text = 'Allow starting tablets of type <b>' + tabletTypeName + '</b> on every node';
+        text = 'Remove the local limit for <b>' + tabletTypeName + '</b> on every node. The CMS limit will apply.';
     }
     applySetting(button, 'DefaultTabletLimit', val, text);
 }
 
-function applySetting(button, name, val, text) {
-    $(button).css('color', 'gray');
+var pendingGlobalSettings = {};
 
+function applySetting(button, name, val, text) {
+    var type = val.split(':')[0];
+    if (pendingGlobalSettings[type]) {
+        return;
+    }
+    $(button).css('color', 'gray');
     showConfirmationModal(
         'Are you sure you want to proceed? ' + text,
-        function () {
+        function (modal) {
+            if (pendingGlobalSettings[type] || modal.data('completed')) {
+                return false;
+            }
+            pendingGlobalSettings[type] = true;
+            modal.find('.confirm-btn').prop('disabled', true);
+            var status = modal.find('.setting-status');
+            if (!status.length) {
+                status = $('<p class="setting-status" role="status" aria-live="polite"></p>').appendTo(modal.find('.modal-body'));
+            }
+            function feedback(message, error) {
+                status.toggleClass('text-danger', !!error).text(message);
+                $('#global-setting-status').toggleClass('text-danger', !!error).text(message);
+            }
+            feedback('Saving...');
+            var data = {page: 'Settings'};
+            data[name] = val;
             $.ajax({
                 type: 'POST',
-                url: document.URL + '&page=Settings&' + name + '=' + val,
+                url: '?TabletID=' + hiveId + '&' + $.param(data),
+                dataType: 'json',
+                success: function(result) {
+                    if (!result || result.status !== 'ok' || !result.tabletLimits) {
+                        feedback(result && result.error || 'Unexpected Settings response. Saved state was not confirmed.', true);
+                        return;
+                    }
+                    var forbidden = result.tabletLimits[type] === '0';
+                    var removing = val.split(':')[1] !== '0';
+                    feedback(removing && forbidden
+                        ? 'Local override removed. CMS still prohibits this tablet type.'
+                        : forbidden ? 'This tablet type is prohibited on every node.' : 'The effective limit allows this tablet type.');
+                    modal.data('completed', true);
+                    modal.find('.confirm-btn').hide();
+                    modal.find('.cancel-btn').text('Close');
+                },
+                error: function(xhr) {
+                    feedback(xhr.responseJSON && xhr.responseJSON.error || 'Request failed. Saved state was not confirmed.', true);
+                },
+                complete: function() {
+                    delete pendingGlobalSettings[type];
+                    modal.find('.confirm-btn').prop('disabled', false);
+                    $(button).css('color', '');
+                }
             });
+            return false;
         },
         function () {
             $(button).css('color', '');

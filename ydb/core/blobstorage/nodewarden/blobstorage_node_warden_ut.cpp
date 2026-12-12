@@ -2464,9 +2464,9 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
                 const auto response = runtime.WaitForEdgeActorEvent(waiting);
                 UNIT_ASSERT_VALUES_EQUAL(waiting.erase(response->Recipient), 1);
                 if (response->Recipient == configSender) {
-                    UNIT_ASSERT_VALUES_EQUAL(response->GetTypeRewrite(), TEvBlobStorage::EvNodeWardenStorageConfigConfirm);
+                    UNIT_ASSERT_VALUES_EQUAL(response->GetTypeRewrite(), static_cast<ui32>(TEvBlobStorage::EvNodeWardenStorageConfigConfirm));
                 } else {
-                    UNIT_ASSERT_VALUES_EQUAL(response->GetTypeRewrite(), TEvNodeWardenStorageConfig::EventType);
+                    UNIT_ASSERT_VALUES_EQUAL(response->GetTypeRewrite(), static_cast<ui32>(TEvNodeWardenStorageConfig::EventType));
                     UNIT_ASSERT_VALUES_EQUAL(response->Get<TEvNodeWardenStorageConfig>()->Config->GetGeneration(), generation);
                 }
             }

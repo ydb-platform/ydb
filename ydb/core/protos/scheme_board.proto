@@ -11,11 +11,26 @@ message TLocalPathIdRange {
 message TEvHandshake {
     optional uint64 Owner = 1;
     optional uint64 Generation = 2;
+    // Advertised by the replica in its response.
+    optional bool SupportsLz4Update = 3;
+    optional bool SupportsPathDescriptionDelta = 4;
 }
 
 // Here and below.
 // Owner is the tablet id of schemeshard which holds the records.
 // (PathOwnerId, LocalPathId) constitute TPathId of the object.
+
+message TPathDescriptionDelta {
+    message TPart {
+        optional uint32 BaseOffset = 1;
+        optional uint32 BaseLength = 2;
+        optional bytes Literal = 3;
+    }
+    repeated TPart Parts = 1;
+    optional fixed64 ResultHash = 2;
+    optional uint32 ResultSize = 3;
+    optional uint64 BaseVersion = 4;
+}
 
 // TEvUpdate.DescribeSchemeResultSerialized is a NKikimrScheme.TEvDescribeSchemeResult
 // in the form of opaque payload.
@@ -83,6 +98,11 @@ message TEvUpdate {
 
     //  DescribeSchemeResult.PathDescription.AbandonedTenantsSchemeShards
     repeated uint64 PathAbandonedTenantsSchemeShards = 14;
+
+    // An LZ4 block replacing DescribeSchemeResultSerialized for a capable replica.
+    optional bytes DescribeSchemeResultLz4 = 15;
+    // Replaces the full description in an acknowledged incremental update.
+    optional TPathDescriptionDelta PathDescriptionDelta = 16;
 }
 
 message TEvUpdateAck {
@@ -91,6 +111,9 @@ message TEvUpdateAck {
     optional uint64 LocalPathId = 3;
     optional uint64 Version = 4;
     optional uint64 PathOwnerId = 5;
+    // A compressed update was rejected before it was applied.
+    optional bool RejectedLz4 = 6;
+    optional bool RejectedPathDescriptionDelta = 7;
 }
 
 message TEvCommitGeneration {
@@ -101,6 +124,7 @@ message TEvCommitGeneration {
 message TEvSubscribe {
     message TCapabilities {
         optional bool AckNotifications = 1 [default = false];
+        optional bool SupportsPathDescriptionDelta = 2;
     }
 
     optional string Path = 1;
@@ -142,10 +166,15 @@ message TEvNotify {
     repeated uint64 PathAbandonedTenantsSchemeShards = 9;
 
     optional TClusterState ClusterState = 10;
+    // Replaces the full description for a subscriber that acknowledged a retained base.
+    optional TPathDescriptionDelta PathDescriptionDelta = 11;
 }
 
 message TEvNotifyAck {
     optional uint64 Version = 1;
+    // Present only when the subscriber retained this notification as a delta base.
+    optional NKikimrProto.TPathID RetainedPathId = 2;
+    optional bool RejectedPathDescriptionDelta = 3;
 }
 
 message TEvSyncVersionRequest {

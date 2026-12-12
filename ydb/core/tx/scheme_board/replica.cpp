@@ -27,6 +27,8 @@
 #include <util/generic/variant.h>
 #include <util/string/builder.h>
 
+#include <utility>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::SCHEME_BOARD_REPLICA
 
 namespace NKikimr {
@@ -100,9 +102,17 @@ private:
             return Capabilities;
         }
 
-        bool EnqueueVersion(ui64 version, bool strong) {
+        bool SupportsDelta() const {
+            return Capabilities.GetAckNotifications() && Capabilities.GetSupportsPathDescriptionDelta();
+        }
+
+        bool CanSendDelta(const TPathId& pathId, ui64 baseVersion) const {
+            return SupportsDelta() && !WaitForAck && RetainedPathId == pathId && RetainedVersion == baseVersion;
+        }
+
+        bool EnqueueVersion(const NKikimrSchemeBoard::TEvNotify& record, ui64 cookie, bool delta = false) {
             if (!Capabilities.GetAckNotifications()) {
-                NotifiedStrongly = strong;
+                NotifiedStrongly = record.GetStrong();
                 return true;
             }
 
@@ -111,18 +121,34 @@ private:
             }
 
             WaitForAck = true;
-            LastVersionSent = version;
-            NotifiedStrongly = strong;
+            LastVersionSent = record.GetVersion();
+            if (SupportsDelta()) {
+                LastCookie = cookie;
+                DeltaSent = delta;
+                LastPathId = record.GetStrong() && !record.GetIsDeletion()
+                    ? TPathId(record.GetPathOwnerId(), record.GetLocalPathId()) : TPathId();
+            }
+            NotifiedStrongly = record.GetStrong();
             return true;
         }
 
-        bool EnqueueVersion(const NInternalEvents::TEvNotifyBuilder* notify) {
-            const auto& record = notify->Record;
-            return EnqueueVersion(record.GetVersion(), record.GetStrong());
-        }
+        bool AckVersion(const NKikimrSchemeBoard::TEvNotifyAck& record, ui64 cookie) {
+            const auto version = record.GetVersion();
+            if (SupportsDelta()) {
+                if (!WaitForAck || !cookie || LastCookie != cookie || LastVersionSent != version
+                    || (record.GetRejectedPathDescriptionDelta() && !DeltaSent))
+                {
+                    return false;
+                }
 
-        bool AckVersion(ui64 version) {
-            if (LastVersionSent > version) {
+                RetainedPathId = {};
+                if (!record.GetRejectedPathDescriptionDelta() && LastPathId && record.HasRetainedPathId()
+                    && LastPathId == TPathId::FromProto(record.GetRetainedPathId()))
+                {
+                    RetainedPathId = LastPathId;
+                    RetainedVersion = version;
+                }
+            } else if (LastVersionSent > version) {
                 return false;
             }
 
@@ -151,6 +177,11 @@ private:
             return true;
         }
 
+        void InheritPendingSyncRequest(const TSubscriberInfo& previous) {
+            SyncRequestCookie = previous.SyncRequestCookie;
+            SyncResponseCookie = previous.SyncResponseCookie;
+        }
+
         TMaybe<ui64> ProcessSyncRequest() {
             if (SyncRequestCookie == SyncResponseCookie) {
                 return Nothing();
@@ -169,6 +200,12 @@ private:
         ui64 LastVersionSent;
         bool NotifiedStrongly;
 
+        ui64 LastCookie = 0;
+        bool DeltaSent = false;
+        TPathId LastPathId;
+        TPathId RetainedPathId;
+        ui64 RetainedVersion = 0;
+
         ui64 SyncRequestCookie;
         ui64 SyncResponseCookie;
     };
@@ -177,23 +214,53 @@ public:
     class TDescription {
         static constexpr char MemoryLabelDescribeResult[] = "SchemeBoard/Replica/DescribeSchemeResult";
 
-        void Notify() {
+        void Notify(const TOpaquePathDescription* previous = nullptr) {
             if (!Subscribers) {
                 return;
             }
 
             auto notify = BuildNotify();
-            TVector<const TActorId*> subscribers(Reserve(Subscribers.size()));
+            const auto canSendDelta = [&](const TSubscriberInfo& info) {
+                return previous && info.CanSendDelta(PathId, previous->PathVersion);
+            };
 
-            for (auto& [subscriber, info] : Subscribers) {
-                if (!info.EnqueueVersion(notify.Get())) {
-                    continue;
+            THolder<NInternalEvents::TEvNotifyBuilder> deltaNotify;
+            if (previous && !IsEmpty() && PathId && previous->PathVersion < GetVersion()
+                && AnyOf(Subscribers, [&](const auto& subscriber) { return canSendDelta(subscriber.second); }))
+            {
+                NKikimrSchemeBoard::TPathDescriptionDelta delta;
+                if (TryBuildPathDescriptionDelta(previous->DescribeSchemeResultSerialized,
+                        PathDescription.DescribeSchemeResultSerialized, delta))
+                {
+                    delta.SetBaseVersion(previous->PathVersion);
+                    auto candidate = BuildNotify(false, false);
+                    auto& record = candidate->Record;
+                    *record.MutablePathDescriptionDelta() = std::move(delta);
+                    if (record.ByteSizeLong() < notify->Record.ByteSizeLong()) {
+                        deltaNotify = std::move(candidate);
+                    }
                 }
-
-                subscribers.push_back(&subscriber);
             }
 
-            MultiSend(subscribers, Owner->SelfId(), std::move(notify));
+            const bool supportsDelta = AnyOf(Subscribers, [](const auto& subscriber) {
+                return subscriber.second.SupportsDelta();
+            });
+            const ui64 cookie = supportsDelta ? ++Owner->NotifyCookie : 0;
+            TVector<const TActorId*> fullSubscribers(Reserve(Subscribers.size()));
+            TVector<const TActorId*> deltaSubscribers;
+            for (auto& [subscriber, info] : Subscribers) {
+                const bool sendDelta = deltaNotify && canSendDelta(info);
+                if (info.EnqueueVersion(notify->Record, cookie, sendDelta)) {
+                    (sendDelta ? deltaSubscribers : fullSubscribers).push_back(&subscriber);
+                }
+            }
+
+            if (fullSubscribers) {
+                MultiSend(fullSubscribers, Owner->SelfId(), std::move(notify), 0, cookie);
+            }
+            if (deltaNotify) {
+                MultiSend(deltaSubscribers, Owner->SelfId(), std::move(deltaNotify), 0, cookie);
+            }
         }
 
         void TrackMemory() const {
@@ -327,9 +394,9 @@ public:
                 std::swap(PathDescription, other.PathDescription);
             } else if (*this < other) {
                 // this desc is older then the other
-                PathDescription = std::move(other.PathDescription);
+                auto previous = std::exchange(PathDescription, std::move(other.PathDescription));
                 ExplicitlyDeleted = other.ExplicitlyDeleted;
-                Notify();
+                Notify(&previous);
             }
 
             TrackNotify = true;
@@ -412,7 +479,7 @@ public:
             Notify();
         }
 
-        THolder<NInternalEvents::TEvNotifyBuilder> BuildNotify(bool forceStrong = false) const {
+        THolder<NInternalEvents::TEvNotifyBuilder> BuildNotify(bool forceStrong = false, bool includeDescription = true) const {
             THolder<NInternalEvents::TEvNotifyBuilder> notify;
 
             const bool isDeletion = IsEmpty();
@@ -428,8 +495,8 @@ public:
             }
 
             if (!isDeletion) {
-                notify->SetPathDescription(PathDescription);
-                if (TrackNotify) {
+                notify->SetPathDescription(PathDescription, includeDescription);
+                if (TrackNotify && includeDescription) {
                     TrackMemory();
                 }
             }
@@ -507,6 +574,7 @@ private:
         ui64 Generation = 0;
         ui64 PendingGeneration = 0;
         bool IsCommited = false;
+        bool AwaitingUpdateReplay = false;
         TActorId PopulatorActor;
     };
 
@@ -620,6 +688,10 @@ private:
             fromDesc->Unsubscribe(subscriber);
             Subscribers.erase(subscriber);
             SubscribeBy(subscriber, path, info.GetDomainOwnerId(), info.GetCapabilities(), false);
+            if (info.SupportsDelta()) {
+                auto& relinked = Descriptions.FindPtr(path)->GetSubscriberInfo(subscriber);
+                relinked.InheritPendingSyncRequest(info);
+            }
         }
     }
 
@@ -701,14 +773,16 @@ private:
 
         auto notify = desc->BuildNotify(IsPopulatorCommited(domainOwnerId));
 
+        auto& info = desc->GetSubscriberInfo(subscriber);
         if (!notify->Record.GetStrong()) {
-            auto& info = desc->GetSubscriberInfo(subscriber);
             info.NeedStrongNotification();
-
             WaitStrongNotifications[domainOwnerId].insert(subscriber);
         }
 
-        Send(subscriber, std::move(notify), flags);
+        const ui64 cookie = info.SupportsDelta() ? ++NotifyCookie : 0;
+        if (!cookie || info.EnqueueVersion(notify->Record, cookie)) {
+            Send(subscriber, std::move(notify), flags, cookie);
+        }
     }
 
     template <typename TPath>
@@ -789,8 +863,12 @@ private:
 
         info.PendingGeneration = generation;
         info.PopulatorActor = ev->Sender;
+        info.AwaitingUpdateReplay = false;
 
-        Send(ev->Sender, new NInternalEvents::TEvHandshakeResponse(owner, info.Generation), 0, ev->Cookie);
+        auto response = MakeHolder<NInternalEvents::TEvHandshakeResponse>(owner, info.Generation);
+        response->Record.SetSupportsLz4Update(true);
+        response->Record.SetSupportsPathDescriptionDelta(true);
+        Send(ev->Sender, std::move(response), 0, ev->Cookie);
     }
 
     void Handle(NInternalEvents::TEvUpdate::TPtr& ev) {
@@ -825,6 +903,46 @@ private:
                     {"owner", owner},
                     {"generation", generation},
                     {"pendingGeneration", populatorIt->second.PendingGeneration});
+                return;
+            }
+
+            if (populatorIt->second.AwaitingUpdateReplay) {
+                return;
+            }
+            const bool hasDelta = record.HasPathDescriptionDelta();
+            if (hasDelta && ev->Sender != populatorIt->second.PopulatorActor) {
+                return;
+            }
+            bool decoded = false;
+            if (hasDelta) {
+                const auto& delta = record.GetPathDescriptionDelta();
+                const auto* base = Descriptions.FindPtr(pathId);
+                decoded = pathId && base && !base->IsEmpty() && base->GetPath() == path && delta.HasBaseVersion()
+                    && delta.GetBaseVersion() == base->GetVersion()
+                    && delta.GetBaseVersion() < record.GetPathDirEntryPathVersion()
+                    && ev->Get()->TryRestorePathDescription(base->GetDescribeSchemeResultSerialized());
+            } else {
+                decoded = ev->Get()->TryDecompressPathDescription();
+            }
+            if (!decoded) {
+                // Updates ahead of the failed one must not advance the replay
+                // cursor or commit the generation before the next handshake.
+                populatorIt->second.AwaitingUpdateReplay = true;
+                YDB_LOG_ERROR("Reject invalid encoded description",
+                    {"selfId", SelfId()},
+                    {"sender", ev->Sender},
+                    {"owner", owner},
+                    {"generation", generation},
+                    {"pathId", pathId});
+                auto rejected = MakeHolder<NSchemeshardEvents::TEvUpdateAck>();
+                rejected->Record.SetOwner(owner);
+                rejected->Record.SetGeneration(generation);
+                if (hasDelta) {
+                    rejected->Record.SetRejectedPathDescriptionDelta(true);
+                } else {
+                    rejected->Record.SetRejectedLz4(true);
+                }
+                Send(ev->Sender, std::move(rejected), 0, ev->Cookie);
                 return;
             }
 
@@ -1009,6 +1127,10 @@ private:
             return;
         }
 
+        if (info.AwaitingUpdateReplay) {
+            return;
+        }
+
         YDB_LOG_NOTICE("Commit generation",
             {"selfId", SelfId()},
             {"owner", owner},
@@ -1075,8 +1197,9 @@ private:
             }
 
             auto notify = desc->BuildNotify(true);
-            info.EnqueueVersion(notify.Get());
-            Send(subscriber, std::move(notify));
+            const ui64 cookie = info.SupportsDelta() ? ++NotifyCookie : 0;
+            info.EnqueueVersion(notify->Record, cookie);
+            Send(subscriber, std::move(notify), 0, cookie);
         }
 
         if (subscribers) {
@@ -1089,7 +1212,10 @@ private:
     void Handle(NInternalEvents::TEvSubscribe::TPtr& ev) {
         const auto& record = ev->Get()->Record;
         const ui64 domainOwnerId = record.GetDomainOwnerId();
-        const auto& capabilities = record.GetCapabilities();
+        auto capabilities = record.GetCapabilities();
+        if (ev->Sender.NodeId() == SelfId().NodeId()) {
+            capabilities.ClearSupportsPathDescriptionDelta();
+        }
 
         YDB_LOG_DEBUG("Handle",
             {"selfId", SelfId()},
@@ -1145,14 +1271,18 @@ private:
         auto& info = desc->GetSubscriberInfo(ev->Sender);
 
         const ui64 version = record.GetVersion();
-        if (!info.AckVersion(version)) {
+        if (!info.AckVersion(record, ev->Cookie)) {
             return;
         }
 
-        if (version < desc->GetVersion()) {
-            auto notify = desc->BuildNotify(IsPopulatorCommited(info.GetDomainOwnerId()));
-            info.EnqueueVersion(notify.Get());
-            Send(ev->Sender, std::move(notify));
+        const bool committed = IsPopulatorCommited(info.GetDomainOwnerId());
+        if (version < desc->GetVersion() || record.GetRejectedPathDescriptionDelta()
+            || (info.SupportsDelta() && committed && !info.IsNotifiedStrongly()))
+        {
+            auto notify = desc->BuildNotify(committed);
+            const ui64 cookie = info.SupportsDelta() ? ++NotifyCookie : 0;
+            info.EnqueueVersion(notify->Record, cookie);
+            Send(ev->Sender, std::move(notify), 0, cookie);
         }
 
         if (auto cookie = info.ProcessSyncRequest()) {
@@ -1356,6 +1486,7 @@ public:
     }
 
 private:
+    ui64 NotifyCookie = 0;
     THashMap<ui64, TPopulatorInfo> Populators;
     TDoubleIndexedMap<TString, TPathId, TDescription, TMerger, THashMap, TMap> Descriptions;
     TMap<TActorId, std::variant<TString, TPathId>, TActorId::TOrderedCmp> Subscribers;

@@ -473,6 +473,7 @@ private:
     void DrainWriteQueue(const TActorContext& ctx, const bool isRetryWakeup = false);
     void FailStartedWrite(const NOlap::TEvPassWriteGate& batch, const NKikimrDataEvents::TEvWriteResult::EStatus status, const TString& reason,
         const TActorContext& ctx);
+    void FinishFailedWrite(const TWriteOperation& operation);
     void OverloadWriteFail(const EOverloadStatus overloadReason, const NEvWrite::TWriteMeta& writeMeta, const ui64 writeSize, const ui64 cookie,
         std::unique_ptr<NActors::IEventBase>&& event, const TActorContext& ctx);
 

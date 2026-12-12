@@ -1,4 +1,5 @@
 #include <ydb/core/base/tablet.h>
+#include <ydb/core/formats/arrow/arrow_helpers.h>
 #include <ydb/core/protos/long_tx_service_config.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/columnshard/columnshard_impl.h>
@@ -8,6 +9,7 @@
 #include <ydb/core/tx/columnshard/test_helper/columnshard_ut_common.h>
 #include <ydb/core/tx/columnshard/test_helper/shard_writer.h>
 #include <ydb/core/tx/data_events/events.h>
+#include <ydb/core/tx/data_events/payload_helper.h>
 #include <ydb/core/tx/long_tx_service/public/events.h>
 #include <ydb/core/tx/long_tx_service/public/snapshot_registry.h>
 
@@ -22,6 +24,7 @@ constexpr ui64 TableId = 1;
 constexpr ui64 LockId = 222;
 constexpr ui64 TxId = 111;
 constexpr ui64 DropTxId = 200;
+constexpr auto Timeout = TDuration::Seconds(10);
 
 class TShardFixture {
 public:
@@ -43,6 +46,46 @@ public:
 
     void SendWriteUnderLock() {
         Writer.SendWrite(MakeTestBatch<arrow::UInt64Type>({ "key" }, std::vector<ui64>{ 1, 2, 3 }), { 1 }, TxId);
+    }
+
+    void CommitRow() {
+        TShardWriter writer(Runtime, TTestTxConfig::TxTablet0, TableId, LockId + 1);
+        auto batch = MakeTestBatch<arrow::UInt64Type>({ "key" }, std::vector<ui64>{ 1 });
+        UNIT_ASSERT_VALUES_EQUAL(writer.Write(batch, { 1 }, TxId), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+        PlanCommit(Runtime, Sender, writer.StartCommit(TxId), TxId);
+    }
+
+    void SendInsert(ui64 lockId, std::optional<ui64> readStep = std::nullopt) {
+        auto write = std::make_unique<NEvents::TDataEvents::TEvWrite>(TxId + 1, NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE);
+        if (lockId) {
+            write->SetLockId(lockId, 1);
+        }
+        if (readStep) {
+            write->Record.MutableMvccSnapshot()->SetStep(*readStep);
+            write->Record.MutableMvccSnapshot()->SetTxId(Max<ui64>());
+        }
+        auto batch = MakeTestBatch<arrow::UInt64Type>({ "key" }, std::vector<ui64>{ 1 });
+        NEvWrite::TPayloadWriter<NEvents::TDataEvents::TEvWrite> payload(*write);
+        const auto index = payload.AddDataToPayload(NArrow::SerializeBatchNoCompression(batch));
+        write->AddOperation(
+            NKikimrDataEvents::TEvWrite::TOperation::OPERATION_INSERT, { 0, TableId, 1 }, { 1 }, index, NKikimrDataEvents::FORMAT_ARROW);
+        ForwardToTablet(Runtime, TTestTxConfig::TxTablet0, Sender, write.release());
+    }
+
+    void WaitForInsertError(NKikimrDataEvents::TEvWriteResult::EStatus status) {
+        const auto result = Runtime.GrabEdgeEvent<NEvents::TDataEvents::TEvWriteResult>(Sender, Timeout);
+        UNIT_ASSERT(result);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), status);
+    }
+
+    void WaitForWriteCleanup() {
+        const auto& operations = Shard().GetOperationsManager();
+        const auto pathId = *Shard().GetTablesManager().ResolveInternalPathId(TSchemeShardLocalPathId::FromRawValue(TableId), false);
+        Runtime.WaitFor("failed write released its lock", [&] {
+            return operations.GetLockIdsOfNotProposedTransactions().empty();
+        }, Timeout);
+        UNIT_ASSERT(!operations.HasWriteOperations(pathId));
+        UNIT_ASSERT(!operations.HasReadLocks(pathId));
     }
 
     void NotifyTransactionGone() {
@@ -151,6 +194,38 @@ private:
 }   // namespace
 
 Y_UNIT_TEST_SUITE(TColumnShardNotProposedTransactions) {
+    Y_UNIT_TEST(RollbackWhileInternalScanWaitsForSnapshot) {
+        TShardFixture shard;
+        const auto step = shard.Shard().GetSnapshotOrdering().GetMaxObservedStep() + 1;
+        shard.SendInsert(LockId, step);
+        shard.Runtime.WaitFor("internal scan waiting for its snapshot", [&] {
+            return shard.Shard().GetTabletCounters().GetValue(COUNTER_SCANS_WAITING_SNAPSHOT) == 1;
+        }, Timeout);
+
+        UNIT_ASSERT_VALUES_EQUAL(shard.Writer.Abort(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+        AdvanceMediatorTime(shard.Runtime, shard.Sender, step);
+        shard.WaitForInsertError(NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN);
+        shard.WaitForWriteCleanup();
+    }
+
+    Y_UNIT_TEST(RollbackAfterFailedInsertReleasesLock) {
+        TShardFixture shard;
+        shard.CommitRow();
+        shard.SendInsert(LockId);
+        shard.WaitForInsertError(NKikimrDataEvents::TEvWriteResult::STATUS_CONSTRAINT_VIOLATION);
+        UNIT_ASSERT(!shard.Shard().GetOperationsManager().GetLockVerified(LockId).NeedsAborting());
+        UNIT_ASSERT_VALUES_EQUAL(shard.Writer.Abort(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+        shard.WaitForWriteCleanup();
+    }
+
+    Y_UNIT_TEST(FailedNoTxInsertReleasesLock) {
+        TShardFixture shard;
+        shard.CommitRow();
+        shard.SendInsert(/*lockId=*/0);
+        shard.WaitForInsertError(NKikimrDataEvents::TEvWriteResult::STATUS_CONSTRAINT_VIOLATION);
+        shard.WaitForWriteCleanup();
+    }
+
     Y_UNIT_TEST(AbortedOnRestart) {
         TShardFixture shard;
         Y_UNUSED(shard.WriteUnderLock());

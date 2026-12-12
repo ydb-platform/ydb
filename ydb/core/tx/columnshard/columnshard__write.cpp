@@ -149,6 +149,7 @@ void TColumnShard::Handle(TEvPrivate::TEvWriteBlobsResult::TPtr& ev, const TActo
         ctx.Send(writeMeta.GetSource(), result.release(), 0, operation->GetCookie());
         Counters.GetCSCounters().OnFailedWriteResponse(EWriteFailReason::PutBlob);
         wBuffer.RemoveData(aggr, StoragesManager->GetInsertOperator());
+        FinishFailedWrite(*operation);
     }
     YDB_LOG_VERIFY(wBuffer.IsEmpty());
 }
@@ -650,7 +651,6 @@ void TColumnShard::FailStartedWrite(const NOlap::TEvPassWriteGate& batch, const 
     const NEvWrite::TWriteData& writeData = batch.GetWriteData();
     const NEvWrite::TWriteMeta& writeMeta = writeData.GetWriteMeta();
     const TWriteOperation::TPtr operation = OperationsManager->GetOperationVerified((TOperationWriteId)writeMeta.GetWriteId());
-    OperationsManager->SetOperationFinished(operation->GetWriteId());
     Counters.GetWritesMonitor()->OnFinishWrite(writeData.GetSize(), 1);
     TrackWriteFailed(writeMeta, "wait_loaded_portions", ToString(status), reason);
     writeMeta.OnStage(NEvWrite::EWriteStage::Replied);
@@ -658,11 +658,15 @@ void TColumnShard::FailStartedWrite(const NOlap::TEvPassWriteGate& batch, const 
         NEvents::TDataEvents::TEvWriteResult::BuildError(TabletID(), operation->GetLockId(), status, reason).release(), 0,
         operation->GetCookie());
     writeMeta.OnStage(NEvWrite::EWriteStage::Aborted);
-    // only an ephemeral lock is ours to drop; a pending abort of a transaction waits for its operations to finish, as after a landed write
-    if (operation->GetBehaviour() == EOperationBehaviour::NoTxWrite) {
-        TransactionToAbort(operation->GetLockId());
+    FinishFailedWrite(*operation);
+}
+
+void TColumnShard::FinishFailedWrite(const TWriteOperation& operation) {
+    OperationsManager->SetOperationFinished(operation.GetWriteId());
+    if (operation.GetBehaviour() == EOperationBehaviour::NoTxWrite) {
+        TransactionToAbort(operation.GetLockId());
     } else {
-        MaybeAbortTransaction(operation->GetLockId());
+        MaybeAbortTransaction(operation.GetLockId());
     }
 }
 

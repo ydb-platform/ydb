@@ -20,13 +20,14 @@ bool CanEvaluateDefaultAtCompileTime(const TExprNode& expression);
 bool CheckDefaultExpressionPragmas(TStringBuf prefix, const NSQLTranslation::TTranslationSettings& settings,
     TPositionHandle pos, TExprContext& ctx);
 
-// Checks a new DEFAULT definition and compiles it into `(lambda '(row) <expr>)`.
+// Compiles the raw body of a new DEFAULT into `(lambda '(row) <expr>)`.
 // The lambda argument is an unused empty struct: a DEFAULT expression cannot reference columns.
-TExprNode::TPtr CompileDefaultExpr(const TString& sqlText, ui32 exprTextVersion, const TString& columnName, TExprContext& ctx,
+TExprNode::TPtr CompileDefaultExpr(const TString& expression, ui32 exprTextVersion, const TString& columnName, TExprContext& ctx,
     const TColumnExpressionSql& sql);
 
-bool ValidateDefaultColumnLambda(const TString& columnName, const TTypeAnnotationNode& columnType,
-    TExprNode::TPtr& lambda, TExprContext& ctx, TTypeAnnotationContext& types, bool disablePgCompatibility);
+bool ValidateDefaultColumnDefinition(const TString& expression, ui32 exprTextVersion, const TString& columnName,
+    const TTypeAnnotationNode& columnType, TExprContext& ctx, const TColumnExpressionSql& sql,
+    TTypeAnnotationContext& types, bool disablePgCompatibility);
 
 // Compiles previously accepted DEFAULT expressions in columnNames order, without checking DDL rules.
 TMaybe<TVector<TExprNode::TPtr>> CompileStoredDefaultExprs(TConstArrayRef<TString> expressions, ui32 exprTextVersion, TConstArrayRef<TString> columnNames, TExprContext& ctx,

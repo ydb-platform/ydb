@@ -102,8 +102,7 @@ bool ValidateColumnExpression(NKikimrSchemeOp::TColumnDescription& column, const
     const auto version = expression.GetExprTextVersion();
 
     if (expression.GetWritable()) {
-        auto compiled = CompileStoredDefaultExprs({&text, 1}, version, {&name, 1}, ctx, sql);
-        return compiled && ValidateDefaultColumnLambda(name, type, compiled->front(), ctx, validation.Types, validation.DisablePgCompatibility);
+        return ValidateDefaultColumnDefinition(text, version, name, type, ctx, sql, validation.Types, validation.DisablePgCompatibility);
     }
 
     const auto compiled = ValidateGeneratedColumn({name, text, &type, version}, sql, validation, ctx);

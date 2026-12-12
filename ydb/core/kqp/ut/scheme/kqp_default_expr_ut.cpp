@@ -947,7 +947,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         addExpression("default_value", "Uint64", "NullIf(RandomNumber(1), 0ul)", true, true);
         addExpression("stored_value", "Uint64", "key + 1ul", false, true);
         addExpression("virtual_value", "Uint64", "key + 2ul", false, false);
-        addExpression("legacy_value", "String", "CurrentLanguageVersion() || CAST(RandomNumber(1) * 0ul AS String)", true, true);
+        addExpression("lambda_value", "Uint64", "(($x) -> { RETURN $x + 1ul; })(RandomNumber(1)) -- comment", true, true);
 
         const auto validate = [&](bool delayResponse = false) {
             if (delayResponse) {
@@ -970,12 +970,32 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             UNIT_ASSERT_VALUES_EQUAL(expression.GetDependencyColumnNames(0), "key");
         }
 
-        addExpression("invalid_default", "Uint64", "ListLength(RandomNumber(2))", true, true);
-        UNIT_ASSERT_STRING_CONTAINS(validate()->Get()->Record.GetError(), "Expected (optional) list or dict type");
-        auto& invalid = *schema.MutableColumns(5);
-        invalid.SetNotNull(true);
-        invalid.MutableDefaultFromExpression()->SetExprText("IF(RandomNumber(1) = 0ul, 1ul, NULL)");
-        UNIT_ASSERT_STRING_CONTAINS(validate()->Get()->Record.GetError(), "expression can evaluate to NULL");
+        auto& column = *schema.MutableColumns(1);
+        auto& definition = *column.MutableDefaultFromExpression();
+        const auto rejects = [&](const TString& text, TStringBuf issue) {
+            definition.SetExprText(text);
+            const auto response = validate();
+            const auto& result = response->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), Ydb::StatusIds::BAD_REQUEST, result.GetError());
+            UNIT_ASSERT(!result.HasSchema());
+            UNIT_ASSERT_STRING_CONTAINS(result.GetError(), issue);
+        };
+
+        rejects("RandomNumber(1);", "DEFAULT expression of column default_value must be a single scalar expression");
+        rejects("1ul FROM (SELECT 1 AS n) AS source", "DEFAULT expression of column default_value must be a single scalar expression");
+        rejects("(SELECT 1ul)", "uses a subquery");
+        rejects("ListLength(RandomNumber(2))", "Expected (optional) list or dict type");
+
+        column.SetType("String");
+        rejects("CurrentLanguageVersion() || CAST(RandomNumber(1) * 0ul AS String)", "uses CurrentLanguageVersion");
+        rejects("RandomNumber(1)", "type mismatch");
+
+        column.SetType("Uint64");
+        column.SetNotNull(true);
+        rejects("IF(RandomNumber(1) = 0ul, 1ul, NULL)", "expression can evaluate to NULL");
+
+        definition.SetExprTextVersion(2);
+        rejects("RandomNumber(1)", "unsupported expression text version 2");
     }
 
     Y_UNIT_TEST(ColumnExpressionValidationSharesCompileLimit) {

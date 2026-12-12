@@ -183,6 +183,53 @@ Y_UNIT_TEST_SUITE(GeneratedColumnCompiler) {
         UNIT_ASSERT_VALUES_EQUAL(stored->front().Lambda->Tail().ChildrenSize(), 2);
     }
 
+    Y_UNIT_TEST_F(DefaultDefinitionRequiresOneExpression, TFixture) {
+        const TVector<TString> invalid = {
+            "1;", "1, 2", "1 AS value", "1 FROM (SELECT 1 AS n) AS source", "1)", "1 UNION ALL SELECT 2", "1 /* unclosed comment",
+        };
+        for (const auto& expression : invalid) {
+            TExprContext ctx;
+            const auto lambda = CompileDefaultExpr(expression, 1, "score", ctx, Sql);
+            UNIT_ASSERT_C(!lambda, expression);
+            UNIT_ASSERT_STRING_CONTAINS(ctx.IssueManager.GetIssues().ToString(), "DEFAULT expression of column score");
+        }
+
+        const TVector<TString> valid = {"(1, 2)", "1 -- comment", "'text; still a string'", "(($x) -> { RETURN $x + 1; })(2)"};
+        for (const auto& expression : valid) {
+            TExprContext ctx;
+            const auto lambda = CompileDefaultExpr(expression, 1, "score", ctx, Sql);
+            UNIT_ASSERT_C(lambda, ctx.IssueManager.GetIssues().ToString());
+        }
+    }
+
+    Y_UNIT_TEST_F(DefaultDefinitionRespectsAnsiLexer, TFixture) {
+        Sql.Settings.AnsiLexer = true;
+        const auto lambda = CompileDefaultExpr("/* α /* nested */ comment */ 'it''s a string;' -- comment", 1, "score", Ctx, Sql);
+        UNIT_ASSERT_C(lambda, Ctx.IssueManager.GetIssues().ToString());
+    }
+
+    Y_UNIT_TEST_F(DefaultDefinitionRejectsOutOfRowDependencies, TFixture) {
+        Sql.Settings.LangVer = MakeLangVersion(2025, 4);
+        const TVector<std::pair<TString, TStringBuf>> invalid = {
+            {"(SELECT 1ul)", "uses a subquery"},
+            {"CurrentLanguageVersion() || CAST(RandomNumber(1) * 0ul AS String)", "uses CurrentLanguageVersion"},
+        };
+        for (const auto& [expression, issue] : invalid) {
+            TExprContext ctx;
+            UNIT_ASSERT(!CompileDefaultExpr(expression, 1, "score", ctx, Sql));
+            UNIT_ASSERT_STRING_CONTAINS(ctx.IssueManager.GetIssues().ToString(), issue);
+        }
+    }
+
+    Y_UNIT_TEST_F(DefaultDefinitionValidatesTargetType, TFixture) {
+        const auto* optionalInt = Ctx.MakeType<TOptionalExprType>(IntType);
+        UNIT_ASSERT_C(ValidateDefaultColumnDefinition("CAST(1 AS Int16)", 1, "score", *optionalInt, Ctx, Sql, Types, false),
+            Ctx.IssueManager.GetIssues().ToString());
+
+        UNIT_ASSERT(!ValidateDefaultColumnDefinition("IF(1 = 2, 1, NULL)", 1, "score", *IntType, Ctx, Sql, Types, false));
+        UNIT_ASSERT_STRING_CONTAINS(Ctx.IssueManager.GetIssues().ToString(), "expression can evaluate to NULL");
+    }
+
     Y_UNIT_TEST_F(StoredDefaultRequiresOneOuterProjection, TFixture) {
         const TVector<TString> names = {"score"};
         const TVector<TString> tuple = {"AsTuple(1, 2)"};

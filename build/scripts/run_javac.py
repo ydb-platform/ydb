@@ -7,9 +7,6 @@ import re
 # Explicitly enable local imports
 # Don't forget to add imported scripts to inputs of the calling command!
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
-import build_java_with_error_prone2 as java_error_prone  # noqa: E402
-import setup_java_tmpdir as java_tmpdir  # noqa: E402
-import javac_daemon_client as jdc  # noqa: E402
 
 COLD_C1_FLAG = '-J-XX:TieredStopAtLevel=1'
 
@@ -18,6 +15,7 @@ def parse_args(args=None):
     parser = optparse.OptionParser()
     parser.disable_interspersed_args()
     parser.add_option('--sources-list')
+    parser.add_option('--classpath-jar', help='build from trailing --classpath-entries arguments if sources exist')
     parser.add_option('--cold-c1-max-files', type='int')
     parser.add_option('--cold-c1-force', default=False, action='store_true')
     parser.add_option('--error-prone')
@@ -101,14 +99,6 @@ def cold_jvm_args(cmd, source_count, max_files, force=False):
 def main():
     opts, cmd = parse_args()
 
-    if opts.with_setup_java_tmpdir:
-        cmd = java_tmpdir.fix_tmpdir(cmd)
-
-    if opts.error_prone:
-        cmd = java_error_prone.add_error_prone_to_cmd(
-            opts.error_prone, cmd, read_cplst_files(opts.error_prone_plugin_cplst)
-        )
-
     with open(opts.sources_list) as f:
         input_files = f.read().strip().split()
 
@@ -139,11 +129,33 @@ def main():
             sys.stderr.write('No files to compile, javac is not launched.\n')
 
     else:
+        if opts.classpath_jar:
+            from make_manifest_from_bf import write_classpath_jar
+            from process_command_files import iter_args
+
+            # Expand only the classpath response file, not javac's @sources.
+            entries_idx = cmd.index('--classpath-entries')
+            write_classpath_jar(opts.classpath_jar, iter_args(cmd[entries_idx + 1 :]))
+            cmd = cmd[:entries_idx]
+
+        if opts.with_setup_java_tmpdir:
+            from setup_java_tmpdir import fix_tmpdir
+
+            cmd = fix_tmpdir(cmd)
+
+        if opts.error_prone:
+            from build_java_with_error_prone2 import add_error_prone_to_cmd
+
+            cmd = add_error_prone_to_cmd(opts.error_prone, cmd, read_cplst_files(opts.error_prone_plugin_cplst))
+
         fallback_jvm_args = (
             []
             if opts.kotlin
             else cold_jvm_args(cmd, len(input_files), opts.cold_c1_max_files, force=opts.cold_c1_force)
         )
+
+        import javac_daemon_client as jdc
+
         # cmd[0] is either the javac binary (plain javac) or the java binary (kotlin).
         if jdc.is_enabled() and not opts.error_prone:
             if opts.kotlin:

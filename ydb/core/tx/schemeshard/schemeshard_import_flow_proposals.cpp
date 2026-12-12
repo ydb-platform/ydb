@@ -651,45 +651,39 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateChangefeedPropose(
         cdcStream.SetRetentionPeriodSeconds(topic.retention_period().seconds());
     }
 
-    auto tableDesc = GetTableDescription(ss, dstPath->PathId);
-    Y_ABORT_UNLESS(!tableDesc.GetKeyColumnIds().empty());
-    const auto& keyId = tableDesc.GetKeyColumnIds()[0];
-    bool isPartitioningAvailable = false;
-
-    // Explicit specification of the number of partitions when creating CDC
-    // is possible only if the first component of the primary key
-    // of the source table is Uint32 or Uint64
-    for (const auto& column : tableDesc.GetColumns()) {
-        if (column.GetId() == keyId) {
-            isPartitioningAvailable = column.GetType() == "Uint32" || column.GetType() == "Uint64";
-            break;
-        }
-    }
-
     if (topic.has_partitioning_settings()) {
-        if (isPartitioningAvailable) {
-            i64 minActivePartitions =
-                topic.partitioning_settings().min_active_partitions();
+        const auto& settings = topic.partitioning_settings();
+        const bool topicAutoPartitioning = settings.has_auto_partitioning_settings()
+            && settings.auto_partitioning_settings().strategy() != Ydb::Topic::AUTO_PARTITIONING_STRATEGY_DISABLED;
+        const i64 minActivePartitions = settings.min_active_partitions();
+        const bool restoreHashPartitioning = minActivePartitions != 0
+            && !topicAutoPartitioning
+            && cdcStreamDescription.GetFormat() != NKikimrSchemeOp::ECdcStreamFormatProto;
+
+        const auto& table = *ss->Tables.at(dstPath->PathId);
+        Y_ABORT_UNLESS(!table.KeyColumnIds.empty());
+        const auto keyType = table.Columns.at(table.KeyColumnIds.front()).PType.GetTypeId();
+        if (restoreHashPartitioning || keyType == NScheme::NTypeIds::Uint32 || keyType == NScheme::NTypeIds::Uint64) {
             if (minActivePartitions < 0) {
                 error = "minActivePartitions must be >= 0";
                 return nullptr;
-            } else if (minActivePartitions == 0) {
-                minActivePartitions = 1;
             }
             if (minActivePartitions > Max<ui32>()) {
                 // Internal fields are uint32, a larger value would silently truncate.
                 error = TStringBuilder() << "min_active_partitions must not exceed " << Max<ui32>();
                 return nullptr;
             }
-            cdcStream.SetTopicPartitions(minActivePartitions);
+            if (restoreHashPartitioning) {
+                cdcStream.SetRestoredTopicPartitionCount(minActivePartitions);
+            } else {
+                cdcStream.SetTopicPartitions(std::max<i64>(minActivePartitions, 1));
+            }
         }
 
-        if (topic.partitioning_settings().has_auto_partitioning_settings()) {
-            auto& partitioningSettings = topic.partitioning_settings().auto_partitioning_settings();
-            cdcStream.SetTopicAutoPartitioning(partitioningSettings.strategy() != ::Ydb::Topic::AutoPartitioningStrategy::AUTO_PARTITIONING_STRATEGY_DISABLED);
+        if (settings.has_auto_partitioning_settings()) {
+            cdcStream.SetTopicAutoPartitioning(topicAutoPartitioning);
 
-            i64 maxActivePartitions =
-                topic.partitioning_settings().max_active_partitions();
+            i64 maxActivePartitions = settings.max_active_partitions();
             if (maxActivePartitions < 0) {
                 error = "maxActivePartitions must be >= 0";
                 return nullptr;
@@ -698,7 +692,7 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateChangefeedPropose(
                 // below the requested min. The effective value is
                 // materialized on the wire so older schemeshards keep
                 // accepting the request during a rolling upgrade.
-                maxActivePartitions = std::max<i64>(cdcStream.GetTopicPartitions(), 50);
+                maxActivePartitions = std::max({cdcStream.GetTopicPartitions(), cdcStream.GetRestoredTopicPartitionCount(), 50u});
             }
             if (maxActivePartitions > Max<ui32>()) {
                 // Internal fields are uint32, a larger value would silently truncate.

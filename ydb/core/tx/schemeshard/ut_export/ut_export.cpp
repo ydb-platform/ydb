@@ -5667,6 +5667,88 @@ state: STATE_ENABLED
         gen.Check();
     }
 
+    Y_UNIT_TEST_TWIN(RestoreStaticChangefeedPartitionCount, utf8Key) {
+        Env();
+        auto& flags = Runtime().GetAppData().FeatureFlags;
+        flags.SetEnableChangefeedsExport(true);
+        flags.SetEnableChangefeedsImport(true);
+
+        ui64 txId = 100;
+        TStringBuilder table;
+        table << Sprintf(R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "%s" }
+            KeyColumnNames: ["key"]
+            PartitionConfig {
+                PartitioningPolicy { MinPartitionsCount: 5 }
+            }
+        )", utf8Key ? "Utf8" : "Int64");
+        for (ui32 i = 1; i < 15; ++i) {
+            table << Sprintf(R"(SplitBoundary { KeyPrefix { Tuple { Optional { %s } } } })",
+                (utf8Key ? Sprintf(R"(Text: "%02u")", i) : Sprintf("Int64: %u", i)).c_str());
+        }
+        TestCreateTable(Runtime(), ++txId, "/MyRoot", table);
+        Env().TestWaitNotification(Runtime(), txId);
+        TestCreateCdcStream(Runtime(), ++txId, "/MyRoot", R"(
+            TableName: "Table"
+            StreamDescription {
+                Name: "feed"
+                Mode: ECdcStreamModeUpdate
+                Format: ECdcStreamFormatJson
+                State: ECdcStreamStateReady
+            }
+        )");
+        Env().TestWaitNotification(Runtime(), txId);
+
+        const auto shards = GetTableShards(Runtime(), TTestTxConfig::SchemeShard, "/MyRoot/Table");
+        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 15);
+        NKikimrSchemeOp::TSplitMergeTablePartitions merge;
+        for (ui32 i = 0; i < 11; ++i) {
+            merge.AddSourceTabletId(shards[i]);
+        }
+        TestSplitTable(Runtime(), ++txId, "/MyRoot/Table", merge.DebugString());
+        Env().TestWaitNotification(Runtime(), txId);
+        UNIT_ASSERT_VALUES_EQUAL(GetTableShards(Runtime(), TTestTxConfig::SchemeShard, "/MyRoot/Table").size(), 5);
+
+        TestExport(Runtime(), ++txId, "/MyRoot", Sprintf(R"(
+            ExportToS3Settings {
+                endpoint: "localhost:%d"
+                scheme: HTTP
+                items { source_path: "/MyRoot/Table" destination_prefix: "Backup" }
+            }
+        )", S3Port()));
+        Env().TestWaitNotification(Runtime(), txId);
+        TestGetExport(Runtime(), txId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+
+        Ydb::Topic::DescribeTopicResult exportedTopic;
+        const auto content = GetS3FileContent("/Backup/feed/topic_description.pb");
+        UNIT_ASSERT_C(google::protobuf::TextFormat::ParseFromString(content, &exportedTopic), content);
+        const auto& partitioning = exportedTopic.partitioning_settings();
+        UNIT_ASSERT_VALUES_EQUAL(partitioning.min_active_partitions(), 15);
+        UNIT_ASSERT_VALUES_EQUAL(partitioning.auto_partitioning_settings().strategy(),
+            Ydb::Topic::AUTO_PARTITIONING_STRATEGY_DISABLED);
+
+        TestImport(Runtime(), ++txId, "/MyRoot", Sprintf(R"(
+            ImportFromS3Settings {
+                endpoint: "localhost:%d"
+                scheme: HTTP
+                items { source_prefix: "Backup" destination_path: "/MyRoot/Restored" }
+            }
+        )", S3Port()));
+        Env().TestWaitNotification(Runtime(), txId);
+        TestGetImport(Runtime(), txId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+
+        UNIT_ASSERT_VALUES_EQUAL(GetTableShards(Runtime(), TTestTxConfig::SchemeShard, "/MyRoot/Restored").size(), 5);
+        const auto restored = DescribePrivatePath(Runtime(), "/MyRoot/Restored/feed/streamImpl", true);
+        const auto& topic = restored.GetPathDescription().GetPersQueueGroup();
+        UNIT_ASSERT_VALUES_EQUAL(topic.GetTotalGroupCount(), 15);
+        UNIT_ASSERT_VALUES_EQUAL(topic.GetPartitions().size(), 15);
+        const auto& config = topic.GetPQTabletConfig();
+        UNIT_ASSERT(!config.HasPartitionStrategy());
+        UNIT_ASSERT_VALUES_EQUAL(config.PartitionKeySchemaSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(config.GetPartitionKeySchema(0).GetTypeId(), NScheme::NTypeIds::String);
+    }
+
     Y_UNIT_TEST(SourceDatabaseRecordedForRowTable) {
         auto request = Sprintf(R"(
             ExportToS3Settings {

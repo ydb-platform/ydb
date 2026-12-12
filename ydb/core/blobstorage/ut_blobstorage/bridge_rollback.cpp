@@ -962,8 +962,14 @@ Y_UNIT_TEST_SUITE(BridgeRollback) {
             env.StopNode(nodeId);
         }
         env.ConfiguredNodeCount = 9;
-        res = DropPileFromConfig(env, "pile_2");
-        UNIT_ASSERT_EQUAL_C(res.GetStatus(), TResult::OK, res.GetErrorReason());
+        // Surviving nodes may need to rebind before they can report their bridge capabilities.
+        WaitUntil(env, [&] {
+            res = DropPileFromConfig(env, "pile_2");
+            UNIT_ASSERT_C(res.GetStatus() == TResult::OK || (res.GetStatus() == TResult::ERROR &&
+                res.GetErrorReason().StartsWith("Some static nodes did not report their BridgeConfig, "
+                    "they must be running and connected NodeIds#")), res.ShortDebugString());
+            return res.GetStatus() == TResult::OK;
+        }, "pile removed from main config", [&] { return res.ShortDebugString(); });
         env.Sim(TDuration::Seconds(10));
         UNIT_ASSERT_VALUES_EQUAL(GetPileStates(QueryStorageConfig(env)), "pile_1:SYNCHRONIZED");
         UNIT_ASSERT_VALUES_EQUAL(env.Runtime->GetAppDataBridgeConfig().PilesSize(), 2);

@@ -42,7 +42,12 @@ class StreamingTestBase:
         os.environ["YDB_TEST_DEFAULT_CHECKPOINTING_PERIOD_MS"] = "200"
         os.environ["YDB_TEST_LEASE_DURATION_SEC"] = "15"
         yield from super().setup_cluster(
-            disabled_feature_flags=["enable_drain_on_shutdown"],
+            # 26.4 DataShards omit CreatedOn, which 27.1 KQP requires with WriteSeqNums.
+            # Keep this protocol disabled while checking streaming compatibility.
+            disabled_feature_flags=[
+                "enable_drain_on_shutdown",
+                "enable_data_shard_uncommitted_write_seq_num",
+            ],
             extra_feature_flags=extra_feature_flags,
             additional_log_configs={
                 'KQP_COMPUTE': LogLevels.TRACE,

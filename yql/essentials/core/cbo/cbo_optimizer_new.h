@@ -217,6 +217,17 @@ struct TOptimizerHints {
 struct IProviderContext {
     virtual ~IProviderContext() = default;
 
+    // Providers may limit logical join orders when statistics are insufficient.
+    // This is separate from the availability of physical join algorithms.
+    virtual bool IsJoinOrderApplicable(
+        const std::shared_ptr<IBaseOptimizerNode>&,
+        const std::shared_ptr<IBaseOptimizerNode>&,
+        const TVector<NDq::TJoinColumn>&,
+        const TVector<NDq::TJoinColumn>&,
+        EJoinKind) const {
+        return true;
+    }
+
     virtual double ComputeJoinCost(
         const TOptimizerStatistics& leftStats,
         const TOptimizerStatistics& rightStats,

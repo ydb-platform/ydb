@@ -6,6 +6,7 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/driver/driver.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/config/config.h>
 
+#include <ydb/core/base/iam_config.h>
 #include <ydb/core/base/location.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/driver_lib/run/config.h>
@@ -1368,6 +1369,12 @@ public:
         Option("incrhuge-file", TCfg::TIncrHugeConfigFieldTag{});
         Option("alloc-file", TCfg::TAllocatorConfigFieldTag{});
         Option("fq-file", TCfg::TFederatedQueryConfigFieldTag{});
+        if (AppConfig.GetAuthConfig().GetTokenManager().HasIamDelegation() &&
+            !AppConfig.HasReplicationConfig() && BaseConfig.HasReplicationConfig())
+        {
+            NIamDelegation::ApplyIamServiceControlDefaults(BaseConfig.GetReplicationConfig(),
+                *AppConfig.MutableAuthConfig()->MutableTokenManager()->MutableIamDelegation());
+        }
         Option(nullptr, TCfg::TTracingConfigFieldTag{});
         Option(nullptr, TCfg::TFailureInjectionConfigFieldTag{});
 

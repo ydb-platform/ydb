@@ -210,6 +210,37 @@ std::unique_ptr<NConfig::IEnv> GetEnvMock(const TString& hostName = "localhost",
 
 } // namespace
 
+Y_UNIT_TEST_SUITE(IamDelegationConfig) {
+    Y_UNIT_TEST(PositionalReplicationSuppliesMissingTokenManagerSettings) {
+        auto proto = CreateConfigFile(R"(
+            DomainsConfig { Domain { DomainId: 1 Name: "Root" } }
+            ChannelProfileConfig {}
+            AuthConfig { TokenManager { IamDelegation {
+                ServiceControlEndpoint: "control:443"
+                ServiceId: "explicit-service"
+                SystemTokenName: "system-token"
+            } } }
+            ReplicationConfig { IamServiceControl {
+                Endpoint: "mint:443"
+                ServiceId: "replication-service"
+                MicroserviceId: "replication-microservice"
+                ResourceType: "resource-manager.cloud"
+                EnableSsl: false
+            } }
+        )");
+        const auto config = TransformConfig({"server", "--node", "1", proto.Name()}, GetEnvMock());
+        const auto& iam = config.GetAuthConfig().GetTokenManager().GetIamDelegation();
+        UNIT_ASSERT_VALUES_EQUAL(iam.GetServiceId(), "explicit-service");
+        UNIT_ASSERT_VALUES_EQUAL(iam.GetMicroserviceId(), "replication-microservice");
+        UNIT_ASSERT_VALUES_EQUAL(iam.GetResourceType(), "resource-manager.cloud");
+        UNIT_ASSERT_VALUES_EQUAL(iam.GetTokenServiceEndpoint(), "mint:443");
+        UNIT_ASSERT_VALUES_EQUAL(iam.GetServiceControlEndpoint(), "control:443");
+        UNIT_ASSERT_VALUES_EQUAL(iam.GetSystemTokenName(), "system-token");
+        UNIT_ASSERT(iam.GetEnableSsl());
+        UNIT_ASSERT(!config.HasReplicationConfig());
+    }
+}
+
 Y_UNIT_TEST_SUITE(InitStructuredErrors) {
     Y_UNIT_TEST(ParseSeedNodesReportsMissingFileError) {
         TTempFileHandle configFile = CreateConfigFile("this content is never parsed");

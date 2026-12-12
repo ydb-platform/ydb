@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ydb/public/api/client/yc_private/iam/operation_service.grpc.pb.h>
+#include <google/protobuf/empty.pb.h>
 
 #include <util/generic/hash.h>
 #include <util/system/mutex.h>
@@ -30,6 +31,8 @@ public:
                 if (!OperationError.empty()) {
                     response->mutable_error()->set_code(grpc::StatusCode::PERMISSION_DENIED);
                     response->mutable_error()->set_message(OperationError);
+                } else {
+                    response->mutable_response()->PackFrom(google::protobuf::Empty{});
                 }
             } else {
                 response->set_done(false);

@@ -25,6 +25,7 @@ Many application functions that on the one hand are too specific to become part 
 * [SimplePg](simple_pg.md)
 * [String](string.md)
 * [Unicode](unicode.md)
+* [Uuid](uuid.md)
 * [Url](url.md)
 * [Yson](yson.md)
 

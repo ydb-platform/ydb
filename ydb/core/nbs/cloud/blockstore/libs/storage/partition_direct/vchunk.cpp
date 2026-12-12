@@ -567,7 +567,18 @@ void TVChunk::OnCopyProgress(ui64 totalBytes)
 void TVChunk::UpdateDirtyMap(const TDBGRestoreResponse& response)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
-    if (Stopped || HasError(response.Error)) {
+    if (Stopped) {
+        return;
+    }
+    if (HasError(response.Error)) {
+        LOG_ERROR(
+            *ActorSystem,
+            NKikimrServices::NBS_PARTITION,
+            "%s PBuffer restore failed: %s",
+            LogTitle.GetWithTime().c_str(),
+            FormatError(response.Error).Quote().c_str());
+        // Wake pending I/O without publishing an incomplete dirty map.
+        DoStop();
         return;
     }
 

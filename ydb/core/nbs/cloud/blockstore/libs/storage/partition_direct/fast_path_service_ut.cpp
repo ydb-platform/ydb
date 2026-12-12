@@ -185,11 +185,12 @@ class TStoppingDirectBlockGroupMock final: public TDirectBlockGroupMock
 {
 public:
     std::atomic<ui32> StopCalls{0};
+    NThreading::TFuture<void> StopResult = NThreading::MakeFuture();
 
     NThreading::TFuture<void> Stop() override
     {
         ++StopCalls;
-        return TDirectBlockGroupMock::Stop();
+        return StopResult;
     }
 };
 
@@ -476,6 +477,47 @@ Y_UNIT_TEST_SUITE(TFastPathServiceTest)
         UNIT_ASSERT(weakGroup.expired());
     }
 
+    Y_UNIT_TEST_F(
+        ShouldStopWhileCopierWaitsForDDiskConnection,
+        TShutdownFixture)
+    {
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TShutdownTransport>();
+        // With host 0 offline, vchunk 0 promotes host 3 to replace it.
+        constexpr THostIndex targetHost = 3;
+        auto targetConnect = transport->SetPendingConnect(
+            TShutdownTransport::EConnectionType::DDisk,
+            transport->GetDDiskIds()[targetHost]);
+        auto group = MakeDirectBlockGroup(executor, transport);
+        auto service = MakeService(group);
+        service->Run().GetValue(DefaultWaitFutureTimeout);
+
+        RunOnExecutor(
+            executor,
+            [group]
+            {
+                group->SetHostState(0, EHostState::Online, EHostState::Offline);
+                return true;
+            })
+            .GetValue(DefaultWaitFutureTimeout);
+        transport->ReadStarted.GetFuture().GetValue(DefaultWaitFutureTimeout);
+        const auto snapshot = service->GatherVChunkMonSnapshot(0).GetValue(
+            DefaultWaitFutureTimeout);
+        UNIT_ASSERT(
+            snapshot && snapshot->VChunkConfig.GetDDisks().Get(targetHost));
+
+        TShutdownTransport::TEvReadResult read;
+        read.SetStatus(TShutdownTransport::TReplyStatus::OK);
+        transport->ReadResponse.SetValue(std::move(read));
+        DrainExecutor(executor, DefaultWaitFutureTimeout);
+
+        // The copier has data to write, but its target has not connected.
+        // Shutdown must finish before the reply or any retry timer.
+        service->Stop().GetValue(DefaultWaitFutureTimeout);
+        targetConnect.SetValue(TShutdownTransport::MakeConnectResult());
+        DrainExecutor(executor, DefaultWaitFutureTimeout);
+    }
+
     Y_UNIT_TEST_F(ShouldStopWhileDDiskRecoveryReadIsPending, TFixture)
     {
         const auto timeout = TDuration::Seconds(10);
@@ -527,6 +569,25 @@ Y_UNIT_TEST_SUITE(TFastPathServiceTest)
             UNIT_ASSERT_VALUES_EQUAL(1u, directBlockGroup->StopCalls.load());
             DrainExecutor(directBlockGroup->GetExecutor(), timeout);
         }
+    }
+
+    Y_UNIT_TEST_F(ShouldKeepServiceAliveUntilLastGroupStops, TFixture)
+    {
+        const auto timeout = TDuration::Seconds(10);
+        auto service = MakeService(0);
+        service->Run().GetValue(timeout);
+        auto groupStopped = NThreading::NewPromise();
+        Groups.back()->StopResult = groupStopped.GetFuture();
+
+        auto stopped = service->Stop();
+        std::weak_ptr<TFastPathService> weakService = service;
+        service.reset();
+        UNIT_ASSERT(!stopped.IsReady());
+        UNIT_ASSERT(!weakService.expired());
+
+        groupStopped.SetValue();
+        stopped.GetValue(timeout);
+        UNIT_ASSERT(weakService.expired());
     }
 
     Y_UNIT_TEST_F(ShouldNotThrottleCopyRangeWhenDisabled, TFixture)

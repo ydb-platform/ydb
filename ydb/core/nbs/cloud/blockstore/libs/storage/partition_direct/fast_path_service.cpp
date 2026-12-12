@@ -303,29 +303,22 @@ NThreading::TFuture<void> TFastPathService::Stop()
         stopFutures.push_back(stopFuture);
     }
 
-    StopFuture =
-        NThreading::WaitAll(stopFutures)
-            .Apply(
-                [self = shared_from_this()](const NThreading::TFuture<void>& f)
-                {
-                    f.GetValue();
-                    self->OnAllRegionsStopped();
+    // A region may be waiting for a copier whose target DDisk is still
+    // connecting. Stopping its group releases that connection wait.
+    for (const auto& group: DirectBlockGroups) {
+        stopFutures.push_back(group->Stop());
+    }
 
-                    TVector<NThreading::TFuture<void>> groupStops;
-                    groupStops.reserve(self->DirectBlockGroups.size());
-                    for (const auto& group: self->DirectBlockGroups) {
-                        groupStops.push_back(group->Stop());
-                    }
-
-                    return NThreading::WaitAll(groupStops)
-                        .Apply(
-                            [self](const NThreading::TFuture<void>& stopped)
-                            {
-                                Y_UNUSED(self);
-                                stopped.GetValue();
-                            });
-                });
-
+    // Groups and vchunks use raw service pointers. Keep the service alive
+    // until both have finished, even if the partition actor releases it.
+    StopFuture = NThreading::WaitAll(stopFutures)
+                     .Apply(
+                         [self = shared_from_this()](
+                             const NThreading::TFuture<void>& stopped)
+                         {
+                             stopped.GetValue();
+                             self->OnStopped();
+                         });
     return StopFuture;
 }
 
@@ -751,12 +744,12 @@ void TFastPathService::OnRegionStopped(size_t regionIndex)
         regionIndex);
 }
 
-void TFastPathService::OnAllRegionsStopped()
+void TFastPathService::OnStopped()
 {
     LOG_INFO(
         *ActorSystem,
         NKikimrServices::NBS_PARTITION,
-        "%s OnAllRegionsStopped",
+        "%s OnStopped",
         LogTitle.GetWithTime().c_str());
 }
 

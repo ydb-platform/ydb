@@ -6,6 +6,8 @@
 #include "vchunk.h"
 
 #include <ydb/core/nbs/cloud/blockstore/libs/common/constants.h>
+#include <ydb/core/nbs/cloud/blockstore/libs/service/context.h>
+#include <ydb/core/nbs/cloud/blockstore/libs/service/request.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/storage_transport/storage_transport_mock.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/storage_transport/testlib/ic_storage_transport_test_adapter.h>
 
@@ -265,6 +267,65 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
                 [transport] { return transport->RequestedPBufferIds; })
                 .GetValue(WaitTimeout);
         UNIT_ASSERT(requestedAfterStop == expected);
+    }
+
+    Y_UNIT_TEST_F(ShouldRejectLocalIoWhenGroupStopsDuringRestore, TDBGFixture)
+    {
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TStorageTransportMock>();
+        auto listing = NewPromise<TListPersistentBufferResult>();
+        const auto firstBuffer = transport->GetPBufferIds().front();
+        transport->ListResponsesByPBufferId[firstBuffer] = listing.GetFuture();
+
+        auto group = MakeDirectBlockGroup(executor, transport);
+        RunAndGetInitialReady(group).GetValue(WaitTimeout);
+        auto vchunk = StartVChunk(
+            Runtime->GetActorSystem(0),
+            TraceService.get(),
+            DiskDescription,
+            group,
+            *Service,
+            0);
+
+        TString readBuffer(DefaultBlockSize, 'r');
+        TString writeBuffer(DefaultBlockSize, 'w');
+        const auto range = TBlockRange64::WithLength(0, 1);
+        auto readRequest =
+            std::make_shared<TReadBlocksLocalRequest>(TRequestHeaders{
+                .VolumeConfig = VolumeConfig,
+                .RequestId = 1,
+                .Range = range});
+        auto writeRequest =
+            std::make_shared<TWriteBlocksLocalRequest>(TRequestHeaders{
+                .VolumeConfig = VolumeConfig,
+                .RequestId = 2,
+                .Range = range});
+        readRequest->Sglist = MakeSgList(readBuffer);
+        writeRequest->Sglist = MakeSgList(writeBuffer);
+        auto read = vchunk->ReadBlocksLocal(
+            MakeIntrusive<TCallContext>(),
+            std::move(readRequest),
+            CreateTraceId());
+        auto write = vchunk->WriteBlocksLocal(
+            MakeIntrusive<TCallContext>(),
+            std::move(writeRequest),
+            CreateTraceId());
+        DrainExecutor(executor);
+        UNIT_ASSERT(!read.IsReady());
+        UNIT_ASSERT(!write.IsReady());
+
+        group->Stop().GetValue(WaitTimeout);
+        UNIT_ASSERT_VALUES_EQUAL(
+            E_REJECTED,
+            read.GetValue(WaitTimeout).Error.GetCode());
+        UNIT_ASSERT_VALUES_EQUAL(
+            E_REJECTED,
+            write.GetValue(WaitTimeout).Error.GetCode());
+        UNIT_ASSERT(!TBaseFixture::IsDirtyMapReady(*vchunk));
+        vchunk->Stop().GetValue(WaitTimeout);
+
+        listing.SetValue(TStorageTransportMock::MakeListing({}));
+        DrainExecutor(executor);
     }
 
     Y_UNIT_TEST_F(ShouldListFailedHostAgainOnStartup, TDBGFixture)

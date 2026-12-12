@@ -188,7 +188,7 @@ public:
 
 private:
     void OnRegionStopped(size_t regionIndex);
-    void OnAllRegionsStopped();
+    void OnStopped();
 
     void ScheduleDirtyMapDebugPrint();
     void QueryDirtyMapDebugDump();

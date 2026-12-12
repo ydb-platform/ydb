@@ -418,6 +418,11 @@ void TDDiskDataCopier::CompleteWithError()
 
 void TDDiskDataCopier::ScheduleStartCopyRange(TDuration delay)
 {
+    if (State == EState::Stopping) {
+        StartCopyRange();
+        return;
+    }
+
     DirectBlockGroup->Schedule(
         delay,
         [weakSelf = weak_from_this()]()

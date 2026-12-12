@@ -13,7 +13,6 @@ RUN_PROGRAM(
         control_board_proto.h
     OUTPUT_INCLUDES
         ydb/core/protos/tablet.pb.h
-        ydb/core/protos/config.pb.h
     IN
         control_board_proto.h.in
     OUT
@@ -26,7 +25,7 @@ RUN_PROGRAM(
         control_board_proto.cpp
     OUTPUT_INCLUDES
         ydb/core/protos/tablet.pb.h
-        ydb/core/protos/config.pb.h
+        ydb/core/protos/immediate_controls_config.pb.h
         ydb/core/control/lib/generated/control_board_proto.h
     IN
         control_board_proto.cpp.in

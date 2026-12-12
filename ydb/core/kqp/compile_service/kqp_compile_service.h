@@ -9,6 +9,10 @@
 
 #include <optional>
 
+namespace NKikimrConfig {
+    class TQueryServiceConfig;
+} // namespace NKikimrConfig
+
 namespace NKikimr {
 namespace NPathAliasing {
 class TPathNormalizer;

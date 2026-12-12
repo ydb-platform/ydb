@@ -8,6 +8,7 @@
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/kqp/query_data/kqp_prepared_query.h>
 
+#include <ydb/core/protos/config.pb.h>
 #include <ydb/library/yverify_stream/yverify_stream.h>
 
 namespace NKikimr::NWorkloadManager {

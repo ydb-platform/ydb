@@ -12,7 +12,7 @@
 #include <contrib/libs/protobuf/src/google/protobuf/descriptor.pb.h>
 
 #include <ydb/core/protos/tablet.pb.h>
-#include <ydb/core/protos/config.pb.h>
+#include <ydb/core/protos/immediate_controls_config.pb.h>
 
 namespace NKikimr {
 

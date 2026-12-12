@@ -1,7 +1,3 @@
-// EStatus and TEvDescribeSchemeResult are kept apart from flat_tx_scheme.proto
-// (which re-exports them via "import public") so that code which only needs path
-// descriptions (scheme cache, scheme board, ...) does not depend on the full
-// schemeshard protocol and is not rebuilt each time that protocol changes.
 import "ydb/core/protos/flat_scheme_op.proto";
 
 package NKikimrScheme;

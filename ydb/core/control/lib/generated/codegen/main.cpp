@@ -1,4 +1,4 @@
-#include <ydb/core/protos/config.pb.h>
+#include <ydb/core/protos/immediate_controls_config.pb.h>
 #include <ydb/core/protos/tablet.pb.h>
 
 #include <util/generic/maybe.h>

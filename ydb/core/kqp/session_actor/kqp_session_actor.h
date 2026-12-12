@@ -13,6 +13,11 @@
 #include <ydb/core/control/lib/immediate_control_board_wrapper.h>
 #include <ydb/library/actors/core/actorid.h>
 
+namespace NKikimrConfig {
+    class TQueryServiceConfig;
+    class TTliConfig;
+} // namespace NKikimrConfig
+
 namespace NACLib {
     class TUserContext;
 }

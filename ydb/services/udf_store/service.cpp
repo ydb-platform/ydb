@@ -10,6 +10,7 @@
 #include <ydb/core/base/counters.h>
 #include <ydb/core/kqp/common/dynamic_function_registry/dynamic_function_registry.h>
 
+#include <ydb/core/protos/config.pb.h>
 #include <ydb/services/metadata/service.h>
 
 #include <library/cpp/json/json_reader.h>

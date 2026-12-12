@@ -18,6 +18,10 @@
 #include <util/generic/string.h>
 #include <util/string/escape.h>
 
+namespace NKikimrConfig {
+    class TQueryServiceConfig;
+} // namespace NKikimrConfig
+
 namespace NKikimr::NKqp {
 
 struct TSessionShutdownState {

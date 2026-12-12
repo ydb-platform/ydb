@@ -6,7 +6,8 @@ SRCS(
 
 PEERDIR(
     contrib/libs/jinja2cpp
-    ydb/core/protos/config
+    ydb/core/protos/immediate_controls
+    ydb/core/protos/tablet
 )
 
 END()

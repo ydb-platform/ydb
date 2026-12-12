@@ -6658,6 +6658,83 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
         CheckDoneWithCreatingIndexStream(true);
     }
 
+    class TApplyIndexBuildRejector: public TActorBootstrapped<TApplyIndexBuildRejector> {
+    public:
+        static constexpr ui64 Rejected = 26;
+
+        TApplyIndexBuildRejector(const TActorId& pipeCache, const TActorId& notify)
+            : PipeCache(pipeCache)
+            , Notify(notify)
+        {
+        }
+
+        void Bootstrap() {
+            Become(&TThis::StateWork);
+        }
+
+    private:
+        void Handle(TEvPipeCache::TEvForward::TPtr& ev) {
+            if (ev->Get()->Ev->Type() == NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction::EventType) {
+                const auto& record = static_cast<NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction*>(
+                    ev->Get()->Ev.Get())->Record;
+                if (record.TransactionSize() && record.GetTransaction(0).GetApplyIndexBuild().GetForReplication()) {
+                    Send(ev->Sender, new NSchemeShard::TEvSchemeShard::TEvModifySchemeTransactionResult(
+                        NKikimrScheme::StatusPreconditionFailed, record.GetTxId(), ev->Get()->TabletId,
+                        "injected index apply rejection"));
+                    Send(Notify, new TEvents::TEvWakeup(Rejected));
+                    return;
+                }
+            }
+
+            Send(ev->Forward(PipeCache));
+        }
+
+        STFUNC(StateWork) {
+            switch (ev->GetTypeRewrite()) {
+                hFunc(TEvPipeCache::TEvForward, Handle);
+            default:
+                Send(ev->Forward(PipeCache));
+            }
+        }
+
+        const TActorId PipeCache;
+        const TActorId Notify;
+    };
+
+    Y_UNIT_TEST(ShouldFinishDoneWhenSyncIndexApplyIsRejected) {
+        // given
+        TTestEnv env(MakeIndexReplicationFlags());
+        auto& runtime = env.GetRuntime();
+        const auto info = StartReplication(env, 1, "root@builtin", true, false,
+            NKikimrSchemeOp::EIndexTypeGlobal, false);
+        const auto pipeService = MakePipePerNodeCacheID(false);
+        runtime.RegisterService(pipeService, runtime.Register(new TApplyIndexBuildRejector(
+            runtime.GetLocalServiceId(pipeService), env.GetSender())));
+        auto client = CreateTableClient(env);
+        auto session = CreateTableSession(env, client);
+        AddSyncIndex(session, "/Root/table1", "by_value");
+        const auto rejected = runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender(), TDuration::Seconds(120));
+        UNIT_ASSERT_C(rejected, "Replica index apply was not proposed");
+        UNIT_ASSERT_VALUES_EQUAL(rejected->Get()->Tag, TApplyIndexBuildRejector::Rejected);
+        UNIT_ASSERT_C(WaitFor([&] {
+            return DescribeReplication(env, info)->Get()->Record.GetState().HasError();
+        }), DescribeReplication(env, info)->Get()->Record.DebugString());
+        auto done = MakeAlterReplicationRequest(info, 1001);
+        done->Record.MutableSwitchState()->MutableDone()->SetFailoverMode(
+            NKikimrReplication::TReplicationState::TDone::FAILOVER_MODE_FORCE);
+
+        // when
+        const auto result = env.Send<TEvController::TEvAlterReplicationResult>(info.ControllerId, std::move(done));
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), NKikimrReplication::TEvAlterReplicationResult::SUCCESS);
+        AssertEventuallyDone(env, info);
+        UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/replica1").GetPathDescription()
+            .GetTable().TableIndexesSize(), 0);
+        AssertDestinationWritable(env);
+        AddSyncIndex(session, "/Root/replica1", "after_done");
+    }
+
     struct TStartedWorkers {
         TWorkerId Altered;
         TWorkerId Building;

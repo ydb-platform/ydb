@@ -466,6 +466,12 @@ private:
             }
         }
 
+        // Exclusive borders or an inverted interval leave the start after the end;
+        // iterating from there would run past the snapshot.
+        if (startIt > endIt) {
+            startIt = endIt;
+        }
+
         const ui64 batchLimit = std::min(16_MB, static_cast<ui64>(ev->Get()->Record.GetFreeSpace()));
 
         bool firstRecordSent = false;
@@ -578,6 +584,10 @@ private:
         const bool disablePgCompatibility = request.DisablePgCompatibility
             ? *request.DisablePgCompatibility
             : AppData(ctx)->FeatureFlags.GetDisablePgCompatibility();
+        auto attribution = EWarmupAttributionMode::None;
+        if (!request.Split && !request.SplitExpr) {
+            attribution = request.IsWarmupCompilation ? EWarmupAttributionMode::Warmup : EWarmupAttributionMode::Client;
+        }
         auto compileResult = QueryCache->Find(
             request.Uid,
             request.Query,
@@ -589,7 +599,7 @@ private:
             dbCounters,
             ev->Sender,
             ctx,
-            request.IsWarmupCompilation ? EWarmupAttributionMode::Warmup : EWarmupAttributionMode::Client);
+            attribution);
 
         TString revalidateUid;
         if (request.Uid && !compileResult) {
@@ -1209,9 +1219,7 @@ void TKqpQueryCache::AttachReplayMessage(const TString uid, TString replayMessag
         TItem* item = &const_cast<TItem&>(*it);
         DecBytes(item->Value.ReplayMessage.size());
         item->Value.ReplayMessage = replayMessage;
-        auto ts = TInstant::Now();
-        item->Value.LastReplayTime = ts;
-        Snapshot.Touch(uid, ts);
+        item->Value.LastReplayTime = TInstant::Now();
         IncBytes(replayMessage.size());
     }
 }
@@ -1225,7 +1233,6 @@ TString TKqpQueryCache::ReplayMessageByUid(const TString uid, TDuration timeout)
         TInstant now = TInstant::Now();
         if (lastReplayTime + timeout < now) {
             lastReplayTime = now;
-            Snapshot.Touch(uid, now);
             return it->Value.ReplayMessage;
         }
     }
@@ -1243,7 +1250,6 @@ TKqpCompileResult::TConstPtr TKqpQueryCache::FindByUidImpl(const TString& uid, b
             auto ts = TAppData::TimeProvider->Now();
             item->Value.ExpiredAt = ts + Ttl;
             List.Promote(item);
-            Snapshot.Touch(uid, ts);
         }
 
         return item->Value.CompileResult;
@@ -1342,6 +1348,7 @@ void TKqpQueryCache::AccountWarmupHitImpl(
                 AtomicSet(WarmupHasPendingAtomic, 1);
             }
             return;
+        case EWarmupAttributionMode::ClientHitOnly:
         case EWarmupAttributionMode::Client: {
             if (WarmupAccountingIsNoopFast()) {
                 return;
@@ -1399,6 +1406,12 @@ TKqpCompileResult::TConstPtr TKqpQueryCache::Find(
     *counters->CompileQueryCacheSize = SizeImpl();
     *counters->CompileQueryCacheBytes = BytesImpl();
 
+    auto recordHit = [&](const TKqpCompileResult::TConstPtr& result) {
+        Snapshot.Touch(result->Uid, TInstant::Now());
+        counters->ReportQueryCacheHit(dbCounters, true);
+        AccountWarmupHitImpl(result, warmupAttribution, counters);
+    };
+
     if (uid) {
         counters->ReportCompileRequestGet(dbCounters);
 
@@ -1408,13 +1421,11 @@ TKqpCompileResult::TConstPtr TKqpQueryCache::Find(
         if (compileResult) {
             Y_ENSURE(compileResult->Query);
             if (compileResult->Query->UserSid() == userSid) {
-                counters->ReportQueryCacheHit(dbCounters, true);
-
                 YDB_LOG_DEBUG_CTX(ctx, "Served query from cache by uid",
                     {"sender", sender},
                     {"queryUid", *uid});
 
-                AccountWarmupHitImpl(compileResult, warmupAttribution, counters);
+                recordHit(compileResult);
                 return compileResult;
             } else {
                 YDB_LOG_NOTICE_CTX(ctx, "Non-matching user sid for query",
@@ -1440,12 +1451,11 @@ TKqpCompileResult::TConstPtr TKqpQueryCache::Find(
     const bool hadEntry = RejectOnTempTableClash(compileResult, tempTablesState);
 
     if (compileResult) {
-        counters->ReportQueryCacheHit(dbCounters, true);
         YDB_LOG_DEBUG_CTX(ctx, "Served query from cache from query text",
             {"sender", sender},
             {"queryUid", compileResult->Uid});
 
-        AccountWarmupHitImpl(compileResult, warmupAttribution, counters);
+        recordHit(compileResult);
         return compileResult;
     }
 

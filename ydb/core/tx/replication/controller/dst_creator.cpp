@@ -16,6 +16,7 @@
 #include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
+#include <ydb/core/tablet_flat/base/bloom_filter_defaults.h>
 #include <ydb/core/tx/replication/common/family_settings.h>
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
 #include <ydb/core/tx/scheme_board/events.h>
@@ -119,6 +120,50 @@ bool AreLiteralDefaultsEqual(
 
 bool IsImported(const NKikimrSchemeOp::TTableDescription& table) {
     return table.GetReplicationConfig().GetImportState() == NKikimrSchemeOp::TTableReplicationConfig::IMPORTED;
+}
+
+bool CheckBloomFilterSettings(const NKikimrSchemeOp::TPartitionConfig& expected,
+        const NKikimrSchemeOp::TPartitionConfig& actual, TString& error) {
+    const auto fullKeyStatus = [](const NKikimrSchemeOp::TPartitionConfig& config) {
+        if (!config.HasEnableFilterByKey()) {
+            return Ydb::FeatureFlag::STATUS_UNSPECIFIED;
+        }
+        return config.GetEnableFilterByKey() ? Ydb::FeatureFlag::ENABLED : Ydb::FeatureFlag::DISABLED;
+    };
+    const auto expectedStatus = fullKeyStatus(expected);
+    const auto actualStatus = fullKeyStatus(actual);
+    if (expectedStatus != actualStatus) {
+        error = TStringBuilder() << "KEY_BLOOM_FILTER mismatch: expected " << Ydb::FeatureFlag::Status_Name(expectedStatus)
+            << ", got " << Ydb::FeatureFlag::Status_Name(actualStatus);
+        return false;
+    }
+
+    const auto probability = [](const NKikimrSchemeOp::TByKeyFilterPrefix& prefix) {
+        return prefix.HasFalsePositiveProbability() ? prefix.GetFalsePositiveProbability() : NTable::DefaultBloomFilterFpp;
+    };
+    THashMap<ui32, double> actualPrefixes;
+    for (const auto& prefix : actual.GetByKeyFilterPrefixes()) {
+        actualPrefixes[prefix.GetPrefixLength()] = probability(prefix);
+    }
+    for (const auto& prefix : expected.GetByKeyFilterPrefixes()) {
+        const auto length = prefix.GetPrefixLength();
+        const auto* found = actualPrefixes.FindPtr(length);
+        if (!found) {
+            error = TStringBuilder() << "Missing bloom filter for key prefix of length " << length;
+            return false;
+        }
+        if (*found != probability(prefix)) {
+            error = TStringBuilder() << "Bloom filter false positive probability mismatch for key prefix of length "
+                << length << ": expected " << probability(prefix) << ", got " << *found;
+            return false;
+        }
+    }
+    if (expected.ByKeyFilterPrefixesSize() != actualPrefixes.size()) {
+        error = TStringBuilder() << "Bloom filter prefix count mismatch: expected "
+            << expected.ByKeyFilterPrefixesSize() << ", got " << actualPrefixes.size();
+        return false;
+    }
+    return true;
 }
 
 } // anonymous namespace
@@ -361,6 +406,10 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         } else {
             TxBody.SetOperationType(NKikimrSchemeOp::ESchemeOpCreateTable);
             desc = TxBody.MutableCreateTable();
+        }
+
+        if (RestoreBloomPrefixes && !RestoreRowTableBloomFilterSettings(TxBody, scheme, status, error)) {
+            return Error(NKikimrScheme::StatusSchemeError, error);
         }
 
         Y_ABORT_UNLESS(desc);
@@ -952,9 +1001,16 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             }
         }
 
+        if (RestoreBloomPrefixes && !CheckBloomFilterSettings(tableDesc->GetPartitionConfig(), got.GetPartitionConfig(), error)) {
+            return false;
+        }
+
         // check indexes
         THashMap<TStringBuf, const NKikimrSchemeOp::TIndexDescription*> indexes;
         for (const auto& index : got.GetTableIndexes()) {
+            if (RestoreBloomPrefixes && index.GetType() == NKikimrSchemeOp::EIndexTypeLocalBloomFilter) {
+                continue; // The prefix of a previously named index was checked in the partition config.
+            }
             indexes.emplace(index.GetName(), &index);
         }
 
@@ -1361,6 +1417,9 @@ public:
         }
 
         AssignOwner = StrictOwnership || AppData()->FeatureFlags.GetEnableAsyncReplicationTableOwnership();
+        // An index implementation table inherits the base table's settings at the time its index is created.
+        RestoreBloomPrefixes = Kind == TReplication::ETargetKind::Table
+            && !AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject();
         if (AppData()->FeatureFlags.GetEnableAsyncReplicationSnapshotProvenance()
             && !InitialScan && !Switchover && StreamName && StreamPath
             && (Kind == TReplication::ETargetKind::Table || Kind == TReplication::ETargetKind::IndexTable))
@@ -1476,6 +1535,7 @@ private:
     bool AssignOwner = false;
     const bool StrictOwnership;
     const bool ProbeOnly;
+    bool RestoreBloomPrefixes = false;
     ui64 RetryGeneration = 0;
     TPathId DstPathId;
     TActorId Subscriber;

@@ -258,6 +258,9 @@ void FillMetricsSettings(Ydb::Table::CreateTableRequest& out,
 bool FillTableDescription(NKikimrSchemeOp::TModifyScheme& out,
     const Ydb::Table::CreateTableRequest& in, const TTableProfiles& profiles,
     Ydb::StatusIds::StatusCode& status, TString& error, bool indexedTable = false);
+// Restore the physical row-table bloom filters from a snapshot using the legacy representation.
+bool RestoreRowTableBloomFilterSettings(NKikimrSchemeOp::TModifyScheme& out,
+    const Ydb::Table::CreateTableRequest& in, Ydb::StatusIds::StatusCode& status, TString& error);
 bool FillColumnTableDescription(NKikimrSchemeOp::TModifyScheme& out,
     const Ydb::Table::CreateTableRequest& in, Ydb::StatusIds::StatusCode& status, TString& error,
     const TString& sourceDatabase = {}, const TString& targetDatabase = {});

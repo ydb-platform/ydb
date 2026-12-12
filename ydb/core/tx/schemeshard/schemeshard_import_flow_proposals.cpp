@@ -262,6 +262,16 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
             return nullptr;
         }
 
+        if (!AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject()) {
+            // An ordinary import with no local bloom filters inherits the destination table profile.
+            // A replica must match the source even when the snapshot has no bloom settings.
+            const bool restoreBloom = item.ReplicationConfig || std::ranges::any_of(
+                item.Table->indexes(), &Ydb::Table::TableIndex::has_local_bloom_filter_index);
+            if (restoreBloom && !RestoreRowTableBloomFilterSettings(modifyScheme, *item.Table, status, error)) {
+                return nullptr;
+            }
+        }
+
         // Indexes whose materialized data in the backup does not fit the layout created in this
         // database (e.g. a compact fulltext index restored with EnableCompactFulltextIndex off) are
         // not created materialized here. Instead they are left out of the create request and built

@@ -5826,6 +5826,74 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         EnableDataShardDirectPartImport);
     }
 
+    Y_UNIT_TEST_TWIN(ImportWithoutBloomSettingsWithDefaultKeyBloomFilter, IntoReplica) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(false);
+
+        auto request = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
+        auto* profiles = request->Record.MutableConfig()->MutableTableProfilesConfig();
+        auto* policy = profiles->AddExecutionPolicies();
+        policy->SetName("with_key_bloom_filter");
+        policy->SetEnableFilterByKey(true);
+        auto* profile = profiles->AddTableProfiles();
+        profile->SetName("default");
+        profile->SetExecutionPolicy(policy->GetName());
+        SetConfig(runtime, TTestTxConfig::SchemeShard, std::move(request));
+
+        if (IntoReplica) {
+            CreateReplicaPlaceholder(runtime, env, 10);
+        }
+        const auto backup = GenerateTestData(Utf8KeyValueScheme(), {{"a", 1}});
+        Run(runtime, env, ConvertTestData(backup), ImportTableRequest());
+
+        const auto desc = DescribePrivatePath(runtime, "/MyRoot/Table", true, true);
+        UNIT_ASSERT_VALUES_EQUAL(desc.GetStatus(), NKikimrScheme::StatusSuccess);
+        Ydb::Table::DescribeTableResult publicDesc;
+        FillKeyBloomFilter(publicDesc, desc.GetPathDescription().GetTable());
+        const auto expected = IntoReplica ? Ydb::FeatureFlag::STATUS_UNSPECIFIED : Ydb::FeatureFlag::ENABLED;
+        UNIT_ASSERT_C(publicDesc.key_bloom_filter() == expected, publicDesc.ShortDebugString());
+    }
+
+    Y_UNIT_TEST(ShouldRestoreLocalBloomFilterPrefix) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(false);
+
+        const TTestDataWithScheme backup(R"(
+            columns { name: "k1" type { optional_type { item { type_id: UINT64 } } } }
+            columns { name: "k2" type { optional_type { item { type_id: UINT64 } } } }
+            columns { name: "k3" type { optional_type { item { type_id: UINT64 } } } }
+            primary_key: ["k1", "k2", "k3"]
+            indexes {
+                name: "idx_bloom_2"
+                index_columns: ["k1", "k2"]
+                local_bloom_filter_index { false_positive_probability: 0.05 }
+            }
+        )", {TTestData("", EmptyYsonStr)});
+        Run(runtime, env, ConvertTestData(backup), ImportTableRequest());
+
+        const auto desc = DescribePrivatePath(runtime, "/MyRoot/Table", true, true);
+        UNIT_ASSERT_VALUES_EQUAL(desc.GetStatus(), NKikimrScheme::StatusSuccess);
+        const auto& table = desc.GetPathDescription().GetTable();
+        const auto& config = table.GetPartitionConfig();
+        UNIT_ASSERT_VALUES_EQUAL(config.ByKeyFilterPrefixesSize(), 1);
+        const auto& prefix = config.GetByKeyFilterPrefixes(0);
+        UNIT_ASSERT_VALUES_EQUAL(prefix.GetPrefixLength(), 2);
+        UNIT_ASSERT_DOUBLES_EQUAL(prefix.GetFalsePositiveProbability(), 0.05, 1e-12);
+        UNIT_ASSERT_VALUES_EQUAL(table.TableIndexesSize(), 0);
+
+        Ydb::Table::DescribeTableResult publicDesc;
+        FillIndexDescription(publicDesc, table);
+        UNIT_ASSERT_VALUES_EQUAL(publicDesc.indexes_size(), 1);
+        const auto& index = publicDesc.indexes(0);
+        UNIT_ASSERT_VALUES_EQUAL(index.index_columns_size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(index.index_columns(0), "k1");
+        UNIT_ASSERT_VALUES_EQUAL(index.index_columns(1), "k2");
+        UNIT_ASSERT(index.has_local_bloom_filter_index());
+        UNIT_ASSERT_DOUBLES_EQUAL(index.local_bloom_filter_index().false_positive_probability(), 0.05, 1e-12);
+    }
+
     Y_UNIT_TEST_FLAG(ShouldRestorePerAzReadReplicas, EnableDataShardDirectPartImport) {
         NKikimrHive::TFollowerGroup group;
         group.SetFollowerCount(1);

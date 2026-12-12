@@ -5,6 +5,7 @@
 #include <ydb/core/tx/schemeshard/schemeshard_effective_acl.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/local_indexes.h>
+#include <ydb/core/ydb_convert/table_description.h>
 #include <ydb/library/testlib/helpers.h>
 #include <ydb/public/api/protos/ydb_coordination.pb.h>
 
@@ -7887,6 +7888,58 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
             }
         )", name.c_str()));
         env.TestWaitNotification(runtime, txId);
+    }
+
+    Y_UNIT_TEST_TWIN(CreateIndexedTableWithPreparedBloomPrefix, MatchingPrefix) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(false);
+
+        // SQL prepared with scheme objects enabled supplies both the named index and its physical prefix.
+        TestCreateIndexedTable(runtime, 100, "/MyRoot", Sprintf(R"(
+            TableDescription {
+              Name: "Table"
+              Columns { Name: "Key1" Type: "Uint64" }
+              Columns { Name: "Key2" Type: "Uint64" }
+              Columns { Name: "Key3" Type: "Uint64" }
+              KeyColumnNames: ["Key1", "Key2", "Key3"]
+              PartitionConfig {
+                ByKeyFilterPrefixes { PrefixLength: %u FalsePositiveProbability: %f }
+              }
+            }
+            IndexDescription {
+              Name: "by_key"
+              Type: EIndexTypeLocalBloomFilter
+              State: EIndexStateReady
+              KeyColumnNames: ["Key1", "Key2"]
+              BloomFilterDescription { FalsePositiveProbability: 0.05 }
+            }
+        )", MatchingPrefix ? 2u : 1u, MatchingPrefix ? 0.05 : 0.02));
+        env.TestWaitNotification(runtime, 100);
+
+        const auto desc = DescribePath(runtime, "/MyRoot/Table", true);
+        const auto& table = desc.GetPathDescription().GetTable();
+        UNIT_ASSERT_VALUES_EQUAL(table.TableIndexesSize(), MatchingPrefix ? 1 : 0);
+        const auto& prefixes = table.GetPartitionConfig().GetByKeyFilterPrefixes();
+        UNIT_ASSERT_VALUES_EQUAL(prefixes.size(), MatchingPrefix ? 1 : 2);
+        const auto& twoColumns = prefixes.Get(prefixes.size() - 1);
+        UNIT_ASSERT_VALUES_EQUAL(twoColumns.GetPrefixLength(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(twoColumns.GetFalsePositiveProbability(), 0.05);
+        if (MatchingPrefix) {
+            NLocalIndexes::CheckLocalIndexReady(runtime, "/MyRoot/Table", "by_key",
+                NKikimrSchemeOp::EIndexTypeLocalBloomFilter, {"Key1", "Key2"});
+        } else {
+            UNIT_ASSERT_VALUES_EQUAL(prefixes.Get(0).GetPrefixLength(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(prefixes.Get(0).GetFalsePositiveProbability(), 0.02);
+        }
+
+        Ydb::Table::DescribeTableResult result;
+        FillIndexDescription(result, table);
+        UNIT_ASSERT_VALUES_EQUAL(result.indexes_size(), prefixes.size());
+        const auto index = FindIf(result.indexes(), [](const auto& idx) { return idx.index_columns_size() == 2; });
+        UNIT_ASSERT(index != result.indexes().end());
+        UNIT_ASSERT_VALUES_EQUAL(index->name(), MatchingPrefix ? "by_key" : "idx_bloom_2");
+        UNIT_ASSERT_VALUES_EQUAL(index->local_bloom_filter_index().false_positive_probability(), 0.05);
     }
 
     Y_UNIT_TEST(RowTableLocalBloomIndexCopyTable) {

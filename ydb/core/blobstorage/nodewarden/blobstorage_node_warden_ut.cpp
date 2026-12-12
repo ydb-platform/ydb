@@ -2453,31 +2453,34 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         runtime.Send(new IEventHandle(TEvents::TSystem::Unsubscribe, 0, warden, cancelled, nullptr, 0), 1);
         runtime.Sim([&] { return runtime.HasImmediateEvents(); });
 
-        auto updateConfig = [&](ui64 generation) {
+        auto updateConfig = [&](ui64 generation, std::set<TActorId> waiting) {
             auto config = std::make_shared<NKikimrBlobStorage::TStorageConfig>();
             config->SetGeneration(generation);
             runtime.Send(new IEventHandle(warden, configSender,
                 new TEvNodeWardenStorageConfig(std::move(config), false, std::make_shared<TBridgeInfo>())), 1);
-        };
-        auto checkConfig = [&](const TActorId& subscriber, ui64 generation) {
-            const auto response = runtime.WaitForEdgeActorEvent<TEvNodeWardenStorageConfig>(subscriber, false);
-            UNIT_ASSERT_VALUES_EQUAL(response->Get()->Config->GetGeneration(), generation);
+
+            waiting.insert(configSender);
+            while (!waiting.empty()) {
+                const auto response = runtime.WaitForEdgeActorEvent(waiting);
+                UNIT_ASSERT_VALUES_EQUAL(waiting.erase(response->Recipient), 1);
+                if (response->Recipient == configSender) {
+                    UNIT_ASSERT_VALUES_EQUAL(response->GetTypeRewrite(), TEvBlobStorage::EvNodeWardenStorageConfigConfirm);
+                } else {
+                    UNIT_ASSERT_VALUES_EQUAL(response->GetTypeRewrite(), TEvNodeWardenStorageConfig::EventType);
+                    UNIT_ASSERT_VALUES_EQUAL(response->Get<TEvNodeWardenStorageConfig>()->Config->GetGeneration(), generation);
+                }
+            }
+            runtime.Sim([&] { return runtime.HasImmediateEvents(); });
         };
 
-        updateConfig(1);
-        checkConfig(live, 1);
-        checkConfig(dead, 1);
+        updateConfig(1, {live, dead});
         UNIT_ASSERT_VALUES_EQUAL(cancelledDeliveries, 0);
         runtime.DestroyActor(dead);
 
-        updateConfig(2);
-        checkConfig(live, 2);
-        runtime.Sim([&] { return runtime.HasImmediateEvents(); });
+        updateConfig(2, {live});
         UNIT_ASSERT_VALUES_EQUAL(deadUndeliveries, 1);
 
-        updateConfig(3);
-        checkConfig(live, 3);
-        runtime.Sim([&] { return runtime.HasImmediateEvents(); });
+        updateConfig(3, {live});
         UNIT_ASSERT_VALUES_EQUAL(deadUndeliveries, 1);
         UNIT_ASSERT_VALUES_EQUAL(cancelledDeliveries, 0);
     }

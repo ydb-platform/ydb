@@ -7,6 +7,8 @@
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
 #include <ydb/core/ydb_convert/table_description.h>
 
+#include <algorithm>
+
 namespace NKikimr::NSchemeShard {
 
 using namespace NTableIndex;
@@ -59,6 +61,7 @@ TVector<ISubOperation::TPtr> CreateBuildIndex(TOperationId opId, const TTxTransa
     NKikimrSchemeOp::TIndexCreationConfig indexDesc = op.GetIndex();
     const bool isOnlineRebuild = op.GetIsRebuild() && op.HasRebuildIndexName();
     const bool isRebuild = op.GetIsRebuild() && !isOnlineRebuild;
+    const bool isGlobalSyncRebuild = isOnlineRebuild && GetIndexType(indexDesc) == NKikimrSchemeOp::EIndexTypeGlobal;
 
     switch (GetIndexType(indexDesc)) {
         case NKikimrSchemeOp::EIndexTypeGlobal:
@@ -99,13 +102,12 @@ TVector<ISubOperation::TPtr> CreateBuildIndex(TOperationId opId, const TTxTransa
     }
 
     if (op.GetIsRebuild()
+            && !(isGlobalSyncRebuild && tx.GetInternal())
             && GetIndexType(indexDesc) != NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree
             && GetIndexType(indexDesc) != NKikimrSchemeOp::EIndexTypeGlobalHnsw) {
         return {CreateReject(opId, NKikimrScheme::EStatus::StatusPreconditionFailed,
-            "REBUILD INDEX is only supported for vector indexes")};
+            "REBUILD INDEX is only supported for online GLOBAL SYNC and vector indexes")};
     }
-
-    auto counts = GetIndexObjectCounts(indexDesc);
 
     const auto table = TPath::Resolve(op.GetTable(), context.SS);
     if (!table.IsResolved() || !table->IsTable()) {
@@ -123,10 +125,6 @@ TVector<ISubOperation::TPtr> CreateBuildIndex(TOperationId opId, const TTxTransa
 
     auto domainInfo = table.DomainInfo();
 
-    if (counts.SequenceCount > 0 && domainInfo->GetSequenceShards().empty()) {
-        ++counts.IndexTableShards;
-    }
-
     if (isOnlineRebuild) {
         const auto source = table.Child(indexDesc.GetName());
         const auto checks = source.Check();
@@ -139,10 +137,64 @@ TVector<ISubOperation::TPtr> CreateBuildIndex(TOperationId opId, const TTxTransa
         if (!checks) {
             return {CreateReject(opId, checks.GetStatus(), checks.GetError())};
         }
-        if (context.SS->Indexes.at(source.Base()->PathId)->State != NKikimrSchemeOp::EIndexStateReady) {
+        const auto& sourceIndex = context.SS->Indexes.at(source.Base()->PathId);
+        if (sourceIndex->State != NKikimrSchemeOp::EIndexStateReady) {
             return {CreateReject(opId, NKikimrScheme::StatusPreconditionFailed, "REBUILD INDEX requires a Ready index")};
         }
+        if (isGlobalSyncRebuild) {
+            const auto& keys = indexDesc.GetKeyColumnNames();
+            const auto& data = indexDesc.GetDataColumnNames();
+            if (sourceIndex->Type != NKikimrSchemeOp::EIndexTypeGlobal ||
+                !std::equal(keys.begin(), keys.end(), sourceIndex->IndexKeys.begin(), sourceIndex->IndexKeys.end()) ||
+                !std::equal(data.begin(), data.end(), sourceIndex->IndexDataColumns.begin(), sourceIndex->IndexDataColumns.end()))
+            {
+                return {CreateReject(opId, NKikimrScheme::StatusPreconditionFailed,
+                    "GLOBAL SYNC index definition changed before rebuild")};
+            }
+
+            const auto sourceImpl = source.Child(ImplTable);
+            const auto implChecks = sourceImpl.Check();
+            implChecks.IsResolved().NotDeleted().IsTable().NotUnderDeleting().NotUnderOperation();
+            if (!implChecks) {
+                return {CreateReject(opId, implChecks.GetStatus(), implChecks.GetError())};
+            }
+
+            const auto& impl = context.SS->Tables.at(sourceImpl.Base()->PathId);
+            const auto& partitionConfig = impl->PartitionConfig();
+            const auto& families = partitionConfig.GetColumnFamilies();
+            const bool hasCustomFamilies = std::any_of(families.begin(), families.end(), [](const auto& family) {
+                return family.GetId() != 0 || (family.HasName() && family.GetName() != "default");
+            });
+            if (tableInfo->IsAsyncReplica() || impl->HasReplicationConfig() || impl->HasIncrementalBackupConfig() ||
+                impl->HasTTLSettings() || impl->HasMultiColumnStatistics() || impl->HasDetailedMetricsSettings() ||
+                partitionConfig.TiersSize() || partitionConfig.HasTieringPolicy() || hasCustomFamilies ||
+                partitionConfig.GetShadowData() || partitionConfig.GetCompactionPolicy().GetKeepEraseMarkers() ||
+                source.Base()->GetChildren().size() != 1 || !sourceImpl.Base()->GetChildren().empty() ||
+                !source->ACL.empty() || !sourceImpl->ACL.empty() ||
+                !source->UserAttrs->Attrs.empty() || !sourceImpl->UserAttrs->Attrs.empty() ||
+                source->Owner != sourceImpl->Owner)
+            {
+                return {CreateReject(opId, NKikimrScheme::StatusPreconditionFailed,
+                    "GLOBAL SYNC index has unsupported implementation table metadata for rebuild")};
+            }
+
+            // Preserve the live index's partition policy, storage settings and split boundaries.
+            indexDesc.ClearIndexImplTableDescriptions();
+            auto& desc = *indexDesc.AddIndexImplTableDescriptions();
+            *desc.MutablePartitionConfig() = partitionConfig;
+            desc.MutablePartitionConfig()->ClearStorageRooms();
+            TPartitionConfigMerger::DeduplicateColumnFamiliesById(*desc.MutablePartitionConfig());
+            const auto& partitions = impl->GetPartitions();
+            for (size_t i = 1; i < partitions.size(); ++i) {
+                desc.AddSplitBoundary()->SetSerializedKeyPrefix(partitions[i - 1]->EndOfRange);
+            }
+        }
         indexDesc.SetName(op.GetRebuildIndexName());
+    }
+
+    auto counts = GetIndexObjectCounts(indexDesc);
+    if (counts.SequenceCount > 0 && domainInfo->GetSequenceShards().empty()) {
+        ++counts.IndexTableShards;
     }
 
     const auto index = table.Child(indexDesc.GetName());
@@ -180,7 +232,7 @@ TVector<ISubOperation::TPtr> CreateBuildIndex(TOperationId opId, const TTxTransa
         checks.PathsLimit(1 + counts.IndexTableCount + counts.SequenceCount)
             .DirChildrenLimit();
 
-        if (!tx.GetInternal()) {
+        if (!tx.GetInternal() || isGlobalSyncRebuild) {
             checks
                 .ShardsLimit(counts.IndexTableShards)
                 .PathShardsLimit(counts.ShardsPerPath);
@@ -276,7 +328,9 @@ TVector<ISubOperation::TPtr> CreateBuildIndex(TOperationId opId, const TTxTransa
         // Index impl tables inherit their base table's detailed metrics level. Gated on the
         // feature flag: the base table's setting may have been persisted while the flag was on,
         // and an unguarded copy would make the impl table's TCreateTable reject the whole build.
-        if (AppData()->FeatureFlags.GetEnableDataShardDetailedMetrics() && tableInfo->HasDetailedMetricsSettings()) {
+        if (!isGlobalSyncRebuild && AppData()->FeatureFlags.GetEnableDataShardDetailedMetrics() &&
+            tableInfo->HasDetailedMetricsSettings())
+        {
             *implTableDesc.MutableDetailedMetricsSettings()->MutableConfigured() = tableInfo->GetDetailedMetricsSettings();
         }
 
@@ -327,6 +381,9 @@ TVector<ISubOperation::TPtr> CreateBuildIndex(TOperationId opId, const TTxTransa
             const auto uniqueKeySize = indexType == NKikimrSchemeOp::EIndexTypeGlobalUnique
                 ? indexDesc.GetKeyColumnNames().size() : 0;
             auto implTableDesc = CalcImplTableDesc(tableInfo, implTableColumns, indexTableDesc, uniqueKeySize);
+            if (isGlobalSyncRebuild) {
+                *implTableDesc.MutablePartitionConfig() = indexTableDesc.GetPartitionConfig();
+            }
             // Replica indexes receive scan rows through CDC without shadow data,
             // so they do not need the temporary tombstone-retention build policy.
             implTableDesc.MutablePartitionConfig()->MutableCompactionPolicy()->SetKeepEraseMarkers(!forReplication);

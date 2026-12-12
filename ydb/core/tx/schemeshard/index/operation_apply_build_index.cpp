@@ -160,7 +160,13 @@ TVector<ISubOperation::TPtr> ApplyBuildIndex(TOperationId nextId, const TTxTrans
         tableIndexAltering.SetInternal(tx.GetInternal());
         auto alterIndex = tableIndexAltering.MutableAlterTableIndex();
         alterIndex->SetName(index.LeafName());
-        alterIndex->SetState(NKikimrSchemeOp::EIndexState::EIndexStateReady);
+
+        const auto* buildInfo = context.SS->IndexBuilds.FindPtr(TIndexBuildId(config.GetBuildIndexId()));
+        const bool keepWriteOnly = tx.GetInternal() && buildInfo && (*buildInfo)->IsGlobalSyncRebuild() &&
+            (*buildInfo)->TablePathId == table.Base()->PathId && (*buildInfo)->RebuildIndexName == index.LeafName() &&
+            (*buildInfo)->ApplyTxId == nextId.GetTxId();
+        // Finalize the backfill while keeping the temporary index writable and unavailable to readers.
+        alterIndex->SetState(keepWriteOnly ? NKikimrSchemeOp::EIndexStateWriteOnly : NKikimrSchemeOp::EIndexStateReady);
 
         if (config.HasVectorIndexKmeansTreeDescription()) {
             if (context.SS->Indexes.at(index.Base()->PathId)->Type == NKikimrSchemeOp::EIndexTypeGlobalHnsw) {

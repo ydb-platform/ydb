@@ -1,3 +1,4 @@
+#include <ydb/core/tx/schemeshard/index/index_build_info.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation_common.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation_part.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
@@ -472,6 +473,19 @@ public:
         context.SS->Indexes.Set(dstPath.Base()->PathId, newIndexData);
         newIndexData->AlterData = srcIndexInfo->GetNextVersion();
 
+        // This transaction publishes the replacement at the original name. Identify the
+        // rebuild by its persisted transaction IDs so ordinary index moves keep their state.
+        if (const auto* buildId = context.SS->TxIdToIndexBuilds.FindPtr(srcPath->CreateTxId)) {
+            const auto* build = context.SS->IndexBuilds.FindPtr(*buildId);
+            if (build && (*build)->IsGlobalSyncRebuild() &&
+                (*build)->SubState == TIndexBuildInfo::ESubState::RebuildReplacing &&
+                (*build)->InitiateTxId == srcPath->CreateTxId && (*build)->ApplyTxId == OperationId.GetTxId() &&
+                (*build)->TablePathId == srcPath->ParentPathId && (*build)->RebuildIndexName == srcPath.LeafName() &&
+                (*build)->IndexName == dstPath.LeafName())
+            {
+                newIndexData->AlterData->State = NKikimrSchemeOp::EIndexStateReady;
+            }
+        }
 
         IncParentDirAlterVersionWithRepublishSafeWithUndo(OperationId, dstPath, context.SS, context.OnComplete);
         IncParentDirAlterVersionWithRepublishSafeWithUndo(OperationId, srcPath, context.SS, context.OnComplete);

@@ -49,8 +49,15 @@ public:
                 << "Index build with uid '" << uid << "' already exists");
         }
 
-        if (settings.is_rebuild() && !Self->EnableRebuildIndex) {
-            return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "REBUILD INDEX is disabled (EnableRebuildIndex)");
+        if (settings.is_rebuild()) {
+            if (settings.index().has_global_index()) {
+                if (!Self->EnableRebuildGlobalSyncIndexes) {
+                    return Reply(Ydb::StatusIds::PRECONDITION_FAILED,
+                        "GLOBAL SYNC index rebuild is disabled (EnableRebuildGlobalSyncIndexes)");
+                }
+            } else if (!Self->EnableRebuildIndex) {
+                return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "REBUILD INDEX is disabled (EnableRebuildIndex)");
+            }
         }
 
         const auto domainPath = TPath::Resolve(request.GetDatabaseName(), Self);
@@ -455,6 +462,19 @@ private:
         case Ydb::Table::TableIndex::TypeCase::kGlobalIndex:
             buildInfo.BuildKind = TIndexBuildInfo::EBuildKind::BuildSecondaryIndex;
             buildInfo.IndexType = NKikimrSchemeOp::EIndexType::EIndexTypeGlobal;
+            if (buildInfo.IsRebuild) {
+                const auto indexPath = TPath::Resolve(settings.source_path(), Self).Child(index.name());
+                if (Self->Indexes.at(indexPath.Base()->PathId)->Type != buildInfo.IndexType) {
+                    explain = "REBUILD INDEX cannot change index type";
+                    return false;
+                }
+                if (!index.index_columns().empty() || !index.data_columns().empty()
+                    || index.global_index().has_settings() || index.has_parallel())
+                {
+                    explain = "REBUILD INDEX does not support column or settings overrides for GLOBAL SYNC indexes";
+                    return false;
+                }
+            }
             break;
         case Ydb::Table::TableIndex::TypeCase::kGlobalAsyncIndex:
             buildInfo.BuildKind = TIndexBuildInfo::EBuildKind::BuildSecondaryIndex;

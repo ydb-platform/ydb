@@ -23,6 +23,7 @@ SRCS(
     kqp_constraints_ut.cpp
     kqp_default_expr_ut.cpp
     kqp_generated_columns_ut.cpp
+    kqp_rebuild_sync_index_ut.cpp
     kqp_scheme_ut.cpp
     kqp_secrets_ut.cpp
     kqp_scheme_fulltext_ut.cpp

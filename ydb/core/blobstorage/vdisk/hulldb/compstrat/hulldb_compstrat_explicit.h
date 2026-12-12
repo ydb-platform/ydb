@@ -119,14 +119,8 @@ namespace NKikimr::NHullComp {
             auto& compact = Task->CompactSsts;
             compact.TargetLevel = *levelOfInterest;
             if (!*levelOfInterest) {
-                // try to find new sorted level for these tables
-                const size_t numSortedLevels = slice.GetLevelXNumber();
-                for (ui32 i = 0, max = Params.Boundaries->SortedParts * 2; i < max; ++i) {
-                    if (i == numSortedLevels || slice.GetLevelXRef(i).Empty()) {
-                        compact.TargetLevel = i + 1; // found new empty level for the SST
-                        break;
-                    }
-                }
+                // try to find new sorted level for these tables, or else they stay at level 0
+                compact.TargetLevel = FindEmptyPartiallySortedLevel(slice, *Params.Boundaries);
             }
 
             for (const auto& item : selected) {

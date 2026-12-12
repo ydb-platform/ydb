@@ -55,7 +55,7 @@ namespace NKikimr {
         std::vector<TPart> Parts;
         std::vector<TDiskPart> DeletedHugeBlobs;
         NMatrix::TVectorType PartsMask; // mask of all present parts
-        std::vector<TDiskPart> SavedHugeBlobs;
+        std::vector<TDiskPart> SavedHugeBlobs; // after Finish(), a location for each part of a huge output, none otherwise
         bool Finished = false;
         std::vector<ui32> SlotsToAllocate;
         TCollectTask CollectTask;
@@ -201,15 +201,19 @@ namespace NKikimr {
                             merger.Add(TDiskBlob(part.InMemData, partMask, GType, fullId));
                         } else if (!part.SmallBlobPart.Empty()) {
                             CollectTask.Reads.emplace_back(part.SmallBlobPart, partIdx, false);
-                        } else if (!part.HugeBlob.Empty()) { // dropping this huge part after compaction
+                        } else if (!part.HugeBlob.Empty()) {
                             ui32 offset = 0;
                             TDiskBlob::DeriveBlobHeaderMode(partSize, part.HugeBlob.Size, &offset);
                             const TDiskPart location(part.HugeBlob.ChunkIdx, part.HugeBlob.Offset + offset,
                                 part.HugeBlob.Size - offset);
                             CollectTask.Reads.emplace_back(location, partIdx, true);
-                            DeletedHugeBlobs.push_back(part.HugeBlob);
                         } else { // add metadata part to merger
                             merger.AddPart(TRope(), GType, TLogoBlobID(fullId, partIdx + 1));
+                        }
+                        if (!part.HugeBlob.Empty()) {
+                            // the part is written inline, whichever copy it is read from, so its huge slot goes
+                            // after compaction
+                            DeletedHugeBlobs.push_back(part.HugeBlob);
                         }
                     }
                 }
@@ -330,18 +334,40 @@ namespace NKikimr {
             Y_DEBUG_ABORT_UNLESS(index == allocatedSlots.size());
         }
 
+        // Called before any slot is allocated for the record.
         void FilterLocalParts(NMatrix::TVectorType remainingLocalParts) {
             Y_DEBUG_ABORT_UNLESS(Finished);
+            Y_DEBUG_ABORT_UNLESS(HugeBlobWrites.empty() && HugeBlobMoves.empty());
             const NMatrix::TVectorType partsToRemove = PartsMask & ~remainingLocalParts;
-            for (ui8 partIdx : partsToRemove) { // local parts to remove
-                if (const auto& part = Parts[partIdx].HugeBlob; !part.Empty()) {
-                    DeletedHugeBlobs.push_back(part);
-                    const auto it = std::remove(SavedHugeBlobs.begin(), SavedHugeBlobs.end(), part);
-                    Y_ABORT_UNLESS(std::next(it) == SavedHugeBlobs.end());
-                    SavedHugeBlobs.pop_back();
-                } else if (Parts[partIdx].InMemData) {
-                    CollectTask.BlobMerger.ClearPart(partIdx);
+            if (!SavedHugeBlobs.empty()) { // a huge output
+                // nothing is allocated yet, so rebuild the saved locations and the slots to allocate from the remaining
+                // parts, as Finish() built them, and release the huge slots of the removed ones
+                SavedHugeBlobs.clear();
+                SlotsToAllocate.clear();
+                for (ui8 partIdx : PartsMask) {
+                    const TPart& part = Parts[partIdx];
+                    if (partsToRemove.Get(partIdx)) {
+                        if (!part.HugeBlob.Empty()) {
+                            DeletedHugeBlobs.push_back(part.HugeBlob);
+                        }
+                        continue;
+                    }
+                    SavedHugeBlobs.push_back(part.HugeBlob);
+                    if (!part.IsMetadataPart && part.NeedHugeSlot()) {
+                        SlotsToAllocate.push_back(part.HugePartSize);
+                    }
                 }
+            } else {
+                // the record is written inline, so Finish() has released the parts' huge slots already; what is left of
+                // a part is a pending read, or its data in the merger (in-memory data, or a metadata part)
+                TDiskBlobMerger& merger = CollectTask.BlobMerger;
+                for (ui8 partIdx : partsToRemove) {
+                    if (!merger.Empty() && merger.GetDiskBlob().GetParts().Get(partIdx)) {
+                        merger.ClearPart(partIdx);
+                    }
+                }
+            }
+            for (ui8 partIdx : partsToRemove) {
                 Parts[partIdx] = {};
             }
 

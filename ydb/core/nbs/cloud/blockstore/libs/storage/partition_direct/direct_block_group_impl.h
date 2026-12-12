@@ -244,7 +244,9 @@ private:
         TDuration executionTime);
 
     TDBGFlushResponse HandleSyncWithPBufferResponse(
+        THostIndex pbufferHostIndex,
         THostIndex ddiskHostIndex,
+        TDuration executionTime,
         const TEvSyncResult& response,
         size_t segmentCount);
 
@@ -275,7 +277,8 @@ private:
         THostIndex pbufferHostIndex,
         THostIndex ddiskHostIndex,
         TDuration executionTime,
-        const TVector<NProto::TError>& errors);
+        const TVector<NProto::TError>& errors,
+        std::optional<THostIndex> brokenHostIndex);
 
     void Thinking();
     void ScheduleOracleThinking();

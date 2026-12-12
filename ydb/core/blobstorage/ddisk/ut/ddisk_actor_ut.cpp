@@ -3588,6 +3588,30 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         }
     }
 
+    Y_UNIT_TEST(BrokenSourceReadDoesNotMarkFanOutDestinationsBroken) {
+        TTestContext ctx;
+        const auto coordinator = ctx.Runtime.Register(
+            new NDDisk::TWritePersistentBuffersRequestActor(ctx.Edge), NodeId);
+        const auto creds = NDDisk::TQueryCredentials::ForInternal(100, 1, std::nullopt, 0);
+        const std::vector<std::tuple<ui32, ui32, ui32>> destinations{{NodeId, 6, 1}, {NodeId, 7, 1}};
+        SendToDDisk(ctx, coordinator,
+            new NDDisk::TEvReadThenWritePersistentBuffers(creds, 10, 1, destinations, 1000), 123);
+        const auto read = ctx.Runtime.WaitForEdgeActorEvent<NDDisk::TEvReadPersistentBuffer>(ctx.Edge, false);
+        SendToDDisk(ctx, coordinator, new NDDisk::TEvReadPersistentBufferResult(
+            TReplyStatus::BROKEN, "broken source"), read->Cookie);
+
+        const auto result = WaitFromDDisk<NDDisk::TEvWritePersistentBuffersResult>(ctx);
+        UNIT_ASSERT_VALUES_EQUAL(result->Cookie, 123);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.ResultSize(), 2);
+        for (ui32 i = 0; i < 2; ++i) {
+            const auto& part = result->Get()->Record.GetResult(i);
+            UNIT_ASSERT_VALUES_EQUAL(part.GetPersistentBufferId().GetPDiskId(), 6 + i);
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(part.GetResult().GetStatus()),
+                static_cast<int>(TReplyStatus::ERROR));
+            UNIT_ASSERT_VALUES_EQUAL(part.GetResult().GetErrorReason(), "broken source");
+        }
+    }
+
     struct TPersistentBufferFanOut {
         TActorId Coordinator;
         ui64 RequestCookie;
@@ -4147,7 +4171,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
                 }
                 UNIT_ASSERT_VALUES_EQUAL(router->Outstanding.load(), 0);
                 AssertStatus(SendToDDiskAndWait<NDDisk::TEvListPersistentBufferResult>(ctx, disk.PBServiceId,
-                    new NDDisk::TEvListPersistentBuffer(creds[0])), TReplyStatus::ERROR);
+                    new NDDisk::TEvListPersistentBuffer(creds[0])), TReplyStatus::BROKEN);
             }
         }
     }
@@ -4691,7 +4715,13 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         ctx.Runtime.FilterFunction = {};
         UNIT_ASSERT(injected);
         AssertStatus(SendToDDiskAndWait<NDDisk::TEvListPersistentBufferResult>(ctx, disk.PBServiceId,
-            new NDDisk::TEvListPersistentBuffer(creds)), TReplyStatus::ERROR);
+            new NDDisk::TEvListPersistentBuffer(creds)), TReplyStatus::BROKEN);
+        AssertStatus(SendToDDiskAndWait<NDDisk::TEvGetPersistentBufferRegistrationTokenResult>(
+            ctx, disk.PBServiceId, new NDDisk::TEvGetPersistentBufferRegistrationToken(creds)), TReplyStatus::BROKEN);
+        AssertStatus(SendToDDiskAndWait<NDDisk::TEvRegisterPersistentBufferResult>(
+            ctx, disk.PBServiceId, new NDDisk::TEvRegisterPersistentBuffer(creds, Max<ui64>())), TReplyStatus::BROKEN);
+        AssertStatus(SendToDDiskAndWait<NDDisk::TEvUnregisterPersistentBufferResult>(
+            ctx, disk.PBServiceId, new NDDisk::TEvUnregisterPersistentBuffer(creds)), TReplyStatus::BROKEN);
     }
 
     Y_UNIT_TEST(FailedPersistentBufferRestoreIgnoresLateSuccessfulRead) {
@@ -4709,7 +4739,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         SendToDDisk(ctx, disk.PBServiceId, new TResult(2, 2, TReplyStatus::OK, {}, {}, true));
         const auto reply = SendToDDiskAndWait<NDDisk::TEvConnectResult>(ctx, disk.PBServiceId,
             new NDDisk::TEvConnect());
-        AssertStatus(reply, TReplyStatus::ERROR);
+        AssertStatus(reply, TReplyStatus::BROKEN);
         ctx.Runtime.WrapInActorContext(pbId, [&](IActor* actor) {
             auto& pb = *dynamic_cast<NDDisk::TDDiskActor*>(actor);
             UNIT_ASSERT_VALUES_EQUAL(pb.PersistentBufferRestoreChunksInflight, 0);
@@ -7641,7 +7671,8 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             const auto metadata = f.FindIo([](const auto& io) { return !io.Write; });
             f.Complete(metadata, false);
             f.FinishIo();
-            AssertControlledProofMutationResult(f, sync, 913, TReplyStatus::ERROR);
+            AssertControlledProofMutationResult(f, sync, 913,
+                sync ? TReplyStatus::BROKEN : TReplyStatus::ERROR);
             f.Shutdown();
         }
     }
@@ -7680,8 +7711,10 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
                     UNIT_ASSERT(target().has_value());
                     f.Complete(*target(), false);
                     f.FinishIo();
-                    AssertControlledProofMutationResult(f, sync, 914,
-                        !router && !failPair ? TReplyStatus::SESSION_MISMATCH : TReplyStatus::ERROR);
+                    const auto status = failPair && sync ? TReplyStatus::BROKEN
+                        : !router && !failPair ? TReplyStatus::SESSION_MISMATCH
+                        : TReplyStatus::ERROR;
+                    AssertControlledProofMutationResult(f, sync, 914, status);
                     f.Shutdown();
                 }
             }
@@ -7746,7 +7779,8 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
                     UNIT_ASSERT(f.ExtentFormatSubmissions >= 1);
                     f.Complete(*failingWrite(), false);
                     f.FinishIo();
-                    AssertControlledProofMutationResult(f, sync, 910, TReplyStatus::ERROR);
+                    AssertControlledProofMutationResult(f, sync, 910,
+                        sync ? TReplyStatus::BROKEN : TReplyStatus::ERROR);
                     f.Shutdown();
                 }
             }
@@ -7855,7 +7889,8 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
                 const ui32 firstSlices = f.ZeroFormatSubmissions;
                 f.Complete(0, false);
                 f.FinishIo();
-                AssertControlledProofMutationResult(f, sync, 916, TReplyStatus::ERROR);
+                AssertControlledProofMutationResult(f, sync, 916,
+                    sync ? TReplyStatus::BROKEN : TReplyStatus::ERROR);
                 UNIT_ASSERT_VALUES_EQUAL(f.ZeroFormatSubmissions, firstSlices);
                 f.Shutdown();
             }
@@ -10992,11 +11027,11 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             f.HoldChildGone = true;
             f.Stop(broken);
             const auto& result = f.Reply<NDDisk::TEvSyncResult>(501,
-                broken ? TReplyStatus::ERROR : TReplyStatus::SESSION_MISMATCH);
+                broken ? TReplyStatus::BROKEN : TReplyStatus::SESSION_MISMATCH);
             UNIT_ASSERT_VALUES_EQUAL(result.SegmentResultsSize(), 2);
             // Allocation durability failed, so the aggregate cannot report any segment successful.
             UNIT_ASSERT(result.GetSegmentResults(1).GetStatus()
-                == (broken ? TReplyStatus::ERROR : TReplyStatus::SESSION_MISMATCH));
+                == (broken ? TReplyStatus::BROKEN : TReplyStatus::SESSION_MISMATCH));
             UNIT_ASSERT_VALUES_EQUAL(f.Submissions, submissions);
             f.Shutdown();
         }
@@ -11340,9 +11375,9 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
     }
 
     Y_UNIT_TEST(SyncSourceFailureMatrixKeepsLaterSegmentAndMappingCommitGate) {
-        enum class EFailure { SourceError, Undelivered, ShortPayload, MissingChecksum, ExcessChecksum, BadChecksum };
+        enum class EFailure { SourceError, SourceBroken, Undelivered, ShortPayload, MissingChecksum, ExcessChecksum, BadChecksum };
         for (bool pb : {false, true}) for (bool waitingForCommit : {false, true})
-        for (const auto failure : {EFailure::SourceError, EFailure::Undelivered, EFailure::ShortPayload,
+        for (const auto failure : {EFailure::SourceError, EFailure::SourceBroken, EFailure::Undelivered, EFailure::ShortPayload,
                 EFailure::MissingChecksum, EFailure::ExcessChecksum, EFailure::BadChecksum}) {
             TTestContext ctx;
             NDDisk::TDDiskConfig config;
@@ -11397,6 +11432,10 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
                     case EFailure::SourceError:
                         expected = status = TReplyStatus::CORRUPTED;
                         reason = "injected source corruption";
+                        break;
+                    case EFailure::SourceBroken:
+                        expected = status = TReplyStatus::BROKEN;
+                        reason = "source device is broken";
                         break;
                     case EFailure::ShortPayload:
                         payload.resize(BlockSize - 1);
@@ -12358,16 +12397,16 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
                 };
                 complete(first, false);
                 const auto writeReply = WaitFromDDisk<NDDisk::TEvWritePersistentBufferResult>(ctx);
-                AssertStatus(writeReply, TReplyStatus::ERROR);
+                AssertStatus(writeReply, TReplyStatus::BROKEN);
                 UNIT_ASSERT_VALUES_EQUAL(writeReply->Cookie, 201);
                 const auto readReply = WaitFromDDisk<NDDisk::TEvReadPersistentBufferResult>(ctx);
-                AssertStatus(readReply, TReplyStatus::ERROR);
+                AssertStatus(readReply, TReplyStatus::BROKEN);
                 UNIT_ASSERT_VALUES_EQUAL(readReply->Cookie, 202);
                 const auto listReply = WaitFromDDisk<NDDisk::TEvListPersistentBufferResult>(ctx);
-                AssertStatus(listReply, TReplyStatus::ERROR);
+                AssertStatus(listReply, TReplyStatus::BROKEN);
                 UNIT_ASSERT_VALUES_EQUAL(listReply->Cookie, 203);
                 const auto eraseReply = WaitFromDDisk<NDDisk::TEvErasePersistentBufferResult>(ctx);
-                AssertStatus(eraseReply, TReplyStatus::ERROR);
+                AssertStatus(eraseReply, TReplyStatus::BROKEN);
                 UNIT_ASSERT_VALUES_EQUAL(eraseReply->Cookie, 204);
                 UNIT_ASSERT(errorResultObserved);
                 ctx.Runtime.FilterEnqueue = {};
@@ -12382,7 +12421,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
                 }
                 complete(second, true);
                 AssertStatus(SendToDDiskAndWait<NDDisk::TEvConnectResult>(ctx, disk.PBServiceId,
-                    new NDDisk::TEvConnect()), TReplyStatus::ERROR);
+                    new NDDisk::TEvConnect()), TReplyStatus::BROKEN);
                 bool broken = false, ready = true;
                 size_t pending = 0, restoring = 0, restored = 0;
                 UNIT_ASSERT(ctx.Runtime.WrapInActorContext(pbId, [&](IActor* actor) {
@@ -14367,11 +14406,11 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             new NPDisk::TEvChunkWriteRawResult(NKikimrProto::ERROR, "injected integrity failure"));
 
         auto syncResult = WaitFromDDisk<NDDisk::TEvSyncResult>(ctx);
-        AssertStatus(syncResult, TReplyStatus::ERROR);
+        AssertStatus(syncResult, TReplyStatus::BROKEN);
         UNIT_ASSERT_VALUES_EQUAL(syncResult->Get()->Record.SegmentResultsSize(), 1);
         UNIT_ASSERT_VALUES_EQUAL(
             static_cast<int>(syncResult->Get()->Record.GetSegmentResults(0).GetStatus()),
-            static_cast<int>(TReplyStatus::ERROR));
+            static_cast<int>(TReplyStatus::BROKEN));
 
         // Every future DDisk data operation fails immediately with the latched reason.
         auto readResult = SendToDDiskAndWait<NDDisk::TEvReadResult>(
@@ -14387,7 +14426,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
 
         auto futureSync = SendToDDiskAndWait<NDDisk::TEvSyncResult>(
             ctx, disk.ServiceId, new NDDisk::TEvSync(creds));
-        AssertStatus(futureSync, TReplyStatus::ERROR);
+        AssertStatus(futureSync, TReplyStatus::BROKEN);
         auto deleteResult = SendToDDiskAndWait<NDDisk::TEvDeleteTabletChunksResult>(
             ctx, disk.ServiceId, new NDDisk::TEvDeleteTabletChunks(creds));
         AssertStatus(deleteResult, TReplyStatus::ERROR);
@@ -15112,7 +15151,31 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         // requests fail until recovery. Diagnostics still expose retained records.
         auto listResult = SendToDDiskAndWait<NDDisk::TEvListPersistentBufferResult>(
             ctx, disk.PBServiceId, new NDDisk::TEvListPersistentBuffer(creds));
-        AssertStatus(listResult, TReplyStatus::ERROR);
+        AssertStatus(listResult, TReplyStatus::BROKEN);
+
+        const std::vector<std::tuple<ui32, ui32, ui32>> destinations{
+            {NodeId, disk.PDiskId, disk.SlotId}, {NodeId, disk.PDiskId + 1, disk.SlotId}};
+        const auto writeResult = SendToDDiskAndWait<NDDisk::TEvWritePersistentBuffersResult>(
+            ctx, disk.PBServiceId, new NDDisk::TEvWritePersistentBuffers(
+                creds, {0, 0, BlockSize}, 30, {}, destinations, 1000));
+        const auto& results = writeResult->Get()->Record.GetResult();
+        UNIT_ASSERT_VALUES_EQUAL(results.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(results[0].GetPersistentBufferId().GetPDiskId(), disk.PDiskId);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(results[0].GetResult().GetStatus()),
+            static_cast<int>(TReplyStatus::BROKEN));
+
+        const auto readThenWriteResult = SendToDDiskAndWait<NDDisk::TEvWritePersistentBuffersResult>(
+            ctx, disk.PBServiceId, new NDDisk::TEvReadThenWritePersistentBuffers(
+                creds, 20, 1, destinations, 1000));
+        const auto& replicationResults = readThenWriteResult->Get()->Record.GetResult();
+        UNIT_ASSERT_VALUES_EQUAL(replicationResults.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(replicationResults[0].GetPersistentBufferId().GetPDiskId(), disk.PDiskId);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(replicationResults[0].GetResult().GetStatus()),
+            static_cast<int>(TReplyStatus::BROKEN));
+        UNIT_ASSERT_VALUES_EQUAL(replicationResults[1].GetPersistentBufferId().GetPDiskId(), disk.PDiskId + 1);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(replicationResults[1].GetResult().GetStatus()),
+            static_cast<int>(TReplyStatus::ERROR));
+
         auto info = SendToDDiskAndWait<NDDisk::TEvPersistentBufferInfo>(
             ctx, disk.PBServiceId, new NDDisk::TEvGetPersistentBufferInfo(false, true));
         UNIT_ASSERT_VALUES_EQUAL(info->Get()->TabletInfos.size(), 1);

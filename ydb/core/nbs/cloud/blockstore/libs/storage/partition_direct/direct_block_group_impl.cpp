@@ -1122,14 +1122,11 @@ NThreading::TFuture<TDBGFlushResponse> TDirectBlockGroup::SyncWithPBuffer(
 
                     if (auto self = weakSelf.lock()) {
                         flushResponse = self->HandleSyncWithPBufferResponse(
-                            ddiskHostIndex,
-                            f.GetValue(),
-                            segmentCount);
-                        self->OnMultiFlushResponse(
                             pbufferHostIndex,
                             ddiskHostIndex,
                             TMonotonic::Now() - startAt,
-                            flushResponse.Errors);
+                            f.GetValue(),
+                            segmentCount);
                     } else {
                         for (size_t i = 0; i < segmentCount; ++i) {
                             flushResponse.Errors.push_back(
@@ -1145,17 +1142,33 @@ NThreading::TFuture<TDBGFlushResponse> TDirectBlockGroup::SyncWithPBuffer(
 }
 
 TDBGFlushResponse TDirectBlockGroup::HandleSyncWithPBufferResponse(
+    THostIndex pbufferHostIndex,
     THostIndex ddiskHostIndex,
+    TDuration executionTime,
     const TEvSyncResult& response,
     size_t segmentCount)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
-    TDBGFlushResponse result;
+    using TReplyStatus = NKikimrBlobStorage::NDDisk::TReplyStatus;
+    const bool hasAllSegments =
+        response.GetSegmentResults().size() == static_cast<int>(segmentCount);
+    // A healthy destination reports a failed source read in the segment
+    // results and returns ERROR for the request as a whole.
+    const bool sourceBroken =
+        response.GetStatus() == TReplyStatus::ERROR && hasAllSegments &&
+        AnyOf(
+            response.GetSegmentResults(),
+            [](const auto& segment)
+            { return segment.GetStatus() == TReplyStatus::BROKEN; });
 
-    if (HasSuccess(response) &&
-        response.GetSegmentResults().size() == static_cast<int>(segmentCount))
-    {
+    TDBGFlushResponse result;
+    std::optional<THostIndex> brokenHostIndex;
+    if (sourceBroken) {
+        brokenHostIndex = pbufferHostIndex;
+    }
+
+    if (hasAllSegments && (HasSuccess(response) || sourceBroken)) {
         for (size_t i = 0; i < segmentCount; ++i) {
             const auto& segmentResult = response.GetSegmentResults(i);
             result.Errors.push_back(TranslateError(
@@ -1176,7 +1189,7 @@ TDBGFlushResponse TDirectBlockGroup::HandleSyncWithPBufferResponse(
         if (IsSessionBlockedError(error)) {
             HandleBlockedGeneration(ddiskHostIndex, "SyncWithPBuffer");
         } else if (IsDeviceBrokenError(error)) {
-            Oracle.OnDDiskBroken(ddiskHostIndex);
+            brokenHostIndex = ddiskHostIndex;
         }
 
         for (size_t i = 0; i < segmentCount; ++i) {
@@ -1184,6 +1197,12 @@ TDBGFlushResponse TDirectBlockGroup::HandleSyncWithPBufferResponse(
         }
     }
 
+    OnMultiFlushResponse(
+        pbufferHostIndex,
+        ddiskHostIndex,
+        executionTime,
+        result.Errors,
+        brokenHostIndex);
     return result;
 }
 
@@ -2184,6 +2203,7 @@ void TDirectBlockGroup::OnResponse(
         {
             HandleBlockedGeneration(hostIndex, ToString(operation));
         } else if (IsDeviceBrokenError(error)) {
+            Oracle.OnRequestFailed(hostIndex, operation, TInstant::Now());
             Oracle.OnDDiskBroken(hostIndex);
         } else {
             Oracle.OnRequestFailed(hostIndex, operation, TInstant::Now());
@@ -2201,11 +2221,27 @@ void TDirectBlockGroup::OnMultiFlushResponse(
     THostIndex pbufferHostIndex,
     THostIndex ddiskHostIndex,
     TDuration executionTime,
-    const TVector<NProto::TError>& errors)
+    const TVector<NProto::TError>& errors,
+    std::optional<THostIndex> brokenHostIndex)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
     const auto now = TInstant::Now();
+
+    if (brokenHostIndex) {
+        const bool sameHost = pbufferHostIndex == ddiskHostIndex;
+        const auto operation =
+            sameHost ? EOperation::Flush : EOperation::FlushCrossNode;
+        Oracle.OnRequestFailed(*brokenHostIndex, operation, now);
+        if (!sameHost) {
+            const auto peerIndex = *brokenHostIndex == pbufferHostIndex
+                                       ? ddiskHostIndex
+                                       : pbufferHostIndex;
+            Oracle.OnRequestCancelled(peerIndex, operation, now);
+        }
+        Oracle.OnDDiskBroken(*brokenHostIndex);
+        return;
+    }
 
     const bool hasError = AnyOf(
         errors,

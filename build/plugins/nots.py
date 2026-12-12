@@ -366,6 +366,7 @@ def _SETUP_BUILD_ENV(unit: ymake.Unit) -> None:
 
     options = []
     names = set()
+    secret_names = set((unit.get("TS_BUILD_SECRET_ENV") or "").split(","))
     if build_env_var and _should_setup_build_env(unit):
         for name in build_env_var.split(","):
             value = unit.get(f"TS_ENV_{name}")
@@ -384,6 +385,14 @@ def _SETUP_BUILD_ENV(unit: ymake.Unit) -> None:
         double_quote_escaped_value = value.replace('"', '\\"')
         options.append("--env")
         options.append(f'"{name}={double_quote_escaped_value}"')
+
+    declared_secrets = names.intersection(secret_names)
+    if declared_secrets:
+        secret_env = ",".join(sorted(declared_secrets))
+        options.append(_build_directives(["env"], [f"NOTS_BUILD_SECRET_ENV={secret_env}"]))
+        if unit.get_subst("TS_LOCAL_CLI") == "yes" and unit.get("_TS_MOD_NAME") != "TS_PROGRAM":
+            unit.onpeerdir(["devtools/nodejs/ci/release/cinode-masker-bin"])
+            options.append("--masker-root ${NOTS_MASKER_RESOURCE_GLOBAL}")
 
     unit.set(["NOTS_TOOL_BUILD_ENV", " ".join(options)])
 

@@ -6,6 +6,8 @@
 
 A common approach, especially with large datasets, is approximate nearest neighbor (ANN) search, which yields faster results at the possible cost of some accuracy.
 
+For semantic text search, use the same embedding model to convert documents and search phrases into comparable vectors. You can generate both in YQL with [`Knn::ApplyRemoteEmbedder`](../../yql/reference/udf/list/knn.md#applyremoteembedder).
+
 Vector search is widely used in:
 
 * recommendation systems;

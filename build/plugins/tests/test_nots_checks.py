@@ -164,9 +164,10 @@ def test_ts_check_preserves_data_and_runs_user_recipes_after_setup(
     (project / "pnpm-lock.yaml").write_text(
         "lockfileVersion: '9.0'\n"
         "importers:\n  .:\n    devDependencies:\n"
-        "      linked: {specifier: 'workspace:../linked', version: 'link:../linked'}\n"
+        "      linked: {specifier: 'workspace:../linked', version: 'file:../linked'}\n"
         "      registry: 1.0.0\n"
-        "packages:\n  peer@file:../peer:\n    resolution: {type: directory, directory: ../peer}\n"
+        "packages:\n  linked@file:../linked:\n    resolution: {type: directory, directory: ../linked}\n"
+        "  peer@file:../peer:\n    resolution: {type: directory, directory: ../peer}\n"
     )
     if common_hooks:
         (project / "nots.yaml").write_text("nots: {commonConfigPath: ../common.yaml}\npnpmfile: [local.cjs]\n")

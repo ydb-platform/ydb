@@ -142,19 +142,23 @@ class PackageManager(object):
         supported_architectures=None,
     ) -> tuple[list[str], list[str], list[str]]:
         ins = [s_rooted(build_pj_path(self.module_path))]
-        if has_deps or os.path.exists(build_lockfile_path(self.sources_path)):
+        lockfile_path = build_lockfile_path(self.sources_path)
+        has_lockfile = has_deps or os.path.exists(lockfile_path)
+        if has_lockfile:
             ins.append(s_rooted(build_lockfile_path(self.module_path)))
         outs = []
         resources = []
 
         if has_deps and not local_cli:
             for pkg in self.extract_packages_meta_from_lockfiles(
-                [build_lockfile_path(self.sources_path)],
+                [lockfile_path],
                 platform=platform,
                 supported_architectures=supported_architectures,
             ):
                 resources.append(pkg.to_uri())
                 outs.append(b_rooted(self._tarballs_store_path(pkg, store_path)))
+        elif has_lockfile:
+            self.load_lockfile(lockfile_path)
 
         return ins, outs, resources
 

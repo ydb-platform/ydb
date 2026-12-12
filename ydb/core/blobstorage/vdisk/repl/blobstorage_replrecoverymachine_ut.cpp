@@ -207,6 +207,24 @@ namespace NKikimr {
         Y_UNIT_TEST(BasicFunctionalityBlock82) {
             TestBasicFunctionality(TBlobStorageGroupType::Erasure8Plus2Block);
         }
+
+        Y_UNIT_TEST(InvalidPartIdFromVDisk) {
+            const TBlobStorageGroupType gtype(TBlobStorageGroupType::Erasure4Plus2Block);
+            const TLogoBlobID id(1, 1, 1, 0, 100, 0);
+            NRepl::TRecoveryMachine::TPartSet p(id, gtype);
+
+            // part id 0 or beyond the total part count must not abort the recovery machine;
+            // such replies are counted as erroneous (DisksRepliedOther)
+            p.AddData(0, TLogoBlobID(id, 0), NKikimrProto::OK, TRope());
+            p.AddData(1, TLogoBlobID(id, gtype.TotalPartCount() + 1), NKikimrProto::OK, TRope());
+            UNIT_ASSERT_VALUES_EQUAL(p.DisksRepliedOK, 0u);
+            UNIT_ASSERT_VALUES_EQUAL(p.DisksRepliedOther, 3u);
+
+            // valid part ids still work
+            p.AddData(2, TLogoBlobID(id, 1), NKikimrProto::OK, TRope("data"));
+            UNIT_ASSERT_VALUES_EQUAL(p.DisksRepliedOK, 4u);
+            UNIT_ASSERT_VALUES_EQUAL(p.PartsMask, 1u);
+        }
     }
 
 } // NKikimr

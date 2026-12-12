@@ -321,9 +321,6 @@ class TBlobStorageGroupDiscoverRequest : public TBlobStorageGroupRequestActor {
         Y_ABORT_UNLESS(record.HasVDiskID());
         const TVDiskID vdisk = VDiskIDFromVDiskID(record.GetVDiskID());
 
-        Y_ABORT_UNLESS(status == NKikimrProto::OK || status == NKikimrProto::NODATA || status == NKikimrProto::ERROR
-            || status == NKikimrProto::VDISK_ERROR_STATE, "status# %" PRIu32, ui32(status));
-
         DSP_LOG_LOG_S(PriorityForStatusInbound(status), "BSD03",
             "Status# " << NKikimrProto::EReplyStatus_Name(status)
             << " vdisk# " << vdisk.ToString()
@@ -332,13 +329,11 @@ class TBlobStorageGroupDiscoverRequest : public TBlobStorageGroupRequestActor {
         ++GetBlockReplies;
         if (status == NKikimrProto::NODATA) {
             // nothing
-        } else if (status == NKikimrProto::OK) {
-            Y_ABORT_UNLESS(record.HasGeneration());
+        } else if (status == NKikimrProto::OK && record.HasGeneration()) {
             BlockedGen = Max(BlockedGen, record.GetGeneration());
-        } else if (status == NKikimrProto::ERROR || status == NKikimrProto::VDISK_ERROR_STATE) {
-            ++GetBlockErrors;
         } else {
-            Y_ABORT("status: %s" , NKikimrProto::EReplyStatus_Name(status).data());
+            // ERROR, VDISK_ERROR_STATE, OK without Generation and any unexpected status
+            ++GetBlockErrors;
         }
 
         // Not Minimal Restorable, but minimal needed for write to succseed
@@ -380,7 +375,6 @@ class TBlobStorageGroupDiscoverRequest : public TBlobStorageGroupRequestActor {
         const TVDiskID vdisk = VDiskIDFromVDiskID(record.GetVDiskID());
         Y_ABORT_UNLESS(Info->GetTopology().IsValidId(vdisk), "incorrect VDiskId# %s", vdisk.ToString().data());
 
-        Y_ABORT_UNLESS(status == NKikimrProto::OK || status == NKikimrProto::ERROR || status == NKikimrProto::VDISK_ERROR_STATE);
         if (IsIterativeDone) {
             Y_ABORT_UNLESS(TotalRecieved < TotalSent);
             return;
@@ -413,22 +407,27 @@ class TBlobStorageGroupDiscoverRequest : public TBlobStorageGroupRequestActor {
         }
         for (ui32 i = 0, e = (ui32)record.ResultSize(); i != e; ++i) {
             const NKikimrBlobStorage::TQueryResult &result = record.GetResult(i);
-            Y_ABORT_UNLESS(result.HasStatus());
-            NKikimrProto::EReplyStatus recordStatus = result.GetStatus();
-            if (recordStatus == NKikimrProto::ERROR || recordStatus == NKikimrProto::VDISK_ERROR_STATE) {
+            const NKikimrProto::EReplyStatus recordStatus = result.GetStatus();
+            if (!result.HasStatus() || recordStatus == NKikimrProto::ERROR || recordStatus == NKikimrProto::VDISK_ERROR_STATE) {
                 replyStatus = NKikimrProto::ERROR;
                 vDiskData.IsError = true;
                 break;
             } else if (recordStatus == NKikimrProto::NOT_YET || recordStatus == NKikimrProto::OK) {
-                Y_ABORT_UNLESS(result.HasBlobID());
+                if (!result.HasBlobID() || !result.HasIngress()) {
+                    replyStatus = NKikimrProto::ERROR;
+                    vDiskData.IsError = true;
+                    break;
+                }
                 TLogoBlobID id = LogoBlobIDFromLogoBlobID(result.GetBlobID());
-                Y_ABORT_UNLESS(result.HasIngress());
                 TIngress ingress(result.GetIngress());
                 vDiskData.Blobs.emplace_back(id, ingress);
             } else if (recordStatus == NKikimrProto::NODATA) {
                 vDiskData.IsAllRead = true;
             } else {
-                Y_ABORT("status: %s" , NKikimrProto::EReplyStatus_Name(recordStatus).data());
+                // unexpected status from VDisk
+                replyStatus = NKikimrProto::ERROR;
+                vDiskData.IsError = true;
+                break;
             }
         }
         if (record.ResultSize() < vDiskData.LastRequestSize && !vDiskData.IsError && !record.GetIsRangeOverflow()) {

@@ -82,8 +82,13 @@ namespace NKikimr {
                     Y_ABORT_UNLESS(id.FullID() == Id);
                     switch (status) {
                         case NKikimrProto::OK: {
-                            const ui8 partIdx = id.PartId() - 1;
-                            Y_ABORT_UNLESS(partIdx < Parts.size());
+                            const ui32 partId = id.PartId();
+                            if (partId == 0 || partId > Parts.size()) {
+                                // invalid part id from VDisk -- count this disk as replied with error
+                                DisksRepliedOther |= 1 << diskIdx;
+                                break;
+                            }
+                            const ui8 partIdx = partId - 1;
                             PartsMask |= 1 << partIdx;
                             Parts[partIdx] = std::move(data);
                             DisksRepliedOK |= 1 << diskIdx;

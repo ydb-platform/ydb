@@ -1021,12 +1021,13 @@ Y_UNIT_TEST_SUITE(TDistconfNodeRoleTest) {
         UNIT_ASSERT_STRING_CONTAINS(result.GetErrorReason(), "unsupported property");
         UNIT_ASSERT_VALUES_EQUAL(generation(), committed.GetGeneration());
         // An unrelated update carrying the inherited rule verbatim passes the same check after a rollback. This
-        // runtime has no quorum to commit a proposition, so only the validation outcome is observable here; the
-        // accepted update itself is covered by ValidateConfigUpdateKeepsInheritedPileOverride.
+        // runtime has no quorum to commit a proposition, so the proposition gets past validation and then fails on
+        // the quorum; the accepted update itself is covered by ValidateConfigUpdateKeepsInheritedPileOverride.
         result = update([](auto& proposed) {
             proposed.MutableBlobStorageConfig()->MutableDefineBox()->SetName("box-after-rollback");
         });
-        UNIT_ASSERT_C(!result.GetErrorReason().Contains("validation failed"), result.DebugString());
+        UNIT_ASSERT_C(result.GetStatus() == NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::ERROR, result.DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetErrorReason(), "no quorum for ProposedStorageConfig");
     }
 
     Y_UNIT_TEST(DynamicNodeRejectsUnknownPileName) {

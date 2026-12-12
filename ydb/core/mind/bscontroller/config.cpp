@@ -1598,17 +1598,20 @@ namespace NKikimr::NBsController {
                         PDiskFilters.insert(TPDiskFilter::CreateFromRowset(rows));
                     } else {
                         const auto key = rows.template GetValue<typename T::Filter>();
-                        NKikimrBlobStorage::TPDiskFilter proto;
                         const auto [boxId, poolId] = id;
-                        Y_ABORT_UNLESS(proto.ParseFromString(key), "Invalid PDisk filter protobuf: BoxId# %" PRIu64
-                            " StoragePoolId# %" PRIu64, boxId, poolId);
-                        try {
-                            PDiskFilters.insert(TPDiskFilter::Parse(boxId, poolId, proto, &key));
-                        } catch (const TExError&) {
-                            // A future writer may use validation rules this binary does not understand.
-                            PDiskFilters.insert(TPDiskFilter{.BoxId = boxId, .StoragePoolId = poolId,
-                                .SerializedFilter = key, .IsUnsupported = true});
+                        std::optional<TPDiskFilter> filter;
+                        NKikimrBlobStorage::TPDiskFilter proto;
+                        if (proto.ParseFromString(key)) {
+                            try {
+                                filter = TPDiskFilter::Parse(boxId, poolId, proto, &key);
+                            } catch (const TExError&) {
+                                // A future writer may use validation rules this binary does not understand.
+                            }
                         }
+                        // Whatever this binary cannot decode or validate stays an inactive row: it matches no disk,
+                        // survives pool edits that resend it and is erased by its key once a definition omits it.
+                        PDiskFilters.insert(filter ? std::move(*filter) : TPDiskFilter{.BoxId = boxId,
+                            .StoragePoolId = poolId, .SerializedFilter = key, .IsUnsupported = true});
                     }
                     if (!rows.Next()) {
                         return false;
@@ -1717,7 +1720,11 @@ namespace NKikimr::NBsController {
 
         void TBlobStorageController::Serialize(NKikimrBlobStorage::TPDiskFilter *pb, const TStoragePoolInfo::TPDiskFilter &filter) {
             if (filter.SerializedFilter) {
-                Y_ABORT_UNLESS(pb->ParseFromString(*filter.SerializedFilter));
+                if (!pb->ParseFromString(*filter.SerializedFilter)) {
+                    // Bytes this binary cannot decode were kept as an inactive row. They round-trip as an empty filter,
+                    // which ParsePDiskFilters maps back to the same row, and are erased by its key when omitted.
+                    pb->Clear();
+                }
                 return;
             }
 #define SERIALIZE_VARIABLE(NAME) (filter.NAME && (pb->AddProperty()->Set##NAME(*filter.NAME), true))

@@ -210,6 +210,30 @@ Y_UNIT_TEST_SUITE(BsControllerPDiskFilterCompatibility) {
             yexception, "unsupported PDisk filter");
     }
 
+    Y_UNIT_TEST(UndecodableStoredBytesRemainInactiveAndRemovable) {
+        TFixture f;
+        f.Transaction([&] { f.Db.Materialize<Schema>(); });
+        const TString garbage("\x0a\x02\x08", 3); // A truncated Property: not a protobuf message at all.
+        NKikimrBlobStorage::TPDiskFilter proto;
+        UNIT_ASSERT(!proto.ParseFromString(garbage));
+        f.InsertV2(garbage);
+        // Loading must not abort the process: the row is kept inactive, like one that fails validation.
+        const auto loaded = f.Load(7, 11);
+        UNIT_ASSERT_VALUES_EQUAL(loaded.size(), 1);
+        const auto& filter = *loaded.begin();
+        UNIT_ASSERT(filter.IsUnsupported);
+        UNIT_ASSERT_VALUES_EQUAL(*filter.SerializedFilter, garbage);
+        UNIT_ASSERT(!filter.MatchPDisk(TPDiskCategory(NPDisk::DEVICE_TYPE_ROT, 0).GetRaw(), {}, {}, {}));
+        // It reads back as an empty filter; resending that keeps the row, omitting it erases the row by its key.
+        NKikimrBlobStorage::TDefineStoragePool command;
+        TBlobStorageController::Serialize(command.AddPDiskFilter(), filter);
+        UNIT_ASSERT_VALUES_EQUAL(command.GetPDiskFilter(0).PropertySize(), 0);
+        CheckFilters(TPool::ParsePDiskFilters(7, 11, command.GetPDiskFilter(), &loaded), loaded);
+        UNIT_ASSERT_EXCEPTION(TPool::ParsePDiskFilters(7, 11, command.GetPDiskFilter(), nullptr), yexception);
+        f.Update(loaded, {});
+        UNIT_ASSERT(f.V2Keys().empty());
+    }
+
     Y_UNIT_TEST(InvalidStoredFiltersRemainInactiveAndRemovable) {
         TFixture f;
         f.Transaction([&] { f.Db.Materialize<Schema>(); });

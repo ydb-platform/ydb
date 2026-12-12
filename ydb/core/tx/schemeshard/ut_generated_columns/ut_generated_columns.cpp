@@ -1,6 +1,9 @@
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
+#include <ydb/core/tx/schemeshard/ut_helpers/helpers_flags_n.h>
+
+#include <util/string/printf.h>
 
 using namespace NKikimr;
 using namespace NSchemeShard;
@@ -11,6 +14,19 @@ namespace {
 void EnableGeneratedColumns(TTestActorRuntime& runtime) {
     runtime.GetAppData().FeatureFlags.SetEnableGeneratedStored(true);
     runtime.GetAppData().FeatureFlags.SetEnableGeneratedVirtual(true);
+    runtime.GetAppData().FeatureFlags.SetEnableAddColumnGeneratedVirtual(true);
+}
+
+void CreateTableWithVirtualColumn(TTestActorRuntime& runtime, TTestEnv& env, ui64& txId, const TString& tableName,
+    const TString& tableDescription, const TString& virtualColumn, bool alterAddColumn)
+{
+    const TString nameField = TStringBuilder() << "Name: \"" << tableName << "\"\n";
+    TestCreateTable(runtime, ++txId, "/MyRoot", nameField + tableDescription + (alterAddColumn ? TString() : virtualColumn));
+    env.TestWaitNotification(runtime, txId);
+    if (alterAddColumn) {
+        TestAlterTable(runtime, ++txId, "/MyRoot", nameField + virtualColumn);
+        env.TestWaitNotification(runtime, txId);
+    }
 }
 
 const NKikimrSchemeOp::TColumnDescription* FindColumn(const NKikimrScheme::TEvDescribeSchemeResult& describe, const TString& name) {
@@ -68,6 +84,8 @@ void CheckGeneratedColumn(const NKikimrScheme::TEvDescribeSchemeResult& describe
     const auto& generated = column->GetDefaultFromExpression();
     UNIT_ASSERT_VALUES_EQUAL(generated.GetExprText(), expectedExprText);
     UNIT_ASSERT_VALUES_EQUAL(generated.GetStored(), expectedStored);
+    UNIT_ASSERT(generated.HasExprTextVersion());
+    UNIT_ASSERT_VALUES_EQUAL(generated.GetExprTextVersion(), 1u);
 
     TVector<TString> dependencies(generated.GetDependencyColumnNames().begin(), generated.GetDependencyColumnNames().end());
     UNIT_ASSERT_VALUES_EQUAL_C(dependencies.size(), expectedDependencies.size(), "dependency mismatch: " << generated.ShortDebugString());
@@ -147,15 +165,14 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
             /* dependencies */ { "first", "last" });
     }
 
-    Y_UNIT_TEST(VirtualColumnAbsentFromDataShard) {
+    Y_UNIT_TEST_FLAG(VirtualColumnAbsentFromDataShard, AlterAddColumn) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         EnableGeneratedColumns(runtime);
 
         ui64 txId = 100;
 
-        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
-              Name: "Table"
+        CreateTableWithVirtualColumn(runtime, env, txId, "Table", R"(
               Columns { Name: "key" Type: "Uint64" }
               Columns { Name: "a" Type: "Int32" }
               Columns {
@@ -167,6 +184,8 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
                       DependencyColumnNames: ["a"]
                   }
               }
+              KeyColumnNames: ["key"]
+        )", R"(
               Columns {
                   Name: "diff"
                   Type: "Int32"
@@ -176,9 +195,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
                       DependencyColumnNames: ["a"]
                   }
               }
-              KeyColumnNames: ["key"]
-        )");
-        env.TestWaitNotification(runtime, txId);
+        )", AlterAddColumn);
 
         auto describe = DescribePath(runtime, "/MyRoot/Table");
         CheckGeneratedColumn(describe, "diff", "a - 1", /* expectedStored */ false, { "a" });
@@ -191,17 +208,18 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
             "virtual generated column leaked into the datashard schema");
     }
 
-    Y_UNIT_TEST(DropVirtualColumnDoesNotReachDataShard) {
+    Y_UNIT_TEST_FLAG(DropVirtualColumnDoesNotReachDataShard, AlterAddColumn) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         EnableGeneratedColumns(runtime);
 
         ui64 txId = 100;
 
-        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
-              Name: "Table"
+        CreateTableWithVirtualColumn(runtime, env, txId, "Table", R"(
               Columns { Name: "key" Type: "Uint64" }
               Columns { Name: "a" Type: "Int32" }
+              KeyColumnNames: ["key"]
+        )", R"(
               Columns {
                   Name: "diff"
                   Type: "Int32"
@@ -211,9 +229,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
                       DependencyColumnNames: ["a"]
                   }
               }
-              KeyColumnNames: ["key"]
-        )");
-        env.TestWaitNotification(runtime, txId);
+        )", AlterAddColumn);
 
         TestAlterTable(runtime, ++txId, "/MyRoot", R"(
               Name: "Table"
@@ -889,19 +905,162 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"), { NLs::PathNotExist });
     }
 
-    Y_UNIT_TEST(VirtualGeneratedColumnFeatureFlagDisabled) {
+    Y_UNIT_TEST_FLAGS_N(VirtualGeneratedColumnFeatureFlags, bool enableVirtual, bool enableAddVirtual, bool enableStored, bool enableAddStored) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
-        runtime.GetAppData().FeatureFlags.SetEnableGeneratedStored(true);
+        auto& flags = runtime.GetAppData().FeatureFlags;
+        flags.SetEnableGeneratedVirtual(enableVirtual);
+        flags.SetEnableAddColumnGeneratedVirtual(enableAddVirtual);
+        flags.SetEnableGeneratedStored(enableStored);
+        flags.SetEnableAddColumnGeneratedStored(enableAddStored);
+
+        const TString schema = R"(
+            Columns { Name: "key" Type: "Uint32" }
+            KeyColumnNames: ["key"]
+        )";
+        const TString virtualColumn = R"(
+            Columns {
+                Name: "v"
+                Type: "Uint32"
+                DefaultFromExpression {
+                    ExprText: "key + 1u"
+                    Stored: false
+                    DependencyColumnNames: ["key"]
+                }
+            }
+        )";
+        const TString create = R"(Name: "WithVirtual")" + schema + virtualColumn;
+        const TString tableName = R"(Name: "Table")";
+        const TString disabled = "VIRTUAL GENERATED columns are disabled";
 
         ui64 txId = 100;
+        if (enableVirtual) {
+            TestCreateTable(runtime, ++txId, "/MyRoot", create);
+            env.TestWaitNotification(runtime, txId);
+            CheckGeneratedColumn(DescribePath(runtime, "/MyRoot/WithVirtual"), "v", "key + 1u", false, {"key"});
+        } else {
+            TestCreateTable(runtime, ++txId, "/MyRoot", create, {{NKikimrScheme::StatusSchemeError, disabled}});
+            TestDescribeResult(DescribePath(runtime, "/MyRoot/WithVirtual"), {NLs::PathNotExist});
+        }
 
+        TestCreateTable(runtime, ++txId, "/MyRoot", tableName + schema);
+        env.TestWaitNotification(runtime, txId);
+        const TString alter = tableName + virtualColumn;
+        if (enableVirtual && enableAddVirtual) {
+            TestAlterTable(runtime, ++txId, "/MyRoot", alter);
+            env.TestWaitNotification(runtime, txId);
+            CheckGeneratedColumn(DescribePath(runtime, "/MyRoot/Table"), "v", "key + 1u", false, {"key"});
+        } else {
+            const TString error = enableVirtual ? "EnableAddColumnGeneratedVirtual" : disabled;
+            TestAlterTable(runtime, ++txId, "/MyRoot", alter, {{NKikimrScheme::StatusInvalidParameter, error}});
+            UNIT_ASSERT(!FindColumn(DescribePath(runtime, "/MyRoot/Table"), "v"));
+        }
+    }
+
+    Y_UNIT_TEST(AlterAddVirtualColumnRequiresExistingDependencies) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        EnableGeneratedColumns(runtime);
+
+        ui64 txId = 100;
+        const TString table = "Name: \"Table\"\n";
+        TestCreateTable(runtime, ++txId, "/MyRoot", table + R"(
+            Columns { Name: "key" Type: "Uint32" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        const TString generated = R"(
+            Columns {
+                Name: "v"
+                Type: "Int32"
+                DefaultFromExpression {
+                    ExprText: "d"
+                    Stored: false
+                    DependencyColumnNames: ["d"]
+                }
+            }
+        )";
+        const TString dependency = R"(Columns { Name: "d" Type: "Int32" })";
+
+        for (const auto& columns : {generated + dependency, dependency + generated}) {
+            TestAlterTable(runtime, ++txId, "/MyRoot", table + columns,
+                {{NKikimrScheme::StatusInvalidParameter, "references an unknown column: d"}});
+
+            const auto describe = DescribePath(runtime, "/MyRoot/Table");
+            UNIT_ASSERT(!FindColumn(describe, "d"));
+            UNIT_ASSERT(!FindColumn(describe, "v"));
+        }
+
+        TestAlterTable(runtime, ++txId, "/MyRoot", table + dependency);
+        env.TestWaitNotification(runtime, txId);
+        TestAlterTable(runtime, ++txId, "/MyRoot", table + generated);
+        env.TestWaitNotification(runtime, txId);
+        CheckGeneratedColumn(DescribePath(runtime, "/MyRoot/Table"), "v", "d", false, {"d"});
+    }
+
+    Y_UNIT_TEST(AlterAddVirtualColumnWithDependencyNullabilityChangeRejected) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableNotNullDataColumns(true));
+        EnableGeneratedColumns(runtime);
+
+        ui64 txId = 100;
+        const TString table = "Name: \"Table\"\n";
+        TestCreateTable(runtime, ++txId, "/MyRoot", table + R"(
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "a" Type: "Int32" NotNull: true }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        const TString generated = R"(
+            Columns {
+                Name: "v"
+                Type: "Int32"
+                DefaultFromExpression {
+                    ExprText: "a"
+                    Stored: false
+                    DependencyColumnNames: ["a"]
+                }
+            }
+        )";
+        const TString dependency = R"(Columns { Name: "a" NotNull: false })";
+
+        for (const auto& columns : {generated + dependency, dependency + generated}) {
+            TestAlterTable(runtime, ++txId, "/MyRoot", table + columns,
+                {{NKikimrScheme::StatusInvalidParameter, "dependency 'a' has a pending change"}});
+
+            const auto describe = DescribePath(runtime, "/MyRoot/Table");
+            const auto* a = FindColumn(describe, "a");
+            UNIT_ASSERT(a && a->GetNotNull());
+            UNIT_ASSERT(!FindColumn(describe, "v"));
+        }
+
+        TestAlterTable(runtime, ++txId, "/MyRoot", table + dependency);
+        env.TestWaitNotification(runtime, txId);
+        TestAlterTable(runtime, ++txId, "/MyRoot", table + generated);
+        env.TestWaitNotification(runtime, txId);
+        const auto describe = DescribePath(runtime, "/MyRoot/Table");
+        const auto* a = FindColumn(describe, "a");
+        UNIT_ASSERT(a && !a->GetNotNull());
+        CheckGeneratedColumn(describe, "v", "a", false, {"a"});
+    }
+
+    Y_UNIT_TEST(AlterAddVirtualColumnValidatesDependencies) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        EnableGeneratedColumns(runtime);
+
+        ui64 txId = 100;
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
               Name: "Table"
-              Columns { Name: "key" Type: "Uint32" }
-              Columns { Name: "a"   Type: "Int32"  }
+              Columns { Name: "key" Type: "Uint64" }
+              Columns { Name: "a" Type: "Int32" }
+              Columns { Name: "b" Type: "Int32" }
+              Columns { Name: "building" Type: "Int32" IsBuildInProgress: true }
+              Columns { Name: "setting_not_null" Type: "Int32" SetNotNullInProgress: true }
               Columns {
-                  Name: "sum"
+                  Name: "existing"
                   Type: "Int32"
                   DefaultFromExpression {
                       ExprText: "a + 1"
@@ -910,10 +1069,523 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
                   }
               }
               KeyColumnNames: ["key"]
-        )",
-            { { NKikimrScheme::StatusSchemeError, "VIRTUAL GENERATED columns are disabled" } });
+        )");
+        env.TestWaitNotification(runtime, txId);
 
-        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"), { NLs::PathNotExist });
+        const TVector<std::pair<TString, TString>> cases = {
+            {"v", "can not reference itself"},
+            {"missing", "references an unknown column"},
+            {"existing", "references another generated column"},
+            {"building", "dependency 'building' has a pending change"},
+            {"setting_not_null", "dependency 'setting_not_null' has a pending change"},
+        };
+
+        for (const auto& [dependency, error] : cases) {
+            TestAlterTable(runtime, ++txId, "/MyRoot", TStringBuilder() << R"(
+                  Name: "Table"
+                  Columns {
+                      Name: "v"
+                      Type: "Int32"
+                      DefaultFromExpression {
+                          ExprText: "a + 2"
+                          Stored: false
+                          DependencyColumnNames: [")" << dependency << R"("]
+                      }
+                  }
+            )", {{NKikimrScheme::StatusInvalidParameter, error}});
+
+            UNIT_ASSERT(!FindColumn(DescribePath(runtime, "/MyRoot/Table"), "v"));
+        }
+
+        const TString addVirtualColumn = R"(
+              Name: "Table"
+              Columns {
+                  Name: "v"
+                  Type: "Int32"
+                  DefaultFromExpression {
+                      ExprText: "b + 1"
+                      Stored: false
+                      DependencyColumnNames: ["b"]
+                  }
+              }
+        )";
+        for (const auto* change : {R"(DropColumns { Name: "b" })", R"(Columns { Name: "b" EmptyDefault: NULL_VALUE })"}) {
+            TestAlterTable(runtime, ++txId, "/MyRoot", addVirtualColumn + change,
+                {{NKikimrScheme::StatusInvalidParameter, "dependency 'b' has a pending change"}});
+        }
+
+        const auto describe = DescribePath(runtime, "/MyRoot/Table");
+        UNIT_ASSERT(FindColumn(describe, "b"));
+        UNIT_ASSERT(!FindColumn(describe, "v"));
+    }
+
+    Y_UNIT_TEST_FLAG(GeneratedColumnTrustsSuppliedDependencies, AlterAddColumn) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        EnableGeneratedColumns(runtime);
+
+        ui64 txId = 100;
+        CreateTableWithVirtualColumn(runtime, env, txId, "Table", R"(
+              Columns { Name: "key" Type: "Uint64" }
+              Columns { Name: "a" Type: "Int32" }
+              Columns { Name: "b" Type: "Int32" }
+              KeyColumnNames: ["key"]
+        )", R"(
+              Columns {
+                  Name: "v"
+                  Type: "Int32"
+                  DefaultFromExpression {
+                      ExprText: "a + 1"
+                      Stored: false
+                      DependencyColumnNames: ["b"]
+                  }
+              }
+        )", AlterAddColumn);
+
+        CheckGeneratedColumn(DescribePath(runtime, "/MyRoot/Table"), "v", "a + 1", false, {"b"});
+
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+              Name: "Table"
+              DropColumns { Name: "b" }
+        )", {{NKikimrScheme::StatusInvalidParameter, "used by generated column"}});
+
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+              Name: "Table"
+              DropColumns { Name: "a" }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        UNIT_ASSERT(!FindColumn(DescribePath(runtime, "/MyRoot/Table"), "a"));
+    }
+
+    Y_UNIT_TEST(AlterAddVirtualGeneratedColumnFeatureFlags) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        EnableGeneratedColumns(runtime);
+        runtime.GetAppData().FeatureFlags.ClearEnableAddColumnGeneratedVirtual();
+        UNIT_ASSERT(!runtime.GetAppData().FeatureFlags.GetEnableAddColumnGeneratedVirtual());
+
+        ui64 txId = 100;
+        const TString virtualColumn = R"(
+              Columns {
+                  Name: "v"
+                  Type: "Int32"
+                  DefaultFromExpression {
+                      ExprText: "a + 1"
+                      Stored: false
+                      DependencyColumnNames: ["a"]
+                  }
+              }
+        )";
+        TestCreateTable(runtime, ++txId, "/MyRoot", TStringBuilder() << R"(
+              Name: "Table"
+              Columns { Name: "key" Type: "Uint64" }
+              Columns { Name: "a" Type: "Int32" }
+              KeyColumnNames: ["key"]
+        )" << virtualColumn);
+        env.TestWaitNotification(runtime, txId);
+        CheckGeneratedColumn(DescribePath(runtime, "/MyRoot/Table"), "v", "a + 1", false, {"a"});
+
+        const TString addition = R"(
+              Name: "Table"
+              Columns {
+                  Name: "added"
+                  Type: "Int32"
+                  DefaultFromExpression {
+                      ExprText: "a - 1"
+                      Stored: false
+                      DependencyColumnNames: ["a"]
+                  }
+              }
+        )";
+        TestAlterTable(runtime, ++txId, "/MyRoot", addition,
+            {{NKikimrScheme::StatusInvalidParameter, "EnableAddColumnGeneratedVirtual"}});
+        UNIT_ASSERT(!FindColumn(DescribePath(runtime, "/MyRoot/Table"), "added"));
+
+        runtime.GetAppData().FeatureFlags.SetEnableAddColumnGeneratedVirtual(true);
+        runtime.GetAppData().FeatureFlags.SetEnableGeneratedVirtual(false);
+        TestAlterTable(runtime, ++txId, "/MyRoot", addition,
+            {{NKikimrScheme::StatusInvalidParameter, "VIRTUAL GENERATED columns are disabled"}});
+
+        runtime.GetAppData().FeatureFlags.SetEnableGeneratedVirtual(true);
+        TestAlterTable(runtime, ++txId, "/MyRoot", addition);
+        env.TestWaitNotification(runtime, txId);
+        CheckGeneratedColumn(DescribePath(runtime, "/MyRoot/Table"), "added", "a - 1", false, {"a"});
+
+        runtime.GetAppData().FeatureFlags.SetEnableAddColumnGeneratedVirtual(false);
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+              Name: "Table"
+              Columns { Name: "b" Type: "Int32" }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+              Name: "Table"
+              DropColumns { Name: "added" }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        UNIT_ASSERT(!FindColumn(DescribePath(runtime, "/MyRoot/Table"), "added"));
+    }
+
+    Y_UNIT_TEST_FLAG(AlterAddVirtualColumnOnTtlDependency, DisableTtl) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        EnableGeneratedColumns(runtime);
+
+        ui64 txId = 100;
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+              Name: "Table"
+              Columns { Name: "key" Type: "Uint64" }
+              Columns { Name: "ts" Type: "Timestamp" }
+              KeyColumnNames: ["key"]
+              TTLSettings { Enabled { ColumnName: "ts" ExpireAfterSeconds: 3600 } }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestAlterTable(runtime, ++txId, "/MyRoot", TStringBuilder() << R"(
+              Name: "Table"
+              Columns {
+                  Name: "v"
+                  Type: "Timestamp"
+                  DefaultFromExpression {
+                      ExprText: "ts"
+                      Stored: false
+                      DependencyColumnNames: ["ts"]
+                  }
+              }
+        )" << (DisableTtl ? "TTLSettings { Disabled {} }" : ""));
+        env.TestWaitNotification(runtime, txId);
+
+        const auto describe = DescribePath(runtime, "/MyRoot/Table");
+        CheckGeneratedColumn(describe, "v", "ts", false, {"ts"});
+        const auto& ttl = describe.GetPathDescription().GetTable().GetTTLSettings();
+        if (DisableTtl) {
+            UNIT_ASSERT(ttl.HasDisabled());
+        } else {
+            UNIT_ASSERT_VALUES_EQUAL(ttl.GetEnabled().GetColumnName(), "ts");
+            UNIT_ASSERT_VALUES_EQUAL(ttl.GetEnabled().GetExpireAfterSeconds(), 3600u);
+        }
+    }
+
+    Y_UNIT_TEST(AlterAddVirtualColumnChecksMigratedTableVersion) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        EnableGeneratedColumns(runtime);
+
+        ui64 txId = 100;
+        TestCreateSubDomain(runtime, ++txId, "/MyRoot", R"(Name: "Tenant")");
+        TestAlterSubDomain(runtime, ++txId, "/MyRoot", R"(
+            Name: "Tenant"
+            PlanResolution: 50
+            Coordinators: 1
+            Mediators: 1
+            TimeCastBucketsPerMediator: 2
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestCreateTable(runtime, ++txId, "/MyRoot/Tenant", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint64" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestUpgradeSubDomain(runtime, ++txId, "/MyRoot", "Tenant");
+        env.TestWaitNotification(runtime, txId);
+
+        TestUpgradeSubDomainDecision(runtime, ++txId, "/MyRoot", "Tenant", NKikimrSchemeOp::TUpgradeSubDomain::Commit);
+        env.TestWaitNotification(runtime, txId);
+
+        ui64 tenantSchemeShard = 0;
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Tenant"), {
+            NLs::IsExternalSubDomain("Tenant"),
+            NLs::ExtractTenantSchemeshard(&tenantSchemeShard),
+        });
+        const auto describe = DescribePath(runtime, tenantSchemeShard, "/MyRoot/Tenant/Table");
+        const auto& table = describe.GetPathDescription().GetTable();
+        const auto& self = describe.GetPathDescription().GetSelf();
+        const TPathId pathId(self.GetSchemeshardId(), self.GetPathId());
+        UNIT_ASSERT_VALUES_EQUAL(pathId.OwnerId, TTestTxConfig::SchemeShard);
+        UNIT_ASSERT_VALUES_UNEQUAL(pathId.OwnerId, tenantSchemeShard);
+
+        const auto sendAlter = [&](ui64 expectedVersion, bool explicitOwner) {
+            auto* request = AlterTableRequest(tenantSchemeShard, ++txId, "/MyRoot/Tenant", R"(
+                Name: "Table"
+                Columns {
+                    Name: "v"
+                    Type: "Uint64"
+                    DefaultFromExpression {
+                        ExprText: "key"
+                        DependencyColumnNames: ["key"]
+                    }
+                }
+            )");
+            auto& tx = *request->Record.MutableTransaction(0);
+            pathId.ToProto(tx.MutableAlterTable()->MutablePathId());
+            auto& applyIf = *tx.AddApplyIf();
+            applyIf.SetPathId(pathId.LocalPathId);
+            if (explicitOwner) {
+                applyIf.SetPathOwnerId(pathId.OwnerId);
+            }
+            applyIf.SetPathVersion(expectedVersion);
+            applyIf.SetCheckEntityVersion(true);
+            AsyncSend(runtime, tenantSchemeShard, request);
+        };
+
+        const auto version = table.GetTableSchemaVersion();
+        sendAlter(version, false);
+        TestModificationResults(runtime, txId, {{NKikimrScheme::StatusPreconditionFailed, "no path with id"}});
+
+        sendAlter(version + 1, true);
+        TestModificationResults(runtime, txId, {{NKikimrScheme::StatusPreconditionFailed, "path version mistmach"}});
+
+        sendAlter(version, true);
+        TestModificationResult(runtime, txId);
+        env.TestWaitNotification(runtime, txId, tenantSchemeShard);
+        CheckGeneratedColumn(DescribePath(runtime, tenantSchemeShard, "/MyRoot/Tenant/Table"), "v", "key", false, {"key"});
+    }
+
+    Y_UNIT_TEST(AlterAddVirtualColumnKeepsExistingTtlAfterQuotaChange) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        EnableGeneratedColumns(runtime);
+
+        ui64 txId = 100;
+        TestCreateSubDomain(runtime, ++txId, "/MyRoot", R"(
+            Name: "Tenant"
+            PlanResolution: 50
+            Coordinators: 1
+            Mediators: 1
+            TimeCastBucketsPerMediator: 2
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        const auto ttlRunInterval = TDuration::Minutes(15);
+        const TString ttlSettings = Sprintf(R"(
+            TTLSettings {
+                Enabled {
+                    ColumnName: "ts"
+                    ExpireAfterSeconds: 3600
+                    SysSettings { RunInterval: %)" PRIu64 R"( }
+                }
+            }
+        )", ttlRunInterval.GetValue());
+
+        TestCreateTable(runtime, ++txId, "/MyRoot/Tenant", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint64" }
+            Columns { Name: "ts" Type: "Timestamp" }
+            KeyColumnNames: ["key"]
+        )" + ttlSettings);
+        env.TestWaitNotification(runtime, txId);
+
+        TestAlterSubDomain(runtime, ++txId, "/MyRoot", R"(
+            Name: "Tenant"
+            DatabaseQuotas { ttl_min_run_internal_seconds: 1800 }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestAlterTable(runtime, ++txId, "/MyRoot/Tenant", R"(
+            Name: "Table"
+        )" + ttlSettings, {{NKikimrScheme::StatusInvalidParameter, "TTL run interval cannot be less than limit: 1800"}});
+
+        TestAlterTable(runtime, ++txId, "/MyRoot/Tenant", R"(
+            Name: "Table"
+            Columns {
+                Name: "v"
+                Type: "Uint64"
+                DefaultFromExpression {
+                    ExprText: "key"
+                    DependencyColumnNames: ["key"]
+                }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        const auto describe = DescribePath(runtime, "/MyRoot/Tenant/Table");
+        CheckGeneratedColumn(describe, "v", "key", false, {"key"});
+        const auto& ttl = describe.GetPathDescription().GetTable().GetTTLSettings().GetEnabled();
+        UNIT_ASSERT_VALUES_EQUAL(ttl.GetColumnName(), "ts");
+        UNIT_ASSERT_VALUES_EQUAL(ttl.GetSysSettings().GetRunInterval(), ttlRunInterval.GetValue());
+    }
+
+    Y_UNIT_TEST(AlterAddNotNullVirtualColumnSurvivesRestart) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        EnableGeneratedColumns(runtime);
+
+        ui64 txId = 100;
+        CreateTableWithVirtualColumn(runtime, env, txId, "Table", R"(
+              Columns { Name: "key" Type: "Uint64" }
+              Columns { Name: "a" Type: "Int32" }
+              KeyColumnNames: ["key"]
+        )", R"(
+              Columns {
+                  Name: "v"
+                  Type: "Int32"
+                  NotNull: true
+                  DefaultFromExpression {
+                      ExprText: "COALESCE(a, 0) + 1"
+                      Stored: false
+                      DependencyColumnNames: ["a"]
+                  }
+              }
+        )", /* alterAddColumn */ true);
+
+        const auto checkSchema = [&]() {
+            const auto describe = DescribePath(runtime, "/MyRoot/Table");
+            CheckGeneratedColumn(describe, "v", "COALESCE(a, 0) + 1", false, {"a"});
+            UNIT_ASSERT(FindColumn(describe, "v")->GetNotNull());
+            const auto datashard = GetDataShardTableDescription(runtime, "/MyRoot/Table");
+            UNIT_ASSERT(!FindDataShardColumn(datashard, "v"));
+        };
+        checkSchema();
+
+        GracefulRestartTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        checkSchema();
+
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+              Name: "Table"
+              DropColumns { Name: "a" }
+        )", {{NKikimrScheme::StatusInvalidParameter, "used by generated column 'v'"}});
+    }
+
+    Y_UNIT_TEST(VirtualColumnRejectsPgResultTypes) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableTablePgTypes(true).DisablePgCompatibility(false));
+        EnableGeneratedColumns(runtime);
+
+        const TString table = R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "payload" Type: "pgint4" }
+            KeyColumnNames: ["key"]
+        )";
+        const auto virtualColumn = [](bool notNull) -> TString {
+            return TStringBuilder() << R"(
+                Columns {
+                    Name: "v"
+                    Type: "pgint4"
+                    NotNull: )" << (notNull ? "true" : "false") << R"(
+                    DefaultFromExpression {
+                        ExprText: "payload"
+                        Stored: false
+                        DependencyColumnNames: ["payload"]
+                    }
+                }
+            )";
+        };
+        const TString error = "PostgreSQL types are not supported for columns with DEFAULT or GENERATED expressions: v";
+
+        ui64 txId = 100;
+        for (const bool notNull : {false, true}) {
+            TestCreateTable(runtime, ++txId, "/MyRoot", table + virtualColumn(notNull), {{NKikimrScheme::StatusSchemeError, error}});
+        }
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", table);
+        env.TestWaitNotification(runtime, txId);
+
+        for (const bool notNull : {false, true}) {
+            TestAlterTable(runtime, ++txId, "/MyRoot", R"(Name: "Table")" + virtualColumn(notNull), {{NKikimrScheme::StatusInvalidParameter, error}});
+        }
+
+        UNIT_ASSERT(!FindColumn(DescribePath(runtime, "/MyRoot/Table"), "v"));
+    }
+
+    Y_UNIT_TEST(VirtualColumnRejectsFulltextRowId) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableNotNullDataColumns(true));
+        EnableGeneratedColumns(runtime);
+
+        const TString table = R"(
+            Name: "Table"
+            SystemColumnNamesAllowed: true
+        )";
+        const TString key = R"(
+            Columns { Name: "key" Type: "Utf8" }
+            KeyColumnNames: ["key"]
+        )";
+        const TString virtualRowId = R"(
+            Columns {
+                Name: "__ydb_row_id"
+                Type: "Uint64"
+                NotNull: true
+                DefaultFromExpression { ExprText: "1ul" Stored: false }
+            }
+        )";
+        const TString error = "Column '__ydb_row_id' cannot be VIRTUAL GENERATED";
+
+        ui64 txId = 100;
+        TestCreateTable(runtime, ++txId, "/MyRoot", table + key + virtualRowId, {{NKikimrScheme::StatusSchemeError, error}});
+        TestCreateTable(runtime, ++txId, "/MyRoot", table + key);
+        env.TestWaitNotification(runtime, txId);
+
+        TestAlterTable(runtime, ++txId, "/MyRoot", table + virtualRowId, {{NKikimrScheme::StatusInvalidParameter, error}});
+        UNIT_ASSERT(!FindColumn(DescribePath(runtime, "/MyRoot/Table"), "__ydb_row_id"));
+    }
+
+    Y_UNIT_TEST(AlterCannotAddStoredGeneratedColumnWithoutBackfill) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        EnableGeneratedColumns(runtime);
+
+        ui64 txId = 100;
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "a" Type: "Int32" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns {
+                Name: "sum"
+                Type: "Int32"
+                DefaultFromExpression {
+                    ExprText: "a + 1"
+                    Stored: true
+                    DependencyColumnNames: ["a"]
+                }
+            }
+        )", {{NKikimrScheme::StatusInvalidParameter, "Adding STORED GENERATED columns is not supported"}});
+
+        UNIT_ASSERT(!FindColumn(DescribePath(runtime, "/MyRoot/Table"), "sum"));
+    }
+
+    Y_UNIT_TEST(AlterAddStoredGeneratedColumnFeatureFlagDisabled) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        EnableGeneratedColumns(runtime);
+
+        ui64 txId = 100;
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+              Name: "Table"
+              Columns { Name: "key" Type: "Uint32" }
+              Columns { Name: "a"   Type: "Int32"  }
+              KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        runtime.GetAppData().FeatureFlags.SetEnableGeneratedStored(false);
+
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+              Name: "Table"
+              Columns {
+                  Name: "sum"
+                  Type: "Int32"
+                  DefaultFromExpression {
+                      ExprText: "a + 1"
+                      Stored: true
+                      DependencyColumnNames: ["a"]
+                  }
+              }
+        )",
+            { { NKikimrScheme::StatusInvalidParameter, "STORED GENERATED columns are disabled" } });
+
+        auto describe = DescribePath(runtime, "/MyRoot/Table");
+        UNIT_ASSERT(!FindColumn(describe, "sum"));
     }
 
     Y_UNIT_TEST_FLAG(AlterSetSequenceDefaultOnGeneratedDependencyRejected, Stored) {
@@ -961,7 +1633,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         UNIT_ASSERT(!FindColumn(describe, "g"));
     }
 
-    Y_UNIT_TEST_FLAG(AlterAddGeneratedColumnRejected, Stored) {
+    Y_UNIT_TEST(AlterAddVirtualColumnWithSerialDependency) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         EnableGeneratedColumns(runtime);
@@ -978,20 +1650,19 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         )pb");
         env.TestWaitNotification(runtime, txId);
 
-        TestAlterTable(runtime, ++txId, "/MyRoot", TStringBuilder() << R"pb(
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"pb(
             Name: "Table"
             Columns {
                 Name: "g"
                 Type: "Int64"
                 DefaultFromExpression {
                     ExprText: "d * 10"
-                    Stored: )pb" << (Stored ? "true" : "false") << R"pb(
                     DependencyColumnNames: ["d"]
                 }
             }
-        )pb", {{NKikimrScheme::StatusInvalidParameter, "Adding a column with a GENERATED ALWAYS AS expression is not supported"}});
+        )pb");
+        env.TestWaitNotification(runtime, txId);
 
-        auto describe = DescribePath(runtime, "/MyRoot/Table");
-        UNIT_ASSERT(!FindColumn(describe, "g"));
+        CheckGeneratedColumn(DescribePath(runtime, "/MyRoot/Table"), "g", "d * 10", false, {"d"});
     }
 }

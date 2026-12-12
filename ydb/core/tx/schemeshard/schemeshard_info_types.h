@@ -1309,6 +1309,7 @@ public:
         bool EnableGeneratedVirtual = false;
         bool EnableDataTiering = false;
         bool EnableDefaultFromExpression = false;
+        bool EnableAddColumnGeneratedVirtual = false;
     };
 
     static TAlterDataPtr CreateAlterData(

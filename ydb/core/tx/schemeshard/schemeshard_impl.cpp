@@ -1717,9 +1717,15 @@ bool TSchemeShard::CheckApplyIf(const NKikimrSchemeOp::TModifyScheme& scheme, TS
     const auto& conditions = scheme.GetApplyIf();
 
     for (const auto& item: conditions) {
+        if (item.HasPathOwnerId() && !item.HasPathId()) {
+            errStr = "fail user constraint in ApplyIf section: PathOwnerId requires PathId";
+            return false;
+        }
+
         if (item.HasPathId()) {
-            TLocalPathId localPathId = item.GetPathId();
-            const auto pathId = TPathId(TabletID(), localPathId);
+            const auto ownerId = item.HasPathOwnerId() ? item.GetPathOwnerId() : TabletID();
+            const TLocalPathId localPathId = item.GetPathId();
+            const TPathId pathId(ownerId, localPathId);
 
             if (!PathsById.contains(pathId)) {
                 errStr = TStringBuilder()

@@ -22,6 +22,7 @@
 #include <ydb/services/metadata/abstract/kqp_common.h>
 #include <ydb/services/metadata/manager/abstract.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/overloaded.h>
 
 namespace NKikimr::NKqp {
@@ -1309,7 +1310,7 @@ public:
         return tablePromise.GetFuture();
     }
 
-    TFuture<TGenericResult> PrepareAlterTable(const TString&, NKikimrKqp::TKqpAlterTableRequest&& req,
+    TFuture<TGenericResult> PrepareAlterTable(const TString& cluster, NKikimrKqp::TKqpAlterTableRequest&& req,
         const TMaybe<TString>&, ui64 flags, NKikimrIndexBuilder::TIndexBuildSettings&& buildSettings)
     {
         YQL_ENSURE(SessionCtx->Query().PreparingQuery);
@@ -1425,10 +1426,22 @@ public:
             return tablePromise.GetFuture();
         }
 
+        TTableId generatedColumnTable;
+        if (AnyOf(req.add_columns(), [](const auto& column) {
+            return column.HasDefaultFromExpression() && !column.GetDefaultFromExpression().GetWritable();
+        })) {
+            const auto& table = *SessionCtx->Tables().GetTable(cluster, req.path()).Metadata;
+            if (!table.SchemaVersion) {
+                return MakeFuture(ResultFromIssues<TGenericResult>(TIssuesIds::KIKIMR_BAD_REQUEST,
+                    "Add a VIRTUAL GENERATED column in a separate query after creating the table.", {}));
+            }
+            generatedColumnTable = TTableId(table.PathId.OwnerId(), table.PathId.TableId(), table.SchemaVersion);
+        }
+
         auto profilesFuture = Gateway->GetTableProfiles();
         auto sessionCtx = SessionCtx;
         profilesFuture.Subscribe(
-            [tablePromise, sessionCtx, alterReq = std::move(req), buildSettings = std::move(buildSettings)](
+            [tablePromise, sessionCtx, generatedColumnTable, alterReq = std::move(req), buildSettings = std::move(buildSettings)](
                 const TFuture<IKqpGateway::TKqpTableProfilesResult> &future) mutable {
                 auto profilesResult = future.GetValue();
                 if (!profilesResult.Success()) {
@@ -1443,8 +1456,6 @@ public:
                 phyTx.SetType(NKqpProto::TKqpPhyTx::TYPE_SCHEME);
 
                 NKikimrSchemeOp::TModifyScheme modifyScheme;
-
-
                 const TPathId invalidPathId;
                 Ydb::StatusIds::StatusCode code;
                 TString error;
@@ -1454,6 +1465,10 @@ public:
                     errResult.SetStatus(NYql::YqlStatusFromYdbStatus(code));
                     tablePromise.SetValue(errResult);
                     return;
+                }
+
+                if (generatedColumnTable.SchemaVersion) {
+                    NSchemeHelpers::SetAlterTableVersionGuard(modifyScheme, generatedColumnTable.PathId, generatedColumnTable.SchemaVersion);
                 }
 
                 if (buildSettings.has_column_build_operation()) {

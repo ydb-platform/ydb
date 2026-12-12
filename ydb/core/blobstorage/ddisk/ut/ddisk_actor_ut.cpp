@@ -12767,10 +12767,23 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
                 ctx.Runtime.Send(new IEventHandle(read.Sender, source, result, 0, read.Cookie), NodeId);
             };
 
+            // The periodic PB space check can fire while waiting for the retry read.
+            const auto waitForSourceRead = [&] {
+                const auto edges = ctx.ClientWaitEdges({source});
+                for (;;) {
+                    auto read = ctx.Runtime.WaitForEdgeActorEvent(edges);
+                    if (ctx.ConsumeUnsolicitedPDiskEvent(read)) {
+                        continue;
+                    }
+                    UNIT_ASSERT_VALUES_EQUAL(read->Recipient, source);
+                    UNIT_ASSERT_VALUES_EQUAL(read->GetTypeRewrite(),
+                        pb ? NDDisk::TEvReadPersistentBuffer::EventType : NDDisk::TEvRead::EventType);
+                    return read;
+                }
+            };
+
             SendToDDisk(ctx, disk.ServiceId, makeSync().release(), 701);
-            auto lostRead = ctx.Runtime.WaitForEdgeActorEvent({source});
-            UNIT_ASSERT_VALUES_EQUAL(lostRead->GetTypeRewrite(),
-                pb ? NDDisk::TEvReadPersistentBuffer::EventType : NDDisk::TEvRead::EventType);
+            auto lostRead = waitForSourceRead();
             AdvanceDDiskTestTime(ctx, TDuration::Seconds(29));
             auto busy = SendToDDiskAndWait<NDDisk::TEvSyncResult>(ctx, disk.ServiceId, makeSync().release(), 702);
             AssertStatus(busy, TReplyStatus::BUSY);
@@ -12785,8 +12798,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             UNIT_ASSERT_VALUES_EQUAL(segment.GetErrorReason(), "source read timed out");
 
             SendToDDisk(ctx, disk.ServiceId, makeSync().release(), 703);
-            auto retryRead = ctx.Runtime.WaitForEdgeActorEvent({source, ctx.Edge});
-            UNIT_ASSERT_VALUES_EQUAL(retryRead->Recipient, source);
+            auto retryRead = waitForSourceRead();
             UNIT_ASSERT(lostRead->Cookie != retryRead->Cookie);
             answerSource(*lostRead, 'A');
             answerSource(*retryRead, 'B');

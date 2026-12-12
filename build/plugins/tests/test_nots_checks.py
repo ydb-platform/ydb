@@ -230,7 +230,8 @@ def test_ts_check_preserves_data_and_runs_user_recipes_after_setup(
 
     nots._TS_CHECK_CONFIGURE(unit, "TS_TEST_FOR")
 
-    assert dependencies == ["linked", "peer"]
+    expected_peers = [] if hermetic else ["linked", "peer"]
+    assert dependencies == expected_peers
     assert len(records) == 1
     record = records[0][1]
     if check_type == "test":
@@ -249,8 +250,7 @@ def test_ts_check_preserves_data_and_runs_user_recipes_after_setup(
         setup,
         "extract-outputs",
         "app",
-        "linked",
-        "peer",
+        *expected_peers,
         "podman-compose",
     ]
 

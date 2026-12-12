@@ -3706,7 +3706,7 @@ void TTenantsManager::Handle(TEvConsole::TEvGetOperationRequest::TPtr &ev, const
     FillOperationStatus(rec.GetRequest().id(), rec.GetUserToken(), operation, ctx);
 
     if (operation.status())
-        Counters.Inc(operation.status(), COUNTER_CREATE_RESPONSES);
+        Counters.Inc(operation.status(), COUNTER_GET_OPERATION_RESPONSES);
 
     YDB_LOG_TRACE_CTX(ctx, "Send TEvConsole::TEvGetOperationResponse",
         {"ev", resp->Record.ShortDebugString()});

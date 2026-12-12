@@ -38,7 +38,8 @@ namespace NKikimr::NConsole {
                         entry.Path = SplitPath(Operation.GetPath());
                         entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpPath;
                         entry.SyncVersion = true;
-                        Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()));
+                        Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()),
+                            IEventHandle::FlagTrackDelivery);
                     }
                     return;
                 }
@@ -79,6 +80,12 @@ namespace NKikimr::NConsole {
                 Progress();
             }
 
+            void Handle(TEvents::TEvUndelivered::TPtr& ev) {
+                if (ev->Get()->SourceType == TEvTxProxySchemeCache::TEvNavigateKeySet::EventType) {
+                    Resolving = false;
+                }
+            }
+
             void Handle(NSchemeShard::TEvSchemeShard::TEvDatabaseFreezeResult::TPtr& ev) {
                 const auto& result = ev->Get()->Record;
                 if (result.GetEpoch() != Operation.GetEpoch()) {
@@ -109,8 +116,7 @@ namespace NKikimr::NConsole {
             }
 
             void Wakeup() {
-                // Navigation may have been lost while a local service was restarting.
-                Resolving = false;
+                // An outstanding navigation stays in flight until a reply or delivery failure.
                 Progress();
                 Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup);
             }
@@ -135,6 +141,7 @@ namespace NKikimr::NConsole {
             STATEFN(StateWork) {
                 switch (ev->GetTypeRewrite()) {
                     hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, Handle);
+                    hFunc(TEvents::TEvUndelivered, Handle);
                     hFunc(NSchemeShard::TEvSchemeShard::TEvDatabaseFreezeResult, Handle);
                     hFunc(TEvTabletPipe::TEvClientConnected, Handle);
                     hFunc(TEvTabletPipe::TEvClientDestroyed, Handle);

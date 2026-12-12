@@ -524,8 +524,12 @@ namespace NKikimr::NGRpcService {
 
         Y_UNIT_TEST(LegacyConsoleSuccessDoesNotAcknowledgeDataReadOnly) {
             TEnv env;
+            ui32 observerCalls[2] = {};
+            size_t observerIndex = 0;
             for (const bool readOnly : {false, true}) {
-                auto legacy = env.Runtime.AddObserver<NConsole::TEvConsole::TEvAlterTenantResponse>([](auto& ev) {
+                const auto currentObserver = observerIndex++;
+                auto legacy = env.Runtime.AddObserver<NConsole::TEvConsole::TEvAlterTenantResponse>([&, currentObserver](auto& ev) {
+                    ++observerCalls[currentObserver];
                     auto* operation = ev->Get()->Record.MutableResponse()->mutable_operation();
                     operation->set_ready(true);
                     operation->set_status(Ydb::StatusIds::SUCCESS);
@@ -534,9 +538,16 @@ namespace NKikimr::NGRpcService {
                 const auto result = env.SetDataReadOnly(readOnly);
                 UNIT_ASSERT(result.ready());
                 UNIT_ASSERT_VALUES_EQUAL(result.status(), Ydb::StatusIds::UNSUPPORTED);
+                // Only the current observer may handle this response; earlier holders have left scope.
+                for (size_t i = 0; i < observerIndex; ++i) {
+                    UNIT_ASSERT_VALUES_EQUAL_C(observerCalls[i], 1, i);
+                }
             }
             const auto readWrite = env.SetDataReadOnly(false);
             UNIT_ASSERT_VALUES_EQUAL(env.Wait(readWrite.id()).status(), Ydb::StatusIds::SUCCESS);
+            for (const auto calls : observerCalls) {
+                UNIT_ASSERT_VALUES_EQUAL(calls, 1);
+            }
         }
 
         Y_UNIT_TEST(SyncTimeoutDoesNotCancelDurableOperation) {
@@ -1921,6 +1932,107 @@ namespace NKikimr::NGRpcService {
             RebootTablet(env.Runtime, MakeConsoleID(), env.Sender);
             UNIT_ASSERT_VALUES_EQUAL(env.Get(readOnly.id()).status(), Ydb::StatusIds::CANCELLED);
             UNIT_ASSERT_VALUES_EQUAL(env.Get(readWriteId).status(), Ydb::StatusIds::SUCCESS);
+        }
+
+        Y_UNIT_TEST(ReadOnlyNavigationWaitsForOutstandingResponse) {
+            TEnv env;
+            env.CreateTable();
+            TActorId worker;
+            ui32 navigationRequests = 0;
+            auto requests = env.Runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySet>([&](auto& ev) {
+                const auto& navigation = *ev->Get()->Request;
+                if (navigation.DatabaseName != Database || navigation.ResultSet.size() != 1
+                    || navigation.ResultSet.front().Path != SplitPath(Database)
+                    || !navigation.ResultSet.front().SyncVersion)
+                {
+                    return;
+                }
+                if (!worker) {
+                    worker = ev->Sender;
+                    env.Runtime.EnableScheduleForActor(worker);
+                }
+                UNIT_ASSERT_VALUES_EQUAL(ev->Sender, worker);
+                ++navigationRequests;
+            });
+            TBlockEvents<TEvTxProxySchemeCache::TEvNavigateKeySetResult> replies(env.Runtime, [&](const auto& ev) {
+                return worker && ev->GetRecipientRewrite() == worker;
+            });
+            ui32 wakeups = 0;
+            auto ticks = env.Runtime.AddObserver<TEvents::TEvWakeup>([&](auto& ev) {
+                if (worker && ev->GetRecipientRewrite() == worker) {
+                    ++wakeups;
+                }
+            });
+
+            const auto operation = env.SetDataReadOnly(true);
+            UNIT_ASSERT(!operation.id().empty());
+            UNIT_ASSERT(!operation.ready());
+            env.Runtime.WaitFor("read-only navigation reply blocked", [&] { return !replies.empty(); }, TDuration::Seconds(30));
+            UNIT_ASSERT_VALUES_EQUAL(navigationRequests, 1);
+            const auto initialWakeups = wakeups;
+            env.Runtime.SimulateSleep(TDuration::Seconds(5));
+            UNIT_ASSERT_C(wakeups >= initialWakeups + 3, "Worker retry timer did not run");
+            UNIT_ASSERT_VALUES_EQUAL(navigationRequests, 1);
+            UNIT_ASSERT_VALUES_EQUAL(replies.size(), 1);
+            UNIT_ASSERT(!env.Get(operation.id()).ready());
+
+            replies.Stop().Unblock();
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(operation.id()).status(), Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(navigationRequests, 1);
+        }
+
+        Y_UNIT_TEST(ReadOnlyNavigationRetriesUndeliveredAndFailedRequests) {
+            TEnv env;
+            env.CreateTable();
+            TActorId worker;
+            ui32 navigationRequests = 0;
+            TBlockEvents<TEvTxProxySchemeCache::TEvNavigateKeySet> requests(env.Runtime, [&](const auto& ev) {
+                const auto& navigation = *ev->Get()->Request;
+                if (navigation.DatabaseName != Database || navigation.ResultSet.size() != 1
+                    || navigation.ResultSet.front().Path != SplitPath(Database)
+                    || !navigation.ResultSet.front().SyncVersion)
+                {
+                    return false;
+                }
+                if (!worker) {
+                    worker = ev->Sender;
+                    env.Runtime.EnableScheduleForActor(worker);
+                }
+                UNIT_ASSERT_VALUES_EQUAL(ev->Sender, worker);
+                ++navigationRequests;
+                return true;
+            });
+
+            const auto operation = env.SetDataReadOnly(true);
+            UNIT_ASSERT(!operation.id().empty());
+            UNIT_ASSERT(!operation.ready());
+            env.Runtime.WaitFor("initial read-only navigation blocked", [&] { return !requests.empty(); }, TDuration::Seconds(30));
+            UNIT_ASSERT_VALUES_EQUAL(navigationRequests, 1);
+            UNIT_ASSERT_VALUES_EQUAL(requests.size(), 1);
+            auto lost = std::move(requests.front());
+            requests.pop_front();
+            UNIT_ASSERT(lost->Flags & IEventHandle::FlagTrackDelivery);
+            const ui32 nodeIndex = worker.NodeId() - env.Runtime.GetFirstNodeId();
+            env.Runtime.Send(new IEventHandle(worker, lost->GetRecipientRewrite(),
+                new TEvents::TEvUndelivered(TEvTxProxySchemeCache::TEvNavigateKeySet::EventType,
+                    TEvents::TEvUndelivered::ReasonActorUnknown), 0, lost->Cookie), nodeIndex, true);
+
+            env.Runtime.WaitFor("navigation retry after undelivered request", [&] { return !requests.empty(); }, TDuration::Seconds(30));
+            UNIT_ASSERT_VALUES_EQUAL(navigationRequests, 2);
+            UNIT_ASSERT_VALUES_EQUAL(requests.size(), 1);
+            auto failed = std::move(requests.front());
+            requests.pop_front();
+            auto response = MakeHolder<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(failed->Get()->Request.Release());
+            response->Request->ErrorCount = 1;
+            response->Request->ResultSet.front().Status = NSchemeCache::TSchemeCacheNavigate::EStatus::LookupError;
+            env.Runtime.Send(new IEventHandle(worker, failed->GetRecipientRewrite(), response.Release(), 0, failed->Cookie), nodeIndex, true);
+
+            env.Runtime.WaitFor("navigation retry after temporary lookup error", [&] { return !requests.empty(); }, TDuration::Seconds(30));
+            UNIT_ASSERT_VALUES_EQUAL(navigationRequests, 3);
+            UNIT_ASSERT_VALUES_EQUAL(requests.size(), 1);
+            UNIT_ASSERT(!env.Get(operation.id()).ready());
+            requests.Stop().Unblock();
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(operation.id()).status(), Ydb::StatusIds::SUCCESS);
         }
 
     } // Y_UNIT_TEST_SUITE(CmsDatabaseReadOnly)

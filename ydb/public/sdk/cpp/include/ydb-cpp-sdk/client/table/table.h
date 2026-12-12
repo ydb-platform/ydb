@@ -79,12 +79,15 @@ namespace NTable {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+//! A primary-key range endpoint with inclusive or exclusive comparison.
 class TKeyBound {
 public:
+    //! Creates a bound that includes the supplied key.
     static TKeyBound Inclusive(const TValue& value) {
         return TKeyBound(value, true);
     }
 
+    //! Creates a bound that excludes the supplied key.
     static TKeyBound Exclusive(const TValue& value) {
         return TKeyBound(value, false);
     }
@@ -105,16 +108,19 @@ private:
     bool Equal_;
 };
 
+//! A primary-key range. An unset endpoint leaves that side unbounded.
 class TKeyRange {
 public:
     TKeyRange(const std::optional<TKeyBound>& from, const std::optional<TKeyBound>& to)
         : From_(from)
         , To_(to) {}
 
+    //! Returns the lower bound, if present.
     const std::optional<TKeyBound>& From() const {
         return From_;
     }
 
+    //! Returns the upper bound, if present.
     const std::optional<TKeyBound>& To() const {
         return To_;
     }
@@ -123,29 +129,44 @@ private:
     std::optional<TKeyBound> To_;
 };
 
+//! Configuration and optional current state of a sequence backing a serial column.
 struct TSequenceDescription {
     struct TSetVal {
+        //! Stored next value of the sequence.
         int64_t NextValue;
+        //! Indicates whether the stored value has already been used.
         bool NextUsed;
     };
+    //! Sequence state to apply on creation or returned by DescribeTable with WithSetVal.
     std::optional<TSetVal> SetVal;
     // Name of the sequence: serial columns use `_serial_column_<column>` by default, while
     // sequences provisioned for index columns have their own names.
     std::string Name;
+    //! Lower bound of the sequence.
     std::optional<int64_t> MinValue;
+    //! Upper bound of the sequence.
     std::optional<int64_t> MaxValue;
+    //! Initial value of a newly created sequence.
     std::optional<int64_t> StartValue;
+    //! Number of sequence values reserved at a time.
     std::optional<uint64_t> Cache;
+    //! Step between successive sequence values.
     std::optional<int64_t> Increment;
+    //! Allows the sequence to wrap when it reaches its limit.
     std::optional<bool> Cycle;
+    //! YDB type of the sequence values.
     std::optional<TType> DataType;
 };
 
+//! Definition of a table column, including its type and optional storage settings.
 struct TTableColumn {
     std::string Name;
     TType Type;
+    //! Column family name. An empty name uses the default family.
     std::string Family;
+    //! Explicit nullability constraint, when supplied.
     std::optional<bool> NotNull;
+    //! Sequence that supplies values for a serial column.
     std::optional<TSequenceDescription> SequenceDescription;
 
     TTableColumn() = default;
@@ -180,8 +201,10 @@ struct TTableColumn {
     }
 };
 
+//! Changes to an existing column identified by name.
 struct TAlterTableColumn {
     std::string Name;
+    //! Column family name. An empty name uses the default family.
     std::string Family;
 
     TAlterTableColumn() = default;
@@ -206,10 +229,15 @@ public:
 
     const Ydb::Table::PartitioningSettings& GetProto() const;
 
+    //! Returns the setting for automatic splitting by partition size, when specified.
     std::optional<bool> GetPartitioningBySize() const;
+    //! Returns the setting for automatic partitioning by load, when specified.
     std::optional<bool> GetPartitioningByLoad() const;
+    //! Returns the target partition size in MB.
     uint64_t GetPartitionSizeMb() const;
+    //! Returns the lower bound for automatic partitioning.
     uint64_t GetMinPartitionsCount() const;
+    //! Returns the upper bound for automatic partitioning.
     uint64_t GetMaxPartitionsCount() const;
 
 private:
@@ -220,6 +248,7 @@ private:
 struct TExplicitPartitions {
     using TSelf = TExplicitPartitions;
 
+    //! Appends a primary-key boundary between initial partitions.
     FLUENT_SETTING_VECTOR(TValue, SplitPoints);
 
     static TExplicitPartitions FromProto(const Ydb::Table::ExplicitPartitions& proto);
@@ -231,7 +260,9 @@ struct TExplicitPartitions {
 class TReadReplicasSettings {
 public:
     enum class EMode {
+        //! Creates the specified number of replicas in each availability zone.
         PerAz = 0,
+        //! Creates the specified total number of replicas across availability zones.
         AnyAz = 1
     };
 
@@ -312,6 +343,7 @@ private:
     EMetricsLevel MetricsLevel_;
 };
 
+//! Partitioning, replica, and metrics options for a global index implementation table.
 struct TGlobalIndexSettings {
     static constexpr const int VectorKMeansTreeLevelTablePosition = 0;
     static constexpr const int VectorKMeansTreePostingTablePosition = 1;
@@ -324,6 +356,7 @@ struct TGlobalIndexSettings {
     using TUniformOrExplicitPartitions = std::variant<std::monostate, uint64_t, TExplicitPartitions>;
 
     TPartitioningSettings PartitioningSettings;
+    //! Initial partition count or explicit split points. An empty alternative uses server defaults.
     TUniformOrExplicitPartitions Partitions;
     std::optional<TReadReplicasSettings> ReadReplicasSettings;
     std::optional<TMetricsSettings> MetricsSettings;
@@ -333,6 +366,7 @@ struct TGlobalIndexSettings {
     void SerializeTo(Ydb::Table::GlobalIndexSettings& proto) const;
 };
 
+//! Vector encoding and distance settings, with graph construction parameters for HNSW.
 struct TVectorIndexSettings {
 public:
     static constexpr uint64_t DefaultMinRows = 10000;
@@ -363,11 +397,17 @@ public:
         Int4 = 10, // Packed signed 4-bit coordinates [-8, 7].
     };
 
+    //! Distance or similarity measure used to compare vectors.
     EMetric Metric = EMetric::Unspecified;
+    //! Encoding of individual vector coordinates.
     EVectorType VectorType = EVectorType::Unspecified;
+    //! Number of coordinates per vector.
     uint32_t VectorDimension = 0;
+    //! Minimum partition row count for using the HNSW graph. Smaller partitions use brute-force search.
     uint64_t MinRows = DefaultMinRows;
+    //! Controls the number of graph neighbors stored per node.
     uint32_t M = DefaultM;
+    //! Controls the HNSW candidate search size during graph construction.
     uint32_t EfConstruction = DefaultEfConstruction;
     // Rebuild after more than this many distinct rows change since the graph snapshot.
     uint64_t DeltaRows = DefaultDeltaRows;
@@ -379,6 +419,7 @@ public:
     void Out(IOutputStream &o) const;
 };
 
+//! Vector settings and clustering parameters for a K-means tree index.
 struct TKMeansTreeSettings {
 public:
     enum class EMetric {
@@ -405,9 +446,13 @@ public:
     };
 
     TVectorIndexSettings Settings;
+    //! Number of clusters at each branching step.
     uint32_t Clusters = 0;
+    //! Number of levels in the clustering tree.
     uint32_t Levels = 0;
+    //! Sets how many nearest leaf clusters can contain a vector.
     uint32_t OverlapClusters = 0;
+    //! Sets the distance ratio threshold for adding a vector to additional clusters. Zero disables the threshold.
     double OverlapRatio = 0;
 
     // Maintain the index on table writes. Enabled when unset.
@@ -421,6 +466,7 @@ public:
     void Out(IOutputStream &o) const;
 };
 
+//! Vector parameters, covered columns, and implementation tables for an HNSW index.
 struct THnswIndexSettings {
     TKMeansTreeSettings VectorSettings;
     std::vector<std::string> DataColumns;
@@ -430,6 +476,7 @@ struct THnswIndexSettings {
     TGlobalIndexSettings PrefixTableSettings;
 };
 
+//! Text analysis configuration for columns of a full-text index.
 struct TFulltextIndexSettings {
 public:
     enum class ETokenizer {
@@ -440,6 +487,7 @@ public:
         Alphanumeric,
     };
 
+    //! Tokenizer and optional filters applied to the tokens of an indexed column.
     struct TAnalyzers {
         std::optional<ETokenizer> Tokenizer;
         std::optional<std::string> Language;
@@ -461,11 +509,13 @@ public:
         static TAnalyzers Keyword();
     };
 
+    //! Associates analyzer settings with one indexed column.
     struct TColumnAnalyzers {
         std::optional<std::string> Column;
         std::optional<TAnalyzers> Analyzers;
     };
 
+    //! Per-column analyzer configuration.
     std::vector<TColumnAnalyzers> Columns;
 
     static TFulltextIndexSettings FromProto(const Ydb::Table::FulltextIndexSettings& proto);
@@ -475,8 +525,8 @@ public:
     void Out(IOutputStream& o) const;
 };
 
-//! Represents index description
-// If FalsePositiveProbability is left unset, the server applies its built-in default of 0.1.
+//! Configures a local Bloom filter index.
+//! If FalsePositiveProbability is left unset, the server applies its built-in default of 0.1.
 struct TLocalBloomFilterSettings {
     std::optional<double> FalsePositiveProbability;
 
@@ -484,8 +534,9 @@ struct TLocalBloomFilterSettings {
     void SerializeTo(Ydb::Table::LocalBloomFilterIndex& proto) const;
 };
 
-// All fields are optional. If a field is left unset, the server applies its built-in
-// default: NgramSize = 3, CaseSensitive = true, FalsePositiveProbability = 0.1.
+//! Configures a local Bloom filter over text n-grams.
+//! All fields are optional. If a field is left unset, the server applies its built-in
+//! defaults of NgramSize = 3, CaseSensitive = true, and FalsePositiveProbability = 0.1.
 struct TLocalBloomNgramFilterSettings {
     std::optional<uint32_t> NgramSize;
     std::optional<bool> CaseSensitive;
@@ -495,6 +546,7 @@ struct TLocalBloomNgramFilterSettings {
     void SerializeTo(Ydb::Table::LocalBloomNgramFilterIndex& proto) const;
 };
 
+//! Defines an index for creation or describes an existing index returned by DescribeTable.
 class TIndexDescription {
     friend class NYdb::TProtoAccessor;
 
@@ -517,12 +569,18 @@ public:
 
     const std::string& GetIndexName() const;
     EIndexType GetIndexType() const;
+    //! Returns the index key columns in declaration order.
     const std::vector<std::string>& GetIndexColumns() const;
+    //! Returns additional columns stored with the index entries.
     const std::vector<std::string>& GetDataColumns() const;
+    //! Returns settings specific to the index kind, when present.
     const std::variant<std::monostate, TKMeansTreeSettings, TFulltextIndexSettings, TLocalBloomFilterSettings, TLocalBloomNgramFilterSettings>& GetIndexSettings() const;
+    //! Returns the reported index size in bytes.
     uint64_t GetSizeBytes() const;
+    //! Sets the requested parallelism for index building.
     void SetParallel(uint32_t parallel);
 
+    //! Defines a synchronous global index with optional covered columns.
     static TIndexDescription CreateGlobalIndex(
         const std::string& name,
         const std::vector<std::string>& indexColumns,
@@ -530,6 +588,7 @@ public:
         const TGlobalIndexSettings& indexTableSettings = {}
     );
 
+    //! Defines a global index whose updates are applied asynchronously.
     static TIndexDescription CreateGlobalAsyncIndex(
         const std::string& name,
         const std::vector<std::string>& indexColumns,
@@ -537,6 +596,7 @@ public:
         const TGlobalIndexSettings& indexTableSettings = {}
     );
 
+    //! Defines a global index that enforces uniqueness of the indexed keys.
     static TIndexDescription CreateGlobalUniqueIndex(
         const std::string& name,
         const std::vector<std::string>& indexColumns,
@@ -544,6 +604,7 @@ public:
         const TGlobalIndexSettings& indexTableSettings = {}
     );
 
+    //! Defines a K-means tree index on a single vector column.
     static TIndexDescription CreateVectorIndex(
         const std::string& name,
         const std::string& vectorColumn,
@@ -553,6 +614,7 @@ public:
         const TGlobalIndexSettings& postingTableSettings = {}
     );
 
+    //! Defines a K-means tree index with prefix keys preceding the vector column.
     static TIndexDescription CreatePrefixedVectorIndex(
         const std::string& name,
         const std::vector<std::string>& indexColumns,
@@ -563,18 +625,21 @@ public:
         const TGlobalIndexSettings& prefixTableSettings = {}
     );
 
+    //! Defines an HNSW index on a single vector column.
     static TIndexDescription CreateHnswIndex(
         const std::string& name,
         const std::string& vectorColumn,
         const THnswIndexSettings& settings
     );
 
+    //! Defines an HNSW index with prefix keys preceding the vector column.
     static TIndexDescription CreatePrefixedHnswIndex(
         const std::string& name,
         const std::vector<std::string>& indexColumns,
         const THnswIndexSettings& settings
     );
 
+    //! Defines a full-text index with per-column analyzer settings.
     static TIndexDescription CreateFulltextPlainIndex(
         const std::string& name,
         const std::vector<std::string>& indexColumns,
@@ -583,6 +648,7 @@ public:
         const TGlobalIndexSettings& indexTableSettings = {}
     );
 
+    //! Defines a full-text index with relevance ranking and settings for its backing tables.
     static TIndexDescription CreateFulltextRelevanceIndex(
         const std::string& name,
         const std::vector<std::string>& indexColumns,
@@ -616,6 +682,7 @@ private:
     uint32_t Parallel_ = 0;
 };
 
+//! Renames an index as part of an AlterTable request.
 struct TRenameIndex {
     std::string SourceName_;
     std::string DestinationName_;
@@ -625,6 +692,7 @@ struct TRenameIndex {
 bool operator==(const TIndexDescription& lhs, const TIndexDescription& rhs);
 bool operator!=(const TIndexDescription& lhs, const TIndexDescription& rhs);
 
+//! Tracks the progress and outcome of a background index build.
 class TBuildIndexOperation : public TOperation {
 public:
     using TOperation::TOperation;
@@ -637,11 +705,13 @@ public:
         std::optional<TIndexDescription> Desctiption;
     };
 
+    //! Returns the server-reported metadata for this operation.
     const TMetadata& Metadata() const;
 private:
     TMetadata Metadata_;
 };
 
+//! Specifies the table data to compact in an AlterTable request.
 class TCompact {
 public:
     TCompact(bool cascade, uint32_t maxShardsInFlight);
@@ -653,6 +723,7 @@ private:
     uint32_t MaxShardsInFlight_;
 };
 
+//! Tracks a background table compaction.
 class TCompactionOperation : public TOperation {
 public:
     using TOperation::TOperation;
@@ -668,11 +739,13 @@ public:
         uint32_t Done = 0;
     };
 
+    //! Returns the server-reported metadata for this operation.
     const TMetadata& Metadata() const;
 private:
     TMetadata Metadata_;
 };
 
+//! Tracks collection of table statistics.
 class TAnalyzeOperation : public TOperation {
 public:
     using TOperation::TOperation;
@@ -686,11 +759,13 @@ public:
         std::vector<std::string> DonePaths;       // Subset of Paths whose analysis completed
     };
 
+    //! Returns the server-reported metadata for this operation.
     const TMetadata& Metadata() const;
 private:
     TMetadata Metadata_;
 };
 
+//! Tracks validation and application of a NOT NULL constraint.
 class TSetNotNullOperation : public TOperation {
 public:
     using TOperation::TOperation;
@@ -703,6 +778,7 @@ public:
         std::vector<std::string> Columns;
     };
 
+    //! Returns the server-reported metadata for this operation.
     const TMetadata& Metadata() const;
 private:
     TMetadata Metadata_;
@@ -710,12 +786,14 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
+//! Stores change records without compression.
 struct TChangefeedCompressionNone {
     friend bool operator==(const TChangefeedCompressionNone&, const TChangefeedCompressionNone&) {
         return true;
     }
 };
 
+//! Compresses change records with Zstandard. An unset level uses the server default.
 struct TChangefeedCompressionZstd {
     explicit TChangefeedCompressionZstd(std::optional<int32_t> level = std::nullopt)
         : Level(level)
@@ -734,11 +812,13 @@ using TChangefeedCompression = std::variant<
 >;
 
 //! Represents changefeed description
+//! Configures change data capture and describes the state of an existing changefeed.
 class TChangefeedDescription {
     friend class NYdb::TProtoAccessor;
     friend bool operator==(const TChangefeedDescription& lhs, const TChangefeedDescription& rhs);
 
 public:
+    //! Snapshot of partition completion for the changefeed initial scan.
     class TInitialScanProgress {
     public:
         TInitialScanProgress();
@@ -759,27 +839,36 @@ public:
     TChangefeedDescription(const std::string& name, EChangefeedMode mode, EChangefeedFormat format);
 
     // Enable virtual timestamps
+    //! Includes virtual timestamps in change records.
     TChangefeedDescription& WithVirtualTimestamps();
     // Enable schema changes
+    //! Includes schema change records.
     TChangefeedDescription& WithSchemaChanges();
     // Enable resolved timestamps
+    //! Emits resolved timestamp messages at the requested interval.
     TChangefeedDescription& WithResolvedTimestamps(const TDuration& interval);
     // Customise retention period of underlying topic (24h by default).
+    //! Sets the retention period of the changefeed topic. The default is 24 hours.
     TChangefeedDescription& WithRetentionPeriod(const TDuration& value);
     // Initial scan will output the current state of the table first
+    //! Emits the current table contents as an initial scan.
     TChangefeedDescription& WithInitialScan();
     // Enable UserSIDs
+    //! Includes user security identifiers in change records.
     TChangefeedDescription& WithUserSIDs();
     // Enable TraceIds
+    //! Includes trace identifiers in change records.
     TChangefeedDescription& WithTraceIds();
     // Attributes
     TChangefeedDescription& AddAttribute(const std::string& key, const std::string& value);
     TChangefeedDescription& SetAttributes(const std::unordered_map<std::string, std::string>& attrs);
     TChangefeedDescription& SetAttributes(std::unordered_map<std::string, std::string>&& attrs);
     // Value that will be emitted in the `awsRegion` field of the record in DynamoDBStreamsJson format
+    //! Sets the awsRegion field for DynamoDB Streams JSON records.
     TChangefeedDescription& WithAwsRegion(const std::string& value);
     // Compress change records. Resolved timestamp messages remain uncompressed.
     // ZSTD uses level 3 when level is not specified.
+    //! Selects compression for change records. Resolved timestamp messages remain uncompressed.
     TChangefeedDescription& WithCompression(TChangefeedCompression compression);
 
     const std::string& GetName() const;
@@ -795,6 +884,7 @@ public:
     const std::unordered_map<std::string, std::string>& GetAttributes() const;
     const std::string& GetAwsRegion() const;
     const TChangefeedCompression& GetCompression() const;
+    //! Returns progress of the initial scan when reported by the server.
     const std::optional<TInitialScanProgress>& GetInitialScanProgress() const;
 
     void SerializeTo(Ydb::Table::Changefeed& proto) const;
@@ -836,12 +926,17 @@ bool operator!=(const TChangefeedDescription& lhs, const TChangefeedDescription&
 
 ////////////////////////////////////////////////////////////////////////////////
 
+//! Estimated row count, storage size, and leader location for a table partition.
 struct TPartitionStats {
+    //! Estimated row count.
     uint64_t Rows = 0;
+    //! Estimated storage size in bytes.
     uint64_t Size = 0;
+    //! Leader node ID when shard node information was requested.
     uint32_t LeaderNodeId = 0;
 };
 
+//! Computes row expiration from a date or timestamp column and an expiration interval.
 class TDateTypeColumnModeSettings {
 public:
     explicit TDateTypeColumnModeSettings(const std::string& columnName, const TDuration& applyAfter);
@@ -855,6 +950,7 @@ private:
     TDuration ApplyAfter_;
 };
 
+//! Computes row expiration from a numeric Unix timestamp column with an explicit unit.
 class TValueSinceUnixEpochModeSettings {
 public:
     enum class EUnit {
@@ -884,7 +980,9 @@ private:
     TDuration ApplyAfter_;
 };
 
+//! Deletes rows that reach the expiration threshold of a TTL tier.
 class TTtlDeleteAction {};
+//! Moves rows that reach a TTL threshold to external storage.
 class TTtlEvictToExternalStorageAction {
 public:
     TTtlEvictToExternalStorageAction(const std::string& storageName);
@@ -899,6 +997,7 @@ private:
     std::optional<std::string> ObjectKeyPrefix_;
 };
 
+//! Pairs a TTL expiration expression with the action to apply when a row expires.
 class TTtlTierSettings {
 public:
     using TExpression = std::variant<
@@ -941,12 +1040,15 @@ public:
         ValueSinceUnixEpoch = 1,
     };
 
+    //! Configures TTL with explicit age thresholds and actions.
     explicit TTtlSettings(const std::vector<TTtlTierSettings>& tiers);
 
+    //! Creates a single deletion tier based on a date or timestamp column.
     explicit TTtlSettings(const std::string& columnName, const TDuration& expireAfter);
     const TDateTypeColumnModeSettings& GetDateTypeColumn() const;
     explicit TTtlSettings(const Ydb::Table::DateTypeColumnModeSettings& mode, uint32_t runIntervalSeconds);
 
+    //! Creates a single deletion tier based on a numeric Unix timestamp.
     explicit TTtlSettings(const std::string& columnName, EUnit columnUnit, const TDuration& expireAfter);
     const TValueSinceUnixEpochModeSettings& GetValueSinceUnixEpoch() const;
     explicit TTtlSettings(const Ydb::Table::ValueSinceUnixEpochModeSettings& mode, uint32_t runIntervalSeconds);
@@ -955,9 +1057,11 @@ public:
     void SerializeTo(Ydb::Table::TtlSettings& proto) const;
     EMode GetMode() const;
 
+    //! Sets the interval between TTL runs.
     TTtlSettings& SetRunInterval(const TDuration& value);
     const TDuration& GetRunInterval() const;
 
+    //! Returns the configured TTL tiers.
     const std::vector<TTtlTierSettings>& GetTiers() const;
 
 private:
@@ -965,6 +1069,7 @@ private:
     TDuration RunInterval_ = TDuration::Zero();
 };
 
+//! Represents replacing or dropping the TTL configuration of an existing table.
 class TAlterTtlSettings {
     using EUnit = TValueSinceUnixEpochModeSettings::EUnit;
 
@@ -981,16 +1086,19 @@ public:
         Set = 1,
     };
 
+    //! Requests removal of the current TTL configuration.
     static TAlterTtlSettings Drop() {
         return TAlterTtlSettings();
     }
 
     template <typename... Args>
+    //! Requests replacement with the supplied TTL configuration.
     static TAlterTtlSettings Set(Args&&... args) {
         return TAlterTtlSettings(std::forward<Args>(args)...);
     }
 
     EAction GetAction() const;
+    //! Returns the replacement settings. Requires EAction::Set.
     const TTtlSettings& GetTtlSettings() const;
 
 private:
@@ -1100,10 +1208,15 @@ public:
 
     const Ydb::Table::StorageSettings& GetProto() const;
 
+    //! Returns the storage media for the first tablet commit log channel, if configured.
     std::optional<std::string> GetTabletCommitLog0() const;
+    //! Returns the storage media for the second tablet commit log channel, if configured.
     std::optional<std::string> GetTabletCommitLog1() const;
+    //! Returns the media used for external data, if configured.
     std::optional<std::string> GetExternal() const;
+    //! Returns the external blob setting, if present.
     std::optional<bool> GetStoreExternalBlobs() const;
+    //! Returns the number of external data channels, if configured.
     std::optional<std::uint32_t> GetExternalDataChannelsCount() const;
 
 private:
@@ -1119,9 +1232,13 @@ public:
     const Ydb::Table::ColumnFamily& GetProto() const;
 
     const std::string& GetName() const;
+    //! Returns the storage media for the family, if configured.
     std::optional<std::string> GetData() const;
+    //! Returns the compression codec, if specified.
     std::optional<EColumnFamilyCompression> GetCompression() const;
+    //! Returns the compression level override, if specified.
     std::optional<std::int32_t> GetCompressionLevel() const;
+    //! Returns the cache policy override, if specified.
     std::optional<EColumnFamilyCacheMode> GetCacheMode() const;
     std::optional<bool> GetKeepInMemory() const;
 
@@ -1130,11 +1247,13 @@ private:
     std::shared_ptr<TImpl> Impl_;
 };
 
+//! Selects row-oriented or column-oriented table storage.
 enum class EStoreType {
     Row = 0,
     Column = 1
 };
 
+//! Selects the kind of statistic to collect across a group of columns.
 enum class EMultiColumnStatisticsType {
     Unknown = 0,
     CountMinSketch = 1,
@@ -1153,7 +1272,9 @@ public:
     );
 
     const std::string& GetName() const;
+    //! Returns the columns for which these statistics are collected.
     const std::vector<std::string>& GetColumns() const;
+    //! Returns the statistic types configured for the column group.
     const std::vector<EMultiColumnStatisticsType>& GetTypes() const;
 
     void SerializeTo(Ydb::Table::TableMultiColumnStatistics& proto) const;
@@ -1184,24 +1305,36 @@ class TTableDescription {
 public:
     TTableDescription(Ydb::Table::DescribeTableResult&& desc, const TDescribeTableSettings& describeSettings);
 
+    //! Returns the primary-key columns in key order.
     const std::vector<std::string>& GetPrimaryKeyColumns() const;
-    // DEPRECATED: use GetTableColumns()
+   //! Returns column types, families, nullability, and sequence metadata.
+    //! @deprecated Use GetTableColumns() to retrieve column definitions.
     std::vector<TColumn> GetColumns() const;
+    //! Returns column types, families, nullability, and sequence metadata.
     std::vector<TTableColumn> GetTableColumns() const;
+    //! Returns the table indexes and their reported settings.
     std::vector<TIndexDescription> GetIndexDescriptions() const;
+    //! Returns configured multi-column statistics.
     std::vector<TMultiColumnStatisticsDescription> GetMultiColumnStatisticsDescriptions() const;
+    //! Returns changefeeds defined for the table.
     std::vector<TChangefeedDescription> GetChangefeedDescriptions() const;
+    //! Returns the TTL and tiering configuration, if present.
     std::optional<TTtlSettings> GetTtlSettings() const;
-    // Deprecated. Use GetTtlSettings() instead
+   //! Returns the TTL and tiering configuration, if present.
+    //! @deprecated Use GetTtlSettings() to retrieve TTL and tiering settings.
     std::optional<std::string> GetTiering() const;
     EStoreType GetStoreType() const;
 
-    // Deprecated. Use GetEntry() of TDescribeTableResult instead
+    //! @deprecated Use TDescribeTableResult::GetEntry() to retrieve the table owner.
     const std::string& GetOwner() const;
+    //! Returns permissions assigned directly to the table.
     const std::vector<NScheme::TPermissions>& GetPermissions() const;
+    //! Returns permissions effective on the table, including inherited permissions.
     const std::vector<NScheme::TPermissions>& GetEffectivePermissions() const;
+    //! Returns whether the table blocks permission inheritance.
     bool GetInterruptInheritance() const;
 
+    //! Returns partition key ranges when WithKeyShardBoundary was requested.
     const std::vector<TKeyRange>& GetKeyRanges() const;
 
     // Folow options related to table statistics
@@ -1220,6 +1353,7 @@ public:
 
     // Returns partition statistics for table
     // flag WithTableStatistics and WithPartitionStatistics must be set
+    //! Returns per-partition statistics when table and partition statistics were requested.
     const std::vector<TPartitionStats>& GetPartitionStats() const;
 
     // Returns storage settings of the table
@@ -1320,17 +1454,24 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
+//! Builds storage settings for table creation or alteration.
 class TStorageSettingsBuilder {
 public:
     TStorageSettingsBuilder();
     ~TStorageSettingsBuilder();
 
+    //! Selects the storage media for the first tablet commit log channel.
     TStorageSettingsBuilder& SetTabletCommitLog0(const std::string& media);
+    //! Selects the storage media for the second tablet commit log channel.
     TStorageSettingsBuilder& SetTabletCommitLog1(const std::string& media);
+    //! Selects the storage media for external data.
     TStorageSettingsBuilder& SetExternal(const std::string& media);
+    //! Controls whether to store large blobs externally.
     TStorageSettingsBuilder& SetStoreExternalBlobs(bool enabled);
+    //! Sets the number of external data channels.
     TStorageSettingsBuilder& SetExternalDataChannelsCount(uint32_t count);
 
+    //! Returns the configured storage settings.
     TStorageSettings Build() const;
 
 private:
@@ -1340,17 +1481,24 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
+//! Builds automatic partitioning settings.
 class TPartitioningSettingsBuilder {
 public:
     TPartitioningSettingsBuilder();
     ~TPartitioningSettingsBuilder();
 
+    //! Controls automatic partitioning based on partition size.
     TPartitioningSettingsBuilder& SetPartitioningBySize(bool enabled);
+    //! Controls automatic partitioning based on load.
     TPartitioningSettingsBuilder& SetPartitioningByLoad(bool enabled);
+    //! Sets the target partition size in MB.
     TPartitioningSettingsBuilder& SetPartitionSizeMb(uint64_t sizeMb);
+    //! Sets the minimum partition count for automatic partitioning.
     TPartitioningSettingsBuilder& SetMinPartitionsCount(uint64_t count);
+    //! Sets the maximum partition count for automatic partitioning.
     TPartitioningSettingsBuilder& SetMaxPartitionsCount(uint64_t count);
 
+    //! Returns the configured partitioning settings.
     TPartitioningSettings Build() const;
 
 private:
@@ -1360,17 +1508,24 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
+//! Builds the storage and compression settings of a named column family.
 class TColumnFamilyBuilder {
 public:
     explicit TColumnFamilyBuilder(const std::string& name);
     ~TColumnFamilyBuilder();
 
+    //! Selects the storage media for the column family data.
     TColumnFamilyBuilder& SetData(const std::string& media);
+    //! Selects the column family compression codec.
     TColumnFamilyBuilder& SetCompression(EColumnFamilyCompression compression);
+    //! Sets the level used by the selected compression codec.
     TColumnFamilyBuilder& SetCompressionLevel(std::int32_t level);
+    //! Selects the column family cache policy.
     TColumnFamilyBuilder& SetCacheMode(EColumnFamilyCacheMode cacheMode);
+    //! Controls whether to keep column family data in memory.
     TColumnFamilyBuilder& SetKeepInMemory(bool enabled);
 
+    //! Returns the configured column family.
     TColumnFamilyDescription Build() const;
 
 private:
@@ -1380,37 +1535,44 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
+//! Configures storage settings within a table creation builder.
 class TTableStorageSettingsBuilder {
 public:
     explicit TTableStorageSettingsBuilder(TTableBuilder& parent)
         : Parent_(parent)
     { }
 
+    //! @copydoc TStorageSettingsBuilder::SetTabletCommitLog0
     TTableStorageSettingsBuilder& SetTabletCommitLog0(const std::string& media) {
         Builder_.SetTabletCommitLog0(media);
         return *this;
     }
 
+    //! @copydoc TStorageSettingsBuilder::SetTabletCommitLog1
     TTableStorageSettingsBuilder& SetTabletCommitLog1(const std::string& media) {
         Builder_.SetTabletCommitLog1(media);
         return *this;
     }
 
+    //! @copydoc TStorageSettingsBuilder::SetExternal
     TTableStorageSettingsBuilder& SetExternal(const std::string& media) {
         Builder_.SetExternal(media);
         return *this;
     }
 
+    //! @copydoc TStorageSettingsBuilder::SetStoreExternalBlobs
     TTableStorageSettingsBuilder& SetStoreExternalBlobs(bool enabled) {
         Builder_.SetStoreExternalBlobs(enabled);
         return *this;
     }
 
+    //! @copydoc TStorageSettingsBuilder::SetExternalDataChannelsCount
     TTableStorageSettingsBuilder& SetExternalDataChannelsCount(uint32_t count) {
         Builder_.SetExternalDataChannelsCount(count);
         return *this;
     }
 
+    //! Applies these settings to the table and returns the parent builder.
     TTableBuilder& EndStorageSettings();
 
 private:
@@ -1418,6 +1580,7 @@ private:
     TStorageSettingsBuilder Builder_;
 };
 
+//! Configures one column family within a table creation builder.
 class TTableColumnFamilyBuilder {
 public:
     TTableColumnFamilyBuilder(TTableBuilder& parent, const std::string& name)
@@ -1425,31 +1588,37 @@ public:
         , Builder_(name)
     { }
 
+    //! @copydoc TColumnFamilyBuilder::SetData
     TTableColumnFamilyBuilder& SetData(const std::string& media) {
         Builder_.SetData(media);
         return *this;
     }
 
+    //! @copydoc TColumnFamilyBuilder::SetCompression
     TTableColumnFamilyBuilder& SetCompression(EColumnFamilyCompression compression) {
         Builder_.SetCompression(compression);
         return *this;
     }
 
+    //! @copydoc TColumnFamilyBuilder::SetCompressionLevel
     TTableColumnFamilyBuilder& SetCompressionLevel(std::int32_t level) {
         Builder_.SetCompressionLevel(level);
         return *this;
     }
 
+    //! @copydoc TColumnFamilyBuilder::SetCacheMode
     TTableColumnFamilyBuilder& SetCacheMode(EColumnFamilyCacheMode cacheMode) {
         Builder_.SetCacheMode(cacheMode);
         return *this;
     }
 
+    //! @copydoc TColumnFamilyBuilder::SetKeepInMemory
     TTableColumnFamilyBuilder& SetKeepInMemory(bool enabled) {
         Builder_.SetKeepInMemory(enabled);
         return *this;
     }
 
+    //! Adds the column family and returns the parent builder.
     TTableBuilder& EndColumnFamily();
 
 private:
@@ -1457,37 +1626,44 @@ private:
     TColumnFamilyBuilder Builder_;
 };
 
+//! Configures automatic partitioning within a table creation builder.
 class TTablePartitioningSettingsBuilder {
 public:
     explicit TTablePartitioningSettingsBuilder(TTableBuilder& parent)
         : Parent_(parent)
     { }
 
+    //! @copydoc TPartitioningSettingsBuilder::SetPartitioningBySize
     TTablePartitioningSettingsBuilder& SetPartitioningBySize(bool enabled) {
         Builder_.SetPartitioningBySize(enabled);
         return *this;
     }
 
+    //! @copydoc TPartitioningSettingsBuilder::SetPartitioningByLoad
     TTablePartitioningSettingsBuilder& SetPartitioningByLoad(bool enabled) {
         Builder_.SetPartitioningByLoad(enabled);
         return *this;
     }
 
+    //! @copydoc TPartitioningSettingsBuilder::SetPartitionSizeMb
     TTablePartitioningSettingsBuilder& SetPartitionSizeMb(uint64_t sizeMb) {
         Builder_.SetPartitionSizeMb(sizeMb);
         return *this;
     }
 
+    //! @copydoc TPartitioningSettingsBuilder::SetMinPartitionsCount
     TTablePartitioningSettingsBuilder& SetMinPartitionsCount(uint64_t count) {
         Builder_.SetMinPartitionsCount(count);
         return *this;
     }
 
+    //! @copydoc TPartitioningSettingsBuilder::SetMaxPartitionsCount
     TTablePartitioningSettingsBuilder& SetMaxPartitionsCount(uint64_t count) {
         Builder_.SetMaxPartitionsCount(count);
         return *this;
     }
 
+    //! Applies these settings to the table and returns the parent builder.
     TTableBuilder& EndPartitioningSettings();
 
 private:
@@ -1497,87 +1673,137 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
+//! Builds the schema and settings passed to TSession::CreateTable().
 class TTableBuilder {
     using EUnit = TValueSinceUnixEpochModeSettings::EUnit;
 
 public:
     TTableBuilder() = default;
 
+    //! Selects row-oriented or column-oriented storage.
     TTableBuilder& SetStoreType(EStoreType type);
 
+    //! Adds a column that can contain NULL values. An empty family uses the default.
     TTableBuilder& AddNullableColumn(const std::string& name, const EPrimitiveType& type, const std::string& family = std::string());
+    //! Adds a column that can contain NULL values. An empty family uses the default.
     TTableBuilder& AddNullableColumn(const std::string& name, const TDecimalType& type, const std::string& family = std::string());
+    //! Adds a column that can contain NULL values. An empty family uses the default.
     TTableBuilder& AddNullableColumn(const std::string& name, const TPgType& type, const std::string& family = std::string());
+    //! Adds a column with a NOT NULL constraint. An empty family uses the default.
     TTableBuilder& AddNonNullableColumn(const std::string& name, const EPrimitiveType& type, const std::string& family = std::string());
+    //! Adds a column with a NOT NULL constraint. An empty family uses the default.
     TTableBuilder& AddNonNullableColumn(const std::string& name, const TDecimalType& type, const std::string& family = std::string());
+    //! Adds a column with a NOT NULL constraint. An empty family uses the default.
     TTableBuilder& AddNonNullableColumn(const std::string& name, const TPgType& type, const std::string& family = std::string());
+    //! Sets the primary-key columns in key order.
     TTableBuilder& SetPrimaryKeyColumns(const std::vector<std::string>& primaryKeyColumns);
+    //! Sets a single-column primary key.
     TTableBuilder& SetPrimaryKeyColumn(const std::string& primaryKeyColumn);
+    //! Adds a sequence-backed column using the supplied sequence settings.
     TTableBuilder& AddSerialColumn(const std::string& name, const EPrimitiveType& type, TSequenceDescription sequenceDescription, const std::string& family = std::string());
 
     // common
+    //! Adds a secondary index. Overloads without an index type or description use a synchronous index.
     TTableBuilder& AddSecondaryIndex(const TIndexDescription& indexDescription);
+    //! Adds a secondary index. Overloads without an index type or description use a synchronous index.
     TTableBuilder& AddSecondaryIndex(const std::string& indexName, EIndexType type, const std::vector<std::string>& indexColumns, const std::vector<std::string>& dataColumns);
+    //! Adds a secondary index. Overloads without an index type or description use a synchronous index.
     TTableBuilder& AddSecondaryIndex(const std::string& indexName, EIndexType type, const std::vector<std::string>& indexColumns);
+    //! Adds a secondary index. Overloads without an index type or description use a synchronous index.
     TTableBuilder& AddSecondaryIndex(const std::string& indexName, EIndexType type, const std::string& indexColumn);
 
     // sync
+    //! Adds a synchronous global index with optional covered columns.
     TTableBuilder& AddSyncSecondaryIndex(const std::string& indexName, const std::vector<std::string>& indexColumns, const std::vector<std::string>& dataColumns);
+    //! Adds a synchronous global index with optional covered columns.
     TTableBuilder& AddSyncSecondaryIndex(const std::string& indexName, const std::vector<std::string>& indexColumns);
+    //! Adds a synchronous global index with optional covered columns.
     TTableBuilder& AddSyncSecondaryIndex(const std::string& indexName, const std::string& indexColumn);
 
     // async
+    //! Adds an asynchronous global index with optional covered columns.
     TTableBuilder& AddAsyncSecondaryIndex(const std::string& indexName, const std::vector<std::string>& indexColumns, const std::vector<std::string>& dataColumns);
+    //! Adds an asynchronous global index with optional covered columns.
     TTableBuilder& AddAsyncSecondaryIndex(const std::string& indexName, const std::vector<std::string>& indexColumns);
+    //! Adds an asynchronous global index with optional covered columns.
     TTableBuilder& AddAsyncSecondaryIndex(const std::string& indexName, const std::string& indexColumn);
 
     // unique
+    //! Adds a synchronous global index that enforces unique keys.
     TTableBuilder& AddUniqueSecondaryIndex(const std::string& indexName, const std::vector<std::string>& indexColumns);
+    //! Adds a synchronous global index that enforces unique keys.
     TTableBuilder& AddUniqueSecondaryIndex(const std::string& indexName, const std::vector<std::string>& indexColumns, const std::vector<std::string>& dataColumns);
 
     // vector KMeansTree
+    //! Adds a K-means tree vector index. The vector column follows any prefix columns.
     TTableBuilder& AddVectorKMeansTreeIndex(const std::string& indexName, const std::vector<std::string>& indexColumns, const TKMeansTreeSettings& indexSettings);
+    //! Adds a K-means tree vector index. The vector column follows any prefix columns.
     TTableBuilder& AddVectorKMeansTreeIndex(const std::string& indexName, const std::vector<std::string>& indexColumns, const std::vector<std::string>& dataColumns, const TKMeansTreeSettings& indexSettings);
+    //! Adds an HNSW vector index. The vector column follows any prefix columns.
     TTableBuilder& AddHnswIndex(const std::string& indexName, const std::vector<std::string>& indexColumns, const TKMeansTreeSettings& indexSettings);
+    //! Adds an HNSW vector index. The vector column follows any prefix columns.
     TTableBuilder& AddHnswIndex(const std::string& indexName, const std::vector<std::string>& indexColumns, const std::vector<std::string>& dataColumns, const TKMeansTreeSettings& indexSettings);
 
     // fulltext
+    //! Adds a full-text index with the supplied analyzer configuration.
     TTableBuilder& AddFulltextIndex(const std::string& indexName, const std::vector<std::string>& indexColumns, const TFulltextIndexSettings& indexSettings);
+    //! Adds a full-text index with the supplied analyzer configuration.
     TTableBuilder& AddFulltextIndex(const std::string& indexName, const std::vector<std::string>& indexColumns, const std::vector<std::string>& dataColumns, const TFulltextIndexSettings& indexSettings);
+    //! Adds a full-text index that supports relevance ranking.
     TTableBuilder& AddFulltextRelevanceIndex(const std::string& indexName, const std::vector<std::string>& indexColumns, const TFulltextIndexSettings& indexSettings);
+    //! Adds a full-text index that supports relevance ranking.
     TTableBuilder& AddFulltextRelevanceIndex(const std::string& indexName, const std::vector<std::string>& indexColumns, const std::vector<std::string>& dataColumns, const TFulltextIndexSettings& indexSettings);
 
     // default
+    //! Adds a secondary index. Overloads without an index type or description use a synchronous index.
     TTableBuilder& AddSecondaryIndex(const std::string& indexName, const std::vector<std::string>& indexColumns, const std::vector<std::string>& dataColumns);
+    //! Adds a secondary index. Overloads without an index type or description use a synchronous index.
     TTableBuilder& AddSecondaryIndex(const std::string& indexName, const std::vector<std::string>& indexColumns);
+    //! Adds a secondary index. Overloads without an index type or description use a synchronous index.
     TTableBuilder& AddSecondaryIndex(const std::string& indexName, const std::string& indexColumn);
 
     // multi-column statistics
+    //! Adds statistics to collect across a group of columns.
     TTableBuilder& AddMultiColumnStatistics(const TMultiColumnStatisticsDescription& statisticsDescription);
 
+    //! Sets the row expiration policy.
     TTableBuilder& SetTtlSettings(TTtlSettings&& settings);
+    //! Sets the row expiration policy.
     TTableBuilder& SetTtlSettings(const TTtlSettings& settings);
+    //! Sets the row expiration policy.
     TTableBuilder& SetTtlSettings(const std::string& columnName, const TDuration& expireAfter = TDuration::Zero());
+    //! Sets the row expiration policy.
     TTableBuilder& SetTtlSettings(const std::string& columnName, EUnit columnUnit, const TDuration& expireAfter = TDuration::Zero());
 
+    //! Sets the storage media and external blob configuration.
     TTableBuilder& SetStorageSettings(const TStorageSettings& settings);
 
+    //! Adds a named column family.
     TTableBuilder& AddColumnFamily(const TColumnFamilyDescription& desc);
 
+    //! Sets one table attribute.
     TTableBuilder& AddAttribute(const std::string& key, const std::string& value);
+    //! Replaces the table attributes.
     TTableBuilder& SetAttributes(const std::unordered_map<std::string, std::string>& attrs);
+    //! Replaces the table attributes.
     TTableBuilder& SetAttributes(std::unordered_map<std::string, std::string>&& attrs);
 
+    //! Selects a named compaction policy.
     TTableBuilder& SetCompactionPolicy(const std::string& name);
 
     // UniformPartitions and PartitionAtKeys are mutually exclusive
+    //! Creates the specified number of evenly spaced initial partitions. Use with a compatible numeric primary key.
     TTableBuilder& SetUniformPartitions(uint64_t partitionsCount);
+    //! Creates initial partitions using the supplied primary-key split points.
     TTableBuilder& SetPartitionAtKeys(const TExplicitPartitions& keys);
 
+    //! Configures automatic partitioning.
     TTableBuilder& SetPartitioningSettings(const TPartitioningSettings& settings);
 
+    //! Enables or disables the primary-key Bloom filter.
     TTableBuilder& SetKeyBloomFilter(bool enabled);
 
+    //! Sets the placement mode and count of read replicas.
     TTableBuilder& SetReadReplicasSettings(TReadReplicasSettings::EMode mode, uint64_t readReplicasCount);
 
     /**
@@ -1589,18 +1815,22 @@ public:
      */
     TTableBuilder& SetMetricsSettings(TMetricsSettings::EMetricsLevel metricsLevel);
 
+    //! Starts configuring the table storage media and external blobs.
     TTableStorageSettingsBuilder BeginStorageSettings() {
         return TTableStorageSettingsBuilder(*this);
     }
 
+    //! Starts configuring a column family with the supplied name.
     TTableColumnFamilyBuilder BeginColumnFamily(const std::string& name) {
         return TTableColumnFamilyBuilder(*this, name);
     }
 
+    //! Starts configuring automatic partitioning.
     TTablePartitioningSettingsBuilder BeginPartitioningSettings() {
         return TTablePartitioningSettingsBuilder(*this);
     }
 
+    //! Returns the table description for TSession::CreateTable().
     TTableDescription Build();
 
 private:
@@ -1621,6 +1851,7 @@ inline TTableBuilder& TTablePartitioningSettingsBuilder::EndPartitioningSettings
 
 ////////////////////////////////////////////////////////////////////////////////
 
+//! Source and destination for an entry in TSession::CopyTables().
 class TCopyItem {
 public:
     TCopyItem(const std::string& source, const std::string& destination);
@@ -1628,7 +1859,9 @@ public:
     const std::string& SourcePath() const;
     const std::string& DestinationPath() const;
 
+    //! Copies the table without its secondary indexes.
     TCopyItem& SetOmitIndexes();
+    //! Returns whether the copy will omit secondary indexes.
     bool OmitIndexes() const;
 
     void Out(IOutputStream& out) const;
@@ -1641,6 +1874,7 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
+//! Source and destination for an entry in TSession::RenameTables().
 class TRenameItem {
 public:
     TRenameItem(const std::string& source, const std::string& destination);
@@ -1648,7 +1882,9 @@ public:
     const std::string& SourcePath() const;
     const std::string& DestinationPath() const;
 
+    //! Allows the rename to replace an existing destination table.
     TRenameItem& SetReplaceDestination();
+    //! Returns whether the rename may replace the destination.
     bool ReplaceDestination() const;
 private:
     std::string Source_;
@@ -1680,104 +1916,109 @@ using TAsyncScanQueryPartIterator = NThreading::TFuture<TScanQueryPartIterator>;
 
 ////////////////////////////////////////////////////////////////////////////////
 
+//! Request settings for creating or acquiring a Table Service session.
 struct TCreateSessionSettings : public TOperationRequestSettings<TCreateSessionSettings> {};
 
 using TBackoffSettings = NYdb::NRetry::TBackoffSettings;
 using TRetryOperationSettings = NYdb::NRetry::TRetryOperationSettings;
 
+//! Controls session acquisition and idle session maintenance.
 struct TSessionPoolSettings {
     using TSelf = TSessionPoolSettings;
 
-    // Max number of sessions client can get from session pool
+    //! Sets the maximum number of sessions callers can hold from the pool.
     FLUENT_SETTING_DEFAULT(uint32_t, MaxActiveSessions, 50);
 
-    // Max number of attempt to create session inside session pool
-    // to handle OVERLOADED error
+    //! Sets the retry limit for creating a pooled session after a retryable failure.
     FLUENT_SETTING_DEFAULT(uint32_t, RetryLimit, 5);
 
-    // Max time session to be in idle state in session pool before
-    // keep alive start to touch it
+    //! Sets how long a pooled session may stay idle before it needs a keep-alive request.
     FLUENT_SETTING_DEFAULT(TDuration, KeepAliveIdleThreshold, TDuration::Minutes(5));
 
-    // Max time session to be in idle state before closing
+    //! Sets how long a pooled session may stay idle before it is eligible for eviction.
     FLUENT_SETTING_DEFAULT(TDuration, CloseIdleThreshold, TDuration::Minutes(1));
 
-    // Min number of session in session pool.
-    // Sessions will not be closed by CloseIdleThreshold if the number of sessions less then this limit.
+    //! Sets the minimum pool size protected from idle eviction by CloseIdleThreshold.
     FLUENT_SETTING_DEFAULT(uint32_t, MinPoolSize, 10);
 };
 
+//! Settings for a Table Service client and its session pool.
 struct TClientSettings : public TCommonClientSettingsBase<TClientSettings> {
     using TSelf = TClientSettings;
     using TSessionPoolSettings = TSessionPoolSettings;
 
-    // Enable client query cache. Client query cache is used to map query text to
-    // prepared query id for ExecuteDataQuery calls on client side.
-    // Starting from YDB 20-4, server query cache is enabled by default, which
-    // make use of client cache unnecessary. Use of server cache is preferred
-    // as it doesn't require client-server synchronization and can recompile
-    // query on demand without client interaction.
-    // The recommended value is False.
+    //! Enables the per-session cache that maps query text to prepared query IDs.
+    //! The default uses the server-side query cache.
     FLUENT_SETTING_DEFAULT(bool, UseQueryCache, false);
+
+    //! Sets the maximum number of entries in each session's client-side query cache.
     FLUENT_SETTING_DEFAULT(uint32_t, QueryCacheSize, 1000);
+
+    //! Retains the original text in prepared query handles.
     FLUENT_SETTING_DEFAULT(bool, KeepDataQueryText, true);
 
-    // Min allowed session variation coefficient (%) to start session balancing.
-    // Variation coefficient is a ratio of the standard deviation sigma to the mean
-    // Example:
-    //   - 3 hosts with [90, 100, 110] sessions per host. Cv will be 10%
-    //   - add new host ([90, 100, 110, 0] sessions per host). Cv will be 77%
-    // Balancing is will be performed if calculated cv greater than MinSessionCV
-    // Zero - disable this feature
+    //! Sets the session-count coefficient of variation across hosts, as a percentage,
+    //! above which the client starts balancing sessions. Zero disables this check.
     FLUENT_SETTING_DEFAULT(uint32_t, MinSessionCV, 20);
 
-    // Allow migrate requests between session during session balancing
+    //! Allows requests to migrate between sessions during session balancing.
     FLUENT_SETTING_DEFAULT(bool, AllowRequestMigration, true);
 
-    // Settings of session pool
+    //! Configures the Table Service session pool.
     FLUENT_SETTING(TSessionPoolSettings, SessionPoolSettings);
 
-    // Optional pool name surfaced through the OTel tag
-    // ydb.table.session.pool.name. When empty the default
-    // "<database>@<endpoint>" is used.
+    //! Sets the value of the ydb.table.session.pool.name OpenTelemetry tag.
+    //! An empty value uses "<database>@<endpoint>".
     FLUENT_SETTING(std::string, PoolName);
 
+    //! Sets the default retry policy for BulkUpsert and ReadRows.
     FLUENT_SETTING_DEFAULT(TRetryOperationSettings, RetrySettings, TRetryOperationSettings());
 };
 
+//! Settings for writing a batch of rows with TTableClient::BulkUpsert().
 struct TBulkUpsertSettings : public TOperationRequestSettings<TBulkUpsertSettings> {
-    // Format setting proto serialized into string. If not set format defaults are used.
-    // I.e. it's Ydb.Table.CsvSettings for CSV.
+    //! Sets serialized Ydb::Formats::CsvSettings for CSV input. An empty value uses the format defaults.
     FLUENT_SETTING_DEFAULT(std::string, FormatSettings, "");
+
+    //! Overrides the client's default retry policy for this request.
     FLUENT_SETTING_OPTIONAL(TRetryOperationSettings, RetrySettings);
     google::protobuf::Arena* Arena_ = nullptr;
+
+    //! Supplies the protobuf arena for the typed-row request. The caller must keep it alive
+    //! until the request future completes.
     TBulkUpsertSettings& Arena(google::protobuf::Arena* arena) { Arena_ = arena; return *this; }
 
     // Internal: BulkUpsert retry backup hook.
     std::shared_ptr<NRetry::TBulkUpsertRetryState> RetryRowsState_;
 };
 
+//! Settings for reading rows by primary key with TTableClient::ReadRows().
 struct TReadRowsSettings : public TOperationRequestSettings<TReadRowsSettings> {
+    //! Overrides the client's default retry policy for this request.
     FLUENT_SETTING_OPTIONAL(TRetryOperationSettings, RetrySettings);
 };
 
+//! Settings for streaming a legacy scan query.
 struct TStreamExecScanQuerySettings : public TRequestSettings<TStreamExecScanQuerySettings> {
-    // Return query plan without actual query execution
+    //! Requests the query plan without executing the query.
     FLUENT_SETTING_DEFAULT(bool, Explain, false);
 
-    // Collect runtime statistics with a given detalization mode
+    //! Selects the level of runtime query statistics to collect.
     FLUENT_SETTING_DEFAULT(ECollectQueryStatsMode, CollectQueryStats, ECollectQueryStatsMode::None);
 
-    // Deprecated. Use CollectQueryStats >= ECollectQueryStatsMode::Full to get QueryMeta in QueryStats
-    // Collect full query compilation diagnostics
+    //! Requests full query compilation diagnostics.
+    //! @deprecated Set CollectQueryStats to Full or higher and read TQueryStats::GetMeta().
     FLUENT_SETTING_DEFAULT(bool, CollectFullDiagnostics, false);
 };
 
+//! Specifies the input encoding for a serialized BulkUpsert batch.
 enum class EDataFormat {
     ApacheArrow = 1,
     CSV = 2,
 };
 
+//! Manages Table Service sessions and performs table operations such as bulk upserts and key reads.
+//! Use NYdb::NQuery::TQueryClient for new query execution code.
 class TTableClient {
     template <typename, typename, bool>
     friend class NRetry::Async::TRetryContext;
@@ -1798,60 +2039,75 @@ public:
     using TAsyncCreateSessionResult = TAsyncCreateSessionResult;
 
 public:
+    //! Constructs a Table Service client using the supplied driver and settings.
     TTableClient(const TDriver& driver, const TClientSettings& settings = TClientSettings());
 
-    //! Creates new session
+    //! Creates a standalone server session outside the client's session pool.
     TAsyncCreateSessionResult CreateSession(const TCreateSessionSettings& settings = TCreateSessionSettings());
 
-    //! Returns session from session pool,
-    //! if all sessions are occupied will be generated session with CLIENT_RESOURCE_EXHAUSTED status.
+    //! Acquires a pooled session or creates one if no idle session is available.
+    //! The result may carry CLIENT_RESOURCE_EXHAUSTED when the pool's active-session limit is reached.
     TAsyncCreateSessionResult GetSession(const TCreateSessionSettings& settings = TCreateSessionSettings());
 
-    //! Returns number of active sessions given via session pool
+    //! Returns the number of active sessions held by callers of GetSession().
     int64_t GetActiveSessionCount() const;
 
-    //! Returns the maximum number of sessions in session pool
+    //! Returns the maximum number of active sessions callers may hold from the pool.
     int64_t GetActiveSessionsLimit() const;
 
-    //! Returns the size of session pool
+    //! Returns the number of idle sessions currently available in the pool.
     int64_t GetCurrentPoolSize() const;
 
-    // Internal: used by retry wrappers to suppress nested retries.
+    //! Returns whether the current thread is running a retry callback.
     bool GetInRetryOperationContext() const;
+
+    //! Sets the thread-local flag used by SDK retry wrappers to suppress nested retries.
     void SetInRetryOperationContext(bool value);
 
     //! Returns new table builder
     TTableBuilder GetTableBuilder();
+
     //! Returns new params builder
     TParamsBuilder GetParamsBuilder() const;
+
     //! Returns new type builder
     TTypeBuilder GetTypeBuilder();
 
+    //! Runs an asynchronous callback with a pooled session and retries retryable failures.
+    //! The callback may run multiple times and must honor the configured idempotency.
     TAsyncStatus RetryOperation(TOperationFunc&& operation,
         const TRetryOperationSettings& settings = TRetryOperationSettings());
 
+    //! Retries an asynchronous callback with a pooled session and returns only its final status.
     template<typename TResult>
     TAsyncStatus RetryOperation(std::function<NThreading::TFuture<TResult>(TSession session)>&& operation,
         const TRetryOperationSettings& settings = TRetryOperationSettings());
 
+    //! Retries a copy of an asynchronous callback with a pooled session and returns only its final status.
     template<typename TResult>
     TAsyncStatus RetryOperation(const std::function<NThreading::TFuture<TResult>(TSession session)>& operation,
         const TRetryOperationSettings& settings = TRetryOperationSettings());
 
+    //! Runs a blocking retry loop for a synchronous callback with a pooled session.
     TStatus RetryOperationSync(const TOperationSyncFunc& operation,
         const TRetryOperationSettings& settings = TRetryOperationSettings());
 
+    //! Runs an asynchronous callback with this client and retries retryable failures without acquiring a session.
+    //! The callback may run multiple times and must honor the configured idempotency.
     TAsyncStatus RetryOperation(TOperationWithoutSessionFunc&& operation,
         const TRetryOperationSettings& settings = TRetryOperationSettings());
 
+    //! Retries an asynchronous callback with this client and returns only its final status.
     template<typename TResult>
     TAsyncStatus RetryOperation(std::function<NThreading::TFuture<TResult>(TTableClient& tableClient)>&& operation,
         const TRetryOperationSettings& settings = TRetryOperationSettings());
 
+    //! Retries a copy of an asynchronous callback with this client and returns only its final status.
     template<typename TResult>
     TAsyncStatus RetryOperation(const std::function<NThreading::TFuture<TResult>(TTableClient& tableClient)>& operation,
         const TRetryOperationSettings& settings = TRetryOperationSettings());
 
+    //! Runs a blocking retry loop for a synchronous callback with this client, without acquiring a session.
     TStatus RetryOperationSync(const TOperationWithoutSessionSyncFunc& operation,
         const TRetryOperationSettings& settings = TRetryOperationSettings());
 
@@ -1860,22 +2116,39 @@ public:
     //! Using the client after call this method causes UB
     NThreading::TFuture<void> Stop();
 
-    //! Non-transactional fast bulk write.
-    //! Interanlly it uses an implicit session and thus doesn't need a session to be passed.
-    //! "rows" parameter must be a list of structs where each stuct represents one row.
-    //! It must contain all key columns but not necessarily all non-key columns.
-    //! Similar to UPSERT statement only values of specified columns will be updated.
+    //! Upserts a batch without an explicit session or transaction. A failed request may have written some rows.
+    //! @param table Path to the table.
+    //! @param rows List of structs with every primary-key column and the non-key columns to update.
+    //! @param settings Request and retry settings.
     TAsyncBulkUpsertResult BulkUpsert(const std::string& table, TValue&& rows,
         const TBulkUpsertSettings& settings = TBulkUpsertSettings());
+
+    //! Upserts a serialized batch without a transaction. A failed request may have written some rows.
+    //! @param table Path to the table.
+    //! @param format Encoding of the batch.
+    //! @param data Serialized Arrow record batch or CSV data.
+    //! @param schema Serialized Arrow schema for ApacheArrow input. CSV ignores this parameter.
+    //! @param settings Request, format, and retry settings.
     TAsyncBulkUpsertResult BulkUpsert(const std::string& table, EDataFormat format,
         const std::string& data, const std::string& schema = {}, const TBulkUpsertSettings& settings = TBulkUpsertSettings());
 
+    //! Reads rows by primary key without a transaction.
+    //! @param table Path to the table.
+    //! @param keys List of structs with all primary-key columns for each requested row.
+    //! @param columns Columns to return. An empty list selects all columns.
+    //! @param settings Request and retry settings.
     TAsyncReadRowsResult ReadRows(const std::string& table, TValue&& keys, const std::vector<std::string>& columns = {},
         const TReadRowsSettings& settings = TReadRowsSettings());
 
+    //! Streams results from a read-only scan query without parameters.
+    //! @deprecated Prefer NYdb::NQuery::TQueryClient::StreamExecuteQuery() for new code.
+    //! Scan queries remain useful for long-running reads of row tables.
     TAsyncScanQueryPartIterator StreamExecuteScanQuery(const std::string& query,
         const TStreamExecScanQuerySettings& settings = TStreamExecScanQuerySettings());
 
+    //! Streams results from a parameterized read-only scan query.
+    //! @deprecated Prefer NYdb::NQuery::TQueryClient::StreamExecuteQuery() for new code.
+    //! Scan queries remain useful for long-running reads of row tables.
     TAsyncScanQueryPartIterator StreamExecuteScanQuery(const std::string& query, const TParams& params,
         const TStreamExecScanQuerySettings& settings = TStreamExecScanQuerySettings());
 
@@ -1891,6 +2164,7 @@ struct TTxOnlineSettings {
 
     TTxOnlineSettings() {}
 
+    //! Allows reads within an online read-only transaction to use different snapshots.
     FLUENT_SETTING_DEFAULT(bool, AllowInconsistentReads, false);
 };
 
@@ -1904,26 +2178,32 @@ public:
     TTxSettings()
         : Mode_(TS_SERIALIZABLE_RW) {}
 
+    //! Selects a serializable read-write transaction.
     static TTxSettings SerializableRW() {
         return TTxSettings(TS_SERIALIZABLE_RW);
     }
 
+    //! Selects an online read-only transaction with configurable read consistency.
     static TTxSettings OnlineRO(const TTxOnlineSettings& settings = TTxOnlineSettings()) {
         return TTxSettings(TS_ONLINE_RO).OnlineSettings(settings);
     }
 
+    //! Selects a read-only transaction that can use a stale snapshot.
     static TTxSettings StaleRO() {
         return TTxSettings(TS_STALE_RO);
     }
 
+    //! Selects a read-only transaction using a consistent snapshot.
     static TTxSettings SnapshotRO() {
         return TTxSettings(TS_SNAPSHOT_RO);
     }
 
+    //! Selects a read-write transaction with snapshot isolation.
     static TTxSettings SnapshotRW() {
         return TTxSettings(TS_SNAPSHOT_RW);
     }
 
+    //! Selects a read-write transaction with strict serializability.
     static TTxSettings StrictSerializableRW() {
         return TTxSettings(TS_STRICT_SERIALIZABLE_RW);
     }
@@ -1964,6 +2244,7 @@ private:
         TS_STRICT_SERIALIZABLE_RW,
     };
 
+    //! Configures online read-only transaction behavior.
     FLUENT_SETTING(TTxOnlineSettings, OnlineSettings);
 
 private:
@@ -1984,114 +2265,149 @@ enum class EAutoPartitioningPolicy {
 struct TColumnFamilyPolicy {
     using TSelf = TColumnFamilyPolicy;
 
+    //! Sets the name of the column family to configure.
     FLUENT_SETTING_OPTIONAL(std::string, Name);
 
+    //! Sets the storage pool kind for column data.
     FLUENT_SETTING_OPTIONAL(std::string, Data);
 
+    //! Sets the storage pool kind for external data.
     FLUENT_SETTING_OPTIONAL(std::string, External);
 
+    //! Requests that the column family's data be kept in memory.
     FLUENT_SETTING_OPTIONAL(bool, KeepInMemory);
 
+    //! Enables compression for the column family.
     FLUENT_SETTING_OPTIONAL(bool, Compressed);
 };
 
 struct TStoragePolicy {
     using TSelf = TStoragePolicy;
 
+    //! Selects a named storage policy preset.
     FLUENT_SETTING_OPTIONAL(std::string, PresetName);
 
+    //! Sets the storage pool kind for the system log.
     FLUENT_SETTING_OPTIONAL(std::string, SysLog);
 
+    //! Sets the storage pool kind for the log.
     FLUENT_SETTING_OPTIONAL(std::string, Log);
 
+    //! Sets the storage pool kind for table data.
     FLUENT_SETTING_OPTIONAL(std::string, Data);
 
+    //! Sets the storage pool kind for external data.
     FLUENT_SETTING_OPTIONAL(std::string, External);
 
+    //! Appends a storage policy for a column family.
     FLUENT_SETTING_VECTOR(TColumnFamilyPolicy, ColumnFamilies);
 };
 
 struct TPartitioningPolicy {
     using TSelf = TPartitioningPolicy;
 
+    //! Selects a named partitioning policy preset.
     FLUENT_SETTING_OPTIONAL(std::string, PresetName);
 
+    //! Selects whether partitions can split automatically or both split and merge.
     FLUENT_SETTING_OPTIONAL(EAutoPartitioningPolicy, AutoPartitioning);
 
+    //! Initializes the table with the given number of evenly spaced partitions.
+    //! Requires the leading primary-key column to be Uint32 or Uint64.
     FLUENT_SETTING_OPTIONAL(uint64_t, UniformPartitions);
 
+    //! Initializes partitions using explicit primary-key boundaries. Use instead of UniformPartitions.
     FLUENT_SETTING_OPTIONAL(TExplicitPartitions, ExplicitPartitions);
 };
 
 struct TReplicationPolicy {
     using TSelf = TReplicationPolicy;
 
+    //! Selects a named replication policy preset.
     FLUENT_SETTING_OPTIONAL(std::string, PresetName);
 
+    //! Sets the number of read-only replicas. Zero uses the preset's count.
     FLUENT_SETTING_OPTIONAL(uint32_t, ReplicasCount);
 
+    //! Creates the requested number of replicas in each availability zone.
     FLUENT_SETTING_OPTIONAL(bool, CreatePerAvailabilityZone);
 
+    //! Allows a read-only replica to be promoted to leader.
     FLUENT_SETTING_OPTIONAL(bool, AllowPromotion);
 };
 
 ////////////////////////////////////////////////////////////////////////////////
 
+//! Selects a table profile and overrides individual policies when creating a table.
 struct TCreateTableSettings : public TOperationRequestSettings<TCreateTableSettings> {
     using TSelf = TCreateTableSettings;
 
+    //! Selects a named table profile.
     FLUENT_SETTING_OPTIONAL(std::string, PresetName);
 
+    //! Selects a named execution policy.
     FLUENT_SETTING_OPTIONAL(std::string, ExecutionPolicy);
 
+    //! Selects a named compaction policy.
     FLUENT_SETTING_OPTIONAL(std::string, CompactionPolicy);
 
+    //! Overrides the profile's partitioning policy.
     FLUENT_SETTING_OPTIONAL(TPartitioningPolicy, PartitioningPolicy);
 
+    //! Overrides the profile's storage policy.
     FLUENT_SETTING_OPTIONAL(TStoragePolicy, StoragePolicy);
 
+    //! Overrides the profile's replication policy.
     FLUENT_SETTING_OPTIONAL(TReplicationPolicy, ReplicationPolicy);
 };
 
 ////////////////////////////////////////////////////////////////////////////////
 
+//! Request settings for dropping a table.
 struct TDropTableSettings : public TOperationRequestSettings<TDropTableSettings> {
     using TOperationRequestSettings<TDropTableSettings>::TOperationRequestSettings;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
 
+//! Configures storage changes in an AlterTable request.
 class TAlterStorageSettingsBuilder {
 public:
     explicit TAlterStorageSettingsBuilder(TAlterTableSettings& parent)
         : Parent_(parent)
     { }
 
+    //! @copydoc TStorageSettingsBuilder::SetTabletCommitLog0
     TAlterStorageSettingsBuilder& SetTabletCommitLog0(const std::string& media) {
         Builder_.SetTabletCommitLog0(media);
         return *this;
     }
 
+    //! @copydoc TStorageSettingsBuilder::SetTabletCommitLog1
     TAlterStorageSettingsBuilder& SetTabletCommitLog1(const std::string& media) {
         Builder_.SetTabletCommitLog1(media);
         return *this;
     }
 
+    //! @copydoc TStorageSettingsBuilder::SetExternal
     TAlterStorageSettingsBuilder& SetExternal(const std::string& media) {
         Builder_.SetExternal(media);
         return *this;
     }
 
+    //! @copydoc TStorageSettingsBuilder::SetStoreExternalBlobs
     TAlterStorageSettingsBuilder& SetStoreExternalBlobs(bool enabled) {
         Builder_.SetStoreExternalBlobs(enabled);
         return *this;
     }
 
+    //! @copydoc TStorageSettingsBuilder::SetExternalDataChannelsCount
     TAlterStorageSettingsBuilder& SetExternalDataChannelsCount(uint32_t count) {
         Builder_.SetExternalDataChannelsCount(count);
         return *this;
     }
 
+    //! Adds the storage changes to the parent request settings.
     TAlterTableSettings& EndAlterStorageSettings();
 
 private:
@@ -2099,6 +2415,7 @@ private:
     TStorageSettingsBuilder Builder_;
 };
 
+//! Configures creation or alteration of a column family in an AlterTable request.
 class TAlterColumnFamilyBuilder {
 public:
     TAlterColumnFamilyBuilder(TAlterTableSettings& parent, const std::string& name)
@@ -2106,32 +2423,39 @@ public:
         , Builder_(name)
     { }
 
+    //! @copydoc TColumnFamilyBuilder::SetData
     TAlterColumnFamilyBuilder& SetData(const std::string& media) {
         Builder_.SetData(media);
         return *this;
     }
 
+    //! @copydoc TColumnFamilyBuilder::SetCompression
     TAlterColumnFamilyBuilder& SetCompression(EColumnFamilyCompression compression) {
         Builder_.SetCompression(compression);
         return *this;
     }
 
+    //! @copydoc TColumnFamilyBuilder::SetCompressionLevel
     TAlterColumnFamilyBuilder& SetCompressionLevel(std::int32_t level) {
         Builder_.SetCompressionLevel(level);
         return *this;
     }
 
+    //! @copydoc TColumnFamilyBuilder::SetCacheMode
     TAlterColumnFamilyBuilder& SetCacheMode(EColumnFamilyCacheMode cacheMode) {
         Builder_.SetCacheMode(cacheMode);
         return *this;
     }
 
+    //! @copydoc TColumnFamilyBuilder::SetKeepInMemory
     TAlterColumnFamilyBuilder& SetKeepInMemory(bool enabled) {
         Builder_.SetKeepInMemory(enabled);
         return *this;
     }
 
+    //! Adds a new column family to the parent request settings.
     TAlterTableSettings& EndAddColumnFamily();
+    //! Adds changes to an existing column family to the parent request settings.
     TAlterTableSettings& EndAlterColumnFamily();
 
 private:
@@ -2139,18 +2463,25 @@ private:
     TColumnFamilyBuilder Builder_;
 };
 
+//! Builds a TTL change in an AlterTable request.
 class TAlterTtlSettingsBuilder {
     using EUnit = TValueSinceUnixEpochModeSettings::EUnit;
 
 public:
     TAlterTtlSettingsBuilder(TAlterTableSettings& parent);
 
+    //! Requests deletion of the TTL configuration.
     TAlterTtlSettingsBuilder& Drop();
+    //! Supplies the replacement TTL configuration.
     TAlterTtlSettingsBuilder& Set(TTtlSettings&& settings);
+    //! Supplies the replacement TTL configuration.
     TAlterTtlSettingsBuilder& Set(const TTtlSettings& settings);
+    //! Supplies the replacement TTL configuration.
     TAlterTtlSettingsBuilder& Set(const std::string& columnName, const TDuration& expireAfter = TDuration::Zero());
+    //! Supplies the replacement TTL configuration.
     TAlterTtlSettingsBuilder& Set(const std::string& columnName, EUnit columnUnit, const TDuration& expireAfter = TDuration::Zero());
 
+    //! Adds the TTL change to the parent request settings.
     TAlterTableSettings& EndAlterTtlSettings();
 
 private:
@@ -2220,25 +2551,30 @@ private:
     std::shared_ptr<TImpl> Impl_;
 };
 
+//! Builds table attribute changes in an AlterTable request.
 class TAlterAttributesBuilder {
 public:
     TAlterAttributesBuilder(TAlterTableSettings& parent)
         : Parent_(parent)
     { }
 
+    //! Adds or replaces a table attribute in the request.
     TAlterAttributesBuilder& Alter(const std::string& key, const std::string& value) {
         AlterAttributes_[key] = value;
         return *this;
     }
 
+    //! Adds a table attribute or replaces its value if present.
     TAlterAttributesBuilder& Add(const std::string& key, const std::string& value) {
         return Alter(key, value);
     }
 
+    //! Requests removal of a table attribute.
     TAlterAttributesBuilder& Drop(const std::string& key) {
         return Alter(key, "");
     }
 
+    //! Adds the attribute changes to the parent request settings.
     TAlterTableSettings& EndAlterAttributes();
 
 private:
@@ -2246,37 +2582,44 @@ private:
     std::unordered_map<std::string, std::string> AlterAttributes_;
 };
 
+//! Builds changes to automatic partitioning in an AlterTable request.
 class TAlterPartitioningSettingsBuilder {
 public:
     explicit TAlterPartitioningSettingsBuilder(TAlterTableSettings& parent)
         : Parent_(parent)
     { }
 
+    //! @copydoc TPartitioningSettingsBuilder::SetPartitioningBySize
     TAlterPartitioningSettingsBuilder& SetPartitioningBySize(bool enabled) {
         Builder_.SetPartitioningBySize(enabled);
         return *this;
     }
 
+    //! @copydoc TPartitioningSettingsBuilder::SetPartitioningByLoad
     TAlterPartitioningSettingsBuilder& SetPartitioningByLoad(bool enabled) {
         Builder_.SetPartitioningByLoad(enabled);
         return *this;
     }
 
+    //! @copydoc TPartitioningSettingsBuilder::SetPartitionSizeMb
     TAlterPartitioningSettingsBuilder& SetPartitionSizeMb(uint64_t sizeMb) {
         Builder_.SetPartitionSizeMb(sizeMb);
         return *this;
     }
 
+    //! @copydoc TPartitioningSettingsBuilder::SetMinPartitionsCount
     TAlterPartitioningSettingsBuilder& SetMinPartitionsCount(uint64_t count) {
         Builder_.SetMinPartitionsCount(count);
         return *this;
     }
 
+    //! @copydoc TPartitioningSettingsBuilder::SetMaxPartitionsCount
     TAlterPartitioningSettingsBuilder& SetMaxPartitionsCount(uint64_t count) {
         Builder_.SetMaxPartitionsCount(count);
         return *this;
     }
 
+    //! Adds the partitioning changes to the parent request settings.
     TAlterTableSettings& EndAlterPartitioningSettings();
 
 private:
@@ -2284,67 +2627,93 @@ private:
     TPartitioningSettingsBuilder Builder_;
 };
 
+//! Schema and settings changes for TSession::AlterTable() and TSession::AlterTableLong().
 struct TAlterTableSettings : public TOperationRequestSettings<TAlterTableSettings> {
     using TSelf = TAlterTableSettings;
     using TAlterAttributes = std::unordered_map<std::string, std::string>;
 
     TAlterTableSettings();
 
+    //! Appends a column definition to add to the table.
     FLUENT_SETTING_VECTOR(TTableColumn, AddColumns);
 
+    //! Appends the name of a column to drop from the table.
     FLUENT_SETTING_VECTOR(std::string, DropColumns);
 
+    //! Appends a change to an existing column.
     FLUENT_SETTING_VECTOR(TAlterTableColumn, AlterColumns);
 
+    //! Appends an index definition to build.
     FLUENT_SETTING_VECTOR(TIndexDescription, AddIndexes);
+    //! Appends the name of an index to drop.
     FLUENT_SETTING_VECTOR(std::string, DropIndexes);
+    //! Appends an index rename, with optional replacement of the destination index.
     FLUENT_SETTING_VECTOR(TRenameIndex, RenameIndexes);
 
+    //! Appends a changefeed definition to create.
     FLUENT_SETTING_VECTOR(TChangefeedDescription, AddChangefeeds);
+    //! Appends the name of a changefeed to drop.
     FLUENT_SETTING_VECTOR(std::string, DropChangefeeds);
 
+    //! Moves a column to the named column family.
     TSelf& AlterColumnFamily(std::string name, std::string family) {
         AlterColumns_.emplace_back(std::move(name), std::move(family));
         return *this;
     }
 
+    //! Changes the table's storage settings.
     FLUENT_SETTING_OPTIONAL(TStorageSettings, AlterStorageSettings);
 
+    //! Appends a column family definition to add.
     FLUENT_SETTING_VECTOR(TColumnFamilyDescription, AddColumnFamilies);
+    //! Appends changes to an existing column family.
     FLUENT_SETTING_VECTOR(TColumnFamilyDescription, AlterColumnFamilies);
 
-    // workaround for MSVC
+    // Kept as separate methods for MSVC.
+    //! Sets or drops TTL according to the supplied change. An empty value leaves TTL unchanged.
     TSelf& AlterTtlSettings(const std::optional<TAlterTtlSettings>& value);
+    //! Returns the requested TTL change, if any.
     const std::optional<TAlterTtlSettings>& GetAlterTtlSettings() const;
 
+    //! Sets attributes to update. An empty value for an attribute removes it.
     FLUENT_SETTING(TAlterAttributes, AlterAttributes);
 
+    //! Selects a named compaction policy for the table.
     FLUENT_SETTING(std::string, SetCompactionPolicy);
 
+    //! Changes the table's partitioning settings.
     FLUENT_SETTING_OPTIONAL(TPartitioningSettings, AlterPartitioningSettings);
 
+    //! Enables or disables the primary-key Bloom filter.
     FLUENT_SETTING_OPTIONAL(bool, SetKeyBloomFilter);
 
+    //! Requests compaction for the table.
     FLUENT_SETTING_OPTIONAL(TCompact, Compact);
 
+    //! Sets the placement mode and count of read replicas.
     FLUENT_SETTING_OPTIONAL(TReadReplicasSettings, SetReadReplicasSettings);
+    //! Sets the placement mode and count of read replicas.
     TSelf& SetReadReplicasSettings(TReadReplicasSettings::EMode mode, uint64_t readReplicasCount) {
         SetReadReplicasSettings_ = TReadReplicasSettings(mode, readReplicasCount);
         return *this;
     }
 
+    //! Starts configuring changes to storage settings.
     TAlterStorageSettingsBuilder BeginAlterStorageSettings() {
         return TAlterStorageSettingsBuilder(*this);
     }
 
+    //! Starts configuring a new column family.
     TAlterColumnFamilyBuilder BeginAddColumnFamily(const std::string& name) {
         return TAlterColumnFamilyBuilder(*this, name);
     }
 
+    //! Starts configuring changes to an existing column family.
     TAlterColumnFamilyBuilder BeginAlterColumnFamily(const std::string& name) {
         return TAlterColumnFamilyBuilder(*this, name);
     }
 
+    //! Starts configuring a TTL change.
     TAlterTtlSettingsBuilder BeginAlterTtlSettings() {
         return TAlterTtlSettingsBuilder(*this);
     }
@@ -2374,10 +2743,12 @@ struct TAlterTableSettings : public TOperationRequestSettings<TAlterTableSetting
      */
     TSelf& SetAlterMetricsSettings(const std::optional<TAlterMetricsSettings>& settings);
 
+    //! Starts configuring changes to table attributes.
     TAlterAttributesBuilder BeginAlterAttributes() {
         return TAlterAttributesBuilder(*this);
     }
 
+    //! Starts configuring changes to automatic partitioning.
     TAlterPartitioningSettingsBuilder BeginAlterPartitioningSettings() {
         return TAlterPartitioningSettingsBuilder(*this);
     }
@@ -2409,77 +2780,116 @@ inline TAlterTableSettings& TAlterPartitioningSettingsBuilder::EndAlterPartition
 
 ////////////////////////////////////////////////////////////////////////////////
 
+//! Request settings for copying one table.
 struct TCopyTableSettings : public TOperationRequestSettings<TCopyTableSettings> {};
 
+//! Request settings for a consistent copy of several tables.
 struct TCopyTablesSettings : public TOperationRequestSettings<TCopyTablesSettings> {};
 
+//! Request settings for renaming tables together.
 struct TRenameTablesSettings : public TOperationRequestSettings<TRenameTablesSettings> {};
 
+//! Selects additional metadata to fetch alongside the table schema.
 struct TDescribeTableSettings : public TOperationRequestSettings<TDescribeTableSettings> {
+    //! Includes the primary-key boundaries between partitions.
     FLUENT_SETTING_DEFAULT(bool, WithKeyShardBoundary, false);
+
+    //! Includes table-level statistics, such as estimated row count and storage size.
     FLUENT_SETTING_DEFAULT(bool, WithTableStatistics, false);
+
+    //! Includes per-partition statistics. Requires WithTableStatistics.
     FLUENT_SETTING_DEFAULT(bool, WithPartitionStatistics, false);
+
+    //! Includes current sequence state in column definitions.
     FLUENT_SETTING_DEFAULT(bool, WithSetVal, false);
+
+    //! Includes partition leader node IDs. Requires WithPartitionStatistics.
     FLUENT_SETTING_DEFAULT(bool, WithShardNodesInfo, false);
 };
 
+//! Request settings for describing an external data source.
 struct TDescribeExternalDataSourceSettings : public TOperationRequestSettings<TDescribeExternalDataSourceSettings> {};
 
+//! Request settings for describing an external table.
 struct TDescribeExternalTableSettings : public TOperationRequestSettings<TDescribeExternalTableSettings> {};
 
+//! Request settings for describing a system view.
 struct TDescribeSystemViewSettings : public TOperationRequestSettings<TDescribeSystemViewSettings> {};
 
+//! Settings for explaining a query through Table Service.
 struct TExplainDataQuerySettings : public TOperationRequestSettings<TExplainDataQuerySettings> {
+    //! Includes full compilation diagnostics in the explain result.
     FLUENT_SETTING_DEFAULT(bool, WithCollectFullDiagnostics, false);
 };
 
+//! Request settings for preparing a query in a Table Service session.
 struct TPrepareDataQuerySettings : public TOperationRequestSettings<TPrepareDataQuerySettings> {};
 
+//! Settings for executing a data query through Table Service.
 struct TExecDataQuerySettings : public TOperationRequestSettings<TExecDataQuerySettings> {
+    //! Controls whether the server retains the query in its cache.
     FLUENT_SETTING_OPTIONAL(bool, KeepInQueryCache);
 
+    //! Selects which execution statistics to collect.
     FLUENT_SETTING_OPTIONAL(ECollectQueryStatsMode, CollectQueryStats);
 };
 
+//! Request settings for executing a schema query through Table Service.
 struct TExecSchemeQuerySettings : public TOperationRequestSettings<TExecSchemeQuerySettings> {};
 
+//! Request settings for starting an interactive transaction.
 struct TBeginTxSettings : public TOperationRequestSettings<TBeginTxSettings> {};
 
+//! Request settings for committing an interactive transaction.
 struct TCommitTxSettings : public TOperationRequestSettings<TCommitTxSettings> {
+    //! Selects which statistics to collect when committing the transaction.
     FLUENT_SETTING_OPTIONAL(ECollectQueryStatsMode, CollectQueryStats);
 };
 
+//! Request settings for rolling back an interactive transaction.
 struct TRollbackTxSettings : public TOperationRequestSettings<TRollbackTxSettings> {};
 
+//! Request settings for explicitly closing a session.
 struct TCloseSessionSettings : public TOperationRequestSettings<TCloseSessionSettings> {};
 
+//! Request settings for keeping a session alive.
 struct TKeepAliveSettings : public TOperationRequestSettings<TKeepAliveSettings> {};
 
+//! Settings for streaming a primary-key range with TSession::ReadTable().
 struct TReadTableSettings : public TRequestSettings<TReadTableSettings> {
 
     using TSelf = TReadTableSettings;
 
+    //! Sets the lower primary-key bound, including whether the bound itself is included.
     FLUENT_SETTING_OPTIONAL(TKeyBound, From);
 
+    //! Sets the upper primary-key bound, including whether the bound itself is included.
     FLUENT_SETTING_OPTIONAL(TKeyBound, To);
 
+    //! Appends a column to return. An empty list selects all columns.
     FLUENT_SETTING_VECTOR(std::string, Columns);
 
+    //! Requests rows in primary-key order.
     FLUENT_SETTING_FLAG(Ordered);
 
+    //! Limits the total number of rows returned by the stream.
     FLUENT_SETTING_OPTIONAL(uint64_t, RowLimit);
 
+    //! Controls whether to read from a server-side snapshot.
     FLUENT_SETTING_OPTIONAL(bool, UseSnapshot);
 
+    //! Gives the server a best-effort batch size limit in bytes.
     FLUENT_SETTING_OPTIONAL(uint64_t, BatchLimitBytes);
 
+    //! Gives the server a best-effort limit on rows per batch.
     FLUENT_SETTING_OPTIONAL(uint64_t, BatchLimitRows);
 
+    //! Wraps values from non-nullable columns in optional types in the result.
     FLUENT_SETTING_OPTIONAL(bool, ReturnNotNullAsOptional);
 };
 
-//! Represents all session operations
-//! Session is transparent logic representation of connection
+//! Represents a server-side Table Service session. Use one request at a time per session.
+//! Releasing the last handle to a healthy pooled session makes it available for reuse.
 class TSession {
     friend class TTableClient;
     friend class TDataQuery;
@@ -2488,78 +2898,107 @@ class TSession {
     friend class NRetry::TRetryDeadlineHelper<TTableClient>;
 
 public:
-    //! The following methods perform corresponding calls.
-    //! Results are NThreading::TFuture<T> where T is corresponding result.
+    //! Creates a table at path using the supplied schema and settings.
     TAsyncStatus CreateTable(const std::string& path, TTableDescription&& tableDesc,
         const TCreateTableSettings& settings = TCreateTableSettings());
 
+    //! Drops the table at path.
     TAsyncStatus DropTable(const std::string& path, const TDropTableSettings& settings = TDropTableSettings());
 
+    //! Applies schema or configuration changes and returns their status.
     TAsyncStatus AlterTable(const std::string& path, const TAlterTableSettings& settings = TAlterTableSettings());
 
-    // Same as AlterTable but may return operation in case of long running
+    //! Applies schema or configuration changes and returns the operation for tracking long-running work.
     TAsyncOperation AlterTableLong(const std::string& path, const TAlterTableSettings& settings = TAlterTableSettings());
 
+    //! Creates a copy of the table at src under the destination path dst.
     TAsyncStatus CopyTable(const std::string& src, const std::string& dst,
         const TCopyTableSettings& settings = TCopyTableSettings());
 
+    //! Creates consistent copies of the tables identified by the source and destination pairs.
     TAsyncStatus CopyTables(const std::vector<TCopyItem>& copyItems,
         const TCopyTablesSettings& settings = TCopyTablesSettings());
 
+    //! Moves or renames the supplied tables in a single operation.
     TAsyncStatus RenameTables(const std::vector<TRenameItem>& renameItems,
         const TRenameTablesSettings& settings = TRenameTablesSettings());
 
+    //! Returns the table schema and any additional metadata selected in settings.
     TAsyncDescribeTableResult DescribeTable(const std::string& path,
         const TDescribeTableSettings& settings = TDescribeTableSettings());
 
+    //! Returns the configuration of an external data source.
     TAsyncDescribeExternalDataSourceResult DescribeExternalDataSource(const std::string& path,
         const TDescribeExternalDataSourceSettings& settings = {});
 
+    //! Returns the schema and data source configuration of an external table.
     TAsyncDescribeExternalTableResult DescribeExternalTable(const std::string& path,
         const TDescribeExternalTableSettings& settings = {});
 
+    //! Returns the schema and metadata of a system view.
     TAsyncDescribeSystemViewResult DescribeSystemView(const std::string& path,
         const TDescribeSystemViewSettings& settings = {});
 
+    //! Begins an interactive transaction bound to this session.
     TAsyncBeginTransactionResult BeginTransaction(const TTxSettings& txSettings = TTxSettings(),
         const TBeginTxSettings& settings = TBeginTxSettings());
 
+    //! Compiles a data query and returns its execution plan and syntax tree.
+    //! @deprecated Use NYdb::NQuery::TQueryClient::ExecuteQuery() with NYdb::NQuery::EExecMode::Explain.
     TAsyncExplainDataQueryResult ExplainDataQuery(const std::string& query,
         const TExplainDataQuerySettings& settings = TExplainDataQuerySettings());
 
+    //! Prepares a data query and returns a handle for subsequent execution.
+    //! @deprecated Pass parameterized YQL to NYdb::NQuery::TQueryClient::ExecuteQuery() for new code.
     TAsyncPrepareQueryResult PrepareDataQuery(const std::string& query,
         const TPrepareDataQuerySettings& settings = TPrepareDataQuerySettings());
 
+    //! Executes a data query with the supplied transaction control and buffers the result sets.
+    //! @deprecated Use NYdb::NQuery::TQueryClient::ExecuteQuery() or NYdb::NQuery::TSession::ExecuteQuery().
     TAsyncDataQueryResult ExecuteDataQuery(const std::string& query, const TTxControl& txControl,
         const TExecDataQuerySettings& settings = TExecDataQuerySettings());
 
+    //! Executes a parameterized data query with the supplied transaction control.
+    //! @deprecated Use NYdb::NQuery::TQueryClient::ExecuteQuery() or NYdb::NQuery::TSession::ExecuteQuery().
     TAsyncDataQueryResult ExecuteDataQuery(const std::string& query, const TTxControl& txControl,
         const TParams& params, const TExecDataQuerySettings& settings = TExecDataQuerySettings());
 
+    //! Executes a data query, moving the supplied parameters into the request.
+    //! @deprecated Use NYdb::NQuery::TQueryClient::ExecuteQuery() or NYdb::NQuery::TSession::ExecuteQuery().
     TAsyncDataQueryResult ExecuteDataQuery(const std::string& query, const TTxControl& txControl,
         TParams&& params, const TExecDataQuerySettings& settings = TExecDataQuerySettings());
 
+    //! Executes YQL schema statements such as CREATE TABLE or ALTER TABLE.
+    //! @deprecated Use NYdb::NQuery::TQueryClient::ExecuteQuery() for schema statements.
     TAsyncStatus ExecuteSchemeQuery(const std::string& query,
         const TExecSchemeQuerySettings& settings = TExecSchemeQuerySettings());
 
+    //! Opens a stream of rows from a table, optionally restricted to a primary-key range.
     TAsyncTablePartIterator ReadTable(const std::string& path,
         const TReadTableSettings& settings = TReadTableSettings());
 
+    //! Explicitly closes the server-side session and releases its resources.
     TAsyncStatus Close(const TCloseSessionSettings& settings = TCloseSessionSettings());
 
+    //! Keeps the server-side session alive and returns its current state.
     TAsyncKeepAliveResult KeepAlive(const TKeepAliveSettings& settings = TKeepAliveSettings());
 
+    //! Clears the client-side cache of prepared queries for this session.
     void InvalidateQueryCache();
 
     //! Returns new table builder
     TTableBuilder GetTableBuilder();
+
     //! Returns new params builder
     TParamsBuilder GetParamsBuilder();
+
     //! Returns new type builder
     TTypeBuilder GetTypeBuilder();
-    //! Returns session id
+
+    //! Returns the server-side session identifier.
     const std::string& GetId() const;
 
+    //! Returns the deadline propagated to this session by a retry operation, when present.
     const std::optional<TDeadline>& GetPropagatedDeadline() const;
 
     class TImpl;
@@ -2625,18 +3064,27 @@ TAsyncStatus TTableClient::RetryOperation(
 
 ////////////////////////////////////////////////////////////////////////////////
 
-//! Represents data transaction
+//! Represents an interactive transaction bound to a Table Service session.
 class TTransaction : public TTransactionBase {
     friend class TTableClient;
 
 public:
+    //! Returns whether this handle has a non-empty server-side transaction ID.
     bool IsActive() const;
 
+    //! Runs precommit callbacks and asynchronously commits the transaction.
     TAsyncCommitTransactionResult Commit(const TCommitTxSettings& settings = TCommitTxSettings());
+
+    //! Asynchronously rolls back the transaction and runs failure callbacks.
     TAsyncStatus Rollback(const TRollbackTxSettings& settings = TRollbackTxSettings());
 
+    //! Returns the session that owns this transaction.
     TSession GetSession() const;
+
+    //! Registers a callback to run before commit.
     void AddPrecommitCallback(TPrecommitTransactionCallback cb) override;
+
+    //! Registers a callback to run after commit failure or rollback.
     void AddOnFailureCallback(TOnFailureTransactionCallback cb) override;
 
 private:
@@ -2652,20 +3100,24 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
+//! Selects how a data query participates in a transaction.
 class TTxControl {
     friend class TTableClient;
 
 public:
     using TSelf = TTxControl;
 
+    //! Executes the query in an existing transaction.
     static TTxControl Tx(const TTransaction& tx) {
         return TTxControl(tx);
     }
 
+    //! Starts a transaction with the supplied settings when the query runs.
     static TTxControl BeginTx(const TTxSettings& settings = TTxSettings()) {
         return TTxControl(settings);
     }
 
+    //! Requests a commit after executing the query in the selected or newly started transaction.
     FLUENT_SETTING_FLAG(CommitTx);
 
 private:
@@ -2677,23 +3129,36 @@ private:
     TTxSettings BeginTx_;
 };
 
-//! Represents query identificator (e.g. used for prepared query)
+//! Holds a prepared data query and the Table Service session used to execute it.
 class TDataQuery {
     friend class TTableClient;
     friend class TSession;
 
 public:
+    //! Returns the server-side prepared query ID.
     const std::string& GetId() const;
+
+    //! Returns the original query text when the client retained it.
     const std::optional<std::string>& GetText() const;
+
+    //! Creates a parameter builder initialized with the declared parameter types.
     TParamsBuilder GetParamsBuilder() const;
+
+    //! Returns the declared parameter names and their types.
     std::map<std::string, TType> GetParameterTypes() const;
 
+    //! Executes the prepared query without parameters.
+    //! @deprecated Pass the query text to NYdb::NQuery::TSession::ExecuteQuery() for new code.
     TAsyncDataQueryResult Execute(const TTxControl& txControl,
         const TExecDataQuerySettings& settings = TExecDataQuerySettings());
 
+    //! Executes the prepared query with the supplied parameters.
+    //! @deprecated Pass the query text and parameters to NYdb::NQuery::TSession::ExecuteQuery().
     TAsyncDataQueryResult Execute(const TTxControl& txControl, const TParams& params,
         const TExecDataQuerySettings& settings = TExecDataQuerySettings());
 
+    //! Executes the prepared query, moving the supplied parameters into the request.
+    //! @deprecated Pass the query text and parameters to NYdb::NQuery::TSession::ExecuteQuery().
     TAsyncDataQueryResult Execute(const TTxControl& txControl, TParams&& params,
         const TExecDataQuerySettings& settings = TExecDataQuerySettings());
 
@@ -2708,14 +3173,14 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
-//! Represents result of PrepareDataQuery call.
-//! If result is successful TDataQuery should be used for next
-//! ExecuteDataQuery calls
+//! Contains the status of preparing a data query and its prepared handle.
 class TPrepareQueryResult : public TStatus {
 public:
     TPrepareQueryResult(TStatus&& status, const TDataQuery& query, bool fromCache);
 
+    //! Returns the prepared query on success. Throws on an unsuccessful status.
     TDataQuery GetQuery() const;
+    //! Reports whether the query came from the cache. Requires a successful status.
     bool IsQueryFromCache() const;
 
 private:
@@ -2728,8 +3193,11 @@ class TExplainQueryResult : public TStatus {
 public:
     TExplainQueryResult(TStatus&& status, std::string&& plan, std::string&& ast, std::string&& diagnostics);
 
+    //! Returns the execution plan. Requires a successful status.
     const std::string& GetPlan() const;
+    //! Returns the query's abstract syntax tree. Requires a successful status.
     const std::string& GetAst() const;
+    //! Returns the compilation diagnostics, when requested. Requires a successful status.
     const std::string& GetDiagnostics() const;
 
 private:
@@ -2744,6 +3212,7 @@ public:
     TDescribeTableResult(TStatus&& status, Ydb::Table::DescribeTableResult&& desc,
         const TDescribeTableSettings& describeSettings);
 
+    //! Returns the table description on success. Throws on an unsuccessful status.
     TTableDescription GetTableDescription() const;
 
 private:
@@ -2755,19 +3224,28 @@ public:
     TDataQueryResult(TStatus&& status, std::vector<TResultSet>&& resultSets, const std::optional<TTransaction>& transaction,
         const std::optional<TDataQuery>& dataQuery, bool fromCache, const std::optional<TQueryStats>& queryStats);
 
+    //! Returns all result sets in statement order.
     const std::vector<TResultSet>& GetResultSets() const;
+    //! Moves all result sets out of this result.
     std::vector<TResultSet> ExtractResultSets() &&;
+    //! Returns a copy of the result set at the zero-based index. Throws if the index is out of range.
     TResultSet GetResultSet(size_t resultIndex) const;
 
+    //! Returns a parser for the result set at the zero-based index.
     TResultSetParser GetResultSetParser(size_t resultIndex) const;
 
+    //! Returns the transaction handle when the server returns transaction metadata.
     std::optional<TTransaction> GetTransaction() const;
 
+    //! Returns the prepared query handle when available.
     std::optional<TDataQuery> GetQuery() const;
+    //! Reports whether the query came from a cache.
     bool IsQueryFromCache() const;
 
+    //! Returns execution statistics when collected.
     const std::optional<TQueryStats>& GetStats() const;
 
+    //! Returns the execution plan from the statistics, or an empty string if no plan was collected.
     const std::string GetQueryPlan() const;
 
 private:
@@ -2778,6 +3256,7 @@ private:
     std::optional<TQueryStats> QueryStats_;
 };
 
+//! Virtual timestamp of a snapshot used to read table rows.
 class TReadTableSnapshot {
 public:
     TReadTableSnapshot(uint64_t step, uint64_t txId)
@@ -2796,6 +3275,7 @@ private:
 using TVirtualTimestamp = TReadTableSnapshot;
 
 template<typename TPart>
+//! One response from a streaming read. Check the status before accessing its payload.
 class TSimpleStreamPart : public TStreamPartStatus {
 public:
     const TPart& GetPart() const { return Part_; }
@@ -2809,6 +3289,7 @@ public:
         , Snapshot_(std::move(snapshot))
     {}
 
+    //! Returns the virtual timestamp of the snapshot, when the server reports one.
     const std::optional<TReadTableSnapshot>& GetSnapshot() { return Snapshot_; }
 
 private:
@@ -2822,6 +3303,7 @@ using TAsyncSimpleStreamPart = NThreading::TFuture<TSimpleStreamPart<TPart>>;
 class TTablePartIterator : public TStatus {
     friend class TSession;
 public:
+    //! Reads the next batch from a successfully opened table stream. Use EOS() on the part to detect the end.
     TAsyncSimpleStreamPart<TResultSet> ReadNext();
     class TReaderImpl;
 private:
@@ -2834,23 +3316,38 @@ private:
 
 using TReadTableResultPart = TSimpleStreamPart<TResultSet>;
 
+//! One scan-query response. A part may carry rows, statistics, or the end-of-stream status.
 class TScanQueryPart : public TStreamPartStatus {
 public:
+    //! Returns whether this part carries result rows.
     bool HasResultSet() const { return ResultSet_.has_value(); }
+    //! Returns the result rows. Requires HasResultSet().
     const TResultSet& GetResultSet() const { return *ResultSet_; }
+    //! Moves the result rows out of this part. Requires HasResultSet().
     TResultSet ExtractResultSet() { return std::move(*ResultSet_); }
 
+    //! Returns whether this part carries query statistics.
     bool HasQueryStats() const { return QueryStats_.has_value(); }
+    //! Returns the query statistics. Requires HasQueryStats().
     const TQueryStats& GetQueryStats() const { return *QueryStats_; }
+    //! Moves the query statistics out of this part. Requires HasQueryStats().
     TQueryStats ExtractQueryStats() { return std::move(*QueryStats_); }
 
-    // Deprecated. Use GetMeta() of TQueryStats
+   //! Returns whether this part carries query statistics.
+    //! @deprecated Check HasQueryStats() and inspect TQueryStats::GetMeta().
     bool HasDiagnostics() const { return Diagnostics_.has_value(); }
+   //! Returns the query statistics. Requires HasQueryStats().
+    //! @deprecated Use GetQueryStats().GetMeta().
     const std::string& GetDiagnostics() const { return *Diagnostics_; }
+   //! Returns the query statistics. Requires HasQueryStats().
+    //! @deprecated Use GetQueryStats().GetMeta().
     std::string&& ExtractDiagnostics() { return std::move(*Diagnostics_); }
 
+    //! Returns whether the server supplied a snapshot timestamp in this part.
     bool HasVirtualTimestamp() const { return Vt_.has_value(); }
+    //! Returns the snapshot timestamp. Requires HasVirtualTimestamp().
     const TVirtualTimestamp& GetVirtualTimestamp() const { return *Vt_; }
+    //! Moves the snapshot timestamp out of this part. Requires HasVirtualTimestamp().
     TVirtualTimestamp&& ExtractVirtualTimestamp() { return std::move(*Vt_); }
 
     TScanQueryPart(TStatus&& status)
@@ -2884,6 +3381,7 @@ using TAsyncScanQueryPart = NThreading::TFuture<TScanQueryPart>;
 class TScanQueryPartIterator : public TStatus {
     friend class TTableClient;
 public:
+    //! Reads the next part from a successfully opened scan stream. Use EOS() on the part to detect the end.
     TAsyncScanQueryPart ReadNext();
     class TReaderImpl;
 private:
@@ -2898,6 +3396,7 @@ class TBeginTransactionResult : public TStatus {
 public:
     TBeginTransactionResult(TStatus&& status, TTransaction transaction);
 
+    //! Returns the started transaction. Throws on an unsuccessful status.
     const TTransaction& GetTransaction() const;
 
 private:
@@ -2908,6 +3407,7 @@ class TCommitTransactionResult : public TStatus {
 public:
     TCommitTransactionResult(TStatus&& status, const std::optional<TQueryStats>& queryStats);
 
+    //! Returns transaction statistics when collected.
     const std::optional<TQueryStats>& GetStats() const;
 
 private:
@@ -2918,6 +3418,7 @@ class TCreateSessionResult: public TStatus {
     friend class TSession::TImpl;
 public:
     TCreateSessionResult(TStatus&& status, TSession&& session);
+    //! Returns the acquired session. Throws on an unsuccessful status.
     TSession GetSession() const;
 
 private:
@@ -2933,6 +3434,7 @@ enum class ESessionStatus {
 class TKeepAliveResult : public TStatus {
 public:
     TKeepAliveResult(TStatus&& status, ESessionStatus sessionStatus);
+    //! Returns the reported server-side session state.
     ESessionStatus GetSessionStatus() const;
 private:
     ESessionStatus SessionStatus;
@@ -2950,11 +3452,13 @@ class TReadRowsResult : public TStatus {
     explicit TReadRowsResult(TStatus&& status);
     explicit TReadRowsResult(TStatus&& status, TResultSet&& resultSet);
 
+    //! Moves the rows from this result into a result set.
     TResultSet GetResultSet() {
         return std::move(ResultSet);
     }
 };
 
+//! Holds external data source metadata returned by Table Service.
 class TExternalDataSourceDescription {
 public:
     TExternalDataSourceDescription(Ydb::Table::DescribeExternalDataSourceResult&& description);
@@ -2975,12 +3479,14 @@ public:
         Ydb::Table::DescribeExternalDataSourceResult&& description
     );
 
+    //! Returns the external data source description on success.
     TExternalDataSourceDescription GetExternalDataSourceDescription() const;
 
 private:
     TExternalDataSourceDescription ExternalDataSourceDescription_;
 };
 
+//! Holds external table metadata returned by Table Service.
 class TExternalTableDescription {
 public:
     TExternalTableDescription(Ydb::Table::DescribeExternalTableResult&& description);
@@ -3001,6 +3507,7 @@ public:
         Ydb::Table::DescribeExternalTableResult&& description
     );
 
+    //! Returns the external table description on success.
     TExternalTableDescription GetExternalTableDescription() const;
 
 private:
@@ -3041,6 +3548,7 @@ public:
         Ydb::Table::DescribeSystemViewResult&& desc
     );
 
+    //! Returns the system view description on success.
     TSystemViewDescription GetSystemViewDescription() const;
 
 private:

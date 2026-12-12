@@ -33,6 +33,9 @@ void TSchemeShard::TIndexBuilder::TTxBase::ApplyState(NTabletFlatExecutor::TTran
             state == TIndexBuildInfo::EState::Done) {
             buildInfo.EndTime = TAppData::TimeProvider->Now();
         }
+        if (buildInfo.State == TIndexBuildInfo::EState::Applying && state != buildInfo.State) {
+            Self->ClearHnswProbeAlias(buildInfo);
+        }
         buildInfo.State = state;
 
         NIceDb::TNiceDb db(txc.DB);

@@ -8,7 +8,6 @@ namespace NKikimr::NColumnShard::NSubscriber {
 enum class EEventType {
     Undefined,
     TablesErased,
-    TxCompleted,
 };
 
 class ISubscriptionEvent {

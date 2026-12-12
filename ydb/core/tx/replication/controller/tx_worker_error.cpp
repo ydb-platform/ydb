@@ -12,6 +12,8 @@ class TController::TTxWorkerError: public TTxBase {
     TMaybe<ui32> RestartWorkerNode;
     bool StopWorkers = false;
     bool RemoveStoppedWorker = false;
+    bool HoldWorker = false;
+    static constexpr TDuration HeldRecheckDelay = TDuration::Seconds(5);
     bool StopReplicationWorkers = false;
 
 public:
@@ -89,6 +91,27 @@ public:
             return true;
         }
 
+        if (auto* object = Self->FindSchemaObject(*replication, *target);
+            object && object->State == ESchemaObjectState::Active
+            && replication->GetDesiredState() != TReplication::EState::Done)
+        {
+            // The source table may be gone: a round decides before anything fails.
+            YDB_LOG_NOTICE_CTX(ctx, "Worker error held for a schema sync round",
+                {"rid", WorkerId.ReplicationId()},
+                {"tid", WorkerId.TargetId()},
+                {"srcPath", object->SrcPath},
+                {"error", Error});
+            if (!replication->IsTargetHeld(target->GetId())) {
+                replication->HoldTarget(target->GetId(), Error);
+                NIceDb::TNiceDb db(txc.DB);
+                db.Table<Schema::Targets>().Key(WorkerId.ReplicationId(), WorkerId.TargetId())
+                    .Update<Schema::Targets::HeldError>(Error);
+            }
+            replication->RequestSchemaRound();
+            HoldWorker = true;
+            return true;
+        }
+
         YDB_LOG_ERROR_CTX(ctx, "Worker error",
             {"rid", WorkerId.ReplicationId()},
             {"tid", WorkerId.TargetId()},
@@ -117,6 +140,23 @@ public:
     void Complete(const TActorContext& ctx) override {
         YDB_LOG_CREATE_CONTEXT(TxLogPrefix);
         YDB_LOG_DEBUG_CTX(ctx, "Complete");
+
+        if (HoldWorker) {
+            Self->BootQueue.erase(WorkerId);
+            if (auto worker = Self->Workers.find(WorkerId); worker != Self->Workers.end() && worker->second.HasSession()) {
+                if (auto session = Self->Sessions.find(worker->second.GetSession()); session != Self->Sessions.end()) {
+                    session->second.DetachWorker(WorkerId);
+                }
+                worker->second.ClearSession();
+            }
+            if (auto replication = Self->Find(WorkerId.ReplicationId())) {
+                replication->Progress(ctx);
+                if (replication->ScheduleHeldRecheck()) {
+                    ctx.Schedule(HeldRecheckDelay, new TEvPrivate::TEvRunSchemaSyncRound(WorkerId.ReplicationId(), true));
+                }
+            }
+            return;
+        }
 
         if (RestartWorkerNode && Self->HasWorkerSession(WorkerId, *RestartWorkerNode)) {
             Self->StopQueue.emplace(WorkerId, *RestartWorkerNode);

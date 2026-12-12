@@ -63,6 +63,14 @@ public:
         : TBaseOtelLogWriter<TLogClass, NActors::NStructuredLog::TSimpleOtelLogSink>(settings)
     {
     }
+
+    static TStringBuf GetSinkSourceName() {
+        return TLogClass::GetSinkSourceName();
+    }
+
+    static TStringBuf GetSinkDestinationName() {
+        return "simple-otel";
+    }
 };
 
 template <typename TLogClass>
@@ -73,6 +81,14 @@ public:
         : TBaseOtelLogWriter<TLogClass, NActors::NStructuredLog::TFullOtelLogSink>(
               std::move(settings), TString{TLogClass::GetSinkSourceName()})
     {
+    }
+
+    static TStringBuf GetSinkSourceName() {
+        return TLogClass::GetSinkSourceName();
+    }
+
+    static TStringBuf GetSinkDestinationName() {
+        return "full-otel";
     }
 };
 

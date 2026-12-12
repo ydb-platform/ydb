@@ -34,6 +34,7 @@ inline ESchemaKind GetSchemaKind(EWireType type)
         case EWireType::Double:
         case EWireType::String32:
         case EWireType::StringVar:
+        case EWireType::Utf8Var:
         case EWireType::Yson32:
             return ESchemaKind::Simple;
 
@@ -64,6 +65,13 @@ template <EWireType WireType>
 const TSkiffSchemaList& TComplexSchema<WireType>::GetChildren() const
 {
     return Elements_;
+}
+
+// Clones only this schema: the children are shared.
+template <EWireType WireType>
+TSkiffSchemaPtr TComplexSchema<WireType>::Clone() const
+{
+    return std::make_shared<TComplexSchema<WireType>>(*this);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

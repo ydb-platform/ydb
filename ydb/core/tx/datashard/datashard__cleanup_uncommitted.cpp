@@ -12,6 +12,8 @@ public:
         : TTransactionBase(self)
     {}
 
+    bool IsKeyedOperation() const override { return false; }
+
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         if (Self->State != TShardState::Ready) {
             // We need to be very careful about cleaning up uncommitted changes
@@ -46,7 +48,8 @@ public:
                     continue;
                 }
 
-                // Changes are neither committed nor removed and are not tracked
+                // TrackingOnly objects also count as known locks above. An
+                // unknown open id has lost its metadata and must be aborted.
                 if (removed >= 1000) {
                     // Avoid removing more than 1k transactions per transaction
                     Reschedule = true;

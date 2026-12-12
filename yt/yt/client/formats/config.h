@@ -386,6 +386,7 @@ struct TSkiffFormatConfig
     : public NYTree::TYsonStruct
 {
     NYTree::IMapNodePtr SkiffSchemaRegistry;
+    NYTree::IMapNodePtr AvroSchemaRegistry;
     NYTree::IListNodePtr TableSkiffSchemas;
 
     // This is temporary configuration until we support schema on mapreduce operations fully.

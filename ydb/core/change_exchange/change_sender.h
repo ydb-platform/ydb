@@ -107,7 +107,7 @@ class TChangeSender {
     };
 
     struct TBroadcast {
-        const TIncompleteRecord Record;
+        IChangeRecord::TPtr Record;
         THashSet<ui64> Partitions;
         THashSet<ui64> PendingPartitions;
         THashSet<ui64> CompletedPartitions;
@@ -119,12 +119,13 @@ class TChangeSender {
     void CreateMissingSenders(const TVector<ui64>& partitionIds);
     void RecreateSenders(const TVector<ui64>& partitionIds);
 
-    bool RequestRecords();
+    static ui64 GetRecordMemUsage(ui64 bodySize);
+    void RequestRecords();
     void SendRecords();
     void SendPreparedRecords(ui64 partitionId);
     void ReEnqueueRecords(const TSender& sender);
 
-    TBroadcast& EnsureBroadcast(IChangeRecord::TPtr record);
+    TBroadcast& EnsureBroadcast(const IChangeRecord::TPtr& record);
     bool AddBroadcastPartition(ui64 order, ui64 partitionId);
     bool RemoveBroadcastPartition(ui64 order, ui64 partitionId);
     bool CompleteBroadcastPartition(ui64 order, ui64 partitionId);
@@ -132,9 +133,6 @@ class TChangeSender {
     void ProcessBroadcasting(std::function<bool(TChangeSender*, ui64, ui64)> f, ui64 partitionId, const TVector<ui64>& broadcasting);
 
 protected:
-    virtual void OnRecordsRemoved(const TVector<ui64>&) {
-    }
-
     template <typename T>
     void RemoveRecords(TVector<T>&& records) {
         TVector<ui64> remove(Reserve(records.size()));
@@ -142,16 +140,11 @@ protected:
             remove.push_back(record.Order);
         }
 
-        RemoveRecords(std::move(remove));
+        ActorOps->Send(GetChangeServer(), new TEvChangeExchange::TEvRemoveRecords(std::move(remove)));
     }
 
     template <>
     void RemoveRecords(TVector<ui64>&& records) {
-        if (records.empty()) {
-            return;
-        }
-
-        OnRecordsRemoved(records);
         ActorOps->Send(GetChangeServer(), new TEvChangeExchange::TEvRemoveRecords(std::move(records)));
     }
 
@@ -177,7 +170,6 @@ protected:
         IChangeSenderPathResolver* const resolver,
         IChangeSenderFactory* const senderFactory,
         const TActorId changeServer);
-    ~TChangeSender() = default;
 
     void RenderHtmlPage(ui64 tabletId, NMon::TEvRemoteHttpInfo::TPtr& ev, const TActorContext& ctx);
 

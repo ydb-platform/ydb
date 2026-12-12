@@ -32,6 +32,7 @@ enum class EWireType
     Double            /* "double" */,
     String32          /* "string32" */,
     StringVar         /* "string_var" */,
+    Utf8Var           /* "utf8_var" */,
     Yson32            /* "yson32" */,
 
     StringFixed       /* "string_fixed" */,

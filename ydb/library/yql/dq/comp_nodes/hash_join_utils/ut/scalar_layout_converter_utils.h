@@ -20,7 +20,7 @@ struct TScalarLayoutConverterTestData {
     NMiniKQL::TScopedAlloc Alloc;
     NMiniKQL::TTypeEnvironment Env;
     NMiniKQL::TProgramBuilder PgmBuilder;
-    NMiniKQL::TMemoryUsageInfo MemInfo;
+    NMiniKQL::TMemoryUsageHolder MemInfo;
     NMiniKQL::THolderFactory HolderFactory;
 };
 

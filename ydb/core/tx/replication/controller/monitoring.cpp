@@ -365,20 +365,18 @@ bool TController::RenderMonitoring(TStringStream& out, ui64 replicationId, ui32 
     {
         auto table = makeTable("Replications", {"ID", "Path ID", "Database", "State", "Desired state",
             "Credentials ready", "Availability period", "Source offset mismatch", "Lag",
-            "Targets", "Next target ID", "Committed version", "Deferred alter", "DB resolve attempts left", "Issue"});
+            "Targets", "Next target ID", "Committed version", "Deferred alter", "Issue"});
         for (auto id : SortedKeys(Replications)) {
             if (!matches(id)) {
                 continue;
             }
             const auto& replication = *Replications.at(id);
             auto committed = CommittedVersions.find(id);
-            auto unresolved = UnresolvedDatabaseReplications.find(id);
             table.Row(id, replication.GetPathId(), replication.GetDatabase(), replication.GetState(),
                 replication.GetDesiredState(), replication.IsCredentialsReady(), AvailabilityPeriod(replication.GetConfig()),
                 ReplicationsWithSourceOffsetMismatch.contains(id), Lag(replication.GetLag()), replication.GetTargets().size(),
                 replication.GetNextTargetId(), committed == CommittedVersions.end() ? "unknown" : ToString(committed->second),
-                DeferredAlters.contains(id), unresolved == UnresolvedDatabaseReplications.end() ? "resolved" : ToString(ui32(unresolved->second)),
-                replication.GetIssue());
+                DeferredAlters.contains(id), replication.GetIssue());
         }
     }
     {
@@ -426,7 +424,7 @@ bool TController::RenderMonitoring(TStringStream& out, ui64 replicationId, ui32 
     {
         auto table = makeTable("Pipeline (controller-wide)", {"Operation", "Value"});
         table.Row("Committing transaction ID (0 = idle)", CommittingTxId);
-        table.Row("Allocated transaction IDs", AllocatedTxIds.size());
+        table.Row("Allocated transaction IDs", AllocatedTxIds->Count());
         table.Row("Allocation in flight", AllocateTxIdInFlight);
         table.Row("Assignment in flight", AssignTxIdInFlight);
         table.Row("Heartbeat processing in flight", ProcessHeartbeatsInFlight);
@@ -452,9 +450,6 @@ bool TController::RenderMonitoring(TStringStream& out, ui64 replicationId, ui32 
         table.Row("Index commits in flight", IndexCommits.size());
         table.Row("Completed index commits", CompletedIndexCommits.size());
         table.Row("Schema destination alterers", SchemaChangeDstAlterers.size());
-        table.Row("Schema target flushes", SchemaTargetFlushes.size());
-        table.Row("Active schema target flush", ActiveSchemaTargetFlush
-            ? TStringBuilder() << ActiveSchemaTargetFlush->first << "/" << ActiveSchemaTargetFlush->second : TString("none"));
     }
     {
         auto table = makeTable("Worker queues", {"Queue", "Replication", "Target", "Worker", "Node", "Boot status"});
@@ -496,8 +491,8 @@ bool TController::RenderMonitoring(TStringStream& out, ui64 replicationId, ui32 
     }
     {
         auto table = makeTable("Transactions (controller-wide)", {"Version", "Assigned write transaction ID", "Waiting nodes"});
-        for (const auto& [version, txId] : AssignedTxIds) {
-            table.Row(version, txId, 0);
+        for (const auto& [range, txId] : GlobalWriteTxs.GetAssignedTxIds()) {
+            table.Row(range.To, txId, 0);
         }
         for (const auto& [version, nodes] : PendingTxId) {
             table.Row(version, "pending", nodes.size());
@@ -505,7 +500,8 @@ bool TController::RenderMonitoring(TStringStream& out, ui64 replicationId, ui32 
     }
     {
         auto table = makeTable("Schema barriers", {"Replication", "Target", "Phase", "Schema version", "Record version", "Expected",
-            "Reported", "Index metadata", "Applied", "Completed", "Destination alter tx", "Target flush progress", "Blocks commit"});
+            "Reported", "Index metadata", "Applied", "Completed", "Destination alter tx",
+            "Write txs before schema change", "Blocks commit"});
         for (const auto& [key, barrier] : SchemaBarriers) {
             if (!matches(key.first)) {
                 continue;
@@ -516,13 +512,12 @@ bool TController::RenderMonitoring(TStringStream& out, ui64 replicationId, ui32 
             case ESchemaBarrierPhase::Altering: phase = "Altering"; break;
             case ESchemaBarrierPhase::Applied: phase = "Applied"; break;
             case ESchemaBarrierPhase::Error: phase = "Error"; break;
-            case ESchemaBarrierPhase::FlushingTarget: phase = "FlushingTarget"; break;
             case ESchemaBarrierPhase::Verifying: phase = "Verifying"; break;
             }
             table.Row(key.first, key.second, phase, barrier.Schema.GetSourceSchemaVersion(),
                 barrier.Schema.GetVersion().ShortDebugString(), barrier.ExpectedWorkers.size(), barrier.ReportedWorkers.size(),
                 barrier.IndexMetadataWorkers.size(), barrier.AppliedWorkers.size(), barrier.CompletedWorkers.size(), barrier.DstAlterTxId,
-                TStringBuilder() << barrier.NextTargetFlushTxId << "/" << barrier.TargetFlushTxIds.size(), BlocksGlobalCommit(barrier));
+                barrier.WriteTxIdsBeforeSchemaChange.size(), BlocksGlobalCommit(barrier));
         }
     }
     {
@@ -639,8 +634,8 @@ public:
                 S::Targets::SchemaBarrierChange, S::Targets::DstAlterTxId, S::Targets::SchemaBarrierFlushTxIds,
                 S::Targets::IndexBuild>(db, {"Replication", "Target", "Kind", "Source", "Destination", "Destination state",
                     "Path owner", "Path local ID", "Pending path owner", "Pending path local ID", "Issue", "Worker set complete",
-                    "Barrier phase (1 collecting, 2 altering, 3 applied, 4 error, 5 flushing, 6 verifying)", "Schema change",
-                    "Destination alter tx", "Flush tx IDs", "Index build"});
+                    "Barrier phase (1 collecting, 2 altering, 3 applied, 4 error, 6 verifying)", "Schema change",
+                    "Destination alter tx", "Write txs before schema change", "Index build"});
         } else if (TableName == "Workers") {
             return ReadTable<S::Workers, S::Workers::ReplicationId, S::Workers::TargetId, S::Workers::WorkerId,
                 S::Workers::HeartbeatVersionStep, S::Workers::HeartbeatVersionTxId>(db,
@@ -654,8 +649,9 @@ public:
                 S::ProcessedSourceOffsets::TargetId, S::ProcessedSourceOffsets::WorkerId, S::ProcessedSourceOffsets::NextOffset>(db,
                 {"Replication", "Target", "Worker", "Next offset"});
         } else if (TableName == "TxIds") {
-            return ReadTable<S::TxIds, S::TxIds::VersionStep, S::TxIds::VersionTxId, S::TxIds::WriteTxId>(db,
-                {"Version step", "Version tx ID", "Write tx ID"});
+            return ReadTable<S::TxIds, S::TxIds::VersionStep, S::TxIds::VersionTxId, S::TxIds::WriteTxId,
+                S::TxIds::FromVersionStep, S::TxIds::FromVersionTxId>(db,
+                {"Version step", "Version tx ID", "Write tx ID", "From version step", "From version tx ID"});
         } else if (TableName == "SysParams") {
             return ReadTable<S::SysParams, S::SysParams::Id, S::SysParams::IntValue>(db,
                 {"Parameter ID (1 = next replication ID)", "Integer value"});
@@ -737,8 +733,7 @@ bool TController::OnRenderAppHtmlPage(NMon::TEvRemoteHttpInfo::TPtr ev, const TA
     const bool refresh = cgi.Get("refresh") == "15";
     TStringStream out;
     Header(out, TabletID(), SelfId().NodeId(), Executor()->Generation(),
-        CurrentStateFunc() == &TThis::StateWork ? "Working"
-            : CurrentStateFunc() == &TThis::StateDatabaseResolve ? "Resolving databases" : "Initializing",
+        CurrentStateFunc() == &TThis::StateWork ? "Working" : "Initializing",
         false, replicationId, refresh, page);
     if (!validId) {
         out << "<p class='rc-error'>Invalid replication ID. Enter an unsigned integer.</p>";

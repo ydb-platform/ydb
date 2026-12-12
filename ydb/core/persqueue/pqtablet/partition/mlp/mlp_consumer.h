@@ -127,7 +127,12 @@ private:
 
     std::unique_ptr<TStorage> Storage;
 
-    std::deque<TEvPQ::TEvMLPReadRequest::TPtr> ReadRequestsQueue;
+    struct TReadRequest {
+        TEvPQ::TEvMLPReadRequest::TPtr Ev;
+        TInstant WaitForMessagesStartedAt = TInstant::Max(); // Time of the first empty Storage->Read for this request
+    };
+
+    std::deque<TReadRequest> ReadRequestsQueue;
     std::deque<TEvPQ::TEvMLPCommitRequest::TPtr> CommitRequestsQueue;
     std::deque<TEvPQ::TEvMLPUnlockRequest::TPtr> UnlockRequestsQueue;
     std::deque<TEvPQ::TEvMLPChangeMessageDeadlineRequest::TPtr> ChangeMessageDeadlineRequestsQueue;

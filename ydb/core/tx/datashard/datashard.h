@@ -692,6 +692,7 @@ namespace TEvDataShard {
             auto entry = Record.AddTxLocks();
             entry->SetLockId(lockId);
             entry->SetDataShard(shard);
+            entry->SetCreatedOn(shard);
             entry->SetGeneration(generation);
             entry->SetCounter(counter);
             entry->SetSchemeShard(ssId);
@@ -1383,13 +1384,24 @@ namespace TEvDataShard {
         EStatus Status;
         TMaybe<TString> Error;
         TVector<TString> Parts;
+        NKikimrBackup::TDataDigestState::TPending PendingDataDigest;
 
-        explicit TEvChangeS3UploadStatus(const TActorId& replyTo, ui64 txId, EStatus status, TVector<TString>&& parts)
+        explicit TEvChangeS3UploadStatus(
+                const TActorId& replyTo,
+                ui64 txId,
+                EStatus status,
+                TVector<TString>&& parts,
+                const TString& uploadId = {},
+                TString dataDigest = {})
             : ReplyTo(replyTo)
             , TxId(txId)
             , Status(status)
             , Parts(std::move(parts))
         {
+            if (dataDigest) {
+                PendingDataDigest.SetUploadId(uploadId);
+                PendingDataDigest.SetDigest(std::move(dataDigest));
+            }
         }
 
         explicit TEvChangeS3UploadStatus(const TActorId& replyTo, ui64 txId, EStatus status, const TString& error)

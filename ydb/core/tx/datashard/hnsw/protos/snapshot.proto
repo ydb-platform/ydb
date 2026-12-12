@@ -1,0 +1,32 @@
+syntax = "proto2";
+
+package NKikimrHnsw;
+
+message TSnapshotHeader {
+    enum EKind {
+        KIND_UNSPECIFIED = 0;
+        GRAPH = 1;
+        JOURNAL = 2;
+    }
+
+    enum EChecksum {
+        CHECKSUM_UNSPECIFIED = 0;
+        CRC32C = 1;
+    }
+
+    message TGraph {
+        optional uint32 Metric = 1;
+        optional uint32 VectorType = 2;
+        optional uint32 Dimension = 3;
+        optional uint32 Connectivity = 4;
+        optional uint32 EfConstruction = 5;
+        optional uint32 MaxM = 6;
+        optional uint32 MaxM0 = 7;
+    }
+
+    optional uint32 Version = 1;
+    optional EKind Kind = 2;
+    optional EChecksum Checksum = 3;
+    optional uint64 EntryCount = 4;
+    optional TGraph Graph = 5;
+}

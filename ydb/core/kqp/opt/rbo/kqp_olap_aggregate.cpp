@@ -207,9 +207,10 @@ std::optional<TOlapDistinct> MatchOlapDistinct(const TOpAggregate& aggregate, co
     Y_ENSURE(keyName == forcedKey,
              "OptForceOlapPushdownDistinct = '" << forcedKey << "' does not match DISTINCT key column '" << keyName << "'");
     // Column shards mark a stored or projected column, not a key computed in compute.
+    // A column the program computes has a field of its own, which the key does not name.
     const auto column = ResolveReadColumn(key, *read, map);
-    if (!column || read->Limit || read->SortDir != ESortDir::None || read->Parents.size() != 1
-        || (map && map->Parents.size() != 1)) {
+    if (!column || read->GetComputedColumns().Contains(*column) || read->Limit || read->SortDir != ESortDir::None ||
+        read->Parents.size() != 1 || (map && map->Parents.size() != 1)) {
         return std::nullopt;
     }
     // The program outputs only the key column, so the consumer may use nothing else.
@@ -240,9 +241,11 @@ std::optional<TOlapComputeSharding> MatchOlapComputeSharding(const TOpAggregate&
         return std::nullopt;
     }
 
+    // Column shards shard by stored columns, not by those the program computes.
+    const auto computedColumns = read->GetComputedColumns();
     TOlapComputeSharding result{read, {}};
     for (const auto key : keys) {
-        if (!read->GetColumns().Contains(key)) {
+        if (!read->GetColumns().Contains(key) || computedColumns.Contains(key)) {
             return std::nullopt;
         }
         const auto& column = registry.Get(key).GetColumnName();

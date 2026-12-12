@@ -11,7 +11,7 @@
 #include <yql/essentials/sql/cluster_mapping.h>
 #include <yql/essentials/sql/v1/proto_parser/token.h>
 
-#include <yql/essentials/parser/proto_ast/gen/v1_proto_split_antlr4/SQLv1Antlr4Parser.pb.main.h>
+#include <yql/essentials/parser/proto_ast/gen/v1_proto_fwd_antlr4/SQLv1Antlr4Parser.pb.fwd.h>
 
 #include <util/generic/hash.h>
 #include <util/generic/map.h>
@@ -55,6 +55,7 @@ struct TScopedState: public TThrRefBase {
     TDeferredAtom CurrCluster;
     bool PragmaClassicDivision = true;
     bool PragmaCheckedOps = false;
+    TMaybe<TStringBuf> TestBitImplementation;
     bool StrictJoinKeyTypes = false;
     bool UnicodeLiterals = false;
     bool WarnUntypedStringLiterals = false;
@@ -153,18 +154,8 @@ public:
 
     void SetWarningPolicyFor(NYql::TIssueCode code, NYql::EWarningAction action);
 
-    const TString& Token(const NSQLv1Generated::TToken& token) {
-        Position_.Row = token.GetLine();
-        Position_.Column = token.GetColumn() + 1;
-        return token.GetValue();
-    }
-
-    TPosition TokenPosition(const NSQLv1Generated::TToken& token) {
-        TPosition pos = Position_;
-        pos.Row = token.GetLine();
-        pos.Column = token.GetColumn() + 1;
-        return pos;
-    }
+    const TString& Token(const NSQLv1Generated::TToken& token);
+    TPosition TokenPosition(const NSQLv1Generated::TToken& token);
 
     inline void IncrementMonCounter(const TString& name, const TString& value) {
         if (IncrementMonCounterFunction) {

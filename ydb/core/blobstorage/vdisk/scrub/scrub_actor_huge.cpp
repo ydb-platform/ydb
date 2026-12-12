@@ -9,20 +9,20 @@ namespace NKikimr {
 
     void TScrubCoroImpl::ScrubHugeBlobs() {
         TLevelIndexSnapshot::TBackwardIterator iter(Snap->HullCtx, &Snap->LogoBlobsSnap);
-        THeapIterator<TKeyLogoBlob, TMemRecLogoBlob, false> heapIt(&iter);
+
         if (State->HasBlobId()) {
             const TLogoBlobID& id = LogoBlobIDFromLogoBlobID(State->GetBlobId());
             YDB_LOG_INFO_CTX(GetActorContext(), VDISKP(LogPrefix, "resuming huge blob scrubbing"),
                 {"marker", "VDS19"},
                 {"id", id});
-            heapIt.Seek(id);
-            if (heapIt.Valid() && heapIt.GetCurKey() == id) {
-                heapIt.Prev(); // skip already processed blob
+            iter.Seek(id);
+            if (iter.Valid() && iter.GetCurKey() == id) {
+                iter.Prev(); // skip already processed blob
             }
         } else {
             YDB_LOG_INFO_CTX(GetActorContext(), VDISKP(LogPrefix, "starting huge blob scrubbing"),
                 {"marker", "VDS20"});
-            heapIt.SeekToLast();
+            iter.SeekToLast();
         }
 
         auto readHugeBlob = [&](const TDiskPart& location, TLogoBlobID blobId) {
@@ -36,7 +36,7 @@ namespace NKikimr {
 
         const TInstant startTime = TActorCoroImpl::Now();
         bool timeout = false;
-        heapIt.Walk(std::nullopt, &merger, [&](TKeyLogoBlob key, auto *merger) -> bool {
+        iter.Walk(std::nullopt, &merger, [&](TKeyLogoBlob key, auto *merger) -> bool {
             const auto status = essence->Keep(key, merger->GetMemRec(), {}, Snap->HullCtx->AllowKeepFlags,
                 true /*allowGarbageCollection*/);
             const TLogoBlobID& id = key.LogoBlobID();

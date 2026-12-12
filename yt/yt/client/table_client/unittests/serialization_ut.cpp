@@ -246,9 +246,10 @@ TEST(TLegacyOwningKeySerializationTest, CompositeKeys)
 
     auto checkSerializeDeserialize = [] (auto&& value) {
         TStringStream str;
-        NYson::TYsonWriter ysonWriter(&str);
+        NYson::TBufferedYsonWriter ysonWriter(&str);
 
         Serialize(value, &ysonWriter);
+        ysonWriter.Flush();
 
         auto node = NYTree::ConvertToNode(NYson::TYsonString(str.Str()));
 

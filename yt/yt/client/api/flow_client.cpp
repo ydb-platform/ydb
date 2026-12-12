@@ -70,7 +70,13 @@ void Serialize(const TPipelineDynamicSpecPatch& value, IYsonConsumer* consumer)
             .Item("patch_id").Value(value.PatchId)
             .Item("changes").Value(value.Changes)
             .Item("comment").Value(value.Comment)
+            .Item("author").Value(value.Author)
+            .OptionalItem("commit_url", value.CommitUrl)
+            .OptionalItem("revision_url", value.RevisionUrl)
             .Item("timestamp").Value(value.Timestamp)
+            .DoIf(value.ZeroDiff.has_value(), [&] (auto fluent) {
+                fluent.Item("zero_diff").Value(*value.ZeroDiff);
+            })
         .EndMap();
     // clang-format on
 }
@@ -83,6 +89,12 @@ void Deserialize(TPipelineDynamicSpecPatch& value, INodePtr node)
         ? ConvertTo<std::optional<std::string>>(map->FindChild("comment"))
         : std::nullopt;
     value.Timestamp = map->GetChildValueOrThrow<TInstant>("timestamp");
+    value.ZeroDiff = map->FindChild("zero_diff")
+        ? ConvertTo<std::optional<bool>>(map->FindChild("zero_diff"))
+        : std::nullopt;
+    value.Author = map->GetChildValueOrDefault<std::optional<std::string>>("author", std::nullopt);
+    value.CommitUrl = map->GetChildValueOrDefault<std::optional<std::string>>("commit_url", std::nullopt);
+    value.RevisionUrl = map->GetChildValueOrDefault<std::optional<std::string>>("revision_url", std::nullopt);
     value.Changes = map->GetChildValueOrThrow<std::vector<TPipelineDynamicSpecPatchChange>>("changes");
 }
 

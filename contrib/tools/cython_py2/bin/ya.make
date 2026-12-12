@@ -2,6 +2,9 @@ PY3_PROGRAM(cython)
 
 WITHOUT_LICENSE_TEXTS()
 
+# CodeNav adds a dependency on six that leads back to the Python 2 runtime.
+NO_CODENAVIGATION()
+
 # Keep compiler bootstrap independent of Python 2 runtime and import tests.
 ENABLE(NO_PYTHON_INCLS)
 

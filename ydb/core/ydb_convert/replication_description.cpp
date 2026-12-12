@@ -171,6 +171,60 @@ void ConvertState(const NKikimrReplication::TReplicationState& from, T& to) {
     }
 }
 
+void AddIssue(const TString& message, google::protobuf::RepeatedPtrField<Ydb::Issue::IssueMessage>& to) {
+    auto& issue = *to.Add();
+    issue.set_message(message);
+    issue.set_severity(static_cast<ui32>(NYdb::NIssue::ESeverity::Error));
+}
+
+void ConvertSchemaSync(
+    const NKikimrReplication::TSchemaSyncState& from,
+    Ydb::Replication::DescribeReplicationResult::SchemaSync& to)
+{
+    using TObject = Ydb::Replication::DescribeReplicationResult::SchemaSync::Object;
+
+    to.set_initial_round_done(from.GetInitialRoundDone());
+    if (from.HasLastRoundTime()) {
+        to.mutable_last_round_time()->CopyFrom(from.GetLastRoundTime());
+    }
+    if (from.HasLastWalkTime()) {
+        to.mutable_last_walk_time()->CopyFrom(from.GetLastWalkTime());
+    }
+    if (from.GetRoundIssue()) {
+        AddIssue(from.GetRoundIssue(), *to.mutable_round_issues());
+    }
+    to.set_object_count(from.GetObjectCount());
+    for (const auto& object : from.GetObjects()) {
+        auto& item = *to.add_objects();
+        item.set_source_path(object.GetSrcPath());
+        item.set_destination_path(object.GetDstPath());
+        item.set_kind(TObject::KIND_TABLE); // the catalog follows row tables only
+        switch (object.GetState()) {
+        case NKikimrReplication::TSchemaSyncState::OBJECT_STATE_PENDING:
+            item.set_state(TObject::STATE_PENDING);
+            break;
+        case NKikimrReplication::TSchemaSyncState::OBJECT_STATE_ACTIVE:
+            item.set_state(TObject::STATE_ACTIVE);
+            break;
+        case NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED:
+            item.set_state(TObject::STATE_BLOCKED);
+            break;
+        case NKikimrReplication::TSchemaSyncState::OBJECT_STATE_DROPPING:
+            item.set_state(TObject::STATE_DROPPING);
+            break;
+        default:
+            item.set_state(TObject::STATE_UNSPECIFIED);
+            break;
+        }
+        if (object.GetIssue()) {
+            AddIssue(object.GetIssue(), *item.mutable_issues());
+        }
+    }
+    for (const auto& path : from.GetNotReplicated()) {
+        to.add_not_replicated(path);
+    }
+}
+
 template <NKikimrReplication::TReplicationConfig::TargetCase CorrectTargetCase>
 bool CheckConfig(
     const NKikimrReplication::TReplicationConfig& config,
@@ -209,6 +263,11 @@ void FillReplicationDescription(
     ConvertState(inDesc.GetState(), out);
     if (inDesc.HasTransactions()) {
         out.mutable_transactions()->CopyFrom(inDesc.GetTransactions());
+    }
+    if (inDesc.GetSchemaSync().GetEnabled()) {
+        ConvertSchemaSync(inDesc.GetSchemaSync(), *out.mutable_schema_sync());
+    } else {
+        out.clear_schema_sync();
     }
 
     for (const auto& target : inDesc.GetTargets()) {

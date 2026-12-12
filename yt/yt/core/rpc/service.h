@@ -270,6 +270,10 @@ struct IServiceContext
     //! Replies with a given error when the latter is set.
     void ReplyFrom(TFuture<void> asyncError);
 
+    //! Replies with a given error when the latter is set and uses #onCancel to handle request cancelation.
+    //! The callback is responsible for propagating cancelation to #asyncError.
+    void ReplyFrom(const TFuture<void>& asyncError, const TCallback<void(const TError&)>& onCancel);
+
     //! Replies with a given error when the latter is set via the #invoker.
     void ReplyFrom(TFuture<void> asyncError, const IInvokerPtr& invoker);
 

@@ -170,7 +170,7 @@ namespace {
 #endif
         InitPersistentBuffer();
         for (auto idx : initPersistentBufferChunks) {
-            auto [it, inserted] = PersistentBufferDataSectorsInfo.insert({idx, {}});
+            auto [it, inserted] = PersistentBufferDataSectorChecksums.insert({idx, {}});
             it->second.resize(SectorInChunk);
             if (!inserted) {
                 YDB_LOG_ERROR("TDDiskActor::TDDiskActor persistent buffer has duplicated chunk index in log",
@@ -391,10 +391,10 @@ namespace {
         using TStatus = NKikimrWhiteboard::TDDiskStateInfo;
         auto status = TStatus::Initializing;
         TString reason;
-        // Preserve the failure reason while a broken actor drains during shutdown.
-        if (Broken) {
+        // Keep the owner rejection reason if another failure occurs while draining.
+        if (Broken || PDiskOwnerLost) {
             status = TStatus::Broken;
-            reason = BrokenReason;
+            reason = PDiskOwnerLost ? HealthStoppingReason : BrokenReason;
         } else if (Stopping) {
             status = TStatus::Stopping;
             reason = HealthStoppingReason;
@@ -657,7 +657,7 @@ namespace {
                 {"source", source},
                 {"status", NKikimrProto::EReplyStatus_Name(status)},
                 {"errorReason", errorReason});
-            BeginStopping(errorReason);
+            BeginStopping(errorReason, IsPDiskOwnerError(status));
             return false;
         default:
             Y_ABORT("Unexpected PDisk status %s in %.*s: %s",
@@ -839,11 +839,12 @@ namespace {
         BeginStopping("io_uring router rejected submission");
     }
 
-    void TDDiskActor::BeginStopping(TString reason) {
+    void TDDiskActor::BeginStopping(TString reason, bool pdiskOwnerLost) {
         if (Stopping) {
             return;
         }
         Stopping = true;
+        PDiskOwnerLost = pdiskOwnerLost;
         HealthStoppingReason = reason;
         PublishHealth();
         MemoryMetric.Close();

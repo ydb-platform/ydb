@@ -1108,6 +1108,10 @@ protected:
     // `YqlSelect` aggregation needs a lambda without a `row` parameter
     virtual TNodePtr GetExtractorBody(bool many, TContext& ctx) const = 0;
 
+    virtual TVector<TNodePtr> GetExtractorBodies(bool many, TContext& ctx) const {
+        return {GetExtractorBody(many, ctx)};
+    }
+
     TString Name_;
     TString Func_;
     const EAggregateMode AggMode_;
@@ -1352,6 +1356,8 @@ struct TChangefeedSettings {
 
     TNodePtr Mode;
     TNodePtr Format;
+    TNodePtr Compression;
+    TNodePtr CompressionLevel;
     TNodePtr InitialScan;
     TNodePtr UserSIDs;
     TNodePtr TraceIds;

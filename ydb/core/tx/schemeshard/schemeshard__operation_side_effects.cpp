@@ -6,6 +6,8 @@
 
 #include <ydb/core/tx/tx_processing.h>
 
+#include <util/generic/algorithm.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
 namespace NKikimr {
@@ -191,6 +193,7 @@ void TSideEffects::ApplyOnExecute(TSchemeShard* ss, NTabletFlatExecutor::TTransa
     DoWaitShardCreated(ss, ctx);
     DoActivateShardCreated(ss, ctx);
 
+    DoBumpDatabaseSchemaVersion(ss, txc);
     DoPersistPublishPaths(ss, txc, ctx); // before DoReadyToNotify
 
     DoReadyToNotify(ss, ctx);
@@ -623,6 +626,51 @@ void TSideEffects::DoUpdateTenant(TSchemeShard* ss, NTabletFlatExecutor::TTransa
         );
 
         Send(tenantLink.ActorId, message.Release());
+    }
+}
+
+// Split, merge and changes of access rights, owner, logins or user attributes do not move the database schema version.
+static bool ChangesDatabaseSchema(TSchemeShard* ss, TTxId txId, const TOperation& operation) {
+    for (ui32 partId = 0; partId < operation.Parts.size(); ++partId) {
+        if (const auto* txState = ss->FindTx(TOperationId(txId, partId))) {
+            switch (txState->TxType) {
+            case TTxState::TxSplitTablePartition:
+            case TTxState::TxMergeTablePartition:
+            case TTxState::TxAlterUserAttributes:
+                continue;
+            default:
+                return true;
+            }
+        }
+        // done at propose, has no tx state
+        switch (operation.Parts[partId]->GetModifyScheme().GetOperationType()) {
+        case NKikimrSchemeOp::ESchemeOpModifyACL:
+        case NKikimrSchemeOp::ESchemeOpAlterLogin:
+            continue;
+        default:
+            return true;
+        }
+    }
+    return operation.Parts.empty();
+}
+
+// The version moves in every local transaction in which such an operation is accepted, finishes a state or a part, or publishes a path.
+void TSideEffects::DoBumpDatabaseSchemaVersion(TSchemeShard* ss, NTabletFlatExecutor::TTransactionContext& txc) {
+    const auto changesSchema = [&](TTxId txId) {
+        const auto* operation = ss->Operations.FindPtr(txId);
+        return operation && ChangesDatabaseSchema(ss, txId, **operation);
+    };
+    const auto partChangesSchema = [&](const TOperationId& opId) {
+        return changesSchema(opId.GetTxId());
+    };
+
+    const bool changed = AnyOf(ActivationParts, partChangesSchema)
+        || AnyOf(DoneOperations, partChangesSchema)
+        || AnyOf(PublishPaths, [&](const auto& kv) { return !kv.second.empty() && changesSchema(kv.first); });
+
+    if (changed) {
+        NIceDb::TNiceDb db(txc.DB);
+        ss->BumpDatabaseSchemaVersion(db);
     }
 }
 

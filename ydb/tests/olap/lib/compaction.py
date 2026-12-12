@@ -3,11 +3,12 @@
 ###
 
 import allure
-import os
+import json
 import re
 import time
-import requests
 import logging
+import ydb
+from ydb import _apis, issues
 
 from urllib.parse import quote_plus
 from ydb.tests.olap.lib.ydb_cluster import YdbCluster
@@ -22,32 +23,32 @@ RE_LOANED_PARTS = re.compile(r'<h4>Loaned parts</h4><pre>(.*?)</pre>', re.S)
 RE_FORCED_COMPACTION_STATE = re.compile(r'Forced compaction: (\w+)', re.S)
 
 
-def get_headers() -> dict[str, str]:
-    result = {}
-    oauth = os.getenv('OLAP_YDB_OAUTH')
-    if oauth:
-        result['Authorization'] = 'OAuth ' + oauth
-    elif YdbCluster.ydb_iam_file:
-        with open(YdbCluster.ydb_iam_file) as token_file:
-            token = token_file.read().strip()
-        result['Authorization'] = 'Bearer ' + token
-    return result
+def compaction_time_left(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError('Compaction deadline exceeded')
+    return remaining
 
 
-def load_json(url):
-    response = requests.get(url, headers=get_headers(), verify=False, timeout=30)
+def _monitoring_timeout(deadline):
+    return min(30, compaction_time_left(deadline)) if deadline is not None else 30
+
+
+def load_json(url, *, headers=None, deadline=None):
+    response = YdbCluster.monitoring_get(url, headers=headers, timeout=_monitoring_timeout(deadline))
     response.raise_for_status()
     return response.json()
 
 
-def describe_table(path):
-    url = URL_TABLE_DESCRIPTION.format(url_base=YdbCluster._get_service_url(), path=quote_plus(YdbCluster.get_full_tables_path(path)))
-    return load_json(url)
+def describe_table(path, *, headers=None, deadline=None):
+    full_path = path if path.startswith('/') else YdbCluster.get_full_tables_path(path)
+    url = URL_TABLE_DESCRIPTION.format(url_base=YdbCluster._get_service_url(probe=True), path=quote_plus(full_path))
+    return load_json(url, headers=headers, deadline=deadline)
 
 
-def tablet_internals(tablet_id):
-    url = URL_EXECUTOR_INTERNALS.format(url_base=YdbCluster._get_service_url(), tablet_id=tablet_id)
-    response = requests.get(url, headers=get_headers(), verify=False, timeout=30)
+def tablet_internals(tablet_id, *, headers=None, deadline=None):
+    url = URL_EXECUTOR_INTERNALS.format(url_base=YdbCluster._get_service_url(probe=True), tablet_id=tablet_id)
+    response = YdbCluster.monitoring_get(url, headers=headers, timeout=_monitoring_timeout(deadline))
     response.raise_for_status()
     return response.text
 
@@ -68,37 +69,37 @@ def extract_force_compaction_state(text):
         return None
 
 
-def start_force_compaction(tablet_id, local_table_id=1001):
-    url = URL_FORCE_COMPACT.format(url_base=YdbCluster._get_service_url(), tablet_id=tablet_id, local_table_id=local_table_id)
-    response = requests.get(url, headers=get_headers(), verify=False, timeout=30)
+def start_force_compaction(tablet_id, local_table_id=1001, *, headers=None, deadline=None):
+    url = URL_FORCE_COMPACT.format(url_base=YdbCluster._get_service_url(probe=True), tablet_id=tablet_id, local_table_id=local_table_id)
+    response = YdbCluster.monitoring_get(url, headers=headers, timeout=_monitoring_timeout(deadline))
     response.raise_for_status()
     text = response.text
     if 'Table will be compacted in the near future' not in text:
         logging.warning(text)
 
 
-def force_compact(tablet_id, timeout: float, local_table_id=1001):
-    state = extract_force_compaction_state(tablet_internals(tablet_id))
+def force_compact(tablet_id, deadline, local_table_id=1001, *, headers=None):
+    state = extract_force_compaction_state(tablet_internals(tablet_id, headers=headers, deadline=deadline))
     if state is None:
-        start_force_compaction(tablet_id, local_table_id)
-        time.sleep(0.1)
-    start_time = time.time()
-    while time.time() - start_time < timeout:
+        start_force_compaction(tablet_id, local_table_id, headers=headers, deadline=deadline)
+        time.sleep(min(0.1, compaction_time_left(deadline)))
+    while True:
         prev_state = state
-        state = extract_force_compaction_state(tablet_internals(tablet_id))
+        state = extract_force_compaction_state(tablet_internals(tablet_id, headers=headers, deadline=deadline))
         if state is None:
             return
         if state != 'Compacting' and state != prev_state:
             logging.info(f'... {state}')
-        time.sleep(1)
-    raise TimeoutError(f'Compacting tablet {tablet_id} timeout ({timeout}s).')
+        time.sleep(min(1, compaction_time_left(deadline)))
 
 
 @allure.step
-def force_datashard_compact_legacy(tables: list[str], timeout: float, threads: int = 100):
+def force_datashard_compact_legacy(tables: list[str], timeout: float, threads: int = 100, *, token_file=None, deadline=None):
+    deadline = time.monotonic() + timeout if deadline is None else deadline
+    headers = YdbCluster.monitoring_headers(token_file)
     tablet_ids = []
     for table in tables:
-        for p in describe_table(table)['PathDescription']['TablePartitions']:
+        for p in describe_table(table, headers=headers, deadline=deadline)['PathDescription']['TablePartitions']:
             tablet_ids.append(int(p['DatashardId']))
     tablet_ids.sort()
 
@@ -108,12 +109,80 @@ def force_datashard_compact_legacy(tables: list[str], timeout: float, threads: i
 
     def process_task(task):
         index, count, tablet_id = task
-        tablet_url = URL_EXECUTOR_INTERNALS.format(url_base=YdbCluster._get_service_url(), tablet_id=tablet_id)
+        compaction_time_left(deadline)
+        tablet_url = URL_EXECUTOR_INTERNALS.format(url_base=YdbCluster._get_service_url(probe=True), tablet_id=tablet_id)
         logging.info(f'[{time.ctime()}] [{index}/{count}] Compacting {tablet_id} url: {tablet_url}')
-        force_compact(tablet_id, timeout=timeout)
-        if extract_loaned_parts(tablet_internals(tablet_id)):
+        force_compact(tablet_id, deadline, headers=headers)
+        if extract_loaned_parts(tablet_internals(tablet_id, headers=headers, deadline=deadline)):
             logging.info(f'[{time.ctime()}] [{index}/{count}] !!! WARNING !!! Tablet {tablet_id} has loaned parts after compaction')
 
     with ThreadPool(threads) as pool:
         for _ in pool.imap_unordered(process_task, generate_tasks()):
             pass
+
+
+@allure.step
+def force_datashard_compact_sdk(driver, tables: list[str], timeout: float):
+    deadline = time.monotonic() + timeout
+
+    def request_settings(table):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f'Compacting {table} timed out after {timeout}s')
+        return ydb.BaseRequestSettings().with_timeout(min(remaining, 30))
+
+    with ydb.SessionPool(driver) as pool, pool.checkout(timeout=min(timeout, 10)) as session:
+        for table in tables:
+            # The Python SDK does not expose CompactItem through Session.alter_table.
+            request = _apis.ydb_table.AlterTableRequest(session_id=session.session_id, path=table)
+            request.operation_params.operation_mode = _apis.ydb_operation.OperationParams.ASYNC
+            request.compact.cascade = True
+            request.compact.max_shards_in_flight = 1000
+            operation = driver(request, _apis.TableService.Stub, _apis.TableService.AlterTable,
+                               settings=request_settings(table), preferred_endpoint=session._state.endpoint).operation
+            operation_id = operation.id
+            while not operation.ready:
+                issues._process_response(operation)
+                if not operation.id:
+                    raise RuntimeError(f'YDB returned no compaction operation ID for {table}')
+                time.sleep(min(1, max(0, deadline - time.monotonic())))
+                operation = driver(_apis.ydb_operation.GetOperationRequest(id=operation.id),
+                                   _apis.OperationService.Stub, _apis.OperationService.GetOperation,
+                                   settings=request_settings(table)).operation
+            try:
+                issues._process_response(operation)
+            finally:
+                if operation_id:
+                    try:
+                        response = driver(_apis.ydb_operation.ForgetOperationRequest(id=operation_id),
+                                          _apis.OperationService.Stub, _apis.OperationService.ForgetOperation,
+                                          settings=ydb.BaseRequestSettings().with_timeout(5))
+                        issues._process_response(response)
+                    except issues.NotFound:
+                        pass  # The server may already have removed the operation.
+                    except Exception:
+                        logging.warning('Could not forget compaction operation %s for %s', operation_id, table, exc_info=True)
+
+
+def column_compaction_query(tables):
+    return ' UNION ALL '.join(
+        f"""SELECT {json.dumps(table)}u AS table_path, COUNT(*) AS pending
+            FROM `{table}/.sys/primary_index_optimizer_stats`
+            WHERE CAST(JSON_VALUE(CAST(Details AS JsonDocument), "$.weight") AS Uint64) > 0"""
+        for table in tables
+    )
+
+
+def wait_column_compaction(tables, execute_query, *, timeout=None, interval=1):
+    deadline = None if timeout is None else time.monotonic() + timeout
+    pending_tables = tables
+    while pending_tables:
+        remaining = None if deadline is None else deadline - time.monotonic()
+        if remaining is not None and remaining <= 0:
+            raise TimeoutError(f'Compaction timed out for {", ".join(pending_tables)}')
+        rows = execute_query(column_compaction_query(tables), remaining)
+        pending = {row['table_path']: row['pending'] for row in rows}
+        pending_tables = [table for table in tables if pending[table]]
+        if pending_tables:
+            delay = interval if deadline is None else min(interval, max(0, deadline - time.monotonic()))
+            time.sleep(delay)

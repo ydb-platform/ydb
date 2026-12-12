@@ -63,8 +63,7 @@ namespace NKikimr {
     }
 
     void TBlobStorageGroupProxy::Handle(TEvLatencyReport::TPtr& ev) {
-        TEvLatencyReport *msg = ev->Get();
-        Stat.Update(msg->Kind, msg->Sample, TActivationContext::Now());
+        ev->Get()->Latency.ApplyTo(Stat, TActivationContext::Now());
     }
 
     void TBlobStorageGroupProxy::Handle(TEvTimeStats::TPtr& ev) {

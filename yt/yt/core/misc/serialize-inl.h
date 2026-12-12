@@ -13,6 +13,7 @@
 
 #include <library/cpp/yt/compact_containers/compact_flat_map.h>
 #include <library/cpp/yt/compact_containers/compact_flat_set.h>
+#include <library/cpp/yt/compact_containers/compact_map.h>
 #include <library/cpp/yt/compact_containers/compact_set.h>
 #include <library/cpp/yt/compact_containers/compact_vector.h>
 
@@ -1201,6 +1202,12 @@ struct TSorterSelector<TCompactFlatMap<K, V, N>, C, TSortedTag>
     using TSorter = TCollectionSorter<TCompactFlatMap<K, V, N>, TKeySorterComparer<C>>;
 };
 
+template <class K, class V, size_t N, class Q, class C>
+struct TSorterSelector<TCompactMap<K, V, N, Q>, C, TSortedTag>
+{
+    using TSorter = TNoopSorter<TCompactMap<K, V, N, Q>, C>;
+};
+
 template <class C, class... T>
 struct TSorterSelector<std::unordered_multimap<T...>, C, TSortedTag>
 {
@@ -2098,6 +2105,12 @@ struct TSerializerTraits<THashMap<K, V, Q, A>, C, void>
 
 template <class K, class V, size_t N, class C>
 struct TSerializerTraits<TCompactFlatMap<K, V, N>, C, void>
+{
+    using TSerializer = TMapSerializer<>;
+};
+
+template <class K, class V, size_t N, class Q, class C>
+struct TSerializerTraits<TCompactMap<K, V, N, Q>, C, void>
 {
     using TSerializer = TMapSerializer<>;
 };

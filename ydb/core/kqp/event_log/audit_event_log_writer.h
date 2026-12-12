@@ -308,49 +308,4 @@ public:
     }
 };
 
-namespace NToColumnShard {
-
-using TSchemeShardEventLogWriter = TColumnShardLogWriter<TSchemeShardEventLog>;
-using TGrpcProxyEventLogWriter = TColumnShardLogWriter<TGrpcProxyEventLog>;
-using TGrpcConnEventLogWriter = TColumnShardLogWriter<TGrpcConnEventLog>;
-using TGrpcLoginEventLogWriter = TColumnShardLogWriter<TGrpcLoginEventLog>;
-using TMonitoringEventLogWriter = TColumnShardLogWriter<TMonitoringEventLog>;
-using TAuditServiceEventLogWriter = TColumnShardLogWriter<TAuditServiceEventLog>;
-using TBscEventLogWriter = TColumnShardLogWriter<TBscEventLog>;
-using TDistconfEventLogWriter = TColumnShardLogWriter<TDistconfEventLog>;
-using TWebLoginEventLogWriter = TColumnShardLogWriter<TWebLoginEventLog>;
-using TConsoleEventLogWriter = TColumnShardLogWriter<TConsoleEventLog>;
-
-} // namespace NToColumnShard
-
-namespace NToSimpleOtel {
-
-using TSchemeShardEventLogWriter = TSimpleOtelLogWriter<TSchemeShardEventLog>;
-using TGrpcProxyEventLogWriter = TSimpleOtelLogWriter<TGrpcProxyEventLog>;
-using TGrpcConnEventLogWriter = TSimpleOtelLogWriter<TGrpcConnEventLog>;
-using TGrpcLoginEventLogWriter = TSimpleOtelLogWriter<TGrpcLoginEventLog>;
-using TMonitoringEventLogWriter = TSimpleOtelLogWriter<TMonitoringEventLog>;
-using TAuditServiceEventLogWriter = TSimpleOtelLogWriter<TAuditServiceEventLog>;
-using TBscEventLogWriter = TSimpleOtelLogWriter<TBscEventLog>;
-using TDistconfEventLogWriter = TSimpleOtelLogWriter<TDistconfEventLog>;
-using TWebLoginEventLogWriter = TSimpleOtelLogWriter<TWebLoginEventLog>;
-using TConsoleEventLogWriter = TSimpleOtelLogWriter<TConsoleEventLog>;
-
-} // namespace NToSimpleOtel
-
-namespace NToFullOtel {
-
-using TSchemeShardEventLogWriter = TFullOtelLogWriter<TSchemeShardEventLog>;
-using TGrpcProxyEventLogWriter = TFullOtelLogWriter<TGrpcProxyEventLog>;
-using TGrpcConnEventLogWriter = TFullOtelLogWriter<TGrpcConnEventLog>;
-using TGrpcLoginEventLogWriter = TFullOtelLogWriter<TGrpcLoginEventLog>;
-using TMonitoringEventLogWriter = TFullOtelLogWriter<TMonitoringEventLog>;
-using TAuditServiceEventLogWriter = TFullOtelLogWriter<TAuditServiceEventLog>;
-using TBscEventLogWriter = TFullOtelLogWriter<TBscEventLog>;
-using TDistconfEventLogWriter = TFullOtelLogWriter<TDistconfEventLog>;
-using TWebLoginEventLogWriter = TFullOtelLogWriter<TWebLoginEventLog>;
-using TConsoleEventLogWriter = TFullOtelLogWriter<TConsoleEventLog>;
-
-} // namespace NToFullOtel
-
 } // namespace NKikimr::NKqp::NEventLog::NAudit

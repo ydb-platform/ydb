@@ -1218,6 +1218,41 @@ NDDisk::TQueryCredentials ConnectTo(TTestContext& ctx, ui32 diskIdx, ui64 tablet
     AssertStatus<NDDisk::TEvReadResult>(staleRead, TReplyStatus::SESSION_MISMATCH);
 }
 
+// https://github.com/ydb-platform/ydb/issues/60318
+// A token of a previous DDisk instance must not resolve against the new instance. After a restart the
+// connection index and the token sequence number start over, so the new generation of the same tablet,
+// connecting in the same position, gets a token that differs from the token of the previous instance only
+// in the random part. With the original 8 random bits the two tokens were equal once in 256 runs, and a
+// deposed generation then passed the generation check; with 40 bits they are equal with a probability of 2^-40.
+[[maybe_unused]] void TestConnectionTokenCollisionAcrossRestart() {
+    TTestContext ctx;
+    NDDisk::TQueryCredentials oldCreds = Connect(ctx, 703, 1);
+    const NDDisk::TConnectionToken oldToken = *oldCreds.ConnectionToken;
+
+    ctx.RestartDDisk(0);
+
+    // The new generation of the tablet connects to the new instance and gets the same slot.
+    NDDisk::TQueryCredentials newCreds = Connect(ctx, 703, 2);
+    const NDDisk::TConnectionToken newToken = *newCreds.ConnectionToken;
+    UNIT_ASSERT_VALUES_EQUAL(oldToken.GetConnectionIndex(), newToken.GetConnectionIndex());
+    UNIT_ASSERT_VALUES_EQUAL(oldToken.GetSequenceNo(), newToken.GetSequenceNo());
+
+    // The random part is wider than a byte: the tokens differ above the low random byte, which is all that
+    // the original layout had.
+    UNIT_ASSERT_VALUES_UNEQUAL(oldToken.GetRandom() >> 8, newToken.GetRandom() >> 8);
+
+    auto staleWrite = std::make_unique<NDDisk::TEvWrite>(oldCreds,
+        NDDisk::TBlockSelector(0, 0, MinBlockSize), NDDisk::TWriteInstruction(0));
+    staleWrite->AddPayloadThenChecksum(MakeAlignedRope(MakeData('S', MinBlockSize)));
+    auto staleWriteResult = ctx.SendAndGrab<NDDisk::TEvWriteResult>(staleWrite.release());
+    AssertStatus<NDDisk::TEvWriteResult>(staleWriteResult, TReplyStatus::SESSION_MISMATCH);
+
+    // The deposed generation did not reach the disk, and the new generation still works.
+    auto currentRead = ctx.SendAndGrab<NDDisk::TEvReadResult>(
+        new NDDisk::TEvRead(newCreds, {0, 0, MinBlockSize}, {true}));
+    AssertReadResult(currentRead, TString(MinBlockSize, '\0'));
+}
+
 [[maybe_unused]] void TestRestartAfterCutLog(NDDisk::TDDiskConfig ddiskConfig) {
     constexpr ui32 numTablets = 3;
     constexpr ui32 baseTabletId = 801;

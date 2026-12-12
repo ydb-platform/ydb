@@ -44,7 +44,7 @@ NKikimrSchemeOp::TPartitionConfig PersistLegacyConfig(
         // This legacy Utf8 column stores binary protobuf data. Keep the literal
         // binary and retag its bytes at runtime, without UTF-8 literal validation.
         NMiniKQL::TScopedAlloc alloc(__LOCATION__);
-        NMiniKQL::TTypeEnvironment env(alloc);
+        NMiniKQL::TTypeEnvironment env(alloc, /*voidWithEffects=*/true);
         NMiniKQL::TKikimrProgramBuilder builder(env, *runtime.GetAppData().FunctionRegistry);
         TVector<NMiniKQL::TRuntimeNode> keys;
         if (migrated) {

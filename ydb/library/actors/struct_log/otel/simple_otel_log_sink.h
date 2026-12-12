@@ -1,6 +1,6 @@
 #pragma once
 
-#include "basic_otel_log_sink.h"
+#include "base_otel_log_sink.h"
 
 namespace NActors::NStructuredLog {
 
@@ -8,6 +8,10 @@ namespace NActors::NStructuredLog {
 class TSimpleOtelLogSink : public TBaseOtelLogSink {
 public:
     explicit TSimpleOtelLogSink(TBaseOtelLogSink::TOtelSettings settings);
+
+    static TStringBuf GetSinkSourceName() {
+        return "full";
+    }
 
     static TStringBuf GetSinkDestinationName() {
         return "simple-otel";

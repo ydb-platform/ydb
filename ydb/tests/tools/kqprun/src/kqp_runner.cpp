@@ -115,7 +115,7 @@ public:
         ExecutionMeta_ = TExecutionMeta();
         ExecutionMeta_.Database = script.Database;
 
-        return WaitScriptExecutionOperation(script.QueryId, duration, script.UserSID);
+        return WaitScriptExecutionOperation(script.QueryIndex, duration, script.UserSID);
     }
 
     Ydb::StatusIds::StatusCode ExecuteQuery(const TRequestOptions& query, EQueryType queryType, TDuration* duration) {
@@ -132,7 +132,7 @@ public:
         switch (queryType) {
             case EQueryType::ScriptQuery:
                 queryTypeStr = "Generic";
-                status = YdbSetup_.QueryRequest(query, meta, ResultSets_, GetProgressCallback());
+                status = YdbSetup_.QueryRequest(query, meta, ResultSets_, GetProgressCallback(query.QueryIndex));
                 break;
 
             case EQueryType::YqlScriptQuery:
@@ -151,9 +151,9 @@ public:
             meta.Plan = ExecutionMeta_.Plan;
         }
 
-        PrintScriptAst(query.QueryId, meta.Ast);
-        PrintScriptProgress(query.QueryId, meta.Plan);
-        PrintScriptPlan(query.QueryId, meta.Plan);
+        PrintScriptAst(query.QueryIndex, meta.Ast);
+        PrintScriptProgress(query.QueryIndex, meta.Plan);
+        PrintScriptPlan(query.QueryIndex, meta.Plan);
         PrintScriptFinish(meta, queryTypeStr, duration);
 
         if (!status.IsSuccess()) {
@@ -211,7 +211,7 @@ public:
         StreamingMeta_.Name = queryName;
         StreamingMeta_.Database = query.Database ? query.Database : YdbSetup_.GetDefaultDatabase();
 
-        return WaitStreamingQueryExecution(query.QueryId, duration, query.UserSID);
+        return WaitStreamingQueryExecution(query.QueryIndex, duration, query.UserSID);
     }
 
     void FinalizeRunner() const {
@@ -297,7 +297,7 @@ public:
     }
 
 private:
-    Ydb::StatusIds::StatusCode WaitScriptExecutionOperation(ui64 queryId, TDuration* duration, const TString& userSID) {
+    Ydb::StatusIds::StatusCode WaitScriptExecutionOperation(size_t queryIndex, TDuration* duration, const TString& userSID) {
         StartTime_ = TInstant::Now();
         Y_DEFER {
             TYdbSetup::StopTraceOpt();
@@ -309,7 +309,7 @@ private:
         TString previousIssues;
         while (true) {
             status = YdbSetup_.GetScriptExecutionOperationRequest(ExecutionMeta_.Database, ExecutionOperation_, userSID, ExecutionMeta_);
-            PrintScriptProgress(queryId, ExecutionMeta_.Plan);
+            PrintScriptProgress(queryIndex, ExecutionMeta_.Plan);
 
             if (ExecutionMeta_.Ready) {
                 break;
@@ -342,9 +342,9 @@ private:
             Sleep(getOperationPeriod);
         }
 
-        PrintScriptAst(queryId, ExecutionMeta_.Ast);
-        PrintScriptProgress(queryId, ExecutionMeta_.Plan);
-        PrintScriptPlan(queryId, ExecutionMeta_.Plan);
+        PrintScriptAst(queryIndex, ExecutionMeta_.Ast);
+        PrintScriptProgress(queryIndex, ExecutionMeta_.Plan);
+        PrintScriptPlan(queryIndex, ExecutionMeta_.Plan);
         PrintScriptFinish(ExecutionMeta_, "Script", duration);
 
         if (!status.IsSuccess() || ExecutionMeta_.ExecutionStatus != NYdb::NQuery::EExecStatus::Completed) {
@@ -360,7 +360,7 @@ private:
         return Ydb::StatusIds::SUCCESS;
     }
 
-    Ydb::StatusIds::StatusCode WaitStreamingQueryExecution(ui64 queryId, TDuration* duration, const TString& userSID) {
+    Ydb::StatusIds::StatusCode WaitStreamingQueryExecution(size_t queryIndex, TDuration* duration, const TString& userSID) {
         StartTime_ = TInstant::Now();
         Y_DEFER {
             TYdbSetup::StopTraceOpt();
@@ -411,7 +411,7 @@ private:
                 StreamingMeta_.Plan = *plan;
             }
 
-            PrintScriptProgress(queryId, StreamingMeta_.Plan);
+            PrintScriptProgress(queryIndex, StreamingMeta_.Plan);
 
             if (const auto& status = parser.ColumnParser("Status").GetOptionalUtf8()) {
                 StreamingMeta_.ExecutionStatus = *status;
@@ -465,9 +465,9 @@ private:
             Sleep(fetchPeriod);
         }
 
-        PrintScriptAst(queryId, StreamingMeta_.Ast);
-        PrintScriptProgress(queryId, StreamingMeta_.Plan);
-        PrintScriptPlan(queryId, StreamingMeta_.Plan);
+        PrintScriptAst(queryIndex, StreamingMeta_.Ast);
+        PrintScriptProgress(queryIndex, StreamingMeta_.Plan);
+        PrintScriptPlan(queryIndex, StreamingMeta_.Plan);
         PrintScriptFinish(StreamingMeta_, "Streaming", duration);
 
         if (!status.IsSuccess() || StreamingMeta_.ExecutionStatus != "COMPLETED") {
@@ -511,8 +511,8 @@ private:
         }
     }
 
-    void PrintScriptAst(size_t queryId, const TString& ast) const {
-        if (const auto output = GetValue<IOutputStream*>(queryId, Options_.ScriptQueryAstOutputs, nullptr)) {
+    void PrintScriptAst(size_t queryIndex, const TString& ast) const {
+        if (const auto output = GetValue<IOutputStream*>(queryIndex, Options_.ScriptQueryAstOutputs, nullptr)) {
             if (VerbosityLevel_ >= EVerbosity::Info) {
                 Cout << CoutColors_.Cyan() << "Writing script query ast" << CoutColors_.Default() << Endl;
             }
@@ -521,8 +521,8 @@ private:
         }
     }
 
-    void PrintScriptPlan(size_t queryId, const TString& plan) const {
-        if (const auto output = GetValue<IOutputStream*>(queryId, Options_.ScriptQueryPlanOutputs, nullptr)) {
+    void PrintScriptPlan(size_t queryIndex, const TString& plan) const {
+        if (const auto output = GetValue<IOutputStream*>(queryIndex, Options_.ScriptQueryPlanOutputs, nullptr)) {
             if (VerbosityLevel_ >= EVerbosity::Info) {
                 Cout << CoutColors_.Cyan() << "Writing script query plan" << CoutColors_.Default() << Endl;
             }
@@ -530,24 +530,24 @@ private:
         }
     }
 
-    void PrintScriptProgress(size_t queryId, const TString& plan) const {
-        if (const auto& output = GetValue<TString>(queryId, Options_.InProgressStatisticsOutputFiles, {})) {
+    void PrintScriptProgress(size_t queryIndex, const TString& plan) const {
+        if (const auto& output = GetValue<TString>(queryIndex, Options_.InProgressStatisticsOutputFiles, {})) {
             TFileOutput outputStream(output);
             StatsPrinter_.PrintInProgressStatistics(plan, outputStream);
             outputStream.Finish();
         }
-        if (const auto& output = GetValue<TString>(queryId, Options_.ScriptQueryTimelineFiles, {})) {
+        if (const auto& output = GetValue<TString>(queryIndex, Options_.ScriptQueryTimelineFiles, {})) {
             TFileOutput outputStream(output);
             StatsPrinter_.PrintTimeline(plan, outputStream);
             outputStream.Finish();
         }
     }
 
-    TProgressCallback GetProgressCallback() {
-        return [this](ui64 queryId, const NKikimrKqp::TEvExecuterProgress& executerProgress) mutable {
+    TProgressCallback GetProgressCallback(size_t queryIndex) {
+        return [this, queryIndex](const NKikimrKqp::TEvExecuterProgress& executerProgress) {
             const TString& plan = executerProgress.GetQueryPlan();
             ExecutionMeta_.Plan = plan;
-            PrintScriptProgress(queryId, plan);
+            PrintScriptProgress(queryIndex, plan);
         };
     }
 

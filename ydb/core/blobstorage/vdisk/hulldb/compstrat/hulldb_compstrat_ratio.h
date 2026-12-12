@@ -191,24 +191,24 @@ namespace NKikimr {
                 // for the whole level index
                 TLevelIt dbIt(HullCtx, &LevelSnap);
 
-                auto newItem = [this] (const TMemIterator &subsIt, const TIndexRecordMerger &subsMerger) {
-                    Y_UNUSED(subsIt);
-                    Y_UNUSED(subsMerger);
-                    CheckCompactionYield(Yield);
+                struct TSstRecordMerger : TIndexRecordMerger {
+                    using TIndexRecordMerger::TIndexRecordMerger;
+                    TDiskDataExtractor DiskData;
+
+                    void AddFromSegment(const TMemRec& memRec, const TDiskPart* outbound, const TKey& key,
+                            ui64 circaLsn, const void* segment) {
+                        TIndexRecordMerger::AddFromSegment(memRec, outbound, key, circaLsn, segment);
+                        memRec.GetDiskData(&DiskData, outbound);
+                    }
                 };
 
-                auto doMerge = [this, ratio] (const TMemIterator &subsIt,
-                                              const TLevelIt &dbIt,
-                                              const TIndexRecordMerger &subsMerger,
-                                              const TIndexRecordMerger &dbMerger) {
-                    Y_UNUSED(subsIt);
-                    Y_UNUSED(subsMerger);
-                    TDiskDataExtractor extr;
-                    subsIt.GetDiskData(&extr);
+                auto doMerge = [this, ratio](const TKey& key, const TSstRecordMerger& subsMerger,
+                        const TIndexRecordMerger& dbMerger) {
+                    CheckCompactionYield(Yield);
                     // calculate item's parameters
                     const ui64 indexItemByteSize = sizeof(TKey) + sizeof(TMemRec);
-                    const ui64 inplacedDataSize = extr.GetInplacedDataSize();
-                    const ui64 hugeDataSize = extr.GetHugeDataSize();
+                    const ui64 inplacedDataSize = subsMerger.DiskData.GetInplacedDataSize();
+                    const ui64 hugeDataSize = subsMerger.DiskData.GetHugeDataSize();
                     // update ratio
                     ratio->IndexItemsTotal++;
                     ratio->IndexBytesTotal += indexItemByteSize;
@@ -216,7 +216,7 @@ namespace NKikimr {
                     ratio->HugeDataTotal += hugeDataSize;
                     // calculate keep status
                     bool allowKeepFlags = HullCtx->AllowKeepFlags;
-                    NGc::TKeepStatus keep = BarriersEssence->Keep(dbIt.GetCurKey(), dbMerger.GetMemRec(),
+                    NGc::TKeepStatus keep = BarriersEssence->Keep(key, dbMerger.GetMemRec(),
                         {subsMerger.GetNumKeepFlags(), subsMerger.GetNumDoNotKeepFlags(), dbMerger.GetNumKeepFlags(),
                         dbMerger.GetNumDoNotKeepFlags()}, allowKeepFlags, AllowGarbageCollection);
                     if (keep.KeepIndex) {
@@ -239,8 +239,8 @@ namespace NKikimr {
                     return str.Str();
                 };
 
-                MergeIteratorWithWholeDb<TMemIterator, TLevelIt, TIndexRecordMerger>(
-                            HullCtx->VCtx->Top->GType, subsIt, dbIt, newItem, doMerge, crash);
+                MergeIteratorWithWholeDb<TIndexRecordMerger, TSstRecordMerger>(
+                            HullCtx->VCtx->Top->GType, subsIt, dbIt, doMerge, crash);
                 return r;
             }
         };

@@ -126,7 +126,7 @@ void TWriteRequestExecutor::SendIndirectWriteRequest(THostMask hosts)
         Bundle->GetVChunkRange(),
         IndirectWriteReplyTimeout,
         Bundle->GetSgList(),
-        TBlockChecksums(),
+        Bundle->GetChecksums(),
         Bundle->GetSpan().GetTraceId(),
         [self = shared_from_this()]   //
         (const TDBGWriteBlocksToManyPBuffersResponse& response)
@@ -141,6 +141,11 @@ void TWriteRequestExecutor::OnIndirectWriteResponse(
     THostMask completedWritesOfCurrentResponse;
     for (const auto& pbufferResponse: response.Responses) {
         const auto host = pbufferResponse.HostIndex;
+
+        // The disk did not fail itself, so a direct write may still land.
+        if (IsCoordinatorFailedError(pbufferResponse.Error)) {
+            continue;
+        }
 
         if (!HasError(pbufferResponse.Error)) {
             LOG_DEBUG(
@@ -165,7 +170,7 @@ void TWriteRequestExecutor::OnIndirectWriteResponse(
         }
     }
 
-    CompletedWrites = CompletedWrites.Include(completedWritesOfCurrentResponse);
+    CompletedWrites = CompletedWrites.Union(completedWritesOfCurrentResponse);
 
     MaybeReplyOrNotifyBelated(completedWritesOfCurrentResponse);
     MaybeSendAdditionalDirectWrites();
@@ -290,7 +295,7 @@ void TWriteRequestExecutor::SendDirectWriteRequest(THostIndex host)
         Bundle->GetPBufferKey(),
         Bundle->GetVChunkRange(),
         Bundle->GetSgList(),
-        TBlockChecksums(),
+        Bundle->GetChecksums(),
         span ? span->GetTraceId() : NWilson::TTraceId());
 
     future.Subscribe(
@@ -344,7 +349,7 @@ void TWriteRequestExecutor::MaybeSendReplacementDirectWrite(
     }
 
     const auto candidates = VChunkConfig.GetDesiredPBuffers()
-                                .Include(VChunkConfig.GetSecondaryPBuffers())
+                                .Union(VChunkConfig.GetSecondaryPBuffers())
                                 .Exclude(RequestedDirectWrites)
                                 .Exclude(FailedWrites)
                                 .Exclude(CompletedWrites)
@@ -418,7 +423,7 @@ void TWriteRequestExecutor::Reply(NProto::TError error)
 
     Bundle->Reply(
         std::move(error),
-        RequestedDirectWrites.Include(RequestedIndirectWrites),
+        RequestedDirectWrites.Union(RequestedIndirectWrites),
         CompletedWrites);
 }
 
@@ -535,7 +540,7 @@ bool TWriteRequestExecutor::IsQuorumReached() const
 bool TWriteRequestExecutor::IsQuorumReachable() const
 {
     auto maybeSuccess = VChunkConfig.GetDesiredPBuffers()
-                            .Include(VChunkConfig.GetSecondaryPBuffers())
+                            .Union(VChunkConfig.GetSecondaryPBuffers())
                             .Exclude(FailedWrites);
 
     return maybeSuccess.Count() >= QuorumDirectBlockGroupHostCount;

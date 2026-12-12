@@ -55,6 +55,7 @@ class TColumnEngineForLogs: public IColumnEngine {
 
 private:
     bool ActualizationStarted = false;
+    bool AllPortionsLoaded = true;
     const NColumnShard::TEngineLogsCounters SignalCounters;
     std::shared_ptr<TGranulesStorage> GranulesStorage;
     std::shared_ptr<NDataAccessorControl::IDataAccessorsManager> DataAccessorsManager;
@@ -152,6 +153,11 @@ public:
     virtual std::shared_ptr<ITxReader> BuildLoader(const std::shared_ptr<IBlobGroupSelector>& dsGroupSelector,
         std::vector<TPortionAddress>&& uncommittedPortions, const bool loadPortions) override;
     bool FinishLoading(const bool portionsLoaded = true);
+
+    void OnAllPortionsLoaded() {
+        AllPortionsLoaded = true;
+    }
+
     void AddPortionLoadedOnStart(TGranuleMeta& granule, const TPortionInfo::TPtr& portion);
     // a batch of TDeferredPortionLoader: skips the portions already in memory
     void AddPortionsLoadedInBatch(
@@ -188,9 +194,8 @@ public:
         return GranulesStorage->ReturnToIndexes(portions);
     }
 
-    virtual bool ApplyChangesOnTxCreate(std::shared_ptr<TColumnEngineChanges> indexChanges, const TSnapshot& snapshot) noexcept override;
-    virtual bool ApplyChangesOnExecute(
-        IDbWrapper& db, std::shared_ptr<TColumnEngineChanges> indexChanges, const TSnapshot& snapshot) noexcept override;
+    virtual bool ApplyChangesOnExecute(IDbWrapper& db, std::shared_ptr<TColumnEngineChanges> indexChanges, const TSnapshot& commitSnapshot,
+        const TSnapshot& lastPlannedSnapshot) noexcept override;
 
     void RegisterSchemaVersion(const TSnapshot& snapshot, const ui64 presetId, const TSchemaVersionView& schema) override;
     void RegisterOldSchemaVersion(const TSnapshot& snapshot, const ui64 presetId, const TSchemaVersionView& schema) override;
@@ -231,6 +236,10 @@ public:
 
     bool HasDataWithSchemaVersion(const ui64 fromVersion, const ui64 version) const {
         return DataStats->HasSchemaVersion(fromVersion, version);
+    }
+
+    const std::shared_ptr<NColumnShard::TShardDataStats>& GetDataStats() const {
+        return DataStats;
     }
 
     std::shared_ptr<TGranuleMeta> GetGranulePtrVerified(const TInternalPathId pathId) const {

@@ -61,22 +61,4 @@ public:
     }
 };
 
-namespace NToColumnShard {
-
-using TKqpEventLogWriter = TColumnShardLogWriter<TKqpEventLog>;
-
-} // namespace NToColumnShard
-
-namespace NToSimpleOtel {
-
-using TKqpEventLogWriter = TSimpleOtelLogWriter<TKqpEventLog>;
-
-} // namespace NToSimpleOtel
-
-namespace NToFullOtel {
-
-using TKqpEventLogWriter = TFullOtelLogWriter<TKqpEventLog>;
-
-} // namespace NToFullOtel
-
 } // namespace NKikimr::NKqp::NEventLog

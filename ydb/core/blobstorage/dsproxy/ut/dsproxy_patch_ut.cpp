@@ -20,10 +20,10 @@ Y_UNIT_TEST_SUITE(TVPatchMirror3dcQuorumTest) {
     Y_UNIT_TEST(UsesTopologyAwareQuorum) {
         const TBlobStorageGroupInfo info(TErasureType::ErasureMirror3dc, 1, 3, 3);
 
-        UNIT_ASSERT(NVPatch::HasMirror3dcQuorum(info, 0b000000111)); // 1+1+1
-        UNIT_ASSERT(NVPatch::HasMirror3dcQuorum(info, 0b000011011)); // 2+2
-        UNIT_ASSERT(!NVPatch::HasMirror3dcQuorum(info, 0b000001011)); // 2+1
-        UNIT_ASSERT(!NVPatch::HasMirror3dcQuorum(info, 0b001001001)); // one realm only
+        UNIT_ASSERT(NVPatch::HasQuorum(info, 0, 0b000000111)); // 1+1+1
+        UNIT_ASSERT(NVPatch::HasQuorum(info, 0, 0b000011011)); // 2+2
+        UNIT_ASSERT(!NVPatch::HasQuorum(info, 0, 0b000001011)); // 2+1
+        UNIT_ASSERT(!NVPatch::HasQuorum(info, 0, 0b001001001)); // one realm only
     }
 
     Y_UNIT_TEST(PrefersOneReplicaFromEachRealm) {
@@ -32,17 +32,17 @@ Y_UNIT_TEST_SUITE(TVPatchMirror3dcQuorumTest) {
         // Realm 0: bits 0, 3; realm 1: bits 1, 4; realm 2: bit 2.
         constexpr ui32 available = 0b000011111; // 2+2+1
         constexpr ui32 expected = 0b000011100; // bits 2, 3, 4: 1+1+1
-        UNIT_ASSERT_VALUES_EQUAL(NVPatch::SelectMirror3dcQuorum(info, available), expected);
+        UNIT_ASSERT_VALUES_EQUAL(NVPatch::SelectMirror3dcQuorum(info, 0, available), expected);
     }
 
     Y_UNIT_TEST(FallsBackToTwoByTwo) {
         const TBlobStorageGroupInfo info(TErasureType::ErasureMirror3dc, 1, 3, 3);
 
         UNIT_ASSERT_VALUES_EQUAL(
-            NVPatch::SelectMirror3dcQuorum(info, 0b000011011),
+            NVPatch::SelectMirror3dcQuorum(info, 0, 0b000011011),
             0b000011011); // 2+2 available
         UNIT_ASSERT_VALUES_EQUAL(
-            NVPatch::SelectMirror3dcQuorum(info, 0b000001011),
+            NVPatch::SelectMirror3dcQuorum(info, 0, 0b000001011),
             0); // only 2+1 available
     }
 }

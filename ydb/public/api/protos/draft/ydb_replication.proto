@@ -108,6 +108,49 @@ message DescribeReplicationResult {
     message PausedState {
     }
 
+    // Following the set of tables under the source paths. Present only for a replication in this mode.
+    message SchemaSync {
+        message Object {
+            enum State {
+                STATE_UNSPECIFIED = 0;
+                // Waiting to join, or for its destination path to be released.
+                STATE_PENDING = 1;
+                STATE_ACTIVE = 2;
+                // Retried by a later round; see issues.
+                STATE_BLOCKED = 3;
+                STATE_DROPPING = 4;
+            }
+
+            enum Kind {
+                KIND_UNSPECIFIED = 0;
+                KIND_TABLE = 1;
+                KIND_TOPIC = 2;
+            }
+
+            string source_path = 1;
+            string destination_path = 2;
+            State state = 3;
+            repeated Ydb.Issue.IssueMessage issues = 4;
+            Kind kind = 5;
+        }
+
+        // Whether the first round, which takes in the initial set of tables, has completed.
+        bool initial_round_done = 1;
+        // End of the last complete round.
+        google.protobuf.Timestamp last_round_time = 2;
+        // End of the last round that listed the source paths.
+        google.protobuf.Timestamp last_walk_time = 3;
+        // Why the last round failed, if it did.
+        repeated Ydb.Issue.IssueMessage round_issues = 4;
+        // Number of tracked objects, active ones included.
+        uint64 object_count = 5;
+        // Tracked objects that are not active.
+        repeated Object objects = 6;
+        // Source paths in scope that are not replicated: other kinds, nested databases, indexes of kinds not followed.
+        // Index entries are not persisted: after a controller restart one shows again on the table's next schema change.
+        repeated string not_replicated = 7;
+    }
+
     // Description of scheme object.
     Ydb.Scheme.Entry self = 1;
 
@@ -128,6 +171,8 @@ message DescribeReplicationResult {
     // Reported independently of include_stats; absent when unavailable or in row mode.
     // Empty lists do not prove that replication caught up with the source.
     Transactions transactions = 11;
+    // Fields 12-14 are reserved for planned extensions.
+    SchemaSync schema_sync = 15;
 }
 
 message DescribeTransferRequest {

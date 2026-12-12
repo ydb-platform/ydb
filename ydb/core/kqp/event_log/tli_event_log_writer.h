@@ -130,25 +130,4 @@ public:
     }
 };
 
-namespace NToColumnShard {
-
-using TDataShardTliEventLogWriter = TColumnShardLogWriter<TDataShardTliEventLog>;
-using TSessionTliEventLogWriter = TColumnShardLogWriter<TSessionTliEventLog>;
-
-} // namespace NToColumnShard
-
-namespace NToSimpleOtel {
-
-using TDataShardTliEventLogWriter = TSimpleOtelLogWriter<TDataShardTliEventLog>;
-using TSessionTliEventLogWriter = TSimpleOtelLogWriter<TSessionTliEventLog>;
-
-} // namespace NToSimpleOtel
-
-namespace NToFullOtel {
-
-using TDataShardTliEventLogWriter = TFullOtelLogWriter<TDataShardTliEventLog>;
-using TSessionTliEventLogWriter = TFullOtelLogWriter<TSessionTliEventLog>;
-
-} // namespace NToFullOtel
-
 } // namespace NKikimr::NKqp::NEventLog

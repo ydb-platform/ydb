@@ -139,7 +139,7 @@ namespace NKikimr {
 
             // phantom check waits for replies from all the disks and judges every blob on its own, so the verdict is
             // not affected by early termination of the whole request
-            if (!PhantomCheck && !info.GetQuorumChecker().CheckFailModelForSubgroup(failed)) {
+            if (!PhantomCheck && !TBlobStorageGroupInfo::CheckGeometryFailModelForSubgroup(failed)) {
                 return EStrategyOutcome::Error("TMirror3dcBasicGetStrategy failed the Fail Model check");
             } else if (requested) {
                 // we can't finish request now, because the VGet was just issued or still being executed, so we
@@ -170,7 +170,7 @@ namespace NKikimr {
                 // ordinary read reports the blob as missing when there are no error replies or when the disks that
                 // could possibly have the blob written (replied with error or not yet replicated) do not form
                 // the write quorum; otherwise we return ERROR assuming this blob could be restored
-                const bool missing = !hasErrors || !info.GetQuorumChecker().CheckQuorumForSubgroup(possiblyWritten);
+                const bool missing = !hasErrors || !TBlobStorageGroupInfo::CheckGeometryQuorumForSubgroup(possiblyWritten);
                 if (PhantomCheck) {
                     // phantom check is strict as any disk that replied with error may contain the blob, so we return
                     // Absent only when there are only Lost and Absent replies; though the blob still looks like

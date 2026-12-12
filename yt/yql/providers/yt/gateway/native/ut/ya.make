@@ -6,6 +6,7 @@ SRCS(
 )
 
 PEERDIR(
+    yql/essentials/core/file_storage/impl
     yt/yql/providers/yt/gateway/native
     yt/yql/providers/yt/gateway/file
     yt/yql/providers/yt/codec/codegen

@@ -5,6 +5,7 @@ ADDINCL(
 )
 
 SRCS(
+    upload_workload_manager.cpp
     mon.cpp
     proxy_impl.cpp
     schemereq.cpp

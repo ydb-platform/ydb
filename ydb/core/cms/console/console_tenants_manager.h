@@ -764,7 +764,7 @@ public:
 
     ITransaction *CreateTxAlterTenant(TEvConsole::TEvAlterTenantRequest::TPtr &ev);
     ITransaction *CreateTxCreateTenant(TEvConsole::TEvCreateTenantRequest::TPtr &ev);
-    ITransaction *CreateTxRemoveComputationalUnits(TTenant::TPtr tenant);
+    ITransaction *CreateTxRemoveComputationalUnits(TTenant::TPtr tenant, TActorId worker);
     ITransaction *CreateTxRemoveTenant(TEvConsole::TEvRemoveTenantRequest::TPtr &ev);
     ITransaction *CreateTxRemoveTenantDone(TTenant::TPtr tenant);
     ITransaction *CreateTxRemoveTenantFailed(TTenant::TPtr tenant,
@@ -772,7 +772,7 @@ public:
     ITransaction *CreateTxUpdateConfirmedSubdomain(const TString &name,
                                                    ui64 version,
                                                    TActorId worker);
-    ITransaction *CreateTxUpdateTenantState(const TString &name,
+    ITransaction *CreateTxUpdateTenantState(TTenant::TPtr tenant,
                                             TTenant::EState state,
                                             TActorId worker = TActorId());
     ITransaction *CreateTxUpdateSubDomainKey(const TString &path,

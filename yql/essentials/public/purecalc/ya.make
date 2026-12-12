@@ -17,6 +17,7 @@ RECURSE(
     common
     examples
     helpers
+    interface
     io_specs
     no_llvm
 )

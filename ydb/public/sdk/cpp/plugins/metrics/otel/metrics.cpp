@@ -24,7 +24,7 @@ common::KeyValueIterableView<TLabels> MakeAttributes(const TLabels& labels) {
     return common::KeyValueIterableView<TLabels>(labels);
 }
 
-class TOtelCounter : public ICounter {
+class TOtelCounter : public IDeltaCounter {
 public:
     TOtelCounter(nostd::shared_ptr<metrics::Counter<uint64_t>> counter, const TLabels& labels)
         : Counter_(std::move(counter))

@@ -9,9 +9,12 @@ SRCS(
 PEERDIR(
     yql/essentials/ast
     library/cpp/threading/future
-    yql/essentials/utils/fetch
 )
 END()
+
+RECURSE(
+    impl
+)
 
 RECURSE_FOR_TESTS(
     ut

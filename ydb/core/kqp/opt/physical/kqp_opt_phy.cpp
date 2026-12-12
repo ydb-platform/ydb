@@ -558,6 +558,13 @@ protected:
     TMaybeNode<TExprBase> BuildPartitionsStage(TExprBase node, TExprContext& ctx,
         IOptimizationContext& optCtx, const TGetParents& getParents)
     {
+        if (KqpCtx.Config->GetEnableNarrowWindowAggregateInput()) {
+            TExprBase narrowed = DqNarrowPartitionsByKeysInput(node, ctx, *getParents(), IsGlobal);
+            if (narrowed.Raw() != node.Raw()) {
+                DumpAppliedRule("NarrowPartitionsByKeysInput", node.Ptr(), narrowed.Ptr(), ctx);
+                return narrowed;
+            }
+        }
         bool enableShuffleElimination = KqpCtx.Config->OptShuffleEliminationForAggregation.Get().GetOrElse(KqpCtx.Config->GetDefaultEnableShuffleEliminationForAggregation());
         const bool windowFunctionsV2 = KqpCtx.Config->GetWindowFunctionsV2();
         TExprBase output = DqBuildPartitionsStage(node, ctx, optCtx, *getParents(), IsGlobal, &TypesCtx, enableShuffleElimination, windowFunctionsV2);
@@ -756,7 +763,7 @@ protected:
     TMaybeNode<TExprBase> PushLMapToStage(TExprBase node, TExprContext& ctx,
         IOptimizationContext& optCtx, const TGetParents& getParents)
     {
-        TExprBase output = DqPushLMapToStage(node, ctx, optCtx, *getParents(), IsGlobal);
+        TExprBase output = DqPushLMapToStage(node, ctx, optCtx, *getParents(), IsGlobal, TypesCtx.FixedPartitionsByKeysAndLMapBehavior);
         DumpAppliedRule("PushLMapToStage", node.Ptr(), output.Ptr(), ctx);
         return output;
     }
@@ -765,7 +772,7 @@ protected:
     TMaybeNode<TExprBase> PushOrderedLMapToStage(TExprBase node, TExprContext& ctx,
         IOptimizationContext& optCtx, const TGetParents& getParents)
     {
-        TExprBase output = DqPushOrderedLMapToStage(node, ctx, optCtx, *getParents(), IsGlobal);
+        TExprBase output = DqPushOrderedLMapToStage(node, ctx, optCtx, *getParents(), IsGlobal, TypesCtx.FixedPartitionsByKeysAndLMapBehavior);
         DumpAppliedRule("PushOrderedLMapToStage", node.Ptr(), output.Ptr(), ctx);
         return output;
     }

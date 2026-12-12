@@ -1226,14 +1226,16 @@ std::shared_ptr<TLocalBuffer> TLocalBufferRegistry::GetOrCreateLocalBuffer(const
             if (info.DstStageId) {
                 result->Info.DstStageId = info.DstStageId;
             }
-            // Normally we pass the same quota manager to every call, the only violation is reading result from KqpExecuter
-            // QuotaManager is not populated to KqpExecuter now, so it can create TLocalBuffer with empty QuotaManager
-            // when ComputeActor is bound later to TLocalBuffer, it may provide valid QuotaManager instance
-            // KqpExecuter never writes to TLocalBuffer, so all calls to QuotaManager are possible only after reassignment
-            // and synchronization on TLocalBuffer::Mutex, so no data race or any other error is possible now
-            // TODO: Better fix may include passing QuotaManager to KqpExecuter as well and make TLocalBuffer::QuotaManager
+            // Planner-local producers can push without a quota manager before the consumer binds.
+            // Account their queued data before publishing the manager: Pop and the destructor
+            // release every inflight byte through it, including chunks already being loaded.
             if (!result->QuotaManager && quotaManager) {
-                result->QuotaManager = quotaManager;
+                const auto bytes = result->InflightBytes.load();
+                if (!bytes || quotaManager->AllocateQuota(bytes, /* isOptional = */ false)) {
+                    result->QuotaManager = std::move(quotaManager);
+                } else if (!result->Aborted.exchange(true)) {
+                    NDq::AbortChannelByMemoryLimit(result->ActorSystem, result->Info, quotaManager, bytes);
+                }
             }
             return result;
         } else {

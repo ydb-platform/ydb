@@ -35,15 +35,14 @@ PEERDIR(
     library/cpp/string_utils/levenshtein_diff
     library/cpp/yson
     library/cpp/yson/node
+    yql/essentials/public/langver
     yql/essentials/public/udf
     yql/essentials/utils
-    yql/essentials/utils/fetch
     yql/essentials/core/issue
     yql/essentials/core/sql_types
     yql/essentials/core/url_lister/interface
     yql/essentials/parser/pg_catalog
 )
-
 
 PEERDIR_FROM_POLICY(
     ALLOW

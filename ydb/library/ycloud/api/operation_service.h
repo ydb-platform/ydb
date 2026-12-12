@@ -21,7 +21,9 @@ namespace NCloud {
 
         static_assert(EvEnd < EventSpaceEnd(TKikimrEvents::ES_OPERATION_SERVICE), "expect EvEnd < EventSpaceEnd(TKikimrEvents::ES_OPERATION_SERVICE)");
 
-        struct TEvGetOperationRequest : TEvGrpcProtoRequest<TEvGetOperationRequest, EvGetOperationRequest, yandex::cloud::priv::iam::v1::GetOperationRequest> {};
+        struct TEvGetOperationRequest : TEvGrpcProtoRequest<TEvGetOperationRequest, EvGetOperationRequest, yandex::cloud::priv::iam::v1::GetOperationRequest> {
+            TMonotonic Deadline = TMonotonic::Max();
+        };
         struct TEvGetOperationResponse : TEvGrpcProtoResponse<TEvGetOperationResponse, EvGetOperationResponse, ydb::yc::priv::operation::Operation> {};
     };
 }

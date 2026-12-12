@@ -1478,15 +1478,15 @@ struct TBridgeNodeBrokerSetup {
         return reply->Record;
     }
 
-    // register the node and check the pile name stored for it; returns its id
+    // register the node and check the pile name returned to it
     ui32 CheckRegistration(const TString& host, const std::optional<TString>& pileName,
-            const std::optional<TString>& storedPileName) {
+            const std::optional<TString>& expectedPileName) {
         const auto record = Register(host, pileName);
         UNIT_ASSERT_EQUAL_C(record.GetStatus().GetCode(), TStatus::OK, record.ShortDebugString());
         const auto& location = record.GetNode().GetLocation();
-        UNIT_ASSERT_VALUES_EQUAL_C(location.HasBridgePileName(), storedPileName.has_value(), record.ShortDebugString());
-        if (storedPileName) {
-            UNIT_ASSERT_VALUES_EQUAL_C(location.GetBridgePileName(), *storedPileName, record.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(location.HasBridgePileName(), expectedPileName.has_value(), record.ShortDebugString());
+        if (expectedPileName) {
+            UNIT_ASSERT_VALUES_EQUAL_C(location.GetBridgePileName(), *expectedPileName, record.ShortDebugString());
         }
         return record.GetNode().GetNodeId();
     }
@@ -3075,16 +3075,28 @@ Y_UNIT_TEST_SUITE(TNodeBrokerTest) {
         Setup(runtime, 3);
         TBridgeNodeBrokerSetup bridge(runtime, {"pile_1", "pile_2"});
 
-        UNIT_ASSERT_EQUAL(bridge.Register("host1", std::nullopt).GetStatus().GetCode(), TStatus::OK);
+        const ui32 node1 = bridge.CheckRegistration("host1", std::nullopt, "pile_1");
+        UNIT_ASSERT(!bridge.ResolvePileName(node1));
+        UNIT_ASSERT_EQUAL(bridge.Register("host1", "").GetStatus().GetCode(), TStatus::WRONG_REQUEST);
         UNIT_ASSERT_EQUAL(bridge.Register("host1", "pile_2").GetStatus().GetCode(), TStatus::WRONG_REQUEST);
         UNIT_ASSERT_EQUAL(bridge.Register("host1", "pile_1").GetStatus().GetCode(), TStatus::OK);
         UNIT_ASSERT_EQUAL(bridge.Register("host1", "pile_1").GetStatus().GetCode(), TStatus::OK);
-        UNIT_ASSERT_EQUAL(bridge.Register("host1", std::nullopt).GetStatus().GetCode(), TStatus::OK);
+        UNIT_ASSERT_VALUES_EQUAL(bridge.CheckRegistration("host1", std::nullopt, "pile_1"), node1);
+        UNIT_ASSERT(!bridge.ResolvePileName(node1));
         UNIT_ASSERT_EQUAL(bridge.Register("host1", "pile_2").GetStatus().GetCode(), TStatus::WRONG_REQUEST);
 
         // node that has got its pile name explicitly can't change it, nor lose it, as its pile is not the implicit one
-        UNIT_ASSERT_EQUAL(bridge.Register("host2", "pile_2").GetStatus().GetCode(), TStatus::OK);
+        const ui32 node2 = bridge.CheckRegistration("host2", "pile_2", "pile_2");
         UNIT_ASSERT_EQUAL(bridge.Register("host2", "pile_1").GetStatus().GetCode(), TStatus::WRONG_REQUEST);
+        UNIT_ASSERT_EQUAL(bridge.Register("host2", std::nullopt).GetStatus().GetCode(), TStatus::WRONG_REQUEST);
+
+        // After expiry the same endpoint registers as a new node in the implicit pile.
+        WaitForEpochUpdate(runtime, bridge.Sender);
+        WaitForEpochUpdate(runtime, bridge.Sender);
+        UNIT_ASSERT_UNEQUAL(bridge.CheckRegistration("host2", std::nullopt, "pile_1"), node2);
+
+        // Omission becomes invalid once the cluster loses its implicit pile.
+        bridge.BridgeInfo->ImplicitPile = nullptr;
         UNIT_ASSERT_EQUAL(bridge.Register("host2", std::nullopt).GetStatus().GetCode(), TStatus::WRONG_REQUEST);
     }
 

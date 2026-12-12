@@ -1,5 +1,5 @@
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
-#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_write_quorum.h>
+#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_sets.h>
 #include <ydb/core/blobstorage/syncer/group_state.h>
 #include <ydb/core/blobstorage/syncer/syncer.h>
 #include <ydb/library/actors/core/interconnect.h>
@@ -166,7 +166,7 @@ Y_UNIT_TEST_SUITE(BsControllerGroupState) {
             std::sort(before.begin(), before.end());
             do {
                 auto layouts = *GetMirror3dcGroupLayouts(edge.From);
-                auto writer = TMirror3dcWriteQuorumChecker::TryCreate(before, edge.From, layouts.Write, layouts.Ensured);
+                auto writer = TInfo::TBlobQuorum::TryCreate(before, edge.From, layouts.Write, layouts.Ensured);
                 UNIT_ASSERT(writer);
                 auto after = *GetMirror3dcRealmStates(edge.To);
                 std::sort(after.begin(), after.end());
@@ -190,7 +190,7 @@ Y_UNIT_TEST_SUITE(BsControllerGroupState) {
                                 unconfirmed += {top.get(), TVDiskIdShort(realm, i / 3, 0)};
                             }
                         }
-                        bool confirmed = TMirror3dcWriteQuorumChecker::CheckFailModelForGroup(info, unconfirmed);
+                        bool confirmed = info.CheckFailureModelForGroup(unconfirmed);
                         UNIT_ASSERT_C(!confirmed, "old state# " << NKikimrBlobStorage::TGroupState::EState_Name(edge.From)
                             << " new state# " << NKikimrBlobStorage::TGroupState::EState_Name(edge.To)
                             << " unconfirmed disks# " << mask);

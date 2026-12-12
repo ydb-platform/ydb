@@ -3,6 +3,7 @@
 #include "defs.h"
 
 #include <util/datetime/base.h>
+#include <util/generic/array_ref.h>
 
 #include <array>
 #include <cmath>
@@ -41,9 +42,17 @@ namespace NKikimr {
         TLatencyHistogram &operator=(const TLatencyHistogram& other) = default;
 
         void Update(TDuration sample, TInstant now) {
+            static_assert(NumGroupStatBuckets - 1 <= Max<ui8>());
+            const ui8 bucket = GetBucket(sample);
+            UpdateBuckets({&bucket, 1}, now);
+        }
+
+        void UpdateBuckets(TConstArrayRef<ui8> buckets, TInstant now) {
             Fadeout(now);
-            const size_t bucket = GetBucket(sample);
-            ++Buckets[bucket];
+            for (ui8 bucket : buckets) {
+                Y_DEBUG_ABORT_UNLESS(bucket < Buckets.size());
+                ++Buckets[bucket];
+            }
         }
 
         void Add(const TLatencyHistogram& other) {
@@ -220,6 +229,10 @@ namespace NKikimr {
         void Update(EKind kind, TDuration sample, TInstant now) {
             TLatencyHistogram& histogram = GetLatencyHistogram(kind);
             histogram.Update(sample, now);
+        }
+
+        void UpdateBuckets(EKind kind, TConstArrayRef<ui8> buckets, TInstant now) {
+            GetLatencyHistogram(kind).UpdateBuckets(buckets, now);
         }
 
         template<typename TProto>

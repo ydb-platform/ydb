@@ -151,6 +151,7 @@ struct ISummaryBase
     : public virtual TRefCounted
 {
     virtual void Record(T value) = 0;
+    virtual void RecordBatch(i64 count, T sum, T min, T max, T last) = 0;
 
     virtual TSummarySnapshot<T> GetSummary() = 0;
     virtual TSummarySnapshot<T> GetSummaryAndReset() = 0;

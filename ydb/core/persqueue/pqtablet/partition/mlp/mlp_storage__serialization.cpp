@@ -460,10 +460,10 @@ bool TStorage::ApplyWAL(const NKikimrPQ::TMLPStorageWAL& wal) {
         MoveBaseDeadline(newBaseDeadline, newBaseWriteTimestamp);
     }
 
-    auto removeMessage = [this](const TMessage& message) {
+    auto removeMessage = [this](ui64 offset, const TMessage& message) {
         const auto& messageStatus = message.GetStatus();
         if (messageStatus == EMessageStatus::DLQ) {
-            DLQMessages.erase(FirstOffset);
+            DLQMessages.erase(offset);
         }
     };
 
@@ -478,6 +478,7 @@ bool TStorage::ApplyWAL(const NKikimrPQ::TMLPStorageWAL& wal) {
         }
     }
 
+    absl::flat_hash_set<ui64> movedToSlowZone;
     {
         ui64 offset = 0;
         for (auto diff : wal.GetMovedToSlowZone()) {
@@ -487,6 +488,7 @@ bool TStorage::ApplyWAL(const NKikimrPQ::TMLPStorageWAL& wal) {
             if (message) {
                 AFL_ENSURE(!slowZone)("o", offset);
                 SlowMessages.insert_or_assign(offset, *message);
+                movedToSlowZone.insert(offset);
                 continue;
             }
 
@@ -508,11 +510,36 @@ bool TStorage::ApplyWAL(const NKikimrPQ::TMLPStorageWAL& wal) {
         }
     }
 
+    // The slow zone holds smaller offsets than the fast zone, so it is trimmed first, as in Compact():
+    // a message group must lose its head before its tail.
+    {
+        ui64 offset = 0;
+        for (auto diff : wal.GetDeletedFromSlowZone()) {
+            offset += diff;
+            auto it = SlowMessages.find(offset);
+            YDB_LOG_ENSURE(it != SlowMessages.end(),
+                {"o", offset});
+            UpdateMessageGroupForRemovedMessage(offset, it->second);
+            removeMessage(offset, it->second);
+            SlowMessages.erase(it);
+        }
+    }
+
+    auto firstSlowOffset = wal.HasSlowFirstOffset() ? wal.GetSlowFirstOffset() : Max<ui64>();
+    for (auto it = SlowMessages.begin(); it != SlowMessages.end(); ) {
+        if (it->first >= firstSlowOffset) {
+            break;
+        }
+        UpdateMessageGroupForRemovedMessage(it->first, it->second);
+        removeMessage(it->first, it->second);
+        it = SlowMessages.erase(it);
+    }
+
     while (!Messages.empty() && FirstOffset < wal.GetFirstOffset()) {
         auto& message = Messages.front();
-        if (!SlowMessages.contains(FirstOffset)) {
+        if (!movedToSlowZone.contains(FirstOffset)) {
             UpdateMessageGroupForRemovedMessage(FirstOffset, message);
-            removeMessage(message);
+            removeMessage(FirstOffset, message);
         }
         Messages.pop_front();
         ++FirstOffset;
@@ -555,7 +582,7 @@ bool TStorage::ApplyWAL(const NKikimrPQ::TMLPStorageWAL& wal) {
 
             auto statusChanged = message->Status != msg.Common.Fields.Status;
             if (statusChanged) {
-                removeMessage(*message);
+                removeMessage(offset, *message);
             }
             UpdateMessageGroupOnMessageStatusChange(offset, *message, static_cast<EMessageStatus>(msg.Common.Fields.Status));
             message->Status = msg.Common.Fields.Status;
@@ -567,28 +594,6 @@ bool TStorage::ApplyWAL(const NKikimrPQ::TMLPStorageWAL& wal) {
                 message->LockingTimestampSign = msg.LockingTimestampMilliSecondsDelta < 0;
             }
         }
-    }
-
-    {
-        ui64 offset = 0;
-        for (auto diff : wal.GetDeletedFromSlowZone()) {
-            offset += diff;
-            auto it = SlowMessages.find(offset);
-            AFL_ENSURE(it != SlowMessages.end())("o", offset);
-            UpdateMessageGroupForRemovedMessage(offset, it->second);
-            removeMessage(it->second);
-            SlowMessages.erase(it);
-        }
-    }
-
-    auto firstSlowOffset = wal.HasSlowFirstOffset() ? wal.GetSlowFirstOffset() : Max<ui64>();
-    for (auto it = SlowMessages.begin(); it != SlowMessages.end(); ) {
-        if (it->first >= firstSlowOffset) {
-            break;
-        }
-        UpdateMessageGroupForRemovedMessage(it->first, it->second);
-        removeMessage(it->second);
-        it = SlowMessages.erase(it);
     }
 
     {

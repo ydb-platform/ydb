@@ -59,6 +59,10 @@ public:
     [[nodiscard]] TConclusionStatus ReadGroupBy(const NKikimrSSA::TProgram::TGroupBy& groupBy);
     [[nodiscard]] TConclusionStatus ReadDistinct(const NKikimrSSA::TProgram::TDistinct& distinct);
 
+    void EnableDeduplication() {
+        Builder.EnableDeduplication();
+    }
+
     void EnableIndexMemoryReserve() {
         Builder.EnableIndexMemoryReserve();
     }

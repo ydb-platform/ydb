@@ -365,7 +365,8 @@ private:
 
         bool containsLookupOrMap =
             (joinLower.find("lookup") != std::string::npos) ||
-            (joinLower.find("map") != std::string::npos);
+            (joinLower.find("map") != std::string::npos) ||
+            (joinLower.find("scalarhash") != std::string::npos);
 
         UNIT_ASSERT_C(containsLookupOrMap, TStringBuilder{} << joinLower << " isn't map or lookup join, but expected to be!");
     }
@@ -997,11 +998,11 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
         auto joinFinder = TFindJoinWithLabels(plan);
         {
             auto join = joinFinder.Find({"customer", "customer_address"});
-            UNIT_ASSERT_EQUAL(join.Join, "InnerJoin (Map)");
+            UNIT_ASSERT_EQUAL(join.Join, "InnerJoin (ScalarHash)");
         }
         {
             auto join = joinFinder.Find({"customer_demographics", "customer", "customer_address"});
-            UNIT_ASSERT_EQUAL(join.Join, "InnerJoin (Map)");
+            UNIT_ASSERT_EQUAL(join.Join, "InnerJoin (ScalarHash)");
         }
         {
             auto join = joinFinder.Find({"customer_demographics", "customer", "customer_address", "store_sales"});
@@ -1022,7 +1023,7 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
         // Inner join: nation (25 rows) is broadcast -> MapJoin.
         {
             auto join = joinFinder.Find({"nation", "customer"});
-            UNIT_ASSERT_C(join.Join == "InnerJoin (Map)", join.Join);
+            UNIT_ASSERT_C(join.Join == "InnerJoin (ScalarHash)", join.Join);
         }
 
         // Outer join: the (nation join customer) output inherits customer's c_custkey partitioning.
@@ -1044,16 +1045,16 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
         auto [plan, _] =  ExecuteJoinOrderTestGenericQueryWithStats("queries/tpch9.sql", "stats/tpch100s.json", false, true);
         auto joinFinder = TFindJoinWithLabels(plan);
         auto join = joinFinder.Find({"nation"}, TFindJoinWithLabels::PartialMatch);
-        UNIT_ASSERT_C(join.Join == "InnerJoin (Map)", join.Join);
+        UNIT_ASSERT_C(join.Join == "InnerJoin (ScalarHash)", join.Join);
     }
 
     Y_UNIT_TEST(OltpJoinTypeHintCBOTurnOFF) {
         auto [plan, _] = ExecuteJoinOrderTestGenericQueryWithStats("queries/oltp_join_type_hint_cbo_turnoff.sql", "stats/basic.json", false, false, false);
         auto joinFinder = TFindJoinWithLabels(plan);
         UNIT_ASSERT(joinFinder.Find({"R", "S"}).Join == "InnerJoin (BlockHash)");
-        UNIT_ASSERT(joinFinder.Find({"R", "S", "T"}).Join == "InnerJoin (Map)");
+        UNIT_ASSERT(joinFinder.Find({"R", "S", "T"}).Join == "InnerJoin (ScalarHash)");
         UNIT_ASSERT(joinFinder.Find({"R", "S", "T", "U"}).Join == "InnerJoin (BlockHash)");
-        UNIT_ASSERT(joinFinder.Find({"R", "S", "T", "U", "V"}).Join == "InnerJoin (Map)");
+        UNIT_ASSERT(joinFinder.Find({"R", "S", "T", "U", "V"}).Join == "InnerJoin (ScalarHash)");
     }
 
     Y_UNIT_TEST_TWIN(TestJoinOrderHintsSimple, ColumnStore) {

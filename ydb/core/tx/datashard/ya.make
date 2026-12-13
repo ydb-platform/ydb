@@ -47,7 +47,6 @@ SRCS(
     build_index/recompute_kmeans.cpp
     build_index/reshuffle_kmeans.cpp
     build_index/secondary_index.cpp
-    cdc_aggregated_heartbeats.cpp
     cdc_stream_heartbeat.cpp
     cdc_stream_key_range.cpp
     cdc_stream_scan.cpp
@@ -133,6 +132,7 @@ JOIN_SRCS(
     create_cdc_stream_unit.cpp
     create_persistent_snapshot_unit.cpp
     create_table_unit.cpp
+    publish_checksum_result.cpp
     create_volatile_snapshot_unit.cpp
 )
 
@@ -249,6 +249,7 @@ JOIN_SRCS(
 JOIN_SRCS(
     all_datashard_rest_3_m1.cpp
     datashard_locks_db.cpp
+    datashard_locks_schema.cpp
     datashard__migrate_schemeshard.cpp
     datashard__mon_reset_schema_version.cpp
     datashard__monitoring.cpp
@@ -457,6 +458,7 @@ RESOURCE(
 )
 
 PEERDIR(
+    ydb/core/tx/datashard/hnsw/cache
     contrib/libs/zstd
     library/cpp/containers/absl
     library/cpp/containers/stack_vector
@@ -487,11 +489,12 @@ PEERDIR(
     ydb/core/persqueue/writer
     ydb/core/protos
     ydb/core/scheme
+    ydb/core/scheme/table_digest
+    ydb/library/yql/providers/pq/common
     ydb/core/split
     ydb/core/tablet
     ydb/core/tablet_flat
     ydb/core/tablet_flat/base
-    ydb/core/tx/cdc_aggregator/public
     ydb/core/tx/datashard/hnsw_index
     ydb/core/tx/datashard/snapshot_retention
     ydb/core/tx/locks
@@ -508,6 +511,7 @@ PEERDIR(
     ydb/library/chunks_limiter
     ydb/library/json_index
     ydb/library/protobuf_printer
+    ydb/library/table_digest
     ydb/library/yql/dq/actors
     ydb/public/api/protos
     ydb/services/lib/sharding
@@ -537,7 +541,6 @@ ELSE()
     PEERDIR(
         contrib/libs/apache/arrow
         ydb/core/formats/arrow
-        ydb/library/table_digest
     )
 ENDIF()
 

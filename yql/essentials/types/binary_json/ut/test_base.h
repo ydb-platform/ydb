@@ -39,7 +39,7 @@ protected:
     TIntrusivePtr<IFunctionRegistry> FunctionRegistry_;
     TScopedAlloc Alloc_;
     TTypeEnvironment Env_;
-    TMemoryUsageInfo MemInfo_;
+    TMemoryUsageHolder MemInfo_;
     THolderFactory HolderFactory_;
     TDefaultValueBuilder ValueBuilder_;
 };

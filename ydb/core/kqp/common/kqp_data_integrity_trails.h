@@ -216,6 +216,10 @@ inline void LogIntegrityTrails(const TString& state, const TString& traceId, con
 
 template <typename TActorResultInfo>
 inline void LogIntegrityTrails(const TString& type, const TString& traceId, ui64 txId, const TActorResultInfo& info, const TActorContext& ctx) {
+    if (!IS_CTX_LOG_PRIORITY_ENABLED(ctx, NActors::NLog::PRI_INFO, NKikimrServices::DATA_INTEGRITY, 0)) {
+        return;
+    }
+
     auto message = YDB_LOG_CREATE_MESSAGE(
         {"component", "Executer"},
         {"type", type},

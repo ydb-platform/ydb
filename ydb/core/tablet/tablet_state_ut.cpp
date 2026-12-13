@@ -21,12 +21,12 @@ namespace NKikimr {
 Y_UNIT_TEST_SUITE(TabletState) {
 
     class TSimpleTablet
-        : public TActor<TSimpleTablet>
+        : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TSimpleTablet>>
         , public NTabletFlatExecutor::TTabletExecutedFlat
     {
     public:
         TSimpleTablet(const TActorId& tablet, TTabletStorageInfo* info)
-            : TActor(&TThis::StateInit)
+            : TTabletActor(&TThis::StateInit)
             , TTabletExecutedFlat(info, tablet, nullptr)
         {}
 
@@ -294,15 +294,19 @@ Y_UNIT_TEST_SUITE(TabletState) {
             ExpectResolveError(Sender, TDuration::Seconds(1));
         }
 
+        void ReplyToLookup(const TEvStateStorage::TEvLookup::TPtr& request, NKikimrProto::EReplyStatus status,
+                const TActorId& reportedLeader, TVector<TEvStateStorage::TEvInfo::TFollowerInfo> followers = {}) {
+            Runtime.Send(new IEventHandle(Resolver, request->Recipient,
+                new TEvStateStorage::TEvInfo(status, TabletId, request->Get()->Cookie,
+                    reportedLeader, {}, 1, 0, false, 0, {}, std::move(followers)), 0, request->Cookie), 0, true);
+        }
+
         void ExpectPartialLookup(TFlags flags, NKikimrProto::EReplyStatus status, const TActorId& reportedLeader,
                 TVector<TEvStateStorage::TEvInfo::TFollowerInfo> followers = {}) {
             auto lookup = BlockResolverLookups();
             SendResolve(Sender, flags);
             Runtime.WaitFor("resolver lookup", [&]{ return !lookup.empty(); }, TDuration::Seconds(5));
-            const auto& request = lookup.front();
-            Runtime.Send(new IEventHandle(Resolver, request->Recipient,
-                new TEvStateStorage::TEvInfo(status, TabletId, request->Get()->Cookie,
-                    reportedLeader, {}, 1, 0, false, 0, {}, std::move(followers)), 0, request->Cookie), 0, true);
+            ReplyToLookup(lookup.front(), status, reportedLeader, std::move(followers));
             ExpectResolveError(Sender, TDuration::Seconds(5));
         }
 
@@ -319,6 +323,113 @@ Y_UNIT_TEST_SUITE(TabletState) {
                 return ev->Sender == Leader && ev->GetRecipientRewrite() == Resolver &&
                     ev->Get()->Record.ReadyFollowersSize();
             });
+        }
+
+        void SendWatchedState(const TEvTablet::TEvTabletStateSubscribe::TPtr& watch,
+                NKikimrTabletBase::TEvTabletStateUpdate::EState state, TActorId userActor = {}) {
+            auto* update = new TUpdate(TabletId, watch->Get()->Record.GetSeqNo(), state, userActor);
+            Runtime.Send(new IEventHandle(Resolver, watch->Recipient, update, 0, watch->Cookie), 0, true);
+        }
+
+        void WithLegacyRoleHandshake(TFlags flags, auto&& check) {
+            Runtime.EnableScheduleForActor(Resolver);
+            auto announcements = BlockReadyAnnouncements();
+            const auto follower = LaunchFollower(1);
+            auto subscribe = BlockFollowerSubscriptions({follower});
+            CheckRegisteredFollower(follower);
+            DisconnectFollowerWatch(subscribe);
+
+            auto legacy = OmitTabletRole(follower);
+            TBlockEvents<TEvTabletPipe::TEvConnectResult> handshake(Runtime, [&](const auto& ev) {
+                return ev->GetRecipientRewrite() == Resolver && ev->Get()->Record.GetTabletId() == TabletId;
+            });
+            ResumeFollowerWatch(follower, subscribe);
+            Runtime.WaitFor("legacy follower role", [&] { return !handshake.empty(); }, TDuration::Seconds(5));
+            const auto& reply = handshake.front()->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL(reply.GetStatus(), NKikimrProto::OK);
+            UNIT_ASSERT(!reply.GetLeader());
+            const auto server = ActorIdFromProto(reply.GetServerId());
+            TWaitForFirstEvent<TEvTabletPipe::TEvPeerClosed> closed(Runtime, [&](const auto& ev) {
+                return ev->Sender == Resolver && ev->GetRecipientRewrite() == server;
+            });
+
+            auto lookup = BlockResolverInfo();
+            SendResolve(Sender, flags);
+            Runtime.WaitFor("lookup while confirming role", [&] { return !lookup.empty(); }, TDuration::Seconds(5));
+            UNIT_ASSERT_VALUES_EQUAL(lookup.front()->Get()->Status, NKikimrProto::OK);
+            UNIT_ASSERT(AnyOf(lookup.front()->Get()->Followers, [&](const auto& f) { return f.Follower == follower; }));
+            announcements.Stop();
+            check(follower, lookup, handshake);
+            closed.Wait(TDuration::Seconds(1));
+            UNIT_ASSERT(!Runtime.GrabEdgeEventRethrow<TResult>(Sender, TDuration::MilliSeconds(1)));
+        }
+
+        void ExpectRoute(TActorId client, TActorId actor) {
+            const auto result = Runtime.GrabEdgeEventRethrow<TResult>(client, TDuration::Seconds(1));
+            UNIT_ASSERT(result);
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::OK);
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->Tablet, actor);
+        }
+
+        TActorId FillDeadLeaderHistory() {
+            TActorId last;
+            // More system actors than the resolver can remember for one tablet.
+            for (size_t i = 0; i < 65; ++i) {
+                last = Runtime.AllocateEdgeActor();
+                ExpectPartialLookup(Follower(MissingFollowerId), NKikimrProto::TIMEOUT, last);
+                auto watch = Runtime.GrabEdgeEventRethrow<TEvTablet::TEvTabletStateSubscribe>(last, TDuration::Seconds(5));
+                UNIT_ASSERT(watch);
+                SendWatchedState(watch, NKikimrTabletBase::TEvTabletStateUpdate::StateDead);
+            }
+            ExpectPartialLookup(Follower(MissingFollowerId), NKikimrProto::TIMEOUT, {});
+            return last;
+        }
+
+        void UseSingleEntryCache() {
+            auto config = MakeIntrusive<TTabletResolverConfig>();
+            config->TabletCacheLimit = 1;
+            Resolver = Runtime.Register(CreateTabletResolver(config));
+            Runtime.EnableScheduleForActor(Resolver);
+            UNIT_ASSERT_VALUES_EQUAL(Resolve({})->Get()->Tablet, Leader);
+        }
+
+        void EvictTablet() {
+            const auto other = Runtime.AllocateEdgeActor();
+            Runtime.Send(new IEventHandle(Resolver, other,
+                new TEvTabletResolver::TEvForward(TabletId + 1, nullptr)), 0, true);
+            ExpectResolveError(other, TDuration::Seconds(5));
+        }
+
+        void ReleaseLookupAndExpectPending(TBlockEvents<TEvStateStorage::TEvInfo>& lookup, TActorId client) {
+            lookup.Stop().Unblock();
+            UNIT_ASSERT(!Runtime.GrabEdgeEventRethrow<TResult>(client, TDuration::MilliSeconds(1)));
+        }
+
+        void CheckEvictedRoleHandshake(bool evictBeforeLookupReply) {
+            UseSingleEntryCache();
+            WithLegacyRoleHandshake(Follower(1), [&](TActorId follower, auto& lookup, auto& handshake) {
+                if (evictBeforeLookupReply) {
+                    EvictTablet();
+                }
+                ReleaseLookupAndExpectPending(lookup, Sender);
+                if (!evictBeforeLookupReply) {
+                    EvictTablet();
+                }
+                const auto seqNo = handshake.front()->Cookie;
+                TWaitForFirstEvent<TEvTablet::TEvTabletStateUnsubscribe> unsubscribed(Runtime, [&](const auto& ev) {
+                    return ev->Sender == Resolver && ev->GetRecipientRewrite() == follower &&
+                        ev->Get()->Record.GetSeqNo() == seqNo;
+                });
+                handshake.Stop().Unblock();
+                ExpectRoute(Sender, follower);
+                unsubscribed.Wait(TDuration::Seconds(1));
+            });
+            // The verification finished and the evicted entry released its watches.
+            auto lookup = BlockResolverLookups();
+            SendResolve(Sender);
+            Runtime.WaitFor("fresh leader lookup", [&] { return !lookup.empty(); }, TDuration::Seconds(5));
+            lookup.Stop().Unblock();
+            ExpectRoute(Sender, Leader);
         }
 
         void CheckLegacyPromotion(bool disconnect) {
@@ -455,6 +566,15 @@ Y_UNIT_TEST_SUITE(TabletState) {
             TEvStateStorage::TEvInfo::TFollowerIdHolder(1));
         ExpectPartialLookup({}, NKikimrProto::NODATA, Leader, {registered});
         ExpectPartialLookup({}, NKikimrProto::TIMEOUT, Leader, {registered});
+
+        // A second confirmed leader dies. The same lagging replica still names the first one.
+        const auto next = Runtime.AllocateEdgeActor();
+        ExpectPartialLookup(Follower(MissingFollowerId), NKikimrProto::OK, next);
+        auto watch = Runtime.GrabEdgeEventRethrow<TEvTablet::TEvTabletStateSubscribe>(next, TDuration::Seconds(5));
+        UNIT_ASSERT(watch);
+        UNIT_ASSERT(watch->Get()->Record.GetWatchFollowers());
+        SendWatchedState(watch, NKikimrTabletBase::TEvTabletStateUpdate::StateDead);
+        ExpectPartialLookup({}, NKikimrProto::TIMEOUT, Leader, {registered});
     }
 
     Y_UNIT_TEST_F(RecoveredPartialLeaderWakesQueuedRequest, TFollowerDiscovery) {
@@ -468,10 +588,9 @@ Y_UNIT_TEST_SUITE(TabletState) {
         auto lookup = BlockResolverLookups();
         SendResolve(Sender);
         Runtime.WaitFor("queued leader lookup", [&] { return !lookup.empty(); }, TDuration::Seconds(5));
+        SendWatchedState(watch, NKikimrTabletBase::TEvTabletStateUpdate::StateBooting);
         const auto userActor = Runtime.AllocateEdgeActor();
-        auto active = new TUpdate(TabletId, watch->Get()->Record.GetSeqNo(),
-            NKikimrTabletBase::TEvTabletStateUpdate::StateActive, userActor);
-        Runtime.Send(new IEventHandle(Resolver, reported, active, 0, watch->Cookie), 0, true);
+        SendWatchedState(watch, NKikimrTabletBase::TEvTabletStateUpdate::StateActive, userActor);
         const auto result = Runtime.GrabEdgeEventRethrow<TResult>(Sender, TDuration::Seconds(1));
         UNIT_ASSERT(result);
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->Tablet, reported);
@@ -485,9 +604,123 @@ Y_UNIT_TEST_SUITE(TabletState) {
         auto watch = Runtime.GrabEdgeEventRethrow<TEvTablet::TEvTabletStateSubscribe>(reported, TDuration::Seconds(5));
         UNIT_ASSERT(watch);
         UNIT_ASSERT(!watch->Get()->Record.GetWatchFollowers());
-        auto dead = new TUpdate(TabletId, watch->Get()->Record.GetSeqNo(), NKikimrTabletBase::TEvTabletStateUpdate::StateDead, {});
-        Runtime.Send(new IEventHandle(Resolver, reported, dead, 0, watch->Cookie), 0, true);
+        SendWatchedState(watch, NKikimrTabletBase::TEvTabletStateUpdate::StateDead);
         UNIT_ASSERT_VALUES_EQUAL(Resolve({})->Get()->Tablet, Leader);
+        // After another lookup drops the route, a minority may still name the dead actor.
+        ExpectPartialLookup(Follower(MissingFollowerId), NKikimrProto::TIMEOUT, {});
+        const TEvStateStorage::TEvInfo::TFollowerInfo registered(Runtime.AllocateEdgeActor(), Runtime.AllocateEdgeActor(),
+            TEvStateStorage::TEvInfo::TFollowerIdHolder(1));
+        ExpectPartialLookup({}, NKikimrProto::TIMEOUT, reported, {registered});
+    }
+
+    Y_UNIT_TEST_F(LeaderHistoryOverflowRequiresDirectConfirmation, TFollowerDiscovery) {
+        const auto last = FillDeadLeaderHistory();
+        auto lookup = BlockResolverLookups();
+        SendResolve(Sender);
+        Runtime.WaitFor("leader lookup", [&] { return !lookup.empty(); }, TDuration::Seconds(5));
+        lookup.Stop();
+        ReplyToLookup(lookup.front(), NKikimrProto::OK, last);
+        auto watch = Runtime.GrabEdgeEventRethrow<TEvTablet::TEvTabletStateSubscribe>(last, TDuration::Seconds(5));
+        UNIT_ASSERT(watch);
+        UNIT_ASSERT(!Runtime.GrabEdgeEventRethrow<TResult>(Sender, TDuration::MilliSeconds(1)));
+        SendWatchedState(watch, NKikimrTabletBase::TEvTabletStateUpdate::StateDead);
+        ExpectResolveError(Sender, TDuration::Seconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(Resolve({})->Get()->Tablet, Leader);
+    }
+
+    Y_UNIT_TEST_F(DelayedLookupAfterPromotedFollowerWatchReportsActorGone, TFollowerDiscovery) {
+        const auto follower = LaunchFollower(1);
+        auto subscribe = BlockFollowerSubscriptions({follower});
+        WaitForReadyFollower(follower);
+        Runtime.WaitFor("follower subscription", [&] { return !subscribe.empty(); }, TDuration::Seconds(5));
+        const auto cookie = subscribe.front()->Cookie;
+        ExpectLookupTimeout(Follower(MissingFollowerId));
+        PromoteFollower(follower);
+
+        auto lookup = BlockResolverInfo();
+        SendResolve(Sender);
+        Runtime.WaitFor("new leader from State Storage", [&] { return !lookup.empty(); }, TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(lookup.front()->Get()->Status, NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(lookup.front()->Get()->CurrentLeader, follower);
+
+        TWaitForFirstEvent<TEvTablet::TEvTabletDead> dead(Runtime, [&](const auto& ev) {
+            return ev->Sender == follower && ev->GetRecipientRewrite() == Sender;
+        });
+        Runtime.Send(new IEventHandle(follower, Sender, new TEvents::TEvPoisonPill()), 0, true);
+        dead.Wait(TDuration::Seconds(5));
+        TWaitForFirstEvent<TEvents::TEvUndelivered> gone(Runtime, [&](const auto& ev) {
+            return ev->Sender == follower && ev->GetRecipientRewrite() == Resolver && ev->Cookie == cookie &&
+                ev->Get()->SourceType == TEvTablet::TEvTabletStateSubscribe::EventType &&
+                ev->Get()->Reason == TEvents::TEvUndelivered::ReasonActorUnknown;
+        });
+        subscribe.Stop().Unblock();
+        gone.Wait(TDuration::Seconds(5));
+        lookup.Stop().Unblock();
+        ExpectResolveError(Sender, TDuration::Seconds(1));
+    }
+
+    Y_UNIT_TEST_F(PipeReportsDeadLeaderAfterQuorumWithdrawsWatch, TFollowerDiscovery) {
+        TBlockEvents<TEvTabletPipe::TEvConnect> connect(Runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == Leader;
+        });
+        auto client = Runtime.ConnectToPipe(TabletId, Sender, 0, {});
+        Runtime.WaitFor("connect to original leader", [&]{ return !connect.empty(); }, TDuration::Seconds(5));
+        ExpectPartialLookup(Follower(MissingFollowerId), NKikimrProto::NODATA, {});
+        TWaitForFirstEvent<TEvTabletResolver::TEvTabletProblem> invalidated(Runtime, [&](const auto& ev) {
+            return ev->Sender == client && ev->Get()->Actor == Leader &&
+                ev->Get()->Reason == TEvTabletResolver::TEvTabletProblem::EReason::ActorGone;
+        });
+        TWaitForFirstEvent<TUpdate> dead(Runtime, [&](const auto& ev) {
+            return ev->Sender == Leader && ev->GetRecipientRewrite() == Sender &&
+                ev->Get()->Record.GetState() == NKikimrTabletBase::TEvTabletStateUpdate::StateDead;
+        });
+        Runtime.Send(new IEventHandle(Leader, Sender, new TEvents::TEvPoisonPill()), 0, true);
+        dead.Wait(TDuration::Seconds(5));
+        connect.Stop().Unblock();
+        invalidated.Wait(TDuration::Seconds(5));
+        const TEvStateStorage::TEvInfo::TFollowerInfo registered(Runtime.AllocateEdgeActor(), Runtime.AllocateEdgeActor(),
+            TEvStateStorage::TEvInfo::TFollowerIdHolder(1));
+        ExpectPartialLookup({}, NKikimrProto::TIMEOUT, Leader, {registered});
+    }
+
+    Y_UNIT_TEST_F(WaitingLeaderRequestsFollowTheNextLookup, TFollowerDiscovery) {
+        FillDeadLeaderHistory();
+        auto lookups = BlockResolverLookups();
+        const auto first = Runtime.AllocateEdgeActor();
+        const auto second = Runtime.AllocateEdgeActor();
+        const auto a = Runtime.AllocateEdgeActor();
+        const auto b = Runtime.AllocateEdgeActor();
+        SendResolve(first);
+        Runtime.WaitFor("first lookup", [&] { return lookups.size() == 1; }, TDuration::Seconds(5));
+        ReplyToLookup(lookups.front(), NKikimrProto::OK, a);
+        UNIT_ASSERT(Runtime.GrabEdgeEventRethrow<TEvTablet::TEvTabletStateSubscribe>(a, TDuration::Seconds(1)));
+        SendResolve(second);
+        Runtime.WaitFor("replacement lookup", [&] { return lookups.size() == 2; }, TDuration::Seconds(5));
+        ReplyToLookup(lookups.back(), NKikimrProto::OK, b);
+        auto watch = Runtime.GrabEdgeEventRethrow<TEvTablet::TEvTabletStateSubscribe>(b, TDuration::Seconds(1));
+        UNIT_ASSERT(watch);
+        UNIT_ASSERT(!Runtime.GrabEdgeEventRethrow<TResult>(first, TDuration::MilliSeconds(1)));
+        SendWatchedState(watch, NKikimrTabletBase::TEvTabletStateUpdate::StateActive, Runtime.AllocateEdgeActor());
+        ExpectRoute(first, b);
+        ExpectRoute(second, b);
+    }
+
+    Y_UNIT_TEST_F(WaitingLeaderRequestRespectsLatestLookupTimeout, TFollowerDiscovery) {
+        FillDeadLeaderHistory();
+        auto lookups = BlockResolverLookups();
+        const auto candidate = Runtime.AllocateEdgeActor();
+        SendResolve(Sender);
+        Runtime.WaitFor("first lookup", [&] { return lookups.size() == 1; }, TDuration::Seconds(5));
+        ReplyToLookup(lookups.front(), NKikimrProto::OK, candidate);
+        auto watch = Runtime.GrabEdgeEventRethrow<TEvTablet::TEvTabletStateSubscribe>(candidate, TDuration::Seconds(1));
+        UNIT_ASSERT(watch);
+        const auto second = Runtime.AllocateEdgeActor();
+        SendResolve(second);
+        Runtime.WaitFor("replacement lookup", [&] { return lookups.size() == 2; }, TDuration::Seconds(5));
+        ReplyToLookup(lookups.back(), NKikimrProto::TIMEOUT, candidate);
+        ExpectResolveError(second, TDuration::Seconds(1));
+        SendWatchedState(watch, NKikimrTabletBase::TEvTabletStateUpdate::StateActive, Runtime.AllocateEdgeActor());
+        ExpectResolveError(Sender, TDuration::Seconds(1));
     }
 
     Y_UNIT_TEST_F(NoDataQuorumDoesNotTrustMinorityLeaderAnnouncements, TFollowerDiscovery) {
@@ -759,18 +992,12 @@ Y_UNIT_TEST_SUITE(TabletState) {
     }
 
     Y_UNIT_TEST_F(EvictedLookupWatchesFollowersUntilItCompletes, TFollowerDiscovery) {
-        auto config = MakeIntrusive<TTabletResolverConfig>();
-        config->TabletCacheLimit = 1;
-        Resolver = Runtime.Register(CreateTabletResolver(config));
-        Runtime.EnableScheduleForActor(Resolver);
-        UNIT_ASSERT_VALUES_EQUAL(Resolve({})->Get()->Tablet, Leader);
+        UseSingleEntryCache();
         auto lookup = BlockResolverInfo();
         const auto waiting = Runtime.AllocateEdgeActor();
         SendResolve(waiting, Follower(MissingFollowerId));
         Runtime.WaitFor("in-flight lookup", [&]{ return !lookup.empty(); }, TDuration::Seconds(5));
-        Runtime.Send(new IEventHandle(Resolver, Sender,
-            new TEvTabletResolver::TEvForward(TabletId + 1, nullptr)), 0, true);
-        ExpectResolveError(Sender, TDuration::Seconds(5));
+        EvictTablet();
 
         const auto follower = StartWatchedFollower(1);
         StopTabletAndWaitForResolver(follower);
@@ -1023,35 +1250,76 @@ Y_UNIT_TEST_SUITE(TabletState) {
     }
 
     Y_UNIT_TEST_F(LegacyFollowerRecoversAfterRoleHandshake, TFollowerDiscovery) {
-        auto announcements = BlockReadyAnnouncements();
-        const auto follower = LaunchFollower(1);
-        auto subscribe = BlockFollowerSubscriptions({follower});
-        CheckRegisteredFollower(follower);
-        DisconnectFollowerWatch(subscribe);
-
-        auto legacy = OmitTabletRole(follower);
-        TBlockEvents<TEvTabletPipe::TEvConnectResult> handshake(Runtime, [&](const auto& ev) {
-            return ev->GetRecipientRewrite() == Resolver && ev->Get()->Record.GetTabletId() == TabletId;
+        WithLegacyRoleHandshake(Follower(1), [&](TActorId follower, auto& lookup, auto& handshake) {
+            ReleaseLookupAndExpectPending(lookup, Sender);
+            handshake.Stop().Unblock();
+            ExpectRoute(Sender, follower);
         });
-        ResumeFollowerWatch(follower, subscribe);
-        Runtime.WaitFor("legacy follower role", [&] { return !handshake.empty(); }, TDuration::Seconds(5));
-        const auto& reply = handshake.front()->Get()->Record;
-        UNIT_ASSERT_VALUES_EQUAL(reply.GetStatus(), NKikimrProto::OK);
-        UNIT_ASSERT(!reply.GetLeader());
-        const auto server = ActorIdFromProto(reply.GetServerId());
-        TWaitForFirstEvent<TEvTabletPipe::TEvPeerClosed> closed(Runtime, [&](const auto& ev) {
-            return ev->Sender == Resolver && ev->GetRecipientRewrite() == server;
-        });
+    }
 
-        auto lookup = BlockResolverLookups();
-        SendResolve(Sender, Follower(1));
-        Runtime.WaitFor("lookup while confirming role", [&] { return !lookup.empty(); }, TDuration::Seconds(5));
-        UNIT_ASSERT(!Runtime.GrabEdgeEventRethrow<TResult>(Sender, TDuration::MilliSeconds(1)));
-        handshake.Stop().Unblock();
-        const auto result = Runtime.GrabEdgeEventRethrow<TResult>(Sender, TDuration::Seconds(1));
-        UNIT_ASSERT(result);
-        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Tablet, follower);
-        closed.Wait(TDuration::Seconds(1));
+    Y_UNIT_TEST_F(LegacyFollowerRoleHandshakeBeforeLookup, TFollowerDiscovery) {
+        WithLegacyRoleHandshake(Follower(1), [&](TActorId follower, auto& lookup, auto& handshake) {
+            handshake.Stop().Unblock();
+            ExpectRoute(Sender, follower);
+            lookup.Stop().Unblock();
+        });
+    }
+
+    Y_UNIT_TEST_F(LegacyFollowerSurvivesEvictionBeforeLookupReply, TFollowerDiscovery) {
+        CheckEvictedRoleHandshake(/*evictBeforeLookupReply=*/true);
+    }
+
+    Y_UNIT_TEST_F(LegacyFollowerSurvivesEvictionAfterLookupReply, TFollowerDiscovery) {
+        CheckEvictedRoleHandshake(/*evictBeforeLookupReply=*/false);
+    }
+
+    Y_UNIT_TEST_F(ForcedRemovalFinishesWaitingRoleChecks, TFollowerDiscovery) {
+        WithLegacyRoleHandshake(Follower(1), [&](TActorId, auto& lookup, auto& handshake) {
+            lookup.Unblock(1);
+            UNIT_ASSERT(!Runtime.GrabEdgeEventRethrow<TResult>(Sender, TDuration::MilliSeconds(1)));
+            const auto second = Runtime.AllocateEdgeActor();
+            SendResolve(second, Follower(1));
+            Runtime.WaitFor("second lookup", [&] { return !lookup.empty(); }, TDuration::Seconds(5));
+            ReleaseLookupAndExpectPending(lookup, second);
+            Runtime.Send(new IEventHandle(Resolver, Sender,
+                new TEvTabletResolver::TEvTabletProblem(TabletId, TActorId())), 0, true);
+            ExpectResolveError(Sender, TDuration::Seconds(1));
+            ExpectResolveError(second, TDuration::Seconds(1));
+            handshake.Stop().Unblock();
+        });
+        UNIT_ASSERT_VALUES_EQUAL(Resolve({})->Get()->Tablet, Leader);
+    }
+
+    Y_UNIT_TEST_F(LegacyFollowerRoleHandshakeTimesOut, TFollowerDiscovery) {
+        WithLegacyRoleHandshake(Follower(1), [&](TActorId, auto& lookup, auto& handshake) {
+            ReleaseLookupAndExpectPending(lookup, Sender);
+            ExpectResolveError(Sender, TDuration::Seconds(35));
+            handshake.Stop().Unblock();
+        });
+    }
+
+    Y_UNIT_TEST_F(ReadyFollowerServesRequestWaitingForAnotherRoleCheck, TFollowerDiscovery) {
+        TFlags flags;
+        flags.SetForceFollower(true);
+        WithLegacyRoleHandshake(flags, [&](TActorId, auto& lookup, auto& handshake) {
+            ReleaseLookupAndExpectPending(lookup, Sender);
+            const auto ready = StartFollower(2);
+            ExpectRoute(Sender, ready);
+            handshake.Stop().Unblock();
+        });
+    }
+
+    Y_UNIT_TEST_F(RegisteredFollowerServesRequestWaitingForAnotherRoleCheck, TFollowerDiscovery) {
+        TFlags flags;
+        flags.SetForceFollower(true);
+        WithLegacyRoleHandshake(flags, [&](TActorId, auto& lookup, auto& handshake) {
+            ReleaseLookupAndExpectPending(lookup, Sender);
+            auto announcements = BlockReadyAnnouncements();
+            const auto registered = LaunchFollower(2);
+            CheckRegisteredFollower(registered);
+            ExpectRoute(Sender, registered);
+            handshake.Stop().Unblock();
+        });
     }
 
     Y_UNIT_TEST_F(FormerLeaderIsIgnoredInStaleFollowerRegistration, TFollowerDiscovery) {

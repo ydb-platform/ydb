@@ -10,6 +10,7 @@ ENDIF()
 
 PEERDIR(
     library/cpp/retry
+    ydb/core/security/certificate_check/test_utils
     ydb/core/testlib/default
     ydb/library/testlib/service_mocks
 )

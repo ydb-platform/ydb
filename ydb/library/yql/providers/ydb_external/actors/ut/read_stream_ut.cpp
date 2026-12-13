@@ -75,7 +75,7 @@ Y_UNIT_TEST_SUITE(YdbExternalReadStream) {
         auto source = Source();
         source.SetTable("/Remote/a`b\\c");
         source.MutableColumns(0)->SetName("a`b\\c");
-        UNIT_ASSERT_VALUES_EQUAL(BuildReadQuery(source), "SELECT `a\\`b\\\\c` FROM `/Remote/a\\`b\\\\c`;");
+        UNIT_ASSERT_VALUES_EQUAL(BuildReadQuery(source), "SELECT `a``b\\\\c` FROM `/Remote/a``b\\\\c`;");
         source.SetTable(TString("/Remote/\0bad", 12));
         UNIT_ASSERT_EXCEPTION(ValidateSource(source), yexception);
     }

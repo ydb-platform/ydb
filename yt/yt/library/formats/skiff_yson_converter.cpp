@@ -86,8 +86,11 @@ void ValidateWireTypeForSimpleType(EWireType wireType, ESimpleLogicalValueType s
             break;
 
         case ESimpleLogicalValueType::Float:
-        case ESimpleLogicalValueType::Double:
             ValidateWireTypeIsOneOf(wireType, {EWireType::Float, EWireType::Double, EWireType::Yson32});
+            break;
+
+        case ESimpleLogicalValueType::Double:
+            ValidateWireTypeIsOneOf(wireType, {EWireType::Double, EWireType::Yson32});
             break;
 
         case ESimpleLogicalValueType::Boolean:
@@ -99,7 +102,13 @@ void ValidateWireTypeForSimpleType(EWireType wireType, ESimpleLogicalValueType s
         case ESimpleLogicalValueType::String:
             ValidateWireTypeIsOneOf(
                 wireType,
-                {EWireType::String32, EWireType::StringVar, EWireType::StringFixed, EWireType::Yson32});
+                {
+                    EWireType::String32,
+                    EWireType::StringVar,
+                    EWireType::Utf8Var,
+                    EWireType::StringFixed,
+                    EWireType::Yson32,
+                });
             break;
 
         case ESimpleLogicalValueType::Any:
@@ -122,6 +131,7 @@ void ValidateWireTypeForSimpleType(EWireType wireType, ESimpleLogicalValueType s
                     EWireType::Double,
                     EWireType::String32,
                     EWireType::StringVar,
+                    EWireType::Utf8Var,
                     EWireType::StringFixed,
                     EWireType::Yson32,
                 });

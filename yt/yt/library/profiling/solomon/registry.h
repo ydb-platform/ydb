@@ -124,6 +124,9 @@ public:
 
     void Configure(const TSolomonRegistryConfigPtr& config);
 
+    //! Requires exclusive access to the registry, including all collection workers.
+    void ReconfigureWindowSize(int newWindowSize);
+
     //! Returns whether hot sensors use the rseq fast path: rseq is enabled in config and the
     //! runtime safety probe passed.
     bool IsRseqEnabled() const;

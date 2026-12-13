@@ -395,6 +395,13 @@ public:
                 if (input.GetTypeCase() == NKqpProto::TKqpPhyConnection::kSequencer) {
                     addTable(input.GetSequencer().GetTable());
                 }
+
+                if (input.HasVectorSearch()) {
+                    const auto& vectorSearch = input.GetVectorSearch();
+                    addTable(vectorSearch.GetTable());
+                    addTable(vectorSearch.GetLevelTable());
+                    addTable(vectorSearch.GetPostingTable());
+                }
             }
 
             for (const auto& source : stage.GetSources()) {
@@ -423,10 +430,9 @@ public:
                 }
             }
 
-            auto fillFromSink = [&addTable](const auto& sink) {
-                YQL_ENSURE(sink.GetInternalSink().GetSettings().template Is<NKikimrKqp::TKqpTableSinkSettings>());
-                NKikimrKqp::TKqpTableSinkSettings settings;
-                YQL_ENSURE(sink.GetInternalSink().GetSettings().UnpackTo(&settings), "Failed to unpack settings");
+            auto fillFromSink = [&addTable](const NKqpProto::TKqpInternalSink& sink) {
+                YQL_ENSURE(sink.HasTableSinkSettings());
+                const auto& settings = sink.GetTableSinkSettings();
                 addTable(settings.GetTable());
                 for (const auto& index : settings.GetIndexes()) {
                     addTable(index.GetTable());
@@ -435,13 +441,13 @@ public:
 
             for (const auto& sink : stage.GetSinks()) {
                 if (sink.GetTypeCase() == NKqpProto::TKqpSink::kInternalSink) {
-                    fillFromSink(sink);
+                    fillFromSink(sink.GetInternalSink());
                 }
             }
 
             for (const auto& transform : stage.GetOutputTransforms()) {
                 if (transform.GetTypeCase() == NKqpProto::TKqpOutputTransform::kInternalSink) {
-                    fillFromSink(transform);
+                    fillFromSink(transform.GetInternalSink());
                 }
             }
         }

@@ -22,6 +22,8 @@
 
 #include <util/string/builder.h>
 
+#include <optional>
+
 namespace NKikimr::NReplication::NService {
 
 Y_UNIT_TEST_SUITE(ServiceCredentials) {
@@ -962,7 +964,7 @@ Y_UNIT_TEST_SUITE(Worker) {
             TActorId Worker;
         };
 
-        TEnv env;
+        TEnv env(true, ERuntimeMode::Simulated);
         auto& runtime = env.GetRuntime();
         const auto edge = env.GetSender();
 
@@ -994,6 +996,8 @@ Y_UNIT_TEST_SUITE(Worker) {
 
         auto report = runtime.GrabEdgeEventRethrow<TEvService::TEvSchemaChangeReport>(edge);
         UNIT_ASSERT(!report->Get()->Record.GetApplied());
+        NActors::TBlockEvents<TEvWorker::TEvSchemaChangeApplied> replacementApplied(runtime,
+            [&](const auto&) { return writerGeneration == 2; });
         auto release = MakeHolder<TEvService::TEvSchemaChangeResult>();
         release->Record.MutableSchema()->CopyFrom(schema);
         release->Record.SetOffset(42);
@@ -1001,6 +1005,8 @@ Y_UNIT_TEST_SUITE(Worker) {
 
         report = runtime.GrabEdgeEventRethrow<TEvService::TEvSchemaChangeReport>(edge);
         UNIT_ASSERT(report->Get()->Record.GetApplied());
+        runtime.WaitFor("replacement writer to apply the replayed release",
+            [&] { return !replacementApplied.empty(); }, TDuration::Seconds(30));
         UNIT_ASSERT_VALUES_EQUAL(writerGeneration, 2);
 
         auto applied = MakeHolder<TEvService::TEvSchemaChangeResult>();
@@ -1009,15 +1015,14 @@ Y_UNIT_TEST_SUITE(Worker) {
         applied->Record.SetApplied(true);
         runtime.Send(new IEventHandle(worker, edge, applied.Release()));
 
-        checkpoint = runtime.GrabEdgeEventRethrow<TEvWorker::TEvCommit>(edge);
+        UNIT_ASSERT(!runtime.GrabEdgeEvent<TEvWorker::TEvCommit>(edge, TDuration::Seconds(1)));
+        replacementApplied.Stop().Unblock();
+        checkpoint = runtime.GrabEdgeEventRethrow<TEvWorker::TEvCommit>(edge, TDuration::Seconds(30));
+        UNIT_ASSERT(checkpoint);
         UNIT_ASSERT_VALUES_EQUAL(checkpoint->Get()->Offset, 43);
         runtime.Send(new IEventHandle(worker, reader, new TEvWorker::TEvCommitResult(43)));
 
         report = runtime.GrabEdgeEventRethrow<TEvService::TEvSchemaChangeReport>(edge);
-        if (!report->Get()->Record.GetCompleted()) {
-            UNIT_ASSERT(report->Get()->Record.GetApplied());
-            report = runtime.GrabEdgeEventRethrow<TEvService::TEvSchemaChangeReport>(edge);
-        }
         UNIT_ASSERT(report->Get()->Record.GetCompleted());
 
         // Recreate only the reader after the post-schema checkpoint is
@@ -1865,19 +1870,26 @@ public:
         UNIT_ASSERT_C(reports.empty(), "Repeated or older heartbeat must not be forwarded");
     }
 
-    void AssignTxId(ui64 step) {
+    void AssignTxId(ui64 step, std::optional<ui64> beginStep = std::nullopt) {
         auto result = MakeHolder<TEvService::TEvTxIdResult>(42, 1);
         auto* assignment = result->Record.AddVersionTxIds();
         TRowVersion(step, 0).ToProto(assignment->MutableVersion());
+        if (beginStep) {
+            TRowVersion(*beginStep, 0).ToProto(assignment->MutableBegin());
+        }
         assignment->SetTxId(step + 1000);
         Runtime.Send(new IEventHandle(Service, Controller, result.Release()), 0, true);
+    }
+
+    void RequestTxId(const TActorId& actor, ui64 step) {
+        Runtime.Send(new IEventHandle(Service, actor,
+            new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(step, 0)})), 0, true);
     }
 
     void CheckTxId(const TActorId& actor, ui64 step, ui64 assignedStep, bool cached, TStringBuf reason) {
         UNIT_ASSERT(TxIdRequests.empty());
         UNIT_ASSERT(TxIdResults.empty());
-        Runtime.Send(new IEventHandle(Service, actor,
-            new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(step, 0)})), 0, true);
+        RequestTxId(actor, step);
         Runtime.WaitFor("tx-id response or controller request", [&] {
             return !TxIdRequests.empty() || !TxIdResults.empty();
         }, TDuration::Seconds(30));
@@ -1898,6 +1910,31 @@ public:
         TxIdResults.clear();
         TxIdRequests.clear();
     }
+
+    void CheckTxIdResults(const THashMap<TActorId, ui64>& assignedSteps) {
+        Runtime.WaitFor("tx-id results", [&] {
+            return TxIdResults.size() == assignedSteps.size();
+        }, TDuration::Seconds(30));
+        for (const auto& ev : TxIdResults) {
+            const auto& record = ev->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL(record.VersionTxIdsSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(TRowVersion::FromProto(record.GetVersionTxIds(0).GetVersion()),
+                TRowVersion(assignedSteps.at(ev->GetRecipientRewrite()), 0));
+        }
+        TxIdResults.clear();
+    }
+
+    void CheckTxIdRequest(ui64 step) {
+        Runtime.WaitFor("tx-id response or controller request", [&] {
+            return !TxIdRequests.empty() || !TxIdResults.empty();
+        }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(TxIdResults.size(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(TxIdRequests.size(), 1);
+        const auto& record = TxIdRequests.front()->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(record.VersionsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(TRowVersion::FromProto(record.GetVersions(0)), TRowVersion(step, 0));
+        TxIdRequests.clear();
+    }
 };
 
 void CheckStoppedWorker(bool gone) {
@@ -1907,8 +1944,8 @@ void CheckStoppedWorker(bool gone) {
     fixture.Heartbeat(first, 100);
     fixture.Heartbeat(second, 100);
     fixture.Stop(1, gone);
-    fixture.AssignTxId(150);
-    fixture.Heartbeat(second, 110);
+    fixture.AssignTxId(150, 100);
+    fixture.Heartbeat(second, 150);
     // The remaining worker supplies the whole heartbeat quorum, allowing the
     // service to evict this assignment and ask the controller for it again.
     fixture.CheckTxId(second, 140, 150, false,
@@ -1919,12 +1956,12 @@ void CheckRecreatedWorkerWaitsForHeartbeat(bool gone) {
     TServiceFixture fixture;
     const auto first = fixture.Add(1);
     const auto second = fixture.Add(2);
-    fixture.Heartbeat(first, 100);
+    fixture.Heartbeat(first, 200);
     fixture.Heartbeat(second, 100);
     fixture.Stop(1, gone);
     UNIT_ASSERT_VALUES_UNEQUAL(fixture.Add(1), first);
-    fixture.AssignTxId(150);
-    fixture.Heartbeat(second, 110);
+    fixture.AssignTxId(150, 100);
+    fixture.Heartbeat(second, 160);
     // The replacement has not sent a heartbeat yet. Its predecessor must not
     // satisfy the quorum and enable eviction on the other worker's heartbeat.
     fixture.CheckTxId(second, 140, 150, true,
@@ -1938,13 +1975,13 @@ void CheckRecreatedWorker(bool gone) {
     fixture.Stop(1, gone);
     const auto replacement = fixture.Add(1);
     UNIT_ASSERT_VALUES_UNEQUAL(replacement, first);
-    fixture.AssignTxId(150);
+    fixture.AssignTxId(150, 100);
     fixture.Heartbeat(replacement, 200);
     // Only the replacement's heartbeat may affect eviction. A newly added
     // worker probes the assignment without having reported any progress yet.
     const auto probe = fixture.Add(2);
-    fixture.CheckTxId(probe, 140, 150, true,
-        "Previous incarnation's heartbeat evicted a cached tx-id assignment");
+    fixture.CheckTxId(probe, 140, 150, false,
+        "Previous incarnation's heartbeat kept a passed tx-id assignment cached");
 }
 
 } // anonymous namespace
@@ -1984,10 +2021,10 @@ Y_UNIT_TEST_SUITE(ReplicationServiceSession) {
             UNIT_ASSERT_VALUES_UNEQUAL(replacement, actor);
             actor = replacement;
             const ui64 boundary = 100 * i + 50;
-            fixture.AssignTxId(boundary);
+            fixture.AssignTxId(boundary, boundary - 50);
             fixture.Heartbeat(actor, 100 * (i + 1));
             const auto probe = fixture.Add(2);
-            fixture.CheckTxId(probe, boundary - 10, boundary, true,
+            fixture.CheckTxId(probe, boundary - 10, boundary, false,
                 "Repeated worker replacement retains an old heartbeat");
             fixture.Stop(2);
         }
@@ -2000,10 +2037,10 @@ Y_UNIT_TEST_SUITE(ReplicationServiceSession) {
         fixture.Heartbeat(actor, 200);
         fixture.CheckIgnoredHeartbeat(actor, 200);
         fixture.CheckIgnoredHeartbeat(actor, 150);
-        fixture.AssignTxId(150);
+        fixture.AssignTxId(150, 100);
         fixture.Heartbeat(actor, 210);
         const auto probe = fixture.Add(2);
-        fixture.CheckTxId(probe, 140, 150, true,
+        fixture.CheckTxId(probe, 140, 150, false,
             "A repeated or older heartbeat changed tx-id cache eviction");
     }
 
@@ -2015,10 +2052,97 @@ Y_UNIT_TEST_SUITE(ReplicationServiceSession) {
         UNIT_ASSERT_VALUES_UNEQUAL(first, second);
         fixture.Stop(1, true);
         const auto third = fixture.Add(1);
-        fixture.AssignTxId(150);
-        fixture.Heartbeat(third, 100);
+        fixture.AssignTxId(150, 100);
+        fixture.Heartbeat(third, 150);
         fixture.CheckTxId(third, 140, 150, false,
             "Stopping before the first heartbeat corrupted subsequent heartbeat quorum");
+    }
+
+    Y_UNIT_TEST(ShouldKeepEarlierVersionWaitingWhenLaterIntervalIsAssignedFirst) {
+        // given
+        TServiceFixture fixture;
+        const auto ahead = fixture.Add(1);
+        const auto behind = fixture.Add(2);
+        fixture.CheckTxId(ahead, 75, 80, false, "The later interval must be requested from the controller");
+        fixture.CheckTxId(behind, 25, 30, false, "The earlier interval must be requested from the controller");
+        fixture.AssignTxId(80, 70);
+
+        // when
+        fixture.AssignTxId(30, 20);
+
+        // then
+        fixture.CheckTxIdResults({{ahead, 80}, {behind, 30}});
+    }
+
+    Y_UNIT_TEST(ShouldRequestControllerWhenCachedIntervalStartsAfterVersion) {
+        // given
+        TServiceFixture fixture;
+        const auto worker = fixture.Add(1);
+        fixture.CheckTxId(worker, 75, 80, false, "The interval must be requested from the controller");
+        fixture.AssignTxId(80, 70);
+        fixture.CheckTxIdResults({{worker, 80}});
+
+        // when
+        fixture.RequestTxId(worker, 65);
+
+        // then
+        fixture.CheckTxIdRequest(65);
+    }
+
+    Y_UNIT_TEST(ShouldEvictIntervalWhenHeartbeatReachesItsEnd) {
+        // given
+        TServiceFixture fixture;
+        const auto worker = fixture.Add(1);
+        fixture.AssignTxId(100, 0);
+
+        // when
+        fixture.Heartbeat(worker, 100);
+
+        // then
+        fixture.CheckTxId(worker, 90, 100, false, "A passed interval must be evicted from the tx-id cache");
+    }
+
+    Y_UNIT_TEST(ShouldKeepIntervalWhenHeartbeatIsInsideIt) {
+        // given
+        TServiceFixture fixture;
+        const auto worker = fixture.Add(1);
+        fixture.AssignTxId(200, 100);
+
+        // when
+        fixture.Heartbeat(worker, 150);
+
+        // then
+        fixture.CheckTxId(worker, 160, 200, true, "An interval ahead of the heartbeat must stay in the tx-id cache");
+    }
+
+    Y_UNIT_TEST(ShouldRequestControllerWhenCachedIntervalHasNoBegin) {
+        // given
+        TServiceFixture fixture;
+        const auto worker = fixture.Add(1);
+        fixture.AssignTxId(200);
+
+        // when
+        fixture.RequestTxId(worker, 160);
+
+        // then
+        fixture.CheckTxIdRequest(160);
+    }
+
+    Y_UNIT_TEST(ShouldEvictOldestIntervalWhenHeartbeatStallsAndTxIdCacheIsFull) {
+        // given
+        TServiceFixture fixture;
+        const auto worker = fixture.Add(1);
+        fixture.Heartbeat(worker, 100);
+        const ui64 lastStep = 100 * (MaxCachedTxIdsPerSession + 2);
+
+        // when
+        for (ui64 step = 200; step <= lastStep; step += 100) {
+            fixture.AssignTxId(step, step - 100);
+        }
+
+        // then
+        fixture.CheckTxId(worker, 150, 200, false, "The oldest interval must leave a full tx-id cache");
+        fixture.CheckTxId(worker, lastStep - 50, lastStep, true, "The newest interval must stay in the tx-id cache");
     }
 }
 

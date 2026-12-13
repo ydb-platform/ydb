@@ -8,6 +8,7 @@ ELSE()
 ENDIF()
 
 PEERDIR(
+    contrib/libs/grpc
     ydb/public/sdk/cpp/src/client/extension_common
     ydb/public/sdk/cpp/src/client/table
 )

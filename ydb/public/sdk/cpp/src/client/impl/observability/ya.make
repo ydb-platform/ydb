@@ -2,6 +2,7 @@ LIBRARY()
 
 SRCS(
     metric_buffer.cpp
+    metric_exporter.cpp
     metrics.cpp
     observation.cpp
     span.cpp

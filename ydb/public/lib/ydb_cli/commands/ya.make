@@ -57,6 +57,7 @@ PEERDIR(
     ydb/library/arrow_inference
     ydb/library/backup
     ydb/library/formats/arrow/csv/table
+    ydb/library/sql_identifier
     ydb/library/workload
     ydb/library/yaml_config/public
     ydb/library/yverify_stream

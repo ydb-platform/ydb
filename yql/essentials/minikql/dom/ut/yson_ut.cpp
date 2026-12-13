@@ -28,7 +28,7 @@ Y_UNIT_TEST(TestValidate) {
 
 Y_UNIT_TEST(TestSerializeJsonNanInf) {
     NMiniKQL::TScopedAlloc alloc(__LOCATION__);
-    NMiniKQL::TMemoryUsageInfo memInfo("Memory");
+    NMiniKQL::TMemoryUsageHolder memInfo("Memory");
     NMiniKQL::THolderFactory holderFactory(alloc.Ref(), memInfo, /*functionRegistry=*/nullptr);
     NMiniKQL::TDefaultValueBuilder builder(holderFactory);
 

@@ -119,7 +119,11 @@ public:
         , CompileAction(compileAction)
         // Drawn once per actor: fallback retries rebuild the config from this value.
         , EnableNewRBO(ShouldUseNewRBO(tableServiceConfig, queryId))
-        , EnableFallbackToYqlOptimizer(tableServiceConfig.GetEnableFallbackToYqlOptimizer())
+        // Detailed fallback policies require a retry with the legacy optimizer.
+        , EnableFallbackToYqlOptimizer(tableServiceConfig.GetEnableFallbackToYqlOptimizer()
+            || tableServiceConfig.GetEnableFallbackOnDML()
+            || tableServiceConfig.GetEnableFallbackOnMultipleStatements()
+            || tableServiceConfig.GetEnableFallbackOnRowTables())
         , UsePessimisticLocks(usePessimisticLocks)
     {
         Config = BuildConfiguration(tableServiceConfig);
@@ -432,7 +436,7 @@ private:
         // Retain the session's temporary-table snapshot for compilation retries.
         KqpHost = CreateKqpHost(Gateway, TString(QueryId.Cluster()), TString(QueryId.Database()), Config, ModuleResolverState->ModuleResolver,
             FederatedQuerySetup, UserToken, GUCSettings, QueryServiceConfig, ApplicationName, AppData(ctx)->FunctionRegistry,
-            false, false, TempTablesState, nullptr, SplitCtx.get(), UserRequestContext, UsePessimisticLocks);
+            false, QueryId.Settings().IsInternalCall, TempTablesState, nullptr, SplitCtx.get(), UserRequestContext, UsePessimisticLocks);
 
         IKqpHost::TPrepareSettings prepareSettings;
         prepareSettings.DocumentApiRestricted = QueryId.Settings().DocumentApiRestricted;
@@ -525,7 +529,7 @@ private:
         ReplayMessage = std::move(message);
     }
 
-    void Reply() {
+    void Reply(std::optional<TString> preCboSnapshot = std::nullopt) {
         Y_ENSURE(KqpCompileResult);
         YDB_LOG_DEBUG("Send response",
             {"self", SelfId()},
@@ -538,6 +542,7 @@ private:
             KqpCompileResult->ReplayMessageUserView = std::move(*ReplayMessageUserView);
         }
         auto responseEv = MakeHolder<TEvKqp::TEvCompileResponse>(KqpCompileResult);
+        responseEv->PreCboSnapshot = std::move(preCboSnapshot);
 
         responseEv->ReplayMessage = std::move(ReplayMessage);
         ReplayMessage = std::nullopt;
@@ -615,6 +620,9 @@ private:
         }
 
         auto kqpResult = std::move(AsyncCompileResult->GetResult());
+        // Native frontend fallback can switch optimizers during asynchronous
+        // preparation, after the initial Prepare call has returned.
+        EnableNewRBO = Config->GetEnableNewRBO();
         auto status = GetYdbStatus(kqpResult);
         auto meta = CollectMeta();
 
@@ -681,7 +689,7 @@ private:
             Counters->ReportCompileError(DbCounters);
         }
 
-        Reply();
+        Reply(std::move(kqpResult.PreCboSnapshot));
     }
 
     void HandleTimeout() {

@@ -8,7 +8,7 @@
 namespace NKikimr::NBackup {
 
 // Tries to combine a set of regexps into one regexp that matches a string when at least one of inputs matches.
-// When it is impossible, retuns a set of separate regexps for every nonempty input.
+// When combination is unsafe or fails, returns separate regexps for every nonempty input.
 // Throws when one of regexps is invalid.
 std::vector<TRegExMatch> CombineRegexps(const google::protobuf::RepeatedPtrField<TString>& regexps);
 

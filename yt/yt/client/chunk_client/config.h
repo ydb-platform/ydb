@@ -353,6 +353,11 @@ struct TReplicationWriterConfig
 
     NRpc::TRetryingChannelConfigPtr NodeChannel;
 
+    bool RetryOnTransportTimeout;
+
+    //! Retries of transport timeouts for RPCs that are safe to replay; used if #RetryOnTransportTimeout is set.
+    NRpc::TRetryingChannelConfigPtr TransportTimeoutNodeChannel;
+
     int UploadReplicationFactor;
 
     int MinUploadReplicationFactor;

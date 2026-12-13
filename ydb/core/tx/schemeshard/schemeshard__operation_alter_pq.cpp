@@ -764,6 +764,14 @@ public:
             return result;
         }
 
+        if (cdcTopic && alter.MergeSize() && tabletConfig.GetSplitByPartitionKey()
+            && context.SS->CdcStreams.at(streamPath.Base()->PathId)->SchemaChanges)
+        {
+            result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                "Partitions of a key range CDC topic with schema changes cannot be merged");
+            return result;
+        }
+
         const auto& oldPartition = tabletConfig.GetPartitionConfig();
         const auto& newPartition = newTabletConfig.GetPartitionConfig();
         const bool stopped = !oldPartition.HasMirrorFrom() && !newPartition.HasMirrorFrom();
@@ -801,8 +809,7 @@ public:
                 return result;
             }
 
-            const bool partitionHeartbeats = stream->ResolvedTimestamps != TDuration::Zero()
-                && stream->HeartbeatMode != NKikimrSchemeOp::ECdcStreamHeartbeatModeAggregated;
+            const bool partitionHeartbeats = stream->ResolvedTimestamps != TDuration::Zero();
             if (attachCdcTopic && (partitionHeartbeats || stream->SchemaChanges)) {
                 result->SetError(NKikimrScheme::StatusPreconditionFailed,
                     "Managed CDC attachment does not support partition heartbeats or schema changes");

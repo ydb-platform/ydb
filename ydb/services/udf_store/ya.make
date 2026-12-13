@@ -28,6 +28,7 @@ PEERDIR(
     ydb/library/aclib
     ydb/library/actors/core
     ydb/library/services
+    ydb/library/sql_identifier
     ydb/library/table_creator
     ydb/public/api/protos
     ydb/public/lib/udf/manifest

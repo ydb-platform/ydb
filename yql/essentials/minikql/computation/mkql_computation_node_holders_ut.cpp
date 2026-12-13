@@ -17,7 +17,7 @@ struct TSetup {
     TScopedAlloc Alloc;
     TTypeEnvironment TypeEnv;
     TTypeBuilder TypeBuilder;
-    TMemoryUsageInfo MemUsage;
+    TMemoryUsageHolder MemUsage;
     THolderFactory HolderFactory;
 };
 

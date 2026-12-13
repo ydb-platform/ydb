@@ -4,6 +4,7 @@
 #include <ydb/core/kqp/runtime/common/kqp_compute_context.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/mind/tenant_node_enumeration.h>
+#include <ydb/core/sys_view/common/common.h>
 #include <ydb/core/sys_view/common/utils.h>
 #include <ydb/core/sys_view/service/sysview_service.h>
 #include <ydb/core/base/appdata.h>
@@ -24,7 +25,7 @@ namespace NKikimr {
 namespace NSysView {
 
 template <typename TDerived>
-class TScanActorBase : public TActorBootstrapped<TDerived> {
+class TScanActorBase : public TActorBootstrapped<TDerived>, public TSystemViewScanMode {
 public:
     using TBase = TActorBootstrapped<TDerived>;
 
@@ -54,6 +55,19 @@ public:
     }
 
 protected:
+    // Views with access or database checks must run them before reporting an empty result.
+    virtual void OnEmptyScan() {
+        ReplyEmptyAndDie();
+    }
+
+    bool FinishIfEmpty() {
+        if (!IsEmptyScan()) {
+            return false;
+        }
+        ReplyEmptyAndDie();
+        return true;
+    }
+
     void SendThroughPipeCache(IEventBase* ev, ui64 tabletId) {
         DoPipeCacheUnlink = true;
         TBase::Send(MakePipePerNodeCacheID(false), new TEvPipeCache::TEvForward(ev, tabletId, true),
@@ -308,6 +322,11 @@ private:
 
         DatabaseOwner = entry.Self->Info.GetOwner();
         Y_ABORT_UNLESS(entry.Self->Info.GetOwner() == entry.SecurityObject->GetOwnerSID());
+
+        if (IsEmptyScan()) {
+            OnEmptyScan();
+            return;
+        }
 
         TBase::Register(CreateTenantNodeEnumerationLookup(TBase::SelfId(), TenantName));
         TBase::Become(&TDerived::StateLookup);

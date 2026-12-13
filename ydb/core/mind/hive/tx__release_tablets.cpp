@@ -66,6 +66,7 @@ public:
                 if (Self->PendingCreateTablets.count({tablet->Owner.first, tablet->Owner.second}) > 0) {
                     NeedToProcessPendingOperations = true;
                 }
+                Self->CancelForcedReassigns(*tablet, SideEffects);
                 Self->DeleteTablet(tablet->Id);
 
                 ui64 uniqPart = UniqPartFromTabletID(tabletId);

@@ -17,7 +17,7 @@
 ]
 ```
 
-Despite the fact that the `age` field in the first object is of the `Number` type (`"age": 21`) and in the second object its type is `String` (`"age": "twenty years old"`), this is a fully valid JSON object.
+Despite the fact that the `age` field in the first object is of the `Number` type (`"age": 30`) and in the second object its type is `String` (`"age": "twenty years old"`), this is a fully valid JSON object.
 
 To work with JSON, YQL implements a subset of the [SQL support for JavaScript Object Notation (JSON)](https://www.iso.org/standard/67367.html) standard, which is part of the common ANSI SQL standard.
 
@@ -69,7 +69,7 @@ In this query:
 | Unary operations | `- 1` |
 | Binary operations | `(12 * 3) % 4 + 8` |
 | Accessing a variable | `$variable` |
-| Logical operations | `(1 > 2) &#124;&#124; (3 <= 4) && ("string" == "another")&#124; |
+| Logical operations | `(1 > 2) &#124;&#124; (3 <= 4) && ("string" == "another")` |
 | Matching a regular expression | `$.name like_regex "^[A-Za-z]+$"` |
 | Checking the string prefix | `$.name starts with "Bobbie"` |
 | Checking if a path exists | `exists ($.profile.name)` |
@@ -454,18 +454,18 @@ Let's take a JSON document as an example
 
 and analyze the steps for executing the `lax $.left < $.right` query:
 
-1. Auto unpacking of arrays in the left and right arguments. As a result, the left argument is the sequence `1, 2` and the right argument is `4, "Iranos"`
+1. Auto unpacking of arrays in the left and right arguments. As a result, the left argument is the sequence `1, 2` and the right argument is `4, "Inaros"`
 2. Let's take the pair `(1, 4)`. The comparison is successful as `1 < 4` is true. Set the flag `FOUND`
 3. Since the query is executed in `lax` mode and the `FOUND` flag is set, we aren't analyzing any more pairs.
 4. Since we have the `FOUND` flag set, the operator returns true.
 
 Let's take the same query in a different execution mode: `strict $.left < $.right`:
 
-1. Auto unpacking of arrays in the left and right arguments. As a result, the left argument is the sequence `1, 2` and the right argument is `4, "Iranos"`
+1. Auto unpacking of arrays in the left and right arguments. As a result, the left argument is the sequence `1, 2` and the right argument is `4, "Inaros"`
 2. Let's take the pair `(1, 4)`. The comparison is successful as `1 < 4` is true. Set the flag `FOUND`
 3. Let's take the pair `(2, 4)`. The comparison is successful as `2 < 4` is true. Set the flag `FOUND`
-4. Let's take the pair `(1, "Iranos")`. The comparison fails as a number can't be compared with a string. Set the flag `ERROR`
-5. Let's take the pair `(2, "Iranos")`. The comparison fails as a number can't be compared with a string. Set the flag `ERROR`
+4. Let's take the pair `(1, "Inaros")`. The comparison fails as a number can't be compared with a string. Set the flag `ERROR`
+5. Let's take the pair `(2, "Inaros")`. The comparison fails as a number can't be compared with a string. Set the flag `ERROR`
 6. Since we have the `ERROR` flag set, the operator returns `null`
 
 ### Predicates

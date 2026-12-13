@@ -113,7 +113,11 @@ public:
     };
 
     grpc::Status ListDirectory(grpc::ServerContext* context, const Ydb::Scheme::ListDirectoryRequest* request, Ydb::Scheme::ListDirectoryResponse* response) {
-        CheckClientMetadata(context, "x-ydb-database", ExpectedDatabase);
+        if (ExpectedDatabase) {
+            CheckClientMetadata(context, "x-ydb-database", ExpectedDatabase);
+        } else {
+            CheckNoClientMetadata(context, "x-ydb-database");
+        }
         if (Token) {
             CheckClientMetadata(context, "x-ydb-auth-ticket", Token);
         } else {
@@ -511,7 +515,7 @@ public:
         return output;
     }
 
-    TString RunCliWithInput(TList<TString> args, const TString& input, const THashMap<TString, TString>& env = {}, const TString& profileFileContent = {}) {
+    TString RunCliWithInput(TList<TString> args, const TString& input, const THashMap<TString, TString>& env = {}, const TString& profileFileContent = {}, TString* stderrOutput = nullptr) {
         ClearFailures();
 
         if (profileFileContent) {
@@ -526,7 +530,8 @@ public:
             true,
             false,
             GetEndEnv(env),
-            ExpectedExitCode
+            ExpectedExitCode,
+            stderrOutput
         );
         CheckExpectations();
         // reset

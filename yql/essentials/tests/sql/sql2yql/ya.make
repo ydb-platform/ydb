@@ -31,6 +31,8 @@ ENDIF()
         contrib/libs/protobuf/python
     )
     DATA(
+        arcadia/yql/essentials/data/language/features.json
+        arcadia/yql/essentials/data/language/langver.json
         arcadia/yql/essentials/tests/sql/suites
     )
     INCLUDE(${ARCADIA_ROOT}/yql/essentials/cfg/configs.inc)

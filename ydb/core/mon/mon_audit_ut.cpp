@@ -95,6 +95,10 @@ public:
         return *HttpClient;
     }
 
+    ui16 GetMonPort() const {
+        return MonPort;
+    }
+
     std::string GetAuditLine(const TString& reason) const {
         std::string line;
         UNIT_ASSERT_C(WaitAndFindAuditLine(*AuditLogLines, reason.c_str(), line),
@@ -127,6 +131,19 @@ private:
 } // namespace
 
 Y_UNIT_TEST_SUITE(MonitoringAudit) {
+    Y_UNIT_TEST(GrpcAuditPreservesIPv6SocketAddress) {
+        THttpMonAuditTestEnv env;
+        TKeepAliveHttpClient httpClient("::1", env.GetMonPort());
+
+        TStringStream responseStream;
+        const auto status = httpClient.DoGet("/trace", &responseStream, env.MakeAuthHeaders());
+        UNIT_ASSERT_VALUES_EQUAL(status, HTTP_OK);
+
+        const auto line = env.GetAuditLine("operation=request auth and check internal request");
+        UNIT_ASSERT_STRING_CONTAINS(line, "component=grpc-proxy");
+        UNIT_ASSERT_STRING_CONTAINS(line, "remote_address=::1,");
+    }
+
     Y_UNIT_TEST(AuditLogContainsSubjectAndSanitizedToken) {
         THttpMonAuditTestEnv env;
 

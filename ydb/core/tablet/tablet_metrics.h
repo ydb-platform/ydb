@@ -40,9 +40,52 @@ using TTabletIopsRawValue = std::unordered_map<std::pair<TChannel, TGroupId>, ui
 
 constexpr TTimeBase<TInstant>::TValue DurationPer15Seconds = DurationPerSecond * 15;
 
+// Total CPU is the sum of independently smoothed keyed and keyless usage.
+class TCpuUsage {
+public:
+    // Usage without an explicit category is counted as keyless.
+    void Increment(i64 value, TInstant now = TInstant::Now()) {
+        Increment(value, false, now);
+    }
+
+    void Increment(i64 value, bool withKeys, TInstant now) {
+        WithKeys.Increment(withKeys ? value : 0, now);
+        WithoutKeys.Increment(withKeys ? 0 : value, now);
+    }
+
+    void Set(ui64 value, TInstant now = TInstant::Now()) {
+        WithKeys.Set(0, now);
+        WithoutKeys.Set(value, now);
+    }
+
+    ui64 GetValue() const {
+        return GetValueWithKeys() + GetValueWithoutKeys();
+    }
+
+    ui64 GetValueWithKeys() const {
+        return WithKeys.GetValue();
+    }
+
+    ui64 GetValueWithoutKeys() const {
+        return WithoutKeys.GetValue();
+    }
+
+    bool IsValueReady() const {
+        return WithKeys.IsValueReady() || WithoutKeys.IsValueReady();
+    }
+
+    bool IsValueObsolete(TInstant now = TInstant::Now()) const {
+        return WithKeys.IsValueObsolete(now) && WithoutKeys.IsValueObsolete(now);
+    }
+
+private:
+    TDecayingAverageValue<ui64, DurationPer15Seconds, DurationPerSecond> WithKeys;
+    TDecayingAverageValue<ui64, DurationPer15Seconds, DurationPerSecond> WithoutKeys;
+};
+
 class TResourceMetricsValues {
 public:
-    TDecayingAverageValue<ui64, DurationPer15Seconds, DurationPerSecond> CPU;
+    TCpuUsage CPU;
     TGaugeValue<ui64> Memory;
     TDecayingAverageValue<ui64, DurationPer15Seconds, DurationPerSecond> Network;
     TGaugeValue<ui64> StorageSystem;

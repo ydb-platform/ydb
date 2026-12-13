@@ -6,6 +6,7 @@
 #include "kqp_rbo_statistics.h"
 
 #include <cstddef>
+#include <functional>
 #include <iterator>
 #include <memory>
 #include <ranges>
@@ -500,6 +501,7 @@ private:
     friend class TOpReplicate;
     friend class TOpRoot;
     friend class TLogicalCopyContext;
+    friend class TPlanSnapshotAccess;
 
     TReplicate(TIntrusivePtr<IOperator> input, TPositionHandle pos, TInfoUnitRegistry& registry);
     TIntrusivePtr<IOperator> Input_;
@@ -556,6 +558,7 @@ public:
 private:
     friend class TReplicate;
     friend class TLogicalCopyContext;
+    friend class TPlanSnapshotAccess;
 
     TOpReplicate(TIntrusivePtr<TReplicate> input, ui32 index);
     void RefreshBindings();
@@ -604,12 +607,45 @@ public:
     // extractor settings).
     // Leading key columns of a table pinned by the read predicate to a set of points. A lookup join
     // uses the points as a constant prefix of its lookup keys.
+    // The points are built on demand by the range extractor, so that only the table a lookup join picks pays for it.
     struct TPointPrefix {
-        TString Table;                // path of the main table or of an index implementation table
-        TExprNode::TPtr Points;
+        struct TPoints {
+            TExprNode::TPtr List;
+            const TStructExprType* ItemType = nullptr;
+            TMaybe<size_t> ExpectedMaxPoints;
+        };
+
+        // Nullopt if the extractor does not pin the prefix columns.
+        using TPointsBuilder = std::function<std::optional<TPoints>(TExprContext&, NYql::TTypeAnnotationContext&)>;
+        struct TLazyPoints {
+            TPointsBuilder Builder;
+            std::optional<std::optional<TPoints>> Result;
+        };
+
+        TString Table;                      // path of the main table or of an index implementation table
+        TExprNode::TPtr Points;             // set when the points are built eagerly, otherwise see GetPoints
         const TStructExprType* PointsItemType = nullptr;
-        TVector<TString> Columns;     // physical key columns pinned by the points
-        TMaybe<size_t> ExpectedMaxPoints;
+        TVector<TString> Columns;           // physical key columns pinned by the points
+        TMaybe<size_t> ExpectedMaxPoints;   // Predicted from the read predicate while the points are not built
+        std::shared_ptr<TLazyPoints> Lazy;  // Shared by copies of the prefix, so the points are built once
+        TExprNode::TPtr Predicate;          // The predicate the lazy points are built from
+
+        bool HasPoints() const {
+            return (Points && PointsItemType) || Lazy;
+        }
+
+        std::optional<TPoints> GetPoints(TExprContext& ctx, NYql::TTypeAnnotationContext& typeCtx) const {
+            if (Points) {
+                return TPoints{Points, PointsItemType, ExpectedMaxPoints};
+            }
+            if (!Lazy) {
+                return std::nullopt;
+            }
+            if (!Lazy->Result) {
+                Lazy->Result = Lazy->Builder(ctx, typeCtx);
+            }
+            return *Lazy->Result;
+        }
     };
 
     struct TRangeInfo {
@@ -1093,6 +1129,21 @@ public:
     TOpJoin(TIntrusivePtr<IOperator> leftArg, TIntrusivePtr<IOperator> rightArg, TPositionHandle pos, TString joinKind,
             TJoinIUs joinKeys, const TVector<TExpression>& joinFilters);
 
+    // A LeftMark join keeps every left row and adds markOutput, the three-valued result of IN as an Optional<Bool>:
+    // true when a right row of the group matches on the mark keys, null when none matches but a null in a mark
+    // key leaves a match unknown, false otherwise. The join keys only group the rows. They alone shuffle the
+    // inputs, since the mark of a row depends on every right row of its group.
+    TOpJoin(TIntrusivePtr<IOperator> leftArg, TIntrusivePtr<IOperator> rightArg, TPositionHandle pos, TJoinIUs joinKeys,
+            TJoinIUs markKeys, TInfoUnitId markOutput);
+
+    // This join over other inputs and keys, with the same kind, filters and mark, to replace it in the plan.
+    TIntrusivePtr<TOpJoin> WithInputs(TIntrusivePtr<IOperator> leftArg, TIntrusivePtr<IOperator> rightArg, TJoinIUs joinKeys) const;
+
+    bool IsMarkJoin() const { return MarkOutput.has_value(); }
+
+    // The join keys, then the mark keys: the key order of the physical join.
+    TJoinIUs::TPairs GetAllKeys() const;
+
     const TUnorderedIUs& GetUniqueRawInputIUs() const override;
     virtual TUnorderedIUs GetUsedIUs(TPlanProps& props) override;
     virtual TVector<std::reference_wrapper<const TExpression>> GetExpressions() const override;
@@ -1112,6 +1163,9 @@ public:
     TString JoinKind;
     TJoinIUs JoinKeys;
     TVector<TExpression> JoinFilters;
+    // Set only for a LeftMark join.
+    TJoinIUs MarkKeys;
+    std::optional<TInfoUnitId> MarkOutput;
 
 protected:
     TIntrusivePtr<IOperator> CopyImpl(TInfoUnitRegistry& registry, TSubstitutions& renames) const override;
@@ -1286,6 +1340,7 @@ public:
         const TStructExprType* PointsItemType = nullptr;
         TVector<TString> Columns; // Storage fields of the points tuple.
         TLookupKeys Equalities;
+        TMaybe<size_t> ExpectedMaxPoints;
     };
 
     TOpTableLookup(TIntrusivePtr<IOperator> input, TPositionHandle pos, const TExprNode::TPtr& table,
@@ -1362,6 +1417,7 @@ public:
     virtual TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
     virtual NJson::TJsonValue ToJson(ui32 explainFlags, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
     virtual TString GetExplainName() const override { return "IndexLookupJoin"; }
+    void ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) override;
 
     TOpTableLookup& GetTableLookup() Y_LIFETIME_BOUND;
     const TOpTableLookup& GetTableLookup() const Y_LIFETIME_BOUND;
@@ -1479,7 +1535,7 @@ public:
     void RenameUsedIUs(const TSubstitutions& substitutions) override;
     void PropagateLiveness(ILivenessContext& ctx) override;
     TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
-    TExprNode::TPtr BuildSettings(TExprContext& ctx, ui64 priority);
+    TExprNode::TPtr BuildSettings(TRBOContext& rboCtx, TPlanProps& props, ui64 priority);
     void ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) override;
 
     TExprNode::TPtr Table;
@@ -1560,8 +1616,8 @@ private:
         bool Emitted = false;
     };
 
-    // Only the range factories construct iterators
     friend class TOpRange;
+    friend class TOpRoot;
 
     TOpIterator(IOperator* op, TPlanProps* props, bool followSubplans, ETraversalOrder order);
 
@@ -1763,6 +1819,25 @@ public:
     // Lazy traversal of the whole plan, following subplan references
     TOpRange Iterate(ETraversalOrder order) {
         return TOpRange(GetInput().Get(), &PlanProps, true, order);
+    }
+
+    // Visit inputs and referenced subplans before their consumers, including detached registry entries.
+    template <typename TVisitor>
+    void VisitAllOperators(TVisitor&& visit) {
+        auto it = Iterate(ETraversalOrder::PostOrder).begin();
+        const auto visitRemaining = [&] {
+            for (; it != TOpEnd{}; ++it) {
+                visit(*it->Current);
+            }
+        };
+        visitRemaining();
+        for (const auto& [binding, entry] : PlanProps.Subplans) {
+            // Keep the visited set when continuing from a detached subplan that shares inputs.
+            if (it.PushFrame(entry.Plan.Get(), nullptr, 0, binding)) {
+                it.Advance();
+                visitRemaining();
+            }
+        }
     }
 
     // Default root traversal preserves the historical dependency-first order.

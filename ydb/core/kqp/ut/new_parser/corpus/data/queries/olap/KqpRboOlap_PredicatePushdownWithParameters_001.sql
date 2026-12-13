@@ -1,0 +1,8 @@
+--!syntax_v1
+
+                DECLARE $in_uid AS Utf8;
+                DECLARE $in_level AS Int32;
+
+                SELECT `timestamp` FROM `/Root/olapStore/olapTable` WHERE
+                    uid > $in_uid AND level > $in_level
+                ORDER BY `timestamp`;

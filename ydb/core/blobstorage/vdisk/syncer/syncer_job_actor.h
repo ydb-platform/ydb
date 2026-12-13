@@ -1,7 +1,8 @@
 #pragma once
 
-#include "defs.h"
+#include "blobstorage_syncer_data.h"
 #include <ydb/core/base/blobstorage.h>
+#include <ydb/core/blobstorage/base/blobstorage_vdiskid.h>
 
 namespace NKikimr {
 
@@ -9,6 +10,25 @@ namespace NKikimr {
         class TSyncerJobTask;
     }
     class TSyncerContext;
+
+    enum class EFullSyncPurpose { Standard, LostDataRecovery };
+
+    struct TEvFullSyncBaselineReady : TEventLocal<TEvFullSyncBaselineReady, TEvBlobStorage::EvFullSyncBaselineReady> {};
+    struct TEvCancelFullSyncJob : TEventLocal<TEvCancelFullSyncJob, TEvBlobStorage::EvCancelFullSyncJob> {};
+    // A quorum has copied its baselines. Replay any staged prefix and commit this peer's checkpoint.
+    struct TEvDrainFullSyncTail : TEventLocal<TEvDrainFullSyncTail, TEvBlobStorage::EvDrainFullSyncTail> {};
+
+    struct TEvFullSyncTailCommitted : TEventLocal<TEvFullSyncTailCommitted, TEvBlobStorage::EvFullSyncTailCommitted> {
+        const TVDiskIdShort VDiskId;
+        const NSyncer::TPeerSyncState State;
+
+        TEvFullSyncTailCommitted(TVDiskIdShort vdiskId, const NSyncer::TPeerSyncState& state)
+            : VDiskId(vdiskId)
+            , State(state)
+        {}
+    };
+
+    struct TEvAdoptFullSyncTail : TEventLocal<TEvAdoptFullSyncTail, TEvBlobStorage::EvAdoptFullSyncTail> {};
 
     ////////////////////////////////////////////////////////////////////////////
     // TEvSyncerJobDone
@@ -28,6 +48,7 @@ namespace NKikimr {
     ////////////////////////////////////////////////////////////////////////////
     IActor* CreateSyncerJob(const TIntrusivePtr<TSyncerContext> &sc,
                             std::unique_ptr<NSyncer::TSyncerJobTask> task,
-                            const TActorId &notifyId);
+                            const TActorId &notifyId, TActorId committerId = {},
+                            EFullSyncPurpose purpose = EFullSyncPurpose::Standard);
 
 } // NKikimr

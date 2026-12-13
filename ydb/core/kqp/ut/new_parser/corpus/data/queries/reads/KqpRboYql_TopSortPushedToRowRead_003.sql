@@ -1,0 +1,1 @@
+SELECT a FROM `/Root/t1` ORDER BY a LIMIT 3;

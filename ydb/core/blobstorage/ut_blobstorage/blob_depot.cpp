@@ -1,6 +1,7 @@
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
 #include <ydb/core/blobstorage/ut_blobstorage/lib/common.h>
 #include <ydb/core/blobstorage/ut_blobstorage/lib/scheme_cache_stub.h>
+#include <ydb/core/blobstorage/ut_blobstorage/lib/ut_helpers.h>
 #include <ydb/core/blob_depot/events.h>
 #include <ydb/core/base/counters.h>
 #include <ydb/core/base/tablet.h>
@@ -1423,17 +1424,6 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         return result->Get()->Responses[0].Buffer.ConvertToString();
     }
 
-    NKikimrMiniKQL::TResult RunTabletLocalQuery(TEnvironmentSetup& env, ui64 tabletId, const TString& program) {
-        auto request = std::make_unique<TEvTablet::TEvLocalMKQL>();
-        request->Record.MutableProgram()->MutableProgram()->SetText(program);
-        const auto sender = env.Runtime->AllocateEdgeActor(env.Settings.ControllerNodeId);
-        env.Runtime->SendToPipe(tabletId, sender, request.release(), 0, TTestActorSystem::GetPipeConfigWithRetries());
-        const auto response = env.WaitForEdgeActorEvent<TEvTablet::TEvLocalMKQLResponse>(sender);
-        const auto& record = response->Get()->Record;
-        UNIT_ASSERT_VALUES_EQUAL_C(record.GetStatus(), NKikimrProto::OK, record.GetMiniKQLErrors());
-        return record.GetExecutionEngineEvaluatedResponse();
-    }
-
     Y_UNIT_TEST(VirtualGroupRetriesHiveDeletion) {
         TEnvironmentSetup env(MakeCoolingTestSettings(false));
         const ui32 group = CreateS3VirtualGroup(env, "retire-after-hive");
@@ -1591,6 +1581,119 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         PutToS3VirtualGroup(env, reader, group, TLogoBlobID(100500, 1, 2, 0, 8, 0), "new-data");
         env.Runtime->FilterFunction = {};
         UNIT_ASSERT(requestedCredit);
+    }
+
+    Y_UNIT_TEST(S3CredentialsStayInConfigurationAndOutOfOperationLogs) {
+        const auto registry = NMiniKQL::CreateFunctionRegistry(NMiniKQL::CreateBuiltinRegistry());
+        TEnvironmentSetup env(MakeCoolingTestSettings());
+        for (const ui32 node : env.Runtime->GetNodes()) {
+            env.Runtime->GetNode(node)->AppData->FunctionRegistry = registry.Get();
+        }
+        const TString bucket = "history-bucket";
+        const TString access = "history-access-key";
+        const TString secret = "history-secret-key";
+        auto backend = MakeS3Settings(bucket);
+        backend.MutableSettings()->SetAccessKey(access);
+        backend.MutableSettings()->SetSecretKey(secret);
+        backend.MutableSettings()->MutableSecretableSecretKey()->MutableValue()->SetData("history-inline-key");
+        auto* storage = Singleton<NWrappers::NExternalStorage::TFakeExternalStorage>();
+        const auto previousKey = storage->GetSecretKey();
+        Y_DEFER { storage->SetSecretKey(previousKey); };
+        storage->SetSecretKey(secret);
+        const auto group = CreateS3VirtualGroup(env, backend);
+        backend.SetMetricsPushIntervalMs(12345);
+        ReconfigureS3Group(env, backend);
+
+        const auto current = RunTabletLocalQuery(env, env.TabletId, Sprintf(R"(
+            ((let key '('('ID (Uint32 '%u))))
+             (return (AsList (SetResult 'row (SelectRow 'Group key '('BlobDepotConfig))))))
+        )", group)).GetValue().SerializeAsString();
+        UNIT_ASSERT(current.Contains(access) && current.Contains(secret) && current.Contains("history-inline-key"));
+
+        const auto index = RunTabletLocalQuery(env, env.TabletId, R"(
+            ((let key '('('FixedKey (Bool 'true))))
+             (return (AsList (SetResult 'row (SelectRow 'State key '('NextOperationLogIndex))))))
+        )").GetValue().GetStruct(0).GetOptional().GetOptional().GetStruct(0).GetOptional().GetUint64() - 1;
+        const auto logged = RunTabletLocalQuery(env, env.TabletId, Sprintf(R"(
+            ((let key '('('Index (Uint64 '%s))))
+             (return (AsList (SetResult 'row (SelectRow 'OperationLog key '('Request))))))
+        )", ToString(index).c_str())).GetValue().SerializeAsString();
+        auto checkRedacted = [&](const TString& value) {
+            UNIT_ASSERT(value.Contains(bucket));
+            UNIT_ASSERT(!value.Contains(access) && !value.Contains(secret) && !value.Contains("history-inline-key"));
+        };
+        checkRedacted(logged);
+
+        // A database upgraded from an earlier version can still have unredacted history.
+        NKikimrBlobStorage::TConfigRequest oldRequest;
+        *oldRequest.AddCommand()->MutableReconfigureVirtualGroup()->MutableS3BackendSettings() = backend;
+        RunTabletLocalQuery(env, env.TabletId, Sprintf(R"(
+            ((return (AsList (UpdateRow 'OperationLog '('('Index (Uint64 '%s)))
+                '('('Request (String 'x"%s")))))))
+        )", ToString(index).c_str(), HexEncode(oldRequest.SerializeAsString()).c_str()));
+        for (const auto* page : {"OperationLog", "OperationLogEntry"}) {
+            const auto edge = env.Runtime->AllocateEdgeActor(1);
+            auto* request = new NMon::TEvRemoteHttpInfo(TStringBuilder() << "/app?page=" << page << "&RowIndex=" << index);
+            env.Runtime->SendToPipe(env.TabletId, edge, request, 0, TTestActorSystem::GetPipeConfigWithRetries());
+            const auto result = env.WaitForEdgeActorEvent<NMon::TEvRemoteHttpInfoRes>(edge, true,
+                env.Runtime->GetClock() + TDuration::Seconds(10));
+            UNIT_ASSERT(result);
+            checkRedacted(result->Get()->Html);
+        }
+    }
+
+    Y_UNIT_TEST(PartialS3UpdateRestartsVirtualGroupWithItsExistingNamespace) {
+        TEnvironmentSetup env(MakeCoolingTestSettings());
+        const TString bucket = "update-group-s3";
+        auto settings = MakeS3Settings(bucket, nullptr, "prefix");
+        auto* storage = Singleton<NWrappers::NExternalStorage::TFakeExternalStorage>();
+        const auto previousKey = storage->GetSecretKey();
+        Y_DEFER { storage->SetSecretKey(previousKey); };
+        settings.MutableSettings()->SetAccessKey("initial-access");
+        settings.MutableSettings()->SetSecretKey("initial-secret");
+        storage->SetSecretKey("initial-secret");
+        const auto id = CreateS3VirtualGroup(env, settings);
+        const auto edge = env.Runtime->AllocateEdgeActor(1);
+        const auto agent = ConnectToVirtualGroupAgent(env, edge, id);
+        const TLogoBlobID before(100500, 1, 1, 0, 4, 0);
+        PutToS3VirtualGroup(env, edge, id, before, "data");
+
+        NKikimrBlobStorage::TConfigRequest request;
+        auto* cmd = request.AddCommand()->MutableUpdateBlobDepotS3();
+        cmd->SetVirtualGroupName("vg");
+        auto* update = cmd->MutableUpdate();
+        update->MutableCredentials()->SetAccessKey("group-access");
+        update->MutableCredentials()->SetSecretKey("group-secret");
+        auto* route = update->MutableRoute()->MutableSettings();
+        route->SetEndpoint("fake.fake");
+        route->SetRegion("updated-region");
+        UNIT_ASSERT(!env.Invoke(request).GetSuccess());
+        cmd->SetConfirmS3RouteChange(true);
+        route->SetBucket("different-bucket");
+        UNIT_ASSERT(!env.Invoke(request).GetSuccess());
+        route->ClearBucket();
+
+        bool reconnected = false;
+        env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvBlobDepot::EvRegisterAgentResult && ev->GetRecipientRewrite() == agent) {
+                const auto& backend = ev->Get<TEvBlobDepot::TEvRegisterAgentResult>()->Record.GetS3BackendSettings();
+                UNIT_ASSERT(backend.GetSettings().GetSecretKey() == "group-secret");
+                UNIT_ASSERT_VALUES_EQUAL(backend.GetSettings().GetBucket(), bucket);
+                UNIT_ASSERT_VALUES_EQUAL(backend.GetSettings().GetObjectKeyPattern(), "prefix");
+                UNIT_ASSERT_VALUES_EQUAL(backend.GetSettings().GetRegion(), "updated-region");
+                UNIT_ASSERT(backend.HasSyncMode());
+                reconnected = true;
+            }
+            return true;
+        };
+        storage->SetSecretKey("group-secret");
+        UNIT_ASSERT(env.Invoke(request).GetSuccess());
+        WaitForS3Condition(env, [&] { return reconnected; });
+        env.Runtime->FilterFunction = {};
+        UNIT_ASSERT_VALUES_EQUAL(ReadFromS3VirtualGroup(env, edge, id, before), "data");
+        const TLogoBlobID after(100500, 1, 2, 0, 3, 0);
+        PutToS3VirtualGroup(env, edge, id, after, "new");
+        UNIT_ASSERT_VALUES_EQUAL(ReadFromS3VirtualGroup(env, edge, id, after), "new");
     }
 
     Y_UNIT_TEST(AsyncS3ConfirmedRouteChangePreservesPublishedData) {

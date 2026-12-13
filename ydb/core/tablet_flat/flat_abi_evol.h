@@ -25,7 +25,7 @@ namespace NTable {
 
         Tail = 1,
         Head = 17,
-        Edge = 32,
+        Edge = 33,
     };
 
     /* The least evolution required to read redo log events with savepoint
@@ -33,6 +33,9 @@ namespace NTable {
         older binaries fail on them with an explicit ABI incompatibility.
      */
     constexpr ui32 SavepointSeqNumEvolution = 30;
+
+    // Secondary-group indexes outside a separate descriptor share the leading group's collection.
+    constexpr ui32 SharedGroupIndexCollectionEvolution = 33;
 
     /* Ev | Desc                                                   | Gone
      ---------------------------------------------------------------------
@@ -109,6 +112,9 @@ namespace NTable {
             descriptor or with data of their group
      ---------------------------------------------------------------------
        32   Parts with ZSTD compressed data pages
+     ---------------------------------------------------------------------
+       33   Parts with a separate descriptor page collection and indexes
+            of secondary groups sharing the leading group's data collection
      */
 
 }

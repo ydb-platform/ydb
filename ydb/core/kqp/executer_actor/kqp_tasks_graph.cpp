@@ -40,6 +40,10 @@ using namespace NYql::NNodes;
 
 namespace {
 
+bool UsesTableWriteBuffer(const NKikimrKqp::TKqpTableSinkSettings& settings) {
+    return !settings.GetInconsistentTx() && !settings.GetIsOlap();
+}
+
 struct TStageScheduleInfo {
     double StageCost = 0.0;
     ui32 TaskCount = 0;
@@ -649,15 +653,8 @@ static bool IsCsWriteAffinitySinkStage(const NKqpProto::TKqpPhyStage& stage) {
         return false;
     }
     const auto& sink = stage.GetSinks(0);
-    if (!sink.HasInternalSink()
-            || !sink.GetInternalSink().GetSettings().Is<NKikimrKqp::TKqpTableSinkSettings>()) {
-        return false;
-    }
-    NKikimrKqp::TKqpTableSinkSettings sinkSettings;
-    if (!sink.GetInternalSink().GetSettings().UnpackTo(&sinkSettings)) {
-        return false;
-    }
-    return sinkSettings.GetType() == NKikimrKqp::TKqpTableSinkSettings::MODE_FILL;
+    return sink.HasInternalSink() && sink.GetInternalSink().HasTableSinkSettings()
+        && sink.GetInternalSink().GetTableSinkSettings().GetType() == NKikimrKqp::TKqpTableSinkSettings::MODE_FILL;
 }
 
 static std::shared_ptr<TVector<NScheme::TTypeInfo>> ReadColumnShardHashV1KeyColumnTypes(
@@ -800,7 +797,7 @@ void TKqpTasksGraph::FillStages() {
 
             meta.IsCsWriteAffinity = IsCsWriteAffinitySinkStage(stage);
 
-            auto fillMetaFromSinkSettings = [&tx, &meta](NKikimrKqp::TKqpTableSinkSettings& settings) {
+            auto fillMetaFromSinkSettings = [&tx, &meta](const NKikimrKqp::TKqpTableSinkSettings& settings) {
                 meta.TablePath = settings.GetTable().GetPath();
                 if (settings.GetType() == NKikimrKqp::TKqpTableSinkSettings::MODE_DELETE) {
                     meta.ShardOperations.insert(TKeyDesc::ERowOperation::Erase);
@@ -832,22 +829,18 @@ void TKqpTasksGraph::FillStages() {
             };
 
             for (const auto& sink : stage.GetSinks()) {
-                if (sink.GetTypeCase() == NKqpProto::TKqpSink::kInternalSink && sink.GetInternalSink().GetSettings().Is<NKikimrKqp::TKqpTableSinkSettings>()) {
-                    NKikimrKqp::TKqpTableSinkSettings settings;
-                    YQL_ENSURE(sink.GetInternalSink().GetSettings().UnpackTo(&settings), "Failed to unpack settings");
+                if (sink.HasInternalSink() && sink.GetInternalSink().HasTableSinkSettings()) {
                     YQL_ENSURE(sink.GetOutputIndex() == 0);
                     YQL_ENSURE(stage.SinksSize() + stage.OutputTransformsSize() == 1);
-                    fillMetaFromSinkSettings(settings);
+                    fillMetaFromSinkSettings(sink.GetInternalSink().GetTableSinkSettings());
                 }
             }
 
             for (const auto& transform : stage.GetOutputTransforms()) {
-                if (transform.GetTypeCase() == NKqpProto::TKqpOutputTransform::kInternalSink && transform.GetInternalSink().GetSettings().Is<NKikimrKqp::TKqpTableSinkSettings>()) {
-                    NKikimrKqp::TKqpTableSinkSettings settings;
-                    YQL_ENSURE(transform.GetInternalSink().GetSettings().UnpackTo(&settings), "Failed to unpack settings");
+                if (transform.HasInternalSink() && transform.GetInternalSink().HasTableSinkSettings()) {
                     YQL_ENSURE(transform.GetOutputIndex() == 0);
                     YQL_ENSURE(stage.SinksSize() + stage.OutputTransformsSize() == 1);
-                    fillMetaFromSinkSettings(settings);
+                    fillMetaFromSinkSettings(transform.GetInternalSink().GetTableSinkSettings());
                 }
             }
 
@@ -2204,6 +2197,7 @@ void TKqpTasksGraph::RestoreTasksGraphInfo(const TVector<NKikimrKqp::TKqpNodeRes
         newTask.Meta.TaskParams.insert(taskInfo.GetTaskParams().begin(), taskInfo.GetTaskParams().end());
         newTask.Meta.ReadRanges.assign(taskInfo.GetReadRanges().begin(), taskInfo.GetReadRanges().end());
         newTask.Meta.ExecuterId = GetMeta().ExecuterId;
+        AddQueryPathParam(newTask, GetMeta().UserRequestContext);
 
         if (taskInfo.HasMetaId()) {
             newTask.SetMetaId(taskInfo.GetMetaId());
@@ -2537,11 +2531,6 @@ void TKqpTasksGraph::BuildComputeTasks(TStageInfo& stageInfo) {
 std::pair<ui32, TKqpTasksGraph::TTaskType::ECreateReason> TKqpTasksGraph::GetScanTasksPerNode(const TStageInfo& stageInfo, const bool isOlapScan, const ui64 /* nodeId */, bool enableShuffleElimination) const {
     TTaskType::ECreateReason taskReason = TTaskType::UNKNOWN;
     const auto& stage = stageInfo.Meta.GetStage(stageInfo.Id);
-    if (const auto taskCount = stage.GetTaskCount()) {
-        taskReason = TTaskType::FORCED;
-        return {taskCount, taskReason};
-    }
-
     ui32 result = 0;
     if (isOlapScan) {
         if (AggregationSettings.HasCSScanThreadsPerNode()) {
@@ -3489,6 +3478,14 @@ void TKqpTasksGraph::FillExternalSourceSecureParams(THashMap<TString, TString>& 
     }
 }
 
+static const NKikimrKqp::TKqpTableSinkSettings& GetEffectiveTableSinkSettings(
+    const NKqpProto::TKqpInternalSink& sink, const TStageInfo& stageInfo)
+{
+    YDB_LOG_ENSURE(sink.HasTableSinkSettings());
+    const auto& resolved = stageInfo.Meta.ResolvedSinkSettings;
+    return resolved ? *resolved : sink.GetTableSinkSettings();
+}
+
 bool TKqpTasksGraph::StageNeedsLocalPlacement(const NKqpProto::TKqpPhyStage& stage, const TStageInfo& stageInfo) const {
     for (const auto& transform : stage.GetOutputTransforms()) {
         if (transform.HasInternalSink()) {
@@ -3503,23 +3500,13 @@ bool TKqpTasksGraph::StageNeedsLocalPlacement(const NKqpProto::TKqpPhyStage& sta
         }
 
         const auto& intSink = sink.GetInternalSink();
-        if (intSink.GetType() != NYql::KqpTableSinkName) {
-            continue;
-        }
-        if (!intSink.GetSettings().Is<NKikimrKqp::TKqpTableSinkSettings>()) {
+        if (!intSink.HasTableSinkSettings()) {
             continue;
         }
 
-        NKikimrKqp::TKqpTableSinkSettings settings;
-        if (!stageInfo.Meta.ResolvedSinkSettings) {
-            YQL_ENSURE(intSink.GetSettings().UnpackTo(&settings), "Failed to unpack settings");
-        } else {
-            settings = *stageInfo.Meta.ResolvedSinkSettings;
-        }
+        const auto& settings = GetEffectiveTableSinkSettings(intSink, stageInfo);
 
-        // Mirrors FillKqpTableSinkSettings: the buffer actor is attached (and thus the local-node requirement) exactly
-        // for consistent-tx, non-OLAP writes.
-        if (!settings.GetInconsistentTx() && !settings.GetIsOlap()) {
+        if (UsesTableWriteBuffer(settings)) {
             return true;
         }
     }
@@ -3551,8 +3538,19 @@ void TKqpTasksGraph::FillKqpTableSinkSettings(NKikimrKqp::TKqpTableSinkSettings&
         settings.SetLockTxId(*lockTxId);
         settings.SetLockNodeId(GetMeta().ExecuterId.NodeId());
     }
-    if (!settings.GetInconsistentTx() && !settings.GetIsOlap()) {
+    if (UsesTableWriteBuffer(settings)) {
         ActorIdToProto(BufferActorId, settings.MutableBufferActorId());
+
+        const auto sinkPosition = std::lower_bound(
+            internalSinksOrder.begin(),
+            internalSinksOrder.end(),
+            std::make_pair(task.StageId.TxId, settings.GetPriority()));
+        YDB_LOG_ENSURE(sinkPosition != internalSinksOrder.end()
+                && sinkPosition->first == task.StageId.TxId
+                && sinkPosition->second == settings.GetPriority());
+        settings.SetPriority(std::distance(internalSinksOrder.begin(), sinkPosition));
+    } else {
+        settings.SetPriority(0);
     }
     if (!settings.GetInconsistentTx() && GetMeta().Snapshot.IsValid()) {
         settings.MutableMvccSnapshot()->SetStep(GetMeta().Snapshot.Step);
@@ -3575,46 +3573,26 @@ void TKqpTasksGraph::FillKqpTableSinkSettings(NKikimrKqp::TKqpTableSinkSettings&
                 settings.SetQuerySpanId(effectiveSpanId);
             }
         }
-
-    const auto *sinkPosition = std::lower_bound(
-        internalSinksOrder.begin(),
-        internalSinksOrder.end(),
-        std::make_pair(task.StageId.TxId, settings.GetPriority()));
-    YDB_LOG_ENSURE(sinkPosition != internalSinksOrder.end()
-            && sinkPosition->first == task.StageId.TxId
-            && sinkPosition->second == settings.GetPriority());
-
-    settings.SetPriority(std::distance(internalSinksOrder.begin(), sinkPosition));
 }
 
 void TKqpTasksGraph::BuildInternalSinks(const NKqpProto::TKqpSink& sink, const TStageInfo& stageInfo, const std::vector<std::pair<ui64, i64>>& internalSinksOrder, TKqpTasksGraph::TTaskType& task) const {
     const auto& intSink = sink.GetInternalSink();
     auto& output = task.Outputs[sink.GetOutputIndex()];
     output.Type = TTaskOutputType::Sink;
-    output.SinkType = intSink.GetType();
+    output.SinkType = NYql::KqpTableSinkName;
 
-    if (intSink.GetSettings().Is<NKikimrKqp::TKqpTableSinkSettings>()) {
-        NKikimrKqp::TKqpTableSinkSettings settings;
-        if (!stageInfo.Meta.ResolvedSinkSettings) {
-            YQL_ENSURE(intSink.GetSettings().UnpackTo(&settings), "Failed to unpack settings");
-        } else {
-            settings = *stageInfo.Meta.ResolvedSinkSettings;
-        }
+    auto settings = GetEffectiveTableSinkSettings(intSink, stageInfo);
+    FillKqpTableSinkSettings(settings, internalSinksOrder, task);
+    output.Meta.SinkUsesBufferActor = static_cast<bool>(ActorIdFromProto(settings.GetBufferActorId()));
 
-        FillKqpTableSinkSettings(settings, internalSinksOrder, task);
-
-        if (stageInfo.Meta.IsCsWriteAffinitySink()) {
-            YQL_ENSURE(task.Meta.Writes && task.Meta.Writes->size() == 1,
-                "CS Write Affinity: task has no Writes or multiple Writes (stage "
-                << stageInfo.Id << ")");
-        }
-
-
-        output.SinkSettings.ConstructInPlace();
-        output.SinkSettings->PackFrom(settings);
-    } else {
-        output.SinkSettings = intSink.GetSettings();
+    if (stageInfo.Meta.IsCsWriteAffinitySink()) {
+        YQL_ENSURE(task.Meta.Writes && task.Meta.Writes->size() == 1,
+            "CS Write Affinity: task has no Writes or multiple Writes (stage "
+            << stageInfo.Id << ")");
     }
+
+    output.SinkSettings.ConstructInPlace();
+    output.SinkSettings->PackFrom(settings);
 }
 
 void TKqpTasksGraph::BuildInternalOutputTransform(const NKqpProto::TKqpOutputTransform& transform, const TStageInfo& stageInfo, const std::vector<std::pair<ui64, i64>>& internalSinksOrder, TKqpTasksGraph::TTaskType& task) const {
@@ -3622,15 +3600,7 @@ void TKqpTasksGraph::BuildInternalOutputTransform(const NKqpProto::TKqpOutputTra
     auto& output = task.Outputs[transform.GetOutputIndex()];
     output.Type = TTaskOutputType::Map;
 
-    YDB_LOG_ENSURE(intSink.GetSettings().Is<NKikimrKqp::TKqpTableSinkSettings>());
-
-    NKikimrKqp::TKqpTableSinkSettings settings;
-    if (!stageInfo.Meta.ResolvedSinkSettings) {
-        YQL_ENSURE(intSink.GetSettings().UnpackTo(&settings), "Failed to unpack settings");
-    } else {
-        settings = *stageInfo.Meta.ResolvedSinkSettings;
-    }
-
+    auto settings = GetEffectiveTableSinkSettings(intSink, stageInfo);
     FillKqpTableSinkSettings(settings, internalSinksOrder, task);
 
     TTransform outputTransform;
@@ -4006,13 +3976,10 @@ std::vector<std::pair<ui64, i64>> TKqpTasksGraph::BuildInternalSinksPriorityOrde
             const auto& stageInfo = GetStageInfo(MakeStageId(txIdx, stageIdx));
 
             auto addSink = [&stageInfo, &order, txIdx](const NKqpProto::TKqpInternalSink& intSink) {
-                YDB_LOG_ENSURE(intSink.GetSettings().Is<NKikimrKqp::TKqpTableSinkSettings>());
-                if (!stageInfo.Meta.ResolvedSinkSettings) {
-                    NKikimrKqp::TKqpTableSinkSettings settings;
-                    YQL_ENSURE(intSink.GetSettings().UnpackTo(&settings), "Failed to unpack settings");
+                const auto& settings = GetEffectiveTableSinkSettings(intSink, stageInfo);
+                // The buffer starts tasks only once their priorities form a contiguous sequence from zero.
+                if (UsesTableWriteBuffer(settings)) {
                     order.emplace_back(txIdx, settings.GetPriority());
-                } else {
-                    order.emplace_back(txIdx, stageInfo.Meta.ResolvedSinkSettings->GetPriority());
                 }
             };
 
@@ -4208,7 +4175,7 @@ void TKqpTasksGraph::CountScanTasksFromSource(TStageInfo& stageInfo, bool limitT
         ui64 nodeId = GetMeta().ShardIdToNodeId.at(shardId);
         auto& nodeTasks = tasksPerNode[nodeId];
 
-        if (limitTasksPerNode) {
+        if (limitTasksPerNode && !stage.GetTaskCount()) {
             auto maxTasks = maxTasksPerNode.find(nodeId);
             if (maxTasks == maxTasksPerNode.end()) {
                 maxTasks = maxTasksPerNode.emplace(nodeId, GetScanTasksPerNode(stageInfo, /* isOlapScan */ false, nodeId)).first;
@@ -4220,6 +4187,24 @@ void TKqpTasksGraph::CountScanTasksFromSource(TStageInfo& stageInfo, bool limitT
         } else {
             // TODO: put the reason for task creation here.
             ++nodeTasks;
+        }
+    }
+
+    if (const auto requested = stage.GetTaskCount()) {
+        const ui64 limit = stageInfo.Meta.Tx.Body->GetMaxTasksPerStage();
+        ui64 budget = std::max<ui64>(tasksPerNode.size(), limit ? std::min<ui64>(requested, limit) : requested);
+        TVector<std::pair<ui64, ui64>> nodes;
+        nodes.reserve(tasksPerNode.size());
+        for (const auto& [node, capacity] : tasksPerNode) {
+            nodes.emplace_back(capacity, node);
+        }
+        // Give nodes with few shards their share first; leave the unused slots for the rest.
+        std::sort(nodes.begin(), nodes.end());
+        size_t remaining = nodes.size();
+        for (const auto& [capacity, node] : nodes) {
+            const auto count = std::min(capacity, budget / remaining--);
+            tasksPerNode.at(node) = count;
+            budget -= count;
         }
     }
 
@@ -4527,7 +4512,36 @@ void TKqpTasksGraph::CountScanTasksFromShards(TStageInfo& stageInfo, bool enable
         ++nodeShards[GetMeta().ShardIdToNodeId.at(shardId)];
     }
 
-    if (readSettings.RequireSortedRead || (!AppData()->FeatureFlags.GetEnableSeparationComputeActorsFromRead() && !shuffleEliminated) || (!isOlapScan && isSorted)) {
+    const bool mergeShards = readSettings.RequireSortedRead ||
+        (!AppData()->FeatureFlags.GetEnableSeparationComputeActorsFromRead() && !shuffleEliminated) || (!isOlapScan && isSorted);
+    if (const auto requested = stage.GetTaskCount(); requested && !(mergeShards && stageInfo.Meta.IsOlap() && isSorted)) {
+        // The separated scan can split work further than one task per shard;
+        // merged and shuffle-eliminated scans cannot. Sorted OLAP scans below
+        // require exactly one task per shard regardless of the override.
+        const ui64 limit = stageInfo.Meta.Tx.Body->GetMaxTasksPerStage();
+        ui64 budget = std::max<ui64>(nodeShards.size(), limit ? std::min<ui64>(requested, limit) : requested);
+        TVector<std::pair<ui64, ui64>> nodes;
+        nodes.reserve(nodeShards.size());
+        for (const auto& [nodeId, shards] : nodeShards) {
+            nodes.emplace_back(mergeShards || shuffleEliminated ? shards : requested, nodeId);
+        }
+        std::sort(nodes.begin(), nodes.end());
+        size_t remaining = nodes.size();
+        for (const auto& [capacity, nodeId] : nodes) {
+            const auto count = std::min(capacity, budget / remaining--);
+            nodeShards.at(nodeId) = count;
+            budget -= count;
+        }
+        MaxTasksGraph->AddStage(stageInfo, TMaxTasksGraph::FIXED, inputs);
+        for (const auto& [nodeId, tasks] : nodeShards) {
+            for (ui64 i = 0; i < tasks; ++i) {
+                MaxTasksGraph->AddTask(AddTask(stageInfo, TTask::UNKNOWN), nodeId);
+            }
+        }
+        return;
+    }
+
+    if (mergeShards) {
         if (stageInfo.Meta.IsOlap() && isSorted) {
             MaxTasksGraph->AddStage(stageInfo, TMaxTasksGraph::FIXED, inputs);
             for (const auto& [nodeId, shards] : nodeShards) {
@@ -4536,8 +4550,7 @@ void TKqpTasksGraph::CountScanTasksFromShards(TStageInfo& stageInfo, bool enable
                 }
             }
         } else {
-            const auto stageType = stage.GetTaskCount() ? TMaxTasksGraph::FIXED : TMaxTasksGraph::ANY;
-            MaxTasksGraph->AddStage(stageInfo, stageType, inputs);
+            MaxTasksGraph->AddStage(stageInfo, TMaxTasksGraph::ANY, inputs);
             for (const auto& [nodeId, shards] : nodeShards) {
                 const auto maxTasksPerNode = GetScanTasksPerNode(stageInfo, isOlapScan, nodeId).first;
                 for (ui32 i = 0, count = std::min<ui32>(shards, maxTasksPerNode); i < count; ++i) {
@@ -4555,8 +4568,7 @@ void TKqpTasksGraph::CountScanTasksFromShards(TStageInfo& stageInfo, bool enable
             }
         }
     } else {
-        const auto stageType = stage.GetTaskCount() ? TMaxTasksGraph::FIXED : TMaxTasksGraph::ANY;
-        MaxTasksGraph->AddStage(stageInfo, stageType, inputs);
+        MaxTasksGraph->AddStage(stageInfo, TMaxTasksGraph::ANY, inputs);
 
         // It's ok to create tasks only on nodes with shards - to prevent cross-network traffic.
         for (const auto& [nodeId, _] : nodeShards) {

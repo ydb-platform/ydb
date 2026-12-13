@@ -156,6 +156,38 @@ public:
 };
 
 Y_UNIT_TEST_SUITE_F(ExportS3BufferTest, TExportS3BufferFixture) {
+    Y_UNIT_TEST(DataDigestRestartsWithMultipartScan) {
+        const auto format = EDataFormat::YdbDump;
+        Settings().ComputeDataDigest = true;
+        auto* buffer = Buffer(format);
+        const auto flush = [&](bool last) {
+            NExportScan::IBuffer::TStats stats;
+            THolder<NActors::IEventBase> event(buffer->PrepareEvent(last, stats));
+            const auto* batch = dynamic_cast<const TEvExportScan::TEvBuffer<TBuffer>*>(event.Get());
+            UNIT_ASSERT(batch);
+            return batch->DataDigest;
+        };
+        const auto restart = [&] {
+            buffer->Clear();
+            buffer->ColumnsOrder(Tags);
+        };
+
+        UNIT_ASSERT(CollectKeyValue(format, 1, "first"));
+        UNIT_ASSERT(CollectKeyValue(format, 2, "second"));
+        const auto expected = flush(true);
+        UNIT_ASSERT(!expected.empty());
+
+        restart();
+        UNIT_ASSERT(CollectKeyValue(format, 9, "abandoned"));
+        UNIT_ASSERT(flush(false).empty());
+
+        restart();
+        UNIT_ASSERT(CollectKeyValue(format, 1, "first"));
+        UNIT_ASSERT(flush(false).empty());
+        UNIT_ASSERT(CollectKeyValue(format, 2, "second"));
+        UNIT_ASSERT_VALUES_EQUAL(flush(true), expected);
+    }
+
     Y_UNIT_TEST(MinBufferSize, EDataFormat) {
         ui64 minBufferSize = 100000;
         auto dataFormat = Arg<0>();

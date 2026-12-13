@@ -718,7 +718,7 @@ namespace {
                         if (opt->IsHidden()) {
                             continue;
                         }
-                        GenerateOptCompletion(out, opts, *opt, manager, level);
+                        GenerateOptCompletion(out, opts, *opt, manager, ToString(level));
                     }
                     
                     for (auto& mode : modes) {
@@ -757,7 +757,8 @@ namespace {
         L << "done";
     }
 
-    void TBashCompletionGenerator::GenerateOptCompletion(TFormattedOutput& out, const TOpts& opts, const TOpt& opt, NComp::TCompleterManager&, size_t level) {
+    void TBashCompletionGenerator::GenerateOptCompletion(TFormattedOutput& out, const TOpts& opts, const TOpt& opt,
+                                                        NComp::TCompleterManager&, TStringBuf position) {
         auto& line = L;
         TStringBuf sep = "";
         for (auto& shortName : opt.GetShortNames()) {
@@ -820,10 +821,10 @@ namespace {
             if (opt.HasArg_ == EHasArg::NO_ARGUMENT) {
                 // pop option from words
                 L << "cword=$((cword-1))";
-                L << "words=(\"${words[@]:0:" << level << "}\" \"${words[@]:" << level + 1 << "}\")";
+                L << "words=(\"${words[@]:0:" << position << "}\" \"${words[@]:$((" << position << " + 1))}\")";
                 L << "continue";
             } else if (opt.HasArg_ == EHasArg::REQUIRED_ARGUMENT) {
-                L << "if [[ ${cword} == " << level + 1 << " ]] ; then";
+                L << "if (( cword == " << position << " + 1 )); then";
                 {
                     I;
                     if (opt.Completer_ != nullptr) {
@@ -837,12 +838,12 @@ namespace {
                     I;
                     // pop option and its argument from words
                     L << "cword=$((cword-2))";
-                    L << "words=(\"${words[@]:0:" << level << "}\" \"${words[@]:" << level + 2 << "}\")";
+                    L << "words=(\"${words[@]:0:" << position << "}\" \"${words[@]:$((" << position << " + 2))}\")";
                     L << "continue";
                 }          
                 L << "fi";                      
             } else if (opt.HasArg_ == EHasArg::OPTIONAL_ARGUMENT) {
-                L << "if [[ ${cword} == " << level + 1 << " ]] ; then";
+                L << "if (( cword == " << position << " + 1 )); then";
                 {
                     I;
                     if (opt.Completer_ != nullptr) {
@@ -872,7 +873,7 @@ namespace {
                         }
                     }
                     line << ")'";
-                    L << "for (( i=" << level + 1 << "; i < cword; i++ )); do";
+                    L << "for (( i=" << position << " + 1; i < cword; i++ )); do";
                     {
                         I;
                         L << "if [[ ${words[i]} == $opts ]]; then";
@@ -895,7 +896,7 @@ namespace {
                         I;
                         // pop option from words
                         L << "cword=$((cword-1))";
-                        L << "words=(\"${words[@]:0:" << level << "}\" \"${words[@]:" << level + 1 << "}\")";
+                        L << "words=(\"${words[@]:0:" << position << "}\" \"${words[@]:$((" << position << " + 1))}\")";
                         L << "continue";
                     }
                     L << "else";
@@ -903,7 +904,7 @@ namespace {
                         I;
                         // pop option and its argument from words
                         L << "cword=$((cword-2))";
-                        L << "words=(\"${words[@]:0:" << level << "}\" \"${words[@]:" << level + 2 << "}\")";
+                        L << "words=(\"${words[@]:0:" << position << "}\" \"${words[@]:$((" << position << " + 2))}\")";
                         L << "continue";
                     }
                     L << "fi";
@@ -991,12 +992,13 @@ namespace {
         L << "disable_completion_for_args=\"0\"";
         L << "disabled_options=()";
         L << "disabled_args=()";
+        L << "local opt_pos=" << level;
         L;
         L << "while true; do";
         {
             I;
 
-            L << "if [[ ${cword} == " << level << " ]] && [[ ${cur} == -* ]] ; then";
+            L << "if [[ ${cword} == ${opt_pos} ]] && [[ ${cur} == -* ]] ; then";
             {
                 I;
                 {
@@ -1039,19 +1041,28 @@ namespace {
             L << "else";
             {
                 I;
-                L << "case \"${words[" << level << "]}\" in";
+                L << "case \"${words[opt_pos]}\" in";
                 {
                     I;
                     for (auto& opt : unorderedOpts) {
                         if (opt->IsHidden()) {
                             continue;
                         }
-                        GenerateOptCompletion(out, opts, *opt, manager, level);
+                        GenerateOptCompletion(out, opts, *opt, manager, "opt_pos");
                     }
 
                     L << "*)";
                     {
                     I;
+                    if (opts.ArgPermutation_ == PERMUTE) {
+                        L << "if (( opt_pos < cword )) && [[ ${words[opt_pos]} != -* ]]; then";
+                        {
+                            I;
+                            L << "((opt_pos++))";
+                            L << "continue";
+                        }
+                        L << "fi";
+                    }
                     L << "if ! [[ ${disable_completion_for_args} == 1 ]] ; then";
                     {
                         I;

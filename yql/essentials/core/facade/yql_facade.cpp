@@ -76,6 +76,7 @@ const TString DynamicUserFilesLabel = "DynamicUserFiles";
 const TString StaticCredentialsLabel = "Credentials";
 const TString DynamicCredentialsLabel = "DynamicCredentials";
 const TString FullCaptureLabel = "FullCapture";
+const TString FlexibleStatsLabel = "FlexibleStats";
 
 const TString GeneralInfoComponent = "GeneralInfo";
 const TString StartTimeLabel = "StartTime";
@@ -374,7 +375,6 @@ TProgramPtr TProgramFactory::Create(
     TUdfIndexPackageSet::TPtr udfIndexPackageSet = (UdfIndexPackageSet_ && hiddenMode == EHiddenMode::Disable) ? UdfIndexPackageSet_->Clone() : nullptr;
     IModuleResolver::TPtr moduleResolver = Modules_ ? Modules_->CreateMutableChild() : nullptr;
     auto projectSettings = HandleProjectSettings(ProjectSettings_, qContext);
-    const auto langVer = LangVer_.GetOrElse(projectSettings.LangVer.GetOrElse(UnknownLangVersion));
     if (moduleResolver) {
         moduleResolver->SetProjectSettings(std::make_shared<const TProjectSettings>(projectSettings));
     }
@@ -388,7 +388,7 @@ TProgramPtr TProgramFactory::Create(
 
     // make UserDataTable_ copy here
     return new TProgram(IssueReportTarget_, FunctionRegistry_, randomProvider, timeProvider, NextUniqueId_, DataProvidersInit_,
-                        langVer, MaxLangVer_, VolatileResults_, UserDataTable_, Credentials_, moduleResolver, urlListerManager,
+                        LangVer_, MaxLangVer_, VolatileResults_, UserDataTable_, Credentials_, moduleResolver, urlListerManager,
                         udfResolver, udfIndex, udfIndexPackageSet, FileStorage_, UrlPreprocessing_,
                         GatewaysConfig_ ? MakeHolder<TGatewaysConfig>(*GatewaysConfig_) : nullptr,
                         filename, sourceCode, sessionId, Runner_, EnableRangeComputeFor_, AutoUseYqlLibs_, ArrowResolver_, hiddenMode,
@@ -529,13 +529,19 @@ TProgram::TProgram(
         }
     }
 
-    for (auto& [key, block] : SavedUserDataTable_) {
-        if (autoUseYqlLibs && key.Alias().StartsWith(NYql::GetDefaultFilePrefix() + "yql_libs/")) {
-            block.Usage.Set(EUserDataBlockUsage::Library, /*val=*/true); // See YQL-21401
+    auto projectData = ProjectFilesToUserDataTable(ProjectSettings_);
+    if (autoUseYqlLibs) {
+        const auto libraryPrefix = GetDefaultFilePrefix() + "yql_libs/";
+        for (auto* data : {&SavedUserDataTable_, &projectData}) {
+            for (auto& [key, block] : *data) {
+                if (key.Alias().StartsWith(libraryPrefix)) {
+                    block.Usage.Set(EUserDataBlockUsage::Library, /*val=*/true);
+                }
+            }
         }
     }
 
-    UserDataStorage_ = MakeIntrusive<TUserDataStorage>(fileStorage, SavedUserDataTable_, udfResolver, udfIndex);
+    UserDataStorage_ = MakeIntrusive<TUserDataStorage>(fileStorage, SavedUserDataTable_, udfResolver, udfIndex, std::move(projectData));
     if (auto modules = dynamic_cast<TModuleResolver*>(Modules_.get())) {
         modules->AttachUserData(UserDataStorage_);
         modules->SetUrlLoader(new TUrlLoader(FileStorage_));
@@ -942,25 +948,13 @@ bool TProgram::ValidateLangVersion() {
     }
 
     TMaybe<TIssue> issue;
-    auto ret = CheckLangVersion(LangVer_, MaxLangVer_, issue);
-    TIssues issues;
+    const auto ret = CheckLangVersion(LangVer_, MaxLangVer_, issue);
     if (issue) {
-        issues.AddIssue(*issue);
-    }
-    if (StrictConfigValidation_ && ProjectSettings_.LangVer) {
-        TMaybe<TIssue> projectIssue;
-        if (!CheckLangVersion(*ProjectSettings_.LangVer, MaxLangVer_, projectIssue)) {
-            projectIssue->SetMessage(TStringBuilder() << "Invalid project LangVer: " << projectIssue->GetMessage());
-            issues.AddIssue(*projectIssue);
-            ret = false;
-        }
-    }
-    if (!issues.Empty()) {
         if (!ExprCtx_) {
             ExprCtx_.Reset(new TExprContext(NextUniqueId_));
         }
 
-        ExprCtx_->IssueManager.AddIssues(issues);
+        ExprCtx_->AddError(*issue);
     }
 
     return ret;
@@ -1951,6 +1945,22 @@ TMaybe<TString> TProgram::GetTasksInfo() {
         return out.Str();
     } else {
         return Nothing();
+    }
+}
+
+void TProgram::SaveFlexibleStats() const {
+    if (!QContext_.CanWrite() && !FlexibleStatsOutput_) {
+        return;
+    }
+
+    static const auto EmptyStats = NYT::TNode::CreateMap();
+    const auto& stats = TypeCtx_ ? TypeCtx_->FlexibleStats : EmptyStats;
+    if (QContext_.CanWrite()) {
+        const auto binary = NYT::NodeToYsonString(stats, NYson::EYsonFormat::Binary);
+        QContext_.GetWriter()->Put({.Component = FacadeComponent, .Label = FlexibleStatsLabel}, binary).GetValueSync();
+    }
+    if (FlexibleStatsOutput_) {
+        NYT::NodeToYsonStream(stats, FlexibleStatsOutput_, FlexibleStatsOutputFormat_);
     }
 }
 

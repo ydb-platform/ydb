@@ -107,6 +107,9 @@ Y_UNIT_TEST_SUITE(KqpScan) {
         tableService->SetEnableFallbackToYqlOptimizer(false);
         // Exercise NewRBO on row tables instead of the default row-table fallback policy.
         tableService->SetEnableFallbackOnRowTables(false);
+        // Detailed fallback policies also enable legacy retries; keep this test on NewRBO.
+        tableService->SetEnableFallbackOnDML(false);
+        tableService->SetEnableFallbackOnMultipleStatements(false);
         tableService->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
         tableService->SetEnableKqpScanQuerySourceRead(true);
         TKikimrRunner kikimr(settings);

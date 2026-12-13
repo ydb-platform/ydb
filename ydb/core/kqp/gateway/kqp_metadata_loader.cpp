@@ -368,6 +368,7 @@ TTableMetadataResult GetTableMetadataResult(const NSchemeCache::TSchemeCacheNavi
             auto& columnMeta = emplaceResult.first->second;
             columnMeta.DefaultExpression.ConstructInPlace();
             columnMeta.DefaultExpression->ExprText = columnDesc.DefaultExpression->ExprText;
+            columnMeta.DefaultExpression->ExprTextVersion = columnDesc.DefaultExpression->ExprTextVersion;
             columnMeta.DefaultExpression->Stored = columnDesc.DefaultExpression->Stored;
             columnMeta.DefaultExpression->Writable = columnDesc.DefaultExpression->Writable;
             columnMeta.DefaultExpression->Dependencies.assign(

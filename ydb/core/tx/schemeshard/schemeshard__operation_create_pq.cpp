@@ -436,14 +436,14 @@ public:
             const auto it = context.SS->CdcStreams.find(parentPath.Base()->PathId);
             Y_ABORT_UNLESS(it != context.SS->CdcStreams.end());
             const auto& stream = it->second->AlterData ? it->second->AlterData : it->second;
-            const bool keyRangeHeartbeats = stream->HeartbeatMode == NKikimrSchemeOp::ECdcStreamHeartbeatModeKeyRange;
-            if (keyRangeHeartbeats != config.GetSplitByPartitionKey()) {
+            const bool keyRangePartitioning = stream->PartitioningMode == NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange;
+            if (keyRangePartitioning != config.GetSplitByPartitionKey()) {
                 result->SetError(NKikimrScheme::StatusInvalidParameter,
-                    "SplitByPartitionKey must match the key range heartbeat mode of the CDC stream");
+                    "SplitByPartitionKey must match the key range partitioning mode of the CDC stream");
                 return result;
             }
 
-            if (keyRangeHeartbeats) {
+            if (keyRangePartitioning) {
                 const auto tablePathId = parentPath.Parent().Base()->PathId;
                 Y_ABORT_UNLESS(context.SS->Tables.contains(tablePathId));
                 const auto table = context.SS->Tables.at(tablePathId);

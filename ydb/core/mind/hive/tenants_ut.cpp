@@ -11,6 +11,9 @@
 
 #include "ut_common.h"
 
+#include <util/generic/set.h>
+#include <util/string/join.h>
+
 #include <random>
 #include <vector>
 
@@ -255,6 +258,7 @@ Y_UNIT_TEST_SUITE(THiveTestWithTenants) {
         }
 
         ui64 tenantHiveTablet;
+        TPathId tenantDomain;
         {
             auto request = std::make_unique<NSchemeCache::TSchemeCacheNavigate>();
             auto& entry = request->ResultSet.emplace_back();
@@ -272,6 +276,7 @@ Y_UNIT_TEST_SUITE(THiveTestWithTenants) {
             UNIT_ASSERT_C(resultEntry.Status == NSchemeCache::TSchemeCacheNavigate::EStatus::Ok,
                     "SchemeCache navigate for /Root/db1 failed with status " << static_cast<int>(resultEntry.Status));
             UNIT_ASSERT(resultEntry.DomainInfo);
+            tenantDomain = resultEntry.DomainInfo->DomainKey;
             tenantHiveTablet = resultEntry.DomainInfo->Params.GetHive();
             UNIT_ASSERT(tenantHiveTablet != 0);
         }
@@ -294,16 +299,44 @@ Y_UNIT_TEST_SUITE(THiveTestWithTenants) {
             }
         };
 
+        TSet<ui32> nodeIds;
+        for (const auto nodeIdx : tenants.List("/Root/db1")) {
+            nodeIds.insert(runtime.GetNodeId(nodeIdx));
+        }
+        UNIT_ASSERT_VALUES_EQUAL(nodeIds.size(), 2);
+
+        // Tenant creation can finish before both nodes have registered with both Hives.
+        for (const auto hive : {hiveTablet, tenantHiveTablet}) {
+            const auto deadline = TInstant::Now() + TDuration::Seconds(30);
+            while (true) {
+                runtime.SendToPipe(hive, sender, new TEvHive::TEvRequestHiveNodeStats(), 0, GetPipeConfigWithRetries());
+                TAutoPtr<IEventHandle> handle;
+                auto reply = runtime.GrabEdgeEventRethrow<TEvHive::TEvResponseHiveNodeStats>(handle, TDuration::Seconds(30));
+                UNIT_ASSERT_C(reply, "No node stats from Hive " << hive);
+                auto missing = nodeIds;
+                for (const auto& node : reply->Record.GetNodeStats()) {
+                    const auto& domain = node.GetNodeDomain();
+                    if (!node.HasLastAliveTimestamp() && TPathId(domain.GetSchemeShard(), domain.GetPathId()) == tenantDomain) {
+                        missing.erase(node.GetNodeId());
+                    }
+                }
+                if (missing.empty()) {
+                    break;
+                }
+                UNIT_ASSERT_C(TInstant::Now() < deadline, "Hive " << hive << " still waiting for nodes " << JoinSeq(", ", missing));
+                Sleep(TDuration::MilliSeconds(100));
+            }
+        }
+
         // Each Hive reply is matched to its action by cookie, so all of them must carry it through the tenant hive
         {
             Ydb::Maintenance::CreateMaintenanceTaskRequest request;
             request.mutable_task_options()->set_availability_mode(Ydb::Maintenance::AVAILABILITY_MODE_WEAK);
             request.mutable_task_options()->set_task_uid("cordon-task");
-            for (const auto nodeIdx : tenants.List("/Root/db1")) {
+            for (const auto nodeId : nodeIds) {
                 auto* cordon = request.add_action_groups()->add_actions()->mutable_cordon_action();
-                cordon->mutable_scope()->set_node_id(runtime.GetNodeId(nodeIdx));
+                cordon->mutable_scope()->set_node_id(nodeId);
             }
-            UNIT_ASSERT_VALUES_EQUAL(request.action_groups_size(), 2);
 
             auto ev = std::make_unique<NCms::TEvCms::TEvCreateMaintenanceTaskRequest>();
             ev->Record.SetUserSID("test-user");
@@ -404,13 +437,19 @@ Y_UNIT_TEST_SUITE(THiveTestWithTenants) {
         };
 
         static constexpr int MAX_RETRIES = 100;
+        bool drainStarted = false;
         for (int i = 0;; ++i) {
             const auto status = getActionStatus();
             if (status == Ydb::Maintenance::ActionState::ACTION_STATUS_PERFORMED) {
                 break;
             }
-            UNIT_ASSERT_C(status == Ydb::Maintenance::ActionState::ACTION_STATUS_IN_PROGRESS,
-                "Unexpected action status " << Ydb::Maintenance::ActionState::ActionStatus_Name(status));
+            // CMS may acknowledge the task before the tenant Hive sees the drain.
+            if (status == Ydb::Maintenance::ActionState::ACTION_STATUS_IN_PROGRESS) {
+                drainStarted = true;
+            } else {
+                UNIT_ASSERT_C(!drainStarted && status == Ydb::Maintenance::ActionState::ACTION_STATUS_UNSPECIFIED,
+                    "Unexpected action status " << Ydb::Maintenance::ActionState::ActionStatus_Name(status));
+            }
             UNIT_ASSERT_C(i < MAX_RETRIES, "Drain did not finish");
             Sleep(TDuration::MilliSeconds(100));
         }

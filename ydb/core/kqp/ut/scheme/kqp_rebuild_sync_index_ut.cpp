@@ -56,6 +56,16 @@ Y_UNIT_TEST_SUITE(KqpRebuildSyncIndex) {
             return response.GetPathId();
         };
         const auto originalId = implId();
+        const auto showCreate = [&] {
+            const auto result = execute("SHOW CREATE TABLE `/Root/TestTable`;");
+            TResultSetParser parser(result.GetResultSet(0));
+            UNIT_ASSERT(parser.TryNextRow());
+            const auto ddl = parser.ColumnParser("CreateQuery").GetOptionalUtf8();
+            UNIT_ASSERT(ddl.has_value());
+            return *ddl;
+        };
+        const auto originalDdl = showCreate();
+        UNIT_ASSERT_STRING_CONTAINS(originalDdl, "INDEX `idx` GLOBAL SYNC");
 
         TBlockEvents<TEvDataShard::TEvBuildIndexCreateRequest> scan(runtime);
         TBlockEvents<NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction> publish(runtime, [](const auto& ev) {
@@ -74,6 +84,7 @@ Y_UNIT_TEST_SUITE(KqpRebuildSyncIndex) {
         runtime.WaitFor("rebuild snapshot scan", [&] { return !scan.empty() || rebuild.HasValue(); });
         UNIT_ASSERT_C(!scan.empty(), rebuild.GetValueSync().GetIssues().ToString());
         const auto buildId = scan.front()->Get()->Record.GetId();
+        UNIT_ASSERT_VALUES_EQUAL(showCreate(), originalDdl);
 
         execute(R"(UPDATE TestTable SET Tag = 20u, Value = "moved" WHERE Key = 1u;)");
         execute("DELETE FROM TestTable WHERE Key = 2u;");
@@ -89,6 +100,7 @@ Y_UNIT_TEST_SUITE(KqpRebuildSyncIndex) {
             runtime.WaitFor("replayed rebuild publication", [&] { return !publish.empty(); });
         }
         UNIT_ASSERT_VALUES_EQUAL(implId(), originalId);
+        UNIT_ASSERT_VALUES_EQUAL(showCreate(), originalDdl);
         const auto live = execute("SELECT Key, COALESCE(Value, \"\") FROM TestTable VIEW idx WHERE Tag = 10u ORDER BY Key;");
         CompareYson(R"([[3u;"covered"];[5u;"inserted"]])", FormatResultSetYson(live.GetResultSet(0)));
 

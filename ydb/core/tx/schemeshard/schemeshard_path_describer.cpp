@@ -891,6 +891,11 @@ void TPathDescriber::DescribeTable(const TActorContext& ctx, TPathId pathId, TPa
 
         switch (childPath->PathType) {
         case NKikimrSchemeOp::EPathTypeTableIndex:
+            if (Params.GetOptions().GetOmitIndexRebuildReplacements()
+                && Self->IsActiveIndexRebuildReplacement(*childPath))
+            {
+                break;
+            }
             Self->DescribeTableIndex(
                 childPathId, childName, returnConfig, returnIndexTableBoundaries, *entry->AddTableIndexes()
             );

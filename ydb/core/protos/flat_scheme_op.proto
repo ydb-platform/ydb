@@ -2338,6 +2338,7 @@ message TDescribeOptions {
     optional bool ReturnIndexTableBoundaries = 11 [default = false];
     optional bool ReturnSecretValue = 12 [default = false];
     optional bool ReturnSoleTopicReplication = 13 [default = false];
+    optional bool OmitIndexRebuildReplacements = 14 [default = false];
 }
 
 // Request to read scheme for a specific path

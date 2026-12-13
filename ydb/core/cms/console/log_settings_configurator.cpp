@@ -337,10 +337,10 @@ std::shared_ptr<NActors::NStructuredLog::ILogSink> TLogSettingsConfigurator::Cre
         return std::make_shared<Class>(settings);                                                             \
     }
 
-    #define TRY_CREATE_EVENT_SINK(TemplateClass, LogClass, GetSettings)                                       \
+#define TRY_CREATE_EVENT_SINK(TemplateClass, LogClass, GetSettings)                                           \
         TRY_CREATE_SINK(TemplateClass <LogClass>, GetSettings);
 
-    #define TRY_CREATE_EVENT_SINKS(TemplateClass, GetSettings)                                                \
+#define TRY_CREATE_EVENT_SINKS(TemplateClass, GetSettings)                                                    \
         TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::TKqpEventLog, GetSettings);                     \
         TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::TDataShardTliEventLog, GetSettings);            \
         TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::TSessionTliEventLog, GetSettings);              \

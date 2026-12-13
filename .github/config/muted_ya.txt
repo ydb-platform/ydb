@@ -50,11 +50,8 @@ ydb/core/kqp/ut/new_parser/fallback KqpYqlCoverage.QueryPragmasAndScalarExpressi
 ydb/core/kqp/ut/new_parser/fallback KqpYqlCoverage.StoredRandomGeneratedSchemaUsesFallback
 ydb/core/kqp/ut/new_parser/fallback KqpYqlCoverage.TemporaryTablesUseSessionMetadata
 ydb/core/kqp/ut/olap KqpOlapColumnDefaults.SparsedDefaultChangeViaPlainKeepsValues
-ydb/core/kqp/ut/olap KqpOlapScanCleanup.ColumnDataRequestAfterCleanupDoesNotCrash
 ydb/core/kqp/ut/olap KqpOlapTiering.DeletedTierLookup
 ydb/core/kqp/ut/olap unittest.[*/*] chunk
-ydb/core/kqp/ut/query KqpAnalyze.AnalyzeTable+ColumnStore
-ydb/core/kqp/ut/query KqpAnalyze.AnalyzeTable-ColumnStore
 ydb/core/kqp/ut/query KqpLimits.OutOfSpaceYQLUpsertFail
 ydb/core/kqp/ut/query unittest.[*/*] chunk
 ydb/core/kqp/ut/scheme KqpScheme.CreateDropTableViaApiMultipleTime
@@ -139,7 +136,6 @@ ydb/tests/compatibility/workloads test_snapshot_retention.py.TestSnapshotRetenti
 ydb/tests/compatibility/workloads test_snapshot_retention.py.TestSnapshotRetentionLegacyRolling.test_snapshot_and_copy_during_upgrade_and_downgrade[rolling_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/workloads test_workload_manager.py.TestWorkloadManagerMixedCluster.test_workload_manager_mixed_cluster[mixed_prestable-27-1-1_and_stable-26-4-1]
 ydb/tests/fq/mem_alloc test_alloc_default.py.TestAlloc.test_default_delta[kikimr0]
-ydb/tests/fq/parser_ut TParserTest.TestStringRaw
 ydb/tests/fq/streaming test_rescaling.py.TestRescaling.test_pq_source_rescaling_partition_increase[local]
 ydb/tests/fq/streaming/logbroker py3test.sole chunk
 ydb/tests/fq/yds test_recovery.py.TestRecovery.test_recovery[ydb_cluster0]

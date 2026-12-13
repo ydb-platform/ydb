@@ -65,17 +65,14 @@ public:
         }
 
         if (owner && path->IsTable()) {
-            if (const auto* lock = context.SS->LockedPaths.FindPtr(path->PathId)) {
-                if (const auto* buildId = context.SS->TxIdToIndexBuilds.FindPtr(*lock)) {
-                    const auto* build = context.SS->IndexBuilds.FindPtr(*buildId);
-                    if (build && (*build)->IsGlobalSyncRebuild() && (*build)->TablePathId == path->PathId &&
-                        (*build)->LockTxId == *lock)
-                    {
-                        result->SetError(NKikimrScheme::StatusMultipleModifications,
-                            "Cannot change table owner during a GLOBAL SYNC index rebuild");
-                        return result;
-                    }
-                }
+            const auto* lockTxId = context.SS->LockedPaths.FindPtr(path->PathId);
+            const auto* buildId = lockTxId ? context.SS->TxIdToIndexBuilds.FindPtr(*lockTxId) : nullptr;
+            const auto* build = buildId ? context.SS->IndexBuilds.FindPtr(*buildId) : nullptr;
+
+            if (build && (*build)->IsGlobalSyncRebuild() && (*build)->TablePathId == path->PathId && (*build)->LockTxId == *lockTxId) {
+                result->SetError(NKikimrScheme::StatusMultipleModifications,
+                    "Cannot change table owner during a GLOBAL SYNC index rebuild");
+                return result;
             }
         }
 

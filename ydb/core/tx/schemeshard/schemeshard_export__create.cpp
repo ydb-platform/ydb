@@ -457,13 +457,12 @@ private:
                         continue;
                     }
 
-                    TVector<TString> childParts{childName};
                     for (const auto& [implTableName, implTablePathId] : childPath.Base()->GetChildren()) {
-                        auto implTablePath = childPath.Child(implTableName);
-                        if (implTablePath.IsDeleted()) {
+                        if (childPath.Child(implTableName).IsDeleted()) {
                             continue;
                         }
-                        const auto implTableRelPath = JoinPath(ChildPath(childParts, implTableName));
+
+                        const auto implTableRelPath = JoinPath({childName, implTableName});
                         indexItems.emplace_back(implTableRelPath, implTablePathId, childPath->PathType, itemIdx);
                     }
                 }
@@ -997,10 +996,10 @@ private:
     }
 
     TMaybe<TString> FindIndexSnapshotMismatch(const TExportInfo& exportInfo) const {
-        THashMap<ui32, THashSet<TString>> plannedByTable;
+        THashMap<ui32, THashSet<TString>> plannedIndexTables;
         for (const auto& item : exportInfo.Items) {
             if (item.ParentIdx != Max<ui32>()) {
-                plannedByTable[item.ParentIdx].insert(item.SourcePathName);
+                plannedIndexTables[item.ParentIdx].insert(item.SourcePathName);
             }
         }
 
@@ -1015,7 +1014,7 @@ private:
                 return TStringBuilder() << "Export snapshot is missing table '" << item.SourcePathName << "'";
             }
 
-            auto& planned = plannedByTable[itemIdx];
+            auto& planned = plannedIndexTables[itemIdx];
             for (const auto& [indexName, indexPathId] : snapshot.Base()->GetChildren()) {
                 const auto indexPath = snapshot.Child(indexName);
                 if (indexPath.IsDeleted() || !indexPath.IsTableIndex() || indexPath.IsTableIndex(NKikimrSchemeOp::EIndexTypeGlobalAsync)) {
@@ -1834,6 +1833,7 @@ private:
             }
 
             exportInfo->WaitTxId = InvalidTxId;
+
             if (exportInfo->IncludeIndexData) {
                 if (auto issue = FindIndexSnapshotMismatch(*exportInfo)) {
                     exportInfo->Issue = std::move(*issue);

@@ -2133,6 +2133,7 @@ namespace {
             )");
             env.TestWaitNotification(runtime, txId);
             UploadRow(runtime, "/MyRoot/Table", 0, {1}, {2}, {TCell::Make(1u)}, {TCell::Make(42u)});
+
             TestBuildIndex(runtime, ++txId, schemeShard, "/MyRoot", "/MyRoot/Table", "index", {"value"});
             env.TestWaitNotification(runtime, txId);
             UNIT_ASSERT_VALUES_EQUAL(TestGetBuildIndex(runtime, schemeShard, "/MyRoot", txId).GetIndexBuild().GetState(),
@@ -2164,6 +2165,7 @@ namespace {
                   symmetric_key { key: "0123456789012345" }
                 }
             )" : "";
+
             const auto exportTable = [&](const char* prefix) {
                 TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> backup(runtime, [](const auto& ev) {
                     const auto& record = ev->Get()->Record;
@@ -2224,6 +2226,7 @@ namespace {
                 UNIT_ASSERT_VALUES_EQUAL(metadata.GetIndexes()->size(), 1);
                 UNIT_ASSERT_VALUES_EQUAL(metadata.GetIndexes()->front().ImplTablePrefix, implTablePrefix);
                 UNIT_ASSERT_VALUES_EQUAL(metadata.GetIndexes()->front().ExportPrefix, indexPrefix);
+
                 if (includeIndexData) {
                     UNIT_ASSERT_STRING_CONTAINS(readFile(indexPrefix + "/data_00.csv"), "42");
                 }
@@ -7432,15 +7435,15 @@ state: STATE_ENABLED
     }
 
     Y_UNIT_TEST(ExportDuringIndexRebuild) {
-        CheckExportDuringIndexRebuild(false, false);
+        CheckExportDuringIndexRebuild(/*includeIndexData=*/false, /*encrypted=*/false);
     }
 
     Y_UNIT_TEST(ExportIndexDataDuringIndexRebuild) {
-        CheckExportDuringIndexRebuild(true, false);
+        CheckExportDuringIndexRebuild(/*includeIndexData=*/true, /*encrypted=*/false);
     }
 
     Y_UNIT_TEST(ExportEncryptedDuringIndexRebuild) {
-        CheckExportDuringIndexRebuild(false, true);
+        CheckExportDuringIndexRebuild(/*includeIndexData=*/false, /*encrypted=*/true);
     }
 
     Y_UNIT_TEST(IndexMaterializationGlobalVectorKmeansTree) {

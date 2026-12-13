@@ -50,12 +50,11 @@ public:
         }
 
         if (settings.is_rebuild()) {
-            if (settings.index().has_global_index()) {
-                if (!Self->EnableRebuildGlobalSyncIndexes) {
-                    return Reply(Ydb::StatusIds::PRECONDITION_FAILED,
-                        "GLOBAL SYNC index rebuild is disabled (EnableRebuildGlobalSyncIndexes)");
-                }
-            } else if (!Self->EnableRebuildIndex) {
+            const bool isGlobalSync = settings.index().has_global_index();
+            if (isGlobalSync && !Self->EnableRebuildGlobalSyncIndexes) {
+                return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "GLOBAL SYNC index rebuild is disabled (EnableRebuildGlobalSyncIndexes)");
+            }
+            if (!isGlobalSync && !Self->EnableRebuildIndex) {
                 return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "REBUILD INDEX is disabled (EnableRebuildIndex)");
             }
         }
@@ -468,9 +467,8 @@ private:
                     explain = "REBUILD INDEX cannot change index type";
                     return false;
                 }
-                if (!index.index_columns().empty() || !index.data_columns().empty()
-                    || index.global_index().has_settings() || index.has_parallel())
-                {
+
+                if (!index.index_columns().empty() || !index.data_columns().empty() || index.global_index().has_settings() || index.has_parallel()) {
                     explain = "REBUILD INDEX does not support column or settings overrides for GLOBAL SYNC indexes";
                     return false;
                 }

@@ -15,8 +15,6 @@
 #include <util/string/builder.h>
 #include <util/string/cast.h>
 
-#include <algorithm>
-
 
 namespace NKikimr {
 namespace NSchemeShard {
@@ -81,19 +79,10 @@ static NKikimrSchemeOp::TPathDescription GetDescription(TSchemeShard* ss, const 
     opts.SetReturnBoundaries(true);
     opts.SetReturnIndexTableBoundaries(true);
     opts.SetShowPrivateTable(true);
+    opts.SetOmitIndexRebuildReplacements(true);
 
-    auto desc = DescribePath(ss, TlsActivationContext->AsActorContext(), pathId, opts);
-    auto description = desc->GetRecord().GetPathDescription();
-
-    if (description.HasTable()) {
-        auto* indexes = description.MutableTable()->MutableTableIndexes();
-        indexes->erase(std::remove_if(indexes->begin(), indexes->end(), [ss](const auto& index) {
-            const auto* indexPath = ss->PathsById.FindPtr(TPathId(index.GetPathOwnerId(), index.GetLocalPathId()));
-            return indexPath && ss->IsActiveIndexRebuildReplacement(**indexPath);
-        }), indexes->end());
-    }
-
-    return description;
+    const auto desc = DescribePath(ss, TlsActivationContext->AsActorContext(), pathId, opts);
+    return desc->GetRecord().GetPathDescription();
 }
 
 static TString ComputeIndexItemSuffix(

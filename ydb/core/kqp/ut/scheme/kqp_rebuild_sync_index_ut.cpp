@@ -24,6 +24,7 @@ Y_UNIT_TEST_SUITE(KqpRebuildSyncIndex) {
         auto& server = kikimr.GetTestServer();
         auto& runtime = *server.GetRuntime();
         auto client = kikimr.RunCall([&] { return kikimr.GetQueryClient(); });
+
         auto run = [&](const TString& query) {
             return kikimr.RunCall([&] {
                 return client.ExecuteQuery(query, TTxControl::NoTx(), NoRetryExecuteQuerySettings()).ExtractValueSync();
@@ -48,6 +49,7 @@ Y_UNIT_TEST_SUITE(KqpRebuildSyncIndex) {
             UPSERT INTO TestTable (Key, Tag, Value) VALUES
                 (1u, 10u, "old"), (2u, 10u, "delete"), (3u, 10u, "cover"), (4u, 20u, "keep");
         )");
+
         const auto sender = runtime.AllocateEdgeActor();
         const TString implPath = "/Root/TestTable/idx/indexImplTable";
         auto implId = [&] {
@@ -56,6 +58,7 @@ Y_UNIT_TEST_SUITE(KqpRebuildSyncIndex) {
             return response.GetPathId();
         };
         const auto originalId = implId();
+
         const auto showCreate = [&] {
             const auto result = execute("SHOW CREATE TABLE `/Root/TestTable`;");
             TResultSetParser parser(result.GetResultSet(0));
@@ -77,6 +80,7 @@ Y_UNIT_TEST_SUITE(KqpRebuildSyncIndex) {
             scan.Stop().Unblock();
             publish.Stop().Unblock();
         };
+
         auto rebuild = kikimr.RunInThreadPool([&] {
             return client.ExecuteQuery("ALTER TABLE TestTable REBUILD INDEX idx;", TTxControl::NoTx(),
                 NoRetryExecuteQuerySettings()).ExtractValueSync();
@@ -101,6 +105,7 @@ Y_UNIT_TEST_SUITE(KqpRebuildSyncIndex) {
         }
         UNIT_ASSERT_VALUES_EQUAL(implId(), originalId);
         UNIT_ASSERT_VALUES_EQUAL(showCreate(), originalDdl);
+
         const auto live = execute("SELECT Key, COALESCE(Value, \"\") FROM TestTable VIEW idx WHERE Tag = 10u ORDER BY Key;");
         CompareYson(R"([[3u;"covered"];[5u;"inserted"]])", FormatResultSetYson(live.GetResultSet(0)));
 
@@ -109,6 +114,7 @@ Y_UNIT_TEST_SUITE(KqpRebuildSyncIndex) {
             << move.GetSrcPath() << "` WHERE Tag = 10u;");
         UNIT_ASSERT_C(!privateView.IsSuccess(), "The replacement index is readable before publication");
         UNIT_ASSERT_STRING_CONTAINS(privateView.GetIssues().ToString(), "is not ready to use");
+
         execute(R"(UPDATE TestTable SET Tag = 30u, Value = "late" WHERE Key = 5u;)");
 
         publish.Stop().Unblock();
@@ -195,6 +201,7 @@ Y_UNIT_TEST_SUITE(KqpRebuildSyncIndex) {
         const auto rebuilt = runtime.WaitFuture(rebuild);
         UNIT_ASSERT_C(rebuilt.IsSuccess(), rebuilt.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(readOwner(), originalOwner);
+
         const auto changed = changeOwner();
         UNIT_ASSERT_C(changed.IsSuccess(), changed.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(readOwner(), newOwner);

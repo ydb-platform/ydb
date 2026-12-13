@@ -1553,6 +1553,54 @@ Y_UNIT_TEST_SUITE(TestSqsTopicHttpProxy) {
             UNIT_ASSERT_VALUES_EQUAL(GetByPath<TString>(json1, "__type"), "AWS.SimpleQueueService.NonExistentQueue");
         }
 
+        // AWS Java SDK v1 posts operations that carry QueueUrl to the path of that absolute URL.
+        Y_UNIT_TEST_F(TestAwsSdkSendMessageUsesQueueUrlPath, TFixture) {
+            const TString queueName = "SdkQueueUrlJson";
+            auto created = CreateQueue({{"QueueName", queueName}});
+            const TString queueUrl = GetByPath<TString>(created, "QueueUrl");
+            const TString queuePath = GetPathFromFullQueueUrl(queueUrl);
+            UNIT_ASSERT(queuePath.StartsWith("/v1/"));
+            UNIT_ASSERT(queuePath.Contains("//"));
+
+            auto ok = SendMessage({
+                {"QueueUrl", queueUrl},
+                {"MessageBody", "via-database-endpoint"},
+            });
+            UNIT_ASSERT(!GetByPath<TString>(ok, "MessageId").empty());
+
+            NJson::TJsonMap request{
+                {"QueueUrl", queueUrl},
+                {"MessageBody", "via-queue-url-path"},
+            };
+            auto res = SendHttpRequest(
+                queuePath,
+                "AmazonSQS.SendMessage",
+                request,
+                FormAuthorizationStr("ru-central1"));
+            UNIT_ASSERT_VALUES_EQUAL_C(res.HttpCode, 200, res.Body);
+            NJson::TJsonMap json;
+            UNIT_ASSERT(NJson::ReadJsonTree(res.Body, &json, true));
+            UNIT_ASSERT(!GetByPath<TString>(json, "MessageId").empty());
+
+            const TString otherDatabaseQueueUrl =
+                "http://example.amazonaws.com/v1/6//Other/4/name/16/ydb-sqs-consumer";
+            auto mismatch = SendHttpRequest(
+                queuePath,
+                "AmazonSQS.SendMessage",
+                NJson::TJsonMap{
+                    {"QueueUrl", otherDatabaseQueueUrl},
+                    {"MessageBody", "other-database"},
+                },
+                FormAuthorizationStr("ru-central1"));
+            UNIT_ASSERT_VALUES_EQUAL_C(mismatch.HttpCode, 400, mismatch.Body);
+            NJson::TJsonMap mismatchJson;
+            UNIT_ASSERT(NJson::ReadJsonTree(mismatch.Body, &mismatchJson, true));
+            UNIT_ASSERT_VALUES_EQUAL(GetByPath<TString>(mismatchJson, "__type"), "AccessDeniedException");
+            UNIT_ASSERT_VALUES_EQUAL(
+                GetByPath<TString>(mismatchJson, "message"),
+                "Queue url database  /Other doesn't belong to /Root");
+        }
+
         Y_UNIT_TEST_F(TestSendMessageTooBig, TFixture) {
             auto driver = MakeDriver(*this);
             const TSqsTopicPaths path;

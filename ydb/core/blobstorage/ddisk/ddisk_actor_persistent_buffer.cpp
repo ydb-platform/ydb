@@ -1992,10 +1992,11 @@ namespace NKikimr::NDDisk {
 
     void TDDiskActor::Handle(TEvUnregisterPersistentBuffer::TPtr ev) {
         using TStatus = NKikimrBlobStorage::NDDisk::TReplyStatus;
-        if (!CheckQuery(*ev, nullptr)) {
+        // Preserve the original token if the request waits for PB recovery.
+        TQueryCredentials creds;
+        if (!CheckQueryImpl<false>(*ev, nullptr, creds)) {
             return;
         }
-        const TQueryCredentials creds(ev->Get()->Record.GetCredentials());
         if (!creds.TabletId || creds.DirectBlockGroupIndex > Max<ui8>()) {
             SendReply(*ev, std::make_unique<TEvUnregisterPersistentBufferResult>(TStatus::INCORRECT_REQUEST, "invalid persistent buffer registration"));
             return;

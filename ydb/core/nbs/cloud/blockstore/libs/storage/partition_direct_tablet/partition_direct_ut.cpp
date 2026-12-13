@@ -12,6 +12,7 @@
 #include <ydb/core/nbs/cloud/storage/core/libs/diagnostics/logging.h>
 
 #include <ydb/core/base/counters.h>
+#include <ydb/core/base/services/blobstorage_service_id.h>
 #include <ydb/core/blobstorage/ddisk/ddisk.h>
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
 #include <ydb/core/nbs/nbs1_compat_api/cloud/blockstore/libs/service/service.h>
@@ -1967,6 +1968,80 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
             scopedService,
             CreateNbsConfig(EWriteMode::DirectWrite));
         UNIT_ASSERT_VALUES_EQUAL(3u, deleteRequestCount);
+    }
+
+    Y_UNIT_TEST(ShouldReleaseRemovedHostPBufferAfterRestart)
+    {
+        TEnvironmentSetup env{{
+            .NodeCount = 8,
+            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+        }};
+        auto scopedService = SetupStorage(env, EWriteMode::DirectWrite);
+        const ui64 partition = CreatePartitionTablet(env);
+        SendAddHostToDBG(env, partition, 0, 0);
+        env.Sim(TDuration::Seconds(10));
+
+        // Drop unregister requests while the removed PersistentBuffer is
+        // unavailable to the removal operation.
+        TActorId removedPBuffer;
+        bool dropUnregister = true;
+        env.Runtime->FilterFunction =
+            [&](ui32, std::unique_ptr<IEventHandle>& ev)
+        {
+            using TAllocate =
+                TEvBlobStorage::TEvControllerAllocateDDiskBlockGroup;
+            const ui32 type = ev->GetTypeRewrite();
+            if (type == TAllocate::EventType) {
+                const auto& operations =
+                    ev->Get<TAllocate>()->Record.GetDirectBlockGroupOperations();
+                for (const auto& operation: operations) {
+                    if (operation.DeletePersistentBuffersSize() == 1) {
+                        const auto& id = operation.GetDeletePersistentBuffers(0)
+                                             .GetPersistentBufferId();
+                        removedPBuffer = MakeBlobStoragePersistentBufferId(
+                            id.GetNodeId(),
+                            id.GetPDiskId(),
+                            id.GetDDiskSlotId());
+                    }
+                }
+            }
+            return !(dropUnregister &&
+                     type == NDDisk::TEvUnregisterPersistentBuffer::EventType);
+        };
+
+        SendRemoveHostFromDBG(env, partition, 0, 2, 1);
+        env.Sim(TDuration::Seconds(10));
+        UNIT_ASSERT(removedPBuffer);
+
+        const auto hasBarrier = [&]
+        {
+            // The informational request is local to the buffer node.
+            const TActorId edge = env.Runtime->AllocateEdgeActor(
+                removedPBuffer.NodeId(),
+                __FILE__,
+                __LINE__);
+            env.Runtime->Send(
+                new IEventHandle(
+                    removedPBuffer,
+                    edge,
+                    new NDDisk::TEvGetPersistentBufferInfo(false, true)),
+                edge.NodeId());
+            const auto reply =
+                env.WaitForEdgeActorEvent<NDDisk::TEvPersistentBufferInfo>(edge);
+            return reply->Get()->EraseBarriers.contains({partition, 0});
+        };
+        UNIT_ASSERT_C(hasBarrier(), "Expected an existing PBuffer registration");
+
+        RestartTabletNode(
+            env,
+            scopedService,
+            CreateNbsConfig(EWriteMode::DirectWrite));
+
+        dropUnregister = false;
+        env.Sim(TDuration::Seconds(60));
+        const bool barrierRemains = hasBarrier();
+        env.Runtime->FilterFunction = {};
+        UNIT_ASSERT_C(!barrierRemains, "RemoveHost left the PBuffer registered");
     }
 
     Y_UNIT_TEST(ShouldRejectRemoveHostWhileAnotherRemoveHostIsInFlight)

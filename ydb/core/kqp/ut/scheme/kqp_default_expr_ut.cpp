@@ -872,6 +872,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             return TStringBuilder() << "CREATE TABLE TestTable ("
                 << "k Uint64 NOT NULL, first_default Uint64 DEFAULT RandomNumber(1), "
                 << "derived Uint64 AS (k + 1ul) STORED, "
+                << "required_default Uint64 NOT NULL DEFAULT (($x?) -> (COALESCE($x, RandomNumber(3))))(), "
                 << "second_default Uint64 DEFAULT " << secondDefault << ", PRIMARY KEY (k));";
         };
 
@@ -890,8 +891,8 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
 
         fixture.Exec(ddl("(($x?) -> (COALESCE($x, RandomNumber(2))))()"));
         fixture.Exec("INSERT INTO TestTable (k) VALUES (10ul);");
-        fixture.Check("SELECT first_default IS NOT NULL, second_default IS NOT NULL, derived "
-            "FROM TestTable;", "[[%true;%true;[11u]]]");
+        fixture.Check("SELECT first_default IS NOT NULL, second_default IS NOT NULL, required_default IS NOT NULL, derived "
+            "FROM TestTable;", "[[%true;%true;%true;[11u]]]");
     }
 
     Y_UNIT_TEST(StoredDefaultIsNotRevalidatedOnWrite) {

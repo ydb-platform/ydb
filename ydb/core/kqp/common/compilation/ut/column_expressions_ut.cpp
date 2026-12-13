@@ -139,23 +139,31 @@ public:
     TActorId BoardProxy;
 };
 
+void CheckSingleBoardReplicaFallback(bool silentReplicas) {
+    TValidationTest test(2, "/Root/serverless");
+    const auto compiler = test.RegisterCompiler(1);
+    const TString computeDatabase = "/Root/compute";
+    const auto primary = test.ResolveDiscovery(computeDatabase);
+    test.ReplyFromOneBoardReplica(primary, compiler, silentReplicas);
+
+    const auto fallback = test.ResolveDiscovery(computeDatabase);
+    UNIT_ASSERT_UNEQUAL(fallback, primary);
+    test.ReplyFromOneBoardReplica(fallback, compiler, silentReplicas);
+
+    const auto request = test.Runtime.GrabEdgeEvent<TRequest>(compiler, TDuration::Seconds(2));
+    UNIT_ASSERT(request);
+    UNIT_ASSERT_VALUES_EQUAL(request->Get()->Record.GetExpectedComputeDatabase(), computeDatabase);
+    test.ReplyToValidation(*request, Ydb::StatusIds::SUCCESS);
+    test.CheckSuccess();
+}
+
 Y_UNIT_TEST_SUITE(ColumnExpressionValidation) {
-    Y_UNIT_TEST_TWIN(UsesSingleBoardReplicaAfterLookupFails, SilentReplicas) {
-        TValidationTest test(2, "/Root/serverless");
-        const auto compiler = test.RegisterCompiler(1);
-        const TString computeDatabase = "/Root/compute";
-        const auto primary = test.ResolveDiscovery(computeDatabase);
-        test.ReplyFromOneBoardReplica(primary, compiler, SilentReplicas);
+    Y_UNIT_TEST(UsesSingleBoardReplicaAfterLookupFails) {
+        CheckSingleBoardReplicaFallback(/*silentReplicas=*/false);
+    }
 
-        const auto fallback = test.ResolveDiscovery(computeDatabase);
-        UNIT_ASSERT_UNEQUAL(fallback, primary);
-        test.ReplyFromOneBoardReplica(fallback, compiler, SilentReplicas);
-
-        const auto request = test.Runtime.GrabEdgeEvent<TRequest>(compiler, TDuration::Seconds(2));
-        UNIT_ASSERT(request);
-        UNIT_ASSERT_VALUES_EQUAL(request->Get()->Record.GetExpectedComputeDatabase(), computeDatabase);
-        test.ReplyToValidation(*request, Ydb::StatusIds::SUCCESS);
-        test.CheckSuccess();
+    Y_UNIT_TEST(UsesSingleBoardReplicaAfterLookupTimeout) {
+        CheckSingleBoardReplicaFallback(/*silentReplicas=*/true);
     }
 
     Y_UNIT_TEST(RetriesLocalAfterDiscoveryTimeout) {

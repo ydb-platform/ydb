@@ -368,13 +368,12 @@ private:
         const auto requestOwner = NActors::ActorIdFromProto(record.GetOwner());
         const auto owner = requestOwner ? requestOwner : ev->Sender;
         const auto [it, inserted] = ActiveColumnExpressionValidations.try_emplace(owner, ev->Sender, ev->Cookie);
-        if (inserted) {
-            it->second.Worker = Register(CreateColumnExpressionValidationWorker(std::move(ev), TableServiceConfig,
-                KqpSettings, ModuleResolverState, owner));
-            return;
+        if (!inserted) {
+            return reply(Ydb::StatusIds::OVERLOADED, "KQP column expression validation is busy");
         }
 
-        reply(Ydb::StatusIds::OVERLOADED, "KQP column expression validation is busy");
+        it->second.Worker = Register(CreateColumnExpressionValidationWorker(std::move(ev), TableServiceConfig,
+            KqpSettings, ModuleResolverState, owner));
     }
 
     void Handle(TEvTenantPool::TEvTenantPoolStatus::TPtr& ev) {
@@ -389,21 +388,24 @@ private:
     void Handle(NPrivateEvents::TEvCancelColumnExpressionValidation::TPtr& ev) {
         const auto requestOwner = NActors::ActorIdFromProto(ev->Get()->Record.GetOwner());
         const auto owner = requestOwner ? requestOwner : ev->Sender;
-        if (auto* active = ActiveColumnExpressionValidations.FindPtr(owner);
-            active && active->Sender == ev->Sender && active->Cookie == ev->Cookie && !active->Cancelled)
-        {
-            active->Cancelled = true;
-            Send(active->Worker, new TEvCancelColumnExpressionValidationWorker());
+        auto* active = ActiveColumnExpressionValidations.FindPtr(owner);
+        if (!active || active->Sender != ev->Sender || active->Cookie != ev->Cookie || active->Cancelled) {
+            return;
         }
+
+        active->Cancelled = true;
+        Send(active->Worker, new TEvCancelColumnExpressionValidationWorker());
     }
 
     void Handle(TEvColumnExpressionValidationDone::TPtr& ev, const TActorContext& ctx) {
         auto& done = *ev->Get();
         const auto active = ActiveColumnExpressionValidations.find(done.Owner);
         Y_ABORT_UNLESS(active != ActiveColumnExpressionValidations.end() && active->second.Worker == ev->Sender);
+
         if (done.Response && !active->second.Cancelled) {
             Send(active->second.Sender, done.Response.Release(), 0, active->second.Cookie);
         }
+
         ActiveColumnExpressionValidations.erase(active);
         ProcessQueue(ctx);
     }

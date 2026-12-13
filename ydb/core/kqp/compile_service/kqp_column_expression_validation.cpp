@@ -75,18 +75,21 @@ TString CollectRowColumnTypes(const NKikimrKqp::TColumnExpressionValidationInput
         }
 
         result.Items.push_back(ctx.MakeType<TItemExprType>(name, MakeColumnType(column, typeInfo, ctx)));
-        if (column.HasExpression()) {
-            const auto& expression = column.GetExpression();
-            if (!expression.HasSql()) {
-                return "Unsupported expression format for column: " + name;
-            }
-            if (const auto reason = config.GetColumnExpressionConfigError(expression.GetWritable()); !reason.empty()) {
-                return TStringBuilder() << reason << ". Column: " << name;
-            }
-            result.ExpressionColumnIndices.push_back(result.Items.size() - 1);
-            if (!expression.GetWritable()) {
-                result.GeneratedColumnNames.insert(name);
-            }
+        if (!column.HasExpression()) {
+            continue;
+        }
+
+        const auto& expression = column.GetExpression();
+        if (!expression.HasSql()) {
+            return "Unsupported expression format for column: " + name;
+        }
+        if (const auto reason = config.GetColumnExpressionConfigError(expression.GetWritable()); !reason.empty()) {
+            return TStringBuilder() << reason << ". Column: " << name;
+        }
+
+        result.ExpressionColumnIndices.push_back(result.Items.size() - 1);
+        if (!expression.GetWritable()) {
+            result.GeneratedColumnNames.insert(name);
         }
     }
 
@@ -117,8 +120,9 @@ bool ValidateColumnExpression(const NKikimrKqp::TColumnExpressionValidationInput
 {
     const auto& name = column.GetName();
     const auto& expression = column.GetExpression();
-    const auto& text = expression.GetSql().GetText();
-    const auto version = expression.GetSql().GetVersion();
+    const auto& expressionSql = expression.GetSql();
+    const auto& text = expressionSql.GetText();
+    const auto version = expressionSql.GetVersion();
     result.SetName(name);
 
     if (expression.GetWritable()) {
@@ -176,14 +180,17 @@ private:
         }
 
         if (TActivationContext::Now() >= Deadline) {
-            Reply(Ydb::StatusIds::UNAVAILABLE, ValidationTimeout);
-        } else if (error) {
-            Reply(Ydb::StatusIds::BAD_REQUEST, std::move(error));
-        } else if (NextExpression < Columns.ExpressionColumnIndices.size()) {
-            Send(SelfId(), new TEvColumnExpressionValidationContinue());
-        } else {
-            Reply(Ydb::StatusIds::SUCCESS);
+            return Reply(Ydb::StatusIds::UNAVAILABLE, ValidationTimeout);
         }
+        if (error) {
+            return Reply(Ydb::StatusIds::BAD_REQUEST, std::move(error));
+        }
+
+        if (NextExpression < Columns.ExpressionColumnIndices.size()) {
+            Send(SelfId(), new TEvColumnExpressionValidationContinue());
+            return;
+        }
+        Reply(Ydb::StatusIds::SUCCESS);
     }
 
     void Cancel() {
@@ -199,6 +206,7 @@ private:
         } else {
             record.SetError(std::move(error));
         }
+
         Finish(std::move(response));
     }
 
@@ -213,6 +221,7 @@ private:
         config->Init(Settings->DefaultSettings.GetDefaultSettings(), cluster, Settings->Settings, false);
         config->ApplyServiceConfig(TableServiceConfig);
         config->FreezeDefaults();
+
         Ctx.NodesAllocationLimit = config->_KqpExprNodesAllocationLimit.Get().GetRef();
         Ctx.StringsAllocationLimit = config->_KqpExprStringsAllocationLimit.Get().GetRef();
 
@@ -220,6 +229,7 @@ private:
         config->FeatureFlags = appData->FeatureFlags;
         const auto* registry = appData->FunctionRegistry;
         Types = MakeValidationTypeContext(*config, Modules->ModuleResolver, registry);
+
         TKqpTranslationSettingsBuilder builder(EKikimrQueryType::Query, cluster, {}, config->GetYqlBindingsMode(), nullptr);
         builder.SetFromConfig(*config);
         Sql = {builder.Build(Ctx), builder.GetIsAmbiguityError(), Modules->ModuleResolver,
@@ -238,8 +248,11 @@ private:
     TString ValidateNextColumn() {
         const auto index = Columns.ExpressionColumnIndices[NextExpression++];
         const auto& column = Request->Get()->Record.GetInput().GetColumns(index);
+        const auto& type = *Columns.Items[index]->GetItemType();
+        auto& resultColumn = *Result.AddColumns();
+
         TExprNode::TPtr output;
-        if (ValidateColumnExpression(column, *Columns.Items[index]->GetItemType(), Sql, *Validation, Ctx, *Result.AddColumns())
+        if (ValidateColumnExpression(column, type, Sql, *Validation, Ctx, resultColumn)
             && Gc->Transform({}, output, Ctx) == IGraphTransformer::TStatus::Ok)
         {
             return {};

@@ -641,11 +641,13 @@ public:
             auto& column = *schema.AddColumns();
             column.SetName(TStringBuilder() << "value" << i);
             column.SetType("Uint64");
+
             auto& expression = *column.MutableDefaultFromExpression();
             expression.SetWritable(true);
             expression.SetStored(true);
             expression.SetExprText("RandomNumber(1)");
         }
+
         auto request = MakeHolder<NPrivateEvents::TEvValidateColumnExpressionsRequest>(schema);
         if (owner) {
             NActors::ActorIdToProto(owner, request->Record.MutableOwner());
@@ -924,6 +926,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         TKikimrSettings settings(config);
         settings.SetWithSampleTables(false).SetNodeCount(Remote ? 2 : 1).SetUseRealThreads(Remote);
         settings.FeatureFlags.SetDisablePgCompatibility(true);
+
         TTestFixture fixture(settings);
         auto& kikimr = fixture.Runner();
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
@@ -949,6 +952,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             expression.SetWritable(writable);
             expression.SetStored(stored);
         };
+
         addExpression("default_value", "Uint64", "NullIf(RandomNumber(1), 0ul)", true, true);
         addExpression("stored_value", "Uint64", "key + 1ul", false, true);
         addExpression("virtual_value", "Uint64", "key + 2ul", false, false);
@@ -1026,12 +1030,14 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
     Y_UNIT_TEST(ColumnExpressionValidationChecksMemoryBudget) {
         constexpr ui64 stringLimit = 64 * 1024;
         constexpr ui64 nodeLimit = 512;
+
         NKikimrKqp::TKqpSetting stringBudget;
         stringBudget.SetName("_KqpExprStringsAllocationLimit");
         stringBudget.SetValue(ToString(stringLimit));
         NKikimrKqp::TKqpSetting nodeBudget;
         nodeBudget.SetName("_KqpExprNodesAllocationLimit");
         nodeBudget.SetValue(ToString(nodeLimit));
+
         TKikimrRunner kikimr(TKikimrSettings(DefaultExprAppConfig()).SetKqpSettings({stringBudget, nodeBudget})
             .SetWithSampleTables(false).SetUseRealThreads(false));
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
@@ -1059,6 +1065,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             expression.SetStored(true);
             expression.SetExprText(writable ? "RandomNumber(1)" : "key + 1ul");
         }
+
         const auto accepted = validate(wide);
         UNIT_ASSERT_VALUES_EQUAL_C(accepted->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, accepted->Get()->Record.GetError());
         const auto& validated = accepted->Get()->Record.GetResult();
@@ -1077,6 +1084,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         expression.SetWritable(true);
         expression.SetStored(true);
         expression.SetExprText(TStringBuilder() << "CAST('" << TString(2 * stringLimit, 'x') << "' AS String)");
+
         const auto rejected = validate(oversized);
         UNIT_ASSERT_VALUES_EQUAL_C(rejected->Get()->Record.GetStatus(), Ydb::StatusIds::BAD_REQUEST, rejected->Get()->Record.GetError());
         UNIT_ASSERT_STRING_CONTAINS(rejected->Get()->Record.GetError(), TStringBuilder() << "Too large string pool, allowed: " << stringLimit);
@@ -1276,6 +1284,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         auto step = steps.front()->Release();
         steps.pop_front();
         steps.Stop();
+
         NActors::TBlockEvents<TEvColumnExpressionValidationDone> completions(test.Runtime,
             [&](const auto& ev) { return ev->Sender == worker; });
         Y_DEFER { completions.Stop().Unblock(); };

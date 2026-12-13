@@ -33,12 +33,15 @@ NKikimrKqp::TColumnExpressionValidationInput MakeValidationInput(const NKikimrSc
         if (source.HasTypeInfo()) {
             column.MutableTypeInfo()->CopyFrom(source.GetTypeInfo());
         }
+
         if (source.HasDefaultFromExpression()) {
             const auto& definition = source.GetDefaultFromExpression();
             auto& expression = *column.MutableExpression();
             expression.SetWritable(definition.GetWritable());
-            expression.MutableSql()->SetText(definition.GetExprText());
-            expression.MutableSql()->SetVersion(definition.GetExprTextVersion());
+
+            auto& sql = *expression.MutableSql();
+            sql.SetText(definition.GetExprText());
+            sql.SetVersion(definition.GetExprTextVersion());
         }
     }
     return input;
@@ -86,6 +89,7 @@ private:
     void TryNextCandidate() {
         CancelLookup();
         ++Attempt;
+
         if (!Candidates.empty()) {
             return SendValidationRequest();
         }
@@ -112,6 +116,7 @@ private:
         if (ComputeDatabase && (!PreferLocal || nodeId != SelfId().NodeId())) {
             request->Record.SetExpectedComputeDatabase(ComputeDatabase);
         }
+
         Send(MakeKqpColumnExpressionValidationID(nodeId), request.Release(), IEventHandle::FlagTrackDelivery, Attempt);
         Schedule(wait, new TEvents::TEvWakeup(Attempt));
     }
@@ -124,6 +129,7 @@ private:
         auto& entry = request->ResultSet.emplace_back();
         entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpPath;
         entry.RedirectRequired = false;
+
         if (domain) {
             entry.RequestType = NSchemeCache::TSchemeCacheNavigate::TEntry::ERequestType::ByTableId;
             entry.TableId = TTableId(domain.OwnerId, domain.LocalPathId);
@@ -170,10 +176,12 @@ private:
 
         // If the fast lookup's candidates fail, give slower board replies time in the next round.
         LookupMode = LookupMode == EBoardLookupMode::Second ? EBoardLookupMode::SecondWithAllReplies : EBoardLookupMode::Second;
+
         THashSet<ui32> nodes;
         for (const auto& [owner, entry] : ev->Get()->InfoEntries) {
-            if (!entry.Dropped && (!PreferLocal || owner.NodeId() != SelfId().NodeId())) {
-                nodes.insert(owner.NodeId());
+            const auto nodeId = owner.NodeId();
+            if (!entry.Dropped && (!PreferLocal || nodeId != SelfId().NodeId())) {
+                nodes.insert(nodeId);
             }
         }
 
@@ -185,18 +193,22 @@ private:
     }
 
     void Handle(TEvents::TEvWakeup::TPtr& ev) {
-        if (ev->Get()->Tag == 0) {
+        const auto tag = ev->Get()->Tag;
+        if (tag == 0) {
             auto response = MakeHolder<TEvValidateColumnExpressionsResponse>();
             response->Record.SetStatus(Ydb::StatusIds::UNAVAILABLE);
             response->Record.SetError("KQP column expression validation timed out");
             Send(ReplyTo, response.Release());
-            PassAway();
-        } else if (ev->Get()->Tag == Attempt) {
-            if (LookupActor) {
-                return RetryBoardLookup();
-            }
-            TryNextCandidate();
+            return PassAway();
         }
+
+        if (tag != Attempt) {
+            return;
+        }
+        if (LookupActor) {
+            return RetryBoardLookup();
+        }
+        TryNextCandidate();
     }
 
     void Handle(TEvents::TEvUndelivered::TPtr& ev) {
@@ -216,9 +228,9 @@ private:
 
         const auto& record = ev->Get()->Record;
         const auto status = record.GetStatus();
-        if (status == Ydb::StatusIds::UNAVAILABLE || status == Ydb::StatusIds::OVERLOADED
-            || (status == Ydb::StatusIds::SUCCESS && !record.HasResult()))
-        {
+        const bool retryable = status == Ydb::StatusIds::UNAVAILABLE || status == Ydb::StatusIds::OVERLOADED;
+        const bool missingResult = status == Ydb::StatusIds::SUCCESS && !record.HasResult();
+        if (retryable || missingResult) {
             if (ev->Cookie == Attempt) {
                 TryNextCandidate();
             }
@@ -246,11 +258,13 @@ private:
 
     void PassAway() override {
         CancelLookup();
+
         for (const auto& [cookie, nodeId] : OutstandingAttempts) {
             auto cancel = MakeHolder<TEvCancelColumnExpressionValidation>();
             NActors::ActorIdToProto(ReplyTo, cancel->Record.MutableOwner());
             Send(MakeKqpColumnExpressionValidationID(nodeId), cancel.Release(), 0, cookie);
         }
+
         TActorBootstrapped<TColumnExpressionValidator>::PassAway();
     }
 

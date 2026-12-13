@@ -635,6 +635,7 @@ bool CheckColumnExpressionMemoryBudget(const TExprNode& root, TExprContext& ctx,
     if (!sql.EnforceMemoryBudget) {
         return true;
     }
+
     if (ctx.ExprNodes.size() > ctx.NodesAllocationLimit) {
         const auto liveNodes = static_cast<ui64>(std::count_if(ctx.ExprNodes.begin(), ctx.ExprNodes.end(), [](const auto& node) {
             return !node->Dead();
@@ -652,6 +653,7 @@ bool CheckColumnExpressionMemoryBudget(const TExprNode& root, TExprContext& ctx,
             TStringBuilder() << "Too large string pool, allowed: " << ctx.StringsAllocationLimit << ", current: " << poolSize));
         return false;
     }
+
     return true;
 }
 
@@ -705,6 +707,7 @@ bool ValidateDefaultColumnDefinition(const TString& expression, ui32 exprTextVer
     const bool nullableMismatch = requiresNonNull && expressionType->IsOptionalOrNull();
 
     auto body = lambda->TailPtr();
+    // Report a nullability mismatch directly if the underlying types already match.
     const bool needsConversion = !IsSameAnnotation(columnType, *expressionType)
         && !(nullableMismatch && IsSameAnnotation(columnUnwrapped, expressionUnwrapped));
     if (columnUnwrapped.GetKind() != expressionUnwrapped.GetKind()
@@ -720,6 +723,7 @@ bool ValidateDefaultColumnDefinition(const TString& expression, ui32 exprTextVer
         if (!AnnotateDefaultColumnLambda(probe, emptyRowType, ctx, types, disablePgCompatibility, sql)) {
             return false;
         }
+
         expressionType = probe->GetTypeAnn().Get();
         if (!expressionType || !IsSameAnnotation(RemoveOptionality(*expressionType), columnUnwrapped)) {
             ctx.AddError(TIssue(ctx.GetPosition(lambda->Pos()), TStringBuilder()
@@ -734,6 +738,7 @@ bool ValidateDefaultColumnDefinition(const TString& expression, ui32 exprTextVer
             << *expressionType << "). Make the expression non-nullable, for example with COALESCE, or declare the column nullable"));
         return false;
     }
+
     return true;
 }
 

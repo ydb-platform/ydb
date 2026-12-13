@@ -457,6 +457,7 @@ const google::protobuf::Message* ParseSingleColumnExpression(const TString& quer
     if (!NSQLTranslation::ParseTranslationSettings(query, settings, issues)) {
         return nullptr;
     }
+
     if (settings.SyntaxVersion != 1 || settings.Syntax || settings.PgParser) {
         issues.AddIssue(TIssue(TStringBuilder() << subject << " requires SQLv1 syntax"));
         return nullptr;
@@ -477,6 +478,7 @@ const google::protobuf::Message* ParseSingleColumnExpression(const TString& quer
         issues.AddIssue(TIssue(TStringBuilder() << subject << " must be a single scalar expression"));
         return nullptr;
     }
+
     return message;
 }
 
@@ -524,6 +526,7 @@ TExprNode::TPtr CompileSqlV1(const TString& sqlText, TExprContext& ctx,
         auto settings = translationSettings;
         google::protobuf::Arena arena;
         settings.Arena = &arena;
+
         NSQLTranslation::TParsedTokenList tokens;
         TIssues issues;
         const auto* parsed = ParseSingleColumnExpression(query, "Generated column expression", *translators.V1,

@@ -198,6 +198,7 @@ Y_UNIT_TEST_SUITE(ColumnExpressionValidation) {
         literal.SetName("value");
         literal.SetType("String");
         literal.MutableDefaultFromLiteral()->mutable_value()->set_bytes_value(TString(256 * 1024, 'x'));
+
         auto& column = *schema.AddColumns();
         column.SetName("generated");
         column.SetType("Uint64");
@@ -242,6 +243,7 @@ Y_UNIT_TEST_SUITE(ColumnExpressionValidation) {
             return requests.size() == remoteNodes || !results.empty();
         });
         UNIT_ASSERT_VALUES_EQUAL(requests.size(), remoteNodes);
+
         THashSet<ui32> visitedNodes;
         for (const auto& request : requests) {
             visitedNodes.insert(request->GetRecipientRewrite().NodeId());
@@ -264,12 +266,14 @@ Y_UNIT_TEST_SUITE(ColumnExpressionValidation) {
 
         NActors::TBlockEvents<TRequest> requests(test.Runtime, [&](const auto& ev) { return ev->Sender == test.Validator; });
         NActors::TBlockEvents<TResponse> results(test.Runtime, [&](const auto& ev) { return ev->GetRecipientRewrite() == test.Edge; });
+
         test.ReplyToDiscovery(lookup, compilers);
         test.Runtime.WaitFor("local retry or validation timeout", [&] {
             return requests.size() > remoteNodes || !results.empty();
         });
         UNIT_ASSERT_VALUES_EQUAL(requests.size(), remoteNodes + 1);
         UNIT_ASSERT_VALUES_EQUAL(requests.back()->GetRecipientRewrite().NodeId(), test.LocalCompiler.NodeId());
+
         results.Stop();
         test.ReplyToValidation(*requests.back(), Ydb::StatusIds::SUCCESS);
         test.CheckSuccess();
@@ -282,6 +286,7 @@ Y_UNIT_TEST_SUITE(ColumnExpressionValidation) {
 
         NActors::TBlockEvents<TRequest> requests(test.Runtime, [&](const auto& ev) { return ev->Sender == test.Validator; });
         NActors::TBlockEvents<TCancel> cancellations(test.Runtime);
+
         test.ReplyToDiscovery(lookup, compilers);
         test.Runtime.WaitFor("second remote attempt", [&] { return requests.size() == 2; });
         test.ReplyToValidation(*requests.front(), Ydb::StatusIds::SUCCESS);

@@ -429,7 +429,7 @@ void TWriteSessionActor<Protocol>::Handle(typename TEvWriteInit::TPtr& ev, const
     if constexpr (Protocol == EProtocol::Topic) {
         if (TopicsController.GetConverterFactory()->GetNoDCMode()) {
             const bool useDefaultDatabase = enableRelativePaths && EffectiveDatabase.GetOrElse("").empty();
-            ResolveWriterDatabaseFromTopic = useDefaultDatabase && EffectiveDatabase.Defined() && topic_path.StartsWith('/');
+            ResolveWriterDatabaseFromTopic = useDefaultDatabase && EffectiveDatabase.Defined();
             const auto& domains = AppData(ctx)->DomainsInfo;
             const auto* domain = useDefaultDatabase && domains ? domains->Domain.Get() : nullptr;
             if (domain) {
@@ -443,6 +443,7 @@ void TWriteSessionActor<Protocol>::Handle(typename TEvWriteInit::TPtr& ev, const
                 // Preserve a top-level alias or an already domain-qualified path.
                 if (topic_path == logicalPath && domain &&
                     (parts.size() < 2 || parts.front() != domain->Name)) {
+                    ResolveWriterDatabaseFromTopic = false;
                     topic_path = Request->NormalizePath(*EffectiveDatabase + logicalPath);
                 }
             } else {
@@ -480,7 +481,7 @@ void TWriteSessionActor<Protocol>::Handle(typename TEvWriteInit::TPtr& ev, const
         }
     }
 
-    // An absolute path with an explicit empty database must not be scoped to the static root.
+    // Keep an explicitly empty lookup hint unless the domain was used as the path base.
     DiscoveryConverter = TopicsController.GetWriteTopicConverter(
         topic_path, ResolveWriterDatabaseFromTopic ? TString() : EffectiveDatabase.GetOrElse("/Root"), enableRelativePaths);
     if (!DiscoveryConverter->IsValid()) {

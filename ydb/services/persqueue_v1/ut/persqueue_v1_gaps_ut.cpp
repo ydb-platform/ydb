@@ -640,10 +640,12 @@ Y_UNIT_TEST(StreamWriteWithEmptyDatabaseResolvesAbsoluteTenantTopic) {
     UNIT_ASSERT(stub->CreateTopic(&context, create, &created).ok());
     UNIT_ASSERT_VALUES_EQUAL_C(created.operation().status(), Ydb::StatusIds::SUCCESS, created);
 
-    auto session = TStreamWriteSession::Open(*stub, TString(), /*withAuthTicket=*/true);
-    auto resp = InitStreamWrite(*session->Stream, path, "producer");
-    UNIT_ASSERT_VALUES_EQUAL_C(resp.status(), Ydb::StatusIds::SUCCESS, resp);
-    UNIT_ASSERT_C(resp.has_init_response(), resp);
+    for (const auto& spelling : {path, path.substr(1)}) {
+        auto session = TStreamWriteSession::Open(*stub, TString(), /*withAuthTicket=*/true);
+        auto resp = InitStreamWrite(*session->Stream, spelling, "producer");
+        UNIT_ASSERT_VALUES_EQUAL_C(resp.status(), Ydb::StatusIds::SUCCESS, spelling << ": " << resp);
+        UNIT_ASSERT_C(resp.has_init_response(), resp);
+    }
 }
 
 Y_UNIT_TEST(StreamWriteRejectsEmptyAndMissingDatabase) {

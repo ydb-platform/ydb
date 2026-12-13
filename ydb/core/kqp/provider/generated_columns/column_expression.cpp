@@ -632,7 +632,7 @@ TExprNode::TPtr CompileDefaultExpr(const TString& expression, ui32 exprTextVersi
 namespace {
 
 bool ValidateDefaultColumnType(TExprNode::TPtr lambda, const TString& columnName, const TTypeAnnotationNode& columnType,
-    TExprContext& ctx, TTypeAnnotationContext& types, bool disablePgCompatibility)
+    TExprContext& ctx, TTypeAnnotationContext& types, bool disablePgCompatibility, bool requireMatchingTypeKind)
 {
     const auto* emptyRowType = ctx.MakeType<TStructExprType>(TVector<const TItemExprType*>{});
     if (!lambda || !CheckTypeAnnotationEffects(lambda->TailPtr(), ctx)
@@ -657,7 +657,7 @@ bool ValidateDefaultColumnType(TExprNode::TPtr lambda, const TString& columnName
     auto body = lambda->TailPtr();
     const bool needsConversion = !IsSameAnnotation(columnType, *expressionType)
         && !(nullableMismatch && IsSameAnnotation(columnUnwrapped, expressionUnwrapped));
-    if (columnUnwrapped.GetKind() != expressionUnwrapped.GetKind()
+    if ((requireMatchingTypeKind && columnUnwrapped.GetKind() != expressionUnwrapped.GetKind())
         || (needsConversion && TryConvertTo(body, columnType, ctx, types) == IGraphTransformer::TStatus::Error))
     {
         ctx.AddError(TIssue(ctx.GetPosition(lambda->Pos()), TStringBuilder()
@@ -696,7 +696,7 @@ bool ValidateDefaultColumnDefinition(const TString& expression, ui32 exprTextVer
     TTypeAnnotationContext& types, bool disablePgCompatibility)
 {
     return ValidateDefaultColumnType(CompileDefaultExpr(expression, exprTextVersion, columnName, ctx, sql),
-        columnName, columnType, ctx, types, disablePgCompatibility);
+        columnName, columnType, ctx, types, disablePgCompatibility, /*requireMatchingTypeKind=*/true);
 }
 
 bool ValidateStoredDefaultColumnDefinition(const TString& expression, ui32 exprTextVersion, const TString& columnName,
@@ -706,7 +706,8 @@ bool ValidateStoredDefaultColumnDefinition(const TString& expression, ui32 exprT
     const TString query = TStringBuilder() << "SELECT " << expression;
     auto lambda = CompileStoredProjection(query, exprTextVersion, DefaultDiagnostics(columnName), ctx, sql, &columnName);
     return lambda && ValidateDefaultColumnReferences(*lambda, columnName, ctx)
-        && ValidateDefaultColumnType(std::move(lambda), columnName, columnType, ctx, types, disablePgCompatibility);
+        && ValidateDefaultColumnType(std::move(lambda), columnName, columnType, ctx, types, disablePgCompatibility,
+            /*requireMatchingTypeKind=*/false);
 }
 
 TMaybe<TVector<TExprNode::TPtr>> CompileStoredDefaultExprs(TConstArrayRef<TString> expressions, ui32 exprTextVersion, TConstArrayRef<TString> columnNames,

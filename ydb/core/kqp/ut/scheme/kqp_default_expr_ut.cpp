@@ -1008,6 +1008,10 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         rejects("RandomNumber(1)", "Unsafe timestamp cast restricted from SQL v1", /*validateStoredDefaults=*/true);
 
         column.SetType("Uint64");
+        definition.SetExprText("NULL");
+        const auto storedNull = validate(/*validateStoredDefaults=*/true);
+        UNIT_ASSERT_VALUES_EQUAL_C(storedNull->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, storedNull->Get()->Record.GetError());
+
         column.SetNotNull(true);
         rejects("IF(RandomNumber(1) = 0ul, 1ul, NULL)", "expression can evaluate to NULL");
         rejects("IF(RandomNumber(1) = 0ul, 1ul, NULL)", "expression can evaluate to NULL", /*validateStoredDefaults=*/true);

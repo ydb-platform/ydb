@@ -407,6 +407,31 @@ bool CheckCompiledPgCalls(const TExprNode::TPtr& graph, TExprContext& ctx) {
     return true;
 }
 
+bool CheckTranslatedAstBudget(const TAstNode& root, TExprContext& ctx) {
+    TVector<const TAstNode*> pending{&root};
+    ui64 nodeCount = 1;
+    while (!pending.empty() && nodeCount <= ctx.NodesAllocationLimit) {
+        const auto* node = pending.back();
+        pending.pop_back();
+        if (!node->IsList()) {
+            continue;
+        }
+
+        const auto children = node->GetChildren();
+        nodeCount += children.size();
+        if (nodeCount <= ctx.NodesAllocationLimit) {
+            pending.insert(pending.end(), children.begin(), children.end());
+        }
+    }
+
+    if (nodeCount > ctx.NodesAllocationLimit) {
+        ctx.AddError(TIssue(root.GetPosition(),
+            TStringBuilder() << "Too many translated AST nodes, allowed: " << ctx.NodesAllocationLimit));
+        return false;
+    }
+    return true;
+}
+
 const NSQLTranslationV1::TRule_expr* FindSingleProjection(const NSQLTranslationV1::TSQLv1ParserAST& ast) {
     using namespace NSQLTranslationV1;
 
@@ -563,6 +588,10 @@ TExprNode::TPtr CompileSqlV1(const TString& sqlText, TExprContext& ctx,
     }
 
     auto* root = queryAst.Root;
+    if (sql.EnforceMemoryBudget && !CheckTranslatedAstBudget(*root, ctx)) {
+        return nullptr;
+    }
+
     if (generatedBody) {
         TIssues issues;
         if (!CheckTranslatedGeneratedCalls(*root, issues)) {

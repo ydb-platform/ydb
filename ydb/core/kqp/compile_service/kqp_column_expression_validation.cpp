@@ -230,7 +230,8 @@ private:
 
         Ctx.NodesAllocationLimit = config->_KqpExprNodesAllocationLimit.Get().GetRef();
         Ctx.StringsAllocationLimit = config->_KqpExprStringsAllocationLimit.Get().GetRef();
-        Ctx.EnableAllocationLimits();
+        Ctx.StringPool.SetAllocationLimit(Min<ui64>(Ctx.StringsAllocationLimit, Max<size_t>()));
+        Ctx.GcConfig.Settings.NodeCountThreshold = 0;
 
         const auto* appData = AppData();
         config->FeatureFlags = appData->FeatureFlags;
@@ -258,11 +259,13 @@ private:
         const auto& type = *Columns.Items[index]->GetItemType();
         auto& resultColumn = *Result.AddColumns();
 
-        TExprNode::TPtr output;
-        if (ValidateColumnExpression(column, type, Sql, *Validation, Ctx, resultColumn)
-            && Gc->Transform({}, output, Ctx) == IGraphTransformer::TStatus::Ok)
-        {
-            return {};
+        if (ValidateColumnExpression(column, type, Sql, *Validation, Ctx, resultColumn)) {
+            // Start the collector at the configured zero threshold for each completed column.
+            Gc->Rewind();
+            TExprNode::TPtr output;
+            if (Gc->Transform({}, output, Ctx) == IGraphTransformer::TStatus::Ok) {
+                return {};
+            }
         }
 
         const auto error = Ctx.IssueManager.GetIssues().ToOneLineString();
@@ -277,7 +280,7 @@ private:
     const TInstant Deadline;
     TActorId Parent;
     TExprContext Ctx;
-    TAutoPtr<IGraphTransformer> Gc = CreateGcNodeTransformer(/*collectOnEveryTransform=*/true);
+    TAutoPtr<IGraphTransformer> Gc = CreateGcNodeTransformer();
     TRowColumnTypes Columns;
     TIntrusivePtr<TTypeAnnotationContext> Types;
     TColumnExpressionSql Sql;

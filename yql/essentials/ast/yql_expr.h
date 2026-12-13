@@ -2954,16 +2954,8 @@ struct TExprContext: private TNonCopyable {
     explicit TExprContext(ui64 nextUniqueId = 0ULL);
     ~TExprContext();
 
-    void EnableAllocationLimits() {
-        EnforceAllocationLimits_ = true;
-        StringPool.SetAllocationLimit(Min<ui64>(StringsAllocationLimit, Max<size_t>()));
-    }
-
     ui64 AllocateNextUniqueId() {
         ENSURE_NOT_FROZEN_CTX
-        if (Y_UNLIKELY(EnforceAllocationLimits_ && ExprNodes.size() >= NodesAllocationLimit)) {
-            ythrow yexception() << "Too many allocated nodes, allowed: " << NodesAllocationLimit;
-        }
         const auto ret = ++NextUniqueId;
         return ret;
     }
@@ -3182,8 +3174,6 @@ struct TExprContext: private TNonCopyable {
     }
 
 private:
-    bool EnforceAllocationLimits_ = false;
-
     using TPositionHandleEqualPred = std::function<bool(TPositionHandle, TPositionHandle)>;
     using TPositionHandleHasher = std::function<size_t(TPositionHandle)>;
 

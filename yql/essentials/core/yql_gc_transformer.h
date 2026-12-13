@@ -5,6 +5,6 @@
 
 namespace NYql {
 
-TAutoPtr<IGraphTransformer> CreateGcNodeTransformer(bool collectOnEveryTransform = false);
+TAutoPtr<IGraphTransformer> CreateGcNodeTransformer();
 
 } // namespace NYql

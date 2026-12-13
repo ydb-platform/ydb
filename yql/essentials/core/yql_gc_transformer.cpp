@@ -7,9 +7,7 @@ namespace {
 
 class TGcNodeTransformer: public TSyncTransformerBase {
 public:
-    explicit TGcNodeTransformer(bool collectOnEveryTransform)
-        : CollectOnEveryTransform_(collectOnEveryTransform)
-    {}
+    TGcNodeTransformer() = default;
 
     TStatus DoTransform(TExprNode::TPtr input, TExprNode::TPtr& output, TExprContext& ctx) override {
         output = input;
@@ -18,7 +16,7 @@ public:
             CurrentThreshold_ = ctx.GcConfig.Settings.NodeCountThreshold;
         }
 
-        if (!CollectOnEveryTransform_ && ctx.NodeAllocationCounter < LastGcCount_ + CurrentThreshold_) {
+        if (ctx.NodeAllocationCounter < LastGcCount_ + CurrentThreshold_) {
             return TStatus::Ok;
         }
 
@@ -79,15 +77,14 @@ public:
     }
 
 private:
-    const bool CollectOnEveryTransform_;
     ui64 LastGcCount_ = 0;
     ui64 CurrentThreshold_ = 0;
 };
 
 } // namespace
 
-TAutoPtr<IGraphTransformer> CreateGcNodeTransformer(bool collectOnEveryTransform) {
-    return new TGcNodeTransformer(collectOnEveryTransform);
+TAutoPtr<IGraphTransformer> CreateGcNodeTransformer() {
+    return new TGcNodeTransformer();
 }
 
 } // namespace NYql

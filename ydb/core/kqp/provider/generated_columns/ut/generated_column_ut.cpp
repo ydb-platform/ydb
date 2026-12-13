@@ -245,18 +245,18 @@ Y_UNIT_TEST_SUITE(GeneratedColumnCompiler) {
         UNIT_ASSERT_STRING_CONTAINS(Ctx.IssueManager.GetIssues().ToString(), "Unsafe timestamp cast restricted from SQL v1");
     }
 
-    Y_UNIT_TEST_F(StopsGraphAllocationBeforeExceedingBudget, TFixture) {
-        Ctx.NodesAllocationLimit = 4;
-        Ctx.EnableAllocationLimits();
+    Y_UNIT_TEST_F(RejectsOversizedTranslatedAstBeforeAllocatingGraph, TFixture) {
+        Ctx.NodesAllocationLimit = 10;
+        Sql.EnforceMemoryBudget = true;
 
-        UNIT_ASSERT_EXCEPTION_CONTAINS(CompileDefaultExpr("RandomNumber(1) + RandomNumber(2)", 1, "value", Ctx, Sql),
-            yexception, "Too many allocated nodes, allowed: 4");
-        UNIT_ASSERT_VALUES_EQUAL(Ctx.ExprNodes.size(), 4u);
+        UNIT_ASSERT(!CompileDefaultExpr("RandomNumber(1)", 1, "value", Ctx, Sql));
+        UNIT_ASSERT_STRING_CONTAINS(Ctx.IssueManager.GetIssues().ToString(), "Too many translated AST nodes, allowed: 10");
+        UNIT_ASSERT(Ctx.ExprNodes.empty());
     }
 
     Y_UNIT_TEST_F(StopsStringPoolGrowthBeforeExceedingBudget, TFixture) {
         Ctx.StringsAllocationLimit = 64 * 1024;
-        Ctx.EnableAllocationLimits();
+        Ctx.StringPool.SetAllocationLimit(Ctx.StringsAllocationLimit);
         Ctx.AppendString(TString(4096, 'x'));
         const auto reserved = Ctx.StringPool.MemoryAllocated() + Ctx.StringPool.MemoryWaste();
 

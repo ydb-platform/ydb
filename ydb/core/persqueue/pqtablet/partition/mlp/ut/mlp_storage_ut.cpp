@@ -4865,12 +4865,14 @@ Y_UNIT_TEST(CommitDelayedMessage) {
         UNIT_ASSERT(message.has_value());
         UNIT_ASSERT_VALUES_EQUAL(message->Status, TStorage::EMessageStatus::Delayed);
     }
-    UNIT_ASSERT(utils.Storage.Commit(0) == EOperationResult::Success);
+    // a delayed message is never delivered, so it cannot be committed by a receipt
+    UNIT_ASSERT(utils.Storage.Commit(0) == EOperationResult::NotInFlight);
     utils.End();
 
-    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetMetrics().DelayedMessageCount, 0);
-    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetMetrics().CommittedMessageCount, 1);
-    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetMetrics().TotalCommittedMessageCount, 1);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetMetrics().DelayedMessageCount, 1);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetMetrics().CommittedMessageCount, 0);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetMetrics().TotalCommittedMessageCount, 0);
+    UNIT_ASSERT_VALUES_EQUAL(utils.GetMessage(0)->Status, TStorage::EMessageStatus::Delayed);
     utils.CheckNoNext();
     utils.AssertLoad();
 }
@@ -4888,14 +4890,21 @@ Y_UNIT_TEST(UnlockDelayedReturnsFailed) {
 
 Y_UNIT_TEST(ChangeDeadlineOnDelayedMessage) {
     TUtils utils;
-    UNIT_ASSERT(utils.Storage.AddMessage(0, true, 1, utils.TimeProvider->Now(), TDuration::Seconds(30)));
-    const auto newDeadline = utils.TimeProvider->Now() + TDuration::Seconds(5);
-    UNIT_ASSERT(utils.Storage.ChangeMessageDeadline(0, newDeadline) == EOperationResult::Success);
+    const auto now = utils.TimeProvider->Now();
+    UNIT_ASSERT(utils.Storage.AddMessage(0, true, 1, now, TDuration::Seconds(30)));
+    const auto deadline = utils.GetMessage(0)->ProcessingDeadline;
+
+    utils.Begin();
+    // a delayed message is never delivered, so its visibility cannot be changed by a receipt
+    UNIT_ASSERT(utils.Storage.ChangeMessageDeadline(0, now + TDuration::Seconds(5)) == EOperationResult::NotInFlight);
+    UNIT_ASSERT(utils.Storage.IsBatchEmpty());
+    utils.End();
+    utils.AssertLoad();
 
     auto message = utils.GetMessage(0);
     UNIT_ASSERT(message.has_value());
     UNIT_ASSERT_VALUES_EQUAL(message->Status, TStorage::EMessageStatus::Delayed);
-    UNIT_ASSERT_VALUES_EQUAL(message->ProcessingDeadline, TInstant::Seconds(newDeadline.Seconds()));
+    UNIT_ASSERT_VALUES_EQUAL(message->ProcessingDeadline, deadline);
 }
 
 Y_UNIT_TEST(HasRetentionExpiredMessages) {
@@ -5104,71 +5113,31 @@ Y_UNIT_TEST(StorageSerialization_WAL_MovedToSlowZoneAndRemovedAfterCommittedHead
     loaded.AssertEquals(utils);
 }
 
-// A delayed message that is not the head of its FIFO group is committed: the group keeps its head.
-Y_UNIT_TEST(FifoCommitDelayedTailOfGroup) {
+// Only the head of a FIFO group is delivered, so a message behind it cannot be committed by a receipt,
+// neither a delayed one nor an unprocessed one. The group keeps its head and order.
+Y_UNIT_TEST(FifoCommitOfNotHeadMessageIsRejected) {
     TUtils utils;
     const auto now = utils.TimeProvider->Now();
-    utils.Begin();
-
-    UNIT_ASSERT(utils.Storage.AddMessage(0, true, 7, now));
-    UNIT_ASSERT(utils.Storage.AddMessage(1, true, 7, now, TDuration::Seconds(30)));
-
-    UNIT_ASSERT(utils.Commit(1));
-    UNIT_ASSERT_VALUES_EQUAL(utils.Next(), 0);
-    utils.CheckNoNext();
-    UNIT_ASSERT(utils.Commit(0));
-    utils.CheckNoNext();
-
-    utils.End();
-    utils.AssertLoad();
-}
-
-// A delayed message in the middle of a FIFO group is committed: the order of the other messages is kept.
-Y_UNIT_TEST(FifoCommitDelayedMiddleOfGroup) {
-    TUtils utils;
-    const auto now = utils.TimeProvider->Now();
-    utils.Begin();
 
     UNIT_ASSERT(utils.Storage.AddMessage(0, true, 7, now));
     UNIT_ASSERT(utils.Storage.AddMessage(1, true, 7, now, TDuration::Seconds(30)));
     UNIT_ASSERT(utils.Storage.AddMessage(2, true, 7, now));
-
-    UNIT_ASSERT(utils.Commit(1));
-    UNIT_ASSERT_VALUES_EQUAL(utils.Next(), 0);
-    utils.CheckNoNext();
-    UNIT_ASSERT(utils.Commit(0));
-    UNIT_ASSERT_VALUES_EQUAL(utils.Next(), 2);
-
-    utils.End();
-    utils.AssertLoad();
-}
-
-// A delayed message in the slow zone that is not the head of its FIFO group is committed. The WAL keeps
-// it as an explicit deletion, and replay removes it with its Delayed status without touching the head.
-Y_UNIT_TEST(StorageSerialization_WAL_CommitDelayedTailInSlowZone) {
-    TUtils utils;
-    const auto now = utils.TimeProvider->Now();
-
-    UNIT_ASSERT(utils.Storage.AddMessage(0, true, 7, now));
-    UNIT_ASSERT(utils.Storage.AddMessage(1, true, 7, now, TDuration::Seconds(30)));
-    // the gap in offsets moves offsets 0 and 1 to the slow zone
-    UNIT_ASSERT(utils.Storage.AddMessage(3, true, 8, now));
-    utils.AssertSlowZone({0, 1});
+    // the gap in offsets moves offsets 0, 1 and 2 to the slow zone
+    UNIT_ASSERT(utils.Storage.AddMessage(4, true, 8, now));
+    utils.AssertSlowZone({0, 1, 2});
 
     utils.Begin();
-    UNIT_ASSERT(utils.Commit(1));
+    UNIT_ASSERT(utils.Storage.Commit(1) == EOperationResult::NotInFlight);
+    UNIT_ASSERT(utils.Storage.Commit(2) == EOperationResult::NotInFlight);
+    UNIT_ASSERT(utils.Storage.IsBatchEmpty());
+
+    UNIT_ASSERT_VALUES_EQUAL(utils.Next(TDuration::Seconds(600)), 0);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Next(TDuration::Seconds(600)), 4);
+    utils.CheckNoNext();
+    UNIT_ASSERT(utils.Commit(0));
+    utils.CheckNoNext();
     utils.End();
     utils.AssertLoad();
-
-    TUtils loaded(TStorage::TStorageSettings{.KeepMessageOrder = true});
-    loaded.LoadSnapshot(utils.BeginSnapshot);
-    loaded.LoadWAL(utils.WAL);
-    loaded.Storage.InitMetrics();
-    TSet<ui64> read;
-    read.insert(loaded.Next());
-    read.insert(loaded.Next());
-    loaded.CheckNoNext();
-    UNIT_ASSERT(read == (TSet<ui64>{0, 3}));
 }
 
 // Retention removes the delayed head of a FIFO group: the next message becomes the readable head.
@@ -5235,44 +5204,6 @@ Y_UNIT_TEST(DelayedMessageInSlowZoneUndelayed) {
     utils.AssertLoad();
 
     UNIT_ASSERT_VALUES_EQUAL(utils.GetMessage(0)->Status, TStorage::EMessageStatus::Unprocessed);
-}
-
-// A new deadline of a delayed message is replayed from the WAL, and the delay ends at it.
-Y_UNIT_TEST(ChangeDeadlineOnDelayedMessageReplayed) {
-    TUtils utils;
-    const auto now = utils.TimeProvider->Now();
-    UNIT_ASSERT(utils.Storage.AddMessage(0, true, 1, now, TDuration::Seconds(30)));
-
-    utils.Begin();
-    UNIT_ASSERT(utils.Storage.ChangeMessageDeadline(0, now + TDuration::Seconds(5)) == EOperationResult::Success);
-    utils.End();
-    utils.AssertLoad();
-
-    utils.TimeProvider->Tick(TDuration::Seconds(6));
-    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.ProccessDeadlines(), 1);
-    UNIT_ASSERT_VALUES_EQUAL(utils.Next(), 0);
-}
-
-// The delay of the head is shortened and ends before the delay of the next message: the head is read first.
-Y_UNIT_TEST(FifoChangeDeadlineOnDelayedHead) {
-    TUtils utils;
-    const auto now = utils.TimeProvider->Now();
-
-    UNIT_ASSERT(utils.Storage.AddMessage(0, true, 7, now, TDuration::Seconds(60)));
-    UNIT_ASSERT(utils.Storage.AddMessage(1, true, 7, now, TDuration::Seconds(5)));
-    UNIT_ASSERT(utils.Storage.ChangeMessageDeadline(0, now + TDuration::Seconds(1)) == EOperationResult::Success);
-
-    utils.TimeProvider->Tick(TDuration::Seconds(2));
-    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.ProccessDeadlines(), 1);
-    UNIT_ASSERT_VALUES_EQUAL(utils.Next(), 0);
-    utils.CheckNoNext();
-
-    utils.TimeProvider->Tick(TDuration::Seconds(4));
-    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.ProccessDeadlines(), 1);
-    utils.CheckNoNext();
-
-    UNIT_ASSERT(utils.Commit(0));
-    UNIT_ASSERT_VALUES_EQUAL(utils.Next(), 1);
 }
 
 // Without KeepMessageOrder a delayed message does not block the other messages of its group.

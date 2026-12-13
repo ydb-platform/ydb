@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import hashlib
 import threading
 import time
 import ydb
@@ -67,6 +68,11 @@ class WorkloadRegisterNode(WorkloadBase):
     def __init__(self, client, stop, *, bridge_pile_name=None):
         super().__init__(client, "", "register_node", stop)
         self.bridge_pile_name = bridge_pile_name
+        self.host = "localhost"
+        if bridge_pile_name is not None:
+            # NodeBroker keys registrations by endpoint. Each pile reuses the same port range.
+            pile_digest = hashlib.sha256(bridge_pile_name.encode("utf-8")).hexdigest()[:32]
+            self.host = f"node-broker-{pile_digest}.localhost"
         self.registered = 0
         self.next_port = 0
         self.lock = threading.Lock()
@@ -86,7 +92,7 @@ class WorkloadRegisterNode(WorkloadBase):
 
     def _register_node(self, node_port):
         request = ydb_discovery_pb2.NodeRegistrationRequest(
-            host="localhost",
+            host=self.host,
             port=node_port,
             resolve_host="localhost",
             address="594f:10c7:ad54:eada:99eb:7b5b:eec2:4490",

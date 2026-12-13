@@ -186,15 +186,13 @@ Y_UNIT_TEST_SUITE(TICStorageTransportRegistrationTest)
             if (attempt % 2 == 0) {
                 fixture.IssueToken();
                 fixture.Complete(TStatus::OVERFILL, TStatus::UNKNOWN);
-                UNIT_ASSERT_VALUES_EQUAL(
-                    fixture.Future.GetValue().GetStatus(),
-                    TStatus::OVERFILL);
+                UNIT_ASSERT(
+                    fixture.Future.GetValue().GetStatus() == TStatus::OVERFILL);
                 fixture.StartConnection(TStatus::ERROR);
             } else {
                 fixture.Runtime.Sim([&] { return !fixture.Future.HasValue(); });
-                UNIT_ASSERT_VALUES_EQUAL(
-                    fixture.Future.GetValue().GetStatus(),
-                    TStatus::ERROR);
+                UNIT_ASSERT(
+                    fixture.Future.GetValue().GetStatus() == TStatus::ERROR);
                 if (attempt + 1 < 4) {
                     fixture.StartConnection();
                 }

@@ -222,6 +222,7 @@ private:
     ui64 Cookie;
 
     NPersQueue::TTopicsListController TopicsController;
+    TMaybe<TString> EffectiveDatabase;
     NPersQueue::TDiscoveryConverterPtr DiscoveryConverter;
     NPersQueue::TTopicConverterPtr FullConverter;
     ui32 Partition;

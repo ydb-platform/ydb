@@ -3,6 +3,7 @@
 #include <ydb/public/api/grpc/ydb_topic_v1.grpc.pb.h>
 #include <ydb/public/api/protos/persqueue_error_codes_v1.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/resources/ydb_resources.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 #include <ydb/public/sdk/cpp/src/client/persqueue_public/ut/ut_utils/data_plane_helpers.h>
 #include <ydb/public/sdk/cpp/src/client/persqueue_public/ut/ut_utils/test_server.h>
 #include <ydb/services/persqueue_v1/ut/test_utils.h>
@@ -214,6 +215,18 @@ Ydb::Topic::StreamWriteMessage::FromServer InitStreamWrite(
     UNIT_ASSERT(stream.Write(req));
     UNIT_ASSERT(stream.Read(&resp));
     return resp;
+}
+
+Ydb::Topic::StreamWriteMessage::FromClient MakeStreamWriteRequest(i64 seqNo, const TString& data) {
+    Ydb::Topic::StreamWriteMessage::FromClient req;
+    auto* write = req.mutable_write_request();
+    write->set_codec(Ydb::Topic::CODEC_RAW);
+    auto* message = write->add_messages();
+    message->set_seq_no(seqNo);
+    message->mutable_created_at()->set_seconds(TInstant::Now().Seconds());
+    message->set_data(data);
+    message->set_uncompressed_size(data.size());
+    return req;
 }
 
 Ydb::StatusIds::StatusCode CallUnaryStatus(
@@ -494,15 +507,7 @@ Y_UNIT_TEST(StreamWriteResolvesRelativeTopicAgainstStaticRootWithoutDatabase) {
         UNIT_ASSERT_VALUES_EQUAL_C(resp.status(), Ydb::StatusIds::SUCCESS, path << ": " << resp);
         UNIT_ASSERT_C(resp.has_init_response(), resp);
 
-        Ydb::Topic::StreamWriteMessage::FromClient req;
-        auto* write = req.mutable_write_request();
-        write->set_codec(Ydb::Topic::CODEC_RAW);
-        auto* message = write->add_messages();
-        message->set_seq_no(1);
-        message->mutable_created_at()->set_seconds(TInstant::Now().Seconds());
-        message->set_data("data");
-        message->set_uncompressed_size(message->data().size());
-        UNIT_ASSERT(session->Stream->Write(req));
+        UNIT_ASSERT(session->Stream->Write(MakeStreamWriteRequest(1, "data")));
         UNIT_ASSERT(session->Stream->Read(&resp));
         UNIT_ASSERT_VALUES_EQUAL_C(resp.status(), Ydb::StatusIds::SUCCESS, resp);
         UNIT_ASSERT_VALUES_EQUAL_C(resp.write_response().acks_size(), 1, resp);
@@ -551,6 +556,53 @@ Y_UNIT_TEST(StreamWriteLooksUpColdTopicsInConfiguredDomain) {
     resp = InitStreamWrite(*session->Stream, "Tenant", "producer");
     UNIT_ASSERT_VALUES_EQUAL_C(resp.status(), Ydb::StatusIds::SUCCESS, resp);
     UNIT_ASSERT_C(resp.has_init_response(), resp);
+}
+
+Y_UNIT_TEST(StreamWriteWithoutDatabaseHonorsTransactionRollback) {
+    auto settings = PQSettings();
+    settings.PQConfig.SetTopicsAreFirstClassCitizen(true);
+    settings.FeatureFlags.SetForbidRequestsToStaticNodesWithoutDatabase(false);
+    settings.FeatureFlags.SetEnableRelativePaths(true);
+    NPersQueue::TTestServer server(settings);
+    server.AnnoyingClient->CreateTopicNoLegacy("/Root/PQ/events", 1);
+    auto stub = MakeTopicStub(server);
+
+    NYdb::TDriver driver(NYdb::TDriverConfig()
+        .SetEndpoint("localhost:" + ToString(server.GrpcPort))
+        .SetDatabase("/Root")
+        .SetAuthToken("root@builtin"));
+    NYdb::NTable::TTableClient tableClient(driver);
+    auto sessionResult = tableClient.CreateSession().GetValueSync();
+    UNIT_ASSERT_C(sessionResult.IsSuccess(), sessionResult.GetIssues().ToString());
+    auto tableSession = sessionResult.GetSession();
+    auto txResult = tableSession.BeginTransaction(NYdb::NTable::TTxSettings::SerializableRW()).GetValueSync();
+    UNIT_ASSERT_C(txResult.IsSuccess(), txResult.GetIssues().ToString());
+    auto tx = txResult.GetTransaction();
+
+    auto session = TStreamWriteSession::Open(*stub, Nothing(), /*withAuthTicket=*/true);
+    auto resp = InitStreamWrite(*session->Stream, "PQ/events", "producer");
+    UNIT_ASSERT_VALUES_EQUAL_C(resp.status(), Ydb::StatusIds::SUCCESS, resp);
+    UNIT_ASSERT_C(resp.has_init_response(), resp);
+
+    auto req = MakeStreamWriteRequest(1, "rolled back");
+    auto* identity = req.mutable_write_request()->mutable_tx();
+    identity->set_session(TString{tableSession.GetId()});
+    identity->set_id(TString{tx.GetId()});
+    UNIT_ASSERT(session->Stream->Write(req));
+    UNIT_ASSERT(session->Stream->Read(&resp));
+    UNIT_ASSERT_VALUES_EQUAL_C(resp.status(), Ydb::StatusIds::SUCCESS, resp);
+    UNIT_ASSERT_VALUES_EQUAL_C(resp.write_response().acks_size(), 1, resp);
+    UNIT_ASSERT_C(resp.write_response().acks(0).has_written_in_tx(), resp);
+
+    auto rollback = tx.Rollback().GetValueSync();
+    UNIT_ASSERT_C(rollback.IsSuccess(), rollback.GetIssues().ToString());
+
+    UNIT_ASSERT(session->Stream->Write(MakeStreamWriteRequest(2, "committed")));
+    UNIT_ASSERT(session->Stream->Read(&resp));
+    UNIT_ASSERT_VALUES_EQUAL_C(resp.status(), Ydb::StatusIds::SUCCESS, resp);
+    UNIT_ASSERT_VALUES_EQUAL_C(resp.write_response().acks_size(), 1, resp);
+    UNIT_ASSERT_C(resp.write_response().acks(0).has_written(), resp);
+    UNIT_ASSERT_VALUES_EQUAL(resp.write_response().acks(0).written().offset(), 0);
 }
 
 Y_UNIT_TEST(StreamWriteRejectsEmptyAndMissingDatabase) {

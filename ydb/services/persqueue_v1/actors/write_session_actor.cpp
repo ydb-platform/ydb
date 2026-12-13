@@ -425,14 +425,14 @@ void TWriteSessionActor<Protocol>::Handle(typename TEvWriteInit::TPtr& ev, const
         return;
     }
     const bool enableRelativePaths = Protocol == EProtocol::Topic && AppData(ctx)->FeatureFlags.GetEnableRelativePaths();
-    TString domainBase;
+    EffectiveDatabase = Request->GetDatabaseName();
     if constexpr (Protocol == EProtocol::Topic) {
         if (TopicsController.GetConverterFactory()->GetNoDCMode()) {
-            const bool useDefaultDatabase = enableRelativePaths && Request->GetDatabaseName().GetOrElse("").empty();
+            const bool useDefaultDatabase = enableRelativePaths && EffectiveDatabase.GetOrElse("").empty();
             const auto& domains = AppData(ctx)->DomainsInfo;
             const auto* domain = useDefaultDatabase && domains ? domains->Domain.Get() : nullptr;
             if (domain) {
-                domainBase = "/" + domain->Name;
+                EffectiveDatabase = "/" + domain->Name;
             }
             if (useDefaultDatabase && !topic_path.StartsWith('/')) {
                 auto parts = SplitPath(topic_path);
@@ -442,7 +442,7 @@ void TWriteSessionActor<Protocol>::Handle(typename TEvWriteInit::TPtr& ev, const
                 // Preserve a top-level alias or an already domain-qualified path.
                 if (topic_path == logicalPath && domain &&
                     (parts.size() < 2 || parts.front() != domain->Name)) {
-                    topic_path = Request->NormalizePath(domainBase + logicalPath);
+                    topic_path = Request->NormalizePath(*EffectiveDatabase + logicalPath);
                 }
             } else {
                 topic_path = Request->NormalizePath(topic_path);
@@ -480,7 +480,7 @@ void TWriteSessionActor<Protocol>::Handle(typename TEvWriteInit::TPtr& ev, const
     }
 
     DiscoveryConverter = TopicsController.GetWriteTopicConverter(
-        topic_path, domainBase.empty() ? Request->GetDatabaseName().GetOrElse("/Root") : domainBase, enableRelativePaths);
+        topic_path, EffectiveDatabase.GetOrElse("/Root"), enableRelativePaths);
     if (!DiscoveryConverter->IsValid()) {
         CloseSession(
                 TStringBuilder() << "topic " << topic_path << " could not be recognized: " << DiscoveryConverter->GetReason(),
@@ -912,8 +912,8 @@ bool TWriteSessionActor<Protocol>::CreatePartitionWriterCache(const TActorContex
     if constexpr (Protocol == EProtocol::PQv1) {
         opts.WithTopicPath(InitRequest.topic());
     } else {
-        if (Request->GetDatabaseName()) {
-            opts.WithDatabase(*Request->GetDatabaseName());
+        if (EffectiveDatabase) {
+            opts.WithDatabase(*EffectiveDatabase);
         }
         opts.WithTopicPath(InitRequest.path());
         if (Request->GetSerializedToken()) {

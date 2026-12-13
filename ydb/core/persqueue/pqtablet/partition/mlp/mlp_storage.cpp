@@ -895,12 +895,7 @@ void TStorage::UpdateMessageGroupToNextMessage(ui64 offset, const TMessage& mess
     MessageGroups.UpdateLockedMaps(ptr->Locked, message.MessageGroupIdHash);
 }
 
-// A delayed message and a message that is not the head of its ordered group are never delivered,
-// so a client cannot have a valid receipt to commit them or to change their deadline.
-bool TStorage::IsNeverDelivered(ui64 offset, const TMessage& message) const {
-    if (message.GetStatus() == EMessageStatus::Delayed) {
-        return true;
-    }
+bool TStorage::IsBehindHeadOfOrderedGroup(ui64 offset, const TMessage& message) const {
     if (!KeepMessageOrder || !message.HasMessageGroupId || !TrackMessageStatusInLockedGroups(message)) {
         return false;
     }
@@ -909,6 +904,53 @@ bool TStorage::IsNeverDelivered(ui64 offset, const TMessage& message) const {
         {"offset", offset},
         {"messageGroupIdHash", message.MessageGroupIdHash});
     return group->FirstOffset != offset;
+}
+
+// A delayed message and a message that is not the head of its ordered group are never delivered,
+// so a client cannot have a valid receipt to commit them or to change their deadline.
+bool TStorage::IsNeverDelivered(ui64 offset, const TMessage& message) const {
+    return message.GetStatus() == EMessageStatus::Delayed || IsBehindHeadOfOrderedGroup(offset, message);
+}
+
+// Removes a message that is not the head from its ordered group; the head keeps the group state.
+void TStorage::UnlinkFromOrderedMessageGroup(ui64 offset, const TMessage& message) {
+    auto* group = MapFindPtr(MessageGroups.Groups, message.MessageGroupIdHash);
+    YDB_LOG_ENSURE(group != nullptr,
+        {"offset", offset});
+    YDB_LOG_ENSURE(group->FirstOffset < offset,
+        {"first", group->FirstOffset},
+        {"offset", offset});
+
+    // An ordered group is linked through the next offsets only, so the previous message is found from the head.
+    ui64 prevOffset = group->FirstOffset;
+    TMessage* prev = nullptr;
+    while (true) {
+        prev = GetMessageInt(prevOffset).first;
+        YDB_LOG_ENSURE(prev != nullptr,
+            {"offset", offset},
+            {"prev", prevOffset});
+        const auto nextOffset = prev->NextMessageGroupIdOffset();
+        YDB_LOG_ENSURE(nextOffset.Defined(),
+            {"offset", offset},
+            {"last", prevOffset});
+        if (*nextOffset == offset) {
+            break;
+        }
+        prevOffset = *nextOffset;
+    }
+
+    prev->RelinkNextMessageGroupIdOffset(message.NextMessageGroupIdOffset());
+    if (group->LastOffset == offset) {
+        group->LastOffset = prevOffset;
+    }
+    YDB_LOG_ENSURE(group->Size > 1,
+        {"offset", offset});
+    --group->Size;
+    if (message.GetStatus() == EMessageStatus::Unprocessed) {
+        YDB_LOG_ENSURE(group->UnprocessedCount > 0,
+            {"offset", offset});
+        --group->UnprocessedCount;
+    }
 }
 
 void TStorage::UpdateMessageGroupOnMessageStatusChange(ui64 offset, const TMessage& message, EMessageStatus newStatus) {

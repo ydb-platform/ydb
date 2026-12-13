@@ -651,8 +651,8 @@ bool ValidateDefaultColumnDefinition(const TString& expression, ui32 exprTextVer
 
     const auto& columnUnwrapped = RemoveOptionality(columnType);
     const auto& expressionUnwrapped = RemoveOptionality(*expressionType);
-    const bool nullableMismatch = columnType.GetKind() != ETypeAnnotationKind::Pg
-        && !columnType.IsOptionalOrNull() && expressionType->IsOptionalOrNull();
+    const bool requiresNonNull = columnType.GetKind() != ETypeAnnotationKind::Pg && !columnType.IsOptionalOrNull();
+    const bool nullableMismatch = requiresNonNull && expressionType->IsOptionalOrNull();
 
     auto body = lambda->TailPtr();
     const bool needsConversion = !IsSameAnnotation(columnType, *expressionType)
@@ -665,7 +665,22 @@ bool ValidateDefaultColumnDefinition(const TString& expression, ui32 exprTextVer
         return false;
     }
 
-    if (nullableMismatch) {
+    if (needsConversion) {
+        auto probe = ctx.DeepCopyLambda(*lambda, std::move(body));
+        if (!UpdateLambdaAllArgumentsTypes(probe, {emptyRowType}, ctx)
+            || !NKikimr::NKqp::InstantAnnotateKqpTypes(probe, ctx, types, disablePgCompatibility))
+        {
+            return false;
+        }
+        expressionType = probe->GetTypeAnn().Get();
+        if (!expressionType || !IsSameAnnotation(RemoveOptionality(*expressionType), columnUnwrapped)) {
+            ctx.AddError(TIssue(ctx.GetPosition(lambda->Pos()), TStringBuilder()
+                << diagnostics.Subject << " cannot be implicitly converted to " << columnType));
+            return false;
+        }
+    }
+
+    if (nullableMismatch || (requiresNonNull && expressionType->IsOptionalOrNull())) {
         ctx.AddError(TIssue(ctx.GetPosition(lambda->Pos()), TStringBuilder()
             << "Column " << columnName << " is declared NOT NULL, but its DEFAULT expression can evaluate to NULL (type "
             << *expressionType << "). Make the expression non-nullable, for example with COALESCE, or declare the column nullable"));

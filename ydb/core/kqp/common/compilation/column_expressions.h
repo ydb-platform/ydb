@@ -28,6 +28,11 @@ struct TEvValidateColumnExpressionsResponse
         TKqpEvents::EvValidateColumnExpressionsResponse>
 {};
 
+struct TEvCancelColumnExpressionValidation
+    : TEventPB<TEvCancelColumnExpressionValidation, NKikimrKqp::TEvCancelColumnExpressionValidation,
+        TKqpEvents::EvCancelColumnExpressionValidation>
+{};
+
 } // namespace NKikimr::NKqp::NPrivateEvents
 
 namespace NKikimr::NKqp {

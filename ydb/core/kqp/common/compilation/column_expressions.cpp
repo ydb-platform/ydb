@@ -8,6 +8,7 @@
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 
+#include <util/generic/hash.h>
 #include <util/generic/utility.h>
 
 namespace NKikimr::NKqp {
@@ -80,7 +81,7 @@ private:
         const auto wait = Min(MaxCandidateWait, remaining / Candidates.size());
         const auto nodeId = Candidates.back();
         Candidates.pop_back();
-        OutstandingAttempts.insert(Attempt);
+        OutstandingAttempts.emplace(Attempt, nodeId);
 
         auto request = MakeHolder<TEvValidateColumnExpressionsRequest>(Schema, Deadline);
         NActors::ActorIdToProto(ReplyTo, request->Record.MutableOwner());
@@ -143,6 +144,9 @@ private:
         }
 
         Candidates.assign(nodes.begin(), nodes.end());
+        if (PreferLocal && !Candidates.empty()) {
+            Candidates.insert(Candidates.begin(), SelfId().NodeId());
+        }
         TryNextCandidate();
     }
 
@@ -195,6 +199,11 @@ private:
 
     void PassAway() override {
         CancelLookup();
+        for (const auto& [cookie, nodeId] : OutstandingAttempts) {
+            auto cancel = MakeHolder<TEvCancelColumnExpressionValidation>();
+            NActors::ActorIdToProto(ReplyTo, cancel->Record.MutableOwner());
+            Send(MakeKqpColumnExpressionValidationID(nodeId), cancel.Release(), 0, cookie);
+        }
         TActorBootstrapped<TColumnExpressionValidator>::PassAway();
     }
 
@@ -205,7 +214,7 @@ private:
     bool PreferLocal = false;
     bool DiscoveryTried = false;
     TVector<ui32> Candidates;
-    THashSet<ui64> OutstandingAttempts;
+    THashMap<ui64, ui32> OutstandingAttempts;
     ui64 Attempt = 0;
     TActorId LookupActor;
 };

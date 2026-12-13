@@ -61,6 +61,7 @@ struct TKqpEvents {
         EvGetVectorIndexLevelsCacheResponse,
         EvValidateColumnExpressionsRequest,
         EvValidateColumnExpressionsResponse,
+        EvCancelColumnExpressionValidation,
     };
 
     static_assert (EvCompileInvalidateRequest + 1 == EvAbortExecution);

@@ -13,6 +13,7 @@ namespace {
 
 using TRequest = NPrivateEvents::TEvValidateColumnExpressionsRequest;
 using TResponse = NPrivateEvents::TEvValidateColumnExpressionsResponse;
+using TCancel = NPrivateEvents::TEvCancelColumnExpressionValidation;
 using TBoardInfo = TEvStateStorage::TEvBoardInfo;
 using TNavigate = TEvTxProxySchemeCache::TEvNavigateKeySet;
 using TNavigateResult = TEvTxProxySchemeCache::TEvNavigateKeySetResult;
@@ -138,6 +139,48 @@ Y_UNIT_TEST_SUITE(ColumnExpressionValidation) {
         results.Stop();
         test.ReplyToValidation(*requests.back(), Ydb::StatusIds::SUCCESS);
         test.CheckSuccess();
+    }
+
+    Y_UNIT_TEST(LeavesTimeForLocalRetryAfterStalledRemoteCandidates) {
+        constexpr ui32 remoteNodes = 7;
+        TValidationTest test(remoteNodes + 1);
+        TVector<TActorId> compilers;
+        for (ui32 node = 1; node <= remoteNodes; ++node) {
+            compilers.push_back(test.RegisterCompiler(node));
+        }
+        const auto lookup = test.StartDiscovery();
+
+        NActors::TBlockEvents<TRequest> requests(test.Runtime, [&](const auto& ev) { return ev->Sender == test.Validator; });
+        NActors::TBlockEvents<TResponse> results(test.Runtime, [&](const auto& ev) { return ev->GetRecipientRewrite() == test.Edge; });
+        test.ReplyToDiscovery(lookup, compilers);
+        test.Runtime.WaitFor("local retry or validation timeout", [&] {
+            return requests.size() > remoteNodes || !results.empty();
+        });
+        UNIT_ASSERT_VALUES_EQUAL(requests.size(), remoteNodes + 1);
+        UNIT_ASSERT_VALUES_EQUAL(requests.back()->GetRecipientRewrite().NodeId(), test.LocalCompiler.NodeId());
+        results.Stop();
+        test.ReplyToValidation(*requests.back(), Ydb::StatusIds::SUCCESS);
+        test.CheckSuccess();
+    }
+
+    Y_UNIT_TEST(CancelsOutstandingAttemptAfterLateSuccess) {
+        TValidationTest test(3);
+        const TVector<TActorId> compilers{test.RegisterCompiler(1), test.RegisterCompiler(2)};
+        const auto lookup = test.StartDiscovery();
+
+        NActors::TBlockEvents<TRequest> requests(test.Runtime, [&](const auto& ev) { return ev->Sender == test.Validator; });
+        NActors::TBlockEvents<TCancel> cancellations(test.Runtime);
+        test.ReplyToDiscovery(lookup, compilers);
+        test.Runtime.WaitFor("second remote attempt", [&] { return requests.size() == 2; });
+        test.ReplyToValidation(*requests.front(), Ydb::StatusIds::SUCCESS);
+        test.CheckSuccess();
+
+        test.Runtime.WaitFor("cancellation of the losing attempt", [&] { return !cancellations.empty(); });
+        const auto& cancel = cancellations.front();
+        UNIT_ASSERT_VALUES_EQUAL(cancel->Sender, test.Validator);
+        UNIT_ASSERT_VALUES_EQUAL(cancel->Cookie, requests.back()->Cookie);
+        UNIT_ASSERT_VALUES_EQUAL(cancel->GetRecipientRewrite().NodeId(), requests.back()->GetRecipientRewrite().NodeId());
+        UNIT_ASSERT_VALUES_EQUAL(NActors::ActorIdFromProto(cancel->Get()->Record.GetOwner()), test.Edge);
     }
 }
 

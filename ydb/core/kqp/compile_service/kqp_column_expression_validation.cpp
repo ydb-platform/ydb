@@ -11,6 +11,7 @@
 #include <ydb/core/scheme/scheme_type_registry.h>
 #include <yql/essentials/core/yql_type_annotation.h>
 #include <yql/essentials/core/yql_user_data_storage.h>
+#include <yql/essentials/minikql/mkql_type_ops.h>
 #include <yql/essentials/providers/common/udf_resolve/yql_simple_udf_resolver.h>
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
@@ -59,7 +60,7 @@ TString CollectRowColumnTypes(const NKikimrSchemeOp::TTableDescription& schema, 
             return "Duplicate column: " + name;
         }
 
-        const auto& typeName = column.GetType();
+        const auto typeName = NMiniKQL::AdaptLegacyYqlType(column.GetType());
         NScheme::TTypeInfo typeInfo;
         TString error;
         if (!NScheme::GetTypeInfo(typeRegistry->GetType(typeName), column.GetTypeInfo(), typeName, name, typeInfo, error)) {
@@ -115,7 +116,7 @@ bool ValidateColumnExpression(NKikimrSchemeOp::TColumnDescription& column, const
 }
 
 TString ValidateColumnExpressions(NKikimrSchemeOp::TTableDescription& schema, const TKikimrConfiguration& config,
-    const IModuleResolver::TPtr& modules, const TString& cluster, TInstant deadline)
+    const IModuleResolver::TPtr& modules, const TString& cluster, TInstant deadline, const std::atomic<bool>& cancelled)
 {
     const auto* appData = AppData();
     const auto* registry = appData->FunctionRegistry;
@@ -136,6 +137,9 @@ TString ValidateColumnExpressions(NKikimrSchemeOp::TTableDescription& schema, co
         appData->FeatureFlags.GetDisablePgCompatibility()};
 
     for (ui32 i = 0; i < schema.ColumnsSize(); ++i) {
+        if (cancelled.load(std::memory_order_relaxed)) {
+            return {};
+        }
         if (TActivationContext::Now() >= deadline) {
             return ValidationTimeout;
         }
@@ -160,27 +164,39 @@ public:
 
     TColumnExpressionValidationWorker(NPrivateEvents::TEvValidateColumnExpressionsRequest::TPtr request,
         const TTableServiceConfig& tableServiceConfig, TKqpSettings::TConstPtr settings,
-        TIntrusivePtr<TModuleResolverState> modules, TActorId owner)
+        TIntrusivePtr<TModuleResolverState> modules, TActorId owner,
+        std::shared_ptr<const std::atomic<bool>> cancelled)
         : Request(std::move(request))
         , TableServiceConfig(tableServiceConfig)
         , Settings(std::move(settings))
         , Modules(std::move(modules))
         , Owner(owner)
+        , Cancelled(std::move(cancelled))
     {}
 
     void Bootstrap(const TActorId& parent) {
+        auto response = Cancelled->load(std::memory_order_relaxed) ? nullptr : Validate();
+        Send(parent, new TEvColumnExpressionValidationDone(Owner, std::move(response)));
+        PassAway();
+    }
+
+private:
+    THolder<NPrivateEvents::TEvValidateColumnExpressionsResponse> Validate() {
         auto response = MakeHolder<NPrivateEvents::TEvValidateColumnExpressionsResponse>();
         auto& record = response->Record;
         const auto deadline = TInstant::MicroSeconds(Request->Get()->Record.GetDeadlineMicros());
         TString error;
         if (TActivationContext::Now() < deadline) {
             try {
-                error = Validate(deadline);
+                error = ValidateSchema(deadline);
             } catch (const std::exception& e) {
                 error = TStringBuilder() << "Cannot validate column expressions: " << e.what();
             }
         }
 
+        if (Cancelled->load(std::memory_order_relaxed)) {
+            return nullptr;
+        }
         if (TActivationContext::Now() >= deadline) {
             record.SetStatus(Ydb::StatusIds::UNAVAILABLE);
             record.SetError(ValidationTimeout);
@@ -192,12 +208,10 @@ public:
             record.MutableSchema()->Swap(Request->Get()->Record.MutableSchema());
         }
 
-        Send(parent, new TEvColumnExpressionValidationDone(Owner, Request->Sender, Request->Cookie, std::move(response)));
-        PassAway();
+        return response;
     }
 
-private:
-    TString Validate(TInstant deadline) {
+    TString ValidateSchema(TInstant deadline) {
         const TString cluster(DefaultKikimrPublicClusterName);
         auto config = MakeIntrusive<TKikimrConfiguration>();
         config->Init(Settings->DefaultSettings.GetDefaultSettings(), cluster, Settings->Settings, false);
@@ -205,7 +219,7 @@ private:
         config->FreezeDefaults();
 
         return ValidateColumnExpressions(*Request->Get()->Record.MutableSchema(),
-            *config, Modules->ModuleResolver, cluster, deadline);
+            *config, Modules->ModuleResolver, cluster, deadline, *Cancelled);
     }
 
     NPrivateEvents::TEvValidateColumnExpressionsRequest::TPtr Request;
@@ -213,6 +227,7 @@ private:
     const TKqpSettings::TConstPtr Settings;
     const TIntrusivePtr<TModuleResolverState> Modules;
     const TActorId Owner;
+    const std::shared_ptr<const std::atomic<bool>> Cancelled;
 };
 
 } // namespace
@@ -222,9 +237,11 @@ IActor* CreateColumnExpressionValidationWorker(
     const NKikimrConfig::TTableServiceConfig& tableServiceConfig,
     std::shared_ptr<const TKqpSettings> settings,
     TIntrusivePtr<TModuleResolverState> modules,
-    TActorId owner)
+    TActorId owner,
+    std::shared_ptr<const std::atomic<bool>> cancelled)
 {
-    return new TColumnExpressionValidationWorker(std::move(request), tableServiceConfig, std::move(settings), std::move(modules), owner);
+    return new TColumnExpressionValidationWorker(std::move(request), tableServiceConfig, std::move(settings),
+        std::move(modules), owner, std::move(cancelled));
 }
 
 } // namespace NKikimr::NKqp

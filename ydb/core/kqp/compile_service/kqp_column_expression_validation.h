@@ -4,6 +4,7 @@
 
 #include <util/generic/ptr.h>
 
+#include <atomic>
 #include <memory>
 
 namespace NKikimrConfig {
@@ -18,17 +19,13 @@ struct TModuleResolverState;
 struct TEvColumnExpressionValidationDone
     : TEventLocal<TEvColumnExpressionValidationDone, EventSpaceBegin(TEvents::ES_PRIVATE)>
 {
-    TEvColumnExpressionValidationDone(TActorId owner, TActorId replyTo, ui64 cookie,
+    TEvColumnExpressionValidationDone(TActorId owner,
         THolder<NPrivateEvents::TEvValidateColumnExpressionsResponse> response)
         : Owner(owner)
-        , ReplyTo(replyTo)
-        , Cookie(cookie)
         , Response(std::move(response))
     {}
 
     const TActorId Owner;
-    const TActorId ReplyTo;
-    const ui64 Cookie;
     THolder<NPrivateEvents::TEvValidateColumnExpressionsResponse> Response;
 };
 
@@ -37,6 +34,7 @@ NActors::IActor* CreateColumnExpressionValidationWorker(
     const NKikimrConfig::TTableServiceConfig& tableServiceConfig,
     std::shared_ptr<const TKqpSettings> settings,
     TIntrusivePtr<TModuleResolverState> modules,
-    TActorId owner);
+    TActorId owner,
+    std::shared_ptr<const std::atomic<bool>> cancelled);
 
 } // namespace NKikimr::NKqp

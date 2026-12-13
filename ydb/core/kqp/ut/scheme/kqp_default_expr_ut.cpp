@@ -948,6 +948,8 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         addExpression("stored_value", "Uint64", "key + 1ul", false, true);
         addExpression("virtual_value", "Uint64", "key + 2ul", false, false);
         addExpression("lambda_value", "Uint64", "(($x) -> { RETURN $x + 1ul; })(RandomNumber(1)) -- comment", true, true);
+        addExpression("legacy_string", "ByteString", "CAST('legacy' AS String)", true, true);
+        addExpression("legacy_utf8", "Utf8String", "CAST('legacy' AS Utf8)", true, true);
 
         const auto validate = [&](bool delayResponse = false) {
             if (delayResponse) {
@@ -989,6 +991,9 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         column.SetType("String");
         rejects("CurrentLanguageVersion() || CAST(RandomNumber(1) * 0ul AS String)", "uses CurrentLanguageVersion");
         rejects("RandomNumber(1)", "type mismatch");
+
+        column.SetType("Timestamp");
+        rejects("RandomNumber(1)", "Unsafe timestamp cast restricted from SQL v1");
 
         column.SetType("Uint64");
         column.SetNotNull(true);
@@ -1090,6 +1095,34 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         const auto next = test.ReceiveValidation(retryActor);
         UNIT_ASSERT_VALUES_EQUAL(next->Cookie, 4u);
         UNIT_ASSERT_VALUES_EQUAL_C(next->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, next->Get()->Record.GetError());
+    }
+
+    Y_UNIT_TEST(CancelledColumnExpressionValidationHoldsSlotUntilWorkerFinishes) {
+        TCompileAdmissionTest test;
+        auto bootstraps = test.BlockWorkerBootstraps();
+        Y_DEFER { bootstraps.Stop().Unblock(); };
+        test.SendValidation(1);
+        test.Runtime.WaitFor("admitted column validation", [&] { return !bootstraps.empty(); }, TDuration::Seconds(30));
+        bootstraps.Stop();
+
+        const auto service = MakeKqpColumnExpressionValidationID(test.Runtime.GetNodeId());
+        test.Runtime.Send(new IEventHandle(service, test.Edge, new NPrivateEvents::TEvCancelColumnExpressionValidation(), 0, 1));
+        test.SendValidation(2);
+        const auto retry = test.ReceiveValidation();
+        UNIT_ASSERT_VALUES_EQUAL(retry->Cookie, 2u);
+        UNIT_ASSERT_VALUES_EQUAL_C(retry->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED, retry->Get()->Record.GetError());
+
+        NActors::TBlockEvents<NPrivateEvents::TEvValidateColumnExpressionsResponse> cancelledReplies(test.Runtime,
+            [&](const auto& ev) { return ev->GetRecipientRewrite() == test.Edge && ev->Cookie == 1; });
+        test.SendQuery();
+        bootstraps.Unblock();
+        test.CheckQuerySucceeded();
+        UNIT_ASSERT(cancelledReplies.empty());
+
+        test.SendValidation(3);
+        const auto result = test.ReceiveValidation();
+        UNIT_ASSERT_VALUES_EQUAL(result->Cookie, 3u);
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, result->Get()->Record.GetError());
     }
 
     Y_UNIT_TEST(PreparedWritesUseExecutionTimeDefaults) {

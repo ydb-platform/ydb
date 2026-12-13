@@ -230,6 +230,12 @@ Y_UNIT_TEST_SUITE(GeneratedColumnCompiler) {
         UNIT_ASSERT_STRING_CONTAINS(Ctx.IssueManager.GetIssues().ToString(), "expression can evaluate to NULL");
     }
 
+    Y_UNIT_TEST_F(DefaultDefinitionRejectsInvalidImplicitConversion, TFixture) {
+        const auto* timestamp = Ctx.MakeType<TDataExprType>(EDataSlot::Timestamp);
+        UNIT_ASSERT(!ValidateDefaultColumnDefinition("RandomNumber(1)", 1, "ts", *timestamp, Ctx, Sql, Types, false));
+        UNIT_ASSERT_STRING_CONTAINS(Ctx.IssueManager.GetIssues().ToString(), "Unsafe timestamp cast restricted from SQL v1");
+    }
+
     Y_UNIT_TEST_F(StoredDefaultRequiresOneOuterProjection, TFixture) {
         const TVector<TString> names = {"score"};
         const TVector<TString> tuple = {"AsTuple(1, 2)"};

@@ -129,6 +129,7 @@ struct TBatchingFixture {
     ui64 ValueOffset = 0;
     bool SameLabels = false;
     bool InvalidLabel = false;
+    bool MissingTimestamp = false;
     bool TrackRows = false;
     ui64 DestroyedRows = 0;
     size_t ExpectedErrors = 0;
@@ -229,7 +230,7 @@ struct TBatchingFixture {
             for (ui32 i = 0; i < rows; ++i, ++NextRow) {
                 NUdf::TUnboxedValue* items = nullptr;
                 NUdf::TUnboxedValue value = compute.GetHolderFactory().CreateDirectArrayHolder(Sensors + 2, items);
-                items[0] = NUdf::TUnboxedValuePod(TInstant::Seconds(NextRow + 1).MicroSeconds());
+                items[0] = MissingTimestamp ? NUdf::TUnboxedValuePod() : NUdf::TUnboxedValuePod(TInstant::Seconds(NextRow + 1).MicroSeconds());
                 items[1] = MakeString(SameLabels ? TString("same") : ToString(NextRow));
                 if (InvalidLabel) {
                     items[1] = MakeString(TString("\xff"));
@@ -443,6 +444,66 @@ void TestWriteDateTimestamp(bool isCloud) {
 }   // anonymous namespace
 
 Y_UNIT_TEST_SUITE(TDqSolomonWriteActorTest) {
+    Y_UNIT_TEST(MoniumIncompleteWritesReportActionableErrors) {
+        for (const auto clusterType : {NSo::NProto::CT_MONIUM, NSo::NProto::CT_SOLOMON}) {
+            for (const ui64 accepted : {0ULL, 1ULL, 2ULL}) {
+                for (const bool withReason : {false, true}) {
+                    TBatchingFixture fixture(clusterType);
+                    fixture.Write(2, CreateCheckpoint(1), true);
+                    fixture.ExpectedErrors = accepted < 2 ? 1 : 0;
+                    TStringBuilder body;
+                    body << "{\"status\":\"OK\",\"sensorsProcessed\":" << accepted;
+                    if (withReason) {
+                        body << ",\"errorMessage\":\"invalid sensor name\"";
+                    }
+                    body << "}";
+                    fixture.Reply(0, "200", body);
+                    if (accepted < 2) {
+                        fixture.AssertError(NDqProto::StatusIds::EXTERNAL_ERROR,
+                            TStringBuilder() << "Monium accepted " << accepted << " of 2 metrics for project/cluster/service");
+                        UNIT_ASSERT_STRING_CONTAINS(fixture.Callbacks.Errors.front().ToString(),
+                            withReason ? "invalid sensor name" : "receiver did not provide an errorMessage");
+                        UNIT_ASSERT(fixture.Callbacks.Checkpoints.empty());
+                        UNIT_ASSERT_VALUES_EQUAL(fixture.Callbacks.Finished, 0);
+                    } else {
+                        UNIT_ASSERT_VALUES_EQUAL(fixture.Callbacks.Checkpoints.size(), 1);
+                        UNIT_ASSERT_VALUES_EQUAL(fixture.Callbacks.Finished, 1);
+                    }
+                    UNIT_ASSERT(fixture.Requests.empty());
+                    UNIT_ASSERT_VALUES_EQUAL(fixture.FreeSpace(), DqSolomonDefaultFreeSpace);
+                }
+            }
+        }
+    }
+
+    Y_UNIT_TEST(MoniumCountsMergedSeriesInsteadOfIndividualPoints) {
+        for (const auto clusterType : {NSo::NProto::CT_MONIUM, NSo::NProto::CT_SOLOMON}) {
+            TBatchingFixture fixture(clusterType);
+            fixture.FillSlots();
+            fixture.SameLabels = true;
+            fixture.Write(3, CreateCheckpoint(1), true);
+            fixture.Ack();
+            fixture.AssertRequest(2, 3, 3);
+            fixture.Reply(2, "200", "{\"status\":\"OK\",\"sensorsProcessed\":1}");
+            fixture.Drain();
+            UNIT_ASSERT_VALUES_EQUAL(fixture.Callbacks.Checkpoints.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(fixture.Callbacks.Finished, 1);
+            UNIT_ASSERT_VALUES_EQUAL(fixture.FreeSpace(), DqSolomonDefaultFreeSpace);
+        }
+    }
+
+    Y_UNIT_TEST(MoniumDoesNotReportSkippedNullTimestampsAsDeliveryErrors) {
+        for (const auto clusterType : {NSo::NProto::CT_MONIUM, NSo::NProto::CT_SOLOMON}) {
+            TBatchingFixture fixture(clusterType);
+            fixture.MissingTimestamp = true;
+            fixture.Write(1, CreateCheckpoint(1), true);
+            fixture.Reply(0, "200", "{\"status\":\"OK\",\"sensorsProcessed\":0}");
+            UNIT_ASSERT_VALUES_EQUAL(fixture.Callbacks.Checkpoints.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(fixture.Callbacks.Finished, 1);
+            UNIT_ASSERT_VALUES_EQUAL(fixture.FreeSpace(), DqSolomonDefaultFreeSpace);
+        }
+    }
+
     Y_UNIT_TEST(OutOfOrderRepliesPreserveCheckpointBoundary) {
         for (const auto clusterType : { NSo::NProto::CT_SOLOMON, NSo::NProto::CT_MONIUM, NSo::NProto::CT_MONITORING }) {
             TBatchingFixture fixture(clusterType);

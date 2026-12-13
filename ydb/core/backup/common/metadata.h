@@ -58,7 +58,6 @@ struct TIndexMetadata {
     TString ExportPrefix;
     TString ImplTablePrefix;
     TAsyncReplicationFeeds AsyncReplicationFeeds;
-    TMaybe<TEncryptionIV> EncryptionIV = Nothing();
 };
 
 struct TRateLimiterResourceMetadata {

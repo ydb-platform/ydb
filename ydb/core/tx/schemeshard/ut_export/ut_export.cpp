@@ -7376,11 +7376,6 @@ state: STATE_ENABLED
         AsyncIndexExport(Env(), Runtime(), S3Mock(), S3Port(), true, false);
     }
 
-    Y_UNIT_TEST(IndexMaterializationMixedEncrypted) {
-        EnvOptions().EnableIndexMaterialization(true);
-        AsyncIndexExport(Env(), Runtime(), S3Mock(), S3Port(), true, true);
-    }
-
     Y_UNIT_TEST(ExportDuringIndexRebuild) {
         CheckExportDuringIndexRebuild(false, false);
     }
@@ -7389,8 +7384,8 @@ state: STATE_ENABLED
         CheckExportDuringIndexRebuild(true, false);
     }
 
-    Y_UNIT_TEST(ExportEncryptedIndexDataDuringIndexRebuild) {
-        CheckExportDuringIndexRebuild(true, true);
+    Y_UNIT_TEST(ExportEncryptedDuringIndexRebuild) {
+        CheckExportDuringIndexRebuild(false, true);
     }
 
     Y_UNIT_TEST(IndexMaterializationGlobalVectorKmeansTree) {

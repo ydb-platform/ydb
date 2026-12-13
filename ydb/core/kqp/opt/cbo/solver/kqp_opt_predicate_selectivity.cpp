@@ -1,6 +1,7 @@
 #include "kqp_opt_predicate_selectivity.h"
 #include "kqp_opt_stat.h"
 
+#include <yql/essentials/core/yql_expr_type_annotation.h>
 #include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/utils/log/log.h>
 #include <yql/essentials/public/decimal/yql_decimal.h>
@@ -276,18 +277,59 @@ namespace {
         }
     }
 
-    // ANALYZE hashes a Decimal value as its scaled 16-byte TInt128, so the literal is converted the same way
-    TMaybe<NYql::NDecimal::TInt128> ParseDecimalLiteral(const TString& value, const TString& columnType) {
-        unsigned precision = 0;
-        unsigned scale = 0;
-        if (std::sscanf(columnType.c_str(), "Decimal(%u,%u)", &precision, &scale) != 2) {
+    // ANALYZE hashes a Decimal value as its 16-byte TInt128 scaled to the column. The key of a literal is built
+    // from the literal's own precision and scale and rescaled exactly; NoMatch if no stored value can equal it.
+    struct TDecimalSketchKey {
+        bool NoMatch = false;
+        NYql::NDecimal::TInt128 Value = 0;
+    };
+
+    TMaybe<TDecimalSketchKey> MakeDecimalSketchKey(NYql::NNodes::TExprBase literal, const TString& value, const TString& columnType) {
+        unsigned columnPrecision = 0;
+        unsigned columnScale = 0;
+        if (std::sscanf(columnType.c_str(), "Decimal(%u,%u)", &columnPrecision, &columnScale) != 2) {
             return Nothing();
         }
-        const NYql::NDecimal::TInt128 result = NYql::NDecimal::FromStringEx(value, precision, scale);
-        if (!NYql::NDecimal::IsNormal(result)) {
+
+        if (auto just = literal.Maybe<NYql::NNodes::TCoJust>()) {
+            literal = just.Cast().Input();
+        }
+        ui8 literalPrecision = 0;
+        ui8 literalScale = 0;
+        if (!GetDecimalParams(literal.Ref().GetTypeAnn(), literalPrecision, literalScale)) {
+            // an integer literal is a Decimal of scale 0
+            const NYql::TTypeAnnotationNode* type = literal.Ref().GetTypeAnn();
+            if (!type || type->GetKind() != ETypeAnnotationKind::Data || !IsDataTypeIntegral(type->Cast<TDataExprType>()->GetSlot())) {
+                return Nothing();
+            }
+            literalPrecision = NYql::NDecimal::MaxPrecision;
+        }
+
+        auto key = NYql::NDecimal::FromString(value, literalPrecision, literalScale);
+        if (!NYql::NDecimal::IsNormal(key)) {
             return Nothing();
         }
-        return result;
+        if (columnScale >= literalScale) {
+            for (ui32 i = literalScale; i < columnScale; ++i) {
+                key *= 10;
+                if (!NYql::NDecimal::IsNormal(key, columnPrecision)) {
+                    return TDecimalSketchKey{.NoMatch = true};
+                }
+            }
+        } else {
+            NYql::NDecimal::TInt128 divisor = 1;
+            for (ui32 i = columnScale; i < literalScale; ++i) {
+                divisor *= 10;
+            }
+            if (key % divisor != 0) {
+                return TDecimalSketchKey{.NoMatch = true};
+            }
+            key /= divisor;
+        }
+        if (!NYql::NDecimal::IsNormal(key, columnPrecision)) {
+            return TDecimalSketchKey{.NoMatch = true};
+        }
+        return TDecimalSketchKey{.Value = key};
     }
 
     TMaybe<ui32> EstimateEqualityPredicateBySketchImpl(NYql::NNodes::TExprBase maybeLiteral, TString columnType,
@@ -326,11 +368,14 @@ namespace {
                 float val = FromString<float>(value);
                 return countMinSketch->Probe(reinterpret_cast<const char*>(&val), sizeof(val));
             } else if (columnType.StartsWith("Decimal")) {
-                const auto val = ParseDecimalLiteral(value, columnType);
-                if (!val) {
+                const auto key = MakeDecimalSketchKey(maybeLiteral, value, columnType);
+                if (!key) {
                     return Nothing();
                 }
-                return countMinSketch->Probe(reinterpret_cast<const char*>(&*val), sizeof(*val));
+                if (key->NoMatch) {
+                    return 0u;
+                }
+                return countMinSketch->Probe(reinterpret_cast<const char*>(&key->Value), sizeof(key->Value));
             } else if (columnType == "Double") {
                 double val = FromString<double>(value);
                 return countMinSketch->Probe(reinterpret_cast<const char*>(&val), sizeof(val));
@@ -516,8 +561,10 @@ double TPredicateSelectivityComputer::ComputeEqualitySelectivity(
             // A parameter value can't probe the sketch or the histogram, only the distinct count applies.
             const auto& columnStats = FindColumnStatistics(*Stats, attributeName);
             const bool distinctPreserved = PreservesDistinctValues(left);
+            // A Decimal sketch holds the column's own values, which only an exact widening cast keeps
+            const bool sketchApplies = distinctPreserved || !columnStats.Type.StartsWith("Decimal");
             if (IsConstantExpr(right.Ptr())) {
-                if (columnStats.CountMinSketch && Stats->Nrows) {
+                if (columnStats.CountMinSketch && Stats->Nrows && sketchApplies) {
                     TMaybe<ui32> estimation = EstimateEqualityPredicateBySketch(right, columnStats.Type, columnStats.CountMinSketch);
                     if (estimation.Defined()) {
                         return estimation.GetRef() / std::max(Stats->Nrows, 1e-4);
@@ -588,7 +635,7 @@ double TPredicateSelectivityComputer::ReComputeEstimation(const TString& attribu
         }
 
         const auto& columnStats = FindColumnStatistics(*Stats, attributeName);
-        if (columnStats.CountMinSketch) {
+        if (columnStats.CountMinSketch && (distinctPreserved || !columnStats.Type.StartsWith("Decimal"))) {
             TMaybe<ui32> estimation = EstimateEqualityPredicateBySketch(
                 mergedRange.Left.GetRef(),
                 columnStats.Type,

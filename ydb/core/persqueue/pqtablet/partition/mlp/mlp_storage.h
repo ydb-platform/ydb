@@ -370,6 +370,7 @@ private:
     void UpdateMessageGroupForRemovedMessage(ui64 offset, const TMessage& message);
     void UpdateMessageGroupOnMessageStatusChange(ui64 offset, const TMessage& message, EMessageStatus newStatus);
     void UpdateMessageGroupToNextMessage(ui64 offset, const TMessage& message);
+    void RetireExpiredOrderedGroupHeads();
     bool IsBehindHeadOfOrderedGroup(ui64 offset, const TMessage& message) const;
     bool IsNeverDelivered(ui64 offset, const TMessage& message) const;
     void UnlinkFromOrderedMessageGroup(ui64 offset, const TMessage& message);

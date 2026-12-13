@@ -248,8 +248,14 @@ struct TUtils {
             return JoinRange(",", vs.begin(), vs.end());
         };
 
+        auto sorted = [](const auto& vs) {
+            TVector<ui64> result(vs.begin(), vs.end());
+            Sort(result);
+            return result;
+        };
+
         UNIT_ASSERT_VALUES_EQUAL(join(other.Storage.GetDLQMessages()), join(Storage.GetDLQMessages()));
-        UNIT_ASSERT_VALUES_EQUAL(join(other.Storage.GetLockedMessageGroupsId()), join(Storage.GetLockedMessageGroupsId()));
+        UNIT_ASSERT_VALUES_EQUAL(join(sorted(other.Storage.GetLockedMessageGroupsId())), join(sorted(Storage.GetLockedMessageGroupsId())));
 
         UNIT_ASSERT_VALUES_EQUAL(other.Storage.GetFirstOffset(), Storage.GetFirstOffset());
         UNIT_ASSERT_VALUES_EQUAL(other.Storage.GetLastOffset(), Storage.GetLastOffset());
@@ -5259,6 +5265,107 @@ Y_UNIT_TEST(StorageSerialization_WAL_CommitBehindHeadFromOldVersion) {
         }
         UNIT_ASSERT_C(read == (slowZone ? TSet<ui64>{2, 4} : TSet<ui64>{2}), slowZone);
     }
+}
+
+// Write timestamps can go out of offset order (e.g. mirroring), so Compact() stops at a live earlier offset and
+// cannot remove the expired head of a FIFO group behind it. ProccessDeadlines() deletes such a head by retention,
+// and the next message of the group becomes readable.
+Y_UNIT_TEST(FifoRetentionRetiresExpiredHeadBehindLiveEarlierOffset) {
+    TUtils utils;
+    utils.Storage.SetRetentionPeriod(TDuration::Seconds(5));
+    const auto now = utils.TimeProvider->Now();
+    utils.Begin();
+
+    UNIT_ASSERT(utils.Storage.AddMessage(0, true, 1, now));
+    UNIT_ASSERT(utils.Storage.AddMessage(1, true, 2, now + TDuration::Seconds(20)));
+    UNIT_ASSERT(utils.Storage.AddMessage(2, true, 3, now + TDuration::Seconds(1)));
+    UNIT_ASSERT(utils.Storage.AddMessage(3, true, 3, now + TDuration::Seconds(10)));
+
+    // offsets 0 and 2 are expired, offsets 1 and 3 are live
+    utils.TimeProvider->Tick(TDuration::Seconds(7));
+    utils.Storage.ProccessDeadlines();
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.Compact(), 1);
+
+    TSet<ui64> read;
+    read.insert(utils.Next());
+    read.insert(utils.Next());
+    utils.CheckNoNext();
+    UNIT_ASSERT(read == (TSet<ui64>{1, 3}));
+    UNIT_ASSERT_VALUES_EQUAL(utils.GetMessage(2)->Status, TStorage::EMessageStatus::Committed);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetMetrics().TotalDeletedByRetentionMessageCount, 2);
+
+    utils.End();
+    utils.AssertLoad();
+}
+
+// The expired head of a FIFO group behind a live earlier offset is delayed: it is deleted by retention as well,
+// instead of blocking its group until the delay ends.
+Y_UNIT_TEST(FifoRetentionRetiresExpiredDelayedHeadBehindLiveEarlierOffset) {
+    TUtils utils;
+    utils.Storage.SetRetentionPeriod(TDuration::Seconds(5));
+    const auto now = utils.TimeProvider->Now();
+    utils.Begin();
+
+    UNIT_ASSERT(utils.Storage.AddMessage(0, true, 1, now));
+    UNIT_ASSERT(utils.Storage.AddMessage(1, true, 2, now + TDuration::Seconds(20)));
+    UNIT_ASSERT(utils.Storage.AddMessage(2, true, 3, now + TDuration::Seconds(1), TDuration::Seconds(60)));
+    UNIT_ASSERT(utils.Storage.AddMessage(3, true, 3, now + TDuration::Seconds(10)));
+
+    // offsets 0 and 2 are expired, offsets 1 and 3 are live
+    utils.TimeProvider->Tick(TDuration::Seconds(7));
+    utils.Storage.ProccessDeadlines();
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.Compact(), 1);
+
+    TSet<ui64> read;
+    read.insert(utils.Next());
+    read.insert(utils.Next());
+    utils.CheckNoNext();
+    UNIT_ASSERT(read == (TSet<ui64>{1, 3}));
+    UNIT_ASSERT_VALUES_EQUAL(utils.GetMessage(2)->Status, TStorage::EMessageStatus::Committed);
+
+    utils.End();
+    utils.AssertLoad();
+}
+
+// The dead letter policy deletes messages of the slow zone whose processing deadline expired. ProccessDeadlines()
+// must not erase them from the slow zone while it iterates over it.
+Y_UNIT_TEST(DeadLetterPolicyDeleteInSlowZoneOnDeadline) {
+    TUtils utils;
+    utils.Storage.SetDeadLetterPolicy(NKikimrPQ::TPQTabletConfig::DEAD_LETTER_POLICY_DELETE);
+    const auto now = utils.TimeProvider->Now();
+
+    UNIT_ASSERT(utils.Storage.AddMessage(0, true, 1, now));
+    UNIT_ASSERT(utils.Storage.AddMessage(1, true, 2, now));
+    UNIT_ASSERT(utils.Storage.AddMessage(2, true, 3, now));
+    TSet<ui64> locked;
+    for (int i = 0; i < 3; ++i) {
+        locked.insert(utils.Next(TDuration::Seconds(1)));
+    }
+    UNIT_ASSERT(locked == (TSet<ui64>{0, 1, 2}));
+    // the gap in offsets moves the locked offsets to the slow zone
+    UNIT_ASSERT(utils.Storage.AddMessage(4, true, 4, now));
+    utils.AssertSlowZone({0, 1, 2});
+
+    utils.Begin();
+    utils.TimeProvider->Tick(TDuration::Seconds(2));
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.ProccessDeadlines(), 3);
+    for (ui64 offset : {0, 1, 2}) {
+        UNIT_ASSERT_C(!utils.GetMessage(offset).has_value(), offset);
+    }
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetMetrics().TotalDeletedByDeadlinePolicyMessageCount, 3);
+    utils.End();
+    UNIT_ASSERT_VALUES_EQUAL(utils.Next(), 4);
+
+    // DeadlineExpiredMessageCount is not persisted, so the replayed state is checked directly
+    TUtils loaded(TStorage::TStorageSettings{.KeepMessageOrder = true});
+    loaded.LoadSnapshot(utils.BeginSnapshot);
+    loaded.LoadWAL(utils.WAL);
+    loaded.Storage.InitMetrics();
+    for (ui64 offset : {0, 1, 2}) {
+        UNIT_ASSERT_C(!loaded.GetMessage(offset).has_value(), offset);
+    }
+    UNIT_ASSERT_VALUES_EQUAL(loaded.Storage.GetMetrics().TotalDeletedByDeadlinePolicyMessageCount, 3);
+    UNIT_ASSERT_VALUES_EQUAL(loaded.Next(), 4);
 }
 
 // Without KeepMessageOrder a delayed message does not block the other messages of its group.

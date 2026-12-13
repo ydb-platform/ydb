@@ -13,6 +13,7 @@
 #include <ydb/core/tx/columnshard/test_helper/columnshard_ut_common.h>
 #include <ydb/core/tx/columnshard/test_helper/shard_reader.h>
 #include <ydb/core/tx/columnshard/test_helper/shard_writer.h>
+#include <ydb/core/tx/columnshard/transactions/operators/ev_write/sync.h>
 
 #include <contrib/libs/apache/arrow/cpp/src/arrow/array/util.h>
 #include <util/generic/size_literals.h>
@@ -104,6 +105,36 @@ public:
         ForwardToTablet(Runtime, TTestTxConfig::TxTablet0, Sender, plan.Release());
     }
 
+    TPlanStep StartDistributedCommit(ui64 peerTabletId) {
+        UNIT_ASSERT(WriteData(Runtime, Sender, TxId, TableId, MakeTestBlob({ 2, 3 }, Table.Schema), Table.Schema, false, nullptr,
+            NEvWrite::EModificationType::Replace, TxId));
+        const auto write = Runtime.GrabEdgeEvent<NEvents::TDataEvents::TEvWriteResult>(Sender, Timeout);
+        UNIT_ASSERT(write);
+        UNIT_ASSERT_VALUES_EQUAL(write->Get()->Record.TxLocksSize(), 1);
+
+        auto commit = MakeHolder<NEvents::TDataEvents::TEvWrite>(TxId, NKikimrDataEvents::TEvWrite::MODE_PREPARE);
+        auto& locks = *commit->Record.MutableLocks();
+        locks.SetOp(NKikimrDataEvents::TKqpLocks::Commit);
+        *locks.AddLocks() = write->Get()->Record.GetTxLocks(0);
+        locks.AddSendingShards(Tablet().TabletID());
+        locks.AddSendingShards(peerTabletId);
+        locks.AddReceivingShards(Tablet().TabletID());
+        locks.SetArbiterColumnShard(Tablet().TabletID());
+        ForwardToTablet(Runtime, Tablet().TabletID(), Sender, commit.Release());
+        const auto prepared = Runtime.GrabEdgeEvent<NEvents::TDataEvents::TEvWriteResult>(Sender, Timeout);
+        UNIT_ASSERT(prepared);
+        UNIT_ASSERT_VALUES_EQUAL(prepared->Get()->Record.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_PREPARED);
+
+        const TPlanStep step(prepared->Get()->Record.GetMinStep());
+        Plan(step, { TxId });
+        const auto op =
+            Tablet().GetProgressTxController().GetTxOperatorAs<TEvWriteCommitSyncTransactionOperator>(TxId, ETxOperatorStatus::InProgress);
+        Runtime.WaitFor("local vote cast, waiting for peer", [&] {
+            return op->SerializeToProto().GetPrimaryTabletData().HasTxBroken();
+        }, Timeout);
+        return step;
+    }
+
     void WaitForBlockedCommit(const TBlockEvents<TEvTablet::TEvCommitResult>& commits) {
         Runtime.WaitFor("local commit awaiting completion", [&] {
             return !commits.empty();
@@ -148,10 +179,18 @@ public:
         return snapshot;
     }
 
-    void WaitForSuccessfulWrites(ui32 count) {
+    void ExpectPlannedTxReply(ui64 txId) {
+        const auto reply = Runtime.GrabEdgeEvent<NEvents::TDataEvents::TEvWriteResult>(Sender, Timeout);
+        UNIT_ASSERT(reply);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetTxId(), txId);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+    }
+
+    void ExpectNoTxReplies(ui32 count) {
         for (ui32 i = 0; i < count; ++i) {
             const auto reply = Runtime.GrabEdgeEvent<NEvents::TDataEvents::TEvWriteResult>(Sender, Timeout);
             UNIT_ASSERT(reply);
+            UNIT_ASSERT(!reply->Get()->Record.HasTxId());
             UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
         }
     }
@@ -281,7 +320,7 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
         UNIT_ASSERT_GE(tablet.GetMemoryUsage(), tabletBefore + queuedBytes);
 
         AdvanceMediatorTime(shard.Runtime, shard.Sender, snapshot.GetPlanStep());
-        shard.WaitForSuccessfulWrites(1);
+        shard.ExpectNoTxReplies(1);
     }
 
     Y_UNIT_TEST(NoTxQueueCountsMemoryForBothWrites) {
@@ -300,7 +339,7 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
         UNIT_ASSERT_VALUES_EQUAL(controller.GetMemoryUsage(), baseline + 2 * bytesPerWrite);
 
         AdvanceMediatorTime(shard.Runtime, shard.Sender, first.GetPlanStep());
-        shard.WaitForSuccessfulWrites(2);
+        shard.ExpectNoTxReplies(2);
         UNIT_ASSERT_VALUES_EQUAL(controller.GetMemoryUsage(), baseline);
     }
 
@@ -384,7 +423,7 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
         UNIT_ASSERT_GT(TOverload::GetShardWritesSizeInFly(), 0);
 
         AdvanceMediatorTime(shard.Runtime, shard.Sender, snapshot.GetPlanStep());
-        shard.WaitForSuccessfulWrites(2);
+        shard.ExpectNoTxReplies(2);
         UNIT_ASSERT_VALUES_EQUAL(packs, 1);
         UNIT_ASSERT_VALUES_EQUAL(TOverload::GetShardWritesInFly(), 0);
         UNIT_ASSERT_VALUES_EQUAL(TOverload::GetShardWritesSizeInFly(), 0);
@@ -499,6 +538,28 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
         UNIT_ASSERT_VALUES_EQUAL(reader.GetRecordsCount(), 1);
     }
 
+    Y_UNIT_TEST(NoTxWriteWaitsForDistributedCommit) {
+        TTestShard shard;
+        constexpr ui64 peerTabletId = TTestTxConfig::TxTablet0 + 1;
+        const auto step = shard.StartDistributedCommit(peerTabletId);
+        UNIT_ASSERT(WriteData(shard.Runtime, shard.Sender, SecondTxId, TableId, MakeTestBlob({ 1, 2 }, shard.Table.Schema), shard.Table.Schema,
+            false, nullptr, NEvWrite::EModificationType::Upsert, /*lockId=*/0));
+
+        const auto& controller = shard.Tablet().GetProgressTxController();
+        shard.Runtime.WaitFor("NoTx write queued behind distributed commit", [&] {
+            return controller.GetLastPendingNoTxSnapshot().has_value();
+        }, Timeout);
+        UNIT_ASSERT(controller.GetLastPendingNoTxSnapshot() == NOlap::TSnapshot(step.Val(), TxId + 1));
+
+        NKikimrTx::TReadSetData vote;
+        vote.SetDecision(NKikimrTx::TReadSetData::DECISION_COMMIT);
+        ForwardToTablet(shard.Runtime, TTestTxConfig::TxTablet0, shard.Sender,
+            new TEvTxProcessing::TEvReadSet(step.Val(), TxId, peerTabletId, TTestTxConfig::TxTablet0, peerTabletId, vote.SerializeAsString()));
+
+        shard.ExpectPlannedTxReply(TxId);
+        shard.ExpectNoTxReplies(1);
+    }
+
     Y_UNIT_TEST(QueuedNoTxWriteCompletesBeforeLaterPlanAtSameStep) {
         TTestShard shard;
         std::vector<ui64> writeIds;
@@ -508,15 +569,8 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
         const auto pack = shard.QueueNoTxWriteAfterScan(minStep.Val());
 
         shard.Plan(TPlanStep(pack.GetPlanStep()), { TxId });
-        const auto noTxReply = shard.Runtime.GrabEdgeEvent<NEvents::TDataEvents::TEvWriteResult>(shard.Sender, Timeout);
-        UNIT_ASSERT(noTxReply);
-        UNIT_ASSERT(!noTxReply->Get()->Record.HasTxId());
-        UNIT_ASSERT_VALUES_EQUAL(noTxReply->Get()->Record.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
-
-        const auto plannedReply = shard.Runtime.GrabEdgeEvent<NEvents::TDataEvents::TEvWriteResult>(shard.Sender, Timeout);
-        UNIT_ASSERT(plannedReply);
-        UNIT_ASSERT_VALUES_EQUAL(plannedReply->Get()->Record.GetTxId(), TxId);
-        UNIT_ASSERT_VALUES_EQUAL(plannedReply->Get()->Record.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+        shard.ExpectNoTxReplies(1);
+        shard.ExpectPlannedTxReply(TxId);
     }
 
     Y_UNIT_TEST(QueuedNoTxWriteAbortsConflictingPreparedTx) {
@@ -539,7 +593,7 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
         const auto pack = shard.QueueNoTxWriteAfterScan(MakeTestBlob({ 1, 2 }, shard.Table.Schema), minStep.Val());
 
         shard.Plan(TPlanStep(pack.GetPlanStep()), { TxId });
-        shard.WaitForSuccessfulWrites(1);
+        shard.ExpectNoTxReplies(1);
         const auto commit = shard.Runtime.GrabEdgeEvent<NEvents::TDataEvents::TEvWriteResult>(writer.GetSender(), Timeout);
         UNIT_ASSERT(commit);
         UNIT_ASSERT_VALUES_EQUAL(commit->Get()->Record.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN);

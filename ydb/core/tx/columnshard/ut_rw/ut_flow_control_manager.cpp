@@ -25,6 +25,7 @@
 #include <contrib/libs/apache/arrow/cpp/src/arrow/record_batch.h>
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <array>
 #include <barrier>
 #include <cmath>
 #include <functional>
@@ -2178,24 +2179,25 @@ Y_UNIT_TEST_SUITE(TFlowControlManager) {
         const ui64 limit = TManager::GetShardWritesSizeInFlyLimit();
         constexpr ui32 rounds = 1000;
         std::barrier sync(2);
-        auto compete = [&](ui32& wins) {
+        using TResults = std::array<bool, rounds>;
+        auto compete = [&](TResults& reserved) {
             for (ui32 i = 0; i < rounds; ++i) {
                 sync.arrive_and_wait();
-                const auto status = TManager::RequestResources(1, limit);
+                reserved[i] = TManager::RequestResources(1, limit) == NOverload::EResourcesStatus::Ok;
                 sync.arrive_and_wait();
-                if (status == NOverload::EResourcesStatus::Ok) {
-                    ++wins;
+                if (reserved[i]) {
                     TManager::ReleaseResources(1, limit);
                 }
             }
         };
 
-        ui32 firstWins = 0;
-        ui32 secondWins = 0;
-        std::thread other(compete, std::ref(secondWins));
-        compete(firstWins);
+        TResults first, second;
+        std::thread other(compete, std::ref(second));
+        compete(first);
         other.join();
-        UNIT_ASSERT_VALUES_EQUAL(firstWins + secondWins, rounds);
+        for (ui32 i = 0; i < rounds; ++i) {
+            UNIT_ASSERT_VALUES_EQUAL_C(first[i] + second[i], 1, "round " << i);
+        }
     }
 
     Y_UNIT_TEST(WriteSizeOverloadClearsAtNinetyPercent) {

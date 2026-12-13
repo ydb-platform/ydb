@@ -1773,6 +1773,7 @@ public:
 
         if ((state == IKqpTransactionManager::PREPARED
                     || state == IKqpTransactionManager::EXECUTING)
+                && TxId
                 && TxManager->ShouldReattach(ev->Get()->TabletId, TlsActivationContext->Now(), ev->Get()->NotDelivered)) {
             // Disconnected while waiting for other shards to prepare
             YDB_LOG_NOTICE("Shard delivery problem detected; scheduling reattach to shard.",
@@ -5732,7 +5733,8 @@ public:
             {"tablet", ev->Get()->TabletId});
 
         const auto state = TxManager->GetState(ev->Get()->TabletId);
-        if (state == IKqpTransactionManager::PREPARED && TxManager->ShouldReattach(ev->Get()->TabletId, TlsActivationContext->Now(), ev->Get()->NotDelivered)) {
+        if (state == IKqpTransactionManager::PREPARED && TxId
+                && TxManager->ShouldReattach(ev->Get()->TabletId, TlsActivationContext->Now(), ev->Get()->NotDelivered)) {
             const auto& reattachState = TxManager->GetReattachState(ev->Get()->TabletId);
             YDB_LOG_NOTICE("Shard delivery problem detected; scheduling reattach to shard.",
                 {"logPrefix", this->LogPrefix},
@@ -5786,7 +5788,8 @@ public:
         }
 
         const auto state = TxManager->GetState(ev->Get()->TabletId);
-        if (state == IKqpTransactionManager::EXECUTING && TxManager->ShouldReattach(ev->Get()->TabletId, TlsActivationContext->Now(), ev->Get()->NotDelivered)) {
+        if (state == IKqpTransactionManager::EXECUTING && TxId && !IsImmediateCommit
+                && TxManager->ShouldReattach(ev->Get()->TabletId, TlsActivationContext->Now(), ev->Get()->NotDelivered)) {
             const auto& reattachState = TxManager->GetReattachState(ev->Get()->TabletId);
             YDB_LOG_NOTICE("Shard delivery problem detected; scheduling reattach to shard.",
                 {"logPrefix", this->LogPrefix},

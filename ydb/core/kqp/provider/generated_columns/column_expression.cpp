@@ -638,17 +638,21 @@ bool ExpandColumnLambdas(TExprNode::TPtr& lambda, TExprContext& ctx, TTypeAnnota
     return InstantTransform(*expand, lambda, ctx) == IGraphTransformer::TStatus::Ok;
 }
 
-bool AnnotateColumnLambda(TExprNode::TPtr& lambda, const TTypeAnnotationNode* rowType,
+} // namespace NColumnExpression
+
+namespace {
+
+bool AnnotateDefaultColumnLambda(TExprNode::TPtr& lambda, const TStructExprType* rowType,
     TExprContext& ctx, TTypeAnnotationContext& types, bool disablePgCompatibility)
 {
-    const auto transform = StartColumnExpressionTransform(ctx, types);
+    const auto transform = NColumnExpression::StartColumnExpressionTransform(ctx, types);
     // Expanding a nested lambda can replace the outer row argument.
-    return ExpandColumnLambdas(lambda, ctx, types)
+    return NColumnExpression::ExpandColumnLambdas(lambda, ctx, types)
         && UpdateLambdaAllArgumentsTypes(lambda, {rowType}, ctx)
         && NKikimr::NKqp::InstantAnnotateKqpTypes(lambda, ctx, types, disablePgCompatibility);
 }
 
-} // namespace NColumnExpression
+} // namespace
 
 bool ValidateDefaultColumnDefinition(const TString& expression, ui32 exprTextVersion, const TString& columnName,
     const TTypeAnnotationNode& columnType, TExprContext& ctx, const TColumnExpressionSql& sql,
@@ -657,7 +661,7 @@ bool ValidateDefaultColumnDefinition(const TString& expression, ui32 exprTextVer
     auto lambda = CompileDefaultExpr(expression, exprTextVersion, columnName, ctx, sql);
     const auto* emptyRowType = ctx.MakeType<TStructExprType>(TVector<const TItemExprType*>{});
     if (!lambda || !CheckTypeAnnotationEffects(lambda->TailPtr(), ctx)
-        || !NColumnExpression::AnnotateColumnLambda(lambda, emptyRowType, ctx, types, disablePgCompatibility))
+        || !AnnotateDefaultColumnLambda(lambda, emptyRowType, ctx, types, disablePgCompatibility))
     {
         return false;
     }
@@ -687,7 +691,7 @@ bool ValidateDefaultColumnDefinition(const TString& expression, ui32 exprTextVer
 
     if (needsConversion) {
         auto probe = ctx.DeepCopyLambda(*lambda, std::move(body));
-        if (!NColumnExpression::AnnotateColumnLambda(probe, emptyRowType, ctx, types, disablePgCompatibility)) {
+        if (!AnnotateDefaultColumnLambda(probe, emptyRowType, ctx, types, disablePgCompatibility)) {
             return false;
         }
         expressionType = probe->GetTypeAnn().Get();

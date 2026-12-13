@@ -7,6 +7,7 @@
 #include "yql_kikimr_type_ann_pg.h"
 
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/kqp/common/pg_policy/pg_policy.h>
 #include <ydb/core/kqp/host/kqp_translate.h>
 #include <ydb/core/kqp/query_data/kqp_query_data.h>
 
@@ -303,9 +304,17 @@ IGraphTransformer::TStatus CoerceColumnLambdaToColumnType(TExprNode::TPtr& lambd
         return IGraphTransformer::TStatus::Ok;
     }
 
-    // Annotate a copy so the stored lambda is left as-is (and un-annotated) when no rewrite is needed
+    const auto transform = NColumnExpression::StartColumnExpressionTransform(ctx, typeCtx);
+    if (!NColumnExpression::ExpandColumnLambdas(lambda, ctx, typeCtx)) {
+        return IGraphTransformer::TStatus::Error;
+    }
+
+    // Annotate a copy of the expanded lambda. The write graph will bind its own row argument.
     auto probe = ctx.DeepCopyLambda(*lambda);
-    if (!NColumnExpression::AnnotateColumnLambda(probe, rowType, ctx, typeCtx, disablePgCompatibility) || !probe->GetTypeAnn()) {
+    if (!UpdateLambdaAllArgumentsTypes(probe, {rowType}, ctx)) {
+        return IGraphTransformer::TStatus::Error;
+    }
+    if (!NKikimr::NKqp::InstantAnnotateKqpTypes(probe, ctx, typeCtx, disablePgCompatibility) || !probe->GetTypeAnn()) {
         ctx.AddError(TIssue(ctx.GetPosition(lambda->Pos()), TStringBuilder()
             << ColumnExpressionSubject(column) << " has no inferred type"));
         return IGraphTransformer::TStatus::Error;

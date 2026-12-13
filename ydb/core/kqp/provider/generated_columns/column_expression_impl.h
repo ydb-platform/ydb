@@ -27,8 +27,6 @@ namespace NYql::NColumnExpression {
 }
 
 bool ExpandColumnLambdas(TExprNode::TPtr& lambda, TExprContext& ctx, TTypeAnnotationContext& types);
-bool AnnotateColumnLambda(TExprNode::TPtr& lambda, const TTypeAnnotationNode* rowType, TExprContext& ctx,
-    TTypeAnnotationContext& types, bool disablePgCompatibility);
 
 TStringBuf GetEvaluationCallName(TStringBuf name);
 TExprNode::TPtr CompileSqlV1(const TString& sqlText, TExprContext& ctx, const TColumnExpressionSql& sql,

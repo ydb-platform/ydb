@@ -41,20 +41,18 @@ message TColumnExpressionValidationResult {
 }
 
 message TEvValidateColumnExpressionsRequest {
-    reserved 1;
+    optional TColumnExpressionValidationInput Input = 1;
     optional uint64 DeadlineMicros = 2;
     // The operation actor stays the same across validation attempts.
     optional NActorsProto.TActorId Owner = 3;
     // Verify the compute database for a compiler discovered through the board.
     optional string ExpectedComputeDatabase = 4;
-    optional TColumnExpressionValidationInput Input = 5;
 }
 
 message TEvValidateColumnExpressionsResponse {
-    reserved 1;
+    optional TColumnExpressionValidationResult Result = 1;
     optional string Error = 2;
     optional Ydb.StatusIds.StatusCode Status = 3 [default = SUCCESS];
-    optional TColumnExpressionValidationResult Result = 4;
 }
 
 message TEvCancelColumnExpressionValidation {

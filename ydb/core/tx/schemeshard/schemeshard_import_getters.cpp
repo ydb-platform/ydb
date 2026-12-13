@@ -765,7 +765,8 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             return Reply(status, error);
         }
 
-        ColumnExpressionValidator = Register(NKqp::CreateColumnExpressionValidator(SelfId(), Database, std::move(schema)));
+        ColumnExpressionValidator = Register(NKqp::CreateColumnExpressionValidator(SelfId(), Database, std::move(schema),
+            /*validateStoredDefaults=*/true));
         Become(&TThis::StateValidateColumnExpressions);
     }
 

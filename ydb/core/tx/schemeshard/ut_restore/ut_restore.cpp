@@ -4383,7 +4383,9 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         )";
     }
 
-    THashMap<TString, TString> ColumnExpressionBackup(const TString& literal = "fallback", bool withVirtual = false) {
+    THashMap<TString, TString> ColumnExpressionBackup(const TString& literal = "fallback", bool withVirtual = false,
+        const TString& defaultExpression = "RandomNumber(1) * 0ul + 42ul")
+    {
         Ydb::Table::CreateTableRequest scheme;
         auto* key = scheme.add_columns();
         key->set_name("key");
@@ -4391,7 +4393,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         auto* value = scheme.add_columns();
         value->set_name("value");
         value->mutable_type()->mutable_optional_type()->mutable_item()->set_type_id(Ydb::Type::UINT64);
-        value->mutable_default_from_expression()->set_expression("RandomNumber(1) * 0ul + 42ul");
+        value->mutable_default_from_expression()->set_expression(defaultExpression);
         auto* payload = scheme.add_columns();
         payload->set_name("payload");
         payload->mutable_type()->mutable_optional_type()->mutable_item()->set_type_id(Ydb::Type::STRING);
@@ -4420,13 +4422,15 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         runtime.GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
         TPortManager ports;
         const auto port = ports.GetPort();
-        TS3Mock s3(ColumnExpressionBackup(), TS3Mock::TSettings(port));
+        const TString storedDefault = "IF(CurrentLanguageVersion() = '', 42ul, RandomNumber(1) * 0ul + 42ul)";
+        TS3Mock s3(ColumnExpressionBackup("fallback", /*withVirtual=*/false, storedDefault), TS3Mock::TSettings(port));
         UNIT_ASSERT(s3.Start());
 
         NActors::TBlockEvents<NKqp::NPrivateEvents::TEvValidateColumnExpressionsRequest> requests(runtime);
         constexpr ui64 importId = 100;
         TestImport(runtime, importId, "/MyRoot", Sprintf(ImportTableRequest().c_str(), port));
         runtime.WaitFor("column expression validation started", [&] { return !requests.empty(); });
+        UNIT_ASSERT(requests.front()->Get()->Record.GetValidateStoredDefaults());
         const auto validator = requests.front()->Sender;
         requests.clear();
         if constexpr (!CancelBeforeRetry) {
@@ -4459,7 +4463,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         TestGetImport(runtime, importId, "/MyRoot", Ydb::StatusIds::SUCCESS);
         const auto table = DescribePath(runtime, "/MyRoot/Table");
         UNIT_ASSERT_VALUES_EQUAL(table.GetPathDescription().GetTable().GetColumns(1)
-            .GetDefaultFromExpression().GetExprText(), "RandomNumber(1) * 0ul + 42ul");
+            .GetDefaultFromExpression().GetExprText(), storedDefault);
     }
 
     Y_UNIT_TEST(ColumnExpressionSchemaCommitSizeLimit) {

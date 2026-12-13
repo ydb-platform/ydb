@@ -165,11 +165,7 @@ public:
 
     void Handle(TEvPrivate::TEvRestartCancelled::TPtr& ev) {
         if (TTabletInfo* tablet = Hive->FindTablet(ev->Get()->TabletId)) {
-            if (std::erase(tablet->ActorsToNotifyOnRestart, SelfId()) == 0) {
-                return;
-            }
-        } else {
-            return;
+            std::erase(tablet->ActorsToNotifyOnRestart, SelfId());
         }
         --ReassignInFlight;
         ReassignNextTablet();

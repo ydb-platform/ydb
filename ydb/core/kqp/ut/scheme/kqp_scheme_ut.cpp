@@ -7003,33 +7003,27 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
     Y_UNIT_TEST(RebuildGlobalSyncDisabledSql) {
         NKikimrConfig::TFeatureFlags featureFlags;
         featureFlags.SetEnableRebuildIndex(true);
-        auto settings = TKikimrSettings().SetFeatureFlags(featureFlags);
-        TKikimrRunner kikimr(settings);
+        TKikimrRunner kikimr(TKikimrSettings().SetFeatureFlags(featureFlags));
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
-        {
-            auto status = session.ExecuteSchemeQuery(R"(
-                --!syntax_v1
-                CREATE TABLE `/Root/TestTable` (
-                    Key Uint64,
-                    Data String,
-                    Embedding String,
-                    PRIMARY KEY (Key),
-                    INDEX secondary_idx GLOBAL ON (Data)
-                );
-            )").ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(status.GetStatus(), EStatus::SUCCESS, status.GetIssues().ToString());
-        }
-        {
-            auto status = session.ExecuteSchemeQuery(R"(
-                --!syntax_v1
-                ALTER TABLE `/Root/TestTable`
-                    REBUILD INDEX secondary_idx;
-            )").ExtractValueSync();
-            UNIT_ASSERT_VALUES_UNEQUAL_C(status.GetStatus(), EStatus::SUCCESS, status.GetIssues().ToString());
-            UNIT_ASSERT_STRING_CONTAINS(status.GetIssues().ToString(),
-                "GLOBAL SYNC index rebuild is disabled (EnableRebuildGlobalSyncIndexes)");
-        }
+
+        AssertSuccessResult(session.ExecuteSchemeQuery(R"(
+            --!syntax_v1
+            CREATE TABLE `/Root/TestTable` (
+                Key Uint64,
+                Data String,
+                Embedding String,
+                PRIMARY KEY (Key),
+                INDEX secondary_idx GLOBAL ON (Data)
+            );
+        )").ExtractValueSync());
+
+        const auto result = session.ExecuteSchemeQuery(R"(
+            --!syntax_v1
+            ALTER TABLE `/Root/TestTable` REBUILD INDEX secondary_idx;
+        )").ExtractValueSync();
+        UNIT_ASSERT_VALUES_UNEQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "GLOBAL SYNC index rebuild is disabled (EnableRebuildGlobalSyncIndexes)");
     }
 
     Y_UNIT_TEST(RenameTableWithVectorIndex) {

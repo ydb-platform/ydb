@@ -1,3 +1,4 @@
+#include "generated_columns/column_expression_impl.h"
 #include "generated_columns/default_column.h"
 #include "generated_columns/generated_column.h"
 #include "generated_columns/row_expression_dependencies.h"
@@ -7,7 +8,6 @@
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/kqp/host/kqp_translate.h>
-#include <ydb/core/kqp/common/pg_policy/pg_policy.h>
 #include <ydb/core/kqp/query_data/kqp_query_data.h>
 
 #include <ydb/core/base/fulltext.h>
@@ -305,10 +305,7 @@ IGraphTransformer::TStatus CoerceColumnLambdaToColumnType(TExprNode::TPtr& lambd
 
     // Annotate a copy so the stored lambda is left as-is (and un-annotated) when no rewrite is needed
     auto probe = ctx.DeepCopyLambda(*lambda);
-    if (!UpdateLambdaAllArgumentsTypes(probe, {rowType}, ctx)) {
-        return IGraphTransformer::TStatus::Error;
-    }
-    if (!NKikimr::NKqp::InstantAnnotateKqpTypes(probe, ctx, typeCtx, disablePgCompatibility) || !probe->GetTypeAnn()) {
+    if (!NColumnExpression::AnnotateColumnLambda(probe, rowType, ctx, typeCtx, disablePgCompatibility) || !probe->GetTypeAnn()) {
         ctx.AddError(TIssue(ctx.GetPosition(lambda->Pos()), TStringBuilder()
             << ColumnExpressionSubject(column) << " has no inferred type"));
         return IGraphTransformer::TStatus::Error;

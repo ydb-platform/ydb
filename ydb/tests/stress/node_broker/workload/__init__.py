@@ -64,8 +64,9 @@ class WorkloadCacheMiss(WorkloadBase):
 class WorkloadRegisterNode(WorkloadBase):
     NODE_POOL_SIZE = 10_000
 
-    def __init__(self, client, stop):
+    def __init__(self, client, stop, *, bridge_pile_name=None):
         super().__init__(client, "", "register_node", stop)
+        self.bridge_pile_name = bridge_pile_name
         self.registered = 0
         self.next_port = 0
         self.lock = threading.Lock()
@@ -97,6 +98,8 @@ class WorkloadRegisterNode(WorkloadBase):
             ),
             path=self.client.database,
         )
+        if self.bridge_pile_name is not None:
+            request.location.bridge_pile_name = self.bridge_pile_name
 
         self.client.driver(
             request,
@@ -118,10 +121,11 @@ class WorkloadRegisterNode(WorkloadBase):
 
 
 class WorkloadRunner:
-    def __init__(self, client, mon_endpoint, duration):
+    def __init__(self, client, mon_endpoint, duration, *, bridge_pile_name=None):
         self.client = client
         self.mon_endpoint = mon_endpoint
         self.duration = duration
+        self.bridge_pile_name = bridge_pile_name
         ydb.interceptor.monkey_patch_event_handler()
 
     def __enter__(self):
@@ -134,7 +138,7 @@ class WorkloadRunner:
         stop = threading.Event()
         workloads = [
             WorkloadCacheMiss(self.client, self.mon_endpoint, stop),
-            WorkloadRegisterNode(self.client, stop),
+            WorkloadRegisterNode(self.client, stop, bridge_pile_name=self.bridge_pile_name),
         ]
 
         for w in workloads:

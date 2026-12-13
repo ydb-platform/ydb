@@ -874,6 +874,41 @@ void TStorage::UpdateMessageGroupToNextMessage(ui64 offset, const TMessage& mess
     MessageGroups.UpdateLockedMaps(ptr->Locked, message.MessageGroupIdHash);
 }
 
+void TStorage::UnlinkFromOrderedMessageGroup(ui64 offset, const TMessage& message) {
+    auto* group = MapFindPtr(MessageGroups.Groups, message.MessageGroupIdHash);
+    YDB_LOG_ENSURE(group != nullptr,
+        {"offset", offset});
+    YDB_LOG_ENSURE(group->FirstOffset < offset,
+        {"first", group->FirstOffset},
+        {"offset", offset});
+
+    // An ordered group is linked through the next offsets only, so the previous message is found from the head.
+    ui64 prevOffset = group->FirstOffset;
+    TMessage* prev = nullptr;
+    while (true) {
+        prev = GetMessageInt(prevOffset).first;
+        YDB_LOG_ENSURE(prev != nullptr,
+            {"offset", offset},
+            {"prev", prevOffset});
+        const auto nextOffset = prev->NextMessageGroupIdOffset();
+        YDB_LOG_ENSURE(nextOffset.Defined(),
+            {"offset", offset},
+            {"last", prevOffset});
+        if (*nextOffset == offset) {
+            break;
+        }
+        prevOffset = *nextOffset;
+    }
+
+    prev->RelinkNextMessageGroupIdOffset(message.NextMessageGroupIdOffset());
+    if (group->LastOffset == offset) {
+        group->LastOffset = prevOffset;
+    }
+    YDB_LOG_ENSURE(group->Size > 1,
+        {"offset", offset});
+    --group->Size;
+}
+
 void TStorage::UpdateMessageGroupOnMessageStatusChange(ui64 offset, const TMessage& message, EMessageStatus newStatus) {
     if (!message.HasMessageGroupId) {
         if (EqualToOneOf(newStatus, EMessageStatus::Unprocessed)) {
@@ -906,6 +941,11 @@ void TStorage::UpdateMessageGroupOnMessageStatusChange(ui64 offset, const TMessa
         return;
     }
     if (!TrackMessageStatusInLockedGroups(newStatus)) {
+        if (offset != group->FirstOffset) {
+            // a message that is not the head (e.g. a delayed one) is committed; the head keeps the group state
+            UnlinkFromOrderedMessageGroup(offset, message);
+            return;
+        }
         UpdateMessageGroupToNextMessage(offset, message);
         return;
     }
@@ -993,6 +1033,11 @@ void TStorage::UpdateMessageGroupForRemovedMessage(ui64 offset, const TMessage& 
     }
 
     if (KeepMessageOrder) {
+        if (offset != group.FirstOffset) {
+            // WAL replay removes a committed message of the slow zone with its previous status
+            UnlinkFromOrderedMessageGroup(offset, message);
+            return;
+        }
         if (message.GetStatus() == EMessageStatus::Locked) {
             AFL_ENSURE(group.Locked.LockedSelf);
             group.Locked.LockedSelf = false;

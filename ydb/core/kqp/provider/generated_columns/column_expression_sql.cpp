@@ -452,7 +452,7 @@ bool CoversExpressionText(const NSQLTranslationV1::TRule_expr& expression, const
 
 const google::protobuf::Message* ParseSingleColumnExpression(const TString& query, TStringBuf subject,
     NSQLTranslation::ITranslator& translator, NSQLTranslation::TTranslationSettings& settings,
-    NSQLTranslation::TParsedTokenList& tokens, TIssues& issues)
+    NSQLTranslation::TParsedTokenList& tokens, TIssues& issues, TMaybe<ui64> maxTokens)
 {
     if (!NSQLTranslation::ParseTranslationSettings(query, settings, issues)) {
         return nullptr;
@@ -464,7 +464,13 @@ const google::protobuf::Message* ParseSingleColumnExpression(const TString& quer
     }
 
     const auto lexer = translator.MakeLexer(settings);
-    if (!NSQLTranslation::Tokenize(*lexer, query, settings.File, tokens, issues, settings.MaxErrors)) {
+    const auto onToken = [&](NSQLTranslation::TParsedToken&& token) {
+        if (maxTokens && tokens.size() >= *maxTokens) {
+            ythrow yexception() << subject << " has too many SQL tokens, allowed: " << *maxTokens;
+        }
+        tokens.push_back(std::move(token));
+    };
+    if (!lexer->Tokenize(query, settings.File, onToken, issues, settings.MaxErrors)) {
         return nullptr;
     }
 
@@ -483,7 +489,7 @@ const google::protobuf::Message* ParseSingleColumnExpression(const TString& quer
 }
 
 TAstParseResult TranslateDefaultExpression(const TString& query, const TString& columnName,
-    NSQLTranslation::ITranslator& translator, NSQLTranslation::TTranslationSettings settings)
+    NSQLTranslation::ITranslator& translator, NSQLTranslation::TTranslationSettings settings, TMaybe<ui64> maxTokens)
 {
     TAstParseResult result;
     google::protobuf::Arena arena;
@@ -493,7 +499,7 @@ TAstParseResult TranslateDefaultExpression(const TString& query, const TString& 
 
     NSQLTranslation::TParsedTokenList tokens;
     const TString subject = TStringBuilder() << "DEFAULT expression of column " << columnName;
-    const auto* message = ParseSingleColumnExpression(query, subject, translator, settings, tokens, result.Issues);
+    const auto* message = ParseSingleColumnExpression(query, subject, translator, settings, tokens, result.Issues, maxTokens);
     if (!message) {
         return result;
     }
@@ -519,6 +525,7 @@ TExprNode::TPtr CompileSqlV1(const TString& sqlText, TExprContext& ctx,
         NKikimr::NKqp::MakeKqpSqlV1Translator(sql.IsAmbiguityError, /*enableRemoteEmbedderAlias=*/false),
         nullptr);
 
+    const TMaybe<ui64> maxTokens = sql.EnforceMemoryBudget ? Just(ctx.NodesAllocationLimit) : Nothing();
     if (generatedBody && sql.CheckStandaloneGeneratedExpression) {
         // Check the raw body before wrapping it. In the generated SELECT envelope a
         // standalone comma would otherwise turn multiple expressions into a tuple.
@@ -530,7 +537,7 @@ TExprNode::TPtr CompileSqlV1(const TString& sqlText, TExprContext& ctx,
         NSQLTranslation::TParsedTokenList tokens;
         TIssues issues;
         const auto* parsed = ParseSingleColumnExpression(query, "Generated column expression", *translators.V1,
-            settings, tokens, issues);
+            settings, tokens, issues, maxTokens);
         ctx.IssueManager.RaiseIssues(issues);
         if (!parsed) {
             return nullptr;
@@ -539,7 +546,7 @@ TExprNode::TPtr CompileSqlV1(const TString& sqlText, TExprContext& ctx,
 
     NSQLTranslation::TTranslationSettings effectiveSettings = translationSettings;
     auto queryAst = defaultColumn
-        ? TranslateDefaultExpression(sqlText, *defaultColumn, *translators.V1, translationSettings)
+        ? TranslateDefaultExpression(sqlText, *defaultColumn, *translators.V1, translationSettings, maxTokens)
         : NSQLTranslation::SqlToYql(translators, sqlText, translationSettings, nullptr, nullptr, generatedBody ? &effectiveSettings : nullptr);
     ctx.IssueManager.RaiseIssues(queryAst.Issues);
     if (generatedBody) {

@@ -1,6 +1,8 @@
 
 #include "pool.h"
 
+#include <util/generic/yexception.h>
+
 TMemoryPool::IGrowPolicy* TMemoryPool::TLinearGrow::Instance() noexcept {
     return SingletonWithPriority<TLinearGrow, 0>();
 }
@@ -10,12 +12,25 @@ TMemoryPool::IGrowPolicy* TMemoryPool::TExpGrow::Instance() noexcept {
 }
 
 void TMemoryPool::AddChunk(size_t hint) {
-    const size_t dataLen = Max(BlockSize_, hint);
+    size_t remaining = Max<size_t>();
+    if (Y_UNLIKELY(AllocationLimit_ != Max<size_t>())) {
+        const auto reserved = MemoryAllocated() + MemoryWaste();
+        remaining = AllocationLimit_ - Min(AllocationLimit_, reserved);
+        if (remaining < sizeof(TChunk) || hint > remaining - sizeof(TChunk)) {
+            ythrow yexception() << "Memory pool allocation limit exceeded, allowed: " << AllocationLimit_;
+        }
+    }
+
+    const size_t dataLen = Min(Max(BlockSize_, hint), remaining - sizeof(TChunk));
     size_t allocSize = dataLen + sizeof(TChunk);
     if (Options_.RoundUpToNextPowerOfTwo) {
-        allocSize = FastClp2(allocSize);
+        allocSize = Min(FastClp2(allocSize), remaining);
     }
     TBlock nb = Alloc_->Allocate(allocSize);
+    if (Y_UNLIKELY(nb.Len > remaining)) {
+        Alloc_->Release(nb);
+        ythrow yexception() << "Memory pool allocation limit exceeded, allowed: " << AllocationLimit_;
+    }
 
     // Add previous chunk's stats
     if (Current_ != &Empty_) {

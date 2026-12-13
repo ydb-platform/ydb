@@ -125,6 +125,12 @@ bool ValidateColumnExpression(const NKikimrKqp::TColumnExpressionValidationInput
     const auto version = expressionSql.GetVersion();
     result.SetName(name);
 
+    if (text.size() > ctx.StringsAllocationLimit) {
+        ctx.AddError(TIssue(TStringBuilder() << "SQL text for column " << name
+            << " exceeds the column expression byte limit of " << ctx.StringsAllocationLimit));
+        return false;
+    }
+
     if (expression.GetWritable()) {
         return ValidateDefaultColumnDefinition(text, version, name, type, ctx, sql, validation.Types, validation.DisablePgCompatibility);
     }
@@ -224,6 +230,7 @@ private:
 
         Ctx.NodesAllocationLimit = config->_KqpExprNodesAllocationLimit.Get().GetRef();
         Ctx.StringsAllocationLimit = config->_KqpExprStringsAllocationLimit.Get().GetRef();
+        Ctx.EnableAllocationLimits();
 
         const auto* appData = AppData();
         config->FeatureFlags = appData->FeatureFlags;
@@ -270,7 +277,7 @@ private:
     const TInstant Deadline;
     TActorId Parent;
     TExprContext Ctx;
-    TAutoPtr<IGraphTransformer> Gc = CreateGcNodeTransformer();
+    TAutoPtr<IGraphTransformer> Gc = CreateGcNodeTransformer(/*collectOnEveryTransform=*/true);
     TRowColumnTypes Columns;
     TIntrusivePtr<TTypeAnnotationContext> Types;
     TColumnExpressionSql Sql;

@@ -1088,22 +1088,23 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
 
         const auto rejected = validate(oversized);
         UNIT_ASSERT_VALUES_EQUAL_C(rejected->Get()->Record.GetStatus(), Ydb::StatusIds::BAD_REQUEST, rejected->Get()->Record.GetError());
-        UNIT_ASSERT_STRING_CONTAINS(rejected->Get()->Record.GetError(), TStringBuilder() << "Too large string pool, allowed: " << stringLimit);
+        UNIT_ASSERT_STRING_CONTAINS(rejected->Get()->Record.GetError(),
+            TStringBuilder() << "SQL text for column value exceeds the column expression byte limit of " << stringLimit);
         UNIT_ASSERT(!rejected->Get()->Record.HasResult());
 
-        TStringBuilder manyNodes;
-        manyNodes << "CAST(ListLength(AsList(0ul";
+        TStringBuilder manyTokens;
+        manyTokens << "CAST(ListLength(AsList(0ul";
         for (ui64 i = 1; i < 2 * nodeLimit; ++i) {
-            manyNodes << ", " << i << "ul";
+            manyTokens << ", " << i << "ul";
         }
-        manyNodes << ")) AS Uint64)";
+        manyTokens << ")) AS Uint64)";
         column.SetType("Uint64");
-        expression.SetExprText(manyNodes);
+        expression.SetExprText(manyTokens);
         for (bool writable : {true, false}) {
             expression.SetWritable(writable);
             const auto result = validate(oversized);
             UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Record.GetStatus(), Ydb::StatusIds::BAD_REQUEST, result->Get()->Record.GetError());
-            UNIT_ASSERT_STRING_CONTAINS(result->Get()->Record.GetError(), TStringBuilder() << "Too many allocated nodes, allowed: " << nodeLimit);
+            UNIT_ASSERT_STRING_CONTAINS(result->Get()->Record.GetError(), TStringBuilder() << "too many SQL tokens, allowed: " << nodeLimit);
             UNIT_ASSERT(!result->Get()->Record.HasResult());
         }
     }

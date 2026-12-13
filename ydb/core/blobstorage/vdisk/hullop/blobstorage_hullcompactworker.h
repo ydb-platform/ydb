@@ -179,6 +179,9 @@ namespace NKikimr {
         // job through the same decisions and counts the SSTs it would write (PlanQuantum).
         bool Planned = false;
         bool PlanExceeded = false;
+        // A compaction that takes no new huge slots: a planned one, or one selected in emergency mode, whose selector
+        // counts the chunks it writes but not new heap chunks its huge slots could take.
+        bool NoNewHugeSlots = false;
         std::optional<TSstSpaceModel<TKey, TMemRec>> PlanSst;
         ui32 PlannedSsts = 0;
 
@@ -622,6 +625,12 @@ namespace NKikimr {
         void SetPlanned() {
             Y_VERIFY_S(!IsFresh && State == EState::Invalid, HullCtx->VCtx->VDiskLogPrefix);
             Planned = true;
+            NoNewHugeSlots = true;
+        }
+
+        void SetNoNewHugeSlots() {
+            Y_VERIFY_S(State == EState::Invalid, HullCtx->VCtx->VDiskLogPrefix);
+            NoNewHugeSlots = true;
         }
 
         bool IsPlanExceeded() const {
@@ -730,9 +739,10 @@ namespace NKikimr {
                         {"wholeDoNotKeep", wholeDoNotKeep});
                 }
 
-                // A planned compaction takes no new huge slots: what would go there stays in place, and the plan
-                // counts it; what is already huge only stays huge.
-                IndexMerger.Finish(!Planned && HugeBlobCtx->IsHugeBlob(GType, id, MinHugeBlobInBytes), keep.KeepData);
+                // A compaction that takes no new huge slots writes a blob with inline parts inline, its huge parts
+                // included, as its plan or its selector counts; only a blob that is all huge stays in its slots.
+                IndexMerger.Finish(!NoNewHugeSlots && HugeBlobCtx->IsHugeBlob(GType, id, MinHugeBlobInBytes),
+                    keep.KeepData);
             } else if constexpr (std::is_same_v<TKey, TKeyBlock>) {
                 // One merged record per tablet; Max generation is the deletion tombstone and must stay.
                 keep = NGc::TKeepStatus(true);

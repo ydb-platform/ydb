@@ -6,6 +6,7 @@
 #include <ydb/core/kqp/common/compilation/column_expressions.h>
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/common/simple/services.h>
+#include <ydb/core/kqp/compile_service/kqp_column_expression_validation.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tx/data_events/events.h>
 #include <ydb/core/tx/datashard/datashard.h>
@@ -567,14 +568,15 @@ private:
 };
 
 void RetryBeforeDeliveringValidationResponse(
-    TTestActorRuntime& runtime, TActorId edge, const NKikimrSchemeOp::TTableDescription& schema)
+    TTestActorRuntime& runtime, TActorId edge, const NKikimrSchemeOp::TTableDescription& schema, bool validateStoredDefaults)
 {
     NActors::TBlockEvents<NPrivateEvents::TEvValidateColumnExpressionsRequest> requests(runtime);
     NActors::TBlockEvents<NPrivateEvents::TEvValidateColumnExpressionsResponse> replies(runtime);
-    const auto validator = runtime.Register(CreateColumnExpressionValidator(edge, "/Root", schema));
+    const auto validator = runtime.Register(CreateColumnExpressionValidator(edge, "/Root", schema, validateStoredDefaults));
 
     runtime.WaitFor("KQP column expression validation request", [&] { return !requests.empty(); });
     UNIT_ASSERT_VALUES_EQUAL(NActors::ActorIdFromProto(requests.front()->Get()->Record.GetOwner()), edge);
+    UNIT_ASSERT_VALUES_EQUAL(requests.front()->Get()->Record.GetValidateStoredDefaults(), validateStoredDefaults);
     requests.Stop().Unblock();
 
     runtime.WaitFor("KQP column expression validation result", [&] { return !replies.empty(); });
@@ -633,15 +635,17 @@ public:
         Runtime.Send(new IEventHandle(CompileService, Edge, request.Release()));
     }
 
-    void SendValidation(ui64 cookie = 0, TActorId sender = {}, TActorId owner = {}) {
+    void SendValidation(ui64 cookie = 0, TActorId sender = {}, TActorId owner = {}, ui32 columnCount = 1) {
         NKikimrSchemeOp::TTableDescription schema;
-        auto& column = *schema.AddColumns();
-        column.SetName("value");
-        column.SetType("Uint64");
-        auto& expression = *column.MutableDefaultFromExpression();
-        expression.SetWritable(true);
-        expression.SetStored(true);
-        expression.SetExprText("RandomNumber(1)");
+        for (ui32 i = 0; i < columnCount; ++i) {
+            auto& column = *schema.AddColumns();
+            column.SetName(TStringBuilder() << "value" << i);
+            column.SetType("Uint64");
+            auto& expression = *column.MutableDefaultFromExpression();
+            expression.SetWritable(true);
+            expression.SetStored(true);
+            expression.SetExprText("RandomNumber(1)");
+        }
         auto request = MakeHolder<NPrivateEvents::TEvValidateColumnExpressionsRequest>(schema);
         if (owner) {
             NActors::ActorIdToProto(owner, request->Record.MutableOwner());
@@ -947,13 +951,15 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         addExpression("default_value", "Uint64", "NullIf(RandomNumber(1), 0ul)", true, true);
         addExpression("stored_value", "Uint64", "key + 1ul", false, true);
         addExpression("virtual_value", "Uint64", "key + 2ul", false, false);
-        addExpression("legacy_value", "String", "CurrentLanguageVersion() || CAST(RandomNumber(1) * 0ul AS String)", true, true);
+        addExpression("lambda_value", "Uint64", "(($x) -> { RETURN $x + 1ul; })(RandomNumber(1)) -- comment", true, true);
+        addExpression("legacy_string", "ByteString", "CAST('legacy' AS String)", true, true);
+        addExpression("legacy_utf8", "Utf8String", "CAST('legacy' AS Utf8)", true, true);
 
-        const auto validate = [&](bool delayResponse = false) {
+        const auto validate = [&](bool validateStoredDefaults = false, bool delayResponse = false) {
             if (delayResponse) {
-                RetryBeforeDeliveringValidationResponse(runtime, edge, schema);
+                RetryBeforeDeliveringValidationResponse(runtime, edge, schema, validateStoredDefaults);
             } else {
-                runtime.Register(CreateColumnExpressionValidator(edge, "/Root", schema));
+                runtime.Register(CreateColumnExpressionValidator(edge, "/Root", schema, validateStoredDefaults));
             }
 
             auto result = runtime.GrabEdgeEvent<NPrivateEvents::TEvValidateColumnExpressionsResponse>(edge, TDuration::Seconds(30));
@@ -961,7 +967,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             return result;
         };
 
-        const auto valid = validate(!Remote);
+        const auto valid = validate(/*validateStoredDefaults=*/true, /*delayResponse=*/!Remote);
         UNIT_ASSERT_VALUES_EQUAL_C(valid->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, valid->Get()->Record.GetError());
         const auto& validated = valid->Get()->Record.GetSchema();
         for (ui32 i : {2, 3}) {
@@ -970,12 +976,44 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             UNIT_ASSERT_VALUES_EQUAL(expression.GetDependencyColumnNames(0), "key");
         }
 
-        addExpression("invalid_default", "Uint64", "ListLength(RandomNumber(2))", true, true);
-        UNIT_ASSERT_STRING_CONTAINS(validate()->Get()->Record.GetError(), "Expected (optional) list or dict type");
-        auto& invalid = *schema.MutableColumns(5);
-        invalid.SetNotNull(true);
-        invalid.MutableDefaultFromExpression()->SetExprText("IF(RandomNumber(1) = 0ul, 1ul, NULL)");
-        UNIT_ASSERT_STRING_CONTAINS(validate()->Get()->Record.GetError(), "expression can evaluate to NULL");
+        auto& column = *schema.MutableColumns(1);
+        auto& definition = *column.MutableDefaultFromExpression();
+        const auto rejects = [&](const TString& text, TStringBuf issue, bool validateStoredDefaults = false) {
+            definition.SetExprText(text);
+            const auto response = validate(validateStoredDefaults);
+            const auto& result = response->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), Ydb::StatusIds::BAD_REQUEST, result.GetError());
+            UNIT_ASSERT(!result.HasSchema());
+            UNIT_ASSERT_STRING_CONTAINS(result.GetError(), issue);
+        };
+
+        rejects("RandomNumber(1);", "DEFAULT expression of column default_value must be a single scalar expression");
+        rejects("1ul FROM (SELECT 1 AS n) AS source", "DEFAULT expression of column default_value must be a single scalar expression");
+        rejects("(SELECT 1ul)", "uses a subquery");
+        rejects("ListLength(RandomNumber(2))", "Expected (optional) list or dict type");
+        rejects("1ul FROM (SELECT 1 AS n) AS source", "must be a single scalar expression", /*validateStoredDefaults=*/true);
+
+        column.SetType("String");
+        const TString storedDefault = "CurrentLanguageVersion() || CAST(RandomNumber(1) * 0ul AS String)";
+        rejects(storedDefault, "uses CurrentLanguageVersion");
+        const auto compatible = validate(/*validateStoredDefaults=*/true);
+        UNIT_ASSERT_VALUES_EQUAL_C(compatible->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, compatible->Get()->Record.GetError());
+        UNIT_ASSERT_VALUES_EQUAL(compatible->Get()->Record.GetSchema().GetColumns(1).GetDefaultFromExpression().GetExprText(), storedDefault);
+
+        rejects("RandomNumber(1)", "type mismatch");
+        rejects("RandomNumber(1)", "type mismatch", /*validateStoredDefaults=*/true);
+
+        column.SetType("Timestamp");
+        rejects("RandomNumber(1)", "Unsafe timestamp cast restricted from SQL v1");
+        rejects("RandomNumber(1)", "Unsafe timestamp cast restricted from SQL v1", /*validateStoredDefaults=*/true);
+
+        column.SetType("Uint64");
+        column.SetNotNull(true);
+        rejects("IF(RandomNumber(1) = 0ul, 1ul, NULL)", "expression can evaluate to NULL");
+        rejects("IF(RandomNumber(1) = 0ul, 1ul, NULL)", "expression can evaluate to NULL", /*validateStoredDefaults=*/true);
+
+        definition.SetExprTextVersion(2);
+        rejects("RandomNumber(1)", "unsupported expression text version 2");
     }
 
     Y_UNIT_TEST(ColumnExpressionValidationSharesCompileLimit) {
@@ -1070,6 +1108,55 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         const auto next = test.ReceiveValidation(retryActor);
         UNIT_ASSERT_VALUES_EQUAL(next->Cookie, 4u);
         UNIT_ASSERT_VALUES_EQUAL_C(next->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, next->Get()->Record.GetError());
+    }
+
+    Y_UNIT_TEST_TWIN(CancelledColumnExpressionValidationHoldsSlotUntilDone, AfterFirstColumn) {
+        TCompileAdmissionTest test;
+        NActors::TBlockEvents<TEvColumnExpressionValidationContinue> steps(test.Runtime,
+            [](const auto& ev) { return ev->Sender == ev->GetRecipientRewrite(); });
+        test.SendValidation(1, {}, {}, 2);
+        test.Runtime.WaitFor("column validation preparation", [&] { return !steps.empty(); }, TDuration::Seconds(30));
+        if constexpr (AfterFirstColumn) {
+            steps.Unblock(1);
+            test.Runtime.WaitFor("first column validation step", [&] { return !steps.empty(); }, TDuration::Seconds(30));
+            steps.Unblock(1);
+            test.Runtime.WaitFor("second column validation step", [&] { return !steps.empty(); }, TDuration::Seconds(30));
+        }
+
+        const auto worker = steps.front()->Sender;
+        auto step = steps.front()->Release();
+        steps.pop_front();
+        steps.Stop();
+        NActors::TBlockEvents<TEvColumnExpressionValidationDone> completions(test.Runtime,
+            [&](const auto& ev) { return ev->Sender == worker; });
+        Y_DEFER { completions.Stop().Unblock(); };
+        const auto service = MakeKqpColumnExpressionValidationID(test.Runtime.GetNodeId());
+        test.Runtime.Send(new IEventHandle(service, test.Edge, new NPrivateEvents::TEvCancelColumnExpressionValidation(), 0, 1));
+        test.Runtime.WaitFor("cancelled column validation completion", [&] { return !completions.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT(!completions.front()->Get()->Response);
+
+        test.Runtime.Send(new IEventHandle(worker, test.Edge, step.Release(), IEventHandle::FlagTrackDelivery), 0, true);
+        const auto undelivered = test.Runtime.GrabEdgeEvent<TEvents::TEvUndelivered>(test.Edge, TDuration::Seconds(30));
+        UNIT_ASSERT_C(undelivered, "The cancelled worker accepted another validation step");
+        UNIT_ASSERT_VALUES_EQUAL(undelivered->Get()->SourceType, TEvColumnExpressionValidationContinue::EventType);
+        UNIT_ASSERT_VALUES_EQUAL(undelivered->Get()->Reason, TEvents::TEvUndelivered::ReasonActorUnknown);
+
+        test.SendValidation(2);
+        const auto retry = test.ReceiveValidation();
+        UNIT_ASSERT_VALUES_EQUAL(retry->Cookie, 2u);
+        UNIT_ASSERT_VALUES_EQUAL_C(retry->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED, retry->Get()->Record.GetError());
+
+        NActors::TBlockEvents<NPrivateEvents::TEvValidateColumnExpressionsResponse> cancelledReplies(test.Runtime,
+            [&](const auto& ev) { return ev->GetRecipientRewrite() == test.Edge && ev->Cookie == 1; });
+        test.SendQuery();
+        completions.Stop().Unblock();
+        test.CheckQuerySucceeded();
+        UNIT_ASSERT(cancelledReplies.empty());
+
+        test.SendValidation(3);
+        const auto result = test.ReceiveValidation();
+        UNIT_ASSERT_VALUES_EQUAL(result->Cookie, 3u);
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, result->Get()->Record.GetError());
     }
 
     Y_UNIT_TEST(PreparedWritesUseExecutionTimeDefaults) {

@@ -6,7 +6,7 @@ namespace NYql::NColumnExpression {
 
 TStringBuf GetEvaluationCallName(TStringBuf name);
 TExprNode::TPtr CompileSqlV1(const TString& sqlText, TExprContext& ctx, const TColumnExpressionSql& sql,
-    const TString* generatedBody);
+    const TString* generatedBody, const TString* defaultColumn = nullptr);
 
 // These helpers only translate and extract projections. ValidateGeneratedColumn
 // owns the schema and determinism checks for newly supplied definitions.

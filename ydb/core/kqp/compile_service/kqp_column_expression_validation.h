@@ -18,19 +18,23 @@ struct TModuleResolverState;
 struct TEvColumnExpressionValidationDone
     : TEventLocal<TEvColumnExpressionValidationDone, EventSpaceBegin(TEvents::ES_PRIVATE)>
 {
-    TEvColumnExpressionValidationDone(TActorId owner, TActorId replyTo, ui64 cookie,
+    TEvColumnExpressionValidationDone(TActorId owner,
         THolder<NPrivateEvents::TEvValidateColumnExpressionsResponse> response)
         : Owner(owner)
-        , ReplyTo(replyTo)
-        , Cookie(cookie)
         , Response(std::move(response))
     {}
 
     const TActorId Owner;
-    const TActorId ReplyTo;
-    const ui64 Cookie;
     THolder<NPrivateEvents::TEvValidateColumnExpressionsResponse> Response;
 };
+
+struct TEvColumnExpressionValidationContinue
+    : TEventLocal<TEvColumnExpressionValidationContinue, EventSpaceBegin(TEvents::ES_PRIVATE) + 1>
+{};
+
+struct TEvCancelColumnExpressionValidationWorker
+    : TEventLocal<TEvCancelColumnExpressionValidationWorker, EventSpaceBegin(TEvents::ES_PRIVATE) + 2>
+{};
 
 NActors::IActor* CreateColumnExpressionValidationWorker(
     NPrivateEvents::TEvValidateColumnExpressionsRequest::TPtr request,

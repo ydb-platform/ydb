@@ -317,6 +317,7 @@ private:
             HFunc(TEvKqp::TEvSplitResponse, Handle);
 
             hFunc(NPrivateEvents::TEvValidateColumnExpressionsRequest, Handle);
+            hFunc(NPrivateEvents::TEvCancelColumnExpressionValidation, Handle);
             HFunc(TEvColumnExpressionValidationDone, Handle);
 
             hFunc(NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionResponse, HandleConfig);
@@ -342,9 +343,10 @@ private:
         if (CanStartCompilation()) {
             const auto requestOwner = NActors::ActorIdFromProto(ev->Get()->Record.GetOwner());
             const auto owner = requestOwner ? requestOwner : ev->Sender;
-            if (ActiveColumnExpressionValidations.insert(owner).second) {
-                Register(CreateColumnExpressionValidationWorker(std::move(ev), TableServiceConfig, KqpSettings,
-                    ModuleResolverState, owner));
+            const auto [it, inserted] = ActiveColumnExpressionValidations.try_emplace(owner, ev->Sender, ev->Cookie);
+            if (inserted) {
+                it->second.Worker = Register(CreateColumnExpressionValidationWorker(std::move(ev), TableServiceConfig,
+                    KqpSettings, ModuleResolverState, owner));
                 return;
             }
         }
@@ -355,11 +357,25 @@ private:
         Send(ev->Sender, response.Release(), 0, ev->Cookie);
     }
 
+    void Handle(NPrivateEvents::TEvCancelColumnExpressionValidation::TPtr& ev) {
+        const auto requestOwner = NActors::ActorIdFromProto(ev->Get()->Record.GetOwner());
+        const auto owner = requestOwner ? requestOwner : ev->Sender;
+        if (auto* active = ActiveColumnExpressionValidations.FindPtr(owner);
+            active && active->Sender == ev->Sender && active->Cookie == ev->Cookie && !active->Cancelled)
+        {
+            active->Cancelled = true;
+            Send(active->Worker, new TEvCancelColumnExpressionValidationWorker());
+        }
+    }
+
     void Handle(TEvColumnExpressionValidationDone::TPtr& ev, const TActorContext& ctx) {
         auto& done = *ev->Get();
-        const auto erased = ActiveColumnExpressionValidations.erase(done.Owner);
-        Y_ABORT_UNLESS(erased == 1);
-        Send(done.ReplyTo, done.Response.Release(), 0, done.Cookie);
+        const auto active = ActiveColumnExpressionValidations.find(done.Owner);
+        Y_ABORT_UNLESS(active != ActiveColumnExpressionValidations.end() && active->second.Worker == ev->Sender);
+        if (done.Response && !active->second.Cancelled) {
+            Send(active->second.Sender, done.Response.Release(), 0, active->second.Cookie);
+        }
+        ActiveColumnExpressionValidations.erase(active);
         ProcessQueue(ctx);
     }
 
@@ -1136,7 +1152,13 @@ private:
     TDuration DatabaseTypeRetryDelay = TDuration::Seconds(1);
 
     TTableServiceConfig TableServiceConfig;
-    THashSet<TActorId> ActiveColumnExpressionValidations;
+    struct TActiveColumnExpressionValidation {
+        TActorId Sender;
+        ui64 Cookie;
+        TActorId Worker = {};
+        bool Cancelled = false;
+    };
+    THashMap<TActorId, TActiveColumnExpressionValidation> ActiveColumnExpressionValidations;
     std::shared_ptr<const NPathAliasing::TPathNormalizer> PathNormalizer;
 
     ui64 ConfigGeneration = 0;

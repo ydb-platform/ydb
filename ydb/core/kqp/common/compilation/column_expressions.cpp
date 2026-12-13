@@ -8,6 +8,9 @@
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 
+#include <util/generic/hash.h>
+#include <util/generic/utility.h>
+
 namespace NKikimr::NKqp {
 
 namespace {
@@ -15,13 +18,17 @@ namespace {
 using namespace NPrivateEvents;
 
 constexpr auto ValidationTimeout = TDuration::Minutes(1);
+constexpr auto DiscoveryTimeout = TDuration::Seconds(10);
+constexpr auto MaxCandidateWait = TDuration::Seconds(10);
 
 class TColumnExpressionValidator : public TActorBootstrapped<TColumnExpressionValidator> {
 public:
-    TColumnExpressionValidator(TActorId replyTo, TString database, NKikimrSchemeOp::TTableDescription schema)
+    TColumnExpressionValidator(TActorId replyTo, TString database, NKikimrSchemeOp::TTableDescription schema,
+        bool validateStoredDefaults)
         : ReplyTo(replyTo)
         , Database(std::move(database))
         , Schema(std::move(schema))
+        , ValidateStoredDefaults(validateStoredDefaults)
     {}
 
     void Bootstrap() {
@@ -55,6 +62,7 @@ private:
     }
 
     void TryNextCandidate() {
+        CancelLookup();
         ++Attempt;
         if (!Candidates.empty()) {
             return SendValidationRequest();
@@ -62,6 +70,7 @@ private:
 
         if (!DiscoveryTried) {
             DiscoveryTried = true;
+            Schedule(DiscoveryTimeout, new TEvents::TEvWakeup(Attempt));
             return ResolveComputeDomain();
         }
 
@@ -70,14 +79,17 @@ private:
     }
 
     void SendValidationRequest() {
+        const auto remaining = Deadline - TActivationContext::Now();
+        const auto wait = Min(MaxCandidateWait, remaining / Candidates.size());
         const auto nodeId = Candidates.back();
         Candidates.pop_back();
-        OutstandingAttempts.insert(Attempt);
+        OutstandingAttempts.emplace(Attempt, nodeId);
 
         auto request = MakeHolder<TEvValidateColumnExpressionsRequest>(Schema, Deadline);
         NActors::ActorIdToProto(ReplyTo, request->Record.MutableOwner());
+        request->Record.SetValidateStoredDefaults(ValidateStoredDefaults);
         Send(MakeKqpColumnExpressionValidationID(nodeId), request.Release(), IEventHandle::FlagTrackDelivery, Attempt);
-        Schedule(TDuration::Seconds(10), new TEvents::TEvWakeup(Attempt));
+        Schedule(wait, new TEvents::TEvWakeup(Attempt));
     }
 
     void ResolveComputeDomain(TPathId domain = {}) {
@@ -101,6 +113,10 @@ private:
     }
 
     void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
+        if (ev->Cookie != Attempt) {
+            return;
+        }
+
         const auto& result = *ev->Get()->Request;
         const auto& entry = result.ResultSet.front();
         if (result.ErrorCount || !entry.DomainInfo) {
@@ -118,6 +134,10 @@ private:
     }
 
     void Handle(TEvStateStorage::TEvBoardInfo::TPtr& ev) {
+        if (!LookupActor || ev->Sender != LookupActor) {
+            return;
+        }
+
         LookupActor = {};
         THashSet<ui32> nodes;
         for (const auto& [owner, entry] : ev->Get()->InfoEntries) {
@@ -127,6 +147,9 @@ private:
         }
 
         Candidates.assign(nodes.begin(), nodes.end());
+        if (PreferLocal && !Candidates.empty()) {
+            Candidates.insert(Candidates.begin(), SelfId().NodeId());
+        }
         TryNextCandidate();
     }
 
@@ -170,9 +193,19 @@ private:
         PassAway();
     }
 
-    void PassAway() override {
+    void CancelLookup() {
         if (LookupActor) {
             Send(LookupActor, new TEvents::TEvPoisonPill());
+            LookupActor = {};
+        }
+    }
+
+    void PassAway() override {
+        CancelLookup();
+        for (const auto& [cookie, nodeId] : OutstandingAttempts) {
+            auto cancel = MakeHolder<TEvCancelColumnExpressionValidation>();
+            NActors::ActorIdToProto(ReplyTo, cancel->Record.MutableOwner());
+            Send(MakeKqpColumnExpressionValidationID(nodeId), cancel.Release(), 0, cookie);
         }
         TActorBootstrapped<TColumnExpressionValidator>::PassAway();
     }
@@ -180,19 +213,22 @@ private:
     const TActorId ReplyTo;
     const TString Database;
     const NKikimrSchemeOp::TTableDescription Schema;
+    const bool ValidateStoredDefaults;
     TInstant Deadline;
     bool PreferLocal = false;
     bool DiscoveryTried = false;
     TVector<ui32> Candidates;
-    THashSet<ui64> OutstandingAttempts;
+    THashMap<ui64, ui32> OutstandingAttempts;
     ui64 Attempt = 0;
     TActorId LookupActor;
 };
 
 } // namespace
 
-IActor* CreateColumnExpressionValidator(TActorId replyTo, TString database, NKikimrSchemeOp::TTableDescription schema) {
-    return new TColumnExpressionValidator(replyTo, std::move(database), std::move(schema));
+IActor* CreateColumnExpressionValidator(TActorId replyTo, TString database, NKikimrSchemeOp::TTableDescription schema,
+    bool validateStoredDefaults)
+{
+    return new TColumnExpressionValidator(replyTo, std::move(database), std::move(schema), validateStoredDefaults);
 }
 
 } // namespace NKikimr::NKqp

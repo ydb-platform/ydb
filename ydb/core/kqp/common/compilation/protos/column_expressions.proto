@@ -11,10 +11,16 @@ message TEvValidateColumnExpressionsRequest {
     optional uint64 DeadlineMicros = 2;
     // The operation actor stays the same across validation attempts.
     optional NActorsProto.TActorId Owner = 3;
+    // Apply the write-time compiler to DEFAULTs copied from persisted schemas.
+    optional bool ValidateStoredDefaults = 4;
 }
 
 message TEvValidateColumnExpressionsResponse {
     optional NKikimrSchemeOp.TTableDescription Schema = 1;
     optional string Error = 2;
     optional Ydb.StatusIds.StatusCode Status = 3 [default = SUCCESS];
+}
+
+message TEvCancelColumnExpressionValidation {
+    optional NActorsProto.TActorId Owner = 1;
 }

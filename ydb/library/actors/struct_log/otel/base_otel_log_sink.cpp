@@ -126,6 +126,9 @@ void TBaseOtelLogSink::SendLogRequest(TRequestSPtr request) {
             &request->Response,
             [self, request](const grpc::Status& status) {
                 const TInCallbackGuard inCallback(*self);
+                if (!self->IsAlive()) {
+                    return ;
+                }
                 self->ProcessLogResponse(request, status);
             });
     }
@@ -155,7 +158,7 @@ std::optional<TDuration> TBaseOtelLogSink::TryExtractRetryDelay(const grpc::Stat
         if (detail.UnpackTo(&retryInfo) && retryInfo.has_retry_delay()) {
             const auto& retryDelay = retryInfo.retry_delay();
             const i64 millis = retryDelay.seconds() * 1000 + retryDelay.nanos() / 1'000'000;
-            return TDuration::MilliSeconds(std::max<i64>(0, millis));
+            return TDuration::MilliSeconds(std::min<i64>(std::max<i64>(1, millis), Settings.LastRetryBackoff.MilliSeconds()));
         }
     }
 
@@ -190,6 +193,9 @@ void TBaseOtelLogSink::ScheduleRetryRequest(TRequestSPtr request, std::optional<
         TGuard<TAdaptiveLock> lock(request->RetryAlarmLock);
         retryAlarm->Set(deadline, [self, request](bool expired) {
             const TInCallbackGuard inCallback(*self);
+            if (!expired || !self->IsAlive()) {
+                return;
+            }
             self->RetryRequest(request, expired);
         });
     }
@@ -211,10 +217,13 @@ void TBaseOtelLogSink::ScheduleFlush(bool immediate) {
     // Create alarm
     auto flushAlarm = std::make_shared<grpc::Alarm>();
     FlushAlarm.SetAtomic(flushAlarm);
-    const auto t = std::chrono::system_clock::now() + 
+    const auto t = std::chrono::system_clock::now() +
         (immediate ? std::chrono::milliseconds(0) : std::chrono::milliseconds(Settings.AutoFlushInterval.value().MilliSeconds()));
     flushAlarm->Set(t, [self](bool expired) {
         const TInCallbackGuard inCallback(*self);
+        if (!expired || !self->IsAlive()) {
+            return;
+        }
         self->FlushAlarm.ResetAtomic();
         self->FlushScheduled.store(false);
 
@@ -247,12 +256,13 @@ void TBaseOtelLogSink::ScheduleDumpStatistics() {
         StatisticsAlarm.SetAtomic(statisticsAlarm);
         statisticsAlarm->Set(deadline, [self](bool expired) {
             const TInCallbackGuard inCallback(*self);
+            if (!expired || !self->IsAlive()) {
+                return;
+            }
+
             {
                 TGuard<TAdaptiveLock> callbackLock(self->StatisticsAlarmLock);
                 self->StatisticsAlarm.ResetAtomic();
-            }
-            if (!expired || !self->IsAlive()) {
-                return;
             }
 
             self->DumpStatistics();
@@ -452,7 +462,7 @@ void TBaseOtelLogSink::Stop() {
         }
         StatisticsAlarm.ResetAtomic();
     }
-    
+
     {
         std::unique_lock lock(InCallbacksMutex);
         InCallbacksDrained.wait(lock, [this] {

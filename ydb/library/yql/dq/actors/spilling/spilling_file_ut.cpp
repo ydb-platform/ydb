@@ -7,6 +7,8 @@
 #include <ydb/library/actors/testlib/test_runtime.h>
 
 #include <util/system/fs.h>
+#include <util/system/fstat.h>
+#include <util/system/sysstat.h>
 #include <util/system/user.h>
 #include <util/generic/string.h>
 #include <util/folder/path.h>
@@ -58,18 +60,30 @@ public:
         ui64 maxFilePartSize = 100, ui32 ioThreadPoolQueueSize = 1000, const TFsPath& root = TFsPath::Cwd() / GetSpillingPrefix(),
         THolder<IThreadPool> ioThreadPool = {})
     {
-        SpillingRoot_ = root;
-        SpillingRoot_.MkDir();
-        SpillingSessionId_ = CreateGuidAsString();
-
-        auto config = TFileSpillingServiceConfig{
+        root.MkDir();
+        return RegisterSpillingService(TFileSpillingServiceConfig{
             .Root = root.GetPath(),
-            .SpillingSessionId = SpillingSessionId_,
             .MaxTotalSize = maxTotalSize,
             .MaxFileSize = maxFileSize,
             .MaxFilePartSize = maxFilePartSize,
             .IoThreadPoolQueueSize = ioThreadPoolQueueSize
-        };
+        }, std::move(ioThreadPool));
+    }
+
+    TActorId StartSpillingServiceWithoutRoot(const TFsPath& root, bool requireExistingRoot) {
+        return RegisterSpillingService(TFileSpillingServiceConfig{
+            .Root = root.GetPath(),
+            .MaxTotalSize = 1000,
+            .MaxFileSize = 500,
+            .MaxFilePartSize = 100,
+            .RequireExistingRoot = requireExistingRoot
+        }, {});
+    }
+
+    TActorId RegisterSpillingService(TFileSpillingServiceConfig config, THolder<IThreadPool> ioThreadPool) {
+        SpillingRoot_ = config.Root;
+        SpillingSessionId_ = CreateGuidAsString();
+        config.SpillingSessionId = SpillingSessionId_;
 
         auto counters = Counters();
         counters->ResetCounters();
@@ -140,6 +154,12 @@ void AssertEquals(const TBuffer& lhs, const TBuffer& rhs) {
     TStringBuf r{rhs.data(), rhs.size()};
     UNIT_ASSERT_STRINGS_EQUAL(l, r);
 }
+
+#ifdef _linux_
+ui32 DirMode(const TFsPath& dir) {
+    return TFileStat(dir).Mode & ~S_IFMT;
+}
+#endif
 
 ui64 CounterVal(TTestActorRuntime& runtime, const TString& name, bool derivative = true) {
     return runtime.Counters()->GetCounter(name, derivative)->Val();
@@ -957,6 +977,147 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
             auto resp = runtime.GrabEdgeEvent<TEvDqSpilling::TEvWriteResult>(tester, TDuration::Seconds(1));
             UNIT_ASSERT_VALUES_EQUAL(resp->Get()->BlobId, 1);
         }
+    }
+
+#ifdef _linux_
+    Y_UNIT_TEST(CreateMissingRoot) {
+        TTestActorRuntime runtime;
+        runtime.Initialize();
+
+        const TFsPath parent = TFsPath::Cwd() / (runtime.GetSpillingPrefix() + "_missing");
+        parent.ForceDelete();
+        const TFsPath root = parent / "nested";
+
+        runtime.StartSpillingServiceWithoutRoot(root, false);
+        runtime.WaitBootstrap();
+        UNIT_ASSERT(runtime.GetSpillingNodeDir().IsDirectory());
+
+        UNIT_ASSERT_VALUES_EQUAL(DirMode(parent), 0755u);
+        UNIT_ASSERT_VALUES_EQUAL(DirMode(root), 01777u);
+        UNIT_ASSERT_VALUES_EQUAL(DirMode(runtime.GetSpillingNodeDir()), 0700u);
+
+        TVector<TString> names;
+        parent.ListNames(names);
+        UNIT_ASSERT_VALUES_EQUAL(names.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(names[0], "nested");
+
+        auto tester = runtime.AllocateEdgeActor();
+        auto spillingActor = runtime.StartSpillingActor(tester);
+        runtime.WaitBootstrap();
+
+        runtime.Send(new IEventHandle(spillingActor, tester, new TEvDqSpilling::TEvWrite(1, CreateRope(10, 'a'))));
+        auto resp = runtime.GrabEdgeEvent<TEvDqSpilling::TEvWriteResult>(tester, TDuration::Seconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(resp->Get()->BlobId, 1);
+
+        parent.ForceDelete();
+    }
+
+    Y_UNIT_TEST(KeepExistingRootMode) {
+        TTestActorRuntime runtime;
+        runtime.Initialize();
+
+        const TFsPath root = TFsPath::Cwd() / (runtime.GetSpillingPrefix() + "_existing");
+        root.ForceDelete();
+        root.MkDir();
+        UNIT_ASSERT_VALUES_EQUAL(Chmod(root.c_str(), 0750), 0);
+
+        runtime.StartSpillingServiceWithoutRoot(root, false);
+        runtime.WaitBootstrap();
+        UNIT_ASSERT(runtime.GetSpillingNodeDir().IsDirectory());
+        UNIT_ASSERT_VALUES_EQUAL(DirMode(root), 0750u);
+    }
+
+    Y_UNIT_TEST(CreateMissingRootInUnreadableParent) {
+        TTestActorRuntime runtime;
+        runtime.Initialize();
+
+        const TFsPath parent = TFsPath::Cwd() / (runtime.GetSpillingPrefix() + "_unreadable");
+        parent.ForceDelete();
+        parent.MkDir();
+        UNIT_ASSERT_VALUES_EQUAL(Chmod(parent.c_str(), 0333), 0);
+
+        const TFsPath root = parent / "nested";
+        runtime.StartSpillingServiceWithoutRoot(root, false);
+        runtime.WaitBootstrap();
+        UNIT_ASSERT(runtime.GetSpillingNodeDir().IsDirectory());
+        UNIT_ASSERT_VALUES_EQUAL(DirMode(root), 01777u);
+
+        UNIT_ASSERT_VALUES_EQUAL(Chmod(parent.c_str(), 0755), 0);
+        parent.ForceDelete();
+    }
+
+    Y_UNIT_TEST(CreateMissingRootInWritableParent) {
+        TTestActorRuntime runtime;
+        runtime.Initialize();
+
+        const TFsPath parent = TFsPath::Cwd() / (runtime.GetSpillingPrefix() + "_writable");
+        parent.ForceDelete();
+        parent.MkDir();
+        UNIT_ASSERT_VALUES_EQUAL(Chmod(parent.c_str(), 0777), 0);
+
+        const TFsPath root = parent / "nested";
+        runtime.StartSpillingServiceWithoutRoot(root, false);
+        runtime.WaitBootstrap();
+        UNIT_ASSERT(runtime.GetSpillingNodeDir().IsDirectory());
+        UNIT_ASSERT_VALUES_EQUAL(DirMode(root), 01777u);
+
+        TVector<TString> names;
+        parent.ListNames(names);
+        UNIT_ASSERT_VALUES_EQUAL(names.size(), 1);
+
+        parent.ForceDelete();
+    }
+
+    Y_UNIT_TEST(CreateMissingRootWithTrailingDot) {
+        TTestActorRuntime runtime;
+        runtime.Initialize();
+
+        const TFsPath parent = TFsPath::Cwd() / (runtime.GetSpillingPrefix() + "_dot");
+        parent.ForceDelete();
+        const TFsPath root = parent / "nested";
+
+        runtime.StartSpillingServiceWithoutRoot(TFsPath(root.GetPath() + "/."), false);
+        runtime.WaitBootstrap();
+        UNIT_ASSERT(root.IsDirectory());
+        UNIT_ASSERT((root / runtime.GetSpillingNodeDir().GetName()).IsDirectory());
+        UNIT_ASSERT_VALUES_EQUAL(DirMode(root), 01777u);
+
+        parent.ForceDelete();
+    }
+#else
+    Y_UNIT_TEST(RequireMissingRootOnOtherPlatforms) {
+        TTestActorRuntime runtime;
+        runtime.Initialize();
+
+        const TFsPath root = TFsPath::Cwd() / (runtime.GetSpillingPrefix() + "_missing");
+        root.ForceDelete();
+
+        runtime.StartSpillingServiceWithoutRoot(root, false);
+        runtime.WaitBootstrap();
+        UNIT_ASSERT(!root.Exists());
+        UNIT_ASSERT(CounterVal(runtime, "Spilling/StartupErrors") >= 1);
+    }
+#endif
+
+    Y_UNIT_TEST(RequireExistingRoot) {
+        TTestActorRuntime runtime;
+        runtime.Initialize();
+
+        const TFsPath root = TFsPath::Cwd() / (runtime.GetSpillingPrefix() + "_required");
+        root.ForceDelete();
+
+        runtime.StartSpillingServiceWithoutRoot(root, true);
+        runtime.WaitBootstrap();
+        UNIT_ASSERT(!root.Exists());
+
+        auto tester = runtime.AllocateEdgeActor();
+        runtime.StartSpillingActor(tester);
+        runtime.WaitBootstrap();
+
+        auto resp = runtime.GrabEdgeEvent<TEvDqSpilling::TEvError>(tester, TDuration::Seconds(1));
+        UNIT_ASSERT_VALUES_EQUAL("Spilling service is not started", resp->Get()->Message);
+        UNIT_ASSERT(CounterVal(runtime, "Spilling/StartupErrors") >= 1);
+        UNIT_ASSERT(!root.Exists());
     }
 
     // The service spills into <root>/spilling-tmp-<nodeId>-<sessionId>-<user>/, where <root> is the

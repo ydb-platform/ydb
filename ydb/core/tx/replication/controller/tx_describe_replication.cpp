@@ -4,14 +4,16 @@
 #include "target_base.h"
 
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
+
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
+#include <ydb/library/yql/public/ydb_issue/ydb_issue_message.h>
 #include <ydb/public/api/protos/draft/ydb_replication.pb.h>
 #include <ydb/public/api/protos/ydb_issue_message.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 
 #include <google/protobuf/util/time_util.h>
-
+#include <library/cpp/protobuf/interop/cast.h>
 #include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
 
@@ -361,6 +363,34 @@ public:
             item.SetId(target->GetId());
             item.SetSrcPath(target->GetSrcPath());
             item.SetDstPath(target->GetDstPath());
+            if (auto it = Self->ChecksumStates.find(std::make_pair(replication->GetId(), target->GetId()));
+                it != Self->ChecksumStates.end() && !it->second.CheckStateVersions.empty())
+            {
+                auto& status = *item.MutableChecksumStatus();
+                const auto& checks = it->second;
+                const auto& latest = checks.Checks.at(*checks.CheckStateVersions.rbegin());
+                if (latest.GetFinishedAt()) {
+                    status.set_status(latest.GetStatusCode());
+                    *status.mutable_finished_at() = NProtoInterop::CastToProto(*latest.GetFinishedAt());
+                }
+                NYql::IssuesToMessage(latest.GetIssues(), status.mutable_issues());
+                const auto& results = checks.Results;
+                for (auto iter = results.rbegin(); iter != results.rend(); ++iter) {
+                    const auto& result = checks.Checks.at(*iter);
+                    auto& out = *status.add_last_results();
+                    out.mutable_source()->set_row_count(result.GetSrcChecksum().RowCount);
+                    out.mutable_source()->set_hash(result.GetSrcChecksum().Hash);
+                    out.mutable_destination()->set_row_count(result.GetDstChecksum().RowCount);
+                    out.mutable_destination()->set_hash(result.GetDstChecksum().Hash);
+                    out.set_matches(result.GetVerdict() == EChecksumVerdict::Match);
+                    *out.mutable_finished_at() = NProtoInterop::CastToProto(*result.GetFinishedAt());
+                    out.mutable_source_snapshot()->set_plan_step(result.GetSrcVersion().Step);
+                    out.mutable_source_snapshot()->set_tx_id(result.GetSrcVersion().TxId);
+                    out.mutable_destination_snapshot()->set_plan_step(result.GetDstSnapshotVersion()->Step);
+                    out.mutable_destination_snapshot()->set_tx_id(result.GetDstSnapshotVersion()->TxId);
+                    out.set_algorithm(result.GetAlgorithm());
+                }
+            }
 
             if (target->GetStreamName()) {
                 item.SetSrcStreamName(target->GetStreamName());

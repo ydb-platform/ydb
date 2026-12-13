@@ -1,3 +1,4 @@
+import "ydb/core/protos/change_exchange.proto";
 import "ydb/core/scheme/protos/pathid.proto";
 import "ydb/core/protos/base.proto";
 import "ydb/core/protos/metrics_config.proto";
@@ -46,6 +47,8 @@ message TReplicationDefaults {
     // Schema sync: how often the source scope is polled, and how often it is walked regardless of its version.
     optional uint32 SchemaSyncPollIntervalSeconds = 11 [default = 60];
     optional uint32 SchemaSyncWalkIntervalSeconds = 12 [default = 600];
+    // Completed checksum comparisons retained per target. Zero disables pruning.
+    optional uint32 ChecksumHistoryLimit = 13 [default = 10];
 }
 
 message TStaticCredentials {
@@ -120,6 +123,7 @@ message TReplicationConfig {
             optional uint32 LagMilliSeconds = 5;
             optional float InitialScanProgress = 6; // pencentage
             repeated Ydb.Issue.IssueMessage Issues = 7;
+            optional Ydb.Replication.DescribeReplicationResult.Item.ChecksumStatus ChecksumStatus = 8;
         }
 
         repeated TTarget Targets = 1;
@@ -637,6 +641,11 @@ message TSchemaChange {
     repeated TFamily Families = 5;
     // Presence distinguishes a known empty set from legacy snapshots.
     optional TIndexes Indexes = 6;
+    // Shares only the durable worker barrier handshake with schema changes.
+    oneof Checksum {
+        NKikimrChangeExchange.TCdcChecksumCheckpoint ChecksumCheckpoint = 7;
+        NKikimrChangeExchange.TCdcChecksumResult ChecksumResult = 8;
+    }
 }
 
 message TEvSchemaChangeReport {

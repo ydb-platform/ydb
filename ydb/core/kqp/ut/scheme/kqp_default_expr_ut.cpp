@@ -1331,17 +1331,17 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             "DEFAULT expressions are disabled");
     }
 
-    Y_UNIT_TEST(PgDefaultCoercionMatchesAfterReload) {
+    Y_UNIT_TEST(RejectsPostgreSQLDefaultExpressions) {
         auto appConfig = DefaultExprAppConfig();
         appConfig.MutableFeatureFlags()->SetDisablePgCompatibility(false);
         TTestFixture fixture(TKikimrSettings(appConfig).SetWithSampleTables(false));
         const TString expression = TStringBuilder() << "ToPg(CAST(" << DefaultExpr << " AS Int32))";
-        fixture.Exec(DefaultExprDDL(TStringBuilder() << "v pgint8 DEFAULT " << expression));
-        fixture.Exec("INSERT INTO TestTable (k) VALUES (1);");
-        fixture.RestartSchemeShard("/Root/TestTable");
-        AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "v"), expression);
-        fixture.Exec("INSERT INTO TestTable (k) VALUES (2);");
-        fixture.Check("SELECT k, FromPg(v) FROM TestTable ORDER BY k;", "[[1;[42]];[2;[42]]]");
+        const TString error = "PostgreSQL types are not supported for columns with DEFAULT or GENERATED expressions";
+
+        fixture.Rejects(DefaultExprDDL(TStringBuilder() << "v pgint8 DEFAULT " << expression), error);
+
+        fixture.Exec(DefaultExprDDL("v pgint8"));
+        fixture.Rejects(TStringBuilder() << "ALTER TABLE TestTable ALTER COLUMN v SET DEFAULT " << expression << ";", error);
     }
 
     Y_UNIT_TEST(TableApiRecompilesDefaultWithTheCreationDialect) {

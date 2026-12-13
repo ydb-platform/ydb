@@ -194,6 +194,18 @@ private:
 }   // namespace
 
 Y_UNIT_TEST_SUITE(TColumnShardNotProposedTransactions) {
+    Y_UNIT_TEST(NoTxInsertDoesNotSubscribeToLongTxService) {
+        TShardFixture shard;
+        TBlockEvents<TEvColumnShard::TEvInternalScan> scans(shard.Runtime);
+        shard.SendInsert(/*lockId=*/0);
+        shard.Runtime.WaitFor("internal scan of NoTx insert", [&] {
+            return !scans.empty();
+        }, Timeout);
+
+        const auto lockId = scans.front()->Get()->GetLockId();
+        UNIT_ASSERT(!shard.Shard().GetOperationsManager().GetLockVerified(lockId).IsSubscribed());
+    }
+
     Y_UNIT_TEST(RollbackWhileInternalScanWaitsForSnapshot) {
         TShardFixture shard;
         const auto step = shard.Shard().GetSnapshotOrdering().GetMaxObservedStep() + 1;

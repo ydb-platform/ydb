@@ -51,7 +51,7 @@ void TColumnShard::Handle(TEvDataShard::TEvKqpScan::TPtr& ev, const TActorContex
     // A copy has frozen data, but its path may be dropped by the requested snapshot.
     const auto& requiredSnapshot = std::max(requestedSnapshot, readVersion);
     if (!ScanGate.PassReadableSnapshot(ev, requiredSnapshot, maxReadVersion)) {
-        WaitPlanStep(requiredSnapshot.GetPlanStep());
+        WaitForScanPlanStep(requiredSnapshot.GetPlanStep());
         return;
     }
 
@@ -76,7 +76,7 @@ void TColumnShard::Handle(TEvColumnShard::TEvInternalScan::TPtr& ev, const TActo
     const auto& request = *ev->Get();
     const auto& readSnapshot = request.GetSnapshot();
     if (!ScanGate.PassReadableSnapshot(ev, readSnapshot, SnapshotOrdering.GetMaxAllowedScanSnapshot(*ProgressTxController))) {
-        WaitPlanStep(readSnapshot.GetPlanStep());
+        WaitForScanPlanStep(readSnapshot.GetPlanStep());
         return;
     }
     NOlap::NReader::TScanTarget target{ readSnapshot,

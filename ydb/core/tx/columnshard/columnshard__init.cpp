@@ -28,11 +28,7 @@ using namespace NTabletFlatExecutor;
 
 class TTxInit: public TTransactionBase<TColumnShard> {
 public:
-    TTxInit(TColumnShard* self)
-        : TBase(self)
-    {
-        Self->StartupTimeline.OnTxInitCreated();
-    }
+    using TBase::TBase;
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override;
     void Complete(const TActorContext& ctx) override;
@@ -126,6 +122,37 @@ void TTxInit::Complete(const TActorContext& ctx) {
     }
 }
 
+class TTxDiscardPendingNoTxBlobs: public TTransactionBase<TColumnShard> {
+    static constexpr size_t BlobsPerTx = 1024;
+    bool Finished = false;
+
+public:
+    using TBase::TBase;
+
+    bool Execute(TTransactionContext& txc, const TActorContext&) override {
+        NOlap::TBlobManagerDb db(txc.DB);
+        return db.DiscardPendingNoTxBlobs(NOlap::TTabletId(Self->TabletID()), BlobsPerTx, Finished);
+    }
+
+    void Complete(const TActorContext& ctx) override {
+        if (Finished) {
+            Self->StartupTimeline.OnPendingNoTxBlobCleanupFinished();
+            Self->Execute(new TTxInit(Self), ctx);
+        } else {
+            Self->Execute(new TTxDiscardPendingNoTxBlobs(Self), ctx);
+        }
+    }
+
+    TTxType GetTxType() const override {
+        return TXTYPE_DISCARD_PENDING_NOTX_BLOBS;
+    }
+};
+
+void TColumnShard::OnNormalizationFinished(const TActorContext& ctx) {
+    StartupTimeline.OnNormalizationFinished();
+    Execute(new TTxDiscardPendingNoTxBlobs(this), ctx);
+}
+
 class TTxUpdateSchema: public TTransactionBase<TColumnShard> {
     std::vector<NOlap::INormalizerTask::TPtr> NormalizerTasks;
 
@@ -187,7 +214,7 @@ void TTxUpdateSchema::Complete(const TActorContext& ctx) {
     if (NormalizerTasks.empty()) {
         YDB_LOG_VERIFY(Self->NormalizerController.IsNormalizationFinished(),
             {"details", Self->NormalizerController.DebugString()});
-        Self->Execute(new TTxInit(Self), ctx);
+        Self->OnNormalizationFinished(ctx);
         return;
     }
 
@@ -273,7 +300,7 @@ void TTxApplyNormalizer::Complete(const TActorContext& ctx) {
     } else {
         YDB_LOG_VERIFY(Self->NormalizerController.IsNormalizationFinished(),
             {"details", Self->NormalizerController.DebugString()});
-        Self->Execute(new TTxInit(Self), ctx);
+        Self->OnNormalizationFinished(ctx);
     }
 }
 

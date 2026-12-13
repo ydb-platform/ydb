@@ -1,10 +1,14 @@
 #include "columnshard_impl.h"
 #include "columnshard_schema.h"
 
+#include "blobs_action/transaction/tx_blobs_written.h"
+
 #include <ydb/core/tx/columnshard/operations/write.h>
 
 #include <ydb/library/actors/struct_log/log_stack.h>
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor.h>
+
+#include <variant>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD_TX
 
@@ -12,14 +16,19 @@ namespace NKikimr::NColumnShard {
 
 class TColumnShard::TTxProgressTx: public TTransactionBase<TColumnShard> {
 private:
-    struct TCompletion {
+    struct TPlannedTxCompletion {
         TTxController::ITransactionOperator::TPtr Operator;
         NOlap::TSnapshot Snapshot;
         TMonotonic StartedAt;
     };
 
+    struct TNoTxWriteCompletion {
+        std::shared_ptr<TNoTxWrite> Write;
+        NOlap::TSnapshot Snapshot;
+    };
+
     const ui32 TabletTxNo;
-    std::optional<TCompletion> Completion;
+    std::variant<std::monostate, TPlannedTxCompletion, TNoTxWriteCompletion> Completion;
     const TMonotonic ConstructionInstant = TMonotonic::Now();
 
 public:
@@ -51,80 +60,103 @@ public:
         }
 
         Self->ProgressTxScheduled = false;
-        // Process a single transaction at the front of the queue
-        const auto plannedItem = Self->ProgressTxController->GetNextTxToExecute();
-        if (plannedItem) {
-            const ui64 step = plannedItem->GetPlanStep();
-            const ui64 txId = plannedItem->GetTxId();
-            YDB_LOG_CREATE_CONTEXT_COMP(NKikimrServices::TX_COLUMNSHARD_TX,
-                {"txId", txId});
-            const auto txOperator = Self->ProgressTxController->GetTxOperator(txId, ETxOperatorStatus::InProgress);
-            YDB_LOG_DEBUG("",
-                {"event", "PlannedItemStart"},
-                {"opType", txOperator->GetOpType()});
-            if (auto txPrepare = txOperator->BuildTxPrepareForProgress(Self)) {
-                YDB_LOG_DEBUG("",
-                    {"event", "PlannedItemStart"},
-                    {"details", "BuildTxPrepareForProgress"},
-                    {"opType", txOperator->GetOpType()});
-                Self->InProgressTxId = txId;
-                Self->Execute(txPrepare.release(), ctx);
+        if (const auto next = Self->ProgressTxController->GetNextTxToExecute()) {
+            const bool executed = next->Kind == IPlannedTxs::EQueueEntryKind::NoTxWrite ? TryExecuteNoTxWrite(next->Snapshot, txc, ctx)
+                                                                                        : TryExecutePlannedTx(next->Snapshot, txc, ctx);
+            if (!executed) {
                 return true;
-            } else if (txOperator->IsInProgress()) {
-                YDB_LOG_DEBUG("",
-                    {"event", "PlannedItemContinue"},
-                    {"opType", txOperator->GetOpType()});
-                YDB_LOG_VERIFY(Self->InProgressTxId == txId);
-                return true;
-            } else {
-                YDB_LOG_DEBUG("",
-                    {"event", "PlannedItemStart"},
-                    {"details", "PopFirstPlannedTx"},
-                    {"opType", txOperator->GetOpType()});
-                Self->ProgressTxController->PopFirstPlannedTx();
             }
-            const NOlap::TSnapshot snapshot(step, txId);
-            Completion = TCompletion{ txOperator, snapshot, TMonotonic::Now() };
-            const auto lastCompletedTx = Self->SnapshotOrdering.GetLastCompletedTx();
-            YDB_LOG_VERIFY(snapshot > lastCompletedTx,
-                {"selfLastCompletedTx", lastCompletedTx},
-                {"lastCompletedStep", snapshot});
-            NIceDb::TNiceDb db(txc.DB);
-            Schema::SaveSpecialValue(db, Schema::EValueIds::LastCompletedStep, step);
-            Schema::SaveSpecialValue(db, Schema::EValueIds::LastCompletedTxId, txId);
-
-            YDB_LOG_VERIFY(txOperator->ProgressOnExecute(*Self, snapshot, txc));
-            Self->ProgressTxController->ProgressOnExecute(txId, txc);
-            Self->Counters.GetTabletCounters()->IncCounter(COUNTER_PLANNED_TX_COMPLETED);
         }
         Self->InProgressTxId = 0;
-        if (!!Self->ProgressTxController->GetNextTxToExecute()) {
+        if (Self->ProgressTxController->GetNextTxToExecute()) {
             Self->EnqueueProgressTx(ctx);
         }
         return true;
     }
 
     void Complete(const TActorContext& ctx) override {
-        if (!Completion) {
+        if (const auto* noTx = std::get_if<TNoTxWriteCompletion>(&Completion)) {
+            noTx->Write->Complete(ctx);
+            Self->ProgressTxController->CompleteNoTxWrite(noTx->Snapshot);
+            Self->RescheduleWaitingReads();
+            return;
+        }
+        const auto* planned = std::get_if<TPlannedTxCompletion>(&Completion);
+        if (!planned) {
             return;
         }
         YDB_LOG_CREATE_CONTEXT_COMP(NKikimrServices::TX_COLUMNSHARD_TX,
             {"tabletId", Self->TabletID()},
             {"txState", "TTxProgressTx::Complete"});
 
-        const auto& [txOperator, snapshot, startedAt] = *Completion;
+        const auto& [txOperator, snapshot, startedAt] = *planned;
         txOperator->ProgressOnComplete(*Self, ctx);
 
         auto& controller = Self->GetProgressTxController();
         auto& counters = controller.GetCounters();
         const auto opType = txOperator->GetOpType();
         counters.OnTxProgressLag(opType, TMonotonic::Now() - TMonotonic::MilliSeconds(snapshot.GetPlanStep()));
-        controller.ProgressOnComplete({ snapshot.GetPlanStep(), snapshot.GetTxId() });
+        controller.CompletePlannedTx(snapshot);
         Self->SnapshotOrdering.OnTxCompleted(snapshot);
         Self->RescheduleWaitingReads();
 
         counters.OnTxExecuteDuration(opType, TMonotonic::Now() - startedAt);
         counters.OnTxLiveDuration(opType, TMonotonic::Now() - ConstructionInstant);
+    }
+
+private:
+    bool TryExecuteNoTxWrite(const NOlap::TSnapshot& snapshot, TTransactionContext& txc, const TActorContext& ctx) {
+        if (Self->WaitForNoTxPlanStep(snapshot.GetPlanStep(), ctx)) {
+            return false;
+        }
+        auto noTxWrite = Self->ProgressTxController->StartNoTxWrite(snapshot);
+        noTxWrite->Execute(txc, ctx);
+        Completion = TNoTxWriteCompletion{ std::move(noTxWrite), snapshot };
+        return true;
+    }
+
+    bool TryExecutePlannedTx(const NOlap::TSnapshot& snapshot, TTransactionContext& txc, const TActorContext& ctx) {
+        const ui64 txId = snapshot.GetTxId();
+        YDB_LOG_CREATE_CONTEXT_COMP(NKikimrServices::TX_COLUMNSHARD_TX,
+            {"txId", txId});
+        const auto txOperator = Self->ProgressTxController->GetTxOperator(txId, ETxOperatorStatus::InProgress);
+        YDB_LOG_DEBUG("",
+            {"event", "PlannedItemStart"},
+            {"opType", txOperator->GetOpType()});
+        if (auto txPrepare = txOperator->BuildTxPrepareForProgress(Self)) {
+            YDB_LOG_DEBUG("",
+                {"event", "PlannedItemStart"},
+                {"details", "BuildTxPrepareForProgress"},
+                {"opType", txOperator->GetOpType()});
+            Self->InProgressTxId = txId;
+            Self->Execute(txPrepare.release(), ctx);
+            return false;
+        } else if (txOperator->IsInProgress()) {
+            YDB_LOG_DEBUG("",
+                {"event", "PlannedItemContinue"},
+                {"opType", txOperator->GetOpType()});
+            YDB_LOG_VERIFY(Self->InProgressTxId == txId);
+            return false;
+        } else {
+            YDB_LOG_DEBUG("",
+                {"event", "PlannedItemStart"},
+                {"details", "StartPlannedTx"},
+                {"opType", txOperator->GetOpType()});
+            Self->ProgressTxController->StartPlannedTx(snapshot);
+        }
+        Completion = TPlannedTxCompletion{ txOperator, snapshot, TMonotonic::Now() };
+        const auto lastCompletedTx = Self->SnapshotOrdering.GetLastCompletedTx();
+        YDB_LOG_VERIFY(snapshot > lastCompletedTx,
+            {"selfLastCompletedTx", lastCompletedTx},
+            {"lastCompletedStep", snapshot});
+        NIceDb::TNiceDb db(txc.DB);
+        Schema::SaveSpecialValue(db, Schema::EValueIds::LastCompletedStep, snapshot.GetPlanStep());
+        Schema::SaveSpecialValue(db, Schema::EValueIds::LastCompletedTxId, txId);
+
+        YDB_LOG_VERIFY(txOperator->ProgressOnExecute(*Self, snapshot, txc));
+        Self->ProgressTxController->ProgressOnExecute(txId, txc);
+        Self->Counters.GetTabletCounters()->IncCounter(COUNTER_PLANNED_TX_COMPLETED);
+        return true;
     }
 };
 

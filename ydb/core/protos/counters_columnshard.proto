@@ -220,4 +220,5 @@ enum ETxTypes {
     TXTYPE_TX_ABORT = 45                                    [(TxTypeOpts) = {Name: "TxTxAbort"}];
     TXTYPE_LOAD_PORTIONS_BATCH = 46                         [(TxTypeOpts) = {Name: "TxLoadPortionsBatch"}];
     TXTYPE_RECALCULATE_ESSENTIAL_STATS = 47                 [(TxTypeOpts) = {Name: "TxRecalculateEssentialStats"}];
+    TXTYPE_DISCARD_PENDING_NOTX_BLOBS = 48                  [(TxTypeOpts) = {Name: "TxDiscardPendingNoTxBlobs"}];
 }

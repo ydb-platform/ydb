@@ -86,6 +86,11 @@ public:
     void AddBorrowedBlob(const TString& storageId, const TUnifiedBlobId& blobId, const TTabletId tabletId) override;
     void RemoveBorrowedBlob(const TString& storageId, const TUnifiedBlobId& blobId) override;
 
+    void AddPendingNoTxBlob(const TUnifiedBlobId& blobId);
+    void ErasePendingNoTxBlob(const TUnifiedBlobId& blobId);
+    [[nodiscard]] bool LoadPendingNoTxBlobs(std::vector<TUnifiedBlobId>& blobs, size_t limit = Max<size_t>()) const;
+    [[nodiscard]] bool DiscardPendingNoTxBlobs(TTabletId tabletId, size_t batchSize, bool& finished);
+
     NTable::TDatabase& GetDatabase() {
         return Database;
     }

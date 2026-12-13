@@ -73,10 +73,10 @@ void TColumnShard::Handle(NPrivateEvents::NWrite::TEvWritePortionResult::TPtr& e
     YDB_LOG_CREATE_CONTEXT_COMP(NKikimrServices::TX_COLUMNSHARD_WRITE,
         {"tabletId", TabletID()},
         {"event", "TEvWritePortionResult"});
-    TInsertedPortions writtenData = ev->Get()->DetachInsertedData();
+    TInsertedPortions portionsToInsert = ev->Get()->DetachInsertedData();
     if (ev->Get()->GetWriteStatus() == NKikimrProto::OK) {
         const TMonotonic now = TMonotonic::Now();
-        for (auto&& i : writtenData.GetWriteResults()) {
+        for (auto&& i : portionsToInsert.GetWriteResults()) {
             YDB_LOG_DEBUG_COMP(NKikimrServices::TX_COLUMNSHARD_WRITE, "",
                 {"writingSize", i.GetDataSize()},
                 {"event", "data_write_finished"},
@@ -88,12 +88,11 @@ void TColumnShard::Handle(NPrivateEvents::NWrite::TEvWritePortionResult::TPtr& e
             } else {
                 Counters.OnWritePutBlobsSuccess(now - i.GetWriteMeta().GetWriteStartInstant(), i.GetRecordsCount(), isDelete);
             }
-            Counters.GetWritesMonitor()->OnFinishWrite(i.GetDataSize(), 1);
         }
-        Execute(new TTxBlobsWritingFinished(this, ev->Get()->GetWriteStatus(), ev->Get()->GetWriteAction(), std::move(writtenData)), ctx);
+        Execute(new TTxBlobsWritingFinished(this, ev->Get()->GetWriteAction(), std::move(portionsToInsert)), ctx);
     } else {
         const TMonotonic now = TMonotonic::Now();
-        for (auto&& i : writtenData.GetWriteResults()) {
+        for (auto&& i : portionsToInsert.GetWriteResults()) {
             i.MutableWriteMeta().OnStage(NEvWrite::EWriteStage::FailWritingToLocalDB);
             if (i.GetWriteMeta().IsBulk()) {
                 Counters.OnWritePutBulkBlobsFailed(now - i.GetWriteMeta().GetWriteStartInstant(), i.GetRecordsCount());
@@ -109,7 +108,7 @@ void TColumnShard::Handle(NPrivateEvents::NWrite::TEvWritePortionResult::TPtr& e
             Counters.GetWritesMonitor()->OnFinishWrite(i.GetDataSize(), 1);
         }
 
-        Execute(new TTxBlobsWritingFailed(this, std::move(writtenData)), ctx);
+        Execute(new TTxBlobsWritingFailed(this, std::move(portionsToInsert)), ctx);
     }
 }
 

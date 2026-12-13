@@ -29,15 +29,50 @@ bool TTxController::HaveOutdatedTxs() const {
 
 ui64 TTxController::GetMemoryUsage() const {
     return (Operators.size() + CompletingOperators.size()) * (sizeof(TTxController::ITransactionOperator) + 24) +
-           DeadlineQueue.size() * sizeof(TPlanQueueItem) + (PlanQueue.size() + RunningQueue.size()) * sizeof(TPlanQueueItem);
+           (PlanQueue.size() + RunningPlannedTxs.size() + RunningNoTxWrites.size()) * sizeof(NOlap::TSnapshot) +
+           NoTxQueue.size() * sizeof(decltype(NoTxQueue)::value_type) + DeadlineQueue.size() * sizeof(TPlanQueueItem);
 }
 
-std::optional<NOlap::TSnapshot> TTxController::GetFirstPlannedTx() const {
-    if (!RunningQueue.empty()) {
-        const auto& first = *RunningQueue.begin();
-        return NOlap::TSnapshot(first.Step, first.TxId);
+std::optional<NOlap::TSnapshot> TTxController::GetFirstPendingSnapshot() const {
+    const auto planned = GetFirstPlannedSnapshot();
+    const auto noTx = GetFirstPendingNoTxSnapshot();
+    if (!planned) {
+        return noTx;
     }
-    return GetNextTxToExecute();
+    if (!noTx) {
+        return planned;
+    }
+    return std::min(*planned, *noTx);
+}
+
+std::optional<NOlap::TSnapshot> TTxController::GetFirstPlannedSnapshot() const {
+    if (!RunningPlannedTxs.empty()) {
+        return *RunningPlannedTxs.begin();
+    }
+    if (!PlanQueue.empty()) {
+        return *PlanQueue.begin();
+    }
+    return std::nullopt;
+}
+
+std::optional<NOlap::TSnapshot> TTxController::GetFirstPendingNoTxSnapshot() const {
+    if (!RunningNoTxWrites.empty()) {
+        return *RunningNoTxWrites.begin();
+    }
+    if (!NoTxQueue.empty()) {
+        return NoTxQueue.begin()->first;
+    }
+    return std::nullopt;
+}
+
+std::optional<NOlap::TSnapshot> TTxController::GetLastPendingNoTxSnapshot() const {
+    if (!NoTxQueue.empty()) {
+        return NoTxQueue.rbegin()->first;
+    }
+    if (!RunningNoTxWrites.empty()) {
+        return *RunningNoTxWrites.rbegin();
+    }
+    return std::nullopt;
 }
 
 bool TTxController::Load(NTabletFlatExecutor::TTransactionContext& txc) {
@@ -83,7 +118,7 @@ bool TTxController::Load(NTabletFlatExecutor::TTransactionContext& txc) {
         txInfo.DeserializeSeqNoFromString(rowset.GetValue<Schema::TxInfo::SeqNo>());
 
         if (txInfo.PlanStep != 0) {
-            PlanQueue.emplace(txInfo.PlanStep, txInfo.TxId);
+            QueuePlannedTx({ txInfo.PlanStep, txInfo.TxId });
         } else if (txInfo.MaxStep != Max<ui64>()) {
             DeadlineQueue.emplace(txInfo.MaxStep, txInfo.TxId);
         }
@@ -199,20 +234,30 @@ bool TTxController::CompleteOnCancel(const ui64 txId, const TActorContext& ctx) 
     YDB_LOG_WARN("",
         {"event", "cancel_tx"},
         {"txId", txId});
-    OnTxCompleted(txId);
+    FinishTxOperator(txId);
     return true;
 }
 
-std::optional<TTxController::TTxInfo> TTxController::PopFirstPlannedTx() {
-    if (!PlanQueue.empty()) {
-        auto node = PlanQueue.extract(PlanQueue.begin());
-        auto& item = node.value();
-        auto txId = item.TxId;
-        TPlanQueueItem tx(item.Step, item.TxId);
-        RunningQueue.emplace(std::move(item));
-        return GetTxInfoVerified(txId, ETxOperatorStatus::InProgress);
-    }
-    return std::nullopt;
+void TTxController::QueuePlannedTx(const NOlap::TSnapshot& snapshot) {
+    YDB_LOG_VERIFY(!NoTxQueue.contains(snapshot), {"snapshot", snapshot});
+    YDB_LOG_VERIFY(PlanQueue.insert(snapshot).second, {"snapshot", snapshot});
+}
+
+void TTxController::QueueNoTxWrite(const NOlap::TSnapshot& snapshot, std::shared_ptr<TNoTxWrite> noTxWrite) {
+    YDB_LOG_VERIFY(noTxWrite);
+    YDB_LOG_VERIFY(!PlanQueue.contains(snapshot), {"snapshot", snapshot});
+    YDB_LOG_VERIFY(NoTxQueue.emplace(snapshot, std::move(noTxWrite)).second, {"snapshot", snapshot});
+}
+
+void TTxController::StartPlannedTx(const NOlap::TSnapshot& snapshot) {
+    YDB_LOG_VERIFY(!PlanQueue.empty() && *PlanQueue.begin() == snapshot);
+    YDB_LOG_VERIFY(RunningPlannedTxs.insert(PlanQueue.extract(PlanQueue.begin())).inserted);
+}
+
+std::shared_ptr<TNoTxWrite> TTxController::StartNoTxWrite(const NOlap::TSnapshot& snapshot) {
+    YDB_LOG_VERIFY(!NoTxQueue.empty() && NoTxQueue.begin()->first == snapshot);
+    YDB_LOG_VERIFY(RunningNoTxWrites.insert(snapshot).second);
+    return std::move(NoTxQueue.extract(NoTxQueue.begin()).mapped());
 }
 
 void TTxController::ProgressOnExecute(const ui64 txId, NTabletFlatExecutor::TTransactionContext& txc) {
@@ -225,10 +270,13 @@ void TTxController::ProgressOnExecute(const ui64 txId, NTabletFlatExecutor::TTra
     Schema::EraseTxInfo(db, txId);
 }
 
-void TTxController::ProgressOnComplete(const TPlanQueueItem& txItem) {
-    OnTxCompleted(txItem.TxId);
-    YDB_LOG_VERIFY(RunningQueue.erase(txItem),
-        {"info", txItem.DebugString()});
+void TTxController::CompletePlannedTx(const NOlap::TSnapshot& snapshot) {
+    FinishTxOperator(snapshot.GetTxId());
+    YDB_LOG_VERIFY(RunningPlannedTxs.erase(snapshot), {"snapshot", snapshot});
+}
+
+void TTxController::CompleteNoTxWrite(const NOlap::TSnapshot& snapshot) {
+    YDB_LOG_VERIFY(RunningNoTxWrites.erase(snapshot), {"snapshot", snapshot});
 }
 
 TTxController::ITransactionOperator::TPtr TTxController::MoveOperatorToCompleting(const ui64 txId) {
@@ -244,7 +292,7 @@ TTxController::ITransactionOperator::TPtr TTxController::MoveOperatorToCompletin
     return op;
 }
 
-void TTxController::OnTxCompleted(const ui64 txId) {
+void TTxController::FinishTxOperator(const ui64 txId) {
     YDB_LOG_VERIFY(CompletingOperators.erase(txId),
         {"txId", txId});
 }
@@ -264,12 +312,22 @@ THashSet<ui64> TTxController::GetTxs() const {
     return result;
 }
 
-std::optional<NOlap::TSnapshot> TTxController::GetNextTxToExecute() const {
-    if (PlanQueue.empty()) {
+std::optional<IPlannedTxs::TNextTx> TTxController::GetNextTxToExecute() const {
+    const auto planned = PlanQueue.begin();
+    const auto noTx = NoTxQueue.begin();
+    if (planned == PlanQueue.end() && noTx == NoTxQueue.end()) {
         return std::nullopt;
     }
-    const auto& next = *PlanQueue.begin();
-    return NOlap::TSnapshot(next.Step, next.TxId);
+    if (planned == PlanQueue.end()) {
+        return TNextTx{ noTx->first, EQueueEntryKind::NoTxWrite };
+    }
+    if (noTx == NoTxQueue.end()) {
+        return TNextTx{ *planned, EQueueEntryKind::PlannedTx };
+    }
+    if (noTx->first < *planned) {
+        return TNextTx{ noTx->first, EQueueEntryKind::NoTxWrite };
+    }
+    return TNextTx{ *planned, EQueueEntryKind::PlannedTx };
 }
 
 TTxController::ITransactionOperator::TPtr TTxController::GetTxOperator(const ui64 txId, ETxOperatorStatus status, const bool optional) const {
@@ -353,11 +411,12 @@ size_t TTxController::CleanExpiredTxs() {
 }
 
 TDuration TTxController::GetTxCompleteLag(ui64 timecastStep) const {
-    if (PlanQueue.empty()) {
+    const auto next = GetNextTxToExecute();
+    if (!next) {
         return TDuration::Zero();
     }
 
-    ui64 currentStep = PlanQueue.begin()->Step;
+    ui64 currentStep = next->Snapshot.GetPlanStep();
     if (timecastStep > currentStep) {
         return TDuration::MilliSeconds(timecastStep - currentStep);
     }
@@ -383,7 +442,7 @@ TTxController::EPlanResult TTxController::PlanTx(const ui64 planStep, const ui64
         txInfo.PlanStep = planStep;
         NIceDb::TNiceDb db(txc.DB);
         Schema::UpdateTxInfoPlanStep(db, txId, planStep);
-        PlanQueue.emplace(planStep, txId);
+        QueuePlannedTx({ planStep, txId });
         if (txInfo.MaxStep != Max<ui64>()) {
             DeadlineQueue.erase(TPlanQueueItem(txInfo.MaxStep, txId));
         }

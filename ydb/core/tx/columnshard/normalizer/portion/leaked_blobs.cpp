@@ -6,6 +6,7 @@
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/keyvalue/keyvalue_const.h>
 #include <ydb/core/tablet_flat/flat_database.h>
+#include <ydb/core/tx/columnshard/blobs_action/blob_manager_db.h>
 #include <ydb/core/tx/columnshard/columnshard_schema.h>
 #include <ydb/core/tx/columnshard/common/path_id.h>
 #include <ydb/core/tx/columnshard/data_accessor/manager.h>
@@ -773,6 +774,16 @@ TConclusionStatus TLeakedBlobsNormalizer::LoadBlobsToDelete(NIceDb::TNiceDb& db)
             Stats.OnStoppedOnBlobsToDelete();
             return TConclusionStatus::Fail("Local table is not loaded: BlobsToDeleteWT");
         }
+    }
+
+    std::vector<TUnifiedBlobId> pendingNoTxBlobs;
+    if (!TBlobManagerDb(db.GetDatabase()).LoadPendingNoTxBlobs(pendingNoTxBlobs)) {
+        return TConclusionStatus::Fail("Not ready: PendingNoTxBlobs");
+    }
+    for (const auto& id : pendingNoTxBlobs) {
+        YDB_LOG_VERIFY(!Result.contains(id.GetLogoBlobId()),
+            {"blobId", id.GetLogoBlobId()}, {"error", "pending NoTx blob is referenced by a portion"});
+        ResultToDelete.emplace(id.GetLogoBlobId());
     }
     return TConclusionStatus::Success();
 }

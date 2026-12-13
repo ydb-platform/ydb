@@ -15,41 +15,21 @@ LWTRACE_USING(YDB_CS);
 
 class TColumnShard;
 
+class TWriteBase;
+class TNoTxWrite;
+
 class TTxBlobsWritingFinished: public TExtendedTransactionBase {
-private:
-    using TBase = TExtendedTransactionBase;
-    TInsertedPortions Pack;
-    const std::shared_ptr<NOlap::IBlobsWritingAction> WritingActions;
-    TInstant StartTime;
-    TDuration TransactionTime;
+    TInsertedPortions PortionsToInsert;
+    const std::shared_ptr<NOlap::IBlobsWritingAction> BlobWriteCompletion;
+    const TInstant StartTime = TInstant::Now();
+    std::unique_ptr<TWriteBase> ImmediateWrite;
 
-    class TReplyInfo {
-    private:
-        std::unique_ptr<NActors::IEventBase> Event;
-        TActorId DestinationForReply;
-        const ui64 Cookie;
-
-    public:
-        TReplyInfo(std::unique_ptr<NActors::IEventBase>&& ev, const TActorId& destinationForReply, const ui64 cookie)
-            : Event(std::move(ev))
-            , DestinationForReply(destinationForReply)
-            , Cookie(cookie)
-        {
-        }
-
-        void DoSendReply(const TActorContext& ctx) {
-            ctx.Send(DestinationForReply, Event.release(), 0, Cookie);
-        }
-    };
-
-    std::vector<TInsertWriteId> InsertWriteIds;
-    std::vector<ui64> PortionIds;
-    std::vector<TReplyInfo> Results;
-    EOperationBehaviour PackBehaviour = EOperationBehaviour::Undefined;
+    std::unique_ptr<TNoTxWrite> PrepareNoTxWrite(TTransactionContext& txc, const TActorContext& ctx);
+    bool ShouldKeepBlobs() const;
 
 public:
-    TTxBlobsWritingFinished(TColumnShard* self, const NKikimrProto::EReplyStatus writeStatus,
-        const std::shared_ptr<NOlap::IBlobsWritingAction>& writingActions, TInsertedPortions&& pack);
+    TTxBlobsWritingFinished(
+        TColumnShard* self, const std::shared_ptr<NOlap::IBlobsWritingAction>& blobWriteCompletion, TInsertedPortions&& portionsToInsert);
 
     virtual bool DoExecute(TTransactionContext& txc, const TActorContext& ctx) override;
     virtual void DoComplete(const TActorContext& ctx) override;
@@ -59,36 +39,87 @@ public:
     }
 };
 
+struct TPendingWriteReply {
+    std::unique_ptr<NEvents::TDataEvents::TEvWriteResult> Event;
+    TActorId Recipient;
+    ui64 Cookie;
+
+    void Send(const TActorContext& ctx) {
+        ctx.Send(Recipient, Event.release(), 0, Cookie);
+    }
+};
+
+class TWriteBase {
+protected:
+    TColumnShard* const Self;
+    TInsertedPortions PortionsToInsert;
+
+private:
+    TInstant StartTime;
+    TDuration TransactionTime;
+
+    std::vector<TPendingWriteReply> PendingReplies;
+    virtual void DoExecute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& ctx) = 0;
+    virtual void InstallPortions() = 0;
+    virtual void FinishOperation(const TWriteOperation& op) = 0;
+
+protected:
+    std::unique_ptr<TTxBlobsWritingFailed> FailedWrite;
+    bool RecordWriteForReadLocks(const TWriteResult& result, const TWriteOperation& op);
+    void AddWriteReply(const TWriteResult& result, const TWriteOperation& op, std::unique_ptr<NEvents::TDataEvents::TEvWriteResult> reply);
+
+public:
+    TWriteBase(TColumnShard* self, TInsertedPortions&& portionsToInsert, TInstant startTime);
+    virtual ~TWriteBase() = default;
+
+    bool HasFailed() const {
+        return !!FailedWrite;
+    }
+
+    void Execute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& ctx);
+    void Complete(const TActorContext& ctx);
+};
+
+class TWriteWithLock final: public TWriteBase {
+    void DoExecute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& ctx) override;
+    void InstallPortions() override;
+    void FinishOperation(const TWriteOperation& op) override;
+
+public:
+    using TWriteBase::TWriteBase;
+};
+
+class TNoTxWrite final: public TWriteBase {
+    std::optional<NOlap::TSnapshot> CommitSnapshot;
+    std::vector<NOlap::TUnifiedBlobId> PendingBlobs;
+
+    void DoExecute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& ctx) override;
+    void InstallPortions() override;
+    void FinishOperation(const TWriteOperation& op) override;
+    void FailOnUnavailableTable(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& ctx);
+
+public:
+    using TWriteBase::TWriteBase;
+    TSnapshotOrdering::TNoTxWritePlan AssignCommitSnapshot();
+    void RecordPendingBlobIds(NTabletFlatExecutor::TTransactionContext& txc, const NOlap::IBlobsWritingAction& blobWriteCompletion);
+};
+
 class TTxBlobsWritingFailed: public TExtendedTransactionBase {
 private:
     using TBase = TExtendedTransactionBase;
-    TInsertedPortions Pack;
+    TInsertedPortions PortionsToInsert;
+    const EWriteFailReason Reason;
+    const std::shared_ptr<NOlap::IBlobsDeclareRemovingAction> RemoveAction;
 
-    class TReplyInfo {
-    private:
-        std::unique_ptr<NActors::IEventBase> Event;
-        TActorId DestinationForReply;
-        const ui64 Cookie;
-
-    public:
-        TReplyInfo(std::unique_ptr<NActors::IEventBase>&& ev, const TActorId& destinationForReply, const ui64 cookie)
-            : Event(std::move(ev))
-            , DestinationForReply(destinationForReply)
-            , Cookie(cookie)
-        {
-        }
-
-        void DoSendReply(const TActorContext& ctx) {
-            ctx.Send(DestinationForReply, Event.release(), 0, Cookie);
-        }
-    };
-
-    std::vector<TReplyInfo> Results;
+    std::vector<TPendingWriteReply> PendingReplies;
 
 public:
-    TTxBlobsWritingFailed(TColumnShard* self, TInsertedPortions&& pack)
+    TTxBlobsWritingFailed(TColumnShard* self, TInsertedPortions&& portionsToInsert, EWriteFailReason reason = EWriteFailReason::PutBlob,
+        std::shared_ptr<NOlap::IBlobsDeclareRemovingAction> removeAction = {})
         : TBase(self, "blobs_writing_failed")
-        , Pack(std::move(pack))
+        , PortionsToInsert(std::move(portionsToInsert))
+        , Reason(reason)
+        , RemoveAction(std::move(removeAction))
     {
     }
 

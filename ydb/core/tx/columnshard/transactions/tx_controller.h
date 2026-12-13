@@ -9,7 +9,9 @@
 
 #include <ydb/library/actors/struct_log/log_stack.h>
 
+#include <map>
 #include <optional>
+#include <set>
 
 namespace NKikimr::NOlap::NTxInteractions {
 class TManager;
@@ -19,6 +21,7 @@ namespace NKikimr::NColumnShard {
 
 class TColumnShard;
 class TSnapshotOrdering;
+class TNoTxWrite;
 
 struct TBasicTxInfo {
     const NKikimrTxColumnShard::ETransactionKind TxKind;
@@ -178,11 +181,23 @@ enum class ETxOperatorStatus {
 
 class IPlannedTxs {
 public:
+    enum class EQueueEntryKind {
+        PlannedTx,
+        NoTxWrite
+    };
+
+    struct TNextTx {
+        NOlap::TSnapshot Snapshot;
+        EQueueEntryKind Kind;
+    };
+
     virtual ~IPlannedTxs() = default;
 
     // Includes transactions that have executed and are waiting for Complete().
-    virtual std::optional<NOlap::TSnapshot> GetFirstPlannedTx() const = 0;
-    virtual std::optional<NOlap::TSnapshot> GetNextTxToExecute() const = 0;
+    virtual std::optional<NOlap::TSnapshot> GetFirstPendingSnapshot() const = 0;
+    virtual std::optional<NOlap::TSnapshot> GetLastPendingNoTxSnapshot() const = 0;
+    virtual std::optional<NOlap::TSnapshot> GetFirstPlannedSnapshot() const = 0;
+    virtual std::optional<TNextTx> GetNextTxToExecute() const = 0;
 };
 
 class TTxController: public IPlannedTxs {
@@ -476,14 +491,18 @@ private:
     TColumnShard& Owner;
     const TSnapshotOrdering& SnapshotOrdering;
     std::set<TPlanQueueItem> DeadlineQueue;
-    std::set<TPlanQueueItem> PlanQueue;
-    std::set<TPlanQueueItem> RunningQueue;
+    std::set<NOlap::TSnapshot> PlanQueue;
+    std::map<NOlap::TSnapshot, std::shared_ptr<TNoTxWrite>> NoTxQueue;
+    std::set<NOlap::TSnapshot> RunningPlannedTxs;
+    std::set<NOlap::TSnapshot> RunningNoTxWrites;
     TTxProgressCounters Counters;
 
     THashMap<ui64, ITransactionOperator::TPtr> Operators;
     THashMap<ui64, ITransactionOperator::TPtr> CompletingOperators;
 
 private:
+    std::optional<NOlap::TSnapshot> GetFirstPendingNoTxSnapshot() const;
+    void QueuePlannedTx(const NOlap::TSnapshot& snapshot);
     bool AbortTx(const TPlanQueueItem planQueueItem);
     ITransactionOperator::TPtr MoveOperatorToCompleting(const ui64 txId);
 
@@ -492,7 +511,7 @@ private:
     TTxInfo RegisterTxWithDeadline(const std::shared_ptr<TTxController::ITransactionOperator>& txOperator, const TString& txBody,
         NTabletFlatExecutor::TTransactionContext& txc);
     bool StartedFlag = false;
-    void OnTxCompleted(const ui64 txId);
+    void FinishTxOperator(const ui64 txId);
 
 public:
     TTxController(TColumnShard& owner);
@@ -516,11 +535,9 @@ public:
     }
 
     void PingTimeouts(const TMonotonic now) {
-        auto txInfo = GetNextTxToExecute();
-        if (!txInfo) {
-            return;
+        if (const auto next = GetNextTxToExecute(); next && next->Kind == EQueueEntryKind::PlannedTx) {
+            GetTxOperator(next->Snapshot.GetTxId(), ETxOperatorStatus::InProgress)->PingTimeout(Owner, now);
         }
-        GetTxOperator(txInfo->GetTxId(), ETxOperatorStatus::InProgress)->PingTimeout(Owner, now);
     }
 
     ui64 GetMemoryUsage() const;
@@ -543,13 +560,18 @@ public:
     bool ExecuteOnCancel(const ui64 txId, NTabletFlatExecutor::TTransactionContext& txc);
     bool CompleteOnCancel(const ui64 txId, const TActorContext& ctx);
 
-    std::optional<NOlap::TSnapshot> GetNextTxToExecute() const override;
-    std::optional<TTxInfo> PopFirstPlannedTx();
+    std::optional<TNextTx> GetNextTxToExecute() const override;
+    void QueueNoTxWrite(const NOlap::TSnapshot& snapshot, std::shared_ptr<TNoTxWrite> noTxWrite);
+    void StartPlannedTx(const NOlap::TSnapshot& snapshot);
+    std::shared_ptr<TNoTxWrite> StartNoTxWrite(const NOlap::TSnapshot& snapshot);
+    void CompletePlannedTx(const NOlap::TSnapshot& snapshot);
+    void CompleteNoTxWrite(const NOlap::TSnapshot& snapshot);
     void ProgressOnExecute(const ui64 txId, NTabletFlatExecutor::TTransactionContext& txc);
-    void ProgressOnComplete(const TPlanQueueItem& tx);
     THashSet<ui64> GetTxs() const;
 
-    std::optional<NOlap::TSnapshot> GetFirstPlannedTx() const override;
+    std::optional<NOlap::TSnapshot> GetFirstPendingSnapshot() const override;
+    std::optional<NOlap::TSnapshot> GetLastPendingNoTxSnapshot() const override;
+    std::optional<NOlap::TSnapshot> GetFirstPlannedSnapshot() const override;
     std::optional<TTxInfo> GetTxInfo(const ui64 txId, ETxOperatorStatus status) const;
     TTxInfo GetTxInfoVerified(const ui64 txId, ETxOperatorStatus status) const;
     NEvents::TDataEvents::TCoordinatorInfo BuildCoordinatorInfo(const TTxInfo& txInfo) const;

@@ -132,6 +132,53 @@ bool TBlobManagerDb::LoadLists(std::vector<TUnifiedBlobId>& blobsToKeep, TTablet
     return true;
 }
 
+void TBlobManagerDb::AddPendingNoTxBlob(const TUnifiedBlobId& blobId) {
+    NIceDb::TNiceDb db(Database);
+    db.Table<Schema::PendingNoTxBlobs>().Key(blobId.ToStringNew()).Update();
+}
+
+void TBlobManagerDb::ErasePendingNoTxBlob(const TUnifiedBlobId& blobId) {
+    NIceDb::TNiceDb db(Database);
+    db.Table<Schema::PendingNoTxBlobs>().Key(blobId.ToStringNew()).Delete();
+}
+
+bool TBlobManagerDb::LoadPendingNoTxBlobs(std::vector<TUnifiedBlobId>& blobs, size_t limit) const {
+    YDB_LOG_VERIFY(limit > 0);
+    NIceDb::TNiceDb db(Database);
+    auto rows = db.Table<Schema::PendingNoTxBlobs>().Select();
+    if (!rows.IsReady()) {
+        return false;
+    }
+    std::vector<TUnifiedBlobId> pending;
+    while (!rows.EndOfSet()) {
+        TString error;
+        auto id = TUnifiedBlobId::ParseFromString(rows.GetValue<Schema::PendingNoTxBlobs::BlobId>(), nullptr, error);
+        YDB_LOG_VERIFY(id.IsValid(), {"error", error});
+        pending.emplace_back(id);
+        if (pending.size() == limit) {
+            break;
+        }
+        if (!rows.Next()) {
+            return false;
+        }
+    }
+    blobs = std::move(pending);
+    return true;
+}
+
+bool TBlobManagerDb::DiscardPendingNoTxBlobs(TTabletId tabletId, size_t batchSize, bool& finished) {
+    std::vector<TUnifiedBlobId> pending;
+    if (!LoadPendingNoTxBlobs(pending, batchSize)) {
+        return false;
+    }
+    for (const auto& blobId : pending) {
+        AddBlobToDelete(blobId, tabletId);
+        ErasePendingNoTxBlob(blobId);
+    }
+    finished = pending.size() < batchSize;
+    return true;
+}
+
 void TBlobManagerDb::AddBlobToKeep(const TUnifiedBlobId& blobId) {
     NIceDb::TNiceDb db(Database);
     db.Table<Schema::BlobsToKeep>().Key(blobId.ToStringLegacy()).Update();

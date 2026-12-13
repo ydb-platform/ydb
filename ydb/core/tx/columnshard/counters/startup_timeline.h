@@ -16,7 +16,8 @@ private:
     const TMonotonic CreateInstant = TMonotonic::Now();
     std::optional<TMonotonic> ExecutorActivatedInstant;
     TMonotonic TxInitSchemaFinishInstant;
-    TMonotonic TxInitCreateInstant;
+    TMonotonic NormalizationFinishInstant;
+    TMonotonic PendingNoTxBlobCleanupFinishInstant;
     TMonotonic TxInitFinishInstant;
     TMonotonic SwitchedToWorkInstant;
     std::optional<TMonotonic> MediatorInitializationStartedAt;
@@ -41,7 +42,8 @@ public:
     void OnMediatorTimeReady();
     void OnExecutorActivated();
     void OnTxInitSchemaFinished();
-    void OnTxInitCreated();
+    void OnNormalizationFinished();
+    void OnPendingNoTxBlobCleanupFinished();
     void OnTxInitFinished();
     void OnSwitchedToWork(const ui64 portionsCount, const bool portionsLoaded);
     void OnAllPortionsLoaded(const ui64 portionsCount, const ui32 batches);

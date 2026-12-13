@@ -203,6 +203,7 @@ class TColumnShard: public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TCo
     friend class TEvWriteCommitSecondaryTransactionOperator;
     friend class TEvWriteCommitPrimaryTransactionOperator;
     friend class TTxInit;
+    friend class TTxDiscardPendingNoTxBlobs;
     friend class TTxLoadPortionsBatch;
     friend class TTxRecalculateEssentialStats;
     friend class TTxCleanupSchemasWithnoData;
@@ -214,6 +215,9 @@ class TColumnShard: public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TCo
     friend class TTxPlanStep;
     friend class TTxWrite;
     friend class TTxBlobsWritingFinished;
+    friend class TWriteBase;
+    friend class TWriteWithLock;
+    friend class TNoTxWrite;
     friend class TTxBlobsWritingFailed;
     friend class TTxReadBase;
     friend class TTxRead;
@@ -381,6 +385,7 @@ class TColumnShard: public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TCo
     void HandleInit(TEvPrivate::TEvTieringModified::TPtr& ev, const TActorContext&);
 
     ITransaction* CreateTxInitSchema();
+    void OnNormalizationFinished(const TActorContext& ctx);
 
     void OnActivateExecutor(const TActorContext& ctx) override;
     void OnDetach(const TActorContext& ctx) override;
@@ -601,7 +606,9 @@ private:
     void TryMakeMediatorTimeReady(const TActorContext& ctx);
     void OnMediatorTimeReady();
 
-    void WaitPlanStep(ui64 step);
+    void WaitForScanPlanStep(ui64 step);
+    [[nodiscard]] bool WaitForNoTxPlanStep(ui64 step, const TActorContext& ctx);
+
     void RescheduleWaitingReads();
     void PublishMinSnapshotForNewScans(const IScanSnapshotGuard& guard) const;
     NOlap::TSnapshot GetMinSnapshotForNewReads() const;

@@ -22,9 +22,15 @@ void TColumnShard::Handle(TEvMediatorTimecast::TEvRegisterTabletResult::TPtr& ev
 void TColumnShard::Handle(TEvMediatorTimecast::TEvNotifyPlanStep::TPtr& ev, const TActorContext& ctx) {
     Y_ABORT_UNLESS(ev->Get()->TabletId == TabletID());
     MediatorTime.OnNotifyPlanStep();
+
     if (!MediatorTime.Ready()) {
         TryMakeMediatorTimeReady(ctx);
     } else if (CurrentStateFunc() == &TThis::StateWork) {
+        // A plan step already schedules its transactions. Only NoTx writes can be waiting here for mediator time.
+        const auto next = ProgressTxController->GetNextTxToExecute();
+        if (next && next->Kind == IPlannedTxs::EQueueEntryKind::NoTxWrite) {
+            EnqueueProgressTx(ctx);
+        }
         RescheduleWaitingReads();
     }
 }
@@ -41,10 +47,24 @@ void TColumnShard::OnMediatorTimeReady() {
     DrainWriteQueue(ActorContext());
 }
 
-void TColumnShard::WaitPlanStep(ui64 step) {
-    if (MediatorTime.Ready() && !ProgressTxController->GetFirstPlannedTx()) {
-        MediatorTime.WaitStep(step, ActorContext());
+void TColumnShard::WaitForScanPlanStep(ui64 step) {
+    if (!MediatorTime.Ready()) {
+        return;
     }
+    if (ProgressTxController->GetFirstPendingSnapshot()) {
+        // Completing a pending transaction or NoTx write rechecks waiting scans.
+        return;
+    }
+    MediatorTime.WaitStep(step, ActorContext());
+}
+
+bool TColumnShard::WaitForNoTxPlanStep(ui64 step, const TActorContext& ctx) {
+    YDB_LOG_VERIFY(MediatorTime.Ready());
+    if (step <= SnapshotOrdering.GetMaxObservedStep()) {
+        return false;
+    }
+    MediatorTime.WaitStep(step, ctx);
+    return true;
 }
 
 TDuration TColumnShard::GetTxCompleteLag() const {

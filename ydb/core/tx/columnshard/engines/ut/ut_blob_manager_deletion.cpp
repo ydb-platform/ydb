@@ -8,6 +8,55 @@
 namespace NKikimr::NOlap {
 
 Y_UNIT_TEST_SUITE(TBlobManagerDeletion) {
+    Y_UNIT_TEST(RestartResumesPendingNoTxBlobCleanup) {
+        using TSchema = NColumnShard::Schema;
+        NTable::NTest::TDbExec tx;
+        const TTabletId tabletId{ 1 };
+
+        tx.Begin();
+        TSchema::SchemaTables<TSchema::PendingNoTxBlobs, TSchema::BlobsToKeep, TSchema::BlobsToDelete, TSchema::BlobsToDeleteWT>::Materialize(
+            *tx.operator->());
+        tx.Commit();
+
+        tx.Begin();
+        std::vector<TUnifiedBlobId> blobs;
+        for (ui32 cookie = 0; cookie < 5; ++cookie) {
+            blobs.emplace_back(1, TLogoBlobID(ui64(tabletId), 1, 1, 2, 100, cookie));
+            TBlobManagerDb(*tx.operator->()).AddPendingNoTxBlob(blobs.back());
+        }
+        tx.Commit();
+
+        auto discardBatch = [&] {
+            tx.Begin();
+            bool finished = false;
+            UNIT_ASSERT(TBlobManagerDb(*tx.operator->()).DiscardPendingNoTxBlobs(tabletId, 2, finished));
+            tx.Commit();
+            return finished;
+        };
+
+        UNIT_ASSERT(!discardBatch());
+        tx.Replay(NTable::NTest::EPlay::Boot);
+
+        tx.Begin();
+        std::vector<TUnifiedBlobId> remaining;
+        UNIT_ASSERT(TBlobManagerDb(*tx.operator->()).LoadPendingNoTxBlobs(remaining));
+        UNIT_ASSERT_VALUES_EQUAL(remaining.size(), 3);
+        tx.Commit();
+
+        UNIT_ASSERT(!discardBatch());
+        UNIT_ASSERT(discardBatch());
+
+        tx.Begin();
+        TTabletsByBlob toDelete;
+        std::vector<TUnifiedBlobId> toKeep;
+        TFakeGroupSelector groups;
+        UNIT_ASSERT(TBlobManagerDb(*tx.operator->()).LoadLists(toKeep, toDelete, &groups, tabletId));
+        for (const auto& blob : blobs) {
+            UNIT_ASSERT(toDelete.Contains(tabletId, blob));
+        }
+        tx.Commit();
+    }
+
     Y_UNIT_TEST(SmallBlobCountedFromExecuteThroughComplete) {
         NTable::NTest::TDbExec tx;
         auto& database = *tx.operator->();

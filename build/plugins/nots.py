@@ -622,6 +622,16 @@ def _prepare_deps_configure(unit: ymake.Unit) -> None:
     use_hermetic_node_modules = _use_hermetic_node_modules(unit)
     effective_config = _configure_pnpm_settings(unit, pm, pj)
     _, _, settings = effective_config
+    if settings.get("virtualStoreType") == "project" or (
+        "virtualStoreType" not in settings and settings.get("enableGlobalVirtualStore") is False
+    ):
+        unit.message(
+            [
+                "WARN",
+                f"‼️ {pm.module_path}: project store is deprecated. Migrate to GVS. "
+                "https://docs.yandex-team.ru/frontend-in-arcadia/references/nots-yaml#virtual-store",
+            ]
+        )
     has_deps = pj.has_dependencies() or bool(settings.get("overrides"))
     platform = _configure_tarballs_platform(unit)
     ins, outs, resources = pm.calc_prepare_deps_inouts_and_resources(

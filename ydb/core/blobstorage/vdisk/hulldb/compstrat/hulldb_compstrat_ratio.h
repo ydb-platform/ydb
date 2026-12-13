@@ -174,6 +174,7 @@ namespace NKikimr {
             TSstRatioPtr CalculateSstRatio(TLevelSegmentPtr sst, TInstant now) {
                 TSstRatioPtr r = MakeIntrusive<TSstRatio>(now);
                 TSstRatio *ratio = r.Get();
+                ratio->InlinableHugeDataKeep = 0;
 
                 // the subset we processing
                 TMemIterator subsIt(sst.Get());
@@ -186,10 +187,33 @@ namespace NKikimr {
                     Y_UNUSED(subsMerger);
                 };
 
+                // The data of every SST holding the key, this one included; Fresh, which no compaction of SSTs
+                // merges, is left out.
+                struct TDbRecordMerger : TIndexRecordMerger {
+                    using TIndexRecordMerger::TIndexRecordMerger;
+                    ui32 InplacedRecords = 0;
+                    ui64 HugeDataSize = 0;
+
+                    void Clear() {
+                        TIndexRecordMerger::Clear();
+                        InplacedRecords = 0;
+                        HugeDataSize = 0;
+                    }
+
+                    void AddFromSegment(const TMemRec& memRec, const TDiskPart* outbound, const TKey& key,
+                            ui64 circaLsn, const void* segment) {
+                        TIndexRecordMerger::AddFromSegment(memRec, outbound, key, circaLsn, segment);
+                        TDiskDataExtractor diskData;
+                        memRec.GetDiskData(&diskData, outbound);
+                        InplacedRecords += diskData.GetInplacedDataSize() != 0;
+                        HugeDataSize += diskData.GetHugeDataSize();
+                    }
+                };
+
                 auto doMerge = [this, ratio] (const TMemIterator &subsIt,
                                               const TLevelIt &dbIt,
                                               const TIndexRecordMerger &subsMerger,
-                                              const TIndexRecordMerger &dbMerger) {
+                                              const TDbRecordMerger &dbMerger) {
                     Y_UNUSED(subsIt);
                     Y_UNUSED(subsMerger);
                     TDiskDataExtractor extr;
@@ -217,6 +241,13 @@ namespace NKikimr {
                         // calculate data overhead
                         ratio->InplacedDataKeep += inplacedDataSize;
                         ratio->HugeDataKeep += hugeDataSize;
+                        // a merge with another SST holding the blob writes it inline if either has it inline
+                        const bool otherInplaced = dbMerger.InplacedRecords > ui32(inplacedDataSize != 0);
+                        const ui64 otherHugeDataSize = dbMerger.HugeDataSize > hugeDataSize
+                            ? dbMerger.HugeDataSize - hugeDataSize
+                            : 0;
+                        *ratio->InlinableHugeDataKeep += (otherInplaced ? hugeDataSize : 0)
+                            + (inplacedDataSize ? otherHugeDataSize : 0);
                     }
                 };
 
@@ -228,7 +259,7 @@ namespace NKikimr {
                     return str.Str();
                 };
 
-                MergeIteratorWithWholeDb<TMemIterator, TLevelIt, TIndexRecordMerger>(
+                MergeIteratorWithWholeDb<TMemIterator, TLevelIt, TDbRecordMerger>(
                             HullCtx->VCtx->Top->GType, subsIt, dbIt, newItem, doMerge, crash);
                 return r;
             }

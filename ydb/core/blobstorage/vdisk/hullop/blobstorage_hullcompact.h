@@ -450,7 +450,8 @@ namespace NKikimr {
                         std::optional<TKey> partitionKey,
                         bool allowGarbageCollection,
                         bool useThrottle,
-                        bool planned = false)
+                        bool planned = false,
+                        bool noNewHugeSlots = false)
             : TActorBootstrapped<TThis>()
             , HullCtx(std::move(hullCtx))
             , PDiskCtx(rtCtx->PDiskCtx)
@@ -475,6 +476,8 @@ namespace NKikimr {
                 Planner.emplace(HullCtx, PDiskCtx, std::move(hugeBlobCtx), minHugeBlobInBytes, rtCtx->LevelIndex, it,
                     false, firstLsn, lastLsn, restoreDeadline, partitionKey, allowGarbageCollection);
                 Planner->SetPlanned();
+            } else if (noNewHugeSlots) {
+                Worker.SetNoNewHugeSlots();
             }
         }
 

@@ -1650,8 +1650,7 @@ public:
                 PendingShards.insert(ShardId);
             }
             Batches.emplace_back(std::move(batch));
-            // Rerouting without WriteSeqNum appends here. If the batch becomes the
-            // head of the queue, it must block commit even before the next send.
+            // A rerouted batch added to an empty queue counts as in flight before the next send.
             if (!Batches.back().Ancestors.empty() && Batches.size() == 1) {
                 ++TotalInflightBatches;
             }

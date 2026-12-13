@@ -370,7 +370,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         }
 
         PendingTableScheme = std::move(scheme);
-        ColumnExpressionValidator = Register(NKqp::CreateColumnExpressionValidator(SelfId(), Database, std::move(schema)));
+        ColumnExpressionValidator = Register(NKqp::CreateColumnExpressionValidator(SelfId(), Database, schema));
         Become(&TThis::StateValidateColumnExpressions);
     }
 
@@ -395,7 +395,8 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         if (result.GetStatus() != Ydb::StatusIds::SUCCESS) {
             return Error(ConvertStatus(static_cast<NYdb::EStatus>(result.GetStatus())), result.GetError());
         }
-        PrepareCreateTable(std::move(PendingTableScheme), &result.GetSchema());
+        const auto validatedColumnSchema = NKqp::MakeValidatedColumnDependencies(result.GetResult());
+        PrepareCreateTable(std::move(PendingTableScheme), &validatedColumnSchema);
     }
 
     void StopColumnExpressionValidation() {

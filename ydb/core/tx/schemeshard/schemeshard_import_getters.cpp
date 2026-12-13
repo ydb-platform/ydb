@@ -317,23 +317,6 @@ protected:
     const TStringBuf StoragePrefix;
 };
 
-static NKikimrSchemeOp::TTableDescription CollectValidatedColumnDependencies(const NKikimrSchemeOp::TTableDescription& schema) {
-    NKikimrSchemeOp::TTableDescription dependencies;
-
-    for (const auto& column : schema.GetColumns()) {
-        if (!column.HasDefaultFromExpression()) {
-            continue;
-        }
-
-        auto& validated = *dependencies.AddColumns();
-        validated.SetName(column.GetName());
-        validated.MutableDefaultFromExpression()->MutableDependencyColumnNames()->CopyFrom(
-            column.GetDefaultFromExpression().GetDependencyColumnNames());
-    }
-
-    return dependencies;
-}
-
 // Downloads scheme-related objects from backup storage.
 class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
     static TString GetItemSource(const TImportInfo& importInfo, ui32 itemIdx) {
@@ -765,7 +748,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             return Reply(status, error);
         }
 
-        ColumnExpressionValidator = Register(NKqp::CreateColumnExpressionValidator(SelfId(), Database, std::move(schema)));
+        ColumnExpressionValidator = Register(NKqp::CreateColumnExpressionValidator(SelfId(), Database, schema));
         Become(&TThis::StateValidateColumnExpressions);
     }
 
@@ -788,7 +771,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             return Reply(result.GetStatus(), result.GetError());
         }
 
-        ImportInfo->Items.at(ItemIdx).ValidatedTableColumns = CollectValidatedColumnDependencies(result.GetSchema());
+        ImportInfo->Items.at(ItemIdx).ValidatedTableColumns = NKqp::MakeValidatedColumnDependencies(result.GetResult());
         DownloadSchemeDependencies();
     }
 

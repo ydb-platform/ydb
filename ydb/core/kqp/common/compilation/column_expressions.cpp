@@ -21,6 +21,7 @@ using namespace NPrivateEvents;
 constexpr auto ValidationTimeout = TDuration::Minutes(1);
 constexpr auto DiscoveryTimeout = TDuration::Seconds(10);
 constexpr auto MaxCandidateWait = TDuration::Seconds(10);
+constexpr auto DefaultBoardLookupMode = EBoardLookupMode::SecondWithAllReplies;
 
 NKikimrKqp::TColumnExpressionValidationInput MakeValidationInput(const NKikimrSchemeOp::TTableDescription& schema) {
     NKikimrKqp::TColumnExpressionValidationInput input;
@@ -51,13 +52,13 @@ class TColumnExpressionValidator : public TActorBootstrapped<TColumnExpressionVa
 public:
     TColumnExpressionValidator(TActorId replyTo, TString database, const NKikimrSchemeOp::TTableDescription& schema)
         : ReplyTo(replyTo)
-        , Database(std::move(database))
+        , Database(CanonizePath(database))
         , Input(MakeValidationInput(schema))
     {}
 
     void Bootstrap() {
         const auto& tenant = AppData()->TenantName;
-        PreferLocal = tenant == Database || (tenant.empty() && SplitPath(Database).size() == 1);
+        PreferLocal = CanonizePath(tenant) == Database || (tenant.empty() && SplitPath(Database).size() == 1);
         Deadline = TActivationContext::Now() + ValidationTimeout;
         Schedule(ValidationTimeout, new TEvents::TEvWakeup());
 
@@ -80,7 +81,7 @@ private:
 
     void StartDiscoveryRound() {
         DiscoveryTried = false;
-        ComputeDatabase.clear();
+        ComputeDatabase = Database;
         if (PreferLocal) {
             Candidates.push_back(SelfId().NodeId());
         }
@@ -113,9 +114,7 @@ private:
 
         auto request = MakeHolder<TEvValidateColumnExpressionsRequest>(Input, Deadline);
         NActors::ActorIdToProto(ReplyTo, request->Record.MutableOwner());
-        if (ComputeDatabase && (!PreferLocal || nodeId != SelfId().NodeId())) {
-            request->Record.SetExpectedComputeDatabase(ComputeDatabase);
-        }
+        request->Record.SetExpectedComputeDatabase(ComputeDatabase);
 
         Send(MakeKqpColumnExpressionValidationID(nodeId), request.Release(), IEventHandle::FlagTrackDelivery, Attempt);
         Schedule(wait, new TEvents::TEvWakeup(Attempt));
@@ -174,8 +173,7 @@ private:
             return RetryBoardLookup();
         }
 
-        // If the fast lookup's candidates fail, give slower board replies time in the next round.
-        LookupMode = LookupMode == EBoardLookupMode::Second ? EBoardLookupMode::SecondWithAllReplies : EBoardLookupMode::Second;
+        LookupMode = DefaultBoardLookupMode;
 
         THashSet<ui32> nodes;
         for (const auto& [owner, entry] : ev->Get()->InfoEntries) {
@@ -251,8 +249,8 @@ private:
 
     void RetryBoardLookup() {
         // Keep the normal lookup budget and local retry before trying a single replica.
-        // Return to Second when First fails so a stale replica cannot mask other candidates.
-        LookupMode = LookupMode == EBoardLookupMode::First ? EBoardLookupMode::Second : EBoardLookupMode::First;
+        // After the single-replica fallback, give the other replicas a chance to reply.
+        LookupMode = LookupMode == EBoardLookupMode::First ? DefaultBoardLookupMode : EBoardLookupMode::First;
         TryNextCandidate();
     }
 
@@ -274,7 +272,7 @@ private:
     TInstant Deadline;
     bool PreferLocal = false;
     bool DiscoveryTried = false;
-    EBoardLookupMode LookupMode = EBoardLookupMode::Second;
+    EBoardLookupMode LookupMode = DefaultBoardLookupMode;
     TString ComputeDatabase;
     TVector<ui32> Candidates;
     THashMap<ui64, ui32> OutstandingAttempts;

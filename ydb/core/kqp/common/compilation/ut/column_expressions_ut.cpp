@@ -95,8 +95,14 @@ public:
         Runtime.Send(new IEventHandle(Validator, lookup, reply.Release()));
     }
 
-    void ReplyFromBoardReplicas(TActorId lookup, const TVector<TActorId>& compilers, bool silentReplicas = false) {
-        const TVector<TActorId> replicas{Runtime.AllocateEdgeActor(), Runtime.AllocateEdgeActor(), Runtime.AllocateEdgeActor()};
+    void ReplyFromBoardReplicas(TActorId lookup, const TVector<TVector<TActorId>>& compilersByReplica,
+        bool silentEmptyReplicas = false, TDuration lastReplicaDelay = {})
+    {
+        TVector<TActorId> replicas;
+        for (size_t i = 0; i < compilersByReplica.size(); ++i) {
+            replicas.push_back(Runtime.AllocateEdgeActor());
+        }
+
         auto resolved = MakeHolder<TEvStateStorage::TEvResolveReplicasList>();
         resolved->ClusterStateGeneration = 1;
         resolved->ClusterStateGuid = 1;
@@ -107,15 +113,21 @@ public:
             const auto& replica = replicas[i];
             const auto request = Runtime.GrabEdgeEvent<TEvStateStorage::TEvReplicaBoardLookup>(replica, TDuration::Seconds(1));
             UNIT_ASSERT(request);
-            const bool hasCompiler = i < compilers.size();
-            if (!hasCompiler && silentReplicas) {
+
+            const auto& compilers = compilersByReplica[i];
+            if (compilers.empty() && silentEmptyReplicas) {
                 continue;
             }
+
             const auto& record = request->Get()->Record;
             auto reply = MakeHolder<TEvStateStorage::TEvReplicaBoardInfo>(
-                record.GetPath(), !hasCompiler, record.GetClusterStateGeneration(), record.GetClusterStateGuid());
-            if (hasCompiler) {
-                NActors::ActorIdToProto(compilers[i], reply->Record.AddInfo()->MutableOwner());
+                record.GetPath(), compilers.empty(), record.GetClusterStateGeneration(), record.GetClusterStateGuid());
+            for (const auto& compiler : compilers) {
+                NActors::ActorIdToProto(compiler, reply->Record.AddInfo()->MutableOwner());
+            }
+
+            if (i + 1 == replicas.size() && lastReplicaDelay) {
+                Runtime.SimulateSleep(lastReplicaDelay);
             }
             Runtime.Send(new IEventHandle(lookup, replica, reply.Release(), 0, request->Cookie));
         }
@@ -149,11 +161,11 @@ void CheckSingleBoardReplicaFallback(bool silentReplicas) {
     const auto compiler = test.RegisterCompiler(1);
     const TString computeDatabase = "/Root/compute";
     const auto primary = test.ResolveDiscovery(computeDatabase);
-    test.ReplyFromBoardReplicas(primary, {compiler}, silentReplicas);
+    test.ReplyFromBoardReplicas(primary, {{compiler}, {}, {}}, silentReplicas);
 
     const auto fallback = test.ResolveDiscovery(computeDatabase);
     UNIT_ASSERT_UNEQUAL(fallback, primary);
-    test.ReplyFromBoardReplicas(fallback, {compiler}, silentReplicas);
+    test.ReplyFromBoardReplicas(fallback, {{compiler}, {}, {}}, silentReplicas);
 
     const auto request = test.Runtime.GrabEdgeEvent<TRequest>(compiler, TDuration::Seconds(2));
     UNIT_ASSERT(request);
@@ -171,24 +183,22 @@ Y_UNIT_TEST_SUITE(ColumnExpressionValidation) {
         CheckSingleBoardReplicaFallback(/*silentReplicas=*/true);
     }
 
-    Y_UNIT_TEST(CollectsSlowerBoardRepliesAfterExhaustingCandidates) {
-        TValidationTest test(3, "/Root/serverless");
-        const auto busy = test.RegisterCompiler(1);
-        const auto healthy = test.RegisterCompiler(2);
+    Y_UNIT_TEST(CollectsSlowerBoardRepliesBeforeWaitingOnStalledCandidates) {
+        constexpr ui32 stalledNodes = 6;
+        TValidationTest test(stalledNodes + 2, "/Root/serverless");
+        TVector<TActorId> stalled;
+        for (ui32 node = 1; node <= stalledNodes; ++node) {
+            stalled.push_back(test.RegisterCompiler(node));
+        }
+        const auto healthy = test.RegisterCompiler(stalledNodes + 1);
         const TString computeDatabase = "/Root/compute";
-        const TVector<TActorId> compilers{busy, busy, healthy};
-        test.ReplyFromBoardReplicas(test.ResolveDiscovery(computeDatabase), compilers);
+        test.ReplyFromBoardReplicas(test.ResolveDiscovery(computeDatabase), {stalled, stalled, {healthy}},
+            /*silentEmptyReplicas=*/false, TDuration::MilliSeconds(100));
 
-        const auto first = test.Runtime.GrabEdgeEvent<TRequest>(busy, TDuration::Seconds(2));
-        UNIT_ASSERT(first);
-        UNIT_ASSERT_VALUES_EQUAL(first->Get()->Record.GetExpectedComputeDatabase(), computeDatabase);
-        test.ReplyToValidation(*first, Ydb::StatusIds::OVERLOADED);
-
-        test.ReplyFromBoardReplicas(test.ResolveDiscovery(computeDatabase), compilers);
-        const auto next = test.Runtime.GrabEdgeEvent<TRequest>(healthy, TDuration::Seconds(15));
-        UNIT_ASSERT(next);
-        UNIT_ASSERT_VALUES_EQUAL(next->Get()->Record.GetExpectedComputeDatabase(), computeDatabase);
-        test.ReplyToValidation(*next, Ydb::StatusIds::SUCCESS);
+        const auto request = test.Runtime.GrabEdgeEvent<TRequest>(healthy, TDuration::Seconds(60));
+        UNIT_ASSERT_C(request, "Stalled candidates kept the validator from reaching the healthy compiler");
+        UNIT_ASSERT_VALUES_EQUAL(request->Get()->Record.GetExpectedComputeDatabase(), computeDatabase);
+        test.ReplyToValidation(*request, Ydb::StatusIds::SUCCESS);
         test.CheckSuccess();
     }
 
@@ -273,6 +283,7 @@ Y_UNIT_TEST_SUITE(ColumnExpressionValidation) {
         });
         UNIT_ASSERT_VALUES_EQUAL(requests.size(), remoteNodes + 1);
         UNIT_ASSERT_VALUES_EQUAL(requests.back()->GetRecipientRewrite().NodeId(), test.LocalCompiler.NodeId());
+        UNIT_ASSERT_VALUES_EQUAL(requests.back()->Get()->Record.GetExpectedComputeDatabase(), "/Root");
 
         results.Stop();
         test.ReplyToValidation(*requests.back(), Ydb::StatusIds::SUCCESS);

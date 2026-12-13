@@ -16,6 +16,7 @@
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/mind/tenant_pool.h>
 #include <ydb/core/testlib/tablet_helpers.h>
+#include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/core/base/tablet_pipecache.h>
@@ -1192,6 +1193,20 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         const auto assigned = test.ReceiveValidation();
         UNIT_ASSERT_VALUES_EQUAL_C(assigned->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS,
             assigned->Get()->Record.GetError());
+
+        const auto validator = test.Runtime.Register(CreateColumnExpressionValidator(test.Edge, "/Root", {}));
+        NActors::TBlockEvents<NPrivateEvents::TEvValidateColumnExpressionsResponse> localReplies(test.Runtime,
+            [&](const auto& ev) { return ev->GetRecipientRewrite() == validator; });
+        test.Runtime.WaitFor("local validation reply after tenant reassignment", [&] { return !localReplies.empty(); },
+            TDuration::Seconds(10));
+        const auto& local = localReplies.front()->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL_C(local.GetStatus(), Ydb::StatusIds::UNAVAILABLE, local.GetError());
+
+        NActors::TBlockEvents<TEvTxProxySchemeCache::TEvNavigateKeySet> discovery(test.Runtime,
+            [&](const auto& ev) { return ev->Sender == validator; });
+        localReplies.Stop().Unblock();
+        test.Runtime.WaitFor("compute discovery after local rejection", [&] { return !discovery.empty(); }, TDuration::Seconds(10));
+        test.Runtime.Send(validator, test.Edge, new TEvents::TEvPoisonPill());
     }
 
     Y_UNIT_TEST_TWIN(QueryWaitsForColumnExpressionValidation, SplitFirst) {

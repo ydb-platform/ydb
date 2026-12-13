@@ -13,6 +13,35 @@ namespace NKikimr::NSchemeShard {
 
 using namespace NTableIndex;
 
+namespace {
+
+bool HasUnsupportedGlobalSyncRebuildMetadata(const TTableInfo& impl, const TPathElement& indexPath, const TPathElement& implPath) {
+    const bool hasReplicationOrBackup = impl.HasReplicationConfig() || impl.HasIncrementalBackupConfig();
+    const bool hasUnsupportedSettings = impl.HasTTLSettings() || impl.HasMultiColumnStatistics() || impl.HasDetailedMetricsSettings();
+    if (hasReplicationOrBackup || hasUnsupportedSettings) {
+        return true;
+    }
+
+    const auto& config = impl.PartitionConfig();
+    const auto& families = config.GetColumnFamilies();
+    const bool hasCustomFamilies = std::any_of(families.begin(), families.end(), [](const auto& family) {
+        return family.GetId() != 0 || (family.HasName() && family.GetName() != "default");
+    });
+
+    const bool hasTiering = config.TiersSize() || config.HasTieringPolicy();
+    const bool hasBuildPolicy = config.GetShadowData() || config.GetCompactionPolicy().GetKeepEraseMarkers();
+    if (hasTiering || hasCustomFamilies || hasBuildPolicy) {
+        return true;
+    }
+
+    const bool hasUnexpectedChildren = indexPath.GetChildren().size() != 1 || !implPath.GetChildren().empty();
+    const bool hasAcl = !indexPath.ACL.empty() || !implPath.ACL.empty();
+    const bool hasUserAttrs = !indexPath.UserAttrs->Attrs.empty() || !implPath.UserAttrs->Attrs.empty();
+    return hasUnexpectedChildren || hasAcl || hasUserAttrs || indexPath.Owner != implPath.Owner;
+}
+
+} // namespace
+
 ISubOperation::TPtr CreateBuildColumn(TOperationId opId, const TTxTransaction& tx, TOperationContext& context) {
     Y_ABORT_UNLESS(tx.GetOperationType() == NKikimrSchemeOp::EOperationType::ESchemeOpCreateColumnBuild);
 
@@ -154,26 +183,19 @@ TVector<ISubOperation::TPtr> CreateBuildIndex(TOperationId opId, const TTxTransa
 
             const auto sourceImpl = source.Child(ImplTable);
             const auto implChecks = sourceImpl.Check();
-            implChecks.IsResolved().NotDeleted().IsTable().NotUnderDeleting().NotUnderOperation();
+            implChecks
+                .IsResolved()
+                .NotDeleted()
+                .IsTable()
+                .NotUnderDeleting()
+                .NotUnderOperation();
+
             if (!implChecks) {
                 return {CreateReject(opId, implChecks.GetStatus(), implChecks.GetError())};
             }
 
             const auto& impl = context.SS->Tables.at(sourceImpl.Base()->PathId);
-            const auto& partitionConfig = impl->PartitionConfig();
-            const auto& families = partitionConfig.GetColumnFamilies();
-            const bool hasCustomFamilies = std::any_of(families.begin(), families.end(), [](const auto& family) {
-                return family.GetId() != 0 || (family.HasName() && family.GetName() != "default");
-            });
-            if (tableInfo->IsAsyncReplica() || impl->HasReplicationConfig() || impl->HasIncrementalBackupConfig() ||
-                impl->HasTTLSettings() || impl->HasMultiColumnStatistics() || impl->HasDetailedMetricsSettings() ||
-                partitionConfig.TiersSize() || partitionConfig.HasTieringPolicy() || hasCustomFamilies ||
-                partitionConfig.GetShadowData() || partitionConfig.GetCompactionPolicy().GetKeepEraseMarkers() ||
-                source.Base()->GetChildren().size() != 1 || !sourceImpl.Base()->GetChildren().empty() ||
-                !source->ACL.empty() || !sourceImpl->ACL.empty() ||
-                !source->UserAttrs->Attrs.empty() || !sourceImpl->UserAttrs->Attrs.empty() ||
-                source->Owner != sourceImpl->Owner)
-            {
+            if (tableInfo->IsAsyncReplica() || HasUnsupportedGlobalSyncRebuildMetadata(*impl, *source.Base(), *sourceImpl.Base())) {
                 return {CreateReject(opId, NKikimrScheme::StatusPreconditionFailed,
                     "GLOBAL SYNC index has unsupported implementation table metadata for rebuild")};
             }
@@ -182,7 +204,7 @@ TVector<ISubOperation::TPtr> CreateBuildIndex(TOperationId opId, const TTxTransa
             indexDesc.ClearIndexImplTableDescriptions();
             auto& desc = *indexDesc.AddIndexImplTableDescriptions();
             auto& replacementConfig = *desc.MutablePartitionConfig();
-            replacementConfig = partitionConfig;
+            replacementConfig = impl->PartitionConfig();
             replacementConfig.ClearStorageRooms();
             TPartitionConfigMerger::DeduplicateColumnFamiliesById(replacementConfig);
 

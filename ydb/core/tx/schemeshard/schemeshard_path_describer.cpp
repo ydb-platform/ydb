@@ -1984,7 +1984,8 @@ void TSchemeShard::DescribeTableIndex(const TPathId& pathId, const TString& name
     const auto& indexPath = *indexPathPtr->Get();
 
     if (indexInfo->Type == NKikimrSchemeOp::EIndexTypeGlobal && indexInfo->State == NKikimrSchemeOp::EIndexStateReady
-        && IsActiveIndexRebuildReplacement(indexPath)) {
+        && IsActiveIndexRebuildReplacement(indexPath))
+    {
         // MoveIndex can publish the persisted Ready state under the original name.
         entry.SetState(NKikimrSchemeOp::EIndexStateWriteOnly);
     }

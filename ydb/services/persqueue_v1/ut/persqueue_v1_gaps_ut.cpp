@@ -611,7 +611,7 @@ Y_UNIT_TEST(StreamWriteWithEmptyDatabaseResolvesAbsoluteTenantTopic) {
     TPortManager ports;
     const ui16 grpcPort = ports.GetPort();
     auto settings = PQSettings(ports.GetPort(), 1);
-    settings.SetGrpcPort(grpcPort).SetDynamicNodeCount(1).AddStoragePoolType(database);
+    settings.SetGrpcPort(grpcPort).SetDynamicNodeCount(1);
     settings.PQConfig.SetTopicsAreFirstClassCitizen(true);
     settings.FeatureFlags.SetForbidRequestsToStaticNodesWithoutDatabase(false);
     settings.FeatureFlags.SetEnableRelativePaths(true);
@@ -624,7 +624,7 @@ Y_UNIT_TEST(StreamWriteWithEmptyDatabaseResolvesAbsoluteTenantTopic) {
     Ydb::Cms::CreateDatabaseRequest tenant;
     tenant.set_path(database);
     auto* storage = tenant.mutable_resources()->add_storage_units();
-    storage->set_unit_kind(database);
+    storage->set_unit_kind("test");
     storage->set_count(1);
     tenants.CreateTenant(std::move(tenant));
 

@@ -9,6 +9,9 @@
 
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/cms/console/configs_dispatcher.h>
+#include <ydb/core/kqp/common/events/events.h>
+#include <ydb/core/kqp/common/simple/services.h>
+#include <ydb/core/kqp/query_data/kqp_prepared_query.h>
 #include <ydb/core/protos/console_config.pb.h>
 #include <ydb/core/tx/schemeshard/index/build_index.h>
 #include <ydb/core/tx/schemeshard/schemeshard_forced_compaction.h>
@@ -16,7 +19,9 @@
 #include <ydb/core/engine/mkql_proto.h>
 #include <ydb/core/ydb_convert/column_families.h>
 #include <ydb/core/ydb_convert/table_description.h>
+#include <ydb/library/sql_identifier/sql_identifier.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/hash_set.h>
 
 namespace NKikimr {
@@ -128,6 +133,9 @@ private:
            HFunc(NSchemeShard::TEvIndexBuilder::TEvGetResponse, Handle);
            HFunc(NSchemeShard::TEvForcedCompaction::TEvCreateResponse, Handle);
            HFunc(NSchemeShard::TEvForcedCompaction::TEvGetResponse, Handle);
+           HFunc(NKqp::TEvKqp::TEvCompileResponse, Handle);
+           HFunc(NSchemeShard::TEvSetColumnConstraint::TEvCreateResponse, Handle);
+           HFunc(NSchemeShard::TEvSetColumnConstraint::TEvGetResponse, Handle);
            default: TBase::StateWork(ev);
         }
     }
@@ -207,6 +215,7 @@ private:
 
         auto& entry = navigate->ResultSet.emplace_back();
         entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpPath;
+        entry.SyncVersion = OpType == EOp::SetColumnConstraint;
         entry.Path = std::move(paths);
 
         Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(navigate));
@@ -308,9 +317,7 @@ private:
                 return std::make_unique<NSchemeShard::TEvForcedCompaction::TEvCreateRequest>(TxId, DatabaseName, std::move(ForcedCompactionSettings));
             });
         case EOp::SetColumnConstraint:
-            return AlterTableOp(entry, ctx, [this]() {
-                return std::make_unique<NSchemeShard::TEvSetColumnConstraint::TEvCreateRequest>(TxId, DatabaseName, std::move(SetColumnConstraintSettings));
-            });
+            return SetColumnConstraint(entry, ctx);
         default:
             YDB_LOG_ERROR_COMP(NKikimrServices::TX_PROXY, "Got unexpected cache response",
                 {"logPrefix", LogPrefix});
@@ -429,6 +436,122 @@ private:
         }
     }
 
+    void SetColumnConstraint(const NSchemeCache::TSchemeCacheNavigate::TEntry& entry, const TActorContext& ctx) {
+        if (!CheckAlterAccess(entry, ctx)) {
+            return;
+        }
+        if (!entry.DomainInfo) {
+            return Reply(Ydb::StatusIds::INTERNAL_ERROR, ctx);
+        }
+
+        SetSchemeShardId(entry.DomainInfo->ExtractSchemeShard());
+        entry.TableId.PathId.ToProto(SetColumnConstraintSettings.MutableExpectedTableId());
+        SetColumnConstraintSettings.SetExpectedSchemaVersion(entry.TableId.SchemaVersion);
+
+        const auto& columns = SetColumnConstraintSettings.GetNotNullColumns();
+        const bool hasExpressionDefault = AnyOf(entry.Columns, [&](const auto& pair) {
+            const auto& column = pair.second;
+            return column.DefaultExpression && !column.DefaultExpression->IsGenerated()
+                && Find(columns.begin(), columns.end(), column.Name) != columns.end();
+        });
+        if (!hasExpressionDefault) {
+            return StartSetColumnConstraint(ctx);
+        }
+
+        // Compile the same DDL as YQL so existing defaults are checked with the same type rules.
+        TStringBuilder sql;
+        sql << "ALTER TABLE " << QuoteYqlIdentifier(TablePath);
+        const char* separator = " ";
+        for (const auto& column : columns) {
+            sql << separator << "ALTER COLUMN " << QuoteYqlIdentifier(column) << " SET NOT NULL";
+            separator = ", ";
+        }
+
+        auto token = UserToken;
+        if (!token) {
+            token = MakeIntrusive<NACLib::TUserToken>(TString{}, TVector<TString>{});
+        }
+        auto guc = std::make_shared<TGUCSettings>();
+        NKqp::TKqpQuerySettings querySettings(NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY);
+        querySettings.DocumentApiRestricted = false;
+        NKqp::TKqpQueryId query(TString(NKqp::DefaultKikimrPublicClusterName), DatabaseName, "", sql,
+            querySettings, nullptr, *guc);
+        const auto userContext = MakeIntrusive<NKqp::TUserRequestContext>(
+            Request_->GetTraceId().GetOrElse(TString{}), DatabaseName, GetProtoRequest()->session_id());
+        ctx.Send(NKqp::MakeKqpCompileServiceID(ctx.SelfID.NodeId()), new NKqp::TEvKqp::TEvCompileRequest(
+            token, Request_->GetPeerName(), Nothing(), TMaybe<NKqp::TKqpQueryId>(std::move(query)),
+            /*keepInCache*/ false, /*isQueryActionPrepare*/ false, Request_->GetDeadline(), nullptr, guc,
+            Nothing(), std::make_shared<std::atomic<bool>>(true), userContext));
+    }
+
+    void Handle(NKqp::TEvKqp::TEvCompileResponse::TPtr& ev, const TActorContext& ctx) {
+        const auto& result = *ev->Get()->CompileResult;
+        if (result.Status != Ydb::StatusIds::SUCCESS) {
+            return Reply(result.Status, result.Issues, ctx);
+        }
+
+        if (!result.PreparedQuery) {
+            return Reply(Ydb::StatusIds::INTERNAL_ERROR, ctx);
+        }
+        const auto& transactions = result.PreparedQuery->GetPhysicalQuery().GetTransactions();
+        if (transactions.size() != 1 || !transactions[0].GetSchemeOperation().HasSetColumnConstraint()) {
+            return Reply(Ydb::StatusIds::INTERNAL_ERROR, ctx);
+        }
+        const auto& validated = transactions[0].GetSchemeOperation().GetSetColumnConstraint();
+        if (!validated.HasExpectedTableId()
+            || TPathId::FromProto(validated.GetExpectedTableId()) != TPathId::FromProto(SetColumnConstraintSettings.GetExpectedTableId())
+            || validated.GetExpectedSchemaVersion() != SetColumnConstraintSettings.GetExpectedSchemaVersion())
+        {
+            return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "Table changed while checking SET NOT NULL",
+                NKikimrIssues::TIssuesIds::DEFAULT_ERROR, ctx);
+        }
+
+        StartSetColumnConstraint(ctx);
+    }
+
+    void StartSetColumnConstraint(const TActorContext& ctx) {
+        auto request = std::make_unique<NSchemeShard::TEvSetColumnConstraint::TEvCreateRequest>(
+            TxId, DatabaseName, std::move(SetColumnConstraintSettings));
+        if (UserToken) {
+            request->Record.SetUserSID(UserToken->GetUserSID());
+        }
+        ForwardToSchemeShard(ctx, std::move(request));
+    }
+
+    void Handle(NSchemeShard::TEvSetColumnConstraint::TEvCreateResponse::TPtr& ev, const TActorContext& ctx) {
+        const auto& response = ev->Get()->Record;
+        if (response.GetStatus() != Ydb::StatusIds::SUCCESS) {
+            return Reply(response.GetStatus(), response.GetIssues(), ctx);
+        }
+        if (GetOperationMode() == Ydb::Operations::OperationParams::SYNC) {
+            return DoSubscribe(ctx);
+        }
+
+        NKikimrSetColumnConstraint::TSetColumnConstraint constraint;
+        constraint.SetId(TxId);
+        Ydb::Operations::Operation operation;
+        operation.set_id(NOperationId::ProtoToString(ToOperationId(constraint)));
+        operation.set_ready(false);
+        ReplyOperation(operation);
+    }
+
+    void Handle(NSchemeShard::TEvSetColumnConstraint::TEvGetResponse::TPtr& ev, const TActorContext& ctx) {
+        const auto& record = ev->Get()->Record;
+        if (record.GetStatus() != Ydb::StatusIds::SUCCESS) {
+            return Reply(record.GetStatus(), record.GetIssues(), ctx);
+        }
+
+        Ydb::Operations::Operation operation;
+        ToOperation(record.GetSetColumnConstraint(), &operation);
+        if (operation.issues().empty()) {
+            operation.mutable_issues()->CopyFrom(record.GetIssues());
+        }
+        if (!operation.ready()) {
+            return Reply(Ydb::StatusIds::INTERNAL_ERROR, ctx);
+        }
+        ReplyOperation(operation);
+    }
+
     void GetIndexStatus(const TActorContext& ctx) {
         auto request = std::make_unique<NSchemeShard::TEvIndexBuilder::TEvGetRequest>(DatabaseName, TxId);
         ForwardToSchemeShard(ctx, std::move(request));
@@ -449,6 +572,8 @@ private:
             GetIndexStatus(ctx);
         } else if (OpType == EOp::Compact) {
             GetCompactionStatus(ctx);
+        } else if (OpType == EOp::SetColumnConstraint) {
+            ForwardToSchemeShard(ctx, std::make_unique<NSchemeShard::TEvSetColumnConstraint::TEvGetRequest>(DatabaseName, TxId));
         } else {
             TBase::OnNotifyTxCompletionResult(ev, ctx);
         }

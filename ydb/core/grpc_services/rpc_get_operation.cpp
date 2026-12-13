@@ -457,7 +457,11 @@ private:
         } else {
             TEvGetOperationRequest::TResponse resp;
 
-            ::NKikimr::NGRpcService::ToOperation(record.GetSetColumnConstraint(), resp.mutable_operation());
+            auto* operation = resp.mutable_operation();
+            ::NKikimr::NGRpcService::ToOperation(record.GetSetColumnConstraint(), operation);
+            if (operation->issues().empty()) {
+                operation->mutable_issues()->CopyFrom(record.GetIssues());
+            }
             Reply(resp, ctx);
         }
     }

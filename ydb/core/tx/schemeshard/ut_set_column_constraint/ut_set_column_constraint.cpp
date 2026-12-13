@@ -76,6 +76,50 @@ Y_UNIT_TEST_SUITE(SetNotNullTest) {
         }
     }
 
+    Y_UNIT_TEST_FLAG(FinishesAfterTableLimitsDecrease, HasNull) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+        const TString root = "/MyRoot";
+        const TString tablePath = root + "/Table";
+        TestCreateTable(runtime, ++txId, root, R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "value" Type: "Uint64" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+        if (HasNull) {
+            const TVector<TCell> cells = {TCell::Make(ui32(1)), TCell()};
+            WriteOp(runtime, TTestTxConfig::SchemeShard, ++txId, tablePath, 0,
+                NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT,
+                {1, 2}, TSerializedCellMatrix(cells, 1, 2), true);
+        }
+
+        TBlockEvents<TEvDataShard::TEvValidateRowConditionRequest> validation(runtime);
+        const auto constraintTxId = ++txId;
+        AsyncSetColumnConstraint(runtime, constraintTxId, TTestTxConfig::SchemeShard, root, tablePath, {"value"});
+        runtime.WaitFor("SET NOT NULL validation", [&] { return !validation.empty(); });
+        TestAlterSubDomain(runtime, ++txId, "/", R"(
+            Name: "MyRoot"
+            SchemeLimits { MaxTableColumns: 1 MaxTableColumnNameLength: 4 }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        validation.Stop().Unblock();
+        env.TestWaitNotification(runtime, constraintTxId);
+
+        const auto response = TestListSetColumnConstraint(runtime, TTestTxConfig::SchemeShard, root);
+        UNIT_ASSERT_VALUES_EQUAL(response.GetStatus(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(response.EntriesSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(response.GetEntries(0).GetState(),
+            HasNull ? Ydb::Table::SetNotNullState::STATE_REJECTED : Ydb::Table::SetNotNullState::STATE_DONE);
+        TestCheckColumnsNotNull(runtime, tablePath, {{"value", !HasNull}});
+        const TVector<TCell> cells = {TCell::Make(ui32(2)), TCell()};
+        WriteOp(runtime, TTestTxConfig::SchemeShard, ++txId, tablePath, 0,
+            NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT,
+            {1, 2}, TSerializedCellMatrix(cells, 1, 2), HasNull);
+    }
+
     Y_UNIT_TEST(RejectsGeneratedColumns) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);

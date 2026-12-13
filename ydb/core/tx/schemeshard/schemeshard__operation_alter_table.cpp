@@ -408,7 +408,19 @@ TTableInfo::TAlterDataPtr ParseParams(const TPath& path, TTableInfo::TPtr table,
     copyAlter.MutablePartitionConfig()->CopyFrom(compilationPartitionConfig);
 
     const TSubDomainInfo& subDomain = *path.DomainInfo();
-    const TSchemeLimits& limits = subDomain.GetSchemeLimits();
+    TSchemeLimits limits = subDomain.GetSchemeLimits();
+    const bool finishingSetNotNull = isInternal && alter.ColumnsSize() && !alter.DropColumnsSize()
+        && AllOf(alter.GetColumns(), [&](const auto& column) {
+            const auto id = table->GetColumnIdByNameSlow(column.GetName());
+            return id != TTableInfo::InvalidColumnId && table->Columns.at(id).SetNotNullInProgress
+                && column.HasSetNotNullInProgress() && !column.GetSetNotNullInProgress()
+                && CheckAllowedFields(column, {"Name", "NotNull", "SetNotNullInProgress"});
+        });
+    if (finishingSetNotNull) {
+        // A limit lowered during validation must allow the existing columns to leave the write fence.
+        limits.MaxTableColumns = Max<ui64>();
+        limits.MaxTableColumnNameLength = Max<ui64>();
+    }
     const TTableInfo::TCreateAlterDataFeatureFlags featureFlags = {
         .EnableTablePgTypes = AppData()->FeatureFlags.GetEnableTablePgTypes(),
         .DisablePgCompatibility = AppData()->FeatureFlags.GetDisablePgCompatibility(),

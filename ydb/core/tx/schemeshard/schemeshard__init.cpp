@@ -5672,6 +5672,8 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
 
                     TString serializedColumns = rowset.GetValue<Schema::SetColumnConstraint::SerializedColumnNames>();
                     operationInfo->SetNotNullColumns = DeserializeSetColumnConstraintColumnNames(serializedColumns);
+                    operationInfo->ExpectedSchemaVersion = rowset.GetValueOrDefault<Schema::SetColumnConstraint::ExpectedSchemaVersion>(0);
+                    operationInfo->SchemaFailure = rowset.GetValueOrDefault<Schema::SetColumnConstraint::SchemaFailure>(TString{});
 
                     operationInfo->ValidationFailed = rowset.GetValueOrDefault<Schema::SetColumnConstraint::ValidationFailed>(false);
                     operationInfo->OperationState = TSetColumnConstraintOperationInfo::EOperationState(

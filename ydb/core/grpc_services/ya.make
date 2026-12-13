@@ -213,6 +213,7 @@ PEERDIR(
     ydb/core/kqp/common/simple
     ydb/core/kqp/common/stats
     ydb/core/kqp/executer_actor/shards_resolver
+    ydb/core/kqp/query_data
     ydb/core/kqp/query_plan
     ydb/core/kqp/script_executions/common
     ydb/core/local_indexes/bloom
@@ -240,6 +241,7 @@ PEERDIR(
     ydb/library/persqueue/topic_parser
     ydb/library/protobuf_printer
     ydb/library/services
+    ydb/library/sql_identifier
     ydb/library/yaml_config
     ydb/library/yaml_json
     ydb/public/api/grpc/draft

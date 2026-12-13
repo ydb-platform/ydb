@@ -1100,6 +1100,8 @@ struct TSetColumnConstraintOperationInfo: public TIndexBuildInfo {
 
     EOperationState OperationState = EOperationState::Invalid;
     std::vector<TString> SetNotNullColumns;
+    ui64 ExpectedSchemaVersion = 0;
+    TString SchemaFailure;
 
     TTxId LockNullWritesTxId = TTxId();
     NKikimrScheme::EStatus LockNullWritesTxStatus = NKikimrScheme::StatusSuccess;

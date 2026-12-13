@@ -17,7 +17,10 @@
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/library/yql/dq/transform/yql_common_dq_transform.h>
 
+#include <ydb/public/api/grpc/ydb_operation_v1.grpc.pb.h>
+#include <ydb/public/api/grpc/ydb_table_v1.grpc.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/ydb_backup.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/value/value.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/operation/operation.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
@@ -27,8 +30,12 @@
 #include <library/cpp/random_provider/random_provider.h>
 #include <util/generic/scope.h>
 
+#include <grpcpp/create_channel.h>
+#include <grpcpp/security/credentials.h>
+
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <map>
 #include <optional>
 #include <utility>
@@ -203,6 +210,78 @@ public:
             }
         }
         UNIT_ASSERT_VALUES_EQUAL_C(actual, expected, "target reads for: " << query << "\nAST:\n" << ast);
+    }
+
+    static Ydb::Table::AlterTableRequest SetNotNullRequest(std::initializer_list<TStringBuf> columns) {
+        Ydb::Table::AlterTableRequest request;
+        request.set_path("/Root/TestTable");
+        for (const auto& column : columns) {
+            request.add_set_not_null()->set_column_name(TString(column));
+        }
+        return request;
+    }
+
+    Ydb::Operations::Operation SetNotNull(std::initializer_list<TStringBuf> columns,
+        Ydb::Operations::OperationParams::OperationMode mode = Ydb::Operations::OperationParams::SYNC)
+    {
+        auto session = Kikimr.GetTableClient().CreateSession().ExtractValueSync();
+        UNIT_ASSERT_C(session.IsSuccess(), session.GetIssues().ToString());
+        auto request = SetNotNullRequest(columns);
+        request.set_session_id(session.GetSession().GetId());
+        request.mutable_operation_params()->set_operation_mode(mode);
+
+        auto channel = grpc::CreateChannel(Kikimr.GetEndpoint(), grpc::InsecureChannelCredentials());
+        auto stub = Ydb::Table::V1::TableService::NewStub(channel);
+        grpc::ClientContext context;
+        context.AddMetadata("x-ydb-database", "/Root");
+        const auto deadline = std::chrono::system_clock::now() + std::chrono::seconds(30);
+        context.set_deadline(deadline);
+        Ydb::Table::AlterTableResponse response;
+        const auto status = stub->AlterTable(&context, request, &response);
+        UNIT_ASSERT_C(status.ok(), status.error_message());
+        if (mode == Ydb::Operations::OperationParams::SYNC) {
+            return response.operation();
+        }
+
+        UNIT_ASSERT(!response.operation().ready());
+        UNIT_ASSERT(!response.operation().id().empty());
+        auto operations = Ydb::Operation::V1::OperationService::NewStub(channel);
+        Ydb::Operations::GetOperationRequest getRequest;
+        getRequest.set_id(response.operation().id());
+        while (std::chrono::system_clock::now() < deadline) {
+            grpc::ClientContext getContext;
+            getContext.AddMetadata("x-ydb-database", "/Root");
+            getContext.set_deadline(deadline);
+            Ydb::Operations::GetOperationResponse getResponse;
+            const auto getStatus = operations->GetOperation(&getContext, getRequest, &getResponse);
+            UNIT_ASSERT_C(getStatus.ok(), getStatus.error_message());
+            if (getResponse.operation().ready()) {
+                return getResponse.operation();
+            }
+            Sleep(TDuration::MilliSeconds(20));
+        }
+        UNIT_FAIL("SET NOT NULL operation did not finish: " << getRequest.id());
+        return {};
+    }
+
+    void CheckColumnType(const std::string& columnName, bool optional) {
+        const auto result = RunCall([&] {
+            auto session = Kikimr.GetTableClient().CreateSession().ExtractValueSync();
+            UNIT_ASSERT_C(session.IsSuccess(), session.GetIssues().ToString());
+            return session.GetSession().DescribeTable("/Root/TestTable").ExtractValueSync();
+        });
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        for (const auto& column : result.GetTableDescription().GetColumns()) {
+            if (column.Name == columnName) {
+                TTypeParser parser(column.Type);
+                if (optional) {
+                    parser.OpenOptional();
+                }
+                UNIT_ASSERT_VALUES_EQUAL(parser.GetPrimitive(), EPrimitiveType::Uint64);
+                return;
+            }
+        }
+        UNIT_FAIL("Column not found: " << columnName);
     }
 
     // The column description as SchemeShard persisted it
@@ -1601,6 +1680,146 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         fixture.Rejects("ALTER TABLE TestTable ALTER COLUMN v SET NOT NULL;", "DEFAULT expression can evaluate to NULL");
         UNIT_ASSERT(!fixture.ColumnDesc("/Root/TestTable", "v").GetNotNull());
         fixture.Check("INSERT INTO TestTable (k) VALUES (2) RETURNING k, v;", "[[2;#]]");
+    }
+
+    Y_UNIT_TEST(PublicSetNotNullRejectsOptionalExpressionDefault) {
+        auto appConfig = DefaultExprAppConfig();
+        appConfig.MutableFeatureFlags()->SetEnableSetColumnConstraint(true);
+        TTestFixture fixture(TKikimrSettings(appConfig).SetWithSampleTables(false));
+        fixture.Exec(R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL,
+                v Uint64 DEFAULT CAST("invalid" || CAST(RandomNumber(1) AS String) AS Uint64),
+                other Uint64,
+                PRIMARY KEY (k)
+            );
+        )");
+        fixture.Exec("INSERT INTO TestTable (k, v, other) VALUES (1, 42ul, 1ul);");
+
+        const auto before = fixture.ColumnDesc("/Root/TestTable", "v").GetDefaultFromExpression();
+        const auto response = fixture.SetNotNull({"other", "v"});
+        UNIT_ASSERT(response.ready());
+        UNIT_ASSERT_VALUES_EQUAL_C(response.status(), Ydb::StatusIds::GENERIC_ERROR, response.DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(response.DebugString(), "DEFAULT expression can evaluate to NULL");
+        fixture.CheckColumnType("v", true);
+        fixture.CheckColumnType("other", true);
+        AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "v"), before.GetExprText());
+        fixture.Check("INSERT INTO TestTable (k) VALUES (2) RETURNING k, v, other;", "[[2;#;#]]");
+    }
+
+    Y_UNIT_TEST_QUAD(PublicSetNotNullReportsOutcome, HasNull, Async) {
+        auto appConfig = DefaultExprAppConfig();
+        appConfig.MutableFeatureFlags()->SetEnableSetColumnConstraint(true);
+        TTestFixture fixture(TKikimrSettings(appConfig).SetWithSampleTables(false));
+        fixture.Exec(DefaultExprDDL("v Uint64"));
+        fixture.Exec(HasNull ? "INSERT INTO TestTable (k) VALUES (1);"
+                             : "INSERT INTO TestTable (k, v) VALUES (1, 42ul);");
+
+        const auto response = fixture.SetNotNull({"v"},
+            Async ? Ydb::Operations::OperationParams::ASYNC : Ydb::Operations::OperationParams::SYNC);
+        UNIT_ASSERT(response.ready());
+        UNIT_ASSERT_VALUES_EQUAL_C(response.status(),
+            HasNull ? Ydb::StatusIds::PRECONDITION_FAILED : Ydb::StatusIds::SUCCESS, response.DebugString());
+        fixture.CheckColumnType("v", HasNull);
+        if constexpr (HasNull) {
+            UNIT_ASSERT_STRING_CONTAINS(response.DebugString(), "one or more columns contain NULL values");
+            fixture.Check("INSERT INTO TestTable (k) VALUES (2) RETURNING v;", "[[#]]");
+        } else {
+            fixture.Rejects("INSERT INTO TestTable (k) VALUES (2);", "Missing not null column in input: v");
+        }
+    }
+
+    Y_UNIT_TEST(PublicSetNotNullReportsSchemaRejection) {
+        auto appConfig = DefaultExprAppConfig(TFixtureOptions{.GeneratedStored = true});
+        appConfig.MutableFeatureFlags()->SetEnableSetColumnConstraint(true);
+        TTestFixture fixture(TKikimrSettings(appConfig).SetWithSampleTables(false));
+        fixture.Exec(R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL,
+                v Uint64,
+                g Uint64 GENERATED ALWAYS AS (v) STORED,
+                PRIMARY KEY (k)
+            );
+        )");
+        fixture.Exec("INSERT INTO TestTable (k, v) VALUES (1, 42ul);");
+
+        const auto response = fixture.SetNotNull({"v"});
+        UNIT_ASSERT(response.ready());
+        UNIT_ASSERT_VALUES_EQUAL_C(response.status(), Ydb::StatusIds::PRECONDITION_FAILED, response.DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(response.DebugString(), "it is used by generated column 'g'");
+        fixture.CheckColumnType("v", true);
+        fixture.Check("INSERT INTO TestTable (k) VALUES (2) RETURNING v, g;", "[[#;#]]");
+    }
+
+    Y_UNIT_TEST(PublicSetNotNullKeepsCompatibleExpressionDefault) {
+        auto appConfig = DefaultExprAppConfig();
+        appConfig.MutableFeatureFlags()->SetEnableSetColumnConstraint(true);
+        TTestFixture fixture(TKikimrSettings(appConfig).SetWithSampleTables(false));
+        fixture.Exec(DefaultExprDDL(TStringBuilder() << "`v space` Uint64 DEFAULT " << DefaultExpr));
+        fixture.Exec("INSERT INTO TestTable (k) VALUES (1);");
+
+        const auto response = fixture.SetNotNull({"v space"});
+        UNIT_ASSERT(response.ready());
+        UNIT_ASSERT_VALUES_EQUAL_C(response.status(), Ydb::StatusIds::SUCCESS, response.DebugString());
+        fixture.CheckColumnType("v space", false);
+        fixture.Check("INSERT INTO TestTable (k) VALUES (2) RETURNING `v space`;", "[[42u]]");
+    }
+
+    Y_UNIT_TEST(PublicSetNotNullRejectsConcurrentDefaultChange) {
+        auto appConfig = DefaultExprAppConfig();
+        appConfig.MutableFeatureFlags()->SetEnableSetColumnConstraint(true);
+        TTestFixture fixture(TKikimrSettings(appConfig).SetWithSampleTables(false).SetUseRealThreads(false));
+        fixture.Exec(ValueTableDDL());
+        fixture.Exec("INSERT INTO TestTable (k) VALUES (1);");
+
+        auto& runtime = *fixture.Runner().GetTestServer().GetRuntime();
+        NActors::TBlockEvents<NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction> lock(runtime, [](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            return record.TransactionSize() == 1
+                && record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpCreateLock;
+        });
+        Y_DEFER { lock.Stop().Unblock(); };
+        using TEvRequest = NGRpcService::TGrpcRequestOperationCall<Ydb::Table::AlterTableRequest, Ydb::Table::AlterTableResponse>;
+        auto alter = NRpcService::DoLocalRpc<TEvRequest>(TTestFixture::SetNotNullRequest({"v"}), "/Root", Nothing(),
+            runtime.GetActorSystem(0));
+        runtime.WaitFor("SET NOT NULL lock", [&] { return !lock.empty(); });
+        fixture.Exec(R"(
+            ALTER TABLE TestTable ALTER COLUMN v
+            SET DEFAULT CAST("invalid" || CAST(RandomNumber(1) AS String) AS Uint64);
+        )");
+        lock.Stop().Unblock();
+
+        const auto response = runtime.WaitFuture(alter);
+        UNIT_ASSERT(response.operation().ready());
+        UNIT_ASSERT_VALUES_EQUAL_C(response.operation().status(), Ydb::StatusIds::PRECONDITION_FAILED, response.DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(response.DebugString(), "Table schema changed before acquiring the lock");
+        fixture.CheckColumnType("v", true);
+        UNIT_ASSERT(fixture.ColumnDesc("/Root/TestTable", "v").HasDefaultFromExpression());
+        fixture.Check("INSERT INTO TestTable (k) VALUES (2) RETURNING v;", "[[#]]");
+    }
+
+    Y_UNIT_TEST(BackupCollectionCannotJoinTableDuringSetNotNull) {
+        auto settings = DefaultExprBackupSettings();
+        settings.AppConfig.MutableFeatureFlags()->SetEnableSetColumnConstraint(true);
+        TTestFixture fixture(settings);
+        fixture.Exec(DefaultExprDDL("v Uint64"));
+        fixture.Exec("INSERT INTO TestTable (k, v) VALUES (1, 42ul);");
+
+        auto& runtime = *fixture.Runner().GetTestServer().GetRuntime();
+        NActors::TBlockEvents<TEvDataShard::TEvValidateRowConditionRequest> validation(runtime);
+        Y_DEFER { validation.Stop().Unblock(); };
+        using TEvRequest = NGRpcService::TGrpcRequestOperationCall<Ydb::Table::AlterTableRequest, Ydb::Table::AlterTableResponse>;
+        auto alter = NRpcService::DoLocalRpc<TEvRequest>(TTestFixture::SetNotNullRequest({"v"}), "/Root", Nothing(),
+            runtime.GetActorSystem(0));
+        runtime.WaitFor("SET NOT NULL validation", [&] { return !validation.empty(); });
+        const TString createBackup = "CREATE BACKUP COLLECTION DefaultBackup (TABLE `/Root/TestTable`) WITH (STORAGE = 'cluster');";
+        fixture.Rejects(createBackup, "has been locked by tx");
+        validation.Stop().Unblock();
+
+        const auto response = runtime.WaitFuture(alter);
+        UNIT_ASSERT_VALUES_EQUAL_C(response.operation().status(), Ydb::StatusIds::SUCCESS, response.DebugString());
+        fixture.CheckColumnType("v", false);
+        fixture.Exec(createBackup);
     }
 
     Y_UNIT_TEST(SetAndDropNotNullKeepExpressionDefault) {

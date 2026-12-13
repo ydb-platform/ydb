@@ -225,10 +225,24 @@ public:
             auto statusCode = TranslateStatusCode(record.GetStatus());
 
             if (statusCode != Ydb::StatusIds::SUCCESS) {
+                operationInfo.AddIssue(record.GetReason());
                 shouldForget = true;
             }
 
             ReplyOnCreation(operationInfo, statusCode);
+        };
+
+        auto recordSchemeFailure = [&]() {
+            if (TranslateStatusCode(record.GetStatus()) == Ydb::StatusIds::SUCCESS) {
+                return false;
+            }
+            if (!operationInfo.SchemaFailure) {
+                operationInfo.SchemaFailure = record.GetReason().empty()
+                    ? NKikimrScheme::EStatus_Name(record.GetStatus()) : record.GetReason();
+            }
+            operationInfo.ValidationFailed = true;
+            Self->PersistSetColumnConstraintValidationFailedValue(db, operationInfo);
+            return true;
         };
 
         // Most modifications of the main table are forbidden while SetColumnConstraint
@@ -278,6 +292,8 @@ public:
                     operationInfo.LockNullWritesTxId = InvalidTxId;
                     Self->PersistSetColumnConstraintResetSubState(db, operationInfo);
                     waitingForDependency = true;
+                } else if (recordSchemeFailure()) {
+                    ChangeState(BuildId, TSetColumnConstraintOperationInfo::EOperationState::Unlocking);
                 } else {
                     operationInfo.LockNullWritesTxStatus = record.GetStatus();
                     Self->PersistSetColumnConstraintLockNullWritesTxStatus(db, operationInfo);
@@ -292,6 +308,7 @@ public:
                     Self->PersistSetColumnConstraintResetSubState(db, operationInfo);
                     waitingForDependency = true;
                 } else {
+                    recordSchemeFailure();
                     operationInfo.UnlockNullWritesTxStatus = record.GetStatus();
                     Self->PersistSetColumnConstraintUnlockNullWritesTxStatus(db, operationInfo);
                 }
@@ -305,6 +322,7 @@ public:
                     Self->PersistSetColumnConstraintResetSubState(db, operationInfo);
                     waitingForDependency = true;
                 } else {
+                    recordSchemeFailure();
                     operationInfo.UnlockTxStatus = record.GetStatus();
                     Self->PersistSetColumnConstraintUnlockTxStatus(db, operationInfo);
                 }
@@ -818,7 +836,13 @@ public:
                 if (operationInfo.LockTxId == InvalidTxId) {
                     AllocateTxId(BuildId);
                 } else if (operationInfo.LockTxStatus == NKikimrScheme::StatusSuccess) {
-                    Send(Self->SelfId(), LockPropose(Self, operationInfo, operationInfo.LockTxId, TPath::Init(operationInfo.TablePathId, Self)), 0, ui64(BuildId));
+                    auto propose = LockPropose(Self, operationInfo, operationInfo.LockTxId, TPath::Init(operationInfo.TablePathId, Self));
+                    if (operationInfo.ExpectedSchemaVersion) {
+                        auto* lock = propose->Record.MutableTransaction(0)->MutableLockConfig();
+                        lock->SetExpectedLocalPathId(operationInfo.TablePathId.LocalPathId);
+                        lock->SetExpectedSchemaVersion(operationInfo.ExpectedSchemaVersion);
+                    }
+                    Send(Self->SelfId(), std::move(propose), 0, ui64(BuildId));
                 } else if (!operationInfo.LockTxDone) {
                     Send(Self->SelfId(), MakeHolder<TEvSchemeShard::TEvNotifyTxCompletion>(ui64(operationInfo.LockTxId)));
                 } else {

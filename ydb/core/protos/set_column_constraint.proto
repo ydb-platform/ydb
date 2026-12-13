@@ -3,6 +3,7 @@ import "ydb/public/api/protos/ydb_operation.proto";
 import "ydb/public/api/protos/ydb_status_codes.proto";
 import "ydb/public/api/protos/ydb_table.proto";
 import "google/protobuf/timestamp.proto";
+import "ydb/core/scheme/protos/pathid.proto";
 
 package NKikimrSetColumnConstraint;
 option java_package = "ru.yandex.kikimr.proto";
@@ -17,6 +18,9 @@ enum EValidateStatus {
 message TSetColumnConstraintSettings {
     optional string TablePath = 1;
     repeated string NotNullColumns = 2;
+    // The table schema whose defaults were checked before the operation was submitted.
+    optional NKikimrProto.TPathID ExpectedTableId = 3;
+    optional uint64 ExpectedSchemaVersion = 4;
 }
 
 message TSetColumnConstraint {

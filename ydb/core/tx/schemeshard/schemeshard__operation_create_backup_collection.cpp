@@ -169,6 +169,14 @@ public:
             return result;
         }
 
+        for (const auto& entry : desc.GetExplicitEntryList().GetEntries()) {
+            const auto path = TPath::Resolve(entry.GetPath(), context.SS);
+            if (path.IsResolved() && path->IsTable() && !context.SS->CheckLocks(path.Base()->PathId, InvalidTxId, errStr)) {
+                result->SetError(NKikimrScheme::StatusMultipleModifications, errStr);
+                return result;
+            }
+        }
+
         // Track memory and database changes for proper abort handling
         auto guard = context.DbGuard();
         TPathId allocatedPathId = context.SS->AllocatePathId();

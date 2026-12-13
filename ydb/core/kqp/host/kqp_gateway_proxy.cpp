@@ -1309,7 +1309,7 @@ public:
         return tablePromise.GetFuture();
     }
 
-    TFuture<TGenericResult> PrepareAlterTable(const TString&, NKikimrKqp::TKqpAlterTableRequest&& req,
+    TFuture<TGenericResult> PrepareAlterTable(const TString& cluster, NKikimrKqp::TKqpAlterTableRequest&& req,
         const TMaybe<TString>&, ui64 flags, NKikimrIndexBuilder::TIndexBuildSettings&& buildSettings)
     {
         YQL_ENSURE(SessionCtx->Query().PreparingQuery);
@@ -1418,6 +1418,11 @@ public:
                 tablePromise.SetValue(errResult);
                 return tablePromise.GetFuture();
             }
+
+            const auto& metadata = *SessionCtx->Tables().GetTable(cluster, req.path()).Metadata;
+            setColumnConstraintOp->MutableExpectedTableId()->SetOwnerId(metadata.PathId.OwnerId());
+            setColumnConstraintOp->MutableExpectedTableId()->SetLocalId(metadata.PathId.TableId());
+            setColumnConstraintOp->SetExpectedSchemaVersion(metadata.SchemaVersion);
 
             TGenericResult result;
             result.SetSuccess();

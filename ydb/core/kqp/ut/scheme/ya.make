@@ -48,6 +48,7 @@ PEERDIR(
     ydb/library/yql/udfs/common/roaring
     ydb/services/workload_manager/ut/common
     ydb/core/tx/columnshard/hooks/testing
+    ydb/public/api/grpc
     ydb/public/sdk/cpp/src/client/arrow
     ydb/public/sdk/cpp/src/client/draft
     ydb/public/sdk/cpp/src/client/topic

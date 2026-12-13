@@ -447,9 +447,7 @@ private:
                     }
 
                     const auto& indexInfo = Self->Indexes.at(childPathId);
-                    if (indexInfo->State != NKikimrSchemeOp::EIndexStateReady
-                        || Self->IsActiveIndexRebuildReplacement(*childPath.Base()))
-                    {
+                    if (indexInfo->State != NKikimrSchemeOp::EIndexStateReady || Self->IsActiveIndexRebuildReplacement(*childPath.Base())) {
                         continue;
                     }
 
@@ -1020,9 +1018,7 @@ private:
             auto& planned = plannedByTable[itemIdx];
             for (const auto& [indexName, indexPathId] : snapshot.Base()->GetChildren()) {
                 const auto indexPath = snapshot.Child(indexName);
-                if (indexPath.IsDeleted() || !indexPath.IsTableIndex()
-                    || indexPath.IsTableIndex(NKikimrSchemeOp::EIndexTypeGlobalAsync))
-                {
+                if (indexPath.IsDeleted() || !indexPath.IsTableIndex() || indexPath.IsTableIndex(NKikimrSchemeOp::EIndexTypeGlobalAsync)) {
                     continue;
                 }
 

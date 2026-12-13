@@ -2141,8 +2141,7 @@ namespace {
             TBlockEvents<TEvDataShard::TEvBuildIndexCreateRequest> backfill(runtime);
             TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> moveIndex(runtime, [](const auto& ev) {
                 const auto& record = ev->Get()->Record;
-                return record.TransactionSize() && record.GetTransaction(0).GetInternal()
-                    && record.GetTransaction(0).HasMoveIndex();
+                return record.TransactionSize() && record.GetTransaction(0).GetInternal() && record.GetTransaction(0).HasMoveIndex();
             });
 
             const ui64 rebuildId = ++txId;

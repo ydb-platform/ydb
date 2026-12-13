@@ -891,9 +891,7 @@ void TPathDescriber::DescribeTable(const TActorContext& ctx, TPathId pathId, TPa
 
         switch (childPath->PathType) {
         case NKikimrSchemeOp::EPathTypeTableIndex:
-            if (Params.GetOptions().GetOmitIndexRebuildReplacements()
-                && Self->IsActiveIndexRebuildReplacement(*childPath))
-            {
+            if (Params.GetOptions().GetOmitIndexRebuildReplacements() && Self->IsActiveIndexRebuildReplacement(*childPath)) {
                 break;
             }
             Self->DescribeTableIndex(
@@ -1946,10 +1944,8 @@ bool TSchemeShard::IsActiveIndexRebuildReplacement(const TPathElement& indexPath
     }
 
     const auto* build = IndexBuilds.FindPtr(*buildId);
-    return build && (*build)->IsGlobalSyncRebuild()
-        && (*build)->InitiateTxId == indexPath.CreateTxId
-        && (*build)->TablePathId == indexPath.ParentPathId
-        && (*build)->RebuildIndexName == indexPath.Name;
+    return build && (*build)->IsGlobalSyncRebuild() && (*build)->InitiateTxId == indexPath.CreateTxId
+        && (*build)->TablePathId == indexPath.ParentPathId && (*build)->RebuildIndexName == indexPath.Name;
 }
 
 void TSchemeShard::DescribeTableIndex(const TPathId& pathId, const TString& name,
@@ -1987,10 +1983,8 @@ void TSchemeShard::DescribeTableIndex(const TPathId& pathId, const TString& name
     Y_ABORT_UNLESS(indexPathPtr);
     const auto& indexPath = *indexPathPtr->Get();
 
-    if (indexInfo->Type == NKikimrSchemeOp::EIndexTypeGlobal
-        && indexInfo->State == NKikimrSchemeOp::EIndexStateReady
-        && IsActiveIndexRebuildReplacement(indexPath))
-    {
+    if (indexInfo->Type == NKikimrSchemeOp::EIndexTypeGlobal && indexInfo->State == NKikimrSchemeOp::EIndexStateReady
+        && IsActiveIndexRebuildReplacement(indexPath)) {
         // MoveIndex can publish the persisted Ready state under the original name.
         entry.SetState(NKikimrSchemeOp::EIndexStateWriteOnly);
     }

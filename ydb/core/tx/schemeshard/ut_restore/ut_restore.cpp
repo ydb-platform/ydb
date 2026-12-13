@@ -4416,21 +4416,35 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         };
     }
 
+    Y_UNIT_TEST(ColumnExpressionValidationRejectsDisallowedDefault) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true));
+        runtime.GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
+        TPortManager ports;
+        const auto port = ports.GetPort();
+        TS3Mock s3(ColumnExpressionBackup("fallback", /*withVirtual=*/false,
+            "IF(CurrentLanguageVersion() = '', 42ul, RandomNumber(1) * 0ul + 42ul)"), TS3Mock::TSettings(port));
+        UNIT_ASSERT(s3.Start());
+
+        constexpr ui64 importId = 100;
+        TestImport(runtime, importId, "/MyRoot", Sprintf(ImportTableRequest().c_str(), port));
+        env.TestWaitNotification(runtime, importId);
+        UNIT_ASSERT_STRING_CONTAINS(ImportIssues(runtime, importId, Ydb::StatusIds::CANCELLED), "uses CurrentLanguageVersion");
+    }
+
     Y_UNIT_TEST_TWIN(ColumnExpressionValidationRetriesAfterUnavailable, CancelBeforeRetry) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true));
         runtime.GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
         TPortManager ports;
         const auto port = ports.GetPort();
-        const TString storedDefault = "IF(CurrentLanguageVersion() = '', 42ul, RandomNumber(1) * 0ul + 42ul)";
-        TS3Mock s3(ColumnExpressionBackup("fallback", /*withVirtual=*/false, storedDefault), TS3Mock::TSettings(port));
+        TS3Mock s3(ColumnExpressionBackup(), TS3Mock::TSettings(port));
         UNIT_ASSERT(s3.Start());
 
         NActors::TBlockEvents<NKqp::NPrivateEvents::TEvValidateColumnExpressionsRequest> requests(runtime);
         constexpr ui64 importId = 100;
         TestImport(runtime, importId, "/MyRoot", Sprintf(ImportTableRequest().c_str(), port));
         runtime.WaitFor("column expression validation started", [&] { return !requests.empty(); });
-        UNIT_ASSERT(requests.front()->Get()->Record.GetValidateStoredDefaults());
         const auto validator = requests.front()->Sender;
         requests.clear();
         if constexpr (!CancelBeforeRetry) {
@@ -4463,7 +4477,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         TestGetImport(runtime, importId, "/MyRoot", Ydb::StatusIds::SUCCESS);
         const auto table = DescribePath(runtime, "/MyRoot/Table");
         UNIT_ASSERT_VALUES_EQUAL(table.GetPathDescription().GetTable().GetColumns(1)
-            .GetDefaultFromExpression().GetExprText(), storedDefault);
+            .GetDefaultFromExpression().GetExprText(), "RandomNumber(1) * 0ul + 42ul");
     }
 
     Y_UNIT_TEST(ColumnExpressionSchemaCommitSizeLimit) {

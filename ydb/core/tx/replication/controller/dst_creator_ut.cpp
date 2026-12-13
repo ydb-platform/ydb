@@ -743,11 +743,11 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         auto source = MakeTableDescription(TTestTableDescription{
             .Name = "Table",
             .KeyColumns = {"key"},
-            .Columns = {{.Name = "key", .Type = "Uint32"}, {.Name = "value", .Type = "String"}},
+            .Columns = {{.Name = "key", .Type = "Uint32"}, {.Name = "value", .Type = "Uint64"}},
             .ReplicationConfig = Nothing(),
         });
         auto* expression = source->MutableColumns(1)->MutableDefaultFromExpression();
-        expression->SetExprText("CurrentLanguageVersion() || CAST(RandomNumber(1) * 0ul AS String)");
+        expression->SetExprText("RandomNumber(1)");
         expression->SetExprTextVersion(1);
         expression->SetStored(true);
         expression->SetWritable(true);
@@ -772,7 +772,6 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             describes.Stop().Unblock();
 
             runtime.WaitFor("column expression validation started", [&] { return !requests.empty(); });
-            UNIT_ASSERT(requests.front()->Get()->Record.GetValidateStoredDefaults());
             const auto validator = requests.front()->Sender;
             requests.Stop();
             requests.clear();

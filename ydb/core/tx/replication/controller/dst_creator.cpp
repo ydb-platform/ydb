@@ -370,8 +370,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         }
 
         PendingTableScheme = std::move(scheme);
-        ColumnExpressionValidator = Register(NKqp::CreateColumnExpressionValidator(SelfId(), Database, std::move(schema),
-            /*validateStoredDefaults=*/true));
+        ColumnExpressionValidator = Register(NKqp::CreateColumnExpressionValidator(SelfId(), Database, std::move(schema)));
         Become(&TThis::StateValidateColumnExpressions);
     }
 

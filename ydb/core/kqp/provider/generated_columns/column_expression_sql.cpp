@@ -525,7 +525,7 @@ TExprNode::TPtr CompileSqlV1(const TString& sqlText, TExprContext& ctx,
         NKikimr::NKqp::MakeKqpSqlV1Translator(sql.IsAmbiguityError, /*enableRemoteEmbedderAlias=*/false),
         nullptr);
 
-    const TMaybe<ui64> maxTokens = sql.EnforceMemoryBudget ? Just(ctx.NodesAllocationLimit) : Nothing();
+    const auto maxTokens = sql.EnforceMemoryBudget ? TMaybe<ui64>(ctx.NodesAllocationLimit) : Nothing();
     if (generatedBody && sql.CheckStandaloneGeneratedExpression) {
         // Check the raw body before wrapping it. In the generated SELECT envelope a
         // standalone comma would otherwise turn multiple expressions into a tuple.

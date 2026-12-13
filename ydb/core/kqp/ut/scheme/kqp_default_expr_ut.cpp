@@ -1057,7 +1057,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         UNIT_ASSERT_VALUES_EQUAL_C(accepted->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, accepted->Get()->Record.GetError());
         const auto& validated = accepted->Get()->Record.GetSchema();
         UNIT_ASSERT_VALUES_EQUAL(validated.ColumnsSize(), wide.ColumnsSize());
-        for (int i = 2; i < validated.ColumnsSize(); i += 2) {
+        for (size_t i = 2; i < validated.ColumnsSize(); i += 2) {
             const auto& expression = validated.GetColumns(i).GetDefaultFromExpression();
             UNIT_ASSERT_VALUES_EQUAL(expression.DependencyColumnNamesSize(), 1);
             UNIT_ASSERT_VALUES_EQUAL(expression.GetDependencyColumnNames(0), "key");

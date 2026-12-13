@@ -1155,8 +1155,7 @@ TDBGFlushResponse TDirectBlockGroup::HandleSyncWithPBufferResponse(
 
     TDBGFlushResponse result;
 
-    if (response.GetStatus() ==
-        NKikimrBlobStorage::NDDisk::TReplyStatus::BUSY)
+    if (response.GetStatus() == NKikimrBlobStorage::NDDisk::TReplyStatus::BUSY)
     {
         result.Errors.assign(
             segmentCount,

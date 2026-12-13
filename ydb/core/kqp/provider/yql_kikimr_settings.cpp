@@ -458,6 +458,20 @@ bool TKikimrConfiguration::GetEnableNarrowWindowAggregateInput() const {
     return EnableNarrowWindowAggregateInput.Get().GetOrElse(TTableServiceConfig::GetEnableNarrowWindowAggregateInput());
 }
 
+TStringBuf TKikimrConfiguration::GetColumnExpressionConfigError(bool writable) const {
+    if (writable) {
+        if (!FeatureFlags.GetEnableDefaultFromExpression()) {
+            return "DEFAULT expressions are disabled";
+        }
+        if (!GetEnableIndexStreamWrite() || !GetEnableCompileTimeDefaults()) {
+            return "DEFAULT expressions require EnableIndexStreamWrite and EnableCompileTimeDefaults";
+        }
+    } else if (!GetEnableIndexStreamWrite()) {
+        return "Generated columns require EnableIndexStreamWrite";
+    }
+    return {};
+}
+
 bool TKikimrConfiguration::GetEnableCsWriteAffinity() const {
     return EnableCsWriteAffinity.Get().GetOrElse(false);
 }

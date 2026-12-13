@@ -22,6 +22,7 @@ PEERDIR(
     ydb/core/kqp/host
     ydb/core/kqp/provider/generated_columns
     ydb/core/kqp/tracing
+    ydb/core/mind
     ydb/core/path_aliasing
     ydb/core/scheme
     ydb/core/ydb_convert

@@ -873,12 +873,8 @@ namespace {
     }
 
     bool CheckDefaultExpressionEnabled(const TKikimrConfiguration& config, TPositionHandle pos, TStringBuf columnName, TExprContext& ctx) {
-        TStringBuf reason;
-        if (!config.FeatureFlags.GetEnableDefaultFromExpression()) {
-            reason = "DEFAULT expressions are disabled";
-        } else if (!config.GetEnableIndexStreamWrite() || !config.GetEnableCompileTimeDefaults()) {
-            reason = "DEFAULT expressions require EnableIndexStreamWrite and EnableCompileTimeDefaults";
-        } else {
+        const auto reason = config.GetColumnExpressionConfigError(/*writable=*/true);
+        if (reason.empty()) {
             return true;
         }
 
@@ -907,9 +903,11 @@ namespace {
             return IGraphTransformer::TStatus::Ok;
         }
 
-        if (!generatedColumns.empty() && !sessionCtx.Config().GetEnableIndexStreamWrite()) {
-            ctx.AddError(TIssue(ctx.GetPosition(create.Pos()), "Generated columns require EnableIndexStreamWrite"));
-            return IGraphTransformer::TStatus::Error;
+        if (!generatedColumns.empty()) {
+            if (const auto reason = sessionCtx.Config().GetColumnExpressionConfigError(/*writable=*/false); !reason.empty()) {
+                ctx.AddError(TIssue(ctx.GetPosition(create.Pos()), reason));
+                return IGraphTransformer::TStatus::Error;
+            }
         }
 
         THashSet<TString> keyColumns(meta.KeyColumnNames.begin(), meta.KeyColumnNames.end());

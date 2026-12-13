@@ -3,6 +3,7 @@
 #include <ydb/core/base/statestorage_impl.h>
 #include <ydb/core/kqp/common/compilation/column_expressions.h>
 #include <ydb/core/kqp/common/simple/services.h>
+#include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/library/actors/interconnect/interconnect.h>
@@ -94,7 +95,7 @@ public:
         Runtime.Send(new IEventHandle(Validator, lookup, reply.Release()));
     }
 
-    void ReplyFromOneBoardReplica(TActorId lookup, const TActorId& compiler, bool silentReplicas) {
+    void ReplyFromBoardReplicas(TActorId lookup, const TVector<TActorId>& compilers, bool silentReplicas = false) {
         const TVector<TActorId> replicas{Runtime.AllocateEdgeActor(), Runtime.AllocateEdgeActor(), Runtime.AllocateEdgeActor()};
         auto resolved = MakeHolder<TEvStateStorage::TEvResolveReplicasList>();
         resolved->ClusterStateGeneration = 1;
@@ -102,10 +103,11 @@ public:
         resolved->ReplicaGroups.push_back({replicas, false, ERingGroupState::PRIMARY});
         Runtime.Send(new IEventHandle(lookup, BoardProxy, resolved.Release()));
 
-        for (const auto& replica : replicas) {
+        for (size_t i = 0; i < replicas.size(); ++i) {
+            const auto& replica = replicas[i];
             const auto request = Runtime.GrabEdgeEvent<TEvStateStorage::TEvReplicaBoardLookup>(replica, TDuration::Seconds(1));
             UNIT_ASSERT(request);
-            const bool hasCompiler = replica == replicas.front();
+            const bool hasCompiler = i < compilers.size();
             if (!hasCompiler && silentReplicas) {
                 continue;
             }
@@ -113,7 +115,7 @@ public:
             auto reply = MakeHolder<TEvStateStorage::TEvReplicaBoardInfo>(
                 record.GetPath(), !hasCompiler, record.GetClusterStateGeneration(), record.GetClusterStateGuid());
             if (hasCompiler) {
-                NActors::ActorIdToProto(compiler, reply->Record.AddInfo()->MutableOwner());
+                NActors::ActorIdToProto(compilers[i], reply->Record.AddInfo()->MutableOwner());
             }
             Runtime.Send(new IEventHandle(lookup, replica, reply.Release(), 0, request->Cookie));
         }
@@ -122,6 +124,9 @@ public:
     void ReplyToValidation(const IEventHandle& request, Ydb::StatusIds::StatusCode status) {
         auto reply = MakeHolder<TResponse>();
         reply->Record.SetStatus(status);
+        if (status == Ydb::StatusIds::SUCCESS) {
+            reply->Record.MutableResult();
+        }
         Runtime.Send(new IEventHandle(Validator, request.GetRecipientRewrite(), reply.Release(), 0, request.Cookie));
     }
 
@@ -144,11 +149,11 @@ void CheckSingleBoardReplicaFallback(bool silentReplicas) {
     const auto compiler = test.RegisterCompiler(1);
     const TString computeDatabase = "/Root/compute";
     const auto primary = test.ResolveDiscovery(computeDatabase);
-    test.ReplyFromOneBoardReplica(primary, compiler, silentReplicas);
+    test.ReplyFromBoardReplicas(primary, {compiler}, silentReplicas);
 
     const auto fallback = test.ResolveDiscovery(computeDatabase);
     UNIT_ASSERT_UNEQUAL(fallback, primary);
-    test.ReplyFromOneBoardReplica(fallback, compiler, silentReplicas);
+    test.ReplyFromBoardReplicas(fallback, {compiler}, silentReplicas);
 
     const auto request = test.Runtime.GrabEdgeEvent<TRequest>(compiler, TDuration::Seconds(2));
     UNIT_ASSERT(request);
@@ -164,6 +169,45 @@ Y_UNIT_TEST_SUITE(ColumnExpressionValidation) {
 
     Y_UNIT_TEST(UsesSingleBoardReplicaAfterLookupTimeout) {
         CheckSingleBoardReplicaFallback(/*silentReplicas=*/true);
+    }
+
+    Y_UNIT_TEST(CollectsSlowerBoardRepliesAfterExhaustingCandidates) {
+        TValidationTest test(3, "/Root/serverless");
+        const auto busy = test.RegisterCompiler(1);
+        const auto healthy = test.RegisterCompiler(2);
+        const TString computeDatabase = "/Root/compute";
+        const TVector<TActorId> compilers{busy, busy, healthy};
+        test.ReplyFromBoardReplicas(test.ResolveDiscovery(computeDatabase), compilers);
+
+        const auto first = test.Runtime.GrabEdgeEvent<TRequest>(busy, TDuration::Seconds(2));
+        UNIT_ASSERT(first);
+        UNIT_ASSERT_VALUES_EQUAL(first->Get()->Record.GetExpectedComputeDatabase(), computeDatabase);
+        test.ReplyToValidation(*first, Ydb::StatusIds::OVERLOADED);
+
+        test.ReplyFromBoardReplicas(test.ResolveDiscovery(computeDatabase), compilers);
+        const auto next = test.Runtime.GrabEdgeEvent<TRequest>(healthy, TDuration::Seconds(15));
+        UNIT_ASSERT(next);
+        UNIT_ASSERT_VALUES_EQUAL(next->Get()->Record.GetExpectedComputeDatabase(), computeDatabase);
+        test.ReplyToValidation(*next, Ydb::StatusIds::SUCCESS);
+        test.CheckSuccess();
+    }
+
+    Y_UNIT_TEST(ValidationRequestOmitsLiteralDefaults) {
+        NKikimrSchemeOp::TTableDescription schema;
+        auto& literal = *schema.AddColumns();
+        literal.SetName("value");
+        literal.SetType("String");
+        literal.MutableDefaultFromLiteral()->mutable_value()->set_bytes_value(TString(256 * 1024, 'x'));
+        auto& column = *schema.AddColumns();
+        column.SetName("generated");
+        column.SetType("Uint64");
+        column.MutableDefaultFromExpression()->SetExprText("Length(value)");
+
+        TRequest request(schema);
+        UNIT_ASSERT_VALUES_EQUAL(request.Record.GetInput().ColumnsSize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(request.Record.GetInput().GetColumns(0).GetType(), "String");
+        UNIT_ASSERT_VALUES_EQUAL(request.Record.GetInput().GetColumns(1).GetExpression().GetSql().GetText(), "Length(value)");
+        UNIT_ASSERT(request.Record.ByteSizeLong() < 1024);
     }
 
     Y_UNIT_TEST(RetriesLocalAfterDiscoveryTimeout) {

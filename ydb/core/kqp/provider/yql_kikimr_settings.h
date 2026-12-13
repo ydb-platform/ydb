@@ -263,6 +263,8 @@ struct TKikimrConfiguration : public NCommon::TDispatcherAndSettings<TKikimrSett
 
     NKikimrConfig::TFeatureFlags FeatureFlags;
 
+    TStringBuf GetColumnExpressionConfigError(bool writable) const;
+
     NYql::EBackportCompatibleFeaturesMode GetYqlBackportMode() const;
     NSQLTranslation::EBindingsMode GetYqlBindingsMode() const;
     NDq::EHashShuffleFuncType GetDqDefaultHashShuffleFuncType() const;

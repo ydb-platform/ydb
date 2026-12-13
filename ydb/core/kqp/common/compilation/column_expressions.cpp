@@ -4,6 +4,7 @@
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/statestorage.h>
 #include <ydb/core/kqp/common/simple/services.h>
+#include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
@@ -21,12 +22,34 @@ constexpr auto ValidationTimeout = TDuration::Minutes(1);
 constexpr auto DiscoveryTimeout = TDuration::Seconds(10);
 constexpr auto MaxCandidateWait = TDuration::Seconds(10);
 
+NKikimrKqp::TColumnExpressionValidationInput MakeValidationInput(const NKikimrSchemeOp::TTableDescription& schema) {
+    NKikimrKqp::TColumnExpressionValidationInput input;
+    input.MutableColumns()->Reserve(schema.ColumnsSize());
+    for (const auto& source : schema.GetColumns()) {
+        auto& column = *input.AddColumns();
+        column.SetName(source.GetName());
+        column.SetType(source.GetType());
+        column.SetNotNull(source.GetNotNull());
+        if (source.HasTypeInfo()) {
+            column.MutableTypeInfo()->CopyFrom(source.GetTypeInfo());
+        }
+        if (source.HasDefaultFromExpression()) {
+            const auto& definition = source.GetDefaultFromExpression();
+            auto& expression = *column.MutableExpression();
+            expression.SetWritable(definition.GetWritable());
+            expression.MutableSql()->SetText(definition.GetExprText());
+            expression.MutableSql()->SetVersion(definition.GetExprTextVersion());
+        }
+    }
+    return input;
+}
+
 class TColumnExpressionValidator : public TActorBootstrapped<TColumnExpressionValidator> {
 public:
-    TColumnExpressionValidator(TActorId replyTo, TString database, NKikimrSchemeOp::TTableDescription schema)
+    TColumnExpressionValidator(TActorId replyTo, TString database, const NKikimrSchemeOp::TTableDescription& schema)
         : ReplyTo(replyTo)
         , Database(std::move(database))
-        , Schema(std::move(schema))
+        , Input(MakeValidationInput(schema))
     {}
 
     void Bootstrap() {
@@ -84,7 +107,7 @@ private:
         Candidates.pop_back();
         OutstandingAttempts.emplace(Attempt, nodeId);
 
-        auto request = MakeHolder<TEvValidateColumnExpressionsRequest>(Schema, Deadline);
+        auto request = MakeHolder<TEvValidateColumnExpressionsRequest>(Input, Deadline);
         NActors::ActorIdToProto(ReplyTo, request->Record.MutableOwner());
         if (ComputeDatabase && (!PreferLocal || nodeId != SelfId().NodeId())) {
             request->Record.SetExpectedComputeDatabase(ComputeDatabase);
@@ -145,10 +168,8 @@ private:
             return RetryBoardLookup();
         }
 
-        if (LookupMode == EBoardLookupMode::Second) {
-            ComputeDatabase.clear();
-        }
-        LookupMode = EBoardLookupMode::Second;
+        // If the fast lookup's candidates fail, give slower board replies time in the next round.
+        LookupMode = LookupMode == EBoardLookupMode::Second ? EBoardLookupMode::SecondWithAllReplies : EBoardLookupMode::Second;
         THashSet<ui32> nodes;
         for (const auto& [owner, entry] : ev->Get()->InfoEntries) {
             if (!entry.Dropped && (!PreferLocal || owner.NodeId() != SelfId().NodeId())) {
@@ -193,8 +214,11 @@ private:
             return;
         }
 
-        const auto status = ev->Get()->Record.GetStatus();
-        if (status == Ydb::StatusIds::UNAVAILABLE || status == Ydb::StatusIds::OVERLOADED) {
+        const auto& record = ev->Get()->Record;
+        const auto status = record.GetStatus();
+        if (status == Ydb::StatusIds::UNAVAILABLE || status == Ydb::StatusIds::OVERLOADED
+            || (status == Ydb::StatusIds::SUCCESS && !record.HasResult()))
+        {
             if (ev->Cookie == Attempt) {
                 TryNextCandidate();
             }
@@ -216,7 +240,7 @@ private:
     void RetryBoardLookup() {
         // Keep the normal lookup budget and local retry before trying a single replica.
         // Return to Second when First fails so a stale replica cannot mask other candidates.
-        LookupMode = LookupMode == EBoardLookupMode::Second ? EBoardLookupMode::First : EBoardLookupMode::Second;
+        LookupMode = LookupMode == EBoardLookupMode::First ? EBoardLookupMode::Second : EBoardLookupMode::First;
         TryNextCandidate();
     }
 
@@ -232,7 +256,7 @@ private:
 
     const TActorId ReplyTo;
     const TString Database;
-    const NKikimrSchemeOp::TTableDescription Schema;
+    const NKikimrKqp::TColumnExpressionValidationInput Input;
     TInstant Deadline;
     bool PreferLocal = false;
     bool DiscoveryTried = false;
@@ -246,8 +270,32 @@ private:
 
 } // namespace
 
-IActor* CreateColumnExpressionValidator(TActorId replyTo, TString database, NKikimrSchemeOp::TTableDescription schema) {
-    return new TColumnExpressionValidator(replyTo, std::move(database), std::move(schema));
+NPrivateEvents::TEvValidateColumnExpressionsRequest::TEvValidateColumnExpressionsRequest(
+    const NKikimrSchemeOp::TTableDescription& schema, TInstant deadline)
+{
+    *Record.MutableInput() = MakeValidationInput(schema);
+    Record.SetDeadlineMicros(deadline.MicroSeconds());
+}
+
+NPrivateEvents::TEvValidateColumnExpressionsRequest::TEvValidateColumnExpressionsRequest(
+    const NKikimrKqp::TColumnExpressionValidationInput& input, TInstant deadline)
+{
+    Record.MutableInput()->CopyFrom(input);
+    Record.SetDeadlineMicros(deadline.MicroSeconds());
+}
+
+IActor* CreateColumnExpressionValidator(TActorId replyTo, TString database, const NKikimrSchemeOp::TTableDescription& schema) {
+    return new TColumnExpressionValidator(replyTo, std::move(database), schema);
+}
+
+NKikimrSchemeOp::TTableDescription MakeValidatedColumnDependencies(const NKikimrKqp::TColumnExpressionValidationResult& result) {
+    NKikimrSchemeOp::TTableDescription dependencies;
+    for (const auto& column : result.GetColumns()) {
+        auto& validated = *dependencies.AddColumns();
+        validated.SetName(column.GetName());
+        validated.MutableDefaultFromExpression()->MutableDependencyColumnNames()->CopyFrom(column.GetDependencies());
+    }
+    return dependencies;
 }
 
 } // namespace NKikimr::NKqp

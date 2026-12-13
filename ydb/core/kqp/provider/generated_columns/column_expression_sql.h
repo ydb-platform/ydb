@@ -13,6 +13,7 @@ struct TColumnExpressionSql {
     IModuleResolver::TPtr Modules;
     // Schema requests supply standalone text without the surrounding CREATE grammar.
     bool CheckStandaloneGeneratedExpression = false;
+    bool EnforceMemoryBudget = false;
 };
 
 } // namespace NYql

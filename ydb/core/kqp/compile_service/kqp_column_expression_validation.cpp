@@ -29,7 +29,7 @@ using namespace NYql;
 
 constexpr char ValidationTimeout[] = "KQP column expression validation timed out";
 
-const TTypeAnnotationNode* MakeColumnType(const NKikimrSchemeOp::TColumnDescription& column,
+const TTypeAnnotationNode* MakeColumnType(const NKikimrKqp::TColumnExpressionValidationInput::TColumn& column,
     const NScheme::TTypeInfo& typeInfo, TExprContext& ctx)
 {
     const TTypeAnnotationNode* type = nullptr;
@@ -55,11 +55,13 @@ struct TRowColumnTypes {
     THashSet<TString> GeneratedColumnNames;
 };
 
-TString CollectRowColumnTypes(const NKikimrSchemeOp::TTableDescription& schema, TExprContext& ctx, TRowColumnTypes& result) {
+TString CollectRowColumnTypes(const NKikimrKqp::TColumnExpressionValidationInput& input, const TKikimrConfiguration& config,
+    TExprContext& ctx, TRowColumnTypes& result)
+{
     const auto* typeRegistry = AppData()->TypeRegistry;
     THashSet<TString> columnNames;
 
-    for (const auto& column : schema.GetColumns()) {
+    for (const auto& column : input.GetColumns()) {
         const auto& name = column.GetName();
         if (!columnNames.insert(name).second) {
             return "Duplicate column: " + name;
@@ -73,9 +75,16 @@ TString CollectRowColumnTypes(const NKikimrSchemeOp::TTableDescription& schema, 
         }
 
         result.Items.push_back(ctx.MakeType<TItemExprType>(name, MakeColumnType(column, typeInfo, ctx)));
-        if (column.HasDefaultFromExpression()) {
+        if (column.HasExpression()) {
+            const auto& expression = column.GetExpression();
+            if (!expression.HasSql()) {
+                return "Unsupported expression format for column: " + name;
+            }
+            if (const auto reason = config.GetColumnExpressionConfigError(expression.GetWritable()); !reason.empty()) {
+                return TStringBuilder() << reason << ". Column: " << name;
+            }
             result.ExpressionColumnIndices.push_back(result.Items.size() - 1);
-            if (!column.GetDefaultFromExpression().GetWritable()) {
+            if (!expression.GetWritable()) {
                 result.GeneratedColumnNames.insert(name);
             }
         }
@@ -102,13 +111,15 @@ TIntrusivePtr<TTypeAnnotationContext> MakeValidationTypeContext(
     return types;
 }
 
-bool ValidateColumnExpression(NKikimrSchemeOp::TColumnDescription& column, const TTypeAnnotationNode& type,
-    const TColumnExpressionSql& sql, const TGeneratedColumnValidation& validation, TExprContext& ctx)
+bool ValidateColumnExpression(const NKikimrKqp::TColumnExpressionValidationInput::TColumn& column, const TTypeAnnotationNode& type,
+    const TColumnExpressionSql& sql, const TGeneratedColumnValidation& validation, TExprContext& ctx,
+    NKikimrKqp::TColumnExpressionValidationResult::TColumn& result)
 {
     const auto& name = column.GetName();
-    auto& expression = *column.MutableDefaultFromExpression();
-    const auto& text = expression.GetExprText();
-    const auto version = expression.GetExprTextVersion();
+    const auto& expression = column.GetExpression();
+    const auto& text = expression.GetSql().GetText();
+    const auto version = expression.GetSql().GetVersion();
+    result.SetName(name);
 
     if (expression.GetWritable()) {
         return ValidateDefaultColumnDefinition(text, version, name, type, ctx, sql, validation.Types, validation.DisablePgCompatibility);
@@ -119,7 +130,7 @@ bool ValidateColumnExpression(NKikimrSchemeOp::TColumnDescription& column, const
         return false;
     }
 
-    expression.MutableDependencyColumnNames()->Assign(compiled->Dependencies.begin(), compiled->Dependencies.end());
+    result.MutableDependencies()->Assign(compiled->Dependencies.begin(), compiled->Dependencies.end());
     return true;
 }
 
@@ -184,7 +195,7 @@ private:
         auto& record = response->Record;
         record.SetStatus(status);
         if (status == Ydb::StatusIds::SUCCESS) {
-            record.MutableSchema()->Swap(Request->Get()->Record.MutableSchema());
+            record.MutableResult()->Swap(&Result);
         } else {
             record.SetError(std::move(error));
         }
@@ -206,14 +217,15 @@ private:
         Ctx.StringsAllocationLimit = config->_KqpExprStringsAllocationLimit.Get().GetRef();
 
         const auto* appData = AppData();
+        config->FeatureFlags = appData->FeatureFlags;
         const auto* registry = appData->FunctionRegistry;
         Types = MakeValidationTypeContext(*config, Modules->ModuleResolver, registry);
         TKqpTranslationSettingsBuilder builder(EKikimrQueryType::Query, cluster, {}, config->GetYqlBindingsMode(), nullptr);
         builder.SetFromConfig(*config);
         Sql = {builder.Build(Ctx), builder.GetIsAmbiguityError(), Modules->ModuleResolver,
-            /*CheckStandaloneGeneratedExpression=*/true};
+            /*CheckStandaloneGeneratedExpression=*/true, /*EnforceMemoryBudget=*/true};
 
-        if (auto error = CollectRowColumnTypes(Request->Get()->Record.GetSchema(), Ctx, Columns); error) {
+        if (auto error = CollectRowColumnTypes(Request->Get()->Record.GetInput(), *config, Ctx, Columns); error) {
             return error;
         }
 
@@ -225,32 +237,16 @@ private:
 
     TString ValidateNextColumn() {
         const auto index = Columns.ExpressionColumnIndices[NextExpression++];
-        auto& column = *Request->Get()->Record.MutableSchema()->MutableColumns(index);
-        if (ValidateColumnExpression(column, *Columns.Items[index]->GetItemType(), Sql, *Validation, Ctx)
-            && CheckMemoryBudget())
+        const auto& column = Request->Get()->Record.GetInput().GetColumns(index);
+        TExprNode::TPtr output;
+        if (ValidateColumnExpression(column, *Columns.Items[index]->GetItemType(), Sql, *Validation, Ctx, *Result.AddColumns())
+            && Gc->Transform({}, output, Ctx) == IGraphTransformer::TStatus::Ok)
         {
             return {};
         }
 
         const auto error = Ctx.IssueManager.GetIssues().ToOneLineString();
         return error.empty() ? TString("Invalid expression for column: ") + column.GetName() : error;
-    }
-
-    bool CheckMemoryBudget() {
-        // The column graph is gone and the dependency names are already in the response schema.
-        TExprNode::TPtr output;
-        if (Gc->Transform({}, output, Ctx) != IGraphTransformer::TStatus::Ok) {
-            return false;
-        }
-
-        // A single literal can exceed the string budget before the node GC threshold is reached.
-        const auto poolSize = Ctx.StringPool.MemoryAllocated() + Ctx.StringPool.MemoryWaste();
-        if (poolSize > Ctx.StringsAllocationLimit) {
-            Ctx.AddError(YqlIssue(TPosition(), TIssuesIds::CORE_GC_STRINGS_LIMIT_EXCEEDED,
-                TStringBuilder() << "Too large string pool, allowed: " << Ctx.StringsAllocationLimit << ", current: " << poolSize));
-            return false;
-        }
-        return true;
     }
 
     NPrivateEvents::TEvValidateColumnExpressionsRequest::TPtr Request;
@@ -266,6 +262,7 @@ private:
     TIntrusivePtr<TTypeAnnotationContext> Types;
     TColumnExpressionSql Sql;
     std::optional<TGeneratedColumnValidation> Validation;
+    NKikimrKqp::TColumnExpressionValidationResult Result;
     size_t NextExpression = 0;
 };
 

@@ -14,6 +14,7 @@
 #include <ydb/core/cms/console/events/configs_dispatcher.h>
 #include <ydb/core/kqp/counters/kqp_counters.h>
 #include <ydb/core/kqp/common/kqp_lwtrace_probes.h>
+#include <ydb/core/mind/tenant_pool.h>
 #include <ydb/core/ydb_convert/ydb_convert.h>
 #include <ydb/library/aclib/aclib.h>
 #include <ydb/library/ydb_issue/issue_helpers.h>
@@ -27,6 +28,8 @@
 #include <library/cpp/cache/cache.h>
 
 #include <util/string/escape.h>
+
+#include <algorithm>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_COMPILE_SERVICE
 
@@ -300,6 +303,8 @@ public:
             StartCheckQueriesTtlTimer();
         }
         const auto& tenant = AppData()->TenantName;
+        ServingComputeDatabase = CanonizePath(tenant.empty() ? AppData()->DomainsInfo->GetDomain()->Name : tenant);
+        Send(MakeTenantPoolRootID(), new TEvents::TEvSubscribe());
         if (tenant == CanonizePath(AppData()->DomainsInfo->GetDomain()->Name)) {
             DatabaseType = EDatabaseType::Dedicated;
         } else if (!tenant.empty()) {
@@ -319,6 +324,7 @@ private:
             hFunc(NPrivateEvents::TEvValidateColumnExpressionsRequest, Handle);
             hFunc(NPrivateEvents::TEvCancelColumnExpressionValidation, Handle);
             HFunc(TEvColumnExpressionValidationDone, Handle);
+            hFunc(TEvTenantPool::TEvTenantPoolStatus, Handle);
 
             hFunc(NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionResponse, HandleConfig);
             hFunc(NConsole::TEvConsole::TEvConfigNotificationRequest, HandleConfig);
@@ -352,12 +358,11 @@ private:
         }
 
         const auto& record = ev->Get()->Record;
-        if (record.HasExpectedComputeDatabase()) {
-            const auto& tenant = AppData()->TenantName;
-            const auto localDatabase = CanonizePath(tenant.empty() ? AppData()->DomainsInfo->GetDomain()->Name : tenant);
-            if (localDatabase != record.GetExpectedComputeDatabase()) {
-                return reply(Ydb::StatusIds::UNAVAILABLE, "KQP node does not serve the expected compute database");
-            }
+        if (!record.HasInput()) {
+            return reply(Ydb::StatusIds::UNAVAILABLE, "Unsupported KQP column expression validation request");
+        }
+        if (record.HasExpectedComputeDatabase() && ServingComputeDatabase != record.GetExpectedComputeDatabase()) {
+            return reply(Ydb::StatusIds::UNAVAILABLE, "KQP node does not serve the expected compute database");
         }
 
         const auto requestOwner = NActors::ActorIdFromProto(record.GetOwner());
@@ -370,6 +375,15 @@ private:
         }
 
         reply(Ydb::StatusIds::OVERLOADED, "KQP column expression validation is busy");
+    }
+
+    void Handle(TEvTenantPool::TEvTenantPoolStatus::TPtr& ev) {
+        // The resource exchanger publishes the first assigned tenant from the same pool status.
+        const auto& slots = ev->Get()->Record.GetSlots();
+        const auto assigned = std::find_if(slots.begin(), slots.end(), [](const auto& slot) {
+            return slot.HasAssignedTenant() && !slot.GetAssignedTenant().empty();
+        });
+        ServingComputeDatabase = assigned != slots.end() ? CanonizePath(assigned->GetAssignedTenant()) : TString{};
     }
 
     void Handle(NPrivateEvents::TEvCancelColumnExpressionValidation::TPtr& ev) {
@@ -439,6 +453,7 @@ private:
     }
 
     void PassAway() override {
+        Send(MakeTenantPoolRootID(), new TEvents::TEvUnsubscribe());
         if (DatabaseType == EDatabaseType::Unknown) {
             Send(MakePipePerNodeCacheID(false), new TEvPipeCache::TEvUnlink(MakeConsoleID()));
         }
@@ -1174,6 +1189,7 @@ private:
         bool Cancelled = false;
     };
     THashMap<TActorId, TActiveColumnExpressionValidation> ActiveColumnExpressionValidations;
+    TString ServingComputeDatabase;
     std::shared_ptr<const NPathAliasing::TPathNormalizer> PathNormalizer;
 
     ui64 ConfigGeneration = 0;

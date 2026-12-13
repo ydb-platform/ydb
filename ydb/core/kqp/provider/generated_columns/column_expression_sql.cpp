@@ -562,7 +562,9 @@ TExprNode::TPtr CompileSqlV1(const TString& sqlText, TExprContext& ctx,
     }
 
     TExprNode::TPtr queryGraph;
-    if (!CompileExpr(*root, queryGraph, ctx, sql.Modules.get(), nullptr)) {
+    if (!CompileExpr(*root, queryGraph, ctx, sql.Modules.get(), nullptr)
+        || !CheckColumnExpressionMemoryBudget(*queryGraph, ctx, sql))
+    {
         return nullptr;
     }
 

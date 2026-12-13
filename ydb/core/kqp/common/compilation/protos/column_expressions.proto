@@ -2,23 +2,59 @@ syntax = "proto2";
 
 package NKikimrKqp;
 
-import "ydb/core/protos/flat_scheme_op.proto";
+import "ydb/core/scheme/protos/type_info.proto";
 import "ydb/library/actors/protos/actors.proto";
 import "ydb/public/api/protos/ydb_status_codes.proto";
 
+message TColumnExpressionDefinition {
+    message TSqlText {
+        optional string Text = 1;
+        optional uint32 Version = 2 [default = 1];
+    }
+
+    optional bool Writable = 1;
+    oneof Body {
+        TSqlText Sql = 2;
+    }
+}
+
+message TColumnExpressionValidationInput {
+    message TColumn {
+        optional string Name = 1;
+        optional string Type = 2;
+        optional NKikimrProto.TTypeInfo TypeInfo = 3;
+        optional bool NotNull = 4;
+        optional TColumnExpressionDefinition Expression = 5;
+    }
+
+    repeated TColumn Columns = 1;
+}
+
+message TColumnExpressionValidationResult {
+    message TColumn {
+        optional string Name = 1;
+        repeated string Dependencies = 2;
+    }
+
+    // One entry for each expression column, including those with no dependencies.
+    repeated TColumn Columns = 1;
+}
+
 message TEvValidateColumnExpressionsRequest {
-    optional NKikimrSchemeOp.TTableDescription Schema = 1;
+    reserved 1;
     optional uint64 DeadlineMicros = 2;
     // The operation actor stays the same across validation attempts.
     optional NActorsProto.TActorId Owner = 3;
-    // Verify the compute database when the compiler was discovered through a single board replica.
+    // Verify the compute database for a compiler discovered through the board.
     optional string ExpectedComputeDatabase = 4;
+    optional TColumnExpressionValidationInput Input = 5;
 }
 
 message TEvValidateColumnExpressionsResponse {
-    optional NKikimrSchemeOp.TTableDescription Schema = 1;
+    reserved 1;
     optional string Error = 2;
     optional Ydb.StatusIds.StatusCode Status = 3 [default = SUCCESS];
+    optional TColumnExpressionValidationResult Result = 4;
 }
 
 message TEvCancelColumnExpressionValidation {

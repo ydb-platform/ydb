@@ -998,6 +998,56 @@ private:
         return itemPath.Base()->PathId;
     }
 
+    TMaybe<TString> FindIndexSnapshotMismatch(const TExportInfo& exportInfo) const {
+        THashMap<ui32, THashSet<TString>> plannedByTable;
+        for (const auto& item : exportInfo.Items) {
+            if (item.ParentIdx != Max<ui32>()) {
+                plannedByTable[item.ParentIdx].insert(item.SourcePathName);
+            }
+        }
+
+        for (ui32 itemIdx : xrange(exportInfo.Items.size())) {
+            const auto& item = exportInfo.Items[itemIdx];
+            if (!IsPathTypeTable(item)) {
+                continue;
+            }
+
+            const auto snapshot = TPath::Resolve(ExportItemPathName(Self, exportInfo, itemIdx), Self);
+            if (!snapshot.IsResolved() || snapshot.IsDeleted()) {
+                return TStringBuilder() << "Export snapshot is missing table '" << item.SourcePathName << "'";
+            }
+
+            auto& planned = plannedByTable[itemIdx];
+            for (const auto& [indexName, indexPathId] : snapshot.Base()->GetChildren()) {
+                const auto indexPath = snapshot.Child(indexName);
+                if (indexPath.IsDeleted() || !indexPath.IsTableIndex()
+                    || indexPath.IsTableIndex(NKikimrSchemeOp::EIndexTypeGlobalAsync))
+                {
+                    continue;
+                }
+
+                for (const auto& [implName, implPathId] : indexPath.Base()->GetChildren()) {
+                    if (indexPath.Child(implName).IsDeleted()) {
+                        continue;
+                    }
+
+                    const TString relativePath = JoinPath({indexName, implName});
+                    if (!planned.erase(relativePath)) {
+                        return TStringBuilder() << "Unexpected index implementation table '"
+                            << item.SourcePathName << '/' << relativePath << "' in export snapshot";
+                    }
+                }
+            }
+
+            if (!planned.empty()) {
+                return TStringBuilder() << "Export snapshot is missing index implementation table '"
+                    << item.SourcePathName << '/' << *planned.begin() << "'";
+            }
+        }
+
+        return Nothing();
+    }
+
     TTxId GetActiveCopyingTxId(const TExportInfo& exportInfo) {
         if (exportInfo.Items.size() < 1) {
             return InvalidTxId;
@@ -1787,8 +1837,18 @@ private:
                 return;
             }
 
-            exportInfo->State = EState::Transferring;
             exportInfo->WaitTxId = InvalidTxId;
+            if (exportInfo->IncludeIndexData) {
+                if (auto issue = FindIndexSnapshotMismatch(*exportInfo)) {
+                    exportInfo->Issue = std::move(*issue);
+                    exportInfo->State = EState::Cancelled;
+                    exportInfo->EndTime = TAppData::TimeProvider->Now();
+                    Self->EraseEncryptionKey(db, *exportInfo);
+                    break;
+                }
+            }
+
+            exportInfo->State = EState::Transferring;
             TVector<ui32> schemeItems;
             TDeque<ui32> tables;
             for (ui32 itemIdx : xrange(exportInfo->Items.size())) {

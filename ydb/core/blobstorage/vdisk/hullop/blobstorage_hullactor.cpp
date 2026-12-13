@@ -151,7 +151,6 @@ namespace NKikimr {
         typedef ::NKikimr::TLevelIndexActor<TKey, TMemRec> TThis;
         typedef ::NKikimr::NHullComp::TTask<TKey, TMemRec> TCompactionTask;
         typedef ::NKikimr::NHullComp::TSelectorActor<TKey, TMemRec> TSelectorActor;
-        typedef ::NKikimr::NHullComp::TSelectorActorCoro<TKey, TMemRec> TSelectorActorCoro;
         typedef ::NKikimr::NHullComp::TSelected<TKey, TMemRec> TSelected;
 
         typedef ::NKikimr::TLevelSlice<TKey, TMemRec> TLevelSlice;
@@ -258,15 +257,9 @@ namespace NKikimr {
             const double rateThreshold = Config->HullCompLevelRateThreshold;
             auto fullCompactionAttrs = FullCompactionState.GetFullCompactionAttrsForLevelCompactionSelector(RTCtx);
             NHullComp::TSelectorParams params = {Boundaries, rateThreshold, TInstant::Seconds(0), fullCompactionAttrs};
-            IActor* selector;
-            if (AppData()->FeatureFlags.GetEnableCoroutineCompactionSelector()) {
-                selector = new TSelectorActorCoro(HullDs->HullCtx, params, std::move(levelSnap),
-                    std::move(barriersSnap), ctx.SelfID, std::move(CompactionTask), AllowGarbageCollection);
-            } else {
-                selector = new TSelectorActor(HullDs->HullCtx, params, std::move(levelSnap),
-                    std::move(barriersSnap), ctx.SelfID, std::move(CompactionTask), AllowGarbageCollection);
-            }
-            auto aid = RunInBatchPool(ctx, selector);
+            auto selector = std::make_unique<TSelectorActor>(HullDs->HullCtx, params, std::move(levelSnap),
+                std::move(barriersSnap), ctx.SelfID, std::move(CompactionTask), AllowGarbageCollection);
+            auto aid = RunInBatchPool(ctx, selector.release());
             ActiveActors.Insert(aid, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
             return true;
         }

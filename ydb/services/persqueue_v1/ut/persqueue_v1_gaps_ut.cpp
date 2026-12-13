@@ -2,6 +2,7 @@
 #include <ydb/public/api/grpc/draft/ydb_persqueue_v1.grpc.pb.h>
 #include <ydb/public/api/grpc/ydb_topic_v1.grpc.pb.h>
 #include <ydb/public/api/protos/persqueue_error_codes_v1.pb.h>
+#include <ydb/public/api/protos/ydb_cms.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/resources/ydb_resources.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 #include <ydb/public/sdk/cpp/src/client/persqueue_public/ut/ut_utils/data_plane_helpers.h>
@@ -603,6 +604,46 @@ Y_UNIT_TEST(StreamWriteWithoutDatabaseHonorsTransactionRollback) {
     UNIT_ASSERT_VALUES_EQUAL_C(resp.write_response().acks_size(), 1, resp);
     UNIT_ASSERT_C(resp.write_response().acks(0).has_written(), resp);
     UNIT_ASSERT_VALUES_EQUAL(resp.write_response().acks(0).written().offset(), 0);
+}
+
+Y_UNIT_TEST(StreamWriteWithEmptyDatabaseResolvesAbsoluteTenantTopic) {
+    const TString database = "/Root/Tenant";
+    TPortManager ports;
+    const ui16 grpcPort = ports.GetPort();
+    auto settings = PQSettings(ports.GetPort(), 1);
+    settings.SetGrpcPort(grpcPort).SetDynamicNodeCount(1).AddStoragePoolType(database);
+    settings.PQConfig.SetTopicsAreFirstClassCitizen(true);
+    settings.FeatureFlags.SetForbidRequestsToStaticNodesWithoutDatabase(false);
+    settings.FeatureFlags.SetEnableRelativePaths(true);
+    auto server = MakeIntrusive<Tests::TServer>(settings);
+    server->EnableGRpc(grpcPort);
+    Tests::TClient client(settings);
+    client.InitRootScheme();
+
+    Tests::TTenants tenants(server);
+    Ydb::Cms::CreateDatabaseRequest tenant;
+    tenant.set_path(database);
+    auto* storage = tenant.mutable_resources()->add_storage_units();
+    storage->set_unit_kind(database);
+    storage->set_count(1);
+    tenants.CreateTenant(std::move(tenant));
+
+    auto stub = Ydb::Topic::V1::TopicService::NewStub(grpc::CreateChannel(
+        "localhost:" + ToString(grpcPort), grpc::InsecureChannelCredentials()));
+    const TString path = database + "/events";
+    grpc::ClientContext context;
+    FillDatabaseHeader(context, database, TString("root@builtin"));
+    Ydb::Topic::CreateTopicRequest create;
+    create.set_path(path);
+    create.mutable_partitioning_settings()->set_min_active_partitions(1);
+    Ydb::Topic::CreateTopicResponse created;
+    UNIT_ASSERT(stub->CreateTopic(&context, create, &created).ok());
+    UNIT_ASSERT_VALUES_EQUAL_C(created.operation().status(), Ydb::StatusIds::SUCCESS, created);
+
+    auto session = TStreamWriteSession::Open(*stub, TString(), /*withAuthTicket=*/true);
+    auto resp = InitStreamWrite(*session->Stream, path, "producer");
+    UNIT_ASSERT_VALUES_EQUAL_C(resp.status(), Ydb::StatusIds::SUCCESS, resp);
+    UNIT_ASSERT_C(resp.has_init_response(), resp);
 }
 
 Y_UNIT_TEST(StreamWriteRejectsEmptyAndMissingDatabase) {

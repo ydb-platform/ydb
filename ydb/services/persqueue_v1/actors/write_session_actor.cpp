@@ -429,6 +429,7 @@ void TWriteSessionActor<Protocol>::Handle(typename TEvWriteInit::TPtr& ev, const
     if constexpr (Protocol == EProtocol::Topic) {
         if (TopicsController.GetConverterFactory()->GetNoDCMode()) {
             const bool useDefaultDatabase = enableRelativePaths && EffectiveDatabase.GetOrElse("").empty();
+            ResolveWriterDatabaseFromTopic = useDefaultDatabase && EffectiveDatabase.Defined() && topic_path.StartsWith('/');
             const auto& domains = AppData(ctx)->DomainsInfo;
             const auto* domain = useDefaultDatabase && domains ? domains->Domain.Get() : nullptr;
             if (domain) {
@@ -479,8 +480,9 @@ void TWriteSessionActor<Protocol>::Handle(typename TEvWriteInit::TPtr& ev, const
         }
     }
 
+    // An absolute path with an explicit empty database must not be scoped to the static root.
     DiscoveryConverter = TopicsController.GetWriteTopicConverter(
-        topic_path, EffectiveDatabase.GetOrElse("/Root"), enableRelativePaths);
+        topic_path, ResolveWriterDatabaseFromTopic ? TString() : EffectiveDatabase.GetOrElse("/Root"), enableRelativePaths);
     if (!DiscoveryConverter->IsValid()) {
         CloseSession(
                 TStringBuilder() << "topic " << topic_path << " could not be recognized: " << DiscoveryConverter->GetReason(),
@@ -664,6 +666,9 @@ void TWriteSessionActor<Protocol>::Handle(TEvDescribeTopicsResponse::TPtr& ev, c
     YDB_LOG_ENSURE(config.PartitionsSize() > 0);
     YDB_LOG_ENSURE(config.HasPQTabletConfig());
     InitialPQTabletConfig = config.GetPQTabletConfig();
+    if (ResolveWriterDatabaseFromTopic && State == ES_WAIT_SCHEME && !InitialPQTabletConfig.GetYdbDatabasePath().empty()) {
+        EffectiveDatabase = InitialPQTabletConfig.GetYdbDatabasePath();
+    }
     if (!DiscoveryConverter->IsValid()) {
         errorReason = Sprintf("Internal server error with topic '%s', Marker# PQ503", DiscoveryConverter->GetPrintableString().c_str());
         CloseSession(errorReason, PersQueue::ErrorCode::ERROR, ctx);

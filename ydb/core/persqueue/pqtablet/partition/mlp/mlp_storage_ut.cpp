@@ -4589,6 +4589,61 @@ Y_UNIT_TEST(DelayedMessageInSlowZoneUndelayed) {
     UNIT_ASSERT_VALUES_EQUAL(utils.GetMessage(0)->Status, TStorage::EMessageStatus::Unprocessed);
 }
 
+// A WAL written before Commit() rejected messages behind the head of a FIFO group may commit such a message.
+// Replay applies the commit and keeps the head and the order of the group.
+Y_UNIT_TEST(StorageSerialization_WAL_CommitBehindHeadFromOldVersion) {
+    for (bool slowZone : {false, true}) {
+        auto timeProvider = TIntrusivePtr<MockTimeProvider>(new MockTimeProvider());
+        const auto now = timeProvider->Now();
+        auto addMessages = [&](TStorage& storage) {
+            UNIT_ASSERT(storage.AddMessage(0, true, 7, now));
+            UNIT_ASSERT(storage.AddMessage(1, true, 7, now));
+            UNIT_ASSERT(storage.AddMessage(2, true, 7, now));
+            if (slowZone) {
+                // the gap in offsets moves offsets 0, 1 and 2 to the slow zone
+                UNIT_ASSERT(storage.AddMessage(4, true, 8, now));
+            }
+        };
+
+        TStorage ordered(timeProvider, TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 8, .KeepMessageOrder = true});
+        NKikimrPQ::TMLPStorageSnapshot snapshot;
+        ordered.SerializeTo(snapshot);
+        addMessages(ordered);
+        NKikimrPQ::TMLPStorageWAL addWAL;
+        ordered.ExtractBatch().SerializeTo(addWAL);
+
+        // an older version committed offset 1 by a receipt; a storage without the message order still accepts it
+        TStorage unordered(timeProvider, TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 8, .KeepMessageOrder = false});
+        addMessages(unordered);
+        Y_UNUSED(unordered.ExtractBatch());
+        UNIT_ASSERT(unordered.Commit(1) == EOperationResult::Success);
+        NKikimrPQ::TMLPStorageWAL commitWAL;
+        unordered.ExtractBatch().SerializeTo(commitWAL);
+        UNIT_ASSERT_C(slowZone ? commitWAL.DeletedFromSlowZoneSize() == 1 : commitWAL.HasChangedMessages(), slowZone);
+
+        TStorage loaded(timeProvider, TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 8, .KeepMessageOrder = true});
+        loaded.Initialize(snapshot);
+        loaded.ApplyWAL(addWAL);
+        loaded.ApplyWAL(commitWAL);
+        loaded.InitMetrics();
+
+        auto next = [&]() {
+            TStorage::TPosition position;
+            auto result = loaded.Next(now + TDuration::Seconds(600), position);
+            UNIT_ASSERT_C(result.has_value(), slowZone);
+            return result->Offset;
+        };
+        UNIT_ASSERT_VALUES_EQUAL_C(next(), 0, slowZone);
+        UNIT_ASSERT_C(loaded.Commit(0) == EOperationResult::Success, slowZone);
+        TSet<ui64> read;
+        read.insert(next());
+        if (slowZone) {
+            read.insert(next());
+        }
+        UNIT_ASSERT_C(read == (slowZone ? TSet<ui64>{2, 4} : TSet<ui64>{2}), slowZone);
+    }
+}
+
 // Without KeepMessageOrder a delayed message does not block the other messages of its group.
 Y_UNIT_TEST(DelayedMessageDoesNotBlockGroupWithoutKeepMessageOrder) {
     TUtils utils(TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 8, .KeepMessageOrder = false});

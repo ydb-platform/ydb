@@ -534,9 +534,25 @@ bool TStorage::ApplyWAL(const NKikimrPQ::TMLPStorageWAL& wal) {
     std::sort(slowRemovals.begin(), slowRemovals.end());
     slowRemovals.erase(std::unique(slowRemovals.begin(), slowRemovals.end()), slowRemovals.end());
 
+    // A WAL written before Commit() rejected messages behind the head of an ordered group may commit such a message.
+    // The client was told that the message is deleted, so the commit is applied and the head keeps the group state.
+    auto unlinkIfBehindHead = [&](ui64 offset, const TMessage& message) {
+        if (!IsBehindHeadOfOrderedGroup(offset, message)) {
+            return false;
+        }
+        UnlinkFromOrderedMessageGroup(offset, message);
+        return true;
+    };
+
+    auto removeFromGroup = [&](ui64 offset, const TMessage& message) {
+        if (!unlinkIfBehindHead(offset, message)) {
+            UpdateMessageGroupForRemovedMessage(offset, message);
+        }
+    };
+
     auto removeFromSlowZone = [&](ui64 offset) {
         auto it = SlowMessages.find(offset);
-        UpdateMessageGroupForRemovedMessage(offset, it->second);
+        removeFromGroup(offset, it->second);
         removeMessage(offset, it->second);
         SlowMessages.erase(it);
     };
@@ -549,7 +565,7 @@ bool TStorage::ApplyWAL(const NKikimrPQ::TMLPStorageWAL& wal) {
         auto& message = Messages.front();
         // a message moved to the slow zone by this WAL is removed from there
         if (!movedToSlowZone.contains(FirstOffset)) {
-            UpdateMessageGroupForRemovedMessage(FirstOffset, message);
+            removeFromGroup(FirstOffset, message);
             removeMessage(FirstOffset, message);
         }
         Messages.pop_front();
@@ -598,7 +614,10 @@ bool TStorage::ApplyWAL(const NKikimrPQ::TMLPStorageWAL& wal) {
             if (statusChanged) {
                 removeMessage(offset, *message);
             }
-            UpdateMessageGroupOnMessageStatusChange(offset, *message, static_cast<EMessageStatus>(msg.Common.Fields.Status));
+            const auto newStatus = static_cast<EMessageStatus>(msg.Common.Fields.Status);
+            if (newStatus != EMessageStatus::Committed || !unlinkIfBehindHead(offset, *message)) {
+                UpdateMessageGroupOnMessageStatusChange(offset, *message, newStatus);
+            }
             message->Status = msg.Common.Fields.Status;
             message->DeadlineDelta = msg.Common.Fields.DeadlineDelta;
             message->ProcessingCount = msg.Common.Fields.ProcessingCount;

@@ -692,28 +692,77 @@ size_t TStorage::ProccessDeadlines() {
     NextVacuumRun = TrimToSeconds(now, false) + VACUUM_INTERVAL;
 
     auto deadlineDelta = (now - BaseDeadline).Seconds();
-    size_t count = 0;
 
-    auto unlockIfNeed = [&](auto offset, auto& message) {
-        if (message.DeadlineDelta < deadlineDelta) {
-            switch (message.GetStatus()) {
-                case EMessageStatus::Locked:
-                    ++Metrics.DeadlineExpiredMessageCount;
-                    ++count;
-                    DoUnlock(offset, message);
-                    break;
-                case EMessageStatus::Delayed:
-                    ++count;
-                    DoUndelay(offset);
-                    break;
-                default:
-                    break;
-            }
+    // The dead letter policy may delete a message of the slow zone, so the messages are not changed while iterating.
+    std::vector<ui64> expired;
+    IterateAllMessagesInOrder([&](ui64 offset, const TMessage& message) {
+        if (message.DeadlineDelta < deadlineDelta && EqualToOneOf(message.GetStatus(), EMessageStatus::Locked, EMessageStatus::Delayed)) {
+            expired.push_back(offset);
         }
-    };
-    IterateAllMessagesInOrder(unlockIfNeed);
+    });
+
+    size_t count = 0;
+    for (ui64 offset : expired) {
+        auto [message, _] = GetMessageInt(offset);
+        if (!message) {
+            continue;
+        }
+        switch (message->GetStatus()) {
+            case EMessageStatus::Locked:
+                ++Metrics.DeadlineExpiredMessageCount;
+                ++count;
+                DoUnlock(offset, *message);
+                break;
+            case EMessageStatus::Delayed:
+                ++count;
+                DoUndelay(offset);
+                break;
+            default:
+                break;
+        }
+    }
+
+    RetireExpiredOrderedGroupHeads();
 
     return count;
+}
+
+// Compact() removes only an expired prefix of each zone. Write timestamps can go out of offset order (e.g. mirroring),
+// so the expired head of an ordered group can stay behind a live earlier offset and block its group.
+// Such a head is deleted by retention here, and the next message of the group becomes the head.
+void TStorage::RetireExpiredOrderedGroupHeads() {
+    if (!KeepMessageOrder) {
+        return;
+    }
+    const auto retentionDeadlineDelta = GetRetentionDeadlineDelta();
+    if (!retentionDeadlineDelta) {
+        return;
+    }
+
+    std::vector<ui64> heads;
+    heads.reserve(MessageGroups.Groups.size());
+    for (const auto& [_, group] : MessageGroups.Groups) {
+        heads.push_back(group.FirstOffset);
+    }
+
+    for (ui64 offset : heads) {
+        while (true) {
+            auto [message, _] = GetMessageInt(offset);
+            // a locked head is removed by Compact() after its processing grace, a DLQ head is taken by the mover
+            if (!message
+                || !EqualToOneOf(message->GetStatus(), EMessageStatus::Unprocessed, EMessageStatus::Delayed)
+                || !RetentionExpired(*message, retentionDeadlineDelta)) {
+                break;
+            }
+            const auto nextOffset = message->NextMessageGroupIdOffset();
+            DoCommit(offset, Metrics.TotalDeletedByRetentionMessageCount);
+            MarkReceiveAttemptOffsetInvalid(offset);
+            if (nextOffset.Empty()) {
+                break;
+            }
+            offset = *nextOffset;
+        }
+    }
 }
 
 size_t TStorage::Compact() {

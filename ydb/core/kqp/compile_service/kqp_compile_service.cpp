@@ -122,6 +122,7 @@ struct TKqpCompileRequest {
         bool RevalidatePgCompatibility = false;
         bool HasExecutionSettingsOverride = false;
         bool EnablePreCboCache = false;
+        bool StartedWithSourceGraph = false;
     };
     TCompileAttempt Attempt;
     ui64 ConfigGeneration = 0;
@@ -368,7 +369,7 @@ class TKqpCompileService : public TActorBootstrapped<TKqpCompileService> {
             rule.KeepSourceIfCurrent = !stale && active.Attempt.SourceEntry && (!canShare || uncacheable);
             if (active.Attempt.HasExecutionSettingsOverride) {
                 rule.Write = EWrite::Skip;
-            } else if (!stale && canShare && uncacheable) {
+            } else if (!stale && uncacheable && (canShare || (!active.Attempt.SourceEntry && !active.Attempt.StaleEntry.expired()))) {
                 rule.Write = EWrite::DiscardRejected;
             }
         } else {
@@ -884,7 +885,11 @@ private:
                     compileRequest.SetSourceGraph(*source, ConfigGeneration);
                 }
                 compileRequest.ApplyExecutionSettings();
-                if (!modeChanged && compileRequest.CanShareCompilation() && record.GetQuery().UserSid() == request.UserToken->GetUserSID()) {
+                // A schema check can reject a shared plan even when this session has unrelated temp tables.
+                const bool rejectedPlan = compileResult && request.StaleEntry.lock() == compileResult;
+                if (!modeChanged && !compileRequest.Attempt.HasExecutionSettingsOverride
+                    && (!compileRequest.HasTempTables() || rejectedPlan)
+                    && record.GetQuery().UserSid() == request.UserToken->GetUserSID()) {
                     compileRequest.Attempt.StaleEntry = request.StaleEntry;
                 }
             }
@@ -984,7 +989,7 @@ private:
                 if (ev->Get()->ReplayMessage && !QueryReplayBackend->IsNull()) {
                     QueryReplayBackend->Collect(*ev->Get()->ReplayMessage);
                     if (published || rule.AttachReplayWithoutPublication) {
-                        QueryCache->AttachReplayMessage(compileRequest.Uid, *ev->Get()->ReplayMessage);
+                        QueryCache->AttachReplayMessage(compileResult->Uid, *ev->Get()->ReplayMessage);
                     }
                 }
 
@@ -1018,7 +1023,9 @@ private:
             } else if (!isStale && !hasTempTablesNameClashes && !compileRequest.Attempt.RevalidatePgCompatibility
                 && !compileRequest.Attempt.HasExecutionSettingsOverride) {
                 if (CompileCacheV2) {
-                    QueryCache->EraseIfCurrent(compileResult->Uid, compileRequest.Attempt.StaleEntry);
+                    if (compileRequest.CanShareCompilation()) {
+                        QueryCache->EraseIfCurrent(compileResult->Uid, compileRequest.Attempt.StaleEntry);
+                    }
                 } else {
                     const auto current = QueryCache->FindByUid(compileResult->Uid, false);
                     if (current && current->Query->DisablePgCompatibility() == compileRequest.Query.DisablePgCompatibility()) {
@@ -1029,7 +1036,8 @@ private:
 
             LWTRACK(KqpCompileServiceGetCompilation, compileRequest.Orbit, TString(compileRequest.Query.UserSid()), compileActorId.ToString());
             Reply(compileRequest.Sender, compileResult, compileStats, ctx,
-                compileRequest.Cookie, std::move(compileRequest.Orbit), std::move(compileRequest.CompileServiceSpan), published.GetPreCboEntry());
+                compileRequest.Cookie, std::move(compileRequest.Orbit), std::move(compileRequest.CompileServiceSpan), published.GetPreCboEntry(),
+                compileRequest.IsClientPrepare() && compileResult->Uid != compileRequest.Uid);
         }
         catch (const std::exception& e) {
             LogException("TEvCompileResponse", ev->Sender, e, ctx);
@@ -1090,7 +1098,7 @@ private:
     }
 
     TQueryCacheRecord UpdateQueryCache(const TActorContext& ctx, const TKqpCompileRequest& request,
-        const TKqpCompileResult::TConstPtr& result, const TPreCboGraphPtr& graph, const TCachePublication& rule)
+        TKqpCompileResult::TConstPtr& result, const TPreCboGraphPtr& graph, const TCachePublication& rule)
     {
         TQueryCacheWrite write{
             .PreCboGraph = graph,
@@ -1101,13 +1109,29 @@ private:
             write.ExpectedSource.emplace(request.Attempt.SourceEntry->Info);
         }
         auto published = QueryCache->Publish(result, write);
+        // A PREPARE compiled entirely from text can use that result after eviction. Keep an
+        // evicted UID dead and leave any newer publication for the same query untouched.
+        if (!published.Record && write.ExpectedSource && request.IsClientPrepare()
+            && write.OnMiss == ECacheMissPolicy::InsertPrepared && !request.Attempt.StartedWithSourceGraph
+            && request.Attempt.SourceConfigGeneration == ConfigGeneration && request.CanShareCompilation()
+            && request.IsIntrestedInResult() && !request.IsPastDeadline(TAppData::TimeProvider->Now())
+            && !QueryCache->LookupByUid(result->Uid, false) && !QueryCache->LookupByQuery(*result->Query, false)) {
+            auto copy = WithNewUid(*result, *result->Query);
+            copy->CompiledAt = result->CompiledAt;
+            write.ExpectedSource.reset();
+            published = QueryCache->Publish(copy, write);
+            if (published.Record) {
+                result = std::move(copy);
+            }
+        }
         if (published.Evicted) {
             Counters->CompileQueryCacheEvicted->Inc();
         }
         if (published.Inserted) {
             YDB_LOG_DEBUG_CTX(ctx, "Insert query into compile cache",
                 {"queryId", result->Query->SerializeToString()});
-            if (rule.ExplicitPrepare && !result->Query->QueryParameterTypes() && InsertPreparingQuery(ctx, result, graph)) {
+            // A graph has one publication token. Its typed form is compiled on first use.
+            if (rule.ExplicitPrepare && published.Record.GetPlan() && !result->Query->QueryParameterTypes() && InsertPreparingQuery(ctx, result)) {
                 Counters->CompileQueryCacheEvicted->Inc();
             }
         }
@@ -1150,10 +1174,19 @@ private:
     }
 
 private:
-    // TODO(anely-d): a later non-PREPARE replacement of the first record does not touch this second key,
-    // so it can keep a plan while the first record holds a pre-CBO graph. Decide after the cache key
-    // proposal: it removes the second key altogether.
-    bool InsertPreparingQuery(const TActorContext& ctx, const TKqpCompileResult::TConstPtr& compileResult, const TPreCboGraphPtr& graph) {
+    static std::shared_ptr<TKqpCompileResult> WithNewUid(const TKqpCompileResult& result, TKqpQueryId query) {
+        auto copy = TKqpCompileResult::Make(CreateGuidAsString(), result.Status, result.Issues, result.MaxReadType,
+            result.CompilationDuration, std::move(query), result.CompileMeta, result.NeedToSplit, result.CommandTagName,
+            result.ReplayMessageUserView);
+        copy->AllowCache = result.AllowCache;
+        copy->UsedNewRbo = result.UsedNewRbo;
+        copy->PreparedQuery = result.PreparedQuery;
+        return copy;
+    }
+
+    // TODO(anely-d): the separate typed plan can outlive a later replacement of the primary entry.
+    // Revisit this alias with the cache key redesign.
+    bool InsertPreparingQuery(const TActorContext& ctx, const TKqpCompileResult::TConstPtr& compileResult) {
         YQL_ENSURE(compileResult->Query);
         auto query = *compileResult->Query;
 
@@ -1172,14 +1205,9 @@ private:
         if (QueryCache->LookupByQuery(query, true)) {
             return false;
         }
-        auto newCompileResult = TKqpCompileResult::Make(CreateGuidAsString(), compileResult->Status, compileResult->Issues, compileResult->MaxReadType, compileResult->CompilationDuration, std::move(query),
-            compileResult->CompileMeta, false, compileResult->CommandTagName, compileResult->ReplayMessageUserView);
-        newCompileResult->AllowCache = compileResult->AllowCache;
-        newCompileResult->UsedNewRbo = compileResult->UsedNewRbo;
-        newCompileResult->PreparedQuery = compileResult->PreparedQuery;
         YDB_LOG_DEBUG_CTX(ctx, "Insert preparing query with params",
             {"queryId", compileResult->Query->SerializeToString()});
-        return QueryCache->Publish(newCompileResult, {.PreCboGraph = graph, .OnMiss = ECacheMissPolicy::Insert}).Evicted;
+        return QueryCache->Publish(WithNewUid(*compileResult, std::move(query)), {.OnMiss = ECacheMissPolicy::Insert}).Evicted;
     }
 
     void ProcessQueue(const TActorContext& ctx) {
@@ -1220,6 +1248,7 @@ private:
         optimizerInput.EnablePreCboCache = request.Attempt.EnablePreCboCache;
         if (request.CanUseSourceGraph(ConfigGeneration, *QueryCache)) {
             optimizerInput.PreCboGraph = request.Attempt.SourceEntry->PreCboGraph;
+            request.Attempt.StartedWithSourceGraph = true;
         }
         auto compileActor = CreateKqpCompileActor(ctx.SelfID, KqpSettings, TableServiceConfig, PathNormalizer, QueryServiceConfig, ModuleResolverState, Counters,
             request.Uid, request.Query, request.UserToken, request.ClientAddress, FederatedQuerySetup, request.DbCounters, request.GUCSettings, request.ApplicationName, request.UserRequestContext,

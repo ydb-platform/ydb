@@ -107,10 +107,12 @@ struct TPreCboFixture {
     }
 
     void SendRecompile(const TString& uid, const TString& user = "root@builtin", TQueryCacheEntryToken stale = {}, bool prepare = false,
-        TGUCSettings::TPtr guc = std::make_shared<TGUCSettings>(), bool usePessimisticLocks = false) {
+        TGUCSettings::TPtr guc = std::make_shared<TGUCSettings>(), bool usePessimisticLocks = false,
+        TKqpTempTablesState::TConstPtr tempTables = nullptr) {
         auto request = MakeHolder<TEvKqp::TEvRecompileRequest>(Token(user), "", uid,
             Nothing(), prepare, TInstant::Max(), nullptr, std::move(guc), Nothing(),
             std::make_shared<std::atomic<bool>>(true), Context());
+        request->TempTablesState = std::move(tempTables);
         request->StaleEntry = std::move(stale);
         request->UsePessimisticLocks = usePessimisticLocks;
         Runtime.Send(new IEventHandle(ServiceActor, Edge, request.Release()));
@@ -697,6 +699,25 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         }
     }
 
+    Y_UNIT_TEST(UncacheablePrivateRecompileEvictsOnlyRejectedPlan) {
+        TPreCboFixture f(true);
+        f.Send();
+        const auto plan = f.Receive(false);
+        for (const bool schemaRejected : {false, true}) {
+            f.SendRecompile(plan->Uid, "root@builtin", schemaRejected ? TQueryCacheEntryToken(plan) : TQueryCacheEntryToken{},
+                false, std::make_shared<TGUCSettings>(), false, NTest::SomeTempTables());
+            f.Hold();
+            f.ReleaseUncacheable();
+            UNIT_ASSERT(!f.Receive(false)->AllowCache);
+            f.SendByUid(plan->Uid);
+            if (schemaRejected) {
+                UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::NOT_FOUND);
+            } else {
+                UNIT_ASSERT_EQUAL(f.Receive(true), plan);
+            }
+        }
+    }
+
     Y_UNIT_TEST(UncacheablePrepareKeepsSourceSnapshotUid) {
         TPreCboFixture f(true);
         f.Output = std::make_shared<NTest::TFakePreCboGraph>();
@@ -817,6 +838,58 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         UNIT_ASSERT_VALUES_EQUAL(f.Row(uid).GetAccessCount(), 2);
         f.SendByUid(uid);
         UNIT_ASSERT_VALUES_EQUAL(f.Receive(false)->Uid, uid);
+    }
+
+    Y_UNIT_TEST(TextPreparePublishesCompiledPlanAfterGraphEviction) {
+        TPreCboFixture f(true, true, 1);
+        f.Output = std::make_shared<NTest::TFakePreCboGraph>();
+        f.Send();
+        auto original = f.Runtime.GrabEdgeEvent<TEvKqp::TEvCompileResponse>(f.Edge);
+        const auto oldUid = original->Get()->CompileResult->Uid;
+        UNIT_ASSERT(!original->Get()->PublishedEntry.expired());
+
+        f.Output.reset();
+        f.SendRecompile(oldUid, "root@builtin", original->Get()->PublishedEntry, /*prepare=*/true);
+        f.Hold();
+        const auto compiled = f.Held->Get<TEvKqp::TEvCompileResponse>()->CompileResult->PreparedQuery;
+        UNIT_ASSERT(compiled);
+        f.Send("root@builtin", nullptr, "SELECT 43 AS evict_graph;");
+        f.Receive(false);
+        f.Release();
+
+        const auto prepared = f.Receive(false);
+        UNIT_ASSERT_UNEQUAL(prepared->Uid, oldUid);
+        UNIT_ASSERT_EQUAL(prepared->PreparedQuery, compiled);
+        f.SendByUid(prepared->Uid);
+        UNIT_ASSERT_EQUAL(f.Receive(true), prepared);
+        f.SendByUid(oldUid);
+        UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::NOT_FOUND);
+    }
+
+    Y_UNIT_TEST(ParameterizedPreparePublishesGraphUnderOneKey) {
+        TPreCboFixture f(true);
+        const TString sql = "DECLARE $id AS Int64; SELECT name FROM `/Root/foo` WHERE id = $id;";
+        auto countEntries = [&] {
+            auto rows = NTest::ListQueryCache(f.Runtime, 0, "/Root");
+            size_t count = 0;
+            for (const auto& row : rows->Get()->Record.GetCacheCacheQueries()) {
+                count += row.GetQuery() == sql;
+            }
+            return count;
+        };
+
+        f.Output = std::make_shared<NTest::TFakePreCboGraph>();
+        f.Send("root@builtin", nullptr, sql, /*prepare=*/true);
+        auto response = f.Runtime.GrabEdgeEvent<TEvKqp::TEvCompileResponse>(f.Edge);
+        UNIT_ASSERT(!response->Get()->PublishedEntry.expired());
+        f.Runtime.Send(new IEventHandle(f.ServiceActor, f.Edge, new TEvKqp::TEvCompileInvalidateRequest(
+            response->Get()->CompileResult->Uid, response->Get()->PublishedEntry, nullptr)));
+        UNIT_ASSERT_VALUES_EQUAL(countEntries(), 0);
+
+        f.Output.reset();
+        f.Send("root@builtin", nullptr, sql, /*prepare=*/true);
+        f.Receive(false);
+        UNIT_ASSERT_VALUES_EQUAL(countEntries(), 2);
     }
 
     Y_UNIT_TEST(PrepareWithAutomaticCacheDisabled) {

@@ -54,10 +54,7 @@ bool ExpandGeneratedColumnLambdas(TExprNode::TPtr& lambda, TTypeAnnotationContex
     TIssueScopeGuard scope(ctx.IssueManager, [&] {
         return MakeIntrusive<TIssue>(ctx.GetPosition(lambda->Pos()), "Expanding lambdas in the generated expression");
     });
-    auto expand = CreateFunctorTransformer([&types](const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx) {
-        return ExpandApply(input, output, ctx, types);
-    });
-    return InstantTransform(*expand, lambda, ctx) == IGraphTransformer::TStatus::Ok;
+    return NColumnExpression::ExpandColumnLambdas(lambda, ctx, types);
 }
 
 bool AnnotateGeneratedColumn(TExprNode::TPtr& lambda, const TGeneratedColumnValidation& validation, TRowUdfChecks& udfs, TExprContext& ctx)

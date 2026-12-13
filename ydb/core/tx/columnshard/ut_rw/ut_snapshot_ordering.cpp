@@ -258,6 +258,22 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
         UNIT_ASSERT_GE(manyRows, oneRow + (rowCount - 1) * sizeof(ui64));
     }
 
+    Y_UNIT_TEST(TabletReportsQueuedNoTxWriteMemoryToExecutor) {
+        TTestShard shard;
+        const NTabletFlatExecutor::NFlatExecutorSetup::ITablet& tablet = shard.Tablet();
+        const auto& controller = shard.Tablet().GetProgressTxController();
+        const auto tabletBefore = tablet.GetMemoryUsage();
+        const auto controllerBefore = controller.GetMemoryUsage();
+
+        const auto snapshot = shard.QueueNoTxWriteAfterScan();
+        const auto queuedBytes = controller.GetMemoryUsage() - controllerBefore;
+        UNIT_ASSERT_GT(queuedBytes, 0);
+        UNIT_ASSERT_GE(tablet.GetMemoryUsage(), tabletBefore + queuedBytes);
+
+        AdvanceMediatorTime(shard.Runtime, shard.Sender, snapshot.GetPlanStep());
+        shard.WaitForSuccessfulWrites(1);
+    }
+
     Y_UNIT_TEST(NoTxQueueCountsMemoryForBothWrites) {
         TTestShard shard;
         const auto& controller = shard.Tablet().GetProgressTxController();

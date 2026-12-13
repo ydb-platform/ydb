@@ -659,7 +659,7 @@ private:
 
     void PublishShardCounters();
     void PublishTabletResourceUsage(const TActorContext& ctx);
-    ui64 MemoryUsage() const;
+    ui64 GetMemoryUsage() const override;
 
     void SendPeriodicStats(bool);
     void ScheduleBaseStatistics();

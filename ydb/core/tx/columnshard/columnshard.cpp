@@ -387,7 +387,7 @@ void TColumnShard::PublishShardCounters() {
     DataStats->PublishShardCounters(*Counters.GetTabletCounters());
 }
 
-ui64 TColumnShard::MemoryUsage() const {
+ui64 TColumnShard::GetMemoryUsage() const {
     ui64 memory = ProgressTxController->GetMemoryUsage() + ScanTxInFlight.size() * (sizeof(ui64) + sizeof(TInstant)) +
                   ScanGate.GetMemoryUsage() + (WriteGate ? WriteGate->GetMemoryUsage() : 0);
     memory += TablesManager.GetMemoryUsage();
@@ -404,7 +404,7 @@ void TColumnShard::PublishTabletResourceUsage(const TActorContext& ctx) {
     metrics->CPU.Increment(0, now);
     metrics->Network.Increment(0, now);
     metrics->StorageUser.Set(DataStats->GetBlobStorageBytes());
-    metrics->Memory.Set(MemoryUsage());
+    metrics->Memory.Set(GetMemoryUsage());
     metrics->TryUpdate(ctx);
 }
 

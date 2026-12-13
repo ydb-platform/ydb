@@ -454,6 +454,69 @@ Y_UNIT_TEST_SUITE(KqpReadCommitted) {
         UNIT_ASSERT_C(commit.IsSuccess(), commit.GetIssues().ToString());
     }
 
+    Y_UNIT_TEST_TWIN(OverloadWithoutSubscriptionDuringFlush, WriteSeqNum) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableReadCommittedIsolation(true);
+        settings.FeatureFlags.SetEnableDataShardUncommittedWriteSeqNum(WriteSeqNum);
+        TKikimrRunner kikimr(settings);
+        auto client = kikimr.GetQueryClient();
+        auto session = kikimr.RunCall([&] { return client.GetSession().GetValueSync().GetSession(); });
+        auto create = kikimr.RunCall([&] {
+            return session.ExecuteQuery("CREATE TABLE Items (Key Uint32 NOT NULL, PRIMARY KEY (Key))",
+                TTxControl::NoTx()).ExtractValueSync();
+        });
+        UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
+
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        using TEvWrite = NEvents::TDataEvents::TEvWrite;
+        // Both waits also depend on the SDK thread delivering the request or completing its future.
+        runtime.SetFastSimulatedTime(false);
+        TBlockEvents<TEvPipeCache::TEvForward> writes(runtime, [](const auto& ev) {
+            const auto* write = dynamic_cast<const TEvWrite*>(ev->Get()->Ev.Get());
+            return write && write->Record.OperationsSize() > 0;
+        });
+        auto future = kikimr.RunInThreadPool([&] {
+            return session.ExecuteQuery("UPSERT INTO Items (Key) VALUES (7u)",
+                TTxControl::BeginTx(TTxSettings::ReadCommittedRW())).ExtractValueSync();
+        });
+        runtime.WaitFor("first uncommitted write", [&] { return !writes.empty() || future.IsReady(); }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(writes.size(), 1u);
+        auto first = std::move(writes.front());
+        writes.pop_front();
+        const auto& record = static_cast<const TEvWrite&>(*first->Get()->Ev).Record;
+        UNIT_ASSERT_VALUES_EQUAL(record.OperationsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(record.GetOperations(0).HasWriteSeqNum(), WriteSeqNum);
+        auto rejection = NEvents::TDataEvents::TEvWriteResult::BuildError(first->Get()->TabletId, record.GetTxId(),
+            NKikimrDataEvents::TEvWriteResult::STATUS_OVERLOADED, "MaxTxInFly was exceeded");
+        runtime.Send(new IEventHandle(first->Sender, first->GetRecipientRewrite(), rejection.release(), 0, first->Cookie));
+
+        runtime.WaitFor("retry or flush error", [&] { return !writes.empty() || future.IsReady(); }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(writes.size(), WriteSeqNum ? 1u : 0u);
+        if (WriteSeqNum) {
+            const auto& retry = writes.front();
+            UNIT_ASSERT_VALUES_EQUAL(retry->Get()->TabletId, first->Get()->TabletId);
+            const auto& retried = static_cast<const TEvWrite&>(*retry->Get()->Ev).Record;
+            UNIT_ASSERT_VALUES_EQUAL(retried.GetOperations(0).GetWriteSeqNum().SerializeAsString(),
+                record.GetOperations(0).GetWriteSeqNum().SerializeAsString());
+        }
+        writes.Stop().Unblock();
+        auto result = runtime.WaitFuture(future);
+        if (!WriteSeqNum) {
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::OVERLOADED, result.GetIssues().ToString());
+            return;
+        }
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        auto tx = result.GetTransaction();
+        UNIT_ASSERT(tx);
+        auto commit = kikimr.RunCall([&] { return tx->Commit().ExtractValueSync(); });
+        UNIT_ASSERT_C(commit.IsSuccess(), commit.GetIssues().ToString());
+        auto read = kikimr.RunCall([&] {
+            return session.ExecuteQuery("SELECT Key FROM Items", TTxControl::NoTx()).ExtractValueSync();
+        });
+        UNIT_ASSERT_C(read.IsSuccess(), read.GetIssues().ToString());
+        CompareYson("[[7u]]", FormatResultSetYson(read.GetResultSet(0)));
+    }
+
     Y_UNIT_TEST(CancelReadAfterWrite) {
         auto settings = TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableReadCommittedIsolation(true);

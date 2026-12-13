@@ -1537,11 +1537,13 @@ class TShardsInfo {
 public:
     class TShardInfo {
         friend class TShardsInfo;
-        TShardInfo(ui64 shardId, std::unordered_set<ui64>& pendingShards, i64& memory, ui64& pendingBatches, ui64& nextCookie, bool& closed)
+        TShardInfo(ui64 shardId, std::unordered_set<ui64>& pendingShards, i64& memory, ui64& pendingBatches,
+                ui64& totalInflightBatches, ui64& nextCookie, bool& closed)
             : ShardId(shardId)
             , PendingShards(pendingShards)
             , Memory(memory)
             , PendingBatches(pendingBatches)
+            , TotalInflightBatches(totalInflightBatches)
             , NextCookie(nextCookie)
             , Closed(closed) {
             AdvanceCookie();
@@ -1589,12 +1591,14 @@ public:
 
         void MakeNextBatches(bool isOlap, ui64 maxPayloadBytes) {
             YDB_LOG_ENSURE(!BatchesInFlight && !Batches.empty());
+            const auto previousInflightBatches = CountInflightBatches();
             if (BatchesToFlush) {
                 YDB_LOG_ENSURE(maxPayloadBytes && !isOlap);
                 BatchesInFlight = CountMessageBatches(maxPayloadBytes);
             } else {
                 BatchesInFlight = isOlap ? 1 : Batches.size();
             }
+            UpdateInflightBatches(previousInflightBatches);
         }
 
         bool HasBatchesToFlush() const {
@@ -1616,6 +1620,7 @@ public:
         TBatchInfo PopBatches(const ui64 cookie) {
             YDB_LOG_ENSURE(Cookie == cookie);
             YDB_LOG_ENSURE(BatchesInFlight != 0);
+            const auto previousInflightBatches = CountInflightBatches();
 
             TBatchInfo result;
             for (size_t index = 0; index < BatchesInFlight; ++index) {
@@ -1633,6 +1638,7 @@ public:
             AdvanceCookie();
             ResetSendAttempts();
             BatchesInFlight = 0;
+            UpdateInflightBatches(previousInflightBatches);
 
             return result;
         }
@@ -1644,11 +1650,17 @@ public:
                 PendingShards.insert(ShardId);
             }
             Batches.emplace_back(std::move(batch));
+            // Rerouting without WriteSeqNum appends here. If the batch becomes the
+            // head of the queue, it must block commit even before the next send.
+            if (!Batches.back().Ancestors.empty() && Batches.size() == 1) {
+                ++TotalInflightBatches;
+            }
             Memory += Batches.back().GetMemory();
             PendingBatches++;
         }
 
         void PushReroutedBatches(std::vector<TBatchWithMetadata>&& batches) {
+            const auto previousInflightBatches = CountInflightBatches();
             // Place incoming ancestors before current operations, preserving each source's FIFO.
             auto pos = std::find_if(Batches.begin(), Batches.end(), [](const auto& batch) {
                 return batch.Ancestors.empty();
@@ -1673,6 +1685,7 @@ public:
             BatchesInFlight = 0;
             ResetSendAttempts();
             AdvanceCookie();
+            UpdateInflightBatches(previousInflightBatches);
         }
 
         ui64 GetCookie() const {
@@ -1726,6 +1739,17 @@ public:
         }
 
     private:
+        size_t CountInflightBatches() const {
+            // Count the rerouted head even before the first send to the new shard:
+            // commit must wait for that write too.
+            return BatchesInFlight ? BatchesInFlight : (!Batches.empty() && !Batches.front().Ancestors.empty());
+        }
+
+        void UpdateInflightBatches(size_t previousCount) {
+            YDB_LOG_ENSURE(TotalInflightBatches >= previousCount);
+            TotalInflightBatches = TotalInflightBatches - previousCount + CountInflightBatches();
+        }
+
         void AdvanceCookie() {
             Cookie = NextCookie++;
         }
@@ -1735,6 +1759,7 @@ public:
         std::unordered_set<ui64>& PendingShards;
         i64& Memory;
         ui64& PendingBatches;
+        ui64& TotalInflightBatches;
 
         ui64 WriteSeqNum = 0;
 
@@ -1757,7 +1782,8 @@ public:
             return it->second;
         }
 
-        auto [insertIt, _] = ShardsInfo.emplace(shard, TShardInfo(shard, PendingShards, Memory, PendingBatches, NextCookie, Closed));
+        auto [insertIt, _] = ShardsInfo.emplace(shard,
+            TShardInfo(shard, PendingShards, Memory, PendingBatches, InflightBatches, NextCookie, Closed));
         return insertIt->second;
     }
 
@@ -1808,6 +1834,9 @@ public:
         }
         std::vector<TBatchWithMetadata> batches;
         batches.reserve(it->second.Batches.size());
+        const auto inflightBatches = it->second.CountInflightBatches();
+        YDB_LOG_ENSURE(InflightBatches >= inflightBatches);
+        InflightBatches -= inflightBatches;
         for (auto& batch : it->second.Batches) {
             Memory -= batch.GetMemory();
             --PendingBatches;
@@ -1820,6 +1849,10 @@ public:
 
     bool IsEmpty() const {
         return PendingBatches == 0;
+    }
+
+    bool HasInFlightBatches() const {
+        return InflightBatches != 0;
     }
 
     bool IsFinished() const {
@@ -1844,6 +1877,7 @@ public:
         ShardsInfo = {};
         Memory = 0;
         PendingBatches = 0;
+        InflightBatches = 0;
         Closed = false;
     }
 
@@ -1864,6 +1898,7 @@ private:
     i64 Memory = 0;
     ui64 NextCookie = 1;
     ui64 PendingBatches = 0;
+    ui64 InflightBatches = 0;
     bool Closed = false;
 };
 
@@ -2298,10 +2333,7 @@ public:
     }
 
     bool HasInFlightBatches() const override {
-        const auto& shards = ShardsInfo.GetShards();
-        return !ShardsInfo.IsEmpty() && std::any_of(shards.begin(), shards.end(), [](const auto& entry) {
-            return entry.second.GetBatchesInFlight() != 0;
-        });
+        return ShardsInfo.HasInFlightBatches();
     }
 
     bool IsReady() const override {

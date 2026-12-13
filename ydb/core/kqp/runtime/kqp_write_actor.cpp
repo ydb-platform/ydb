@@ -1013,7 +1013,6 @@ public:
             Counters->WriteActorRemoteShardWrites->Inc();
         }
 
-        YDB_LOG_ENSURE(!TxId || !ev->Get()->Record.HasTxId() || ev->Get()->Record.GetTxId() == *TxId);
         if (!(Mode == EMode::COMMIT && ev->Get()->Record.GetTxId() == *TxId) // not commit response
                 && IsSupersededWriteResult(ev->Cookie, metadata)
                 && IsIgnorableSupersededStatus(ev->Get()->GetStatus())) {
@@ -1024,6 +1023,8 @@ public:
                 {"cookie", ev->Cookie});
             return;
         }
+        // A superseded WRITE can report its old transaction id after PREPARE starts.
+        YDB_LOG_ENSURE(!TxId || !ev->Get()->Record.HasTxId() || ev->Get()->Record.GetTxId() == *TxId);
 
         const bool handleOverload = ev->Get()->GetStatus() == NKikimrDataEvents::TEvWriteResult::STATUS_DISK_GROUP_OUT_OF_SPACE
                     || ev->Get()->GetStatus() == NKikimrDataEvents::TEvWriteResult::STATUS_OVERLOADED;
@@ -1182,7 +1183,10 @@ public:
                 {"shardID", ev->Get()->Record.GetOrigin()},
                 {"sink", this->SelfId()},
                 {"issues", getIssues().ToOneLineString()});
-            if (!InconsistentTx) {
+            // Without a subscription, a sequenced write can safely retry the same batch.
+            if (InconsistentTx || (AttachWriteSeqNum && Mode == EMode::WRITE)) {
+                RetryShard(ev->Get()->Record.GetOrigin());
+            } else {
                 UpdateStats(ev->Get()->Record.GetTxStats());
                 TxManager->SetError(ev->Get()->Record.GetOrigin());
                 RuntimeError(
@@ -1192,8 +1196,6 @@ public:
                         << " Tablet " << ev->Get()->Record.GetOrigin() << " is overloaded. Table `"
                         << TablePath << "`.",
                     getIssues());
-            } else {
-                RetryShard(ev->Get()->Record.GetOrigin());
             }
             return;
         }
@@ -1765,7 +1767,13 @@ public:
         // tablet generation restores the writer chain and answers once.
         if (AttachWriteSeqNum && Mode == EMode::WRITE) {
             // TODO: Mode == EMode::WRITE can miss some cases in case of not Read Committed txs
-            RetryShard(ev->Get()->TabletId);
+            const auto shardId = ev->Get()->TabletId;
+            const auto metadata = ShardedWriteController->GetMessageMetadata(shardId);
+            // Retry only already-sent messages so a late delivery problem from an earlier
+            // attempt cannot trigger the first send of the next batch.
+            if (metadata && metadata->SendAttempts > 0) {
+                RetryShard(shardId);
+            }
             return;
         }
 

@@ -605,6 +605,7 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
         UNIT_ASSERT_VALUES_EQUAL(error->Record.GetStatus(), Ydb::StatusIds::ABORTED);
         UNIT_ASSERT_VALUES_EQUAL(error->Record.IssuesSize(), 1);
         UNIT_ASSERT_VALUES_EQUAL(error->Record.GetIssues(0).issue_code(), ui32(NYql::TIssuesIds::KIKIMR_LOCKS_INVALIDATED));
+        UNIT_ASSERT_VALUES_EQUAL(shard.Tablet().GetTabletCounters().GetValue(COUNTER_SCAN_IN_FLY), 0);
         shard.Runtime.WaitFor("rollback removed the read range", [&] {
             return !shard.Tablet().GetOperationsManager().HasReadLocks(pathId);
         }, Timeout);
@@ -700,13 +701,14 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
         shard.Plan(step, { TxId, SecondTxId });
         shard.WaitForBlockedCommit(commits);
         UNIT_ASSERT_VALUES_EQUAL(shard.Tablet().GetSnapshotOrdering().GetLastCompletedTx(), NOlap::TSnapshot(step, TxId));
-        shard.Runtime.WaitFor("scan admitted before second commit completes", [&] {
-            return shard.Tablet().GetTabletCounters().GetValue(COUNTER_SCAN_IN_FLY) == 1;
+        shard.Runtime.WaitFor("scan released from the snapshot queue before the second commit completes", [&] {
+            return shard.Tablet().GetTabletCounters().GetValue(COUNTER_SCANS_WAITING_SNAPSHOT) == 0;
         }, Timeout);
 
         commits.Stop().Unblock();
         UNIT_ASSERT(reader.WaitScannerAnswer(Timeout));
         UNIT_ASSERT(!reader.IsError());
+        UNIT_ASSERT_VALUES_EQUAL(shard.Tablet().GetTabletCounters().GetValue(COUNTER_SCAN_IN_FLY), 1);
         reader.Ack();
         const auto rows = reader.ContinueReadAll();
         UNIT_ASSERT(reader.IsCorrectlyFinished());

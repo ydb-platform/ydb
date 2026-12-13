@@ -6,7 +6,6 @@
 #include "engines/reader/transaction/tx_internal_scan.h"
 #include "engines/reader/transaction/tx_scan.h"
 
-#include <ydb/core/base/appdata_fwd.h>
 #include <ydb/core/kqp/common/events/scan.h>
 #include <ydb/core/protos/kqp.pb.h>
 
@@ -72,8 +71,6 @@ void TColumnShard::Handle(TEvDataShard::TEvKqpScan::TPtr& ev, const TActorContex
     }
 
     SnapshotOrdering.OnScanAdmitted(readVersion);
-    ScanTxInFlight.insert({ txId, TAppData::TimeProvider->Now() });
-    Counters.GetTabletCounters()->SetCounter(COUNTER_SCAN_IN_FLY, ScanTxInFlight.size());
     Execute(new NOlap::NReader::TTxScan(this, ev, std::move(target)), ctx);
 }
 

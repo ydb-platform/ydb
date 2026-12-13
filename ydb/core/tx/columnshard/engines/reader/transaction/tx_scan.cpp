@@ -221,6 +221,8 @@ void TTxScan::StartScanActor(const TReadMetadataBase::TConstPtr& readMetadataRan
             TDuration::MilliSeconds(request.GetTimeoutMs()), readMetadataRange, request.GetDataFormat(), Self->Counters.GetScanCounters(),
             cpuLimits, std::move(orbit), rawPathId, GetSchedulerPool()), TMailboxType::HTSwap, scanPoolId);
     Self->InFlightReadsTracker.AddScanActorId(requestCookie, scanActorId);
+    Self->ScanTxInFlight.emplace(request.GetTxId(), AdmittedAt);
+    Self->Counters.GetTabletCounters()->SetCounter(NColumnShard::COUNTER_SCAN_IN_FLY, Self->ScanTxInFlight.size());
 
     YDB_LOG_DEBUG("",
         {"event", "TTxScan started"},

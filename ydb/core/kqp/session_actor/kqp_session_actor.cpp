@@ -1706,15 +1706,14 @@ public:
 
         const bool collectAffectedRows = QueryState->GetCollectAffectedRows();
         if (collectAffectedRows) {
+            // Reject CTAS before its first statement creates a temporary table.
+            if (QueryState->IsCreateTableAs()) {
+                ReplyQueryError(Ydb::StatusIds::UNSUPPORTED,
+                    "CREATE TABLE AS SELECT does not support affected rows statistics (CollectAffectedRows).");
+                return false;
+            }
             for (const auto& tx : phyQuery.GetTransactions()) {
-                const auto& schemeOp = tx.GetSchemeOperation();
-                // CTAS starts with a scheme operation that creates a temporary table.
-                if (schemeOp.HasCreateTable() || schemeOp.HasCreateColumnTable() || schemeOp.HasCreateExternalTable()) {
-                    ReplyQueryError(Ydb::StatusIds::UNSUPPORTED,
-                        "CREATE TABLE does not support affected rows statistics (CollectAffectedRows).");
-                    return false;
-                }
-                if (schemeOp.HasTruncateTable() || FindTableTruncateSink(tx)) {
+                if (tx.GetSchemeOperation().HasTruncateTable() || FindTableTruncateSink(tx)) {
                     ReplyQueryError(Ydb::StatusIds::UNSUPPORTED,
                         "TRUNCATE TABLE does not support affected rows statistics (CollectAffectedRows).");
                     return false;

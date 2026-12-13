@@ -3,6 +3,9 @@
 
 #include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/utils/log/log.h>
+#include <yql/essentials/public/decimal/yql_decimal.h>
+
+#include <cstdio>
 
 using namespace NYql;
 using namespace NYql::NNodes;
@@ -273,6 +276,20 @@ namespace {
         }
     }
 
+    // ANALYZE hashes a Decimal value as its scaled 16-byte TInt128, so the literal is converted the same way
+    TMaybe<NYql::NDecimal::TInt128> ParseDecimalLiteral(const TString& value, const TString& columnType) {
+        unsigned precision = 0;
+        unsigned scale = 0;
+        if (std::sscanf(columnType.c_str(), "Decimal(%u,%u)", &precision, &scale) != 2) {
+            return Nothing();
+        }
+        const NYql::NDecimal::TInt128 result = NYql::NDecimal::FromStringEx(value, precision, scale);
+        if (!NYql::NDecimal::IsNormal(result)) {
+            return Nothing();
+        }
+        return result;
+    }
+
     TMaybe<ui32> EstimateEqualityPredicateBySketchImpl(NYql::NNodes::TExprBase maybeLiteral, TString columnType,
                                         const std::shared_ptr<NKikimr::TCountMinSketch>& countMinSketch) {
         const TMaybe<TString> literal = ExtractLiteral(maybeLiteral);
@@ -308,7 +325,13 @@ namespace {
             } else if (columnType == "Float") {
                 float val = FromString<float>(value);
                 return countMinSketch->Probe(reinterpret_cast<const char*>(&val), sizeof(val));
-            } else if (columnType == "Double" || columnType.StartsWith("Decimal")) {
+            } else if (columnType.StartsWith("Decimal")) {
+                const auto val = ParseDecimalLiteral(value, columnType);
+                if (!val) {
+                    return Nothing();
+                }
+                return countMinSketch->Probe(reinterpret_cast<const char*>(&*val), sizeof(*val));
+            } else if (columnType == "Double") {
                 double val = FromString<double>(value);
                 return countMinSketch->Probe(reinterpret_cast<const char*>(&val), sizeof(val));
             } else if (columnType == "Date") {

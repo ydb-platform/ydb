@@ -14,6 +14,7 @@
 #include <ydb/core/base/statestorage.h>
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/testlib/actors/block_events.h>
+#include <ydb/core/mind/tenant_pool.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
@@ -969,11 +970,12 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
 
         const auto valid = validate(/*delayResponse=*/!Remote);
         UNIT_ASSERT_VALUES_EQUAL_C(valid->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, valid->Get()->Record.GetError());
-        const auto& validated = valid->Get()->Record.GetSchema();
-        for (ui32 i : {2, 3}) {
-            const auto& expression = validated.GetColumns(i).GetDefaultFromExpression();
-            UNIT_ASSERT_VALUES_EQUAL(expression.DependencyColumnNamesSize(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(expression.GetDependencyColumnNames(0), "key");
+        const auto& validated = valid->Get()->Record.GetResult();
+        UNIT_ASSERT_VALUES_EQUAL(validated.ColumnsSize(), 6);
+        for (ui32 i : {1, 2}) {
+            const auto& column = validated.GetColumns(i);
+            UNIT_ASSERT_VALUES_EQUAL(column.DependenciesSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(column.GetDependencies(0), "key");
         }
 
         auto& column = *schema.MutableColumns(1);
@@ -983,7 +985,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             const auto response = validate();
             const auto& result = response->Get()->Record;
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), Ydb::StatusIds::BAD_REQUEST, result.GetError());
-            UNIT_ASSERT(!result.HasSchema());
+            UNIT_ASSERT(!result.HasResult());
             UNIT_ASSERT_STRING_CONTAINS(result.GetError(), issue);
         };
 
@@ -1023,10 +1025,14 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
 
     Y_UNIT_TEST(ColumnExpressionValidationChecksMemoryBudget) {
         constexpr ui64 stringLimit = 64 * 1024;
+        constexpr ui64 nodeLimit = 512;
         NKikimrKqp::TKqpSetting stringBudget;
         stringBudget.SetName("_KqpExprStringsAllocationLimit");
         stringBudget.SetValue(ToString(stringLimit));
-        TKikimrRunner kikimr(TKikimrSettings(DefaultExprAppConfig()).SetKqpSettings({stringBudget})
+        NKikimrKqp::TKqpSetting nodeBudget;
+        nodeBudget.SetName("_KqpExprNodesAllocationLimit");
+        nodeBudget.SetValue(ToString(nodeLimit));
+        TKikimrRunner kikimr(TKikimrSettings(DefaultExprAppConfig()).SetKqpSettings({stringBudget, nodeBudget})
             .SetWithSampleTables(false).SetUseRealThreads(false));
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
         const auto edge = runtime.AllocateEdgeActor();
@@ -1055,12 +1061,12 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         }
         const auto accepted = validate(wide);
         UNIT_ASSERT_VALUES_EQUAL_C(accepted->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, accepted->Get()->Record.GetError());
-        const auto& validated = accepted->Get()->Record.GetSchema();
-        UNIT_ASSERT_VALUES_EQUAL(validated.ColumnsSize(), wide.ColumnsSize());
-        for (size_t i = 2; i < validated.ColumnsSize(); i += 2) {
-            const auto& expression = validated.GetColumns(i).GetDefaultFromExpression();
-            UNIT_ASSERT_VALUES_EQUAL(expression.DependencyColumnNamesSize(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(expression.GetDependencyColumnNames(0), "key");
+        const auto& validated = accepted->Get()->Record.GetResult();
+        UNIT_ASSERT_VALUES_EQUAL(validated.ColumnsSize(), 128);
+        for (size_t i = 1; i < validated.ColumnsSize(); i += 2) {
+            const auto& column = validated.GetColumns(i);
+            UNIT_ASSERT_VALUES_EQUAL(column.DependenciesSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(column.GetDependencies(0), "key");
         }
 
         NKikimrSchemeOp::TTableDescription oversized;
@@ -1074,7 +1080,57 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         const auto rejected = validate(oversized);
         UNIT_ASSERT_VALUES_EQUAL_C(rejected->Get()->Record.GetStatus(), Ydb::StatusIds::BAD_REQUEST, rejected->Get()->Record.GetError());
         UNIT_ASSERT_STRING_CONTAINS(rejected->Get()->Record.GetError(), TStringBuilder() << "Too large string pool, allowed: " << stringLimit);
-        UNIT_ASSERT(!rejected->Get()->Record.HasSchema());
+        UNIT_ASSERT(!rejected->Get()->Record.HasResult());
+
+        TStringBuilder manyNodes;
+        manyNodes << "CAST(ListLength(AsList(0ul";
+        for (ui64 i = 1; i < 2 * nodeLimit; ++i) {
+            manyNodes << ", " << i << "ul";
+        }
+        manyNodes << ")) AS Uint64)";
+        column.SetType("Uint64");
+        expression.SetExprText(manyNodes);
+        for (bool writable : {true, false}) {
+            expression.SetWritable(writable);
+            const auto result = validate(oversized);
+            UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Record.GetStatus(), Ydb::StatusIds::BAD_REQUEST, result->Get()->Record.GetError());
+            UNIT_ASSERT_STRING_CONTAINS(result->Get()->Record.GetError(), TStringBuilder() << "Too many allocated nodes, allowed: " << nodeLimit);
+            UNIT_ASSERT(!result->Get()->Record.HasResult());
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(ColumnExpressionValidationChecksWriteFlags, EnableIndexStreamWrite) {
+        auto config = DefaultExprAppConfig();
+        auto& tableService = *config.MutableTableServiceConfig();
+        tableService.SetEnableIndexStreamWrite(EnableIndexStreamWrite);
+        tableService.SetEnableCompileTimeDefaults(!EnableIndexStreamWrite);
+        TKikimrRunner kikimr(TKikimrSettings(config).SetWithSampleTables(false).SetUseRealThreads(false));
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        const auto edge = runtime.AllocateEdgeActor();
+
+        for (bool writable : {true, false}) {
+            NKikimrSchemeOp::TTableDescription schema;
+            auto& column = *schema.AddColumns();
+            column.SetName("value");
+            column.SetType("Uint64");
+            auto& expression = *column.MutableDefaultFromExpression();
+            expression.SetWritable(writable);
+            expression.SetStored(true);
+            expression.SetExprText(writable ? "RandomNumber(1)" : "1ul");
+            runtime.Send(new IEventHandle(MakeKqpColumnExpressionValidationID(runtime.GetNodeId()), edge,
+                new NPrivateEvents::TEvValidateColumnExpressionsRequest(schema)));
+            const auto result = runtime.GrabEdgeEvent<NPrivateEvents::TEvValidateColumnExpressionsResponse>(edge, TDuration::Seconds(30));
+            UNIT_ASSERT(result);
+            if (!writable && EnableIndexStreamWrite) {
+                UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, result->Get()->Record.GetError());
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Record.GetStatus(), Ydb::StatusIds::BAD_REQUEST, result->Get()->Record.GetError());
+                UNIT_ASSERT_STRING_CONTAINS(result->Get()->Record.GetError(), writable
+                    ? "DEFAULT expressions require EnableIndexStreamWrite and EnableCompileTimeDefaults"
+                    : "Generated columns require EnableIndexStreamWrite");
+                UNIT_ASSERT(!result->Get()->Record.HasResult());
+            }
+        }
     }
 
     Y_UNIT_TEST(ColumnExpressionValidationSharesCompileLimit) {
@@ -1116,6 +1172,18 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         const auto valid = test.ReceiveValidation();
         UNIT_ASSERT_VALUES_EQUAL_C(valid->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS,
             valid->Get()->Record.GetError());
+
+        auto pool = MakeHolder<TEvTenantPool::TEvTenantPoolStatus>();
+        pool->Record.AddSlots()->SetAssignedTenant("/Root/Compute");
+        test.Runtime.Send(new IEventHandle(test.CompileServiceActor, test.Edge, pool.Release()));
+        send("/Root");
+        const auto stale = test.ReceiveValidation();
+        UNIT_ASSERT_VALUES_EQUAL_C(stale->Get()->Record.GetStatus(), Ydb::StatusIds::UNAVAILABLE,
+            stale->Get()->Record.GetError());
+        send("/Root/Compute");
+        const auto assigned = test.ReceiveValidation();
+        UNIT_ASSERT_VALUES_EQUAL_C(assigned->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS,
+            assigned->Get()->Record.GetError());
     }
 
     Y_UNIT_TEST_TWIN(QueryWaitsForColumnExpressionValidation, SplitFirst) {

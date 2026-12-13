@@ -9,6 +9,10 @@ namespace NActors {
 class IActor;
 }
 
+namespace NKikimrSchemeOp {
+class TTableDescription;
+}
+
 namespace NKikimr::NKqp::NPrivateEvents {
 
 struct TEvValidateColumnExpressionsRequest
@@ -17,10 +21,8 @@ struct TEvValidateColumnExpressionsRequest
 {
     TEvValidateColumnExpressionsRequest() = default;
 
-    explicit TEvValidateColumnExpressionsRequest(const NKikimrSchemeOp::TTableDescription& schema, TInstant deadline = TInstant::Max()) {
-        Record.MutableSchema()->CopyFrom(schema);
-        Record.SetDeadlineMicros(deadline.MicroSeconds());
-    }
+    explicit TEvValidateColumnExpressionsRequest(const NKikimrSchemeOp::TTableDescription& schema, TInstant deadline = TInstant::Max());
+    TEvValidateColumnExpressionsRequest(const NKikimrKqp::TColumnExpressionValidationInput& input, TInstant deadline);
 };
 
 struct TEvValidateColumnExpressionsResponse
@@ -44,6 +46,8 @@ inline bool IsRetryableColumnExpressionValidationStatus(Ydb::StatusIds::StatusCo
 }
 
 NActors::IActor* CreateColumnExpressionValidator(NActors::TActorId replyTo, TString database,
-    NKikimrSchemeOp::TTableDescription schema);
+    const NKikimrSchemeOp::TTableDescription& schema);
+
+NKikimrSchemeOp::TTableDescription MakeValidatedColumnDependencies(const NKikimrKqp::TColumnExpressionValidationResult& result);
 
 } // namespace NKikimr::NKqp

@@ -57,14 +57,17 @@ bool ExpandGeneratedColumnLambdas(TExprNode::TPtr& lambda, TTypeAnnotationContex
     return NColumnExpression::ExpandColumnLambdas(lambda, ctx, types);
 }
 
-bool AnnotateGeneratedColumn(TExprNode::TPtr& lambda, const TGeneratedColumnValidation& validation, TRowUdfChecks& udfs, TExprContext& ctx)
+bool AnnotateGeneratedColumn(TExprNode::TPtr& lambda, const TGeneratedColumnValidation& validation, TRowUdfChecks& udfs,
+    TExprContext& ctx, const TColumnExpressionSql& sql)
 {
     // A row lambda has no provider I/O or query-level expression evaluation stages.
     const auto transform = NColumnExpression::StartColumnExpressionTransform(ctx, validation.Types);
 
     // Expanding a nested lambda can replace the outer row argument.
     // Bind the schema to the expanded lambda before annotating its body.
-    if (!ExpandGeneratedColumnLambdas(lambda, validation.Types, ctx)) {
+    if (!ExpandGeneratedColumnLambdas(lambda, validation.Types, ctx)
+        || !NColumnExpression::CheckColumnExpressionMemoryBudget(*lambda, ctx, sql))
+    {
         return false;
     }
     const auto* row = InternColumnType(validation.RowType, ctx);
@@ -72,7 +75,8 @@ bool AnnotateGeneratedColumn(TExprNode::TPtr& lambda, const TGeneratedColumnVali
         return false;
     }
     auto annotator = CreateTypeAnnotationTransformer(MakeColumnCallableAnnotator(validation, udfs), validation.Types);
-    return InstantTransform(*annotator, lambda, ctx) == IGraphTransformer::TStatus::Ok;
+    return InstantTransform(*annotator, lambda, ctx) == IGraphTransformer::TStatus::Ok
+        && NColumnExpression::CheckColumnExpressionMemoryBudget(*lambda, ctx, sql);
 }
 
 bool CheckGeneratedColumnDependencies(const TString& name, const THashSet<TString>& refs,
@@ -97,7 +101,7 @@ bool CheckGeneratedColumnDependencies(const TString& name, const THashSet<TStrin
 }
 
 bool CheckGeneratedColumnType(const TGeneratedColumnDefinition& column, const TExprNode& lambda,
-    const TGeneratedColumnValidation& validation, TRowUdfChecks& udfs, TExprContext& ctx)
+    const TGeneratedColumnValidation& validation, TRowUdfChecks& udfs, TExprContext& ctx, const TColumnExpressionSql& sql)
 {
     if (!column.DeclaredType) {
         return true;
@@ -120,7 +124,7 @@ bool CheckGeneratedColumnType(const TGeneratedColumnDefinition& column, const TE
 
         // Check the coercion used at write time on a separate lambda. Keep the original projection.
         auto probe = ctx.DeepCopyLambda(lambda, std::move(body));
-        if (!AnnotateGeneratedColumn(probe, validation, udfs, ctx)) {
+        if (!AnnotateGeneratedColumn(probe, validation, udfs, ctx, sql)) {
             return false;
         }
         const auto resolved = CheckResolvedRowExpression(probe->Tail(), udfs);
@@ -169,7 +173,7 @@ TMaybe<TCompiledGeneratedColumn> ValidateGeneratedColumn(const TGeneratedColumnD
         return Nothing();
     }
 
-    if (!AnnotateGeneratedColumn(lambda, validation, udfs, ctx)) {
+    if (!AnnotateGeneratedColumn(lambda, validation, udfs, ctx, sql)) {
         return Nothing();
     }
     if (const auto* name = udfs.FirstUncheckedName()) {
@@ -183,7 +187,7 @@ TMaybe<TCompiledGeneratedColumn> ValidateGeneratedColumn(const TGeneratedColumnD
         return Nothing();
     }
     const auto resolved = CheckResolvedRowExpression(lambda->Tail(), udfs);
-    if (!ReportGeneratedColumnDeterminism(resolved, column.Name, ctx) || !CheckGeneratedColumnType(column, *lambda, validation, udfs, ctx)) {
+    if (!ReportGeneratedColumnDeterminism(resolved, column.Name, ctx) || !CheckGeneratedColumnType(column, *lambda, validation, udfs, ctx, sql)) {
         return Nothing();
     }
 

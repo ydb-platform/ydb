@@ -631,6 +631,30 @@ TExprNode::TPtr CompileDefaultExpr(const TString& expression, ui32 exprTextVersi
 
 namespace NColumnExpression {
 
+bool CheckColumnExpressionMemoryBudget(const TExprNode& root, TExprContext& ctx, const TColumnExpressionSql& sql) {
+    if (!sql.EnforceMemoryBudget) {
+        return true;
+    }
+    if (ctx.ExprNodes.size() > ctx.NodesAllocationLimit) {
+        const auto liveNodes = static_cast<ui64>(std::count_if(ctx.ExprNodes.begin(), ctx.ExprNodes.end(), [](const auto& node) {
+            return !node->Dead();
+        }));
+        if (liveNodes > ctx.NodesAllocationLimit) {
+            ctx.AddError(YqlIssue(ctx.GetPosition(root.Pos()), TIssuesIds::CORE_GC_NODES_LIMIT_EXCEEDED,
+                TStringBuilder() << "Too many allocated nodes, allowed: " << ctx.NodesAllocationLimit << ", current: " << liveNodes));
+            return false;
+        }
+    }
+
+    const auto poolSize = ctx.StringPool.MemoryAllocated() + ctx.StringPool.MemoryWaste();
+    if (poolSize > ctx.StringsAllocationLimit) {
+        ctx.AddError(YqlIssue(ctx.GetPosition(root.Pos()), TIssuesIds::CORE_GC_STRINGS_LIMIT_EXCEEDED,
+            TStringBuilder() << "Too large string pool, allowed: " << ctx.StringsAllocationLimit << ", current: " << poolSize));
+        return false;
+    }
+    return true;
+}
+
 bool ExpandColumnLambdas(TExprNode::TPtr& lambda, TExprContext& ctx, TTypeAnnotationContext& types) {
     auto expand = CreateFunctorTransformer([&types](const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx) {
         return ExpandApply(input, output, ctx, types);
@@ -643,13 +667,15 @@ bool ExpandColumnLambdas(TExprNode::TPtr& lambda, TExprContext& ctx, TTypeAnnota
 namespace {
 
 bool AnnotateDefaultColumnLambda(TExprNode::TPtr& lambda, const TStructExprType* rowType,
-    TExprContext& ctx, TTypeAnnotationContext& types, bool disablePgCompatibility)
+    TExprContext& ctx, TTypeAnnotationContext& types, bool disablePgCompatibility, const TColumnExpressionSql& sql)
 {
     const auto transform = NColumnExpression::StartColumnExpressionTransform(ctx, types);
     // Expanding a nested lambda can replace the outer row argument.
     return NColumnExpression::ExpandColumnLambdas(lambda, ctx, types)
+        && NColumnExpression::CheckColumnExpressionMemoryBudget(*lambda, ctx, sql)
         && UpdateLambdaAllArgumentsTypes(lambda, {rowType}, ctx)
-        && NKikimr::NKqp::InstantAnnotateKqpTypes(lambda, ctx, types, disablePgCompatibility);
+        && NKikimr::NKqp::InstantAnnotateKqpTypes(lambda, ctx, types, disablePgCompatibility)
+        && NColumnExpression::CheckColumnExpressionMemoryBudget(*lambda, ctx, sql);
 }
 
 } // namespace
@@ -661,7 +687,7 @@ bool ValidateDefaultColumnDefinition(const TString& expression, ui32 exprTextVer
     auto lambda = CompileDefaultExpr(expression, exprTextVersion, columnName, ctx, sql);
     const auto* emptyRowType = ctx.MakeType<TStructExprType>(TVector<const TItemExprType*>{});
     if (!lambda || !CheckTypeAnnotationEffects(lambda->TailPtr(), ctx)
-        || !AnnotateDefaultColumnLambda(lambda, emptyRowType, ctx, types, disablePgCompatibility))
+        || !AnnotateDefaultColumnLambda(lambda, emptyRowType, ctx, types, disablePgCompatibility, sql))
     {
         return false;
     }
@@ -691,7 +717,7 @@ bool ValidateDefaultColumnDefinition(const TString& expression, ui32 exprTextVer
 
     if (needsConversion) {
         auto probe = ctx.DeepCopyLambda(*lambda, std::move(body));
-        if (!AnnotateDefaultColumnLambda(probe, emptyRowType, ctx, types, disablePgCompatibility)) {
+        if (!AnnotateDefaultColumnLambda(probe, emptyRowType, ctx, types, disablePgCompatibility, sql)) {
             return false;
         }
         expressionType = probe->GetTypeAnn().Get();

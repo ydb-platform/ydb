@@ -344,49 +344,7 @@ runs:
 
         TEST_RETRY_COUNT=${{ inputs.test_retry_count }}
         IS_TEST_RESULT_IGNORED=0
-        DASHBOARD_SANITIZER=""
-
-        case "$BUILD_PRESET" in
-          debug)
-            params+=(--build "debug")
-            ;;
-          relwithdebinfo)
-            params+=(--build "relwithdebinfo")
-            ;;
-          release)
-            params+=(--build "release")
-            ;;
-          release-asan)
-            params+=(
-              --build "release" --sanitize="address"
-            )
-            DASHBOARD_SANITIZER="address"
-            ;;
-          release-tsan)
-            params+=(
-              --build "release" --sanitize="thread"
-            )
-            DASHBOARD_SANITIZER="thread"
-            if [ -z "$TEST_RETRY_COUNT" ]; then
-              TEST_RETRY_COUNT=1
-            fi
-            IS_TEST_RESULT_IGNORED=1
-            ;;
-          release-msan)
-            params+=(
-              --build "release" --sanitize="memory"
-            )
-            DASHBOARD_SANITIZER="memory"
-            if [ -z "$TEST_RETRY_COUNT" ]; then
-              TEST_RETRY_COUNT=1
-            fi
-            IS_TEST_RESULT_IGNORED=1
-            ;;
-          *)
-            echo "Invalid preset: $BUILD_PRESET"
-            exit 1
-            ;;
-        esac
+        source "$GITHUB_ACTION_PATH/build_profile_args.sh"
 
         echo "IS_TEST_RESULT_IGNORED=$IS_TEST_RESULT_IGNORED" >> $GITHUB_ENV
 

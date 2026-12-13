@@ -1021,6 +1021,62 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         }
     }
 
+    Y_UNIT_TEST(ColumnExpressionValidationChecksMemoryBudget) {
+        constexpr ui64 stringLimit = 64 * 1024;
+        NKikimrKqp::TKqpSetting stringBudget;
+        stringBudget.SetName("_KqpExprStringsAllocationLimit");
+        stringBudget.SetValue(ToString(stringLimit));
+        TKikimrRunner kikimr(TKikimrSettings(DefaultExprAppConfig()).SetKqpSettings({stringBudget})
+            .SetWithSampleTables(false).SetUseRealThreads(false));
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        const auto edge = runtime.AllocateEdgeActor();
+        const auto validate = [&](const NKikimrSchemeOp::TTableDescription& schema) {
+            runtime.Send(new IEventHandle(MakeKqpColumnExpressionValidationID(runtime.GetNodeId()), edge,
+                new NPrivateEvents::TEvValidateColumnExpressionsRequest(schema)));
+            auto result = runtime.GrabEdgeEvent<NPrivateEvents::TEvValidateColumnExpressionsResponse>(edge, TDuration::Seconds(30));
+            UNIT_ASSERT(result);
+            return result;
+        };
+
+        NKikimrSchemeOp::TTableDescription wide;
+        auto& key = *wide.AddColumns();
+        key.SetName("key");
+        key.SetType("Uint64");
+        key.SetNotNull(true);
+        for (ui32 i = 0; i < 128; ++i) {
+            const bool writable = i % 2 == 0;
+            auto& column = *wide.AddColumns();
+            column.SetName(TStringBuilder() << "value" << i);
+            column.SetType("Uint64");
+            auto& expression = *column.MutableDefaultFromExpression();
+            expression.SetWritable(writable);
+            expression.SetStored(true);
+            expression.SetExprText(writable ? "RandomNumber(1)" : "key + 1ul");
+        }
+        const auto accepted = validate(wide);
+        UNIT_ASSERT_VALUES_EQUAL_C(accepted->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, accepted->Get()->Record.GetError());
+        const auto& validated = accepted->Get()->Record.GetSchema();
+        UNIT_ASSERT_VALUES_EQUAL(validated.ColumnsSize(), wide.ColumnsSize());
+        for (int i = 2; i < validated.ColumnsSize(); i += 2) {
+            const auto& expression = validated.GetColumns(i).GetDefaultFromExpression();
+            UNIT_ASSERT_VALUES_EQUAL(expression.DependencyColumnNamesSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(expression.GetDependencyColumnNames(0), "key");
+        }
+
+        NKikimrSchemeOp::TTableDescription oversized;
+        auto& column = *oversized.AddColumns();
+        column.SetName("value");
+        column.SetType("String");
+        auto& expression = *column.MutableDefaultFromExpression();
+        expression.SetWritable(true);
+        expression.SetStored(true);
+        expression.SetExprText(TStringBuilder() << "CAST('" << TString(2 * stringLimit, 'x') << "' AS String)");
+        const auto rejected = validate(oversized);
+        UNIT_ASSERT_VALUES_EQUAL_C(rejected->Get()->Record.GetStatus(), Ydb::StatusIds::BAD_REQUEST, rejected->Get()->Record.GetError());
+        UNIT_ASSERT_STRING_CONTAINS(rejected->Get()->Record.GetError(), TStringBuilder() << "Too large string pool, allowed: " << stringLimit);
+        UNIT_ASSERT(!rejected->Get()->Record.HasSchema());
+    }
+
     Y_UNIT_TEST(ColumnExpressionValidationSharesCompileLimit) {
         TCompileAdmissionTest test;
         auto bootstraps = test.BlockWorkerBootstraps();
@@ -1040,6 +1096,26 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         test.SendValidation();
         const auto retried = test.ReceiveValidation();
         UNIT_ASSERT_VALUES_EQUAL_C(retried->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, retried->Get()->Record.GetError());
+    }
+
+    Y_UNIT_TEST(ColumnExpressionValidationChecksExpectedComputeDatabase) {
+        TCompileAdmissionTest test;
+        const auto send = [&](const TString& database) {
+            auto request = MakeHolder<NPrivateEvents::TEvValidateColumnExpressionsRequest>(NKikimrSchemeOp::TTableDescription{});
+            request->Record.SetExpectedComputeDatabase(database);
+            test.Runtime.Send(new IEventHandle(MakeKqpColumnExpressionValidationID(test.Runtime.GetNodeId()),
+                test.Edge, request.Release()));
+        };
+
+        send("/Root/Other");
+        const auto wrong = test.ReceiveValidation();
+        UNIT_ASSERT_VALUES_EQUAL_C(wrong->Get()->Record.GetStatus(), Ydb::StatusIds::UNAVAILABLE,
+            wrong->Get()->Record.GetError());
+
+        send("/Root");
+        const auto valid = test.ReceiveValidation();
+        UNIT_ASSERT_VALUES_EQUAL_C(valid->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS,
+            valid->Get()->Record.GetError());
     }
 
     Y_UNIT_TEST_TWIN(QueryWaitsForColumnExpressionValidation, SplitFirst) {

@@ -339,22 +339,37 @@ private:
 
 private:
     void Handle(NPrivateEvents::TEvValidateColumnExpressionsRequest::TPtr& ev) {
+        const auto reply = [&](Ydb::StatusIds::StatusCode status, TString error) {
+            auto response = MakeHolder<NPrivateEvents::TEvValidateColumnExpressionsResponse>();
+            response->Record.SetStatus(status);
+            response->Record.SetError(std::move(error));
+            Send(ev->Sender, response.Release(), 0, ev->Cookie);
+        };
+
         // Check capacity before parsing a remote request.
-        if (CanStartCompilation()) {
-            const auto requestOwner = NActors::ActorIdFromProto(ev->Get()->Record.GetOwner());
-            const auto owner = requestOwner ? requestOwner : ev->Sender;
-            const auto [it, inserted] = ActiveColumnExpressionValidations.try_emplace(owner, ev->Sender, ev->Cookie);
-            if (inserted) {
-                it->second.Worker = Register(CreateColumnExpressionValidationWorker(std::move(ev), TableServiceConfig,
-                    KqpSettings, ModuleResolverState, owner));
-                return;
+        if (!CanStartCompilation()) {
+            return reply(Ydb::StatusIds::OVERLOADED, "KQP column expression validation is busy");
+        }
+
+        const auto& record = ev->Get()->Record;
+        if (record.HasExpectedComputeDatabase()) {
+            const auto& tenant = AppData()->TenantName;
+            const auto localDatabase = CanonizePath(tenant.empty() ? AppData()->DomainsInfo->GetDomain()->Name : tenant);
+            if (localDatabase != record.GetExpectedComputeDatabase()) {
+                return reply(Ydb::StatusIds::UNAVAILABLE, "KQP node does not serve the expected compute database");
             }
         }
 
-        auto response = MakeHolder<NPrivateEvents::TEvValidateColumnExpressionsResponse>();
-        response->Record.SetStatus(Ydb::StatusIds::OVERLOADED);
-        response->Record.SetError("KQP column expression validation is busy");
-        Send(ev->Sender, response.Release(), 0, ev->Cookie);
+        const auto requestOwner = NActors::ActorIdFromProto(record.GetOwner());
+        const auto owner = requestOwner ? requestOwner : ev->Sender;
+        const auto [it, inserted] = ActiveColumnExpressionValidations.try_emplace(owner, ev->Sender, ev->Cookie);
+        if (inserted) {
+            it->second.Worker = Register(CreateColumnExpressionValidationWorker(std::move(ev), TableServiceConfig,
+                KqpSettings, ModuleResolverState, owner));
+            return;
+        }
+
+        reply(Ydb::StatusIds::OVERLOADED, "KQP column expression validation is busy");
     }
 
     void Handle(NPrivateEvents::TEvCancelColumnExpressionValidation::TPtr& ev) {

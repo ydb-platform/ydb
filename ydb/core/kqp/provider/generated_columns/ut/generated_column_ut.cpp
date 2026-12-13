@@ -230,6 +230,15 @@ Y_UNIT_TEST_SUITE(GeneratedColumnCompiler) {
         UNIT_ASSERT_STRING_CONTAINS(Ctx.IssueManager.GetIssues().ToString(), "expression can evaluate to NULL");
     }
 
+    Y_UNIT_TEST_F(DefaultDefinitionsUseIndependentTransformState, TFixture) {
+        const auto* uintType = Ctx.MakeType<TDataExprType>(EDataSlot::Uint64);
+        const auto* optionalUint = Ctx.MakeType<TOptionalExprType>(uintType);
+        UNIT_ASSERT_C(ValidateDefaultColumnDefinition("RandomNumber(1)", 1, "first", *optionalUint, Ctx, Sql, Types, false),
+            Ctx.IssueManager.GetIssues().ToString());
+        UNIT_ASSERT_C(ValidateDefaultColumnDefinition("(($x?) -> (COALESCE($x, RandomNumber(1))))()", 1, "second",
+            *optionalUint, Ctx, Sql, Types, false), Ctx.IssueManager.GetIssues().ToString());
+    }
+
     Y_UNIT_TEST_F(DefaultDefinitionRejectsInvalidImplicitConversion, TFixture) {
         const auto* timestamp = Ctx.MakeType<TDataExprType>(EDataSlot::Timestamp);
         UNIT_ASSERT(!ValidateDefaultColumnDefinition("RandomNumber(1)", 1, "ts", *timestamp, Ctx, Sql, Types, false));

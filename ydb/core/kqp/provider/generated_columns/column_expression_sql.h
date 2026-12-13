@@ -11,6 +11,8 @@ struct TColumnExpressionSql {
     NSQLTranslation::TTranslationSettings Settings;
     bool IsAmbiguityError = false;
     IModuleResolver::TPtr Modules;
+    // Schema requests supply standalone text without the surrounding CREATE grammar.
+    bool CheckStandaloneGeneratedExpression = false;
 };
 
 } // namespace NYql

@@ -44,6 +44,6 @@ inline bool IsRetryableColumnExpressionValidationStatus(Ydb::StatusIds::StatusCo
 }
 
 NActors::IActor* CreateColumnExpressionValidator(NActors::TActorId replyTo, TString database,
-    NKikimrSchemeOp::TTableDescription schema, bool validateStoredDefaults = false);
+    NKikimrSchemeOp::TTableDescription schema);
 
 } // namespace NKikimr::NKqp

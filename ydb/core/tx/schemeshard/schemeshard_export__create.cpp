@@ -441,18 +441,25 @@ private:
 
             if (exportInfo.IncludeIndexData && path.Base()->IsTable()) {
                 for (const auto& [childName, childPathId] : path.Base()->GetChildren()) {
-                    TVector<TString> childParts;
-                    childParts.push_back(childName);
-
                     auto childPath = path.Child(childName);
                     if (childPath.IsDeleted() || !childPath.IsTableIndex()) {
                         continue;
                     }
-                    // An async index may lag behind the base table snapshot. Restore it by building
-                    // from the exported table data instead of exporting its impl table.
-                    if (childPath.IsTableIndex(NKikimrSchemeOp::EIndexTypeGlobalAsync)) {
+
+                    const auto& indexInfo = Self->Indexes.at(childPathId);
+                    if (indexInfo->State != NKikimrSchemeOp::EIndexStateReady
+                        || Self->IsActiveIndexRebuildReplacement(*childPath.Base()))
+                    {
                         continue;
                     }
+
+                    // An async index may lag behind the base table snapshot. Restore it by building
+                    // from the exported table data instead of exporting its impl table.
+                    if (indexInfo->Type == NKikimrSchemeOp::EIndexTypeGlobalAsync) {
+                        continue;
+                    }
+
+                    TVector<TString> childParts{childName};
                     for (const auto& [implTableName, implTablePathId] : childPath.Base()->GetChildren()) {
                         auto implTablePath = childPath.Child(implTableName);
                         if (implTablePath.IsDeleted()) {

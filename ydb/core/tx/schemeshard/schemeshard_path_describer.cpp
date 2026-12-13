@@ -1934,6 +1934,19 @@ void TSchemeShard::DescribeTable(
     entry->SetIsRestore(tableInfo.IsRestore);
 }
 
+bool TSchemeShard::IsActiveIndexRebuildReplacement(const TPathElement& indexPath) const {
+    const auto* buildId = TxIdToIndexBuilds.FindPtr(indexPath.CreateTxId);
+    if (!buildId) {
+        return false;
+    }
+
+    const auto* build = IndexBuilds.FindPtr(*buildId);
+    return build && (*build)->IsGlobalSyncRebuild()
+        && (*build)->InitiateTxId == indexPath.CreateTxId
+        && (*build)->TablePathId == indexPath.ParentPathId
+        && (*build)->RebuildIndexName == indexPath.Name;
+}
+
 void TSchemeShard::DescribeTableIndex(const TPathId& pathId, const TString& name,
     bool fillConfig, bool fillBoundaries, NKikimrSchemeOp::TIndexDescription& entry) const
 {
@@ -1969,16 +1982,12 @@ void TSchemeShard::DescribeTableIndex(const TPathId& pathId, const TString& name
     Y_ABORT_UNLESS(indexPathPtr);
     const auto& indexPath = *indexPathPtr->Get();
 
-    if (indexInfo->Type == NKikimrSchemeOp::EIndexTypeGlobal && indexInfo->State == NKikimrSchemeOp::EIndexStateReady) {
-        if (const auto* buildId = TxIdToIndexBuilds.FindPtr(indexPath.CreateTxId)) {
-            const auto* build = IndexBuilds.FindPtr(*buildId);
-            if (build && (*build)->IsGlobalSyncRebuild() && (*build)->InitiateTxId == indexPath.CreateTxId &&
-                (*build)->TablePathId == indexPath.ParentPathId && (*build)->RebuildIndexName == name)
-            {
-                // MoveIndex can publish the persisted Ready state under the original name.
-                entry.SetState(NKikimrSchemeOp::EIndexStateWriteOnly);
-            }
-        }
+    if (indexInfo->Type == NKikimrSchemeOp::EIndexTypeGlobal
+        && indexInfo->State == NKikimrSchemeOp::EIndexStateReady
+        && IsActiveIndexRebuildReplacement(indexPath))
+    {
+        // MoveIndex can publish the persisted Ready state under the original name.
+        entry.SetState(NKikimrSchemeOp::EIndexStateWriteOnly);
     }
 
     ui64 dataSize = 0;

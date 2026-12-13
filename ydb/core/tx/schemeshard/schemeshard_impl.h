@@ -1454,6 +1454,7 @@ public:
 
     void DescribeTable(const TTableInfo& tableInfo, const NScheme::TTypeRegistry* typeRegistry,
                        bool fillConfig, NKikimrSchemeOp::TTableDescription* entry) const;
+    bool IsActiveIndexRebuildReplacement(const TPathElement& indexPath) const;
     void DescribeTableIndex(const TPathId& pathId, const TString& name,
         bool fillConfig, bool fillBoundaries, NKikimrSchemeOp::TIndexDescription& entry
     ) const;

@@ -345,8 +345,8 @@ private:
             const auto owner = requestOwner ? requestOwner : ev->Sender;
             const auto [it, inserted] = ActiveColumnExpressionValidations.try_emplace(owner, ev->Sender, ev->Cookie);
             if (inserted) {
-                Register(CreateColumnExpressionValidationWorker(std::move(ev), TableServiceConfig, KqpSettings,
-                    ModuleResolverState, owner, it->second.Cancelled));
+                it->second.Worker = Register(CreateColumnExpressionValidationWorker(std::move(ev), TableServiceConfig,
+                    KqpSettings, ModuleResolverState, owner));
                 return;
             }
         }
@@ -361,17 +361,18 @@ private:
         const auto requestOwner = NActors::ActorIdFromProto(ev->Get()->Record.GetOwner());
         const auto owner = requestOwner ? requestOwner : ev->Sender;
         if (auto* active = ActiveColumnExpressionValidations.FindPtr(owner);
-            active && active->Sender == ev->Sender && active->Cookie == ev->Cookie)
+            active && active->Sender == ev->Sender && active->Cookie == ev->Cookie && !active->Cancelled)
         {
-            active->Cancelled->store(true, std::memory_order_relaxed);
+            active->Cancelled = true;
+            Send(active->Worker, new TEvCancelColumnExpressionValidationWorker());
         }
     }
 
     void Handle(TEvColumnExpressionValidationDone::TPtr& ev, const TActorContext& ctx) {
         auto& done = *ev->Get();
         const auto active = ActiveColumnExpressionValidations.find(done.Owner);
-        Y_ABORT_UNLESS(active != ActiveColumnExpressionValidations.end());
-        if (done.Response && !active->second.Cancelled->load(std::memory_order_relaxed)) {
+        Y_ABORT_UNLESS(active != ActiveColumnExpressionValidations.end() && active->second.Worker == ev->Sender);
+        if (done.Response && !active->second.Cancelled) {
             Send(active->second.Sender, done.Response.Release(), 0, active->second.Cookie);
         }
         ActiveColumnExpressionValidations.erase(active);
@@ -1154,7 +1155,8 @@ private:
     struct TActiveColumnExpressionValidation {
         TActorId Sender;
         ui64 Cookie;
-        std::shared_ptr<std::atomic<bool>> Cancelled = std::make_shared<std::atomic<bool>>(false);
+        TActorId Worker = {};
+        bool Cancelled = false;
     };
     THashMap<TActorId, TActiveColumnExpressionValidation> ActiveColumnExpressionValidations;
     std::shared_ptr<const NPathAliasing::TPathNormalizer> PathNormalizer;

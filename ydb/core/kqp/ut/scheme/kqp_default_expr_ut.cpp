@@ -6,6 +6,7 @@
 #include <ydb/core/kqp/common/compilation/column_expressions.h>
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/common/simple/services.h>
+#include <ydb/core/kqp/compile_service/kqp_column_expression_validation.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tx/data_events/events.h>
 #include <ydb/core/tx/datashard/datashard.h>
@@ -633,15 +634,17 @@ public:
         Runtime.Send(new IEventHandle(CompileService, Edge, request.Release()));
     }
 
-    void SendValidation(ui64 cookie = 0, TActorId sender = {}, TActorId owner = {}) {
+    void SendValidation(ui64 cookie = 0, TActorId sender = {}, TActorId owner = {}, ui32 columnCount = 1) {
         NKikimrSchemeOp::TTableDescription schema;
-        auto& column = *schema.AddColumns();
-        column.SetName("value");
-        column.SetType("Uint64");
-        auto& expression = *column.MutableDefaultFromExpression();
-        expression.SetWritable(true);
-        expression.SetStored(true);
-        expression.SetExprText("RandomNumber(1)");
+        for (ui32 i = 0; i < columnCount; ++i) {
+            auto& column = *schema.AddColumns();
+            column.SetName(TStringBuilder() << "value" << i);
+            column.SetType("Uint64");
+            auto& expression = *column.MutableDefaultFromExpression();
+            expression.SetWritable(true);
+            expression.SetStored(true);
+            expression.SetExprText("RandomNumber(1)");
+        }
         auto request = MakeHolder<NPrivateEvents::TEvValidateColumnExpressionsRequest>(schema);
         if (owner) {
             NActors::ActorIdToProto(owner, request->Record.MutableOwner());
@@ -1097,16 +1100,37 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         UNIT_ASSERT_VALUES_EQUAL_C(next->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, next->Get()->Record.GetError());
     }
 
-    Y_UNIT_TEST(CancelledColumnExpressionValidationHoldsSlotUntilWorkerFinishes) {
+    Y_UNIT_TEST_TWIN(CancelledColumnExpressionValidationHoldsSlotUntilDone, AfterFirstColumn) {
         TCompileAdmissionTest test;
-        auto bootstraps = test.BlockWorkerBootstraps();
-        Y_DEFER { bootstraps.Stop().Unblock(); };
-        test.SendValidation(1);
-        test.Runtime.WaitFor("admitted column validation", [&] { return !bootstraps.empty(); }, TDuration::Seconds(30));
-        bootstraps.Stop();
+        NActors::TBlockEvents<TEvColumnExpressionValidationContinue> steps(test.Runtime,
+            [](const auto& ev) { return ev->Sender == ev->GetRecipientRewrite(); });
+        test.SendValidation(1, {}, {}, 2);
+        test.Runtime.WaitFor("column validation preparation", [&] { return !steps.empty(); }, TDuration::Seconds(30));
+        if constexpr (AfterFirstColumn) {
+            steps.Unblock(1);
+            test.Runtime.WaitFor("first column validation step", [&] { return !steps.empty(); }, TDuration::Seconds(30));
+            steps.Unblock(1);
+            test.Runtime.WaitFor("second column validation step", [&] { return !steps.empty(); }, TDuration::Seconds(30));
+        }
 
+        const auto worker = steps.front()->Sender;
+        auto step = steps.front()->Release();
+        steps.pop_front();
+        steps.Stop();
+        NActors::TBlockEvents<TEvColumnExpressionValidationDone> completions(test.Runtime,
+            [&](const auto& ev) { return ev->Sender == worker; });
+        Y_DEFER { completions.Stop().Unblock(); };
         const auto service = MakeKqpColumnExpressionValidationID(test.Runtime.GetNodeId());
         test.Runtime.Send(new IEventHandle(service, test.Edge, new NPrivateEvents::TEvCancelColumnExpressionValidation(), 0, 1));
+        test.Runtime.WaitFor("cancelled column validation completion", [&] { return !completions.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT(!completions.front()->Get()->Response);
+
+        test.Runtime.Send(new IEventHandle(worker, test.Edge, step.Release(), IEventHandle::FlagTrackDelivery), 0, true);
+        const auto undelivered = test.Runtime.GrabEdgeEvent<TEvents::TEvUndelivered>(test.Edge, TDuration::Seconds(30));
+        UNIT_ASSERT_C(undelivered, "The cancelled worker accepted another validation step");
+        UNIT_ASSERT_VALUES_EQUAL(undelivered->Get()->SourceType, TEvColumnExpressionValidationContinue::EventType);
+        UNIT_ASSERT_VALUES_EQUAL(undelivered->Get()->Reason, TEvents::TEvUndelivered::ReasonActorUnknown);
+
         test.SendValidation(2);
         const auto retry = test.ReceiveValidation();
         UNIT_ASSERT_VALUES_EQUAL(retry->Cookie, 2u);
@@ -1115,7 +1139,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         NActors::TBlockEvents<NPrivateEvents::TEvValidateColumnExpressionsResponse> cancelledReplies(test.Runtime,
             [&](const auto& ev) { return ev->GetRecipientRewrite() == test.Edge && ev->Cookie == 1; });
         test.SendQuery();
-        bootstraps.Unblock();
+        completions.Stop().Unblock();
         test.CheckQuerySucceeded();
         UNIT_ASSERT(cancelledReplies.empty());
 

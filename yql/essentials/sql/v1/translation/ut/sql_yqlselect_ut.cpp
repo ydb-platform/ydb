@@ -158,7 +158,6 @@ Y_UNIT_TEST(WindowUnsupportedExpressions) {
     for (const TString query : {
              "SELECT ROW_NUMBER() OVER (ORDER BY random(TableRow())) FROM AS_TABLE([<|key: 1|>]);",
              "SELECT ROW_NUMBER() OVER w FROM AS_TABLE([<|key: 1|>]) WINDOW w AS (PARTITION BY random(TableRow()));",
-             "SELECT ROW_NUMBER() OVER (ROWS CAST(1 IN COMPACT (1, 2) AS Int32) PRECEDING) FROM AS_TABLE([<|key: 1|>]);",
              "SELECT SessionStart() OVER w FROM AS_TABLE([<|ts: 1|>]) WINDOW w AS (PARTITION BY SessionWindow(ts, 10));",
              "SELECT ROW_NUMBER() OVER w FROM AS_TABLE([<|ts: 1|>]) WINDOW w AS (PARTITION BY SessionWindow(ts, 10));",
          }) {
@@ -175,6 +174,24 @@ Y_UNIT_TEST(WindowUnsupportedExpressions) {
         const auto forced = SqlToYqlWithSettings(query, settings);
         UNIT_ASSERT_C(!forced.IsOk(), query);
         UNIT_ASSERT_STRING_CONTAINS(Err2Str(forced), "YqlSelect unsupported");
+    }
+}
+
+Y_UNIT_TEST(CompactMembershipSettings) {
+    NSQLTranslation::TTranslationSettings settings;
+    settings.LangVer = NYql::NFeature::YqlSelect.MinLangVer;
+    settings.YqlSelect = NSQLTranslation::EYqlSelect::Force;
+    for (const TString query : {
+             "SELECT key IN COMPACT (1, 2) FROM plato.Input;",
+             "SELECT ROW_NUMBER() OVER (ROWS CAST(1 IN COMPACT (1, 2) AS Int32) PRECEDING) FROM AS_TABLE([<|key: 1|>]);",
+             "SELECT key NOT IN COMPACT (SELECT key FROM plato.Other) FROM plato.Input;",
+         }) {
+        const auto result = SqlToYqlWithSettings(query, settings);
+        UNIT_ASSERT_C(result.IsOk(), Err2Str(result));
+        TWordCountHive stat = {YqlSelectCall, "isCompact"};
+        VerifyProgram(result, stat);
+        UNIT_ASSERT_GT(stat[YqlSelectCall], 0);
+        UNIT_ASSERT_VALUES_EQUAL(stat["isCompact"], 1);
     }
 }
 

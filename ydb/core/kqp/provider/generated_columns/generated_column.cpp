@@ -9,7 +9,6 @@
 #include <yql/essentials/providers/common/schema/expr/yql_expr_schema.h>
 
 #include <util/generic/algorithm.h>
-#include <util/generic/scope.h>
 #include <util/string/builder.h>
 
 namespace NYql {
@@ -64,23 +63,7 @@ bool ExpandGeneratedColumnLambdas(TExprNode::TPtr& lambda, TTypeAnnotationContex
 bool AnnotateGeneratedColumn(TExprNode::TPtr& lambda, const TGeneratedColumnValidation& validation, TRowUdfChecks& udfs, TExprContext& ctx)
 {
     // A row lambda has no provider I/O or query-level expression evaluation stages.
-    // Run lambda expansion and scalar annotation with their own traversal state.
-    const auto steps = ctx.Step;
-    const auto repeats = ctx.RepeatTransformCounter;
-    auto cycleDetector = ctx.CycleDetector;
-    auto expectedTypes = std::exchange(validation.Types.ExpectedTypes, {});
-    auto expectedOrders = std::exchange(validation.Types.ExpectedColumnOrders, {});
-    Y_DEFER {
-        validation.Types.ExpectedTypes = std::move(expectedTypes);
-        validation.Types.ExpectedColumnOrders = std::move(expectedOrders);
-        ctx.Step = steps;
-        ctx.RepeatTransformCounter = repeats;
-        if (cycleDetector) {
-            ctx.CycleDetector.ConstructInPlace(std::move(*cycleDetector));
-        }
-    };
-    ctx.Step.Reset();
-    ctx.RepeatTransformCounter = 0;
+    const auto transform = NColumnExpression::StartColumnExpressionTransform(ctx, validation.Types);
 
     // Expanding a nested lambda can replace the outer row argument.
     // Bind the schema to the expanded lambda before annotating its body.

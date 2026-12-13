@@ -23,12 +23,10 @@ constexpr auto MaxCandidateWait = TDuration::Seconds(10);
 
 class TColumnExpressionValidator : public TActorBootstrapped<TColumnExpressionValidator> {
 public:
-    TColumnExpressionValidator(TActorId replyTo, TString database, NKikimrSchemeOp::TTableDescription schema,
-        bool validateStoredDefaults)
+    TColumnExpressionValidator(TActorId replyTo, TString database, NKikimrSchemeOp::TTableDescription schema)
         : ReplyTo(replyTo)
         , Database(std::move(database))
         , Schema(std::move(schema))
-        , ValidateStoredDefaults(validateStoredDefaults)
     {}
 
     void Bootstrap() {
@@ -87,7 +85,6 @@ private:
 
         auto request = MakeHolder<TEvValidateColumnExpressionsRequest>(Schema, Deadline);
         NActors::ActorIdToProto(ReplyTo, request->Record.MutableOwner());
-        request->Record.SetValidateStoredDefaults(ValidateStoredDefaults);
         Send(MakeKqpColumnExpressionValidationID(nodeId), request.Release(), IEventHandle::FlagTrackDelivery, Attempt);
         Schedule(wait, new TEvents::TEvWakeup(Attempt));
     }
@@ -213,7 +210,6 @@ private:
     const TActorId ReplyTo;
     const TString Database;
     const NKikimrSchemeOp::TTableDescription Schema;
-    const bool ValidateStoredDefaults;
     TInstant Deadline;
     bool PreferLocal = false;
     bool DiscoveryTried = false;
@@ -225,10 +221,8 @@ private:
 
 } // namespace
 
-IActor* CreateColumnExpressionValidator(TActorId replyTo, TString database, NKikimrSchemeOp::TTableDescription schema,
-    bool validateStoredDefaults)
-{
-    return new TColumnExpressionValidator(replyTo, std::move(database), std::move(schema), validateStoredDefaults);
+IActor* CreateColumnExpressionValidator(TActorId replyTo, TString database, NKikimrSchemeOp::TTableDescription schema) {
+    return new TColumnExpressionValidator(replyTo, std::move(database), std::move(schema));
 }
 
 } // namespace NKikimr::NKqp

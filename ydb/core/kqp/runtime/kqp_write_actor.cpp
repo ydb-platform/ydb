@@ -3993,13 +3993,16 @@ public:
     TKqpTableWriteActor* EnsureWriteActor(const TWriteSettings& settings, TWriteInfo& writeInfo,
             const TTableId& tableId, const TString& tablePath,
             const TConstArrayRef<NKikimrKqp::TKqpColumnMetadataProto> keyColumns) {
+        // A stream write creates index writers from the same sink settings as the user table.
+        const bool collectAffectedRows = settings.TransactionSettings.CollectAffectedRows
+            && tableId.PathId == settings.TableId.PathId && !settings.IsIndexImplTable;
         auto& actors = writeInfo.Actors;
         if (actors.contains(tableId.PathId)) {
             auto* actor = actors.at(tableId.PathId).WriteActor;
             if (!CheckSchemaVersion(actor, tableId, tablePath)) {
                 return nullptr;
             }
-            actor->SetCollectAffectedRows(settings.TransactionSettings.CollectAffectedRows);
+            actor->SetCollectAffectedRows(collectAffectedRows);
             actor->SetParentTraceId(BufferWriteActorStateSpan.GetTraceId());
             actor->SetCurrentQuerySpanId(settings.QuerySpanId);
             WritersSinceLastFlush.insert(actor);
@@ -4024,7 +4027,7 @@ public:
                 ? settings.TransactionSettings.MvccSnapshot
                 : std::nullopt),
             settings.TransactionSettings.LockMode,
-            settings.TransactionSettings.CollectAffectedRows,
+            collectAffectedRows,
             TxManager,
             payloadLimit,
             SessionActorId,
@@ -4606,6 +4609,8 @@ public:
 
         auto& writeInfo = WriteInfos[settings.TableId.PathId];
 
+        // The main table writer is always registered before its index writers.
+        YDB_LOG_ENSURE(writeInfo.Actors.empty() || writeInfo.Actors.contains(settings.TableId.PathId));
         if (!EnsureWriteActor(settings, writeInfo, settings.TableId, settings.TablePath, settings.KeyColumns)) {
             return std::nullopt;
         }

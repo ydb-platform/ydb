@@ -4487,6 +4487,194 @@ Y_UNIT_TEST(StorageSerialization_WAL_MovedToSlowZoneAndRemovedAfterCommittedHead
     loaded.AssertEquals(utils);
 }
 
+// A delayed message that is not the head of its FIFO group is committed: the group keeps its head.
+Y_UNIT_TEST(FifoCommitDelayedTailOfGroup) {
+    TUtils utils;
+    const auto now = utils.TimeProvider->Now();
+    utils.Begin();
+
+    UNIT_ASSERT(utils.Storage.AddMessage(0, true, 7, now));
+    UNIT_ASSERT(utils.Storage.AddMessage(1, true, 7, now, TDuration::Seconds(30)));
+
+    UNIT_ASSERT(utils.Commit(1));
+    UNIT_ASSERT_VALUES_EQUAL(utils.Next(), 0);
+    utils.CheckNoNext();
+    UNIT_ASSERT(utils.Commit(0));
+    utils.CheckNoNext();
+
+    utils.End();
+    utils.AssertLoad();
+}
+
+// A delayed message in the middle of a FIFO group is committed: the order of the other messages is kept.
+Y_UNIT_TEST(FifoCommitDelayedMiddleOfGroup) {
+    TUtils utils;
+    const auto now = utils.TimeProvider->Now();
+    utils.Begin();
+
+    UNIT_ASSERT(utils.Storage.AddMessage(0, true, 7, now));
+    UNIT_ASSERT(utils.Storage.AddMessage(1, true, 7, now, TDuration::Seconds(30)));
+    UNIT_ASSERT(utils.Storage.AddMessage(2, true, 7, now));
+
+    UNIT_ASSERT(utils.Commit(1));
+    UNIT_ASSERT_VALUES_EQUAL(utils.Next(), 0);
+    utils.CheckNoNext();
+    UNIT_ASSERT(utils.Commit(0));
+    UNIT_ASSERT_VALUES_EQUAL(utils.Next(), 2);
+
+    utils.End();
+    utils.AssertLoad();
+}
+
+// A delayed message in the slow zone that is not the head of its FIFO group is committed. The WAL keeps
+// it as an explicit deletion, and replay removes it with its Delayed status without touching the head.
+Y_UNIT_TEST(StorageSerialization_WAL_CommitDelayedTailInSlowZone) {
+    TUtils utils;
+    const auto now = utils.TimeProvider->Now();
+
+    UNIT_ASSERT(utils.Storage.AddMessage(0, true, 7, now));
+    UNIT_ASSERT(utils.Storage.AddMessage(1, true, 7, now, TDuration::Seconds(30)));
+    // the gap in offsets moves offsets 0 and 1 to the slow zone
+    UNIT_ASSERT(utils.Storage.AddMessage(3, true, 8, now));
+    utils.AssertSlowZone({0, 1});
+
+    utils.Begin();
+    UNIT_ASSERT(utils.Commit(1));
+    utils.End();
+    utils.AssertLoad();
+
+    TUtils loaded(TStorage::TStorageSettings{.KeepMessageOrder = true});
+    loaded.LoadSnapshot(utils.BeginSnapshot);
+    loaded.LoadWAL(utils.WAL);
+    loaded.Storage.InitMetrics();
+    TSet<ui64> read;
+    read.insert(loaded.Next());
+    read.insert(loaded.Next());
+    loaded.CheckNoNext();
+    UNIT_ASSERT(read == (TSet<ui64>{0, 3}));
+}
+
+// Retention removes the delayed head of a FIFO group: the next message becomes the readable head.
+Y_UNIT_TEST(FifoRetentionRemovesDelayedHead) {
+    TUtils utils;
+    const auto now = utils.TimeProvider->Now();
+    utils.Begin();
+
+    UNIT_ASSERT(utils.Storage.AddMessage(0, true, 7, now - TDuration::Seconds(9), TDuration::Seconds(60)));
+    UNIT_ASSERT(utils.Storage.AddMessage(1, true, 7, now));
+    utils.CheckNoNext();
+
+    utils.TimeProvider->Tick(TDuration::Seconds(2));
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.Compact(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Next(), 1);
+
+    utils.End();
+    utils.AssertLoad();
+}
+
+// The group state is rebuilt from a snapshot: a delayed message behind a locked head does not unlock
+// the group, and a delayed head keeps its group unreadable until the delay ends.
+Y_UNIT_TEST(FifoSnapshotWithDelayedMessages) {
+    TUtils utils;
+    const auto now = utils.TimeProvider->Now();
+    utils.Begin();
+
+    UNIT_ASSERT(utils.Storage.AddMessage(0, true, 7, now));
+    UNIT_ASSERT(utils.Storage.AddMessage(1, true, 7, now, TDuration::Seconds(120)));
+    UNIT_ASSERT(utils.Storage.AddMessage(2, true, 8, now, TDuration::Seconds(30)));
+    UNIT_ASSERT(utils.Storage.AddMessage(3, true, 8, now));
+    UNIT_ASSERT_VALUES_EQUAL(utils.Next(TDuration::Seconds(600)), 0);
+    utils.CheckNoNext();
+
+    utils.End();
+    utils.AssertLoad();
+
+    TUtils loaded(TStorage::TStorageSettings{.KeepMessageOrder = true});
+    loaded.Storage.SetRetentionPeriod(std::nullopt);
+    loaded.LoadSnapshot(utils.EndSnapshot);
+    loaded.Storage.InitMetrics();
+    loaded.CheckNoNext();
+
+    loaded.TimeProvider->Tick(TDuration::Seconds(31));
+    UNIT_ASSERT_VALUES_EQUAL(loaded.Storage.ProccessDeadlines(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(loaded.Next(), 2);
+    loaded.CheckNoNext();
+}
+
+// A delayed message in the slow zone ends its delay; the change is replayed from the WAL.
+Y_UNIT_TEST(DelayedMessageInSlowZoneUndelayed) {
+    TUtils utils;
+    const auto now = utils.TimeProvider->Now();
+
+    UNIT_ASSERT(utils.Storage.AddMessage(0, true, 7, now, TDuration::Seconds(5)));
+    // the gap in offsets moves offset 0 to the slow zone
+    UNIT_ASSERT(utils.Storage.AddMessage(2, true, 8, now));
+    utils.AssertSlowZone({0});
+
+    utils.Begin();
+    utils.TimeProvider->Tick(TDuration::Seconds(6));
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.ProccessDeadlines(), 1);
+    utils.End();
+    utils.AssertLoad();
+
+    UNIT_ASSERT_VALUES_EQUAL(utils.GetMessage(0)->Status, TStorage::EMessageStatus::Unprocessed);
+}
+
+// A new deadline of a delayed message is replayed from the WAL, and the delay ends at it.
+Y_UNIT_TEST(ChangeDeadlineOnDelayedMessageReplayed) {
+    TUtils utils;
+    const auto now = utils.TimeProvider->Now();
+    UNIT_ASSERT(utils.Storage.AddMessage(0, true, 1, now, TDuration::Seconds(30)));
+
+    utils.Begin();
+    UNIT_ASSERT(utils.Storage.ChangeMessageDeadline(0, now + TDuration::Seconds(5)) == EOperationResult::Success);
+    utils.End();
+    utils.AssertLoad();
+
+    utils.TimeProvider->Tick(TDuration::Seconds(6));
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.ProccessDeadlines(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Next(), 0);
+}
+
+// The delay of the head is shortened and ends before the delay of the next message: the head is read first.
+Y_UNIT_TEST(FifoChangeDeadlineOnDelayedHead) {
+    TUtils utils;
+    const auto now = utils.TimeProvider->Now();
+
+    UNIT_ASSERT(utils.Storage.AddMessage(0, true, 7, now, TDuration::Seconds(60)));
+    UNIT_ASSERT(utils.Storage.AddMessage(1, true, 7, now, TDuration::Seconds(5)));
+    UNIT_ASSERT(utils.Storage.ChangeMessageDeadline(0, now + TDuration::Seconds(1)) == EOperationResult::Success);
+
+    utils.TimeProvider->Tick(TDuration::Seconds(2));
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.ProccessDeadlines(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Next(), 0);
+    utils.CheckNoNext();
+
+    utils.TimeProvider->Tick(TDuration::Seconds(4));
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.ProccessDeadlines(), 1);
+    utils.CheckNoNext();
+
+    UNIT_ASSERT(utils.Commit(0));
+    UNIT_ASSERT_VALUES_EQUAL(utils.Next(), 1);
+}
+
+// Without KeepMessageOrder a delayed message does not block the other messages of its group.
+Y_UNIT_TEST(DelayedMessageDoesNotBlockGroupWithoutKeepMessageOrder) {
+    TUtils utils(TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 8, .KeepMessageOrder = false});
+    utils.Storage.SetRetentionPeriod(std::nullopt);
+    const auto now = utils.TimeProvider->Now();
+
+    UNIT_ASSERT(utils.Storage.AddMessage(0, true, 7, now, TDuration::Seconds(30)));
+    UNIT_ASSERT(utils.Storage.AddMessage(1, true, 7, now));
+
+    UNIT_ASSERT_VALUES_EQUAL(utils.Next(TDuration::Seconds(600)), 1);
+    utils.CheckNoNext();
+
+    utils.TimeProvider->Tick(TDuration::Seconds(31));
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.ProccessDeadlines(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Next(), 0);
+}
+
 }
 
 } // namespace NKikimr::NPQ::NMLP

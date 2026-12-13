@@ -521,10 +521,19 @@ namespace NKikimr {
             it.SeekToFirst();
             // set using throttler, enable only for full compaction
             bool useThrottler = isFullCompaction;
+            // The emergency strategy budgets the chunks a job writes, and a new huge slot can take a heap chunk on
+            // top of them: such a job leaves the data it would move there inline, as a planned one does.
+            const bool noNewHugeSlots = CompactionTask->SelectStrategy == NHullComp::ESelectStrategy::Emergency;
 
+<<<<<<< HEAD
             std::unique_ptr<TLevelCompaction> compaction(new TLevelCompaction(HullDs->HullCtx, RTCtx, HugeBlobCtx,
                 MinHugeBlobInBytes, nullptr, nullptr, std::move(barriersSnap), std::move(levelSnap),
                 it, firstLsn, lastLsn, TDuration::Minutes(2), {}, AllowGarbageCollection, useThrottler, planned));
+=======
+            std::unique_ptr<TLevelCompaction> compaction(new TLevelCompaction(*HullDs, RTCtx, HugeBlobCtx,
+                MinHugeBlobInBytes, nullptr, nullptr, it, firstLsn, lastLsn, TDuration::Minutes(2), {},
+                AllowGarbageCollection, useThrottler, planned, noNewHugeSlots));
+>>>>>>> 98a6b36d456 (Let emergency compaction rewrite VDisk Level 0 (#62771))
             NActors::TActorId actorId = RunInBatchPool(ctx, compaction.release());
             ActiveActors.Insert(actorId, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
         }

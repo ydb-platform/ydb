@@ -229,22 +229,17 @@ TStorage::TNextMessageResult TStorage::SearchForEligibleMessage(const std::optio
             if (!result.TryNextInGroup) {
                 break;
             }
+            if (KeepMessageOrder) {
+                // The head expired by retention after the last Compact(). Only the head of a group may be locked,
+                // so the group stays unreadable until Compact() removes the expired head.
+                break;
+            }
             // The head of the group contains expired messages. Try to look in the tail of the same group.
             auto nextOffset = result.Message->NextMessageGroupIdOffset();
             if (nextOffset.Empty()) {
                 break;
             }
             offset = *nextOffset;
-            if (KeepMessageOrder) {
-                // The retention deadline may have moved since the last Compact(), so the first live
-                // message of the group can be not ready yet (e.g. Delayed).
-                const auto& [nextMessage, _] = GetMessageInt(offset);
-                YDB_LOG_ENSURE(nextMessage != nullptr,
-                    {"offset", offset});
-                if (nextMessage->GetStatus() != EMessageStatus::Unprocessed) {
-                    break;
-                }
-            }
         }
     }
     return TNextMessageResult{

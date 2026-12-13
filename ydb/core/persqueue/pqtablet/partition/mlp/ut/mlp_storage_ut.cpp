@@ -952,6 +952,35 @@ Y_UNIT_TEST(FifoReadDelayedMessageWhenHeadExpiresAfterCompact) {
     UNIT_ASSERT(utils.ReadMessages(10).empty());
 }
 
+// The head expires between Compact() and Read() while the next message of the group is ready.
+// The next message must not be locked behind the expired head: the snapshot would keep both,
+// and a locked message that is not the head of its group cannot be restored.
+Y_UNIT_TEST(FifoReadUnprocessedMessageWhenHeadExpiresAfterCompact) {
+    TUtils utils;
+
+    utils.Storage.AddMessage(0, true, 7, utils.TimeProvider->Now() - TDuration::Seconds(9));
+    utils.Storage.AddMessage(1, true, 7, utils.TimeProvider->Now());
+
+    utils.Storage.ProccessDeadlines();
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.Compact(), 0);
+
+    utils.TimeProvider->Tick(TDuration::Seconds(1));
+
+    const auto read = utils.ReadMessages(10);
+    {
+        TUtils loaded(TStorage::TStorageSettings{.KeepMessageOrder = true});
+        loaded.LoadSnapshot(utils.CreateSnapshot());
+        loaded.Storage.InitMetrics();
+        loaded.AssertEquals(utils);
+    }
+    UNIT_ASSERT(read.empty());
+
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.Compact(), 1);
+    auto messages = utils.ReadMessages(10);
+    UNIT_ASSERT_VALUES_EQUAL(messages.size(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(messages.front().Offset, 1);
+}
+
 Y_UNIT_TEST(NextWithoutKeepMessageOrderStorage) {
     auto timeProvider = TIntrusivePtr<MockTimeProvider>(new MockTimeProvider());
     auto writeTimestamp = timeProvider->Now() - TDuration::Seconds(113);
@@ -4180,10 +4209,10 @@ Y_UNIT_TEST(FairnessWithRetention) {
     timeProvider->Tick(TDuration::Seconds(6)); // offset 0 is now expired
 
     {
+        // offset 1 is not the head of group A until Compact() removes the expired offset 0
         auto candidates = ProbeCandidates(storage);
         UNIT_ASSERT_C(!candidates.contains(0), "expired offset 0 must be skipped");
-        UNIT_ASSERT_VALUES_EQUAL(candidates.size(), 2);
-        UNIT_ASSERT(candidates.contains(1));
+        UNIT_ASSERT_VALUES_EQUAL(candidates.size(), 1);
         UNIT_ASSERT(candidates.contains(2));
     }
 
@@ -5003,6 +5032,68 @@ Y_UNIT_TEST(StorageSerialization_WAL_RetentionRemovesGroupFromSlowAndFastZones) 
 
     utils.TimeProvider->Tick(TDuration::Seconds(11));
     UNIT_ASSERT_VALUES_EQUAL(utils.Storage.Compact(), 2);
+    const auto retentionWAL = utils.CreateWAL();
+
+    TUtils loaded(TStorage::TStorageSettings{.KeepMessageOrder = true});
+    loaded.LoadSnapshot(snapshot);
+    loaded.LoadWAL(addWAL);
+    loaded.LoadWAL(retentionWAL);
+    loaded.Storage.InitMetrics();
+    loaded.AssertEquals(utils);
+}
+
+// Retention removes the head of group A from the slow zone, and the next message of the group
+// is committed in the same batch. The WAL keeps the retention as SlowFirstOffset and the commit
+// as an explicit deletion of a larger offset; replay must remove the head first.
+Y_UNIT_TEST(StorageSerialization_WAL_SlowZoneRetentionAndCommitInOneBatch) {
+    TUtils utils;
+    const ui32 groupA = 7;
+    const ui32 groupB = 8;
+    const auto now = utils.TimeProvider->Now();
+
+    const auto snapshot = utils.CreateSnapshot();
+
+    UNIT_ASSERT(utils.Storage.AddMessage(0, true, groupA, now - TDuration::Seconds(9)));
+    UNIT_ASSERT(utils.Storage.AddMessage(1, true, groupB, now));
+    UNIT_ASSERT(utils.Storage.AddMessage(2, true, groupA, now));
+    // the gap in offsets moves offsets 0, 1 and 2 to the slow zone
+    UNIT_ASSERT(utils.Storage.AddMessage(4, true, 9, now));
+    utils.AssertSlowZone({0, 1, 2});
+    const auto addWAL = utils.CreateWAL();
+
+    utils.TimeProvider->Tick(TDuration::Seconds(2));
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.Compact(), 1);
+    UNIT_ASSERT(utils.Commit(2));
+    const auto commitWAL = utils.CreateWAL();
+
+    TUtils loaded(TStorage::TStorageSettings{.KeepMessageOrder = true});
+    loaded.LoadSnapshot(snapshot);
+    loaded.LoadWAL(addWAL);
+    loaded.LoadWAL(commitWAL);
+    loaded.Storage.InitMetrics();
+    loaded.AssertEquals(utils);
+}
+
+// The committed head of the group is dropped from the fast zone and the next message is moved to
+// the slow zone and removed by retention in the same batch. The WAL has no change for the dropped
+// head, so replay still sees it in the fast zone and must remove it before the moved message.
+Y_UNIT_TEST(StorageSerialization_WAL_MovedToSlowZoneAndRemovedAfterCommittedHead) {
+    TUtils utils;
+    const ui32 messageGroupIdHash = 7;
+    const auto writeTimestamp = utils.TimeProvider->Now();
+
+    const auto snapshot = utils.CreateSnapshot();
+
+    UNIT_ASSERT(utils.Storage.AddMessage(0, true, messageGroupIdHash, writeTimestamp));
+    UNIT_ASSERT(utils.Storage.AddMessage(1, true, messageGroupIdHash, writeTimestamp));
+    const auto addWAL = utils.CreateWAL();
+
+    UNIT_ASSERT(utils.Commit(0));
+    utils.TimeProvider->Tick(TDuration::Seconds(11));
+    // the gap in offsets drops committed offset 0 and moves offset 1 to the slow zone
+    UNIT_ASSERT(utils.Storage.AddMessage(3, true, 9, utils.TimeProvider->Now()));
+    utils.AssertSlowZone({1});
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.Compact(), 1);
     const auto retentionWAL = utils.CreateWAL();
 
     TUtils loaded(TStorage::TStorageSettings{.KeepMessageOrder = true});

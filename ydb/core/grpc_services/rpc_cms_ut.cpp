@@ -1942,7 +1942,7 @@ namespace NKikimr::NGRpcService {
             auto requests = env.Runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySet>([&](auto& ev) {
                 const auto& navigation = *ev->Get()->Request;
                 if (navigation.DatabaseName != Database || navigation.ResultSet.size() != 1
-                    || navigation.ResultSet.front().Path != SplitPath(Database)
+                    || navigation.ResultSet.front().Path != NKikimr::SplitPath(Database)
                     || !navigation.ResultSet.front().SyncVersion)
                 {
                     return;
@@ -1989,7 +1989,7 @@ namespace NKikimr::NGRpcService {
             TBlockEvents<TEvTxProxySchemeCache::TEvNavigateKeySet> requests(env.Runtime, [&](const auto& ev) {
                 const auto& navigation = *ev->Get()->Request;
                 if (navigation.DatabaseName != Database || navigation.ResultSet.size() != 1
-                    || navigation.ResultSet.front().Path != SplitPath(Database)
+                    || navigation.ResultSet.front().Path != NKikimr::SplitPath(Database)
                     || !navigation.ResultSet.front().SyncVersion)
                 {
                     return false;

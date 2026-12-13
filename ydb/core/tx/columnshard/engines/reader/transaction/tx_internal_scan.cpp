@@ -31,8 +31,12 @@ TReadDescription TTxInternalScan::MakeReadDescription(const TSnapshot& snapshot,
     // a cursor
     TReadDescription read(Self->TabletID(), snapshot, requestSorting, true, EReaderClass::Trivial, tableMetadataAccessor, std::nullopt);
     read.SetScanIdentifier(request.TaskIdentifier);
-    read.SetLock(request.GetLockId(), NKikimrDataEvents::OPTIMISTIC, Self->GetOperationsManager().GetLockOptional(request.GetLockId()),
-        request.GetReadOnlyConflicts());
+    if (request.ReadsConflicts()) {
+        read.SetLock(request.GetLockId(), NKikimrDataEvents::OPTIMISTIC, Self->GetOperationsManager().GetLockOptional(request.GetLockId()),
+            request.GetReadMode() == TEvColumnShard::TEvInternalScan::EReadMode::ConflictsOnly);
+    } else {
+        read.SetLock(std::nullopt, std::nullopt, nullptr, false);
+    }
     read.ColumnIds = request.GetColumnIds();
     read.SetScanCursor(nullptr);
     read.PKRangesFilter = Target.PKRangesFilter;
@@ -89,11 +93,13 @@ void TTxInternalScan::StartScanActor(
 }
 
 bool TTxInternalScan::Execute(TTransactionContext& /*txc*/, const TActorContext& /*ctx*/) {
-    const ui64 lockId = InternalScanEvent->Get()->GetLockId();
-    const auto* lock = Self->GetOperationsManager().GetLockOptional(lockId);
+    const auto& request = *InternalScanEvent->Get();
+    const auto* lock = Self->GetOperationsManager().GetLockOptional(request.GetLockId());
     if (lock && !lock->NeedsAborting()) {
         ScanLock = lock->GetSharingInfo();
-        RegisterScanReadRange(*Self, lockId, Target);
+        if (request.ReadsConflicts()) {
+            RegisterScanReadRange(*Self, request.GetLockId(), Target);
+        }
     }
     return true;
 }

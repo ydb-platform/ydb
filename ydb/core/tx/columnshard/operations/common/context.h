@@ -68,7 +68,7 @@ public:
     }
 
     bool IsSnapshotIsolated() const {
-        return LockMode.value_or(NKikimrDataEvents::OPTIMISTIC) == NKikimrDataEvents::OPTIMISTIC_SNAPSHOT_ISOLATION;
+        return !NoTxWrite && LockMode == NKikimrDataEvents::OPTIMISTIC_SNAPSHOT_ISOLATION;
     }
 
     TString GetErrorMessage() const {

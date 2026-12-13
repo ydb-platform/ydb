@@ -1,5 +1,6 @@
 #include <ydb/core/base/tablet.h>
 #include <ydb/core/formats/arrow/arrow_helpers.h>
+#include <ydb/core/kqp/common/events/scan.h>
 #include <ydb/core/protos/long_tx_service_config.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/columnshard/columnshard_impl.h>
@@ -8,6 +9,7 @@
 #include <ydb/core/tx/columnshard/operations/events.h>
 #include <ydb/core/tx/columnshard/test_helper/columnshard_ut_common.h>
 #include <ydb/core/tx/columnshard/test_helper/shard_writer.h>
+#include <ydb/core/tx/columnshard/test_helper/test_combinator.h>
 #include <ydb/core/tx/data_events/events.h>
 #include <ydb/core/tx/data_events/payload_helper.h>
 #include <ydb/core/tx/long_tx_service/public/events.h>
@@ -204,6 +206,18 @@ Y_UNIT_TEST_SUITE(TColumnShardNotProposedTransactions) {
 
         const auto lockId = scans.front()->Get()->GetLockId();
         UNIT_ASSERT(!shard.Shard().GetOperationsManager().GetLockVerified(lockId).IsSubscribed());
+    }
+
+    Y_UNIT_TEST_DUO(InsertRegistersReadRangeOnlyInTransaction, WithLock) {
+        TShardFixture shard;
+        TBlockEvents<NKqp::TEvKqpCompute::TEvScanInitActor> scans(shard.Runtime);
+        shard.SendInsert(WithLock ? LockId : 0);
+        shard.Runtime.WaitFor("internal scan started", [&] {
+            return !scans.empty();
+        }, Timeout);
+
+        const auto pathId = *shard.Shard().GetTablesManager().ResolveInternalPathId(TSchemeShardLocalPathId::FromRawValue(TableId), false);
+        UNIT_ASSERT_VALUES_EQUAL(shard.Shard().GetOperationsManager().HasReadLocks(pathId), WithLock);
     }
 
     Y_UNIT_TEST(RollbackWhileInternalScanWaitsForSnapshot) {

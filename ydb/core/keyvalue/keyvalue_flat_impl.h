@@ -9,7 +9,9 @@
 #include "keyvalue_simple_db_flat.h"
 #include "keyvalue_state.h"
 
+#include <ydb/core/blobstorage/base/blobstorage_events.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
+#include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tablet_flat/tablet_flat_executed.h>
 #include <ydb/core/tablet_flat/flat_database.h>
 #include <ydb/core/engine/minikql/flat_local_tx_factory.h>
@@ -425,12 +427,17 @@ protected:
     };
 
     struct TTxPersistDiskQuota;
-    bool WatchesDiskQuota() const;
+    void StartSpaceWatcher();
+    void Handle(NSchemeShard::TEvSchemeShard::TEvFindTabletSubDomainPathIdResult::TPtr& ev);
+    void Handle(TEvNodeWardenGroupInfo::TPtr& ev);
     void Handle(TEvTxProxySchemeCache::TEvWatchNotifyUpdated::TPtr& ev);
-    void UpdateQuotaPath(TPathId pathId);
+    TActorId SpaceWatcherId;
     void ReportStorageUsage();
     TPathId QuotaPathId;
-    std::optional<THashMap<TString, TString>> StoragePoolKindsByName;
+    THashMap<TString, TString> StoragePoolKindsByName;
+    THashMap<ui32, TString> HistoricalGroupPools;
+    TString LastStorageStats;
+    ui64 StorageStatsRound = 0;
 
     TKeyValueState State;
     TDeque<TAutoPtr<IEventHandle>> InitialEventsQueue;
@@ -825,8 +832,8 @@ public:
             ctx.Send(CopyBlobActorId, new TEvents::TEvPoisonPill);
         }
 
-        if (WatchesDiskQuota()) {
-            ctx.Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvWatchRemove());
+        if (SpaceWatcherId) {
+            ctx.Send(SpaceWatcherId, new TEvents::TEvPoison);
         }
 
         State.Terminate(ctx);
@@ -891,6 +898,8 @@ public:
             return;
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvTxProxySchemeCache::TEvWatchNotifyUpdated, Handle);
+            hFunc(NSchemeShard::TEvSchemeShard::TEvFindTabletSubDomainPathIdResult, Handle);
+            hFunc(TEvNodeWardenGroupInfo, Handle);
             hFunc(TEvKeyValue::TEvRead, Handle);
             hFunc(TEvKeyValue::TEvReadRange, Handle);
             hFunc(TEvKeyValue::TEvExecuteTransaction, Handle);
@@ -942,9 +951,7 @@ public:
     void InitSchemeComplete() {
         Become(&TThis::StateWork);
         State.SetTabletInfo(Info());
-        if (WatchesDiskQuota()) {
-            Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvWatchPathId(Info()->TenantPathId));
-        }
+        StartSpaceWatcher();
 
         State.OnStateWork();
         UpdateTabletYellow();

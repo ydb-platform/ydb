@@ -1,6 +1,7 @@
 syntax = "proto3";
 option cc_enable_arenas = true;
 
+import "ydb/core/protos/table_stats.proto";
 import "ydb/public/api/protos/ydb_issue_message.proto";
 
 package NKikimrKeyValue;
@@ -33,16 +34,16 @@ message Statuses {
         RSTATUS_WRONG_LOCK_GENERATION = 7;
         RSTATUS_BLOCKED = 8;
         RSTATUS_BAD_REQUEST = 9;
-        RSTATUS_DISK_QUOTA_EXCEEDED = 10;
     }
 }
 
-message StorageUsageReport {
+message TEvPeriodicKeyValueStats {
     uint64 tablet_id = 1;
     uint32 generation = 2;
     uint64 round = 3;
     // Full snapshot including external storage. The empty kind holds unclassified bytes.
-    map<string, uint64> bytes_by_pool_kind = 4;
+    NKikimrTableStats.TStoragePoolsStats storage_pools = 4;
+    uint64 sub_domain_path_id = 5;
 }
 
 message StorageStatusFlags {

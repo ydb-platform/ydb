@@ -129,7 +129,7 @@ TMap<TString, EDiskUsageStatus> CheckStoragePoolsQuotas(const THashMap<TString, 
 ui64 GetTotalDiskUsage(const NKikimrSubDomains::TDiskSpaceUsage& usage) {
     const auto& tables = usage.GetTables();
     const auto& topics = usage.GetTopics();
-    return tables.GetTotalSize() + usage.GetKeyValueBytes() + topics.GetAccountSize();
+    return tables.GetTotalSize() + usage.GetKeyValue().GetTotalSize() + topics.GetAccountSize();
 }
 
 // Recomputes the effective disk space quotas and the quota-accounted usage from the raw subdomain description
@@ -160,7 +160,7 @@ NLs::TCheckFunc LsCheckDiskSpaceQuotaUsage(
             UNIT_ASSERT_VALUES_EQUAL_C(NKikimrSubDomains::TDiskSpaceQuotaUsage::EMode_Name(quotaUsage.GetMode()),
                                        "MODE_OVERALL", hint);
             expected[""] = TExpectedEntry{
-                .Usage = usage.GetTables().GetTotalSize() + usage.GetKeyValueBytes() + (topicsAccounted ? usage.GetTopics().GetAccountSize() : 0),
+                .Usage = usage.GetTables().GetTotalSize() + usage.GetKeyValue().GetTotalSize() + (topicsAccounted ? usage.GetTopics().GetAccountSize() : 0),
                 .Quotas = effective(quotas.data_size_hard_quota(), quotas.data_size_soft_quota()),
             };
         } else {
@@ -4236,9 +4236,9 @@ Y_UNIT_TEST_SUITE(TSchemeShardSubDomainTest) {
 
         runtime.GetAppData().PQConfig.SetBalancerWakeupIntervalSec(1);
         runtime.GetAppData().FeatureFlags.SetEnableSeparateDiskSpaceQuotas(false);
-        runtime.GetAppData().FeatureFlags.SetEnableKeyValueStorageUsageReports(true);
+        runtime.GetAppData().FeatureFlags.SetEnablePeriodicKeyValueStats(true);
         ui64 keyValueReports = 0;
-        auto observer = runtime.AddObserver<TEvKeyValue::TEvStorageUsageReport>([&](auto&) {
+        auto observer = runtime.AddObserver<TEvKeyValue::TEvPeriodicKeyValueStats>([&](auto&) {
             ++keyValueReports;
         });
 
@@ -4302,7 +4302,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardSubDomainTest) {
                                     LsCheckDiskSpaceQuotaUsage(runtime, "Message 0 was written")});
         const auto& usage = domain.GetPathDescription().GetDomainDescription().GetDiskSpaceUsage();
         UNIT_ASSERT_GT(usage.GetTopics().GetDataSize(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(usage.GetKeyValueBytes(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(usage.GetKeyValue().GetTotalSize(), 0);
         UNIT_ASSERT_VALUES_EQUAL(keyValueReports, 0);
 
         stats = NPQ::GetReadBalancerPeriodicTopicStats(runtime, balancerId);

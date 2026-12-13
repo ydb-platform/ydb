@@ -228,9 +228,10 @@ TSubDomainInfo::TDiskSpaceQuotaView TSubDomainInfo::GetDiskSpaceQuotaView() cons
     view.StoragePoolsQuotas = std::move(quotas.StoragePoolsQuotas);
     for (const auto& [poolKind, usage] : DiskSpaceUsage.StoragePoolsUsage) {
         const ui64 keyValueBytes = GetUserFacingStorageType(poolKind) == EUserFacingStorageType::Ignored ? 0 : usage.KeyValueBytes;
-        view.OverallUsage += keyValueBytes;
         if (view.Mode == TDiskSpaceQuotaView::EMode::StoragePoolKinds) {
             view.StoragePoolsUsage.emplace(poolKind, usage.DataSize + usage.IndexSize + keyValueBytes);
+        } else {
+            view.OverallUsage += keyValueBytes;
         }
     }
 
@@ -292,11 +293,17 @@ bool TSubDomainInfo::ApplyQuotaExceededStatus(EQuotaUsageStatus status, bool& ex
 }
 
 bool TSubDomainInfo::CheckDiskSpaceQuotas(IQuotaCounters* counters) {
+    LastSeparateDiskSpaceQuotas = AppData()->FeatureFlags.GetEnableSeparateDiskSpaceQuotas();
     // called on every table and topic statistics update: without quotas there is nothing to compare
     const auto status = DatabaseQuotas
         ? CalcDiskSpaceQuotaStatus(GetDiskSpaceQuotaView())
         : EQuotaUsageStatus::BelowSoftQuota;
     return ApplyQuotaExceededStatus(status, DiskQuotaExceeded, COUNTER_DISK_SPACE_QUOTA_EXCEEDED, counters);
+}
+
+bool TSubDomainInfo::NeedsDiskQuotaRecheck() const {
+    // A runtime change of quota mode can change admission even for an identical snapshot.
+    return DatabaseQuotas && LastSeparateDiskSpaceQuotas != AppData()->FeatureFlags.GetEnableSeparateDiskSpaceQuotas();
 }
 
 void TSubDomainInfo::FillDiskSpaceQuotaUsage(NKikimrSubDomains::TDiskSpaceQuotaUsage& out) const {

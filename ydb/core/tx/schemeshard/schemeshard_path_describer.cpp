@@ -1351,7 +1351,7 @@ void TPathDescriber::DescribeDomainRoot(TPathElement::TPtr pathEl) {
     diskSpaceUsage->MutableTables()->SetDataSize(subDomainInfo->GetDiskSpaceUsage().Tables.DataSize);
     diskSpaceUsage->MutableTables()->SetIndexSize(subDomainInfo->GetDiskSpaceUsage().Tables.IndexSize);
     if (const ui64 bytes = subDomainInfo->GetDiskSpaceUsage().KeyValueBytes) {
-        diskSpaceUsage->SetKeyValueBytes(bytes);
+        diskSpaceUsage->MutableKeyValue()->SetTotalSize(bytes);
     }
 
     diskSpaceUsage->MutableTopics()->SetReserveSize(subDomainInfo->GetPQReservedStorage());

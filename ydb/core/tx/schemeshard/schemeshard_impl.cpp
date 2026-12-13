@@ -6011,6 +6011,7 @@ void TSchemeShard::OnActivateExecutor(const TActorContext &ctx) {
     EnableRebuildIndex = appData->FeatureFlags.GetEnableRebuildIndex();
     EnableAlterDatabaseCreateHiveFirst = appData->FeatureFlags.GetEnableAlterDatabaseCreateHiveFirst();
     EnableStatistics = appData->FeatureFlags.GetEnableStatistics();
+    EnablePeriodicKeyValueStats = appData->FeatureFlags.GetEnablePeriodicKeyValueStats();
     EnableWasmCompileController = appData->FeatureFlags.GetEnableWasmCompileController();
     EnableServerlessExclusiveDynamicNodes = appData->FeatureFlags.GetEnableServerlessExclusiveDynamicNodes();
     EnableAddColumsWithDefaults = appData->FeatureFlags.GetEnableAddColumsWithDefaults();
@@ -6424,7 +6425,7 @@ void TSchemeShard::StateWork(STFUNC_SIG) {
         HFuncTraced(TEvSchemeShard::TEvWakeupToRunShred, Handle);
         HFuncTraced(TEvSchemeShard::TEvTenantShredRequest, Handle);
         HFuncTraced(TEvDataShard::TEvVacuumResult, Handle);
-        HFuncTraced(TEvKeyValue::TEvStorageUsageReport, Handle);
+        HFuncTraced(TEvKeyValue::TEvPeriodicKeyValueStats, Handle);
         HFuncTraced(TEvKeyValue::TEvVacuumResponse, Handle);
         HFuncTraced(TEvPrivate::TEvAddNewShardToShred, Handle);
         HFuncTraced(TEvSchemeShard::TEvTenantShredResponse, Handle);
@@ -9205,6 +9206,7 @@ void TSchemeShard::ApplyConsoleConfigs(const NKikimrConfig::TFeatureFlags& featu
     EnableRebuildIndex = featureFlags.GetEnableRebuildIndex();
     EnableAlterDatabaseCreateHiveFirst = featureFlags.GetEnableAlterDatabaseCreateHiveFirst();
     EnableStatistics = featureFlags.GetEnableStatistics();
+    ConfigurePeriodicKeyValueStats(featureFlags.GetEnablePeriodicKeyValueStats(), ctx);
     EnableWasmCompileController = featureFlags.GetEnableWasmCompileController();
     EnableServerlessExclusiveDynamicNodes = featureFlags.GetEnableServerlessExclusiveDynamicNodes();
     EnableAddColumsWithDefaults = featureFlags.GetEnableAddColumsWithDefaults();

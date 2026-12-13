@@ -83,8 +83,8 @@ struct TEvListRequest;
 }
 
 namespace NKikimr::TEvKeyValue {
-    struct TEvStorageUsageReport;
-    using TEvStorageUsageReportPtr = TAutoPtr<NActors::TEventHandle<TEvStorageUsageReport>>;
+    struct TEvPeriodicKeyValueStats;
+    using TEvPeriodicKeyValueStatsPtr = TAutoPtr<NActors::TEventHandle<TEvPeriodicKeyValueStats>>;
     struct TEvVacuumResponse;
     using TEvVacuumResponse__HandlePtr = TAutoPtr<NActors::TEventHandle<TEvVacuumResponse>>;
 }
@@ -458,6 +458,7 @@ public:
     bool EnableRebuildIndex = false;
     bool EnableAlterDatabaseCreateHiveFirst = false;
     bool EnableStatistics = false;
+    bool EnablePeriodicKeyValueStats = false;
     bool EnableWasmCompileController = false;
     bool EnableServerlessExclusiveDynamicNodes = false;
     bool EnableAddColumsWithDefaults = false;
@@ -510,6 +511,8 @@ public:
     bool TopicStatsBatchScheduled = false;
     bool TopicPersistStatsPending = false;
     TStatsQueue<TEvPersQueue::TEvPeriodicTopicStats> TopicStatsQueue;
+
+    THashMap<TTabletId, TEvKeyValue::TEvPeriodicKeyValueStatsPtr> PendingKeyValueStats;
 
     bool SysViewsRosterUpdateStarted = false;
     bool LocalIndexMigrationStarted = false;
@@ -1659,7 +1662,7 @@ public:
     void Handle(TEvSchemeShard::TEvWakeupToRunShred::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvSchemeShard::TEvTenantShredRequest::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvVacuumResult::TPtr& ev, const TActorContext& ctx);
-    void Handle(TEvKeyValue::TEvStorageUsageReportPtr& ev, const TActorContext& ctx);
+    void Handle(TEvKeyValue::TEvPeriodicKeyValueStatsPtr& ev, const TActorContext& ctx);
     void Handle(TEvKeyValue::TEvVacuumResponse__HandlePtr& ev, const TActorContext& ctx);
     void Handle(TEvSchemeShard::TEvTenantShredResponse::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvAddNewShardToShred::TPtr& ev, const TActorContext& ctx);
@@ -2343,6 +2346,9 @@ public:
     bool DatabaseSpaceSubscriptionsActive = false; // subscriptions are maintained once the schemeshard is active
     struct TTxUpdateStorageSpaceState;
     struct TTxStoreKeyValueUsage;
+    struct TTxResetKeyValueUsage;
+    TDeque<TPathId> ResetKeyValueUsage(NIceDb::TNiceDb& db);
+    void ConfigurePeriodicKeyValueStats(bool enabled, const TActorContext& ctx);
     void UnsubscribeFromDatabaseSpace();
     void Handle(TEvBlobStorage::TEvControllerDatabaseSpaceState::TPtr& ev, const TActorContext& ctx);
 

@@ -104,6 +104,10 @@ message TDiskSpaceUsage {
         optional uint64 UsedReserveSize = 4;
     }
 
+    message TKeyValue {
+        optional uint64 TotalSize = 1; // in bytes
+    }
+
     message TStoragePoolUsage {
         // in bytes
         optional string PoolKind = 1;
@@ -115,7 +119,7 @@ message TDiskSpaceUsage {
     optional TTables Tables = 1;
     optional TTopics Topics = 2;
     repeated TStoragePoolUsage StoragePoolsUsage = 3;
-    optional uint64 KeyValueBytes = 4;
+    optional TKeyValue KeyValue = 4;
 }
 
 message TDomainState {

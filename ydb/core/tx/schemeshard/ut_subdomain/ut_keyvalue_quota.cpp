@@ -13,6 +13,7 @@ struct TSettings {
     bool SeparatePools = false;
     bool ReportStorageUsage = true;
     bool ExternalSubdomain = false;
+    ui64 OverallQuota = 10;
 };
 
 struct TEnv {
@@ -25,8 +26,8 @@ struct TEnv {
 
     explicit TEnv(TSettings settings = {}) {
         Runtime.GetAppData().FeatureFlags.SetEnableSeparateDiskSpaceQuotas(settings.SeparatePools);
-        Runtime.GetAppData().FeatureFlags.SetEnableKeyValueStorageUsageReports(settings.ReportStorageUsage);
-        const TString tenant = R"(
+        SetReporting(settings.ReportStorageUsage);
+        const TString tenant = TStringBuilder() << R"(
             Name: "Tenant"
             PlanResolution: 50
             Coordinators: 1
@@ -39,7 +40,7 @@ struct TEnv {
             StoragePools { Name: "fast" Kind: "nvme-fast" }
             StoragePools { Name: "spinning" Kind: "rot-cold" }
             DatabaseQuotas {
-                data_size_hard_quota: 10
+                data_size_hard_quota: )" << settings.OverallQuota << R"(
                 storage_quotas { unit_kind: "ssd" data_size_hard_quota: 10 }
                 storage_quotas { unit_kind: "hdd" data_size_hard_quota: 20 }
                 storage_quotas { unit_kind: "virtual" data_size_hard_quota: 1 }
@@ -63,7 +64,7 @@ struct TEnv {
             Name: "KV"
             PartitionCount: 2
             StorageConfig {
-                Channel { PreferredPoolKind: "ssd" }
+                Channel { PreferredPoolKind: "hdd" }
                 Channel { PreferredPoolKind: "ssd" }
                 Channel { PreferredPoolKind: "ssd" }
                 Channel { PreferredPoolKind: "hdd" }
@@ -82,6 +83,13 @@ struct TEnv {
         UNIT_ASSERT_VALUES_EQUAL(Tablets.size(), 2);
     }
 
+    void SetReporting(bool enabled) {
+        Runtime.GetAppData().FeatureFlags.SetEnablePeriodicKeyValueStats(enabled);
+        auto request = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
+        request->Record.MutableConfig()->MutableFeatureFlags()->SetEnablePeriodicKeyValueStats(enabled);
+        SetConfig(Runtime, SchemeShard, std::move(request));
+    }
+
     NKikimrSubDomains::TDomainDescription DescribeDomain() {
         const auto desc = DescribePath(Runtime, SchemeShard, "/MyRoot/Tenant");
         return desc.GetPathDescription().GetDomainDescription();
@@ -89,7 +97,7 @@ struct TEnv {
 
     void CheckUsage(ui64 bytes, bool exceeded) {
         const auto domain = DescribeDomain();
-        UNIT_ASSERT_VALUES_EQUAL_C(domain.GetDiskSpaceUsage().GetKeyValueBytes(), bytes, domain.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(domain.GetDiskSpaceUsage().GetKeyValue().GetTotalSize(), bytes, domain.ShortDebugString());
         UNIT_ASSERT_VALUES_EQUAL(domain.GetDomainState().GetDiskQuotaExceeded(), exceeded);
     }
 
@@ -108,16 +116,22 @@ struct TEnv {
         Runtime.SimulateSleep(TDuration::MilliSeconds(100));
     }
 
-    void ReportUsage(ui32 generation, ui64 round, const TMap<TString, ui64>& bytesByKind) {
-        auto* ev = new TEvKeyValue::TEvStorageUsageReport;
-        ev->Record.set_tablet_id(Tablets.front());
+    void SendUsage(ui64 tablet, ui32 generation, ui64 round, const TMap<TString, ui64>& bytesByKind) {
+        auto* ev = new TEvKeyValue::TEvPeriodicKeyValueStats;
+        ev->Record.set_tablet_id(tablet);
         ev->Record.set_generation(generation);
         ev->Record.set_round(round);
         for (const auto& [kind, bytes] : bytesByKind) {
-            (*ev->Record.mutable_bytes_by_pool_kind())[kind] = bytes;
+            auto* pool = ev->Record.mutable_storage_pools()->AddPoolsUsage();
+            pool->SetPoolKind(kind);
+            pool->SetDataSize(bytes);
         }
 
         ForwardToTablet(Runtime, SchemeShard, Edge, ev);
+    }
+
+    void ReportUsage(ui32 generation, ui64 round, const TMap<TString, ui64>& bytesByKind) {
+        SendUsage(Tablets.front(), generation, round, bytesByKind);
         Runtime.SimulateSleep(TDuration::MilliSeconds(100));
     }
 };
@@ -125,30 +139,52 @@ struct TEnv {
 Y_UNIT_TEST(ToggleStorageUsageReports) {
     TEnv env({.ReportStorageUsage = false});
     const ui64 tablet = env.Tablets.front();
-    ui64 reports = 0;
-    auto observer = env.Runtime.AddObserver<TEvKeyValue::TEvStorageUsageReport>([&](auto& ev) {
+    TVector<ui64> rounds;
+    auto observer = env.Runtime.AddObserver<TEvKeyValue::TEvPeriodicKeyValueStats>([&](auto& ev) {
         if (ev->Get()->Record.tablet_id() == tablet) {
-            ++reports;
+            rounds.push_back(ev->Get()->Record.round());
         }
     });
 
+    const auto write = [&] {
+        auto* request = new TEvKeyValue::TEvExecuteTransaction;
+        auto* cmd = request->Record.add_commands()->mutable_write();
+        cmd->set_key("k");
+        cmd->set_value("123456");
+        cmd->set_storage_channel(NKeyValue::InlineStorageChannelInPublicApi);
+        return env.Request<TEvKeyValue::TEvExecuteTransaction, TEvKeyValue::TEvExecuteTransactionResponse>(tablet, request).status();
+    };
+
     RebootTablet(env.Runtime, tablet, env.Edge);
+    UNIT_ASSERT(write() == NKikimrKeyValue::Statuses::RSTATUS_OK);
     env.Refresh(tablet);
-    UNIT_ASSERT_VALUES_EQUAL(reports, 0);
+    UNIT_ASSERT(rounds.empty());
 
-    auto& flags = env.Runtime.GetAppData().FeatureFlags;
-    flags.SetEnableKeyValueStorageUsageReports(true);
+    env.SetReporting(true);
     env.Refresh(tablet);
-    UNIT_ASSERT_GT(reports, 0);
+    env.CheckUsage(31, true);
+    UNIT_ASSERT(write() == NKikimrKeyValue::Statuses::RSTATUS_BLOCKED);
+    env.Refresh(tablet);
+    UNIT_ASSERT_GE(rounds.size(), 2);
+    UNIT_ASSERT_VALUES_EQUAL(rounds.back(), rounds[rounds.size() - 2]);
 
-    flags.SetEnableKeyValueStorageUsageReports(false);
-    const ui64 beforeRefresh = reports;
+    env.SetReporting(false);
+    const auto beforeRefresh = rounds.size();
+    auto* del = new TEvKeyValue::TEvRequest;
+    del->Record.AddCmdDeleteRange()->MutableRange();
+    UNIT_ASSERT_VALUES_EQUAL(env.LegacyRequest(tablet, del).GetStatus(), NMsgBusProxy::MSTATUS_OK);
     env.Refresh(tablet);
-    UNIT_ASSERT_VALUES_EQUAL(reports, beforeRefresh);
+    UNIT_ASSERT_VALUES_EQUAL(rounds.size(), beforeRefresh);
+    env.CheckUsage(0, false);
+    UNIT_ASSERT(write() == NKikimrKeyValue::Statuses::RSTATUS_OK);
+
+    env.SetReporting(true);
+    env.Refresh(tablet);
+    env.CheckUsage(31, true);
 }
 
 Y_UNIT_TEST(EnforceAcrossPartitionsAndReboot) {
-    TEnv env;
+    TEnv env({.OverallQuota = 50});
     const ui64 first = env.Tablets[0];
     const ui64 second = env.Tablets[1];
     const auto checkWrite = [&](ui64 tablet, NKikimrKeyValue::Statuses::ReplyStatus expected, bool mixed = false) {
@@ -163,7 +199,7 @@ Y_UNIT_TEST(EnforceAcrossPartitionsAndReboot) {
         cmd->set_storage_channel(tablet == first ? NKeyValue::InlineStorageChannelInPublicApi : NKeyValue::MainStorageChannelInPublicApi);
         const auto response = env.Request<TEvKeyValue::TEvExecuteTransaction, TEvKeyValue::TEvExecuteTransactionResponse>(tablet, request);
         UNIT_ASSERT_C(response.status() == expected, response.ShortDebugString());
-        if (expected == NKikimrKeyValue::Statuses::RSTATUS_DISK_QUOTA_EXCEEDED) {
+        if (expected == NKikimrKeyValue::Statuses::RSTATUS_BLOCKED) {
             UNIT_ASSERT_VALUES_EQUAL(response.issues_size(), 1);
             UNIT_ASSERT_VALUES_EQUAL(response.issues(0).issue_code(),
                 static_cast<ui32>(NYql::TIssuesIds::KIKIMR_DATABASE_DISK_SPACE_QUOTA_EXCEEDED));
@@ -172,17 +208,17 @@ Y_UNIT_TEST(EnforceAcrossPartitionsAndReboot) {
 
     checkWrite(first, NKikimrKeyValue::Statuses::RSTATUS_OK);
     env.Refresh(first);
-    env.CheckUsage(6, false);
+    env.CheckUsage(31, false);
     checkWrite(second, NKikimrKeyValue::Statuses::RSTATUS_OK);
     env.Refresh(second);
-    env.CheckUsage(12, true);
-    checkWrite(first, NKikimrKeyValue::Statuses::RSTATUS_DISK_QUOTA_EXCEEDED, true);
+    env.CheckUsage(74, true);
+    checkWrite(first, NKikimrKeyValue::Statuses::RSTATUS_BLOCKED, true);
 
     auto blockUpdates = env.Runtime.AddObserver<TEvTxProxySchemeCache::TEvWatchNotifyUpdated>([](auto& event) {
         event.Reset();
     });
     RebootTablet(env.Runtime, first, env.Edge);
-    checkWrite(first, NKikimrKeyValue::Statuses::RSTATUS_DISK_QUOTA_EXCEEDED);
+    checkWrite(first, NKikimrKeyValue::Statuses::RSTATUS_BLOCKED);
     auto* patch = new TEvKeyValue::TEvRequest;
     patch->Record.AddCmdPatch();
     UNIT_ASSERT_VALUES_EQUAL(env.LegacyRequest(first, patch).GetStatus(), NMsgBusProxy::MSTATUS_REJECTED);
@@ -198,7 +234,7 @@ Y_UNIT_TEST(EnforceAcrossPartitionsAndReboot) {
     // The first tablet missed its initial watch notification while rebooting.
     RebootTablet(env.Runtime, first, env.Edge);
     env.Refresh(first);
-    env.CheckUsage(6, false);
+    env.CheckUsage(43, false);
     checkWrite(second, NKikimrKeyValue::Statuses::RSTATUS_OK);
 
     auto blockRecoveredUpdates = env.Runtime.AddObserver<TEvTxProxySchemeCache::TEvWatchNotifyUpdated>([](auto& event) {
@@ -224,10 +260,10 @@ Y_UNIT_TEST(EnforceExternalSubdomainQuota) {
     auto response = write("12345678901");
     UNIT_ASSERT_C(response.status() == NKikimrKeyValue::Statuses::RSTATUS_OK, response.ShortDebugString());
     env.Refresh(tablet);
-    env.CheckUsage(11, true);
+    env.CheckUsage(36, true);
 
     response = write("x");
-    UNIT_ASSERT_C(response.status() == NKikimrKeyValue::Statuses::RSTATUS_DISK_QUOTA_EXCEEDED, response.ShortDebugString());
+    UNIT_ASSERT_C(response.status() == NKikimrKeyValue::Statuses::RSTATUS_BLOCKED, response.ShortDebugString());
     auto* del = new TEvKeyValue::TEvRequest;
     del->Record.AddCmdDeleteRange()->MutableRange();
     UNIT_ASSERT_VALUES_EQUAL(env.LegacyRequest(tablet, del).GetStatus(), NMsgBusProxy::MSTATUS_OK);
@@ -239,10 +275,10 @@ Y_UNIT_TEST(EnforceExternalSubdomainQuota) {
 }
 
 Y_UNIT_TEST(ReportAllPoolKindsAndApplyOverallDiskQuota) {
-    TEnv env;
+    TEnv env({.OverallQuota = 260});
     const ui64 tablet = env.Tablets.front();
-    NKikimrKeyValue::StorageUsageReport report;
-    auto observer = env.Runtime.AddObserver<TEvKeyValue::TEvStorageUsageReport>([&](auto& ev) {
+    NKikimrKeyValue::TEvPeriodicKeyValueStats report;
+    auto observer = env.Runtime.AddObserver<TEvKeyValue::TEvPeriodicKeyValueStats>([&](auto& ev) {
         if (ev->Get()->Record.tablet_id() == tablet) {
             report = ev->Get()->Record;
         }
@@ -263,15 +299,17 @@ Y_UNIT_TEST(ReportAllPoolKindsAndApplyOverallDiskQuota) {
     UNIT_ASSERT_C(response.status() == NKikimrKeyValue::Statuses::RSTATUS_OK, response.ShortDebugString());
     env.Refresh(tablet);
 
+    // Seven one-byte keys, one inline index record and six blob references on LocalDB channel 1.
+    const ui64 metadata = 25 + 6 * 37;
     const TMap<TString, ui64> expected{
-        {"ssd", 5}, {"hdd", 1}, {"virtual", 17}, {"archive", 19}, {"nvme-fast", 2}, {"rot-cold", 1},
+        {"ssd", metadata + 5}, {"hdd", 1}, {"virtual", 17}, {"archive", 19}, {"nvme-fast", 2}, {"rot-cold", 1},
     };
-    UNIT_ASSERT_VALUES_EQUAL_C(report.bytes_by_pool_kind_size(), expected.size(), report.ShortDebugString());
-    for (const auto& [kind, bytes] : expected) {
-        UNIT_ASSERT_VALUES_EQUAL_C(report.bytes_by_pool_kind().at(kind), bytes, kind);
+    UNIT_ASSERT_VALUES_EQUAL_C(report.storage_pools().PoolsUsageSize(), expected.size(), report.ShortDebugString());
+    for (const auto& pool : report.storage_pools().GetPoolsUsage()) {
+        UNIT_ASSERT_VALUES_EQUAL_C(pool.GetDataSize(), expected.at(pool.GetPoolKind()), pool.ShortDebugString());
     }
 
-    env.CheckUsage(45, false);
+    env.CheckUsage(metadata + 45, false);
     const auto domain = env.DescribeDomain();
     const auto& raw = domain.GetDiskSpaceUsage();
     UNIT_ASSERT_VALUES_EQUAL(raw.StoragePoolsUsageSize(), expected.size());
@@ -281,11 +319,11 @@ Y_UNIT_TEST(ReportAllPoolKindsAndApplyOverallDiskQuota) {
 
     const auto& quota = domain.GetDiskSpaceQuotaUsage();
     UNIT_ASSERT_VALUES_EQUAL(quota.EntriesSize(), 1);
-    UNIT_ASSERT_VALUES_EQUAL(quota.GetEntries(0).GetUsage(), 9);
+    UNIT_ASSERT_VALUES_EQUAL(quota.GetEntries(0).GetUsage(), metadata + 9);
     RebootTablet(env.Runtime, env.SchemeShard, env.Edge);
-    env.CheckUsage(45, false);
-    env.ReportUsage(100, 1, {{"nvme-fast", 9}, {"rot-cold", 2}, {"virtual", 17}, {"archive", 19}});
-    env.CheckUsage(47, true);
+    env.CheckUsage(metadata + 45, false);
+    env.ReportUsage(100, 1, {{"nvme-fast", 259}, {"rot-cold", 2}, {"virtual", 17}, {"archive", 19}});
+    env.CheckUsage(297, true);
 }
 
 Y_UNIT_TEST(EnforceQuotaForEachDiskPoolKind) {
@@ -306,6 +344,75 @@ Y_UNIT_TEST(EnforceQuotaForEachDiskPoolKind) {
         env.ReportUsage(100, round++, {{"virtual", 30}, {"archive", 50}});
         env.CheckUsage(80, false);
     }
+}
+
+Y_UNIT_TEST(KeepNewestReportPerTabletInBurst) {
+    TEnv env;
+    env.SendUsage(env.Tablets[0], 100, 1, {{"ssd", 1}});
+    env.SendUsage(env.Tablets[1], 100, 1, {{"ssd", 4}});
+    env.SendUsage(env.Tablets[0], 100, 3, {{"ssd", 7}});
+    env.SendUsage(env.Tablets[0], 100, 2, {{"ssd", 2}});
+    env.SendUsage(env.Tablets[1], 99, 5, {{"ssd", 1}});
+    env.Runtime.SimulateSleep(TDuration::MilliSeconds(100));
+    env.CheckUsage(11, true);
+
+    RebootTablet(env.Runtime, env.SchemeShard, env.Edge);
+    env.CheckUsage(11, true);
+}
+
+Y_UNIT_TEST(RecheckUnchangedUsageWhenQuotaModeChanges) {
+    TEnv env;
+    env.ReportUsage(100, 1, {{"hdd", 12}});
+    env.CheckUsage(12, true);
+
+    auto& flags = env.Runtime.GetAppData().FeatureFlags;
+    flags.SetEnableSeparateDiskSpaceQuotas(true);
+    env.ReportUsage(100, 1, {{"hdd", 12}});
+    env.CheckUsage(12, false);
+
+    flags.SetEnableSeparateDiskSpaceQuotas(false);
+    env.ReportUsage(100, 1, {{"hdd", 12}});
+    env.CheckUsage(12, true);
+}
+
+Y_UNIT_TEST(DisableReportingWhileSchemeShardIsDown) {
+    TEnv env;
+    env.ReportUsage(100, 2, {{"ssd", 12}});
+    env.CheckUsage(12, true);
+
+    auto& flags = env.Runtime.GetAppData().FeatureFlags;
+    flags.SetEnablePeriodicKeyValueStats(false);
+    RebootTablet(env.Runtime, env.SchemeShard, env.Edge);
+    env.CheckUsage(0, false);
+    env.ReportUsage(100, 3, {{"ssd", 15}});
+    env.CheckUsage(0, false);
+
+    flags.SetEnablePeriodicKeyValueStats(true);
+    RebootTablet(env.Runtime, env.SchemeShard, env.Edge);
+    env.ReportUsage(100, 1, {{"ssd", 4}});
+    env.CheckUsage(0, false);
+    env.ReportUsage(100, 2, {{"ssd", 12}});
+    env.CheckUsage(12, true);
+}
+
+Y_UNIT_TEST(ReserveTopicStorageWithSeparateQuotas) {
+    TEnv env({.SeparatePools = true});
+    env.Runtime.GetAppData().FeatureFlags.SetEnableTopicDiskSubDomainQuota(true);
+    // This exceeds the inactive overall quota (10), but fits the HDD quota (20).
+    env.ReportUsage(100, 1, {{"hdd", 12}});
+    env.CheckUsage(12, false);
+
+    TestCreatePQGroup(env.Runtime, ++env.TxId, "/MyRoot/Tenant", R"(
+        Name: "Topic"
+        TotalGroupCount: 1
+        PartitionPerTablet: 1
+        PQTabletConfig {
+            PartitionConfig { LifetimeSeconds: 1 WriteSpeedInBytesPerSecond: 1 }
+            MeteringMode: METERING_MODE_RESERVED_CAPACITY
+        }
+    )");
+    env.Env.TestWaitNotification(env.Runtime, env.TxId);
+    UNIT_ASSERT_VALUES_EQUAL(env.DescribeDomain().GetDiskSpaceUsage().GetTopics().GetReserveSize(), 1);
 }
 
 Y_UNIT_TEST(IgnoreOldReportsAndReleasePoolQuotaOnDrop) {
@@ -331,6 +438,73 @@ Y_UNIT_TEST(IgnoreOldReportsAndReleasePoolQuotaOnDrop) {
     env.Env.TestWaitNotification(env.Runtime, env.TxId);
     env.ReportUsage(101, 2, {{"ssd", 30}});
     env.CheckUsage(0, false);
+}
+
+Y_UNIT_TEST(AdoptedPartitionsKeepOneSnapshotPerTablet) {
+    TEnv env;
+    env.ReportUsage(100, 2, {{"ssd", 6}});
+    const auto source = DescribePath(env.Runtime, "/MyRoot/Tenant/KV");
+    const auto target = TakeTabletsFromAnotherSolomonVol("Adopted", source.DebugString());
+    TestCreateSolomon(env.Runtime, ++env.TxId, "/MyRoot/Tenant", target.DebugString());
+    env.Env.TestWaitNotification(env.Runtime, env.TxId);
+
+    env.ReportUsage(100, 1, {{"ssd", 12}});
+    env.CheckUsage(6, false);
+    env.ReportUsage(100, 3, {{"ssd", 7}});
+    env.CheckUsage(7, false);
+    RebootTablet(env.Runtime, env.SchemeShard, env.Edge);
+    env.CheckUsage(7, false);
+    env.ReportUsage(100, 4, {{"ssd", 8}});
+    env.CheckUsage(8, false);
+
+    TestDropSolomon(env.Runtime, ++env.TxId, "/MyRoot/Tenant", "KV");
+    env.Env.TestWaitNotification(env.Runtime, env.TxId);
+    env.ReportUsage(100, 5, {{"ssd", 9}});
+    env.CheckUsage(9, false);
+}
+
+Y_UNIT_TEST(AdoptedTabletFollowsDestinationQuota) {
+    TEnv env;
+    TestCreateSubDomain(env.Runtime, ++env.TxId, "/MyRoot", R"(
+        Name: "Other"
+        PlanResolution: 50
+        Coordinators: 1
+        Mediators: 1
+        TimeCastBucketsPerMediator: 2
+        StoragePools { Name: "data" Kind: "ssd" }
+        DatabaseQuotas { data_size_hard_quota: 5 }
+    )");
+    env.Env.TestWaitNotification(env.Runtime, env.TxId);
+    env.ReportUsage(100, 1, {{"ssd", 8}});
+    env.CheckUsage(8, false);
+
+    const auto source = DescribePath(env.Runtime, "/MyRoot/Tenant/KV");
+    const auto target = TakeTabletsFromAnotherSolomonVol("Adopted", source.DebugString());
+    TestCreateSolomon(env.Runtime, ++env.TxId, "/MyRoot/Other", target.DebugString());
+    env.Env.TestWaitNotification(env.Runtime, env.TxId);
+    env.CheckUsage(0, false);
+    const auto dest = DescribePath(env.Runtime, "/MyRoot/Other");
+    const auto& domain = dest.GetPathDescription().GetDomainDescription();
+    UNIT_ASSERT_VALUES_EQUAL(domain.GetDiskSpaceUsage().GetKeyValue().GetTotalSize(), 8);
+    UNIT_ASSERT(domain.GetDomainState().GetDiskQuotaExceeded());
+
+    const ui64 tablet = env.Tablets.front();
+    const auto write = [&] {
+        auto* request = new TEvKeyValue::TEvExecuteTransaction;
+        auto* cmd = request->Record.add_commands()->mutable_write();
+        cmd->set_key("k");
+        cmd->set_value("x");
+        cmd->set_storage_channel(NKeyValue::InlineStorageChannelInPublicApi);
+        return env.Request<TEvKeyValue::TEvExecuteTransaction, TEvKeyValue::TEvExecuteTransactionResponse>(tablet, request).status();
+    };
+
+    env.Runtime.SimulateSleep(TDuration::MilliSeconds(100));
+    UNIT_ASSERT(write() == NKikimrKeyValue::Statuses::RSTATUS_BLOCKED);
+    RebootTablet(env.Runtime, tablet, env.Edge);
+    env.Runtime.SimulateSleep(TDuration::MilliSeconds(100));
+    UNIT_ASSERT(write() == NKikimrKeyValue::Statuses::RSTATUS_BLOCKED);
+    env.ReportUsage(100, 2, {});
+    UNIT_ASSERT(write() == NKikimrKeyValue::Statuses::RSTATUS_OK);
 }
 
 } // Y_UNIT_TEST_SUITE

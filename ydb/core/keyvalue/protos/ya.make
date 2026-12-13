@@ -10,6 +10,7 @@ SRCS(
 )
 
 PEERDIR(
+    ydb/core/protos
     ydb/public/api/protos
 )
 

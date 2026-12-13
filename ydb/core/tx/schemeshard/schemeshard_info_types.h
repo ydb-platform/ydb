@@ -2776,6 +2776,7 @@ struct TSubDomainInfo: TSimpleRefCount<TSubDomainInfo> {
     Returns true when DiskQuotaExceeded value has changed and needs to be persisted and pushed to scheme board.
     */
     bool CheckDiskSpaceQuotas(IQuotaCounters* counters);
+    bool NeedsDiskQuotaRecheck() const;
 
     /*
     Describes the disk space quotas and usage that CheckDiskSpaceQuotas() compares: both use GetDiskSpaceQuotaView().
@@ -3171,6 +3172,7 @@ private:
     TMaybe<Ydb::Cms::DatabaseQuotas> DatabaseQuotas;
     ui64 DomainStateVersion = 0;
     bool DiskQuotaExceeded = false;
+    std::optional<bool> LastSeparateDiskSpaceQuotas;
     bool SmallBlobsQuotaExceeded = false;
     bool StorageSpaceExhausted = false;
     // Cached (data_size_hard_quota / 10 TiB) factor used to derive the small-blobs quotas

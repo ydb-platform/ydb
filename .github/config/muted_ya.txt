@@ -41,13 +41,7 @@ ydb/core/kqp/ut/federated_query/datastreams KqpStreamingQueriesDdl.OffsetsRecove
 ydb/core/kqp/ut/federated_query/datastreams KqpStreamingQueriesDdl.StreamingQueryDdlRetriesUnderSchemeShardRestarts
 ydb/core/kqp/ut/federated_query/scheme KqpSchemeExternalTable.ExternalTableDataSourceUsesLogicalDatabase+enableRelativePaths
 ydb/core/kqp/ut/federated_query/scheme KqpSchemeExternalTable.ExternalTableDataSourceUsesLogicalDatabase-enableRelativePaths
-ydb/core/kqp/ut/new_parser/corpus KqpParserCorpus.t1_04a6749313_1
-ydb/core/kqp/ut/new_parser/corpus KqpParserCorpus.t1_04a6749313_2
-ydb/core/kqp/ut/new_parser/corpus KqpParserCorpus.t1_a0d4c3a5a7_1
-ydb/core/kqp/ut/new_parser/corpus KqpParserCorpus.t1_a0d4c3a5a7_2
-ydb/core/kqp/ut/new_parser/fallback KqpYqlCoverage.NamedScalarSubqueryCoalescesEmptyResults
 ydb/core/kqp/ut/new_parser/fallback KqpYqlCoverage.QueryPragmasAndScalarExpressions
-ydb/core/kqp/ut/new_parser/fallback KqpYqlCoverage.StoredRandomGeneratedSchemaUsesFallback
 ydb/core/kqp/ut/new_parser/fallback KqpYqlCoverage.TemporaryTablesUseSessionMetadata
 ydb/core/kqp/ut/olap KqpOlapColumnDefaults.SparsedDefaultChangeViaPlainKeepsValues
 ydb/core/kqp/ut/olap KqpOlapTiering.DeletedTierLookup
@@ -136,7 +130,9 @@ ydb/tests/compatibility/workloads test_snapshot_retention.py.TestSnapshotRetenti
 ydb/tests/compatibility/workloads test_snapshot_retention.py.TestSnapshotRetentionLegacyRolling.test_snapshot_and_copy_during_upgrade_and_downgrade[rolling_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/workloads test_workload_manager.py.TestWorkloadManagerMixedCluster.test_workload_manager_mixed_cluster[mixed_prestable-27-1-1_and_stable-26-4-1]
 ydb/tests/fq/mem_alloc test_alloc_default.py.TestAlloc.test_default_delta[kikimr0]
+ydb/tests/fq/streaming py3test.[*/*] chunk
 ydb/tests/fq/streaming test_rescaling.py.TestRescaling.test_pq_source_rescaling_partition_increase[local]
+ydb/tests/fq/streaming test_streaming.py.TestStreamingInYdb.test_csv_with_names_projection_column_order[True]
 ydb/tests/fq/streaming/logbroker py3test.sole chunk
 ydb/tests/fq/yds test_recovery.py.TestRecovery.test_recovery[ydb_cluster0]
 ydb/tests/fq/yds test_recovery_mz.py.TestRecovery.test_recovery[ydb_cluster0]

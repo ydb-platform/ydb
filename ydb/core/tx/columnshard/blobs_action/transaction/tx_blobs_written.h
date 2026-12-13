@@ -20,9 +20,10 @@ class TNoTxWrite;
 
 class TTxBlobsWritingFinished: public TExtendedTransactionBase {
     TInsertedPortions PortionsToInsert;
-    const std::shared_ptr<NOlap::IBlobsWritingAction> BlobWriteCompletion;
+    std::shared_ptr<NOlap::IBlobsWritingAction> BlobWriteCompletion;
     const TInstant StartTime = TInstant::Now();
     std::unique_ptr<TWriteBase> ImmediateWrite;
+    std::shared_ptr<TNoTxWrite> QueuedWrite;
 
     std::unique_ptr<TNoTxWrite> PrepareNoTxWrite(TTransactionContext& txc, const TActorContext& ctx);
     bool ShouldKeepBlobs() const;
@@ -53,8 +54,10 @@ class TWriteBase {
 protected:
     TColumnShard* const Self;
     TInsertedPortions PortionsToInsert;
+    ui64 BytesReservedInOverloadManager = 0;
 
 private:
+    const ui32 WritesCount;
     TInstant StartTime;
     TDuration TransactionTime;
 
@@ -104,6 +107,7 @@ public:
     using TWriteBase::TWriteBase;
     TSnapshotOrdering::TNoTxWritePlan AssignCommitSnapshot();
     void PrepareForQueue(NTabletFlatExecutor::TTransactionContext& txc, const NOlap::IBlobsWritingAction& blobWriteCompletion);
+    void OnEnqueueComplete();
 };
 
 class TTxBlobsWritingFailed: public TExtendedTransactionBase {

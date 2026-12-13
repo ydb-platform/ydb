@@ -112,7 +112,20 @@ EResourcesStatus TOverloadManagerServiceOperator::RequestResources(ui64 writesCo
     if (auto status = ResourcesStatus.load(); status != EResourcesStatus::Ok) {
         return status;
     }
+    ReserveResources(writesCount, writesSize);
+    return EResourcesStatus::Ok;
+}
 
+void TOverloadManagerServiceOperator::AdjustWriteSize(ui64 previousBytes, ui64 currentBytes) {
+    if (currentBytes < previousBytes) {
+        ReleaseResources(0, previousBytes - currentBytes);
+    } else if (currentBytes > previousBytes) {
+        // Even under overload, we must count memory already in use. A queued write's uncompressed keys and portion metadata can exceed its serialized payload.
+        ReserveResources(0, currentBytes - previousBytes);
+    }
+}
+
+void TOverloadManagerServiceOperator::ReserveResources(ui64 writesCount, ui64 writesSize) {
     auto resWritesInFlight = WritesInFlight.Add(writesCount);
     auto resWriteSizeInFlight = WritesSizeInFlight.Add(writesSize);
     if (resWritesInFlight >= GetShardWritesInFlyLimit()) {
@@ -122,8 +135,6 @@ EResourcesStatus TOverloadManagerServiceOperator::RequestResources(ui64 writesCo
         ResourcesStatus = EResourcesStatus::WritesSizeInFlyLimitReached;
         SyncNodeOverloadPublication();
     }
-
-    return EResourcesStatus::Ok;
 }
 
 void TOverloadManagerServiceOperator::ReleaseResources(ui64 writesCount, ui64 writesSize) {

@@ -9,6 +9,7 @@
 #include <ydb/core/tx/columnshard/engines/writer/buffer/events.h>
 #include <ydb/core/tx/columnshard/hooks/testing/controller.h>
 #include <ydb/core/tx/columnshard/operations/events.h>
+#include <ydb/core/tx/columnshard/overload_manager/overload_manager_service.h>
 #include <ydb/core/tx/columnshard/test_helper/columnshard_ut_common.h>
 #include <ydb/core/tx/columnshard/test_helper/shard_reader.h>
 #include <ydb/core/tx/columnshard/test_helper/shard_writer.h>
@@ -21,6 +22,8 @@ namespace NKikimr::NColumnShard {
 using namespace NTxUT;
 
 namespace {
+
+using TOverload = NOverload::TOverloadManagerServiceOperator;
 
 constexpr ui64 TableId = 1;
 constexpr ui64 TxId = 100;
@@ -36,8 +39,13 @@ public:
     TActorId Sender;
     TestTableDescription Table;
 
-    TTestShard() {
+    explicit TTestShard(bool enableWriteBatching = false) {
         TTester::Setup(Runtime);
+        if (enableWriteBatching) {
+            auto& config = Runtime.GetAppData(0).ColumnShardConfig;
+            config.SetOnlyBulkUpsertWritingBuffer(false);
+            config.SetWritingBufferDurationMs(TDuration::Minutes(1).MilliSeconds());
+        }
         Sender = Runtime.AllocateEdgeActor();
         Y_UNUSED(PrepareTablet(Runtime, TableId, Table.Schema, Table.Pk.size(), Table.Standalone));
     }
@@ -85,11 +93,24 @@ public:
         }, Timeout);
     }
 
+    TString MakeWriteWithLargeNonKeyColumn() const {
+        const auto schema = NArrow::MakeArrowSchema(Table.Schema);
+        auto batch = NArrow::DeserializeBatch(MakeTestBlob({ 1, 2 }, Table.Schema), schema);
+        const int nonKey = schema->GetFieldIndex("request_id");
+        auto values = NArrow::TStatusValidator::GetValid(arrow::MakeArrayFromScalar(arrow::StringScalar(std::string(8_KB, 'x')), 1));
+        batch = NArrow::TStatusValidator::GetValid(batch->SetColumn(nonKey, schema->field(nonKey), values));
+        return NArrow::SerializeBatchNoCompression(batch);
+    }
+
     NOlap::TSnapshot QueueNoTxWriteAfterScan(ui64 minStep = 0) {
         return QueueNoTxWriteAfterScan(MakeTestBlob({ 1, 2 }, Table.Schema), minStep);
     }
 
     NOlap::TSnapshot QueueNoTxWriteAfterScan(const TString& data, ui64 minStep = 0) {
+        return QueueNoTxPackAfterScan({ data }, minStep);
+    }
+
+    NOlap::TSnapshot QueueNoTxPackAfterScan(std::initializer_list<TString> writes, ui64 minStep = 0) {
         const ui64 step = std::max(minStep, Tablet().GetSnapshotOrdering().GetMaxObservedStep() + 2);
         AdvanceMediatorTime(Runtime, Sender, step);
         TShardReader reader(Runtime, Tablet().TabletID(), TableId, NOlap::TSnapshot::MaxForPlanStep(step));
@@ -97,14 +118,25 @@ public:
         reader.ReadAll();
         UNIT_ASSERT(reader.IsCorrectlyFinished());
 
-        UNIT_ASSERT(WriteData(
-            Runtime, Sender, SecondTxId, TableId, data, Table.Schema, false, nullptr, NEvWrite::EModificationType::Upsert, /*lockId=*/0));
+        ui64 writeId = SecondTxId;
+        for (const auto& data : writes) {
+            UNIT_ASSERT(WriteData(
+                Runtime, Sender, writeId++, TableId, data, Table.Schema, false, nullptr, NEvWrite::EModificationType::Upsert, /*lockId=*/0));
+        }
         const NOlap::TSnapshot snapshot(step + 1, 1);
         Runtime.WaitFor("NoTx pack waiting for its step", [&] {
             const auto next = Tablet().GetProgressTxController().GetNextTxToExecute();
             return next && next->Kind == IPlannedTxs::EQueueEntryKind::NoTxWrite && next->Snapshot == snapshot;
         }, Timeout);
         return snapshot;
+    }
+
+    void WaitForSuccessfulWrites(ui32 count) {
+        for (ui32 i = 0; i < count; ++i) {
+            const auto reply = Runtime.GrabEdgeEvent<NEvents::TDataEvents::TEvWriteResult>(Sender, Timeout);
+            UNIT_ASSERT(reply);
+            UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+        }
     }
 
     auto FinishNoTxWriteAfterDrop(NEvWrite::EModificationType modification) {
@@ -235,11 +267,7 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
         UNIT_ASSERT_VALUES_EQUAL(controller.GetMemoryUsage(), baseline + 2 * bytesPerWrite);
 
         AdvanceMediatorTime(shard.Runtime, shard.Sender, first.GetPlanStep());
-        for (ui32 i = 0; i < 2; ++i) {
-            const auto reply = shard.Runtime.GrabEdgeEvent<NEvents::TDataEvents::TEvWriteResult>(shard.Sender, Timeout);
-            UNIT_ASSERT(reply);
-            UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
-        }
+        shard.WaitForSuccessfulWrites(2);
         UNIT_ASSERT_VALUES_EQUAL(controller.GetMemoryUsage(), baseline);
     }
 
@@ -265,23 +293,87 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
 
     Y_UNIT_TEST(QueuedNoTxWriteReleasesNonKeyData) {
         TTestShard shard;
-        const auto schema = NArrow::MakeArrowSchema(shard.Table.Schema);
-        auto batch = NArrow::DeserializeBatch(MakeTestBlob({ 1, 2 }, shard.Table.Schema), schema);
-        const int nonKey = schema->GetFieldIndex("request_id");
-        auto values = NArrow::TStatusValidator::GetValid(arrow::MakeArrayFromScalar(arrow::StringScalar(std::string(8_KB, 'x')), 1));
-        batch = NArrow::TStatusValidator::GetValid(batch->SetColumn(nonKey, schema->field(nonKey), values));
-
         std::optional<std::weak_ptr<arrow::Buffer>> payload;
         const auto observe = shard.Runtime.AddObserver<NOlap::NWritingPortions::TEvAddInsertedDataToBuffer>([&](const auto& ev) {
-            auto buffer = ev->Get()->GetRecordBatch()->column(nonKey)->data()->buffers.back();
+            auto buffer = ev->Get()->GetRecordBatch()->GetColumnByName("request_id")->data()->buffers.back();
             while (buffer->parent()) {
                 buffer = buffer->parent();
             }
             payload = buffer;
         });
-        shard.QueueNoTxWriteAfterScan(NArrow::SerializeBatchNoCompression(batch));
+        shard.QueueNoTxWriteAfterScan(shard.MakeWriteWithLargeNonKeyColumn());
         UNIT_ASSERT(payload);
         UNIT_ASSERT_C(payload->expired(), "Queued primary keys still retain the non-key column");
+    }
+
+    Y_UNIT_TEST(QueuedNoTxWriteReleasesPayloadBytesAfterBlobCommit) {
+        TTestShard shard;
+        const auto data = shard.MakeWriteWithLargeNonKeyColumn();
+        shard.Runtime.GetAppData(0).ColumnShardConfig.SetWritingInFlightRequestBytesLimit(data.size());
+        TBlockEvents<TEvTablet::TEvCommitResult> commits(shard.Runtime, [&](const auto& ev) {
+            return ev->Get()->TabletID == TTestTxConfig::TxTablet0 && shard.Tablet().GetProgressTxController().GetNextTxToExecute();
+        });
+        const auto snapshot = shard.QueueNoTxWriteAfterScan(data);
+        shard.WaitForBlockedCommit(commits);
+        UNIT_ASSERT_VALUES_EQUAL(TOverload::GetShardWritesSizeInFly(), data.size());
+        UNIT_ASSERT(TOverload::IsWriteSideOverloaded());
+
+        commits.Stop().Unblock();
+        shard.Runtime.WaitFor("queued write released the payload reservation", [] {
+            return !TOverload::IsWriteSideOverloaded();
+        }, Timeout);
+        UNIT_ASSERT_VALUES_EQUAL(TOverload::GetShardWritesInFly(), 1);
+        UNIT_ASSERT_GT(TOverload::GetShardWritesSizeInFly(), 0);
+        UNIT_ASSERT_LT(TOverload::GetShardWritesSizeInFly(), data.size());
+
+        AdvanceMediatorTime(shard.Runtime, shard.Sender, snapshot.GetPlanStep());
+        const auto reply = shard.Runtime.GrabEdgeEvent<NEvents::TDataEvents::TEvWriteResult>(shard.Sender, Timeout);
+        UNIT_ASSERT(reply);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+        UNIT_ASSERT_VALUES_EQUAL(TOverload::GetShardWritesInFly(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(TOverload::GetShardWritesSizeInFly(), 0);
+    }
+
+    Y_UNIT_TEST(NoTxBatchCountsBothWritesUntilCommit) {
+        TTestShard shard(/*enableWriteBatching=*/true);
+        const auto first = shard.MakeWriteWithLargeNonKeyColumn();
+        const auto second = MakeTestBlob({ 2, 3 }, shard.Table.Schema);
+        const auto payloadBytes = first.size() + second.size();
+        shard.Runtime.GetAppData(0).ColumnShardConfig.SetWritingBufferVolumeBytes(payloadBytes - 1);
+        ui32 packs = 0;
+        const auto observe = shard.Runtime.AddObserver<NPrivateEvents::NWrite::TEvWritePortionResult>([&](const auto&) {
+            ++packs;
+        });
+
+        const auto snapshot = shard.QueueNoTxPackAfterScan({ first, second });
+        shard.Runtime.WaitFor("batch reservation adjusted", [&] {
+            return TOverload::GetShardWritesSizeInFly() < payloadBytes;
+        }, Timeout);
+        UNIT_ASSERT_VALUES_EQUAL(TOverload::GetShardWritesInFly(), 2);
+        UNIT_ASSERT_GT(TOverload::GetShardWritesSizeInFly(), 0);
+
+        AdvanceMediatorTime(shard.Runtime, shard.Sender, snapshot.GetPlanStep());
+        shard.WaitForSuccessfulWrites(2);
+        UNIT_ASSERT_VALUES_EQUAL(packs, 1);
+        UNIT_ASSERT_VALUES_EQUAL(TOverload::GetShardWritesInFly(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(TOverload::GetShardWritesSizeInFly(), 0);
+    }
+
+    Y_UNIT_TEST(QueuedNoTxWriteCanTriggerOverload) {
+        TTestShard shard;
+        const auto data = MakeTestBlob({ 1, 2 }, shard.Table.Schema);
+        shard.Runtime.GetAppData(0).ColumnShardConfig.SetWritingInFlightRequestBytesLimit(data.size() + 1);
+        shard.QueueNoTxWriteAfterScan(data);
+        shard.Runtime.WaitFor("queued metadata pushed the write over the byte limit", [] {
+            return TOverload::IsWriteSideOverloaded();
+        }, Timeout);
+        UNIT_ASSERT_GT(TOverload::GetShardWritesSizeInFly(), data.size());
+        UNIT_ASSERT_VALUES_EQUAL(TOverload::GetShardWritesInFly(), 1);
+
+        RebootTablet(shard.Runtime, TTestTxConfig::TxTablet0, shard.Sender);
+        UNIT_ASSERT_VALUES_EQUAL(TOverload::GetShardWritesSizeInFly(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(TOverload::GetShardWritesInFly(), 0);
+        UNIT_ASSERT(!TOverload::IsWriteSideOverloaded());
     }
 
     Y_UNIT_TEST(BlobGCPassesQueuedNoTxWrite) {

@@ -26,6 +26,7 @@ private:
     static inline const double WritesInFlightSizeSoftLimitCoefficient = 0.9;
 
     static bool AreWriteResourcesBelowSoftLimit();
+    static void ReserveResources(ui64 writesCount, ui64 writesSize);
 
 public:
     static NActors::TActorId MakeServiceId();
@@ -59,6 +60,7 @@ public:
     static void SyncNodeOverloadPublication();
 
     static EResourcesStatus RequestResources(ui64 writesCount, ui64 writesSize);
+    static void AdjustWriteSize(ui64 previousBytes, ui64 currentBytes);
     static void ReleaseResources(ui64 writesCount, ui64 writesSize);
 
     // Edge-triggered from ColumnShard write queue: tablet entered/left compaction wait.

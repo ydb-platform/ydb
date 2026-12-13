@@ -41,9 +41,13 @@ bool TTxBlobsWritingFinished::DoExecute(TTransactionContext& txc, const TActorCo
 void TTxBlobsWritingFinished::DoComplete(const TActorContext& ctx) {
     if (BlobWriteCompletion) {
         BlobWriteCompletion->OnCompleteTxAfterWrite(*Self, ShouldKeepBlobs());
+        BlobWriteCompletion.reset();
     }
     if (ImmediateWrite) {
         ImmediateWrite->Complete(ctx);
+    } else {
+        YDB_LOG_VERIFY(QueuedWrite);
+        QueuedWrite->OnEnqueueComplete();
     }
 }
 
@@ -64,8 +68,9 @@ std::unique_ptr<TNoTxWrite> TTxBlobsWritingFinished::PrepareNoTxWrite(TTransacti
     }
 
     YDB_LOG_VERIFY(BlobWriteCompletion);
-    noTxWrite->PrepareForQueue(txc, *BlobWriteCompletion);
-    Self->GetProgressTxController().QueueNoTxWrite(plan.Snapshot, std::move(noTxWrite));
+    QueuedWrite = std::move(noTxWrite);
+    QueuedWrite->PrepareForQueue(txc, *BlobWriteCompletion);
+    Self->GetProgressTxController().QueueNoTxWrite(plan.Snapshot, QueuedWrite);
     Self->EnqueueProgressTx(ctx);
     return nullptr;
 }
@@ -77,8 +82,13 @@ bool TTxBlobsWritingFinished::ShouldKeepBlobs() const {
 TWriteBase::TWriteBase(TColumnShard* self, TInsertedPortions&& portionsToInsert, TInstant startTime)
     : Self(self)
     , PortionsToInsert(std::move(portionsToInsert))
+    , WritesCount(PortionsToInsert.GetWriteResults().size())
     , StartTime(startTime)
 {
+    // GetDataSize() returns the exact number of bytes the write gate reserved for each request before batching.
+    for (const auto& result : PortionsToInsert.GetWriteResults()) {
+        BytesReservedInOverloadManager += result.GetDataSize();
+    }
 }
 
 void TWriteBase::Execute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& ctx) {
@@ -106,6 +116,7 @@ void TWriteBase::Complete(const TActorContext& ctx) {
         {"tabletId", Self->TabletID()},
         {"txState", "complete"});
     const auto now = TMonotonic::Now();
+    Self->Counters.GetWritesMonitor()->OnFinishWrite(BytesReservedInOverloadManager, WritesCount);
     if (FailedWrite) {
         FailedWrite->DoComplete(ctx);
         return;
@@ -117,7 +128,6 @@ void TWriteBase::Complete(const TActorContext& ctx) {
     std::set<TInternalPathId> pathIds;
     for (auto&& writeResult : PortionsToInsert.GetWriteResults()) {
         const auto& writeMeta = writeResult.GetWriteMeta();
-        Self->Counters.GetWritesMonitor()->OnFinishWrite(writeResult.GetDataSize());
         writeMeta.OnStage(NEvWrite::EWriteStage::Replied);
         if (writeResult.GetNoDataToWrite()) {
             continue;
@@ -227,6 +237,12 @@ void TNoTxWrite::PrepareForQueue(NTabletFlatExecutor::TTransactionContext& txc, 
     QueuedMemoryUsage = CalculateQueuedMemoryUsage();
 }
 
+void TNoTxWrite::OnEnqueueComplete() {
+    // The serialized blobs have already been released, so only the queued write needs a memory reservation.
+    Self->Counters.GetWritesMonitor()->AdjustWriteSize(BytesReservedInOverloadManager, QueuedMemoryUsage);
+    BytesReservedInOverloadManager = QueuedMemoryUsage;
+}
+
 ui64 TNoTxWrite::CalculateQueuedMemoryUsage() const {
     ui64 bytes = sizeof(*this) + PendingBlobs.capacity() * sizeof(NOlap::TUnifiedBlobId);
     const auto& results = PortionsToInsert.GetWriteResults();
@@ -294,7 +310,6 @@ void TNoTxWrite::DoExecute(NTabletFlatExecutor::TTransactionContext& txc, const 
 void TNoTxWrite::FailOnUnavailableTable(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& ctx) {
     for (auto& write : PortionsToInsert.MutableWriteResults()) {
         write.SetErrorMessage("Table is unavailable at the write commit snapshot", false);
-        Self->Counters.GetWritesMonitor()->OnFinishWrite(write.GetDataSize());
     }
     std::shared_ptr<NOlap::IBlobsDeclareRemovingAction> removeAction;
     if (!PendingBlobs.empty()) {

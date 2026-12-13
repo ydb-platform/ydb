@@ -318,6 +318,12 @@ TString TKikimrTablesData::TableKey(TStringBuf table) const {
         }
     }
     if (!FdwSlots.empty()) {
+        // A table the query also names by its own path keeps its own entry.
+        for (const auto& [key, _] : Tables) {
+            if (key.second == table) {
+                return TString(table);
+            }
+        }
         // After BindFdwSlots the graph names real tables while the entries keep their slot keys.
         const auto canonical = NKikimr::CanonizePath(TString(table));
         for (const auto& [realPath, slotPath] : FdwSlots) {

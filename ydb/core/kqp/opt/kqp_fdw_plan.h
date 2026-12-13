@@ -24,7 +24,7 @@ using TFdwLoadedTables = THashMap<TString, NYql::TKikimrTableMetadataPtr>;
 // identity, then fills the physical query with real paths, IDs and versions, the table operations and
 // infos, and renders the logical names in the public texts. On failure `reason` says why.
 bool BindFdwPlanOutsideCompiler(const TFdwGenericPlan& plan, const TTableBindings& bindings, const TFdwLoadedTables& loaded,
-    bool compareStatistics, NKqpProto::TKqpPhyQuery& physical, TString& reason);
+    bool compareStatistics, NKikimrKqp::TPreparedQuery& prepared, TString& reason);
 
 bool BuildFdwPlanKey(NYql::TKikimrQueryContext& query, const NYql::NNodes::TKiDataQueryBlocks& blocks, NYql::TExprContext& ctx);
 

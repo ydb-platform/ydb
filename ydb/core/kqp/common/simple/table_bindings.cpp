@@ -188,7 +188,8 @@ TStringBuf TTableBindings::StripFirstLine(TStringBuf text) {
 
 TMaybe<TTableBindings::TLocation> TTableBindings::Locate(TStringBuf path) const {
     for (size_t pos = path.find(Prefix); pos != TStringBuf::npos; pos = path.find(Prefix, pos + 1)) {
-        if (!AtComponentStart(path, pos)) {
+        // A path component: `/Root/foo-__ydb_bind/0` names a table of its own.
+        if (pos != 0 && path[pos - 1] != '/') {
             continue;
         }
         size_t end = pos + Prefix.size();

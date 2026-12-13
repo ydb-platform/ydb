@@ -91,11 +91,15 @@ struct TFdwGenericPlan {
     TVector<TFdwFixedTable> FixedTables;
     TString Graph;
     TVector<TFdwTableSize> Sizes;
-    TString PhysicalQuery; // Serialized TKqpPhyQuery with logical table references.
+    // Serialized NKikimrKqp::TPreparedQuery with logical table references: the parameter descriptions
+    // and the physical query, so that a session can bind it without the compiler.
+    TString PreparedQuery;
     TString ExplainJson; // NewRBO emits its explain plan together with the physical graph.
 
+    static constexpr size_t MaxBytes = 256 * 1024;
+
     size_t ByteSize() const {
-        size_t bytes = Key.ByteSize() + TextKey.ByteSize() + BoundSignature.size() + Graph.size() + PhysicalQuery.size()
+        size_t bytes = Key.ByteSize() + TextKey.ByteSize() + BoundSignature.size() + Graph.size() + PreparedQuery.size()
             + ExplainJson.size() + Sizes.size() * sizeof(TFdwTableSize) + FixedTables.size() * sizeof(TFdwFixedTable);
         for (const auto& size : Sizes) {
             bytes += size.ColumnEstimates.size() * sizeof(double);

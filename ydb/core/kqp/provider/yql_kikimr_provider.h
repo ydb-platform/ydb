@@ -270,6 +270,7 @@ public:
     void Reset() {
         Tables.clear();
         Bindings.reset();
+        BindingsDeclaredAt.Clear();
         FdwSlots.clear();
     }
 
@@ -280,8 +281,14 @@ public:
     // Bound tables are compiled under their logical names (TTableBindings). The loader fetches the
     // physical table and stores it under the logical name, BindFdwSlots renames the metadata back
     // before the physical build, and lookups by physical path keep finding the logical entries.
-    void SetBindings(NKikimr::NKqp::TTableBindings::TPtr bindings) {
+    // The configuration transformer may visit the same pragma again; a second declaration is another position.
+    bool SetBindings(NKikimr::NKqp::TTableBindings::TPtr bindings, const TPosition& declaredAt) {
+        if (BindingsDeclaredAt && (BindingsDeclaredAt->first != declaredAt.Row || BindingsDeclaredAt->second != declaredAt.Column)) {
+            return false;
+        }
+        BindingsDeclaredAt = std::make_pair(declaredAt.Row, declaredAt.Column);
         Bindings = std::move(bindings);
+        return true;
     }
     const NKikimr::NKqp::TTableBindings* GetBindings() const {
         return Bindings.get();
@@ -304,6 +311,7 @@ private:
     THashMap<std::pair<TString, TString>, TKikimrTableDescription> Tables;
     NKikimr::NKqp::TKqpTempTablesState::TConstPtr TempTablesState;
     NKikimr::NKqp::TTableBindings::TPtr Bindings;
+    TMaybe<std::pair<ui32, ui32>> BindingsDeclaredAt; // row, column of the pragma
     THashMap<TString, TString> FdwSlots; // canonical physical path -> logical key
 
     THashMap<TString, TString> IndexTableToMainTable;

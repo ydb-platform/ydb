@@ -806,6 +806,41 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         checkJoin("tmp_1", "tmp_2", EHit::Miss, "[[11u;22u]]", " WHERE t1.v = 11ul");
         checkJoin(poolC, poolD, EHit::Miss, "[[33u;44u]]", " WHERE t1.v = 33ul");
 
+        // A missing optional parameter is materialized as NULL on a cold compile and on both kinds of hits:
+        // the stored plan keeps the parameter descriptions.
+        auto optionalParam = [&](const char* table) -> TString {
+            TText text;
+            const TString ref = text.Ref(table);
+            return TStringBuilder() << text.Header() << prelude << "\nDECLARE $opt AS Uint64?; SELECT t.v FROM " << ref
+                << " AS t WHERE t.v = ($opt ?? 11ul)";
+        };
+        checkQuery(optionalParam("tmp_1"), EHit::Miss, "[[11u]]", {"tmp_1"});
+        checkQuery(optionalParam(poolC), EHit::GenericPlan, "[]");
+        checkQuery(optionalParam(poolC), EHit::Exact, "[]");
+        {
+            // A Full statistics request collects diagnostics and compiles on its own; served from the exact
+            // cache after a bind outside the compiler, it still gets the plans of the transactions.
+            checkQuery(optionalParam(poolD), EHit::GenericPlan, "[]");
+            const auto full = session.ExecuteQuery(optionalParam(poolD), tx,
+                NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Full)).GetValueSync();
+            UNIT_ASSERT_C(full.IsSuccess(), full.GetIssues().ToString());
+            const auto& fullStats = TProtoAccessor::GetProto(*full.GetStats());
+            UNIT_ASSERT(fullStats.compilation().from_cache());
+            // The JSON escapes slashes: look for the table name and for the execution statistics.
+            UNIT_ASSERT_C(TString(fullStats.query_plan()).Contains(poolD), fullStats.query_plan());
+            UNIT_ASSERT_C(TString(fullStats.query_plan()).Contains("\"Stats\""), fullStats.query_plan());
+        }
+        {
+            // A binding to a table the text also names directly is an ordinary query: no generic plan.
+            TText text;
+            const TString ref = text.Ref("tmp_1");
+            TString query = TStringBuilder() << text.Header() << prelude << " SELECT a.v FROM " << ref
+                << " AS a JOIN `_temp/other_b` AS b ON a.id = b.id";
+            SubstGlobal(query, "/Root/_temp/tmp_1", "/Root/_temp/other_b");
+            checkQuery(query, EHit::Miss, "[[99u]]", {"other_b"});
+            checkQuery(query, EHit::Exact, "[[99u]]", {"other_b"});
+        }
+
         ddl(R"(CREATE TABLE `/Root/_temp/register` (
             id Uint64 NOT NULL, v Uint64 NOT NULL, PRIMARY KEY (id), INDEX by_v GLOBAL ON (v)))");
         write("UPSERT INTO `/Root/_temp/register` (id, v) VALUES (101ul, 11ul), (202ul, 22ul), (303ul, 33ul), (404ul, 44ul)");
@@ -961,6 +996,7 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
                                    TString("PRAGMA ydb.TableBindings = '{\"version\":1,\"tables\":{\"tmp\":\"/Root/_temp/tmp_1\"}}';\nSELECT 1"),
                                    TString("PRAGMA ydb.TableBindings = '{\"version\":1,\"tables\":{\"__ydb_bind/0\":\"_temp/tmp_1\"}}';\nSELECT 1"),
                                    BindTables({"/Root/_temp/tmp_1"}) + "SELECT t.v FROM " + BoundTable(5) + " AS t",
+                                   BindTables({"/Root/_temp/tmp_1"}) + BindTables({"/Root/_temp/tmp_2"}) + "SELECT t.v FROM " + BoundTable(0) + " AS t",
                                    BindTables({"/Root/_temp/tmp_1"}) + "CREATE TABLE " + BoundTable(0) + " (id Uint64 NOT NULL, PRIMARY KEY (id))",
                                    BindTables({"/Root/_temp/tmp_1"}) + "DROP TABLE " + BoundTable(0)}) {
             const auto result = session.ExecuteQuery(bad, NQuery::TTxControl::NoTx()).GetValueSync();

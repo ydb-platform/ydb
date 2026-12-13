@@ -112,6 +112,11 @@ public:
     // picks the one whose signature fits its own tables and promotes it with TouchFdwPlan.
     TVector<TFdwPlanPtr> FindFdwPlansByText(const TFdwGenericPlanKey& textKey);
     void TouchFdwPlan(const TFdwGenericPlan& plan);
+    // Publishes a query a session bound to a generic plan outside the compiler: promotes the plan, then
+    // inserts the result. Answers with the entry another session published for the same text meanwhile,
+    // and with nothing when the config generation moved on: the cache was cleared under the caller.
+    TKqpCompileResult::TConstPtr InsertBound(const TKqpCompileResult::TConstPtr& compileResult, const TFdwGenericPlan& plan,
+        ui64 expectedGeneration);
 
     // The compile service bumps it on every table service config change; keys of generic plans carry it.
     ui64 GetConfigGeneration() const {
@@ -174,6 +179,9 @@ public:
 private:
     TKqpCompileResult::TConstPtr FindByUidImpl(const TString& uid, bool promote, std::optional<bool> disablePgCompatibility = std::nullopt);
     TKqpCompileResult::TConstPtr FindByQueryImpl(const TKqpQueryId& query, bool promote);
+    // Callers hold Lock.
+    bool InsertImpl(const TKqpCompileResult::TConstPtr& compileResult);
+    void TouchFdwPlanImpl(const TFdwGenericPlan& plan);
     bool EraseByUidImpl(const TString& uid);
 
     size_t SizeImpl() const {

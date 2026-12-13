@@ -654,8 +654,13 @@ protected:
                     "Table bindings are disabled"));
                 return false;
             }
+            // The session actor reads the first line only; a second declaration would bind other tables.
             if (const auto& bindings = SessionCtx->Config().TableBindings.Get()) {
-                SessionCtx->Tables().SetBindings(std::make_shared<const NKikimr::NKqp::TTableBindings>(*bindings));
+                if (!SessionCtx->Tables().SetBindings(std::make_shared<const NKikimr::NKqp::TTableBindings>(*bindings), ctx.GetPosition(pos))) {
+                    ctx.AddError(YqlIssue(ctx.GetPosition(pos), TIssuesIds::KIKIMR_PRAGMA_NOT_SUPPORTED,
+                        "Table bindings are declared twice"));
+                    return false;
+                }
             }
         }
 

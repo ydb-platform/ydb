@@ -214,6 +214,7 @@ struct TEvSessionPrivate {
         TVector<TFdwPlanPtr> Candidates;
         TFdwLoadedTables Loaded;
         bool NewRbo = false;
+        ui64 ConfigGeneration = 0; // of the cache at lookup time
         bool Failed = false;
     };
 };
@@ -1018,8 +1019,9 @@ public:
         }
         const bool newRbo = ShouldUseNewRBO(Settings.TableService, *query);
         // The compile service stores the PG compatibility mode of the request in the same key field.
+        const ui64 generation = QueryCache->GetConfigGeneration();
         const TFdwGenericPlanKey textKey(query->CompilationContextKey(), QueryState->GetDisablePgCompatibility(),
-            QueryCache->GetConfigGeneration(), MakeFdwTextKey(newRbo, TTableBindings::StripFirstLine(query->Text())));
+            generation, MakeFdwTextKey(newRbo, TTableBindings::StripFirstLine(query->Text())));
         auto candidates = QueryCache->FindFdwPlansByText(textKey);
         if (candidates.empty()) {
             return false;
@@ -1031,6 +1033,7 @@ public:
         ev->Bindings = std::make_shared<const TTableBindings>(std::move(*parsed));
         ev->Candidates = std::move(candidates);
         ev->NewRbo = newRbo;
+        ev->ConfigGeneration = generation;
 
         THashSet<TString> paths;
         for (const auto& [_, physical] : ev->Bindings->Entries()) {
@@ -1064,6 +1067,7 @@ public:
                 out->Bindings = std::move(ev->Bindings);
                 out->Candidates = std::move(ev->Candidates);
                 out->NewRbo = ev->NewRbo;
+                out->ConfigGeneration = ev->ConfigGeneration;
                 for (auto& future : futures) {
                     if (future.HasException()) {
                         out->Failed = true;
@@ -1092,16 +1096,16 @@ public:
             return; // an earlier request, already answered
         }
         auto txCtx = GetTxContextForCompilation();
-        NKqpProto::TKqpPhyQuery physical;
+        auto prepared = std::make_unique<NKikimrKqp::TPreparedQuery>();
         TFdwPlanPtr chosen;
         TString reason = msg.Failed ? "metadata not loaded" : "no candidates";
         if (!msg.Failed) {
             for (const auto& candidate : msg.Candidates) {
-                if (BindFdwPlanOutsideCompiler(*candidate, *msg.Bindings, msg.Loaded, !candidate->Sizes.empty(), physical, reason)) {
+                if (BindFdwPlanOutsideCompiler(*candidate, *msg.Bindings, msg.Loaded, !candidate->Sizes.empty(), *prepared, reason)) {
                     chosen = candidate;
                     break;
                 }
-                physical.Clear();
+                prepared->Clear();
             }
         }
         if (!chosen) {
@@ -1114,10 +1118,8 @@ public:
         }
 
         auto span = QueryState->KqpSessionSpan.CreateChild(TWilsonKqp::CompileActor, "Bind FDW plan");
-        auto prepared = std::make_unique<NKikimrKqp::TPreparedQuery>();
-        prepared->SetVersion(NKikimrKqp::TPreparedQuery::VERSION_PHYSICAL_V1);
+        // The stored query brings its version, parameter descriptions and physical query; the text is this request's.
         prepared->SetText(QueryState->GetQuery());
-        *prepared->MutablePhysicalQuery() = std::move(physical);
         const auto maxReadType = ExtractMostHeavyReadType(prepared->GetPhysicalQuery().GetQueryPlan());
         auto compileResult = TKqpCompileResult::Make(CreateGuidAsString(), Ydb::StatusIds::SUCCESS, {}, maxReadType, {}, std::move(msg.Query));
         auto holder = std::make_shared<TPreparedQueryHolder>(prepared.release(), AppData()->FunctionRegistry);
@@ -1126,16 +1128,24 @@ public:
         compileResult->PreparedQuery = holder;
         compileResult->UsedNewRbo = msg.NewRbo;
 
-        // The plan was just used: promote it before the new entry can evict it. The bound plan is a
-        // compiled query of its own: the exact cache serves repeats of this text.
-        QueryCache->TouchFdwPlan(*chosen);
-        QueryCache->Insert(compileResult);
+        // The bound plan is a compiled query of its own: the exact cache serves repeats of this text. The
+        // cache promotes the plan first, keeps the entry another session published for the same text, and
+        // refuses the result when the configuration changed while the metadata was loading.
+        const auto published = QueryCache->InsertBound(compileResult, *chosen, msg.ConfigGeneration);
+        if (!published) {
+            span.EndError("config generation changed");
+            YDB_LOG_DEBUG("Generic plan bound under a config change, compiling instead",
+                {"marker", "KQPSA"},
+                {"logPrefix", LogPrefix()});
+            SendCompileRequest(std::move(*compileResult->Query), txCtx);
+            return;
+        }
         Counters->ReportFdwTempTablePlanHit(Settings.DbCounters);
         YDB_LOG_DEBUG("Bound a generic plan",
             {"marker", "KQPSA"},
             {"logPrefix", LogPrefix()},
-            {"uid", compileResult->Uid},
-            {"planBytes", compileResult->PreparedQuery->GetPhysicalQuery().GetQueryPlan().size()});
+            {"uid", published->Uid},
+            {"planBytes", published->PreparedQuery->GetPhysicalQuery().GetQueryPlan().size()});
         span.Attribute("ydb.compile.fdw_temp_table_plan_hit", true);
         span.EndOk();
 
@@ -1143,9 +1153,9 @@ public:
         QueryState->CompileStats.UsedNewRbo = msg.NewRbo;
         // To the client this is a cache hit; the server counts generic plan hits separately.
         QueryState->CompileStats.FromCache = true;
-        YQL_ENSURE(QueryState->SaveAndCheckCompileResult(compileResult));
-        LWTRACK(KqpSessionQueryCompiled, QueryState->Orbit, TStringBuilder() << compileResult->Status);
-        compileResult->IncUsage();
+        YQL_ENSURE(QueryState->SaveAndCheckCompileResult(published));
+        LWTRACK(KqpSessionQueryCompiled, QueryState->Orbit, TStringBuilder() << published->Status);
+        published->IncUsage();
         // The plan was bound to metadata read a moment ago; the usual version check of a cache hit stays as the last word.
         auto navigate = QueryState->BuildNavigateKeySet();
         Send(MakeSchemeCacheID(), navigate.release(), 0, 0, QueryState->KqpSessionSpan.GetTraceId());

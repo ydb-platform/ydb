@@ -21,6 +21,8 @@ Y_UNIT_TEST_SUITE(TableBindings) {
         UNIT_ASSERT_VALUES_EQUAL(bindings->Resolve("/Root/fdw/__ydb_bind/2"), "/Root/fdw/__ydb_bind/2");
         UNIT_ASSERT_VALUES_EQUAL(bindings->Resolve("/Root/fdw/__ydb_bind/01"), "/Root/fdw/__ydb_bind/01");
         UNIT_ASSERT_VALUES_EQUAL(bindings->Resolve("/Root/fdw/x__ydb_bind/0"), "/Root/fdw/x__ydb_bind/0");
+        UNIT_ASSERT_VALUES_EQUAL(bindings->Resolve("/Root/fdw/foo-__ydb_bind/0"), "/Root/fdw/foo-__ydb_bind/0");
+        UNIT_ASSERT(!bindings->IsBound("/Root/fdw/foo-__ydb_bind/0"));
         UNIT_ASSERT_VALUES_EQUAL(bindings->Resolve("/Root/fdw/_temp/_pool_17"), "/Root/fdw/_temp/_pool_17");
         UNIT_ASSERT(bindings->IsBound("__ydb_bind/0"));
         UNIT_ASSERT(bindings->IsBound("/Root/__ydb_bind/0/by_v/indexImplTable"));

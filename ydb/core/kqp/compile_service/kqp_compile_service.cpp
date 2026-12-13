@@ -1228,7 +1228,24 @@ TVector<TKqpQueryCacheSnapshot::TEntry> TKqpQueryCacheSnapshot::GetSnapshot() co
 
 bool TKqpQueryCache::Insert(const TKqpCompileResult::TConstPtr& compileResult) {
     TGuard<TAdaptiveLock> guard(Lock);
+    return InsertImpl(compileResult);
+}
 
+TKqpCompileResult::TConstPtr TKqpQueryCache::InsertBound(const TKqpCompileResult::TConstPtr& compileResult,
+        const TFdwGenericPlan& plan, ui64 expectedGeneration) {
+    TGuard<TAdaptiveLock> guard(Lock);
+    if (GetConfigGeneration() != expectedGeneration) {
+        return nullptr;
+    }
+    TouchFdwPlanImpl(plan);
+    if (auto existing = FindByQueryImpl(*compileResult->Query, /*promote=*/true)) {
+        return existing;
+    }
+    InsertImpl(compileResult);
+    return compileResult;
+}
+
+bool TKqpQueryCache::InsertImpl(const TKqpCompileResult::TConstPtr& compileResult) {
     auto ts = TInstant::Now();
     InsertQuery(compileResult);
 
@@ -1545,6 +1562,7 @@ void TKqpQueryCache::Clear() {
     List = TList(List.GetMaxSize());
     Index.clear();
     QueryIndex.clear();
+    FdwPlansByText.clear();
     ByteSize = 0;
     Snapshot.Clear();
     WarmupPendingHitUids.clear();
@@ -1611,8 +1629,12 @@ TVector<TFdwPlanPtr> TKqpQueryCache::FindFdwPlansByText(const TFdwGenericPlanKey
 }
 
 void TKqpQueryCache::TouchFdwPlan(const TFdwGenericPlan& plan) {
-    const TItem lookup(plan.Key);
     TGuard<TAdaptiveLock> guard(Lock);
+    TouchFdwPlanImpl(plan);
+}
+
+void TKqpQueryCache::TouchFdwPlanImpl(const TFdwGenericPlan& plan) {
+    const TItem lookup(plan.Key);
     const auto it = Index.find(lookup);
     if (it != Index.end() && it->Value.GenericPlan.get() == &plan) {
         auto& item = const_cast<TItem&>(*it);

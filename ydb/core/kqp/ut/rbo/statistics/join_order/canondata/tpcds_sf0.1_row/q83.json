@@ -24,7 +24,7 @@
                                   [
                                     {
                                       "op_name":"TableFullScan",
-                                      "table":"store_returns"
+                                      "table":"catalog_returns"
                                     },
                                     {
                                       "op_name":"TableFullScan",
@@ -126,7 +126,7 @@
                             [
                               {
                                 "op_name":"TableFullScan",
-                                "table":"catalog_returns"
+                                "table":"store_returns"
                               },
                               {
                                 "op_name":"TableFullScan",

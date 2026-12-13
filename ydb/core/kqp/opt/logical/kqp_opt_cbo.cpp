@@ -443,7 +443,9 @@ TMaybe<double> ComputeTupleSelectivityCorrection(
         return Nothing();
     }
 
-    auto selectivityCorrection = leftStats.Nrows / std::max(static_cast<double>(overlapCard.GetRef()), 1.0);
+    // Ratios only: the histograms come from the last ANALYZE, while Nrows is the current (or overridden) row count
+    const double histogramRows = static_cast<double>(leftTuple->EqHeightHistogram->GetTotalCount());
+    auto selectivityCorrection = leftStats.Selectivity * histogramRows / std::max(static_cast<double>(overlapCard.GetRef()), 1.0);
     return std::min(selectivityCorrection, 1.0);
 }
 
@@ -482,8 +484,9 @@ TMaybe<double> ComputeSelectivityCorrection(
             if (!overlapCard.Defined() || overlapCard.GetRef() == 0) {
                 YQL_CLOG(TRACE, CoreDq) << "Skipping selectivity correction: no overlap";
             } else {
-                // correction = total PK column tuples / overlapping FK column tuples
-                auto selectivityCorrection = leftStats.Nrows / std::max(static_cast<double>(overlapCard.GetRef()), 1.0);
+                // correction = PK filter share * PK rows / PK rows within the FK domain, all from the same histogram
+                const double histogramRows = static_cast<double>(leftHist->GetNumElements());
+                auto selectivityCorrection = leftStats.Selectivity * histogramRows / std::max(static_cast<double>(overlapCard.GetRef()), 1.0);
                 return std::min(selectivityCorrection, 1.0);
             }
         }
@@ -491,8 +494,8 @@ TMaybe<double> ComputeSelectivityCorrection(
     return Nothing();
 }
 
-// The distinct count of the first join key of a side. Statistics of a join output describe the tables below it,
-// so the count is capped by the rows of the side.
+// The distinct count of the first join key of a side, capped by the rows of the side (the count comes from the last ANALYZE).
+// Column statistics exist on base tables only, a join output has none.
 TMaybe<double> GetJoinKeyUniqueVals(const TOptimizerStatistics& stats, const TVector<TJoinColumn>& joinKeys) {
     if (!stats.ColumnStatistics || joinKeys.empty()) {
         return Nothing();
@@ -517,29 +520,6 @@ std::pair<TMaybe<double>, TMaybe<double>> GetJoinKeyUniqueVals(
     const TVector<TJoinColumn>& rightJoinKeys
 ) {
     return {GetJoinKeyUniqueVals(leftStats, leftJoinKeys), GetJoinKeyUniqueVals(rightStats, rightJoinKeys)};
-}
-
-// Column statistics of a join output: those of both inputs. On a name clash (a self join in the old optimizer,
-// whose keys are column names) the left input wins; both describe the same column of the same table then.
-TIntrusivePtr<TOptimizerStatistics::TColumnStatMap> MergeColumnStatistics(
-    const TIntrusivePtr<TOptimizerStatistics::TColumnStatMap>& left,
-    const TIntrusivePtr<TOptimizerStatistics::TColumnStatMap>& right
-) {
-    if (!left) {
-        return right;
-    }
-    if (!right) {
-        return left;
-    }
-
-    auto merged = MakeIntrusive<TOptimizerStatistics::TColumnStatMap>(left->Data, left->MultiData);
-    for (const auto& [name, stats] : right->Data) {
-        merged->Data.emplace(name, stats);
-    }
-    for (const auto& [name, stats] : right->MultiData) {
-        merged->MultiData.emplace(name, stats);
-    }
-    return merged;
 }
 
 double TKqpProviderContext::ComputeBothSidesByteSize(
@@ -734,15 +714,6 @@ TOptimizerStatistics TKqpProviderContext::ComputeJoinStats(
                                        leftKeyColumns ? leftStats.KeyColumns : (rightKeyColumns ? rightStats.KeyColumns : TIntrusivePtr<TOptimizerStatistics::TKeyColumns>()));
 
     result.JoinDepth = std::max(leftStats.JoinDepth, rightStats.JoinDepth) + 1;
-
-    // A semi or anti join outputs the columns of one side only
-    if (leftKeyColumns && isAntiOrSemiJoin) {
-        result.ColumnStatistics = leftStats.ColumnStatistics;
-    } else if (rightKeyColumns && isAntiOrSemiJoin) {
-        result.ColumnStatistics = rightStats.ColumnStatistics;
-    } else {
-        result.ColumnStatistics = MergeColumnStatistics(leftStats.ColumnStatistics, rightStats.ColumnStatistics);
-    }
 
     // Selectivity is applied once, to the PK side, so it does not compound over the joins and needs no damping
     result.Selectivity = std::clamp(selectivity, 1e-4, 1.0);

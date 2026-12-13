@@ -12,7 +12,7 @@
                 [
                   {
                     "op_name":"TableFullScan",
-                    "table":"orders"
+                    "table":"lineitem"
                   },
                   {
                     "op_name":"InnerJoin (BlockHash)",
@@ -20,7 +20,7 @@
                       [
                         {
                           "op_name":"TableFullScan",
-                          "table":"lineitem"
+                          "table":"orders"
                         },
                         {
                           "op_name":"InnerJoin (BlockHash)",
@@ -28,7 +28,7 @@
                             [
                               {
                                 "op_name":"TableFullScan",
-                                "table":"supplier"
+                                "table":"customer"
                               },
                               {
                                 "op_name":"TableFullScan",
@@ -46,7 +46,7 @@
                 [
                   {
                     "op_name":"TableFullScan",
-                    "table":"customer"
+                    "table":"supplier"
                   },
                   {
                     "op_name":"TableFullScan",

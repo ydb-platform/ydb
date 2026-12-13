@@ -4,6 +4,7 @@
 #include <ydb/core/kqp/opt/cbo/solver/kqp_opt_join.h>
 
 #include <util/string/split.h>
+#include <util/string/join.h>
 
 #include "kqp_opt_make_join_hypergraph.h"
 #include "kqp_opt_join_condition_completion.h"
@@ -51,9 +52,8 @@ struct TTestContext : public TBaseProviderContext {
     }
 };
 
-template <typename TProviderContext = TTestContext>
-std::shared_ptr<IBaseOptimizerNode> Enumerate(const std::shared_ptr<IBaseOptimizerNode>& root, const TOptimizerHints& hints = {}, bool shuffleElimination = false) {
-    auto ctx = TProviderContext();
+// Runs the enumerator with a caller-owned provider context, so a test can inspect what the provider received.
+std::shared_ptr<IBaseOptimizerNode> Enumerate(IProviderContext& ctx, const std::shared_ptr<IBaseOptimizerNode>& root, const TOptimizerHints& hints, bool shuffleElimination) {
     NYql::TExprContext dummyCtx;
 
     TSimpleSharedPtr<TOrderingsStateMachine> orderings;
@@ -85,6 +85,63 @@ std::shared_ptr<IBaseOptimizerNode> Enumerate(const std::shared_ptr<IBaseOptimiz
     Cout << ss.str() << Endl;
     return res;
 }
+
+template <typename TProviderContext = TTestContext>
+std::shared_ptr<IBaseOptimizerNode> Enumerate(const std::shared_ptr<IBaseOptimizerNode>& root, const TOptimizerHints& hints = {}, bool shuffleElimination = false) {
+    auto ctx = TProviderContext();
+    return Enumerate(ctx, root, hints, shuffleElimination);
+}
+
+// Records the relations on each side of every join the enumerator costs, and the keys it passes.
+// Join outputs carry no labels, so the recorder sets them as the union of both inputs.
+struct TJoinKeysRecorder : public TTestContext {
+    struct TCall {
+        std::set<TString> Left;
+        std::set<TString> Right;
+        std::set<std::pair<TString, TString>> Keys;  // unordered column pairs, "rel.attr"
+    };
+
+    TOptimizerStatistics ComputeJoinStatsV2(
+        const TOptimizerStatistics& leftStats,
+        const TOptimizerStatistics& rightStats,
+        const TVector<TJoinColumn>& leftJoinKeys,
+        const TVector<TJoinColumn>& rightJoinKeys,
+        EJoinAlgoType joinAlgo,
+        EJoinKind joinKind,
+        TCardinalityHints::TCardinalityHint* maybeHint,
+        bool shuffleLeftSide,
+        bool shuffleRightSide,
+        TCardinalityHints::TCardinalityHint* maybeBytesHint
+    ) const override {
+        auto result = TBaseProviderContext::ComputeJoinStatsV2(leftStats, rightStats, leftJoinKeys, rightJoinKeys,
+            joinAlgo, joinKind, maybeHint, shuffleLeftSide, shuffleRightSide, maybeBytesHint);
+        TCall call{.Left = LabelSet(leftStats), .Right = LabelSet(rightStats)};
+        for (size_t i = 0; i < leftJoinKeys.size(); ++i) {
+            call.Keys.insert(ColumnPair(leftJoinKeys[i], rightJoinKeys[i]));
+        }
+        Calls.push_back(std::move(call));
+        result.Labels = std::make_shared<TVector<TString>>();
+        for (const auto* side : {&leftStats, &rightStats}) {
+            if (side->Labels) {
+                result.Labels->insert(result.Labels->end(), side->Labels->begin(), side->Labels->end());
+            }
+        }
+        return result;
+    }
+
+    static std::set<TString> LabelSet(const TOptimizerStatistics& stats) {
+        UNIT_ASSERT_C(stats.Labels, "every costed input must be labeled");
+        return {stats.Labels->begin(), stats.Labels->end()};
+    }
+
+    static std::pair<TString, TString> ColumnPair(const TJoinColumn& lhs, const TJoinColumn& rhs) {
+        TString a = lhs.RelName + "." + lhs.AttributeName;
+        TString b = rhs.RelName + "." + rhs.AttributeName;
+        return a < b ? std::make_pair(a, b) : std::make_pair(b, a);
+    }
+
+    mutable TVector<TCall> Calls;
+};
 
 using TTestCondition = std::tuple<TJoinColumn, TJoinColumn, bool>;
 
@@ -1121,5 +1178,144 @@ Y_UNIT_TEST_SUITE(KqpHypergraphBuild) {
         std::cerr << Sprintf("Time for Enumerate(MakeClique(%u)): mean: %f, values: [%s] seconds ", CliqueSize, mean(cliqueTime), JoinSeq(",", toString(cliqueTime)).c_str()) << std::endl;
         std::cerr << Sprintf("Time for Enumerate(MakeStar(%u)): mean: %f, values: [%s] seconds", StarSize, mean(starTime), JoinSeq(",", toString(starTime)).c_str()) << std::endl;
         std::cerr << Sprintf("Time for Enumerate(MakeChain(%u)): mean: %f, values [%s] seconds", ChainSize, mean(chainTime), JoinSeq(",", toString(chainTime)).c_str()) << std::endl;
+    }
+
+    // TPC-H q9 as the new RBO hands it to the CBO: the FROM list in order (part, supplier, lineitem,
+    // partsupp, orders, nation), part x supplier as a cross join, each WHERE equality on the lowest join that covers it.
+    std::shared_ptr<IBaseOptimizerNode> TpchQ9Rel(const TString& name, double rows) {
+        auto node = std::make_shared<TRelOptimizerNode>(name, TOptimizerStatistics());
+        node->Stats.Nrows = rows;
+        node->Stats.ByteSize = rows * 64;
+        node->Stats.Labels = std::make_shared<TVector<TString>>(TVector<TString>{name});
+        return node;
+    }
+
+    std::shared_ptr<IBaseOptimizerNode> TpchQ9JoinTree() {
+        auto partSupplier = CrossJoin(TpchQ9Rel("part", 20000), TpchQ9Rel("supplier", 10000));
+        auto withLineitem = Join(partSupplier, TpchQ9Rel("lineitem", 6001215),
+            "part.p_partkey=lineitem.l_partkey,supplier.s_suppkey=lineitem.l_suppkey");
+        auto withPartsupp = Join(withLineitem, TpchQ9Rel("partsupp", 800000),
+            "lineitem.l_partkey=partsupp.ps_partkey,lineitem.l_suppkey=partsupp.ps_suppkey");
+        auto withOrders = Join(withPartsupp, TpchQ9Rel("orders", 1500000), "lineitem.l_orderkey=orders.o_orderkey");
+        return Join(withOrders, TpchQ9Rel("nation", 25), "supplier.s_nationkey=nation.n_nationkey");
+    }
+
+    // Every equality q9 implies between two relations: its 6 WHERE predicates plus the transitive
+    // part.p_partkey = partsupp.ps_partkey and supplier.s_suppkey = partsupp.ps_suppkey.
+    const TVector<std::pair<TString, TString>>& TpchQ9Equalities() {
+        static const TVector<std::pair<TString, TString>> equalities = {
+            {"part.p_partkey", "lineitem.l_partkey"},
+            {"supplier.s_suppkey", "lineitem.l_suppkey"},
+            {"lineitem.l_partkey", "partsupp.ps_partkey"},
+            {"lineitem.l_suppkey", "partsupp.ps_suppkey"},
+            {"lineitem.l_orderkey", "orders.o_orderkey"},
+            {"supplier.s_nationkey", "nation.n_nationkey"},
+            {"partsupp.ps_partkey", "part.p_partkey"},
+            {"supplier.s_suppkey", "partsupp.ps_suppkey"},
+        };
+        return equalities;
+    }
+
+    TString RelOf(const TString& column) {
+        return column.substr(0, column.find('.'));
+    }
+
+    Y_UNIT_TEST(TpchQ9HypergraphEdges) {
+        auto graph = MakeJoinHypergraph<TNodeSet64>(TpchQ9JoinTree());
+        Cout << graph.String() << Endl;
+
+        // Directed edge (left rel, right rel) -> its keys as "left.attr=right.attr", both directions of each equality group
+        using TEdgeKeys = std::map<std::pair<TString, TString>, std::set<TString>>;
+        TEdgeKeys expected;
+        auto expect = [&](const TString& lhs, const TString& rhs, const TVector<std::pair<TString, TString>>& keys) {
+            for (const auto& [l, r] : keys) {
+                expected[{lhs, rhs}].insert(lhs + "." + l + "=" + rhs + "." + r);
+                expected[{rhs, lhs}].insert(rhs + "." + r + "=" + lhs + "." + l);
+            }
+        };
+        expect("part", "lineitem", {{"p_partkey", "l_partkey"}});
+        expect("supplier", "lineitem", {{"s_suppkey", "l_suppkey"}});
+        expect("lineitem", "partsupp", {{"l_partkey", "ps_partkey"}, {"l_suppkey", "ps_suppkey"}});  // one edge, two keys
+        expect("lineitem", "orders", {{"l_orderkey", "o_orderkey"}});
+        expect("supplier", "nation", {{"s_nationkey", "n_nationkey"}});
+        expect("partsupp", "part", {{"ps_partkey", "p_partkey"}});      // transitive via lineitem.l_partkey
+        expect("supplier", "partsupp", {{"s_suppkey", "ps_suppkey"}});  // transitive via lineitem.l_suppkey
+
+        const auto& nodes = graph.GetNodes();
+        auto relOf = [&](const TNodeSet64& set) {
+            UNIT_ASSERT_VALUES_EQUAL(set.count(), 1u);
+            for (size_t i = 0; i < nodes.size(); ++i) {
+                if (set[i]) {
+                    return nodes[i].RelationOptimizerNode->Labels().front();
+                }
+            }
+            Y_UNREACHABLE();
+        };
+
+        TEdgeKeys actual;
+        for (const auto& edge : graph.GetEdges()) {
+            UNIT_ASSERT_C(edge.JoinKind == EJoinKind::InnerJoin, "the part x supplier cross join must be eliminated");
+            const auto lhs = relOf(edge.Left), rhs = relOf(edge.Right);
+            auto& keys = actual[{lhs, rhs}];
+            UNIT_ASSERT_C(keys.empty(), "duplicate edge " << lhs << " -> " << rhs);
+            for (size_t i = 0; i < edge.LeftJoinKeys.size(); ++i) {
+                const auto& l = edge.LeftJoinKeys[i];
+                const auto& r = edge.RightJoinKeys[i];
+                keys.insert(l.RelName + "." + l.AttributeName + "=" + r.RelName + "." + r.AttributeName);
+            }
+        }
+
+        UNIT_ASSERT_VALUES_EQUAL(graph.GetEdges().size(), 14u);
+        UNIT_ASSERT_VALUES_EQUAL(actual.size(), 14u);
+        for (const auto& [rels, keys] : expected) {
+            const auto it = actual.find(rels);
+            UNIT_ASSERT_C(it != actual.end(), "missing edge " << rels.first << " -> " << rels.second);
+            UNIT_ASSERT_VALUES_EQUAL_C(JoinSeq(", ", it->second), JoinSeq(", ", keys), rels.first << " -> " << rels.second);
+        }
+    }
+
+    // The enumerator emits a csg-cmp pair with the first edge found between its sides, which can be
+    // part = lineitem or supplier = lineitem. The cost function must still receive every equality between
+    // the sides: without ps_partkey = l_partkey and ps_suppkey = l_suppkey the partsupp PK join is
+    // costed as many-to-many.
+    void CheckTpchQ9CostKeys(bool shuffleElimination) {
+        TJoinKeysRecorder ctx;
+        Enumerate(ctx, TpchQ9JoinTree(), {}, shuffleElimination);
+        UNIT_ASSERT(!ctx.Calls.empty());
+
+        size_t lineitemPartsuppSplits = 0;
+        bool sawEdgeWithoutPartsuppKeys = false;  // the found edge alone would lack the partsupp keys
+        for (const auto& call : ctx.Calls) {
+            TStringBuilder sides;
+            sides << "{" << JoinSeq(",", call.Left) << "} x {" << JoinSeq(",", call.Right) << "}";
+            for (const auto& [a, b] : TpchQ9Equalities()) {
+                const bool bridges = (call.Left.contains(RelOf(a)) && call.Right.contains(RelOf(b)))
+                    || (call.Left.contains(RelOf(b)) && call.Right.contains(RelOf(a)));
+                if (bridges) {
+                    UNIT_ASSERT_C(call.Keys.contains(a < b ? std::make_pair(a, b) : std::make_pair(b, a)),
+                        sides << ": cost keys lack " << a << " = " << b);
+                }
+            }
+            const bool split = (call.Left.contains("lineitem") && call.Right.contains("partsupp"))
+                || (call.Left.contains("partsupp") && call.Right.contains("lineitem"));
+            if (split) {
+                ++lineitemPartsuppSplits;
+                if ((call.Left.contains("part") && call.Left.contains("partsupp")) || (call.Right.contains("part") && call.Right.contains("partsupp"))
+                    || (call.Left.contains("supplier") && call.Left.contains("partsupp")) || (call.Right.contains("supplier") && call.Right.contains("partsupp"))) {
+                    sawEdgeWithoutPartsuppKeys = true;
+                }
+            }
+        }
+        Cout << "costed joins: " << ctx.Calls.size() << ", lineitem/partsupp on opposite sides: " << lineitemPartsuppSplits << Endl;
+        UNIT_ASSERT_C(lineitemPartsuppSplits > 0, "no join with lineitem and partsupp on opposite sides was costed");
+        UNIT_ASSERT_C(sawEdgeWithoutPartsuppKeys, "the case where part or supplier shares a side with partsupp was not exercised");
+    }
+
+    Y_UNIT_TEST(TpchQ9CostKeysCarryEveryPredicate) {
+        CheckTpchQ9CostKeys(/*shuffleElimination=*/false);
+    }
+
+    Y_UNIT_TEST(TpchQ9CostKeysCarryEveryPredicateShuffleElimination) {
+        CheckTpchQ9CostKeys(/*shuffleElimination=*/true);
     }
 }

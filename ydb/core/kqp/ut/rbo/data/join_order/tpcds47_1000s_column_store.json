@@ -31,11 +31,11 @@
                                             "args":
                                               [
                                                 {
-                                                  "op_name":"HashShuffle",
+                                                  "op_name":"InnerJoin (BlockHash)",
                                                   "args":
                                                     [
                                                       {
-                                                        "op_name":"InnerJoin (BlockHash)",
+                                                        "op_name":"HashShuffle",
                                                         "args":
                                                           [
                                                             {
@@ -51,18 +51,18 @@
                                                                     "table":"date_dim"
                                                                   }
                                                                 ]
-                                                            },
-                                                            {
-                                                              "op_name":"TableFullScan",
-                                                              "table":"store"
                                                             }
                                                           ]
+                                                      },
+                                                      {
+                                                        "op_name":"TableFullScan",
+                                                        "table":"item"
                                                       }
                                                     ]
                                                 },
                                                 {
                                                   "op_name":"TableFullScan",
-                                                  "table":"item"
+                                                  "table":"store"
                                                 }
                                               ]
                                           }
@@ -87,11 +87,11 @@
                                                   "args":
                                                     [
                                                       {
-                                                        "op_name":"HashShuffle",
+                                                        "op_name":"InnerJoin (BlockHash)",
                                                         "args":
                                                           [
                                                             {
-                                                              "op_name":"InnerJoin (BlockHash)",
+                                                              "op_name":"HashShuffle",
                                                               "args":
                                                                 [
                                                                   {
@@ -107,18 +107,18 @@
                                                                           "table":"date_dim"
                                                                         }
                                                                       ]
-                                                                  },
-                                                                  {
-                                                                    "op_name":"TableFullScan",
-                                                                    "table":"store"
                                                                   }
                                                                 ]
+                                                            },
+                                                            {
+                                                              "op_name":"TableFullScan",
+                                                              "table":"item"
                                                             }
                                                           ]
                                                       },
                                                       {
                                                         "op_name":"TableFullScan",
-                                                        "table":"item"
+                                                        "table":"store"
                                                       }
                                                     ]
                                                 }
@@ -159,11 +159,11 @@
                                             "args":
                                               [
                                                 {
-                                                  "op_name":"HashShuffle",
+                                                  "op_name":"InnerJoin (BlockHash)",
                                                   "args":
                                                     [
                                                       {
-                                                        "op_name":"InnerJoin (BlockHash)",
+                                                        "op_name":"HashShuffle",
                                                         "args":
                                                           [
                                                             {
@@ -179,18 +179,18 @@
                                                                     "table":"date_dim"
                                                                   }
                                                                 ]
-                                                            },
-                                                            {
-                                                              "op_name":"TableFullScan",
-                                                              "table":"store"
                                                             }
                                                           ]
+                                                      },
+                                                      {
+                                                        "op_name":"TableFullScan",
+                                                        "table":"item"
                                                       }
                                                     ]
                                                 },
                                                 {
                                                   "op_name":"TableFullScan",
-                                                  "table":"item"
+                                                  "table":"store"
                                                 }
                                               ]
                                           }
@@ -215,11 +215,11 @@
                                                   "args":
                                                     [
                                                       {
-                                                        "op_name":"HashShuffle",
+                                                        "op_name":"InnerJoin (BlockHash)",
                                                         "args":
                                                           [
                                                             {
-                                                              "op_name":"InnerJoin (BlockHash)",
+                                                              "op_name":"HashShuffle",
                                                               "args":
                                                                 [
                                                                   {
@@ -235,18 +235,18 @@
                                                                           "table":"date_dim"
                                                                         }
                                                                       ]
-                                                                  },
-                                                                  {
-                                                                    "op_name":"TableFullScan",
-                                                                    "table":"store"
                                                                   }
                                                                 ]
+                                                            },
+                                                            {
+                                                              "op_name":"TableFullScan",
+                                                              "table":"item"
                                                             }
                                                           ]
                                                       },
                                                       {
                                                         "op_name":"TableFullScan",
-                                                        "table":"item"
+                                                        "table":"store"
                                                       }
                                                     ]
                                                 }
@@ -289,11 +289,11 @@
                                       "args":
                                         [
                                           {
-                                            "op_name":"HashShuffle",
+                                            "op_name":"InnerJoin (BlockHash)",
                                             "args":
                                               [
                                                 {
-                                                  "op_name":"InnerJoin (BlockHash)",
+                                                  "op_name":"HashShuffle",
                                                   "args":
                                                     [
                                                       {
@@ -309,18 +309,18 @@
                                                               "table":"date_dim"
                                                             }
                                                           ]
-                                                      },
-                                                      {
-                                                        "op_name":"TableFullScan",
-                                                        "table":"store"
                                                       }
                                                     ]
+                                                },
+                                                {
+                                                  "op_name":"TableFullScan",
+                                                  "table":"item"
                                                 }
                                               ]
                                           },
                                           {
                                             "op_name":"TableFullScan",
-                                            "table":"item"
+                                            "table":"store"
                                           }
                                         ]
                                     }
@@ -345,11 +345,11 @@
                                             "args":
                                               [
                                                 {
-                                                  "op_name":"HashShuffle",
+                                                  "op_name":"InnerJoin (BlockHash)",
                                                   "args":
                                                     [
                                                       {
-                                                        "op_name":"InnerJoin (BlockHash)",
+                                                        "op_name":"HashShuffle",
                                                         "args":
                                                           [
                                                             {
@@ -365,18 +365,18 @@
                                                                     "table":"date_dim"
                                                                   }
                                                                 ]
-                                                            },
-                                                            {
-                                                              "op_name":"TableFullScan",
-                                                              "table":"store"
                                                             }
                                                           ]
+                                                      },
+                                                      {
+                                                        "op_name":"TableFullScan",
+                                                        "table":"item"
                                                       }
                                                     ]
                                                 },
                                                 {
                                                   "op_name":"TableFullScan",
-                                                  "table":"item"
+                                                  "table":"store"
                                                 }
                                               ]
                                           }

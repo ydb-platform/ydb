@@ -27,18 +27,8 @@
                           "table":"customer"
                         },
                         {
-                          "op_name":"InnerJoin (BlockHash)",
-                          "args":
-                            [
-                              {
-                                "op_name":"TableFullScan",
-                                "table":"household_demographics"
-                              },
-                              {
-                                "op_name":"TableFullScan",
-                                "table":"income_band"
-                              }
-                            ]
+                          "op_name":"TableFullScan",
+                          "table":"customer_address"
                         }
                       ]
                   }
@@ -47,8 +37,18 @@
           ]
       },
       {
-        "op_name":"TableFullScan",
-        "table":"customer_address"
+        "op_name":"InnerJoin (BlockHash)",
+        "args":
+          [
+            {
+              "op_name":"TableFullScan",
+              "table":"household_demographics"
+            },
+            {
+              "op_name":"TableFullScan",
+              "table":"income_band"
+            }
+          ]
       }
     ]
 }

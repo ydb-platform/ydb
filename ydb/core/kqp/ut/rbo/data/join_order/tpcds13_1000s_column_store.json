@@ -15,11 +15,11 @@
                     "args":
                       [
                         {
-                          "op_name":"HashShuffle",
+                          "op_name":"InnerJoin (BlockHash)",
                           "args":
                             [
                               {
-                                "op_name":"InnerJoin (BlockHash)",
+                                "op_name":"HashShuffle",
                                 "args":
                                   [
                                     {
@@ -35,18 +35,18 @@
                                             "table":"store"
                                           }
                                         ]
-                                    },
-                                    {
-                                      "op_name":"TableFullScan",
-                                      "table":"household_demographics"
                                     }
                                   ]
+                              },
+                              {
+                                "op_name":"TableFullScan",
+                                "table":"customer_address"
                               }
                             ]
                         },
                         {
                           "op_name":"TableFullScan",
-                          "table":"customer_address"
+                          "table":"household_demographics"
                         }
                       ]
                   }

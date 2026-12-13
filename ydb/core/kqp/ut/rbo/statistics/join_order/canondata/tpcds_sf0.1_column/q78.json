@@ -50,11 +50,11 @@
                             [
                               {
                                 "op_name":"TableFullScan",
-                                "table":"catalog_sales"
+                                "table":"web_sales"
                               },
                               {
                                 "op_name":"TableFullScan",
-                                "table":"catalog_returns"
+                                "table":"web_returns"
                               }
                             ]
                         },
@@ -82,11 +82,11 @@
                       [
                         {
                           "op_name":"TableFullScan",
-                          "table":"web_sales"
+                          "table":"catalog_sales"
                         },
                         {
                           "op_name":"TableFullScan",
-                          "table":"web_returns"
+                          "table":"catalog_returns"
                         }
                       ]
                   },

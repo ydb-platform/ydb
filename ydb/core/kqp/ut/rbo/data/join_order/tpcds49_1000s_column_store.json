@@ -27,16 +27,22 @@
                                       "table":"web_returns"
                                     },
                                     {
-                                      "op_name":"InnerJoin (BlockHash)",
+                                      "op_name":"HashShuffle",
                                       "args":
                                         [
                                           {
-                                            "op_name":"TableFullScan",
-                                            "table":"web_sales"
-                                          },
-                                          {
-                                            "op_name":"TableFullScan",
-                                            "table":"date_dim"
+                                            "op_name":"InnerJoin (BlockHash)",
+                                            "args":
+                                              [
+                                                {
+                                                  "op_name":"TableFullScan",
+                                                  "table":"web_sales"
+                                                },
+                                                {
+                                                  "op_name":"TableFullScan",
+                                                  "table":"date_dim"
+                                                }
+                                              ]
                                           }
                                         ]
                                     }
@@ -57,16 +63,22 @@
                                       "table":"catalog_returns"
                                     },
                                     {
-                                      "op_name":"InnerJoin (BlockHash)",
+                                      "op_name":"HashShuffle",
                                       "args":
                                         [
                                           {
-                                            "op_name":"TableFullScan",
-                                            "table":"catalog_sales"
-                                          },
-                                          {
-                                            "op_name":"TableFullScan",
-                                            "table":"date_dim"
+                                            "op_name":"InnerJoin (BlockHash)",
+                                            "args":
+                                              [
+                                                {
+                                                  "op_name":"TableFullScan",
+                                                  "table":"catalog_sales"
+                                                },
+                                                {
+                                                  "op_name":"TableFullScan",
+                                                  "table":"date_dim"
+                                                }
+                                              ]
                                           }
                                         ]
                                     }

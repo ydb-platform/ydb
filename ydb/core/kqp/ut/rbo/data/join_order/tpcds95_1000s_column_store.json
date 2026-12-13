@@ -65,12 +65,28 @@
                           "args":
                             [
                               {
-                                "op_name":"HashShuffle",
+                                "op_name":"InnerJoin (BlockHash)",
                                 "args":
                                   [
                                     {
-                                      "op_name":"TableFullScan",
-                                      "table":"web_sales"
+                                      "op_name":"HashShuffle",
+                                      "args":
+                                        [
+                                          {
+                                            "op_name":"TableFullScan",
+                                            "table":"web_sales"
+                                          }
+                                        ]
+                                    },
+                                    {
+                                      "op_name":"HashShuffle",
+                                      "args":
+                                        [
+                                          {
+                                            "op_name":"TableFullScan",
+                                            "table":"web_sales"
+                                          }
+                                        ]
                                     }
                                   ]
                               },
@@ -80,7 +96,7 @@
                                   [
                                     {
                                       "op_name":"TableFullScan",
-                                      "table":"web_sales"
+                                      "table":"web_returns"
                                     }
                                   ]
                               }
@@ -95,28 +111,12 @@
               "args":
                 [
                   {
-                    "op_name":"InnerJoin (BlockHash)",
+                    "op_name":"HashShuffle",
                     "args":
                       [
                         {
-                          "op_name":"HashShuffle",
-                          "args":
-                            [
-                              {
-                                "op_name":"TableFullScan",
-                                "table":"web_sales"
-                              }
-                            ]
-                        },
-                        {
-                          "op_name":"HashShuffle",
-                          "args":
-                            [
-                              {
-                                "op_name":"TableFullScan",
-                                "table":"web_sales"
-                              }
-                            ]
+                          "op_name":"TableFullScan",
+                          "table":"web_sales"
                         }
                       ]
                   },
@@ -126,7 +126,7 @@
                       [
                         {
                           "op_name":"TableFullScan",
-                          "table":"web_returns"
+                          "table":"web_sales"
                         }
                       ]
                   }
@@ -197,12 +197,28 @@
                           "args":
                             [
                               {
-                                "op_name":"HashShuffle",
+                                "op_name":"InnerJoin (BlockHash)",
                                 "args":
                                   [
                                     {
-                                      "op_name":"TableFullScan",
-                                      "table":"web_sales"
+                                      "op_name":"HashShuffle",
+                                      "args":
+                                        [
+                                          {
+                                            "op_name":"TableFullScan",
+                                            "table":"web_sales"
+                                          }
+                                        ]
+                                    },
+                                    {
+                                      "op_name":"HashShuffle",
+                                      "args":
+                                        [
+                                          {
+                                            "op_name":"TableFullScan",
+                                            "table":"web_sales"
+                                          }
+                                        ]
                                     }
                                   ]
                               },
@@ -212,7 +228,7 @@
                                   [
                                     {
                                       "op_name":"TableFullScan",
-                                      "table":"web_sales"
+                                      "table":"web_returns"
                                     }
                                   ]
                               }
@@ -227,28 +243,12 @@
               "args":
                 [
                   {
-                    "op_name":"InnerJoin (BlockHash)",
+                    "op_name":"HashShuffle",
                     "args":
                       [
                         {
-                          "op_name":"HashShuffle",
-                          "args":
-                            [
-                              {
-                                "op_name":"TableFullScan",
-                                "table":"web_sales"
-                              }
-                            ]
-                        },
-                        {
-                          "op_name":"HashShuffle",
-                          "args":
-                            [
-                              {
-                                "op_name":"TableFullScan",
-                                "table":"web_sales"
-                              }
-                            ]
+                          "op_name":"TableFullScan",
+                          "table":"web_sales"
                         }
                       ]
                   },
@@ -258,7 +258,7 @@
                       [
                         {
                           "op_name":"TableFullScan",
-                          "table":"web_returns"
+                          "table":"web_sales"
                         }
                       ]
                   }

@@ -230,7 +230,6 @@ private:
 
         Ctx.NodesAllocationLimit = config->_KqpExprNodesAllocationLimit.Get().GetRef();
         Ctx.StringsAllocationLimit = config->_KqpExprStringsAllocationLimit.Get().GetRef();
-        Ctx.StringPool.SetAllocationLimit(Min<ui64>(Ctx.StringsAllocationLimit, Max<size_t>()));
         Ctx.GcConfig.Settings.NodeCountThreshold = 0;
 
         const auto* appData = AppData();

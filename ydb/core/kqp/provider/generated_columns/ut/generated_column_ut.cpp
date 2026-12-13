@@ -254,21 +254,6 @@ Y_UNIT_TEST_SUITE(GeneratedColumnCompiler) {
         UNIT_ASSERT(Ctx.ExprNodes.empty());
     }
 
-    Y_UNIT_TEST_F(StopsStringPoolGrowthBeforeExceedingBudget, TFixture) {
-        Ctx.StringsAllocationLimit = 64 * 1024;
-        Ctx.StringPool.SetAllocationLimit(Ctx.StringsAllocationLimit);
-        Ctx.AppendString(TString(4096, 'x'));
-        const auto reserved = Ctx.StringPool.MemoryAllocated() + Ctx.StringPool.MemoryWaste();
-
-        const TString tooLargeForNextChunk(Ctx.StringsAllocationLimit - reserved, 'y');
-        UNIT_ASSERT_EXCEPTION_CONTAINS(Ctx.AppendString(tooLargeForNextChunk), yexception, "Memory pool allocation limit exceeded");
-        UNIT_ASSERT_VALUES_EQUAL(Ctx.StringPool.MemoryAllocated() + Ctx.StringPool.MemoryWaste(), reserved);
-
-        const TString fits(Ctx.StringsAllocationLimit - reserved - 1024, 'z');
-        UNIT_ASSERT_VALUES_EQUAL(Ctx.AppendString(fits), fits);
-        UNIT_ASSERT(Ctx.StringPool.MemoryAllocated() + Ctx.StringPool.MemoryWaste() <= Ctx.StringsAllocationLimit);
-    }
-
     Y_UNIT_TEST_F(StoredDefaultRequiresOneOuterProjection, TFixture) {
         const TVector<TString> names = {"score"};
         const TVector<TString> tuple = {"AsTuple(1, 2)"};

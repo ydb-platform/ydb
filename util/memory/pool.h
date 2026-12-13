@@ -279,10 +279,6 @@ public:
         return MemoryWasteBeforeCurrent_ + (Current_ != &Empty_ ? Current_->Left() : 0);
     }
 
-    void SetAllocationLimit(size_t bytes) noexcept {
-        AllocationLimit_ = bytes;
-    }
-
     template <class TOp>
     inline void Traverse(TOp& op) const noexcept {
         for (TChunkList::TConstIterator i = Chunks_.Begin(); i != Chunks_.End(); ++i) {
@@ -335,7 +331,6 @@ private:
     const size_t Origin_;
     size_t MemoryAllocatedBeforeCurrent_;
     size_t MemoryWasteBeforeCurrent_;
-    size_t AllocationLimit_ = Max<size_t>();
 };
 
 template <typename TPool>

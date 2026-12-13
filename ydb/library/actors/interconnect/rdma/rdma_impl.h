@@ -29,25 +29,22 @@
 
 namespace NInterconnect::NRdma {
 
-void Y_FORCE_INLINE TsanAcquire(const void* addr) {
+void Y_FORCE_INLINE MemoryOrderAcquire(void* addr) {
+    atomic_thread_fence(std::memory_order_acquire);
 #if defined(_tsan_enabled_)
-    __tsan_acquire(const_cast<void*>(addr));
+    __tsan_acquire(addr);
 #else
     Y_UNUSED(addr);
 #endif
 }
 
-void Y_FORCE_INLINE TsanRelease(void* addr) {
+void Y_FORCE_INLINE MemoryOrderRlease(void* addr) {
+    atomic_thread_fence(std::memory_order_release);
 #if defined(_tsan_enabled_)
     __tsan_release(addr);
 #else
     Y_UNUSED(addr);
 #endif
-}
-
-void Y_FORCE_INLINE MemoryOrderAcquire(const void* addr) {
-    atomic_thread_fence(std::memory_order_acquire);
-    TsanAcquire(addr);
 }
 
 NMonitoring::TDynamicCounterPtr MakeCounters(NMonitoring::TDynamicCounters* counters);
@@ -550,6 +547,7 @@ public:
     }
 
     void Reply(NActors::TActorSystem* as, const ibv_wc* wc) noexcept {
+        MemoryOrderAcquire(&Cb);
         if (Cb) {
             if (wc) {
                 if (wc->status == IBV_WC_SUCCESS) {
@@ -583,16 +581,7 @@ public:
 
     void AttachCb(std::function<void(NActors::TActorSystem* as, TEvRdmaIoDone*)> cb) noexcept {
         Cb = std::move(cb);
-    }
-
-    void TsanReleaseForCompletion() noexcept {
-        // The release fence is shared by the batch in BuildListOfVerbs.
-        TsanRelease(&Cb);
-    }
-
-    void TsanAcquireForCompletion() const noexcept {
-        // The acquire fence is shared by the completion batch in HandleWc.
-        TsanAcquire(&Cb);
+        MemoryOrderRlease(&Cb);
     }
 
     void ResetTimer() noexcept {
@@ -802,7 +791,7 @@ public:
         TThread::SetCurrentThreadName("RdmaCqThread");
         SetSigHandler();
         TSimpleCqBase* cq = reinterpret_cast<TSimpleCqBase*>(p);
-        cq->CqThreadId.store(pthread_self(), std::memory_order_relaxed);
+        cq->CqThreadId = pthread_self();
         cq->Loop();
         return nullptr;
     }
@@ -875,7 +864,6 @@ public:
     }
 
     void HandleWc(ibv_wc* wc, size_t sz) noexcept {
-        atomic_thread_fence(std::memory_order_acquire);
         for (size_t i = 0; i < sz; i++, wc++) {
             if (wc->wr_id & TSrq::SRQ_WR_MASK) {
                 VerbsResources->Srq.ProcessCommands();
@@ -884,7 +872,6 @@ public:
                 }
             } else {
                 TWr* wr = &WrBuf[wc->wr_id];
-                wr->TsanAcquireForCompletion();
                 double passed = wr->GetTimePassed();
                 RdmaDeviceVerbTimeUs->Collect(passed * 1000000.0);
                 wr->Reply(As, wc);
@@ -905,16 +892,14 @@ public:
     }
 
     void Awake() noexcept {
-        const pthread_t cqThreadId = CqThreadId.load(std::memory_order_relaxed);
-        if (cqThreadId) {
-            pthread_kill(cqThreadId, SIGUSR1);
+        if (CqThreadId) {
+            pthread_kill(CqThreadId, SIGUSR1);
         }
     }
 
 protected:
     bool IsCqThread() const noexcept {
-        const pthread_t cqThreadId = CqThreadId.load(std::memory_order_relaxed);
-        return cqThreadId && pthread_equal(pthread_self(), cqThreadId);
+        return CqThreadId && pthread_equal(pthread_self(), CqThreadId);
     }
 
     // External terminal notifications may arrive through async_fd while the poller
@@ -972,7 +957,7 @@ protected:
     ui64 SrqRefillRetryCounter = 0;
     NMonitoring::THistogramPtr RdmaDeviceVerbTimeUs;
 private:
-    std::atomic<pthread_t> CqThreadId = {};
+    pthread_t CqThreadId = {};
 };
 
 }

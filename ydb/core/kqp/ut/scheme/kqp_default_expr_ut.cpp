@@ -568,14 +568,15 @@ private:
 };
 
 void RetryBeforeDeliveringValidationResponse(
-    TTestActorRuntime& runtime, TActorId edge, const NKikimrSchemeOp::TTableDescription& schema)
+    TTestActorRuntime& runtime, TActorId edge, const NKikimrSchemeOp::TTableDescription& schema, bool validateStoredDefaults)
 {
     NActors::TBlockEvents<NPrivateEvents::TEvValidateColumnExpressionsRequest> requests(runtime);
     NActors::TBlockEvents<NPrivateEvents::TEvValidateColumnExpressionsResponse> replies(runtime);
-    const auto validator = runtime.Register(CreateColumnExpressionValidator(edge, "/Root", schema));
+    const auto validator = runtime.Register(CreateColumnExpressionValidator(edge, "/Root", schema, validateStoredDefaults));
 
     runtime.WaitFor("KQP column expression validation request", [&] { return !requests.empty(); });
     UNIT_ASSERT_VALUES_EQUAL(NActors::ActorIdFromProto(requests.front()->Get()->Record.GetOwner()), edge);
+    UNIT_ASSERT_VALUES_EQUAL(requests.front()->Get()->Record.GetValidateStoredDefaults(), validateStoredDefaults);
     requests.Stop().Unblock();
 
     runtime.WaitFor("KQP column expression validation result", [&] { return !replies.empty(); });
@@ -954,11 +955,11 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         addExpression("legacy_string", "ByteString", "CAST('legacy' AS String)", true, true);
         addExpression("legacy_utf8", "Utf8String", "CAST('legacy' AS Utf8)", true, true);
 
-        const auto validate = [&](bool delayResponse = false) {
+        const auto validate = [&](bool validateStoredDefaults = false, bool delayResponse = false) {
             if (delayResponse) {
-                RetryBeforeDeliveringValidationResponse(runtime, edge, schema);
+                RetryBeforeDeliveringValidationResponse(runtime, edge, schema, validateStoredDefaults);
             } else {
-                runtime.Register(CreateColumnExpressionValidator(edge, "/Root", schema));
+                runtime.Register(CreateColumnExpressionValidator(edge, "/Root", schema, validateStoredDefaults));
             }
 
             auto result = runtime.GrabEdgeEvent<NPrivateEvents::TEvValidateColumnExpressionsResponse>(edge, TDuration::Seconds(30));
@@ -966,7 +967,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             return result;
         };
 
-        const auto valid = validate(!Remote);
+        const auto valid = validate(/*validateStoredDefaults=*/true, /*delayResponse=*/!Remote);
         UNIT_ASSERT_VALUES_EQUAL_C(valid->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, valid->Get()->Record.GetError());
         const auto& validated = valid->Get()->Record.GetSchema();
         for (ui32 i : {2, 3}) {
@@ -977,9 +978,9 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
 
         auto& column = *schema.MutableColumns(1);
         auto& definition = *column.MutableDefaultFromExpression();
-        const auto rejects = [&](const TString& text, TStringBuf issue) {
+        const auto rejects = [&](const TString& text, TStringBuf issue, bool validateStoredDefaults = false) {
             definition.SetExprText(text);
-            const auto response = validate();
+            const auto response = validate(validateStoredDefaults);
             const auto& result = response->Get()->Record;
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), Ydb::StatusIds::BAD_REQUEST, result.GetError());
             UNIT_ASSERT(!result.HasSchema());
@@ -990,17 +991,26 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         rejects("1ul FROM (SELECT 1 AS n) AS source", "DEFAULT expression of column default_value must be a single scalar expression");
         rejects("(SELECT 1ul)", "uses a subquery");
         rejects("ListLength(RandomNumber(2))", "Expected (optional) list or dict type");
+        rejects("1ul FROM (SELECT 1 AS n) AS source", "must be a single scalar expression", /*validateStoredDefaults=*/true);
 
         column.SetType("String");
-        rejects("CurrentLanguageVersion() || CAST(RandomNumber(1) * 0ul AS String)", "uses CurrentLanguageVersion");
+        const TString storedDefault = "CurrentLanguageVersion() || CAST(RandomNumber(1) * 0ul AS String)";
+        rejects(storedDefault, "uses CurrentLanguageVersion");
+        const auto compatible = validate(/*validateStoredDefaults=*/true);
+        UNIT_ASSERT_VALUES_EQUAL_C(compatible->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, compatible->Get()->Record.GetError());
+        UNIT_ASSERT_VALUES_EQUAL(compatible->Get()->Record.GetSchema().GetColumns(1).GetDefaultFromExpression().GetExprText(), storedDefault);
+
         rejects("RandomNumber(1)", "type mismatch");
+        rejects("RandomNumber(1)", "type mismatch", /*validateStoredDefaults=*/true);
 
         column.SetType("Timestamp");
         rejects("RandomNumber(1)", "Unsafe timestamp cast restricted from SQL v1");
+        rejects("RandomNumber(1)", "Unsafe timestamp cast restricted from SQL v1", /*validateStoredDefaults=*/true);
 
         column.SetType("Uint64");
         column.SetNotNull(true);
         rejects("IF(RandomNumber(1) = 0ul, 1ul, NULL)", "expression can evaluate to NULL");
+        rejects("IF(RandomNumber(1) = 0ul, 1ul, NULL)", "expression can evaluate to NULL", /*validateStoredDefaults=*/true);
 
         definition.SetExprTextVersion(2);
         rejects("RandomNumber(1)", "unsupported expression text version 2");

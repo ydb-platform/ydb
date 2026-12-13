@@ -11,6 +11,8 @@ message TEvValidateColumnExpressionsRequest {
     optional uint64 DeadlineMicros = 2;
     // The operation actor stays the same across validation attempts.
     optional NActorsProto.TActorId Owner = 3;
+    // Apply the write-time compiler to DEFAULTs copied from persisted schemas.
+    optional bool ValidateStoredDefaults = 4;
 }
 
 message TEvValidateColumnExpressionsResponse {

@@ -102,7 +102,8 @@ TIntrusivePtr<TTypeAnnotationContext> MakeValidationTypeContext(
 }
 
 bool ValidateColumnExpression(NKikimrSchemeOp::TColumnDescription& column, const TTypeAnnotationNode& type,
-    const TColumnExpressionSql& sql, const TGeneratedColumnValidation& validation, TExprContext& ctx)
+    const TColumnExpressionSql& sql, const TGeneratedColumnValidation& validation, TExprContext& ctx,
+    bool validateStoredDefaults)
 {
     const auto& name = column.GetName();
     auto& expression = *column.MutableDefaultFromExpression();
@@ -110,7 +111,8 @@ bool ValidateColumnExpression(NKikimrSchemeOp::TColumnDescription& column, const
     const auto version = expression.GetExprTextVersion();
 
     if (expression.GetWritable()) {
-        return ValidateDefaultColumnDefinition(text, version, name, type, ctx, sql, validation.Types, validation.DisablePgCompatibility);
+        const auto validateDefault = validateStoredDefaults ? ValidateStoredDefaultColumnDefinition : ValidateDefaultColumnDefinition;
+        return validateDefault(text, version, name, type, ctx, sql, validation.Types, validation.DisablePgCompatibility);
     }
 
     const auto compiled = ValidateGeneratedColumn({name, text, &type, version}, sql, validation, ctx);
@@ -222,7 +224,9 @@ private:
     TString ValidateNextColumn() {
         const auto index = Columns.ExpressionColumnIndices[NextExpression++];
         auto& column = *Request->Get()->Record.MutableSchema()->MutableColumns(index);
-        if (ValidateColumnExpression(column, *Columns.Items[index]->GetItemType(), Sql, *Validation, Ctx)) {
+        if (ValidateColumnExpression(column, *Columns.Items[index]->GetItemType(), Sql, *Validation, Ctx,
+                Request->Get()->Record.GetValidateStoredDefaults()))
+        {
             return {};
         }
 

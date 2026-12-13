@@ -29,6 +29,10 @@ bool ValidateDefaultColumnDefinition(const TString& expression, ui32 exprTextVer
     const TTypeAnnotationNode& columnType, TExprContext& ctx, const TColumnExpressionSql& sql,
     TTypeAnnotationContext& types, bool disablePgCompatibility);
 
+bool ValidateStoredDefaultColumnDefinition(const TString& expression, ui32 exprTextVersion, const TString& columnName,
+    const TTypeAnnotationNode& columnType, TExprContext& ctx, const TColumnExpressionSql& sql,
+    TTypeAnnotationContext& types, bool disablePgCompatibility);
+
 // Compiles previously accepted DEFAULT expressions in columnNames order, without checking DDL rules.
 TMaybe<TVector<TExprNode::TPtr>> CompileStoredDefaultExprs(TConstArrayRef<TString> expressions, ui32 exprTextVersion, TConstArrayRef<TString> columnNames, TExprContext& ctx,
     const TColumnExpressionSql& sql);

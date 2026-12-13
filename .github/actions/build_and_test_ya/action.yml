@@ -639,7 +639,8 @@ runs:
 
           if [ $RC -ne 0 ]; then
             echo "ya make returned $RC, build failed"
-            if jq -e 'any(.results[]; .status == "FAILED" and .error_type == "REGULAR" and .type == "build")' "$CURRENT_REPORT" >/dev/null 2>&1; then
+            # A compiler killed by OOM can appear as a regular build failure.
+            if [[ ! -s "$OOM_DMESG_LOG" ]] && jq -e 'any(.results[]; .status == "FAILED" and .error_type == "REGULAR" and .type == "build")' "$CURRENT_REPORT" >/dev/null 2>&1; then
               echo "build_status=failure" >> "$GITHUB_OUTPUT"
             else
               echo "build_status=error" >> "$GITHUB_OUTPUT"

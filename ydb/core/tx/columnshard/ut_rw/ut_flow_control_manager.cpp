@@ -25,8 +25,10 @@
 #include <contrib/libs/apache/arrow/cpp/src/arrow/record_batch.h>
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <barrier>
 #include <cmath>
 #include <functional>
+#include <thread>
 
 namespace NKikimr {
 namespace {
@@ -2169,6 +2171,43 @@ Y_UNIT_TEST_SUITE(TFlowControlManager) {
         UNIT_ASSERT(writeObserved);
         UNIT_ASSERT_VALUES_EQUAL((Ydb::StatusIds::StatusCode)completed->Get()->Status, Ydb::StatusIds::SUCCESS);
         UNIT_ASSERT_VALUES_EQUAL(ReadUploadRequests(runtime), 1);
+    }
+
+    Y_UNIT_TEST(ConcurrentWritesCannotBothReserveTheFullByteLimit) {
+        using TManager = NOverload::TOverloadManagerServiceOperator;
+        const ui64 limit = TManager::GetShardWritesSizeInFlyLimit();
+        constexpr ui32 rounds = 1000;
+        std::barrier sync(2);
+        auto compete = [&](ui32& wins) {
+            for (ui32 i = 0; i < rounds; ++i) {
+                sync.arrive_and_wait();
+                const auto status = TManager::RequestResources(1, limit);
+                sync.arrive_and_wait();
+                if (status == NOverload::EResourcesStatus::Ok) {
+                    ++wins;
+                    TManager::ReleaseResources(1, limit);
+                }
+            }
+        };
+
+        ui32 firstWins = 0;
+        ui32 secondWins = 0;
+        std::thread other(compete, std::ref(secondWins));
+        compete(firstWins);
+        other.join();
+        UNIT_ASSERT_VALUES_EQUAL(firstWins + secondWins, rounds);
+    }
+
+    Y_UNIT_TEST(WriteSizeOverloadClearsAtNinetyPercent) {
+        using TManager = NOverload::TOverloadManagerServiceOperator;
+        const ui64 limit = TManager::GetShardWritesSizeInFlyLimit();
+        const ui64 softLimit = limit * 9 / 10;
+        UNIT_ASSERT(TManager::RequestResources(1, limit) == NOverload::EResourcesStatus::Ok);
+        TManager::AdjustWriteSize(limit, softLimit + 1);
+        UNIT_ASSERT(TManager::IsWriteSideOverloaded());
+        TManager::AdjustWriteSize(softLimit + 1, softLimit);
+        UNIT_ASSERT(!TManager::IsWriteSideOverloaded());
+        TManager::ReleaseResources(1, softLimit);
     }
 
     Y_UNIT_TEST(RequestResourcesPublishesOverloadAndReady) {

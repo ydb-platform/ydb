@@ -331,6 +331,37 @@ bool TColumnShard::ProposeTransaction(std::shared_ptr<TCommitOperation> op, cons
     return true;
 }
 
+static TConclusionStatus ValidateWriteSchema(const NEvents::TDataEvents::TEvWrite::TPtr& ev, const TUnifiedPathId& pathId,
+    const NOlap::TVersionedIndex& versionedIndex, ui64 requestSchemaVersion, const NOlap::TSnapshot& mvccSnapshot) {
+    if (mvccSnapshot == NOlap::TSnapshot::Zero()) {
+        return TConclusionStatus::Success();
+    }
+
+    const auto snapshotSchemaVersion = versionedIndex.GetSchemaVerified(mvccSnapshot)->GetVersion();
+    if (snapshotSchemaVersion == requestSchemaVersion) {
+        return TConclusionStatus::Success();
+    }
+
+    const auto& record = ev->Get()->Record;
+    const auto tableId = pathId.GetSchemeShardLocalPathId();
+    YDB_LOG_ERROR_COMP(NKikimrServices::TX_COLUMNSHARD_WRITE, "",
+        {"event", "schema_version_mismatch"},
+        {"txId", record.GetTxId()},
+        {"snapshot", TStringBuilder() << mvccSnapshot},
+        {"snapshotSchemaVersion", snapshotSchemaVersion},
+        {"requestSchemaVersion", requestSchemaVersion},
+        {"tableId", tableId},
+        {"lockId", record.GetLockTxId()},
+        {"pathId", pathId},
+        {"source", ev->Sender},
+        {"cookie", ev->Cookie});
+
+    return TConclusionStatus::Fail(TStringBuilder() << "schema version mismatch with snapshot: "
+                                                    << "tx_id=" << record.GetTxId() << ", snapshot=" << mvccSnapshot
+                                                    << ", snapshot_schema_version=" << snapshotSchemaVersion << ", request_schema_version="
+                                                    << requestSchemaVersion << ", table_id=" << tableId << ", lock_id=" << record.GetLockTxId());
+}
+
 void TColumnShard::Handle(NEvents::TDataEvents::TEvWrite::TPtr& ev, const TActorContext& ctx) {
     TMemoryProfileGuard mpg("NEvents::TDataEvents::TEvWrite");
     YDB_LOG_CREATE_CONTEXT_COMP(NKikimrServices::TX_COLUMNSHARD_WRITE,
@@ -498,7 +529,8 @@ void TColumnShard::Handle(NEvents::TDataEvents::TEvWrite::TPtr& ev, const TActor
         return;
     }
 
-    auto schema = TablesManager.GetPrimaryIndex()->GetVersionedIndex().GetSchemaOptional(operation.GetTableId().GetSchemaVersion());
+    const auto& versionedIndex = TablesManager.GetPrimaryIndex()->GetVersionedIndex();
+    auto schema = versionedIndex.GetSchemaOptional(operation.GetTableId().GetSchemaVersion());
     if (!schema) {
         sendError("unknown schema version", NKikimrDataEvents::TEvWriteResult::STATUS_SCHEME_CHANGED, 0, 0, "", operation.GetIsBulk());
         return;
@@ -538,6 +570,17 @@ void TColumnShard::Handle(NEvents::TDataEvents::TEvWrite::TPtr& ev, const TActor
     if (!AppDataVerified().ColumnShardConfig.GetWritingEnabled()) {
         sendError("writing disabled", NKikimrDataEvents::TEvWriteResult::STATUS_CANCELLED, internalPathId->GetRawValue(), arrowData->GetSize(),
             "", operation.GetIsBulk());
+        return;
+    }
+
+    const auto& mvccSnapshot = record.HasMvccSnapshot()
+                                   ? NOlap::TSnapshot{ record.GetMvccSnapshot().GetStep(), record.GetMvccSnapshot().GetTxId() }
+                                   : NOlap::TSnapshot::Zero();
+
+    const auto validation = ValidateWriteSchema(ev, pathId, versionedIndex, schema->GetVersion(), mvccSnapshot);
+    if (validation.IsFail()) {
+        sendError(validation.GetErrorMessage(), NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST, internalPathId->GetRawValue(), 0, "",
+            operation.GetIsBulk());
         return;
     }
 
@@ -581,37 +624,6 @@ void TColumnShard::Handle(NEvents::TDataEvents::TEvWrite::TPtr& ev, const TActor
     NKikimrDataEvents::ELockMode lockMode = record.HasLockMode() ? record.GetLockMode() : NKikimrDataEvents::OPTIMISTIC;
 
     const bool isBulk = operation.HasIsBulk() && operation.GetIsBulk();
-
-    const auto& mvccSnapshot = record.HasMvccSnapshot()
-                                   ? NOlap::TSnapshot{ record.GetMvccSnapshot().GetStep(), record.GetMvccSnapshot().GetTxId() }
-                                   : NOlap::TSnapshot::Zero();
-
-    if (mvccSnapshot != NOlap::TSnapshot::Zero()) {
-        auto snapshotSchema = TablesManager.GetPrimaryIndex()->GetVersionedIndex().GetSchemaVerified(mvccSnapshot);
-        if (snapshotSchema->GetVersion() != schema->GetVersion()) {
-            const TString errorMessage = TStringBuilder() << "schema version mismatch with snapshot: "
-                                                          << "tx_id=" << record.GetTxId() << ", snapshot=" << mvccSnapshot
-                                                          << ", snapshot_schema_version=" << snapshotSchema->GetVersion()
-                                                          << ", request_schema_version=" << schema->GetVersion()
-                                                          << ", table_id=" << schemeShardLocalPathId << ", lock_id=" << lockId;
-
-            YDB_LOG_ERROR_COMP(NKikimrServices::TX_COLUMNSHARD_WRITE, "",
-                {"event", "schema_version_mismatch"},
-                {"txId", record.GetTxId()},
-                {"snapshot", TStringBuilder() << mvccSnapshot},
-                {"snapshotSchemaVersion", snapshotSchema->GetVersion()},
-                {"requestSchemaVersion", schema->GetVersion()},
-                {"tableId", schemeShardLocalPathId},
-                {"lockId", lockId},
-                {"pathId", pathId},
-                {"source", source},
-                {"cookie", cookie});
-
-            sendError(errorMessage, NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST, internalPathId->GetRawValue(), 0, "",
-                operation.GetIsBulk());
-            return;
-        }
-    }
 
     const ui64 rawPathId = internalPathId->GetRawValue();
     const TString modificationType = NKikimrDataEvents::TEvWrite::TOperation::EOperationType_Name(operation.GetType());

@@ -64,6 +64,13 @@ public:
         });
     }
 
+    TPlanStep ProposeSchemaV2() {
+        NKikimrTxColumnShard::TSchemaTxBody tx;
+        UNIT_ASSERT(tx.ParseFromString(TTestSchema::AlterTableTxBody(TableId, true, 2, Table.Schema, Table.Pk, {})));
+        tx.MutableAlterTable()->MutableSchema()->SetVersion(2);
+        return ProposeSchemaTx(Runtime, Sender, tx.SerializeAsString(), TxId);
+    }
+
     TPlanStep PrepareTwoWrites() {
         const auto& schema = Table.Schema;
         UNIT_ASSERT(WriteData(Runtime, Sender, SecondTxId, TableId, MakeTestBlob({ 1, 2 }, schema), schema, false, nullptr,
@@ -739,12 +746,39 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
         commits.Stop().Unblock();
     }
 
+    Y_UNIT_TEST(SchemaMismatchDoesNotReserveWriteCapacity) {
+        TTestShard shard;
+        const auto beforeAlter = shard.Tablet().GetSnapshotOrdering().GetLastCompletedTx();
+        const NOlap::TSnapshot alter(shard.ProposeSchemaV2(), TxId);
+        PlanSchemaTx(shard.Runtime, shard.Sender, alter);
+        shard.Runtime.GetAppData(0).ColumnShardConfig.SetWritingInFlightRequestsCountLimit(1);
+
+        const auto writeAt = [&](const NOlap::TSnapshot& snapshot, ui64 writeId) {
+            const auto setSnapshot = shard.Runtime.AddObserver<NEvents::TDataEvents::TEvWrite>([&](const auto& ev) {
+                auto* mvcc = ev->Get()->Record.MutableMvccSnapshot();
+                mvcc->SetStep(snapshot.GetPlanStep());
+                mvcc->SetTxId(snapshot.GetTxId());
+            });
+            const auto& schema = shard.Table.Schema;
+            UNIT_ASSERT(WriteData(shard.Runtime, shard.Sender, writeId, TableId, MakeTestBlob({ 1, 2 }, schema), schema, false, nullptr,
+                NEvWrite::EModificationType::Upsert, /*lockId=*/writeId, /*schemaVersion=*/2));
+            const auto reply = shard.Runtime.GrabEdgeEvent<NEvents::TDataEvents::TEvWriteResult>(shard.Sender, Timeout);
+            UNIT_ASSERT(reply);
+            return reply->Get()->Record;
+        };
+
+        const auto rejected = writeAt(beforeAlter, TxId + 1);
+        UNIT_ASSERT_VALUES_EQUAL(rejected.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST);
+        UNIT_ASSERT_VALUES_EQUAL(rejected.IssuesSize(), 1);
+        UNIT_ASSERT_STRING_CONTAINS(rejected.GetIssues(0).message(), "schema version mismatch");
+        UNIT_ASSERT_VALUES_EQUAL(TOverload::GetShardWritesInFly(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(TOverload::GetShardWritesSizeInFly(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(writeAt(alter, TxId + 2).GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+    }
+
     Y_UNIT_TEST(WriteUsingNewSchemaWaitsForSchemaCommit) {
         TTestShard shard;
-        NKikimrTxColumnShard::TSchemaTxBody tx;
-        UNIT_ASSERT(tx.ParseFromString(TTestSchema::AlterTableTxBody(TableId, true, 2, shard.Table.Schema, shard.Table.Pk, {})));
-        tx.MutableAlterTable()->MutableSchema()->SetVersion(2);
-        const auto step = ProposeSchemaTx(shard.Runtime, shard.Sender, tx.SerializeAsString(), TxId);
+        const auto step = shard.ProposeSchemaV2();
         auto commits = shard.BlockCommitCompletion();
         shard.Plan(step, { TxId });
         shard.WaitForBlockedCommit(commits);

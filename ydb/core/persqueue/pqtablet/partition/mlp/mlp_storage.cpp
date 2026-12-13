@@ -929,6 +929,10 @@ void TStorage::UpdateMessageGroupOnMessageStatusChange(ui64 offset, const TMessa
         // the delay of a message in the middle of the group has expired; the group state is defined by previous messages
         return;
     }
+    if (offset != group->FirstOffset && newStatus == EMessageStatus::Delayed) {
+        // the delay message restored during a WAL apply; the group state is defined by previous messages
+        return;
+    }
     group->Locked.FillFromStatus(newStatus);
     MessageGroups.UpdateLockedMaps(group->Locked, message.MessageGroupIdHash);
 }

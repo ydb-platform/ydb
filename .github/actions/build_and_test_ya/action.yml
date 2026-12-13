@@ -125,6 +125,7 @@ runs:
         build_preset: ${{ inputs.build_preset }}
 
     - name: comment-build-start
+      id: start-statuses
       if: github.event_name == 'pull_request' || github.event_name == 'pull_request_target'
       shell: bash
       env:
@@ -824,8 +825,7 @@ runs:
     - name: Publish build and test commit statuses
       if: >-
         ${{ !cancelled() && (steps.build.outputs.test_status != '' ||
-            ((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') &&
-             steps.build.outputs.build_status != '')) }}
+            steps.start-statuses.outcome == 'success') }}
       shell: bash
       env:
         GITHUB_TOKEN: ${{ github.token }}
@@ -833,6 +833,7 @@ runs:
         BUILD_PRESET: ${{ inputs.build_preset }}
         BUILD_STATUS: ${{ steps.build.outputs.build_status }}
         TEST_STATUS: ${{ steps.build.outputs.test_status }}
+        RUN_TESTS: ${{ inputs.run_tests }}
       run: |
         publish_status() {
           local context=$1 state=$2 description
@@ -847,8 +848,12 @@ runs:
             -d "$(jq -nc --arg state "$state" --arg description "$description" --arg context "$context" \
               '{state: $state, description: $description, context: $context}')"
         }
-        if [[ -n "$BUILD_STATUS" && "$GITHUB_EVENT_NAME" == pull_request* ]]; then
-          publish_status "build_$BUILD_PRESET" "$BUILD_STATUS"
+        # Close pending PR checks even if the last attempt produced no report.
+        if [[ "$GITHUB_EVENT_NAME" == pull_request* ]]; then
+          publish_status "build_$BUILD_PRESET" "${BUILD_STATUS:-error}"
+          if [[ "$RUN_TESTS" == true ]]; then
+            TEST_STATUS=${TEST_STATUS:-error}
+          fi
         fi
         if [[ -n "$TEST_STATUS" ]]; then
           publish_status "test_$BUILD_PRESET" "$TEST_STATUS"

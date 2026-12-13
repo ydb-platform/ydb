@@ -111,8 +111,9 @@ Y_UNIT_TEST_SUITE(SetNotNullTest) {
         const auto response = TestListSetColumnConstraint(runtime, TTestTxConfig::SchemeShard, root);
         UNIT_ASSERT_VALUES_EQUAL(response.GetStatus(), Ydb::StatusIds::SUCCESS);
         UNIT_ASSERT_VALUES_EQUAL(response.EntriesSize(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(response.GetEntries(0).GetState(),
-            HasNull ? Ydb::Table::SetNotNullState::STATE_REJECTED : Ydb::Table::SetNotNullState::STATE_DONE);
+        const auto expectedState = HasNull ? Ydb::Table::SetNotNullState::STATE_REJECTED
+                                           : Ydb::Table::SetNotNullState::STATE_DONE;
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(response.GetEntries(0).GetState()), static_cast<int>(expectedState));
         TestCheckColumnsNotNull(runtime, tablePath, {{"value", !HasNull}});
         const TVector<TCell> cells = {TCell::Make(ui32(2)), TCell()};
         WriteOp(runtime, TTestTxConfig::SchemeShard, ++txId, tablePath, 0,

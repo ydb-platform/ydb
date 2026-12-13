@@ -1746,7 +1746,8 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         const auto response = fixture.SetNotNull({"v"});
         UNIT_ASSERT(response.ready());
         UNIT_ASSERT_VALUES_EQUAL_C(response.status(), Ydb::StatusIds::PRECONDITION_FAILED, response.DebugString());
-        UNIT_ASSERT_STRING_CONTAINS(response.DebugString(), "it is used by generated column 'g'");
+        UNIT_ASSERT(!response.issues().empty());
+        UNIT_ASSERT_STRING_CONTAINS(response.issues(0).message(), "it is used by generated column 'g'");
         fixture.CheckColumnType("v", true);
         fixture.Check("INSERT INTO TestTable (k) VALUES (2) RETURNING v, g;", "[[#;#]]");
     }
@@ -1755,14 +1756,14 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         auto appConfig = DefaultExprAppConfig();
         appConfig.MutableFeatureFlags()->SetEnableSetColumnConstraint(true);
         TTestFixture fixture(TKikimrSettings(appConfig).SetWithSampleTables(false));
-        fixture.Exec(DefaultExprDDL(TStringBuilder() << "`v space` Uint64 DEFAULT " << DefaultExpr));
+        fixture.Exec(DefaultExprDDL(TStringBuilder() << "`select` Uint64 DEFAULT " << DefaultExpr));
         fixture.Exec("INSERT INTO TestTable (k) VALUES (1);");
 
-        const auto response = fixture.SetNotNull({"v space"});
+        const auto response = fixture.SetNotNull({"select"});
         UNIT_ASSERT(response.ready());
         UNIT_ASSERT_VALUES_EQUAL_C(response.status(), Ydb::StatusIds::SUCCESS, response.DebugString());
-        fixture.CheckColumnType("v space", false);
-        fixture.Check("INSERT INTO TestTable (k) VALUES (2) RETURNING `v space`;", "[[42u]]");
+        fixture.CheckColumnType("select", false);
+        fixture.Check("INSERT INTO TestTable (k) VALUES (2) RETURNING `select`;", "[[42u]]");
     }
 
     Y_UNIT_TEST(PublicSetNotNullRejectsConcurrentDefaultChange) {

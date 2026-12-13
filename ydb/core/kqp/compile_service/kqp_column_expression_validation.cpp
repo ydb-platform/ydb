@@ -9,6 +9,7 @@
 #include <ydb/core/kqp/provider/yql_kikimr_settings.h>
 #include <ydb/core/scheme/scheme_type_info.h>
 #include <ydb/core/scheme/scheme_type_registry.h>
+#include <yql/essentials/core/yql_gc_transformer.h>
 #include <yql/essentials/core/yql_type_annotation.h>
 #include <yql/essentials/core/yql_user_data_storage.h>
 #include <yql/essentials/minikql/mkql_type_ops.h>
@@ -201,6 +202,8 @@ private:
         config->Init(Settings->DefaultSettings.GetDefaultSettings(), cluster, Settings->Settings, false);
         config->ApplyServiceConfig(TableServiceConfig);
         config->FreezeDefaults();
+        Ctx.NodesAllocationLimit = config->_KqpExprNodesAllocationLimit.Get().GetRef();
+        Ctx.StringsAllocationLimit = config->_KqpExprStringsAllocationLimit.Get().GetRef();
 
         const auto* appData = AppData();
         const auto* registry = appData->FunctionRegistry;
@@ -223,12 +226,31 @@ private:
     TString ValidateNextColumn() {
         const auto index = Columns.ExpressionColumnIndices[NextExpression++];
         auto& column = *Request->Get()->Record.MutableSchema()->MutableColumns(index);
-        if (ValidateColumnExpression(column, *Columns.Items[index]->GetItemType(), Sql, *Validation, Ctx)) {
+        if (ValidateColumnExpression(column, *Columns.Items[index]->GetItemType(), Sql, *Validation, Ctx)
+            && CheckMemoryBudget())
+        {
             return {};
         }
 
         const auto error = Ctx.IssueManager.GetIssues().ToOneLineString();
         return error.empty() ? TString("Invalid expression for column: ") + column.GetName() : error;
+    }
+
+    bool CheckMemoryBudget() {
+        // The column graph is gone and the dependency names are already in the response schema.
+        TExprNode::TPtr output;
+        if (Gc->Transform({}, output, Ctx) != IGraphTransformer::TStatus::Ok) {
+            return false;
+        }
+
+        // A single literal can exceed the string budget before the node GC threshold is reached.
+        const auto poolSize = Ctx.StringPool.MemoryAllocated() + Ctx.StringPool.MemoryWaste();
+        if (poolSize > Ctx.StringsAllocationLimit) {
+            Ctx.AddError(YqlIssue(TPosition(), TIssuesIds::CORE_GC_STRINGS_LIMIT_EXCEEDED,
+                TStringBuilder() << "Too large string pool, allowed: " << Ctx.StringsAllocationLimit << ", current: " << poolSize));
+            return false;
+        }
+        return true;
     }
 
     NPrivateEvents::TEvValidateColumnExpressionsRequest::TPtr Request;
@@ -239,6 +261,7 @@ private:
     const TInstant Deadline;
     TActorId Parent;
     TExprContext Ctx;
+    TAutoPtr<IGraphTransformer> Gc = CreateGcNodeTransformer();
     TRowColumnTypes Columns;
     TIntrusivePtr<TTypeAnnotationContext> Types;
     TColumnExpressionSql Sql;

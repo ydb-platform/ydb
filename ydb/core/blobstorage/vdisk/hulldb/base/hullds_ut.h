@@ -8,12 +8,8 @@ namespace NKikimr {
 
     class TTestContexts {
     public:
-        TTestContexts(
-                ui32 chunkSize = 135249920,
-                ui64 compWorthReadSize = (2ul << 20ul),
-                bool allowKeepFlags = true,
-                TDuration storageRatioCalcPeriod = TDuration::Minutes(5),
-                TDuration storageRatioMaxCalcDuration = TDuration::Seconds(1))
+        TTestContexts(ui32 chunkSize = 135249920, ui64 compWorthReadSize = (2ul << 20ul),
+                TDuration ratioCalcBudget = TDuration::Seconds(1))
             : ChunkSize(chunkSize)
             , CompWorthReadSize(compWorthReadSize)
             , GroupInfo(TBlobStorageGroupType::ErasureMirror3, 2, 4)
@@ -28,14 +24,14 @@ namespace NKikimr {
                         CompWorthReadSize,
                         true,
                         true,
-                        allowKeepFlags,
+                        true,
                         true,
                         1,      // HullSstSizeInChunksFresh
                         1,      // HullSstSizeInChunksLevel
                         2.0,
                         0.5,
-                        storageRatioCalcPeriod,
-                        storageRatioMaxCalcDuration,
+                        TDuration::Minutes(5),
+                        ratioCalcBudget,
                         8u,
                         8u))
             , LevelIndexSettings(

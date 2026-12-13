@@ -3,9 +3,6 @@
 #include "hulldb_compstrat_ranks.h"
 #include <util/stream/null.h>
 #include <ydb/core/blobstorage/vdisk/hulldb/test/testhull_index.h>
-#include <ydb/core/blobstorage/vdisk/hulldb/test/test_sst.h>
-#include "hulldb_compstrat_test_context.h"
-#include "hulldb_compstrat_ratio_test_iterators.h"
 #include <ydb/core/blobstorage/vdisk/hulldb/base/hullds_ut.h>
 #include <library/cpp/testing/unittest/registar.h>
 #include <ydb/library/actors/testlib/test_runtime.h>
@@ -24,10 +21,33 @@ namespace NKikimr {
         using TTask = ::NKikimr::NHullComp::TTask<TKeyLogoBlob, TMemRecLogoBlob>;
 
 
+        void RunInActorContext(std::function<void()> callback) {
+            class TRunner : public TActor<TRunner> {
+                std::function<void()> Callback;
+
+                STFUNC(Execute) {
+                    Y_UNUSED(ev);
+                    Callback();
+                    PassAway();
+                }
+
+            public:
+                explicit TRunner(std::function<void()> callback)
+                    : TActor(&TRunner::Execute)
+                    , Callback(std::move(callback))
+                {}
+            };
+
+            TTestActorRuntimeBase runtime;
+            runtime.Initialize();
+            const auto actor = runtime.Register(new TRunner(std::move(callback)));
+            runtime.Send(new IEventHandle(actor, {}, new TEvents::TEvWakeup));
+        }
+
         template<class TKey, class TMemRec>
         NHullComp::EAction SelectInActorContext(NHullComp::TStrategy<TKey, TMemRec>& strategy) {
             NHullComp::EAction action = NHullComp::ActNothing;
-            NHullComp::NTesting::RunInActorContext([&](auto&) { action = strategy.Select(); });
+            RunInActorContext([&] { action = strategy.Select(); });
             return action;
         }
 
@@ -50,16 +70,24 @@ namespace NKikimr {
             }
 
             ui64 AddSst(ui32 level, ui32 chunks) {
-                const ui64 id = NextSstId++;
+                auto sst = MakeIntrusive<TLogoBlobsSst>(Contexts.GetVCtx());
+                sst->AssignedSstId = NextSstId++;
+                sst->AllChunks.resize(chunks, 1);
                 TMemRecLogoBlob memRec;
                 memRec.SetNoBlob();
                 TTrackableVector<TLogoBlobsSst::TRec> index(TMemoryConsumer(Contexts.GetVCtx()->SstIndex));
-                index.emplace_back(TKeyLogoBlob(TLogoBlobID(id, 1, 1, 0, 1, 0)), memRec);
-                auto sst = NTest::MakeTestSst<TKeyLogoBlob, TMemRecLogoBlob>(
-                    Contexts.GetVCtx(), id, std::move(index));
-                sst->AllChunks.resize(chunks, 1);
-                NTest::PutTestSst(*Ds->LogoBlobs, level, sst, NTest::ETestSstLevels::Grow);
-                return id;
+                index.emplace_back(TKeyLogoBlob(TLogoBlobID(sst->AssignedSstId, 1, 1, 0, 1, 0)), memRec);
+                sst->LoadLinearIndex(index);
+                auto &slice = *Ds->LogoBlobs->CurSlice;
+                if (level == 0) {
+                    slice.Level0.Put(sst);
+                } else {
+                    while (slice.SortedLevels.size() < level) {
+                        slice.SortedLevels.emplace_back(TKeyLogoBlob());
+                    }
+                    slice.SortedLevels[level - 1].Put(sst);
+                }
+                return sst->AssignedSstId;
             }
 
             NHullComp::TLevelRanks GetRanks() const {
@@ -275,11 +303,11 @@ namespace NKikimr {
 
 
             // calculate storage ratio
-            NHullComp::NTesting::RunInActorContext([&](auto&) {
-                // The selector below reuses this snapshot, so keep it alive.
+            TIntrusivePtr<TBarriersSnapshot::TBarriersEssence> barriersEssence =
+                snap.BarriersSnap.CreateEssence(snap.HullCtx);
+            RunInActorContext([&] {
                 NHullComp::TStrategyStorageRatio<TKeyLogoBlob, TMemRecLogoBlob>
-                    (snap.HullCtx, snap.LogoBlobsSnap, snap.BarriersSnap, true)
-                    .Work(NHullComp::NTesting::TRetainingIteratorFactory<TKeyLogoBlob, TMemRecLogoBlob>{});
+                    (snap.HullCtx, snap.LogoBlobsSnap, std::move(barriersEssence), true).Work();
             });
 
             snap.LogoBlobsSnap.Output(STR);

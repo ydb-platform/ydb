@@ -638,7 +638,7 @@ namespace NKikimr {
                     if (trueMediaType != NPDisk::DEVICE_TYPE_UNKNOWN) {
                         LocRecCtx->HullCtx->VCtx->CostTracker.reset(new TBsCostTracker(
                                 LocRecCtx->HullCtx->VCtx->Top->GType, trueMediaType,
-                                LocRecCtx->HullCtx->VCtx->VDiskCounters,
+                                LocRecCtx->HullCtx->VCtx->VDiskCounters.Regular,
                                 Config->CostMetricsParametersByMedia[trueMediaType]
                         ));
                     }
@@ -835,7 +835,7 @@ namespace NKikimr {
             , SkeletonFrontId(skeletonFrontId)
             , LocRecCtx(std::make_shared<TLocalRecoveryContext>(vctx))
             , Arena(std::move(arena))
-            , VDiskMonGroup(vctx->GetCounterGroups(), "subsystem", "state")
+            , VDiskMonGroup(vctx->VDiskCounters, "subsystem", "state")
         {}
     };
 

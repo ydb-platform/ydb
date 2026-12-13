@@ -273,8 +273,8 @@ namespace {
             auto asyncCompleted = asyncLatency->FindCounter("LatencyCompletedCount");
             UNIT_ASSERT(asyncCompleted);
             UNIT_ASSERT(asyncCompleted->Visibility() == ExtendedVisibility(Extended));
-            UNIT_ASSERT_VALUES_EQUAL(CountSeries(counters.Regular), 51 - 3);
-            UNIT_ASSERT_VALUES_EQUAL(CountSeries(counters.Extended), Extended ? 7 + 7 + 52 - 4 : 52 - 4);
+            UNIT_ASSERT_VALUES_EQUAL(CountSeries(counters.Regular), 3 * 16);
+            UNIT_ASSERT_VALUES_EQUAL(CountSeries(counters.Extended), 4 * 12 + (Extended ? 7 * 2 : 0));
         }
 
         Y_UNIT_TEST(OutOfSpaceResponsesCountTheirSpaceColor) {
@@ -311,7 +311,7 @@ namespace {
             TSyncerGroup syncer(counters, "subsystem", "syncer");
             TSkeletonOverloadGroup overload(counters, "subsystem", "emergency");
             TCostTrackerGroup cost(counters.Regular, "subsystem", "advancedCost");
-            TDefragGroup defrag(counters.Extended, "subsystem", "defrag");
+            TDefragGroup defrag(counters, "subsystem", "defrag");
             const TString exported = Export(counters.Regular);
             for (const auto* name : {"HugeCanBeFreedChunks", "ReplUnreplicatedVDisks", "ReplMadeNoProgress",
                     "ReplTotalBlobsWithProblems", "SyncerUnsyncedDisks", "FreshSatisfactionRankPercent",

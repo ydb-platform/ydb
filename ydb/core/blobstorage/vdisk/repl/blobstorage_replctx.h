@@ -46,7 +46,7 @@ namespace NKikimr {
             , HullDs(std::move(hullDs))
             , GInfo(std::move(info))
             , SkeletonId(skeletonId)
-            , MonGroup(VCtx->GetCounterGroups(), "subsystem", "repl")
+            , MonGroup(VCtx->VDiskCounters, "subsystem", "repl")
             , VDiskCfg(std::move(vdiskCfg))
             , PDiskWriteBytes(std::move(pdiskWriteBytes))
             , PausedAtStart(pausedAtStart)

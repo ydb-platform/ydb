@@ -229,7 +229,7 @@ namespace NKikimr {
             , VCtx(std::move(vctx))
             , PDiskCtx(pdiskCtx)
             , DskTrackerInterval(dskTrackerInterval)
-            , MonGroup(VCtx->GetCounterGroups(), "subsystem", "outofspace")
+            , MonGroup(VCtx->VDiskCounters, "subsystem", "outofspace")
         {}
     };
 

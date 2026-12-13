@@ -687,8 +687,8 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
         , LoggerId(loggerId)
         , LogCutterId(logCutterId)
         , LocalRecoveryInfoDbg(localRecoveryInfoDbg)
-        , LsmHullGroup(VCtx->VDiskCounters, "subsystem", "lsmhull")
-        , DskOutOfSpaceGroup(VCtx->GetCounterGroups(), "subsystem", "outofspace")
+        , LsmHullGroup(VCtx->VDiskCounters.Regular, "subsystem", "lsmhull")
+        , DskOutOfSpaceGroup(VCtx->VDiskCounters, "subsystem", "outofspace")
         , IsReadOnlyVDisk(isReadOnlyVDisk)
     {}
 

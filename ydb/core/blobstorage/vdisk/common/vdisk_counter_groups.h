@@ -11,7 +11,12 @@ namespace NKikimr::NMonGroup {
         NMonitoring::TDynamicCounterPtr Extended;
 
         TCounterGroups GetSubgroup(const TString& name, const TString& value) const {
-            return {Regular->GetSubgroup(name, value), Extended->GetSubgroup(name, value)};
+            auto regular = Regular->GetSubgroup(name, value);
+            return {regular, Regular == Extended ? regular : Extended->GetSubgroup(name, value)};
+        }
+
+        TCounterGroups ExtendedOnly() const {
+            return {Extended, Extended};
         }
     };
 

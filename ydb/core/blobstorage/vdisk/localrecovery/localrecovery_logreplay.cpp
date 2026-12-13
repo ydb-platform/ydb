@@ -23,7 +23,7 @@ namespace NKikimr {
 
     TLocalRecoveryContext::TLocalRecoveryContext(TIntrusivePtr<TVDiskContext> vctx)
         : VCtx(std::move(vctx))
-        , MonGroup(VCtx->GetCounterGroups(), "subsystem", "localdbrecovery")
+        , MonGroup(VCtx->VDiskCounters, "subsystem", "localdbrecovery")
         , RecovInfo(MakeIntrusive<TLocalRecoveryInfo>(MonGroup))
     {}
 

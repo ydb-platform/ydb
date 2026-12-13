@@ -58,38 +58,37 @@ public:                                                                         
     name##_ = GroupCounters->GetCounter(#name, derivative,                                  \
         NMonitoring::TCountableBase::EVisibility::Private)
 
-#define COUNTER_INIT_EXTENDED(group, name, derivative)                                      \
-    name##_ = group->GetCounter(#name, derivative, GetVDiskCounterVisibility())
-
 #define COUNTER_INIT_IF_EXTENDED(name, derivative)                                          \
-    COUNTER_INIT_EXTENDED(ExtendedGroupCounters, name, derivative)
+    name##_ = ExtendedGroupCounters->GetCounter(#name, derivative,                          \
+        GetVDiskCounterVisibility())
 
 // COUNTER_DEF with COUNTER_INIT_IF_EXTENDED visibility that registers the counter on its first access, so a VDisk that
 // never writes it exports nothing. The accessor is not thread-safe: use it for counters of a single actor.
 #define COUNTER_DEF_LAZY_IF_EXTENDED(name, derivative)                                      \
 protected:                                                                                  \
-    ::NMonitoring::TDynamicCounters::TCounterPtr name##_;                                     \
+    ::NMonitoring::TDynamicCounters::TCounterPtr name##_;                                   \
 public:                                                                                     \
     NMonitoring::TDeprecatedCounter &name() {                                               \
         if (!name##_) {                                                                     \
-            name##_ = ExtendedGroupCounters->GetCounter(#name, derivative, GetVDiskCounterVisibility()); \
+            COUNTER_INIT_IF_EXTENDED(name, derivative);                                     \
         }                                                                                   \
         return *name##_;                                                                    \
     }
 
-#define GROUP_CONSTRUCTOR_IMPL(group, countersType)                                         \
+#define GROUP_CONSTRUCTOR_IMPL(group, countersType, roots)                                  \
     group(const countersType& counters, const TString& name, const TString& value)          \
-    : TBase(counters, name, value) {                                                        \
+    : TBase(roots, name, value) {                                                           \
         InitCounters();                                                                     \
     }                                                                                       \
     group(const countersType& counters)                                                     \
-    : TBase(counters) {                                                                     \
+    : TBase(roots) {                                                                        \
         InitCounters();                                                                     \
     }                                                                                       \
     void InitCounters()
 
-#define GROUP_CONSTRUCTOR(group) GROUP_CONSTRUCTOR_IMPL(group, NMonitoring::TDynamicCounterPtr)
-#define GROUP_CONSTRUCTOR_WITH_EXTENDED(group) GROUP_CONSTRUCTOR_IMPL(group, TCounterGroups)
+#define GROUP_CONSTRUCTOR(group) GROUP_CONSTRUCTOR_IMPL(group, NMonitoring::TDynamicCounterPtr, counters)
+#define GROUP_CONSTRUCTOR_WITH_EXTENDED(group) GROUP_CONSTRUCTOR_IMPL(group, TCounterGroups, counters)
+#define GROUP_CONSTRUCTOR_EXTENDED_ONLY(group) GROUP_CONSTRUCTOR_IMPL(group, TCounterGroups, counters.ExtendedOnly())
 
 
         ///////////////////////////////////////////////////////////////////////////////////
@@ -402,11 +401,10 @@ public:                                                                         
         ///////////////////////////////////////////////////////////////////////////////////
         class TInterfaceGroup : public TBase {
         public:
-            // Built with the extended root only: use COUNTER_INIT_EXTENDED(GroupCounters, ...), not COUNTER_INIT_IF_EXTENDED.
-            GROUP_CONSTRUCTOR(TInterfaceGroup)
+            GROUP_CONSTRUCTOR_EXTENDED_ONLY(TInterfaceGroup)
             {
-                COUNTER_INIT_EXTENDED(GroupCounters, PutTotalBytes, true);
-                COUNTER_INIT_EXTENDED(GroupCounters, GetTotalBytes, true);
+                COUNTER_INIT_IF_EXTENDED(PutTotalBytes, true);
+                COUNTER_INIT_IF_EXTENDED(GetTotalBytes, true);
             }
 
             COUNTER_DEF(PutTotalBytes);
@@ -418,17 +416,16 @@ public:                                                                         
         ///////////////////////////////////////////////////////////////////////////////////
         class TSyncLogIFaceGroup : public TBase {
         public:
-            // Built with the extended root only: use COUNTER_INIT_EXTENDED(GroupCounters, ...), not COUNTER_INIT_IF_EXTENDED.
-            GROUP_CONSTRUCTOR(TSyncLogIFaceGroup)
+            GROUP_CONSTRUCTOR_EXTENDED_ONLY(TSyncLogIFaceGroup)
             {
-                COUNTER_INIT_EXTENDED(GroupCounters, SyncPutMsgs, true);
-                COUNTER_INIT_EXTENDED(GroupCounters, SyncPutSstMsgs, true);
-                COUNTER_INIT_EXTENDED(GroupCounters, SyncReadMsgs, true);
-                COUNTER_INIT_EXTENDED(GroupCounters, SyncReadResMsgs, true);
-                COUNTER_INIT_EXTENDED(GroupCounters, LocalSyncMsgs, true);
-                COUNTER_INIT_EXTENDED(GroupCounters, LocalSyncResMsgs, true);
-                COUNTER_INIT_EXTENDED(GroupCounters, SyncLogGetSnapshot, true);
-                COUNTER_INIT_EXTENDED(GroupCounters, SyncLogLocalStatus, true);
+                COUNTER_INIT_IF_EXTENDED(SyncPutMsgs, true);
+                COUNTER_INIT_IF_EXTENDED(SyncPutSstMsgs, true);
+                COUNTER_INIT_IF_EXTENDED(SyncReadMsgs, true);
+                COUNTER_INIT_IF_EXTENDED(SyncReadResMsgs, true);
+                COUNTER_INIT_IF_EXTENDED(LocalSyncMsgs, true);
+                COUNTER_INIT_IF_EXTENDED(LocalSyncResMsgs, true);
+                COUNTER_INIT_IF_EXTENDED(SyncLogGetSnapshot, true);
+                COUNTER_INIT_IF_EXTENDED(SyncLogLocalStatus, true);
             }
 
             COUNTER_DEF(SyncPutMsgs);
@@ -446,17 +443,16 @@ public:                                                                         
         ///////////////////////////////////////////////////////////////////////////////////
         class TSyncLogCountersGroup : public TBase {
         public:
-            // Built with the extended root only: use COUNTER_INIT_EXTENDED(GroupCounters, ...), not COUNTER_INIT_IF_EXTENDED.
-            GROUP_CONSTRUCTOR(TSyncLogCountersGroup)
+            GROUP_CONSTRUCTOR_EXTENDED_ONLY(TSyncLogCountersGroup)
             {
-                COUNTER_INIT_EXTENDED(GroupCounters, VDiskCheckFailed, true);
-                COUNTER_INIT_EXTENDED(GroupCounters, UnequalGuid, true);
-                COUNTER_INIT_EXTENDED(GroupCounters, DiskLocked, true);
-                COUNTER_INIT_EXTENDED(GroupCounters, ReplyError, true);
-                COUNTER_INIT_EXTENDED(GroupCounters, FullRecovery, true);
-                COUNTER_INIT_EXTENDED(GroupCounters, NormalSync, true);
-                COUNTER_INIT_EXTENDED(GroupCounters, ReadsFromDisk, true);
-                COUNTER_INIT_EXTENDED(GroupCounters, ReadsFromDiskBytes, true);
+                COUNTER_INIT_IF_EXTENDED(VDiskCheckFailed, true);
+                COUNTER_INIT_IF_EXTENDED(UnequalGuid, true);
+                COUNTER_INIT_IF_EXTENDED(DiskLocked, true);
+                COUNTER_INIT_IF_EXTENDED(ReplyError, true);
+                COUNTER_INIT_IF_EXTENDED(FullRecovery, true);
+                COUNTER_INIT_IF_EXTENDED(NormalSync, true);
+                COUNTER_INIT_IF_EXTENDED(ReadsFromDisk, true);
+                COUNTER_INIT_IF_EXTENDED(ReadsFromDiskBytes, true);
             }
 
             // status of read request:
@@ -727,12 +723,11 @@ public:                                                                         
         ///////////////////////////////////////////////////////////////////////////////////
         class TDefragGroup : public TBase {
         public:
-            // Built with the extended root only: use COUNTER_INIT_EXTENDED(GroupCounters, ...), not COUNTER_INIT_IF_EXTENDED.
-            GROUP_CONSTRUCTOR(TDefragGroup)
+            GROUP_CONSTRUCTOR_EXTENDED_ONLY(TDefragGroup)
             {
-                COUNTER_INIT_EXTENDED(GroupCounters, DefragBytesRewritten, true);
-                COUNTER_INIT_EXTENDED(GroupCounters, DefragThreshold, false);
-                COUNTER_INIT_EXTENDED(GroupCounters, SpaceInHugeChunksCouldBeFreedViaCompaction, false);
+                COUNTER_INIT_IF_EXTENDED(DefragBytesRewritten, true);
+                COUNTER_INIT_IF_EXTENDED(DefragThreshold, false);
+                COUNTER_INIT_IF_EXTENDED(SpaceInHugeChunksCouldBeFreedViaCompaction, false);
             }
 
             COUNTER_DEF(DefragBytesRewritten);

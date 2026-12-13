@@ -41,8 +41,7 @@ namespace NKikimr {
         // ActorId of the main VDisk actor (currently ActorId of SkeletonFront)
         const TActorId VDiskActorId;
         const std::shared_ptr<TBlobStorageGroupInfo::TTopology> Top;
-        const TIntrusivePtr<::NMonitoring::TDynamicCounters> VDiskCounters;
-        const TIntrusivePtr<::NMonitoring::TDynamicCounters> VDiskExtendedCounters;
+        const NMonGroup::TCounterGroups VDiskCounters;
         const TIntrusivePtr<::NMonitoring::TDynamicCounters> VDiskSpaceReportCounters;
         const TIntrusivePtr<::NMonitoring::TDynamicCounters> VDiskMemCounters;
         // latency histograms
@@ -108,10 +107,6 @@ namespace NKikimr {
                 TReplQuoter::TPtr replNodeResponseQuoter = nullptr,
                 TIntrusivePtr<::NMonitoring::TDynamicCounters> vdiskSpaceReportCounters = nullptr,
                 TIntrusivePtr<::NMonitoring::TDynamicCounters> vdiskExtendedCounters = MakeIntrusive<NMonitoring::TDynamicCounters>());
-
-        NMonGroup::TCounterGroups GetCounterGroups() const {
-            return {VDiskCounters, VDiskExtendedCounters};
-        }
 
         // The function checks response from PDisk. Normally, it's OK.
         // Other alternatives are: 1) shutdown; 2) FAIL

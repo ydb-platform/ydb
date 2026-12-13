@@ -8,7 +8,7 @@ namespace NKikimr {
                 NPDisk::EDeviceType type)
         {
             // Background handle classes live entirely on the extended root.
-            const NMonGroup::TCounterGroups asyncGroups{counters.Extended, counters.Extended};
+            const auto asyncGroups = counters.ExtendedOnly();
             for (const auto& item : {
                     std::make_pair(&VGetFastLatencyHistogram,      "GetFast"     ),
                     std::make_pair(&VPutTabletLogLatencyHistogram, "PutTabletLog"),

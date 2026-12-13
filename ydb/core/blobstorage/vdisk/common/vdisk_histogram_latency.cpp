@@ -1,5 +1,4 @@
 #include "vdisk_histogram_latency.h"
-#include "vdisk_counter_groups.h"
 #include "vdisk_mongroups.h"
 
 #include <ydb/core/blobstorage/base/common_latency_hist_bounds.h>
@@ -25,17 +24,17 @@ namespace NKikimr {
             ThroughputBytes = group.Regular->GetCounter("requestBytes", true);
 
             // Set up Histo
-            const auto histoGroup = group.GetSubgroup("subsystem", "latency_histo");
+            const auto [histoGroup, extendedHistoGroup] = group.GetSubgroup("subsystem", "latency_histo");
 
             auto h = NMonitoring::ExplicitHistogram(std::move(bounds));
-            Histo = histoGroup.Regular->GetHistogram("LatencyMs", std::move(h));
-            LatencyUsMax.Init(histoGroup.Regular->GetCounter("LatencyUsMax", false));
-            LatencyUsCompletedSum = histoGroup.Extended->GetCounter("LatencyUsCompletedSum", true,
+            Histo = histoGroup->GetHistogram("LatencyMs", std::move(h));
+            LatencyUsMax.Init(histoGroup->GetCounter("LatencyUsMax", false));
+            LatencyUsCompletedSum = extendedHistoGroup->GetCounter("LatencyUsCompletedSum", true,
                 NMonGroup::GetVDiskCounterVisibility());
-            LatencyCompletedCount = histoGroup.Extended->GetCounter("LatencyCompletedCount", true,
+            LatencyCompletedCount = extendedHistoGroup->GetCounter("LatencyCompletedCount", true,
                 NMonGroup::GetVDiskCounterVisibility());
-            InFlightLatencyUsSum = histoGroup.Regular->GetCounter("InFlightLatencyUsSum", false);
-            InFlightCount = histoGroup.Regular->GetCounter("InFlightCount", false);
+            InFlightLatencyUsSum = histoGroup->GetCounter("InFlightLatencyUsSum", false);
+            InFlightCount = histoGroup->GetCounter("InFlightCount", false);
         }
 
         void TLtcHisto::Collect(TDuration d, ui64 size) {

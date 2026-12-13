@@ -1472,7 +1472,6 @@ public:
              TTabletTypes::BlobDepot,
              TTabletTypes::ColumnShard,
              TTabletTypes::FileStore,
-             TTabletTypes::BlockStoreVolume,
         }) {
             const TVector<i64>& allowedMetrics = Self->GetTabletTypeAllowedMetricIds(tabletType);
             out << "<tr>"

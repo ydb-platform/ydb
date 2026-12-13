@@ -78,8 +78,7 @@ namespace NKikimr::NSqsTopic::V1 {
                         if (dlqUrl->Database != database) {
                             return std::unexpected(TString::Join("DLQ database '", dlqUrl->Database, "' does not match queue database '", database, "'"));
                         }
-                        result.CompareDlqByPath = HasAppData() && AppData()->FeatureFlags.GetEnableRelativePaths();
-                        result.DeadLetterQueue = std::move(dlqUrl->TopicPath);
+                        result.DeadLetterQueue = dlqUrl->TopicPath;
                     }
                 } catch (...) {
                     return std::unexpected("Failed to parse RedrivePolicy");
@@ -186,13 +185,11 @@ namespace NKikimr::NSqsTopic::V1 {
         }
 
         if (newConfig.DeadLetterQueue.Defined()) {
-            const auto& storedPath = existingConsumer.GetDeadLetterQueue();
-            const auto& requestedPath = *newConfig.DeadLetterQueue;
-            const auto& database = existingConfig.GetYdbDatabasePath();
-            const bool sameTarget = newConfig.CompareDlqByPath
-                ? NPQ::NormalizeDlqTopicPath(storedPath, database) == NPQ::NormalizeDlqTopicPath(requestedPath, database)
-                : storedPath == requestedPath;
-            if (!sameTarget) {
+            const auto dlqPath = [&](const TString& path) {
+                return HasAppData() && AppData()->FeatureFlags.GetEnableRelativePaths()
+                    ? NPQ::NormalizeDlqTopicPath(path, existingConfig.GetYdbDatabasePath()) : path;
+            };
+            if (dlqPath(existingConsumer.GetDeadLetterQueue()) != dlqPath(*newConfig.DeadLetterQueue)) {
                 return std::unexpected(TStringBuilder()
                     << "DeadLetterQueue mismatch: new value is '" << *newConfig.DeadLetterQueue
                     << "', existing value is '" << existingConsumer.GetDeadLetterQueue() << "'");

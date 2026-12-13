@@ -6,7 +6,6 @@
 #include "utils.h"
 
 #include <ydb/core/base/appdata.h>
-#include <ydb/core/base/path.h>
 #include <ydb/core/http_proxy/events.h>
 #include <ydb/core/persqueue/public/utils.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
@@ -85,19 +84,6 @@ namespace NKikimr::NSqsTopic::V1 {
     template <class TProtoRequest>
     static std::expected<TRichQueueUrl, TString> ParseQueueUrlFromRequest(NKikimr::NGRpcService::IRequestOpCtx* request) {
         return ParseQueueUrl(GetRequest<TProtoRequest>(request).queue_url());
-    }
-
-    static TString RedriveArnPath(const TString& stored, const TString& database) {
-        TStringBuf relative(stored);
-        if (!AppData()->FeatureFlags.GetEnableRelativePaths() || !relative.SkipPrefix(database + "/")) {
-            return stored;
-        }
-        if (AppData()->PQConfig.GetTopicsAreFirstClassCitizen() &&
-            (!stored.StartsWith('/') || NPQ::NormalizeDlqTopicPath(TString(relative), database) != NPQ::NormalizeDlqTopicPath(stored, database)))
-        {
-            return stored;
-        }
-        return TString(relative);
     }
 
     class TGetQueueAttributesActor
@@ -213,14 +199,6 @@ namespace NKikimr::NSqsTopic::V1 {
                 {"path", FullTopicPath_});
             PQGroup = topicInfo.Info->Description;
             SelfInfo = topicInfo.Self->Info;
-            if (HasAttribute("QueueArn") && AppData()->FeatureFlags.GetEnableRelativePaths() &&
-                AppData()->PQConfig.GetTopicsAreFirstClassCitizen()) {
-                // The queue URL was used for lookup, but a /v1 redrive ARN uses the legacy DLQ decoder.
-                const auto path = topicInfo.CdcStream ? TString(ExtractParent(topicInfo.RealPath)) : topicInfo.RealPath;
-                if (NPQ::NormalizeDlqTopicPath(QueueUrl_->TopicPath, QueueUrl_->Database) != path) {
-                    QueueUrl_->TopicPath = path;
-                }
-            }
             ConsumerConfig = GetConsumerConfig(PQGroup.GetPQTabletConfig(), QueueUrl_->Consumer, ActorContext());
             if (!ConsumerConfig && QueueUrl_->Consumer != GetDefaultSqsConsumerName()) {
                 return ReplyWithError(MakeError(NKikimr::NSQS::NErrors::NON_EXISTENT_QUEUE, std::format("The specified queue doesn't exist (consumer: \"{}\")", QueueUrl_->Consumer.c_str())));
@@ -324,9 +302,18 @@ namespace NKikimr::NSqsTopic::V1 {
                 if (HasDlq()) {
                     redrivePolicy["maxReceiveCount"] = ConsumerConfig->GetMaxProcessingAttempts();
                     if (const TString& dlq = ConsumerConfig->GetDeadLetterQueue(); !dlq.empty()) {
+                        const TString databasePrefix = QueueUrl_->Database + "/";
+                        TString name = dlq;
+                        if (AppData()->FeatureFlags.GetEnableRelativePaths() && dlq.StartsWith(databasePrefix)) {
+                            const TString relative = dlq.substr(databasePrefix.size());
+                            if (!AppData()->PQConfig.GetTopicsAreFirstClassCitizen() ||
+                                NPQ::NormalizeDlqTopicPath(relative, QueueUrl_->Database) == NPQ::NormalizeDlqTopicPath(dlq, QueueUrl_->Database)) {
+                                name = relative;
+                            }
+                        }
                         TRichQueueUrl dlqUrl{
                             .Database = QueueUrl_->Database,
-                            .TopicPath = RedriveArnPath(dlq, QueueUrl_->Database),
+                            .TopicPath = std::move(name),
                             .Consumer = QueueUrl_->Consumer,
                             .Fifo = QueueUrl_->Fifo,
                         };

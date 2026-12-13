@@ -222,8 +222,6 @@ private:
     ui64 Cookie;
 
     NPersQueue::TTopicsListController TopicsController;
-    TMaybe<TString> EffectiveDatabase;
-    bool ResolveWriterDatabaseFromTopic = false;
     NPersQueue::TDiscoveryConverterPtr DiscoveryConverter;
     NPersQueue::TTopicConverterPtr FullConverter;
     ui32 Partition;

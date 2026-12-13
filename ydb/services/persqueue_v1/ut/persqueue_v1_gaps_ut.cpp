@@ -2,9 +2,7 @@
 #include <ydb/public/api/grpc/draft/ydb_persqueue_v1.grpc.pb.h>
 #include <ydb/public/api/grpc/ydb_topic_v1.grpc.pb.h>
 #include <ydb/public/api/protos/persqueue_error_codes_v1.pb.h>
-#include <ydb/public/api/protos/ydb_cms.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/resources/ydb_resources.h>
-#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 #include <ydb/public/sdk/cpp/src/client/persqueue_public/ut/ut_utils/data_plane_helpers.h>
 #include <ydb/public/sdk/cpp/src/client/persqueue_public/ut/ut_utils/test_server.h>
 #include <ydb/services/persqueue_v1/ut/test_utils.h>
@@ -216,18 +214,6 @@ Ydb::Topic::StreamWriteMessage::FromServer InitStreamWrite(
     UNIT_ASSERT(stream.Write(req));
     UNIT_ASSERT(stream.Read(&resp));
     return resp;
-}
-
-Ydb::Topic::StreamWriteMessage::FromClient MakeStreamWriteRequest(i64 seqNo, const TString& data) {
-    Ydb::Topic::StreamWriteMessage::FromClient req;
-    auto* write = req.mutable_write_request();
-    write->set_codec(Ydb::Topic::CODEC_RAW);
-    auto* message = write->add_messages();
-    message->set_seq_no(seqNo);
-    message->mutable_created_at()->set_seconds(TInstant::Now().Seconds());
-    message->set_data(data);
-    message->set_uncompressed_size(data.size());
-    return req;
 }
 
 Ydb::StatusIds::StatusCode CallUnaryStatus(
@@ -475,179 +461,6 @@ Y_UNIT_TEST(UnaryRpcsRejectEmptyAndMissingDatabase) {
                 database);
             UNIT_ASSERT_VALUES_EQUAL(status, Ydb::StatusIds::BAD_REQUEST);
         }
-    }
-}
-
-Y_UNIT_TEST(StreamWriteResolvesRelativeTopicAgainstStaticRootWithoutDatabase) {
-    auto settings = PQSettings();
-    settings.PQConfig.SetTopicsAreFirstClassCitizen(true);
-    settings.FeatureFlags.SetForbidRequestsToStaticNodesWithoutDatabase(false);
-    settings.FeatureFlags.SetEnableRelativePaths(false);
-    auto* mapping = settings.AppConfig->MutableResourcePathPrefixMapping();
-    auto* topLevelAlias = mapping->AddRules();
-    topLevelAlias->SetSrc("/legacy");
-    topLevelAlias->SetDst("/Root/PQ");
-    auto* domainAlias = mapping->AddRules();
-    domainAlias->SetSrc("/Root/local");
-    domainAlias->SetDst("/Root/PQ");
-    NPersQueue::TTestServer server(settings);
-    server.AnnoyingClient->CreateTopicNoLegacy("/Root/PQ/events", 1);
-    server.AnnoyingClient->TestMkDir("/Root", "Root");
-    server.AnnoyingClient->TestMkDir("/Root/Root", "PQ");
-    server.AnnoyingClient->CreateTopicNoLegacy("/Root/Root/PQ/events", 1);
-    server.AnnoyingClient->TestMkDir("/Root", "Root2");
-    server.AnnoyingClient->CreateTopicNoLegacy("/Root/Root2/events", 1);
-    server.AnnoyingClient->TestMkDir("/Root", "legacy");
-    server.AnnoyingClient->CreateTopicNoLegacy("/Root/legacy/events", 1);
-    auto stub = MakeTopicStub(server);
-
-    ui32 producer = 0;
-    auto writeAtOffset = [&](const TString& path, const TMaybe<TString>& database, i64 offset) {
-        auto session = TStreamWriteSession::Open(*stub, database, /*withAuthTicket=*/true);
-        auto resp = InitStreamWrite(*session->Stream, path, "producer-" + ToString(++producer));
-        UNIT_ASSERT_VALUES_EQUAL_C(resp.status(), Ydb::StatusIds::SUCCESS, path << ": " << resp);
-        UNIT_ASSERT_C(resp.has_init_response(), resp);
-
-        UNIT_ASSERT(session->Stream->Write(MakeStreamWriteRequest(1, "data")));
-        UNIT_ASSERT(session->Stream->Read(&resp));
-        UNIT_ASSERT_VALUES_EQUAL_C(resp.status(), Ydb::StatusIds::SUCCESS, resp);
-        UNIT_ASSERT_VALUES_EQUAL_C(resp.write_response().acks_size(), 1, resp);
-        UNIT_ASSERT_C(resp.write_response().acks(0).has_written(), resp);
-        UNIT_ASSERT_VALUES_EQUAL_C(resp.write_response().acks(0).written().offset(), offset, path);
-    };
-
-    // Both destinations exist; the persisted offsets distinguish them even if both writes succeed.
-    writeAtOffset("Root/PQ/events", Nothing(), 0);
-    server.GetRuntime()->GetAppData().FeatureFlags.SetEnableRelativePaths(true);
-    writeAtOffset("Root/PQ/events", Nothing(), 1);
-    writeAtOffset("PQ/events", Nothing(), 2);
-    writeAtOffset("Root2/events", Nothing(), 0);
-    writeAtOffset("/Root/Root/PQ/events", TString("/Root"), 0);
-    writeAtOffset("Root/PQ/events", TString("/Root"), 1);
-    writeAtOffset("Root/PQ/events", TString(), 3);
-    writeAtOffset("PQ/events", TString(), 4);
-    writeAtOffset("./Root/PQ/events", Nothing(), 5);
-    writeAtOffset("legacy/events", Nothing(), 6);
-    writeAtOffset("local/events", Nothing(), 7);
-    writeAtOffset("/Root/legacy/events", Nothing(), 0);
-    writeAtOffset("legacy/events", TString(), 8);
-}
-
-Y_UNIT_TEST(StreamWriteLooksUpColdTopicsInConfiguredDomain) {
-    auto settings = PQSettings();
-    settings.SetDomainName("Tenant").SetNodeCount(1);
-    settings.PQConfig.SetTopicsAreFirstClassCitizen(true);
-    settings.FeatureFlags.SetForbidRequestsToStaticNodesWithoutDatabase(false);
-    settings.FeatureFlags.SetEnableRelativePaths(true);
-    NPersQueue::TTestServer server(settings, /*start=*/false);
-    server.StartServer(/*doClientInit=*/false, TString("/Tenant"));
-    server.AnnoyingClient->InitRootScheme();
-    server.AnnoyingClient->SetNoConfigMode();
-    server.AnnoyingClient->CreateTopicNoLegacy("/Tenant/events", 1);
-    server.AnnoyingClient->CreateTopicNoLegacy("/Tenant/Tenant", 1);
-    auto stub = MakeTopicStub(server);
-
-    // Neither topic has been opened through the Topic metacache yet.
-    auto session = TStreamWriteSession::Open(*stub, Nothing(), /*withAuthTicket=*/true);
-    auto resp = InitStreamWrite(*session->Stream, "events", "producer");
-    UNIT_ASSERT_VALUES_EQUAL_C(resp.status(), Ydb::StatusIds::SUCCESS, resp);
-    UNIT_ASSERT_C(resp.has_init_response(), resp);
-
-    session = TStreamWriteSession::Open(*stub, TString(), /*withAuthTicket=*/true);
-    resp = InitStreamWrite(*session->Stream, "Tenant", "producer");
-    UNIT_ASSERT_VALUES_EQUAL_C(resp.status(), Ydb::StatusIds::SUCCESS, resp);
-    UNIT_ASSERT_C(resp.has_init_response(), resp);
-}
-
-Y_UNIT_TEST(StreamWriteWithoutDatabaseHonorsTransactionRollback) {
-    auto settings = PQSettings();
-    settings.PQConfig.SetTopicsAreFirstClassCitizen(true);
-    settings.FeatureFlags.SetForbidRequestsToStaticNodesWithoutDatabase(false);
-    settings.FeatureFlags.SetEnableRelativePaths(true);
-    NPersQueue::TTestServer server(settings);
-    server.AnnoyingClient->CreateTopicNoLegacy("/Root/PQ/events", 1);
-    auto stub = MakeTopicStub(server);
-
-    NYdb::TDriver driver(NYdb::TDriverConfig()
-        .SetEndpoint("localhost:" + ToString(server.GrpcPort))
-        .SetDatabase("/Root")
-        .SetAuthToken("root@builtin"));
-    NYdb::NTable::TTableClient tableClient(driver);
-    auto sessionResult = tableClient.CreateSession().GetValueSync();
-    UNIT_ASSERT_C(sessionResult.IsSuccess(), sessionResult.GetIssues().ToString());
-    auto tableSession = sessionResult.GetSession();
-    auto txResult = tableSession.BeginTransaction(NYdb::NTable::TTxSettings::SerializableRW()).GetValueSync();
-    UNIT_ASSERT_C(txResult.IsSuccess(), txResult.GetIssues().ToString());
-    auto tx = txResult.GetTransaction();
-
-    auto session = TStreamWriteSession::Open(*stub, Nothing(), /*withAuthTicket=*/true);
-    auto resp = InitStreamWrite(*session->Stream, "PQ/events", "producer");
-    UNIT_ASSERT_VALUES_EQUAL_C(resp.status(), Ydb::StatusIds::SUCCESS, resp);
-    UNIT_ASSERT_C(resp.has_init_response(), resp);
-
-    auto req = MakeStreamWriteRequest(1, "rolled back");
-    auto* identity = req.mutable_write_request()->mutable_tx();
-    identity->set_session(TString{tableSession.GetId()});
-    identity->set_id(TString{tx.GetId()});
-    UNIT_ASSERT(session->Stream->Write(req));
-    UNIT_ASSERT(session->Stream->Read(&resp));
-    UNIT_ASSERT_VALUES_EQUAL_C(resp.status(), Ydb::StatusIds::SUCCESS, resp);
-    UNIT_ASSERT_VALUES_EQUAL_C(resp.write_response().acks_size(), 1, resp);
-    UNIT_ASSERT_C(resp.write_response().acks(0).has_written_in_tx(), resp);
-
-    auto rollback = tx.Rollback().GetValueSync();
-    UNIT_ASSERT_C(rollback.IsSuccess(), rollback.GetIssues().ToString());
-
-    UNIT_ASSERT(session->Stream->Write(MakeStreamWriteRequest(2, "committed")));
-    UNIT_ASSERT(session->Stream->Read(&resp));
-    UNIT_ASSERT_VALUES_EQUAL_C(resp.status(), Ydb::StatusIds::SUCCESS, resp);
-    UNIT_ASSERT_VALUES_EQUAL_C(resp.write_response().acks_size(), 1, resp);
-    UNIT_ASSERT_C(resp.write_response().acks(0).has_written(), resp);
-    UNIT_ASSERT_VALUES_EQUAL(resp.write_response().acks(0).written().offset(), 0);
-}
-
-Y_UNIT_TEST(StreamWriteWithEmptyDatabaseResolvesAbsoluteTenantTopic) {
-    const TString database = "/Root/Tenant";
-    TPortManager ports;
-    const ui16 grpcPort = ports.GetPort();
-    auto settings = PQSettings(ports.GetPort(), 1);
-    settings.SetGrpcPort(grpcPort).SetDynamicNodeCount(1).AddStoragePoolType(database);
-    for (auto& profile : *settings.PQConfig.MutableChannelProfiles()) {
-        profile.SetPoolKind(database);
-    }
-    settings.PQConfig.SetTopicsAreFirstClassCitizen(true);
-    settings.FeatureFlags.SetForbidRequestsToStaticNodesWithoutDatabase(false);
-    settings.FeatureFlags.SetEnableRelativePaths(true);
-    auto server = MakeIntrusive<Tests::TServer>(settings);
-    server->EnableGRpc(grpcPort);
-    Tests::TClient client(settings);
-    client.InitRootScheme();
-
-    Tests::TTenants tenants(server);
-    Ydb::Cms::CreateDatabaseRequest tenant;
-    tenant.set_path(database);
-    auto* storage = tenant.mutable_resources()->add_storage_units();
-    storage->set_unit_kind(database);
-    storage->set_count(1);
-    tenants.CreateTenant(std::move(tenant));
-
-    auto stub = Ydb::Topic::V1::TopicService::NewStub(grpc::CreateChannel(
-        "localhost:" + ToString(grpcPort), grpc::InsecureChannelCredentials()));
-    const TString path = database + "/events";
-    grpc::ClientContext context;
-    FillDatabaseHeader(context, database, TString("root@builtin"));
-    Ydb::Topic::CreateTopicRequest create;
-    create.set_path(path);
-    create.mutable_partitioning_settings()->set_min_active_partitions(1);
-    Ydb::Topic::CreateTopicResponse created;
-    UNIT_ASSERT(stub->CreateTopic(&context, create, &created).ok());
-    UNIT_ASSERT_VALUES_EQUAL_C(created.operation().status(), Ydb::StatusIds::SUCCESS, created);
-
-    for (const auto& spelling : {path, path.substr(1)}) {
-        auto session = TStreamWriteSession::Open(*stub, TString(), /*withAuthTicket=*/true);
-        auto resp = InitStreamWrite(*session->Stream, spelling, "producer");
-        UNIT_ASSERT_VALUES_EQUAL_C(resp.status(), Ydb::StatusIds::SUCCESS, spelling << ": " << resp);
-        UNIT_ASSERT_C(resp.has_init_response(), resp);
     }
 }
 

@@ -19,8 +19,6 @@
 #include <ydb/core/persqueue/public/write_sessions_quoter/quoter.h>
 #include <ydb/core/base/feature_flags.h>
 #include <ydb/core/base/appdata.h>
-#include <ydb/core/base/domain.h>
-#include <ydb/core/base/path.h>
 #include <ydb/core/persqueue/deferred_publish/constants.h>
 #include <ydb/library/services/services.pb.h>
 #include <ydb/public/lib/deprecated/kicli/kicli.h>
@@ -424,31 +422,9 @@ void TWriteSessionActor<Protocol>::Handle(typename TEvWriteInit::TPtr& ev, const
         CloseSession("no topic in init request",  PersQueue::ErrorCode::BAD_REQUEST, ctx);
         return;
     }
-    const bool enableRelativePaths = Protocol == EProtocol::Topic && AppData(ctx)->FeatureFlags.GetEnableRelativePaths();
-    EffectiveDatabase = Request->GetDatabaseName();
     if constexpr (Protocol == EProtocol::Topic) {
         if (TopicsController.GetConverterFactory()->GetNoDCMode()) {
-            const bool useDefaultDatabase = enableRelativePaths && EffectiveDatabase.GetOrElse("").empty();
-            ResolveWriterDatabaseFromTopic = useDefaultDatabase && EffectiveDatabase.Defined();
-            const auto& domains = AppData(ctx)->DomainsInfo;
-            const auto* domain = useDefaultDatabase && domains ? domains->Domain.Get() : nullptr;
-            if (domain) {
-                EffectiveDatabase = "/" + domain->Name;
-            }
-            if (useDefaultDatabase && !topic_path.StartsWith('/')) {
-                auto parts = SplitPath(topic_path);
-                std::erase(parts, TString("."));
-                const TString logicalPath = "/" + JoinPath(parts);
-                topic_path = Request->NormalizePath(logicalPath);
-                // Preserve a top-level alias or an already domain-qualified path.
-                if (topic_path == logicalPath && domain &&
-                    (parts.size() < 2 || parts.front() != domain->Name)) {
-                    ResolveWriterDatabaseFromTopic = false;
-                    topic_path = Request->NormalizePath(*EffectiveDatabase + logicalPath);
-                }
-            } else {
-                topic_path = Request->NormalizePath(topic_path);
-            }
+            topic_path = Request->NormalizePath(topic_path);
             InitRequest.set_path(topic_path);
         }
     }
@@ -481,9 +457,8 @@ void TWriteSessionActor<Protocol>::Handle(typename TEvWriteInit::TPtr& ev, const
         }
     }
 
-    // Keep an explicitly empty lookup hint unless the domain was used as the path base.
-    DiscoveryConverter = TopicsController.GetWriteTopicConverter(
-        topic_path, ResolveWriterDatabaseFromTopic ? TString() : EffectiveDatabase.GetOrElse("/Root"), enableRelativePaths);
+    DiscoveryConverter = TopicsController.GetWriteTopicConverter(topic_path, Request->GetDatabaseName().GetOrElse("/Root"),
+        Protocol == EProtocol::Topic && AppData(ctx)->FeatureFlags.GetEnableRelativePaths());
     if (!DiscoveryConverter->IsValid()) {
         CloseSession(
                 TStringBuilder() << "topic " << topic_path << " could not be recognized: " << DiscoveryConverter->GetReason(),
@@ -667,9 +642,6 @@ void TWriteSessionActor<Protocol>::Handle(TEvDescribeTopicsResponse::TPtr& ev, c
     YDB_LOG_ENSURE(config.PartitionsSize() > 0);
     YDB_LOG_ENSURE(config.HasPQTabletConfig());
     InitialPQTabletConfig = config.GetPQTabletConfig();
-    if (ResolveWriterDatabaseFromTopic && State == ES_WAIT_SCHEME && !InitialPQTabletConfig.GetYdbDatabasePath().empty()) {
-        EffectiveDatabase = InitialPQTabletConfig.GetYdbDatabasePath();
-    }
     if (!DiscoveryConverter->IsValid()) {
         errorReason = Sprintf("Internal server error with topic '%s', Marker# PQ503", DiscoveryConverter->GetPrintableString().c_str());
         CloseSession(errorReason, PersQueue::ErrorCode::ERROR, ctx);
@@ -918,8 +890,8 @@ bool TWriteSessionActor<Protocol>::CreatePartitionWriterCache(const TActorContex
     if constexpr (Protocol == EProtocol::PQv1) {
         opts.WithTopicPath(InitRequest.topic());
     } else {
-        if (EffectiveDatabase) {
-            opts.WithDatabase(*EffectiveDatabase);
+        if (Request->GetDatabaseName()) {
+            opts.WithDatabase(*Request->GetDatabaseName());
         }
         opts.WithTopicPath(InitRequest.path());
         if (Request->GetSerializedToken()) {

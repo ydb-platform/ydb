@@ -3412,120 +3412,39 @@ Y_UNIT_TEST_SUITE(TestSqsTopicHttpProxy) {
     Y_UNIT_TEST_F(TestGetQueueAttributesAbsoluteDlq, TFixture) {
         auto driver = MakeDriver(*this);
         UNIT_ASSERT(CreateDlqTopic(driver));
-        for (const TString stored : {"/Root/DeadLetterQueue", "/DeadLetterQueue"}) {
-            ActorRuntime->GetAppData().FeatureFlags.SetEnableRelativePaths(false);
-            const TString topic = stored.StartsWith("/Root/") ? "inside" : "legacy";
-            NYdb::NTopic::TCreateTopicSettings settings;
-            auto& consumer = settings.BeginAddSharedConsumer("consumer");
+        NYdb::TClient schemeClient(*(KikimrServer->ServerSettings));
+        schemeClient.TestMkDir("/Root", "Root");
+        UNIT_ASSERT(CreateDlqTopic(driver, "/Root/Root/DeadLetterQueue"));
+
+        NYdb::NTopic::TCreateTopicSettings settings;
+        for (const TString& name : {TString("consumer"), TString("nested")}) {
+            auto& consumer = settings.BeginAddSharedConsumer(name);
             auto&& dlq = consumer.BeginDeadLetterPolicy();
             dlq.Enable();
             dlq.BeginCondition().MaxProcessingAttempts(5).EndCondition();
-            dlq.MoveAction(stored);
+            dlq.MoveAction(name == "consumer" ? "/Root/DeadLetterQueue" : "/Root/Root/DeadLetterQueue");
             dlq.EndDeadLetterPolicy();
             consumer.EndAddConsumer();
-            UNIT_ASSERT(CreateTopic(driver, topic, settings));
-            const auto url = GetPathFromQueueUrlMap(GetQueueUrl({{"QueueName", topic + "@consumer"}}));
-            for (bool enableRelativePaths : {false, true}) {
-                ActorRuntime->GetAppData().FeatureFlags.SetEnableRelativePaths(enableRelativePaths);
-                auto json = GetQueueAttributes({
-                    {"QueueUrl", url}, {"AttributeNames", NJson::TJsonArray{"RedrivePolicy"}},
-                });
-                NJson::TJsonValue policy;
-                UNIT_ASSERT(NJson::ReadJsonTree(json["Attributes"]["RedrivePolicy"].GetString(), &policy));
-                const TString wire = enableRelativePaths && stored == "/Root/DeadLetterQueue" ? "DeadLetterQueue" : stored;
-                UNIT_ASSERT_VALUES_EQUAL(policy["deadLetterTargetArn"].GetString(),
-                    TStringBuilder() << "yrn:yc:ymq:ru-central1::/v1/5//Root/" << wire.size() << "/" << wire << "/8/consumer");
-            }
         }
-    }
+        UNIT_ASSERT(CreateTopic(driver, "topic", settings));
 
-    Y_UNIT_TEST_F(TestRedrivePolicyPreservesLegacyAndIssuedTargets, TFixture) {
-        auto& flags = ActorRuntime->GetAppData().FeatureFlags;
-        flags.SetEnableRelativePaths(true);
-        NYdb::TClient schemeClient(*(KikimrServer->ServerSettings));
-        schemeClient.TestMkDir("/Root", "Root");
-        auto driver = MakeDriver(*this);
-        UNIT_ASSERT(CreateTopic(driver, "/Root/dlq", "consumer"));
-        UNIT_ASSERT(CreateTopic(driver, "/Root/Root/dlq", "consumer"));
-        auto topicClient = TTopicClient(driver);
-        const auto readStoredTarget = [&](const TString& topic) {
-            const auto result = topicClient.DescribeTopic(topic).GetValueSync();
-            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-            const auto description = result.GetTopicDescription();
-            UNIT_ASSERT_VALUES_EQUAL(description.GetConsumers().size(), 1);
-            return description.GetConsumers()[0].GetDeadLetterPolicy().GetDeadLetterQueue();
-        };
-
-        const TString legacyArn = "yrn:yc:ymq:ru-central1::/v1/5//Root/8/Root/dlq/8/consumer";
-        const TString absoluteArn = "yrn:yc:ymq:ru-central1::/v1/5//Root/9//Root/dlq/8/consumer";
-        const TString shortArn = "yrn:yc:ymq:ru-central1::/v1/5//Root/3/dlq/8/consumer";
-        const TString slashArn = "yrn:yc:ymq:ru-central1::/v1/5//Root/4//dlq/8/consumer";
-        const auto attributes = [](const TString& arn) {
-            return NJson::TJsonMap{{"RedrivePolicy", TStringBuilder()
-                << R"({"deadLetterTargetArn":")" << arn << R"(","maxReceiveCount":5})"}};
-        };
-        const auto create = [&](const TString& queue, const TString& arn, int expectedCode = 200) {
-            return CreateQueue({{"QueueName", queue}, {"Attributes", attributes(arn)}}, expectedCode);
-        };
-        const auto readTargetArn = [&](const TString& url) {
-            const auto json = GetQueueAttributes({
-                {"QueueUrl", url}, {"AttributeNames", NJson::TJsonArray{"RedrivePolicy"}},
+        const auto readTarget = [&](const TString& consumer) {
+            auto json = GetQueueAttributes({
+                {"QueueUrl", TStringBuilder() << "/v1/5//Root/5/topic/" << consumer.size() << "/" << consumer},
+                {"AttributeNames", NJson::TJsonArray{"RedrivePolicy"}},
             });
             NJson::TJsonValue policy;
             UNIT_ASSERT(NJson::ReadJsonTree(json["Attributes"]["RedrivePolicy"].GetString(), &policy));
             return policy["deadLetterTargetArn"].GetString();
         };
-        const auto queueArn = [&](const TString& queue) {
-            const auto url = GetPathFromQueueUrlMap(GetQueueUrl({{"QueueName", queue}}));
-            const auto json = GetQueueAttributes({{"QueueUrl", url}, {"AttributeNames", NJson::TJsonArray{"QueueArn"}}});
-            return GetByPath<TString>(json, "Attributes.QueueArn");
-        };
-
-        flags.SetEnableRelativePaths(false);
-        const auto legacyUrl = GetPathFromQueueUrlMap(create("legacy@consumer", legacyArn));
-        const auto beforeUpgrade = readTargetArn(legacyUrl);
-        UNIT_ASSERT_VALUES_EQUAL(beforeUpgrade, legacyArn);
-        const auto refreshed = queueArn("Root/dlq@consumer");
-        UNIT_ASSERT_VALUES_EQUAL(refreshed, legacyArn);
-        UNIT_ASSERT_VALUES_EQUAL(GetPathFromQueueUrlMap(create("legacy@consumer", refreshed)), legacyUrl);
-        UNIT_ASSERT_VALUES_EQUAL(GetPathFromQueueUrlMap(create("legacy@consumer", beforeUpgrade)), legacyUrl);
-        UNIT_ASSERT_VALUES_EQUAL(GetByPath<TString>(create("legacy@consumer", absoluteArn, 400), "__type"), "ValidationError");
-
-        flags.SetEnableRelativePaths(true);
-        const auto beforeRollback = readTargetArn(legacyUrl);
-        UNIT_ASSERT_VALUES_EQUAL(beforeRollback, legacyArn);
-        UNIT_ASSERT_VALUES_EQUAL(GetPathFromQueueUrlMap(create("legacy@consumer", beforeUpgrade)), legacyUrl);
-        UNIT_ASSERT_VALUES_EQUAL(queueArn("dlq@consumer"), shortArn);
-        UNIT_ASSERT_VALUES_EQUAL(GetPathFromQueueUrlMap(create("legacy@consumer", shortArn)), legacyUrl);
-        UNIT_ASSERT_VALUES_EQUAL(GetPathFromQueueUrlMap(create("legacy@consumer", absoluteArn)), legacyUrl);
-        SetQueueAttributes({{"QueueUrl", legacyUrl}, {"Attributes", attributes(beforeUpgrade)}});
-        UNIT_ASSERT_VALUES_EQUAL(readStoredTarget("legacy"), "Root/dlq");
-
-        const auto nestedArn = queueArn("Root/dlq@consumer");
-        UNIT_ASSERT_VALUES_EQUAL(nestedArn, "yrn:yc:ymq:ru-central1::/v1/5//Root/14//Root/Root/dlq/8/consumer");
-        const auto nestedUrl = GetPathFromQueueUrlMap(create("nested@consumer", nestedArn));
-        UNIT_ASSERT_VALUES_EQUAL(readStoredTarget("nested"), "/Root/Root/dlq");
-        const auto nestedReadback = readTargetArn(nestedUrl);
-        UNIT_ASSERT_VALUES_EQUAL(nestedReadback, nestedArn);
-        UNIT_ASSERT_VALUES_EQUAL(GetPathFromQueueUrlMap(create("nested@consumer", nestedReadback)), nestedUrl);
-        UNIT_ASSERT_VALUES_EQUAL(GetByPath<TString>(create("nested@consumer", legacyArn, 400), "__type"), "ValidationError");
-
-        const auto rollbackUrl = GetPathFromQueueUrlMap(create("rollback@consumer", shortArn));
-        UNIT_ASSERT_VALUES_EQUAL(GetPathFromQueueUrlMap(create("rollback@consumer", absoluteArn)), rollbackUrl);
-        const auto aliasUrl = GetPathFromQueueUrlMap(create("alias@consumer", slashArn));
-        const auto aliasReadback = readTargetArn(aliasUrl);
-        UNIT_ASSERT_VALUES_EQUAL(aliasReadback, slashArn);
-        UNIT_ASSERT_VALUES_EQUAL(GetPathFromQueueUrlMap(create("alias@consumer", shortArn)), aliasUrl);
-        flags.SetEnableRelativePaths(false);
-        UNIT_ASSERT_VALUES_EQUAL(GetPathFromQueueUrlMap(create("alias@consumer", aliasReadback)), aliasUrl);
-        UNIT_ASSERT_VALUES_EQUAL(GetPathFromQueueUrlMap(create("alias@consumer", queueArn("/dlq@consumer"))), aliasUrl);
-        UNIT_ASSERT_VALUES_EQUAL(GetPathFromQueueUrlMap(create("legacy@consumer", beforeRollback)), legacyUrl);
-        UNIT_ASSERT_VALUES_EQUAL(GetPathFromQueueUrlMap(create("nested@consumer", nestedReadback)), nestedUrl);
-        UNIT_ASSERT_VALUES_EQUAL(GetPathFromQueueUrlMap(create("rollback@consumer", shortArn)), rollbackUrl);
-        UNIT_ASSERT_VALUES_EQUAL(GetByPath<TString>(create("rollback@consumer", absoluteArn, 400), "__type"), "ValidationError");
-        SetQueueAttributes({{"QueueUrl", legacyUrl}, {"Attributes", attributes(nestedArn)}});
-        UNIT_ASSERT_VALUES_EQUAL(readStoredTarget("legacy"), "/Root/Root/dlq");
-        UNIT_ASSERT_VALUES_EQUAL(readTargetArn(legacyUrl), nestedArn);
+        for (bool enableRelativePaths : {false, true}) {
+            ActorRuntime->GetAppData().FeatureFlags.SetEnableRelativePaths(enableRelativePaths);
+            UNIT_ASSERT_VALUES_EQUAL(readTarget("consumer"), enableRelativePaths
+                ? "yrn:yc:ymq:ru-central1::/v1/5//Root/15/DeadLetterQueue/8/consumer"
+                : "yrn:yc:ymq:ru-central1::/v1/5//Root/21//Root/DeadLetterQueue/8/consumer");
+            UNIT_ASSERT_VALUES_EQUAL(readTarget("nested"),
+                "yrn:yc:ymq:ru-central1::/v1/5//Root/26//Root/Root/DeadLetterQueue/6/nested");
+        }
     }
 
     Y_UNIT_TEST_F(TestCreateQueue, TFixture) {

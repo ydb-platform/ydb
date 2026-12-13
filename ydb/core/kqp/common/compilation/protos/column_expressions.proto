@@ -11,6 +11,8 @@ message TEvValidateColumnExpressionsRequest {
     optional uint64 DeadlineMicros = 2;
     // The operation actor stays the same across validation attempts.
     optional NActorsProto.TActorId Owner = 3;
+    // Verify the compute database when the compiler was discovered through a single board replica.
+    optional string ExpectedComputeDatabase = 4;
 }
 
 message TEvValidateColumnExpressionsResponse {

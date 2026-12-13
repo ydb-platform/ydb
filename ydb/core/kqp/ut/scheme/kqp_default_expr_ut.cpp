@@ -1098,6 +1098,26 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         UNIT_ASSERT_VALUES_EQUAL_C(retried->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, retried->Get()->Record.GetError());
     }
 
+    Y_UNIT_TEST(ColumnExpressionValidationChecksExpectedComputeDatabase) {
+        TCompileAdmissionTest test;
+        const auto send = [&](const TString& database) {
+            auto request = MakeHolder<NPrivateEvents::TEvValidateColumnExpressionsRequest>(NKikimrSchemeOp::TTableDescription{});
+            request->Record.SetExpectedComputeDatabase(database);
+            test.Runtime.Send(new IEventHandle(MakeKqpColumnExpressionValidationID(test.Runtime.GetNodeId()),
+                test.Edge, request.Release()));
+        };
+
+        send("/Root/Other");
+        const auto wrong = test.ReceiveValidation();
+        UNIT_ASSERT_VALUES_EQUAL_C(wrong->Get()->Record.GetStatus(), Ydb::StatusIds::UNAVAILABLE,
+            wrong->Get()->Record.GetError());
+
+        send("/Root");
+        const auto valid = test.ReceiveValidation();
+        UNIT_ASSERT_VALUES_EQUAL_C(valid->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS,
+            valid->Get()->Record.GetError());
+    }
+
     Y_UNIT_TEST_TWIN(QueryWaitsForColumnExpressionValidation, SplitFirst) {
         TCompileAdmissionTest test;
         ui32 workers = 0;

@@ -1,4 +1,5 @@
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/base/path.h>
 #include <ydb/core/base/statestorage_impl.h>
 #include <ydb/core/kqp/common/compilation/column_expressions.h>
 #include <ydb/core/kqp/common/simple/services.h>
@@ -20,7 +21,7 @@ using TNavigateResult = TEvTxProxySchemeCache::TEvNavigateKeySetResult;
 
 class TValidationTest {
 public:
-    explicit TValidationTest(ui32 nodes = 1)
+    explicit TValidationTest(ui32 nodes = 1, TString database = "/Root")
         : Runtime(nodes)
     {
         RegisterNameservice();
@@ -35,7 +36,7 @@ public:
         Runtime.RegisterService(MakeSchemeCacheID(), SchemeCache);
         Runtime.RegisterService(MakeStateStorageProxyID(), BoardProxy);
 
-        Validator = Runtime.Register(CreateColumnExpressionValidator(Edge, "/Root", {}));
+        Validator = Runtime.Register(CreateColumnExpressionValidator(Edge, std::move(database), {}));
         Runtime.EnableScheduleForActor(Validator);
     }
 
@@ -59,12 +60,28 @@ public:
     TActorId StartDiscovery() {
         const auto local = Runtime.GrabEdgeEvent<TRequest>(LocalCompiler);
         ReplyToValidation(*local, Ydb::StatusIds::OVERLOADED);
+        return ResolveDiscovery();
+    }
 
-        auto navigate = Runtime.GrabEdgeEvent<TNavigate>(SchemeCache);
+    TActorId ResolveDiscovery(const TString& resourcesDatabase = {}) {
+        auto navigate = Runtime.GrabEdgeEvent<TNavigate>(SchemeCache, TDuration::Seconds(20));
+        UNIT_ASSERT(navigate);
         auto request = std::move(navigate->Get()->Request);
         const TPathId domain(1, 1);
-        request->ResultSet.front().DomainInfo = MakeIntrusive<NSchemeCache::TDomainInfo>(domain, domain);
+        const TPathId resourcesDomain(1, 2);
+        request->ResultSet.front().DomainInfo = MakeIntrusive<NSchemeCache::TDomainInfo>(
+            domain, resourcesDatabase.empty() ? domain : resourcesDomain);
         Runtime.Send(new IEventHandle(Validator, SchemeCache, new TNavigateResult(request.Release()), 0, navigate->Cookie));
+        if (!resourcesDatabase.empty()) {
+            navigate = Runtime.GrabEdgeEvent<TNavigate>(SchemeCache, TDuration::Seconds(1));
+            UNIT_ASSERT(navigate);
+            request = std::move(navigate->Get()->Request);
+            auto& entry = request->ResultSet.front();
+            UNIT_ASSERT_VALUES_EQUAL(entry.TableId.PathId, resourcesDomain);
+            entry.Path = SplitPath(resourcesDatabase);
+            entry.DomainInfo = MakeIntrusive<NSchemeCache::TDomainInfo>(resourcesDomain, resourcesDomain);
+            Runtime.Send(new IEventHandle(Validator, SchemeCache, new TNavigateResult(request.Release()), 0, navigate->Cookie));
+        }
 
         return Runtime.GrabEdgeEvent<TEvStateStorage::TEvResolveBoard>(BoardProxy)->Sender;
     }
@@ -75,6 +92,31 @@ public:
             reply->InfoEntries.emplace(compiler, TEvStateStorage::TBoardInfoEntry{});
         }
         Runtime.Send(new IEventHandle(Validator, lookup, reply.Release()));
+    }
+
+    void ReplyFromOneBoardReplica(TActorId lookup, const TActorId& compiler, bool silentReplicas) {
+        const TVector<TActorId> replicas{Runtime.AllocateEdgeActor(), Runtime.AllocateEdgeActor(), Runtime.AllocateEdgeActor()};
+        auto resolved = MakeHolder<TEvStateStorage::TEvResolveReplicasList>();
+        resolved->ClusterStateGeneration = 1;
+        resolved->ClusterStateGuid = 1;
+        resolved->ReplicaGroups.push_back({replicas, false, ERingGroupState::PRIMARY});
+        Runtime.Send(new IEventHandle(lookup, BoardProxy, resolved.Release()));
+
+        for (const auto& replica : replicas) {
+            const auto request = Runtime.GrabEdgeEvent<TEvStateStorage::TEvReplicaBoardLookup>(replica, TDuration::Seconds(1));
+            UNIT_ASSERT(request);
+            const bool hasCompiler = replica == replicas.front();
+            if (!hasCompiler && silentReplicas) {
+                continue;
+            }
+            const auto& record = request->Get()->Record;
+            auto reply = MakeHolder<TEvStateStorage::TEvReplicaBoardInfo>(
+                record.GetPath(), !hasCompiler, record.GetClusterStateGeneration(), record.GetClusterStateGuid());
+            if (hasCompiler) {
+                NActors::ActorIdToProto(compiler, reply->Record.AddInfo()->MutableOwner());
+            }
+            Runtime.Send(new IEventHandle(lookup, replica, reply.Release(), 0, request->Cookie));
+        }
     }
 
     void ReplyToValidation(const IEventHandle& request, Ydb::StatusIds::StatusCode status) {
@@ -98,6 +140,24 @@ public:
 };
 
 Y_UNIT_TEST_SUITE(ColumnExpressionValidation) {
+    Y_UNIT_TEST_TWIN(UsesSingleBoardReplicaAfterLookupFails, SilentReplicas) {
+        TValidationTest test(2, "/Root/serverless");
+        const auto compiler = test.RegisterCompiler(1);
+        const TString computeDatabase = "/Root/compute";
+        const auto primary = test.ResolveDiscovery(computeDatabase);
+        test.ReplyFromOneBoardReplica(primary, compiler, SilentReplicas);
+
+        const auto fallback = test.ResolveDiscovery(computeDatabase);
+        UNIT_ASSERT_UNEQUAL(fallback, primary);
+        test.ReplyFromOneBoardReplica(fallback, compiler, SilentReplicas);
+
+        const auto request = test.Runtime.GrabEdgeEvent<TRequest>(compiler, TDuration::Seconds(2));
+        UNIT_ASSERT(request);
+        UNIT_ASSERT_VALUES_EQUAL(request->Get()->Record.GetExpectedComputeDatabase(), computeDatabase);
+        test.ReplyToValidation(*request, Ydb::StatusIds::SUCCESS);
+        test.CheckSuccess();
+    }
+
     Y_UNIT_TEST(RetriesLocalAfterDiscoveryTimeout) {
         TValidationTest test;
         const auto lookup = test.StartDiscovery();

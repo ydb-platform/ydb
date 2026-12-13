@@ -54,6 +54,7 @@ private:
 
     void StartDiscoveryRound() {
         DiscoveryTried = false;
+        ComputeDatabase.clear();
         if (PreferLocal) {
             Candidates.push_back(SelfId().NodeId());
         }
@@ -85,6 +86,9 @@ private:
 
         auto request = MakeHolder<TEvValidateColumnExpressionsRequest>(Schema, Deadline);
         NActors::ActorIdToProto(ReplyTo, request->Record.MutableOwner());
+        if (ComputeDatabase && (!PreferLocal || nodeId != SelfId().NodeId())) {
+            request->Record.SetExpectedComputeDatabase(ComputeDatabase);
+        }
         Send(MakeKqpColumnExpressionValidationID(nodeId), request.Release(), IEventHandle::FlagTrackDelivery, Attempt);
         Schedule(wait, new TEvents::TEvWakeup(Attempt));
     }
@@ -126,8 +130,9 @@ private:
             return ResolveComputeDomain(domain.ResourcesDomainKey);
         }
 
+        ComputeDatabase = CanonizePath(entry.Path);
         LookupActor = Register(CreateBoardLookupActor(
-            MakeKqpResourceExchangeBoardPath(CanonizePath(entry.Path)), SelfId(), EBoardLookupMode::Second));
+            MakeKqpResourceExchangeBoardPath(ComputeDatabase), SelfId(), LookupMode));
     }
 
     void Handle(TEvStateStorage::TEvBoardInfo::TPtr& ev) {
@@ -136,6 +141,14 @@ private:
         }
 
         LookupActor = {};
+        if (ev->Get()->Status != TEvStateStorage::TEvBoardInfo::EStatus::Ok) {
+            return RetryBoardLookup();
+        }
+
+        if (LookupMode == EBoardLookupMode::Second) {
+            ComputeDatabase.clear();
+        }
+        LookupMode = EBoardLookupMode::Second;
         THashSet<ui32> nodes;
         for (const auto& [owner, entry] : ev->Get()->InfoEntries) {
             if (!entry.Dropped && (!PreferLocal || owner.NodeId() != SelfId().NodeId())) {
@@ -158,6 +171,9 @@ private:
             Send(ReplyTo, response.Release());
             PassAway();
         } else if (ev->Get()->Tag == Attempt) {
+            if (LookupActor) {
+                return RetryBoardLookup();
+            }
             TryNextCandidate();
         }
     }
@@ -197,6 +213,13 @@ private:
         }
     }
 
+    void RetryBoardLookup() {
+        // Keep the normal lookup budget and local retry before trying a single replica.
+        // Return to Second when First fails so a stale replica cannot mask other candidates.
+        LookupMode = LookupMode == EBoardLookupMode::Second ? EBoardLookupMode::First : EBoardLookupMode::Second;
+        TryNextCandidate();
+    }
+
     void PassAway() override {
         CancelLookup();
         for (const auto& [cookie, nodeId] : OutstandingAttempts) {
@@ -213,6 +236,8 @@ private:
     TInstant Deadline;
     bool PreferLocal = false;
     bool DiscoveryTried = false;
+    EBoardLookupMode LookupMode = EBoardLookupMode::Second;
+    TString ComputeDatabase;
     TVector<ui32> Candidates;
     THashMap<ui64, ui32> OutstandingAttempts;
     ui64 Attempt = 0;

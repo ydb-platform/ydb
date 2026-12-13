@@ -2122,6 +2122,7 @@ namespace {
             auto config = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
             config->Record.MutableConfig()->MutableFeatureFlags()->SetEnableRebuildGlobalSyncIndexes(true);
             SetConfig(runtime, schemeShard, std::move(config));
+            runtime.GetAppData().FeatureFlags.SetEnableExportFiltering(true);
             runtime.GetAppData().FeatureFlags.SetEnableEncryptedExport(encrypted);
 
             TestCreateTable(runtime, ++txId, "/MyRoot", R"(
@@ -7373,6 +7374,11 @@ state: STATE_ENABLED
     Y_UNIT_TEST(IndexMaterializationAsyncEncrypted) {
         EnvOptions().EnableIndexMaterialization(true);
         AsyncIndexExport(Env(), Runtime(), S3Mock(), S3Port(), true, false);
+    }
+
+    Y_UNIT_TEST(IndexMaterializationMixedEncrypted) {
+        EnvOptions().EnableIndexMaterialization(true);
+        AsyncIndexExport(Env(), Runtime(), S3Mock(), S3Port(), true, true);
     }
 
     Y_UNIT_TEST(ExportDuringIndexRebuild) {

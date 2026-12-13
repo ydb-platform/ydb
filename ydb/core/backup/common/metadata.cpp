@@ -299,6 +299,9 @@ TString TMetadata::Serialize() const {
             if (index.AsyncReplicationFeeds) {
                 indexMap["async_replication_feeds"] = SerializeAsyncReplicationFeeds(*index.AsyncReplicationFeeds);
             }
+            if (index.EncryptionIV) {
+                indexMap["encryption_iv"] = index.EncryptionIV->GetHexString();
+            }
             indexes.AppendValue(std::move(indexMap));
         }
     }
@@ -382,12 +385,18 @@ TMetadata TMetadata::Deserialize(const TString& metadata, bool readTableChecksum
         result.Indexes.emplace();
         const NJson::TJsonValue& indexes = json["indexes"];
         for (const NJson::TJsonValue& index : indexes.GetArray()) {
+            TMaybe<TEncryptionIV> iv;
+            if (index.Has("encryption_iv")) {
+                iv = TEncryptionIV::FromHexString(index["encryption_iv"].GetStringSafe());
+                Y_ENSURE(iv->Size() == TEncryptionIV::SIZE, "Invalid index encryption IV length");
+            }
             result.AddIndex({
                 .ExportPrefix = index["export_prefix"].GetString(),
                 .ImplTablePrefix = index["impl_table_prefix"].GetString(),
                 .AsyncReplicationFeeds = index.Has("async_replication_feeds")
                     ? DeserializeAsyncReplicationFeeds(index["async_replication_feeds"])
                     : TAsyncReplicationFeeds{},
+                .EncryptionIV = std::move(iv),
             });
         }
     }

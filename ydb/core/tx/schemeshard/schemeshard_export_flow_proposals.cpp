@@ -5,6 +5,7 @@
 
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/table_index.h>
+#include <ydb/core/backup/common/encryption.h>
 #include <ydb/core/backup/common/fields_wrappers.h>
 #include <ydb/core/protos/data_format_settings.pb.h>
 #include <ydb/core/protos/fs_settings.pb.h>
@@ -241,6 +242,12 @@ void FillTableDescription(TSchemeShard* ss, NKikimrSchemeOp::TBackupTask& task, 
     task.MutableTable()->CopyFrom(sourceDescription);
 }
 
+static TString GetIndexItemIV(const TExportInfo& exportInfo, ui32 itemIdx) {
+    return NBackup::TEncryptionIV::Combine(
+        NBackup::TEncryptionIV::FromBinaryString(exportInfo.ExportMetadata.GetIV()),
+        NBackup::EBackupFileType::Metadata, itemIdx + 1, 0).GetBinaryString();
+}
+
 template <typename TSettings>
 void FillEncryptionSettings(
     NKikimrSchemeOp::TBackupTask& task,
@@ -251,9 +258,25 @@ void FillEncryptionSettings(
     if (exportSettings.has_encryption_settings()) {
         auto& encryptionSettings = *task.MutableEncryptionSettings();
         encryptionSettings.SetEncryptionAlgorithm(exportInfo.ExportMetadata.GetEncryptionAlgorithm());
-        Y_ABORT_UNLESS(itemIdx < exportInfo.ExportMetadata.SchemaMappingSize());
-        encryptionSettings.SetIV(exportInfo.ExportMetadata.GetSchemaMapping(itemIdx).GetIV());
         *encryptionSettings.MutableSymmetricKey() = exportSettings.encryption_settings().symmetric_key();
+
+        const ui32 topLevelCount = exportInfo.ExportMetadata.SchemaMappingSize();
+        if (exportInfo.Items[itemIdx].ParentIdx != Max<ui32>()) {
+            encryptionSettings.SetIV(GetIndexItemIV(exportInfo, itemIdx));
+            return;
+        }
+
+        Y_ABORT_UNLESS(itemIdx < topLevelCount);
+        encryptionSettings.SetIV(exportInfo.ExportMetadata.GetSchemaMapping(itemIdx).GetIV());
+
+        // FillItems appends index items in parent order after all top-level items.
+        const auto& items = exportInfo.Items;
+        auto indexItem = std::lower_bound(items.begin() + topLevelCount, items.end(), itemIdx,
+            [](const TExportInfo::TItem& item, ui32 parentIdx) { return item.ParentIdx < parentIdx; });
+        for (; indexItem != items.end() && indexItem->ParentIdx == itemIdx; ++indexItem) {
+            (*encryptionSettings.MutableIndexIVs())[indexItem->SourcePathName] =
+                GetIndexItemIV(exportInfo, indexItem - items.begin());
+        }
     }
 }
 

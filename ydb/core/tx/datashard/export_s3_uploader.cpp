@@ -1287,10 +1287,15 @@ IActor* TS3Export::CreateUploader(const TActorId& dataShard, ui64 txId) const {
                         }
                     }
                 }
+                const auto& indexIVs = Task.GetEncryptionSettings().GetIndexIVs();
+                const auto indexIV = indexIVs.find(implTablePrefix);
                 metadata.AddIndex(TIndexMetadata{
                     .ExportPrefix = exportPrefix,
                     .ImplTablePrefix = implTablePrefix,
                     .AsyncReplicationFeeds = std::move(feeds),
+                    .EncryptionIV = indexIV != indexIVs.end()
+                        ? MakeMaybe(TEncryptionIV::FromBinaryString(indexIV->second))
+                        : Nothing(),
                 });
             }
         }

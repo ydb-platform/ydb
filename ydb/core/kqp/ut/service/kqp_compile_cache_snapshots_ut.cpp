@@ -4,6 +4,7 @@
 #include <ydb/core/kqp/common/compile_cache/types.h>
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/common/simple/services.h>
+#include <ydb/core/kqp/opt/rbo/kqp_plan_observer.h>
 #include <ydb/core/kqp/opt/rbo/kqp_rbo_context.h>
 #include <ydb/core/kqp/provider/yql_kikimr_gateway.h>
 #include <ydb/core/kqp/ut/common/kqp_compile_cache_helpers.h>
@@ -172,14 +173,17 @@ struct TPreCboFixture {
         return new NACLib::TUserToken(user, {});
     }
 
-    static TIntrusivePtr<TUserRequestContext> Context() {
-        return MakeIntrusive<TUserRequestContext>("snapshots", "/Root", "snapshots");
+    TIntrusivePtr<TUserRequestContext> Context() const {
+        auto context = MakeIntrusive<TUserRequestContext>("snapshots", "/Root", "snapshots");
+        context->RBOPlanObserver = PlanObserver;
+        return context;
     }
 
     TKikimrRunner Kikimr;
     TTestActorRuntime& Runtime;
     TActorId Edge;
     TActorId ServiceActor;
+    std::shared_ptr<IRBOPlanObserver> PlanObserver;
     TPreCboGraphPtr Output;
     NTesting::TRboCacheHook RboHook;
     bool EchoInput = false;
@@ -195,20 +199,32 @@ struct TPreCboFixture {
 Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
 
     Y_UNIT_TEST(NativeFrontendReusesPhysicalPlan) {
+        struct TFrontendObserver final : IRBOPlanObserver {
+            bool Native = false;
+            TString FallbackReason;
+
+            void OnFrontendSelected(bool native, TStringBuf reason) noexcept override {
+                Native = native;
+                if (reason) {
+                    FallbackReason = reason;
+                }
+            }
+            void OnPlanSerialized(const NKikimrKqpRbo::TPlanRoot&) noexcept override {}
+            void OnPlanSerializationFailed(TStringBuf) noexcept override {}
+        };
+
         auto settings = MakeSettings(true, true, 100, {});
         auto* config = settings.AppConfig.MutableTableServiceConfig();
         config->SetEnableNewYqlParser(true);
         config->SetEnableNewRboPreCboSnapshot(true);
-        TCapturedLog logs(true);
-        settings.SetLogCapture(logs);
-        settings.LogSettings = TTestLogSettings().AddLogPriority(NKikimrServices::KQP_YQL, NActors::NLog::PRI_INFO);
         TPreCboFixture f(settings, /*mockOptimizer=*/false);
+        const auto frontend = std::make_shared<TFrontendObserver>();
+        f.PlanObserver = frontend;
 
-        const auto start = logs.Snapshot().size();
         f.Send();
         const auto plan = f.Receive(false);
         UNIT_ASSERT(plan->UsedNewRbo);
-        UNIT_ASSERT_STRING_CONTAINS(logs.Snapshot().substr(start), "New YQL native execution contract built");
+        UNIT_ASSERT_C(frontend->Native, frontend->FallbackReason);
         f.Send();
         UNIT_ASSERT_EQUAL(f.Receive(true), plan);
     }

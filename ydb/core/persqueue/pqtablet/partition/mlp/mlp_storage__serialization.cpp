@@ -513,38 +513,50 @@ bool TStorage::ApplyWAL(const NKikimrPQ::TMLPStorageWAL& wal) {
         }
     }
 
-    // The slow zone holds smaller offsets than the fast zone, so it is trimmed first, as in Compact():
-    // a message group must lose its head before its tail.
+    // A message group loses its messages from the head, so the removed messages are replayed in offset order
+    // across both zones. The replayed fast zone may still hold offsets that are smaller than the slow ones.
+    std::vector<ui64> slowRemovals;
+    const auto firstSlowOffset = wal.HasSlowFirstOffset() ? wal.GetSlowFirstOffset() : Max<ui64>();
+    for (const auto& [offset, _] : SlowMessages) {
+        if (offset >= firstSlowOffset) {
+            break;
+        }
+        slowRemovals.push_back(offset);
+    }
     {
         ui64 offset = 0;
         for (auto diff : wal.GetDeletedFromSlowZone()) {
             offset += diff;
-            auto it = SlowMessages.find(offset);
-            AFL_ENSURE(it != SlowMessages.end())("o", offset);
-            UpdateMessageGroupForRemovedMessage(offset, it->second);
-            removeMessage(offset, it->second);
-            SlowMessages.erase(it);
+            AFL_ENSURE(SlowMessages.find(offset) != SlowMessages.end())("o", offset);
+            slowRemovals.push_back(offset);
         }
     }
+    std::sort(slowRemovals.begin(), slowRemovals.end());
+    slowRemovals.erase(std::unique(slowRemovals.begin(), slowRemovals.end()), slowRemovals.end());
 
-    auto firstSlowOffset = wal.HasSlowFirstOffset() ? wal.GetSlowFirstOffset() : Max<ui64>();
-    for (auto it = SlowMessages.begin(); it != SlowMessages.end(); ) {
-        if (it->first >= firstSlowOffset) {
-            break;
-        }
-        UpdateMessageGroupForRemovedMessage(it->first, it->second);
-        removeMessage(it->first, it->second);
-        it = SlowMessages.erase(it);
-    }
+    auto removeFromSlowZone = [&](ui64 offset) {
+        auto it = SlowMessages.find(offset);
+        UpdateMessageGroupForRemovedMessage(offset, it->second);
+        removeMessage(offset, it->second);
+        SlowMessages.erase(it);
+    };
 
+    auto slowRemoval = slowRemovals.begin();
     while (!Messages.empty() && FirstOffset < wal.GetFirstOffset()) {
+        for (; slowRemoval != slowRemovals.end() && *slowRemoval < FirstOffset; ++slowRemoval) {
+            removeFromSlowZone(*slowRemoval);
+        }
         auto& message = Messages.front();
+        // a message moved to the slow zone by this WAL is removed from there
         if (!movedToSlowZone.contains(FirstOffset)) {
             UpdateMessageGroupForRemovedMessage(FirstOffset, message);
             removeMessage(FirstOffset, message);
         }
         Messages.pop_front();
         ++FirstOffset;
+    }
+    for (; slowRemoval != slowRemovals.end(); ++slowRemoval) {
+        removeFromSlowZone(*slowRemoval);
     }
 
     FirstOffset = wal.GetFirstOffset();

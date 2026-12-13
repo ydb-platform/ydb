@@ -267,7 +267,7 @@ Y_UNIT_TEST_SUITE(ColumnExpressionValidation) {
 
     Y_UNIT_TEST(LeavesTimeForLocalRetryAfterStalledRemoteCandidates) {
         constexpr ui32 remoteNodes = 7;
-        TValidationTest test(remoteNodes + 1);
+        TValidationTest test(remoteNodes + 1, "//Root/");
         TVector<TActorId> compilers;
         for (ui32 node = 1; node <= remoteNodes; ++node) {
             compilers.push_back(test.RegisterCompiler(node));

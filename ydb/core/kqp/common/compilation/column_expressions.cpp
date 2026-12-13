@@ -12,6 +12,9 @@
 #include <util/generic/hash.h>
 #include <util/generic/utility.h>
 
+#include <algorithm>
+#include <optional>
+
 namespace NKikimr::NKqp {
 
 namespace {
@@ -81,6 +84,8 @@ private:
 
     void StartDiscoveryRound() {
         DiscoveryTried = false;
+        ExtendedBoardLookup = false;
+        CandidateDeadline.reset();
         ComputeDatabase = Database;
         if (PreferLocal) {
             Candidates.push_back(SelfId().NodeId());
@@ -101,12 +106,20 @@ private:
             return ResolveComputeDomain();
         }
 
+        if (CandidateDeadline) {
+            CandidateDeadline.reset();
+            ExtendedBoardLookup = true;
+            const auto remaining = Deadline - TActivationContext::Now();
+            const auto lookupBudget = Min(DiscoveryTimeout, remaining / 2);
+            return StartBoardLookup(lookupBudget);
+        }
+
         StartDiscoveryRound();
         Schedule(TDuration::Seconds(3), new TEvents::TEvWakeup(Attempt));
     }
 
     void SendValidationRequest() {
-        const auto remaining = Deadline - TActivationContext::Now();
+        const auto remaining = CandidateDeadline.value_or(Deadline) - TActivationContext::Now();
         const auto wait = Min(MaxCandidateWait, remaining / Candidates.size());
         const auto nodeId = Candidates.back();
         Candidates.pop_back();
@@ -159,8 +172,12 @@ private:
         }
 
         ComputeDatabase = CanonizePath(entry.Path);
+        StartBoardLookup();
+    }
+
+    void StartBoardLookup(TDuration lookupTimeout = {}) {
         LookupActor = Register(CreateBoardLookupActor(
-            MakeKqpResourceExchangeBoardPath(ComputeDatabase), SelfId(), LookupMode));
+            MakeKqpResourceExchangeBoardPath(ComputeDatabase), SelfId(), LookupMode, {}, 0, lookupTimeout));
     }
 
     void Handle(TEvStateStorage::TEvBoardInfo::TPtr& ev) {
@@ -174,6 +191,11 @@ private:
         }
 
         LookupMode = DefaultBoardLookupMode;
+        if (ev->Get()->CollectionTimedOut && !ExtendedBoardLookup) {
+            // Leave time for a wider lookup and an attempt on a newly discovered compiler.
+            const auto remaining = Deadline - TActivationContext::Now();
+            CandidateDeadline = Deadline - Min(DiscoveryTimeout + MaxCandidateWait, remaining / 2);
+        }
 
         THashSet<ui32> nodes;
         for (const auto& [owner, entry] : ev->Get()->InfoEntries) {
@@ -184,6 +206,17 @@ private:
         }
 
         Candidates.assign(nodes.begin(), nodes.end());
+        if (ExtendedBoardLookup) {
+            THashSet<ui32> activeNodes;
+            for (const auto& [cookie, nodeId] : OutstandingAttempts) {
+                activeNodes.insert(nodeId);
+            }
+            // Candidates are popped from the back.
+            std::partition(Candidates.begin(), Candidates.end(), [&](ui32 nodeId) {
+                return activeNodes.contains(nodeId);
+            });
+        }
+
         if (PreferLocal && !Candidates.empty()) {
             Candidates.insert(Candidates.begin(), SelfId().NodeId());
         }
@@ -272,7 +305,9 @@ private:
     TInstant Deadline;
     bool PreferLocal = false;
     bool DiscoveryTried = false;
+    bool ExtendedBoardLookup = false;
     EBoardLookupMode LookupMode = DefaultBoardLookupMode;
+    std::optional<TInstant> CandidateDeadline;
     TString ComputeDatabase;
     TVector<ui32> Candidates;
     THashMap<ui64, ui32> OutstandingAttempts;

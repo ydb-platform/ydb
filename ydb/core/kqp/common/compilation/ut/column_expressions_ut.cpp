@@ -98,6 +98,7 @@ public:
     void ReplyFromBoardReplicas(TActorId lookup, const TVector<TVector<TActorId>>& compilersByReplica,
         bool silentEmptyReplicas = false, TDuration lastReplicaDelay = {})
     {
+        Runtime.EnableScheduleForActor(lookup);
         TVector<TActorId> replicas;
         for (size_t i = 0; i < compilersByReplica.size(); ++i) {
             replicas.push_back(Runtime.AllocateEdgeActor());
@@ -197,6 +198,32 @@ Y_UNIT_TEST_SUITE(ColumnExpressionValidation) {
 
         const auto request = test.Runtime.GrabEdgeEvent<TRequest>(healthy, TDuration::Seconds(60));
         UNIT_ASSERT_C(request, "Stalled candidates kept the validator from reaching the healthy compiler");
+        UNIT_ASSERT_VALUES_EQUAL(request->Get()->Record.GetExpectedComputeDatabase(), computeDatabase);
+        test.ReplyToValidation(*request, Ydb::StatusIds::SUCCESS);
+        test.CheckSuccess();
+    }
+
+    Y_UNIT_TEST(RetriesPartialBoardLookupWhenCandidatesStall) {
+        constexpr ui32 stalledNodes = 6;
+        TValidationTest test(stalledNodes + 2, "/Root/serverless");
+        TVector<TActorId> stalled;
+        for (ui32 node = 1; node <= stalledNodes; ++node) {
+            stalled.push_back(test.RegisterCompiler(node));
+        }
+        const auto healthy = test.RegisterCompiler(stalledNodes + 1);
+        const TVector<TVector<TActorId>> compilersByReplica{stalled, stalled, {healthy}};
+        const TString computeDatabase = "/Root/compute";
+        const auto replicaDelay = TDuration::Seconds(7);
+        const auto firstLookup = test.ResolveDiscovery(computeDatabase);
+        test.ReplyFromBoardReplicas(firstLookup, compilersByReplica, /*silentEmptyReplicas=*/false, replicaDelay);
+
+        const auto retry = test.Runtime.GrabEdgeEvent<TEvStateStorage::TEvResolveBoard>(test.BoardProxy, TDuration::Seconds(55));
+        UNIT_ASSERT_C(retry, "The partial snapshot exhausted the discovery budget");
+        UNIT_ASSERT_UNEQUAL(firstLookup, retry->Sender);
+        test.ReplyFromBoardReplicas(retry->Sender, compilersByReplica, /*silentEmptyReplicas=*/false, replicaDelay);
+
+        const auto request = test.Runtime.GrabEdgeEvent<TRequest>(healthy, TDuration::Seconds(1));
+        UNIT_ASSERT_C(request, "The wider board lookup missed the healthy compiler");
         UNIT_ASSERT_VALUES_EQUAL(request->Get()->Record.GetExpectedComputeDatabase(), computeDatabase);
         test.ReplyToValidation(*request, Ydb::StatusIds::SUCCESS);
         test.CheckSuccess();

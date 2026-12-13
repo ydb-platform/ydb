@@ -317,13 +317,8 @@ public:
     TWriteOperation::TPtr CreateWriteOperation(const TUnifiedPathId& pathId, const ui64 lockId, const ui64 cookie,
         const std::optional<ui32> granuleShardingVersionId, const NEvWrite::EModificationType mType, const bool isBulk);
 
-    bool RegisterLock(const ui64 lockId, const ui64 generationId) {
-        if (LockFeatures.contains(lockId)) {
-            return false;
-        } else {
-            LockFeatures.emplace(lockId, TLockFeatures(lockId, generationId));
-            return true;
-        }
+    TLockFeatures& GetOrCreateLock(const ui64 lockId, const ui64 generationId) {
+        return LockFeatures.try_emplace(lockId, lockId, generationId).first->second;
     }
 
     static TConclusion<EOperationBehaviour> GetBehaviour(const NEvents::TDataEvents::TEvWrite& evWrite);

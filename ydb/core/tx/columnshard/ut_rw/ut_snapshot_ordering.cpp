@@ -124,6 +124,19 @@ public:
         return reply->Get()->Record.GetStatus();
     }
 
+    void StartLockingScan(TShardReader& reader, ui64 lockId) {
+        const auto configureScan = Runtime.AddObserver<TEvDataShard::TEvKqpScan>([lockId](const auto& ev) {
+            ev->Get()->Record.SetTxId(lockId);
+            ev->Get()->Record.SetScanId(1);
+            ev->Get()->Record.SetLockTxId(lockId);
+        });
+        reader.SetReplyColumnIds(Table.GetColumnIds({ "timestamp" }));
+        reader.StartScanner();
+        Runtime.WaitFor("scan registered its lock", [&] {
+            return Tablet().GetOperationsManager().GetLockOptional(lockId) != nullptr;
+        }, Timeout);
+    }
+
     void WaitForScanQueuedBySnapshot() {
         Runtime.WaitFor("scan queued for its snapshot", [&] {
             return Tablet().GetTabletCounters().GetValue(COUNTER_SCANS_WAITING_SNAPSHOT) == 1;
@@ -330,6 +343,58 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
         checkValue(2, "2");
     }
 
+    Y_UNIT_TEST(NoTxWriteBreaksReadLockBeforeScanStarts) {
+        TTestShard shard;
+        const auto step = shard.PrepareTwoWrites();
+        const auto pack = shard.QueueNoTxWriteAfterScan(step.Val() + 1);
+        TBlockEvents<TEvTablet::TEvCommitResult> commits(shard.Runtime, [&](const auto& ev) {
+            return ev->Get()->TabletID == shard.Tablet().TabletID();
+        });
+        shard.Plan(step, { TxId });
+        shard.WaitForBlockedCommit(commits);
+        shard.Runtime.WaitFor("planned write executed", [&] {
+            return shard.Tablet().GetProgressTxController().IsTxCompleting(TxId);
+        }, Timeout);
+
+        constexpr ui64 lockId = SecondTxId + 1;
+        TShardReader reader(shard.Runtime, shard.Tablet().TabletID(), TableId, { step.Val(), TxId - 1 });
+        reader.AddRange(MakeTestRange({ 1, 1 }, true, true, shard.Table.Pk));
+        shard.StartLockingScan(reader, lockId);
+        AdvanceMediatorTime(shard.Runtime, shard.Sender, pack.GetPlanStep());
+        shard.Runtime.WaitFor("NoTx write broke the scan lock", [&] {
+            return shard.Tablet().GetOperationsManager().GetLockVerified(lockId).IsBroken();
+        }, Timeout);
+        commits.Stop().Unblock();
+    }
+
+    Y_UNIT_TEST(RollbackBeforeScanStartsReleasesReadRange) {
+        TTestShard shard;
+        const auto step = shard.PrepareTwoWrites();
+        auto commits = shard.BlockCommitCompletion();
+        shard.Plan(step, { TxId });
+        shard.WaitForBlockedCommit(commits);
+
+        constexpr ui64 lockId = SecondTxId + 1;
+        TShardReader reader(shard.Runtime, shard.Tablet().TabletID(), TableId, { step.Val(), TxId - 1 });
+        reader.AddRange(MakeTestRange({ 1, 2 }, true, true, shard.Table.Pk));
+        shard.StartLockingScan(reader, lockId);
+        const auto pathId = *shard.Tablet().GetTablesManager().ResolveInternalPathId(TSchemeShardLocalPathId::FromRawValue(TableId), false);
+        UNIT_ASSERT(shard.Tablet().GetOperationsManager().HasReadLocks(pathId));
+        TShardWriter writer(shard.Runtime, shard.Tablet().TabletID(), TableId, lockId);
+        UNIT_ASSERT_VALUES_EQUAL(writer.Abort(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+        commits.Stop().Unblock();
+
+        const auto error = shard.Runtime.GrabEdgeEvent<NKqp::TEvKqpCompute::TEvScanError>(Timeout);
+        UNIT_ASSERT(error);
+        UNIT_ASSERT_VALUES_EQUAL(error->Record.GetStatus(), Ydb::StatusIds::ABORTED);
+        UNIT_ASSERT_VALUES_EQUAL(error->Record.IssuesSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(error->Record.GetIssues(0).issue_code(), ui32(NYql::TIssuesIds::KIKIMR_LOCKS_INVALIDATED));
+        shard.Runtime.WaitFor("rollback removed the read range", [&] {
+            return !shard.Tablet().GetOperationsManager().HasReadLocks(pathId);
+        }, Timeout);
+        UNIT_ASSERT(!shard.Tablet().GetOperationsManager().GetLockOptional(lockId));
+    }
+
     Y_UNIT_TEST(LockingScanSkipsRowsAbortedAfterSelection) {
         TTestShard shard;
         std::vector<ui64> writeIds;
@@ -354,6 +419,7 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
             return dynamic_cast<NOlap::NReader::TColumnShardScan*>(shard.Runtime.FindActor(ev->Recipient)) != nullptr;
         });
         TShardReader reader(shard.Runtime, TTestTxConfig::TxTablet0, TableId, snapshot);
+        reader.AddRange(MakeTestRange({ 0, 0 }, true, true, shard.Table.Pk));
         reader.SetReplyColumnIds(shard.Table.GetColumnIds({ "timestamp" }));
         reader.StartScanner();
         shard.Runtime.WaitFor("scan selected the uncommitted portion", [&] {
@@ -433,6 +499,22 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
         const auto timestamps = std::dynamic_pointer_cast<arrow::TimestampArray>(rows->column(0));
         UNIT_ASSERT(timestamps);
         UNIT_ASSERT_VALUES_EQUAL(timestamps->Value(0), 0);
+    }
+
+    Y_UNIT_TEST(LockingScanWithoutKeyRangesReturnsBadRequest) {
+        TTestShard shard;
+        auto scan = std::make_unique<TEvDataShard::TEvKqpScan>();
+        scan->Record.SetLocalPathId(TableId);
+        scan->Record.MutableSnapshot()->SetStep(shard.Tablet().GetSnapshotOrdering().GetMaxObservedStep() + 1);
+        scan->Record.MutableSnapshot()->SetTxId(TxId);
+        scan->Record.SetLockTxId(TxId);
+        ForwardToTablet(shard.Runtime, shard.Tablet().TabletID(), shard.Sender, scan.release());
+
+        const auto error = shard.Runtime.GrabEdgeEvent<NKqp::TEvKqpCompute::TEvScanError>(shard.Sender, Timeout);
+        UNIT_ASSERT(error);
+        UNIT_ASSERT_VALUES_EQUAL(error->Get()->Record.GetStatus(), Ydb::StatusIds::BAD_REQUEST);
+        UNIT_ASSERT_VALUES_EQUAL(error->Get()->Record.IssuesSize(), 1);
+        UNIT_ASSERT_STRING_CONTAINS(error->Get()->Record.GetIssues(0).message(), "a locking scan requires at least one key range");
     }
 
     Y_UNIT_TEST(CopyScanAtDropStepWaitsForDrop) {

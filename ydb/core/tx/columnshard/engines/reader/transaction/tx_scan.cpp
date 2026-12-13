@@ -7,7 +7,6 @@
 #include <ydb/core/tx/columnshard/engines/reader/common/scan_memory_limiter.h>
 #include <ydb/core/tx/columnshard/engines/reader/plain_reader/constructor/constructor.h>
 #include <ydb/core/tx/columnshard/engines/reader/tracing/probes.h>
-#include <ydb/core/tx/columnshard/transactions/locks/read_start.h>
 
 #include <ydb/library/actors/struct_log/log_stack.h>
 
@@ -24,18 +23,12 @@ void TTxScan::SendError(const TString& problem, const TString& details, const TA
 
 namespace {
 
-const TVersionedPresetSchemas& GetPresetSchemas(NColumnShard::TColumnShard& shard) {
-    static TVersionedPresetSchemas defaultSchemas(
-        0, shard.GetStoragesManager(), shard.GetTablesManager().GetSchemaObjectsCache().GetObjectPtrVerified());
-    return shard.GetIndexOptional() ? shard.GetIndexAs<TColumnEngineForLogs>().GetVersionedSchemas() : defaultSchemas;
-}
-
 TConclusion<std::shared_ptr<TPKRangesFilter>> MakeRanges(
     NColumnShard::TColumnShard& shard, const NKikimrTxDataShard::TEvKqpScan& request, const ITableMetadataAccessor& tableMetadataAccessor) {
     if (!request.RangesSize()) {
         return std::make_shared<TPKRangesFilter>(TPKRangesFilter::BuildEmpty());
     }
-    const TVersionedPresetSchemas& schemas = GetPresetSchemas(shard);
+    const TVersionedPresetSchemas& schemas = GetVersionedSchemas(shard);
     auto filterConclusion = TPKRangesFilter::BuildFromProto(
         request, tableMetadataAccessor.GetPrimaryKeyInfo(schemas), tableMetadataAccessor.GetPrimaryKeyScheme(schemas));
     if (filterConclusion.IsFail()) {
@@ -119,7 +112,6 @@ TReadDescription TTxScan::MakeReadDescription(const TSnapshot& snapshot, const E
     read.TxId = request.GetTxId();
     read.ScanId = request.GetScanId();
     read.SetLock(request.HasLockTxId() ? std::make_optional(request.GetLockTxId()) : std::nullopt,
-        request.HasLockNodeId() ? std::make_optional(request.GetLockNodeId()) : std::nullopt,
         request.HasLockMode() ? std::make_optional(request.GetLockMode()) : std::nullopt,
         request.HasLockTxId() ? Self->GetOperationsManager().GetLockOptional(request.GetLockTxId()) : nullptr, false);
     read.ColumnIds.assign(request.GetColumnTags().begin(), request.GetColumnTags().end());
@@ -173,7 +165,7 @@ TConclusionStatus TTxScan::InitScanCursor(TReadDescription& read, const IScanner
 }
 
 TConclusionStatus TTxScan::InitProgram(TReadDescription& read, const IScannerConstructor& scannerConstructor) const {
-    return scannerConstructor.ParseProgram(TProgramParsingContext(GetPresetSchemas(*Self)), Ev->Get()->Record, read);
+    return scannerConstructor.ParseProgram(TProgramParsingContext(GetVersionedSchemas(*Self)), Ev->Get()->Record, read);
 }
 
 std::unique_ptr<TTxScan::TDiagnosticsEvent> TTxScan::MakeDiagnosticsEvent(const TReadDescription& read) const {
@@ -237,12 +229,24 @@ void TTxScan::StartScanActor(const TReadMetadataBase::TConstPtr& readMetadataRan
 }
 
 bool TTxScan::Execute(TTransactionContext& /*txc*/, const TActorContext& /*ctx*/) {
+    const auto& request = Ev->Get()->Record;
+    if (request.HasLockTxId()) {
+        const auto lockNodeId = request.HasLockNodeId() ? std::optional(request.GetLockNodeId()) : std::nullopt;
+        const auto& lock = Self->RegisterLock(request.GetLockTxId(), lockNodeId);
+        ScanLock = lock.GetSharingInfo();
+        if (!lock.NeedsAborting() && request.GetLockMode() != NKikimrDataEvents::OPTIMISTIC_SNAPSHOT_ISOLATION) {
+            RegisterScanReadRange(*Self, request.GetLockTxId(), Target);
+        }
+    }
     return true;
 }
 
 void TTxScan::Complete(const TActorContext& ctx) {
     TMemoryProfileGuard mpg("TTxScan::Complete");
     const auto& request = Ev->Get()->Record;
+    if (request.HasLockTxId() && !IsScanLockActive(*Self, request.GetLockTxId(), ScanLock)) {
+        return SendScanLockInvalidated(Self->TabletID(), Ev->Sender, request.GetGeneration(), ctx);
+    }
     auto orbit = std::make_shared<NLWTrace::TOrbit>();
     const TSnapshot snapshot = Target.Snapshot;
     const ERequestSorting requestSorting = GetRequestSorting();

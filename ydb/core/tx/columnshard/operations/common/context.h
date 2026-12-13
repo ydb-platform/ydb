@@ -46,7 +46,7 @@ private:
     YDB_READONLY_DEF(std::shared_ptr<NColumnShard::TSplitterCounters>, SplitterCounters);
     YDB_READONLY_DEF(std::shared_ptr<NColumnShard::TWriteCounters>, WritingCounters);
     YDB_READONLY(TSnapshot, ApplyToSnapshot, TSnapshot::Zero());
-    YDB_READONLY_DEF(std::optional<ui64>, LockId);
+    YDB_READONLY_DEF(ui64, LockId);
     YDB_READONLY_DEF(std::optional<NKikimrDataEvents::ELockMode>, LockMode);
     const std::shared_ptr<TActivityChecker> ActivityChecker;
     YDB_READONLY(bool, NoTxWrite, false);
@@ -68,7 +68,7 @@ public:
     }
 
     bool IsSnapshotIsolated() const {
-        return LockId.has_value() && LockMode.value_or(NKikimrDataEvents::OPTIMISTIC) == NKikimrDataEvents::OPTIMISTIC_SNAPSHOT_ISOLATION;
+        return LockMode.value_or(NKikimrDataEvents::OPTIMISTIC) == NKikimrDataEvents::OPTIMISTIC_SNAPSHOT_ISOLATION;
     }
 
     TString GetErrorMessage() const {
@@ -77,10 +77,9 @@ public:
 
     TWritingContext(const ui64 tabletId, const NActors::TActorId& tabletActorId, const std::shared_ptr<ISnapshotSchema>& actualSchema,
         const std::shared_ptr<IStoragesManager>& operators, const std::shared_ptr<NColumnShard::TSplitterCounters>& splitterCounters,
-        const std::shared_ptr<NColumnShard::TWriteCounters>& writingCounters, const TSnapshot& applyToSnapshot,
-        const std::optional<ui64>& lockId, const std::optional<NKikimrDataEvents::ELockMode>& lockMode,
-        const std::shared_ptr<TActivityChecker>& activityChecker, const bool noTxWrite, const NActors::TActorId& bufferizationPortionsActorId,
-        const bool isBulk, const bool passWriteGate)
+        const std::shared_ptr<NColumnShard::TWriteCounters>& writingCounters, const TSnapshot& applyToSnapshot, const ui64 lockId,
+        const std::optional<NKikimrDataEvents::ELockMode>& lockMode, const std::shared_ptr<TActivityChecker>& activityChecker,
+        const bool noTxWrite, const NActors::TActorId& bufferizationPortionsActorId, const bool isBulk, const bool passWriteGate)
         : TabletId(tabletId)
         , BufferizationPortionsActorId(bufferizationPortionsActorId)
         , TabletActorId(tabletActorId)

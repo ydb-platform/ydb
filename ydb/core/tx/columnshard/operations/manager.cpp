@@ -67,10 +67,10 @@ bool TOperationsManager::Load(NTabletFlatExecutor::TTransactionContext& txc) {
             YDB_LOG_VERIFY(Operations.emplace(operation->GetWriteId(), operation).second);
             LinkInsertWriteIdToOperationWriteId(operation->GetInsertWriteIds(), operation->GetWriteId());
 
-            auto it = LockFeatures.try_emplace(lockId, lockId, 0).first;
-            it->second.AddWriteOperation(operation);
+            auto& lock = GetOrCreateLock(lockId, 0);
+            lock.AddWriteOperation(operation);
             // all the operations are finished at the moment of transaction proposal (or later)
-            it->second.OnWriteOperationFinished();
+            lock.OnWriteOperationFinished();
             LastWriteId = std::max(LastWriteId, operation->GetWriteId());
             if (!rowset.Next()) {
                 return false;
@@ -87,8 +87,7 @@ bool TOperationsManager::Load(NTabletFlatExecutor::TTransactionContext& txc) {
             const ui64 lockId = rowset.GetValue<Schema::OperationTxIds::LockId>();
             const ui64 txId = rowset.GetValue<Schema::OperationTxIds::TxId>();
 
-            auto it = LockFeatures.try_emplace(lockId, lockId, 0).first;
-            auto& lock = it->second;
+            auto& lock = GetOrCreateLock(lockId, 0);
 
             YDB_LOG_VERIFY(lock.TryProposeTransaction(txId),
                 {"lockId", lockId},

@@ -112,7 +112,7 @@ struct TEvInternalScan: public TEventLocal<TEvInternalScan, EvInternalScan> {
 private:
     YDB_READONLY_DEF(NColumnShard::TUnifiedPathId, PathId);
     YDB_READONLY(NOlap::TSnapshot, Snapshot, NOlap::TSnapshot::Zero());
-    YDB_READONLY_DEF(std::optional<ui64>, LockId);
+    YDB_READONLY_DEF(ui64, LockId);
     YDB_READONLY_DEF(bool, ReadOnlyConflicts);
     YDB_ACCESSOR(bool, Reverse, false);
     YDB_ACCESSOR(ui32, ItemsLimit, 0);
@@ -130,8 +130,7 @@ public:
         ColumnIds.emplace_back(id);
     }
 
-    TEvInternalScan(const NColumnShard::TUnifiedPathId pathId, const NOlap::TSnapshot& snapshot, const std::optional<ui64> lockId,
-        const bool readOnlyConflicts)
+    TEvInternalScan(const NColumnShard::TUnifiedPathId pathId, const NOlap::TSnapshot& snapshot, const ui64 lockId, const bool readOnlyConflicts)
         : PathId(pathId)
         , Snapshot(snapshot)
         , LockId(lockId)

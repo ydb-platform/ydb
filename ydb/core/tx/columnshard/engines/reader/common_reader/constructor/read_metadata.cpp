@@ -9,7 +9,6 @@
 #include <ydb/core/tx/columnshard/engines/reader/simple_reader/iterator/collections/constructors.h>
 #include <ydb/core/tx/columnshard/engines/reader/trivial_reader/iterator/collections/constructors.h>
 #include <ydb/core/tx/columnshard/transactions/locks/read_finished.h>
-#include <ydb/core/tx/columnshard/transactions/locks/read_start.h>
 
 namespace NKikimr::NOlap::NReader::NCommon {
 
@@ -25,13 +24,8 @@ TConclusionStatus TReadMetadata::Init(const NColumnShard::TColumnShard* owner, c
     InitShardingInfo(read.GetTableMetadataAccessor());
     TxId = read.TxId;
     LockId = read.LockId;
-    auto lockNodeId = read.LockNodeId;
     LockMode = read.LockMode;
     if (LockId) {
-        owner->GetOperationsManager().RegisterLock(*LockId, owner->Generation());
-        if (lockNodeId.has_value()) {
-            owner->SubscribeLockIfNotAlready(LockId.value(), lockNodeId.value());
-        }
         LockSharingInfo = owner->GetOperationsManager().GetLockVerified(*LockId).GetSharingInfo();
     }
     if (!owner->GetIndexOptional()) {
@@ -172,9 +166,9 @@ void TReadMetadata::DoOnBeforeStartReading(NColumnShard::TColumnShard& owner) co
         return;
     }
 
-    auto evWriter = std::make_shared<NOlap::NTxInteractions::TEvReadStartWriter>(TableMetadataAccessor->GetPathIdVerified(),
-        GetResultSchema()->GetIndexInfo().GetPrimaryKey(), GetPKRangesFilterPtr(), GetMaybeConflictingLockIds());
-    owner.GetOperationsManager().AddEventForLock(owner, *LockId, evWriter);
+    for (ui64 writerLockId : GetMaybeConflictingLockIds()) {
+        owner.GetOperationsManager().GetLockVerified(writerLockId).AddNotifyOnCommit({ *LockId });
+    }
 }
 
 void TReadMetadata::DoOnReplyConstruction(const ui64 tabletId, NKqp::NInternalImplementation::TEvScanData& scanData) const {

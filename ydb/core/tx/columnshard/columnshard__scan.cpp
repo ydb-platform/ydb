@@ -39,6 +39,11 @@ void TColumnShard::Handle(TEvDataShard::TEvKqpScan::TPtr& ev, const TActorContex
             TabletID(), ev->Sender, record.GetGeneration(), record.GetTablePath(), "invalid scan snapshot", readVersion.DebugString(), ctx);
         return;
     }
+    if (record.HasLockTxId() && record.RangesSize() == 0) {
+        NOlap::NReader::SendScanError(TabletID(), ev->Sender, record.GetGeneration(), record.GetTablePath(), "missing key range",
+            "a locking scan requires at least one key range", ctx);
+        return;
+    }
 
     YDB_LOG_DEBUG("EvScan at tablet",
         {"txId", txId},

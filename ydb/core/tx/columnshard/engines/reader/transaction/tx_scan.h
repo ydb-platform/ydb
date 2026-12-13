@@ -60,6 +60,7 @@ public:
 private:
     TEvDataShard::TEvKqpScan::TPtr Ev;
     const TScanTarget Target;
+    std::shared_ptr<NColumnShard::TLockSharingInfo> ScanLock;
 };
 
 TConclusion<TScanTarget> BuildScanTarget(

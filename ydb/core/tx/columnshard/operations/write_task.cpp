@@ -45,8 +45,7 @@ bool TWriteTask::Execute(TColumnShard* owner, const TActorContext& ctx) const {
         LWTRACK(WriteDequeued, *Orbit, PathId.GetInternalPathId().GetRawValue(), owner->TabletID(), TxId, Cookie, ctx.Monotonic() - Created);
     }
 
-    owner->OperationsManager->RegisterLock(LockId, owner->Generation());
-    owner->SubscribeLockIfNotAlready(LockId, LockNodeId);
+    owner->RegisterLock(LockId, LockNodeId);
     auto writeOperation =
         owner->OperationsManager->CreateWriteOperation(PathId, LockId, Cookie, GranuleShardingVersionId, ModificationType, IsBulk);
 

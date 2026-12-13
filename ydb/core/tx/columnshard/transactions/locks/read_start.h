@@ -11,26 +11,20 @@ private:
     YDB_READONLY_DEF(NColumnShard::TUnifiedPathId, PathId);
     YDB_READONLY_DEF(std::shared_ptr<arrow::Schema>, Schema);
     YDB_READONLY_DEF(std::shared_ptr<TPKRangesFilter>, Filter);
-    YDB_READONLY_DEF(THashSet<ui64>, LockIdsForCheck);
 
-    virtual bool DoCheckInteraction(
-        const ui64 selfLockId, TInteractionsContext& /*context*/, TTxConflicts& /*conflicts*/, TTxConflicts& notifications) const override {
-        for (auto& lockIdToCommit : LockIdsForCheck) {
-            // when lockIdToCommit commits, selfLockId will be notified
-            notifications.Add(lockIdToCommit, selfLockId);
-        }
+    virtual bool DoCheckInteraction(const ui64 /*selfLockId*/, TInteractionsContext& /*context*/, TTxConflicts& /*conflicts*/,
+        TTxConflicts& /*notifications*/) const override {
         return true;
     }
 
     virtual std::shared_ptr<ITxEvent> DoBuildEvent() override;
 
 public:
-    TEvReadStartWriter(const NColumnShard::TUnifiedPathId pathId, const std::shared_ptr<arrow::Schema>& schema,
-        const std::shared_ptr<TPKRangesFilter>& filter, const THashSet<ui64>& lockIdsForCheck)
+    TEvReadStartWriter(
+        const NColumnShard::TUnifiedPathId pathId, const std::shared_ptr<arrow::Schema>& schema, const std::shared_ptr<TPKRangesFilter>& filter)
         : PathId(pathId)
         , Schema(schema)
         , Filter(filter)
-        , LockIdsForCheck(lockIdsForCheck)
     {
         YDB_LOG_VERIFY(PathId.IsValid());
         YDB_LOG_VERIFY(Schema);

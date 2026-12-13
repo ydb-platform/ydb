@@ -4,6 +4,7 @@
 #include "kqp_opt_join_tree_node.h"
 #include "bitset.h"
 
+#include <util/generic/scope.h>
 #include <util/generic/yexception.h>
 
 namespace NKikimr::NKqp {
@@ -94,6 +95,40 @@ private:
     ui32 CountCCRec(const TNodeSet&, const TNodeSet&, ui32, ui32);
 
 protected:
+    // The found edge of a csg-cmp pair with the conditions of every other inner edge between its sides added.
+    // The found edge alone can miss the keys that make the join a PK join, e.g. part.p_partkey = l_partkey
+    // instead of ps_partkey = l_partkey, ps_suppkey = l_suppkey. The keys are used to estimate the join only.
+    typename TJoinHypergraph<TNodeSet>::TEdge MakeCostEdge(
+        const TNodeSet& s1,
+        const TNodeSet& s2,
+        const typename TJoinHypergraph<TNodeSet>::TEdge& edge
+    ) const {
+        auto costEdge = edge;
+        if (edge.JoinKind != EJoinKind::InnerJoin || edge.LeftAny || edge.RightAny) {
+            return costEdge;
+        }
+
+        const bool leftIsS1 = IsSubset(edge.Left, s1);
+        const TNodeSet& lhs = leftIsS1 ? s1 : s2;
+        const TNodeSet& rhs = leftIsS1 ? s2 : s1;
+        for (const auto& other : Graph_.GetEdges()) {
+            if (other.JoinKind != EJoinKind::InnerJoin || other.LeftAny || other.RightAny || !other.Bridges(lhs, rhs)) {
+                continue;
+            }
+            for (size_t i = 0; i < other.LeftJoinKeys.size(); ++i) {
+                bool present = false;
+                for (size_t j = 0; j < costEdge.LeftJoinKeys.size() && !present; ++j) {
+                    present = costEdge.LeftJoinKeys[j] == other.LeftJoinKeys[i] && costEdge.RightJoinKeys[j] == other.RightJoinKeys[i];
+                }
+                if (!present) {
+                    costEdge.LeftJoinKeys.push_back(other.LeftJoinKeys[i]);
+                    costEdge.RightJoinKeys.push_back(other.RightJoinKeys[i]);
+                }
+            }
+        }
+        return costEdge;
+    }
+
     TJoinHypergraph<TNodeSet>& Graph_;
     size_t NNodes_;
     IProviderContext& Pctx_;  // Provider specific contexts?
@@ -245,6 +280,12 @@ public:
 
     THashMap<TNodeSet, std::vector<std::shared_ptr<IBaseOptimizerNode>>, std::hash<TNodeSet>> DpTable_;
     TOrderingsStateMachine& OrderingsFSM;
+
+    // Keys of every edge between the sides of the pair being emitted (see MakeCostEdge), used only to estimate its joins
+    const typename TJoinHypergraph<TNodeSet>::TEdge* CostEdge_ = nullptr;
+    const typename TJoinHypergraph<TNodeSet>::TEdge& CostKeys(const typename TJoinHypergraph<TNodeSet>::TEdge& edge) const {
+        return CostEdge_ ? *CostEdge_ : edge;
+    }
 };
 
 template <typename TNodeSet>
@@ -287,6 +328,8 @@ private:
         bool isCommutative,
         const TVector<TJoinColumn>& leftJoinKeys,
         const TVector<TJoinColumn>& rightJoinKeys,
+        const TVector<TJoinColumn>& leftCostKeys,
+        const TVector<TJoinColumn>& rightCostKeys,
         IProviderContext& ctx,
         TCardinalityHints::TCardinalityHint* maybeCardHint,
         TCardinalityHints::TCardinalityHint* maybeBytesHint,
@@ -324,6 +367,7 @@ private:
     auto maybeBytesHint = this->BytesHintsTable_.contains(joined) ? this->BytesHintsTable_[joined] : nullptr;
     auto maybeJoinAlgoHint = this->JoinAlgoHintsTable_.contains(joined) ? this->JoinAlgoHintsTable_[joined] : nullptr;
 
+    const auto costEdge = this->MakeCostEdge(s1, s2, *csgCmpEdge);
     auto bestJoin = PickBestJoin(
         leftNodes,
         rightNodes,
@@ -331,6 +375,8 @@ private:
         csgCmpEdge->IsCommutative,
         csgCmpEdge->LeftJoinKeys,
         csgCmpEdge->RightJoinKeys,
+        costEdge.LeftJoinKeys,
+        costEdge.RightJoinKeys,
         this->Pctx_,
         maybeCardHint,
         maybeBytesHint,
@@ -358,6 +404,8 @@ template <typename TNodeSet> TBestJoin TDPHypSolverClassic<TNodeSet>::PickBestJo
     bool isCommutative,
     const TVector<TJoinColumn>& leftJoinKeys,
     const TVector<TJoinColumn>& rightJoinKeys,
+    const TVector<TJoinColumn>& leftCostKeys,
+    const TVector<TJoinColumn>& rightCostKeys,
     IProviderContext& ctx,
     TCardinalityHints::TCardinalityHint* maybeCardHint,
     TCardinalityHints::TCardinalityHint* maybeBytesHint,
@@ -365,7 +413,7 @@ template <typename TNodeSet> TBestJoin TDPHypSolverClassic<TNodeSet>::PickBestJo
 ) {
     if (maybeJoinAlgoHint) {
         maybeJoinAlgoHint->Applied = true;
-        auto stats = ctx.ComputeJoinStatsV2(left->Stats, right->Stats, leftJoinKeys, rightJoinKeys, maybeJoinAlgoHint->Algo, joinKind, maybeCardHint, false, false, maybeBytesHint);
+        auto stats = ctx.ComputeJoinStatsV2(left->Stats, right->Stats, leftCostKeys, rightCostKeys, maybeJoinAlgoHint->Algo, joinKind, maybeCardHint, false, false, maybeBytesHint);
         return TBestJoin{.Stats = std::move(stats), .Algo = maybeJoinAlgoHint->Algo, .IsReversed = false};
     }
 
@@ -376,7 +424,7 @@ template <typename TNodeSet> TBestJoin TDPHypSolverClassic<TNodeSet>::PickBestJo
 
     for (auto joinAlgo : AllJoinAlgos) {
         if (ctx.IsJoinApplicable(left, right, leftJoinKeys, rightJoinKeys, joinAlgo, joinKind)){
-            auto stats = ctx.ComputeJoinStatsV2(left->Stats, right->Stats, leftJoinKeys, rightJoinKeys, joinAlgo, joinKind, maybeCardHint, false, false, maybeBytesHint);
+            auto stats = ctx.ComputeJoinStatsV2(left->Stats, right->Stats, leftCostKeys, rightCostKeys, joinAlgo, joinKind, maybeCardHint, false, false, maybeBytesHint);
             if (stats.Cost < bestCost) {
                 bestCost = stats.Cost;
                 bestAlgo = joinAlgo;
@@ -387,7 +435,7 @@ template <typename TNodeSet> TBestJoin TDPHypSolverClassic<TNodeSet>::PickBestJo
 
         if (isCommutative) {
             if (ctx.IsJoinApplicable(right, left, rightJoinKeys, leftJoinKeys, joinAlgo, joinKind)){
-                auto stats = ctx.ComputeJoinStatsV2(right->Stats, left->Stats,  rightJoinKeys, leftJoinKeys, joinAlgo, joinKind, maybeCardHint, false, false, maybeBytesHint);
+                auto stats = ctx.ComputeJoinStatsV2(right->Stats, left->Stats, rightCostKeys, leftCostKeys, joinAlgo, joinKind, maybeCardHint, false, false, maybeBytesHint);
                 if (stats.Cost < bestCost) {
                     bestCost = stats.Cost;
                     bestAlgo = joinAlgo;
@@ -735,12 +783,12 @@ template <typename TNodeSet> TBestJoin TDPHypSolverShuffleElimination<TNodeSet>:
     TCardinalityHints::TCardinalityHint* maybeBytesHint
 ) {
     if (maybeJoinAlgoHint) {
-        auto stats = this->Pctx_.ComputeJoinStatsV2(left->Stats, right->Stats, edge.LeftJoinKeys, edge.RightJoinKeys, maybeJoinAlgoHint->Algo, edge.JoinKind, maybeCardHint, shuffleLeftSide, shuffleRightSide, maybeBytesHint);
+        auto stats = this->Pctx_.ComputeJoinStatsV2(left->Stats, right->Stats, CostKeys(edge).LeftJoinKeys, CostKeys(edge).RightJoinKeys, maybeJoinAlgoHint->Algo, edge.JoinKind, maybeCardHint, shuffleLeftSide, shuffleRightSide, maybeBytesHint);
         if (!edge.IsCommutative) {
             return {.Stats = std::move(stats), .Algo = maybeJoinAlgoHint->Algo, .IsReversed = false};
         }
 
-        auto reversedStats = this->Pctx_.ComputeJoinStatsV2(right->Stats, left->Stats,  edge.RightJoinKeys, edge.LeftJoinKeys, maybeJoinAlgoHint->Algo, edge.JoinKind, maybeCardHint, shuffleRightSide, shuffleLeftSide, maybeBytesHint);
+        auto reversedStats = this->Pctx_.ComputeJoinStatsV2(right->Stats, left->Stats, CostKeys(edge).RightJoinKeys, CostKeys(edge).LeftJoinKeys, maybeJoinAlgoHint->Algo, edge.JoinKind, maybeCardHint, shuffleRightSide, shuffleLeftSide, maybeBytesHint);
         if (stats.Cost < reversedStats.Cost) {
             return {.Stats = std::move(stats), .Algo = maybeJoinAlgoHint->Algo, .IsReversed = false};
         } else {
@@ -750,9 +798,9 @@ template <typename TNodeSet> TBestJoin TDPHypSolverShuffleElimination<TNodeSet>:
 
     if (shuffleLeftSide || shuffleRightSide) { // we don't have rules to put shuffles into not grace join yet.
         auto joinAlgo = EJoinAlgoType::GraceJoin;
-        auto stats = this->Pctx_.ComputeJoinStatsV2(left->Stats, right->Stats, edge.LeftJoinKeys, edge.RightJoinKeys, EJoinAlgoType::GraceJoin, edge.JoinKind, maybeCardHint, shuffleLeftSide, shuffleRightSide, maybeBytesHint);
+        auto stats = this->Pctx_.ComputeJoinStatsV2(left->Stats, right->Stats, CostKeys(edge).LeftJoinKeys, CostKeys(edge).RightJoinKeys, EJoinAlgoType::GraceJoin, edge.JoinKind, maybeCardHint, shuffleLeftSide, shuffleRightSide, maybeBytesHint);
         if (this->Pctx_.IsJoinApplicable(left, right, edge.LeftJoinKeys, edge.RightJoinKeys, EJoinAlgoType::ReverseBlockJoin, edge.JoinKind)) {
-            auto revStats = this->Pctx_.ComputeJoinStatsV2(left->Stats, right->Stats, edge.LeftJoinKeys, edge.RightJoinKeys, EJoinAlgoType::ReverseBlockJoin, edge.JoinKind, maybeCardHint, shuffleLeftSide, shuffleRightSide, maybeBytesHint);
+            auto revStats = this->Pctx_.ComputeJoinStatsV2(left->Stats, right->Stats, CostKeys(edge).LeftJoinKeys, CostKeys(edge).RightJoinKeys, EJoinAlgoType::ReverseBlockJoin, edge.JoinKind, maybeCardHint, shuffleLeftSide, shuffleRightSide, maybeBytesHint);
             if (revStats.Cost < stats.Cost) {
                 stats = revStats;
                 joinAlgo = EJoinAlgoType::ReverseBlockJoin;
@@ -766,7 +814,7 @@ template <typename TNodeSet> TBestJoin TDPHypSolverShuffleElimination<TNodeSet>:
                 .IsReversed = false
             };
         }
-        auto reversedStats = this->Pctx_.ComputeJoinStatsV2(right->Stats, left->Stats, edge.RightJoinKeys, edge.LeftJoinKeys, EJoinAlgoType::GraceJoin, edge.JoinKind, maybeCardHint, shuffleRightSide, shuffleLeftSide, maybeBytesHint);
+        auto reversedStats = this->Pctx_.ComputeJoinStatsV2(right->Stats, left->Stats, CostKeys(edge).RightJoinKeys, CostKeys(edge).LeftJoinKeys, EJoinAlgoType::GraceJoin, edge.JoinKind, maybeCardHint, shuffleRightSide, shuffleLeftSide, maybeBytesHint);
         if (stats.Cost <= reversedStats.Cost) {
             return TBestJoin {
                 .Stats = std::move(stats),
@@ -788,7 +836,7 @@ template <typename TNodeSet> TBestJoin TDPHypSolverShuffleElimination<TNodeSet>:
 
     for (auto joinAlgo : AllJoinAlgos) {
         if (this->Pctx_.IsJoinApplicable(left, right, edge.LeftJoinKeys, edge.RightJoinKeys, joinAlgo, edge.JoinKind)){
-            auto stats = this->Pctx_.ComputeJoinStatsV2(left->Stats, right->Stats, edge.LeftJoinKeys, edge.RightJoinKeys, joinAlgo, edge.JoinKind, maybeCardHint, shuffleLeftSide, shuffleRightSide, maybeBytesHint);
+            auto stats = this->Pctx_.ComputeJoinStatsV2(left->Stats, right->Stats, CostKeys(edge).LeftJoinKeys, CostKeys(edge).RightJoinKeys, joinAlgo, edge.JoinKind, maybeCardHint, shuffleLeftSide, shuffleRightSide, maybeBytesHint);
             if (stats.Cost < bestCost) {
                 bestCost = stats.Cost;
                 bestAlgo = joinAlgo;
@@ -800,7 +848,7 @@ template <typename TNodeSet> TBestJoin TDPHypSolverShuffleElimination<TNodeSet>:
 
         if (edge.IsCommutative) {
             if (this->Pctx_.IsJoinApplicable(right, left, edge.RightJoinKeys, edge.LeftJoinKeys, joinAlgo, edge.JoinKind)){
-                auto stats = this->Pctx_.ComputeJoinStatsV2(right->Stats, left->Stats,  edge.RightJoinKeys, edge.LeftJoinKeys, joinAlgo, edge.JoinKind, maybeCardHint, shuffleRightSide, shuffleLeftSide, maybeBytesHint);
+                auto stats = this->Pctx_.ComputeJoinStatsV2(right->Stats, left->Stats, CostKeys(edge).RightJoinKeys, CostKeys(edge).LeftJoinKeys, joinAlgo, edge.JoinKind, maybeCardHint, shuffleRightSide, shuffleLeftSide, maybeBytesHint);
                 if (stats.Cost < bestCost) {
                     bestCost = stats.Cost;
                     bestAlgo = joinAlgo;
@@ -857,7 +905,7 @@ template <typename TNodeSet> std::array<std::shared_ptr<IBaseOptimizerNode>, 2> 
     std::size_t treeCount = 0;
 
     if ((this->Pctx_.IsJoinApplicable(left, right, edge.LeftJoinKeys, edge.RightJoinKeys, EJoinAlgoType::MapJoin, edge.JoinKind) && !maybeAlgoHint) || (maybeAlgoHint && maybeAlgoHint->Algo == EJoinAlgoType::MapJoin)) {
-        auto stats = this->Pctx_.ComputeJoinStatsV2(left->Stats, right->Stats, edge.LeftJoinKeys, edge.RightJoinKeys, EJoinAlgoType::MapJoin, edge.JoinKind, maybeCardHint, false, false, maybeBytesHint);
+        auto stats = this->Pctx_.ComputeJoinStatsV2(left->Stats, right->Stats, CostKeys(edge).LeftJoinKeys, CostKeys(edge).RightJoinKeys, EJoinAlgoType::MapJoin, edge.JoinKind, maybeCardHint, false, false, maybeBytesHint);
         auto tree = MakeJoinInternal(std::move(stats), left, right, edge.LeftJoinKeys, edge.RightJoinKeys, edge.JoinKind, EJoinAlgoType::MapJoin, edge.LeftAny, edge.RightAny, left->Stats.LogicalOrderings);
         tree->Stats.LogicalOrderings.InduceNewOrderings(edge.FDs | right->Stats.LogicalOrderings.GetFDs());
         trees[treeCount++] = std::move(tree);
@@ -866,7 +914,7 @@ template <typename TNodeSet> std::array<std::shared_ptr<IBaseOptimizerNode>, 2> 
     TOptimizerStatistics reversedMapJoinStatistics;
     reversedMapJoinStatistics.Cost = std::numeric_limits<double>::max();
     if ((edge.IsCommutative && this->Pctx_.IsJoinApplicable(right, left, edge.RightJoinKeys, edge.LeftJoinKeys, EJoinAlgoType::MapJoin, edge.JoinKind) && !maybeAlgoHint) || (edge.IsCommutative && maybeAlgoHint && maybeAlgoHint->Algo == EJoinAlgoType::MapJoin)) {
-        reversedMapJoinStatistics = this->Pctx_.ComputeJoinStatsV2(right->Stats, left->Stats, edge.RightJoinKeys, edge.LeftJoinKeys, EJoinAlgoType::MapJoin, edge.JoinKind, maybeCardHint, false, false, maybeBytesHint);
+        reversedMapJoinStatistics = this->Pctx_.ComputeJoinStatsV2(right->Stats, left->Stats, CostKeys(edge).RightJoinKeys, CostKeys(edge).LeftJoinKeys, EJoinAlgoType::MapJoin, edge.JoinKind, maybeCardHint, false, false, maybeBytesHint);
     }
 
     std::shared_ptr<TJoinOptimizerNodeInternal> tree;
@@ -904,7 +952,7 @@ template <typename TNodeSet> std::array<std::shared_ptr<IBaseOptimizerNode>, 2> 
     std::size_t treeCount = 0;
 
     if ((edge.IsCommutative && this->Pctx_.IsJoinApplicable(right, left, edge.RightJoinKeys, edge.LeftJoinKeys, EJoinAlgoType::MapJoin, edge.JoinKind) && !maybeAlgoHint) || (edge.IsCommutative && maybeAlgoHint && maybeAlgoHint->Algo == EJoinAlgoType::MapJoin)) {
-        auto stats = this->Pctx_.ComputeJoinStatsV2(right->Stats, left->Stats, edge.RightJoinKeys, edge.LeftJoinKeys, EJoinAlgoType::MapJoin, edge.JoinKind, maybeCardHint, false, false, maybeBytesHint);
+        auto stats = this->Pctx_.ComputeJoinStatsV2(right->Stats, left->Stats, CostKeys(edge).RightJoinKeys, CostKeys(edge).LeftJoinKeys, EJoinAlgoType::MapJoin, edge.JoinKind, maybeCardHint, false, false, maybeBytesHint);
         auto tree = MakeJoinInternal(std::move(stats), right, left, edge.RightJoinKeys, edge.LeftJoinKeys, edge.JoinKind, EJoinAlgoType::MapJoin, edge.RightAny, edge.LeftAny, right->Stats.LogicalOrderings);
         tree->Stats.LogicalOrderings.InduceNewOrderings(edge.FDs | left->Stats.LogicalOrderings.GetFDs());
         trees[treeCount++] = std::move(tree);
@@ -913,7 +961,7 @@ template <typename TNodeSet> std::array<std::shared_ptr<IBaseOptimizerNode>, 2> 
     TOptimizerStatistics mapJoinStatistics;
     mapJoinStatistics.Cost = std::numeric_limits<double>::max();
     if ((this->Pctx_.IsJoinApplicable(left, right, edge.LeftJoinKeys, edge.RightJoinKeys, EJoinAlgoType::MapJoin, edge.JoinKind) && !maybeAlgoHint) || (maybeAlgoHint && maybeAlgoHint->Algo == EJoinAlgoType::MapJoin)) {
-        mapJoinStatistics = this->Pctx_.ComputeJoinStatsV2(left->Stats, right->Stats, edge.LeftJoinKeys, edge.RightJoinKeys, EJoinAlgoType::MapJoin, edge.JoinKind, maybeCardHint, false, false, maybeBytesHint);
+        mapJoinStatistics = this->Pctx_.ComputeJoinStatsV2(left->Stats, right->Stats, CostKeys(edge).LeftJoinKeys, CostKeys(edge).RightJoinKeys, EJoinAlgoType::MapJoin, edge.JoinKind, maybeCardHint, false, false, maybeBytesHint);
     }
 
     std::shared_ptr<TJoinOptimizerNodeInternal> tree;
@@ -951,7 +999,7 @@ template <typename TNodeSet> std::array<std::shared_ptr<IBaseOptimizerNode>, 3> 
     std::size_t treeCount = 0;
 
     if ((this->Pctx_.IsJoinApplicable(left, right, edge.LeftJoinKeys, edge.RightJoinKeys, EJoinAlgoType::MapJoin, edge.JoinKind) && !maybeAlgoHint) || (maybeAlgoHint && maybeAlgoHint->Algo == EJoinAlgoType::MapJoin)) {
-        auto stats = this->Pctx_.ComputeJoinStatsV2(left->Stats, right->Stats, edge.LeftJoinKeys, edge.RightJoinKeys, EJoinAlgoType::MapJoin, edge.JoinKind, maybeCardHint, false, false, maybeBytesHint);
+        auto stats = this->Pctx_.ComputeJoinStatsV2(left->Stats, right->Stats, CostKeys(edge).LeftJoinKeys, CostKeys(edge).RightJoinKeys, EJoinAlgoType::MapJoin, edge.JoinKind, maybeCardHint, false, false, maybeBytesHint);
         auto tree = MakeJoinInternal(std::move(stats), left, right, edge.LeftJoinKeys, edge.RightJoinKeys, edge.JoinKind, EJoinAlgoType::MapJoin, edge.LeftAny, edge.RightAny, left->Stats.LogicalOrderings);
         tree->Stats.LogicalOrderings.InduceNewOrderings(edge.FDs | right->Stats.LogicalOrderings.GetFDs());
         trees[treeCount++] = std::move(tree);
@@ -959,7 +1007,7 @@ template <typename TNodeSet> std::array<std::shared_ptr<IBaseOptimizerNode>, 3> 
 
 
     if ((edge.IsCommutative && this->Pctx_.IsJoinApplicable(right, left, edge.RightJoinKeys, edge.LeftJoinKeys, EJoinAlgoType::MapJoin, edge.JoinKind) && !maybeAlgoHint) || (edge.IsCommutative && maybeAlgoHint && maybeAlgoHint->Algo == EJoinAlgoType::MapJoin)) {
-        auto stats = this->Pctx_.ComputeJoinStatsV2(right->Stats, left->Stats, edge.RightJoinKeys, edge.LeftJoinKeys, EJoinAlgoType::MapJoin, edge.JoinKind, maybeCardHint, false, false, maybeBytesHint);
+        auto stats = this->Pctx_.ComputeJoinStatsV2(right->Stats, left->Stats, CostKeys(edge).RightJoinKeys, CostKeys(edge).LeftJoinKeys, EJoinAlgoType::MapJoin, edge.JoinKind, maybeCardHint, false, false, maybeBytesHint);
         auto tree = MakeJoinInternal(std::move(stats), right, left, edge.RightJoinKeys, edge.LeftJoinKeys, edge.JoinKind, EJoinAlgoType::MapJoin, edge.RightAny, edge.LeftAny, right->Stats.LogicalOrderings);
         tree->Stats.LogicalOrderings.InduceNewOrderings(edge.FDs | left->Stats.LogicalOrderings.GetFDs());
         trees[treeCount++] = std::move(tree);
@@ -1049,11 +1097,11 @@ template <typename TNodeSet>  std::array<std::shared_ptr<IBaseOptimizerNode>, 2>
 ) {
     std::array<std::shared_ptr<IBaseOptimizerNode>, 2> trees = { nullptr, nullptr };
 
-    auto stats = this->Pctx_.ComputeJoinStatsV2(left->Stats, right->Stats, edge.LeftJoinKeys, edge.RightJoinKeys, EJoinAlgoType::Undefined, edge.JoinKind, maybeCardHint, false, false, maybeBytesHint);
+    auto stats = this->Pctx_.ComputeJoinStatsV2(left->Stats, right->Stats, CostKeys(edge).LeftJoinKeys, CostKeys(edge).RightJoinKeys, EJoinAlgoType::Undefined, edge.JoinKind, maybeCardHint, false, false, maybeBytesHint);
     trees[0] = MakeJoinInternal(std::move(stats), left, right, edge.LeftJoinKeys, edge.RightJoinKeys, edge.JoinKind, EJoinAlgoType::Undefined, edge.LeftAny, edge.RightAny, left->Stats.LogicalOrderings);
 
     if (edge.IsCommutative) {
-        auto reversedStats = this->Pctx_.ComputeJoinStatsV2(right->Stats, left->Stats, edge.RightJoinKeys, edge.LeftJoinKeys, EJoinAlgoType::Undefined, edge.JoinKind, maybeCardHint, false, false, maybeBytesHint);
+        auto reversedStats = this->Pctx_.ComputeJoinStatsV2(right->Stats, left->Stats, CostKeys(edge).RightJoinKeys, CostKeys(edge).LeftJoinKeys, EJoinAlgoType::Undefined, edge.JoinKind, maybeCardHint, false, false, maybeBytesHint);
         trees[1] = MakeJoinInternal(std::move(reversedStats), right, left, edge.RightJoinKeys, edge.LeftJoinKeys, edge.JoinKind, EJoinAlgoType::Undefined, edge.RightAny, edge.LeftAny, right->Stats.LogicalOrderings);
     }
 
@@ -1110,6 +1158,10 @@ template<typename TNodeSet> void TDPHypSolverShuffleElimination<TNodeSet>::EmitC
     auto maybeCardHint = this->CardHintsTable_.contains(joined) ? this->CardHintsTable_[joined] : nullptr;
     auto maybeBytesHint = this->BytesHintsTable_.contains(joined) ? this->BytesHintsTable_[joined] : nullptr;
     auto maybeJoinAlgoHint = this->JoinAlgoHintsTable_.contains(joined) ? this->JoinAlgoHintsTable_[joined] : nullptr;
+
+    const auto costEdge = this->MakeCostEdge(s1, s2, *csgCmpEdge);
+    CostEdge_ = &costEdge;
+    Y_DEFER { CostEdge_ = nullptr; };  // also on a timeout exception, costEdge dies with this frame
 
     for (const auto& leftNode: *leftNodes) {
         for (const auto& rightNode: *rightNodes) {

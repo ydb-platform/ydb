@@ -683,22 +683,16 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             return false;
         }
 
-        const auto& sourcePartitions = source.GetPartitions();
-        const auto& destinationPartitions = destination.GetPartitions();
-        if (sourcePartitions.size() != destinationPartitions.size()) {
-            error = "Topic switchover partition graph mismatch: different partition counts";
-            return false;
-        }
-
         THashMap<ui64, const NYdb::NTopic::TPartitionInfo*> sourceById;
-        for (const auto& partition : sourcePartitions) {
+        for (const auto& partition : source.GetPartitions()) {
             if (!sourceById.emplace(partition.GetPartitionId(), &partition).second) {
                 error = "Topic switchover partition graph mismatch: duplicate source partition ID";
                 return false;
             }
         }
 
-        for (const auto& partition : destinationPartitions) {
+        // The mirror can replay missing splits if existing partitions have the same parents.
+        for (const auto& partition : destination.GetPartitions()) {
             const auto it = sourceById.find(partition.GetPartitionId());
             if (it == sourceById.end()) {
                 error = TStringBuilder() << "Topic switchover partition graph mismatch: unexpected destination partition "
@@ -706,12 +700,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
                 return false;
             }
             const auto& expected = *it->second;
-            if (partition.GetActive() != expected.GetActive()
-                || !std::ranges::is_permutation(partition.GetParentPartitionIds(), expected.GetParentPartitionIds())
-                || !std::ranges::is_permutation(partition.GetChildPartitionIds(), expected.GetChildPartitionIds())
-                || partition.GetFromBound() != expected.GetFromBound()
-                || partition.GetToBound() != expected.GetToBound())
-            {
+            if (!std::ranges::is_permutation(partition.GetParentPartitionIds(), expected.GetParentPartitionIds())) {
                 error = TStringBuilder() << "Topic switchover partition graph mismatch at partition "
                     << partition.GetPartitionId();
                 return false;

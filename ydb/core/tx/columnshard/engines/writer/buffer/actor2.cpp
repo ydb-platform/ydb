@@ -7,6 +7,19 @@
 
 namespace NKikimr::NOlap::NWritingPortions {
 
+namespace {
+
+// Zero disables bufferization; an unset value falls back to the proto default.
+std::optional<TDuration> GetConfiguredFlushDuration() {
+    const ui32 durationMs = AppDataVerified().ColumnShardConfig.GetWritingBufferDurationMs();
+    if (!durationMs) {
+        return std::nullopt;
+    }
+    return TDuration::MilliSeconds(durationMs);
+}
+
+}   // namespace
+
 TActor::TActor(ui64 tabletId, const TActorId& parent)
     : TabletId(tabletId)
     , ParentActorId(parent)
@@ -15,14 +28,15 @@ TActor::TActor(ui64 tabletId, const TActorId& parent)
 
 void TActor::Bootstrap() {
     Become(&TThis::StateWait);
-    if (AppDataVerified().ColumnShardConfig.HasWritingBufferDurationMs()) {
-        FlushDuration = TDuration::MilliSeconds(AppDataVerified().ColumnShardConfig.GetWritingBufferDurationMs());
-    } else {
-        FlushDuration = std::nullopt;
+    FlushDuration = GetConfiguredFlushDuration();
+}
+
+void TActor::ScheduleFlush() {
+    if (FlushScheduled || !FlushDuration) {
+        return;
     }
-    if (FlushDuration) {
-        Schedule(*FlushDuration, new TEvFlushBuffer);
-    }
+    Schedule(*FlushDuration, new TEvFlushBuffer);
+    FlushScheduled = true;
 }
 
 void TActor::Flush() {
@@ -34,15 +48,9 @@ void TActor::Flush() {
 }
 
 void TActor::Handle(TEvFlushBuffer::TPtr& /*ev*/) {
-    if (AppDataVerified().ColumnShardConfig.HasWritingBufferDurationMs() && AppDataVerified().ColumnShardConfig.GetWritingBufferDurationMs()) {
-        FlushDuration = TDuration::MilliSeconds(AppDataVerified().ColumnShardConfig.GetWritingBufferDurationMs());
-    } else {
-        FlushDuration = std::nullopt;
-    }
+    FlushScheduled = false;
+    FlushDuration = GetConfiguredFlushDuration();
     Flush();
-    if (FlushDuration) {
-        Schedule(*FlushDuration, new TEvFlushBuffer);
-    }
 }
 
 void TActor::Handle(TEvAddInsertedDataToBuffer::TPtr& ev) {
@@ -66,9 +74,13 @@ void TActor::Handle(TEvAddInsertedDataToBuffer::TPtr& ev) {
     it->second.AddUnit(TWriteUnit(evBase->GetWriteData(), evBase->GetRecordBatch()));
     const bool forceFlush =
         columnShardConfig.GetOnlyBulkUpsertWritingBuffer() ? !isBulkUpsert || !columnShardConfig.GetBulkUpsertRequireAllColumns() : false;
+    FlushDuration = GetConfiguredFlushDuration();
     if (it->second.GetSumSize() > (ui64)columnShardConfig.GetWritingBufferVolumeBytes() || !FlushDuration || forceFlush) {
         SumSize -= it->second.GetSumSize();
         it->second.Flush(TabletId);
+        Aggregations.erase(it);
+    } else {
+        ScheduleFlush();
     }
 }
 

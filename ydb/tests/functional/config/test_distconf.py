@@ -645,7 +645,21 @@ class TestKiKiMRDistConfBasic(DistConfKiKiMRTest):
     def test_replace_config_unknown_fields(self, location):
         check_replace_config_unknown_fields(self.cluster, self.cluster.config_client, location)
 
-    def test_dry_run_valid_config_not_applied(self):
+    def test_replace_toggles_commit_barrier(self):
+        client = self.cluster.config_client
+        current = yaml.safe_load(fetch_config(client))
+        barrier = 'enable_distconf_commit_barrier'
+        policy = current['config']['self_management_config']
+        assert not policy.get(barrier, False)
+
+        for field, value in ((barrier, True), (barrier, False), ('automatic_state_storage_management', False)):
+            policy[field] = value
+            bump_config_version(current)
+            operation = client.replace_config(yaml.dump(current)).operation
+            assert operation.status == StatusIds.SUCCESS, operation
+            assert yaml.safe_load(fetch_config(client)) == current
+
+    def test_dry_run_valid_config_not_applied(self, tmp_path):
         fetched_config = fetch_config(self.cluster.config_client)
         dumped_config = yaml.safe_load(fetched_config)
         original_version = dumped_config['metadata']['version']
@@ -657,10 +671,15 @@ class TestKiKiMRDistConfBasic(DistConfKiKiMRTest):
                     if 'expected_slot_count' in drive:
                         drive['expected_slot_count'] = drive['expected_slot_count'] + 1
 
-        replace_config_response = self.cluster.config_client.replace_config(
-            yaml.dump(dumped_config), dry_run=True)
-        logger.debug(f"dry_run replace_config_response: {replace_config_response}")
-        assert_that(replace_config_response.operation.status == StatusIds.SUCCESS)
+        config_path = tmp_path / 'config.yaml'
+        config_path.write_text(yaml.dump(dumped_config))
+        node = self.cluster.nodes[1]
+        command = [self.configurator.get_ydb_cli_path(), '--endpoint', f'grpc://{node.host}:{node.grpc_port}',
+                   'admin', 'cluster', 'config', 'replace', '-f', str(config_path)]
+        with open(os.devnull, 'rb') as stdin:
+            yatest.common.execute(command + ['--dry-run'], stdin=stdin, timeout=30)
+            declined = yatest.common.execute(command, stdin=stdin, check_exit_code=False, timeout=30)
+        assert declined.exit_code == 1, declined.std_err
 
         fetched_after_dry_run = fetch_config(self.cluster.config_client)
         fetched_after_dry_run_parsed = yaml.safe_load(fetched_after_dry_run)
@@ -742,6 +761,12 @@ class TestKiKiMRDistConfBasic(DistConfKiKiMRTest):
         assert_that(fetched_after_dry_run_parsed['metadata']['version'] == original_version)
         assert fetched_after_dry_run_parsed.get('config', {}).get('self_management_config', {}).get('enabled', False) is True, \
             "Distconf should still be enabled after dry_run"
+
+
+class TestKiKiMRDistConfBlock82(DistConfKiKiMRTest):
+    erasure = Erasure.BLOCK_8_2
+    nodes_count = 12
+    test_cluster_is_operational_with_distconf = TestKiKiMRDistConfBasic.test_cluster_is_operational_with_distconf
 
 
 class TestDistConfBootstrapValidation:

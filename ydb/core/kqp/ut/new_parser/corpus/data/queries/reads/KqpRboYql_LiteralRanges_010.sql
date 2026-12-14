@@ -1,0 +1,1 @@
+SELECT k, v FROM `/Root/t2` WHERE k IS NULL;

@@ -7,7 +7,9 @@
 
 namespace NKikimr::NKqp {
 
-TExplainContext::TExplainContext() = default;
+TExplainContext::TExplainContext(bool enableCompilerOptimizations)
+    : EnableCompilerOptimizations(enableCompilerOptimizations)
+{}
 TExplainContext::~TExplainContext() = default;
 
 NEval::TSession& TExplainContext::Evaluation() noexcept {

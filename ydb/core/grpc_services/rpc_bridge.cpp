@@ -1,6 +1,8 @@
 #include "rpc_bridge_base.h"
 
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
+#include <ydb/core/blobstorage/base/bridge_events.h>
+#include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/blobstorage/nodewarden/node_warden.h>
 #include <ydb/core/grpc_services/rpc_common/rpc_common.h>
 #include <ydb/core/base/bridge.h>
@@ -568,6 +570,78 @@ public:
             "Pile is being removed from the cluster, but its parts of storage groups can't be deleted");
     }
 };
+
+using TEvSetBackupCredentialsRequest = TGrpcRequestOperationCall<Ydb::Bridge::SetBackupCredentialsRequest,
+    Ydb::Bridge::SetBackupCredentialsResponse>;
+
+class TSetBackupCredentialsRequest : public TBridgeRequestGrpc<TSetBackupCredentialsRequest, TEvSetBackupCredentialsRequest,
+        Ydb::Bridge::SetBackupCredentialsResult> {
+    using TBase = TBridgeRequestGrpc<TSetBackupCredentialsRequest, TEvSetBackupCredentialsRequest,
+        Ydb::Bridge::SetBackupCredentialsResult>;
+    TActorId Pipe;
+
+public:
+    using TBase::TBase;
+
+    bool ValidateRequest(Ydb::StatusIds::StatusCode& status, NYql::TIssues& issues) {
+        const auto& request = *GetProtoRequest();
+        Request_->AddAuditLogPart("pile_name", request.pile_name());
+        if (!CheckAdministrator(status, issues)) {
+            return false;
+        }
+        if (request.access_key().empty() || request.secret_key().empty()) {
+            status = Ydb::StatusIds::BAD_REQUEST;
+            issues.AddIssue("Both S3 credential fields are required");
+            return false;
+        }
+        return true;
+    }
+
+    void SendRequest(const TActorContext&) {
+        Pipe = Register(NTabletPipe::CreateClient(SelfId(), MakeBSControllerID(), NTabletPipe::TClientConfig()));
+        auto request = std::make_unique<TEvBlobStorage::TEvControllerSetBackupCredentials>();
+        request->Record.SetPileName(GetProtoRequest()->pile_name());
+        request->Record.SetAccessKey(GetProtoRequest()->access_key());
+        request->Record.SetSecretKey(GetProtoRequest()->secret_key());
+        request->Record.SetUserToken(Request_->GetSerializedToken());
+        NTabletPipe::SendData(SelfId(), Pipe, request.release());
+    }
+
+    STFUNC(StateFunc) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvBlobStorage::TEvControllerSetBackupCredentialsResult, Handle);
+            hFunc(TEvTabletPipe::TEvClientConnected, [&](auto& msg) {
+                if (msg->Get()->Status != NKikimrProto::OK) {
+                    Unavailable();
+                }
+            });
+            cFunc(TEvTabletPipe::EvClientDestroyed, Unavailable);
+            default: return TBase::StateFuncBase(ev);
+        }
+    }
+
+    void Handle(TEvBlobStorage::TEvControllerSetBackupCredentialsResult::TPtr& ev) {
+        const auto& result = ev->Get()->Record;
+        if (result.GetStatus() == Ydb::StatusIds::SUCCESS) {
+            ReplyWithResult(Ydb::StatusIds::SUCCESS, Ydb::Bridge::SetBackupCredentialsResult(), ActorContext());
+        } else {
+            Reply(result.GetStatus(), result.GetError(), NKikimrIssues::TIssuesIds::DEFAULT_ERROR, ActorContext());
+        }
+    }
+
+    void Unavailable() {
+        Reply(Ydb::StatusIds::UNAVAILABLE, "Storage controller is unavailable", NKikimrIssues::TIssuesIds::DEFAULT_ERROR, ActorContext());
+    }
+
+    void PassAway() override {
+        NTabletPipe::CloseAndForgetClient(SelfId(), Pipe);
+        TBase::PassAway();
+    }
+};
+
+void DoSetBackupCredentials(std::unique_ptr<IRequestOpCtx> p, const IFacilityProvider&) {
+    TActivationContext::AsActorContext().Register(new TSetBackupCredentialsRequest(p.release()));
+}
 
 void DoUpdateClusterState(std::unique_ptr<IRequestOpCtx> p, const IFacilityProvider&) {
     TActivationContext::AsActorContext().Register(new TUpdateClusterStateRequest(p.release()));

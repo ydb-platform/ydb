@@ -237,7 +237,13 @@ namespace NActors {
             return InvalidComponent;
         }
 
-        TSettings::~TSettings() = default;
+        TSettings::~TSettings() {
+            if (Sinks) {
+                for (auto sink: *Sinks) {
+                    sink.second->Stop();
+                }
+            }
+        }
 
     }
 

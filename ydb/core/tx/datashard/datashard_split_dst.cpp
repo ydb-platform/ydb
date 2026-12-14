@@ -216,10 +216,13 @@ private:
                 state.SerializedResult = protoState.GetSerializedResult();
                 if (protoState.HasGcWriteSeqNum()) {
                     state.GcWriteSeqNum = protoState.GetGcWriteSeqNum();
-                    AFL_ENSURE(ancestor.TabletId == ancestor.CreatedOn && *state.GcWriteSeqNum
-                            && *state.GcWriteSeqNum <= state.WriteSeqNum)
-                        ("owner", ancestor.TabletId)("createdOn", ancestor.CreatedOn)("writer", state.WriterIndex)
-                        ("gcWriteSeqNum", *state.GcWriteSeqNum)("writeSeqNum", state.WriteSeqNum);
+                    YDB_LOG_ENSURE(ancestor.TabletId == ancestor.CreatedOn && *state.GcWriteSeqNum
+                            && *state.GcWriteSeqNum <= state.WriteSeqNum,
+                        {"owner", ancestor.TabletId},
+                        {"createdOn", ancestor.CreatedOn},
+                        {"writer", state.WriterIndex},
+                        {"gcWriteSeqNum", *state.GcWriteSeqNum},
+                        {"writeSeqNum", state.WriteSeqNum});
                 }
                 ui64 maxBranchWriteSeqNum = 0;
                 TSet<TVector<ui64>> paths;
@@ -504,16 +507,17 @@ public:
         for (const auto& snapshot : record.GetPersistentSnapshots()) {
             TSnapshotKey key(snapshot.GetOwnerId(), snapshot.GetPathId(), snapshot.GetStep(), snapshot.GetTxId());
             if (!isFirstSnapshot) {
-                // The same key should have the same data
                 receivedKeys.insert(key);
                 continue;
             }
 
-            Self->GetSnapshotManager().PersistAddSnapshot(
-                db, key,
-                snapshot.GetName(),
-                snapshot.GetFlags(),
-                TDuration::MilliSeconds(snapshot.GetTimeoutMs()));
+            // A merged shard may still owe a result for one of its source ranges.
+            // Retrying can publish another copy on ranges that already received it.
+            ui64 flags = snapshot.GetFlags();
+            if (Self->DstSplitDescription->SourceRangesSize() > 1) {
+                flags &= ~TSnapshot::FlagChecksumResultPublished;
+            }
+            Self->GetSnapshotManager().PersistAddSnapshot(db, key, snapshot.GetName(), flags, TDuration::MilliSeconds(snapshot.GetTimeoutMs()));
         }
 
         // Snapshots are only valid when received from all source shards

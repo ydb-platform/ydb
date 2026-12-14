@@ -251,4 +251,47 @@ Y_UNIT_TEST_SUITE(TSchemeShardDatabaseSchemaVersion) {
         UNIT_ASSERT_VALUES_EQUAL(SchemaVersion(runtime, tenantSchemeShard, "/MyRoot/USER_0"), tenantAfter);
         UNIT_ASSERT_VALUES_EQUAL(SchemaVersion(runtime), rootBefore);
     }
+
+    Y_UNIT_TEST(OnlyTheDatabaseRootHasIt) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestMkDir(runtime, ++txId, "/MyRoot", "dir");
+        TestCreateTable(runtime, ++txId, "/MyRoot/dir", R"(
+            Name: "table"
+            Columns { Name: "key" Type: "Uint64" }
+            KeyColumnNames: ["key"]
+        )");
+        TestCreateExtSubDomain(runtime, ++txId, "/MyRoot", R"(Name: "USER_0")");
+        TestAlterExtSubDomain(runtime, ++txId, "/MyRoot", R"(
+            Name: "USER_0"
+            StoragePools { Name: "pool-1" Kind: "pool-kind-1" }
+            PlanResolution: 50
+            Coordinators: 1
+            Mediators: 1
+            TimeCastBucketsPerMediator: 2
+            ExternalSchemeShard: true
+        )");
+        env.TestWaitNotification(runtime, {txId, txId - 1, txId - 2, txId - 3});
+
+        ui64 tenantSchemeShard = 0;
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/USER_0"), {NLs::ExtractTenantSchemeshard(&tenantSchemeShard)});
+        TestMkDir(runtime, tenantSchemeShard, ++txId, "/MyRoot/USER_0", "dir");
+        env.TestWaitNotification(runtime, txId, tenantSchemeShard);
+
+        SchemaVersion(runtime);
+        SchemaVersion(runtime, tenantSchemeShard, "/MyRoot/USER_0");
+
+        const auto hasNone = [&](ui64 schemeShard, const TString& path) {
+            const auto describe = DescribePath(runtime, schemeShard, path);
+            UNIT_ASSERT_VALUES_EQUAL_C(describe.GetStatus(), NKikimrScheme::StatusSuccess, path);
+            UNIT_ASSERT_C(!describe.GetPathDescription().GetDomainDescription().HasDatabaseSchemaVersion(), path);
+        };
+        hasNone(TTestTxConfig::SchemeShard, "/MyRoot/dir");
+        hasNone(TTestTxConfig::SchemeShard, "/MyRoot/dir/table");
+        // the parent SchemeShard does not know the tenant database's counter
+        hasNone(TTestTxConfig::SchemeShard, "/MyRoot/USER_0");
+        hasNone(tenantSchemeShard, "/MyRoot/USER_0/dir");
+    }
 }

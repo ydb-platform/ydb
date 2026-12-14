@@ -42,6 +42,7 @@ struct TBridgeProxyPoolCounters;
 
 static constexpr ui32 MaxProtobufSize = 67108000;
 static constexpr ui32 MaxVDiskBlobSize = 10 << 20; // 10 megabytes
+static constexpr ui32 MaxVMultiPutItemSize = 512 << 10; // including the disk blob header
 static constexpr ui64 MaxCollectGarbageFlagsPerMessage = 10000;
 
 static constexpr TDuration VDiskCooldownTimeout = TDuration::Seconds(15);
@@ -200,11 +201,19 @@ struct TEvBlobStorage {
         EvVSync,
         EvVSyncFull,
         EvVSyncGuid,
+        EvVDiskLeaderElectionHello,
+        EvVDiskLeaderElectionRequestVote,
+        EvVDiskLeaderElectionHeartbeat,
+        EvVDiskLeaderElectionLeaderRemoved,
+        EvVDiskLeaderElectionStateReport,
 
         EvVDiskReply = EvPut + 5 * 512,                         /// 268 634 624
         EvVSyncResult,
         EvVSyncFullResult,
         EvVSyncGuidResult,
+        EvVDiskLeaderElectionHelloResult,
+        EvVDiskLeaderElectionRequestVoteResult,
+        EvVDiskLeaderElectionHeartbeatResult,
 
         // vdisk <-> controller interface,
         EvCnt = EvPut + 6 * 512,                                /// 268 635 136
@@ -299,7 +308,7 @@ struct TEvBlobStorage {
         EvSyncerCommitProxyDone,
         EvSyncerNeedFullRecovery,
         EvThroughputUpdate,
-        EvThroughputAddRequest,                                 /// 268 636 240
+        OBSOLETE_EvThroughputAddRequest,                        /// 268 636 240
         EvSyncerLostDataRecovered,
         EvSyncerGuidFirstRunDone,
         EvSyncerFullSyncedWithPeer,
@@ -434,6 +443,12 @@ struct TEvBlobStorage {
         EvChunkKeeperSpaceStat,
         EvFullSyncIdle,
         EvSyncLogReserveFullSync,
+        EvSyncLogWatch,
+        EvSyncerTailAppend,
+        EvSyncerTailAppended,
+        EvSyncerTailRead,
+        EvSyncerTailFragment,
+        EvSyncerTailSpoolError,
 
         EvYardInitResult = EvPut + 9 * 512,                     /// 268 636 672
         EvLogResult,
@@ -512,6 +527,12 @@ struct TEvBlobStorage {
         EvCompactionBidder,
         EvCompactionArbiter,
         EvSyncLogReserveFullSyncResult,
+        EvSyncLogChanged,
+        EvFullSyncTailCommitted,
+        EvFullSyncBaselineReady,
+        EvDrainFullSyncTail,
+        EvCancelFullSyncJob,
+        EvAdoptFullSyncTail,
 
         // internal proxy interface
         EvUnusedLocal1 = EvPut + 10 * 512, // Not used.    /// 268 637 184
@@ -586,6 +607,8 @@ struct TEvBlobStorage {
         EvControllerSubscribeDatabaseSpace          = 0x10031637,
         EvControllerQueryBridgeStorage             = 0x10031638,
         EvControllerQueryBridgeStorageResult       = 0x10031639,
+        EvControllerSetBackupCredentials             = 0x1003163a,
+        EvControllerSetBackupCredentialsResult       = 0x1003163b,
 
         // BSC interface result section
         EvControllerNodeServiceSetUpdate            = 0x10031802,
@@ -691,6 +714,18 @@ struct TEvBlobStorage {
         EvMirror3dcRepairScanResult,
         EvRunMirror3dcRepair,
         EvRunMirror3dcRepairResult,
+
+        EvVDiskLeaderElected,
+        EvVDiskLeaderRemoved,
+        EvVDiskLeaderQuorumChanged,
+        EvVDiskLeaderVDiskConnected,
+        EvVDiskLeaderVDiskDisconnected,
+        EvVDiskLeaderVDiskStateChanged,
+        EvVDiskLeaderPeerSend,
+        EvUnusedLocal5,
+        EvVDiskLeaderPeerMessage,
+        EvVDiskLeaderUpdateState,
+        EvVDiskLeaderPeerReset,
 
         EvEnd
     };
@@ -2770,6 +2805,14 @@ struct TEvBlobStorage {
     struct TEvVTakeSnapshotResult;
     struct TEvVReleaseSnapshot;
     struct TEvVReleaseSnapshotResult;
+    struct TEvVDiskLeaderElectionHello;
+    struct TEvVDiskLeaderElectionHelloResult;
+    struct TEvVDiskLeaderElectionRequestVote;
+    struct TEvVDiskLeaderElectionRequestVoteResult;
+    struct TEvVDiskLeaderElectionHeartbeat;
+    struct TEvVDiskLeaderElectionHeartbeatResult;
+    struct TEvVDiskLeaderElectionLeaderRemoved;
+    struct TEvVDiskLeaderElectionStateReport;
 
 
     struct TEvControllerRegisterNode;
@@ -2812,6 +2855,8 @@ struct TEvBlobStorage {
     struct TEvControllerSubscribeDatabaseSpace;
     struct TEvControllerQueryBridgeStorage;
     struct TEvControllerQueryBridgeStorageResult;
+    struct TEvControllerSetBackupCredentials;
+    struct TEvControllerSetBackupCredentialsResult;
     struct TEvControllerDatabaseSpaceState;
 
     struct TEvControllerAllocateDDiskBlockGroup;

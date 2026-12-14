@@ -266,6 +266,9 @@ private:
     // Stored bytes of the indexes selected for the given contexts. Inplace payload is included: the scan copies it.
     ui64 GetIndexesDataSizeForFetch(const THashMap<ui32, TFetchIndexContext>& indexes) const;
 
+    virtual TConclusion<NArrow::NSSA::TExecutionResult> DoStartDeduplication(
+        const NArrow::NSSA::TProcessorContext& context, const ui32 outputId) override;
+
     virtual TConclusion<NCommon::TExecutionResult> DoStartFetchImpl(
         const NArrow::NSSA::TProcessorContext& context, const std::vector<std::shared_ptr<NCommon::IKernelFetchLogic>>& fetchersExt) override;
 

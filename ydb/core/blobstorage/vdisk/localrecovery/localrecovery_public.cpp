@@ -465,6 +465,7 @@ namespace NKikimr {
             } else {
                 // read existing one
                 LocRecCtx->RecovInfo->EmptySyncer = false;
+                LocRecCtx->SyncerEntryPointLsn = it->second.Lsn;
                 const TRcBuf &entryPoint = it->second.Data;
                 TString errorReason;
                 if (!TSyncerData::CheckEntryPoint(LocRecCtx->VCtx->VDiskLogPrefix, SkeletonId,
@@ -637,7 +638,7 @@ namespace NKikimr {
                     if (trueMediaType != NPDisk::DEVICE_TYPE_UNKNOWN) {
                         LocRecCtx->HullCtx->VCtx->CostTracker.reset(new TBsCostTracker(
                                 LocRecCtx->HullCtx->VCtx->Top->GType, trueMediaType,
-                                LocRecCtx->HullCtx->VCtx->VDiskCounters,
+                                LocRecCtx->HullCtx->VCtx->VDiskCounters.Regular,
                                 Config->CostMetricsParametersByMedia[trueMediaType]
                         ));
                     }

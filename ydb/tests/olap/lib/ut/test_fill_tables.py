@@ -409,8 +409,22 @@ def test_compaction_uses_import_table_selection(monkeypatch, workload, selection
         ]
         for name in names
     ]
-    monkeypatch.setattr(fill_tables, 'execute_command', lambda *args, **kwargs: ExecutionResult(json.dumps(entries), '', False, 0))
     observed = {}
+    queries = []
+
+    from unittest.mock import MagicMock
+
+    def execute_query(query, **kwargs):
+        assert observed.get('row', []) == [f'/Root/db/data/{name}' for name in row_names]
+        assert observed.get('column', []) == [f'/Root/db/data/{name}' for name in column_names]
+        queries.append(query)
+
+    pool = MagicMock()
+    pool.__enter__.return_value.execute_with_retries.side_effect = execute_query
+    monkeypatch.setattr(fill_tables, '_cli_token_env', lambda: {})
+    monkeypatch.setattr(YdbCluster, 'get_ydb_driver', lambda: object())
+    monkeypatch.setattr(fill_tables.ydb, 'QuerySessionPool', lambda driver: pool)
+    monkeypatch.setattr(fill_tables, 'execute_command', lambda *args, **kwargs: ExecutionResult(json.dumps(entries), '', False, 0))
     monkeypatch.setattr(fill_tables, 'force_datashard_compact_legacy', lambda tables, *a, **k: observed.update(row=tables))
     monkeypatch.setattr(fill_tables, 'wait_column_compaction', lambda tables, *a, **k: observed.update(column=tables))
 
@@ -420,6 +434,7 @@ def test_compaction_uses_import_table_selection(monkeypatch, workload, selection
 
     assert observed.get('row', []) == [f'/Root/db/data/{name}' for name in row_names]
     assert observed.get('column', []) == [f'/Root/db/data/{name}' for name in column_names]
+    assert queries == ['\n'.join(f'ANALYZE `/Root/db/data/{name}`;' for name in row_names + column_names)]
 
 
 def test_cli_zero_compaction_timeout_skips_compaction(monkeypatch):
@@ -538,7 +553,7 @@ def test_query_replacement_is_validated_before_init(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize(('iam_token', 'expected_token'), [(None, 'ydb-token'), ('iam-token', 'iam-token')])
 def test_sdk_compaction_uses_cli_environment_token(monkeypatch, iam_token, expected_token):
-    from unittest.mock import Mock
+    from unittest.mock import MagicMock, Mock
     from ydb.tests.olap.lib import fill_tables
 
     monkeypatch.setenv('YDB_TOKEN', 'ydb-token')
@@ -548,6 +563,9 @@ def test_sdk_compaction_uses_cli_environment_token(monkeypatch, iam_token, expec
     driver = Mock()
     connect = Mock(return_value=driver)
     compact = Mock()
+    pool = MagicMock()
+    sessions = Mock(return_value=pool)
+    monkeypatch.setattr(fill_tables.ydb, 'QuerySessionPool', sessions)
     monkeypatch.setattr(YdbCluster, '_create_ydb_driver', connect)
     monkeypatch.setattr(fill_tables, 'force_datashard_compact_sdk', compact)
     monkeypatch.setattr(fill_tables, 'execute_command', lambda *a, **k: ExecutionResult('{"type":"table"}', '', False, 0))
@@ -557,6 +575,8 @@ def test_sdk_compaction_uses_cli_environment_token(monkeypatch, iam_token, expec
 
     connect.assert_called_once_with(YdbCluster.ydb_endpoint, filler.database, oauth=expected_token, iam_file=None)
     assert compact.call_args.args[0] is driver
+    sessions.assert_called_once_with(driver)
+    pool.__enter__.return_value.execute_with_retries.assert_called_once()
     driver.stop.assert_called_once_with()
 
 

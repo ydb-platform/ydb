@@ -93,16 +93,12 @@ namespace NKikimr {
                 Y_VERIFY_S(Iter.Valid(), VDiskLogPrefix);
                 Y_VERIFY_S(Iter.GetCurKey() <= id, VDiskLogPrefix);
                 if (Iter.GetCurKey() < id) {
-                    Iter.Next();
-                    Y_VERIFY_S(Iter.Valid(), VDiskLogPrefix);
-                    if (Iter.GetCurKey() < id) {
-                        Iter.Seek(id);
-                    }
+                    Iter.Seek(id);
                 }
                 Y_VERIFY_S(Iter.Valid() && Iter.GetCurKey() == id, VDiskLogPrefix);
 
                 // put iterator value to merger
-                Iter.PutToMerger(&Merger);
+                Iter.PutToMergerAndAdvance(&Merger);
                 Merger.Finish();
 
                 // obtain keep status

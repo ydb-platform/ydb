@@ -85,6 +85,10 @@ public:
 
     virtual TIntrusivePtr<IMutableFunctionRegistry> Clone() const = 0;
 
+    virtual TVector<NUdf::TUnwindFrameCallback> GetUnwindFrameCallbacks() const {
+        return {};
+    }
+
     struct TFunctionProperties {
         bool IsTypeAwareness = false;
         TMaybe<TString> PolyArgs;

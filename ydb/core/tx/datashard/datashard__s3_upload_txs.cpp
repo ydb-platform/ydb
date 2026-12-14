@@ -1,4 +1,5 @@
 #include "datashard_txs.h"
+#include "datashard_active_transaction.h"
 
 namespace NKikimr {
 namespace NDataShard {
@@ -18,6 +19,11 @@ bool TDataShard::TTxGetS3Upload::Execute(TTransactionContext& txc, const TActorC
 
     if (const auto* upload = Self->S3Uploads.Find(Ev->Get()->TxId)) {
         Reply.Reset(new TEvDataShard::TEvS3Upload(*upload));
+        if (upload->DataDigest) {
+            if (const auto* op = Self->FindSchemaTx(Ev->Get()->TxId); !op || op->Done) {
+                Reply->Upload->DataDigest.clear();
+            }
+        }
     } else {
         Reply.Reset(new TEvDataShard::TEvS3Upload);
     }
@@ -65,7 +71,17 @@ bool TDataShard::TTxChangeS3UploadStatus::Execute(TTransactionContext& txc, cons
     txc.DB.NoMoreReadsForTx();
 
     auto& msg = *Ev->Get();
-    const auto& upload = Self->S3Uploads.ChangeStatus(txc.DB, msg.TxId, msg.Status, std::move(msg.Error), std::move(msg.Parts));
+    if (!msg.PendingDataDigest.GetDigest().empty()) {
+        const auto* upload = Self->S3Uploads.Find(msg.TxId);
+        const auto* op = Self->FindSchemaTx(msg.TxId);
+        if (!upload || upload->Id != msg.PendingDataDigest.GetUploadId() || !op || op->Done) {
+            Reply.Reset(new TEvDataShard::TEvS3Upload);
+            return true;
+        }
+    }
+    const auto& upload = Self->S3Uploads.ChangeStatus(
+        txc.DB, msg.TxId, msg.Status, std::move(msg.Error), std::move(msg.Parts),
+        std::move(*msg.PendingDataDigest.MutableDigest()));
     Reply.Reset(new TEvDataShard::TEvS3Upload(upload));
 
     return true;

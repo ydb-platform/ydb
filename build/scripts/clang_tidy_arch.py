@@ -49,7 +49,7 @@ def main():
                     merge_global_stats(result_json, errors)
                 else:
                     merge_tidy_file(result_json, errors)
-            except Exception as e:
+            except Exception:
                 print(f'Exception caught during processing of file {inp}\n', file=sys.stderr)
                 raise
 

@@ -258,10 +258,16 @@ namespace NActors {
 
     private:
         TSharedData(TAtomicMove, TSharedData&& source) noexcept {
+#if defined(__cpp_lib_atomic_ref) && __cpp_lib_atomic_ref >= 201806L
             std::atomic_ref<size_t>(Size_).store(
                 std::exchange(source.Size_, 0), std::memory_order_release);
             std::atomic_ref<char*>(Data_).store(
                 std::exchange(source.Data_, nullptr), std::memory_order_release);
+#else
+            // Older standard libraries, including libcxxcuda11, have no atomic_ref.
+            AtomicSet(Size_, std::exchange(source.Size_, 0));
+            AtomicSet(Data_, std::exchange(source.Data_, nullptr));
+#endif
         }
 
         char* Data_;

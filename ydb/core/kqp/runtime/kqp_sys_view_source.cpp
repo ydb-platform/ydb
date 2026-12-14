@@ -90,14 +90,6 @@ public:
             ranges.emplace_back(protoRange);
         }
 
-        if (ranges.empty()) {
-            // Full scan — construct a range with NULL cells in From so scan actors
-            // don't interpret empty From as +inf.
-            ui32 keyColumnCount = Settings->GetKeyColumns().size();
-            TVector<TCell> fromCells(keyColumnCount ? keyColumnCount : 1); // at least one NULL cell
-            ranges.emplace_back(TSerializedTableRange(fromCells, true, TConstArrayRef<TCell>(), true));
-        }
-
         // Deserialize user token for access control checks in scan actors
         TIntrusiveConstPtr<NACLib::TUserToken> userToken;
         if (Settings->HasUserToken()) {

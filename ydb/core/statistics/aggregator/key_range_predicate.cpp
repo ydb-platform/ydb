@@ -2,14 +2,13 @@
 
 #include <ydb/core/scheme/scheme_type_info.h>
 #include <ydb/core/ydb_convert/ydb_convert.h>
+#include <ydb/library/sql_identifier/sql_identifier.h>
 #include <ydb/public/api/protos/ydb_value.pb.h>
 #include <ydb/public/lib/scheme_types/scheme_type_id.h>
 #include <yql/essentials/types/dynumber/dynumber.h>
 
 #include <util/string/builder.h>
-#include <util/string/escape.h>
 #include <util/string/join.h>
-#include <util/string/subst.h>
 #include <util/generic/algorithm.h>
 #include <util/generic/utility.h>
 #include <util/generic/yexception.h>
@@ -55,12 +54,6 @@ bool CanEncodeKeyRangePredicate(TConstArrayRef<NScheme::TTypeInfo> keyColumnType
 }
 
 namespace {
-
-TString EscapeYqlId(TStringBuf identifier) {
-    auto escaped = EscapeC(identifier);
-    SubstGlobal(escaped, "`", "\\`");
-    return TStringBuilder() << '`' << escaped << '`';
-}
 
 void AddDecimalParam(
     NYdb::TParamsBuilder& params,
@@ -240,7 +233,7 @@ bool BuildBoundExpr(
             error = TStringBuilder() << "missing name for key column at position " << i;
             return false;
         }
-        columns.push_back(EscapeYqlId(keyColumnNames[i]));
+        columns.push_back(QuoteYqlIdentifier(keyColumnNames[i]));
         if (bound[i].IsNull()) {
             anyNull = true;
             rhs.emplace_back();

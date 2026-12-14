@@ -1,41 +1,43 @@
-#include <util/datetime/cputimer.h>
-#include <yql/essentials/public/udf/udf_allocator.h>
 #include <yql/essentials/minikql/mkql_alloc.h>
+#include <yql/essentials/public/udf/udf_allocator.h>
 
-using namespace NKikimr;
-using namespace NKikimr::NMiniKQL;
-using namespace NKikimr::NUdf;
+#include <benchmark/benchmark.h>
+
+#include <array>
+#include <cstdlib>
 
 namespace {
-inline void MyFree(const void* p, size_t) {
-    free(const_cast<void*>(p));
+
+constexpr size_t BatchSize = 10;
+constexpr size_t AllocationSize = 32;
+
+void FreeMalloc(const void* pointer, size_t) {
+    free(const_cast<void*>(pointer));
 }
 
-template <void* (*Alloc)(ui64), void (*Free)(const void*, ui64)>
-void Test(const TString& name) {
-    TSimpleTimer timer;
-    for (ui32 i = 0; i < 100000000; ++i) {
-        std::array<void*, 10> strs;
-        for (void*& str : strs) {
-            void* p = Alloc(32);
-            *((volatile char*)p) = 0xff;
-            str = p;
+template <void* (*Allocate)(ui64), void (*Free)(const void*, ui64)>
+void RunAllocations(benchmark::State& state) {
+    for (auto _ : state) {
+        std::array<void*, BatchSize> pointers;
+        for (void*& pointer : pointers) {
+            pointer = Allocate(AllocationSize);
+            *static_cast<volatile char*>(pointer) = 0xff;
         }
-
-        for (void* p : strs) {
-            Free(p, 32);
+        for (void* pointer : pointers) {
+            Free(pointer, AllocationSize);
         }
     }
-
-    Cerr << "[" << name << "] Elapsed: " << timer.Get() << "\n";
 }
+
+void BenchmarkMalloc(benchmark::State& state) {
+    RunAllocations<&malloc, &FreeMalloc>(state);
+}
+BENCHMARK(BenchmarkMalloc)->Name("malloc");
+
+void BenchmarkMkql(benchmark::State& state) {
+    NKikimr::NMiniKQL::TScopedAlloc scopedAlloc(__LOCATION__);
+    RunAllocations<&UdfAllocateWithSize, &UdfFreeWithSize>(state);
+}
+BENCHMARK(BenchmarkMkql)->Name("mkql");
+
 } // namespace
-
-int main(int, char**) {
-    Test<&malloc, &MyFree>("malloc");
-    {
-        TScopedAlloc sopedAlloc(__LOCATION__);
-        Test<&UdfAllocateWithSize, &UdfFreeWithSize>("mkql");
-    }
-    return 0;
-}

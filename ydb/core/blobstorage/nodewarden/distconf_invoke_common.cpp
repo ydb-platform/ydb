@@ -6,6 +6,7 @@
 #include <ydb/core/util/address_classifier.h>
 
 #include <ydb/library/aclib/aclib.h>
+#include <google/protobuf/util/message_differencer.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT BS_NODE
 
@@ -129,11 +130,14 @@ namespace NKikimr::NStorage {
     void TInvokeRequestHandlerActor::ExecuteQuery() {
         std::visit(TOverloaded{
             [&](TInvokeExternalOperation& op) {
+                if ((op.LocalStateStorageSelfHealStep || op.SelfHealCommitToConfirm) && !Self->IsCurrentStateStorageSelfHealActor(op.Sender)) {
+                    throw TExRace() << "State Storage self-heal was superseded";
+                }
                 if (op.SelfHealCommitToConfirm) {
-                    if (!Self->IsCurrentStateStorageSelfHealActor(op.Sender)) {
-                        throw TExRace() << "State Storage self-heal was superseded";
-                    }
                     return StartCommitConfirmation(op.SelfHealCommitToConfirm.get());
+                }
+                if (op.LocalStateStorageSelfHealStep) {
+                    FilterStateStorageSelfHealStep(op.Command);
                 }
                 YDB_LOG_DEBUG("ExecuteQuery",
                     {"marker", "NWDC43"},
@@ -324,6 +328,16 @@ namespace NKikimr::NStorage {
             throw TExError() << "Use ApplyDataCenterStates to change DC availability";
         }
         CheckStaticGroupStateUpdate(proposed);
+        const auto& currentPiles = current.GetClusterStateDetails().GetPileRegistry().GetPiles();
+        const auto& nextPiles = proposed.GetClusterStateDetails().GetPileRegistry().GetPiles();
+        for (int i = 0; i < Max(currentPiles.size(), nextPiles.size()); ++i) {
+            const bool hasBackup = i < currentPiles.size() && currentPiles.Get(i).GetType() == NKikimrBridge::BACKUP;
+            const bool willHaveBackup = i < nextPiles.size() && nextPiles.Get(i).GetType() == NKikimrBridge::BACKUP;
+            if (hasBackup != willHaveBackup || (hasBackup &&
+                    !google::protobuf::util::MessageDifferencer::Equals(currentPiles.Get(i), nextPiles.Get(i)))) {
+                throw TExError() << "Use cluster config replace to change backup pile configuration";
+            }
+        }
         StartProposition(request->MutableConfig());
     }
 
@@ -411,9 +425,9 @@ namespace NKikimr::NStorage {
     }
 
     void TInvokeRequestHandlerActor::StartRecoveryProposition(TProcessCollectConfigsResult& result) {
-        Y_ABORT_UNLESS(result.RequiresRecoveryProposition && result.ConfigToPropose && result.PropositionBase);
+        Y_ABORT_UNLESS(result.RequiresRecoveryProposition && result.ConfigToPropose);
         RecoveryProposition = true;
-        StartPropositionImpl(&*result.ConfigToPropose, false, &*result.PropositionBase, false);
+        StartPropositionImpl(&*result.ConfigToPropose, false, result.PropositionBase ? &*result.PropositionBase : nullptr, false);
     }
 
     void TInvokeRequestHandlerActor::ResumeAfterBridgeRecovery() {
@@ -581,9 +595,13 @@ namespace NKikimr::NStorage {
             }
         }
 
-        TStorageConfigPtr base = propositionBase
-            ? std::make_shared<NKikimrBlobStorage::TStorageConfig>(*propositionBase) : Self->StorageConfig;
-        if (!base->GetGeneration() && !fromBootstrap) {
+        TStorageConfigPtr base;
+        if (propositionBase) {
+            base = std::make_shared<NKikimrBlobStorage::TStorageConfig>(*propositionBase);
+        } else if (!RecoveryProposition) {
+            base = Self->StorageConfig;
+        }
+        if (base && !base->GetGeneration() && !fromBootstrap) {
             throw TExError() << "First distconf config-changing command has to be BootstrapCluster";
         }
 
@@ -611,7 +629,8 @@ namespace NKikimr::NStorage {
 
         YieldToQueuedFailover();
         if (msg.ErrorReason) {
-            throw TExError() << "Config proposition failed: " << *msg.ErrorReason;
+            const auto status = BridgeFailover && msg.NoQuorum ? TResult::NO_QUORUM : TResult::ERROR;
+            return Finish(status, TStringBuilder() << "Config proposition failed: " << *msg.ErrorReason);
         } else if (RecoveryProposition && !std::holds_alternative<TCollectConfigsAndPropose>(Query)) {
             if (BridgeFailover) {
                 return ResumeAfterBridgeRecovery();
@@ -848,6 +867,13 @@ namespace NKikimr::NStorage {
     }
 
     void TDistributedConfigKeeper::HandleInvokeOnRoot(TEvNodeConfigInvokeOnRoot::TPtr ev) {
+        if (ev->Get()->LocalStateStorageSelfHealStep && (!Scepter || Binding || !IsCurrentStateStorageSelfHealActor(ev->Sender))) {
+            auto response = std::make_unique<TEvNodeConfigInvokeOnRootResult>();
+            response->Record.SetStatus(NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::RACE);
+            response->Record.SetErrorReason("State Storage self-heal was superseded");
+            SendInvokeResult(ev->Sender, SelfId(), ev->Cookie, ev->InterconnectSession, std::move(response));
+            return;
+        }
         if (ev->Get()->Record.HasValidateTargetedProposition()) {
             const auto& request = ev->Get()->Record.GetValidateTargetedProposition();
             const ui32 nodeId = ev->Sender.NodeId();
@@ -956,6 +982,7 @@ namespace NKikimr::NStorage {
                 .Sender = ev->Sender,
                 .SessionId = ev->InterconnectSession,
                 .Cookie = ev->Cookie,
+                .LocalStateStorageSelfHealStep = ev->Get()->LocalStateStorageSelfHealStep,
             });
         }
     }

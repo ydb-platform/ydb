@@ -280,7 +280,7 @@ Y_UNIT_TEST_SUITE(TDynamicKllSketchTest) {
             capacity += level.Items.capacity();
         }
         UNIT_ASSERT_VALUES_EQUAL(d.GetLevels().size(), 9);
-        UNIT_ASSERT_VALUES_EQUAL(capacity, 1);
+        UNIT_ASSERT_LE(capacity, 2u);
     }
 
 } // Y_UNIT_TEST_SUITE(TDynamicKllSketchTest)

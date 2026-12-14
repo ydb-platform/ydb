@@ -552,6 +552,20 @@ namespace NBridgeTest {
         Y_UNREACHABLE();
     }
 
+    inline Ydb::StatusIds::StatusCode SetBackupCredentials(TEnvironmentSetup& env, const TString& pile,
+            const TString& accessKey, const TString& secretKey) {
+        const auto caller = env.Runtime->AllocateEdgeActor(env.Settings.ControllerNodeId, __FILE__, __LINE__);
+        auto request = std::make_unique<TEvBlobStorage::TEvControllerSetBackupCredentials>();
+        request->Record.SetPileName(pile);
+        request->Record.SetAccessKey(accessKey);
+        request->Record.SetSecretKey(secretKey);
+        env.Runtime->SendToPipe(env.TabletId, caller, request.release(), 0, TTestActorSystem::GetPipeConfigWithRetries());
+        const auto reply = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvControllerSetBackupCredentialsResult>(
+            caller, true, env.Runtime->GetClock() + TDuration::Seconds(30));
+        UNIT_ASSERT(reply);
+        return reply->Get()->Record.GetStatus();
+    }
+
     inline NKikimrBridge::TStorageState QueryStorageDiagnostics(TEnvironmentSetup& env, const NKikimrBridge::TStorageQuery& query) {
         const TActorId edge = env.Runtime->AllocateEdgeActor(env.Settings.ControllerNodeId, __FILE__, __LINE__);
         auto request = std::make_unique<TEvBlobStorage::TEvControllerQueryBridgeStorage>();

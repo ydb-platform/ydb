@@ -128,20 +128,13 @@ namespace NKikimr {
             // subsMerger must return circaLsn
             // dbMerger must return max circaLsn for the record with _data_
             // we must switch to a special kind of TIndexRecordMerger
-            auto newItem = [] (const TIterator &subsIt, const TIndexRecordMerger &subsMerger) {
-                Y_UNUSED(subsIt);
-                Y_UNUSED(subsMerger);
-            };
-
-            auto doMerge = [this, barriersEssence] (const TIterator &subsIt, const TLevelIt &dbIt,
-                                                    const TIndexRecordMerger &subsMerger,
-                                                    const TIndexRecordMerger &dbMerger) {
-                Y_UNUSED(subsIt);
-                Y_UNUSED(subsMerger);
+            auto doMerge = [this, barriersEssence](const TKey& key, const TIndexRecordMerger& subsMerger,
+                    const TIndexRecordMerger& dbMerger) {
                 bool allowKeepFlags = HullCtx->AllowKeepFlags;
-                NGc::TKeepStatus keep = barriersEssence->Keep(dbIt.GetCurKey(), dbMerger.GetMemRec(),
-                    {subsMerger, dbMerger}, allowKeepFlags, AllowGarbageCollection);
-                Stat.Update(dbIt.GetCurKey(), keep);
+                NGc::TKeepStatus keep = barriersEssence->Keep(key, dbMerger.GetMemRec(),
+                    {subsMerger.GetNumKeepFlags(), subsMerger.GetNumDoNotKeepFlags(), dbMerger.GetNumKeepFlags(),
+                    dbMerger.GetNumDoNotKeepFlags()}, allowKeepFlags, AllowGarbageCollection);
+                Stat.Update(key, keep);
                 if (keep.KeepIndex) {
                     IndexKeepMap.Set(Stat.ItemsTotal - 1);
                 }
@@ -160,8 +153,7 @@ namespace NKikimr {
             TIterator subsIt(i);
             subsIt.SeekToFirst();
             TLevelIt levelIt(HullCtx, &levelSnap);
-            MergeIteratorWithWholeDb<TIterator, TLevelIt, TIndexRecordMerger>(
-                    HullCtx->VCtx->Top->GType, subsIt, levelIt, newItem, doMerge, crash);
+            MergeIteratorWithWholeDb<TIndexRecordMerger>(HullCtx->VCtx->Top->GType, subsIt, levelIt, doMerge, crash);
             Stat.Finish();
             YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::BS_HULLCOMP, VDISKP(HullCtx->VCtx->VDiskLogPrefix, "TGcMap: map build: %s", Stat.ToString().data()));
         }

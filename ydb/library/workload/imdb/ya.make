@@ -20,6 +20,7 @@ PEERDIR(
     contrib/libs/yaml-cpp
     library/cpp/resource
     library/cpp/streams/factory/open_by_signature
+    ydb/library/sql_identifier
     ydb/library/workload/benchmark_base
     ydb/library/yaml_json
 )

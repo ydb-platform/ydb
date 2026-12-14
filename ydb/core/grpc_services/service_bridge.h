@@ -13,6 +13,7 @@ namespace NKikimr::NGRpcService {
     void DoListDatabaseSynchronization(std::unique_ptr<IRequestOpCtx> p, const IFacilityProvider&);
     void DoListGroupSynchronization(std::unique_ptr<IRequestOpCtx> p, const IFacilityProvider&);
     void DoConvertToBridge(std::unique_ptr<IRequestOpCtx> p, const IFacilityProvider&);
+    void DoSetBackupCredentials(std::unique_ptr<IRequestOpCtx> p, const IFacilityProvider&);
     void DoAddPile(std::unique_ptr<IRequestOpCtx> p, const IFacilityProvider&);
     void DoRemovePile(std::unique_ptr<IRequestOpCtx> p, const IFacilityProvider&);
     void DoGetRollbackStatus(std::unique_ptr<IRequestOpCtx> p, const IFacilityProvider&);

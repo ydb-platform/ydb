@@ -3,11 +3,13 @@
 #include "kqp_rbo.h"
 
 #include <ydb/core/kqp/opt/cbo/solver/kqp_opt_predicate_selectivity.h>
+#include <ydb/core/kqp/opt/rbo/protos/kqp_rbo_snapshot.pb.h>
 #include <ydb/core/kqp/opt/kqp_column_statistics_utils.h>
 #include <ydb/library/actors/core/actorsystem_fwd.h>
 
 #include <yql/essentials/ast/yql_expr.h>
 #include <yql/essentials/core/yql_graph_transformer.h>
+#include <yql/essentials/core/yql_type_annotation.h>
 
 namespace NYql {
 
@@ -38,10 +40,16 @@ struct TKqpOptimizeContext;
 
 } // namespace NOpt
 
+class TKqpNewRBOTransformer;
+
 class TKqpRewriteSelectTransformer : public NYql::TSyncTransformerBase {
 public:
-    TKqpRewriteSelectTransformer(const TIntrusivePtr<NOpt::TKqpOptimizeContext>& kqpCtx, NYql::TTypeAnnotationContext& typeCtx)
-        : TypeCtx(typeCtx), KqpCtx(*kqpCtx), UniqueSourceIdCounter(0), UniqueColumnIdCounter(0) {}
+    TKqpRewriteSelectTransformer(const TIntrusivePtr<NOpt::TKqpOptimizeContext>& kqpCtx,
+        NYql::TTypeAnnotationContext& typeCtx, TKqpNewRBOTransformer& rboTransformer)
+        : TypeCtx(typeCtx)
+        , KqpCtx(*kqpCtx)
+        , RboTransformer(rboTransformer)
+    {}
 
     // Main method of the transformer
     IGraphTransformer::TStatus DoTransform(NYql::TExprNode::TPtr input, NYql::TExprNode::TPtr& output, NYql::TExprContext& ctx) final;
@@ -50,13 +58,14 @@ public:
 private:
     NYql::TTypeAnnotationContext& TypeCtx;
     NOpt::TKqpOptimizeContext& KqpCtx;
+    TKqpNewRBOTransformer& RboTransformer;
     ui64 UniqueSourceIdCounter = 0;
     ui64 UniqueColumnIdCounter = 0;
     bool RboTraceRewriteSelectStarted = false;
 };
 
 TAutoPtr<NYql::IGraphTransformer> CreateKqpRewriteSelectTransformer(const TIntrusivePtr<NOpt::TKqpOptimizeContext>& kqpCtx,
-                                                             NYql::TTypeAnnotationContext& typeCtx);
+    NYql::TTypeAnnotationContext& typeCtx, TKqpNewRBOTransformer& rboTransformer);
 
 class TKqpNewRBOTransformer : public NYql::TGraphTransformerBase {
 public:
@@ -72,8 +81,15 @@ public:
     void Rewind() override;
 
 private:
+    friend class TKqpRewriteSelectTransformer;
+
+    TStatus RequestStatisticsAndContinue(NYql::TExprNode::TPtr input, NYql::TExprNode::TPtr& output, NYql::TExprContext& ctx);
     TStatus RequestColumnStatistics(NYql::TExprContext& ctx);
     TStatus ContinueOptimizations(NYql::TExprNode::TPtr input, NYql::TExprNode::TPtr& output, NYql::TExprContext& ctx);
+    // Restores the plans from KqpCtx.PreCboSnapshot once before rewriting the query.
+    bool TryRestoreSnapshot(NYql::TExprContext& ctx);
+    void WriteColumnStatisticsRequest(NKikimrKqpRbo::TColumnStatisticsRequest& proto) const;
+    void ReadColumnStatisticsRequest(const NKikimrKqpRbo::TColumnStatisticsRequest& proto);
     bool IsSuitableToRequestStatistics();
     void CollectTablesAndColumnsNames(NYql::TExprContext& ctx);
     void CollectTablesAndColumnsNames(IOperator* op, const TColumnLineage& lineage);
@@ -112,11 +128,16 @@ private:
     THashMap<TString, THashSet<TString>> RequestedSimpleColumns;
     THashMap<TString, THashSet<TString>> RequestedEqHeightTuples;
 
+    // Restored roots skip the import and the stages before the snapshot checkpoint.
+    bool SnapshotChecked = false;
+    bool RestoredFromSnapshot = false;
+    TVector<NYql::EBlockEngineMode> RestoredBlockEngineModes;
+
     TVector<TIntrusivePtr<TOpRoot>> Roots;
     TRuleBasedOptimizer RBO;
 };
 
-TAutoPtr<NYql::IGraphTransformer> CreateKqpNewRBOTransformer(TIntrusivePtr<NOpt::TKqpOptimizeContext>& kqpCtx, NYql::TTypeAnnotationContext& typeCtx,
+TAutoPtr<TKqpNewRBOTransformer> CreateKqpNewRBOTransformer(TIntrusivePtr<NOpt::TKqpOptimizeContext>& kqpCtx, NYql::TTypeAnnotationContext& typeCtx,
                                                        TAutoPtr<NYql::IGraphTransformer>&& rboTypeAnnTransformer, NYql::TKikimrTablesData& tables,
                                                        const TString& cluster, const TString& database, NActors::TActorSystem* actorSystem,
                                                        const NMiniKQL::IFunctionRegistry& funcRegistry, TIntrusivePtr<TKqlTransformContext> transformCtx);

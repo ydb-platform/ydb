@@ -73,7 +73,9 @@ struct TAbortQueryOptions
 struct TGetQueryResultOptions
     : public TTimeoutOptions
     , public TQueryTrackerOptions
-{ };
+{
+    bool UseRawResult = false;
+};
 
 struct TReadQueryResultOptions
     : public TTimeoutOptions
@@ -82,6 +84,7 @@ struct TReadQueryResultOptions
     std::optional<std::vector<std::string>> Columns;
     std::optional<i64> LowerRowIndex;
     std::optional<i64> UpperRowIndex;
+    bool UseRawResult = false;
 };
 
 struct TGetQueryOptions

@@ -6840,18 +6840,19 @@ public:
                     if (data.page === 'InitMigration') {
                         options.url = '?' + $.param({TabletID: hiveId, page: data.page, wait: data.wait});
                         options.contentType = 'application/json';
-                        try {
-                            const body = {};
-                            if (data.MigrationFilter) {
-                                body.MigrationFilter = JSON.parse(data.MigrationFilter);
-                                if (!body.MigrationFilter || typeof body.MigrationFilter !== 'object' || Array.isArray(body.MigrationFilter)) {
+                        options.data = '{}';
+                        if (data.MigrationFilter) {
+                            try {
+                                const filter = JSON.parse(data.MigrationFilter);
+                                if (!filter || typeof filter !== 'object' || Array.isArray(filter)) {
                                     throw new Error('Expected object');
                                 }
+                            } catch (error) {
+                                alert('MigrationFilter must be a JSON object');
+                                return;
                             }
-                            options.data = JSON.stringify(body);
-                        } catch (error) {
-                            alert('MigrationFilter must be a JSON object');
-                            return;
+                            // Send the original JSON to preserve 64-bit tablet IDs.
+                            options.data = '{"MigrationFilter":' + data.MigrationFilter + '}';
                         }
                     }
                     $.ajax(options);

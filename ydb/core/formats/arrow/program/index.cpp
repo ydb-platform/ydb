@@ -17,11 +17,9 @@ TConclusion<TExecutionResult> TIndexCheckerProcessor::DoExecute(
     if (conclusion->IsTotalDenyFilter()) {
         context.MutableResources().AddVerified(GetOutputColumnIdOnce(),
             NAccessor::TSparsedArray::BuildFalseArrayUI8(context.GetResources().GetRecordsCountRobustVerified()), false);
-    } else if (conclusion->IsTotalAllowFilter() || !ApplyToFilterFlag) {
+    } else {
         context.MutableResources().AddVerified(GetOutputColumnIdOnce(),
             NAccessor::TSparsedArray::BuildTrueArrayUI8(context.GetResources().GetRecordsCountRobustVerified()), false);
-    } else {
-        context.MutableResources().AddFilter(*conclusion);
     }
     return TExecutionResult::Done();
 }

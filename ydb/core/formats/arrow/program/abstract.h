@@ -231,7 +231,6 @@ enum class EProcessorType {
     FetchOriginalData,
     AssembleOriginalData,
     CheckIndexData,
-    CheckHeaderData,
     ShortCircuitLogic,
     Deduplication,
     ReserveMemory

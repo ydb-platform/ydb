@@ -35,7 +35,6 @@ SRCS(
     short_circuit_logic.cpp
     visitor.cpp
     index.cpp
-    header.cpp
     execution.cpp
     graph_optimization.cpp
     graph_execute.cpp

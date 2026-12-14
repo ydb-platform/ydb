@@ -2186,6 +2186,15 @@ tsi_result tsi_create_ssl_server_handshaker_factory_with_options(
                                     options->cipher_suites);
       if (result != TSI_OK) break;
 
+#if OPENSSL_VERSION_NUMBER >= 0x10101000 && !defined(LIBRESSL_VERSION_NUMBER)
+      if (!SSL_CTX_set1_groups_list(impl->ssl_contexts[i], "P-256:P-384")) {
+        grpc_core::LogSslErrorStack();
+        gpr_log(GPR_ERROR, "Could not set server TLS groups.");
+        result = TSI_INTERNAL_ERROR;
+        break;
+      }
+#endif
+
       // TODO(elessar): Provide ability to disable session ticket keys.
 
       // Allow client cache sessions (it's needed for OpenSSL only).

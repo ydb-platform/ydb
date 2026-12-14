@@ -238,6 +238,15 @@ namespace NKikimr {
         std::optional<size_t> ResolvePileIndex(const NKikimrConfig::TBridgeConfig& bridgeConfig,
             const std::optional<TString>& pileName);
 
+        // Resolve pile index of this node at its startup, before it gets the pile registry, as ResolvePileIndex does.
+        // Dynamic node without pile name belongs to the implicit pile, that is the original pile of the cluster
+        // converted from non-bridged one, if it still exists (NodeBroker refuses such node otherwise). With several
+        // piles configured, the local config doesn't tell which one it is, so the node takes the slot the original pile
+        // got at the conversion (the pile keeps it while it stays in the config) until the storage config comes.
+        // Static node without pile name has to be in single-pile config.
+        std::optional<size_t> ResolveStartupPileIndex(const NKikimrConfig::TBridgeConfig& bridgeConfig,
+            const std::optional<TString>& pileName, bool isDynamicNode);
+
         // Piles in config order, with a single pile implicit. A legacy registry contains only this name mapping.
         NKikimrBridge::TPileRegistry MakePileNameRegistry(const NKikimrConfig::TBridgeConfig& bridgeConfig);
 

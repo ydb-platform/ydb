@@ -1033,8 +1033,9 @@ void TBasicServicesInitializer::InitializeServices(NActors::TActorSystemSetup* s
                     bridgePileName = it->second.Location.GetBridgePileName();
                 }
 
-                // Resolve against local config until the connection checker receives the storage config.
-                const auto index = NBridge::ResolvePileIndex(bridge, bridgePileName);
+                // Resolve against local config until the connection checker receives the storage config. Dynamic node
+                // without pile name joins the implicit pile even when there are several piles.
+                const auto index = NBridge::ResolveStartupPileIndex(bridge, bridgePileName, isDynamicNode);
                 if (!index) {
                     const char *setting = isDynamicNode ? "--bridge-pile-name" : "hosts[].location.bridge_pile_name";
                     if (bridgePileName) {

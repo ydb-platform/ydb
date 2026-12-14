@@ -51,6 +51,18 @@ namespace NKikimr {
             return std::nullopt;
         }
 
+        std::optional<size_t> ResolveStartupPileIndex(const NKikimrConfig::TBridgeConfig& bridgeConfig,
+                const std::optional<TString>& pileName, bool isDynamicNode) {
+            if (const auto index = ResolvePileIndex(bridgeConfig, pileName)) {
+                return index;
+            } else if (!pileName && isDynamicNode && bridgeConfig.PilesSize()) {
+                // the only pile of the cluster being converted takes the first slot of the registry, see
+                // ConvertStorageConfigToBridge; its groups become inline piles in the same pile
+                return GetInlinePileId().GetPileIndex();
+            }
+            return std::nullopt;
+        }
+
         static void CopyPileSettings(NKikimrBridge::TPileRegistry::TPile *slot, const NKikimrConfig::TBridgeConfig::TPile& pile) {
             slot->SetType(pile.GetType());
             if (pile.HasBackup()) {

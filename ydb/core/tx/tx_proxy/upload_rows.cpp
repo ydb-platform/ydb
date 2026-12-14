@@ -22,8 +22,9 @@ public:
         bool disableChangeCollection,
         ui64 cookie,
         TBackoff backoff,
-        std::optional<TColumnBuildTarget> columnBuild = std::nullopt)
-        : TUploadRowsBase(std::move(rows), userCtx)
+        std::optional<TColumnBuildTarget> columnBuild = std::nullopt,
+        std::shared_ptr<void> memoryReservation = {})
+        : TUploadRowsBase(std::move(rows), userCtx, TDuration::Max(), false, {}, std::move(memoryReservation))
         , Sender(sender)
         , Database(database)
         , Table(table)
@@ -136,7 +137,8 @@ IActor* CreateUploadColumnBuild(const TActorId& sender,
     std::shared_ptr<const TUploadRows> rows,
     TColumnBuildTarget target,
     ui64 cookie,
-    TBackoff backoff)
+    TBackoff backoff,
+    std::shared_ptr<void> memoryReservation)
 {
     return new TUploadRowsInternal(sender,
         database,
@@ -150,7 +152,8 @@ IActor* CreateUploadColumnBuild(const TActorId& sender,
         true /*disableChangeCollection*/,
         cookie,
         backoff,
-        target);
+        target,
+        std::move(memoryReservation));
 }
 
 } // namespace NTxProxy

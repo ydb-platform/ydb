@@ -1,4 +1,5 @@
 #include <ydb/core/base/counters.h>
+#include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tablet/resource_broker.h>
@@ -534,6 +535,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
 
     Y_UNIT_TEST_TWIN(GeneratedWorkerSplitsResultsAndWaitsForWrite, Cancel) {
         using TGeneratedEvents = NDataShard::TEvGeneratedColumn;
+        using NResourceBroker::TEvResourceBroker;
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
@@ -575,6 +577,19 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         TVector<ui32> ackedKeys;
         const auto queuedBytes = GetServiceCounters(runtime.GetAppData().Counters, "tablets")
             ->GetSubgroup("subsystem", "generated_column_backfill")->GetCounter("QueuedResultBytes");
+        const TAlignedPagePoolCounters worker(runtime.GetAppData().Counters, "generated_column_backfill");
+        TActorId workerId;
+        auto observeSubmission = runtime.AddObserver<TEvResourceBroker::TEvSubmitTask>([&](const auto& event) {
+            if (event->Get()->Task.Name == "generated_column_backfill") {
+                workerId = event->Sender;
+            }
+        });
+        bool released = false;
+        auto observeRelease = runtime.AddObserver<TEvResourceBroker::TEvFinishTask>([&](const auto& event) {
+            if (event->Sender == workerId) {
+                released = true;
+            }
+        });
         auto observeEvaluations = runtime.AddObserver<TGeneratedEvents::TEvEvaluateBatch>([&](const auto& event) {
             ui64 bytes = 0;
             for (const auto& row : event->Get()->Rows) {
@@ -633,12 +648,26 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         UNIT_ASSERT(ackedKeys.empty());
 
         if (Cancel) {
+            UNIT_ASSERT(workerId);
+            const auto uploader = uploads.front()->Sender;
+            bool uploaderStopped = false;
+            auto observeUnlink = runtime.AddObserver<TEvPipeCache::TEvUnlink>([&](const auto& event) {
+                if (event->Sender == uploader) {
+                    uploaderStopped = true;
+                }
+            });
             TestCancelBuildIndex(runtime, ++txId, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
             env.TestWaitNotification(runtime, buildId);
             const auto cancelled = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
             UNIT_ASSERT_VALUES_EQUAL_C(cancelled.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_CANCELLED, cancelled.DebugString());
-            runtime.WaitFor("queued result memory released", [&] { return queuedBytes->Val() == 0; }, TDuration::Seconds(30));
+            runtime.WaitFor("backfill actors stopped", [&] {
+                return uploaderStopped && queuedBytes->Val() == 0 && worker.TotalBytesAllocatedCntr->Val() == 0;
+            }, TDuration::Seconds(30));
             UNIT_ASSERT(!FindColumn(DescribePath(runtime, "/MyRoot/Table"), "g"));
+            UNIT_ASSERT_VALUES_EQUAL(uploads.size(), 1u);
+            UNIT_ASSERT_C(!released, "The blocked upload still owns its request payload");
+            uploads.clear();
+            runtime.WaitFor("upload reservation released", [&] { return released; }, TDuration::Seconds(30));
             return;
         }
 
@@ -914,6 +943,8 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         TestCancelBuildIndex(runtime, ++txId, TTestTxConfig::SchemeShard, "/MyRoot", firstBuild);
         env.TestWaitNotification(runtime, firstBuild);
         UNIT_ASSERT(!FindColumn(DescribePath(runtime, "/MyRoot/Table"), "g"));
+        // The replay checks use the saved protobuf. Drop the local request and its reservation.
+        uploads.clear();
         scans.clear();
         RebootTablet(runtime, shard, sender);
         RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);

@@ -114,6 +114,20 @@ void DoLongTxWriteSameMailbox(const TActorContext& ctx, const TActorId& replyTo,
     TInstant deadline = TInstant::Max(), TDuration operationTimeout = TDuration::Seconds(5 * 60),
     const TWorkloadManagerContext& workloadManagerContext = {});
 
+struct TUploadRowsMemoryLease {
+    std::shared_ptr<void> Reservation;
+};
+
+// Keep the local reservation alive until after the protobuf payload is destroyed.
+struct TReservedUploadRowsRequest final
+    : private TUploadRowsMemoryLease
+    , public TEvDataShard::TEvUploadRowsRequest
+{
+    explicit TReservedUploadRowsRequest(const std::shared_ptr<void>& reservation)
+        : TUploadRowsMemoryLease{reservation}
+    {}
+};
+
 template <NKikimrServices::TActivity::EType DerivedActivityType>
 class TUploadRowsBase : public TActorBootstrapped<TUploadRowsBase<DerivedActivityType>> {
     using TBase = TActorBootstrapped<TUploadRowsBase<DerivedActivityType>>;
@@ -137,6 +151,7 @@ private:
         ui64 SentOverloadSeqNo = 0;
     };
 
+    const std::shared_ptr<void> MemoryReservation;
     TIntrusivePtr<NACLib::TUserContext> UserCtx;
     TUploadWorkloadManager WorkloadManager;
     TActorId SchemeCache;
@@ -225,8 +240,10 @@ public:
                              TIntrusivePtr<NACLib::TUserContext> userCtx,
                              TDuration timeout = TDuration::Max(),
                              bool diskQuotaExceeded = false,
-                             NWilson::TSpan span = {})
+                             NWilson::TSpan span = {},
+                             std::shared_ptr<void> memoryReservation = {})
         : TBase()
+        , MemoryReservation(std::move(memoryReservation))
         , UserCtx(userCtx)
         , SchemeCache(MakeSchemeCacheID())
         , LeaderPipeCache(MakePipePerNodeCacheID(false))
@@ -1287,10 +1304,17 @@ private:
         MakeShardRequests(ctx);
     }
 
+    std::unique_ptr<TEvDataShard::TEvUploadRowsRequest> MakeShardUploadRequest() const {
+        if (MemoryReservation) {
+            return std::make_unique<TReservedUploadRowsRequest>(MemoryReservation);
+        }
+        return std::make_unique<TEvDataShard::TEvUploadRowsRequest>();
+    }
+
     void RetryShardRequest(ui64 shardId, TShardUploadRetryState* state, const TActorContext& ctx) {
         Y_ABORT_UNLESS(ShardRepliesLeft.contains(shardId));
 
-        auto ev = std::make_unique<TEvDataShard::TEvUploadRowsRequest>();
+        auto ev = MakeShardUploadRequest();
         ev->Record = state->Headers;
         if (UserCtx != nullptr) {
             UserCtx->SerializeToEvent(ev->Record);
@@ -1339,7 +1363,7 @@ private:
 
             TEvDataShard::TEvUploadRowsRequest* ev = shardRequests[shardIdx].get();
             if (!ev) {
-                shardRequests[shardIdx].reset(new TEvDataShard::TEvUploadRowsRequest());
+                shardRequests[shardIdx] = MakeShardUploadRequest();
                 ev = shardRequests[shardIdx].get();
                 ev->Record.SetCancelDeadlineMs(Deadline().MilliSeconds());
                 if (UserCtx != nullptr) {

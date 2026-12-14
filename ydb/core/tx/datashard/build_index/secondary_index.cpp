@@ -452,12 +452,8 @@ protected:
 
         IActor* actor;
         if (ColumnBuild) {
-            auto rows = WriteBuf.GetRowsData();
-            // An uploader may still own the batch after the scan sends it a poison pill.
-            auto owner = std::make_shared<std::pair<std::shared_ptr<void>, std::shared_ptr<NTxProxy::TUploadRows>>>(
-                GeneratedReservation, rows);
             actor = NTxProxy::CreateUploadColumnBuild(this->SelfId(), DatabaseName, TargetTable,
-                UploadColumnsTypes, std::shared_ptr<const NTxProxy::TUploadRows>(std::move(owner), rows.get()), *ColumnBuild);
+                UploadColumnsTypes, WriteBuf.GetRowsData(), *ColumnBuild, 0, TBackoff(0), GeneratedReservation);
         } else {
             actor = NTxProxy::CreateUploadRowsInternal(this->SelfId(), DatabaseName, TargetTable,
                 UploadColumnsTypes, WriteBuf.GetRowsData(), UploadMode,

@@ -48,6 +48,7 @@ IActor* CreateUploadColumnBuild(const TActorId& sender,
                                std::shared_ptr<const TUploadRows> rows,
                                TColumnBuildTarget target,
                                ui64 cookie = 0,
-                               TBackoff backoff = TBackoff(0));
+                               TBackoff backoff = TBackoff(0),
+                               std::shared_ptr<void> memoryReservation = {});
 } // namespace NTxProxy
 } // namespace NKikimr

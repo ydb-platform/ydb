@@ -20,6 +20,7 @@
 #include <util/string/split.h>
 #include <util/system/fs.h>
 #include <util/datetime/base.h>
+#include <util/generic/yexception.h>
 #include <exception>
 
 using namespace NActors;
@@ -147,17 +148,22 @@ public:
         NKikimr::NMiniKQL::TUdfModuleRemappings remappings;
         THashSet<TString> usedUdfPaths;
 
-        for(const auto& [realPath, udfPath]: GetJobFiles(UdfFiles)) {
-            if (usedUdfPaths.insert(udfPath).second) {
-                if (NFs::Exists(udfPath)) {
-                    FunctionRegistry->LoadUdfs(udfPath, remappings, 0);
-                    continue;
-                }
+        auto tryLoadUdf = [&](const TString& path) {
+            try {
+                FunctionRegistry->LoadUdfs(path, remappings, 0);
+            } catch (const yexception& e) {
+                Cerr << "Failed to load UDF '" << path << "': " << e.what() << Endl;
+            }
+        };
 
-                if (NFs::Exists(realPath)) {
-                    FunctionRegistry->LoadUdfs(realPath, remappings, 0);
-                    continue;
-                }
+        for (const auto& [realPath, udfPath] : GetJobFiles(UdfFiles)) {
+            if (!usedUdfPaths.insert(udfPath).second) {
+                continue;
+            }
+            if (NFs::Exists(udfPath)) {
+                tryLoadUdf(udfPath);
+            } else if (NFs::Exists(realPath)) {
+                tryLoadUdf(realPath);
             }
         }
 

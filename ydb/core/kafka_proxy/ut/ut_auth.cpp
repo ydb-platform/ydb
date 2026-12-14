@@ -46,8 +46,9 @@ NKikimr::Tests::TServerSettings::TLoggerInitializer CreateLoginAuditLogger(NThre
 
 class TFailingTicketParser : public NActors::TActorBootstrapped<TFailingTicketParser> {
 public:
-    explicit TFailingTicketParser(bool retryable)
+    explicit TFailingTicketParser(bool retryable, TString logMessage = {})
         : Retryable(retryable)
+        , LogMessage(std::move(logMessage))
     {}
 
     void Bootstrap() {
@@ -63,10 +64,11 @@ private:
 
     void Handle(NKikimr::TEvTicketParser::TEvAuthorizeTicket::TPtr& ev, const NActors::TActorContext& ctx) {
         ctx.Send(ev->Sender, new NKikimr::TEvTicketParser::TEvAuthorizeTicketResult(
-            ev->Get()->Ticket, NKikimr::TEvTicketParser::TError{.Retryable = Retryable}), 0, ev->Cookie);
+            ev->Get()->Ticket, NKikimr::TEvTicketParser::TError{.LogMessage = LogMessage, .Retryable = Retryable}), 0, ev->Cookie);
     }
 
     const bool Retryable;
+    const TString LogMessage;
 };
 
 } // namespace
@@ -90,10 +92,12 @@ Y_UNIT_TEST_SUITE(KafkaPlainMessage) {
     }
 
     Y_UNIT_TEST_TWIN(TicketParserErrorAllowsAnonymousAuthentication, Retryable) {
+        auto auditLine = NThreading::NewPromise<TString>();
         TInsecureTestServer testServer(TTestServerSettings{
             .KafkaApiMode = "2",
             .CheckACL = true,
             .TokenRecheckIntervalMs = 0,
+            .LoggerInitializer = CreateLoginAuditLogger(auditLine),
         });
         auto* runtime = testServer.KikimrServer->GetRuntime();
         runtime->GetAppData().EnforceUserTokenRequirement = false;
@@ -108,6 +112,44 @@ Y_UNIT_TEST_SUITE(KafkaPlainMessage) {
         // rate-limiter context and authentication log have been initialized.
         auto response = client.ApiVersions();
         UNIT_ASSERT_VALUES_EQUAL(response->ErrorCode, static_cast<TKafkaInt16>(EKafkaErrors::NONE_ERROR));
+
+        UNIT_ASSERT_C(auditLine.GetFuture().Wait(TDuration::Seconds(10)), "LOGIN audit record was not emitted");
+        const auto& line = auditLine.GetFuture().GetValue();
+        UNIT_ASSERT_STRING_CONTAINS(line, "subject={none},");
+        UNIT_ASSERT_STRING_CONTAINS(line, "status=SUCCESS,");
+        UNIT_ASSERT_STRING_CONTAINS(line, "login_user=ouruser");
+        UNIT_ASSERT_STRING_CONTAINS(line, "sanitized_token={none},");
+        UNIT_ASSERT(!line.Contains("login_user_level="));
+    }
+
+    Y_UNIT_TEST_TWIN(TicketParserRejectionHasNoAuthenticatedSubject, WithDetails) {
+        auto auditLine = NThreading::NewPromise<TString>();
+        TInsecureTestServer testServer(TTestServerSettings{
+            .KafkaApiMode = "2",
+            .CheckACL = true,
+            .TokenRecheckIntervalMs = 0,
+            .LoggerInitializer = CreateLoginAuditLogger(auditLine),
+        });
+        auto* runtime = testServer.KikimrServer->GetRuntime();
+        runtime->GetAppData().EnforceUserTokenCheckRequirement = true;
+        runtime->RegisterService(NKikimr::MakeTicketParserID(),
+            runtime->Register(new TFailingTicketParser(false, WithDetails ? "Wrong audience" : "")));
+
+        TKafkaTestClient client(testServer.Port);
+        client.SaslHandshake("PLAIN");
+        const auto response = client.SaslPlainAuthenticate("ouruser@/Root", "ourUserPassword");
+        UNIT_ASSERT_VALUES_EQUAL(response->ErrorCode, static_cast<TKafkaInt16>(EKafkaErrors::SASL_AUTHENTICATION_FAILED));
+        UNIT_ASSERT(response->ErrorMessage.has_value());
+        UNIT_ASSERT_VALUES_EQUAL(*response->ErrorMessage, "Authentication failure.");
+        UNIT_ASSERT_C(auditLine.GetFuture().Wait(TDuration::Seconds(10)), "LOGIN audit record was not emitted");
+        const auto& line = auditLine.GetFuture().GetValue();
+        UNIT_ASSERT_STRING_CONTAINS(line, "subject={none},");
+        UNIT_ASSERT_STRING_CONTAINS(line, "status=ERROR,");
+        UNIT_ASSERT_STRING_CONTAINS(line, "detailed_status=UNAUTHORIZED,");
+        UNIT_ASSERT_STRING_CONTAINS(line, WithDetails ? "reason=Login ticket rejected: Wrong audience," : "reason=Login ticket rejected,");
+        UNIT_ASSERT_STRING_CONTAINS(line, "login_user=ouruser");
+        UNIT_ASSERT_STRING_CONTAINS(line, "sanitized_token={none},");
+        UNIT_ASSERT(!line.Contains("login_user_level="));
     }
 
     // Test PLAIN message with unsupported characters in username

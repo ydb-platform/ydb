@@ -1,4 +1,5 @@
 #include <util/charset/utf8.h>
+#include <util/generic/algorithm.h>
 #include <util/string/hex.h>
 
 #include <library/cpp/json/writer/json.h>
@@ -118,13 +119,19 @@ TString GetJsonLogCompatibleLog(TInstant time, const TAuditLogParts& parts) {
 }
 
 TString GetTxtLog(TInstant time, const TAuditLogParts& parts) {
+    const bool isLogin = AnyOf(parts, [](const auto& field) {
+        return field.first == "component" && (field.second == "grpc-login" || field.second == "kafka-login");
+    }) && AnyOf(parts, [](const auto& field) {
+        return field.first == "operation" && field.second == "LOGIN";
+    });
+
     TStringStream ss;
     ss << time << ": ";
     for (auto it = parts.begin(); it != parts.end(); it++) {
         if (it != parts.begin())
             ss << ", ";
         ss << it->first << "=";
-        if (it->first == "subject" || it->first == "login_user") {
+        if (isLogin && (it->first == "subject" || it->first == "login_user")) {
             // An LDAP name can contain the TXT field separator, including after SASLprep.
             NEscJ::EscapeJ<false, true>(it->second, ss, "\"", ",");
         } else {

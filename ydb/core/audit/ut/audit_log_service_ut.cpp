@@ -144,6 +144,8 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
         TTestAuditLogService test(NKikimrConfig::TAuditConfig::TXT);
 
         TAuditLogParts parts = {
+            {"component", "grpc-login"},
+            {"operation", "LOGIN"},
             {"subject", "Doe, Jane@ldap"},
             {"login_user", R"(Doe\u002C Jane@ldap)"},
             {"name", "value"},
@@ -157,10 +159,22 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
         UNIT_ASSERT_STRING_CONTAINS(result, R"(login_user=Doe\\u002C Jane@ldap)");
     }
 
+    Y_UNIT_TEST(LoggingTxtKeepsCertificateSubject) {
+        TTestAuditLogService test(NKikimrConfig::TAuditConfig::TXT);
+        const auto result = test.SendAuditLog({
+            {"component", "schemeshard"},
+            {"operation", "CREATE TABLE"},
+            {"subject", "O=YDB,CN=user1@cert"},
+        });
+        UNIT_ASSERT_STRING_CONTAINS(result, "subject=O=YDB,CN=user1@cert,");
+    }
+
     Y_UNIT_TEST(LoggingJson) {
         TTestAuditLogService test(NKikimrConfig::TAuditConfig::JSON);
 
         TAuditLogParts parts = {
+            {"component", "grpc-login"},
+            {"operation", "LOGIN"},
             {"subject", "Doe, Jane@ldap"},
             {"name", "value"},
             {"fe", "\xfe\xfe"},

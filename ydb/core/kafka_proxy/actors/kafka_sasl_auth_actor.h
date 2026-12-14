@@ -13,6 +13,8 @@
 
 #include "actors.h"
 
+#include <optional>
+
 namespace NKafka {
 
 using namespace NKikimr;
@@ -23,6 +25,11 @@ class TKafkaSaslAuthActor: public NActors::TActorBootstrapped<TKafkaSaslAuthActo
 struct TAuthData {
     TString UserName;
     TString Password;
+};
+
+struct TPendingLoginAudit {
+    TString SanitizedToken;
+    bool IsAdmin;
 };
 
 public:
@@ -101,7 +108,7 @@ private:
             {"event", (*ev.Get()).GetTypeName()});
         switch (ev->GetTypeRewrite()) {
             HFunc(TEvTicketParser::TEvAuthorizeTicketResult, Handle);
-            CFunc(TEvents::TEvPoison::EventType, Die);
+            CFunc(TEvents::TEvPoison::EventType, CleanupAndDie);
         }
     }
 
@@ -110,7 +117,7 @@ private:
     void HandleAuthRequest(TEvKafka::TEvAuthRequest::TPtr& ev, const NActors::TActorContext& ctx);
     void HandleMtlsAuthRequest(TEvKafka::TEvMtlsAuthRequest::TPtr& ev, const NActors::TActorContext& ctx);
     void HandleLoginResult(const NYql::TIssue& issue, const std::string& reason, const std::string& token,
-        const std::string& sanitizedToken, bool isAdmin, const TString& userSID, const NActors::TActorContext& ctx);
+        const std::string& sanitizedToken, bool isAdmin, const NActors::TActorContext& ctx);
     void HandleLoginResult(NSasl::TEvSasl::TEvSaslPlainLoginResponse::TPtr& ev, const NActors::TActorContext& ctx);
     void HandleLoginResult(NSasl::TEvSasl::TEvSaslPlainLdapLoginResponse::TPtr& ev, const NActors::TActorContext& ctx);
     void HandleLoginResult(NSasl::TEvSasl::TEvSaslScramFinalServerResponse::TPtr& ev, const NActors::TActorContext& ctx);
@@ -124,6 +131,7 @@ private:
     void SendScramLoginRequest(const NActors::TActorContext& ctx);
     void SendMtlsAuthRequest(const NActors::TActorContext& ctx);
     void SendTicketParserRequest();
+    void FinishLoginAudit(Ydb::StatusIds::StatusCode status, const TString& reason = {}, const TString& details = {});
     void SendDescribeRequest();
     [[nodiscard]] bool TryParseAuthDataTo(TKafkaSaslAuthActor::TAuthData& authData, const NActors::TActorContext& ctx);
     void CleanupAndDie(const NActors::TActorContext& ctx);
@@ -143,6 +151,7 @@ private:
     static const TDuration Timeout;
 
     TAuthData ClientAuthData;
+    std::optional<TPendingLoginAudit> PendingLoginAudit;
     TString DatabasePath;
     TString AuthDatabasePath;
 

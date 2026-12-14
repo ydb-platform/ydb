@@ -109,7 +109,7 @@ void TKafkaSaslAuthActor::HandleFirstLoginResponse(NSasl::TEvSasl::TEvSaslScramF
 }
 
 void TKafkaSaslAuthActor::HandleLoginResult(const NYql::TIssue& issue, const std::string& reason, const std::string& token,
-    const std::string& sanitizedToken, bool isAdmin, const TString& userSID, const NActors::TActorContext& ctx)
+    const std::string& sanitizedToken, bool isAdmin, const NActors::TActorContext& ctx)
 {
     Ydb::StatusIds_StatusCode status;
     TString errorMessage;
@@ -118,8 +118,8 @@ void TKafkaSaslAuthActor::HandleLoginResult(const NYql::TIssue& issue, const std
     case NKikimrIssues::TIssuesIds::SUCCESS: {
         Ticket = "Login " + token;
 
-        AuditLogLogin(Address, AuthDatabasePath, ClientAuthData.UserName, Ydb::StatusIds::SUCCESS, /* reason */ "",
-            /* errorDetails */ "", TString(sanitizedToken), isAdmin, userSID);
+        // Ticket validation can still reject the login or allow an anonymous connection.
+        PendingLoginAudit = TPendingLoginAudit{TString(sanitizedToken), isAdmin};
         SendTicketParserRequest();
         return;
     }
@@ -182,12 +182,12 @@ void TKafkaSaslAuthActor::HandleLoginResult(const NYql::TIssue& issue, const std
 
 void TKafkaSaslAuthActor::HandleLoginResult(TEvSasl::TEvSaslPlainLoginResponse::TPtr& ev, const NActors::TActorContext& ctx) {
     auto& loginResult = *ev->Get();
-    HandleLoginResult(loginResult.Issue, "", loginResult.Token, loginResult.SanitizedToken, loginResult.IsAdmin, loginResult.UserSID, ctx);
+    HandleLoginResult(loginResult.Issue, "", loginResult.Token, loginResult.SanitizedToken, loginResult.IsAdmin, ctx);
 }
 
 void TKafkaSaslAuthActor::HandleLoginResult(TEvSasl::TEvSaslPlainLdapLoginResponse::TPtr& ev, const NActors::TActorContext& ctx) {
     auto& loginResult = *ev->Get();
-    HandleLoginResult(loginResult.Issue, loginResult.Reason, loginResult.Token, loginResult.SanitizedToken, loginResult.IsAdmin, loginResult.UserSID, ctx);
+    HandleLoginResult(loginResult.Issue, loginResult.Reason, loginResult.Token, loginResult.SanitizedToken, loginResult.IsAdmin, ctx);
 }
 
 void TKafkaSaslAuthActor::HandleLoginResult(TEvSasl::TEvSaslScramFinalServerResponse::TPtr& ev, const NActors::TActorContext& ctx) {
@@ -196,7 +196,18 @@ void TKafkaSaslAuthActor::HandleLoginResult(TEvSasl::TEvSaslScramFinalServerResp
     ClientAuthData.UserName = std::move(loginResult.AuthcId);
     ScramAuthActor = TActorId();
 
-    HandleLoginResult(loginResult.Issue, "", loginResult.Token, loginResult.SanitizedToken, loginResult.IsAdmin, loginResult.UserSID, ctx);
+    HandleLoginResult(loginResult.Issue, "", loginResult.Token, loginResult.SanitizedToken, loginResult.IsAdmin, ctx);
+}
+
+void TKafkaSaslAuthActor::FinishLoginAudit(Ydb::StatusIds::StatusCode status, const TString& reason, const TString& details) {
+    if (!PendingLoginAudit) {
+        return;
+    }
+
+    AuditLogLogin(Address, AuthDatabasePath, ClientAuthData.UserName, status, reason, details,
+        UserToken ? PendingLoginAudit->SanitizedToken : TString{}, UserToken && PendingLoginAudit->IsAdmin,
+        UserToken ? UserToken->GetUserSID() : TString{});
+    PendingLoginAudit.reset();
 }
 
 void TKafkaSaslAuthActor::Handle(NKikimr::TEvTicketParser::TEvAuthorizeTicketResult::TPtr& ev, const NActors::TActorContext& ctx) {
@@ -206,13 +217,16 @@ void TKafkaSaslAuthActor::Handle(NKikimr::TEvTicketParser::TEvAuthorizeTicketRes
                 AuthResponse = NLogin::NSasl::BuildErrorMsg(NLogin::NSasl::EScramServerError::OtherError);
             }
 
-            SendResponseAndDie(EKafkaErrors::SASL_AUTHENTICATION_FAILED, Ydb::StatusIds::UNAUTHORIZED,
-                                "", TString{ev->Get()->Error.Message}, ctx);
+            const auto& error = ev->Get()->Error;
+            FinishLoginAudit(Ydb::StatusIds::UNAUTHORIZED, "Login ticket rejected",
+                error.HasLogMessage() ? error.LogMessage : error.Message);
+            SendResponseAndDie(EKafkaErrors::SASL_AUTHENTICATION_FAILED, Ydb::StatusIds::UNAUTHORIZED, "", error.Message, ctx);
             return;
         }
     }
 
     UserToken = ev->Get()->Token;
+    FinishLoginAudit(Ydb::StatusIds::SUCCESS);
     SendResponseAndDie(EKafkaErrors::NONE_ERROR, Ydb::StatusIds::SUCCESS, "", "", ctx);
 }
 
@@ -233,6 +247,7 @@ void TKafkaSaslAuthActor::SendTicketParserRequest() {
 }
 
 void TKafkaSaslAuthActor::CleanupAndDie(const NActors::TActorContext& ctx) {
+    FinishLoginAudit(Ydb::StatusIds::CANCELLED, "Login cancelled while validating the ticket");
     if (ScramAuthActor) {
         Send(ScramAuthActor, new TEvents::TEvPoison());
     }

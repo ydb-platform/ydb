@@ -204,7 +204,8 @@ struct TTableColumn {
 //! Changes to an existing column identified by name.
 struct TAlterTableColumn {
     std::string Name;
-    //! Column family name. An empty name uses the default family.
+    //! Column family to move the column to. An empty name keeps the current family.
+    //! Specify "default" to move the column to the default family.
     std::string Family;
 
     TAlterTableColumn() = default;
@@ -248,6 +249,7 @@ private:
 struct TExplicitPartitions {
     using TSelf = TExplicitPartitions;
 
+    //! @fn TSelf& AppendSplitPoints(const TValue& value)
     //! Appends a primary-key boundary between initial partitions.
     FLUENT_SETTING_VECTOR(TValue, SplitPoints);
 
@@ -839,13 +841,13 @@ public:
     TChangefeedDescription(const std::string& name, EChangefeedMode mode, EChangefeedFormat format);
 
     // Enable virtual timestamps
-    //! Includes virtual timestamps in change records.
+    //! Includes virtual timestamps in JSON change records. Requires EChangefeedFormat::Json.
     TChangefeedDescription& WithVirtualTimestamps();
     // Enable schema changes
-    //! Includes schema change records.
+    //! Includes schema change records. Requires EChangefeedFormat::Json.
     TChangefeedDescription& WithSchemaChanges();
     // Enable resolved timestamps
-    //! Emits resolved timestamp messages at the requested interval.
+    //! Emits resolved timestamp messages at the requested interval. A nonzero interval requires EChangefeedFormat::Json.
     TChangefeedDescription& WithResolvedTimestamps(const TDuration& interval);
     // Customise retention period of underlying topic (24h by default).
     //! Sets the retention period of the changefeed topic. The default is 24 hours.
@@ -1308,7 +1310,8 @@ public:
     //! Returns the primary-key columns in key order.
     const std::vector<std::string>& GetPrimaryKeyColumns() const;
    //! Returns column types, families, nullability, and sequence metadata.
-    //! @deprecated Use GetTableColumns() to retrieve column definitions.
+    //! Returns legacy column definitions containing the name and type.
+    //! @deprecated Use GetTableColumns() for full column metadata.
     std::vector<TColumn> GetColumns() const;
     //! Returns column types, families, nullability, and sequence metadata.
     std::vector<TTableColumn> GetTableColumns() const;
@@ -1321,6 +1324,7 @@ public:
     //! Returns the TTL and tiering configuration, if present.
     std::optional<TTtlSettings> GetTtlSettings() const;
    //! Returns the TTL and tiering configuration, if present.
+    //! Always returns an empty optional.
     //! @deprecated Use GetTtlSettings() to retrieve TTL and tiering settings.
     std::optional<std::string> GetTiering() const;
     EStoreType GetStoreType() const;
@@ -1926,18 +1930,23 @@ using TRetryOperationSettings = NYdb::NRetry::TRetryOperationSettings;
 struct TSessionPoolSettings {
     using TSelf = TSessionPoolSettings;
 
-    //! Sets the maximum number of sessions callers can hold from the pool.
+    //! @fn TSelf& MaxActiveSessions(const uint32_t& value)
+    //! Sets the maximum number of sessions callers can hold from the pool. Zero means unlimited.
     FLUENT_SETTING_DEFAULT(uint32_t, MaxActiveSessions, 50);
 
+    //! @fn TSelf& RetryLimit(const uint32_t& value)
     //! Sets the retry limit for creating a pooled session after a retryable failure.
     FLUENT_SETTING_DEFAULT(uint32_t, RetryLimit, 5);
 
+    //! @fn TSelf& KeepAliveIdleThreshold(const TDuration& value)
     //! Sets how long a pooled session may stay idle before it needs a keep-alive request.
     FLUENT_SETTING_DEFAULT(TDuration, KeepAliveIdleThreshold, TDuration::Minutes(5));
 
+    //! @fn TSelf& CloseIdleThreshold(const TDuration& value)
     //! Sets how long a pooled session may stay idle before it is eligible for eviction.
     FLUENT_SETTING_DEFAULT(TDuration, CloseIdleThreshold, TDuration::Minutes(1));
 
+    //! @fn TSelf& MinPoolSize(const uint32_t& value)
     //! Sets the minimum pool size protected from idle eviction by CloseIdleThreshold.
     FLUENT_SETTING_DEFAULT(uint32_t, MinPoolSize, 10);
 };
@@ -1947,39 +1956,49 @@ struct TClientSettings : public TCommonClientSettingsBase<TClientSettings> {
     using TSelf = TClientSettings;
     using TSessionPoolSettings = TSessionPoolSettings;
 
+    //! @fn TSelf& UseQueryCache(const bool& value)
     //! Enables the per-session cache that maps query text to prepared query IDs.
     //! The default uses the server-side query cache.
     FLUENT_SETTING_DEFAULT(bool, UseQueryCache, false);
 
+    //! @fn TSelf& QueryCacheSize(const uint32_t& value)
     //! Sets the maximum number of entries in each session's client-side query cache.
     FLUENT_SETTING_DEFAULT(uint32_t, QueryCacheSize, 1000);
 
+    //! @fn TSelf& KeepDataQueryText(const bool& value)
     //! Retains the original text in prepared query handles.
     FLUENT_SETTING_DEFAULT(bool, KeepDataQueryText, true);
 
+    //! @fn TSelf& MinSessionCV(const uint32_t& value)
     //! Sets the session-count coefficient of variation across hosts, as a percentage,
     //! above which the client starts balancing sessions. Zero disables this check.
     FLUENT_SETTING_DEFAULT(uint32_t, MinSessionCV, 20);
 
+    //! @fn TSelf& AllowRequestMigration(const bool& value)
     //! Allows requests to migrate between sessions during session balancing.
     FLUENT_SETTING_DEFAULT(bool, AllowRequestMigration, true);
 
+    //! @fn TSelf& SessionPoolSettings(const TSessionPoolSettings& value)
     //! Configures the Table Service session pool.
     FLUENT_SETTING(TSessionPoolSettings, SessionPoolSettings);
 
+    //! @fn TSelf& PoolName(const std::string& value)
     //! Sets the value of the ydb.table.session.pool.name OpenTelemetry tag.
     //! An empty value uses "<database>@<endpoint>".
     FLUENT_SETTING(std::string, PoolName);
 
+    //! @fn TSelf& RetrySettings(const TRetryOperationSettings& value)
     //! Sets the default retry policy for BulkUpsert and ReadRows.
     FLUENT_SETTING_DEFAULT(TRetryOperationSettings, RetrySettings, TRetryOperationSettings());
 };
 
 //! Settings for writing a batch of rows with TTableClient::BulkUpsert().
 struct TBulkUpsertSettings : public TOperationRequestSettings<TBulkUpsertSettings> {
+    //! @fn TSelf& FormatSettings(const std::string& value)
     //! Sets serialized Ydb::Formats::CsvSettings for CSV input. An empty value uses the format defaults.
     FLUENT_SETTING_DEFAULT(std::string, FormatSettings, "");
 
+    //! @fn TSelf& RetrySettings(const std::optional<TRetryOperationSettings>& value)
     //! Overrides the client's default retry policy for this request.
     FLUENT_SETTING_OPTIONAL(TRetryOperationSettings, RetrySettings);
     google::protobuf::Arena* Arena_ = nullptr;
@@ -1994,18 +2013,22 @@ struct TBulkUpsertSettings : public TOperationRequestSettings<TBulkUpsertSetting
 
 //! Settings for reading rows by primary key with TTableClient::ReadRows().
 struct TReadRowsSettings : public TOperationRequestSettings<TReadRowsSettings> {
+    //! @fn TSelf& RetrySettings(const std::optional<TRetryOperationSettings>& value)
     //! Overrides the client's default retry policy for this request.
     FLUENT_SETTING_OPTIONAL(TRetryOperationSettings, RetrySettings);
 };
 
 //! Settings for streaming a legacy scan query.
 struct TStreamExecScanQuerySettings : public TRequestSettings<TStreamExecScanQuerySettings> {
+    //! @fn TSelf& Explain(const bool& value)
     //! Requests the query plan without executing the query.
     FLUENT_SETTING_DEFAULT(bool, Explain, false);
 
+    //! @fn TSelf& CollectQueryStats(const ECollectQueryStatsMode& value)
     //! Selects the level of runtime query statistics to collect.
     FLUENT_SETTING_DEFAULT(ECollectQueryStatsMode, CollectQueryStats, ECollectQueryStatsMode::None);
 
+    //! @fn TSelf& CollectFullDiagnostics(const bool& value)
     //! Requests full query compilation diagnostics.
     //! @deprecated Set CollectQueryStats to Full or higher and read TQueryStats::GetMeta().
     FLUENT_SETTING_DEFAULT(bool, CollectFullDiagnostics, false);
@@ -2052,7 +2075,7 @@ public:
     //! Returns the number of active sessions held by callers of GetSession().
     int64_t GetActiveSessionCount() const;
 
-    //! Returns the maximum number of active sessions callers may hold from the pool.
+    //! Returns the maximum number of active sessions callers may hold from the pool. Zero means unlimited.
     int64_t GetActiveSessionsLimit() const;
 
     //! Returns the number of idle sessions currently available in the pool.
@@ -2132,7 +2155,7 @@ public:
     TAsyncBulkUpsertResult BulkUpsert(const std::string& table, EDataFormat format,
         const std::string& data, const std::string& schema = {}, const TBulkUpsertSettings& settings = TBulkUpsertSettings());
 
-    //! Reads rows by primary key without a transaction.
+    //! Reads rows from a row-oriented table by primary key without a transaction.
     //! @param table Path to the table.
     //! @param keys List of structs with all primary-key columns for each requested row.
     //! @param columns Columns to return. An empty list selects all columns.
@@ -2164,6 +2187,7 @@ struct TTxOnlineSettings {
 
     TTxOnlineSettings() {}
 
+    //! @fn TSelf& AllowInconsistentReads(const bool& value)
     //! Allows reads within an online read-only transaction to use different snapshots.
     FLUENT_SETTING_DEFAULT(bool, AllowInconsistentReads, false);
 };
@@ -2204,6 +2228,7 @@ public:
     }
 
     //! Selects a read-write transaction with strict serializability.
+    //! Requires the server setting TableServiceConfig.EnableStrictSerializableIsolation, which defaults to false.
     static TTxSettings StrictSerializableRW() {
         return TTxSettings(TS_STRICT_SERIALIZABLE_RW);
     }
@@ -2244,6 +2269,7 @@ private:
         TS_STRICT_SERIALIZABLE_RW,
     };
 
+    //! @fn TSelf& OnlineSettings(const TTxOnlineSettings& value)
     //! Configures online read-only transaction behavior.
     FLUENT_SETTING(TTxOnlineSettings, OnlineSettings);
 
@@ -2265,18 +2291,23 @@ enum class EAutoPartitioningPolicy {
 struct TColumnFamilyPolicy {
     using TSelf = TColumnFamilyPolicy;
 
+    //! @fn TSelf& Name(const std::optional<std::string>& value)
     //! Sets the name of the column family to configure.
     FLUENT_SETTING_OPTIONAL(std::string, Name);
 
+    //! @fn TSelf& Data(const std::optional<std::string>& value)
     //! Sets the storage pool kind for column data.
     FLUENT_SETTING_OPTIONAL(std::string, Data);
 
+    //! @fn TSelf& External(const std::optional<std::string>& value)
     //! Sets the storage pool kind for external data.
     FLUENT_SETTING_OPTIONAL(std::string, External);
 
+    //! @fn TSelf& KeepInMemory(const std::optional<bool>& value)
     //! Requests that the column family's data be kept in memory.
     FLUENT_SETTING_OPTIONAL(bool, KeepInMemory);
 
+    //! @fn TSelf& Compressed(const std::optional<bool>& value)
     //! Enables compression for the column family.
     FLUENT_SETTING_OPTIONAL(bool, Compressed);
 };
@@ -2284,21 +2315,27 @@ struct TColumnFamilyPolicy {
 struct TStoragePolicy {
     using TSelf = TStoragePolicy;
 
+    //! @fn TSelf& PresetName(const std::optional<std::string>& value)
     //! Selects a named storage policy preset.
     FLUENT_SETTING_OPTIONAL(std::string, PresetName);
 
+    //! @fn TSelf& SysLog(const std::optional<std::string>& value)
     //! Sets the storage pool kind for the system log.
     FLUENT_SETTING_OPTIONAL(std::string, SysLog);
 
+    //! @fn TSelf& Log(const std::optional<std::string>& value)
     //! Sets the storage pool kind for the log.
     FLUENT_SETTING_OPTIONAL(std::string, Log);
 
+    //! @fn TSelf& Data(const std::optional<std::string>& value)
     //! Sets the storage pool kind for table data.
     FLUENT_SETTING_OPTIONAL(std::string, Data);
 
+    //! @fn TSelf& External(const std::optional<std::string>& value)
     //! Sets the storage pool kind for external data.
     FLUENT_SETTING_OPTIONAL(std::string, External);
 
+    //! @fn TSelf& AppendColumnFamilies(const TColumnFamilyPolicy& value)
     //! Appends a storage policy for a column family.
     FLUENT_SETTING_VECTOR(TColumnFamilyPolicy, ColumnFamilies);
 };
@@ -2306,16 +2343,20 @@ struct TStoragePolicy {
 struct TPartitioningPolicy {
     using TSelf = TPartitioningPolicy;
 
+    //! @fn TSelf& PresetName(const std::optional<std::string>& value)
     //! Selects a named partitioning policy preset.
     FLUENT_SETTING_OPTIONAL(std::string, PresetName);
 
+    //! @fn TSelf& AutoPartitioning(const std::optional<EAutoPartitioningPolicy>& value)
     //! Selects whether partitions can split automatically or both split and merge.
     FLUENT_SETTING_OPTIONAL(EAutoPartitioningPolicy, AutoPartitioning);
 
+    //! @fn TSelf& UniformPartitions(const std::optional<uint64_t>& value)
     //! Initializes the table with the given number of evenly spaced partitions.
     //! Requires the leading primary-key column to be Uint32 or Uint64.
     FLUENT_SETTING_OPTIONAL(uint64_t, UniformPartitions);
 
+    //! @fn TSelf& ExplicitPartitions(const std::optional<TExplicitPartitions>& value)
     //! Initializes partitions using explicit primary-key boundaries. Use instead of UniformPartitions.
     FLUENT_SETTING_OPTIONAL(TExplicitPartitions, ExplicitPartitions);
 };
@@ -2323,15 +2364,19 @@ struct TPartitioningPolicy {
 struct TReplicationPolicy {
     using TSelf = TReplicationPolicy;
 
+    //! @fn TSelf& PresetName(const std::optional<std::string>& value)
     //! Selects a named replication policy preset.
     FLUENT_SETTING_OPTIONAL(std::string, PresetName);
 
+    //! @fn TSelf& ReplicasCount(const std::optional<uint32_t>& value)
     //! Sets the number of read-only replicas. Zero uses the preset's count.
     FLUENT_SETTING_OPTIONAL(uint32_t, ReplicasCount);
 
+    //! @fn TSelf& CreatePerAvailabilityZone(const std::optional<bool>& value)
     //! Creates the requested number of replicas in each availability zone.
     FLUENT_SETTING_OPTIONAL(bool, CreatePerAvailabilityZone);
 
+    //! @fn TSelf& AllowPromotion(const std::optional<bool>& value)
     //! Allows a read-only replica to be promoted to leader.
     FLUENT_SETTING_OPTIONAL(bool, AllowPromotion);
 };
@@ -2342,21 +2387,27 @@ struct TReplicationPolicy {
 struct TCreateTableSettings : public TOperationRequestSettings<TCreateTableSettings> {
     using TSelf = TCreateTableSettings;
 
+    //! @fn TSelf& PresetName(const std::optional<std::string>& value)
     //! Selects a named table profile.
     FLUENT_SETTING_OPTIONAL(std::string, PresetName);
 
+    //! @fn TSelf& ExecutionPolicy(const std::optional<std::string>& value)
     //! Selects a named execution policy.
     FLUENT_SETTING_OPTIONAL(std::string, ExecutionPolicy);
 
+    //! @fn TSelf& CompactionPolicy(const std::optional<std::string>& value)
     //! Selects a named compaction policy.
     FLUENT_SETTING_OPTIONAL(std::string, CompactionPolicy);
 
+    //! @fn TSelf& PartitioningPolicy(const std::optional<TPartitioningPolicy>& value)
     //! Overrides the profile's partitioning policy.
     FLUENT_SETTING_OPTIONAL(TPartitioningPolicy, PartitioningPolicy);
 
+    //! @fn TSelf& StoragePolicy(const std::optional<TStoragePolicy>& value)
     //! Overrides the profile's storage policy.
     FLUENT_SETTING_OPTIONAL(TStoragePolicy, StoragePolicy);
 
+    //! @fn TSelf& ReplicationPolicy(const std::optional<TReplicationPolicy>& value)
     //! Overrides the profile's replication policy.
     FLUENT_SETTING_OPTIONAL(TReplicationPolicy, ReplicationPolicy);
 };
@@ -2558,13 +2609,13 @@ public:
         : Parent_(parent)
     { }
 
-    //! Adds or replaces a table attribute in the request.
+    //! Adds or replaces a table attribute in the request. An empty value requests removal.
     TAlterAttributesBuilder& Alter(const std::string& key, const std::string& value) {
         AlterAttributes_[key] = value;
         return *this;
     }
 
-    //! Adds a table attribute or replaces its value if present.
+    //! Adds a table attribute or replaces its value if present. An empty value requests removal.
     TAlterAttributesBuilder& Add(const std::string& key, const std::string& value) {
         return Alter(key, value);
     }
@@ -2574,7 +2625,7 @@ public:
         return Alter(key, "");
     }
 
-    //! Adds the attribute changes to the parent request settings.
+    //! Replaces the pending attribute changes in the parent request. Put all changes in one builder.
     TAlterTableSettings& EndAlterAttributes();
 
 private:
@@ -2634,24 +2685,32 @@ struct TAlterTableSettings : public TOperationRequestSettings<TAlterTableSetting
 
     TAlterTableSettings();
 
-    //! Appends a column definition to add to the table.
+    //! @fn TSelf& AppendAddColumns(const TTableColumn& value)
+    //! Appends a column definition to add to the table. The request sends only its name, type, and column family.
     FLUENT_SETTING_VECTOR(TTableColumn, AddColumns);
 
+    //! @fn TSelf& AppendDropColumns(const std::string& value)
     //! Appends the name of a column to drop from the table.
     FLUENT_SETTING_VECTOR(std::string, DropColumns);
 
+    //! @fn TSelf& AppendAlterColumns(const TAlterTableColumn& value)
     //! Appends a change to an existing column.
     FLUENT_SETTING_VECTOR(TAlterTableColumn, AlterColumns);
 
+    //! @fn TSelf& AppendAddIndexes(const TIndexDescription& value)
     //! Appends an index definition to build.
     FLUENT_SETTING_VECTOR(TIndexDescription, AddIndexes);
+    //! @fn TSelf& AppendDropIndexes(const std::string& value)
     //! Appends the name of an index to drop.
     FLUENT_SETTING_VECTOR(std::string, DropIndexes);
+    //! @fn TSelf& AppendRenameIndexes(const TRenameIndex& value)
     //! Appends an index rename, with optional replacement of the destination index.
     FLUENT_SETTING_VECTOR(TRenameIndex, RenameIndexes);
 
+    //! @fn TSelf& AppendAddChangefeeds(const TChangefeedDescription& value)
     //! Appends a changefeed definition to create.
     FLUENT_SETTING_VECTOR(TChangefeedDescription, AddChangefeeds);
+    //! @fn TSelf& AppendDropChangefeeds(const std::string& value)
     //! Appends the name of a changefeed to drop.
     FLUENT_SETTING_VECTOR(std::string, DropChangefeeds);
 
@@ -2661,11 +2720,14 @@ struct TAlterTableSettings : public TOperationRequestSettings<TAlterTableSetting
         return *this;
     }
 
+    //! @fn TSelf& AlterStorageSettings(const std::optional<TStorageSettings>& value)
     //! Changes the table's storage settings.
     FLUENT_SETTING_OPTIONAL(TStorageSettings, AlterStorageSettings);
 
+    //! @fn TSelf& AppendAddColumnFamilies(const TColumnFamilyDescription& value)
     //! Appends a column family definition to add.
     FLUENT_SETTING_VECTOR(TColumnFamilyDescription, AddColumnFamilies);
+    //! @fn TSelf& AppendAlterColumnFamilies(const TColumnFamilyDescription& value)
     //! Appends changes to an existing column family.
     FLUENT_SETTING_VECTOR(TColumnFamilyDescription, AlterColumnFamilies);
 
@@ -2675,21 +2737,27 @@ struct TAlterTableSettings : public TOperationRequestSettings<TAlterTableSetting
     //! Returns the requested TTL change, if any.
     const std::optional<TAlterTtlSettings>& GetAlterTtlSettings() const;
 
+    //! @fn TSelf& AlterAttributes(const TAlterAttributes& value)
     //! Sets attributes to update. An empty value for an attribute removes it.
     FLUENT_SETTING(TAlterAttributes, AlterAttributes);
 
+    //! @fn TSelf& SetCompactionPolicy(const std::string& value)
     //! Selects a named compaction policy for the table.
     FLUENT_SETTING(std::string, SetCompactionPolicy);
 
+    //! @fn TSelf& AlterPartitioningSettings(const std::optional<TPartitioningSettings>& value)
     //! Changes the table's partitioning settings.
     FLUENT_SETTING_OPTIONAL(TPartitioningSettings, AlterPartitioningSettings);
 
+    //! @fn TSelf& SetKeyBloomFilter(const std::optional<bool>& value)
     //! Enables or disables the primary-key Bloom filter.
     FLUENT_SETTING_OPTIONAL(bool, SetKeyBloomFilter);
 
+    //! @fn TSelf& Compact(const std::optional<TCompact>& value)
     //! Requests compaction for the table.
     FLUENT_SETTING_OPTIONAL(TCompact, Compact);
 
+    //! @fn TSelf& SetReadReplicasSettings(const std::optional<TReadReplicasSettings>& value)
     //! Sets the placement mode and count of read replicas.
     FLUENT_SETTING_OPTIONAL(TReadReplicasSettings, SetReadReplicasSettings);
     //! Sets the placement mode and count of read replicas.
@@ -2791,18 +2859,23 @@ struct TRenameTablesSettings : public TOperationRequestSettings<TRenameTablesSet
 
 //! Selects additional metadata to fetch alongside the table schema.
 struct TDescribeTableSettings : public TOperationRequestSettings<TDescribeTableSettings> {
+    //! @fn TSelf& WithKeyShardBoundary(const bool& value)
     //! Includes the primary-key boundaries between partitions.
     FLUENT_SETTING_DEFAULT(bool, WithKeyShardBoundary, false);
 
+    //! @fn TSelf& WithTableStatistics(const bool& value)
     //! Includes table-level statistics, such as estimated row count and storage size.
     FLUENT_SETTING_DEFAULT(bool, WithTableStatistics, false);
 
+    //! @fn TSelf& WithPartitionStatistics(const bool& value)
     //! Includes per-partition statistics. Requires WithTableStatistics.
     FLUENT_SETTING_DEFAULT(bool, WithPartitionStatistics, false);
 
+    //! @fn TSelf& WithSetVal(const bool& value)
     //! Includes current sequence state in column definitions.
     FLUENT_SETTING_DEFAULT(bool, WithSetVal, false);
 
+    //! @fn TSelf& WithShardNodesInfo(const bool& value)
     //! Includes partition leader node IDs. Requires WithPartitionStatistics.
     FLUENT_SETTING_DEFAULT(bool, WithShardNodesInfo, false);
 };
@@ -2818,6 +2891,7 @@ struct TDescribeSystemViewSettings : public TOperationRequestSettings<TDescribeS
 
 //! Settings for explaining a query through Table Service.
 struct TExplainDataQuerySettings : public TOperationRequestSettings<TExplainDataQuerySettings> {
+    //! @fn TSelf& WithCollectFullDiagnostics(const bool& value)
     //! Includes full compilation diagnostics in the explain result.
     FLUENT_SETTING_DEFAULT(bool, WithCollectFullDiagnostics, false);
 };
@@ -2827,9 +2901,11 @@ struct TPrepareDataQuerySettings : public TOperationRequestSettings<TPrepareData
 
 //! Settings for executing a data query through Table Service.
 struct TExecDataQuerySettings : public TOperationRequestSettings<TExecDataQuerySettings> {
+    //! @fn TSelf& KeepInQueryCache(const std::optional<bool>& value)
     //! Controls whether the server retains the query in its cache.
     FLUENT_SETTING_OPTIONAL(bool, KeepInQueryCache);
 
+    //! @fn TSelf& CollectQueryStats(const std::optional<ECollectQueryStatsMode>& value)
     //! Selects which execution statistics to collect.
     FLUENT_SETTING_OPTIONAL(ECollectQueryStatsMode, CollectQueryStats);
 };
@@ -2842,6 +2918,7 @@ struct TBeginTxSettings : public TOperationRequestSettings<TBeginTxSettings> {};
 
 //! Request settings for committing an interactive transaction.
 struct TCommitTxSettings : public TOperationRequestSettings<TCommitTxSettings> {
+    //! @fn TSelf& CollectQueryStats(const std::optional<ECollectQueryStatsMode>& value)
     //! Selects which statistics to collect when committing the transaction.
     FLUENT_SETTING_OPTIONAL(ECollectQueryStatsMode, CollectQueryStats);
 };
@@ -2860,30 +2937,39 @@ struct TReadTableSettings : public TRequestSettings<TReadTableSettings> {
 
     using TSelf = TReadTableSettings;
 
+    //! @fn TSelf& From(const std::optional<TKeyBound>& value)
     //! Sets the lower primary-key bound, including whether the bound itself is included.
     FLUENT_SETTING_OPTIONAL(TKeyBound, From);
 
+    //! @fn TSelf& To(const std::optional<TKeyBound>& value)
     //! Sets the upper primary-key bound, including whether the bound itself is included.
     FLUENT_SETTING_OPTIONAL(TKeyBound, To);
 
+    //! @fn TSelf& AppendColumns(const std::string& value)
     //! Appends a column to return. An empty list selects all columns.
     FLUENT_SETTING_VECTOR(std::string, Columns);
 
+    //! @fn TSelf& Ordered(bool value)
     //! Requests rows in primary-key order.
     FLUENT_SETTING_FLAG(Ordered);
 
+    //! @fn TSelf& RowLimit(const std::optional<uint64_t>& value)
     //! Limits the total number of rows returned by the stream.
     FLUENT_SETTING_OPTIONAL(uint64_t, RowLimit);
 
+    //! @fn TSelf& UseSnapshot(const std::optional<bool>& value)
     //! Controls whether to read from a server-side snapshot.
     FLUENT_SETTING_OPTIONAL(bool, UseSnapshot);
 
+    //! @fn TSelf& BatchLimitBytes(const std::optional<uint64_t>& value)
     //! Gives the server a best-effort batch size limit in bytes.
     FLUENT_SETTING_OPTIONAL(uint64_t, BatchLimitBytes);
 
+    //! @fn TSelf& BatchLimitRows(const std::optional<uint64_t>& value)
     //! Gives the server a best-effort limit on rows per batch.
     FLUENT_SETTING_OPTIONAL(uint64_t, BatchLimitRows);
 
+    //! @fn TSelf& ReturnNotNullAsOptional(const std::optional<bool>& value)
     //! Wraps values from non-nullable columns in optional types in the result.
     FLUENT_SETTING_OPTIONAL(bool, ReturnNotNullAsOptional);
 };
@@ -3072,7 +3158,7 @@ public:
     //! Returns whether this handle has a non-empty server-side transaction ID.
     bool IsActive() const;
 
-    //! Runs precommit callbacks and asynchronously commits the transaction.
+    //! Runs precommit callbacks and asynchronously commits the transaction if they succeed.
     TAsyncCommitTransactionResult Commit(const TCommitTxSettings& settings = TCommitTxSettings());
 
     //! Asynchronously rolls back the transaction and runs failure callbacks.
@@ -3084,7 +3170,8 @@ public:
     //! Registers a callback to run before commit.
     void AddPrecommitCallback(TPrecommitTransactionCallback cb) override;
 
-    //! Registers a callback to run after commit failure or rollback.
+    //! Registers a callback to run after a failed commit RPC or after rollback.
+    //! If a precommit callback fails, Commit() returns that status directly. Handle cleanup on that path.
     void AddOnFailureCallback(TOnFailureTransactionCallback cb) override;
 
 private:
@@ -3117,6 +3204,7 @@ public:
         return TTxControl(settings);
     }
 
+    //! @fn TSelf& CommitTx(bool value)
     //! Requests a commit after executing the query in the selected or newly started transaction.
     FLUENT_SETTING_FLAG(CommitTx);
 
@@ -3180,7 +3268,7 @@ public:
 
     //! Returns the prepared query on success. Throws on an unsuccessful status.
     TDataQuery GetQuery() const;
-    //! Reports whether the query came from the cache. Requires a successful status.
+    //! Reports whether the query came from the SDK's per-session cache. Requires a successful status.
     bool IsQueryFromCache() const;
 
 private:
@@ -3239,7 +3327,7 @@ public:
 
     //! Returns the prepared query handle when available.
     std::optional<TDataQuery> GetQuery() const;
-    //! Reports whether the query came from a cache.
+    //! Reports whether the query came from the SDK's per-session cache.
     bool IsQueryFromCache() const;
 
     //! Returns execution statistics when collected.
@@ -3303,7 +3391,8 @@ using TAsyncSimpleStreamPart = NThreading::TFuture<TSimpleStreamPart<TPart>>;
 class TTablePartIterator : public TStatus {
     friend class TSession;
 public:
-    //! Reads the next batch from a successfully opened table stream. Use EOS() on the part to detect the end.
+    //! Reads the next batch from a successfully opened table stream.
+    //! Stop on EOS() or a failed part. Read again only after a successful part.
     TAsyncSimpleStreamPart<TResultSet> ReadNext();
     class TReaderImpl;
 private:
@@ -3333,14 +3422,14 @@ public:
     //! Moves the query statistics out of this part. Requires HasQueryStats().
     TQueryStats ExtractQueryStats() { return std::move(*QueryStats_); }
 
-   //! Returns whether this part carries query statistics.
-    //! @deprecated Check HasQueryStats() and inspect TQueryStats::GetMeta().
+    //! Returns whether the legacy diagnostics field is present. The string may be empty.
+    //! @deprecated For query metadata, check HasQueryStats() and then inspect TQueryStats::GetMeta().
     bool HasDiagnostics() const { return Diagnostics_.has_value(); }
-   //! Returns the query statistics. Requires HasQueryStats().
-    //! @deprecated Use GetQueryStats().GetMeta().
+    //! Returns the legacy diagnostics string. Requires HasDiagnostics().
+    //! @deprecated For query metadata, use GetQueryStats().GetMeta() after checking HasQueryStats().
     const std::string& GetDiagnostics() const { return *Diagnostics_; }
-   //! Returns the query statistics. Requires HasQueryStats().
-    //! @deprecated Use GetQueryStats().GetMeta().
+    //! Moves the legacy diagnostics string out of this part. Requires HasDiagnostics().
+    //! @deprecated For query metadata, use GetQueryStats().GetMeta() after checking HasQueryStats().
     std::string&& ExtractDiagnostics() { return std::move(*Diagnostics_); }
 
     //! Returns whether the server supplied a snapshot timestamp in this part.
@@ -3381,7 +3470,8 @@ using TAsyncScanQueryPart = NThreading::TFuture<TScanQueryPart>;
 class TScanQueryPartIterator : public TStatus {
     friend class TTableClient;
 public:
-    //! Reads the next part from a successfully opened scan stream. Use EOS() on the part to detect the end.
+    //! Reads the next part from a successfully opened scan stream.
+    //! Stop on EOS() or a failed part. Read again only after a successful part.
     TAsyncScanQueryPart ReadNext();
     class TReaderImpl;
 private:

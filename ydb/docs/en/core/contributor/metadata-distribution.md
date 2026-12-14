@@ -152,10 +152,12 @@ To distribute load evenly across cluster nodes, subsystems may need a large numb
 
 #### Definition and operating principle {#ring-definition}
 
-A **ring** is a group of replicas from which at most one replica is selected for each record. By default, the record key determines the position of the replica within the ring. Two settings in the [metadata subsystem configuration](../devops/configuration-management/configuration-v2/state-storage-reconfiguration.md#metadata-subsystems-reconfig-rules) change this selection. Both default to `false`.
+A **ring** is a group of replicas from which at most one replica is selected for each record. By default, the record key determines the replica position. In rings of equal size, the same key selects the same position.
 
-- Set `use_ring_specific_node_selection` on an individual `ring` inside a `ring_groups` entry to include the ring's ordered list of replica identifiers in the hash. Replacing a replica can then change the selection for other records in the same ring.
-- Set `use_ring_index_for_node_selection` on the `ring_groups` entry to select replicas in every ring by the record key and the ring's zero-based index in the group. This takes precedence over the per-ring setting. Records that map to the same replica in one ring can map to different replicas in another. Replacing a replica in place changes the destination only for records assigned to that position.
+The [configuration rules](../devops/configuration-management/configuration-v2/state-storage-reconfiguration.md#metadata-subsystems-reconfig-rules) describe two ways to change replica selection.
+
+- When selection depends on ring membership, replacing one replica can change the selection even for records served by other replicas in that ring.
+- When selection depends on the ring index, records that map to the same replica in one ring can map to different replicas in another. Replacing a replica in place changes the destination only for records assigned to that position.
 
 #### Rings and failure domains {#ring-fail-domain}
 
@@ -299,7 +301,9 @@ In clusters with V2 configuration, **Metadata Distribution SelfHeal** automatica
 - Moves replicas from failed nodes to healthy ones.
 - Can add new replicas as the cluster expands, subject to the settings and available nodes.
 
-The `EnableStateStorageSelfHealRingIndexSelection` feature flag is disabled by default. When enabled, SelfHeal detects managed groups that lack `use_ring_index_for_node_selection` and enables it on their replacements during normal reconfiguration. Disabling the feature flag preserves the selection mode of existing groups.
+{% include [state-storage-ring-index-experimental-warning](../_includes/state-storage-ring-index-experimental-warning.md) %}
+
+The `enable_state_storage_self_heal_ring_index_selection` flag controls automatic migration to selection by ring index. When the flag is enabled, SelfHeal detects managed groups that do not use this mode and sets `use_ring_index_for_node_selection: true` on their replacements during reconfiguration. Disabling the flag preserves the selection mode of existing groups.
 
 An older node can select a different replica for a read than a newer node selected for the write. Before enabling either automatic adoption or manual selection by ring index, [check the versions of all nodes](../devops/configuration-management/configuration-v2/state-storage-reconfiguration.md#ring-index-compatibility). Before downgrading, [migrate the affected groups](../devops/configuration-management/configuration-v2/state-storage-reconfiguration.md#ring-index-rollback).
 

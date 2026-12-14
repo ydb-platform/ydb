@@ -1743,7 +1743,7 @@ struct TControlledFrameCache {
     ~TControlledFrameCache() {
         // The simulated node retains its context even after the DDisk actor stops.
         // Restore its cache pointers before releasing the cache itself.
-        auto* previousContext = NActors::TlsThreadContext;
+        NActors::TThreadContext* previousContext = NActors::TlsThreadContext;
         NActors::TlsThreadContext = Context;
         Y_DEFER { NActors::TlsThreadContext = previousContext; };
         Scope.reset();

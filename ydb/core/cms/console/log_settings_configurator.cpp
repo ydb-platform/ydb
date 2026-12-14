@@ -54,17 +54,6 @@ public:
     void ApplyComponentSettings(const TVector<NLog::TComponentSettings> &settings,
                                 const TActorContext &ctx);
 
-    static TString GetDefaultTableName(const TString& eventSource);
-
-    static NKikimr::NKqp::NEventLog::TBaseColumnShardLogWriter::TDatabaseSettings
-    GetColumnShardDatabaseSettings(const NKikimrConfig::TLogConfig_TSink& effective);
-
-    static NActors::NStructuredLog::TBaseOtelLogSink::TOtelSettings
-    GetBaseOtelSettings(const NKikimrConfig::TLogConfig_TSink& sink);
-
-    std::shared_ptr<NActors::NStructuredLog::ILogSink> CreateLogSink(const NKikimrConfig::TLogConfig_TSink& sink);
-    void ApplyLogSinkSettings(const NKikimrConfig::TLogConfig &config, const TActorContext &ctx);
-
     STFUNC(StateWork) {
         switch (ev->GetTypeRewrite()) {
             HFunc(TEvConsole::TEvConfigNotificationRequest, Handle);
@@ -165,7 +154,8 @@ void TLogSettingsConfigurator::ApplyLogConfig(const NKikimrConfig::TLogConfig &c
     // TODO: support update for AllowDrop, Format, ClusterName, UseLocalTimestamps.
     // Options should either become atomic or update should be done via log service.
 
-    ApplyLogSinkSettings(config, ctx);
+    auto* logSettings = static_cast<NLog::TSettings*>(ctx.LoggerSettings());
+    ApplyLogSinkSettings(config, *logSettings);
 }
 
 TVector<NLog::TComponentSettings>
@@ -236,7 +226,7 @@ void TLogSettingsConfigurator::ApplyComponentSettings(const TVector<NLog::TCompo
     }
 }
 
-TString TLogSettingsConfigurator::GetDefaultTableName(const TString& eventSource) {
+TString GetDefaultTableName(const TString& eventSource) {
     std::map<TString, TString> defValues = {
         {"kqp-requests", "kqp_requests"},
         {"tli-datashard", "tli_datashard"},
@@ -259,7 +249,7 @@ TString TLogSettingsConfigurator::GetDefaultTableName(const TString& eventSource
 }
 
 NKikimr::NKqp::NEventLog::TBaseColumnShardLogWriter::TDatabaseSettings
-TLogSettingsConfigurator::GetColumnShardDatabaseSettings(const NKikimrConfig::TLogConfig_TSink& effective) {
+GetColumnShardDatabaseSettings(const NKikimrConfig::TLogConfig_TSink& effective) {
 
     NKikimr::NKqp::NEventLog::TBaseColumnShardLogWriter::TDatabaseSettings settings;
 
@@ -284,7 +274,7 @@ TLogSettingsConfigurator::GetColumnShardDatabaseSettings(const NKikimrConfig::TL
 }
 
 NActors::NStructuredLog::TBaseOtelLogSink::TOtelSettings
-TLogSettingsConfigurator::GetBaseOtelSettings(const NKikimrConfig::TLogConfig_TSink& effective) {
+GetBaseOtelSettings(const NKikimrConfig::TLogConfig_TSink& effective) {
 
     NActors::NStructuredLog::TBaseOtelLogSink::TOtelSettings settings;
     settings.CollectorUri = effective.GetCollectorUri();
@@ -302,7 +292,7 @@ TLogSettingsConfigurator::GetBaseOtelSettings(const NKikimrConfig::TLogConfig_TS
     return settings;
 }
 
-std::shared_ptr<NActors::NStructuredLog::ILogSink> TLogSettingsConfigurator::CreateLogSink(const NKikimrConfig::TLogConfig_TSink& sink) {
+std::shared_ptr<NActors::NStructuredLog::ILogSink> CreateLogSink(const NKikimrConfig::TLogConfig_TSink& sink) {
 
     auto eventSource = sink.GetSource();
     auto destination = sink.GetDestination();
@@ -348,12 +338,10 @@ std::shared_ptr<NActors::NStructuredLog::ILogSink> TLogSettingsConfigurator::Cre
     return nullptr;
 }
 
-void TLogSettingsConfigurator::ApplyLogSinkSettings(const NKikimrConfig::TLogConfig &config, const TActorContext &ctx) {
-    auto* logSettings = static_cast<NLog::TSettings*>(ctx.LoggerSettings());
-
+void ApplyLogSinkSettings(const NKikimrConfig::TLogConfig &config, NLog::TSettings &logSettings) {
     NActors::NLog::TSettings::TLogSinkMap oldSinks, newSinks;
 
-    auto oldSinksPtr = logSettings->Sinks.atomic_load();
+    auto oldSinksPtr = logSettings.Sinks.atomic_load();
     if (oldSinksPtr) {
         oldSinks = *oldSinksPtr;
     }
@@ -417,7 +405,7 @@ void TLogSettingsConfigurator::ApplyLogSinkSettings(const NKikimrConfig::TLogCon
         }
     }
 
-    logSettings->Sinks.atomic_store(MakeTrueAtomicShared<NLog::TSettings::TLogSinkMap>(std::move(newSinks)));
+    logSettings.Sinks.atomic_store(MakeTrueAtomicShared<NLog::TSettings::TLogSinkMap>(std::move(newSinks)));
     for(auto& oldSink: oldSinks) {
         oldSink.second->Stop();
     }

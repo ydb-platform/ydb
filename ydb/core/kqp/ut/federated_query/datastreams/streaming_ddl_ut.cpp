@@ -1,7 +1,9 @@
 #include "common.h"
 
 #include <ydb/core/base/counters.h>
+#include <ydb/core/base/feature_flags_service.h>
 #include <ydb/core/base/localdb.h>
+#include <ydb/core/fq/libs/checkpoint_storage/events/events.h>
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/ut/federated_query/common/common.h>
@@ -10,6 +12,7 @@
 #include <ydb/library/actors/core/mon.h>
 #include <ydb/library/testlib/s3_recipe_helper/s3_recipe_helper.h>
 #include <ydb/library/testlib/solomon_helpers/solomon_emulator_helpers.h>
+#include <ydb/library/yql/dq/actors/compute/dq_checkpoints.h>
 #include <ydb/public/lib/ydb_cli/commands/interactive/common/json_utils.h>
 
 #include <fmt/format.h>
@@ -2945,8 +2948,17 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
 
     Y_UNIT_TEST_F(StreamingQueryUnderSecureScriptExecutions, TStreamingTestFixture) {
         auto& appConfig = SetupAppConfig();
-        appConfig.MutableFeatureFlags()->SetEnableSecureScriptExecutions(true);
-        GetRuntime().GetAppData().FeatureFlags.SetEnableSecureScriptExecutions(true);
+        appConfig.MutableFeatureFlags()->SetEnableSecureScriptExecutions(false);
+        auto& runtime = GetRuntime();
+        const TVector<TString> admins = { BUILTIN_ACL_ROOT, "maintenance@" BUILTIN_ACL_DOMAIN };
+        runtime.GetAppData().AdministrationAllowedSIDs = admins;
+
+        const auto switchAccess = [&](bool allowed) {
+            appConfig.MutableFeatureFlags()->SetEnableSecureScriptExecutions(!allowed);
+            runtime.GetAppData().FeatureFlags.SetEnableSecureScriptExecutions(!allowed);
+            runtime.Send(MakeKqpProxyID(runtime.GetNodeId()), runtime.AllocateEdgeActor(), new TEvFeatureFlags::TEvChanged());
+            UpdateConfig(appConfig);
+        };
 
         constexpr char inputTopicName[] = "streamingQueryUnderSecureScriptExecutionsInputTopic";
         constexpr char outputTopicName[] = "streamingQueryUnderSecureScriptExecutionsOutputTopic";
@@ -2965,7 +2977,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
             END DO;)", "query_name"_a = queryName, "pq_source"_a = pqSourceName, "input_topic"_a = inputTopicName,
             "output_topic"_a = outputTopicName));
 
-        Sleep(TDuration::Seconds(1));
+        switchAccess(/* allowed */ false);
         WriteTopicMessage(inputTopicName, R"({"key": "key1", "value": "value1"})");
         ReadTopicMessage(outputTopicName, R"({"key": "key1", "value": "value1"})");
 
@@ -3004,48 +3016,63 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
             UNIT_ASSERT_VALUES_EQUAL(result.GetList().size(), 0);
         }
 
-        ExecQuery("GRANT ALL ON `/Root` TO `" BUILTIN_ACL_ROOT "`");
-        ExecQuery("GRANT ALL ON `/Root/.metadata` TO `" BUILTIN_ACL_ROOT "`");
-        ExecQuery("GRANT ALL ON `/Root/.metadata/streaming` TO `" BUILTIN_ACL_ROOT "`");
+        constexpr char reader[] = "reader@" BUILTIN_ACL_DOMAIN;
+        for (const auto* path : { "/Root", "/Root/.metadata", "/Root/.metadata/streaming" }) {
+            ExecQuery(fmt::format("GRANT ALL ON `{path}` TO `{sid}`", "path"_a = path, "sid"_a = reader));
+        }
 
-        const auto testNoAccess = [&]() {
-            ExecQuery("SELECT COUNT(*) FROM `.metadata/streaming/queries`", EStatus::SCHEME_ERROR, "Cannot find table");
-            ExecQuery("SELECT COUNT(*) FROM `.metadata/streaming/checkpoints/checkpoints_metadata`", EStatus::SCHEME_ERROR, "Cannot find table");
+        auto readerClient = GetKikimrRunner()->GetQueryClient(TClientSettings().AuthToken(reader));
+        const auto checkInheritedAccess = [&](bool allowed) {
+            for (const auto* table : { "queries", "checkpoints/checkpoints_metadata" }) {
+                const auto sql = fmt::format("SELECT COUNT(*) FROM `.metadata/streaming/{table}`", "table"_a = table);
+                WaitFor(TEST_OPERATION_TIMEOUT, TString(sql), [&](TString& error) {
+                    const auto result = readerClient.ExecuteQuery(sql, TTxControl::NoTx()).ExtractValueSync();
+                    error = result.GetIssues().ToString();
+                    return allowed ? result.IsSuccess() : result.GetStatus() == EStatus::SCHEME_ERROR && error.Contains("Cannot find table");
+                });
+            }
         };
-        const auto testAccessAllowed = [&]() {
-            const auto& resultQueries = ExecQuery("SELECT COUNT(*) FROM `.metadata/streaming/queries`");
-            UNIT_ASSERT_VALUES_EQUAL(resultQueries.size(), 1);
+        const auto checkAdminAccess = [&]() {
+            const auto edge = runtime.AllocateEdgeActor();
+            runtime.Send(
+                NYql::NDq::MakeCheckpointStorageID(), edge, new NFq::TEvCheckpointStorage::TEvGetCheckpointsMetadataRequest("acl-test"));
+            const auto response =
+                runtime.GrabEdgeEvent<NFq::TEvCheckpointStorage::TEvGetCheckpointsMetadataResponse>(edge, TEST_OPERATION_TIMEOUT);
+            UNIT_ASSERT(response);
+            UNIT_ASSERT_C(!response->Get()->Issues, response->Get()->Issues.ToOneLineString());
 
-            CheckScriptResult(resultQueries[0], 1, 1, [](TResultSetParser& parser) {
-                UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser(0).GetUint64(), 1);
-            });
+            for (const auto& sid : admins) {
+                auto client = GetKikimrRunner()->GetQueryClient(TClientSettings().AuthToken(sid));
 
-            const auto& resultCheckpoints = ExecQuery("SELECT COUNT(*) FROM `.metadata/streaming/checkpoints/checkpoints_metadata`");
-            UNIT_ASSERT_VALUES_EQUAL(resultCheckpoints.size(), 1);
+                for (const auto* table : { "queries", "checkpoints/coordinators_sync", "checkpoints/checkpoints_metadata",
+                         "checkpoints/checkpoints_graphs_description", "checkpoints/states" }) {
+                    const auto sql =
+                        fmt::format("SELECT COUNT(*) FROM `.metadata/streaming/{table}`; DELETE FROM `.metadata/streaming/{table}` WHERE FALSE",
+                            "table"_a = table);
+                    const auto result = client.ExecuteQuery(sql, TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+                    UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+                }
+            }
         };
-        const auto switchAccess = [&](bool allowed) {
-            auto& runtime = GetRuntime();
-            runtime.GetAppData().FeatureFlags.SetEnableSecureScriptExecutions(!allowed);
-
-            appConfig.MutableFeatureFlags()->SetEnableSecureScriptExecutions(!allowed);
-
-            UpdateConfig(appConfig);
-
-            Sleep(TDuration::Seconds(1));
-
-            ExecQuery(fmt::format(R"(
-                ALTER STREAMING QUERY `{query_name}` SET (
-                    RUN = FALSE
-                ))", "query_name"_a = queryName));
-        };
-
-        testNoAccess();
+        checkAdminAccess();
+        checkInheritedAccess(/* allowed */ false);
 
         switchAccess(/* allowed */ true);
-        testAccessAllowed();
+        checkInheritedAccess(/* allowed */ true);
+        checkAdminAccess();
+        ExecQuery("ALTER STREAMING QUERY streamingQuery SET (RUN = TRUE)");
 
         switchAccess(/* allowed */ false);
-        testNoAccess();
+        switchAccess(/* allowed */ true);
+        switchAccess(/* allowed */ false);
+        const auto disposition = TInstant::Now();
+        const std::string message = R"({"key": "key2", "value": "value2"})";
+        WriteTopicMessage(inputTopicName, message);
+        ReadTopicMessage(outputTopicName, message, disposition);
+        ExecQuery("ALTER STREAMING QUERY streamingQuery SET (RUN = FALSE)");
+        checkAdminAccess();
+        checkInheritedAccess(/* allowed */ false);
+        ExecQuery("DROP STREAMING QUERY streamingQuery");
     }
 
     Y_UNIT_TEST_F(OffsetsRecoveryAfterManualAndInternalRetry, TStreamingTestFixture) {

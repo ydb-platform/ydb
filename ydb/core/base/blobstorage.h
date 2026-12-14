@@ -607,6 +607,8 @@ struct TEvBlobStorage {
         EvControllerSubscribeDatabaseSpace          = 0x10031637,
         EvControllerQueryBridgeStorage             = 0x10031638,
         EvControllerQueryBridgeStorageResult       = 0x10031639,
+        EvControllerSetBackupCredentials             = 0x1003163a,
+        EvControllerSetBackupCredentialsResult       = 0x1003163b,
 
         // BSC interface result section
         EvControllerNodeServiceSetUpdate            = 0x10031802,
@@ -2853,6 +2855,8 @@ struct TEvBlobStorage {
     struct TEvControllerSubscribeDatabaseSpace;
     struct TEvControllerQueryBridgeStorage;
     struct TEvControllerQueryBridgeStorageResult;
+    struct TEvControllerSetBackupCredentials;
+    struct TEvControllerSetBackupCredentialsResult;
     struct TEvControllerDatabaseSpaceState;
 
     struct TEvControllerAllocateDDiskBlockGroup;

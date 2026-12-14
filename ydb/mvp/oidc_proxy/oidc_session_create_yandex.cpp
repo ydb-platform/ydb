@@ -9,6 +9,8 @@
 
 #include <ydb/public/sdk/cpp/src/library/grpc/client/grpc_client_low.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT EService::MVP
+
 namespace NMVP {
 namespace NOIDC {
 
@@ -69,7 +71,9 @@ void THandlerSessionCreateYandex::ProcessSessionToken(const NJson::TJsonValue& j
 }
 
 void THandlerSessionCreateYandex::HandleCreateSession(TEvPrivate::TEvCreateSessionResponse::TPtr event) {
-    LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "SessionService.Create(): OK");
+    YDB_LOG_DEBUG("SessionService.Create(): OK",
+        {"logPrefix", GetLogPrefix()});
+
     auto response = event->Get()->Response;
     NHttp::THeadersBuilder responseHeaders;
     for (const auto& cookie : response.Getset_cookie_header()) {
@@ -79,7 +83,10 @@ void THandlerSessionCreateYandex::HandleCreateSession(TEvPrivate::TEvCreateSessi
 }
 
 void THandlerSessionCreateYandex::HandleError(TEvPrivate::TEvErrorResponse::TPtr event) {
-    LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "SessionService.Create(): " << event->Get()->Status);
+    YDB_LOG_DEBUG("SessionService.Create() failed",
+        {"logPrefix", GetLogPrefix()},
+        {"status", event->Get()->Status});
+
     if (event->Get()->Status == "400") {
         RetryRequestToProtectedResourceAndDie();
     } else {

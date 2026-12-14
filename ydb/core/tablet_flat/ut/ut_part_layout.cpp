@@ -602,17 +602,9 @@ namespace {
     };
 
     // Serves fetches from the written pages, optionally reusing page collections with cached pages
-    TPartView LoadBundlePart(
-        const TBundlePart& bundlePart,
-        bool withSlices,
-        bool preloadData,
-        TLoadStats& stats,
-        ui32 dropSlots = 0,
-        const TPartView& cachedPart = {},
-        bool injectedEnvironment = false,
-        bool prepareRootFirst = false,
-        bool reloadDescriptors = false)
-    {
+    TPartView LoadBundlePart(const TBundlePart& bundlePart, bool withSlices, bool preloadData, TLoadStats& stats,
+        ui32 dropSlots = 0, const TPartView& cachedPart = {}, bool injectedEnvironment = false,
+        bool prepareRootFirst = false) {
         const auto& result = bundlePart.Result;
 
         TVector<THashMap<NPage::TPageOffset, TSharedData>> pages(result.PageCollections.size());
@@ -634,17 +626,6 @@ namespace {
             .Opaque = withSlices ? result.Overlay : TString(),
             .Epoch = TEpoch::Max(),
         };
-        if (reloadDescriptors) {
-            UNIT_ASSERT(!cachedPart);
-            for (ui32 slot : xrange(collections.size())) {
-                const auto* packet = CheckedCast<const NPageCollection::TPageCollection*>(
-                    collections[slot]->PageCollection.Get());
-                auto& component = components.PageCollectionComponents[slot];
-                component.LargeGlobId = packet->LargeGlobId;
-                component.RawMeta = packet->Meta.Raw;
-            }
-            collections.clear();
-        }
 
         THolder<NTable::TLoader::IEnv> environment;
         if (injectedEnvironment) {
@@ -714,68 +695,6 @@ namespace {
 }
 
 Y_UNIT_TEST_SUITE(TPartLayoutLoader) {
-    Y_UNIT_TEST(WriterAndReloadUseSamePageAddressing) {
-        using NPageCollection::EPageAddressing;
-        TActorSystemStub actorSystem;
-        actorSystem.AppData.FeatureFlags.SetEnableDataTiering(false);
-        actorSystem.AppData.FeatureFlags.SetEnableLocalDBBtreeIndex(true);
-        actorSystem.AppData.FeatureFlags.SetEnableLocalDBFlatIndex(true);
-        actorSystem.AppData.FeatureFlags.SetEnableLocalDBBtreeIndexV2(false);
-
-        const auto& layout = SeparateLayouts.front();
-        for (EIndex index : AllIndexes) {
-            const auto bundle = WriteBundlePart(layout, index);
-            TLoadStats stats;
-            const auto part = LoadBundlePart(bundle, false, true, stats, 0, {}, false, false, true);
-            CheckLoadedPart(bundle, part, layout, Describe(layout, index));
-            UNIT_ASSERT_GT(stats.Fetches, 0);
-
-            const bool hasV2 = index == EIndex::V2 || index == EIndex::V2WithV1Shadow;
-            if (hasV2) {
-                const auto& root = part->IndexPages.BTreeGroups.front();
-                UNIT_ASSERT_VALUES_EQUAL(root.HasRootV1(), index == EIndex::V2WithV1Shadow);
-                UNIT_ASSERT_VALUES_EQUAL(root.HasRootV2(), index == EIndex::V2);
-            }
-            const auto* store = part.As<NTable::TPartStore>();
-            UNIT_ASSERT(
-                store->GetPseudoPageCollection()->GetPageAddressing()
-                == EPageAddressing::PageIndex);
-            for (ui32 slot : xrange(bundle.Result.PageCollections.size())) {
-                const auto& written = bundle.Result.PageCollections[slot];
-                const auto* reloaded = part->GetPageCollection(slot);
-                const bool indexed = !hasV2 || slot == part->OuterSlot();
-                const auto expected =
-                    indexed ? EPageAddressing::PageIndex : EPageAddressing::ByteOffset;
-                UNIT_ASSERT(reloaded != written.PageCollection.Get());
-                UNIT_ASSERT(reloaded->GetPageAddressing() == expected);
-                UNIT_ASSERT(written.PageCollection->GetPageAddressing() == expected);
-                for (ui32 page : xrange(reloaded->MetaPages())) {
-                    if (reloaded->Page(page).Type == ui32(EPage::Skip)) {
-                        continue;
-                    }
-                    const auto location = reloaded->GetLocation(page);
-                    UNIT_ASSERT_VALUES_EQUAL(location, written.PageCollection->GetLocation(page));
-                    UNIT_ASSERT_VALUES_EQUAL(location.Offset.IsPageIndex(), indexed);
-                    const auto byId = reloaded->Bounds(page);
-                    const auto byKey = reloaded->Bounds(location);
-                    UNIT_ASSERT_VALUES_EQUAL(byId.Bytes, byKey.Bytes);
-                    UNIT_ASSERT_VALUES_EQUAL(byId.Lo.Blob, byKey.Lo.Blob);
-                    UNIT_ASSERT_VALUES_EQUAL(byId.Lo.Skip, byKey.Lo.Skip);
-                    UNIT_ASSERT_VALUES_EQUAL(byId.Up.Blob, byKey.Up.Blob);
-                    UNIT_ASSERT_VALUES_EQUAL(byId.Up.Skip, byKey.Up.Skip);
-                }
-                if (indexed) {
-                    for (const auto* pages : { &written.RegularPages, &written.StickyPages }) {
-                        for (const auto& page : *pages) {
-                            UNIT_ASSERT_VALUES_EQUAL(
-                                page.Location, reloaded->GetLocation(page.Location.GetPageIndex()));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     Y_UNIT_TEST(MetadataRestoreCanBeInitializedWhenRawIOIsRequested) {
         const auto bundlePart = WriteBundlePart(SeparateLayouts.front(), EIndex::V2);
         const auto& packet = *CheckedCast<const NPageCollection::TPageCollection*>(
@@ -889,9 +808,7 @@ Y_UNIT_TEST_SUITE(TPartLayoutLoader) {
 
             EMetadataLoadResult AcceptMetadata(ui32 slot, const NTabletFlatExecutor::TPageCacheMetadataResult&,
                 NActors::IEventBase&, const TMetadataLoadContext&, TFunctionRef<bool()> prepareRoot) override {
-                PrepareCollection(
-                    slot, Ready,
-                    Ready.MakePageCollection(NPageCollection::EPageAddressing::ByteOffset));
+                PrepareCollection(slot, Ready, false);
                 GetCollection(slot)->SetSkipBTreeIndexV1Shadow(true);
                 UNIT_ASSERT(prepareRoot() == Outer);
                 return EMetadataLoadResult::Pending;
@@ -953,13 +870,9 @@ Y_UNIT_TEST_SUITE(TPartLayoutLoader) {
                 TLoaderEnv::Initialize(slots);
             }
 
-            void PrepareCollection(
-                ui32 slot,
-                TPageCollectionComponents& components,
-                TIntrusiveConstPtr<NPageCollection::IPageCollection> descriptor) override
-            {
+            void PrepareCollection(ui32 slot, TPageCollectionComponents& components, bool outer) override {
                 ++Prepared;
-                TLoaderEnv::PrepareCollection(slot, components, std::move(descriptor));
+                TLoaderEnv::PrepareCollection(slot, components, outer);
             }
 
             ui32 Initialized = 0;

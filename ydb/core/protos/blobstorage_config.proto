@@ -9,6 +9,7 @@ import "ydb/core/protos/blobstorage_pdisk_config.proto";
 import "ydb/core/protos/blob_depot_config.proto";
 import "ydb/library/actors/protos/interconnect.proto";
 import "google/protobuf/any.proto";
+import "ydb/public/api/protos/annotations/sensitive.proto";
 
 package NKikimrBlobStorage;
 
@@ -723,6 +724,27 @@ message TReconfigureVirtualGroup {
     reserved 4 to 6;
 }
 
+// Replaces only the supplied parts of an existing backend. An empty Route restores direct SDK routing.
+message TBlobDepotS3Update {
+    message TCredentials {
+        string AccessKey = 1 [(Ydb.sensitive) = true];
+        string SecretKey = 2 [(Ydb.sensitive) = true];
+    }
+
+    TCredentials Credentials = 1;
+    // Only endpoint, scheme, region, addressing, proxy and balancer route fields are accepted.
+    NKikimrBlobDepot.TS3BackendSettings Route = 2;
+}
+
+message TUpdateBlobDepotS3 {
+    oneof Target {
+        string VirtualGroupName = 1;
+        string BackupPileName = 2;
+    }
+    TBlobDepotS3Update Update = 3;
+    bool ConfirmS3RouteChange = 4;
+}
+
 message TRecommissionGroups {
     repeated uint32 GroupIds = 1;
 }
@@ -835,6 +857,7 @@ message TConfigRequest {
             TDeleteSpecificGroups DeleteSpecificGroups = 62;
             TUpdateStoragePoolSettings UpdateStoragePoolSettings = 63;
             TChangeStoragePoolBridgeMode ChangeStoragePoolBridgeMode = 64;
+            TUpdateBlobDepotS3 UpdateBlobDepotS3 = 69;
 
             // commands intended for internal use
             TReassignGroupDisk ReassignGroupDisk = 19;

@@ -939,6 +939,14 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
                 column.SetDefaultExpression(col.GetDefaultFromExpression());
             }
         }
+
+        if (col.HasDefaultFromExpression()) {
+            const auto& column = alterData->Columns.at(colName2Id.at(colName));
+            if (column.PType.GetTypeId() == NScheme::NTypeIds::Pg) {
+                errStr = Sprintf("PostgreSQL types are not supported for columns with DEFAULT or GENERATED expressions: %s", colName.c_str());
+                return nullptr;
+            }
+        }
     }
 
     for (const auto& c : alterData->Columns) {

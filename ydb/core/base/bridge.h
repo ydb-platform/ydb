@@ -22,6 +22,7 @@ namespace NKikimr {
             NKikimrBridge::EPileType Type = NKikimrBridge::REGULAR;
             NKikimrBridge::TBackupPileConfig Backup = {};
             ui64 AddedGeneration = 0;
+            ui64 BackupDefinitionGeneration = 0;
             ui64 BackupConfigRevision = 0;
             bool IsFreeSlot = false; // slot of pile registry not taken by any pile; such pile has no name and no nodes
             std::vector<ui32> StaticNodeIds; // a sorted set of static node ids belonging to this very pile

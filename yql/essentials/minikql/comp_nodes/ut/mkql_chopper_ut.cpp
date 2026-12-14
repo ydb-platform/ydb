@@ -409,11 +409,11 @@ Y_UNIT_TEST_LLVM(TestListHandlerAfterInputYield) {
         auto& pb = *setup.PgmBuilder;
         const auto row = NTest::ConvertValueToLiteralNode(pb, ui64(0));
         TCallableBuilder source(*setup.Env, "TestYieldStream", pb.NewStreamType(NTest::ConvertToMinikqlType<std::tuple<ui64, TString>>(pb)));
-        const auto input = pb.Skip(TRuntimeNode(source.Build(), false), NTest::ConvertValueToLiteralNode(pb, ui64(3)));
+        const auto input = pb.Skip(TRuntimeNode(source.Build(), /*isImmediate=*/false), NTest::ConvertValueToLiteralNode(pb, ui64(3)));
         const auto filtered = pb.Filter(input, [&](TRuntimeNode) { return NTest::ConvertValueToLiteralNode(pb, !empty); });
         const auto result = pb.Chopper(pb.ToFlow(filtered, {}),
                                        [&](TRuntimeNode) { return row; },
-                                       [&](TRuntimeNode, TRuntimeNode) { return NTest::ConvertValueToLiteralNode(pb, false); },
+                                       [&](TRuntimeNode, TRuntimeNode) { return NTest::ConvertValueToLiteralNode(pb, /*simpleNode=*/false); },
                                        [&](TRuntimeNode, TRuntimeNode) { return pb.ToFlow(NTest::ConvertValueToLiteralNode(pb, TVector<ui64>{42}), {}); });
         const auto graph = setup.BuildGraph(pb.FromFlow(result));
         const auto stream = graph->GetValue();

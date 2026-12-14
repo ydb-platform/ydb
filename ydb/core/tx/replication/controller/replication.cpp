@@ -43,15 +43,19 @@ class TReplication::TImpl: public TLagProvider {
     };
 
     void ResolveSecret(const TString& secretName, const TActorContext& ctx) {
+        const bool forRemove = State == EState::Removing;
         if (SecretResolver) {
-            if (SecretResolverRevision == CredentialsRevision) {
+            if (SecretResolverRevision == CredentialsRevision && SecretResolverForRemove == forRemove) {
                 return;
             }
             ctx.Send(std::exchange(SecretResolver, {}), new TEvents::TEvPoison());
         }
 
         SecretResolverRevision = CredentialsRevision;
-        SecretResolver = ctx.Register(CreateSecretResolver(ctx.SelfID, ReplicationId, PathId, secretName, ++SecretResolverCookie, Database));
+        SecretResolverForRemove = forRemove;
+        SecretResolver = ctx.Register(
+            CreateSecretResolver(ctx.SelfID, ReplicationId, PathId, secretName, ++SecretResolverCookie, Database, forRemove)
+        );
     }
 
     bool HasSourceStreams() const {
@@ -534,6 +538,7 @@ private:
     ui64 SecretResolverCookie = 0;
     ui64 CredentialsRevision = 0;
     ui64 SecretResolverRevision = 0;
+    bool SecretResolverForRemove = false;
     TActorId ResourceIdResolver;
     ui64 ResourceIdResolverRevision = 0;
     TActorId YdbProxy;
@@ -770,6 +775,11 @@ bool TReplication::IsExpectedSecretResolver(const TActorId& actorId, ui64 cookie
     }
 
     if (Impl->SecretResolverRevision != Impl->CredentialsRevision) {
+        return false;
+    }
+
+    // Ignore a normal resolver's reply after DROP has switched the replication to Removing.
+    if (Impl->SecretResolverForRemove != (Impl->State == EState::Removing)) {
         return false;
     }
 

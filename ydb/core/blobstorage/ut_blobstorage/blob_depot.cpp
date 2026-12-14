@@ -3918,6 +3918,57 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         UNIT_ASSERT_VALUES_EQUAL(CheckS3VirtualGroupIntegrity(env, edge, groupId, id), NKikimrProto::ERROR);
     }
 
+    Y_UNIT_TEST_TWIN(S3ReadAfterSettingsRemoval, checkIntegrity) {
+        TEnvironmentSetup env(MakeCoolingTestSettings(false));
+        auto& runtime = *env.Runtime;
+        const TString bucketName = "detached-read";
+        const auto group = CreateS3VirtualGroup(env, bucketName);
+        const auto edge = runtime.AllocateEdgeActor(1);
+        const auto agent = ConnectToVirtualGroupAgent(env, edge, group);
+        const TString data = "stored in S3";
+        const TLogoBlobID id(100500, 1, 1, 0, data.size(), 0);
+        PutToS3VirtualGroup(env, edge, group, id, data);
+        const auto& bucket = Singleton<NWrappers::NExternalStorage::TFakeExternalStorage>()->GetBucket(bucketName);
+        UNIT_ASSERT_VALUES_EQUAL(bucket.GetSize(), 1);
+        const auto key = bucket.GetObjectKeys().front();
+
+        using TResult = std::conditional_t<checkIntegrity, TEvBlobStorage::TEvCheckIntegrityResult, TEvBlobStorage::TEvRangeResult>;
+        bool hasS3 = true;
+        ui32 replies = 0;
+        runtime.FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetRecipientRewrite() == agent && ev->GetTypeRewrite() == TEvBlobDepot::EvRegisterAgentResult) {
+                hasS3 = ev->Get<TEvBlobDepot::TEvRegisterAgentResult>()->Record.HasS3BackendSettings();
+            } else if (ev->Recipient == edge && ev->GetTypeRewrite() == TResult::EventType) {
+                ++replies;
+            }
+            return true;
+        };
+        ReconfigureS3Group(env, {});
+        WaitForS3Condition(env, [&] { return !hasS3; });
+
+        const auto deadline = runtime.GetClock() + TDuration::Seconds(10);
+        runtime.WrapInActorContext(edge, [&] {
+            if constexpr (checkIntegrity) {
+                SendToBSProxy(edge, group, new TEvBlobStorage::TEvCheckIntegrity(id, deadline, NKikimrBlobStorage::FastRead));
+            } else {
+                SendToBSProxy(edge, group, new TEvBlobStorage::TEvRange(id.TabletID(), id, id, false, deadline, false));
+            }
+        });
+        const auto result = env.WaitForEdgeActorEvent<TResult>(edge, false, deadline);
+        UNIT_ASSERT(result);
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, NKikimrProto::ERROR, result->Get()->ToString());
+        UNIT_ASSERT_STRING_CONTAINS(result->Get()->ErrorReason, "S3 route changed before read");
+        UNIT_ASSERT_VALUES_EQUAL(ConnectToVirtualGroupAgent(env, edge, group), agent);
+        UNIT_ASSERT_VALUES_EQUAL(bucket.GetSize(), 1);
+        UNIT_ASSERT(bucket.GetObject(key) == data);
+
+        ReconfigureS3Group(env, MakeS3Settings(bucketName));
+        WaitForS3Condition(env, [&] { return hasS3; });
+        UNIT_ASSERT_VALUES_EQUAL(ReadFromS3VirtualGroup(env, edge, group, id), data);
+        runtime.FilterFunction = {};
+        UNIT_ASSERT_VALUES_EQUAL(replies, 1);
+    }
+
     // the range query ends with error as soon as one of its S3 reads fails; the other reads complete after that, and
     // their results are dropped instead of going to the query that is gone
     Y_UNIT_TEST(S3ReadsCompletingAfterQueryEnd) {

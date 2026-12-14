@@ -4445,6 +4445,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         constexpr ui64 importId = 100;
         TestImport(runtime, importId, "/MyRoot", Sprintf(ImportTableRequest().c_str(), port));
         runtime.WaitFor("column expression validation started", [&] { return !requests.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(requests.front()->Get()->Record.GetLogicalDatabase(), "/MyRoot");
         const auto getter = requests.front()->Sender;
         const auto compiler = requests.front()->Recipient;
         const auto cookie = requests.front()->Cookie;
@@ -4474,6 +4475,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
 
         retries.Stop().Unblock();
         runtime.WaitFor("getter sent a new validation request", [&] { return !requests.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(requests.front()->Get()->Record.GetLogicalDatabase(), "/MyRoot");
         UNIT_ASSERT_VALUES_EQUAL(requests.front()->Sender, getter);
         UNIT_ASSERT_UNEQUAL(requests.front()->Cookie, cookie);
         UNIT_ASSERT(runtime.GetCurrentTime() - start >= TDuration::Seconds(3));

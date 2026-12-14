@@ -234,6 +234,7 @@ private:
         const auto& schema = TablePath.empty() ? GetRowTable(ModifyScheme()) : AlterSchema;
         auto request = MakeHolder<TEvValidateColumnExpressionsRequest>(schema, Deadline,
             TablePath.empty() ? nullptr : &ColumnsToValidate);
+        request->Record.SetLogicalDatabase(Database);
         request->Record.SetExpectedComputeDatabase(computeDatabase);
         const auto compiler = node == SelfId().NodeId() ? MakeKqpCompileServiceID(node) : MakeKqpColumnExpressionValidationID(node);
         ValidationInFlight = true;

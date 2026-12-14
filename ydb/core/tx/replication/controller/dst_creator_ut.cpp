@@ -773,6 +773,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
 
             runtime.WaitFor("column expression validation started", [&] { return !requests.empty(); });
             for (const auto minDelay : {TDuration::Seconds(10), TDuration::Seconds(10), TDuration::Seconds(20)}) {
+                UNIT_ASSERT_VALUES_EQUAL(requests.front()->Get()->Record.GetLogicalDatabase(), "/Root");
                 const auto creator = requests.front()->Sender;
                 const auto compiler = requests.front()->Recipient;
                 const auto cookie = requests.front()->Cookie;

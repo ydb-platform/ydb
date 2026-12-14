@@ -385,6 +385,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
 
         const auto& tenant = AppData()->TenantName;
         const auto database = CanonizePath(Database);
+        ColumnExpressionRequest->Record.SetLogicalDatabase(database);
         if (!std::exchange(DiscoverColumnExpressionService, false) &&
             (CanonizePath(tenant) == database || (tenant.empty() && SplitPath(database).size() == 1)))
         {

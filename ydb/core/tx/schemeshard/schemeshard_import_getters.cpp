@@ -775,6 +775,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
 
         ColumnExpressionAttemptDeadline = Min(ColumnExpressionValidationDeadline, now + TDuration::Minutes(1));
         ColumnExpressionRequest = MakeHolder<TValidationRequest>(schema, ColumnExpressionAttemptDeadline);
+        ColumnExpressionRequest->Record.SetLogicalDatabase(Database);
         Become(&TThis::StateValidateColumnExpressions);
         Schedule(ColumnExpressionAttemptDeadline - now, new TEvColumnExpressionTimeout(++ColumnExpressionCookie));
 

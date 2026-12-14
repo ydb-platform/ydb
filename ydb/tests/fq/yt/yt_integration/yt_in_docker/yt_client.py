@@ -419,13 +419,24 @@ class YtClient:
             timeout=timeout,
         )
 
+    def _get_queue_agent_status(self, path: str, timeout: int) -> str:
+        # Queue and consumer registration can complete before the agent maps the object.
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                return self.get_attribute_cli(path, max(1, int(deadline - time.monotonic())))
+            except RuntimeError as error:
+                if "is not mapped to any queue agent" not in str(error) or time.monotonic() + 0.5 >= deadline:
+                    raise
+                time.sleep(0.5)
+
     def get_queue_status(self, queue_path: str, timeout: int = 60) -> str:
         """Get queue status from //queue_agent."""
-        return self.get_attribute_cli(f"{queue_path}/@queue_status", timeout)
+        return self._get_queue_agent_status(f"{queue_path}/@queue_status", timeout)
 
     def get_consumer_status(self, consumer_path: str, timeout: int = 60) -> str:
         """Get consumer status from //queue_agent."""
-        return self.get_attribute_cli(f"{consumer_path}/@queue_consumer_status", timeout)
+        return self._get_queue_agent_status(f"{consumer_path}/@queue_consumer_status", timeout)
 
     def pull_queue_consumer(
         self,

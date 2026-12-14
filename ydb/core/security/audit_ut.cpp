@@ -344,7 +344,7 @@ Y_UNIT_TEST_SUITE(WebLoginServiceAudit) {
 
         auto last = FindAuditLine(lines, "operation=LOGIN");
         UNIT_ASSERT_STRING_CONTAINS(last, "component=grpc-login");
-        UNIT_ASSERT_STRING_CONTAINS(last, NormalizeComma ? R"(subject=Doe\u002C Jane@ldap,)" : "subject=user1@ldap,");
+        UNIT_ASSERT_STRING_CONTAINS(last, NormalizeComma ? R"(subject="Doe\u002C Jane@ldap",)" : "subject=user1@ldap,");
         UNIT_ASSERT_STRING_CONTAINS(last, "remote_address=localhost");
         UNIT_ASSERT_STRING_CONTAINS(last, "database=/Root");
         UNIT_ASSERT_STRING_CONTAINS(last, "operation=LOGIN");

@@ -204,7 +204,7 @@ Y_UNIT_TEST_SUITE(KafkaPlainMessage) {
         UNIT_ASSERT_STRING_CONTAINS(line, "sanitized_token=" + token->GetSanitizedToken() + ",");
     }
 
-    Y_UNIT_TEST_TWIN(TicketParserRejectionHasNoAuthenticatedSubject, WithDetails) {
+    Y_UNIT_TEST_TWIN(TicketParserRejectionHasNoAuthenticatedSubject, Retryable) {
         auto audit = std::make_shared<TLoginAudit>();
         TInsecureTestServer testServer(TTestServerSettings{
             .KafkaApiMode = "2",
@@ -215,7 +215,7 @@ Y_UNIT_TEST_SUITE(KafkaPlainMessage) {
         auto* runtime = testServer.KikimrServer->GetRuntime();
         runtime->GetAppData().EnforceUserTokenCheckRequirement = true;
         runtime->RegisterService(NKikimr::MakeTicketParserID(),
-            runtime->Register(new TFailingTicketParser(false, WithDetails ? "LDAP search failed for uid=Doe, Jane" : "")));
+            runtime->Register(new TFailingTicketParser(Retryable, Retryable ? "LDAP search failed for uid=Doe, Jane" : "")));
 
         TKafkaTestClient client(testServer.Port);
         client.SaslHandshake("PLAIN");
@@ -226,10 +226,10 @@ Y_UNIT_TEST_SUITE(KafkaPlainMessage) {
         const auto& line = audit->WaitForLine();
         UNIT_ASSERT_STRING_CONTAINS(line, "subject={none},");
         UNIT_ASSERT_STRING_CONTAINS(line, "status=ERROR,");
-        UNIT_ASSERT_STRING_CONTAINS(line, "detailed_status=UNAUTHORIZED,");
-        UNIT_ASSERT_STRING_CONTAINS(line, WithDetails
-            ? R"(reason=Login ticket rejected: LDAP search failed for uid=Doe\u002C Jane,)"
-            : "reason=Login ticket rejected,");
+        UNIT_ASSERT_STRING_CONTAINS(line, Retryable ? "detailed_status=UNAVAILABLE," : "detailed_status=UNAUTHORIZED,");
+        UNIT_ASSERT_STRING_CONTAINS(line, Retryable
+            ? R"(reason="Login ticket validation failed: LDAP search failed for uid=Doe\u002C Jane",)"
+            : "reason=Login ticket validation failed,");
         UNIT_ASSERT_STRING_CONTAINS(line, "login_user=ouruser");
         UNIT_ASSERT_STRING_CONTAINS(line, "sanitized_token={none},");
         UNIT_ASSERT(!line.Contains("login_user_level="));

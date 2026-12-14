@@ -1,4 +1,5 @@
 #include <util/charset/utf8.h>
+#include <util/generic/algorithm.h>
 #include <util/string/hex.h>
 
 #include <library/cpp/json/writer/json.h>
@@ -131,6 +132,12 @@ static bool IsLoginOrLogout(const TAuditLogParts& parts) {
         || (operation == "LOGOUT" && component == "web-login");
 }
 
+static bool NeedsTxtQuotes(TStringBuf value) {
+    // Keep literal backslashes in ordinary SIDs. Quoted values are JSON strings,
+    // so a literal that already looks quoted must itself be quoted.
+    return value.Contains(", ") || (value.StartsWith('"') && value.EndsWith('"')) || AnyOf(value, NEscJ::IsControl);
+}
+
 TString GetTxtLog(TInstant time, const TAuditLogParts& parts) {
     const bool isLoginOrLogout = IsLoginOrLogout(parts);
     TStringStream ss;
@@ -139,9 +146,10 @@ TString GetTxtLog(TInstant time, const TAuditLogParts& parts) {
         if (it != parts.begin())
             ss << ", ";
         ss << it->first << "=";
-        if (isLoginOrLogout && (it->first == "subject" || it->first == "login_user" || it->first == "reason")) {
-            // Encode the TXT separator as "\u002C " and literal backslashes as "\\" on both login and logout.
-            NEscJ::EscapeJ<false, true>(it->second, ss, "\"", it->second.Contains(", ") ? "," : "");
+        if (isLoginOrLogout && (it->first == "subject" || it->first == "login_user" || it->first == "reason")
+            && NeedsTxtQuotes(it->second)) {
+            // Encode commas inside the string so splitting on ", " still finds only field boundaries.
+            NEscJ::EscapeJ<true, true>(it->second, ss, {}, ",");
         } else {
             ss << it->second;
         }

@@ -215,7 +215,8 @@ void TKafkaSaslAuthActor::Handle(NKikimr::TEvTicketParser::TEvAuthorizeTicketRes
     if (ev->Get()->HasError()) {
         if (AppData()->EnforceUserTokenRequirement || AppData()->EnforceUserTokenCheckRequirement) {
             const auto& error = ev->Get()->Error;
-            FinishLoginAudit(Ydb::StatusIds::UNAUTHORIZED, "Login ticket rejected",
+            const auto auditStatus = error.Retryable ? Ydb::StatusIds::UNAVAILABLE : Ydb::StatusIds::UNAUTHORIZED;
+            FinishLoginAudit(auditStatus, "Login ticket validation failed",
                 error.HasLogMessage() ? error.LogMessage : error.Message);
             SendResponseAndDie(EKafkaErrors::SASL_AUTHENTICATION_FAILED, Ydb::StatusIds::UNAUTHORIZED, "", error.Message, ctx);
             return;

@@ -155,15 +155,39 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
         const TString result = test.SendAuditLog(std::move(parts));
         UNIT_ASSERT_STRING_CONTAINS(result, "fe=FEFE"); // non utf-8 is in hex
         UNIT_ASSERT_STRING_CONTAINS(result, "name=value");
-        UNIT_ASSERT_STRING_CONTAINS(result, R"(subject=Doe\u002C Jane@ldap)");
-        UNIT_ASSERT_STRING_CONTAINS(result, R"(login_user=Doe\\u002C Jane@ldap)");
+        UNIT_ASSERT_STRING_CONTAINS(result, R"(subject="Doe\u002C Jane@ldap",)");
+        UNIT_ASSERT_STRING_CONTAINS(result, R"(login_user=Doe\u002C Jane@ldap,)");
 
         const auto logout = test.SendAuditLog({
             {"component", "web-login"},
             {"operation", "LOGOUT"},
             {"subject", "Doe, Jane@ldap"},
         });
-        UNIT_ASSERT_STRING_CONTAINS(logout, R"(subject=Doe\u002C Jane@ldap,)");
+        UNIT_ASSERT_STRING_CONTAINS(logout, R"(subject="Doe\u002C Jane@ldap",)");
+    }
+
+    Y_UNIT_TEST(LoggingTxtKeepsLiteralBackslashes) {
+        TTestAuditLogService test(NKikimrConfig::TAuditConfig::TXT);
+        for (const TString subject : {R"(alice\ops@ldap)", R"(alice\\ops@ldap)", R"(Doe\u002C Jane@ldap)"}) {
+            const auto login = test.SendAuditLog({
+                {"component", "grpc-login"}, {"operation", "LOGIN"}, {"subject", subject},
+            });
+            const auto logout = test.SendAuditLog({
+                {"component", "web-login"}, {"operation", "LOGOUT"}, {"subject", subject},
+            });
+            UNIT_ASSERT_STRING_CONTAINS(login, "subject=" + subject + ",");
+            UNIT_ASSERT_STRING_CONTAINS(logout, "subject=" + subject + ",");
+        }
+    }
+
+    Y_UNIT_TEST(LoggingTxtDistinguishesQuotedValues) {
+        TTestAuditLogService test(NKikimrConfig::TAuditConfig::TXT);
+        const auto result = test.SendAuditLog({
+            {"component", "kafka-login"}, {"operation", "LOGIN"},
+            {"login_user", R"("Doe\u002C Jane@ldap")"}, {"reason", "Line one\nLine two"},
+        });
+        UNIT_ASSERT_STRING_CONTAINS(result, R"(login_user="\"Doe\\u002C Jane@ldap\"")");
+        UNIT_ASSERT_STRING_CONTAINS(result, R"(reason="Line one\nLine two",)");
     }
 
     Y_UNIT_TEST(LoggingTxtKeepsCertificateSubject) {

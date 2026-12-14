@@ -29,11 +29,14 @@ namespace NKikimr {
             return TMemRecLogoBlob(TIngress().ReplaceLocal(GType, parts));
         }
 
-        // A record of the given parts written inline into an SST's data area at chunk 10.
-        void AddInline(TDataMerger& merger, NMatrix::TVectorType parts, ui64 circaLsn) {
+        TMemRecLogoBlob InlineRecord(NMatrix::TVectorType parts) {
             TMemRecLogoBlob memRec = MemRec(parts);
             memRec.SetDiskBlob(TDiskPart(10, 0, BlobSize(parts)));
-            merger.Add(memRec, static_cast<const TDiskPart*>(nullptr), circaLsn, FullId);
+            return memRec;
+        }
+
+        void AddInline(TDataMerger& merger, NMatrix::TVectorType parts, ui64 circaLsn) {
+            merger.Add(InlineRecord(parts), static_cast<const TDiskPart*>(nullptr), circaLsn, FullId);
         }
 
         // A record of one part in a huge slot.
@@ -52,6 +55,62 @@ namespace NKikimr {
                 res.push_back(partIdx);
             }
             return res;
+        }
+
+        Y_UNIT_TEST(NewerExternalInlineRecordReleasesOnlyMatchingHugeParts) {
+            TDataMerger merger(GType, HeaderMode);
+            const TDiskPart huge0 = AddHuge(merger, 0, 20, 1);
+            const TDiskPart huge1 = AddHuge(merger, 1, 21, 1);
+            const TDiskPart huge2 = AddHuge(merger, 2, 22, 1);
+            merger.CheckExternalData(InlineRecord(Parts({0, 2})), nullptr, 2);
+            merger.Finish(false, FullId, true);
+
+            UNIT_ASSERT_EQUAL(merger.GetParts(), Parts({1}));
+            UNIT_ASSERT_EQUAL(merger.GetSavedHugeBlobs(), std::vector<TDiskPart>{huge1});
+            UNIT_ASSERT_EQUAL(merger.GetDeletedHugeBlobs(), (std::vector<TDiskPart>{huge0, huge2}));
+        }
+
+        Y_UNIT_TEST(ExternalInlineReplacementMustBeNewerAndOnDisk) {
+            TDataMerger merger(GType, HeaderMode);
+            const TDiskPart huge = AddHuge(merger, 0, 20, 2);
+            const auto parts = Parts({0});
+            merger.CheckExternalData(InlineRecord(parts), nullptr, 1);
+            merger.CheckExternalData(InlineRecord(parts), nullptr, 2);
+            merger.CheckExternalData(MemRec(parts), nullptr, 3);
+            TMemRecLogoBlob fresh = MemRec(parts);
+            fresh.SetMemBlob(0, BlobSize(parts));
+            merger.CheckExternalData(fresh, nullptr, 4);
+            merger.Finish(false, FullId, true);
+
+            UNIT_ASSERT_EQUAL(merger.GetSavedHugeBlobs(), std::vector<TDiskPart>{huge});
+            UNIT_ASSERT(merger.GetDeletedHugeBlobs().empty());
+        }
+
+        Y_UNIT_TEST(FreshFlushKeepsHugeSlotDuringLevelCompaction) {
+            TDataMerger merger(GType, HeaderMode);
+            const auto parts = Parts({0});
+            TMemRecLogoBlob fresh = MemRec(parts);
+            const TDiskPart slot(20, 0, BlobSize(parts));
+            fresh.SetHugeBlob(slot);
+            merger.Add(fresh, static_cast<const TRope*>(nullptr), 1, FullId);
+            merger.CheckExternalData(InlineRecord(parts), nullptr, 2);
+            merger.Finish(false, FullId, true);
+
+            UNIT_ASSERT_EQUAL(merger.GetSavedHugeBlobs(), std::vector<TDiskPart>{slot});
+            UNIT_ASSERT(merger.GetDeletedHugeBlobs().empty());
+        }
+
+        // The whole-index pass sees the inline input too. Its SST will disappear with the huge one.
+        Y_UNIT_TEST(InlineInputCannotSupersedeItself) {
+            TDataMerger merger(GType, HeaderMode);
+            const TDiskPart huge = AddHuge(merger, 0, 20, 1);
+            AddInline(merger, Parts({0}), 2);
+            merger.CheckExternalData(InlineRecord(Parts({0})), nullptr, 2);
+            merger.Finish(false, FullId, true);
+
+            UNIT_ASSERT_EQUAL(merger.GetParts(), Parts({0}));
+            UNIT_ASSERT_EQUAL(ReadParts(merger), std::vector<ui8>{0});
+            UNIT_ASSERT_EQUAL(merger.GetDeletedHugeBlobs(), std::vector<TDiskPart>{huge});
         }
 
         // The output takes the inline copy of part 0; nothing refers to its huge copy any more.

@@ -1,3 +1,4 @@
+#include <ydb/core/http_proxy/http_req.h>
 #include <ydb/core/http_proxy/utils.h>
 
 #include <ydb/library/actors/http/http.h>
@@ -559,5 +560,37 @@ Y_UNIT_TEST_SUITE(DatabasePathFromRequestUrl) {
         UNIT_ASSERT_VALUES_EQUAL(
             ParseDatabasePathFromRequestUrl("/v1/not-a-queue"),
             "/v1/not-a-queue");
+    }
+
+    Y_UNIT_TEST(PercentEncodedDatabaseSlash) {
+        UNIT_ASSERT_VALUES_EQUAL(
+            ParseDatabasePathFromRequestUrl("/v1/5/%2FRoot/16/ExampleQueueName/16/ydb-sqs-consumer"),
+            "/Root");
+        UNIT_ASSERT_VALUES_EQUAL(
+            ParseDatabasePathFromRequestUrl("/v1/16/%2FRoot%2Ffederation/5/topic/8/consumer?Action=SendMessage"),
+            "/Root/federation");
+        UNIT_ASSERT_VALUES_EQUAL(
+            QueueUrlPathFromRequestTarget("/v1/5/%2FRoot/16/ExampleQueueName/16/ydb-sqs-consumer?Action=SendMessage"),
+            "/v1/5//Root/16/ExampleQueueName/16/ydb-sqs-consumer");
+        // One decode only: %252F stays a literal percent sequence and is not a separator.
+        const TStringBuf doubleEncoded = "/v1/5/%252FRoot/16/ExampleQueueName/16/ydb-sqs-consumer";
+        UNIT_ASSERT_VALUES_EQUAL(ParseDatabasePathFromRequestUrl(doubleEncoded), doubleEncoded);
+        UNIT_ASSERT(QueueUrlPathFromRequestTarget(doubleEncoded).empty());
+    }
+
+    Y_UNIT_TEST(EncodedRequestKeepsRawTarget) {
+        auto endpoint = std::make_shared<NHttp::THttpEndpointInfo>();
+        const NKikimrConfig::TServerlessProxyConfig config;
+        const TString raw =
+            "POST /v1/5/%2FRoot/16/ExampleQueueName/16/ydb-sqs-consumer HTTP/1.1\r\n"
+            "Host: example.amazonaws.com\r\n"
+            "X-Amz-Target: AmazonSQS.SendMessage\r\n"
+            "Content-Type: application/x-amz-json-1.1\r\n"
+            "\r\n";
+        auto request = MakeIntrusive<NHttp::THttpIncomingRequest>(
+            raw, endpoint, NHttp::THttpConfig::SocketAddressType{});
+        THttpRequestContext context(config, request, {}, nullptr, nullptr);
+        UNIT_ASSERT_VALUES_EQUAL(context.DatabasePath, "/Root");
+        UNIT_ASSERT(context.Request->URL.Contains("%2F"));
     }
 }

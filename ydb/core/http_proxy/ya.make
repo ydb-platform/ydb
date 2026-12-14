@@ -48,6 +48,7 @@ SRCS(
 PEERDIR(
     contrib/libs/grpc
     contrib/restricted/nlohmann_json
+    library/cpp/string_utils/quote
     library/cpp/string_utils/url
     ydb/library/http
     ydb/library/actors/http

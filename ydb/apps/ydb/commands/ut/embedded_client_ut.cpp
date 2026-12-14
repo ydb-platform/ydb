@@ -64,8 +64,11 @@ Y_UNIT_TEST_SUITE(EmbeddedYdbClient) {
         UNIT_ASSERT_STRING_CONTAINS(full.Str(), "─ scheme ");
         UNIT_ASSERT_STRING_CONTAINS(full.Str(), "─ profile ");
         UNIT_ASSERT(!full.Str().Contains("─ completion "));
-        UNIT_ASSERT(!full.Str().Contains("─ update "));
-        UNIT_ASSERT(!full.Str().Contains("─ version "));
+        // Nested commands such as "config profile update" are still available.
+        for (const TString& prefix : {TString("\n├─ "), TString("\n└─ ")}) {
+            UNIT_ASSERT(!full.Str().Contains(prefix + "update "));
+            UNIT_ASSERT(!full.Str().Contains(prefix + "version "));
+        }
     }
 
     Y_UNIT_TEST(RejectsStandaloneOnlyCommands) {

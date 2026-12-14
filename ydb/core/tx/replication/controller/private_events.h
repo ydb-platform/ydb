@@ -434,6 +434,8 @@ struct TEvPrivate {
         bool VersionCoversScope = false;
         THashSet<ui64> LegacyReadyStreams; // unlinked targets whose stream was Ready before the round
         THashSet<TString> Indeterminate; // listed but left out undescribed: the walk says nothing about them
+        TVector<ui64> ScanDone; // targets whose source changefeed finished its initial scan
+        ui64 LastScanCheck = 0; // the last target checked: the next round starts after it
 
         explicit TEvSchemaRoundResult(ui64 rid, ui64 roundId);
         explicit TEvSchemaRoundResult(ui64 rid, ui64 roundId, const TString& error);

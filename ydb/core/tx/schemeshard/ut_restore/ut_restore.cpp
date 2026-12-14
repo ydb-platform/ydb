@@ -4446,6 +4446,8 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         TestImport(runtime, importId, "/MyRoot", Sprintf(ImportTableRequest().c_str(), port));
         runtime.WaitFor("column expression validation started", [&] { return !requests.empty(); });
         const auto validator = requests.front()->Sender;
+        const auto getter = NActors::ActorIdFromProto(requests.front()->Get()->Record.GetOwner());
+        runtime.EnableScheduleForActor(getter);
         requests.clear();
         if constexpr (!CancelBeforeRetry) {
             requests.Stop();
@@ -4456,7 +4458,6 @@ Y_UNIT_TEST_SUITE(TImportTests) {
 
         if constexpr (CancelBeforeRetry) {
             runtime.WaitFor("validator reported a timeout", [&] { return !replies.empty(); });
-            const auto getter = replies.front()->Recipient;
             TBlockEvents<TEvents::TEvWakeup> retries(runtime, [getter](const auto& ev) { return ev->Recipient == getter; });
             replies.Stop().Unblock();
             runtime.WaitFor("getter scheduled a retry", [&] { return !retries.empty(); });
@@ -4497,6 +4498,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         const auto& request = requests.front()->Get()->Record;
         const auto getter = NActors::ActorIdFromProto(request.GetOwner());
         const auto firstDeadline = TInstant::MicroSeconds(request.GetDeadlineMicros());
+        runtime.EnableScheduleForActor(getter);
         requests.clear();
 
         TBlockEvents<TEvents::TEvWakeup> retries(runtime, [getter](const auto& ev) { return ev->Recipient == getter; });

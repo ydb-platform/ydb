@@ -203,11 +203,13 @@ public:
     }
 
     bool LoadMetadata(const TVector<TImport*>& imports,
-                      const TVector<TFunction*>& functions, TExprContext& ctx, NUdf::ELogLevel logLevel, THoldingFileStorage& storage) const final {
+                      const TVector<TFunction*>& functions, TExprContext& ctx, NUdf::ELogLevel logLevel,
+                      THoldingFileStorage& storage, const NUdf::ISecureParamsProvider* secureParamsProvider) const final {
         Y_UNUSED(imports);
         Y_UNUSED(logLevel);
         Y_UNUSED(storage);
         Y_UNUSED(ctx);
+        Y_UNUSED(secureParamsProvider);
         for (auto f : functions) {
             auto lowered = to_lower(f->Name);
             TStringBuf moduleName;
@@ -433,6 +435,22 @@ bool PartiallyAnnotateTypes(
     typeCtx.AddDataSource(ConfigProviderName, configProvider);
     auto callableTypeAnnTransformer = CreateExtCallableTypeAnnotationTransformer(typeCtx);
     TVector<TTransformStage> transformers;
+
+    // Quoted expressions are code, not values. Hide them before expanding applications
+    // or annotating types: their validity may depend on later code generation.
+    transformers.push_back(TTransformStage(
+        CreateFunctorTransformer([&typeCtx](TExprNode::TPtr input, TExprNode::TPtr& output, TExprContext& ctx) {
+            TOptimizeExprSettings settings(&typeCtx);
+            return OptimizeExpr(input, output, [](const TExprNode::TPtr& node, TExprContext& ctx) {
+                if (node->IsCallable("QuoteCode")) {
+                    return ctx.NewCallable(node->Pos(), "InstanceOf", {ctx.NewCallable(node->Pos(), "UniversalType", {})});
+                }
+
+                return node;
+            }, ctx, settings);
+        }),
+        "RewriteQuotedCode",
+        TIssuesIds::CORE_PRE_TYPE_ANN));
 
     transformers.push_back(TTransformStage(
         CreateFunctorTransformer([&typeCtx](const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx) {

@@ -2,8 +2,6 @@
 
 #include "dsproxy_strategy_base.h"
 
-#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_write_quorum.h>
-
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -27,39 +25,8 @@ class TMirror3dcPutStrategy : public TStrategyBase {
 
     using TRealmPlans = std::array<std::array<TPlan, 4>, 3>;
 
-    static TStackVec<TCounts, 7> MakeCandidates(EMirror3dcLayout writeLayout) {
-        using L = EMirror3dcLayout;
-        switch (writeLayout) {
-            case L::LAYOUT_111_22:
-                return {{1, 1, 1}, {0, 2, 2}, {2, 0, 2}, {2, 2, 0}};
-            case L::LAYOUT_11_2:
-                return {{0, 1, 1}, {1, 0, 1}, {1, 1, 0}, {0, 0, 2}, {0, 2, 0}, {2, 0, 0}};
-            case L::LAYOUT_11:
-                return {{0, 1, 1}, {1, 0, 1}, {1, 1, 0}};
-            case L::LAYOUT_22:
-                return {{0, 2, 2}, {2, 0, 2}, {2, 2, 0}};
-            case L::LAYOUT_1:
-                return {{0, 0, 1}, {0, 1, 0}, {1, 0, 0}};
-            case L::LAYOUT_2:
-                return {{0, 0, 2}, {0, 2, 0}, {2, 0, 0}};
-            case L::LAYOUT_111:
-                return {{1, 1, 1}};
-        }
-        return {};
-    }
-
     static ui32 CountRealms(const TCounts& counts) {
         return (counts[0] != 0) + (counts[1] != 0) + (counts[2] != 0);
-    }
-
-    static ui32 PrefixMask(const TCounts& counts) {
-        ui32 mask = 0;
-        for (ui32 realm = 0; realm < 3; ++realm) {
-            for (ui32 copy = 0; copy < counts[realm]; ++copy) {
-                mask |= 1u << (realm + 3 * copy);
-            }
-        }
-        return mask;
     }
 
     static TCounts CountRealmsDisks(ui32 mask) {
@@ -164,12 +131,12 @@ public:
     EStrategyOutcome Process(TLogContext& logCtx, TBlobState& state, const TBlobStorageGroupInfo& info,
             TBlackboard& blackboard, TGroupDiskRequests& groupDiskRequests,
             const TAccelerationParams& accelerationParams) override {
-        const auto checker = TMirror3dcWriteQuorumChecker::TryCreate(info, state.Id.Hash());
-        if (!checker || state.Disks.size() != 9) {
+        const auto quorum = info.TryPrepareBlobQuorum(state.Id.Hash());
+        if (!quorum || state.Disks.size() != 9) {
             return EStrategyOutcome::Error("Invalid mirror-3-dc write state");
         }
         const auto check = [&](ui32 mask) {
-            return checker->CheckQuorumForSubgroup(
+            return quorum->CheckQuorumForSubgroup(
                 TBlobStorageGroupInfo::TSubgroupVDisks::CreateFromMask(&info.GetTopology(), mask));
         };
         TBlobStorageGroupInfo::TSubgroupVDisks failed(&info.GetTopology());
@@ -188,7 +155,7 @@ public:
                 sent |= situation == TSituation::Sent ? bit : 0;
             }
         }
-        if (!checker->CheckFailModelForSubgroup(failed)) {
+        if (!quorum->CheckFailModelForSubgroup(failed)) {
             return EStrategyOutcome::Error("Mirror-3-dc write exceeds the ensured failure model");
         }
         if (check(present)) {
@@ -205,16 +172,7 @@ public:
         ui32 selectedDisks = available;
         if (Tactic != TEvBlobStorage::TEvPut::TacticMinLatency || !EnableRequestMod3x3ForMinLatency) {
             const auto capacity = CountRealmsDisks(available);
-            // W is derived from the current realm states when constructing the checker.
-            const auto candidates = MakeCandidates(checker->GetWriteLayout());
-            TStackVec<TCounts, 7> layouts;
-            for (const auto& candidate : candidates) {
-                if (candidate[0] > capacity[0] || candidate[1] > capacity[1] || candidate[2] > capacity[2]
-                        || !check(PrefixMask(candidate))) {
-                    continue;
-                }
-                layouts.push_back(candidate);
-            }
+            const auto layouts = quorum->GetWriteQuorums(capacity);
             Y_ABORT_UNLESS(!layouts.empty()); // An attainable W has a minimal placement above.
             const auto realmPlans = PrepareRealmPlans(available, present, sent);
             const auto plan = Tactic == TEvBlobStorage::TEvPut::TacticMinLatency

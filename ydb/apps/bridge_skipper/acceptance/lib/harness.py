@@ -152,6 +152,7 @@ class Controller:
 
     async def execute(self, plan, request_id=None):
         return await self.post("/api/operations", {
+            "acknowledge_database_risk": plan["database_impact"]["requires_acknowledgement"],
             "plan_id": plan["plan_id"], "request_id": request_id or uuid.uuid4().hex}, expected=202)
 
     async def until(self, predicate, message, timeout=40):

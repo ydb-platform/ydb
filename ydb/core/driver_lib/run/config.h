@@ -3,6 +3,7 @@
 #include "service_mask.h"
 
 #include <ydb/core/protos/config.pb.h>
+#include <ydb/core/base/bridge_failover_on_startup.h>
 #include <ydb/core/base/event_filter.h>
 #include <ydb/core/config/init/init.h>
 #include <ydb/core/driver_lib/cli_config_base/config_base.h>
@@ -11,6 +12,8 @@
 #include <util/generic/hash.h>
 
 #include <google/protobuf/text_format.h>
+
+#include <optional>
 
 namespace NKikimr {
 
@@ -26,6 +29,8 @@ struct TKikimrRunConfig {
     bool TinyMode = false;
 
     TString ClusterName;
+
+    std::optional<TBridgeFailoverOnStartup> BridgeFailoverOnStartup;
 
     NConfig::TConfigsDispatcherInitInfo ConfigsDispatcherInitInfo;
 

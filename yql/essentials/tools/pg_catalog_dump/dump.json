@@ -46036,6 +46036,19 @@
       ]
     },
     {
+      "oid": 4551,
+      "src": "binary_upgrade_set_next_attribute_versions",
+      "strict": true,
+      "ret_type": "void",
+      "ret_type_fixed": true,
+      "args": [
+        {
+          "arg_type": "_pg_lsn",
+          "arg_type_fixed": false
+        }
+      ]
+    },
+    {
       "oid": 4566,
       "src": "pg_event_trigger_table_rewrite_oid",
       "strict": true,

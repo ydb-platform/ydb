@@ -109,7 +109,7 @@ private:
 struct TUnionTest {
     TScopedAlloc Alloc;
     TTypeEnvironment TypeEnv;
-    TMemoryUsageInfo MemInfo;
+    TMemoryUsageHolder MemInfo;
     THolderFactory HolderFactory;
     TType* RowType;
     TInstant StartTs;

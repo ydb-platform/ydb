@@ -25,7 +25,9 @@ using namespace NKikimr::NMiniKQL;
 namespace {
 
 bool CalcIsLiteralTx(const NKqpProto::TKqpPhyTx* tx) {
-    if (tx->GetType() != NKqpProto::TKqpPhyTx::TYPE_COMPUTE) {
+    // Secret dependencies need the executor's secret resolution and permission
+    // checks even when the query contains only scalar computations.
+    if (tx->GetType() != NKqpProto::TKqpPhyTx::TYPE_COMPUTE || tx->SecretNamesSize() != 0) {
         return false;
     }
 
@@ -62,7 +64,7 @@ const NKqpProto::TKqpInternalSink* FindTableTruncateSink(const NKqpProto::TKqpPh
     for (const auto& stage : tx.GetStages()) {
         for (const auto& sink : stage.GetSinks()) {
             if (sink.HasInternalSink()
-                && sink.GetInternalSink().GetSettings().Is<NKikimrKqp::TKqpTableTruncateSettings>()) {
+                && sink.GetInternalSink().HasTableTruncateSettings()) {
                 return &sink.GetInternalSink();
             }
         }
@@ -79,8 +81,7 @@ NKikimrKqp::TKqpTableTruncateSettings TKqpPhyTxHolder::GetUnsafeTruncate() const
     YQL_ENSURE(stage.InputsSize() == 0 && stage.SourcesSize() == 0
         && stage.SinksSize() == 1 && stage.OutputTransformsSize() == 0);
 
-    NKikimrKqp::TKqpTableTruncateSettings settings;
-    YQL_ENSURE(sink->GetSettings().UnpackTo(&settings));
+    const auto& settings = sink->GetTableTruncateSettings();
     YQL_ENSURE(!settings.GetTablePath().empty());
     return settings;
 }
@@ -242,6 +243,10 @@ TPreparedQueryHolder::TPreparedQueryHolder(NKikimrKqp::TPreparedQuery* proto,
         return;
     }
 
+    // TODO(#60562): Remove this normalization once no saved graph uses legacy sink settings.
+    if (proto->HasPhysicalQuery()) {
+        DecodeLegacyInternalSinks(*proto->MutablePhysicalQuery());
+    }
     const auto& phyQuery = Proto->GetPhysicalQuery();
     Transactions.reserve(phyQuery.TransactionsSize());
 
@@ -330,6 +335,13 @@ TPreparedQueryHolder::TPreparedQueryHolder(NKikimrKqp::TPreparedQuery* proto,
                 if (input.GetTypeCase() == NKqpProto::TKqpPhyConnection::kSequencer) {
                     addUnbounded(input.GetSequencer().GetTable().GetPath());
                 }
+
+                if (input.HasVectorSearch()) {
+                    const auto& vectorSearch = input.GetVectorSearch();
+                    addUnbounded(vectorSearch.GetTable().GetPath());
+                    addUnbounded(vectorSearch.GetLevelTable().GetPath());
+                    addUnbounded(vectorSearch.GetPostingTable().GetPath());
+                }
             }
 
             for (const auto& source : stage.GetSources()) {
@@ -345,7 +357,14 @@ TPreparedQueryHolder::TPreparedQueryHolder(NKikimrKqp::TPreparedQuery* proto,
 
                 if (source.GetTypeCase() == NKqpProto::TKqpSource::kFullTextSource) {
                     access.HasOltpRead = true;
-                    addUnbounded(source.GetFullTextSource().GetTable().GetPath());
+                    const auto& fullText = source.GetFullTextSource();
+                    addUnbounded(fullText.GetTable().GetPath());
+                    for (const auto& indexTable : fullText.GetIndexTables()) {
+                        addUnbounded(indexTable.GetTable().GetPath());
+                    }
+                    if (fullText.HasUniqueIndexImplTable()) {
+                        addUnbounded(fullText.GetUniqueIndexImplTable().GetTable().GetPath());
+                    }
                 }
             }
 
@@ -380,17 +399,13 @@ TPreparedQueryHolder::TPreparedQueryHolder(NKikimrKqp::TPreparedQuery* proto,
                 }
             };
             for (const auto& sink : stage.GetSinks()) {
-                if (sink.GetTypeCase() == NKqpProto::TKqpSink::kInternalSink && sink.GetInternalSink().GetSettings().Is<NKikimrKqp::TKqpTableSinkSettings>()) {
-                    NKikimrKqp::TKqpTableSinkSettings settings;
-                    YQL_ENSURE(sink.GetInternalSink().GetSettings().UnpackTo(&settings), "Failed to unpack settings");
-                    fillFromSettings(settings, EBatchMode::Sink);
+                if (sink.HasInternalSink() && sink.GetInternalSink().HasTableSinkSettings()) {
+                    fillFromSettings(sink.GetInternalSink().GetTableSinkSettings(), EBatchMode::Sink);
                 }
             }
             for (const auto& transform : stage.GetOutputTransforms()) {
-                if (transform.GetTypeCase() == NKqpProto::TKqpOutputTransform::kInternalSink && transform.GetInternalSink().GetSettings().Is<NKikimrKqp::TKqpTableSinkSettings>()) {
-                    NKikimrKqp::TKqpTableSinkSettings settings;
-                    YQL_ENSURE(transform.GetInternalSink().GetSettings().UnpackTo(&settings), "Failed to unpack settings");
-                    fillFromSettings(settings, EBatchMode::InvalidTransform);
+                if (transform.HasInternalSink() && transform.GetInternalSink().HasTableSinkSettings()) {
+                    fillFromSettings(transform.GetInternalSink().GetTableSinkSettings(), EBatchMode::InvalidTransform);
                 }
             }
         }
@@ -506,18 +521,14 @@ void TPreparedQueryHolder::FillTables(const google::protobuf::RepeatedPtrField< 
         };
 
         for (const auto& sink : stage.GetSinks()) {
-            if (sink.GetTypeCase() == NKqpProto::TKqpSink::kInternalSink && sink.GetInternalSink().GetSettings().Is<NKikimrKqp::TKqpTableSinkSettings>()) {
-                NKikimrKqp::TKqpTableSinkSettings settings;
-                YQL_ENSURE(sink.GetInternalSink().GetSettings().UnpackTo(&settings), "Failed to unpack settings");
-                fillFromSettings(settings);
+            if (sink.HasInternalSink() && sink.GetInternalSink().HasTableSinkSettings()) {
+                fillFromSettings(sink.GetInternalSink().GetTableSinkSettings());
             }
         }
 
         for (const auto& transform : stage.GetOutputTransforms()) {
-            if (transform.GetTypeCase() == NKqpProto::TKqpOutputTransform::kInternalSink && transform.GetInternalSink().GetSettings().Is<NKikimrKqp::TKqpTableSinkSettings>()) {
-                NKikimrKqp::TKqpTableSinkSettings settings;
-                YQL_ENSURE(transform.GetInternalSink().GetSettings().UnpackTo(&settings), "Failed to unpack settings");
-                fillFromSettings(settings);
+            if (transform.HasInternalSink() && transform.GetInternalSink().HasTableSinkSettings()) {
+                fillFromSettings(transform.GetInternalSink().GetTableSinkSettings());
             }
         }
 
@@ -616,4 +627,3 @@ bool TLlvmSettings::GetUseLlvm(const NYql::NDqProto::TProgram::TSettings& kqpSet
 }
 
 } // namespace NKikimr::NKqp
-

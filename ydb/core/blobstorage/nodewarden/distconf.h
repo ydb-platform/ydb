@@ -64,7 +64,23 @@ namespace NKikimr::NStorage {
 
     using TStorageConfigPtr = std::shared_ptr<const NKikimrBlobStorage::TStorageConfig>;
 
+    inline bool RequiresCommitBarrier(const NKikimrBlobStorage::TStorageConfig& config) {
+        return config.GetPrevConfig().GetSelfManagementConfig().GetEnableDistconfCommitBarrier();
+    }
+
+    inline bool HasLegacyProposal(const NKikimrBlobStorage::TPDiskMetadataRecord& record) {
+        return record.HasProposedStorageConfig() && !record.HasAcceptedBallot();
+    }
+
+    inline bool HasConfigBallot(const NKikimrBlobStorage::TPDiskMetadataRecord& record) {
+        return record.HasPromisedBallot() || record.HasAcceptedBallot();
+    }
+
     void SetStorageConfigParent(NKikimrBlobStorage::TStorageConfig& config, const NKikimrBlobStorage::TStorageConfig& parent);
+    bool ApplyConfigBallot(NKikimrBlobStorage::TPDiskMetadataRecord& record,
+        const NKikimrBlobStorage::TConfigBallot& ballot, const NKikimrBlobStorage::TStorageConfig* config);
+    bool ApplyConfigCheckpoint(NKikimrBlobStorage::TPDiskMetadataRecord& record,
+        const NKikimrBlobStorage::TStorageConfig& config);
 
 } // NKikimr::NStorage
 
@@ -110,6 +126,7 @@ namespace NKikimr::NStorage {
                EvScatterTaskTimeout,
                EvUpdateBridgeFeatureRequirement,
                EvHalt,
+               EvFailoverQueued,
             };
 
             struct TEvUpdateBridgeFeatureRequirement
@@ -139,7 +156,15 @@ namespace NKikimr::NStorage {
             };
 
             struct TEvStorageConfigStored : TEventLocal<TEvStorageConfigStored, EvStorageConfigStored> {
-                std::vector<std::tuple<TString, bool, std::optional<ui64>>> StatusPerPath;
+                struct TStatus {
+                    TString Path;
+                    bool Ok;
+                    std::optional<ui64> Guid;
+                    bool Rejected;
+                    std::optional<NKikimrBlobStorage::TPDiskMetadataRecord> Checkpoint;
+                    ECheckpointRetry CheckpointRetry = ECheckpointRetry::Uncertain;
+                };
+                std::vector<TStatus> StatusPerPath;
                 bool Complete = false;
             };
 
@@ -153,14 +178,16 @@ namespace NKikimr::NStorage {
 
             struct TEvConfigProposed : TEventLocal<TEvConfigProposed, EvConfigProposed> {
                 std::optional<TString> ErrorReason;
+                bool NoQuorum = false;
                 NKikimrBlobStorage::TStorageConfig ProposedConfig;
 
                 explicit TEvConfigProposed(NKikimrBlobStorage::TStorageConfig&& config)
                     : ProposedConfig(std::move(config))
                 {}
 
-                explicit TEvConfigProposed(TString errorReason)
+                TEvConfigProposed(TString errorReason, bool noQuorum)
                     : ErrorReason(std::move(errorReason))
+                    , NoQuorum(noQuorum)
                 {}
             };
         };
@@ -331,12 +358,14 @@ namespace NKikimr::NStorage {
         };
         struct TPersistQueueItem {
             THPTimer Timer;
-            NKikimrBlobStorage::TPDiskMetadataRecord Metadata;
+            std::shared_ptr<const NKikimrBlobStorage::TPDiskMetadataRecord> Metadata;
             ui64 Cookie = 0;
+            bool Retrying = false;
+
+            bool CanBeReplacedBy(const TPersistQueueItem& next) const;
         };
         ui64 NextPersistCookie = 1;
         THashMap<ui64, TPersistOperation> PersistOperations;
-        // The front is already writing; only pending callbackless tails may be coalesced.
         THashMap<TString, std::deque<TPersistQueueItem>> PersistQ;
         THashMap<TString, NKikimrBlobStorage::TPDiskMetadataRecord> MetadataByPath;
         THashSet<TString> PathsToRetry;
@@ -404,6 +433,11 @@ namespace NKikimr::NStorage {
         std::set<std::tuple<ui32, ui64>> AddedNodesScatterTasks;
 
         std::optional<TActorId> StateStorageSelfHealActor;
+        struct {
+            bool StateStorage = true;
+            bool StateStorageBoard = true;
+            bool SchemeBoard = true;
+        } StateStorageSelfHealPermissions;
         bool IsCurrentStateStorageSelfHealActor(TActorId actorId) const;
         class TStateStorageSelfHealRefreshActor;
         std::optional<TActorId> StateStorageSelfHealRefreshActor;
@@ -412,6 +446,7 @@ namespace NKikimr::NStorage {
         void CancelStateStorageSelfHealRefresh();
 
         TActorId StaticGroupStateActor;
+        TActorId StartupBridgeFailoverActor;
         THashMap<ui32, ui32> StaticGroupRepairGenerations;
         void RefreshStaticGroupRepairs();
         void StopStaticGroupRepairs();
@@ -435,8 +470,11 @@ namespace NKikimr::NStorage {
             TActorId ActorId; // actor id waiting for this operation to complete
             bool MindPrev; // mind previous configuration quorum
             ui64 ConfigRecoveryGeneration;
+            ui64 ScatterCookie = 0;
             bool AdvancesConflictingGeneration = false;
             bool RecoveryProposition = false;
+            bool Committing = false;
+            std::vector<TNodeIdentifier> AddedNodes;
             std::vector<TNodeIdentifier> AddedOrChangedNodeIdentifiers; // identifiers of added nodes or changed endpoints
         };
         std::optional<TProposition> CurrentProposition;
@@ -513,12 +551,13 @@ namespace NKikimr::NStorage {
         void Handle(TEvNodeWardenUpdateConfigFromPeer::TPtr ev);
         void HandleConfigConfirm(STATEFN_SIG);
         void ReportStorageConfigToNodeWarden();
+        void StartBridgeFailoverOnStartup();
 
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
         // PDisk configuration retrieval and storing
 
         TActorId ReadConfig(std::vector<TString> paths, ui64 cookie = 0);
-        void WriteConfig(TString path, NKikimrBlobStorage::TPDiskMetadataRecord record, ui64 cookie);
+        void WriteConfig(std::unique_ptr<TEvNodeWardenWriteMetadata> request, ui64 cookie);
         void StartPersistWrite(const TString& path);
         ui64 PersistConfig(TPersistCallback callback, const std::vector<TString>& drives);
         void CancelPersistConfig(ui64 cookie);
@@ -624,7 +663,7 @@ namespace NKikimr::NStorage {
         };
         TProcessCollectConfigsResult ProcessCollectConfigs(TEvGather::TCollectConfigs *res,
             std::optional<TString> selfAssemblyUUID, bool dryRun = false, bool allowConflictingGenerationAdvance = false,
-            const NKikimrBlobStorage::TStorageConfig *collectionQuorumConfig = nullptr);
+            const NKikimrBlobStorage::TStorageConfig *collectionQuorumConfig = nullptr, bool bridgeFailover = false);
 
         void ProcessProposeStorageConfig(TEvGather::TProposeStorageConfig *res);
         bool IsBelowKnownAppliedConfig(const NKikimrBlobStorage::TStorageConfig& config) const;
@@ -759,6 +798,7 @@ namespace NKikimr::NStorage {
         void CheckCompleteScatterTask(TScatterTasks::iterator it);
         void FinishAsyncOperation(ui64 cookie);
         void ExpireScatterTaskLocalContribution(TScatterTask& task);
+        void ExpireScatterTask(ui64 cookie, bool localOnly, const NKikimrBridge::TClusterState* failover = nullptr);
         void Handle(TEvPrivate::TEvScatterTaskTimeout::TPtr ev);
         void IssueScatterTaskForNode(ui32 nodeId, TBoundNode& info, ui64 cookie, TScatterTask& task);
         void CompleteScatterTask(TScatterTask& task);
@@ -775,6 +815,7 @@ namespace NKikimr::NStorage {
             TActorId Sender;
             TActorId SessionId;
             ui64 Cookie;
+            bool LocalStateStorageSelfHealStep = false;
             TStorageConfigPtr SelfHealCommitToConfirm = {};
             std::optional<TStorageConfigMeta> ObservedNewerCommit = {};
             bool FullCommitConfirmationNeeded = false;
@@ -812,12 +853,19 @@ namespace NKikimr::NStorage {
         >;
 
         struct TInvokeOperation {
+            enum class EKind { Regular, ConfigUpdate, Failover };
             TActorId ActorId; // originating actor id or empty if this was triggered by system
+            EKind Kind = EKind::Regular;
         };
         std::deque<TInvokeOperation> InvokeQ; // operations queue; first is always the being executed one
         std::deque<TInvokeOperation> InvokePending; // collected while in ERROR_TIMEOUT state
         std::deque<TEvNodeConfigInvokeOnRoot::TPtr> InvokeOnRootPending;
         bool DeadActorWaitingForProposition = false;
+
+        bool ShouldYieldToFailover(TActorId actor) const {
+            return InvokeQ.size() > 1 && InvokeQ.front().ActorId == actor &&
+                InvokeQ.front().Kind == TInvokeOperation::EKind::ConfigUpdate && InvokeQ[1].Kind == TInvokeOperation::EKind::Failover;
+        }
 
         class TInvokeRequestHandlerActor;
         struct TLifetimeToken {};
@@ -1038,10 +1086,11 @@ namespace NKikimr::NStorage {
         // away
         BridgeFeatureLevelRollback = 5,
         BridgeFeatureLevelHotStandby = 6,
+        BridgeFeatureLevelBackupPile = 7,
     };
 
     // bridge feature level of this version; every node has to support it to change the list of piles, add and remove them
-    constexpr ui32 BridgeFeatureLevel = BridgeFeatureLevelHotStandby;
+    constexpr ui32 BridgeFeatureLevel = BridgeFeatureLevelBackupPile;
 
     inline ui32 GetRequiredBridgeFeatureLevel(const NKikimrBlobStorage::TStorageConfig& config) {
         const auto& registry = config.GetClusterStateDetails().GetPileRegistry();
@@ -1064,6 +1113,9 @@ namespace NKikimr::NStorage {
     // storageConfig is null when there is no dedicated storage config. Empty when neither of them has the section.
     NKikimrConfig::TBridgeConfig GetMergedBridgeConfig(const NJson::TJsonValue& mainConfig,
         const NJson::TJsonValue *storageConfig, bool allowUnknownFields);
+
+    std::optional<TString> ValidateBackupPileConfig(NKikimrBridge::EPileType type,
+        const NKikimrBridge::TBackupPileConfig *backup);
 
     // Assign pile ids to the piles of the bridge config provided with new cluster configuration and store the resulting
     // pile registry in this configuration, along with the states of the piles (new ones are INACTIVE, and only INACTIVE

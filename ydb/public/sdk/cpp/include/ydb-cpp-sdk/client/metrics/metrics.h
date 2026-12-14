@@ -22,6 +22,13 @@ public:
     }
 };
 
+// A counter whose Add() costs the same for any delta: it never falls back to delta calls of Inc().
+// The SDK publishes byte counts only through this interface.
+class IDeltaCounter : public ICounter {
+public:
+    void Add(std::uint64_t delta) override = 0;
+};
+
 class IGauge {
 public:
     virtual ~IGauge() = default;

@@ -13,9 +13,9 @@ namespace NKafka {
 
     using namespace NActors;
 
-    class TKafkaMetricsActor : public NActors::TActorBootstrapped<TKafkaMetricsActor>
-                             , public TKafkaExceptionHandler<TKafkaMetricsActor> {
-        using TBase = NActors::TActorBootstrapped<TKafkaMetricsActor>;
+    class TKafkaMetricsActor : public TKafkaExceptionHandler<TKafkaMetricsActor, NActors::TActorBootstrapped<TKafkaMetricsActor>>
+    {
+        using TBase = TKafkaExceptionHandler<TKafkaMetricsActor, NActors::TActorBootstrapped<TKafkaMetricsActor>>;
     public:
         explicit TKafkaMetricsActor(const TKafkaMetricsSettings& settings)
             : Settings(settings)
@@ -51,7 +51,8 @@ namespace NKafka {
     };
 
     TIntrusivePtr<NMonitoring::TDynamicCounters> TKafkaMetricsActor::GetGroupFromLabels(const TVector<std::pair<TString, TString>>& labels) {
-        AFL_ENSURE(labels.size() > 1)("labels_size", labels.size());
+        YDB_LOG_ENSURE(labels.size() > 1,
+            {"labelsSize", labels.size()});
         auto group = Settings.Counters->GetSubgroup(labels[0].first, labels[0].second);
         for (ui32 i = 1; i + 1 < labels.size(); ++i) {
             if (labels[i].second.empty())

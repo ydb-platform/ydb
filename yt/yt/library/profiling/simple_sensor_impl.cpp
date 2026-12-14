@@ -28,6 +28,11 @@ void TSimpleGauge::Record(double /*value*/)
     YT_UNIMPLEMENTED();
 }
 
+void TSimpleGauge::RecordBatch(i64 /*count*/, double /*sum*/, double /*min*/, double /*max*/, double /*last*/)
+{
+    YT_UNIMPLEMENTED();
+}
+
 TSummarySnapshot<double> TSimpleGauge::GetSummary()
 {
     TSummarySnapshot<double> summary;
@@ -53,6 +58,11 @@ TDuration TSimpleTimeGauge::GetValue()
 }
 
 void TSimpleTimeGauge::Record(TDuration /*value*/)
+{
+    YT_UNIMPLEMENTED();
+}
+
+void TSimpleTimeGauge::RecordBatch(i64 /*count*/, TDuration /*sum*/, TDuration /*min*/, TDuration /*max*/, TDuration /*last*/)
 {
     YT_UNIMPLEMENTED();
 }
@@ -101,6 +111,13 @@ void TSimpleSummary<T>::Record(T value)
 {
     auto guard = Guard(Lock_);
     Value_.Record(value);
+}
+
+template <class T>
+void TSimpleSummary<T>::RecordBatch(i64 count, T sum, T min, T max, T last)
+{
+    auto guard = Guard(Lock_);
+    Value_.Add(TSummarySnapshot<T>(sum, min, max, last, count));
 }
 
 template <class T>
@@ -251,6 +268,11 @@ void THistogram::LoadSnapshot(THistogramSnapshot snapshot)
     for (int i = 0; i < std::ssize(snapshot.Values); ++i) {
         Buckets_[i].store(snapshot.Values[i], std::memory_order::relaxed);
     }
+}
+
+void THistogram::RecordBatch(i64 /*count*/, TDuration /*sum*/, TDuration /*min*/, TDuration /*max*/, TDuration /*last*/)
+{
+    YT_UNIMPLEMENTED();
 }
 
 TSummarySnapshot<TDuration> THistogram::GetSummary()

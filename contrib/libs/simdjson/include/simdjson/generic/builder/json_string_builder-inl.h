@@ -1,4 +1,6 @@
 #include <array>
+#include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <limits>
 #include <type_traits>
@@ -7,487 +9,30 @@
 #ifndef SIMDJSON_CONDITIONAL_INCLUDE
 #define SIMDJSON_GENERIC_STRING_BUILDER_INL_H
 #include "simdjson/generic/builder/json_string_builder.h"
+#include "simdjson/internal/write_uint.h"
+#include "simdjson/internal/json_escape.h"
 #endif // SIMDJSON_CONDITIONAL_INCLUDE
-
-/*
- * Empirically, we have found that an inlined optimization is important for
- * performance. The following macros are not ideal. We should find a better
- * way to inline the code.
- */
-
-#if defined(__SSE2__) || defined(__x86_64__) || defined(__x86_64) ||           \
-    (defined(_M_AMD64) || defined(_M_X64) ||                                   \
-     (defined(_M_IX86_FP) && _M_IX86_FP == 2))
-#ifndef SIMDJSON_EXPERIMENTAL_HAS_SSE2
-#define SIMDJSON_EXPERIMENTAL_HAS_SSE2 1
-#endif
-#endif
-
-#if defined(__aarch64__) || defined(_M_ARM64)
-#ifndef SIMDJSON_EXPERIMENTAL_HAS_NEON
-#define SIMDJSON_EXPERIMENTAL_HAS_NEON 1
-#endif
-#endif
-#if defined(__loongarch_sx)
-#ifndef SIMDJSON_EXPERIMENTAL_HAS_LSX
-#define SIMDJSON_EXPERIMENTAL_HAS_LSX 1
-#endif
-#endif
-#if defined(__riscv_v_intrinsic) && __riscv_v_intrinsic >= 11000 &&            \
-    defined(__riscv_vector)
-#ifndef SIMDJSON_EXPERIMENTAL_HAS_RVV
-#define SIMDJSON_EXPERIMENTAL_HAS_RVV 1
-#endif
-#endif
-#if (defined(__PPC64__) || defined(_M_PPC64)) && defined(__ALTIVEC__) && defined(__POWER8_VECTOR__)
-#ifndef SIMDJSON_EXPERIMENTAL_HAS_PPC64
-#define SIMDJSON_EXPERIMENTAL_HAS_PPC64 1
-#endif
-#endif
-#if SIMDJSON_EXPERIMENTAL_HAS_NEON
-#include <arm_neon.h>
-#ifdef _MSC_VER
-#include <intrin.h>
-#endif
-#endif
-#if SIMDJSON_EXPERIMENTAL_HAS_SSE2
-#include <emmintrin.h>
-#ifdef _MSC_VER
-#include <intrin.h>
-#endif
-#endif
-#if SIMDJSON_EXPERIMENTAL_HAS_LSX
-#error #include <lsxintrin.h>
-#endif
-#if SIMDJSON_EXPERIMENTAL_HAS_RVV
-#error #include <riscv_vector.h>
-#endif
-#if SIMDJSON_EXPERIMENTAL_HAS_PPC64
-#include <altivec.h>
-#ifdef bool
-#undef bool
-#endif
-#ifdef vector
-#undef vector
-#endif
-#endif
-
 
 namespace simdjson {
 namespace SIMDJSON_IMPLEMENTATION {
 namespace builder {
 
-static SIMDJSON_CONSTEXPR_LAMBDA std::array<uint8_t, 256>
-    json_quotable_character = {
-        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-        1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 
-/**
-
-A possible SWAR implementation of has_json_escapable_byte. It is not used
-because it is slower than the current implementation. It is kept here for
-reference (to show that we tried it).
-
-inline bool has_json_escapable_byte(uint64_t x) {
-  uint64_t is_ascii = 0x8080808080808080ULL & ~x;
-  uint64_t xor2 = x ^ 0x0202020202020202ULL;
-  uint64_t lt32_or_eq34 = xor2 - 0x2121212121212121ULL;
-  uint64_t sub92 = x ^ 0x5C5C5C5C5C5C5C5CULL;
-  uint64_t eq92 = (sub92 - 0x0101010101010101ULL);
-  return ((lt32_or_eq34 | eq92) & is_ascii) != 0;
-}
-
-**/
-
-SIMDJSON_CONSTEXPR_LAMBDA simdjson_inline bool
-simple_needs_escaping(std::string_view v) {
-  for (char c : v) {
-    // a table lookup is faster than a series of comparisons
-    if (json_quotable_character[static_cast<uint8_t>(c)]) {
-      return true;
-    }
-  }
-  return false;
-}
-
-#if SIMDJSON_EXPERIMENTAL_HAS_NEON
-simdjson_inline bool fast_needs_escaping(std::string_view view) {
-  if (view.size() < 16) {
-    return simple_needs_escaping(view);
-  }
-  size_t i = 0;
-  uint8x16_t running = vdupq_n_u8(0);
-  uint8x16_t v34 = vdupq_n_u8(34);
-  uint8x16_t v92 = vdupq_n_u8(92);
-
-  for (; i + 15 < view.size(); i += 16) {
-    uint8x16_t word = vld1q_u8((const uint8_t *)view.data() + i);
-    running = vorrq_u8(running, vceqq_u8(word, v34));
-    running = vorrq_u8(running, vceqq_u8(word, v92));
-    running = vorrq_u8(running, vcltq_u8(word, vdupq_n_u8(32)));
-  }
-  if (i < view.size()) {
-    uint8x16_t word =
-        vld1q_u8((const uint8_t *)view.data() + view.length() - 16);
-    running = vorrq_u8(running, vceqq_u8(word, v34));
-    running = vorrq_u8(running, vceqq_u8(word, v92));
-    running = vorrq_u8(running, vcltq_u8(word, vdupq_n_u8(32)));
-  }
-  return vmaxvq_u32(vreinterpretq_u32_u8(running)) != 0;
-}
-#elif SIMDJSON_EXPERIMENTAL_HAS_SSE2
-simdjson_inline bool fast_needs_escaping(std::string_view view) {
-  if (view.size() < 16) {
-    return simple_needs_escaping(view);
-  }
-  size_t i = 0;
-  __m128i running = _mm_setzero_si128();
-  for (; i + 15 < view.size(); i += 16) {
-
-    __m128i word =
-        _mm_loadu_si128(reinterpret_cast<const __m128i *>(view.data() + i));
-    running = _mm_or_si128(running, _mm_cmpeq_epi8(word, _mm_set1_epi8(34)));
-    running = _mm_or_si128(running, _mm_cmpeq_epi8(word, _mm_set1_epi8(92)));
-    running = _mm_or_si128(
-        running, _mm_cmpeq_epi8(_mm_subs_epu8(word, _mm_set1_epi8(31)),
-                                _mm_setzero_si128()));
-  }
-  if (i < view.size()) {
-    __m128i word = _mm_loadu_si128(
-        reinterpret_cast<const __m128i *>(view.data() + view.length() - 16));
-    running = _mm_or_si128(running, _mm_cmpeq_epi8(word, _mm_set1_epi8(34)));
-    running = _mm_or_si128(running, _mm_cmpeq_epi8(word, _mm_set1_epi8(92)));
-    running = _mm_or_si128(
-        running, _mm_cmpeq_epi8(_mm_subs_epu8(word, _mm_set1_epi8(31)),
-                                _mm_setzero_si128()));
-  }
-  return _mm_movemask_epi8(running) != 0;
-}
-#elif SIMDJSON_EXPERIMENTAL_HAS_PPC64
-simdjson_inline bool fast_needs_escaping(std::string_view view) {
-  if (view.size() < 16) {
-    return simple_needs_escaping(view);
-  }
-  size_t i = 0;
-  __vector unsigned char running = vec_splats((unsigned char)0);
-  __vector unsigned char v34 = vec_splats((unsigned char)34);
-  __vector unsigned char v92 = vec_splats((unsigned char)92);
-  __vector unsigned char v32 = vec_splats((unsigned char)32);
-
-  for (; i + 15 < view.size(); i += 16) {
-    __vector unsigned char word =
-        vec_vsx_ld(0, reinterpret_cast<const unsigned char *>(view.data() + i));
-    running = vec_or(running, (__vector unsigned char)vec_cmpeq(word, v34));
-    running = vec_or(running, (__vector unsigned char)vec_cmpeq(word, v92));
-    running = vec_or(running,
-        (__vector unsigned char)vec_cmplt(word, v32));
-  }
-  if (i < view.size()) {
-    __vector unsigned char word = vec_vsx_ld(
-        0, reinterpret_cast<const unsigned char *>(view.data() + view.length() - 16));
-    running = vec_or(running, (__vector unsigned char)vec_cmpeq(word, v34));
-    running = vec_or(running, (__vector unsigned char)vec_cmpeq(word, v92));
-    running = vec_or(running,
-        (__vector unsigned char)vec_cmplt(word, v32));
-  }
-  return !vec_all_eq(running, vec_splats((unsigned char)0));
-}
+namespace internal {
+// Sets the size of s to n without initializing the new bytes when the
+// standard library allows it (C++23 resize_and_overwrite).
+simdjson_inline void resize_uninitialized(std::string &s, size_t n) {
+#if defined(__cpp_lib_string_resize_and_overwrite) && __cpp_lib_string_resize_and_overwrite >= 202110L
+  s.resize_and_overwrite(n, [](char *, size_t len) noexcept { return len; });
 #else
-simdjson_inline bool fast_needs_escaping(std::string_view view) {
-  return simple_needs_escaping(view);
-}
+  s.resize(n);
 #endif
-
-// Scalar fallback for finding next quotable character
-SIMDJSON_CONSTEXPR_LAMBDA simdjson_inline size_t
-find_next_json_quotable_character_scalar(const std::string_view view,
-                                         size_t location) noexcept {
-  for (auto pos = view.begin() + location; pos != view.end(); ++pos) {
-    if (json_quotable_character[static_cast<uint8_t>(*pos)]) {
-      return pos - view.begin();
-    }
-  }
-  return size_t(view.size());
 }
+} // namespace internal
 
-// SIMD-accelerated position finding that directly locates the first quotable
-// character, combining detection and position extraction in a single pass to
-// minimize redundant work.
-#if SIMDJSON_EXPERIMENTAL_HAS_NEON
-simdjson_inline size_t
-find_next_json_quotable_character(const std::string_view view,
-                                  size_t location) noexcept {
-  const size_t len = view.size();
-  const uint8_t *ptr =
-      reinterpret_cast<const uint8_t *>(view.data()) + location;
-  size_t remaining = len - location;
-
-  // SIMD constants for characters requiring escape
-  uint8x16_t v34 = vdupq_n_u8(34);  // '"'
-  uint8x16_t v92 = vdupq_n_u8(92);  // '\\'
-  uint8x16_t v32 = vdupq_n_u8(32);  // control char threshold
-
-  while (remaining >= 16) {
-    uint8x16_t word = vld1q_u8(ptr);
-
-    // Check for quotable characters: '"', '\\', or control chars (< 32)
-    uint8x16_t needs_escape = vceqq_u8(word, v34);
-    needs_escape = vorrq_u8(needs_escape, vceqq_u8(word, v92));
-    needs_escape = vorrq_u8(needs_escape, vcltq_u8(word, v32));
-
-    const uint8x8_t res = vshrn_n_u16(vreinterpretq_u16_u8(needs_escape), 4);
-    const uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(res), 0);
-    if(mask != 0) {
-      size_t offset = ptr - reinterpret_cast<const uint8_t *>(view.data());
-      auto trailing_zero = trailing_zeroes(mask);
-      return offset + (trailing_zero >> 2);
-    }
-    ptr += 16;
-    remaining -= 16;
-  }
-
-  // Scalar fallback for remaining bytes
-  size_t current = len - remaining;
-  return find_next_json_quotable_character_scalar(view, current);
+simdjson_inline string_builder::string_builder(size_t initial_capacity) {
+  grow_buffer(initial_capacity);
 }
-#elif SIMDJSON_EXPERIMENTAL_HAS_SSE2
-simdjson_inline size_t
-find_next_json_quotable_character(const std::string_view view,
-                                  size_t location) noexcept {
-  const size_t len = view.size();
-  const uint8_t *ptr =
-      reinterpret_cast<const uint8_t *>(view.data()) + location;
-  size_t remaining = len - location;
-
-  // SIMD constants
-  __m128i v34 = _mm_set1_epi8(34);  // '"'
-  __m128i v92 = _mm_set1_epi8(92);  // '\\'
-  __m128i v31 = _mm_set1_epi8(31);  // for control char detection
-
-  while (remaining >= 16) {
-    __m128i word = _mm_loadu_si128(reinterpret_cast<const __m128i *>(ptr));
-
-    // Check for quotable characters
-    __m128i needs_escape = _mm_cmpeq_epi8(word, v34);
-    needs_escape = _mm_or_si128(needs_escape, _mm_cmpeq_epi8(word, v92));
-    needs_escape = _mm_or_si128(
-        needs_escape,
-        _mm_cmpeq_epi8(_mm_subs_epu8(word, v31), _mm_setzero_si128()));
-
-    int mask = _mm_movemask_epi8(needs_escape);
-    if (mask != 0) {
-      // Found quotable character - use trailing zero count to find position
-      size_t offset = ptr - reinterpret_cast<const uint8_t *>(view.data());
-      return offset + trailing_zeroes(mask);
-    }
-    ptr += 16;
-    remaining -= 16;
-  }
-
-  // Scalar fallback for remaining bytes
-  size_t current = len - remaining;
-  return find_next_json_quotable_character_scalar(view, current);
-}
-#elif SIMDJSON_EXPERIMENTAL_HAS_LSX
-simdjson_inline size_t
-find_next_json_quotable_character(const std::string_view view,
-                                  size_t location) noexcept {
-  const size_t len = view.size();
-  const uint8_t *ptr =
-      reinterpret_cast<const uint8_t *>(view.data()) + location;
-  size_t remaining = len - location;
-
-  //SIMD constants for characters requiring escape
-  __m128i v34 = __lsx_vreplgr2vr_b(34);  // '"'
-  __m128i v92 = __lsx_vreplgr2vr_b(92);  // '\\'
-  __m128i v32 = __lsx_vreplgr2vr_b(32);  // control char threshold
-
-  while (remaining >= 16){
-    __m128i word = __lsx_vld(ptr, 0);
-
-    //Check for the quotable characters: '"', '\\', or control char (<32)
-    __m128i needs_escape = __lsx_vseq_b(word, v34);
-    needs_escape = __lsx_vor_v(needs_escape, __lsx_vseq_b(word, v92));
-    needs_escape = __lsx_vor_v(needs_escape, __lsx_vslt_bu(word, v32));
-
-    if (!__lsx_bz_v(needs_escape)){
-
-      //Found quotable character - extract exact byte position
-      uint64_t lo = __lsx_vpickve2gr_du(needs_escape,0);
-      uint64_t hi = __lsx_vpickve2gr_du(needs_escape,1);
-      size_t offset = ptr - reinterpret_cast<const uint8_t *>(view.data());
-      if ( lo != 0) {
-        return offset + trailing_zeroes(lo) / 8;
-      } else {
-        return offset + 8 + trailing_zeroes(hi) / 8;
-      }
-    }
-    ptr += 16;
-    remaining -= 16;
-  }
-  size_t current = len - remaining;
-  return find_next_json_quotable_character_scalar(view, current);
-}
-#elif SIMDJSON_EXPERIMENTAL_HAS_RVV
-simdjson_inline size_t
-find_next_json_quotable_character(const std::string_view view,
-                                  size_t location) noexcept {
-  const size_t len = view.size();
-  const uint8_t *ptr =
-      reinterpret_cast<const uint8_t *>(view.data()) + location;
-  size_t remaining = len - location;
-
-  while (remaining > 0) {
-    size_t vl = __riscv_vsetvl_e8m1(remaining);
-    vuint8m1_t word = __riscv_vle8_v_u8m1(ptr, vl);
-
-    // Check for quotable characters: '"', '\\', or control chars (< 32)
-    vbool8_t needs_escape = __riscv_vmseq(word, (uint8_t)34, vl);
-    needs_escape = __riscv_vmor(needs_escape,
-        __riscv_vmseq(word, (uint8_t)92, vl), vl);
-    needs_escape = __riscv_vmor(needs_escape,
-        __riscv_vmsltu(word, (uint8_t)32, vl), vl);
-
-    long first = __riscv_vfirst(needs_escape, vl);
-    if (first >= 0) {
-      size_t offset = ptr - reinterpret_cast<const uint8_t *>(view.data());
-      return offset + first;
-    }
-    ptr += vl;
-    remaining -= vl;
-  }
-
-  return len;
-}
-#elif SIMDJSON_EXPERIMENTAL_HAS_PPC64
-simdjson_inline size_t
-find_next_json_quotable_character(const std::string_view view,
-                                  size_t location) noexcept {
-  const size_t len = view.size();
-  const uint8_t *ptr =
-      reinterpret_cast<const uint8_t *>(view.data()) + location;
-  size_t remaining = len - location;
-
-  // SIMD constants for characters requiring escape
-  __vector unsigned char v34 = vec_splats((unsigned char)34);  // '"'
-  __vector unsigned char v92 = vec_splats((unsigned char)92);  // '\\'
-  __vector unsigned char v32 = vec_splats((unsigned char)32);  // control char threshold
-
-  // Bitmask for vec_vbpermq to extract one bit per byte
-  const __vector unsigned char perm_mask = {0x78, 0x70, 0x68, 0x60, 0x58, 0x50,
-                                            0x48, 0x40, 0x38, 0x30, 0x28, 0x20,
-                                            0x18, 0x10, 0x08, 0x00};
-
-  while (remaining >= 16) {
-    __vector unsigned char word =
-        vec_vsx_ld(0, reinterpret_cast<const unsigned char *>(ptr));
-
-    // Check for quotable characters: '"', '\\', or control chars (< 32)
-    __vector unsigned char needs_escape =
-        (__vector unsigned char)vec_cmpeq(word, v34);
-    needs_escape = vec_or(needs_escape,
-        (__vector unsigned char)vec_cmpeq(word, v92));
-    needs_escape = vec_or(needs_escape,
-        (__vector unsigned char)vec_cmplt(word, v32));
-
-    __vector unsigned long long result =
-        (__vector unsigned long long)vec_vbpermq(needs_escape, perm_mask);
-#ifdef __LITTLE_ENDIAN__
-    unsigned int mask = static_cast<unsigned int>(result[1]);
-#else
-    unsigned int mask = static_cast<unsigned int>(result[0]);
-#endif
-    if (mask != 0) {
-      size_t offset = ptr - reinterpret_cast<const uint8_t *>(view.data());
-      return offset + __builtin_ctz(mask);
-    }
-    ptr += 16;
-    remaining -= 16;
-  }
-
-  // Scalar fallback for remaining bytes
-  size_t current = len - remaining;
-  return find_next_json_quotable_character_scalar(view, current);
-}
-#else
-SIMDJSON_CONSTEXPR_LAMBDA simdjson_inline size_t
-find_next_json_quotable_character(const std::string_view view,
-                                  size_t location) noexcept {
-  return find_next_json_quotable_character_scalar(view, location);
-}
-#endif
-
-SIMDJSON_CONSTEXPR_LAMBDA static std::string_view control_chars[] = {
-    "\\u0000", "\\u0001", "\\u0002", "\\u0003", "\\u0004", "\\u0005", "\\u0006",
-    "\\u0007", "\\b",     "\\t",     "\\n",     "\\u000b", "\\f",     "\\r",
-    "\\u000e", "\\u000f", "\\u0010", "\\u0011", "\\u0012", "\\u0013", "\\u0014",
-    "\\u0015", "\\u0016", "\\u0017", "\\u0018", "\\u0019", "\\u001a", "\\u001b",
-    "\\u001c", "\\u001d", "\\u001e", "\\u001f"};
-
-// All Unicode characters may be placed within the quotation marks, except for
-// the characters that MUST be escaped: quotation mark, reverse solidus, and the
-// control characters (U+0000 through U+001F). There are two-character sequence
-// escape representations of some popular characters:
-// \", \\, \b, \f, \n, \r, \t.
-SIMDJSON_CONSTEXPR_LAMBDA simdjson_inline void escape_json_char(char c, char *&out) {
-  if (c == '"') {
-    memcpy(out, "\\\"", 2);
-    out += 2;
-  } else if (c == '\\') {
-    memcpy(out, "\\\\", 2);
-    out += 2;
-  } else {
-    std::string_view v = control_chars[uint8_t(c)];
-    memcpy(out, v.data(), v.size());
-    out += v.size();
-  }
-}
-
-// Writes the escaped version of input to out, returning the number of bytes
-// written. Uses SIMD position finding to locate quotable characters efficiently.
-inline size_t write_string_escaped(const std::string_view input, char *out) {
-  size_t mysize = input.size();
-
-  // Use SIMD position finder directly - it returns mysize if no escape needed
-  size_t location = find_next_json_quotable_character(input, 0);
-  if (location == mysize) {
-    // Fast path: no escaping needed
-    memcpy(out, input.data(), input.size());
-    return input.size();
-  }
-
-  const char *const initout = out;
-  memcpy(out, input.data(), location);
-  out += location;
-  escape_json_char(input[location], out);
-  location += 1;
-  while (location < mysize) {
-    size_t newlocation = find_next_json_quotable_character(input, location);
-    memcpy(out, input.data() + location, newlocation - location);
-    out += newlocation - location;
-    location = newlocation;
-    if (location == mysize) {
-      break;
-    }
-    escape_json_char(input[location], out);
-    location += 1;
-  }
-  return out - initout;
-}
-
-simdjson_inline string_builder::string_builder(size_t initial_capacity)
-    : buffer(new(std::nothrow) char[initial_capacity]), position(0),
-      capacity(buffer.get() != nullptr ? initial_capacity : 0),
-      is_valid(buffer.get() != nullptr) {}
 
 simdjson_inline bool string_builder::capacity_check(size_t upcoming_bytes) {
   // We use the convention that when is_valid is false, then the capacity and
@@ -506,18 +51,59 @@ simdjson_inline bool string_builder::capacity_check(size_t upcoming_bytes) {
   return is_valid;
 }
 
-simdjson_inline void string_builder::grow_buffer(size_t desired_capacity) {
+inline void string_builder::grow_buffer(size_t desired_capacity) {
   if (!is_valid) {
     return;
   }
-  std::unique_ptr<char[]> new_buffer(new (std::nothrow) char[desired_capacity]);
-  if (new_buffer.get() == nullptr) {
+  std::string new_buffer;
+  if (desired_capacity > new_buffer.max_size()) {
     set_valid(false);
     return;
   }
-  std::memcpy(new_buffer.get(), buffer.get(), position);
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+  try {
+    internal::resize_uninitialized(new_buffer, desired_capacity);
+  } catch (...) { // std::bad_alloc
+    set_valid(false);
+    return;
+  }
+#else
+  // Without exceptions, a failed allocation terminates the program.
+  internal::resize_uninitialized(new_buffer, desired_capacity);
+#endif
+  std::memcpy(&new_buffer[0], buffer_data(), position);
   buffer.swap(new_buffer);
   capacity = desired_capacity;
+}
+
+// Not simdjson_inline: MSVC cannot force-inline a function with a try block (C4714).
+inline error_code string_builder::move_to(std::string &out) noexcept {
+  if (!is_valid) {
+    return simdjson::OUT_OF_CAPACITY;
+  }
+  if (position <= buffer.capacity() / 2) {
+    // Most of the buffer is unused: copy the bytes out, so that a small
+    // result does not keep the whole buffer allocated. The builder keeps its
+    // buffer for what it writes next.
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+    try {
+      out.assign(buffer.data(), position);
+    } catch (...) { // std::bad_alloc
+      return simdjson::MEMALLOC;
+    }
+#else
+    // Without exceptions, a failed allocation terminates the program.
+    out.assign(buffer.data(), position);
+#endif
+    position = 0;
+    return simdjson::SUCCESS;
+  }
+  buffer.resize(position); // shrinking never allocates
+  out = std::move(buffer);
+  std::string().swap(buffer);
+  position = 0;
+  capacity = 0;
+  return simdjson::SUCCESS;
 }
 
 simdjson_inline void string_builder::set_valid(bool valid) noexcept {
@@ -525,7 +111,7 @@ simdjson_inline void string_builder::set_valid(bool valid) noexcept {
     is_valid = false;
     capacity = 0;
     position = 0;
-    buffer.reset();
+    std::string().swap(buffer);
   } else {
     is_valid = true;
   }
@@ -537,7 +123,7 @@ simdjson_inline size_t string_builder::size() const noexcept {
 
 simdjson_inline void string_builder::append(char c) noexcept {
   if (capacity_check(1)) {
-    buffer.get()[position++] = c;
+    buffer_data()[position++] = c;
   }
 }
 
@@ -545,7 +131,7 @@ simdjson_inline void string_builder::append_null() noexcept {
   constexpr char null_literal[] = "null";
   constexpr size_t null_len = sizeof(null_literal) - 1;
   if (capacity_check(null_len)) {
-    std::memcpy(buffer.get() + position, null_literal, null_len);
+    std::memcpy(buffer_data() + position, null_literal, null_len);
     position += null_len;
   }
 }
@@ -555,88 +141,39 @@ simdjson_inline void string_builder::clear() noexcept {
   // if it was invalid, we should try to repair it
   if (!is_valid) {
     capacity = 0;
-    buffer.reset();
+    std::string().swap(buffer);
     is_valid = true;
   }
 }
 
 namespace internal {
 
-template <typename number_type, typename = typename std::enable_if<
-                                    std::is_unsigned<number_type>::value>::type>
-simdjson_really_inline int int_log2(number_type x) {
-  return 63 - leading_zeroes(uint64_t(x) | 1);
-}
+using simdjson::internal::write_uint;
 
-simdjson_really_inline int fast_digit_count_32(uint32_t x) {
-  static uint64_t table[] = {
-      4294967296,  8589934582,  8589934582,  8589934582,  12884901788,
-      12884901788, 12884901788, 17179868184, 17179868184, 17179868184,
-      21474826480, 21474826480, 21474826480, 21474826480, 25769703776,
-      25769703776, 25769703776, 30063771072, 30063771072, 30063771072,
-      34349738368, 34349738368, 34349738368, 34349738368, 38554705664,
-      38554705664, 38554705664, 41949672960, 41949672960, 41949672960,
-      42949672960, 42949672960};
-  return uint32_t((x + table[int_log2(x)]) >> 32);
-}
-
-simdjson_really_inline int fast_digit_count_64(uint64_t x) {
-  static uint64_t table[] = {9,
-                             99,
-                             999,
-                             9999,
-                             99999,
-                             999999,
-                             9999999,
-                             99999999,
-                             999999999,
-                             9999999999,
-                             99999999999,
-                             999999999999,
-                             9999999999999,
-                             99999999999999,
-                             999999999999999ULL,
-                             9999999999999999ULL,
-                             99999999999999999ULL,
-                             999999999999999999ULL,
-                             9999999999999999999ULL};
-  int y = (19 * int_log2(x) >> 6);
-  y += x > table[y];
-  return y + 1;
-}
-
-template <typename number_type, typename = typename std::enable_if<
-                                    std::is_unsigned<number_type>::value>::type>
-simdjson_really_inline size_t digit_count(number_type v) noexcept {
-  static_assert(sizeof(number_type) == 8 || sizeof(number_type) == 4 ||
-                    sizeof(number_type) == 2 || sizeof(number_type) == 1,
-                "We only support 8-bit, 16-bit, 32-bit and 64-bit numbers");
-  SIMDJSON_IF_CONSTEXPR(sizeof(number_type) <= 4) {
-    return fast_digit_count_32(static_cast<uint32_t>(v));
+// Writes v at p, which must have to_chars_buffer_size bytes available, and
+// returns the end of what was written.
+simdjson_inline char *write_double(char *p, double v) noexcept {
+#if SIMDJSON_ENABLE_NAN_INF
+  if (simdjson_unlikely(!std::isfinite(v))) {
+    if (std::isnan(v)) {
+      std::memcpy(p, "NaN", 3);
+      return p + 3;
+    }
+    if (v < 0) {
+      *p++ = '-';
+    }
+    std::memcpy(p, "Infinity", 8);
+    return p + 8;
   }
-  else {
-    return fast_digit_count_64(static_cast<uint64_t>(v));
+#else
+  // JSON has no NaN or Infinity: write null, as JSON.stringify does.
+  if (simdjson_unlikely(!std::isfinite(v))) {
+    std::memcpy(p, "null", 4);
+    return p + 4;
   }
+#endif
+  return simdjson::internal::to_chars(p, nullptr, v);
 }
-static const char decimal_table[200] = {
-    0x30, 0x30, 0x30, 0x31, 0x30, 0x32, 0x30, 0x33, 0x30, 0x34, 0x30, 0x35,
-    0x30, 0x36, 0x30, 0x37, 0x30, 0x38, 0x30, 0x39, 0x31, 0x30, 0x31, 0x31,
-    0x31, 0x32, 0x31, 0x33, 0x31, 0x34, 0x31, 0x35, 0x31, 0x36, 0x31, 0x37,
-    0x31, 0x38, 0x31, 0x39, 0x32, 0x30, 0x32, 0x31, 0x32, 0x32, 0x32, 0x33,
-    0x32, 0x34, 0x32, 0x35, 0x32, 0x36, 0x32, 0x37, 0x32, 0x38, 0x32, 0x39,
-    0x33, 0x30, 0x33, 0x31, 0x33, 0x32, 0x33, 0x33, 0x33, 0x34, 0x33, 0x35,
-    0x33, 0x36, 0x33, 0x37, 0x33, 0x38, 0x33, 0x39, 0x34, 0x30, 0x34, 0x31,
-    0x34, 0x32, 0x34, 0x33, 0x34, 0x34, 0x34, 0x35, 0x34, 0x36, 0x34, 0x37,
-    0x34, 0x38, 0x34, 0x39, 0x35, 0x30, 0x35, 0x31, 0x35, 0x32, 0x35, 0x33,
-    0x35, 0x34, 0x35, 0x35, 0x35, 0x36, 0x35, 0x37, 0x35, 0x38, 0x35, 0x39,
-    0x36, 0x30, 0x36, 0x31, 0x36, 0x32, 0x36, 0x33, 0x36, 0x34, 0x36, 0x35,
-    0x36, 0x36, 0x36, 0x37, 0x36, 0x38, 0x36, 0x39, 0x37, 0x30, 0x37, 0x31,
-    0x37, 0x32, 0x37, 0x33, 0x37, 0x34, 0x37, 0x35, 0x37, 0x36, 0x37, 0x37,
-    0x37, 0x38, 0x37, 0x39, 0x38, 0x30, 0x38, 0x31, 0x38, 0x32, 0x38, 0x33,
-    0x38, 0x34, 0x38, 0x35, 0x38, 0x36, 0x38, 0x37, 0x38, 0x38, 0x38, 0x39,
-    0x39, 0x30, 0x39, 0x31, 0x39, 0x32, 0x39, 0x33, 0x39, 0x34, 0x39, 0x35,
-    0x39, 0x36, 0x39, 0x37, 0x39, 0x38, 0x39, 0x39,
-};
 } // namespace internal
 
 template <typename number_type, typename>
@@ -645,110 +182,94 @@ simdjson_inline void string_builder::append(number_type v) noexcept {
                     std::is_integral<number_type>::value ||
                     std::is_floating_point<number_type>::value,
                 "Unsupported number type");
+  static_assert(sizeof(number_type) <= sizeof(uint64_t),
+                "Integers wider than 64 bits are not supported");
   // If C++17 is available, we can 'if constexpr' here.
   SIMDJSON_IF_CONSTEXPR(std::is_same<number_type, bool>::value) {
     if (v) {
       constexpr char true_literal[] = "true";
       constexpr size_t true_len = sizeof(true_literal) - 1;
       if (capacity_check(true_len)) {
-        std::memcpy(buffer.get() + position, true_literal, true_len);
+        std::memcpy(buffer_data() + position, true_literal, true_len);
         position += true_len;
       }
     } else {
       constexpr char false_literal[] = "false";
       constexpr size_t false_len = sizeof(false_literal) - 1;
       if (capacity_check(false_len)) {
-        std::memcpy(buffer.get() + position, false_literal, false_len);
+        std::memcpy(buffer_data() + position, false_literal, false_len);
         position += false_len;
       }
     }
   }
   else SIMDJSON_IF_CONSTEXPR(std::is_unsigned<number_type>::value) {
-    // Process 4 digits at a time instead of 2, reducing store operations
-    // and divisions by approximately half for large numbers.
     constexpr size_t max_number_size = 20;
     if (capacity_check(max_number_size)) {
       using unsigned_type = typename std::make_unsigned<number_type>::type;
-      unsigned_type pv = static_cast<unsigned_type>(v);
-      size_t dc = internal::digit_count(pv);
-      char *write_pointer = buffer.get() + position + dc - 1;
-
-      // Process 4 digits per iteration for large numbers
-      while (pv >= 10000) {
-        unsigned_type q = pv / 10000;
-        unsigned_type r = pv % 10000;
-        unsigned_type r_hi = r / 100;  // High 2 digits of remainder
-        unsigned_type r_lo = r % 100;  // Low 2 digits of remainder
-        // Write low 2 digits first (rightmost), then high 2 digits
-        memcpy(write_pointer - 1, &internal::decimal_table[r_lo * 2], 2);
-        memcpy(write_pointer - 3, &internal::decimal_table[r_hi * 2], 2);
-        write_pointer -= 4;
-        pv = q;
-      }
-
-      // Handle remaining 1-4 digits with original 2-digit loop
-      while (pv >= 100) {
-        memcpy(write_pointer - 1, &internal::decimal_table[(pv % 100) * 2], 2);
-        write_pointer -= 2;
-        pv /= 100;
-      }
-      if (pv >= 10) {
-        *write_pointer-- = char('0' + (pv % 10));
-        pv /= 10;
-      }
-      *write_pointer = char('0' + pv);
-      position += dc;
+      char* end = internal::write_uint(
+          buffer_data() + position,
+          static_cast<uint64_t>(static_cast<unsigned_type>(v)));
+      position = end - buffer_data();
     }
   }
   else SIMDJSON_IF_CONSTEXPR(std::is_integral<number_type>::value) {
-    // Same 4-digit batching as unsigned path for signed integers
+    // 19 digits (max abs value of int64_t) + optional minus sign.
     constexpr size_t max_number_size = 20;
     if (capacity_check(max_number_size)) {
       using unsigned_type = typename std::make_unsigned<number_type>::type;
       bool negative = v < 0;
-      unsigned_type pv = static_cast<unsigned_type>(v);
-      if (negative) {
-        pv = 0 - pv; // the 0 is for Microsoft
-      }
-      size_t dc = internal::digit_count(pv);
-      // by always writing the minus sign, we avoid the branch.
-      buffer.get()[position] = '-';
-      position += negative ? 1 : 0;
-      char *write_pointer = buffer.get() + position + dc - 1;
-
-      // Process 4 digits per iteration for large numbers
-      while (pv >= 10000) {
-        unsigned_type q = pv / 10000;
-        unsigned_type r = pv % 10000;
-        unsigned_type r_hi = r / 100;
-        unsigned_type r_lo = r % 100;
-        memcpy(write_pointer - 1, &internal::decimal_table[r_lo * 2], 2);
-        memcpy(write_pointer - 3, &internal::decimal_table[r_hi * 2], 2);
-        write_pointer -= 4;
-        pv = q;
-      }
-
-      // Handle remaining 1-4 digits
-      while (pv >= 100) {
-        memcpy(write_pointer - 1, &internal::decimal_table[(pv % 100) * 2], 2);
-        write_pointer -= 2;
-        pv /= 100;
-      }
-      if (pv >= 10) {
-        *write_pointer-- = char('0' + (pv % 10));
-        pv /= 10;
-      }
-      *write_pointer = char('0' + pv);
-      position += dc;
+      // 0 - pv (rather than -pv) avoids an MSVC unary-minus warning.
+      unsigned_type pv = negative
+          ? unsigned_type(0) - static_cast<unsigned_type>(v)
+          : static_cast<unsigned_type>(v);
+      // Branchless: always write '-', advance only if negative.
+      buffer_data()[position] = '-';
+      position += negative;
+      char* end = internal::write_uint(
+          buffer_data() + position, static_cast<uint64_t>(pv));
+      position = end - buffer_data();
     }
   }
   else SIMDJSON_IF_CONSTEXPR(std::is_floating_point<number_type>::value) {
-    constexpr size_t max_number_size = 24;
+    // Must reserve to_chars_buffer_size (40): only ~24 chars are emitted,
+    // but to_chars over-writes with fixed-size 16/17-byte copies so the
+    // compiler can inline mem* (see simdjson::internal::to_chars_buffer_size).
+    constexpr size_t max_number_size = simdjson::internal::to_chars_buffer_size;
     if (capacity_check(max_number_size)) {
+#if SIMDJSON_ENABLE_NAN_INF
+      // Check if the input might be NaN or infinity
+      if (simdjson_unlikely(!std::isfinite(v))) {
+        if (std::isnan(v)) {
+          constexpr char nan_literal[] = "NaN";
+          constexpr size_t nan_len = sizeof(nan_literal) - 1;
+
+          std::memcpy(buffer_data() + position, nan_literal, nan_len);
+          position += nan_len;
+        } else {
+          constexpr char inf_literal[] = "Infinity";
+          constexpr size_t inf_len = sizeof(inf_literal) - 1;
+          if (v < 0) {
+            buffer_data()[position] = '-';
+            ++position;
+          }
+          std::memcpy(buffer_data() + position, inf_literal, inf_len);
+          position += inf_len;
+        }
+        return;
+      }
+#else
+      // JSON has no NaN or Infinity: write null, as JSON.stringify does.
+      if (simdjson_unlikely(!std::isfinite(v))) {
+        std::memcpy(buffer_data() + position, "null", 4);
+        position += 4;
+        return;
+      }
+#endif
+
       // We could specialize for float.
-      char *end = simdjson::internal::to_chars(buffer.get() + position, nullptr,
+      char *end = simdjson::internal::to_chars(buffer_data() + position, nullptr,
                                                double(v));
-      position = end - buffer.get();
+      position = end - buffer_data();
     }
   }
 }
@@ -762,7 +283,7 @@ string_builder::escape_and_append(std::string_view input) noexcept {
     return;
   }
   if (capacity_check(6 * input.size())) {
-    position += write_string_escaped(input, buffer.get() + position);
+    position += write_string_escaped(input, buffer_data() + position);
   }
 }
 
@@ -775,9 +296,9 @@ string_builder::escape_and_append_with_quotes(std::string_view input) noexcept {
     return;
   }
   if (capacity_check(2 + 6 * input.size())) {
-    buffer.get()[position++] = '"';
-    position += write_string_escaped(input, buffer.get() + position);
-    buffer.get()[position++] = '"';
+    buffer_data()[position++] = '"';
+    position += write_string_escaped(input, buffer_data() + position);
+    buffer_data()[position++] = '"';
   }
 }
 
@@ -785,10 +306,10 @@ simdjson_inline void
 string_builder::escape_and_append_with_quotes(char input) noexcept {
   // escaping might turn a control character into \x00xx so 6 characters.
   if (capacity_check(2 + 6 * 1)) {
-    buffer.get()[position++] = '"';
+    buffer_data()[position++] = '"';
     std::string_view cinput(&input, 1);
-    position += write_string_escaped(cinput, buffer.get() + position);
-    buffer.get()[position++] = '"';
+    position += write_string_escaped(cinput, buffer_data() + position);
+    buffer_data()[position++] = '"';
   }
 }
 
@@ -800,37 +321,63 @@ string_builder::escape_and_append_with_quotes(const char *input) noexcept {
 #if SIMDJSON_SUPPORTS_CONCEPTS
 template <constevalutil::fixed_string key>
 simdjson_inline void string_builder::escape_and_append_with_quotes() noexcept {
+#if SIMDJSON_CONSTEVAL
+  append_static_string<constevalutil::quoted_escaped_text<key>>();
+#else
   escape_and_append_with_quotes(constevalutil::string_constant<key>::value);
+#endif
 }
 #endif
 
 simdjson_inline void string_builder::append_raw(const char *c) noexcept {
-  size_t len = std::strlen(c);
+  // char_traits::length is constexpr; lets the compiler fold the length
+  // when called with a pointer to a compile-time-constant string.
+  size_t len = std::char_traits<char>::length(c);
   append_raw(c, len);
 }
 
 simdjson_inline void
 string_builder::append_raw(std::string_view input) noexcept {
-  if (capacity_check(input.size())) {
-    std::memcpy(buffer.get() + position, input.data(), input.size());
-    position += input.size();
-  }
+  append_raw(input.data(), input.size());
 }
 
 simdjson_inline void string_builder::append_raw(const char *str,
                                                 size_t len) noexcept {
+  if (len == 0) {
+    return;
+  }
   if (capacity_check(len)) {
-    std::memcpy(buffer.get() + position, str, len);
+    std::memcpy(buffer_data() + position, str, len);
     position += len;
   }
 }
+
+template <size_t N>
+simdjson_inline void string_builder::append_raw_n(const char *str) noexcept {
+  if (capacity_check(N)) {
+    std::memcpy(buffer_data() + position, str, N);
+    position += N;
+  }
+}
+
+#if SIMDJSON_SUPPORTS_CONCEPTS && SIMDJSON_CONSTEVAL
+template <typename Text>
+simdjson_inline void string_builder::append_static_string() noexcept {
+  constexpr auto& padded = constevalutil::static_string<Text>;
+  if (capacity_check(padded.size())) {
+    std::memcpy(buffer_data() + position, padded.data(), padded.size());
+    position += constevalutil::static_string_size<Text>();
+  }
+}
+#endif
+
 #if SIMDJSON_SUPPORTS_CONCEPTS
 // Support for optional types (std::optional, etc.)
 template <concepts::optional_type T>
   requires(!require_custom_serialization<T>)
 simdjson_inline void string_builder::append(const T &opt) {
   if (opt) {
-    append(*opt);
+    internal::append_value(*this, *opt);
   } else {
     append_null();
   }
@@ -851,9 +398,213 @@ simdjson_inline void string_builder::append(const T &value) {
 #endif
 
 #if SIMDJSON_SUPPORTS_RANGES && SIMDJSON_SUPPORTS_CONCEPTS
+namespace internal {
+// An element of an integer array takes at most its digits, a sign and a comma.
+// write_uint writes past the last digit only below 10^4, and then at most
+// four bytes in all, which still fits the bound.
+template <typename int_type>
+constexpr size_t max_integer_element_size =
+    size_t(std::numeric_limits<int_type>::digits10) + 2 +
+    (std::is_signed_v<int_type> ? 1 : 0);
+
+// Longer arrays reserve their worst case one block at a time, so that an
+// array of short numbers does not reserve many times what it writes.
+template <typename int_type>
+constexpr size_t integer_block_size =
+    (size_t(1) << 20) / max_integer_element_size<int_type>;
+
+template <typename int_type>
+simdjson_inline char *write_integer(char *p, int_type v) noexcept {
+  if constexpr (std::is_unsigned_v<int_type>) {
+    return write_uint(p, static_cast<uint64_t>(v));
+  } else {
+    using unsigned_type = std::make_unsigned_t<int_type>;
+    const bool negative = v < 0;
+    unsigned_type pv = negative ? unsigned_type(0) - static_cast<unsigned_type>(v)
+                                : static_cast<unsigned_type>(v);
+    *p = '-';
+    p += negative;
+    return write_uint(p, static_cast<uint64_t>(pv));
+  }
+}
+} // namespace internal
+
+template <integer_array R>
+  requires(!require_custom_serialization<R>)
+simdjson_inline void string_builder::append(const R &range) noexcept {
+  using int_type = std::ranges::range_value_t<R>;
+  const int_type *data = std::ranges::data(range);
+  const size_t n = size_t(std::ranges::size(range));
+  if (simdjson_unlikely(n > internal::integer_block_size<int_type>)) {
+    append_long_integer_array(data, n);
+    return;
+  }
+  if (!capacity_check(2 + n * internal::max_integer_element_size<int_type>)) {
+    return;
+  }
+  char *p = buffer_data() + position;
+  *p++ = '[';
+  for (size_t i = 0; i < n; i++) {
+    if (i) {
+      *p++ = ',';
+    }
+    p = internal::write_integer(p, data[i]);
+  }
+  *p++ = ']';
+  position = size_t(p - buffer_data());
+}
+
+template <typename int_type>
+simdjson_never_inline void
+string_builder::append_long_integer_array(const int_type *data, size_t n) noexcept {
+  constexpr size_t element_size = internal::max_integer_element_size<int_type>;
+  constexpr size_t block_size = internal::integer_block_size<int_type>;
+  if (!capacity_check(1)) {
+    return;
+  }
+  const size_t start = position;
+  buffer_data()[position++] = '[';
+  size_t i = 0;
+  while (i < n) {
+    const size_t count = (n - i < block_size) ? n - i : block_size;
+    size_t upcoming = count * element_size;
+    if (i == block_size) {
+      // Reserve for the remaining elements at the average size seen so far,
+      // so that the buffer is reallocated about once instead of doubling
+      // through many sizes.
+      size_t average = (position - start) / i + 1;
+      average = average < element_size ? average : element_size;
+      if (n - i <= (std::numeric_limits<size_t>::max)() / average) {
+        const size_t estimate = (n - i) * average;
+        upcoming = estimate > upcoming ? estimate : upcoming;
+      }
+    }
+    if (!capacity_check(upcoming)) {
+      set_valid(false);
+      return;
+    }
+    char *p = buffer_data() + position;
+    for (const size_t stop = i + count; i < stop; i++) {
+      p = internal::write_integer(p, data[i]);
+      *p++ = ',';
+    }
+    position = size_t(p - buffer_data());
+  }
+  // The closing bracket replaces the comma after the last element.
+  buffer_data()[position - 1] = ']';
+}
+
+namespace internal {
+// Cold path of the string-array writer: the element may not fit its
+// worst-case escaped size in the remaining capacity. Writes the element and
+// returns the new write pointer, or nullptr if the buffer could not grow.
+simdjson_never_inline char *append_quoted_element_slow(string_builder &b,
+                                                       std::string_view sv,
+                                                       bool first) noexcept {
+  auto reserve = [&b](size_t n) {
+    const size_t pos = b.unsafe_position();
+    const size_t cap = b.unsafe_capacity();
+    if (n <= cap - pos) {
+      return true;
+    }
+    if (pos + n < pos) {
+      return false;
+    }
+    return b.unsafe_grow((std::max)(cap * 2, pos + n));
+  };
+  if (sv.size() > 512) {
+    if (!reserve(6 * sv.size() + 4)) {
+      return nullptr;
+    }
+    char *p = b.unsafe_data() + b.unsafe_position();
+    if (!first) {
+      *p++ = ',';
+    }
+    *p++ = '"';
+    p += write_string_escaped(sv, p);
+    *p++ = '"';
+    return p;
+  }
+  // Escape into a stack buffer first so that we grow by the exact size.
+  simdjson_indeterminate char tmp[3 + 6 * 512];
+  char *tp = tmp;
+  if (!first) {
+    *tp++ = ',';
+  }
+  *tp++ = '"';
+  tp += write_string_escaped(sv, tp);
+  *tp++ = '"';
+  const size_t n = size_t(tp - tmp);
+  // One more byte for the closing bracket.
+  if (!reserve(n + 1)) {
+    return nullptr;
+  }
+  char *p = b.unsafe_data() + b.unsafe_position();
+  std::memcpy(p, tmp, n);
+  return p + n;
+}
+} // namespace internal
+
+template <std::ranges::contiguous_range R>
+  requires (internal::contiguous_string_range<R> && !require_custom_serialization<R>)
+simdjson_inline void string_builder::append(const R &range) noexcept {
+  // Reserve the unescaped size (brackets, commas, quotes, bytes) plus 1/16
+  // for escapes. A 6x worst-case reservation made a fresh builder allocate
+  // several times the output; an exact one made the first escape double
+  // the buffer.
+  size_t bytes = 2;
+  for (const auto &item : range) {
+    const std::string_view sv = item;
+    if (sv.size() > ((std::numeric_limits<size_t>::max)() - 4) / 6 ||
+        sv.size() > (std::numeric_limits<size_t>::max)() - bytes - 3) {
+      set_valid(false);
+      return;
+    }
+    bytes += 3 + sv.size();
+  }
+  const size_t slack = bytes / 16;
+  if (bytes > (std::numeric_limits<size_t>::max)() - slack) {
+    set_valid(false);
+    return;
+  }
+  if (!capacity_check(bytes + slack)) {
+    set_valid(false);
+    return;
+  }
+  char *p = buffer_data() + position;
+  *p++ = '[';
+  bool first = true;
+  for (const auto &item : range) {
+    const std::string_view sv = item;
+    const size_t off = size_t(p - buffer_data());
+    // Comma, two quotes, up to 6 bytes per input byte, closing bracket.
+    if (simdjson_unlikely(6 * sv.size() + 4 > capacity - off)) {
+      position = off;
+      p = internal::append_quoted_element_slow(*this, sv, first);
+      if (p == nullptr) {
+        set_valid(false);
+        return;
+      }
+      first = false;
+      continue;
+    }
+    if (!first) {
+      *p++ = ',';
+    }
+    first = false;
+    *p++ = '"';
+    p += write_string_escaped(sv, p);
+    *p++ = '"';
+  }
+  *p++ = ']';
+  position = size_t(p - buffer_data());
+}
+
 // Support for range-based appending (std::ranges::view, etc.)
 template <std::ranges::range R>
-  requires(!std::is_convertible<R, std::string_view>::value && !require_custom_serialization<R>)
+  requires(!std::is_convertible<R, std::string_view>::value && !concepts::optional_type<R> &&
+           !require_custom_serialization<R> && !integer_array<R> &&
+           !internal::contiguous_string_range<R>)
 simdjson_inline void string_builder::append(const R &range) noexcept {
   auto it = std::ranges::begin(range);
   auto end = std::ranges::end(range);
@@ -882,13 +633,13 @@ simdjson_inline void string_builder::append(const R &range) noexcept {
     }
 
     // Append first item without leading comma
-    append(*it);
+    internal::append_value(*this, *it);
     ++it;
 
     // Append remaining items with preceding commas
     for (; it != end; ++it) {
       append_comma();
-      append(*it);
+      internal::append_value(*this, *it);
     }
     end_array();
   }
@@ -897,8 +648,15 @@ simdjson_inline void string_builder::append(const R &range) noexcept {
 #endif
 
 #if SIMDJSON_EXCEPTIONS
-simdjson_inline string_builder::operator std::string() const noexcept(false) {
+simdjson_inline string_builder::operator std::string() const & noexcept(false) {
   return std::string(operator std::string_view());
+}
+
+inline string_builder::operator std::string() && noexcept(false) {
+  std::string out;
+  error_code error = move_to(out);
+  if (error) { throw simdjson_error(error); }
+  return out;
 }
 
 simdjson_inline string_builder::operator std::string_view() const
@@ -912,54 +670,54 @@ string_builder::view() const noexcept {
   if (!is_valid) {
     return simdjson::OUT_OF_CAPACITY;
   }
-  return std::string_view(buffer.get(), position);
+  return std::string_view(buffer_data(), position);
 }
 
 simdjson_inline simdjson_result<const char *> string_builder::c_str() noexcept {
   if (capacity_check(1)) {
-    buffer.get()[position] = '\0';
-    return buffer.get();
+    buffer_data()[position] = '\0';
+    return buffer_data();
   }
   return simdjson::OUT_OF_CAPACITY;
 }
 
 simdjson_inline bool string_builder::validate_unicode() const noexcept {
-  return simdjson::validate_utf8(buffer.get(), position);
+  return simdjson::validate_utf8(buffer_data(), position);
 }
 
 simdjson_inline void string_builder::start_object() noexcept {
   if (capacity_check(1)) {
-    buffer.get()[position++] = '{';
+    buffer_data()[position++] = '{';
   }
 }
 
 simdjson_inline void string_builder::end_object() noexcept {
   if (capacity_check(1)) {
-    buffer.get()[position++] = '}';
+    buffer_data()[position++] = '}';
   }
 }
 
 simdjson_inline void string_builder::start_array() noexcept {
   if (capacity_check(1)) {
-    buffer.get()[position++] = '[';
+    buffer_data()[position++] = '[';
   }
 }
 
 simdjson_inline void string_builder::end_array() noexcept {
   if (capacity_check(1)) {
-    buffer.get()[position++] = ']';
+    buffer_data()[position++] = ']';
   }
 }
 
 simdjson_inline void string_builder::append_comma() noexcept {
   if (capacity_check(1)) {
-    buffer.get()[position++] = ',';
+    buffer_data()[position++] = ',';
   }
 }
 
 simdjson_inline void string_builder::append_colon() noexcept {
   if (capacity_check(1)) {
-    buffer.get()[position++] = ':';
+    buffer_data()[position++] = ':';
   }
 }
 
@@ -990,11 +748,24 @@ string_builder::append_key_value(key_type key, value_type value) noexcept {
 }
 
 #if SIMDJSON_SUPPORTS_CONCEPTS
+#if SIMDJSON_CONSTEVAL
+template <constevalutil::fixed_string key>
+struct quoted_key_text {
+  static consteval std::string text() {
+    return constevalutil::consteval_to_quoted_escaped(key.view()) + ":";
+  }
+};
+#endif
+
 template <constevalutil::fixed_string key, typename value_type>
 simdjson_inline void
 string_builder::append_key_value(value_type value) noexcept {
+#if SIMDJSON_CONSTEVAL
+  append_static_string<quoted_key_text<key>>();
+#else
   escape_and_append_with_quotes<key>();
   append_colon();
+#endif
   SIMDJSON_IF_CONSTEXPR(std::is_same<value_type, std::nullptr_t>::value) {
     append_null();
   }
@@ -1012,10 +783,229 @@ string_builder::append_key_value(value_type value) noexcept {
     append(value);
   }
 }
+
+#if SIMDJSON_CONSTEVAL
+template <typename T>
+concept compile_time_formattable =
+  constevalutil::is_fixed_string<std::remove_cvref_t<T>> ||
+  std::same_as<std::remove_cvref_t<T>, bool> ||
+  std::same_as<std::remove_cvref_t<T>, std::nullptr_t>;
+
+template <constevalutil::fixed_string key, auto value>
+requires compile_time_formattable<decltype(value)>
+struct key_value_text {
+  static consteval std::string text() {
+    using value_type = std::remove_cvref_t<decltype(value)>;
+    std::string out = constevalutil::consteval_to_quoted_escaped(key.view()) + ':';
+    SIMDJSON_IF_CONSTEXPR(constevalutil::is_fixed_string<value_type>)
+      out += constevalutil::consteval_to_quoted_escaped(value.view());
+    else SIMDJSON_IF_CONSTEXPR(std::same_as<value_type, bool>)
+      out += value ? "true" : "false";
+    else SIMDJSON_IF_CONSTEXPR(std::same_as<value_type, std::nullptr_t>)
+      out += "null";
+    return out;
+  }
+};
+#endif
+
+template <constevalutil::fixed_string key, constevalutil::fixed_string value>
+simdjson_inline void
+string_builder::append_key_value() noexcept {
+#if SIMDJSON_CONSTEVAL
+  append_static_string<key_value_text<key, value>>();
+#else
+  escape_and_append_with_quotes<key>();
+  append_colon();
+  escape_and_append_with_quotes<value>();
+#endif
+}
+
+template <constevalutil::fixed_string key, auto value>
+requires (!constevalutil::is_fixed_string<std::remove_cvref_t<decltype(value)>>)
+simdjson_inline void
+string_builder::append_key_value() noexcept {
+#if SIMDJSON_CONSTEVAL
+  SIMDJSON_IF_CONSTEXPR(compile_time_formattable<decltype(value)>) {
+    append_static_string<key_value_text<key, value>>();
+  } else
+#endif
+  {
+    append_key_value<key>(value);
+  }
+}
 #endif
 
 } // namespace builder
 } // namespace SIMDJSON_IMPLEMENTATION
 } // namespace simdjson
+
+
+#if !SIMDJSON_STATIC_REFLECTION
+namespace simdjson {
+
+#if SIMDJSON_SUPPORTS_RANGES && SIMDJSON_SUPPORTS_CONCEPTS
+namespace builder_to_json_detail {
+// Concepts, not constexpr bools: a conjunction of concepts stops at the
+// first unsatisfied one, so range_value_t is never formed for a non-range.
+template <class R>
+concept contiguous_number_array =
+    std::ranges::contiguous_range<R> && std::ranges::sized_range<R> &&
+    !require_custom_serialization<R>;
+template <class R>
+concept contiguous_int_array =
+    contiguous_number_array<R> &&
+    std::is_integral_v<std::ranges::range_value_t<R>> &&
+    sizeof(std::ranges::range_value_t<R>) <= sizeof(uint64_t) &&
+    !std::is_same_v<std::ranges::range_value_t<R>, bool> &&
+    !std::is_same_v<std::ranges::range_value_t<R>, char> &&
+    !std::is_same_v<std::ranges::range_value_t<R>, signed char> &&
+    !std::is_same_v<std::ranges::range_value_t<R>, unsigned char>;
+template <class R>
+concept contiguous_float_array =
+    contiguous_number_array<R> &&
+    std::is_floating_point_v<std::ranges::range_value_t<R>> &&
+    sizeof(std::ranges::range_value_t<R>) <= sizeof(uint64_t);
+
+// Most bytes one element writes, the comma before it included. A double
+// takes at most 24 characters (-d.dddddddddddddddde-308).
+template <class T>
+constexpr size_t max_element_size() {
+  if constexpr (std::is_floating_point_v<T>) {
+    return 24 + 1;
+  } else {
+    return size_t(std::numeric_limits<T>::digits10) + 1 + std::is_signed_v<T> + 1;
+  }
+}
+// The number writers may write scratch bytes past the end of the number.
+constexpr size_t write_slack = simdjson::internal::to_chars_buffer_size;
+// Arrays whose bound fits are written on the stack, then copied once.
+constexpr size_t stack_buffer_size = 1024;
+
+template <class T>
+simdjson_inline char *write_element(char *p, T v) noexcept {
+  if constexpr (std::is_floating_point_v<T>) {
+    return simdjson::SIMDJSON_IMPLEMENTATION::builder::internal::write_double(p, double(v));
+  } else if constexpr (std::is_unsigned_v<T>) {
+    return simdjson::internal::write_uint(p, static_cast<uint64_t>(v));
+  } else {
+    using U = std::make_unsigned_t<T>;
+    const bool negative = v < 0;
+    U pv = negative ? U(0) - static_cast<U>(v) : static_cast<U>(v);
+    *p = '-';
+    p += negative;
+    return simdjson::internal::write_uint(p, static_cast<uint64_t>(pv));
+  }
+}
+
+template <class T>
+simdjson_inline char *write_array(char *p, const T *data, size_t n) noexcept {
+  *p++ = '[';
+  if (n) {
+    p = write_element(p, data[0]);
+    for (size_t i = 1; i < n; i++) {
+      *p++ = ',';
+      p = write_element(p, data[i]);
+    }
+  }
+  *p++ = ']';
+  return p;
+}
+
+// Not simdjson_inline: MSVC cannot force-inline a function with a try block (C4714).
+inline bool assign_bytes(std::string &s, const char *data, size_t n) noexcept {
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+  try {
+    s.assign(data, n);
+  } catch (...) { // std::bad_alloc
+    return false;
+  }
+#else
+  // Without exceptions, a failed allocation terminates the program.
+  s.assign(data, n);
+#endif
+  return true;
+}
+
+inline bool resize_for_direct_write(std::string &s, size_t n) noexcept {
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+  try {
+    simdjson::SIMDJSON_IMPLEMENTATION::builder::internal::resize_uninitialized(s, n);
+  } catch (...) { // std::bad_alloc
+    return false;
+  }
+#else
+  simdjson::SIMDJSON_IMPLEMENTATION::builder::internal::resize_uninitialized(s, n);
+#endif
+  return true;
+}
+
+// A result that fills at most half of the allocation is copied out, as in
+// string_builder::move_to. On failure s keeps the larger buffer.
+simdjson_never_inline void shrink_to_size(std::string &s) noexcept {
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+  try {
+    std::string(s).swap(s);
+  } catch (...) { // std::bad_alloc
+  }
+#else
+  std::string(s).swap(s);
+#endif
+}
+
+template <class T>
+simdjson_warn_unused error_code to_json_array(const T *data, size_t n, std::string &s) noexcept {
+  constexpr size_t per = max_element_size<T>();
+  if (simdjson_unlikely(n > (size_t(-1) - 2 - write_slack) / per)) {
+    return MEMALLOC;
+  }
+  const size_t bound = n * per + 2 + write_slack;
+  if (bound <= stack_buffer_size) {
+    simdjson_indeterminate char buffer[stack_buffer_size];
+    char *end = write_array(buffer, data, n);
+    return assign_bytes(s, buffer, size_t(end - buffer)) ? SUCCESS : MEMALLOC;
+  }
+  const size_t old_capacity = s.capacity();
+  if (!resize_for_direct_write(s, bound)) {
+    return MEMALLOC;
+  }
+  char *begin = &s[0];
+  const size_t used = size_t(write_array(begin, data, n) - begin);
+  s.resize(used);
+  // A string that could already hold the result is being reused: keep its
+  // buffer so the next call does not allocate again.
+  if (old_capacity < used && used <= s.capacity() / 2) {
+    shrink_to_size(s);
+  }
+  return SUCCESS;
+}
+} // namespace builder_to_json_detail
+#endif // SIMDJSON_SUPPORTS_RANGES && SIMDJSON_SUPPORTS_CONCEPTS
+
+template <class Z>
+simdjson_warn_unused error_code to_json(const Z &z, std::string &s, size_t initial_capacity) {
+#if SIMDJSON_SUPPORTS_RANGES && SIMDJSON_SUPPORTS_CONCEPTS
+  if constexpr (builder_to_json_detail::contiguous_int_array<Z> ||
+                builder_to_json_detail::contiguous_float_array<Z>) {
+    (void)initial_capacity;
+    return builder_to_json_detail::to_json_array(std::ranges::data(z), size_t(std::ranges::size(z)), s);
+  } else
+#endif
+  {
+    simdjson::SIMDJSON_IMPLEMENTATION::builder::string_builder b(initial_capacity);
+    simdjson::SIMDJSON_IMPLEMENTATION::builder::internal::append_value(b, z);
+    return b.move_to(s);
+  }
+}
+
+template <class Z>
+simdjson_warn_unused simdjson_result<std::string> to_json(const Z &z, size_t initial_capacity) {
+  std::string s;
+  auto e = to_json(z, s, initial_capacity);
+  if (e) { return e; }
+  return s;
+}
+
+} // namespace simdjson
+#endif // !SIMDJSON_STATIC_REFLECTION
 
 #endif // SIMDJSON_GENERIC_STRING_BUILDER_INL_H

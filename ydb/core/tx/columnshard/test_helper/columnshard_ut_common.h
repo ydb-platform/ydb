@@ -513,6 +513,7 @@ inline void PlanCommit(TTestBasicRuntime& runtime, TActorId& sender, const NOlap
     PlanCommit(runtime, sender, TPlanStep{ snapshot.GetPlanStep() }, snapshot.GetTxId());
 }
 
+void AdvanceMediatorTime(TTestBasicRuntime& runtime, const TActorId& sender, ui64 step);
 void Wakeup(TTestBasicRuntime& runtime, const TActorId& sender, const ui64 shardId);
 
 ui64 CountLocalDbTableRows(
@@ -525,6 +526,8 @@ void UpdateLocalDbTableRow(
 std::vector<NKikimrTxColumnShard::TSchemaPresetVersionInfo> ReadSchemaPresetVersions(TTestBasicRuntime& runtime, ui64 tabletId);
 
 ui64 CountTxInfoRows(TTestBasicRuntime& runtime, ui64 tabletId = TTestTxConfig::TxTablet0);
+// nullopt when the counter row does not exist
+std::optional<ui64> ReadIndexCounter(TTestBasicRuntime& runtime, ui64 tabletId, ui32 counterId);
 
 void VerifyNoBackupOrRestoreArtifacts(
     TTestBasicRuntime& runtime, const NYDBTest::NColumnShard::TController* csController, ui64 tabletId = TTestTxConfig::TxTablet0);

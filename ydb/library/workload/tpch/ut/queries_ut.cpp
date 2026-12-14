@@ -1,6 +1,8 @@
 #include <ydb/library/workload/tpch/tpch.h>
+#include <ydb/library/workload/tpch/data_generator.h>
 #include <library/cpp/testing/unittest/registar.h>
 #include <library/cpp/regex/pcre/regexp.h>
+#include <util/folder/tempdir.h>
 
 using namespace NYdbWorkload;
 
@@ -24,3 +26,27 @@ Y_UNIT_TEST_SUITE(TpchQueries) {
         }
     }
 };
+
+Y_UNIT_TEST_SUITE(TpchImport) {
+    Y_UNIT_TEST(ResumesNationFromCheckpoint) {
+        TTempDir directory;
+        const auto checkpoint = TFsPath(directory.Name()) / "state.json";
+        TGeneratorStateProcessor(checkpoint, true).FinishPortion("nation", 0, 1);
+
+        TTpchWorkloadParams params;
+        TTpchWorkloadDataInitializerGenerator initializer(params);
+        NLastGetopt::TOpts opts;
+        initializer.ConfigureOpts(opts);
+        const char* argv[] = {"generator", "--scale", "0.01", "--tables", "nation", "--state", checkpoint.GetPath().c_str()};
+        NLastGetopt::TOptsParseResultException parsed(&opts, Y_ARRAY_SIZE(argv), argv);
+        const auto generators = initializer.GetBulkInitialData();
+        UNIT_ASSERT_VALUES_EQUAL(generators.size(), 1);
+        auto& generator = *generators.front();
+        const auto portions = generator.GenerateDataPortion();
+        UNIT_ASSERT_VALUES_EQUAL(portions.size(), 2);
+        UNIT_ASSERT(std::holds_alternative<IBulkDataGenerator::TDataPortion::TSkip>(portions[0]->MutableData()));
+        UNIT_ASSERT_VALUES_EQUAL(portions[0]->GetSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(portions[1]->GetSize(), 24);
+        UNIT_ASSERT(generator.GenerateDataPortion().empty());
+    }
+}

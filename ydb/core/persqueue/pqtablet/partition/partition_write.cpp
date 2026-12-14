@@ -521,14 +521,6 @@ void TPartition::AnswerCurrentWrites(const TActorContext& ctx) {
             }
 
             ReplyOk(ctx, response.GetCookie(), response.Span);
-        } else if (response.IsEmitHeartbeat()) {
-            const auto& version = response.GetEmitHeartbeat().EmittedVersion;
-            auto reply = MakeReplyOk(response.GetCookie(), false);
-            auto* result = reply->Response->MutablePartitionResponse()->MutableCmdEmitHeartbeatResult();
-            result->SetStep(version.Step);
-            result->SetTxId(version.TxId);
-            ctx.Send(TabletActorId, reply.Release());
-            response.Span.EndOk();
         } else {
             PQ_ENSURE(false,
                 {"reason", "Unexpected message"},
@@ -788,11 +780,17 @@ void TPartition::HandleOnWrite(TEvPQ::TEvWrite::TPtr& ev, const TActorContext& c
     const bool replicationDisabled = replicatedPartition
         && AppData(ctx)->FeatureFlags.GetEnableDstTopicReplicationDisabled();
 
-    if (ev->Get()->FromMirrorer && replicationDisabled) {
+    const auto& mirrorer = ev->Get()->MirrorerActor;
+    if (mirrorer && replicationDisabled) {
         DestroyMirrorer();
 
         ReplyError(ctx, ev->Get()->Cookie, NPersQueue::NErrorCode::ERROR,
                    "Topic replication is temporarily disabled");
+        return;
+    }
+
+    if (mirrorer && mirrorer != GetActiveMirrorer()) {
+        ReplyError(ctx, ev->Get()->Cookie, NPersQueue::NErrorCode::ERROR, "Mirroring has stopped");
         return;
     }
 
@@ -909,7 +907,9 @@ void TPartition::HandleOnWrite(TEvPQ::TEvWrite::TPtr& ev, const TActorContext& c
         size += msg.Data.size();
         TString sourceId = msg.SourceId;
         bool needToChangeOffset = msg.PartNo + 1 == msg.TotalParts;
-        EmplacePendingRequest(TWriteMsg{ev->Get()->Cookie, offset, std::move(msg), ev->Get()->InitialSeqNo}, NWilson::TSpan(TWilsonTopic::TopicDetailed, NWilson::TTraceId(ev->TraceId), "Topic.Partition.WriteMessage"), ctx);
+        TWriteMsg write{ev->Get()->Cookie, offset, std::move(msg), ev->Get()->InitialSeqNo};
+        write.MirrorerActor = mirrorer;
+        EmplacePendingRequest(std::move(write), NWilson::TSpan(TWilsonTopic::TopicDetailed, NWilson::TTraceId(ev->TraceId), "Topic.Partition.WriteMessage"), ctx);
         PendingRequests.back().Span.Attribute("source_id", std::move(sourceId));
         if (KVWriteInProgress) { // We are currently writing previous blob
             PendingRequests.back().WaitPreviousWriteSpan = NWilson::TSpan(TWilsonTopic::TopicDetailed, NWilson::TTraceId(PendingRequests.back().Span.GetTraceId()), "Topic.Partition.WaitPreviousWrite");
@@ -1037,12 +1037,6 @@ void TPartition::HandleOnWrite(TEvPQ::TEvSplitMessageGroup::TPtr& ev, const TAct
     }
 
     EmplacePendingRequest(std::move(msg), NWilson::TSpan(TWilsonTopic::TopicDetailed, NWilson::TTraceId(ev->TraceId), "Topic.Partition.SplitMessageGroup"), ctx);
-}
-
-void TPartition::HandleOnIdle(TEvPQ::TEvEmitHeartbeat::TPtr& ev, const TActorContext& ctx)
-{
-    EmplacePendingRequest(TEmitHeartbeatMsg(*ev->Get()), NWilson::TSpan(TWilsonTopic::TopicDetailed, NWilson::TTraceId(ev->TraceId), "Topic.Partition.EmitHeartbeat"), ctx);
-    HandlePendingRequests(ctx);
 }
 
 void TPartition::StartProcessChangeOwnerRequests(const TActorContext& ctx)
@@ -1188,35 +1182,15 @@ void TPartition::ExecRequest(TSplitMessageGroupMsg& msg, ProcessParameters& para
     }
 }
 
-TPartition::EProcessResult TPartition::PreProcessRequest(TEmitHeartbeatMsg& msg,
-                                                         TAffectedSourceIdsAndConsumers&)
-{
-    if (!CanWrite()) {
-        ScheduleReplyError(msg.Cookie, false, InactivePartitionErrorCode,
-            TStringBuilder() << "Write to inactive partition " << Partition.OriginalPartitionId);
-        return EProcessResult::ContinueDrop;
-    }
-    if (DiskIsFull) {
-        ScheduleReplyError(msg.Cookie, false,
-                           NPersQueue::NErrorCode::WRITE_ERROR_DISK_IS_FULL,
-                           "Disk is full");
-        return EProcessResult::ContinueDrop;
-    }
-    return EProcessResult::Continue;
-}
-
-void TPartition::ExecRequest(TEmitHeartbeatMsg& msg, ProcessParameters& parameters, TEvKeyValue::TEvRequest* request) {
-    const auto& partitionedBlob = BlobEncoder.PartitionedBlob;
-    const bool partitionedBlobInProgress = partitionedBlob.IsInited() && !partitionedBlob.IsComplete();
-    if (msg.Heartbeat.Version > LastEmittedHeartbeat && !partitionedBlobInProgress) {
-        EmitHeartbeat(msg.Heartbeat, parameters, request);
-    }
-    msg.EmittedVersion = LastEmittedHeartbeat;
-}
-
 TPartition::EProcessResult TPartition::PreProcessRequest(TWriteMsg& p,
                                                          TAffectedSourceIdsAndConsumers& affectedSourceIdsAndConsumers)
 {
+    if (p.MirrorerActor && p.MirrorerActor != GetActiveMirrorer()) {
+        WriteInflightSize -= p.Msg.Data.size();
+        ScheduleReplyError(p.Cookie, false, NPersQueue::NErrorCode::ERROR, "Mirroring has stopped");
+        return EProcessResult::ContinueDrop;
+    }
+
     if (!CanWrite()) {
         WriteInflightSize -= p.Msg.Data.size();
         ScheduleReplyError(p.Cookie, false, InactivePartitionErrorCode,
@@ -1411,6 +1385,11 @@ bool TPartition::ExecRequest(TWriteMsg& p, ProcessParameters& parameters, TEvKey
     WriteInflightSize -= p.Msg.Data.size();
 
     const auto& ctx = ActorContext();
+
+    if (p.MirrorerActor && p.MirrorerActor != GetActiveMirrorer()) {
+        ScheduleReplyError(p.Cookie, false, NPersQueue::NErrorCode::ERROR, "Mirroring has stopped");
+        return false;
+    }
 
     ui64& curOffset = parameters.CurOffset;
     auto& sourceIdBatch = parameters.SourceIdBatch;

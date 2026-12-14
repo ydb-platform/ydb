@@ -278,6 +278,71 @@ TEST(TableTest, ColumnFamilyCompressionLevelRoundTrip) {
     }
 }
 
+TEST(TableTest, ChangefeedCompressionRoundTripAndOverwrite) {
+    using namespace NTable;
+
+    Ydb::Table::Changefeed proto;
+    proto.mutable_compression()->mutable_zstd()->set_level(22);
+
+    TChangefeedDescription("feed", EChangefeedMode::Updates, EChangefeedFormat::Json)
+        .WithCompression(TChangefeedCompressionZstd{7})
+        .SerializeTo(proto);
+    ASSERT_TRUE(proto.has_compression());
+    ASSERT_TRUE(proto.compression().has_zstd());
+    ASSERT_TRUE(proto.compression().zstd().has_level());
+    EXPECT_EQ(proto.compression().zstd().level(), 7);
+
+    auto roundTrip = TProtoAccessor::FromProto(proto);
+    const auto* roundTripZstd = std::get_if<TChangefeedCompressionZstd>(&roundTrip.GetCompression());
+    ASSERT_NE(roundTripZstd, nullptr);
+    ASSERT_TRUE(roundTripZstd->Level);
+    EXPECT_EQ(*roundTripZstd->Level, 7);
+    EXPECT_NE(ToString(roundTrip).find("compression: zstd, compression_level: 7"), std::string::npos);
+
+    const auto sameCompression = TChangefeedDescription("feed", EChangefeedMode::Updates, EChangefeedFormat::Json)
+        .WithCompression(TChangefeedCompressionZstd{7});
+    const auto differentCompression = TChangefeedDescription("feed", EChangefeedMode::Updates, EChangefeedFormat::Json)
+        .WithCompression(TChangefeedCompressionZstd{8});
+    EXPECT_EQ(roundTrip, sameCompression);
+    EXPECT_NE(roundTrip, differentCompression);
+
+    TChangefeedDescription("feed", EChangefeedMode::Updates, EChangefeedFormat::Json)
+        .WithCompression(TChangefeedCompressionZstd{})
+        .SerializeTo(proto);
+    ASSERT_TRUE(proto.compression().has_zstd());
+    EXPECT_FALSE(proto.compression().zstd().has_level());
+    roundTrip = TProtoAccessor::FromProto(proto);
+    roundTripZstd = std::get_if<TChangefeedCompressionZstd>(&roundTrip.GetCompression());
+    ASSERT_NE(roundTripZstd, nullptr);
+    EXPECT_FALSE(roundTripZstd->Level);
+    EXPECT_NE(ToString(roundTrip).find("compression: zstd"), std::string::npos);
+    EXPECT_EQ(ToString(roundTrip).find("compression_level"), std::string::npos);
+
+    TChangefeedDescription("feed", EChangefeedMode::Updates, EChangefeedFormat::Json)
+        .WithCompression(TChangefeedCompressionNone{})
+        .SerializeTo(proto);
+    EXPECT_FALSE(proto.has_compression());
+
+    proto.mutable_compression()->mutable_none();
+    roundTrip = TProtoAccessor::FromProto(proto);
+    EXPECT_TRUE(std::holds_alternative<TChangefeedCompressionNone>(roundTrip.GetCompression()));
+    Ydb::Table::Changefeed uncompressedProto;
+    roundTrip.SerializeTo(uncompressedProto);
+    EXPECT_FALSE(uncompressedProto.has_compression());
+
+    proto.mutable_compression()->clear_codec();
+    roundTrip = TProtoAccessor::FromProto(proto);
+    Ydb::Table::Changefeed invalidProto;
+    roundTrip.SerializeTo(invalidProto);
+    ASSERT_TRUE(invalidProto.has_compression());
+    EXPECT_EQ(invalidProto.compression().codec_case(), Ydb::Table::ChangefeedCompression::CODEC_NOT_SET);
+
+    proto.clear_compression();
+    const auto uncompressed = TChangefeedDescription("feed", EChangefeedMode::Updates, EChangefeedFormat::Json);
+    EXPECT_NE(roundTrip, uncompressed);
+    EXPECT_EQ(TProtoAccessor::FromProto(proto), uncompressed);
+}
+
 TEST(TableTest, ZstdColumnFamilyRequests) {
     TMockTableService tableService;
     std::unique_ptr<grpc::Server> grpcServer;
@@ -1448,6 +1513,58 @@ TEST(VectorIndexSettings, HnswDiagnosticOutputIncludesSettings) {
 
     const NTable::TIndexDescription unconfigured("vidx", NTable::EIndexType::GlobalHnsw, {"emb"});
     EXPECT_EQ(unconfigured.ToString().find("vector_settings:"), std::string::npos);
+}
+
+TEST(TTableDescription, LiteralDefaultRoundTrip) {
+    using namespace NYdb::NTable;
+
+    Ydb::Table::DescribeTableResult desc;
+
+    auto* literalColumn = desc.add_columns();
+    literalColumn->set_name("v");
+    literalColumn->mutable_type()->set_type_id(Ydb::Type::UINT64);
+    literalColumn->mutable_from_literal()->mutable_type()->set_type_id(Ydb::Type::UINT64);
+    literalColumn->mutable_from_literal()->mutable_value()->set_uint64_value(7);
+
+    auto* plainColumn = desc.add_columns();
+    plainColumn->set_name("without_default");
+    plainColumn->mutable_type()->set_type_id(Ydb::Type::UINT64);
+
+    TTableDescription table(std::move(desc), TDescribeTableSettings());
+
+    Ydb::Table::CreateTableRequest create;
+    table.SerializeTo(create);
+
+    ASSERT_EQ(create.columns_size(), 2);
+    EXPECT_EQ(create.columns(0).default_value_case(), Ydb::Table::ColumnMeta::kFromLiteral);
+    EXPECT_EQ(create.columns(0).from_literal().type().type_id(), Ydb::Type::UINT64);
+    EXPECT_EQ(create.columns(0).from_literal().value().uint64_value(), 7u);
+    EXPECT_EQ(create.columns(1).default_value_case(), Ydb::Table::ColumnMeta::DEFAULT_VALUE_NOT_SET);
+}
+
+TEST(TTableDescription, LiteralDefaultCreateRequestRoundTrip) {
+    Ydb::Table::CreateTableRequest original;
+
+    auto* literalColumn = original.add_columns();
+    literalColumn->set_name("v");
+    literalColumn->mutable_type()->set_type_id(Ydb::Type::UINT64);
+    literalColumn->mutable_from_literal()->mutable_type()->set_type_id(Ydb::Type::UINT64);
+    literalColumn->mutable_from_literal()->mutable_value()->set_uint64_value(7);
+
+    auto* plainColumn = original.add_columns();
+    plainColumn->set_name("without_default");
+    plainColumn->mutable_type()->set_type_id(Ydb::Type::UINT64);
+
+    auto table = TProtoAccessor::FromProto(original);
+
+    Ydb::Table::CreateTableRequest copy;
+    table.SerializeTo(copy);
+
+    ASSERT_EQ(copy.columns_size(), 2);
+    EXPECT_EQ(copy.columns(0).default_value_case(), Ydb::Table::ColumnMeta::kFromLiteral);
+    EXPECT_EQ(copy.columns(0).from_literal().type().type_id(), Ydb::Type::UINT64);
+    EXPECT_EQ(copy.columns(0).from_literal().value().uint64_value(), 7u);
+    EXPECT_EQ(copy.columns(1).default_value_case(), Ydb::Table::ColumnMeta::DEFAULT_VALUE_NOT_SET);
 }
 
 TEST(TTableDescription, SequenceDescriptionRoundTrip) {

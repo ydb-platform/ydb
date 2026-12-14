@@ -86,6 +86,20 @@ void FillColumnsMeta(const NKqpProto::TKqpPhyQuery& phyQuery, NKikimrKqp::TQuery
     }
 }
 
+bool HasWrites(const TKqpPhyTxHolder& tx) {
+    if (tx.GetHasEffects()) {
+        return true;
+    }
+
+    // External sinks can publish data without setting HasEffects.
+    for (const auto& stage : tx.GetStages()) {
+        if (stage.SinksSize() || stage.OutputTransformsSize()) {
+            return true;
+        }
+    }
+    return false;
+}
+
 class TRequestFail : public yexception {
 public:
     Ydb::StatusIds::StatusCode Status;
@@ -182,7 +196,7 @@ private:
     const bool IsCommitAction;
 };
 
-class TKqpSessionActor : public TActorBootstrapped<TKqpSessionActor>, IActorExceptionHandler {
+class TKqpSessionActor : public NActors::TActorWithExceptionHandler<TActorBootstrapped<TKqpSessionActor>> {
 
     class TTimerGuard {
     public:
@@ -609,7 +623,7 @@ public:
         }
     }
 
-    std::shared_ptr<NWorkloadManager::IQueryClassifier> TryCreateQueryClassifier() const {
+    NWorkloadManager::IQueryClassifierPtr TryCreateQueryClassifier() const {
         const auto& request = *QueryState->RequestEv;
         if (request.IsInternalCall() || request.GetIsWarmupCompilation()) {
             return nullptr;
@@ -631,6 +645,10 @@ public:
         auto classifier = QueryClassifier;
 
         if (!classifier) {
+            // A local internal query can inherit its parent's resolved pool and admission.
+            if (QueryState->RequestEv->IsInternalCall() && QueryState->UserRequestContext->PoolConfig) {
+                return false;
+            }
             QueryState->UserRequestContext->PoolId = NResourcePool::DEFAULT_POOL_ID;
             return false;
         }
@@ -639,49 +657,50 @@ public:
         const auto result = classifier->PreCompileClassify(*QueryState->UserRequestContext);
 
         using TError = std::optional<std::pair<Ydb::StatusIds::StatusCode, TString>>;
-        auto error = std::visit(TOverloaded {
-            [this, &sent](const NWorkloadManager::IQueryClassifier::TResolvedPoolId& s) -> TError {
-                YDB_LOG_DEBUG("PreCompile Classify resolved",
+        auto error = std::visit(
+            TOverloaded{
+                [this, &sent](const NWorkloadManager::TResolvedPoolId& s) -> TError {
+                    YDB_LOG_DEBUG("PreCompile Classify resolved",
                     {"marker", "KQPSA"},
                     {"logPrefix", LogPrefix()},
                     {"poolId", s.PoolId},
                     {"skipAdmission", s.SkipAdmission},
                     {"traceId", TraceId()});
 
-                QueryState->UserRequestContext->PoolId = s.PoolId;
-                NotifyWmClassification(s.PoolId, s.Resolver);
-                if (s.SkipAdmission) {
-                    QueryState->UserRequestContext->PoolConfig = s.PoolConfig;
+                    QueryState->UserRequestContext->PoolId = s.PoolId;
+                    NotifyWmClassification(s.PoolId, s.Resolver);
+                    if (s.SkipAdmission) {
+                        QueryState->UserRequestContext->PoolConfig = s.PoolConfig;
+                        return std::nullopt;
+                    }
+                    sent = true;
+                    PassRequestToResourcePool();
                     return std::nullopt;
-                }
-                sent = true;
-                PassRequestToResourcePool();
-                return std::nullopt;
-            },
-            [this](const NWorkloadManager::IQueryClassifier::TReject& r) -> TError {
-                YDB_LOG_NOTICE("PreCompile Classify rejected",
+                },
+                [this](const NWorkloadManager::TReject& r) -> TError {
+                    YDB_LOG_NOTICE("PreCompile Classify rejected",
                     {"marker", "KQPSA"},
                     {"logPrefix", LogPrefix()},
                     {"traceId", TraceId()});
-                return std::make_pair(r.Code, r.Message);
-            },
-            [this](const NWorkloadManager::IQueryClassifier::TBypass&) -> TError {
-                YDB_LOG_DEBUG("PreCompile Classify bypass, compiling",
+                    return std::make_pair(r.Code, r.Message);
+                },
+                [this](const NWorkloadManager::TBypass&) -> TError {
+                    YDB_LOG_DEBUG("PreCompile Classify bypass, compiling",
                     {"marker", "KQPSA"},
                     {"logPrefix", LogPrefix()},
                     {"traceId", TraceId()});
-                QueryState->UserRequestContext->PoolId = NResourcePool::DEFAULT_POOL_ID;
-                NotifyWmClassification(NResourcePool::DEFAULT_POOL_ID);
-                return std::nullopt;
-            },
-            [this](const NWorkloadManager::IQueryClassifier::TPendingCompilation&) -> TError {
-                YDB_LOG_DEBUG("PreCompile Classify pending, compiling",
+                    QueryState->UserRequestContext->PoolId = NResourcePool::DEFAULT_POOL_ID;
+                    NotifyWmClassification(NResourcePool::DEFAULT_POOL_ID);
+                    return std::nullopt;
+                },
+                [this](const NWorkloadManager::IQueryClassifier::TPendingCompilation&) -> TError {
+                    YDB_LOG_DEBUG("PreCompile Classify pending, compiling",
                     {"marker", "KQPSA"},
                     {"logPrefix", LogPrefix()},
                     {"traceId", TraceId()});
-                return std::nullopt;
-            },
-        }, result);
+                    return std::nullopt;
+                },
+            }, result);
 
         if (error) {
             ReplyQueryError(error->first, error->second);
@@ -1078,40 +1097,39 @@ public:
         const auto result = classifier->PostCompileClassify(*QueryState->PreparedQuery, *QueryState->UserRequestContext);
 
         using TError = std::optional<std::pair<Ydb::StatusIds::StatusCode, TString>>;
-        auto error = std::visit(TOverloaded {
-            [this, &sent](const NWorkloadManager::IQueryClassifier::TResolvedPoolId& r) -> TError {
-                YDB_LOG_DEBUG("PostCompile Classify resolved",
+        auto error = std::visit(
+            TOverloaded{ [this, &sent](const NWorkloadManager::TResolvedPoolId& r) -> TError {
+                            YDB_LOG_DEBUG("PostCompile Classify resolved",
                     {"marker", "KQPSA"},
                     {"logPrefix", LogPrefix()},
                     {"poolId", r.PoolId},
                     {"skipAdmission", r.SkipAdmission},
                     {"traceId", TraceId()});
-                QueryState->UserRequestContext->PoolId = r.PoolId;
-                NotifyWmClassification(r.PoolId, r.Resolver);
-                if (r.SkipAdmission) {
-                    QueryState->UserRequestContext->PoolConfig = r.PoolConfig;
+                            QueryState->UserRequestContext->PoolId = r.PoolId;
+                            NotifyWmClassification(r.PoolId, r.Resolver);
+                            if (r.SkipAdmission) {
+                                QueryState->UserRequestContext->PoolConfig = r.PoolConfig;
+                                return std::nullopt;
+                            }
+                            sent = true;
+                            PassRequestToResourcePool();
+                            return std::nullopt;
+                        },
+                [this](const NWorkloadManager::TBypass&) -> TError {
+                    YDB_LOG_DEBUG("PostCompile Classify bypass",
+                    {"marker", "KQPSA"},
+                    {"logPrefix", LogPrefix()},
+                    {"traceId", TraceId()});
+                    NotifyWmClassification(NResourcePool::DEFAULT_POOL_ID);
                     return std::nullopt;
-                }
-                sent = true;
-                PassRequestToResourcePool();
-                return std::nullopt;
-            },
-            [this](const NWorkloadManager::IQueryClassifier::TBypass&) -> TError {
-                YDB_LOG_DEBUG("PostCompile Classify bypass",
+                },
+                [this](const NWorkloadManager::TReject& r) -> TError {
+                    YDB_LOG_NOTICE("PostCompile Classify rejected",
                     {"marker", "KQPSA"},
                     {"logPrefix", LogPrefix()},
                     {"traceId", TraceId()});
-                NotifyWmClassification(NResourcePool::DEFAULT_POOL_ID);
-                return std::nullopt;
-            },
-            [this](const NWorkloadManager::IQueryClassifier::TReject& r) -> TError {
-                YDB_LOG_NOTICE("PostCompile Classify rejected",
-                    {"marker", "KQPSA"},
-                    {"logPrefix", LogPrefix()},
-                    {"traceId", TraceId()});
-                return std::make_pair(r.Code, r.Message);
-            }
-        }, result);
+                    return std::make_pair(r.Code, r.Message);
+                } }, result);
 
         if (error) {
             ReplyQueryError(error->first, error->second);
@@ -1246,6 +1264,26 @@ public:
         QueryState->TxCtx->OnBeginQuery(QueryState->GetQuerySpanId(), QueryState->ExtractQueryText());
 
         if (!CheckScriptExecutionState()) {
+            co_return;
+        }
+
+        // Publication acquires its own checkpoint, including for scan queries.
+        if (auto tx = QueryState->PreparedQuery->GetPhyTxOrEmpty(0); tx && tx->GetSchemeOperation().HasPublishChecksum()) {
+            if ((QueryState->HasTxControl() && (!QueryState->Commit || QueryState->GetTxControl().has_tx_id())) ||
+                QueryState->SplittedExprs.size() > 1 || QueryState->PreparedQuery->GetPhysicalQuery().TransactionsSize() != 1) {
+                ReplyQueryError(Ydb::StatusIds::BAD_REQUEST, "Checksum publication requires a standalone statement");
+                co_return;
+            }
+            if (QueryState->TxCtx->Readonly) {
+                ReplyQueryError(Ydb::StatusIds::PRECONDITION_FAILED, "Checksum publication cannot be executed in a read-only transaction");
+                co_return;
+            }
+            // The proxy delivers CancelAfter via TEvAbortExecution. Only an operation timeout should expire the scan.
+            ExecuterId = RegisterWithSameMailbox(CreateKqpPublishChecksumExecuter(tx, SelfId(), Settings.Database, QueryState->UserToken,
+                QueryState->QueryDeadlines.TimeoutAt, QueryState->QueryData->GetAllocState(),
+                QueryState->IsStreamResult(), QueryState->GetFormatsSettings(), *QueryState->UserRequestContext, QueryState->GetStatsMode()));
+            ++QueryState->CurrentTx;
+            QueryState->Commited = QueryState->Commit;
             co_return;
         }
 
@@ -1677,9 +1715,9 @@ public:
                 }
             }
 
-            // Unsafe truncate is represented by a sink and has no entry in TableOps.
+            // These writes are represented by physical operations outside TableOps.
             for (const auto& tx : phyQuery.GetTransactions()) {
-                if (FindTableTruncateSink(tx)) {
+                if (tx.GetSchemeOperation().HasPublishChecksum() || FindTableTruncateSink(tx)) {
                     ReplyQueryError(Ydb::StatusIds::PRECONDITION_FAILED, "Client data writes are disabled");
                     return false;
                 }
@@ -2047,17 +2085,7 @@ public:
 
         for (size_t i = 0; i + 1 < txCount; ++i) {
             const auto tx = QueryState->PreparedQuery->GetPhyTx(i);
-            bool hasWrites = tx->GetHasEffects();
-            if (!hasWrites) {
-                for (const auto& stage : tx->GetStages()) {
-                    if (stage.SinksSize() || stage.OutputTransformsSize()) {
-                        hasWrites = true;
-                        break;
-                    }
-                }
-            }
-
-            if (hasWrites) {
+            if (HasWrites(*tx)) {
                 ReplyQueryError(Ydb::StatusIds::UNSUPPORTED, "Save state of query is not supported for queries with intermediate writes");
                 return false;
             }
@@ -2153,7 +2181,7 @@ public:
         const bool isBatchQuery = QueryState->PreparedQuery->IsBatchQuery();
         if (isBatchQuery && (!tx || !tx->IsLiteralTx())) {
             ExecutePartitioned(tx);
-        } else if (QueryState->TxCtx->ShouldExecuteDeferredEffects()) {
+        } else if (QueryState->TxCtx->ShouldExecuteDeferredEffects(tx)) {
             ExecuteDeferredEffectsImmediately(tx);
         } else if (tx && tx->HasUnsafeTruncate()) {
             ExecuteUnsafeTruncate(tx);
@@ -2216,10 +2244,10 @@ public:
     }
 
     void ExecuteDeferredEffectsImmediately(const TKqpPhyTxHolder::TConstPtr& tx) {
-        YQL_ENSURE(QueryState->TxCtx->ShouldExecuteDeferredEffects());
-
         auto& txCtx = *QueryState->TxCtx;
         auto request = PrepareRequest(/* tx */ nullptr, /* literal */ false, QueryState.get());
+        request.FlushEffects = txCtx.ShouldFlushDeferredEffects();
+        YQL_ENSURE(request.FlushEffects || (tx && !txCtx.DeferredEffects.Empty()));
 
         for (const auto& effect : txCtx.DeferredEffects) {
             request.Transactions.emplace_back(effect.PhysicalTx, effect.Params, effect.QuerySpanId);
@@ -2232,8 +2260,9 @@ public:
         }
 
         request.AcquireLocksTxId = txCtx.LockHandle.GetLockId();
-        request.FlushEffects = true;
-        txCtx.HasUnflushedEffectsInBuffer = false;
+        // For write ordering it suffices to enqueue the older writes in BufferActor before starting RETURNING.
+        // Keep them visible to the next read's flush decision until they are sent to the shards.
+        txCtx.HasUnflushedEffectsInBuffer = !request.FlushEffects;
         request.PerShardKeysSizeLimitBytes = Config->_CommitPerShardKeysSizeLimitBytes.Get().GetRef();
 
         txCtx.HasImmediateEffects = true;
@@ -2384,7 +2413,10 @@ public:
             request.AcquireLocksTxId = txCtx.LockHandle.GetLockId();
 
             if (!txCtx.CanDeferEffects()) {
-                request.FlushEffects = true;
+                // Read Committed waits for each writing phase to flush before starting the next phase.
+                // A read uses the same lock id to see those writes on the shards.
+                request.FlushEffects = txCtx.EffectiveIsolationLevel != NKqpProto::ISOLATION_LEVEL_READ_COMMITTED_RW
+                    || HasWrites(*tx);
             } else {
                 // When CanDeferEffects() is true, GetCurrentPhyTx() defers all
                 // effect-only txs (ResultsSize() == 0), so the remaining tx
@@ -3066,6 +3098,18 @@ public:
             QueryState->QueryStats.Executions.emplace_back();
             QueryState->QueryStats.Executions.back().Swap(executerResults.MutableStats());
         }
+        if (auto& subquery = ev->SubqueryStats) {
+            for (auto& execution : *subquery->MutableExecutions()) {
+                QueryState->QueryStats.Executions.emplace_back().Swap(&execution);
+            }
+            QueryState->CpuTime += TDuration::MicroSeconds(subquery->GetWorkerCpuTimeUs());
+            if (subquery->HasCompilation()) {
+                const auto& compilation = subquery->GetCompilation();
+                QueryState->CompileStats.FromCache &= compilation.GetFromCache();
+                QueryState->CompileStats.DurationUs += compilation.GetDurationUs();
+                QueryState->CompileStats.CpuTimeUs += compilation.GetCpuTimeUs();
+            }
+        }
 
         QueryState->QueryStats.LocksBrokenAsBreaker += ev->LocksBrokenAsBreaker;
         QueryState->QueryStats.LocksBrokenAsVictim += ev->LocksBrokenAsVictim;
@@ -3344,9 +3388,9 @@ public:
                 record->SetConsumedRu(ru);
             }
 
-            auto now = TInstant::Now();
-            auto queryDuration = now - QueryState->StartTime;
-            CollectSystemViewQueryStats(stats, queryDuration, QueryState->GetDatabase(), ru);
+            if (!QueryState->RequestEv->ParentReportsSysViewStats) {
+                CollectSystemViewQueryStats(stats, TInstant::Now() - QueryState->StartTime, QueryState->GetDatabase(), ru);
+            }
         }
     }
 
@@ -4619,7 +4663,7 @@ private:
     TActorId ExecuterId;
 
     std::shared_ptr<TKqpQueryState> QueryState;
-    std::shared_ptr<NWorkloadManager::IQueryClassifier> QueryClassifier;
+    NWorkloadManager::IQueryClassifierPtr QueryClassifier;
     std::unique_ptr<TKqpCleanupCtx> CleanupCtx;
     ui32 QueryId = 0;
     ui64 LastAcceptedWmAdmissionQueryId = 0;

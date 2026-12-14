@@ -54,6 +54,7 @@ TCommandBridge::TCommandBridge(bool allowEmptyDatabase)
     AddCommand(std::make_unique<TCommandBridgeTakedown>(allowEmptyDatabase));
     AddCommand(std::make_unique<TCommandBridgeJoinPile>(allowEmptyDatabase));
     AddCommand(std::make_unique<TCommandBridgeConvert>(allowEmptyDatabase));
+    AddCommand(std::make_unique<TCommandBridgeSetS3Keys>(allowEmptyDatabase));
     AddCommand(std::make_unique<TCommandBridgeProvisionPile>(allowEmptyDatabase));
     AddCommand(std::make_unique<TCommandBridgeDestroyPile>(allowEmptyDatabase));
     AddCommand(std::make_unique<TCommandBridgeRollback>(allowEmptyDatabase));
@@ -74,27 +75,28 @@ void TCommandBridgeSetDatabaseMode::Config(TConfig& config) {
     config.SetFreeArgsNum(1);
     SetFreeArgTitle(0, "<mode>", "bridged: enable bridge replication across all provisioned piles; "
         "data synchronization continues in the background.\n"
-        "ordinary: disable bridge replication; redundant copies are deleted in the background.");
+        "non-bridged (alias: ordinary): disable bridge replication; redundant copies are deleted in the background.");
     config.Opts->GetOpts().GetFreeArgSpec(0)
         .Completer(NLastGetopt::NComp::Choice({{"bridged", "Enable bridge replication"},
-                                             {"ordinary", "Disable bridge replication"}}));
+                                             {"non-bridged", "Disable bridge replication"},
+                                             {"ordinary", "Alias for non-bridged"}}));
     config.Opts->AddLongOption("database-path", "Absolute path of the database to change. "
             "The global --database option selects the connection database.")
         .Required().RequiredArgument("PATH").StoreResult(&DatabasePath);
-    config.Opts->AddLongOption("retain-pile", "With mode ordinary, keep data in this pile, which must already have synchronized copies. "
-            "By default, select copies automatically; they may be in different piles. Does not relocate existing ordinary data.")
+    config.Opts->AddLongOption("retain-pile", "With mode non-bridged, keep data in this pile, which must already have synchronized copies. "
+            "By default, select copies automatically; they may be in different piles. Does not relocate existing non-bridged data.")
         .RequiredArgument("PILE_NAME").StoreResult(&RetainPile);
 }
 
 void TCommandBridgeSetDatabaseMode::Parse(TConfig& config) {
     TYdbCommand::Parse(config);
     const auto mode = config.ParseResult->GetFreeArgs()[0];
-    if (mode != "bridged" && mode != "ordinary") {
-        throw TMisuseException() << "Invalid mode \"" << mode << "\". Use bridged or ordinary.";
+    if (mode != "bridged" && mode != "non-bridged" && mode != "ordinary") {
+        throw TMisuseException() << "Invalid mode \"" << mode << "\". Use bridged or non-bridged.";
     }
     Bridged = mode == "bridged";
     if (config.ParseResult->Has("retain-pile") && Bridged) {
-        throw TMisuseException() << "--retain-pile requires mode ordinary.";
+        throw TMisuseException() << "--retain-pile requires mode non-bridged.";
     }
 }
 
@@ -202,7 +204,7 @@ TCommandBridgeRollback::TCommandBridgeRollback(bool allowEmptyDatabase)
         "The report covers static and connected dynamic nodes.")
     , AllowEmptyDatabase(allowEmptyDatabase)
 {
-    CompletionDescription = "Roll a converted cluster back to ordinary mode";
+    CompletionDescription = "Roll a converted cluster back to non-bridged mode";
 }
 
 void TCommandBridgeRollback::Config(TConfig& config) {
@@ -210,7 +212,7 @@ void TCommandBridgeRollback::Config(TConfig& config) {
     config.AllowEmptyDatabase = AllowEmptyDatabase;
     config.SetFreeArgsNum(0);
     config.Opts->AddLongOption("skip-bsc-validation",
-            "Don't ask the storage controller whether it can make its groups ordinary ones first. Use it only when the "
+            "Don't ask the storage controller whether it can make its groups non-bridged ones first. Use it only when the "
             "storage controller can't start; it reports what blocks it then.")
         .StoreTrue(&SkipBscValidation);
 }
@@ -356,10 +358,10 @@ int TCommandBridgeTakedown::Run(TConfig& config) {
 
 TCommandBridgeJoinPile::TCommandBridgeJoinPile(bool allowEmptyDatabase)
     : TYdbCommand("join-pile", {"rejoin"}, "Join a provisioned pile or rejoin one after maintenance or recovery. "
-        "Starts synchronization in the background; use bridge list to check when the pile becomes SYNCHRONIZED.")
+        "Requests background synchronization. Use bridge list to check when the pile becomes SYNCHRONIZED.")
     , AllowEmptyDatabase(allowEmptyDatabase)
 {
-    CompletionDescription = "Join or rejoin a pile and start synchronization";
+    CompletionDescription = "Join or rejoin a pile and request synchronization";
 }
 
 void TCommandBridgeJoinPile::Config(TConfig& config) {
@@ -384,7 +386,7 @@ int TCommandBridgeJoinPile::Run(TConfig& config) {
     auto result = client.UpdateClusterState(updates, {}).GetValueSync();
     NStatusHelpers::ThrowOnErrorOrPrintIssues(result);
 
-    Cout << "Cluster state updated successfully." << Endl;
+    Cout << "Pile synchronization requested. Monitor progress with \"ydb admin cluster bridge list piles\"." << Endl;
 
     return EXIT_SUCCESS;
 }
@@ -421,13 +423,57 @@ int TCommandBridgeConvert::Run(TConfig& config) {
         .SkipStoragePoolConversion(SkipStoragePoolConversion)).GetValueSync();
     NStatusHelpers::ThrowOnErrorOrPrintIssues(result);
 
-    Cout << "Cluster converted to bridge mode successfully." << Endl;
+    Cout << "Cluster conversion started. Monitor progress with \"ydb admin cluster bridge list piles\"." << Endl;
 
     return EXIT_SUCCESS;
 }
 
+TCommandBridgeSetS3Keys::TCommandBridgeSetS3Keys(bool allowEmptyDatabase)
+    : TYdbCommand("set-s3-keys", {}, "Install or rotate the S3 credentials for a backup pile. "
+        "After acceptance, follow member revisions with admin cluster bridge list groups --pile <pile> --detailed.")
+    , AllowEmptyDatabase(allowEmptyDatabase)
+{}
+
+void TCommandBridgeSetS3Keys::Config(TConfig& config) {
+    TYdbCommand::Config(config);
+    config.AllowEmptyDatabase = AllowEmptyDatabase;
+    config.SetFreeArgsNum(0);
+    config.Opts->AddLongOption("pile", "Name of the backup pile.")
+        .Required().RequiredArgument("PILE_NAME").StoreResult(&Pile);
+    config.Opts->AddLongOption("from-stdin", "Read a JSON object with access_key and secret_key from standard input. "
+        "Requires the global -y (--assume-yes) option.")
+        .Required().NoArgument();
+}
+
+bool TCommandBridgeSetS3Keys::Prompt(TConfig& config) {
+    if (!config.AssumeYes) {
+        ythrow TMisuseException() << "--from-stdin requires the global -y (--assume-yes) option.";
+    }
+    return true;
+}
+
+int TCommandBridgeSetS3Keys::Run(TConfig& config) {
+    if (IsStdinInteractive()) {
+        ythrow TMisuseException() << "Redirect a credential file or pipe to --from-stdin.";
+    }
+    NJson::TJsonValue keys;
+    if (!NJson::ReadJsonTree(&Cin, &keys) || !keys.IsMap() || keys.GetMapSafe().size() != 2 ||
+            !keys["access_key"].IsString() || keys["access_key"].GetString().empty() ||
+            !keys["secret_key"].IsString() || keys["secret_key"].GetString().empty()) {
+        ythrow TMisuseException() << "Expected a JSON object with nonempty access_key and secret_key strings on standard input.";
+    }
+
+    auto driver = CreateDriver(config);
+    NBridge::TBridgeClient client(driver);
+    const auto result = client.SetBackupCredentials(Pile,
+        keys["access_key"].GetString(), keys["secret_key"].GetString()).GetValueSync();
+    NStatusHelpers::ThrowOnErrorOrPrintIssues(result);
+    Cout << "Backup pile credentials updated." << Endl;
+    return EXIT_SUCCESS;
+}
+
 TCommandBridgeProvisionPile::TCommandBridgeProvisionPile(bool allowEmptyDatabase)
-    : TYdbCommand("provision-pile", {}, "Prepare storage in an INACTIVE pile listed in the bridge config with its hosts, "
+    : TYdbCommand("provision-pile", {}, "Prepare storage in a NOT_PROVISIONED pile listed in the bridge config with its hosts, "
         "then set it to DISCONNECTED. Run join-pile to start synchronization.")
     , AllowEmptyDatabase(allowEmptyDatabase)
 {
@@ -458,7 +504,7 @@ int TCommandBridgeProvisionPile::Run(TConfig& config) {
 }
 
 TCommandBridgeDestroyPile::TCommandBridgeDestroyPile(bool allowEmptyDatabase)
-    : TYdbCommand("destroy-pile", {}, "Delete storage-group parts and data in a DISCONNECTED pile, then set it to INACTIVE. "
+    : TYdbCommand("destroy-pile", {}, "Delete storage-group parts and data in a DISCONNECTED pile, then set it to NOT_PROVISIONED. "
         "This cannot be undone. Waits for removal to complete; afterwards, the pile and its hosts can be removed from the bridge config.")
     , AllowEmptyDatabase(allowEmptyDatabase)
 {
@@ -495,7 +541,7 @@ int TCommandBridgeDestroyPile::Run(TConfig& config) {
     auto result = client.RemovePile(Pile).GetValueSync();
     NStatusHelpers::ThrowOnErrorOrPrintIssues(result);
 
-    Cout << "Pile destroyed successfully, it is INACTIVE now." << Endl;
+    Cout << "Pile destroyed successfully, it is NOT_PROVISIONED now." << Endl;
 
     return EXIT_SUCCESS;
 }

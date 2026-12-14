@@ -10,6 +10,7 @@
 #include <ydb/core/kqp/opt/physical/predicate_collector.h>
 #include <ydb/core/kqp/ut/olap/combinatory/variator.h>
 #include <ydb/core/kqp/ut/common/columnshard.h>
+#include <ydb/core/kqp/ut/rbo/effects/kqp_effects_helpers.h>
 #include <ydb/core/testlib/common_helper.h>
 #include <ydb/core/tx/columnshard/hooks/testing/controller.h>
 #include <ydb/core/tx/columnshard/test_helper/test_combinator.h>
@@ -868,9 +869,11 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
         }
     }
 
-    Y_UNIT_TEST(PKDescScan) {
+    Y_UNIT_TEST_TWIN(PKDescScan, NewRbo) {
         auto settings = TKikimrSettings()
             .SetWithSampleTables(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         TKikimrRunner kikimr(settings);
 
         TStreamExecScanQuerySettings scanSettings;
@@ -895,6 +898,30 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
             SELECT `timestamp` FROM `/Root/olapStore/olapTable` LIMIT 4;
         )");
 
+        auto checkRboRead = [&](const NJson::TJsonValue& plan, const TString& ast, TStringBuf direction) {
+            const auto read = GetRboOlapRead(plan, "/Root/olapStore/olapTable");
+            UNIT_ASSERT_VALUES_EQUAL(read["Limit"].GetStringSafe(), "4");
+            UNIT_ASSERT_VALUES_EQUAL(read["ReadColumns"].GetArraySafe().size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(read["ReadColumns"][0].GetStringSafe(), "timestamp");
+            const TOlapPhysicalPlan physical(ast);
+            physical.CheckItemsLimit(4);
+            if (!direction.empty()) {
+                UNIT_ASSERT_VALUES_EQUAL(read["SortDirection"].GetStringSafe(), direction);
+                UNIT_ASSERT(physical.HasSetting("Sorted"));
+                UNIT_ASSERT_VALUES_EQUAL(physical.HasSetting("Reverse"), direction == "desc");
+                const auto sort = FindPlanNodeByKv(plan["Plan"], "Name", "TopSort");
+                UNIT_ASSERT_C(sort.IsDefined(), plan);
+                UNIT_ASSERT_VALUES_EQUAL(sort["Limit"].GetStringSafe(), "4");
+                UNIT_ASSERT_VALUES_EQUAL(sort["TopSortBy"].GetArraySafe().size(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(sort["TopSortBy"][0]["Column"].GetStringSafe(),
+                    "/Root/olapStore/olapTable.timestamp");
+                UNIT_ASSERT_VALUES_EQUAL(sort["TopSortBy"][0]["Ascending"].GetBooleanSafe(), direction == "asc");
+            }
+            const auto limit = FindPlanNodeByKv(plan["Plan"], "Name", "Limit");
+            UNIT_ASSERT_C(limit.IsDefined(), plan);
+            UNIT_ASSERT_VALUES_EQUAL(limit["Limit"].GetStringSafe(), "4");
+        };
+
         NJson::TJsonValue plan, node, reverse, limit, pushedLimit;
         {
             auto it = tableClient.StreamExecuteScanQuery(selectQuerySortAsc, scanSettings).GetValueSync();
@@ -905,14 +932,18 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
             Cerr << result.QueryStats->query_plan() << Endl;
             Cerr << result.QueryStats->query_ast() << Endl;
 
-            node = FindPlanNodeByKv(plan, "Node Type", "TopSort-TableFullScan");
-            UNIT_ASSERT(node.IsDefined());
-            reverse = FindPlanNodeByKv(node, "Reverse", "false");
-            UNIT_ASSERT(reverse.IsDefined());
-            pushedLimit = FindPlanNodeByKv(node, "ReadLimit", "4");
-            UNIT_ASSERT(pushedLimit.IsDefined());
-            limit = FindPlanNodeByKv(node, "Limit", "4");
-            UNIT_ASSERT(limit.IsDefined());
+            if (NewRbo) {
+                checkRboRead(plan, TString(result.QueryStats->query_ast()), "asc");
+            } else {
+                node = FindPlanNodeByKv(plan, "Node Type", "TopSort-TableFullScan");
+                UNIT_ASSERT(node.IsDefined());
+                reverse = FindPlanNodeByKv(node, "Reverse", "false");
+                UNIT_ASSERT(reverse.IsDefined());
+                pushedLimit = FindPlanNodeByKv(node, "ReadLimit", "4");
+                UNIT_ASSERT(pushedLimit.IsDefined());
+                limit = FindPlanNodeByKv(node, "Limit", "4");
+                UNIT_ASSERT(limit.IsDefined());
+            }
         }
 
         {
@@ -926,14 +957,18 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
             Cerr << result.QueryStats->query_plan() << Endl;
             Cerr << result.QueryStats->query_ast() << Endl;
 
-            node = FindPlanNodeByKv(plan, "Node Type", "TopSort-TableFullScan");
-            UNIT_ASSERT(node.IsDefined());
-            reverse = FindPlanNodeByKv(node, "Reverse", "true");
-            UNIT_ASSERT(reverse.IsDefined());
-            limit = FindPlanNodeByKv(node, "Limit", "4");
-            UNIT_ASSERT(limit.IsDefined());
-            pushedLimit = FindPlanNodeByKv(node, "ReadLimit", "4");
-            UNIT_ASSERT(pushedLimit.IsDefined());
+            if (NewRbo) {
+                checkRboRead(plan, TString(result.QueryStats->query_ast()), "desc");
+            } else {
+                node = FindPlanNodeByKv(plan, "Node Type", "TopSort-TableFullScan");
+                UNIT_ASSERT(node.IsDefined());
+                reverse = FindPlanNodeByKv(node, "Reverse", "true");
+                UNIT_ASSERT(reverse.IsDefined());
+                limit = FindPlanNodeByKv(node, "Limit", "4");
+                UNIT_ASSERT(limit.IsDefined());
+                pushedLimit = FindPlanNodeByKv(node, "ReadLimit", "4");
+                UNIT_ASSERT(pushedLimit.IsDefined());
+            }
         }
 
         {
@@ -947,12 +982,16 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
             Cerr << result.QueryStats->query_plan() << Endl;
             Cerr << result.QueryStats->query_ast() << Endl;
 
-            node = FindPlanNodeByKv(plan, "Node Type", "Limit-TableFullScan");
-            UNIT_ASSERT(node.IsDefined());
-            limit = FindPlanNodeByKv(node, "Limit", "4");
-            UNIT_ASSERT(limit.IsDefined());
-            pushedLimit = FindPlanNodeByKv(node, "ReadLimit", "4");
-            UNIT_ASSERT(pushedLimit.IsDefined());
+            if (NewRbo) {
+                checkRboRead(plan, TString(result.QueryStats->query_ast()), "");
+            } else {
+                node = FindPlanNodeByKv(plan, "Node Type", "Limit-TableFullScan");
+                UNIT_ASSERT(node.IsDefined());
+                limit = FindPlanNodeByKv(node, "Limit", "4");
+                UNIT_ASSERT(limit.IsDefined());
+                pushedLimit = FindPlanNodeByKv(node, "ReadLimit", "4");
+                UNIT_ASSERT(pushedLimit.IsDefined());
+            }
         }
 
         // Run actual request in case explain did not execute anything
@@ -1437,9 +1476,11 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
                           TStringBuilder() << "NarrowMap was removed. Query: " << pushQuery);
         }
     }
-    Y_UNIT_TEST(PredicatePushdown_DifferentLvlOfFilters) {
+    Y_UNIT_TEST_TWIN(PredicatePushdown_DifferentLvlOfFilters, NewRbo) {
         auto settings = TKikimrSettings()
             .SetWithSampleTables(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         TKikimrRunner kikimr(settings);
 
         TStreamExecScanQuerySettings scanSettings;
@@ -1471,15 +1512,31 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
             NJson::TJsonValue plan;
             NJson::ReadJsonTree(*result.PlanJson, &plan, true);
 
-            auto readNode = FindPlanNodeByKv(plan, "Node Type", filter.second);
-            UNIT_ASSERT(readNode.IsDefined());
+            if (NewRbo) {
+                const auto read = GetRboOlapRead(plan, "/Root/olapStore/olapTable");
+                const TString predicate(read["Predicate"].GetStringSafe());
+                UNIT_ASSERT_C(predicate.Contains("level") && predicate.Contains("uid"), plan);
+                const TOlapPhysicalPlan physical(TString(result.QueryStats->query_ast()));
+                const auto pushed = physical.FindInProcess("KqpOlapFilter");
+                UNIT_ASSERT_C(pushed, result.QueryStats->query_ast());
+                const auto level = NYql::FindNode(pushed, [](const NYql::TExprNode::TPtr& node) {
+                    return node->IsAtom("level");
+                });
+                const auto uid = NYql::FindNode(pushed, [](const NYql::TExprNode::TPtr& node) {
+                    return node->IsAtom("uid");
+                });
+                UNIT_ASSERT_C(level && uid, result.QueryStats->query_ast());
+            } else {
+                auto readNode = FindPlanNodeByKv(plan, "Node Type", filter.second);
+                UNIT_ASSERT(readNode.IsDefined());
 
-            auto& operators = readNode.GetMapSafe().at("Operators").GetArraySafe();
-            for (auto& op : operators) {
-                if (op.GetMapSafe().at("Name") == "TableFullScan") {
-                    UNIT_ASSERT(op.GetMapSafe().at("SsaProgram").IsDefined());
-                    const auto ssa = op.GetMapSafe().at("SsaProgram").GetStringRobust();
-                    UNIT_ASSERT(ssa.Contains(R"("Filter":{)"));
+                auto& operators = readNode.GetMapSafe().at("Operators").GetArraySafe();
+                for (auto& op : operators) {
+                    if (op.GetMapSafe().at("Name") == "TableFullScan") {
+                        UNIT_ASSERT(op.GetMapSafe().at("SsaProgram").IsDefined());
+                        const auto ssa = op.GetMapSafe().at("SsaProgram").GetStringRobust();
+                        UNIT_ASSERT(ssa.Contains(R"("Filter":{)"));
+                    }
                 }
             }
         }
@@ -1508,8 +1565,9 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
                         TStringBuilder() << "Predicate wasn't pushed down. Query: " << query);
     }
 
-    Y_UNIT_TEST(PatternHint_ComplexLike) {
+    Y_UNIT_TEST_TWIN(PatternHint_ComplexLike, NewRbo) {
         auto settings = TKikimrSettings().SetWithSampleTables(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
         TKikimrRunner kikimr(settings);
 
         auto tableClient = kikimr.GetTableClient();
@@ -1543,99 +1601,81 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
         CompareYson(run(R"(SELECT id FROM `/Root/likeHint` WHERE message ILIKE '%AAA%bbb%' ORDER BY id)"), "[[1]]");
         CompareYson(run(R"(SELECT id FROM `/Root/likeHint` WHERE message NOT LIKE '%aaa%bbb%' ORDER BY id)"), "[[2];[3]]");
 
-        auto ssaOf = [&](const TString& query, const TParams* params = nullptr) {
+        auto checkHint = [&](const TString& query, bool expectHint, bool caseSensitive = true,
+                             const TString& pattern = "%aaa%bbb%", const TString& escape = "",
+                             const TParams* params = nullptr, bool expectPushdown = true) {
             TStreamExecScanQuerySettings scanSettings;
             scanSettings.Explain(true);
             auto it = params
                 ? tableClient.StreamExecuteScanQuery(query, *params, scanSettings).GetValueSync()
                 : tableClient.StreamExecuteScanQuery(query, scanSettings).GetValueSync();
             UNIT_ASSERT_C(it.IsSuccess(), it.GetIssues().ToString());
-            auto result = CollectStreamResult(it);
+            const auto result = CollectStreamResult(it);
             NJson::TJsonValue plan;
             UNIT_ASSERT(NJson::ReadJsonTree(*result.PlanJson, &plan, true));
-            TString ssa;
-            std::function<void(const NJson::TJsonValue&)> walk = [&](const NJson::TJsonValue& node) {
-                if (node.IsMap()) {
-                    for (const auto& [key, value] : node.GetMapSafe()) {
-                        if (key == "SsaProgram") {
-                            ssa += value.GetStringRobust();
-                        }
-                        walk(value);
-                    }
-                } else if (node.IsArray()) {
-                    for (const auto& value : node.GetArraySafe()) {
-                        walk(value);
-                    }
+            if (NewRbo) {
+                GetRboOlapRead(plan, "/Root/likeHint");
+                const TOlapPhysicalPlan physical(TString(result.QueryStats->query_ast()));
+                UNIT_ASSERT_VALUES_EQUAL_C(bool(physical.FindInProcess("KqpOlapFilter")), expectPushdown, query);
+                UNIT_ASSERT_VALUES_EQUAL_C(bool(physical.FindInProcess("KqpOlapApply")), expectPushdown, query);
+                if (!expectPushdown) {
+                    UNIT_ASSERT_C(FindPlanNodeByKv(plan["Plan"], "Name", "Filter").IsDefined(), plan);
                 }
-            };
-            walk(plan);
-            return ssa;
+                const auto hints = NYql::FindNodes(physical.GetRead().Process().Ptr(), [](const NYql::TExprNode::TPtr& node) {
+                    return node->IsCallable("KqpOlapApply") && node->ChildrenSize() == 4
+                        && node->Child(3)->ChildrenSize() != 0;
+                });
+                UNIT_ASSERT_VALUES_EQUAL_C(hints.size(), expectHint ? 1 : 0, query << "\n" << result.QueryStats->query_ast());
+                if (expectHint) {
+                    const auto hint = NYql::NNodes::TKqpOlapApply(hints.front()).LikeHint().Cast();
+                    UNIT_ASSERT_VALUES_EQUAL(hint.Size(), 4);
+                    UNIT_ASSERT_VALUES_EQUAL(hint.Item(0).Ref().Content(), "0");
+                    UNIT_ASSERT_VALUES_EQUAL(hint.Item(1).Ref().Content(), pattern);
+                    UNIT_ASSERT_VALUES_EQUAL(hint.Item(2).Ref().Content(), escape);
+                    UNIT_ASSERT_VALUES_EQUAL(hint.Item(3).Ref().Content(), caseSensitive ? "true" : "false");
+                }
+            } else {
+                TString ssa;
+                for (const auto& node : FindPlanNodes(plan, "SsaProgram")) {
+                    ssa += node.GetStringRobust();
+                }
+                UNIT_ASSERT_C(!ssa.empty(), *result.PlanJson);
+                UNIT_ASSERT_VALUES_EQUAL_C(ssa.Contains("PatternHint"), expectHint, query << "\n" << ssa);
+                if (expectHint) {
+                    const TString value = caseSensitive ? "true" : "false";
+                    UNIT_ASSERT_C(ssa.Contains("\"CaseSensitive\":" + value)
+                        || ssa.Contains("\"CaseSensitive\": " + value), ssa);
+                }
+            }
         };
 
-        const auto like = ssaOf(R"(SELECT id FROM `/Root/likeHint` WHERE message LIKE '%aaa%bbb%')");
-        UNIT_ASSERT_C(like.Contains("PatternHint"), like);
-        UNIT_ASSERT_C(like.Contains("\"CaseSensitive\":true") || like.Contains("\"CaseSensitive\": true"), like);
-        const auto ilike = ssaOf(R"(SELECT id FROM `/Root/likeHint` WHERE message ILIKE '%aaa%bbb%')");
-        UNIT_ASSERT_C(ilike.Contains("PatternHint"), ilike);
-        UNIT_ASSERT_C(ilike.Contains("\"CaseSensitive\":false") || ilike.Contains("\"CaseSensitive\": false"), ilike);
-        const auto negated = ssaOf(R"(SELECT id FROM `/Root/likeHint` WHERE message NOT LIKE '%aaa%bbb%')");
-        UNIT_ASSERT_C(!negated.Contains("PatternHint"), negated);
+        checkHint(R"(SELECT id FROM `/Root/likeHint` WHERE message LIKE '%aaa%bbb%')", true);
+        checkHint(R"(SELECT id FROM `/Root/likeHint` WHERE message ILIKE '%aaa%bbb%')", true, false);
+        checkHint(R"(SELECT id FROM `/Root/likeHint` WHERE message NOT LIKE '%aaa%bbb%')", false);
         // OR is one KqpOlapApply. A hint on that kernel would be wrong: true does not
         // imply either pattern. Each branch would need its own apply before it can carry a hint.
-        const auto disjunction = ssaOf(R"(SELECT id FROM `/Root/likeHint` WHERE message LIKE '%aaa%bbb%' OR message LIKE '%ccc%ddd%')");
-        UNIT_ASSERT_C(!disjunction.Contains("PatternHint"), disjunction);
-        const auto escaped = ssaOf(R"(SELECT id FROM `/Root/likeHint` WHERE message LIKE '%x#_%y%' ESCAPE '#')");
-        UNIT_ASSERT_C(escaped.Contains("PatternHint"), escaped);
+        checkHint(R"(SELECT id FROM `/Root/likeHint` WHERE message LIKE '%aaa%bbb%' OR message LIKE '%ccc%ddd%')", false);
+        checkHint(R"(SELECT id FROM `/Root/likeHint` WHERE message LIKE '%x#_%y%' ESCAPE '#')", true, true, "%x#_%y%", "#");
         const auto params = tableClient.GetParamsBuilder().AddParam("$p").String("%aaa%bbb%").Build().Build();
-        const auto parameterized = ssaOf(R"(DECLARE $p AS String; SELECT id FROM `/Root/likeHint` WHERE message LIKE $p)", &params);
-        UNIT_ASSERT_C(!parameterized.Contains("PatternHint"), parameterized);
+        checkHint(R"(DECLARE $p AS String; SELECT id FROM `/Root/likeHint` WHERE message LIKE $p)", false, true, "", "", &params);
 
         // Literal=true matches the pattern text, not the LIKE. A hint must not be attached.
-        TStreamExecScanQuerySettings literalSettings;
-        literalSettings.Explain(true);
-        auto literalIt = tableClient.StreamExecuteScanQuery(R"(
+        checkHint(R"(
             $pattern = Udf(Re2::PatternFromLike)("aaa%bbb");
             SELECT id FROM `/Root/likeHint`
             WHERE Re2::Match($pattern, Re2::Options(true AS CaseSensitive, true AS Literal))(message);
-        )", literalSettings).GetValueSync();
-        UNIT_ASSERT_C(literalIt.IsSuccess(), literalIt.GetIssues().ToString());
-        const auto literal = CollectStreamResult(literalIt);
-        UNIT_ASSERT_C(literal.Ast && literal.Ast->Contains("KqpOlapApply"), literal.Ast.GetOrElse(""));
-        TString literalSsa;
-        if (literal.PlanJson) {
-            NJson::TJsonValue literalPlan;
-            UNIT_ASSERT(NJson::ReadJsonTree(*literal.PlanJson, &literalPlan, true));
-            std::function<void(const NJson::TJsonValue&)> walkLiteral = [&](const NJson::TJsonValue& node) {
-                if (node.IsMap()) {
-                    for (const auto& [key, value] : node.GetMapSafe()) {
-                        if (key == "SsaProgram") {
-                            literalSsa += value.GetStringRobust();
-                        }
-                        walkLiteral(value);
-                    }
-                } else if (node.IsArray()) {
-                    for (const auto& value : node.GetArraySafe()) {
-                        walkLiteral(value);
-                    }
-                }
-            };
-            walkLiteral(literalPlan);
-        }
-        UNIT_ASSERT_C(!literalSsa.Contains("PatternHint"), literalSsa);
+        )", false);
 
-        const auto regexp = ssaOf(R"(SELECT id FROM `/Root/likeHint` WHERE message REGEXP 'aaa.*bbb')");
-        UNIT_ASSERT_C(!regexp.Contains("PatternHint"), regexp);
+        // NewRBO keeps REGEXP as a residual filter; it must not acquire a scan hint.
+        checkHint(R"(SELECT id FROM `/Root/likeHint` WHERE message REGEXP 'aaa.*bbb')", false, true, "", "", nullptr, false);
         // LIKE is a plain Bool (false for NULL), so YQL folds COALESCE(match, true) to the bare match,
         // which keeps its hint. If LIKE ever becomes optional, the COALESCE reaches the parser and gets no hint.
-        const auto coalesceTrue = ssaOf(R"(SELECT id FROM `/Root/likeHint` WHERE COALESCE(message LIKE '%aaa%bbb%', true))");
-        UNIT_ASSERT_C(coalesceTrue.Contains("PatternHint"), coalesceTrue);
+        checkHint(R"(SELECT id FROM `/Root/likeHint` WHERE COALESCE(message LIKE '%aaa%bbb%', true))", true);
         // The matched argument must be a column. A concatenation or a cast from a non-string type is not.
-        const auto concatenated = ssaOf(R"(SELECT id FROM `/Root/likeHint` WHERE (message || 'x') LIKE '%aaa%bbb%')");
-        UNIT_ASSERT_C(!concatenated.Contains("PatternHint"), concatenated);
-        const auto castFromInt = ssaOf(R"(SELECT id FROM `/Root/likeHint` WHERE CAST(id AS String) LIKE '%aaa%bbb%')");
-        UNIT_ASSERT_C(!castFromInt.Contains("PatternHint"), castFromInt);
+        checkHint(R"(SELECT id FROM `/Root/likeHint` WHERE (message || 'x') LIKE '%aaa%bbb%')", false);
+        checkHint(R"(SELECT id FROM `/Root/likeHint` WHERE CAST(id AS String) LIKE '%aaa%bbb%')", false);
         // Positional Re2::Options with only CaseSensitive (10th argument) set still gets a hint.
-        const auto positionalCase = ssaOf(R"(
+        checkHint(R"(
             $pattern = Udf(Re2::PatternFromLike)("aaa%bbb");
             SELECT id FROM `/Root/likeHint`
             WHERE Re2::Match($pattern, Re2::Options(
@@ -1643,38 +1683,10 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
                 CAST(NULL AS Uint64?), CAST(NULL AS Bool?), CAST(NULL AS Bool?), CAST(NULL AS Bool?),
                 CAST(NULL AS Bool?), true
             ))(message);
-        )");
-        UNIT_ASSERT_C(positionalCase.Contains("PatternHint"), positionalCase);
-        UNIT_ASSERT_C(positionalCase.Contains("\"CaseSensitive\":true") || positionalCase.Contains("\"CaseSensitive\": true"), positionalCase);
+        )", true, true, "aaa%bbb");
 
         auto explainNoHint = [&](const TString& query, const TParams& params) {
-            TStreamExecScanQuerySettings settings;
-            settings.Explain(true);
-            auto it = tableClient.StreamExecuteScanQuery(query, params, settings).GetValueSync();
-            UNIT_ASSERT_C(it.IsSuccess(), it.GetIssues().ToString());
-            const auto collected = CollectStreamResult(it);
-            UNIT_ASSERT_C(collected.Ast && collected.Ast->Contains("KqpOlapApply"), collected.Ast.GetOrElse(""));
-            TString program;
-            if (collected.PlanJson) {
-                NJson::TJsonValue plan;
-                UNIT_ASSERT(NJson::ReadJsonTree(*collected.PlanJson, &plan, true));
-                std::function<void(const NJson::TJsonValue&)> walk = [&](const NJson::TJsonValue& node) {
-                    if (node.IsMap()) {
-                        for (const auto& [key, value] : node.GetMapSafe()) {
-                            if (key == "SsaProgram") {
-                                program += value.GetStringRobust();
-                            }
-                            walk(value);
-                        }
-                    } else if (node.IsArray()) {
-                        for (const auto& value : node.GetArraySafe()) {
-                            walk(value);
-                        }
-                    }
-                };
-                walk(plan);
-            }
-            UNIT_ASSERT_C(!program.Contains("PatternHint"), program);
+            checkHint(query, false, true, "", "", &params);
         };
         const auto literalParam = tableClient.GetParamsBuilder().AddParam("$literal").Bool(true).Build().Build();
         explainNoHint(R"(
@@ -1902,9 +1914,10 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
         }
     }
 
-    Y_UNIT_TEST(PredicatePushdown_FastAsciiContainsIgnoreCase) {
+    Y_UNIT_TEST_TWIN(PredicatePushdown_FastAsciiContainsIgnoreCase, NewRbo) {
         auto settings = TKikimrSettings().SetWithSampleTables(false);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableOlapSink(true);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
         TKikimrRunner kikimr(settings);
 
         {
@@ -1990,8 +2003,24 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
                 }
                 const auto& expectedKernel = expectFastKernel ? fastContainsIgnoreCaseKernel : stringContainsIgnoreCaseKernel;
                 const auto plan = res.GetStats()->GetPlan();
-                UNIT_ASSERT_C(plan->find(Sprintf("Udf(%s)(", expectedKernel.c_str())) != std::string::npos,
-                    TStringBuilder() << "UDF filter is not formatted. Query: " << query << " Plan: " << *plan);
+                if (NewRbo) {
+                    NJson::TJsonValue json;
+                    UNIT_ASSERT(NJson::ReadJsonTree(*plan, &json, true));
+                    const auto read = GetRboOlapRead(json, "/Root/foo");
+                    UNIT_ASSERT_C(!read["Predicate"].GetStringSafe().empty(), *plan);
+                    const TOlapPhysicalPlan physical{TString(*ast)};
+                    const auto filter = physical.FindInProcess("KqpOlapFilter");
+                    UNIT_ASSERT_C(filter, *ast);
+                    const auto udf = NYql::FindNode(filter, [&](const NYql::TExprNode::TPtr& node) {
+                        return node->IsCallable("KqpOlapUdf")
+                            && NYql::NNodes::TKqpOlapUdf(node).KernelName().Value() == expectedKernel;
+                    });
+                    UNIT_ASSERT_C(udf, *ast);
+                    UNIT_ASSERT_C(!physical.FindInProcess("KqpOlapApply"), *ast);
+                } else {
+                    UNIT_ASSERT_C(plan->find(Sprintf("Udf(%s)(", expectedKernel.c_str())) != std::string::npos,
+                        TStringBuilder() << "UDF filter is not formatted. Query: " << query << " Plan: " << *plan);
+                }
                 CompareYson(FormatResultSetYson(res.GetResultSet(0)), expectedResults[i]);
             }
         };
@@ -2274,6 +2303,8 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
 
      Y_UNIT_TEST(DisableBlocksOnColumnsLimit) {
         auto settings = TKikimrSettings().SetWithSampleTables(false);
+        // BlockAsStruct is a legacy representation; ut/rbo/olap covers NewRBO block channels.
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
         // Columns limit 2 for tests.
         settings.AppConfig.MutableTableServiceConfig()->SetDisableOlapBlocksOnColumnsLimit(2);
         TKikimrRunner kikimr(settings);
@@ -2730,6 +2761,228 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
             auto ast = *result.GetStats()->GetAst();
             UNIT_ASSERT_C(ast.find("KqpOlapProjections") == std::string::npos, TStringBuilder() << "Projections pushed down. Query: " << query);
             UNIT_ASSERT_C(ast.find("KqpOlapProjection") == std::string::npos, TStringBuilder() << "Projection pushed down. Query: " << query);
+        }
+    }
+
+    // LIMIT must reach the OLAP read through the rename FlatMap that projection push leaves behind,
+    // so JSON_VALUE stays a subcolumn in the shard and is not parsed as JsonDocument in compute.
+    Y_UNIT_TEST_TWIN(LimitThroughOlapProjection, NewRbo) {
+        auto settings = TKikimrSettings()
+            .SetWithSampleTables(false);
+        // Populate the fixture with the old optimizer in both twins.
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        TKikimrRunner kikimr(settings);
+
+        auto tableClient = kikimr.GetTableClient();
+        auto session = tableClient.CreateSession().GetValueSync().GetSession();
+
+        auto queryClient = kikimr.GetQueryClient();
+        auto result = queryClient.GetSession().GetValueSync();
+        NStatusHelpers::ThrowOnError(result);
+        auto session2 = result.GetSession();
+
+        auto res = session.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/LimitProj` (
+                a Int64 NOT NULL,
+                name Utf8,
+                jsonDoc JsonDocument,
+                primary key(a)
+            )
+            PARTITION BY HASH(a)
+            WITH (STORE = COLUMN, PARTITION_COUNT = 1);
+        )").GetValueSync();
+        UNIT_ASSERT_C(res.IsSuccess(), res.GetIssues().ToString());
+
+        auto insertRes = session2.ExecuteQuery(R"(
+            INSERT INTO `/Root/LimitProj` (a, name, jsonDoc) VALUES
+                (1, 'foo', JsonDocument('{"file":"aa","name":"red"}'));
+            INSERT INTO `/Root/LimitProj` (a, name, jsonDoc) VALUES
+                (2, 'foo', JsonDocument('{"file":"aa","name":"blue"}'));
+            INSERT INTO `/Root/LimitProj` (a, name, jsonDoc) VALUES
+                (3, 'foo', JsonDocument('{"file":"bb","name":"green"}'));
+            INSERT INTO `/Root/LimitProj` (a, name, jsonDoc) VALUES
+                (4, 'bar', JsonDocument('{"file":"aa","name":"gold"}'));
+        )", NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(insertRes.IsSuccess(), insertRes.GetIssues().ToString());
+
+        if (NewRbo) {
+            EnableNewRbo(kikimr);
+            auto newSession = queryClient.GetSession().GetValueSync();
+            NStatusHelpers::ThrowOnError(newSession);
+            session2 = newSession.GetSession();
+        }
+
+        auto assertItemsLimit = [](const TString& ast, ui64 limit) {
+            constexpr TStringBuf itemsLimitKey = "\"ItemsLimit\"";
+            const size_t keyPos = TStringBuf(ast).find(itemsLimitKey);
+            UNIT_ASSERT_C(keyPos != TString::npos, ast);
+
+            const TString inlineBinding1 = TStringBuilder() << "\"ItemsLimit\" (Uint64 '" << limit << "')";
+            const TString inlineBinding2 = TStringBuilder() << "\"ItemsLimit\" (Uint64 '\"" << limit << "\")";
+            if (ast.find(inlineBinding1, keyPos) != TString::npos || ast.find(inlineBinding2, keyPos) != TString::npos) {
+                return;
+            }
+
+            size_t p = keyPos + itemsLimitKey.size();
+            while (p < ast.size() && (ast[p] == ' ' || ast[p] == '\t' || ast[p] == '\n')) {
+                ++p;
+            }
+            UNIT_ASSERT_C(p < ast.size() && ast[p] == '$', ast);
+            ++p;
+            TString var = "$";
+            while (p < ast.size() && ast[p] >= '0' && ast[p] <= '9') {
+                var.push_back(ast[p]);
+                ++p;
+            }
+            const TString letBinding = TStringBuilder() << "(let " << var << " (Uint64 '" << limit << "))";
+            UNIT_ASSERT_C(ast.find(letBinding) != TString::npos, ast);
+        };
+
+        auto checkRboRead = [](const TString& planJson, const TString& ast, TMaybe<ui64> limit,
+            bool expectProjection, bool expectFilter) {
+            NJson::TJsonValue plan;
+            NJson::ReadJsonTree(planJson, &plan, true);
+            const auto read = GetRboOlapRead(plan, "/Root/LimitProj");
+            const TOlapPhysicalPlan physical(ast);
+            if (limit) {
+                UNIT_ASSERT_VALUES_EQUAL(read["Limit"].GetStringSafe(), ToString(*limit));
+                // New RBO folds literal OFFSET + LIMIT into the number of rows to read.
+                physical.CheckItemsLimit(*limit);
+                UNIT_ASSERT(physical.HasSetting("Sequential"));
+            } else {
+                UNIT_ASSERT_C(!read.Has("Limit"), plan);
+                UNIT_ASSERT(!physical.HasSetting("ItemsLimit"));
+            }
+            if (expectProjection) {
+                UNIT_ASSERT_C(physical.FindInProcess("KqpOlapProjection"), ast);
+                UNIT_ASSERT_C(ast.find("Json2.JsonDocumentSqlValueConvertToUtf8") == TString::npos, ast);
+            }
+            if (expectFilter) {
+                UNIT_ASSERT_C(physical.FindInProcess("KqpOlapFilter"), ast);
+            }
+        };
+
+        // ItemsLimit makes the shard stop early, so row order is not the primary-key order.
+        auto check = [&](const TString& query, const TString& expectedRows, TMaybe<ui64> limit, bool expectProjection,
+            bool offsetEitherMatch) {
+            auto explained = session2.ExecuteQuery(
+                query, NYdb::NQuery::TTxControl::NoTx(),
+                NYdb::NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).ExtractValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(explained.GetStatus(), EStatus::SUCCESS, explained.GetIssues().ToString());
+            const TString ast(*explained.GetStats()->GetAst());
+
+            if (NewRbo) {
+                checkRboRead(TString(*explained.GetStats()->GetPlan()), ast, limit, expectProjection, expectProjection);
+            } else if (limit) {
+                // OFFSET + LIMIT is precomputed (AggrAdd, with an overflow guard), not a folded Uint64.
+                if (offsetEitherMatch) {
+                    UNIT_ASSERT_C(ast.find("ItemsLimit") != TString::npos, ast);
+                    UNIT_ASSERT_C(ast.find("(Uint64 '1)") != TString::npos, ast);
+                    UNIT_ASSERT_C(ast.find("AggrAdd") != TString::npos, ast);
+                } else {
+                    assertItemsLimit(ast, *limit);
+                }
+                UNIT_ASSERT_C(ast.find("Sequential") != TString::npos, ast);
+            } else {
+                UNIT_ASSERT_C(ast.find("ItemsLimit") == TString::npos, ast);
+            }
+            if (!NewRbo && expectProjection) {
+                UNIT_ASSERT_C(ast.find("KqpOlapFilter") != TString::npos, ast);
+                UNIT_ASSERT_C(ast.find("KqpOlapProjection") != TString::npos, ast);
+                UNIT_ASSERT_C(ast.find("Json2.JsonDocumentSqlValueConvertToUtf8") == TString::npos, ast);
+            }
+
+            auto executed = session2.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(executed.GetStatus(), EStatus::SUCCESS, executed.GetIssues().ToString());
+            const TString yson = FormatResultSetYson(executed.GetResultSet(0));
+            if (offsetEitherMatch) {
+                if (yson.Contains("red")) {
+                    CompareYson(R"([[1;["aa"];["red"]]])", yson);
+                } else {
+                    CompareYson(R"([[2;["aa"];["blue"]]])", yson);
+                }
+            } else {
+                CompareYsonUnordered(expectedRows, yson);
+            }
+        };
+
+        const TString pragma = "PRAGMA Kikimr.OptEnableOlapPushdownProjections = \"true\";\n";
+
+        // Two JSON paths of one column.
+        check(
+            pragma + R"(
+                SELECT a,
+                    JSON_VALUE(jsonDoc, "$.file") AS file,
+                    JSON_VALUE(jsonDoc, "$.name") AS label
+                FROM `/Root/LimitProj`
+                WHERE name = 'foo'
+                    AND JSON_VALUE(jsonDoc, "$.file") = 'aa'
+                LIMIT 10;
+            )",
+            R"([[1;["aa"];["red"]];[2;["aa"];["blue"]]])",
+            10, true, false);
+
+        check(
+            pragma + R"(
+                SELECT a,
+                    JSON_VALUE(jsonDoc, "$.file") AS file,
+                    JSON_VALUE(jsonDoc, "$.name") AS label
+                FROM `/Root/LimitProj`
+                WHERE name = 'foo'
+                    AND JSON_VALUE(jsonDoc, "$.file") = 'aa'
+                LIMIT 1 OFFSET 1;
+            )",
+            "",
+            2, true, true);
+
+        // Stored columns only: the limit is on the read, as before.
+        check(
+            pragma + R"(
+                SELECT a, name
+                FROM `/Root/LimitProj`
+                LIMIT 10;
+            )",
+            R"([[1;["foo"]];[2;["foo"]];[3;["foo"]];[4;["bar"]]])",
+            10, false, false);
+
+        // The old optimizer keeps the limit above the CAST FlatMap. New RBO can push it through
+        // the row-preserving Map even though CAST is still computed outside the shard.
+        check(
+            pragma + R"(
+                SELECT a, CAST(a AS Utf8) AS s
+                FROM `/Root/LimitProj`
+                WHERE name = 'foo'
+                LIMIT 10;
+            )",
+            R"([[1;"1"];[2;"2"];[3;"3"]])",
+            NewRbo ? TMaybe<ui64>(10) : TMaybe<ui64>(), false, false);
+
+        // JSON_VALUE is pushed. Unwrap blocks the predicate from KqpOlapApply, so it stays in the FlatMap.
+        // The limit must stay above that predicate: rows 1-3 fail it, and LIMIT 1 has to return row 4.
+        {
+            const TString query = pragma + R"(
+                SELECT a, JSON_VALUE(jsonDoc, "$.file") AS file
+                FROM `/Root/LimitProj`
+                WHERE Unwrap(Unicode::ToLower(name)) = 'bar'
+                LIMIT 1;
+            )";
+            auto explained = session2.ExecuteQuery(
+                query, NYdb::NQuery::TTxControl::NoTx(),
+                NYdb::NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).ExtractValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(explained.GetStatus(), EStatus::SUCCESS, explained.GetIssues().ToString());
+            const TString ast(*explained.GetStats()->GetAst());
+            if (NewRbo) {
+                checkRboRead(TString(*explained.GetStats()->GetPlan()), ast, {}, true, false);
+            } else {
+                UNIT_ASSERT_C(ast.find("ItemsLimit") == TString::npos, ast);
+                UNIT_ASSERT_C(ast.find("KqpOlapProjection") != TString::npos, ast);
+            }
+            UNIT_ASSERT_C(ast.find("Unwrap") != TString::npos, ast);
+
+            auto executed = session2.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(executed.GetStatus(), EStatus::SUCCESS, executed.GetIssues().ToString());
+            CompareYson(R"([[4;["aa"]]])", FormatResultSetYson(executed.GetResultSet(0)));
         }
     }
 
@@ -4386,6 +4639,8 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
 
     void RunBlockChannelTest(auto blockChannelsMode) {
         auto settings = TKikimrSettings().SetWithSampleTables(true);
+        // Check legacy channel wrappers; ut/rbo/olap covers NewRBO channel layouts.
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableOlapSink(true);
         settings.AppConfig.MutableTableServiceConfig()->SetBlockChannelsMode(blockChannelsMode);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableSpillingNodes("None");
@@ -5412,7 +5667,64 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
                 );
             )", NQuery::TTxControl::NoTx()).GetValueSync();
             UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), NYdb::EStatus::GENERIC_ERROR);
-            UNIT_ASSERT_STRING_CONTAINS_C(result.GetIssues().ToString(), "Default values are not supported in column tables", result.GetIssues().ToString());
+            UNIT_ASSERT_STRING_CONTAINS_C(result.GetIssues().ToString(), "Default values for column tables are disabled", result.GetIssues().ToString());
+        }
+    }
+
+    Y_UNIT_TEST(WithDefaultValueEnabled) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false);
+        settings.AppConfig.MutableFeatureFlags()->SetEnableCsDefaultValues(true);
+        auto kikimr = std::make_unique<TKikimrRunner>(settings);
+        auto queryClient = kikimr->GetQueryClient();
+        {
+            auto result = queryClient.ExecuteQuery(R"(
+                CREATE TABLE `/Root/TestDef` (
+                    Id Uint32 NOT NULL,
+                    Value Utf8 DEFAULT 'aba',
+                    PRIMARY KEY (Id)
+                ) WITH (
+                    STORE = COLUMN
+                );
+            )", NQuery::TTxControl::NoTx()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        }
+        {
+            auto result = queryClient.ExecuteQuery(R"(
+                INSERT INTO `/Root/TestDef` (Id) VALUES (1);
+            )", NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        }
+        {
+            auto result = queryClient.ExecuteQuery(R"(
+                SELECT Value FROM `/Root/TestDef` WHERE Id = 1;
+            )", NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            CompareYson(R"([[["aba"]]])", FormatResultSetYson(result.GetResultSet(0)));
+        }
+        {
+            auto result = queryClient.ExecuteQuery(R"(
+                CREATE TABLE `/Root/PkDef` (
+                    Id Uint32 NOT NULL DEFAULT 7,
+                    Value Utf8,
+                    PRIMARY KEY (Id)
+                ) WITH (
+                    STORE = COLUMN
+                );
+            )", NQuery::TTxControl::NoTx()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        }
+        {
+            auto result = queryClient.ExecuteQuery(R"(
+                INSERT INTO `/Root/PkDef` (Value) VALUES ('v');
+            )", NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        }
+        {
+            auto result = queryClient.ExecuteQuery(R"(
+                SELECT Id FROM `/Root/PkDef`;
+            )", NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            CompareYson(R"([[7u]])", FormatResultSetYson(result.GetResultSet(0)));
         }
     }
 

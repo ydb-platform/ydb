@@ -404,6 +404,27 @@ Y_UNIT_TEST_SUITE(THttpServerTest) {
         UNIT_ASSERT(false == server1.Start());
     }
 
+    Y_UNIT_TEST(TestRestartAfterAdditionalPortBindFailure) {
+        TPortManager ports;
+        const ui16 primaryPort = ports.GetPort();
+        const ui16 additionalPort = ports.GetPort();
+
+        TEchoServer serverImpl("ready");
+        THttpServer blocker(&serverImpl, THttpServer::TOptions().AddBindAddress("127.0.0.1", additionalPort));
+        UNIT_ASSERT(blocker.Start());
+
+        THttpServer server(&serverImpl, THttpServer::TOptions()
+            .AddBindAddress("127.0.0.1", primaryPort)
+            .AddBindAddress("127.0.0.1", additionalPort));
+        UNIT_ASSERT(!server.Start());
+
+        blocker.Stop();
+        UNIT_ASSERT_C(server.Start(), server.GetError());
+        UNIT_ASSERT_VALUES_EQUAL(TTestRequest(primaryPort).Execute(), "ready");
+        UNIT_ASSERT_VALUES_EQUAL(TTestRequest(additionalPort).Execute(), "ready");
+        server.Stop();
+    }
+
     Y_UNIT_TEST(TestFailServer) {
         /**
          * Emulate request processing failures

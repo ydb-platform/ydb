@@ -91,7 +91,7 @@ i64 TStructuredLogFormatter::WriteFormatted(IOutputStream* stream, const TLogEve
             consumer = NJson::CreateJsonConsumer(&countingStream, EYsonType::Node, Options_.JsonFormat);
             break;
         case ELogFormat::Yson:
-            consumer = std::make_unique<TYsonWriter>(
+            consumer = std::make_unique<TBufferedYsonWriter>(
                 &countingStream,
                 Options_.YsonFormat,
                 EYsonType::Node,

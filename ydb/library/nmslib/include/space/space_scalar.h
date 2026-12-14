@@ -71,7 +71,8 @@ protected:
 template <typename dist_t>
 class SpaceNegativeScalarProduct : public VectorSpaceSimpleStorage<dist_t> {
 public:
-  SpaceNegativeScalarProduct() {}
+  explicit SpaceNegativeScalarProduct(bool useDispatchedDotProduct = false)
+      : UseDispatchedDotProduct(useDispatchedDotProduct) {}
   virtual std::string StrDesc() const {
     return SPACE_NEGATIVE_SCALAR;
   }
@@ -86,6 +87,9 @@ public:
 
 protected:
   virtual dist_t HiddenDistance(const Object* obj1, const Object* obj2) const;
+
+private:
+  const bool UseDispatchedDotProduct;
   DISABLE_COPY_AND_ASSIGN(SpaceNegativeScalarProduct);
 };
 

@@ -3,11 +3,11 @@
 
 #include "metadata_subscription/udf_module.h"
 
+#include <ydb/library/sql_identifier/sql_identifier.h>
 #include <ydb/services/metadata/manager/ydb_value_operator.h>
 
 #include <google/protobuf/any.pb.h>
 #include <util/string/builder.h>
-#include <util/string/subst.h>
 
 namespace NKikimr::NUdfStore::NTableQuery {
 
@@ -34,13 +34,6 @@ Ydb::TypedValue MakeUint64Param(ui64 value) {
     result.mutable_type()->set_type_id(Ydb::Type::UINT64);
     result.mutable_value()->set_uint64_value(value);
     return result;
-}
-
-TString EscapeTablePath(const TString& tablePath) {
-    // YQL backtick-quoted identifiers escape ` by doubling.
-    TString escaped = tablePath;
-    SubstGlobal(escaped, "`", "``");
-    return escaped;
 }
 
 i32 FindColumnIndex(const Ydb::ResultSet& resultSet, const TString& columnName) {
@@ -139,8 +132,8 @@ bool ExtractQueryResult(const Ydb::Table::ExecuteDataQueryResponse& response, Yd
 TString BuildSelectModuleByNameQuery(const TString& tablePath) {
     return TStringBuilder() << "DECLARE $name AS Utf8; "
                             << "DECLARE $type AS Utf8; "
-                            << "SELECT uid, md5, name, type, version, size, chunk_count, manifest FROM `" << EscapeTablePath(tablePath)
-                            << "` WHERE name = $name AND type = $type;";
+                            << "SELECT uid, md5, name, type, version, size, chunk_count, manifest FROM " << QuoteYqlIdentifier(tablePath)
+                            << " WHERE name = $name AND type = $type;";
 }
 
 void SetSelectModuleByNameParams(Ydb::Table::ExecuteDataQueryRequest& request, const TString& name, const TString& type)
@@ -174,8 +167,8 @@ bool ParseModuleSourceResponse(const Ydb::Table::ExecuteDataQueryResponse& respo
 TString BuildSelectSourceChunksQuery(const TString& tablePath) {
     return TStringBuilder() << "DECLARE $owner_key AS Utf8; "
                             << "DECLARE $first_chunk AS Uint64; "
-                            << "SELECT chunk_idx, data FROM `" << EscapeTablePath(tablePath)
-                            << "` WHERE owner_key = $owner_key AND chunk_idx >= $first_chunk "
+                            << "SELECT chunk_idx, data FROM " << QuoteYqlIdentifier(tablePath)
+                            << " WHERE owner_key = $owner_key AND chunk_idx >= $first_chunk "
                             << "ORDER BY chunk_idx LIMIT " << ChunksPerRead << ";";
 }
 
@@ -197,25 +190,25 @@ TString BuildSelectArtifactQuery(const TString& tablePath) {
                             << "DECLARE $kind AS Utf8; "
                             << "DECLARE $uid AS Utf8; "
                             << "SELECT id, kind, uid, version, format, "
-                            << "wasm_data_size, wasm_data_chunk_count, object_code_size, object_code_chunk_count FROM `"
-                            << EscapeTablePath(tablePath) << "` WHERE id = $id AND kind = $kind AND uid = $uid;";
+                            << "wasm_data_size, wasm_data_chunk_count, object_code_size, object_code_chunk_count FROM "
+                            << QuoteYqlIdentifier(tablePath) << " WHERE id = $id AND kind = $kind AND uid = $uid;";
 }
 
 TString BuildEnsurePendingArtifactQuery(const TString& tablePath) {
-    const auto path = EscapeTablePath(tablePath);
+    const auto path = QuoteYqlIdentifier(tablePath);
     return TStringBuilder() << "DECLARE $id AS Utf8; DECLARE $kind AS Utf8; DECLARE $uid AS Utf8; "
-                            << "$existing = SELECT id FROM `" << path << "` WHERE id = $id AND kind = $kind AND uid = $uid; "
+                            << "$existing = SELECT id FROM " << path << " WHERE id = $id AND kind = $kind AND uid = $uid; "
                             << "$pending = SELECT $id AS id, $kind AS kind, $uid AS uid, CAST('pending' AS Utf8) AS compile_status, "
                             << "CAST('' AS Utf8) AS compile_error; "
-                            << "INSERT INTO `" << path << "` (id, kind, uid, compile_status, compile_error) "
+                            << "INSERT INTO " << path << " (id, kind, uid, compile_status, compile_error) "
                             << "SELECT id, kind, uid, compile_status, compile_error FROM $pending "
                             << "WHERE NOT EXISTS (SELECT id FROM $existing);";
 }
 
 TString BuildMarkArtifactCompilingQuery(const TString& tablePath) {
     return TStringBuilder() << "DECLARE $id AS Utf8; DECLARE $kind AS Utf8; DECLARE $uid AS Utf8; "
-                            << "UPDATE `" << EscapeTablePath(tablePath)
-                            << "` SET compile_status = CAST('compiling' AS Utf8), compile_error = CAST('' AS Utf8), "
+                            << "UPDATE " << QuoteYqlIdentifier(tablePath)
+                            << " SET compile_status = CAST('compiling' AS Utf8), compile_error = CAST('' AS Utf8), "
                             << "compile_started_at = CurrentUtcTimestamp(), compile_finished_at = NULL "
                             << "WHERE id = $id AND kind = $kind AND uid = $uid "
                             << "AND compile_status IN ('pending', 'failed');";
@@ -224,8 +217,8 @@ TString BuildMarkArtifactCompilingQuery(const TString& tablePath) {
 TString BuildMarkArtifactFailedQuery(const TString& tablePath) {
     return TStringBuilder() << "DECLARE $id AS Utf8; DECLARE $kind AS Utf8; DECLARE $uid AS Utf8; "
                             << "DECLARE $error AS Utf8; "
-                            << "UPDATE `" << EscapeTablePath(tablePath)
-                            << "` SET compile_status = CAST('failed' AS Utf8), compile_error = $error, "
+                            << "UPDATE " << QuoteYqlIdentifier(tablePath)
+                            << " SET compile_status = CAST('failed' AS Utf8), compile_error = $error, "
                             << "compile_finished_at = CurrentUtcTimestamp() "
                             << "WHERE id = $id AND kind = $kind AND uid = $uid AND compile_status = 'compiling';";
 }
@@ -239,8 +232,8 @@ void SetMarkArtifactFailedParams(
 
 TString BuildSelectArtifactCompileStateQuery(const TString& tablePath) {
     return TStringBuilder() << "DECLARE $id AS Utf8; DECLARE $kind AS Utf8; DECLARE $uid AS Utf8; "
-                            << "SELECT compile_status, compile_error, compile_started_at, compile_finished_at FROM `"
-                            << EscapeTablePath(tablePath) << "` WHERE id = $id AND kind = $kind AND uid = $uid;";
+                            << "SELECT compile_status, compile_error, compile_started_at, compile_finished_at FROM "
+                            << QuoteYqlIdentifier(tablePath) << " WHERE id = $id AND kind = $kind AND uid = $uid;";
 }
 
 bool ParseArtifactCompileStateResponse(const Ydb::Table::ExecuteDataQueryResponse& response, TMaybe<TArtifactCompileState>& state)
@@ -318,7 +311,7 @@ bool ParseArtifactResponse(const Ydb::Table::ExecuteDataQueryResponse& response,
 }
 
 TString BuildSelectArtifactKeysQuery(const TString& tablePath) {
-    return TStringBuilder() << "SELECT id, kind, uid FROM `" << EscapeTablePath(tablePath) << "` WHERE object_code_chunk_count > 0;";
+    return TStringBuilder() << "SELECT id, kind, uid FROM " << QuoteYqlIdentifier(tablePath) << " WHERE object_code_chunk_count > 0;";
 }
 
 bool ParseArtifactKeysResponse(const Ydb::Table::ExecuteDataQueryResponse& response, TVector<TArtifactKeyRow>& rows)
@@ -362,8 +355,8 @@ TString BuildSelectArtifactChunksQuery(const TString& tablePath) {
                             << "DECLARE $uid AS Utf8; "
                             << "DECLARE $blob_kind AS Utf8; "
                             << "DECLARE $first_chunk AS Uint64; "
-                            << "SELECT chunk_idx, data FROM `" << EscapeTablePath(tablePath)
-                            << "` WHERE id = $id AND kind = $kind AND uid = $uid AND blob_kind = $blob_kind "
+                            << "SELECT chunk_idx, data FROM " << QuoteYqlIdentifier(tablePath)
+                            << " WHERE id = $id AND kind = $kind AND uid = $uid AND blob_kind = $blob_kind "
                             << "AND chunk_idx >= $first_chunk ORDER BY chunk_idx LIMIT " << ChunksPerRead << ";";
 }
 
@@ -395,7 +388,7 @@ TString BuildUpsertArtifactQuery(const TString& tablePath) {
                             << "DECLARE $wasm_data_chunk_count AS Uint64; "
                             << "DECLARE $object_code_size AS Uint64; "
                             << "DECLARE $object_code_chunk_count AS Uint64; "
-                            << "UPSERT INTO `" << EscapeTablePath(tablePath) << "` (id, kind, uid, version, format, "
+                            << "UPSERT INTO " << QuoteYqlIdentifier(tablePath) << " (id, kind, uid, version, format, "
                             << "wasm_data_size, wasm_data_chunk_count, object_code_size, object_code_chunk_count, compiled_at, "
                             << "compile_status, compile_error, compile_finished_at) "
                             << "VALUES ($id, $kind, $uid, $version, $format, "
@@ -420,7 +413,7 @@ TString BuildDeleteArtifactChunksQuery(const TString& tablePath) {
     return TStringBuilder() << "DECLARE $id AS Utf8; "
                             << "DECLARE $kind AS Utf8; "
                             << "DECLARE $uid AS Utf8; "
-                            << "DELETE FROM `" << EscapeTablePath(tablePath) << "` WHERE id = $id AND kind = $kind AND uid = $uid;";
+                            << "DELETE FROM " << QuoteYqlIdentifier(tablePath) << " WHERE id = $id AND kind = $kind AND uid = $uid;";
 }
 
 void SetDeleteArtifactChunksParams(Ydb::Table::ExecuteDataQueryRequest& request, const TString& id, const TString& kind, const TString& uid)
@@ -439,10 +432,10 @@ TString BuildDeleteStaleArtifactChunksQuery(const TString& artifactChunksTablePa
                             << "DECLARE $kind AS Utf8; "
                             << "DECLARE $uid AS Utf8; "
                             << "DECLARE $type AS Utf8; "
-                            << "DELETE FROM `" << EscapeTablePath(artifactChunksTablePath)
-                            << "` WHERE id = $id AND kind = $kind AND uid != $uid "
-                            << "AND EXISTS (SELECT 1 FROM `" << EscapeTablePath(modulesTablePath)
-                            << "` AS m WHERE m.name = $id AND m.type = $type AND m.uid = $uid);";
+                            << "DELETE FROM " << QuoteYqlIdentifier(artifactChunksTablePath)
+                            << " WHERE id = $id AND kind = $kind AND uid != $uid "
+                            << "AND EXISTS (SELECT 1 FROM " << QuoteYqlIdentifier(modulesTablePath)
+                            << " AS m WHERE m.name = $id AND m.type = $type AND m.uid = $uid);";
 }
 
 TString BuildDeleteStaleArtifactsQuery(const TString& artifactTablePath, const TString& modulesTablePath)
@@ -451,9 +444,9 @@ TString BuildDeleteStaleArtifactsQuery(const TString& artifactTablePath, const T
                             << "DECLARE $kind AS Utf8; "
                             << "DECLARE $uid AS Utf8; "
                             << "DECLARE $type AS Utf8; "
-                            << "DELETE FROM `" << EscapeTablePath(artifactTablePath) << "` WHERE id = $id AND kind = $kind AND uid != $uid "
-                            << "AND EXISTS (SELECT 1 FROM `" << EscapeTablePath(modulesTablePath)
-                            << "` AS m WHERE m.name = $id AND m.type = $type AND m.uid = $uid);";
+                            << "DELETE FROM " << QuoteYqlIdentifier(artifactTablePath) << " WHERE id = $id AND kind = $kind AND uid != $uid "
+                            << "AND EXISTS (SELECT 1 FROM " << QuoteYqlIdentifier(modulesTablePath)
+                            << " AS m WHERE m.name = $id AND m.type = $type AND m.uid = $uid);";
 }
 
 void SetDeleteStaleArtifactsParams(
@@ -472,7 +465,7 @@ TString BuildUpsertArtifactChunkQuery(const TString& tablePath) {
                             << "DECLARE $blob_kind AS Utf8; "
                             << "DECLARE $chunk_idx AS Uint64; "
                             << "DECLARE $data AS String; "
-                            << "UPSERT INTO `" << EscapeTablePath(tablePath) << "` (id, kind, uid, blob_kind, chunk_idx, data) "
+                            << "UPSERT INTO " << QuoteYqlIdentifier(tablePath) << " (id, kind, uid, blob_kind, chunk_idx, data) "
                             << "VALUES ($id, $kind, $uid, $blob_kind, $chunk_idx, $data);";
 }
 

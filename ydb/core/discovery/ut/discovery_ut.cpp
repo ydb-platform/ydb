@@ -64,7 +64,7 @@ Y_UNIT_TEST_SUITE(DatabaseNodeDiscovery) {
             runtime.Register(CreateDiscoverer(&MakeEndpointsBoardPath, tenant, edge));
             auto navigate = runtime.GrabEdgeEvent<TEvNavigate>(scheme);
             UNIT_ASSERT_VALUES_EQUAL(CanonizePath(navigate->Get()->Request->ResultSet.front().Path), tenant);
-            UNIT_ASSERT(navigate->Get()->Request->ResultSet.front().SyncVersion);
+            UNIT_ASSERT(!navigate->Get()->Request->ResultSet.front().SyncVersion);
             reply(navigate, tenant, legacy ? TNavigate::KindSubdomain : TNavigate::KindExtSubdomain,
                 tenantId, legacy ? tenantId : sharedId, mode);
             if (useShared) {

@@ -902,7 +902,7 @@ public:
         if (RecheckMapping && !LookupResponse->InfoEntries.empty()) {
             RecheckMapping = false;
             CheckingMapping = true;
-            Navigate(Database);
+            Navigate(Database, /*syncVersion=*/true);
             return;
         }
 
@@ -960,7 +960,7 @@ public:
     }
 
     template <typename T>
-    void Navigate(const T& id) {
+    void Navigate(const T& id, bool syncVersion = false) {
         YDB_LOG_TRACE_COMP(NKikimrServices::DISCOVERY, "Navigate",
             {"path", id});
 
@@ -971,7 +971,7 @@ public:
         entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpPath;
         entry.RedirectRequired = false;
         FillNavigateKey(id, entry);
-        entry.SyncVersion = !CacheId && entry.RequestType == NSchemeCache::TSchemeCacheNavigate::TEntry::ERequestType::ByPath;
+        entry.SyncVersion = syncVersion;
 
         Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()));
         SchemeCacheResponse.Reset();

@@ -966,10 +966,13 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         UNIT_ASSERT_VALUES_EQUAL_C(valid->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, valid->Get()->Record.GetError());
         const auto& validated = valid->Get()->Record.GetResult();
         UNIT_ASSERT_VALUES_EQUAL(validated.ColumnsSize(), 6);
-        for (ui32 i : {1, 2}) {
-            const auto& column = validated.GetColumns(i);
-            UNIT_ASSERT_VALUES_EQUAL(column.DependenciesSize(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(column.GetDependencies(0), "key");
+        for (const auto& column : validated.GetColumns()) {
+            if (column.GetName() == "stored_value" || column.GetName() == "virtual_value") {
+                UNIT_ASSERT_VALUES_EQUAL(column.DependenciesSize(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(column.GetDependencies(0), "key");
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL(column.DependenciesSize(), 0);
+            }
         }
 
         auto& column = *schema.MutableColumns(1);
@@ -1061,11 +1064,15 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         UNIT_ASSERT_VALUES_EQUAL_C(accepted->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, accepted->Get()->Record.GetError());
         const auto& validated = accepted->Get()->Record.GetResult();
         UNIT_ASSERT_VALUES_EQUAL(validated.ColumnsSize(), 128);
-        for (size_t i = 1; i < validated.ColumnsSize(); i += 2) {
-            const auto& column = validated.GetColumns(i);
-            UNIT_ASSERT_VALUES_EQUAL(column.DependenciesSize(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(column.GetDependencies(0), "key");
+        ui32 generatedCount = 0;
+        for (const auto& column : validated.GetColumns()) {
+            if (column.DependenciesSize()) {
+                UNIT_ASSERT_VALUES_EQUAL(column.DependenciesSize(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(column.GetDependencies(0), "key");
+                ++generatedCount;
+            }
         }
+        UNIT_ASSERT_VALUES_EQUAL(generatedCount, 64);
 
         NKikimrSchemeOp::TTableDescription oversized;
         auto& column = *oversized.AddColumns();

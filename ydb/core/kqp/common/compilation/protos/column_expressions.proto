@@ -6,29 +6,46 @@ import "ydb/core/scheme/protos/type_info.proto";
 import "ydb/library/actors/protos/actors.proto";
 import "ydb/public/api/protos/ydb_status_codes.proto";
 
-message TColumnExpressionDefinition {
-    message TSqlText {
-        optional string Text = 1;
-        optional uint32 Version = 2 [default = 1];
-    }
-
-    optional bool Writable = 1;
-    oneof Body {
-        TSqlText Sql = 2;
-    }
-    optional bool Stored = 3;
-}
-
 message TColumnExpressionValidationInput {
+    reserved 1;
+
     message TColumn {
         optional string Name = 1;
         optional string Type = 2;
         optional NKikimrProto.TTypeInfo TypeInfo = 3;
         optional bool NotNull = 4;
-        optional TColumnExpressionDefinition Expression = 5;
     }
 
-    repeated TColumn Columns = 1;
+    message TSqlText {
+        optional string Text = 1;
+        optional uint32 Version = 2 [default = 1];
+    }
+
+    message TArbitraryDefault {
+        optional TColumn Column = 1;
+        optional TSqlText Sql = 2;
+    }
+
+    message TGenerated {
+        message TExpression {
+            optional TColumn Column = 1;
+            optional TSqlText Sql = 2;
+            optional bool Stored = 3;
+        }
+
+        message TDependencyColumn {
+            optional TColumn Column = 1;
+            optional bool Generated = 2;
+        }
+
+        repeated TExpression Expressions = 1;
+        // The shared row context. The expressions in this request supply their own columns.
+        // KQP determines the actual dependencies from the SQL text.
+        repeated TDependencyColumn DependencyColumns = 2;
+    }
+
+    repeated TArbitraryDefault ArbitraryDefaults = 2;
+    optional TGenerated Generated = 3;
 }
 
 message TColumnExpressionValidationResult {

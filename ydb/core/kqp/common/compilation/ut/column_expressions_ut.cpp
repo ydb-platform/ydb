@@ -20,10 +20,42 @@ Y_UNIT_TEST_SUITE(ColumnExpressionValidation) {
         column.MutableDefaultFromExpression()->SetExprText("Length(value)");
 
         NPrivateEvents::TEvValidateColumnExpressionsRequest request(schema);
-        UNIT_ASSERT_VALUES_EQUAL(request.Record.GetInput().ColumnsSize(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(request.Record.GetInput().GetColumns(0).GetType(), "String");
-        UNIT_ASSERT_VALUES_EQUAL(request.Record.GetInput().GetColumns(1).GetExpression().GetSql().GetText(), "Length(value)");
+        const auto& generated = request.Record.GetInput().GetGenerated();
+        UNIT_ASSERT_VALUES_EQUAL(generated.DependencyColumnsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(generated.GetDependencyColumns(0).GetColumn().GetType(), "String");
+        UNIT_ASSERT_VALUES_EQUAL(generated.ExpressionsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(generated.GetExpressions(0).GetSql().GetText(), "Length(value)");
         UNIT_ASSERT(request.Record.ByteSizeLong() < 1024);
+    }
+
+    Y_UNIT_TEST(ValidationRequestSeparatesDefaultsFromGeneratedContext) {
+        NKikimrSchemeOp::TTableDescription schema;
+        auto& existing = *schema.AddColumns();
+        existing.SetName("existing");
+        existing.SetType("Uint64");
+        existing.MutableDefaultFromExpression()->SetExprText("1ul");
+
+        auto& added = *schema.AddColumns();
+        added.SetName("added");
+        added.SetType("Uint64");
+        auto& expression = *added.MutableDefaultFromExpression();
+        expression.SetWritable(true);
+        expression.SetExprText("2ul");
+
+        const THashSet<TString> validateAdded{"added"};
+        const NPrivateEvents::TEvValidateColumnExpressionsRequest defaults(schema, TInstant::Max(), &validateAdded);
+        UNIT_ASSERT(!defaults.Record.GetInput().HasGenerated());
+        UNIT_ASSERT_VALUES_EQUAL(defaults.Record.GetInput().ArbitraryDefaultsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(defaults.Record.GetInput().GetArbitraryDefaults(0).GetColumn().GetName(), "added");
+
+        expression.SetWritable(false);
+        const NPrivateEvents::TEvValidateColumnExpressionsRequest generated(schema, TInstant::Max(), &validateAdded);
+        const auto& input = generated.Record.GetInput().GetGenerated();
+        UNIT_ASSERT_VALUES_EQUAL(input.ExpressionsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(input.GetExpressions(0).GetColumn().GetName(), "added");
+        UNIT_ASSERT_VALUES_EQUAL(input.DependencyColumnsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(input.GetDependencyColumns(0).GetColumn().GetName(), "existing");
+        UNIT_ASSERT(input.GetDependencyColumns(0).GetGenerated());
     }
 }
 

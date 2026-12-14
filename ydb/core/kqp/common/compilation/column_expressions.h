@@ -5,6 +5,7 @@
 #include <ydb/library/actors/core/event_pb.h>
 
 #include <util/datetime/base.h>
+#include <util/generic/hash_set.h>
 
 namespace NKikimrSchemeOp {
 class TTableDescription;
@@ -18,7 +19,8 @@ struct TEvValidateColumnExpressionsRequest
 {
     TEvValidateColumnExpressionsRequest() = default;
 
-    explicit TEvValidateColumnExpressionsRequest(const NKikimrSchemeOp::TTableDescription& schema, TInstant deadline = TInstant::Max());
+    explicit TEvValidateColumnExpressionsRequest(const NKikimrSchemeOp::TTableDescription& schema,
+        TInstant deadline = TInstant::Max(), const THashSet<TString>* columnsToValidate = nullptr);
 };
 
 struct TEvValidateColumnExpressionsResponse

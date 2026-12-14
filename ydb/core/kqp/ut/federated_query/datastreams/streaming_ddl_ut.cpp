@@ -5461,6 +5461,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
 
     Y_UNIT_TEST_TWIN_F(StreamingQueryWithProcess, EnableKqpConstraintsTransformer, TStreamingTestFixture) {
         SetupAppConfig().MutableFeatureFlags()->SetEnableKqpConstraintsTransformer(EnableKqpConstraintsTransformer);
+        ExecQuery("GRANT ALL ON `/Root` TO `" BUILTIN_ACL_ROOT "`");
 
         const auto inputTopicName = MakeExternalName("streamingQueryWithProcessInputTopic");
         const auto outputTopicName = MakeExternalName("streamingQueryWithProcessOutputTopic");
@@ -5496,7 +5497,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
         WriteTopicMessage(inputTopicName, "X");
         ReadTopicMessage(outputTopicName, "{\"D1\":\"X-1\",\"D2\":\"X-2\"}\n");
 
-        Sleep(TDuration::Seconds(1));
+        WaitStreamingQueryStatus(queryName, "COMPLETED");
         CheckScriptExecutionsCount(1, 0);
     }
 

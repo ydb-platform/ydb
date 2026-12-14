@@ -86,6 +86,7 @@ private:
         DiscoveryTried = false;
         ExtendedBoardLookup = false;
         CandidateDeadline.reset();
+        TriedNodes.clear();
         ComputeDatabase = Database;
         if (PreferLocal) {
             Candidates.push_back(SelfId().NodeId());
@@ -94,7 +95,14 @@ private:
 
     void TryNextCandidate() {
         CancelLookup();
+        RetireFallback();
         ++Attempt;
+
+        while (!Candidates.empty() && std::any_of(OutstandingAttempts.begin(), OutstandingAttempts.end(), [&](const auto& attempt) {
+            return attempt.second == Candidates.back();
+        })) {
+            Candidates.pop_back();
+        }
 
         if (!Candidates.empty()) {
             return SendValidationRequest();
@@ -119,13 +127,20 @@ private:
     }
 
     void SendValidationRequest() {
-        const auto remaining = CandidateDeadline.value_or(Deadline) - TActivationContext::Now();
+        const auto now = TActivationContext::Now();
+        const auto remaining = CandidateDeadline.value_or(Deadline) - now;
         const auto wait = Min(MaxCandidateWait, remaining / Candidates.size());
         const auto nodeId = Candidates.back();
         Candidates.pop_back();
         OutstandingAttempts.emplace(Attempt, nodeId);
+        TriedNodes.insert(nodeId);
 
-        auto request = MakeHolder<TEvValidateColumnExpressionsRequest>(Input, Deadline);
+        if (!PrimaryAttempt) {
+            PrimaryAttempt = Attempt;
+        }
+        const auto workerDeadline = PrimaryAttempt == Attempt ? Deadline : Min(Deadline, now + wait);
+
+        auto request = MakeHolder<TEvValidateColumnExpressionsRequest>(Input, workerDeadline);
         NActors::ActorIdToProto(ReplyTo, request->Record.MutableOwner());
         request->Record.SetExpectedComputeDatabase(ComputeDatabase);
 
@@ -207,13 +222,9 @@ private:
 
         Candidates.assign(nodes.begin(), nodes.end());
         if (ExtendedBoardLookup) {
-            THashSet<ui32> activeNodes;
-            for (const auto& [cookie, nodeId] : OutstandingAttempts) {
-                activeNodes.insert(nodeId);
-            }
             // Candidates are popped from the back.
             std::partition(Candidates.begin(), Candidates.end(), [&](ui32 nodeId) {
-                return activeNodes.contains(nodeId);
+                return TriedNodes.contains(nodeId);
             });
         }
 
@@ -244,7 +255,7 @@ private:
 
     void Handle(TEvents::TEvUndelivered::TPtr& ev) {
         if (ev->Get()->SourceType == TEvValidateColumnExpressionsRequest::EventType) {
-            OutstandingAttempts.erase(ev->Cookie);
+            CompleteAttempt(ev->Cookie);
         }
 
         if (ev->Cookie == Attempt) {
@@ -253,7 +264,7 @@ private:
     }
 
     void Handle(TEvValidateColumnExpressionsResponse::TPtr& ev) {
-        if (!OutstandingAttempts.erase(ev->Cookie)) {
+        if (!CompleteAttempt(ev->Cookie)) {
             return;
         }
 
@@ -268,9 +279,33 @@ private:
             return;
         }
 
-        // Accept replies from earlier attempts for the same schema.
+        // A live primary can still finish after its candidate timer expires.
         Send(ReplyTo, ev->Release().Release());
         PassAway();
+    }
+
+    bool CompleteAttempt(ui64 cookie) {
+        if (PrimaryAttempt == cookie) {
+            PrimaryAttempt.reset();
+        }
+        return OutstandingAttempts.erase(cookie);
+    }
+
+    void CancelValidation(ui64 cookie, ui32 nodeId) {
+        auto cancel = MakeHolder<TEvCancelColumnExpressionValidation>();
+        NActors::ActorIdToProto(ReplyTo, cancel->Record.MutableOwner());
+        Send(MakeKqpColumnExpressionValidationID(nodeId), cancel.Release(), 0, cookie);
+    }
+
+    void RetireFallback() {
+        const auto fallback = OutstandingAttempts.find(Attempt);
+        if (fallback == OutstandingAttempts.end() || PrimaryAttempt == Attempt) {
+            return;
+        }
+
+        // Ignore replies that arrive after cancellation.
+        CancelValidation(fallback->first, fallback->second);
+        OutstandingAttempts.erase(fallback);
     }
 
     void CancelLookup() {
@@ -291,9 +326,7 @@ private:
         CancelLookup();
 
         for (const auto& [cookie, nodeId] : OutstandingAttempts) {
-            auto cancel = MakeHolder<TEvCancelColumnExpressionValidation>();
-            NActors::ActorIdToProto(ReplyTo, cancel->Record.MutableOwner());
-            Send(MakeKqpColumnExpressionValidationID(nodeId), cancel.Release(), 0, cookie);
+            CancelValidation(cookie, nodeId);
         }
 
         TActorBootstrapped<TColumnExpressionValidator>::PassAway();
@@ -310,7 +343,9 @@ private:
     std::optional<TInstant> CandidateDeadline;
     TString ComputeDatabase;
     TVector<ui32> Candidates;
+    THashSet<ui32> TriedNodes;
     THashMap<ui64, ui32> OutstandingAttempts;
+    std::optional<ui64> PrimaryAttempt;
     ui64 Attempt = 0;
     TActorId LookupActor;
 };

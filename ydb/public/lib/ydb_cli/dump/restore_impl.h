@@ -164,7 +164,6 @@ class TDelayedRestoreManager {
     TRestoreClient* Client = nullptr;
 
     TRestoreResult Restore(const TDelayedRestoreCall& call);
-    static bool ShouldRetry(const TRestoreResult& result, NScheme::ESchemeEntryType type);
     TRestoreResult RestoreWithRetries(TVector<TDelayedRestoreCall>&& calls);
 
 public:
@@ -201,7 +200,7 @@ class TRestoreClient {
     TRestoreResult RestoreFolder(const TFsPath& fsBackupRoot, const TString& dbRestoreRoot, const TRestoreSettings& settings);
     TRestoreResult RestoreDir(const TFsPath& fsPath, const TString& dbPath, const TRestoreSettings& settings);
     TRestoreResult RestoreTable(const TFsPath& fsPath, const TString& dbPath, const TRestoreSettings& settings);
-    TRestoreResult RestoreView(const TFsPath& fsPath, const TString& dbRestoreRoot, const TString& dbPathRelativeToRestoreRoot, const TRestoreSettings& settings);
+    TRestoreResult RestoreQuery(NScheme::ESchemeEntryType type, const TFsPath& fsPath, const TString& dbRestoreRoot, const TString& dbPathRelativeToRestoreRoot, const TRestoreSettings& settings);
     TRestoreResult RestoreTopic(const TFsPath& fsPath, const TString& dbPath, const TRestoreSettings& settings);
     TRestoreResult RestoreReplication(const TFsPath& fsPath, const TString& dbRestoreRoot, const TString& dbPathRelativeToRestoreRoot, const TRestoreSettings& settings);
     TRestoreResult RestoreTransfer(const TFsPath& fsPath, const TString& dbRestoreRoot, const TString& dbPathRelativeToRestoreRoot, const TRestoreSettings& settings);
@@ -223,6 +222,7 @@ class TRestoreClient {
     TRestoreResult RestorePendingConsumers();
 
     TRestoreResult FindClusterRootPath();
+    TRestoreResult GetRestoreDatabase(const TString& restoreRoot, TString& database);
     TRestoreResult ReplaceClusterRoot(TString& outPath);
     TRestoreResult WaitForAvailableNodes(const TString& database, TDuration waitDuration);
 

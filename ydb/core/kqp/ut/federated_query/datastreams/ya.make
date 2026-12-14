@@ -14,9 +14,9 @@ ENDIF()
 
 SRCS(
     common.cpp
+    datastreams_checkpoints_ut.cpp
     datastreams_history_replay_ut.cpp
     datastreams_json_parsing_ut.cpp
-    datastreams_checkpoints_ut.cpp
     datastreams_queries_restart_ut.cpp
     datastreams_table_mode_ut.cpp
     datastreams_ut.cpp
@@ -50,6 +50,7 @@ PEERDIR(
     ydb/library/yql/providers/generic/connector/libcpp
     ydb/library/yql/providers/generic/connector/libcpp/ut_helpers
     ydb/public/lib/ydb_cli/commands/interactive/common
+    ydb/public/lib/ydb_cli/dump
     ydb/services/metadata/abstract
     ydb/services/workload_manager/ut/common
     yql/essentials/parser/pg_wrapper

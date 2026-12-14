@@ -5,14 +5,13 @@ PEERDIR(
     library/cpp/logger
     library/cpp/regex/pcre
     library/cpp/string_utils/quote
-    yql/essentials/types/dynumber
-    yql/essentials/sql/v1/format
     ydb/library/backup/proto
+    ydb/library/sql_identifier
     ydb/public/api/protos
     ydb/public/lib/ydb_cli/common
+    ydb/public/lib/ydb_cli/dump/files
     ydb/public/lib/ydb_cli/dump/util
     ydb/public/lib/yson_value
-    ydb/public/lib/ydb_cli/dump/files
     ydb/public/sdk/cpp/src/client/cms
     ydb/public/sdk/cpp/src/client/coordination
     ydb/public/sdk/cpp/src/client/draft
@@ -24,6 +23,8 @@ PEERDIR(
     ydb/public/sdk/cpp/src/client/table
     ydb/public/sdk/cpp/src/client/topic
     ydb/public/sdk/cpp/src/client/value
+    yql/essentials/sql/v1/format
+    yql/essentials/types/dynumber
 )
 
 SRCS(

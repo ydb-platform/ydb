@@ -44,6 +44,7 @@ struct TMetricCollector {
     TTabletLabeledCountersBase Aggregator;
 };
 
+// Values are the growth reported by the partitions, summed for this update.
 struct THistogramMetricCollector {
     THistogramMetricCollector(const NMonitoring::TBucketBounds& bounds)
     {
@@ -205,16 +206,26 @@ void SetCounters(TCounters& counters, const auto& metrics) {
             value = value < now ? now - value : 0;
         }
 
-        counters.Counters[i]->Set(value);
+        // Derivative counters receive the growth since the previous partition report. Gauges receive the current value.
+        if (counters.Counters[i]->ForDerivative()) {
+            if (value > 0) {
+                counters.Counters[i]->Add(value);
+            }
+        } else {
+            counters.Counters[i]->Set(value);
+        }
     }
 }
 
-void SetCounters(NMonitoring::THistogramPtr& counter, const THistogramMetricCollector& metrics, const auto& bounds) {
-    counter->Reset();
-    for (size_t i = 0; i < bounds.size(); ++i) {
-        counter->Collect(bounds[i], metrics.Values[i]);
+void AddHistogram(NMonitoring::THistogramPtr& counter, const THistogramMetricCollector& metrics, const auto& bounds) {
+    for (size_t i = 0; i < bounds.size() && i < metrics.Values.size(); ++i) {
+        if (metrics.Values[i] > 0) {
+            counter->Collect(bounds[i], metrics.Values[i]);
+        }
     }
-    counter->Collect(Max<double>(), metrics.Values[metrics.Values.size() - 1]);
+    if (!metrics.Values.empty() && metrics.Values.size() == bounds.size() + 1 && metrics.Values.back() > 0) {
+        counter->Collect(Max<double>(), metrics.Values.back());
+    }
 }
 
 }
@@ -384,13 +395,19 @@ void TTopicMetricsHandler::UpdateMetrics() {
         SetCounters(consumerCounters.ClientLabeledCounters, consumerMetrics.ClientLabeledCounters);
         if (!consumerCounters.MLPClientLabeledCounters.Counters.empty()) {
             SetCounters(consumerCounters.MLPClientLabeledCounters, consumerMetrics.MLPConsumerLabeledCounters);
-            SetCounters(consumerCounters.MLPMessageLockAttemptsCounter, consumerMetrics.MLPMessageLockAttemptsCounter, MLP_LOCKS_BOUNDS);
-            SetCounters(consumerCounters.MLPMessageLockingDurationCounter, consumerMetrics.MLPMessageLockingDurationCounter, SLOW_LATENCY_BOUNDS);
-            SetCounters(consumerCounters.MLPWaitingLockingDurationCounter, consumerMetrics.MLPWaitingLockingDurationCounter, SLOW_LATENCY_BOUNDS);
+            AddHistogram(consumerCounters.MLPMessageLockAttemptsCounter, consumerMetrics.MLPMessageLockAttemptsCounter, MLP_LOCKS_BOUNDS);
+            AddHistogram(consumerCounters.MLPMessageLockingDurationCounter, consumerMetrics.MLPMessageLockingDurationCounter, SLOW_LATENCY_BOUNDS);
+            AddHistogram(consumerCounters.MLPWaitingLockingDurationCounter, consumerMetrics.MLPWaitingLockingDurationCounter, SLOW_LATENCY_BOUNDS);
 
-            consumerCounters.DeletedByRetentionPolicyCounter->Set(consumerMetrics.DeletedByRetentionPolicy);
-            consumerCounters.DeletedByDeadlinePolicyCounter->Set(consumerMetrics.DeletedByDeadlinePolicy);
-            consumerCounters.DeletedByMovedToDLQCounter->Set(consumerMetrics.DeletedByMovedToDLQ);
+            if (consumerMetrics.DeletedByRetentionPolicy > 0) {
+                consumerCounters.DeletedByRetentionPolicyCounter->Add(consumerMetrics.DeletedByRetentionPolicy);
+            }
+            if (consumerMetrics.DeletedByDeadlinePolicy > 0) {
+                consumerCounters.DeletedByDeadlinePolicyCounter->Add(consumerMetrics.DeletedByDeadlinePolicy);
+            }
+            if (consumerMetrics.DeletedByMovedToDLQ > 0) {
+                consumerCounters.DeletedByMovedToDLQCounter->Add(consumerMetrics.DeletedByMovedToDLQ);
+            }
         }
     }
 

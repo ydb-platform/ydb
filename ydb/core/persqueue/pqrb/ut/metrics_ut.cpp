@@ -252,12 +252,17 @@ Y_UNIT_TEST(SqsHistogramKeepsQueueLeaderSamples) {
         const TVector<ui64> lockAttempts(MLP_LOCKS_BOUNDS.size() + 1, 0);
         const TVector<ui64> lockingDuration(SLOW_LATENCY_BOUNDS.size() + 1, 0);
         TVector<ui64> topicReside(SLOW_LATENCY_BOUNDS.size() + 1, 0);
-        // The first update of a restarted read balancer only sets the baseline; a partition restart drops the sum.
-        for (const auto [topicCount, expectedTotal] : {std::pair<ui64, ui64>{10, 3}, {14, 7}, {2, 7}, {5, 10}}) {
-            topicReside.back() = topicCount;
+        const auto addGrowth = [&](ui64 growth, ui64 expectedTotal) {
+            topicReside.front() = growth;
             handler.Update(empty, empty, lockAttempts, lockingDuration, topicReside, 0);
             UNIT_ASSERT_VALUES_EQUAL(total(), expectedTotal);
-        }
+        };
+        addGrowth(4, 7);
+        addGrowth(3, 10);
+        TTopicSqsMetricsHandler restarted(MakeSqsTopicConfig(), ctx);
+        topicReside.front() = 5;
+        restarted.Update(empty, empty, lockAttempts, lockingDuration, topicReside, 0);
+        UNIT_ASSERT_VALUES_EQUAL(total(), 15);
     }));
     auto done = runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge, TDuration::Seconds(5));
     UNIT_ASSERT(done);
@@ -279,22 +284,18 @@ Y_UNIT_TEST(SqsDerivativeAddsOnlyTopicGrowth) {
         const TTabletLabeledCountersBase empty;
         const TVector<ui64> lockAttempts(MLP_LOCKS_BOUNDS.size() + 1, 0);
         const TVector<ui64> durations(SLOW_LATENCY_BOUNDS.size() + 1, 0);
-        const auto update = [&](TTopicSqsMetricsHandler& handler, ui64 topicCount, i64 expected) {
+        const auto addGrowth = [&](TTopicSqsMetricsHandler& handler, ui64 growth, i64 expected) {
             TTabletLabeledCountersBase mlpConsumerCounters(CreateProtobufTabletLabeledCounters<EMLPConsumerLabeledCounters_descriptor>());
-            mlpConsumerCounters.GetCounters()[METRIC_PURGED_COUNT].Set(topicCount);
-            handler.Update(empty, mlpConsumerCounters, lockAttempts, durations, durations, topicCount);
+            mlpConsumerCounters.GetCounters()[METRIC_PURGED_COUNT].Set(growth);
+            handler.Update(empty, mlpConsumerCounters, lockAttempts, durations, durations, growth);
             UNIT_ASSERT_VALUES_EQUAL(movedToDlq->Val(), expected);
             UNIT_ASSERT_VALUES_EQUAL(purged->Val(), expected);
         };
-        {
-            TTopicSqsMetricsHandler handler(MakeSqsTopicConfig(), ctx);
-            update(handler, 100, 5);
-            update(handler, 110, 15);
-        }
+        TTopicSqsMetricsHandler handler(MakeSqsTopicConfig(), ctx);
+        addGrowth(handler, 10, 15);
+        addGrowth(handler, 10, 25);
         TTopicSqsMetricsHandler restarted(MakeSqsTopicConfig(), ctx);
-        update(restarted, 120, 15);
-        update(restarted, 15, 15);
-        update(restarted, 25, 25);
+        addGrowth(restarted, 10, 35);
     }));
     auto done = runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge, TDuration::Seconds(5));
     UNIT_ASSERT(done);

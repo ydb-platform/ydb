@@ -725,8 +725,9 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         });
         const auto firstBuild = startBuild(10);
         runtime.WaitFor("first generated column scan", [&] { return !scans.empty(); }, TDuration::Seconds(30));
-        UNIT_ASSERT(!scans.front()->Get()->Record.HasSnapshotStep());
-        UNIT_ASSERT(!scans.front()->Get()->Record.HasSnapshotTxId());
+        const auto firstScanRequest = scans.front()->Get()->Record;
+        UNIT_ASSERT(!firstScanRequest.HasSnapshotStep());
+        UNIT_ASSERT(!firstScanRequest.HasSnapshotTxId());
         scans.Unblock(1);
         runtime.WaitFor("first generated column upload", [&] { return !uploads.empty(); }, TDuration::Seconds(30));
         const auto firstRequest = uploads.front()->Get()->Record;
@@ -748,7 +749,8 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
 
         const auto secondBuild = startBuild(20);
         runtime.WaitFor("second generated column scan", [&] { return !scans.empty(); }, TDuration::Seconds(30));
-        UNIT_ASSERT_VALUES_EQUAL(scans.front()->Get()->Record.GetId(), secondBuild);
+        const auto secondScanRequest = scans.front()->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(secondScanRequest.GetId(), secondBuild);
         const auto secondSchema = DescribePath(runtime, "/MyRoot/Table");
         const auto secondColumnId = FindColumn(secondSchema, "g")->GetId();
         UNIT_ASSERT_VALUES_UNEQUAL(firstColumnId, secondColumnId);
@@ -798,7 +800,19 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         });
         scans.Stop().Unblock();
         runtime.WaitFor("second build has an active scan", [&] { return !secondUploads.empty(); }, TDuration::Seconds(30));
-        // Replay of the cancelled scan while its replacement is active is tracked in https://github.com/ydb-platform/ydb/issues/59562.
+
+        auto staleRound = MakeHolder<TEvDataShard::TEvBuildIndexCreateRequest>();
+        staleRound->Record = secondScanRequest;
+        staleRound->Record.SetSeqNoGeneration(0);
+        staleRound->Record.SetSeqNoRound(0);
+        runtime.SendToPipe(shard, uploadSender, staleRound.Release(), 0, GetPipeConfigWithRetries());
+
+        auto staleScan = MakeHolder<TEvDataShard::TEvBuildIndexCreateRequest>();
+        staleScan->Record = firstScanRequest;
+        runtime.SendToPipe(shard, uploadSender, staleScan.Release(), 0, GetPipeConfigWithRetries());
+        const auto rejectedScan = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvBuildIndexProgressResponse>(uploadSender);
+        UNIT_ASSERT_VALUES_EQUAL(rejectedScan->Get()->Record.GetId(), firstBuild);
+        UNIT_ASSERT_VALUES_EQUAL(rejectedScan->Get()->Record.GetStatus(), NKikimrIndexBuilder::EBuildStatus::BAD_REQUEST);
         secondUploads.Stop().Unblock();
         env.TestWaitNotification(runtime, secondBuild);
         const auto build = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", secondBuild);
@@ -860,8 +874,6 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         UNIT_ASSERT_STRING_CONTAINS(rows.DebugString(), "Int32: 42");
     }
 
-    // Rollback during a concurrent ALTER with a pre-build snapshot is tracked in https://github.com/ydb-platform/ydb/issues/59901.
-
     Y_UNIT_TEST_TWIN(BuildStoredGeneratedColumnRollsBack, Cancel) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableAddColumsWithDefaults(true));
@@ -886,6 +898,9 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
             program = NMiniKQL::SerializeRuntimeNode(builder.NewDataLiteral<i32>(0), env);
         }
         TBlockEvents<TEvDataShard::TEvBuildIndexCreateRequest> scans(runtime);
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> drops(runtime, [](const auto& event) {
+            return event->Get()->Record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpDropColumnBuild;
+        });
         const auto sender = runtime.AllocateEdgeActor();
         SendStoredGeneratedBuildRequest(runtime, sender, MakeStoredGeneratedBuildRequest(buildId, expr, "key", std::move(program)));
         if (Cancel) {
@@ -893,6 +908,23 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
             TestCancelBuildIndex(runtime, ++txId, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
         }
         scans.Stop().Unblock();
+
+        runtime.WaitFor("generated column cleanup", [&] { return !drops.empty(); }, TDuration::Seconds(30));
+        const auto dropTxId = drops.front()->Get()->Record.GetTxId();
+        const auto schemeShardActor = drops.front()->Sender;
+        auto exhausted = MakeHolder<TEvSchemeShard::TEvModifySchemeTransactionResult>(
+            NKikimrScheme::StatusResourceExhausted, dropTxId, TTestTxConfig::SchemeShard);
+        runtime.Send(new IEventHandle(schemeShardActor, schemeShardActor, exhausted.Release()));
+        drops.clear();
+
+        runtime.WaitFor("retried generated column cleanup", [&] { return !drops.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_UNEQUAL(drops.front()->Get()->Record.GetTxId(), dropTxId);
+        const auto pending = DescribePath(runtime, "/MyRoot/Table");
+        const auto* pendingColumn = FindColumn(pending, "g");
+        UNIT_ASSERT(pendingColumn && pendingColumn->GetIsBuildInProgress());
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
+        drops.Stop().Unblock();
+
         env.TestWaitNotification(runtime, buildId);
         const auto build = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
         UNIT_ASSERT_VALUES_EQUAL_C(build.GetIndexBuild().GetState(), Cancel

@@ -953,9 +953,18 @@ public:
 
         const auto& scans = Self->BuildIndexScanManager.GetScans();
         if (const auto* old = scans.FindPtr(buildId)) {
-            if (old->SeqNoGeneration != seqNoGeneration || old->SeqNoRound != seqNoRound) {
+            const TScanRecord::TSeqNo current = {old->SeqNoGeneration, old->SeqNoRound};
+            const TScanRecord::TSeqNo requested = {seqNoGeneration, seqNoRound};
+            if (requested < current) {
+                return true;
+            }
+            if (requested > current) {
                 Self->BuildIndexScanManager.PersistRemove(db, buildId, old->SeqNoGeneration, old->SeqNoRound);
                 Self->PendingBuildIndexFinalResponses.erase(buildId);
+            } else if (old->ResponseType == static_cast<ui32>(EBuildIndexEventType::SecondaryIndexResponseFinal)) {
+                FinalResponse = MakeHolder<TEvDataShard::TEvBuildIndexProgressResponse>();
+                FinalResponse->Record.ParseFromStringOrThrow(old->FinalProgressRecordSerialized);
+                return true;
             }
         }
 
@@ -964,19 +973,22 @@ public:
 
         Self->HandleSafe(Ev, ctx);
 
-        if (Ev && !Self->GetScanManager().Get(buildId)) {
+        if (Ev && !Self->GetScanManager().Has(buildId)) {
             Self->BuildIndexScanManager.PersistRemove(db, buildId, seqNoGeneration, seqNoRound);
         }
 
         return true;
     }
 
-    void Complete(const TActorContext&) override {
-        // nothing
+    void Complete(const TActorContext& ctx) override {
+        if (FinalResponse) {
+            ctx.Send(Ev->Sender, FinalResponse.Release());
+        }
     }
 
 private:
     TEvDataShard::TEvBuildIndexCreateRequest::TPtr Ev;
+    THolder<TEvDataShard::TEvBuildIndexProgressResponse> FinalResponse;
 };
 
 class TDataShard::TTxHandleBuildIndexScanProgress: public NTabletFlatExecutor::TTransactionBase<TDataShard> {
@@ -1057,7 +1069,10 @@ void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, 
 
         YDB_LOG_NOTICE("Starting secondary index build scan",
             {"tabletId", TabletID()},
-            {"request", request.ShortDebugString()},
+            {"buildId", buildIndexId},
+            {"generation", seqNo.Generation},
+            {"round", seqNo.Round},
+            {"programBytes", generated ? columns.column(0).GetGeneratedProgram().size() : 0},
             {"rowVersion", rowVersion});
 
         // Note: it's very unlikely that we have volatile txs before this snapshot
@@ -1076,7 +1091,7 @@ void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, 
             if (response->Record.GetStatus() == NKikimrIndexBuilder::EBuildStatus::BAD_REQUEST) {
                 YDB_LOG_ERROR("Rejecting invalid secondary index build scan request",
                     {"tabletId", TabletID()},
-                    {"request", request.ShortDebugString()},
+                    {"buildId", buildIndexId},
                     {"responseRecord", response->Record.ShortDebugString()});
                 ctx.Send(ev->Sender, std::move(response));
                 return true;

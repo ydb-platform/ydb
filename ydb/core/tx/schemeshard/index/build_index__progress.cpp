@@ -1841,7 +1841,11 @@ private:
         auto shardId = FillScanRequestCommon(ev->Record, shardIdx, buildInfo);
 
         YDB_LOG_NOTICE(LogPrefix << "TTxBuildProgress: TEvBuildIndexCreateRequest",
-            {"record", ev->Record.ShortDebugString()},
+            {"buildId", BuildId},
+            {"shardId", shardId},
+            {"generation", ev->Record.GetSeqNoGeneration()},
+            {"round", ev->Record.GetSeqNoRound()},
+            {"programBytes", buildInfo.IsBuildGeneratedColumn() ? buildInfo.BuildColumns.front().GeneratedProgram.size() : 0},
         );
 
         ToTabletSend.emplace(shardId, std::move(ev));
@@ -5148,6 +5152,7 @@ public:
 struct TSchemeShard::TIndexBuilder::TTxReplyModify: public TSchemeShard::TIndexBuilder::TTxReply {
 private:
     TEvSchemeShard::TEvModifySchemeTransactionResult::TPtr ModifyResult;
+    bool RetryDropColumns = false;
 public:
     explicit TTxReplyModify(TSelf* self, TEvSchemeShard::TEvModifySchemeTransactionResult::TPtr& modifyResult)
         : TTxReply(self, InvalidIndexBuildId)
@@ -5264,6 +5269,29 @@ public:
                 << ", status: " << NKikimrScheme::EStatus_Name(record.GetStatus())
                 << ", reason: " << record.GetReason());
             ChangeState(buildInfo.Id, to);
+        };
+
+        auto retryGeneratedColumnDrop = [&] {
+            if (!buildInfo.IsBuildGeneratedColumn() || record.GetStatus() == NKikimrScheme::StatusAccepted) {
+                return false;
+            }
+            const auto* table = Self->Tables.FindPtr(buildInfo.TablePathId);
+            const auto* column = table ? (*table)->Columns.FindPtr(buildInfo.BuildColumns.front().ColumnId) : nullptr;
+            if (!column || column->IsDropped() || !column->IsBuildInProgress) {
+                return false;
+            }
+
+            YDB_LOG_WARN(LogPrefix << "Retrying generated column cleanup",
+                {"buildId", BuildId},
+                {"status", NKikimrScheme::EStatus_Name(record.GetStatus())},
+                {"reason", record.GetReason()});
+            Self->TxIdToIndexBuilds.erase(txId);
+            buildInfo.DropColumnsTxId = InvalidTxId;
+            buildInfo.DropColumnsTxStatus = NKikimrScheme::StatusSuccess;
+            buildInfo.DropColumnsTxDone = false;
+            Self->PersistBuildIndexDropColumnsTx(db, buildInfo);
+            RetryDropColumns = true;
+            return true;
         };
 
         switch (state) {
@@ -5438,6 +5466,9 @@ public:
         {
             Y_ENSURE(txId == buildInfo.DropColumnsTxId);
 
+            if (retryGeneratedColumnDrop()) {
+                return true;
+            }
             if (shouldRetry()) {
                 buildInfo.DropColumnsTxId = InvalidTxId;
                 buildInfo.DropColumnsTxStatus = NKikimrScheme::StatusSuccess;
@@ -5454,6 +5485,9 @@ public:
         {
             Y_ENSURE(txId == buildInfo.DropColumnsTxId);
 
+            if (retryGeneratedColumnDrop()) {
+                return true;
+            }
             if (shouldRetry()) {
                 buildInfo.DropColumnsTxId = InvalidTxId;
                 buildInfo.DropColumnsTxStatus = NKikimrScheme::StatusSuccess;
@@ -5534,6 +5568,13 @@ public:
         Progress(BuildId);
 
         return true;
+    }
+
+    void DoComplete(const TActorContext& ctx) override {
+        if (RetryDropColumns) {
+            ctx.Schedule(TDuration::Seconds(1), std::make_unique<IEventHandle>(
+                Self->TxAllocatorClient, ctx.SelfID, new TEvTxAllocatorClient::TEvAllocate(), 0, ui64(BuildId)));
+        }
     }
 };
 

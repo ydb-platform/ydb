@@ -187,6 +187,9 @@ public:
             if (txState->BuildColumnId && (column.first != txState->BuildColumnId || !applyColumn)) {
                 continue;
             }
+            if (!txState->BuildColumnId && column.second.IsGenerated()) {
+                continue;
+            }
             if (column.second.IsDropped())
                 continue;
 

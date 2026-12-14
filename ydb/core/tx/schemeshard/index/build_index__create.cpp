@@ -30,8 +30,15 @@ public:
     bool DoExecute(TTransactionContext& txc, const TActorContext& ctx) override {
         const auto& request = Request->Get()->Record;
         const auto& settings = request.GetSettings();
+        size_t programBytes = 0;
+        for (const auto& column : settings.column_build_operation().column()) {
+            programBytes += column.GetGeneratedProgram().size();
+        }
         YDB_LOG_NOTICE(LogPrefix << "DoExecute",
-            {"record", request.ShortDebugString()},
+            {"buildId", BuildId},
+            {"database", request.GetDatabaseName()},
+            {"table", settings.source_path()},
+            {"programBytes", programBytes},
         );
 
         Response = MakeHolder<TEvIndexBuilder::TEvCreateResponse>(request.GetTxId());

@@ -20,6 +20,50 @@
 using namespace NKikimr;
 
 Y_UNIT_TEST_SUITE(THiveTestWithTenants) {
+    static NSchemeCache::TDomainInfo::TPtr GetTenantDomain(TTestActorRuntime& runtime, const TActorId& sender, const TString& path) {
+        auto request = std::make_unique<NSchemeCache::TSchemeCacheNavigate>();
+        auto& entry = request->ResultSet.emplace_back();
+        entry.Path = SplitPath(path);
+        entry.Operation = NSchemeCache::TSchemeCacheNavigate::EOp::OpPath;
+        runtime.Send(new IEventHandle(MakeSchemeCacheID(), sender,
+            new TEvTxProxySchemeCache::TEvNavigateKeySet(request.release())), 0);
+
+        TAutoPtr<IEventHandle> handle;
+        auto reply = runtime.GrabEdgeEventRethrow<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(handle);
+        const auto& result = reply->Request->ResultSet.front();
+        UNIT_ASSERT_C(result.Status == NSchemeCache::TSchemeCacheNavigate::EStatus::Ok,
+            "SchemeCache navigate for " << path << " failed with status " << static_cast<int>(result.Status));
+        UNIT_ASSERT(result.DomainInfo);
+        UNIT_ASSERT(result.DomainInfo->Params.GetHive());
+        return result.DomainInfo;
+    }
+
+    static void WaitForTenantNodes(TTestActorRuntime& runtime, const TActorId& sender, ui64 rootHive,
+            const NSchemeCache::TDomainInfo& tenantDomain, const TSet<ui32>& nodeIds) {
+        // Tenant creation can finish before its nodes have registered with both Hives.
+        for (const auto hive : {rootHive, tenantDomain.Params.GetHive()}) {
+            const auto deadline = TInstant::Now() + TDuration::Seconds(30);
+            while (true) {
+                runtime.SendToPipe(hive, sender, new TEvHive::TEvRequestHiveNodeStats(), 0, GetPipeConfigWithRetries());
+                TAutoPtr<IEventHandle> handle;
+                auto reply = runtime.GrabEdgeEventRethrow<TEvHive::TEvResponseHiveNodeStats>(handle, TDuration::Seconds(30));
+                UNIT_ASSERT_C(reply, "No node stats from Hive " << hive);
+                auto missing = nodeIds;
+                for (const auto& node : reply->Record.GetNodeStats()) {
+                    const auto& domain = node.GetNodeDomain();
+                    if (!node.HasLastAliveTimestamp() && TPathId(domain.GetSchemeShard(), domain.GetPathId()) == tenantDomain.DomainKey) {
+                        missing.erase(node.GetNodeId());
+                    }
+                }
+                if (missing.empty()) {
+                    break;
+                }
+                UNIT_ASSERT_C(TInstant::Now() < deadline, "Hive " << hive << " still waiting for nodes " << JoinSeq(", ", missing));
+                Sleep(TDuration::MilliSeconds(100));
+            }
+        }
+    }
+
     Y_UNIT_TEST(TestDrain) {
         TPortManager pm;
         Tests::TServerSettings serverSettings(pm.GetPort(2134));
@@ -81,6 +125,8 @@ Y_UNIT_TEST_SUITE(THiveTestWithTenants) {
         Cerr << "3.Drain" << Endl;
 
         const auto nodeId = runtime.GetNodeId(tenants.List("/Root/db1").front());
+        const auto tenantDomain = GetTenantDomain(runtime, sender, "/Root/db1");
+        WaitForTenantNodes(runtime, sender, hiveTablet, *tenantDomain, {nodeId});
 
         {
             runtime.SendToPipe(hiveTablet, sender, new TEvHive::TEvDrainNode(nodeId));
@@ -145,35 +191,14 @@ Y_UNIT_TEST_SUITE(THiveTestWithTenants) {
             tenants.CreateTenant(request, 2, TDuration::Minutes(1));
         }
 
-        ui64 tenantHiveTablet;
-        {
-            auto request = std::make_unique<NSchemeCache::TSchemeCacheNavigate>();
-            auto& entry = request->ResultSet.emplace_back();
-            entry.Path = SplitPath("/Root/db1");
-            entry.Operation = NSchemeCache::TSchemeCacheNavigate::EOp::OpPath;
-            runtime.Send(new IEventHandle(
-                MakeSchemeCacheID(),
-                sender,
-                new TEvTxProxySchemeCache::TEvNavigateKeySet(request.release())),
-                0);
-
-            TAutoPtr<IEventHandle> handle;
-            auto reply = runtime.GrabEdgeEventRethrow<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(handle);
-            auto& resultEntry = reply->Request->ResultSet.front();
-            UNIT_ASSERT_C(resultEntry.Status == NSchemeCache::TSchemeCacheNavigate::EStatus::Ok,
-                    "SchemeCache navigate for /Root/db1 failed with status " << static_cast<int>(resultEntry.Status));
-            UNIT_ASSERT(resultEntry.DomainInfo);
-            tenantHiveTablet = resultEntry.DomainInfo->Params.GetHive();
-            UNIT_ASSERT(tenantHiveTablet != 0);
-
-        }
+        const auto tenantDomain = GetTenantDomain(runtime, sender, "/Root/db1");
 
         auto checkCounter = [&](ui64 value) {
             static constexpr int MAX_RETRIES = 10;
             int i = 0;
             while (true) {
                 auto rootCounter = GetSimpleCounter(runtime, hiveTablet, NHive::COUNTER_NODES_DOWN);
-                auto tenantCounter = GetSimpleCounter(runtime, tenantHiveTablet, NHive::COUNTER_NODES_DOWN);
+                auto tenantCounter = GetSimpleCounter(runtime, tenantDomain->Params.GetHive(), NHive::COUNTER_NODES_DOWN);
                 if (rootCounter == value && tenantCounter == value) {
                     return;
                 }
@@ -187,6 +212,7 @@ Y_UNIT_TEST_SUITE(THiveTestWithTenants) {
         };
 
         const auto nodeId = runtime.GetNodeId(tenants.List("/Root/db1").back());
+        WaitForTenantNodes(runtime, sender, hiveTablet, *tenantDomain, {nodeId});
 
         {
             Ydb::Maintenance::CreateMaintenanceTaskRequest request;
@@ -221,6 +247,7 @@ Y_UNIT_TEST_SUITE(THiveTestWithTenants) {
         }
 
         tenants.Add("/Root/db1", 1);
+        WaitForTenantNodes(runtime, sender, hiveTablet, *tenantDomain, {nodeId});
         checkCounter(0);
     }
 
@@ -257,36 +284,14 @@ Y_UNIT_TEST_SUITE(THiveTestWithTenants) {
             tenants.CreateTenant(request, 2, TDuration::Minutes(1));
         }
 
-        ui64 tenantHiveTablet;
-        TPathId tenantDomain;
-        {
-            auto request = std::make_unique<NSchemeCache::TSchemeCacheNavigate>();
-            auto& entry = request->ResultSet.emplace_back();
-            entry.Path = SplitPath("/Root/db1");
-            entry.Operation = NSchemeCache::TSchemeCacheNavigate::EOp::OpPath;
-            runtime.Send(new IEventHandle(
-                MakeSchemeCacheID(),
-                sender,
-                new TEvTxProxySchemeCache::TEvNavigateKeySet(request.release())),
-                0);
-
-            TAutoPtr<IEventHandle> handle;
-            auto reply = runtime.GrabEdgeEventRethrow<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(handle);
-            auto& resultEntry = reply->Request->ResultSet.front();
-            UNIT_ASSERT_C(resultEntry.Status == NSchemeCache::TSchemeCacheNavigate::EStatus::Ok,
-                    "SchemeCache navigate for /Root/db1 failed with status " << static_cast<int>(resultEntry.Status));
-            UNIT_ASSERT(resultEntry.DomainInfo);
-            tenantDomain = resultEntry.DomainInfo->DomainKey;
-            tenantHiveTablet = resultEntry.DomainInfo->Params.GetHive();
-            UNIT_ASSERT(tenantHiveTablet != 0);
-        }
+        const auto tenantDomain = GetTenantDomain(runtime, sender, "/Root/db1");
 
         auto checkCounter = [&](ui64 value) {
             static constexpr int MAX_RETRIES = 10;
             int i = 0;
             while (true) {
                 auto rootCounter = GetSimpleCounter(runtime, hiveTablet, NHive::COUNTER_NODES_DOWN);
-                auto tenantCounter = GetSimpleCounter(runtime, tenantHiveTablet, NHive::COUNTER_NODES_DOWN);
+                auto tenantCounter = GetSimpleCounter(runtime, tenantDomain->Params.GetHive(), NHive::COUNTER_NODES_DOWN);
                 if (rootCounter == value && tenantCounter == value) {
                     return;
                 }
@@ -305,28 +310,7 @@ Y_UNIT_TEST_SUITE(THiveTestWithTenants) {
         }
         UNIT_ASSERT_VALUES_EQUAL(nodeIds.size(), 2);
 
-        // Tenant creation can finish before both nodes have registered with both Hives.
-        for (const auto hive : {hiveTablet, tenantHiveTablet}) {
-            const auto deadline = TInstant::Now() + TDuration::Seconds(30);
-            while (true) {
-                runtime.SendToPipe(hive, sender, new TEvHive::TEvRequestHiveNodeStats(), 0, GetPipeConfigWithRetries());
-                TAutoPtr<IEventHandle> handle;
-                auto reply = runtime.GrabEdgeEventRethrow<TEvHive::TEvResponseHiveNodeStats>(handle, TDuration::Seconds(30));
-                UNIT_ASSERT_C(reply, "No node stats from Hive " << hive);
-                auto missing = nodeIds;
-                for (const auto& node : reply->Record.GetNodeStats()) {
-                    const auto& domain = node.GetNodeDomain();
-                    if (!node.HasLastAliveTimestamp() && TPathId(domain.GetSchemeShard(), domain.GetPathId()) == tenantDomain) {
-                        missing.erase(node.GetNodeId());
-                    }
-                }
-                if (missing.empty()) {
-                    break;
-                }
-                UNIT_ASSERT_C(TInstant::Now() < deadline, "Hive " << hive << " still waiting for nodes " << JoinSeq(", ", missing));
-                Sleep(TDuration::MilliSeconds(100));
-            }
-        }
+        WaitForTenantNodes(runtime, sender, hiveTablet, *tenantDomain, nodeIds);
 
         // Each Hive reply is matched to its action by cookie, so all of them must carry it through the tenant hive
         {
@@ -387,6 +371,7 @@ Y_UNIT_TEST_SUITE(THiveTestWithTenants) {
             runtime.SetLogPriority(NKikimrServices::CMS, NActors::NLog::PRI_TRACE);
         }
         const auto sender = runtime.AllocateEdgeActor();
+        const ui64 hiveTablet = Tests::ChangeStateStorage(Tests::Hive, serverSettings.Domain);
 
         Tests::TTenants tenants(server);
 
@@ -402,6 +387,8 @@ Y_UNIT_TEST_SUITE(THiveTestWithTenants) {
 
         // The node is served by the tenant hive, so the root hive forwards drain info requests there
         const auto nodeId = runtime.GetNodeId(tenants.List("/Root/db1").back());
+        const auto tenantDomain = GetTenantDomain(runtime, sender, "/Root/db1");
+        WaitForTenantNodes(runtime, sender, hiveTablet, *tenantDomain, {nodeId});
 
         {
             Ydb::Maintenance::CreateMaintenanceTaskRequest request;
@@ -487,28 +474,7 @@ Y_UNIT_TEST_SUITE(THiveTestWithTenants) {
             tenants.CreateTenant(request, 1, TDuration::Minutes(1));
         }
 
-        ui64 tenantHiveTablet;
-        {
-            auto request = std::make_unique<NSchemeCache::TSchemeCacheNavigate>();
-            auto& entry = request->ResultSet.emplace_back();
-            entry.Path = SplitPath("/Root/db1");
-            entry.Operation = NSchemeCache::TSchemeCacheNavigate::EOp::OpPath;
-            runtime.Send(new IEventHandle(
-                MakeSchemeCacheID(),
-                sender,
-                new TEvTxProxySchemeCache::TEvNavigateKeySet(request.release())),
-                0);
-
-            TAutoPtr<IEventHandle> handle;
-            auto reply = runtime.GrabEdgeEventRethrow<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(handle);
-            auto& resultEntry = reply->Request->ResultSet.front();
-            UNIT_ASSERT_C(resultEntry.Status == NSchemeCache::TSchemeCacheNavigate::EStatus::Ok,
-                    "SchemeCache navigate for /Root/db1 failed with status " << static_cast<int>(resultEntry.Status));
-            UNIT_ASSERT(resultEntry.DomainInfo);
-            tenantHiveTablet = resultEntry.DomainInfo->Params.GetHive();
-            UNIT_ASSERT(tenantHiveTablet != 0);
-
-        }
+        const ui64 tenantHiveTablet = GetTenantDomain(runtime, sender, "/Root/db1")->Params.GetHive();
 
         Cerr << "--Add Groups" << Endl;
         {

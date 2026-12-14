@@ -1,5 +1,6 @@
 #include <ydb/core/discovery/discovery.h>
 #include <ydb/core/base/path.h>
+#include <ydb/core/base/statestorage_impl.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 
@@ -29,7 +30,7 @@ Y_UNIT_TEST_SUITE(DatabaseNodeDiscovery) {
         const TPathId sharedId(1, 3);
 
         const auto reply = [&](TEvNavigate::TPtr& ev, const TString& database, TNavigate::EKind kind,
-            const TPathId& domain, const TPathId& resources, TMaybe<TMode> mode = {})
+            const TPathId& domain, const TPathId& resources, TMode mode = TMode::EServerlessComputeResourcesModeUnspecified)
         {
             auto& request = ev->Get()->Request;
             auto& entry = request->ResultSet.front();
@@ -37,7 +38,9 @@ Y_UNIT_TEST_SUITE(DatabaseNodeDiscovery) {
             entry.Kind = kind;
             entry.Path = SplitPath(database);
             entry.DomainInfo = MakeIntrusive<NSchemeCache::TDomainInfo>(domain, resources);
-            entry.DomainInfo->ServerlessComputeResourcesMode = mode;
+            if (mode != TMode::EServerlessComputeResourcesModeUnspecified) {
+                entry.DomainInfo->ServerlessComputeResourcesMode = mode;
+            }
             runtime.Send(ev->Sender, scheme, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(request.Release()));
         };
 
@@ -52,7 +55,7 @@ Y_UNIT_TEST_SUITE(DatabaseNodeDiscovery) {
             auto navigate = runtime.GrabEdgeEvent<TEvNavigate>(scheme);
             UNIT_ASSERT_VALUES_EQUAL(CanonizePath(navigate->Get()->Request->ResultSet.front().Path), tenant);
             reply(navigate, tenant, legacy ? TNavigate::KindSubdomain : TNavigate::KindExtSubdomain,
-                tenantId, legacy ? tenantId : sharedId, legacy ? TMaybe<TMode>{} : TMaybe<TMode>(mode));
+                tenantId, legacy ? tenantId : sharedId, mode);
             if (useShared) {
                 navigate = runtime.GrabEdgeEvent<TEvNavigate>(scheme);
                 UNIT_ASSERT_VALUES_EQUAL(navigate->Get()->Request->ResultSet.front().TableId.PathId, sharedId);

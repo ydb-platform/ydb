@@ -132,7 +132,8 @@ IActor* CreateDiscoverer(
     const TActorId& replyTo,
     const TActorId& cacheId, NDiscovery::TDiscoveryPoll poll = {});
 
-// One-shot node lookup for callers without a discovery cache.
+// One-shot node lookup using the same board mode as a discovery cache snapshot.
+// Legacy subdomains require publishers on their own board for remote delivery.
 IActor* CreateDiscoverer(TLookupPathFunc f, const TString& database, const TActorId& replyTo);
 
 bool IsDiscoveryLongPollingEnabled();

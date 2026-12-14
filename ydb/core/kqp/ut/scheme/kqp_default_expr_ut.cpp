@@ -573,6 +573,15 @@ private:
     TDriver WriterDriver;
 };
 
+auto ValidateColumnExpressions(TTestActorRuntime& runtime, const TActorId& service, const TActorId& edge,
+    THolder<NPrivateEvents::TEvValidateColumnExpressionsRequest> request, ui64 cookie = 0)
+{
+    runtime.Send(new IEventHandle(service, edge, request.Release(), 0, cookie));
+    auto response = runtime.GrabEdgeEvent<NPrivateEvents::TEvValidateColumnExpressionsResponse>(edge, TDuration::Seconds(30));
+    UNIT_ASSERT(response);
+    return response;
+}
+
 class TCompileAdmissionTest {
     static TKikimrSettings MakeSettings(ui32 maxActive, ui32 queueSize,
         const NKikimrConfig::TTableServiceConfig::TColumnExpressionValidationConfig& validationLimits, ui32 compileTimeoutMs)
@@ -976,11 +985,8 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             return bool(runtime.GetLocalServiceId(service, nodeIndex));
         }, TDuration::Seconds(30));
         const auto validate = [&] {
-            runtime.Send(new IEventHandle(service, edge,
-                new NPrivateEvents::TEvValidateColumnExpressionsRequest(schema)));
-            auto result = runtime.GrabEdgeEvent<NPrivateEvents::TEvValidateColumnExpressionsResponse>(edge, TDuration::Seconds(30));
-            UNIT_ASSERT(result);
-            return result;
+            return ValidateColumnExpressions(runtime, service, edge,
+                MakeHolder<NPrivateEvents::TEvValidateColumnExpressionsRequest>(schema));
         };
 
         const auto valid = validate();
@@ -1085,11 +1091,8 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
         const auto edge = runtime.AllocateEdgeActor();
         const auto validate = [&](const NKikimrSchemeOp::TTableDescription& schema) {
-            runtime.Send(new IEventHandle(MakeKqpCompileServiceID(runtime.GetNodeId()), edge,
-                new NPrivateEvents::TEvValidateColumnExpressionsRequest(schema)));
-            auto result = runtime.GrabEdgeEvent<NPrivateEvents::TEvValidateColumnExpressionsResponse>(edge, TDuration::Seconds(30));
-            UNIT_ASSERT(result);
-            return result;
+            return ValidateColumnExpressions(runtime, MakeKqpCompileServiceID(runtime.GetNodeId()), edge,
+                MakeHolder<NPrivateEvents::TEvValidateColumnExpressionsRequest>(schema));
         };
 
         NKikimrSchemeOp::TTableDescription wide;
@@ -1173,8 +1176,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             } else {
                 expression.SetStored(false);
             }
-            test.Runtime.Send(new IEventHandle(test.CompileService, test.Edge, request.Release(), 0, 17));
-            const auto response = test.ReceiveValidation();
+            const auto response = ValidateColumnExpressions(test.Runtime, test.CompileService, test.Edge, std::move(request), 17);
             UNIT_ASSERT_VALUES_EQUAL(response->Cookie, 17u);
             UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetStatus(), Ydb::StatusIds::BAD_REQUEST);
             UNIT_ASSERT(!response->Get()->Record.HasResult());
@@ -1196,8 +1198,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         auto request = MakeHolder<NPrivateEvents::TEvValidateColumnExpressionsRequest>(schema);
         UNIT_ASSERT_VALUES_EQUAL(request->Record.GetInput().GetArbitraryDefaults(0)
             .GetDefaultFromExpression().DependencyColumnNamesSize(), 0);
-        test.Runtime.Send(new IEventHandle(test.CompileService, test.Edge, request.Release(), 0, 18));
-        const auto valid = test.ReceiveValidation();
+        const auto valid = ValidateColumnExpressions(test.Runtime, test.CompileService, test.Edge, std::move(request), 18);
         UNIT_ASSERT_VALUES_EQUAL(valid->Cookie, 18u);
         UNIT_ASSERT_VALUES_EQUAL(valid->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
         NKikimrSchemeOp::TTableDescription expected;
@@ -1224,10 +1225,8 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             expression.SetWritable(writable);
             expression.SetStored(true);
             expression.SetExprText(writable ? "RandomNumber(1)" : "1ul");
-            runtime.Send(new IEventHandle(MakeKqpCompileServiceID(runtime.GetNodeId()), edge,
-                new NPrivateEvents::TEvValidateColumnExpressionsRequest(schema)));
-            const auto result = runtime.GrabEdgeEvent<NPrivateEvents::TEvValidateColumnExpressionsResponse>(edge, TDuration::Seconds(30));
-            UNIT_ASSERT(result);
+            const auto result = ValidateColumnExpressions(runtime, MakeKqpCompileServiceID(runtime.GetNodeId()), edge,
+                MakeHolder<NPrivateEvents::TEvValidateColumnExpressionsRequest>(schema));
             if (!writable && EnableIndexStreamWrite) {
                 UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, result->Get()->Record.DebugString());
             } else {
@@ -1256,11 +1255,8 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
 
         for (const bool stored : {false, true}) {
             expression.SetStored(stored);
-            runtime.Send(new IEventHandle(MakeKqpCompileServiceID(runtime.GetNodeId()), edge,
-                new NPrivateEvents::TEvValidateColumnExpressionsRequest(schema)));
-            const auto response = runtime.GrabEdgeEvent<NPrivateEvents::TEvValidateColumnExpressionsResponse>(
-                edge, TDuration::Seconds(30));
-            UNIT_ASSERT(response);
+            const auto response = ValidateColumnExpressions(runtime, MakeKqpCompileServiceID(runtime.GetNodeId()), edge,
+                MakeHolder<NPrivateEvents::TEvValidateColumnExpressionsRequest>(schema));
             const auto& result = response->Get()->Record;
             if (stored == EnableStored) {
                 UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), Ydb::StatusIds::SUCCESS, result.DebugString());

@@ -91,7 +91,7 @@ public:
             Replication->SetSchemaWalkAgain(WalkAgain);
         }
 
-        state.RoundIssue.clear();
+        state.RoundIssue = result.Error; // set when an object was left undescribed
         state.LastRoundTime = now;
         if (result.Walked) {
             state.LastWalkTime = now;

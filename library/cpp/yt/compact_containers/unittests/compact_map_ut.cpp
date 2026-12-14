@@ -40,6 +40,49 @@ TEST(TCompactMapTest, DefaultEmpty)
     EXPECT_EQ(m.size(), 0u);
 }
 
+TEST(TCompactMapTest, EqualityAcrossStorageModes)
+{
+    for (bool leftLarge : {false, true}) {
+        for (bool rightLarge : {false, true}) {
+            TCompactMap<int, int, 2> left{{1, 10}, {2, 20}};
+            TCompactMap<int, int, 2> right{{2, 20}, {1, 10}};
+
+            // Keep map storage after shrinking back to the inline capacity.
+            if (leftLarge) {
+                left.emplace(3, 30);
+                left.erase(3);
+            }
+            if (rightLarge) {
+                right.emplace(3, 30);
+                right.erase(3);
+            }
+
+            EXPECT_EQ(left, right);
+
+            right.at(2) = 21;
+            EXPECT_NE(left, right);
+            right.at(2) = 20;
+            EXPECT_EQ(left, right);
+
+            right.erase(2);
+            EXPECT_NE(left, right);
+            EXPECT_NE(right, left);
+
+            right.emplace(3, 20);
+            EXPECT_NE(left, right);
+            left.erase(2);
+            left.emplace(3, 20);
+            EXPECT_EQ(left, right);
+
+            left.erase(1);
+            left.erase(3);
+            right.erase(1);
+            right.erase(3);
+            EXPECT_EQ(left, right);
+        }
+    }
+}
+
 TEST(TCompactMapTest, Size)
 {
     auto m = CreateMap();

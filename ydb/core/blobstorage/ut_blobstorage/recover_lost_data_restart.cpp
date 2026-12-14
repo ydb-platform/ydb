@@ -559,7 +559,7 @@ Y_UNIT_TEST_SUITE(RecoverLostDataRestart) {
         UNIT_ASSERT(approvals.empty());
         env.Runtime->Send(std::move(lastBaseline), node);
         env.Sim(TDuration::Minutes(1));
-        UNIT_ASSERT(info->GetQuorumChecker().CheckQuorumForGroup(committed));
+        UNIT_ASSERT(TBlobStorageGroupInfo::CheckGeometryQuorumForGroup(committed));
         UNIT_ASSERT_VALUES_EQUAL(committed.GetNumSetItems(), approvals.at(coordinator));
         UNIT_ASSERT_VALUES_EQUAL(osiris, 0);
 
@@ -651,7 +651,7 @@ Y_UNIT_TEST_SUITE(RecoverLostDataRestart) {
         env.Runtime->Send(std::move(slowPage), node);
         env.Sim(TDuration::Minutes(2));
         UNIT_ASSERT(osiris && checkpoint && resumed);
-        UNIT_ASSERT(info->GetQuorumChecker().CheckQuorumForGroup(durable));
+        UNIT_ASSERT(TBlobStorageGroupInfo::CheckGeometryQuorumForGroup(durable));
         UNIT_ASSERT(!durable[info->GetOrderNumber(flaky)]);
         UNIT_ASSERT(resumed->Guid == checkpoint->Guid && resumed->SyncedLsn >= checkpoint->SyncedLsn);
         env.Runtime->FilterFunction = {};

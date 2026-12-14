@@ -5,6 +5,8 @@
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/protobuf/json/proto2json.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT EService::MVP
+
 namespace NMVP::NOIDC {
 
 const TMvpLogContext* TExtensionWhoamiWorker::GetLogContext() const {
@@ -36,14 +38,19 @@ void TExtensionWhoamiWorker::Bootstrap() {
 }
 
 void TExtensionWhoamiWorker::Handle(TEvPrivate::TEvGetProfileResponse::TPtr event) {
-    LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Whoami Extension Info: OK");
+    YDB_LOG_DEBUG("Whoami Extension Info: OK",
+        {"logPrefix", GetLogPrefix()});
     IamResponse = std::move(event);
     RequestContext.reset();
     ApplyIfReady();
 }
 
 void TExtensionWhoamiWorker::Handle(TEvPrivate::TEvErrorResponse::TPtr event) {
-    LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Whoami Extension Info " << event->Get()->Status << ": " << event->Get()->Message << ", " << event->Get()->Details);
+    YDB_LOG_DEBUG("Whoami Extension Info",
+        {"logPrefix", GetLogPrefix()},
+        {"status", event->Get()->Status},
+        {"message", event->Get()->Message},
+        {"details", event->Get()->Details});
     IamError = std::move(event);
     RequestContext.reset();
     ApplyIfReady();
@@ -128,7 +135,9 @@ void TExtensionWhoamiWorker::ApplyExtension() {
         if (!error) {
             error = "Can not process request to protected resource";
         }
-        LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Incoming client error for protected resource: " << error);
+        YDB_LOG_DEBUG("Incoming client error for protected resource",
+            {"logPrefix", GetLogPrefix()},
+            {"error", error});
         SetExtendedError(errorJson, "Ydb", "ClientError", error);
     }
 

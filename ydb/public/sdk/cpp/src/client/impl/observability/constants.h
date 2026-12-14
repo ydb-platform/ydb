@@ -137,6 +137,9 @@ inline constexpr std::string_view kTopicReaderDeliveredMessages  = "ydb.topic.re
 inline constexpr std::string_view kTopicReaderCommitQueued       = "ydb.topic.reader.commit.queued";
 inline constexpr std::string_view kTopicReaderCommitAcknowledged = "ydb.topic.reader.commit.acknowledged";
 
+inline constexpr std::string_view kTopicReaderReceivedBytes = "ydb.topic.reader.received.bytes";
+inline constexpr std::string_view kTopicReaderSessionErrors = "ydb.topic.reader.session.errors";
+
 } // namespace MetricName
 
 // ---------------------------------------------------------------------------
@@ -153,6 +156,11 @@ inline constexpr std::string_view kTopicReaderCommitQueued =
 inline constexpr std::string_view kTopicReaderCommitAcknowledged =
     "The number of messages in commit ranges completed by successful acknowledgements.";
 
+inline constexpr std::string_view kTopicReaderReceivedBytes =
+    "The number of bytes reported by received Topic read responses.";
+inline constexpr std::string_view kTopicReaderSessionErrors =
+    "The number of Topic reader stream errors that lead to recovery or termination.";
+
 } // namespace MetricDescription
 
 // ---------------------------------------------------------------------------
@@ -166,6 +174,9 @@ inline constexpr std::string_view kRequest   = "{request}";
 inline constexpr std::string_view kTimeout   = "{timeout}";
 inline constexpr std::string_view kSession   = "{session}";
 inline constexpr std::string_view kMessage   = "{message}";
+
+inline constexpr std::string_view kBytes = "By";
+inline constexpr std::string_view kError = "{error}";
 
 } // namespace MetricUnit
 
@@ -187,6 +198,9 @@ inline constexpr std::string_view kDatabase   = "database";
 inline constexpr std::string_view kTopic      = "topic";
 inline constexpr std::string_view kConsumer   = "consumer";
 inline constexpr std::string_view kReaderName = "reader.name";
+
+inline constexpr std::string_view kRetryDecision = "retry_decision";
+inline constexpr std::string_view kStatusCode = "status_code";
 
 } // namespace MetricLabel
 

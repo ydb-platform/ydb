@@ -24,6 +24,16 @@ namespace NKikimr::NBsController {
 
         bool Execute(TTransactionContext& txc, const TActorContext&) override {
             Y_ABORT_UNLESS(Self->StorageConfig);
+            // Removing a backup pile definition also releases its name for reuse. Keep settings while it is INACTIVE.
+            for (auto it = Self->BackupPileS3Settings.begin(); it != Self->BackupPileS3Settings.end(); ) {
+                const auto* pile = Self->BridgeInfo ? Self->BridgeInfo->ResolvePile(it->first) : nullptr;
+                if (pile && pile->Type == NKikimrBridge::BACKUP && it->second.MatchesDefinition(*pile)) {
+                    ++it;
+                } else {
+                    NIceDb::TNiceDb(txc.DB).Table<Schema::BackupPileS3Settings>().Key(it->first).Delete();
+                    it = Self->BackupPileS3Settings.erase(it);
+                }
+            }
             const auto& config = *Self->StorageConfig;
             const auto& rules = config.GetBlobStorageConfig().GetStoragePoolPileOverrides();
             auto& applied = Self->AppliedPileOverrides;

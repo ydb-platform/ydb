@@ -18,7 +18,7 @@ class TPartGroupBtreeIndexIter : public IPartGroupIndexIter {
     using TBtreeIndexMeta = NPage::TBtreeIndexMeta;
 
     struct TNodeState {
-        TPageLocation Location;
+        TPageRef Ref;
         TRowId BeginRowId;
         TRowId EndRowId;
         TCellsIterable BeginKey;
@@ -26,8 +26,13 @@ class TPartGroupBtreeIndexIter : public IPartGroupIndexIter {
         std::optional<TBtreeIndexNode> Node;
         std::optional<TRecIdx> Pos;
 
-        TNodeState(const TPageLocation& location, TRowId beginRowId, TRowId endRowId, TCellsIterable beginKey, TCellsIterable endKey)
-            : Location(location)
+        TNodeState(
+                const TPageRef& ref,
+                TRowId beginRowId,
+                TRowId endRowId,
+                TCellsIterable beginKey,
+                TCellsIterable endKey)
+            : Ref(ref)
             , BeginRowId(beginRowId)
             , EndRowId(endRowId)
             , BeginKey(beginKey)
@@ -118,7 +123,8 @@ public:
         , State(Reserve(Meta.LevelCount() + 1))
     {
         const static TCellsIterable EmptyKey(static_cast<const char*>(nullptr), TColumns());
-        State.emplace_back(Part->IndexPages.GetRootLocation(Part, GroupId), 0, GetEndRowId(), EmptyKey, EmptyKey);
+        TPageRef root = Meta.HasRootV2() ? TPageRef(Meta.RootV2) : TPageRef(Meta.RootV1PageId());
+        State.emplace_back(root, 0, GetEndRowId(), EmptyKey, EmptyKey);
     }
 
     EReady Seek(TRowId rowId) override {
@@ -250,8 +256,12 @@ public:
     }
 
     TPageLocation GetLocation() const override {
+        return ResolvePageLocation(Part, *GetStoredPageRef(), GroupId);
+    }
+
+    const TPageRef* GetStoredPageRef() const override {
         Y_ENSURE(IsLeaf());
-        return State.back().Location;
+        return &State.back().Ref;
     }
 
     TRowId GetRowId() const override {
@@ -345,13 +355,13 @@ private:
         current.Pos.emplace(pos);
 
         bool isLeafLevel = State.size() == Meta.LevelCount();
-        auto location = current.Node->GetChildLocation(pos, isLeafLevel, Part, GroupId);
+        auto ref = current.Node->GetChild(pos, isLeafLevel);
         TRowId beginRowId = pos ? current.Node->GetChildRowCount(pos - 1) : current.BeginRowId;
         TRowId endRowId = current.Node->GetChildRowCount(pos);
         TCellsIterable beginKey = pos ? current.Node->GetKeyCellsIterable(pos - 1, GroupInfo.ColsKeyIdx) : current.BeginKey;
         TCellsIterable endKey = pos < current.Node->GetKeysCount() ? current.Node->GetKeyCellsIterable(pos, GroupInfo.ColsKeyIdx) : current.EndKey;
 
-        State.emplace_back(location, beginRowId, endRowId, beginKey, endKey);
+        State.emplace_back(ref, beginRowId, endRowId, beginKey, endKey);
     }
 
     bool TryLoad(TNodeState& state) {
@@ -359,7 +369,10 @@ private:
             return true;
         }
 
-        auto page = Env->TryGetIndexPage(Part, state.Location, GroupId);
+        const auto* location = std::get_if<TPageLocation>(&state.Ref);
+        const auto* page = location
+            ? Env->TryGetIndexPage(Part, *location, GroupId)
+            : Env->TryGetIndexPageById(Part, std::get<TPageId>(state.Ref), GroupId);
         if (page) {
             state.Node.emplace(*page, Meta.HasRootV2());
             return true;

@@ -4,6 +4,7 @@
 #include "service_initializer.h"
 #include "kikimr_services_initializers.h"
 
+#include <ydb/core/driver_lib/federated_query/grpc/grpc_factory.h>
 #include <ydb/core/kqp/common/warmup/warmup.h>
 #include <ydb/core/kqp/common/dynamic_function_registry/dynamic_function_registry.h>
 #include <ydb/core/kqp/common/simple/services.h>
@@ -100,8 +101,6 @@
 #include <ydb/core/tablet/tablet_monitoring_proxy.h>
 #include <ydb/core/tablet/tablet_counters_aggregator.h>
 
-#include <ydb/core/transfer/transfer_writer.h>
-
 #include <ydb/core/tx/tx.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
@@ -131,9 +130,6 @@
 #include <ydb/services/dynamic_config/grpc_service.h>
 #include <ydb/services/datastreams/grpc_service.h>
 #include <ydb/services/discovery/grpc_service.h>
-#include <ydb/services/fq/grpc_service.h>
-#include <ydb/services/fq/private_grpc.h>
-#include <ydb/services/fq/ydb_over_fq.h>
 #include <ydb/services/kesus/grpc_service.h>
 #include <ydb/services/keyvalue/grpc_service_v1.h>
 #include <ydb/services/keyvalue/grpc_service_v2.h>
@@ -1282,16 +1278,20 @@ TGRpcServers TKikimrRunner::CreateGRpcServers(const TKikimrRunConfig& runConfig)
                 grpcRequestProxies[0], hasDataStreams.IsRlAllowed()));
         }
 
-        if (hasYandexQuery) {
-            server.AddService(new NGRpcService::TGRpcFederatedQueryService(ActorSystem.Get(), Counters, grpcRequestProxies[0]));
-            server.AddService(new NGRpcService::TGRpcFqPrivateTaskService(ActorSystem.Get(), Counters, grpcRequestProxies[0]));
-
-            if (!hasTableService && !hasSchemeService) {
-                server.AddService(new NGRpcService::TGrpcTableOverFqService(ActorSystem.Get(), Counters, grpcRequestProxies[0]));
-                server.AddService(new NGRpcService::TGrpcSchemeOverFqService(ActorSystem.Get(), Counters, grpcRequestProxies[0]));
+        if (hasYandexQuery || hasYandexQueryPrivate) {
+            Y_ENSURE(ModuleFactories && ModuleFactories->FederatedQueryGrpcServicesFactory,
+                "Federated Query gRPC services are not configured");
+            const TFederatedQueryGrpcConfig fqConfig{
+                .Public = hasYandexQuery,
+                .Private = hasYandexQueryPrivate,
+                .Table = hasTableService,
+                .Scheme = hasSchemeService,
+            };
+            for (const auto& service : ModuleFactories->FederatedQueryGrpcServicesFactory->CreateGrpcServices(
+                fqConfig, ActorSystem.Get(), Counters, grpcRequestProxies[0]))
+            {
+                server.AddService(service);
             }
-        }   /* REMOVE */ else /* THIS else as well and separate ifs */ if (hasYandexQueryPrivate) {
-            server.AddService(new NGRpcService::TGRpcFqPrivateTaskService(ActorSystem.Get(), Counters, grpcRequestProxies[0]));
         }
 
         if (hasQueryService) {
@@ -1671,11 +1671,14 @@ void TKikimrRunner::InitializeAppData(const TKikimrRunConfig& runConfig)
         ModuleFactories->SqlBackupProvider.reset(NSchemeShard::NSqlBackup::CreateProvider());
     }
     AppData->SqlBackupProvider = ModuleFactories->SqlBackupProvider.get();
+    // TODO: Remove this backward-compatible initialization once all applications
+    // explicitly configure their Federated Query gRPC services factory.
+    if (!ModuleFactories->FederatedQueryGrpcServicesFactory) {
+        ModuleFactories->FederatedQueryGrpcServicesFactory.reset(CreateFederatedQueryGrpcServicesFactory());
+    }
     AppData->ConfigSwissKnife = ModuleFactories ? ModuleFactories->ConfigSwissKnife.get() : nullptr;
 
-    AppData->TransferWriterFactory = ModuleFactories && ModuleFactories->TransferWriterFactory
-        ? ModuleFactories->TransferWriterFactory
-        : std::make_shared<NKikimr::NReplication::NTransfer::TTransferWriterFactory>();
+    AppData->TransferWriterFactory = ModuleFactories ? ModuleFactories->TransferWriterFactory : nullptr;
 
     AppData->SqsAuthFactory = ModuleFactories
         ? ModuleFactories->SqsAuthFactory.get()

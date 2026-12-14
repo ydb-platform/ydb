@@ -4609,7 +4609,7 @@ namespace {
         if constexpr (LPartitionsByKeys) {
             input->SetTypeAnn(ctx.Expr.MakeType<TListExprType>(&GetSeqItemType(*lambdaFinalHandler->GetTypeAnn())));
         } else {
-            if (!ctx.Types.FixedPartitionsByKeysBehavior) {
+            if (!ctx.Types.FixedPartitionsByKeysAndLMapBehavior) {
                 input->SetTypeAnn(lambdaFinalHandler->GetTypeAnn());
                 return IGraphTransformer::TStatus::Ok;
             }

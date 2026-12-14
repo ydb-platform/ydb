@@ -149,7 +149,10 @@ public:
 
     // Transitions a pending write (see the byteCount-only constructor) to the
     // written state once a quorum of PBuffers confirmed it.
-    void OnWritten(THostMask writeRequested, THostMask writeConfirmed);
+    void OnWritten(TWriteHostsState hosts);
+
+    // Records the answers that came after the client reply.
+    void OnBelatedWrite(TWriteHostsState hosts);
 
     [[nodiscard]] EState GetState() const;
 
@@ -171,8 +174,7 @@ public:
     void RequestErase(THostIndex host);
     void ConfirmErase(THostIndex host);
     void EraseFailed(THostIndex host);
-    // Enabled hosts where a write was requested but erase is not yet
-    // requested/confirmed.
+    // Enabled hosts with all writes answered and no erase in flight or done.
     [[nodiscard]] THostMask GetEraseNeeded() const;
     [[nodiscard]] bool IsDataOnlyInPBuffers() const;
     [[nodiscard]] bool CanBeCoveredByRestoreBarrier() const;
@@ -231,8 +233,8 @@ private:
 
     THostMask DesiredDDisks;
     THostMask Disabled;
-    THostMask WriteRequested;
-    THostMask WriteConfirmed;
+    // What is known about the copies of the write on the PBuffer hosts.
+    TWriteHostsState WriteHosts;
     THostMask FlushRequested;
     THostMask FlushConfirmed;
     THostMask EraseRequested;

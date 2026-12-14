@@ -3575,13 +3575,11 @@ void TPDisk::ProcessFastOperationsQueue() {
                 MarkChunksAsReleased(static_cast<TReleaseChunks&>(*req));
                 break;
             case ERequestType::RequestReadMetadata:
-                ProcessReadMetadata(std::move(req));
+            case ERequestType::RequestWriteMetadata:
+                EnqueueMetadataRequest(std::move(req));
                 break;
             case ERequestType::RequestInitialReadMetadataResult:
                 ProcessInitialReadMetadataResult(static_cast<TInitialReadMetadataResult&>(*req));
-                break;
-            case ERequestType::RequestWriteMetadata:
-                ProcessWriteMetadata(std::move(req));
                 break;
             case ERequestType::RequestWriteMetadataResult:
                 ProcessWriteMetadataResult(static_cast<TWriteMetadataResult&>(*req));

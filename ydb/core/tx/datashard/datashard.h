@@ -416,6 +416,9 @@ namespace TEvDataShard {
         EvDeltaKMeansRequest,
         EvDeltaKMeansResponse,
 
+        EvPublishChecksumResult,
+        EvPublishChecksumResultResponse,
+
         EvEnd
     };
 
@@ -1297,6 +1300,12 @@ namespace TEvDataShard {
                                                          NKikimrTxDataShard::TEvGetDataHistogramResponse,
                                                          TEvDataShard::EvGetDataHistogramResponse> {
     };
+
+    struct TEvPublishChecksumResult: TEventPB<TEvPublishChecksumResult, NKikimrTxDataShard::TEvPublishChecksumResult, EvPublishChecksumResult> {
+    };
+
+    struct TEvPublishChecksumResultResponse
+        : TEventPB<TEvPublishChecksumResultResponse, NKikimrTxDataShard::TEvPublishChecksumResultResponse, EvPublishChecksumResultResponse> {};
 
     struct TEvRefreshVolatileSnapshotRequest
         : public TEventPB<TEvRefreshVolatileSnapshotRequest,

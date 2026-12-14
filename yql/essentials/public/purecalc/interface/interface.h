@@ -3,6 +3,9 @@
 #include <yql/essentials/public/mkql_alloc/memory_usage_api.h>
 
 #include "fwd.h"
+#include "exception.h"
+#include <yql/essentials/public/terminate_exception/terminate_exception.h>
+#include <yql/essentials/public/purecalc/abi/interface/worker.h>
 #include "wrappers.h"
 
 #include <yql/essentials/core/user_data/yql_user_data.h>
@@ -29,8 +32,6 @@
 #include <util/stream/output.h>
 
 #include <utility>
-
-class ITimeProvider;
 
 namespace NKikimr::NMiniKQL {
 class TScopedAlloc;
@@ -557,7 +558,7 @@ public:
     /**
      * Return a worker to the factory for possible reuse
      */
-    virtual void ReturnWorker(IWorker* worker) = 0;
+    virtual void ReturnWorker(TWorker* worker) = 0;
 };
 
 class TReleaseWorker {
@@ -618,165 +619,166 @@ class TWorkerTerminatorGuard;
  * Usually, users do not interact with workers directly. They use program instance entry points such as streams
  * and consumers instead. The only case when one would have to to interact with workers is when implementing
  * custom io-specification.
+ *
+ * Accessors marked ABI-unstable expose implementation objects. They require a
+ * matching source build (purecalc/impl or its variants), never an internalized
+ * library. Use the UDF interfaces and allocator guards for ABI-safe specifications.
  */
-class IWorker {
-protected:
-    friend class TReleaseWorker;
-    /**
-     * Cleanup the worker and return to a worker factory for reuse
-     */
-    virtual void Release() = 0;
-
+class TWorker: public NAbi::TWorkerV1 {
 public:
-    virtual ~IWorker() = default;
-
-    // Allocations and unboxed-value destruction must run with this allocator attached.
-    TWorkerAllocatorHandle GetAllocatorHandle();
-    NKikimr::NMiniKQL::TAllocatorApiV1 GetAllocatorApi();
-    // Borrowed accounting header; values using it must be released before the worker.
-    NKikimr::NMiniKQL::TMemoryUsageApiV1* GetMemoryUsageApi();
     using TExceptionMessageConsumer = void* (*)(const char*, uint64_t);
     using TExceptionMessageHandler = void* (*)(TExceptionMessageConsumer) noexcept;
-    // Called inside a catch handler with a shared C++ exception runtime. Format
-    // using the worker's exception types and consume the borrowed message without
-    // throwing. The consumer returns its own opaque error handle and retains no exception.
-    TExceptionMessageHandler GetExceptionMessageHandler() const;
-    void AcquireAllocator();
-    void ReleaseAllocator();
+    void Release() noexcept {
+        NAbi::TWorkerV1::Release(Context);
+    }
+    void Destroy() noexcept {
+        NAbi::TWorkerV1::Destroy(Context);
+    }
+    TWorkerAllocatorHandle GetAllocatorHandle();
+    // Allocations and UDF value destruction require this worker's allocator.
+    NKikimr::NMiniKQL::TAllocatorApiV1 GetAllocatorApi() {
+        return Allocator;
+    }
+    // Borrowed accounting header; its users must be released before the worker.
+    NKikimr::NMiniKQL::TMemoryUsageApiV1* GetMemoryUsageApi() {
+        return MemoryUsage;
+    }
+    // Call inside a catch handler with a shared C++ exception runtime. The
+    // consumer must copy the borrowed message without throwing.
+    TExceptionMessageHandler GetExceptionMessageHandler() const {
+        return ExceptionMessage;
+    }
+    // The refiner's context must outlive this worker. Called only while handling
+    // an exception; Generic without a diagnostic delegates to the implementation.
+    void SetExceptionRefiner(NAbi::TExceptionClassifierV1 refiner) {
+        ExceptionRefiner = refiner;
+    }
+    NAbi::TExceptionClassifierV1 GetExceptionClassifier() const {
+        return {.Context = this, .Classify = [](const void* context, NAbi::TExceptionDetailsV1* details,
+                                                NAbi::TExceptionMessageConsumerV1 consume) noexcept {
+                    *details = {};
+                    const auto* worker = static_cast<const TWorker*>(context);
+                    if (worker->ExceptionRefiner.Classify) {
+                        const auto kind = worker->ExceptionRefiner.Classify(worker->ExceptionRefiner.Context, details, consume);
+                        if (kind != NAbi::EExceptionKindV1::Generic || details->Diagnostic) {
+                            return kind;
+                        }
+                    }
+                    try {
+                        throw;
+                    } catch (const TMemoryException&) {
+                        return NAbi::EExceptionKindV1::Memory;
+                    } catch (const NKikimr::NMiniKQL::TTerminateException&) {
+                        return NAbi::EExceptionKindV1::Terminate;
+                    } catch (const TSystemError& error) {
+                        details->SystemStatus = error.Status();
+                        return NAbi::EExceptionKindV1::System;
+                    } catch (...) {
+                        return worker->ClassifyException(&details->SystemStatus);
+                    }
+                }};
+    }
+    // Reconstruct implementation exceptions from their ABI kind and diagnostic.
+    template <class TFunction>
+    decltype(auto) Invoke(TFunction&& function) const {
+        try {
+            return std::forward<TFunction>(function)();
+        } catch (...) {
+            RethrowException();
+        }
+    }
+    [[noreturn]] void RethrowException() const;
+    void AcquireAllocator() {
+        AllocatorScope.Acquire(AllocatorScope.Context);
+    }
+    void ReleaseAllocator() {
+        AllocatorScope.Release(AllocatorScope.Context);
+    }
     [[nodiscard]] TWorkerAllocatorGuard BindAllocator();
     [[nodiscard]] TWorkerTerminatorGuard BindTerminator();
-    const NKikimr::NUdf::IValueBuilder* GetValueBuilder();
-    const NKikimr::NUdf::ITypeInfoHelper::TPtr& GetTypeInfoHelper();
+    const NKikimr::NUdf::IValueBuilder* GetValueBuilder() {
+        return ValueBuilder;
+    }
+    NKikimr::NUdf::ITypeInfoHelper* GetTypeInfoHelper() {
+        return TypeInfoHelper;
+    }
     const NKikimr::NUdf::TType* GetUdfInputType(ui32 inputIndex = 0) const;
-    const NKikimr::NUdf::TType* GetUdfOutputType() const;
-    // Physical row types, including block wrappers and the batch-length column.
+    const NKikimr::NUdf::TType* GetUdfOutputType() const {
+        return OutputType;
+    }
+    // Physical row types include block wrappers and the batch-length column.
     const NKikimr::NUdf::TType* GetUdfRawInputType(ui32 inputIndex = 0) const;
-    const NKikimr::NUdf::TType* GetUdfRawOutputType() const;
-    // Wrap a stream as a single-pass list. Requires the worker allocator to be attached.
+    const NKikimr::NUdf::TType* GetUdfRawOutputType() const {
+        return RawOutputType;
+    }
+    // Single-pass list; requires the worker allocator to be attached.
     NKikimr::NUdf::TUnboxedValue MakeForwardList(NKikimr::NUdf::TUnboxedValue stream);
-    const NKikimr::NUdf::TType* MakeListType(const NKikimr::NUdf::TType* itemType);
-    const NKikimr::NUdf::TType* MakeStreamType(const NKikimr::NUdf::TType* itemType);
-
-    /**
-     * Number of inputs for this program.
-     */
-    virtual ui32 GetInputsCount() const = 0;
-
-    /**
-     * MiniKQL input struct type of specified input for this program. Type is equivalent to the deduced input
-     * schema (see IWorker::MakeInputSchema())
-     *
-     * If ``original`` is set to ``true``, returns type without virtual system columns.
-     */
-    virtual const NKikimr::NMiniKQL::TStructType* GetInputType(ui32, bool original = false) const = 0;
-    /**
-     * Overload for single-input programs.
-     */
-    virtual const NKikimr::NMiniKQL::TStructType* GetInputType(bool original = false) const = 0;
-
-    /**
-     * MiniKQL input struct type of the specified input for this program.
-     * The returned type is the actual type of the specified input node.
-     */
-    virtual const NKikimr::NMiniKQL::TStructType* GetRawInputType(ui32) const = 0;
-    /**
-     * Overload for single-input programs.
-     */
-    virtual const NKikimr::NMiniKQL::TStructType* GetRawInputType() const = 0;
-
-    /**
-     * MiniKQL output struct type for this program. The returned type is equivalent to the deduced output
-     * schema (see IWorker::MakeFullOutputSchema()).
-     */
-    virtual const NKikimr::NMiniKQL::TType* GetOutputType() const = 0;
-
-    /**
-     * MiniKQL output struct type for this program. The returned type is
-     * the actual type of the root node.
-     */
-    virtual const NKikimr::NMiniKQL::TType* GetRawOutputType() const = 0;
-
-    /**
-     * Make input type schema for specified input as deduced by program optimizer. This schema is equivalent
-     * to one provided by input spec up to the order of the fields in structures.
-     */
-    virtual NYT::TNode MakeInputSchema(ui32) const = 0;
-    /**
-     * Overload for single-input programs.
-     */
-    virtual NYT::TNode MakeInputSchema() const = 0;
-
-    /**
-     * Make output type schema as deduced by program optimizer. If output spec provides its own schema, than
-     * this schema is equivalent to one provided by output spec up to the order of the fields in structures.
-     */
-    /// @{
-    /**
-     * Overload for single-table output programs (i.e. output type is struct).
-     */
-    virtual NYT::TNode MakeOutputSchema() const = 0;
-    /**
-     * Overload for multi-table output programs (i.e. output type is variant over tuple).
-     */
-    virtual NYT::TNode MakeOutputSchema(ui32) const = 0;
-    /**
-     * Overload for multi-table output programs (i.e. output type is variant over struct).
-     */
-    virtual NYT::TNode MakeOutputSchema(TStringBuf) const = 0;
-    /// @}
-
-    /**
-     * Generates full output schema. For single-output programs returns struct type, for multi-output programs
-     * returns variant type.
-     *
-     * Warning: calling this function may result in extended memory usage for large number of output tables.
-     */
-    virtual NYT::TNode MakeFullOutputSchema() const = 0;
-
-    /**
-     * Get scoped alloc used in this worker.
-     */
-    virtual NKikimr::NMiniKQL::TScopedAlloc& GetScopedAlloc() = 0;
-
-    /**
-     * Get computation graph.
-     */
-    virtual NKikimr::NMiniKQL::IComputationGraph& GetGraph() = 0;
-
-    /**
-     * Get function registry for this worker.
-     */
-    virtual const NKikimr::NMiniKQL::IFunctionRegistry& GetFunctionRegistry() const = 0;
-
-    /**
-     * Get type environment for this worker.
-     */
-    virtual NKikimr::NMiniKQL::TTypeEnvironment& GetTypeEnvironment() = 0;
-
-    /**
-     * Get llvm settings for this worker.
-     */
-    virtual const TString& GetLLVMSettings() const = 0;
-
-    /**
-     * Get YT Type V3 flags
-     */
-    virtual ui64 GetNativeYtTypeFlags() const = 0;
-
-    /**
-     * Get time provider
-     */
-    virtual ITimeProvider* GetTimeProvider() const = 0;
-
-    /**
-     * Release all input data from worker state
-     */
-    virtual void Invalidate() = 0;
-
-    /**
-     * Check worker state. Should be called after finish of processing. Preliminary calls are allowed too to detect early errors.
-     */
-    virtual void CheckState(bool isFinished) = 0;
+    const NKikimr::NUdf::TType* MakeListType(const NKikimr::NUdf::TType* type);
+    const NKikimr::NUdf::TType* MakeStreamType(const NKikimr::NUdf::TType* type);
+    ui32 GetInputsCount() const {
+        return InputsCount;
+    }
+    // ABI-unstable MiniKQL type accessors: source builds only, never internalized libraries.
+    // Use GetUdf*Type() and GetTypeInfoHelper() across the ABI.
+    // Original input types exclude virtual system columns.
+    const NKikimr::NMiniKQL::TStructType* GetInputType(ui32 index, bool original = false) const {
+        Y_ENSURE(index < InputsCount, "Invalid input index " << index);
+        return static_cast<const NKikimr::NMiniKQL::TStructType*>((original ? OriginalInputTypes : InputTypes)[index]);
+    }
+    const NKikimr::NMiniKQL::TStructType* GetInputType(bool original = false) const {
+        Y_ENSURE(InputsCount == 1, "GetInputType requires a single input");
+        return GetInputType(0, original);
+    }
+    const NKikimr::NMiniKQL::TStructType* GetRawInputType(ui32 index) const {
+        return static_cast<const NKikimr::NMiniKQL::TStructType*>(GetUdfRawInputType(index));
+    }
+    const NKikimr::NMiniKQL::TStructType* GetRawInputType() const {
+        Y_ENSURE(InputsCount == 1, "GetRawInputType requires a single input");
+        return GetRawInputType(0);
+    }
+    const NKikimr::NMiniKQL::TType* GetOutputType() const {
+        return static_cast<const NKikimr::NMiniKQL::TType*>(OutputType);
+    }
+    const NKikimr::NMiniKQL::TType* GetRawOutputType() const {
+        return static_cast<const NKikimr::NMiniKQL::TType*>(RawOutputType);
+    }
+    NYT::TNode MakeInputSchema(ui32 index) const;
+    NYT::TNode MakeInputSchema() const;
+    NYT::TNode MakeOutputSchema() const;
+    NYT::TNode MakeOutputSchema(ui32 index) const;
+    NYT::TNode MakeOutputSchema(TStringBuf name) const;
+    NYT::TNode MakeFullOutputSchema() const;
+    // ABI-unstable: source builds only. Use BindAllocator()/GetAllocatorHandle() across the ABI.
+    NKikimr::NMiniKQL::TScopedAlloc& GetScopedAlloc() {
+        return *static_cast<NKikimr::NMiniKQL::TScopedAlloc*>(ScopedAlloc);
+    }
+    // ABI-unstable: exposes the implementation's graph; source builds only.
+    NKikimr::NMiniKQL::IComputationGraph& GetGraph() {
+        return *static_cast<NKikimr::NMiniKQL::IComputationGraph*>(Graph);
+    }
+    // ABI-unstable: exposes the implementation's function registry; source builds only.
+    const NKikimr::NMiniKQL::IFunctionRegistry& GetFunctionRegistry() const {
+        return *static_cast<const NKikimr::NMiniKQL::IFunctionRegistry*>(FunctionRegistry);
+    }
+    // ABI-unstable: exposes the implementation's type environment; source builds only.
+    NKikimr::NMiniKQL::TTypeEnvironment& GetTypeEnvironment() {
+        return *static_cast<NKikimr::NMiniKQL::TTypeEnvironment*>(TypeEnvironment);
+    }
+    TString GetLLVMSettings() const {
+        return TString(LLVMSettings.Data, LLVMSettings.Size);
+    }
+    ui64 GetNativeYtTypeFlags() const {
+        return NativeYtTypeFlags;
+    }
+    ui64 GetCurrentTimeMicroseconds() const {
+        return Invoke([&] { return CurrentTimeMicroseconds(Context); });
+    }
+    void Invalidate() {
+        Invoke([&] { NAbi::TWorkerV1::Invalidate(Context); });
+    }
+    void CheckState(bool finished) {
+        Invoke([&] { NAbi::TWorkerV1::CheckState(Context, finished); });
+    }
 };
 
 // Non-owning handle, valid until the worker's allocator is destroyed, including graph teardown.
@@ -785,10 +787,10 @@ public:
     [[nodiscard]] TWorkerAllocatorUnguard Unbind() const;
 
 private:
-    friend class IWorker;
+    friend class TWorker;
     friend class TWorkerAllocatorUnguard;
-    explicit TWorkerAllocatorHandle(NKikimr::NMiniKQL::TScopedAlloc* allocator);
-    NKikimr::NMiniKQL::TScopedAlloc* Allocator_;
+    explicit TWorkerAllocatorHandle(NAbi::TAllocatorScopeV1 allocator);
+    NAbi::TAllocatorScopeV1 Allocator_;
 };
 
 class TWorkerAllocatorUnguard: private TNonCopyable {
@@ -797,97 +799,73 @@ public:
     ~TWorkerAllocatorUnguard();
 
 private:
-    NKikimr::NMiniKQL::TScopedAlloc* Allocator_;
+    NAbi::TAllocatorScopeV1 Allocator_;
 };
 
 class TWorkerAllocatorGuard: private TNonCopyable {
 public:
-    explicit TWorkerAllocatorGuard(IWorker& worker);
+    explicit TWorkerAllocatorGuard(TWorker& worker);
     ~TWorkerAllocatorGuard();
 
 private:
-    IWorker& Worker_;
+    TWorker& Worker_;
 };
 
 // Routes runtime termination through the worker and restores the previous handler on exit.
 class TWorkerTerminatorGuard: private TNonCopyable {
 public:
-    explicit TWorkerTerminatorGuard(IWorker& worker);
+    explicit TWorkerTerminatorGuard(TWorker& worker);
     ~TWorkerTerminatorGuard();
 
 private:
     void* PreviousTerminator_;
+    void (*RestoreTerminator_)(void*) noexcept;
 };
 
 /**
  * Worker which operates in pull stream mode.
  */
-class IPullStreamWorker: public IWorker {
+class IPullStreamWorker: public TWorker {
 public:
-    /**
-     * Set input computation graph node for specified input. The passed unboxed value should be a stream of
-     * structs. It should be created via the allocator associated with this very worker.
-     * This function can only be called once for each input.
-     */
-    virtual void SetInput(NKikimr::NUdf::TUnboxedValue&&, ui32) = 0;
-
-    /**
-     * Get the output computation graph node. The returned node will be a stream of structs or variants.
-     * This function cannot be called before setting an input value.
-     */
-    virtual NKikimr::NUdf::TUnboxedValue& GetOutput() = 0;
+    // Set each input once, using values allocated by this worker. Pull-stream
+    // workers require streams; pull-list workers require single-pass lists.
+    void SetInput(NKikimr::NUdf::TUnboxedValue&& value, ui32 index) {
+        Invoke([&] { NAbi::TWorkerV1::SetInput(Context, &value, index); });
+    }
+    // Borrowed output; all inputs must already be set.
+    NKikimr::NUdf::TUnboxedValue& GetOutput() {
+        return Invoke([&]() -> NKikimr::NUdf::TUnboxedValue& { return *NAbi::TWorkerV1::GetOutput(Context); });
+    }
+    NKikimr::NUdf::EFetchStatus Fetch(NKikimr::NUdf::TUnboxedValue& value) {
+        return Invoke([&] { return NAbi::TWorkerV1::GetOutput(Context)->Fetch(value); });
+    }
 };
 
-/**
- * Worker which operates in pull list mode.
- */
-class IPullListWorker: public IWorker {
+class IPullListWorker: public IPullStreamWorker {
 public:
-    /**
-     * Set input computation graph node for specified input. The passed unboxed value should be a list of
-     * structs. It should be created via the allocator associated with this very worker.
-     * This function can only be called once for each index.
-     */
-    virtual void SetInput(NKikimr::NUdf::TUnboxedValue&&, ui32) = 0;
-
-    /**
-     * Get the output computation graph node. The returned node will be a list of structs or variants.
-     * This function cannot be called before setting an input value.
-     */
-    virtual NKikimr::NUdf::TUnboxedValue& GetOutput() = 0;
-
-    /**
-     * Get iterator over the output list.
-     */
-    virtual NKikimr::NUdf::TUnboxedValue& GetOutputIterator() = 0;
-
-    /**
-     * Reset iterator to the beginning of the output list. After calling this function, GetOutputIterator()
-     * will return a fresh iterator; all previously returned iterators will become invalid.
-     */
-    virtual void ResetOutputIterator() = 0;
+    NKikimr::NUdf::TUnboxedValue& GetOutputIterator() {
+        return Invoke([&]() -> NKikimr::NUdf::TUnboxedValue& { return *NAbi::TWorkerV1::GetOutputIterator(Context); });
+    }
+    bool Next(NKikimr::NUdf::TUnboxedValue& value) {
+        return Invoke([&] { return NAbi::TWorkerV1::GetOutputIterator(Context)->Next(value); });
+    }
+    // Invalidates previously returned iterators.
+    void ResetOutputIterator() {
+        Invoke([&] { NAbi::TWorkerV1::ResetOutputIterator(Context); });
+    }
 };
 
-/**
- * Worker which operates in push stream mode.
- */
-class IPushStreamWorker: public IWorker {
+class IPushStreamWorker: public TWorker {
 public:
-    /**
-     * Set a consumer where the worker will relay its output. This function can only be called once.
-     */
-    virtual void SetConsumer(THolder<IConsumer<const NKikimr::NUdf::TUnboxedValue*>>) = 0;
-
-    /**
-     * Push new value to the graph, than feed all new output to the consumer. Values cannot be pushed before
-     * assigning a consumer.
-     */
-    virtual void Push(NKikimr::NUdf::TUnboxedValue&&) = 0;
-
-    /**
-     * Send finish event and clear the computation graph. No new values will be accepted.
-     */
-    virtual void OnFinish() = 0;
+    // Set once, before pushing input values.
+    void SetConsumer(THolder<IConsumer<const NKikimr::NUdf::TUnboxedValue*>> consumer);
+    void Push(NKikimr::NUdf::TUnboxedValue&& value) {
+        Invoke([&] { NAbi::TWorkerV1::Push(Context, &value); });
+    }
+    // Clears computation state; further input is invalid.
+    void OnFinish() {
+        Invoke([&] { NAbi::TWorkerV1::OnFinish(Context); });
+    }
 };
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -1297,6 +1275,7 @@ void ConfigureLogging(const TLoggingOptions& = {});
 
 /**
  * Create a new program factory.
+ * Call during startup, before starting threads that use the runtime.
  * Custom logging initialization could be preformed by a call to the ConfigureLogging method beforehand.
  * If the ConfigureLogging method has not been called the default logging initialization will be performed.
  */

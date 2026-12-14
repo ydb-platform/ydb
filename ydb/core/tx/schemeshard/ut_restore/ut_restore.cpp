@@ -9771,6 +9771,526 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         ShouldSucceedOnFulltextTableImpl(Materialized, EnableDataShardDirectPartImport, true, true);
     }
 
+    // The index data of a compact fulltext index is imported in batches, so its posting table must not
+    // run final compactions until the whole index is restored: a final compaction of a partially
+    // imported token may re-slice its gen==max segments in an order that the segments arriving later
+    // then intersect. KeepEraseMarkers is set at create and reset when the import is finalized.
+    void CompactFulltextImportKeepsEraseMarkers(bool replica, bool originalKeepEraseMarkers = false) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableIndexMaterialization(true));
+        runtime.GetAppData().FeatureFlags.SetEnableCompactFulltextIndex(true);
+        if (originalKeepEraseMarkers) {
+            // The destination requires erase markers to be kept by itself, so the import must not
+            // reset the flag when it is finalized.
+            auto policy = NLocalDb::CreateDefaultUserTablePolicy();
+            policy->KeepEraseMarkers = true;
+            runtime.GetAppData().DomainsInfo->AddCompactionPolicy(TDomainsInfo::UserTableDefaultPoicyName(), policy);
+        }
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+
+        if (replica) {
+            CreateReplicaPlaceholder(runtime, env, 10, "Table");
+        }
+
+        const auto tableScheme = TStringBuilder() << R"(
+            columns {
+              name: "key"
+              type { optional_type { item { type_id: UINT64 } } }
+            }
+            columns {
+              name: "value"
+              type { optional_type { item { type_id: UTF8 } } }
+            }
+            primary_key: "key"
+            indexes {
+              name: "index"
+              index_columns: "value"
+              global_fulltext_plain_index {
+                fulltext_settings {
+                  columns: {
+                    column: "value"
+                    analyzers: {
+                      tokenizer: STANDARD
+                      use_filter_lowercase: true
+                    }
+                  }
+                }
+              }
+            }
+        )";
+
+        // The key is an integer, so it can't be produced by the generic generator
+        auto data = GenerateTestData(tableScheme, {{"a", 1}});
+        data.Data[0] = TTestData("1,\"value1\"\n", data.Data[0].YsonStr);
+        // The scheme of the posting table of a compact fulltext index, exactly as
+        // CalcFulltextCompactImplTableDesc creates it, so that the import materializes the index
+        // rather than falling back to building it from the table data.
+        auto implData = GenerateTestData(R"(
+            columns {
+              name: "__ydb_token"
+              type { type_id: UTF8 }
+            }
+            columns {
+              name: "__ydb_generation"
+              type { type_id: UINT64 }
+              from_sequence { name: "__ydb_gen_sequence" }
+            }
+            columns {
+              name: "__ydb_max_id"
+              type { type_id: UINT64 }
+            }
+            columns {
+              name: "__ydb_added"
+              type { type_id: BOOL }
+            }
+            columns {
+              name: "__ydb_segment"
+              type { type_id: STRING }
+            }
+            primary_key: "__ydb_token"
+            primary_key: "__ydb_generation"
+            primary_key: "__ydb_max_id"
+        )", {{"b", 1}});
+        implData.Data[0] = TTestData("\"hello\",18446744073709551615,2,true,\"x\"\n", implData.Data[0].YsonStr);
+
+        bool createdWithFlag = false;
+        bool createdWithGenerations = false;
+        bool resetInFinalize = false;
+        auto observer = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](auto& ev) {
+            for (const auto& tx : ev->Get()->Record.GetTransaction()) {
+                if (tx.GetOperationType() == NKikimrSchemeOp::ESchemeOpCreateIndexedTable) {
+                    for (const auto& index : tx.GetCreateIndexedTable().GetIndexDescription()) {
+                        for (const auto& implTable : index.GetIndexImplTableDescriptions()) {
+                            const auto& policy = implTable.GetPartitionConfig().GetCompactionPolicy();
+                            if (policy.GetKeepEraseMarkers()) {
+                                createdWithFlag = true;
+                                // A partial policy (e.g. only KeepEraseMarkers, with zero generations)
+                                // would make every memtable flush rewrite the whole posting shard
+                                createdWithGenerations = createdWithGenerations || policy.GenerationSize() > 0;
+                            }
+                        }
+                    }
+                } else if (tx.GetOperationType() == NKikimrSchemeOp::ESchemeOpAlterTable) {
+                    const auto& alter = tx.GetAlterTable();
+                    const auto& policy = alter.GetPartitionConfig().GetCompactionPolicy();
+                    if (policy.HasKeepEraseMarkers() && !policy.GetKeepEraseMarkers()) {
+                        resetInFinalize = true;
+                        if (replica) {
+                            UNIT_ASSERT_VALUES_EQUAL(alter.GetReplicationConfig().GetImportState(),
+                                TTableReplicationConfig::IMPORTED);
+                        }
+                    }
+                }
+            }
+        });
+
+        Run(runtime, env, ConvertTestData({{"/a", data}, {"/a/index/indexImplTable", implData}}), R"(
+            ImportFromS3Settings {
+              endpoint: "localhost:%d"
+              scheme: HTTP
+              index_population_mode: INDEX_POPULATION_MODE_IMPORT
+              items {
+                source_prefix: "a"
+                destination_path: "/MyRoot/Table"
+              }
+            }
+        )");
+
+        UNIT_ASSERT_C(createdWithFlag, "KeepEraseMarkers must be set on the compact fulltext impl table");
+        UNIT_ASSERT_C(createdWithGenerations, "the impl table compaction policy must stay complete");
+        UNIT_ASSERT_VALUES_EQUAL_C(resetInFinalize, !originalKeepEraseMarkers,
+            "KeepEraseMarkers must be reset on finalize only when the import changed it");
+
+        if (replica) {
+            CheckImportedReplica(runtime, "/MyRoot/Table");
+        }
+
+        const TVector<TString> indexKeys{"value"};
+        for (const auto& implTable : NTableIndex::GetImplTables(NKikimrSchemeOp::EIndexTypeGlobalFulltextCompact, indexKeys)) {
+            const auto path = TString::Join("/MyRoot/Table/index/", implTable);
+            const auto desc = DescribePrivatePath(runtime, path, true, true);
+            UNIT_ASSERT_VALUES_EQUAL(desc.GetStatus(), NKikimrScheme::StatusSuccess);
+            const auto& policy = desc.GetPathDescription().GetTable().GetPartitionConfig().GetCompactionPolicy();
+            UNIT_ASSERT_VALUES_EQUAL_C(policy.GetKeepEraseMarkers(), originalKeepEraseMarkers, path);
+            UNIT_ASSERT_C(policy.GenerationSize() > 0, path);
+            if (replica) {
+                CheckImportedReplica(runtime, path);
+            }
+        }
+    }
+
+    Y_UNIT_TEST(CompactFulltextKeepsEraseMarkersOnImport) {
+        CompactFulltextImportKeepsEraseMarkers(false);
+    }
+
+    Y_UNIT_TEST(CompactFulltextKeepsOriginalKeepEraseMarkersOnImport) {
+        CompactFulltextImportKeepsEraseMarkers(false, true);
+    }
+
+    Y_UNIT_TEST(CompactFulltextKeepsEraseMarkersOnReplicaImport) {
+        CompactFulltextImportKeepsEraseMarkers(true);
+    }
+
+    // Materialized import of a table with a compact fulltext index: both the table data and the
+    // posting table data are imported as is, so the impl table is created with the temporary
+    // KeepEraseMarkers policy which the import has to reset afterwards
+    struct TCompactFulltextImportEnv {
+        TPortManager PortManager;
+        const ui16 Port;
+        TS3Mock S3Mock;
+
+        explicit TCompactFulltextImportEnv(bool withBuildIndex = false)
+            : Port(PortManager.GetPort())
+            , S3Mock(MakeDump(withBuildIndex), TS3Mock::TSettings(Port))
+        {
+            UNIT_ASSERT(S3Mock.Start());
+        }
+
+        TString Request() const {
+            return Sprintf(R"(
+                ImportFromS3Settings {
+                  endpoint: "localhost:%d"
+                  scheme: HTTP
+                  index_population_mode: INDEX_POPULATION_MODE_IMPORT
+                  items {
+                    source_prefix: "a"
+                    destination_path: "/MyRoot/Table"
+                  }
+                }
+            )", Port);
+        }
+
+    private:
+        static THashMap<TString, TString> MakeDump(bool withBuildIndex) {
+            const auto tableScheme = TStringBuilder() << R"(
+                columns {
+                  name: "key"
+                  type { optional_type { item { type_id: UINT64 } } }
+                }
+                columns {
+                  name: "value"
+                  type { optional_type { item { type_id: UTF8 } } }
+                }
+                primary_key: "key"
+                indexes {
+                  name: "index"
+                  index_columns: "value"
+                  global_fulltext_plain_index {
+                    fulltext_settings {
+                      columns: {
+                        column: "value"
+                        analyzers: {
+                          tokenizer: STANDARD
+                          use_filter_lowercase: true
+                        }
+                      }
+                    }
+                  }
+                }
+            )" << (withBuildIndex ? R"(
+                indexes {
+                  name: "by_key"
+                  index_columns: "key"
+                  global_index {}
+                }
+            )" : "");
+
+            auto a = GenerateTestData(tableScheme, {{"a", 1}});
+            // The key is an integer, so it can't be produced by the generic generator
+            a.Data[0] = TTestData("1,\"value1\"\n", a.Data[0].YsonStr);
+
+            auto b = GenerateTestData(R"(
+                columns {
+                  name: "__ydb_token"
+                  type { type_id: UTF8 }
+                }
+                columns {
+                  name: "__ydb_generation"
+                  type { type_id: UINT64 }
+                  from_sequence { name: "__ydb_gen_sequence" }
+                }
+                columns {
+                  name: "__ydb_max_id"
+                  type { type_id: UINT64 }
+                }
+                columns {
+                  name: "__ydb_added"
+                  type { type_id: BOOL }
+                }
+                columns {
+                  name: "__ydb_segment"
+                  type { type_id: STRING }
+                }
+                primary_key: "__ydb_token"
+                primary_key: "__ydb_generation"
+                primary_key: "__ydb_max_id"
+            )", {{"b", 1}});
+            b.Data[0] = TTestData("\"hello\",18446744073709551615,1,true,\"x\"\n", b.Data[0].YsonStr);
+
+            auto dump = ConvertTestData({{"/a", a}, {"/a/index/indexImplTable", b}});
+            if (withBuildIndex) {
+                // An incompatible impl table scheme makes the import build the index instead of
+                // importing it; the builder rejects an index repeating the table's primary key.
+                auto c = GenerateTestData(R"(
+                    columns {
+                      name: "incompatible"
+                      type { type_id: UTF8 }
+                    }
+                    primary_key: "incompatible"
+                )", {{"c", 1}});
+                for (auto& [key, value] : ConvertTestData({{"/a/by_key/indexImplTable", c}})) {
+                    dump.emplace(key, value);
+                }
+            }
+            return dump;
+        }
+    };
+
+    void AssertCompactFulltextEraseMarkersReset(TTestBasicRuntime& runtime) {
+        const auto implDesc = DescribePrivatePath(runtime, "/MyRoot/Table/index/indexImplTable", true, true);
+        UNIT_ASSERT_VALUES_EQUAL(implDesc.GetStatus(), NKikimrScheme::StatusSuccess);
+        const auto& policy = implDesc.GetPathDescription().GetTable().GetPartitionConfig().GetCompactionPolicy();
+        UNIT_ASSERT_C(!policy.GetKeepEraseMarkers(), "KeepEraseMarkers must be reset on cancel");
+        UNIT_ASSERT_C(policy.GenerationSize() > 0, "the impl table compaction policy must stay complete");
+    }
+
+    // Cancelling mid-import must restore the temporary KeepEraseMarkers policy of the impl tables
+    // left in place, but must not finalize the replica destination: it has to stay IMPORTING.
+    Y_UNIT_TEST(CompactFulltextCancelRestoresEraseMarkersOnReplica) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableIndexMaterialization(true));
+        runtime.GetAppData().FeatureFlags.SetEnableCompactFulltextIndex(true);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+
+        CreateReplicaPlaceholder(runtime, env, 10, "Table");
+
+        TCompactFulltextImportEnv import;
+
+        // Cancel after all data has been transferred and the finalizing ALTER has already been
+        // formed, but before it is applied: the policy has to be restored by the cancellation path
+        THolder<IEventHandle> delayed;
+        auto prevObserver = SetDelayObserver(runtime, delayed, [](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() != TEvSchemeShard::EvModifySchemeTransaction) {
+                return false;
+            }
+            for (const auto& tx : ev->Get<TEvSchemeShard::TEvModifySchemeTransaction>()->Record.GetTransaction()) {
+                if (tx.GetOperationType() != ESchemeOpAlterTable) {
+                    continue;
+                }
+                const auto& policy = tx.GetAlterTable().GetPartitionConfig().GetCompactionPolicy();
+                if (policy.HasKeepEraseMarkers() && !policy.GetKeepEraseMarkers()) {
+                    return true;
+                }
+            }
+            return false;
+        });
+
+        ui64 txId = 100;
+        const ui64 importId = ++txId;
+        TestImport(runtime, importId, "/MyRoot", import.Request());
+        WaitForDelayed(runtime, delayed, prevObserver);
+
+        TestCancelImport(runtime, ++txId, "/MyRoot", importId);
+        env.TestWaitNotification(runtime, importId);
+        TestGetImport(runtime, importId, "/MyRoot", Ydb::StatusIds::CANCELLED);
+
+        AssertCompactFulltextEraseMarkersReset(runtime);
+
+        const auto implDesc = DescribePrivatePath(runtime, "/MyRoot/Table/index/indexImplTable", true, true);
+        UNIT_ASSERT_VALUES_EQUAL(implDesc.GetPathDescription().GetTable().GetReplicationConfig().GetImportState(),
+            TTableReplicationConfig::IMPORTING);
+
+        const auto tableDesc = DescribePrivatePath(runtime, "/MyRoot/Table", true, true);
+        UNIT_ASSERT_VALUES_EQUAL(tableDesc.GetStatus(), NKikimrScheme::StatusSuccess);
+        UNIT_ASSERT_VALUES_EQUAL(tableDesc.GetPathDescription().GetTable().GetReplicationConfig().GetImportState(),
+            TTableReplicationConfig::IMPORTING);
+    }
+
+    // A rejected restore proposal cancels the import. The item that failed keeps a stale Proposed
+    // substate although its transaction will never acknowledge, so the cancellation must not wait for
+    // it forever: the import finishes as CANCELLED, records the failure and restores the policy.
+    Y_UNIT_TEST(ImportCancelledWhenRestoreProposalRejected) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableIndexMaterialization(true));
+        runtime.GetAppData().FeatureFlags.SetEnableCompactFulltextIndex(true);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+
+        TCompactFulltextImportEnv import;
+
+        ui64 restoreTxId = 0;
+        bool rejected = false;
+        auto proposeObserver = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](auto& ev) {
+            for (const auto& tx : ev->Get()->Record.GetTransaction()) {
+                if (tx.GetOperationType() == NKikimrSchemeOp::ESchemeOpRestore) {
+                    restoreTxId = ev->Get()->Record.GetTxId();
+                }
+            }
+        });
+        auto rejectObserver = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransactionResult>([&](auto& ev) {
+            auto& record = ev->Get()->Record;
+            if (restoreTxId && record.GetTxId() == restoreTxId
+                    && record.GetStatus() == NKikimrScheme::StatusAccepted) {
+                // The restore proposal is rejected: its transaction mapping is erased, so nothing
+                // will ever acknowledge this item
+                record.SetStatus(NKikimrScheme::StatusPreconditionFailed);
+                record.SetReason("Injected restore rejection");
+                rejected = true;
+            }
+        });
+
+        ui64 txId = 100;
+        const ui64 importId = ++txId;
+        TestImport(runtime, importId, "/MyRoot", import.Request());
+        env.TestWaitNotification(runtime, importId);
+
+        UNIT_ASSERT_C(rejected, "the restore proposal must have been rejected");
+
+        UNIT_ASSERT_STRING_CONTAINS(ImportIssues(runtime, importId, Ydb::StatusIds::CANCELLED),
+            "Injected restore rejection");
+
+        AssertCompactFulltextEraseMarkersReset(runtime);
+    }
+
+    // A restore proposal may be rejected after the user has already cancelled the import. The
+    // rejection arrives while the item is in the stale Proposed substate and the import is already
+    // cancelling, so the failure must not leave it waiting for a reply that will never come.
+    Y_UNIT_TEST(CancelWhileRestoreProposedThenRejected) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableIndexMaterialization(true));
+        runtime.GetAppData().FeatureFlags.SetEnableCompactFulltextIndex(true);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+
+        TCompactFulltextImportEnv import;
+
+        // Hold the base table restore proposal: the import is Transferring with SubState=Proposed
+        // and WaitTxId=Invalid when it gets cancelled
+        THolder<IEventHandle> delayed;
+        auto prevObserver = SetDelayObserver(runtime, delayed, [](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() != TEvSchemeShard::EvModifySchemeTransaction) {
+                return false;
+            }
+            for (const auto& tx : ev->Get<TEvSchemeShard::TEvModifySchemeTransaction>()->Record.GetTransaction()) {
+                if (tx.GetOperationType() == NKikimrSchemeOp::ESchemeOpRestore
+                    && tx.GetRestore().GetTableName() == "Table")
+                {
+                    return true;
+                }
+            }
+            return false;
+        });
+
+        ui64 txId = 100;
+        const ui64 importId = ++txId;
+        TestImport(runtime, importId, "/MyRoot", import.Request());
+        WaitForDelayed(runtime, delayed, prevObserver);
+
+        const ui64 restoreTxId = delayed->Get<TEvSchemeShard::TEvModifySchemeTransaction>()->Record.GetTxId();
+        bool rejected = false;
+        auto rejectObserver = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransactionResult>([&](auto& ev) {
+            auto& record = ev->Get()->Record;
+            if (record.GetTxId() == restoreTxId && record.GetStatus() == NKikimrScheme::StatusAccepted) {
+                record.SetStatus(NKikimrScheme::StatusPreconditionFailed);
+                record.SetReason("Injected restore rejection after cancel");
+                rejected = true;
+            }
+        });
+
+        TestCancelImport(runtime, ++txId, "/MyRoot", importId);
+        runtime.Send(delayed.Release(), 0, true);
+        env.TestWaitNotification(runtime, importId);
+
+        UNIT_ASSERT_C(rejected, "the restore proposal must have been rejected");
+        TestGetImport(runtime, importId, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        AssertCompactFulltextEraseMarkersReset(runtime);
+    }
+
+    // The rejection of an index-build proposal must not leave its item in the stale Proposed
+    // substate forever: the import is cancelled, the materialized compact fulltext policy of the
+    // other index is restored and the failure is reported.
+    Y_UNIT_TEST(ImportCancelledWhenBuildProposalRejected) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableIndexMaterialization(true));
+        runtime.GetAppData().FeatureFlags.SetEnableCompactFulltextIndex(true);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+
+        // The fulltext index is materialized, while the second index falls back to an index build
+        // and is rejected by the builder: an index cannot repeat the table's primary key.
+        TCompactFulltextImportEnv import(/*withBuildIndex=*/true);
+
+        ui64 txId = 100;
+        const ui64 importId = ++txId;
+        TestImport(runtime, importId, "/MyRoot", import.Request());
+        env.TestWaitNotification(runtime, importId);
+
+        UNIT_ASSERT_STRING_CONTAINS(ImportIssues(runtime, importId, Ydb::StatusIds::CANCELLED),
+            "index keys shouldn't be table keys");
+        AssertCompactFulltextEraseMarkersReset(runtime);
+    }
+
+    // The reset alter may commit before its notification is processed. A restart in that window must
+    // not lose the import: it has to reattach to the persisted transaction id and finish instead of
+    // waiting for it forever (the policy already matches, so the reset list is empty).
+    Y_UNIT_TEST(CompactFulltextCancelReattachesToPersistedFinalizeAfterRestart) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableIndexMaterialization(true));
+        runtime.GetAppData().FeatureFlags.SetEnableCompactFulltextIndex(true);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+
+        TCompactFulltextImportEnv import;
+
+        // Delay the finalization alter, so the import is cancelled before the policy is restored:
+        // the cancellation proposes the reset alter itself
+        THolder<IEventHandle> delayed;
+        auto prevObserver = SetDelayObserver(runtime, delayed, [](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() != TEvSchemeShard::EvModifySchemeTransaction) {
+                return false;
+            }
+            for (const auto& tx : ev->Get<TEvSchemeShard::TEvModifySchemeTransaction>()->Record.GetTransaction()) {
+                if (tx.GetOperationType() != ESchemeOpAlterTable) {
+                    continue;
+                }
+                const auto& policy = tx.GetAlterTable().GetPartitionConfig().GetCompactionPolicy();
+                if (policy.HasKeepEraseMarkers() && !policy.GetKeepEraseMarkers()) {
+                    return true;
+                }
+            }
+            return false;
+        });
+
+        ui64 resetTxId = 0;
+        auto observer = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](auto& ev) {
+            for (const auto& tx : ev->Get()->Record.GetTransaction()) {
+                if (tx.GetOperationType() != ESchemeOpAlterTable) {
+                    continue;
+                }
+                const auto& policy = tx.GetAlterTable().GetPartitionConfig().GetCompactionPolicy();
+                if (policy.HasKeepEraseMarkers() && !policy.GetKeepEraseMarkers()) {
+                    resetTxId = ev->Get()->Record.GetTxId();
+                }
+            }
+        });
+        TBlockEvents<TEvSchemeShard::TEvNotifyTxCompletionResult> notifications(runtime, [&](const auto& ev) {
+            return resetTxId && ev->Get()->Record.GetTxId() == resetTxId;
+        });
+
+        ui64 txId = 100;
+        const ui64 importId = ++txId;
+        TestImport(runtime, importId, "/MyRoot", import.Request());
+        WaitForDelayed(runtime, delayed, prevObserver);
+
+        TestCancelImport(runtime, ++txId, "/MyRoot", importId);
+        runtime.WaitFor("reset alter notification", [&] { return !notifications.empty(); });
+
+        // The alter is committed, but the notification has not been processed yet
+        notifications.Stop();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        notifications.Unblock();
+
+        env.TestWaitNotification(runtime, importId);
+        TestGetImport(runtime, importId, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        AssertCompactFulltextEraseMarkersReset(runtime);
+    }
+
     void ShouldSucceedOnJsonTableImpl(bool Materialized, bool EnableDataShardDirectPartImport, bool Compact) {
         ShouldSucceedOnIndexedTableImpl(Materialized, R"(
             columns {
@@ -10012,6 +10532,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             .InitYdbDriver(true);
         TTestEnv env(runtime, options);
         runtime.GetAppData().FeatureFlags.SetDisableOldSecretCreation(false);
+        runtime.GetAppData().FeatureFlags.SetDisableOldSecrets(false);
         runtime.GetAppData().FeatureFlags.SetEnableDataShardDirectPartImport(EnableDataShardDirectPartImport);
         runtime.GetAppData().FeatureFlags.SetEnableReplication(true);
         TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::IMPORT, NActors::NLog::PRI_TRACE);
@@ -10086,6 +10607,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             .InitYdbDriver(true);
         TTestEnv env(runtime, options);
         runtime.GetAppData().FeatureFlags.SetDisableOldSecretCreation(false);
+        runtime.GetAppData().FeatureFlags.SetDisableOldSecrets(false);
         runtime.GetAppData().FeatureFlags.SetEnableReplication(true);
         TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::IMPORT, NActors::NLog::PRI_TRACE);
         ui64 txId = 100;
@@ -10330,6 +10852,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             .SetupKqpProxy(true);
         TTestEnv env(runtime, options);
         runtime.GetAppData().FeatureFlags.SetDisableOldSecretCreation(false);
+        runtime.GetAppData().FeatureFlags.SetDisableOldSecrets(false);
         runtime.GetAppData().FeatureFlags.SetEnableExternalDataSources(true);
         TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::IMPORT, NActors::NLog::PRI_TRACE);
         ui64 txId = 100;
@@ -10388,6 +10911,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             .SetupKqpProxy(true);
         TTestEnv env(runtime, options);
         runtime.GetAppData().FeatureFlags.SetDisableOldSecretCreation(false);
+        runtime.GetAppData().FeatureFlags.SetDisableOldSecrets(false);
         runtime.GetAppData().FeatureFlags.SetEnableExternalDataSources(true);
         TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::IMPORT, NActors::NLog::PRI_TRACE);
         ui64 txId = 100;
@@ -10471,6 +10995,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             .SetupKqpProxy(true);
         TTestEnv env(runtime, options);
         runtime.GetAppData().FeatureFlags.SetDisableOldSecretCreation(false);
+        runtime.GetAppData().FeatureFlags.SetDisableOldSecrets(false);
         runtime.GetAppData().FeatureFlags.SetEnableExternalDataSources(true);
         TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::IMPORT, NActors::NLog::PRI_TRACE);
         ui64 txId = 100;
@@ -10548,6 +11073,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             .SetupKqpProxy(true);
         TTestEnv env(runtime, options);
         runtime.GetAppData().FeatureFlags.SetDisableOldSecretCreation(false);
+        runtime.GetAppData().FeatureFlags.SetDisableOldSecrets(false);
         runtime.GetAppData().FeatureFlags.SetEnableExternalDataSources(true);
         TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::IMPORT, NActors::NLog::PRI_TRACE);
         ui64 txId = 100;
@@ -10625,6 +11151,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             .SetupKqpProxy(true);
         TTestEnv env(runtime, options);
         runtime.GetAppData().FeatureFlags.SetDisableOldSecretCreation(false);
+        runtime.GetAppData().FeatureFlags.SetDisableOldSecrets(false);
         runtime.GetAppData().FeatureFlags.SetEnableExternalDataSources(true);
         TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::IMPORT, NActors::NLog::PRI_TRACE);
         ui64 txId = 100;
@@ -12601,6 +13128,7 @@ Y_UNIT_TEST_SUITE(TImportWithRebootsTests) {
                 runtime.GetAppData().FeatureFlags.SetEnableDataShardDirectPartImport(enableDataShardDirectPartImport);
                 if (createdByQuery) {
                     runtime.GetAppData().FeatureFlags.SetDisableOldSecretCreation(false);
+                    runtime.GetAppData().FeatureFlags.SetDisableOldSecrets(false);
                     runtime.GetAppData().FeatureFlags.SetEnableViews(true);
                     runtime.GetAppData().FeatureFlags.SetEnableReplication(true);
                     runtime.GetAppData().FeatureFlags.SetEnableExternalDataSources(true);
@@ -13389,6 +13917,108 @@ Y_UNIT_TEST_SUITE(TImportWithRebootsTests) {
                     Ydb::StatusIds::SUCCESS,
                     Ydb::StatusIds::NOT_FOUND
                 });
+            }
+        });
+    }
+
+    // Same import with reboots in between, but for a compact fulltext index: the temporary
+    // KeepEraseMarkers policy must survive an interrupted finalization and be reset after all
+    Y_UNIT_TEST_WITH_REBOOTS_BUCKETS(ShouldSucceedOnMaterializedFulltextCompactIndex, 2, 1, false) {
+        auto a = GenerateTestData(R"(
+            columns {
+              name: "key"
+              type { optional_type { item { type_id: UINT64 } } }
+            }
+            columns {
+              name: "value"
+              type { optional_type { item { type_id: UTF8 } } }
+            }
+            primary_key: "key"
+            indexes {
+              name: "index"
+              index_columns: "value"
+              global_fulltext_plain_index {
+                fulltext_settings {
+                  columns: {
+                    column: "value"
+                    analyzers: {
+                      tokenizer: STANDARD
+                      use_filter_lowercase: true
+                    }
+                  }
+                }
+              }
+            }
+        )", {{"a", 1}});
+        // The key is an integer, so it can't be produced by the generic generator
+        a.Data[0] = TTestData("1,\"value1\"\n", a.Data[0].YsonStr);
+
+        // The posting table of a compact fulltext index, exactly as
+        // CalcFulltextCompactImplTableDesc creates it, so that the index is materialized.
+        auto b = GenerateTestData(R"(
+            columns {
+              name: "__ydb_token"
+              type { type_id: UTF8 }
+            }
+            columns {
+              name: "__ydb_generation"
+              type { type_id: UINT64 }
+              from_sequence { name: "__ydb_gen_sequence" }
+            }
+            columns {
+              name: "__ydb_max_id"
+              type { type_id: UINT64 }
+            }
+            columns {
+              name: "__ydb_added"
+              type { type_id: BOOL }
+            }
+            columns {
+              name: "__ydb_segment"
+              type { type_id: STRING }
+            }
+            primary_key: "__ydb_token"
+            primary_key: "__ydb_generation"
+            primary_key: "__ydb_max_id"
+        )", {{"b", 1}});
+        b.Data[0] = TTestData("\"hello\",18446744073709551615,1,true,\"x\"\n", b.Data[0].YsonStr);
+
+        TImportEnv<false> env(
+            ConvertTestData({{"/a", a}, {"/a/index/indexImplTable", b}}),
+            {{"a", "/MyRoot/Table"}},
+            "index_population_mode: INDEX_POPULATION_MODE_IMPORT");
+
+        t.Run([&](TTestActorRuntime& runtime, bool& activeZone) {
+            {
+                TInactiveZone inactive(activeZone);
+
+                env.SetupRuntime(runtime);
+                TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::DATASHARD_RESTORE, NActors::NLog::PRI_TRACE);
+                TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::IMPORT, NActors::NLog::PRI_TRACE);
+                runtime.GetAppData().FeatureFlags.SetEnableIndexMaterialization(true);
+                runtime.GetAppData().FeatureFlags.SetEnableCompactFulltextIndex(true);
+            }
+
+            const ui64 importId = ++t.TxId;
+            AsyncImport(runtime, importId, "/MyRoot", env.Request);
+            t.TestEnv->TestWaitNotification(runtime, importId);
+
+            {
+                TInactiveZone inactive(activeZone);
+                const auto importResponse = TestGetImport(runtime, importId, "/MyRoot", {
+                    Ydb::StatusIds::SUCCESS,
+                    Ydb::StatusIds::NOT_FOUND
+                });
+                if (importResponse.GetResponse().GetEntry().GetStatus() != Ydb::StatusIds::SUCCESS) {
+                    // The reboot harness may drop AsyncImport before the request is persisted
+                    return;
+                }
+
+                const auto desc = DescribePrivatePath(runtime, "/MyRoot/Table/index/indexImplTable", true, true);
+                UNIT_ASSERT_VALUES_EQUAL(desc.GetStatus(), NKikimrScheme::StatusSuccess);
+                const auto& policy = desc.GetPathDescription().GetTable().GetPartitionConfig().GetCompactionPolicy();
+                UNIT_ASSERT_C(!policy.GetKeepEraseMarkers(), "KeepEraseMarkers must be reset after the import");
+                UNIT_ASSERT_C(policy.GenerationSize() > 0, "the impl table compaction policy must stay complete");
             }
         });
     }

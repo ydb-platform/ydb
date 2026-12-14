@@ -316,12 +316,12 @@ Y_UNIT_TEST_SUITE(TestYmqHttpProxy) {
         return description;
     }
 
-    struct TWrittenChunk {
+    struct TMessageWithKey {
         TString Body;
         std::optional<TString> PartitionKey;
     };
 
-    TVector<TWrittenChunk> ReadWrittenChunks(ui16 grpcPort, const TString& topicPath, size_t count) {
+    TVector<TMessageWithKey> ReadMessages(ui16 grpcPort, const TString& topicPath, size_t count) {
         NYdb::TDriver driver(CreateDriver(grpcPort));
         NYdb::NTopic::TTopicReadSettings topicSettings(topicPath);
         topicSettings.AppendPartitionIds(0);
@@ -332,7 +332,7 @@ Y_UNIT_TEST_SUITE(TestYmqHttpProxy) {
             .Decompress(true);
         auto reader = topicClient.CreateReadSession(settings);
 
-        TVector<TWrittenChunk> result;
+        TVector<TMessageWithKey> result;
         const TInstant deadline = TDuration::Seconds(30).ToDeadLine();
         while (result.size() < count && TInstant::Now() < deadline) {
             reader->WaitEvent().Wait(deadline);
@@ -369,10 +369,10 @@ Y_UNIT_TEST_SUITE(TestYmqHttpProxy) {
         return result;
     }
 
-    const TWrittenChunk* FindWrittenChunk(const TVector<TWrittenChunk>& chunks, TStringBuf body) {
-        for (const auto& chunk : chunks) {
-            if (chunk.Body == body) {
-                return &chunk;
+    const TMessageWithKey* FindMessage(const TVector<TMessageWithKey>& messages, TStringBuf body) {
+        for (const auto& message : messages) {
+            if (message.Body == body) {
+                return &message;
             }
         }
         return nullptr;
@@ -1581,19 +1581,19 @@ Y_UNIT_TEST_SUITE(TestYmqHttpProxy) {
         UNIT_ASSERT(topicPath.has_value());
         driver.Stop(true);
 
-        const auto chunks = ReadWrittenChunks(KikimrGrpcPort, *topicPath, 4);
-        UNIT_ASSERT_VALUES_EQUAL(chunks.size(), 4u);
+        const auto messages = ReadMessages(KikimrGrpcPort, *topicPath, 4);
+        UNIT_ASSERT_VALUES_EQUAL(messages.size(), 4u);
 
         for (const TStringBuf body : {"omitted-single", "omitted-batch"}) {
-            const auto* chunk = FindWrittenChunk(chunks, body);
-            UNIT_ASSERT_C(chunk, body);
-            UNIT_ASSERT_C(!chunk->PartitionKey.has_value(), body);
+            const auto* message = FindMessage(messages, body);
+            UNIT_ASSERT_C(message, body);
+            UNIT_ASSERT_C(!message->PartitionKey.has_value(), body);
         }
         for (const TStringBuf body : {"empty-single", "empty-batch"}) {
-            const auto* chunk = FindWrittenChunk(chunks, body);
-            UNIT_ASSERT_C(chunk, body);
-            UNIT_ASSERT_C(chunk->PartitionKey.has_value(), body);
-            UNIT_ASSERT_VALUES_EQUAL(*chunk->PartitionKey, "");
+            const auto* message = FindMessage(messages, body);
+            UNIT_ASSERT_C(message, body);
+            UNIT_ASSERT_C(message->PartitionKey.has_value(), body);
+            UNIT_ASSERT_VALUES_EQUAL(*message->PartitionKey, "");
         }
     }
 

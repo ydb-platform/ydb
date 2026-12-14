@@ -96,7 +96,7 @@ private:
     const NKikimr::NMiniKQL::IFunctionRegistry* FunctionRegistry_;
     const ui64 NextUniqueId_;
     TVector<TDataProviderInitializer> DataProvidersInit_;
-    TMaybe<TLangVersion> LangVer_;
+    TLangVersion LangVer_ = UnknownLangVersion;
     TLangVersion MaxLangVer_ = UnknownLangVersion;
     bool VolatileResults_ = false;
     TUserDataTable UserDataTable_;

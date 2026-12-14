@@ -747,7 +747,7 @@ NPhysicalConvertionUtils::TStageBody TPhysicalJoinBuilder::BuildPhysicalOp(TExpr
     }
 
     Y_ENSURE(joinKind == "inner" || joinKind == "left" || joinKind == "leftonly" || joinKind == "leftsemi" ||
-             joinKind == "full" || joinKind == "cross" || joinKind == "leftmark");
+             joinKind == "full" || joinKind == "exclusion" || joinKind == "cross" || joinKind == "leftmark");
 
     if(BadTypesForBlockJoin(Join, Ctx)) {
         // The decorrelation builds a mark join only for keys the block hash join takes.

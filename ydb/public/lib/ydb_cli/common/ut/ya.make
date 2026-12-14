@@ -2,6 +2,7 @@ UNITTEST_FOR(ydb/public/lib/ydb_cli/common)
 
 PEERDIR(
     contrib/libs/jwt-cpp
+    library/cpp/testing/mock_server
     ydb/public/sdk/cpp/tests/unit/client/oauth2_token_exchange/helpers
     ydb/public/lib/ydb_cli/dump/util
 )
@@ -12,6 +13,7 @@ SRCS(
     describe_ut.cpp
     config_ut.cpp
     csv_parser_ut.cpp
+    download_manager_ut.cpp
     duration_ut.cpp
     markdown_ut.cpp
     normalize_path_ut.cpp

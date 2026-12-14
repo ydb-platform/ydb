@@ -2,6 +2,8 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/generic/algorithm.h>
+
 #include <barrier>
 #include <thread>
 
@@ -120,6 +122,63 @@ Y_UNIT_TEST_SUITE(TDynamicCountersTest) {
         UNIT_ASSERT_VALUES_EQUAL(rate->Val(), incrementsPerWriter + incrementsPerWriter);
         const auto birth = *rate->StartTimeSeconds();
         UNIT_ASSERT(birth == 10 || birth == 20);
+    }
+
+    Y_UNIT_TEST(SelectiveSnapshotAndLabelPages) {
+        TDynamicCounters root;
+        root.GetCounter("rollup");
+        root.GetSubgroup("zone", "west");
+        TVector<TString> values;
+        for (size_t i = 0; i < 65; ++i) {
+            values.push_back(ToString(i));
+            root.GetSubgroup("tablet", values.back());
+        }
+        Sort(values);
+        const auto others = root.ReadSnapshotExcept("tablet");
+        UNIT_ASSERT_VALUES_EQUAL(others.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(others.front().first.LabelName, "sensor");
+        UNIT_ASSERT_VALUES_EQUAL(others.back().first.LabelName, "zone");
+        const auto first = root.ReadLabelPage("tablet", nullptr);
+        UNIT_ASSERT_VALUES_EQUAL(first.size(), 64);
+        for (size_t i = 0; i < first.size(); ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(first[i].first.LabelValue, values[i]);
+        }
+        root.RemoveSubgroup("tablet", first.back().first.LabelValue);
+        const auto last = root.ReadLabelPage("tablet", &first.back().first.LabelValue);
+        UNIT_ASSERT_VALUES_EQUAL(last.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(last.front().first.LabelValue, values.back());
+        UNIT_ASSERT(root.ReadLabelPage("tablet", &last.back().first.LabelValue).empty());
+        UNIT_ASSERT(root.ReadLabelPage("missing", nullptr).empty());
+    }
+
+    Y_UNIT_TEST(SelectiveReadsExpireOnlyVisitedCounters) {
+        TDynamicCounters root;
+        auto live = root.GetExpiringNamedCounter("tablet", "00");
+        root.GetExpiringNamedCounter("tablet", "01");
+        root.GetExpiringNamedHistogram("other", "hist", ExplicitHistogram({1}));
+        for (size_t i = 0; i < 64; ++i) {
+            root.GetSubgroup("tablet", "b" + ToString(i));
+        }
+        root.GetExpiringNamedCounter("tablet", "z");
+
+        UNIT_ASSERT(root.ReadSnapshotExcept("tablet").empty());
+        UNIT_ASSERT(!root.FindNamedHistogram("other", "hist"));
+        UNIT_ASSERT(root.FindNamedCounter("tablet", "01"));
+        const auto first = root.ReadLabelPage("tablet", nullptr);
+        UNIT_ASSERT_VALUES_EQUAL(first.size(), 64);
+        UNIT_ASSERT_EQUAL(first.front().second.Get(), live.Get());
+        UNIT_ASSERT(!root.FindNamedCounter("tablet", "01"));
+        UNIT_ASSERT(root.FindNamedCounter("tablet", "z"));
+        const auto tail = root.ReadLabelPage("tablet", &first.back().first.LabelValue);
+        UNIT_ASSERT_VALUES_EQUAL(tail.size(), 1);
+        UNIT_ASSERT(!root.FindNamedCounter("tablet", "z"));
+
+        auto unnamed = root.GetNamedCounter("", "live");
+        root.GetExpiringNamedCounter("", "expired");
+        const auto all = root.ReadSnapshot();
+        UNIT_ASSERT(!all.empty());
+        UNIT_ASSERT_EQUAL(all.front().second.Get(), unnamed.Get());
+        UNIT_ASSERT(!root.FindNamedCounter("", "expired"));
     }
 
     Y_UNIT_TEST(CountersConsumer) {
@@ -247,7 +306,7 @@ Y_UNIT_TEST_SUITE(TDynamicCountersTest) {
     Y_UNIT_TEST(RemoveCounter) {
         TDynamicCounterPtr rootGroup(new TDynamicCounters());
 
-        rootGroup->GetNamedCounter("label", "1");
+        auto live = rootGroup->GetExpiringNamedCounter("label", "1");
         rootGroup->GetCounter("2");
         rootGroup->GetCounter("3");
         rootGroup->GetSubgroup("group", "1");
@@ -274,7 +333,7 @@ Y_UNIT_TEST_SUITE(TDynamicCountersTest) {
         TDynamicCounterPtr rootGroup(new TDynamicCounters());
 
         rootGroup->GetHistogram("h1", ExponentialHistogram(4, 2));
-        rootGroup->GetNamedHistogram("label", "h2", ExponentialHistogram(4, 2));
+        auto live = rootGroup->GetExpiringNamedHistogram("label", "h2", ExponentialHistogram(4, 2));
         rootGroup->GetHistogram("h3", ExponentialHistogram(4, 2));
         rootGroup->GetCounter("c");
 

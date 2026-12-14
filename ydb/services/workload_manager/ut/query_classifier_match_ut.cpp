@@ -30,19 +30,19 @@ void CheckDecision(std::function<void(NResourcePool::TPoolSettings&)> setup, EEx
 
     switch (expected) {
         case EExpected::Bypass:
-            UNIT_ASSERT_C(std::holds_alternative<NWorkloadManager::IQueryClassifier::TBypass>(result),
+            UNIT_ASSERT_C(std::holds_alternative<NWorkloadManager::TBypass>(result),
                 TStringBuilder() << "Expected TBypass, got variant index " << result.index());
             break;
         case EExpected::ResolvedAdmission: {
-            UNIT_ASSERT_C(std::holds_alternative<NWorkloadManager::IQueryClassifier::TResolvedPoolId>(result),
+            UNIT_ASSERT_C(std::holds_alternative<NWorkloadManager::TResolvedPoolId>(result),
                 TStringBuilder() << "Expected TResolvedPoolId, got variant index " << result.index());
-            UNIT_ASSERT_C(!std::get<NWorkloadManager::IQueryClassifier::TResolvedPoolId>(result).SkipAdmission, "Expected SkipAdmission=false");
+            UNIT_ASSERT_C(!std::get<NWorkloadManager::TResolvedPoolId>(result).SkipAdmission, "Expected SkipAdmission=false");
             break;
         }
         case EExpected::ResolvedSkipAdmission: {
-            UNIT_ASSERT_C(std::holds_alternative<NWorkloadManager::IQueryClassifier::TResolvedPoolId>(result),
+            UNIT_ASSERT_C(std::holds_alternative<NWorkloadManager::TResolvedPoolId>(result),
                 TStringBuilder() << "Expected TResolvedPoolId, got variant index " << result.index());
-            UNIT_ASSERT_C(std::get<NWorkloadManager::IQueryClassifier::TResolvedPoolId>(result).SkipAdmission, "Expected SkipAdmission=true");
+            UNIT_ASSERT_C(std::get<NWorkloadManager::TResolvedPoolId>(result).SkipAdmission, "Expected SkipAdmission=true");
             break;
         }
     }

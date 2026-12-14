@@ -1,15 +1,16 @@
 #include "base.h"
 
-#include <ydb/public/api/protos/annotations/sensitive.pb.h>
+#include <ydb/library/ydb_issue/proto/issue_id.pb.h>
+#include <ydb/public/api/protos/persqueue_error_codes_v1.pb.h>
 #include <yql/essentials/public/issue/protos/issue_id.pb.h>
 
-#include <util/charset/utf8.h>
 #include <util/string/cast.h>
 
 namespace NKikimr::NGRpcService {
 namespace {
 
-TString QueryErrorReason(const NYql::TIssues& issues) {
+// Prefer the innermost coded error over the context that wraps it.
+NYql::TIssueCode GetAuditIssueCode(const NYql::TIssues& issues) {
     NYql::TIssueCode code = NYql::DEFAULT_ERROR;
     ui16 depth = 0;
     for (const auto& issue : issues) {
@@ -21,18 +22,31 @@ TString QueryErrorReason(const NYql::TIssues& issues) {
             }
         });
     }
-    if (code == NYql::DEFAULT_ERROR) {
-        return {};
+    return code;
+}
+
+TString AuditIssueName(NYql::TIssueCode code) {
+    if (const auto& name = NYql::TIssuesIds::EIssueCode_Name(code); !name.empty()) {
+        return TString(name);
     }
-    const auto& name = NYql::TIssuesIds::EIssueCode_Name(code);
-    return name.empty() ? "Issue " + ToString(code) : TString(name);
+    if (const auto& name = NKikimrIssues::TIssuesIds::EIssueCode_Name(code); !name.empty()) {
+        return TString(name);
+    }
+    if (const auto& name = Ydb::PersQueue::ErrorCode::ErrorCode_Name(code); !name.empty()) {
+        return TString(name);
+    }
+    return "Issue " + ToString(code);
 }
 
 } // namespace
 
-void AddAuditLogReason(TAuditLogParts& parts, Ydb::StatusIds::StatusCode status,
-    const NYql::TIssues& issues, const NProtoBuf::Descriptor& requestType)
-{
+void TAuditIssue::Capture(const NYql::TIssues& issues) {
+    if (const auto code = GetAuditIssueCode(issues)) {
+        Code = code;
+    }
+}
+
+void TAuditIssue::AddReason(TAuditLogParts& parts, Ydb::StatusIds::StatusCode status, NYql::TIssueManager& manager) const {
     if (status == Ydb::StatusIds::SUCCESS) {
         return;
     }
@@ -40,26 +54,15 @@ void AddAuditLogReason(TAuditLogParts& parts, Ydb::StatusIds::StatusCode status,
     if (!reason.empty()) {
         return;
     }
-    // Query diagnostics (e.g. Ensure) can contain parameter or row values, even for a prepared query.
-    const auto* parameters = requestType.FindFieldByName("parameters");
-    reason = parameters && parameters->options().GetExtension(Ydb::sensitive)
-        ? QueryErrorReason(issues) : issues.ToOneLineString();
-    if (reason.empty()) {
+
+    // Free-form diagnostics can contain passwords, query parameters or rejected data rows.
+    const auto code = Code != NYql::DEFAULT_ERROR ? Code : GetAuditIssueCode(manager.GetIssues());
+    if (code != NYql::DEFAULT_ERROR) {
+        reason = AuditIssueName(code);
+    } else {
         reason = Ydb::StatusIds::StatusCode_IsValid(status)
             ? TString(Ydb::StatusIds::StatusCode_Name(status))
             : ToString(static_cast<int>(status));
-    }
-
-    // Keep diagnostics bounded, just like query text, without splitting UTF-8 characters.
-    constexpr size_t MaxReasonSize = 1024;
-    constexpr TStringBuf Truncated = "... [truncated]";
-    if (reason.size() > MaxReasonSize) {
-        size_t end = MaxReasonSize - Truncated.size();
-        while (IsUTF8ContinuationByte(reason[end])) {
-            --end;
-        }
-        reason.resize(end);
-        reason += Truncated;
     }
 }
 

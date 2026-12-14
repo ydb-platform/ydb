@@ -1,7 +1,6 @@
 UNITTEST()
 
 PEERDIR(
-    library/cpp/json
     ydb/library/actors/testlib
     ydb/core/audit/heartbeat_actor
 )

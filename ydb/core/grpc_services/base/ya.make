@@ -13,13 +13,13 @@ PEERDIR(
     ydb/core/audit
     ydb/core/path_aliasing
     ydb/library/grpc/server
+    ydb/library/ydb_issue/proto
     library/cpp/string_utils/quote
     ydb/core/base
     ydb/core/grpc_services/counters
     ydb/core/grpc_streaming
     ydb/core/jaeger_tracing
     ydb/public/api/protos
-    ydb/public/api/protos/annotations
     ydb/public/sdk/cpp/src/client/resources
     yql/essentials/public/issue
     yql/essentials/public/issue/protos

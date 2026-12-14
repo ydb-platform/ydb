@@ -1,12 +1,11 @@
 #include <ydb/core/grpc_services/local_rpc/local_rpc.h>
+#include <ydb/library/testlib/helpers.h>
+#include <ydb/library/ydb_issue/proto/issue_id.pb.h>
 #include <ydb/public/api/protos/ydb_scheme.pb.h>
 #include <ydb/public/api/protos/ydb_table.pb.h>
-#include <ydb/library/testlib/helpers.h>
 #include <yql/essentials/public/issue/protos/issue_id.pb.h>
 
 #include <library/cpp/testing/unittest/registar.h>
-
-#include <util/charset/utf8.h>
 
 namespace NKikimr::NGRpcService {
 
@@ -94,24 +93,16 @@ struct TAuditCapture {
         });
     }
 
-    TString Reason() const {
-        TString reason;
-        ui32 count = 0;
-        for (const auto& [name, value] : Parts) {
-            if (name == "reason") {
-                reason = value;
-                ++count;
-            }
-        }
-        UNIT_ASSERT_VALUES_EQUAL(count, 1);
-        return reason;
+    const TString& Reason() const {
+        UNIT_ASSERT(Parts.contains("reason"));
+        return Parts.at("reason");
     }
 };
 
 } // namespace
 
 Y_UNIT_TEST_SUITE(GrpcCompletionAudit) {
-    Y_UNIT_TEST(OperationResponsePreservesIssue) {
+    Y_UNIT_TEST(OperationResponsePreservesIssueCode) {
         auto ctx = MakeIntrusive<TTestContext<TOperationRequest>>();
         TOperationRequest request(ctx.Get(), [](std::unique_ptr<IRequestOpCtx>, const IFacilityProvider&) {});
         TAuditCapture audit;
@@ -119,20 +110,22 @@ Y_UNIT_TEST_SUITE(GrpcCompletionAudit) {
         Ydb::Operations::Operation operation;
         operation.set_ready(true);
         operation.set_status(Ydb::StatusIds::SCHEME_ERROR);
-        operation.add_issues()->set_message("Parent directory does not exist");
+        operation.add_issues()->set_issue_code(NKikimrIssues::TIssuesIds::PATH_NOT_EXIST);
         request.SendOperation(operation);
         UNIT_ASSERT_VALUES_EQUAL(audit.Count, 1);
-        UNIT_ASSERT_STRING_CONTAINS(audit.Reason(), "Parent directory does not exist");
+        UNIT_ASSERT_VALUES_EQUAL(audit.Reason(), "PATH_NOT_EXIST");
     }
 
-    Y_UNIT_TEST(IssueManagerPreservesIssue) {
+    Y_UNIT_TEST(IssueManagerPreservesIssueCode) {
         auto ctx = MakeIntrusive<TTestContext<TOperationRequest>>();
         TOperationRequest request(ctx.Get(), [](std::unique_ptr<IRequestOpCtx>, const IFacilityProvider&) {});
         TAuditCapture audit;
         audit.Attach(request);
-        request.RaiseIssue(NYql::TIssue("Database is unavailable"));
+        NYql::TIssue issue("Database is unavailable");
+        issue.SetCode(NKikimrIssues::TIssuesIds::YDB_DB_NOT_READY, NYql::TSeverityIds::S_ERROR);
+        request.RaiseIssue(issue);
         request.ReplyWithYdbStatus(Ydb::StatusIds::UNAVAILABLE);
-        UNIT_ASSERT_STRING_CONTAINS(audit.Reason(), "Database is unavailable");
+        UNIT_ASSERT_VALUES_EQUAL(audit.Reason(), "YDB_DB_NOT_READY");
     }
 
     Y_UNIT_TEST(QueryReasonUsesNestedErrorCode) {
@@ -153,13 +146,15 @@ Y_UNIT_TEST_SUITE(GrpcCompletionAudit) {
         UNIT_ASSERT_VALUES_EQUAL(audit.Reason(), "CORE_RUNTIME_ERROR");
     }
 
-    Y_UNIT_TEST_TWIN(QueryReasonFallsBackToNumericCodeOrStatus, HasCode) {
-        NYql::TIssue issue("private row value");
+    Y_UNIT_TEST_TWIN(ReasonFallsBackToNumericCodeOrStatus, HasCode) {
+        NYql::TIssue issue("private row value, subject=forged\\name\r\n");
         if (HasCode) {
             issue.SetCode(987654, NYql::TSeverityIds::S_ERROR);
         }
+        NYql::TIssueManager manager;
+        manager.RaiseIssue(issue);
         TAuditLogParts parts;
-        AddAuditLogReason(parts, Ydb::StatusIds::GENERIC_ERROR, {issue}, *Ydb::Table::ExecuteDataQueryRequest::descriptor());
+        TAuditIssue{}.AddReason(parts, Ydb::StatusIds::GENERIC_ERROR, manager);
         UNIT_ASSERT_VALUES_EQUAL(parts.at("reason"), HasCode ? "Issue 987654" : "GENERIC_ERROR");
     }
 
@@ -172,7 +167,7 @@ Y_UNIT_TEST_SUITE(GrpcCompletionAudit) {
         UNIT_ASSERT_VALUES_EQUAL(audit.Reason(), "OVERLOADED");
     }
 
-    Y_UNIT_TEST_TWIN(SerializedStreamPreservesIssueAndCompletesOnce, UseRope) {
+    Y_UNIT_TEST_TWIN(SerializedStreamPreservesIssueCodeAndCompletesOnce, UseRope) {
         for (const auto flag : {IRequestCtx::EStreamCtrl::CONT, IRequestCtx::EStreamCtrl::FINISH}) {
             auto ctx = MakeIntrusive<TTestContext<TStreamRequest>>(true);
             TStreamRequest request(ctx.Get(), [](std::unique_ptr<IRequestNoOpCtx>, const IFacilityProvider&) {});
@@ -180,7 +175,7 @@ Y_UNIT_TEST_SUITE(GrpcCompletionAudit) {
             audit.Attach(request);
             Ydb::Table::ReadTableResponse response;
             response.set_status(Ydb::StatusIds::SCHEME_ERROR);
-            response.add_issues()->set_message("Table does not exist");
+            response.add_issues()->set_issue_code(NYql::TIssuesIds::KIKIMR_SCHEME_ERROR);
             TString serialized;
             UNIT_ASSERT(response.SerializeToString(&serialized));
             if (UseRope) {
@@ -191,25 +186,25 @@ Y_UNIT_TEST_SUITE(GrpcCompletionAudit) {
             UNIT_ASSERT_VALUES_EQUAL(audit.Count, flag == IRequestCtx::EStreamCtrl::FINISH ? 1 : 0);
             request.FinishStream(response.status());
             UNIT_ASSERT_VALUES_EQUAL(audit.Count, 1);
-            UNIT_ASSERT_STRING_CONTAINS(audit.Reason(), "Table does not exist");
+            UNIT_ASSERT_VALUES_EQUAL(audit.Reason(), "KIKIMR_SCHEME_ERROR");
         }
     }
 
-    Y_UNIT_TEST(TypedStreamPreservesIssue) {
+    Y_UNIT_TEST(TypedStreamPreservesIssueCode) {
         auto ctx = MakeIntrusive<TTestContext<TStreamRequest>>(true);
         TStreamRequest request(ctx.Get(), [](std::unique_ptr<IRequestNoOpCtx>, const IFacilityProvider&) {});
         TAuditCapture audit;
         audit.Attach(request);
         Ydb::Table::ReadTableResponse response;
         response.set_status(Ydb::StatusIds::SCHEME_ERROR);
-        response.add_issues()->set_message("Table does not exist");
+        response.add_issues()->set_issue_code(NYql::TIssuesIds::KIKIMR_SCHEME_ERROR);
         static_cast<IRequestCtx&>(request).Reply(&response, response.status());
         request.FinishStream(response.status());
         UNIT_ASSERT_VALUES_EQUAL(audit.Count, 1);
-        UNIT_ASSERT_STRING_CONTAINS(audit.Reason(), "Table does not exist");
+        UNIT_ASSERT_VALUES_EQUAL(audit.Reason(), "KIKIMR_SCHEME_ERROR");
     }
 
-    Y_UNIT_TEST(SerializedUnaryPreservesIssue) {
+    Y_UNIT_TEST(SerializedUnaryPreservesIssueCode) {
         auto ctx = MakeIntrusive<TTestContext<TOperationRequest>>();
         TOperationRequest request(ctx.Get(), [](std::unique_ptr<IRequestOpCtx>, const IFacilityProvider&) {});
         TAuditCapture audit;
@@ -218,22 +213,22 @@ Y_UNIT_TEST_SUITE(GrpcCompletionAudit) {
         auto* operation = response.mutable_operation();
         operation->set_ready(true);
         operation->set_status(Ydb::StatusIds::SCHEME_ERROR);
-        operation->add_issues()->set_message("Parent directory does not exist");
+        operation->add_issues()->set_issue_code(NKikimrIssues::TIssuesIds::PATH_NOT_EXIST);
         TString serialized;
         UNIT_ASSERT(response.SerializeToString(&serialized));
         request.SendSerializedResult(std::move(serialized), operation->status());
         UNIT_ASSERT_VALUES_EQUAL(audit.Count, 1);
-        UNIT_ASSERT_STRING_CONTAINS(audit.Reason(), "Parent directory does not exist");
+        UNIT_ASSERT_VALUES_EQUAL(audit.Reason(), "PATH_NOT_EXIST");
     }
 
-    Y_UNIT_TEST_TWIN(BiStreamPreservesIssueAndCompletesOnce, SeparateFinish) {
+    Y_UNIT_TEST_TWIN(BiStreamPreservesIssueCodeAndCompletesOnce, SeparateFinish) {
         auto ctx = MakeIntrusive<TTestBiStreamContext>();
         TBiStreamRequest request(ctx);
         TAuditCapture audit;
         audit.Attach(request);
         Ydb::Table::ReadTableResponse response;
         response.set_status(Ydb::StatusIds::SCHEME_ERROR);
-        response.add_issues()->set_message("Table does not exist");
+        response.add_issues()->set_issue_code(NYql::TIssuesIds::KIKIMR_SCHEME_ERROR);
         if (SeparateFinish) {
             request.Write(std::move(response));
         } else {
@@ -241,39 +236,42 @@ Y_UNIT_TEST_SUITE(GrpcCompletionAudit) {
         }
         request.Finish(Ydb::StatusIds::SCHEME_ERROR);
         UNIT_ASSERT_VALUES_EQUAL(audit.Count, 1);
-        UNIT_ASSERT_STRING_CONTAINS(audit.Reason(), "Table does not exist");
+        UNIT_ASSERT_VALUES_EQUAL(audit.Reason(), "KIKIMR_SCHEME_ERROR");
     }
 
-    Y_UNIT_TEST(BiStreamPreservesAuthenticationFailure) {
+    Y_UNIT_TEST(BiStreamAuthenticationFailureUsesStatus) {
         auto ctx = MakeIntrusive<TTestBiStreamContext>();
         TBiStreamRequest request(ctx);
         TAuditCapture audit;
         audit.Attach(request);
         request.ReplyUnauthenticated("Token has expired");
         UNIT_ASSERT_VALUES_EQUAL(audit.Count, 1);
-        UNIT_ASSERT_STRING_CONTAINS(audit.Reason(), "Token has expired");
+        UNIT_ASSERT_VALUES_EQUAL(audit.Reason(), "UNAUTHORIZED");
         request.Finish(Ydb::StatusIds::UNAUTHORIZED);
         UNIT_ASSERT_VALUES_EQUAL(audit.Count, 1);
     }
 
-    Y_UNIT_TEST(PreservesDiagnosticsBeforeFormatting) {
+    Y_UNIT_TEST(WarningDoesNotBecomeFailureReason) {
+        Ydb::Table::ReadTableResponse response;
+        auto* warning = response.add_issues();
+        warning->set_severity(NYql::TSeverityIds::S_WARNING);
+        warning->set_issue_code(NYql::TIssuesIds::CORE_LEGACY_RANK_FOR_NULLABLE_KEYS);
+        TAuditIssue issue;
+        issue.CaptureResponse(response);
+        NYql::TIssueManager manager;
         TAuditLogParts parts;
-        AddAuditLogReason(parts, Ydb::StatusIds::BAD_REQUEST,
-            {NYql::TIssue("Invalid \"value\" in path\\name\rfor column\tname")}, *TOperationRequest::TRequest::descriptor());
-        UNIT_ASSERT_VALUES_EQUAL(parts.at("reason"), "{ <main>: Error: Invalid \"value\" in path\\name\rfor column\tname }");
+        issue.AddReason(parts, Ydb::StatusIds::UNAVAILABLE, manager);
+        UNIT_ASSERT_VALUES_EQUAL(parts.at("reason"), "UNAVAILABLE");
     }
 
-    Y_UNIT_TEST(TruncatesLongDiagnosticsWithoutBreakingUtf8) {
-        TString message;
-        for (ui32 i = 0; i < 1000; ++i) {
-            message += "Ошибка";
-        }
-        TAuditLogParts parts;
-        AddAuditLogReason(parts, Ydb::StatusIds::BAD_REQUEST, {NYql::TIssue(message)}, *TOperationRequest::TRequest::descriptor());
-        const auto& reason = parts.at("reason");
-        UNIT_ASSERT(reason.size() <= 1024);
-        UNIT_ASSERT(reason.EndsWith("... [truncated]"));
-        UNIT_ASSERT(IsUtf(reason));
+    Y_UNIT_TEST(SuccessHasNoReason) {
+        auto ctx = MakeIntrusive<TTestContext<TOperationRequest>>();
+        TOperationRequest request(ctx.Get(), [](std::unique_ptr<IRequestOpCtx>, const IFacilityProvider&) {});
+        TAuditCapture audit;
+        audit.Attach(request);
+        request.ReplyWithYdbStatus(Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(audit.Count, 1);
+        UNIT_ASSERT(!audit.Parts.contains("reason"));
     }
 
     Y_UNIT_TEST(ExistingReasonIsNotDuplicated) {

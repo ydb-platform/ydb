@@ -61,19 +61,26 @@ namespace NGRpcService {
 
 using TYdbIssueMessageType = Ydb::Issue::IssueMessage;
 
-void AddAuditLogReason(TAuditLogParts& parts, Ydb::StatusIds::StatusCode status,
-    const NYql::TIssues& issues, const NProtoBuf::Descriptor& requestType);
-
-template <typename TResponse>
-NYql::TIssues GetResponseAuditIssues(const TResponse& response) {
-    NYql::TIssues issues;
-    if constexpr (requires { response.operation().issues(); }) {
-        NYql::IssuesFromMessage(response.operation().issues(), issues);
-    } else if constexpr (requires { response.issues(); }) {
-        NYql::IssuesFromMessage(response.issues(), issues);
+class TAuditIssue {
+public:
+    template <typename TResponse>
+    void CaptureResponse(const TResponse& response) {
+        NYql::TIssues issues;
+        if constexpr (requires { response.operation().issues(); }) {
+            NYql::IssuesFromMessage(response.operation().issues(), issues);
+        } else if constexpr (requires { response.issues(); }) {
+            NYql::IssuesFromMessage(response.issues(), issues);
+        }
+        Capture(issues);
     }
-    return issues;
-}
+
+    void AddReason(TAuditLogParts& parts, Ydb::StatusIds::StatusCode status, NYql::TIssueManager& manager) const;
+
+private:
+    void Capture(const NYql::TIssues& issues);
+
+    NYql::TIssueCode Code = NYql::DEFAULT_ERROR;
+};
 
 inline void EndGrpcRequestSpanWithStatus(NWilson::TSpan& span, Ydb::StatusIds::StatusCode status) {
     if (!span) {
@@ -1039,10 +1046,9 @@ public:
     }
 
     void ReplyUnauthenticated(const TString& in) override {
-        const auto message = MakeAuthError(in, IssueManager_);
-        AuditLogRequestEnd(Ydb::StatusIds::UNAUTHORIZED, {NYql::TIssue(message)});
+        AuditLogRequestEnd(Ydb::StatusIds::UNAUTHORIZED);
         FinishSpan(Ydb::StatusIds::UNAUTHORIZED);
-        Ctx_->Finish(grpc::Status(grpc::StatusCode::UNAUTHENTICATED, message));
+        Ctx_->Finish(grpc::Status(grpc::StatusCode::UNAUTHENTICATED, MakeAuthError(in, IssueManager_)));
     }
 
     void RaiseIssue(const NYql::TIssue& issue) override {
@@ -1188,11 +1194,12 @@ public:
         return AuditLogParts;
     }
 
-    void AuditLogRequestEnd(Ydb::StatusIds::StatusCode status, const NYql::TIssues& responseIssues = {}) {
+    void AuditLogRequestEnd(Ydb::StatusIds::StatusCode status, const TResponse* response = nullptr) {
         if (AuditLogHook) {
-            const auto& issues = !responseIssues.Empty() ? responseIssues
-                : !AuditResponseIssues.Empty() ? AuditResponseIssues : IssueManager_.GetIssues();
-            AddAuditLogReason(AuditLogParts, status, issues, *TRequest::descriptor());
+            if (response && status != Ydb::StatusIds::SUCCESS) {
+                AuditIssue.CaptureResponse(*response);
+            }
+            AuditIssue.AddReason(AuditLogParts, status, IssueManager_);
             AuditLogHook(status, GetAuditLogParts());
             // Drop hook to avoid double logging in case when operation implemention
             // invokes both FinishRequest() (indirectly) and FinishStream()
@@ -1212,7 +1219,7 @@ public:
     bool Write(TResponse&& message, const grpc::WriteOptions& options = {}) {
         if constexpr (requires { message.status(); }) {
             if (AuditLogHook && message.status() != Ydb::StatusIds::SUCCESS) {
-                AuditResponseIssues = GetResponseAuditIssues(message);
+                AuditIssue.CaptureResponse(message);
             }
         }
         return Ctx_->Write(std::move(message), options);
@@ -1225,15 +1232,13 @@ public:
     }
 
     bool WriteAndFinish(TResponse&& message, Ydb::StatusIds::StatusCode status, const grpc::Status& grpcStatus = grpc::Status::OK) {
-        AuditLogRequestEnd(status, AuditLogHook && status != Ydb::StatusIds::SUCCESS
-            ? GetResponseAuditIssues(message) : NYql::TIssues{});
+        AuditLogRequestEnd(status, &message);
         FinishSpan(status);
         return Ctx_->WriteAndFinish(std::move(message), grpcStatus);
     }
 
     bool WriteAndFinish(TResponse&& message, Ydb::StatusIds::StatusCode status, const grpc::WriteOptions& options, const grpc::Status& grpcStatus = grpc::Status::OK) {
-        AuditLogRequestEnd(status, AuditLogHook && status != Ydb::StatusIds::SUCCESS
-            ? GetResponseAuditIssues(message) : NYql::TIssues{});
+        AuditLogRequestEnd(status, &message);
         FinishSpan(status);
         return Ctx_->WriteAndFinish(std::move(message), options, grpcStatus);
     }
@@ -1256,7 +1261,7 @@ private:
     const TRequestAuxSettings AuxSettings;
 
     TAuditLogParts AuditLogParts;
-    NYql::TIssues AuditResponseIssues;
+    TAuditIssue AuditIssue;
     TAuditLogHook AuditLogHook;
 };
 
@@ -1527,8 +1532,6 @@ public:
         auto data = MakeByteBufferFromSerializedResult(std::move(in));
         if (flag == IRequestCtx::EStreamCtrl::FINISH || !Ctx_->IsStreamCall()) {
             AuditLogRequestEnd(status);
-        }
-        if (flag == IRequestCtx::EStreamCtrl::FINISH || !Ctx_->IsStreamCall()) {
             FinishSpan(status);
         }
         Ctx_->Reply(&data, status, flag);
@@ -1541,8 +1544,6 @@ public:
         auto data = MakeByteBufferFromSerializedResult(std::move(in));
         if (flag == IRequestCtx::EStreamCtrl::FINISH || !Ctx_->IsStreamCall()) {
             AuditLogRequestEnd(status);
-        }
-        if (flag == IRequestCtx::EStreamCtrl::FINISH || !Ctx_->IsStreamCall()) {
             FinishSpan(status);
         }
         Ctx_->Reply(&data, status, flag);
@@ -1675,7 +1676,7 @@ private:
         const bool finishRequest = RequestFinished || !Ctx_->IsStreamCall();
         if (AuditLogHook && status != Ydb::StatusIds::SUCCESS) {
             if (const auto* response = dynamic_cast<const TResponse*>(resp)) {
-                AuditResponseIssues = GetResponseAuditIssues(*response);
+                AuditIssue.CaptureResponse(*response);
             }
         }
         if (finishRequest) {
@@ -1704,7 +1705,7 @@ private:
     void CaptureSerializedAuditIssues(const TString& data) {
         TResponse response;
         if (response.ParseFromString(data)) {
-            AuditResponseIssues = GetResponseAuditIssues(response);
+            AuditIssue.CaptureResponse(response);
         }
     }
 
@@ -1714,8 +1715,7 @@ private:
 
     void AuditLogRequestEnd(Ydb::StatusIds::StatusCode status) {
         if (AuditLogHook) {
-            const auto& issues = AuditResponseIssues.Empty() ? IssueManager.GetIssues() : AuditResponseIssues;
-            AddAuditLogReason(AuditLogParts, status, issues, *TRequest::descriptor());
+            AuditIssue.AddReason(AuditLogParts, status, IssueManager);
             AuditLogHook(status, GetAuditLogParts());
             // Drop hook to avoid double logging in case when operation implemention
             // invokes both FinishRequest() (indirectly) and FinishStream()
@@ -1752,7 +1752,7 @@ private:
     std::function<TFinishWrapper(std::function<void()>&&)> FinishWrapper = &GetStdFinishWrapper;
 
     TAuditLogParts AuditLogParts;
-    NYql::TIssues AuditResponseIssues;
+    TAuditIssue AuditIssue;
     TAuditLogHook AuditLogHook;
     bool RequestFinished = false;
     bool IsTracingDecided_ = false;

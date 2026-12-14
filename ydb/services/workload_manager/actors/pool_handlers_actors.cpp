@@ -503,6 +503,7 @@ private:
     }
 
     void ReplyCancel(const TRequest* request) {
+        // TODO: Represent SessionId as a struct with a workload kind so WLM can route cancellation to its owner.
         auto ev = std::make_unique<NKqp::TEvKqp::TEvCancelQueryRequest>();
         ev->Record.MutableRequest()->SetSessionId(request->SessionId);
         this->Send(NKqp::MakeKqpProxyID(this->SelfId().NodeId()), ev.release());

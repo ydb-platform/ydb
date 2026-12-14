@@ -10,7 +10,6 @@ PEERDIR(
     yql/essentials/core/project_settings
     yql/essentials/core/project_settings/proto
     yql/essentials/utils
-    yql/essentials/public/langver
 )
 
 END()

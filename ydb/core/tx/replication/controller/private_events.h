@@ -12,6 +12,7 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 
 #include <util/generic/hash.h>
+#include <util/generic/hash_set.h>
 
 #include <optional>
 #include <variant>
@@ -50,6 +51,8 @@ struct TEvPrivate {
         EvCancelDropStream,
         EvExpireWorkerLag,
         EvRetryCommit,
+        EvSchemaRoundResult,
+        EvRunSchemaSyncRound,
 
         EvEnd,
     };
@@ -162,9 +165,11 @@ struct TEvPrivate {
     struct TEvCreateDstResult: public TGenericSchemeResult<TEvCreateDstResult, EvCreateDstResult> {
         const TPathId DstPathId;
         const bool WaitingImport = false;
+        TVector<TString> NotReplicatedIndexes; // source indexes left out of the destination
 
         explicit TEvCreateDstResult(ui64 rid, ui64 tid, const TPathId& dstPathId, bool waitingImport);
-        explicit TEvCreateDstResult(ui64 rid, ui64 tid, NKikimrScheme::EStatus status, const TString& error);
+        explicit TEvCreateDstResult(ui64 rid, ui64 tid, NKikimrScheme::EStatus status, const TString& error,
+            const TPathId& dstPathId = {}); // on error: a destination of this replication found at the path
         TString ToString() const override;
     };
 
@@ -257,6 +262,7 @@ struct TEvPrivate {
     {
         const ui64 DstAlterTxId;
         bool StoppedBeforeTableChange = false;
+        TVector<TString> NotReplicatedIndexes; // source indexes of kinds that are not followed
 
         explicit TEvSchemaChangeDstAlterResult(ui64 rid, ui64 tid, ui64 dstAlterTxId,
             NKikimrScheme::EStatus status = NKikimrScheme::StatusSuccess, const TString& error = {});
@@ -287,6 +293,14 @@ struct TEvPrivate {
         const ui64 ReplicationId;
 
         explicit TEvResumeDeferredAlter(ui64 rid);
+        TString ToString() const override;
+    };
+
+    struct TEvRunSchemaSyncRound: public TEventLocal<TEvRunSchemaSyncRound, EvRunSchemaSyncRound> {
+        const ui64 ReplicationId;
+        const bool Request;
+
+        explicit TEvRunSchemaSyncRound(ui64 rid, bool request = false);
         TString ToString() const override;
     };
 
@@ -347,6 +361,41 @@ struct TEvPrivate {
             : NodeId(nodeId)
         {
         }
+    };
+
+    struct TEvSchemaRoundResult: public TEventLocal<TEvSchemaRoundResult, EvSchemaRoundResult> {
+        using TAddEntry = TEvDiscoveryTargetsResult::TAddEntry;
+
+        struct TSeenTable {
+            TString SrcPath;
+            TString DstPath;
+            TString Identity;
+            bool Finished = false;
+            TVector<TAddEntry> Targets; // filled only when described
+        };
+
+        struct TGoneCheck {
+            TString SrcPath;
+            bool Gone = false;
+        };
+
+        const ui64 ReplicationId;
+        const ui64 RoundId;
+        bool Success = true;
+        TString Error;
+        TVector<TSeenTable> Tables;
+        THashSet<TString> ListedDirs;
+        TVector<TGoneCheck> Absent;
+        TVector<TString> NotReplicated;
+        std::optional<ui64> Version;
+        bool Walked = true;
+        bool RootNotDirectory = false;
+        // Whether the source database's version moves for every change in the walked scope.
+        bool VersionCoversScope = false;
+
+        explicit TEvSchemaRoundResult(ui64 rid, ui64 roundId);
+        explicit TEvSchemaRoundResult(ui64 rid, ui64 roundId, const TString& error);
+        TString ToString() const override;
     };
 
 }; // TEvPrivate

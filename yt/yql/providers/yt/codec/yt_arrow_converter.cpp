@@ -3,6 +3,7 @@
 
 #include <yql/essentials/public/udf/arrow/defs.h>
 #include <yql/essentials/public/udf/arrow/block_builder.h>
+#include <yql/essentials/public/udf/arrow/util.h>
 #include <yql/essentials/utils/yql_panic.h>
 #include <yql/essentials/minikql/mkql_node.h>
 #include <yql/essentials/minikql/mkql_type_builder.h>
@@ -26,11 +27,11 @@ namespace NYql {
 using namespace NKikimr::NMiniKQL;
 namespace {
 struct TYtColumnConverterSettings {
-    TYtColumnConverterSettings(TType* type, const NUdf::IPgBuilder* pgBuilder, arrow::MemoryPool& pool, bool isNative);
+    TYtColumnConverterSettings(TType* type, const NUdf::IPgBuilder* pgBuilder, arrow::MemoryPool& pool, ui64 nativeYtTypeFlags);
     TType* Type;
     const NUdf::IPgBuilder* PgBuilder;
     arrow::MemoryPool& Pool;
-    const bool IsNative;
+    const ui64 NativeYtTypeFlags;
     const bool IsTopOptional;
     const bool IsTopLevelYson;
     std::shared_ptr<arrow::DataType> ArrowType;
@@ -681,7 +682,11 @@ template<bool Native, bool IsTopOptional>
 class TComplexTypeYsonColumnConverter final : public IYtColumnConverter {
 public:
     TComplexTypeYsonColumnConverter(std::shared_ptr<TYtColumnConverterSettings> settings) : Settings_(std::move(settings)) {
-        Reader_ = NUdf::DispatchByArrowTraits<TComplexTypeYsonReaderTraits<Native>>(TTypeInfoHelper(), Settings_->Type, Settings_->PgBuilder);
+        auto type = Settings_->Type;
+        if constexpr (!Native && IsTopOptional) {
+            type = static_cast<TOptionalType*>(type)->GetItemType();
+        }
+        Reader_ = NUdf::DispatchByArrowTraits<TComplexTypeYsonReaderTraits<Native>>(TTypeInfoHelper(), type, Settings_->PgBuilder);
     }
 
     arrow::Datum Convert(std::shared_ptr<arrow::ArrayData> block) {
@@ -925,19 +930,41 @@ private:
     TPrimitiveColumnConverter<true, false> DictPrimitiveConverter_;
 };
 
-TYtColumnConverterSettings::TYtColumnConverterSettings(TType* type, const NUdf::IPgBuilder* pgBuilder, arrow::MemoryPool& pool, bool isNative)
+class TNullFixColumnConverter final : public IYtColumnConverter {
+public:
+    TNullFixColumnConverter(std::shared_ptr<TYtColumnConverterSettings> settings, std::unique_ptr<IYtColumnConverter> inner)
+        : Settings_(settings)
+        , Inner_(std::move(inner))
+    {}
+
+    arrow::Datum Convert(std::shared_ptr<arrow::ArrayData> block) override {
+        // YT may send an all-null string-like column with an empty validity buffer.
+        // Restore the bitmap before casts or readers access the input array.
+        // See YQLOVERYT-496.
+        auto typeId = block->type->id();
+        if ((typeId == arrow::Type::BINARY || typeId == arrow::Type::STRING) && block->length > 0 &&
+            block->null_count == block->length && block->buffers.size() == 3 &&
+            (!block->buffers[0] || block->buffers[0]->size() == 0)
+        ) {
+            block = block->Copy();
+            block->buffers[0] = NUdf::MakeDenseFalseBitmap(block->length + block->offset, &Settings_->Pool);
+        }
+        return Inner_->Convert(std::move(block));
+    }
+
+private:
+    std::shared_ptr<TYtColumnConverterSettings> Settings_;
+    std::unique_ptr<IYtColumnConverter> Inner_;
+};
+
+TYtColumnConverterSettings::TYtColumnConverterSettings(TType* type, const NUdf::IPgBuilder* pgBuilder, arrow::MemoryPool& pool, ui64 nativeYtTypeFlags)
     : Type(type)
     , PgBuilder(pgBuilder)
     , Pool(pool)
-    , IsNative(isNative)
+    , NativeYtTypeFlags(nativeYtTypeFlags)
     , IsTopOptional(type->IsOptional())
     , IsTopLevelYson(type->IsData() && static_cast<TDataType*>(Type)->GetDataSlot() == NUdf::EDataSlot::Yson)
 {
-    if (!isNative) {
-        if (Type->IsOptional()) {
-            Type = static_cast<TOptionalType*>(Type)->GetItemType();
-        }
-    }
     YQL_ENSURE(ConvertArrowType(type, ArrowType), "Can't convert type to arrow");
     size_t maxBlockItemSize = CalcMaxBlockItemSize(type);
     size_t maxBlockLen = CalcBlockLen(maxBlockItemSize);
@@ -963,8 +990,11 @@ struct TBoolDispatcher {
     }
 };
 
-std::unique_ptr<IYtColumnConverter> MakeYtColumnConverter(TType* type, const NUdf::IPgBuilder* pgBuilder, arrow::MemoryPool& pool, ui64 nativeYtTypeFlags) {
-    auto settings = std::make_shared<TYtColumnConverterSettings>(type, pgBuilder, pool, nativeYtTypeFlags);
+namespace {
+
+std::unique_ptr<IYtColumnConverter> MakeYtColumnConverterImpl(std::shared_ptr<TYtColumnConverterSettings> settings) {
+    auto type = settings->Type;
+    auto nativeYtTypeFlags = settings->NativeYtTypeFlags;
     bool isTopOptional = settings->IsTopOptional;
     auto requestedType = type;
     if (isTopOptional) {
@@ -1089,4 +1119,12 @@ std::unique_ptr<IYtColumnConverter> MakeYtColumnConverter(TType* type, const NUd
     // Complex type and/or 2+ optional levels
     return TBoolDispatcher<IYtColumnConverter, TComplexTypeYsonColumnConverter, std::shared_ptr<TYtColumnConverterSettings>>().Dispatch(std::move(settings), nativeYtTypeFlags, isTopOptional);
 }
+
+} // namespace
+
+std::unique_ptr<IYtColumnConverter> MakeYtColumnConverter(TType* type, const NUdf::IPgBuilder* pgBuilder, arrow::MemoryPool& pool, ui64 nativeYtTypeFlags) {
+    auto settings = std::make_shared<TYtColumnConverterSettings>(type, pgBuilder, pool, nativeYtTypeFlags);
+    return std::make_unique<TNullFixColumnConverter>(settings, MakeYtColumnConverterImpl(settings));
+}
+
 }

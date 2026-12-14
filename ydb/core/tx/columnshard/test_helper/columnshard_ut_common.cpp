@@ -22,6 +22,7 @@
 #include <ydb/core/tx/long_tx_service/public/snapshot_registry.h>
 #include <ydb/core/tx/tiering/manager.h>
 #include <ydb/core/tx/tiering/tier/object.h>
+#include <ydb/core/tx/time_cast/time_cast.h>
 #include <ydb/core/tx/tx_processing.h>
 
 #include <ydb/public/lib/value/value.h>
@@ -354,12 +355,17 @@ void PlanCommit(TTestBasicRuntime& runtime, TActorId& sender, TPlanStep planStep
     PlanCommit(runtime, sender, TTestTxConfig::TxTablet0, planStep, txIds);
 }
 
+void AdvanceMediatorTime(TTestBasicRuntime& runtime, const TActorId& sender, ui64 step) {
+    runtime.Send(MakeMediatorTimecastProxyID(), sender, new TEvMediatorTimecast::TEvUpdate(0, 0, step));
+}
+
 void Wakeup(TTestBasicRuntime& runtime, const TActorId& sender, const ui64 shardId) {
     auto wakeup = std::make_unique<TEvPrivate::TEvPeriodicWakeup>(true);
     ForwardToTablet(runtime, shardId, sender, wakeup.release());
 }
 
 void PlanCommit(TTestBasicRuntime& runtime, TActorId& sender, ui64 shardId, TPlanStep planStep, const TSet<ui64>& txIds) {
+    UNIT_ASSERT(!txIds.empty());
     auto plan = std::make_unique<TEvTxProcessing::TEvPlanStep>(planStep.Val(), 0, shardId);
     for (ui64 txId : txIds) {
         auto tx = plan->Record.AddTransactions();

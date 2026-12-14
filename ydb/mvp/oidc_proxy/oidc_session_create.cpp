@@ -9,6 +9,8 @@
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/string_utils/base64/base64.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT EService::MVP
+
 namespace NMVP::NOIDC {
 
 THandlerSessionCreate::THandlerSessionCreate(const NActors::TActorId& sender,
@@ -47,7 +49,9 @@ TRestoreOidcContextResult THandlerSessionCreate::RestoreOidcContext(const NHttp:
     try {
         signedRequestedAddress = Base64StrictDecode(authFlowCookieValue);
     } catch (std::exception& e) {
-        LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Base64Decode auth flow cookie: " << e.what());
+        YDB_LOG_DEBUG("Base64Decode auth flow cookie",
+            {"logPrefix", GetLogPrefix()},
+            {"error", e.what()});
     }
 
     TString requestedAddressContext;
@@ -60,7 +64,9 @@ TRestoreOidcContextResult THandlerSessionCreate::RestoreOidcContext(const NHttp:
             try {
                 requestedAddressContext = Base64StrictDecode(jsonRequestedAddressContext->GetString());
             } catch (std::exception& e) {
-                LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Base64Decode requested_address_context from auth flow cookie: " << e.what());
+                YDB_LOG_DEBUG("Base64Decode requested_address_context from auth flow cookie",
+                    {"logPrefix", GetLogPrefix()},
+                    {"error", e.what()});
             }
         }
         const NJson::TJsonValue* jsonDigest = nullptr;
@@ -68,7 +74,9 @@ TRestoreOidcContextResult THandlerSessionCreate::RestoreOidcContext(const NHttp:
             try {
                 expectedDigest = Base64StrictDecode(jsonDigest->GetString());
             } catch (std::exception& e) {
-                LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Base64Decode digest from auth flow cookie: " << e.what());
+                YDB_LOG_DEBUG("Base64Decode digest from auth flow cookie",
+                    {"logPrefix", GetLogPrefix()},
+                    {"error", e.what()});
             }
         }
     }
@@ -115,7 +123,9 @@ TRestoreOidcContextResult THandlerSessionCreate::RestoreOidcContext(const NHttp:
 }
 
 void THandlerSessionCreate::Bootstrap() {
-    LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Restore oidc session");
+    YDB_LOG_DEBUG("Restore oidc session",
+        {"logPrefix", GetLogPrefix()});
+
     NHttp::TUrlParameters urlParameters(Request->URL);
     TString code = urlParameters["code"];
     TString state = urlParameters["state"];
@@ -130,14 +140,19 @@ void THandlerSessionCreate::Bootstrap() {
     if (checkStateResult.Ok) {
         if (restoreContextResult.IsSuccess()) {
             if (code.empty()) {
-                LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Restore oidc session failed: receive empty 'code' parameter");
+                YDB_LOG_DEBUG("Restore oidc session failed: receive empty 'code' parameter",
+                    {"logPrefix", GetLogPrefix()});
+
                 RetryRequestToProtectedResourceAndDie();
             } else {
                 RequestSessionToken(code);
             }
         } else {
             const auto& restoreSessionStatus = restoreContextResult.Status;
-            LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << restoreSessionStatus.ErrorMessage);
+            YDB_LOG_DEBUG("",
+                {"logPrefix", GetLogPrefix()},
+                {"errorMessage", restoreSessionStatus.ErrorMessage});
+
             if (restoreSessionStatus.IsErrorRetryable) {
                 RetryRequestToProtectedResourceAndDie();
             } else {
@@ -145,7 +160,10 @@ void THandlerSessionCreate::Bootstrap() {
             }
         }
     } else {
-        LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << checkStateResult.ErrorMessage);
+        YDB_LOG_DEBUG("",
+            {"logPrefix", GetLogPrefix()},
+            {"errorMessage", checkStateResult.ErrorMessage});
+
         if (restoreContextResult.IsSuccess() || restoreContextResult.Status.IsErrorRetryable) {
             RetryRequestToProtectedResourceAndDie();
         } else {
@@ -166,7 +184,10 @@ void THandlerSessionCreate::ReplyBadRequestAndPassAway(TString errorMessage) {
 void THandlerSessionCreate::Handle(NHttp::TEvHttpProxy::TEvHttpIncomingResponse::TPtr event) {
     if (event->Get()->Error.empty() && event->Get()->Response) {
         NHttp::THttpIncomingResponsePtr response = std::move(event->Get()->Response);
-        LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Incoming response from authorization server: " << response->Status);
+        YDB_LOG_DEBUG("Incoming response from authorization server",
+            {"logPrefix", GetLogPrefix()},
+            {"status", response->Status});
+
         if (response->Status == "200") {
             NJson::TJsonValue jsonValue;
             NJson::TJsonReaderConfig jsonConfig;

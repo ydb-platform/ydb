@@ -1,0 +1,1 @@
+DELETE FROM test WHERE c1 = 0 RETURNING *;

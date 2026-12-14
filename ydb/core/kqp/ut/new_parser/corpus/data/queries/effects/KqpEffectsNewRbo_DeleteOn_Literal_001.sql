@@ -1,0 +1,2 @@
+DELETE FROM `/Root/TwoShard` ON (Key) VALUES
+    (1u), (4000000002u), (4000000010u);

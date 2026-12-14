@@ -124,7 +124,7 @@ namespace NKikimr {
         bool UseHeapAllocator = false;
         bool UseFreshLogoBlobBTree = false;
         ui32 HugeBlobsFreeChunkReservation;
-        ui32 MinHugeBlobInBytes;
+        ui32 MinHugeBlobInBytes; // cluster setting for this device type
         ui32 MilestoneHugeBlobInBytes;
         ui32 HugeBlobOverhead;
         ui32 HugeBlobStepsBetweenPowersOf2;

@@ -1569,13 +1569,18 @@ TVector<ISubOperation::TPtr> CreateConsistentAlterTable(TOperationId id, const T
 
     // Index table (indexImplTable) altering:
     // - regular users can only alter a list of allowed fields
+    // - an internal operation may also tune the compaction policy: it does not touch the impl table
+    //   layout, and the alter goes through the consistent path below (an index part plus the table
+    //   part), which keeps the impl tables consistent with the rest of the index
     // - as a special case, admins can alter index table unconditionally:
     //   - but only cluster admins
     //   - and only the real ones, no "all users are admins by default" trick can be used here
     if (!(IsAdministrator(AppData(), context.UserToken.Get()) && !AppData()->AdministrationAllowedSIDs.empty())
         && (!CheckAllowedFields(alter, {"Name", "PathId", "PartitionConfig", "ReplicationConfig", "IncrementalBackupConfig"})
             || (alter.HasPartitionConfig()
-                && !CheckAllowedFields(alter.GetPartitionConfig(), {"PartitioningPolicy", "FollowerCount", "FollowerGroups", "ColumnFamilies"})
+                && !CheckAllowedFields(alter.GetPartitionConfig(), tx.GetInternal()
+                    ? THashSet<TString>{"PartitioningPolicy", "FollowerCount", "FollowerGroups", "ColumnFamilies", "CompactionPolicy"}
+                    : THashSet<TString>{"PartitioningPolicy", "FollowerCount", "FollowerGroups", "ColumnFamilies"})
             )
             || !CheckDefaultColumnFamilies(alter.GetPartitionConfig())
         )

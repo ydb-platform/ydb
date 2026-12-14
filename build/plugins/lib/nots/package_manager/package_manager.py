@@ -95,6 +95,40 @@ class PackageManager(object):
                 peers.append(os.path.normpath(os.path.join(self.module_path, relative)))
         return sorted(set(peers))
 
+    def get_workspace_package_paths(self, pj=None, settings=None):
+        """Return source-root-relative paths of workspace packages from the project lockfile."""
+        if pj is None:
+            pj = self.load_package_json_from_dir(self.sources_path)
+        if not pj.has_dependencies():
+            if settings is None:
+                from .common_config import load_effective_pnpm_config
+
+                _, _, settings = load_effective_pnpm_config(pj, self.sources_root)
+            if not settings.get("overrides"):
+                return []
+        lockfile = self.load_lockfile_from_dir(self.sources_path)
+        directories = {
+            resolution["directory"]
+            for package in lockfile.data.get("packages", {}).values()
+            if (resolution := package.get("resolution", {})).get("type") == "directory"
+        }
+        # Linked workspace packages have an importer entry but no package snapshot.
+        importer = lockfile.get_importers().get(".", {})
+        for section in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies"):
+            for dependency in importer.get(section, {}).values():
+                if not isinstance(dependency, dict):
+                    continue
+                specifier = dependency.get("specifier")
+                version = dependency.get("version")
+                if (
+                    isinstance(specifier, str)
+                    and specifier.startswith("workspace:")
+                    and isinstance(version, str)
+                    and version.startswith("link:")
+                ):
+                    directories.add(version.removeprefix("link:"))
+        return sorted({os.path.normpath(os.path.join(self.module_path, directory)) for directory in directories})
+
     def _tarballs_store_path(self, pkg, store_path):
         return os.path.join(self.module_path, store_path, pkg.tarball_path)
 
@@ -110,7 +144,7 @@ class PackageManager(object):
         ins = [s_rooted(build_pj_path(self.module_path))]
         if has_deps or os.path.exists(build_lockfile_path(self.sources_path)):
             ins.append(s_rooted(build_lockfile_path(self.module_path)))
-        outs = [b_rooted(build_pj_path(self.module_path)), b_rooted(build_ws_config_path(self.module_path))]
+        outs = []
         resources = []
 
         if has_deps and not local_cli:
@@ -123,26 +157,6 @@ class PackageManager(object):
                 outs.append(b_rooted(self._tarballs_store_path(pkg, store_path)))
 
         return ins, outs, resources
-
-    @timeit
-    def calc_node_modules_inouts(self, nm_bundle: bool) -> tuple[list[str], list[str]]:
-        """
-        Returns input and optionally output paths for command that creates `node_modules` bundle.
-        It relies on .PEERDIRSELF=TS_PREPARE_DEPS
-        Inputs:
-            - source package.json
-        Outputs:
-            - node_modules bundle if `nm_bundle` is True else empty list
-        """
-        ins = [s_rooted(build_pj_path(self.module_path))]
-        outs = []
-
-        if nm_bundle:
-            from .utils import build_nm_bundle_path
-
-            outs.append(b_rooted(build_nm_bundle_path(self.module_path)))
-
-        return ins, outs
 
     @timeit
     def extract_packages_meta_from_lockfiles(self, lf_paths, platform=None, supported_architectures=None):

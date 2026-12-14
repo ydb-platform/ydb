@@ -15,6 +15,7 @@
 #include <ydb/core/protos/blob_depot_config.pb.h>
 #include <ydb/core/protos/blobstorage_config.pb.h>
 #include <ydb/core/protos/blobstorage_distributed_config.pb.h>
+#include <ydb/core/protos/s3_settings.pb.h>
 #include <ydb/core/sys_view/common/events.h>
 #include <ydb/core/testlib/basics/helpers.h>
 #include <ydb/core/testlib/basics/runtime.h>
@@ -3457,6 +3458,8 @@ Y_UNIT_TEST_SUITE(BsControllerConfig) {
         }
         bridge->PrimaryPile = bridge->SelfNodePile = &bridge->Piles[0];
         bridge->Piles[1].Type = NKikimrBridge::BACKUP;
+        bridge->Piles[1].BackupDefinitionGeneration = 1;
+        bridge->Piles[1].Backup.MutableS3()->MutableSettings()->SetBucket("backup");
         bridge->Piles[1].Backup.AddChannelProfiles()->SetStoragePoolName("channels");
 
         TTestActorRuntimeBase::TEventFilter previous;
@@ -3562,6 +3565,12 @@ Y_UNIT_TEST_SUITE(BsControllerConfig) {
         UNIT_ASSERT_C(response.GetSuccess(), response.DebugString());
 
 #if !defined(_win_) && !defined(KIKIMR_DISABLE_S3_OPS)
+        request.Clear();
+        auto* update = request.AddCommand()->MutableUpdateBlobDepotS3();
+        update->SetBackupPileName("backup");
+        update->MutableUpdate()->MutableCredentials()->SetAccessKey("access");
+        update->MutableUpdate()->MutableCredentials()->SetSecretKey("secret");
+        UNIT_ASSERT(env.Invoke(request).GetSuccess());
         // A pool staged while inactive must not prevent provisioning if no channel uses it and no disk matches it.
         request.Clear();
         request.MutableStorageConfig()->PackFrom(proposed);

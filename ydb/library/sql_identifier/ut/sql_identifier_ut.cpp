@@ -1,9 +1,11 @@
+#include <ydb/library/sql_identifier/ansi_quoted.h>
 #include <ydb/library/sql_identifier/sql_identifier.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/stream/str.h>
 #include <util/string/builder.h>
 #include <util/string/escape.h>
+#include <util/string/printf.h>
 #include <yql/essentials/ast/yql_ast_escaping.h>
 #include <yql/essentials/public/issue/yql_issue.h>
 #include <yql/essentials/sql/v1/lexer/antlr4/lexer.h>
@@ -48,11 +50,66 @@ void CheckYqlDecoding(TStringBuf quoted, TStringBuf name) {
 
 void CheckRoundTrip(NSQLTranslation::ILexer& lexer, TStringBuf name) {
     const TString quoted = QuoteYqlIdentifier(name);
+    const auto decoded = UnquoteYqlIdentifier(quoted);
+    UNIT_ASSERT_C(decoded, EscapeC(quoted));
+    UNIT_ASSERT_VALUES_EQUAL_C(*decoded, name, EscapeC(quoted));
     CheckSingleIdentifier(lexer, quoted);
     CheckYqlDecoding(quoted, name);
 }
 
 Y_UNIT_TEST_SUITE(SqlIdentifier) {
+    Y_UNIT_TEST(UnescapeAnsiQuotedTokens) {
+        const std::pair<TStringBuf, TStringBuf> cases[] = {
+            { "''", "" },
+            { R"("")", "" },
+            { "''''", "'" },
+            { R"("""")", "\"" },
+            { "'a''''b'", "a''b" },
+            { R"("""a""""b""")", R"("a""b")" },
+            { R"('it''s ""ключ""\n')", R"(it's ""ключ""\n)" },
+            { R"("path\to''file")", R"(path\to''file)" },
+        };
+
+        for (const auto& [token, expected] : cases) {
+            UNIT_ASSERT_VALUES_EQUAL_C(UnescapeAnsiQuoted(token), expected, token);
+            if (token.StartsWith('\'')) {
+                UNIT_ASSERT_VALUES_EQUAL_C(QuoteAnsiStringLiteral(expected), token, token);
+            }
+        }
+    }
+
+    Y_UNIT_TEST(AnsiStringLiteralLexerRoundTrip) {
+        const auto lexer = NSQLTranslationV1::MakeAntlr4AnsiLexerFactory()->MakeLexer();
+        const TStringBuf values[] = { "", R"(clé😀\xFF')", TStringBuf("a\0b", 3) };
+        for (const TStringBuf value : values) {
+            for (const TStringBuf suffix : { "", "u", "S", "y", "J", "p", "Pt", "pB", "PV" }) {
+                const TString literal = QuoteAnsiStringLiteral(value) + suffix;
+                NSQLTranslation::TParsedTokenList tokens;
+                NYql::TIssues issues;
+                UNIT_ASSERT_C(NSQLTranslation::Tokenize(*lexer, literal, "literal", tokens, issues, 10), issues.ToString());
+                UNIT_ASSERT_VALUES_EQUAL(tokens.size(), 2);
+                UNIT_ASSERT_VALUES_EQUAL(tokens.front().Name, "STRING_VALUE");
+                UNIT_ASSERT_VALUES_EQUAL(tokens.front().Content, literal);
+                UNIT_ASSERT_VALUES_EQUAL_C(UnescapeAnsiQuoted(tokens.front().Content), value, EscapeC(literal));
+            }
+        }
+    }
+
+    Y_UNIT_TEST(UnescapeAnsiQuotedEveryAsciiByte) {
+        for (const char quote : { '\'', '"' }) {
+            for (unsigned byte = 0; byte < 128; ++byte) {
+                const char value = static_cast<char>(byte);
+                TString token(/* n */ 1, quote);
+                token.append(value == quote ? 2 : 1, value);
+                token.push_back(quote);
+                UNIT_ASSERT_VALUES_EQUAL_C(UnescapeAnsiQuoted(token), TString(/* n */ 1, value), byte);
+                if (quote == '\'') {
+                    UNIT_ASSERT_VALUES_EQUAL_C(QuoteAnsiStringLiteral(TStringBuf(&value, /* size */ 1)), token, byte);
+                }
+            }
+        }
+    }
+
     Y_UNIT_TEST(ExactSpelling) {
         const struct {
             TStringBuf Name;
@@ -85,6 +142,72 @@ Y_UNIT_TEST_SUITE(SqlIdentifier) {
 
         for (const auto& item : cases) {
             UNIT_ASSERT_VALUES_EQUAL_C(QuoteYqlIdentifier(item.Name), item.Expected, EscapeC(item.Name));
+            const auto decoded = UnquoteYqlIdentifier(item.Expected);
+            UNIT_ASSERT_C(decoded, item.Expected);
+            UNIT_ASSERT_VALUES_EQUAL_C(*decoded, item.Name, item.Expected);
+        }
+    }
+
+    Y_UNIT_TEST(UnquoteAlternateSpellings) {
+        const std::pair<TStringBuf, TStringBuf> cases[] = {
+            { R"(`a\`b`)", "a`b" },
+            { R"(`a\140b`)", "a`b" },
+            { R"(`a\x60b`)", "a`b" },
+            { R"(`a\u0060b`)", "a`b" },
+            { R"(`a\U00000060b`)", "a`b" },
+            { R"(`\0007`)", TStringBuf("\0007", /* size */ 2) },
+            { "`Ключ😀`", "Ключ😀" },
+        };
+        for (const auto& [quoted, name] : cases) {
+            const auto decoded = UnquoteYqlIdentifier(quoted);
+            UNIT_ASSERT_C(decoded, quoted);
+            UNIT_ASSERT_VALUES_EQUAL_C(*decoded, name, quoted);
+        }
+    }
+
+    Y_UNIT_TEST(UnquoteEveryEscapedByte) {
+        for (unsigned byte = 0; byte < 256; ++byte) {
+            for (const auto& quoted : { Sprintf("`\\x%02X`", byte), Sprintf("`\\%03o`", byte) }) {
+                const auto decoded = UnquoteYqlIdentifier(quoted);
+                UNIT_ASSERT_C(decoded, quoted);
+                UNIT_ASSERT_VALUES_EQUAL_C(*decoded, TString(/* n */ 1, static_cast<char>(byte)), quoted);
+            }
+        }
+    }
+
+    Y_UNIT_TEST(UnquoteMalformedTokens) {
+        for (TStringBuf token :
+            { "", "unquoted", "'name'", "\"name\"", "`", "`open", "close`", "```", "`a`suffix`", "`a` `b`", "`a`; SELECT 1; --`", R"(`a\`)",
+                R"(`\00`)", R"(`\3z1`)", R"(`\x0`)", R"(`\xgg`)", R"(`\u123`)", R"(`\uD800`)", R"(`\U00110000`)" }) {
+            UNIT_ASSERT_C(!UnquoteYqlIdentifier(token), EscapeC(token));
+        }
+    }
+
+    Y_UNIT_TEST(UnquoteInvalidUtf8Source) {
+        const TStringBuf tokens[] = { "`\xff`", "`\x80`", "`\xe2\x82`", "`\xc0\x80`", "`\xed\xa0\x80`", "`\xf4\x90\x80\x80`",
+            TStringBuf("`a\0\xff`", 5) };
+        for (const TStringBuf token : tokens) {
+            UNIT_ASSERT_C(!UnquoteYqlIdentifier(token), EscapeC(token));
+        }
+
+        const auto decoded = UnquoteYqlIdentifier(R"(`clé\xFF`)");
+        UNIT_ASSERT(decoded);
+        UNIT_ASSERT_VALUES_EQUAL(*decoded, "clé\xff");
+    }
+
+    Y_UNIT_TEST(UnquoteAfterInteriorBacktick) {
+        TString token = "`a`?b`";
+
+        for (unsigned byte = 0; byte < 256; ++byte) {
+            token[3] = static_cast<char>(byte);
+            const auto decoded = UnquoteYqlIdentifier(token);
+
+            if (byte == '`') {
+                UNIT_ASSERT_C(decoded, EscapeC(token));
+                UNIT_ASSERT_VALUES_EQUAL(*decoded, "a`b");
+            } else {
+                UNIT_ASSERT_C(!decoded, EscapeC(token));
+            }
         }
     }
 

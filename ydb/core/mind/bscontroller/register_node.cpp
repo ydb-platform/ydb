@@ -616,6 +616,7 @@ void TBlobStorageController::OnWardenConnected(TNodeId nodeId, TActorId serverId
         }
         ScrubState.OnNodeDisconnected(nodeId);
         EraseKnownDrivesOnDisconnected(&node);
+        OnStandbyWriterLost(nodeId);
     }
     node.ConnectedServerId = serverId;
     node.Registered = false;

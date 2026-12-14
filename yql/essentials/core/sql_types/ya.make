@@ -31,6 +31,7 @@ SRCS(
 PEERDIR(
     yql/essentials/core/issue
     yql/essentials/public/decimal
+    yql/essentials/utils
 )
 
 GENERATE_ENUM_SERIALIZATION(hopping.h)

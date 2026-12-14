@@ -11,7 +11,7 @@ The cluster schema forms a tree-like hierarchy where:
 - Inside each database, you can create nested [directories](dir.md) to build a custom hierarchy.
 - [Schema objects](../glossary.md#scheme-object)—such as tables, views, and indexes—can reside either at the database root or within any directory.
 
-![cluster schema diagram](_assets/cluster-scheme.png =500x)
+![cluster schema diagram](_assets/cluster-scheme.png){width=500}
 
 ## Naming Rules for Schema Objects {#object-naming-rules}
 

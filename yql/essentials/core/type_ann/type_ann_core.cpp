@@ -16341,8 +16341,8 @@ TSyncFunctionsMap::TSyncFunctionsMap() {
     Functions["ToBytes"] = &ToBytesWrapper;
     Functions["GroupByKey"] = &GroupByKeyWrapper;
     Functions["PartitionByKey"] = &PartitionByKeyWrapper;
-    Functions["PartitionsByKeys"] = &PartitionsByKeysWrapper<false>;
-    Functions["LPartitionsByKeys"] = &PartitionsByKeysWrapper<true>;
+    ExtFunctions["PartitionsByKeys"] = &PartitionsByKeysWrapper<false>;
+    ExtFunctions["LPartitionsByKeys"] = &PartitionsByKeysWrapper<true>;
     Functions["Reverse"] = &ReverseWrapper;
     ExtFunctions["Skip"] = &TakeWrapperEx;
     ExtFunctions["Take"] = &TakeWrapperEx;

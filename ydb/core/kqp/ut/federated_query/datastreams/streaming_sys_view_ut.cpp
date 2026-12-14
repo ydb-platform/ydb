@@ -14,6 +14,43 @@ using namespace NYql::NConnector::NApi;
 using namespace NYql::NConnector::NTest;
 
 Y_UNIT_TEST_SUITE(KqpStreamingQueriesSysView) {
+    Y_UNIT_TEST_F(StreamingQueryWithScriptExecutionApiDisabled, TStreamingSysViewTestFixture) {
+        const auto pqGateway = SetupMockPqGateway();
+        Setup();
+        const auto operationId = ExecAndWaitScript("SELECT 42").Id();
+
+        auto& flags = GetRuntime().GetAppData().FeatureFlags;
+        flags.SetDisableScriptExecutionApi(true);
+
+        const auto checkDisabled = [](const TStatus& status) {
+            UNIT_ASSERT_VALUES_EQUAL_C(status.GetStatus(), EStatus::UNSUPPORTED, status.GetIssues().ToOneLineString());
+            UNIT_ASSERT_STRING_CONTAINS(status.GetIssues().ToOneLineString(), "Script execution API is disabled");
+        };
+        const auto queryClient = GetQueryClient();
+        const auto operationClient = GetOperationClient();
+        checkDisabled(queryClient->ExecuteScript("SELECT 42").ExtractValueSync().Status());
+        checkDisabled(queryClient->FetchScriptResults(operationId, /* resultSetIndex */ 0).ExtractValueSync());
+        checkDisabled(operationClient->Get<TScriptExecutionOperation>(operationId).ExtractValueSync().Status());
+        checkDisabled(operationClient->List<TScriptExecutionOperation>(/* pageSize */ 10).ExtractValueSync());
+        checkDisabled(operationClient->Cancel(operationId).ExtractValueSync());
+        checkDisabled(operationClient->Forget(operationId).ExtractValueSync());
+
+        StartQuery("streamingQuery");
+        pqGateway->WaitReadSession(TString{ InputTopic })->AddDataReceivedEvent(/* offset */ 0, "test");
+        pqGateway->WaitWriteSession(OutputTopic)->ExpectMessage("test");
+        const auto results = ExecQuery("SELECT Status FROM `.sys/streaming_queries` WHERE Path = '/Root/streamingQuery'");
+        UNIT_ASSERT_VALUES_EQUAL(results.size(), 1);
+        CheckScriptResult(results.front(), /* columnsCount */ 1, /* rowsCount */ 1, [](TResultSetParser& parser) {
+            UNIT_ASSERT_VALUES_EQUAL(*parser.ColumnParser("Status").GetOptionalUtf8(), "RUNNING");
+        });
+        ExecQuery("ALTER STREAMING QUERY streamingQuery SET (RUN = FALSE)");
+        ExecQuery("ALTER STREAMING QUERY streamingQuery SET (RUN = TRUE)");
+        ExecQuery("DROP STREAMING QUERY streamingQuery");
+
+        flags.SetDisableScriptExecutionApi(false);
+        FetchScriptResult(operationId);
+    }
+
     Y_UNIT_TEST_F(ReadNotCreatedSysView, TStreamingSysViewTestFixture) {
         Setup();
         CheckSysView({});

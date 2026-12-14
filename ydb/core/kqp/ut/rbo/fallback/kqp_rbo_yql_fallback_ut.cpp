@@ -668,6 +668,14 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
                           expectedResult, NQuery::EExecMode::Execute);
     }
 
+    Y_UNIT_TEST(GroupedDistinctFallsBackForUnsupportedHashKeys) {
+        TestFallbackToYql(/*fallbackToYqlEnabled=*/true, {
+            "INSERT INTO `/Root/t1` (a, b) VALUES (1, 2), (2, 3)",
+            "SELECT DISTINCT NULL AS v FROM `/Root/t1` AS t GROUP BY t.b",
+            "SELECT DISTINCT AsStruct(t.b AS v) AS s FROM `/Root/t1` AS t GROUP BY t.b",
+        }, {{1, 0}, {0, 1}, {0, 1}}, {true, true, true}, NQuery::EExecMode::Execute);
+    }
+
     Y_UNIT_TEST_TWIN(SysViewNodes, NewRbo) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);

@@ -240,7 +240,7 @@ Y_UNIT_TEST(VisitsSiblingsAndDefersSharedReplacement) {
     auto callableTransformer = CreateFunctorTransformer([&](const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& context) {
         if (input->IsCallable("RequestRestart")) {
             output = context.NewCallable(input->Pos(), "Replacement", {});
-            return IGraphTransformer::TStatus(IGraphTransformer::TStatus::Repeat, true);
+            return IGraphTransformer::TStatus(IGraphTransformer::TStatus::Repeat, /*hasRestart=*/true);
         }
         UNIT_ASSERT_C(input->IsCallable("Sibling") || restartCompleted, input->Content());
         input->SetTypeAnn(context.MakeType<TUnitExprType>());

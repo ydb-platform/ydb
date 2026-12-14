@@ -555,14 +555,9 @@ void StoreStatsSmallBlobsQuotaImpl(bool checkCount) {
     // above the band. So we step one wave at a time - re-enable compaction for a single wave (the controller
     // disables it again as soon as that wave completes), then let cleanup + GC fully drain - and only then
     // sample. That gives a clean, monotonically decreasing active-portion usage that lands inside the band.
-    //
-    // (Cleanup collects a replaced portion only once the cleanup floor (plan step - MaxReadStaleness) passes
-    // its remove-step. In production the coordinator advances mediator time continuously, keeping the floor
-    // moving; here the data path bypasses the coordinator, so we advance the plan step ourselves with empty
-    // PlanCommits - the test-level equivalent of the coordinator ticking - which also wakes the shard to run
-    // its background cycle.)
     const auto tick = [&]() {
-        NTxUT::PlanCommit(runtime, sender, shardId, NTxUT::TPlanStep{runtime.GetTimeProvider()->Now().MilliSeconds()}, {});
+        NTxUT::AdvanceMediatorTime(runtime, sender, runtime.GetCurrentTime().MilliSeconds());
+        NTxUT::Wakeup(runtime, sender, shardId);
         runtime.SimulateSleep(TDuration::Seconds(1));
     };
     // The controller disables compaction again after each compaction wave, so re-enabling it lets exactly one

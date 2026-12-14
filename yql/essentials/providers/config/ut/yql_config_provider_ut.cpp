@@ -39,7 +39,7 @@ Y_UNIT_TEST_SUITE(TConfigProviderFlagsTest) {
 Y_UNIT_TEST(DeferredPragmaStopsFollowingConfiguration) {
     TTypeAnnotationContext types;
     TExprContext ctx;
-    auto provider = CreateConfigProvider(types, nullptr, "testuser", {});
+    auto provider = CreateConfigProvider(types, /*config=*/nullptr, "testuser", {});
     UNIT_ASSERT(provider->Initialize(ctx));
     const auto pos = ctx.AppendPosition(TPosition(1, 1));
     const auto source = ctx.NewCallable(pos, "DataSource", {ctx.NewAtom(pos, "config")});
@@ -61,7 +61,7 @@ Y_UNIT_TEST(DeferredPragmaStopsFollowingConfiguration) {
 Y_UNIT_TEST(PartialTypeCheckKeepsDeferredConfigurationInGraph) {
     TTypeAnnotationContext types;
     TExprContext ctx;
-    auto provider = CreateConfigProvider(types, nullptr, "testuser", {}, /*forPartialTypeCheck=*/true);
+    auto provider = CreateConfigProvider(types, /*config=*/nullptr, "testuser", {}, /*forPartialTypeCheck=*/true);
     UNIT_ASSERT(provider->Initialize(ctx));
     const auto pos = ctx.AppendPosition(TPosition(1, 1));
     const auto deferred = ctx.NewCallable(pos, "EvaluateAtom", {ctx.NewCallable(pos, "String", {ctx.NewAtom(pos, "true")})});
@@ -76,7 +76,7 @@ Y_UNIT_TEST(PartialTypeCheckKeepsDeferredConfigurationInGraph) {
 Y_UNIT_TEST(DynamicLibraryPartialTypeCheckDoesNotCompileContent) {
     TTypeAnnotationContext types;
     TExprContext ctx;
-    auto provider = CreateConfigProvider(types, nullptr, "testuser", {}, /*forPartialTypeCheck=*/true);
+    auto provider = CreateConfigProvider(types, /*config=*/nullptr, "testuser", {}, /*forPartialTypeCheck=*/true);
     UNIT_ASSERT(provider->Initialize(ctx));
     const auto status = ApplyPragma(*provider, ctx, "DynamicLibrary", {"module", "not a library"});
     UNIT_ASSERT_C(status == IGraphTransformer::TStatus::Ok, ctx.IssueManager.GetIssues().ToString());
@@ -88,7 +88,7 @@ Y_UNIT_TEST(DynamicLibraryRegistersModule) {
     types.Modules = std::make_shared<TModuleResolver>(NSQLTranslation::TTranslators(nullptr, nullptr, nullptr),
                                                       TModulesTable{}, 0, THashMap<TString, TString>{}, NSQLTranslation::TExtendedSqlFlags{});
     TExprContext ctx;
-    auto provider = CreateConfigProvider(types, nullptr, "testuser", {});
+    auto provider = CreateConfigProvider(types, /*config=*/nullptr, "testuser", {});
     UNIT_ASSERT(provider->Initialize(ctx));
     const auto status = ApplyPragma(*provider, ctx, "DynamicLibrary", {"module", "((let value (Int32 '42)) (export value))", "yqls"});
     UNIT_ASSERT_C(status == IGraphTransformer::TStatus::Ok, ctx.IssueManager.GetIssues().ToString());

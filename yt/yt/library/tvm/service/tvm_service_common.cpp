@@ -2,9 +2,31 @@
 
 #include <yt/yt/library/tvm/tvm_base.h>
 
+#include <yt/yt/core/misc/error.h>
+
 #include <library/cpp/yt/memory/new.h>
 
 namespace NYT::NAuth {
+
+////////////////////////////////////////////////////////////////////////////////
+
+ITvmServicePtr CreateTvmService(
+    TTvmServiceConfigPtr config,
+    NProfiling::TProfiler profiler)
+{
+    auto service = TryCreateTvmService(std::move(config), std::move(profiler));
+    THROW_ERROR_EXCEPTION_UNLESS(service, "TVM service configuration is not provided");
+    return service;
+}
+
+IDynamicTvmServicePtr CreateDynamicTvmService(
+    TTvmServiceConfigPtr config,
+    NProfiling::TProfiler profiler)
+{
+    auto service = TryCreateDynamicTvmService(std::move(config), std::move(profiler));
+    THROW_ERROR_EXCEPTION_UNLESS(service, "TVM service configuration is not provided");
+    return service;
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 

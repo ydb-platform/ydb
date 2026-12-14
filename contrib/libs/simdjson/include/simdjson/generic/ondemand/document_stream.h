@@ -21,7 +21,7 @@ namespace ondemand {
 #ifdef SIMDJSON_THREADS_ENABLED
 /** @private Custom worker class **/
 struct stage1_worker {
-  stage1_worker() noexcept = default;
+  stage1_worker() noexcept {}
   stage1_worker(const stage1_worker&) = delete;
   stage1_worker(stage1_worker&&) = delete;
   stage1_worker operator=(const stage1_worker&) = delete;
@@ -88,9 +88,9 @@ public:
    */
   simdjson_inline document_stream() noexcept;
   /** Move one document_stream to another. */
-  simdjson_inline document_stream(document_stream &&other) noexcept = default;
+  simdjson_inline document_stream(document_stream &&other) noexcept;
   /** Move one document_stream to another. */
-  simdjson_inline document_stream &operator=(document_stream &&other) noexcept = default;
+  simdjson_inline document_stream &operator=(document_stream &&other) noexcept;
 
   simdjson_inline ~document_stream() noexcept;
 
@@ -116,10 +116,7 @@ public:
    *   }
    *   size_t truncated = stream.truncated_bytes();
    *
-   * IMPORTANT: this value is only meaningful under the conditions below. It is
-   * computed from stage-1 bookkeeping, and outside these conditions it is not
-   * merely imprecise, it is arbitrary -- it can exceed size_in_bytes() or wrap
-   * around to a huge value. Check it only when both of the following hold:
+   * IMPORTANT: this value is only meaningful under the conditions below.
    *
    *   - you iterated all the way to the end of the stream;
    *   - no document reported an error. Iteration stops at the first failed
@@ -128,6 +125,9 @@ public:
    * If you need to know about a truncated tail outside those conditions, track
    * it yourself from the last successful document (see iterator::current_index()
    * and iterator::source()).
+   *
+   * An empty input (zero bytes) or an input made only of white space contains
+   * no document: truncated_bytes() returns zero.
    */
   inline size_t truncated_bytes() const noexcept;
 
@@ -187,7 +187,10 @@ public:
      *
      * The returned string_view instance is simply a map to the (unparsed)
      * source string: it may thus include white-space characters and all manner
-     * of padding.
+     * of padding. It spans the whole current document, whether or not you
+     * have already accessed (part of) the document. Thus
+     * current_index() + source().size() is the offset just past the end of the
+     * current document, which is useful when reading a stream in chunks.
      *
      * This function (source()) is experimental and the usage
      * may change in future versions of simdjson: we find the API somewhat
@@ -241,13 +244,16 @@ private:
    * @param buf is the raw byte buffer we need to process
    * @param len is the length of the raw byte buffer in bytes
    * @param batch_size is the size of the windows (must be strictly greater or equal to the largest JSON document)
+   * @param allow_comma_separated whether to allow comma-separated documents
+   * @param format the stream format
    */
   simdjson_inline document_stream(
     ondemand::parser &parser,
     const uint8_t *buf,
     size_t len,
     size_t batch_size,
-    bool allow_comma_separated
+    bool allow_comma_separated,
+    stream_format format = stream_format::whitespace_delimited
   ) noexcept;
 
   /**
@@ -281,8 +287,23 @@ private:
    */
   inline void next() noexcept;
 
-  /** Move the json_iterator of the document to the location of the next document in the stream. */
+  /**
+   * Move the json_iterator of the document to the location of the next document
+   * in the stream.
+   *
+   * For formats with a document delimiter (`newline_delimited`, `json_sequence`),
+   * when the iterator is still inside the current document (`depth() > 0`), this
+   * may jump to the next delimiter instead of walking remaining structurals. That
+   * jump does not structure-validate the unread remainder.
+   */
   inline void next_document() noexcept;
+  /** Byte that ends a document under `format`, or 0 if there is none. */
+  simdjson_inline uint8_t document_delimiter() const noexcept;
+  /**
+   * Position the iterator at the first structural at or past the next
+   * `delimiter` in the current batch. Returns false if none is found.
+   */
+  simdjson_inline bool skip_to_delimiter(uint8_t delimiter) noexcept;
 
   /** Get the next document index. */
   inline size_t next_batch_start() const noexcept;
@@ -296,6 +317,7 @@ private:
   size_t len;
   size_t batch_size;
   bool allow_comma_separated;
+  stream_format format;
   /**
    * We are going to use just one document instance. The document owns
    * the json_iterator. It implies that we only ever pass a reference
@@ -322,7 +344,7 @@ private:
   /** The error returned from the stage 1 thread. */
   error_code stage1_thread_error{UNINITIALIZED};
   /** The thread used to run stage 1 against the next batch in the background. */
-  std::unique_ptr<stage1_worker> worker{new(std::nothrow) stage1_worker()};
+  std::unique_ptr<stage1_worker> worker{};
   /**
    * The parser used to run stage 1 in the background. Will be swapped
    * with the regular parser when finished.
@@ -349,7 +371,7 @@ struct simdjson_result<SIMDJSON_IMPLEMENTATION::ondemand::document_stream> : pub
 public:
   simdjson_inline simdjson_result(SIMDJSON_IMPLEMENTATION::ondemand::document_stream &&value) noexcept; ///< @private
   simdjson_inline simdjson_result(error_code error) noexcept; ///< @private
-  simdjson_inline simdjson_result() noexcept = default;
+  simdjson_inline simdjson_result() noexcept {}
 };
 
 } // namespace simdjson

@@ -28,9 +28,9 @@ If functionality is needed in both CLI and server:
 
 ## Changelog
 
-User-visible changes (new/changed commands, options, significant behavior changes) MUST be recorded in `ydb/apps/ydb/CHANGELOG.md`.
-Hidden commands/options do NOT need a changelog entry.
-Follow the existing bullet-point style in the file.
+For each user-visible change, add a Markdown fragment under `ydb/apps/ydb/changelog.d/`.
+Follow [the fragment format](../../../apps/ydb/changelog.d/README.md). The release workflow generates `ydb/apps/ydb/CHANGELOG.md`.
+Internal changes, tests, and hidden commands or options do not need an entry.
 
 ## Tests
 

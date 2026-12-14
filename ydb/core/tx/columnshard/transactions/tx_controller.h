@@ -2,11 +2,14 @@
 
 #include <ydb/core/tablet_flat/tablet_flat_executed.h>
 #include <ydb/core/tx/columnshard/columnshard_schema.h>
+#include <ydb/core/tx/columnshard/common/snapshot.h>
 #include <ydb/core/tx/columnshard/counters/columnshard.h>
 #include <ydb/core/tx/data_events/events.h>
 #include <ydb/core/tx/message_seqno.h>
 
 #include <ydb/library/actors/struct_log/log_stack.h>
+
+#include <optional>
 
 namespace NKikimr::NOlap::NTxInteractions {
 class TManager;
@@ -15,6 +18,7 @@ class TManager;
 namespace NKikimr::NColumnShard {
 
 class TColumnShard;
+class TSnapshotOrdering;
 
 struct TBasicTxInfo {
     const NKikimrTxColumnShard::ETransactionKind TxKind;
@@ -172,7 +176,16 @@ enum class ETxOperatorStatus {
     Any
 };
 
-class TTxController {
+class IPlannedTxs {
+public:
+    virtual ~IPlannedTxs() = default;
+
+    // Includes transactions that have executed and are waiting for Complete().
+    virtual std::optional<NOlap::TSnapshot> GetFirstPlannedTx() const = 0;
+    virtual std::optional<NOlap::TSnapshot> GetNextTxToExecute() const = 0;
+};
+
+class TTxController: public IPlannedTxs {
 public:
     struct TPlanQueueItem {
         const ui64 Step = 0;
@@ -461,6 +474,7 @@ public:
 private:
     const TDuration MaxCommitTxDelay = TDuration::Seconds(30);
     TColumnShard& Owner;
+    const TSnapshotOrdering& SnapshotOrdering;
     std::set<TPlanQueueItem> DeadlineQueue;
     std::set<TPlanQueueItem> PlanQueue;
     std::set<TPlanQueueItem> RunningQueue;
@@ -483,8 +497,6 @@ private:
 public:
     TTxController(TColumnShard& owner);
 
-    ui64 GetAllowedStep() const;
-
     bool IsTxCompleting(const ui64 txId) const {
         return CompletingOperators.contains(txId);
     }
@@ -504,7 +516,7 @@ public:
     }
 
     void PingTimeouts(const TMonotonic now) {
-        auto txInfo = GetFirstPlannedTx();
+        auto txInfo = GetNextTxToExecute();
         if (!txInfo) {
             return;
         }
@@ -531,14 +543,13 @@ public:
     bool ExecuteOnCancel(const ui64 txId, NTabletFlatExecutor::TTransactionContext& txc);
     bool CompleteOnCancel(const ui64 txId, const TActorContext& ctx);
 
-    std::optional<TTxInfo> GetFirstPlannedTx() const;
+    std::optional<NOlap::TSnapshot> GetNextTxToExecute() const override;
     std::optional<TTxInfo> PopFirstPlannedTx();
     void ProgressOnExecute(const ui64 txId, NTabletFlatExecutor::TTransactionContext& txc);
     void ProgressOnComplete(const TPlanQueueItem& tx);
     THashSet<ui64> GetTxs() const;
 
-    std::optional<TPlanQueueItem> GetPlannedTx() const;
-    TPlanQueueItem GetFrontTx() const;
+    std::optional<NOlap::TSnapshot> GetFirstPlannedTx() const override;
     std::optional<TTxInfo> GetTxInfo(const ui64 txId, ETxOperatorStatus status) const;
     TTxInfo GetTxInfoVerified(const ui64 txId, ETxOperatorStatus status) const;
     NEvents::TDataEvents::TCoordinatorInfo BuildCoordinatorInfo(const TTxInfo& txInfo) const;

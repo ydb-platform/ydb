@@ -857,4 +857,25 @@ Y_UNIT_TEST_SUITE(ImportTest) {
             );
         }
     }
+
+    Y_UNIT_TEST_F(PreservesTrailingDotInDestinationTableName, TImportFixture) {
+        PutS3TableExport("source/orders");
+        PutS3TableExport("source/orders_absolute");
+        const TString s3Endpoint = GetS3Endpoint();
+        const TString absoluteDestination = GetDatabase() + "/orders.";
+
+        Service<TImportImpl>().ExpectBucket(TEST_BUCKET).ExpectS3Endpoint(s3Endpoint)
+            .ExpectScheme(Ydb::Import::ImportFromS3Settings::HTTP)
+            .ExpectS3AccessKey("test-key").ExpectS3SecretKey("test-access-key")
+            .ExpectDisableVirtualAddressing(true)
+            .ExpectItem("source/orders", "orders.")
+            .ExpectItem("source/orders_absolute", absoluteDestination);
+
+        RunCli({"-e", GetEndpoint(), "-d", "tenant", "import", "s3",
+            "--bucket", TEST_BUCKET, "--s3-endpoint", s3Endpoint, "--scheme", "http",
+            "--access-key", "test-key", "--secret-key", "test-access-key",
+            "--use-virtual-addressing", "false",
+            "--item", "src=source/orders,dst=orders.",
+            "--item", "src=source/orders_absolute,dst=" + absoluteDestination});
+    }
 }

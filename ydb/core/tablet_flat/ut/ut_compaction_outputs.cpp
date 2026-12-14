@@ -214,9 +214,9 @@ namespace {
             slots.resize(store->PageCollections.size());
             for (ui32 slot = 0; slot < slots.size(); ++slot) {
                 for (const auto& page : store->PageCollections[slot]->GetPageMap()) {
-                    auto body = page->SharedBody;
+                    auto body = page.SharedBody;
                     UNIT_ASSERT(body.Use());
-                    slots[slot][page->Offset] = NSharedCache::TPinnedPageRef(body).GetData();
+                    slots[slot][page.Offset] = NSharedCache::TPinnedPageRef(body).GetData();
                 }
             }
         }

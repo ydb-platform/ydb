@@ -1,6 +1,7 @@
 #pragma once
 
 #include "hullds_sst.h"
+#include <ydb/core/blobstorage/vdisk/hulldb/base/hullds_heap_it.h>
 
 namespace NKikimr {
 
@@ -92,14 +93,10 @@ namespace NKikimr {
             Ptr = ::LowerBound(Begin(), End(), key);
         }
 
-        template <class TRecordMerger>
-        void PutToMerger(TRecordMerger *merger) {
+        template <bool Forward = true, class TRecordMerger>
+        void PutToMergerAndAdvance(TRecordMerger* merger) {
             merger->AddFromSegment(Ptr->GetMemRec(), Segment->GetOutbound(), GetCurKey(), Segment->Info.LastLsn, Segment);
-        }
-
-        template <class Heap>
-        void PutToHeap(Heap& heap) {
-            heap.Add(this);
+            AdvanceHullIterator<Forward>(*this);
         }
 
         bool operator == (const TMemIterator &it) const {
@@ -148,15 +145,11 @@ namespace NKikimr {
             return GetKey();
         }
 
-        template <class TRecordMerger>
-        void PutToMerger(TRecordMerger* merger) {
+        template <bool Forward = true, class TRecordMerger>
+        void PutToMergerAndAdvance(TRecordMerger* merger) {
             const auto* segment = GetSstPtr();
             merger->AddFromSegment(GetMemRec(), segment->GetOutbound(), GetCurKey(), segment->Info.LastLsn, segment);
-        }
-
-        template <class Heap>
-        void PutToHeap(Heap& heap) {
-            heap.Add(this);
+            AdvanceHullIterator<Forward>(*this);
         }
 
         bool operator == (const TMemIterator& it) const {

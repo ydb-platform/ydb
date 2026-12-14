@@ -32,10 +32,10 @@ namespace NActors {
                 return unsent < Target ? Target - unsent : 0;
             }
 
-            void OnWriteComplete(size_t num, size_t requested, size_t logicalInFlight) {
+            void OnWriteComplete(size_t num, size_t requested, size_t windowUsage) {
                 if (num != requested) {
                     Target = Max(Target - MinSize, MinSize);
-                } else if (Max(requested, logicalInFlight) >= Target) {
+                } else if (Max(requested, windowUsage) >= Target) {
                     Target = Min(Target + MinSize, MaxSize);
                 }
             }
@@ -75,8 +75,8 @@ namespace NActors {
             return GetMainSize() + GetXdcSize();
         }
 
-        void CompleteWrite(size_t num, size_t requested, bool xdc, size_t logicalInFlight = 0) {
-            (xdc && HasXdc ? Xdc : Main).OnWriteComplete(num, requested, logicalInFlight);
+        void CompleteWrite(size_t num, size_t requested, bool xdc, size_t windowUsage = 0) {
+            (xdc && HasXdc ? Xdc : Main).OnWriteComplete(num, requested, windowUsage);
         }
     };
 

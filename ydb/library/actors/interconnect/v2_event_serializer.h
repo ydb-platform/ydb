@@ -107,6 +107,7 @@ namespace NActors {
     private:
         const bool Checksumming;
         const bool UseExternalDataChannel;
+        const bool TrackXdcSendCredit;
 
         struct TPerChannelQuota {
             ui16 Channel; // channel number
@@ -246,7 +247,8 @@ namespace NActors {
         ui64 BytesAliased = 0;
 
     public:
-        TEventSerializer(bool checksumming, bool useExternalDataChannel = false);
+        // The compressed wire stager tracks XDC send credit in wire offsets.
+        TEventSerializer(bool checksumming, bool useExternalDataChannel = false, bool trackXdcSendCredit = true);
 
         void Push(std::unique_ptr<IEventHandle> ev);
 
@@ -259,7 +261,7 @@ namespace NActors {
         // Quota is charged for both media so logical channels stay fair regardless of which socket carries
         // the payload. xdcBuffer/xdcOut may be null when XDC is not in use.
         // The 5-argument form shares one combined byte cap across both streams. The 6-argument form
-        // caps each stream independently (session serialize windows).
+        // applies each session window independently. The next system chunk can exceed the main window.
         size_t ProduceOutputStream(TRcBuf& buffer, std::vector<TContiguousSpan> *out,
             size_t maxBytesToProduce = Max<size_t>());
         size_t ProduceOutputStream(TRcBuf& buffer, std::vector<TContiguousSpan> *out,
@@ -424,7 +426,7 @@ namespace NActors {
         TPendingEvent& CurrentEvent(TPerChannelQueue& queue);
         void ApplyXdcDeclare(TPendingEvent& ev, const char *data, size_t length);
         // Returns true when the PUSH completed the coverage of an open compressed XDC block.
-        bool ApplyXdcPush(ui16 channel, TPendingEvent& ev, ui16 nbytes);
+        bool ApplyXdcPush(ui16 channel, ui16 nbytes);
         void TryDeliver(TPerChannelQueue& queue, IEventProcessor *eventProcessor, TActorId sessionId);
 
         // Processes one complete chunk at the front of `source` (Accum or an expanded kCompressedChunk), header

@@ -599,7 +599,7 @@ std::unique_ptr<IEventHandle> TKqpPlanner::ExecuteDataComputeTask(ui64 taskId, u
                 UserRequestContext->DatabaseId,
                 UserRequestContext->PoolId,
                 CaFactory_->ElasticMemoryPercent),
-            CaFactory_->TaskMemory.load());
+            CaFactory_->TaskMemory.load(), CaFactory_->EnableTaskAwareMemoryAvailability.load());
     }
 
     if (!QueryQuotaManager) {
@@ -610,7 +610,7 @@ std::unique_ptr<IEventHandle> TKqpPlanner::ExecuteDataComputeTask(ui64 taskId, u
 
         QueryQuotaManager = CreateQueryQuotaManager(MakeIntrusive<NRm::TTxState>(
             ResourceManager_, TxId, TInstant::Now(), UserRequestContext->PoolId, memoryPoolPercent, Database,
-            CaFactory_->GetVerboseMemoryLimitException()));
+            CaFactory_->GetVerboseMemoryLimitException()), CaFactory_->EnableTaskAwareMemoryAvailability.load());
     }
 
     if (ArrayBufferMinFillPercentage) {

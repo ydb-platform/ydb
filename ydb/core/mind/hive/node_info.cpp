@@ -522,8 +522,31 @@ void TNodeInfo::SetFreeze(bool freeze, EHiveEventReason reason, TString details)
     }
 }
 
+// Local emits queue capacities in name order. Fall back to the full replacement for
+// unordered or duplicate names so the last occurrence in a report still wins.
+static bool TryUpdateNamedCapacities(THashMap<TString, ui64>& current,
+                                     const NKikimrTabletBase::TMetrics& metrics) {
+    if (current.size() != static_cast<size_t>(metrics.NamedResourcesSize())) {
+        return false;
+    }
+    const TString* previous = nullptr;
+    for (const auto& resource : metrics.GetNamedResources()) {
+        const auto& name = resource.GetName();
+        if (previous && *previous >= name) {
+            return false;
+        }
+        auto it = current.find(name);
+        if (it == current.end()) {
+            return false;
+        }
+        it->second = resource.GetValue();
+        previous = &name;
+    }
+    return true;
+}
+
 void TNodeInfo::UpdateResourceMaximum(const NKikimrTabletBase::TMetrics& metrics) {
-    auto oldNormalizedValues = NormalizeRawValues(ResourceValues, ResourceMaximumValues);
+    const auto previousMaximum = ResourceMaximumValues;
     if (metrics.HasCPU()) {
         std::get<NMetrics::EResource::CPU>(ResourceMaximumValues) = metrics.GetCPU();
     }
@@ -534,13 +557,20 @@ void TNodeInfo::UpdateResourceMaximum(const NKikimrTabletBase::TMetrics& metrics
         std::get<NMetrics::EResource::Network>(ResourceMaximumValues) = metrics.GetNetwork();
     }
     // node reports the complete set of its named resource capacities every time
-    NamedResourceMaximum.clear();
-    for (const auto& resource : metrics.GetNamedResources()) {
-        NamedResourceMaximum[resource.GetName()] = resource.GetValue();
-        Hive.RegisterNamedResource(resource.GetName());
+    if (!TryUpdateNamedCapacities(NamedResourceMaximum, metrics)) {
+        NamedResourceMaximum.clear();
+        for (const auto& resource : metrics.GetNamedResources()) {
+            NamedResourceMaximum[resource.GetName()] = resource.GetValue();
+            Hive.RegisterNamedResource(resource.GetName());
+        }
     }
-    auto normalizedValues = NormalizeRawValues(ResourceValues, ResourceMaximumValues);
-    Hive.UpdateTotalResourceValues(nullptr, nullptr, {}, {}, {}, normalizedValues - oldNormalizedValues);
+    TResourceNormalizedValues delta{};
+    if (previousMaximum != ResourceMaximumValues) {
+        delta = NormalizeRawValues(ResourceValues, ResourceMaximumValues)
+            - NormalizeRawValues(ResourceValues, previousMaximum);
+    }
+    // A report also drives Hive's periodic reaction to resource changes.
+    Hive.UpdateTotalResourceValues(nullptr, nullptr, {}, {}, {}, delta);
 }
 
 double TNodeInfo::GetNodeUsageForTablet(const TTabletInfo& tablet, bool neighbourPenalty, bool includeNamed) const {

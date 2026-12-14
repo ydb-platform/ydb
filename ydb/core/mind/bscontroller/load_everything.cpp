@@ -49,6 +49,7 @@ public:
             auto groupLatencies = db.Table<Schema::GroupLatencies>().Select();
             auto scrubState = db.Table<Schema::ScrubState>().Select();
             auto pdiskSerial = db.Table<Schema::DriveSerial>().Select();
+            auto backupPileS3Settings = db.Table<Schema::BackupPileS3Settings>().Select();
             auto blobDepotDeleteQueue = db.Table<Schema::BlobDepotDeleteQueue>().Select();
             auto bridgeSyncState = db.Table<Schema::BridgeSyncState>().Select();
             auto databaseSpaceExhaustedPool = db.Table<Schema::DatabaseSpaceExhaustedPool>().Select();
@@ -72,6 +73,7 @@ public:
                     || !groupLatencies.IsReady()
                     || !scrubState.IsReady()
                     || !pdiskSerial.IsReady()
+                    || !backupPileS3Settings.IsReady()
                     || !blobDepotDeleteQueue.IsReady()
                     || !bridgeSyncState.IsReady()
                     || !databaseSpaceExhaustedPool.IsReady()) {
@@ -317,6 +319,7 @@ public:
                 || !NTableAdapter::FetchTable<Schema::Box>(db, Self, Self->Boxes)
                 || !NTableAdapter::FetchTable<Schema::BoxStoragePool>(db, Self, Self->StoragePools)
                 || !NTableAdapter::FetchTable<Schema::DriveSerial>(db, Self, Self->DrivesSerials)
+                || !NTableAdapter::FetchTable<Schema::BackupPileS3Settings>(db, Self, Self->BackupPileS3Settings)
                 || !NTableAdapter::FetchTable<Schema::BlobDepotDeleteQueue>(db, Self, Self->BlobDepotDeleteQueue)) {
             return false;
         }

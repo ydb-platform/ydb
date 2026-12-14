@@ -1,6 +1,8 @@
 #include "kqp_compute.h"
 #include "kqp_stream_lookup_join_helpers.h"
 
+#include <ydb/core/base/table_index.h>
+#include <ydb/core/kqp/expr_nodes/kqp_expr_nodes.h>
 #include <ydb/core/kqp/runtime/streaming/kqp_streaming_aggregation.h>
 
 #include <yql/essentials/minikql/comp_nodes/mkql_factories.h>
@@ -8,6 +10,7 @@
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders_codegen.h>
 #include <yql/essentials/minikql/mkql_node_cast.h>
 #include <yql/essentials/minikql/mkql_program_builder.h>
+#include <yql/essentials/minikql/mkql_string_util.h>
 #include <yql/essentials/public/udf/udf_terminator.h>
 #include <yql/essentials/public/udf/udf_type_builder.h>
 
@@ -15,13 +18,60 @@
 
 namespace NKikimr::NMiniKQL {
 
+namespace {
+
+class TFulltextOptionsError : public TMutableComputationNode<TFulltextOptionsError> {
+public:
+    TFulltextOptionsError(TComputationMutables& mutables, IComputationNode* defaultOperator,
+        IComputationNode* minimumShouldMatch, IComputationNode* hasTerms)
+        : TMutableComputationNode(mutables, EValueRepresentation::String)
+        , DefaultOperator(defaultOperator)
+        , MinimumShouldMatch(minimumShouldMatch)
+        , HasTerms(hasTerms)
+    {}
+
+    NUdf::TUnboxedValuePod DoCalculate(TComputationContext& ctx) const {
+        using namespace NTableIndex::NFulltext;
+        TString error;
+        const auto defaultOperator = DefaultOperator->GetValue(ctx);
+        const auto op = DefaultOperatorFromString(TString(TStringBuf(defaultOperator.AsStringRef())), error);
+        if (error.empty() && HasTerms->GetValue(ctx).Get<bool>()) {
+            const auto minimum = MinimumShouldMatch->GetValue(ctx);
+            // Only the computed minimum depends on the number of optional terms.
+            MinimumShouldMatchFromString(0, op, TString(TStringBuf(minimum.AsStringRef())), error);
+        }
+        return error.empty() ? NUdf::TUnboxedValuePod() : MakeString(error);
+    }
+
+private:
+    void RegisterDependencies() const final {
+        DependsOn(DefaultOperator);
+        DependsOn(MinimumShouldMatch);
+        DependsOn(HasTerms);
+    }
+
+    IComputationNode* const DefaultOperator;
+    IComputationNode* const MinimumShouldMatch;
+    IComputationNode* const HasTerms;
+};
+
+} // namespace
+
 TComputationNodeFactory GetKqpBaseComputeFactory(const TKqpComputeContextBase* computeCtx) {
-    return [baseFactory = NYql::NDq::GetDqBaseComputeFactory(computeCtx), computeCtx](TCallable& callable, const TComputationNodeFactoryContext& ctx) {
+    return [baseFactory = NYql::NDq::GetDqBaseComputeFactory(computeCtx), computeCtx](TCallable& callable, const TComputationNodeFactoryContext& ctx) -> IComputationNode* {
         if (callable.GetType()->GetName() == "KqpStreamingAggregation") {
             return WrapKqpStreamingAggregation(callable, ctx, *computeCtx);
         }
         if (callable.GetType()->GetName() == "FulltextAnalyze") {
             return WrapFulltextAnalyze(callable, ctx);
+        }
+        using TOptions = NYql::NNodes::TKqpFulltextOptionsError;
+        if (callable.GetType()->GetName() == TOptions::CallableName()) {
+            MKQL_ENSURE(callable.GetInputsCount() == 3, "Expected default operator, minimum should match and term presence");
+            return new TFulltextOptionsError(ctx.Mutables,
+                LocateNode(ctx.NodeLocator, callable, TOptions::idx_DefaultOperator),
+                LocateNode(ctx.NodeLocator, callable, TOptions::idx_MinimumShouldMatch),
+                LocateNode(ctx.NodeLocator, callable, TOptions::idx_HasTerms));
         }
         return baseFactory(callable, ctx);
     };

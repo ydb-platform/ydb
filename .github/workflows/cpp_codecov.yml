@@ -1,4 +1,4 @@
-name: Codecov C++ (SDK / CLI / workload)
+name: Codecov C++
 
 # PR coverage intentionally uses pull_request_target: repository secrets and
 # self-hosted runners are available only after the trusted workflow from main
@@ -45,14 +45,15 @@ on:
 # A later synchronize/closed event can still invalidate the approved PR SHA.
 # Main runs are serialized as complete three-suite baselines. A newer pending
 # main run supersedes an older pending run, but never cancels the one in progress.
+# Keep the old group keys so existing runs share the queue after the rename.
 concurrency:
   group: >-
     ${{
       github.event_name == 'pull_request_target'
-      && format('{0}-pr-{1}{2}', github.workflow, github.event.pull_request.number,
+      && format('Codecov C++ (SDK / CLI / workload)-pr-{0}{1}', github.event.pull_request.number,
           github.event.action == 'labeled' && github.event.label.name != 'ok-to-test'
           && format('-ignore-{0}', github.run_id) || '')
-      || format('{0}-main', github.workflow)
+      || 'Codecov C++ (SDK / CLI / workload)-main'
     }}
   cancel-in-progress: >-
     ${{ github.event_name == 'pull_request_target' && github.event.action != 'labeled' }}
@@ -308,7 +309,7 @@ jobs:
           overwrite: true
 
   coverage:
-    name: Coverage (${{ matrix.suite }})
+    name: ${{ fromJSON('{"cli":"CLI coverage","cpp_sdk":"SDK coverage","cli_workload":"Workload coverage"}')[matrix.suite] }}
     needs: detect
     if: >-
       needs.detect.result == 'success' &&
@@ -376,15 +377,24 @@ jobs:
         run: rm -f -- /tmp/ydb_service_account.json
 
   patch:
-    name: Check if patch coverage is sufficient
+    name: Publish coverage statuses
     needs: [detect, coverage]
+    # A failed matrix entry must not hide another suite's valid report.
     if: >-
+      !cancelled() &&
       github.event_name == 'pull_request_target' &&
       needs.detect.result == 'success' &&
       needs.detect.outputs.should_run == 'true' &&
-      needs.coverage.result == 'success'
-    # Deliberately non-required: this workflow does not change merge rules or
-    # checks_integrated. The upload/HTML jobs remain successful below the target.
+      (needs.coverage.result == 'success' || needs.coverage.result == 'failure')
+    # Only trusted status jobs can write statuses; the job that builds PR code cannot.
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+      statuses: write
+    concurrency:
+      group: cpp-coverage-status-${{ needs.detect.outputs.report_sha }}
+      queue: max
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -413,6 +423,7 @@ jobs:
           merge-multiple: true
 
       - name: Check every affected component
+        id: measure
         env:
           MATRIX: ${{ needs.detect.outputs.matrix }}
           PR_BASE_SHA: ${{ needs.detect.outputs.base_sha }}
@@ -431,6 +442,9 @@ jobs:
             echo "Expected at least one coverage component" >&2
             exit 1
           fi
+          # Keep trusted verdicts separate from the downloaded artifacts.
+          result_dir=$(mktemp -d "$RUNNER_TEMP/patch-results.XXXXXX")
+          echo "result_dir=$result_dir" >> "$GITHUB_OUTPUT"
           failed=0
           for suite in "${suites[@]}"; do
             case "$suite" in
@@ -443,11 +457,28 @@ jobs:
               --upload-receipt "$RUNNER_TEMP/codecov-uploads/codecov-upload-${suite}.json" \
               --coverage-report "$RUNNER_TEMP/codecov-uploads/codecov-upload-${suite}.lcov" \
               --changed-lines-file "$RUNNER_TEMP/codecov-patch/codecov-patch.json" \
-              --policy-file "$RUNNER_TEMP/codecov-policy.json"; then
+              --policy-file "$RUNNER_TEMP/codecov-policy.json" \
+              --check-result "$result_dir/${suite}.json"; then
               failed=1
             fi
           done
           exit "$failed"
+
+      - name: Publish results on the measured PR commit
+        if: ${{ !cancelled() && steps.measure.outputs.result_dir != '' }}
+        uses: actions/github-script@v8
+        env:
+          MATRIX: ${{ needs.detect.outputs.matrix }}
+          PR_BASE_SHA: ${{ needs.detect.outputs.base_sha }}
+          PR_HEAD_SHA: ${{ needs.detect.outputs.report_sha }}
+          COVERAGE_ATTEMPT: ${{ github.run_attempt }}
+          RESULT_DIR: ${{ steps.measure.outputs.result_dir }}
+        with:
+          script: |
+            const publish = require('./.github/scripts/codecov/publish_patch_checks.js');
+            await publish({github, context, core, suites: JSON.parse(process.env.MATRIX),
+              base: process.env.PR_BASE_SHA, head: process.env.PR_HEAD_SHA,
+              attempt: Number(process.env.COVERAGE_ATTEMPT), resultDir: process.env.RESULT_DIR});
 
       - name: Explain main baseline availability
         # Project comparisons are informational context, not a prerequisite for

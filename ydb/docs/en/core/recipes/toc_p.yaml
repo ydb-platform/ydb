@@ -1,4 +1,8 @@
 items:
+- name: Cross-cluster migration
+  include:
+    mode: link
+    path: async-replication/toc_p.yaml
 - name: Backup recipes
   href: backup/index.md
   include:

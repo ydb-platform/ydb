@@ -39,6 +39,7 @@ struct TWriteModeError {
 };
 
 std::optional<TWriteModeError> GetWriteModeError(const NKikimrPQ::TPQTabletConfig& config);
+std::optional<TWriteModeError> GetWriteModeError(NKikimrPQ::TPQTabletConfig::EWriteMode writeMode);
 
 size_t CountActivePartitions(const ::google::protobuf::RepeatedPtrField< ::NKikimrPQ::TPQTabletConfig_TPartition >& partitions);
 

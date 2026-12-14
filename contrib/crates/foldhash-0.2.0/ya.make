@@ -37,4 +37,8 @@ CRATE_SOURCES(
     src/seed.rs
 )
 
+CRATE_FEATURES(
+    std
+)
+
 END()

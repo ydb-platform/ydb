@@ -498,8 +498,10 @@ private:
             account.Write = parseNames(parser.ColumnParser("writeClusters").GetOptionalUtf8().value_or(""));
             account.Version = parser.ColumnParser("version").GetOptionalInt64().value_or(0);
             if (hasWriteWeights) {
-                account.WriteWeights = ParseClusterWeightsCsv(
+                auto [writeWeights, clusterClientWriteOverrides] = ParseClusterWeightsCsv(
                     parser.ColumnParser("writeWeights").GetOptionalUtf8().value_or(""));
+                account.WriteWeights = std::move(writeWeights);
+                account.ClusterClientWriteOverrides = std::move(clusterClientWriteOverrides);
             }
         }
 

@@ -313,8 +313,8 @@ Y_UNIT_TEST_SUITE(TWriteRequestTest)
         UNIT_ASSERT_VALUES_EQUAL(S_OK, response.Error.GetCode());
         UNIT_ASSERT_EQUAL(
             MakeHostMask({0, 1, 2, 3, 4}),
-            response.RequestedWrites);
-        UNIT_ASSERT_EQUAL(MakeHostMask({2, 3, 4}), response.CompletedWrites);
+            response.Hosts.Requested);
+        UNIT_ASSERT_EQUAL(MakeHostMask({2, 3, 4}), response.Hosts.WithCopy);
     }
 
     Y_UNIT_TEST_F(
@@ -382,8 +382,8 @@ Y_UNIT_TEST_SUITE(TWriteRequestTest)
         UNIT_ASSERT_VALUES_EQUAL(true, WriteClient->Response.has_value());
         const auto& response = *WriteClient->Response;
         UNIT_ASSERT_VALUES_EQUAL(S_OK, response.Error.GetCode());
-        UNIT_ASSERT_EQUAL(MakeHostMask({0, 1, 2, 3}), response.RequestedWrites);
-        UNIT_ASSERT_EQUAL(MakeHostMask({0, 1, 2}), response.CompletedWrites);
+        UNIT_ASSERT_EQUAL(MakeHostMask({0, 1, 2, 3}), response.Hosts.Requested);
+        UNIT_ASSERT_EQUAL(MakeHostMask({0, 1, 2}), response.Hosts.WithCopy);
     }
 
     Y_UNIT_TEST_F(ShouldForwardChecksumsOnDirectWrite, TWriteRequestTestFixture)
@@ -461,10 +461,10 @@ Y_UNIT_TEST_SUITE(TWriteRequestWithPBufferReplicationTest)
         UNIT_ASSERT_VALUES_EQUAL(S_OK, response.Error.GetCode());
         UNIT_ASSERT_EQUAL(
             VChunkConfig.GetDesiredPBuffers(),
-            response.RequestedWrites);
+            response.Hosts.Requested);
         UNIT_ASSERT_EQUAL(
             VChunkConfig.GetDesiredPBuffers(),
-            response.CompletedWrites);
+            response.Hosts.WithCopy);
     }
 
     // @brief we want to sure that in case of hanging main 'multi' request,
@@ -499,11 +499,11 @@ Y_UNIT_TEST_SUITE(TWriteRequestWithPBufferReplicationTest)
         UNIT_ASSERT_VALUES_EQUAL(true, WriteClient->Response.has_value());
         const auto& response = *WriteClient->Response;
         UNIT_ASSERT_VALUES_EQUAL(S_OK, response.Error.GetCode());
-        UNIT_ASSERT_EQUAL(MakeAllHostsMask(), response.RequestedWrites);
+        UNIT_ASSERT_EQUAL(MakeAllHostsMask(), response.Hosts.Requested);
 
         // make sure that there were successful hedge requests
-        UNIT_ASSERT_EQUAL(true, response.CompletedWrites.Get(THostIndex{3}));
-        UNIT_ASSERT_EQUAL(true, response.CompletedWrites.Get(THostIndex{4}));
+        UNIT_ASSERT_EQUAL(true, response.Hosts.WithCopy.Get(THostIndex{3}));
+        UNIT_ASSERT_EQUAL(true, response.Hosts.WithCopy.Get(THostIndex{4}));
     }
 
     // @brief sending main request then hedge requests.
@@ -535,11 +535,11 @@ Y_UNIT_TEST_SUITE(TWriteRequestWithPBufferReplicationTest)
         UNIT_ASSERT_VALUES_EQUAL(S_OK, response.Error.GetCode());
 
         // but there were sent requests to HO too
-        UNIT_ASSERT_EQUAL(MakeAllHostsMask(), response.RequestedWrites);
+        UNIT_ASSERT_EQUAL(MakeAllHostsMask(), response.Hosts.Requested);
 
         UNIT_ASSERT_EQUAL(
             VChunkConfig.GetDesiredPBuffers(),
-            response.CompletedWrites);
+            response.Hosts.WithCopy);
     }
 
     // @brief sending main request then hedge requests.
@@ -578,16 +578,16 @@ Y_UNIT_TEST_SUITE(TWriteRequestWithPBufferReplicationTest)
         UNIT_ASSERT_VALUES_EQUAL(true, WriteClient->Response.has_value());
         const auto& response = *WriteClient->Response;
         UNIT_ASSERT_VALUES_EQUAL(S_OK, response.Error.GetCode());
-        UNIT_ASSERT_VALUES_EQUAL(3, response.CompletedWrites.Count());
+        UNIT_ASSERT_VALUES_EQUAL(3, response.Hosts.WithCopy.Count());
 
         // but there were sent requests to HO too
-        UNIT_ASSERT_EQUAL(MakeAllHostsMask(), response.RequestedWrites);
+        UNIT_ASSERT_EQUAL(MakeAllHostsMask(), response.Hosts.Requested);
 
-        UNIT_ASSERT_EQUAL(true, response.CompletedWrites.Get(THostIndex{0}));
+        UNIT_ASSERT_EQUAL(true, response.Hosts.WithCopy.Get(THostIndex{0}));
         bool atLeastOneHandoffResponded =
-            response.CompletedWrites.Get(
+            response.Hosts.WithCopy.Get(
                 *VChunkConfig.GetSecondaryPBuffers().Nth(0)) ||
-            response.CompletedWrites.Get(
+            response.Hosts.WithCopy.Get(
                 *VChunkConfig.GetSecondaryPBuffers().Nth(1));
         UNIT_ASSERT_EQUAL(true, atLeastOneHandoffResponded);
     }
@@ -637,10 +637,10 @@ Y_UNIT_TEST_SUITE(TWriteRequestWithPBufferReplicationTest)
         UNIT_ASSERT_VALUES_EQUAL(true, WriteClient->Response.has_value());
         const auto& response = *WriteClient->Response;
         UNIT_ASSERT_VALUES_EQUAL(S_OK, response.Error.GetCode());
-        UNIT_ASSERT_VALUES_EQUAL(3, response.CompletedWrites.Count());
+        UNIT_ASSERT_VALUES_EQUAL(3, response.Hosts.WithCopy.Count());
 
         // there were sent requests to HO too
-        UNIT_ASSERT_EQUAL(MakeAllHostsMask(), response.RequestedWrites);
+        UNIT_ASSERT_EQUAL(MakeAllHostsMask(), response.Hosts.Requested);
     }
 
     // @brief getting errors on all retry attempts. We should receive an
@@ -691,10 +691,10 @@ Y_UNIT_TEST_SUITE(TWriteRequestWithPBufferReplicationTest)
         UNIT_ASSERT_VALUES_EQUAL(true, WriteClient->Response.has_value());
         const auto& response = *WriteClient->Response;
         UNIT_ASSERT_VALUES_UNEQUAL(S_OK, response.Error.GetCode());
-        UNIT_ASSERT_VALUES_EQUAL(2, response.CompletedWrites.Count());
+        UNIT_ASSERT_VALUES_EQUAL(2, response.Hosts.WithCopy.Count());
 
         // there were sent requests all locations
-        UNIT_ASSERT_EQUAL(MakeAllHostsMask(), response.RequestedWrites);
+        UNIT_ASSERT_EQUAL(MakeAllHostsMask(), response.Hosts.Requested);
     }
 
     Y_UNIT_TEST_F(ShouldMakeAnotherTryOnOverallError, TWriteRequestTestFixture)
@@ -720,6 +720,179 @@ Y_UNIT_TEST_SUITE(TWriteRequestWithPBufferReplicationTest)
         UNIT_ASSERT_VALUES_EQUAL(true, WriteClient->Response.has_value());
         const auto& response = *WriteClient->Response;
         UNIT_ASSERT_VALUES_EQUAL(S_OK, response.Error.GetCode());
+    }
+
+    Y_UNIT_TEST(ShouldWaitForBothWritesToTheSameHost)
+    {
+        for (const bool directFirst: {false, true}) {
+            for (const bool lateSuccess: {false, true}) {
+                TWriteRequestTestFixture fixture;
+                fixture.Init();
+                TVector<THostIndex> directHosts;
+                auto handler =
+                    fixture.DirectBlockGroup->WriteBlocksToPBufferHandler;
+                fixture.DirectBlockGroup->WriteBlocksToPBufferHandler =
+                    [&directHosts,
+                     handler](ui32 vChunkIndex, THostIndex host, auto&&... args)
+                {
+                    directHosts.push_back(host);
+                    return handler(
+                        vChunkIndex,
+                        host,
+                        std::forward<decltype(args)>(args)...);
+                };
+
+                auto request = fixture.CreateRequestExecutor(
+                    MakeWriteTestRequestHeaders(
+                        fixture.Range,
+                        fixture.BlockSize),
+                    EWriteMode::IndirectWrite);
+                request->Run();
+                fixture.RunScheduledHedge();
+                UNIT_ASSERT_VALUES_EQUAL(3, directHosts.size());
+
+                THostIndex duplicatedHost = InvalidHostIndex;
+                for (auto host: directHosts) {
+                    if (fixture.VChunkConfig.GetDesiredPBuffers().Get(host)) {
+                        duplicatedHost = host;
+                    }
+                }
+                UNIT_ASSERT_VALUES_UNEQUAL(InvalidHostIndex, duplicatedHost);
+
+                if (directFirst) {
+                    for (auto& promise: fixture.DirectWritePromises) {
+                        promise.SetValue(fixture.CreateOkDirectResponse());
+                    }
+                } else {
+                    fixture.ManyPBufferCallback(fixture.CreateOkResponse());
+                }
+
+                UNIT_ASSERT(fixture.WriteClient->Response.has_value());
+                const auto& response = *fixture.WriteClient->Response;
+                UNIT_ASSERT_VALUES_EQUAL(S_OK, response.Error.GetCode());
+                UNIT_ASSERT(response.Hosts.WithCopy.Get(duplicatedHost));
+                UNIT_ASSERT(
+                    !response.Hosts.GetFullyAnswered().Get(duplicatedHost));
+                UNIT_ASSERT(fixture.WriteClient->BelatedFullyAnswered.Empty());
+
+                if (directFirst) {
+                    auto lateResponse = fixture.CreateOkResponse();
+                    if (!lateSuccess) {
+                        for (auto& hostResponse: lateResponse.Responses) {
+                            hostResponse.Error = MakeError(E_FAIL);
+                        }
+                    }
+                    fixture.ManyPBufferCallback(std::move(lateResponse));
+                } else {
+                    for (auto& promise: fixture.DirectWritePromises) {
+                        promise.SetValue(
+                            lateSuccess ? fixture.CreateOkDirectResponse()
+                                        : fixture.CreateFailDirectResponse());
+                    }
+                }
+
+                UNIT_ASSERT(fixture.WriteClient->BelatedFullyAnswered.Get(
+                    duplicatedHost));
+                // One failed write makes the host uncertain.
+                UNIT_ASSERT_VALUES_EQUAL(
+                    lateSuccess,
+                    fixture.WriteClient->BelatedConfirmed.Get(duplicatedHost));
+                UNIT_ASSERT_VALUES_EQUAL(
+                    !lateSuccess,
+                    fixture.WriteClient->BelatedUncertain.Get(duplicatedHost));
+                UNIT_ASSERT_EQUAL(
+                    MakeAllHostsMask(),
+                    response.Hosts.GetFullyAnswered().Union(
+                        fixture.WriteClient->BelatedFullyAnswered));
+                UNIT_ASSERT_VALUES_EQUAL(3, directHosts.size());
+            }
+        }
+    }
+
+    Y_UNIT_TEST_F(
+        ShouldReplaceUndeliveredIndirectWithDirect,
+        TWriteRequestTestFixture)
+    {
+        Init();
+
+        THostIndex coordinator = 255;
+        TVector<THostIndex> directHosts;
+
+        DirectBlockGroup->WriteBlocksToManyPBuffersHandler =
+            [&](ui32,
+                THostIndex coordinatorHostIndex,
+                THostMask,
+                TPBufferKey,
+                TBlockRange16,
+                TDuration,
+                const TGuardedSgList&,
+                const TBlockChecksums&,
+                const NWilson::TTraceId&,
+                IDirectBlockGroup::TWriteBlocksToManyPBuffersCallback callback)
+        {
+            coordinator = coordinatorHostIndex;
+            ManyPBufferCallback = std::move(callback);
+        };
+
+        DirectBlockGroup->WriteBlocksToPBufferHandler =
+            [&](ui32 vChunkIndex,
+                THostIndex hostIndex,
+                TPBufferKey,
+                TBlockRange16 range,
+                const TGuardedSgList&,
+                const TBlockChecksums&,
+                const NWilson::TTraceId&)
+        {
+            UNIT_ASSERT_VALUES_EQUAL(
+                VChunkConfig.GetVChunkIndex(),
+                vChunkIndex);
+            UNIT_ASSERT_VALUES_EQUAL(ExpectedRange, range);
+
+            directHosts.push_back(hostIndex);
+            auto response = NewPromise<TDBGWriteBlocksResponse>();
+            DirectWritePromises.push_back(response);
+            return response.GetFuture();
+        };
+
+        auto writeRequest = CreateRequestExecutor(
+            MakeWriteTestRequestHeaders(Range, BlockSize),
+            EWriteMode::IndirectWrite);
+        writeRequest->Run();
+
+        TDBGWriteBlocksToManyPBuffersResponse manyResponse;
+        const THostIndex desired[] = {0, 1, 2};
+        for (auto host: desired) {
+            manyResponse.Responses.push_back(
+                {.HostIndex = host,
+                 .Error = host == coordinator ? MakeError(E_FAIL)
+                                              : MakeCoordinatorFailedError()});
+        }
+        ManyPBufferCallback(std::move(manyResponse));
+
+        UNIT_ASSERT_VALUES_EQUAL(false, WriteClient->Response.has_value());
+        UNIT_ASSERT_VALUES_EQUAL(3, directHosts.size());
+
+        bool wroteOtherDesired = false;
+        for (auto host: directHosts) {
+            UNIT_ASSERT_VALUES_UNEQUAL(coordinator, host);
+            if (host < DefaultPrimaryCount) {
+                wroteOtherDesired = true;
+            }
+        }
+        UNIT_ASSERT(wroteOtherDesired);
+
+        for (auto& promise: DirectWritePromises) {
+            promise.SetValue(CreateOkDirectResponse());
+        }
+
+        UNIT_ASSERT_VALUES_EQUAL(true, WriteClient->Response.has_value());
+        const auto& reply = *WriteClient->Response;
+        UNIT_ASSERT_VALUES_EQUAL(S_OK, reply.Error.GetCode());
+        UNIT_ASSERT(!reply.Hosts.WithCopy.Get(coordinator));
+        UNIT_ASSERT_VALUES_EQUAL(3, reply.Hosts.WithCopy.Count());
+        for (auto host: desired) {
+            UNIT_ASSERT(reply.Hosts.GetFullyAnswered().Get(host));
+        }
     }
 
     Y_UNIT_TEST_F(ShouldWorkWithMultipleResponses, TWriteRequestTestFixture)
@@ -752,10 +925,10 @@ Y_UNIT_TEST_SUITE(TWriteRequestWithPBufferReplicationTest)
         const auto& response = *WriteClient->Response;
         UNIT_ASSERT_VALUES_EQUAL(S_OK, response.Error.GetCode());
 
-        UNIT_ASSERT_EQUAL(3, response.CompletedWrites.Count());
+        UNIT_ASSERT_EQUAL(3, response.Hosts.WithCopy.Count());
 
         ManyPBufferCallback(CreateOneOkResponse(THostIndex{0}));
-        UNIT_ASSERT_EQUAL(3, response.CompletedWrites.Count());
+        UNIT_ASSERT_EQUAL(3, response.Hosts.WithCopy.Count());
     }
 
     Y_UNIT_TEST_F(
@@ -795,7 +968,7 @@ Y_UNIT_TEST_SUITE(TWriteRequestWithPBufferReplicationTest)
         const auto& response = *WriteClient->Response;
         UNIT_ASSERT_VALUES_EQUAL(S_OK, response.Error.GetCode());
 
-        UNIT_ASSERT_EQUAL(3, response.CompletedWrites.Count());
+        UNIT_ASSERT_EQUAL(3, response.Hosts.WithCopy.Count());
 
         DirectWritePromises[0].SetValue(CreateOkDirectResponse());
         DirectWritePromises[1].SetValue(CreateOkDirectResponse());

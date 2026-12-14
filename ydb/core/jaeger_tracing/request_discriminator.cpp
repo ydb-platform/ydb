@@ -105,6 +105,7 @@ extern const THashMap<TStringBuf, ERequestType> NameToRequestType = {
     {"Bridge.ListGroupSynchronization", ERequestType::BRIDGE_LISTGROUPSYNCHRONIZATION},
     {"Bridge.UpdateClusterState", ERequestType::BRIDGE_UPDATECLUSTERSTATE},
     {"Bridge.ConvertToBridge", ERequestType::BRIDGE_CONVERTTOBRIDGE},
+    {"Bridge.SetBackupCredentials", ERequestType::BRIDGE_SETBACKUPCREDENTIALS},
     {"Bridge.AddPile", ERequestType::BRIDGE_ADDPILE},
     {"Bridge.RemovePile", ERequestType::BRIDGE_REMOVEPILE},
     {"Bridge.SetDatabaseBridgeMode", ERequestType::BRIDGE_SETDATABASEBRIDGEMODE},

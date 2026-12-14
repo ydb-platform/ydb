@@ -103,6 +103,11 @@ void TFlushRequestExecutor::CancelCooldown()
     }
 }
 
+THostIndex TFlushRequestExecutor::GetDestination() const
+{
+    return Route.DestinationHostIndex;
+}
+
 NThreading::TFuture<TFlushRequestExecutor::TResponse>
 TFlushRequestExecutor::GetFuture() const
 {

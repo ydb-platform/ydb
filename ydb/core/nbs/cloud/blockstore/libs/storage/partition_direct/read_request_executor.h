@@ -30,6 +30,9 @@ public:
     struct TResponse
     {
         NProto::TError Error;
+        // Only set for an early error. Resolves after the remaining reads
+        // release their locks, independently of the client reply.
+        NThreading::TFuture<void> RangeLocksReleased;
     };
 
     [[nodiscard]] virtual NThreading::TFuture<TResponse> GetFuture() const = 0;
@@ -47,7 +50,7 @@ IReadRequestExecutorPtr CreateReadRequestExecutor(
     TCallContextPtr callContext,
     std::shared_ptr<TReadBlocksLocalRequest> request,
     NWilson::TTraceId traceId,
-    EReadCompletion completion = EReadCompletion::FailFast);
+    EReadCompletion completion);
 
 ////////////////////////////////////////////////////////////////////////////////
 

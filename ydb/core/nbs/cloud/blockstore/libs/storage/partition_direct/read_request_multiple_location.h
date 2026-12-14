@@ -62,6 +62,7 @@ private:
     size_t CompletedCount{0};
     NProto::TError FirstError;
     size_t FirstFailedIndex = 0;
+    NThreading::TPromise<void> RangeLocksReleased;
     NThreading::TPromise<TResponse> Promise =
         NThreading::NewPromise<TResponse>();
 };

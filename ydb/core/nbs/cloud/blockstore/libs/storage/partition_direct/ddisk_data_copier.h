@@ -72,7 +72,7 @@ public:
     // Starts processing at the first range in DirtyMap's Behind field.
     NThreading::TFuture<EResult> Start();
     // Stops processing. After stopping, the processing can be started again.
-    NThreading::TFuture<EResult> Stop(EStopMode mode = EStopMode::FinishRange);
+    NThreading::TFuture<EResult> Stop(EStopMode mode);
 
     [[nodiscard]] ui64 GetBytesCopied() const;
 

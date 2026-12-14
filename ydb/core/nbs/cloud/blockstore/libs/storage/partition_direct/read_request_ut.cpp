@@ -12,32 +12,48 @@ namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+namespace {
+
+IReadRequestExecutorPtr MakeReadExecutor(
+    TBaseFixture& fixture,
+    TReadHint readHint,
+    EReadCompletion completion = EReadCompletion::FailFast,
+    TString* buffer = nullptr)
+{
+    auto request = std::make_shared<TReadBlocksLocalRequest>(TRequestHeaders{
+        .VolumeConfig = fixture.PartitionDirectService->GetVolumeConfig(),
+        .RequestId = 1,
+        .Range = ConvertRangeSafe<TBlockRange64>(fixture.ExpectedRange)});
+    if (buffer) {
+        request->Sglist = TGuardedSgList(
+            TSgList{TBlockDataRef{buffer->data(), buffer->size()}});
+    }
+    return CreateReadRequestExecutor(
+        fixture.Runtime->GetActorSystem(0),
+        fixture.LogTitle,
+        fixture.VChunkConfig,
+        fixture.DirectBlockGroup,
+        std::move(readHint),
+        MakeIntrusive<TCallContext>(ui64{0}),
+        std::move(request),
+        NWilson::TTraceId(),
+        completion);
+}
+
+}   // namespace
+
+////////////////////////////////////////////////////////////////////////////////
+
 Y_UNIT_TEST_SUITE(TReadRequestTest)
 {
     Y_UNIT_TEST_F(ShouldCreateSingleLocationExecutor, TBaseFixture)
     {
         Init();
 
-        const TBlockRange16 range = TBlockRange16::WithLength(10, 1000);
-        ExpectedRange = range;
+        ExpectedRange = TBlockRange16::WithLength(10, 1000);
 
-        auto callContext = MakeIntrusive<TCallContext>(static_cast<ui64>(0));
-        auto originalRequest =
-            std::make_shared<TReadBlocksLocalRequest>(TRequestHeaders{
-                .VolumeConfig = PartitionDirectService->GetVolumeConfig(),
-                .RequestId = 1,
-                .Range = ConvertRangeSafe<TBlockRange64>(range)});
-
-        auto readHint = DirtyMap->MakeReadHint(range);
-        auto readRequest = CreateReadRequestExecutor(
-            Runtime->GetActorSystem(0),
-            LogTitle,
-            VChunkConfig,
-            DirectBlockGroup,
-            std::move(readHint),
-            std::move(callContext),
-            std::move(originalRequest),
-            NWilson::TTraceId());
+        const auto readRequest =
+            MakeReadExecutor(*this, DirtyMap->MakeReadHint(ExpectedRange));
 
         UNIT_ASSERT(
             std::dynamic_pointer_cast<TReadSingleLocationRequestExecutor>(
@@ -55,15 +71,7 @@ Y_UNIT_TEST_SUITE(TReadRequestTest)
     {
         Init();
 
-        const TBlockRange16 range = TBlockRange16::WithLength(10, 1000);
-        ExpectedRange = range;
-
-        auto callContext = MakeIntrusive<TCallContext>(static_cast<ui64>(0));
-        auto originalRequest =
-            std::make_shared<TReadBlocksLocalRequest>(TRequestHeaders{
-                .VolumeConfig = PartitionDirectService->GetVolumeConfig(),
-                .RequestId = 1,
-                .Range = ConvertRangeSafe<TBlockRange64>(range)});
+        ExpectedRange = TBlockRange16::WithLength(10, 1000);
 
         DirtyMap->RegisterInflightWrite(
             MakeKey(100),
@@ -74,16 +82,8 @@ Y_UNIT_TEST_SUITE(TReadRequestTest)
             MakeAnsweredHosts(
                 VChunkConfig.GetDesiredPBuffers(),
                 VChunkConfig.GetDesiredPBuffers()));
-        auto readHint = DirtyMap->MakeReadHint(range);
-        auto readRequest = CreateReadRequestExecutor(
-            Runtime->GetActorSystem(0),
-            LogTitle,
-            VChunkConfig,
-            DirectBlockGroup,
-            std::move(readHint),
-            std::move(callContext),
-            std::move(originalRequest),
-            NWilson::TTraceId());
+        const auto readRequest =
+            MakeReadExecutor(*this, DirtyMap->MakeReadHint(ExpectedRange));
 
         UNIT_ASSERT(
             std::dynamic_pointer_cast<TReadMultipleLocationRequestExecutor>(
@@ -101,26 +101,10 @@ Y_UNIT_TEST_SUITE(TReadRequestTest)
     {
         Init();
 
-        const TBlockRange16 range = TBlockRange16::WithLength(10, 10);
-        ExpectedRange = range;
+        ExpectedRange = TBlockRange16::WithLength(10, 10);
 
-        auto readHint = DirtyMap->MakeReadHint(range);
-        auto callContext = MakeIntrusive<TCallContext>(static_cast<ui64>(0));
-        auto originalRequest =
-            std::make_shared<TReadBlocksLocalRequest>(TRequestHeaders{
-                .VolumeConfig = PartitionDirectService->GetVolumeConfig(),
-                .RequestId = 1,
-                .Range = ConvertRangeSafe<TBlockRange64>(range)});
-
-        auto readRequest = CreateReadRequestExecutor(
-            Runtime->GetActorSystem(0),
-            LogTitle,
-            VChunkConfig,
-            DirectBlockGroup,
-            std::move(readHint),
-            std::move(callContext),
-            std::move(originalRequest),
-            NWilson::TTraceId());
+        const auto readRequest =
+            MakeReadExecutor(*this, DirtyMap->MakeReadHint(ExpectedRange));
         auto future = readRequest->GetFuture();
         readRequest->Run();
         UNIT_ASSERT_VALUES_EQUAL(false, future.HasValue());
@@ -155,33 +139,18 @@ Y_UNIT_TEST_SUITE(TReadRequestTest)
                 VChunkConfig.GetDesiredPBuffers(),
                 VChunkConfig.GetDesiredPBuffers()));
 
-        const TBlockRange16 range = TBlockRange16::WithLength(10, 100);
-        ExpectedRange = range;
+        ExpectedRange = TBlockRange16::WithLength(10, 100);
         RangeData = GenerateRandomString(ExpectedRange.Size() * BlockSize);
 
-        auto readHint = DirtyMap->MakeReadHint(range);
+        auto readHint = DirtyMap->MakeReadHint(ExpectedRange);
         UNIT_ASSERT_VALUES_EQUAL(5, readHint.RangeHints.size());
 
-        auto callContext = MakeIntrusive<TCallContext>(static_cast<ui64>(0));
-        auto originalRequest =
-            std::make_shared<TReadBlocksLocalRequest>(TRequestHeaders{
-                .VolumeConfig = PartitionDirectService->GetVolumeConfig(),
-                .RequestId = 1,
-                .Range = ConvertRangeSafe<TBlockRange64>(range)});
-        TSgList sglist;
         TString readBuffer(RangeData.size(), '\0');
-        sglist.push_back(TBlockDataRef{readBuffer.data(), readBuffer.size()});
-        originalRequest->Sglist = TGuardedSgList(std::move(sglist));
-
-        auto readRequest = CreateReadRequestExecutor(
-            Runtime->GetActorSystem(0),
-            LogTitle,
-            VChunkConfig,
-            DirectBlockGroup,
+        const auto readRequest = MakeReadExecutor(
+            *this,
             std::move(readHint),
-            std::move(callContext),
-            std::move(originalRequest),
-            NWilson::TTraceId());
+            EReadCompletion::FailFast,
+            &readBuffer);
         auto future = readRequest->GetFuture();
         readRequest->Run();
         UNIT_ASSERT_VALUES_EQUAL(false, future.HasValue());
@@ -214,24 +183,12 @@ Y_UNIT_TEST_SUITE(TReadRequestTest)
         for (const auto completion:
              {EReadCompletion::FailFast, EReadCompletion::WaitAll})
         {
-            auto request =
-                std::make_shared<TReadBlocksLocalRequest>(TRequestHeaders{
-                    .VolumeConfig = PartitionDirectService->GetVolumeConfig(),
-                    .RequestId = 1,
-                    .Range = ConvertRangeSafe<TBlockRange64>(ExpectedRange)});
             TString buffer(RangeData.size(), '\0');
-            request->Sglist = TGuardedSgList(
-                TSgList{TBlockDataRef{buffer.data(), buffer.size()}});
-            auto read = CreateReadRequestExecutor(
-                Runtime->GetActorSystem(0),
-                LogTitle,
-                VChunkConfig,
-                DirectBlockGroup,
+            const auto read = MakeReadExecutor(
+                *this,
                 DirtyMap->MakeReadHint(ExpectedRange),
-                MakeIntrusive<TCallContext>(1),
-                std::move(request),
-                NWilson::TTraceId(),
-                completion);
+                completion,
+                &buffer);
 
             auto result = read->GetFuture();
             read->Run();
@@ -240,12 +197,22 @@ Y_UNIT_TEST_SUITE(TReadRequestTest)
                 completion == EReadCompletion::FailFast,
                 result.IsReady());
 
+            if (completion == EReadCompletion::FailFast) {
+                const auto& released = result.GetValue().RangeLocksReleased;
+                UNIT_ASSERT(released.Initialized());
+                UNIT_ASSERT(!released.IsReady());
+            }
+
             // A late successful DDisk read must not hide the PBuffer failure.
             SetReadResult({}, false);
             UNIT_ASSERT(result.IsReady());
-            UNIT_ASSERT_VALUES_EQUAL(
-                E_REJECTED,
-                result.GetValue().Error.GetCode());
+            const auto& response = result.GetValue();
+            UNIT_ASSERT_VALUES_EQUAL(E_REJECTED, response.Error.GetCode());
+            if (completion == EReadCompletion::FailFast) {
+                UNIT_ASSERT(response.RangeLocksReleased.HasValue());
+            } else {
+                UNIT_ASSERT(!response.RangeLocksReleased.Initialized());
+            }
         }
     }
 
@@ -256,26 +223,10 @@ Y_UNIT_TEST_SUITE(TReadRequestTest)
         DirectBlockGroup->Oracle.ReadHedgingDelay = TDuration::Seconds(1);
         DirectBlockGroup->Oracle.ReadRequestTimeout = TDuration::Seconds(10);
 
-        const TBlockRange16 range = TBlockRange16::WithLength(10, 10);
-        ExpectedRange = range;
+        ExpectedRange = TBlockRange16::WithLength(10, 10);
 
-        auto readHint = DirtyMap->MakeReadHint(range);
-        auto callContext = MakeIntrusive<TCallContext>(static_cast<ui64>(0));
-        auto originalRequest =
-            std::make_shared<TReadBlocksLocalRequest>(TRequestHeaders{
-                .VolumeConfig = PartitionDirectService->GetVolumeConfig(),
-                .RequestId = 1,
-                .Range = ConvertRangeSafe<TBlockRange64>(range)});
-
-        auto readRequest = CreateReadRequestExecutor(
-            Runtime->GetActorSystem(0),
-            LogTitle,
-            VChunkConfig,
-            DirectBlockGroup,
-            std::move(readHint),
-            std::move(callContext),
-            std::move(originalRequest),
-            NWilson::TTraceId());
+        const auto readRequest =
+            MakeReadExecutor(*this, DirtyMap->MakeReadHint(ExpectedRange));
         auto future = readRequest->GetFuture();
         readRequest->Run();
         UNIT_ASSERT_VALUES_EQUAL(false, future.HasValue());
@@ -321,26 +272,10 @@ Y_UNIT_TEST_SUITE(TReadRequestTest)
         DirectBlockGroup->Oracle.ReadHedgingDelay = TDuration::Seconds(1);
         DirectBlockGroup->Oracle.ReadRequestTimeout = TDuration::Seconds(10);
 
-        const TBlockRange16 range = TBlockRange16::WithLength(10, 10);
-        ExpectedRange = range;
+        ExpectedRange = TBlockRange16::WithLength(10, 10);
 
-        auto readHint = DirtyMap->MakeReadHint(range);
-        auto callContext = MakeIntrusive<TCallContext>(static_cast<ui64>(0));
-        auto originalRequest =
-            std::make_shared<TReadBlocksLocalRequest>(TRequestHeaders{
-                .VolumeConfig = PartitionDirectService->GetVolumeConfig(),
-                .RequestId = 1,
-                .Range = ConvertRangeSafe<TBlockRange64>(range)});
-
-        auto readRequest = CreateReadRequestExecutor(
-            Runtime->GetActorSystem(0),
-            LogTitle,
-            VChunkConfig,
-            DirectBlockGroup,
-            std::move(readHint),
-            std::move(callContext),
-            std::move(originalRequest),
-            NWilson::TTraceId());
+        const auto readRequest =
+            MakeReadExecutor(*this, DirtyMap->MakeReadHint(ExpectedRange));
         auto future = readRequest->GetFuture();
         readRequest->Run();
         UNIT_ASSERT_VALUES_EQUAL(false, future.HasValue());

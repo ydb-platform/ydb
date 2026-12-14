@@ -654,11 +654,12 @@ void TVChunk::DoStop()
     TVector<TFuture<TDDiskDataCopier::EResult>> copierStops;
     copierStops.reserve(stoppingCopiers.size());
     for (const auto& [_, copier]: stoppingCopiers) {
-        copierStops.push_back(copier->Stop());
+        copierStops.push_back(
+            copier->Stop(TDDiskDataCopier::EStopMode::FinishRange));
     }
 
-    // A copier can be waiting for a flush to release its range. Finish
-    // cooldowns locally and let flushes already sent report their result.
+    // Release range waiters without waiting for cooldown timers. Flushes
+    // already sent to the transport still report their actual result.
     CancelFlushCooldowns();
 
     if (copierStops.empty()) {
@@ -773,7 +774,8 @@ void TVChunk::DoReadBlocksLocal(
         std::move(readHint),
         std::move(callContext),
         std::move(request),
-        span->GetTraceId());
+        span->GetTraceId(),
+        EReadCompletion::FailFast);
     Inflight.push_back(requestExecutor);
 
     auto future = requestExecutor->GetFuture();
@@ -803,6 +805,18 @@ void TVChunk::OnReadBlocksResponse(
     bool ok = !HasError(response.Error);
     Stats.RequestFinished(EVChunkOperation::Read, ok);
     ScheduleCleaningUp();
+
+    // A fail-fast reply can precede the last unlock by several cleanup ticks.
+    if (response.RangeLocksReleased.Initialized()) {
+        response.RangeLocksReleased.Subscribe(
+            [weakSelf = weak_from_this()](const TFuture<void>& released)
+            {
+                Y_UNUSED(released);
+                if (auto self = weakSelf.lock()) {
+                    self->ScheduleCleaningUp();
+                }
+            });
+    }
 }
 
 void TVChunk::DoWriteBlocksLocal(std::shared_ptr<TWriteRequestBundle> bundle)
@@ -886,9 +900,7 @@ void TVChunk::DoFlush(bool force)
             TraceService->CreateRootSpan("Flush"));
         const auto it = InflightFlushes.insert(
             InflightFlushes.end(),
-            TInflightFlush{
-                .Request = flushExecutor,
-                .Destination = route.DestinationHostIndex});
+            TInflightFlush{.Request = flushExecutor});
 
         auto future = flushExecutor->GetFuture();
         future.Subscribe(
@@ -918,7 +930,7 @@ void TVChunk::CancelFlushCooldowns()
     const auto enabled = VChunkConfig.GetEnabledDDisks();
     for (auto it = InflightFlushes.begin(); it != InflightFlushes.end();) {
         auto& flush = *it++;
-        if (!enabled.Get(flush.Destination)) {
+        if (!enabled.Get(flush.Request->GetDestination())) {
             // UpdateHosts dropped this attempt. Its reply must stay obsolete
             // even if the destination returns before the transport replies.
             flush.Obsolete = true;

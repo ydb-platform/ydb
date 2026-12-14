@@ -206,7 +206,8 @@ static void BM_ReadSingleLocationRequestExecutorCreation(
             std::move(readHint),
             MakeIntrusive<TCallContext>(),
             std::move(request),
-            NWilson::TTraceId());
+            NWilson::TTraceId(),
+            EReadCompletion::FailFast);
         auto* executorPtr = &executor;
         benchmark::DoNotOptimize(executorPtr);
         previous = std::move(executor);
@@ -241,7 +242,8 @@ static void BM_ReadMultipleLocationRequestExecutorCreation(
             std::move(readHint),
             MakeIntrusive<TCallContext>(),
             std::move(request),
-            NWilson::TTraceId());
+            NWilson::TTraceId(),
+            EReadCompletion::FailFast);
         auto* executorPtr = &executor;
         benchmark::DoNotOptimize(executorPtr);
         previous = std::move(executor);

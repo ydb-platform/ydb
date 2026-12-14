@@ -158,7 +158,6 @@ private:
     struct TInflightFlush
     {
         std::shared_ptr<TFlushRequestExecutor> Request;
-        THostIndex Destination;
         bool Obsolete = false;
     };
 

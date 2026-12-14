@@ -121,8 +121,11 @@ void TReadMultipleLocationRequestExecutor::OnSubRequestComplete(
     const TResponse& response,
     size_t index)
 {
-    ++CompletedCount;
-    if (Promise.IsReady()) {
+    const bool allDone = ++CompletedCount == SubRequestExecutors.size();
+    if (RangeLocksReleased.Initialized()) {
+        if (allDone) {
+            RangeLocksReleased.SetValue();
+        }
         return;
     }
 
@@ -131,7 +134,7 @@ void TReadMultipleLocationRequestExecutor::OnSubRequestComplete(
         FirstFailedIndex = index;
     }
 
-    if (CompletedCount == SubRequestExecutors.size() ||
+    if (allDone ||
         (Completion == EReadCompletion::FailFast && HasError(FirstError)))
     {
         Reply(std::move(FirstError), FirstFailedIndex);
@@ -160,7 +163,12 @@ void TReadMultipleLocationRequestExecutor::Reply(
 
     SgList.Close();
 
-    Promise.TrySetValue(TResponse{.Error = std::move(error)});
+    TResponse response{.Error = std::move(error)};
+    if (CompletedCount < SubRequestExecutors.size()) {
+        RangeLocksReleased = NThreading::NewPromise();
+        response.RangeLocksReleased = RangeLocksReleased.GetFuture();
+    }
+    Promise.SetValue(std::move(response));
 }
 
 ////////////////////////////////////////////////////////////////////////////////

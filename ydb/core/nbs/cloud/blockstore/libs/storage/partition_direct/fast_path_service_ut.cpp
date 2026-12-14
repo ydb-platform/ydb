@@ -152,6 +152,9 @@ struct TShutdownFixture: public TDBGFixture
         groups.push_back(std::move(group));
         for (size_t i = 1; i < DefaultVolumeDirectBlockGroupCount; ++i) {
             groups.push_back(std::make_shared<TStoppingDirectBlockGroupMock>());
+            // The final vchunk stop task can outlive the service. Join its
+            // worker from the fixture thread, even if it drops the last mock.
+            Executors.push_back(groups.back()->GetExecutor());
         }
 
         return std::make_shared<TFastPathServiceWithImmediatePersistence>(
@@ -401,7 +404,10 @@ Y_UNIT_TEST_SUITE(TFastPathServiceTest)
         stopped.GetValue(DefaultWaitFutureTimeout);
         std::weak_ptr<TFastPathService> weakService = service;
         service.reset();
-        DrainExecutor(executor, DefaultWaitFutureTimeout);
+        // Any group can be the last to drop the stop callback's service ref.
+        for (const auto& worker: Executors) {
+            DrainExecutor(worker, DefaultWaitFutureTimeout);
+        }
         UNIT_ASSERT(weakService.expired());
         UNIT_ASSERT(!weakGroup.expired());
         UNIT_ASSERT(!read.IsReady());

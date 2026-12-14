@@ -27,6 +27,7 @@ PEERDIR(
     ydb/library/yql/providers/common/http_gateway/ut_helpers
     ydb/public/lib/ut_helpers
     ydb/public/sdk/cpp/src/client/driver
+    ydb/public/sdk/cpp/src/client/operation
     ydb/services/ydb
     yql/essentials/sql/pg_dummy
 )

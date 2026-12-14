@@ -1,5 +1,6 @@
 #pragma once
 
+#include <ydb/core/protos/config.pb.h>
 #include <ydb/core/tablet_flat/tablet_flat_executor.h>
 #include <ydb/core/tx/columnshard/common/limits.h>
 #include <ydb/core/tx/columnshard/common/path_id.h>

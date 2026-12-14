@@ -10,6 +10,7 @@
 #include <ydb/core/kqp/script_executions/common/kqp_script_executions.h>
 #include <ydb/core/kqp/script_executions/proto/result_set_meta.pb.h>
 #include <ydb/core/kqp/script_executions/table_queries/kqp_script_executions.h>
+#include <ydb/core/protos/config.pb.h>
 
 #include <ydb/library/actors/core/actor.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>

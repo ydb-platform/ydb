@@ -6,6 +6,7 @@ import "ydb/core/scheme/protos/type_info.proto";
 import "ydb/core/protos/subdomains.proto";
 import "ydb/core/protos/bind_channel_storage_pool.proto";
 import "ydb/core/protos/flat_scheme_op.proto";
+import public "ydb/core/protos/describe_scheme_result.proto";
 import "ydb/core/protos/table_metrics_settings.proto";
 import "ydb/public/api/protos/ydb_cms.proto";
 import "ydb/public/api/protos/ydb_issue_message.proto";
@@ -22,32 +23,6 @@ message TConfig {
     optional TSchemeConfig Current = 1;
     //optional NKikimrTxDataShard.TConfig DefaultDataShardConfig = 2;
     optional TSchemeConfig DefaultSchemeShardConfig = 3;
-}
-
-enum EStatus  {
-    StatusSuccess = 0;
-    StatusAccepted = 1;
-    StatusPathDoesNotExist = 2;
-    StatusPathIsNotDirectory = 3;
-    StatusAlreadyExists = 4;
-    StatusSchemeError = 5;
-    StatusNameConflict = 6;
-    StatusInvalidParameter = 7;
-    StatusMultipleModifications = 8;
-    StatusReadOnly = 9;
-    StatusTxIdNotExists = 10;
-    StatusTxIsNotCancellable = 11;
-    StatusAccessDenied = 12;
-    StatusNotAvailable = 13;
-    StatusPreconditionFailed = 14;
-    StatusRedirectDomain = 15;
-    StatusQuotaExceeded = 16;
-    StatusResourceExhausted = 17;
-    StatusReserved18 = 18;
-    StatusReserved19 = 19;
-    // when adding a new status and keeping parse compatibility with the old version
-    // rename existing reserved status to desired one, and add new reserved status to
-    // the end of reserved statuses
 }
 
 message TEvModifySchemeTransaction {
@@ -107,21 +82,6 @@ message TEvModifySchemeTransactionResult {
     optional uint64 PathDropTxId = 7;
     repeated Ydb.Issue.IssueMessage Issues = 8;
     optional string OperationId = 9;
-}
-
-message TEvDescribeSchemeResult {
-    optional EStatus Status = 1;
-    optional string Reason = 2;
-    optional string Path = 3;
-    optional NKikimrSchemeOp.TPathDescription PathDescription = 4;
-    optional fixed64 DEPRECATED_PathOwner = 5;  // replaced by PathOwnerId
-    optional fixed64 PathId = 6;
-
-    optional string LastExistedPrefixPath = 7;
-    optional fixed64 LastExistedPrefixPathId = 8;
-    optional NKikimrSchemeOp.TPathDescription LastExistedPrefixDescription = 9;
-
-    optional fixed64 PathOwnerId = 10;
 }
 
 message TEvCancelTx {

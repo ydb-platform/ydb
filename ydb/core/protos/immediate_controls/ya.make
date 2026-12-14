@@ -1,0 +1,20 @@
+PROTO_LIBRARY()
+PROTOC_FATAL_WARNINGS()
+
+SET(PROTOC_TRANSITIVE_HEADERS "no")
+
+IF (OS_WINDOWS)
+    NO_OPTIMIZE_PY_PROTOS()
+ENDIF()
+
+SRCDIR(ydb/core/protos)
+
+PY_NAMESPACE(ydb.core.protos)
+
+SRCS(
+    immediate_controls_config.proto
+)
+
+EXCLUDE_TAGS(GO_PROTO)
+
+END()

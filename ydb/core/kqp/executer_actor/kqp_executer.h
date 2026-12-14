@@ -22,6 +22,11 @@
 #include <ydb/library/yql/dq/runtime/dq_channel_service.h>
 #include <ydb/core/protos/table_service_config.pb.h>
 
+namespace NKikimrConfig {
+    class TQueryServiceConfig;
+    class TTliConfig;
+} // namespace NKikimrConfig
+
 namespace NKikimr {
 namespace NKqp {
 

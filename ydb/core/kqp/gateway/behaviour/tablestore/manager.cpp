@@ -8,6 +8,7 @@
 #include <ydb/core/kqp/provider/yql_kikimr_gateway.h>
 
 #include <util/string/type.h>
+#include <ydb/core/protos/config.pb.h>
 
 namespace NKikimr::NKqp {
 

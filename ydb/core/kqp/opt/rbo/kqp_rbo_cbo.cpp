@@ -10,13 +10,14 @@ using namespace NKikimr::NKqp;
 
 std::optional<TExpression> BuildFetchedRowFilter(const TOpRead& read, TOpFilter* filter, bool& supported) {
     TVector<TExpression> conjuncts;
-    if (read.RangeInfo.has_value()) {
-        if (!read.OriginalPredicate.has_value()) {
-            supported = false;
-            return std::nullopt;
-        }
+    // Ranges absorb conjuncts of the read predicate, so the fetched rows need the original one. A read with only
+    // point prefixes may carry it too (a lookup source read holds its whole predicate there).
+    if (read.OriginalPredicate.has_value()) {
         const auto original = read.OriginalPredicate->SplitConjunct();
         conjuncts.insert(conjuncts.end(), original.begin(), original.end());
+    } else if (read.HasRanges()) {
+        supported = false;
+        return std::nullopt;
     }
     if (filter) {
         const auto filters = filter->GetFilterExpression().SplitConjunct();

@@ -107,7 +107,7 @@ bool IsSuitableToExtractAndPushRanges(IOperator* input, const NYql::EStorageType
 
     const auto read = CastOperator<TOpRead>(maybeRead);
     const auto tableType = read->GetTableStorageType();
-    return !read->GetRanges() && (tableType == applicableTableType);
+    return !read->RangeInfo && (tableType == applicableTableType);
 }
 
 TPredicateExtractorSettings PrepareExtractorSettings(TKqpOptimizeContext& kqpCtx) {
@@ -990,6 +990,24 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
     }
 
     if (!chosen.ComputeNode) {
+        // The read stays a full scan of the main table, but its predicate may still pin the leading key columns of an index,
+        // e.g. a constant column every index starts with. A lookup join can probe that index by those constants followed by
+        // its join keys, so the cost-based lookup join selection gets the point prefixes, kept on the read without ranges.
+        if (winnerIdx == 0 && !forcedIndexMeta && allPointPrefixes && IsCostBasedLookupJoinSelectionEnabled(kqpCtx)
+            && read->GetTableStorageType() == NYql::EStorageType::RowStorage && !pointPrefixes.empty()) {
+            TOpRead::TRangeInfo prefixesOnly{
+                .KeyColumns = mainMeta.KeyColumnNames,
+                .PointPrefixes = std::move(pointPrefixes),
+                .MainTable = mainMeta.Name,
+            };
+            // OriginalPredicate stays as it was: the filter above still applies the whole predicate and its selectivity.
+            auto newRead = MakeIntrusive<TOpRead>(read->Alias, read->GetColumns(), read->GetTableStorageType(), read->TableCallable,
+                                                  read->OlapFilterLambda, read->Limit, std::move(prefixesOnly), read->OriginalPredicate,
+                                                  read->SortDir, read->Props, read->Pos, read->RequireSortedRead);
+            newRead->ForcePrimary = read->ForcePrimary;
+            newRead->ForceIndex = read->ForceIndex;
+            return MakeIntrusive<TOpFilter>(newRead, filter->Pos, filter->Props, filter->GetFilterExpression(), filter->PartiallyPushedDown);
+        }
         return input;
     }
 
@@ -1098,7 +1116,7 @@ TIntrusivePtr<IOperator> TSelectIndexForTopSortRule::SimpleMatchAndApply(const T
     const auto read = CastOperator<TOpRead>(current);
     if (read->GetTableStorageType() != NYql::EStorageType::RowStorage
         || (read->ForceIndex.empty() && (read->ForcePrimary || kqpCtx.Config->IsAutoIndexSelectionDisabled()))
-        || read->RangeInfo || read->Limit || read->SortDir != ESortDir::None) {
+        || read->HasRanges() || read->Limit || read->SortDir != ESortDir::None) {
         return input;
     }
 

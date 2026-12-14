@@ -65,11 +65,10 @@ static TPageLocation _P(ui32 id, EPage type = EPage::Undef) {
 }
 
 struct TPageCollectionMock : public IPageCollection {
-    TPageCollectionMock(ui64 id, ui32 totalPages, ui64 memoryUsage = 0, TSharedData metadataBuffer = {})
+    TPageCollectionMock(ui64 id, ui32 totalPages, ui64 memoryUsage = 0)
         : Id(1, 1, id)
         , TotalPages(totalPages)
         , MemoryUsage(memoryUsage)
-        , MetadataBuffer(std::move(metadataBuffer))
     {}
 
     const TLogoBlobID& Label() const noexcept override {
@@ -117,17 +116,12 @@ struct TPageCollectionMock : public IPageCollection {
         return MemoryUsage;
     }
 
-    const TSharedData& GetMetadataBuffer() const noexcept override {
-        return MetadataBuffer;
-    }
-
     TVector<NTable::NPage::EPage> PageTypes;
 
 private:
     TLogoBlobID Id;
     ui32 TotalPages;
     const ui64 MemoryUsage;
-    const TSharedData MetadataBuffer;
 };
 
 struct TExecutorMock : public TActorBootstrapped<TExecutorMock> {
@@ -1590,33 +1584,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->MetadataBytes->Val(), 192);
     }
 
-    Y_UNIT_TEST(Metadata_DescriptorBuffersAreCountedByAllocation) {
-        for (bool shared : { false, true }) {
-            TSharedPageCacheMock sharedCache;
-            const auto buffer = TSharedData::Copy("0123456789", 10);
-            const auto secondBuffer = shared ? buffer : TSharedData::Copy(buffer.Slice());
-            constexpr ui64 descriptorBytes = 100;
-            const ui64 firstAllocation = buffer.GetAllocationSize();
-            const ui64 secondAllocation = secondBuffer.GetAllocationSize();
-            sharedCache.Collection1 =
-                new TPageCollectionMock(1, 1, descriptorBytes + firstAllocation, buffer);
-            sharedCache.Collection2 =
-                new TPageCollectionMock(2, 1, descriptorBytes + secondAllocation, secondBuffer);
-
-            sharedCache.Attach(sharedCache.Sender1, sharedCache.Collection1);
-            sharedCache.Attach(sharedCache.Sender2, sharedCache.Collection2);
-            UNIT_ASSERT_VALUES_EQUAL(
-                sharedCache.Counters->MetadataBytes->Val(),
-                2 * descriptorBytes + firstAllocation + (shared ? 0 : secondAllocation));
-            sharedCache.Detach(sharedCache.Sender1, sharedCache.Collection1);
-            UNIT_ASSERT_VALUES_EQUAL(
-                sharedCache.Counters->MetadataBytes->Val(), descriptorBytes + secondAllocation);
-            sharedCache.Detach(sharedCache.Sender2, sharedCache.Collection2);
-            UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->MetadataBytes->Val(), 0);
-        }
-    }
-
-    Y_UNIT_TEST_TWIN(Metadata_GlobsMoveBetweenPageAndDescriptor, PromoteDuringFetch) {
+    Y_UNIT_TEST_TWIN(Metadata_GlobsPromotionAndIndependentExpiry, PromoteDuringFetch) {
         using TExtBlobs = NTable::NPage::TExtBlobs;
 
         NTable::NPage::TExtBlobsWriter writer;
@@ -1646,8 +1614,8 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         const auto reader = sharedCache.Runtime.AllocateEdgeActor();
         const auto metadataOwner = sharedCache.Runtime.AllocateEdgeActor();
         const auto& counters = *sharedCache.Counters;
-        const auto requestGlobs = [&] {
-            sharedCache.Send(reader, new TEvRequest(EPriority::Fast, source, { location }));
+        const auto requestGlobs = [&](EPriority priority = EPriority::Fast) {
+            sharedCache.Send(reader, new TEvRequest(priority, source, { location }));
         };
         const auto receiveGlobs = [&] {
             auto reply = sharedCache.Runtime.GrabEdgeEvent<TEvResult>(reader);
@@ -1656,7 +1624,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
             UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Pages.front().Offset, location.Offset);
             return NSharedCache::TPinnedPageRef(reply->Get()->Pages.front().Page).GetData();
         };
-        const auto attachMetadata = [&](TSharedData body) {
+        const auto attachMetadata = [&](TSharedData body, bool retainsPage) {
             auto descriptor = MakeIntrusiveConst<TExtBlobs>(
                 std::move(body), pseudoLabel, TExtBlobs::TOrigin{ source->Label(), location });
             sharedCache.Send(
@@ -1666,14 +1634,17 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
             UNIT_ASSERT(reply->Get()->SharedCollection);
             UNIT_ASSERT(
                 reply->Get()->SharedCollection->GetMetadataBuffer().data() == bufferAddress);
-            UNIT_ASSERT_VALUES_EQUAL(counters.ActivePages->Val(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(counters.ActivePages->Val(), retainsPage ? 1 : 0);
+            UNIT_ASSERT_VALUES_EQUAL(counters.ActiveBytes->Val(), retainsPage ? sizeof(TPage) : 0);
             UNIT_ASSERT_VALUES_EQUAL(counters.PassivePages->Val(), 0);
             UNIT_ASSERT_VALUES_EQUAL(
                 counters.MetadataBytes->Val(),
                 sourceBytes + reply->Get()->SharedCollection->GetMetadataMemoryUsage());
             UNIT_ASSERT_VALUES_EQUAL(
                 counters.UsedBytes->Val(),
-                counters.MetadataBytes->Val() + counters.LoadInFlyBytes->Val());
+                counters.MetadataBytes->Val()
+                    + counters.LoadInFlyBytes->Val()
+                    + counters.ActiveBytes->Val());
         };
         const auto detach = [&](const TActorId& owner, const TLogoBlobID& label) {
             sharedCache.Send(owner, new TEvDetach(label));
@@ -1687,56 +1658,233 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
             UNIT_ASSERT_VALUES_EQUAL(counters.UsedBytes->Val(), sourceBytes + pageBytes);
         };
 
-        requestGlobs();
-        sharedCache.CheckFetches({ TFetch{ bodyBytes, source, { location } } });
-        const auto fetchActors = sharedCache.TakeFetchActors(source, { location });
-        UNIT_ASSERT_VALUES_EQUAL(fetchActors.size(), 1);
-        const auto fetchActor = fetchActors.begin()->first;
+        const auto takeFetchActor = [&](ui64 fetchType) {
+            sharedCache.CheckFetches({ TFetch{ bodyBytes, source, { location } } });
+            const auto fetchActors = sharedCache.TakeFetchActors(source, { location }, fetchType);
+            UNIT_ASSERT_VALUES_EQUAL(fetchActors.size(), 1);
+            return fetchActors.begin()->first;
+        };
+        const auto failGlobs = [&](const TActorId& fetchActor) {
+            auto failed = MakeHolder<NBlockIO::TEvData>(NKikimrProto::ERROR, source, bodyBytes);
+            failed->Pages.emplace_back(location.Offset, TSharedData{});
+            sharedCache.Send(fetchActor, failed.Release(), NO_QUEUE_COOKIE);
+            sharedCache.CheckFetches({});
+        };
+
+        requestGlobs(PromoteDuringFetch ? EPriority::Fast : EPriority::Bkgr);
+        const auto fetchActor =
+            takeFetchActor(PromoteDuringFetch ? NO_QUEUE_COOKIE : ASYNC_QUEUE_COOKIE);
         if (PromoteDuringFetch) {
-            attachMetadata(std::move(raw));
+            attachMetadata(std::move(raw), false);
             UNIT_ASSERT(receiveGlobs().data() == bufferAddress);
         } else {
+            // A foreground request sends a second fetch for the in-flight async page
+            requestGlobs();
+            const auto duplicateFetchActor = takeFetchActor(NO_QUEUE_COOKIE);
             auto result = MakeHolder<NBlockIO::TEvData>(NKikimrProto::OK, source, bodyBytes);
-            result->Pages.emplace_back(location.Offset, std::move(raw));
-            sharedCache.Send(fetchActor, result.Release(), NO_QUEUE_COOKIE);
-            auto body = receiveGlobs();
+            result->Pages.emplace_back(location.Offset, TSharedData::Copy(raw.data(), raw.size()));
+            sharedCache.Send(fetchActor, result.Release(), ASYNC_QUEUE_COOKIE);
+            const auto body = receiveGlobs();
+            UNIT_ASSERT(body.data() != bufferAddress);
+            UNIT_ASSERT(receiveGlobs().data() == body.data());
+            UNIT_ASSERT(body.IsShared());
+            const auto evictedPages = counters.EvictedPages->Val();
+            attachMetadata(std::move(raw), true);
+            UNIT_ASSERT(body.IsPrivate());
+            failGlobs(duplicateFetchActor);
+
+            detach(metadataOwner, pseudoLabel);
             checkRegularPage();
-            attachMetadata(std::move(body));
+            UNIT_ASSERT_VALUES_EQUAL(counters.EvictedPages->Val(), evictedPages);
+            requestGlobs();
+            auto cachedBody = receiveGlobs();
+            UNIT_ASSERT(cachedBody.data() == bufferAddress);
+            sharedCache.CheckFetches({});
+            attachMetadata(std::move(cachedBody), true);
         }
 
         requestGlobs();
         UNIT_ASSERT(receiveGlobs().data() == bufferAddress);
         sharedCache.CheckFetches({});
-        UNIT_ASSERT_VALUES_EQUAL(counters.ActivePages->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(counters.ActivePages->Val(), PromoteDuringFetch ? 0 : 1);
 
-        // The metadata keeps the source available even when the source owner detaches first
+        const ui64 metadataBytes = counters.MetadataBytes->Val() - sourceBytes;
         detach(reader, source->Label());
-        detach(metadataOwner, pseudoLabel);
         if (PromoteDuringFetch) {
-            // A failed read for the old page cannot invalidate the demoted page
-            auto failed = MakeHolder<NBlockIO::TEvData>(NKikimrProto::ERROR, source, bodyBytes);
-            failed->Pages.emplace_back(location.Offset, TSharedData{});
-            sharedCache.Send(fetchActor, failed.Release(), NO_QUEUE_COOKIE);
-            sharedCache.CheckFetches({});
+            UNIT_ASSERT_VALUES_EQUAL(counters.PageCollections->Val(), 2);
+            // The superseded fetch pins the source descriptor until its reply arrives
+            failGlobs(fetchActor);
+        } else {
+            // Evict the retained page while its body is still charged to metadata
+            UNIT_ASSERT_VALUES_EQUAL(counters.PageCollections->Val(), 2);
+            sharedCache.SetLimit(bodyBytes / 2).Wakeup();
+            sharedCache.SetLimit(config.GetMemoryLimit());
         }
-        checkRegularPage();
+        UNIT_ASSERT_VALUES_EQUAL(counters.PageCollections->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(counters.ActivePages->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(counters.MetadataBytes->Val(), metadataBytes);
+        UNIT_ASSERT_VALUES_EQUAL(counters.LoadInFlyPages->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(counters.UsedBytes->Val(), metadataBytes);
 
+        // A fresh source entry finds the live metadata without issuing another read
         requestGlobs();
-        auto cachedBody = receiveGlobs();
+        const auto cachedBody = receiveGlobs();
         UNIT_ASSERT(cachedBody.data() == bufferAddress);
         sharedCache.CheckFetches({});
-        attachMetadata(std::move(cachedBody));
-        detach(reader, source->Label());
         detach(metadataOwner, pseudoLabel);
-        checkRegularPage();
-
-        sharedCache.SetLimit(bodyBytes / 2).Wakeup();
+        UNIT_ASSERT_VALUES_EQUAL(counters.PageCollections->Val(), 1);
         UNIT_ASSERT_VALUES_EQUAL(counters.ActivePages->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(counters.PassivePages->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(counters.MetadataBytes->Val(), sourceBytes);
+        UNIT_ASSERT_VALUES_EQUAL(counters.UsedBytes->Val(), sourceBytes);
+        UNIT_ASSERT_VALUES_EQUAL(cachedBody.size(), bodyBytes);
+        UNIT_ASSERT(cachedBody.IsPrivate());
+
+        detach(reader, source->Label());
+        UNIT_ASSERT_VALUES_EQUAL(counters.PageCollections->Val(), 0);
         UNIT_ASSERT_VALUES_EQUAL(counters.MetadataBytes->Val(), 0);
         UNIT_ASSERT_VALUES_EQUAL(counters.UsedBytes->Val(), 0);
-        sharedCache.SetLimit(config.GetMemoryLimit());
         requestGlobs();
         sharedCache.CheckFetches({ TFetch{ bodyBytes, source, { location } } });
+    }
+
+    Y_UNIT_TEST(Metadata_MixedFetchFailsAfterGlobsPromotion) {
+        using TExtBlobs = NTable::NPage::TExtBlobs;
+        NTable::NPage::TExtBlobsWriter writer;
+        writer.Put(TGlobId(TLogoBlobID(1, 1, 1, 1, 10, 1), 1));
+        auto raw = writer.Make();
+        const TString dataBody(10, 'x');
+
+        TRecord record(0);
+        record.Push(TLogoBlobID(1, 1, 1, 1, raw.size(), 0));
+        record.Push(ui32(EPage::Globs), raw.Slice());
+        record.Push(TLogoBlobID(1, 1, 2, 1, dataBody.size(), 0));
+        record.Push(ui32(EPage::DataPage), dataBody);
+        auto rawSource = record.Finish();
+        const TLargeGlobId id(0, TLogoBlobID(1, 1, 10, 1, rawSource.size(), 0), rawSource.size());
+        const auto source =
+            MakeIntrusiveConst<NPageCollection::TPageCollection>(id, std::move(rawSource));
+        const auto globsLocation = source->GetLocation(0);
+        const auto dataLocation = source->GetLocation(1);
+        const TVector<TPageLocation> locations{ globsLocation, dataLocation };
+        const ui64 totalBytes = globsLocation.Size + dataLocation.Size;
+
+        auto config = TSharedPageCacheMock::DefaultConfig();
+        config.SetMemoryLimit(4096);
+        TSharedPageCacheMock sharedCache(config);
+        const auto reader = sharedCache.Runtime.AllocateEdgeActor();
+        const auto metadataOwner = sharedCache.Runtime.AllocateEdgeActor();
+        const ui64 requestCookie = 42;
+        const ui64 envelopeCookie = 99;
+        sharedCache.Send(
+            reader, new TEvRequest(EPriority::Fast, source, locations, requestCookie),
+            envelopeCookie);
+        sharedCache.CheckFetches({ TFetch{ totalBytes, source, locations } });
+        const auto fetchActors = sharedCache.TakeFetchActors(source, locations);
+        UNIT_ASSERT_VALUES_EQUAL(fetchActors.size(), 1);
+
+        auto descriptor = MakeIntrusiveConst<TExtBlobs>(
+            std::move(raw), TExtBlobs::CollectionLabel(source->Label()),
+            TExtBlobs::TOrigin{ source->Label(), globsLocation });
+        sharedCache.Send(metadataOwner, new TEvRequest(EPriority::Fast, descriptor, {}, 0, true));
+        auto promoted = sharedCache.Runtime.GrabEdgeEvent<TEvResult>(metadataOwner);
+        UNIT_ASSERT_VALUES_EQUAL(promoted->Get()->Status, NKikimrProto::OK);
+        UNIT_ASSERT(promoted->Get()->SharedCollection.Get() == descriptor.Get());
+        const auto& counters = *sharedCache.Counters;
+        UNIT_ASSERT_VALUES_EQUAL(counters.PendingRequests->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(counters.LoadInFlyPages->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(counters.SucceedRequests->Val(), 0);
+
+        auto failed = MakeHolder<NBlockIO::TEvData>(NKikimrProto::ERROR, source, totalBytes);
+        failed->Pages.emplace_back(globsLocation.Offset, TSharedData{});
+        failed->Pages.emplace_back(dataLocation.Offset, TSharedData{});
+        sharedCache.Send(fetchActors.begin()->first, failed.Release(), NO_QUEUE_COOKIE);
+        auto reply = sharedCache.Runtime.GrabEdgeEvent<TEvResult>(reader);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Status, NKikimrProto::ERROR);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Cookie, requestCookie);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Cookie, envelopeCookie);
+        UNIT_ASSERT(reply->Get()->Pages.empty());
+        UNIT_ASSERT_VALUES_EQUAL(counters.PendingRequests->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(counters.LoadInFlyPages->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(counters.LoadInFlyBytes->Val(), 0);
+    }
+
+    Y_UNIT_TEST(Metadata_EvictsDetachedGlobsWithCachedExternalValue) {
+        using TExtBlobs = NTable::NPage::TExtBlobs;
+        NTable::NPage::TExtBlobsWriter writer;
+        for (ui32 i = 0; i < 128; ++i) {
+            writer.Put(TGlobId(TLogoBlobID(1, 1, i + 1, 1, 10, 1), 1));
+        }
+        auto raw = writer.Make();
+
+        TRecord record(0);
+        record.Push(TLogoBlobID(1, 1, 1, 1, raw.size(), 0));
+        record.Push(ui32(EPage::Globs), raw.Slice());
+        auto rawSource = record.Finish();
+        const TLargeGlobId id(0, TLogoBlobID(1, 1, 10, 1, rawSource.size(), 0), rawSource.size());
+        const auto source =
+            MakeIntrusiveConst<NPageCollection::TPageCollection>(id, std::move(rawSource));
+        const auto pseudoLabel = TExtBlobs::CollectionLabel(source->Label());
+        auto pseudo = MakeIntrusiveConst<TExtBlobs>(
+            raw, pseudoLabel, TExtBlobs::TOrigin{ source->Label(), source->GetLocation(0) });
+        const ui64 sourceBytes = source->GetMetadataMemoryUsage();
+        const ui64 pseudoBytes = pseudo->GetMetadataMemoryUsage();
+        const ui64 limitBytes = raw.size() / 2;
+        UNIT_ASSERT_GT(limitBytes / 2, PAGE_TOTAL_SIZE);
+        UNIT_ASSERT_GT(pseudoBytes, limitBytes);
+
+        auto config = TSharedPageCacheMock::DefaultConfig();
+        config.SetMemoryLimit(sourceBytes + pseudoBytes + 4 * PAGE_TOTAL_SIZE);
+        config.SetActivePagesReservationPercent(50);
+        TSharedPageCacheMock sharedCache(config);
+        const auto attach = [&](const TActorId& owner,
+                                TIntrusiveConstPtr<IPageCollection> descriptor)
+        {
+            sharedCache.Send(owner, new TEvAttach(std::move(descriptor), ECacheMode::Regular));
+            TWaitForFirstEvent<TEvAttach> waiter(sharedCache.Runtime);
+            waiter.Wait();
+        };
+        const auto detach = [&](const TActorId& owner, const TLogoBlobID& label) {
+            sharedCache.Send(owner, new TEvDetach(label));
+            TWaitForFirstEvent<TEvDetach> waiter(sharedCache.Runtime);
+            waiter.Wait();
+        };
+        attach(sharedCache.Sender1, source);
+        attach(sharedCache.Sender2, pseudo);
+
+        const auto location = pseudo->GetLocation(0);
+        sharedCache.Send(
+            sharedCache.Sender2, new TEvRequest(EPriority::Fast, pseudo, { location }, 1));
+        sharedCache.CheckFetches({ TFetch{ 10, pseudo, { location } } });
+        const auto fetchActors = sharedCache.TakeFetchActors(pseudo, { location });
+        UNIT_ASSERT_VALUES_EQUAL(fetchActors.size(), 1);
+        auto data = MakeHolder<NBlockIO::TEvData>(NKikimrProto::OK, pseudo, location.Size);
+        data->Pages.emplace_back(location.Offset, TSharedData::Copy("0123456789", 10));
+        sharedCache.Send(fetchActors.begin()->first, data.Release(), NO_QUEUE_COOKIE);
+        auto pages = sharedCache.CheckResults({ TFetch{ 1, pseudo, { location } } });
+        TPinnedPageRef pinned(pages.at(0));
+        detach(sharedCache.Sender1, source->Label());
+        detach(sharedCache.Sender2, pseudoLabel);
+        pseudo.Reset();
+
+        const auto& counters = *sharedCache.Counters;
+        sharedCache.SetLimit(limitBytes).Wakeup();
+        UNIT_ASSERT_VALUES_EQUAL(counters.PageCollections->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(counters.DetachedPageCollections->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(counters.ActivePages->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(counters.PassivePages->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(counters.MetadataBytes->Val(), pseudoBytes);
+
+        pinned.Drop();
+        pages.clear();
+        sharedCache.Wakeup();
+        sharedCache.CheckFetches({});
+        UNIT_ASSERT_VALUES_EQUAL(counters.PageCollections->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(counters.ActivePages->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(counters.PassivePages->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(counters.MetadataBytes->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(counters.UsedBytes->Val(), 0);
+        UNIT_ASSERT(raw.IsPrivate());
     }
 
     Y_UNIT_TEST(Metadata_ExpiryUpdatesConsumption) {
@@ -1809,6 +1957,30 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->ActivePages->Val(), 2);
     }
 
+    Y_UNIT_TEST(Metadata_AttachedFootprintCountsTowardPageReservation) {
+        auto config = TSharedPageCacheMock::DefaultConfig();
+        config.SetMemoryLimit(8 * PAGE_TOTAL_SIZE);
+        config.SetActivePagesReservationPercent(50);
+        TSharedPageCacheMock sharedCache(config);
+        const ui64 metadataBytes = 3 * PAGE_TOTAL_SIZE;
+        sharedCache.Collection1 = new TPageCollectionMock(1, 2, metadataBytes);
+
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { _P(0), _P(1) });
+        sharedCache.CheckFetches({ TFetch{ 20, sharedCache.Collection1, { _P(0), _P(1) } } });
+        sharedCache.Provide(sharedCache.Collection1, { _P(0), _P(1) });
+        sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, { _P(0), _P(1) } } });
+        const auto& counters = *sharedCache.Counters;
+        UNIT_ASSERT_VALUES_EQUAL(counters.ActivePages->Val(), 2);
+
+        sharedCache.SetLimit(4 * PAGE_TOTAL_SIZE).Wakeup();
+        UNIT_ASSERT_VALUES_EQUAL(counters.PageCollectionOwners->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(counters.DetachedCollectionMetadataBytes->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(counters.MetadataBytes->Val(), metadataBytes);
+        UNIT_ASSERT_VALUES_EQUAL(counters.ActivePages->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(counters.ActiveBytes->Val(), PAGE_TOTAL_SIZE);
+        UNIT_ASSERT_VALUES_EQUAL(counters.UsedBytes->Val(), 4 * PAGE_TOTAL_SIZE);
+    }
+
     Y_UNIT_TEST_TWIN(Metadata_ReclaimsDetachedFootprintBelowPageReservation, PinPage) {
         auto config = TSharedPageCacheMock::DefaultConfig();
         config.SetMemoryLimit(4096);
@@ -1829,8 +2001,9 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         TPinnedPageRef pinned;
         if (PinPage) {
             pinned = TPinnedPageRef(pages.at(0));
+        } else {
+            pages.clear();
         }
-        pages.clear();
         sharedCache.Detach(sharedCache.Sender2, sharedCache.Collection2);
 
         auto& counters = *sharedCache.Counters;
@@ -1838,26 +2011,20 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         UNIT_ASSERT_VALUES_EQUAL(counters.DetachedCollectionMetadataBytes->Val(), metadataBytes);
         sharedCache.SetLimit(DefaultMemoryLimit).Wakeup();
         if (PinPage) {
-            UNIT_ASSERT_VALUES_EQUAL(counters.ActivePages->Val(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(counters.ActivePages->Val(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(counters.PassivePages->Val(), 1);
             UNIT_ASSERT_VALUES_EQUAL(
                 counters.DetachedCollectionMetadataBytes->Val(), metadataBytes);
             pinned.Drop();
-            sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { _P(0) });
-            sharedCache.CheckFetches({});
-            sharedCache.CheckResults({ TFetch{ 3, sharedCache.Collection1, { _P(0) } } });
-            UNIT_ASSERT_VALUES_EQUAL(
-                counters.DetachedCollectionMetadataBytes->Val(), metadataBytes);
+            pages.clear();
             sharedCache.Wakeup();
         }
-        UNIT_ASSERT_VALUES_EQUAL(counters.ActivePages->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(counters.ActivePages->Val(), 0);
         UNIT_ASSERT_VALUES_EQUAL(counters.PassivePages->Val(), 0);
         UNIT_ASSERT_VALUES_EQUAL(counters.DetachedPageCollections->Val(), 0);
         UNIT_ASSERT_VALUES_EQUAL(counters.MetadataBytes->Val(), 0);
 
-        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { _P(0) });
         sharedCache.CheckFetches({});
-        sharedCache.CheckResults(
-            { TFetch{ PinPage ? 4u : 3u, sharedCache.Collection1, { _P(0) } } });
     }
 
     Y_UNIT_TEST(Metadata_PinnedExcessTerminatesGC) {

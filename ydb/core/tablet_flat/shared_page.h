@@ -31,6 +31,7 @@ struct TPage
 {
     // Note: 16-bit types on purpose, MSVC packs bit-fields by declared type size
     ui16 State : 4 = PageStateNo;
+    ui16 BodyAccountedAsMetadata : 1 = 0;
     ECacheMode CacheMode : 2 = ECacheMode::Regular;
 
     ES3FIFOPageLocation Location : 4 = ES3FIFOPageLocation::None;

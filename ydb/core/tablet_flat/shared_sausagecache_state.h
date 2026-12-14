@@ -98,8 +98,8 @@ struct TCollection {
 
     TLogoBlobID Id;
     TIntrusiveConstPtr<NPageCollection::IPageCollection> PageCollection;
-    // Keep the source registered while its Globs are represented by a metadata collection
-    TCollection* GlobsMetadata = nullptr;
+    // A hint for reads; the metadata descriptor's origin identifies the live relationship
+    TPageOffset GlobsOffset;
     size_t InFlightFetches = 0;
     // Allows queued walk retirement and safe request teardown when the cache actor stops
     TIntrusiveList<TRequest, TCollectionRequestTag> Requests;

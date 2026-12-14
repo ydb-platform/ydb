@@ -37,6 +37,7 @@ namespace NPage {
 
         static TLogoBlobID CollectionLabel(const TLogoBlobID& source) noexcept {
             // Blocks writer leaves a gap after each metadata lead blob for its Globs collection
+            Y_ABORT_UNLESS(source.Cookie() < TLogoBlobID::MaxCookie);
             return TLogoBlobID(
                 source.TabletID(), source.Generation(), source.Step(), source.Channel(), 0,
                 source.Cookie() + 1);
@@ -50,6 +51,7 @@ namespace NPage {
             , Origin(std::move(origin))
             , Label_(label)
         {
+            Y_ENSURE(!Origin || Label_ == CollectionLabel(Origin->CollectionId));
             Y_ENSURE(uintptr_t(Raw.data()) % alignof(TEntry) == 0);
 
             auto got = NPage::TLabelWrapper().Read(Raw, EPage::Globs);

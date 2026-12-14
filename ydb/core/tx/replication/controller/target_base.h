@@ -76,8 +76,8 @@ public:
     EStreamState GetStreamState() const override;
     void SetStreamState(EStreamState value) override;
 
-    Ydb::Table::ChangefeedFormat::Format GetStreamFormat() const override;
-    void SetStreamFormat(Ydb::Table::ChangefeedFormat::Format format) override;
+    Ydb::Table::ChangefeedFormat_Format GetStreamFormat() const override;
+    void SetStreamFormat(Ydb::Table::ChangefeedFormat_Format format) override;
     std::optional<bool> GetStreamSchemaChanges() const override;
     void SetStreamSchemaChanges(bool value) override;
 
@@ -109,7 +109,7 @@ private:
     TString StreamName;
     TString StreamConsumerName;
     EStreamState StreamState = EStreamState::Ready;
-    Ydb::Table::ChangefeedFormat::Format StreamFormat = Ydb::Table::ChangefeedFormat::FORMAT_JSON;
+    Ydb::Table::ChangefeedFormat_Format StreamFormat;
     std::optional<bool> StreamSchemaChanges;
     TString Issue;
     bool IndexBuild = false;

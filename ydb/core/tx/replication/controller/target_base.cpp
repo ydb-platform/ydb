@@ -8,6 +8,7 @@
 
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/library/actors/core/events.h>
+#include <ydb/public/api/protos/ydb_table.pb.h>
 
 namespace NKikimr::NReplication::NController {
 
@@ -83,6 +84,7 @@ TTargetBase::TTargetBase(
     : Replication(replication)
     , Kind(kind)
     , Id(id)
+    , StreamFormat(Ydb::Table::ChangefeedFormat::FORMAT_JSON)
     , Config(config)
 {
     Y_ABORT_UNLESS(kind == config->GetKind());

@@ -21,6 +21,7 @@
 #include <library/cpp/string_utils/quote/quote.h>
 
 #include <util/datetime/base.h>
+#include <util/datetime/parser.h>
 #include <util/string/cast.h>
 
 #include <cmath>
@@ -541,12 +542,44 @@ bool DecodeSmallInteger(TCell& cell, const NJson::TJsonValue& value) {
     return true;
 }
 
+bool DecodeInteroperableInstant(TCell& cell, TStringBuf text, NScheme::TTypeId type, TString& err) {
+    TIso8601DateTimeParser parser;
+    // TimeGM normalizes day zero to the last day of the previous month.
+    if (!parser.ParsePart(text.data(), text.size()) || parser.GetDateTimeFields().Day == 0) {
+        err = "invalid ISO 8601 date or time";
+        return false;
+    }
+
+    // All three types have the same upper bound. Check it before narrowing days or seconds.
+    const auto instant = parser.GetResult(TInstant::Max());
+    if (instant.MicroSeconds() >= NUdf::MAX_TIMESTAMP) {
+        err = "date or time is out of range";
+        return false;
+    }
+    if (type == NScheme::NTypeIds::Date) {
+        if (instant != TInstant::Days(instant.Days())) {
+            err = "Date cannot represent a time of day";
+            return false;
+        }
+        cell = TCell::Make(Days(instant));
+    } else if (type == NScheme::NTypeIds::Datetime) {
+        if (instant.MicroSecondsOfSecond()) {
+            err = "Datetime cannot represent fractional seconds";
+            return false;
+        }
+        cell = TCell::Make(Seconds(instant));
+    } else {
+        cell = TCell::Make(MicroSeconds(instant));
+    }
+    return true;
+}
+
 bool DecodeInteroperableBinary(TCell& cell, const NJson::TJsonValue& encoded, const NScheme::TTypeInfo& type, TMemoryPool& pool) {
     if (!encoded.IsString()) {
         return false;
     }
     const auto bytes = Base64StrictDecode(encoded.GetString());
-    if (type.GetTypeId() == NScheme::NTypeIds::Yson && (bytes.empty() || !NYql::NDom::IsValidYson(bytes))) {
+    if (type.GetTypeId() == NScheme::NTypeIds::Yson && !NYql::NDom::IsValidYson(bytes)) {
         return false;
     }
     const auto data = pool.AppendString(TStringBuf(bytes));
@@ -591,11 +624,10 @@ bool MakeInteroperableJsonCell(TCell& cell, const NJson::TJsonValue& value, cons
             return DecodeInteroperableFloat<float>(cell, value);
         case Double:
             return DecodeInteroperableFloat<double>(cell, value);
-        case Date: {
-            const auto& date = value.GetStringSafe();
-            return date.size() == 10 && TCellMaker<TInstant, ui16>::Make(cell, date + "T00:00:00Z", pool, err, &Days)
-                && CheckCellValue(cell, type);
-        }
+        case Date:
+        case Datetime:
+        case Timestamp:
+            return DecodeInteroperableInstant(cell, value.GetStringSafe(), type.GetTypeId(), err);
         case Decimal: {
             // Binary imports can contain a coefficient wider than the declared precision.
             const NScheme::TDecimalType storageType(NYql::NDecimal::MaxPrecision, type.GetDecimalType().GetScale());

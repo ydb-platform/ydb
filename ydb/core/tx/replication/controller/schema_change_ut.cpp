@@ -1026,7 +1026,8 @@ Y_UNIT_TEST_SUITE(ReplicationCreation) {
         flags.SetEnableChangefeedInteroperableJsonFormat(true);
         flags.SetEnableAsyncReplicationInteroperableJson(Interoperable);
         const auto info = StartReplication(env);
-        const auto expected = Interoperable ? Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON
+        const auto expected = Interoperable
+            ? Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON
             : Ydb::Table::ChangefeedFormat::FORMAT_JSON;
 
         for (bool restart : {false, true}) {
@@ -1035,14 +1036,23 @@ Y_UNIT_TEST_SUITE(ReplicationCreation) {
                 RestartController(env, info.ControllerId);
                 env.SendAsync(info.ControllerId, new TEvService::TEvStatus());
             }
+            if (Interoperable) {
+                // The mock service initially reports a legacy status without decoder support.
+                UNIT_ASSERT(!runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender(), TDuration::Seconds(1)));
+                auto status = MakeHolder<TEvService::TEvStatus>();
+                status->Record.SetSupportsInteroperableJson(true);
+                env.SendAsync(info.ControllerId, status.Release());
+            }
             const auto run = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender(), TDuration::Seconds(60));
             UNIT_ASSERT(run);
             const auto& command = run->Get()->Record.GetCommand();
-            UNIT_ASSERT_VALUES_EQUAL(command.GetLocalTableWriter().GetStreamFormat(), expected);
+            UNIT_ASSERT(command.GetLocalTableWriter().GetStreamFormat() == expected);
             const auto path = command.GetRemoteTopicReader().GetTopicPath();
             const auto stream = env.GetDescription(path).GetPathDescription().GetCdcStreamDescription();
-            UNIT_ASSERT_VALUES_EQUAL(stream.GetFormat(), Interoperable
-                ? NKikimrSchemeOp::ECdcStreamFormatInteroperableJson : NKikimrSchemeOp::ECdcStreamFormatJson);
+            const auto expectedStreamFormat = Interoperable
+                ? NKikimrSchemeOp::ECdcStreamFormatInteroperableJson
+                : NKikimrSchemeOp::ECdcStreamFormatJson;
+            UNIT_ASSERT_VALUES_EQUAL(stream.GetFormat(), expectedStreamFormat);
         }
     }
 

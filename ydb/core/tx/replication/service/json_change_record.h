@@ -6,8 +6,6 @@
 #include <ydb/core/io_formats/json/json_number_tokens.h>
 #include <ydb/core/scheme/scheme_tablecell.h>
 
-#include <ydb/public/api/protos/ydb_table.pb.h>
-
 #include <library/cpp/json/json_reader.h>
 
 #include <util/generic/maybe.h>
@@ -15,8 +13,13 @@
 
 #include <memory>
 
+namespace Ydb::Table {
+    enum ChangefeedFormat_Format : int;
+}
+
 namespace NKikimrTxDataShard {
     class TEvApplyReplicationChanges_TChange;
+    class TEvApplyReplicationChanges_TUpdates;
 }
 
 namespace NKikimrReplication {
@@ -31,6 +34,9 @@ class TChangeRecord: public NChangeExchange::TChangeRecordBase {
     friend class TChangeRecordBuilder;
 
 public:
+    TChangeRecord();
+    ~TChangeRecord() override;
+
     ui64 GetGroup() const override;
     ui64 GetStep() const override;
     ui64 GetTxId() const override;
@@ -46,17 +52,21 @@ public:
     void Accept(NChangeExchange::IVisitor& visitor) const override;
     void RewriteTxId(ui64 value) override;
 
-    // Parses the complete snapshot in a CDC schema record. Unlike the row-data
-    // parser this is fallible: malformed control records must put replication
-    // into an error state, never terminate an actor process.
+    // Parses the complete snapshot in a CDC schema record or a checksum control record.
     bool TryGetSchemaChange(NKikimrReplication::TSchemaChange& schema, TString& error) const;
 
 private:
-    void ParseJsonBody();
+    bool ParseJsonBody();
+    bool DecodeInteroperableRecord();
+    bool DecodeCell(TCell& cell, const NJson::TJsonValue& value, const NScheme::TTypeInfo& type,
+        TMemoryPool& pool, TString& error) const;
+    bool DecodeKey(TMemoryPool& pool, TString& error) const;
+    bool DecodeValues(NKikimrTxDataShard::TEvApplyReplicationChanges_TUpdates& updates, TStringBuf section,
+        TMemoryPool& pool, TString& error) const;
     bool DecodeOperation(NKikimrTxDataShard::TEvApplyReplicationChanges_TChange& record,
         TMemoryPool& pool, TString& error) const;
 
-    Ydb::Table::ChangefeedFormat::Format StreamFormat = Ydb::Table::ChangefeedFormat::FORMAT_JSON;
+    Ydb::Table::ChangefeedFormat_Format StreamFormat;
     NJson::TJsonValue JsonBody;
     NFormats::TJsonNumberTokens JsonNumbers;
     bool JsonParsed = false;
@@ -65,7 +75,7 @@ private:
     ui64 WriteTxId = 0;
 
     mutable TMaybe<TOwnedCellVec> Key;
-    std::shared_ptr<NKikimrTxDataShard::TEvApplyReplicationChanges_TChange> InteroperableRow;
+    std::unique_ptr<NKikimrTxDataShard::TEvApplyReplicationChanges_TChange> InteroperableRow;
 
 }; // TChangeRecord
 
@@ -78,7 +88,7 @@ public:
         return static_cast<TSelf&>(*this);
     }
 
-    TSelf& WithStreamFormat(Ydb::Table::ChangefeedFormat::Format format) {
+    TSelf& WithStreamFormat(Ydb::Table::ChangefeedFormat_Format format) {
         GetRecord()->StreamFormat = format;
         return static_cast<TSelf&>(*this);
     }

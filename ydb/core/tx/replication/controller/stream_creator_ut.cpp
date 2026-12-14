@@ -667,8 +667,10 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             const auto result = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateStreamResult>(env.GetSender());
             UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Status.GetIssues().ToString());
             UNIT_ASSERT(!result->Get()->SchemaChanges);
-            UNIT_ASSERT_VALUES_EQUAL(result->Get()->StreamFormat, Interoperable
-                ? Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON : Ydb::Table::ChangefeedFormat::FORMAT_JSON);
+            const auto expected = Interoperable
+                ? Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON
+                : Ydb::Table::ChangefeedFormat::FORMAT_JSON;
+            UNIT_ASSERT(result->Get()->StreamFormat == expected);
         }
     }
 

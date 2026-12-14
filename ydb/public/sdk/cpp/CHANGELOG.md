@@ -1,3 +1,5 @@
+* Added `EChangefeedFormat::InteroperableJson` to create and describe changefeeds in the `INTEROPERABLE_JSON` format.
+
 * Added draft `TBridgeClient::SetBackupCredentials()` to install or rotate the S3 keys for a backup pile.
 
 ## v3.30.0

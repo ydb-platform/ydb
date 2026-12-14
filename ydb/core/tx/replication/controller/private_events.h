@@ -124,9 +124,10 @@ struct TEvPrivate {
     };
 
     struct TEvCreateStreamResult: public TGenericYdbProxyResult<TEvCreateStreamResult, EvCreateStreamResult> {
-        using TBase::TBase;
+        explicit TEvCreateStreamResult(ui64 rid, ui64 tid, NYdb::TStatus&& status);
+
         bool SchemaChanges = false;
-        Ydb::Table::ChangefeedFormat::Format StreamFormat = Ydb::Table::ChangefeedFormat::FORMAT_JSON;
+        Ydb::Table::ChangefeedFormat_Format StreamFormat;
     };
 
     struct TEvDropStreamResult: public TGenericYdbProxyResult<TEvDropStreamResult, EvDropStreamResult> {

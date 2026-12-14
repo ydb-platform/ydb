@@ -107,7 +107,7 @@ private:
                 return TStringBuilder() << "Changefeed " << feedId << " is no longer ready";
             }
             if (!IsYdbJsonChangefeedFormat(feed->Format)) {
-                return TStringBuilder() << "Changefeed " << feedId << " no longer uses JSON format";
+                return TStringBuilder() << "Changefeed " << feedId << " must use JSON or INTEROPERABLE_JSON for checksum publication";
             }
         }
         return {};

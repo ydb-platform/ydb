@@ -531,6 +531,12 @@ void TController::CloseSession(ui32 nodeId, const TActorContext& ctx) {
     }
 }
 
+static bool CanReadStream(const TSessionInfo& session, const TReplication::ITarget& target) {
+    // Older services ignore the stream format in the worker command and always decode JSON.
+    return target.GetStreamFormat() != Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON
+        || session.SupportsInteroperableJson;
+}
+
 void TController::Handle(TEvService::TEvStatus::TPtr& ev, const TActorContext& ctx) {
     YDB_LOG_TRACE_CTX(ctx, "Handle",
         {"ev", ev->Get()->ToString()});
@@ -543,11 +549,13 @@ void TController::Handle(TEvService::TEvStatus::TPtr& ev, const TActorContext& c
     auto& session = Sessions[nodeId];
     session.SetReady();
     session.SupportsSourceOffsets = ev->Get()->Record.GetSupportsSourceOffsets();
+    session.SupportsInteroperableJson = ev->Get()->Record.GetSupportsInteroperableJson();
 
     for (const auto& protoId : ev->Get()->Record.GetWorkers()) {
         const auto id = TWorkerId::Parse(protoId);
         // Storage rollback requires restarting destination processes.
         if (!IsValidWorker(id)
+            || !CanReadStream(session, *FindTarget(id))
             || (ProcessedSourceOffsets.contains(id) && !session.SupportsSourceOffsets))
         {
             StopQueue.emplace(id, nodeId);
@@ -954,12 +962,13 @@ void TController::ProcessBootQueue(const TActorContext&) {
         }
 
         const auto nodeId = NodesManager.GetRandomNode(tenant);
-        if (!Sessions.contains(nodeId) || !Sessions[nodeId].IsReady()) {
+        const auto* session = Sessions.FindPtr(nodeId);
+        if (!session || !session->IsReady() || !CanReadStream(*session, *target)) {
             ++iter;
             continue;
         }
 
-        if (TracksSourceOffsets(id) && ProcessedSourceOffsets.contains(id) && !Sessions[nodeId].SupportsSourceOffsets) {
+        if (TracksSourceOffsets(id) && ProcessedSourceOffsets.contains(id) && !session->SupportsSourceOffsets) {
             ++iter;
             continue;
         }

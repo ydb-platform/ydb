@@ -43,6 +43,30 @@ Y_UNIT_TEST_SUITE(LocalTableWriter) {
         }));
     }
 
+    Y_UNIT_TEST(InvalidInteroperableDateStopsWriter) {
+        TEnv env;
+        env.CreateTable("/Root", *MakeTableDescription(TTestTableDescription{
+            .Name = "Table",
+            .KeyColumns = {"key"},
+            .Columns = {
+                {.Name = "key", .Type = "Uint32"},
+                {.Name = "value", .Type = "Date"},
+            },
+        }));
+
+        NKikimrReplication::TLocalTableWriterSettings settings;
+        settings.SetStreamFormat(Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON);
+        const auto writer = env.GetRuntime().Register(CreateLocalTableWriter(
+            "/Root", env.GetPathId("/Root/Table"), EWriteMode::Simple, &settings));
+        env.Send<TEvWorker::TEvHandshake>(writer, new TEvWorker::TEvHandshake());
+
+        const auto gone = env.Send<TEvWorker::TEvGone>(writer, new TEvWorker::TEvData(0, "TestSource", {
+            TRecord(1, R"({"key":[1],"update":{"value":"2149-06-07"}})"),
+        }));
+        UNIT_ASSERT(gone->Get()->Status == TEvWorker::TEvGone::SCHEME_ERROR);
+        UNIT_ASSERT_STRING_CONTAINS(gone->Get()->ErrorDescription, "Malformed CDC record: invalid value for column value");
+    }
+
     Y_UNIT_TEST(DuplicateSchemaReleaseAfterRefresh) {
         TEnv env;
 

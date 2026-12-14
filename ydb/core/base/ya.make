@@ -23,6 +23,8 @@ SRCS(
     bridge.cpp
     bridge.h
     bridge_failover_on_startup.h
+    changefeed.cpp
+    changefeed.h
     channel_profiles.h
     counters.cpp
     counters.h

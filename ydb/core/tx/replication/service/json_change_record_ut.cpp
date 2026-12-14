@@ -15,6 +15,7 @@
 #include <ydb/library/testlib/helpers.h>
 #include <ydb/public/api/protos/ydb_issue_message.pb.h>
 #include <ydb/public/api/protos/ydb_status_codes.pb.h>
+#include <ydb/public/api/protos/ydb_table.pb.h>
 
 #include <yql/essentials/minikql/dom/node.h>
 #include <ydb/public/api/protos/ydb_value.pb.h>
@@ -165,96 +166,113 @@ void CheckFloatingPointRoundTrip(bool reset) {
     }
 }
 
-void CheckInteroperableJsonCell(NScheme::TTypeInfo type, TCell cell, const NJson::TJsonValue& expected,
-                               std::optional<TCell> restored = {}) {
-    const NScheme::TTypeInfo keyType(NScheme::NTypeIds::Uint64);
-    THolder<NDataShard::IChangeRecordSerializer> serializer(NDataShard::CreateChangeRecordSerializer({
-        .StreamFormat = NKikimrSchemeOp::ECdcStreamFormatInteroperableJson,
-        .StreamMode = NKikimrSchemeOp::ECdcStreamModeUpdate,
-        .VirtualTimestamps = true,
-    }));
+struct TInteroperableMessage {
+    TString PartitionKey;
+    TString Body;
+    NJson::TJsonValue Json;
+};
 
-    auto schema = MakeIntrusive<NDataShard::TUserTable>();
+NKikimrChangeExchange::TDataChange MakeRowChange(TCell cell, bool reset = false) {
+    NKikimrChangeExchange::TDataChange change;
+    change.MutableKey()->AddTags(1);
+    change.MutableKey()->SetData(TSerializedCellVec::Serialize({TCell::Make(Max<ui64>())}));
+    auto* values = reset ? change.MutableReset() : change.MutableUpsert();
+    values->AddTags(2);
+    values->SetData(TSerializedCellVec::Serialize({cell}));
+    return change;
+}
+
+TInteroperableMessage SerializeInteroperableRow(NScheme::TTypeInfo type, const NKikimrChangeExchange::TDataChange& change) {
+    const NScheme::TTypeInfo keyType(NScheme::NTypeIds::Uint64);
     const TPathId streamId(1, 2);
+    auto schema = MakeIntrusive<NDataShard::TUserTable>();
     schema->CdcStreams[streamId].Format = NKikimrSchemeOp::ECdcStreamFormatInteroperableJson;
     schema->KeyColumnIds = {1};
     schema->KeyColumnTypes = {keyType};
     schema->Columns.emplace(1, NDataShard::TUserTable::TUserColumn(keyType, "", "id", true));
     schema->Columns.emplace(2, NDataShard::TUserTable::TUserColumn(type, "", "v"));
-    const auto key = TCell::Make(Max<ui64>());
 
+    auto record = NDataShard::TChangeRecordBuilder(NDataShard::TChangeRecord::EKind::CdcDataChange)
+        .WithOrder(1)
+        .WithStep(42)
+        .WithTxId(Max<ui64>())
+        .WithPathId(streamId)
+        .WithSchema(schema)
+        .WithBody(change.SerializeAsString())
+        .Build();
+    THolder<NDataShard::IChangeRecordSerializer> serializer(NDataShard::CreateChangeRecordSerializer({
+        .StreamFormat = NKikimrSchemeOp::ECdcStreamFormatInteroperableJson,
+        .StreamMode = NKikimrSchemeOp::ECdcStreamModeUpdate,
+        .VirtualTimestamps = true,
+    }));
+    NKikimrClient::TPersQueuePartitionRequest::TCmdWrite cmd;
+    serializer->Serialize(cmd, *record);
+    NKikimrPQClient::TDataChunk chunk;
+    UNIT_ASSERT(chunk.ParseFromString(cmd.GetData()));
+
+    TInteroperableMessage message;
+    message.PartitionKey = cmd.GetPartitionKey();
+    message.Body = chunk.GetData();
+    NJson::TParserCallbacks parser(message.Json);
+    UNIT_ASSERT_C(NFormats::ReadJsonWithFullPrecision(message.Body, parser), message.Body);
+    return message;
+}
+
+TIntrusivePtr<TChangeRecord> ReadInteroperableRow(NScheme::TTypeInfo type, const TString& body) {
+    auto schema = MakeIntrusive<TLightweightSchema>();
+    schema->KeyColumns = {NScheme::NTypeIds::Uint64};
+    schema->ValueColumns["v"] = {2, type};
+    return TChangeRecordBuilder()
+        .WithStreamFormat(Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON)
+        .WithSchema(schema)
+        .WithBody(body)
+        .Build();
+}
+
+void CheckColumn(const TInteroperableMessage& message, TStringBuf section, const NJson::TJsonValue& expected) {
+    const auto& values = message.Json[section];
+    UNIT_ASSERT_C(values.Has("v") && values["v"] == expected,
+        "Expected " << section << ".v = " << NJson::WriteJson(expected) << " in " << message.Body);
+}
+
+void CheckRestoredDocument(const TString& data, const TString& expected) {
+    const TSerializedCellVec cells(data);
+    UNIT_ASSERT_VALUES_EQUAL(cells.GetCells().size(), 1);
+    const auto bytes = cells.GetCells()[0].AsBuf();
+    UNIT_ASSERT(NBinaryJson::IsValidBinaryJson(bytes));
+    auto config = NFormats::DefaultJsonWriterConfig();
+    config.FloatToStringMode = PREC_AUTO_KEEP_FLOAT;
+    UNIT_ASSERT_VALUES_EQUAL(NBinaryJson::SerializeToJson(bytes, config), expected);
+}
+
+void CheckInteroperableJsonCell(NScheme::TTypeInfo type, TCell cell, const NJson::TJsonValue& expected,
+                               std::optional<TCell> restored = {}) {
     for (bool reset : {false, true}) {
-        NKikimrChangeExchange::TDataChange body;
-        body.MutableKey()->AddTags(1);
-        body.MutableKey()->SetData(TSerializedCellVec::Serialize({key}));
-        auto* values = reset ? body.MutableReset() : body.MutableUpsert();
-        values->AddTags(2);
-        values->SetData(TSerializedCellVec::Serialize({cell}));
-        auto src = NDataShard::TChangeRecordBuilder(NDataShard::TChangeRecord::EKind::CdcDataChange)
-            .WithOrder(1).WithStep(42).WithTxId(Max<ui64>()).WithPathId(streamId)
-            .WithSchema(schema).WithBody(body.SerializeAsString()).Build();
-        NKikimrClient::TPersQueuePartitionRequest::TCmdWrite cmd;
-        serializer->Serialize(cmd, *src);
-        UNIT_ASSERT_VALUES_EQUAL(cmd.GetPartitionKey(), MD5::Calc("[18446744073709551615]"));
-        NKikimrPQClient::TDataChunk chunk;
-        UNIT_ASSERT(chunk.ParseFromString(cmd.GetData()));
-        NJson::TJsonValue json;
-        NJson::TParserCallbacks parser(json);
-        UNIT_ASSERT_C(NFormats::ReadJsonWithFullPrecision(chunk.GetData(), parser), chunk.GetData());
-        UNIT_ASSERT(!json.Has("format"));
-        UNIT_ASSERT_VALUES_EQUAL(json["ts"][0].GetStringSafe(), "42");
-        UNIT_ASSERT_VALUES_EQUAL(json["ts"][1].GetStringSafe(), "18446744073709551615");
-        UNIT_ASSERT_VALUES_EQUAL(json["key"][0].GetStringSafe(), "18446744073709551615");
-        const auto* value = json.GetValueByPath(reset ? "reset.v" : "update.v");
-        UNIT_ASSERT_C(value && *value == expected, "type id " << type.GetTypeId() << ", record " << chunk.GetData());
+        auto change = MakeRowChange(cell, reset);
+        const auto message = SerializeInteroperableRow(type, change);
+        CheckColumn(message, reset ? "reset" : "update", expected);
 
-        if (expected.GetType() == NJson::JSON_DOUBLE && expected.GetDouble() == 0.1) {
-            UNIT_ASSERT_STRING_CONTAINS(chunk.GetData(), R"("v":0.10000000000000001)");
-        }
-
-        auto dstSchema = MakeIntrusive<TLightweightSchema>();
-        dstSchema->KeyColumns = {keyType};
-        dstSchema->ValueColumns["v"] = {2, type};
-        auto dst = TChangeRecordBuilder().WithStreamFormat(Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON)
-            .WithSchema(dstSchema).WithBody(chunk.GetData()).Build();
+        const auto row = ReadInteroperableRow(type, message.Body);
         TString error;
-        UNIT_ASSERT_C(dst->IsValidJson(error), error << " in " << chunk.GetData());
-        UNIT_ASSERT_VALUES_EQUAL(dst->GetStep(), 42);
-        UNIT_ASSERT_VALUES_EQUAL(dst->GetTxId(), Max<ui64>());
-        UNIT_ASSERT_VALUES_EQUAL(dst->GetKey()[0].AsBuf(), key.AsBuf());
+        UNIT_ASSERT_C(row->IsValidJson(error), error << " in " << message.Body);
         NKikimrTxDataShard::TEvApplyReplicationChanges::TChange applied;
         TMemoryPool pool(256);
-        dst->Serialize(applied, pool);
-        UNIT_ASSERT_VALUES_EQUAL(applied.GetKey(), body.GetKey().GetData());
+        row->Serialize(applied, pool);
         const auto& updates = reset ? applied.GetReset() : applied.GetUpsert();
         UNIT_ASSERT_VALUES_EQUAL(updates.TagsSize(), 1);
         UNIT_ASSERT_VALUES_EQUAL(updates.GetTags(0), 2);
         if (type.GetTypeId() == NScheme::NTypeIds::JsonDocument && !cell.IsNull()) {
-            TSerializedCellVec cells;
-            UNIT_ASSERT(TSerializedCellVec::TryParse(updates.GetData(), cells));
-            UNIT_ASSERT_VALUES_EQUAL(cells.GetCells().size(), 1);
-            const auto bytes = cells.GetCells()[0].AsBuf();
-            UNIT_ASSERT(NBinaryJson::IsValidBinaryJson(bytes));
-            auto config = NFormats::DefaultJsonWriterConfig();
-            config.FloatToStringMode = PREC_AUTO_KEEP_FLOAT;
-            UNIT_ASSERT_VALUES_EQUAL(NBinaryJson::SerializeToJson(bytes, config), expected.GetStringSafe());
+            CheckRestoredDocument(updates.GetData(), expected.GetStringSafe());
         } else {
-            UNIT_ASSERT_VALUES_EQUAL_C(updates.GetData(), TSerializedCellVec::Serialize({restored.value_or(cell)}), chunk.GetData());
+            UNIT_ASSERT_VALUES_EQUAL_C(updates.GetData(), TSerializedCellVec::Serialize({restored.value_or(cell)}), message.Body);
         }
 
-        *body.MutableOldImage() = *values;
-        *body.MutableNewImage() = *values;
-        auto images = NDataShard::TChangeRecordBuilder(NDataShard::TChangeRecord::EKind::CdcDataChange)
-            .WithOrder(2).WithPathId(streamId).WithSchema(schema).WithBody(body.SerializeAsString()).Build();
-        serializer->Serialize(cmd, *images);
-        UNIT_ASSERT(chunk.ParseFromString(cmd.GetData()));
-        NJson::TJsonValue imageJson;
-        NJson::TParserCallbacks imageParser(imageJson);
-        UNIT_ASSERT(NFormats::ReadJsonWithFullPrecision(chunk.GetData(), imageParser));
-        for (const auto path : {"oldImage.v", "newImage.v"}) {
-            const auto* imageValue = imageJson.GetValueByPath(path);
-            UNIT_ASSERT_C(imageValue && *imageValue == expected, "type id " << type.GetTypeId() << ", record " << chunk.GetData());
-        }
+        const auto& values = reset ? change.GetReset() : change.GetUpsert();
+        *change.MutableOldImage() = values;
+        *change.MutableNewImage() = values;
+        const auto images = SerializeInteroperableRow(type, change);
+        CheckColumn(images, "oldImage", expected);
+        CheckColumn(images, "newImage", expected);
     }
 }
 
@@ -340,6 +358,68 @@ void CheckInteroperableSchemeType(NScheme::TTypeId id) {
 } // namespace
 
 Y_UNIT_TEST_SUITE(JsonChangeRecord) {
+    Y_UNIT_TEST(InteroperableJsonKeyAndTimestamps) {
+        const NScheme::TTypeInfo type(NScheme::NTypeIds::Uint32);
+        const auto change = MakeRowChange(TCell::Make(ui32(1)));
+        const auto message = SerializeInteroperableRow(type, change);
+        UNIT_ASSERT(!message.Json.Has("format"));
+        UNIT_ASSERT_VALUES_EQUAL(message.Json["key"][0].GetStringSafe(), "18446744073709551615");
+        UNIT_ASSERT_VALUES_EQUAL(message.Json["ts"][0].GetStringSafe(), "42");
+        UNIT_ASSERT_VALUES_EQUAL(message.Json["ts"][1].GetStringSafe(), "18446744073709551615");
+        // Routing still uses the original JSON representation of the key.
+        UNIT_ASSERT_VALUES_EQUAL(message.PartitionKey, MD5::Calc("[18446744073709551615]"));
+
+        const auto row = ReadInteroperableRow(type, message.Body);
+        TString error;
+        UNIT_ASSERT_C(row->IsValidJson(error), error);
+        UNIT_ASSERT_VALUES_EQUAL(row->GetStep(), 42);
+        UNIT_ASSERT_VALUES_EQUAL(row->GetTxId(), Max<ui64>());
+        UNIT_ASSERT_VALUES_EQUAL(row->GetKey()[0].AsValue<ui64>(), Max<ui64>());
+        NKikimrTxDataShard::TEvApplyReplicationChanges::TChange applied;
+        TMemoryPool pool(256);
+        row->Serialize(applied, pool);
+        UNIT_ASSERT_VALUES_EQUAL(applied.GetKey(), change.GetKey().GetData());
+    }
+
+    Y_UNIT_TEST(InteroperableJsonDoublePrecision) {
+        const auto message = SerializeInteroperableRow(NScheme::NTypeIds::Double, MakeRowChange(TCell::Make(0.1)));
+        UNIT_ASSERT_STRING_CONTAINS(message.Body, R"("v":0.10000000000000001)");
+    }
+
+    Y_UNIT_TEST(InteroperableJsonDateTimeBounds) {
+        using namespace NScheme::NTypeIds;
+        CheckInteroperableJsonCell(Date, TCell::Make(ui16(NUdf::MAX_DATE - 1)), "2105-12-31");
+        CheckInteroperableJsonCell(Datetime, TCell::Make(ui32(NUdf::MAX_DATETIME - 1)), "2105-12-31T23:59:59.000000Z");
+        CheckInteroperableJsonCell(Timestamp, TCell::Make(ui64(NUdf::MAX_TIMESTAMP - 1)), "2105-12-31T23:59:59.999999Z");
+
+        const std::pair<NScheme::TTypeId, TStringBuf> invalid[] = {
+            {Date, "2106-01-01"},
+            {Date, "2149-06-07"}, // 2^16 days since the epoch
+            {Datetime, "2106-01-01T00:00:00Z"},
+            {Datetime, "2106-02-07T06:28:16Z"}, // 2^32 seconds since the epoch
+            {Timestamp, "2106-01-01T00:00:00.000000Z"},
+            {Date, "2023-02-29"},
+            {Date, "2024-03-00"},
+            {Date, "1970-01-01T12:00:00Z"},
+            {Datetime, "1970-01-01T00:00:00.000001Z"},
+            {Timestamp, "invalid"},
+        };
+        for (const auto& [type, text] : invalid) {
+            const auto row = ReadInteroperableRow(type, TStringBuilder()
+                << R"({"key":["42"],"update":{"v":")" << text << R"("}})");
+            TString error;
+            UNIT_ASSERT_C(!row->IsValidJson(error), text);
+            UNIT_ASSERT_STRING_CONTAINS(error, "invalid value for column v");
+        }
+    }
+
+    Y_UNIT_TEST(InteroperableJsonRejectsEmptyYson) {
+        const auto row = ReadInteroperableRow(NScheme::NTypeIds::Yson, R"({"key":["42"],"update":{"v":""}})");
+        TString error;
+        UNIT_ASSERT(!row->IsValidJson(error));
+        UNIT_ASSERT_STRING_CONTAINS(error, "invalid value for column v");
+    }
+
     Y_UNIT_TEST(InteroperableJsonCellRoundTrip, Ydb::Type::PrimitiveTypeId) {
         const auto type = Arg<0>();
         const auto check = [type](TCell cell, const NJson::TJsonValue& expected, std::optional<TCell> restored = {}) {
@@ -512,28 +592,35 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
     Y_UNIT_TEST(InvalidInteroperableRecord) {
         auto schema = MakeIntrusive<TLightweightSchema>();
         schema->KeyColumns = {NScheme::NTypeIds::Uint64};
-        schema->ValueColumns["v"] = {2, NScheme::TTypeInfo(NScheme::NTypeIds::JsonDocument)};
-        schema->ValueColumns["n"] = {3, NScheme::TTypeInfo(NScheme::NTypeIds::Uint8)};
-        schema->ValueColumns["p"] = {4, NScheme::TTypeInfo(NPg::TypeDescFromPgTypeName("pgint4"))};
-        for (const auto* json : {
-            R"({"key":["42"],"update":{"p":42}})",
-            R"({"key":["42"],"update":{"p":"invalid"}})",
-            R"({"key":["42"],"update":{"n":256}})",
-            R"({"key":["42"],"reset":{},"erase":{}})",
-            R"({"key":[1],"erase":{}})",
-            R"({"key":["18446744073709551616"],"erase":{}})",
-            R"({"key":[],"erase":{}})",
-            R"({"key":["42"],"erase":{},"yson":{}})",
-            R"({"key":["42"],"update":{"v":{"base64":"!"}}})",
-            R"({"key":["42"],"update":{"v":{"base64":"YQ=="}}})",
-            R"({"key":["42"],"update":{"v":"!"}})",
-            R"({"key":["42"],"update":{"v":"YQ=="}})",
-            R"({"key":["42"],"update":{"unknown":"1"}})",
-        }) {
+        schema->ValueColumns["doc"] = {2, NScheme::TTypeInfo(NScheme::NTypeIds::JsonDocument)};
+        schema->ValueColumns["byte"] = {3, NScheme::TTypeInfo(NScheme::NTypeIds::Uint8)};
+        schema->ValueColumns["pg"] = {4, NScheme::TTypeInfo(NPg::TypeDescFromPgTypeName("pgint4"))};
+
+        const std::pair<TStringBuf, TStringBuf> cases[] = {
+            {R"({"key":["42"],"update":{"pg":42}})", "invalid value for column pg"},
+            {R"({"key":["42"],"update":{"pg":"invalid"}})", "invalid value for column pg"},
+            {R"({"key":["42"],"update":{"byte":256}})", "invalid value for column byte"},
+            {R"({"key":["42"],"reset":{},"erase":{}})", "expected exactly one row operation"},
+            {R"({"key":["42"],"erase":{"doc":1}})", "expected an empty object for erase"},
+            {R"({"key":[1],"erase":{}})", "invalid key component 0"},
+            {R"({"key":["18446744073709551616"],"erase":{}})", "invalid key component 0"},
+            {R"({"key":[],"erase":{}})", "key does not match the primary key schema"},
+            {R"({"key":["42"],"erase":{},"yson":{}})", "unexpected YSON metadata"},
+            {R"({"key":["42"],"update":{"doc":{"base64":"!"}}})", "invalid value for column doc"},
+            {R"({"key":["42"],"update":{"doc":{"base64":"YQ=="}}})", "invalid value for column doc"},
+            {R"({"key":["42"],"update":{"doc":"!"}})", "invalid value for column doc"},
+            {R"({"key":["42"],"update":{"doc":"YQ=="}})", "invalid value for column doc"},
+            {R"({"key":["42"],"update":{"unknown":"1"}})", "unknown column unknown"},
+        };
+        for (const auto& [json, expectedError] : cases) {
+            const auto record = TChangeRecordBuilder()
+                .WithStreamFormat(Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON)
+                .WithBody(TString(json))
+                .WithSchema(schema)
+                .Build();
             TString error;
-            const auto record = TChangeRecordBuilder().WithStreamFormat(Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON)
-                .WithBody(TString(json)).WithSchema(schema).Build();
-            UNIT_ASSERT_C(!record->IsValidJson(error) && error, json);
+            UNIT_ASSERT_C(!record->IsValidJson(error), json);
+            UNIT_ASSERT_STRING_CONTAINS_C(error, expectedError, json);
         }
     }
 

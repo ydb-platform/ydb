@@ -327,6 +327,9 @@ class TController::TTxSchemaChangeReport: public TTxBase {
             const TActorContext& ctx)
     {
         auto it = Self->SchemaBarriers.find(key);
+        if (it != Self->SchemaBarriers.end()) {
+            CompleteWorkerPastBarrierRecord(id, it->second, db, ctx);
+        }
 
         // Keep the last completed data-plane barrier for idempotent retries;
         // replace it only when every worker has finished and a newer schema
@@ -383,6 +386,30 @@ class TController::TTxSchemaChangeReport: public TTxBase {
         }
 
         return &it->second;
+    }
+
+    void CompleteWorkerPastBarrierRecord(
+            const TWorkerId& id,
+            TSchemaBarrier& barrier,
+            NIceDb::TNiceDb& db,
+            const TActorContext& ctx)
+    {
+        const auto& record = Event->Get()->Record;
+        const auto offset = barrier.WorkerOffsets.find(id);
+        if (barrier.Phase != ESchemaBarrierPhase::Applied || offset == barrier.WorkerOffsets.end()
+            || barrier.AppliedWorkers.contains(id) || barrier.CompletedWorkers.contains(id)
+            || record.GetOffset() <= offset->second
+            || CompareSchemaChanges(record.GetSchema(), barrier.Schema) != ESchemaChangeRelation::Newer)
+        {
+            return;
+        }
+
+        YDB_LOG_NOTICE_CTX(ctx, "Complete schema barrier worker that read past its barrier record",
+            {"worker", id});
+        barrier.CompletedWorkers.insert(id);
+        db.Table<Schema::SchemaBarrierWorkers>()
+            .Key(id.ReplicationId(), id.TargetId(), id.WorkerId())
+            .Update(NIceDb::TUpdate<Schema::SchemaBarrierWorkers::Completed>(true));
     }
 
     void AddWorkerToReadyBarrier(

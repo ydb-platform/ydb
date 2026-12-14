@@ -5898,6 +5898,39 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         UNIT_ASSERT(applied->Get()->Record.GetApplied());
     }
 
+    Y_UNIT_TEST(ShouldReplaceBarrierWhenJoinedChildReportsNewerSchemaPastItsBarrierRecord) {
+        // given
+        TEnv env;
+        const auto info = StartReplication(env);
+        const auto controllerId = info.ControllerId;
+        auto& runtime = env.GetRuntime();
+        const auto run = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT(run);
+        const auto parent = TWorkerId::Parse(run->Get()->Record.GetWorker());
+        AttachWorkers(env, controllerId, {parent});
+        const auto schema = MakeSchemaChange();
+        env.SendAsync(controllerId, MakeSchemaChangeReport(parent, schema));
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender(), TDuration::Seconds(30)));
+        CompleteSchemaChange(env, controllerId, parent, schema);
+        const auto children = EndWithChildren(env, controllerId, parent);
+        AttachWorkers(env, controllerId, {children[0], children[1]});
+        auto* observed = MakeSchemaChangeReport(children[0], schema);
+        observed->Record.SetOffset(7);
+        env.SendAsync(controllerId, observed);
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender(), TDuration::Seconds(30)));
+        UNIT_ASSERT(!HasSchemaBarrierWorker(env, controllerId, children[1]));
+        auto* newer = MakeSchemaChangeReport(children[0], MakeSchemaChange(200, 20, 3));
+        newer->Record.SetOffset(9);
+
+        // when
+        env.SendAsync(controllerId, newer);
+
+        // then
+        UNIT_ASSERT_C(WaitFor([&] {
+            return HasSchemaBarrierWorker(env, controllerId, children[1]);
+        }), "A newer schema stayed deferred behind a barrier record the child had already read past");
+    }
+
     Y_UNIT_TEST(ShouldCollectRecoveredBarrierWhenChildDataEndIsReplayedFirst) {
         // given
         TEnv env;

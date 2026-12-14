@@ -544,6 +544,8 @@ common:
     to: /concepts/query_execution/federated_query/$1
 
 ru:
+  - from: /concepts/streaming-query(?:[.]html|[.]md)?/?$
+    to: /concepts/streaming-query/streaming-query
   - from: /getting_started/ansible(?:[.]html|[.]md)?/?$
     to: /devops/deployment-options/ansible/initial-deployment/index
   - from: /devops/ansible/initial-deployment(?:[.]html|[.]md)?/?$
@@ -592,6 +594,8 @@ ru:
     to: /devops/concepts/node-authorization.md
 
 en:
+  - from: /concepts/streaming-query(?:[.]html|[.]md)?/?$
+    to: /concepts/streaming-query/streaming-query
   - from: /getting_started/ansible(?:[.]html|[.]md)?/?$
     to: /devops/deployment-options/ansible/initial-deployment/index
   - from: /devops/ansible/initial-deployment(?:[.]html|[.]md)?/?$

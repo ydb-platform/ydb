@@ -1,3 +1,4 @@
+#include "dst_scheme_tx_actor.h"
 #include "logging.h"
 #include "private_events.h"
 #include "target_discoverer.h"
@@ -31,8 +32,6 @@
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
 namespace NKikimr::NReplication::NController {
-
-namespace TEvSchemeShard = NSchemeShard::TEvSchemeShard;
 
 TVector<TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry> ExpandTableTargets(const TString& srcPath,
     const TString& dstPath, const NYdb::NTable::TTableDescription& desc)
@@ -105,7 +104,9 @@ TVector<TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry> ExpandTableTargets(con
     return result;
 }
 
-class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
+class TTargetDiscoverer: public TDstSchemeTxActor<TTargetDiscoverer> {
+    friend class TDstSchemeTxActor<TTargetDiscoverer>;
+
     void DescribePath(ui32 idx) {
         Y_ABORT_UNLESS(idx < Paths.size());
         Send(YdbProxy, new TEvYdbProxy::TEvDescribePathRequest(Paths.at(idx).first, {}), 0, idx);
@@ -235,6 +236,9 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
                 EraseIf(streams, [](const auto& stream) {
                     return !TTargetCdcTopic::IsUserStream(stream);
                 });
+                if (!streams.empty() && IsSwitchover(Config)) {
+                    return RejectTarget(*it, "SWITCHOVER cannot attach an existing user changefeed");
+                }
             }
 
             std::move(targets.begin(), targets.end(), std::back_inserter(ToAdd));
@@ -352,9 +356,9 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
             return;
         }
 
-        if (Failed.empty() && !Paths.empty() && CdcOwner && AllowsTopicMirroring()) {
-            Become(&TThis::StateRegisterChangefeeds);
-            return AllocateRegistrationTx();
+        const bool registerChangefeeds = CdcOwner && AllowsTopicMirroring() && !IsSwitchover(Config);
+        if (Failed.empty() && !Paths.empty() && registerChangefeeds) {
+            return AllocateTxId();
         }
         Reply();
     }
@@ -369,14 +373,8 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
         PassAway();
     }
 
-    void AllocateRegistrationTx() {
-        Send(MakeTxProxyID(), new TEvTxUserProxy::TEvAllocateTxId);
-    }
-
-    void RegisterChangefeeds(TEvTxUserProxy::TEvAllocateTxIdResult::TPtr& ev) {
-        RegistrationTxId = ev->Get()->TxId;
-        auto request = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(RegistrationTxId, CdcOwner.OwnerId);
-        auto& tx = *request->Record.AddTransaction();
+    void OnTxIdAllocated() {
+        NKikimrSchemeOp::TModifyScheme tx;
         tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterReplication);
         tx.SetInternal(true);
         auto& alter = *tx.MutableAlterReplication();
@@ -384,22 +382,15 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
         alter.SetManagesChangefeeds(AnyOf(ToAdd, [](const auto& target) { return !target.CdcStreams.empty(); }));
         alter.SetChangefeedDiscoveryRevision(DiscoveryRevision);
 
-        PipeCache = ev->Get()->Services.LeaderPipeCache;
-        Send(PipeCache, new TEvPipeCache::TEvForward(request.Release(), CdcOwner.OwnerId));
+        ExecuteSchemeTx(tx);
     }
 
-    void HandleRegistration(TEvSchemeShard::TEvModifySchemeTransactionResult::TPtr& ev) {
-        const auto& record = ev->Get()->Record;
-        if (record.GetTxId() != RegistrationTxId) {
-            return;
-        }
+    void OnSchemeTxResult(const NKikimrScheme::TEvModifySchemeTransactionResult& record) {
         switch (record.GetStatus()) {
         case NKikimrScheme::StatusSuccess:
             return Reply();
         case NKikimrScheme::StatusAccepted:
-            Send(PipeCache, new TEvPipeCache::TEvForward(
-                new TEvSchemeShard::TEvNotifyTxCompletion(RegistrationTxId), CdcOwner.OwnerId));
-            return;
+            return SubscribeTx(TxId);
         case NKikimrScheme::StatusMultipleModifications:
         case NKikimrScheme::StatusNotAvailable:
         case NKikimrScheme::StatusResourceExhausted:
@@ -412,25 +403,23 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
         }
     }
 
-    void RegistrationComplete(TEvSchemeShard::TEvNotifyTxCompletionResult::TPtr& ev) {
-        if (RegistrationTxId && ev->Get()->Record.GetTxId() == RegistrationTxId) {
-            Reply();
-        }
+    void OnSchemeTxComplete() {
+        Reply();
     }
 
     void RetryRegistration() {
-        if (std::exchange(RegistrationTxId, 0)) {
+        if (std::exchange(TxId, 0)) {
             Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup());
         }
     }
 
-    STATEFN(StateRegisterChangefeeds) {
+    void Handle(TEvents::TEvWakeup::TPtr&) {
+        AllocateTxId();
+    }
+
+    STATEFN(StateBase) {
         switch (ev->GetTypeRewrite()) {
-            hFunc(TEvTxUserProxy::TEvAllocateTxIdResult, RegisterChangefeeds);
-            hFunc(TEvSchemeShard::TEvModifySchemeTransactionResult, HandleRegistration);
-            hFunc(TEvSchemeShard::TEvNotifyTxCompletionResult, RegistrationComplete);
             sFunc(TEvPipeCache::TEvDeliveryProblem, RetryRegistration);
-            sFunc(TEvents::TEvWakeup, AllocateRegistrationTx);
             sFunc(TEvents::TEvPoison, PassAway);
         }
     }
@@ -559,6 +548,7 @@ public:
         , YdbProxy(proxy)
         , Config(config)
         , CdcOwner(cdcOwner)
+        , SchemeShardId(cdcOwner.OwnerId)
         , DiscoveryRevision(discoveryRevision)
         , LogPrefix(CreateActorLogPrefix("TargetDiscoverer", ReplicationId))
         , Backoff(5)
@@ -603,9 +593,9 @@ private:
     const TActorId YdbProxy;
     const NKikimrReplication::TReplicationConfig Config;
     const TPathId CdcOwner;
+    const ui64 SchemeShardId;
     const ui64 DiscoveryRevision;
-    TActorId PipeCache;
-    ui64 RegistrationTxId = 0;
+    const TString Owner;
     TVector<std::pair<TString, TString>> Paths;
     const NActors::NStructuredLog::TStructuredMessage LogPrefix;
 

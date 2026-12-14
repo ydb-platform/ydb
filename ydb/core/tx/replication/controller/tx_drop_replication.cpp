@@ -123,30 +123,23 @@ public:
                 NIceDb::TUpdate<Schema::Targets::WorkerSetComplete>(false));
 
             auto* child = TTargetCdcTopic::Cast(target);
-            const bool initializingCdc = child && child->GetCdc().HasSourceStream() && !target->GetDstPathId();
-            const bool admittedBirth = initializingCdc && child->GetCdc().HasInitialCreateTxId();
-            const bool finishBirth = admittedBirth && !record.GetCascade();
             const bool abandonSource = record.GetSourceCleanup() == NKikimrReplication::SOURCE_CLEANUP_POLICY_ABANDON;
-            const bool finishSourceCreate = initializingCdc && !admittedBirth && !abandonSource
-                && !target->GetStreamName().empty() && target->GetStreamState() == TReplication::EStreamState::Creating;
-            if (!finishSourceCreate && !(finishBirth && target->GetDstState() == TReplication::EDstState::Creating)) {
+            const bool initializingCdc = child && child->PrepareDropDuringCreation(record.GetCascade(), abandonSource, ctx);
+            if (!initializingCdc) {
                 target->Shutdown(ctx);
-            }
-
-            if (abandonSource || (initializingCdc && target->GetStreamName().empty())) {
-                target->SetStreamState(TReplication::EStreamState::Removed);
-            } else if (!finishSourceCreate) {
-                target->SetStreamState(TReplication::EStreamState::Removing);
+                target->SetStreamState(abandonSource ? TReplication::EStreamState::Removed : TReplication::EStreamState::Removing);
             }
             db.Table<Schema::SrcStreams>().Key(Replication->GetId(), tid).Update(
                 NIceDb::TUpdate<Schema::SrcStreams::State>(target->GetStreamState())
             );
 
             if (initializingCdc) {
-                // Direct DROP reconciles any admitted CREATE before releasing the child.
-                // CASCADE removes the owned table, which fences later child creation.
-                target->SetDstState(finishBirth ? TReplication::EDstState::Creating : TReplication::EDstState::Done);
-            } else if (!record.GetCascade() && child) {
+                db.Table<Schema::Targets>().Key(Replication->GetId(), tid).Update(
+                    NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()));
+                continue;
+            }
+
+            if (!record.GetCascade() && child) {
                 if (!child->PrepareDirectDrop()) {
                     continue;
                 }

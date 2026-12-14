@@ -316,14 +316,24 @@ public:
         CheckOffsets(3);
     }
 
-    void DropPreservesHistory() {
+    void DropPreservesHistory(bool pauseFirst) {
+        const TString topicPath = TString(DestinationFeed) + "/streamImpl";
+        if (pauseFirst) {
+            Scheme(Destination, "ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'PAUSED');");
+            WaitForState(NKikimrReplication::TReplicationState::kPaused);
+        }
+
+        const auto before = Destination.GetDescription(topicPath).GetPathDescription();
+        UNIT_ASSERT_VALUES_EQUAL(before.GetPersQueueGroup().GetPQTabletConfig().GetPartitionConfig().HasMirrorFrom(), !pauseFirst);
+
         Scheme(Destination, "DROP ASYNC REPLICATION `/Root/replication`;");
         const auto table = Destination.GetDescription("/Root/replica").GetPathDescription().GetTable();
         UNIT_ASSERT_VALUES_EQUAL(table.GetReplicationConfig().GetMode(),
             NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY);
         const auto feed = Destination.GetDescription(DestinationFeed).GetPathDescription().GetCdcStreamDescription();
         UNIT_ASSERT_VALUES_EQUAL(feed.GetState(), NKikimrSchemeOp::ECdcStreamStateDisabled);
-        const auto topic = Destination.GetDescription(TString(DestinationFeed) + "/streamImpl").GetPathDescription();
+        const auto topic = Destination.GetDescription(topicPath).GetPathDescription();
+        UNIT_ASSERT_GT(topic.GetSelf().GetPathVersion(), before.GetSelf().GetPathVersion());
         UNIT_ASSERT(!topic.GetPersQueueGroup().GetPQTabletConfig().GetPartitionConfig().HasMirrorFrom());
         CheckOffsets(2);
         const auto records = ReadTopic(Destination, DestinationFeed, 2, 0);
@@ -361,10 +371,10 @@ Y_UNIT_TEST_SUITE(CdcLiveMirroring) {
         test.ForceDonePreservesHistory();
     }
 
-    Y_UNIT_TEST(DropPreservesMirroredCdcHistoryAndConsumerOffsetInGlobal) {
+    Y_UNIT_TEST_TWIN(DropPreservesMirroredCdcHistoryAndConsumerOffsetInGlobal, PauseFirst) {
         TLiveCdcMirror test(CdcReplicationFlags(/* handoff */ true));
         test.InitialScanAndMirror(/* global */ true);
-        test.DropPreservesHistory();
+        test.DropPreservesHistory(PauseFirst);
     }
 }
 }

@@ -51,7 +51,7 @@ public:
         auto& config = *record.MutableConfig();
         const auto& flags = AppData(ctx)->FeatureFlags;
         const bool replicateChangefeeds = config.HasSpecific()
-            && config.GetInitialScan()
+            && (config.GetInitialScan() || IsSwitchover(config))
             && flags.GetEnableCdcReplication()
             && flags.GetEnableTopicReplication()
             && flags.GetEnableAsyncReplicationTableOwnership();

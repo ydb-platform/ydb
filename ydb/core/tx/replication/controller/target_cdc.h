@@ -40,7 +40,9 @@ public:
     bool FinishAfterDetach();
     bool ActivateOnDetach() const;
     bool PrepareForceDone(const TActorContext& ctx);
+    bool PrepareDropDuringCreation(bool cascade, bool abandonSource, const TActorContext& ctx);
     bool PrepareDirectDrop();
+    bool KeepCreateDuringAlter(const TActorContext& ctx);
     bool FinishAbsentStream(const TActorContext& ctx);
     bool OnDstAltered(const TActorContext& ctx);
     bool IsExpectedDstCreator(const TActorId& actor) const override;

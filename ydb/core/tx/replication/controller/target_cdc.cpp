@@ -108,6 +108,47 @@ bool TTargetCdcTopic::PrepareForceDone(const TActorContext& ctx) {
     return true;
 }
 
+bool TTargetCdcTopic::PrepareDropDuringCreation(bool cascade, bool abandonSource, const TActorContext& ctx) {
+    if (!Cdc->HasSourceStream() || GetDstPathId()) {
+        return false;
+    }
+
+    // Direct DROP reconciles an admitted CREATE. CASCADE removes the parent table.
+    const bool finishDestination = Cdc->HasInitialCreateTxId() && !cascade;
+    const bool removeSource = !abandonSource && !GetStreamName().empty();
+    const bool finishSource = removeSource && !Cdc->HasInitialCreateTxId() && GetStreamState() == EStreamState::Creating;
+    const bool creatingDestination = finishDestination && GetDstState() == EDstState::Creating;
+    if (!finishSource && !creatingDestination) {
+        Shutdown(ctx);
+    }
+
+    if (!finishSource) {
+        SetStreamState(removeSource ? EStreamState::Removing : EStreamState::Removed);
+    }
+    SetDstState(finishDestination ? EDstState::Creating : EDstState::Done);
+    return true;
+}
+
+bool TTargetCdcTopic::KeepCreateDuringAlter(const TActorContext& ctx) {
+    if (!Cdc->HasSourceStream() || GetDstPathId() || GetDstState() == EDstState::Done) {
+        return false;
+    }
+
+    const auto desired = GetReplication()->GetDesiredState();
+    const bool resuming = desired == TReplication::EState::Ready;
+    const bool finishing = desired == TReplication::EState::Done && Cdc->HasInitialCreateTxId();
+    const bool retrySource = resuming && GetStreamState() == EStreamState::Error;
+    const bool retryDestination = GetDstState() == EDstState::Error && (resuming || finishing);
+    if (retrySource || retryDestination) {
+        Shutdown(ctx);
+        SetDstState(EDstState::Creating);
+        if (retrySource) {
+            SetStreamState(EStreamState::Creating);
+        }
+    }
+    return true;
+}
+
 bool TTargetCdcTopic::PrepareDirectDrop() {
     if (Cdc->GetPhase() == TCdc::FINISHED) {
         return false;

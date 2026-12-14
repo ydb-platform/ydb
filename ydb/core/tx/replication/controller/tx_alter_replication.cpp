@@ -83,7 +83,7 @@ bool KeepCdcStateDuringAlter(TReplication& replication, TReplication::ITarget& t
 {
     const auto desiredState = replication.GetDesiredState();
     const auto dstState = target.GetDstState();
-    const auto* child = TTargetCdcTopic::Cast(&target);
+    auto* child = TTargetCdcTopic::Cast(&target);
     if (desiredState == TReplication::EState::Done && dstState == TReplication::EDstState::Done) {
         return child || !replication.GetCdcChildren(target.GetId()).empty();
     }
@@ -93,25 +93,16 @@ bool KeepCdcStateDuringAlter(TReplication& replication, TReplication::ITarget& t
         return true;
     }
 
-    if (!child || !child->GetCdc().HasSourceStream()) {
-        return false;
-    }
-    if (target.GetDstPathId() || dstState == TReplication::EDstState::Done) {
+    const auto streamState = target.GetStreamState();
+    if (!child || !child->KeepCreateDuringAlter(ctx)) {
         return false;
     }
 
-    const bool resuming = desiredState == TReplication::EState::Ready;
-    const bool finishingSavedCreate = desiredState == TReplication::EState::Done && child->GetCdc().HasInitialCreateTxId();
-    const bool retrySource = resuming && target.GetStreamState() == TReplication::EStreamState::Error;
-    const bool retryDestination = dstState == TReplication::EDstState::Error && (resuming || finishingSavedCreate);
-    if (retrySource || retryDestination) {
-        target.Shutdown(ctx);
-        target.SetDstState(TReplication::EDstState::Creating);
-        if (retrySource) {
-            target.SetStreamState(TReplication::EStreamState::Creating);
-            db.Table<TControllerSchema::SrcStreams>().Key(replication.GetId(), target.GetId()).Update(
-                NIceDb::TUpdate<TControllerSchema::SrcStreams::State>(target.GetStreamState()));
-        }
+    if (streamState != target.GetStreamState()) {
+        db.Table<TControllerSchema::SrcStreams>().Key(replication.GetId(), target.GetId()).Update(
+            NIceDb::TUpdate<TControllerSchema::SrcStreams::State>(target.GetStreamState()));
+    }
+    if (dstState != target.GetDstState()) {
         db.Table<TControllerSchema::Targets>().Key(replication.GetId(), target.GetId()).Update(
             NIceDb::TUpdate<TControllerSchema::Targets::DstState>(target.GetDstState()));
     }

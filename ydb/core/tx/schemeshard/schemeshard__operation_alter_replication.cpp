@@ -303,6 +303,20 @@ private:
 
     bool ValidateAlterState(TProposeResponse& result, const NKikimrSchemeOp::TReplicationDescription& desc, const NKikimrReplication::TReplicationState& newState) {
         using TState = NKikimrReplication::TReplicationState;
+        if (newState.HasDone() && desc.GetManagesChangefeeds()) {
+            if (newState.GetDone().GetFailoverMode() != NKikimrReplication::TReplicationState::TDone::FAILOVER_MODE_FORCE) {
+                result.SetError(NKikimrScheme::StatusPreconditionFailed,
+                    "Changefeed mirroring requires FAILOVER_MODE = 'FORCE' to finish replication");
+                return false;
+            }
+
+            if (!AppData()->FeatureFlags.GetEnableCdcHandoff()) {
+                result.SetError(NKikimrScheme::StatusPreconditionFailed,
+                    "Finishing replication with managed changefeeds requires EnableCdcHandoff on the destination SchemeShard");
+                return false;
+            }
+        }
+
         switch (desc.GetState().GetStateCase()) {
         case TState::kStandBy:
             if (!THashSet<TState::StateCase>{TState::kPaused, TState::kDone}.contains(newState.GetStateCase())) {
@@ -454,10 +468,10 @@ public:
         }
 
         const bool registerChangefeeds = op.HasManagesChangefeeds();
+        const bool hasAlter = op.HasConfig() || op.HasState() || op.HasAlterTransfer();
         if (registerChangefeeds) {
-            if (!Transaction.GetInternal() || !path.Base()->IsReplication() || !op.HasChangefeedDiscoveryRevision()
-                || op.HasConfig() || op.HasState() || op.HasAlterTransfer())
-            {
+            const bool internalReplication = Transaction.GetInternal() && path.Base()->IsReplication();
+            if (!internalReplication || !op.HasChangefeedDiscoveryRevision() || hasAlter) {
                 result->SetError(NKikimrScheme::StatusInvalidParameter, "Invalid changefeed registration");
                 return result;
             }
@@ -476,9 +490,7 @@ public:
                 result->SetStatus(NKikimrScheme::StatusSuccess);
                 return result;
             }
-        }
-
-        if (!registerChangefeeds && !op.HasConfig() && !op.HasState() && !op.HasAlterTransfer()) {
+        } else if (!hasAlter) {
             result->SetError(NKikimrScheme::StatusInvalidParameter, "Empty alter");
             return result;
         }
@@ -487,20 +499,6 @@ public:
             result->SetError(NKikimrScheme::StatusInvalidParameter,
                 "It is not allowed to change both settings and the state of the replication in the same query. Please submit separate queries for each action");
             return result;
-        }
-
-        if (op.GetState().HasDone() && replication->Description.GetManagesChangefeeds()) {
-            if (op.GetState().GetDone().GetFailoverMode() != NKikimrReplication::TReplicationState::TDone::FAILOVER_MODE_FORCE) {
-                result->SetError(NKikimrScheme::StatusPreconditionFailed,
-                    "Changefeed mirroring requires FAILOVER_MODE = 'FORCE' to finish replication");
-                return result;
-            }
-
-            if (!AppData()->FeatureFlags.GetEnableCdcHandoff()) {
-                result->SetError(NKikimrScheme::StatusPreconditionFailed,
-                    "Finishing replication with managed changefeeds requires EnableCdcHandoff on the destination SchemeShard");
-                return result;
-            }
         }
 
         if (op.HasState() && !ValidateAlterState(*result, replication->Description, op.GetState())) {

@@ -7,6 +7,7 @@
 #include <ydb/core/tx/replication/controller/protos/cdc_target.pb.h>
 
 #include <util/generic/algorithm.h>
+#include <util/generic/hash.h>
 
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/tablet_pipecache.h>
@@ -110,16 +111,8 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
             return Error(NKikimrScheme::StatusPreconditionFailed, "CDC parent ownership changed");
         }
 
-        for (const auto& expected : CdcStreams) {
-            const auto stream = FindIf(table.GetCdcStreams(), [&](const auto& entry) {
-                return TPathId::FromProto(entry.GetPathId()) == expected.PathId;
-            });
-
-            const auto state = detached && expected.Activate
-                ? NKikimrSchemeOp::ECdcStreamStateReady : NKikimrSchemeOp::ECdcStreamStateDisabled;
-            if (stream == table.GetCdcStreams().end() || stream->GetState() != state) {
-                return Error(NKikimrScheme::StatusPreconditionFailed, "CDC handoff identities or states changed");
-            }
+        if (!CheckCdcStreams(table, detached)) {
+            return Error(NKikimrScheme::StatusPreconditionFailed, "CDC handoff identities or states changed");
         }
 
         if (CdcOperation == ECdcOperation::CompleteSetup) {
@@ -138,6 +131,27 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
             return Success();
         }
 
+        AlterCdcTable(replication, self.GetPathVersion());
+    }
+
+    bool CheckCdcStreams(const NKikimrSchemeOp::TTableDescription& table, bool detached) const {
+        THashMap<TPathId, NKikimrSchemeOp::ECdcStreamState> states;
+        for (const auto& stream : table.GetCdcStreams()) {
+            states.emplace(TPathId::FromProto(stream.GetPathId()), stream.GetState());
+        }
+
+        for (const auto& expected : CdcStreams) {
+            const auto* state = states.FindPtr(expected.PathId);
+            const auto required = detached && expected.Activate
+                ? NKikimrSchemeOp::ECdcStreamStateReady : NKikimrSchemeOp::ECdcStreamStateDisabled;
+            if (!state || *state != required) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void AlterCdcTable(const NKikimrSchemeOp::TTableReplicationConfig& replication, ui64 pathVersion) {
         NKikimrSchemeOp::TModifyScheme tx;
         tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterTable);
         auto& alter = *tx.MutableAlterTable();
@@ -160,10 +174,10 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
             }
         }
 
-        if (self.GetPathVersion()) {
+        if (pathVersion) {
             auto& condition = *tx.AddApplyIf();
             condition.SetPathId(DstPathId.LocalPathId);
-            condition.SetPathVersion(self.GetPathVersion());
+            condition.SetPathVersion(pathVersion);
         }
         SendAlter(tx);
     }
@@ -214,9 +228,6 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
             }
             if (!self.GetCreateFinished() || self.GetPathState() != NKikimrSchemeOp::EPathStateNoChanges) {
                 return Retry();
-            }
-            if (!config.GetPartitionConfig().HasMirrorFrom()) {
-                return Success();
             }
         }
 
@@ -320,7 +331,7 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
             }
         }
 
-        // A stop also fences an in-flight claim of a detached topic while preserving any foreign marker.
+        // Advance the path version even on an already stopped topic to fence a delayed mirror start.
         auto& condition = *tx.AddApplyIf();
         condition.SetPathId(DstPathId.LocalPathId);
         condition.SetPathVersion(desc.GetSelf().GetPathVersion());

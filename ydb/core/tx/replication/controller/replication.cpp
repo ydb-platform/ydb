@@ -424,7 +424,9 @@ public:
         // The initial credential authorizes discovery of the source database's cloud_id.
         // UpdateSecret adds a runtime value alongside a secret reference. Compare the
         // reference in that case so a state-only ALTER does not require the token again.
-        if (oldParams.GetEndpoint() != newParams.GetEndpoint()
+        // While discovery is pending, SchemeShard can still send the previous source's ID.
+        if (!oldIam.HasResourceId()
+            || oldParams.GetEndpoint() != newParams.GetEndpoint()
             || oldParams.GetDatabase() != newParams.GetDatabase()
             || oldParams.GetEnableSsl() != newParams.GetEnableSsl()
             || oldParams.GetCaCert() != newParams.GetCaCert()
@@ -433,7 +435,7 @@ public:
             || (!oldToken.HasTokenSecretName() && oldToken.GetToken() != newToken.GetToken()))
         {
             newIam.ClearResourceId();
-        } else if (oldIam.HasResourceId()) {
+        } else {
             newIam.SetResourceId(oldIam.GetResourceId());
         }
     }

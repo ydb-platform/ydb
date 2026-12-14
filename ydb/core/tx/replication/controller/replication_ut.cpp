@@ -142,6 +142,35 @@ Y_UNIT_TEST_SUITE(Replication) {
         check([](auto& p) { p.MutableIamCredentials()->MutableInitialToken()->SetToken("other"); }, "");
     }
 
+    Y_UNIT_TEST(IamResourceIdStaysUnresolvedAcrossAlters) {
+        NKikimrReplication::TReplicationConfig config;
+        auto& params = *config.MutableSrcConnectionParams();
+        params.SetEndpoint("source:2135");
+        params.SetDatabase("/Source");
+        auto& iam = *params.MutableIamCredentials();
+        iam.SetServiceAccountId("account");
+        iam.MutableInitialToken()->SetTokenSecretName("/Root/initial");
+        iam.SetResourceId("original-cloud");
+        auto replication = MakeIntrusive<TReplication>(ui64(1), TPathId(1, 2), config, "/Root");
+
+        // Older SchemeShards send the original ID on both the source change and resume.
+        params.SetEndpoint("other:2135");
+        const auto apply = [&] {
+            auto next = config;
+            replication->SetConfig(std::move(next));
+        };
+        apply();
+        UNIT_ASSERT(!replication->IsCredentialsReady());
+        apply();
+        UNIT_ASSERT(!replication->GetConfig().GetSrcConnectionParams().GetIamCredentials().HasResourceId());
+        UNIT_ASSERT(!replication->IsCredentialsReady());
+
+        replication->UpdateResourceId("new-cloud");
+        apply();
+        UNIT_ASSERT(replication->IsCredentialsReady());
+        UNIT_ASSERT_VALUES_EQUAL(replication->GetConfig().GetSrcConnectionParams().GetIamCredentials().GetResourceId(), "new-cloud");
+    }
+
     Y_UNIT_TEST(InitialScanIsImmutable) {
         NKikimrReplication::TReplicationConfig config;
         config.SetInitialScan(false);

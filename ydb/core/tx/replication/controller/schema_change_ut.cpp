@@ -6544,7 +6544,7 @@ Y_UNIT_TEST_SUITE(InitialScanVisibility) {
         runtime.RegisterService(MakeTxProxyID(), txProxy);
     }
 
-    Y_UNIT_TEST(ShouldOpenSeparateWriteTxWhenFirstCommitIsProposedBeforeHeartbeatReset) {
+    Y_UNIT_TEST(ShouldOpenSeparateWriteTxWhenFirstCommitIsProposedBeforeHeartbeatResetAndRestart) {
         // given
         TEnv env;
         const auto info = StartReplication(env, 2, "root@builtin", true);

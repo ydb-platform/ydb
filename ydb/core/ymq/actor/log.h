@@ -33,10 +33,10 @@ private:
 // Outside actor system
 //
 
-#define LOG_SQS_BASE(actorCtxOrSystem, priority, stream, stream, ...) \
+#define LOG_SQS_BASE(actorCtxOrSystem, priority, stream, ...) \
     YDB_LOG_CTX_COMP(actorCtxOrSystem, priority, NKikimrServices::SQS, stream, __VA_ARGS__)
 
-#define RLOG_SQS_REQ_BASE(actorCtxOrSystem, priority, requestId, stream, stream, ...)                                                   \
+#define RLOG_SQS_REQ_BASE(actorCtxOrSystem, priority, requestId, stream, ...)                                                           \
     YDB_LOG_CTX_COMP_SAMPLED_BY(actorCtxOrSystem, priority, NKikimrServices::SQS, NKikimr::NSQS::RequestIdSample(requestId), stream,    \
         __VA_ARGS__,                                                                                                                    \
         {"requestId", requestId})

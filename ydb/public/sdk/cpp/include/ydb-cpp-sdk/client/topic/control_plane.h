@@ -193,7 +193,7 @@ public:
     TPartitionConsumerStats(const Ydb::Topic::DescribeConsumerResult::PartitionConsumerStats& partitionStats);
     //! Returns the next offset after the committed range.
     uint64_t GetCommittedOffset() const;
-    //! Returns the last reported offset read by this consumer.
+    //! Returns the next offset after the last message read. Before a read, returns the committed offset.
     uint64_t GetLastReadOffset() const;
     std::string GetReaderName() const;
     //! Returns the read session currently associated with this partition.
@@ -318,12 +318,16 @@ struct TAlterAutoPartitioningSettings {
 public:
     TAlterAutoPartitioningSettings(TAlterPartitioningSettings& parent): Parent_(parent) {}
 
+    //! @fn TSelf& Strategy(const std::optional<EAutoPartitioningStrategy>& value)
     //! Selects which automatic split and merge actions are allowed.
     FLUENT_SETTING_OPTIONAL(EAutoPartitioningStrategy, Strategy);
+    //! @fn TSelf& StabilizationWindow(const std::optional<TDuration>& value)
     //! Sets how long write load must stay beyond a threshold before a partition becomes eligible for scaling.
     FLUENT_SETTING_OPTIONAL(TDuration, StabilizationWindow);
+    //! @fn TSelf& DownUtilizationPercent(const std::optional<ui64>& value)
     //! Sets the write utilization threshold below which a partition becomes a merge candidate.
     FLUENT_SETTING_OPTIONAL(ui64, DownUtilizationPercent);
+    //! @fn TSelf& UpUtilizationPercent(const std::optional<ui64>& value)
     //! Sets the write utilization threshold above which a partition can split.
     FLUENT_SETTING_OPTIONAL(ui64, UpUtilizationPercent);
 
@@ -356,6 +360,7 @@ public:
     //! Returns the maximum number of active partitions for automatic scaling.
     uint64_t GetMaxActivePartitions() const;
    //! Returns the maximum number of active partitions for automatic scaling.
+    //! Returns the legacy total partition limit, which counted read-only partitions. Returns zero if unset.
     //! @deprecated Use GetMaxActivePartitions() for the automatic split limit.
     uint64_t GetPartitionCountLimit() const;
     TAutoPartitioningSettings GetAutoPartitioningSettings() const;
@@ -374,8 +379,10 @@ struct TAlterPartitioningSettings {
 public:
     TAlterPartitioningSettings(TAlterTopicSettings& parent): Parent_(parent) {}
 
+    //! @fn TSelf& MinActivePartitions(const std::optional<uint64_t>& value)
     //! Sets the minimum number of active partitions. Automatic merges stop at this count.
     FLUENT_SETTING_OPTIONAL(uint64_t, MinActivePartitions);
+    //! @fn TSelf& MaxActivePartitions(const std::optional<uint64_t>& value)
     //! Sets the maximum number of active partitions. Zero uses the effective minimum.
     FLUENT_SETTING_OPTIONAL(uint64_t, MaxActivePartitions);
 
@@ -452,7 +459,8 @@ public:
     //! Returns the topic metrics level override, if present.
     std::optional<EMetricsLevel> GetMetricsLevel() const;
 
-    //! Copies the topic configuration into a create-topic request.
+    //! Copies the settings represented by this description into a create-topic request.
+    //! Set partition_total_read_speed_bytes_per_second explicitly to preserve the aggregate read byte limit.
     void SerializeTo(Ydb::Topic::CreateTopicRequest& request) const;
 private:
 
@@ -605,6 +613,7 @@ struct TDeadLetterPolicyConditionSettings {
     TDeadLetterPolicyConditionSettings(TSelf&&) = default;
     TSelf& operator=(const TSelf&) = default;
 
+    //! @fn TSelf& MaxProcessingAttempts(const std::optional<ui32>& value)
     //! Sets how many processing attempts are allowed before the dead-letter action applies.
     FLUENT_SETTING_OPTIONAL(ui32, MaxProcessingAttempts);
 };
@@ -631,12 +640,16 @@ struct TDeadLetterPolicySettings {
     TDeadLetterPolicySettings() = default;
     TDeadLetterPolicySettings(const Ydb::Topic::DeadLetterPolicy&);
 
+    //! @fn TSelf& Enabled(const std::optional<bool>& value)
     //! Enables or disables the dead-letter policy.
     FLUENT_SETTING_OPTIONAL(bool, Enabled);
+    //! @fn TSelf& Condition(const TDeadLetterPolicyConditionSettings& value)
     //! Sets the condition that triggers the dead-letter action.
     FLUENT_SETTING(TDeadLetterPolicyConditionSettings, Condition);
+    //! @fn TSelf& Action(const EDeadLetterAction& value)
     //! Selects whether to delete or move messages that meet the condition.
     FLUENT_SETTING_DEFAULT(EDeadLetterAction, Action, EDeadLetterAction::Unspecified);
+    //! @fn TSelf& DeadLetterQueue(const std::optional<std::string>& value)
     //! Sets the destination queue for the move action.
     FLUENT_SETTING_OPTIONAL(std::string, DeadLetterQueue);
 };
@@ -689,14 +702,19 @@ private:
 struct TAlterDeadLetterPolicySettings {
     using TSelf = TAlterDeadLetterPolicySettings;
 
+    //! @fn TSelf& Enabled(const std::optional<bool>& value)
     //! Enables or disables the existing dead-letter policy.
     FLUENT_SETTING_OPTIONAL(bool, Enabled);
+    //! @fn TSelf& DeadLetterPolicyChanged(const bool& value)
     //! Selects replacement of the move action when changing its destination queue.
     FLUENT_SETTING_DEFAULT(bool, DeadLetterPolicyChanged, false);
+    //! @fn TSelf& Action(const std::optional<EDeadLetterAction>& value)
     //! Selects an updated dead-letter action.
     FLUENT_SETTING_OPTIONAL(EDeadLetterAction, Action);
+    //! @fn TSelf& Condition(const TDeadLetterPolicyConditionSettings& value)
     //! Changes the condition that triggers the action.
     FLUENT_SETTING(TDeadLetterPolicyConditionSettings, Condition);
+    //! @fn TSelf& DeadLetterQueue(const std::optional<std::string>& value)
     //! Sets the queue used by the move action.
     FLUENT_SETTING_OPTIONAL(std::string, DeadLetterQueue);
 };
@@ -765,31 +783,44 @@ struct TConsumerSettings {
 
     void SerializeTo(Ydb::Topic::Consumer& proto) const;
 
+    //! @fn TSelf& ConsumerName(const std::string& value)
     //! Sets the non-empty name of the consumer.
     FLUENT_SETTING(std::string, ConsumerName);
+    //! @fn TSelf& ConsumerType(const EConsumerType& value)
     //! Selects streaming or shared consumption. Defaults to streaming.
     FLUENT_SETTING_DEFAULT(EConsumerType, ConsumerType, EConsumerType::Streaming);
+    //! @fn TSelf& Important(const bool& value)
     //! Marks the consumer as important so uncommitted messages are protected from normal retention expiry.
+    //! Requires AvailabilityPeriod to be zero.
     FLUENT_SETTING_DEFAULT(bool, Important, false);
-    //! Protects uncommitted messages from retention expiry for at least this duration.
+    //! @fn TSelf& AvailabilityPeriod(const TDuration& value)
+    //! Protects uncommitted messages from retention expiry for at least this duration. A nonzero value requires Important(false).
     FLUENT_SETTING_DEFAULT(TDuration, AvailabilityPeriod, TDuration::Zero());
-    //! Skips messages whose server write timestamp is earlier than the supplied time.
+    //! @fn TSelf& ReadFrom(const TInstant& value)
+    //! Skips messages written before the supplied server write timestamp, rounded down to whole seconds.
     FLUENT_SETTING_DEFAULT(TInstant, ReadFrom, TInstant::Zero());
 
+    //! @fn TSelf& AppendSupportedCodecs(const ECodec& value)
     //! Appends a codec this consumer can handle. An empty list disables the compatibility check.
     FLUENT_SETTING_VECTOR(ECodec, SupportedCodecs);
 
+    //! @fn TSelf& KeepMessagesOrder(const std::optional<bool>& value)
     //! Preserves order within each message group for a shared consumer.
     FLUENT_SETTING_OPTIONAL(bool, KeepMessagesOrder);
+    //! @fn TSelf& DefaultProcessingTimeout(const std::optional<TDuration>& value)
     //! Sets how long a shared consumer has to process a message before it becomes available for redelivery.
     FLUENT_SETTING_OPTIONAL(TDuration, DefaultProcessingTimeout);
+    //! @fn TSelf& ReceiveMessageWaitTime(const std::optional<TDuration>& value)
     //! Sets the default wait time for receiving a message from an empty queue with a shared consumer.
     FLUENT_SETTING_OPTIONAL(TDuration, ReceiveMessageWaitTime);
+    //! @fn TSelf& ReceiveMessageDelay(const std::optional<TDuration>& value)
     //! Sets how long a new message remains invisible to a shared consumer after being written.
     FLUENT_SETTING_OPTIONAL(TDuration, ReceiveMessageDelay);
+    //! @fn TSelf& DeadLetterPolicy(const TDeadLetterPolicySettings& value)
     //! Configures the dead-letter policy for a shared consumer.
     FLUENT_SETTING(TDeadLetterPolicySettings, DeadLetterPolicy)
 
+    //! @fn TSelf& Attributes(const TAttributes& value)
     //! Sets the consumer's attributes.
     FLUENT_SETTING(TAttributes, Attributes);
 
@@ -829,7 +860,7 @@ struct TConsumerSettings {
         return *this;
     }
 
-    //! Sets the minimum retention period for uncommitted consumer messages.
+    //! Sets the minimum retention period for uncommitted consumer messages. A nonzero value requires Important(false).
     TConsumerSettings& SetAvailiabilityPeriod(TDuration availabilityPeriod) {
         AvailabilityPeriod_ = availabilityPeriod;
         return *this;
@@ -864,27 +895,38 @@ struct TAlterConsumerSettings {
 
     void SerializeTo(Ydb::Topic::AlterConsumer& proto) const;
 
+    //! @fn TSelf& ConsumerName(const std::string& value)
     //! Identifies the consumer to modify.
     FLUENT_SETTING(std::string, ConsumerName);
-    //! Sets or clears the consumer's important flag.
+    //! @fn TSelf& SetImportant(const std::optional<bool>& value)
+    //! Sets or clears the consumer's important flag. Clear any availability period when enabling importance.
     FLUENT_SETTING_OPTIONAL(bool, SetImportant);
+    //! @fn TSelf& SetAvailabilityPeriod(const std::optional<TDuration>& value)
     //! Sets the minimum retention period for uncommitted messages. Zero resets the override.
+    //! For a nonzero period, clear the important flag in the same request if needed.
     FLUENT_SETTING_OPTIONAL(TDuration, SetAvailabilityPeriod);
-    //! Sets the minimum server write timestamp for messages this consumer can read.
+    //! @fn TSelf& SetReadFrom(const std::optional<TInstant>& value)
+    //! Sets the minimum server write timestamp for messages this consumer can read, rounded down to whole seconds.
     FLUENT_SETTING_OPTIONAL(TInstant, SetReadFrom);
 
+    //! @fn TSelf& AppendSetSupportedCodecs(const ECodec& value)
     //! Appends a codec to the replacement list of supported codecs.
     FLUENT_SETTING_OPTIONAL_VECTOR(ECodec, SetSupportedCodecs);
 
+    //! @fn TSelf& AlterAttributes(const TAlterAttributes& value)
     //! Sets consumer attribute changes. An empty value removes the corresponding attribute.
     FLUENT_SETTING(TAlterAttributes, AlterAttributes);
 
+    //! @fn TSelf& DefaultProcessingTimeout(const std::optional<TDuration>& value)
     //! Changes the processing timeout for a shared consumer before messages can be redelivered.
     FLUENT_SETTING_OPTIONAL(TDuration, DefaultProcessingTimeout);
+    //! @fn TSelf& ReceiveMessageWaitTime(const std::optional<TDuration>& value)
     //! Changes the default wait time for an empty queue with a shared consumer.
     FLUENT_SETTING_OPTIONAL(TDuration, ReceiveMessageWaitTime);
+    //! @fn TSelf& ReceiveMessageDelay(const std::optional<TDuration>& value)
     //! Changes how long new messages stay invisible to a shared consumer. Zero enables immediate delivery.
     FLUENT_SETTING_OPTIONAL(TDuration, ReceiveMessageDelay);
+    //! @fn TSelf& DeadLetterPolicy(const TAlterDeadLetterPolicySettings& value)
     //! Changes the dead-letter policy for a shared consumer.
     FLUENT_SETTING(TAlterDeadLetterPolicySettings, DeadLetterPolicy);
 
@@ -893,19 +935,20 @@ struct TAlterConsumerSettings {
         return TAlterConsumerAttributesBuilder(*this);
     }
 
-    //! Sets the replacement list of supported consumer codecs.
+    //! Sets the replacement list of supported consumer codecs. An empty list keeps the current list.
     TAlterConsumerSettings& SetSupportedCodecs(std::vector<ECodec>&& codecs) {
         SetSupportedCodecs_ = std::move(codecs);
         return *this;
     }
 
-    //! Sets the replacement list of supported consumer codecs.
+    //! Sets the replacement list of supported consumer codecs. An empty list keeps the current list.
     TAlterConsumerSettings& SetSupportedCodecs(const std::vector<ECodec>& codecs) {
         SetSupportedCodecs_ = codecs;
         return *this;
     }
 
     //! Changes the minimum retention period for uncommitted messages. Zero resets the override.
+    //! For a nonzero period, clear the important flag in the same request if needed.
     TAlterConsumerSettings& SetAvailabilityPeriod(TDuration availabilityPeriod) {
         SetAvailabilityPeriod_ = availabilityPeriod;
         return *this;
@@ -935,37 +978,53 @@ struct TCreateTopicSettings : public TOperationRequestSettings<TCreateTopicSetti
 
     void SerializeTo(Ydb::Topic::CreateTopicRequest& proto) const;
 
+    //! @fn TSelf& PartitioningSettings(const TPartitioningSettings& value)
     //! Sets the active partition bounds and automatic partitioning strategy.
     FLUENT_SETTING(TPartitioningSettings, PartitioningSettings);
 
-    //! Sets how long messages are retained. The SDK default is 24 hours.
+    //! @fn TSelf& RetentionPeriod(const TDuration& value)
+    //! Sets the time-based retention period. The SDK default is 24 hours.
+    //! A nonzero RetentionStorageMb selects size-based retention instead.
     FLUENT_SETTING_DEFAULT(TDuration, RetentionPeriod, TDuration::Hours(24));
 
+    //! @fn TSelf& AppendSupportedCodecs(const ECodec& value)
     //! Appends a codec writers may use. An empty list disables codec validation.
     FLUENT_SETTING_VECTOR(ECodec, SupportedCodecs);
 
-    //! Sets a storage retention limit per partition in MB. Zero leaves storage unlimited.
+    //! @fn TSelf& RetentionStorageMb(const uint64_t& value)
+    //! Sets a storage retention limit per partition in MB. A nonzero value takes precedence over RetentionPeriod.
+    //! Zero selects time-based retention.
     FLUENT_SETTING_DEFAULT(uint64_t, RetentionStorageMb, 0);
-    //! Enables content-based deduplication for the topic.
+    //! @fn TSelf& ContentBasedDeduplication(const bool& value)
+    //! Enables payload-based deduplication for SQS FIFO sends that omit a deduplication ID.
+    //! Native write sessions deduplicate by producer ID and sequence number when enabled in the session.
     FLUENT_SETTING_DEFAULT(bool, ContentBasedDeduplication, false);
+    //! @fn TSelf& MeteringMode(const EMeteringMode& value)
     //! Selects how usage is metered for a topic in a serverless database.
     FLUENT_SETTING_DEFAULT(EMeteringMode, MeteringMode, EMeteringMode::Unspecified);
 
+    //! @fn TSelf& PartitionWriteSpeedBytesPerSecond(const uint64_t& value)
     //! Sets the write rate per partition in bytes per second.
     FLUENT_SETTING_DEFAULT(uint64_t, PartitionWriteSpeedBytesPerSecond, 0);
+    //! @fn TSelf& PartitionWriteBurstBytes(const uint64_t& value)
     //! Sets the allowed write burst per partition in bytes.
     FLUENT_SETTING_DEFAULT(uint64_t, PartitionWriteBurstBytes, 0);
+    //! @fn TSelf& PartitionWriteSpeedMessagesPerSecond(const uint64_t& value)
     //! Sets the write rate per partition in messages per second.
     FLUENT_SETTING_DEFAULT(uint64_t, PartitionWriteSpeedMessagesPerSecond, 0);
+    //! @fn TSelf& PartitionWriteBurstMessages(const uint64_t& value)
     //! Sets the allowed write burst per partition in messages.
     FLUENT_SETTING_DEFAULT(uint64_t, PartitionWriteBurstMessages, 0);
 
+    //! @fn TSelf& AppendConsumers(const TConsumerSettings<TCreateTopicSettings>& value)
     //! Appends a consumer to create with the topic.
     FLUENT_SETTING_VECTOR(TConsumerSettings<TCreateTopicSettings>, Consumers);
 
+    //! @fn TSelf& Attributes(const TAttributes& value)
     //! Sets the topic's attributes.
     FLUENT_SETTING(TAttributes, Attributes);
 
+    //! @fn TSelf& MetricsLevel(const std::optional<EMetricsLevel>& value)
     //! Overrides the database's topic metrics level for this topic.
     FLUENT_SETTING_OPTIONAL(EMetricsLevel, MetricsLevel);
 
@@ -1121,36 +1180,50 @@ struct TAlterTopicSettings : public TOperationRequestSettings<TAlterTopicSetting
     using TSelf = TAlterTopicSettings;
     using TAlterAttributes = std::map<std::string, std::string>;
 
-    //! Changes how long messages are retained.
+    //! @fn TSelf& SetRetentionPeriod(const std::optional<TDuration>& value)
+    //! Changes the time-based retention period. A nonzero storage limit takes precedence.
     FLUENT_SETTING_OPTIONAL(TDuration, SetRetentionPeriod);
-    //! Enables or disables content-based deduplication.
+    //! @fn TSelf& SetContentBasedDeduplication(const std::optional<bool>& value)
+    //! Controls payload-based deduplication for SQS FIFO sends that omit a deduplication ID.
     FLUENT_SETTING_OPTIONAL(bool, SetContentBasedDeduplication);
 
+    //! @fn TSelf& AppendSetSupportedCodecs(const ECodec& value)
     //! Appends a codec to the replacement list of codecs writers may use.
     FLUENT_SETTING_OPTIONAL_VECTOR(ECodec, SetSupportedCodecs);
 
-    //! Changes the storage retention limit per partition in MB. Zero leaves storage unlimited.
+    //! @fn TSelf& SetRetentionStorageMb(const std::optional<uint64_t>& value)
+    //! Changes the storage retention limit per partition in MB. A nonzero value takes precedence over time-based retention.
+    //! Zero selects time-based retention.
     FLUENT_SETTING_OPTIONAL(uint64_t, SetRetentionStorageMb);
 
+    //! @fn TSelf& SetPartitionWriteSpeedBytesPerSecond(const std::optional<uint64_t>& value)
     //! Changes the write rate per partition in bytes per second.
     FLUENT_SETTING_OPTIONAL(uint64_t, SetPartitionWriteSpeedBytesPerSecond);
+    //! @fn TSelf& SetPartitionWriteBurstBytes(const std::optional<uint64_t>& value)
     //! Changes the allowed write burst per partition in bytes.
     FLUENT_SETTING_OPTIONAL(uint64_t, SetPartitionWriteBurstBytes);
+    //! @fn TSelf& SetPartitionWriteSpeedMessagesPerSecond(const std::optional<uint64_t>& value)
     //! Changes the write rate per partition in messages per second.
     FLUENT_SETTING_OPTIONAL(uint64_t, SetPartitionWriteSpeedMessagesPerSecond);
+    //! @fn TSelf& SetPartitionWriteBurstMessages(const std::optional<uint64_t>& value)
     //! Changes the allowed write burst per partition in messages.
     FLUENT_SETTING_OPTIONAL(uint64_t, SetPartitionWriteBurstMessages);
 
+    //! @fn TSelf& SetMeteringMode(const std::optional<EMeteringMode>& value)
     //! Changes how usage is metered for a topic in a serverless database.
     FLUENT_SETTING_OPTIONAL(EMeteringMode, SetMeteringMode);
 
+    //! @fn TSelf& AppendAddConsumers(const TConsumerSettings<TAlterTopicSettings>& value)
     //! Appends a consumer to create.
     FLUENT_SETTING_VECTOR(TConsumerSettings<TAlterTopicSettings>, AddConsumers);
+    //! @fn TSelf& AppendDropConsumers(const std::string& value)
     //! Appends the name of a consumer to remove.
     FLUENT_SETTING_VECTOR(std::string, DropConsumers);
+    //! @fn TSelf& AppendAlterConsumers(const TAlterConsumerSettings& value)
     //! Appends changes to an existing consumer.
     FLUENT_SETTING_VECTOR(TAlterConsumerSettings, AlterConsumers);
 
+    //! @fn TSelf& AlterAttributes(const TAlterAttributes& value)
     //! Sets topic attribute changes. An empty value removes the corresponding attribute.
     FLUENT_SETTING(TAlterAttributes, AlterAttributes);
 
@@ -1159,13 +1232,13 @@ struct TAlterTopicSettings : public TOperationRequestSettings<TAlterTopicSetting
         return TAlterTopicAttributesBuilder(*this);
     }
 
-    //! Sets the replacement list of codecs topic writers can use.
+    //! Sets the replacement list of codecs topic writers can use. An empty list keeps the current list.
     TAlterTopicSettings& SetSupportedCodecs(std::vector<ECodec>&& codecs) {
         SetSupportedCodecs_ = std::move(codecs);
         return *this;
     }
 
-    //! Sets the replacement list of codecs topic writers can use.
+    //! Sets the replacement list of codecs topic writers can use. An empty list keeps the current list.
     TAlterTopicSettings& SetSupportedCodecs(const std::vector<ECodec>& codecs) {
         SetSupportedCodecs_ = codecs;
         return *this;
@@ -1262,9 +1335,11 @@ struct TDropTopicSettings : public TOperationRequestSettings<TDropTopicSettings>
 struct TDescribeTopicSettings : public TOperationRequestSettings<TDescribeTopicSettings> {
     using TSelf = TDescribeTopicSettings;
 
+    //! @fn TSelf& IncludeStats(const bool& value)
     //! Includes topic and partition statistics.
     FLUENT_SETTING_DEFAULT(bool, IncludeStats, false);
 
+    //! @fn TSelf& IncludeLocation(const bool& value)
     //! Includes the location of each partition.
     FLUENT_SETTING_DEFAULT(bool, IncludeLocation, false);
 };
@@ -1273,9 +1348,11 @@ struct TDescribeTopicSettings : public TOperationRequestSettings<TDescribeTopicS
 struct TDescribeConsumerSettings : public TOperationRequestSettings<TDescribeConsumerSettings> {
     using TSelf = TDescribeConsumerSettings;
 
+    //! @fn TSelf& IncludeStats(const bool& value)
     //! Includes consumer statistics and partition-level statistics.
     FLUENT_SETTING_DEFAULT(bool, IncludeStats, false);
 
+    //! @fn TSelf& IncludeLocation(const bool& value)
     //! Includes the location of each partition.
     FLUENT_SETTING_DEFAULT(bool, IncludeLocation, false);
 };
@@ -1284,16 +1361,21 @@ struct TDescribeConsumerSettings : public TOperationRequestSettings<TDescribeCon
 struct TDescribePartitionSettings: public TOperationRequestSettings<TDescribePartitionSettings> {
     using TSelf = TDescribePartitionSettings;
 
+    //! @fn TSelf& IncludeStats(const bool& value)
     //! Includes partition statistics such as the offset range and storage size.
     FLUENT_SETTING_DEFAULT(bool, IncludeStats, false);
 
+    //! @fn TSelf& IncludeLocation(const bool& value)
     //! Includes the partition's location.
     FLUENT_SETTING_DEFAULT(bool, IncludeLocation, false);
 };
 
 //! Request settings for committing a consumer offset.
 struct TCommitOffsetSettings : public TOperationRequestSettings<TCommitOffsetSettings> {
-    //! Associates the commit with the ID returned by IReadSession::GetSessionId().
+    //! @fn TSelf& ReadSessionId(const std::optional<std::string>& value)
+    //! Associates the commit with the server-assigned read session ID for the partition.
+    //! Use DescribeConsumer() with IncludeStats(true) and read the ID from TPartitionConsumerStats::GetReadSessionId().
+    //! When consuming messages through IReadSession, use the message or event's Commit() method.
     //! A commit with an empty session ID can close the consumer's active read session for the partition.
     FLUENT_SETTING_OPTIONAL(std::string, ReadSessionId);
 };
@@ -1315,6 +1397,8 @@ struct TResetOffsetSettings : public TOperationRequestSettings<TResetOffsetSetti
 
     //! Selects the first offset written at or after writtenAt on each partition.
     //! Uses the partition's end offset when no message matches.
+    //! The server rounds writtenAt down to whole seconds by default. With
+    //! EnableSkipMessagesWithObsoleteTimestamp disabled, it uses millisecond precision.
     TResetOffsetSettings& FromWrittenAt(TInstant writtenAt) {
         Position_ = EPosition::FromWrittenAt;
         FromWrittenAt_ = writtenAt;

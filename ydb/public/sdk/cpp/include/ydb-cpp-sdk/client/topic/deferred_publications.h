@@ -20,6 +20,7 @@ constexpr size_t MaxExtPublicationIdLength = MaxDeferredPublishExtIdLength;
 struct TBeginPublicationSettings : public TOperationRequestSettings<TBeginPublicationSettings> {
     using TSelf = TBeginPublicationSettings;
 
+    //! @fn TSelf& WriterIdentity(const std::optional<std::string>& value)
     //! Attaches an optional application-defined writer identity to the publication.
     FLUENT_SETTING_OPTIONAL(std::string, WriterIdentity);
 };
@@ -28,6 +29,7 @@ struct TBeginPublicationSettings : public TOperationRequestSettings<TBeginPublic
 struct TListPublicationsSettings : public TOperationRequestSettings<TListPublicationsSettings> {
     using TSelf = TListPublicationsSettings;
 
+    //! @fn TSelf& WriterIdentity(const std::optional<std::string>& value)
     //! Filters publications to the supplied writer identity.
     FLUENT_SETTING_OPTIONAL(std::string, WriterIdentity);
 };
@@ -139,6 +141,9 @@ using TAsyncDescribePublicationResult = NThreading::TFuture<TDescribePublication
 
 //! Manages deferred topic writes. Attach the handle returned by BeginPublication()
 //! to TWriteMessage::DeferredPublication() and call Publish() to make the writes visible.
+//! Requires the server feature flag EnableTopicDeferredPublish for all publication requests and writes.
+//! The feature flag defaults to false.
+//! After queuing writes through IProducer, wait for a successful Flush() before calling Publish() or CancelPublication().
 class TDeferredPublishClient {
     class TImpl;
 

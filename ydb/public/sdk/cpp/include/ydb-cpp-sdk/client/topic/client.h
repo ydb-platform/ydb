@@ -11,10 +11,12 @@ namespace NYdb::inline Dev::NTopic {
 struct TTopicClientSettings : public TCommonClientSettingsBase<TTopicClientSettings> {
     using TSelf = TTopicClientSettings;
 
+    //! @fn TSelf& DefaultCompressionExecutor(const IExecutor::TPtr& value)
     //! Default executor for compression tasks.
     //! Read sessions use it for decompression. The default pool has two threads.
     FLUENT_SETTING_DEFAULT(IExecutor::TPtr, DefaultCompressionExecutor, CreateThreadPoolExecutor(2));
 
+    //! @fn TSelf& DefaultHandlersExecutor(const IExecutor::TPtr& value)
     //! Default executor for callbacks.
     //! The default pool has one thread.
     FLUENT_SETTING_DEFAULT(IExecutor::TPtr, DefaultHandlersExecutor, CreateThreadPoolExecutor(1));
@@ -84,7 +86,7 @@ public:
 
     //! Resets the consumer's committed offset on each partition, including inactive partitions.
     //! Each partition is updated independently and drops the consumer's active read session on that partition.
-    //! A request can apply to only some partitions, regardless of the returned status.
+    //! Success means all targeted partitions reported success. An error can leave some offsets reset.
     //! Select a position in settings before calling.
     TAsyncStatus ResetOffset(const std::string& path, const std::string& consumerName,
         const TResetOffsetSettings& settings);

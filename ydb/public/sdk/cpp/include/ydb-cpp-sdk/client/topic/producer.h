@@ -15,8 +15,8 @@ struct TProducerSettings : public TWriteSessionSettings {
 
     //! Determines how message keys map to partitions when the message specifies no partition.
     enum class EPartitionChooserStrategy {
-        Bound,     //!< Routes a hashed key using partition key bounds. Supports automatic partitioning.
-        KafkaHash, //!< Routes keys using Kafka-compatible hashing. Requires automatic partitioning to be disabled.
+        Bound,     //!< Routes a hashed key using partition key bounds. Multi-partition topics must have key bounds.
+        KafkaHash, //!< Routes keys using Kafka-compatible hashing. Use for fixed multi-partition topics without key bounds.
     };
 
     TProducerSettings() = default;
@@ -26,12 +26,15 @@ struct TProducerSettings : public TWriteSessionSettings {
     TProducerSettings& operator=(const TProducerSettings&) = default;
     TProducerSettings& operator=(TProducerSettings&&) = default;
 
+    //! @fn TSelf& SubSessionIdleTimeout(const TDuration& value)
     //! Sets how long an idle per-partition write session may stay open.
     FLUENT_SETTING_DEFAULT(TDuration, SubSessionIdleTimeout, TDuration::Seconds(30));
 
-    //! Selects the strategy for routing messages by key.
+    //! @fn TSelf& PartitionChooserStrategy(const EPartitionChooserStrategy& value)
+    //! Selects the strategy for routing messages by key. KafkaHash requires automatic partitioning to be disabled.
     FLUENT_SETTING_DEFAULT(EPartitionChooserStrategy, PartitionChooserStrategy, EPartitionChooserStrategy::Bound);
 
+    //! @fn TSelf& PartitioningKeyHasher(const std::function<std::string(const std::string_view key)>& value)
     //! Sets the hash function used by the Bound partition chooser.
     FLUENT_SETTING_DEFAULT(std::function<std::string(const std::string_view key)>, PartitioningKeyHasher, DefaultPartitioningKeyHasher);
 
@@ -40,11 +43,13 @@ struct TProducerSettings : public TWriteSessionSettings {
     //! Returns the 64-bit hash as an eight-byte binary string ordered most significant byte first.
     static std::string DefaultPartitioningKeyHasher(const std::string_view key);
 
+    //! @fn TSelf& ProducerIdPrefix(const std::string& value)
     //! Sets the required, non-empty producer identity prefix.
     //! Each partition writer uses the prefix followed by an underscore and the partition ID.
     //! The prefix also serves as the routing key for messages without a key or explicit partition.
     FLUENT_SETTING(std::string, ProducerIdPrefix);
 
+    //! @fn TSelf& MaxBlockTimeout(const TDuration& value)
     //! Maximum block timeout for write. If set, write will block for up to MaxBlockTimeout when the buffer is overloaded.
     //! If not set, Write will block until the message is written to the buffer.
     //! Zero makes a single enqueue attempt.

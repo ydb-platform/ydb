@@ -101,6 +101,7 @@ struct TWriteSessionSettings : public TRequestSettings<TWriteSessionSettings> {
 
     //! codec and level to use for data compression prior to write.
     FLUENT_SETTING_DEFAULT(ECodec, Codec, ECodec::GZIP);
+    //! @fn TSelf& CompressionLevel(const int32_t& value)
     //! Sets the compression level passed to the selected codec.
     FLUENT_SETTING_DEFAULT(int32_t, CompressionLevel, 4);
 
@@ -128,8 +129,10 @@ struct TWriteSessionSettings : public TRequestSettings<TWriteSessionSettings> {
 
     TWriteSessionMeta Meta_;
 
+    //! @fn TSelf& BatchFlushInterval(const TDuration& value)
     //! Sets how long the writer can accumulate messages before flushing a batch. Zero flushes immediately.
     FLUENT_SETTING_DEFAULT(TDuration, BatchFlushInterval, TDuration::Seconds(1));
+    //! @fn TSelf& BatchFlushSizeBytes(const std::optional<uint64_t>& value)
     //! Flushes an accumulated batch when it reaches this size in bytes. Zero flushes immediately.
     FLUENT_SETTING_OPTIONAL(uint64_t, BatchFlushSizeBytes);
 
@@ -137,9 +140,11 @@ struct TWriteSessionSettings : public TRequestSettings<TWriteSessionSettings> {
     //! Values greater than 1 are sent as a single batch block.
     FLUENT_SETTING_DEFAULT(uint32_t, BatchFlushMessageCount, 1);
 
+    //! @fn TSelf& ConnectTimeout(const TDuration& value)
     //! Sets the timeout for establishing the write stream. Defaults to 30 seconds.
     FLUENT_SETTING_DEFAULT(TDuration, ConnectTimeout, TDuration::Seconds(30));
 
+    //! @fn TSelf& Counters(const std::optional<TWriterCounters::TPtr>& value)
     //! Supplies counters to record write-session activity.
     FLUENT_SETTING_OPTIONAL(TWriterCounters::TPtr, Counters);
 
@@ -178,6 +183,7 @@ struct TWriteSessionSettings : public TRequestSettings<TWriteSessionSettings> {
             return static_cast<TSelf&>(*this);
         }
 
+        //! @fn TSelf& HandlersExecutor(const IExecutor::TPtr& value)
         //! Executor for handlers.
         //! Uses the topic client's default handler executor when unset for an asynchronous write session.
         FLUENT_SETTING(IExecutor::TPtr, HandlersExecutor);
@@ -391,6 +397,7 @@ public:
     //! Message metadata. Limited to 4096 characters overall (all keys and values combined).
     FLUENT_SETTING(TMessageMeta, MessageMeta);
 
+    //! @fn TSelf& Tx(const std::optional<std::reference_wrapper<TTransactionBase>>& value)
     //! Associates the write with a transaction. The message becomes visible when the transaction commits.
     FLUENT_SETTING_OPTIONAL(std::reference_wrapper<TTransactionBase>, Tx);
 

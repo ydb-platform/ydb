@@ -134,6 +134,7 @@ struct TReadSessionSettings: public TRequestSettings<TReadSessionSettings> {
         //! If this handler is not specified, event can be received with TReadSession::GetEvent() method.
         FLUENT_SETTING(std::function<void(TReadSessionEvent::TEvent&)>, CommonHandler);
 
+        //! @fn TSelf& HandlersExecutor(const IExecutor::TPtr& value)
         //! Executor for handlers.
         //! Uses the topic client's default handler executor when unset.
         FLUENT_SETTING(IExecutor::TPtr, HandlersExecutor);
@@ -156,6 +157,7 @@ struct TReadSessionSettings: public TRequestSettings<TReadSessionSettings> {
         return static_cast<TSelf&>(*this);
     }
 
+    //! @fn TSelf& AppendTopics(const TTopicReadSettings& value)
     //! Appends a topic and its optional partition and timestamp filters.
     FLUENT_SETTING_VECTOR(TTopicReadSettings, Topics);
 
@@ -188,18 +190,22 @@ struct TReadSessionSettings: public TRequestSettings<TReadSessionSettings> {
     //! they will be created inside session (without link with parent counters).
     FLUENT_SETTING(TReaderCounters::TPtr, Counters);
 
+    //! @fn TSelf& ConnectTimeout(const TDuration& value)
     //! Reserved setting. The SDK currently uses a fixed 30-second connection timeout.
     FLUENT_SETTING_DEFAULT(TDuration, ConnectTimeout, TDuration::Seconds(30));
 
+    //! @fn TSelf& AutoPartitioningSupport(const bool& value)
     //! Tells the server that the reader supports topics that split or merge partitions automatically.
     FLUENT_SETTING_DEFAULT(bool, AutoPartitioningSupport, false);
 
     //! Direct read from partition nodes. Experimental setting — not recommended for use.
     FLUENT_SETTING_DEFAULT(bool, DirectRead, false);
 
+    //! @fn TSelf& Log(const std::optional<TLog>& value)
     //! Supplies a session-specific logger.
     FLUENT_SETTING_OPTIONAL(TLog, Log);
 
+    //! @fn TSelf& PartitionMaxInFlightBytes(const std::optional<std::uint64_t>& value)
     //! Requests a limit on bytes in flight per partition.
     FLUENT_SETTING_OPTIONAL(std::uint64_t, PartitionMaxInFlightBytes);
 
@@ -214,12 +220,16 @@ struct TReadSessionSettings: public TRequestSettings<TReadSessionSettings> {
 struct TReadSessionGetEventSettings : public TCommonClientSettingsBase<TReadSessionGetEventSettings> {
     using TSelf = TReadSessionGetEventSettings;
 
+    //! @fn TSelf& Block(const bool& value)
     //! Waits for an event when none is currently available.
     FLUENT_SETTING_DEFAULT(bool, Block, false);
-    //! Limits the number of events returned by IReadSession::GetEvents().
+    //! @fn TSelf& MaxEventsCount(const std::optional<size_t>& value)
+    //! Limits the number of events returned by IReadSession::GetEvents(). With Block(true), supply a positive count or leave it unset.
     FLUENT_SETTING_OPTIONAL(size_t, MaxEventsCount);
-    //! Sets the byte limit for message data returned in one call.
+    //! @fn TSelf& MaxByteSize(const size_t& value)
+    //! Sets a positive byte threshold for stopping retrieval. The final message or encoded batch can exceed it.
     FLUENT_SETTING_DEFAULT(size_t, MaxByteSize, std::numeric_limits<size_t>::max());
+    //! @fn TSelf& Tx(const std::optional<std::reference_wrapper<TTransactionBase>>& value)
     //! Collects offsets for the returned messages and commits them with the supplied transaction.
     FLUENT_SETTING_OPTIONAL(std::reference_wrapper<TTransactionBase>, Tx);
 };

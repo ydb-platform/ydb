@@ -86,7 +86,7 @@ struct TReaderCounters: public TThrRefBase {
     TCounterPtr MessagesRead;
     TCounterPtr BytesReadCompressed;
 
-    //! Current server read budget tracked by the client.
+    //! Client-side bytes available to grant in the next read request. Resets to zero when the grant is sent.
     TCounterPtr ReadSizeBudget;
 
     TCounterPtr BytesInflightUncompressed;

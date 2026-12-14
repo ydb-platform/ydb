@@ -42,6 +42,7 @@ PEERDIR(
     ydb/library/yql/providers/generic/provider
     ydb/library/yql/providers/pq/provider
     ydb/library/yql/providers/s3/expr_nodes
+    ydb/library/yql/providers/s3/provider
     ydb/library/yql/providers/ydb_external/common
     ydb/library/yql/providers/ydb_external/provider
     ydb/library/yql/providers/yt/provider
@@ -49,6 +50,7 @@ PEERDIR(
     yql/essentials/core/layers/impl
     yql/essentials/core/services
     yql/essentials/minikql/invoke_builtins
+    yql/essentials/providers/common/arrow_resolve
     yql/essentials/providers/common/codec
     yql/essentials/providers/common/udf_resolve
     yql/essentials/providers/config

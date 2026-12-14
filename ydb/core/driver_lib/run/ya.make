@@ -20,7 +20,6 @@ SRCS(
     main.h
     run.cpp
     run.h
-    service_initializer.cpp
     service_initializer.h
 )
 
@@ -59,7 +58,9 @@ PEERDIR(
     ydb/core/counters_info
     ydb/core/driver_lib/cli_config_base
     ydb/core/driver_lib/cli_utils
+    ydb/core/driver_lib/service_initializer
     ydb/core/driver_lib/version
+    ydb/core/driver_lib/workload_manager/init
     ydb/core/formats
     ydb/core/fq/libs/logs
     ydb/core/graph/service
@@ -199,7 +200,6 @@ PEERDIR(
     ydb/services/udf_store
     ydb/services/udf_store/compile_controller
     ydb/services/view
-    ydb/services/workload_manager/service
     ydb/services/ydb
     yql/essentials/minikql/comp_nodes/llvm16
     yql/essentials/public/udf/service/exception_policy

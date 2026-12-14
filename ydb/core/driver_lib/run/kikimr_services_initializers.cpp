@@ -95,8 +95,6 @@
 #include <ydb/core/kafka_proxy/kafka_proxy.h>
 #include <ydb/core/kafka_proxy/kafka_transactions_coordinator.h>
 
-#include <ydb/services/workload_manager/actors/workload_manager_state_actor.h>
-#include <ydb/services/workload_manager/service/service.h>
 #include <ydb/core/kqp/common/kqp.h>
 #include <ydb/core/kqp/proxy_service/kqp_proxy_service.h>
 #include <ydb/core/kqp/rm_service/kqp_rm_service.h>
@@ -146,7 +144,6 @@
 #include <ydb/core/protos/node_limits.pb.h>
 #include <ydb/core/protos/compile_service_config.pb.h>
 #include <ydb/core/protos/memory_controller_config.pb.h>
-
 
 #include <ydb/core/quoter/quoter_service.h>
 
@@ -209,7 +206,6 @@
 
 #include <ydb/core/ymq/actor/serviceid.h>
 
-#include <ydb/core/fq/libs/checkpoint_storage/storage_service.h>
 #include <ydb/core/fq/libs/logs/log.h>
 
 #include <ydb/library/folder_service/folder_service.h>
@@ -326,7 +322,6 @@ struct TAwsApiGuard {
     }
 };
 
-
 IKikimrServicesInitializer::IKikimrServicesInitializer(const TKikimrRunConfig& runConfig)
     : Config(runConfig.AppConfig)
     , NodeId(runConfig.NodeId)
@@ -354,9 +349,11 @@ static bool IsServiceInitialized(NActors::TActorSystemSetup* setup, TActorId ser
     return false;
 }
 
-TBasicServicesInitializer::TBasicServicesInitializer(const TKikimrRunConfig& runConfig, std::shared_ptr<TModuleFactories> factories)
+TBasicServicesInitializer::TBasicServicesInitializer(const TKikimrRunConfig& runConfig, std::shared_ptr<TModuleFactories> factories,
+    std::shared_ptr<TActorSystemInitializationInfo> actorSystemInfo)
     : IKikimrServicesInitializer(runConfig)
     , Factories(std::move(factories))
+    , ActorSystemInfo(std::move(actorSystemInfo))
 {
 }
 
@@ -1069,6 +1066,9 @@ void TBasicServicesInitializer::InitializeServices(NActors::TActorSystemSetup* s
                     setup->Interconnect.ProxyActors[destId] = TActorSetupCmd(new TInterconnectProxyTCP(destId, icCommon),
                         TMailboxType::ReadAsFilled, interconnectSessionPoolMapping.GetPoolId(destId));
                 } else {
+                    if (ActorSystemInfo) {
+                        ActorSystemInfo->InterconnectPort = node.second.second;
+                    }
                     icCommon->TechnicalSelfHostName = node.second.Host;
                     TString address;
                     if (node.second.first)
@@ -2579,24 +2579,6 @@ void TQuoterServiceInitializer::InitializeServices(NActors::TActorSystemSetup* s
         MakeQuoterServiceID(),
         TActorSetupCmd(CreateQuoterService(), TMailboxType::HTSwap, appData->SystemPoolId))
     );
-}
-
-TWorkloadManagerServiceInitializer::TWorkloadManagerServiceInitializer(
-    const TKikimrRunConfig& runConfig,
-    std::shared_ptr<NWorkloadManager::NPrivate::TWorkloadManagerGateway> gateway)
-    : IKikimrServicesInitializer(runConfig)
-    , Gateway_(std::move(gateway))
-{}
-
-void TWorkloadManagerServiceInitializer::InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) {
-    setup->LocalServices.push_back(std::make_pair(
-        NWorkloadManager::MakeWorkloadManagerStateActorId(NodeId),
-        TActorSetupCmd(NWorkloadManager::CreateWorkloadManagerStateActor(Gateway_), TMailboxType::HTSwap, appData->UserPoolId)));
-
-    auto workloadManager = NWorkloadManager::CreateService(NWorkloadManager::GetWorkloadManagerCounters(appData->Counters));
-    setup->LocalServices.push_back(std::make_pair(
-        NWorkloadManager::MakeServiceId(NodeId),
-        TActorSetupCmd(workloadManager, TMailboxType::HTSwap, appData->UserPoolId)));
 }
 
 TKqpServiceInitializer::TKqpServiceInitializer(

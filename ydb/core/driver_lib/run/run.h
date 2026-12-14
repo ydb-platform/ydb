@@ -68,6 +68,7 @@ protected:
     THolder<NYdb::TDriver> YdbDriver;
 
     std::vector<std::shared_ptr<void>> GlobalObjects;
+    TIntrusivePtr<TServiceInitializersList> ModuleServiceInitializers;
 
     THolder<NKqp::TKqpShutdownController> KqpShutdownController;
 

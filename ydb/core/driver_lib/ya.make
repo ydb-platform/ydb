@@ -3,5 +3,7 @@ RECURSE(
     cli_config_base
     cli_utils
     run
+    service_initializer
     version
+    workload_manager
 )

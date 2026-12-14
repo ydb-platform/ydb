@@ -4,7 +4,6 @@ PEERDIR(
     contrib/libs/yaml-cpp
     ydb/core/mind/address_classification
     ydb/core/testlib/audit_helpers
-    ydb/core/protos
     ydb/core/testlib/default
     ydb/core/ymq/actor
     ydb/core/ymq/base
@@ -14,7 +13,6 @@ PEERDIR(
 SRCS(
     infly_ut.cpp
     message_delay_stats_ut.cpp
-    message_group_id_ut.cpp
     sha256_ut.cpp
     metering_ut.cpp
     source_address_ut.cpp

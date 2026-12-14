@@ -165,6 +165,33 @@ Return the same-name [special data types](../types/special.md). They have no arg
 SELECT FormatType(VoidType()); -- Void
 ```
 
+For the special types `Null`, `EmptyList`, and `EmptyDict`, use `ParseType("Null")`, `EmptyList`, and `EmptyDict`, respectively. For example, `SELECT FormatType(ParseType("Null")), FormatType(EmptyList), FormatType(EmptyDict);` returns `Null`, `EmptyList`, and `EmptyDict`.
+
+## LinearType, DynamicLinearType {#lineartype}
+
+
+### Signature
+
+```yql
+LinearType(Type) -> linear type parameterized by the given type
+DynamicLinearType(Type) -> dynamic linear type parameterized by the given type
+```
+
+Functions available since version [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.04.md).
+
+{% if backend_name == "YDB" %}
+
+These functions require a selected language version of `2025.04` or later. The server setting `TableServiceConfig.DefaultLangVer` defaults to `202501`, which does not meet this requirement. To run these examples, an administrator must configure the server to use language version `2025.04` or later.
+
+{% endif %}
+
+### Examples
+
+```yql
+SELECT FormatType(LinearType(ResourceType("Foo"))); -- Linear<Resource<'Foo'>>
+SELECT FormatType(DynamicLinearType(ResourceType("Foo"))); -- DynamicLinear<Resource<'Foo'>>
+```
+
 ## OptionalItemType, ListItemType and StreamItemType {#optionalitemtype}
 
 {% if feature_codegen %} If a type is passed to these functions, then they perform {% else %}Perform{% endif %} the action reverse to [OptionalType](#optionaltype), [ListType](#listtype), and [StreamType](#listtype): return the item type based on its container type.
@@ -188,6 +215,48 @@ SELECT FormatType(ListItemType(
 ```yql
 SELECT FormatType(ListItemType(
   ParseTypeHandle("List<Int32>")
+)); -- Int32
+```
+
+{% endif %}
+
+## LinearItemType {#linearitemtype}
+
+### Signature
+
+```yql
+LinearItemType(LinearType)->linear type parameter
+LinearItemType(DynamicLinearType)->linear type parameter
+```
+
+These functions are available starting with version [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.04.md).
+
+{% if backend_name == "YDB" %}
+
+These functions require a selected language version of `2025.04` or later. The server setting `TableServiceConfig.DefaultLangVer` defaults to `202501`, which does not meet this requirement. To run these examples, an administrator must configure the server to use language version `2025.04` or later.
+
+{% endif %}
+If these functions are passed a type, they perform the inverse of [LinearType](#lineartype) or [DynamicLinearType](#lineartype) — they return the type of the linear type parameter.
+
+{% if feature_codegen %}
+
+If these functions are passed a type handle, they perform the inverse of [LinearTypeHandle](#lineartypehandle) or [DynamicLinearTypeHandle](#lineartypehandle)—they return the handle of the parameter type based on the linear type handle.
+
+{% endif %}
+
+### Examples
+
+```yql
+SELECT FormatType(LinearItemType(
+    ParseType("Linear<Int32>")
+)); -- Int32
+```
+
+{% if feature_codegen %}
+
+```yql
+SELECT FormatType(LinearItemType(
+    TypeHandle(LinearType(Int32))
 )); -- Int32
 ```
 
@@ -398,7 +467,9 @@ SELECT FormatType(ListTypeHandle(
 )); -- List<Bool>
 ```
 
-### EmptyListTypeHandle and EmptyDictTypeHandle
+<a id="emptylisttypehandle-and-emptydicttypehandle"></a>
+
+### EmptyListTypeHandle and EmptyDictTypeHandle {#empty-list-dict-type-handle}
 
 Constructs a handle for an empty list or dictionary.
 
@@ -564,7 +635,9 @@ SELECT FormatType(VariantTypeHandle(
 )); -- Variant<Int32, String>
 ```
 
-### VoidTypeHandle and NullTypeHandle
+<a id="voidtypehandle-and-nulltypehandle"></a>
+
+### VoidTypeHandle and NullTypeHandle {#void-null-type-handle}
 
 Constructing a handle for Void and Null types, respectively.
 
@@ -652,6 +725,32 @@ Getting the number of arguments in a lambda function.
 ```yql
 SELECT LambdaArgumentsCount(($x, $y)->($x+$y))
 ; -- 2
+```
+
+### LinearTypeHandle and DynamicLinearTypeHandle {#lineartypehandle}
+
+#### Signature
+
+```yql
+LinearTypeHandle(TypeHandle)->handle of a static linear type
+DynamicLinearTypeHandle(TypeHandle)->handle of a dynamic linear type
+```
+
+Functions available starting with version [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.04.md).
+
+{% if backend_name == "YDB" %}
+
+These functions require a selected language version of `2025.04` or later. The server setting `TableServiceConfig.DefaultLangVer` defaults to `202501`, which does not meet this requirement. To run these examples, an administrator must configure the server to use language version `2025.04` or later.
+
+{% endif %}
+These functions construct a handle of a static or dynamic linear type based on the passed handle of the parameter type.
+
+#### Examples
+
+```yql
+SELECT FormatType(LinearTypeHandle(
+    TypeHandle(DataType("Bool"))
+)); -- Linear<Bool>
 ```
 
 {% endif %}

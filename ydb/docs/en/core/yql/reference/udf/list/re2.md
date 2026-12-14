@@ -9,12 +9,20 @@ Re2::Capture(pattern:String, options:Struct<...>?) -> (string:String?) -> Struct
 Re2::FindAndConsume(pattern:String, options:Struct<...>?) -> (string:String?) -> List<String>
 Re2::Replace(pattern:String, options:Struct<...>?) -> (string:String?, replacement:String) -> String?
 Re2::Count(pattern:String, options:Struct<...>?) -> (string:String?) -> Uint32
+Re2::IsValidRegexp(pattern:String?, options:Struct<...>?) -> Bool
 Re2::Options([CaseSensitive:Bool?,DotNl:Bool?,Literal:Bool?,LogErrors:Bool?,LongestMatch:Bool?,MaxMem:Uint64?,NeverCapture:Bool?,NeverNl:Bool?,OneLine:Bool?,PerlClasses:Bool?,PosixSyntax:Bool?,Utf8:Bool?,WordBoundary:Bool?]) -> Struct<CaseSensitive:Bool,DotNl:Bool,Literal:Bool,LogErrors:Bool,LongestMatch:Bool,MaxMem:Uint64,NeverCapture:Bool,NeverNl:Bool,OneLine:Bool,PerlClasses:Bool,PosixSyntax:Bool,Utf8:Bool,WordBoundary:Bool>
 ```
 
 The Re2 module supports regular expressions based on [google::RE2](https://github.com/google/re2) with a wide range of features provided ([see the official documentation](https://github.com/google/re2/wiki/Syntax)).
 
 By default, the UTF-8 mode is enabled automatically if the regular expression is a valid UTF-8-encoded string, but is not a valid ASCII string. You can manually control the settings of the re2 library, if you pass the result of the `Re2::Options` function as the second argument to other module functions, next to the regular expression.
+
+{% note info "Note" %}
+
+All regular expressions passed to functions other than `Re2::IsValidRegexp` must be valid. Otherwise, your query may fail.
+Starting from version [YQL 2025.03](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.03.md#changes-in-re2-module-re2-module), such a query will definitely fail.
+
+{% endnote %}
 
 {% note warning %}
 
@@ -64,6 +72,10 @@ Result type: a structure with the fields of the type `String?`.
 
 For more information about working with structures in YQL, see the [section on containers](../../types/containers.md).
 
+During query compilation, `Re2::Capture` parses the pattern with default options to determine the result fields. The supplied `options` apply at runtime and do not override this preliminary check. For example, `Re2::IsValidRegexp("[", Re2::Options(true AS Literal))` returns `true`, but `Re2::Capture("[", Re2::Options(true AS Literal))("[")` fails during query compilation.
+
+Options can also change the number of capture groups at runtime while preserving the struct fields inferred during compilation. For example, `Re2::Capture("(a)", Re2::Options(true AS Literal))("(a)")` returns `_0 = "(a)"` and `_1 = NULL`: field `_1` is inferred from the default pattern, but the literal match has no capture group.
+
 ## Re2::FindAndConsume {#findandconsume}
 
 Searches for all occurrences of the regular expression in the passed text and returns a list of values corresponding to the parenthesized part of the regular expression for each occurrence.
@@ -79,6 +91,10 @@ Works as follows:
 
 Returns the number of non-overlapping substrings of the input string that have matched the regular expression.
 
+## Re2::IsValidRegexp {#isvalidregexp}
+
+Checks if the passed string is a valid regular expression pattern according to Re2 syntax. The optional `options` parameter specifies parsing settings for validation. Successful validation with these settings does not guarantee that the pattern will pass the preliminary check with default options in [`Re2::Capture`](#capture).
+
 ## Re2::Options {#options}
 
 Notes on Re2::Options from the official [repository](https://github.com/google/re2/blob/main/re2/re2.h#L595-L617)
@@ -88,7 +104,7 @@ Notes on Re2::Options from the official [repository](https://github.com/google/r
 || CaseSensitive:Bool? | true | match is case-sensitive (regexp can override with (?i) unless in posix_syntax mode) ||
 || DotNl:Bool? | false | let `.` match `\n` (default ) ||
 || Literal:Bool? | false | interpret string as literal, not regexp ||
-|| LogErrors:Bool? | true | log syntax and execution errors to ERROR ||
+|| LogErrors:Bool? | true | this option is ignored ||
 || LongestMatch:Bool? | false | search for longest match, not first match ||
 || MaxMem:Uint64? | - | (see below) approx. max memory footprint of RE2 ||
 || NeverCapture:Bool? | false | parse all parents as non-capturing ||
@@ -120,4 +136,3 @@ SELECT
 ```
 
 In both cases, the word FOO will be found. Using the raw string @@regexp@@ lets you avoid double slashes.
-

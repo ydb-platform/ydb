@@ -1,6 +1,7 @@
 #include "kqp_column_expression_validation.h"
 
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/base/path.h>
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/gateway/kqp_gateway.h>
 #include <ydb/core/kqp/host/kqp_host.h>
@@ -11,6 +12,7 @@
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/scheme/scheme_type_info.h>
 #include <ydb/core/scheme/scheme_type_registry.h>
+#include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <yql/essentials/core/yql_gc_transformer.h>
 #include <yql/essentials/core/yql_type_annotation.h>
 #include <yql/essentials/minikql/mkql_type_ops.h>
@@ -19,6 +21,8 @@
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/actors/core/log.h>
+
+#include <util/generic/algorithm.h>
 
 #include <optional>
 
@@ -35,6 +39,7 @@ constexpr char ValidationTimeout[] = "KQP column expression validation timed out
 
 using TValidationInput = NKikimrKqp::TColumnExpressionValidationInput;
 using TColumn = NKikimrSchemeOp::TColumnDescription;
+using TNavigate = NSchemeCache::TSchemeCacheNavigate;
 
 struct TExpressionToValidate {
     const TColumn& Column;
@@ -197,20 +202,20 @@ private:
         }
 
         if (TActivationContext::Now() >= Deadline) {
-            return Reply(Ydb::StatusIds::TIMEOUT, {TIssue(ValidationTimeout)});
+            return ReplyTimeout();
         }
         if (internalError) {
             return Reply(Ydb::StatusIds::INTERNAL_ERROR, {TIssue("Internal column expression validation failure")});
         }
         if (!valid) {
-            return Reply(Ydb::StatusIds::BAD_REQUEST, Ctx.IssueManager.GetIssues());
+            return FinishValidation(Ydb::StatusIds::BAD_REQUEST);
         }
 
         if (NextExpression < Columns.Expressions.size()) {
             Send(SelfId(), new TEvents::TEvWakeup());
             return;
         }
-        Reply(Ydb::StatusIds::SUCCESS);
+        FinishValidation(Ydb::StatusIds::SUCCESS);
     }
 
     bool ValidateBatch() {
@@ -234,6 +239,80 @@ private:
             progressed = true;
         }
         return true;
+    }
+
+    void FinishValidation(Ydb::StatusIds::StatusCode status) {
+        const auto& record = Request->Get()->Record;
+        const auto& database = record.GetLogicalDatabase();
+        const auto& computeDatabase = record.GetExpectedComputeDatabase();
+        const auto& root = AppData()->DomainsInfo->GetDomain()->Name;
+        if (!record.HasLogicalDatabase() || (database == computeDatabase && database == CanonizePath(root))) {
+            return Reply(status, Ctx.IssueManager.GetIssues());
+        }
+
+        const auto now = TActivationContext::Now();
+        if (now >= Deadline) {
+            return ReplyTimeout();
+        }
+
+        auto navigate = MakeHolder<TNavigate>();
+        navigate->DatabaseName = root;
+        const auto addEntry = [&](const TString& path) {
+            auto& entry = navigate->ResultSet.emplace_back();
+            entry.Path = SplitPath(path);
+            entry.Operation = TNavigate::OpPath;
+            entry.RedirectRequired = false;
+            entry.SyncVersion = true;
+        };
+        // Check the route after compiling, when either the result or a config error can be stale.
+        addEntry(database);
+        if (computeDatabase != database) {
+            addEntry(computeDatabase);
+        }
+
+        ValidationStatus = status;
+        Become(&TThis::StateCheckComputeRoute);
+        Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(navigate.Release()), IEventHandle::FlagTrackDelivery);
+        Schedule(Deadline - now, new TEvents::TEvWakeup());
+    }
+
+    STATEFN(StateCheckComputeRoute) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, HandleComputeRoute);
+            cFunc(TEvents::TEvUndelivered::EventType, ReplyRouteUnavailable);
+            cFunc(TEvents::TEvWakeup::EventType, ReplyTimeout);
+        }
+    }
+
+    void HandleComputeRoute(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
+        if (TActivationContext::Now() >= Deadline) {
+            return ReplyTimeout();
+        }
+        const auto& result = *ev->Get()->Request;
+        if (result.ErrorCount || result.ResultSet.empty() || AnyOf(result.ResultSet, [](const auto& entry) {
+                return entry.Status != TNavigate::EStatus::Ok || !entry.DomainInfo
+                    || (entry.Path.size() != 1 && entry.Kind != TNavigate::KindSubdomain && entry.Kind != TNavigate::KindExtSubdomain);
+            })) {
+            return ReplyRouteUnavailable();
+        }
+
+        const auto& logical = *result.ResultSet.front().DomainInfo;
+        const auto& compiler = *result.ResultSet.back().DomainInfo;
+        if (logical.GetComputeDomainKey() != compiler.DomainKey) {
+            return Reply(Ydb::StatusIds::UNAVAILABLE, {TIssue("Database compute mapping changed during column expression validation")});
+        }
+        Reply(ValidationStatus, Ctx.IssueManager.GetIssues());
+    }
+
+    void ReplyRouteUnavailable() {
+        if (TActivationContext::Now() >= Deadline) {
+            return ReplyTimeout();
+        }
+        Reply(Ydb::StatusIds::UNAVAILABLE, {TIssue("Database compute mapping could not be rechecked")});
+    }
+
+    void ReplyTimeout() {
+        Reply(Ydb::StatusIds::TIMEOUT, {TIssue(ValidationTimeout)});
     }
 
     void Reply(Ydb::StatusIds::StatusCode status, const TIssues& issues = {}) {
@@ -326,6 +405,7 @@ private:
     std::optional<TGeneratedColumnValidation> Validation;
     NKikimrSchemeOp::TTableDescription Result;
     size_t NextExpression = 0;
+    Ydb::StatusIds::StatusCode ValidationStatus = Ydb::StatusIds::SUCCESS;
 };
 
 } // namespace

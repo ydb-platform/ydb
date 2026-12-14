@@ -22,6 +22,8 @@ message TColumnExpressionValidationInput {
 message TEvValidateColumnExpressionsRequest {
     optional TColumnExpressionValidationInput Input = 1;
     optional uint64 DeadlineMicros = 2;
+    // Recheck the logical database's compute route before replying.
+    optional string LogicalDatabase = 3;
     // Verify that a remotely selected compiler still serves this compute database.
     optional string ExpectedComputeDatabase = 4;
 }

@@ -9,7 +9,7 @@
 namespace NKikimr::NDiscovery {
 
 Y_UNIT_TEST_SUITE(DatabaseNodeDiscovery) {
-    Y_UNIT_TEST(FollowsComputeModeChanges) {
+    Y_UNIT_TEST(SelectsComputeDatabase) {
         NActors::TTestActorRuntime runtime;
         TAppPrepare app(TAppPrepare::TLightweightTag{});
         app.AddDomain(TDomainsInfo::TDomain::ConstructEmptyDomain("Root").Release());
@@ -45,19 +45,16 @@ Y_UNIT_TEST_SUITE(DatabaseNodeDiscovery) {
         };
 
         struct TScenario {
-            TMode Initial;
-            TMode Final;
+            TMode Mode;
             bool NoPublisher = false;
         };
         const TVector<TScenario> modes = {
-            {TMode::EServerlessComputeResourcesModeUnspecified, TMode::EServerlessComputeResourcesModeUnspecified},
-            {TMode::EServerlessComputeResourcesModeShared, TMode::EServerlessComputeResourcesModeShared},
-            {TMode::EServerlessComputeResourcesModeExclusive, TMode::EServerlessComputeResourcesModeExclusive},
-            {TMode::EServerlessComputeResourcesModeShared, TMode::EServerlessComputeResourcesModeExclusive},
-            {TMode::EServerlessComputeResourcesModeExclusive, TMode::EServerlessComputeResourcesModeShared},
-            {TMode::EServerlessComputeResourcesModeUnspecified, TMode::EServerlessComputeResourcesModeUnspecified, true},
+            {TMode::EServerlessComputeResourcesModeUnspecified},
+            {TMode::EServerlessComputeResourcesModeShared},
+            {TMode::EServerlessComputeResourcesModeExclusive},
+            {TMode::EServerlessComputeResourcesModeUnspecified, true},
         };
-        for (const auto& [mode, finalMode, noPublisher] : modes) {
+        for (const auto& [mode, noPublisher] : modes) {
             const bool legacy = mode == TMode::EServerlessComputeResourcesModeUnspecified;
             const bool useShared = mode == TMode::EServerlessComputeResourcesModeShared;
             const auto& expected = useShared ? shared : tenant;
@@ -95,18 +92,6 @@ Y_UNIT_TEST_SUITE(DatabaseNodeDiscovery) {
                 UNIT_ASSERT(error->Get()->Status == TEvDiscovery::TEvError::RESOLVE_ERROR);
                 UNIT_ASSERT_STRING_CONTAINS(error->Get()->Error,
                     TStringBuilder() << "Compute nodes are unavailable for database '" << tenant << "'");
-                continue;
-            }
-            if (!legacy) {
-                // The old board remains reachable while the logical compute mode changes.
-                navigate = runtime.GrabEdgeEvent<TEvNavigate>(scheme);
-                UNIT_ASSERT_VALUES_EQUAL(CanonizePath(navigate->Get()->Request->ResultSet.front().Path), tenant);
-                UNIT_ASSERT(navigate->Get()->Request->ResultSet.front().SyncVersion);
-                reply(navigate, tenant, TNavigate::KindExtSubdomain, tenantId, sharedId, finalMode);
-            }
-            if (mode != finalMode) {
-                const auto error = runtime.GrabEdgeEvent<TEvDiscovery::TEvError>(edge);
-                UNIT_ASSERT(error->Get()->Status == TEvDiscovery::TEvError::RESOLVE_ERROR);
                 continue;
             }
             const auto data = runtime.GrabEdgeEvent<TEvDiscovery::TEvDiscoveryData>(edge);

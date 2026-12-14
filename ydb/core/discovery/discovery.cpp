@@ -688,10 +688,6 @@ class TDiscoverer: public TActorBootstrapped<TDiscoverer> {
     TString LookupDatabase;
     TActorId BoardLookup;
     bool ResolveResources = false;
-    bool RecheckMapping = false;
-    bool CheckingMapping = false;
-    TPathId LogicalDomainId;
-    TPathId ComputeDomainId;
     ui64 LookupCookie = 0;
 
     bool IsLongPoll() const {
@@ -796,10 +792,6 @@ public:
             {"entry", entry.ToString()});
 
         if (response->ErrorCount > 0) {
-            if (CheckingMapping) {
-                return Reply(new TEvDiscovery::TEvError(TEvDiscovery::TEvError::RESOLVE_ERROR,
-                    "Database compute mapping could not be rechecked"));
-            }
             switch (entry.Status) {
             case NSchemeCache::TSchemeCacheNavigate::EStatus::PathErrorUnknown:
             case NSchemeCache::TSchemeCacheNavigate::EStatus::RootUnknown:
@@ -831,56 +823,23 @@ public:
                 "Requested path is not database name"));
         }
 
-        auto info = entry.DomainInfo;
-        const auto computeDomainId = NeedResolveResources(info) ? info->ResourcesDomainKey : info->DomainKey;
-        if (CheckingMapping) {
-            if (info->DomainKey != LogicalDomainId || computeDomainId != ComputeDomainId) {
-                return Reply(new TEvDiscovery::TEvError(TEvDiscovery::TEvError::RESOLVE_ERROR,
-                    "Database compute mapping changed during node lookup"));
-            }
-            CheckingMapping = false;
-            MaybeReply();
-            return;
-        }
-        if (!CacheId && !ResolveResources) {
-            LogicalDomainId = info->DomainKey;
-            ComputeDomainId = computeDomainId;
-            RecheckMapping = info->IsServerless();
-        }
+        const auto& info = *entry.DomainInfo;
         if (IsLongPoll() && !ResolveResources) {
-            Poll.DatabaseId = info->DomainKey;
+            Poll.DatabaseId = info.DomainKey;
         }
-        if (NeedResolveResources(info)) {
+        const auto& computeDomain = info.GetComputeDomainKey();
+        if (computeDomain != info.DomainKey) {
             YDB_LOG_DEBUG_COMP(NKikimrServices::DISCOVERY, "Resolve resources domain",
-                {"domainKey", info->DomainKey},
-                {"resourcesDomainKey", info->ResourcesDomainKey});
+                {"domainKey", info.DomainKey},
+                {"resourcesDomainKey", computeDomain});
 
-            Navigate(info->ResourcesDomainKey);
+            Navigate(computeDomain);
             ResolveResources = true;
         } else if (!CacheId || ResolveResources || IsLongPoll()) {
             Lookup(CanonizePath(entry.Path));
         }
 
         MaybeReply();
-    }
-
-    static bool NeedResolveResources(TIntrusivePtr<NSchemeCache::TDomainInfo> domainInfo) {
-        if (!domainInfo->IsServerless()) {
-            return false;
-        }
-
-        if (domainInfo->ServerlessComputeResourcesMode.Empty()) {
-            return true;
-        }
-
-        switch (*domainInfo->ServerlessComputeResourcesMode) {
-            case NKikimrSubDomains::EServerlessComputeResourcesModeExclusive:
-                return false;
-            case NKikimrSubDomains::EServerlessComputeResourcesModeShared:
-                return true;
-            default:
-                return true;
-        }
     }
 
     void MaybeReply() {
@@ -897,13 +856,6 @@ public:
             }
             return Reply(new TEvDiscovery::TEvError(TEvDiscovery::TEvError::RESOLVE_ERROR,
                 "Database nodes resolve failed with no certain result"));
-        }
-
-        if (RecheckMapping && !LookupResponse->InfoEntries.empty()) {
-            RecheckMapping = false;
-            CheckingMapping = true;
-            Navigate(Database, /*syncVersion=*/true);
-            return;
         }
 
         LookupResponse->Database = LookupDatabase;
@@ -960,7 +912,7 @@ public:
     }
 
     template <typename T>
-    void Navigate(const T& id, bool syncVersion = false) {
+    void Navigate(const T& id) {
         YDB_LOG_TRACE_COMP(NKikimrServices::DISCOVERY, "Navigate",
             {"path", id});
 
@@ -971,7 +923,6 @@ public:
         entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpPath;
         entry.RedirectRequired = false;
         FillNavigateKey(id, entry);
-        entry.SyncVersion = syncVersion;
 
         Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()));
         SchemeCacheResponse.Reset();

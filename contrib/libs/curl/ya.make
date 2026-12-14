@@ -64,6 +64,12 @@ IF (OS_DARWIN)
     )
 ENDIF()
 
+IF (ARCADIA_CURL_DISABLE_PROXY == "yes")
+    CFLAGS(
+        -DCURL_DISABLE_PROXY
+    )
+ENDIF()
+
 SRCS(
     lib/altsvc.c
     lib/amigaos.c

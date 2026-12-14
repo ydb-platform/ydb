@@ -7,7 +7,6 @@
 
 namespace NKikimr::NReplication::NController {
 
-IActor* CreateStreamCreator(TReplication* replication, ui64 targetId, const TActorContext& ctx, bool describeOnly = false);
 struct TStreamCreatorSettings {
     TRequired<TActorId> Parent;
     TRequired<TActorId> Proxy;
@@ -31,6 +30,7 @@ struct TStreamCreatorSettings {
     bool SupportsKeyRangeAutopartitioning = false;
 };
 
+IActor* CreateStreamCreator(TReplication* replication, ui64 targetId, const TActorContext& ctx, bool describeOnly = false);
 IActor* CreateStreamCreator(TStreamCreatorSettings settings);
 
 }

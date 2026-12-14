@@ -5,7 +5,6 @@
 
 namespace NKikimr::NReplication::NController {
 
-IActor* CreateDstRemover(TReplication* replication, ui64 targetId, const TActorContext& ctx);
 struct TDstRemoverSettings {
     TRequired<TActorId> Parent;
     TRequired<ui64> SchemeShardId;
@@ -17,6 +16,7 @@ struct TDstRemoverSettings {
     TPathId ReplicationPathId;
 };
 
+IActor* CreateDstRemover(TReplication* replication, ui64 targetId, const TActorContext& ctx);
 IActor* CreateDstRemover(TDstRemoverSettings settings);
 
 }

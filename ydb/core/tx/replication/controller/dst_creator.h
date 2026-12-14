@@ -30,7 +30,6 @@ bool CheckReplicationConfig(
     EConsistencyLevel consistency,
     TString& error);
 
-IActor* CreateDstCreator(TReplication* replication, ui64 targetId, const TActorContext& ctx, bool probeOnly = false);
 struct TDstCreatorSettings {
     TRequired<TActorId> Parent;
     TRequired<ui64> SchemeShardId;
@@ -66,6 +65,7 @@ struct TDstTopicCreatorSettings {
     bool Switchover = false;
 };
 
+IActor* CreateDstCreator(TReplication* replication, ui64 targetId, const TActorContext& ctx, bool probeOnly = false);
 IActor* CreateDstCreator(TDstCreatorSettings settings);
 IActor* CreateDstTopicCreator(TDstTopicCreatorSettings settings, TTopicMirrorSettings&& topicMirror);
 

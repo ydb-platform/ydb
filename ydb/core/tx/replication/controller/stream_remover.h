@@ -5,7 +5,6 @@
 
 namespace NKikimr::NReplication::NController {
 
-IActor* CreateStreamRemover(TReplication* replication, ui64 targetId, const TActorContext& ctx);
 struct TStreamRemoverSettings {
     TRequired<TActorId> Parent;
     TRequired<TActorId> Proxy;
@@ -17,6 +16,7 @@ struct TStreamRemoverSettings {
     TString SrcIdentity; // topics followed by schema sync: the creation the consumer was added to
 };
 
+IActor* CreateStreamRemover(TReplication* replication, ui64 targetId, const TActorContext& ctx);
 IActor* CreateStreamRemover(TStreamRemoverSettings settings);
 
 }

@@ -7,7 +7,6 @@ namespace NKikimr::NReplication::NController {
 
 struct TTopicMirrorSettings;
 
-IActor* CreateDstAlterer(TReplication* replication, ui64 targetId, const TActorContext& ctx);
 struct TDstAltererSettings {
     TRequired<TActorId> Parent;
     TRequired<ui64> SchemeShardId;
@@ -31,6 +30,7 @@ struct TDstTopicAltererSettings {
     ui32 PartitionCount = 0;
 };
 
+IActor* CreateDstAlterer(TReplication* replication, ui64 targetId, const TActorContext& ctx);
 IActor* CreateDstAlterer(TDstAltererSettings settings);
 IActor* CreateDstTopicAlterer(TDstTopicAltererSettings settings, TTopicMirrorSettings&& topicMirror);
 

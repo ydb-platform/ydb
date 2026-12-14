@@ -412,7 +412,7 @@ Y_UNIT_TEST_SUITE(DDisk) {
             UNIT_ASSERT(res->Get()->Record.GetStatus() == NKikimrBlobStorage::NDDisk::TReplyStatus::OK);
         }
 
-        // Reconnect a tablet with a new (higher) generation.
+        // Reconnect a tablet with the given generation, the current one or a higher one.
         // After this call PBCreds[tabletIdx].Generation == newGeneration.
         void BumpGeneration(ui32 tabletIdx, ui32 newGeneration) {
             PBCreds[tabletIdx].Generation = newGeneration;
@@ -1285,7 +1285,9 @@ Y_UNIT_TEST_SUITE(DDisk) {
         auto info = f.GetPBInfo(false, true);
         UNIT_ASSERT(!info->Get()->EraseBarriers.contains({f.PBCreds[0].TabletId, 0}));
 
-        // A delayed registration from before retirement must not recreate it.
+        // A delayed registration from before retirement must not recreate it. The retirement released the
+        // connection, so the registration comes over a new one of the same generation.
+        f.BumpGeneration(0, f.PBCreds[0].Generation);
         f.Env.Runtime->Send(new IEventHandle(f.PBServiceId, f.Edge,
             new NDDisk::TEvRegisterPersistentBuffer(f.PBCreds[0], token)), f.Edge.NodeId());
         auto stale = f.Env.WaitForEdgeActorEvent<NDDisk::TEvRegisterPersistentBufferResult>(f.Edge, false);

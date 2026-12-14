@@ -143,7 +143,7 @@ using TAsyncDescribePublicationResult = NThreading::TFuture<TDescribePublication
 //! to TWriteMessage::DeferredPublication() and call Publish() to make the writes visible.
 //! Requires the server feature flag EnableTopicDeferredPublish for all publication requests and writes.
 //! The feature flag defaults to false.
-//! After queuing writes through IProducer, wait for a successful Flush() before calling Publish() or CancelPublication().
+//! After queuing writes through IProducer, wait for a successful Flush() before calling Publish().
 class TDeferredPublishClient {
     class TImpl;
 
@@ -161,6 +161,7 @@ public:
         const TPublishSettings& settings = {});
 
     //! Discards a deferred publication. Waits for outstanding write acknowledgements tracked by this handle.
+    //! Producer writes that are still queued can race with cancellation.
     TAsyncCancelPublicationResult CancelPublication(
         const TDeferredPublication& publication,
         const TCancelPublicationSettings& settings = {});

@@ -3,6 +3,7 @@
 #include <ydb/core/kqp/common/simple/kqp_event_ids.h>
 #include <ydb/core/protos/kqp_column_expressions.pb.h>
 #include <ydb/library/actors/core/event_pb.h>
+#include <ydb/public/api/protos/ydb_status_codes.pb.h>
 
 #include <util/datetime/base.h>
 #include <util/generic/hash_set.h>

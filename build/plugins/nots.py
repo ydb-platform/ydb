@@ -917,7 +917,10 @@ def _TS_CHECK_CONFIGURE(unit: ymake.Unit, validation_mode: str) -> None:
     # User recipes may consume node_modules and build outputs (e.g. container contexts).
     user_recipes = unit.get_subst("TEST_RECIPES_VALUE").strip()
     unit.set(["TEST_RECIPES_VALUE", ""])
-    peers = []
+    # Cached CI discovery needs workspace edges even when the layer already contains the peers.
+    peers = pm.get_local_peers(pj)
+    unit.ondepends(peers)
+    outputs_to_extract = [pm.module_path]
     if _use_hermetic_node_modules(unit):
         unit.on_setup_extract_node_modules_layer_recipe(pm.module_path)
     else:
@@ -926,9 +929,8 @@ def _TS_CHECK_CONFIGURE(unit: ymake.Unit, validation_mode: str) -> None:
         # The recipe installs from the isolated test source sandbox, not build inputs.
         unit.ondata(["arcadia/" + filename for filename in common_config_inputs(pj, pm.sources_root)])
         unit.on_setup_install_node_modules_recipe(pm.module_path)
-        peers = pm.get_local_peers(pj)
-        unit.ondepends(peers)
-    unit.on_setup_extract_output_tars_recipe([pm.module_path, *peers])
+        outputs_to_extract.extend(peers)
+    unit.on_setup_extract_output_tars_recipe(outputs_to_extract)
     __set_append(unit, "TEST_RECIPES_VALUE", user_recipes)
 
     test_env_value = None

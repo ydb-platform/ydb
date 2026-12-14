@@ -241,8 +241,15 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesWithDeferredCommits) {
 
     void WaitForPublicationWrites(
         ui64 count, const TString& queryName, TDeferredPublishClient& client, std::optional<ui64> previousPublication = std::nullopt) {
+        const auto deadline = TInstant::Now() + TStreamingTestFixture::TEST_OPERATION_TIMEOUT;
         WaitFor(TStreamingTestFixture::TEST_OPERATION_TIMEOUT, "deferred topic writes", [&](TString& error) {
-            const auto result = client.ListPublications().ExtractValueSync();
+            const auto listTimeout = deadline - TInstant::Now();
+            if (!listTimeout) {
+                return false;
+            }
+            auto list = client.ListPublications(TListPublicationsSettings().ClientTimeout(listTimeout));
+            UNIT_ASSERT_C(list.Wait(deadline), "Timed out listing publications for " << queryName);
+            const auto result = list.ExtractValue();
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
             ui64 registered = 0;
             for (const auto& publication : result.GetPublications()) {
@@ -250,7 +257,14 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesWithDeferredCommits) {
                     continue;
                 }
 
-                const auto info = client.DescribePublication(TDeferredPublication(publication.IntPublicationId)).ExtractValueSync();
+                const auto describeTimeout = deadline - TInstant::Now();
+                if (!describeTimeout) {
+                    return false;
+                }
+                auto description = client.DescribePublication(
+                    TDeferredPublication(publication.IntPublicationId), TDescribePublicationSettings().ClientTimeout(describeTimeout));
+                UNIT_ASSERT_C(description.Wait(deadline), "Timed out describing publication " << publication.IntPublicationId);
+                const auto info = description.ExtractValue();
                 UNIT_ASSERT_C(info.IsSuccess(), info.GetIssues().ToString());
                 if (!info.GetPublication().Destinations.empty()) {
                     ++registered;
@@ -259,6 +273,16 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesWithDeferredCommits) {
 
             error = TStringBuilder() << registered << " / " << count << " publications registered writes for " << queryName;
             return registered >= count;
+        });
+    }
+
+    void WaitForDeferredWriteAck(TStreamingTestFixture & fixture) {
+        // Registration precedes the write. Only the deferred sink contributes unpublished bytes.
+        const auto sink = fixture.GetCounters()->GetSubgroup("subsystem", "DqSinkTracker")->GetSubgroup("sink", "PqSink");
+        const auto unpublished = sink->GetCounter("DeferredPublication/UnpublishedDataSize");
+        const auto inFlyData = sink->GetCounter("InFlyData");
+        WaitFor(TStreamingTestFixture::TEST_OPERATION_TIMEOUT, "deferred write acknowledgement", [&] {
+            return unpublished->Val() > 0 && inFlyData->Val() == 0;
         });
     }
 
@@ -340,6 +364,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesWithDeferredCommits) {
 
         WaitForPublicationWrites(1, queryName, *sdkClient);
         ValidatePublicationsCount(1, queryName, *sdkClient);
+        WaitForDeferredWriteAck(*this);
 
         ExecQuery(fmt::format(R"(
             DROP STREAMING QUERY `{query_name}`;)", "query_name"_a = queryName));
@@ -1498,13 +1523,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesWithDeferredCommits) {
         const std::vector<TPublicationSummary>& publications = ValidatePublicationsCount(/* count */ 1, queryName, *sdkClient);
         EnsureTopicEndOffset(outputTopicName, /* endOffset */ 0, LocalTopics);
 
-        // The destination is registered during writer initialization, before the write is acknowledged.
-        const auto sink = GetCounters()->GetSubgroup("subsystem", "DqSinkTracker")->GetSubgroup("sink", "PqSink");
-        const auto inFlyData = sink->GetCounter("InFlyData");
-        const auto sent = sink->GetCounter("EgressDataRate", true);
-        WaitFor(TEST_OPERATION_TIMEOUT, "deferred write acknowledgement", [&] {
-            return sent->Val() > 0 && inFlyData->Val() == 0;
-        });
+        WaitForDeferredWriteAck(*this);
 
         // Commit publication in front of query
         {

@@ -376,7 +376,7 @@ public:
             auto result = SessionCtx->Query().Results.FindPtr(id);
             if (result) {
                 queryPlans.push_back(result->QueryPlan.empty()
-                    ? SerializeAnalyzePlan(result->QueryStats)
+                    ? SerializeAnalyzePlan(result->QueryStats, {}, SessionCtx->Config().GetEnableCompilerOptimizations())
                     : result->QueryPlan);
                 AddQueryStats(queryResult.QueryStats, std::move(result->QueryStats));
             }
@@ -456,7 +456,7 @@ public:
             }
             if (exprRoot) {
                 prepareResult.PreparingQuery = std::move(QueryCtx->PreparingQuery);
-                prepareResult.PreparingQuery->MutablePhysicalQuery()->SetQueryAst(KqpExprToPrettyString(*exprRoot, ExprCtx));
+                prepareResult.PreparingQuery->MutablePhysicalQuery()->SetQueryAst(KqpExprToPrettyString(*exprRoot, ExprCtx, TransformCtx && TransformCtx->Config->GetEnableCompilerOptimizations()));
             }
             return;
         }
@@ -549,7 +549,7 @@ public:
             return;
         }
         for (const auto& resultPart : rewriteResults) {
-            YQL_CLOG(DEBUG, ProviderKqp) << "Splitted query part: " << KqpExprToPrettyString(*resultPart, *ExprCtxStorage);
+            YQL_CLOG(DEBUG, ProviderKqp) << "Splitted query part: " << KqpExprToPrettyString(*resultPart, *ExprCtxStorage, SessionCtx->Config().GetEnableCompilerOptimizations());
         }
 
         result.Ctx = ExprCtxStorage;
@@ -1718,7 +1718,7 @@ private:
         if (!CompileExpr(*queryAst.Root, queryExpr, ctx, ModuleResolver.get(), nullptr)) {
             return result;
         }
-        YQL_CLOG(INFO, CoreDq) << "Compiled query:\n" << KqpExprToPrettyString(*queryExpr, ctx);
+        YQL_CLOG(INFO, CoreDq) << "Compiled query:\n" << KqpExprToPrettyString(*queryExpr, ctx, SessionCtx->Config().GetEnableCompilerOptimizations());
 
         if (!CheckIsBatch(queryExpr, ctx)) {
             return result;
@@ -1733,7 +1733,7 @@ private:
             TypesCtx->IgnoreExpandPg = false;
         }
 
-        YQL_CLOG(INFO, ProviderKqp) << "Compiled query:\n" << KqpExprToPrettyString(*queryExpr, ctx);
+        YQL_CLOG(INFO, ProviderKqp) << "Compiled query:\n" << KqpExprToPrettyString(*queryExpr, ctx, SessionCtx->Config().GetEnableCompilerOptimizations());
 
         result.NeedToSplit = Config->GetEnableCreateTableAs() && NeedToSplit(queryExpr, ctx);
         result.QueryExpr = queryExpr;

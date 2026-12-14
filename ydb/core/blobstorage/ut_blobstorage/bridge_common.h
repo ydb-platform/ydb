@@ -1,5 +1,8 @@
 #pragma once
 
+#include <ydb/core/base/counters.h>
+#include <ydb/core/base/tabletid.h>
+#include <ydb/core/blobstorage/base/bridge_events.h>
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
 #include <ydb/core/blobstorage/nodewarden/node_warden_events.h>
 #include <ydb/core/sys_view/common/events.h>
@@ -13,6 +16,45 @@
 // helpers shared by bridge tests
 namespace NBridgeTest {
 
+    inline ::NMonitoring::TDynamicCounterPtr GetBridgeRequestCounters(TEnvironmentSetup& env, ui32 nodeId,
+            const TString& poolName) {
+        return GetServiceCounters(env.Runtime->GetNode(nodeId)->AppData->Counters, "dsproxynode")
+            ->GetSubgroup("subsystem", "bridge_request")->GetSubgroup("storagePool", poolName);
+    }
+
+    inline ::NMonitoring::TDynamicCounterPtr GetBridgeRequestCounters(TEnvironmentSetup& env, ui32 nodeId) {
+        return GetBridgeRequestCounters(env, nodeId, env.StoragePoolName);
+    }
+
+    inline auto GetBridgeHandleCounters(const ::NMonitoring::TDynamicCounterPtr& pool, const TString& handleClass,
+            const TString& sizeClass) {
+        return pool->GetSubgroup("handleClass", handleClass)->GetSubgroup("sizeClass", sizeClass);
+    }
+
+    inline auto GetBridgeCompletedRequests(const ::NMonitoring::TDynamicCounterPtr& counters, const TString& status) {
+        return counters->GetSubgroup("status", status)->GetCounter("completedRequests", true);
+    }
+
+    inline void CheckSingleBridgeResponseLatency(const ::NMonitoring::TDynamicCounterPtr& counters, TDuration elapsed) {
+        const auto hist = counters->FindHistogram("bridgeResponseTimeMs");
+        UNIT_ASSERT(hist);
+        const auto snapshot = hist->Snapshot();
+        const double elapsedMs = elapsed.MillisecondsFloat();
+        bool found = false;
+        for (ui32 i = 0; i < snapshot->Count(); ++i) {
+            const bool expected = !found && elapsedMs <= snapshot->UpperBound(i);
+            UNIT_ASSERT_VALUES_EQUAL_C(snapshot->Value(i), expected, "elapsed " << elapsed << " bucket " << i);
+            found |= expected;
+        }
+        UNIT_ASSERT(found);
+    }
+
+    // TDataChecker writes small blobs with the TabletLog handle class.
+    inline auto GetCompletedTestWrites(TEnvironmentSetup& env, ui32 nodeId, const TString& poolName) {
+        const auto pool = GetBridgeRequestCounters(env, nodeId, poolName);
+        return GetBridgeCompletedRequests(GetBridgeHandleCounters(pool, "PutTabletLog", "256"), "OK");
+    }
+
     // nodes of natively bridged cluster: 8 nodes per pile
     inline TNodeLocation GetBridgedLocation(ui32 nodeId) {
         NActorsInterconnect::TNodeLocation location;
@@ -21,6 +63,20 @@ namespace NBridgeTest {
         location.SetRack(TStringBuilder() << "rack_" << nodeId);
         location.SetUnit(TStringBuilder() << "unit_" << nodeId);
         return TNodeLocation(location);
+    }
+
+    inline TEnvironmentSetup::TSettings MakeLocalPileFirstSettings(bool enabled = true, ui32 numPiles = 2) {
+        TFeatureFlags featureFlags;
+        featureFlags.SetEnableBridgeProxyLocalPileFirstGet(enabled);
+        return {
+            .NodeCount = 8 * numPiles,
+            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+            .LocationGenerator = GetBridgedLocation,
+            .FeatureFlags = featureFlags,
+            .SelfManagementConfig = true,
+            .NumPiles = numPiles,
+            .AutomaticBootstrap = true,
+        };
     }
 
     // nodes of the cluster being converted have no pile names in their locations
@@ -33,12 +89,14 @@ namespace NBridgeTest {
     }
 
     // settings of the cluster to be converted into bridged one
-    inline TEnvironmentSetup::TSettings MakeUnbridgedSettings(bool setupHive = false, ui32 nodeCount = 9) {
+    inline TEnvironmentSetup::TSettings MakeUnbridgedSettings(bool setupHive = false, ui32 nodeCount = 9,
+            const TFeatureFlags& flags = {}) {
         return {
             .NodeCount = nodeCount, // 9 is one spare node to make disk reassignment possible
             .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
             .LocationGenerator = GetUnbridgedLocation,
             .SetupHive = setupHive,
+            .FeatureFlags = flags,
             .SelfManagementConfig = true,
             .AutomaticBootstrap = true,
         };
@@ -62,12 +120,148 @@ namespace NBridgeTest {
                 forward), nodeId);
     }
 
+    // keeps events matching the predicate until released
+    class TEventHold {
+        TEnvironmentSetup& Env;
+        const std::function<bool(IEventHandle&)> Predicate;
+        bool Hold = true;
+        std::vector<std::pair<ui32, std::unique_ptr<IEventHandle>>> Held;
+
+    public:
+        TEventHold(TEnvironmentSetup& env, std::function<bool(IEventHandle&)> predicate)
+            : Env(env)
+            , Predicate(std::move(predicate))
+        {}
+
+        bool Filter(ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+            if (Hold && Predicate(*ev)) {
+                Held.emplace_back(nodeId, std::move(ev));
+                return false;
+            }
+            return true;
+        }
+
+        bool HasHeld() const {
+            return !Held.empty();
+        }
+
+        void WaitForHeld() {
+            for (ui32 i = 0; i < 120 && Held.empty(); ++i) {
+                Env.Sim(TDuration::Seconds(1));
+            }
+            UNIT_ASSERT(!Held.empty());
+        }
+
+        void Release() {
+            Hold = false;
+            for (auto& [nodeId, ev] : std::exchange(Held, {})) {
+                ResendEvent(Env, nodeId, std::move(ev));
+            }
+        }
+    };
+
+    // runtime has the only filter function, this one combines several filters
+    class TFilterChain {
+        using TFilter = std::function<bool(ui32, std::unique_ptr<IEventHandle>&)>;
+
+        TEnvironmentSetup& Env;
+        std::deque<TFilter> Filters;
+        std::deque<TEventHold> Holds;
+
+    public:
+        TFilterChain(TEnvironmentSetup& env)
+            : Env(env)
+        {
+            Env.Runtime->FilterFunction = [this](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+                for (auto& filter : Filters) {
+                    if (!filter(nodeId, ev)) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+        }
+
+        ~TFilterChain() {
+            Env.Runtime->FilterFunction = {};
+        }
+
+        void Add(TFilter filter) {
+            Filters.push_back(std::move(filter));
+        }
+
+        TEventHold& AddHold(std::function<bool(IEventHandle&)> predicate) {
+            TEventHold& hold = Holds.emplace_back(Env, std::move(predicate));
+            Add([&hold](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) { return hold.Filter(nodeId, ev); });
+            return hold;
+        }
+    };
+
+    struct TBlockReads {
+        TSet<ui32> Tablet, GroupFence;
+
+        TBlockReads(TFilterChain& chain, ui64 tabletId) {
+            chain.Add([this, tabletId](ui32, std::unique_ptr<IEventHandle>& ev) {
+                if (ev->GetTypeRewrite() == TEvBlobStorage::EvVGetBlock) {
+                    const auto& record = ev->Get<TEvBlobStorage::TEvVGetBlock>()->Record;
+                    const ui32 groupId = record.GetVDiskID().GetGroupID();
+                    if (record.GetTabletId() == tabletId) {
+                        Tablet.insert(groupId);
+                    } else if (record.GetTabletId() == BridgeGroupFenceTabletId) {
+                        GroupFence.insert(groupId);
+                    }
+                }
+                return true;
+            });
+        }
+
+        void Clear() {
+            Tablet.clear();
+            GroupFence.clear();
+        }
+    };
+
+    // the tablet id and the group of the block written to a VDisk
+    inline std::optional<std::pair<ui64, ui32>> GetVBlock(IEventHandle& ev) {
+        if (ev.GetTypeRewrite() != TEvBlobStorage::EvVBlock) {
+            return std::nullopt;
+        }
+        const auto& record = ev.Get<TEvBlobStorage::TEvVBlock>()->Record;
+        return std::make_pair(record.GetTabletId(), record.GetVDiskID().GetGroupID());
+    }
+
+    // holds the group fence of the part heldPart, collecting every part getting it
+    inline TEventHold& HoldGroupFence(TFilterChain& chain, TSet<ui32>& fenced, ui32 heldPart) {
+        return chain.AddHold([&fenced, heldPart](IEventHandle& ev) {
+            const auto block = GetVBlock(ev);
+            if (!block || block->first != BridgeGroupFenceTabletId) {
+                return false;
+            }
+            fenced.insert(block->second);
+            return block->second == heldPart;
+        });
+    }
+
     // check that the read result contains exactly one blob with the expected data
     inline void CheckGetResult(const TEvBlobStorage::TEvGetResult& m, const TString& data) {
         UNIT_ASSERT_VALUES_EQUAL_C(m.Status, NKikimrProto::OK, m.ToString());
         UNIT_ASSERT_VALUES_EQUAL(m.ResponseSz, 1);
         UNIT_ASSERT_VALUES_EQUAL_C(m.Responses[0].Status, NKikimrProto::OK, m.ToString());
         UNIT_ASSERT_VALUES_EQUAL(m.Responses[0].Buffer.ConvertToString(), data);
+    }
+
+    inline void CheckCrossGroupPatch(TEnvironmentSetup& env, TActorId edge, ui32 sourceGroup, ui32 targetGroup,
+            const TLogoBlobID& originalId) {
+        const TLogoBlobID patchedId(originalId.TabletID(), 2, 1, 0, originalId.BlobSize(), 0);
+        using TDiff = TEvBlobStorage::TEvPatch::TDiff;
+        TArrayHolder<TDiff> diffs(new TDiff[1]);
+        diffs[0].Set(TString("X"), 0);
+        env.Runtime->WrapInActorContext(edge, [&] {
+            SendToBSProxy(edge, targetGroup, new TEvBlobStorage::TEvPatch(sourceGroup, originalId, patchedId, 0,
+                std::move(diffs), 1, env.Runtime->GetClock() + TDuration::Minutes(1)));
+        });
+        const auto result = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPatchResult>(edge, false);
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, NKikimrProto::OK, result->Get()->ToString());
     }
 
     inline const NKikimrBlobStorage::TBaseConfig::TGroup& FindGroup(const NKikimrBlobStorage::TBaseConfig& baseConfig,
@@ -150,13 +344,19 @@ namespace NBridgeTest {
         }
     }
 
-    inline NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult InvokeDistconf(TEnvironmentSetup& env,
-            const std::function<void(NKikimrBlobStorage::TEvNodeConfigInvokeOnRoot&)>& fill, ui32 nodeId = 1,
-            TInstant deadline = TInstant::Max()) {
+    inline TActorId SendDistconf(TEnvironmentSetup& env,
+            const std::function<void(NKikimrBlobStorage::TEvNodeConfigInvokeOnRoot&)>& fill, ui32 nodeId = 1) {
         const TActorId edge = env.Runtime->AllocateEdgeActor(nodeId, __FILE__, __LINE__);
         auto ev = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
         fill(ev->Record);
         env.Runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(nodeId), edge, ev.release()), nodeId);
+        return edge;
+    }
+
+    inline NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult InvokeDistconf(TEnvironmentSetup& env,
+            const std::function<void(NKikimrBlobStorage::TEvNodeConfigInvokeOnRoot&)>& fill, ui32 nodeId = 1,
+            TInstant deadline = TInstant::Max()) {
+        const auto edge = SendDistconf(env, fill, nodeId);
         auto res = env.WaitForEdgeActorEvent<NStorage::TEvNodeConfigInvokeOnRootResult>(edge, false, deadline);
         UNIT_ASSERT_C(res, "Timed out waiting for a bridge configuration command");
         return res->Get()->Record;
@@ -184,12 +384,12 @@ namespace NBridgeTest {
     }
 
     inline void SwitchBridgePileState(TEnvironmentSetup& env, ui32 pileIndex,
-            NKikimrBridge::TClusterState::EPileState state) {
+            NKikimrBridge::TClusterState::EPileState state, ui32 nodeId = 1) {
         using TState = NKikimrBridge::TClusterState;
         const auto deadline = env.Runtime->GetClock() + TDuration::Seconds(30);
         std::optional<std::pair<ui64, TState::EPileState>> previous;
         for (;;) {
-            const auto config = QueryStorageConfig(env, 1, deadline);
+            const auto config = QueryStorageConfig(env, nodeId, deadline);
             const auto& current = config.GetClusterState();
             const auto currentState = current.GetPerPileState(pileIndex);
             const bool rejoining = previous && state == TState::NOT_SYNCHRONIZED_1
@@ -207,7 +407,7 @@ namespace NBridgeTest {
                 next->CopyFrom(config.GetClusterState());
                 next->SetPerPileState(pileIndex, state);
                 next->SetGeneration(next->GetGeneration() + 1);
-            }, 1, deadline);
+            }, nodeId, deadline);
             if (response.GetStatus() == NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK) {
                 return;
             }
@@ -338,6 +538,57 @@ namespace NBridgeTest {
         WaitUntil(env, condition, what, TDuration::Seconds(10), 60, describe);
     }
 
+    class TBscNotificationRetry {
+        using TResult = NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult;
+        TEnvironmentSetup& Env;
+        TEventHold HeldWrites;
+        TActorId Sender;
+        ui64 Cookie = 0;
+        bool Retried = false;
+        std::vector<TResult::EStatus> Replies;
+
+    public:
+        TBscNotificationRetry(TEnvironmentSetup& env, auto shouldHoldCommit)
+            : Env(env)
+            , HeldWrites(env, [shouldHoldCommit](IEventHandle& ev) {
+                return ev.GetTypeRewrite() == NStorage::TEvNodeWardenWriteMetadata::EventType
+                    && shouldHoldCommit(ev.Get<NStorage::TEvNodeWardenWriteMetadata>()->Record.GetCommittedStorageConfig());
+            })
+        {}
+
+        void ObserveNotification(const IEventHandle& ev) {
+            if (!Sender) {
+                Sender = ev.Sender;
+                Cookie = ev.Cookie;
+            } else if (Sender == ev.Sender && Cookie == ev.Cookie && !Replies.empty()) {
+                Retried = true;
+            }
+        }
+
+        bool Filter(ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+            if (Sender && ev->Recipient == Sender && ev->Cookie == Cookie
+                    && ev->GetTypeRewrite() == NStorage::TEvNodeConfigInvokeOnRootResult::EventType) {
+                Replies.push_back(ev->Get<NStorage::TEvNodeConfigInvokeOnRootResult>()->Record.GetStatus());
+            }
+            return HeldWrites.Filter(nodeId, ev);
+        }
+
+        bool HasHeldWrites() const {
+            return HeldWrites.HasHeld();
+        }
+
+        void CheckRetryWaitsForCommit() {
+            WaitUntil(Env, [&] { return Retried; }, "BSC notification retried", TDuration::Seconds(1));
+            Env.Sim(TDuration::Seconds(1));
+            UNIT_ASSERT(HasHeldWrites());
+            UNIT_ASSERT_VALUES_EQUAL(Replies.size(), 1u);
+            UNIT_ASSERT_EQUAL(Replies.front(), TResult::NO_QUORUM);
+            HeldWrites.Release();
+            WaitUntil(Env, [&] { return Replies.size() >= 2; }, "committed BSC notification", TDuration::Seconds(1));
+            UNIT_ASSERT_EQUAL(Replies[1], TResult::OK);
+        }
+    };
+
     // request the change of the pile state in the next cluster state generation
     inline NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult TrySwitchPileState(TEnvironmentSetup& env, ui32 pileIndex,
             NKikimrBridge::TClusterState::EPileState state) {
@@ -388,6 +639,32 @@ namespace NBridgeTest {
         }
         UNIT_FAIL("group not found GroupId# " << groupId);
         Y_UNREACHABLE();
+    }
+
+    inline Ydb::StatusIds::StatusCode SetBackupCredentials(TEnvironmentSetup& env, const TString& pile,
+            const TString& accessKey, const TString& secretKey) {
+        const auto caller = env.Runtime->AllocateEdgeActor(env.Settings.ControllerNodeId, __FILE__, __LINE__);
+        auto request = std::make_unique<TEvBlobStorage::TEvControllerSetBackupCredentials>();
+        request->Record.SetPileName(pile);
+        request->Record.SetAccessKey(accessKey);
+        request->Record.SetSecretKey(secretKey);
+        env.Runtime->SendToPipe(env.TabletId, caller, request.release(), 0, TTestActorSystem::GetPipeConfigWithRetries());
+        const auto reply = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvControllerSetBackupCredentialsResult>(
+            caller, true, env.Runtime->GetClock() + TDuration::Seconds(30));
+        UNIT_ASSERT(reply);
+        return reply->Get()->Record.GetStatus();
+    }
+
+    inline NKikimrBridge::TStorageState QueryStorageDiagnostics(TEnvironmentSetup& env, const NKikimrBridge::TStorageQuery& query) {
+        const TActorId edge = env.Runtime->AllocateEdgeActor(env.Settings.ControllerNodeId, __FILE__, __LINE__);
+        auto request = std::make_unique<TEvBlobStorage::TEvControllerQueryBridgeStorage>();
+        request->Record.CopyFrom(query);
+        env.Runtime->SendToPipe(env.TabletId, edge, request.release(), 0,
+            TTestActorSystem::GetPipeConfigWithRetries());
+        auto response = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvControllerQueryBridgeStorageResult>(edge, true,
+            env.Runtime->GetClock() + TDuration::Minutes(1));
+        UNIT_ASSERT_C(response, query.ShortDebugString());
+        return response->Get()->Record;
     }
 
     inline NKikimrSysView::TGroupInfo QueryGroupSystemView(TEnvironmentSetup& env, ui32 groupId,
@@ -507,6 +784,18 @@ namespace NBridgeTest {
         });
         auto res = env.WaitForEdgeActorEvent<TResult>(edge, false);
         return std::unique_ptr<TResult>(res->Release().Release());
+    }
+
+    inline void PutToPileGroup(TEnvironmentSetup& env, ui32 pileGroupId, ui32 nodeId, const TLogoBlobID& id,
+            const TString& data, bool issueKeepFlag = false) {
+        auto res = QueryPileGroup<TEvBlobStorage::TEvPutResult>(env, pileGroupId, nodeId,
+            new TEvBlobStorage::TEvPut(TEvBlobStorage::TEvPut::TParameters{
+                .BlobId = id,
+                .Buffer = TRope(data),
+                .Deadline = TInstant::Max(),
+                .IssueKeepFlag = issueKeepFlag,
+            }));
+        UNIT_ASSERT_VALUES_EQUAL_C(res->Status, NKikimrProto::OK, res->ToString());
     }
 
     // read the blob from the physical group of the pile, so that the bridge proxy can't restore it

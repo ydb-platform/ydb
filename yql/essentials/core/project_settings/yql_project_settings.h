@@ -7,21 +7,22 @@
 
 namespace NYql {
 
-// Project settings, mirrors the TProjectSettings proto message
-// (yql/tools/yqlworker/interface/proto/task.proto).
 struct TProjectSettings {
+    struct TFile {
+        TString Name;
+        TString Content;
+    };
     struct TPragma {
         TString Name;           // e.g. "yt.StaticPool"
         TVector<TString> Value; // multi-value
     };
 
     TVector<TPragma> Pragmas;
+    TString DefaultCluster;
+    NYT::TNode Attributes = NYT::TNode::CreateMap();
+    TVector<TFile> Files;
 
-    static TProjectSettings FromJson(TStringBuf json);
-
-    static TProjectSettings FromYson(const NYT::TNode& settings);
-
-    NYT::TNode ToYson() const;
+    void ValidateFiles() const;
 
     void AddPragma(TString name, TVector<TString> values);
 

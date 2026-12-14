@@ -51,7 +51,7 @@ public:
                 auto* functionRegistry = AppData()->FunctionRegistry;
                 NMiniKQL::TScopedAlloc alloc(__LOCATION__);
                 NMiniKQL::TTypeEnvironment env(alloc);
-                NMiniKQL::TMemoryUsageInfo memInfo("TRpcExecuteTabletMiniKQL");
+                NMiniKQL::TMemoryUsageHolder memInfo("TRpcExecuteTabletMiniKQL");
                 NMiniKQL::THolderFactory factory(alloc.Ref(), memInfo, functionRegistry);
                 // NKikimrMiniKQL.TParams
                 auto* protoParams = tx->MutableParams()->MutableProto();
@@ -151,7 +151,7 @@ private:
                 auto* functionRegistry = AppData()->FunctionRegistry;
                 NMiniKQL::TScopedAlloc alloc(__LOCATION__);
                 NMiniKQL::TTypeEnvironment env(alloc);
-                NMiniKQL::TMemoryUsageInfo memInfo("TRpcExecuteTabletMiniKQL");
+                NMiniKQL::TMemoryUsageHolder memInfo("TRpcExecuteTabletMiniKQL");
                 NMiniKQL::THolderFactory factory(alloc.Ref(), memInfo, functionRegistry);
                 auto [pType, value] = NMiniKQL::ImportValueFromProto(protoResult.GetType(), protoResult.GetValue(), env, factory);
                 ExportTypeToProto(pType, *response->mutable_result()->mutable_type());

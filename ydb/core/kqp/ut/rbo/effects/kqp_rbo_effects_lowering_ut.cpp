@@ -5,6 +5,55 @@
 namespace NKikimr::NKqp {
 
 Y_UNIT_TEST_SUITE(KqpRboIdLowering) {
+    Y_UNIT_TEST(StreamWriteWithTargetReads) {
+        NTests::TIdTestContext f;
+        const auto key = f.Id("key");
+        auto read = f.Read({key});
+        const auto target = read->GetTable();
+        auto& table = f.Tables->GetOrAddTable(f.KqpCtx.Cluster, "/Root", "/Root/table");
+        table.Metadata = MakeIntrusive<TKikimrTableMetadata>();
+        table.Metadata->DoesExist = true;
+        table.Metadata->Kind = EKikimrTableKind::Datashard;
+
+        TEffectOptions options;
+        options.Columns.Append(key, "key");
+        auto effect = MakeIntrusive<TOpTableEffect>(read, f.Pos, target, EEffectType::UpsertRows, options);
+        auto streamWrite = [&] {
+            const NNodes::TKqpTableSinkSettings sink(effect->BuildSettings(f.RboCtx, f.Props, 0));
+            return sink.StreamWrite().Value() == "true";
+        };
+        f.Config->SetEnableStreamWrite(true);
+        UNIT_ASSERT(!streamWrite());
+
+        const auto otherTable = NNodes::Build<NNodes::TKqpTable>(f.ExprCtx, f.Pos)
+            .Path().Build("/Root/source").PathId().Build("1:2")
+            .SysView().Build("").Version().Build("1").Done();
+        read->TableCallable = otherTable.Ptr();
+        UNIT_ASSERT(streamWrite());
+        f.Config->SetEnableStreamWrite(false);
+        UNIT_ASSERT(!streamWrite());
+
+        f.Config->SetEnableStreamWrite(true);
+        const auto value = f.Id("value");
+        effect->SetInput(MakeIntrusive<TOpTableLookup>(read, f.Pos, target, TUnorderedIUs{value},
+            TOpTableLookup::TLookupKeys{{key, "key"}}));
+        UNIT_ASSERT(!streamWrite());
+
+        effect->SetInput(read);
+        const auto indexTable = NNodes::Build<NNodes::TKqpTable>(f.ExprCtx, f.Pos)
+            .Path().Build("/Root/table/by_key/indexImplTable").PathId().Build("1:3")
+            .SysView().Build("").Version().Build("1").Done();
+        f.Tables->AddIndexImplTableToMainTableMapping("/Root/table", indexTable.Path().StringValue());
+        read->TableCallable = indexTable.Ptr();
+        UNIT_ASSERT(!streamWrite());
+
+        read->TableCallable = target;
+        const auto conditional = NNodes::Build<NNodes::TCoNameValueTuple>(f.ExprCtx, f.Pos)
+            .Name().Build(TKqpUpsertRowsSettings::IsConditionalUpdateSettingName).Done();
+        effect->Options.Settings = TVector<TExprNode::TPtr>{conditional.Ptr()};
+        UNIT_ASSERT(streamWrite());
+    }
+
     Y_UNIT_TEST(UpsertKeepsDefaultColumnsThroughLowering) {
         NTests::TIdTestContext f;
         // Exercise RBO lowering regardless of the DML fallback default.
@@ -54,7 +103,7 @@ Y_UNIT_TEST_SUITE(KqpRboIdLowering) {
         effect.RenameUsedIUs(renames);
         UNIT_ASSERT(effect.Options.DefaultColumns == TUnorderedIUs{replacement});
         UNIT_ASSERT_VALUES_EQUAL(effect.GetColumns().Items().front().first, replacement);
-        const NNodes::TKqpTableSinkSettings settings(effect.BuildSettings(ctx, 0));
+        const NNodes::TKqpTableSinkSettings settings(effect.BuildSettings(f.RboCtx, plan->PlanProps, 0));
         UNIT_ASSERT_VALUES_EQUAL(settings.DefaultColumns().Size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(settings.DefaultColumns().Item(0).StringValue(), "value");
     }

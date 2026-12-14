@@ -41,13 +41,16 @@ dstool
 │  │  └─ usage-by-tablets               Estimate groups usage by tablets
 │  ├─ state                             Change or query group state
 │  ├─ take-snapshot                     Take snapshot of groups metadata
+│  ├─ update-s3                         Update S3 credentials or routing for a 
+│  │                                    virtual group or backup pile
 │  ├─ resize                            Change group size in units
 │  ├─ list                              List groups
 │  └─ virtual
 │     ├─ create                         Create virtual group backed by BlobDepot
 │     ├─ cancel                         Cancel virtual group 
 │     │                                 creation/decommission
-│     └─ reconfigure                    Create virtual group backed by BlobDepot
+│     └─ reconfigure                    Reconfigure a virtual group backed by 
+│                                       BlobDepot
 ├─ pool
 │  ├─ list                              List pools
 │  ├─ set                               Set storage pool settings that are not 

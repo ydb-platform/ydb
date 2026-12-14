@@ -68,36 +68,40 @@ struct TTetsEnvBase {
         });
     }
 
-    ui64 AggregateVDiskCounters(const TString& subsystem, const TString& counter, std::unordered_map<TString, TString> labels = {}) {
+    ui64 AggregateVDiskCounters(const TString& subsystem, const TString& counter,
+            std::unordered_map<TString, TString> labels = {}, const TString& service = "vdisks") {
         return Env.AggregateVDiskCounters(
             "test", Env.Settings.NodeCount,
             GroupInfo->GetTotalVDisksNum(), GroupInfo->GroupID.GetRawId(),
-            PdiskLayout, subsystem, counter, labels
+            PdiskLayout, subsystem, counter, labels, service
         );
     }
 
     TMetrics GetMetrics() {
         TMetrics metrics;
+        const TString extendedService = "vdisks_extended";
 
         metrics.CompactionBytesRead = AggregateVDiskCounters("lsmhull", "LsmCompactionBytesRead");
         metrics.CompactionBytesWritten = AggregateVDiskCounters("lsmhull", "LsmCompactionBytesWritten");
-        metrics.DefragBytesRewritten = AggregateVDiskCounters("defrag", "DefragBytesRewritten");
+        metrics.DefragBytesRewritten = AggregateVDiskCounters("defrag", "DefragBytesRewritten", {}, extendedService);
 
         metrics.Level0 = AggregateVDiskCounters("levels", "NumItems", {{"level", "0"}});
-        metrics.Level1 = AggregateVDiskCounters("levels", "NumItems", {{"level", "1..8"}})
-                        + AggregateVDiskCounters("levels", "NumItems", {{"level", "9..16"}});
-        metrics.Level2 = AggregateVDiskCounters("levels", "NumItems", {{"level", "17"}});
-        metrics.Level3 = AggregateVDiskCounters("levels", "NumItems", {{"level", "18"}});
+        for (ui32 level = 1; level <= 16; ++level) {
+            metrics.Level1 += AggregateVDiskCounters("levels", "NumItems", {{"level", ToString(level)}}, extendedService);
+        }
+        metrics.Level2 = AggregateVDiskCounters("levels", "NumItems", {{"level", "17"}}, extendedService);
+        metrics.Level3 = AggregateVDiskCounters("levels", "NumItems", {{"level", "18"}}, extendedService);
 
         metrics.HugeUsedChunks = AggregateVDiskCounters("outofspace", "HugeUsedChunks");
         metrics.HugeChunksCanBeFreed = AggregateVDiskCounters("outofspace", "HugeChunksCanBeFreed");
-        metrics.HugeLockedChunks = AggregateVDiskCounters("outofspace", "HugeLockedChunks");
+        metrics.HugeLockedChunks = AggregateVDiskCounters("outofspace", "HugeLockedChunks", {}, extendedService);
 
         metrics.DskSpaceCurInplacedData = AggregateVDiskCounters("outofspace", "DskSpaceCurInplacedData");
         metrics.DskUsedBytes = AggregateVDiskCounters("outofspace", "DskUsedBytes");
         metrics.DskTotalBytes = AggregateVDiskCounters("outofspace", "DskTotalBytes");
 
-        metrics.SpaceInHugeChunksCouldBeFreedViaCompaction = AggregateVDiskCounters("defrag", "SpaceInHugeChunksCouldBeFreedViaCompaction");
+        metrics.SpaceInHugeChunksCouldBeFreedViaCompaction = AggregateVDiskCounters(
+            "defrag", "SpaceInHugeChunksCouldBeFreedViaCompaction", {}, extendedService);
 
         return metrics;
     }
@@ -853,7 +857,9 @@ Y_UNIT_TEST_SUITE(CompDefrag) {
     }
 
     Y_UNIT_TEST(NoCompactionRequestsUntilPreviousFinishes) {
-        TTestEnvCompDefragIndependent env(0.01);
+        // Every VDisk must request a compaction after the deletion. With 4064-byte sector payloads, as a real PDisk
+        // has, each VDisk can free about 200 MB here, so the threshold is kept well below that (about 107 MB).
+        TTestEnvCompDefragIndependent env(0.005);
         ui32 N = 50000;
         ui32 batchSize = 1000;
 

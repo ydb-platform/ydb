@@ -15,6 +15,7 @@ PEERDIR(
     yt/cpp/mapreduce/common
     yt/cpp/mapreduce/interface
     yql/essentials/core/file_storage
+    yql/essentials/core/file_storage/impl
     yql/essentials/core/file_storage/proto
     yql/essentials/core/file_storage/http_download
     yql/essentials/core/issue

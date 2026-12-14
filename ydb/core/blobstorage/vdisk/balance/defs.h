@@ -62,7 +62,7 @@ namespace NKikimr {
             , PDiskCtx(std::move(pDiskCtx))
             , HugeBlobCtx(std::move(hugeBlobCtx))
             , SkeletonId(skeletonId)
-            , MonGroup(VCtx->VDiskCounters, "subsystem", "balancing")
+            , MonGroup(VCtx->VDiskCounters.Regular, "subsystem", "balancing")
             , ReplMonGroup(VCtx->VDiskCounters, "subsystem", "repl")
             , Snap(std::move(snap))
             , VDiskCfg(std::move(vDiskCfg))

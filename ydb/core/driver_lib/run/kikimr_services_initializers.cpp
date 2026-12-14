@@ -17,6 +17,7 @@
 #include <ydb/core/audit/heartbeat_actor/heartbeat_actor.h>
 
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/tx/datashard/hnsw/cache/cache.h>
 #include <ydb/core/base/bridge.h>
 #include <ydb/core/base/config_units.h>
 #include <ydb/core/base/counters.h>
@@ -40,6 +41,7 @@
 #include <ydb/core/blobstorage/vdisk/common/blobstorage_event_filter.h>
 
 #include <ydb/core/client/minikql_compile/mkql_compile_service.h>
+#include <ydb/core/client/scheme_cache_lib/mkql_compile_service.h>
 #include <ydb/core/client/server/grpc_proxy_status.h>
 #include <ydb/core/client/server/msgbus_server.h>
 #include <ydb/core/client/server/msgbus_server_pq_metacache.h>
@@ -93,8 +95,6 @@
 #include <ydb/core/kafka_proxy/kafka_proxy.h>
 #include <ydb/core/kafka_proxy/kafka_transactions_coordinator.h>
 
-#include <ydb/services/workload_manager/actors/workload_manager_state_actor.h>
-#include <ydb/services/workload_manager/service/service.h>
 #include <ydb/core/kqp/common/kqp.h>
 #include <ydb/core/kqp/proxy_service/kqp_proxy_service.h>
 #include <ydb/core/kqp/rm_service/kqp_rm_service.h>
@@ -108,8 +108,8 @@
 #include <ydb/core/metering/metering.h>
 
 #include <ydb/core/mind/address_classification/net_classifier.h>
+#include <ydb/core/mind/bootstrapper/configured_tablet_bootstrapper.h>
 #include <ydb/core/mind/bscontroller/bsc.h>
-#include <ydb/core/mind/configured_tablet_bootstrapper.h>
 #include <ydb/core/mind/dynamic_nameserver.h>
 #include <ydb/core/mind/labels_maintainer.h>
 #include <ydb/core/mind/lease_holder.h>
@@ -145,8 +145,6 @@
 #include <ydb/core/protos/compile_service_config.pb.h>
 #include <ydb/core/protos/memory_controller_config.pb.h>
 
-#include <ydb/core/public_http/http_service.h>
-
 #include <ydb/core/quoter/quoter_service.h>
 
 #include <ydb/core/raw_socket/sock_ssl.h>
@@ -175,9 +173,6 @@
 
 #include <ydb/core/tracing/tablet_info.h>
 
-#include <ydb/core/tx/cdc_aggregator/public/events.h>
-#include <ydb/core/tx/cdc_aggregator/service/service.h>
-#include <ydb/core/tx/cdc_aggregator/tablet/tablet.h>
 #include <ydb/core/tx/coordinator/coordinator.h>
 #include <ydb/core/tx/columnshard/blob_cache.h>
 #include <ydb/core/tx/datashard/datashard.h>
@@ -207,11 +202,10 @@
 #include <ydb/library/aws_init/aws.h>
 
 #include <ydb/public/lib/deprecated/client/msgbus_client.h>
+#include <ydb/public/lib/ydb_cli/common/common.h>
 
 #include <ydb/core/ymq/actor/serviceid.h>
 
-#include <ydb/core/fq/libs/checkpoint_storage/storage_service.h>
-#include <ydb/core/fq/libs/init/init.h>
 #include <ydb/core/fq/libs/logs/log.h>
 
 #include <ydb/library/folder_service/folder_service.h>
@@ -328,8 +322,6 @@ struct TAwsApiGuard {
     }
 };
 
-ui32 TFederatedQueryInitializer::IcPort = 0;
-
 IKikimrServicesInitializer::IKikimrServicesInitializer(const TKikimrRunConfig& runConfig)
     : Config(runConfig.AppConfig)
     , NodeId(runConfig.NodeId)
@@ -357,9 +349,11 @@ static bool IsServiceInitialized(NActors::TActorSystemSetup* setup, TActorId ser
     return false;
 }
 
-TBasicServicesInitializer::TBasicServicesInitializer(const TKikimrRunConfig& runConfig, std::shared_ptr<TModuleFactories> factories)
+TBasicServicesInitializer::TBasicServicesInitializer(const TKikimrRunConfig& runConfig, std::shared_ptr<TModuleFactories> factories,
+    std::shared_ptr<TActorSystemInitializationInfo> actorSystemInfo)
     : IKikimrServicesInitializer(runConfig)
     , Factories(std::move(factories))
+    , ActorSystemInfo(std::move(actorSystemInfo))
 {
 }
 
@@ -632,6 +626,18 @@ static TInterconnectSettings GetInterconnectSettings(const NKikimrConfig::TInter
         result.V2.MaxReadBufferSize = v2.GetMaxReadBufferSizeKB() << 10;
         result.V2.MinSerializeWindowSize = v2.GetMinSerializeWindowSizeKB() << 10;
         result.V2.MaxSerializeWindowSize = v2.GetMaxSerializeWindowSizeKB() << 10;
+        switch (v2.GetCompressionCodec()) {
+            case NKikimrConfig::TInterconnectConfig::TV2Config::NONE:
+                result.V2.CompressionCodec = TInterconnectSettings::TV2::ECompressionCodec::NONE;
+                break;
+            case NKikimrConfig::TInterconnectConfig::TV2Config::ZSTD:
+                result.V2.CompressionCodec = TInterconnectSettings::TV2::ECompressionCodec::ZSTD;
+                break;
+        }
+        result.V2.CompressionLevel = v2.GetCompressionLevel();
+        result.V2.CompressExternalDataChannel = v2.GetCompressExternalDataChannel();
+        result.V2.CompressionCrossDataCenterOnly = v2.GetCompressionCrossDataCenterOnly();
+        result.V2.CompressionMinSavingsPerMille = v2.GetCompressionMinSavingsPerMille();
     }
 
     return result;
@@ -832,6 +838,17 @@ void TBasicServicesInitializer::InitializeServices(NActors::TActorSystemSetup* s
             icCommon->Settings = settings;
             icCommon->DestructorId = GetDestructActorID();
 
+            // A dynamic node takes its location from the registration; a node absent from the static table
+            // (e.g. with an external nameservice) has no known data center.
+            if (Config.GetDynamicNodeConfig().HasNodeInfo()) {
+                const auto& nodeInfo = Config.GetDynamicNodeConfig().GetNodeInfo();
+                if (nodeInfo.HasLocation()) {
+                    icCommon->LocalDataCenter = TNodeLocation(nodeInfo.GetLocation()).GetDataCenter();
+                }
+            } else if (const auto it = table->StaticNodeTable.find(NodeId); it != table->StaticNodeTable.end()) {
+                icCommon->LocalDataCenter = it->second.Location.GetDataCenter();
+            }
+
             if (settings.V2.Threads) {
                 // Create the shared v2 io_uring data-plane engine once, at startup, and publish it in Common.
                 // This is keyed on Threads, not on Settings.V2.Enable: Enable only gates handshake
@@ -999,7 +1016,8 @@ void TBasicServicesInitializer::InitializeServices(NActors::TActorSystemSetup* s
                 const auto& bridge = Config.GetBridgeConfig();
                 std::optional<TString> bridgePileName;
 
-                if (Config.GetDynamicNodeConfig().HasNodeInfo()) {
+                const bool isDynamicNode = Config.GetDynamicNodeConfig().HasNodeInfo();
+                if (isDynamicNode) {
                     const auto& nodeInfo = Config.GetDynamicNodeConfig().GetNodeInfo();
                     Y_ABORT_UNLESS(nodeInfo.HasLocation());
                     bridgePileName = TNodeLocation(nodeInfo.GetLocation()).GetBridgePileName();
@@ -1009,12 +1027,20 @@ void TBasicServicesInitializer::InitializeServices(NActors::TActorSystemSetup* s
                     bridgePileName = it->second.Location.GetBridgePileName();
                 }
 
-                // pile name may be omitted for the implicit pile (the only one of the cluster converted from
-                // non-bridged one); pile id is resolved against local config here as there is no storage config yet,
-                // the actor will correct it when it gets one
-                const auto index = NBridge::ResolvePileIndex(bridge, bridgePileName);
-                Y_VERIFY_S(index, "can't resolve bridge pile for this node BridgePileName# "
-                    << bridgePileName.value_or("<none>"));
+                // Resolve against local config until the connection checker receives the storage config. Dynamic node
+                // without pile name joins the implicit pile even when there are several piles.
+                const auto index = NBridge::ResolveStartupPileIndex(bridge, bridgePileName, isDynamicNode);
+                if (!index) {
+                    const char *setting = isDynamicNode ? "--bridge-pile-name" : "hosts[].location.bridge_pile_name";
+                    if (bridgePileName) {
+                        throw NYdb::NConsoleClient::TInitializationException()
+                            << "Bridge pile '" << *bridgePileName << "' for node " << NodeId
+                            << " is missing from bridge_config.piles. Check " << setting << " and the local bridge_config.";
+                    }
+                    throw NYdb::NConsoleClient::TInitializationException()
+                        << "Bridge pile is missing for node " << NodeId << ". Set " << setting
+                        << " to this node's pile name from bridge_config.piles.";
+                }
                 const auto selfBridgePileId = TBridgePileId::FromPileIndex(*index);
 
                 const TActorId actorId = MakeDistconfBridgeConnectionCheckerActorId();
@@ -1041,7 +1067,9 @@ void TBasicServicesInitializer::InitializeServices(NActors::TActorSystemSetup* s
                     setup->Interconnect.ProxyActors[destId] = TActorSetupCmd(new TInterconnectProxyTCP(destId, icCommon),
                         TMailboxType::ReadAsFilled, interconnectSessionPoolMapping.GetPoolId(destId));
                 } else {
-                    TFederatedQueryInitializer::SetIcPort(node.second.second);
+                    if (ActorSystemInfo) {
+                        ActorSystemInfo->InterconnectPort = node.second.second;
+                    }
                     icCommon->TechnicalSelfHostName = node.second.Host;
                     TString address;
                     if (node.second.first)
@@ -1081,7 +1109,9 @@ void TBasicServicesInitializer::InitializeServices(NActors::TActorSystemSetup* s
                 if (Config.HasFederatedQueryConfig() && Config.GetFederatedQueryConfig().GetEnabled()) {
                     auto& nodesManagerConfig = Config.GetFederatedQueryConfig().GetNodesManager();
                     if (nodesManagerConfig.GetEnabled()) {
-                        TFederatedQueryInitializer::SetIcPort(nodesManagerConfig.GetPort());
+                        if (ActorSystemInfo) {
+                            ActorSystemInfo->InterconnectPort = nodesManagerConfig.GetPort();
+                        }
                         icCommon->TechnicalSelfHostName = nodesManagerConfig.GetHost();
                         auto listener = std::make_unique<TInterconnectListenerTCP>("", nodesManagerConfig.GetPort(), icCommon);
                         if (int err = listener->Bind()) {
@@ -1228,13 +1258,15 @@ void TImmediateControlBoardInitializer::InitializeServices(NActors::TActorSystem
 // TBSNodeWardenInitializer
 
 TBSNodeWardenInitializer::TBSNodeWardenInitializer(const TKikimrRunConfig& runConfig)
-    : IKikimrServicesInitializer(runConfig) {
+    : IKikimrServicesInitializer(runConfig)
+    , BridgeFailoverOnStartup(runConfig.BridgeFailoverOnStartup) {
 }
 
 void TBSNodeWardenInitializer::InitializeServices(NActors::TActorSystemSetup* setup,
                                                   const NKikimr::TAppData* appData) {
     setup->RegisterSubSystem<IPDiskSubsystem>(CreatePDiskSubsystem());
     TIntrusivePtr<TNodeWardenConfig> nodeWardenConfig(new TNodeWardenConfig());
+    nodeWardenConfig->BridgeFailoverOnStartup = BridgeFailoverOnStartup;
     const auto& selfHealConfig = Config.GetCmsConfig().GetSentinelConfig().GetStateStorageSelfHealConfig();
     if (const ui32 timeout = selfHealConfig.GetSelfHealStateRequestTimeout()) {
         nodeWardenConfig->SelfHealStateRequestTimeout = TDuration::MicroSeconds(timeout);
@@ -1476,7 +1508,6 @@ void TLocalServiceInitializer::InitializeServices(
     addToLocalConfig(TTabletTypes::GraphShard, &NGraph::CreateGraphShard, TMailboxType::ReadAsFilled, appData->UserPoolId);
     addToLocalConfig(TTabletTypes::BackupController, &NBackup::CreateBackupController, TMailboxType::ReadAsFilled, appData->UserPoolId);
     addToLocalConfig(TTabletTypes::WasmCompileController, &NUdfStore::CreateWasmCompileController, TMailboxType::ReadAsFilled, appData->UserPoolId);
-    addToLocalConfig(TTabletTypes::CdcAggregator, &NCdcAggregator::CreateCdcAggregator, TMailboxType::ReadAsFilled, appData->UserPoolId);
 #if defined(YDB_EMBEDDED_NBS_ENABLED)
     addToLocalConfig(TTabletTypes::BlockStoreVolumeDirect, &NYdb::NBS::NStorage::CreateVolumeTablet, TMailboxType::ReadAsFilled, appData->UserPoolId);
     addToLocalConfig(TTabletTypes::BlockStorePartitionDirect, &NYdb::NBS::NBlockStore::NStorage::NPartitionDirect::CreatePartitionTablet, TMailboxType::ReadAsFilled, appData->UserPoolId);
@@ -1514,14 +1545,10 @@ TSharedCacheInitializer::TSharedCacheInitializer(const TKikimrRunConfig& runConf
 void TSharedCacheInitializer::InitializeServices(
         NActors::TActorSystemSetup* setup,
         const NKikimr::TAppData* appData) {
-    NKikimrSharedCache::TSharedCacheConfig config;
-    if (Config.HasBootstrapConfig() && Config.GetBootstrapConfig().HasSharedCacheConfig()) {
-        config.MergeFrom(Config.GetBootstrapConfig().GetSharedCacheConfig());
-    }
-    if (Config.HasSharedCacheConfig()) {
-        config.MergeFrom(Config.GetSharedCacheConfig());
-    }
+    const auto config = NSharedCache::ResolveSharedCacheConfig(Config);
 
+    setup->LocalServices.emplace_back(NDataShard::MakeHnswCacheId(),
+        TActorSetupCmd(NDataShard::CreateHnswCache(), TMailboxType::ReadAsFilled, appData->IOPoolId));
     auto* actor = NSharedCache::CreateSharedPageCache(config, appData->Counters);
     setup->LocalServices.emplace_back(NSharedCache::MakeSharedPageCacheId(0),
         TActorSetupCmd(actor, TMailboxType::ReadAsFilled, appData->UserPoolId));
@@ -2572,24 +2599,6 @@ void TQuoterServiceInitializer::InitializeServices(NActors::TActorSystemSetup* s
     );
 }
 
-TWorkloadManagerServiceInitializer::TWorkloadManagerServiceInitializer(
-    const TKikimrRunConfig& runConfig,
-    std::shared_ptr<NWorkloadManager::NPrivate::TWorkloadManagerGateway> gateway)
-    : IKikimrServicesInitializer(runConfig)
-    , Gateway_(std::move(gateway))
-{}
-
-void TWorkloadManagerServiceInitializer::InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) {
-    setup->LocalServices.push_back(std::make_pair(
-        NWorkloadManager::MakeWorkloadManagerStateActorId(NodeId),
-        TActorSetupCmd(NWorkloadManager::CreateWorkloadManagerStateActor(Gateway_), TMailboxType::HTSwap, appData->UserPoolId)));
-
-    auto workloadManager = NWorkloadManager::CreateService(NWorkloadManager::GetWorkloadManagerCounters(appData->Counters));
-    setup->LocalServices.push_back(std::make_pair(
-        NWorkloadManager::MakeServiceId(NodeId),
-        TActorSetupCmd(workloadManager, TMailboxType::HTSwap, appData->UserPoolId)));
-}
-
 TKqpServiceInitializer::TKqpServiceInitializer(
         const TKikimrRunConfig& runConfig,
         std::shared_ptr<TModuleFactories> factories,
@@ -2961,11 +2970,11 @@ void TCompositeConveyorInitializer::InitializeServices(NActors::TActorSystemSetu
         YDB_LOG_ERROR("",
             {"error", "cannot parse composite conveyor config"},
             {"action", "default_usage"},
-            {"#_dup_error", serviceConfig.GetErrorMessage()},
+            {"serviceConfigError", serviceConfig.GetErrorMessage()},
             {"default", NConveyorComposite::NConfig::TConfig::BuildDefault().DebugString()});
         serviceConfig = NConveyorComposite::NConfig::TConfig::BuildDefault();
     }
-    AFL_VERIFY(!serviceConfig.IsFail());
+    YDB_LOG_VERIFY(!serviceConfig.IsFail());
 
     if (serviceConfig->IsEnabled()) {
         TIntrusivePtr<::NMonitoring::TDynamicCounters> tabletGroup = GetServiceCounters(appData->Counters, "tablets");
@@ -3355,56 +3364,6 @@ void TCountersInfoProviderInitializer::InitializeServices(TActorSystemSetup* set
         TActorSetupCmd(actor, TMailboxType::HTSwap, appData->UserPoolId)));
 }
 
-TFederatedQueryInitializer::TFederatedQueryInitializer(const TKikimrRunConfig& runConfig, std::shared_ptr<TModuleFactories> factories, NFq::IYqSharedResources::TPtr yqSharedResources)
-    : IKikimrServicesInitializer(runConfig)
-    , Factories(std::move(factories))
-    , YqSharedResources(std::move(yqSharedResources))
-{
-}
-
-void TFederatedQueryInitializer::SetIcPort(ui32 icPort) {
-    IcPort = icPort;
-}
-
-void TFederatedQueryInitializer::InitializeServices(TActorSystemSetup* setup, const TAppData* appData) {
-    const auto& protoConfig = Config.GetFederatedQueryConfig();
-    if (!protoConfig.GetEnabled()) {
-        return;
-    }
-
-    TString tenant = "default_yq_tenant_name";
-    for (const auto& slot : Config.GetTenantPoolConfig().GetSlots()) {
-        if (slot.GetTenantName()) {
-            tenant = slot.GetTenantName();
-            break;
-        }
-    }
-
-    auto actorRegistrator = [&](NActors::TActorId serviceActorId, NActors::IActor* actor) {
-        setup->LocalServices.push_back(
-            std::pair<TActorId, TActorSetupCmd>(
-                serviceActorId,
-                TActorSetupCmd(actor, TMailboxType::HTSwap, appData->UserPoolId)));
-    };
-
-    if (Config.HasPublicHttpConfig()) {
-        NKikimr::NPublicHttp::Initialize(setup->LocalServices, *appData, Config.GetPublicHttpConfig());
-    }
-
-    NFq::Init(
-        protoConfig,
-        NodeId,
-        actorRegistrator,
-        appData,
-        tenant,
-        Factories->PqCmConnections,
-        YqSharedResources,
-        Factories->FolderServiceFactory,
-        IcPort,
-        Factories->AdditionalComputationNodeFactories
-        );
-}
-
 TReplicationServiceInitializer::TReplicationServiceInitializer(const TKikimrRunConfig& runConfig)
    : IKikimrServicesInitializer(runConfig)
 {
@@ -3414,10 +3373,6 @@ void TReplicationServiceInitializer::InitializeServices(NActors::TActorSystemSet
     setup->LocalServices.emplace_back(
         NReplication::MakeReplicationServiceId(NodeId),
         TActorSetupCmd(NReplication::CreateReplicationService(), TMailboxType::HTSwap, appData->UserPoolId)
-    );
-    setup->LocalServices.emplace_back(
-        NCdcAggregator::MakeCdcAggregatorServiceId(NodeId),
-        TActorSetupCmd(NCdcAggregator::CreateCdcAggregatorService(), TMailboxType::HTSwap, appData->UserPoolId)
     );
 }
 

@@ -26,13 +26,17 @@ TDeferredAction::TDeferredAction(const std::string& operationId,
         TDeadline::Duration delay,
         TDeadline globalDeadline,
         TDbDriverStatePtr dbState,
-        const std::string& endpoint)
+        const std::string& endpoint,
+        bool internalDiscovery,
+        bool longPoll)
     : TAlarmActionBase(std::move(userCb), connection, std::move(context))
     , NextDelay_(std::min(delay * 2, MAX_DEFERRED_CALL_DELAY))
     , GlobalDeadline_(globalDeadline)
     , DbDriverState_(dbState)
     , OperationId_(operationId)
     , Endpoint_(endpoint)
+    , InternalDiscovery_(internalDiscovery)
+    , LongPoll_(longPoll)
 {
     Deadline_ = std::min(GlobalDeadline_, TDeadline::AfterDuration(delay));
 }
@@ -46,6 +50,11 @@ void TDeferredAction::OnAlarm() {
     TRpcRequestSettings settings;
     settings.PreferredEndpoint = TEndpointKey(Endpoint_, 0);
     settings.Deadline = GlobalDeadline_;
+    settings.InternalDiscovery = InternalDiscovery_;
+    settings.DiscoveryLongPoll = LongPoll_;
+    if (InternalDiscovery_) {
+        settings.EndpointPolicy = TRpcRequestSettings::TEndpointPolicy::UseDiscoveryEndpoint;
+    }
 
     Connection_->RunDeferred<Ydb::Operation::V1::OperationService, Ydb::Operations::GetOperationRequest, Ydb::Operations::GetOperationResponse>(
         std::move(getOperationRequest),
@@ -60,8 +69,13 @@ void TDeferredAction::OnAlarm() {
 
 void TDeferredAction::OnError() {
     Y_ABORT_UNLESS(Connection_);
-    NYdbGrpc::TGrpcStatus status = {"Deferred timer interrupted", -1, true};
-    DbDriverState_->StatCollector.IncDiscoveryFailDueTransportError();
+    const bool cancelledPoll = LongPoll_ && Context_->IsCancelled();
+    auto status = cancelledPoll
+        ? NYdbGrpc::TGrpcStatus(grpc::StatusCode::CANCELLED, "Discovery poll cancelled")
+        : NYdbGrpc::TGrpcStatus::Internal("Deferred timer interrupted");
+    if (!cancelledPoll) {
+        DbDriverState_->StatCollector.IncDiscoveryFailDueTransportError();
+    }
 
     auto resp = new TGRpcErrorResponse<Ydb::Operations::Operation>(
         std::move(status),
@@ -69,7 +83,7 @@ void TDeferredAction::OnError() {
         Connection_,
         std::move(Context_),
         Endpoint_);
-    Connection_->EnqueueResponse(resp);
+    Connection_->EnqueueResponse(resp, InternalDiscovery_);
 }
 
 TPeriodicAction::TPeriodicAction(

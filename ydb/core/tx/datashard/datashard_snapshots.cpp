@@ -691,9 +691,7 @@ bool TSnapshotManager::RemoveSnapshot(NTable::TDatabase& db, const TSnapshotKey&
         NIceDb::TNiceDb nicedb(db);
 
         // Delay removal until some later time
-        it->second.Flags |= TSnapshot::FlagRemoved;
-
-        PersistUpdateSnapshotFlags(nicedb, key);
+        PersistAddSnapshotFlags(nicedb, key, TSnapshot::FlagRemoved);
 
         return true;
     }
@@ -936,11 +934,15 @@ void TSnapshotManager::PersistRemoveSnapshot(NIceDb::TNiceDb& db, const TSnapsho
         .Delete();
 }
 
-void TSnapshotManager::PersistUpdateSnapshotFlags(NIceDb::TNiceDb& db, const TSnapshotKey& key) {
+void TSnapshotManager::PersistAddSnapshotFlags(NIceDb::TNiceDb& db, const TSnapshotKey& key, ui64 flags) {
     using Schema = TDataShard::Schema;
 
     auto it = Snapshots.find(key);
     Y_ENSURE(it != Snapshots.end(), "Updating unknown snapshot: " << key);
+    if (it->second.HasFlags(flags)) {
+        return;
+    }
+    it->second.Flags |= flags;
 
     if (it->second.HasFlags(TSnapshot::FlagRemoved)) {
         if (ExpireQueue.Has(&it->second)) {
@@ -971,7 +973,7 @@ void TSnapshotManager::PersistRemoveAllSnapshots(NIceDb::TNiceDb& db) {
     Snapshots.clear();
 }
 
-void TSnapshotManager::Fix_KIKIMR_14259(NTable::TDatabase& db) {
+void TSnapshotManager::CleanupRowVersionsBelowLowWatermark(NTable::TDatabase& db) {
     // Persisted removal ranges already describe unavailable history. Do not
     // destroy retained gaps below the watermark while rebuilding the registry.
     CleanupUnretainedRowVersions(db, TRowVersion::Min(), LowWatermark);

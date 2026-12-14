@@ -448,6 +448,15 @@ public:
         return false;
     }
 
+    // ColumnShard can report completion before this schemeshard has applied the plan step.
+    bool HandleReply(TEvColumnShard::TEvNotifyTxCompletionResult::TPtr& ev, TOperationContext& context) override {
+        YDB_LOG_INFO_CTX(context.Ctx, "");
+
+        NTableState::CollectSchemaChanged(OperationId, ev, context);
+        TProposedWaitParts<TKind>::CollectStats(OperationId, ev, context);
+        return false;
+    }
+
     bool HandleReply(TEvPrivate::TEvOperationPlan::TPtr& ev, TOperationContext& context) override {
         auto step = TStepId(ev->Get()->StepId);
 
@@ -725,8 +734,9 @@ public:
             TTableInfo::TPtr table = context.SS->Tables.at(path.Base()->PathId);
             for (const auto& [_, column] : table->Columns) {
                 if (column.DefaultKind == ETableColumnDefaultKind::FromExpression && !column.IsDropped()) {
-                    result->SetError(NKikimrScheme::StatusPreconditionFailed,
-                        TStringBuilder() << "Cannot backup table with generated column '" << column.Name << "'");
+                    result->SetError(NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
+                        << "Cannot backup table with " << (column.IsGenerated() ? "generated" : "DEFAULT expression")
+                        << " column '" << column.Name << "'");
                     return result;
                 }
             }

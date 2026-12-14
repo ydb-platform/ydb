@@ -6,6 +6,7 @@
 #include "kqp_rbo_statistics.h"
 
 #include <cstddef>
+#include <functional>
 #include <iterator>
 #include <memory>
 #include <ranges>
@@ -22,6 +23,8 @@
 
 namespace NKikimr {
 namespace NKqp {
+
+class TExplainContext;
 
 using namespace NYql;
 
@@ -325,9 +328,9 @@ public:
     virtual bool PruneOutputs(const TUnorderedIUs& liveOut, TExprContext& ctx);
 
     virtual TString GetExplainName() const = 0;
-    virtual TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry) = 0;
+    virtual TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) = 0;
 
-    virtual NJson::TJsonValue ToJson(ui32 explainFlags, const TInfoUnitRegistry& registry);
+    virtual NJson::TJsonValue ToJson(ui32 explainFlags, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr);
 
     const TTypeAnnotationNode* GetTypeAnn() const {
         return Type;
@@ -498,6 +501,7 @@ private:
     friend class TOpReplicate;
     friend class TOpRoot;
     friend class TLogicalCopyContext;
+    friend class TPlanSnapshotAccess;
 
     TReplicate(TIntrusivePtr<IOperator> input, TPositionHandle pos, TInfoUnitRegistry& registry);
     TIntrusivePtr<IOperator> Input_;
@@ -549,11 +553,12 @@ public:
     void ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) override;
     void ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) override;
     TString GetExplainName() const override { return "Replicate"; }
-    TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry) override;
+    TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
 
 private:
     friend class TReplicate;
     friend class TLogicalCopyContext;
+    friend class TPlanSnapshotAccess;
 
     TOpReplicate(TIntrusivePtr<TReplicate> input, ui32 index);
     void RefreshBindings();
@@ -577,10 +582,10 @@ public:
         Y_ENSURE(Input || Columns.Empty(), "A unit source cannot define columns");
     }
 
-    virtual TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry) override;
+    virtual TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
     virtual TString GetExplainName() const override { return "EmptySource"; }
     const TUnorderedIUs& GetOutputIUs() override { return Columns; }
-    virtual NJson::TJsonValue ToJson(ui32 explainFlags, const TInfoUnitRegistry& registry) override;
+    virtual NJson::TJsonValue ToJson(ui32 explainFlags, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
     virtual void ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) override;
     virtual void ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) override;
 
@@ -602,12 +607,45 @@ public:
     // extractor settings).
     // Leading key columns of a table pinned by the read predicate to a set of points. A lookup join
     // uses the points as a constant prefix of its lookup keys.
+    // The points are built on demand by the range extractor, so that only the table a lookup join picks pays for it.
     struct TPointPrefix {
-        TString Table;                // path of the main table or of an index implementation table
-        TExprNode::TPtr Points;
+        struct TPoints {
+            TExprNode::TPtr List;
+            const TStructExprType* ItemType = nullptr;
+            TMaybe<size_t> ExpectedMaxPoints;
+        };
+
+        // Nullopt if the extractor does not pin the prefix columns.
+        using TPointsBuilder = std::function<std::optional<TPoints>(TExprContext&, NYql::TTypeAnnotationContext&)>;
+        struct TLazyPoints {
+            TPointsBuilder Builder;
+            std::optional<std::optional<TPoints>> Result;
+        };
+
+        TString Table;                      // path of the main table or of an index implementation table
+        TExprNode::TPtr Points;             // set when the points are built eagerly, otherwise see GetPoints
         const TStructExprType* PointsItemType = nullptr;
-        TVector<TString> Columns;     // physical key columns pinned by the points
-        TMaybe<size_t> ExpectedMaxPoints;
+        TVector<TString> Columns;           // physical key columns pinned by the points
+        TMaybe<size_t> ExpectedMaxPoints;   // Predicted from the read predicate while the points are not built
+        std::shared_ptr<TLazyPoints> Lazy;  // Shared by copies of the prefix, so the points are built once
+        TExprNode::TPtr Predicate;          // The predicate the lazy points are built from
+
+        bool HasPoints() const {
+            return (Points && PointsItemType) || Lazy;
+        }
+
+        std::optional<TPoints> GetPoints(TExprContext& ctx, NYql::TTypeAnnotationContext& typeCtx) const {
+            if (Points) {
+                return TPoints{Points, PointsItemType, ExpectedMaxPoints};
+            }
+            if (!Lazy) {
+                return std::nullopt;
+            }
+            if (!Lazy->Result) {
+                Lazy->Result = Lazy->Builder(ctx, typeCtx);
+            }
+            return *Lazy->Result;
+        }
     };
 
     struct TRangeInfo {
@@ -624,7 +662,7 @@ public:
         TString MainTable;
         // The ranges as a single KqlKeyRange with literal or parameter bounds, when they are known at compile
         // time. A row storage read passes it to the source as is, so the ranges are not computed in a separate
-        // transaction. ComputeNode describes the same ranges.
+        // transaction, and explain shows it. ComputeNode describes the same ranges.
         TExprNode::TPtr LiteralRange;
 
         // The prefix computed for a particular table, by its path.
@@ -653,6 +691,9 @@ public:
     // Columns needed by embedded programs, independently of consumer liveness.
     // Inspect the OLAP program; never rewrite it as part of column pruning.
     TUnorderedIUs GetRequiredColumns(TExprContext& ctx) const;
+    // Outputs the OLAP program computes instead of fetching: the columns its projections add to the program row,
+    // which no operation reads. The other columns are stored ones.
+    TUnorderedIUs GetComputedColumns() const;
 
     // The column set is also the output set; there is no second cache.
     const TUnorderedIUs& GetOutputIUs() override { return Columns_; }
@@ -660,9 +701,9 @@ public:
     virtual void PropagateLiveness(ILivenessContext& ctx) override;
     bool PruneOutputs(const TUnorderedIUs& liveOut, TExprContext& ctx) override;
     // Names are resolved from the current registry only for presentation.
-    TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry) override;
+    TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
     virtual TString GetExplainName() const override { return RangeInfo.has_value() ? "TableRangeScan" : "TableFullScan"; }
-    NJson::TJsonValue ToJson(ui32 explainFlags, const TInfoUnitRegistry& registry) override;
+    NJson::TJsonValue ToJson(ui32 explainFlags, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
 
     virtual void ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) override;
     virtual void ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) override;
@@ -686,6 +727,14 @@ public:
     std::optional<TExpression> OriginalPredicate;
     ESortDir SortDir{ESortDir::None};
     bool RequireSortedRead = false;
+    // VIEW PRIMARY KEY, or automatic index selection disabled: the read stays on the main table, rules do not
+    // redirect it to an index. Indexes are chosen before other rules rebuild the read, so the import, the copy and
+    // the range pushdown keep it.
+    bool ForcePrimary = false;
+    // The index named by VIEW: the read reads this index, and rules do not choose another table for it. The read stays
+    // on the main table until the range pushdown, a lookup join or the expansion of index reads reads the index, and
+    // the read redirected to the index keeps it.
+    TString ForceIndex;
     std::optional<TRangeInfo> RangeInfo;
 
 protected:
@@ -745,8 +794,8 @@ public:
     void RenameUsedIUs(const TSubstitutions& substitutions) override;
     void ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) override;
     void ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) override;
-    TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry) override;
-    NJson::TJsonValue ToJson(ui32 explainFlags, const TInfoUnitRegistry& registry) override;
+    TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
+    NJson::TJsonValue ToJson(ui32 explainFlags, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
     TString GetExplainName() const override { return "Map"; }
 
     const TMapIUs& GetMapElements() const Y_LIFETIME_BOUND { return MapElements; }
@@ -796,7 +845,7 @@ public:
     bool RebindCaptures(const TSubstitutions& substitutions);
     void RenameUsedIUs(const TSubstitutions& substitutions) override;
     void PropagateLiveness(ILivenessContext& ctx) override;
-    TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry) override;
+    TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
     TString GetExplainName() const override { return "AddDependencies"; }
 
 protected:
@@ -834,8 +883,8 @@ public:
     void PropagateLiveness(ILivenessContext& ctx) override;
     bool PruneOutputs(const TUnorderedIUs& liveOut, TExprContext& ctx) override;
     void RenameUsedIUs(const TSubstitutions& substitutions) override;
-    TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry) override;
-    NJson::TJsonValue ToJson(ui32 explainFlags, const TInfoUnitRegistry& registry) override;
+    TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
+    NJson::TJsonValue ToJson(ui32 explainFlags, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
     TString GetExplainName() const override { return "Aggregate"; }
     void ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) override;
     void ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) override;
@@ -888,7 +937,7 @@ public:
         return GroupingSets;
     }
 
-    virtual TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry) override;
+    virtual TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
     // This op is not present is explain, but we have to define a function, because it's a pure virtual.
     virtual TString GetExplainName() const override { return "GroupingSets"; }
 
@@ -990,8 +1039,8 @@ public:
     TUnorderedIUs GetUsedIUs(TPlanProps& props) override;
     void PropagateLiveness(ILivenessContext& ctx) override;
     void RenameUsedIUs(const TSubstitutions& substitutions) override;
-    TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry) override;
-    NJson::TJsonValue ToJson(ui32 explainFlags, const TInfoUnitRegistry& registry) override;
+    TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
+    NJson::TJsonValue ToJson(ui32 explainFlags, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
     TString GetExplainName() const override { return "Window"; }
     void ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) override;
 
@@ -1026,8 +1075,8 @@ public:
     const TUnorderedIUs& GetOutputIUs() override { return GetInput()->GetOutputIUs(); }
     TUnorderedIUs GetUsedIUs(TPlanProps& props) override;
     const TUnorderedIUs& GetUniqueRawInputIUs() const override { return FilterExpr.GetRawInputIUs(); }
-    virtual TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry) override;
-    virtual NJson::TJsonValue ToJson(ui32 explainFlags, const TInfoUnitRegistry& registry) override;
+    virtual TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
+    virtual NJson::TJsonValue ToJson(ui32 explainFlags, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
     virtual TString GetExplainName() const override { return "Filter"; }
 
     virtual TVector<std::reference_wrapper<const TExpression>> GetExpressions() const override;
@@ -1080,14 +1129,29 @@ public:
     TOpJoin(TIntrusivePtr<IOperator> leftArg, TIntrusivePtr<IOperator> rightArg, TPositionHandle pos, TString joinKind,
             TJoinIUs joinKeys, const TVector<TExpression>& joinFilters);
 
+    // A LeftMark join keeps every left row and adds markOutput, the three-valued result of IN as an Optional<Bool>:
+    // true when a right row of the group matches on the mark keys, null when none matches but a null in a mark
+    // key leaves a match unknown, false otherwise. The join keys only group the rows. They alone shuffle the
+    // inputs, since the mark of a row depends on every right row of its group.
+    TOpJoin(TIntrusivePtr<IOperator> leftArg, TIntrusivePtr<IOperator> rightArg, TPositionHandle pos, TJoinIUs joinKeys,
+            TJoinIUs markKeys, TInfoUnitId markOutput);
+
+    // This join over other inputs and keys, with the same kind, filters and mark, to replace it in the plan.
+    TIntrusivePtr<TOpJoin> WithInputs(TIntrusivePtr<IOperator> leftArg, TIntrusivePtr<IOperator> rightArg, TJoinIUs joinKeys) const;
+
+    bool IsMarkJoin() const { return MarkOutput.has_value(); }
+
+    // The join keys, then the mark keys: the key order of the physical join.
+    TJoinIUs::TPairs GetAllKeys() const;
+
     const TUnorderedIUs& GetUniqueRawInputIUs() const override;
     virtual TUnorderedIUs GetUsedIUs(TPlanProps& props) override;
     virtual TVector<std::reference_wrapper<const TExpression>> GetExpressions() const override;
     virtual void PropagateLiveness(ILivenessContext& ctx) override;
 
     void RenameUsedIUs(const TSubstitutions& substitutions) override;
-    virtual TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry) override;
-    virtual NJson::TJsonValue ToJson(ui32 explainFlags, const TInfoUnitRegistry& registry) override;
+    virtual TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
+    virtual NJson::TJsonValue ToJson(ui32 explainFlags, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
     virtual TString GetExplainName() const override { return "Join"; }
 
     virtual void ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) override;
@@ -1099,6 +1163,9 @@ public:
     TString JoinKind;
     TJoinIUs JoinKeys;
     TVector<TExpression> JoinFilters;
+    // Set only for a LeftMark join.
+    TJoinIUs MarkKeys;
+    std::optional<TInfoUnitId> MarkOutput;
 
 protected:
     TIntrusivePtr<IOperator> CopyImpl(TInfoUnitRegistry& registry, TSubstitutions& renames) const override;
@@ -1123,7 +1190,7 @@ public:
     virtual void ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) override;
     virtual void ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) override;
 
-    virtual TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry) override;
+    virtual TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
     virtual TString GetExplainName() const override { return "DependentJoin"; }
 
     TIntrusivePtr<IOperator>& GetDomain() Y_LIFETIME_BOUND { return GetLeftInput(); }
@@ -1163,8 +1230,8 @@ public:
     }
     void PropagateLiveness(ILivenessContext& ctx) override;
     bool PruneOutputs(const TUnorderedIUs& liveOut, TExprContext& ctx) override;
-    TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry) override;
-    NJson::TJsonValue ToJson(ui32 explainFlags, const TInfoUnitRegistry& registry) override;
+    TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
+    NJson::TJsonValue ToJson(ui32 explainFlags, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
     TString GetExplainName() const override { return "UnionAll"; }
     void ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) override;
     void ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) override;
@@ -1192,8 +1259,8 @@ public:
     virtual TUnorderedIUs GetUsedIUs(TPlanProps& props) override;
     virtual void PropagateLiveness(ILivenessContext& ctx) override;
     void RenameUsedIUs(const TSubstitutions& substitutions) override;
-    virtual TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry) override;
-    virtual NJson::TJsonValue ToJson(ui32 explainFlags, const TInfoUnitRegistry& registry) override;
+    virtual TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
+    virtual NJson::TJsonValue ToJson(ui32 explainFlags, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
     virtual TString GetExplainName() const override { return "Limit"; }
 
     virtual TVector<std::reference_wrapper<const TExpression>> GetExpressions() const override;
@@ -1239,8 +1306,8 @@ public:
     TVector<std::reference_wrapper<const TExpression>> GetExpressions() const override;
     void PropagateLiveness(ILivenessContext& ctx) override;
     void RenameUsedIUs(const TSubstitutions& substitutions) override;
-    TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry) override;
-    NJson::TJsonValue ToJson(ui32 explainFlags, const TInfoUnitRegistry& registry) override;
+    TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
+    NJson::TJsonValue ToJson(ui32 explainFlags, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
     EOpPhase GetSortPhase() const { return SortPhase; }
     void SetSortPhase(EOpPhase phase) { SortPhase = phase; }
     const TSortIUs& GetSortElements() const Y_LIFETIME_BOUND { return SortElements; }
@@ -1273,6 +1340,7 @@ public:
         const TStructExprType* PointsItemType = nullptr;
         TVector<TString> Columns; // Storage fields of the points tuple.
         TLookupKeys Equalities;
+        TMaybe<size_t> ExpectedMaxPoints;
     };
 
     TOpTableLookup(TIntrusivePtr<IOperator> input, TPositionHandle pos, const TExprNode::TPtr& table,
@@ -1286,8 +1354,8 @@ public:
     TUnorderedIUs GetUsedIUs(TPlanProps& props) override;
     TVector<std::reference_wrapper<const TExpression>> GetExpressions() const override;
     void PropagateLiveness(ILivenessContext& ctx) override;
-    TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry) override;
-    NJson::TJsonValue ToJson(ui32 explainFlags, const TInfoUnitRegistry& registry) override;
+    TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
+    NJson::TJsonValue ToJson(ui32 explainFlags, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
     TString GetExplainName() const override { return IsJoin() ? "TableLookupJoin" : "TableLookup"; }
     void ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) override;
     bool IsJoin() const { return Strategy == ELookupStrategy::LookupJoinRows; }
@@ -1322,6 +1390,8 @@ public:
     struct TSourceRead {
         TExpression Predicate;
         TVector<TOpRead::TPointPrefix> PointPrefixes;
+        // The index named by VIEW, which a lookup join probes instead of choosing a table.
+        TString ForceIndex;
     };
     std::optional<TSourceRead> SourceRead;
 
@@ -1344,9 +1414,10 @@ public:
     TOpIndexLookupJoin(TIntrusivePtr<IOperator> input, TPositionHandle pos, const TString& joinKind, TJoinIUs joinKeys);
     void PropagateLiveness(ILivenessContext& ctx) override;
 
-    virtual TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry) override;
-    virtual NJson::TJsonValue ToJson(ui32 explainFlags, const TInfoUnitRegistry& registry) override;
+    virtual TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
+    virtual NJson::TJsonValue ToJson(ui32 explainFlags, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
     virtual TString GetExplainName() const override { return "IndexLookupJoin"; }
+    void ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) override;
 
     TOpTableLookup& GetTableLookup() Y_LIFETIME_BOUND;
     const TOpTableLookup& GetTableLookup() const Y_LIFETIME_BOUND;
@@ -1382,7 +1453,7 @@ public:
     const TIntrusivePtr<IOperator>& GetChild(size_t index) const override;
 
     virtual void PropagateLiveness(ILivenessContext& ctx) override;
-    virtual TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry) override;
+    virtual TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
     virtual TString GetExplainName() const override { return "CBOTree"; }
 
 
@@ -1423,7 +1494,7 @@ public:
     TOpSequencer(TIntrusivePtr<IOperator> input, TPositionHandle pos, TExprNode::TPtr table,
         TOrderedIUs<TString> inputColumns, TOrderedIUs<TString> generatedColumns);
     TString GetExplainName() const override { return "Sequencer"; }
-    TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry) override;
+    TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
     TUnorderedIUs GetUsedIUs(TPlanProps& props) override;
     void RenameUsedIUs(const TSubstitutions& substitutions) override;
     void PropagateLiveness(ILivenessContext& ctx) override;
@@ -1463,8 +1534,8 @@ public:
     const TOrderedIUs<TString>& GetReturningColumns() const Y_LIFETIME_BOUND { return Options.ReturningColumns; }
     void RenameUsedIUs(const TSubstitutions& substitutions) override;
     void PropagateLiveness(ILivenessContext& ctx) override;
-    TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry) override;
-    TExprNode::TPtr BuildSettings(TExprContext& ctx, ui64 priority);
+    TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
+    TExprNode::TPtr BuildSettings(TRBOContext& rboCtx, TPlanProps& props, ui64 priority);
     void ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) override;
 
     TExprNode::TPtr Table;
@@ -1545,8 +1616,8 @@ private:
         bool Emitted = false;
     };
 
-    // Only the range factories construct iterators
     friend class TOpRange;
+    friend class TOpRoot;
 
     TOpIterator(IOperator* op, TPlanProps* props, bool followSubplans, ETraversalOrder order);
 
@@ -1732,14 +1803,14 @@ public:
     const TOrderedIUs<TString>& GetColumns() const Y_LIFETIME_BOUND { return Columns_; }
     const TVector<TString>& GetQueryColumns() const Y_LIFETIME_BOUND { return QueryColumns_; }
     void RenameUsedIUs(const TSubstitutions& substitutions) override;
-    virtual TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry) override;
+    virtual TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
     virtual TString GetExplainName() const override { return "Root"; }
 
     void ComputeParents();
     IGraphTransformer::TStatus ComputeTypes(TRBOContext& ctx);
 
     TString PlanToString(TExprContext& ctx, ui32 printOptions = 0x0);
-    void PlanToStringRec(IOperator* op, TExprContext& ctx, TStringBuilder& builder, int ntabs, ui32 printOptions = 0x0) const;
+    void PlanToStringRec(IOperator* op, TExprContext& ctx, TStringBuilder& builder, int ntabs, ui32 printOptions = 0x0, TExplainContext* explain = nullptr) const;
 
     void ComputePlanMetadata(TRBOContext& ctx);
     void ComputePlanStatistics(TRBOContext& ctx);
@@ -1748,6 +1819,25 @@ public:
     // Lazy traversal of the whole plan, following subplan references
     TOpRange Iterate(ETraversalOrder order) {
         return TOpRange(GetInput().Get(), &PlanProps, true, order);
+    }
+
+    // Visit inputs and referenced subplans before their consumers, including detached registry entries.
+    template <typename TVisitor>
+    void VisitAllOperators(TVisitor&& visit) {
+        auto it = Iterate(ETraversalOrder::PostOrder).begin();
+        const auto visitRemaining = [&] {
+            for (; it != TOpEnd{}; ++it) {
+                visit(*it->Current);
+            }
+        };
+        visitRemaining();
+        for (const auto& [binding, entry] : PlanProps.Subplans) {
+            // Keep the visited set when continuing from a detached subplan that shares inputs.
+            if (it.PushFrame(entry.Plan.Get(), nullptr, 0, binding)) {
+                it.Advance();
+                visitRemaining();
+            }
+        }
     }
 
     // Default root traversal preserves the historical dependency-first order.
@@ -1765,8 +1855,8 @@ public:
         return TOpTraversal(Iterate(order).begin());
     }
 
-    NJson::TJsonValue GetExecutionJson(ui64 & nodeCounter, ui32& operatorIdx, THashMap<IOperator*, ui32>& operatorIds, ui32 explainFlags = 0x00);
-    NJson::TJsonValue GetExplainJson(ui64 & nodeCounter, const THashMap<IOperator*, ui32>& operatorIds, ui32 explainFlags = 0x00);
+    NJson::TJsonValue GetExecutionJson(ui64 & nodeCounter, ui32& operatorIdx, THashMap<IOperator*, ui32>& operatorIds, ui32 explainFlags = 0x00, TExplainContext* explain = nullptr);
+    NJson::TJsonValue GetExplainJson(ui64 & nodeCounter, const THashMap<IOperator*, ui32>& operatorIds, ui32 explainFlags = 0x00, TExplainContext* explain = nullptr);
 
     TPlanProps PlanProps;
     TExprNode::TPtr Node;

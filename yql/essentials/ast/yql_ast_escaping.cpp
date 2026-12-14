@@ -46,7 +46,7 @@ void EscapedPrintChar(ui8 c, IOutputStream* out)
             out->Write("\\v", 2);
             break;
         default: {
-            if (isprint(c)) {
+            if (c >= ' ' && c <= '~') {
                 out->Write(static_cast<char>(c));
             } else {
                 std::array<char, 4> buf = {"\\x"};

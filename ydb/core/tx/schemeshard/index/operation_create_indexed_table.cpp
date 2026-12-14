@@ -253,10 +253,6 @@ TVector<ISubOperation::TPtr> CreateIndexedTable(TOperationId nextId, const TTxTr
                     return {CreateReject(nextId, NKikimrScheme::StatusPreconditionFailed,
                         "HNSW index support is disabled (EnableHnswIndex)")};
                 }
-                if (indexType == NKikimrSchemeOp::EIndexTypeGlobalHnsw) {
-                    return {CreateReject(nextId, NKikimrScheme::StatusPreconditionFailed,
-                        "HNSW index implementation is not available yet (SQL support)")};
-                }
                 TString msg;
                 auto& treeSettings = indexType == NKikimrSchemeOp::EIndexTypeGlobalHnsw
                     ? *indexDescription.MutableHnswIndexDescription()->MutableSettings()
@@ -317,7 +313,7 @@ TVector<ISubOperation::TPtr> CreateIndexedTable(TOperationId nextId, const TTxTr
             return {CreateReject(nextId, NKikimrScheme::EStatus::StatusInvalidParameter, msg)};
         }
 
-        if (baseTableDescription.HasTTLSettings() && !DoesIndexSupportTTL(indexType)) {
+        if (IsDeleteTtlEnabled(baseTableDescription.GetTTLSettings()) && !DoesIndexSupportTTL(indexType)) {
             auto msg = TStringBuilder() << "Table with " << indexType << " index doesn't support TTL";
             return {CreateReject(nextId, NKikimrScheme::EStatus::StatusInvalidParameter, msg)};
         }

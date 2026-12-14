@@ -1,7 +1,7 @@
 #pragma once
 
 #include "flat_scan_lead.h"
-#include "flat_row_eggs.h"
+#include <ydb/core/tablet_flat/base/flat_row_eggs.h>
 #include "flat_row_scheme.h"
 #include "util_basics.h"
 #include "util_fmt_abort.h"
@@ -177,8 +177,8 @@ namespace NTable {
      * Uncommitted deltas and locks may precede that first committed row, and a
      * key may contain only such events. Feed(const TRow&, TRowVersion&) receives
      * reconstructed committed row states, not individual fragments from parts.
-     * Feed(const TRow&, ui64) may deliver separate uncommitted fragments for the
-     * same transaction from different sources.
+     * Feed(const TRow&, ui64, ui32) may deliver separate uncommitted fragments for
+     * the same transaction and savepoint seq num from different sources.
      *
      * The consumer may lower the version passed to Feed(TRow, TRowVersion&),
      * asking the driver to continue below that version instead of the original
@@ -206,7 +206,8 @@ namespace NTable {
 
         virtual EScan BeginKey(TArrayRef<const TCell>) = 0;
         virtual EScan BeginDeltas() = 0;
-        virtual EScan Feed(const TRow&, ui64) = 0;
+        // Uncommitted delta of txId, savepointSeqNum is 0 when the delta has none
+        virtual EScan Feed(const TRow&, ui64 txId, ui32 savepointSeqNum) = 0;
         virtual EScan Feed(ELockMode, ui64) = 0;
         virtual EScan EndDeltas() = 0;
         virtual EScan Feed(const TRow&, TRowVersion&) = 0;

@@ -261,8 +261,12 @@ bool TLeaderTabletInfo::ReleaseAllocationUnit(ui32 channelId) {
 }
 
 const NKikimrBlobStorage::TGroupMetrics::TGroupParameters* TLeaderTabletInfo::FindFreeAllocationUnit(ui32 channelId) {
+    if (NodeFilter.BackupPileId && !Hive.FindBackupPile(NodeFilter.BackupPileId, NodeFilter.BackupPileAddedGeneration)) {
+        return nullptr;
+    }
+
     TStoragePoolInfo* storagePool = Hive.FindStoragePool(GetChannelStoragePoolName(channelId));
-    if (storagePool != nullptr) {
+    if (storagePool && (!NodeFilter.BackupPileId || storagePool->BackupPileAddedGeneration == NodeFilter.BackupPileAddedGeneration)) {
         auto params = Hive.BuildGroupParametersForChannel(*this, channelId);
         const TStorageGroupInfo* currentGroup = nullptr;
 

@@ -6,6 +6,7 @@
 #include <ydb/core/util/address_classifier.h>
 
 #include <ydb/library/aclib/aclib.h>
+#include <google/protobuf/util/message_differencer.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT BS_NODE
 
@@ -24,24 +25,6 @@ namespace NKikimr::NStorage {
         void SendInvokeResult(TActorId recipient, TActorId sender, ui64 cookie, TActorId sessionId,
                               std::unique_ptr<TEvNodeConfigInvokeOnRootResult> response) {
             SendInvokeResult(std::make_unique<IEventHandle>(recipient, sender, response.release(), 0, cookie), sessionId);
-        }
-
-        bool IsClusterStateReached(const NKikimrBridge::TClusterState& current, const NKikimrBridge::TClusterState& requested) {
-            if (current.GetGeneration() < requested.GetGeneration()) {
-                return false;
-            }
-            if (current.GetPrimaryPile() != requested.GetPrimaryPile() || current.GetPromotedPile() != requested.GetPromotedPile()) {
-                return false;
-            }
-            if (current.PerPileStateSize() != requested.PerPileStateSize()) {
-                return false;
-            }
-            for (size_t i = 0; i < current.PerPileStateSize(); ++i) {
-                if (current.GetPerPileState(i) != requested.GetPerPileState(i)) {
-                    return false;
-                }
-            }
-            return true;
         }
     }
 
@@ -133,15 +116,6 @@ namespace NKikimr::NStorage {
             OnVStatusError(begin->second);
         }
         if (nodeId == WaitingReplyFromNode) {
-            if (const auto *op = std::get_if<TInvokeExternalOperation>(&Query);
-                    op && op->Command.HasSwitchBridgeClusterState() &&
-                    // Matching state cannot prove that this invocation won its compare-and-set.
-                    !op->Command.GetSwitchBridgeClusterState().HasExpectedGeneration() &&
-                    Self->StorageConfig && Self->StorageConfig->HasClusterState() &&
-                    IsClusterStateReached(Self->StorageConfig->GetClusterState(),
-                                          op->Command.GetSwitchBridgeClusterState().GetNewClusterState())) {
-                return Finish(TResult::OK, std::nullopt);
-            }
             throw TExRace() << "Hop node disconnected";
         }
     }
@@ -156,6 +130,15 @@ namespace NKikimr::NStorage {
     void TInvokeRequestHandlerActor::ExecuteQuery() {
         std::visit(TOverloaded{
             [&](TInvokeExternalOperation& op) {
+                if ((op.LocalStateStorageSelfHealStep || op.SelfHealCommitToConfirm) && !Self->IsCurrentStateStorageSelfHealActor(op.Sender)) {
+                    throw TExRace() << "State Storage self-heal was superseded";
+                }
+                if (op.SelfHealCommitToConfirm) {
+                    return StartCommitConfirmation(op.SelfHealCommitToConfirm.get());
+                }
+                if (op.LocalStateStorageSelfHealStep) {
+                    FilterStateStorageSelfHealStep(op.Command);
+                }
                 YDB_LOG_DEBUG("ExecuteQuery",
                     {"marker", "NWDC43"},
                     {"selfId", SelfId()},
@@ -291,18 +274,28 @@ namespace NKikimr::NStorage {
             },
             [&](TProposeConfig& op) {
                 StartProposition(&op.Config);
+            },
+            [&](const TPromoteStaticGroup& op) {
+                PromoteStaticGroup(op);
             }
         }, Query);
     }
 
-    void TInvokeRequestHandlerActor::IssueScatterTask(TEvScatter&& task, TGatherCallback callback) {
+    void TInvokeRequestHandlerActor::YieldToQueuedFailover() const {
+        if (Self->ShouldYieldToFailover(SelfId())) {
+            throw TExRace() << "Interrupted by bridge failover (outcome unknown)";
+        }
+    }
+
+    void TInvokeRequestHandlerActor::IssueScatterTask(TEvScatter&& task, TGatherCallback callback, TMonotonic gatherDeadline) {
+        YieldToQueuedFailover();
         const ui64 cookie = NextScatterCookie++;
         const auto [it, inserted] = ScatterTasks.try_emplace(cookie, std::move(callback));
         Y_ABORT_UNLESS(inserted);
 
         task.SetTaskId(RandomNumber<ui64>());
         task.SetCookie(cookie);
-        Self->IssueScatterTask(SelfId(), std::move(task));
+        Self->IssueScatterTask(SelfId(), std::move(task), {}, gatherDeadline);
     }
 
     void TInvokeRequestHandlerActor::Handle(TEvNodeConfigGather::TPtr ev) {
@@ -333,6 +326,17 @@ namespace NKikimr::NStorage {
         if (current.HasDataCenterStates() != proposed.HasDataCenterStates()
                 || !before || !after || *before != *after) {
             throw TExError() << "Use ApplyDataCenterStates to change DC availability";
+        }
+        CheckStaticGroupStateUpdate(proposed);
+        const auto& currentPiles = current.GetClusterStateDetails().GetPileRegistry().GetPiles();
+        const auto& nextPiles = proposed.GetClusterStateDetails().GetPileRegistry().GetPiles();
+        for (int i = 0; i < Max(currentPiles.size(), nextPiles.size()); ++i) {
+            const bool hasBackup = i < currentPiles.size() && currentPiles.Get(i).GetType() == NKikimrBridge::BACKUP;
+            const bool willHaveBackup = i < nextPiles.size() && nextPiles.Get(i).GetType() == NKikimrBridge::BACKUP;
+            if (hasBackup != willHaveBackup || (hasBackup &&
+                    !google::protobuf::util::MessageDifferencer::Equals(currentPiles.Get(i), nextPiles.Get(i)))) {
+                throw TExError() << "Use cluster config replace to change backup pile configuration";
+            }
         }
         StartProposition(request->MutableConfig());
     }
@@ -406,6 +410,11 @@ namespace NKikimr::NStorage {
             }
             auto result = Self->ProcessCollectConfigs(res->MutableCollectConfigs(), std::nullopt, true,
                                                      allowConflictingGenerationAdvance);
+            if (result.RetryAt) {
+                return WaitOutPileLeases(*result.RetryAt, [this, callback, allowConflictingGenerationAdvance] {
+                    CollectConfig(callback, allowConflictingGenerationAdvance);
+                });
+            }
             if (result.ErrorReason || result.IsDistconfDisabledQuorum || !result.RecoveredConfig) {
                 throw TExNoQuorum() << result.ErrorReason.value_or("No recoverable configuration");
             }
@@ -421,9 +430,17 @@ namespace NKikimr::NStorage {
     }
 
     void TInvokeRequestHandlerActor::StartRecoveryProposition(TProcessCollectConfigsResult& result) {
-        Y_ABORT_UNLESS(result.RequiresRecoveryProposition && result.ConfigToPropose && result.PropositionBase);
+        Y_ABORT_UNLESS(result.RequiresRecoveryProposition && result.ConfigToPropose);
         RecoveryProposition = true;
-        StartPropositionImpl(&*result.ConfigToPropose, false, &*result.PropositionBase, false);
+        StartPropositionImpl(&*result.ConfigToPropose, false, result.PropositionBase ? &*result.PropositionBase : nullptr, false);
+    }
+
+    void TInvokeRequestHandlerActor::ResumeAfterBridgeRecovery() {
+        if (!BridgeFailover) {
+            throw TExRace() << "Configuration was recovered; retry the configuration update";
+        }
+        RecoveryProposition = false;
+        SwitchBridgeClusterState(std::get<TInvokeExternalOperation>(Query).Command.GetSwitchBridgeClusterState());
     }
 
     void TInvokeRequestHandlerActor::CollectBridgeConfig(const NKikimrBlobStorage::TStorageConfig& config,
@@ -481,15 +498,20 @@ namespace NKikimr::NStorage {
                         throw TExError() << "Invalid committed bridge configuration: " << *error;
                     }
                     InvokeOtherActor(*Self, &TDistributedConfigKeeper::ApplyCommittedStorageConfig, *committedConfig);
-                    throw TExRace() << "Configuration was recovered; retry the configuration update";
+                    return ResumeAfterBridgeRecovery();
                 }
             }
             TStringStream err;
-            if (!HasConfigQuorum(quorumConfig, successfulDisks, TBridgePileId(), *Self->Cfg, false, &err)) {
+            if (!HasConfigQuorum(quorumConfig, successfulDisks, TBridgePileId(), *Self->Cfg, nullptr, &err)) {
                 throw TExNoQuorum() << "No quorum for bridge configuration collection:" << err.Str();
             }
             auto result = Self->ProcessCollectConfigs(res->MutableCollectConfigs(), std::nullopt, true, false,
-                                                     &quorumConfig);
+                                                     &quorumConfig, BridgeFailover);
+            if (result.RetryAt) {
+                return WaitOutPileLeases(*result.RetryAt, [this, quorumConfig, callback] {
+                    CollectBridgeConfig(quorumConfig, callback);
+                });
+            }
             if (result.ErrorReason || !result.RecoveredConfig) {
                 throw TExNoQuorum() << result.ErrorReason.value_or("No recoverable bridge configuration");
             }
@@ -501,7 +523,7 @@ namespace NKikimr::NStorage {
                     throw TExNoQuorum() << "The current bridge configuration has not been recovered";
                 }
                 InvokeOtherActor(*Self, &TDistributedConfigKeeper::ApplyCommittedStorageConfig, *result.RecoveredConfig);
-                throw TExRace() << "Configuration was recovered; retry the configuration update";
+                return ResumeAfterBridgeRecovery();
             }
             callback();
         });
@@ -537,9 +559,25 @@ namespace NKikimr::NStorage {
 
     void TInvokeRequestHandlerActor::StartPropositionImpl(NKikimrBlobStorage::TStorageConfig *config, bool mindPrev,
             const NKikimrBlobStorage::TStorageConfig *propositionBase, bool fromBootstrap) {
+        YieldToQueuedFailover();
         if (!Self->HasConnectedNodeQuorum(*config)) {
             // we won't be able to have quorum for this configuration if we start proposing now
             throw TExNoQuorum() << "No quorum to start propose/commit configuration";
+        }
+
+        if (const auto until = RetirePileLeases(*config); TActivationContext::Monotonic() < until) {
+            YDB_LOG_INFO("Operation waits for pile leases of the grants it retires to run out",
+                {"marker", "NWDC94"},
+                {"selfId", SelfId()},
+                {"wait", until - TActivationContext::Monotonic()});
+            auto savedBase = propositionBase ? std::make_optional(*propositionBase) : std::nullopt;
+            return WaitOutPileLeases(until, [this, config = *config, mindPrev, savedBase = std::move(savedBase), fromBootstrap,
+                    base = TStorageConfigMeta(*Self->StorageConfig)]() mutable {
+                if (base != TStorageConfigMeta(*Self->StorageConfig)) {
+                    throw TExRace() << "Configuration changed while waiting out pile leases";
+                }
+                StartPropositionImpl(&config, mindPrev, savedBase ? &*savedBase : nullptr, fromBootstrap);
+            });
         }
 
         if (const auto *op = std::get_if<TInvokeExternalOperation>(&Query); op && !RecoveryProposition) {
@@ -582,16 +620,18 @@ namespace NKikimr::NStorage {
             }
         }
 
-        if (!propositionBase) {
-            propositionBase = Self->StorageConfig.get();
+        TStorageConfigPtr base;
+        if (propositionBase) {
+            base = std::make_shared<NKikimrBlobStorage::TStorageConfig>(*propositionBase);
+        } else if (!RecoveryProposition) {
+            base = Self->StorageConfig;
         }
-
-        if (propositionBase && !propositionBase->GetGeneration() && !fromBootstrap) {
+        if (base && !base->GetGeneration() && !fromBootstrap) {
             throw TExError() << "First distconf config-changing command has to be BootstrapCluster";
         }
 
         Y_ABORT_UNLESS(InvokePipelineGeneration == Self->InvokePipelineGeneration);
-        auto error = InvokeOtherActor(*Self, &TDistributedConfigKeeper::StartProposition, config, propositionBase,
+        auto error = InvokeOtherActor(*Self, &TDistributedConfigKeeper::StartProposition, config, std::move(base),
                                       SelfId(), mindPrev, AdvancesConflictingGeneration, RecoveryProposition);
         if (error) {
             YDB_LOG_DEBUG("Config update validation failed",
@@ -603,6 +643,45 @@ namespace NKikimr::NStorage {
         }
     }
 
+    TMonotonic TInvokeRequestHandlerActor::RetirePileLeases(const NKikimrBlobStorage::TStorageConfig& proposed) {
+        const auto& current = *Self->StorageConfig;
+        const auto& granted = current.GetClusterStateDetails().GetLocalGetBlock().GetPiles();
+        if (RecoveryProposition || granted.empty()) {
+            return {};
+        }
+        // Stop extending the retiring grants before proposing, while the nodes still acknowledge beats for the others.
+        const auto grants = NBridge::MakeLocalLeaseGrants(current, proposed);
+        for (int i = 0; i < granted.size(); ++i) {
+            const ui32 epoch = granted[i].GetEpoch();
+            if (epoch && (grants.size() <= static_cast<size_t>(i) || grants[i].GetEpoch() != epoch)) {
+                const ui64 key = Self->GetGrantKey(TBridgePileId::FromPileIndex(i), epoch);
+                if (Self->RetiringGrants.insert(key).second) {
+                    RetiringGrants.push_back(key);
+                }
+            }
+        }
+        return Self->GetPileLeaseRetirement(RetiringGrants);
+    }
+
+    void TInvokeRequestHandlerActor::WaitOutPileLeases(TMonotonic until, std::function<void()> callback) {
+        // nothing has been proposed yet, so the failover queued meanwhile interrupts the wait (see HandleFailoverQueued)
+        if (Self->IsFailoverQueuedBehind(SelfId())) {
+            throw TExRace() << "Waiting out pile leases interrupted by bridge failover";
+        }
+        OnLeasesRetired = [this, callback = std::move(callback)] {
+            if (Self->IsFailoverQueuedBehind(SelfId())) {
+                // the end of the wait may come before the notification of the failover queued meanwhile
+                throw TExRace() << "Waiting out pile leases interrupted by bridge failover";
+            }
+            callback();
+        };
+        TActivationContext::Schedule(until, new IEventHandle(TEvPrivate::EvLeasesRetired, 0, SelfId(), {}, nullptr, 0));
+    }
+
+    void TInvokeRequestHandlerActor::HandleLeasesRetired() {
+        std::exchange(OnLeasesRetired, {})();
+    }
+
     void TInvokeRequestHandlerActor::Handle(TEvPrivate::TEvConfigProposed::TPtr ev) {
         auto& msg = *ev->Get();
 
@@ -612,23 +691,35 @@ namespace NKikimr::NStorage {
             {"errorReason", msg.ErrorReason},
             {"rootState", Self->RootState});
 
+        YieldToQueuedFailover();
         if (msg.ErrorReason) {
-            throw TExError() << "Config proposition failed: " << *msg.ErrorReason;
+            const auto status = BridgeFailover && msg.NoQuorum ? TResult::NO_QUORUM : TResult::ERROR;
+            return Finish(status, TStringBuilder() << "Config proposition failed: " << *msg.ErrorReason);
         } else if (RecoveryProposition && !std::holds_alternative<TCollectConfigsAndPropose>(Query)) {
-            Finish(TResult::RACE, "Configuration was recovered; retry the original operation");
-        } else if (const auto *op = std::get_if<TInvokeExternalOperation>(&Query); op && op->Command.HasApplyDataCenterStates()) {
-            StartDataCenterReconciliation();
-        } else if (const auto *op = std::get_if<TInvokeExternalOperation>(&Query);
-                   op && op->Command.HasReplaceStorageConfig() && ControllerOp == EControllerOp::OTHER
-                   && Self->SelfManagementEnabled) {
-            StartCommitConfirmation();
+            if (BridgeFailover) {
+                return ResumeAfterBridgeRecovery();
+            }
+            RetrySelfHealConfirmationOrFinish(TResult::RACE, "Configuration was recovered; retry the original operation");
+        } else if (const auto *op = std::get_if<TInvokeExternalOperation>(&Query)) {
+            if (op->Command.HasApplyDataCenterStates()) {
+                StartDataCenterReconciliation(msg.ProposedConfig);
+            } else {
+                StartCommitConfirmation(&msg.ProposedConfig);
+            }
         } else {
-            Finish(TResult::OK, std::nullopt, [&](TResult *record) {
-                if (ReassignGroupDiskResult) {
-                    record->MutableReassignGroupDisk()->CopyFrom(*ReassignGroupDiskResult);
-                }
-            });
+            FinishConfigChange();
         }
+    }
+
+    void TInvokeRequestHandlerActor::FinishConfigChange() {
+        Finish(TResult::OK, std::nullopt, [&](TResult *record) {
+            if (ReassignGroupDiskResult) {
+                record->MutableReassignGroupDisk()->CopyFrom(*ReassignGroupDiskResult);
+            }
+            if (AppliedDataCenterStates) {
+                *record->MutableAppliedDataCenterStates() = std::move(*AppliedDataCenterStates);
+            }
+        });
     }
 
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -713,10 +804,18 @@ namespace NKikimr::NStorage {
                 }
             },
             [&](TProposeConfig&) {
-                if (status != TResult::OK && InvokePipelineGeneration == Self->InvokePipelineGeneration) {
+                if (status != TResult::OK && InvokePipelineGeneration == Self->InvokePipelineGeneration &&
+                        !Self->ShouldYieldToFailover(SelfId())) {
                     // we were asked to commit config, but error has occured
                     Y_ABORT_UNLESS(errorReason);
                     switchToError.emplace(*errorReason);
+                }
+            },
+            [&](const TPromoteStaticGroup& op) {
+                if (op.Sender == Self->StaticGroupStateActor) {
+                    // The coordinator fences proposal acknowledgements by owner and cookie.
+                    TActivationContext::Send(new IEventHandle(op.Sender, Self->SelfId(),
+                        new NGroupSyncer::TEvGroupState::TEvProposalResult, 0, op.Cookie));
                 }
             }
         }, Query);
@@ -790,6 +889,12 @@ namespace NKikimr::NStorage {
 
         UnsubscribeInterconnect();
 
+        if (!LifetimeToken.expired()) {
+            for (const ui64 key : RetiringGrants) {
+                Self->RetiringGrants.erase(key);
+            }
+        }
+
         TActor::PassAway();
     }
 
@@ -804,6 +909,8 @@ namespace NKikimr::NStorage {
         try {
             STRICT_STFUNC_BODY(
                 cFunc(TEvPrivate::EvExecuteQuery, HandleExecuteQuery);
+                cFunc(TEvPrivate::EvFailoverQueued, HandleFailoverQueued);
+                cFunc(TEvPrivate::EvLeasesRetired, HandleLeasesRetired);
                 hFunc(TEvPrivate::TEvAbortQuery, Handle);
                 hFunc(TEvNodeConfigInvokeOnRootResult, Handle);
                 hFunc(TEvNodeConfigGather, Handle);
@@ -831,6 +938,13 @@ namespace NKikimr::NStorage {
     }
 
     void TDistributedConfigKeeper::HandleInvokeOnRoot(TEvNodeConfigInvokeOnRoot::TPtr ev) {
+        if (ev->Get()->LocalStateStorageSelfHealStep && (!Scepter || Binding || !IsCurrentStateStorageSelfHealActor(ev->Sender))) {
+            auto response = std::make_unique<TEvNodeConfigInvokeOnRootResult>();
+            response->Record.SetStatus(NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::RACE);
+            response->Record.SetErrorReason("State Storage self-heal was superseded");
+            SendInvokeResult(ev->Sender, SelfId(), ev->Cookie, ev->InterconnectSession, std::move(response));
+            return;
+        }
         if (ev->Get()->Record.HasValidateTargetedProposition()) {
             const auto& request = ev->Get()->Record.GetValidateTargetedProposition();
             const ui32 nodeId = ev->Sender.NodeId();
@@ -851,8 +965,7 @@ namespace NKikimr::NStorage {
                                    == TStorageConfigMeta(proposed)
                                 && AddedNodesScatterTasks.contains({nodeId, request.GetScatterCookie()})
                                 && task.PendingNodes.contains(nodeId)
-                                && proposed.HasPrevConfig()
-                                && !std::ranges::any_of(proposed.GetPrevConfig().GetAllNodes(), containsNode)
+                                && !std::ranges::any_of(CurrentProposition->Base->GetAllNodes(), containsNode)
                                 && std::ranges::any_of(proposed.GetAllNodes(), containsNode);
                 }
             }
@@ -940,6 +1053,7 @@ namespace NKikimr::NStorage {
                 .Sender = ev->Sender,
                 .SessionId = ev->InterconnectSession,
                 .Cookie = ev->Cookie,
+                .LocalStateStorageSelfHealStep = ev->Get()->LocalStateStorageSelfHealStep,
             });
         }
     }
@@ -1037,6 +1151,26 @@ namespace NKikimr::NStorage {
             ev->Release().Release(), IEventHandle::FlagSubscribeOnSession));
     }
 
+    TDistributedConfigKeeper::TInvokeOperation::EKind TInvokeRequestHandlerActor::ClassifyForQueue() {
+        using EKind = TInvokeOperation::EKind;
+        if (const auto* op = std::get_if<TInvokeExternalOperation>(&Query)) {
+            if (op->Command.HasReplaceStorageConfig()) {
+                return EKind::ConfigUpdate;
+            }
+            if (op->Command.HasSwitchBridgeClusterState() && Self->IsBridged() && Self->StorageConfig->GetGeneration()) {
+                try {
+                    BridgeFailover = ValidateBridgeSwitch(op->Command.GetSwitchBridgeClusterState());
+                    return BridgeFailover ? EKind::Failover : EKind::Regular;
+                } catch (const TExError&) {
+                    return EKind::Regular;
+                }
+            }
+        } else if (std::holds_alternative<TProposeConfig>(Query) || std::holds_alternative<TCollectConfigsAndPropose>(Query)) {
+            return EKind::ConfigUpdate;
+        }
+        return EKind::Regular;
+    }
+
     void TDistributedConfigKeeper::Invoke(TInvokeQuery&& query) {
         const bool deferExecution = RootState == ERootState::ERROR_TIMEOUT;
         auto& queue = deferExecution ? InvokePending : InvokeQ;
@@ -1075,13 +1209,30 @@ namespace NKikimr::NStorage {
                 PendingRefillQueryGroups[refillNodeId] = group;
             }
         }
-        const TActorId actorId = RegisterWithSameMailbox(new TInvokeRequestHandlerActor(this, std::move(query), group));
+        auto* handler = new TInvokeRequestHandlerActor(this, std::move(query), group);
+        const TActorId actorId = RegisterWithSameMailbox(handler);
         if (group) {
             group->ActorId = actorId;
         }
-        queue.push_back(TInvokeOperation{actorId});
-        if (!deferExecution && queue.size() == 1) {
+        using EKind = TInvokeOperation::EKind;
+        const EKind kind = handler->ClassifyForQueue();
+        const bool start = !deferExecution && queue.empty();
+        auto pos = queue.end();
+        if (kind == EKind::Failover && !queue.empty()) {
+            pos = std::find_if(deferExecution ? queue.begin() : std::next(queue.begin()), queue.end(),
+                [](const auto& item) { return item.Kind != EKind::Failover; });
+        }
+        queue.insert(pos, TInvokeOperation{actorId, kind});
+        if (start) {
             TActivationContext::Send(new IEventHandle(TEvPrivate::EvExecuteQuery, 0, actorId, {}, nullptr, 0));
+        } else if (!deferExecution && kind == EKind::Failover && IsFailoverQueuedBehind(queue.front().ActorId) &&
+                queue[1].ActorId == actorId) {
+            if (CurrentProposition && ShouldYieldToFailover(queue.front().ActorId)) {
+                const auto& command = std::get<TInvokeExternalOperation>(handler->Query).Command.GetSwitchBridgeClusterState();
+                ExpireScatterTask(CurrentProposition->ScatterCookie, false, &command.GetNewClusterState());
+            } else {
+                TActivationContext::Send(new IEventHandle(TEvPrivate::EvFailoverQueued, 0, queue.front().ActorId, SelfId(), nullptr, 0));
+            }
         }
     }
 

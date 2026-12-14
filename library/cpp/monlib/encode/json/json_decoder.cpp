@@ -1,4 +1,5 @@
 #include "json.h"
+#include "json_decoder_helpers.h"
 #include "typed_point.h"
 
 
@@ -6,16 +7,8 @@
 #include <library/cpp/monlib/metrics/labels.h>
 #include <library/cpp/monlib/metrics/metric_value.h>
 
-#include <library/cpp/json/json_reader.h>
-
-#include <contrib/libs/rapidjson/include/rapidjson/error/en.h>
-#include <contrib/libs/rapidjson/include/rapidjson/memorystream.h>
-#include <contrib/libs/rapidjson/include/rapidjson/reader.h>
-
 #include <util/datetime/base.h>
 #include <util/string/cast.h>
-
-#include <limits>
 
 namespace NMonitoring {
 
@@ -343,7 +336,8 @@ public:
     TCommonPartsProxy(TCommonParts&& commonParts, IMetricConsumer* c)
         : CommonParts_{std::move(commonParts)}
         , Consumer_{c}
-    {}
+    {
+    }
 
 private:
     bool NeedToStop() const override {
@@ -439,108 +433,6 @@ private:
     bool IsMetric_{false};
 };
 
-// TODO(SOLOMON-21639): Move the TStringBuf overload to library/cpp/json and remove this copy.
-// Copied from library/cpp/json/json_reader.cpp because TJsonCallbacksWrapper is private to that
-// translation unit. The optimization stays in monlib because downstream canons include source
-// locations from the shared JSON library.
-struct TJsonCallbacksWrapper {
-    NJson::TJsonCallbacks& Impl;
-
-    explicit TJsonCallbacksWrapper(NJson::TJsonCallbacks& impl)
-        : Impl(impl)
-    {
-    }
-
-    bool Null() {
-        return Impl.OnNull();
-    }
-
-    bool Bool(bool value) {
-        return Impl.OnBoolean(value);
-    }
-
-    template <class T>
-    bool ProcessUint(T value) {
-        if (Y_LIKELY(value <= ui64(Max<i64>()))) {
-            return Impl.OnInteger(i64(value));
-        }
-        return Impl.OnUInteger(value);
-    }
-
-    bool Int(int value) {
-        return Impl.OnInteger(value);
-    }
-
-    bool Uint(unsigned value) {
-        return ProcessUint(value);
-    }
-
-    bool Int64(i64 value) {
-        return Impl.OnInteger(value);
-    }
-
-    bool Uint64(ui64 value) {
-        return ProcessUint(value);
-    }
-
-    bool Double(double value) {
-        return Impl.OnDouble(value);
-    }
-
-    bool RawNumber(const char* value, rapidjson::SizeType size, bool copy) {
-        Y_ASSERT(false && "this method should never be called");
-        Y_UNUSED(value);
-        Y_UNUSED(size);
-        Y_UNUSED(copy);
-        return true;
-    }
-
-    bool String(const char* value, rapidjson::SizeType size, bool copy) {
-        Y_ASSERT(copy);
-        return Impl.OnString(TStringBuf(value, size));
-    }
-
-    bool StartObject() {
-        return Impl.OnOpenMap();
-    }
-
-    bool Key(const char* value, rapidjson::SizeType size, bool copy) {
-        Y_ASSERT(copy);
-        return Impl.OnMapKey(TStringBuf(value, size));
-    }
-
-    bool EndObject(rapidjson::SizeType memberCount) {
-        Y_UNUSED(memberCount);
-        return Impl.OnCloseMap();
-    }
-
-    bool StartArray() {
-        return Impl.OnOpenArray();
-    }
-
-    bool EndArray(rapidjson::SizeType elementCount) {
-        Y_UNUSED(elementCount);
-        return Impl.OnCloseArray();
-    }
-};
-
-bool ReadJson(TStringBuf data, NJson::TJsonCallbacks* callbacks) {
-    TJsonCallbacksWrapper wrapper(*callbacks);
-    rapidjson::MemoryStream stream(data.data() ? data.data() : "", data.size());
-    rapidjson::Reader reader;
-    auto result = reader.Parse<rapidjson::kParseValidateEncodingFlag>(stream, wrapper);
-
-    if (result.IsError()) {
-        auto reason = TStringBuilder() << "Offset: " << result.Offset()
-                                       << ", Code: " << static_cast<int>(result.Code())
-                                       << ", Error: " << rapidjson::GetParseError_En(result.Code());
-        callbacks->OnError(result.Offset(), reason);
-        return false;
-    }
-
-    return callbacks->OnEnd();
-}
-
 ///////////////////////////////////////////////////////////////////////
 // TDecoderJson
 ///////////////////////////////////////////////////////////////////////
@@ -598,11 +490,17 @@ class TDecoderJson final: public NJson::TJsonCallbacks {
     };
 
 public:
-    TDecoderJson(TStringBuf data, IHaltableMetricConsumer* metricConsumer, TStringBuf metricNameLabel)
-        : Data_(data)
+    TDecoderJson(TStringBuf data, IHaltableMetricConsumer* metricConsumer, TStringBuf metricNameLabel,
+                 ECommonDataParsingStrategy strategy = ECommonDataParsingStrategy::AsIs)
+        : Stream_(data.data() ? data.data() : "", data.size())
+        , CommonDataParsingStrategy_(strategy)
         , MetricConsumer_(metricConsumer)
         , MetricNameLabel_(metricNameLabel)
     {
+    }
+
+    bool Read() {
+        return NPrivate::ReadJson(Stream_, this);
     }
 
 private:
@@ -1113,6 +1011,10 @@ if (Y_UNLIKELY(!(CONDITION))) {                  \
             currentState == TState::METRIC_HIST_BUCKETS ||
             currentState == TState::METRIC_LOG_HIST_BUCKETS,
             "unexpected array begin");
+        if (currentState == TState::METRICS_ARRAY && CommonDataParsingStrategy_ != ECommonDataParsingStrategy::AsIs) {
+            NPrivate::SkipMetricsArray(Stream_, CommonDataParsingStrategy_);
+            CommonDataParsingStrategy_ = ECommonDataParsingStrategy::AsIs;
+        }
         return true;
     }
 
@@ -1138,7 +1040,7 @@ if (Y_UNLIKELY(!(CONDITION))) {                  \
         }
 
         size_t snippetBeg = (off < 20) ? 0 : (off - 20);
-        TStringBuf snippet = Data_.SubStr(snippetBeg, 40);
+        const auto snippet = TStringBuf(Stream_.begin_, Stream_.size_).SubStr(snippetBeg, 40);
 
         throw TJsonDecodeError()
             << "cannot parse JSON, error at: " << off
@@ -1260,7 +1162,8 @@ if (Y_UNLIKELY(!(CONDITION))) {                  \
     }
 
 private:
-    TStringBuf Data_;
+    rapidjson::MemoryStream Stream_;
+    ECommonDataParsingStrategy CommonDataParsingStrategy_;
     IHaltableMetricConsumer* MetricConsumer_;
     TString MetricNameLabel_;
     TState State_;
@@ -1270,21 +1173,34 @@ private:
     bool IsIntentionallyHalted_{false};
 };
 
+void CollectCommonParts(
+    TStringBuf data,
+    TCommonPartsCollector* commonPartsCollector,
+    TStringBuf metricNameLabel,
+    ECommonDataParsingStrategy commonDataParsingStrategy) {
+    TDecoderJson decoder(data, commonPartsCollector, metricNameLabel, commonDataParsingStrategy);
+    decoder.Read();
+}
+
 } // namespace
 
 void DecodeJson(TStringBuf data, IMetricConsumer* c, TStringBuf metricNameLabel) {
+    DecodeJsonWithStrategy(data, c, metricNameLabel, ECommonDataParsingStrategy::AsIs);
+}
+
+void DecodeJsonWithStrategy(
+    TStringBuf data,
+    IMetricConsumer* c,
+    TStringBuf metricNameLabel,
+    ECommonDataParsingStrategy commonDataParsingStrategy) {
     TCommonPartsCollector commonPartsCollector;
-    {
-        TDecoderJson decoder(data, &commonPartsCollector, metricNameLabel);
-        // no need to check a return value. If there is an error, a TJsonDecodeError is thrown
-        ReadJson(data, &decoder);
-    }
+    CollectCommonParts(data, &commonPartsCollector, metricNameLabel, commonDataParsingStrategy);
 
     TCommonPartsProxy commonPartsProxy(std::move(commonPartsCollector.CommonParts()), c);
     {
         TDecoderJson decoder(data, &commonPartsProxy, metricNameLabel);
         // no need to check a return value. If there is an error, a TJsonDecodeError is thrown
-        ReadJson(data, &decoder);
+        decoder.Read();
     }
 }
 

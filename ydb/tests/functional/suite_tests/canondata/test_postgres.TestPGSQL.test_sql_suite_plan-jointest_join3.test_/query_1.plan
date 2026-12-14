@@ -29,7 +29,7 @@
                                 "PlanNodeType": "Connection",
                                 "Plans": [
                                     {
-                                        "Node Type": "TopSort-Filter-LeftJoin (Map)",
+                                        "Node Type": "TopSort-Filter-LeftJoin (ScalarHash)",
                                         "Operators": [
                                             {
                                                 "Inputs": [
@@ -63,7 +63,7 @@
                                                         "ExternalPlanNodeId": 3
                                                     }
                                                 ],
-                                                "Name": "LeftJoin (Map)"
+                                                "Name": "LeftJoin (ScalarHash)"
                                             }
                                         ],
                                         "PlanNodeId": 7,

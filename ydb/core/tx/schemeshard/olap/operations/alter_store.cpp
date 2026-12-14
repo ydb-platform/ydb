@@ -179,6 +179,13 @@ public:
              TEvColumnShard::TEvProposeTransactionResult::EventType });
     }
 
+    // ColumnShard can report completion before this schemeshard has applied the plan step.
+    bool HandleReply(TEvColumnShard::TEvNotifyTxCompletionResult::TPtr& ev, TOperationContext& context) override {
+        YDB_LOG_INFO_CTX(context.Ctx, "TEvNotifyTxCompletionResult triggered early");
+        NTableState::CollectSchemaChanged(OperationId, ev, context);
+        return false;
+    }
+
     bool HandleReply(TEvPrivate::TEvOperationPlan::TPtr& ev, TOperationContext& context) override {
         TStepId step = TStepId(ev->Get()->StepId);
 
@@ -535,7 +542,7 @@ public:
         if (!AppData()->FeatureFlags.GetEnableSparsedColumns()) {
             for (auto& [_, preset] : alterData->SchemaPresets) {
                 for (auto& [_, column] : preset.GetColumns().GetColumns()) {
-                    if (column.GetDefaultValue().GetValue() || (column.GetAccessorConstructor().GetClassName() == NKikimr::NArrow::NAccessor::TGlobalConst::SparsedDataAccessorName)) {
+                    if (column.GetAccessorConstructor().GetClassName() == NKikimr::NArrow::NAccessor::TGlobalConst::SparsedDataAccessorName) {
                         result->SetError(NKikimrScheme::StatusSchemeError, "schema update error: sparsed columns are disabled");
                         return result;
                     }

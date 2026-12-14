@@ -5,6 +5,10 @@
 #include <yql/essentials/core/services/yql_transform_pipeline.h>
 #include <yql/essentials/core/dq_integration/yql_dq_integration.h>
 
+#include <util/memory/pool.h>
+
+#include <optional>
+
 namespace NYql {
 
 using namespace NKikimr;
@@ -761,9 +765,20 @@ TKqpReadTableExplainPrompt TKqpReadTableExplainPrompt::Parse(const NNodes::TCoNa
     return prompt;
 }
 
-TString KqpExprToPrettyString(const TExprNode& expr, TExprContext& ctx) {
+TString KqpExprToPrettyString(const TExprNode& expr, TExprContext& ctx, bool enableCompilerOptimizations) {
     try {
+        // Conversion tables and AST nodes live only until printing finishes.
+        // Release their allocations together; the expression owns atom text
+        // for the entire conversion and printing interval.
+        std::optional<TMemoryPool> pool;
+        std::optional<TMemoryPoolAllocator> allocator;
         TConvertToAstSettings settings;
+        if (enableCompilerOptimizations) {
+            pool.emplace(4096);
+            allocator.emplace(&*pool);
+            settings.Allocator = &*allocator;
+            settings.RefAtoms = true;
+        }
         settings.AllowFreeArgs = true;
         settings.NoInlineFunc = [] (const TExprNode& exprNode) {
             TExprBase node(&exprNode);
@@ -799,8 +814,8 @@ TString KqpExprToPrettyString(const TExprNode& expr, TExprContext& ctx) {
     }
 }
 
-TString KqpExprToPrettyString(const TExprBase& expr, TExprContext& ctx) {
-    return KqpExprToPrettyString(expr.Ref(), ctx);
+TString KqpExprToPrettyString(const TExprBase& expr, TExprContext& ctx, bool enableCompilerOptimizations) {
+    return KqpExprToPrettyString(expr.Ref(), ctx, enableCompilerOptimizations);
 }
 
 TString PrintKqpStageOnly(const TDqStageBase& stage, TExprContext& ctx) {
@@ -859,6 +874,13 @@ NNodes::TCoNameValueTupleList TKqpStreamLookupSettings::BuildNode(TExprContext& 
             .Value<TCoAtom>().Build(strategyTypeToString(Strategy))
         .Done()
     );
+
+    if (LookupJoinUniqueKeys) {
+        settings.emplace_back(Build<TCoNameValueTuple>(ctx, pos)
+            .Name().Build("LookupJoinUniqueKeys")
+            .Value<TCoAtom>().Build("true")
+            .Done());
+    }
 
     if (AllowNullKeysPrefixSize) {
         settings.emplace_back(
@@ -955,6 +977,8 @@ TKqpStreamLookupSettings TKqpStreamLookupSettings::Parse(const NNodes::TCoNameVa
         if (name == StrategySettingName) {
             YQL_ENSURE(tuple.Value().Maybe<TCoAtom>());
             settings.Strategy = getLookupStrategyType(tuple.Value().Cast<TCoAtom>().Value());
+        } else if (name == "LookupJoinUniqueKeys") {
+            settings.LookupJoinUniqueKeys = FromString<bool>(tuple.Value().Cast<TCoAtom>().Value());
         } else if (name == AllowNullKeysSettingName) {
             YQL_ENSURE(tuple.Value().Maybe<TCoAtom>());
             settings.AllowNullKeysPrefixSize = FromString<ui32>(tuple.Value().Cast<TCoAtom>().Value());

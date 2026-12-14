@@ -1,447 +1,212 @@
+/* Bounded model of TMPMCRingQueue in ../mpmc_ring_queue.h. */
 #ifndef QUEUE_SIZE
 #define QUEUE_SIZE 2
 #endif
-
-#ifndef CONSUMERS
-#define CONSUMERS 2
-#endif
-
 #ifndef PRODUCERS
 #define PRODUCERS 2
 #endif
-
-#ifndef ELEMENTS
-#define ELEMENTS 3
+#ifndef CONSUMERS
+#define CONSUMERS 2
+#endif
+#ifndef ITEMS_PER_PRODUCER
+#define ITEMS_PER_PRODUCER 2
+#endif
+#ifndef POP_ATTEMPTS
+#define POP_ATTEMPTS 2
 #endif
 
-#define SLOT_EMPTY 0
-#define SLOT_HAS_VALUE 1
-#define SLOT_OVERTAKEN 2
+#define ELEMENTS (PRODUCERS * ITEMS_PER_PRODUCER)
+#define SAFE_OVERHEAD (CONSUMERS / 2)
+#define FULL_QUEUE_WINDOW (QUEUE_SIZE - 1)
+#define OVERTAKEN_BIT 256
+#define EMPTY 0
 
 typedef Slot {
-    unsigned state:2 = SLOT_EMPTY;
-    unsigned value:4 = 0;
-    unsigned write_overtaken:2 = 0;
-};
-
-bool overflow = false;
-Slot buffer[QUEUE_SIZE];
-bool write_seen[ELEMENTS] = {false, false, false};
-bool read_seen[ELEMENTS] = {false, false, false};
-unsigned tail:4 = 0;
-unsigned head:4 = 0;
-unsigned counter:2 = 0;
-
-chan overtaken_queue = [ELEMENTS] of { int };
-unsigned overtaken_slots:3 = 0;
-
-inline push_element(id) {
-    // for (;;) {
-    //     ui64 currentTail = Tail.fetch_add(1, std::memory_order_relaxed);
-
-    //     ui64 slotIdx = ConvertIdx(currentTail);
-
-    //     std::atomic<ui64> &currentSlot = Buffer[slotIdx];
-    //     ui64 expected = TSlot::MakeEmpty();
-    //     TSlot slot = TSlot::Recognise(expected);
-    //     while (slot.IsEmpty) {
-    //         if (!slot.IsOvertaken) {
-    //             if (currentSlot.compare_exchange_strong(expected, val, std::memory_order_acq_rel)) {
-    //                 return true;
-    //             }
-    //         } else {
-    //             if (currentSlot.compare_exchange_strong(expected, TSlot::MakeEmpty(), std::memory_order_acq_rel)) {
-    //                 if (slot.IsOvertaken) {
-    //                     AddOvertakenSlot(val);
-    //                 }
-    //                 return true;
-    //             }
-    //         }
-    //         slot = TSlot::Recognise(expected);
-    //     }
-
-    //     if (!slot.IsEmpty) {
-    //         ui64 currentHead = Head.load(std::memory_order_acquire);
-    //         if (currentHead + MaxSize <= currentTail + std::min<ui64>(FullQueueWindow, static_cast<ui64>(MaxSize) - 1)) {
-    //             return false;
-    //         }
-    //     }
-    // }
-
-    unsigned current_tail:4;
-    unsigned slot_idx:2;
-    unsigned head_snapshot:4;
-
-    success = false;
-
-    // Implements: for (;;) {
-    do
-    :: true ->
-        // Implements: ui64 currentTail = Tail.fetch_add(1, std::memory_order_relaxed);
-        // Implements: ui64 slotIdx = ConvertIdx(currentTail);
-        //             std::atomic<ui64> &currentSlot = Buffer[slotIdx];
-        //             ui64 expected = TSlot::MakeEmpty();
-        atomic {
-            current_tail = tail;
-            tail = tail + 1;
-            slot_idx = current_tail % QUEUE_SIZE;
-            printf("Producer %d: get current_tail=%d tail=%d\n", id, current_tail, tail);
-        }
-
-        // Implements: TSlot slot = TSlot::Recognise(expected);
-        //             while (slot.IsEmpty) { ... }
-
-push_begin_change_slot:
-        atomic {
-            if
-            :: buffer[slot_idx].state == SLOT_EMPTY ->
-                printf("Producer %d: success push to slot %d with current_tail=%d value=%d\n", id, slot_idx, current_tail, counter);
-                buffer[slot_idx].state = SLOT_HAS_VALUE;
-                buffer[slot_idx].value = counter;
-                write_seen[counter] = !write_seen[counter];
-                printf("Producer %d: set write_seen[%d] to %d\n", id, counter, write_seen[counter]);
-                counter = counter + 1;
-                success = true;
-                goto push_end;
-            :: buffer[slot_idx].state == SLOT_OVERTAKEN ->
-                if
-                :: buffer[slot_idx].value == 1 ->
-                    buffer[slot_idx].state = SLOT_EMPTY;
-                    buffer[slot_idx].value = 0;
-                    printf("Producer %d: make slot empty slot_idx=%d\n", id, slot_idx);
-                :: buffer[slot_idx].value > 1 ->
-                    buffer[slot_idx].value = buffer[slot_idx].value - 1;
-                    printf("Producer %d: make slot less overtaken slot_idx=%d overtaken_value=%d\n", id, slot_idx, buffer[slot_idx].value);
-
-                :: else ->
-                    printf("Producer %d: INCORRECT STATE\n", id, slot_idx);
-                fi
-
-            :: else ->
-                printf("Producer %d: failed to push to slot (slot has value) %d with current_tail=%d\n", id, slot_idx, current_tail);
-                buffer[slot_idx].write_overtaken = buffer[slot_idx].write_overtaken + 1;
-                success = false;
-                goto push_end;
-            fi
-        }
-
-        atomic {
-            overtaken_queue!counter;
-            printf("Producer %d: success push to overtaken_queue slot_idx=%d with current_tail=%d value=%d\n", id, slot_idx, current_tail, counter);
-            write_seen[counter] = !write_seen[counter];
-            printf("Producer %d: set write_seen[%d] to %d\n", id, counter, write_seen[counter]);
-            counter = counter + 1;
-        }
-        atomic {
-            overtaken_slots = overtaken_slots + 1;
-            success = true;
-            goto push_end;
-        }
-
-    od
-
-push_end:
+    byte value;
+    short overtakens;
 }
 
-inline pop_element(id) {
-    // ui64 overtakenSlots = OvertakenSlots.load(std::memory_order_acquire);
-    // if (overtakenSlots) {
-    //     bool success = false;
-    //     while (overtakenSlots) {
-    //         if (OvertakenSlots.compare_exchange_strong(overtakenSlots, overtakenSlots - 1, std::memory_order_acq_rel)) {
-    //             success = true;
-    //             break;
-    //         }
-    //     }
-    //     if (success) {
-    //         for (;;) {
-    //             if (auto el = TryPopFromOvertakenSlots()) {
-    //                 return el;
-    //             }
-    //         }
-    //     }
-    // }
+Slot buffer[QUEUE_SIZE];
+int head;
+int tail;
+short overtaken_slots;
+chan overtaken_queue = [ELEMENTS] of { byte };
 
-    // for (;;) {
-    //     ui64 currentHead = Head.fetch_add(1, std::memory_order_relaxed);
+bool accepted[ELEMENTS + 1];
+bool consumed[ELEMENTS + 1];
+byte remaining_workers = PRODUCERS + CONSUMERS;
 
-    //     ui64 slotIdx = ConvertIdx(currentHead);
-    //     std::atomic<ui64> &currentSlot = Buffer[slotIdx];
+inline try_push(value) {
+    int current_tail;
+    byte index;
 
-    //     ui64 expected = currentSlot.load(std::memory_order_relaxed);
-    //     TSlot slot = TSlot::Recognise(expected);
-
-    //     while (!slot.IsEmpty || !slot.IsOvertaken) {
-    //         if (slot.IsEmpty) {
-    //             if (currentSlot.compare_exchange_weak(expected, TSlot::MakeOvertaken())) {
-    //                 break;
-    //             }
-    //         } else {
-    //             if (currentSlot.compare_exchange_weak(expected, TSlot::MakeEmpty())) {
-    //                 return slot.Value;
-    //             }
-    //         }
-    //         slot = TSlot::Recognise(expected);
-    //     }
-
-    //     ui64 currentTail = Tail.load(std::memory_order_acquire);
-    //     if (currentTail <= currentHead) {
-    //         return std::nullopt;
-    //     }
-
-    // }
-
-    // return std::nullopt;
-
-    unsigned current_head:4;
-    unsigned slot_idx:2;
-    unsigned expected:2;
-    unsigned tail_snapshot:4;
-
-    // Implements: ui64 overtakenSlots = OvertakenSlots.load(...); if (overtakenSlots) { ... }
-    unsigned overtaken_slots_snapshot:3 = overtaken_slots;
+    do
+    :: d_step {
+        current_tail = tail;
+        tail++;
+        index = current_tail % QUEUE_SIZE;
+    };
     atomic {
         if
-        :: overtaken_slots_snapshot > 0 && overtaken_slots > 0 ->
-            overtaken_slots = overtaken_slots - 1;
-            printf("Consumer %d: success book overtaken slot, decrement overtaken_slots from %d to %d\n", id, overtaken_slots + 1, overtaken_slots);
+        :: buffer[index].value != EMPTY ->
+            buffer[index].overtakens--;
+        :: buffer[index].value == EMPTY && buffer[index].overtakens <= 0 ->
+            buffer[index].value = value;
+            accepted[value] = true;
+            goto push_end;
         :: else ->
-            printf("Consumer %d: no overtaken slots overtaken_slots_snapshot=%d overtaken_slots=%d\n", id, overtaken_slots_snapshot, overtaken_slots);
-            goto pop_element_main_cycle;
+            buffer[index].overtakens--;
+            goto push_overtaken;
+        fi
+    };
+    if
+    :: head + QUEUE_SIZE <= current_tail + FULL_QUEUE_WINDOW -> break;
+    :: else -> skip;
+    fi
+    od;
+    goto push_end;
+
+push_overtaken:
+    atomic {
+        overtaken_queue!value;
+        accepted[value] = true;
+    };
+    overtaken_slots++;
+push_end:
+    skip;
+}
+
+inline try_pop(value) {
+    short snapshot;
+    int tail_snapshot;
+    int head_snapshot;
+    byte index;
+
+    value = EMPTY;
+    snapshot = overtaken_slots;
+    if
+    :: snapshot != 0 && snapshot != OVERTAKEN_BIT ->
+        do
+        :: atomic {
+            if
+            :: snapshot == 0 || snapshot == OVERTAKEN_BIT -> break;
+            :: snapshot != 0 && snapshot != OVERTAKEN_BIT && snapshot == overtaken_slots ->
+                overtaken_slots = OVERTAKEN_BIT | (snapshot - 1);
+                goto pop_overtaken;
+            :: else ->
+                snapshot = overtaken_slots;
+            fi
+        }
+        od;
+        tail_snapshot = tail;
+        head_snapshot = head;
+        if
+        :: head_snapshot >= tail_snapshot -> goto pop_end;
+        :: else -> skip;
+        fi;
+    :: snapshot == OVERTAKEN_BIT ->
+        tail_snapshot = tail;
+        head_snapshot = head;
+        if
+        :: tail_snapshot >= head_snapshot + SAFE_OVERHEAD ->
+            atomic {
+                if
+                :: overtaken_slots == OVERTAKEN_BIT -> overtaken_slots = 0;
+                :: else -> skip;
+                fi
+            };
+        :: else ->
+            if
+            :: head_snapshot >= tail_snapshot -> goto pop_end;
+            :: else -> skip;
+            fi;
+        fi;
+    :: else -> skip;
+    fi;
+
+    d_step {
+        index = head % QUEUE_SIZE;
+        head++;
+    };
+    atomic {
+        if
+        :: buffer[index].value == EMPTY -> buffer[index].overtakens++;
+        :: else ->
+            value = buffer[index].value;
+            buffer[index].value = EMPTY;
+        fi
+    };
+    goto pop_end;
+
+pop_overtaken:
+    overtaken_queue?value;
+pop_end:
+    skip;
+}
+
+inline record_pop(value) {
+    d_step {
+        if
+        :: value != EMPTY ->
+            assert(accepted[value]);
+            assert(!consumed[value]);
+            consumed[value] = true;
+        :: else -> skip;
         fi
     }
+}
 
-    atomic {
-        overtaken_queue?expected;
-        read_seen[expected] = !read_seen[expected];
-        success = true;
-        printf("Consumer %d: success book overtaken slot value=%d\n", id, expected);
-        goto pop_end;
-    }
-
-pop_element_main_cycle:
-    // Implements: for (;;) {
+proctype Producer(byte id) {
+    byte value = id * ITEMS_PER_PRODUCER + 1;
     do
-    :: true ->
-        // Implements: ui64 currentHead = Head.fetch_add(1, std::memory_order_relaxed);
-        atomic {
-            current_head = head;
-            head = head + 1;
-            printf("Consumer %d: get current_head=%d head=%d\n", id, current_head, head);
-            // Implements: ui64 slotIdx = ConvertIdx(currentHead);
-            slot_idx = current_head % QUEUE_SIZE;
-            printf("Consumer %d: get expected=%d for slot_idx=%d slot_value=%d\n", id, expected, slot_idx, buffer[slot_idx].value);
-        }
-
-        // Implements: while (!slot.IsEmpty || !slot.IsOvertaken) { ... }
-pop_begin_change_slot:
-        atomic {
-            if
-            :: buffer[slot_idx].state == SLOT_EMPTY ->
-                if
-                :: buffer[slot_idx].write_overtaken > 0 ->
-                    buffer[slot_idx].write_overtaken = buffer[slot_idx].write_overtaken - 1;
-                    success = false;
-                    printf("Consumer %d: make slot_idx=%d write_overtaken from %d to %d\n", id, slot_idx, buffer[slot_idx].write_overtaken + 1, buffer[slot_idx].write_overtaken);
-                :: else ->
-                    // Implements: if (slot.IsEmpty) { if (currentSlot.compare_exchange_weak(expected, TSlot::MakeOvertaken())) { break; } }
-                    buffer[slot_idx].state = SLOT_OVERTAKEN;
-                    buffer[slot_idx].value = 1;
-                    success = false;
-                    printf("Consumer %d: make slot_idx=%d overtaken\n", id, slot_idx);
-                fi
-                goto pop_check_tail;
-            :: buffer[slot_idx].state == SLOT_HAS_VALUE ->
-                // Implements: else { if (currentSlot.compare_exchange_weak(expected, TSlot::MakeEmpty())) { return slot.Value; } }
-                buffer[slot_idx].state = SLOT_EMPTY;
-                expected = buffer[slot_idx].value;
-                buffer[slot_idx].value = 0;
-                read_seen[expected] = !read_seen[expected];
-                success = true;
-                printf("Consumer %d: success pop from slot_idx=%d value=%d\n", id, slot_idx, expected);
-                goto pop_end;
-            :: buffer[slot_idx].state == SLOT_OVERTAKEN ->
-                // Implements: slot = TSlot::Recognise(expected); continue retry loop when overtaken observed.
-                buffer[slot_idx].value = buffer[slot_idx].value + 1;
-                printf("Consumer %d: failed to pop from slot_idx=%d (slot is overtaken) overtaken_value=%d\n", id, slot_idx, buffer[slot_idx].value);
-                success = false;
-                goto pop_end;
-            fi
-        }
-
-        // Implements: ui64 currentTail = Tail.load(...); if (currentTail <= currentHead) { return std::nullopt; }
-pop_check_tail:
-        atomic {
-            if
-            :: tail < current_head ->
-                success = false;
-                printf("Consumer %d: failed to pop from slot_idx=%d (tail < current_head)\n", id, slot_idx);
-                goto pop_end;
-            :: else -> skip
-            fi
-        }
-    od
-
-pop_end:
+    :: value <= (id + 1) * ITEMS_PER_PRODUCER ->
+        try_push(value);
+        value++;
+    :: else -> break;
+    od;
+    remaining_workers--;
 }
 
-unsigned pushed_elements:2 = 0;
-unsigned planned_pushed_elements:2 = ELEMENTS;
-unsigned popped_elements:2 = 0;
-unsigned planned_popped_elements:2 = ELEMENTS;
-
-proctype ProducerProc(unsigned id:2) {
-    bool success = false;
-    producer_proc_retry:
+proctype Consumer() {
+    byte attempt;
+    byte value;
     do
-    :: pushed_elements < ELEMENTS ->
-
-        atomic {
-
-            if
-            :: overflow ->
-                printf("Producer %d: precheck overflow, retry later\n", id);
-                if
-                :: pushed_elements == popped_elements && ELEMENTS - planned_pushed_elements == pushed_elements ->
-                    printf("Producer %d: precheck overflow, waited queue is empty pushed_elements=%d popped_elements=%d\n", id, pushed_elements, popped_elements);
-                    overflow = false;
-                fi
-            :: else -> skip
-            fi
-
-            if
-            :: planned_pushed_elements > 0 ->
-                planned_pushed_elements = planned_pushed_elements - 1;
-            :: timeout ->
-                break
-            fi
-        }
-
-
-        push_element(id);
-        atomic {
-            if
-            :: success ->
-                printf("Producer %d: success push to internal channel, increment pushed_elements from %d to %d\n", id, pushed_elements, pushed_elements + 1);
-                pushed_elements = pushed_elements + 1;
-            :: else ->
-                printf("Producer %d: internal channel full, retry later\n", id);
-                planned_pushed_elements = planned_pushed_elements + 1;
-                overflow = true
-                if
-                :: pushed_elements == popped_elements && ELEMENTS - planned_pushed_elements == pushed_elements ->
-                    printf("Producer %d: waited queue is empty pushed_elements=%d popped_elements=%d\n", id, pushed_elements, popped_elements);
-                    overflow = false;
-                fi
-                goto producer_proc_retry
-            fi
-        }
-    :: else ->
-        break
-    od
-    printf("Producer %d: end\n", id);
+    :: attempt < POP_ATTEMPTS ->
+        try_pop(value);
+        record_pop(value);
+        attempt++;
+    :: else -> break;
+    od;
+    remaining_workers--;
 }
-
-
-proctype ConsumerProc(unsigned id:2) {
-    unsigned last_seen_pushed_elements:2 = ELEMENTS + 1;
-    unsigned last_seen_popped_elements:2 = ELEMENTS + 1;
-    bool success = false;
-consumer_proc_retry:
-    do
-    :: popped_elements < ELEMENTS && (last_seen_pushed_elements != pushed_elements || last_seen_popped_elements != popped_elements)
-    ->
-        atomic {
-
-            if
-            :: planned_popped_elements > 0 ->
-                planned_popped_elements = planned_popped_elements - 1;
-            :: timeout ->
-                break
-            fi
-
-            last_seen_pushed_elements = pushed_elements;
-            last_seen_popped_elements = popped_elements;
-            printf("Consumer %d: seen pushed_elements %d\n", id, pushed_elements);
-        }
-
-        pop_element(id);
-        atomic {
-            if
-            :: success ->
-                printf("Consumer %d: success pop, increment popped_elements from %d to %d\n", id, popped_elements, popped_elements + 1);
-                popped_elements = popped_elements + 1;
-                goto consumer_proc_retry;
-            :: else ->
-                printf("Consumer %d: internal channel empty, retry later\n", id);
-                planned_popped_elements = planned_popped_elements + 1;
-            fi
-        }
-
-    :: popped_elements >= ELEMENTS ->
-        break
-    od
-    printf("Consumer %d: end\n", id);
-}
-
-
-inline run_producers() {
-    atomic {
-        do
-        :: producer_count > 0 ->
-            run ProducerProc(producer_count);
-            producer_count = producer_count - 1;
-        :: else -> break
-        od
-    }
-}
-
-inline run_consumers() {
-    atomic {
-        do
-        :: consumer_count > 0 ->
-            run ConsumerProc(consumer_count);
-            consumer_count = consumer_count - 1;
-        :: else -> break
-        od
-    }
-}
-
-unsigned consumer_count:2 = CONSUMERS;
-unsigned producer_count:2 = PRODUCERS;
 
 init {
+    byte id;
+    byte value;
+    int drain_attempts;
+
+    assert(ELEMENTS < OVERTAKEN_BIT);
+    assert(QUEUE_SIZE >= 2 && QUEUE_SIZE <= 64);
     atomic {
-        run_producers();
-        run_consumers();
+        for (id : 0 .. PRODUCERS - 1) {
+            run Producer(id);
+        }
+        for (id : 1 .. CONSUMERS) {
+            run Consumer();
+        }
+    };
+
+    remaining_workers == 0;
+    /* A failed push is allowed. Every accepted value must be available to drain. */
+    drain_attempts = tail + ELEMENTS + 1;
+    do
+    :: drain_attempts > 0 ->
+        try_pop(value);
+        record_pop(value);
+        drain_attempts--;
+    :: else -> break;
+    od;
+    for (id : 1 .. ELEMENTS) {
+        assert(accepted[id] == consumed[id]);
     }
-}
-
-
-
-
-ltl all {
-    [] (tail <= ELEMENTS + PRODUCERS) &&
-    // если head стал больше нуля, то он никогда не будет меньше нуля
-    []((head > 0) -> [](head != 0)) &&
-    []((tail > 0) -> [](tail != 0)) &&
-
-    [] (write_seen[0] -> <>(read_seen[0])) &&
-    [] (write_seen[1] -> <>(read_seen[1])) &&
-    [] (write_seen[2] -> <>(read_seen[2])) &&
-
-    <> (write_seen[0]) && <> (write_seen[1]) && <> (write_seen[2]) &&
-    [] (write_seen[0] -> []write_seen[0]) &&
-    [] (write_seen[1] -> []write_seen[1]) &&
-    [] (write_seen[2] -> []write_seen[2]) &&
-
-    <> (read_seen[0]) && <> (read_seen[1]) && <> (read_seen[2]) &&
-    [] (read_seen[0] -> []read_seen[0]) &&
-    [] (read_seen[1] -> []read_seen[1]) &&
-    [] (read_seen[2] -> []read_seen[2]) &&
-
-
-    //[] (buffer[0].state == SLOT_OVERTAKEN -> buffer[0].value != 0) &&
-    //[] (buffer[1].state == SLOT_OVERTAKEN -> buffer[1].value != 0) &&
-    true
 }

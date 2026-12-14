@@ -1,0 +1,1 @@
+SELECT value FROM t INTERSECT SELECT value FROM t;

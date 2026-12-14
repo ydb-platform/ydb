@@ -41,6 +41,8 @@ public:
         return Data.size();
     }
 
+    TEvListObjectsResponse::TAwsResult ListObjects(TStringBuf prefix, TStringBuf marker, int maxKeys) const;
+
     TVector<TString> GetObjectKeys() const {
         TGuard<TMutex> g(Mutex);
         TVector<TString> keys;
@@ -167,7 +169,7 @@ private:
     template <class TEvent>
     void ExecuteImpl(TEvent& ev) const {
         ev->Get()->MutableRequest().WithBucket(Bucket);
-        Y_ABORT_UNLESS(SecretKey == Singleton<TFakeExternalStorage>()->GetSecretKey(), "%s != %s", SecretKey.data(), Singleton<TFakeExternalStorage>()->GetSecretKey().data());
+        Y_ABORT_UNLESS(SecretKey == Singleton<TFakeExternalStorage>()->GetSecretKey(), "Unexpected S3 credentials");
         if (OwnedStorage) {
             OwnedStorage->Execute(ev, ReplyAdapter);
         } else {

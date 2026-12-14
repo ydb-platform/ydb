@@ -175,7 +175,7 @@ public:
                             TABLED() {
                                 out << "<input class='hide' id='request-" << id << "' type='checkbox'>"
                                    "<label for='request-" << id << "'>Show</label>"
-                                   "<pre>" << limitString(request.DebugString()) << "</pre>";
+                                   "<pre>" << limitString(RedactConfigRequest(std::move(request)).DebugString()) << "</pre>";
                             }
                             TABLED() {
                                 out << "<input class='hide' id='response-" << id << "' type='checkbox'>"
@@ -306,7 +306,7 @@ private:
                             Y_PROTOBUF_SUPPRESS_NODISCARD response.ParseFromString(Entry.Response);
                             TABLED() { out << Entry.Index; }
                             TABLED() { out << Entry.Timestamp.ToRfc822String(); }
-                            TABLED() { out << "<pre>" << request.DebugString() << "</pre>"; }
+                            TABLED() { out << "<pre>" << RedactConfigRequest(std::move(request)).DebugString() << "</pre>"; }
                             TABLED() { out << "<pre>" << response.DebugString() << "</pre>"; }
                             TABLED() { out << Entry.ExecutionTime; }
                         }

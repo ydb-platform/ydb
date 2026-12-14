@@ -225,6 +225,29 @@ def test_common_file_override_in_current_directory():
     }
 
 
+@pytest.mark.parametrize("overrides", [False, True])
+def test_workspace_peers_require_dependencies_or_effective_overrides(tmp_path, overrides):
+    from build.plugins.lib.nots.package_manager.common_config import load_effective_pnpm_config
+    from build.plugins.lib.nots.package_manager.package_manager import PackageManager
+
+    project = tmp_path / "app"
+    project.mkdir()
+    (project / "package.json").write_text("{}")
+    (project / "pnpm-lock.yaml").write_text(
+        "lockfileVersion: '9.0'\nimporters: {'.': {}}\npackages:\n"
+        "  peer@file:../peer:\n    resolution: {type: directory, directory: ../peer}\n"
+    )
+    if overrides:
+        (project / "nots.yaml").write_text("overrides: {peer: 'file:../peer'}\n")
+
+    pm = PackageManager("$B", "$B/app", str(project), module_path="app", sources_root=str(tmp_path))
+    pj = pm.load_package_json_from_dir(pm.sources_path)
+    _, _, settings = load_effective_pnpm_config(pj, pm.sources_root)
+    expected = ["peer"] if overrides else []
+    assert pm.get_workspace_package_paths() == expected
+    assert pm.get_workspace_package_paths(pj, settings) == expected
+
+
 @pytest.mark.parametrize("local", [False, True])
 def test_override_only_peers_are_available_without_dependencies(tmp_path, local):
     from build.plugins.lib.nots.package_manager.package_manager import PackageManager
@@ -492,3 +515,40 @@ def test_common_config_rejects_nots_metadata(tmp_path, metadata):
     pj, _ = fixture(tmp_path, metadata + "\ncatalogs: {}")
     with pytest.raises(ValueError, match="nots is only allowed in the module nots.yaml"):
         load_common_config(pj, str(tmp_path))
+
+
+@pytest.mark.parametrize("local_yaml", [False, True])
+def test_pnpmfile_array_rebase_and_graph_inputs(tmp_path, local_yaml):
+    from build.plugins.lib.nots.package_manager.common_config import common_config_inputs, load_effective_pnpm_config
+
+    pj, _ = fixture(
+        tmp_path,
+        "pnpmfile: [hooks/shared.cjs]\npatchedDependencies: {shared: patches/shared.patch}\n",
+    )
+    local = {
+        "pnpmfile": ["hooks/local.mjs", "../hooks/shared.cjs"],
+        "patchedDependencies": {"local": "patches/local.patch"},
+    }
+    if local_yaml:
+        pj.data = {}
+        (Path(pj.path).parent / "nots.yaml").write_text(
+            json.dumps({"nots": {"commonConfigPath": "../common.yaml"}, **local})
+        )
+    else:
+        pj.data["pnpm"] = local
+    effective = load_effective_pnpm_config(pj, str(tmp_path))
+    assert effective[2]["pnpmfile"] == ["../hooks/shared.cjs", "hooks/local.mjs"]
+    assert effective[2]["patchedDependencies"] == {
+        "shared": "../patches/shared.patch",
+        "local": "patches/local.patch",
+    }
+    expected = [
+        "project/common.yaml",
+        "project/hooks/shared.cjs",
+        "project/patches/shared.patch",
+        "project/pkg/hooks/local.mjs",
+        "project/pkg/patches/local.patch",
+    ]
+    if local_yaml:
+        expected.append("project/pkg/nots.yaml")
+    assert common_config_inputs(pj, str(tmp_path), effective) == sorted(expected)

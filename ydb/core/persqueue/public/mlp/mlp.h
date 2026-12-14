@@ -37,6 +37,11 @@ struct TMessageId {
 
 struct TEvWriteResponse : public NActors::TEventLocal<TEvWriteResponse, static_cast<ui32>(EEv::EvWriteResponse)> {
 
+    // Not SUCCESS when the topic write mode rejected the whole request before any tablet call.
+    // Then Messages is empty: UNAVAILABLE is retryable, BAD_REQUEST is not.
+    Ydb::StatusIds::StatusCode Status = Ydb::StatusIds::SUCCESS;
+    TString ErrorDescription;
+
     NDescriber::EStatus DescribeStatus;
     ui64 BalancerTabletId = 0;
 
@@ -73,6 +78,7 @@ struct TEvReadResponse : public NActors::TEventLocal<TEvReadResponse, static_cas
         std::unordered_multimap<TString, TString> Attributes;
     };
     std::vector<TMessage> Messages;
+    TDuration WaitDuration; // How long the request waited in the partition for messages to appear
 };
 
 

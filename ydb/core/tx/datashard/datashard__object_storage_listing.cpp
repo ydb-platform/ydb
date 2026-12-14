@@ -51,6 +51,7 @@ public:
     {}
 
     TTxType GetTxType() const override { return TXTYPE_S3_LISTING; }
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         ++RestartCount;

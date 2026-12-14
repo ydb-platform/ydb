@@ -5,10 +5,11 @@
 #include <ydb/core/kqp/compute_actor/kqp_compute_events.h>
 #include <ydb/core/kqp/runtime/kqp_compute.h>
 #include <ydb/core/engine/minikql/minikql_engine_host.h>
-#include <ydb/core/sys_view/scan.h>
+#include <ydb/core/sys_view/scan_factory/scan_factory.h>
 #include <ydb/core/scheme/scheme_tabledefs.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
 #include <ydb/core/protos/kqp_physical.pb.h>
+#include <ydb/core/protos/kqp_physical_types.pb.h>
 #include <ydb/core/protos/kqp_tablemetadata.pb.h>
 
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor_async_io.h>
@@ -87,14 +88,6 @@ public:
         TVector<TSerializedTableRange> ranges;
         for (const auto& protoRange : Settings->GetKeyRanges()) {
             ranges.emplace_back(protoRange);
-        }
-
-        if (ranges.empty()) {
-            // Full scan — construct a range with NULL cells in From so scan actors
-            // don't interpret empty From as +inf.
-            ui32 keyColumnCount = Settings->GetKeyColumns().size();
-            TVector<TCell> fromCells(keyColumnCount ? keyColumnCount : 1); // at least one NULL cell
-            ranges.emplace_back(TSerializedTableRange(fromCells, true, TConstArrayRef<TCell>(), true));
         }
 
         // Deserialize user token for access control checks in scan actors

@@ -3,8 +3,6 @@
 #include "dsproxy_blackboard.h"
 #include "dsproxy_strategy_put_mirror3dc.h"
 
-#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_write_quorum.h>
-
 #include <algorithm>
 #include <array>
 #include <tuple>
@@ -20,13 +18,12 @@ class TMirror3dcGetStrategy : public IStrategy {
     struct TReadState {
         TIntervalSet<i32> Needed;
         TIntervalSet<i32> Missing;
-        std::array<bool, 3> Included;
+        std::array<bool, 3> Readable;
         TSubgroupPartLayout Parts;
         TBlobStorageGroupInfo::TSubgroupVDisks Failed;
         TBlobStorageGroupInfo::TSubgroupVDisks Uncertain;
         TBlobStorageGroupInfo::TSubgroupVDisks Unknown;
         bool HasErrors = false;
-        TBlobStorageGroupInfo::EBlobState BlobState = TBlobStorageGroupInfo::EBS_DISINTEGRATED;
 
         TReadState(const TBlobStorageGroupInfo::TTopology& topology, const TIntervalSet<i32>& needed)
             : Needed(needed)
@@ -40,28 +37,20 @@ class TMirror3dcGetStrategy : public IStrategy {
         const auto& disk = state.Disks[diskIdx];
         ui64 score = ui64((diskIdx < 3 ? 0 : 1) + (disk.IsSlow ? 2 : 0)) << 32;
         if (NodeLayout) {
-            const auto& diskItems = NodeLayout->LocationPerOrderNumber[disk.OrderNumber].GetItems();
-            const auto& selfItems = NodeLayout->SelfLocation.GetItems();
-            ui32 commonPrefixKey = Min<ui32>();
-            for (auto diskIt = diskItems.begin(), selfIt = selfItems.begin();
-                    diskIt != diskItems.end() && selfIt != selfItems.end() && *diskIt == *selfIt;
-                    ++diskIt, ++selfIt) {
-                commonPrefixKey = diskIt->first;
-            }
-            score += Max<ui32>() - commonPrefixKey;
+            score += NodeLayout->DistancePerOrderNumber[disk.OrderNumber];
         }
         return score;
     }
 
     EStrategyOutcome ProcessRead(TBlobState* state, TBlackboard* blackboard,
-            TGroupDiskRequests* groupDiskRequests, const TMirror3dcWriteQuorumChecker& checker,
+            TGroupDiskRequests* groupDiskRequests, const TBlobStorageGroupInfo::TBlobQuorum& quorum,
             const TReadState& readState, const TAccelerationParams& accelerationParams) const {
         if (blackboard->AccelerationMode == TBlackboard::AccelerationModeSkipNSlowest) {
             blackboard->MarkSlowDisks(*state, false, accelerationParams);
         }
         TStackVec<std::tuple<ui64, ui32>, 9> disks;
         for (ui32 disk = 0; disk < 9; ++disk) {
-            if (readState.Included[disk % 3]) {
+            if (readState.Readable[disk % 3]) {
                 disks.emplace_back(DiskDistance(*state, disk), disk);
             }
         }
@@ -82,7 +71,7 @@ class TMirror3dcGetStrategy : public IStrategy {
         }
 
         // Without ERROR, NOT_YET replies confirm missing data for an ordinary Get.
-        const auto absenceState = checker.GetBlobState(readState.Parts,
+        const auto absenceState = quorum.GetBlobState(readState.Parts,
             readState.HasErrors ? readState.Uncertain : readState.Failed);
         if (PhantomCheck) {
             // A likely phantom is still an error until every disk confirms missing data.
@@ -98,9 +87,9 @@ class TMirror3dcGetStrategy : public IStrategy {
 
     EStrategyOutcome ProcessRestore(TLogContext* logCtx, TBlobState* state, const TBlobStorageGroupInfo& info,
             TBlackboard* blackboard, TGroupDiskRequests* groupDiskRequests,
-            const TMirror3dcWriteQuorumChecker& checker, const TReadState& readState,
+            const TBlobStorageGroupInfo::TBlobQuorum& quorum, const TReadState& readState,
             const TAccelerationParams& accelerationParams) const {
-        // On the first call, read all parts from every disk outside F realms in parallel.
+        // On the first call, read all parts from Included and Leaving realms in parallel.
         // Requested prevents duplicate reads on subsequent calls.
         for (ui32 disk = 0; disk < 9; ++disk) {
             if (readState.Unknown[disk]) {
@@ -113,21 +102,25 @@ class TMirror3dcGetStrategy : public IStrategy {
             }
         }
         if (!readState.Missing) {
-            if (readState.BlobState == TBlobStorageGroupInfo::EBS_DISINTEGRATED) {
-                return EStrategyOutcome::Error("Mirror-3-dc read exceeds the ensured failure model");
-            }
-            if (checker.CheckQuorumForLayout(readState.Parts)) {
+            if (quorum.CheckQuorumForLayout(readState.Parts)) {
                 state->WholeSituation = TBlobState::ESituation::Present;
                 return EStrategyOutcome::DONE;
             }
             // Pending reads are provisional failures only for deciding when restoration may start.
-            if (checker.GetBlobState(readState.Parts, readState.Unknown) == TBlobStorageGroupInfo::EBS_DISINTEGRATED) {
+            if (quorum.GetBlobState(readState.Parts, readState.Unknown) == TBlobStorageGroupInfo::EBS_DISINTEGRATED) {
                 return EStrategyOutcome::IN_PROGRESS;
             }
             const auto outcome = TMirror3dcPutStrategy(TEvBlobStorage::TEvPut::TacticMaxThroughput,
                 false, AcceleratePut).Process(*logCtx, *state, info, *blackboard, *groupDiskRequests,
                     accelerationParams);
-            if (outcome == EStrategyOutcome::DONE) {
+            if (outcome == EStrategyOutcome::ERROR) {
+                // An outstanding read can still confirm the existing layout when repair cannot write.
+                if (readState.Unknown && quorum.CheckEnsuredLayout(readState.Parts, readState.Unknown)) {
+                    return EStrategyOutcome::IN_PROGRESS;
+                }
+                state->WholeSituation = TBlobState::ESituation::Error;
+                return EStrategyOutcome::DONE;
+            } else if (outcome == EStrategyOutcome::DONE) {
                 state->WholeSituation = TBlobState::ESituation::Present;
             }
             return outcome;
@@ -135,7 +128,7 @@ class TMirror3dcGetStrategy : public IStrategy {
         if (readState.Unknown) {
             return EStrategyOutcome::IN_PROGRESS;
         }
-        const auto absenceState = checker.GetBlobState(readState.Parts, readState.Uncertain);
+        const auto absenceState = quorum.GetBlobState(readState.Parts, readState.Uncertain);
         if (PhantomCheck) {
             state->LooksLikePhantom = absenceState != TBlobStorageGroupInfo::EBS_DISINTEGRATED;
         }
@@ -162,8 +155,8 @@ public:
         if (state.WholeSituation == TBlobState::ESituation::Present) {
             return EStrategyOutcome::DONE;
         }
-        const auto checker = TMirror3dcWriteQuorumChecker::TryCreate(info, state.Id.Hash());
-        if (!checker || state.Disks.size() != 9) {
+        const auto quorum = info.TryPrepareBlobQuorum(state.Id.Hash());
+        if (!quorum || state.Disks.size() != 9) {
             return EStrategyOutcome::Error("Invalid mirror-3-dc read state");
         }
 
@@ -171,9 +164,8 @@ public:
             ? TIntervalSet<i32>(0, state.Id.BlobSize()) : state.Whole.Needed);
         for (ui32 part = 0; part < 3; ++part) {
             const ui32 realm = info.GetVDiskId(state.Disks[part].OrderNumber).FailRealm;
-            const auto realmState = info.GetFailRealmState(realm);
-            readState.Included[part] = !IsExcluded(realmState);
-            if (readState.Included[part]) {
+            readState.Readable[part] = info.IsFailRealmReadable(realm);
+            if (readState.Readable[part]) {
                 const auto& data = state.Parts[part];
                 state.Whole.Data.CopyFrom(data.Data, data.Here() & (readState.Needed - state.Whole.Here()));
             }
@@ -187,7 +179,7 @@ public:
 
         for (ui32 disk = 0; disk < 9; ++disk) {
             const ui32 part = disk % 3;
-            if (!readState.Included[part]) {
+            if (!readState.Readable[part]) {
                 continue;
             }
             auto& diskPart = state.Disks[disk].DiskParts[part];
@@ -215,18 +207,15 @@ public:
             }
         }
 
-        readState.BlobState = checker->GetBlobState(readState.Parts, readState.Failed);
-        // Return ERROR when failed disks exceed the current ensured failure model.
-        // E=0 provides no failure bound, so continue reading to look for a copy.
-        // Phantom checks collect replies and report each blob's verdict without aborting the batch.
-        if (!PhantomCheck && readState.BlobState == TBlobStorageGroupInfo::EBS_DISINTEGRATED
-                && checker->GetEnsuredLayout() != EMirror3dcLayout::LAYOUT_0) {
-            return EStrategyOutcome::Error("Mirror-3-dc read exceeds the ensured failure model");
+        if (MustRestoreFirst) {
+            if ((!PhantomCheck || !readState.Missing)
+                    && quorum->GetBlobState(readState.Parts, readState.Failed) == TBlobStorageGroupInfo::EBS_DISINTEGRATED) {
+                state.WholeSituation = TBlobState::ESituation::Error;
+                return EStrategyOutcome::DONE;
+            }
+            return ProcessRestore(&logCtx, &state, info, &blackboard, &groupDiskRequests, *quorum, readState, accelerationParams);
         }
-        return MustRestoreFirst
-            ? ProcessRestore(&logCtx, &state, info, &blackboard, &groupDiskRequests, *checker, readState,
-                accelerationParams)
-            : ProcessRead(&state, &blackboard, &groupDiskRequests, *checker, readState, accelerationParams);
+        return ProcessRead(&state, &blackboard, &groupDiskRequests, *quorum, readState, accelerationParams);
     }
 };
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <util/generic/hash.h>
+#include <util/generic/hash_set.h>
 
 #include <functional>
 
@@ -40,6 +41,7 @@ public:
     TFlagHandler Ui32Handler(ui32* field);
     TFlagHandler Ui64Handler(ui64* field);
     TFlagHandler NoopHandler();
+    TFlagHandler FlagsHandler(THashSet<TString>& flags);
 
 protected:
     bool IsSettingAllowed(const TPosition& pos, TStringBuf name, TExprContext& ctx);
@@ -55,6 +57,7 @@ protected:
     bool SetFileOptionImpl(TStringBuf alias, const TString& key, const TString& value, TPosition pos, TExprContext& ctx);
     bool SetFileOption(const TPosition& pos, const TVector<TStringBuf>& args, TExprContext& ctx);
     bool SetPackageVersion(const TPosition& pos, const TVector<TStringBuf>& args, TExprContext& ctx);
+    bool DynamicLibrary(const TPosition& pos, const TVector<TStringBuf>& args, TExprContext& ctx);
     bool AddFolderByUrl(const TPosition& pos, const TVector<TStringBuf>& args, TExprContext& ctx);
     bool SetWarningRule(const TPosition& pos, const TVector<TStringBuf>& args, TExprContext& ctx);
 

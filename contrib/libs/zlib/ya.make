@@ -6,9 +6,9 @@ LICENSE(Zlib)
 
 LICENSE_TEXTS(.yandex_meta/licenses.list.txt)
 
-VERSION(1.3.2)
+VERSION(1.4)
 
-ORIGINAL_SOURCE(https://github.com/madler/zlib/archive/v1.3.2.tar.gz)
+ORIGINAL_SOURCE(https://github.com/madler/zlib/archive/v1.4.tar.gz)
 
 ADDINCL(
     GLOBAL contrib/libs/zlib/include

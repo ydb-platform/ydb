@@ -737,6 +737,7 @@ Y_UNIT_TEST(GroupedMemoryLimiter_ConfigCS) {
     auto compactionCounters = counters->GetSubgroup("module_id", "grouped_memory_limiter")->GetSubgroup("limiter_name", "Comp_0")->GetSubgroup("stage", "general");
     auto scanCounters = counters->GetSubgroup("module_id", "grouped_memory_limiter")->GetSubgroup("limiter_name", "Scan_0")->GetSubgroup("stage", "general");
     auto dedupCounters = counters->GetSubgroup("module_id", "grouped_memory_limiter")->GetSubgroup("limiter_name", "Dedu_0")->GetSubgroup("stage", "general");
+    auto dedupBackgroundCounters = counters->GetSubgroup("module_id", "grouped_memory_limiter")->GetSubgroup("limiter_name", "Dedu_1")->GetSubgroup("stage", "general");
 
     InitRoot(server, sender);
 
@@ -767,6 +768,9 @@ Y_UNIT_TEST(GroupedMemoryLimiter_ConfigCS) {
                 NOlap::NGroupedMemoryManager::TDeduplicationMemoryLimiterPolicy::HardLimitMultiplier),
             static_cast<double>(dedupCounters->GetCounter("Value/Limit/Hard/Bytes")->Val()),
             1_KB);
+
+        UNIT_ASSERT_VALUES_EQUAL(dedupCounters->GetCounter("Value/Limit/Soft/Bytes")->Val(), dedupBackgroundCounters->GetCounter("Value/Limit/Soft/Bytes")->Val());
+        UNIT_ASSERT_VALUES_EQUAL(dedupCounters->GetCounter("Value/Limit/Hard/Bytes")->Val(), dedupBackgroundCounters->GetCounter("Value/Limit/Hard/Bytes")->Val());
 
         UNIT_ASSERT_DOUBLES_EQUAL(
             static_cast<double>(currentHardMemoryLimit * OlapLimits::GroupedMemoryLimiterSoftLimitCoefficient * compactionMemoryLimitPercent / 100 *

@@ -69,6 +69,7 @@ constexpr bool DEFAULT_JOIN_COMMON_USE_FLAT_PAYLOAD = false;
 constexpr ui64 DEFAULT_JOIN_COMMON_FLAT_PAYLOAD_COLUMN_LIMIT = 1024;
 
 constexpr bool DEFAULT_USE_RPC_READER_IN_DQ = false;
+constexpr bool DEFAULT_USE_RPC_WRITER_IN_DQ = false;
 constexpr bool DEFAULT_PASS_OPT_LLVM_TO_DQ_CODECS = false;
 constexpr size_t DEFAULT_RPC_READER_INFLIGHT = 1;
 constexpr TDuration DEFAULT_RPC_READER_TIMEOUT = TDuration::Seconds(120);
@@ -132,6 +133,7 @@ constexpr bool DEFAULT_BYPASS_MERGE_WITH_INPUT_SETTINGS = false;
 constexpr bool DEFAULT_DISABLE_FUSE_OPERATIONS = false;
 constexpr bool DEFAULT_LATE_FUSE_OPERATIONS = false;
 constexpr EFuseMapToMapReduceMode DEFAULT_FUSE_MAP_TO_MAPREDUCE = EFuseMapToMapReduceMode::Disable;
+constexpr bool DEFAULT_BYPASS_IDENTITY_MAP_WITH_SYS_COLUMNS = false;
 
 constexpr bool DEFAULT_ENABLE_DQ_WRITE_CONSTRAINTS = false;
 

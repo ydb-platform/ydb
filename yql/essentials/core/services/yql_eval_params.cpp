@@ -24,7 +24,7 @@ bool BuildParameterValuesAsNodes(const THashMap<TStringBuf, const TTypeAnnotatio
 
     TScopedAlloc alloc(__LOCATION__);
     TTypeEnvironment env(alloc);
-    TMemoryUsageInfo memInfo("Parameters");
+    TMemoryUsageHolder memInfo("Parameters");
     THolderFactory holderFactory(alloc.Ref(), memInfo);
     NCommon::TMemoizedTypesMap typesMemoization;
     bool isOk = true;

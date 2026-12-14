@@ -1,8 +1,8 @@
 #include "blobstorage_pdisk_metadata.h"
+#include <ydb/core/blobstorage/nodewarden/distconf.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_actorsystem_creator.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
-#include <library/cpp/openssl/crypto/sha.h>
 #include <future>
 
 namespace NKikimr {
@@ -95,8 +95,8 @@ std::optional<NKikimrBlobStorage::TPDiskMetadataRecord> ReadPDiskMetadata(
 
         void Handle(NPDisk::TEvReadMetadataResult::TPtr ev) {
             auto* msg = ev->Get();
-            auto outcome = msg->Outcome;
-            switch (msg->Outcome) {
+            auto outcome = msg->Uncertain ? NPDisk::EPDiskMetadataOutcome::ERROR : msg->Outcome;
+            switch (outcome) {
                 case NPDisk::EPDiskMetadataOutcome::OK: {
                     TRope rope(std::move(msg->Metadata));
                     TRopeStream stream(rope.begin(), rope.size());
@@ -109,7 +109,7 @@ std::optional<NKikimrBlobStorage::TPDiskMetadataRecord> ReadPDiskMetadata(
                 case NPDisk::EPDiskMetadataOutcome::NO_METADATA:
                     break;
                 case NPDisk::EPDiskMetadataOutcome::ERROR:
-                    Result.Error = "ERROR";
+                    Result.Error = msg->Uncertain ? "cannot verify the latest metadata" : "ERROR";
                     break;
             }
             Result.Outcome = outcome;
@@ -149,38 +149,28 @@ std::optional<NKikimrBlobStorage::TPDiskMetadataRecord> ReadPDiskMetadata(
     Y_UNREACHABLE();
 }
 
-static void UpdateStorageConfigFingerprint(NKikimrBlobStorage::TStorageConfig* config) {
-    if (!config) {
-        return;
-    }
-    config->ClearFingerprint();
-    TString s;
-    const bool success = config->SerializeToString(&s);
-    Y_ABORT_UNLESS(success);
-    auto digest = NOpenSsl::NSha1::Calc(s.data(), s.size());
-    config->SetFingerprint(digest.data(), digest.size());
-}
-
-void WritePDiskMetadata(const TString& path, const NKikimrBlobStorage::TPDiskMetadataRecord& record, const NPDisk::TMainKey& mainKey) {
+void WritePDiskMetadata(const TString& path, const NKikimrBlobStorage::TPDiskMetadataRecord& record, const NPDisk::TMainKey& mainKey,
+        bool committedConfigModified) {
     NKikimrBlobStorage::TPDiskMetadataRecord adjustedRecord(record);
 
     const NPDisk::TMainKey effectiveMainKey = GetEffectiveMainKey(mainKey);
 
-    std::optional<NKikimrBlobStorage::TPDiskMetadataRecord> previous;
-    try {
-        previous = ReadPDiskMetadata(path, effectiveMainKey);
-    } catch (...) {
-        previous.reset();
-    }
-
-    if (adjustedRecord.HasCommittedStorageConfig()) {
+    if (adjustedRecord.HasCommittedStorageConfig() && (committedConfigModified || !NStorage::HasConfigBallot(adjustedRecord))) {
         auto* cfg = adjustedRecord.MutableCommittedStorageConfig();
-        if (!cfg->HasPrevConfig() && previous) {
-            if (previous->HasCommittedStorageConfig()) {
-                cfg->MutablePrevConfig()->CopyFrom(previous->GetCommittedStorageConfig());
+        if (cfg->HasPrevConfig()) {
+            cfg->MutablePrevConfig()->ClearPrevConfig();
+        } else {
+            std::optional<NKikimrBlobStorage::TPDiskMetadataRecord> previous;
+            try {
+                previous = ReadPDiskMetadata(path, effectiveMainKey);
+            } catch (...) {
+                previous.reset();
+            }
+            if (previous && previous->HasCommittedStorageConfig()) {
+                NStorage::SetStorageConfigParent(*cfg, previous->GetCommittedStorageConfig());
             }
         }
-        UpdateStorageConfigFingerprint(cfg);
+        NStorage::TDistributedConfigKeeper::UpdateFingerprint(cfg);
     }
 
     TActorSystemCreator creator;

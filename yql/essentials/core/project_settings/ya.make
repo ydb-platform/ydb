@@ -6,6 +6,11 @@ SRCS(
 
 PEERDIR(
     library/cpp/yson/node
+    yql/essentials/core/user_data
 )
 
 END()
+
+RECURSE_FOR_TESTS(
+    ut
+)

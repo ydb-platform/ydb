@@ -9,13 +9,17 @@
 #include <ydb/core/mind/tenant_slot_broker.h>
 #include <ydb/core/mind/tenant_slot_broker_impl.h>
 #include <ydb/core/testlib/tablet_helpers.h>
+#include <ydb/core/testlib/actors/block_events.h>
+#include <ydb/core/testlib/audit_helpers/audit_helper.h>
 #include <ydb/core/testlib/tenant_runtime.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/schemeshard/schemeshard_user_attr_limits.h>
 
 #include <library/cpp/testing/unittest/registar.h>
+#include <yql/essentials/public/issue/yql_issue_message.h>
 
 #include <util/generic/string.h>
+#include <util/generic/algorithm.h>
 #include <util/random/random.h>
 
 #include <algorithm>
@@ -339,6 +343,42 @@ void CheckNotificationRequest(TTenantTestRuntime &runtime, const TString &id, Yd
     UNIT_ASSERT(std::get<1>(replies)->Record.GetResponse().operation().ready());
     UNIT_ASSERT_VALUES_EQUAL(std::get<1>(replies)->Record.GetResponse().operation().id(), id);
     UNIT_ASSERT_VALUES_EQUAL(std::get<1>(replies)->Record.GetResponse().operation().status(), code);
+}
+
+template <typename TEvent>
+bool HasEventType(const typename TEvent::TPtr& ev)
+{
+    // Private event IDs are reused by unrelated actors.
+    return ev->HasEvent() && dynamic_cast<const TEvent*>(ev->GetBase());
+}
+
+bool IsConsoleCommitResult(const TEvTablet::TEvCommitResult::TPtr& ev)
+{
+    return HasEventType<TEvTablet::TEvCommitResult>(ev) && ev->Get()->TabletID == MakeConsoleID();
+}
+
+void WaitForOperationCompletion(TTenantTestRuntime &runtime, const TString &id,
+                                Ydb::StatusIds::StatusCode code)
+{
+    auto *request = new TEvConsole::TEvNotifyOperationCompletionRequest;
+    request->Record.MutableRequest()->set_id(id);
+    runtime.SendToConsole(request);
+
+    TAutoPtr<IEventHandle> handle;
+    auto replies = runtime.GrabEdgeEventsRethrow<TEvConsole::TEvNotifyOperationCompletionResponse,
+                                               TEvConsole::TEvOperationCompletionNotification>(handle);
+    auto *notification = std::get<1>(replies);
+    if (auto *response = std::get<0>(replies)) {
+        UNIT_ASSERT(!response->Record.GetResponse().operation().ready());
+        UNIT_ASSERT_VALUES_EQUAL(response->Record.GetResponse().operation().id(), id);
+        notification = runtime.GrabEdgeEventRethrow<TEvConsole::TEvOperationCompletionNotification>(handle);
+    }
+
+    UNIT_ASSERT(notification);
+    const auto &operation = notification->Record.GetResponse().operation();
+    UNIT_ASSERT(operation.ready());
+    UNIT_ASSERT_VALUES_EQUAL(operation.id(), id);
+    UNIT_ASSERT_VALUES_EQUAL(operation.status(), code);
 }
 
 void CheckCounter(TTenantTestRuntime &runtime,
@@ -1603,6 +1643,160 @@ Y_UNIT_TEST_SUITE(TConsoleTests) {
         RunTestRemoveTenant(runtime);
     }
 
+    Y_UNIT_TEST(TestRemoveTenantIgnoresOutdatedSubdomainRemoval) {
+        using TEvRemoved = TTenantsManager::TEvPrivate::TEvSubdomainRemoved;
+        TTenantTestRuntime runtime(DefaultConsoleTestConfig());
+        CheckCreateTenant(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS, {{"hdd", 1}});
+        RestartTenantPool(runtime);
+
+        TBlockEvents<TEvRemoved> removed(runtime, HasEventType<TEvRemoved>);
+        auto operationId = SendTenantRemovalCommand(runtime, TENANT1_1_NAME);
+        runtime.WaitFor("subdomain removal", [&] { return !removed.empty(); });
+        auto tenant = removed.front()->Get()->Tenant;
+        auto console = removed.front()->Recipient;
+        auto worker = removed.front()->Sender;
+        removed.Stop();
+
+        // The current tenant and state still match, but the worker does not.
+        runtime.Send(new IEventHandle(console, runtime.Sender, new TEvRemoved(tenant)), 0, true);
+        CheckTenantStatus(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS,
+                          Ydb::Cms::GetDatabaseStatusResult::REMOVING, {{"hdd", 1, 1}}, {});
+
+        // Both notifications pass the handler checks before the first cleanup
+        // commits. The second transaction must revalidate the state at Execute.
+        TBlockEvents<TEvTablet::TEvCommitResult> commits(runtime, IsConsoleCommitResult);
+        size_t notifications = 0;
+        auto observer = runtime.AddObserver<TEvRemoved>([&](auto&& ev) {
+            if (HasEventType<TEvRemoved>(ev)) {
+                ++notifications;
+            }
+        });
+        removed.Unblock();
+        runtime.Send(new IEventHandle(console, worker, new TEvRemoved(tenant)), 0, true);
+        runtime.WaitFor("queued duplicate removal", [&] {
+            return notifications == 2 && !commits.empty();
+        });
+        commits.Stop().Unblock();
+        WaitForOperationCompletion(runtime, operationId, Ydb::StatusIds::SUCCESS);
+        CheckTenantStatus(runtime, TENANT1_1_NAME, Ydb::StatusIds::NOT_FOUND,
+                          Ydb::Cms::GetDatabaseStatusResult::STATE_UNSPECIFIED, {}, {});
+
+        runtime.Send(new IEventHandle(console, worker, new TEvRemoved(tenant)), 0, true);
+        CheckTenantStatus(runtime, TENANT1_1_NAME, Ydb::StatusIds::NOT_FOUND,
+                          Ydb::Cms::GetDatabaseStatusResult::STATE_UNSPECIFIED, {}, {});
+
+        // The same path may already belong to a different tenant object.
+        CheckCreateTenant(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS, {{"hdd", 1}});
+        RestartTenantPool(runtime);
+        runtime.Send(new IEventHandle(console, worker, new TEvRemoved(tenant)), 0, true);
+        CheckTenantStatus(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS,
+                          Ydb::Cms::GetDatabaseStatusResult::RUNNING, {{"hdd", 1, 1}}, {});
+        CheckCounter(runtime, {}, TTenantsManager::COUNTER_TENANTS, 1);
+        RestartConsole(runtime);
+        CheckTenantStatus(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS,
+                          Ydb::Cms::GetDatabaseStatusResult::RUNNING, {{"hdd", 1, 1}}, {});
+    }
+
+    void RunTestRemoveTenantDuringPoolShrinking(bool finishShrinking) {
+        using TEvShrinking = TTenantsManager::TEvPrivate::TEvPoolShrinking;
+        using TEvDecommitted = TTenantsManager::TEvPrivate::TEvGroupsDecommitted;
+        TTenantTestRuntime runtime(DefaultConsoleTestConfig());
+        CheckCreateTenant(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS, {{"hdd", 2}});
+        RestartTenantPool(runtime);
+        CheckTenantStatus(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS,
+                          Ydb::Cms::GetDatabaseStatusResult::RUNNING, {{"hdd", 2, 2}}, {});
+
+        auto hive = runtime.AddObserver<TEvHive::TEvShrinkStoragePool>([&](auto&& ev) {
+            auto response = std::make_unique<TEvHive::TEvShrinkStoragePoolReply>();
+            response->Record.MutableSubDomain()->CopyFrom(ev->Get()->Record.GetSubDomain());
+            response->Record.SetStoragePool(ev->Get()->Record.GetStoragePool());
+            response->Record.SetVersion(ev->Get()->Record.GetVersion());
+            response->Record.SetStatus(NKikimrProto::OK);
+            runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, response.release(), 0, ev->Cookie));
+            ev.Reset();
+        });
+        TBlockEvents<TEvShrinking> shrinking(runtime, HasEventType<TEvShrinking>);
+        CheckAlterTenantPools(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS, {{"hdd", 1, 2}}, false);
+        runtime.WaitFor("pool shrink started", [&] { return !shrinking.empty(); });
+        auto console = shrinking.front()->Recipient;
+
+        TBlockEvents<TEvDecommitted> decommitted(runtime, HasEventType<TEvDecommitted>);
+        if (finishShrinking) {
+            shrinking.Stop().Unblock();
+            CheckTenantStatus(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS,
+                              Ydb::Cms::GetDatabaseStatusResult::REMOVING_STORAGE_UNITS, {{"hdd", 1, 2}}, {});
+            auto blobStorage = runtime.AddObserver<TEvBlobStorage::TEvControllerConfigRequest>([&](auto&& ev) {
+                const auto& request = ev->Get()->Record.GetRequest();
+                if (request.CommandSize() && request.GetCommand(0).HasDeleteSpecificGroups()) {
+                    auto response = std::make_unique<TEvBlobStorage::TEvControllerConfigResponse>();
+                    auto* proto = response->Record.MutableResponse();
+                    proto->SetSuccess(true);
+                    proto->AddStatus()->SetSuccess(true);
+                    runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, response.release(), 0, ev->Cookie));
+                    ev.Reset();
+                }
+            });
+            auto done = std::make_unique<TEvHive::TEvShrinkStoragePoolDone>();
+            done->Record.SetStoragePool(TENANT1_1_NAME + ":hdd");
+            done->Record.AddGroupsToRemove(0x30000);
+            runtime.SendToConsole(done.release());
+            runtime.WaitFor("groups decommitted", [&] { return !decommitted.empty(); });
+        } else {
+            CheckTenantStatus(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS,
+                              Ydb::Cms::GetDatabaseStatusResult::RUNNING, {{"hdd", 1, 2}}, {});
+        }
+
+        TBlockEvents<TEvTablet::TEvCommitResult> commits(runtime, IsConsoleCommitResult);
+        size_t removalRequests = 0;
+        auto observer = runtime.AddObserver<TEvConsole::TEvRemoveTenantRequest>([&](auto&&) { ++removalRequests; });
+        auto request = std::make_unique<TEvConsole::TEvRemoveTenantRequest>();
+        request->Record.MutableRequest()->set_path(TENANT1_1_NAME);
+
+        if (finishShrinking) {
+            // Pool completion will enqueue REMOVING_GROUPS -> RUNNING from
+            // Complete, after the removal request has already been queued.
+            decommitted.Stop().Unblock();
+            runtime.WaitFor("pool update commit", [&] { return !commits.empty(); });
+            runtime.Send(new IEventHandle(console, runtime.Sender, request.release()), 0, true);
+            runtime.WaitFor("queued tenant removal", [&] { return removalRequests == 1; });
+        } else {
+            // The handler sees RUNNING while removal is committing, so the
+            // queued transition into REMOVING_GROUPS must check again at Execute.
+            runtime.Send(new IEventHandle(console, runtime.Sender, request.release()), 0, true);
+            runtime.WaitFor("tenant removal commit", [&] { return !commits.empty(); });
+            size_t shrinkNotifications = 0;
+            auto shrinkObserver = runtime.AddObserver<TEvShrinking>([&](auto&& ev) {
+                if (HasEventType<TEvShrinking>(ev)) {
+                    ++shrinkNotifications;
+                }
+            });
+            shrinking.Stop().Unblock();
+            runtime.WaitFor("queued pool shrink notification", [&] { return shrinkNotifications == 1; });
+            CheckTenantStatus(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS,
+                              Ydb::Cms::GetDatabaseStatusResult::RUNNING, {{"hdd", 1, 2}}, {});
+        }
+        commits.Stop().Unblock();
+
+        TAutoPtr<IEventHandle> handle;
+        auto reply = runtime.GrabEdgeEventRethrow<TEvConsole::TEvRemoveTenantResponse>(handle);
+        UNIT_ASSERT(!reply->Record.GetResponse().operation().ready());
+        WaitForOperationCompletion(runtime, reply->Record.GetResponse().operation().id(), Ydb::StatusIds::SUCCESS);
+        CheckTenantStatus(runtime, TENANT1_1_NAME, Ydb::StatusIds::NOT_FOUND,
+                          Ydb::Cms::GetDatabaseStatusResult::STATE_UNSPECIFIED, {}, {});
+        CheckCounter(runtime, {}, TTenantsManager::COUNTER_TENANTS, 0);
+        RestartConsole(runtime);
+        CheckTenantStatus(runtime, TENANT1_1_NAME, Ydb::StatusIds::NOT_FOUND,
+                          Ydb::Cms::GetDatabaseStatusResult::STATE_UNSPECIFIED, {}, {});
+    }
+
+    Y_UNIT_TEST(TestRemoveTenantDuringPoolShrinkStart) {
+        RunTestRemoveTenantDuringPoolShrinking(false);
+    }
+
+    Y_UNIT_TEST(TestRemoveTenantDuringPoolShrinkCompletion) {
+        RunTestRemoveTenantDuringPoolShrinking(true);
+    }
+
     Y_UNIT_TEST(TestRemoveSharedTenantWoServerlessTenants) {
         TTenantTestRuntime runtime(DefaultConsoleTestConfig(), {}, true);
         // create shared tenant
@@ -2121,7 +2315,31 @@ Y_UNIT_TEST_SUITE(TConsoleTests) {
     }
 
     Y_UNIT_TEST(TestSchemeShardErrorForwarding) {
+        std::vector<std::string> auditLines;
         TTenantTestRuntime runtime(DefaultConsoleTestConfig());
+        runtime.RegisterService(NAudit::MakeAuditServiceID(), runtime.Register(
+            NAudit::CreateAuditWriter(Tests::CreateTestAuditLogBackends(auditLines)).release()));
+        TString proxyIssue;
+        auto observer = runtime.AddObserver<TEvTxUserProxy::TEvProposeTransactionStatus>([&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.GetStatus() == TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::AccessDenied) {
+                UNIT_ASSERT(record.GetSchemeShardReason().empty());
+                proxyIssue = NYql::IssuesFromMessageAsString(record.GetIssues());
+            }
+        });
+        auto checkAudit = [&](const TString& database) {
+            UNIT_ASSERT_STRING_CONTAINS(proxyIssue, "Access denied for user1@builtin on path /dc-1");
+            runtime.WaitFor("database initialization failure audit record", [&] {
+                return AnyOf(auditLines, [&](const auto& line) {
+                    return line.find("operation=END INIT DATABASE CONFIG") != std::string::npos
+                        && line.find(("database=" + database).c_str()) != std::string::npos;
+                });
+            }, TDuration::Seconds(10));
+            const auto line = Tests::FindAuditLine(auditLines, "operation=END INIT DATABASE CONFIG");
+            UNIT_ASSERT_STRING_CONTAINS(line, "status=ERROR");
+            UNIT_ASSERT_STRING_CONTAINS(line, TStringBuilder() << "database=" << database);
+            UNIT_ASSERT_STRING_CONTAINS(line, TStringBuilder() << "reason=" << proxyIssue);
+        };
 
         // Unauthorized create subdomain.
         CheckCreateTenant(runtime, "/dc-1/db-1",
@@ -2129,6 +2347,7 @@ Y_UNIT_TEST_SUITE(TConsoleTests) {
                           Ydb::StatusIds::UNAUTHORIZED,
                           {{"hdd", 1}},
                           SLOT1_TYPE, ZONE1, 1);
+        checkAudit("/dc-1/db-1");
 
         // Unauthorized create directory.
         CheckCreateTenant(runtime, "/dc-1/subdir/db-1",
@@ -2136,6 +2355,37 @@ Y_UNIT_TEST_SUITE(TConsoleTests) {
                           Ydb::StatusIds::UNAUTHORIZED,
                           {{"hdd", 1}},
                           SLOT1_TYPE, ZONE1, 1);
+        checkAudit("/dc-1/subdir/db-1");
+    }
+
+    Y_UNIT_TEST(TestRemoveTenantAuditAccessDenied) {
+        std::vector<std::string> auditLines;
+        TTenantTestRuntime runtime(DefaultConsoleTestConfig());
+        runtime.RegisterService(NAudit::MakeAuditServiceID(), runtime.Register(
+            NAudit::CreateAuditWriter(Tests::CreateTestAuditLogBackends(auditLines)).release()));
+        CheckCreateTenant(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS, {{"hdd", 1}});
+
+        TString proxyIssue;
+        auto observer = runtime.AddObserver<TEvTxUserProxy::TEvProposeTransactionStatus>([&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.GetStatus() == TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::AccessDenied) {
+                UNIT_ASSERT(record.GetSchemeShardReason().empty());
+                proxyIssue = NYql::IssuesFromMessageAsString(record.GetIssues());
+            }
+        });
+        CheckRemoveTenant(runtime, TENANT1_1_NAME,
+            NACLib::TUserToken("user1@builtin", {}).SerializeAsString(), Ydb::StatusIds::UNAUTHORIZED);
+        UNIT_ASSERT_STRING_CONTAINS(proxyIssue, "Access denied for user1@builtin on path /dc-1");
+
+        runtime.WaitFor("database removal failure audit record", [&] {
+            return AnyOf(auditLines, [](const auto& line) {
+                return line.find("operation=END REMOVE DATABASE") != std::string::npos;
+            });
+        }, TDuration::Seconds(10));
+        const auto line = Tests::FindAuditLine(auditLines, "operation=END REMOVE DATABASE");
+        UNIT_ASSERT_STRING_CONTAINS(line, "status=ERROR");
+        UNIT_ASSERT_STRING_CONTAINS(line, TStringBuilder() << "database=" << TENANT1_1_NAME);
+        UNIT_ASSERT_STRING_CONTAINS(line, TStringBuilder() << "reason=" << proxyIssue);
     }
 
     void RunTestAlterTenantTooManyStorageResourcesForRunning(TTenantTestRuntime& runtime) {

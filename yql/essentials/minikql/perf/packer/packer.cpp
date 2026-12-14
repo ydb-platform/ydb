@@ -43,7 +43,7 @@ struct TPackerFixture {
     TIntrusivePtr<IFunctionRegistry> FunctionRegistry;
     TScopedAlloc Alloc;
     TTypeEnvironment Env;
-    TMemoryUsageInfo MemInfo;
+    TMemoryUsageHolder MemInfo;
     THolderFactory HolderFactory;
     TProgramBuilder ProgramBuilder;
     const NKikimr::NMiniKQL::TType* ListType;

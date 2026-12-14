@@ -17,6 +17,14 @@ Y_UNIT_TEST_SUITE(DDisk) {
         ui32 SurfaceSize;
         ui32 SurfaceBlocks;
         std::map<ui64, std::tuple<ui32, ui32, TString>> PersistentBuffers;
+        // PBCreds index and generation of the tablet that wrote each record via WritePB(); records
+        // absent here belong to tablet 0 and its current generation. Entries may outlive their
+        // PersistentBuffers records.
+        struct TPersistentBufferOwner {
+            ui32 TabletIdx;
+            ui32 Generation;
+        };
+        THashMap<ui64, TPersistentBufferOwner> PersistentBufferOwners;
         TString Surface;
         TActorId ServiceId;
         TActorId PBServiceId;
@@ -91,6 +99,19 @@ Y_UNIT_TEST_SUITE(DDisk) {
                 UNIT_ASSERT_C(res.GetSuccess(), res.GetErrorDescription());
             }
             Edge = Env.Runtime->AllocateEdgeActor(Env.Settings.ControllerNodeId, __FILE__, __LINE__);
+        }
+
+        std::map<ui32, std::map<ui32, ui32>> CountDDiskSlotsPerPDisk() {
+            std::map<ui32, std::map<ui32, ui32>> slotsPerPDisk;
+            const auto baseConfig = Env.FetchBaseConfig();
+            for (const auto& group : baseConfig.GetGroup()) {
+                if (group.GetDDisk()) {
+                    for (const auto& slot : group.GetVSlotId()) {
+                        ++slotsPerPDisk[slot.GetNodeId()][slot.GetPDiskId()];
+                    }
+                }
+            }
+            return slotsPerPDisk;
         }
 
         auto AllocateDDiskBlockGroup(ui32 count = 8) {
@@ -218,6 +239,7 @@ Y_UNIT_TEST_SUITE(DDisk) {
             Surface = TString::Uninitialized(SurfaceSize);
             memset(Surface.Detach(), 0, Surface.size());
             PersistentBuffers.clear();
+            PersistentBufferOwners.clear();
         }
 
         void RandomWrite() {
@@ -324,6 +346,7 @@ Y_UNIT_TEST_SUITE(DDisk) {
             char letter = Letters[LetterIndex++ % Letters.size()];
             memset(update.Detach(), letter, update.size());
             PersistentBuffers.emplace(lsn, std::make_tuple(offset, size, update));
+            PersistentBufferOwners[lsn] = {tabletIdx, PBCreds[tabletIdx].Generation};
 
             Cerr << "write persistent buffer offset# " << offset << " size# " << size << " lsn# " << lsn
                 << " letter# " << letter << "\n";
@@ -642,45 +665,80 @@ Y_UNIT_TEST_SUITE(DDisk) {
                 cred.ConnectionToken.emplace(res->Get()->Record.GetConnectionToken());
             }
 
-            ReconcilePersistentBuffersAfterRestart();
+            VerifyPersistentBuffersAfterRestart();
         }
 
-        // Reconcile the test's in-memory view of persistent buffer records (PersistentBuffers)
-        // with what the DDisk actually recovered from disk after a restart.
+        // Verify that recovery returned every persistent buffer record the test expects
+        // (PersistentBuffers) after a restart.
         //
-        // Every operation the test issues (WritePB/ErasePB/BatchErasePB) blocks for the OK reply
-        // before returning, so nothing the test itself issued should ever be genuinely in-flight
-        // at the moment RestartNode() is called from the outer test loop. In that sense this
-        // reconciliation is expected to be a no-op in the common case. It exists purely to make
-        // the test resilient to any legitimately-lost record that was still physically in-flight
-        // on the DDisk side (e.g. a barrier/erase write not yet durable) at the exact moment of
-        // the simulated crash, without papering over genuine data loss of already-acknowledged
-        // records - hence we only ever remove entries here, never add or "invent" any.
-        void ReconcilePersistentBuffersAfterRestart() {
-            Env.Runtime->Send(new IEventHandle(PBServiceId, Edge, new NDDisk::TEvListPersistentBuffer(
-                PBCreds[0])), Edge.NodeId());
-            auto res = Env.WaitForEdgeActorEvent<NDDisk::TEvListPersistentBufferResult>(Edge, false);
-            const auto& rr = res->Get()->Record;
-            UNIT_ASSERT(rr.GetStatus() == NKikimrBlobStorage::NDDisk::TReplyStatus::OK);
+        // Every operation the test issues (WritePB/ErasePB/BatchErasePB/SyncPB) blocks for the OK
+        // reply before returning, so each expected record was acknowledged by the DDisk before
+        // RestartNode() was called and must survive the restart. A missing record is a durability
+        // bug, so it fails the test and stays in PersistentBuffers instead of being dropped from
+        // the expected state. Records are listed per owning tablet because WritePB() may write on
+        // behalf of any PBCreds entry. Records present on disk but not expected are not checked
+        // here (ListPB() checks the exact set for the default tablet).
+        //
+        // The failure is reported by throwing yexception rather than by UNIT_ASSERT: UNIT_ASSERT
+        // registers the error with the running test before throwing, so a test could not observe
+        // the detected loss with UNIT_ASSERT_EXCEPTION without failing itself.
+        TPersistentBufferOwner GetPersistentBufferOwner(ui64 lsn) const {
+            const auto it = PersistentBufferOwners.find(lsn);
+            return it != PersistentBufferOwners.end() ? it->second : TPersistentBufferOwner{0, PBCreds[0].Generation};
+        }
 
-            THashSet<ui64> onDiskLsns;
-            for (const auto& item : rr.GetRecords()) {
-                const auto& sel = item.GetSelector();
-                if (sel.GetVChunkIndex() != VChunkIndex) {
-                    continue;
-                }
-                onDiskLsns.insert(item.GetLsn());
+        void VerifyPersistentBuffersAfterRestart() {
+            // Always list tablet 0 so that its list reply status is checked on every restart.
+            std::map<ui32, std::vector<ui64>> expectedLsnsByTablet{{0, {}}};
+            for (ui64 lsn : PersistentBuffers | std::views::keys) {
+                expectedLsnsByTablet[GetPersistentBufferOwner(lsn).TabletIdx].push_back(lsn);
             }
 
-            for (auto it = PersistentBuffers.begin(); it != PersistentBuffers.end(); ) {
-                if (onDiskLsns.contains(it->first)) {
-                    ++it;
-                } else {
-                    Cerr << "record lsn# " << it->first << " was expected but missing from DDisk after"
-                        " restart; pruning from expected in-memory state (legitimate loss of a record"
-                        " that was in flight at the moment of the crash)\n";
-                    it = PersistentBuffers.erase(it);
+            TStringBuilder problems;
+            for (const auto& [tabletIdx, lsns] : expectedLsnsByTablet) {
+                Env.Runtime->Send(new IEventHandle(PBServiceId, Edge, new NDDisk::TEvListPersistentBuffer(
+                    PBCreds[tabletIdx])), Edge.NodeId());
+                auto res = Env.WaitForEdgeActorEvent<NDDisk::TEvListPersistentBufferResult>(Edge, false);
+                const auto& rr = res->Get()->Record;
+                UNIT_ASSERT_C(rr.GetStatus() == NKikimrBlobStorage::NDDisk::TReplyStatus::OK,
+                    "tabletIdx# " << tabletIdx << " " << rr.DebugString());
+
+                THashMap<ui64, std::tuple<ui64, ui32, ui32, ui32>> onDiskRecords;
+                for (const auto& item : rr.GetRecords()) {
+                    const auto& sel = item.GetSelector();
+                    onDiskRecords.emplace(item.GetLsn(),
+                        std::make_tuple(sel.GetVChunkIndex(), sel.GetOffsetInBytes(), sel.GetSize(),
+                            item.GetGeneration()));
                 }
+
+                for (ui64 lsn : lsns) {
+                    const auto& [offsetInBytes, size, buffer] = PersistentBuffers.at(lsn);
+                    const ui32 generation = GetPersistentBufferOwner(lsn).Generation;
+                    const auto expected = std::make_tuple(VChunkIndex, offsetInBytes, size, generation);
+                    const auto it = onDiskRecords.find(lsn);
+                    if (it != onDiskRecords.end() && it->second == expected) {
+                        continue;
+                    }
+                    problems << " lsn# " << lsn << " (tabletIdx# " << tabletIdx
+                        << " expected vChunkIndex# " << VChunkIndex << " offset# " << offsetInBytes
+                        << " size# " << size << " generation# " << generation;
+                    if (it == onDiskRecords.end()) {
+                        problems << ", missing);";
+                    } else {
+                        const auto& [onDiskVChunkIndex, onDiskOffset, onDiskSize, onDiskGeneration] = it->second;
+                        problems << ", recovered vChunkIndex# " << onDiskVChunkIndex
+                            << " offset# " << onDiskOffset << " size# " << onDiskSize
+                            << " generation# " << onDiskGeneration << ");";
+                    }
+                }
+            }
+
+            if (!problems.empty()) {
+                const TString message = TStringBuilder()
+                    << "acknowledged persistent buffer records were not returned intact by recovery"
+                    << " after restart of node " << PersId.GetNodeId() << ":" << problems;
+                Cerr << message << Endl;
+                ythrow yexception() << message;
             }
         }
     };
@@ -753,6 +811,90 @@ Y_UNIT_TEST_SUITE(DDisk) {
         CheckPersistentBufferAllocationMode(NKikimrBlobStorage::BALANCED, 1);
     }
 
+    Y_UNIT_TEST(PersistentBufferAllocationBalancedSpreadsBatchAcrossPDisks) {
+        TDDiskTestContext f(64_KB, 128_MB, std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+            true, NKikimrBlobStorage::BALANCED, /*drivesPerNode=*/2, /*numDDiskGroups=*/8);
+
+        const auto slotsPerPDisk = f.CountDDiskSlotsPerPDisk();
+
+        auto ev = std::make_unique<TEvBlobStorage::TEvControllerAllocateDDiskBlockGroup>();
+        auto& r = ev->Record;
+        r.SetTabletId(1);
+        r.SetPersistentBufferDDiskPoolName("ddisk_pool");
+        for (ui64 id : {1, 2}) {
+            auto* op = r.AddDirectBlockGroupOperations();
+            op->SetDirectBlockGroupId(id);
+            // Use the same eligible nodes for both groups without data-slot exclusions.
+            op->MutableDefineDirectBlockGroup()->SetNumPersistentBuffers(5);
+        }
+        f.Env.Runtime->SendToPipe(MakeBSControllerID(), f.Edge, ev.release(), 0, TTestActorSystem::GetPipeConfigWithRetries());
+        const auto response = f.Env.WaitForEdgeActorEvent<TEvBlobStorage::TEvControllerAllocateDDiskBlockGroupResult>(f.Edge);
+        const auto& rr = response->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL_C(rr.GetStatus(), NKikimrProto::OK, rr.GetErrorReason());
+        UNIT_ASSERT_VALUES_EQUAL(rr.DirectBlockGroupsSize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(rr.GetDirectBlockGroups(0).PersistentBufferDDiskIdSize(), 5);
+        UNIT_ASSERT_VALUES_EQUAL(rr.GetDirectBlockGroups(1).PersistentBufferDDiskIdSize(), 5);
+
+        std::map<ui32, ui32> firstPDiskByNode;
+        for (const auto& pb : rr.GetDirectBlockGroups(0).GetPersistentBufferDDiskId()) {
+            firstPDiskByNode.emplace(pb.GetNodeId(), pb.GetPDiskId());
+        }
+        bool checked = false;
+        for (const auto& pb : rr.GetDirectBlockGroups(1).GetPersistentBufferDDiskId()) {
+            const auto first = firstPDiskByNode.find(pb.GetNodeId());
+            const auto& disks = slotsPerPDisk.at(pb.GetNodeId());
+            if (first != firstPDiskByNode.end() && disks.size() == 2 && disks.begin()->second > 1) {
+                UNIT_ASSERT_C(first->second != pb.GetPDiskId(), pb.DebugString());
+                checked = true;
+            }
+        }
+        UNIT_ASSERT_C(checked, "expected an overlapping node with two PDisks and at least two slots on the first PDisk");
+    }
+
+    Y_UNIT_TEST(PersistentBufferAllocationBalancedIgnoresDeletedBatchPlacement) {
+        TDDiskTestContext f(64_KB, 128_MB, std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+            true, NKikimrBlobStorage::BALANCED, /*drivesPerNode=*/2, /*numDDiskGroups=*/8);
+
+        // Discover the slot that the allocator will select with no PB references,
+        // then release those references before sending the batch.
+        const auto original = f.DefineDirectBlockGroup(1, 0, 0, 5);
+        UNIT_ASSERT_VALUES_EQUAL(original.PersistentBufferDDiskIdSize(), 5);
+        const auto slotsPerPDisk = f.CountDDiskSlotsPerPDisk();
+        const auto& initialBuffers = original.GetPersistentBufferDDiskId();
+        const auto removed = std::ranges::find_if(initialBuffers, [&](const auto& pb) {
+            const auto& disks = slotsPerPDisk.at(pb.GetNodeId());
+            return disks.size() == 2 && disks.at(pb.GetPDiskId()) > 1;
+        });
+        UNIT_ASSERT_C(removed != initialBuffers.end(), "expected two PDisks and an alternate slot on the selected PDisk");
+        UNIT_ASSERT_VALUES_EQUAL(f.DefineDirectBlockGroup(1, 0, 0, 0).PersistentBufferDDiskIdSize(), 0);
+
+        auto ev = std::make_unique<TEvBlobStorage::TEvControllerAllocateDDiskBlockGroup>();
+        auto& r = ev->Record;
+        r.SetTabletId(1);
+        r.SetPersistentBufferDDiskPoolName("ddisk_pool");
+        auto* firstOp = r.AddDirectBlockGroupOperations();
+        firstOp->SetDirectBlockGroupId(1);
+        firstOp->MutableDefineDirectBlockGroup()->SetNumPersistentBuffers(5);
+        firstOp->AddDeletePersistentBuffers()->MutablePersistentBufferId()->CopyFrom(*removed);
+        auto* secondOp = r.AddDirectBlockGroupOperations();
+        secondOp->SetDirectBlockGroupId(2);
+        secondOp->MutableDefineDirectBlockGroup()->SetNumPersistentBuffers(5);
+        f.Env.Runtime->SendToPipe(MakeBSControllerID(), f.Edge, ev.release(), 0, TTestActorSystem::GetPipeConfigWithRetries());
+        const auto response = f.Env.WaitForEdgeActorEvent<TEvBlobStorage::TEvControllerAllocateDDiskBlockGroupResult>(f.Edge);
+        const auto& rr = response->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL_C(rr.GetStatus(), NKikimrProto::OK, rr.GetErrorReason());
+        UNIT_ASSERT_VALUES_EQUAL(rr.DirectBlockGroupsSize(), 2);
+        const auto& first = rr.GetDirectBlockGroups(0).GetPersistentBufferDDiskId();
+        const auto& second = rr.GetDirectBlockGroups(1).GetPersistentBufferDDiskId();
+        const auto onReleasedNode = [&](const auto& pb) { return pb.GetNodeId() == removed->GetNodeId(); };
+        UNIT_ASSERT_VALUES_EQUAL(first.size(), 4);
+        UNIT_ASSERT(std::ranges::none_of(first, onReleasedNode));
+        UNIT_ASSERT_VALUES_EQUAL(second.size(), 5);
+        const auto replacement = std::ranges::find_if(second, onReleasedNode);
+        UNIT_ASSERT(replacement != second.end());
+        UNIT_ASSERT_VALUES_EQUAL(replacement->GetPDiskId(), removed->GetPDiskId());
+    }
+
     Y_UNIT_TEST(PersistentBufferAllocationOnePerPDisk) {
         CheckPersistentBufferAllocationMode(NKikimrBlobStorage::ONE_PER_PDISK, 1);
     }
@@ -774,6 +916,28 @@ Y_UNIT_TEST_SUITE(DDisk) {
             const TDDiskId ddisk(group.GetDDiskId(k));
             UNIT_ASSERT_C(pb == ddisk, "PB# " << pb.ToString() << " DDisk# " << ddisk.ToString());
         }
+    }
+
+    Y_UNIT_TEST(BaseConfigMarksDDiskSlots) {
+        TDDiskTestContext f;
+        f.Env.Sim(TDuration::Seconds(10));
+
+        const auto baseConfig = f.Env.FetchBaseConfig();
+        UNIT_ASSERT(baseConfig.HasHasDDiskPools());
+        UNIT_ASSERT(baseConfig.GetHasDDiskPools());
+        ui32 ddiskSlots = 0;
+        ui32 ordinarySlots = 0;
+        for (const auto& group : baseConfig.GetGroup()) {
+            if (group.GetDDisk()) {
+                UNIT_ASSERT_VALUES_EQUAL(group.GetStoragePoolName(), "ddisk_pool");
+                ddiskSlots += group.VSlotIdSize();
+            } else {
+                ordinarySlots += group.VSlotIdSize();
+            }
+        }
+        // The fixture creates three DDisk groups with five slots each, plus a conventional pool.
+        UNIT_ASSERT_VALUES_EQUAL(ddiskSlots, 15);
+        UNIT_ASSERT(ordinarySlots > 0);
     }
 
     Y_UNIT_TEST(PersistentBufferAllocationSingleSlotBalanced) {
@@ -805,13 +969,16 @@ Y_UNIT_TEST_SUITE(DDisk) {
         using namespace NSysView;
         f.Env.Runtime->SendToPipe(f.Env.TabletId, f.Edge, new TEvSysView::TEvGetVSlotsRequest(),
             0, TTestActorSystem::GetPipeConfigWithRetries());
-        auto response = f.Env.WaitForEdgeActorEvent<TEvSysView::TEvGetVSlotsResponse>(f.Edge);
+        auto response = f.Env.WaitForEdgeActorEvent<TEvSysView::TEvGetVSlotsResponse>(f.Edge, false);
         ui32 ddiskSlots = 0;
         ui32 ordinarySlots = 0;
+        std::optional<NKikimrSysView::TVSlotKey> ddiskKey;
         for (const auto& entry : response->Get()->Record.GetEntries()) {
+            UNIT_ASSERT(!entry.GetInfo().HasStoragePoolName());
             if (entry.GetInfo().GetDDisk()) {
                 ++ddiskSlots;
                 UNIT_ASSERT(entry.GetInfo().HasGroupId());
+                ddiskKey = entry.GetKey();
             } else {
                 ++ordinarySlots;
             }
@@ -819,6 +986,30 @@ Y_UNIT_TEST_SUITE(DDisk) {
         // The fixture creates three DDisk groups with five slots each, plus a conventional pool.
         UNIT_ASSERT_VALUES_EQUAL(ddiskSlots, 15);
         UNIT_ASSERT(ordinarySlots > 0);
+
+        UNIT_ASSERT(ddiskKey);
+        auto scoped = std::make_unique<TEvSysView::TEvGetVSlotsRequest>();
+        scoped->Record.SetIncludeDDiskPoolNames(true);
+        scoped->Record.SetInclusiveFrom(true);
+        scoped->Record.SetInclusiveTo(true);
+        scoped->Record.MutableFrom()->CopyFrom(*ddiskKey);
+        scoped->Record.MutableFrom()->SetVSlotId(0);
+        scoped->Record.MutableTo()->CopyFrom(*ddiskKey);
+        scoped->Record.MutableTo()->SetVSlotId(Max<ui32>());
+        f.Env.Runtime->SendToPipe(f.Env.TabletId, f.Edge, scoped.release(),
+            0, TTestActorSystem::GetPipeConfigWithRetries());
+        response = f.Env.WaitForEdgeActorEvent<TEvSysView::TEvGetVSlotsResponse>(f.Edge);
+        bool foundDDisk = false;
+        for (const auto& entry : response->Get()->Record.GetEntries()) {
+            UNIT_ASSERT_VALUES_EQUAL(entry.GetKey().GetNodeId(), ddiskKey->GetNodeId());
+            UNIT_ASSERT_VALUES_EQUAL(entry.GetKey().GetPDiskId(), ddiskKey->GetPDiskId());
+            UNIT_ASSERT_VALUES_EQUAL(entry.GetInfo().HasStoragePoolName(), entry.GetInfo().GetDDisk());
+            if (entry.GetInfo().GetDDisk()) {
+                UNIT_ASSERT_VALUES_EQUAL(entry.GetInfo().GetStoragePoolName(), "ddisk_pool");
+                foundDDisk = true;
+            }
+        }
+        UNIT_ASSERT(foundDDisk);
     }
 
     Y_UNIT_TEST(Basic) {
@@ -1010,6 +1201,72 @@ Y_UNIT_TEST_SUITE(DDisk) {
             }
             ++f.VChunkIndex;
         }
+    }
+
+    // Regression test for https://github.com/ydb-platform/ydb/issues/59648:
+    // a record that the test expects but the DDisk does not return after a restart
+    // must be reported as a loss, not silently dropped from the expected set.
+    Y_UNIT_TEST(PersistentBufferRestartDetectsLostRecord) {
+        TDDiskTestContext f;
+        auto group = f.AllocateDDiskBlockGroup();
+        f.ChangeTestingNode(group[0].GetNodes(0));
+        f.MoveBarrier(0, 0);
+
+        f.WritePB(0, 4, 0);
+
+        // Emulate a record that was acknowledged but is not returned by recovery:
+        // it is expected by the test, yet it was never written to the DDisk.
+        const ui64 lostLsn = f.NextLsn++;
+        f.PersistentBuffers.emplace(lostLsn, std::make_tuple(
+            ui32(0), ui32(4 * f.BlockSize), TString(4 * f.BlockSize, 'x')));
+
+        UNIT_ASSERT_EXCEPTION_CONTAINS(f.RestartNode(), yexception,
+            TStringBuilder() << "lsn# " << lostLsn << " (tabletIdx# 0 expected vChunkIndex# 0 offset# 0 size# "
+                << 4 * f.BlockSize << " generation# " << f.PBCreds[0].Generation << ", missing);");
+
+        // The expectation must be preserved rather than erased by reconciliation.
+        UNIT_ASSERT(f.PersistentBuffers.contains(lostLsn));
+    }
+
+    // A record that recovery returns with a different location than the one the test expects
+    // must be reported as well.
+    Y_UNIT_TEST(PersistentBufferRestartDetectsMismatchedRecord) {
+        TDDiskTestContext f;
+        auto group = f.AllocateDDiskBlockGroup();
+        f.ChangeTestingNode(group[0].GetNodes(0));
+        f.MoveBarrier(0, 0);
+
+        f.WritePB(0, 4, 0);
+        const ui64 lsn = f.PersistentBuffers.begin()->first;
+        std::get<0>(f.PersistentBuffers.begin()->second) = f.BlockSize;
+
+        UNIT_ASSERT_EXCEPTION_CONTAINS(f.RestartNode(), yexception,
+            TStringBuilder() << "lsn# " << lsn << " (tabletIdx# 0 expected vChunkIndex# 0 offset# " << f.BlockSize
+                << " size# " << 4 * f.BlockSize << " generation# " << f.PBCreds[0].Generation
+                << ", recovered vChunkIndex# 0 offset# 0 size# " << 4 * f.BlockSize
+                << " generation# " << f.PBCreds[0].Generation << ");");
+        UNIT_ASSERT(f.PersistentBuffers.contains(lsn));
+    }
+
+    // A record that recovery returns under a different generation than the one it was written in
+    // must be reported as well.
+    Y_UNIT_TEST(PersistentBufferRestartDetectsWrongGenerationRecord) {
+        TDDiskTestContext f;
+        auto group = f.AllocateDDiskBlockGroup();
+        f.ChangeTestingNode(group[0].GetNodes(0));
+        f.MoveBarrier(0, 0);
+
+        f.WritePB(0, 4, 0);
+        const ui64 lsn = f.PersistentBuffers.begin()->first;
+        const ui32 generation = f.PBCreds[0].Generation;
+        f.PersistentBufferOwners.at(lsn).Generation = generation + 1;
+
+        UNIT_ASSERT_EXCEPTION_CONTAINS(f.RestartNode(), yexception,
+            TStringBuilder() << "lsn# " << lsn << " (tabletIdx# 0 expected vChunkIndex# 0 offset# 0 size# "
+                << 4 * f.BlockSize << " generation# " << generation + 1
+                << ", recovered vChunkIndex# 0 offset# 0 size# " << 4 * f.BlockSize
+                << " generation# " << generation << ");");
+        UNIT_ASSERT(f.PersistentBuffers.contains(lsn));
     }
 
     Y_UNIT_TEST(PersistentBufferUnregisterSurvivesRestart) {

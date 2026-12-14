@@ -2588,6 +2588,7 @@ bool IsRetriableError(const TError& error, bool retryProxyBanned)
     return
         NRpc::IsRetriableError(error) ||
         error.FindMatching(NRpc::EErrorCode::RequestQueueSizeLimitExceeded) ||
+        error.FindMatching(NRpc::EErrorCode::RequestMemoryPressure) ||
         error.FindMatching(NRpc::EErrorCode::TransportError) ||
         error.FindMatching(NRpc::EErrorCode::Unavailable) ||
         error.FindMatching(NRpc::EErrorCode::TransientFailure) ||

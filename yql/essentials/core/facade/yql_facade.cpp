@@ -1,5 +1,8 @@
 #include "yql_facade.h"
 
+#include <yql/essentials/core/project_settings/convert/convert.h>
+
+#include <yql/essentials/core/layers/impl/layers.h>
 #include <yql/essentials/core/yql_execution.h>
 #include <yql/essentials/core/yql_expr_csee.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
@@ -73,6 +76,7 @@ const TString DynamicUserFilesLabel = "DynamicUserFiles";
 const TString StaticCredentialsLabel = "Credentials";
 const TString DynamicCredentialsLabel = "DynamicCredentials";
 const TString FullCaptureLabel = "FullCapture";
+const TString FlexibleStatsLabel = "FlexibleStats";
 
 const TString GeneralInfoComponent = "GeneralInfo";
 const TString StartTimeLabel = "StartTime";
@@ -80,7 +84,7 @@ const TString StartTimeLabel = "StartTime";
 TProjectSettings HandleProjectSettings(TProjectSettings settings, const TQContext& qContext) {
     if (qContext.CanWrite()) {
         qContext.GetWriter()->Put({.Component = FacadeComponent, .Label = ProjectSettingsLabel},
-                                  NYT::NodeToYsonString(settings.ToYson(), NYT::NYson::EYsonFormat::Binary))
+                                  NYT::NodeToYsonString(ProjectSettingsToYson(settings), NYT::NYson::EYsonFormat::Binary))
             .GetValueSync();
     } else if (qContext.CanRead()) {
         settings = ProjectSettingsFromQContext(qContext);
@@ -206,7 +210,7 @@ TProjectSettings ProjectSettingsFromQContext(const TQContext& context) {
     YQL_ENSURE(context.CanRead());
     auto item = context.GetReader()->Get({.Component = FacadeComponent, .Label = ProjectSettingsLabel}).GetValueSync();
     if (item) {
-        return TProjectSettings::FromYson(NYT::NodeFromYsonString(item->Value));
+        return ProjectSettingsFromYson(NYT::NodeFromYsonString(item->Value));
     }
     return {};
 }
@@ -469,6 +473,9 @@ TProgram::TProgram(
     , RemoteLayersProviders_(std::move(remoteLayersProviders))
     , TranslatorsRegistry_(std::move(translatorsRegistry))
 {
+    if (!ProjectSettings_.Attributes.AsMap().empty()) {
+        SetOperationAttrsYson({});
+    }
     if (SessionId_.empty()) {
         SessionId_ = CreateGuidAsString();
     }
@@ -522,13 +529,19 @@ TProgram::TProgram(
         }
     }
 
-    for (auto& [key, block] : SavedUserDataTable_) {
-        if (autoUseYqlLibs && key.Alias().StartsWith(NYql::GetDefaultFilePrefix() + "yql_libs/")) {
-            block.Usage.Set(EUserDataBlockUsage::Library, /*val=*/true); // See YQL-21401
+    auto projectData = ProjectFilesToUserDataTable(ProjectSettings_);
+    if (autoUseYqlLibs) {
+        const auto libraryPrefix = GetDefaultFilePrefix() + "yql_libs/";
+        for (auto* data : {&SavedUserDataTable_, &projectData}) {
+            for (auto& [key, block] : *data) {
+                if (key.Alias().StartsWith(libraryPrefix)) {
+                    block.Usage.Set(EUserDataBlockUsage::Library, /*val=*/true);
+                }
+            }
         }
     }
 
-    UserDataStorage_ = MakeIntrusive<TUserDataStorage>(fileStorage, SavedUserDataTable_, udfResolver, udfIndex);
+    UserDataStorage_ = MakeIntrusive<TUserDataStorage>(fileStorage, SavedUserDataTable_, udfResolver, udfIndex, std::move(projectData));
     if (auto modules = dynamic_cast<TModuleResolver*>(Modules_.get())) {
         modules->AttachUserData(UserDataStorage_);
         modules->SetUrlLoader(new TUrlLoader(FileStorage_));
@@ -755,6 +768,22 @@ TString TProgram::GetSessionId() const {
     }
 }
 
+void TProgram::SetOperationAttrsYson(const TString& attrs) {
+    Y_ENSURE(!TypeCtx_, "TypeCtx_ already created");
+    if (ProjectSettings_.Attributes.AsMap().empty()) {
+        OperationOptions_.AttrsYson = attrs;
+        return;
+    }
+    auto merged = ProjectSettings_.Attributes;
+    if (!attrs.empty()) {
+        const auto operationAttrs = NYT::NodeFromYsonString(attrs);
+        for (const auto& [key, value] : operationAttrs.AsMap()) {
+            merged[key] = value;
+        }
+    }
+    OperationOptions_.AttrsYson = NYT::NodeToYsonString(merged, NYT::NYson::EYsonFormat::Binary);
+}
+
 void TProgram::SetLanguageVersion(TLangVersion version) {
     LangVer_ = version;
 }
@@ -919,7 +948,7 @@ bool TProgram::ValidateLangVersion() {
     }
 
     TMaybe<TIssue> issue;
-    auto ret = CheckLangVersion(LangVer_, MaxLangVer_, issue);
+    const auto ret = CheckLangVersion(LangVer_, MaxLangVer_, issue);
     if (issue) {
         if (!ExprCtx_) {
             ExprCtx_.Reset(new TExprContext(NextUniqueId_));
@@ -977,6 +1006,9 @@ bool TProgram::ParseSql(const NSQLTranslation::TTranslationSettings& settings)
     HandleSourceCode();
     NSQLTranslation::TTranslationSettings currentSettings = settings;
     currentSettings.ProjectSettings = ProjectSettings_;
+    if (!ProjectSettings_.DefaultCluster.empty()) {
+        currentSettings.DefaultCluster = ProjectSettings_.DefaultCluster;
+    }
     if (currentSettings.StrictConfigValidation) {
         for (const auto& flag : currentSettings.Flags) {
             if (!NSQLTranslationV1::IsKnownSimpleFlag(flag)) {
@@ -1916,6 +1948,22 @@ TMaybe<TString> TProgram::GetTasksInfo() {
     }
 }
 
+void TProgram::SaveFlexibleStats() const {
+    if (!QContext_.CanWrite() && !FlexibleStatsOutput_) {
+        return;
+    }
+
+    static const auto EmptyStats = NYT::TNode::CreateMap();
+    const auto& stats = TypeCtx_ ? TypeCtx_->FlexibleStats : EmptyStats;
+    if (QContext_.CanWrite()) {
+        const auto binary = NYT::NodeToYsonString(stats, NYson::EYsonFormat::Binary);
+        QContext_.GetWriter()->Put({.Component = FacadeComponent, .Label = FlexibleStatsLabel}, binary).GetValueSync();
+    }
+    if (FlexibleStatsOutput_) {
+        NYT::NodeToYsonStream(stats, FlexibleStatsOutput_, FlexibleStatsOutputFormat_);
+    }
+}
+
 TMaybe<TString> TProgram::GetStatistics(bool totalOnly, THashMap<TString, TStringBuf> extraYsons) {
     if (!TypeCtx_) {
         return Nothing();
@@ -2221,6 +2269,7 @@ TString TProgram::ResultsAsString() const {
 
 TTypeAnnotationContextPtr TProgram::BuildTypeAnnotationContext(const TString& username) {
     auto typeAnnotationContext = MakeIntrusive<TTypeAnnotationContext>();
+    typeAnnotationContext->LayersRegistryFactory = NLayers::MakeLayersRegistry;
 
     const auto activatedGroups = GatewaysConfig_
                                      ? NCommon::ApplyActivationGroupsInplace(*GatewaysConfig_, username, Credentials_, QContext_)

@@ -79,7 +79,11 @@ namespace NTest {
                 layout.KeyIndexInDescriptor = root.GetLayout().GetKeyIndexInDescriptor();
                 layout.GroupIndexesInDescriptor = root.GetLayout().GetGroupIndexesInDescriptor();
             }
-            const TPartSlots slots(Max(eggs.BTreeGroupIndexes.size(), eggs.FlatGroupIndexes.size()), layout);
+            const auto groupsCount = Max(eggs.BTreeGroupIndexes.size(), eggs.FlatGroupIndexes.size());
+            layout.LegacyGroupIndexPlacement = layout.SeparateDescriptorCollection
+                && groupsCount > 1 && !layout.GroupIndexesInDescriptor
+                && (!root.HasEvol() || root.GetEvol().GetTail() < SharedGroupIndexCollectionEvolution);
+            const TPartSlots slots(groupsCount, layout);
             Y_ENSURE(Store->GetOuterRoom() == slots.OuterSlot(), "Store has " << Store->GetOuterRoom() << " rooms for " << slots.OuterSlot() << " slots");
 
             size_t indexesRawSize = 0;
@@ -340,14 +344,26 @@ namespace NTest {
         {
             NextVersion = rowVersion;
             NextTxId = 0;
+            NextSavepointSeqNum = 0;
 
             return *this;
         }
 
-        inline TPartCook& Delta(ui64 txId)
+        inline TPartCook& Delta(ui64 txId, ui32 savepointSeqNum = 0)
         {
             NextVersion = TRowVersion::Min();
             NextTxId = txId;
+            NextSavepointSeqNum = savepointSeqNum;
+
+            return *this;
+        }
+
+        // Locks the next new key before its deltas are written. The next Add must start
+        // a new key, otherwise it fails instead of silently dropping the lock.
+        inline TPartCook& Lock(ELockMode mode, ui64 txId)
+        {
+            NextLockMode = mode;
+            NextLockTxId = txId;
 
             return *this;
         }
@@ -416,11 +432,17 @@ namespace NTest {
                 Writer->BeginKey(LastKey);
                 CurrentDeltas = 0;
                 CurrentVersions = 0;
+
+                if (NextLockMode != ELockMode::None) {
+                    Writer->AddKeyLock(std::exchange(NextLockMode, ELockMode::None), std::exchange(NextLockTxId, 0));
+                }
             }
+
+            Y_ENSURE(NextLockMode == ELockMode::None, "Lock() must be followed by a row of a new key");
 
             if (NextTxId != 0) {
                 Y_ENSURE(CurrentVersions == 0, "Cannot write deltas after committed versions");
-                Writer->AddKeyDelta(row, NextTxId);
+                Writer->AddKeyDelta(row, NextTxId, NextSavepointSeqNum);
                 ++CurrentDeltas;
             } else {
                 Writer->AddKeyVersion(row, NextVersion);
@@ -454,6 +476,9 @@ namespace NTest {
         TOwnedCellVec LastKey;
         TRowVersion NextVersion = TRowVersion::Min();
         ui64 NextTxId = 0;
+        ui32 NextSavepointSeqNum = 0;
+        ELockMode NextLockMode = ELockMode::None;
+        ui64 NextLockTxId = 0;
         ui64 CurrentDeltas = 0;
         ui64 CurrentVersions = 0;
     };

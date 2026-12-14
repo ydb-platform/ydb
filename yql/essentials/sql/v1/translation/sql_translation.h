@@ -4,7 +4,7 @@
 #include "namespace.h"
 #include "select_yql.h"
 
-#include <yql/essentials/parser/proto_ast/gen/v1_proto_split_antlr4/SQLv1Antlr4Parser.pb.main.h>
+#include <yql/essentials/parser/proto_ast/gen/v1_proto_fwd_antlr4/SQLv1Antlr4Parser.pb.fwd.h>
 
 #include <library/cpp/charset/ci_string.h>
 
@@ -26,9 +26,7 @@ struct TReadyCTE {
 
 // Do not use it to get a position for a SQL hint.
 // Use TContext::TokenPosition instead.
-inline TPosition GetPos(const TToken& token) {
-    return TPosition(token.GetColumn(), token.GetLine());
-}
+TPosition GetPos(const TToken& token);
 
 template <typename TToken>
 TIdentifier GetIdentifier(TTranslation& ctx, const TToken& node) {
@@ -47,10 +45,7 @@ inline TString GetKeyword(TTranslation& ctx, const TRule& node) {
     return GetIdentifier(ctx, node).Name;
 }
 
-inline TString Id(const TRule_identifier& node, TTranslation& ctx) {
-    // identifier: ID_PLAIN | ID_QUOTED;
-    return ctx.Identifier(node.GetToken1());
-}
+TString Id(const TRule_identifier& node, TTranslation& ctx);
 
 TString Id(const TRule_id& node, TTranslation& ctx);
 
@@ -259,8 +254,8 @@ protected:
     TNodePtr ListLiteral(const TRule_list_literal& node);
     TNodePtr DictLiteral(const TRule_dict_literal& node);
     TNodeResult StructLiteral(const TRule_struct_literal& node);
-    TMaybe<TTableHints> TableHintsImpl(const TRule_table_hints& node, const TString& provider, const TString& keyFunc = "");
-    bool TableHintImpl(const TRule_table_hint& rule, TTableHints& hints, const TString& provider, const TString& keyFunc = "");
+    TMaybe<TTableHints> TableHintsImpl(const TRule_table_hints& node, const TString& provider, const TString& keyFunc = "", TMap<TString, TPosition>* hintPositions = nullptr);
+    bool TableHintImpl(const TRule_table_hint& rule, TTableHints& hints, const TString& provider, const TString& keyFunc = "", TMap<TString, TPosition>* hintPositions = nullptr);
     bool SimpleTableRefImpl(const TRule_simple_table_ref& node, TTableRef& result);
     bool SimpleTableRefCoreImpl(const TRule_simple_table_ref_core& node, TTableRef& result);
     TSQLResult<TWindowSpecificationPtr> WindowSpecification(const TRule_window_specification_details& rule);
@@ -297,7 +292,7 @@ protected:
     TMaybe<TDeferredAtom> ParseObjectPath(const TRule_simple_table_ref_core& node, TObjectOperatorContext& context);
 
     bool ValidateExternalTable(const TCreateTableParameters& params);
-    bool ValidateSubqueryOrViewBody(const TBlocks& blocks, TMaybe<TPosition> position = Nothing());
+    bool ValidateSubqueryOrViewBody(const TBlocks& blocks, TPosition position);
 
     TNodePtr ReturningList(const ::NSQLv1Generated::TRule_returning_columns_list& columns);
 

@@ -13,12 +13,19 @@ TDumpClient::TDumpClient(const TDriver& driver, const std::shared_ptr<TLog>& log
 }
 
 TDumpResult TDumpClient::Dump(const TString& dbPath, const TString& fsPath, const TDumpSettings& settings) {
+    if (dbPath.empty() || HasParentPathComponent(dbPath)) {
+        return Result<TDumpResult>(EStatus::BAD_REQUEST, "Dump source must not be empty or contain '..' path components");
+    }
+
     try {
         NBackup::SetLog(Log);
+        const TString database = settings.Database_.empty() && !dbPath.StartsWith('/')
+            ? TString(Driver.GetConfig().GetDatabase())
+            : settings.Database_;
         NBackup::BackupFolder(
             Driver,
-            settings.Database_,
-            RelPathFromAbsolute(settings.Database_, dbPath),
+            database,
+            dbPath == "/" || (database.empty() && dbPath.StartsWith('/')) ? RelPathFromAbsolute(database, dbPath) : dbPath,
             fsPath,
             settings.ExclusionPatterns_,
             settings.SchemaOnly_,

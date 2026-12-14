@@ -12,6 +12,16 @@
 
 namespace NKikimr::NColumnShard::NLoading {
 
+bool TEssentialStatsInitializer::DoExecute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& /*ctx*/) {
+    NOlap::TDbWrapper db(txc.DB, nullptr);
+    return Self->DataStats->LoadEssentials(db);
+}
+
+bool TEssentialStatsInitializer::DoPrecharge(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& /*ctx*/) {
+    NIceDb::TNiceDb db(txc.DB);
+    return Schema::Precharge<Schema::EssentialStats>(db, txc.DB.GetScheme());
+}
+
 bool TTxControllerInitializer::DoExecute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& /*ctx*/) {
     auto localTxController = std::make_unique<TTxController>(*Self);
     if (!localTxController->Load(txc)) {
@@ -95,7 +105,7 @@ bool TInFlightReadsInitializer::DoExecute(NTabletFlatExecutor::TTransactionConte
     return true;
 }
 
-bool TSpecialValuesInitializer::DoExecute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& /*ctx*/) {
+bool TSpecialValuesInitializer::DoExecute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& ctx) {
     NIceDb::TNiceDb db(txc.DB);
     if (!Schema::GetSpecialValueOpt(db, Schema::EValueIds::CurrentSchemeShardId, Self->CurrentSchemeShardId)) {
         return false;
@@ -109,12 +119,13 @@ bool TSpecialValuesInitializer::DoExecute(NTabletFlatExecutor::TTransactionConte
     if (!Schema::GetSpecialProtoValue(db, Schema::EValueIds::ProcessingParams, Self->ProcessingParams)) {
         return false;
     }
-    if (!Schema::GetSpecialValueOpt(db, Schema::EValueIds::LastPlannedStep, Self->LastPlannedStep)) {
+    ui64 lastPlannedStep = 0;
+    ui64 lastPlannedTxId = 0;
+    if (!Schema::GetSpecialValueOpt(db, Schema::EValueIds::LastPlannedStep, lastPlannedStep) ||
+        !Schema::GetSpecialValueOpt(db, Schema::EValueIds::LastPlannedTxId, lastPlannedTxId)) {
         return false;
     }
-    if (!Schema::GetSpecialValueOpt(db, Schema::EValueIds::LastPlannedTxId, Self->LastPlannedTxId)) {
-        return false;
-    }
+    Self->SnapshotOrdering.SetLastPlannedSnapshot({ lastPlannedStep, lastPlannedTxId });
     if (!Schema::GetSpecialValueOpt(db, Schema::EValueIds::LastExportNumber, Self->LastExportNo)) {
         return false;
     }
@@ -147,7 +158,7 @@ bool TSpecialValuesInitializer::DoExecute(NTabletFlatExecutor::TTransactionConte
         if (!Schema::GetSpecialValueOpt(db, Schema::EValueIds::LastCompletedTxId, lastCompletedTx)) {
             return false;
         }
-        Self->LastCompletedTx = NOlap::TSnapshot(lastCompletedStep, lastCompletedTx);
+        Self->SnapshotOrdering.SetLastCompletedTx({ lastCompletedStep, lastCompletedTx });
     }
     {
         ui64 lastCleanupStep = 0;
@@ -189,6 +200,11 @@ bool TSpecialValuesInitializer::DoExecute(NTabletFlatExecutor::TTransactionConte
         }
     }
 
+    // a finished stage does not run again
+    if (Self->ProcessingParams) {
+        Self->StartupTimeline.OnMediatorTimeRegistrationStarted();
+        Self->MediatorTime.RegisterAndStartCatchUp(*Self->ProcessingParams, ctx);
+    }
     return true;
 }
 
@@ -200,7 +216,7 @@ bool TSpecialValuesInitializer::DoPrecharge(NTabletFlatExecutor::TTransactionCon
 bool TTablesManagerInitializer::DoExecute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& /*ctx*/) {
     NIceDb::TNiceDb db(txc.DB);
     TTablesManager tablesManagerLocal(
-        Self->StoragesManager, Self->DataAccessorsManager.GetObjectPtrVerified(), Self->Counters.GetPortionIndexCounters(), Self->TabletID());
+        Self->StoragesManager, Self->DataAccessorsManager.GetObjectPtrVerified(), Self->DataStats, Self->TabletID());
     {
         TMemoryProfileGuard g("TTxInit/TTablesManager");
         if (!tablesManagerLocal.InitFromDB(db, Self->Info(), &LoadDurations)) {
@@ -227,8 +243,9 @@ bool TTablesManagerInitializer::DoExecute(NTabletFlatExecutor::TTransactionConte
 
 std::shared_ptr<NKikimr::ITxReader> TTablesManagerInitializer::BuildNextReaderAfterLoad() {
     if (Self->TablesManager.HasPrimaryIndex()) {
+        const bool deferPortions = Self->DeferredPortionLoader.EnableIfSupported();
         return Self->TablesManager.MutablePrimaryIndex().BuildLoader(
-            std::make_shared<TBlobGroupSelector>(Self->Info()), Self->GetOperationsManager().GetUncommittedPortionAddresses());
+            std::make_shared<TBlobGroupSelector>(Self->Info()), Self->GetOperationsManager().GetUncommittedPortionAddresses(), !deferPortions);
     } else {
         return nullptr;
     }

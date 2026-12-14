@@ -8,8 +8,8 @@
 
 namespace NKikimr::NKqp {
 
-using TProviderCollectFunction =
-    std::function<void(TVector<std::shared_ptr<TRelOptimizerNode>>&, TStringBuf, const NYql::TExprNode::TPtr, const std::shared_ptr<TOptimizerStatistics>&)>;
+using TJoinRelationFactory = std::function<std::shared_ptr<TRelOptimizerNode>(
+    TStringBuf label, const NYql::TExprNode::TPtr& input, const TOptimizerStatistics& stats)>;
 
 // Runs the join order search it is given, so that a caller can measure it.
 using TJoinSearchRunner = std::function<void(const std::function<void()>& search)>;
@@ -18,7 +18,7 @@ bool KqpCollectJoinRelationsWithStats(
     TVector<std::shared_ptr<TRelOptimizerNode>>& rels,
     TKqpStatsStore& kqpStats,
     const NYql::NNodes::TCoEquiJoin& equiJoin,
-    const TProviderCollectFunction& collector
+    const TJoinRelationFactory& makeRelation
 );
 
 /*
@@ -36,7 +36,7 @@ NYql::NNodes::TExprBase KqpOptimizeEquiJoinWithCosts(
     TKqpStatsStore& kqpStats,
     ui32 optLevel,
     IOptimizerNew& opt,
-    const TProviderCollectFunction& providerCollect,
+    const TJoinRelationFactory& makeRelation,
     const TOptimizerHints& hints = {},
     bool enableShuffleElimination = false,
     TShufflingOrderingsByJoinLabels* shufflingOrderingsByJoinLabels = nullptr,
@@ -50,7 +50,7 @@ NYql::NNodes::TExprBase KqpOptimizeEquiJoinWithCosts(
     TKqpStatsStore& kqpStats,
     ui32 optLevel,
     IOptimizerNew& opt,
-    const TProviderCollectFunction& providerCollect,
+    const TJoinRelationFactory& makeRelation,
     int& equiJoinCounter,
     const TOptimizerHints& hints = {},
     bool enableShuffleElimination = false,

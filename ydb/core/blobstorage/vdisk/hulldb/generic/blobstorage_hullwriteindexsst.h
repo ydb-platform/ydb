@@ -2,7 +2,6 @@
 
 #include "blobstorage_hullwritesst.h"
 #include <ydb/core/blobstorage/vdisk/hulldb/bulksst_add/hulldb_fullsyncsst_add.h>
-#include <ydb/core/util/stlog.h>
 
 namespace NKikimr {
 
@@ -60,12 +59,7 @@ protected:
 
         LevelSegment->AssignedSstId = SstId;
 
-        auto ratio = MakeIntrusive<NHullComp::TSstRatio>();
-        ratio->IndexItemsTotal = ratio->IndexItemsKeep = info.Items;
-        ratio->IndexBytesTotal = ratio->IndexBytesKeep = info.IdxTotalSize;
-        ratio->InplacedDataTotal = ratio->InplacedDataKeep = 0;
-        ratio->HugeDataTotal = ratio->HugeDataKeep = 0;
-        LevelSegment->StorageRatio.Set(ratio, TInstant::Zero());
+        LevelSegment->ResetStorageRatio();
 
         TIdxDiskPlaceHolder placeHolder(SstId);
         placeHolder.Info = info;
@@ -94,7 +88,9 @@ protected:
             PDiskCtx->Dsk->AppendBlockSize,
             (ui32)PDiskCtx->Dsk->BulkWriteBlockSize,
             ChunkIdx,
-            MsgQueue);
+            MsgQueue,
+            0,
+            PDiskCtx.get());
     }
 
 public:

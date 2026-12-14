@@ -97,6 +97,9 @@ bool TNodeInfo::OnTabletChangeVolatileState(TTabletInfo* tablet, TTabletInfo::EV
         if (tablet->HasCounter() && tablet->IsLeader()) {
             Hive.UpdateObjectCount(tablet->AsLeader(), *this, -1);
         }
+        if (std::exchange(tablet->CountedForDataCenterBalance, false)) {
+            --DataCenterBalanceTablets;
+        }
     }
     if (IsResourceDrainingState(newState)) {
         if (Tablets[newState].insert(tablet).second) {
@@ -126,6 +129,10 @@ bool TNodeInfo::OnTabletChangeVolatileState(TTabletInfo* tablet, TTabletInfo::EV
         Hive.UpdateDomainTabletsAlive(tablet->GetLeader().ObjectDomain, +1, GetServicedDomain());
         if (tablet->HasCounter() && tablet->IsLeader()) {
             Hive.UpdateObjectCount(tablet->AsLeader(), *this, +1);
+        }
+        if (Hive.IsTabletCountedForDataCenterBalance(*tablet)) {
+            tablet->CountedForDataCenterBalance = true;
+            ++DataCenterBalanceTablets;
         }
     }
     return true;
@@ -176,7 +183,7 @@ void TNodeInfo::UpdateResourceValues(const TTabletInfo* tablet, const TMetrics& 
     Hive.UpdateTotalResourceValues(this, tablet, before, after, ResourceValues - oldResourceValues, normalizedValues - oldNormalizedValues);
 }
 
-bool TNodeInfo::MatchesFilter(const TNodeFilter& filter, TTabletDebugState* debugState) const {
+bool TNodeInfo::MatchesFilter(const TNodeFilter& filter, TTabletDebugState* debugState, bool checkPile) const {
     const auto& effectiveAllowedDomains = filter.GetEffectiveAllowedDomains();
     bool result = false;
 
@@ -213,12 +220,15 @@ bool TNodeInfo::MatchesFilter(const TNodeFilter& filter, TTabletDebugState* debu
         return false;
     }
 
-    ui64 maxCount = GetMaxCountForTabletType(filter.TabletType);
-    if (maxCount == 0) {
-        return false;
+    // a filter not bound to a tablet type (e.g. a balancer's target filter) does not check the tablet limits
+    if (filter.TabletType != TTabletTypes::TypeInvalid) {
+        ui64 maxCount = GetMaxCountForTabletType(filter.TabletType);
+        if (maxCount == 0) {
+            return false;
+        }
     }
 
-    if (Hive.BridgeInfo) {
+    if ((checkPile && Hive.BridgeInfo) || filter.BackupPileId) {
         if (!filter.IsAllowedPile(BridgePileId)) {
             return false;
         }
@@ -292,14 +302,15 @@ i32 TNodeInfo::GetPriorityForTablet(const TTabletInfo& tablet, TDataCenterPriori
     return priority;
 }
 
-bool TNodeInfo::IsAbleToRunTablet(const TTabletInfo& tablet, TTabletDebugState* debugState) const {
+TNodeInfo::ETabletFit TNodeInfo::GetTabletFit(const TTabletInfo& tablet, TTabletDebugState* debugState) const {
     if (tablet.IsPresentOnLocal(Local)) {
-        return !(IsOverloaded() && tablet.HasAllowedMetric(EResourceToBalance::ComputeResources));
+        return IsOverloaded() && tablet.HasAllowedMetric(EResourceToBalance::ComputeResources)
+            ? ETabletFit::Rejected : ETabletFit::Fits;
     }
     if (tablet.IsLeader()) {
         const TLeaderTabletInfo& leader = tablet.AsLeader();
         if (leader.IsFollowerPromotableOnNode(Id)) {
-            return true;
+            return ETabletFit::Fits;
         }
     }
 //            const TLeaderTabletInfo& leader = tablet.GetLeader();
@@ -317,7 +328,7 @@ bool TNodeInfo::IsAbleToRunTablet(const TTabletInfo& tablet, TTabletDebugState* 
                 if (debugState) {
                     debugState->NodesWithSomeoneFromOurFamily++;
                 }
-                return false;
+                return ETabletFit::Rejected;
             }
         }
     }
@@ -331,25 +342,9 @@ bool TNodeInfo::IsAbleToRunTablet(const TTabletInfo& tablet, TTabletDebugState* 
                 if (debugState) {
                     debugState->NodesWithoutResources++;
                 }
-                return false;
+                return ETabletFit::Rejected;
             }
         }
-    }
-
-    if (tablet.IsAlive() && IsOverloaded() && tablet.HasAllowedMetric(EResourceToBalance::ComputeResources)) {
-        // we don't move already running tablet to another overloaded node
-        if (debugState) {
-            debugState->NodesWithoutResources++;
-        }
-        return false;
-    }
-
-    if (tablet.IsAlive() && GetNodeUsageForTablet(tablet, false) > Hive.GetMaxNodeUsageToKick()) {
-        // ... or when node is not overloaded yet, but would be
-        if (debugState) {
-            debugState->NodesWithoutResources++;
-        }
-        return false;
     }
 
     TResourceRawValues maximumResources = GetResourceMaximumValues() * Hive.GetResourceOvercommitment();
@@ -360,10 +355,19 @@ bool TNodeInfo::IsAbleToRunTablet(const TTabletInfo& tablet, TTabletDebugState* 
         if (debugState) {
             debugState->NodesWithoutResources++;
         }
-        return false;
+        return ETabletFit::Rejected;
     }
 
-    return true;
+    if (tablet.IsAlive() &&
+        ((IsOverloaded() && tablet.HasAllowedMetric(EResourceToBalance::ComputeResources)) ||
+         GetNodeUsageForTablet(tablet, false) > Hive.GetMaxNodeUsageToKick())) {
+        if (debugState) {
+            debugState->NodesWithoutResources++;
+        }
+        return ETabletFit::FitsAboveMoveThreshold;
+    }
+
+    return ETabletFit::Fits;
 }
 
 ui64 TNodeInfo::GetMaxTabletsScheduled() const {
@@ -390,6 +394,32 @@ ui64 TNodeInfo::GetMaxCountForTabletType(TTabletTypes::EType tabletType) const {
         }
     }
     return maxCount;
+}
+
+void TNodeInfo::SetTabletAvailabilityRestriction(TTabletTypes::EType tabletType, ui64 maxCount) {
+    TabletAvailabilityRestrictions[tabletType] = maxCount;
+    auto it = TabletAvailability.find(tabletType);
+    if (it != TabletAvailability.end()) {
+        it->second.UpdateRestriction(maxCount);
+    }
+}
+
+bool TNodeInfo::ResetTabletAvailabilityRestriction(TTabletTypes::EType tabletType) {
+    auto itRestriction = TabletAvailabilityRestrictions.find(tabletType);
+    auto itAvailability = TabletAvailability.find(tabletType);
+    bool hasRealRestriction = itRestriction != TabletAvailabilityRestrictions.end()
+        && itRestriction->second != MAX_TABLET_COUNT_DEFAULT_VALUE;
+    if (hasRealRestriction || itAvailability == TabletAvailability.end()) {
+        if (itRestriction != TabletAvailabilityRestrictions.end()) {
+            TabletAvailabilityRestrictions.erase(itRestriction);
+        }
+        if (itAvailability != TabletAvailability.end()) {
+            itAvailability->second.RemoveRestriction();
+        }
+        return false;
+    }
+    SetTabletAvailabilityRestriction(tabletType, MAX_TABLET_COUNT_DEFAULT_VALUE);
+    return true;
 }
 
 bool TNodeInfo::IsOverloaded() const {
@@ -443,6 +473,7 @@ void TNodeInfo::SendReconnect(const TActorId& local) {
 }
 
 void TNodeInfo::SetDown(bool down, EHiveEventReason reason, TString details) {
+    const bool becameUp = Down && !down;
     if (Down != down) {
         Hive.RecordNodeEvent(*this, down ? EHiveEventType::Down : EHiveEventType::Up, reason, std::move(details));
     }
@@ -453,6 +484,14 @@ void TNodeInfo::SetDown(bool down, EHiveEventReason reason, TString details) {
     } else {
         Hive.ObjectDistributions.AddNode(*this);
         Hive.ProcessWaitQueue();
+        if (becameUp && Hive.BridgeInfo) {
+            // a pile drain may have been waiting for a node in an allowed pile to move the tablets to; the nodes
+            // of a draining pile are left out, as a pile drain brings its own nodes back up when it ends
+            const auto* pile = Hive.FindPile(BridgePileId);
+            if (!(pile && pile->Drain) && TNodeFilter(Hive).IsAllowedPile(BridgePileId)) {
+                Hive.ProcessPileDrains();
+            }
+        }
     }
 }
 
@@ -483,8 +522,31 @@ void TNodeInfo::SetFreeze(bool freeze, EHiveEventReason reason, TString details)
     }
 }
 
+// Local emits queue capacities in name order. Fall back to the full replacement for
+// unordered or duplicate names so the last occurrence in a report still wins.
+static bool TryUpdateNamedCapacities(THashMap<TString, ui64>& current,
+                                     const NKikimrTabletBase::TMetrics& metrics) {
+    if (current.size() != static_cast<size_t>(metrics.NamedResourcesSize())) {
+        return false;
+    }
+    const TString* previous = nullptr;
+    for (const auto& resource : metrics.GetNamedResources()) {
+        const auto& name = resource.GetName();
+        if (previous && *previous >= name) {
+            return false;
+        }
+        auto it = current.find(name);
+        if (it == current.end()) {
+            return false;
+        }
+        it->second = resource.GetValue();
+        previous = &name;
+    }
+    return true;
+}
+
 void TNodeInfo::UpdateResourceMaximum(const NKikimrTabletBase::TMetrics& metrics) {
-    auto oldNormalizedValues = NormalizeRawValues(ResourceValues, ResourceMaximumValues);
+    const auto previousMaximum = ResourceMaximumValues;
     if (metrics.HasCPU()) {
         std::get<NMetrics::EResource::CPU>(ResourceMaximumValues) = metrics.GetCPU();
     }
@@ -495,13 +557,20 @@ void TNodeInfo::UpdateResourceMaximum(const NKikimrTabletBase::TMetrics& metrics
         std::get<NMetrics::EResource::Network>(ResourceMaximumValues) = metrics.GetNetwork();
     }
     // node reports the complete set of its named resource capacities every time
-    NamedResourceMaximum.clear();
-    for (const auto& resource : metrics.GetNamedResources()) {
-        NamedResourceMaximum[resource.GetName()] = resource.GetValue();
-        Hive.RegisterNamedResource(resource.GetName());
+    if (!TryUpdateNamedCapacities(NamedResourceMaximum, metrics)) {
+        NamedResourceMaximum.clear();
+        for (const auto& resource : metrics.GetNamedResources()) {
+            NamedResourceMaximum[resource.GetName()] = resource.GetValue();
+            Hive.RegisterNamedResource(resource.GetName());
+        }
     }
-    auto normalizedValues = NormalizeRawValues(ResourceValues, ResourceMaximumValues);
-    Hive.UpdateTotalResourceValues(nullptr, nullptr, {}, {}, {}, normalizedValues - oldNormalizedValues);
+    TResourceNormalizedValues delta{};
+    if (previousMaximum != ResourceMaximumValues) {
+        delta = NormalizeRawValues(ResourceValues, ResourceMaximumValues)
+            - NormalizeRawValues(ResourceValues, previousMaximum);
+    }
+    // A report also drives Hive's periodic reaction to resource changes.
+    Hive.UpdateTotalResourceValues(nullptr, nullptr, {}, {}, {}, delta);
 }
 
 double TNodeInfo::GetNodeUsageForTablet(const TTabletInfo& tablet, bool neighbourPenalty, bool includeNamed) const {

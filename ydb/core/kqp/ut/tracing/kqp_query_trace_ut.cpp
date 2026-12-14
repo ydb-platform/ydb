@@ -319,8 +319,11 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
         }
     }
 
-    Y_UNIT_TEST(TableFreeCpuIsIncludedWithoutClientStats) {
-        auto [runtime, server, sender] = CreateServer();
+    Y_UNIT_TEST_TWIN(TableFreeCpuIsIncludedWithoutClientStats, NewRbo) {
+        NKikimrConfig::TAppConfig config;
+        config.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
+        config.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        auto [runtime, server, sender] = CreateServer(1, config);
         auto* uploader = RegisterUploader(runtime);
         for (const auto type : {NKikimrKqp::QUERY_TYPE_SQL_DML, NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY}) {
             ClearUploader(*uploader);
@@ -336,7 +339,7 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
             });
             UNIT_ASSERT_C(execution != uploader->Spans.end(), uploader->PrintTraces());
             UNIT_ASSERT_VALUES_EQUAL(FindAttribute(*execution, "ydb.actor.type")->value().string_value(),
-                type == NKikimrKqp::QUERY_TYPE_SQL_DML ? "TKqpLiteralExecuter" : "DataExecuter");
+                type == NKikimrKqp::QUERY_TYPE_SQL_DML && !NewRbo ? "TKqpLiteralExecuter" : "DataExecuter");
             const auto cpu = FindAttribute(*execution, "ydb.cpu_us")->value().int_value();
             UNIT_ASSERT_C(cpu > 0, execution->DebugString());
             UNIT_ASSERT_VALUES_EQUAL(FindAttribute(*query, "ydb.cpu_us")->value().int_value(), cpu);
@@ -724,7 +727,10 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
     }
 
     Y_UNIT_TEST(CompileTimeLiteralTracePropagation) {
-        NKqp::TKikimrRunner kikimr(ExternalTracingSettings());
+        auto settings = ExternalTracingSettings();
+        // Compile-time Execute plan spans belong to the legacy literal executer.
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
+        NKqp::TKikimrRunner kikimr(settings);
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
         RegisterUploader(runtime);
         auto client = kikimr.GetTableClient();
@@ -737,6 +743,26 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
             {"GrpcRequestProxy", "Explain query", "Compile query", "Execute plan"});
         AssertDescendant(snapshot, "Compile query", "GrpcRequestProxy");
         AssertDescendant(snapshot, "Execute plan", "Compile query");
+    }
+
+    Y_UNIT_TEST(NewRboTableFreeExplainTracePropagation) {
+        auto settings = ExternalTracingSettings();
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        NKqp::TKikimrRunner kikimr(settings);
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        RegisterUploader(runtime);
+        auto client = kikimr.GetTableClient();
+        auto session = client.CreateSession().GetValueSync().GetSession();
+        const TString traceparent = "00-55555555555555555555555555555555-5555555555555555-01";
+        auto result = session.ExplainDataQuery("SELECT 42;",
+            NYdb::NTable::TExplainDataQuerySettings().TraceParent(traceparent)).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        auto snapshot = WaitForExternalTrace(runtime, traceparent,
+            {"GrpcRequestProxy", "Explain query", "Compile query"});
+        AssertDescendant(snapshot, "Compile query", "GrpcRequestProxy");
+        // NewRBO leaves this expression for runtime, so explaining it does not execute a plan.
+        UNIT_ASSERT_C(!FindSpan(snapshot, "Execute plan"), snapshot.PrintTraces());
     }
 
     Y_UNIT_TEST(ParseFailureTrace) {
@@ -850,19 +876,23 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
         AssertSpawn(release);
         AssertLink(release, compile, NKqp::FollowsFromRelation);
 
-        // Conversion errors are returned as status, not thrown out of the compiler.
-        const TString failureTrace = "00-77777777777777777777777777777777-7777777777777777-01";
-        auto failed = client.ExecuteQuery("SELECT Id FROM `/Root/Customers`; SELECT Id FROM `/Root/Orders`;",
+        // The multi-statement policy enables a legacy retry; the failed conversion stays in the trace.
+        const TString fallbackTrace = "00-77777777777777777777777777777777-7777777777777777-01";
+        auto result = client.ExecuteQuery("SELECT Id FROM `/Root/Customers`; SELECT Id FROM `/Root/Orders`;",
             NYdb::NQuery::TTxControl::NoTx(), NYdb::NQuery::TExecuteQuerySettings()
-                .ExecMode(NYdb::NQuery::EExecMode::Explain).TraceParent(failureTrace)).GetValueSync();
-        UNIT_ASSERT(!failed.IsSuccess());
-        const auto failure = WaitForExternalTrace(runtime, failureTrace, {"Compile query", "Convert to new RBO operators"});
-        AssertStatus(failure, "Convert to new RBO operators", NTraceProto::Status::STATUS_CODE_ERROR);
-        AssertStatus(failure, "Compile query", NTraceProto::Status::STATUS_CODE_ERROR);
+                .ExecMode(NYdb::NQuery::EExecMode::Explain).TraceParent(fallbackTrace)).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Fallback due to multiple statements flag");
+        const auto fallback = WaitForExternalTrace(runtime, fallbackTrace, {"Compile query", "Convert to new RBO operators"});
+        AssertStatus(fallback, "Convert to new RBO operators", NTraceProto::Status::STATUS_CODE_ERROR);
+        AssertStatus(fallback, "Compile query", NTraceProto::Status::STATUS_CODE_OK);
     }
 
     Y_UNIT_TEST(IndexMetadataDependencies) {
-        NKqp::TKikimrRunner kikimr(NewRboTracingSettings());
+        auto settings = NewRboTracingSettings();
+        // Index metadata dependencies must be traced through the NewRBO compilation path.
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
+        NKqp::TKikimrRunner kikimr(settings);
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
         RegisterUploader(runtime);
         auto client = kikimr.GetQueryClient();

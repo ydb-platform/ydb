@@ -1,7 +1,7 @@
 #include "kqp_host_impl.h"
 
 #include <ydb/core/formats/arrow/accessor/common/const.h>
-#include <ydb/core/tablet_flat/bloom_filter_defaults.h>
+#include <ydb/core/tablet_flat/base/bloom_filter_defaults.h>
 #include <ydb/core/formats/arrow/serializer/parsing.h>
 #include <ydb/core/formats/arrow/serializer/utils.h>
 #include <ydb/core/grpc_services/table_settings.h>
@@ -12,6 +12,7 @@
 #include <ydb/core/kqp/query_data/kqp_query_data.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/local_indexes/bloom/const.h>
+#include <ydb/core/tx/columnshard/engines/scheme/defaults/common/scalar.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/helper/index_defaults.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/min_max/misc/misc.h>
 #include <ydb/core/ydb_convert/table_description.h>
@@ -21,6 +22,7 @@
 #include <ydb/services/metadata/abstract/kqp_common.h>
 #include <ydb/services/metadata/manager/abstract.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/overloaded.h>
 
 namespace NKikimr::NKqp {
@@ -370,7 +372,9 @@ bool FillCreateTableColumnDesc(NKikimrSchemeOp::TTableDescription& tableDesc, co
         if (cMeta.IsDefaultFromExpression()) {
             auto& generated = *columnDesc.MutableDefaultFromExpression();
             generated.SetExprText(cMeta.DefaultExpression->ExprText);
+            generated.SetExprTextVersion(cMeta.DefaultExpression->ExprTextVersion);
             generated.SetStored(cMeta.DefaultExpression->Stored);
+            generated.SetWritable(cMeta.DefaultExpression->Writable);
             for (const auto& dependency : cMeta.DefaultExpression->Dependencies) {
                 generated.AddDependencyColumnNames(dependency);
             }
@@ -557,9 +561,9 @@ bool FillColumnTableSchema(NKikimrSchemeOp::TColumnTableSchema& schema, const T&
         auto columnIt = metadata.Columns.find(name);
         Y_ENSURE(columnIt != metadata.Columns.end());
 
-        if (columnIt->second.IsDefaultFromLiteral()) {
+        if (columnIt->second.IsDefaultFromLiteral() && !AppData()->FeatureFlags.GetEnableCsDefaultValues()) {
             code = Ydb::StatusIds::BAD_REQUEST;
-            error = TStringBuilder() << "Default values are not supported in column tables";
+            error = TStringBuilder() << "Default values for column tables are disabled";
             return false;
         }
 
@@ -571,7 +575,9 @@ bool FillColumnTableSchema(NKikimrSchemeOp::TColumnTableSchema& schema, const T&
 
         if (columnIt->second.IsDefaultFromExpression()) {
             code = Ydb::StatusIds::BAD_REQUEST;
-            error = TStringBuilder() << "Generated columns are not supported in column tables";
+            error = columnIt->second.DefaultExpression->IsGenerated()
+                ? "Generated columns are not supported in column tables"
+                : "DEFAULT expressions are not supported in column tables";
             return false;
         }
 
@@ -592,6 +598,16 @@ bool FillColumnTableSchema(NKikimrSchemeOp::TColumnTableSchema& schema, const T&
 
         if (!FillAccessor(columnIt->second.Encoding, name, columnDesc, error, code)) {
             return false;
+        }
+        if (columnIt->second.IsDefaultFromLiteral()) {
+            NOlap::TColumnDefaultScalarValue scalar;
+            auto conclusion = scalar.ParseFromTypedValue(columnIt->second.DefaultFromLiteral, columnIt->second.TypeInfo);
+            if (conclusion.IsFail()) {
+                code = Ydb::StatusIds::BAD_REQUEST;
+                error = conclusion.GetErrorMessage();
+                return false;
+            }
+            *columnDesc.MutableDefaultValue() = scalar.SerializeToProto();
         }
     }
 
@@ -1200,6 +1216,9 @@ public:
                             case TIndexDescription::EType::GlobalSyncVectorKMeansTree:
                                 *indexDesc->MutableVectorIndexKmeansTreeDescription()->MutableSettings() = std::get<NKikimrKqp::TVectorIndexKmeansTreeDescription>(index.SpecializedIndexDescription).GetSettings();
                                 break;
+                            case TIndexDescription::EType::GlobalSyncHnsw:
+                                *indexDesc->MutableHnswIndexDescription()->MutableSettings() = std::get<NKikimrKqp::TVectorIndexKmeansTreeDescription>(index.SpecializedIndexDescription).GetSettings();
+                                break;
                             case TIndexDescription::EType::GlobalFulltextPlain:
                             case TIndexDescription::EType::GlobalFulltextRelevance:
                             case TIndexDescription::EType::GlobalFulltextCompact:
@@ -1291,7 +1310,7 @@ public:
         return tablePromise.GetFuture();
     }
 
-    TFuture<TGenericResult> PrepareAlterTable(const TString&, NKikimrKqp::TKqpAlterTableRequest&& req,
+    TFuture<TGenericResult> PrepareAlterTable(const TString& cluster, NKikimrKqp::TKqpAlterTableRequest&& req,
         const TMaybe<TString>&, ui64 flags, NKikimrIndexBuilder::TIndexBuildSettings&& buildSettings)
     {
         YQL_ENSURE(SessionCtx->Query().PreparingQuery);
@@ -1407,10 +1426,22 @@ public:
             return tablePromise.GetFuture();
         }
 
+        TTableId generatedColumnTable;
+        if (AnyOf(req.add_columns(), [](const auto& column) {
+            return column.HasDefaultFromExpression() && !column.GetDefaultFromExpression().GetWritable();
+        })) {
+            const auto& table = *SessionCtx->Tables().GetTable(cluster, req.path()).Metadata;
+            if (!table.SchemaVersion) {
+                return MakeFuture(ResultFromIssues<TGenericResult>(TIssuesIds::KIKIMR_BAD_REQUEST,
+                    "Add a VIRTUAL GENERATED column in a separate query after creating the table.", {}));
+            }
+            generatedColumnTable = TTableId(table.PathId.OwnerId(), table.PathId.TableId(), table.SchemaVersion);
+        }
+
         auto profilesFuture = Gateway->GetTableProfiles();
         auto sessionCtx = SessionCtx;
         profilesFuture.Subscribe(
-            [tablePromise, sessionCtx, alterReq = std::move(req), buildSettings = std::move(buildSettings)](
+            [tablePromise, sessionCtx, generatedColumnTable, alterReq = std::move(req), buildSettings = std::move(buildSettings)](
                 const TFuture<IKqpGateway::TKqpTableProfilesResult> &future) mutable {
                 auto profilesResult = future.GetValue();
                 if (!profilesResult.Success()) {
@@ -1425,8 +1456,6 @@ public:
                 phyTx.SetType(NKqpProto::TKqpPhyTx::TYPE_SCHEME);
 
                 NKikimrSchemeOp::TModifyScheme modifyScheme;
-
-
                 const TPathId invalidPathId;
                 Ydb::StatusIds::StatusCode code;
                 TString error;
@@ -1436,6 +1465,10 @@ public:
                     errResult.SetStatus(NYql::YqlStatusFromYdbStatus(code));
                     tablePromise.SetValue(errResult);
                     return;
+                }
+
+                if (generatedColumnTable.SchemaVersion) {
+                    NSchemeHelpers::SetAlterTableVersionGuard(modifyScheme, generatedColumnTable.PathId, generatedColumnTable.SchemaVersion);
                 }
 
                 if (buildSettings.has_column_build_operation()) {

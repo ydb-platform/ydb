@@ -193,7 +193,12 @@ std::shared_ptr<TKikimrRunner> TStreamingTestFixture::GetKikimrRunner() {
         }
 
         auto& featureFlags = *AppConfig->MutableFeatureFlags();
+        if (!featureFlags.HasEnableSecureScriptExecutions()) {
+            featureFlags.SetEnableSecureScriptExecutions(false);
+        }
+
         featureFlags.SetDisableOldSecretCreation(false);
+        featureFlags.SetDisableOldSecrets(false);
         featureFlags.SetEnableStreamingQueries(true);
         featureFlags.SetEnableSchemaSecrets(true);
 
@@ -355,7 +360,7 @@ std::shared_ptr<NYdb::NTopic::TTopicClient> TStreamingTestFixture::GetTopicClien
         LocalTopicClient = std::make_shared<NYdb::NTopic::TTopicClient>(*GetInternalDriver(), TopicClientSettings);
     }
 
-    if (!TopicClient) {
+    if (!local && !TopicClient) {
         TopicClient = std::make_shared<NYdb::NTopic::TTopicClient>(
             *GetExternalDriver(), NYdb::NTopic::TTopicClientSettings().DiscoveryEndpoint(YDB_ENDPOINT).Database(YDB_DATABASE));
     }
@@ -1243,7 +1248,8 @@ std::vector<TStreamingSysViewTestFixture::TSysViewResult> TStreamingSysViewTestF
         UNIT_ASSERT_VALUES_EQUAL(
             *resultSet.ColumnParser("Path").GetOptionalUtf8(), JoinPath(TVector{ TString{ "/Root" }, TString{ row.Name } }));
         UNIT_ASSERT_VALUES_EQUAL(*resultSet.ColumnParser("Status").GetOptionalUtf8(), row.Status);
-        UNIT_ASSERT_STRING_CONTAINS(*resultSet.ColumnParser("Issues").GetOptionalUtf8(), row.Issues);
+        const auto issues = DeserializeIssues(*resultSet.ColumnParser("Issues").GetOptionalUtf8());
+        UNIT_ASSERT_STRING_CONTAINS(SerializeIssues(IssuesWithoutRboFallback(issues)), row.Issues);
 
         const bool expectExecutions = row.Run && IsIn({ "RUNNING", "COMPLETED", "CANCELLED", "FAILED" }, row.Status);
         if (expectExecutions || row.CheckPlan) {
@@ -1363,10 +1369,12 @@ void TTestTopicLoader::WriteMessages() {
     Schedule(TDuration::Zero(), new TEvents::TEvWakeup());
 }
 
-TTabletKiller::TTabletKiller(ui64 tabletId, TDuration killerInterval)
+TTabletKiller::TTabletKiller(ui64 tabletId, TDuration killerInterval, ui32 restartCount)
     : TabletId(tabletId)
     , KillerInterval(killerInterval)
+    , RemainingRestarts(restartCount)
 {
+    Y_ABORT_UNLESS(RemainingRestarts);
 }
 
 void TTabletKiller::Bootstrap() {
@@ -1374,9 +1382,13 @@ void TTabletKiller::Bootstrap() {
     Schedule(KillerInterval, new TEvents::TEvWakeup());
 }
 
-void TTabletKiller::KillTablet() const {
+void TTabletKiller::KillTablet() {
     RestartTablet(*ActorContext().ActorSystem(), TabletId);
-    Schedule(KillerInterval, new TEvents::TEvWakeup());
+    if (--RemainingRestarts) {
+        Schedule(KillerInterval, new TEvents::TEvWakeup());
+    } else {
+        PassAway();
+    }
 }
 
 void TStreamingTestFixture::WaitForClassifierPropagation(const TString& poolId) {

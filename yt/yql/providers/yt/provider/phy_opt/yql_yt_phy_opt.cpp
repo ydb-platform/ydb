@@ -25,6 +25,7 @@ TYtPhysicalOptProposalTransformer::TYtPhysicalOptProposalTransformer(TYtState::T
     AddHandler(0, &TCoMux::Match, HNDL(Mux));
     AddHandler(0, &TYtCreateTable::Match, HNDL(Create));
     AddHandler(0, &TYtWriteTable::Match, HNDL(Write));
+    AddHandler(0, &TYtAlterTable::Match, HNDL(Alter));
     if (!State_->Configuration->_EnableYtDqProcessWriteConstraints.Get().GetOrElse(DEFAULT_ENABLE_DQ_WRITE_CONSTRAINTS)) {
         AddHandler(0, &TYtWriteTable::Match, HNDL(DqWrite));
     }
@@ -85,6 +86,9 @@ TYtPhysicalOptProposalTransformer::TYtPhysicalOptProposalTransformer(TYtState::T
     AddHandler(1, Names({TYtMapReduce::CallableName(), TYtReduce::CallableName()}), HNDL(MultiReduceFieldsSubset));
     AddHandler(1, Names({TYtMap::CallableName(), TYtMapReduce::CallableName()}), HNDL(WeakFields));
     AddHandler(1, &TYtTransientOpBase::Match, HNDL(BypassMerge));
+    if (State_->Configuration->BypassIdentityMapWithSysColumns.Get().GetOrElse(DEFAULT_BYPASS_IDENTITY_MAP_WITH_SYS_COLUMNS)) {
+        AddHandler(1, Names({TYtMap::CallableName(), TYtMapReduce::CallableName(), TYtReduce::CallableName(), TYtEquiJoin::CallableName()}), HNDL(BypassIdentityMapWithSysColumns));
+    }
     AddHandler(1, &TYtPublish::Match, HNDL(BypassMergeBeforePublish));
     AddHandler(1, &TYtPublish::Match, HNDL(BypassPersistBeforePublish));
     AddHandler(1, &TCoRight::Match, HNDL(ReadWithSettings));

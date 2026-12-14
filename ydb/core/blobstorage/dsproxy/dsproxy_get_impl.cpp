@@ -70,9 +70,10 @@ void TGetImpl::PrepareReply(NKikimrProto::EReplyStatus status, TString errorReas
                     blobState.WholeSituation == TBlobState::ESituation::Absent))
                 : std::nullopt;
 
-            // fill in keep/doNotKeep flags
-            const auto it = BlobFlags.find(query.Id);
-            std::tie(outResponse.Keep, outResponse.DoNotKeep) = it != BlobFlags.end() ? it->second : std::make_tuple(false, false);
+            if (const auto it = BlobFlags.find(query.Id); it != BlobFlags.end()) {
+                const auto& [keep, doNotKeep] = it->second;
+                outResponse.MergeKeepFlags(keep, doNotKeep);
+            }
 
             if (blobState.WholeSituation == TBlobState::ESituation::Absent) {
                 bool okay = true;
@@ -83,7 +84,7 @@ void TGetImpl::PrepareReply(NKikimrProto::EReplyStatus status, TString errorReas
 
                     for (ui32 idxInSubgroup = 0; idxInSubgroup < blobState.Disks.size(); ++idxInSubgroup) {
                         const auto& disk = blobState.Disks[idxInSubgroup];
-                        if (Info->IsFailRealmExcluded(Info->GetVDiskId(disk.OrderNumber).FailRealm)) {
+                        if (!Info->IsFailRealmReadable(Info->GetVDiskId(disk.OrderNumber).FailRealm)) {
                             continue;
                         }
                         for (ui32 partIdx = 0; partIdx < disk.DiskParts.size(); ++partIdx) {
@@ -124,10 +125,7 @@ void TGetImpl::PrepareReply(NKikimrProto::EReplyStatus status, TString errorReas
                     }
 
                     const TBlobStorageGroupInfo::TSubgroupVDisks zero(&Info->GetTopology());
-                    const auto mirror3dcChecker = TMirror3dcWriteQuorumChecker::TryCreate(*Info, query.Id.Hash());
-                    const auto state = mirror3dcChecker
-                        ? mirror3dcChecker->GetBlobState(possiblyPresent, zero)
-                        : Info->GetQuorumChecker().GetBlobState(possiblyPresent, zero);
+                    const auto state = Info->GetBlobState(query.Id.Hash(), possiblyPresent, zero);
                     const bool canBeRestored = state != TBlobStorageGroupInfo::EBS_UNRECOVERABLE_FRAGMENTARY;
                     if (canBeRestored) {
                         okay = false; // there is a slight chance that we can restore that blob
@@ -351,6 +349,9 @@ EStrategyOutcome TGetImpl::RunBoldStrategy(TLogContext &logCtx) {
 }
 
 EStrategyOutcome TGetImpl::RunMirror3dcStrategy(TLogContext &logCtx) {
+    if (!PhantomCheck && FailedReadDisks && !Info->CheckFailureModelForGroup(FailedReadDisks)) {
+        return EStrategyOutcome::Error("Mirror-3-dc read exceeds the group failure model");
+    }
     return Blackboard.RunStrategy(logCtx,
         TMirror3dcGetStrategy(NodeLayout, PhantomCheck, MustRestoreFirst, false), AccelerationParams);
 }

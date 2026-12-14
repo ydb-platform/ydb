@@ -1,4 +1,5 @@
-#include "blobstorage_groupinfo_mirror3dc_write_quorum.h"
+#include "blobstorage_groupinfo_partlayout.h"
+#include "blobstorage_groupinfo_sets.h"
 
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -18,19 +19,19 @@ TBlobStorageGroupInfo MakeInfo(const TMirror3dcGroupState& states) {
         TBlobStorageGroupType::ErasureMirror3dc, 3, 4, 1), std::move(dynamic), "");
 }
 
-std::optional<TMirror3dcWriteQuorumChecker> TryCreateChecker(const TBlobStorageGroupInfo& info, ui32 hash) {
-    return TMirror3dcWriteQuorumChecker::TryCreate(info, hash);
+std::optional<TBlobStorageGroupInfo::TBlobQuorum> TryCreateChecker(const TBlobStorageGroupInfo& info, ui32 hash) {
+    return info.TryPrepareBlobQuorum(hash);
 }
 
-std::optional<TMirror3dcWriteQuorumChecker> TryCreateChecker(const TMirror3dcFailRealmStates& roles,
+std::optional<TBlobStorageGroupInfo::TBlobQuorum> TryCreateChecker(const TMirror3dcFailRealmStates& roles,
         EMirror3dcGroupState state, EMirror3dcLayout write, EMirror3dcLayout ensured) {
-    return TMirror3dcWriteQuorumChecker::TryCreate(roles, state, write, ensured);
+    return TBlobStorageGroupInfo::TBlobQuorum::TryCreate(roles, state, write, ensured);
 }
 
-std::optional<TMirror3dcWriteQuorumChecker> TryCreateChecker(const TMirror3dcGroupState& states, EMirror3dcLayout write, EMirror3dcLayout ensured) {
+std::optional<TBlobStorageGroupInfo::TBlobQuorum> TryCreateChecker(const TMirror3dcGroupState& states, EMirror3dcLayout write, EMirror3dcLayout ensured) {
     TBlobStorageGroupInfo info = MakeInfo(states);
     EMirror3dcGroupState state = info.GetMirror3dcState().State;
-    return TMirror3dcWriteQuorumChecker::TryCreate(
+    return TBlobStorageGroupInfo::TBlobQuorum::TryCreate(
         {info.GetFailRealmState(0), info.GetFailRealmState(1), info.GetFailRealmState(2)}, state, write, ensured);
 }
 
@@ -42,7 +43,7 @@ void CheckCase(const TMirror3dcGroupState& states, const TCopies& copies, bool e
         for (ui32 hash = 0; hash < 3; ++hash) {
             TBlobStorageGroupInfo::TVDiskIds subgroup;
             info.PickSubgroup(hash, &subgroup, nullptr);
-            std::optional<TMirror3dcWriteQuorumChecker> checker = layout
+            std::optional<TBlobStorageGroupInfo::TBlobQuorum> checker = layout
                 ? TryCreateChecker(TMirror3dcFailRealmStates{
                     info.GetFailRealmState(subgroup[0].FailRealm),
                     info.GetFailRealmState(subgroup[1].FailRealm),
@@ -60,7 +61,7 @@ void CheckCase(const TMirror3dcGroupState& states, const TCopies& copies, bool e
                 }
             }
             UNIT_ASSERT_VALUES_EQUAL(checker->CheckQuorumForSubgroup(disks), expected);
-            UNIT_ASSERT_VALUES_EQUAL(checker->CheckQuorumForLayout(parts), expected);
+            UNIT_ASSERT_VALUES_EQUAL(checker->CheckWriteQuorumForLayout(parts), expected);
         }
     } while (std::next_permutation(permutation.begin(), permutation.end()));
 }
@@ -77,7 +78,7 @@ void CheckBlobStateCase(const TMirror3dcGroupState& states, const TCopies& copie
             TBlobStorageGroupInfo::TVDiskIds subgroup;
             info.PickSubgroup(hash, &subgroup, nullptr);
             TMirror3dcGroupLayouts layouts = *GetMirror3dcGroupLayouts(states.State);
-            std::optional<TMirror3dcWriteQuorumChecker> checker = ensured
+            std::optional<TBlobStorageGroupInfo::TBlobQuorum> checker = ensured
                 ? TryCreateChecker(TMirror3dcFailRealmStates{
                     info.GetFailRealmState(subgroup[0].FailRealm),
                     info.GetFailRealmState(subgroup[1].FailRealm),
@@ -114,7 +115,7 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
             const TBlobStorageGroupInfo info = MakeInfo(states);
             const TBlobStorageGroupInfo::TTopology& topology = info.GetTopology();
             TGroupVDisks synced(&topology);
-            UNIT_ASSERT(!TMirror3dcWriteQuorumChecker::CheckQuorumForFullSync(info, synced));
+            UNIT_ASSERT(!info.CheckQuorumForConfiguredGroup(synced));
             // Replies from R and X cannot replace the surviving normal source.
             for (ui32 disk = 0; disk < info.GetTotalVDisksNum(); ++disk) {
                 const TVDiskID vdiskId = info.GetVDiskId(disk);
@@ -122,13 +123,13 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
                     synced |= TGroupVDisks(&topology, vdiskId);
                 }
             }
-            UNIT_ASSERT(!TMirror3dcWriteQuorumChecker::CheckQuorumForFullSync(info, synced));
+            UNIT_ASSERT(!info.CheckQuorumForConfiguredGroup(synced));
             const TVector<TBlobStorageGroupInfo::TFailDomain>& domains = topology.FailRealms[sourceRealm].FailDomains;
             for (ui32 domain = 0; domain < domains.size(); ++domain) {
                 for (const TBlobStorageGroupInfo::TVDiskInfo& disk : domains[domain].VDisks) {
                     synced |= TGroupVDisks(&topology, info.GetVDiskId(disk.OrderNumber));
                 }
-                UNIT_ASSERT_VALUES_EQUAL(TMirror3dcWriteQuorumChecker::CheckQuorumForFullSync(info, synced),
+                UNIT_ASSERT_VALUES_EQUAL(info.CheckQuorumForConfiguredGroup(synced),
                     domain + 1 == domains.size());
             }
         }
@@ -137,8 +138,8 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
     Y_UNIT_TEST(OsirisRestoresDurabilityInsteadOfWriteQuorum) {
 
         const TBlobStorageGroupType type(TBlobStorageGroupType::ErasureMirror3dc);
-        std::optional<TMirror3dcWriteQuorumChecker> checker = TryCreateChecker(
-            {NKikimrBlobStorage::TGroupState::DC_RECOVERY, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::RECOVERING}},
+        std::optional<TBlobStorageGroupInfo::TBlobQuorum> checker = TryCreateChecker(
+            {NKikimrBlobStorage::TGroupState::DC_RECOVERY_INV1, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::RECOVERING}},
             EMirror3dcLayout::LAYOUT_111_22, EMirror3dcLayout::LAYOUT_111_22);
         UNIT_ASSERT(checker);
         TSubgroupPartLayout parts;
@@ -152,7 +153,7 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
         UNIT_ASSERT_VALUES_EQUAL(checker->GetPartsToResurrect(parts, 5), 0);
 
         checker = TryCreateChecker(
-            {NKikimrBlobStorage::TGroupState::DC_FAILURE_INV1_PENDING, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::EXCLUDED}},
+            {NKikimrBlobStorage::TGroupState::DC_FAILURE_INV1, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::EXCLUDED}},
             EMirror3dcLayout::LAYOUT_22, EMirror3dcLayout::LAYOUT_11_2);
         TSubgroupPartLayout degraded;
         degraded.AddItem(0, 0, type);
@@ -165,7 +166,7 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
     Y_UNIT_TEST(TwoCopyDurabilityReplicatesBothIncludedRealms) {
         TBlobStorageGroupInfo info = MakeInfo({NKikimrBlobStorage::TGroupState::DC_FAILURE_INV2_PENDING,
             {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::EXCLUDED}});
-        std::optional<TMirror3dcWriteQuorumChecker> checker = TryCreateChecker(info, 0);
+        std::optional<TBlobStorageGroupInfo::TBlobQuorum> checker = TryCreateChecker(info, 0);
         UNIT_ASSERT(checker);
         TBlobStorageGroupInfo::TVDiskIds subgroup;
         info.PickSubgroup(0, &subgroup, nullptr);
@@ -182,12 +183,13 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
     }
 
     Y_UNIT_TEST(DurabilityLimitsTargetDiskIndexWithinRealm) {
-        for (EMirror3dcGroupState state : {NKikimrBlobStorage::TGroupState::DC_FAILURE_INV1_PENDING, NKikimrBlobStorage::TGroupState::DC_FAILURE_INV2_PENDING}) {
-            const ui32 requiredCopies = state == NKikimrBlobStorage::TGroupState::DC_FAILURE_INV1_PENDING ? 1 : 2;
+        for (EMirror3dcGroupState state : {NKikimrBlobStorage::TGroupState::DC_FAILURE, NKikimrBlobStorage::TGroupState::DC_FAILURE_INV2_PENDING}) {
+            const bool pendingRealm = state == NKikimrBlobStorage::TGroupState::DC_FAILURE;
+            const ui32 requiredCopies = pendingRealm ? 1 : 2;
             TBlobStorageGroupInfo info = MakeInfo({state,
-                {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::EXCLUDED}});
+                {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, pendingRealm ? TDataCenterState::LEAVING : TDataCenterState::EXCLUDED}});
             for (ui32 hash = 0; hash < 3; ++hash) {
-                std::optional<TMirror3dcWriteQuorumChecker> checker = TryCreateChecker(info, hash);
+                std::optional<TBlobStorageGroupInfo::TBlobQuorum> checker = TryCreateChecker(info, hash);
                 UNIT_ASSERT(checker);
                 TBlobStorageGroupInfo::TVDiskIds subgroup;
                 info.PickSubgroup(hash, &subgroup, nullptr);
@@ -212,9 +214,9 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
     Y_UNIT_TEST(OsirisRequiresAnActiveSourceAndUsesRecoveringRealmWhenNeeded) {
 
         const TBlobStorageGroupType type(TBlobStorageGroupType::ErasureMirror3dc);
-        const std::optional<TMirror3dcWriteQuorumChecker> checker = TryCreateChecker(
-            {NKikimrBlobStorage::TGroupState::DC_SOLO_RECOVERY, {TDataCenterState::INCLUDED, TDataCenterState::RECOVERING, TDataCenterState::EXCLUDED}},
-            EMirror3dcLayout::LAYOUT_22, EMirror3dcLayout::LAYOUT_0);
+        const std::optional<TBlobStorageGroupInfo::TBlobQuorum> checker = TryCreateChecker(
+            {NKikimrBlobStorage::TGroupState::DC_SOLO_RECOVERY_INV1_PENDING, {TDataCenterState::INCLUDED, TDataCenterState::RECOVERING, TDataCenterState::EXCLUDED}},
+            EMirror3dcLayout::LAYOUT_22, EMirror3dcLayout::LAYOUT_1);
         UNIT_ASSERT(checker);
         TSubgroupPartLayout parts;
         UNIT_ASSERT_VALUES_EQUAL(checker->GetPartsToResurrect(parts, 0), 0);
@@ -227,27 +229,25 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
         UNIT_ASSERT_VALUES_EQUAL(checker->GetPartsToResurrect(parts, 4), 0);
     }
     Y_UNIT_TEST(OneCopyDurabilityStillReplicatesRecoveringRealm) {
-        for (const auto state : {NKikimrBlobStorage::TGroupState::DC_SOLO_RECOVERY,
-                NKikimrBlobStorage::TGroupState::DC_SOLO_RECOVERY_INV1_PENDING}) {
-            TBlobStorageGroupInfo info = MakeInfo({state, {TDataCenterState::INCLUDED, TDataCenterState::RECOVERING, TDataCenterState::EXCLUDED}});
-            std::optional<TMirror3dcWriteQuorumChecker> checker = TryCreateChecker(info, 0);
-            UNIT_ASSERT(checker);
-            TBlobStorageGroupInfo::TVDiskIds subgroup;
-            info.PickSubgroup(0, &subgroup, nullptr);
-            TSubgroupPartLayout parts;
-            ui32 recoveringPart = 3;
-            for (ui32 part = 0; part < 3; ++part) {
-                if (subgroup[part].FailRealm == 0) {
-                    parts.AddItem(part, part, info.Type);
-                } else if (subgroup[part].FailRealm == 1) {
-                    recoveringPart = part;
-                }
+        const auto state = NKikimrBlobStorage::TGroupState::DC_SOLO_RECOVERY_INV1_PENDING;
+        TBlobStorageGroupInfo info = MakeInfo({state, {TDataCenterState::INCLUDED, TDataCenterState::RECOVERING, TDataCenterState::EXCLUDED}});
+        std::optional<TBlobStorageGroupInfo::TBlobQuorum> checker = TryCreateChecker(info, 0);
+        UNIT_ASSERT(checker);
+        TBlobStorageGroupInfo::TVDiskIds subgroup;
+        info.PickSubgroup(0, &subgroup, nullptr);
+        TSubgroupPartLayout parts;
+        ui32 recoveringPart = 3;
+        for (ui32 part = 0; part < 3; ++part) {
+            if (subgroup[part].FailRealm == 0) {
+                parts.AddItem(part, part, info.Type);
+            } else if (subgroup[part].FailRealm == 1) {
+                recoveringPart = part;
             }
-            UNIT_ASSERT(recoveringPart < 3);
-            UNIT_ASSERT_VALUES_EQUAL(checker->GetPartsToResurrect(parts, recoveringPart), 1u << recoveringPart);
-            parts.AddItem(recoveringPart, recoveringPart, info.Type);
-            UNIT_ASSERT_VALUES_EQUAL(checker->GetPartsToResurrect(parts, recoveringPart + 3), 0);
         }
+        UNIT_ASSERT(recoveringPart < 3);
+        UNIT_ASSERT_VALUES_EQUAL(checker->GetPartsToResurrect(parts, recoveringPart), 1u << recoveringPart);
+        parts.AddItem(recoveringPart, recoveringPart, info.Type);
+        UNIT_ASSERT_VALUES_EQUAL(checker->GetPartsToResurrect(parts, recoveringPart + 3), 0);
     }
 
     Y_UNIT_TEST(PrimaryStateSelectsPolicyForIdenticalRealmTuple) {
@@ -276,14 +276,99 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
         UNIT_ASSERT(soloChecker->GetBlobState({}, uncertain) == TBlobStorageGroupInfo::EBS_DISINTEGRATED);
     }
 
+    Y_UNIT_TEST(GroupQuorumsMatchRfc192ForEveryDiskSet) {
+        using TState = NKikimrBlobStorage::TGroupState;
+        struct TCase {
+            EMirror3dcGroupState State;
+            TVector<TCopies> MinimalQuorums;
+        };
+        const TCase cases[] = {
+            {TState::NORMAL, {{3, 2, 0}, {3, 0, 2}, {2, 3, 0}, {2, 0, 3}, {0, 3, 2}, {0, 2, 3}}},
+            {TState::DC_FAILURE, {{3, 2, 0}, {2, 3, 0}, {2, 2, 3}}},
+            {TState::DC_FAILURE_INV1, {{3, 2, 0}, {2, 3, 0}}},
+            {TState::DC_FAILURE_INV2_PENDING, {{3, 2, 0}, {2, 3, 0}}},
+            {TState::DC_FAILURE_INV2, {{2, 2, 0}}},
+            {TState::DC_RECOVERY_INV1, {{3, 2, 0}, {2, 3, 0}}},
+            {TState::DC_SOLO_INV1, {{3, 0, 0}}},
+            {TState::DC_SOLO_INV2_PENDING, {{3, 0, 0}}},
+            {TState::DC_SOLO_INV2, {{2, 0, 0}}},
+            {TState::DC_SOLO_RECOVERY_INV1_PENDING, {{3, 0, 0}}},
+            {TState::DC_SOLO_RECOVERY_INV1, {{3, 2, 0}}},
+            {TState::DC_SOLO_RECOVERY_INV2_PENDING, {{2, 0, 0}}},
+            {TState::DC_SOLO_RECOVERY_INV2, {{2, 2, 0}}},
+        };
+        for (const TCase& test : cases) {
+            TMirror3dcFailRealmStates roles = *GetMirror3dcRealmStates(test.State);
+            std::array<ui32, 3> permutation{0, 1, 2};
+            do {
+                TBlobStorageGroupInfo::TDynamicInfo dynamic(TGroupId::Zero(), 1);
+                dynamic.Mirror3dcState = {test.State, {roles[permutation[0]], roles[permutation[1]], roles[permutation[2]]}};
+                TBlobStorageGroupInfo info(TBlobStorageGroupInfo::TTopology(
+                    TBlobStorageGroupType::ErasureMirror3dc, 3, 3, 1), std::move(dynamic), "");
+                for (ui32 mask = 0; mask < (1u << 9); ++mask) {
+                    auto available = TBlobStorageGroupInfo::TGroupVDisks::CreateFromMask(&info.GetTopology(), mask);
+                    TCopies counts{};
+                    for (ui32 disk = 0; disk < 9; ++disk) {
+                        counts[permutation[info.GetVDiskId(disk).FailRealm]] += available[disk];
+                    }
+                    bool expected = std::any_of(test.MinimalQuorums.begin(), test.MinimalQuorums.end(), [&](const TCopies& minimum) {
+                        return counts[0] >= minimum[0] && counts[1] >= minimum[1] && counts[2] >= minimum[2];
+                    });
+                    UNIT_ASSERT_VALUES_EQUAL_C(info.CheckFailureModelForGroup(~available),
+                        expected, "state# " << ui32(test.State) << " available# " << mask);
+                    UNIT_ASSERT_VALUES_EQUAL_C(info.CheckQuorumForGroup(available),
+                        expected, "state# " << ui32(test.State) << " available# " << mask);
+                }
+            } while (std::next_permutation(permutation.begin(), permutation.end()));
+        }
+    }
+
     Y_UNIT_TEST(NormalGroupFailuresMatchLegacy) {
         TBlobStorageGroupInfo info = MakeInfo({NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::INCLUDED}});
-        const auto& legacy = info.GetTopology().GetQuorumChecker();
         for (ui32 mask = 0; mask < (1u << info.GetTotalVDisksNum()); ++mask) {
             const auto failed = TBlobStorageGroupInfo::TGroupVDisks::CreateFromMask(&info.GetTopology(), mask);
-            UNIT_ASSERT_VALUES_EQUAL(TMirror3dcWriteQuorumChecker::CheckFailModelForGroup(info, failed),
-                legacy.CheckFailModelForGroup(failed));
+            UNIT_ASSERT_VALUES_EQUAL(info.CheckFailureModelForGroup(failed),
+                TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(failed));
         }
+    }
+
+    Y_UNIT_TEST(UncertainDisksCanHideEnsuredLayoutInTargetRealms) {
+        using G = NKikimrBlobStorage::TGroupState;
+        using DC = NKikimrBlobStorage::TDataCenterState;
+
+        const TBlobStorageGroupInfo info(TBlobStorageGroupType::ErasureMirror3dc, 2, 3, 3);
+        const auto* top = &info.GetTopology();
+        TBlobStorageGroupInfo::TGroupVDisks uncertain(top);
+
+        const TMirror3dcGroupConfiguration solo{G::DC_SOLO_INV1, {DC::EXCLUDED, DC::EXCLUDED, DC::INCLUDED}};
+        uncertain += {top, TVDiskIdShort(0, 0, 0)};
+        uncertain += {top, TVDiskIdShort(1, 1, 0)};
+        UNIT_ASSERT(!TBlobStorageGroupInfo::CanHideMirror3dcEnsuredLayout(solo, uncertain));
+        uncertain += {top, TVDiskIdShort(2, 0, 0)};
+        UNIT_ASSERT(TBlobStorageGroupInfo::CanHideMirror3dcEnsuredLayout(solo, uncertain));
+
+        const TMirror3dcGroupConfiguration soloInv2{G::DC_SOLO_INV2, solo.Realms};
+        uncertain += {top, TVDiskIdShort(2, 0, 1)}; // Another VDisk in the same fail domain.
+        UNIT_ASSERT(!TBlobStorageGroupInfo::CanHideMirror3dcEnsuredLayout(soloInv2, uncertain));
+        uncertain += {top, TVDiskIdShort(2, 1, 0)};
+        UNIT_ASSERT(TBlobStorageGroupInfo::CanHideMirror3dcEnsuredLayout(soloInv2, uncertain));
+    }
+
+    Y_UNIT_TEST(UncertainDisksNeedOnlyFitTheTargetReadLayout) {
+        using G = NKikimrBlobStorage::TGroupState;
+        using DC = NKikimrBlobStorage::TDataCenterState;
+
+        const TMirror3dcGroupConfiguration target{G::DC_FAILURE_INV1, {DC::INCLUDED, DC::EXCLUDED, DC::INCLUDED}};
+        const auto info = MakeInfo({target.State, target.Realms});
+        const auto* top = &info.GetTopology();
+        TBlobStorageGroupInfo::TGroupVDisks uncertain(top);
+        uncertain += {top, TVDiskIdShort(0, 0, 0)};
+        uncertain += {top, TVDiskIdShort(0, 1, 0)};
+        uncertain += {top, TVDiskIdShort(1, 2, 0)};
+        UNIT_ASSERT(!info.CheckFailureModelForGroup(uncertain)); // Only one available position in realm 0 of some subgroups.
+        UNIT_ASSERT(!TBlobStorageGroupInfo::CanHideMirror3dcEnsuredLayout(target, uncertain));
+        uncertain += {top, TVDiskIdShort(2, 0, 0)};
+        UNIT_ASSERT(TBlobStorageGroupInfo::CanHideMirror3dcEnsuredLayout(target, uncertain)); // E = 1+1 in realms 0 and 2.
     }
 
     Y_UNIT_TEST(GroupFailuresUseEnsuredRealmRoles) {
@@ -313,7 +398,7 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
                         failed += TBlobStorageGroupInfo::TGroupVDisks(&info.GetTopology(), id);
                     }
                 }
-                UNIT_ASSERT_VALUES_EQUAL(TMirror3dcWriteQuorumChecker::CheckFailModelForGroup(info, failed),
+                UNIT_ASSERT_VALUES_EQUAL(info.CheckFailureModelForGroup(failed),
                     test.Expected);
             } while (std::next_permutation(permutation.begin(), permutation.end()));
         }
@@ -321,16 +406,13 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
 
     Y_UNIT_TEST(NormalMatchesLegacyQuorum) {
         TBlobStorageGroupInfo info = MakeInfo({NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::INCLUDED}});
-        // MakeInfo explicitly uses ErasureMirror3dc. Take its topology checker directly,
-        // independently of any generation-aware checker selection in GroupInfo.
-        const TBlobStorageGroupInfo::IQuorumChecker& legacyMirror3dc = info.GetTopology().GetQuorumChecker();
-        std::optional<TMirror3dcWriteQuorumChecker> checker = TryCreateChecker(info, 0);
+        std::optional<TBlobStorageGroupInfo::TBlobQuorum> checker = TryCreateChecker(info, 0);
         UNIT_ASSERT(checker);
         // Only 512 reply masks; no multi-status Cartesian product.
         for (ui32 mask = 0; mask < (1u << 9); ++mask) {
             const auto disks = TBlobStorageGroupInfo::TSubgroupVDisks::CreateFromMask(&info.GetTopology(), mask);
             UNIT_ASSERT_VALUES_EQUAL(checker->CheckQuorumForSubgroup(disks),
-                legacyMirror3dc.CheckQuorumForSubgroup(disks));
+                TBlobStorageGroupInfo::CheckGeometryQuorumForSubgroup(disks));
         }
     }
 
@@ -338,11 +420,9 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
         // NORMAL is I/I/I: W = 1+1+1 OR 2+2, as in ordinary mirror-3-dc.
         const TMirror3dcGroupState states = {NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::INCLUDED}};
         TBlobStorageGroupInfo info = MakeInfo(states);
-        // Compare with the ordinary ErasureMirror3dc topology checker, not GroupInfo's default.
-        const TBlobStorageGroupInfo::IQuorumChecker& legacyMirror3dc = info.GetTopology().GetQuorumChecker();
         const TBlobStorageGroupInfo::TSubgroupVDisks noFailures(&info.GetTopology());
         for (ui32 hash = 0; hash < 3; ++hash) {
-            std::optional<TMirror3dcWriteQuorumChecker> checker = TryCreateChecker(info, hash);
+            std::optional<TBlobStorageGroupInfo::TBlobQuorum> checker = TryCreateChecker(info, hash);
             UNIT_ASSERT(checker);
             // Every subset of the nine valid part placements, including empty and full.
             for (ui32 mask = 0; mask < (1u << 9); ++mask) {
@@ -353,12 +433,12 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
                         parts.AddItem(disk, disk % 3, info.Type);
                     }
                 }
-                UNIT_ASSERT(checker->GetBlobState(parts, noFailures) == legacyMirror3dc.GetBlobState(parts, noFailures));
-                const bool expected = legacyMirror3dc.CheckQuorumForSubgroup(disks);
+                UNIT_ASSERT(checker->GetBlobState(parts, noFailures) == TBlobStorageGroupInfo::GetGeometryBlobState(parts, noFailures));
+                const bool expected = TBlobStorageGroupInfo::CheckGeometryQuorumForSubgroup(disks);
                 UNIT_ASSERT_VALUES_EQUAL(checker->CheckQuorumForSubgroup(disks), expected);
                 UNIT_ASSERT_VALUES_EQUAL(checker->CheckQuorumForLayout(parts), expected);
                 UNIT_ASSERT_VALUES_EQUAL(checker->CheckQuorumForLayout(parts),
-                    legacyMirror3dc.GetBlobState(parts, noFailures) == TBlobStorageGroupInfo::EBS_FULL);
+                    TBlobStorageGroupInfo::GetGeometryBlobState(parts, noFailures) == TBlobStorageGroupInfo::EBS_FULL);
             }
         }
     }
@@ -372,9 +452,8 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
         }};
         const TMirror3dcGroupState states = {NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::INCLUDED}};
         TBlobStorageGroupInfo info = MakeInfo(states);
-        const TBlobStorageGroupInfo::IQuorumChecker& legacy = info.GetTopology().GetQuorumChecker();
         for (ui32 hash = 0; hash < 3; ++hash) {
-            std::optional<TMirror3dcWriteQuorumChecker> checker = TryCreateChecker(info, hash);
+            std::optional<TBlobStorageGroupInfo::TBlobQuorum> checker = TryCreateChecker(info, hash);
             UNIT_ASSERT(checker);
             ui32 matching = 0;
             for (const auto& a : replies) {
@@ -395,12 +474,12 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
                             }
                         }
                         const auto actual = checker->GetBlobState(parts, failed);
-                        const auto old = legacy.GetBlobState(parts, failed);
+                        const auto old = TBlobStorageGroupInfo::GetGeometryBlobState(parts, failed);
                         // W = 1+1+1 OR 2+2: both positive and still-attainable quorums match.
                         UNIT_ASSERT_VALUES_EQUAL(checker->CheckQuorumForSubgroup(present),
-                            legacy.CheckQuorumForSubgroup(present));
+                            TBlobStorageGroupInfo::CheckGeometryQuorumForSubgroup(present));
                         UNIT_ASSERT_VALUES_EQUAL(checker->CheckQuorumForSubgroup(~failed),
-                            legacy.CheckQuorumForSubgroup(~failed));
+                            TBlobStorageGroupInfo::CheckGeometryQuorumForSubgroup(~failed));
                         UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(actual), static_cast<ui32>(old));
                         ++matching;
                     }
@@ -412,8 +491,7 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
 
     Y_UNIT_TEST(NormalMisplacedPartsDifferFromLegacyFull) {
         TBlobStorageGroupInfo info = MakeInfo({NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::INCLUDED}});
-        const TBlobStorageGroupInfo::IQuorumChecker& legacy = info.GetTopology().GetQuorumChecker();
-        std::optional<TMirror3dcWriteQuorumChecker> checker = TryCreateChecker(info, 0);
+        std::optional<TBlobStorageGroupInfo::TBlobQuorum> checker = TryCreateChecker(info, 0);
         UNIT_ASSERT(checker);
         TSubgroupPartLayout parts;
         for (ui32 disk = 0; disk < 3; ++disk) {
@@ -421,16 +499,11 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
         }
         const TBlobStorageGroupInfo::TSubgroupVDisks noFailures(&info.GetTopology());
         // Legacy sees 1+1+1 involved disks; W here counts only correctly placed parts.
-        UNIT_ASSERT(legacy.GetBlobState(parts, noFailures) == TBlobStorageGroupInfo::EBS_FULL);
+        UNIT_ASSERT(TBlobStorageGroupInfo::GetGeometryBlobState(parts, noFailures) == TBlobStorageGroupInfo::EBS_FULL);
         UNIT_ASSERT(checker->GetBlobState(parts, noFailures) == TBlobStorageGroupInfo::EBS_RECOVERABLE_FRAGMENTARY);
     }
 
     Y_UNIT_TEST(BlobCompletenessUsesWriteInsteadOfEnsured) {
-        // W = 2+2, E = 1+1 OR 2: meeting either minimum guarantee is not enough for FULL.
-        CheckBlobStateCase({NKikimrBlobStorage::TGroupState::DC_FAILURE, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::EXCLUDED}}, {1, 1, 0}, {}, TBlobStorageGroupInfo::EBS_RECOVERABLE_FRAGMENTARY);
-        CheckBlobStateCase({NKikimrBlobStorage::TGroupState::DC_FAILURE, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::EXCLUDED}}, {2, 0, 0}, {}, TBlobStorageGroupInfo::EBS_RECOVERABLE_FRAGMENTARY);
-        CheckBlobStateCase({NKikimrBlobStorage::TGroupState::DC_FAILURE, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::EXCLUDED}}, {1, 0, 0}, {}, TBlobStorageGroupInfo::EBS_RECOVERABLE_FRAGMENTARY);
-        CheckBlobStateCase({NKikimrBlobStorage::TGroupState::DC_FAILURE, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::EXCLUDED}}, {2, 2, 0}, {}, TBlobStorageGroupInfo::EBS_FULL);
         // W = 2+2, E = 1+1: FULL still requires two copies in both I realms.
         CheckBlobStateCase({NKikimrBlobStorage::TGroupState::DC_FAILURE_INV1, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::EXCLUDED}}, {2, 0, 0}, {}, TBlobStorageGroupInfo::EBS_RECOVERABLE_FRAGMENTARY);
         CheckBlobStateCase({NKikimrBlobStorage::TGroupState::DC_FAILURE_INV1, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::EXCLUDED}}, {1, 1, 0}, {}, TBlobStorageGroupInfo::EBS_RECOVERABLE_FRAGMENTARY);
@@ -468,8 +541,6 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
     }
 
     Y_UNIT_TEST(FailureToleranceDependsOnEnsuredLayout) {
-        // E = 1+1 OR 2: two uncertain disks in one I are excessive; E = 1+1 tolerates them.
-        CheckBlobStateCase({NKikimrBlobStorage::TGroupState::DC_FAILURE, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::EXCLUDED}}, {1, 2, 0}, {2, 0, 3}, TBlobStorageGroupInfo::EBS_DISINTEGRATED);
         CheckBlobStateCase({NKikimrBlobStorage::TGroupState::DC_FAILURE_INV1, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::EXCLUDED}}, {1, 2, 0}, {2, 0, 3}, TBlobStorageGroupInfo::EBS_RECOVERABLE_FRAGMENTARY);
         // E = 2+2: 2+1 uncertain disks are tolerated, 2+2 are excessive; X is ignored.
         CheckBlobStateCase({NKikimrBlobStorage::TGroupState::DC_FAILURE_INV2, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::EXCLUDED}}, {1, 1, 0}, {2, 1, 3}, TBlobStorageGroupInfo::EBS_RECOVERABLE_FRAGMENTARY);
@@ -486,10 +557,6 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
     }
 
     Y_UNIT_TEST(AbsenceRequiresExcludingEveryEnsuredLayout) {
-        // E = 1+1 OR 2: a single uncertain disk cannot hide E; either two in I or one per I can.
-        CheckBlobStateCase({NKikimrBlobStorage::TGroupState::DC_FAILURE, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::EXCLUDED}}, {}, {1, 0, 0}, TBlobStorageGroupInfo::EBS_UNRECOVERABLE_FRAGMENTARY);
-        CheckBlobStateCase({NKikimrBlobStorage::TGroupState::DC_FAILURE, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::EXCLUDED}}, {}, {2, 0, 0}, TBlobStorageGroupInfo::EBS_DISINTEGRATED);
-        CheckBlobStateCase({NKikimrBlobStorage::TGroupState::DC_FAILURE, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::EXCLUDED}}, {}, {1, 1, 0}, TBlobStorageGroupInfo::EBS_DISINTEGRATED);
         // E = 1+1: uncertainty confined to one I cannot hide the whole layout.
         CheckBlobStateCase({NKikimrBlobStorage::TGroupState::DC_FAILURE_INV1, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::EXCLUDED}}, {}, {3, 0, 0}, TBlobStorageGroupInfo::EBS_UNRECOVERABLE_FRAGMENTARY);
         CheckBlobStateCase({NKikimrBlobStorage::TGroupState::DC_FAILURE_INV1, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::EXCLUDED}}, {}, {1, 1, 0}, TBlobStorageGroupInfo::EBS_DISINTEGRATED);
@@ -502,41 +569,79 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
         CheckBlobStateCase({NKikimrBlobStorage::TGroupState::DC_SOLO_INV2, {TDataCenterState::INCLUDED, TDataCenterState::EXCLUDED, TDataCenterState::EXCLUDED}}, {}, {2, 0, 0}, TBlobStorageGroupInfo::EBS_DISINTEGRATED);
     }
 
-    Y_UNIT_TEST(RecoveryFailuresParticipateInEachEnsuredAlternative) {
-        // Explicit E = 1+1+1 OR 2+2: R may hide a copy in 1+1+1, but cannot replace I in 2+2.
-        CheckBlobStateCase({NKikimrBlobStorage::TGroupState::DC_RECOVERY_INV1, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::RECOVERING}}, {}, {1, 1, 0}, TBlobStorageGroupInfo::EBS_UNRECOVERABLE_FRAGMENTARY, EMirror3dcLayout::LAYOUT_111_22);
-        CheckBlobStateCase({NKikimrBlobStorage::TGroupState::DC_RECOVERY_INV1, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::RECOVERING}}, {}, {1, 1, 1}, TBlobStorageGroupInfo::EBS_DISINTEGRATED, EMirror3dcLayout::LAYOUT_111_22);
-        CheckBlobStateCase({NKikimrBlobStorage::TGroupState::DC_RECOVERY_INV1, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::RECOVERING}}, {}, {1, 1, 3}, TBlobStorageGroupInfo::EBS_DISINTEGRATED, EMirror3dcLayout::LAYOUT_111_22);
-        CheckBlobStateCase({NKikimrBlobStorage::TGroupState::DC_RECOVERY_INV1, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::RECOVERING}}, {}, {2, 0, 2}, TBlobStorageGroupInfo::EBS_UNRECOVERABLE_FRAGMENTARY, EMirror3dcLayout::LAYOUT_111_22);
-        CheckBlobStateCase({NKikimrBlobStorage::TGroupState::DC_RECOVERY_INV1, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::RECOVERING}}, {}, {2, 2, 0}, TBlobStorageGroupInfo::EBS_DISINTEGRATED, EMirror3dcLayout::LAYOUT_111_22);
-        CheckBlobStateCase({NKikimrBlobStorage::TGroupState::DC_RECOVERY_INV1, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::RECOVERING}}, {}, {2, 2, 3}, TBlobStorageGroupInfo::EBS_DISINTEGRATED, EMirror3dcLayout::LAYOUT_111_22);
-        CheckBlobStateCase({NKikimrBlobStorage::TGroupState::DC_RECOVERY_INV1, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::RECOVERING}}, {}, {1, 0, 0}, TBlobStorageGroupInfo::EBS_UNRECOVERABLE_FRAGMENTARY, EMirror3dcLayout::LAYOUT_111_22);
-        CheckBlobStateCase({NKikimrBlobStorage::TGroupState::DC_RECOVERY_INV1, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::RECOVERING}}, {}, {1, 0, 3}, TBlobStorageGroupInfo::EBS_UNRECOVERABLE_FRAGMENTARY, EMirror3dcLayout::LAYOUT_111_22);
-        // Explicit E = 1+1+1 requires uncertainty in all three realms; known 1+1+1 still satisfies W.
-        CheckBlobStateCase({NKikimrBlobStorage::TGroupState::DC_RECOVERY, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::RECOVERING}}, {}, {1, 1, 0}, TBlobStorageGroupInfo::EBS_UNRECOVERABLE_FRAGMENTARY, EMirror3dcLayout::LAYOUT_111);
-        CheckBlobStateCase({NKikimrBlobStorage::TGroupState::DC_RECOVERY, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::RECOVERING}}, {}, {1, 1, 3}, TBlobStorageGroupInfo::EBS_DISINTEGRATED, EMirror3dcLayout::LAYOUT_111);
-        CheckBlobStateCase({NKikimrBlobStorage::TGroupState::DC_RECOVERY, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::RECOVERING}}, {1, 1, 1}, {}, TBlobStorageGroupInfo::EBS_FULL, EMirror3dcLayout::LAYOUT_111);
-        // E = 1 fits in I alone: R cannot hide the guaranteed copy; R-only data cannot satisfy W = 2+2.
-        CheckBlobStateCase({NKikimrBlobStorage::TGroupState::DC_SOLO_RECOVERY_INV1, {TDataCenterState::INCLUDED, TDataCenterState::RECOVERING, TDataCenterState::EXCLUDED}}, {}, {0, 3, 3}, TBlobStorageGroupInfo::EBS_UNRECOVERABLE_FRAGMENTARY);
-        CheckBlobStateCase({NKikimrBlobStorage::TGroupState::DC_SOLO_RECOVERY_INV1, {TDataCenterState::INCLUDED, TDataCenterState::RECOVERING, TDataCenterState::EXCLUDED}}, {0, 2, 0}, {}, TBlobStorageGroupInfo::EBS_RECOVERABLE_FRAGMENTARY);
-        // X cannot contribute known copies or uncertainty to E = 2.
-        CheckBlobStateCase({NKikimrBlobStorage::TGroupState::DC_SOLO_INV2, {TDataCenterState::INCLUDED, TDataCenterState::EXCLUDED, TDataCenterState::EXCLUDED}}, {0, 3, 3}, {}, TBlobStorageGroupInfo::EBS_UNRECOVERABLE_FRAGMENTARY);
+    Y_UNIT_TEST(RecoveringRealmDoesNotSupplyReadEvidence) {
+        using TState = NKikimrBlobStorage::TGroupState;
+        TMirror3dcGroupState state{TState::DC_RECOVERY_INV1, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::RECOVERING}};
+        CheckBlobStateCase(state, {}, {1, 0, 3}, TBlobStorageGroupInfo::EBS_UNRECOVERABLE_FRAGMENTARY);
+        CheckBlobStateCase(state, {}, {1, 1, 0}, TBlobStorageGroupInfo::EBS_DISINTEGRATED);
+        CheckBlobStateCase(state, {0, 0, 2}, {}, TBlobStorageGroupInfo::EBS_UNRECOVERABLE_FRAGMENTARY);
+        CheckBlobStateCase(state, {1, 1, 1}, {}, TBlobStorageGroupInfo::EBS_FULL);
+    }
+
+    Y_UNIT_TEST(LeavingRealmSuppliesReadEvidenceAndCannotReceiveWrites) {
+        using TState = NKikimrBlobStorage::TGroupState;
+        TMirror3dcGroupState failure{TState::DC_FAILURE, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::LEAVING}};
+        CheckCase(failure, {2, 2, 0}, true);
+        CheckCase(failure, {2, 1, 3}, false);
+        CheckBlobStateCase(failure, {0, 0, 1}, {}, TBlobStorageGroupInfo::EBS_RECOVERABLE_FRAGMENTARY);
+        CheckBlobStateCase(failure, {}, {1, 1, 1}, TBlobStorageGroupInfo::EBS_DISINTEGRATED);
+        CheckBlobStateCase(failure, {}, {1, 1, 0}, TBlobStorageGroupInfo::EBS_UNRECOVERABLE_FRAGMENTARY);
+
+        CheckCase(failure, {1, 1, 1}, false);
+        CheckBlobStateCase(failure, {1, 1, 1}, {}, TBlobStorageGroupInfo::EBS_FULL);
+        TBlobStorageGroupInfo info = MakeInfo(failure);
+        for (ui32 hash = 0; hash < 3; ++hash) {
+            auto checker = TryCreateChecker(info, hash);
+            UNIT_ASSERT(checker);
+            TBlobStorageGroupInfo::TVDiskIds subgroup;
+            info.PickSubgroup(hash, &subgroup, nullptr);
+            TSubgroupPartLayout parts;
+            for (ui32 disk = 0; disk < 3; ++disk) {
+                if (IsLeaving(failure.FailRealmStates[subgroup[disk].FailRealm])) {
+                    parts.AddItem(disk, disk, info.Type);
+                    break;
+                }
+            }
+            for (ui32 disk = 0; disk < 9; ++disk) {
+                bool target = disk < 3 && IsIncluded(failure.FailRealmStates[subgroup[disk].FailRealm]);
+                UNIT_ASSERT_VALUES_EQUAL(checker->GetPartsToResurrect(parts, disk), target ? 1u << disk : 0);
+            }
+            for (ui32 part = 0; part < 3; ++part) {
+                parts.AddItem(part, part, info.Type);
+            }
+            UNIT_ASSERT(info.CheckQuorumForLayout(hash, parts, TBlobStorageGroupInfo::EQuorum::Read));
+            UNIT_ASSERT(!info.CheckQuorumForLayout(hash, parts));
+        }
+    }
+
+    Y_UNIT_TEST(UnknownDiskDoesNotDuplicateAReportedCopyInEnsuredLayout) {
+        auto info = MakeInfo({NKikimrBlobStorage::TGroupState::DC_FAILURE,
+            {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::LEAVING}});
+        auto checker = TryCreateChecker(info, 0);
+        UNIT_ASSERT(checker);
+        TSubgroupPartLayout parts;
+        parts.AddItem(1, 1, info.Type);
+        parts.AddItem(2, 2, info.Type);
+        parts.AddItem(5, 2, info.Type);
+        using TDisks = TBlobStorageGroupInfo::TSubgroupVDisks;
+        UNIT_ASSERT(!checker->CheckEnsuredLayout(parts, TDisks(&info.GetTopology(), 1)));
+        UNIT_ASSERT(checker->CheckEnsuredLayout(parts, TDisks(&info.GetTopology(), 4)));
+        UNIT_ASSERT(checker->CheckEnsuredLayout(parts, TDisks(&info.GetTopology(), 0u)));
     }
 
     Y_UNIT_TEST(EmptyNormalBlobMatchesLegacyForEveryFailureMask) {
         TBlobStorageGroupInfo info = MakeInfo({NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::INCLUDED}});
-        std::optional<TMirror3dcWriteQuorumChecker> checker = TryCreateChecker(info, 0);
+        std::optional<TBlobStorageGroupInfo::TBlobQuorum> checker = TryCreateChecker(info, 0);
         UNIT_ASSERT(checker);
-        const TBlobStorageGroupInfo::IQuorumChecker& legacy = info.GetTopology().GetQuorumChecker();
         for (ui32 mask = 0; mask < (1u << 9); ++mask) {
             const auto failed = TBlobStorageGroupInfo::TSubgroupVDisks::CreateFromMask(&info.GetTopology(), mask);
-            UNIT_ASSERT(checker->GetBlobState({}, failed) == legacy.GetBlobState({}, failed));
+            UNIT_ASSERT(checker->GetBlobState({}, failed) == TBlobStorageGroupInfo::GetGeometryBlobState({}, failed));
         }
     }
 
     Y_UNIT_TEST(MisplacedCopyIsRecoverableButNotFull) {
         TBlobStorageGroupInfo info = MakeInfo({NKikimrBlobStorage::TGroupState::DC_SOLO_INV1, {TDataCenterState::INCLUDED, TDataCenterState::EXCLUDED, TDataCenterState::EXCLUDED}}); // W = 2 in physical realm 0.
-        std::optional<TMirror3dcWriteQuorumChecker> checker = TryCreateChecker(info, 0);
+        std::optional<TBlobStorageGroupInfo::TBlobQuorum> checker = TryCreateChecker(info, 0);
         UNIT_ASSERT(checker);
         TSubgroupPartLayout misplaced;
         misplaced.AddItem(0, 1, info.Type); // Disks 0 and 3 require part 0; part 1 still contains the data.
@@ -546,33 +651,29 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
 
     Y_UNIT_TEST(FailedRealmDoesNotCount) {
         // W = 2+2 in I/I: both realms have two copies.
-        CheckCase({NKikimrBlobStorage::TGroupState::DC_FAILURE, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::EXCLUDED}}, {2, 2, 0}, true);
-        // W = 2+2 in I/I: the second I has only one copy; X cannot supplement it.
-        CheckCase({NKikimrBlobStorage::TGroupState::DC_FAILURE, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::EXCLUDED}}, {2, 1, 3}, false);
-        // W = 2+2 in I/I: one copy in each I is insufficient; X is ignored.
-        CheckCase({NKikimrBlobStorage::TGroupState::DC_FAILURE, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::EXCLUDED}}, {1, 1, 3}, false);
-        // W = 2+2 in I/I: three copies in one I cannot replace the missing second realm.
-        CheckCase({NKikimrBlobStorage::TGroupState::DC_FAILURE, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::EXCLUDED}}, {3, 0, 3}, false);
-        // W = 2+2 in I/I: both realms have two copies despite different old-blob guarantees.
         CheckCase({NKikimrBlobStorage::TGroupState::DC_FAILURE_INV1, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::EXCLUDED}}, {2, 2, 0}, true);
+        // W = 2+2 in I/I: the second I has only one copy; X cannot supplement it.
+        CheckCase({NKikimrBlobStorage::TGroupState::DC_FAILURE_INV1, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::EXCLUDED}}, {2, 1, 3}, false);
+        // W = 2+2 in I/I: one copy in each I is insufficient; X is ignored.
+        CheckCase({NKikimrBlobStorage::TGroupState::DC_FAILURE_INV1, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::EXCLUDED}}, {1, 1, 3}, false);
+        // W = 2+2 in I/I: three copies in one I cannot replace the missing second realm.
+        CheckCase({NKikimrBlobStorage::TGroupState::DC_FAILURE_INV1, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::EXCLUDED}}, {3, 0, 3}, false);
         // W = 2+2 in I/I: the I guarantees do not replace actual copies of this write.
         CheckCase({NKikimrBlobStorage::TGroupState::DC_FAILURE_INV2, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::EXCLUDED}}, {1, 1, 0}, false);
     }
 
     Y_UNIT_TEST(RecoveryNeedsBothNormalRealms) {
-        // I/I/R (DC_RECOVERY):      W = 1+1+1 OR 2+2.
         // I/I/R (DC_RECOVERY_INV1): W = 1+1+1 OR 2+2.
-        for (const auto state : {NKikimrBlobStorage::TGroupState::DC_RECOVERY, NKikimrBlobStorage::TGroupState::DC_RECOVERY_INV1}) {
-            // W = 1+1+1 OR 2+2: 1+1+1 is satisfied across I/I/R.
-            CheckCase({state, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::RECOVERING}}, {1, 1, 1}, true);
-            // W = 1+1+1 OR 2+2: 2+2 is satisfied by both I realms, without R.
-            CheckCase({state, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::RECOVERING}}, {2, 2, 0}, true);
-            // W = 1+1+1 OR 2+2: I/R cannot provide 2+2 instead of I/I; 1+1+1 is also missing.
-            CheckCase({state, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::RECOVERING}}, {2, 0, 2}, false);
-            CheckBlobStateCase({state, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::RECOVERING}}, {2, 0, 2}, {}, TBlobStorageGroupInfo::EBS_RECOVERABLE_FRAGMENTARY);
-            // W = 1+1+1 OR 2+2: no copy in R for 1+1+1, and only one in the second I for 2+2.
-            CheckCase({state, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::RECOVERING}}, {2, 1, 0}, false);
-        }
+        const auto state = NKikimrBlobStorage::TGroupState::DC_RECOVERY_INV1;
+        // W = 1+1+1 OR 2+2: 1+1+1 is satisfied across I/I/R.
+        CheckCase({state, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::RECOVERING}}, {1, 1, 1}, true);
+        // W = 1+1+1 OR 2+2: 2+2 is satisfied by both I realms, without R.
+        CheckCase({state, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::RECOVERING}}, {2, 2, 0}, true);
+        // W = 1+1+1 OR 2+2: I/R cannot provide 2+2 instead of I/I; 1+1+1 is also missing.
+        CheckCase({state, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::RECOVERING}}, {2, 0, 2}, false);
+        CheckBlobStateCase({state, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::RECOVERING}}, {2, 0, 2}, {}, TBlobStorageGroupInfo::EBS_RECOVERABLE_FRAGMENTARY);
+        // W = 1+1+1 OR 2+2: no copy in R for 1+1+1, and only one in the second I for 2+2.
+        CheckCase({state, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::RECOVERING}}, {2, 1, 0}, false);
     }
 
     Y_UNIT_TEST(SoloUsesWriteLayoutNotEnsuredLayout) {
@@ -612,7 +713,6 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
             {EMirror3dcLayout::LAYOUT_11, {1, 0, 3}, false},
             {EMirror3dcLayout::LAYOUT_22, {2, 2, 0}, true},
             {EMirror3dcLayout::LAYOUT_22, {2, 0, 2}, false},
-            {EMirror3dcLayout::LAYOUT_0, {0, 0, 0}, true},
             {EMirror3dcLayout::LAYOUT_1, {1, 0, 0}, true},
             {EMirror3dcLayout::LAYOUT_1, {0, 0, 3}, false},
             {EMirror3dcLayout::LAYOUT_2, {2, 0, 0}, true},
@@ -627,7 +727,7 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
 
     Y_UNIT_TEST(RecoveringRealmsOnlyFillMissingNormalRealms) {
         CheckCase({NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::INCLUDED}}, {2, 0, 2}, true, EMirror3dcLayout::LAYOUT_22);
-        CheckCase({NKikimrBlobStorage::TGroupState::DC_RECOVERY, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::RECOVERING}}, {2, 0, 2}, false, EMirror3dcLayout::LAYOUT_22);
+        CheckCase({NKikimrBlobStorage::TGroupState::DC_RECOVERY_INV1, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::RECOVERING}}, {2, 0, 2}, false, EMirror3dcLayout::LAYOUT_22);
         CheckCase({NKikimrBlobStorage::TGroupState::DC_SOLO_RECOVERY_INV1, {TDataCenterState::INCLUDED, TDataCenterState::RECOVERING, TDataCenterState::EXCLUDED}}, {2, 2, 0}, true, EMirror3dcLayout::LAYOUT_22);
         CheckCase({NKikimrBlobStorage::TGroupState::DC_SOLO_RECOVERY_INV1, {TDataCenterState::INCLUDED, TDataCenterState::RECOVERING, TDataCenterState::EXCLUDED}}, {1, 1, 0}, true, EMirror3dcLayout::LAYOUT_11);
         CheckCase({NKikimrBlobStorage::TGroupState::DC_SOLO_RECOVERY_INV1, {TDataCenterState::INCLUDED, TDataCenterState::RECOVERING, TDataCenterState::EXCLUDED}}, {0, 3, 3}, false, EMirror3dcLayout::LAYOUT_11);
@@ -646,12 +746,12 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
         UNIT_ASSERT(!TryCreateChecker(states, EMirror3dcLayout::LAYOUT_111_22, static_cast<EMirror3dcLayout>(8)));
         UNIT_ASSERT(!TryCreateChecker(states, static_cast<EMirror3dcLayout>(-1), EMirror3dcLayout::LAYOUT_111_22));
         UNIT_ASSERT(!TryCreateChecker(states, static_cast<EMirror3dcLayout>(8), EMirror3dcLayout::LAYOUT_111_22));
-        UNIT_ASSERT(!TryCreateChecker(TMirror3dcGroupState{NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::EXCLUDED, TDataCenterState::EXCLUDED, TDataCenterState::EXCLUDED}}, EMirror3dcLayout::LAYOUT_0, EMirror3dcLayout::LAYOUT_0));
+        UNIT_ASSERT(!TryCreateChecker(TMirror3dcGroupState{NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::EXCLUDED, TDataCenterState::EXCLUDED, TDataCenterState::EXCLUDED}}, EMirror3dcLayout::LAYOUT_1, EMirror3dcLayout::LAYOUT_1));
     }
 
     Y_UNIT_TEST(OnlyCorrectPartsOnDistinctDisksCount) {
         TBlobStorageGroupInfo info = MakeInfo({NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::INCLUDED}});
-        std::optional<TMirror3dcWriteQuorumChecker> checker = TryCreateChecker(info, 0);
+        std::optional<TBlobStorageGroupInfo::TBlobQuorum> checker = TryCreateChecker(info, 0);
         UNIT_ASSERT(checker);
         TSubgroupPartLayout wrongParts;
         for (ui32 disk = 0; disk < 9; ++disk) {
@@ -684,9 +784,11 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
         const TBlobStorageGroupInfo block(TBlobStorageGroupType::Erasure4Plus2Block);
         UNIT_ASSERT(!TryCreateChecker(wide, 0));
         UNIT_ASSERT(!TryCreateChecker(block, 0));
+        UNIT_ASSERT(!wide.CheckQuorumForConfiguredGroup(~TBlobStorageGroupInfo::TGroupVDisks(&wide.GetTopology())));
+        UNIT_ASSERT(block.CheckQuorumForConfiguredGroup(~TBlobStorageGroupInfo::TGroupVDisks(&block.GetTopology())));
         const auto disks = ~TBlobStorageGroupInfo::TSubgroupVDisks(&block.GetTopology());
         const auto normal = MakeInfo({NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::INCLUDED}});
-        std::optional<TMirror3dcWriteQuorumChecker> checker = TryCreateChecker(normal, 0);
+        std::optional<TBlobStorageGroupInfo::TBlobQuorum> checker = TryCreateChecker(normal, 0);
         UNIT_ASSERT(checker);
         UNIT_ASSERT(!checker->CheckQuorumForSubgroup(disks));
     }
@@ -695,13 +797,25 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
         const auto oldInfo = MakeInfo({NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::INCLUDED}});
         TBlobStorageGroupInfo::TDynamicInfo dynamic(oldInfo.GroupID, oldInfo.GroupGeneration + 1);
         dynamic.Mirror3dcState = oldInfo.GetDynamicInfo().Mirror3dcState;
-        dynamic.Mirror3dcState.FailRealmStates[2] = NKikimrBlobStorage::TDataCenterState::EXCLUDED;
+        dynamic.Mirror3dcState.FailRealmStates[2] = NKikimrBlobStorage::TDataCenterState::LEAVING;
         dynamic.Mirror3dcState.State = NKikimrBlobStorage::TGroupState::DC_FAILURE;
         const TBlobStorageGroupInfo newInfo(oldInfo.PickTopology(), std::move(dynamic), "", {},
             NPDisk::DEVICE_TYPE_UNKNOWN);
         const auto disks = TBlobStorageGroupInfo::TSubgroupVDisks::CreateFromMask(&oldInfo.GetTopology(), 0x7);
-        const auto oldChecker = TryCreateChecker(oldInfo, 0);
-        const auto newChecker = TryCreateChecker(newInfo, 0);
+
+        const auto* topology = &oldInfo.GetTopology();
+        const auto failed = TBlobStorageGroupInfo::TGroupVDisks(topology, TVDiskIdShort(0, 0, 0))
+            | TBlobStorageGroupInfo::TGroupVDisks(topology, TVDiskIdShort(0, 1, 0));
+        UNIT_ASSERT(oldInfo.CheckFailureModelForGroup(failed));
+        UNIT_ASSERT(!newInfo.CheckFailureModelForGroup(failed));
+        UNIT_ASSERT(oldInfo.CheckFailureModelForGroup(failed));
+        UNIT_ASSERT(TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(failed));
+        UNIT_ASSERT(TBlobStorageGroupInfo::CheckGeometryQuorumForGroup(~failed));
+        UNIT_ASSERT(oldInfo.CheckQuorumForConfiguredGroup(~failed));
+        UNIT_ASSERT(!newInfo.CheckQuorumForConfiguredGroup(~failed));
+
+        const auto oldChecker = oldInfo.TryPrepareBlobQuorum(0);
+        const auto newChecker = newInfo.TryPrepareBlobQuorum(0);
         UNIT_ASSERT(oldChecker && newChecker);
         UNIT_ASSERT(oldChecker->CheckQuorumForSubgroup(disks));
         UNIT_ASSERT(!newChecker->CheckQuorumForSubgroup(disks));

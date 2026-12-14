@@ -4,6 +4,7 @@
 #include <ydb/core/base/counters.h>
 #include <ydb/core/persqueue/common/percentiles.h>
 #include <ydb/core/persqueue/events/topic_sqs_action_metrics.h>
+#include <ydb/core/persqueue/public/constants.h>
 #include <ydb/core/persqueue/public/metrics/metrics.h>
 #include <ydb/core/protos/counters_pq.pb.h>
 #include <ydb/core/protos/pqconfig.pb.h>
@@ -26,7 +27,8 @@ struct TMetricCollector {
 
     void Collect(auto begin, auto end) {
         ssize_t in_size = std::distance(begin, end);
-        AFL_ENSURE(in_size >= 0)("in_size", in_size);
+        YDB_LOG_ENSURE(in_size >= 0,
+            {"inSize", in_size});
 
         ssize_t count = std::min<ssize_t>(Counters.GetCounters().Size(), in_size);
         for (ssize_t i = 0; i < count; ++i) {
@@ -54,7 +56,8 @@ struct THistogramMetricCollector {
 
     void Collect(auto begin, auto end) {
         ssize_t in_size = std::distance(begin, end);
-        AFL_ENSURE(in_size >= 0)("in_size", in_size);
+        YDB_LOG_ENSURE(in_size >= 0,
+            {"inSize", in_size});
 
         if (size_t(in_size) != Values.size()) {
             return;
@@ -228,7 +231,21 @@ const absl::flat_hash_map<ui32, TPartitionMetrics>& TTopicMetricsHandler::GetPar
 }
 
 void TTopicMetricsHandler::Initialize(const NKikimrPQ::TPQTabletConfig& tabletConfig, const TDatabaseInfo& database, const TString& topicPath, const NActors::TActorContext& ctx) {
-    if (DynamicCounters) {
+    if (tabletConfig.HasMetricsLevel() && tabletConfig.GetMetricsLevel() == METRICS_LEVEL_DISABLED) {
+        // Releasing expiring counters removes them from monitoring on the next scrape.
+        ActivePartitionCountCounter.Reset();
+        InactivePartitionCountCounter.Reset();
+        PartitionLabeledCounters = {};
+        PartitionExtendedLabeledCounters = {};
+        PartitionKeyCompactionLabeledCounters = {};
+        ConsumerCounters.clear();
+        SqsMetricsHandler_.reset();
+        DynamicCounters.Reset();
+        return;
+    }
+
+    // UpdateConfig can run before the database metadata arrives from SchemeCache.
+    if (DynamicCounters || database.DatabasePath.empty()) {
         return;
     }
 
@@ -301,9 +318,7 @@ void TTopicMetricsHandler::InitializeKeyCompactionCounters(const NKikimrPQ::TPQT
 }
 
 void TTopicMetricsHandler::UpdateConfig(const NKikimrPQ::TPQTabletConfig& tabletConfig, const TDatabaseInfo& database, const TString& topicPath, const NActors::TActorContext& ctx) {
-    Y_UNUSED(database);
-    Y_UNUSED(topicPath);
-
+    Initialize(tabletConfig, database, topicPath, ctx);
     if (!DynamicCounters) {
         return;
     }
@@ -335,7 +350,7 @@ void TTopicMetricsHandler::Handle(NKikimrPQ::TStatusResponse_TPartResult&& parti
 }
 
 void TTopicMetricsHandler::UpdateMetrics() {
-    if (!DynamicCounters || PartitionStatuses.empty()) {
+    if (PartitionStatuses.empty()) {
         return;
     }
 
@@ -348,6 +363,11 @@ void TTopicMetricsHandler::UpdateMetrics() {
     PartitionStatuses.erase(PartitionStatuses.begin(), PartitionStatuses.end());
 
     TopicMetrics = collector.TopicMetrics;
+
+    // Internal statistics are also used by SchemeShard when monitoring is disabled.
+    if (!DynamicCounters) {
+        return;
+    }
 
     SetCounters(PartitionLabeledCounters, collector.PartitionLabeledCounters);
     SetCounters(PartitionExtendedLabeledCounters, collector.PartitionExtendedLabeledCounters);

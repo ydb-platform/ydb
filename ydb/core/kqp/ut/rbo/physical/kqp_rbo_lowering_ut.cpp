@@ -9,6 +9,7 @@
 #include <ydb/core/kqp/opt/rbo/kqp_plan_conversion_utils.h>
 #include <ydb/core/kqp/opt/rbo/kqp_rbo_transformer.h>
 
+#include <yql/essentials/ast/yql_ast.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
 
 #include <library/cpp/testing/unittest/registar.h>
@@ -16,6 +17,53 @@
 namespace NKikimr::NKqp {
 
 Y_UNIT_TEST_SUITE(KqpRboIdLowering) {
+
+    Y_UNIT_TEST(PushFilterUnderMapRewritesOnlyNullableConjuncts) {
+        for (const TString callable : {"Abs", "RandomNumber", "Unwrap"}) {
+            NTests::TIdTestContext f;
+            const auto source = f.Id(), wrapped = f.Id(), computed = f.Id();
+            auto read = f.Read({source});
+            const auto nullable = MakeUnaryCallable("Just", f.Column(source));
+            TMapIUs definitions;
+            definitions.Add(wrapped, nullable);
+            definitions.Add(computed, MakeUnaryCallable(callable, f.Column(source)));
+            auto map = MakeIntrusive<TOpMap>(read, f.Pos, std::move(definitions));
+            auto filter = MakeIntrusive<TOpFilter>(map, f.Pos, MakeConjunction({
+                MakeBinaryPredicate("==", f.Column(wrapped), f.Constant()),
+                MakeBinaryPredicate("==", f.Column(computed), f.Constant())}));
+
+            auto result = TPushFilterUnderMapRule().SimpleMatchAndApply(filter, f.RboCtx, f.Props);
+            UNIT_ASSERT(result->Kind == EOperator::Filter);
+            auto& remaining = CastOperator<TOpFilter>(*result);
+            UNIT_ASSERT(remaining.GetFilterExpression().GetRawInputIUs() == TUnorderedIUs{computed});
+            UNIT_ASSERT(remaining.GetInput() == map);
+            UNIT_ASSERT(map->GetInput()->Kind == EOperator::Filter);
+            auto& pushed = CastOperator<TOpFilter>(*map->GetInput());
+            UNIT_ASSERT(pushed.GetInput() == read);
+            UNIT_ASSERT(pushed.GetFilterExpression().GetRawInputIUs() == TUnorderedIUs{source});
+            UNIT_ASSERT(pushed.GetFilterExpression().GetExpressionBody()->Head().IsCallable("Just"));
+            UNIT_ASSERT(map->GetMapElements().Find(wrapped)->GetExpression().Node == nullable.Node);
+            auto root = f.Root(result, {{wrapped, "nullable"}, {computed, "computed"}});
+            NTests::AssertIdInvariants(*root, root->PlanProps);
+        }
+    }
+
+    Y_UNIT_TEST(PushFilterUnderMapKeepsSubplanPredicates) {
+        NTests::TIdTestContext f;
+        const auto source = f.Id(), wrapped = f.Id(), call = f.Id(), subplanValue = f.Id();
+        f.Props.Subplans.Add(call, f.Read({subplanValue}), ESubplanType::EXPR, {}, subplanValue);
+        TMapIUs definitions;
+        definitions.Add(wrapped, MakeUnaryCallable("Just", f.Column(source)));
+        auto map = MakeIntrusive<TOpMap>(f.Read({source}), f.Pos, std::move(definitions));
+        auto filter = MakeIntrusive<TOpFilter>(map, f.Pos,
+            MakeBinaryPredicate("==", f.Column(wrapped), f.Column(call)));
+
+        auto result = TPushFilterUnderMapRule().SimpleMatchAndApply(filter, f.RboCtx, f.Props);
+        UNIT_ASSERT(result == filter);
+        UNIT_ASSERT(filter->GetInput() == map);
+        UNIT_ASSERT(map->GetInput()->Kind == EOperator::Source);
+        UNIT_ASSERT(filter->GetFilterExpression().GetRawInputIUs() == (TUnorderedIUs{wrapped, call}));
+    }
 
     Y_UNIT_TEST(TypeAnnotationAllowsSharingOnlyThroughDistinctReplicatePorts) {
         // Extra local references are harmless. Reusing an ordinary subtree or
@@ -442,6 +490,63 @@ Y_UNIT_TEST_SUITE(KqpRboIdLowering) {
                     }
                 }
             }
+        }
+    }
+
+    Y_UNIT_TEST(TextPlansReuseExplainRanges) {
+        const auto compile = [](TStringBuf expression, NYql::TExprContext& ctx) {
+            const auto ast = NYql::ParseAst(TStringBuilder() << "((return " << expression << "))");
+            UNIT_ASSERT_C(ast.IsOk(), ast.Issues.ToString());
+            NYql::TExprNode::TPtr node;
+            UNIT_ASSERT_C(NYql::CompileExpr(*ast.Root, node, ctx, nullptr, nullptr), ctx.IssueManager.GetIssues().ToString());
+            return node;
+        };
+        NYql::TExprContext ctx;
+        const NYql::TPositionHandle pos;
+        TInfoUnitRegistry registry;
+        const auto a = registry.Add(TInfoUnit("t", "a"));
+        const auto table = Build<TKqpTable>(ctx, pos)
+            .Path().Build("/Root/table").PathId().Build("1:1")
+            .SysView().Build("").Version().Build("1").Done().Ptr();
+        const auto point = compile("(RangeFinalize (RangeFor '== (Int64 '1) (DataType 'Int64)))", ctx);
+        const auto literal = compile("'((KqlKeyInc (Int64 '1)) (KqlKeyInc (Int64 '1)))", ctx);
+        const auto parameter = compile("(RangeFor '>= (Parameter '$lo (DataType 'Int64)) (DataType 'Int64))", ctx);
+
+        for (const auto storage : {NYql::EStorageType::RowStorage, NYql::EStorageType::ColumnStorage}) {
+            TOpRead read("t", {a}, storage, table, nullptr, nullptr, std::nullopt, std::nullopt,
+                ESortDir::None, TPhysicalOpProps{}, pos);
+            for (const bool useLiteral : {false, true}) {
+                read.RangeInfo = TOpRead::TRangeInfo{
+                    .ComputeNode = point, .KeyColumns = {"_alias_t\\.nested.a"}, .UsedPrefixLen = 1,
+                    .ExpectedMaxRanges = 1, .LiteralRange = useLiteral ? literal : nullptr,
+                };
+                const auto json = read.ToJson(0, registry);
+                const auto text = read.ToString(ctx, registry);
+                UNIT_ASSERT_VALUES_EQUAL(json["ReadRanges"].GetArray().front().GetStringSafe(), "[{a: 1}, {a: 1}]");
+                UNIT_ASSERT_STRING_CONTAINS(text, "Ranges: [[{a: 1}, {a: 1}]]");
+                UNIT_ASSERT(!text.Contains("RangeFor"));
+                UNIT_ASSERT(!text.Contains("Literal range:"));
+            }
+
+            read.RangeInfo = TOpRead::TRangeInfo{.ComputeNode = parameter, .KeyColumns = {"t.a"}, .UsedPrefixLen = 1};
+            UNIT_ASSERT_VALUES_EQUAL(read.ToJson(0, registry)["ReadRangesExpression"].GetStringSafe(), "a ∈ [$lo, +∞)");
+            UNIT_ASSERT_STRING_CONTAINS(read.ToString(ctx, registry), "Ranges expression: (a ∈ [$lo, +∞))");
+
+            // Empty interpreted ranges are still a description.
+            read.RangeInfo = TOpRead::TRangeInfo{
+                .ComputeNode = compile("(RangeEmpty (DataType 'Int64))", ctx),
+                .KeyColumns = {"t.a"}, .ExpectedMaxRanges = 0,
+            };
+            UNIT_ASSERT(read.ToJson(0, registry)["ReadRanges"].GetArray().empty());
+            UNIT_ASSERT_STRING_CONTAINS(read.ToString(ctx, registry), "Ranges: []");
+
+            // Opaque range programs remain available in the optimizer's diagnostic text.
+            read.RangeInfo = TOpRead::TRangeInfo{
+                .ComputeNode = compile("(Parameter '$ranges (ListType (DataType 'Int64)))", ctx), .KeyColumns = {"t.a"},
+            };
+            UNIT_ASSERT_STRING_CONTAINS(read.ToString(ctx, registry), "$ranges");
+            read.RangeInfo = TOpRead::TRangeInfo{};
+            UNIT_ASSERT(!read.ToString(ctx, registry).Contains("Ranges:"));
         }
     }
 

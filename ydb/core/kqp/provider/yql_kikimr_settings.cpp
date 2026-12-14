@@ -1,5 +1,6 @@
 #include "yql_kikimr_settings.h"
 
+#include <ydb/core/base/kmeans_clusters.h>
 #include <ydb/core/kqp/opt/cbo/cbo_optimizer_new.h>
 #include <ydb/core/protos/config.pb.h>
 #include <ydb/core/protos/table_service_config.pb.h>
@@ -102,11 +103,13 @@ TKikimrConfiguration::TKikimrConfiguration() {
     REGISTER_SETTING(*this, OptShuffleEliminationWithMap);
     REGISTER_SETTING(*this, OptShuffleEliminationForAggregation);
     REGISTER_SETTING(*this, WindowFunctionsV2);
+    REGISTER_SETTING(*this, EnableNarrowWindowAggregateInput);
     REGISTER_SETTING(*this, OptDisallowFuseJoins);
     REGISTER_SETTING(*this, OptCreateStageForAggregation);
     REGISTER_SETTING(*this, OptValidateStreamingConstraints);
     REGISTER_SETTING(*this, OptValidateStreamingCheckpoints);
     REGISTER_SETTING(*this, OptFallbackToLegacyOptimizer);
+    REGISTER_SETTING(*this, OptRboSnapshotRoundTrip);
     REGISTER_SETTING(*this, OverridePlanner);
     REGISTER_SETTING(*this, UseGraceJoinCoreForMap);
     REGISTER_SETTING(*this, UseBlockHashJoin);
@@ -114,6 +117,7 @@ TKikimrConfiguration::TKikimrConfiguration() {
     REGISTER_SETTING(*this, EnableNewRBOPhysicalStagePeephole);
     REGISTER_SETTING(*this, BlockHashJoinSwapLeftJoinSides);
     REGISTER_SETTING(*this, EnableBlockHashJoinEqualNulls);
+    REGISTER_SETTING(*this, EnableBlockHashJoinMark);
     REGISTER_SETTING(*this, UseScalarHashJoin);
     REGISTER_SETTING(*this, UseScalarHashJoinForMap);
     REGISTER_SETTING(*this, EnableLookupJoinPointPrefixes);
@@ -161,6 +165,7 @@ TKikimrConfiguration::TKikimrConfiguration() {
     REGISTER_SETTING(*this, MaxSequentialReadsInFlight);
 
     REGISTER_SETTING(*this, KMeansTreeSearchTopSize);
+    REGISTER_SETTING(*this, HNSWEfSearch).Lower(1U).Upper(NKikimr::NKMeans::MaxHnswEfSearch);
     REGISTER_SETTING(*this, HybridSearchFactor);
     REGISTER_SETTING(*this, HybridSearchK);
     REGISTER_SETTING(*this, DisableCheckpoints);
@@ -424,6 +429,10 @@ bool TKikimrConfiguration::GetEnableBlockHashJoinEqualNulls() const {
     return EnableBlockHashJoinEqualNulls.Get().GetOrElse(TTableServiceConfig::GetEnableBlockHashJoinEqualNulls());
 }
 
+bool TKikimrConfiguration::GetEnableBlockHashJoinMark() const {
+    return EnableBlockHashJoinMark.Get().GetOrElse(TTableServiceConfig::GetEnableBlockHashJoinMark());
+}
+
 bool TKikimrConfiguration::GetUseScalarHashJoin() const {
     return UseScalarHashJoin.Get().GetOrElse(TTableServiceConfig::GetUseScalarHashJoin());
 }
@@ -443,6 +452,10 @@ bool TKikimrConfiguration::GetUseKqpTasksGraphV2() const {
 
 bool TKikimrConfiguration::GetWindowFunctionsV2() const {
     return WindowFunctionsV2.Get().GetOrElse(TTableServiceConfig::GetEnableWindowFunctionsV2());
+}
+
+bool TKikimrConfiguration::GetEnableNarrowWindowAggregateInput() const {
+    return EnableNarrowWindowAggregateInput.Get().GetOrElse(TTableServiceConfig::GetEnableNarrowWindowAggregateInput());
 }
 
 bool TKikimrConfiguration::GetEnableCsWriteAffinity() const {

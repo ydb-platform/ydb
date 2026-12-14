@@ -21,9 +21,7 @@ def test_hermetic_node_modules_requires_explicit_enablement(hermetic, local_cli,
     raw_values = dict(values, TS_LOCAL_CLI="$_TS_LOCAL_CLI_DEFAULT")
     unit = SimpleNamespace(get=raw_values.get, get_subst=values.get)
 
-    assert nots._use_hermetic_node_modules(unit) == (
-        hermetic == "yes" and local_cli == "no" and supported == "yes"
-    )
+    assert nots._use_hermetic_node_modules(unit) == (hermetic == "yes" and local_cli == "no" and supported == "yes")
 
 
 @pytest.mark.parametrize(
@@ -153,7 +151,29 @@ def test_library_configure_preserves_regular_build_script_behavior(
 
 @pytest.mark.parametrize("hermetic", [False, True])
 @pytest.mark.parametrize("check_type", ["lint", "test"])
-def test_ts_check_preserves_data_and_runs_user_recipes_after_setup(monkeypatch, hermetic, check_type):
+@pytest.mark.parametrize("common_hooks", [False, True])
+def test_ts_check_preserves_data_and_runs_user_recipes_after_setup(
+    monkeypatch, tmp_path, hermetic, check_type, common_hooks
+):
+    from build.plugins.lib.nots.package_manager import PackageManager, common_config
+
+    monkeypatch.setitem(sys.modules, "lib.nots.package_manager.common_config", common_config)
+    project = tmp_path / "app"
+    project.mkdir()
+    (project / "package.json").write_text('{"devDependencies": {"linked": "workspace:../linked"}}')
+    (project / "pnpm-lock.yaml").write_text(
+        "lockfileVersion: '9.0'\n"
+        "importers:\n  .:\n    devDependencies:\n"
+        "      linked: {specifier: 'workspace:../linked', version: 'link:../linked'}\n"
+        "      registry: 1.0.0\n"
+        "packages:\n  peer@file:../peer:\n    resolution: {type: directory, directory: ../peer}\n"
+    )
+    if common_hooks:
+        (project / "nots.yaml").write_text("nots: {commonConfigPath: ../common.yaml}\npnpmfile: [local.cjs]\n")
+        (tmp_path / "common.yaml").write_text("pnpmfile: [shared.mjs]\npatchedDependencies: {example: shared.patch}\n")
+        (project / "local.cjs").write_text("exports.hooks = {};\n")
+        (tmp_path / "shared.mjs").write_text("export const hooks = {};\n")
+        (tmp_path / "shared.patch").write_text("dummy patch")
     image = "docker://registry.yandex.net/test@sha256:" + "a" * 64 + "=test:latest"
     policy = "arcadia/devtools/frontend_build_platform/nots/tier0-settings/src/settings.yaml"
     values = {
@@ -170,22 +190,20 @@ def test_ts_check_preserves_data_and_runs_user_recipes_after_setup(monkeypatch, 
             values["TEST_DATA_VALUE"] += " " + policy
 
     records = []
+    dependencies = []
     unit = SimpleNamespace(
         get=lambda name: values.get(name, ""),
         get_subst=lambda name: values.get(name, ""),
         set=lambda pair: values.update([pair]),
         enabled=lambda _: False,
         set_property=lambda pair: records.append(pair),
+        ondepends=dependencies.extend,
+        ondata=lambda paths: values.update(TEST_DATA_VALUE=values["TEST_DATA_VALUE"] + " " + " ".join(paths)),
         on_setup_extract_node_modules_layer_recipe=lambda _: append_recipe("extract-node-modules-layer"),
         on_setup_install_node_modules_recipe=lambda _: append_recipe("install-node-modules"),
-        on_setup_extract_output_tars_recipe=lambda _: append_recipe("extract-outputs"),
+        on_setup_extract_output_tars_recipe=lambda paths: append_recipe("extract-outputs " + " ".join(paths)),
     )
-    pm = SimpleNamespace(
-        module_path="app",
-        sources_path="app",
-        get_local_peers_from_package_json=lambda: [],
-        load_package_json_from_dir=lambda _: SimpleNamespace(data={}),
-    )
+    pm = PackageManager("$B", "$B/app", str(project), module_path="app", sources_root=str(tmp_path))
     monkeypatch.setattr(nots, "_create_pm", lambda _: pm)
     monkeypatch.setattr(nots, "_use_hermetic_node_modules", lambda _: hermetic)
     monkeypatch.setattr(nots, "_create_erm_json", lambda _: "{}")
@@ -196,7 +214,11 @@ def test_ts_check_preserves_data_and_runs_user_recipes_after_setup(monkeypatch, 
     def recipe_data_and_image_record(fields, unit, flat_args, spec_args):
         # Keep real field selection and serialization, without unrelated toolchain metadata.
         return create_dart_record(
-            [field for field in fields if field.__self__ in (nots.df.TestRecipes, nots.df.TestData, nots.df.DockerImage)],
+            [
+                field
+                for field in fields
+                if field.__self__ in (nots.df.TestRecipes, nots.df.TestData, nots.df.DockerImage)
+            ],
             unit,
             flat_args,
             spec_args,
@@ -207,16 +229,27 @@ def test_ts_check_preserves_data_and_runs_user_recipes_after_setup(monkeypatch, 
 
     nots._TS_CHECK_CONFIGURE(unit, "TS_TEST_FOR")
 
+    assert dependencies == ["linked", "peer"]
     assert len(records) == 1
     record = records[0][1]
     if check_type == "test":
         assert nots.df.deserialize_list(record[nots.df.DockerImage.KEY]) == [image]
-    expected_data = ["arcadia/app/fixture.json"] + ([] if hermetic else [policy])
+    expected_data = ["arcadia/app/fixture.json"]
+    if not hermetic:
+        if common_hooks:
+            expected_data.extend(
+                "arcadia/" + filename
+                for filename in ["app/local.cjs", "app/nots.yaml", "common.yaml", "shared.mjs", "shared.patch"]
+            )
+        expected_data.append(policy)
     assert nots.df.deserialize_list(record[nots.df.TestData.KEY]) == expected_data
     setup = "extract-node-modules-layer" if hermetic else "install-node-modules"
     assert base64.b64decode(record[nots.df.TestRecipes.KEY]).decode().split() == [
         setup,
         "extract-outputs",
+        "app",
+        "linked",
+        "peer",
         "podman-compose",
     ]
 
@@ -243,6 +276,52 @@ def test_tarballs_platform_uses_action_configuration(settings, expected):
         assert values["_PREPARE_DEPS_PLATFORM_ARG"] == "--tarballs-platform " + " ".join(expected)
     else:
         assert "_PREPARE_DEPS_PLATFORM_ARG" not in values
+
+
+@pytest.mark.parametrize("resources_first", [False, True])
+def test_nots_reports_unsupported_windows_host_once(monkeypatch, resources_first):
+    values = {"HOST_OS_WINDOWS": "yes"}
+    errors = []
+    peers = []
+    unit = SimpleNamespace(get=values.get, set=lambda pair: values.update([pair]), onpeerdir=peers.extend)
+    monkeypatch.setattr(nots.ymake, "report_configure_error", errors.append, raising=False)
+
+    configure = [(nots._NOTS_TOOL_CONFIGURE, ()), (nots._PEERDIR_TS_RESOURCE, ("pnpm",))]
+    if resources_first:
+        configure.reverse()
+    for configure_macro, args in configure:
+        configure_macro(unit, *args)
+        assert errors == ["Tier-0 frontend builds do not support Windows hosts. Use a Linux or macOS host."]
+        assert peers == []
+        assert "NOTS_TOOL" not in values
+
+
+@pytest.mark.parametrize("host_os", ["HOST_OS_LINUX", "HOST_OS_DARWIN"])
+def test_nots_configures_windows_target_on_supported_host(monkeypatch, tmp_path, host_os):
+    from build.plugins.lib.nots import package_manager
+
+    monkeypatch.setitem(sys.modules, "lib.nots.package_manager", package_manager)
+    values = {host_os: "yes", "OS_WINDOWS": "yes", "TS_USE_PREBUILT_NOTS_TOOL": "yes", "TS_RAISE": "yes"}
+    errors = []
+    peers = []
+    unit = SimpleNamespace(
+        get=values.get, set=lambda pair: values.update([pair]), onpeerdir=peers.extend, resolve=lambda path: path
+    )
+    (tmp_path / "package.json").write_text("{}")
+    catalog = tmp_path / "catalog.json"
+    catalog.write_text("{}")
+    monkeypatch.setattr(nots, "_get_source_path", lambda _: str(tmp_path))
+    monkeypatch.setattr(nots, "_arc_path", lambda *_: catalog)
+    monkeypatch.setattr(nots, "_create_erm_json", lambda _: SimpleNamespace(data={}))
+    monkeypatch.setattr(nots, "_select_matching_version", lambda *_: SimpleNamespace(major=24))
+    monkeypatch.setattr(nots.ymake, "report_configure_error", errors.append, raising=False)
+
+    nots._NOTS_TOOL_CONFIGURE(unit)
+    nots._PEERDIR_TS_RESOURCE(unit, "pnpm")
+
+    assert errors == []
+    assert peers == ["build/platform/bun", "build/external_resources/pnpm"]
+    assert '${tool:"devtools/frontend_build_platform/nots/builder"}' in values["NOTS_TOOL"]
 
 
 @pytest.mark.parametrize("configure", [nots._TS_PROTO_CONFIGURE, nots._PREPARE_DEPS_CONFIGURE])

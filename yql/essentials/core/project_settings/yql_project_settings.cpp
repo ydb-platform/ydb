@@ -1,42 +1,23 @@
 #include "yql_project_settings.h"
 
-#include <library/cpp/yson/node/node_io.h>
+#include <yql/essentials/core/user_data/file_name.h>
 
+#include <util/generic/hash_set.h>
 #include <util/generic/yexception.h>
+#include <util/string/strip.h>
 
 #include <utility>
 
 namespace NYql {
 
-TProjectSettings TProjectSettings::FromJson(TStringBuf json) {
-    return FromYson(NYT::NodeFromJsonString(json));
-}
-
-TProjectSettings TProjectSettings::FromYson(const NYT::TNode& settings) {
-    Y_ENSURE(settings.IsMap(), "Project settings must be a map");
-    TProjectSettings projectSettings;
-    if (settings.HasKey("Pragmas")) {
-        for (const auto& pragma : settings["Pragmas"].AsList()) {
-            TVector<TString> values;
-            for (const auto& value : pragma["Value"].AsList()) {
-                values.push_back(value.AsString());
-            }
-            projectSettings.AddPragma(pragma["Name"].AsString(), std::move(values));
-        }
+void TProjectSettings::ValidateFiles() const {
+    THashSet<TString> names;
+    for (const auto& file : Files) {
+        Y_ENSURE(!StripString(TStringBuf(file.Name)).empty(), "Project file name must not be blank");
+        auto fullName = NUserData::MakeFullName(file.Name);
+        Y_ENSURE(fullName.StartsWith(NUserData::HomePath), "Only " << NUserData::HomePath << " prefix is allowed for project files: " << file.Name);
+        Y_ENSURE(names.insert(std::move(fullName)).second, "Duplicate project file name: " << file.Name);
     }
-    return projectSettings;
-}
-
-NYT::TNode TProjectSettings::ToYson() const {
-    auto pragmas = NYT::TNode::CreateList();
-    for (const auto& pragma : Pragmas) {
-        auto values = NYT::TNode::CreateList();
-        for (const auto& value : pragma.Value) {
-            values.Add(value);
-        }
-        pragmas.Add(NYT::TNode()("Name", pragma.Name)("Value", values));
-    }
-    return NYT::TNode()("Pragmas", pragmas);
 }
 
 void TProjectSettings::AddPragma(TString name, TVector<TString> values) {

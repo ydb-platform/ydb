@@ -18,6 +18,7 @@ struct TControllerCommand {
     EOperationKind Action = EOperationKind::Failover;
     std::optional<TString> Target;
     TString PlanId;
+    bool AcknowledgeDatabaseRisk = false;
 
     bool operator==(const TControllerCommand&) const = default;
 };

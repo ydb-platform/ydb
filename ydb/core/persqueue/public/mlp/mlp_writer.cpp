@@ -1,6 +1,7 @@
 #include "mlp_writer.h"
 
 #include <ydb/core/persqueue/public/constants.h>
+#include <ydb/core/persqueue/public/utils.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
 #include <ydb/public/api/protos/ydb_topic.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/codecs.h>
@@ -46,13 +47,19 @@ void TWriterActor::Handle(NDescriber::TEvDescribeTopicsResponse::TPtr& ev) {
     ChildActorId = {};
 
     auto& topics = ev->Get()->Topics;
-    AFL_ENSURE(topics.size() == 1)("s", topics.size());
+    YDB_LOG_ENSURE(topics.size() == 1,
+        {"s", topics.size()});
 
     auto& topic = topics.begin()->second;
     DescribeStatus = topic.Status;
     switch(topic.Status) {
         case NDescriber::EStatus::Success: {
             TopicInfo = topic.Info;
+            if (const auto error = GetWriteModeError(TopicInfo->Description.GetPQTabletConfig())) {
+                Status = error->Status;
+                ErrorDescription = error->Reason;
+                return ReplyErrorAndDie();
+            }
             return DoWrite();
         }
         default: {
@@ -112,7 +119,7 @@ size_t SerializeTo(TWriterSettings::TMessage& item, ::NKikimrClient::TPersQueueP
 
     TString dataStr;
     bool res = proto.SerializeToString(&dataStr);
-    AFL_ENSURE(res);
+    YDB_LOG_ENSURE(res);
     cmdWrite.SetData(dataStr);
 
     return totalSize;
@@ -138,7 +145,8 @@ void TWriterActor::DoWrite() {
             partition = TopicInfo->PartitionChooser->GetRandomPartition();
         }
 
-        AFL_ENSURE(partition)("t", TopicInfo->Description.GetName());
+        YDB_LOG_ENSURE(partition,
+            {"t", TopicInfo->Description.GetName()});
 
         PendingMessages.push_back({
             .Index = message.Index,
@@ -171,7 +179,8 @@ void TWriterActor::DoWrite() {
         }
 
         const auto* node = TopicInfo->PartitionGraph->GetPartition(partitionId);
-        AFL_ENSURE(node)("p", partitionId);
+        YDB_LOG_ENSURE(node,
+            {"p", partitionId});
         SendToTablet(node->TabletId, request.release());
         ++PendingRequests;
     }
@@ -288,6 +297,8 @@ void TWriterActor::ReplyIfPossible() {
     }
 
     auto response = std::make_unique<TEvWriteResponse>();
+    response->Status = Status;
+    response->ErrorDescription = ErrorDescription;
     response->DescribeStatus = DescribeStatus;
     if (TopicInfo) {
         response->BalancerTabletId = TopicInfo->Description.GetBalancerTabletID();

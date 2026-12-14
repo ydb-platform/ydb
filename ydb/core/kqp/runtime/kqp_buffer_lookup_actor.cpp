@@ -1,5 +1,7 @@
 #include "kqp_buffer_lookup_actor.h"
 
+#include "kqp_write_stats.h"
+
 #include <ydb/core/kqp/tracing/kqp_query_rendering.h>
 #include <ydb/core/kqp/tracing/kqp_shard_rendering.h>
 #include <ydb/core/base/tablet_pipecache.h>
@@ -7,13 +9,14 @@
 #include <ydb/core/kqp/gateway/kqp_gateway.h>
 #include <ydb/core/kqp/runtime/kqp_read_iterator_common.h>
 #include <ydb/core/kqp/runtime/kqp_stream_lookup_worker.h>
-#include <ydb/core/protos/kqp_stats.pb.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/wilson_ids/wilson.h>
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor_log.h>
-#include <ydb/library/yql/dq/actors/protos/dq_stats.pb.h>
 #include <yql/essentials/public/issue/yql_issue_message.h>
+
+#include <unordered_set>
+#include <utility>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_COMPUTE
 
@@ -51,7 +54,6 @@ private:
         ui64 LookupColumnsCount = 0;
         std::optional<NKikimrDataEvents::TMvccSnapshot> MvccSnapshot;
 
-        bool ResolvePending = false;
         bool IsUniqueCheck = false;
         bool FailOnUniqueCheck = false;
 
@@ -62,6 +64,7 @@ private:
 
     struct TShardState {
         bool HasPipe = false;
+        std::unordered_set<ui64> PendingRequests;
     };
 
     struct TReadState {
@@ -123,9 +126,10 @@ public:
     void Unlink() override {
         YDB_LOG_ENSURE(ReadIdToState.empty());
 
-        for (auto& [_, state] : ShardToState) {
-            state.HasPipe = false;
+        if (!std::exchange(LinkedPipeCache, false)) {
+            return;
         }
+        ShardToState = {};
         Send(PipeCacheId, new TEvPipeCache::TEvUnlink(0));
     }
 
@@ -285,6 +289,8 @@ public:
         YDB_LOG_ENSURE(state.ReadsInflight == 0);
         YDB_LOG_ENSURE(state.Worker->AllRowsProcessed());
 
+        // A unique-index check with only unchanged or NULL keys still appears in table_access.
+        HasTableAccess = true;
         state.IsUniqueCheck = isUnique;
         state.FailOnUniqueCheck = immediateFail;
 
@@ -293,7 +299,9 @@ public:
         }
 
         if (!Partitioning) {
-            state.ResolvePending = !state.Worker->AllRowsProcessed();
+            if (!state.Worker->AllRowsProcessed()) {
+                PendingResolves.insert(cookie);
+            }
             return;
         }
 
@@ -315,14 +323,21 @@ public:
         }
     }
 
+    void FinishTask(ui64 cookie) override {
+        YDB_LOG_ENSURE(!PendingResolves.contains(cookie) && CookieToLookupState.at(cookie).ReadsInflight == 0);
+        TGuard<NMiniKQL::TScopedAlloc> allocGuard(*Settings.Alloc);
+        CookieToLookupState.at(cookie).Worker->ClearResults(Settings.Alloc->Ref());
+        YDB_LOG_ENSURE(CookieToLookupState.erase(cookie) == 1);
+    }
+
     bool HasResult(ui64 cookie) override {
         const auto& state = CookieToLookupState.at(cookie);
-        return !state.ResolvePending && state.ReadsInflight == 0 && !state.Worker->AllRowsProcessed();
+        return !PendingResolves.contains(cookie) && state.ReadsInflight == 0 && !state.Worker->AllRowsProcessed();
     }
 
     bool IsEmpty(ui64 cookie) override {
         const auto& state = CookieToLookupState.at(cookie);
-        return !state.ResolvePending && state.ReadsInflight == 0 && state.Worker->AllRowsProcessed();
+        return !PendingResolves.contains(cookie) && state.ReadsInflight == 0 && state.Worker->AllRowsProcessed();
     }
 
     void ExtractResult(ui64 cookie, std::function<void(TConstArrayRef<TCell>)>&& callback) override {
@@ -419,7 +434,9 @@ public:
             ShardReadTrace.Start(LookupActorSpan, shardId, readId));
 
         shardState.HasPipe = true;
+        LinkedPipeCache = true;
 
+        YDB_LOG_ENSURE(shardState.PendingRequests.insert(readId).second);
         YDB_LOG_ENSURE(ReadIdToState.emplace(
             readId,
             TReadState {
@@ -456,9 +473,13 @@ public:
         YDB_LOG_ENSURE(lookupState.Worker);
         YDB_LOG_ENSURE(lookupState.ReadsInflight > 0);
 
-        // At current time don't add shard partitioning metadata for reads. (Read Committed doesn't collect locks for reads.)
-        Settings.TxManager->AddShard(shardId, false, lookupState.Worker->GetTablePath());
-        Settings.TxManager->AddAction(shardId, IKqpTransactionManager::EAction::READ);
+        // A Read Committed lookup without locks has nothing to validate at commit.
+        // Registering it could leave an obsolete PREPARE target after a split.
+        if (Settings.LockMode != NKikimrDataEvents::PESSIMISTIC_NONE
+                || !record.GetTxLocks().empty() || !record.GetBrokenTxLocks().empty()) {
+            Settings.TxManager->AddShard(shardId, false, lookupState.Worker->GetTablePath());
+            Settings.TxManager->AddAction(shardId, IKqpTransactionManager::EAction::READ);
+        }
         Settings.TxManager->AddParticipantNode(ev->Sender.NodeId());
 
         TStringBuilder txLocks;
@@ -588,6 +609,7 @@ public:
 
         if (finished) {
             --lookupState.ReadsInflight;
+            YDB_LOG_ENSURE(ShardToState.at(shardId).PendingRequests.erase(readIt->first) == 1);
             ReadIdToState.erase(readIt);
         } else {
             YDB_LOG_ENSURE(record.HasContinuationToken());
@@ -617,6 +639,7 @@ public:
                 LookupActorSpan.GetTraceId());
 
             shardState.HasPipe = true;
+            LinkedPipeCache = true;
             YDB_LOG_DEBUG("Sent TEvReadAck to datashard",
                 {"logPrefix", this->LogPrefix},
                 {"shard", shardId});
@@ -636,24 +659,25 @@ public:
             ));
         }
 
-        Settings.Callbacks->OnLookupTaskFinished();
+        if (lookupState.ReadsInflight == 0 && !PendingResolves.contains(cookie)) {
+            Settings.Callbacks->OnLookupTaskFinished(cookie, Settings.TableId.PathId);
+        }
     }
 
     void Handle(TEvPipeCache::TEvDeliveryProblem::TPtr& ev) {
         YDB_LOG_DEBUG("Received TEvDeliveryProblem from datashard",
             {"logPrefix", this->LogPrefix},
             {"tablet", ev->Get()->TabletId});
-        ShardToState.at(ev->Get()->TabletId).HasPipe = false;
-
-        TVector<ui64> toRetry;
-        for (const auto& [readId, readState] : ReadIdToState) {
-            if (readState.ShardId == ev->Get()->TabletId && !readState.Blocked) {
-                Settings.Counters->IteratorDeliveryProblems->Inc();
-                toRetry.push_back(readId);
-            }
+        auto* shard = ShardToState.FindPtr(ev->Get()->TabletId);
+        if (!shard) {
+            // A delivery notification can arrive after the statement unlinked this pipe.
+            return;
         }
-
-        for (const auto& readId : toRetry) {
+        shard->HasPipe = false;
+        // An immediate retry may register a new request on the same pipe.
+        const TVector<ui64> toRetry(shard->PendingRequests.begin(), shard->PendingRequests.end());
+        for (const auto readId : toRetry) {
+            Settings.Counters->IteratorDeliveryProblems->Inc();
             if (!RetryTableRead(readId, true)) {
                 return RuntimeError(
                     NYql::NDqProto::StatusIds::UNAVAILABLE,
@@ -690,6 +714,7 @@ public:
             {"table", lookupState.Worker->GetTablePath()},
             {"failedReadId", failedReadId},
             {"shardId", failedRead.ShardId});
+        YDB_LOG_ENSURE(ShardToState.at(failedRead.ShardId).PendingRequests.erase(failedReadId) == 1);
         failedRead.Blocked = true;
 
         TDuration delay;
@@ -744,8 +769,8 @@ public:
         --lookupState.ReadsInflight;
         const auto guard = Settings.TypeEnv.BindAllocator();
         lookupState.Worker->ResetRowsProcessing(failedReadId);
+        PendingResolves.insert(ReadIdToState.at(failedReadId).LookupCookie);
         ReadIdToState.erase(failedReadId);
-        lookupState.ResolvePending = true;
         return ResolveTableShards();
     }
 
@@ -805,20 +830,18 @@ public:
     }
 
     void ProcessResolveResult() {
-        for (auto& [cookie, state] : CookieToLookupState) {
-            if (state.ResolvePending) {
-                state.ResolvePending = false;
-                const auto guard = Settings.TypeEnv.BindAllocator();
-                StartLookupTask(cookie, state, state.IsUniqueCheck, state.FailOnUniqueCheck);
+        for (ui64 cookie : std::exchange(PendingResolves, {})) {
+            auto& state = CookieToLookupState.at(cookie);
+            const auto guard = Settings.TypeEnv.BindAllocator();
+            StartLookupTask(cookie, state, state.IsUniqueCheck, state.FailOnUniqueCheck);
 
-                if (state.ReadsInflight == 0) {
-                    RuntimeError(
-                        NYql::NDqProto::StatusIds::INTERNAL_ERROR,
-                        NYql::TIssuesIds::KIKIMR_INTERNAL_ERROR,
-                        TStringBuilder() << "Table: `" << Settings.TablePath
-                            << "` re-resolve dispatched no read requests.");
-                    return;
-                }
+            if (state.ReadsInflight == 0) {
+                RuntimeError(
+                    NYql::NDqProto::StatusIds::INTERNAL_ERROR,
+                    NYql::TIssuesIds::KIKIMR_INTERNAL_ERROR,
+                    TStringBuilder() << "Table: `" << Settings.TablePath
+                        << "` re-resolve dispatched no read requests.");
+                return;
             }
         }
     }
@@ -844,35 +867,15 @@ public:
         }
     }
 
-    void FillStats(NYql::NDqProto::TDqTaskStats* stats) override {
-        NYql::NDqProto::TDqTableStats* tableStats = nullptr;
-        for (size_t i = 0; i < stats->TablesSize(); ++i) {
-            auto* table = stats->MutableTables(i);
-            if (table->GetTablePath() == Settings.TablePath) {
-                tableStats = table;
-            }
+    void FillStats(TWriteStatsAccumulator& stats) override {
+        if (std::exchange(HasTableAccess, false)) {
+            auto& table = stats.Table(Settings.TablePath);
+            table.SetReadRows(table.GetReadRows() + std::exchange(ReadRowsCount, 0));
+            table.SetReadBytes(table.GetReadBytes() + std::exchange(ReadBytesCount, 0));
         }
-        if (!tableStats) {
-            tableStats = stats->AddTables();
-            tableStats->SetTablePath(Settings.TablePath);
-        }
-
-        tableStats->SetReadRows(tableStats->GetReadRows() + ReadRowsCount);
-        tableStats->SetReadBytes(tableStats->GetReadBytes() + ReadBytesCount);
-
-        ReadRowsCount = 0;
-        ReadBytesCount = 0;
-
-        // Add lock stats for broken locks
-        if (BrokenLocksCount > 0) {
-            NKqpProto::TKqpTaskExtraStats extraStats;
-            if (stats->HasExtra()) {
-                stats->GetExtra().UnpackTo(&extraStats);
-            }
-            extraStats.MutableLockStats()->SetBrokenAsVictim(
-                extraStats.GetLockStats().GetBrokenAsVictim() + BrokenLocksCount);
-            stats->MutableExtra()->PackFrom(extraStats);
-            BrokenLocksCount = 0;
+        if (BrokenLocksCount) {
+            auto& locks = stats.LockStats();
+            locks.SetBrokenAsVictim(locks.GetBrokenAsVictim() + std::exchange(BrokenLocksCount, 0));
         }
     }
 
@@ -893,10 +896,13 @@ private:
     const TString LogPrefix;
     TVector<NScheme::TTypeInfo> KeyColumnTypes;
 
+    // A disconnected shard may still have a subscription to release at the statement boundary.
+    bool LinkedPipeCache = false;
     const TActorId PipeCacheId = NKikimr::MakePipePerNodeCacheID(false);
 
     THashMap<ui64, TLookupState> CookieToLookupState;
     THashMap<ui64, TShardState> ShardToState;
+    THashSet<ui64> PendingResolves;
     THashMap<ui64, TReadState> ReadIdToState;
 
     ui64 ReadId = 0;
@@ -905,6 +911,7 @@ private:
     bool ResolveShardsInProgress = false;
 
     // stats
+    bool HasTableAccess = false;
     ui64 ReadRowsCount = 0;
     ui64 ReadBytesCount = 0;
     ui64 BrokenLocksCount = 0;

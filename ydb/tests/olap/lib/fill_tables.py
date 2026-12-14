@@ -171,6 +171,46 @@ def _cli_token_env():
     return {}
 
 
+def _quote_table(table):
+    quoted_table = table.replace('\\', '\\\\').replace('`', '\\`')
+    return f'`{quoted_table}`'
+
+
+def _has_base_statistics(plan):
+    nodes = [plan.get('Plan', {})]
+    while nodes:
+        node = nodes.pop()
+        for op in node.get('Operators', []):
+            if op.get('Name') == 'TableFullScan':
+                return float(op.get('E-Size', 0)) > 0
+        nodes.extend(node.get('Plans', []))
+    return False
+
+
+def _wait_base_statistics(pool, tables, timeout):
+    # Without a size estimate ANALYZE can scan every shard separately, even for small tables.
+    deadline = monotonic() + timeout
+    pending = set(tables)
+    LOGGER.info('Waiting for base statistics for %d column tables', len(pending))
+    while pending and monotonic() < deadline:
+        for table in list(pending):
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                break
+            try:
+                with pool.checkout(timeout=remaining) as session:
+                    plan = session.explain(f'SELECT * FROM {_quote_table(table)}', result_format=ydb.QueryExplainResultFormat.DICT)
+                if _has_base_statistics(plan):
+                    pending.remove(table)
+            except (ydb.Error, ValueError, TypeError) as error:
+                LOGGER.warning('Cannot estimate size of %s via EXPLAIN: %s', table, error)
+                pending.remove(table)
+        if pending:
+            sleep(max(0, min(5, deadline - monotonic())))
+    if pending:
+        LOGGER.warning('Starting ANALYZE without confirmed base statistics for %s', sorted(pending))
+
+
 class TableFiller:
     def __init__(self, cli: str, *, static_nodes=None, key_file='', token_file='', resource_parts=16, attempts=3):
         self.cli = os.path.abspath(cli)
@@ -567,14 +607,18 @@ class TableFiller:
                 LOGGER.info('Waiting for compaction of %s (%d column tables)', path, len(column_tables))
                 wait_column_compaction(column_tables, execute_query, timeout=compaction_time_left(deadline), interval=5)
 
-            LOGGER.info('Analyzing %d tables under %s', len(row_tables) + len(column_tables), path)
-            statements = []
-            for table in row_tables + column_tables:
-                quoted_table = table.replace('\\', '\\\\').replace('`', '\\`')
-                statements.append(f'ANALYZE `{quoted_table}`;')
-            settings = ydb.BaseRequestSettings().with_timeout(timeout)
+            def analyze(table):
+                LOGGER.info('Analyzing %s', table)
+                settings = ydb.BaseRequestSettings().with_timeout(timeout)
+                pool.execute_with_retries(f'ANALYZE {_quote_table(table)};', settings=settings)
+
             with ydb.QuerySessionPool(driver) as pool:
-                pool.execute_with_retries('\n'.join(statements), settings=settings)
+                if column_tables:
+                    _wait_base_statistics(pool, column_tables, timeout=min(timeout, 120))
+                with ThreadPoolExecutor() as executor:
+                    jobs = [executor.submit(analyze, table) for table in row_tables + column_tables]
+                    for job in jobs:
+                        job.result()
 
     @staticmethod
     def _validate_dataset(dataset: Dataset, *, initialize):
@@ -770,7 +814,7 @@ def main():
     parser.add_argument('--resource-parts', type=int, default=16)
     parser.add_argument('--attempts', type=int, default=3)
     parser.add_argument('--compaction-timeout', type=int, default=3600,
-                        help='Timeout in seconds for compaction and for each dataset ANALYZE request. Use 0 to skip both (default: 3600)')
+                        help='Timeout in seconds for compaction and for each table ANALYZE request. Use 0 to skip both (default: 3600)')
     parser.add_argument('--datashard-compaction', choices=('sdk', 'legacy'), default='sdk',
                         help='DataShard compaction method (default: sdk)')
     auth = parser.add_mutually_exclusive_group()

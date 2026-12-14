@@ -420,6 +420,8 @@ def test_compaction_uses_import_table_selection(monkeypatch, workload, selection
         queries.append(query)
 
     pool = MagicMock()
+    session = pool.__enter__.return_value.checkout.return_value.__enter__.return_value
+    session.explain.return_value = {'Plan': {'Operators': [{'Name': 'TableFullScan', 'E-Size': 123}]}}
     pool.__enter__.return_value.execute_with_retries.side_effect = execute_query
     monkeypatch.setattr(fill_tables, '_cli_token_env', lambda: {})
     monkeypatch.setattr(YdbCluster, 'get_ydb_driver', lambda: object())
@@ -434,7 +436,10 @@ def test_compaction_uses_import_table_selection(monkeypatch, workload, selection
 
     assert observed.get('row', []) == [f'/Root/db/data/{name}' for name in row_names]
     assert observed.get('column', []) == [f'/Root/db/data/{name}' for name in column_names]
-    assert queries == ['\n'.join(f'ANALYZE `/Root/db/data/{name}`;' for name in row_names + column_names)]
+    assert sorted(queries) == sorted(f'ANALYZE `/Root/db/data/{name}`;' for name in row_names + column_names)
+    assert sorted(call.args[0] for call in session.explain.call_args_list) == sorted(
+        f'SELECT * FROM `/Root/db/data/{name}`' for name in column_names
+    )
 
 
 def test_cli_zero_compaction_timeout_skips_compaction(monkeypatch):

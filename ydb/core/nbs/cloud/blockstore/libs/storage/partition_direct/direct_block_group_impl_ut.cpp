@@ -2527,6 +2527,85 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
         AssertLastListRequestToken(*transportPtr, pbuffers[0], token);
     }
 
+    // A disconnect handled after the connect succeeded, but before the listing
+    // waiting for that connect resumes, resets the connection without failing
+    // the waited future. The listing must not go out over the token of the
+    // reset connection: it fails and is asked again over the re-established
+    // connection.
+    Y_UNIT_TEST_F(
+        ShouldNotListPBufferOverConnectionResetDuringWait,
+        TDBGFixture)
+    {
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TStorageTransportMock>();
+        auto* transportPtr = transport.get();
+
+        const auto& pbuffers = transportPtr->GetPBufferIds();
+        const TPBufferKey key{.Generation = 1, .Lsn = 17};
+        transportPtr->ListResponsesByPBufferId[pbuffers[0]] =
+            MakeFuture(TStorageTransportMock::MakeListing({key}));
+
+        auto firstConnect = transportPtr->SetPendingConnect(
+            EConnectionType::PBuffer,
+            pbuffers[0]);
+
+        auto dbg = MakeDirectBlockGroup(executor, std::move(transport));
+        auto initialReady = RunAndGetInitialReady(dbg, false);
+        WaitReady(executor, initialReady);
+        auto restored = RunOnExecutor(
+                            executor,
+                            [dbg] { return dbg->RestoreDBGPBuffers(0); })
+                            .GetValue(WaitTimeout);
+        DrainExecutor(executor);
+        UNIT_ASSERT_VALUES_EQUAL(
+            0,
+            CountListRequests(*transportPtr, pbuffers[0]));
+
+        auto reconnect = transportPtr->SetPendingConnect(
+            EConnectionType::PBuffer,
+            pbuffers[0]);
+        // The connect result is handled first and wakes the listing up, and
+        // the disconnect is handled before the listing resumes.
+        RunOnExecutor(
+            executor,
+            [&]
+            {
+                firstConnect.SetValue(MakeConnectResultWithToken(
+                    NDDisk::TConnectionToken{1, 11}));
+                transportPtr->FireDisconnect(
+                    EConnectionType::PBuffer,
+                    pbuffers[0],
+                    pbuffers[0].NodeId);
+                return true;
+            })
+            .GetValue(WaitTimeout);
+        DrainExecutor(executor);
+        DrainExecutor(executor);
+        UNIT_ASSERT_VALUES_EQUAL(
+            2,
+            transportPtr
+                ->GetConnectCredentials(EConnectionType::PBuffer, pbuffers[0])
+                .size());
+        UNIT_ASSERT_VALUES_EQUAL_C(
+            0,
+            CountListRequests(*transportPtr, pbuffers[0]),
+            "the token of the reset connection must not be used");
+        UNIT_ASSERT(!restored.HasValue());
+
+        const NDDisk::TConnectionToken token{2, 22};
+        reconnect.SetValue(MakeConnectResultWithToken(token));
+
+        const auto response = WaitFuture(executor, restored, WaitTimeout);
+        UNIT_ASSERT_C(!HasError(response.Error), FormatError(response.Error));
+        UNIT_ASSERT_VALUES_EQUAL(1, response.Meta.size());
+        UNIT_ASSERT_VALUES_EQUAL(0, response.Meta[0].HostIndex);
+        UNIT_ASSERT_VALUES_EQUAL(key.Lsn, response.Meta[0].PBufferKey.Lsn);
+        UNIT_ASSERT_VALUES_EQUAL(
+            1,
+            CountListRequests(*transportPtr, pbuffers[0]));
+        AssertLastListRequestToken(*transportPtr, pbuffers[0], token);
+    }
+
     // A connect result of an attempt already superseded by a reconnect must
     // not resolve the promise of the reconnect: resolving it twice terminates.
     // The interconnect transport drops the result of a connect pending at a

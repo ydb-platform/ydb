@@ -1413,16 +1413,31 @@ NThreading::TFuture<TListPBufferResponse> TDirectBlockGroup::ListPBuffers(
         return MakeFuture(TListPBufferResponse{.Error = connectError});
     }
 
+    // The connection is looked up after the wait: a host added meanwhile may
+    // have relocated the connections.
+    const auto& connection = Connections.GetPBuffer(hostIndex);
+    // A disconnect handled after the waited connect succeeded resets the
+    // connection without failing the waited future, and leaves the token of
+    // the reset connection in place. Only a connect that is current and
+    // successful permits the listing.
+    const auto& currentConnectFuture = connection.GetFuture();
+    if (!currentConnectFuture.HasValue()) {
+        return MakeFuture(TListPBufferResponse{
+            .Error = MakeError(E_REJECTED, "PBuffer connection reset")});
+    }
+    if (HasError(currentConnectFuture.GetValue())) {
+        return MakeFuture(
+            TListPBufferResponse{.Error = currentConnectFuture.GetValue()});
+    }
+
     auto promise = NewPromise<TListPBufferResponse>();
     auto result = promise.GetFuture();
 
     using TEvListPersistentBufferResult =
         NKikimrBlobStorage::NDDisk::TEvListPersistentBufferResult;
 
-    // The connection is looked up after the wait: a host added meanwhile may
-    // have relocated the connections.
-    auto future = StorageTransport->ListPBufferEntries(
-        Connections.GetPBuffer(hostIndex).HostConnection);
+    auto future =
+        StorageTransport->ListPBufferEntries(connection.HostConnection);
 
     future.Subscribe(
         [promise = std::move(promise),

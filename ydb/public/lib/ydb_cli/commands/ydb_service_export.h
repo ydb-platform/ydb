@@ -58,6 +58,7 @@ public:
 
 protected:
     void ParseItems(TConfig& config, const TString& optionName);
+    bool ShouldExpandItems() const;
 
     struct TItemFields {
         TString Source;

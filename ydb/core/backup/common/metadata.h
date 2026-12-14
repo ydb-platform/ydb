@@ -70,6 +70,10 @@ struct TSemaphoreMetadata {
     TString Name;
 };
 
+struct TDirectoryMetadata {
+    TMap<TString, TString> UserAttributes;
+};
+
 class TMetadata {
 public:
     TMetadata() = default;
@@ -85,8 +89,9 @@ public:
     void SetSourceDatabase(const TString& database);
     const TString& GetSourceDatabase() const;
 
-    void SetDirectoryAttributes(TMap<TString, TString> attributes);
-    const std::optional<TMap<TString, TString>>& GetDirectoryAttributes() const;
+    void SetDirectory(TDirectoryMetadata directory);
+    bool IsDirectory() const;
+    const TDirectoryMetadata& GetDirectory() const;
 
     void AddChangefeed(const TChangefeedMetadata& changefeed);
     const std::optional<std::vector<TChangefeedMetadata>>& GetChangefeeds() const;
@@ -123,8 +128,7 @@ private:
     TMap<TVirtualTimestamp, TLogMetadata::TPtr> Logs;
     TMaybeFail<ui64> Version;
     TString SourceDatabase;
-    // An empty map represents a directory with no user attributes.
-    std::optional<TMap<TString, TString>> DirectoryAttributes;
+    std::optional<TDirectoryMetadata> Directory;
 
     // Changefeeds:
     // Undefined (previous versions): we don't know if we see the export with changefeeds or without them, so list suitable S3 files to find out all changefeeds

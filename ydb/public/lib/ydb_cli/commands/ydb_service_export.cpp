@@ -3,18 +3,20 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/scheme/scheme.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/resources/ydb_resources.h>
 #include <ydb/public/lib/ydb_cli/common/exclude_item.h>
+#include <ydb/public/lib/ydb_cli/common/sys.h>
 #include <ydb/public/lib/ydb_cli/common/normalize_path.h>
 #include <ydb/public/lib/ydb_cli/common/print_operation.h>
 #include <ydb/public/lib/ydb_cli/common/recursive_list.h>
 #include <ydb/public/lib/ydb_cli/common/colors.h>
+
+#include <algorithm>
+#include <optional>
 
 #include <util/generic/is_in.h>
 #include <util/generic/serialized_enum.h>
 #include <library/cpp/getopt/small/completer.h>
 #include <util/string/builder.h>
 #include <util/string/hex.h>
-
-#include <algorithm>
 
 namespace NYdb {
 namespace NConsoleClient {
@@ -28,13 +30,14 @@ namespace {
     const char slashC = '/';
     const TStringBuf slash(&slashC, 1);
 
-    using TFilterOp = TRecursiveListSettings::TFilterOp;
-
     bool FilterTables(const NScheme::TSchemeEntry& entry) {
         return entry.Type == NScheme::ESchemeEntryType::Table;
     }
 
     bool FilterAllSupportedSchemeObjects(const NScheme::TSchemeEntry& entry) {
+        if (entry.Type == NScheme::ESchemeEntryType::Directory) {
+            return !IsInternalDir(entry);
+        }
         return IsIn({
             NScheme::ESchemeEntryType::Table,
             NScheme::ESchemeEntryType::ColumnTable,
@@ -75,40 +78,12 @@ namespace {
         return TStatus(EStatus::SUCCESS, {});
     }
 
-    TVector<std::pair<TString, TString>> ExpandItem(
-        NScheme::TSchemeClient& schemeClient,
-        NTable::TTableClient tableClient,
-        TStringBuf srcPath,
-        TStringBuf dstPath,
-        const TFilterOp& filter)
-    {
-        // cut trailing slash
-        srcPath.ChopSuffix(slash);
-        dstPath.ChopSuffix(slash);
-
-        auto ret = RecursiveList(schemeClient, TString{srcPath}, TRecursiveListSettings().Filter(filter));
-        NStatusHelpers::ThrowOnErrorOrPrintIssues(ret.Status);
-
-        const auto status = tableClient.RetryOperationSync([&ret](NTable::TSession session) {
-            return FilterNotExportableTables(session, ret.Entries);
+    bool SupportsExplicitItems(const TStatus& status) {
+        const auto& metadata = status.GetResponseMetadata();
+        const auto [begin, end] = metadata.equal_range(YDB_SERVER_HINTS);
+        return std::any_of(begin, end, [](const auto& header) {
+            return header.second == YDB_CLIENT_CAPABILITY_EXPLICIT_EXPORT_ITEMS;
         });
-        NStatusHelpers::ThrowOnErrorOrPrintIssues(status);
-
-        if (ret.Entries.size() == 1 && srcPath == ret.Entries[0].Name) {
-            return {{TString{srcPath}, TString{dstPath}}};
-        }
-
-        TVector<std::pair<TString, TString>> result;
-        for (const auto& table : ret.Entries) {
-            TStringBuilder dstPathBuilder;
-            if (dstPath) { // It is not recommended to use this path for encrypted exports, because it shows real database structure in S3
-                Y_ENSURE(TStringBuf(table.Name).StartsWith(srcPath));
-                dstPathBuilder << dstPath << TStringBuf(table.Name).SubStr(srcPath.size());
-            }
-            result.emplace_back(table.Name, dstPathBuilder);
-        }
-
-        return result;
     }
 
     template <typename TSettings>
@@ -117,15 +92,68 @@ namespace {
         NTable::TTableClient tableClient,
         TSettings& settings,
         const TVector<TRegExMatch>& exclusionPatterns,
-        const TFilterOp& filter = FilterTables)
+        const TString& database = {},
+        bool implicitRoot = false)
     {
-        auto items(std::move(settings.Item_));
-        for (const auto& item : items) {
-            for (const auto& [src, dst] : ExpandItem(schemeClient, tableClient, item.Src, item.Dst, filter)) {
-                settings.AppendItem({src, dst});
-            }
+        constexpr bool isYt = std::is_same_v<TSettings, NExport::TExportToYtSettings>;
+        TRecursiveListSettings listSettings;
+        if constexpr (isYt) {
+            listSettings.Filter(FilterTables);
+        } else {
+            listSettings.Filter(FilterAllSupportedSchemeObjects);
+            listSettings.ListDirectorySettings_.Header({{YDB_CLIENT_CAPABILITIES, YDB_CLIENT_CAPABILITY_EXPLICIT_EXPORT_ITEMS}});
         }
 
+        std::optional<bool> explicitItems;
+        auto items(std::move(settings.Item_));
+        for (const auto& item : items) {
+            TStringBuf src(item.Src);
+            TStringBuf dst(item.Dst);
+            src.ChopSuffix(slash);
+            dst.ChopSuffix(slash);
+
+            auto listing = RecursiveList(schemeClient, TString(src), listSettings);
+            NStatusHelpers::ThrowOnErrorOrPrintIssues(listing.Status);
+            if constexpr (!isYt) {
+                const bool supported = SupportsExplicitItems(listing.Status);
+                if (explicitItems && *explicitItems != supported) {
+                    throw TMisuseException() << "Directory export support changed while listing export items";
+                }
+                explicitItems = supported;
+                settings.ExplicitItems(supported);
+            }
+
+            // The explicit RPC checks attributes while resolving the selected
+            // entries. Legacy exports still require client-side table filtering.
+            if (!explicitItems.value_or(false)) {
+                const auto status = tableClient.RetryOperationSync([&listing](NTable::TSession session) {
+                    return FilterNotExportableTables(session, listing.Entries);
+                });
+                NStatusHelpers::ThrowOnErrorOrPrintIssues(status);
+            }
+
+            for (const auto& entry : listing.Entries) {
+                if (entry.Type == NScheme::ESchemeEntryType::Directory
+                    && (!explicitItems.value_or(false) || entry.Name == database || entry.Name == ".")) {
+                    continue;
+                }
+                typename TSettings::TItem expanded{.Src = entry.Name, .Dst = {}};
+                // Only legacy servers expect the common prefix copied into
+                // every item. The explicit API derives automatic destinations.
+                if (dst && !(implicitRoot && explicitItems.value_or(false))) {
+                    expanded.Dst = TStringBuilder() << dst << TStringBuf(entry.Name).SubStr(src.size());
+                }
+                if constexpr (!isYt) {
+                    if (*explicitItems) {
+                        expanded.ExpectedType = entry.Type;
+                        expanded.DestinationInherited = !expanded.Dst.empty() && TStringBuf(entry.Name) != src;
+                    }
+                }
+                settings.AppendItem(std::move(expanded));
+            }
+        }
+        // Filter logical names before the server merges aliases. For relative
+        // databases only the server knows the canonical path below source_path.
         ExcludeItems(settings, exclusionPatterns);
     }
 
@@ -368,12 +396,22 @@ void TCommandExportBase::Parse(TConfig& config) {
     ParseOutputFormats();
 }
 
+bool TCommandExportBase::ShouldExpandItems() const {
+    // Keep the CLI's logical-path filters and per-item destination semantics.
+    return !CommonDestinationPrefix || !ExclusionPatterns.empty();
+}
+
 void TCommandExportBase::ExtractParams(TConfig& config) {
     TClientCommand::ExtractParams(config);
 
+    const bool expandItems = ShouldExpandItems();
+    if (expandItems && CommonSourcePath) {
+        NConsoleClient::AdjustPath(CommonSourcePath, config);
+    }
     for (auto& item : Items) {
         if (CommonSourcePath && item.Source && item.Source[0] != '/'
-            && (config.Database.empty() || config.Database.StartsWith('/'))) {
+            && (config.Database.empty() || config.Database.StartsWith('/')
+                || expandItems)) {
             item.Source = CommonSourcePath + "/" + item.Source;
         }
         NConsoleClient::AdjustPath(item.Source, config);
@@ -451,10 +489,14 @@ int TCommandExportBase::Run(TConfig& config, TSettings& settings) {
 
     settings.IncludeIndexData(IncludeIndexData);
 
-    // YDB supported recursive directories handling along with --destination-prefix option.
-    // So if we use it, then we can suppose that YDB already supports expanding of items.
-    const bool expandItems = (!CommonDestinationPrefix || !ExclusionPatterns.empty());
+    const bool expandItems = ShouldExpandItems();
     const bool relativeDatabase = !config.Database.empty() && !config.Database.StartsWith('/');
+    const bool implicitRoot = settings.Item_.empty();
+    if (expandItems && implicitRoot) {
+        constexpr bool isFs = std::is_same_v<TSettings, NExport::TExportToFsSettings>;
+        const TString rootPath = relativeDatabase ? TString(".") : config.Database;
+        settings.AppendItem(typename TSettings::TItem{.Src = CommonSourcePath ? CommonSourcePath : rootPath, .Dst = !encryption && !isFs ? CommonDestinationPrefix : TString{}});
+    }
 
     const auto driver = CreateDriver(config);
 
@@ -467,81 +509,42 @@ int TCommandExportBase::Run(TConfig& config, TSettings& settings) {
     TTableClient tableClient(driver);
 
     if (expandItems) {
-        const char* hint = relativeDatabase ? YDB_CLIENT_CAPABILITY_DIRECTORY_EXPORT_RELATIVE : YDB_CLIENT_CAPABILITY_DIRECTORY_EXPORT;
-        const TDescribePathSettings::THeader capability{{YDB_CLIENT_CAPABILITIES, hint}};
-        const auto probe = schemeClient.DescribePath(relativeDatabase ? TString(".") : config.Database,
-            TDescribePathSettings().Header(capability)).GetValueSync();
-        bool serverExpandsDirectories = false;
-        if (probe.GetStatus() != EStatus::CLIENT_CALL_UNIMPLEMENTED && probe.GetStatus() != EStatus::UNSUPPORTED) {
-            NStatusHelpers::ThrowOnErrorOrPrintIssues(probe);
-            const auto [begin, end] = probe.GetResponseMetadata().equal_range(YDB_SERVER_HINTS);
-            serverExpandsDirectories = std::any_of(begin, end, [hint](const auto& header) { return header.second == hint; });
-        }
-        if (relativeDatabase && !serverExpandsDirectories && CommonSourcePath) {
-            // ListDirectory takes a database-relative path. Export resolves each item against source_path.
+        ExpandItems(schemeClient, tableClient, settings, relativeDatabase ? TVector<TRegExMatch>{} : ExclusionPatterns,
+            relativeDatabase ? TString(".") : config.Database, implicitRoot);
+        if (relativeDatabase) {
+            TStringBuf sourceRoot = CommonSourcePath ? TStringBuf(CommonSourcePath) : TStringBuf(".");
+            while (sourceRoot.ChopSuffix("/")) {
+            }
             for (auto& item : settings.Item_) {
-                if (!item.Src.empty() && item.Src.front() != '/') {
-                    item.Src = CommonSourcePath + "/" + TString(item.Src);
+                TStringBuf source(item.Src);
+                if (source.SkipPrefix(sourceRoot) && (source.empty() || source.StartsWith('/'))) {
+                    while (source.SkipPrefix("/")) {
+                    }
+                    item.Src = source.empty() ? TString(".") : TString(source);
+                }
+                if (!TStringBuf(item.Src).StartsWith('/')) {
+                    const TString normalizedSource = NormalizePath("/" + TString(item.Src));
+                    item.Src = normalizedSource.empty() ? TString(".") : normalizedSource.substr(1);
                 }
             }
-        }
-        if (settings.Item_.empty()) {
-            constexpr bool isFs = std::is_same_v<TSettings, NExport::TExportToFsSettings>;
-            TString source = CommonSourcePath ? CommonSourcePath : relativeDatabase ? TString(".") : config.Database;
-            if (serverExpandsDirectories) {
-                if (relativeDatabase) {
-                    source = ".";
-                } else {
-                    NConsoleClient::AdjustPath(source, config);
-                }
-            }
-            settings.AppendItem(typename TSettings::TItem{.Src = source, .Dst = !encryption && !isFs ? CommonDestinationPrefix : TString{}});
-        }
-        if (serverExpandsDirectories) {
-            settings.Header(capability);
-            // The probe and export can reach different nodes during an upgrade.
-            // A node without the capability must filter out the entire request.
-            settings.AppendExcludeRegexp(".*");
+            // Only the server knows how aliases resolve relative to the export root.
             for (const auto& pattern : ExclusionPatterns) {
                 settings.AppendExcludeRegexp(pattern.GetRegExpr().c_str());
             }
-        } else {
-            ExpandItems(schemeClient, tableClient, settings, relativeDatabase ? TVector<TRegExMatch>{} : ExclusionPatterns, FilterAllSupportedSchemeObjects);
-            if (relativeDatabase) {
-                TStringBuf sourceRoot = CommonSourcePath ? TStringBuf(CommonSourcePath) : TStringBuf(".");
-                while (sourceRoot.ChopSuffix("/")) {
-                }
-                for (auto& item : settings.Item_) {
-                    TStringBuf source(item.Src);
-                    if (source.SkipPrefix(sourceRoot) && (source.empty() || source.StartsWith('/'))) {
-                        while (source.SkipPrefix("/")) {
-                        }
-                        item.Src = source.empty() ? TString(".") : TString(source);
-                    }
-                    if (!TStringBuf(item.Src).StartsWith('/')) {
-                        const TString normalizedSource = NormalizePath("/" + TString(item.Src));
-                        item.Src = normalizedSource.empty() ? TString(".") : normalizedSource.substr(1);
-                    }
-                }
-                // Only the server knows how aliases resolve relative to the export root.
-                for (const auto& pattern : ExclusionPatterns) {
-                    settings.AppendExcludeRegexp(pattern.GetRegExpr().c_str());
-                }
-                if (ExclusionPatterns.size() > 1) {
-                    // Older servers join the patterns as (?:a)|(?:b), changing backreferences
-                    // and control verbs. This never matches; its start-only option makes those
-                    // servers fall back to matching the original expressions independently.
-                    settings.AppendExcludeRegexp("(*NO_START_OPT)(?!)");
-                }
+            if (!settings.ExplicitItems_ && ExclusionPatterns.size() > 1) {
+                // Older servers join the patterns as (?:a)|(?:b), changing backreferences
+                // and control verbs. This never matches; its start-only option makes those
+                // servers fall back to matching the original expressions independently.
+                settings.AppendExcludeRegexp("(*NO_START_OPT)(?!)");
             }
-            if (settings.Item_.empty()) {
-                if (!ExclusionPatterns.empty()) {
-                    Cerr << "No items to export after applying exclude filters" << Endl;
-                } else {
-                    Cerr << "No items to export" << Endl;
-                }
-                return EXIT_FAILURE;
+        }
+        if (settings.Item_.empty()) {
+            if (!ExclusionPatterns.empty()) {
+                Cerr << "No items to export after applying exclude filters" << Endl;
+            } else {
+                Cerr << "No items to export" << Endl;
             }
+            return EXIT_FAILURE;
         }
     }
 

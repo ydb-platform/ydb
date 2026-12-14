@@ -24,6 +24,37 @@ def test_hermetic_node_modules_requires_explicit_enablement(hermetic, local_cli,
     assert nots._use_hermetic_node_modules(unit) == (hermetic == "yes" and local_cli == "no" and supported == "yes")
 
 
+def test_ts_package_without_bundle_builds_workspace_peers_for_deploy(monkeypatch):
+    from build.plugins.lib.nots.package_manager import common_config
+
+    monkeypatch.setitem(sys.modules, "lib.nots.package_manager.common_config", common_config)
+    monkeypatch.setattr(common_config, "common_config_inputs", lambda *_: [])
+    values = {"_TS_PACKAGE": "yes", "TS_HERMETIC_NODE_MODULES": "no"}
+    peers = []
+    unit = SimpleNamespace(
+        get=values.get, get_subst=values.get, set=lambda pair: values.update([pair]), onpeerdir=peers.extend
+    )
+    pj = SimpleNamespace(
+        has_dependencies=lambda: True, get_pnpm_patched_dependencies=lambda: {}, get_use_prebuilder=lambda: False
+    )
+    pm = SimpleNamespace(
+        module_path="apps/app",
+        sources_path="/src/apps/app",
+        sources_root="/src",
+        load_package_json_from_dir=lambda _: pj,
+        load_lockfile_from_dir=lambda _: None,
+        get_local_peers=lambda *_: ["libs/peer"],
+    )
+    monkeypatch.setattr(nots, "_create_pm", lambda _: pm)
+    monkeypatch.setattr(nots, "_configure_pnpm_settings", lambda *_: (None, None, {}))
+
+    nots._NODE_MODULES_CONFIGURE(unit)
+
+    assert peers == ["libs/peer"]
+    assert "${hide:PEERS_LATE_OUTS}" in values["_NODE_MODULES_INOUTS"]
+    assert "_NODE_MODULES_BUNDLE_ARG" not in values
+
+
 @pytest.mark.parametrize(
     ("for_mod", "expected_error"),
     [

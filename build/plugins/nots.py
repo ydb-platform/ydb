@@ -1006,7 +1006,8 @@ def _NODE_MODULES_CONFIGURE(unit: ymake.Unit) -> None:
                 bundle_args += " --nm-bundle-prod yes"
             unit.set(["_NODE_MODULES_BUNDLE_ARG", bundle_args])
 
-        if not use_hermetic_node_modules and (unit.get("_TS_PACKAGE") != "yes" or nm_bundle_needed):
+        # nots deploy needs built workspace peers even for TS_PACKAGE without a node_modules bundle.
+        if not use_hermetic_node_modules:
             unit.onpeerdir(pm.get_local_peers(pj, settings))
             __set_append(unit, "_NODE_MODULES_INOUTS", "${hide:PEERS_LATE_OUTS}")
 

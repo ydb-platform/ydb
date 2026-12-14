@@ -313,6 +313,9 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             if (MaybeRetry(*req, result)) {
                 return;
             }
+            if (IsRetryableError(result)) {
+                return Undescribed(*req, result);
+            }
             return Fail(TStringBuilder() << "Cannot describe table " << req->SrcPath << ": " << StatusString(result));
         }
 
@@ -342,6 +345,9 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         if (!result.IsSuccess()) {
             if (MaybeRetry(*req, result)) {
                 return;
+            }
+            if (IsRetryableError(result)) {
+                return Undescribed(*req, result);
             }
             return Fail(TStringBuilder() << "Cannot describe topic " << req->SrcPath << ": " << StatusString(result));
         }
@@ -482,6 +488,18 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         MaybeDone();
     }
 
+    // Kept without targets, so its row stays; the round is not a full walk, so the next poll walks again.
+    void Undescribed(const TRequest& req, const NYdb::TStatus& status) {
+        YDB_LOG_WARN("Object not described this round",
+            {"path", req.SrcPath},
+            {"status", StatusString(status)});
+        Partial = true;
+        if (!Result->Error) {
+            Result->Error = TStringBuilder() << "Cannot describe " << req.SrcPath << ": " << StatusString(status);
+        }
+        MaybeDone();
+    }
+
     static bool IsKind(NYdb::NScheme::ESchemeEntryType type, TReplication::ETargetKind kind) {
         switch (kind) {
         case TReplication::ETargetKind::Topic:
@@ -520,6 +538,17 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             Inflight.erase(it);
             return StartWalk();
         }
+        if (it->second.Kind == EKind::DescribeTable || it->second.Kind == EKind::DescribeTopic) {
+            // Handled like the SDK's own deadline reply, whichever comes first; the late one finds no request.
+            auto req = TakeRequest(id);
+            NYdb::NIssue::TIssues issues;
+            issues.AddIssue("Request timeout");
+            const NYdb::TStatus status(NYdb::EStatus::CLIENT_DEADLINE_EXCEEDED, std::move(issues));
+            if (MaybeRetry(*req, status)) {
+                return;
+            }
+            return Undescribed(*req, status);
+        }
         const TString path = it->second.SrcPath;
         Inflight.erase(it); // its timer fired and its SDK call ends with it: nothing to wait for
         Fail(TStringBuilder() << "Request timeout: " << path);
@@ -556,7 +585,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                 return;
             }
         }
-        if (VanishedObjects) {
+        if (VanishedObjects || Partial) {
             // A scheme cache behind the listing reads as vanished: this round must not count as a full walk.
             Result->Version.reset();
             Result->VersionCoversScope = false;
@@ -696,6 +725,7 @@ private:
     THashMap<TString, TVector<TRequest>> ConfirmQueue; // failed topic describes by directory, not yet listed again
     THashMap<TString, TVector<TRequest>> ConfirmBatches; // the same, while their directory is listed again
     bool Checking = false;
+    bool Partial = false; // an object was left undescribed
     bool RootNotDirectory = false;
     THolder<TResult> Result;
 

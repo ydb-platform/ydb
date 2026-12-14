@@ -185,6 +185,7 @@ class TMockProxy: public TActor<TMockProxy> {
         const auto key = "table:" + path;
         State->CallTimes[key] = TActivationContext::Now();
         if (State->Silent.contains(key)) {
+            ++State->Calls[key];
             return;
         }
         auto status = State->Inject(key);
@@ -654,7 +655,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
     }
 
     Y_UNIT_TEST(SilentProxyFailsRoundOnTimeout) {
-        for (const auto* key : {"path:/Root/app", "list:/Root/app", "table:/Root/app/t", "path:/Root/app/old"}) {
+        for (const auto* key : {"path:/Root/app", "list:/Root/app", "path:/Root/app/old"}) {
             TFixture f;
             f.State->Dirs["/Root/app"] = {Entry("t", EType::Table, 1, 5)};
             f.State->Tables["/Root/app/t"] = TableProto(false);
@@ -666,16 +667,65 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         }
     }
 
+    Y_UNIT_TEST(DescribeTimeoutOfOneTableKeepsTheOthers) {
+        TFixture f;
+        f.State->Paths["/Root"] = EType::Directory;
+        f.State->Versions["/Root"] = 42;
+        f.State->Dirs["/Root/app"] = {
+            Entry("a", EType::Table, 1, 5), Entry("b", EType::Table, 1, 6), Entry("slow", EType::Table, 1, 7)};
+        for (const auto* name : {"a", "b", "slow"}) {
+            f.State->Tables[TString("/Root/app/") + name] = TableProto(false);
+        }
+        f.State->Silent.insert("table:/Root/app/slow");
+
+        auto result = f.Run(f.Request());
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT_VALUES_EQUAL(result->Objects.size(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/a").Targets.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/b").Targets.size(), 1);
+        UNIT_ASSERT(FindTable(*result, "/Root/app/slow").Targets.empty());
+        UNIT_ASSERT_STRING_CONTAINS(result->Error, "/Root/app/slow");
+        UNIT_ASSERT(!result->Version);
+        UNIT_ASSERT(!result->VersionCoversScope);
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("table:/Root/app/slow"), 6); // the timeout is retried
+
+        f.State->Silent.clear();
+        auto complete = f.Run(f.Request());
+        UNIT_ASSERT_C(complete->Success, complete->Error);
+        UNIT_ASSERT(!complete->Error);
+        UNIT_ASSERT_VALUES_EQUAL(FindTable(*complete, "/Root/app/slow").Targets.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(complete->Version.value_or(0), 42);
+    }
+
+    Y_UNIT_TEST(ExhaustedDescribeRetriesKeepTheObject) {
+        TFixture f;
+        f.State->Dirs["/Root/app"] = {Entry("t", EType::Table, 1, 5), Entry("topic", EType::Topic, 10, 20)};
+        f.State->Tables["/Root/app/t"] = TableProto(false);
+        f.State->Topics["/Root/app/topic"] = TopicProto(1);
+        f.State->Errors["table:/Root/app/t"] = TDeque<NYdb::EStatus>(20, NYdb::EStatus::OVERLOADED);
+        f.State->Errors["topic:/Root/app/topic"] = TDeque<NYdb::EStatus>(20, NYdb::EStatus::UNAVAILABLE);
+
+        auto result = f.Run(f.TopicRequest());
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT(FindTable(*result, "/Root/app/t").Targets.empty());
+        const auto& topic = FindTable(*result, "/Root/app/topic");
+        UNIT_ASSERT(topic.Targets.empty());
+        UNIT_ASSERT(!topic.Issue);
+        UNIT_ASSERT(!result->VersionCoversScope);
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("table:/Root/app/t"), 6);
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("topic:/Root/app/topic"), 6);
+    }
+
     // A failed round waits for the calls still live, so the next round cannot overlap them.
     Y_UNIT_TEST(FailedRoundDrainsLiveCalls) {
         TFixture f;
         f.State->Dirs["/Root/app"] = {
-            Entry("t1", EType::Table, 1, 5), Entry("t2", EType::Table, 1, 6), Entry("t3", EType::Table, 1, 7)};
-        for (const auto* name : {"t1", "t2", "t3"}) {
+            Entry("sub", EType::Directory), Entry("t2", EType::Table, 1, 6), Entry("t3", EType::Table, 1, 7)};
+        for (const auto* name : {"t2", "t3"}) {
             f.State->Tables[TString("/Root/app/") + name] = TableProto(false);
         }
-        // t1 times out first; t3 goes out later, when t2's reply frees its slot.
-        f.State->Silent.insert("table:/Root/app/t1");
+        // The listing of sub times out first; t3 goes out later, when t2's reply frees its slot.
+        f.State->Silent.insert("list:/Root/app/sub");
         f.State->Silent.insert("table:/Root/app/t3");
         f.State->ReplyDelay = TDuration::Seconds(2);
         auto request = f.Request();
@@ -683,8 +733,8 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
 
         auto result = f.Run(std::move(request));
         UNIT_ASSERT(!result->Success);
-        UNIT_ASSERT_STRING_CONTAINS(result->Error, "/Root/app/t1");
-        const auto t1 = f.State->CallTimes.at("table:/Root/app/t1");
+        UNIT_ASSERT_STRING_CONTAINS(result->Error, "/Root/app/sub");
+        const auto t1 = f.State->CallTimes.at("list:/Root/app/sub");
         const auto t3 = f.State->CallTimes.at("table:/Root/app/t3");
         UNIT_ASSERT_C(t3 > t1, t1 << " " << t3);
         UNIT_ASSERT_C(f.Runtime.GetCurrentTime() >= t3 + TDuration::Seconds(5),

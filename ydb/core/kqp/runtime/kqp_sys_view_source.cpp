@@ -23,8 +23,6 @@
 
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
 
-#include <algorithm>
-
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_COMPUTE
 
 namespace NKikimr::NKqp {
@@ -121,7 +119,6 @@ public:
             {"actor", ScanActorId});
 
         // Send initial ack to start data flow
-        AwaitingScanData = true;
         Send(ScanActorId, new TEvKqpCompute::TEvScanDataAck(BufferSize));
 
         Become(&TKqpSysViewSource::StateFunc);
@@ -149,13 +146,11 @@ private:
         YDB_LOG_DEBUG("TKqpSysViewSource Got scan init actor event",
             {"selfId", SelfId()});
         // Respond with ack so the scan actor knows we're ready
-        AwaitingScanData = true;
         Send(ev->Sender, new TEvKqpCompute::TEvScanDataAck(BufferSize));
     }
 
     void Handle(TEvKqpCompute::TEvScanData::TPtr& ev) {
         auto& msg = *ev->Get();
-        AwaitingScanData = false;
 
         YDB_LOG_DEBUG("TKqpSysViewSource Got scan data",
             {"selfId", SelfId()},
@@ -225,6 +220,14 @@ private:
         Y_UNUSED(watermark);
         i64 totalSize = 0;
 
+        if (BufferedRows.empty()) {
+            finished = ScanFinished;
+            if (!ScanFinished && ScanActorId) {
+                Send(ScanActorId, new TEvKqpCompute::TEvScanDataAck(BufferSize));
+            }
+            return 0;
+        }
+
         while (!BufferedRows.empty() && totalSize < freeSpace) {
             auto& row = BufferedRows.front();
 
@@ -250,9 +253,8 @@ private:
         finished = ScanFinished && BufferedRows.empty();
 
         // Request more data if we still have room and scan is not finished
-        if (!ScanFinished && ScanActorId && !AwaitingScanData && BufferedRows.empty() && totalSize < freeSpace) {
-            AwaitingScanData = true;
-            Send(ScanActorId, new TEvKqpCompute::TEvScanDataAck(std::min<ui64>(freeSpace - totalSize, BufferSize)));
+        if (!ScanFinished && ScanActorId) {
+            Send(ScanActorId, new TEvKqpCompute::TEvScanDataAck(BufferSize));
         }
 
         return totalSize;
@@ -290,7 +292,6 @@ private:
     TVector<NScheme::TTypeInfo> ColumnTypes;
 
     TDeque<TOwnedCellVec> BufferedRows;
-    bool AwaitingScanData = false;
     bool ScanFinished = false;
     TDqAsyncStats IngressStats;
 

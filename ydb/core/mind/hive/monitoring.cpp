@@ -3002,6 +3002,9 @@ function resetMoveDataPreview() {
     $('#move_data_confirm_group').css({visibility: 'hidden'});
     $('#move_data_confirm').val('');
     document.getElementById('move_data_confirm').setCustomValidity('');
+    if (!moveDataStarting) {
+        $('#move_data_status').text('Query again.');
+    }
 }
 
 function isCurrentMoveDataRequest(requestId, url) {
@@ -3013,11 +3016,6 @@ $('#move-data').on('shown.bs.modal', function() {
 });
 $('#rebalance').on('shown.bs.modal', function() {
     $('#balancer_max_movements').focus();
-    $.ajax({
-        url: '?TabletID=' + hiveId + '&page=LandingData&moves=1',
-        dataType: 'json',
-        success: updateMoveHistory
-    });
 });
 $('#move_data_subactors').attr('href', '?TabletID=' + hiveId + '&page=Subactors');
 $('#move_data_groups, #move_data_storage_pool').on('input', resetMoveDataPreview);

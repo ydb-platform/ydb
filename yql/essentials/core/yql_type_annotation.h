@@ -408,6 +408,10 @@ struct TEvaluationStats {
 };
 
 struct TLineageSettings {
+    bool DistinctReadSchemas() const {
+        return Flags.contains("distinctreadschemas");
+    }
+
     THashSet<TString> Flags;
     bool EnableLineage = false;
     bool EnableStandaloneLineage = false;

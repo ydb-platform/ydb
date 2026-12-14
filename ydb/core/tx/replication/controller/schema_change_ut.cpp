@@ -6929,6 +6929,37 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
         }, 150), "Index build was not cancelled");
     }
 
+    Y_UNIT_TEST(ShouldAddColumnWhenSchemaReportListsIndexCancelledOnDone) {
+        // given
+        TIndexBuildTestEnv env;
+        auto& runtime = env.GetRuntime();
+        const auto worker = env.StartIndexBuild();
+        env.AlterReplication(MakeDoneRequest(env.Info, 1106));
+        const auto stop = runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT_C(stop, "DONE did not cancel the index build");
+        SendWorkerStopped(env, env.Info.ControllerId, worker);
+        UNIT_ASSERT_C(WaitFor([&] {
+            return ReadIndexBuild(env, env.Info.ControllerId, worker).GetPhase()
+                == NKikimrReplication::TIndexBuildState::CANCELLED;
+        }, 150), "Index build was not cancelled");
+        UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/replica1").GetPathDescription().GetTable().TableIndexesSize(), 0);
+        CompleteSchemaChange(env, env.Info.ControllerId, env.Base, MakeSyncIndexSchemaChange());
+        auto schema = MakeSchemaChange(400, 20, 3);
+        schema.MutableIndexes()->CopyFrom(MakeSyncIndexSchemaChange().GetIndexes());
+
+        // when
+        env.SendAsync(env.Info.ControllerId, MakeSchemaChangeReport(env.Base, schema));
+
+        // then
+        const auto release = runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT_C(release, "Column barrier did not release the worker: "
+            << DescribeReplication(env, env.Info)->Get()->Record.GetState().DebugString());
+        WaitForColumnCount(env, "/Root/replica1", 3);
+        UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/replica1").GetPathDescription().GetTable().TableIndexesSize(), 0);
+        const auto state = DescribeReplication(env, env.Info)->Get()->Record.GetState();
+        UNIT_ASSERT_C(!state.HasError(), state.DebugString());
+    }
+
     Y_UNIT_TEST(SourceAddSyncIndexWithGlobalConsistency) {
         TEnv env(MakeIndexReplicationFlags());
         const auto info = StartReplication(env, 1, "root@builtin", true, false,

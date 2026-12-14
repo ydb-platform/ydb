@@ -950,6 +950,16 @@ void TController::StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, co
         return;
     }
 
+    THashSet<TString> cancelledIndexes;
+    for (const auto& [buildKey, build] : IndexBuilds) {
+        const auto* index = buildKey.first == key.first ? replication->FindTarget(buildKey.second) : nullptr;
+        if (index && IsCancelledIndexBuild(build) && index->GetDstState() != TReplication::EDstState::Removing
+            && replication->FindBaseTableTarget(*index) == target)
+        {
+            cancelledIndexes.insert(SplitPath(index->GetSrcIndexPath()).back());
+        }
+    }
+
     const bool global = IsGlobalConsistency(*replication);
     const TSchemaChangeDstAlterSettings settings{
         .TxId = it->second.DstAlterTxId,
@@ -957,6 +967,7 @@ void TController::StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, co
             && !GlobalWriteTxs.GetAssignedTxIds().empty()
             && it->second.WriteTxIdsBeforeSchemaChange.empty(),
         .GlobalConsistency = global,
+        .CancelledIndexes = std::move(cancelledIndexes),
     };
     const auto actorId = ctx.Register(CreateSchemaChangeDstAlterer(ctx.SelfID, replication->GetSchemeShardId(),
         key.first, key.second, target->GetKind(), target->GetDstPathId(), it->second.Schema, settings));

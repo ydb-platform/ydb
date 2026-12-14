@@ -15,6 +15,7 @@ struct TSchemaChangeDstAlterSettings {
     TString IndexName;
     ui64 SnapshotTxId = 0;
     bool CancelIndex = false;
+    THashSet<TString> CancelledIndexes;
 };
 
 // Reconciles an OLTP replica table with a complete source schema snapshot.

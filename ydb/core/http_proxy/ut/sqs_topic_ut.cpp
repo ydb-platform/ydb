@@ -1498,6 +1498,24 @@ Y_UNIT_TEST_SUITE(TestSqsTopicHttpProxy) {
             UNIT_ASSERT(NJson::ReadJsonTree(res.Body, &json, true));
             UNIT_ASSERT(!GetByPath<TString>(json, "MessageId").empty());
 
+            // Java SDK 1.12.797 escapes the database's leading slash as %2F.
+            // The JSON body still carries QueueUrl with a literal slash.
+            const TString encodedPath = EncodeJavaSdkQueueTarget(queuePath);
+            UNIT_ASSERT_C(encodedPath.Contains("%2F"), encodedPath);
+            UNIT_ASSERT_C(!encodedPath.Contains("//"), encodedPath);
+            auto encoded = SendHttpRequest(
+                encodedPath,
+                "AmazonSQS.SendMessage",
+                NJson::TJsonMap{
+                    {"QueueUrl", queueUrl},
+                    {"MessageBody", "via-encoded-queue-url-path"},
+                },
+                FormAuthorizationStr("ru-central1"));
+            UNIT_ASSERT_VALUES_EQUAL_C(encoded.HttpCode, 200, encoded.Body);
+            NJson::TJsonMap encodedJson;
+            UNIT_ASSERT(NJson::ReadJsonTree(encoded.Body, &encodedJson, true));
+            UNIT_ASSERT(!GetByPath<TString>(encodedJson, "MessageId").empty());
+
             const TString otherDatabaseQueueUrl =
                 "http://example.amazonaws.com/v1/6//Other/4/name/16/ydb-sqs-consumer";
             auto mismatch = SendHttpRequest(

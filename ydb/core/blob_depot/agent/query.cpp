@@ -398,6 +398,15 @@ namespace NKikimr::NBlobDepot {
         return true;
     }
 
+    void TBlobDepotAgent::TQuery::LimitHotWriteCreditWait() {
+        if (Deadline == TInstant::Max()) {
+            // Allow cooling to retry after one stalled upload before giving up on admission.
+            const auto timeout = 2 * GetS3PutTimeout(Agent.S3BackendSettings->GetSettings(), AppData()->AwsClientConfig);
+            Deadline = TActivationContext::Now() + timeout;
+            DeadlineMonotonic = TActivationContext::Monotonic() + timeout;
+        }
+    }
+
     void TBlobDepotAgent::TQuery::LimitS3Deadline(TInstant callerDeadline) {
         if (!Agent.S3BackendSettings) {
             return;

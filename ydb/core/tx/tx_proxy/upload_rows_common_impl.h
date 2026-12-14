@@ -36,6 +36,7 @@
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/wilson_ids/wilson.h>
 #include <ydb/library/ydb_issue/issue_helpers.h>
+#include <yql/essentials/public/issue/protos/issue_id.pb.h>
 
 #include <boost/container_hash/hash_fwd.hpp>
 #include <util/generic/size_literals.h>
@@ -1487,7 +1488,9 @@ private:
 
         if (shardResponse.GetStatus() == NKikimrTxDataShard::TError::OK) {
             if (IndexBuildUploadFence.HasGeneration() && !shardResponse.GetFencedRowsApplied()) {
-                return ReplyWithError(Ydb::StatusIds::UNAVAILABLE, "Destination DataShard does not support fenced index uploads", ctx);
+                return ReplyWithError(
+                    TUploadStatus(Ydb::StatusIds::UNAVAILABLE, "Destination DataShard does not support fenced index uploads"),
+                    ctx, NYql::TIssuesIds::KIKIMR_UNSUPPORTED);
             }
             ShardUploadRetryStates.erase(shardId);
         } else {
@@ -1610,12 +1613,13 @@ private:
         return ReplyWithError(TUploadStatus(code, errorMessage), ctx);
     }
 
-    void ReplyWithError(const TUploadStatus& status, const TActorContext& ctx) {
+    void ReplyWithError(const TUploadStatus& status, const TActorContext& ctx,
+                        NYql::TIssueCode issueCode = NYql::TIssuesIds::DEFAULT_ERROR) {
         YDB_LOG_VERIFY(status.GetCode() != Ydb::StatusIds::SUCCESS);
         YDB_LOG_NOTICE_CTX_COMP(ctx, NKikimrServices::RPC_REQUEST, "Error",
             {"logPrefix", LogPrefix()},
             {"error", status.GetErrorMessage()});
-        RaiseIssue(NYql::TIssue(LogPrefix() << status.GetErrorMessage()));
+        RaiseIssue(NYql::TIssue(LogPrefix() << status.GetErrorMessage()).SetCode(issueCode, NYql::TSeverityIds::S_ERROR));
         ReplyWithResult(status, ctx);
     }
 

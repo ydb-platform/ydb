@@ -26,8 +26,10 @@
 #include <ydb/core/tx/tx_proxy/upload_rows.h>
 #include <ydb/core/ydb_convert/table_description.h>
 
+#include <yql/essentials/public/issue/protos/issue_id.pb.h>
 #include <yql/essentials/public/issue/yql_issue_message.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/size_literals.h>
 
 #include <type_traits>
@@ -131,6 +133,7 @@ public:
 
 private:
     void UploadNextBatch() {
+        RetryCount = 0;
         UploadRows = std::make_shared<NTxProxy::TUploadRows>();
         if (!MaxBatchBytes) {
             UploadRows->reserve(InputRows.size());
@@ -151,7 +154,7 @@ private:
         if (NextRow == InputRows.size()) {
             InputRows = {}; // release memory
         }
-        Upload(false);
+        Upload();
     }
 
     STFUNC(StateWork) {
@@ -173,8 +176,28 @@ private:
             {"uploadStatus", Debug()}
         );
 
-        if (UploadRows) {
-            Upload(true);
+        ++RetryCount;
+        Upload();
+    }
+
+    void ScheduleFenceRetry() {
+        Schedule(TDuration::Seconds(8), new TEvents::TEvWakeup);
+    }
+
+    STFUNC(StateWaitForFenceSupport) {
+        switch (ev->GetTypeRewrite()) {
+            case TEvents::TSystem::Wakeup:
+                // The original SchemeShard may have stopped while this batch was waiting.
+                SendActorLivenessCheck(ResponseActorId);
+                break;
+            case TEvents::TSystem::ActorAlive:
+                Become(&TThis::StateWork);
+                Upload();
+                break;
+            case TEvents::TSystem::ActorDead:
+                PassAway();
+                break;
+            cFunc(TEvents::TSystem::ActorLivenessUnsure, ScheduleFenceRetry);
         }
     }
 
@@ -200,6 +223,15 @@ private:
         UploadStatus.StatusCode = ev->Get()->Status;
         UploadStatus.Issues = std::move(ev->Get()->Issues);
 
+        if (UploadFence.HasGeneration() && UploadStatus.StatusCode == Ydb::StatusIds::UNAVAILABLE
+                && AnyOf(UploadStatus.Issues, [](const NYql::TIssue& issue) {
+                    return issue.GetCode() == NYql::TIssuesIds::KIKIMR_UNSUPPORTED;
+                })) {
+            // Retry the same batch without spending the transient-error retry budget.
+            Become(&TThis::StateWaitForFenceSupport);
+            ScheduleFenceRetry();
+            return;
+        }
         if (UploadStatus.IsRetriable() && RetryCount < ScanSettings.GetMaxBatchRetries()) {
             YDB_LOG_NOTICE("TUploadSampleK Got retriable error",
                 LogContext,
@@ -226,13 +258,7 @@ private:
         this->PassAway();
     }
 
-    void Upload(bool isRetry) {
-        if (isRetry) {
-            ++RetryCount;
-        } else {
-            RetryCount = 0;
-        }
-
+    void Upload() {
         auto actor = NTxProxy::CreateUploadRowsInternal(
             SelfId(),
             DatabaseName,

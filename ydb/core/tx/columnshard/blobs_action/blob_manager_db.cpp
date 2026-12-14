@@ -19,7 +19,7 @@ bool LoadStorageIds(NIceDb::TNiceDb& db, THashSet<TString>& storageIds) {
     }
 
     while (!rowset.EndOfSet()) {
-        storageIds.emplace(rowset.GetValue<typename TTable::StorageId>());
+        storageIds.emplace(rowset.template GetValue<typename TTable::StorageId>());
         if (!rowset.Next()) {
             return false;
         }

@@ -117,10 +117,10 @@ Y_UNIT_TEST_SUITE(TBlobManagerDeletion) {
             UNIT_ASSERT_VALUES_EQUAL(drafts.front().ToStringNew(), expectedBlob.ToStringNew());
         };
 
-        checkDraft("draft-only", draftBlob);
-        checkDraft("mixed", mixedDraftBlob);
         UNIT_ASSERT(manager.GetOperatorVerified("delete-only")->HasToDelete(deleteBlob, tabletId));
         UNIT_ASSERT(manager.GetOperatorVerified("mixed")->HasToDelete(mixedDeleteBlob, tabletId));
+        checkDraft("draft-only", draftBlob);
+        checkDraft("mixed", mixedDraftBlob);
     }
 }
 

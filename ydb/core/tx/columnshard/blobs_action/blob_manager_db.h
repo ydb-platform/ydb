@@ -8,6 +8,8 @@
 #include <ydb/core/tx/columnshard/defs.h>
 #include <ydb/core/util/gen_step.h>
 
+#include <util/generic/hash_set.h>
+
 namespace NKikimr::NTable {
 class TDatabase;
 }

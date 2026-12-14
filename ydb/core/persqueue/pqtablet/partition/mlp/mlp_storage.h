@@ -134,6 +134,11 @@ public:
             NextMessageGroupIdOffset_ = offset;
         }
 
+        // Rewrites an existing next link. Used when a message behind the head is removed on WAL replay.
+        void RelinkNextMessageGroupIdOffset(TMaybe<ui64> offset) {
+            NextMessageGroupIdOffset_ = offset.GetOrElse(LastMessageGroupIdOffsetSentinel);
+        }
+
     private:
         ui64 NextMessageGroupIdOffset_; // not serialized
         static constexpr ui64 LastMessageGroupIdOffsetSentinel = Max<ui64>();

@@ -912,9 +912,7 @@ bool TStorage::IsBehindHeadOfOrderedGroup(ui64 offset, const TMessage& message) 
         return false;
     }
     const auto* group = MapFindPtr(MessageGroups.Groups, message.MessageGroupIdHash);
-    YDB_LOG_ENSURE(group != nullptr,
-        {"offset", offset},
-        {"messageGroupIdHash", message.MessageGroupIdHash});
+    AFL_ENSURE(group != nullptr)("offset", offset)("messageGroupIdHash", message.MessageGroupIdHash);
     return group->FirstOffset != offset;
 }
 
@@ -940,24 +938,17 @@ void TStorage::DropLegacyLockBehindHead(ui64 offset, TMessage& message) {
 // Removes a message that is not the head from its ordered group; the head keeps the group state.
 void TStorage::UnlinkFromOrderedMessageGroup(ui64 offset, const TMessage& message) {
     auto* group = MapFindPtr(MessageGroups.Groups, message.MessageGroupIdHash);
-    YDB_LOG_ENSURE(group != nullptr,
-        {"offset", offset});
-    YDB_LOG_ENSURE(group->FirstOffset < offset,
-        {"first", group->FirstOffset},
-        {"offset", offset});
+    AFL_ENSURE(group != nullptr)("offset", offset);
+    AFL_ENSURE(group->FirstOffset < offset)("first", group->FirstOffset)("offset", offset);
 
     // An ordered group is linked through the next offsets only, so the previous message is found from the head.
     ui64 prevOffset = group->FirstOffset;
     TMessage* prev = nullptr;
     while (true) {
         prev = GetMessageInt(prevOffset).first;
-        YDB_LOG_ENSURE(prev != nullptr,
-            {"offset", offset},
-            {"prev", prevOffset});
+        AFL_ENSURE(prev != nullptr)("offset", offset)("prev", prevOffset);
         const auto nextOffset = prev->NextMessageGroupIdOffset();
-        YDB_LOG_ENSURE(nextOffset.Defined(),
-            {"offset", offset},
-            {"last", prevOffset});
+        AFL_ENSURE(nextOffset.Defined())("offset", offset)("last", prevOffset);
         if (*nextOffset == offset) {
             break;
         }
@@ -968,14 +959,8 @@ void TStorage::UnlinkFromOrderedMessageGroup(ui64 offset, const TMessage& messag
     if (group->LastOffset == offset) {
         group->LastOffset = prevOffset;
     }
-    YDB_LOG_ENSURE(group->Size > 1,
-        {"offset", offset});
+    AFL_ENSURE(group->Size > 1)("offset", offset);
     --group->Size;
-    if (message.GetStatus() == EMessageStatus::Unprocessed) {
-        YDB_LOG_ENSURE(group->UnprocessedCount > 0,
-            {"offset", offset});
-        --group->UnprocessedCount;
-    }
 }
 
 void TStorage::UpdateMessageGroupOnMessageStatusChange(ui64 offset, const TMessage& message, EMessageStatus newStatus) {

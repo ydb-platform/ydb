@@ -1072,6 +1072,7 @@ namespace NKikimr::NDDisk {
             Disconnect,
             InterconnectSessionLost,
             TabletChunksDeleted,
+            PersistentBufferUnregistered,
         };
 
         struct TPreviousConnectionTokenInfo {
@@ -1105,9 +1106,10 @@ namespace NKikimr::NDDisk {
         // interconnect sessions of remote clients that this actor has subscribed to
         THashSet<TActorId> SubscribedInterconnectSessions;
 
-        // The session of a connection lost with its interconnect session, kept until the tablet connects again or
-        // deletes its chunks. The client did not disconnect, so meanwhile a connect from an older generation (or
-        // DDisk session) is still BLOCKED and a request with internal credentials of an older generation is rejected.
+        // The session of a connection lost with its interconnect session, kept until the tablet connects again,
+        // deletes its chunks or unregisters the persistent buffer. The client did not disconnect, so meanwhile a
+        // connect from an older generation (or DDisk session) is still BLOCKED and a request with internal
+        // credentials of an older generation is rejected.
         struct TLostConnection {
             ui32 Generation = 0;
             ui64 DDiskSessionSeqNo = 0;
@@ -1121,8 +1123,10 @@ namespace NKikimr::NDDisk {
         void DeactivateConnection(THashMap<TConnectionKey, ui32>::iterator it, EConnectionTokenInvalidationReason reason);
         // deactivates the connections established over the lost interconnect session
         void HandleInterconnectSessionLost(const TActorId& sessionId);
-        // deactivates the tablet's connections of every direct block group, except those of a newer generation
-        void DropTabletConnections(ui64 tabletId, ui32 generation, EConnectionTokenInvalidationReason reason);
+        // deactivates the tablet's connections of every direct block group, or only of the given one, except those
+        // of a newer generation
+        void DropTabletConnections(ui64 tabletId, ui32 generation, EConnectionTokenInvalidationReason reason,
+            std::optional<ui32> directBlockGroupIndex = std::nullopt);
 
         TConnectionToken IssueConnectionToken(ui32 connectionIndex, TConnectionInfo& connection);
 

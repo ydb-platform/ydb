@@ -4171,8 +4171,10 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         AssertStatus(WaitFromDDisk<NDDisk::TEvUnregisterPersistentBufferResult>(ctx), TReplyStatus::OK);
         ctx.SendPDiskResponse(disk, *held, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
         AssertStatus(WaitFromDDisk<NDDisk::TEvErasePersistentBufferResult>(ctx), TReplyStatus::OK);
+        // the removal released the connection, so check over a new one of the same generation
+        const auto reconnected = Connect(ctx, disk.PBServiceId, 101, 1, 0, false);
         AssertStatus(SendToDDiskAndWait<NDDisk::TEvListPersistentBufferResult>(ctx, disk.PBServiceId,
-            new NDDisk::TEvListPersistentBuffer(second)), TReplyStatus::INCORRECT_REQUEST);
+            new NDDisk::TEvListPersistentBuffer(reconnected)), TReplyStatus::INCORRECT_REQUEST);
     }
 
     Y_UNIT_TEST(PersistentBufferRemovalWithOneFreeSector) {
@@ -4658,10 +4660,12 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         ctx.SendPDiskResponse(disk, *removal, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
         AssertStatus(WaitFromDDisk<NDDisk::TEvUnregisterPersistentBufferResult>(ctx), TReplyStatus::OK);
         UNIT_ASSERT_VALUES_EQUAL(count->Val(), 1);
+        // the removal released the connection, so check over a new one of the same generation
+        const auto reconnected = Connect(ctx, disk.PBServiceId, 100, 1, 7, false);
         AssertStatus(SendToDDiskAndWait<NDDisk::TEvRegisterPersistentBufferResult>(ctx, disk.PBServiceId,
-            new NDDisk::TEvRegisterPersistentBuffer(creds, phantomToken)), TReplyStatus::OUTDATED);
+            new NDDisk::TEvRegisterPersistentBuffer(reconnected, phantomToken)), TReplyStatus::OUTDATED);
         AssertStatus(SendToDDiskAndWait<NDDisk::TEvListPersistentBufferResult>(ctx, disk.PBServiceId,
-            new NDDisk::TEvListPersistentBuffer(creds)), TReplyStatus::INCORRECT_REQUEST);
+            new NDDisk::TEvListPersistentBuffer(reconnected)), TReplyStatus::INCORRECT_REQUEST);
     }
 
     Y_UNIT_TEST(PersistentBufferRegistrationBarrierFailure) {
@@ -16390,6 +16394,24 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             new NDDisk::TEvRead(creds, {0, 0, BlockSize}, NDDisk::TReadInstruction(true))), status);
     }
 
+    // The persistent buffer counterpart: an active connection without a registration gets INCORRECT_REQUEST.
+    void AssertListStatus(TTestContext& ctx, const TActorId& serviceId, const NDDisk::TQueryCredentials& creds,
+            TReplyStatus::E status) {
+        AssertStatus(SendToDDiskAndWait<NDDisk::TEvListPersistentBufferResult>(ctx, serviceId,
+            new NDDisk::TEvListPersistentBuffer(creds)), status);
+    }
+
+    // Unregisters the persistent buffer of the tablet's direct block group, completing the barrier writes that close
+    // and then remove the registration.
+    void UnregisterPersistentBuffer(TTestContext& ctx, const TDiskHandle& disk, const NDDisk::TQueryCredentials& creds) {
+        SendToDDisk(ctx, disk.PBServiceId, new NDDisk::TEvUnregisterPersistentBuffer(creds));
+        for (ui32 i = 0; i < 2; ++i) {
+            auto barrier = ctx.WaitPDiskRequest<NPDisk::TEvChunkWriteRaw>(disk);
+            ctx.SendPDiskResponse(disk, *barrier, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+        }
+        AssertStatus(WaitFromDDisk<NDDisk::TEvUnregisterPersistentBufferResult>(ctx), TReplyStatus::OK);
+    }
+
     // Connects through a fake interconnect session, loses the session and checks that the connection is gone
     // while an older generation stays blocked.
     void CheckConnectionDeactivatedOnSessionLoss(bool persistentBuffer) {
@@ -16500,6 +16522,76 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             new NDDisk::TEvDeleteTabletChunks(creds)), TReplyStatus::OK);
         AssertConnectStatus(ctx, disk.ServiceId, NDDisk::TQueryCredentials::ToDDisk(83, 4, 0, std::nullopt, 1),
             TReplyStatus::OK);
+    }
+
+    Y_UNIT_TEST(UnregisterPersistentBufferDropsConnection) {
+        TTestContext ctx;
+        NDDisk::TPersistentBufferFormat format;
+        format.RegistrationTimeoutMilliseconds = 100;
+        const auto disk = ctx.CreateDDisk(139, 1, format);
+        const auto creds = Connect(ctx, disk.PBServiceId, 88, 1);
+        const auto secondGroup = Connect(ctx, disk.PBServiceId, 88, 1, 1);
+        const auto otherTablet = Connect(ctx, disk.PBServiceId, 89, 1);
+
+        // The partition cleanup unregisters each direct block group with internal credentials.
+        UnregisterPersistentBuffer(ctx, disk, NDDisk::TQueryCredentials::ForInternal(88, 1, std::nullopt, 0));
+
+        // Only the connection of the unregistered direct block group is dropped.
+        AssertListStatus(ctx, disk.PBServiceId, creds, TReplyStatus::SESSION_MISMATCH);
+        AssertListStatus(ctx, disk.PBServiceId, secondGroup, TReplyStatus::OK);
+        AssertListStatus(ctx, disk.PBServiceId, otherTablet, TReplyStatus::OK);
+    }
+
+    Y_UNIT_TEST(UnregisterWithoutRegistrationDropsPersistentBufferConnection) {
+        TTestContext ctx;
+        const auto disk = ctx.CreateDDisk(140, 1);
+        const auto creds = Connect(ctx, disk.PBServiceId, 90, 1, 0, false);
+        AssertListStatus(ctx, disk.PBServiceId, creds, TReplyStatus::INCORRECT_REQUEST);
+
+        // Nothing is registered, yet the connection is released all the same.
+        AssertStatus(SendToDDiskAndWait<NDDisk::TEvUnregisterPersistentBufferResult>(ctx, disk.PBServiceId,
+            new NDDisk::TEvUnregisterPersistentBuffer(NDDisk::TQueryCredentials::ForInternal(90, 1, std::nullopt, 0))),
+            TReplyStatus::INCORRECT_REQUEST);
+        AssertListStatus(ctx, disk.PBServiceId, creds, TReplyStatus::SESSION_MISMATCH);
+    }
+
+    Y_UNIT_TEST(UnregisterPersistentBufferKeepsNewerGenerationConnection) {
+        TTestContext ctx;
+        NDDisk::TPersistentBufferFormat format;
+        format.RegistrationTimeoutMilliseconds = 100;
+        const auto disk = ctx.CreateDDisk(141, 1, format);
+        const auto creds = Connect(ctx, disk.PBServiceId, 91, 1);
+        SendToDDisk(ctx, disk.PBServiceId, new NDDisk::TEvUnregisterPersistentBuffer(creds));
+        auto close = ctx.WaitPDiskRequest<NPDisk::TEvChunkWriteRaw>(disk);
+        ctx.SendPDiskResponse(disk, *close, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+
+        // A newer generation connects while the removal waits out the registration timeout.
+        const auto newer = Connect(ctx, disk.PBServiceId, 91, 2, 0, false);
+        auto remove = ctx.WaitPDiskRequest<NPDisk::TEvChunkWriteRaw>(disk);
+        ctx.SendPDiskResponse(disk, *remove, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+        AssertStatus(WaitFromDDisk<NDDisk::TEvUnregisterPersistentBufferResult>(ctx), TReplyStatus::OK);
+
+        // Its connection is kept: it is active, merely unregistered.
+        AssertListStatus(ctx, disk.PBServiceId, newer, TReplyStatus::INCORRECT_REQUEST);
+    }
+
+    Y_UNIT_TEST(UnregisterPersistentBufferClearsSessionLossBlock) {
+        TTestContext ctx;
+        NDDisk::TPersistentBufferFormat format;
+        format.RegistrationTimeoutMilliseconds = 100;
+        const auto disk = ctx.CreateDDisk(142, 1, format);
+
+        // The registered connection of the second direct block group is lost with its session.
+        Connect(ctx, disk.PBServiceId, 92, 5, 1);
+        ConnectAndLoseSession(ctx, disk.PBServiceId,
+            NDDisk::TQueryCredentials::ToPersistentBuffer(92, 5, std::nullopt, 1));
+        AssertConnectStatus(ctx, disk.PBServiceId,
+            NDDisk::TQueryCredentials::ToPersistentBuffer(92, 4, std::nullopt, 1), TReplyStatus::BLOCKED);
+
+        // The tablet unregisters the group's persistent buffer: nothing is left to protect.
+        UnregisterPersistentBuffer(ctx, disk, NDDisk::TQueryCredentials::ForInternal(92, 5, std::nullopt, 1));
+        AssertConnectStatus(ctx, disk.PBServiceId,
+            NDDisk::TQueryCredentials::ToPersistentBuffer(92, 4, std::nullopt, 1), TReplyStatus::OK);
     }
 
     Y_UNIT_TEST(ConnectionMovedToAnotherSessionSurvivesOldSessionLoss) {

@@ -198,9 +198,10 @@ namespace NKikimr::NDDisk {
             {"deactivatedConnections", deactivated});
     }
 
-    void TDDiskActor::DropTabletConnections(ui64 tabletId, ui32 generation, EConnectionTokenInvalidationReason reason) {
+    void TDDiskActor::DropTabletConnections(ui64 tabletId, ui32 generation, EConnectionTokenInvalidationReason reason,
+            std::optional<ui32> directBlockGroupIndex) {
         const auto matches = [&](const TConnectionKey& key) {
-            return key.first == tabletId;
+            return key.first == tabletId && (!directBlockGroupIndex || key.second == *directBlockGroupIndex);
         };
 
         for (auto it = LostConnections.begin(); it != LostConnections.end(); ) {
@@ -333,6 +334,8 @@ namespace NKikimr::NDDisk {
                 return "interconnect session lost";
             case EConnectionTokenInvalidationReason::TabletChunksDeleted:
                 return "tablet chunks deleted";
+            case EConnectionTokenInvalidationReason::PersistentBufferUnregistered:
+                return "persistent buffer unregistered";
         }
         Y_UNREACHABLE();
     }

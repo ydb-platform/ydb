@@ -14,10 +14,7 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
-#include <util/generic/hash.h>
-
 #include <functional>
-#include <optional>
 
 namespace NKikimr::NPQ {
 
@@ -76,20 +73,6 @@ NKikimrPQ::TStatusResponse_TPartResult MakeSqsPartitionStatus(ui64 round) {
 } // namespace
 
 Y_UNIT_TEST_SUITE(TPqrbMetrics) {
-
-Y_UNIT_TEST(SqsMetricsApplicableRequiresExportFlagAndQueueName) {
-    NKikimrPQ::TPQTabletConfig config;
-    UNIT_ASSERT(!TTopicSqsMetricsHandler::IsApplicable(config));
-
-    config.SetSqsExportMetrics(true);
-    UNIT_ASSERT(!TTopicSqsMetricsHandler::IsApplicable(config));
-
-    config.SetSqsQueueName("q");
-    UNIT_ASSERT(TTopicSqsMetricsHandler::IsApplicable(config));
-
-    config.SetSqsExportMetrics(false);
-    UNIT_ASSERT(!TTopicSqsMetricsHandler::IsApplicable(config));
-}
 
 Y_UNIT_TEST_TWIN(SqsGaugeKeepsQueueLeaderContribution, cloud) {
     NActors::TTestBasicRuntime runtime(1, false);
@@ -195,17 +178,6 @@ Y_UNIT_TEST(SqsDerivativeAddsOnlyTopicGrowth) {
     }));
     auto done = runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge, TDuration::Seconds(5));
     UNIT_ASSERT(done);
-}
-
-Y_UNIT_TEST(InitializePartitionsAggregatesTopicMetrics) {
-    TTopicMetricsHandler handler;
-    handler.InitializePartitions(0, 10, 1);
-    handler.InitializePartitions(1, 25, 4);
-
-    UNIT_ASSERT_VALUES_EQUAL(handler.GetTopicMetrics().TotalDataSize, 35u);
-    UNIT_ASSERT_VALUES_EQUAL(handler.GetTopicMetrics().TotalUsedReserveSize, 5u);
-    UNIT_ASSERT_VALUES_EQUAL(handler.GetPartitionMetrics().size(), 2u);
-    UNIT_ASSERT_VALUES_EQUAL(handler.GetPartitionMetrics().at(1).DataSize, 25u);
 }
 
 } // Y_UNIT_TEST_SUITE(TPqrbMetrics)

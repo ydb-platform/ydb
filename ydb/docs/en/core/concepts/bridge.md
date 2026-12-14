@@ -41,11 +41,13 @@ Cluster conversion makes all existing database pools bridged by default. To allo
 
 ### Tablet leader placement {#tablet-leader-placement}
 
-Hive places tablet leaders independently of the location of the data in their storage pools. In steady state, the default Hive policy, `PRIMARY_PILE_ONLY`, allows tablet leaders to run only on eligible nodes in the [`PRIMARY` pile](#pile-states).
+[Hive](glossary.md#hive) selects nodes for a database's [tablet leaders](glossary.md#tablet-leader) independently of where the database stores its data. The default policy is `PRIMARY_PILE_ONLY`. In steady state, Hive starts leaders only on [eligible nodes](../contributor/hive-booting.md#findbestnode) in the [`PRIMARY` pile](#pile-states).
 
-For example, if a database uses an ordinary storage pool whose data is in a different pile, its tablet leaders access that data over the link between piles. If no [database node](glossary.md#database-node) in `PRIMARY` is eligible, Hive cannot start the leaders. For a database with dedicated nodes, provide eligible nodes in each pile that can become `PRIMARY`.
+For example, if a database uses an ordinary storage pool in another pile, its leaders access the data over the link between piles. If no [database node](glossary.md#database-node) in `PRIMARY` is eligible, Hive cannot start the leaders. For a database with dedicated nodes, provide eligible nodes in each pile that can become `PRIMARY`.
 
-To also allow leaders on eligible nodes in `SYNCHRONIZED` piles, set `hive_config.bridge_tablet_placement` to `ALL_SYNCHRONIZED_PILES` in the cluster's [Hive configuration](../reference/configuration/hive_config.md). This sets the default policy for the cluster. Hive can use the additional nodes without preferring the pile that holds an ordinary pool's data, so access can still cross piles.
+To allow leaders to run in `SYNCHRONIZED` piles as well, set [`hive_config.bridge_tablet_placement`](../reference/configuration/hive_config.md#boot) to `ALL_SYNCHRONIZED_PILES`. Hive does not favor the pile that holds an ordinary pool's data, so access can still cross piles.
+
+A [local setting](../reference/ydb-ui/hive.md#settings) for an individual Hive takes precedence over the cluster configuration.
 
 ## Pile states {#pile-states}
 
@@ -55,7 +57,7 @@ Cluster operation is determined by the states of all its piles. For example, for
 
 Each pile can be in one of the following states:
 
-- `PRIMARY`. The main pile for tablet leaders under the [default placement policy](#tablet-leader-placement). Only one pile can be in the `PRIMARY` state.
+- `PRIMARY`. The main pile of the cluster. Under the [`PRIMARY_PILE_ONLY` policy](#tablet-leader-placement), database tablet leaders run here in steady state. Only one pile can be in the `PRIMARY` state.
 
 - `SYNCHRONIZED`. A pile whose storage was synchronized with `PRIMARY` when the pile entered this state. Switching a database from ordinary to bridged storage may later start synchronization of new group parts without changing the pile state; verify this synchronization separately as described in [Verifying a database mode change](../devops/deployment-options/manual/bridge-management.md#verify-database-mode).
 
@@ -69,7 +71,7 @@ Each pile can be in one of the following states:
 
 - `INACTIVE`. A pile listed in `bridge_config` without allocated storage resources. Its nodes cannot join the cluster. Use `provision-pile` to prepare its storage and `destroy-pile` to return a disconnected pile to this state.
 
-Normally, a pair of piles operates in `PRIMARY/SYNCHRONIZED` or `SYNCHRONIZED/PRIMARY`. That is, one pile is `PRIMARY` and the other is `SYNCHRONIZED` (all its bridged storage groups are synchronized with `PRIMARY`). In this configuration, a bridged write is considered committed only after it has been successfully written to the storage groups of each participating pile with the required redundancy.
+Normally, a pair of piles operates in `PRIMARY/SYNCHRONIZED` or `SYNCHRONIZED/PRIMARY`. In this configuration, a bridged write is considered committed only after it has been successfully written to the storage groups of each participating pile with the required redundancy.
 
 
 ### Transitions between states {#transitions-between-states}
@@ -102,7 +104,11 @@ Normally, a pair of piles operates in `PRIMARY/SYNCHRONIZED` or `SYNCHRONIZED/PR
 
 When a pile fails, the cluster becomes unavailable. To resume cluster operation, the failed pile must be disabled by moving it to the `DISCONNECTED` state.
 
-The administrator can issue a transition from `PRIMARY/SYNCHRONIZED` or `SYNCHRONIZED/PRIMARY` to either `PRIMARY/DISCONNECTED` or `DISCONNECTED/PRIMARY`. The command updates the storage group configuration and changes how data is written to those groups. [Interconnect](glossary.md#actor-system-interconnect) tears down sessions with all nodes of the pile in `DISCONNECTED`; data exchange sessions are not established (TCP connections for exchanging pile state metadata may remain active). Subsequent read and write operations run without the pile in `DISCONNECTED`. Under the default placement policy, if the `PRIMARY` pile changes, tablet leaders restart on eligible nodes in the new `PRIMARY`.
+The administrator can issue a transition from `PRIMARY/SYNCHRONIZED` or `SYNCHRONIZED/PRIMARY` to either `PRIMARY/DISCONNECTED` or `DISCONNECTED/PRIMARY`. The command updates the storage group configuration and changes how data is written to those groups. [Interconnect](glossary.md#actor-system-interconnect) tears down sessions with all nodes of the pile in `DISCONNECTED`; data exchange sessions are not established (TCP connections for exchanging pile state metadata may remain active).
+
+When `PRIMARY` changes under `PRIMARY_PILE_ONLY`, Hive attempts to restart database tablet leaders on eligible nodes in the new `PRIMARY`. Starting the leaders and serving requests also require access to the relevant storage groups.
+
+After failover, bridged groups can serve requests without the disconnected pile if synchronized copies of the data are available in the remaining piles. The availability of ordinary groups depends on their own redundancy scheme. For example, if a database kept all its data in a single pile after [switching to ordinary storage](../devops/deployment-options/manual/bridge-management.md#database-mode) and that pile failed, the database remains unavailable until access to the data is restored.
 
 The same kind of transition applies when the failed pile was in any state and the pile being designated `PRIMARY` is in one of the allowed states: `PRIMARY`, `SYNCHRONIZED`, or `PROMOTED`.
 
@@ -118,7 +124,12 @@ The administrator can issue a transition from `PRIMARY/DISCONNECTED` to `PRIMARY
 
 To change the `PRIMARY` pile in a planned way, the pile that will become the new `PRIMARY` must be moved to the `PROMOTED` state.
 
-The administrator can issue a transition from `PRIMARY/SYNCHRONIZED` to `PRIMARY/PROMOTED` or from `SYNCHRONIZED/PRIMARY` to `PROMOTED/PRIMARY`. The command does not change how data is written to storage groups but updates their configuration and initiates the change of `PRIMARY` pile with a smooth migration of tablets to the new `PRIMARY`. When the transition completes, the former `PRIMARY` becomes `SYNCHRONIZED` and `PROMOTED` becomes `PRIMARY`.
+The administrator can issue a transition from `PRIMARY/SYNCHRONIZED` to `PRIMARY/PROMOTED` or from `SYNCHRONIZED/PRIMARY` to `PROMOTED/PRIMARY`. The command updates the storage group configuration without changing how data is written. When the transition completes, the former `PRIMARY` becomes `SYNCHRONIZED` and `PROMOTED` becomes `PRIMARY`.
+
+The [placement policy](#tablet-leader-placement) determines whether Hive moves database tablet leaders during the switchover.
+
+- With `PRIMARY_PILE_ONLY`, Hive starts moving leaders to eligible nodes in the new pile while it is still `PROMOTED`.
+- With `ALL_SYNCHRONIZED_PILES`, leaders can stay in the former `PRIMARY` because it remains synchronized.
 
 ### Planned pile disable {#takedown}
 

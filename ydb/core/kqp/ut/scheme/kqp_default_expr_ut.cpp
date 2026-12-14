@@ -16,6 +16,7 @@
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/mind/tenant_pool.h>
 #include <ydb/core/testlib/tablet_helpers.h>
+#include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/core/base/tablet_pipecache.h>
@@ -641,11 +642,13 @@ public:
             auto& column = *schema.AddColumns();
             column.SetName(TStringBuilder() << "value" << i);
             column.SetType("Uint64");
+
             auto& expression = *column.MutableDefaultFromExpression();
             expression.SetWritable(true);
             expression.SetStored(true);
             expression.SetExprText("RandomNumber(1)");
         }
+
         auto request = MakeHolder<NPrivateEvents::TEvValidateColumnExpressionsRequest>(schema);
         if (owner) {
             NActors::ActorIdToProto(owner, request->Record.MutableOwner());
@@ -919,11 +922,13 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
     }
 
     Y_UNIT_TEST_TWIN(ValidateBackupColumnExpressions, Remote) {
-        auto config = DefaultExprAppConfig();
+        auto config = DefaultExprAppConfig(TFixtureOptions{.GeneratedStored = true});
+        config.MutableFeatureFlags()->SetEnableGeneratedVirtual(true);
         config.MutableTableServiceConfig()->SetDefaultLangVer(NYql::MakeLangVersion(2025, 4));
         TKikimrSettings settings(config);
         settings.SetWithSampleTables(false).SetNodeCount(Remote ? 2 : 1).SetUseRealThreads(Remote);
         settings.FeatureFlags.SetDisablePgCompatibility(true);
+
         TTestFixture fixture(settings);
         auto& kikimr = fixture.Runner();
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
@@ -949,6 +954,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             expression.SetWritable(writable);
             expression.SetStored(stored);
         };
+
         addExpression("default_value", "Uint64", "NullIf(RandomNumber(1), 0ul)", true, true);
         addExpression("stored_value", "Uint64", "key + 1ul", false, true);
         addExpression("virtual_value", "Uint64", "key + 2ul", false, false);
@@ -1026,13 +1032,16 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
     Y_UNIT_TEST(ColumnExpressionValidationChecksMemoryBudget) {
         constexpr ui64 stringLimit = 64 * 1024;
         constexpr ui64 nodeLimit = 512;
+
         NKikimrKqp::TKqpSetting stringBudget;
         stringBudget.SetName("_KqpExprStringsAllocationLimit");
         stringBudget.SetValue(ToString(stringLimit));
         NKikimrKqp::TKqpSetting nodeBudget;
         nodeBudget.SetName("_KqpExprNodesAllocationLimit");
         nodeBudget.SetValue(ToString(nodeLimit));
-        TKikimrRunner kikimr(TKikimrSettings(DefaultExprAppConfig()).SetKqpSettings({stringBudget, nodeBudget})
+
+        const auto config = DefaultExprAppConfig(TFixtureOptions{.GeneratedStored = true});
+        TKikimrRunner kikimr(TKikimrSettings(config).SetKqpSettings({stringBudget, nodeBudget})
             .SetWithSampleTables(false).SetUseRealThreads(false));
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
         const auto edge = runtime.AllocateEdgeActor();
@@ -1059,6 +1068,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             expression.SetStored(true);
             expression.SetExprText(writable ? "RandomNumber(1)" : "key + 1ul");
         }
+
         const auto accepted = validate(wide);
         UNIT_ASSERT_VALUES_EQUAL_C(accepted->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, accepted->Get()->Record.GetError());
         const auto& validated = accepted->Get()->Record.GetResult();
@@ -1077,30 +1087,32 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         expression.SetWritable(true);
         expression.SetStored(true);
         expression.SetExprText(TStringBuilder() << "CAST('" << TString(2 * stringLimit, 'x') << "' AS String)");
+
         const auto rejected = validate(oversized);
         UNIT_ASSERT_VALUES_EQUAL_C(rejected->Get()->Record.GetStatus(), Ydb::StatusIds::BAD_REQUEST, rejected->Get()->Record.GetError());
-        UNIT_ASSERT_STRING_CONTAINS(rejected->Get()->Record.GetError(), TStringBuilder() << "Too large string pool, allowed: " << stringLimit);
+        UNIT_ASSERT_STRING_CONTAINS(rejected->Get()->Record.GetError(),
+            TStringBuilder() << "SQL text for column value exceeds the column expression byte limit of " << stringLimit);
         UNIT_ASSERT(!rejected->Get()->Record.HasResult());
 
-        TStringBuilder manyNodes;
-        manyNodes << "CAST(ListLength(AsList(0ul";
+        TStringBuilder manyTokens;
+        manyTokens << "CAST(ListLength(AsList(0ul";
         for (ui64 i = 1; i < 2 * nodeLimit; ++i) {
-            manyNodes << ", " << i << "ul";
+            manyTokens << ", " << i << "ul";
         }
-        manyNodes << ")) AS Uint64)";
+        manyTokens << ")) AS Uint64)";
         column.SetType("Uint64");
-        expression.SetExprText(manyNodes);
+        expression.SetExprText(manyTokens);
         for (bool writable : {true, false}) {
             expression.SetWritable(writable);
             const auto result = validate(oversized);
             UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Record.GetStatus(), Ydb::StatusIds::BAD_REQUEST, result->Get()->Record.GetError());
-            UNIT_ASSERT_STRING_CONTAINS(result->Get()->Record.GetError(), TStringBuilder() << "Too many allocated nodes, allowed: " << nodeLimit);
+            UNIT_ASSERT_STRING_CONTAINS(result->Get()->Record.GetError(), TStringBuilder() << "too many SQL tokens, allowed: " << nodeLimit);
             UNIT_ASSERT(!result->Get()->Record.HasResult());
         }
     }
 
     Y_UNIT_TEST_TWIN(ColumnExpressionValidationChecksWriteFlags, EnableIndexStreamWrite) {
-        auto config = DefaultExprAppConfig();
+        auto config = DefaultExprAppConfig(TFixtureOptions{.GeneratedStored = true});
         auto& tableService = *config.MutableTableServiceConfig();
         tableService.SetEnableIndexStreamWrite(EnableIndexStreamWrite);
         tableService.SetEnableCompileTimeDefaults(!EnableIndexStreamWrite);
@@ -1129,6 +1141,38 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
                     ? "DEFAULT expressions require EnableIndexStreamWrite and EnableCompileTimeDefaults"
                     : "Generated columns require EnableIndexStreamWrite");
                 UNIT_ASSERT(!result->Get()->Record.HasResult());
+            }
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(ColumnExpressionValidationChecksGeneratedMode, EnableStored) {
+        auto config = DefaultExprAppConfig(TFixtureOptions{.GeneratedStored = EnableStored});
+        config.MutableFeatureFlags()->SetEnableGeneratedVirtual(!EnableStored);
+        TKikimrRunner kikimr(TKikimrSettings(config).SetWithSampleTables(false).SetUseRealThreads(false));
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        const auto edge = runtime.AllocateEdgeActor();
+
+        NKikimrSchemeOp::TTableDescription schema;
+        auto& column = *schema.AddColumns();
+        column.SetName("value");
+        column.SetType("Uint64");
+        auto& expression = *column.MutableDefaultFromExpression();
+        expression.SetExprText("1ul");
+
+        for (const bool stored : {false, true}) {
+            expression.SetStored(stored);
+            runtime.Register(CreateColumnExpressionValidator(edge, "/Root", schema));
+            const auto response = runtime.GrabEdgeEvent<NPrivateEvents::TEvValidateColumnExpressionsResponse>(
+                edge, TDuration::Seconds(30));
+            UNIT_ASSERT(response);
+            const auto& result = response->Get()->Record;
+            if (stored == EnableStored) {
+                UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), Ydb::StatusIds::SUCCESS, result.GetError());
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), Ydb::StatusIds::BAD_REQUEST, result.GetError());
+                UNIT_ASSERT_STRING_CONTAINS(result.GetError(), stored
+                    ? "STORED GENERATED columns are disabled. Column: value"
+                    : "VIRTUAL GENERATED columns are disabled. Column: value");
             }
         }
     }
@@ -1184,6 +1228,20 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         const auto assigned = test.ReceiveValidation();
         UNIT_ASSERT_VALUES_EQUAL_C(assigned->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS,
             assigned->Get()->Record.GetError());
+
+        const auto validator = test.Runtime.Register(CreateColumnExpressionValidator(test.Edge, "/Root", {}));
+        NActors::TBlockEvents<NPrivateEvents::TEvValidateColumnExpressionsResponse> localReplies(test.Runtime,
+            [&](const auto& ev) { return ev->GetRecipientRewrite() == validator; });
+        test.Runtime.WaitFor("local validation reply after tenant reassignment", [&] { return !localReplies.empty(); },
+            TDuration::Seconds(10));
+        const auto& local = localReplies.front()->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL_C(local.GetStatus(), Ydb::StatusIds::UNAVAILABLE, local.GetError());
+
+        NActors::TBlockEvents<TEvTxProxySchemeCache::TEvNavigateKeySet> discovery(test.Runtime,
+            [&](const auto& ev) { return ev->Sender == validator; });
+        localReplies.Stop().Unblock();
+        test.Runtime.WaitFor("compute discovery after local rejection", [&] { return !discovery.empty(); }, TDuration::Seconds(10));
+        test.Runtime.Send(validator, test.Edge, new TEvents::TEvPoisonPill());
     }
 
     Y_UNIT_TEST_TWIN(QueryWaitsForColumnExpressionValidation, SplitFirst) {
@@ -1276,6 +1334,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         auto step = steps.front()->Release();
         steps.pop_front();
         steps.Stop();
+
         NActors::TBlockEvents<TEvColumnExpressionValidationDone> completions(test.Runtime,
             [&](const auto& ev) { return ev->Sender == worker; });
         Y_DEFER { completions.Stop().Unblock(); };

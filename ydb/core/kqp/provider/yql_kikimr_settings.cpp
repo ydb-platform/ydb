@@ -459,16 +459,28 @@ bool TKikimrConfiguration::GetEnableNarrowWindowAggregateInput() const {
 }
 
 TStringBuf TKikimrConfiguration::GetColumnExpressionConfigError(bool writable) const {
-    if (writable) {
-        if (!FeatureFlags.GetEnableDefaultFromExpression()) {
-            return "DEFAULT expressions are disabled";
-        }
-        if (!GetEnableIndexStreamWrite() || !GetEnableCompileTimeDefaults()) {
-            return "DEFAULT expressions require EnableIndexStreamWrite and EnableCompileTimeDefaults";
-        }
-    } else if (!GetEnableIndexStreamWrite()) {
-        return "Generated columns require EnableIndexStreamWrite";
+    if (!writable) {
+        return GetEnableIndexStreamWrite() ? TStringBuf{} : TStringBuf("Generated columns require EnableIndexStreamWrite");
     }
+
+    if (!FeatureFlags.GetEnableDefaultFromExpression()) {
+        return "DEFAULT expressions are disabled";
+    }
+    if (!GetEnableIndexStreamWrite() || !GetEnableCompileTimeDefaults()) {
+        return "DEFAULT expressions require EnableIndexStreamWrite and EnableCompileTimeDefaults";
+    }
+
+    return {};
+}
+
+TStringBuf TKikimrConfiguration::GetGeneratedColumnModeError(bool stored) const {
+    if (stored && !FeatureFlags.GetEnableGeneratedStored()) {
+        return "STORED GENERATED columns are disabled";
+    }
+    if (!stored && !FeatureFlags.GetEnableGeneratedVirtual()) {
+        return "VIRTUAL GENERATED columns are disabled";
+    }
+
     return {};
 }
 

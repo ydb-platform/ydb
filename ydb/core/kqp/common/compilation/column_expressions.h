@@ -3,6 +3,7 @@
 #include <ydb/core/kqp/common/compilation/protos/column_expressions.pb.h>
 #include <ydb/core/kqp/common/simple/kqp_event_ids.h>
 #include <ydb/library/actors/core/event_pb.h>
+
 #include <util/datetime/base.h>
 
 namespace NActors {
@@ -46,7 +47,7 @@ inline bool IsRetryableColumnExpressionValidationStatus(Ydb::StatusIds::StatusCo
 }
 
 NActors::IActor* CreateColumnExpressionValidator(NActors::TActorId replyTo, TString database,
-    const NKikimrSchemeOp::TTableDescription& schema);
+    const NKikimrSchemeOp::TTableDescription& schema, TInstant deadline = TInstant::Max());
 
 NKikimrSchemeOp::TTableDescription MakeValidatedColumnDependencies(const NKikimrKqp::TColumnExpressionValidationResult& result);
 

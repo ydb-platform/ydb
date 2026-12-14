@@ -12,6 +12,9 @@
 #include <util/generic/hash.h>
 #include <util/generic/utility.h>
 
+#include <algorithm>
+#include <optional>
+
 namespace NKikimr::NKqp {
 
 namespace {
@@ -21,6 +24,7 @@ using namespace NPrivateEvents;
 constexpr auto ValidationTimeout = TDuration::Minutes(1);
 constexpr auto DiscoveryTimeout = TDuration::Seconds(10);
 constexpr auto MaxCandidateWait = TDuration::Seconds(10);
+constexpr auto DefaultBoardLookupMode = EBoardLookupMode::SecondWithAllReplies;
 
 NKikimrKqp::TColumnExpressionValidationInput MakeValidationInput(const NKikimrSchemeOp::TTableDescription& schema) {
     NKikimrKqp::TColumnExpressionValidationInput input;
@@ -33,12 +37,16 @@ NKikimrKqp::TColumnExpressionValidationInput MakeValidationInput(const NKikimrSc
         if (source.HasTypeInfo()) {
             column.MutableTypeInfo()->CopyFrom(source.GetTypeInfo());
         }
+
         if (source.HasDefaultFromExpression()) {
             const auto& definition = source.GetDefaultFromExpression();
             auto& expression = *column.MutableExpression();
             expression.SetWritable(definition.GetWritable());
-            expression.MutableSql()->SetText(definition.GetExprText());
-            expression.MutableSql()->SetVersion(definition.GetExprTextVersion());
+            expression.SetStored(definition.GetStored());
+
+            auto& sql = *expression.MutableSql();
+            sql.SetText(definition.GetExprText());
+            sql.SetVersion(definition.GetExprTextVersion());
         }
     }
     return input;
@@ -46,17 +54,23 @@ NKikimrKqp::TColumnExpressionValidationInput MakeValidationInput(const NKikimrSc
 
 class TColumnExpressionValidator : public TActorBootstrapped<TColumnExpressionValidator> {
 public:
-    TColumnExpressionValidator(TActorId replyTo, TString database, const NKikimrSchemeOp::TTableDescription& schema)
+    TColumnExpressionValidator(TActorId replyTo, TString database, const NKikimrSchemeOp::TTableDescription& schema,
+            TInstant deadline)
         : ReplyTo(replyTo)
-        , Database(std::move(database))
+        , Database(CanonizePath(database))
         , Input(MakeValidationInput(schema))
+        , Deadline(deadline)
     {}
 
     void Bootstrap() {
         const auto& tenant = AppData()->TenantName;
-        PreferLocal = tenant == Database || (tenant.empty() && SplitPath(Database).size() == 1);
-        Deadline = TActivationContext::Now() + ValidationTimeout;
-        Schedule(ValidationTimeout, new TEvents::TEvWakeup());
+        PreferLocal = CanonizePath(tenant) == Database || (tenant.empty() && SplitPath(Database).size() == 1);
+        const auto now = TActivationContext::Now();
+        Deadline = Min(Deadline, now + ValidationTimeout);
+        if (now >= Deadline) {
+            return ReplyTimeout();
+        }
+        Schedule(Deadline - now, new TEvents::TEvWakeup());
 
         StartDiscoveryRound();
         TryNextCandidate();
@@ -77,15 +91,30 @@ private:
 
     void StartDiscoveryRound() {
         DiscoveryTried = false;
-        ComputeDatabase.clear();
+        ExtendedBoardLookup = false;
+        CandidateDeadline.reset();
+        TriedNodes.clear();
+        ComputeDatabase = Database;
         if (PreferLocal) {
             Candidates.push_back(SelfId().NodeId());
         }
     }
 
     void TryNextCandidate() {
+        if (TActivationContext::Now() >= Deadline) {
+            return ReplyTimeout();
+        }
+
         CancelLookup();
+        RetireFallback();
         ++Attempt;
+
+        while (!Candidates.empty() && std::any_of(OutstandingAttempts.begin(), OutstandingAttempts.end(), [&](const auto& attempt) {
+            return attempt.second == Candidates.back();
+        })) {
+            Candidates.pop_back();
+        }
+
         if (!Candidates.empty()) {
             return SendValidationRequest();
         }
@@ -96,22 +125,36 @@ private:
             return ResolveComputeDomain();
         }
 
+        if (CandidateDeadline) {
+            CandidateDeadline.reset();
+            ExtendedBoardLookup = true;
+            const auto remaining = Deadline - TActivationContext::Now();
+            const auto lookupBudget = Min(DiscoveryTimeout, remaining / 2);
+            return StartBoardLookup(lookupBudget);
+        }
+
         StartDiscoveryRound();
         Schedule(TDuration::Seconds(3), new TEvents::TEvWakeup(Attempt));
     }
 
     void SendValidationRequest() {
-        const auto remaining = Deadline - TActivationContext::Now();
+        const auto now = TActivationContext::Now();
+        const auto remaining = CandidateDeadline.value_or(Deadline) - now;
         const auto wait = Min(MaxCandidateWait, remaining / Candidates.size());
         const auto nodeId = Candidates.back();
         Candidates.pop_back();
         OutstandingAttempts.emplace(Attempt, nodeId);
+        TriedNodes.insert(nodeId);
 
-        auto request = MakeHolder<TEvValidateColumnExpressionsRequest>(Input, Deadline);
-        NActors::ActorIdToProto(ReplyTo, request->Record.MutableOwner());
-        if (ComputeDatabase && (!PreferLocal || nodeId != SelfId().NodeId())) {
-            request->Record.SetExpectedComputeDatabase(ComputeDatabase);
+        if (!PrimaryAttempt) {
+            PrimaryAttempt = Attempt;
         }
+        const auto workerDeadline = PrimaryAttempt == Attempt ? Deadline : Min(Deadline, now + wait);
+
+        auto request = MakeHolder<TEvValidateColumnExpressionsRequest>(Input, workerDeadline);
+        NActors::ActorIdToProto(ReplyTo, request->Record.MutableOwner());
+        request->Record.SetExpectedComputeDatabase(ComputeDatabase);
+
         Send(MakeKqpColumnExpressionValidationID(nodeId), request.Release(), IEventHandle::FlagTrackDelivery, Attempt);
         Schedule(wait, new TEvents::TEvWakeup(Attempt));
     }
@@ -124,6 +167,7 @@ private:
         auto& entry = request->ResultSet.emplace_back();
         entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpPath;
         entry.RedirectRequired = false;
+
         if (domain) {
             entry.RequestType = NSchemeCache::TSchemeCacheNavigate::TEntry::ERequestType::ByTableId;
             entry.TableId = TTableId(domain.OwnerId, domain.LocalPathId);
@@ -154,8 +198,12 @@ private:
         }
 
         ComputeDatabase = CanonizePath(entry.Path);
+        StartBoardLookup();
+    }
+
+    void StartBoardLookup(TDuration lookupTimeout = {}) {
         LookupActor = Register(CreateBoardLookupActor(
-            MakeKqpResourceExchangeBoardPath(ComputeDatabase), SelfId(), LookupMode));
+            MakeKqpResourceExchangeBoardPath(ComputeDatabase), SelfId(), LookupMode, {}, 0, lookupTimeout));
     }
 
     void Handle(TEvStateStorage::TEvBoardInfo::TPtr& ev) {
@@ -168,16 +216,29 @@ private:
             return RetryBoardLookup();
         }
 
-        // If the fast lookup's candidates fail, give slower board replies time in the next round.
-        LookupMode = LookupMode == EBoardLookupMode::Second ? EBoardLookupMode::SecondWithAllReplies : EBoardLookupMode::Second;
+        LookupMode = DefaultBoardLookupMode;
+        if (ev->Get()->CollectionTimedOut && !ExtendedBoardLookup) {
+            // Leave time for a wider lookup and an attempt on a newly discovered compiler.
+            const auto remaining = Deadline - TActivationContext::Now();
+            CandidateDeadline = Deadline - Min(DiscoveryTimeout + MaxCandidateWait, remaining / 2);
+        }
+
         THashSet<ui32> nodes;
         for (const auto& [owner, entry] : ev->Get()->InfoEntries) {
-            if (!entry.Dropped && (!PreferLocal || owner.NodeId() != SelfId().NodeId())) {
-                nodes.insert(owner.NodeId());
+            const auto nodeId = owner.NodeId();
+            if (!entry.Dropped && (!PreferLocal || nodeId != SelfId().NodeId())) {
+                nodes.insert(nodeId);
             }
         }
 
         Candidates.assign(nodes.begin(), nodes.end());
+        if (ExtendedBoardLookup) {
+            // Candidates are popped from the back.
+            std::partition(Candidates.begin(), Candidates.end(), [&](ui32 nodeId) {
+                return TriedNodes.contains(nodeId);
+            });
+        }
+
         if (PreferLocal && !Candidates.empty()) {
             Candidates.insert(Candidates.begin(), SelfId().NodeId());
         }
@@ -185,23 +246,23 @@ private:
     }
 
     void Handle(TEvents::TEvWakeup::TPtr& ev) {
-        if (ev->Get()->Tag == 0) {
-            auto response = MakeHolder<TEvValidateColumnExpressionsResponse>();
-            response->Record.SetStatus(Ydb::StatusIds::UNAVAILABLE);
-            response->Record.SetError("KQP column expression validation timed out");
-            Send(ReplyTo, response.Release());
-            PassAway();
-        } else if (ev->Get()->Tag == Attempt) {
-            if (LookupActor) {
-                return RetryBoardLookup();
-            }
-            TryNextCandidate();
+        const auto tag = ev->Get()->Tag;
+        if (tag == 0) {
+            return ReplyTimeout();
         }
+
+        if (tag != Attempt) {
+            return;
+        }
+        if (LookupActor) {
+            return RetryBoardLookup();
+        }
+        TryNextCandidate();
     }
 
     void Handle(TEvents::TEvUndelivered::TPtr& ev) {
         if (ev->Get()->SourceType == TEvValidateColumnExpressionsRequest::EventType) {
-            OutstandingAttempts.erase(ev->Cookie);
+            CompleteAttempt(ev->Cookie);
         }
 
         if (ev->Cookie == Attempt) {
@@ -210,24 +271,60 @@ private:
     }
 
     void Handle(TEvValidateColumnExpressionsResponse::TPtr& ev) {
-        if (!OutstandingAttempts.erase(ev->Cookie)) {
+        if (!CompleteAttempt(ev->Cookie)) {
             return;
+        }
+
+        if (TActivationContext::Now() >= Deadline) {
+            return ReplyTimeout();
         }
 
         const auto& record = ev->Get()->Record;
         const auto status = record.GetStatus();
-        if (status == Ydb::StatusIds::UNAVAILABLE || status == Ydb::StatusIds::OVERLOADED
-            || (status == Ydb::StatusIds::SUCCESS && !record.HasResult()))
-        {
+        const bool retryable = status == Ydb::StatusIds::UNAVAILABLE || status == Ydb::StatusIds::OVERLOADED;
+        const bool missingResult = status == Ydb::StatusIds::SUCCESS && !record.HasResult();
+        if (retryable || missingResult) {
             if (ev->Cookie == Attempt) {
                 TryNextCandidate();
             }
             return;
         }
 
-        // Accept replies from earlier attempts for the same schema.
+        // A live primary can still finish after its candidate timer expires.
         Send(ReplyTo, ev->Release().Release());
         PassAway();
+    }
+
+    void ReplyTimeout() {
+        auto response = MakeHolder<TEvValidateColumnExpressionsResponse>();
+        response->Record.SetStatus(Ydb::StatusIds::UNAVAILABLE);
+        response->Record.SetError("KQP column expression validation timed out");
+        Send(ReplyTo, response.Release());
+        PassAway();
+    }
+
+    bool CompleteAttempt(ui64 cookie) {
+        if (PrimaryAttempt == cookie) {
+            PrimaryAttempt.reset();
+        }
+        return OutstandingAttempts.erase(cookie);
+    }
+
+    void CancelValidation(ui64 cookie, ui32 nodeId) {
+        auto cancel = MakeHolder<TEvCancelColumnExpressionValidation>();
+        NActors::ActorIdToProto(ReplyTo, cancel->Record.MutableOwner());
+        Send(MakeKqpColumnExpressionValidationID(nodeId), cancel.Release(), 0, cookie);
+    }
+
+    void RetireFallback() {
+        const auto fallback = OutstandingAttempts.find(Attempt);
+        if (fallback == OutstandingAttempts.end() || PrimaryAttempt == Attempt) {
+            return;
+        }
+
+        // Ignore replies that arrive after cancellation.
+        CancelValidation(fallback->first, fallback->second);
+        OutstandingAttempts.erase(fallback);
     }
 
     void CancelLookup() {
@@ -239,18 +336,18 @@ private:
 
     void RetryBoardLookup() {
         // Keep the normal lookup budget and local retry before trying a single replica.
-        // Return to Second when First fails so a stale replica cannot mask other candidates.
-        LookupMode = LookupMode == EBoardLookupMode::First ? EBoardLookupMode::Second : EBoardLookupMode::First;
+        // After the single-replica fallback, give the other replicas a chance to reply.
+        LookupMode = LookupMode == EBoardLookupMode::First ? DefaultBoardLookupMode : EBoardLookupMode::First;
         TryNextCandidate();
     }
 
     void PassAway() override {
         CancelLookup();
+
         for (const auto& [cookie, nodeId] : OutstandingAttempts) {
-            auto cancel = MakeHolder<TEvCancelColumnExpressionValidation>();
-            NActors::ActorIdToProto(ReplyTo, cancel->Record.MutableOwner());
-            Send(MakeKqpColumnExpressionValidationID(nodeId), cancel.Release(), 0, cookie);
+            CancelValidation(cookie, nodeId);
         }
+
         TActorBootstrapped<TColumnExpressionValidator>::PassAway();
     }
 
@@ -260,10 +357,14 @@ private:
     TInstant Deadline;
     bool PreferLocal = false;
     bool DiscoveryTried = false;
-    EBoardLookupMode LookupMode = EBoardLookupMode::Second;
+    bool ExtendedBoardLookup = false;
+    EBoardLookupMode LookupMode = DefaultBoardLookupMode;
+    std::optional<TInstant> CandidateDeadline;
     TString ComputeDatabase;
     TVector<ui32> Candidates;
+    THashSet<ui32> TriedNodes;
     THashMap<ui64, ui32> OutstandingAttempts;
+    std::optional<ui64> PrimaryAttempt;
     ui64 Attempt = 0;
     TActorId LookupActor;
 };
@@ -284,8 +385,10 @@ NPrivateEvents::TEvValidateColumnExpressionsRequest::TEvValidateColumnExpression
     Record.SetDeadlineMicros(deadline.MicroSeconds());
 }
 
-IActor* CreateColumnExpressionValidator(TActorId replyTo, TString database, const NKikimrSchemeOp::TTableDescription& schema) {
-    return new TColumnExpressionValidator(replyTo, std::move(database), schema);
+IActor* CreateColumnExpressionValidator(TActorId replyTo, TString database, const NKikimrSchemeOp::TTableDescription& schema,
+        TInstant deadline)
+{
+    return new TColumnExpressionValidator(replyTo, std::move(database), schema, deadline);
 }
 
 NKikimrSchemeOp::TTableDescription MakeValidatedColumnDependencies(const NKikimrKqp::TColumnExpressionValidationResult& result) {

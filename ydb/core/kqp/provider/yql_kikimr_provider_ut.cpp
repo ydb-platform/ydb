@@ -297,13 +297,13 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
 
     Y_UNIT_TEST(ColumnExpressionRejectsUnsupportedTextVersion) {
         auto config = MakeIntrusive<TKikimrConfiguration>();
-        const TString query = AssembleDefaultQuery(TString("42"));
+        const TString expression = "42";
         TExprContext ctx;
         NKikimr::NKqp::TKqpTranslationSettingsBuilder settings(
-            EKikimrQueryType::Query, "/Root", query, config->GetYqlBindingsMode(), nullptr);
+            EKikimrQueryType::Query, "/Root", AssembleDefaultQuery(expression), config->GetYqlBindingsMode(), nullptr);
         settings.SetFromConfig(*config);
 
-        UNIT_ASSERT(!CompileDefaultExpr("42", 2, "value", ctx, {settings.Build(ctx), settings.GetIsAmbiguityError(), {}}));
+        UNIT_ASSERT(!CompileDefaultExpr(expression, 2, "value", ctx, {settings.Build(ctx), settings.GetIsAmbiguityError(), {}}));
         UNIT_ASSERT_STRING_CONTAINS(ctx.IssueManager.GetIssues().ToString(), "unsupported expression text version 2");
     }
 
@@ -345,13 +345,13 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
 
     Y_UNIT_TEST(ScalarDefaultExpressionUsesAnsiIn) {
         const auto config = MakeIntrusive<TKikimrConfiguration>();
-        const TString query = AssembleDefaultQuery(TString("2 NOT IN (1, NULL)"));
+        const TString expression = "2 NOT IN (1, NULL)";
         TExprContext ctx;
         NKikimr::NKqp::TKqpTranslationSettingsBuilder settings(
-            EKikimrQueryType::Ddl, "/Root", query, config->GetYqlBindingsMode(), nullptr);
+            EKikimrQueryType::Ddl, "/Root", AssembleDefaultQuery(expression), config->GetYqlBindingsMode(), nullptr);
         settings.SetFromConfig(*config);
 
-        const auto lambda = CompileDefaultExpr("2 NOT IN (1, NULL)", 1, "v", ctx, {settings.Build(ctx), settings.GetIsAmbiguityError(), {}});
+        const auto lambda = CompileDefaultExpr(expression, 1, "v", ctx, {settings.Build(ctx), settings.GetIsAmbiguityError(), {}});
         UNIT_ASSERT_C(lambda, ctx.IssueManager.GetIssues().ToString());
         const auto& negate = lambda->Tail();
         UNIT_ASSERT(negate.IsCallable("Not"));

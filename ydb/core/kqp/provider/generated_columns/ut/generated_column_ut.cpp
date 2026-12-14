@@ -245,6 +245,15 @@ Y_UNIT_TEST_SUITE(GeneratedColumnCompiler) {
         UNIT_ASSERT_STRING_CONTAINS(Ctx.IssueManager.GetIssues().ToString(), "Unsafe timestamp cast restricted from SQL v1");
     }
 
+    Y_UNIT_TEST_F(RejectsOversizedTranslatedAstBeforeAllocatingGraph, TFixture) {
+        Ctx.NodesAllocationLimit = 10;
+        Sql.EnforceMemoryBudget = true;
+
+        UNIT_ASSERT(!CompileDefaultExpr("RandomNumber(1)", 1, "value", Ctx, Sql));
+        UNIT_ASSERT_STRING_CONTAINS(Ctx.IssueManager.GetIssues().ToString(), "Too many translated AST nodes, allowed: 10");
+        UNIT_ASSERT(Ctx.ExprNodes.empty());
+    }
+
     Y_UNIT_TEST_F(StoredDefaultRequiresOneOuterProjection, TFixture) {
         const TVector<TString> names = {"score"};
         const TVector<TString> tuple = {"AsTuple(1, 2)"};

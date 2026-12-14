@@ -961,6 +961,19 @@ bool TStorage::IsNeverDelivered(ui64 offset, const TMessage& message) const {
     return message.GetStatus() == EMessageStatus::Delayed || IsBehindHeadOfOrderedGroup(offset, message);
 }
 
+// An older version could deliver a message behind the head of its ordered group. Only the head may be in flight,
+// so the lock (or the pending move to the DLQ) of such a message is dropped on restore: the message is delivered
+// again after the head, and a commit by its old receipt is rejected.
+void TStorage::DropLegacyLockBehindHead(ui64 offset, TMessage& message) {
+    if (message.GetStatus() == EMessageStatus::DLQ) {
+        DLQMessages.erase(offset);
+    }
+    message.SetStatus(EMessageStatus::Unprocessed);
+    message.DeadlineDelta = 0;
+    message.LockingTimestampMilliSecondsDelta = 0;
+    message.LockingTimestampSign = 0;
+}
+
 // Removes a message that is not the head from its ordered group; the head keeps the group state.
 void TStorage::UnlinkFromOrderedMessageGroup(ui64 offset, const TMessage& message) {
     auto* group = MapFindPtr(MessageGroups.Groups, message.MessageGroupIdHash);

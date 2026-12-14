@@ -4,10 +4,13 @@
 
 #include <ydb/library/actors/core/event.h>
 #include <ydb/library/actors/http/http_proxy.h>
+#include <ydb/library/testlib/helpers.h>
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/query/client.h>
 
 #include <library/cpp/testing/unittest/registar.h>
+
+#include <util/string/subst.h>
 
 #include <optional>
 
@@ -277,9 +280,10 @@ Y_UNIT_TEST_SUITE(WebLoginServiceAudit) {
         UNIT_ASSERT_STRING_CONTAINS(last, "sanitized_token={none}");
     }
 
-    Y_UNIT_TEST(AuditLogLdapLoginSuccess) {
+    Y_UNIT_TEST_TWIN(AuditLogLdapLoginSuccess, NormalizeComma) {
         // mock ldap server predefined responses
         auto ldapResponses = [](const TString& login, const TString& password) -> LdapMock::TLdapMockResponses {
+            const TString userDn = "uid=" + SubstGlobalCopy(login, ",", "\\,") + ",dc=search,dc=yandex,dc=net";
             return LdapMock::TLdapMockResponses{
                 .BindResponses = {
                     {
@@ -287,7 +291,7 @@ Y_UNIT_TEST_SUITE(WebLoginServiceAudit) {
                         {.Status = LdapMock::EStatus::SUCCESS}
                     },
                     {
-                        {{.Login = "uid=" + login + ",dc=search,dc=yandex,dc=net", .Password = password}},
+                        {{.Login = userDn, .Password = password}},
                         {.Status = LdapMock::EStatus::SUCCESS}
                     },
                 },
@@ -301,7 +305,7 @@ Y_UNIT_TEST_SUITE(WebLoginServiceAudit) {
                             .Attributes = {"1.1"},
                         }},
                         {
-                            .ResponseEntries = {{.Dn = "uid=" + login + ",dc=search,dc=yandex,dc=net"}},
+                            .ResponseEntries = {{.Dn = userDn}},
                             .ResponseDone = {.Status = LdapMock::EStatus::SUCCESS}
                         }
                     },
@@ -311,7 +315,7 @@ Y_UNIT_TEST_SUITE(WebLoginServiceAudit) {
 
         TTestEnvSettings settings;
         settings.EnableLDAP = true;
-        settings.LDAPResponses = ldapResponses("user1", "password1");
+        settings.LDAPResponses = ldapResponses(NormalizeComma ? "Doe, Jane" : "user1", "password1");
         TTestEnv env(settings);
 
         const auto& lines = env.GetAuditLogLines();
@@ -323,7 +327,7 @@ Y_UNIT_TEST_SUITE(WebLoginServiceAudit) {
 
         {
             env.GetServer().GetRuntime()->Send(new IEventHandle(target, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(
-                MakeLoginRequest("user1@ldap", "password1")
+                MakeLoginRequest(NormalizeComma ? "Doe\uFF0C Jane@ldap" : "user1@ldap", "password1")
             )));
 
             TAutoPtr<IEventHandle> handle;
@@ -340,14 +344,14 @@ Y_UNIT_TEST_SUITE(WebLoginServiceAudit) {
 
         auto last = FindAuditLine(lines, "operation=LOGIN");
         UNIT_ASSERT_STRING_CONTAINS(last, "component=grpc-login");
-        UNIT_ASSERT_STRING_CONTAINS(last, "subject=user1@ldap");
+        UNIT_ASSERT_STRING_CONTAINS(last, NormalizeComma ? R"(subject=Doe\u002C Jane@ldap,)" : "subject=user1@ldap,");
         UNIT_ASSERT_STRING_CONTAINS(last, "remote_address=localhost");
         UNIT_ASSERT_STRING_CONTAINS(last, "database=/Root");
         UNIT_ASSERT_STRING_CONTAINS(last, "operation=LOGIN");
         UNIT_ASSERT_STRING_CONTAINS(last, "status=SUCCESS");
         UNIT_ASSERT(!last.contains("detailed_status"));
         UNIT_ASSERT(!last.contains("reason"));
-        UNIT_ASSERT_STRING_CONTAINS(last, "login_user=user1@ldap");
+        UNIT_ASSERT_STRING_CONTAINS(last, NormalizeComma ? "login_user=Doe\uFF0C Jane@ldap" : "login_user=user1@ldap");
         UNIT_ASSERT_STRING_CONTAINS(last, "sanitized_token=");
         UNIT_ASSERT(last.find("sanitized_token={none}") == std::string::npos);
     }

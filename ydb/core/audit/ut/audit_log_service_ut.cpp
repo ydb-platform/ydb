@@ -144,6 +144,8 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
         TTestAuditLogService test(NKikimrConfig::TAuditConfig::TXT);
 
         TAuditLogParts parts = {
+            {"subject", "Doe, Jane@ldap"},
+            {"login_user", R"(Doe\u002C Jane@ldap)"},
             {"name", "value"},
             {"fe", "\xfe\xfe"},
         };
@@ -151,18 +153,22 @@ Y_UNIT_TEST_SUITE(AuditLogWriterServiceTest) {
         const TString result = test.SendAuditLog(std::move(parts));
         UNIT_ASSERT_STRING_CONTAINS(result, "fe=FEFE"); // non utf-8 is in hex
         UNIT_ASSERT_STRING_CONTAINS(result, "name=value");
+        UNIT_ASSERT_STRING_CONTAINS(result, R"(subject=Doe\u002C Jane@ldap)");
+        UNIT_ASSERT_STRING_CONTAINS(result, R"(login_user=Doe\\u002C Jane@ldap)");
     }
 
     Y_UNIT_TEST(LoggingJson) {
         TTestAuditLogService test(NKikimrConfig::TAuditConfig::JSON);
 
         TAuditLogParts parts = {
+            {"subject", "Doe, Jane@ldap"},
             {"name", "value"},
             {"fe", "\xfe\xfe"},
         };
 
         const TString result = test.SendAuditLog(std::move(parts));
         UNIT_ASSERT_STRING_CONTAINS(result, R"("name":"value")");
+        UNIT_ASSERT_STRING_CONTAINS(result, R"("subject":"Doe, Jane@ldap")");
         UNIT_ASSERT_STRING_CONTAINS(result, R"("fe":"FEFE")"); // non utf-8 is in hex
     }
 

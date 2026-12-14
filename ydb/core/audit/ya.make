@@ -11,6 +11,7 @@ PEERDIR(
     ydb/library/actors/core
     library/cpp/json
     library/cpp/logger
+    library/cpp/string_utils/relaxed_escaper
     ydb/core/base
 )
 

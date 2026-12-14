@@ -17,6 +17,7 @@ DEPENDS(ydb/apps/ydb)
 PEERDIR(
     contrib/python/pytest
     library/python/testing/yatest_common
+    library/recipes/docker_compose/lib
     ydb/tests/fq/streaming_common
     ydb/tests/tools/datastreams_helpers
     ydb/tests/library

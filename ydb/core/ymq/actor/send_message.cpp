@@ -2,6 +2,7 @@
 #include "error.h"
 #include "executor.h"
 #include "log.h"
+#include "message_group_id.h"
 #include "params.h"
 #include "serviceid.h"
 
@@ -266,9 +267,7 @@ private:
             if (!deduplicationId.empty()) {
                 message.MessageDeduplicationId = std::move(deduplicationId);
             }
-            if (currentRequest->HasMessageGroupId()) {
-                message.MessageGroupId = std::move(currentRequest->GetMessageGroupId());
-            }
+            message.MessageGroupId = MessageGroupIdForTopicWrite(*currentRequest);
 
             {
                 Ydb::Ymq::V1::SendMessageBatchRequestEntry entry;

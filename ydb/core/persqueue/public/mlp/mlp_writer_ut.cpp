@@ -318,6 +318,73 @@ Y_UNIT_TEST_SUITE(TMLPWriterTests) {
         UNIT_ASSERT_LT(response->Messages[0].MessageId->PartitionId, 2u);
     }
 
+    Y_UNIT_TEST(MessagesWithoutMessageGroupIdUseSeveralPartitions) {
+        auto setup = CreateSetup();
+        CreateTopic(setup, "/Root/topic1", "mlp-consumer", 4);
+
+        TWriterSettings settings{
+            .DatabasePath = "/Root",
+            .TopicName = "/Root/topic1",
+        };
+        settings.Messages.reserve(32);
+        for (size_t i = 0; i < 32; ++i) {
+            settings.Messages.push_back({
+                .Index = i,
+                .MessageBody = "body",
+            });
+        }
+
+        auto& runtime = setup->GetRuntime();
+        CreateWriterActor(runtime, std::move(settings));
+        auto response = GetWriteResponse(runtime);
+        UNIT_ASSERT_VALUES_EQUAL(response->Messages.size(), 32u);
+
+        bool seen[4] = {};
+        ui32 used = 0;
+        for (const auto& msg : response->Messages) {
+            UNIT_ASSERT_VALUES_EQUAL(msg.Status, Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT(msg.MessageId.has_value());
+            const ui32 partitionId = msg.MessageId->PartitionId;
+            UNIT_ASSERT_LT(partitionId, 4u);
+            if (!seen[partitionId]) {
+                seen[partitionId] = true;
+                ++used;
+            }
+        }
+        UNIT_ASSERT_GT(used, 1u);
+    }
+
+    Y_UNIT_TEST(ExplicitEmptyMessageGroupIdUsesOnePartition) {
+        auto setup = CreateSetup();
+        CreateTopic(setup, "/Root/topic1", "mlp-consumer", 4);
+
+        TWriterSettings settings{
+            .DatabasePath = "/Root",
+            .TopicName = "/Root/topic1",
+        };
+        settings.Messages.reserve(8);
+        for (size_t i = 0; i < 8; ++i) {
+            settings.Messages.push_back({
+                .Index = i,
+                .MessageBody = "body",
+                .MessageGroupId = TString(),
+            });
+        }
+
+        auto& runtime = setup->GetRuntime();
+        CreateWriterActor(runtime, std::move(settings));
+        auto response = GetWriteResponse(runtime);
+        UNIT_ASSERT_VALUES_EQUAL(response->Messages.size(), 8u);
+
+        UNIT_ASSERT(response->Messages[0].MessageId.has_value());
+        const ui32 partitionId = response->Messages[0].MessageId->PartitionId;
+        for (const auto& msg : response->Messages) {
+            UNIT_ASSERT_VALUES_EQUAL(msg.Status, Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT(msg.MessageId.has_value());
+            UNIT_ASSERT_VALUES_EQUAL(msg.MessageId->PartitionId, partitionId);
+        }
+    }
+
     Y_UNIT_TEST(WriteWithDelay) {
         auto setup = CreateSetup();
         CreateTopic(setup, "/Root/topic1", "mlp-consumer");

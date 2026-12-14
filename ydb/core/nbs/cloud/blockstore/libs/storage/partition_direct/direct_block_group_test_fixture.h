@@ -138,6 +138,11 @@ struct TDBGFixture: public NTransport::NTestLib::TStorageTransportTestFixture
         const std::shared_ptr<TDirectBlockGroup>& dbg,
         THostIndex hostIndex);
 
+    // Checks that only the initially connected PBuffers were listed, once each.
+    void AssertInitialPBufferListings(
+        const TExecutorPtr& executor,
+        const std::shared_ptr<TPendingRecoveryTransport>& transport);
+
     // Waits until the vchunk has restored its dirty map.
     void WaitDirtyMapReady(
         const TExecutorPtr& executor,

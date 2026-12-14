@@ -199,6 +199,22 @@ void TDBGFixture::HandleBlockedGeneration(
     dbg->HandleBlockedGeneration(hostIndex, "test");
 }
 
+void TDBGFixture::AssertInitialPBufferListings(
+    const TExecutorPtr& executor,
+    const std::shared_ptr<TPendingRecoveryTransport>& transport)
+{
+    const auto& buffers = transport->GetPBufferIds();
+    const TVector<TPendingRecoveryTransport::TDDiskId> expected(
+        buffers.begin(),
+        buffers.end() - 1);
+    const auto listed =
+        RunOnExecutor(
+            executor,
+            [transport] { return transport->RequestedPBufferIds; })
+            .GetValue(DefaultWaitFutureTimeout);
+    UNIT_ASSERT(listed == expected);
+}
+
 void TDBGFixture::WaitDirtyMapReady(
     const TExecutorPtr& executor,
     const std::shared_ptr<TVChunk>& vchunk)

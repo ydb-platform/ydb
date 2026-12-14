@@ -202,7 +202,6 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
     {
         auto executor = MakeExecutor();
         auto transport = std::make_shared<TPendingRecoveryTransport>();
-        const auto buffers = transport->GetPBufferIds();
         auto dbg = MakeDirectBlockGroup(executor, transport);
         RunAndGetInitialReady(dbg, true /* dropScheduledCallbacks */);
         transport->GetListsStarted().GetValue(WaitTimeout);
@@ -212,13 +211,7 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
                             [dbg] { return dbg->RestoreDBGPBuffers(0); })
                             .GetValue(WaitTimeout);
         UNIT_ASSERT(!restored.IsReady());
-        const auto requestedBeforeStop =
-            RunOnExecutor(
-                executor,
-                [transport] { return transport->RequestedPBufferIds; })
-                .GetValue(WaitTimeout);
-        const TVector<TDDiskId> expected(buffers.begin(), buffers.end() - 1);
-        UNIT_ASSERT(requestedBeforeStop == expected);
+        AssertInitialPBufferListings(executor, transport);
 
         dbg->Stop().GetValue(WaitTimeout);
         dbg->Stop().GetValue(WaitTimeout);
@@ -233,12 +226,7 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
 
         transport->CompleteRecovery();
         DrainExecutor(executor);
-        const auto requestedAfterStop =
-            RunOnExecutor(
-                executor,
-                [transport] { return transport->RequestedPBufferIds; })
-                .GetValue(WaitTimeout);
-        UNIT_ASSERT(requestedAfterStop == expected);
+        AssertInitialPBufferListings(executor, transport);
     }
 
     Y_UNIT_TEST_F(ShouldRejectLocalIoWhenGroupStopsDuringRestore, TDBGFixture)

@@ -95,7 +95,7 @@ public:
     [[nodiscard]] THostMask GetHealthyDDisks() const;
     [[nodiscard]] TExecutorPtr GetExecutor() const;
     [[nodiscard]] TCountAndSize GetPBuffersUsage(THostIndex hostIndex) const;
-    // This vchunk's contribution to the tablet-wide cleanup watermark: the
+    // This vchunk's contribution to the DBG cleanup watermark: the
     // smallest record id still held in PBuffers, or nullopt when nothing is
     // inflight. Until the dirty map is restored it returns the zero record id
     // (the blocking bound), so the cleanup cannot erase records that are not

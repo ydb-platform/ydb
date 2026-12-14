@@ -115,8 +115,10 @@ The gates in [TBlocksDirtyMap](../dirty_map/dirty_map.cpp) and
 
 Write completion starts flush work. Flush completion starts erase and state
 persistence. The cleanup timer retries small tails when no writes or flushes
-are in flight. Its forced pass still honors read locks, host availability and
-the persist-before-erase condition.
+are in flight. If a range sync delayed a flush, ending or cancelling the
+sync schedules another cleanup whenever writes remain queued. The forced
+pass still honors read locks, host availability and the persist-before-erase
+condition.
 
 Explicit erase batches target the PB positions where writes were requested,
 including handoffs. They are separate requests to each PB. Failed erases are
@@ -201,12 +203,16 @@ latter uses the desired-state operation.
 
 ## Barrier cleanup and deletion
 
-`TFastPathService` periodically gathers the smallest live PB key across all
-vChunks/DBGs. Pending writes participate so their records cannot be erased
-before write completion. A vChunk still restoring contributes an LSN-zero
-blocking bound. With a nonzero minimum, cleanup sends the LSN immediately
-below it; repeated bounds are deduplicated per PB endpoint. The current code
-skips a cleanup pass if it finds no minimum or a zero bound.
+[TDirectBlockGroup](../direct_block_group_impl.cpp) checks the barrier when
+a PB write's LSN is a multiple of `PBufferCleanupLsnStep`. A zero step
+disables this check. Each DBG takes the smallest live PB key across its
+registered vChunks, including pending writes. A vChunk still restoring or
+already released by its region contributes a zero bound, preventing cleanup
+from erasing records that may exist only in PBuffers.
+
+Cleanup requires a nonzero minimum LSN in the current tablet generation.
+The DBG sends the LSN immediately below that minimum to each PB endpoint
+whose previous bound was lower.
 
 For partition deletion,
 [delete_partition.cpp](../../partition_direct_tablet/delete_partition.cpp)

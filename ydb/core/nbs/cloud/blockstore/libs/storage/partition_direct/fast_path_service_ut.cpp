@@ -339,7 +339,6 @@ Y_UNIT_TEST_SUITE(TFastPathServiceTest)
     {
         auto executor = MakeExecutor();
         auto transport = std::make_shared<TPendingRecoveryTransport>();
-        const auto buffers = transport->GetPBufferIds();
         auto group = MakeDirectBlockGroup(executor, transport);
         auto service = MakeService(group);
         service->Run();
@@ -360,14 +359,7 @@ Y_UNIT_TEST_SUITE(TFastPathServiceTest)
         // Keep the group alive so late callbacks exercise its stopped state.
         transport->CompleteRecovery();
         DeliverTimers(executor);
-        const auto listed = RunOnExecutor(
-                                executor,
-                                [&] { return transport->RequestedPBufferIds; })
-                                .GetValue(DefaultWaitFutureTimeout);
-        UNIT_ASSERT(
-            listed == TVector<TPendingRecoveryTransport::TDDiskId>(
-                          buffers.begin(),
-                          buffers.end() - 1));
+        AssertInitialPBufferListings(executor, transport);
     }
 
     Y_UNIT_TEST_F(ShouldTimeOutReadAfterServiceIsReleased, TShutdownFixture)

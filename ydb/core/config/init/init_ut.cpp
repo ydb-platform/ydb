@@ -201,11 +201,24 @@ NKikimrConfig::TAppConfig RunConfigurator(const std::vector<TString>& args, NCon
     return appConfig;
 }
 
-NKikimrConfig::TAppConfig TransformConfig(const std::vector<TString>& args, std::unique_ptr<NConfig::IEnv> envMock) {
+struct TRegistrationResult : INodeRegistrationResult {
+    NKikimrConfig::TStaticNameserviceConfig Nameservice;
+
+    void Apply(NKikimrConfig::TAppConfig& appConfig, ui32& nodeId, TKikimrScopeId&, TString&) const override {
+        nodeId = 50005;
+        appConfig.MutableDynamicNodeConfig()->MutableNodeInfo()->SetNodeId(nodeId);
+        appConfig.MutableNameserviceConfig()->MutableNode()->CopyFrom(Nameservice.GetNode());
+    }
+};
+
+NKikimrConfig::TAppConfig TransformConfig(const std::vector<TString>& args, std::unique_ptr<NConfig::IEnv> envMock,
+        std::unique_ptr<NConfig::IConfigClient> configClient = NConfig::MakeNoopConfigClient(),
+        std::shared_ptr<INodeRegistrationResult> registration = nullptr) {
     TNodeBrokerClientMock nodeBroker;
+    nodeBroker.SavedResult = std::move(registration);
     TDynConfigClientMock console;
     TConfigsDispatcherInitInfo dispatcher;
-    return RunConfigurator(args, *envMock, nodeBroker, console, dispatcher);
+    return RunConfigurator(args, *envMock, nodeBroker, console, dispatcher, std::move(configClient));
 }
 
 std::unique_ptr<NConfig::IEnv> GetEnvMock(const TString& hostName = "localhost", const TString& fqdnHostName = "localhost") {
@@ -257,6 +270,7 @@ Y_UNIT_TEST_SUITE(SeedNodeBootstrap) {
 
     struct TConfigService : Ydb::Config::V1::ConfigService::Service {
         std::optional<TString> ExpectedToken;
+        bool ExpectDynamicNode = false;
 
         grpc::Status FetchConfig(grpc::ServerContext* ctx, const Ydb::Config::FetchConfigRequest* request,
                 Ydb::Config::FetchConfigResponse* response) override {
@@ -268,8 +282,16 @@ Y_UNIT_TEST_SUITE(SeedNodeBootstrap) {
             if (token != ExpectedToken) {
                 return grpc::Status(grpc::StatusCode::UNAUTHENTICATED, "Unexpected seed node credentials");
             }
-            if (request->seed_node_fetch_requestor().port() != 9001) {
-                return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Missing static node requestor");
+            if (!request->has_seed_node_fetch_requestor()) {
+                return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Missing seed node requestor");
+            }
+            const auto& requestor = request->seed_node_fetch_requestor();
+            if (ExpectDynamicNode) {
+                if (requestor.host_size() != 0 || requestor.port() != 0) {
+                    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Expected an empty dynamic node requestor");
+                }
+            } else if (requestor.port() != 9001) {
+                return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Unexpected static node port");
             }
             Ydb::Config::FetchConfigResult result;
             auto* entry = result.add_config();
@@ -290,10 +312,12 @@ config:
         }
     };
 
-    void Bootstrap(std::vector<TString> args, std::optional<TString> expectedToken) {
+    NKikimrConfig::TAppConfig Bootstrap(std::vector<TString> args, std::optional<TString> expectedRpcToken,
+            std::shared_ptr<INodeRegistrationResult> registration = nullptr) {
         TDiscoveryService discovery;
         TConfigService service;
-        service.ExpectedToken = expectedToken;
+        service.ExpectedToken = std::move(expectedRpcToken);
+        service.ExpectDynamicNode = registration != nullptr;
         grpc::ServerBuilder builder;
         builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &discovery.Port);
         builder.RegisterService(&discovery);
@@ -303,45 +327,68 @@ config:
 
         TTempDir configDir;
         auto seeds = CreateConfigFile(TStringBuilder() << "- grpc://127.0.0.1:" << discovery.Port);
-        args.insert(args.begin(), {"server", "--node", "static", "--ic-port", "9001",
+        args.insert(args.begin(), {"server", "--ic-port", "9001",
             "--config-dir", configDir.Name(), "--seed-nodes", seeds.Name()});
-        TNodeBrokerClientMock nodeBroker;
-        TDynConfigClientMock console;
-        TConfigsDispatcherInitInfo dispatcher;
-        const auto config = RunConfigurator(args, *GetEnvMock(), nodeBroker, console, dispatcher, MakeDefaultConfigClient());
-        UNIT_ASSERT(!config.GetAuthConfig().GetEnableLoginAuthentication());
-        if (expectedToken) {
-            UNIT_ASSERT_VALUES_EQUAL(config.GetAuthConfig().GetNodeRegistrationToken(), *expectedToken);
+        if (registration) {
+            args.insert(args.end(), {"--node-broker", "localhost:2135", "--tenant", "/Root/db"});
+        } else {
+            args.insert(args.end(), {"--node", "static"});
         }
+        auto config = TransformConfig(args, GetEnvMock(), MakeDefaultConfigClient(), std::move(registration));
+        // A dynamic node can continue after a failed fetch. Only the seed YAML sets this field.
+        UNIT_ASSERT(config.GetAuthConfig().HasEnableLoginAuthentication());
+        UNIT_ASSERT(!config.GetAuthConfig().GetEnableLoginAuthentication());
+        return config;
+    }
+
+    Y_UNIT_TEST(DynamicNodeFetchesConfigWithRegistrationToken) {
+        // Keep the node bootable even when the seed rejects FetchConfig.
+        auto base = CreateConfigFile("DomainsConfig {} ChannelProfileConfig {}");
+        auto file = CreateConfigFile(R"(NodeRegistrationToken: "node@builtin")");
+        const auto config = Bootstrap({"--auth-token-file=" + file.Name(), base.Name()}, "node@builtin",
+            std::make_shared<TRegistrationResult>());
+        UNIT_ASSERT_VALUES_EQUAL(config.GetDynamicNodeConfig().GetNodeInfo().GetNodeId(), 50005);
     }
 
     Y_UNIT_TEST(StaticNodeUsesTokenFileBeforeFetchingConfig) {
         auto file = CreateConfigFile(R"(NodeRegistrationToken: "node@builtin")");
-        Bootstrap({"--auth-token-file=" + file.Name()}, "node@builtin");
+        const auto config = Bootstrap({"--auth-token-file=" + file.Name()}, "node@builtin");
+        UNIT_ASSERT_VALUES_EQUAL(config.GetAuthConfig().GetNodeRegistrationToken(), "node@builtin");
     }
 
     Y_UNIT_TEST(StaticNodeDoesNotSendDefaultToken) {
         Bootstrap({}, std::nullopt);
     }
 
+    Y_UNIT_TEST(StaticNodeUsesAuthFileForFetch) {
+        auto auth = CreateConfigFile(R"(NodeRegistrationToken: "node@builtin")");
+        Bootstrap({"--auth-file=" + auth.Name()}, "node@builtin");
+    }
+
+    Y_UNIT_TEST(StaffTokenDoesNotOverrideRegistrationToken) {
+        auto auth = CreateConfigFile(R"(NodeRegistrationToken: "node@builtin")");
+        auto tokens = CreateConfigFile(R"(StaffApiUserToken: "staff@builtin")");
+        const auto config = Bootstrap({"--auth-file=" + auth.Name(), "--auth-token-file=" + tokens.Name()}, "node@builtin");
+        UNIT_ASSERT_VALUES_EQUAL(config.GetAuthConfig().GetStaffApiUserToken(), "staff@builtin");
+    }
+
+    Y_UNIT_TEST(RegistrationTokenOverridesAuthFile) {
+        auto auth = CreateConfigFile(R"(NodeRegistrationToken: "node@builtin")");
+        auto tokens = CreateConfigFile(R"(NodeRegistrationToken: "other@builtin")");
+        const auto config = Bootstrap({"--auth-file=" + auth.Name(), "--auth-token-file=" + tokens.Name()}, "other@builtin");
+        UNIT_ASSERT_VALUES_EQUAL(config.GetAuthConfig().GetNodeRegistrationToken(), "other@builtin");
+    }
+
     Y_UNIT_TEST(ExplicitEmptyTokenOverridesAuthFile) {
         auto auth = CreateConfigFile(R"(NodeRegistrationToken: "node@builtin")");
         auto tokens = CreateConfigFile(R"(NodeRegistrationToken: "")");
-        Bootstrap({"--auth-file=" + auth.Name(), "--auth-token-file=" + tokens.Name()}, std::nullopt);
+        const auto config = Bootstrap({"--auth-file=" + auth.Name(), "--auth-token-file=" + tokens.Name()}, std::nullopt);
+        UNIT_ASSERT(config.GetAuthConfig().HasNodeRegistrationToken());
+        UNIT_ASSERT(config.GetAuthConfig().GetNodeRegistrationToken().empty());
     }
 }
 
 Y_UNIT_TEST_SUITE(DynamicNodeNameservice) {
-    struct TRegistrationResult : INodeRegistrationResult {
-        NKikimrConfig::TStaticNameserviceConfig Nameservice;
-
-        void Apply(NKikimrConfig::TAppConfig& appConfig, ui32& nodeId, TKikimrScopeId&, TString&) const override {
-            nodeId = 50005;
-            appConfig.MutableDynamicNodeConfig()->MutableNodeInfo()->SetNodeId(nodeId);
-            appConfig.MutableNameserviceConfig()->MutableNode()->CopyFrom(Nameservice.GetNode());
-        }
-    };
-
     struct TConsoleResult : IConfigurationResult {
         NKikimrConfig::TAppConfig Config;
         std::optional<TString> MainYaml;

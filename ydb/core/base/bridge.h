@@ -6,14 +6,22 @@
 
 #include <ydb/core/protos/bridge.pb.h>
 
+#include <atomic>
+#include <memory>
 #include <optional>
 #include <utility>
+#include <vector>
 
 namespace NKikimrBlobStorage {
     class TGroupInfo;
+    class TStorageConfig;
 }
 
 namespace NKikimr {
+
+    namespace NBridge {
+        class TPileLease;
+    }
 
     struct TBridgeInfo {
         struct TPile {
@@ -38,6 +46,9 @@ namespace NKikimr {
         const TPile *BeingPromotedPile = nullptr; // a reference to the pile being promoted, or nullptr if none are promoted
         const TPile *ImplicitPile = nullptr; // pile of nodes without pile name and of groups without pile id, if any
         bool IsImplicit = false; // the cluster is not converted to bridged one yet, this is synthesized single-pile state
+        // the lease of the pile this node belongs to, kept by distconf of the node (the same object in every bridge info
+        // it makes); not set by the ones made elsewhere
+        std::shared_ptr<NBridge::TPileLease> PileLease;
 
         using TPtr = std::shared_ptr<const TBridgeInfo>;
 
@@ -212,6 +223,63 @@ namespace NKikimr {
                 NKikimrBridge::TClusterStateDetails::TPendingPileOperation::ROLLBACK;
         }
 
+        // Local lease confirmation. A tablet in a synchronized pile may confirm its lease of at most this duration by reading
+        // its block from the part of its group in the local pile, as long as its node holds the lease of the pile (see
+        // TPileLease) and that part gets every tablet block. Every group that could stop getting tablet blocks in the pile
+        // is fenced before that happens.
+        inline constexpr TDuration MaxLocalLease = TDuration::Seconds(1);
+
+        // Pile leases. The root of distconf sends a beat down the binding tree every period; the beat confirmed by the
+        // config quorum extends the leases of the grants it carries by the duration, counted from the moment the root
+        // has made it. The config retiring the grant is applied only after its leases have run out.
+        inline constexpr TDuration PileLeaseDuration = TDuration::Seconds(2);
+        inline constexpr TDuration PileLeaseBeatPeriod = TDuration::MilliSeconds(500);
+
+        // Clocks of nodes run at rates differing from the real one by less than 1%; a duration measured by one clock and
+        // waited out by another is taken with this margin.
+        inline TDuration ClockRateMargin(TDuration duration) {
+            return duration * 3 / 100;
+        }
+
+        // The lease of the pile of the node: distconf of the node extends it, and its bridge proxies check it before
+        // confirming the lease of a tablet locally.
+        class TPileLease {
+            std::atomic<ui64> Epoch = 0; // of the grant
+            std::atomic<ui64> EndUs = 0; // TMonotonic
+
+        public:
+            // called by the only writer; the end of the lease never goes back for the same epoch
+            void Extend(ui32 epoch, TMonotonic end) {
+                if (Epoch.load() != epoch) {
+                    EndUs.store(0);
+                    Epoch.store(epoch);
+                } else if (end.MicroSeconds() <= EndUs.load()) {
+                    return;
+                }
+                EndUs.store(end.MicroSeconds());
+            }
+
+            bool Holds(ui32 epoch, TMonotonic now) const {
+                // the end is read between two reads of the epoch: the first one keeps it from being the end of the epoch
+                // before (Extend resets the end before it changes the epoch), the second one from being of the next one
+                return epoch && Epoch.load() == epoch && now.MicroSeconds() < EndUs.load() && Epoch.load() == epoch;
+            }
+        };
+
+        using TLocalLeaseGrant = NKikimrBridge::TClusterStateDetails::TLocalGetBlock::TPile;
+
+        // The grant of the pile, or nullptr if the pile has none.
+        const TLocalLeaseGrant *GetLocalLeaseGrant(const NKikimrBlobStorage::TStorageConfig& config, TBridgePileId pileId);
+
+        // Grants for the config following prev, indexed by pile slot; empty when local lease confirmation is disabled.
+        // The grant surviving the change keeps its epoch, the new one gets the generation of the config.
+        std::vector<TLocalLeaseGrant> MakeLocalLeaseGrants(const NKikimrBlobStorage::TStorageConfig& prev,
+            const NKikimrBlobStorage::TStorageConfig& config);
+
+        // Block of the group fence (BridgeGroupFenceTabletId) up to the generation of the bridged group, sent to its part;
+        // local confirmations in the part stop once it is there.
+        std::unique_ptr<IEventBase> MakeGroupFence(ui32 groupGeneration, ui32 partGeneration);
+
         // Make an entry for the part of the bridged group in the designated pile, which the group has no part in yet
         // (filling the gap with absent entries); returns the entry to fill in.
         NKikimrBridge::TGroupState::TPile *AddGroupPile(NKikimrBridge::TGroupState *state, TBridgePileId bridgePileId);
@@ -220,26 +288,35 @@ namespace NKikimr {
         // are not stored.
         void RemoveGroupPile(NKikimrBridge::TGroupState *state, TBridgePileId bridgePileId);
 
-        // Pile implied for nodes without pile name and groups without pile id by the pile registry implied by bridge
-        // config: single-pile cluster (this is the case of the cluster converted from non-bridged one) has them in its
-        // only pile, multi-pile one has no implicit pile.
-        inline std::optional<size_t> GetImplicitPileIndex(size_t numPiles) {
-            return numPiles == 1 ? std::make_optional<size_t>(0) : std::nullopt;
-        }
-
+        // Pile of nodes without pile name and of groups without pile id, as the pile registry defines it
+        // (ImplicitPileId); invalid pile id when there is none.
         inline TBridgePileId GetImplicitPileId(const TBridgeInfo *bridgeInfo) {
             return bridgeInfo && bridgeInfo->ImplicitPile ? bridgeInfo->ImplicitPile->BridgePileId : TBridgePileId();
         }
 
-        // Resolve pile index of a node by its (optional) pile name against the list of configured pile names; node
-        // without pile name gets the implicit pile. Returns nullopt when pile can't be resolved. Pile indices obtained
-        // this way match pile ids only while the pile registry is the one implied by bridge config; use it only when
-        // there is no storage config (and thus no registry) available yet.
+        // Resolve pile index of a node by its (optional) pile name against the list of configured pile names, for use
+        // only when there is no storage config (and thus no pile registry) available yet. Pile indices obtained this
+        // way match pile ids only while the registry is the one implied by bridge config. The implicit pile is known
+        // only to the registry, so node without pile name is resolved only in single-pile config (where the only pile
+        // is the implicit one); otherwise it is up to the caller what to do with such node.
         std::optional<size_t> ResolvePileIndex(const NKikimrConfig::TBridgeConfig& bridgeConfig,
             const std::optional<TString>& pileName);
 
-        // Pile registry implied by bridge config (initial one, and the one of the cluster bridged before the registry
-        // was introduced): piles get their ids in config order, the only pile (if there is a single one) is implicit.
+        // Resolve pile index of this node at its startup, before it gets the pile registry, as ResolvePileIndex does.
+        // Dynamic node without pile name belongs to the implicit pile, that is the original pile of the cluster
+        // converted from non-bridged one, if it still exists (NodeBroker refuses such node otherwise). With several
+        // piles configured, the local config doesn't tell which one it is, so the node takes the slot the original pile
+        // got at the conversion (the pile keeps it while it stays in the config) until the storage config comes.
+        // Static node without pile name has to be in single-pile config.
+        std::optional<size_t> ResolveStartupPileIndex(const NKikimrConfig::TBridgeConfig& bridgeConfig,
+            const std::optional<TString>& pileName, bool isDynamicNode);
+
+        // Piles in config order. The only pile of single-pile config is the implicit one (this is the case of the
+        // cluster converted from non-bridged one); multi-pile config implies no implicit pile. A legacy registry
+        // contains only this name mapping.
+        NKikimrBridge::TPileRegistry MakePileNameRegistry(const NKikimrConfig::TBridgeConfig& bridgeConfig);
+
+        // Initial registry including the configured pile types and backup profiles.
         NKikimrBridge::TPileRegistry MakeImpliedPileRegistry(const NKikimrConfig::TBridgeConfig& bridgeConfig);
 
         // Resolve pile id of a node by its (optional) pile name against pile registry; node without pile name gets

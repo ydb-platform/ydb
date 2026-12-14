@@ -899,15 +899,19 @@ namespace NKikimr::NStorage {
         NTabletPipe::SendData(SelfId(), ControllerPipeId, request.release());
     }
 
-    void TInvokeRequestHandlerActor::YieldIfValidatingReplace() const {
-        if (WaitingForConfigValidation && ControllerOp == EControllerOp::OTHER && Self->ShouldYieldToFailover(SelfId())) {
+    void TInvokeRequestHandlerActor::HandleFailoverQueued() const {
+        if (OnLeasesRetired && Self->IsFailoverQueuedBehind(SelfId())) {
+            // the operation of any kind waiting out pile leases has proposed nothing, and the failover has to wait too
+            throw TExRace() << "Waiting out pile leases interrupted by bridge failover";
+        } else if (Self->ShouldYieldToFailover(SelfId()) && WaitingForConfigValidation &&
+                ControllerOp == EControllerOp::OTHER) {
             throw TExRace() << "Config validation interrupted by bridge failover";
         }
     }
 
     void TInvokeRequestHandlerActor::ConnectToController() {
         WaitingForConfigValidation = true;
-        YieldIfValidatingReplace();
+        HandleFailoverQueued();
         TActivationContext::Schedule(TDuration::Minutes(10), new IEventHandle(TEvents::TSystem::Wakeup, 0,
             SelfId(), {}, nullptr, ConfigValidationTimeoutCookie));
         ControllerPipeId = Register(NTabletPipe::CreateClient(SelfId(), MakeBSControllerID(),
@@ -1003,6 +1007,15 @@ namespace NKikimr::NStorage {
             {"response", response});
         if (response.StatusSize() != 1 || response.GetStatus(0).GetInterfaceVersion() < BSC_INTERFACE_DISTCONF_CONTROL) {
             throw TExError() << "BS_CONTROLLER is way too old to process this query";
+        }
+
+        const auto requiresBackupPiles = [](const NKikimrBlobStorage::TStorageConfig& config) {
+            return std::ranges::any_of(config.GetClusterStateDetails().GetPileRegistry().GetPiles(),
+                [](const auto& pile) { return pile.GetType() == NKikimrBridge::BACKUP; });
+        };
+        if (response.GetStatus(0).GetInterfaceVersion() < BSC_INTERFACE_BACKUP_PILES &&
+                (requiresBackupPiles(*Self->StorageConfig) || requiresBackupPiles(ProposedStorageConfig))) {
+            throw TExError() << "BS_CONTROLLER must support backup piles to validate this operation";
         }
 
         auto request = std::make_unique<TEvBlobStorage::TEvControllerDistconfRequest>();

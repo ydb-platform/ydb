@@ -494,11 +494,11 @@ TString GetTypesHtml(const std::set<TTabletTypes::EType>& typesToShow, const std
         auto longTypeName = TTabletTypes::TypeToStr(type);
         if (it == tabletLimits.end() || it->second.GetMaxCount() > 0) {
             str << "<span class='box' title='" << longTypeName
-                << "' onclick='changeDefaultTabletLimit(this, \"" << shortTypeName
+                << "' onclick='changeDefaultTabletLimit(this, \"" << static_cast<ui32>(type)
                 << ":0\", \"" << longTypeName << "\")'>";
         } else {
             str << "<span class='box box-disabled' title='" << longTypeName
-                << "' onclick='changeDefaultTabletLimit(this, \"" << shortTypeName
+                << "' onclick='changeDefaultTabletLimit(this, \"" << static_cast<ui32>(type)
                 << ":" << TNodeInfo::MAX_TABLET_COUNT_DEFAULT_VALUE << "\", \"" << longTypeName << "\")'>";
         }
         str << shortTypeName;

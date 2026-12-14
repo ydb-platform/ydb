@@ -181,9 +181,12 @@ namespace NKikimr::NStorage {
         // Pull fresh statuses even if Sentinel has observed no node changes.
         StartStateStorageSelfHealRefresh();
         RefreshStaticGroupRepairs();
+        ScheduleBeat();
     }
 
     void TDistributedConfigKeeper::UnbecomeRoot() {
+        Beats.clear();
+        RecoveredRetirement.reset(); // the leases may have been extended by other roots meanwhile
         AbortRootProbe();
         StopStaticGroupRepairs();
         CancelStateStorageSelfHealRefresh();
@@ -580,10 +583,12 @@ namespace NKikimr::NStorage {
 
         // find the latest actual configuration with quorum
         NKikimrBlobStorage::TStorageConfig *persistedConfig = nullptr;
+        bool persistedPublished = false;
         bool needsCommit = false;
         for (auto& [generation, item] : configsWithQuorum) {
             const auto& [published, config] = item;
             persistedConfig = config; // we pick the latest
+            persistedPublished = published;
             needsCommit = !published && RequiresCommitBarrier(*config);
         }
 
@@ -721,6 +726,26 @@ namespace NKikimr::NStorage {
                     .RequiresRecoveryProposition = true,
                     .ConfigToPropose = *persistedConfig};
         }
+        if (persistedConfig && !persistedPublished && persistedConfig->GetGeneration() > StorageConfig->GetGeneration()) {
+            const TStorageConfigMeta parentMeta(persistedConfig->GetPrevConfig());
+            const auto it = persistentConfigs.find(parentMeta);
+            const auto *parent = parentMeta == TStorageConfigMeta(*StorageConfig)
+                ? StorageConfig.get()
+                : it != persistentConfigs.end() ? &it->second.Config : nullptr;
+            auto& drives = persistentConfigs.at(TStorageConfigMeta(*persistedConfig)).HavingDisksProposedOrCommitted;
+            const auto until = GetRecoveredRetirement(*persistedConfig, parent, drives);
+            if (!until) { // proposed again to get through the gate
+                return {.RecoveredConfig = *StorageConfig,
+                        .RequiresRecoveryProposition = true,
+                        .PropositionBase = parent ? std::make_optional(*parent) : std::nullopt,
+                        .ConfigToPropose = *persistedConfig};
+            } else if (TActivationContext::Monotonic() < *until) {
+                return {.ErrorReason = "Waiting out pile leases of the grants the recovered configuration retires",
+                        .RetryAt = *until};
+            }
+        } else {
+            RecoveredRetirement.reset();
+        }
 
         if (!StorageConfig->GetGeneration() && bootstrapProposalSeen && !persistedConfig) {
             std::vector<TSuccessfulDisk> emptyDisks;
@@ -846,7 +871,7 @@ namespace NKikimr::NStorage {
                    && proposition.ConfigRecoveryGeneration == ConfigRecoveryGeneration);
     }
 
-    void TDistributedConfigKeeper::ProcessProposeStorageConfig(TEvGather::TProposeStorageConfig *res) {
+    void TDistributedConfigKeeper::ProcessProposeStorageConfig(TEvGather::TProposeStorageConfig *res, bool afterLeaseGate) {
         if (!CurrentProposition) {
             Y_DEBUG_ABORT("no currently proposed StorageConfig");
             return SwitchToError("no currently proposed StorageConfig");
@@ -882,7 +907,25 @@ namespace NKikimr::NStorage {
         } else if (startCommit && ShouldYieldToFailover(proposition.ActorId)) {
             finishWithError("Configuration change interrupted by queued failover");
         } else if (TStringStream err; HasConfigQuorum(proposition.StorageConfig, successfulDisks, TBridgePileId(),
-                *Cfg, !proposition.Committing && proposition.MindPrev ? proposition.Base.get() : nullptr, &err)) {
+                *Cfg, !proposition.Committing && proposition.MindPrev ? proposition.Base.get() : nullptr, &err) &&
+                (proposition.Committing || HasPileLeaseQuorum(proposition.Base.get(), successfulDisks, &err))) {
+            // the config is applied, or gets its commit started, once the leases of the grants it retires have run out;
+            // a failover queued meanwhile waits too, as it would have to recover the proposition having the quorum anyway
+            const TMonotonic now = TActivationContext::Monotonic();
+            const TMonotonic gate = (proposition.Committing || afterLeaseGate)
+                ? TMonotonic()
+                : GetPileLeaseGate(proposition, *res);
+            if (now < gate) {
+                YDB_LOG_INFO("Proposition waits for pile leases of the grants it retires to run out",
+                    {"marker", "NWDC93"},
+                    {"generation", proposition.StorageConfig.GetGeneration()},
+                    {"wait", gate - now});
+                proposition.GatedGather.emplace(std::move(*res));
+                TActivationContext::Schedule(gate, new IEventHandle(TEvPrivate::EvPileLeaseGate, 0, SelfId(), {},
+                    nullptr, proposition.ScatterCookie));
+                CurrentProposition.emplace(std::move(proposition));
+                return;
+            }
             if (startCommit) {
                 proposition.Committing = true;
                 CurrentProposition.emplace(std::move(proposition));
@@ -1136,6 +1179,9 @@ namespace NKikimr::NStorage {
                                 if (task.Request.GetProposeStorageConfig().GetCommit()) {
                                     status->SetCommit(true);
                                 }
+                                // since now the node acknowledges no beats of the roots of older configs, so these are all
+                                // the leases it could let them confirm
+                                FillPileLeaseHorizons(status);
                             }
                             auto *status = response->MutableStatus(0);
                             for (const auto& disk : msg.StatusPerPath) {
@@ -1562,7 +1608,7 @@ namespace NKikimr::NStorage {
             {"actorId", actorId});
 
         if (!propositionBase) {
-            Y_ABORT_UNLESS(recoveryProposition && RequiresCommitBarrier(*configToPropose));
+            Y_ABORT_UNLESS(recoveryProposition);
             if (auto error = ValidateConfig(*configToPropose)) {
                 return error;
             }

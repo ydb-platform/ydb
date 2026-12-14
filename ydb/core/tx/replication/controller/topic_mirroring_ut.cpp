@@ -2,6 +2,7 @@
 #include "public_events.h"
 #include "dst_alterer.h"
 #include "dst_remover.h"
+#include "mirror_reader_factory_ut.h"
 #include "stream_remover.h"
 #include "topic_mirror.h"
 
@@ -36,102 +37,6 @@
 namespace NKikimr::NReplication::NController {
 namespace {
 using namespace NTestHelpers;
-
-class TMirrorReaderFactory : public NPQ::TPersQueueMirrorReaderFactory {
-    class TReadSession final: public NYdb::NTopic::IReadSession {
-        using TEvent = NYdb::NTopic::TReadSessionEvent::TEvent;
-        using TSettings = NYdb::NTopic::TReadSessionGetEventSettings;
-
-    public:
-        TReadSession(const TMirrorReaderFactory& factory, ui32 partition, std::shared_ptr<NYdb::NTopic::IReadSession> session)
-            : Factory(factory)
-            , Partition(partition)
-            , Session(std::move(session))
-        {}
-
-        NThreading::TFuture<void> WaitEvent() override {
-            TGuard<TMutex> guard(Factory.Mutex);
-            if (Factory.IsPaused(Partition)) {
-                return Factory.Resumed.GetFuture();
-            }
-            return Session->WaitEvent();
-        }
-
-        std::optional<TEvent> GetEvent(bool block, size_t maxByteSize) override {
-            TGuard<TMutex> guard(Factory.Mutex);
-            if (Factory.IsPaused(Partition)) {
-                return std::nullopt;
-            }
-            return Session->GetEvent(block, maxByteSize);
-        }
-
-        std::optional<TEvent> GetEvent(const TSettings& settings) override {
-            return Session->GetEvent(settings);
-        }
-
-        std::vector<TEvent> GetEvents(bool block, std::optional<size_t> maxEventsCount, size_t maxByteSize) override {
-            return Session->GetEvents(block, maxEventsCount, maxByteSize);
-        }
-
-        std::vector<TEvent> GetEvents(const TSettings& settings) override {
-            return Session->GetEvents(settings);
-        }
-
-        bool Close(TDuration timeout) override {
-            return Session->Close(timeout);
-        }
-
-        NYdb::NTopic::TReaderCounters::TPtr GetCounters() const override {
-            return Session->GetCounters();
-        }
-
-        std::string GetSessionId() const override {
-            return Session->GetSessionId();
-        }
-
-    private:
-        const TMirrorReaderFactory& Factory;
-        const ui32 Partition;
-        std::shared_ptr<NYdb::NTopic::IReadSession> Session;
-    };
-
-public:
-    std::shared_ptr<NYdb::NTopic::IReadSession> GetReadSession(
-            const NKikimrPQ::TMirrorPartitionConfig& config, ui32 partition,
-            std::shared_ptr<NYdb::ICredentialsProviderFactory> credentials,
-            ui64 maxMemoryUsageBytes, TMaybe<TLog> logger = Nothing()) const override
-    {
-        return std::make_shared<TReadSession>(*this, partition, TPersQueueMirrorReaderFactory::GetReadSession(
-            config, partition, std::move(credentials), maxMemoryUsageBytes, std::move(logger)));
-    }
-
-    void Pause(std::optional<ui32> partition = std::nullopt) {
-        TGuard<TMutex> guard(Mutex);
-        UNIT_ASSERT(!Resumed.Initialized());
-        PausedPartition = partition;
-        Resumed = NThreading::NewPromise<void>();
-    }
-
-    void Resume() {
-        NThreading::TPromise<void> resumed;
-        {
-            TGuard<TMutex> guard(Mutex);
-            resumed = std::exchange(Resumed, {});
-        }
-        if (resumed.Initialized()) {
-            resumed.SetValue();
-        }
-    }
-
-private:
-    bool IsPaused(ui32 partition) const {
-        return Resumed.Initialized() && (!PausedPartition || *PausedPartition == partition);
-    }
-
-    mutable TMutex Mutex;
-    std::optional<ui32> PausedPartition;
-    NThreading::TPromise<void> Resumed;
-};
 
 class TTopicMirroringFixture {
     static constexpr const char* Consumer = "application";
@@ -627,12 +532,12 @@ private:
 
 class TConsumerRemovalFixture {
 public:
-    TConsumerRemovalFixture() {
+    explicit TConsumerRemovalFixture(const TString& identity = {}) {
         Runtime.Initialize(TAppPrepare().Unwrap());
         Parent = Runtime.AllocateEdgeActor();
         Proxy = Runtime.AllocateEdgeActor();
         Remover = Runtime.Register(CreateStreamRemover(Parent, Proxy, 1, 1,
-            TReplication::ETargetKind::Topic, "/Root/topic", "consumer"));
+            TReplication::ETargetKind::Topic, "/Root/topic", "consumer", identity));
         Runtime.EnableScheduleForActor(Remover);
         Runtime.GrabEdgeEvent<TEvPrivate::TEvRequestDropStream>(Parent);
         Runtime.Send(Remover, Parent, new TEvPrivate::TEvAllowDropStream());
@@ -667,6 +572,63 @@ public:
             Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(Proxy);
             UNIT_ASSERT(Runtime.GetCurrentTime() - start >= TDuration::Seconds(10));
         }
+    }
+
+    // Answers the describe that precedes a drop with the topic created by the given tx.
+    void DescribeTopic(ui64 txId) {
+        const auto request = Runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTopicRequest>(Proxy);
+        UNIT_ASSERT_VALUES_EQUAL(std::get<TString>(request->Get()->GetArgs()), "/Root/topic");
+        Ydb::Topic::DescribeTopicResult proto;
+        proto.mutable_self()->mutable_created_at()->set_tx_id(txId);
+        proto.mutable_self()->mutable_created_at()->set_plan_step(1);
+        Runtime.Send(Remover, Proxy, new TEvYdbProxy::TEvDescribeTopicResponse(
+            NYdb::NTopic::TDescribeTopicResult(NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(proto))));
+    }
+
+    // Answers the SchemeShard lookup of the topic path with the topic created by the given tx.
+    void DescribePath(ui64 txId) {
+        const auto request = Runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribePathRequest>(Proxy);
+        UNIT_ASSERT_VALUES_EQUAL(std::get<TString>(request->Get()->GetArgs()), "/Root/topic");
+        NYdb::NScheme::TSchemeEntry topic;
+        topic.Name = "topic";
+        topic.Type = NYdb::NScheme::ESchemeEntryType::Topic;
+        topic.CreatedAt.TxId = txId;
+        Runtime.Send(Remover, Proxy, new TEvYdbProxy::TEvDescribePathResponse(
+            NYdb::NScheme::TDescribePathResult(NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), topic)));
+    }
+
+    void DenyDescribe() {
+        Runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTopicRequest>(Proxy);
+        Runtime.Send(Remover, Proxy, new TEvYdbProxy::TEvDescribeTopicResponse(
+            NYdb::NTopic::TDescribeTopicResult(NYdb::TStatus(NYdb::EStatus::SCHEME_ERROR, {}), {})));
+    }
+
+    // Answers the listing that confirms a topic with the one created by the given tx.
+    void ListTopic(ui64 txId) {
+        const auto request = Runtime.GrabEdgeEvent<TEvYdbProxy::TEvListDirectoryRequest>(Proxy);
+        UNIT_ASSERT_VALUES_EQUAL(std::get<TString>(request->Get()->GetArgs()), "/Root");
+        NYdb::NScheme::TSchemeEntry parent;
+        parent.Type = NYdb::NScheme::ESchemeEntryType::SubDomain;
+        NYdb::NScheme::TSchemeEntry topic;
+        topic.Name = "topic";
+        topic.Type = NYdb::NScheme::ESchemeEntryType::Topic;
+        topic.CreatedAt.TxId = txId;
+        Runtime.Send(Remover, Proxy, new TEvYdbProxy::TEvListDirectoryResponse(
+            NYdb::NScheme::TListDirectoryResult(NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), parent, {topic})));
+    }
+
+    void ExpectDrop() {
+        Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(Proxy);
+    }
+
+    void Deny() {
+        Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(Proxy);
+        Reply(NYdb::EStatus::UNAUTHORIZED);
+    }
+
+    void CheckFinished() {
+        const auto result = Runtime.GrabEdgeEvent<TEvPrivate::TEvDropStreamResult>(Parent);
+        UNIT_ASSERT(result->Get()->IsSuccess());
     }
 
     void FinishWithMissingConsumer() {
@@ -812,6 +774,33 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         test.DenyAndWaitForRetry();
         test.CheckAmbiguousAbsence();
         test.FinishWithMissingConsumer();
+    }
+
+    // A replacement at the source path does not hold the consumer: a denied alter of it does not stall cleanup.
+    Y_UNIT_TEST(ConsumerCleanupSkipsReplacementTopic) {
+        TConsumerRemovalFixture test("20");
+        test.DescribeTopic(20);
+        test.Deny();
+        test.DescribeTopic(40);
+        test.DescribePath(40);
+        test.CheckFinished();
+    }
+
+    // A stale describe of the previous topic is not taken for the followed one being gone.
+    Y_UNIT_TEST(ConsumerCleanupConfirmsStaleDescribe) {
+        TConsumerRemovalFixture test("40");
+        test.DescribeTopic(20);
+        test.DescribePath(40);
+        test.ExpectDrop();
+        test.FinishWithMissingConsumer();
+    }
+
+    // A replacement this account cannot describe is told apart by the listing.
+    Y_UNIT_TEST(ConsumerCleanupListsWhenTopicCannotBeDescribed) {
+        TConsumerRemovalFixture test("20");
+        test.DenyDescribe();
+        test.ListTopic(40);
+        test.CheckFinished();
     }
 
     Y_UNIT_TEST(ConsumerCleanupCanBeCancelledAfterFailure) {

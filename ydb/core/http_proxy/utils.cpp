@@ -5,6 +5,7 @@
 #include <library/cpp/string_utils/url/url.h>
 #include <ydb/core/base/path.h>
 #include <ydb/library/http/rfc7239_forwarded.h>
+#include <ydb/services/sqs_topic/queue_url/utils.h>
 
 #include <util/generic/maybe.h>
 #include <util/string/ascii.h>
@@ -215,7 +216,13 @@ TString MakeSqsRequestEndpoint(const THttpRequestContext& httpContext) {
 }
 
 TString ParseDatabasePathFromRequestUrl(TStringBuf url) {
-    return CanonizePath(TString{url.Before('?')});
+    const TStringBuf path = url.Before('?');
+    // AWS Java SDK v1 posts QueueUrl operations to the queue URL path
+    // (/v1/<len>//<database>/...), not to the database endpoint.
+    if (auto parsed = NSqsTopic::ParseQueueUrlPath(path); parsed.has_value()) {
+        return parsed->Database;
+    }
+    return CanonizePath(TString{path});
 }
 
 } // namespace NKikimr::NHttpProxy

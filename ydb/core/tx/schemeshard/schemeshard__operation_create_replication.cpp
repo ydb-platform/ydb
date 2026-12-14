@@ -22,6 +22,7 @@ namespace {
 struct IStrategy {
     virtual TPathElement::EPathType GetPathType() const = 0;
     virtual bool Validate(TProposeResponse& result, const NKikimrSchemeOp::TReplicationDescription& desc, const TOperationContext& context) const = 0;
+    virtual bool ValidateNewPath(TProposeResponse& result, const NKikimrSchemeOp::TReplicationDescription& desc) const = 0;
     virtual void Proccess(NKikimrReplication::TReplicationConfig& config, const TString& owner) const = 0;
 };
 
@@ -58,10 +59,6 @@ struct TReplicationStrategy : public IStrategy {
             result.SetError(NKikimrScheme::StatusInvalidParameter, "Cannot create replication with explicit state");
             return true;
         }
-        if (desc.GetConfig().GetConsistencySettings().HasGlobal() && !AppData()->FeatureFlags.GetEnableCdcKeyRangePartitioning()) {
-            result.SetError(NKikimrScheme::StatusPreconditionFailed, "Asynchronous replication with GLOBAL consistency level is disabled (EnableCdcKeyRangePartitioning)");
-            return true;
-        }
 
         if (desc.GetConfig().HasAvailabilityPeriod()) {
             const auto& period = desc.GetConfig().GetAvailabilityPeriod();
@@ -85,6 +82,15 @@ struct TReplicationStrategy : public IStrategy {
                 result.SetError(NKikimrScheme::StatusInvalidParameter, "Availability period is not set");
                 return true;
             }
+        }
+
+        return false;
+    }
+
+    bool ValidateNewPath(TProposeResponse& result, const NKikimrSchemeOp::TReplicationDescription& desc) const override {
+        if (desc.GetConfig().GetConsistencySettings().HasGlobal() && !AppData()->FeatureFlags.GetEnableCdcKeyRangePartitioning()) {
+            result.SetError(NKikimrScheme::StatusPreconditionFailed, "Asynchronous replication with GLOBAL consistency level is disabled (EnableCdcKeyRangePartitioning)");
+            return true;
         }
 
         return false;
@@ -157,6 +163,10 @@ struct TTransferStrategy : public IStrategy {
             return true;
         }
 
+        return false;
+    }
+
+    bool ValidateNewPath(TProposeResponse&, const NKikimrSchemeOp::TReplicationDescription&) const override {
         return false;
     }
 
@@ -489,6 +499,10 @@ public:
 
                 return result;
             }
+        }
+
+        if (Strategy->ValidateNewPath(*result, desc)) {
+            return result;
         }
 
         TString errStr;
